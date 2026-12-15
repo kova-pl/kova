@@ -7,13 +7,11 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-sys.path.insert(0, str(ROOT / "tests"))
-from migrated_l3.compiler_sidecar import stage_distribution_compiler, stage_shared_bridge
-
 FIXTURES = ROOT / "tests" / "conformance"
 
 
@@ -39,11 +37,11 @@ def harness(compiler, work, opt):
             launch = ("/bin/sh", "-c", 'ulimit -S -s "$1" || exit\nshift\nexec "$@"',
                       "sh", str(stack // 1024))
     sources = work / "sources"
-    run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py", sources, HERE / "harness.kova")
+    compiler = Path(compiler)
+    run(sys.executable, ROOT / "tests" / "stage_stage1_test_harness.py",
+        "--stage1-compiler", compiler, sources, HERE / "harness.kova")
     env = os.environ.copy()
-    # Run the compiler from the staged distribution so that its bundled
-    # dependencies have the same annotation privileges as an installed SDK.
-    staged_compiler = stage_distribution_compiler(Path(compiler), sources)
+    staged_compiler = sources / "bin" / compiler.name
     env.update(KEEL_SOURCE_ROOT=str(sources), KEEL_INSTALLED_ROOT=str(sources),
                KEEL_STD_DIR=str(sources / "std"), KOVA_STD_DIR=str(sources / "std"))
     # Keep the low-memory defaults unless the runner supplies its own budget.
@@ -52,15 +50,7 @@ def harness(compiler, work, opt):
     exe = work / ("verifier.exe" if os.name == "nt" else "verifier")
     run(*launch, staged_compiler, "build", sources / "compiler" / "harness.kova", "--self-link", f"-O{opt}", "-o", exe,
         env=env, timeout=1100)
-    stage_shared_bridge(staged_compiler, exe)
-    # The verifier and fixture mutations match LF-delimited labels literally.
-    # Read in universal newline mode even on CRLF checkouts.
-    fixtures = work / "fixtures"
-    fixtures.mkdir()
-    for pattern in ("*.ll", "*.kir"):
-        for path in HERE.glob(pattern):
-            (fixtures / path.name).write_bytes(path.read_text(encoding="utf-8").encode("utf-8"))
-    run(exe, fixtures)
+    run(exe, HERE)
 
 
 def noop_verifier_gate(compiler, work, env, opt):
@@ -73,16 +63,21 @@ def noop_verifier_gate(compiler, work, env, opt):
         encoding="utf-8")
     (project / "src" / "main.kova").write_text(
         "package noop_gate\nimport leaf\npub fn main() -> i64 { return value() }\n", encoding="utf-8")
-    # Low-disk GC can evict the frontend entry while the no-op manifest still hits.
-    cache = str(work / "noop-cache")
+    # Keep background GC from taking the exclusive cache lock between builds.
+    cache = str(work / "cas")
     env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="1",
                KEEL_CGU_CACHE="1", KEEL_CGU_COUNT="", KEEL_NO_CACHE="0", KEEL_CACHE_DIR=cache,
+               KOVA_CACHE_DIR=cache, KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
                KEEL_GLOBAL_CACHE_DIR=cache, KEEL_LOCAL_CACHE_DIR="", KOVA_LOCAL_CACHE_DIR="",
-               KEEL_DEBUG_FRONTEND="1", KOVA_CACHE_GC_INTERVAL_SECONDS="disabled", CI="")
+               KEEL_DEBUG_FRONTEND="1", CI="")
     exe = project / ("program.exe" if os.name == "nt" else "program")
     args = (compiler, "build", ".", f"-O{opt}", "--timings", "--format=json", "-o", exe)
 
     def timings(setting, ci=""):
+        if os.name == "nt":
+            # hno_track_file refuses to publish a memo for inputs changed on
+            # the same GetSystemTimeAsFileTime tick as the build started.
+            time.sleep(0.025)
         result = run(*args, cwd=project, env=dict(env, KEEL_VERIFY_MIDEND=setting, CI=ci))
         return json.loads(result.stdout.splitlines()[-1]), result.stderr
 
@@ -103,8 +98,8 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     (project / "src" / "leaf").mkdir(parents=True)
     (project / "mod.kova").write_text('Mod { name: "borrow_cache", }\n', encoding="utf-8")
     if scalar_view:
-        main = ("import std.mem.{ArenaMgr}\nstruct Window { value: i64 }\n@io\nfn main() -> i64 {\n"
-                "    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n"
+        main = ("import std.mem.{ByteSize, ArenaMgr}\nstruct Window { value: i64 }\n@io\nfn main() -> i64 {\n"
+                "    let arena = ArenaMgr.create(ByteSize.b(4096))\n    defer arena.destroy()\n"
                 "    with (mem: arena) {\n        let view = new Window { value: 41 }\n"
                 "        step()\n        return view.value\n    }\n}\n")
     else:
@@ -122,12 +117,21 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     args = (compiler, "build", project, f"-O{opt}", "-o", exe)
     run(*args, cwd=project, env=env)
     leaf.write_text(prefix + "{ unsafe { keel_coro_yield() } }\n", encoding="utf-8")
-    result = run(*args, cwd=project, env=env, expected=1)
-    assert "package patch candidate: leaf" in result.stderr, result.stderr
-    assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
-    result = run(*args, cwd=project, env=env, expected=1)
-    assert "whole-program frontend cache hit" in result.stderr, result.stderr
-    assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    # std.mem brings in generic trait impls, so the arena case requires a
+    # full reload. A failed reload leaves the last successful entry intact.
+    fallback = "previous entry cannot patch @project/src/leaf/leaf.kova"
+    events = (fallback, fallback) if scalar_view else (
+        "package patch candidate: leaf", "whole-program frontend cache hit",
+    )
+    for event in events:
+        result = run(*args, cwd=project, env=env, expected=1)
+        assert event in result.stderr, result.stderr
+        assert "[E0912]" in result.stderr, result.stderr
+        assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    if scalar_view:
+        leaf.write_text(prefix + "{}\n", encoding="utf-8")
+        result = run(*args, cwd=project, env=env)
+        assert "whole-program frontend cache hit" in result.stderr, result.stderr
 
 
 def public(compiler, work, opt):
@@ -193,7 +197,7 @@ def public(compiler, work, opt):
 
 if __name__ == "__main__":
     command, compiler = sys.argv[1:]
-    with tempfile.TemporaryDirectory(prefix="keel-coro-verifier-") as directory:
+    with tempfile.TemporaryDirectory(prefix="keel-coro-verifier-", ignore_cleanup_errors=os.name == "nt") as directory:
         work = Path(directory)
         if command == "harness" or command == "harness_2":
             harness(compiler, work, "2" if command == "harness_2" else "0")

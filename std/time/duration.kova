@@ -1,4 +1,4 @@
-//! W-Time (KOV-1318-ext / KOV-1323-ext): Canonical strong-typed `Duration` & `MonoInstant`
+//! W-Time (KOV-1318-ext / KOV-1323-ext): Canonical strong-typed `Duration`
 //! with tiered OS PAL minimum 1-tick non-zero lower-bound clamping.
 //! Eliminates `500ns / 1e6 -> 0` `epoll_wait(0)` 100% CPU empty-spin livelocks (Ceph v18.2.7 class)
 //! while avoiding the 20x sub-millisecond tail-latency trap (`50us -> 1ms`) via `epoll_pwait2` /
@@ -8,21 +8,15 @@ package std.time
 
 import std.contracts.math.{requires, ensures, complexity}
 
-import std.internal.rt.{keel_monotonic_now_ns}
-
 pub const PAL_TIER_TIMESPEC_NS: u8 = 1
 pub const PAL_TIER_TIMESPEC_US: u8 = 2
 pub const PAL_TIER_LEGACY_MS: u8 = 3
 
+@internal
 @repr(.c)
 pub struct PalTimespec {
     pub tv_sec: i64,
     pub tv_nsec: i64,
-}
-
-@repr(.transparent)
-pub struct MonoInstant {
-    pub mono_ns: i64,
 }
 
 // Durations store signed nanoseconds. Unit constructors trap on overflow.
@@ -154,6 +148,7 @@ impl Duration {
     // Tier 1 (Linux `epoll_pwait2` / `futex` / `io_uring`): nanosecond `timespec` with 1ns floor for `nanos > 0`.
     @no_alloc
     @no_suspend
+    @internal
     pub fn to_pal_timespec_clamped(self) -> PalTimespec {
         if self.nanos <= 0 {
             return PalTimespec { tv_sec: 0, tv_nsec: 0 }
@@ -185,49 +180,5 @@ impl Duration {
         let ms = (self.nanos / 1000000) + rem
         let clamped = if ms < 1 { 1 } else { if ms > 2147483647 { 2147483647 } else { ms } }
         return builtin.lossy_to[i32](clamped)
-    }
-}
-
-impl MonoInstant {
-    @no_alloc
-    @no_suspend
-    pub fn new(mono_ns: i64) -> MonoInstant {
-        return MonoInstant { mono_ns: mono_ns }
-    }
-
-    @no_alloc
-    @no_suspend
-    pub fn from_raw_ns(mono_ns: i64) -> MonoInstant { return MonoInstant.new(mono_ns) }
-
-    pub fn now() -> MonoInstant {
-        return MonoInstant { mono_ns: unsafe { keel_monotonic_now_ns() } }
-    }
-
-    // Monotonic high-water clamp against virtualized clocksource step-back (RabbitMQ BEAM class).
-    @no_alloc
-    @no_suspend
-    pub fn clamp_monotonic(self, floor: MonoInstant) -> (MonoInstant, bool) {
-        if self.mono_ns < floor.mono_ns {
-            return (floor, true)
-        }
-        return (self, false)
-    }
-
-    @no_alloc
-    @no_suspend
-    pub fn saturating_duration_since(self, earlier: MonoInstant) -> Duration {
-        if self.mono_ns <= earlier.mono_ns {
-            return Duration { nanos: 0 }
-        }
-        let delta = builtin.bitcast[u64](self.mono_ns).wrapping_sub(builtin.bitcast[u64](earlier.mono_ns))
-        let max_i64: u64 = 9223372036854775807
-        let capped = if delta > max_i64 { max_i64 } else { delta }
-        return Duration { nanos: builtin.lossy_to[i64](capped) }
-    }
-
-    @no_alloc
-    @no_suspend
-    pub fn remaining_until(self, deadline: MonoInstant) -> Duration {
-        return deadline.saturating_duration_since(self)
     }
 }

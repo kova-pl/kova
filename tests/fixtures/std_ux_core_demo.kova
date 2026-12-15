@@ -2,6 +2,7 @@
 
 package fixtures.std_ux_core_demo
 
+import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.crypto
@@ -10,8 +11,16 @@ import std.fmt
 import std.fs
 import std.math
 import std.os
+import std.process.{env_get}
 import std.text
 import std.time
+import std.time.civil.{OffsetDateTime, Timestamp, CivilTimeErr, UtcOffset}
+
+fn formats_as(value: OffsetDateTime, expected: String) -> bool {
+    let text = value.format_rfc3339() catch { return false }
+    let formatted = ByteString.from_slice(text.bytes[0..text.len])
+    return formatted.as_text() == Some(expected)
+}
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -81,8 +90,8 @@ fn test_fs() -> void {
     require("fs file is not dir", !handle.is_dir(source))
     require("fs is_dir", handle.is_dir(dir))
     require("fs missing", !handle.exists(path_join(dir, "missing.txt")))
-    handle.copy(source, target, 64) catch { return }
-    let copied = handle.read_to_string(target, 64) catch { "" }
+    handle.copy(source, target, ByteSize.b(64)) catch { return }
+    let copied = handle.read_to_string(target, ByteSize.b(64)) catch { "" }
     require("fs copy", copied == "hello")
     handle.remove(target) catch {}
     handle.remove(source) catch {}
@@ -93,14 +102,14 @@ fn test_time() -> void {
     let millis = unix_now_ms()
     require("time epoch", seconds > 1700000000)
     require("time millis", millis >= seconds * 1000 && millis < seconds * 1000 + 1000)
-    let now = DateTime.now()
-    require("time now year", now.year >= 2024)
-    require("time now offset", now.offset_minutes == 0)
+    let now = OffsetDateTime.from_timestamp(Timestamp.new(unix_now_secs(), 0) catch { return }, UtcOffset.utc()) catch { return }
+    require("time now year", now.civil().date.year() >= 2024)
+    require("time now offset", now.offset().as_secs() == 0)
 
-    let civil = parse_rfc3339("2024-02-29t12:34:56z") catch { return }
-    require("time parse lowercase", civil.format_rfc3339() == "2024-02-29T12:34:56Z")
-    let precise = DateTime.parse_rfc3339("2024-02-29t12:34:56.123456789z") catch { return }
-    require("time parse precise", precise.format_rfc3339() == "2024-02-29T12:34:56.123456789Z")
+    let civil = OffsetDateTime.parse_rfc3339("2024-02-29t12:34:56z") catch { return }
+    require("time parse lowercase", formats_as(civil, "2024-02-29T12:34:56Z"))
+    let precise = OffsetDateTime.parse_rfc3339("2024-02-29t12:34:56.123456789z") catch { return }
+    require("time parse precise", formats_as(precise, "2024-02-29T12:34:56.123456789Z"))
 
     let duration = Duration.from_secs(2)
         .add(Duration.from_millis(500))
@@ -117,29 +126,29 @@ fn test_text() -> void {
     require("text lower", to_lower("AbC!") == "abc!")
     require("text upper", to_upper("AbC!") == "ABC!")
 
-    let items = Vec[String].new()
+    let mut items = Vec[String].new()
     items.push("a")
     items.push("b")
     items.push("c")
-    require("text join", join(items, "-") == "a-b-c")
+    require("text join", join(move items, "-") == "a-b-c")
 
     let records = lines("a\r\nb\nc")
-    require("text lines", records.len() == 3 && records.get(0) == Some("a") && records.get(2) == Some("c"))
+    require("text lines", records.len() == 3 && records[0] == "a" && records[2] == "c")
     require("text lines trailing", lines("a\n").len() == 1)
     require("text lines blank", lines("a\n\n").len() == 2)
 
     let fields = split_vec("a,b,,c", ",")
-    require("text split vec", fields.len() == 4 && fields.get(2) == Some("") && fields.get(3) == Some("c"))
+    require("text split vec", fields.len() == 4 && fields[2] == "" && fields[3] == "c")
     require("text split once missing", match split_once("abc", "=") {
         Some(_) => false,
         None => true,
     })
-    let pairs = Vec[(String, String)].new()
+    let mut pairs = Vec[(String, String)].new()
     match split_once("key=value", "=") {
         Some(pair) => pairs.push(pair),
         None => {},
     }
-    for (left, right) in pairs {
+    for (left, right) in move pairs {
         require("text split once", left == "key" && right == "value")
     }
 
@@ -172,49 +181,57 @@ fn test_text() -> void {
     require("text trim unicode", trim("  猫  ") == "猫")
 }
 
+fn has_value(view: Option[[]i64], expected: i64) -> bool {
+    return match view {
+        Some(slot) => slot[0] == expected,
+        None => false,
+    }
+}
+
 fn test_collections() -> void {
-    let values = Vec[i64].new()
+    let mut values = Vec[i64].new()
     values.push(3)
     values.push(1)
     values.push(2)
-    require("vec first last", values.first() == Some(3) && values.last() == Some(2))
+    require("vec first last", has_value(values.first(), 3) && has_value(values.last(), 2))
     values.sort_by(ascending)
-    require("vec sort", values.get(0) == Some(1) && values.get(2) == Some(3))
+    require("vec sort", values[0] == 1 && values[2] == 3)
     require("vec fold", values.fold[i64](0, add) == 6)
     require("vec filter", values.filter(is_even).len() == 1)
-    require("vec map", values.map[i64](double).first() == Some(2))
+    let doubled = values.map[i64](double)
+    require("vec map", has_value(doubled.first(), 2))
     require("vec map text", join(values.map[String](to_text), ",") == "1,2,3")
 
-    let reversed = values.clone()
+    let mut reversed = values.clone()
     reversed.reverse()
-    require("vec reverse", reversed.get(0) == Some(3))
+    require("vec reverse", reversed[0] == 3)
     require("vec remove", values.remove(0) == Some(1) && values.len() == 2)
     require("vec swap remove", values.swap_remove(0) == Some(2))
     values.push(9)
-    let extended = Vec[i64].new()
-    extended.extend(values)
+    let mut extended = Vec[i64].new()
+    extended.extend(move values)
     require("vec extend", extended.len() == 2)
-    extended.extend(extended)
-    require("vec self extend", extended.len() == 4 && extended.get(0) == Some(3) &&
-        extended.get(1) == Some(9) && extended.get(2) == Some(3) && extended.get(3) == Some(9))
+    extended.extend(extended.clone())
+    require("vec extend clone", extended.len() == 4 && extended[0] == 3 &&
+        extended[1] == 9 && extended[2] == 3 && extended[3] == 9)
 
-    let map = HashMap[String, i64].new()
+    let mut map = HashMap[String, i64].new()
     map.insert("a", 1)
     map.insert("b", 2)
-    require("map get", map.get("a") == Some(1))
+    require("map get", has_value(map.get("a"), 1))
     require("map get or insert existing", map.get_or_insert("a", 99) == 1)
     require("map get or insert new", map.get_or_insert("c", 3) == 3)
     require("map keys", map.keys().len() == 3)
     require("map values", map.values().len() == 3)
     map.remove("b")
     require("map remove", map.len() == 2 && !map.contains("b"))
-    let sized = HashMap[String, i64].with_capacity(32)
+    let mut sized = HashMap[String, i64].with_capacity(32)
     sized.insert("x", 1)
-    require("map with capacity", sized.get("x") == Some(1))
-    sized.destroy()
-    map.destroy()
+    require("map with capacity", has_value(sized.get("x"), 1))
+    sized.drop()
+    map.drop()
 
-    let set = HashSet[i64].with_capacity(4)
+    let mut set = HashSet[i64].with_capacity(4)
     require("set insert new", set.insert(1))
     require("set insert duplicate", !set.insert(1))
     set.insert(2)
@@ -223,8 +240,8 @@ fn test_collections() -> void {
     require("set iteration", set.iter_len() == 2)
     let mut total = 0
     let mut count = 0
-    for value in set {
-        total += value
+    for index in 0..set.iter_len() {
+        total += set.iter_get(index)
         count += 1
     }
     require("set for loop", count == 2 && total == 3)
@@ -232,32 +249,32 @@ fn test_collections() -> void {
     require("set remove", set.remove(2) && !set.contains(2))
     set.clear()
     require("set clear", set.is_empty() && set.iter_len() == 0)
-    set.destroy()
+    set.drop()
 
-    let wide = HashSet[u64].create()
+    let mut wide = HashSet[u64].create()
     wide.insert(18446744073709551615)
     require("hash u64 key", wide.contains(18446744073709551615))
-    wide.destroy()
-    let signed = HashMap[i32, i64].create()
+    wide.drop()
+    let mut signed = HashMap[i32, i64].create()
     signed.insert((-7).truncate[i32](), 7)
-    require("hash i32 key", signed.get((-7).truncate[i32]()) == Some(7))
-    signed.destroy()
-    let unsigned = HashMap[u32, i64].create()
+    require("hash i32 key", has_value(signed.get((-7).truncate[i32]()), 7))
+    signed.drop()
+    let mut unsigned = HashMap[u32, i64].create()
     unsigned.insert(7.truncate[u32](), 7)
-    require("hash u32 key", unsigned.get(7.truncate[u32]()) == Some(7))
-    unsigned.destroy()
-    let sizes = HashMap[usize, i64].create()
+    require("hash u32 key", has_value(unsigned.get(7.truncate[u32]()), 7))
+    unsigned.drop()
+    let mut sizes = HashMap[usize, i64].create()
     sizes.insert(9.lossy_to[usize](), 9)
-    require("hash usize key", sizes.get(9.lossy_to[usize]()) == Some(9))
-    sizes.destroy()
-    let signed_sizes = HashMap[isize, i64].create()
+    require("hash usize key", has_value(sizes.get(9.lossy_to[usize]()), 9))
+    sizes.drop()
+    let mut signed_sizes = HashMap[isize, i64].create()
     signed_sizes.insert((-9).lossy_to[isize](), 9)
-    require("hash isize key", signed_sizes.get((-9).lossy_to[isize]()) == Some(9))
-    signed_sizes.destroy()
-    let flags = HashSet[bool].create()
+    require("hash isize key", has_value(signed_sizes.get((-9).lossy_to[isize]()), 9))
+    signed_sizes.drop()
+    let mut flags = HashSet[bool].create()
     flags.insert(true)
     require("hash bool key", flags.contains(true) && !flags.contains(false))
-    flags.destroy()
+    flags.drop()
 }
 
 fn test_math() -> void {
@@ -287,31 +304,26 @@ fn test_binary() -> void {
     require("crc32", crc32_str("hello") == 907060870)
 
     let hello = Bytes.from_str("hello") catch { return }
-    defer hello.destroy()
-    require("bytes to slice str", (hello.to_slice_str() catch { "" }) == "hello")
+    require("bytes borrowed slice", hello.as_slice().len() == 5 && hello.as_slice()[0] == 104)
     require("bytes to str", (hello.to_str() catch { "" }) == "hello")
 
-    let view = ByteString.from_bytes(hello)
+    let view = ByteString.from_bytes(move hello)
     require("bytestring from bytes", view.len() == 5)
     let round = view.to_bytes() catch { return }
-    defer round.destroy()
     require("bytestring to bytes", (round.to_str() catch { "" }) == "hello")
 
     require("sha256 string", sha256_hex("hello") ==
         "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824")
-    require("sha256 bytes buf", sha256_hex_bytes_buf(hello) == sha256_hex("hello"))
+    require("sha256 bytes buf", sha256_hex_bytes_buf(move round) == sha256_hex("hello"))
 
     let key = Bytes.from_str("key") catch { return }
-    defer key.destroy()
     let message = Bytes.from_str("The quick brown fox jumps over the lazy dog") catch { return }
-    defer message.destroy()
-    require("hmac bytes buf", hmac_sha256_hex_bytes_buf(key, message) ==
+    require("hmac bytes buf", hmac_sha256_hex_bytes_buf(move key, move message) ==
         "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")
-    require("blake3 bytes buf", blake3_hex_bytes_buf(hello) == blake3_hex("hello"))
+    require("blake3 bytes", blake3_hex_bytes(view) == blake3_hex("hello"))
 
     let random = random_bytes(32) catch { return }
-    require("random bytes buf", sha256_hex_bytes_buf(random).len() == 64)
-    random.destroy()
+    require("random bytes buf", sha256_hex_bytes_buf(move random).len() == 64)
 }
 
 fn main() -> void {

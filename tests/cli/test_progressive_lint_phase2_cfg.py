@@ -1,6 +1,7 @@
 """End-to-end regressions for progressive lint on typed HIR, CFG and PIR."""
 
-from collections import Counter
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -27,7 +28,7 @@ class ProgressiveLintPhase2Tests(CliTest):
     def invoke(self, path, *options, status=0, format="json", compiler=COMPILER, env=None, timeout=180):
         proc = subprocess.run(
             [compiler, "lint", f"--format={format}", "--no-baseline", *options, path],
-            cwd=self.work, env=env, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+            cwd=self.work, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout,
         )
         tail = "\n".join((proc.stdout + "\n" + proc.stderr).splitlines()[-80:])[-12_000:]
         self.assertEqual(proc.returncode, status, tail)
@@ -229,7 +230,7 @@ class ProgressiveLintPhase2Tests(CliTest):
                 return count
             }
         """)
-        output = self.run_command([COMPILER, "check", "--format=json", self.work], cwd=self.work)
+        output = self.run_command([COMPILER, "check", "--format=json", self.work], cwd=ROOT)
         target, = json.loads(output)["targets"]
         codes = [item["code"] for item in target["lints"]]
         self.assertCountEqual([code for code in codes if code in {"W0103", "W0108"}], ["W0103", "W0108"])
@@ -248,7 +249,9 @@ class ProgressiveLintPhase2Tests(CliTest):
             + lsp_frame("shutdown", request_id=3)
             + lsp_frame("exit")
         )
-        proc = subprocess.run([COMPILER, "lsp"], input=session, cwd=self.work, capture_output=True, timeout=180)
+        # Keep inherited working directories outside the fixture on Windows.
+        # run drains the pipes and reaps the server, including on timeout.
+        proc = subprocess.run([COMPILER, "lsp"], input=session, cwd=ROOT, capture_output=True, timeout=180)
         self.assertEqual(proc.returncode, 0, proc.stderr.decode()[-12000:])
         messages = list(lsp_responses(proc.stdout))
         published, = [msg for msg in messages if msg.get("method") == "textDocument/publishDiagnostics"]
@@ -439,6 +442,7 @@ fn assertion_test() { builtin.assert(true) }
 
     def test_blocking_foreign_call_requires_a_suspending_caller(self):
         path = self.source("""
+            import std.bytes.bytesize.{ByteSize}
             import std.fs.{OsFs}
 
             extern "C" fn sleep(seconds: u32) -> u32
@@ -458,7 +462,7 @@ fn assertion_test() { builtin.assert(true) }
             }
             @io
             pub fn reads_file(fs: OsFs) -> i64 {
-                let text = fs.read_to_string("input", 1024) catch { "" }
+                let text = fs.read_to_string("input", ByteSize.b(1024)) catch { "" }
                 let result = select { tick_ns(1) => 1, canceled => 2 }
                 return text.len() + result
             }
@@ -490,7 +494,7 @@ fn assertion_test() { builtin.assert(true) }
 
     def test_loop_allocation_checks_pir_escape_and_managed_scope(self):
         path = self.source("""
-            import std.mem.{ArenaMgr}
+            import std.mem.{ByteSize, ArenaMgr}
             struct Node { id: i64 }
 
             pub fn unmanaged() -> i64 {
@@ -527,7 +531,7 @@ fn assertion_test() { builtin.assert(true) }
             }
             @io
             pub fn managed() -> i64 {
-                let arena = ArenaMgr.create(4096)
+                let arena = ArenaMgr.create(ByteSize.b(4096))
                 defer arena.destroy()
                 let mut total = 0
                 with (mem: arena) {
@@ -563,6 +567,9 @@ fn assertion_test() { builtin.assert(true) }
         """)
         path = fixture.rename(sdk / "core" / fixture.name)
         env = dict(os.environ, KEEL_INSTALLED_ROOT=str(ROOT))
+        if os.name == "nt":
+            # Other DLLs may still live beside the original compiler.
+            env["PATH"] = os.pathsep.join(filter(None, (str(COMPILER.parent), env.get("PATH"))))
         for options in ((), ("--perf-hints",)):
             report = json.loads(self.invoke(path, *options, compiler=compiler, env=env))
             self.assertEqual(report["errors"], [])
@@ -654,19 +661,39 @@ fn assertion_test() { builtin.assert(true) }
         self.assertEqual(len({item["id"] for item in findings}), 32)
 
     def test_agent_preset_stays_quiet_on_std(self):
-        standard = ROOT / "std"
-        report = json.loads(self.invoke(standard, "--preset=agent", status=1, timeout=900))
-        # Directory discovery includes these API reference examples.
-        references = {
-            "collections/btree/btree_contract.kova", "collections/lru/lru_contract.kova",
-            "iter/generic/iterator_contract.kova", "sync/rwlock/rwlock_reference.kova",
-            "unicode/text/text_reference.kova",
-        }
-        failed = {Path(item["file"]).relative_to(standard).as_posix() for item in report["errors"]}
-        self.assertLessEqual(failed, references)
-        targets = [path for path in standard.rglob("*.kova") if path.name != "mod.kova"]
-        self.assertEqual(report["checked"], len(targets))
-        phase_two = [item for item in report["warnings"] if item["code"] in PHASE_TWO]
+        # Each entry rebuilds its import graph. Keep siblings in one invocation
+        # so package diagnostics are deduplicated by the lint driver.
+        groups = defaultdict(list)
+        for path in sorted((ROOT / "std").rglob("*.kova")):
+            if path.name != "mod.kova":
+                groups[path.parent].append(path)
+
+        # Leave CPU and memory for other CTest jobs on shared runners.
+        cores = os.cpu_count() or 1
+        shared = os.name == "nt" or "CI" in os.environ or cores <= 4
+        workers = min(cores, 2 if shared else 6)
+        package_timeout = 600
+
+        def lint_group(paths):
+            proc = subprocess.run(
+                [COMPILER, "lint", "--format=json", "--no-baseline", "--preset=agent", *paths],
+                cwd=ROOT, capture_output=True, encoding="utf-8", errors="replace", timeout=package_timeout,
+            )
+            self.assertIn(proc.returncode, (0, 1), (paths, proc.stderr[-12000:]))
+            report = json.loads(proc.stdout)
+            self.assertEqual(report["errors"], [], paths)
+            self.assertEqual(report["checked"], len(paths))
+            self.assertCountEqual([Path(item["path"]) for item in report["targets"]], paths)
+            denied = any(w["denied"] and w["ack_status"] == "unacked" for w in report["warnings"])
+            self.assertEqual(proc.returncode, int(denied), paths)
+            return proc.returncode, report["warnings"]
+
+        # Start large packages first and bound concurrent compiler memory.
+        batches = sorted(groups.values(), key=len, reverse=True)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lint_group, batches))
+        self.assertIn(1, [status for status, _ in results])
+        phase_two = [item for _, warnings in results for item in warnings if item["code"] in PHASE_TWO]
         self.assertFalse([item["code"] for item in phase_two if item["denied"]])
-        self.assertLessEqual(len(phase_two), report["checked"] // 10,
+        self.assertLessEqual(len(phase_two), sum(map(len, batches)) // 10,
                              Counter(item["code"] for item in phase_two))

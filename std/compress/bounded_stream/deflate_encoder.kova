@@ -2,7 +2,7 @@
 
 package std.compress.bounded_stream.deflate_stream
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 
 const BOUNDED_ENCODE_MAX_WINDOW: i64 = 32768
@@ -21,7 +21,6 @@ struct BoundedLengthCode {
 }
 
 struct BoundedEmitWriter {
-    output: ByteBuffer,
     limit: i64,
     bits: u64,
     count: i64,
@@ -160,27 +159,26 @@ fn bounded_emit_hash(input: ByteString, index: i64) -> i64 {
 }
 
 impl BoundedEmitWriter {
-    fn create(output: ByteBuffer, limit: i64) -> BoundedEmitWriter {
+    fn create(limit: i64) -> BoundedEmitWriter {
         return BoundedEmitWriter {
-            output: output,
             limit: limit,
             bits: 0,
             count: 0,
         }
     }
 
-    fn push_byte(mut self, byte: u8)
+    fn push_byte(mut self, mut output: Bytes, byte: u8)
     -> Result[void, BoundedError] {
-        if self.output.len() >= self.limit {
+        if output.len() >= self.limit {
             return Err(BoundedError.CompressedLimitExceeded)
         }
-        self.output.push_byte(byte) catch {
+        output.push_byte(byte) catch {
             return Err(BoundedError.AllocationFailed)
         }
         return Ok(void)
     }
 
-    fn write_bits(mut self, value: u64, width: i64)
+    fn write_bits(mut self, mut output: Bytes, value: u64, width: i64)
     -> Result[void, BoundedError] {
         if width < 0 || width > 32 {
             return Err(BoundedError.InvalidArgument)
@@ -192,24 +190,24 @@ impl BoundedEmitWriter {
         self.bits |= (value & mask) << builtin.bitcast[u64](self.count)
         self.count += width
         while self.count >= 8 {
-            try self.push_byte(builtin.truncate[u8](self.bits & 255))
+            try self.push_byte(mut output, builtin.truncate[u8](self.bits & 255))
             self.bits >>= 8
             self.count -= 8
         }
         return Ok(void)
     }
 
-    fn write_code(mut self, code: BoundedFixedCode)
+    fn write_code(mut self, mut output: Bytes, code: BoundedFixedCode)
     -> Result[void, BoundedError] {
         let reversed = bounded_emit_reverse_bits(builtin.bitcast[u64](code.code), code.width)
-        return self.write_bits(reversed, code.width)
+        return self.write_bits(mut output, reversed, code.width)
     }
 
-    fn finish(mut self)
+    fn finish(mut self, mut output: Bytes)
     -> Result[void, BoundedError] {
         let padding = (8 - self.count % 8) % 8
         if padding != 0 {
-            try self.write_bits(0, padding)
+            try self.write_bits(mut output, 0, padding)
         }
         return Ok(void)
     }
@@ -219,16 +217,16 @@ impl BoundedEmitWriter {
 // and `limit` is checked before every output byte reaches the caller's buffer.
 pub fn bounded_emit_fixed(
     input: ByteString,
-    output: ByteBuffer,
+    mut output: Bytes,
     window: i64,
     limit: i64,
 ) -> Result[void, BoundedError] {
     if window < 0 || window > BOUNDED_ENCODE_MAX_WINDOW || limit < 0 {
         return Err(BoundedError.InvalidArgument)
     }
-    let mut writer = BoundedEmitWriter.create(output, limit)
-    try writer.write_bits(1, 1)
-    try writer.write_bits(1, 2)
+    let mut writer = BoundedEmitWriter.create(limit)
+    try writer.write_bits(mut output, 1, 1)
+    try writer.write_bits(mut output, 1, 2)
     let mut head: [4096]i64 = [0; 4096]
     let size = input.len()
     let mut position = 0
@@ -263,17 +261,19 @@ pub fn bounded_emit_fixed(
         let mut advance = 1
         if best_length >= 3 {
             let length_code = try bounded_emit_encoded_length(best_length)
-            try writer.write_code(try bounded_emit_fixed_literal(length_code.symbol))
+            try writer.write_code(mut output, try bounded_emit_fixed_literal(length_code.symbol))
             if length_code.extra_bits > 0 {
                 try writer.write_bits(
+                    mut output,
                     builtin.bitcast[u64](length_code.extra_value),
                     length_code.extra_bits,
                 )
             }
             let distance_code = try bounded_emit_encoded_distance(best_distance)
-            try writer.write_code(try bounded_emit_fixed_distance(distance_code.symbol))
+            try writer.write_code(mut output, try bounded_emit_fixed_distance(distance_code.symbol))
             if distance_code.extra_bits > 0 {
                 try writer.write_bits(
+                    mut output,
                     builtin.bitcast[u64](distance_code.extra_value),
                     distance_code.extra_bits,
                 )
@@ -283,7 +283,7 @@ pub fn bounded_emit_fixed(
             let value = builtin.to[i64](input.at(position) ?? {
                 return Err(BoundedError.Truncated)
             })
-            try writer.write_code(try bounded_emit_fixed_literal(value))
+            try writer.write_code(mut output, try bounded_emit_fixed_literal(value))
         }
 
         let end = position + advance
@@ -295,6 +295,6 @@ pub fn bounded_emit_fixed(
             position += 1
         }
     }
-    try writer.write_code(try bounded_emit_fixed_literal(256))
-    return writer.finish()
+    try writer.write_code(mut output, try bounded_emit_fixed_literal(256))
+    return writer.finish(mut output)
 }

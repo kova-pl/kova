@@ -42,7 +42,7 @@ else
     exit 1
 fi
 
-BUILD_TMP=$(mktemp -d "${TMPDIR:-/tmp}/keel-dwu-045.XXXXXX")
+BUILD_TMP=$(mktemp -d "${ROOT}/std/keel-dwu-045.XXXXXX")
 
 cleanup() {
     if [ -d "$BUILD_TMP" ]; then
@@ -114,9 +114,10 @@ run_private_fixture tests/dwu/045/try_upgrade_gate.kova '/^package / { next } { 
 run_private_fixture tests/dwu/045/constructor_rollback.kova '
     /^package / { next }
     {
-        replaced += sub(/unsafe [{] keel_sync_completion_create[(][)] [}]/, "0 as i64")
+        replaced += sub(/unsafe [{] keel_sync_completion_create[(][)] [}]/, "test_completion(counter)")
         sub(/fn create[(][)] -> (SpinGate|AdmissionProbe)/, "fn create(counter: i64) -> " (index($0, "SpinGate") ? "SpinGate" : "AdmissionProbe"))
-        sub(/fn create[(]initial: T[)]/, "fn create(initial: T, counter: i64)")
+        sub(/fn new[(]move initial: T[)]/, "fn new(move initial: T, counter: i64)")
+        sub(/RwLock\[T\][.]new[(]move initial[)]/, "RwLock[T].new(move initial, 0)")
         sub(/SpinGate[.]create[(][)]/, "SpinGate.create(counter)")
         sub(/AdmissionProbe[.]create[(][)]/, "AdmissionProbe.create(counter)")
         if ($0 ~ /__alloc_state[(]sizeof\[(GateWords|AdmissionProbe|SelectCompletionArm|RwLockState)\]/) {
@@ -134,8 +135,8 @@ run_private_fixture tests/dwu/045/constructor_rollback.kova '
 run_private_fixture tests/dwu/045/wait_setup_failure.kova '
     /^package / { next }
     {
-        replaced += sub(/record[.]completion[.]wait_until[(]deadline_ns[)]/,
-                        "fail_wait_setup(record.completion, deadline_ns)")
+        replaced += sub(/record[.]completion[.]wait_until[(]explicit[)]/,
+                        "fail_wait_setup(record.completion, explicit)")
         print
     }
     END { if (replaced != 2) exit 1 }

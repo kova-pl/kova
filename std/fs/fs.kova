@@ -2,11 +2,12 @@
 
 package std.fs
 
-import std.bytes.{ByteBuffer, Bytes}
-import std.fs.capability.{DirEntry, FileKind, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
+import std.bytes.bytesize.{ByteSize}
+import std.bytes.{Bytes}
+import std.fs.capability.{DirEntry, FileKind, FsErr, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
-import std.io.{BufReader, BufWriter, IoErr, Reader, Writer, io_copy}
+import std.io.{BufReader, BufWriter, IoErr, Reader, Writer, io_copy, read_append}
 
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -14,8 +15,6 @@ extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_temp_dir(fs: i64) -> String
-@cfg(target_family: "native")
-extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes_handle: i64) -> i64
 @cfg(target_family: "native")
@@ -59,20 +58,6 @@ extern "C" fn keel_fs_stream_dir_destroy(snapshot: i64) -> void
 @cfg(target_family: "native")
 extern "C" fn keel_fs_stream_close(file: i64) -> i64
 
-pub enum FsErr {
-    NotFound,
-    PermissionDenied,
-    InvalidPath,
-    LimitExceeded,
-    ReadOnly,
-    Other,
-    Closed,
-    InvalidOptions,
-    AlreadyExists,
-    NotAFile,
-    NotADirectory,
-}
-
 @cfg(target_family: "native")
 fn fs_error(status: i64) -> FsErr {
     // KEEL_IO_* in rt_io.h and streaming-specific statuses in the native filesystem runtime.
@@ -87,6 +72,7 @@ fn fs_error(status: i64) -> FsErr {
         12 => FsErr.AlreadyExists,
         13 => FsErr.NotAFile,
         14 => FsErr.NotADirectory,
+        15 => FsErr.InvalidData,
         _ => FsErr.Other,
     }
 }
@@ -118,6 +104,7 @@ impl OsFs {
     }
 
     pub fn open(root: String) -> Result[OsFs, FsErr] {
+        if has_nul(root) { return Err(FsErr.InvalidPath) }
         let handle = unsafe { keel_fs_os_open(root) }
         if handle == 0 {
             return Err(fs_error(unsafe { keel_fs_os_last_err() }))
@@ -126,6 +113,7 @@ impl OsFs {
     }
 
     pub fn mkdir_all(self, path: String) -> Result[void, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
         return fs_result(unsafe { keel_fs_os_mkdir_all(self.handle.raw(), path) })
     }
 
@@ -144,7 +132,16 @@ impl OsFs {
     }
 
     pub fn write_atomic(self, path: String, content: String) -> Result[void, FsErr] {
-        return fs_result(unsafe { keel_fs_os_write_atomic(self.handle.raw(), path, content) })
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        return self.write_slice(path, content.as_bytes())
+    }
+
+    fn write_slice(self, path: String, data: []u8) -> Result[void, FsErr] {
+        // The native writer requires a non-null handle even for empty files.
+        let mut bytes = Bytes.try_with_capacity(if data.len() == 0 { 1 } else { data.len() }) catch { return Err(FsErr.LimitExceeded) }
+        defer bytes.drop()
+        bytes.append_bytes(data) catch { return Err(FsErr.LimitExceeded) }
+        return self.write_bytes_atomic(path, mut bytes)
     }
 
     pub fn write_all(self, path: String, content: String) -> Result[void, FsErr] {
@@ -152,12 +149,15 @@ impl OsFs {
     }
 
     // Preserves every byte, including embedded NUL bytes.
-    pub fn write_bytes_atomic(self, path: String, data: Bytes) -> Result[void, FsErr] {
+    pub fn write_bytes_atomic(self, path: String, mut data: Bytes) -> Result[void, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
         return fs_result(unsafe { keel_fs_os_write_bytes_atomic(self.handle.raw(), path, data.runtime_handle()) })
     }
 
-    pub fn read_to_string(self, path: String, max_bytes: i64) -> Result[String, FsErr] {
-        let content = unsafe { keel_fs_os_read_string(self.handle.raw(), path, max_bytes) }
+    pub fn read_to_string(self, path: String, max_bytes: ByteSize) -> Result[String, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
+        let Some(max) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(FsErr.LimitExceeded) }
+        let content = unsafe { keel_fs_os_read_string(self.handle.raw(), path, max) }
         let status = unsafe { keel_fs_os_last_err() }
         if status != 0 {
             return Err(fs_error(status))
@@ -166,16 +166,17 @@ impl OsFs {
     }
 
     // The caller owns the returned buffer. A file over max_bytes is an error.
-    pub fn read_bytes(self, rel_path: String, max_bytes: i64) -> Result[Bytes, FsErr] {
-        if max_bytes < 0 { return Err(FsErr.LimitExceeded) }
+    pub fn read_bytes(self, rel_path: String, max_bytes: ByteSize) -> Result[Bytes, FsErr] {
+        if has_nul(rel_path) { return Err(FsErr.InvalidPath) }
+        let Some(max) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(FsErr.LimitExceeded) }
         let path_len = builtin.lossy_to[usize](rel_path.len())
-        let count_buffer = Bytes.with_capacity(sizeof(max_bytes)) catch { return Err(FsErr.Other) }
-        defer count_buffer.destroy()
+        let count_buffer = Bytes.try_with_capacity(sizeof(max)) catch { return Err(FsErr.Other) }
+        defer count_buffer.drop()
         let count = unsafe { builtin.ptr_cast[*mut usize](keel_bytes_data(count_buffer.runtime_handle())) }
-        let limit = if max_bytes < 9223372036854775807 { max_bytes + 1 } else { max_bytes }
+        let limit = max.saturating_add(1)
         let mut capacity = if limit < 4096 { limit } else { 4096 }
         while true {
-            let buffer = Bytes.with_capacity(capacity) catch { return Err(FsErr.Other) }
+            let mut buffer = Bytes.try_with_capacity(capacity) catch { return Err(FsErr.Other) }
             let handle = buffer.runtime_handle()
             let status = unsafe {
                 keel_osfs_read_at_bytes(
@@ -189,27 +190,28 @@ impl OsFs {
                 )
             }
             if status != 0 {
-                buffer.destroy()
+                buffer.drop()
                 return Err(fs_error(builtin.to[i64](status)))
             }
             let size = builtin.lossy_to[i64](unsafe { *count })
-            if size > max_bytes {
-                buffer.destroy()
+            if size > max {
+                buffer.drop()
                 return Err(FsErr.LimitExceeded)
             }
             if size < capacity || capacity == limit {
-                unsafe { keel_bytes_commit(handle, size) }
+                buffer.set_len(size)
                 return Ok(buffer)
             }
             // Retry from offset zero so replacement between calls cannot
             // splice together bytes read from different files.
-            buffer.destroy()
+            buffer.drop()
             capacity = if capacity <= limit / 2 { capacity * 2 } else { limit }
         }
         return Err(FsErr.Other)
     }
 
     pub fn remove(self, path: String) -> Result[void, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
         return fs_result(unsafe { keel_fs_os_remove(self.handle.raw(), path) })
     }
 
@@ -228,14 +230,15 @@ impl OsFs {
         return unsafe { keel_fs_os_is_dir(self.handle.raw(), path) } != 0
     }
 
-    pub fn copy(self, src_path: String, dst_path: String, max_bytes: i64) -> Result[void, FsErr] {
-        let data = try self.read_bytes(src_path, max_bytes)
-        defer data.destroy()
-        return self.write_bytes_atomic(dst_path, data)
+    pub fn copy(self, src_path: String, dst_path: String, max_bytes: ByteSize) -> Result[void, FsErr] {
+        if has_nul(dst_path) { return Err(FsErr.InvalidPath) }
+        let mut data = try self.read_bytes(src_path, max_bytes)
+        defer data.drop()
+        return self.write_bytes_atomic(dst_path, mut data)
     }
 
     fn valid_relative(self, path: String) -> bool {
-        if path == "" {
+        if has_nul(path) || path == "" {
             return false
         }
         if unsafe { keel_str_byte_at(path, 0) } == 47 {
@@ -282,6 +285,7 @@ impl File {
     // Opens a relative path. A read-only "." opens the capability root.
     // Rooted streams reject symlinks in every path component.
     pub fn open(fs: OsFs, path: String, options: OpenOptions) -> Result[File, FsErr] {
+        if has_nul(path) { return Err(FsErr.InvalidPath) }
         if !options.is_valid() || options.follow_symlinks {
             return Err(FsErr.InvalidOptions)
         }
@@ -299,26 +303,26 @@ impl File {
 
     // Reads up to max_bytes. The caller owns the returned buffer.
     // An empty buffer for a positive request marks EOF.
-    pub fn read(self, max_bytes: i64) -> Result[Bytes, FsErr] {
+    pub fn read_bytes(self, max_bytes: ByteSize) -> Result[Bytes, FsErr] {
         return self.read_offset(-1, max_bytes)
     }
 
     // Reads without advancing the sequential cursor.
-    pub fn pread(self, offset: u64, max_bytes: i64) -> Result[Bytes, FsErr] {
+    pub fn pread(self, offset: u64, max_bytes: ByteSize) -> Result[Bytes, FsErr] {
         if offset > 9223372036854775807 { return Err(FsErr.LimitExceeded) }
         return self.read_offset(builtin.lossy_to[i64](offset), max_bytes)
     }
 
-    fn read_offset(self, offset: i64, max_bytes: i64) -> Result[Bytes, FsErr] {
-        if max_bytes < 0 { return Err(FsErr.LimitExceeded) }
+    fn read_offset(self, offset: i64, max_bytes: ByteSize) -> Result[Bytes, FsErr] {
+        let Some(max) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(FsErr.LimitExceeded) }
         // Match the maximum single native transfer size.
-        let capacity = file_read_capacity(max_bytes)
-        let buffer = Bytes.owned_with_capacity(capacity) catch { return Err(FsErr.Other) }
+        let capacity = file_read_capacity(max)
+        let mut buffer = Bytes.try_with_capacity(capacity) catch { return Err(FsErr.Other) }
         let count = unsafe {
             keel_fs_stream_read(self.handle.raw(), offset, capacity, buffer.runtime_handle())
         }
         if count < 0 {
-            buffer.destroy()
+            buffer.drop()
             return Err(fs_error(-count))
         }
         buffer.set_len(count)
@@ -326,30 +330,31 @@ impl File {
     }
 
     /// Append up to max_bytes from the sequential cursor into dst.
-    pub fn read_into(self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
+    pub fn read_into(self, mut dst: Bytes, max_bytes: ByteSize) -> Result[i64, IoErr] {
+        let Some(max) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(IoErr.InvalidInput) }
         let mut view = FileIoView { handle: self.handle }
-        return view.read(dst, max_bytes)
+        return Ok(builtin.lossy_to[i64](try read_append(mut view, mut dst, max)))
     }
 
     // Writes at the current cursor, or at EOF when opened with append.
     // Writes can be short. The returned count is the number of bytes written.
-    pub fn write(self, data: Bytes) -> Result[i64, FsErr] {
-        return self.write_offset(-1, data)
+    pub fn write_buffer(self, mut data: Bytes) -> Result[i64, FsErr] {
+        return self.write_offset(-1, mut data)
     }
 
     // Writes at offset without advancing the cursor, even in append mode.
-    pub fn pwrite(self, offset: u64, data: Bytes) -> Result[i64, FsErr] {
+    pub fn pwrite(self, offset: u64, mut data: Bytes) -> Result[i64, FsErr] {
         if offset > 9223372036854775807 { return Err(FsErr.LimitExceeded) }
-        return self.write_offset(builtin.lossy_to[i64](offset), data)
+        return self.write_offset(builtin.lossy_to[i64](offset), mut data)
     }
 
     // Atomically selects EOF for this write. Appending leaves the sequential
     // cursor unchanged, including write() calls made in append mode.
-    pub fn append(self, data: Bytes) -> Result[i64, FsErr] {
-        return self.write_offset(-2, data)
+    pub fn append(self, mut data: Bytes) -> Result[i64, FsErr] {
+        return self.write_offset(-2, mut data)
     }
 
-    fn write_offset(self, offset: i64, data: Bytes) -> Result[i64, FsErr] {
+    fn write_offset(self, offset: i64, mut data: Bytes) -> Result[i64, FsErr] {
         let count = unsafe { keel_fs_stream_write(self.handle.raw(), offset, data.runtime_handle()) }
         if count < 0 { return Err(fs_error(-count)) }
         return Ok(count)
@@ -372,7 +377,7 @@ impl File {
     }
 
     // Takes a fresh bounded snapshot of the open directory. The caller owns
-    // the returned iterator and must consume it with destroy().
+    // the returned iterator and may consume it early with drop().
     pub fn readdir(self, max_entries: i64) -> Result[ReadDir, FsErr] {
         let snapshot = unsafe { keel_fs_stream_readdir(self.handle.raw(), max_entries) }
         if snapshot < 0 { return Err(fs_error(-snapshot)) }
@@ -382,7 +387,7 @@ impl File {
         for index in 0..count {
             let name = unsafe { keel_fs_stream_dir_name(snapshot, index) }
             if name.len() == 0 {
-                builder.destroy()
+                builder.drop()
                 return Err(FsErr.InvalidPath)
             }
             let kind = match unsafe { keel_fs_stream_dir_kind(snapshot, index) } {
@@ -394,22 +399,25 @@ impl File {
             // The foreign string borrows the snapshot's storage.
             let owned = name + ""
             if !builder.try_push(DirEntry { name: owned, kind: kind }) {
-                builder.destroy()
+                builder.drop()
                 return Err(FsErr.LimitExceeded)
             }
         }
         return Ok(builder.finish())
     }
 
-    /// Close the file, discarding any OS error.
-    pub fn destroy(move self) -> void {
-        (move self).close() catch {}
-    }
-
     // Consumes the handle even when the OS reports an error during close.
     pub fn close(move self) -> Result[void, FsErr] {
         let File { handle: handle } = move self
         return fs_result(-(unsafe { keel_fs_stream_close(handle.raw()) }))
+    }
+}
+
+@cfg(target_family: "native")
+impl Drop for File {
+    /// Close the file, discarding any OS error.
+    fn drop(move self) -> void {
+        (move self).close() catch {}
     }
 }
 
@@ -429,15 +437,17 @@ fn file_io_error(error: FsErr) -> IoErr {
 
 @cfg(target_family: "native")
 impl Reader for File {
-    pub fn read(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
-        return self.read_into(dst, max_bytes)
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        let mut view = FileIoView { handle: self.handle }
+        return view.read(dst)
     }
 }
 
 @cfg(target_family: "native")
 impl Writer for File {
-    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
-        return Ok(self.write(src) catch error { return Err(file_io_error(error)) })
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        let mut view = FileIoView { handle: self.handle }
+        return view.write(src)
     }
 
     /// File writes already reach the OS. Use fsync or fdatasync to request durability.
@@ -445,7 +455,7 @@ impl Writer for File {
 }
 
 // Private, non-owning views let the existing generic IO algorithms operate
-// without copying a File owner or resolving File.read instead of Reader.read.
+// without copying a File owner.
 // Views never escape the owning buffered wrapper or the io_copy_files call.
 /// Implementation view for generic IO monomorphization. Its handle and all
 /// constructors remain private; obtain an owning BufFileReader/BufFileWriter.
@@ -455,39 +465,40 @@ pub struct FileIoView {
 }
 
 @cfg(target_family: "native")
+fn file_transfer(handle: i64, address: usize, size: i64, writing: bool) -> Result[usize, IoErr] {
+    if size == 0 { return Ok(0) }
+    // rt.collections.bytes.Bytes is repr(C). stream_transfer only
+    // borrows data, length and capacity until its blocking job completes.
+    // Never commit, resize or release this stack descriptor.
+    let n = builtin.lossy_to[usize](size)
+    let header: [5]usize = [address, if writing { n } else { 0 }, n, 0, 0]
+    let words = header[..]
+    let buffer = builtin.lossy_to[i64](builtin.addr(words.as_ptr()))
+    let count = unsafe {
+        if writing { keel_fs_stream_write(handle, -1, buffer) }
+        else { keel_fs_stream_read(handle, -1, size, buffer) }
+    }
+    if count < 0 { return Err(file_io_error(fs_error(-count))) }
+    return Ok(builtin.lossy_to[usize](count))
+}
+
+@cfg(target_family: "native")
 impl Reader for FileIoView {
-    pub fn read(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
-        if max_bytes < 0 { return Err(IoErr.InvalidInput) }
-        if max_bytes == 0 { return Ok(0) }
-        let capacity = file_read_capacity(max_bytes)
-        dst.reserve(capacity) catch { return Err(IoErr.Other) }
-        if dst.len() != 0 {
-            // Native reads write at the start; preserve an existing prefix.
-            let chunk = Bytes.owned_with_capacity(capacity) catch { return Err(IoErr.Other) }
-            defer chunk.destroy()
-            let count = try self.read(chunk, capacity)
-            dst.append_bytes(chunk) catch { return Err(IoErr.Other) }
-            return Ok(count)
-        }
-        let count = unsafe { keel_fs_stream_read(self.handle.raw(), -1, capacity, dst.runtime_handle()) }
-        if count < 0 { return Err(file_io_error(fs_error(-count))) }
-        dst.set_len(count)
-        return Ok(count)
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        return file_transfer(self.handle.raw(), builtin.addr(dst.as_ptr()), dst.len(), false)
     }
 }
 
 @cfg(target_family: "native")
 impl Writer for FileIoView {
-    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] {
-        let count = unsafe { keel_fs_stream_write(self.handle.raw(), -1, src.runtime_handle()) }
-        if count < 0 { return Err(file_io_error(fs_error(-count))) }
-        return Ok(count)
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        return file_transfer(self.handle.raw(), builtin.addr(src.as_ptr()), src.len(), true)
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
 }
 
-/// Owns a File and its BufReader buffer. Consume with destroy (also closes the
+/// Owns a File and its BufReader buffer. Consume with drop (also closes the
 /// file) or into_inner (frees the buffer and returns the File owner).
 @cfg(target_family: "native")
 @unique
@@ -500,41 +511,44 @@ pub struct BufFileReader {
 impl BufFileReader {
     pub fn new(move file: File, capacity: i64) -> BufFileReader {
         let buffered = BufReader[FileIoView].create(FileIoView { handle: file.handle }, capacity)
-        return BufFileReader { file: move file, buffered }
+        return BufFileReader { file: move file, buffered: move buffered }
     }
 
     @doc(hidden)
     pub fn create(move file: File, capacity: i64) -> BufFileReader { return BufFileReader.new(move file, capacity) }
 
     pub fn read_byte(mut self) -> Result[Option[u8], IoErr] { return self.buffered.read_byte() }
-    pub fn read_until(mut self, delim: u8, max_len: i64) -> Result[Option[ByteBuffer], IoErr] {
+    pub fn read_until(mut self, delim: u8, max_len: i64) -> Result[Option[Bytes], IoErr] {
         return self.buffered.read_until(delim, max_len)
     }
     pub fn read_line(mut self, max_len: i64) -> Result[Option[String], IoErr] {
         return self.buffered.read_line(max_len)
     }
-    pub fn read_exact(mut self, count: i64) -> Result[ByteBuffer, IoErr] { return self.buffered.read_exact(count) }
-    pub fn read_all(mut self, limit: i64) -> Result[ByteBuffer, IoErr] { return self.buffered.read_all(limit) }
+    pub fn read_exact(mut self, count: i64) -> Result[Bytes, IoErr] { return self.buffered.read_exact(count) }
+    pub fn read_all(mut self, limit: ByteSize) -> Result[Bytes, IoErr] { return self.buffered.read_all(limit) }
 
     /// Discards unread buffered bytes; the returned file retains its OS cursor,
     /// which may be ahead of the last byte delivered by this reader.
     pub fn into_inner(move self) -> File {
-        let BufFileReader { file: move file, buffered } = move self
-        buffered.destroy()
+        let BufFileReader { file: move file, buffered: move buffered } = move self
+        buffered.drop()
         return move file
     }
+}
 
-    pub fn destroy(move self) -> void { (move self).into_inner().destroy() }
+@cfg(target_family: "native")
+impl Drop for BufFileReader {
+    fn drop(move self) -> void { (move self).into_inner().drop() }
 }
 
 @cfg(target_family: "native")
 impl Reader for BufFileReader {
-    pub fn read(mut self, dst: ByteBuffer, max_bytes: i64) -> Result[i64, IoErr] {
-        return self.buffered.read(dst, max_bytes)
+    pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        return self.buffered.read(dst)
     }
 }
 
-/// Owns a File and its BufWriter buffer. destroy flushes best-effort and closes
+/// Owns a File and its BufWriter buffer. Drop flushes best-effort and closes
 /// the file; into_inner returns both the File and the explicit flush result.
 @cfg(target_family: "native")
 @unique
@@ -547,7 +561,7 @@ pub struct BufFileWriter {
 impl BufFileWriter {
     pub fn new(move file: File, capacity: i64) -> BufFileWriter {
         let buffered = BufWriter[FileIoView].create(FileIoView { handle: file.handle }, capacity)
-        return BufFileWriter { file: move file, buffered }
+        return BufFileWriter { file: move file, buffered: move buffered }
     }
 
     @doc(hidden)
@@ -560,32 +574,35 @@ impl BufFileWriter {
     /// Flush and free the buffer on both success and failure, returning the file
     /// owner in either case. The caller must consume it even when flush failed.
     pub fn into_inner(move self) -> (File, Result[void, IoErr]) {
-        let BufFileWriter { file: move file, buffered } = move self
-        let mut writer = buffered
+        let BufFileWriter { file: move file, buffered: move buffered } = move self
+        let mut writer = move buffered
         let result = writer.finish()
         return (move file, move result)
     }
+}
 
-    pub fn destroy(move self) -> void {
+@cfg(target_family: "native")
+impl Drop for BufFileWriter {
+    fn drop(move self) -> void {
         let (move file, result) = (move self).into_inner()
         result catch {}
-        file.destroy()
+        file.drop()
     }
 }
 
 @cfg(target_family: "native")
 impl Writer for BufFileWriter {
-    pub fn write_bytes(mut self, src: ByteBuffer) -> Result[i64, IoErr] { return self.buffered.write_bytes(src) }
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] { return self.buffered.write(src) }
     pub fn flush(mut self) -> Result[void, IoErr] { return self.buffered.flush() }
 }
 
 /// Transfer both File owners, copy using the ordinary io_copy algorithm, then
 /// close both files on every path (including invalid chunk size and IO errors).
-/// Close errors are discarded, as with File.destroy; the copy result is retained.
+/// Close errors are discarded, as with File.drop; the copy result is retained.
 @cfg(target_family: "native")
-pub fn io_copy_files(move reader: File, move writer: File, chunk_size: i64) -> Result[i64, IoErr] {
-    defer reader.destroy()
-    defer writer.destroy()
+pub fn io_copy_files(move reader: File, move writer: File, chunk_size: ByteSize) -> Result[i64, IoErr] {
+    defer reader.drop()
+    defer writer.drop()
     return io_copy(FileIoView { handle: reader.handle }, FileIoView { handle: writer.handle }, chunk_size)
 }
 
@@ -680,20 +697,67 @@ impl ScopedTempFile {
         return self.fs.write_atomic(self.path, content)
     }
 
-    pub fn write_bytes_atomic(self, data: Bytes) -> Result[void, FsErr] {
-        return self.fs.write_bytes_atomic(self.path, data)
+    pub fn write_bytes_atomic(self, mut data: Bytes) -> Result[void, FsErr] {
+        return self.fs.write_bytes_atomic(self.path, mut data)
     }
 
-    pub fn read_bytes(self, max_bytes: i64) -> Result[Bytes, FsErr] {
+    pub fn read_bytes(self, max_bytes: ByteSize) -> Result[Bytes, FsErr] {
         return self.fs.read_bytes(self.path, max_bytes)
     }
 
-    pub fn close(move self) -> void { self.destroy() }
+    pub fn close(move self) -> void { self.drop() }
+}
 
-    fn destroy(self) -> void {
+@cfg(target_family: "native")
+impl Drop for ScopedTempFile {
+    fn drop(move self) -> void {
         let fs = self.fs
         fs.remove(self.path) catch {}
         fs.remove(self.directory) catch {}
         fs.destroy()
     }
+}
+
+// Check the entire string while its byte length is still available.
+fn has_nul(path: String) -> bool {
+    let bytes = path.as_bytes()
+    let mut i = 0
+    while i < bytes.len() {
+        if bytes[i] == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+/// Open the containing directory so both absolute and relative names work.
+@cfg(target_family: "native")
+fn file_target(path: String) -> Result[(OsFs, String), FsErr] {
+    if has_nul(path) || path == "" { return Err(FsErr.InvalidPath) }
+    let bytes = path.as_bytes()
+    let mut split = bytes.len()
+    while split > 0 && bytes[split - 1] != 47 && bytes[split - 1] != 92 { split -= 1 }
+    if split == bytes.len() { return Err(FsErr.InvalidPath) }
+    let root = if split == 0 { "." } else { byte_slice_raw(path, 0, split) }
+    let fs = try OsFs.open(root)
+    return Ok((fs, byte_slice_raw(path, split, path.len())))
+}
+
+/// Read a text file. Use OsFs.read_to_string when a smaller bound is required.
+@cfg(target_family: "native")
+pub fn read_to_string(path: String) -> Result[String, FsErr] {
+    let (fs, name) = try file_target(path)
+    defer fs.destroy()
+    return fs.read_to_string(name, ByteSize.b(9223372036854775807))
+}
+
+@cfg(target_family: "native")
+pub fn write_bytes(path: String, data: []u8) -> Result[void, FsErr] {
+    let (fs, name) = try file_target(path)
+    defer fs.destroy()
+    return fs.write_slice(name, data)
+}
+
+@cfg(target_family: "native")
+pub fn write_string(path: String, text: String) -> Result[void, FsErr] {
+    return write_bytes(path, text.as_bytes())
 }

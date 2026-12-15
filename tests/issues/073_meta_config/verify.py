@@ -182,7 +182,7 @@ pub struct Published {
 package client
 
 import published
-import std.config
+import x.config
 import std.text.{contains}
 
 fn main() {
@@ -280,7 +280,7 @@ def verify_config_diagnostics(kova, env, temporary):
         "ambiguous_env.kova": """
 package ambiguous_env
 
-import std.config
+import x.config
 
 pub struct Nested { pub port: i64 }
 pub struct Options { pub server_port: i64, pub server: Nested }
@@ -297,7 +297,7 @@ fn main() {
         "ambiguous_alias.kova": """
 package ambiguous_alias
 
-import std.config
+import x.config
 
 pub struct Options {
     @json(aliases: ["server_port"])
@@ -317,7 +317,7 @@ fn main() {
         "ambiguous_flatten.kova": """
 package ambiguous_flatten
 
-import std.config
+import x.config
 
 pub struct Inner {
     @json(rename: "server-port")
@@ -352,7 +352,7 @@ fn main() {
     root_decoder_source = """
 package root_decoder
 
-import std.config
+import x.config
 
 @derive(Json)
 @json(decoder: "decode")

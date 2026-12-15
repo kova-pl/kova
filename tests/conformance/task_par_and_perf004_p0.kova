@@ -1,5 +1,6 @@
 package conformance.task_par_and_perf004_p0
 
+import std.bytes.bytesize.{ByteSize}
 import std.bytes.{Bytes}
 import std.err.{AnyError}
 import std.fs.{FsErr, OsFs}
@@ -9,6 +10,7 @@ import std.internal.opaque.{OpaqueHandle}
 import std.io.{IoErr, Reactor}
 import std.net.{NetErr, TcpStream}
 import std.sync.{Channel, SyncErr}
+import std.time.{Duration, Deadline}
 import std.task.{SpawnErr, TaskMgr, monotonic_now_ns, par, par3, par_settled, scope, with_cancel_shield}
 
 enum BranchErr {
@@ -22,7 +24,7 @@ const READ_DELAY: i64 = 90000000
 fn slow_read(value: i64, delay: i64) -> Result[i64, BranchErr] {
     let timer = Reactor.create()
     defer timer.destroy()
-    timer.sleep_ns(delay) catch { return Err(BranchErr.ReadFailed) }
+    timer.sleep(Duration.from_ns(delay)) catch { return Err(BranchErr.ReadFailed) }
     return Ok(value)
 }
 
@@ -105,14 +107,14 @@ fn settled_reads() {
 }
 
 fn canceled_read(ready: Channel, waiting: Channel, cleaned: Channel) -> Result[i64, BranchErr] {
-    defer with_cancel_shield[void](1000, || {
+    defer with_cancel_shield[void](Duration.from_ms(1000), || {
         let timer = Reactor.create()
         defer timer.destroy()
-        assert(timer.sleep_ns(15000000).is_ok())
+        assert(timer.sleep(Duration.from_ns(15000000)).is_ok())
         assert(cleaned.send(1).is_ok())
     })
-    let bytes = Bytes.owned_with_capacity(64) catch { assert(false); return Err(BranchErr.ReadFailed) }
-    defer bytes.destroy()
+    let bytes = Bytes.try_with_capacity(64) catch { assert(false); return Err(BranchErr.ReadFailed) }
+    defer bytes.drop()
     ready.send(1) catch { return Err(BranchErr.ReadFailed) }
     assert(match waiting.recv() { Err(SyncErr.Canceled) => true, _ => false })
     return Err(BranchErr.Canceled)
@@ -170,7 +172,7 @@ fn partial_admission() {
         Err(SpawnErr.Overloaded) => true,
         _ => false,
     })
-    assert(manager.join(monotonic_now_ns() + 2000000000))
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 2000000000)))
 }
 
 fn owned_error_on_cancel(ready: Channel, waiting: Channel) -> Result[i64, AnyError] {
@@ -191,7 +193,7 @@ fn discard_owned_error(result: Result[i64, AnyError]) {
     match result {
         Err(move error) => {
             assert_eq(error.code(), "DISCARDED")
-            error.destroy()
+            error.drop()
         },
         Ok(_) => assert(false),
     };
@@ -199,11 +201,11 @@ fn discard_owned_error(result: Result[i64, AnyError]) {
 
 fn discard_owned_bytes(result: Result[Bytes, AnyError]) {
     match result {
-        Ok(bytes) => {
+        Ok(move bytes) => {
             assert_eq(bytes.capacity(), 64)
-            bytes.destroy()
+            bytes.drop()
         },
-        Err(move error) => { error.destroy(); assert(false) },
+        Err(move error) => { error.drop(); assert(false) },
     };
 }
 
@@ -226,7 +228,7 @@ fn discard_owned_parallel_results() {
         Err(move error) => {
             assert_eq(AnyError.live_count(), baseline + 1)
             assert_eq(error.code(), "WINNER")
-            error.destroy()
+            error.drop()
         },
         Ok(_) => assert(false),
     };
@@ -235,9 +237,9 @@ fn discard_owned_parallel_results() {
     let triple = par3[i64, Bytes, i64, AnyError](manager,
         move || { owned_error_on_cancel(ready, waiting) },
         move || {
-            let bytes = Bytes.owned_with_capacity(64) catch { assert(false); return Err(AnyError.msg("allocation failed")) }
+            let bytes = Bytes.try_with_capacity(64) catch { assert(false); return Err(AnyError.msg("allocation failed")) }
             assert(ready.send(1).is_ok())
-            return Ok(bytes)
+            return Ok(move bytes)
         },
         move || { owned_winner(ready, 2) },
         discard_owned_error, discard_owned_bytes, |_result| { assert(false) },
@@ -246,7 +248,7 @@ fn discard_owned_parallel_results() {
         Err(move error) => {
             assert_eq(AnyError.live_count(), baseline + 1)
             assert_eq(error.code(), "WINNER")
-            error.destroy()
+            error.drop()
         },
         Ok(_) => assert(false),
     };
@@ -263,24 +265,24 @@ fn enclosing_cancellation() {
     defer waiting.destroy()
     let baseline = AnyError.live_count()
 
-    let outer = scope[void](manager, 0, |parent| {
+    let outer = scope[void](manager, Deadline.none(), |parent| {
         assert(parent.spawn(move || {
             let result = par[i64, Bytes, AnyError](manager,
                 move || { owned_error_on_cancel(ready, waiting) },
                 move || {
                     assert(ready.recv().is_ok())
-                    let bytes = Bytes.owned_with_capacity(64) catch { assert(false); return Err(AnyError.msg("allocation failed")) }
+                    let bytes = Bytes.try_with_capacity(64) catch { assert(false); return Err(AnyError.msg("allocation failed")) }
                     parent.cancel()
-                    return Ok(bytes)
+                    return Ok(move bytes)
                 },
                 discard_owned_error, discard_owned_bytes,
             )
-            assert_msg(match result { Err(SpawnErr.ShuttingDown) => true, _ => false },
-                "enclosing cancellation must return SpawnErr.ShuttingDown")
+            assert_msg(match result { Err(SpawnErr.Canceled) => true, _ => false },
+                "enclosing cancellation must return SpawnErr.Canceled")
             assert_eq(AnyError.live_count(), baseline)
         }).is_ok())
     })
-    assert(match outer { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    assert(match outer { Err(SpawnErr.Canceled) => true, _ => false })
     assert_eq(AnyError.live_count(), baseline)
 }
 
@@ -292,7 +294,7 @@ fn discard_owned_settled_results() {
     defer ready.destroy()
     let baseline = AnyError.live_count()
 
-    let outer = scope[void](manager, 0, |parent| {
+    let outer = scope[void](manager, Deadline.none(), |parent| {
         assert(parent.spawn(move || {
             let result = par_settled[i64, Bytes, AnyError](manager,
                 move || {
@@ -302,17 +304,17 @@ fn discard_owned_settled_results() {
                 },
                 move || {
                     assert(ready.recv().is_ok())
-                    let bytes = Bytes.owned_with_capacity(64) catch { assert(false); return Err(AnyError.msg("allocation failed")) }
+                    let bytes = Bytes.try_with_capacity(64) catch { assert(false); return Err(AnyError.msg("allocation failed")) }
                     parent.cancel()
-                    return Ok(bytes)
+                    return Ok(move bytes)
                 },
                 discard_owned_error, discard_owned_bytes,
             )
-            assert(match result { Err(SpawnErr.ShuttingDown) => true, _ => false })
+            assert(match result { Err(SpawnErr.Canceled) => true, _ => false })
             assert_eq(AnyError.live_count(), baseline)
         }).is_ok())
     })
-    assert(match outer { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    assert(match outer { Err(SpawnErr.Canceled) => true, _ => false })
     assert_eq(AnyError.live_count(), baseline)
 }
 
@@ -355,14 +357,14 @@ fn independent_typed() -> Result[i64, SyncErr] {
     return Ok(a + b)
 }
 
-// perf-case: independent timers sharing a scalar input
-fn independent_timers(delay: i64) -> Result[void, IoErr] {
+// perf-case: independent timers sharing a duration
+fn independent_timers(delay: Duration) -> Result[void, IoErr] {
     let left = Reactor.create()
     let right = Reactor.create()
     defer left.destroy()
     defer right.destroy()
-    try left.sleep_ns(delay)
-    try right.sleep_ns(delay) // expect KOV-PERF-004 at sleep_ns
+    try left.sleep(delay)
+    try right.sleep(delay) // expect KOV-PERF-004 at sleep
     return Ok(void)
 }
 
@@ -513,7 +515,7 @@ fn dependent_reads() -> Result[i64, SyncErr] {
     defer input.destroy()
     defer timer.destroy()
     let delay = try input.recv()
-    let slept = timer.sleep_ns(delay)
+    let slept = timer.sleep(Duration.from_ns(delay))
     assert(slept.is_ok())
     return Ok(delay)
 }
@@ -552,10 +554,10 @@ fn http_wait_request(conn: HttpKeepAliveConn) -> Result[void, HttpErr] {
 
 // perf-case: HTTP request then response through a copied receiver
 @io
-fn http_request_response(conn: HttpKeepAliveConn, response: HttpResponse) -> Result[void, HttpErr] {
+fn http_request_response(conn: HttpKeepAliveConn, mut response: HttpResponse) -> Result[void, HttpErr] {
     let peer = conn
     let _ = try conn.next_request()
-    try peer.respond(response, true)
+    try peer.respond(mut response, true)
     return Ok(void)
 }
 
@@ -574,21 +576,21 @@ struct FdTag {}
 @io
 fn same_opaque(handle: OpaqueHandle[FdTag]) -> Result[void, NetErr] {
     let copy = handle
-    let left = TcpStream { fd: handle.raw() }
-    let right = TcpStream { fd: copy.raw() }
-    let _ = try left.recv_bytes(8)
-    let _ = try right.recv_bytes(8)
+    let left = unsafe { TcpStream.__from_fd()(handle.raw()) }
+    let right = unsafe { TcpStream.__from_fd()(copy.raw()) }
+    let _ = try left.recv_bytes(ByteSize.b(8))
+    let _ = try right.recv_bytes(ByteSize.b(8))
     return Ok(void)
 }
 
 // perf-case: multihop fd copy through reconstructed state
 @io
 fn same_fd(conn: TcpStream) -> Result[void, NetErr] {
-    let fd = conn.fd
+    let fd = conn.__borrow_fd()
     let copy = fd
     let second = copy
-    let peer = TcpStream { fd: second }
-    let _ = try conn.recv_bytes(8)
-    let _ = try peer.recv_bytes(8)
+    let peer = unsafe { TcpStream.__from_fd()(second) }
+    let _ = try conn.recv_bytes(ByteSize.b(8))
+    let _ = try peer.recv_bytes(ByteSize.b(8))
     return Ok(void)
 }

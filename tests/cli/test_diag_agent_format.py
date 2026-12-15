@@ -42,10 +42,19 @@ class Compiler:
         return json.loads(result.stdout)["diagnostics"]
 
 
+def strict_json(text):
+    def unique(pairs):
+        result = dict(pairs)
+        assert len(result) == len(pairs), pairs
+        return result
+
+    return json.loads(text, object_pairs_hook=unique)
+
+
 def ndjson(result):
     assert not result.stderr, result.stderr
     assert 0 < len(result.stdout) <= 1024 and result.stdout.endswith(b"\n"), result.stdout
-    *records, summary = map(json.loads, result.stdout.decode("utf-8").split("\n")[:-1])
+    *records, summary = map(strict_json, result.stdout.decode("utf-8").split("\n")[:-1])
     assert summary["schema"] == "kova.agent/1" and summary["shown"] == len(records), summary
     assert "suppressed" in summary and "derived_count" not in summary, summary
     assert ("next_page" in summary) == (summary["suppressed"] > 0), summary
@@ -78,7 +87,10 @@ fn leak() -> View {
     return wrap(items[..])
 }
 """)
-    assert [d["code"] for d in kova.diagnostics(borrowed)] == ["E0712", "E0712"]
+    # wrap may return a view of its caller's input. Only leak returns a
+    # view of a local array, via the call on line 6.
+    errors = kova.diagnostics(borrowed)
+    assert [(d["code"], d["line"]) for d in errors] == [("E0712", 6)], errors
 
     source = kova.source("optional_move.kova", """
 @unique
@@ -95,25 +107,42 @@ fn f(move opt: Option[Handle]) { opt?.consume() }
     assert any("`_g`" in m for m in violations), guard
     assert all(
         "@sync_lock_guard" in m and "`async_rpc_fetch`" in m
+        and "end the guard's lexical scope or unlock it before this call" in m
+        and m.endswith("; suspend chain: async_rpc_fetch")
         for m in violations
     ), guard
     assert all("trace" not in d for d in guard), guard
 
     for sources in ((guard_source,), (guard_source, source)):
-        traces = json.loads(kova.run(
+        result = kova.run(
             "check", "--format=agent", "--explain-trace=E0975", *sources, status=1,
-        ).stdout)
+        )
+        assert len(result.stdout) <= 1024
+        traces = strict_json(result.stdout)
+        assert traces["truncated"] is True, traces
         assert traces["schema"] == "kova.agent-trace/1" and traces["code"] == "E0975", traces
         assert traces["traces"] and all(
             entry["trace"] == "async_rpc_fetch" and guard_source.name + ":" in entry["loc"]
             for entry in traces["traces"]
         ), traces
     assert kova.diagnostics(guard_source) == guard
+    records, _ = ndjson(kova.run("check", "--format=agent", guard_source, status=1))
+    assert any(r.get("callee") == "async_rpc_fetch" for r in records), records
+
+    # Multi-target check supplies a placeholder hint in the original record.
+    clean = kova.source("clean_hint.kova", "fn clean() {}")
+    expanded, _ = ndjson(kova.run(
+        "check", "--format=agent", "--diagnostic-page=1",
+        borrowed, clean, status=1,
+    ))
+    assert expanded[0]["code"] == "E0712" and expanded[0]["hint"], expanded
 
 
 def read_pages(kova, originals, *sources):
     recovered = []
-    page = 1
+    _, preview = ndjson(kova.run("check", "--format=agent", *sources, status=1))
+    page = preview.get("next_page", 1)
+    assert page == 1
     fragments = []
     for _ in range(256):
         result = kova.run("check", "--format=agent", f"--diagnostic-page={page}", *sources, status=1)
@@ -126,7 +155,7 @@ def read_pages(kova, originals, *sources):
                 fragments.append(record["fragment"])
                 if not record["last"]:
                     continue
-                record = json.loads("".join(fragments))
+                record = strict_json("".join(fragments))
                 fragments.clear()
             assert not fragments
             assert record.pop("loc") == f"{record['file']}:{record['line']}:{record['col']}", record
@@ -155,7 +184,7 @@ def test_capping_and_pages(kova):
     records, summary = ndjson(result)
     assert summary == {
         "schema": "kova.agent/1", "ok": False, "total_errors": 40,
-        "shown": 2, "suppressed": 38, "next_page": 2,
+        "shown": 2, "suppressed": 38, "next_page": 1,
     }, summary
     assert records[0]["code"] == records[1]["code"] == "E0201", records
     assert records[0]["suppressed"] == 38 and records[0]["more_lines"] == list(range(3, 11)), records
@@ -191,20 +220,34 @@ def test_exact_deduplication(kova):
 
 
 def test_selection_and_warnings(kova):
-    inputs = [
-        kova.source(
-            f"group_{group}.kova",
-            "".join(f"fn f{i}() -> i64 {{ return missing_{group}_{i} }}\n" for i in range(3)),
-        )
-        for group in range(4)
-    ]
-    records, summary = ndjson(kova.run("check", "--format=agent", *inputs, status=1))
-    files = [Path(d["loc"].rsplit(":", 2)[0]).name for d in records]
-    # Collection diagnostics carry absolute paths. The byte cap can leave
-    # room for each group's first record and no room for a second record.
-    assert summary["shown"] in (4, 5) and summary["total_errors"] == 12, summary
-    assert summary["suppressed"] == 12 - len(files), summary
-    assert files == [*inputs, inputs[0]][:len(files)], files
+    def check_groups(prefix, expected=None):
+        inputs = [
+            kova.source(
+                f"{prefix}group_{group}.kova",
+                "".join(f"fn f{i}() -> i64 {{ return missing_{group}_{i} }}\n" for i in range(3)),
+            )
+            for group in range(4)
+        ]
+        records, summary = ndjson(kova.run("check", "--format=agent", *inputs, status=1))
+        files = [Path(d["loc"].rsplit(":", 2)[0]).name for d in records]
+        assert records and summary["total_errors"] == 12, summary
+        if expected is not None:
+            assert summary["shown"] == expected, summary
+        assert summary["suppressed"] == 12 - len(files), summary
+        assert files == [*inputs, inputs[0]][:len(files)], files
+        if len(files) <= 4:
+            assert all(d["suppressed"] == 2 for d in records), records
+        return inputs
+
+    # Collection locations are absolute. At the macOS pytest path length
+    # four groups fit only without line samples. Another 20 bytes per path
+    # leave space for a repeat, but not a fourth group with its count.
+    length = len(os.fsencode(kova.directory.resolve()))
+    cases = {114: 4, 134: 3}
+    inputs = check_groups("", cases.get(length))
+    for target, shown in cases.items():
+        if length < target:
+            check_groups("x" * (target - length), shown)
 
     invalid = kova.source("syntax.kova", """
 fn semantic_first() -> i64 { return missing }
@@ -223,7 +266,7 @@ fn old() -> i64 {{ return 1 }}
 fn call() -> i64 {{ return old() }}
 ''')
     records, summary = ndjson(kova.run("check", "--format=agent", warning))
-    assert summary["total_errors"] == 0 and len(records) == 1, (records, summary)
+    assert summary["ok"] is True and summary["total_errors"] == 0 and len(records) == 1, (records, summary)
     assert records[0]["sev"] == "warn" and records[0]["msg"].endswith("…"), records
     assert len(records[0]["msg"].encode()) <= 96, records
     records, _ = ndjson(kova.run("check", "--format=agent", warning, inputs[0], status=1))
@@ -307,6 +350,23 @@ def test_watch_and_driver_failures(kova):
     assert not result.stderr and trace["traces"] == [] and "unsupported target" in trace["error"], trace
 
 
+def test_hir_notes(kova):
+    source = kova.source("field.kova", "struct UserLayout { borrowed: ref i64 }\n")
+    clean = kova.source("other.kova", "fn other() {}\n")
+    for inputs in ((source,), (source, clean)):
+        result = kova.run("check", *inputs, status=1)
+        assert any(b"E0901" in line and b"(note: UserLayout.borrowed)" in line
+                   for line in (result.stdout + result.stderr).splitlines()), result
+        records, _ = ndjson(kova.run("check", "--format=agent", *inputs, status=1))
+        field = next(r for r in records if r["code"] == "E0901")
+        assert field["note"] == "UserLayout.borrowed" and "callee" not in field, field
+    name = "Long" + "a" * 120
+    source = kova.source("long_field.kova", f"struct {name} {{ borrowed: ref i64 }}\n")
+    records, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
+    note = next(r["note"] for r in records if r["code"] == "E0901")
+    assert note.endswith("…") and len(note.encode()) <= 96
+
+
 def test_explain_and_trace(kova):
     for code in RULES:
         result = kova.run("explain", "--diagnostic", code)
@@ -328,7 +388,14 @@ def test_explain_and_trace(kova):
             {"symbol": "E0707", "coro_frame_bytes": 32},
         ],
     }))
-    for args in (("frame", metadata), ("E0707",)):
+    assert b"explain [--diagnostic] <CODE>" in kova.run("--help").stdout
+    assert b"explain [--diagnostic] <CODE>" in kova.run("explain", "--help").stdout
+    for code in ("E0707", "W0116", "CLI1234"):
+        status = 0 if code == "E0707" else 1
+        assert kova.run("explain", code, status=status).stdout == kova.run(
+            "explain", "--diagnostic", code, status=status,
+        ).stdout
+    for args in (("frame",), ("E0707", metadata)):
         positional = json.loads(kova.run("explain", *args).stdout)
         assert positional["schema"] == "kova.explain.v1" and positional["symbol"] == args[0], positional
 
@@ -347,6 +414,18 @@ pub fn outer() { middle() }
         "traces": [{"loc": effect["loc"], "trace": "outer -> middle -> leaf"}],
     }, traces
 
+    source = kova.source("suspend.kova", """
+package runtime.effects
+extern "C" fn keel_coro_yield()
+fn middle() { unsafe { keel_coro_yield() } }
+@no_suspend
+@no_sanitize
+fn outer() { middle() }
+""")
+    records, _ = ndjson(kova.run("check", "--format=agent", source, status=1))
+    effect = next(record for record in records if record["code"] == "E0922")
+    assert effect["callee"] == "middle" and " -> " not in effect["msg"], effect
+
 
 if __name__ == "__main__":
     args = sys.argv[1:] or [os.environ.get("KOVA_BIN", "")]
@@ -362,5 +441,6 @@ if __name__ == "__main__":
         test_legacy_json_bytes(kova)
         test_entry_points(kova)
         test_watch_and_driver_failures(kova)
+        test_hir_notes(kova)
         test_explain_and_trace(kova)
     print("Agent diagnostic CLI regression tests passed")

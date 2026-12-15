@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check public std imports and reserved std.contracts from an external consumer."""
+"""Check public std imports and reserved modules from an external consumer."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -10,15 +10,19 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from std_visibility import PACKAGES, PRIVATE_STD, check_compiler_policy
+
 IMPORT_TIMEOUT_SECONDS = 180
 PACKAGE = re.compile(
     r"package[ \t\r\n]+(std(?:[ \t\r\n]*\.[ \t\r\n]*[A-Za-z_][A-Za-z_0-9]*)+)"
     r"[ \t]*(?=$|[\r\n;]|//|/\*)",
 )
-HEADER_TRIVIA = re.compile(r"[ \t\r\n;]+|//[^\r\n]*|/\*")
+HEADER_TRIVIA = re.compile(r'@experimental\s*\(\s*reason\s*:\s*"(?:[^"\\]|\\.)*"\s*\)|[ \t\r\n;]+|//[^\r\n]*|/\*')
 BLOCK_COMMENT = re.compile(r"/\*|\*/")
 EXPORT = re.compile(
     r'^pub[ \t]+(?:extern[ \t]+"[^"]+"[ \t]+)?'
@@ -60,7 +64,8 @@ def source_package(source):
 
 def public_sources(directory, internal):
     for path in sorted(directory.iterdir()):
-        if path == internal:
+        # Recipe snippets are standalone package main examples, not std modules.
+        if path in (internal, internal.parent / "recipes"):
             continue
         if path.is_dir():
             yield from public_sources(path, internal)
@@ -82,7 +87,12 @@ def discover_packages(source_root):
         package = source_package(source)
         if package is None or package == "std.internal" or package.startswith("std.internal."):
             raise ValueError(f"{path.relative_to(source_root)} has no recognized public package declaration")
-        exports = EXPORT.findall(source)
+        exports = []
+        for declaration in EXPORT.finditer(source):
+            attributes = re.search(r"(?m)(?:^@[^\n]*\n)+\Z", source[:declaration.start()])
+            if attributes and re.search(r"(?m)^@internal(?:\s|\(|$)", attributes.group()):
+                continue
+            exports.append(declaration.group(1))
         packages.setdefault(package, set()).update(exports)
         implementations.add(relative)
 
@@ -96,6 +106,15 @@ def discover_packages(source_root):
     for reference, implementation in references.items():
         if implementation not in implementations:
             raise ValueError(f"std/{reference} has no discovered implementation at std/{implementation}")
+    if source_root == ROOT:
+        check_compiler_policy()
+        for name, row in PACKAGES.items():
+            if row["tier"] == "INTERNAL_ONLY":
+                packages.setdefault(name, {"reserved"})
+        discovered = {".".join(name.split(".")[:2]) for name in packages}
+        expected = {name for name in PACKAGES if name.startswith("std.")}
+        if discovered != expected:
+            raise ValueError(f"std import inventory differs from manifest: {sorted(discovered ^ expected)}")
     return packages
 
 
@@ -153,6 +172,10 @@ def check_import(compiler, consumer, distribution, package, symbol, env, *, rese
     depfile = entry.with_suffix(".d")
     entry.write_text(f"import {package}.{{{symbol}}}\nfn main() -> void {{}}\n", encoding="utf-8")
     command = [compiler, "build", entry, "--emit-obj", "-o", output, "--emit-depfile", depfile]
+    if package == "std.unicode.text":
+        # Avoid expensive debug code generation for the generated Unicode
+        # tables. The cold import still emits a native object and depfile.
+        command.append("-O2")
     if reserved:
         command.append("--format=json")
     try:
@@ -239,9 +262,9 @@ def main():
             symbol = min(exports)
             workspace = consumer / package
             workspace.mkdir()
-            # Keep the reserved contracts in the inventory and check that the
+            # Keep the reserved modules in the inventory and check that the
             # staged compiler enforces the same boundary as the checkout.
-            reserved = package == "std.contracts" or package.startswith("std.contracts.")
+            reserved = bool(PRIVATE_STD.match(package))
             failure = check_import(staged_compiler, workspace, distribution, package, symbol, env, reserved=reserved)
             if failure is not None:
                 return f"FAIL {package}.{{{symbol}}} {failure}", 0, 0

@@ -2,27 +2,15 @@ package main
 
 import std.fmt.{fmt_i64}
 import std.http.server.{HttpServer}
-import std.http.types.{HttpRequest, HttpResponse}
+import std.http.types.{HttpRequest, HttpResponse, HttpStatus}
 import std.http.wire.{HttpKeepAliveConn}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
+import std.text.{byte_len, byte_slice}
 import std.task.{TaskMgr, worker_index, monotonic_now_ns}
 
-extern "C" fn keel_str_byte_len(s: String) -> i64
-extern "C" fn keel_buf_new() -> i64
-extern "C" fn keel_buf_free(h: i64) -> void
-extern "C" fn keel_buf_as_str(h: i64) -> String
-extern "C" fn keel_buf_push_str(h: i64, s: String) -> void
-extern "C" fn keel_buf_push_byte(h: i64, ch: i64) -> void
-extern "C" fn keel_buf_push_i64(h: i64, v: i64) -> void
 extern "C" fn fflush(stream: i64) -> i32
 extern "C" fn getenv(name: String) -> String
 extern "C" fn atoi(value: String) -> i32
-extern "C" fn index(s: String, byte: i32) -> i64
-extern "C" fn strncmp(address: i64, literal: String, count: i64) -> i32
-extern "C" fn keel_arena_alloc(manager: i64, size: i64) -> i64
-extern "C" fn bcopy(src: i64, dst: i64, size: i64) -> void
-extern "C" fn memset(dst: i64, byte: i32, size: i64) -> String
-
 extern "C" fn bench_obs_start(socket_path: String, build_id: String, token: String, workers: i64) -> i64
 extern "C" fn bench_obs_event(worker: i64, tag: i64) -> i64
 
@@ -44,19 +32,14 @@ fn decimal(s: String, offset: i64, count: i64) -> i64 {
     return number
 }
 
-// The returned SKU borrows the request arena installed by `exchange`.
 fn parse_order(s: String) -> Option[Order] {
-    let size = unsafe { keel_str_byte_len(s) }
+    let size = byte_len(s)
     if size < 49 || size > 300 { return None }
-    let address = unsafe { index(s, 0) } - size
-    let punctuation = unsafe {
-        strncmp(address, "{\"id\":", 6) == 0 &&
-        strncmp(address + 12, ",\"sku\":\"", 8) == 0 &&
-        strncmp(address + size - 24, "\",\"qty\":", 8) == 0 &&
-        strncmp(address + size - 14, ",\"unit\":", 8) == 0 &&
-        strncmp(address + 20, "sku-", 4) == 0
-    }
-    if !punctuation || s[size - 1] != 125 { return None }
+    if byte_slice(s, 0, 6) != "{\"id\":" ||
+        byte_slice(s, 12, 24) != ",\"sku\":\"sku-" ||
+        byte_slice(s, size - 24, size - 16) != "\",\"qty\":" ||
+        byte_slice(s, size - 14, size - 6) != ",\"unit\":" ||
+        s[size - 1] != 125 { return None }
     let id = decimal(s, 6, 6)
     let qty = decimal(s, size - 16, 2)
     let unit = decimal(s, size - 6, 5)
@@ -67,32 +50,16 @@ fn parse_order(s: String) -> Option[Order] {
             return None
         }
     }
-    let length = size - 44
-    let sku = unsafe {
-        let dst = keel_arena_alloc(0, length + 1)
-        let text = memset(dst, 0, length + 1)
-        bcopy(address + 20, dst, length)
-        text
-    }
+    let sku = byte_slice(s, 20, size - 24)
     return Some(Order { id: id, qty: qty, unit: unit, sku: sku })
 }
 
 fn format_order(order: Order) -> String {
-    return unsafe {
-        let buffer = keel_buf_new()
-        defer keel_buf_free(buffer)
-        keel_buf_push_str(buffer, "{\"id\":")
-        keel_buf_push_i64(buffer, order.id)
-        keel_buf_push_str(buffer, ",\"sku\":\"")
-        keel_buf_push_str(buffer, order.sku)
-        keel_buf_push_str(buffer, "\",\"total\":")
-        keel_buf_push_i64(buffer, order.qty * order.unit)
-        keel_buf_push_byte(buffer, 125)
-        keel_buf_as_str(buffer) + ""
-    }
+    return "{\"id\":" + fmt_i64(order.id) + ",\"sku\":\"" + order.sku +
+        "\",\"total\":" + fmt_i64(order.qty * order.unit) + "}"
 }
 
-fn response(request: HttpRequest) -> HttpResponse {
+fn response(move request: HttpRequest) -> HttpResponse {
     if request.method != "POST" || request.path != "/orders" || request.query != "" {
         return HttpResponse.not_found("not found")
     }
@@ -102,7 +69,7 @@ fn response(request: HttpRequest) -> HttpResponse {
     let Some(order) = parse_order(body) else {
         return HttpResponse.bad_request("invalid order")
     }
-    return HttpResponse.json_with_status(201, format_order(order))
+    return HttpResponse.json_with_status(HttpStatus.created(), format_order(order))
 }
 
 fn workers() -> i64 {
@@ -112,25 +79,25 @@ fn workers() -> i64 {
     return if count > 0 { count as i64 } else { 32 }
 }
 
-fn ready(port: i64) -> void {
-    println("ready " + fmt_i64(port))
+fn ready(port: u16) -> void {
+    println("ready " + fmt_i64(builtin.to[i64](port)))
     unsafe { fflush(0) }
 }
 
 fn exchange(conn: HttpKeepAliveConn, observed: bool) -> bool {
     let readable = conn.wait_readable() catch { return false }
     if !readable { return false }
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     with (mem: arena) {
         let next = conn.next_request() catch { return false }
-        let Some(request) = next else { return false }
-        let reply = response(request)
+        let Some(move request) = next else { return false }
+        let reply = response(move request)
         if observed {
             let event = unsafe { bench_obs_event(worker_index(), monotonic_now_ns()) }
             if event < 0 { return false }
         }
-        conn.respond(reply, true) catch { return false }
+        conn.respond(move reply, true) catch { return false }
     }
     return true
 }

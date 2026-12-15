@@ -7,7 +7,7 @@ import build_dag
 import build_cas
 import std.process.{Cmd, env_or}
 import std.collections.{Vec}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
 extern "C" fn keel_remove_dir(path: String) -> i64
 extern "C" fn keel_remove_file(path: String) -> i64
@@ -23,7 +23,7 @@ fn fetch_bad[T](result: Result[T, String], fragment: String) {
         Err(error) => { assert_msg(build_text_contains(error, fragment), error) } }
 }
 fn fetch_write(fs: BuildCacheFs, path: String, text: String) {
-    let bytes = build_bytes(); defer bytes.destroy(); build_append_text(bytes, text)
+    let bytes = build_bytes(); defer bytes.drop(); build_append_text(bytes, text)
     fs.write_bytes_atomic(path, bytes) catch { assert_msg(false, "fixture write: " + path) }
 }
 fn test_fetch_validation() {
@@ -77,7 +77,7 @@ fn test_fetch_digest(root: String) {
     assert_msg(fetch_must(fetch_tree_digest(root, false)) != digest, "source mutation")
 }
 fn main() -> i64 {
-    let arena = ArenaMgr.create(67108864); defer arena.destroy()
+    let arena = ArenaMgr.create(ByteSize.b(67108864)); defer arena.destroy()
     with (mem: arena) {
         let old_kova = fetch_test_env("KOVA_CACHE_DIR", ""); defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_kova) }
         let old_local = fetch_test_env("KEEL_CACHE_DIR", ""); defer { let _old = fetch_test_env("KEEL_CACHE_DIR", old_local) }
@@ -133,7 +133,7 @@ fn test_fetch_locks(root: String, fs: BuildCacheFs) {
     let serialized = serialize_fetch_lock(lock)
     let golden = "{\n  \"lock_version\": 1,\n  \"packages\": [\n    {\"name\":\"lib\",\"vers\":\"1.2.3\",\"hash\":\"blake3-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"url\":\"path:../lib\",\"lazy\":false,\"capabilities\":[],\"options\":{},\"deps\":{}}\n  ]\n}\n"
     assert_msg(serialized == golden, "native lock serialization golden")
-    let raw_entries = Vec[FetchLockEntry].new(); defer raw_entries.destroy(); let mut raw = lock.entries.index_get(0)
+    let raw_entries = Vec[FetchLockEntry].new(); defer raw_entries.drop(); let mut raw = lock.entries.index_get(0)
     raw.hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; raw_entries.push(raw)
     assert_msg(serialize_fetch_lock(FetchLock { entries: raw_entries }) == golden, "writer normalizes in-memory digests")
     let again = fetch_must(parse_fetch_lock(serialized)); defer fetch_lock_destroy(again)
@@ -235,17 +235,17 @@ fn test_fetch_paths(root: String, fs: BuildCacheFs) {
 }
 fn fetch_fixture_command(program: String, args: Vec[String]) {
     let cmd = Cmd.new(program) catch { assert_msg(false, "fixture command"); return }
-    let output = cmd.args(args).output_checked() catch { assert_msg(false, "fixture command failed: " + program); return }; output.destroy()
+    let output = cmd.args(args).output_checked() catch { assert_msg(false, "fixture command failed: " + program); return }; output.drop()
 }
 fn fetch_fixture_git(repo: String, action: String, extra: String) {
-    let args = Vec[String].new(); defer args.destroy(); args.push("-C"); args.push(repo); args.push(action)
+    let args = Vec[String].new(); defer args.drop(); args.push("-C"); args.push(repo); args.push(action)
     if extra != "" { args.push(extra) }; fetch_fixture_command("git", args)
 }
 fn fetch_test_mode(path: String, expected: String) {
     let cmd = Cmd.new("stat") catch { assert_msg(false, "mode probe"); return }
     let output = cmd.arg(if fetch_host_os() == "macos" { "-f" } else { "-c" })
         .arg(if fetch_host_os() == "macos" { "%Lp" } else { "%a" }).arg(path).output_checked()
-        catch { assert_msg(false, "mode probe output"); return }; defer output.destroy()
+        catch { assert_msg(false, "mode probe output"); return }; defer output.drop()
     let mode = output.stdout_str() catch { assert_msg(false, "invalid mode output"); "" }
     assert_msg(mode == expected + "\n", "sealed mode: " + path)
 }
@@ -254,7 +254,7 @@ fn test_fetch_sealing(root: String, fs: BuildCacheFs) {
     fetch_write(fs, "digest/seal/mod.kova", "Mod {name: \"sealed\"}")
     let path = root + "/digest/seal/tool with spaces.sh"
     fetch_write(fs, "digest/seal/tool with spaces.sh", "#!/bin/sh\nexit 0\n")
-    let args = Vec[String].new(); defer args.destroy()
+    let args = Vec[String].new(); defer args.drop()
     args.push("0751"); args.push(path); fetch_fixture_command("chmod", args)
     args.clear(); args.push("0666"); args.push(root + "/digest/seal/mod.kova"); fetch_fixture_command("chmod", args)
     let digest = fetch_must(fetch_tree_digest(root + "/digest/seal", true))
@@ -266,7 +266,7 @@ fn test_fetch_sealing(root: String, fs: BuildCacheFs) {
     args.clear(); fetch_fixture_command(path, args)
 }
 fn test_fetch_symlinks(root: String, fs: BuildCacheFs) {
-    let args = Vec[String].new(); defer args.destroy(); args.push("-s"); args.push("a.kova"); args.push(root + "/digest/link.kova")
+    let args = Vec[String].new(); defer args.drop(); args.push("-s"); args.push("a.kova"); args.push(root + "/digest/link.kova")
     fetch_fixture_command("ln", args); fetch_bad(fetch_tree_digest(root + "/digest", false), "symbolic link")
     assert_eq(unsafe { keel_remove_file(root + "/digest/link.kova") }, 0)
     args.clear(); args.push("-s"); args.push("digest"); args.push(root + "/linked")
@@ -278,7 +278,7 @@ fn test_fetch_symlinks(root: String, fs: BuildCacheFs) {
 }
 fn fetch_fixture_git_revision(repo: String, ref: String) -> String {
     let args = Vec[String].new()
-    defer args.destroy()
+    defer args.drop()
     args.push("-C"); args.push(repo); args.push("rev-parse"); args.push(ref)
     return build_text_slice(fetch_must(fetch_git(args)), 0, 40)
 }
@@ -302,9 +302,9 @@ fn test_fetch_git(root: String, fs: BuildCacheFs) {
     fetch_write(fs, "repo/mod.kova", "Mod {name: \"gitlib\", version: \"1.0.0\"}"); fetch_write(fs, "repo/data.txt", "all Git files are hashed")
     fetch_fixture_dir(fs, "repo/nested"); fetch_write(fs, "repo/nested/data.txt", "nested package file")
     fetch_write(fs, "repo/nested/run tool.sh", "#!/bin/sh\nexit 0\n")
-    let modes = Vec[String].new(); defer modes.destroy(); modes.push("0755"); modes.push(repo + "/nested/run tool.sh"); fetch_fixture_command("chmod", modes)
+    let modes = Vec[String].new(); defer modes.drop(); modes.push("0755"); modes.push(repo + "/nested/run tool.sh"); fetch_fixture_command("chmod", modes)
     fetch_fixture_git(repo, "init", "--quiet")
-    let args = Vec[String].new(); defer args.destroy(); args.push("-C"); args.push(repo); args.push("add"); args.push("."); fetch_fixture_command("git", args)
+    let args = Vec[String].new(); defer args.drop(); args.push("-C"); args.push(repo); args.push("add"); args.push("."); fetch_fixture_command("git", args)
     args.clear(); args.push("-C"); args.push(repo); args.push("-c"); args.push("user.name=Fetch Test"); args.push("-c"); args.push("user.email=fetch@example.invalid")
     args.push("-c"); args.push("commit.gpgsign=false"); args.push("commit"); args.push("--quiet"); args.push("-m"); args.push("fixture"); fetch_fixture_command("git", args)
     fetch_fixture_git(repo, "tag", "v1")
@@ -419,7 +419,7 @@ fn test_fetch_cache_roots(root: String) {
 fn test_fetch_cache_parent_resolution(root: String, fs: BuildCacheFs) {
     fetch_fixture_dir(fs, "cache-parent-resolution/child")
     let base = root + "/cache-parent-resolution"
-    let args = Vec[String].new(); defer args.destroy()
+    let args = Vec[String].new(); defer args.drop()
     args.push("-s"); args.push(base + "/child"); args.push(base + "/ancestor")
     fetch_fixture_command("ln", args)
     args.clear(); args.push("-s"); args.push(base + "/missing"); args.push(base + "/cache")
@@ -440,7 +440,7 @@ fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     defer { fetch_remove_tree(root, fs, handle, "cacheapp", 0); fetch_remove_tree(root, fs, handle, "cache-parent", 0)
         let _link = unsafe { keel_remove_file(root + "/cache-link") } }
     fetch_fixture_dir(fs, "cache-parent/existing")
-    let args = Vec[String].new(); defer args.destroy(); args.push("-s"); args.push("cache-parent"); args.push(root + "/cache-link")
+    let args = Vec[String].new(); defer args.drop(); args.push("-s"); args.push("cache-parent"); args.push(root + "/cache-link")
     fetch_fixture_command("ln", args)
     let old_local = fetch_test_env("KOVA_CACHE_DIR", root + "/cache-link/existing"); defer { let _old = fetch_test_env("KOVA_CACHE_DIR", old_local) }
     let app = root + "/cacheapp"; let online = FetchOptions { update: false, offline: false }; let offline = FetchOptions { update: false, offline: true }
@@ -465,14 +465,14 @@ fn test_fetch_cache_git(root: String, fs: BuildCacheFs) {
     assert_msg(build_text_starts(checkout, root + "/cache-parent/shared/p/"), "global cache layout under canonical parent")
     fetch_test_mode(checkout + "/nested/run tool.sh", "555")
     fetch_test_mode(checkout + "/nested/data.txt", "444")
-    let no_args = Vec[String].new(); defer no_args.destroy(); fetch_fixture_command(checkout + "/nested/run tool.sh", no_args)
+    let no_args = Vec[String].new(); defer no_args.drop(); fetch_fixture_command(checkout + "/nested/run tool.sh", no_args)
     // POSIX test -w checks actual file permissions rather than atomic replacement,
     // which is still possible because package directories remain writable.
     let probe = Cmd.new("test") catch { assert_msg(false, "permission probe"); return }
-    let output = probe.arg("-w").arg(checkout + "/mod.kova").output() catch { assert_msg(false, "permission probe output"); return }; defer output.destroy()
+    let output = probe.arg("-w").arg(checkout + "/mod.kova").output() catch { assert_msg(false, "permission probe output"); return }; defer output.drop()
     assert_eq(output.exit_code, 1)
     let nested_probe = Cmd.new("test") catch { assert_msg(false, "nested permission probe"); return }
-    let nested_output = nested_probe.arg("-w").arg(checkout + "/nested/data.txt").output() catch { assert_msg(false, "nested permission probe output"); return }; defer nested_output.destroy()
+    let nested_output = nested_probe.arg("-w").arg(checkout + "/nested/data.txt").output() catch { assert_msg(false, "nested permission probe output"); return }; defer nested_output.drop()
     assert_eq(nested_output.exit_code, 1)
     let digest = fetch_must(fetch_tree_digest(checkout, true))
     let original = fetch_must(fetch_tree_digest(existing.sources.index_get(0).root, true))

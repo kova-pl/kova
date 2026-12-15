@@ -2,7 +2,7 @@
 
 package kova_stage1
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 pub enum StateSchemaKind { Opaque, PureRecord }
@@ -48,7 +48,7 @@ fn state_snapshot_version(kind: StateSnapshotKind) -> u8 {
 
 // Flat cache header: four magic bytes, a format version, a codec version,
 // two reserved bytes, then little-endian decoded and encoded lengths.
-pub fn state_schema_write_header(out: ByteBuffer, kind: StateSnapshotKind,
+pub fn state_schema_write_header(out: Bytes, kind: StateSnapshotKind,
                                  decoded: i64, encoded: i64) -> Result[void, StateSchemaError] {
     if decoded <= 0 || decoded > 0xffffffff || encoded <= 0 || encoded > 0xffffffff ||
         out.len() < STATE_SCHEMA_HEADER_BYTES {
@@ -70,16 +70,16 @@ pub fn state_schema_write_header(out: ByteBuffer, kind: StateSnapshotKind,
     return Ok(void)
 }
 
-fn state_schema_header_size(data: ByteBuffer, start: i64) -> i64 {
+fn state_schema_header_size(data: Bytes, start: i64) -> i64 {
     let mut size = 0
     for i in 0..4 { size |= builtin.to[i64](data.at(start + i) ?? 0) << (8 * i) }
     return size
 }
 
-pub fn state_schema_open_header(data: ByteBuffer, kind: StateSnapshotKind, limit: i64) -> Result[i64, StateSchemaError] {
+pub fn state_schema_open_header(data: Bytes, kind: StateSnapshotKind, limit: i64) -> Result[i64, StateSchemaError] {
     if data.len() < STATE_SCHEMA_HEADER_BYTES { return Err(StateSchemaError.InvalidSchema) }
-    let magic = ByteBuffer.from_str(state_snapshot_magic(kind)) catch { return Err(StateSchemaError.OutOfMemory) }
-    defer magic.destroy()
+    let magic = Bytes.from_str(state_snapshot_magic(kind)) catch { return Err(StateSchemaError.OutOfMemory) }
+    defer magic.drop()
     if !data.starts_with(magic) || data.at(4) != Some(state_snapshot_version(kind)) ||
        data.at(5) != Some(1) || data.at(6) != Some(0) || data.at(7) != Some(0) {
         return Err(StateSchemaError.InvalidSchema)
@@ -98,7 +98,7 @@ pub enum StateSchemaTransition {
     // Initialize just this slot from the next initializer.
     LocalReset,
     // The caller owns this staged value and chooses when to publish it.
-    Migrated(ByteBuffer),
+    Migrated(Bytes),
 }
 
 fn state_schema_valid(schema: StateSchemaV1) -> bool {
@@ -167,7 +167,7 @@ pub fn state_schema_abort_cleanup_valid(drop_seq: i64, guard_release_seq: i64, d
 // The owner keeps the old value and its TypeOps guard through this operation.
 // Inheritance of ownership for opaque values belongs to the owner.
 pub fn state_schema_transition(old: StateSchemaV1, next: StateSchemaV1,
-        old_value: ByteBuffer, next_initializer: ByteBuffer) -> Result[StateSchemaTransition, StateSchemaError] {
+        old_value: Bytes, next_initializer: Bytes) -> Result[StateSchemaTransition, StateSchemaError] {
     if !state_schema_valid(old) || !state_schema_valid(next) { return Err(StateSchemaError.InvalidSchema) }
     if old_value.len() != old.layout_bytes || next_initializer.len() != next.layout_bytes {
         return Err(StateSchemaError.InvalidValueSize)
@@ -195,11 +195,11 @@ pub fn state_schema_transition(old: StateSchemaV1, next: StateSchemaV1,
             let mut i = 0
             while i < field.size {
                 let Some(byte) = old_value.at(prior.offset + i) else {
-                    staged.destroy()
+                    staged.drop()
                     return Err(StateSchemaError.InvalidValueSize)
                 }
                 staged.set(field.offset + i, byte) catch {
-                    staged.destroy()
+                    staged.drop()
                     return Err(StateSchemaError.InvalidValueSize)
                 }
                 i += 1

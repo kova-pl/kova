@@ -45,9 +45,9 @@ import std.fs.{OsFs}
 fn main() -> i64 {
     let source = "KIR 2\nFN caller i64\nRET (call callee)\nENDFN\nFN callee i64\nRET (int 42)\nENDFN\n"
     let views = HashSet[String].create()
-    defer views.destroy()
+    defer views.drop()
     let contracts = Vec[PirEffectContract].new()
-    defer contracts.destroy()
+    defer contracts.drop()
     contracts.push(PirEffectContract { symbol: "callee", roots: PIR_EFFECT_ALLOC })
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
         let (verified, checked) = try lkp_pir_build_source_with_mode(
@@ -65,14 +65,14 @@ fn main() -> i64 {
         match kpir_encode(verified) {
             Err(PirError.UnverifiedModule) => {},
             Err(_) => { return Ok(6) },
-            Ok(bytes) => { bytes.destroy(); return Ok(7) },
+            Ok(bytes) => { bytes.drop(); return Ok(7) },
         }
 
         let (published, verification) = try lkp_pir_build_source(bodies, "publish.kova", views, contracts, None)
         defer published.destroy()
         match verification { PirVerification.Published => {}, _ => { return Ok(8) }, }
         let encoded = kpir_encode(published) catch { return Ok(9) }
-        defer encoded.destroy()
+        defer encoded.drop()
         let decoded = kpir_decode(encoded) catch { return Ok(10) }
         defer decoded.destroy()
         let published_pods = published.read_pools().pods
@@ -101,6 +101,7 @@ import stage1.pir.pir_hash.{PIR_MAX_HASH_BYTES, pir_body_size}
 import stage1.pir.pir_model.{PirError}
 import stage1.pir.pir_verify_scc.{PirEffectContract}
 import std.collections.{HashSet, Vec}
+import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
 
 fn rejected(bodies: LkpBodySource, views: HashSet[String], contracts: Vec[PirEffectContract],
@@ -114,7 +115,7 @@ fn rejected(bodies: LkpBodySource, views: HashSet[String], contracts: Vec[PirEff
 fn main() -> i64 {
     let fs = OsFs.open(".") catch { return 1 }
     defer fs.destroy()
-    let source = fs.read_to_string("oversized.kir", 1048576) catch { return 2 }
+    let source = fs.read_to_string("oversized.kir", ByteSize.b(1048576)) catch { return 2 }
     let parsed = lkp_parse_kir(source) catch message { println(message); return 6 }
     defer lkp_free_module(parsed)
     let lowered = lkp_to_pir_lowered(parsed, "oversized.kova") catch { return 7 }
@@ -126,9 +127,9 @@ fn main() -> i64 {
         _ => { return 9 },
     }
     let views = HashSet[String].create()
-    defer views.destroy()
+    defer views.drop()
     let contracts = Vec[PirEffectContract].new()
-    defer contracts.destroy()
+    defer contracts.drop()
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
         if !rejected(bodies, views, contracts, PirBuildMode.VerifyOnly) { return Ok(3) }
         if !rejected(bodies, views, contracts, PirBuildMode.Publishable) { return Ok(4) }

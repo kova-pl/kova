@@ -99,3 +99,97 @@ pub fn hash_key_laws[T: HashKey](a: T, b: T, c: T, seed: HashSeed) -> bool {
         spec_hash_eq_law(equal, a_hash, b_hash) &&
         spec_hash_eq_law(equal, seed.mix(a_hash), seed.mix(b_hash))
 }
+
+/// Borrow immutable bytes without cloning. Keep the backing storage live
+/// and unchanged while the key is in a collection. O(n), no allocation.
+pub struct ByteKey {
+    pub bytes: []u8,
+}
+
+// FNV-1a over the complete byte range, including embedded zeroes.
+@pure
+@no_suspend
+@no_alloc
+fn hash_key_bytes(bytes: []u8) -> i64 {
+    let mut hash: u64 = 0xcbf29ce484222325
+    for byte in bytes {
+        hash = (hash ^ builtin.to[u64](byte)).wrapping_mul(1099511628211)
+    }
+    return builtin.bitcast[i64](hash)
+}
+
+impl HashKey for ByteKey {
+    @no_suspend
+    @no_alloc
+    fn hash(self) -> i64 { return hash_key_bytes(self.bytes) }
+
+    @no_suspend
+    @no_alloc
+    fn equal(self, other: ByteKey) -> bool {
+        if self.bytes.len() != other.bytes.len() { return false }
+        for index in 0..self.bytes.len() {
+            if self.bytes[index] != other.bytes[index] { return false }
+        }
+        return true
+    }
+}
+
+/// A two-component key. Operations borrow both fields and cost at most
+/// one call per component, with no extra storage allocation.
+pub struct PairKey[A, B] {
+    pub first: A,
+    pub second: B,
+}
+
+impl[A: HashKey, B: HashKey] HashKey for PairKey[A, B] {
+    @no_suspend
+    fn hash(self) -> i64 {
+        return HashSeed.new(HashSeed.new(0).mix(self.first.hash())).mix(self.second.hash())
+    }
+
+    @no_suspend
+    fn equal(self, other: PairKey[A, B]) -> bool {
+        return self.first.equal(other.first) && self.second.equal(other.second)
+    }
+}
+
+impl[A, B] PairKey[A, B] {
+    @no_suspend
+    @no_alloc
+    pub fn new(first: A, second: B) -> PairKey[A, B] {
+        return PairKey[A, B] { first: first, second: second }
+    }
+
+    /// Wrap a pair of value keys without allocating a container.
+    @no_suspend
+    @no_alloc
+    pub fn from_tuple(pair: (A, B)) -> PairKey[A, B] {
+        let (first, second) = pair
+        return PairKey[A, B].new(first, second)
+    }
+}
+
+/// Probe a String map with borrowed UTF-8 bytes. No allocation or retention.
+/// Expected O(key length) with well-distributed hashes, linear probes at worst.
+pub fn hash_get_bytes[V](mut map: HashMap[String, V], bytes: []u8) -> Option[V] {
+    let key = ByteKey { bytes: bytes }
+    let state = map_load_header(map.header)
+    if state.capacity == 0 { return None }
+    let hash = state.seed.mix(key.hash())
+    let mask = state.capacity - 1
+    let mut bucket = hash & mask
+    while true {
+        let slot = map_read_slot(state.slots, bucket)
+        if slot == map_empty_slot() { return None }
+        if slot >= 0 {
+            let entry = map_entry_at[String, V](state.entries, slot)
+            if entry.hash == hash {
+                let text = entry.key
+                let candidate = ByteKey { bytes: text.as_bytes() }
+                if key.equal(candidate) { return Some(entry.value) }
+            }
+        }
+        bucket = (bucket + 1) & mask
+    }
+    return None
+}

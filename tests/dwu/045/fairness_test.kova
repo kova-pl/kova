@@ -5,6 +5,7 @@ package dwu.w3_045
 import std.sync.rwlock.{RwLock, RwLockErr}
 import std.sync.{Channel, Completion, Mutex}
 import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
 
 fn require(label: String, passed: bool) -> void {
     if !passed {
@@ -15,7 +16,7 @@ fn require(label: String, passed: bool) -> void {
 
 fn pause(nanoseconds: i64) -> void {
     let timer = Completion.create()
-    match timer.wait_until(monotonic_now_ns() + nanoseconds) {
+    match timer.wait_until(Deadline.at_ns(monotonic_now_ns() + nanoseconds)) {
         Ok(_) => {},
         Err(_) => {},
     }
@@ -38,7 +39,7 @@ fn writer_task(lock: RwLock[i64], done: Completion, value: i64) -> void {
     match granted {
         Ok(move guard) => {
             guard.set(value)
-            guard.destroy()
+            guard.drop()
         },
         Err(_) => {},
     }
@@ -50,7 +51,7 @@ fn reader_task(lock: RwLock[i64], values: Channel) -> void {
     match granted {
         Ok(move guard) => {
             let value = guard.get()
-            guard.destroy()
+            guard.drop()
             match values.send(value) {
                 Ok(_) => {},
                 Err(_) => {},
@@ -74,7 +75,7 @@ fn exercise() -> Result[void, RwLockErr] {
 
     {
         let initial_reader = try lock.read()
-        defer initial_reader.destroy()
+        defer initial_reader.drop()
 
         match manager.spawn(move || { writer_task(lock, writer_done, 10) }) {
             Ok(_) => {},
@@ -85,7 +86,7 @@ fn exercise() -> Result[void, RwLockErr] {
         }
         require("queued writer blocks a new reader", match lock.try_read() {
             Some(move guard) => {
-                guard.destroy()
+                guard.drop()
                 false
             },
             None => true,
@@ -93,7 +94,7 @@ fn exercise() -> Result[void, RwLockErr] {
         )
         require("queued writer blocks a new upgrader", match lock.try_upgradable_read() {
             Some(move guard) => {
-                guard.destroy()
+                guard.drop()
                 false
             },
             None => true,
@@ -115,7 +116,7 @@ fn exercise() -> Result[void, RwLockErr] {
         }
     }
 
-    match writer_done.wait_until(monotonic_now_ns() + 2_000_000_000) {
+    match writer_done.wait_until(Deadline.at_ns(monotonic_now_ns() + 2_000_000_000)) {
         Ok(_) => {},
         Err(_) => { return Err(RwLockErr.TimedOut) },
     }
@@ -132,7 +133,7 @@ fn exercise() -> Result[void, RwLockErr] {
         index += 1
     }
 
-    let drained = manager.join(monotonic_now_ns() + 3_000_000_000)
+    let drained = manager.join(Deadline.at_ns(monotonic_now_ns() + 3_000_000_000))
     require("fairness tasks drain", drained)
     require("no fairness task failed", failures.get() == 0)
     let final_state = lock.snapshot()
@@ -142,7 +143,7 @@ fn exercise() -> Result[void, RwLockErr] {
     require("writer handed the new value to every reader", match lock.try_read() {
         Some(move guard) => {
             let value = guard.get()
-            guard.destroy()
+            guard.drop()
             value == 10
         },
         None => false,

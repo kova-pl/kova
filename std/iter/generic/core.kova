@@ -14,101 +14,79 @@ pub trait Iterator {
     type Item
 
     fn next(mut self) -> Option[Self.Item]
-    fn dispose(mut self) -> void
 }
 
-// A generic slice-backed source. Values are copied into owned storage because
-// Kova aggregates cannot persist raw slices.
+/// O(1) borrowed cursor. Keep the source live for the entire traversal.
 pub struct SliceIter[T] {
-    values: Vec[T],
-    length: i64,
+    values: []T,
     index: i64,
-    done: bool,
-    owns_values: bool,
 }
 
 impl[T] SliceIter[T] {
-    // Adopt a vector handle whose lifetime remains with the caller.
-    pub fn new(values: Vec[T]) -> SliceIter[T] {
-        let length = values.len()
-        return SliceIter[T] {
-            values: values,
-            length: length,
-            index: 0,
-            done: false,
-            owns_values: false,
-        }
+    @no_alloc
+    @no_suspend
+    pub fn new(values: []T) -> SliceIter[T] {
+        return SliceIter[T] { values: values, index: 0 }
     }
 
-    @doc(hidden)
-    pub fn create(values: Vec[T]) -> SliceIter[T] { return SliceIter[T].new(values) }
-
-    fn create_owned(values: Vec[T]) -> SliceIter[T] {
-        let length = values.len()
-        return SliceIter[T] {
-            values: values,
-            length: length,
-            index: 0,
-            done: false,
-            owns_values: true,
-        }
-    }
-
-    pub fn len(self) -> i64 {
-        return self.length
-    }
-
-    fn release(mut self) -> void {
-        if self.owns_values {
-            let values = self.values
-            values.destroy()
-            self.owns_values = false
-        }
-        self.done = true
-    }
+    pub fn len(self) -> i64 { return self.values.len() }
 }
 
 impl[T] Iterator for SliceIter[T] {
     type Item = T
 
+    @no_alloc
+    @no_suspend
     pub fn next(mut self) -> Option[T] {
-        if self.done {
-            return None
-        }
-        let position = self.index
-        if position >= self.length {
-            self.release()
-            return None
-        }
-        self.index = position + 1
-        return Some(self.values.index_get(position))
-    }
-
-    pub fn dispose(mut self) -> void {
-        self.release()
+        let index = self.index
+        if index >= self.values.len() { return None }
+        self.index += 1
+        return Some(self.values[index])
     }
 }
 
-// Copy a borrowed slice into an owned generic source.
+@no_alloc
+@no_suspend
 pub fn from_slice[T](values: []T) -> SliceIter[T] {
-    let owned = Vec[T].with_capacity(values.len())
-    let mut index = 0
-    while index < values.len() {
-        owned.push(values[index])
-        index += 1
-    }
-    return SliceIter[T].create_owned(owned)
+    return SliceIter[T].new(values)
 }
 
-// Alias that mirrors the legacy `IntIter.from_values` spelling.
+@no_alloc
+@no_suspend
 pub fn from_values[T](values: []T) -> SliceIter[T] {
     return from_slice[T](values)
 }
 
-// Adopt an existing vector without copying its elements. The source shares
-// the vector handle with its caller.
-pub fn from_vec[T](values: Vec[T]) -> SliceIter[T] {
-    return SliceIter[T].create(values)
+/// Drain the moved vector in reverse so pop yields source order.
+@unique
+pub struct VecIntoIter[T] {
+    values: Vec[T],
+}
+
+impl[T] VecIntoIter[T] {
+    pub fn new(move values: Vec[T]) -> VecIntoIter[T] {
+        return from_vec[T](move values)
+    }
+}
+
+impl[T] Drop for VecIntoIter[T] {
+    fn drop(move self) -> void {
+        let VecIntoIter { values: move values } = move self
+        values.drop()
+    }
+}
+
+impl[T] Iterator for VecIntoIter[T] {
+    type Item = T
+
+    pub fn next(mut self) -> Option[T] { return self.values.pop() }
+}
+
+pub fn from_vec[T](move values: Vec[T]) -> VecIntoIter[T] {
+    let mut input = move values
+    let mut owned = Vec[T].with_capacity(input.len())
+    while let Some(move value) = input.pop() { owned.push(move value) }
+    return VecIntoIter[T] { values: move owned }
 }
 
 // An ascending half-open integer range with a latched exhausted state.
@@ -148,10 +126,6 @@ impl Iterator for RangeIter {
             self.done = true
         }
         return Some(value)
-    }
-
-    pub fn dispose(mut self) -> void {
-        self.done = true
     }
 }
 

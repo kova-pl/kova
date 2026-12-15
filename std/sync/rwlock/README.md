@@ -10,7 +10,7 @@ import std.sync.rwlock.{RwLock}
 let lock = RwLock[i64].create(0)
 defer lock.destroy()
 let writer = try lock.write()
-defer writer.destroy()
+defer writer.drop()
 writer.set(42)
 ```
 
@@ -46,13 +46,13 @@ access into shared access.
 ## Linear guards
 
 `ReadGuard`, `WriteGuard`, and `UpgradableReadGuard` are `@unique`. They cannot
-be copied. Transfer them with `move` and call `destroy` or `release` once.
+be copied. Transfer them with `move` and call `drop` or `release` once.
 Use `defer` for cleanup at scope exit.
 
 ```keel
 {
     let guard = try lock.read()
-    defer guard.destroy()
+    defer guard.drop()
     assert_eq(guard.get(), 42)
 }
 ```
@@ -73,6 +73,8 @@ pending upgrade with `RwLockErr.Poisoned`, and leaves existing guards to release
 themselves normally. `WriteGuard.poison` combines poisoning with release.
 
 `RwLock` values copy the shared handle. Call `destroy` once, after all guards,
-waiters, and other copies are gone. The protected value is copied on `get`, as
-with `std.sync.Mutex`; values that own external resources should expose their
-own explicit release path.
+waiters, and other copies are gone. The lock owns its payload and drops it
+on destruction. Use `with_read` and `with_write` for scoped access, including
+to unique values. Both return acquisition errors without calling the callback.
+`get` and `update` require copyable values. `set` drops the displaced value,
+while `replace` transfers it to the caller.

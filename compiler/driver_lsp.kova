@@ -8,7 +8,7 @@ import std.collections.{Vec}
 import std.json.{JsonCursor, JsonBuilder, json_get_path, json_get_raw, json_get_string, json_get_i64}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower, byte_address, starts_with, replace_all}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_path_realpath}
-import std.mem.{ArenaMgr, free}
+import std.mem.{ByteSize, ArenaMgr, free}
 
 pub const LSP_MAX_BODY: i64 = 67108864
 pub const LSP_MAX_HEADER: i64 = 8192
@@ -173,7 +173,7 @@ fn lsp_normalized(input: String) -> String {
     // Windows _fullpath returns native separators even for slash-separated input.
     let joined = if lsp_drive_absolute(resolved) { replace_all(resolved, "\\", "/") } else { resolved }
     let drive = lsp_drive_absolute(joined)
-    let parts = Vec[String].new(); defer parts.destroy()
+    let parts = Vec[String].new(); defer parts.drop()
     let mut begin = if drive { 3 } else { 0 }
     for i in begin..byte_len(joined) + 1 {
         if i == byte_len(joined) || byte_at(joined, i) == 47 {
@@ -257,9 +257,9 @@ pub fn lsp_server_new() -> LspServer {
         paths: Vec[String].new(), uris: Vec[String].new(), workspace: workspace, revision: revision }
 }
 pub fn lsp_server_destroy(server: LspServer) {
-    let flags = server.flags; let documents = server.documents; flags.destroy(); documents.destroy()
+    let flags = server.flags; let documents = server.documents; flags.drop(); documents.drop()
     let paths = server.paths; let uris = server.uris; let workspace = server.workspace; let revision = server.revision
-    paths.destroy(); uris.destroy(); workspace.destroy(); revision.destroy()
+    paths.drop(); uris.drop(); workspace.drop(); revision.drop()
 }
 pub fn lsp_exited(server: LspServer) -> bool { return server.flags.index_get(2) }
 pub fn lsp_exit_status(server: LspServer) -> i64 { return if server.flags.index_get(1) { 0 } else { 1 } }
@@ -361,7 +361,7 @@ fn lsp_capabilities() -> String {
         "\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}," +
         "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\",\"function\",\"method\",\"parameter\",\"variable\",\"property\",\"keyword\",\"string\",\"number\",\"comment\",\"operator\",\"decorator\"]," +
         "\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"deprecated\"]},\"full\":true}," +
-        "\"inlayHintProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"kova\",\"version\":\"0.4.7\"}}"
+        "\"inlayHintProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"kova\",\"version\":\"0.5.0\"}}"
 }
 
 // The semantic/formatter adapter receives validated JSON params and all live
@@ -491,7 +491,7 @@ pub fn lsp_dispatch_messages(server: LspServer, body: String,
     let Some(method) = lsp_string(body, "method") else { return messages }
     let Some(uri) = lsp_string(body, "params.textDocument.uri") else { return messages }
     let changed_path = lsp_path_for(uri)
-    let documents = Vec[LspDocument].new(); defer documents.destroy()
+    let documents = Vec[LspDocument].new(); defer documents.drop()
     for document in server.documents { documents.push(document) }
     documents.sort_by(lsp_path_less)
     for document in documents {
@@ -528,7 +528,7 @@ fn lsp_consume_frames(server: LspServer, tail: String, chunk: String, write: fn(
     while true {
         let Some(frame) = (try lsp_decode_frame(pending)) else { break }
         pending = byte_slice(pending, frame.consumed, byte_len(pending))
-        let replies = lsp_dispatch_messages(server, frame.body, query); defer replies.destroy()
+        let replies = lsp_dispatch_messages(server, frame.body, query); defer replies.drop()
         for reply in replies { if !write(try lsp_encode_frame(reply)) { return Err("LSP write failed") } }
         if lsp_exited(server) { break }
     }
@@ -575,7 +575,7 @@ fn lsp_stdio_read(server: LspServer, pending: String) -> Result[Option[String], 
 
 pub fn driver_lsp_run_stdio() -> i64 {
     stage1_init_streams()
-    let mut arena = ArenaMgr.create(1073741824)
+    let mut arena = ArenaMgr.create(ByteSize.b(1073741824))
     let mut server = with (mem: arena) { lsp_server_new() }
     let mut pending = ""
     let mut status = 1
@@ -591,7 +591,7 @@ pub fn driver_lsp_run_stdio() -> i64 {
         // Retain live overlays and an incomplete frame while reclaiming
         // protocol scratch. Semantic analysis already has its own arena.
         if arena.used() > 8388608 {
-            let fresh = ArenaMgr.create(1073741824)
+            let fresh = ArenaMgr.create(ByteSize.b(1073741824))
             let (copy, tail) = with (mem: fresh) { (lsp_copy_server(server), pending + "") }
             lsp_server_destroy(server)
             arena.destroy()

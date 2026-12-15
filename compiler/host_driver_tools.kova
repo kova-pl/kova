@@ -86,7 +86,7 @@ fn host_init_project(args: Vec[String]) -> Result[void, String] {
     let body = if mode == "--lib" {
         "pub fn add(a: i64, b: i64) -> i64 {\n    return a + b\n}\n"
     } else {
-        "@io\npub fn main() -> i64 {\n    println(\"Hello from " + name + "!\")\n    return 0\n}\n"
+        "fn main() {\n    println(\"Hello from " + name + "!\")\n}\n"
     }
     let fingerprint = try host_init_fingerprint(name)
     let manifest = "Mod {\n    name: " + bmeta_quote(name) + ",\n    version: \"0.1.0\",\n" +
@@ -95,7 +95,7 @@ fn host_init_project(args: Vec[String]) -> Result[void, String] {
     let contents = ["package " + name + "\n\n" + body,
         "@test(\"arithmetic\")\nfn arithmetic() {\n    assert_eq(2 + 2, 4)\n}\n", manifest]
     let published = Vec[String].new()
-    defer published.destroy()
+    defer published.drop()
     for i in 0..3 {
         let path = host_path_join(root, files[i])
         host_init_publish(path, contents[i]) catch error {
@@ -132,26 +132,26 @@ fn host_test_report(compiler: String, argv: Vec[String]) -> i64 {
         if !options || arg != "--json" { child = child.arg(arg) }
     }
     let result = child.max_output_bytes(limit + 1).output() catch { return 1 }
-    defer result.destroy()
+    defer result.drop()
     let error = result.stderr_str() catch { "" }
     if error != "" { let _written = stage1_stderr(error) }
     let output = result.stdout_str() catch { "" }
     let ids_text = host_read_source(ids)
     let raw_ids = split_vec(ids_text, "\n")
-    defer raw_ids.destroy()
+    defer raw_ids.drop()
     let digests = Vec[String].new()
-    defer digests.destroy()
+    defer digests.drop()
     for id in raw_ids {
         if id != "" { driver_unique_push(digests, id) }
     }
     digests.sort_by(|a: String, b: String| { return driver_string_less(a, b) })
     let records = split_vec(host_read_source(evidence), "\n")
-    defer records.destroy()
+    defer records.drop()
     let mut record_json = ""
     let mut record_bytes = 0
     let mut dropped = 0
     let missing = Vec[String].new()
-    defer missing.destroy()
+    defer missing.drop()
     if digests.is_empty() { missing.push("test_build_id") }
     if result.stdout_len() > limit { missing.push("test_stdout_tail"); dropped += 1 }
     for record in records {
@@ -184,9 +184,9 @@ fn host_cache_file_size(path: String) -> i64 { return unsafe { keel_rt_host_file
 
 struct HostCacheEntry { path: String, size: i64, stamp: i64, }
 
-fn host_cache_collect(fs: i64, root: String, folder: String, files: Vec[HostCacheEntry]) {
+fn host_cache_collect(fs: i64, root: String, folder: String, mut files: Vec[HostCacheEntry]) {
     let names = hps_children(if folder == "." { hps_absolute(root) } else { host_path_join(root, folder) })
-    defer names.destroy()
+    defer names.drop()
     for name in names {
         if name == "" { continue }
         let relative = if folder == "." { name } else { host_path_join(folder, name) }
@@ -236,7 +236,7 @@ fn host_cache_info(global: String, source: String, local: String,
     let mut cas_count = 0; let mut ac_count = 0; let mut cas_bytes = 0; let mut ac_bytes = 0
     let mut pkg_bytes = 0; let mut rt_bytes = 0; let mut total = 0
     let packages = Vec[String].new()
-    defer packages.destroy()
+    defer packages.drop()
     for entry in entries {
         total += entry.size
         if host_cache_shard(entry.path, "cas") { cas_count += 1; cas_bytes += entry.size }
@@ -248,12 +248,12 @@ fn host_cache_info(global: String, source: String, local: String,
                 driver_unique_push(packages, parts.index_get(1) + "/" + parts.index_get(2))
                 pkg_bytes += entry.size
             }
-            parts.destroy()
+            parts.drop()
         }
     }
     let pkg_count = packages.len()
-    let local_files = Vec[HostCacheEntry].new()
-    defer local_files.destroy()
+    let mut local_files = Vec[HostCacheEntry].new()
+    defer local_files.drop()
     let local_fs = unsafe { keel_fs_os_open(local) }
     if local_fs != 0 {
         host_cache_collect(local_fs, local, ".", local_files)
@@ -290,7 +290,7 @@ fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
             continue
         }
         let valid = build_cache_blob_valid(cache, filename, bytes)
-        bytes.destroy()
+        bytes.drop()
         if !valid {
             corrupted += 1
             let _written = stage1_stderr("corrupted: " + filename + "\n")
@@ -301,15 +301,16 @@ fn host_cache_verify(fs: i64, entries: Vec[HostCacheEntry]) -> i64 {
 }
 
 fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
-    files: HashMap[String, HostCacheEntry], references: Vec[String]) -> bool {
+    files: HashMap[String, HostCacheEntry], mut references: Vec[String]) -> bool {
     let record = build_read_cache_text(BuildCas { fs: cache }, entry.path)
     let lines = split_vec(record, "\n")
-    defer lines.destroy()
-    let version = lines.get(0) ?? { return false }
+    defer lines.drop()
+    if lines.len() < 2 { return false }
+    let version = lines.index_get(0)
     let legacy = version == "keel.action.v1"
     if !legacy && version != "keel.action.v2" && version != "keel.action.v3" { return false }
-    let public = split_vec(lines.get(1) ?? { return false }, "\t")
-    defer public.destroy()
+    let public = split_vec(lines.index_get(1), "\t")
+    defer public.drop()
     let count = if legacy { 1 } else { 2 }
     if public.len() != count { return false }
     let metadata = public.index_get(0)
@@ -318,21 +319,21 @@ fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
         let blob = build_cas_path(metadata)
         let file = files.get(blob) ?? { return false }
         references.push(blob)
-        if !legacy && public.index_get(1) != "-" && i64_text(file.size) != public.index_get(1) { return false }
+        if !legacy && public.index_get(1) != "-" && i64_text(file[0].size) != public.index_get(1) { return false }
     }
     let mut artifacts = 0
     for index in 2..lines.len() {
         let line = lines.index_get(index)
         if line == "" || (version == "keel.action.v3" && line == "@used-symbols") { break }
         let fields = split_vec(line, "\t")
-        defer fields.destroy()
+        defer fields.drop()
         if fields.len() != count + 1 { return false }
         let digest = fields.index_get(0)
         if !build_digest_valid(digest) { return false }
         let blob = build_cas_path(digest)
         let file = files.get(blob) ?? { return false }
         references.push(blob)
-        if !legacy && i64_text(file.size) != fields.index_get(2) { return false }
+        if !legacy && i64_text(file[0].size) != fields.index_get(2) { return false }
         artifacts += 1
     }
     return artifacts > 0
@@ -340,11 +341,11 @@ fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
 
 fn host_cache_verify_wire_ratchet(lock: String, candidate: String, allow_additions: bool) -> Result[void, String] {
     let baseline = try parse_wire_ratchet_records(try hfc_read_text(lock, 1048576))
-    defer baseline.destroy()
+    defer baseline.drop()
     let proposed = try parse_wire_ratchet_records(try hfc_read_text(candidate, 1048576))
-    defer proposed.destroy()
+    defer proposed.drop()
     let declarations = Vec[CandidateWireDecl].with_capacity(proposed.len())
-    defer declarations.destroy()
+    defer declarations.drop()
     for row in proposed {
         declarations.push(CandidateWireDecl { decl_line: row.lock_line, has_wire_tag_attr: true,
             wire_tag_u16: row.wire_tag_u16, semantic_id: row.semantic_id,
@@ -360,14 +361,14 @@ fn host_cache_verify_wire_ratchet(lock: String, candidate: String, allow_additio
 fn host_cache_gc_audit(fs: i64, root: String, entries: Vec[HostCacheEntry], counts: HashMap[String, i64],
     budget: i64, cas: i64, ac: i64) {
     let inventory = Vec[CasObjectRecord].new()
-    defer inventory.destroy()
+    defer inventory.drop()
     for entry in entries {
         if unsafe { keel_fs_os_is_file(fs, entry.path) } == 0 { continue }
         let (device, inode) = if let Ok(identity) = hca_file_stamp(host_path_join(root, entry.path)) {
             (builtin.bitcast[i64](identity.device), builtin.bitcast[i64](identity.inode))
         } else { (0, 0) }
         let blob = host_cache_shard(entry.path, "cas")
-        let pinned = blob && cas_quota_has_pin(counts.get(entry.path) ?? 0, CAS_PIN_NONE)
+        let pinned = blob && cas_quota_has_pin(host_cache_gc_count(counts, entry.path, 0), CAS_PIN_NONE)
         inventory.push(CasObjectRecord { object_id: inventory.len(), dev_id: device,
             inode_id: inode, category_bit: if blob { CAT_SHARED_PERSISTENT } else { CAT_INDEX_JOURNAL },
             logical_bytes: entry.size, physical_bytes: entry.size, pin_reason: if pinned { PIN_VISIBLE_AC_ROOT } else { PIN_NONE },
@@ -457,15 +458,15 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
             let area = areas[index]
             if fs != 0 && unsafe { keel_fs_os_is_dir(fs, area) } != 0 {
                 let children = hps_children(host_path_join(global, area))
-                defer children.destroy()
+                defer children.drop()
                 for child in children { if child != "" { try hps_tidy_remove(global, fs, host_path_join(area, child)) } }
             }
         }
         println("cleaned global cache " + global)
         return Ok(0)
     }
-    let entries = Vec[HostCacheEntry].new()
-    defer entries.destroy()
+    let mut entries = Vec[HostCacheEntry].new()
+    defer entries.drop()
     if fs != 0 { host_cache_collect(fs, global, ".", entries) }
     if action == "verify" { return Ok(host_cache_verify(fs, entries)) }
     host_cache_info(global, resolved.source, local, entries, json)

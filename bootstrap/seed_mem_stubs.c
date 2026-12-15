@@ -94,14 +94,6 @@ keel_chunk_hdr_t* keel_chunk_from_ptr(const void* ptr) {
 
 void keel_stage_mem_trace(const char* phase) { (void)phase; }
 
-/* Local GC is unavailable to the portable compiler. */
-keel_local_gc_t* keel_local_gc_create(int64_t budget) { (void)budget; abort(); }
-void keel_local_gc_destroy(keel_local_gc_t* gc) { (void)gc; abort(); }
-void keel_local_gc_collect(keel_local_gc_t* gc) { (void)gc; abort(); }
-uint64_t keel_local_gc_used_bytes(const keel_local_gc_t* gc) { (void)gc; abort(); }
-uint64_t keel_local_gc_live_objects(const keel_local_gc_t* gc) { (void)gc; abort(); }
-uint64_t keel_local_gc_reclaimed_objects(const keel_local_gc_t* gc) { (void)gc; abort(); }
-
 bool kova_arena_dma_pin(keel_chunk_mgr_t* mgr, const void* ptr) { (void)mgr; (void)ptr; abort(); }
 bool kova_arena_dma_unpin(keel_chunk_mgr_t* mgr, const void* ptr) { (void)mgr; (void)ptr; abort(); }
 

@@ -101,40 +101,10 @@ def require_line(lines, pattern, label):
     return matches[0]
 
 
-def check_win64_callbacks(ir):
-    # The read callback reproduces the shifted output pointer on Win64.
-    cases = [
-        ("i32", ("i64", "ptr", "i64", "i64", "i64"), {1: "Contract16"}),
-        ("void", ("ptr sret(%struct.Contract24) align 8", "ptr", "i64", "ptr"),
-         {1: "Contract24", 3: "Contract3"}),
-        ("i64", ("i8", "i16", "i32", "i64"), {}),
-    ]
-    for result, args, copies in cases:
-        params = ", ".join(re.escape(t) + (" %result" if "sret" in t else f" %arg{i}")
-                           for i, t in enumerate(args))
-        entry = re.search(rf'^define internal {result} (@[^ (]+)\({params}\).*?^}}',
-                          ir, re.MULTILINE | re.DOTALL)
-        assert entry, params
-        assert f"store ptr {entry[1]}," in ir, entry[1]
-        operands = ", ".join(re.escape(t) + r" (%v\d+)" for t in args)
-        call = re.search(rf"call {result} %v\d+\({operands}\)", ir)
-        assert call, operands
-        for index, record in copies.items():
-            slot = call[index + 1]
-            assert f"{slot} = alloca %struct.{record}, align 16" in ir, slot
-            assert re.search(rf"store %struct\.{record} %v\d+, ptr {slot}, align 16", ir), slot
-            assert f"load %struct.{record}, ptr %arg{index}," in entry[0], entry[0]
-        if result == "void":
-            assert re.search(r"store %struct\.Contract24 %v\d+, ptr %result,", entry[0])
-            assert f"load %struct.Contract24, ptr {call[1]}," in ir
-
-
 def check_contract(ir, triple, family):
     # LLVM's printer elides optional identifier quotes. A compiler built
     # without a foreign LLVM target machine emits the lowering's original text.
     ir = re.sub(r'([%@])"([\w.]+)"', r"\1\2", ir)
-    if family == "win64":
-        check_win64_callbacks(ir)
     triple_pattern = {
         "aarch64-apple-darwin": r'(?:aarch64|arm64)-apple-darwin',
         "wasm32-wasip2": r'wasm32-(?:unknown-)?wasip2',

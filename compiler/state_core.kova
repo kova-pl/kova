@@ -1,6 +1,7 @@
 package kova_stage1
 
 import diag_perf_serial
+import std.text.{replace_all}
 
 import opt.generic_gec.{GenericExactEntry}
 import host_frontend_cache
@@ -17,7 +18,9 @@ import rt_pkg_policy.{is_rt_package_name}
 // Expression parsers use -1 after a diagnostic. Type lookup also still
 // uses this legacy sentinel for failed resolution; migrating those callers
 // requires a separate parser/generic change. -2 is an unresolved open type,
-// and values <= -3 belong to deferred numeric literals.
+// -3 marks inferred closure returns. Bottom has no runtime representation.
+const TY_NEVER: i64 = -4
+const FIRST_DEFERRED_NUMBER: i64 = -5
 const TY_ERROR: i64 = -1
 
 // CompilerState is passed by value. A cell shares its one-element storage
@@ -71,6 +74,7 @@ struct BodyEffectNode {
     cleanup_edges: Option[i64] = None,
     pure_closure: bool = false,
     trait_no_io: bool = false,
+    drop_impl: bool = false,
     generic_definition: bool = false,
 }
 
@@ -79,6 +83,7 @@ struct BodyEffectCheck {
     required: i64,
     template: bool,
     callback: bool,
+    scoped: bool = false,
 }
 
 struct AnalysisSite {
@@ -113,6 +118,8 @@ struct CompilerState {
     trace_memory: bool = false,
     std_sdk: Option[HpbStdSdk] = None,
     std_sdk_entries: Option[Vec[HpbStdSdkEntry]] = None,
+    reject_todo: bool = false,
+    has_todo: StateCell,
     serial_perf: Option[SerialPerf],
     frontend: Option[HfcScope] = None,
     check_diagnostics: Option[Vec[bool]] = None,
@@ -161,6 +168,7 @@ struct CompilerState {
     var_island_origins: i64,
     projection_place: StateCell,
     projection_view: StateCell,
+    string_loans: StateCell,
     receiver_loans: StateCell,
     // 0 outside a tracked expression, 1 while parsing it, 2 after a sensitive read.
     expression_sensitivity: StateCell,
@@ -212,6 +220,14 @@ struct CompilerState {
     unreachable_sites: i64,
     lossy_conversion_sites: i64,
     must_use_sites: i64,
+    experimental_packages: i64,
+    experimental_reasons: i64,
+    experimental_items: i64,
+    experimental_sites: i64,
+    experimental_messages: i64,
+    experimental_seen: i64,
+    experimental_roots: i64,
+    experimental_allowed: i64,
     deprecated_sites: i64,
     deprecated_names: i64,
     overlay_handle: StateCell,
@@ -304,6 +320,7 @@ struct CompilerState {
     var_kir_names: i64,
     var_type_parameters: i64,
     var_positions: i64,
+    var_drop_plans: i64,
     var_cleanup_places: i64,
     cleanup_addressing: StateCell,
     cleanup_runtime: StateCell,
@@ -345,6 +362,7 @@ struct CompilerState {
     closure_structs: i64,
     closure_functions: i64,
     closure_function_positions: HashMap[i64, i64],
+    disarmed_drop_flags: Vec[String],
     suspend_edges: Vec[SuspendEdge],
     suspend_roots: i64,
     suspend_sites: Vec[LegacySuspendSite],
@@ -367,6 +385,8 @@ struct CompilerState {
     collect_bmeta_cleanup: bool = false,
     bmeta_dependencies: StateCell,
     bmeta_invariant_types: i64,
+    bmeta_private_layouts: i64,
+    bmeta_drop_effects: i64,
     bmeta_alias_index: i64,
     bmeta_alias_identities: i64,
     bmeta_contract_hashes: i64,
@@ -393,6 +413,9 @@ struct CompilerState {
     inline_mode: StateCell,
     active_type_params: StateCell,
     active_type_args: StateCell,
+    drop_module: StateCell,
+    drop_trait: StateCell,
+    drop_template: StateCell,
     active_trait: StateCell,
     active_impl: StateCell,
     active_impl_owner: StateCell,
@@ -664,6 +687,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
     let mode = unsafe { keel_env_get("KEEL_KIR_LOCS") }
     let kir_locs = if mode == "1" || mode == "3" { 1 } else { 0 }
     return CompilerState {
+        has_todo: new_state_cell(0),
         serial_perf: None,
         lint_blocking_calls: Vec[LintBlockingCall].new(),
         lint_fallbacks: Vec[LintFallback].new(),
@@ -702,6 +726,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         var_island_origins: ivec_new(),
         projection_place: new_state_cell(0),
         projection_view: new_state_cell(HIR_REF_NONE),
+        string_loans: new_state_cell(0),
         receiver_loans: new_state_cell(0),
         expression_sensitivity: new_state_cell(0),
         sensitive_tuple: new_state_cell(0),
@@ -746,6 +771,14 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         unreachable_sites: ivec_new(),
         lossy_conversion_sites: ivec_new(),
         must_use_sites: ivec_new(),
+        experimental_packages: sym_index_new(),
+        experimental_reasons: svec_new(),
+        experimental_items: pair_index_new(),
+        experimental_sites: ivec_new(),
+        experimental_messages: svec_new(),
+        experimental_seen: pair_index_new(),
+        experimental_roots: svec_new(),
+        experimental_allowed: sym_index_new(),
         deprecated_sites: ivec_new(),
         deprecated_names: svec_new(),
         overlay_handle: new_state_cell(0),
@@ -834,6 +867,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         var_kir_names: svec_new(),
         var_type_parameters: ivec_new(),
         var_positions: ivec_new(),
+        var_drop_plans: ivec_new(),
         var_cleanup_places: svec_new(),
         cleanup_addressing: new_state_cell(0),
         cleanup_runtime: new_state_cell(0),
@@ -874,6 +908,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         closure_structs: svec_new(),
         closure_functions: svec_new(),
         closure_function_positions: HashMap[i64, i64].new(),
+        disarmed_drop_flags: Vec[String].new(),
         suspend_edges: Vec[SuspendEdge].new(),
         suspend_roots: ivec_new(),
         suspend_sites: Vec[LegacySuspendSite].new(),
@@ -903,6 +938,8 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         bmeta_contracts: new_state_cell(0),
         bmeta_dependencies: new_state_cell(0),
         bmeta_invariant_types: sym_index_new(),
+        bmeta_private_layouts: sym_index_new(),
+        bmeta_drop_effects: sym_index_new(),
         bmeta_alias_index: sym_index_new(),
         bmeta_alias_identities: svec_new(),
         bmeta_contract_hashes: svec_new(),
@@ -922,6 +959,9 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
         inline_mode: new_state_cell(0),
         active_type_params: new_state_cell(0),
         active_type_args: new_state_cell(0),
+        drop_module: new_state_cell(-1),
+        drop_trait: new_state_cell(-1),
+        drop_template: new_state_cell(0),
         active_trait: new_state_cell(-1),
         active_impl: new_state_cell(0),
         active_impl_owner: new_state_cell(-1),
@@ -1137,6 +1177,9 @@ fn add_decl_flag(flags: i64, flag: i64) -> i64 {
     return flags + flag
 }
 
+// AGG_FN packs guarantees in bits 0..4, inference in bit 5 and the C ABI in bit 15.
+const FN_ABI_EXTERN_C: i64 = 32768
+const DECL_NO_BLOCK: i64 = 2097152
 const DECL_EFFECTS_OF: i64 = 8192
 
 const DECL_CACHE_INVARIANT: i64 = 16384
@@ -1144,6 +1187,11 @@ const DECL_ANY_BIT_PATTERN: i64 = 32768
 const DECL_SYNC_LOCK_GUARD: i64 = 262144
 const DECL_IO: i64 = 524288
 const DECL_INTERNAL: i64 = 1048576
+
+// Guarantees occupy the low nibble. ConditionalDeps use fn_effect_params
+// (parameter indices), and EntryABI uses separate FN_ABI flags / L3 metadata.
+const GUARANTEE_MASK: i64 = 15
+const BODY_GUARANTEES: i64 = 7
 
 // Legacy metadata stores only unconditional effects. Source declarations
 // retain the dependent contract and its original guarantees.
@@ -1156,6 +1204,7 @@ fn declared_effect_mask(flags: i64) -> i64 {
     if has_decl_flag(flags, 128) { mask += 1 }
     if has_decl_flag(flags, 64) { mask += 2 }
     if has_decl_flag(flags, 32) { mask += 4 }
+    if has_decl_flag(flags, DECL_NO_BLOCK) { mask += 8 }
     return mask
 }
 
@@ -1164,13 +1213,12 @@ fn effect_flags(mask: i64) -> i64 {
     if has_decl_flag(mask, 4) { flags += 32 }
     if has_decl_flag(mask, 2) { flags += 64 }
     if has_decl_flag(mask, 1) { flags += 128 }
+    if has_decl_flag(mask, 8) { flags += DECL_NO_BLOCK }
     return flags
 }
 
 fn effect_superset(source: i64, destination: i64) -> bool {
-    return (!has_decl_flag(destination, 1) || has_decl_flag(source, 1)) &&
-        (!has_decl_flag(destination, 2) || has_decl_flag(source, 2)) &&
-        (!has_decl_flag(destination, 4) || has_decl_flag(source, 4))
+    return (destination & GUARANTEE_MASK & ~source) == 0
 }
 
 fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String) {
@@ -1192,7 +1240,7 @@ fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String)
 }
 
 fn check_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
-    note_body_effect(st, pos, name, 7 & ~callee)
+    note_body_effect(st, pos, name, BODY_GUARANTEES & ~callee)
     validate_call_effects(st, pos, name, callee)
 }
 
@@ -1258,9 +1306,12 @@ fn check_no_alloc(st: CompilerState, pos: i64, operation: String) {
     }
 }
 
+// Generated from contracts/std_core_manifest.json by scripts/std_visibility.py
 fn internal_module_name(name: String) -> bool {
-    return name == "std.internal" || str_starts_with(name, "std.internal.") ||
-        name == "std.contracts" || str_starts_with(name, "std.contracts.") ||
+    return name == "std.contracts" || str_starts_with(name, "std.contracts.") ||
+        name == "std.internal" || str_starts_with(name, "std.internal.") ||
+        name == "std.recipes" || str_starts_with(name, "std.recipes.") ||
+        name == "std.sys" || str_starts_with(name, "std.sys.") ||
         name == "core" || str_starts_with(name, "core.")
 }
 
@@ -1298,7 +1349,9 @@ fn check_internal_access(st: CompilerState, pos: i64, declaration: i64, flags: i
 }
 
 fn check_decl_access(st: CompilerState, use_pos: i64, decl_pos: i64, flags: i64, kind: String, action: String) {
-    if !check_internal_access(st, use_pos, decl_pos, flags) || decl_pos < 0 || has_decl_flag(flags, 16) {
+    if !check_internal_access(st, use_pos, decl_pos, flags) || decl_pos < 0 { return }
+    if has_decl_flag(flags, 16) {
+        if action != "import" { check_experimental_item(st, use_pos, decl_pos) }
         return
     }
     let owner: i64 = token_package(st, decl_pos)
@@ -1397,9 +1450,12 @@ fn report_error_at_with_trace(st: CompilerState, pos: i64, code: String, msg: St
     let mut length: i64 = str_len(token_text(st, location))
     if ivec_get(st.tok_kinds, location) == 3 { length += 2 }
     let span = ivec_len(st.diagnostic_spans)
-    save_error(st, diagnostic, svec_get(st.tok_files, location), token_line(st, location), ivec_get(st.tok_cols, location), length, msg)
-    if trace != "" && ivec_len(st.diagnostic_spans) > span {
-        let _stored = st.diagnostic_traces.insert(span, trace)
+    let note = if trace == "" { "" } else { replace_all(replace_all(trace, "\r", " "), "\n", " ") }
+    let human = note != "" && read_state_cell(st.json_diagnostics) == 0
+    save_error(st, diagnostic, svec_get(st.tok_files, location), token_line(st, location),
+        ivec_get(st.tok_cols, location), length, if human { msg + " (note: " + note + ")" } else { msg })
+    if note != "" && ivec_len(st.diagnostic_spans) > span {
+        let _stored = st.diagnostic_traces.insert(span, note)
     }
 }
 

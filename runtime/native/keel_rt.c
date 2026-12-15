@@ -252,9 +252,7 @@ void keel_cleanup_pop(keel_cleanup_node_t* node) {
     keel_rt_fatal_trap("cleanup pop out of order");
 }
 
-const char* keel_rt_last_trap_message(void) {
-    return current_isolation_state()->last_trap;
-}
+const char* keel_rt_last_trap_message(void) { return current_isolation_state()->last_trap; }
 
 static void remember_trap_message(keel_isolation_state_t* state, const char* msg) {
     size_t size = 0;
@@ -462,6 +460,9 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 #elif defined(_MSC_VER)
     keel_trap_capture_pcs(&info, 0, (uintptr_t)_ReturnAddress());
 #endif
+    /* Policy may replace storage backing text. Save recovery data first,
+       while still passing the full, untruncated message to the policy. */
+    remember_trap_message(state, text);
     keel_trap_decision_t decision = decide_trap(state, &info);
     keel_isolation_frame_t* target = state->isolation_top;
     bool recover = target && decision == KEEL_TRAP_DECISION_ISOLATE_TASK;
@@ -469,7 +470,6 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
     if (!recover && keel_debug_crash_output_requested())
         capture_trap_summary(&summary, kind, info.holding_shared_lock);
 #endif
-    remember_trap_message(state, text);
     info.message = state->last_trap;
 
     state->unwinding_trap = true;
@@ -503,26 +503,11 @@ void keel_trap_with_kind(keel_trap_kind_t kind, const char* msg) {
 }
 
 void keel_trap(const char* msg) { keel_trap_with_kind(KEEL_TRAP_KIND_RUNTIME, msg); }
-
-void keel_println(const char* s) {
-    puts(s ? s : "");
-}
-
-void keel_print_str(const char* s) {
-    fputs(s ? s : "", stdout);
-}
-
-void keel_print_i64(int64_t v) {
-    printf("%lld\n", (long long)v);
-}
-
-void keel_print_f64(double v) {
-    printf("%g\n", v);
-}
-
-void keel_print_bool(bool b) {
-    puts(b ? "true" : "false");
-}
+void keel_println(const char* s) { puts(s ? s : ""); }
+void keel_print_str(const char* s) { fputs(s ? s : "", stdout); }
+void keel_print_i64(int64_t v) { printf("%lld\n", (long long)v); }
+void keel_print_f64(double v) { printf("%g\n", v); }
+void keel_print_bool(bool b) { puts(b ? "true" : "false"); }
 
 void keel_assert_eq(int64_t a, int64_t b) {
     if (a != b) {
@@ -566,9 +551,7 @@ static void lock_custom_mem(void) {
     while (atomic_flag_test_and_set_explicit(&g_custom_mem_gate, memory_order_acquire)) {}
 }
 
-static void unlock_custom_mem(void) {
-    atomic_flag_clear_explicit(&g_custom_mem_gate, memory_order_release);
-}
+static void unlock_custom_mem(void) { atomic_flag_clear_explicit(&g_custom_mem_gate, memory_order_release); }
 
 static bool custom_mem_parts(const void* handle, size_t* index_out, uint64_t* generation_out) {
     const uintptr_t bits = (uintptr_t)handle;
@@ -734,27 +717,21 @@ void keel_evidence_mem_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* c
     push_mem(frame, cleanup, mgr, restore_mem);
 }
 
-void keel_evidence_mem_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
-    evidence_pop(frame, cleanup);
-}
+void keel_evidence_mem_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) { evidence_pop(frame, cleanup); }
 
 void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
                             keel_ctx_evidence_t* entry) {
     evidence_push(&current_scopes()->ctx_top, frame, cleanup, entry, restore_ctx);
 }
 
-void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
-    evidence_pop(frame, cleanup);
-}
+void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) { evidence_pop(frame, cleanup); }
 
 void keel_evidence_err_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
                             keel_error_manager_t* mgr) {
     evidence_push(&current_scopes()->err_top, frame, cleanup, mgr, restore_err);
 }
 
-void keel_evidence_err_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
-    evidence_pop(frame, cleanup);
-}
+void keel_evidence_err_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) { evidence_pop(frame, cleanup); }
 
 void keel_evidence_task_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup, void* mgr) {
     evidence_push(&current_scopes()->task_top, frame, cleanup, mgr, restore_task);
@@ -813,9 +790,7 @@ static BOOL CALLBACK create_arena_key(PINIT_ONCE once, PVOID arg, PVOID* context
     arena_key = FlsAlloc(dispose_thread_arena);
     return arena_key != FLS_OUT_OF_INDEXES;
 }
-static bool init_arena_key(void) {
-    return InitOnceExecuteOnce(&arena_key_once, create_arena_key, NULL, NULL) != 0;
-}
+static bool init_arena_key(void) { return InitOnceExecuteOnce(&arena_key_once, create_arena_key, NULL, NULL) != 0; }
 static keel_chunk_mgr_t* get_thread_arena(void) { return FlsGetValue(arena_key); }
 static bool set_thread_arena(keel_chunk_mgr_t* arena) { return FlsSetValue(arena_key, arena) != 0; }
 #else
@@ -948,9 +923,7 @@ keel_chunk_mgr_t* keel_mem_scoped_arena(void) {
     return keel_current_frame()->mem_mgr;
 }
 
-bool keel_mem_has_scoped_arena(void) {
-    return keel_mem_scoped_arena() != NULL;
-}
+bool keel_mem_has_scoped_arena(void) { return keel_mem_scoped_arena() != NULL; }
 
 char* keel_rt_alloc_cstr(size_t len) {
     if (len == SIZE_MAX) return NULL;
@@ -972,9 +945,7 @@ static const void* evidence_address(uint64_t id) {
     return NULL;
 }
 
-const void* keel_evidence_manager_get(uint64_t slot) {
-    return slot != 0 && slot <= 11 ? evidence_address(slot) : NULL;
-}
+const void* keel_evidence_manager_get(uint64_t slot) { return slot != 0 && slot <= 11 ? evidence_address(slot) : NULL; }
 
 const void* keel_evidence_compiler_get(uint64_t site) {
     return site >= (UINT64_C(1) << 62) && site < (UINT64_C(1) << 63) ? evidence_address(site) : NULL;
@@ -998,18 +969,14 @@ const char* keel_argv(int64_t idx) {
     return g_keel_argv[idx] ? g_keel_argv[idx] : "";
 }
 
-void keel_eprintln(const char* s) {
-    fprintf(stderr, "%s\n", s ? s : "");
-}
+void keel_eprintln(const char* s) { fprintf(stderr, "%s\n", s ? s : ""); }
 
 void keel_exit(int64_t code) {
     keel_rt_domain_shutdown();
     exit((int)code);
 }
 
-static bool keel_path_is_separator(char c) {
-    return c == '/' || c == '\\';
-}
+static bool keel_path_is_separator(char c) { return c == '/' || c == '\\'; }
 
 int64_t keel_file_exists(const char* path) {
     if (!path) return 0;

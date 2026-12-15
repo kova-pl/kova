@@ -1,0 +1,1273 @@
+//! Bounded JSON Schema 2020-12 evaluation with evaluated-location tracking.
+
+package x.schema.json2020
+
+import std.collections.{Vec}
+import std.internal.rt.{byte_slice_raw}
+import std.text.scan.{byte_at, byte_len}
+
+struct ActiveFrame {
+    doc: i64,
+    node: i64,
+    instance: i64,
+}
+
+struct ValidationBudget {
+    steps: []mut i64,
+    max_steps: i64,
+}
+
+struct ValidationContext {
+    registry: RegistryView,
+    instance: JsonDocument,
+    errors: Vec[Diagnostic],
+    active: Vec[ActiveFrame],
+    dynamic_scope: Vec[String],
+    limits: ValidationLimits,
+    budget: ValidationBudget,
+    ref_depth: i64,
+}
+
+fn error_checkpoint(mut ctx: ValidationContext) -> i64 {
+    return ctx.errors.len()
+}
+
+fn rollback_errors(mut ctx: ValidationContext, checkpoint: i64) -> void {
+    while ctx.errors.len() > checkpoint {
+        let _ = ctx.errors.pop()
+    }
+}
+
+fn schema_pointer(mut ctx: ValidationContext, doc_index: i64, node: i64) -> String {
+    return ctx.registry.docs[doc_index].pointers.index_get(node)
+}
+
+fn fail_keyword(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, keyword: String,
+    instance_path: String, message: String,
+) -> void {
+    if ctx.errors.len() >= ctx.limits.max_errors {
+        return
+    }
+    let schema_path = pointer_child(schema_pointer(mut ctx, doc_index, schema_node), keyword)
+    ctx.errors.push(Diagnostic {
+        keyword: keyword,
+        instance_path: instance_path,
+        schema_path: schema_path,
+        message: message,
+    })
+}
+
+fn fail_false_schema(mut ctx: ValidationContext, doc_index: i64, schema_node: i64,
+    instance_path: String,
+) -> void {
+    if ctx.errors.len() >= ctx.limits.max_errors {
+        return
+    }
+    let path = schema_pointer(mut ctx, doc_index, schema_node)
+    ctx.errors.push(Diagnostic {
+        keyword: "false",
+        instance_path: instance_path,
+        schema_path: path,
+        message: "the false schema rejects every instance",
+    })
+}
+
+fn active_contains(mut ctx: ValidationContext, doc_index: i64, schema_node: i64,
+    instance: i64,
+) -> bool {
+    let mut index = 0
+    while index < ctx.active.len() {
+        let frame = ctx.active[index]
+        if frame.doc == doc_index && frame.node == schema_node && frame.instance == instance {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn charge_validation_steps(budget: ValidationBudget, amount: i64) -> Result[void, SchemaError] {
+    if amount > budget.max_steps - budget.steps[0] {
+        return Err(SchemaError.LimitExceeded)
+    }
+    budget.steps[0] += amount
+    return Ok(void)
+}
+
+fn enter_schema(mut ctx: ValidationContext, doc_index: i64, schema_node: i64,
+    instance: i64,
+) -> Result[void, SchemaError] {
+    try charge_validation_steps(ctx.budget, 1)
+    if active_contains(mut ctx, doc_index, schema_node, instance) {
+        return Err(SchemaError.CycleDetected("instance schema re-entry"))
+    }
+    ctx.active.push(ActiveFrame {
+        doc: doc_index,
+        node: schema_node,
+        instance: instance,
+    })
+    return Ok(void)
+}
+
+fn leave_schema(mut ctx: ValidationContext) -> void {
+    let _ = ctx.active.pop()
+}
+
+fn resolve_pointer(document: JsonView, start: i64, pointer: String) -> Option[i64] {
+    if pointer == "" {
+        return Some(start)
+    }
+    if byte_at(pointer, 0) != 47 {
+        return None
+    }
+    let mut node = start
+    let size = byte_len(pointer)
+    let mut position = 1
+    while true {
+        let segment_start = position
+        while position < size && byte_at(pointer, position) != 47 {
+            position += 1
+        }
+        let token = pointer_unescape(byte_slice_raw(pointer, segment_start, position))
+        if document.is_object(node) {
+            let Some(member) = document.object_member(node, token) else { return None }
+            node = member
+        } else if document.is_array(node) {
+            let length = byte_len(token)
+            if length == 0 || (length > 1 && byte_at(token, 0) == 48) {
+                return None
+            }
+            let mut index = 0
+            let mut digit_index = 0
+            while digit_index < length {
+                let ch = byte_at(token, digit_index)
+                if ch < 48 || ch > 57 {
+                    return None
+                }
+                let digit = ch - 48
+                if index > (9223372036854775807 - digit) / 10 {
+                    return None
+                }
+                index = index * 10 + digit
+                digit_index += 1
+            }
+            let Some(element) = document.array_at(node, index) else { return None }
+            node = element
+        } else {
+            return None
+        }
+        if position == size {
+            return Some(node)
+        }
+        position += 1
+    }
+    return None
+}
+
+fn resolve_reference(mut ctx: ValidationContext, base: String, reference: String,
+    dynamic: bool,
+) -> Result[SchemaLocation, SchemaError] {
+    let full = uri_resolve(base, reference)
+    let resource_uri = uri_strip_fragment(full)
+    let Some(resource) = ctx.registry.find_resource(resource_uri) else {
+        return Err(SchemaError.UnresolvedRef(full))
+    }
+    let raw_fragment = uri_fragment(full)
+    let fragment = uri_percent_decode(raw_fragment)
+    if fragment == "" {
+        return Ok(resource)
+    }
+    if byte_at(fragment, 0) == 47 {
+        let Some(node) = resolve_pointer(
+            ctx.registry.docs[resource.doc].doc.view(),
+            resource.node,
+            fragment,
+        ) else {
+            return Err(SchemaError.UnresolvedRef(full))
+        }
+        return Ok(SchemaLocation {
+            doc: resource.doc,
+            node: node,
+            pointer: ctx.registry.docs[resource.doc].pointers.index_get(node),
+            base: ctx.registry.docs[resource.doc].bases.index_get(node),
+        })
+    }
+    let name = try check_anchor_name(fragment, raw_fragment)
+    if dynamic {
+        let initial = ctx.registry.find_dynamic_anchor(resource_uri, name)
+        if initial != None {
+            let mut index = 0
+            while index < ctx.dynamic_scope.len() {
+                let scope_uri = ctx.dynamic_scope[index]
+                let candidate = ctx.registry.find_dynamic_anchor(scope_uri, name)
+                if candidate != None {
+                    return match candidate {
+                        Some(value) => Ok(value),
+                        None => Err(SchemaError.UnresolvedRef(full)),
+                    }
+                }
+                index += 1
+            }
+            return match initial {
+                Some(value) => Ok(value),
+                None => Err(SchemaError.UnresolvedRef(full)),
+            }
+        }
+    }
+    let Some(anchor) = ctx.registry.find_anchor(resource_uri, name) else {
+        return Err(SchemaError.UnresolvedRef(full))
+    }
+    return Ok(anchor)
+}
+
+fn validate_ref_target(mut ctx: ValidationContext, location: SchemaLocation, instance: i64,
+    instance_path: String,
+) -> Result[EvalResult, SchemaError] {
+    ctx.ref_depth += 1
+    defer { ctx.ref_depth -= 1 }
+    if ctx.ref_depth > ctx.limits.max_ref_depth {
+        return Err(SchemaError.LimitExceeded)
+    }
+    return visit(mut ctx, location.doc, location.node, instance, instance_path)
+}
+
+fn visit_ignored(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, instance: i64,
+    instance_path: String,
+) -> Result[bool, SchemaError] {
+    let mut evaluated = try visit(mut ctx, doc_index, schema_node, instance, instance_path)
+    let valid = evaluated.valid
+    eval_destroy(move evaluated)
+    return Ok(valid)
+}
+
+fn visit(mut ctx: ValidationContext, doc_index: i64, schema_node: i64, instance: i64,
+    instance_path: String,
+) -> Result[EvalResult, SchemaError] {
+    if doc_index < 0 || doc_index >= ctx.registry.docs.len() {
+        return Err(SchemaError.InvalidSchema("schema document is unavailable"))
+    }
+    let schema = ctx.registry.docs[doc_index].doc.view()
+    let base = ctx.registry.docs[doc_index].bases.index_get(schema_node)
+    try enter_schema(mut ctx, doc_index, schema_node, instance)
+    defer leave_schema(mut ctx)
+
+    let mut pushed_scope = false
+    if ctx.dynamic_scope.len() == 0 ||
+    ctx.dynamic_scope[ctx.dynamic_scope.len() - 1] != base {
+        ctx.dynamic_scope.push(base)
+        pushed_scope = true
+    }
+    defer {
+        if pushed_scope {
+            let _ = ctx.dynamic_scope.pop()
+        }
+    }
+
+    if schema.kind_at(schema_node) == 1 {
+        let mut scalar = eval_create(true)
+        if !schema.flag_at(schema_node) {
+            scalar.valid = false
+            fail_false_schema(mut ctx, doc_index, schema_node, instance_path)
+        }
+        return Ok(move scalar)
+    }
+    if !schema.is_object(schema_node) {
+        return Err(SchemaError.InvalidSchema("schema must be an object or boolean"))
+    }
+
+    let mut result = eval_create(true)
+    apply_keywords(
+        mut ctx,
+        schema,
+        doc_index,
+        schema_node,
+        instance,
+        instance_path,
+        mut result,
+    ) catch error {
+        eval_destroy(move result)
+        return Err(error)
+    }
+    return Ok(move result)
+}
+
+fn apply_keywords(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
+) -> Result[void, SchemaError] {
+    try apply_ref_keywords(mut ctx, schema, doc_index, schema_node, instance,
+        instance_path, mut result,
+    )
+    try apply_assertions(mut ctx, schema, doc_index, schema_node, instance,
+        instance_path, mut result,
+    )
+    try apply_composition(mut ctx, schema, doc_index, schema_node, instance,
+        instance_path, mut result,
+    )
+    try apply_object_applicators(mut ctx, schema, doc_index, schema_node, instance,
+        instance_path, mut result,
+    )
+    try apply_array_applicators(mut ctx, schema, doc_index, schema_node, instance,
+        instance_path, mut result,
+    )
+    try apply_unevaluated(mut ctx, schema, doc_index, schema_node, instance,
+        instance_path, mut result,
+    )
+    return Ok(void)
+}
+
+fn apply_ref_keywords(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
+) -> Result[void, SchemaError] {
+    if doc_index < 0 || doc_index >= ctx.registry.docs.len() {
+        return Err(SchemaError.InvalidSchema("schema document is unavailable"))
+    }
+    let base = ctx.registry.docs[doc_index].bases.index_get(schema_node)
+    let reference = schema.object_member(schema_node, "$ref")
+    if let Some(reference_node) = reference {
+        if !schema.is_string(reference_node) {
+            return Err(SchemaError.InvalidSchema("$ref must be a string"))
+        }
+        let target = try resolve_reference(mut ctx, base, schema.text_at(reference_node), false)
+        let mut evaluated = try validate_ref_target(mut ctx, target, instance, instance_path)
+        if !evaluated.valid {
+            result.valid = false
+        }
+        eval_merge(mut result, mut evaluated)
+        eval_destroy(move evaluated)
+    }
+    let dynamic_reference = schema.object_member(schema_node, "$dynamicRef")
+    if let Some(reference_node) = dynamic_reference {
+        if !schema.is_string(reference_node) {
+            return Err(SchemaError.InvalidSchema("$dynamicRef must be a string"))
+        }
+        let target = try resolve_reference(mut ctx, base, schema.text_at(reference_node), true)
+        let mut evaluated = try validate_ref_target(mut ctx, target, instance, instance_path)
+        if !evaluated.valid {
+            result.valid = false
+        }
+        eval_merge(mut result, mut evaluated)
+        eval_destroy(move evaluated)
+    }
+    return Ok(void)
+}
+
+fn type_matches(schema: JsonView, type_node: i64, instance_doc: JsonView,
+    instance: i64,
+) -> Result[bool, SchemaError] {
+    if schema.is_string(type_node) {
+        let name = schema.text_at(type_node)
+        if !valid_type_name(name) {
+            return Err(SchemaError.InvalidSchema("unknown type name " + name))
+        }
+        return Ok(instance_matches_type(instance_doc, instance, name))
+    }
+    if !schema.is_array(type_node) {
+        return Err(SchemaError.InvalidSchema("type must be a string or array of strings"))
+    }
+    if schema.array_len(type_node) == 0 {
+        return Err(SchemaError.InvalidSchema("type array must not be empty"))
+    }
+    let mut index = 0
+    while index < schema.array_len(type_node) {
+        let Some(item) = schema.array_at(type_node, index) else {
+            return Err(SchemaError.InvalidSchema("type array contains an invalid entry"))
+        }
+        if !schema.is_string(item) {
+            return Err(SchemaError.InvalidSchema("type array entries must be strings"))
+        }
+        let name = schema.text_at(item)
+        if !valid_type_name(name) {
+            return Err(SchemaError.InvalidSchema("unknown type name " + name))
+        }
+        if instance_matches_type(instance_doc, instance, name) {
+            return Ok(true)
+        }
+        index += 1
+    }
+    return Ok(false)
+}
+
+fn valid_type_name(name: String) -> bool {
+    return name == "null" || name == "boolean" || name == "object" || name == "array" ||
+    name == "number" || name == "string" || name == "integer"
+}
+
+fn instance_matches_type(document: JsonView, instance: i64, name: String) -> bool {
+    let kind = document.kind_at(instance)
+    if name == "null" {
+        return kind == 0
+    }
+    if name == "boolean" {
+        return kind == 1
+    }
+    if name == "object" {
+        return kind == 5
+    }
+    if name == "array" {
+        return kind == 4
+    }
+    if name == "number" {
+        return kind == 2
+    }
+    if name == "string" {
+        return kind == 3
+    }
+    if name == "integer" {
+        return kind == 2 && is_integral_number(document.number_at(instance))
+    }
+    return false
+}
+
+fn nonnegative_integer_keyword(schema: JsonView, schema_node: i64, keyword: String,
+) -> Result[i64, SchemaError] {
+    let Some(value) = schema.object_member(schema_node, keyword) else { return Ok(-1) }
+    if schema.is_number(value) {
+        if let Some(count) = number_cardinality(schema.number_at(value)) {
+            return Ok(count)
+        }
+    }
+    return Err(SchemaError.InvalidSchema(keyword + " must be a nonnegative integer"))
+}
+
+fn apply_assertions(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
+) -> Result[void, SchemaError] {
+    let type_node = schema.object_member(schema_node, "type")
+    if let Some(type_node) = type_node {
+        if !try type_matches(schema, type_node, ctx.instance.view(), instance) {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "type", instance_path,
+                "instance does not match the declared type",
+            )
+        }
+    }
+
+    let const_node = schema.object_member(schema_node, "const")
+    if let Some(const_node) = const_node {
+        if !try json_equal(schema, const_node, ctx.instance.view(), instance, 0, None) {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "const", instance_path,
+                "instance does not equal the const value",
+            )
+        }
+    }
+
+    let enum_node = schema.object_member(schema_node, "enum")
+    if let Some(enum_node) = enum_node {
+        if !schema.is_array(enum_node) {
+            return Err(SchemaError.InvalidSchema("enum must be an array"))
+        }
+        let mut found = false
+        let mut index = 0
+        while index < schema.array_len(enum_node) {
+            let Some(candidate) = schema.array_at(enum_node, index) else { break }
+            if try json_equal(schema, candidate, ctx.instance.view(), instance, 0, None) {
+                found = true
+                break
+            }
+            index += 1
+        }
+        if !found {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "enum", instance_path,
+                "instance is not one of the enum values",
+            )
+        }
+    }
+
+    if ctx.instance.view().is_number(instance) {
+        let value = ctx.instance.view().number_at(instance)
+        let multiple = schema.object_member(schema_node, "multipleOf")
+        if let Some(multiple_node) = multiple {
+            if !schema.is_number(multiple_node) {
+                return Err(SchemaError.InvalidSchema("multipleOf must be a number"))
+            }
+            let divisor = schema.number_at(multiple_node)
+            if divisor.negative || divisor.digits == "" {
+                return Err(SchemaError.InvalidSchema("multipleOf must be greater than zero"))
+            }
+            if !try decimal_is_multiple(ctx.budget, value, divisor) {
+                result.valid = false
+                fail_keyword(mut ctx, doc_index, schema_node, "multipleOf", instance_path,
+                    "number is not a multiple of the declared divisor",
+                )
+            }
+        }
+        if !try numeric_bound(mut ctx, schema, doc_index, schema_node, instance_path, "maximum",
+            value, false,
+        ) {
+            result.valid = false
+        }
+        if !try numeric_bound(mut ctx, schema, doc_index, schema_node, instance_path,
+            "exclusiveMaximum", value, true,
+        ) {
+            result.valid = false
+        }
+        if !try numeric_bound(mut ctx, schema, doc_index, schema_node, instance_path, "minimum",
+            value, false,
+        ) {
+            result.valid = false
+        }
+        if !try numeric_bound(mut ctx, schema, doc_index, schema_node, instance_path,
+            "exclusiveMinimum", value, true,
+        ) {
+            result.valid = false
+        }
+    }
+
+    if ctx.instance.view().is_string(instance) {
+        let value = ctx.instance.view().text_at(instance)
+        let length = string_scalar_count(value)
+        let min_length = try nonnegative_integer_keyword(schema, schema_node, "minLength")
+        if min_length >= 0 && length < min_length {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "minLength", instance_path,
+                "string is shorter than minLength",
+            )
+        }
+        let max_length = try nonnegative_integer_keyword(schema, schema_node, "maxLength")
+        if max_length >= 0 && length > max_length {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "maxLength", instance_path,
+                "string is longer than maxLength",
+            )
+        }
+        let pattern_node = schema.object_member(schema_node, "pattern")
+        if let Some(pattern_node) = pattern_node {
+            if !schema.is_string(pattern_node) {
+                return Err(SchemaError.InvalidSchema("pattern must be a string"))
+            }
+            let pattern = schema.text_at(pattern_node)
+            if !try json_pattern_matches(pattern, value) {
+                result.valid = false
+                fail_keyword(mut ctx, doc_index, schema_node, "pattern", instance_path,
+                    "string does not match the declared pattern",
+                )
+            }
+        }
+    }
+
+    if ctx.instance.view().is_array(instance) {
+        let length = ctx.instance.view().array_len(instance)
+        let min_items = try nonnegative_integer_keyword(schema, schema_node, "minItems")
+        if min_items >= 0 && length < min_items {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "minItems", instance_path,
+                "array has fewer than minItems elements",
+            )
+        }
+        let max_items = try nonnegative_integer_keyword(schema, schema_node, "maxItems")
+        if max_items >= 0 && length > max_items {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "maxItems", instance_path,
+                "array has more than maxItems elements",
+            )
+        }
+        let unique_node = schema.object_member(schema_node, "uniqueItems")
+        if let Some(unique_node) = unique_node {
+            if schema.kind_at(unique_node) != 1 {
+                return Err(SchemaError.InvalidSchema("uniqueItems must be a boolean"))
+            }
+            if schema.flag_at(unique_node) && (try array_has_duplicates(mut ctx, instance)) {
+                result.valid = false
+                fail_keyword(mut ctx, doc_index, schema_node, "uniqueItems", instance_path,
+                    "array items are not unique",
+                )
+            }
+        }
+    }
+
+    if ctx.instance.view().is_object(instance) {
+        let length = ctx.instance.view().object_len(instance)
+        let min_properties = try nonnegative_integer_keyword(schema, schema_node, "minProperties")
+        if min_properties >= 0 && length < min_properties {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "minProperties", instance_path,
+                "object has fewer than minProperties members",
+            )
+        }
+        let max_properties = try nonnegative_integer_keyword(schema, schema_node, "maxProperties")
+        if max_properties >= 0 && length > max_properties {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "maxProperties", instance_path,
+                "object has more than maxProperties members",
+            )
+        }
+        if !try check_required(mut ctx, schema, doc_index, schema_node, instance, instance_path) {
+            result.valid = false
+        }
+        if !try check_dependent_required(mut ctx, schema, doc_index, schema_node, instance,
+            instance_path,
+        ) {
+            result.valid = false
+        }
+    }
+    return Ok(void)
+}
+
+fn numeric_bound(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance_path: String, keyword: String, value: ExactNumber,
+    exclusive: bool,
+) -> Result[bool, SchemaError] {
+    let Some(bound) = schema.object_member(schema_node, keyword) else { return Ok(true) }
+    if !schema.is_number(bound) {
+        return Err(SchemaError.InvalidSchema(keyword + " must be a number"))
+    }
+    let ordering = compare_numbers(value, schema.number_at(bound))
+    let upper = keyword == "maximum" || keyword == "exclusiveMaximum"
+    let failed = if upper {
+        if exclusive { ordering >= 0 } else { ordering > 0 }
+    } else {
+        if exclusive { ordering <= 0 } else { ordering < 0 }
+    }
+    if failed {
+        fail_keyword(mut ctx, doc_index, schema_node, keyword, instance_path,
+            "number violates the declared bound",
+        )
+        return Ok(false)
+    }
+    return Ok(true)
+}
+
+fn array_has_duplicates(mut ctx: ValidationContext, instance: i64) -> Result[bool, SchemaError] {
+    let document = ctx.instance.view()
+    let length = document.array_len(instance)
+    let mut left = 0
+    while left < length {
+        let Some(left_node) = document.array_at(instance, left) else { return Ok(false) }
+        let mut right = left + 1
+        while right < length {
+            let Some(right_node) = document.array_at(instance, right) else { return Ok(false) }
+            if try json_equal(document, left_node, document, right_node, 0, Some(ctx.budget)) {
+                return Ok(true)
+            }
+            right += 1
+        }
+        left += 1
+    }
+    return Ok(false)
+}
+
+fn check_required(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String,
+) -> Result[bool, SchemaError] {
+    let Some(required) = schema.object_member(schema_node, "required") else { return Ok(true) }
+    if !schema.is_array(required) {
+        return Err(SchemaError.InvalidSchema("required must be an array of strings"))
+    }
+    let mut valid = true
+    let mut index = 0
+    while index < schema.array_len(required) {
+        let Some(name_node) = schema.array_at(required, index) else { break }
+        if !schema.is_string(name_node) {
+            return Err(SchemaError.InvalidSchema("required entries must be strings"))
+        }
+        let name = schema.text_at(name_node)
+        if ctx.instance.view().object_member(instance, name) == None {
+            valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "required", instance_path,
+                "required property is missing: " + name,
+            )
+        }
+        index += 1
+    }
+    return Ok(valid)
+}
+
+fn check_dependent_required(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String,
+) -> Result[bool, SchemaError] {
+    let Some(dependencies) = schema.object_member(schema_node, "dependentRequired") else {
+        return Ok(true)
+    }
+    if !schema.is_object(dependencies) {
+        return Err(SchemaError.InvalidSchema("dependentRequired must be an object"))
+    }
+    let mut valid = true
+    let mut index = 0
+    while index < schema.object_len(dependencies) {
+        let Some(trigger) = schema.object_key_at(dependencies, index) else { break }
+        let Some(required) = schema.object_value_at(dependencies, index) else { break }
+        if !schema.is_array(required) {
+            return Err(SchemaError.InvalidSchema("dependentRequired values must be arrays"))
+        }
+        if ctx.instance.view().object_member(instance, trigger) != None {
+            let mut required_index = 0
+            while required_index < schema.array_len(required) {
+                let Some(name_node) = schema.array_at(required, required_index) else { break }
+                if !schema.is_string(name_node) {
+                    return Err(SchemaError.InvalidSchema(
+                        "dependentRequired entries must be strings"))
+                }
+                let name = schema.text_at(name_node)
+                if ctx.instance.view().object_member(instance, name) == None {
+                    valid = false
+                    fail_keyword(mut ctx,
+                        doc_index,
+                        schema_node,
+                        "dependentRequired",
+                        instance_path,
+                        "property " + trigger + " requires " + name,
+                    )
+                }
+                required_index += 1
+            }
+        }
+        index += 1
+    }
+    return Ok(valid)
+}
+
+fn apply_composition(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
+) -> Result[void, SchemaError] {
+    let all_of = schema.object_member(schema_node, "allOf")
+    if let Some(all_of) = all_of {
+        if !schema.is_array(all_of) {
+            return Err(SchemaError.InvalidSchema("allOf must be an array"))
+        }
+        let mut index = 0
+        while index < schema.array_len(all_of) {
+            let Some(child) = schema.array_at(all_of, index) else {
+                return Err(SchemaError.InvalidSchema("allOf contains an invalid schema"))
+            }
+            let mut evaluated = try visit(mut ctx, doc_index, child, instance, instance_path)
+            if !evaluated.valid {
+                result.valid = false
+            }
+            eval_merge(mut result, mut evaluated)
+            eval_destroy(move evaluated)
+            index += 1
+        }
+    }
+
+    let any_of = schema.object_member(schema_node, "anyOf")
+    if let Some(any_of) = any_of {
+        if !schema.is_array(any_of) {
+            return Err(SchemaError.InvalidSchema("anyOf must be an array"))
+        }
+        let start = error_checkpoint(mut ctx)
+        let mut matched = false
+        let mut index = 0
+        while index < schema.array_len(any_of) {
+            let Some(child) = schema.array_at(any_of, index) else {
+                return Err(SchemaError.InvalidSchema("anyOf contains an invalid schema"))
+            }
+            let branch_checkpoint = error_checkpoint(mut ctx)
+            let mut evaluated = try visit(mut ctx, doc_index, child, instance, instance_path)
+            if evaluated.valid {
+                matched = true
+                eval_merge(mut result, mut evaluated)
+            } else {
+                rollback_errors(mut ctx, branch_checkpoint)
+            }
+            eval_destroy(move evaluated)
+            index += 1
+        }
+        if !matched {
+            rollback_errors(mut ctx, start)
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "anyOf", instance_path,
+                "instance does not match any anyOf branch",
+            )
+        }
+    }
+
+    let one_of = schema.object_member(schema_node, "oneOf")
+    if let Some(one_of) = one_of {
+        if !schema.is_array(one_of) {
+            return Err(SchemaError.InvalidSchema("oneOf must be an array"))
+        }
+        let start = error_checkpoint(mut ctx)
+        let mut matches = 0
+        let mut index = 0
+        while index < schema.array_len(one_of) {
+            let Some(child) = schema.array_at(one_of, index) else {
+                return Err(SchemaError.InvalidSchema("oneOf contains an invalid schema"))
+            }
+            let branch_checkpoint = error_checkpoint(mut ctx)
+            let mut evaluated = try visit(mut ctx, doc_index, child, instance, instance_path)
+            if evaluated.valid {
+                matches += 1
+                eval_merge(mut result, mut evaluated)
+            } else {
+                rollback_errors(mut ctx, branch_checkpoint)
+            }
+            eval_destroy(move evaluated)
+            index += 1
+        }
+        if matches != 1 {
+            rollback_errors(mut ctx, start)
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "oneOf", instance_path,
+                "instance must match exactly one oneOf branch",
+            )
+        }
+    }
+
+    let not_schema = schema.object_member(schema_node, "not")
+    if let Some(not_schema) = not_schema {
+        let start = error_checkpoint(mut ctx)
+        let valid = try visit_ignored(mut ctx, doc_index, not_schema, instance, instance_path)
+        rollback_errors(mut ctx, start)
+        if valid {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "not", instance_path,
+                "instance matches the forbidden not schema",
+            )
+        }
+    }
+
+    let if_schema = schema.object_member(schema_node, "if")
+    if let Some(if_schema) = if_schema {
+        let start = error_checkpoint(mut ctx)
+        let mut evaluated = try visit(mut ctx, doc_index, if_schema, instance, instance_path)
+        let condition = evaluated.valid
+        if condition {
+            eval_merge(mut result, mut evaluated)
+        } else {
+            rollback_errors(mut ctx, start)
+        }
+        eval_destroy(move evaluated)
+        let branch_keyword = if condition { "then" } else { "else" }
+        let branch = schema.object_member(schema_node, branch_keyword)
+        if let Some(branch) = branch {
+            let mut branch_evaluated = try visit(
+                mut ctx,
+                doc_index,
+                branch,
+                instance,
+                instance_path,
+            )
+            if !branch_evaluated.valid {
+                result.valid = false
+            } else {
+                eval_merge(mut result, mut branch_evaluated)
+            }
+            eval_destroy(move branch_evaluated)
+        }
+    }
+    return Ok(void)
+}
+
+fn pattern_property_match(schema: JsonView, schema_node: i64, name: String,
+) -> Result[bool, SchemaError] {
+    let Some(patterns) = schema.object_member(schema_node, "patternProperties") else {
+        return Ok(false)
+    }
+    if !schema.is_object(patterns) {
+        return Err(SchemaError.InvalidSchema("patternProperties must be an object"))
+    }
+    let mut index = 0
+    while index < schema.object_len(patterns) {
+        let Some(pattern) = schema.object_key_at(patterns, index) else { break }
+        if try json_pattern_matches(pattern, name) {
+            return Ok(true)
+        }
+        index += 1
+    }
+    return Ok(false)
+}
+
+fn apply_pattern_properties(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
+) -> Result[void, SchemaError] {
+    let Some(patterns) = schema.object_member(schema_node, "patternProperties") else {
+        return Ok(void)
+    }
+    if !schema.is_object(patterns) {
+        return Err(SchemaError.InvalidSchema("patternProperties must be an object"))
+    }
+    let mut pattern_index = 0
+    while pattern_index < schema.object_len(patterns) {
+        let Some(pattern) = schema.object_key_at(patterns, pattern_index) else { break }
+        let Some(child_schema) = schema.object_value_at(patterns, pattern_index) else { break }
+        let mut property_index = 0
+        while property_index < ctx.instance.view().object_len(instance) {
+            let Some(name) = ctx.instance.view().object_key_at(
+                instance,
+                property_index,
+            ) else { break }
+            let Some(value) = ctx.instance.view().object_value_at(
+                instance,
+                property_index,
+            ) else { break }
+            let matched = try json_pattern_matches(pattern, name)
+            if matched {
+                eval_mark_prop(mut result, name)
+                let child_path = pointer_child(instance_path, name)
+                let valid = try visit_ignored(mut ctx, doc_index, child_schema, value, child_path)
+                if !valid {
+                    result.valid = false
+                }
+            }
+            property_index += 1
+        }
+        pattern_index += 1
+    }
+    return Ok(void)
+}
+
+fn apply_object_applicators(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
+) -> Result[void, SchemaError] {
+    if !ctx.instance.view().is_object(instance) {
+        return Ok(void)
+    }
+
+    let properties = schema.object_member(schema_node, "properties")
+    if let Some(properties) = properties {
+        if !schema.is_object(properties) {
+            return Err(SchemaError.InvalidSchema("properties must be an object"))
+        }
+        let mut property_index = 0
+        while property_index < ctx.instance.view().object_len(instance) {
+            let Some(name) = ctx.instance.view().object_key_at(
+                instance,
+                property_index,
+            ) else { break }
+            let Some(value) = ctx.instance.view().object_value_at(
+                instance,
+                property_index,
+            ) else { break }
+            let child_schema = schema.object_member(properties, name)
+            if let Some(child_schema) = child_schema {
+                eval_mark_prop(mut result, name)
+                let child_path = pointer_child(instance_path, name)
+                let valid = try visit_ignored(mut ctx, doc_index, child_schema, value, child_path)
+                if !valid {
+                    result.valid = false
+                }
+            }
+            property_index += 1
+        }
+    }
+
+    try apply_pattern_properties(mut ctx,
+        schema,
+        doc_index,
+        schema_node,
+        instance,
+        instance_path,
+        mut result,
+    )
+
+    let additional = schema.object_member(schema_node, "additionalProperties")
+    if let Some(additional) = additional {
+        let mut property_index = 0
+        while property_index < ctx.instance.view().object_len(instance) {
+            let Some(name) = ctx.instance.view().object_key_at(
+                instance,
+                property_index,
+            ) else { break }
+            let Some(value) = ctx.instance.view().object_value_at(
+                instance,
+                property_index,
+            ) else { break }
+            let explicit = match properties {
+                Some(values) => schema.object_member(values, name) != None,
+                None => false,
+            }
+            let patterned = try pattern_property_match(schema, schema_node, name)
+            if !explicit && !patterned {
+                eval_mark_prop(mut result, name)
+                let child_path = pointer_child(instance_path, name)
+                let valid = try visit_ignored(mut ctx, doc_index, additional, value, child_path)
+                if !valid {
+                    result.valid = false
+                }
+            }
+            property_index += 1
+        }
+    }
+
+    let property_names = schema.object_member(schema_node, "propertyNames")
+    if let Some(property_names) = property_names {
+        let mut property_index = 0
+        while property_index < ctx.instance.view().object_len(instance) {
+            let Some(name) = ctx.instance.view().object_key_at(
+                instance,
+                property_index,
+            ) else { break }
+            let name_node = ctx.instance.add_string(name)
+            let child_path = pointer_child(instance_path, name)
+            let valid = try visit_ignored(mut ctx, doc_index, property_names, name_node, child_path)
+            if !valid {
+                result.valid = false
+            }
+            property_index += 1
+        }
+    }
+
+    let dependent_schemas = schema.object_member(schema_node, "dependentSchemas")
+    if let Some(dependent_schemas) = dependent_schemas {
+        if !schema.is_object(dependent_schemas) {
+            return Err(SchemaError.InvalidSchema("dependentSchemas must be an object"))
+        }
+        let mut index = 0
+        while index < schema.object_len(dependent_schemas) {
+            let Some(trigger) = schema.object_key_at(dependent_schemas, index) else { break }
+            let Some(child_schema) = schema.object_value_at(dependent_schemas, index) else { break }
+            if ctx.instance.view().object_member(instance, trigger) != None {
+                let mut evaluated = try visit(
+                    mut ctx,
+                    doc_index,
+                    child_schema,
+                    instance,
+                    instance_path,
+                )
+                if !evaluated.valid {
+                    result.valid = false
+                }
+                eval_merge(mut result, mut evaluated)
+                eval_destroy(move evaluated)
+            }
+            index += 1
+        }
+    }
+    return Ok(void)
+}
+
+fn apply_array_applicators(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
+) -> Result[void, SchemaError] {
+    if !ctx.instance.view().is_array(instance) {
+        return Ok(void)
+    }
+    let length = ctx.instance.view().array_len(instance)
+    let prefix = schema.object_member(schema_node, "prefixItems")
+    let mut prefix_count = 0
+    if let Some(prefix) = prefix {
+        if !schema.is_array(prefix) {
+            return Err(SchemaError.InvalidSchema("prefixItems must be an array"))
+        }
+        prefix_count = schema.array_len(prefix)
+        let limit = if prefix_count < length { prefix_count } else { length }
+        let mut index = 0
+        while index < limit {
+            let Some(child_schema) = schema.array_at(prefix, index) else { break }
+            let Some(child) = ctx.instance.view().array_at(instance, index) else { break }
+            eval_mark_item(mut result, index)
+            let child_path = pointer_index(instance_path, index)
+            let valid = try visit_ignored(mut ctx, doc_index, child_schema, child, child_path)
+            if !valid {
+                result.valid = false
+            }
+            index += 1
+        }
+    }
+
+    let items = schema.object_member(schema_node, "items")
+    if let Some(items) = items {
+        if schema.is_array(items) {
+            return Err(SchemaError.InvalidSchema(
+                "items must be a schema in JSON Schema 2020-12; use prefixItems"))
+        }
+        let mut index = prefix_count
+        while index < length {
+            let Some(child) = ctx.instance.view().array_at(instance, index) else { break }
+            eval_mark_item(mut result, index)
+            let child_path = pointer_index(instance_path, index)
+            let valid = try visit_ignored(mut ctx, doc_index, items, child, child_path)
+            if !valid {
+                result.valid = false
+            }
+            index += 1
+        }
+    }
+
+    let contains = schema.object_member(schema_node, "contains")
+    if let Some(contains) = contains {
+        let min_contains = {
+            let present = schema.object_member(schema_node, "minContains")
+            if present == None {
+                1
+            } else {
+                try nonnegative_integer_keyword(schema, schema_node, "minContains")
+            }
+        }
+        let max_contains = try nonnegative_integer_keyword(schema, schema_node, "maxContains")
+        let mut matches = 0
+        let mut index = 0
+        while index < length {
+            let Some(child) = ctx.instance.view().array_at(instance, index) else { break }
+            let child_path = pointer_index(instance_path, index)
+            let start = error_checkpoint(mut ctx)
+            let valid = try visit_ignored(mut ctx, doc_index, contains, child, child_path)
+            if valid {
+                matches += 1
+                eval_mark_item(mut result, index)
+            } else {
+                rollback_errors(mut ctx, start)
+            }
+            index += 1
+        }
+        if matches < min_contains || (max_contains >= 0 && matches > max_contains) {
+            result.valid = false
+            fail_keyword(mut ctx, doc_index, schema_node, "contains", instance_path,
+                "array does not contain the required number of matching items",
+            )
+        }
+    }
+    return Ok(void)
+}
+
+fn apply_unevaluated(mut ctx: ValidationContext, schema: JsonView, doc_index: i64,
+    schema_node: i64, instance: i64, instance_path: String, mut result: EvalResult,
+) -> Result[void, SchemaError] {
+    if ctx.instance.view().is_object(instance) {
+        let unevaluated = schema.object_member(schema_node, "unevaluatedProperties")
+        if let Some(unevaluated) = unevaluated {
+            let mut index = 0
+            while index < ctx.instance.view().object_len(instance) {
+                let Some(name) = ctx.instance.view().object_key_at(instance, index) else { break }
+                let Some(value) = ctx.instance.view().object_value_at(
+                    instance,
+                    index,
+                ) else { break }
+                if !eval_has_prop(mut result, name) {
+                    eval_mark_prop(mut result, name)
+                    let child_path = pointer_child(instance_path, name)
+                    let valid = try visit_ignored(
+                        mut ctx,
+                        doc_index,
+                        unevaluated,
+                        value,
+                        child_path,
+                    )
+                    if !valid {
+                        result.valid = false
+                    }
+                }
+                index += 1
+            }
+        }
+    }
+    if ctx.instance.view().is_array(instance) {
+        let unevaluated = schema.object_member(schema_node, "unevaluatedItems")
+        if let Some(unevaluated) = unevaluated {
+            let mut index = 0
+            while index < ctx.instance.view().array_len(instance) {
+                let Some(value) = ctx.instance.view().array_at(instance, index) else { break }
+                if !eval_has_item(mut result, index) {
+                    eval_mark_item(mut result, index)
+                    let child_path = pointer_index(instance_path, index)
+                    let valid = try visit_ignored(
+                        mut ctx,
+                        doc_index,
+                        unevaluated,
+                        value,
+                        child_path,
+                    )
+                    if !valid {
+                        result.valid = false
+                    }
+                }
+                index += 1
+            }
+        }
+    }
+    return Ok(void)
+}
+
+fn finish_context(move ctx: ValidationContext) -> ValidationReport {
+    let ValidationContext { instance: move instance, errors: move errors, active: move active,
+        dynamic_scope: move dynamic_scope,..,
+    } = move ctx
+    instance.drop()
+    active.drop()
+    dynamic_scope.drop()
+    return ValidationReport.from_errors(move errors)
+}
+
+fn validate_instance_with_limits(registry: RegistryView, schema_uri: String,
+    instance_json: String, limits: ValidationLimits,
+) -> Result[ValidationReport, SchemaError] {
+    let instance = try parse_json(instance_json)
+    let root = instance.root
+    let mut ctx = ValidationContext {
+        registry: registry,
+        instance: move instance,
+        errors: Vec[Diagnostic].new(),
+        active: Vec[ActiveFrame].new(),
+        dynamic_scope: Vec[String].new(),
+        limits: limits,
+        budget: ValidationBudget { steps: [0], max_steps: limits.max_steps },
+        ref_depth: 0,
+    }
+    validate_root(mut ctx, schema_uri, root) catch error {
+        finish_context(move ctx).drop()
+        return Err(error)
+    }
+    return Ok(finish_context(move ctx))
+}
+
+fn validate_root(
+    mut ctx: ValidationContext,
+    schema_uri: String,
+    root: i64,
+) -> Result[void, SchemaError] {
+    let start = try resolve_reference(mut ctx, "", schema_uri, false)
+    let mut evaluated = try visit(mut ctx, start.doc, start.node, root, "")
+    let valid = evaluated.valid
+    eval_destroy(move evaluated)
+    if !valid && ctx.errors.len() == 0 {
+        ctx.errors.push(Diagnostic {
+            keyword: "schema",
+            instance_path: "",
+            schema_path: "",
+            message: "schema rejected the instance",
+        })
+    }
+    return Ok(void)
+}
+
+pub fn validate_instance(registry: SchemaRegistry, schema_uri: String,
+    instance_json: String,
+) -> Result[ValidationReport, SchemaError] {
+    return validate_instance_with_limits(registry.view(), schema_uri, instance_json,
+        ValidationLimits.defaults(),
+    )
+}
+
+pub fn validate_instance_limited(registry: SchemaRegistry, schema_uri: String,
+    instance_json: String, limits: ValidationLimits,
+) -> Result[ValidationReport, SchemaError] {
+    return validate_instance_with_limits(registry.view(), schema_uri, instance_json, limits)
+}
+
+pub fn validate(schema_json: String, instance_json: String,
+) -> Result[ValidationReport, SchemaError] {
+    let mut registry = SchemaRegistry.create()
+    let uri = registry.add(schema_json) catch error {
+        registry.drop()
+        return Err(error)
+    }
+    let report = registry.validate(uri, instance_json) catch error {
+        registry.drop()
+        return Err(error)
+    }
+    registry.drop()
+    return Ok(move report)
+}
+
+pub fn validate_json(schema_json: String, instance_json: String,
+) -> Result[ValidationReport, SchemaError] {
+    return validate(schema_json, instance_json)
+}
+
+pub fn validate_with_limits(schema_json: String, instance_json: String,
+    limits: ValidationLimits,
+) -> Result[ValidationReport, SchemaError] {
+    let mut registry = SchemaRegistry.create()
+    let uri = registry.add(schema_json) catch error {
+        registry.drop()
+        return Err(error)
+    }
+    let report = registry.validate_limited(uri, instance_json, limits) catch error {
+        registry.drop()
+        return Err(error)
+    }
+    registry.drop()
+    return Ok(move report)
+}

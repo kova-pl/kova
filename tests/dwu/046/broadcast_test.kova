@@ -8,6 +8,7 @@ import std.sync.broadcast.{Broadcast, BroadcastErr}
 import std.sync.{Channel, Completion, Mutex}
 import std.task.{SpawnErr, TaskMgr, TaskScope, cancel_current, is_canceled, monotonic_now_ns}
 import std.testing.{TestDomain}
+import std.time.{Duration, Deadline}
 
 @no_suspend
 extern "C" fn keel_rt_audit_oom_arm(after: i64) -> void
@@ -225,8 +226,8 @@ fn test_timeout_expiry_and_ready_winner() -> void {
     defer receiver.destroy()
 
     let started = monotonic_now_ns()
-    match receiver.recv_timeout(40) {
-        Err(BroadcastErr.TimedOut) => {},
+    match receiver.recv_timeout(Duration.from_ms(40)) {
+        Err(BroadcastErr.Timeout) => {},
         _ => { require("empty timeout reports TimedOut", false) },
     }
     let elapsed = monotonic_now_ns() - started
@@ -237,9 +238,9 @@ fn test_timeout_expiry_and_ready_winner() -> void {
         Ok(_) => {},
         Err(_) => { require("ready winner send", false) },
     }
-    require_value("ready value wins zero timeout", receiver.recv_timeout(0), 55)
-    match receiver.recv_timeout(-1) {
-        Err(BroadcastErr.TimedOut) => {},
+    require_value("ready value wins zero timeout", receiver.recv_timeout(Duration.from_ms(0)), 55)
+    match receiver.recv_timeout(Duration.from_ms(-1)) {
+        Err(BroadcastErr.Timeout) => {},
         _ => { require("negative timeout expires immediately", false) },
     }
 }
@@ -253,10 +254,10 @@ fn test_timeout_wakeup() -> void {
 
     let manager = TaskMgr.isolated(2, 4)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
     defer scope.destroy()
     match scope.spawn(move || {
-        let value = match receiver.recv_timeout(1000) {
+        let value = match receiver.recv_timeout(Duration.from_ms(1000)) {
             Ok(received) => received,
             Err(_) => -2,
         }
@@ -289,7 +290,7 @@ fn test_receiver_close_wakes_wait() -> void {
 
     let manager = TaskMgr.isolated(2, 4)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
     defer scope.destroy()
     match scope.spawn(move || {
         match receiver.recv() {
@@ -321,7 +322,7 @@ fn test_receiver_destroy_wakes_wait() -> void {
 
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
     defer scope.destroy()
     match scope.spawn(move || {
         closed.set(match receiver.recv() {
@@ -371,7 +372,7 @@ fn test_receiver_destroy_with_queued_recv() -> void {
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
     let deadline = monotonic_now_ns() + 5000000000
-    let scope = TaskScope.create(manager, deadline)
+    let scope = TaskScope.new(manager, Deadline.at_ns(deadline))
     defer scope.destroy()
 
     // A single worker parks destroy first, then recv, while we hold the gate.
@@ -384,7 +385,7 @@ fn test_receiver_destroy_with_queued_recv() -> void {
         Ok(_) => {},
         Err(_) => { require("queued receiver destroy spawn", false) },
     }
-    match destroying.wait_until(deadline) {
+    match destroying.wait_until(Deadline.at_ns(deadline)) {
         Ok(_) => {},
         Err(_) => { require("last receiver destroy starts", false) },
     }
@@ -401,7 +402,7 @@ fn test_receiver_destroy_with_queued_recv() -> void {
         Ok(_) => {},
         Err(_) => { require("queued receiver marker spawn", false) },
     }
-    match queued.wait_until(deadline) {
+    match queued.wait_until(Deadline.at_ns(deadline)) {
         Ok(_) => {},
         Err(_) => { require("destroy and receive queue behind the gate", false) },
     }
@@ -419,7 +420,7 @@ fn test_overlapping_blocking_receives() -> void {
 
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
     defer scope.destroy()
     match scope.spawn(move || {
         result.set(match receiver.recv() {
@@ -434,7 +435,7 @@ fn test_overlapping_blocking_receives() -> void {
     let deadline = monotonic_now_ns() + 2000000000
     while !receiver.is_waiting() && monotonic_now_ns() < deadline {}
     require("first blocking receive is registered", receiver.is_waiting())
-    match receiver.recv_timeout(0) {
+    match receiver.recv_timeout(Duration.from_ms(0)) {
         Err(BroadcastErr.Busy) => {},
         _ => { require("second blocking receive reports Busy", false) },
     }
@@ -445,8 +446,8 @@ fn test_overlapping_blocking_receives() -> void {
     require("overlapping receive scope join", scope.join().is_ok())
     require("first blocking receive gets the message", result.get() == 17)
     require("receive registration cleared after wake", !receiver.is_waiting())
-    match receiver.recv_timeout(0) {
-        Err(BroadcastErr.TimedOut) => {},
+    match receiver.recv_timeout(Duration.from_ms(0)) {
+        Err(BroadcastErr.Timeout) => {},
         _ => { require("subscription accepts another receive after wake", false) },
     }
 }
@@ -458,7 +459,7 @@ fn test_sticky_receive_cancellation() -> void {
 
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
     defer scope.destroy()
     match scope.spawn(move || {
         cancel_current()
@@ -466,7 +467,7 @@ fn test_sticky_receive_cancellation() -> void {
             Err(BroadcastErr.Canceled) => {},
             _ => { require("sticky cancellation interrupts recv", false) },
         }
-        match receiver.recv_timeout(1000) {
+        match receiver.recv_timeout(Duration.from_ms(1000)) {
             Err(BroadcastErr.Canceled) => {},
             _ => { require("sticky cancellation interrupts recv_timeout", false) },
         }
@@ -488,10 +489,10 @@ fn test_parked_receive_cancellation(timed: bool) -> void {
 
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
     defer scope.destroy()
     match scope.spawn(move || {
-        let result = if timed { receiver.recv_timeout(4000) } else { receiver.recv() }
+        let result = if timed { receiver.recv_timeout(Duration.from_ms(4000)) } else { receiver.recv() }
         match result {
             Err(BroadcastErr.Canceled) => {},
             _ => { require("scope cancellation interrupts parked receive", false) },
@@ -512,11 +513,14 @@ fn test_parked_receive_cancellation(timed: bool) -> void {
     let joined = scope.join()
     let hits = unsafe { keel_rt_audit_oom_hits() }
     unsafe { keel_rt_audit_oom_disarm() }
-    require("parked receive scope was canceled", joined == Err(SpawnErr.ShuttingDown))
+    require(
+        "parked receive scope was canceled",
+        match joined { Err(SpawnErr.Canceled) => true, _ => false },
+    )
     require("receive reacquires without allocating shield scratch", hits == 0)
     require("canceled receive clears its registration", !receiver.is_waiting())
-    match receiver.recv_timeout(0) {
-        Err(BroadcastErr.TimedOut) => {},
+    match receiver.recv_timeout(Duration.from_ms(0)) {
+        Err(BroadcastErr.Timeout) => {},
         _ => { require("subscription accepts another receive after cancellation", false) },
     }
 }
@@ -565,7 +569,7 @@ fn test_close_wakes_after_drain() -> void {
 
     let manager = TaskMgr.isolated(2, 4)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
     defer scope.destroy()
     match scope.spawn(move || {
         while true {
@@ -649,7 +653,7 @@ fn test_concurrent_senders_and_receivers() -> void {
 
     let manager = TaskMgr.isolated(4, 16)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 10000000000)
+    let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 10000000000))
     defer scope.destroy()
 
     match scope.spawn(move || {
@@ -720,8 +724,8 @@ fn test_concurrent_senders_and_receivers() -> void {
     require("concurrent scope join", scope.join().is_ok())
     require("concurrent operations have no errors", errors.get() == 0)
 
-    let first_seen = Vec[i64].with_capacity(200)
-    defer first_seen.destroy()
+    let mut first_seen = Vec[i64].with_capacity(200)
+    defer first_seen.drop()
     let mut count = 0
     while count < 200 {
         match first_values.recv() {
@@ -730,8 +734,8 @@ fn test_concurrent_senders_and_receivers() -> void {
         }
         count += 1
     }
-    let second_seen = Vec[i64].with_capacity(200)
-    defer second_seen.destroy()
+    let mut second_seen = Vec[i64].with_capacity(200)
+    defer second_seen.drop()
     count = 0
     while count < 200 {
         match second_values.recv() {
@@ -782,6 +786,28 @@ fn test_generic_payload() -> void {
     }
 }
 
+fn test_inherited_timeout() -> void {
+    let channel = Broadcast[i64].create(1)
+    defer channel.destroy()
+    let receiver = channel.subscribe()
+    defer receiver.destroy()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    let group = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 100000000))
+    defer group.destroy()
+    assert(group.spawn(move || {
+        require("timeout while parked", match receiver.recv_timeout(Duration.from_ms(5000)) {
+            Err(BroadcastErr.Timeout) => true, _ => false,
+        },
+        )
+        require("timeout at entry", match receiver.recv() {
+            Err(BroadcastErr.Timeout) => true, _ => false,
+        },
+        )
+    }).is_ok())
+    assert(group.join() == Err(SpawnErr.TimedOut))
+}
+
 fn main() -> i64 {
     let domain = TestDomain.create(46)
     defer domain.destroy()
@@ -791,6 +817,7 @@ fn main() -> i64 {
     test_subscribe_and_clone_tail()
     test_close_drain_and_unsubscribe()
     test_timeout_expiry_and_ready_winner()
+    test_inherited_timeout()
     test_timeout_wakeup()
     test_receiver_close_wakes_wait()
     test_receiver_destroy_wakes_wait()

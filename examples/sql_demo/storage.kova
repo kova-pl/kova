@@ -5,22 +5,47 @@ package sql_demo.sql
 import parser
 import std.collections.{Vec}
 import std.encoding.{ByteString}
-import std.bytes.{ByteBuffer}
-import std.sys.allocation.{allocate_state, free_state}
+import std.bytes.{Bytes}
 import std.text.{byte_at}
 
 fn sql_oom() -> SqlErr { return sql_error("out of memory") }
 
-fn sql_vector[T](capacity: i64) -> Result[Vec[T], SqlErr] {
-    let Some(items) = Vec[T].try_owned_with_capacity(capacity) else { return Err(sql_oom()) }
-    return Ok(items)
+// Snapshots and statement handles share a stable slot under the connection
+// lock. The slot owns one Vec and is released once by its enclosing owner.
+struct SqlVec[T] {
+    storage: *mut Vec[T],
 }
 
-fn sql_reserve[T](items: Vec[T], extra: i64) -> Result[void, SqlErr] {
-    let Some(needed) = items.len().checked_add(extra) else { return Err(sql_oom()) }
-    if needed <= items.capacity() { return Ok(void) }
-    let grown = items.capacity().checked_mul(2) ?? needed
-    if !items.try_reserve(if grown > needed { grown } else { needed }) { return Err(sql_oom()) }
+impl[T] SqlVec[T] {
+    fn len(self) -> i64 { return unsafe { (*self.storage).len() } }
+    fn is_empty(self) -> bool { return self.len() == 0 }
+    fn index_get(self, index: i64) -> T { return unsafe { (*self.storage).index_get(index) } }
+    fn push(self, value: T) -> void { unsafe { (*self.storage).push(value) } }
+    fn set(self, index: i64, value: T) -> bool { return unsafe { (*self.storage).set(index, value) } }
+    fn pop(self) -> Option[T] { return unsafe { (*self.storage).pop() } }
+    fn sort_by(self, less: fn(T, T) -> bool) -> void { unsafe { (*self.storage).sort_by(less) } }
+
+    fn drop(self) -> void {
+        let storage = self.storage
+        unsafe { builtin.drop_in_place[Vec[T]](*storage) }
+        sql_free_state(unsafe { builtin.lossy_to[i64](builtin.addr(storage)) })
+    }
+}
+
+fn sql_vector[T](capacity: i64) -> Result[SqlVec[T], SqlErr] {
+    let address = sql_allocate_state(sizeof[Vec[T]]())
+    if address == 0 { return Err(sql_oom()) }
+    let items = Vec[T].try_with_capacity(capacity) catch {
+        sql_free_state(address)
+        return Err(sql_oom())
+    }
+    let storage = unsafe { ptr.from_addr[*mut Vec[T]](builtin.lossy_to[usize](address)) }
+    unsafe { *storage = move items }
+    return Ok(SqlVec[T] { storage: storage })
+}
+
+fn sql_reserve[T](items: SqlVec[T], extra: i64) -> Result[void, SqlErr] {
+    unsafe { (*items.storage).try_reserve(builtin.lossy_to[usize](extra)) } catch { return Err(sql_oom()) }
     return Ok(void)
 }
 
@@ -35,7 +60,7 @@ struct SqlText {
 impl SqlText {
     fn allocate(length: i64) -> Result[SqlText, SqlErr] {
         let Some(size) = length.checked_add(8) else { return Err(sql_oom()) }
-        let address = allocate_state(size)
+        let address = sql_allocate_state(size)
         if address == 0 { return Err(sql_oom()) }
         unsafe { ptr_store[i64](address, 0, 1) }
         return Ok(SqlText { address: address, length: length })
@@ -70,7 +95,7 @@ impl SqlText {
 
     fn release(self) -> void {
         let refs = unsafe { ptr_load[i64](self.address, 0) }
-        if refs == 1 { free_state(self.address) }
+        if refs == 1 { sql_free_state(self.address) }
         else { unsafe { ptr_store[i64](self.address, 0, refs - 1) } }
     }
 
@@ -96,8 +121,8 @@ impl SqlText {
     }
 
     fn copy_string(self) -> Result[String, SqlErr] {
-        let buffer = ByteBuffer.create() catch { return Err(sql_oom()) }
-        defer buffer.destroy()
+        let mut buffer = Bytes.new()
+        defer buffer.drop()
         let mut i = 0
         while i < self.length {
             buffer.push_byte(self.byte(i)) catch { return Err(sql_oom()) }
@@ -174,17 +199,17 @@ struct SqlColumn {
 
 struct SqlTable {
     name: SqlText,
-    columns: Vec[SqlColumn],
-    cells: Vec[SqlValue],
+    columns: SqlVec[SqlColumn],
+    cells: SqlVec[SqlValue],
 }
 
-fn sql_release_values(values: Vec[SqlValue]) -> void {
+fn sql_release_values(values: SqlVec[SqlValue]) -> void {
     let mut i = 0
     while i < values.len() {
         values[i].release()
         i += 1
     }
-    values.destroy()
+    values.drop()
 }
 
 impl SqlTable {
@@ -195,7 +220,7 @@ impl SqlTable {
             return Err(error)
         }
         let cells = sql_vector[SqlValue](count) catch error {
-            columns.destroy()
+            columns.drop()
             name.release()
             return Err(error)
         }
@@ -211,7 +236,7 @@ impl SqlTable {
         let columns = self.columns
         let cells = self.cells
         let name = self.name
-        columns.destroy()
+        columns.drop()
         sql_release_values(cells)
         name.release()
     }
@@ -243,7 +268,7 @@ impl SqlTable {
 }
 
 struct SqlSnapshot {
-    tables: Vec[SqlTable],
+    tables: SqlVec[SqlTable],
 }
 
 impl SqlSnapshot {
@@ -257,7 +282,7 @@ impl SqlSnapshot {
             self.tables[i].destroy()
             i += 1
         }
-        self.tables.destroy()
+        self.tables.drop()
     }
 
     fn copy(self) -> Result[SqlSnapshot, SqlErr] {
@@ -312,16 +337,16 @@ struct SqlResolved {
     comparison: SqlComparison,
 }
 
-fn sql_release_parts(parts: Vec[SqlResolved]) -> void {
+fn sql_release_parts(parts: SqlVec[SqlResolved]) -> void {
     let mut i = 0
     while i < parts.len() {
         parts[i].value.release()
         i += 1
     }
-    parts.destroy()
+    parts.drop()
 }
 
-fn sql_resolve_value(expr: SqlExpr, column: SqlColumnType, bindings: Vec[Option[SqlValue]]) -> Result[SqlValue, SqlErr] {
+fn sql_resolve_value(expr: SqlExpr, column: SqlColumnType, bindings: SqlVec[Option[SqlValue]]) -> Result[SqlValue, SqlErr] {
     let value = match expr {
         SqlExpr.Literal(literal) => try SqlValue.from_literal(literal),
         SqlExpr.Parameter(slot) => {
@@ -341,8 +366,8 @@ fn sql_resolve_value(expr: SqlExpr, column: SqlColumnType, bindings: Vec[Option[
     return Ok(value)
 }
 
-fn sql_resolve_parts(table: SqlTable, parts: Vec[SqlPart], bindings: Vec[Option[SqlValue]],
-                     assignments: bool) -> Result[Vec[SqlResolved], SqlErr] {
+fn sql_resolve_parts(table: SqlTable, parts: SqlVec[SqlPart], bindings: SqlVec[Option[SqlValue]],
+                     assignments: bool) -> Result[SqlVec[SqlResolved], SqlErr] {
     let resolved = try sql_vector[SqlResolved](parts.len())
     let mut keep = false
     defer { if !keep { sql_release_parts(resolved) } }
@@ -365,7 +390,7 @@ fn sql_resolve_parts(table: SqlTable, parts: Vec[SqlPart], bindings: Vec[Option[
     return Ok(resolved)
 }
 
-fn sql_matches(table: SqlTable, start: i64, filters: Vec[SqlResolved]) -> bool {
+fn sql_matches(table: SqlTable, start: i64, filters: SqlVec[SqlResolved]) -> bool {
     let mut i = 0
     while i < filters.len() {
         let test = filters[i]
@@ -386,7 +411,7 @@ fn sql_matches(table: SqlTable, start: i64, filters: Vec[SqlResolved]) -> bool {
     return true
 }
 
-fn sql_insert(table: SqlTable, fields: Vec[SqlResolved]) -> Result[i64, SqlErr] {
+fn sql_insert(table: SqlTable, fields: SqlVec[SqlResolved]) -> Result[i64, SqlErr] {
     let width = table.columns.len()
     try sql_reserve(table.cells, width)
     let start = table.cells.len()
@@ -404,7 +429,7 @@ fn sql_insert(table: SqlTable, fields: Vec[SqlResolved]) -> Result[i64, SqlErr] 
     return Ok(1)
 }
 
-fn sql_update(table: SqlTable, fields: Vec[SqlResolved], filters: Vec[SqlResolved]) -> i64 {
+fn sql_update(table: SqlTable, fields: SqlVec[SqlResolved], filters: SqlVec[SqlResolved]) -> i64 {
     let mut affected = 0
     let mut start = 0
     while start < table.cells.len() {
@@ -424,7 +449,7 @@ fn sql_update(table: SqlTable, fields: Vec[SqlResolved], filters: Vec[SqlResolve
     return affected
 }
 
-fn sql_delete(table: SqlTable, filters: Vec[SqlResolved]) -> i64 {
+fn sql_delete(table: SqlTable, filters: SqlVec[SqlResolved]) -> i64 {
     let width = table.columns.len()
     let length = table.cells.len()
     let mut kept = 0
@@ -445,7 +470,7 @@ fn sql_delete(table: SqlTable, filters: Vec[SqlResolved]) -> i64 {
     return (length - kept) / width
 }
 
-fn sql_mutate(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValue]]) -> Result[i64, SqlErr] {
+fn sql_mutate(snapshot: SqlSnapshot, plan: SqlPlan, bindings: SqlVec[Option[SqlValue]]) -> Result[i64, SqlErr] {
     if plan.command == SqlCommand.Create { return snapshot.create_table(plan) }
     let Some(table) = snapshot.table(plan.table) else { return Err(sql_error("unknown table")) }
     if plan.command == SqlCommand.Insert && plan.fields[0].name == "" && plan.fields.len() != table.columns.len() {
@@ -476,20 +501,20 @@ fn sql_match_less(left: SqlMatch, right: SqlMatch) -> bool {
 }
 
 struct SqlRows {
-    cells: Vec[SqlValue],
+    cells: SqlVec[SqlValue],
     width: i64,
     epoch: u64,
     next: i64,
     on_row: bool,
 }
 
-fn sql_select(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValue]],
+fn sql_select(snapshot: SqlSnapshot, plan: SqlPlan, bindings: SqlVec[Option[SqlValue]],
               epoch: u64) -> Result[SqlRows, SqlErr] {
     let Some(table) = snapshot.table(plan.table) else { return Err(sql_error("unknown table")) }
     let order = if plan.order_by == "" { -1 } else { try table.column(plan.order_by) }
     let width = if plan.fields.is_empty() { table.columns.len() } else { plan.fields.len() }
     let projection = try sql_vector[i64](width)
-    defer projection.destroy()
+    defer projection.drop()
     let mut i = 0
     while i < width {
         projection.push(if plan.fields.is_empty() { i } else { try table.column(plan.fields[i].name) })
@@ -498,7 +523,7 @@ fn sql_select(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValu
     let filters = try sql_resolve_parts(table, plan.filters, bindings, false)
     defer sql_release_parts(filters)
     let matches = try sql_vector[SqlMatch](0)
-    defer matches.destroy()
+    defer matches.drop()
     let mut start = 0
     while plan.limit != 0 && start < table.cells.len() {
         if sql_matches(table, start, filters) {

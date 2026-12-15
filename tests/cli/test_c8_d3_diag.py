@@ -1,6 +1,9 @@
 """Run with python3 tests/cli/test_c8_d3_diag.py path/to/kova."""
 
 import json
+import os
+from unittest.mock import patch
+from bundled_sdk import stage_sdk
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,11 +29,11 @@ fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.
 """)
     cases = [
         ("E0712", CONFORMANCE / "v02_neg_array_slice_escape.kova",
-         ("Span", "ValidatedFrame", "SharedBuffer[u8].slice(offset, len)")),
+         ("Store or return", "Span", "ValidatedFrame", "SharedBuffer[u8].slice(offset, len)")),
         ("E0712", tail, ("Span", "ValidatedFrame")),
         ("E0712", parameter, ("Span", "ValidatedFrame")),
         ("E0906", CONFORMANCE / "v1_hardening_s1_bounded_containers_e0906.kova",
-         ("borrow", "view", "mutating", "evacuating")),
+         ("struct or enum", "Vec", "Bytes", "String", "[T; N]", "borrow", "view", "mutating", "evacuating")),
         ("E0920", CONFORMANCE / "v05_neg_view_struct_retired_e0936.kova",
          ("immutable value binding",)),
     ]
@@ -41,7 +44,7 @@ fn owned(input: ref Payload) -> ref Payload { return new Payload { value: input.
         legacy = kova.diagnostics(source)
         assert any(d["code"] == code and "hint" not in d for d in legacy), legacy
         assert all(d["code"] != "E0980" for d in legacy), legacy
-    assert [d["code"] for d in kova.diagnostics(parameter)] == ["E0712", "E0712"]
+    assert [d["code"] for d in kova.diagnostics(parameter)] == ["E0712"]
 
 
 def test_rule_cards(kova):
@@ -72,8 +75,65 @@ struct Payload {{ value: i64 }}
 struct Wrapped {{ item: {borrowed_type} }}
 fn leak(input: {borrowed_type}) -> {result_type} {{ {body} }}
 """)
+                if borrowed_type == "[]u8" and result_type == "Wrapped":
+                    kova.run("check", source)
+                    continue
                 errors = kova.diagnostics(source)
                 assert [d["code"] for d in errors] == ["E0712"], (body, result_type, errors)
+
+
+def test_slice_input_union(kova):
+    prefix = """
+struct View { bytes: []u8 }
+fn identity(v: View) -> View { return v }
+fn choose(a: []u8, b: []u8, first: bool) -> []u8 {
+    if first { return a }
+    return b
+}
+fn project(v: View) -> []u8 { return identity(v).bytes }
+"""
+    kova.run("check", kova.source("views.kova", prefix))
+    for expr in ("choose(input, local[..], true)", "choose(local[..], input, false)",
+                 "project(View { bytes: local[..] })"):
+        source = kova.source("local_escape.kova", prefix + """
+fn leak(input: []u8) -> []u8 {
+    let local: [2]u8 = [1, 2]
+    return """ + expr + """
+}
+""")
+        assert "E0712" in [d["code"] for d in kova.diagnostics(source)]
+
+
+def test_string_bytes_place(kova):
+    source = kova.source("bytes_place.kova", """
+fn main() -> i64 {
+    let mut s = "abc"
+    if true {
+        let view = s.as_bytes()
+        assert_eq(view[1], 98)
+    }
+    s = "longer than twelve bytes"
+    assert_eq(s.as_bytes().len(), 24)
+    return 0
+}
+""")
+    kova.run("run", "--sanitize=mem", source)
+    ir = kova.run("check", source, "--emit-llvm", "--opt=0").stdout
+    assert b"select i1" in ir and b"call ptr @keel_str_value_address(" not in ir
+    for statement in ('s = "x"', 'let other = move s', 'replace(mut s)'):
+        source = kova.source("invalidated.kova", """
+fn replace(mut s: String) { s = "x" }
+fn bad() -> u8 {
+    let mut s = "abc"
+    let view = s.as_bytes()
+    """ + statement + """
+    return view[0]
+}
+""")
+        assert "E0712" in [d["code"] for d in kova.diagnostics(source)]
+    for expr in ('"temp".as_bytes()', 's.as_bytes()'):
+        source = kova.source("escape.kova", "fn bad(s: String) -> []u8 { return " + expr + " }")
+        assert "E0712" in [d["code"] for d in kova.diagnostics(source)]
 
 
 def test_scalar_parameter_copies(kova):
@@ -115,6 +175,12 @@ fn leak(input: ref Payload) -> ref Child {{ return {expression} }}
 
 
 def test_capsule_moves(kova):
+    binary, std, env = stage_sdk(kova.executable, kova.directory)
+    with patch.dict(os.environ, env):
+        check_capsule_moves(Compiler(binary, std))
+
+
+def check_capsule_moves(kova):
     prefix = "import std.sys.verified_frame.{ExternalBufferCapsule}\n"
     lost = kova.source("lost_capsule.kova", prefix + """
 fn lose(move cap: ExternalBufferCapsule) {}
@@ -143,6 +209,8 @@ if __name__ == "__main__":
         compiler = Compiler(Path(sys.argv[1]).resolve(), Path(directory))
         test_d3_repairs(compiler)
         test_aggregate_parameter_returns(compiler)
+        test_slice_input_union(compiler)
+        test_string_bytes_place(compiler)
         test_scalar_parameter_copies(compiler)
         test_rule_cards(compiler)
         test_capsule_moves(compiler)

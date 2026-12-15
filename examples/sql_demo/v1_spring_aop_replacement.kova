@@ -1,10 +1,11 @@
 import std.http.middleware.{auth, post, rate_limit}
-import std.mem.{ArenaMgr, UnsafeCell}
-import std.resilience.{RetryPolicy, TokenBucket, retry_sync}
+import std.mem.{ByteSize, ArenaMgr, UnsafeCell}
+import x.resilience.{TokenBucket, retry_immediate}
 import sql.{SqlDb, SqlErr, TxGuard, in_tx}
 
 import std.obs.trace.{span_id}
 
+@no_suspend
 fn load_order_limit(attempt: i64) -> Result[i64, SqlErr] {
     if attempt == 0 { return Err(SqlErr.Runtime("temporary catalog miss")) }
     return Ok(10)
@@ -12,8 +13,8 @@ fn load_order_limit(attempt: i64) -> Result[i64, SqlErr] {
 
 fn insert_order(tx: TxGuard, tenant: i64) -> Result[i64, SqlErr] {
     assert_eq(tenant, 7)
-    assert_eq(span_id().get_or(""), "42")
-    let limit = try retry_sync[i64, SqlErr](RetryPolicy.create(2, 0, 0), load_order_limit)
+    assert_eq(span_id().get_or(""), "0000000000000042")
+    let limit = try retry_immediate[i64, SqlErr](2, load_order_limit)
     assert_eq(limit, 10)
     return tx.exec(f"INSERT INTO orders VALUES ({tenant})")
 }
@@ -53,12 +54,12 @@ fn route_orders(bucket: TokenBucket, method: String, path: String, role: String)
     if role != "member" { return 403 }
     if !bucket.allow(1000000) { return 429 }
 
-    let request_arena = ArenaMgr.create(65536)
+    let request_arena = ArenaMgr.create(ByteSize.b(65536))
     defer request_arena.destroy()
     with (mem: request_arena) {
         let scratch = UnsafeCell[i64].create(1)
         assert_eq(scratch.get(), 1)
-        let status = span_id().with[i64]("42", run_create_order)
+        let status = span_id().with[i64]("0000000000000042", run_create_order)
         assert_msg(request_arena.live() > 0, "request scratch belongs to the arena")
         return status
     }

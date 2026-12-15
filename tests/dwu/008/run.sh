@@ -33,3 +33,4 @@ trap cleanup EXIT HUP INT TERM
 "$work/rfc7541_test"
 "$compiler" build tests/dwu/008/rejection_test.kova -o "$work/rejection_test"
 "$work/rejection_test"
+"$compiler" test std/http/hpack/encoder_test.kova

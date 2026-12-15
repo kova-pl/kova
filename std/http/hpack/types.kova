@@ -44,11 +44,11 @@ impl HeaderField {
         return HeaderField { name: ByteString.from_str(name), value: ByteString.from_str(value) }
     }
 
-    // The field borrows both buffers. Keep them live and unchanged while using the field.
-    pub fn from_bytes(name: Bytes, value: Bytes) -> HeaderField {
+    // ByteString snapshots the contents of both buffers.
+    pub fn from_bytes(mut name: Bytes, mut value: Bytes) -> HeaderField {
         return HeaderField {
-            name: ByteString.from_bytes(name),
-            value: ByteString.from_bytes(value),
+            name: ByteString.from_slice(name.as_slice()),
+            value: ByteString.from_slice(value.as_slice()),
         }
     }
 
@@ -65,17 +65,18 @@ pub struct DecodedHeader {
 }
 
 // Releases every field and the vector returned by HpackDecoder.decode.
-pub fn destroy_decoded_headers(headers: Vec[DecodedHeader]) -> void {
+pub fn destroy_decoded_headers(move headers: Vec[DecodedHeader]) -> void {
+    let mut headers = move headers
     while !headers.is_empty() {
-        let Some(header) = headers.pop() else { break }
-        let name = header.name
-        let value = header.value
-        name.destroy()
-        value.destroy()
+        let Some(move header) = headers.pop() else { break }
+        let DecodedHeader { name: move name, value: move value, .. } = move header
+        name.drop()
+        value.drop()
     }
-    headers.destroy()
+    headers.drop()
 }
 
+@unique
 struct FieldBytes {
     name: Bytes,
     value: Bytes,
@@ -83,39 +84,77 @@ struct FieldBytes {
 
 impl FieldBytes {
     fn copy(field: HeaderField) -> Result[FieldBytes, HpackErr] {
-        let name = try copy_byte_range(field.name, 0, field.name.len())
+        let name = copy_byte_range(field.name, 0, field.name.len())?
         let value = copy_byte_range(field.value, 0, field.value.len()) catch error {
-            name.destroy()
+            name.drop()
             return Err(error)
         }
-        return Ok(FieldBytes { name: name, value: value })
+        return Ok(FieldBytes { name: move name, value: move value })
     }
 
-    fn view(self) -> HeaderField { return HeaderField.from_bytes(self.name, self.value) }
+    fn size(self) -> i64 {
+        return self.name.len() + self.value.len() + 32
+    }
 
-    fn destroy(self) -> void {
-        let name = self.name
-        let value = self.value
-        name.destroy()
-        value.destroy()
+    fn copy_buffers(name: Bytes, value: Bytes) -> Result[FieldBytes, HpackErr] {
+        return FieldBytes.duplicate(name.as_slice(), value.as_slice())
+    }
+
+    fn duplicate(name_bytes: []u8, value_bytes: []u8) -> Result[FieldBytes, HpackErr] {
+        let name = copy_buffer(name_bytes)?
+        let value = copy_buffer(value_bytes) catch error {
+            name.drop()
+            return Err(error)
+        }
+        return Ok(FieldBytes { name: move name, value: move value })
     }
 }
 
+impl Drop for FieldBytes {
+    fn drop(move self) -> void {
+        let FieldBytes { name: move name, value: move value } = move self
+        name.drop()
+        value.drop()
+    }
+}
+
+fn copy_buffer(input: []u8) -> Result[Bytes, HpackErr] {
+    let mut output = Bytes.try_with_capacity(input.len()) catch { return Err(HpackErr.BufferError) }
+    output.append_bytes(input) catch {
+        output.drop()
+        return Err(HpackErr.BufferError)
+    }
+    return Ok(move output)
+}
+
+fn copy_name_buffer(input: Bytes, remaining: i64) -> Result[Bytes, HpackErr] {
+    if input.len() > remaining { return Err(HpackErr.HeaderListTooLarge) }
+    return copy_buffer(input.as_slice())
+}
+
+fn buffer_equal(left: Bytes, right: ByteString) -> bool {
+    if left.len() != right.len() { return false }
+    for index in 0..left.len() {
+        if left.at(index) != right.at(index) { return false }
+    }
+    return true
+}
+
 fn copy_byte_range(input: ByteString, start: i64, end: i64) -> Result[Bytes, HpackErr] {
-    let output = Bytes.owned_with_capacity(end - start) catch { return Err(HpackErr.BufferError) }
+    let mut output = Bytes.try_with_capacity(end - start) catch { return Err(HpackErr.BufferError) }
     let mut cursor = start
     while cursor < end {
         let Some(byte) = input.at(cursor) else {
-            output.destroy()
+            output.drop()
             return Err(HpackErr.Truncated)
         }
         output.push_byte(byte) catch {
-            output.destroy()
+            output.drop()
             return Err(HpackErr.BufferError)
         }
         cursor += 1
     }
-    return Ok(output)
+    return Ok(move output)
 }
 
 fn field_bytes_equal(left: ByteString, right: ByteString) -> bool {

@@ -114,7 +114,7 @@ class TestKov696NativeEsmEmitter(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="kova-c2-exec-", ignore_cleanup_errors=True) as tmp:
             tdir = pathlib.Path(tmp)
-            shutil.copyfile(ROOT / "std/web/esm_runtime.mjs", tdir / "esm_runtime.mjs")
+            shutil.copyfile(ROOT / "runtime/web/esm_runtime.mjs", tdir / "esm_runtime.mjs")
             (tdir / "demo.mjs").write_text(compiled["esm_source"], encoding="utf-8")
             (tdir / "cleanup_hook.mjs").write_text(
                 "export const cleanupEvents = [];\nexport function log_cleanup(tag){ cleanupEvents.push(tag); }\n",

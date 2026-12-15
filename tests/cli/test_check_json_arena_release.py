@@ -67,7 +67,7 @@ class CheckJsonArenaReleaseTests(unittest.TestCase):
             "file": name, "offset": 48, "length": 1, "line": 15, "col": 49,
             "end_line": 15, "end_col": 50,
         }, {
-            "code": "unfulfilled_expect", "severity": "warning",
+            "code": "W0116", "severity": "warning",
             "message": "unfulfilled `@expect(must_use)`: expected diagnostic did not occur; remove stale `@expect`",
             "file": name, "offset": 1, "length": 6, "line": 11, "col": 2,
             "end_line": 11, "end_col": 8,

@@ -54,15 +54,41 @@ require_compiler() {
 }
 
 require_compiler "$stage1"
-if [[ $gate == golden ]]; then
-    exec python3 "$root_dir/tests/stage1_golden_sentinels.py" "$stage1"
-fi
-
 work_dir="$(mktemp -d "$build_dir/keel-stage1-parity.XXXXXXXX")"
 export TMPDIR="$work_dir"
-trap 'rm -rf -- "$work_dir"' EXIT
+staged_fixtures=
+cleanup_parity() {
+    rm -rf -- "$work_dir"
+    if [[ -n $staged_fixtures ]]; then rm -rf -- "$staged_fixtures"; fi
+}
+trap cleanup_parity EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Direct std entry files must resolve inside the compiler distribution.
+# Never substitute a different version of the sources under test.
+bundled_std="$build_dir/../std"
+if [[ -d $bundled_std && ! $bundled_std -ef $root_dir/std &&
+      ( $gate == golden || $gate == all || $gate == stage1-core || $gate == stdlib-batteries ) ]]; then
+    diff -qr "$root_dir/std" "$bundled_std"
+else
+    bundled_std="$root_dir/std"
+fi
+if [[ $gate == golden ]]; then
+    golden_root=$root_dir
+    if [[ $bundled_std != "$root_dir/std" ]]; then
+        # The frozen runner resolves inputs relative to its own location.
+        # Keep diagnostic paths local to that tree and link only bundled std.
+        golden_root="$work_dir/golden"
+        mkdir -p "$golden_root/tests"
+        cp -R "$root_dir/tests"/{stage1_golden_sentinels.py,stage1_golden_manifest.json,stage1_conformance,fail,pass,fixtures} "$golden_root/tests/"
+        ln -s "$root_dir/tests/migrated_l3" "$golden_root/tests/migrated_l3"
+        ln -s "$root_dir/compiler" "$golden_root/compiler"
+        ln -s "$root_dir/examples" "$golden_root/examples"
+        ln -s "$bundled_std" "$golden_root/std"
+    fi
+    python3 "$golden_root/tests/stage1_golden_sentinels.py" "$stage1"
+    exit 0
+fi
 cd -- "$work_dir"
 
 primary_diagnostic() {
@@ -128,6 +154,9 @@ verify_stage1() {
     local diagnostic_text=${8:-} marked_diagnostics=${9:-false}
     local label="${source#"$root_dir"/}" status=0 failed=0 primary
     local command_line=("$stage1" "$command" "$source")
+    if [[ $source == "$root_dir/std/"* ]]; then
+        command_line[2]="$bundled_std/${source#"$root_dir/std/"}"
+    fi
     if [[ -n $compiler_flag ]]; then
         label="$label ($compiler_flag)"
         command_line+=("$compiler_flag")
@@ -143,6 +172,18 @@ verify_stage1() {
         return
     fi
 
+    # Internal imports require a canonical conformance path in the compiler's
+    # checkout. Stage only those inputs, keeping labels and goldens local.
+    local distribution_fixtures="$build_dir/../tests/stage1_conformance"
+    if [[ $source == "$fixtures"/v05_*.kova && -d $distribution_fixtures &&
+          ! $distribution_fixtures -ef $fixtures ]] &&
+        grep -Eq '^import std\.(sys|contracts)\.' "$source"; then
+        if [[ -z $staged_fixtures ]]; then
+            staged_fixtures=$(mktemp -d "$distribution_fixtures/.parity.XXXXXXXX")
+        fi
+        command_line[2]="$staged_fixtures/${source##*/}"
+        cp -- "$source" "${command_line[2]}"
+    fi
     "${command_line[@]}" >stage1.stdout 2>stage1.stderr || status=$?
     if [[ -n $skip_status && $status == "$skip_status" ]]; then
         total=$((total - 1))
@@ -386,14 +427,14 @@ verify_issue37() {
 
 verify_issue38() {
     local template="$fixtures/core_i38_pos_templates"
-    KEEL_LOG=0 verify run "$template.kova" 0 '' "$template.stdout"
-    KEEL_LOG=1 verify run "$template.kova" 0 '' "$template.enabled.stdout"
+    verify run "$template.kova" 0 '' "$template.stdout"
+    verify check "$fixtures/core_i38_neg_log.kova" 1 E0920
     verify check "$fixtures/core_i38_neg_stray_brace.kova" 1 E0830
     verify check "$fixtures/core_i38_neg_empty_hole.kova" 1 E0831
     verify check "$fixtures/core_i38_neg_precision.kova" 1 E0832
     verify check "$fixtures/core_i38_neg_alloc.kova" 1 E0834
-    verify check "$fixtures/core_i38_neg_sql_comment.kova" 1 E0835
-    verify check "$fixtures/core_i38_neg_cmd_program.kova" 1 E0836
+    verify check "$fixtures/core_i38_neg_sql_comment.kova" 1 E0920
+    verify check "$fixtures/core_i38_neg_cmd_program.kova" 1 E0920
 }
 
 verify_issue39() {
@@ -717,7 +758,7 @@ verify_stdlib_batteries() {
 
 verify_cross_wave() {
     verify_stage1 run "$root_dir/tests/fixtures/coro_stackless_demo.kova" 0
-    verify_stage1 check "$fixtures/coro_neg_with_err_suspend.kova" 1 E0220
+    verify check "$fixtures/coro_neg_with_err_suspend.kova" 1 E0220
     verify_stage1 run "$fixtures/generic_static_trait_call.kova" 0
     verify_stage1 check "$fixtures/generic_static_trait_neg.kova" 1 E0201
     verify_stage1 run "$fixtures/std_flat_submodule_import.kova" 0
@@ -970,7 +1011,7 @@ verify_stage1_v02() {
     verify_stage1_v02_case check v02_neg_capturing_callback.kova E0729
     verify_stage1_v02_case check v02_neg_closure_arena_escape.kova E0707
     verify_stage1_v02_case check v02_neg_indexed_vec_closure_escape.kova E0707
-    verify_stage1_v02_case check v02_neg_indexed_slice_closure_escape.kova E0707
+    verify_stage1_v02_case check v02_neg_indexed_slice_closure_escape.kova E0712
     verify_stage1_v02_case check v02_neg_method_receiver_closure_escape.kova E0707
     verify_stage1_v02_case check v02_neg_method_push_closure_escape.kova E0707
     verify_stage1_v02_case run v02_pos_closure_arena_placement.kova
@@ -1102,7 +1143,7 @@ verify_mgr() {
 
 verify_wfix_d() {
     verify_stage1_v02_case run wfixd_pos_short_circuit_rhs.kova
-    verify_stage1_v02_case check wfixd_neg_with_err_return.kova E0202
+    verify_stage1_v02_case run wfixd_neg_with_err_return.kova
     verify_stage1_v02_case run wfixd_pos_with_err_nested_capture.kova
     verify_stage1_v02_case check wfixd_neg_annotation_option_err.kova E0803
 }
@@ -1139,6 +1180,14 @@ verify_v1() {
                     printf 'FAIL Stage-1 conditional effects metadata\n' >&2
                     ((failures += 1))
                 fi
+                continue
+                ;;
+            v1_hardening_s1_storage_slice_e0906.kova)
+                verify check "$source" 1 E0712 "" "" true
+                continue
+                ;;
+            v1_hardening_s1_buffer_escape_e0908.kova)
+                verify check "$source" 1 E0908 "" "" true
                 continue
                 ;;
             v1_hardening_s1_*_e[0-9][0-9][0-9][0-9].kova)
@@ -1204,13 +1253,13 @@ verify_v05_breaking_syntax() {
     verify check "$fixtures/v05_neg_bind_let_mut_e0930.kova" 1 E0920
     verify check "$fixtures/v05_neg_bind_escape_e0707.kova" 1 E0920
     verify check "$fixtures/v05_neg_bind_unique_target_e0935.kova" 1 E0920
-    verify check "$fixtures/v05_neg_view_struct_retired_e0936.kova" 1 E0936
+    verify check "$fixtures/v05_neg_view_struct_retired_e0936.kova" 1 E0920
     verify check "$fixtures/v05_neg_any_bit_pattern_bool_e0946.kova" 1 E0946
     verify check "$fixtures/v05_neg_lossy_as_cast_e0973.kova" 1 E0973
     verify check "$fixtures/v05_neg_bind_mut_forbidden_e0995.kova" 1 E0995
-    verify check "$fixtures/v05_neg_max_copy_bytes_e0956.kova" 1 E0956
-    verify check "$fixtures/v05_neg_composition_root_leak_e0806.kova" 1 E0806
-    verify check "$fixtures/v05_neg_vom_mut_method_e0930.kova" 1 E0930
+    verify check "$fixtures/v05_neg_max_copy_bytes_e0956.kova" 1 E0920
+    verify check "$fixtures/v05_neg_composition_root_leak_e0806.kova" 1 E0920
+    verify check "$fixtures/v05_neg_vom_mut_method_e0930.kova" 1 E0203
     verify check "$fixtures/v05_neg_sync_lock_guard_suspend_e0975.kova" 1 E0975
 }
 

@@ -7,6 +7,15 @@ import std.text.{contains, ends_with}
 
 // Source-level C interfaces and their LLVM signatures.
 
+fn lil_c_enum_tag(m: LilLowerer, ty: String) -> Result[String, String] {
+    let info = m.types.get(ty) ?? { return Err("unknown foreign enum " + ty) }
+    let tag = lil_enum_tag(info)
+    if (info.tag != "c" && info.tag != tag) || (try lil_enum_size(m, info, 0)) != 0 {
+        return Err("foreign enum requires a fixed representation and no payload: " + ty)
+    }
+    return Ok(tag)
+}
+
 fn lil_c_type(m: LilLowerer, ty: String) -> Result[String, String] {
     if lil_is_text(ty) { return Ok("ptr") }
     if str_starts_with(ty, "struct:") {
@@ -14,7 +23,7 @@ fn lil_c_type(m: LilLowerer, ty: String) -> Result[String, String] {
         if info.kind != "STRUCT_C" { return Err("foreign record lacks repr(c): " + ty) }
         return lil_type(m, ty)
     }
-    if str_starts_with(ty, "enum:") || str_starts_with(ty, "res:") || str_starts_with(ty, "opt:") ||
+    if str_starts_with(ty, "res:") || str_starts_with(ty, "opt:") ||
        str_starts_with(ty, "slice:") || str_starts_with(ty, "closure:") {
         return Err("foreign aggregate ABI requires an adapter for " + ty)
     }
@@ -172,6 +181,10 @@ fn lil_math_call(b: LilBody, name: String, ty: String, args: String, count: i64)
 }
 
 fn lil_c_vararg(b: LilBody, v: LilValue) -> Result[LilValue, String] {
+    if str_starts_with(v.ty, "enum:") {
+        let tag = try lil_c_enum_tag(b.module, v.ty)
+        return lil_c_vararg(b, try lil_extract(b, v, tag, "0"))
+    }
     let bits = lil_integer_bits(b.module, v.ty)
     if v.ty == "f32" { return lil_cast(b, v, "f64") }
     if bits > 0 && bits < 32 { return lil_cast(b, v, "i32") }
@@ -239,13 +252,14 @@ fn lil_foreign_declare(m: LilLowerer, f: LilFunction, name: String) -> Result[vo
 
 struct LilAbiPiece { llvm: String, offset: i64, size: i64 }
 struct LilAbiLeaf { llvm: String, offset: i64, size: i64, align: i64 }
-struct LilAbiArg { mode: LilAbiPass, extend: String, layout: LilLayout }
+struct LilAbiArg { mode: LilAbiPass, extend: String, layout: LilLayout, enum_tag: String = "" }
 
 fn lil_c_abi_leaves(m: LilLowerer, ty: String, offset: i64, leaves: Vec[LilAbiLeaf], limit: i64) -> Result[void, String] {
     let metric = try lil_layout(m, ty, 0)
     if metric.size == 0 { return Ok(void) }
     if !str_starts_with(ty, "struct:") {
-        leaves.push(LilAbiLeaf { llvm: try lil_type(m, ty), offset: offset, size: metric.size, align: metric.align })
+        let scalar = if str_starts_with(ty, "enum:") { try lil_c_enum_tag(m, ty) } else { ty }
+        leaves.push(LilAbiLeaf { llvm: try lil_type(m, scalar), offset: offset, size: metric.size, align: metric.align })
         return Ok(void)
     }
     let info = m.types.get(ty) ?? { return Err("unknown C ABI record " + ty) }
@@ -372,6 +386,11 @@ fn lil_c_sysv_record(layout: LilLayout, result: bool, leaves: Vec[LilAbiLeaf],
 
 fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Vec[LilAbiPiece]) -> Result[LilAbiArg, String] {
     let family = lil_c_target(m.options.target)
+    if str_starts_with(ty, "enum:") {
+        let tag = try lil_c_enum_tag(m, ty)
+        let scalar = try lil_c_abi(m, tag, result, regs, pieces)
+        return Ok(LilAbiArg { enum_tag: tag, ..scalar })
+    }
     let llvm = try lil_c_type(m, ty)
     let word_size = lil_pointer_bits(m) / 8
     let layout = if lil_is_text(ty) { LilLayout { size: word_size, align: word_size } }
@@ -405,7 +424,7 @@ fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Ve
         abi.mode = lil_c_indirect(family, result)
     } else {
         let leaves = Vec[LilAbiLeaf].new()
-        defer leaves.destroy()
+        defer leaves.drop()
         try lil_c_abi_leaves(m, ty, 0, leaves, if family == LilCAbi.Wasm { 2 } else { 32 })
         if family == LilCAbi.Wasm {
             abi.mode = lil_c_indirect(family, result)
@@ -430,7 +449,7 @@ fn lil_c_ret_type(abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> String {
     if abi.mode == LilAbiPass.Sret || pieces.is_empty() { return "void" }
     if pieces.len() == 1 { return pieces.index_get(0).llvm }
     let types = Vec[String].new()
-    defer types.destroy()
+    defer types.drop()
     for piece in pieces { types.push(piece.llvm) }
     return "{ " + lil_join(types, ", ") + " }"
 }
@@ -491,8 +510,8 @@ fn lil_foreign_signature(m: LilLowerer, f: LilFunction, returned: String, abi_re
                          regs: Vec[i64], attrs: bool) -> Result[String, String] {
     let signature = Vec[String].new()
     let pieces = Vec[LilAbiPiece].new()
-    defer signature.destroy()
-    defer pieces.destroy()
+    defer signature.drop()
+    defer pieces.drop()
     if abi_ret.mode == LilAbiPass.Sret {
         signature.push(if attrs { try lil_c_sret(m, returned, abi_ret) } else { "ptr" })
     }
@@ -519,8 +538,8 @@ fn lil_foreign_signature(m: LilLowerer, f: LilFunction, returned: String, abi_re
 fn lil_foreign_prototype(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     let regs = lil_c_regs()
     let pieces = Vec[LilAbiPiece].new()
-    defer regs.destroy()
-    defer pieces.destroy()
+    defer regs.drop()
+    defer pieces.drop()
     let ty = lil_foreign_type(m, f, -1, f.ty)
     let abi = try lil_c_abi(m, ty, true, regs, pieces)
     let symbol = lil_foreign_symbol(m, f)
@@ -532,6 +551,11 @@ fn lil_foreign_prototype(m: LilLowerer, f: LilFunction) -> Result[void, String] 
 
 fn lil_foreign_pass(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
                     arguments: Vec[String]) -> Result[void, String] {
+    if abi.enum_tag != "" {
+        let tag = try lil_extract(b, value, abi.enum_tag, "0")
+        arguments.push(lil_c_param(pieces.index_get(0).llvm, abi, true) + " " + tag.ir)
+        return Ok(void)
+    }
     let llvm = try lil_type(b.module, value.ty)
     if abi.mode != LilAbiPass.Direct {
         let alignment = lil_c_arg_align(b.module, abi)
@@ -553,6 +577,9 @@ fn lil_foreign_result(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbi
         lil_instruction(b, call)
         return Ok(LilValue { ty: ty, ir: "zeroinitializer" })
     }
+    if abi.enum_tag != "" {
+        return lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" }, lil_value(b, abi.enum_tag, call), "0")
+    }
     let value = lil_value(b, ty, call)
     if ret == (try lil_type(b.module, ty)) { return Ok(value) }
     let slot = lil_abi_temp(b, abi, pieces)
@@ -567,53 +594,6 @@ fn lil_foreign_result(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbi
     return lil_load(b, LilPlace { ty: ty, ptr: slot, alignment: abi.layout.align })
 }
 
-fn lil_c_result_slot(b: LilBody, ty: String, abi: LilAbiArg, arguments: Vec[String]) -> Result[Option[LilPlace], String] {
-    if abi.mode != LilAbiPass.Sret { return Ok(None) }
-    let slot = lil_raw_alloca(b, try lil_type(b.module, ty), abi.layout.align)
-    arguments.push((try lil_c_sret(b.module, ty, abi)) + " " + slot)
-    return Ok(Some(LilPlace { ty: ty, ptr: slot, alignment: abi.layout.align }))
-}
-
-// KIR wraps each parameter and the result in parentheses. Preserve the
-// internal calling convention for ordinary closures and scalar trampolines.
-fn lil_win64_record_callback(m: LilLowerer, ty: String) -> bool {
-    return lil_c_target(m.options.target) == LilCAbi.Win64 &&
-        str_starts_with(lil_type_key(ty), "fnptr:") && contains(ty, "(struct:")
-}
-
-fn lil_invoke_c_callback(b: LilBody, callable: LilValue, ty: String, at: i64) -> Result[LilValue, String] {
-    let m = b.module
-    let regs = lil_c_regs()
-    let ret_parts = Vec[LilAbiPiece].new()
-    let pieces = Vec[LilAbiPiece].new()
-    let args = Vec[String].new()
-    defer regs.destroy()
-    defer ret_parts.destroy()
-    defer pieces.destroy()
-    defer args.destroy()
-    let returned = if lil_is_text(ty) { "ptr:u8" } else { ty }
-    let abi_ret = try lil_c_abi(m, returned, true, regs, ret_parts)
-    let result = try lil_c_result_slot(b, returned, abi_ret, args)
-    let mut cursor = lil_arg(m, at, 1)
-    while cursor >= 0 && cursor < lil_next(m, at) {
-        let expr = try lil_expr(b, cursor)
-        let value = if lil_is_text(expr.ty) { try lil_as_cstr(b, expr) } else { expr }
-        pieces.clear()
-        let abi = try lil_c_abi(m, value.ty, false, regs, pieces)
-        try lil_foreign_pass(b, value, abi, pieces, args)
-        cursor = lil_next(m, cursor)
-    }
-    let ret = lil_c_ret_type(abi_ret, ret_parts)
-    let call = "call " + lil_c_ret_ext(abi_ret) + ret + " " + callable.ir + "(" + lil_join(args, ", ") + ")"
-    if let Some(slot) = result {
-        lil_instruction(b, call)
-        return lil_load(b, slot)
-    }
-    let value = try lil_foreign_result(b, returned, abi_ret, ret_parts, ret, call)
-    if lil_is_text(ty) { return lil_from_cstr(b, value, ty) }
-    return Ok(value)
-}
-
 fn lil_foreign_call(b: LilBody, f: LilFunction, name: String, at: i64, musttail: bool) -> Result[LilValue, String] {
     if lil_is_text_ffi(name) { return lil_text_ffi(b, name, at) }
     let m = b.module
@@ -621,13 +601,17 @@ fn lil_foreign_call(b: LilBody, f: LilFunction, name: String, at: i64, musttail:
     let ret_parts = Vec[LilAbiPiece].new()
     let pieces = Vec[LilAbiPiece].new()
     let arguments = Vec[String].new()
-    defer regs.destroy()
-    defer ret_parts.destroy()
-    defer pieces.destroy()
-    defer arguments.destroy()
+    defer regs.drop()
+    defer ret_parts.drop()
+    defer pieces.drop()
+    defer arguments.drop()
     let returned = lil_foreign_type(m, f, -1, f.ty)
     let abi_ret = try lil_c_abi(m, returned, true, regs, ret_parts)
-    let result = try lil_c_result_slot(b, returned, abi_ret, arguments)
+    let result: Option[LilPlace] = if abi_ret.mode == LilAbiPass.Sret {
+        let slot = lil_raw_alloca(b, try lil_type(m, returned), abi_ret.layout.align)
+        arguments.push((try lil_c_sret(m, returned, abi_ret)) + " " + slot)
+        Some(LilPlace { ty: returned, ptr: slot, alignment: abi_ret.layout.align })
+    } else { None }
 
     let end = lil_next(m, at)
     let mut p = lil_arg(m, f.header, 2)
@@ -638,7 +622,7 @@ fn lil_foreign_call(b: LilBody, f: LilFunction, name: String, at: i64, musttail:
         if lil_text(m, p) == "[" || lil_text(m, p) == "]" { p += 1; continue }
         if lil_text(m, p) == "..." {
             let fixed_regs = lil_c_regs()
-            defer fixed_regs.destroy()
+            defer fixed_regs.drop()
             if abi_ret.mode == LilAbiPass.Sret && lil_c_target(m.options.target) == LilCAbi.SysV {
                 let _sret = lil_c_abi_regs(fixed_regs, 1, 0)
             }
@@ -707,6 +691,10 @@ fn lil_export_arg(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbiPiec
         signature.push("ptr " + base)
         return lil_from_cstr(b, LilValue { ty: "ptr:u8", ir: base }, ty)
     }
+    if abi.enum_tag != "" {
+        signature.push(lil_c_param(first.llvm, abi, true) + " " + base)
+        return lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" }, LilValue { ty: abi.enum_tag, ir: base }, "0")
+    }
     if pieces.len() == 1 && first.llvm == llvm {
         signature.push(lil_c_param(llvm, abi, true) + " " + base)
         return Ok(LilValue { ty: ty, ir: base })
@@ -725,6 +713,9 @@ fn lil_export_ret(b: LilBody, value: LilValue, ret: String, abi: LilAbiArg, piec
     if abi.mode == LilAbiPass.Sret {
         try lil_store(b, LilPlace { ty: value.ty, ptr: "%result", alignment: abi.layout.align }, value)
         lil_terminate(b, "ret void")
+    } else if abi.enum_tag != "" {
+        let tag = try lil_extract(b, value, abi.enum_tag, "0")
+        lil_terminate(b, "ret " + ret + " " + tag.ir)
     } else if lil_is_text(value.ty) {
         let address = try lil_slice_parts(b, value)
         lil_terminate(b, "ret ptr " + address.ptr)
@@ -755,23 +746,7 @@ fn lil_native_unwind_attrs(m: LilLowerer) -> String {
     return if m.options.target.kind == 1 && m.options.export_only { " uwtable" } else { " nounwind" }
 }
 
-// A noncapturing Kova function still has its internal signature. Take
-// the address of a C entry point without changing direct Kova calls.
-fn lil_callback_address(m: LilLowerer, mut f: LilFunction) -> Result[String, String] {
-    let name = f.symbol + ".win64_callback"
-    if !m.declarations.contains(name) {
-        f.export_name = name
-        try lil_c_entry(m, f, true)
-        m.declarations.insert(name, "internal callback")
-    }
-    return Ok(lil_symbol(name))
-}
-
 fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
-    return lil_c_entry(m, f, false)
-}
-
-fn lil_c_entry(m: LilLowerer, f: LilFunction, callback: bool) -> Result[void, String] {
     if f.borrowed { return Err("borrowed receiver cannot be exported as a C function") }
     let signature = Vec[String].new()
     let args = Vec[String].new()
@@ -783,14 +758,14 @@ fn lil_c_entry(m: LilLowerer, f: LilFunction, callback: bool) -> Result[void, St
     let cleanups = Vec[LilCleanup].new()
     let out = buf_new()
     let allocas = buf_new()
-    defer signature.destroy()
-    defer args.destroy()
-    defer ret_parts.destroy()
-    defer regs.destroy()
-    defer state.destroy()
-    defer locals.destroy()
-    defer loops.destroy()
-    defer cleanups.destroy()
+    defer signature.drop()
+    defer args.drop()
+    defer ret_parts.drop()
+    defer regs.drop()
+    defer state.drop()
+    defer locals.drop()
+    defer loops.drop()
+    defer cleanups.drop()
     defer { unsafe { keel_buf_free(out); keel_buf_free(allocas) } }
     state.push(0)
     state.push(-1)
@@ -804,9 +779,9 @@ fn lil_c_entry(m: LilLowerer, f: LilFunction, callback: bool) -> Result[void, St
     let mut p = lil_arg(m, f.header, 2)
     while p >= 0 && p < lil_next(m, f.header) {
         if lil_text(m, p) == "[" || lil_text(m, p) == "]" { p += 1; continue }
-        let param = try lil_parameter(m, p, f.imported)
+        let param = try lil_parameter(m, p, false)
         let pieces = Vec[LilAbiPiece].new()
-        defer pieces.destroy()
+        defer pieces.drop()
         let abi = try lil_c_abi(m, param.ty, false, regs, pieces)
         let value = try lil_export_arg(b, param.ty, abi, pieces, signature)
         args.push(try lil_call_argument(b, value))
@@ -819,7 +794,7 @@ fn lil_c_entry(m: LilLowerer, f: LilFunction, callback: bool) -> Result[void, St
         " \"wasm-export-name\"=" + lil_quote(f.export_name)
     } else { "" }
     let visibility = if m.options.freestanding_archive == "standalone" { "hidden " } else { "" }
-    let dll = if callback { "internal " } else if !m.options.export_only && contains(m.options.target.triple, "windows") { "dllexport " } else { "" }
+    let dll = if !m.options.export_only && contains(m.options.target.triple, "windows") { "dllexport " } else { "" }
     lil_line(m.functions, "define " + visibility + dll + lil_c_ret_ext(abi_ret) + ret + " " + lil_symbol(f.export_name) +
              "(" + lil_join(signature, ", ") + ")" + lil_native_unwind_attrs(m) + attrs + " {")
     lil_line(m.functions, "entry:")

@@ -10,9 +10,10 @@
 
 package custom_managers_demo
 
-import std.mem.{MemManager, MemPolicy, PolicyMgr, PoolMgr, QuotaArenaMgr, UnsafeCell}
+import std.time.{Deadline}
+import std.mem.{ByteSize, MemManager, MemPolicy, PolicyMgr, PoolMgr, QuotaArenaMgr, UnsafeCell}
 import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr, monotonic_now_ns}
-import std.err.{AnyError, ErrorManager, ServiceErrMgr, TrapAction}
+import std.err.{AnyError, ErrorManager, ServiceErrMgr, TrapDecision, TrapInfo, isolate}
 import std.sync.{Completion}
 import std.text.{contains}
 
@@ -41,7 +42,7 @@ impl HttpMgr {
     fn create() -> HttpMgr {
         let inner = TaskMgr.local(2)
         return HttpMgr {
-            mem: QuotaArenaMgr.create(8192),
+            mem: QuotaArenaMgr.create(ByteSize.b(8192)),
             attempts: UnsafeCell[i64].create(0),
             accepted: UnsafeCell[i64].create(0),
             tasks: LimitMgr.create(inner, 2),
@@ -79,8 +80,8 @@ impl TaskManager for HttpMgr {
     }
 
     @io
-    pub fn join_all(self, deadline_ns: i64) -> bool {
-        return self.tasks.join_all(deadline_ns)
+    pub fn join_all(self, deadline: Deadline) -> bool {
+        return self.tasks.join_all(deadline)
     }
 
     @io
@@ -91,16 +92,9 @@ impl TaskManager for HttpMgr {
 
 impl ErrorManager for HttpMgr {
     @io
-    pub fn on_trap(self, message: String) -> TrapAction {
-        return self.errs.on_trap(message)
-    }
-
-    pub fn trap_count(self) -> i64 {
-        return self.errs.trap_count()
-    }
-
-    pub fn last_trap(self) -> String {
-        return self.errs.last_trap()
+    @no_suspend
+    pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision {
+        return self.errs.decide(info, holding_shared_lock)
     }
 }
 
@@ -120,7 +114,7 @@ fn keel_vthread_entry(entry: i64, arg: i64) -> void {
 }
 
 fn main() -> i64 {
-    let quota = QuotaArenaMgr.create(1024)
+    let quota = QuotaArenaMgr.create(ByteSize.b(1024))
     defer { unsafe { quota.destroy() } }
     with (mem: quota) {
         let first = new QuotaItem { value: 11, tag: 1 }
@@ -133,7 +127,7 @@ fn main() -> i64 {
     assert_eq(quota.quota_exceeded_count(), 1)
     println("quota ok")
 
-    let aligned_quota = QuotaArenaMgr.create(4096)
+    let aligned_quota = QuotaArenaMgr.create(ByteSize.b(4096))
     let aligned_first = aligned_quota.alloc_bytes(1, 128)
     let aligned_second = aligned_quota.alloc_bytes(1, 128)
     assert_eq(aligned_first % 128, 0)
@@ -183,7 +177,7 @@ fn main() -> i64 {
             Err(_) => 9,
         }, 0)
         assert_eq(limiter.active_count(), 1)
-        assert_eq(if limiter.join_all(0) { 1 } else { 0 }, 1)
+        assert_eq(if limiter.join_all(Deadline.none()) { 1 } else { 0 }, 1)
         assert_eq(limiter.active_count(), 0)
     }
     assert_eq(limiter.admitted_count(), 1)
@@ -198,21 +192,20 @@ fn main() -> i64 {
         Err(_) => 0,
     }, 1)
     assert_eq(timeout_limiter.active_count(), 1)
-    let drained = timeout_limiter.join_all(monotonic_now_ns() + 20000000)
+    let drained = timeout_limiter.join_all(Deadline.at_ns(monotonic_now_ns() + 20000000))
     assert_eq(if drained { 0 } else { 1 }, 1)
     assert_eq(timeout_limiter.active_count(), 1)
     gate.complete()
-    assert_eq(if timeout_limiter.join_all(0) { 1 } else { 0 }, 1)
+    assert_eq(if timeout_limiter.join_all(Deadline.none()) { 1 } else { 0 }, 1)
     assert_eq(timeout_limiter.active_count(), 0)
     timeout_limiter.destroy()
     gate.destroy()
 
     let err_mgr = ServiceErrMgr.create()
     defer err_mgr.destroy()
-    let legacy_err_mgr: dyn ErrorManager = err_mgr
-    with (err: legacy_err_mgr) {
-        assert_msg(false, "simulated handler panic")
-        println("unreachable after isolated trap")
+    let dynamic_err_mgr: dyn ErrorManager = err_mgr
+    with (err: dynamic_err_mgr) {
+        assert(isolate(|| -> void { assert_msg(false, "simulated handler panic") }).is_err())
     }
     assert_eq(err_mgr.trap_count(), 1)
     assert_eq(err_mgr.last_trap() == "simulated handler panic", true)
@@ -221,7 +214,7 @@ fn main() -> i64 {
     let adapted = AnyError.coded("CONFIG", "cannot load")
         .with_field("phase", "startup")
         .with_field("note", "a, b")
-    defer adapted.destroy()
+    defer adapted.drop()
     assert_eq(adapted.code() == "CONFIG", true)
     assert_eq(contains(adapted.format_chain(), "[CONFIG] cannot load (note=a, b, phase=startup) @ "), true)
 
@@ -236,14 +229,14 @@ fn main() -> i64 {
         let item = new CompositeItem { value: 99 }
         assert_eq(item.value, 99)
         assert_eq(match http_mgr.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
-        assert_msg(false, "composite boom")
+        assert(isolate(|| -> void { assert_msg(false, "composite boom") }).is_err())
     }
-    assert_eq(if http_mgr.join_all(0) { 1 } else { 0 }, 1)
+    assert_eq(if http_mgr.join_all(Deadline.none()) { 1 } else { 0 }, 1)
     assert_eq(http_mem.used_bytes() > 0, true)
     assert_eq(http_mgr.accepted.get() > 0, true)
     assert_eq(http_mgr.attempts.get(), http_mgr.accepted.get() + 1)
-    assert_eq(http_mgr.trap_count(), 1)
-    assert_eq(http_mgr.last_trap() == "composite boom", true)
+    assert_eq(http_mgr.errs.trap_count(), 1)
+    assert_eq(http_mgr.errs.last_trap() == "composite boom", true)
     println("composite ok")
     return 0
 }
@@ -279,10 +272,10 @@ fn main() -> i64 {
 
 // BEGIN compile-fail early-reset E0223
 //| package reject_early_reset
-//| import std.mem.{MemManager, QuotaArenaMgr}
+//| import std.mem.{ByteSize, MemManager, QuotaArenaMgr}
 //| struct Item { value: i64 }
 //| fn main() -> i64 {
-//|     let mgr = QuotaArenaMgr.create(1024)
+//|     let mgr = QuotaArenaMgr.create(ByteSize.b(1024))
 //|     with (mem: mgr) {
 //|         let p = new Item { value: 7 }
 //|         mgr.reset()
@@ -293,9 +286,9 @@ fn main() -> i64 {
 
 // BEGIN compile-fail erased-early-reset E0223
 //| package reject_erased_reset
-//| import std.mem.{MemManager, QuotaArenaMgr}
+//| import std.mem.{ByteSize, MemManager, QuotaArenaMgr}
 //| fn reset_alias(mgr: dyn MemManager) -> void { mgr.reset() }
-//| fn main() -> i64 { reset_alias(QuotaArenaMgr.create(1024)); return 0 }
+//| fn main() -> i64 { reset_alias(QuotaArenaMgr.create(ByteSize.b(1024))); return 0 }
 // END compile-fail
 
 // BEGIN compile-fail early-slot-release E0223
@@ -311,10 +304,10 @@ fn main() -> i64 {
 
 // BEGIN compile-fail early-destroy E0223
 //| package reject_early_destroy
-//| import std.mem.{MemManager, QuotaArenaMgr}
+//| import std.mem.{ByteSize, MemManager, QuotaArenaMgr}
 //| struct Item { value: i64 }
 //| fn main() -> i64 {
-//|     let mgr = QuotaArenaMgr.create(1024)
+//|     let mgr = QuotaArenaMgr.create(ByteSize.b(1024))
 //|     with (mem: mgr) {
 //|         let p = new Item { value: 7 }
 //|         mgr.destroy()
@@ -337,9 +330,9 @@ fn main() -> i64 {
 
 // BEGIN compile-fail generic-early-reset E0223
 //| package reject_generic_reset
-//| import std.mem.{MemManager, QuotaArenaMgr}
+//| import std.mem.{ByteSize, MemManager, QuotaArenaMgr}
 //| fn reset_alias[T: MemManager](mgr: T) -> void { mgr.reset() }
-//| fn main() -> i64 { reset_alias(QuotaArenaMgr.create(1024)); return 0 }
+//| fn main() -> i64 { reset_alias(QuotaArenaMgr.create(ByteSize.b(1024))); return 0 }
 // END compile-fail
 
 // BEGIN compile-fail reclamation-function-value E0223

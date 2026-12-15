@@ -1,9 +1,11 @@
 package tests.conformance.http_binary_stream_p0
 
+import std.bytes.bytesize.{ByteSize}
+import std.time.{Deadline}
 import std.bytes.{Bytes}
 import std.http
-import std.io.{BufReader, Writer, MemoryReader, IoErr, io_copy}
-import std.mem.{ArenaMgr}
+import std.io.{BufReader, Writer, MemoryReader, IoErr, io_copy, io_copy_n, write_buffer}
+import std.mem.{ByteSize, ArenaMgr}
 import std.net.{TcpStream, UdpSocket, tcp_listen_loopback, tcp_connect_loopback}
 import std.sync.{Channel, Completion}
 import std.obs.trace.{parse_traceparent, trace_id}
@@ -19,12 +21,12 @@ fn test_timeouts() -> HttpTimeouts {
 }
 
 fn binary_block(size: i64) -> Result[Bytes, HttpErr] {
-    let bytes = Bytes.with_capacity(size) catch { return Err(HttpErr.OutOfMemory) }
+    let mut bytes = Bytes.try_with_capacity(size) catch { return Err(HttpErr.OutOfMemory) }
     bytes.set_len(size)
     let mut i = 0
     while i < size {
         bytes.set(i, builtin.truncate[u8](i)) catch {
-            bytes.destroy()
+            bytes.drop()
             return Err(HttpErr.OutOfMemory)
         }
         i += 1
@@ -38,44 +40,43 @@ fn binary_exchange() -> Result[void, HttpErr] {
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
     let payload = try binary_block(256)
-    defer payload.destroy()
+    defer payload.drop()
     assert(manager.spawn(move || {
         let conn = server.accept_conn() catch { assert_msg(false, "accept binary exchange"); return }
         defer conn.close()
         conn.set_timeouts(test_timeouts())
         let request = conn.next_request() catch { assert_msg(false, "read binary request"); return }
-        let Some(req) = request else { assert(false); return }
-        defer req.body.destroy()
-        assert(req.body.eq(payload))
+        let Some(move req) = request else { assert(false); return }
+        let expected = binary_block(256) catch { assert(false); return }
+        assert(req.body.eq(expected.as_slice()))
         assert_eq(req.body.at(0) ?? 1, 0)
-        let response = HttpResponse.binary(302, "application/octet-stream", req.body)
+        let mut response = HttpResponse.binary(HttpStatus.found(), "application/octet-stream", move req.body)
             .with_header("Set-Cookie", "one=1")
             .with_header("Set-Cookie", "two=2")
             .with_header("Location", "/next")
             .with_header("traceparent", TRACE)
-        assert(conn.respond(response, false).is_ok())
+        assert(conn.respond(mut response, false).is_ok())
     }).is_ok())
     let client = try HttpClientConn.connect_loopback(server.port())
     defer client.close()
     client.set_timeouts(test_timeouts())
     let mut limited = client
     limited = limited.with_limits(HttpLimits { body_bytes: 32 })
-    assert(match limited.request_bytes("POST", "/binary", "application/octet-stream", payload) {
+    assert(match limited.request_bytes(.Post, "/binary", "application/octet-stream", try binary_block(256)) {
         Err(HttpErr.MessageTooLarge) => true,
         _ => false,
     })
-    let response = try client.request_bytes("POST", "/binary", "application/octet-stream", payload)
-    defer response.body.destroy()
+    let response = try client.request_bytes(.Post, "/binary", "application/octet-stream", try binary_block(256))
     assert_eq(response.status, 302)
-    assert(response.body.eq(payload))
+    assert(response.body.eq(payload.as_slice()))
     let cookies = header_values(response.headers, "set-cookie")
-    defer cookies.destroy()
+    defer cookies.drop()
     assert_eq(cookies.len(), 2)
     assert(cookies.index_get(0) == "one=1")
     assert(cookies.index_get(1) == "two=2")
     assert(header_value(response.headers, "location") == Some("/next"))
     assert(header_value(response.headers, "traceparent") == Some(TRACE))
-    assert(manager.join(monotonic_now_ns() + TEST_TIMEOUT))
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
     return Ok(void)
 }
 
@@ -85,34 +86,42 @@ fn test_binary() {
 }
 
 fn framed_sockets() -> Result[void, HttpErr] {
-    let payload = try binary_block(256)
-    defer payload.destroy()
+    let mut payload = try binary_block(256)
+    defer payload.drop()
     let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
     defer listener.close()
     let mut sender = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
     defer sender.close()
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
-    sender.send_frame(payload, 256) catch error { return Err(HttpErr.Network(error)) }
-    let frame = peer.recv_frame(256) catch error { return Err(HttpErr.Network(error)) }
-    defer frame.destroy()
-    assert(frame.eq(payload))
-    assert_eq(sender.write_bytes(payload) catch { return Err(HttpErr.Incomplete) }, 256)
+    sender.send_frame(payload.as_slice(), ByteSize.b(256)) catch error { return Err(HttpErr.Network(error)) }
+    let frame = peer.recv_frame(ByteSize.b(256)) catch error { return Err(HttpErr.Network(error)) }
+    defer frame.drop()
+    assert(frame.eq(payload.as_slice()))
+    write_buffer(mut sender, mut payload) catch { return Err(HttpErr.Incomplete) }
     let mut reader = BufReader[TcpStream].create(peer, 17)
-    defer reader.destroy()
+    defer reader.drop()
     let copied = reader.read_exact(256) catch { return Err(HttpErr.Incomplete) }
-    defer copied.destroy()
-    assert(copied.eq(payload))
+    defer copied.drop()
+    assert(copied.eq(payload.as_slice()))
+
+    // Echo the same binary block through the bounded copy scratch.
+    write_buffer(mut sender, mut payload) catch { return Err(HttpErr.Incomplete) }
+    let forwarded = io_copy_n(mut peer, mut sender, 256) catch { return Err(HttpErr.Incomplete) }
+    assert_eq(forwarded, 256)
+    let echoed = reader.read_exact(256) catch { return Err(HttpErr.Incomplete) }
+    defer echoed.drop()
+    assert(echoed.eq(payload.as_slice()))
 
     let tx = UdpSocket.bind_loopback(0) catch error { return Err(HttpErr.Network(error)) }
     defer tx.close()
     let rx = UdpSocket.bind_loopback(0) catch error { return Err(HttpErr.Network(error)) }
     defer rx.close()
-    let count = tx.send_to_loopback(rx.local_port(), payload) catch error { return Err(HttpErr.Network(error)) }
+    let count = tx.send_to_loopback(rx.local_port(), payload.as_slice()) catch error { return Err(HttpErr.Network(error)) }
     assert_eq(count, 256)
-    let datagram = rx.recv_from(256) catch error { return Err(HttpErr.Network(error)) }
-    defer datagram.destroy()
-    assert(datagram.eq(payload))
+    let datagram = rx.recv_from(ByteSize.b(256)) catch error { return Err(HttpErr.Network(error)) }
+    defer datagram.drop()
+    assert(datagram.eq(payload.as_slice()))
     return Ok(void)
 }
 
@@ -123,33 +132,34 @@ fn test_socket_bytes() {
 
 fn check_writer_limit(mut writer: HttpBodyWriter, peer: TcpStream, copy: bool) -> Result[void, HttpErr] {
     let payload = try binary_block(6)
-    defer payload.destroy()
-    let first = payload.slice(0, 3) catch { return Err(HttpErr.OutOfMemory) }
-    defer first.destroy()
+    defer payload.drop()
+    let first = payload.slice_copy(0, 3) catch { return Err(HttpErr.OutOfMemory) }
+    defer first.drop()
+    let input: []u8 = [0, 1, 2, 3, 4, 5]
     if copy {
-        assert(match io_copy(MemoryReader.create(payload), writer, 3) {
+        assert(match io_copy(MemoryReader.new(input), writer, ByteSize.b(3)) {
             Err(IoErr.BufferFull) => true,
             _ => false,
         })
     } else {
         // A successful helper call must also update the caller's budget.
-        assert_eq(io_copy(MemoryReader.create(first), writer, 3) catch { return Err(HttpErr.Incomplete) }, 3)
+        assert_eq(io_copy(MemoryReader.new(input[0..3]), writer, ByteSize.b(3)) catch { return Err(HttpErr.Incomplete) }, 3)
         let mut alias = writer
-        assert(match alias.write_chunk(first) {
+        assert(match alias.write_chunk(first.as_slice()) {
             Err(HttpErr.MessageTooLarge) => true,
             _ => false,
         })
     }
-    assert(writer.write_bytes(first).is_err())
+    assert(writer.write(input[0..3]).is_err())
     try writer.finish()
     try writer.finish()
-    let wire = Bytes.with_capacity(512) catch { return Err(HttpErr.OutOfMemory) }
-    defer wire.destroy()
+    let mut wire = Bytes.try_with_capacity(512) catch { return Err(HttpErr.OutOfMemory) }
+    defer wire.drop()
     while true {
-        let part = peer.recv_bytes(512) catch error { return Err(HttpErr.Network(error)) }
+        let part = peer.recv_bytes(ByteSize.b(512)) catch error { return Err(HttpErr.Network(error)) }
         let count = part.len()
-        wire.append_bytes(part) catch { part.destroy(); return Err(HttpErr.OutOfMemory) }
-        part.destroy()
+        wire.append_bytes(part.as_slice()) catch { return Err(HttpErr.OutOfMemory) }
+        part.drop()
         if count == 0 { break }
     }
     let mut start = 0
@@ -159,14 +169,14 @@ fn check_writer_limit(mut writer: HttpBodyWriter, peer: TcpStream, copy: bool) -
         start += 1
     }
     assert(start + 3 < wire.len())
-    let body = wire.slice(start + 4, wire.len()) catch { return Err(HttpErr.OutOfMemory) }
-    defer body.destroy()
-    let expected = Bytes.from_str("3\r\n") catch { return Err(HttpErr.OutOfMemory) }
-    defer expected.destroy()
-    expected.append_bytes(first) catch { return Err(HttpErr.OutOfMemory) }
+    let body = wire.slice_copy(start + 4, wire.len()) catch { return Err(HttpErr.OutOfMemory) }
+    defer body.drop()
+    let mut expected = Bytes.from_str("3\r\n") catch { return Err(HttpErr.OutOfMemory) }
+    defer expected.drop()
+    expected.append_bytes(first.as_slice()) catch { return Err(HttpErr.OutOfMemory) }
     expected.append_str("\r\n") catch { return Err(HttpErr.OutOfMemory) }
     // Only three payload bytes reached the peer; the second chunk was rejected.
-    assert(body.eq(expected))
+    assert(body.eq(expected.as_slice()))
     return Ok(void)
 }
 
@@ -179,14 +189,13 @@ fn writer_limit_exchange(response: bool, copy: bool, temporary_arena: bool) -> R
         defer conn.close()
         let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
         defer peer.close()
-        let empty = HttpResponse.ok("")
-        defer empty.body.destroy()
+        let mut empty = HttpResponse.ok("")
         let writer = if temporary_arena {
-            let arena = ArenaMgr.create(65536)
-            let result = with (mem: arena) { conn.begin_chunked(empty, false) }
+            let arena = ArenaMgr.create(ByteSize.b(65536))
+            let result = with (mem: arena) { conn.begin_chunked(mut empty, false) }
             arena.destroy()
             try result
-        } else { try conn.begin_chunked(empty, false) }
+        } else { try conn.begin_chunked(mut empty, false) }
         return check_writer_limit(writer, peer, copy)
     }
     let client = (try HttpClientConn.connect_loopback(listener.port)).with_limits(HttpLimits { body_bytes: 4 })
@@ -194,11 +203,11 @@ fn writer_limit_exchange(response: bool, copy: bool, temporary_arena: bool) -> R
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
     let writer = if temporary_arena {
-        let arena = ArenaMgr.create(65536)
-        let result = with (mem: arena) { client.begin_chunked_request("POST", "/limited", "application/octet-stream") }
+        let arena = ArenaMgr.create(ByteSize.b(65536))
+        let result = with (mem: arena) { client.begin_chunked_request(.Post, "/limited", "application/octet-stream") }
         arena.destroy()
         try result
-    } else { try client.begin_chunked_request("POST", "/limited", "application/octet-stream") }
+    } else { try client.begin_chunked_request(.Post, "/limited", "application/octet-stream") }
     return check_writer_limit(writer, peer, copy)
 }
 
@@ -226,29 +235,28 @@ fn writer_completion_after_arena_destroy() -> Result[void, HttpErr] {
     defer conn.close()
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
-    let response = HttpResponse.ok("")
-    defer response.body.destroy()
+    let mut response = HttpResponse.ok("")
     let payload = try binary_block(3)
-    defer payload.destroy()
+    defer payload.drop()
 
-    let arena = ArenaMgr.create(65536)
-    let result = with (mem: arena) { conn.begin_chunked(response, true) }
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    let result = with (mem: arena) { conn.begin_chunked(mut response, true) }
     arena.destroy()
     let mut first = try result
     let mut alias = first
-    try first.write_chunk(payload)
+    try first.write_chunk(payload.as_slice())
     try alias.finish()
-    assert(match first.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match first.write_chunk(payload.as_slice()) { Err(HttpErr.Malformed) => true, _ => false })
     try first.finish()
 
-    let mut second = try conn.begin_chunked(response, false)
+    let mut second = try conn.begin_chunked(mut response, false)
     // Retired copies cannot spend the next exchange's budget or finish it.
-    assert(match alias.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match alias.write_chunk(payload.as_slice()) { Err(HttpErr.Malformed) => true, _ => false })
     try alias.finish()
-    try second.write_chunk(payload)
+    try second.write_chunk(payload.as_slice())
     try second.finish()
     try second.finish()
-    assert(match second.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match second.write_chunk(payload.as_slice()) { Err(HttpErr.Malformed) => true, _ => false })
     return Ok(void)
 }
 
@@ -265,32 +273,31 @@ fn writer_after_connection_close() -> Result[void, HttpErr] {
     defer conn.close()
     let mut peer = listener.accept() catch error { return Err(HttpErr.Network(error)) }
     defer peer.close()
-    let response = HttpResponse.ok("")
-    defer response.body.destroy()
+    let mut response = HttpResponse.ok("")
     let payload = try binary_block(3)
-    defer payload.destroy()
+    defer payload.drop()
     let empty = try binary_block(0)
-    defer empty.destroy()
+    defer empty.drop()
 
-    let arena = ArenaMgr.create(65536)
-    let result = with (mem: arena) { conn.begin_chunked(response, false) }
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    let result = with (mem: arena) { conn.begin_chunked(mut response, false) }
     arena.destroy()
     let mut writer = try result
     let mut stale = writer
     let mut stale_finish_first = writer
-    try writer.write_chunk(payload)
+    try writer.write_chunk(payload.as_slice())
     try writer.finish()
     conn.close()
 
     // The completed value and both unfinished copies outlive all wire storage.
     try writer.finish()
-    assert(match writer.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
-    assert(match stale.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
-    assert(match stale.write_chunk(empty) { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match writer.write_chunk(payload.as_slice()) { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match stale.write_chunk(payload.as_slice()) { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match stale.write_chunk(empty.as_slice()) { Err(HttpErr.Malformed) => true, _ => false })
     try stale.finish()
     try stale.finish()
     try stale_finish_first.finish()
-    assert(match stale_finish_first.write_chunk(payload) { Err(HttpErr.Malformed) => true, _ => false })
+    assert(match stale_finish_first.write_chunk(payload.as_slice()) { Err(HttpErr.Malformed) => true, _ => false })
     return Ok(void)
 }
 
@@ -299,21 +306,21 @@ fn test_writer_after_connection_close() {
     assert_msg(writer_after_connection_close().is_ok(), "stale writer after connection close")
 }
 
-fn serve_streams(server: HttpServer, block: Bytes, request_started: Completion,
+fn serve_streams(server: HttpServer, request_started: Completion,
     response_started: Completion, first_event: Completion) -> Result[void, HttpErr] {
     let conn = try server.accept_conn()
     defer conn.close()
     conn.set_timeouts(test_timeouts())
+    let block = try binary_block(32768)
     let Some(mut request) = try conn.next_request_stream() else { return Err(HttpErr.Incomplete) }
-    let response = HttpResponse.binary(200, "application/octet-stream", try binary_block(0))
-    defer response.body.destroy()
-    let mut writer = try conn.begin_chunked(response, true)
-    let part = Bytes.with_capacity(block.len()) catch { return Err(HttpErr.OutOfMemory) }
-    defer part.destroy()
+    let mut response = HttpResponse.binary(HttpStatus.ok(), "application/octet-stream", try binary_block(0))
+    let mut writer = try conn.begin_chunked(mut response, true)
+    let mut part = Bytes.try_with_capacity(block.len()) catch { return Err(HttpErr.OutOfMemory) }
+    defer part.drop()
     let mut offset = 0
     while true {
         part.clear()
-        let count = try request.body.read_block(part, block.len())
+        let count = try request.body.read_block(mut part, ByteSize.b(builtin.bitcast[u64](block.len())))
         if count == 0 { break }
         let mut i = 0
         while i < count {
@@ -326,19 +333,18 @@ fn serve_streams(server: HttpServer, block: Bytes, request_started: Completion,
     assert_eq(offset, block.len() * 40)
     let mut i = 0
     while i < 40 {
-        try writer.write_chunk(block)
-        if i == 0 { assert(response_started.wait_until(monotonic_now_ns() + TEST_TIMEOUT).is_ok()) }
+        try writer.write_chunk(block.as_slice())
+        if i == 0 { assert(response_started.wait_until(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)).is_ok()) }
         i += 1
     }
     try writer.finish()
 
-    let Some(sse_request) = try conn.next_request() else { return Err(HttpErr.Incomplete) }
-    defer sse_request.body.destroy()
+    let Some(move sse_request) = try conn.next_request() else { return Err(HttpErr.Incomplete) }
     assert_eq(sse_request.path, "/events")
     let mut events = try SseStream.open(conn, false)
     try events.push_comment("ready")
     try events.push(SseEvent.named("progress", "first").with_id("a"))
-    assert(first_event.wait_until(monotonic_now_ns() + TEST_TIMEOUT).is_ok())
+    assert(first_event.wait_until(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)).is_ok())
     try events.push_data("second")
     return events.finish()
 }
@@ -356,29 +362,29 @@ fn streaming_exchange() -> Result[void, HttpErr] {
     let event_seen = Completion.create()
     defer event_seen.destroy()
     let block = try binary_block(32768)
-    defer block.destroy()
+    defer block.drop()
     assert(manager.spawn(move || {
-        assert_msg(serve_streams(server, block, request_started, response_started, event_seen).is_ok(), "streaming server")
+        assert_msg(serve_streams(server, request_started, response_started, event_seen).is_ok(), "streaming server")
     }).is_ok())
     let client = (try HttpClientConn.connect_loopback(server.port())).with_limits(limits)
     defer client.close()
     client.set_timeouts(test_timeouts())
-    let mut writer = try client.begin_chunked_request("POST", "/stream", "application/octet-stream")
+    let mut writer = try client.begin_chunked_request(.Post, "/stream", "application/octet-stream")
     let mut i = 0
     while i < 40 {
-        try writer.write_chunk(block)
-        if i == 0 { assert(request_started.wait_until(monotonic_now_ns() + TEST_TIMEOUT).is_ok()) }
+        try writer.write_chunk(block.as_slice())
+        if i == 0 { assert(request_started.wait_until(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)).is_ok()) }
         i += 1
     }
     try writer.finish()
-    let mut response = try client.receive_stream("POST")
+    let mut response = try client.receive_stream(.Post)
     assert_eq(response.status, 200)
-    let part = Bytes.with_capacity(block.len()) catch { return Err(HttpErr.OutOfMemory) }
-    defer part.destroy()
+    let mut part = Bytes.try_with_capacity(block.len()) catch { return Err(HttpErr.OutOfMemory) }
+    defer part.drop()
     let mut offset = 0
     while true {
         part.clear()
-        let count = try response.body.read_block(part, block.len())
+        let count = try response.body.read_block(mut part, ByteSize.b(builtin.bitcast[u64](block.len())))
         if count == 0 { break }
         let mut position = 0
         while position < count {
@@ -390,10 +396,9 @@ fn streaming_exchange() -> Result[void, HttpErr] {
     }
     assert_eq(offset, block.len() * 40)
     let empty = try binary_block(0)
-    defer empty.destroy()
-    let stream = try client.request_stream("GET", "/events", "", "", empty)
-    let mut events = try SseReader.create(stream.body, 1024)
-    defer events.destroy()
+    let stream = try client.request_stream(.Get, "/events", "", "", move empty)
+    let mut events = try SseReader.create(stream.body, ByteSize.b(1024))
+    defer events.drop()
     let Some(first) = try events.next_event() else { return Err(HttpErr.Incomplete) }
     assert_eq(first.event, "progress")
     assert_eq(first.data, "first")
@@ -402,7 +407,7 @@ fn streaming_exchange() -> Result[void, HttpErr] {
     let Some(second) = try events.next_event() else { return Err(HttpErr.Incomplete) }
     assert_eq(second.data, "second")
     assert((try events.next_event()) == None)
-    assert(manager.join(monotonic_now_ns() + TEST_TIMEOUT))
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
     return Ok(void)
 }
 
@@ -414,7 +419,7 @@ fn test_streaming() {
 struct HandlerContext {
     started: Channel,
     release: Channel,
-    upstream_port: i64,
+    upstream_port: u16,
 }
 
 fn serve_request(request: HttpRequest, ctx: HandlerContext, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
@@ -438,8 +443,7 @@ fn serve_upstream(mut server: HttpServer) -> Result[void, HttpErr] {
     let conn = try server.accept_conn()
     defer conn.close()
     conn.set_timeouts(test_timeouts())
-    let Some(request) = (try conn.next_request()) else { return Err(HttpErr.Incomplete) }
-    defer request.body.destroy()
+    let Some(move request) = (try conn.next_request()) else { return Err(HttpErr.Incomplete) }
     assert_eq(request.path, "/forwarded")
     let Some(wire) = header_value(request.headers, "traceparent") else { return Err(HttpErr.Malformed) }
     let parent = parse_traceparent(wire) catch { return Err(HttpErr.Malformed) }
@@ -447,9 +451,8 @@ fn serve_upstream(mut server: HttpServer) -> Result[void, HttpErr] {
     assert_eq(parent.flags, 1)
     assert(wire != TRACE)
     assert(header_value(request.headers, "tracestate") == Some("vendor=ready"))
-    let response = HttpResponse.ok("healthy")
-    defer response.body.destroy()
-    return conn.respond(response, false)
+    let mut response = HttpResponse.ok("healthy")
+    return conn.respond(mut response, false)
 }
 
 fn count_open_fds() -> i64 {
@@ -487,13 +490,12 @@ fn overload_exchange() -> Result[void, HttpErr] {
     assert(runner.spawn(move || {
         assert_msg(server.serve_with_shutdown(shutdown, workers, test_timeouts(), serve_request, ctx).is_ok(), "drain listener")
     }).is_ok())
-    defer shutdown.signal(monotonic_now_ns())
+    defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
     assert(runner.spawn(move || {
         let client = HttpClientConn.connect_loopback(port) catch { assert(false); return }
         defer client.close()
         client.set_timeouts(test_timeouts())
         let response = client.get("/hold") catch { assert(false); return }
-        defer response.body.destroy()
         assert_eq(response.status, 200)
     }).is_ok())
     assert(started.recv().is_ok())
@@ -514,9 +516,8 @@ fn overload_exchange() -> Result[void, HttpErr] {
     while workers.active() != 0 { assert(monotonic_now_ns() < deadline) }
     let healthy = try HttpClientConn.connect_loopback(port)
     healthy.set_timeouts(test_timeouts())
-    let response = try healthy.request_with_headers("GET", "/healthy",
+    let response = try healthy.request_with_headers(.Get, "/healthy",
         "traceparent: " + TRACE + "\r\ntracestate: vendor=ready", "", "")
-    defer response.body.destroy()
     healthy.close()
     assert_eq(response.status, 200)
     assert_eq(try response.body_text(), "healthy")
@@ -525,9 +526,9 @@ fn overload_exchange() -> Result[void, HttpErr] {
     assert_eq(parent.trace_id_hi, 0x0123456789abcdef)
     assert_eq(parent.flags, 1)
     assert(header_value(response.headers, "tracestate") == Some("vendor=ready"))
-    shutdown.signal(deadline)
-    assert(runner.join(deadline))
-    assert(workers.join(deadline))
+    shutdown.signal(Deadline.at_ns(deadline))
+    assert(runner.join(Deadline.at_ns(deadline)))
+    assert(workers.join(Deadline.at_ns(deadline)))
     assert_eq(shutdown.active(), 0)
     assert_eq(workers.active(), 0)
     assert_eq(runner.active(), 0)

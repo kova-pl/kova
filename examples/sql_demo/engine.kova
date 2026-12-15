@@ -6,8 +6,7 @@ import parser
 import storage
 import file
 import wal
-import std.mem.{ArenaMgr, ArenaRef}
-import std.sys.allocation.{allocate_state, free_state}
+import std.mem.{ByteSize, ArenaMgr, ArenaRef}
 // Use the runtime's portable OS mutex and condition variable. Waiting must
 // stay on the native thread so a transaction cannot migrate between calls.
 extern "C" fn keel_os_mutex_init(mutex: i64) -> bool
@@ -30,16 +29,16 @@ struct SqlLock {
 
 impl SqlLock {
     fn create() -> Result[SqlLock, SqlErr] {
-        let mutex = allocate_state(2 * SQL_SYNC_SLOT)
+        let mutex = sql_allocate_state(2 * SQL_SYNC_SLOT)
         if mutex == 0 { return Err(sql_oom()) }
         if !unsafe { keel_os_mutex_init(mutex) } {
-            free_state(mutex)
+            sql_free_state(mutex)
             return Err(sql_error("cannot initialize database lock"))
         }
         let changed = mutex + SQL_SYNC_SLOT
         if !unsafe { keel_os_cond_init(changed) } {
             unsafe { keel_os_mutex_destroy(mutex) }
-            free_state(mutex)
+            sql_free_state(mutex)
             return Err(sql_error("cannot initialize database lock"))
         }
         return Ok(SqlLock { mutex: mutex, changed: changed })
@@ -58,7 +57,7 @@ impl SqlLock {
             keel_os_cond_destroy(self.changed)
             keel_os_mutex_destroy(self.mutex)
         }
-        free_state(self.mutex)
+        sql_free_state(self.mutex)
     }
 }
 
@@ -80,17 +79,17 @@ struct SqlConnection {
 impl SqlConnection {
     fn open(path: String) -> Result[SqlConnection, SqlErr] {
         if path == "" || sql_byte(path, 0) == 0 { return Err(sql_error("database path is empty")) }
-        let address = allocate_state(sizeof[SqlState]())
+        let address = sql_allocate_state(sizeof[SqlState]())
         if address == 0 { return Err(sql_oom()) }
         let lock = SqlLock.create() catch error {
-            free_state(address)
+            sql_free_state(address)
             return Err(error)
         }
         let mut keep = false
         defer {
             if !keep {
                 lock.destroy()
-                free_state(address)
+                sql_free_state(address)
             }
         }
         let mut state = SqlState {
@@ -129,7 +128,7 @@ impl SqlConnection {
         lock.unlock()
         if state.refs == 0 {
             lock.destroy()
-            free_state(address)
+            sql_free_state(address)
         }
     }
 
@@ -211,7 +210,7 @@ impl SqlConnection {
         return Ok(void)
     }
 
-    fn mutate(self, state: SqlState, plan: SqlPlan, bindings: Vec[Option[SqlValue]]) -> Result[i64, SqlErr] {
+    fn mutate(self, state: SqlState, plan: SqlPlan, bindings: SqlVec[Option[SqlValue]]) -> Result[i64, SqlErr] {
         if let Some(pending) = state.pending { return sql_mutate(pending, plan, bindings) }
         let Some(committed) = state.committed else { return Err(sql_error("database is closed")) }
         if let None = state.journal {
@@ -285,7 +284,7 @@ struct SqlPrepared {
     db: SqlConnection,
     plan: SqlPlan,
     arena: ArenaMgr,
-    bindings: Vec[Option[SqlValue]],
+    bindings: SqlVec[Option[SqlValue]],
     address: i64,
 }
 
@@ -294,21 +293,22 @@ impl SqlPrepared {
         db.lock.lock()
         defer db.lock.unlock()
         if db.state().closed { return Err(sql_error("database is closed")) }
-        let Some(arena) = ArenaMgr.try_create(9223372036854775807) else { return Err(sql_oom()) }
+        let Some(arena) = ArenaMgr.try_create(ByteSize.b(9223372036854775807)) else { return Err(sql_oom()) }
         let mut keep_arena = false
         defer { if !keep_arena { arena.destroy() } }
         // The statement owns the parse arena through finalize. Publish its
         // plan through a state slot so no lexical arena borrow escapes.
-        let parsed = allocate_state(sizeof[SqlPlan]())
+        let parsed = sql_allocate_state(sizeof[SqlPlan]())
         if parsed == 0 { return Err(sql_oom()) }
-        defer free_state(parsed)
+        defer sql_free_state(parsed)
         let status = with (mem: arena) { sql_parse_into(sql, parsed) }
         try status
         let plan = unsafe { ptr_load[SqlPlan](parsed, 0) }
+        defer { if !keep_arena { plan.destroy() } }
         let bindings = try sql_vector[Option[SqlValue]](plan.parameters.len())
-        let address = allocate_state(sizeof[SqlPreparedState]())
+        let address = sql_allocate_state(sizeof[SqlPreparedState]())
         if address == 0 {
-            bindings.destroy()
+            bindings.drop()
             return Err(sql_oom())
         }
         let mut i = 0
@@ -368,7 +368,7 @@ impl SqlPrepared {
             i += 1
         }
         if self.plan.command == SqlCommand.Select {
-            let visible = if db.pending == None { db.committed } else { db.pending }
+            let visible = if db.pending.is_none() { db.committed } else { db.pending }
             let Some(snapshot) = visible else { return Err(sql_error("database is closed")) }
             let epoch: u64 = if db.owner == 0 { 0 } else { db.epoch }
             stmt.rows = Some(try sql_select(snapshot, self.plan, self.bindings, epoch))
@@ -400,7 +400,7 @@ impl SqlPrepared {
         if self.plan.command != SqlCommand.Select { return Err(sql_error("step requires a SELECT statement")) }
         let db = try self.db.wait_for_lease(sql_thread_id())
         let mut stmt = self.state()
-        if stmt.rows == None {
+        if stmt.rows.is_none() {
             try self.run(db, stmt)
             stmt = self.state()
         }
@@ -435,9 +435,10 @@ impl SqlPrepared {
             if let Some(value) = bindings[i] { value.release() }
             i += 1
         }
-        bindings.destroy()
+        bindings.drop()
+        self.plan.destroy()
         arena.destroy()
-        free_state(address)
+        sql_free_state(address)
         db.lock.unlock()
         db.release()
     }

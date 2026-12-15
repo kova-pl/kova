@@ -36,6 +36,67 @@ class ProgressiveLintTests(CliTest):
     def git(self, *args):
         return self.run_command(["git", *args], cwd=self.work)
 
+    def test_unbounded_arena_budget(self):
+        for constructor, annotation, expected in (
+            ("default()", "", ["W0117"]),
+            ("new(ByteSize.b(4096))", "", []),
+            ("default()", '@allow(W0117, reason: "short-lived scratch process")', []),
+        ):
+            with self.subTest(constructor=constructor, annotation=annotation):
+                imports = "ArenaMgr, ByteSize" if "ByteSize" in constructor else "ArenaMgr"
+                path = self.source("arena.kova", f"""
+                    import std.mem.{{{imports}}}
+                    {annotation}
+                    fn main() {{
+                        let arena = ArenaMgr.{constructor}
+                        defer arena.destroy()
+                    }}
+                """)
+                report = self.lint(path, "--no-baseline")
+                self.assertEqual(report["errors"], [])
+                self.assertEqual([w["code"] for w in report["warnings"]], expected, report)
+                if expected:
+                    self.assertIn("ArenaMgr.new(ByteSize.b(", report["warnings"][0]["message"])
+
+    def test_agent_unbounded_bytesize_literals(self):
+        for unit, literal, unbounded in (
+            ("b", "18446744073709551615", True),
+            ("b", "0x7fff_ffff_ffff_ffff", True),
+            ("b", "9_223_372_036_854_775_807", True),
+            ("b", "9223372036854775806", False),
+            ("kib", "9007199254740992", True),
+            ("mib", "8796093022208", True),
+            ("gib", "8589934592", True),
+            ("tib", "8388608", True),
+            ("kb", "9223372036854776", True),
+            ("mb", "9223372036855", True),
+            ("gb", "9223372037", True),
+            ("tb", "9223373", True),
+            ("gb", "18446744073709551615", False),
+            ("gib", "18446744073709551615", False),
+            ("tib", "16777215", True),
+            ("tib", "16777216", False),
+            ("tb", "18446744", True),
+            ("tb", "18446745", False),
+            ("gib", "8589934591", False),
+        ):
+            with self.subTest(unit=unit, literal=literal):
+                size = f"ByteSize.{unit}({literal})"
+                if unit != "b":
+                    size += " ?? ByteSize.b(1)"
+                path = self.source("budget.kova", f"""
+                    import std.mem.{{ArenaMgr, ByteSize}}
+                    fn main() {{
+                        let arena = ArenaMgr.new({size})
+                        defer arena.destroy()
+                    }}
+                """)
+                report = self.lint(path, "--preset=agent", "--no-baseline",
+                                   status=1 if unbounded else 0)
+                self.assertEqual(report["errors"], [])
+                items = [item for item in report["warnings"] if item["code"] == "W1210"]
+                self.assertEqual(len(items), int(unbounded), items)
+
     def test_formatter_sorts_imports_and_diff_is_read_only(self):
         path = self.source("fmt.kova", """
             import zoo
@@ -179,6 +240,26 @@ fn main() -> i64 {{
         report = self.lint(path, "--no-baseline", "--perf-hints", status=1)
         self.assertIn("E0809", {item["code"] for item in report["errors"]})
 
+    def test_agent_strict_perf_hint_has_error_severity(self):
+        path = self.source("perf.kova", """
+            struct Huge { words: [20]i64 }
+            @hot
+            pub fn consume(value: Huge) -> i64 { return value.words[0] }
+        """)
+        args = ("lint", path, "--no-baseline", "--format=agent", "--perf-hints")
+        for flags, status in [((), 0), (("--preset=strict",), 1)]:
+            with self.subTest(flags=flags):
+                report = json.loads(self.invoke(*args, *flags, status=status))
+                self.assertEqual(report["errors"], [])
+                findings = [item for item in report["warnings"] if item["code"] == "KOV-PERF-001"]
+                self.assertTrue(findings)
+                for item in findings:
+                    self.assertTrue(item["ai_hint"])
+                    if status == 1:
+                        self.assertEqual(item["severity"], "error")
+                    else:
+                        self.assertNotIn("severity", item)
+
     def test_must_use_struct_and_named_underscore_result(self):
         path = self.source("must_use.kova", """
             @must_use("keep the ticket")
@@ -315,7 +396,7 @@ fn main() -> i64 {{
 
     def test_agent_rules_and_safe_widening_fix(self):
         path = self.source("agent.kova", """
-            import std.mem.{ArenaMgr}
+            import std.mem.{ByteSize, ArenaMgr}
 
             fn fallible() -> Result[void, i64] { return Err(1) }
             fn close() -> Result[void, i64] { return Err(1) }
@@ -325,7 +406,7 @@ fn main() -> i64 {{
                 close() catch {}
                 defer { fallible() catch {} }
                 fallible() catch {}
-                let arena = ArenaMgr.create(9223372036854775807)
+                let arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
                 defer arena.destroy()
                 let mut text = ""
                 with (mem: arena) {
@@ -373,6 +454,18 @@ fn main() -> i64 {{
         self.assertTrue(any(item["symbol"] == "independent_reads" for item in items))
         self.assertTrue(all(not item["denied"] for item in items))
 
+    def test_agent_separates_compile_errors_and_lint_warnings(self):
+        broken = self.source("broken.kova", "fn broken() -> i64 { return missing }\n")
+        valid = self.source("valid.kova", "fn main() -> i64 { let unused = 1; return 0 }\n")
+        output = self.invoke("lint", "--format=agent", "--no-baseline", broken, valid, status=1)
+        report = json.loads(output)
+        self.assertLessEqual(len(output.encode()), 1024)
+        self.assertFalse(report["more"])
+        self.assertEqual([item["code"] for item in report["errors"]], ["E0201"])
+        self.assertEqual(report["errors"][0]["severity"], "error")
+        self.assertIn("W0102", [item["code"] for item in report["warnings"]])
+        self.assertTrue(all("id" in item for item in report["warnings"]))
+
     def test_agent_output_is_paged_by_bytes(self):
         path = self.source("many.kova", "fn main() -> i64 {\n" + "".join(
             f"    let unused_{i:02} = {i}\n" for i in range(32)) + "    return 0\n}\n")
@@ -383,6 +476,7 @@ fn main() -> i64 {{
             self.assertLessEqual(len(output.encode()), 1024)
             result = json.loads(output)
             self.assertEqual(result["page"], page)
+            self.assertEqual(result["errors"], [])
             findings.extend(result["warnings"])
             if not result["more"]:
                 break
@@ -395,11 +489,17 @@ fn main() -> i64 {{
     def test_tar_reader_does_not_swallow_path_build_errors(self):
         path = ROOT / "std/compress/tar.kova"
         source = path.read_text()
-        start = source.index("let name_b = try tar_extract_header_bytes")
-        end = source.index("safe_path = try validate_safe_archive_path_range(full_b", start)
+        start = source.index("let name_b = tar_extract_header_bytes")
+        end = source.index("safe_path = validate_path_buffer(mut full_b, is_dir)?", start)
         path_construction = source[start:end]
-        self.assertEqual(path_construction.count("try buf_append_range"), 2)
-        self.assertIn("try buf_push_i64", path_construction)
+        writes = [
+            line.strip() for line in path_construction.splitlines()
+            if "buf_append_range(" in line or "buf_push_i64(" in line
+        ]
+        self.assertEqual(len(writes), 3)
+        self.assertEqual(sum(line.startswith("buf_append_range(") for line in writes), 2)
+        for line in writes:
+            self.assertTrue(line.endswith(")?"), line)
         self.assertEqual(path_construction.count("defer "), 3)
 
 

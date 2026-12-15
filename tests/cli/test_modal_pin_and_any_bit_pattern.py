@@ -53,9 +53,9 @@ import std.mem.{FrozenIsland}
 fn consume(frozen: FrozenIsland[i64]) {
     frozen.with_ref(|root: ref frozen i64| -> void {
         let taken = move frozen
-        taken.destroy()
+        taken.drop()
     })
-    frozen.destroy()
+    frozen.drop()
 }
 
 fn main() {}
@@ -64,14 +64,14 @@ fn main() {}
 
     def test_with_ref_rejects_nested_activation_of_pinned_island(self):
         diagnostic = self.check_source("""\
-import std.mem.{MutIsland}
+import std.mem.{ByteSize, MutIsland}
 
 fn main() {
-    let island = MutIsland[i64].create_with_budget(65536, 0)
+    let island = MutIsland[i64].create_with_budget(ByteSize.b(65536), 0)
     island.with_mut(|root: ref mut i64| -> void {
         island.with_ref(|inner: ref i64| -> void {})
     })
-    island.destroy()
+    island.drop()
 }
 """, 1)
         self.assertIn("error[E0904]", diagnostic)
@@ -80,11 +80,11 @@ fn main() {
     def test_activation_returns_outer_heap_buffers(self):
         self.check_source("""\
 import std.collections.{Vec}
-import std.mem.{MutIsland}
+import std.mem.{ByteSize, MutIsland}
 
 fn return_text(move island: MutIsland[i64], text: String) -> String {
     let result = island.with_mut(|root: ref mut i64| -> String { return text })
-    island.destroy()
+    island.drop()
     return result
 }
 
@@ -93,7 +93,7 @@ fn return_values(move island: MutIsland[i64], values: Vec[i64]) -> Vec[i64] {
         let alias = values
         alias
     })
-    island.destroy()
+    island.drop()
     return result
 }
 
@@ -102,18 +102,18 @@ fn main() {}
 
     def test_activation_returns_buffer_owned_by_parent_island(self):
         self.check_source("""\
-import std.mem.{MutIsland}
+import std.mem.{ByteSize, MutIsland}
 
 fn main() {
-    let outer = MutIsland[i64].create_with_budget(65536, 0)
-    let inner = MutIsland[i64].create_with_budget(65536, 0)
+    let outer = MutIsland[i64].create_with_budget(ByteSize.b(65536), 0)
+    let inner = MutIsland[i64].create_with_budget(ByteSize.b(65536), 0)
     outer.with_mut(|root: ref mut i64| -> void {
         let text = "allocated in the outer island " + "with another fragment"
         let result = inner.with_mut(|nested: ref mut i64| -> String { return text })
         println(result)
     })
-    inner.destroy()
-    outer.destroy()
+    inner.drop()
+    outer.drop()
 }
 """, 0)
 
@@ -121,15 +121,15 @@ fn main() {
         for result in ("return text", "text", "let (alias, _) = (text, 0)\n        return alias"):
             with self.subTest(result=result):
                 diagnostic = self.check_source(f"""\
-import std.mem.{{ArenaMgr, MutIsland}}
+import std.mem.{{ByteSize, ArenaMgr, MutIsland}}
 
 fn main() {{
-    let island = MutIsland[i64].create_with_budget(65536, 0)
+    let island = MutIsland[i64].create_with_budget(ByteSize.b(65536), 0)
     let result = island.with_mut(|root: ref mut i64| -> String {{
         let text = "allocated inside the island " + "with another fragment"
         {result}
     }})
-    island.destroy()
+    island.drop()
     println(result)
 }}
 """, 1)

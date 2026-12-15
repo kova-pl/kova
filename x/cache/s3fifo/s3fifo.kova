@@ -1,0 +1,747 @@
+//! Byte-weighted S3-FIFO with sharded lookups and global eviction budgets.
+
+package x.cache.s3fifo
+
+import std.mem.{ByteSize, ArenaMgr, __alloc_state, __free_state}
+import std.collections.{Deque, HashKey, HashMap, HashSeed, CollectionErrorKind}
+import std.sync.{LockSlot, SyncErr}
+import std.task.{__cache_callback_owner, is_canceled}
+import gate
+import flight
+
+// The shared cache handle never copies a container. GateOwner owns each
+// container once. The existing shard or policy gate serializes access,
+// except during initialization and final destruction.
+struct GateOwner[T] {
+    base: i64,
+    data: *mut T,
+}
+
+impl[T] GateOwner[T] {
+    fn new(move value: T) -> GateOwner[T] {
+        let align = alignof[T]()
+        let base = __alloc_state(sizeof[T]() + align)
+        assert_msg(base != 0, "cannot allocate cache owner")
+        let address = (base + align - 1) & -align
+        let data = unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](address)) }
+        unsafe { *data = move value }
+        return GateOwner[T] { base: base, data: data }
+    }
+
+    fn destroy(self) {
+        unsafe { builtin.drop_in_place[T](*self.data) }
+        __free_state(self.base)
+    }
+}
+
+struct ShardMap[K, V] {
+    owner: GateOwner[HashMap[K, V]],
+}
+
+impl[K: HashKey, V] ShardMap[K, V] {
+    fn new() -> ShardMap[K, V] {
+        return ShardMap[K, V] { owner: GateOwner[HashMap[K, V]].new(HashMap[K, V].new()) }
+    }
+
+    fn destroy(self) { self.owner.destroy() }
+    fn is_empty(self) -> bool { return self.len() == 0 }
+    fn len(self) -> i64 {
+        return unsafe { (*self.owner.data).len() }
+    }
+
+    fn get(self, key: K) -> Option[V] {
+        if !unsafe { (*self.owner.data).contains(key) } { return None }
+        return Some(unsafe { (*self.owner.data).index_get(key) })
+    }
+
+    fn contains(self, key: K) -> bool { return self.get(key).is_some() }
+    fn index_get(self, key: K) -> V {
+        return unsafe { (*self.owner.data).index_get(key) }
+    }
+
+    fn reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        return unsafe { (*self.owner.data).try_reserve(builtin.lossy_to[usize](additional)) }
+    }
+
+    fn insert(mut self, key: K, value: V) -> Option[V] {
+        return unsafe { (*self.owner.data).insert(key, value) }
+    }
+
+    fn insert_reserved(mut self, key: K, value: V) -> Result[Option[V], CollectionErrorKind] {
+        let old = unsafe { (*self.owner.data).insert_reserved(key, value) } catch rejected { return Err(rejected.kind) }
+        let Some(pair) = old else { return Ok(None) }
+        return Ok(Some(pair.old_value))
+    }
+
+    fn swap_remove(mut self, key: K) -> Option[V] {
+        return unsafe { (*self.owner.data).swap_remove(key) }
+    }
+}
+
+struct PolicyQueue[T] {
+    owner: GateOwner[Deque[T]],
+}
+
+impl[T] PolicyQueue[T] {
+    fn new() -> PolicyQueue[T] { return PolicyQueue[T].with_capacity(0) }
+    fn with_capacity(capacity: i64) -> PolicyQueue[T] {
+        return PolicyQueue[T] { owner: GateOwner[Deque[T]].new(Deque[T].with_capacity(capacity)) }
+    }
+
+    fn destroy(self) { self.owner.destroy() }
+    fn is_empty(self) -> bool { return self.len() == 0 }
+    fn len(self) -> i64 {
+        return unsafe { (*self.owner.data).len() }
+    }
+
+    fn reserve(mut self, additional: i64) -> Result[void, CollectionErrorKind] {
+        return unsafe { (*self.owner.data).try_reserve(builtin.lossy_to[usize](additional)) }
+    }
+
+    fn iter_get(self, index: i64) -> T {
+        return unsafe { (*self.owner.data).iter_get(index) }
+    }
+
+    fn front(self) -> Option[T] {
+        if self.is_empty() { return None }
+        return Some(self.iter_get(0))
+    }
+
+    fn set(mut self, index: i64, value: T) -> bool {
+        return unsafe { (*self.owner.data).replace(index, value).is_ok() }
+    }
+
+    fn push_back(mut self, value: T) {
+        unsafe { (*self.owner.data).push_back(value) }
+    }
+
+    fn pop_front(mut self) -> Option[T] {
+        return unsafe { (*self.owner.data).pop_front() }
+    }
+}
+
+const SHARD_COUNT: i64 = 16
+
+struct Resident[V] {
+    value: V,
+    weight: i64,
+    hits: i64,
+    slot: i64,
+}
+
+struct ResidentKey[K] {
+    key: K,
+    hash: i64,
+}
+
+struct ActiveFlight[V] {
+    flight: CacheFlight[V],
+    superseded: bool,
+}
+
+struct CacheShard[K, V] {
+    gate: CacheGate,
+    entries: ShardMap[K, Resident[V]],
+    flights: ShardMap[K, ActiveFlight[V]],
+}
+
+impl[K: HashKey, V] CacheShard[K, V] {
+    fn new() -> CacheShard[K, V] {
+        let gate = CacheGate.new()
+        errdefer gate.destroy()
+        let entries = ShardMap[K, Resident[V]].new()
+        errdefer entries.destroy()
+        let flights = ShardMap[K, ActiveFlight[V]].new()
+        return CacheShard[K, V] { gate: gate, entries: entries, flights: flights }
+    }
+
+    fn destroy(self) {
+        let flights = self.flights
+        let entries = self.entries
+        let gate = self.gate
+        assert_msg(flights.is_empty(), "destroy cache after all loaders have finished")
+        flights.destroy()
+        entries.destroy()
+        gate.destroy()
+    }
+
+    fn get(mut self, key: K) -> Option[V] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        return self.hit(key)
+    }
+
+    // The policy gate prevents other admissions from consuming this space.
+    fn reserve_resident(mut self) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        self.entries.reserve(1) catch { assert_msg(false, "cannot reserve S3-FIFO resident") }
+    }
+
+    // Both gates are held and the policy gate has excluded other admissions
+    // since reserve_resident. Reuse the reservation on cancellation rollback.
+    fn insert_absent_resident(mut self, key: K, resident: Resident[V]) -> void {
+        let replaced = self.entries.insert_reserved(key, resident) catch {
+            assert_msg(false, "missing S3-FIFO resident reservation")
+            return
+        }
+        assert(replaced.is_none())
+    }
+
+    // Caller holds the shard gate. Hits change only the capped frequency.
+    fn hit(mut self, key: K) -> Option[V] {
+        let Some(mut entry) = self.entries.get(key) else { return None }
+        if entry.hits < 3 {
+            entry.hits += 1
+            let _ = self.entries.insert(key, entry)
+        }
+        return Some(entry.value)
+    }
+
+    // The policy gate keeps residency stable after this check. A direct
+    // admission supersedes an older loader even if that resident is evicted
+    // again before the loader returns.
+    fn reuse_or_bypass(mut self, key: K, value: V, leader: Option[CacheFlight[V]]) -> Option[V] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if let Some(existing) = self.hit(key) { return Some(existing) }
+        if let Some(flight) = leader {
+            let Some(active) = self.current_flight(key, flight) else { return Some(value) }
+            if active.superseded { return Some(value) }
+        }
+        return None
+    }
+}
+
+// Resident entry count and sum of admission weights.
+pub struct CacheUsage {
+    pub entries: i64,
+    pub bytes: i64,
+}
+
+struct ByteCounts {
+    total: i64,
+    small: i64,
+}
+
+struct EvictionPolicy[K] {
+    gate: CacheGate,
+    small: PolicyQueue[i64],
+    main: PolicyQueue[i64],
+    keys: PolicyQueue[Option[ResidentKey[K]]],
+    free: PolicyQueue[i64],
+    ghost: PolicyQueue[i64],
+    history: ShardMap[i64, bool],
+    counts: LockSlot[ByteCounts],
+}
+
+impl[K] EvictionPolicy[K] {
+    fn reserve_admission(mut self, to_main: bool, evicting: bool, capacity: i64) -> void {
+        let small = self.small.len()
+        if !to_main {
+            self.small.reserve(1) catch { assert_msg(false, "cannot reserve Small") }
+        }
+        let promotions = if evicting { small } else { 0 }
+        self.main.reserve(promotions + (if to_main { 1 } else { 0 })) catch {
+            assert_msg(false, "cannot reserve Main")
+        }
+        if evicting {
+            // Every resident slot may be freed, and every Small resident may
+            // add a ghost record before the incoming resident is enqueued.
+            self.free.reserve(self.keys.len() - self.free.len()) catch { assert_msg(false, "cannot reserve free slots") }
+            let possible = self.ghost.len() + small
+            let peak = if possible < capacity { possible } else { capacity }
+            self.ghost.reserve(peak - self.ghost.len()) catch { assert_msg(false, "cannot reserve Ghost") }
+            self.history.reserve(small) catch { assert_msg(false, "cannot reserve ghost history") }
+        } else if self.free.is_empty() {
+            self.keys.reserve(1) catch { assert_msg(false, "cannot reserve S3-FIFO key") }
+        }
+    }
+
+    fn remember(mut self, hash: i64, capacity: i64) -> void {
+        if self.history.contains(hash) { return }
+        let mut ghost = self.ghost
+        if ghost.len() == capacity {
+            let Some(oldest) = ghost.pop_front() else { return }
+            let _ = self.history.swap_remove(oldest)
+        }
+        let _ = self.history.insert_reserved(hash, true) catch {
+            assert_msg(false, "missing ghost history reservation")
+            return
+        }
+        ghost.push_back(hash)
+    }
+
+    fn enqueue(mut self, slot: i64, key: ResidentKey[K], to_main: bool) -> void {
+        let mut free = self.free
+        if free.pop_front().is_none() {
+            self.keys.push_back(Some(key))
+        } else {
+            let _ = self.keys.set(slot, Some(key))
+        }
+        let mut queue = if to_main { self.main } else { self.small }
+        queue.push_back(slot)
+    }
+
+    fn clear_slot(mut self, slot: i64) -> void {
+        let _ = self.keys.set(slot, None)
+        let mut free = self.free
+        free.push_back(slot)
+    }
+
+    fn destroy(self) -> void {
+        let gate = self.gate
+        let small = self.small
+        let main = self.main
+        let keys = self.keys
+        let free = self.free
+        let ghost = self.ghost
+        let history = self.history
+        small.destroy()
+        main.destroy()
+        keys.destroy()
+        free.destroy()
+        ghost.destroy()
+        history.destroy()
+        self.counts.destroy()
+        gate.destroy()
+    }
+}
+
+fn destroy_shards[K: HashKey, V](shards: PolicyQueue[CacheShard[K, V]]) {
+    for index in 0..shards.len() { shards.iter_get(index).destroy() }
+    shards.destroy()
+}
+
+// The backing owns the containers. Handle copies only share its address.
+struct CacheBacking[K, V] {
+    shards: PolicyQueue[CacheShard[K, V]],
+    policy: EvictionPolicy[K],
+}
+
+// Construct outside an arena scope. Copies share storage. Destroy once, after
+// all users have joined. Keys and values are shallow copies and must be
+// shareable and live for as long as the cache and its callers use them.
+// Keep the weigher and its captures alive until destroy.
+// HashKey implementations must be stable and may run under either gate.
+// They must neither suspend, block nor re-enter the cache.
+//
+// Acquire the policy gate before a shard gate when both are needed. Hold
+// at most one shard gate at a time. Residency changes hold the policy gate,
+// and a queue slot is recycled only after its resident has been removed.
+// Loaders, weighers and flight waits run with both gates released.
+pub struct S3FifoCache[K, V] {
+    backing: *mut CacheBacking[K, V],
+    max_bytes: i64,
+    max_entries: i64,
+    weigher: fn(K, V) -> u32,
+}
+
+impl[K: HashKey, V] S3FifoCache[K, V] {
+    @io
+    pub fn new(max_bytes: i64, max_entries: i64, weigher: fn(K, V) -> u32) -> S3FifoCache[K, V] {
+        assert_msg(max_bytes >= 0 && max_entries >= 0, "cache limits must be nonnegative")
+        let address = __alloc_state(sizeof[CacheBacking[K, V]]())
+        assert_msg(address != 0, "cannot allocate S3-FIFO backing")
+        errdefer __free_state(address)
+        let backing = unsafe { ptr.from_addr[*mut CacheBacking[K, V]](builtin.lossy_to[usize](address)) }
+        let history = ShardMap[i64, bool].new()
+        errdefer history.destroy()
+        // The preallocated queue owns exactly the completed shard prefix.
+        let mut shards = PolicyQueue[CacheShard[K, V]].with_capacity(SHARD_COUNT)
+        errdefer destroy_shards[K, V](shards)
+        while shards.len() < SHARD_COUNT {
+            shards.push_back(CacheShard[K, V].new())
+        }
+        let gate = CacheGate.new()
+        errdefer gate.destroy()
+        let small = PolicyQueue[i64].new()
+        errdefer small.destroy()
+        let main = PolicyQueue[i64].new()
+        errdefer main.destroy()
+        let keys = PolicyQueue[Option[ResidentKey[K]]].new()
+        errdefer keys.destroy()
+        let free = PolicyQueue[i64].new()
+        errdefer free.destroy()
+        let ghost = PolicyQueue[i64].new()
+        errdefer ghost.destroy()
+        let counts = LockSlot[ByteCounts].new(ByteCounts { total: 0, small: 0 })
+        let policy = EvictionPolicy[K] {
+            gate: gate, small: small, main: main, keys: keys, free: free,
+            ghost: ghost, history: history, counts: counts,
+        }
+        unsafe {
+            *backing = CacheBacking[K, V] {
+                shards: shards, policy: policy,
+            }
+        }
+        return S3FifoCache[K, V] {
+            backing: backing, max_bytes: max_bytes, max_entries: max_entries,
+            weigher: weigher,
+        }
+    }
+
+    @io
+    pub fn create(max_bytes: i64, max_entries: i64, weigher: fn(K, V) -> u32) -> S3FifoCache[K, V] {
+        return S3FifoCache[K, V].new(max_bytes, max_entries, weigher)
+    }
+
+    fn hash(self, key: K) -> i64 {
+        return HashSeed.new(0).mix(key.hash())
+    }
+
+    fn shard(self, hash: i64) -> CacheShard[K, V] {
+        // Bucket probing uses low hash bits; route using independent high bits.
+        return unsafe { (*self.backing).shards.iter_get((hash >> 60) & (SHARD_COUNT - 1)) }
+    }
+
+    @io
+    pub fn get(self, key: K) -> Option[V] {
+        let mut shard = self.shard(self.hash(key))
+        return shard.get(key)
+    }
+
+    @io
+    pub fn usage(self) -> CacheUsage {
+        let policy = unsafe { (*self.backing).policy }
+        policy.gate.lock()
+        defer policy.gate.unlock()
+        return CacheUsage {
+            entries: policy.small.len() + policy.main.len(),
+            bytes: policy.counts.get().total,
+        }
+    }
+
+    // Return an existing value or admit the supplied one if it fits. The
+    // weigher runs outside both the eviction gate and the shard gates.
+    @io
+    pub fn get_or_insert(self, key: K, value: V) -> V {
+        let hash = self.hash(key)
+        let mut shard = self.shard(hash)
+        if let Some(existing) = shard.get(key) { return existing }
+        let task = unsafe { keel_task_current_exec() }
+        let weigher = self.weigher
+        let weight = __cache_callback_owner().with(task, || { weigher(key, value) })
+        return self.admit(key, hash, value, builtin.to[i64](weight), None) ?? value
+    }
+
+    fn admit(self, key: K, hash: i64, value: V, weight: i64, leader: Option[CacheFlight[V]]) -> Option[V] {
+        let mut policy = unsafe { (*self.backing).policy }
+        policy.gate.lock()
+        defer policy.gate.unlock()
+
+        let mut shard = self.shard(hash)
+        if leader.is_some() && is_canceled() { return None }
+        let reused = shard.reuse_or_bypass(key, value, leader)
+        if leader.is_some() && is_canceled() { return None }
+        if let Some(existing) = reused { return Some(existing) }
+        if self.max_entries == 0 || weight > self.max_bytes { return Some(value) }
+
+        let mut counts = policy.counts.get()
+        let to_main = policy.history.contains(hash)
+        let small_entries = if self.max_entries < 10 { 1 } else { self.max_entries / 10 }
+        let small_bytes = if self.max_bytes < 10 { 1 } else { self.max_bytes / 10 }
+        let evicting = policy.small.len() + policy.main.len() >= self.max_entries ||
+                       counts.total > self.max_bytes - weight
+        policy.reserve_admission(to_main, evicting, self.max_entries)
+        shard.reserve_resident()
+        let mut cancelable = leader.is_some()
+        while policy.small.len() + policy.main.len() >= self.max_entries ||
+              counts.total > self.max_bytes - weight {
+            if !policy.small.is_empty() &&
+               (policy.main.is_empty() || policy.small.len() >= small_entries || counts.small >= small_bytes) {
+                let Some(drained) = self.drain_small(cancelable) else { return None }
+                counts.small -= drained.weight
+                if drained.evicted { counts.total -= drained.weight }
+            } else {
+                let Some(weight) = self.evict_main(cancelable) else { return None }
+                counts.total -= weight
+            }
+            cancelable = false
+            policy.counts.set(ByteCounts { total: counts.total, small: counts.small })
+        }
+
+        shard.gate.lock()
+        defer shard.gate.unlock()
+        let slot = policy.free.front() ?? policy.keys.len()
+        if cancelable && is_canceled() { return None }
+        shard.insert_absent_resident(key, Resident[V] { value: value, weight: weight, hits: 0, slot: slot })
+        if cancelable && is_canceled() {
+            let _ = shard.entries.swap_remove(key)
+            return None
+        }
+        policy.enqueue(slot, ResidentKey[K] { key: key, hash: hash }, to_main)
+        if !to_main { counts.small += weight }
+        counts.total += weight
+        policy.counts.set(ByteCounts { total: counts.total, small: counts.small })
+        if leader.is_none() {
+            if let Some(active) = shard.flights.get(key) {
+                let _ = shard.flights.insert(key, ActiveFlight[V] { flight: active.flight, superseded: true })
+            }
+        }
+        return Some(value)
+    }
+
+    fn drain_small(self, cancelable: bool) -> Option[EvictionStep] {
+        let mut policy = unsafe { (*self.backing).policy }
+        let mut small = policy.small
+        let slot = small.front() ?? -1
+        let Some(key) = policy.keys.iter_get(slot) else {
+            assert_msg(false, "missing S3-FIFO Small entry")
+            return Some(EvictionStep { weight: 0, evicted: false })
+        }
+        let mut shard = self.shard(key.hash)
+        let Some(drained) = self.drain_resident(shard, key.key, slot, true, false, cancelable) else { return None }
+        let _ = small.pop_front()
+        if drained.evicted {
+            policy.clear_slot(slot)
+            policy.remember(key.hash, self.max_entries)
+        } else {
+            let mut main = policy.main
+            main.push_back(slot)
+        }
+        return Some(drained)
+    }
+
+    fn evict_main(self, mut cancelable: bool) -> Option[i64] {
+        let mut policy = unsafe { (*self.backing).policy }
+        let mut main = policy.main
+        let length = main.len()
+        let mut pass = 0
+        let mut visited = 0
+        while true {
+            let slot = main.front() ?? -1
+            let Some(key) = policy.keys.iter_get(slot) else {
+                assert_msg(false, "missing S3-FIFO Main entry")
+                return Some(0)
+            }
+            let mut shard = self.shard(key.hash)
+            let Some(drained) = self.drain_resident(shard, key.key, slot, false, pass >= 3, cancelable) else { return None }
+            cancelable = false
+            let _ = main.pop_front()
+            if drained.evicted {
+                policy.clear_slot(slot)
+                return Some(drained.weight)
+            }
+            main.push_back(slot)
+            visited += 1
+            if visited == length {
+                // Concurrent hits can replenish a counter between passes.
+                // Bound the scan so admission always makes progress.
+                visited = 0
+                pass += 1
+            }
+        }
+        return Some(0)
+    }
+
+    fn drain_resident(self, mut shard: CacheShard[K, V], key: K, slot: i64, small: bool, force: bool,
+                      cancelable: bool) -> Option[EvictionStep] {
+        shard.gate.lock()
+        defer shard.gate.unlock()
+        let mut entry = shard.entries.index_get(key)
+        assert_msg(entry.slot == slot, "S3-FIFO queue slot does not match its resident")
+        let keep = !force && (if small { entry.hits > 1 } else { entry.hits > 0 })
+        if cancelable && is_canceled() { return None }
+        // Public map operations can call user hash/equality again. Roll back
+        // a canceled first step under both gates before publishing queue changes.
+        if keep {
+            let previous = entry
+            entry.hits = if small { 0 } else { entry.hits - 1 }
+            let _ = shard.entries.insert(key, entry)
+            if cancelable && is_canceled() {
+                let _ = shard.entries.insert(key, previous)
+                return None
+            }
+        } else {
+            let removed = shard.entries.swap_remove(key)
+            assert(removed.is_some())
+            if cancelable && is_canceled() {
+                shard.insert_absent_resident(key, entry)
+                return None
+            }
+        }
+        return Some(EvictionStep { weight: entry.weight, evicted: !keep })
+    }
+
+    @io
+    pub fn destroy(self) -> void {
+        let shards = unsafe { (*self.backing).shards }
+        let policy = unsafe { (*self.backing).policy }
+        destroy_shards[K, V](shards)
+        policy.destroy()
+        __free_state(unsafe { builtin.lossy_to[i64](builtin.addr(self.backing)) })
+    }
+}
+
+struct EvictionStep {
+    weight: i64,
+    evicted: bool,
+}
+extern "C" fn keel_task_current_exec() -> i64
+
+enum CacheLookup[V] {
+    Hit(V),
+    ReentrantWait,
+    Leader(CacheFlight[V]),
+    Follower(CacheFlight[V]),
+}
+
+impl[K: HashKey, V] CacheShard[K, V] {
+    // The caller owns a reference, so its flight's handle cannot be reused.
+    // Caller holds the shard gate.
+    fn current_flight(self, key: K, flight: CacheFlight[V]) -> Option[ActiveFlight[V]] {
+        let Some(active) = self.flights.get(key) else { return None }
+        return if active.flight.address == flight.address { Some(active) } else { None }
+    }
+
+    fn begin_flight(mut self, key: K, inside_callback: bool) -> Option[CacheLookup[V]] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if let Some(value) = self.hit(key) { return Some(CacheLookup[V].Hit(value)) }
+        if let Some(active) = self.flights.get(key) {
+            if inside_callback { return Some(CacheLookup[V].ReentrantWait) }
+            let mut flight = active.flight
+            let mut state = flight.load()
+            state.users += 1
+            flight.store(state)
+            return Some(CacheLookup[V].Follower(flight))
+        }
+        let Some(mut flight) = CacheFlight[V].try_create() else { return None }
+        let mut registered = false
+        defer {
+            if !registered { flight.leave() }
+        }
+        self.flights.reserve(1) catch { return None }
+        let _ = self.flights.insert_reserved(key, ActiveFlight[V] { flight: flight, superseded: false }) catch { return None }
+        registered = true
+        return Some(CacheLookup[V].Leader(flight))
+    }
+
+    fn finish_flight(mut self, key: K, mut flight: CacheFlight[V], outcome: FlightOutcome[V]) -> void {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let mut state = flight.load()
+        state.outcome = outcome
+        flight.store(state)
+        if self.current_flight(key, flight).is_some() { let _ = self.flights.swap_remove(key) }
+        if state.users > 1 { flight.signal.complete() }
+        flight.leave()
+    }
+
+    fn wait_flight(mut self, mut flight: CacheFlight[V]) -> Result[V, CacheLoadErr] {
+        // Completion waits are cancelable. A canceled follower drops its own
+        // reference and the rest of the flight continues independently.
+        let status = flight.signal.wait()
+        self.gate.lock()
+        defer self.gate.unlock()
+        defer flight.leave()
+        return match status {
+            Ok(_) => flight.load().outcome.result(),
+            Err(error) => if error == SyncErr.Canceled { Err(CacheLoadErr.Canceled) } else { Err(CacheLoadErr.Aborted) },
+        }
+    }
+}
+
+impl[K: HashKey, V] S3FifoCache[K, V] {
+    // Loaders and weighers run outside the cache gates. A loader may access
+    // keys that are cached or can start a new load. Waiting on an active
+    // flight from a loader or weigher on the same task returns Aborted.
+    // Failure or cancellation before admission commits completes the flight
+    // without admitting a value. Once an eviction step changes a resident,
+    // admission finishes. Load errors follow the same copy rules as values.
+    // If a direct insert wins and is then evicted, callers already in the
+    // flight share its loaded value without admitting that older candidate.
+    @io
+    pub fn get_or_try_init(self, key: K, loader: fn() -> Result[V, CacheLoadErr]) -> Result[V, CacheLoadErr] {
+        if is_canceled() { return Err(CacheLoadErr.Canceled) }
+        let hash = self.hash(key)
+        let mut shard = self.shard(hash)
+        let task = unsafe { keel_task_current_exec() }
+        // Scoped values may be inherited by spawned tasks. Only reject
+        // nested waits on the task executing the callback.
+        let inside_callback = __cache_callback_owner().get_or(-1) == task
+        let Some(lookup) = shard.begin_flight(key, inside_callback) else { return Err(CacheLoadErr.Aborted) }
+        return match lookup {
+            CacheLookup.Hit(value) => Ok(value),
+            CacheLookup.ReentrantWait => Err(CacheLoadErr.Aborted),
+            CacheLookup.Follower(flight) => shard.wait_flight(flight),
+            CacheLookup.Leader(flight) => self.run_flight(shard, key, hash, flight, task, loader),
+        }
+    }
+
+    fn run_flight(self, mut shard: CacheShard[K, V], key: K, hash: i64, flight: CacheFlight[V], task: i64,
+                  loader: fn() -> Result[V, CacheLoadErr]) -> Result[V, CacheLoadErr] {
+        let mut finished = false
+        defer {
+            if !finished {
+                let error = if is_canceled() { CacheLoadErr.Canceled } else { CacheLoadErr.Aborted }
+                shard.finish_flight(key, flight, FlightOutcome[V].Error(error))
+            }
+        }
+        let outcome = __cache_callback_owner().with(task, || { self.load_value(key, hash, flight, loader) })
+        shard.finish_flight(key, flight, outcome)
+        finished = true
+        return outcome.result()
+    }
+
+    fn load_value(self, key: K, hash: i64, flight: CacheFlight[V],
+                  loader: fn() -> Result[V, CacheLoadErr]) -> FlightOutcome[V] {
+        if is_canceled() { return FlightOutcome[V].Error(CacheLoadErr.Canceled) }
+        let value = match loader() {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                if is_canceled() { return FlightOutcome[V].Error(CacheLoadErr.Canceled) }
+                return FlightOutcome[V].Error(error)
+            },
+        }
+        if is_canceled() { return FlightOutcome[V].Error(CacheLoadErr.Canceled) }
+        let weight = builtin.to[i64](self.weigher(key, value))
+        let Some(admitted) = self.admit(key, hash, value, weight, Some(flight)) else {
+            return FlightOutcome[V].Error(CacheLoadErr.Canceled)
+        }
+        return FlightOutcome[V].Value(admitted)
+    }
+
+    // Registered followers of the currently active flight for this key.
+    @io
+    pub fn waiter_count(self, key: K) -> i64 {
+        let shard = self.shard(self.hash(key))
+        shard.gate.lock()
+        defer shard.gate.unlock()
+        let Some(active) = shard.flights.get(key) else { return 0 }
+        return active.flight.load().users - 1
+    }
+}
+
+fn shard_test_weight(_key: i64, _value: i64) -> u32 { return 1 }
+
+@test("shards distribute sequential keys and retain all residents")
+fn shard_distribution_and_lookup() -> void {
+    // Each miss uses arena space for the weigher closure and task-local ID. Keep the
+    // cache heap-backed and budget the temporary captures separately.
+    let scratch = ArenaMgr.new(ByteSize.b(2048 * 512))
+    defer scratch.destroy()
+    let cache = S3FifoCache[i64, i64].new(2048, 2048, shard_test_weight)
+    defer cache.destroy()
+    with (mem: scratch) { fill_shards(cache) }
+    let mut shard_index = 0
+    while shard_index < SHARD_COUNT {
+        let length = unsafe { (*cache.backing).shards.iter_get(shard_index).entries.len() }
+        assert(length >= 80 && length <= 180)
+        shard_index += 1
+    }
+    let mut key = 0
+    while key < 2048 {
+        assert_eq(cache.get(key) ?? -1, key)
+        key += 1
+    }
+}
+
+fn fill_shards(cache: S3FifoCache[i64, i64]) -> void {
+    let mut key = 0
+    while key < 2048 {
+        let _ = cache.get_or_insert(key, key)
+        key += 1
+    }
+}

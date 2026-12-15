@@ -135,8 +135,6 @@ class CMakeCacheHooksTests(unittest.TestCase):
         for library in ("ws2_32", "bcrypt", "synchronization"):
             self.assertIn(library, runtime.group(1).split())
 
-        self.assertIn("target_sources(keel_rt PRIVATE runtime/native/rt_obs_uds_windows.c)", cmake)
-        self.assertNotIn("keel_seed_obs_uds", cmake)
         seed = re.search(
             r'set\(_keel_seed_link_before ""\).*?'
             r"    elseif\(WIN32\)(.*?)\n    else\(\)",
@@ -276,17 +274,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
                             ]
                             self.assertEqual(len(compile_commands), 1)
                             compile_command = compile_commands[0]
-                            self.assertIn("--checkout-imports", compile_command)
-                            for name, value in (
-                                ("KEEL_SOURCE_ROOT", ROOT), ("KEEL_INSTALLED_ROOT", ROOT),
-                                ("KEEL_STD_DIR", ROOT / "std"), ("KOVA_STD_DIR", ROOT / "std"),
-                            ):
-                                self.assertIn(f"{name}={value.as_posix()}", compile_command)
+                            self.assertIn("--stage1-compiler", compile_command)
                             staged = (build / "stage1-test-harness/sources").as_posix()
+                            self.assertIn(f"{staged}/bin/kova{suffix}", compile_command)
                             self.assertIn(f"{staged}/compiler/stage1_test_harness.kova", compile_command)
-                            self.assertNotIn(f"KEEL_INSTALLED_ROOT={staged}", compile_command)
-                            self.assertNotIn(f"KEEL_STD_DIR={staged}/std", compile_command)
-                            self.assertNotIn(f"KOVA_STD_DIR={staged}/std", compile_command)
+                            self.assertIn(f"KEEL_INSTALLED_ROOT={staged}", compile_command)
+                            self.assertIn(f"KEEL_STD_DIR={staged}/std", compile_command)
+                            self.assertIn(f"KOVA_STD_DIR={staged}/std", compile_command)
                         link = commands.stdout.splitlines()[-1].replace("\\", "/")
                         self.assertNotIn(seed_context, link)
                         if cache_objects == "ON":
@@ -360,6 +354,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         target = self.work / "CMakeFiles" / "kova-seed-boot.dir"
         target.mkdir(parents=True)
         sources = sorted((ROOT / "bootstrap").glob("seed_*_stubs.c"))
+        sources.append(ROOT / "bootstrap/seed_core_compat.c")
         self.assertTrue(sources)
         for extension in ("o", "obj"):
             with self.subTest(extension=extension):
@@ -530,13 +525,11 @@ class CMakeCacheHooksTests(unittest.TestCase):
 
         # A build-tree response file names only the C runtime. Self-link
         # also loads the sibling pure-Kova archive containing the host shims.
+        runtime = self.work / "libkeel_rt.a"
+        shutil.copyfile(legacy, runtime)
         shutil.copyfile(current, self.work / "libkova_rt_core.a")
-        for name in ("libkeel_rt.a", "keel_rt.lib"):
-            with self.subTest(runtime=name):
-                runtime = self.work / name
-                shutil.copyfile(legacy, runtime)
-                rsp.write_text(f'"{runtime.as_posix()}"\n', encoding="utf-8")
-                self.configure(self.work / f"split-{name}", *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
+        rsp.write_text(f'"{runtime.as_posix()}"\n', encoding="utf-8")
+        self.configure(self.work / "split", *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
 
     def test_prebuilt_backend_shim_archive_formats(self):
         shims = (
@@ -766,6 +759,9 @@ int main(int argc, char **argv) {
         c = self.command("ninja", "-C", build, "-t", "commands", "kova-seed-boot").stdout
         self.assertIn(f"sccache{suffix}", cxx)
         self.assertNotIn(f"sccache{suffix}", c)
+        self.assertNotIn("keel_bootstrap_wait_core", c)
+        for source in ("seed_core_compat.c", "seed_sim_stubs.c"):
+            self.assertIn(source, c)
 
         self.command("cmake", "--build", build, "--target", "kova")
         self.assertFalse((build / f"kova-seed-boot{suffix}").exists())

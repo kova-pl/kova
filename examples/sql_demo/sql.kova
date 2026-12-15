@@ -3,11 +3,18 @@
 package sql_demo.sql
 
 import parser
+import std.collections.{Vec}
 import storage
 import engine
-import std.collections.{Vec}
 import std.text.{byte_at}
-import std.mem.{ArenaMgr, ArenaRef, UnsafeCell}
+import std.mem.{ByteSize, ArenaMgr, ArenaRef, UnsafeCell}
+
+// SQL owns these native control-plane allocations until their matching free.
+extern "C" fn malloc(size: i64) -> i64
+extern "C" fn free(address: i64) -> void
+
+fn sql_allocate_state(bytes: i64) -> i64 { return unsafe { malloc(bytes) } }
+fn sql_free_state(address: i64) -> void { unsafe { free(address) } }
 
 pub enum SqlErr {
     InvalidIdentifier,
@@ -91,7 +98,7 @@ pub struct SqlDb {
 impl SqlDb {
     @io
     pub fn open(path: String) -> Result[SqlDb, SqlErr] {
-        let Some(arena) = ArenaMgr.try_create(0) else { return Err(sql_oom()) }
+        let Some(arena) = ArenaMgr.try_create(ByteSize.b(0)) else { return Err(sql_oom()) }
         let Some(reference) = ArenaRef[Option[SqlConnection]].try_alloc(arena) else {
             arena.destroy()
             return Err(sql_oom())
@@ -148,14 +155,14 @@ impl SqlDb {
     @io
     pub fn exec_in_tx(self, sql_list: []String) -> Result[void, SqlErr] {
         let mut statements = Vec[String].new()
-        defer statements.destroy()
+        defer statements.drop()
         for statement in sql_list {
             statements.push(statement)
         }
         let tx = try self.transaction()
         defer tx.rollback_if_uncommitted()
-        for statement in statements {
-            try tx.exec(statement)
+        for i in 0..statements.len() {
+            try tx.exec(statements.index_get(i))
         }
         return tx.commit()
     }

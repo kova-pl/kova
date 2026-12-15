@@ -2,7 +2,7 @@ name: CI
 
 'on':
   pull_request:
-    branches: [main]
+    branches: [main, 'dev/*']
     types: [opened, reopened, synchronize, ready_for_review]
   merge_group:
     types: [checks_requested]
@@ -207,7 +207,7 @@ jobs:
           HOST_TOOLS_TARGET: ${{ runner.os == 'macOS' && 'macos-arm64' || 'linux-x86_64' }}
         run: |
           python3 scripts/fetch_toolchain_sdk.py --host-tools --target "$HOST_TOOLS_TARGET" \
-            --dest "$RUNNER_TEMP/kova-host-clang" --github-env
+            --dest "${KOVA_CI_SDK_DIR:-$RUNNER_TEMP}/kova-host-clang" --github-env
 
       - &fetch-linux-sdk
         name: Fetch the pinned Linux toolchain SDK
@@ -231,6 +231,9 @@ jobs:
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
         run: |
+          if [[ -n "${KOVA_CI_CACHE_ROOT:-}" ]]; then
+            export KEEL_GLOBAL_CACHE_DIR="$KOVA_CI_CACHE_ROOT/cas"
+          fi
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py native-keys \
             --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --linkage "${CACHE_LINKAGE:-static}" \
             --llvm-root "$LLVM_ROOT" --stage1-seed-fallback --github-output --explain
@@ -240,6 +243,7 @@ jobs:
       - &restore-objects
         name: Restore the C/C++ object cache
         id: restore-objects
+        if: env.KOVA_CI_CACHE_ROOT == ''
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-objects
@@ -282,8 +286,13 @@ jobs:
         env:
           CCACHE_DIR: ${{ runner.temp }}/kova-ci-objects
         run: |
-          printf 'CCACHE_DIR=%s\nCCACHE_BASEDIR=%s\nCCACHE_MAXSIZE=512M\nCCACHE_COMPILERCHECK=content\n' \
-            "$CCACHE_DIR" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          max_size=512M
+          if [[ -n "${KOVA_CI_CACHE_ROOT:-}" ]]; then
+            CCACHE_DIR="$KOVA_CI_CACHE_ROOT/ccache"
+            max_size=4G
+          fi
+          printf 'CCACHE_DIR=%s\nCCACHE_BASEDIR=%s\nCCACHE_MAXSIZE=%s\nCCACHE_COMPILERCHECK=content\n' \
+            "$CCACHE_DIR" "$GITHUB_WORKSPACE" "$max_size" >> "$GITHUB_ENV"
 
       - &cache-stage1-objects
         name: Restore cached Stage-1 compiler objects
@@ -316,6 +325,7 @@ jobs:
       - &cache-cas
         name: Restore cached compiler CAS
         id: cache-cas
+        if: env.KOVA_CI_CACHE_ROOT == ''
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cas
@@ -396,6 +406,10 @@ jobs:
           CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
           STAGE1_EXE: ${{ steps.restore-stage1-exe.outputs.hit == 'true' && 'HIT' || 'MISS' }}
         run: |
+          if [[ -n "${KOVA_CI_CACHE_ROOT:-}" ]]; then
+            OBJECT=LOCAL
+            CAS=LOCAL
+          fi
           echo "cache summary mode=$MODE object_action_key=$OBJECT_ACTION_KEY object=$OBJECT bridge=$BRIDGE_ACTION_KEY runtime=$RUNTIME_ACTION_KEY:BUILD cas=$CAS stage1_exe=$STAGE1_EXE"
 
       - name: Configure and build
@@ -425,7 +439,21 @@ jobs:
             -DKEEL_SPLIT_SLOW_CTESTS=ON \
             -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
-          cmake --build --preset linux-x64-release
+          cmake --build --preset linux-x64-release --parallel 2
+
+      - &std-units
+        name: Run blocking std_units
+        if: inputs.warm_only != true
+        shell: bash
+        env:
+          KEEL_CGU_JOBS: '3'
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then ulimit -s 65520; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/run_std_units.py "$BUILD_DIR/kova.exe"
+          else
+            python3 scripts/run_std_units.py "$BUILD_DIR/kova"
+          fi
 
       - &test-stage1-exe-abi
         name: Test LLVM bridge ABI
@@ -458,7 +486,7 @@ jobs:
 
       - &save-objects
         name: Save the C/C++ object cache
-        if: github.ref == 'refs/heads/main' && steps.restore-objects.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && env.KOVA_CI_CACHE_ROOT == '' && steps.restore-objects.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         continue-on-error: true
         with:
@@ -547,7 +575,7 @@ jobs:
 
       - &save-cas
         name: Save the compiler CAS
-        if: github.ref == 'refs/heads/main' && steps.prune-cas.outcome == 'success' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
+        if: github.ref == 'refs/heads/main' && env.KOVA_CI_CACHE_ROOT == '' && steps.prune-cas.outcome == 'success' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
         uses: actions/cache/save@v5
         continue-on-error: true
         with:
@@ -633,7 +661,7 @@ jobs:
       needs.ci-escalation.outputs.run_macos == 'true' &&
       (inputs.warm_only != true || (needs.macos-warm-admission.result == 'success' &&
       needs.macos-warm-admission.outputs.admitted == 'true'))
-    runs-on: macos-15
+    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && fromJSON('["self-hosted", "macOS", "ARM64", "kova"]') || 'macos-15' }}
     timeout-minutes: 120
     outputs:
       cas-key: ${{ steps.cache-keys.outputs.stage1_cas_action_key }}
@@ -650,23 +678,29 @@ jobs:
     steps:
       - *checkout
 
-      - &macos-tools
-        name: Install macOS build dependencies
+      - name: Select persistent macOS caches
+        if: runner.environment == 'self-hosted'
+        run: |
+          if [[ -n "${KOVA_PERSISTENT_CACHE_ROOT:-}" ]]; then
+            mkdir -p "$KOVA_PERSISTENT_CACHE_ROOT"/{cas,ccache,sdk}
+            printf 'KOVA_CI_CACHE_ROOT=%s\nKOVA_CI_SDK_DIR=%s/sdk\n' \
+              "$KOVA_PERSISTENT_CACHE_ROOT" "$KOVA_PERSISTENT_CACHE_ROOT" >> "$GITHUB_ENV"
+          fi
+
+      - name: Install macOS build dependencies
         run: |
           test "$(uname -m)" = arm64
-          brew install openssl@3 ccache zstd
-          echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
+          bash scripts/ci_macos_dependencies.sh ccache
           # Upstream Clang needs the platform SDK for native C inputs to Kova builds.
           sdkroot=$(xcrun --sdk macosx --show-sdk-path)
           printf 'SDKROOT=%s\n' "$sdkroot" >> "$GITHUB_ENV"
 
       - *setup-host-clang
 
-      - &macos-sdk
-        name: Fetch the pinned macOS toolchain SDK
+      - name: Fetch the pinned macOS toolchain SDK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-macos-arm64" --github-env
+        run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "${KOVA_CI_SDK_DIR:-$RUNNER_TEMP}/kova-toolchain-sdk-macos-arm64" --github-env
 
       - *node
 
@@ -722,7 +756,6 @@ jobs:
           KOVA_CACHE_STATS: '1'
         run: |
           cmake --preset macos-arm64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
-            "-DCMAKE_PROJECT_INCLUDE=$GITHUB_WORKSPACE/scripts/ci_macos_ctest.cmake" \
             "-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER" \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
@@ -736,6 +769,7 @@ jobs:
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset macos-arm64-release
 
+      - *std-units
       - *test-stage1-exe-abi
       - *stage-stage1-exe
       - *save-stage1-exe
@@ -773,10 +807,10 @@ jobs:
       - *save-cas
 
       - name: Run compiler smoke suites
-        if: inputs.warm_only != true
+        if: inputs.warm_only != true && steps.prebuilt.outcome == 'success'
         shell: bash
         env:
-          KOVA: &macos-smoke-compiler ${{ steps.prebuilt.outputs.kova || format('{0}/{1}/kova', github.workspace, env.BUILD_DIR) }}
+          KOVA: &macos-smoke-compiler ${{ steps.prebuilt.outputs.kova }}
           KOVA_BIN: *macos-smoke-compiler
           KEEL_SOURCE_ROOT: ${{ github.workspace }}
         run: *prebuilt-smoke-command
@@ -796,16 +830,38 @@ jobs:
             test -s "$out_dir/results.md"
           done
 
-      # Only main publishes Actions caches. Carry this run's bounded CAS
-      # in the artifact as well, so a cold merge queue build warms its shards.
-      - name: Snapshot the macOS build CAS
-        if: inputs.warm_only != true
+      - name: Configure isolated test compiler cache
+        id: test-cas
+        if: inputs.warm_only != true && github.event_name != 'push'
         run: |
-          mkdir -p "$KEEL_GLOBAL_CACHE_DIR"
-          python3 scripts/ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb 768
-          tar -cf "$BUILD_DIR/build-cas.tar" -C "$KEEL_GLOBAL_CACHE_DIR" .
-      - *pack-tests
-      - *upload-tests
+          cache_dir="$RUNNER_TEMP/kova-ci-macos-test-cas"
+          rm -rf "$cache_dir"
+          mkdir -p "$cache_dir"
+          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
+            "$cache_dir" >> "$GITHUB_ENV"
+
+      - name: Test Stage-1, external std imports, and native libraries
+        if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cgu='^kova_cgu_codegen_tests$'
+          preset="${BUILD_DIR##*/}"
+          cgu_rc=0
+          ctest --preset "$preset" -R "$cgu" || cgu_rc=$?
+          rest_rc=0
+          ctest --preset "$preset" --parallel 3 -LE release_bootstrap -E "$cgu" || rest_rc=$?
+          if (( cgu_rc != 0 )); then
+            exit "$cgu_rc"
+          fi
+          exit "$rest_rc"
+
+      - name: Run discovered pure-Kova test suites
+        if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
+        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --force-parallel --parallel 3 --timeout 300
+
+      - name: Verify the VS Code LSP stdio client
+        if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
+        run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
 
   windows-x64-build:
     needs: [ci-escalation]
@@ -826,35 +882,16 @@ jobs:
         shell: pwsh
     steps:
       - *checkout
-      - &windows-ci-hardening
-        name: Configure Windows CI temporary files and crash handling
-        shell: pwsh
-        run: |
-          # Keep negative tests from blocking on crash dialogs on hosted runners.
-          $wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
-          foreach ($setting in 'Disabled', 'DontShowUI') {
-            try {
-              New-ItemProperty -Path $wer -Name $setting -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-            } catch {}
-          }
-          try { Stop-Service -Name WSearch -Force -ErrorAction SilentlyContinue } catch {}
-
-          try {
-            $tmp = Join-Path $env:RUNNER_TEMP 'tmp'
-            New-Item -ItemType Directory -Path $tmp -Force -ErrorAction Stop | Out-Null
-            "TEMP=$tmp" >> $env:GITHUB_ENV
-            "TMP=$tmp" >> $env:GITHUB_ENV
-          } catch {}
-
-          $site = Join-Path $env:GITHUB_WORKSPACE 'tests\ci_win_site'
-          if ($env:PYTHONPATH) { $site += ";$env:PYTHONPATH" }
-          "PYTHONPATH=$site" >> $env:GITHUB_ENV
-          "KOVA_WIN_CI_RETRY_CLEANUP=1" >> $env:GITHUB_ENV
 
       - &msvc
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - &windows-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
 
       - &windows-tools
         name: Fetch the pinned Windows toolchain SDK
@@ -903,6 +940,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
           cmake --preset windows-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON `
+            "-DPython3_EXECUTABLE=$((Get-Command python).Source)" `
             "-DKEEL_PREBUILT_STAGE1_COMPILER=$env:STAGE1_COMPILER" `
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$env:STAGE1_OBJECTS" `
             "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$env:RUNTIME_CORE_DIR" `
@@ -925,6 +963,7 @@ jobs:
             -DKEEL_LLD_DRIVER_STATIC=OFF
           cmake --build --preset windows-x64-release
 
+      - *std-units
       - *test-stage1-exe-abi
       - *stage-stage1-exe
       - *save-stage1-exe
@@ -1022,61 +1061,6 @@ jobs:
             --shard "$SHARD" --count "$SHARD_COUNT" --jobs 1
 
       - *linux-oom-diagnostics
-
-  macos-arm64-tests:
-    needs: [ci-escalation, macos-arm64-build]
-    # macos-arm64-build depends on skipped macos-warm-admission during regular CI;
-    # implicit success() propagates skipped ancestors, so check direct needs explicitly.
-    if: >-
-      always() && !cancelled() &&
-      needs.ci-escalation.result == 'success' &&
-      needs.macos-arm64-build.result == 'success' &&
-      inputs.warm_only != true &&
-      needs.ci-escalation.outputs.run_macos == 'true'
-    runs-on: macos-15
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    env:
-      BUILD_DIR: build/macos-arm64-release
-      BUILD_JOB: macos-arm64-build
-      CMAKE_OSX_DEPLOYMENT_TARGET: '13.0'
-      KEEL_CGU_JOBS: '2'
-      KOVA_CACHE_GC_INTERVAL_SECONDS: disabled
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - *checkout
-      - *macos-tools
-      - *setup-host-clang
-      - *macos-sdk
-      - *node
-      - *download-tests
-      - *unpack-tests
-      - *configure-test-cas
-      - *restore-build-cas
-      - name: Restore this run's macOS build CAS
-        run: tar -xf "$BUILD_DIR/build-cas.tar" -C "$KEEL_GLOBAL_CACHE_DIR"
-
-      - name: Test Stage-1, external std imports, and native libraries
-        id: ctest
-        env:
-          SHARD: ${{ matrix.shard }}
-          SHARD_COUNT: ${{ strategy.job-total }}
-        run: |
-          python3 scripts/run_ctest_shard.py --preset "${BUILD_DIR##*/}" \
-            --shard "$SHARD" --count "$SHARD_COUNT" --jobs 3
-
-      - name: Run discovered pure-Kova test suites
-        if: ${{ !cancelled() && steps.ctest.outcome != 'skipped' }}
-        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --force-parallel --parallel 3 --shard "${{ matrix.shard }}/${{ strategy.job-total }}" --timeout 300
-
-      - name: Verify the VS Code LSP stdio client
-        if: ${{ !cancelled() && steps.ctest.outcome != 'skipped' && matrix.shard == 1 }}
-        run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
 
   linux-x64-extras:
     needs: [ci-escalation, linux-x64-build]
@@ -1255,7 +1239,7 @@ jobs:
           esac
 
   macos-arm64:
-    needs: [ci-escalation, macos-arm64-build, macos-arm64-tests]
+    needs: [ci-escalation, macos-arm64-build]
     if: always() && inputs.warm_only != true
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -1267,7 +1251,7 @@ jobs:
           IS_DRAFT_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
           LANE: ${{ needs.ci-escalation.outputs.lane }}
           RUN_PLATFORM: ${{ needs.ci-escalation.outputs.run_macos }}
-          PLATFORM_RESULTS: build=${{ needs.macos-arm64-build.result }} tests=${{ needs.macos-arm64-tests.result }}
+          PLATFORM_RESULTS: build=${{ needs.macos-arm64-build.result }}
         run: *check-platform-results
 
   windows-x64-tests:
@@ -1287,8 +1271,8 @@ jobs:
         shell: bash
     steps:
       - *checkout
-      - *windows-ci-hardening
       - *msvc
+      - *windows-python
       # The packed CTest metadata refers to Clang, llvm-as and opt in this SDK.
       - *windows-tools
       - *download-tests
@@ -1305,7 +1289,7 @@ jobs:
           if [[ "$SHARD" == 1 ]]; then
             ctest --preset "$preset" -R "$cgu"
           else
-            ctest --preset "$preset" -E "$cgu" -I "$((SHARD - 1)),,2"
+            ctest --preset "$preset" -LE release_bootstrap -E "$cgu" -I "$((SHARD - 1)),,2"
           fi
 
   windows-x64:
@@ -1325,3 +1309,21 @@ jobs:
             build=${{ needs.windows-x64-build.result }}
             tests=${{ needs.windows-x64-tests.result }}
         run: *check-platform-results
+
+  std_units:
+    needs: [ci-escalation, linux-x64-build, macos-arm64-build, windows-x64-build]
+    if: always() && inputs.warm_only != true && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require the native std_units gates selected for this change
+        shell: bash
+        run: |
+          test '${{ needs.ci-escalation.result }}' = success
+          if [[ '${{ needs.ci-escalation.outputs.run_linux }}' == true ]]; then
+            test '${{ needs.linux-x64-build.result }}' = success
+          fi
+          if [[ '${{ needs.ci-escalation.outputs.lane }}' == full ]]; then
+            test '${{ needs.macos-arm64-build.result }}' = success
+            test '${{ needs.windows-x64-build.result }}' = success
+          fi

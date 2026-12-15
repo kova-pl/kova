@@ -152,6 +152,9 @@ int64_t keel_cold_err_live_count(void);
  * creation. Outside a scope, release the buffer with keel_buf_free.
  * The string view is NUL-terminated and may change when the buffer is edited. */
 int64_t keel_buf_new(void);
+/* Create (h == 0) or grow a dedicated std.fmt.Buf sink. On failure return
+ * zero and leave the old handle intact. Release with keel_buf_free. */
+int64_t keel_buf_text_reserve(int64_t h, int64_t total);
 void keel_buf_push_byte(int64_t h, int64_t ch);
 void keel_buf_push_str(int64_t h, const char* s);
 /* Borrow text through end bytes, without requiring a terminator. */
@@ -162,6 +165,7 @@ int64_t keel_buf_data_address(int64_t h);
  * Free with the same prefix size. */
 int64_t keel_buf_new_with_prefix(int64_t bytes);
 void keel_buf_free_with_prefix(int64_t h, int64_t bytes);
+int64_t keel_buf_capacity(int64_t h);
 void keel_buf_reset(int64_t h);
 /* Consume validated UTF-8 bytes and store the String value in buffer storage.
  * The returned address is valid until the next write or free. */

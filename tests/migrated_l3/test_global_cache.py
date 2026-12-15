@@ -199,6 +199,12 @@ def manifest_rows(path: Path) -> list[str]:
     return lines[1:]
 
 
+def remove_readonly_file(path: Path) -> None:
+    if os.name == "nt":
+        path.chmod(stat.S_IWRITE)
+    path.unlink()
+
+
 def count_files(cas: Path, pattern: str) -> int:
     return sum(1 for path in cas.glob(pattern) if path.is_file())
 
@@ -286,7 +292,6 @@ class GlobalCacheCase(unittest.TestCase):
 
     def build(self, worktree: Path, output: str = "program", *options: str,
               env: dict | None = None, expect_cold: bool | None = None):
-        output += SUFFIX
         arguments = [
             "build", "main.kova", "--timings", "--json",
             f"--global-cache-dir={self.cache}", *options, "-o", output,
@@ -371,7 +376,7 @@ class GlobalCacheCase(unittest.TestCase):
         warm_binary, _, _ = self.build(first, expect_cold=False)
         self.assertEqual(warm_binary, first_binary)
         move_binary, moved, _ = self.build(second, expect_cold=False)
-        self.assertEqual(move_binary, second / f"program{SUFFIX}")
+        self.assertEqual(move_binary, second / "program")
         self.assertEqual(moved["cgu_total"], cold["cgu_total"], moved)
         self.assertEqual(moved["cgu_hits"], moved["cgu_total"], moved)
         self.assertEqual(moved["cgu_misses"], 0, moved)
@@ -438,10 +443,7 @@ class GlobalCacheCase(unittest.TestCase):
         _, cold, _ = self.build(worktree, expect_cold=True)
         objects = self.cgu_object_choices()
         object_path = objects[0]
-        if os.name == "nt":
-            # Windows requires clearing the read-only attribute before deletion.
-            object_path.chmod(stat.S_IWRITE)
-        object_path.unlink()
+        remove_readonly_file(object_path)
         binary, missing, _ = self.build(worktree)
         self.assertEqual(
             (missing["cgu_total"], missing["cgu_hits"], missing["cgu_misses"]),
@@ -486,7 +488,7 @@ class GlobalCacheCase(unittest.TestCase):
         object_path = self.cgu_object_choices()[0]
         dwo = object_path.with_name(object_path.name + ".dwo")
         self.assertTrue(dwo.is_file(), dwo)
-        dwo.unlink()
+        remove_readonly_file(dwo)
         _, rebuilt, _ = self.build(worktree)
         self.assertEqual(
             (rebuilt["cgu_total"], rebuilt["cgu_hits"], rebuilt["cgu_misses"]),
@@ -501,10 +503,7 @@ class GlobalCacheCase(unittest.TestCase):
         worktree = self.make_worktree("worktree-manifest")
         _, cold, _ = self.build(worktree, expect_cold=True)
         manifest = self.manifest()
-        if os.name == "nt":
-            # Windows requires clearing the read-only attribute before deletion.
-            manifest.chmod(stat.S_IWRITE)
-        manifest.unlink()
+        remove_readonly_file(manifest)
         binary, fallback, _ = self.build(worktree)
         self.assertEqual(fallback["cgu_hits"], fallback["cgu_total"], fallback)
         self.assertEqual(self.run_binary(binary), (41, ""))

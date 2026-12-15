@@ -32,7 +32,7 @@ STD_SUPPORTED = {
     "std.text",
     "std.unicode",
     "std.url",
-    "std.validate",
+    "x.validate",
     "std.uuid",
     "std.hash",
 }

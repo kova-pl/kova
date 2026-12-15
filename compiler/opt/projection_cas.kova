@@ -6,7 +6,7 @@ package kova_stage1
 import build_cas.{BuildCas, build_cas_open, build_cas_close, build_cas_get, build_cas_put,
     build_publish_cache_text, build_read_cache_text}
 import build_dag.{build_digest_valid}
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.collections.ring_buf.{RingBuf}
 import std.fmt.{fmt_hex_lower}
@@ -79,9 +79,9 @@ fn projection_mix_word(mut key: ProjectionCasKey, value: u64, start: i64, width:
 pub fn projection_cas_key(local_digest: u64, fields: Vec[ProjectedFieldAccess],
     signatures: Vec[ProjectedFnSigAccess]) -> Result[ProjectionCasKey, String] {
     let Some(sorted_fields) = fields.try_clone_owned() else { return Err("cannot copy field projections") }
-    defer sorted_fields.destroy()
+    defer sorted_fields.drop()
     let Some(sorted_signatures) = signatures.try_clone_owned() else { return Err("cannot copy signature projections") }
-    defer sorted_signatures.destroy()
+    defer sorted_signatures.drop()
     sorted_fields.sort_by(projection_field_less)
     sorted_signatures.sort_by(projection_signature_less)
     let mut key = ProjectionCasKey {
@@ -115,7 +115,7 @@ pub fn projection_cas_key(local_digest: u64, fields: Vec[ProjectedFieldAccess],
 
 struct ProjectionRamRing {
     fifo: RingBuf[String],
-    blobs: HashMap[String, ByteBuffer],
+    blobs: HashMap[String, Bytes],
     live_bytes: Vec[i64],
     byte_limit: i64,
 }
@@ -125,12 +125,12 @@ impl ProjectionRamRing {
         let live_bytes = Vec[i64].with_capacity(1)
         live_bytes.push(0)
         return ProjectionRamRing {
-            fifo: RingBuf[String].with_capacity(entries), blobs: HashMap[String, ByteBuffer].new(),
+            fifo: RingBuf[String].with_capacity(entries), blobs: HashMap[String, Bytes].new(),
             live_bytes: live_bytes, byte_limit: byte_limit,
         }
     }
 
-    fn remember(self, digest: String, bytes: ByteBuffer) {
+    fn remember(self, digest: String, bytes: Bytes) {
         let size = bytes.len()
         if self.fifo.capacity() == 0 || size > self.byte_limit || self.blobs.contains(digest) { return }
         let owned = bytes.slice_owned(0, size) catch { return }
@@ -139,14 +139,14 @@ impl ProjectionRamRing {
             let Some(victim) = self.fifo.pop_front() else { break }
             let Some(evicted) = self.blobs.remove(victim) else { continue }
             used -= evicted.len()
-            evicted.destroy()
+            evicted.drop()
         }
         self.fifo.push_back(digest)
         let _ = self.blobs.insert(digest, owned)
         self.live_bytes.set(0, used + size)
     }
 
-    fn lookup(self, digest: String) -> Option[ByteBuffer] {
+    fn lookup(self, digest: String) -> Option[Bytes] {
         let Some(blob) = self.blobs.get(digest) else { return None }
         let copy = blob.slice_owned(0, blob.len()) catch { return None }
         return Some(copy)
@@ -159,12 +159,12 @@ impl ProjectionRamRing {
         let mut i = 0
         while i < blobs.len() {
             let blob = blobs.iter_get(i).value
-            blob.destroy()
+            blob.drop()
             i += 1
         }
-        blobs.destroy()
-        fifo.destroy()
-        live_bytes.destroy()
+        blobs.drop()
+        fifo.drop()
+        live_bytes.drop()
     }
 }
 
@@ -176,7 +176,7 @@ pub enum ProjectionCacheTier {
 pub struct ProjectionArtifact {
     pub digest: String,
     // Caller owns this buffer.
-    pub bytes: ByteBuffer,
+    pub bytes: Bytes,
     pub tier: ProjectionCacheTier,
 }
 
@@ -201,7 +201,7 @@ impl ProjectionCas {
         build_cas_close(disk)
     }
 
-    pub fn store(self, key: ProjectionCasKey, bytes: ByteBuffer) -> Result[String, String] {
+    pub fn store(self, key: ProjectionCasKey, bytes: Bytes) -> Result[String, String] {
         let digest = try self.store_blob(bytes)
         let path = "projection-v1/" + key.hex()
         try build_publish_cache_text(self.disk, path, digest)
@@ -209,7 +209,7 @@ impl ProjectionCas {
     }
 
     // A consumer with an atomic manifest can publish the address there.
-    pub fn store_blob(self, bytes: ByteBuffer) -> Result[String, String] {
+    pub fn store_blob(self, bytes: Bytes) -> Result[String, String] {
         let digest = try build_cas_put(self.disk, bytes)
         self.ring.remember(digest, bytes)
         return Ok(digest)

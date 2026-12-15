@@ -4,16 +4,13 @@ import itertools
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tests"))
-from migrated_l3.compiler_sidecar import stage_distribution_compiler
-
 FIXTURE = ROOT / "tests/conformance/rt_atomic_inline.kova"
 ADAPTERS = ROOT / "tests/conformance/rt_atomic_adapters.kova"
 ORDERS = ("Relaxed", "Acquire", "Release", "AcqRel", "SeqCst")
@@ -50,7 +47,13 @@ class InlineLLVMAtomics(unittest.TestCase):
         distribution = tempfile.TemporaryDirectory(prefix="kov1432-dist-")
         cls.addClassCleanup(distribution.cleanup)
         cls.distribution = Path(distribution.name)
-        cls.bundled_kova = stage_distribution_compiler(cls.kova, cls.distribution)
+        cls.bundled_kova = cls.distribution / "bin" / cls.kova.name
+        cls.bundled_kova.parent.mkdir()
+        shutil.copy2(cls.kova, cls.bundled_kova)
+        for name in ("keel_llvm_bridge.dll", "libkeel_llvm_bridge.dylib", "libkeel_llvm_bridge.so"):
+            bridge = cls.kova.with_name(name)
+            if bridge.is_file():
+                shutil.copy2(bridge, cls.bundled_kova.parent)
         # The compiler identifies its distribution from its executable path.
         (cls.distribution / "std").mkdir()
         (cls.distribution / "runtime").mkdir()

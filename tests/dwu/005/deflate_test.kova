@@ -1,12 +1,12 @@
 package tests.dwu.d005
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.compress.deflate.{DeflateErr, decode, decode_hex_bounded, encode, encode_dynamic,
     encode_dynamic_hex, encode_fixed, encode_fixed_hex, encode_stored, encode_stored_chunked,
     encode_stored_hex,
 }
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
@@ -21,7 +21,7 @@ fn decoded_hex_limit(encoded: String, max_output: i64) -> String {
     return match decode_hex_bounded(encoded, max_output) {
         Ok(output) => {
             let text = bytes_hex(ByteString.from_bytes(output))
-            output.destroy()
+            output.drop()
             text
         },
         Err(_) => {
@@ -38,7 +38,7 @@ fn decoded_hex(encoded: String) -> String {
 fn decode_error(encoded: String, max_output: i64) -> i64 {
     return match decode_hex_bounded(encoded, max_output) {
         Ok(output) => {
-            output.destroy()
+            output.drop()
             0
         },
         Err(DeflateErr.Truncated) => 1,
@@ -74,7 +74,7 @@ fn stored_RFC_vector_and_round_trip() -> void {
             return
         },
     }
-    defer encoded.destroy()
+    defer encoded.drop()
     let back = match decode_hex_bounded(bytes_hex(ByteString.from_bytes(encoded)), 6) {
         Ok(value) => value,
         Err(_) => {
@@ -82,7 +82,7 @@ fn stored_RFC_vector_and_round_trip() -> void {
             return
         },
     }
-    defer back.destroy()
+    defer back.drop()
     assert_eq(bytes_hex(ByteString.from_bytes(back)), "00010203feff")
     let hello_hex = try_hex(encode_stored_hex("Hello, Deflate!"))
     assert_eq(hello_hex, "010f00f0ff48656c6c6f2c204465666c61746521")
@@ -115,7 +115,7 @@ fn stored_multi_block_BFINAL() -> void {
             return
         },
     }
-    defer encoded.destroy()
+    defer encoded.drop()
     let hex = bytes_hex(ByteString.from_bytes(encoded))
     assert_eq(decoded_hex(hex), "6162636465666768")
     assert_eq(decode_error(hex + "00", 8), 4)
@@ -129,7 +129,7 @@ fn encoded_fixed_hex(input: ByteString) -> String {
             return ""
         },
     }
-    defer output.destroy()
+    defer output.drop()
     return bytes_hex(ByteString.from_bytes(output))
 }
 
@@ -141,7 +141,7 @@ fn encoded_dynamic_hex(input: ByteString) -> String {
             return ""
         },
     }
-    defer output.destroy()
+    defer output.drop()
     return bytes_hex(ByteString.from_bytes(output))
 }
 
@@ -181,7 +181,7 @@ fn stored_hex_bytes(input: ByteString) -> String {
             return ""
         },
     }
-    defer output.destroy()
+    defer output.drop()
     return bytes_hex(ByteString.from_bytes(output))
 }
 
@@ -264,7 +264,7 @@ fn dynamic_RFC_vectors_and_round_trip() -> void {
     let empty_size = match decode_hex_bounded(empty_singleton, 0) {
         Ok(output) => {
             let size = output.len()
-            output.destroy()
+            output.drop()
             size
         },
         Err(_) => {
@@ -300,7 +300,7 @@ fn automatic_dynamic_block_selection() -> void {
             return
         },
     }
-    defer encoded.destroy()
+    defer encoded.drop()
     let first = encoded.at(0) ?? 0
     assert_eq(((builtin.to[i64](first)) >> 1) & 3, 2)
     let back = match decode_hex_bounded(bytes_hex(ByteString.from_bytes(encoded)), 5000) {
@@ -310,7 +310,7 @@ fn automatic_dynamic_block_selection() -> void {
             return
         },
     }
-    defer back.destroy()
+    defer back.drop()
     assert_eq(bytes_hex(ByteString.from_bytes(back)), bytes_hex(source))
 }
 
@@ -326,7 +326,7 @@ fn encoder_scratch_allocation_failure() -> void {
     unsafe { keel_rt_audit_oom_arm(2) }
     let failed = match encode_fixed(input) {
         Ok(output) => {
-            output.destroy()
+            output.drop()
             false
         },
         Err(DeflateErr.AllocationFailed) => true,
@@ -343,7 +343,7 @@ fn encoder_scratch_allocation_failure() -> void {
 
 @test("binary results are caller-owned under an arena")
 fn binary_results_are_caller_owned_under_an_arena() -> void {
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     with (mem: arena) {
         let source = ByteString.from_str("deflate ownership")
@@ -354,7 +354,7 @@ fn binary_results_are_caller_owned_under_an_arena() -> void {
                 return
             },
         }
-        defer stored.destroy()
+        defer stored.drop()
         let fixed = match encode_fixed(source) {
             Ok(value) => value,
             Err(_) => {
@@ -362,7 +362,7 @@ fn binary_results_are_caller_owned_under_an_arena() -> void {
                 return
             },
         }
-        defer fixed.destroy()
+        defer fixed.drop()
         let dynamic = match encode_dynamic(source) {
             Ok(value) => value,
             Err(_) => {
@@ -370,7 +370,7 @@ fn binary_results_are_caller_owned_under_an_arena() -> void {
                 return
             },
         }
-        defer dynamic.destroy()
+        defer dynamic.drop()
         let decoded = match decode(ByteString.from_bytes(fixed), source.len()) {
             Ok(value) => value,
             Err(_) => {
@@ -378,7 +378,7 @@ fn binary_results_are_caller_owned_under_an_arena() -> void {
                 return
             },
         }
-        defer decoded.destroy()
+        defer decoded.drop()
         assert_msg(!stored.is_arena_backed(), "stored output must be caller-owned")
         assert_msg(!fixed.is_arena_backed(), "fixed output must be caller-owned")
         assert_msg(!dynamic.is_arena_backed(), "dynamic output must be caller-owned")
@@ -451,7 +451,7 @@ fn bounded_expansion_and_exact_limits() -> void {
     let empty = match decode_hex_bounded("0300", 0) {
         Ok(output) => {
             let size = output.len()
-            output.destroy()
+            output.drop()
             size
         },
         Err(_) => {
@@ -502,7 +502,7 @@ fn all_octets_and_multi_window_round_trips() -> void {
             return
         },
     }
-    defer encoded.destroy()
+    defer encoded.drop()
     let back = match decode(ByteString.from_bytes(encoded), large.len()) {
         Ok(value) => value,
         Err(_) => {
@@ -510,7 +510,7 @@ fn all_octets_and_multi_window_round_trips() -> void {
             return
         },
     }
-    defer back.destroy()
+    defer back.drop()
     let text = match back.to_str() {
         Ok(value) => value,
         Err(_) => {

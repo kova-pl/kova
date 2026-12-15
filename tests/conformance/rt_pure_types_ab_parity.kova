@@ -2,6 +2,8 @@
 
 package conformance.rt_pure_types_ab_parity
 
+import std.time.{Deadline}
+import std.obs.logging.task_fields.{TaskLogField, TaskLogFields}
 import std.task.{Local, TaskMgr}
 
 @repr(.c)
@@ -11,8 +13,15 @@ struct GermanValue {
 
 @repr(.c)
 struct BytesTextSnapshot {
-    text: String,
+    // Opaque keel_str_t from rt_types.h, including its ownership tag.
+    words: [3]u64,
     status: i64,
+}
+
+fn snapshot_string(snapshot: BytesTextSnapshot) -> String {
+    let words = snapshot.words[0..3]
+    let address = unsafe { builtin.addr(words.as_ptr()) }
+    return unsafe { *ptr.from_addr[*const String](address) }
 }
 
 extern "C" fn malloc(size: i64) -> i64
@@ -96,9 +105,9 @@ fn binary64_rounding() {
         assert(nan != nan)
         assert(keel_json_parse_f64("1.25e2") == 125.0)
         assert(keel_json_parse_f64("-12.5") == -12.5)
-        assert(keel_json_format_f64(42.0, address) == "42")
         assert(keel_json_format_f64(42.5, address) == "42.5")
-        assert(keel_json_format_f64(-0.0, address) == "-0")
+        assert_eq(keel_json_format_f64(-0.0, address), "-0")
+        assert_eq(keel_json_format_f64(42.0, address), "42")
         assert(builtin.bitcast[u64](keel_json_parse_f64("-0")) == 0x8000000000000000)
         let tie = keel_json_parse_f64("1.00000000000000011102230246251565404236316680908203125")
         let above = keel_json_parse_f64("1.00000000000000011102230246251565404236316680908203126")
@@ -152,16 +161,16 @@ fn bytes_text_abi() {
     assert(empty != 0 && bytes != 0)
     unsafe {
         let absent = keel_bytes_snapshot_text(0)
-        assert(absent.status == 1 && absent.text == "")
+        assert(absent.status == 1 && snapshot_string(absent) == "")
         assert(builtin.addr(keel_bytes_text_view(0)) == 0)
 
         let empty_snapshot = keel_bytes_snapshot_text(empty)
-        assert(empty_snapshot.status == 0 && empty_snapshot.text == "")
+        assert(empty_snapshot.status == 0 && snapshot_string(empty_snapshot) == "")
         let empty_view = keel_bytes_text_view(empty)
         assert(builtin.addr(empty_view) != 0 && *empty_view == 0)
 
         let snapshot = keel_bytes_snapshot_text(bytes)
-        assert(snapshot.status == 0 && snapshot.text == "abc")
+        assert(snapshot.status == 0 && snapshot_string(snapshot) == "abc")
         keel_rt_audit_oom_arm(0)
         let failed_view = keel_bytes_text_view(bytes)
         keel_rt_audit_oom_disarm()
@@ -171,7 +180,7 @@ fn bytes_text_abi() {
         assert(view != 0 && ptr_load[u8](view, 3) == 0)
         assert(keel_bytes_len(bytes) == 3 && keel_bytes_at(bytes, 2) == 99)
         assert(keel_bytes_set(bytes, 0, 0) == 1)
-        assert(snapshot.text == "abc")
+        assert(snapshot_string(snapshot) == "abc")
         assert(keel_bytes_snapshot_text(bytes).status == 1)
         assert(builtin.addr(keel_bytes_text_view(bytes)) == 0)
     }
@@ -190,7 +199,7 @@ fn task_snapshot() {
         }).is_ok())
     })
     assert(slot.get().is_none())
-    assert(tasks.join(0))
+    assert(tasks.join(Deadline.none()))
 }
 
 @test("retry counter debits through zero and can be reset")
@@ -211,4 +220,20 @@ fn retry_debit() {
         assert(keel_retry_counter_try_debit(counter))
         assert(!keel_retry_counter_try_debit(counter))
     }
+}
+
+@test("native task log rows preserve inline and backed String values")
+fn task_log_rows() {
+    let fields = TaskLogFields.create(2)
+    fields.set(0, TaskLogField { key: "first", text: "short", number: 23, kind: 1 })
+    fields.set(1, TaskLogField { key: "second", text: "a long text beyond the inline limit", number: 42, kind: 2 })
+    fields.bind[void](|| -> void {
+        let copy = TaskLogFields.current()
+        defer copy.destroy()
+        assert_eq(copy.len(), 2)
+        assert_eq(copy.at(0).key, "first")
+        assert_eq(copy.at(0).number, 23)
+        assert_eq(copy.at(1).kind, 2)
+        assert_eq(copy.at(1).text, "a long text beyond the inline limit")
+    })
 }

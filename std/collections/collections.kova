@@ -125,10 +125,6 @@ extern "C" fn keel_typed_buf_is_arena_backed(buffer: TypedBuffer) -> i32
 @pure
 @no_alloc
 @no_suspend
-extern "C" fn keel_collection_hash_string(text: String) -> i64
-@pure
-@no_alloc
-@no_suspend
 extern "C" fn keel_collection_mix_hash(hash: i64) -> i64
 
 // Both compilers lower Vec evacuation using its first field as an ABI word.
@@ -307,8 +303,11 @@ pub fn resource_utilization_permille(live_len: i64, reserved_capacity: i64) -> i
 
 /// Hash and equality must depend only on stable key data, with equal keys
 /// producing equal hashes. StableKey enables effect checks for custom keys.
+/// Both operands are non-moving inputs. Keep key contents stable while stored.
 pub trait HashKey {
+    @no_suspend
     fn hash(self) -> i64
+    @no_suspend
     fn equal(self, other: Self) -> bool
 }
 
@@ -393,7 +392,7 @@ impl HashKey for String {
     @pure
     @no_alloc
     @no_suspend
-    fn hash(self) -> i64 { return unsafe { keel_collection_hash_string(self) } }
+    pub fn hash(self) -> i64 { return hash_key_bytes(self.as_bytes()) }
     @pure
     @no_alloc
     @no_suspend
@@ -449,6 +448,7 @@ pub fn popcount_u64(word: u64) -> i64 {
 /// Out-of-range operations return `Result[..., CollectionErrorKind]` and never
 /// silently grow the domain; only `resize` changes `bit_len`, keeping all tail
 /// padding bits strictly zeroed.
+@unique
 pub struct BitSet {
     words: Vec[u64],
     num_bits: i64,
@@ -458,13 +458,13 @@ impl BitSet {
     pub fn with_bit_len(num_bits: i64) -> BitSet {
         assert_msg(num_bits >= 0, "BitSet domain length must be non-negative")
         let wc = bitset_word_count(num_bits)
-        let words = Vec[u64].with_capacity(wc)
+        let mut words = Vec[u64].with_capacity(wc)
         let mut i = 0
         while i < wc {
             words.push(0)
             i += 1
         }
-        return BitSet { words: words, num_bits: num_bits }
+        return BitSet { words: move words, num_bits: num_bits }
     }
 
     pub fn new(num_bits: i64) -> BitSet {
@@ -482,7 +482,7 @@ impl BitSet {
     }
 
     @no_suspend
-    fn mask_tail(self) -> void {
+    fn mask_tail(mut self) -> void {
         let wc = self.words.len()
         if wc <= 0 || self.num_bits <= 0 {
             return
@@ -491,7 +491,7 @@ impl BitSet {
         if rem != 0 {
             let mask = bitset_tail_word_mask(rem)
             let last = wc - 1
-            let cur = self.words.index_get(last)
+            let cur = self.words.as_slice()[last]
             let _ = self.words.set(last, cur & mask)
         }
     }
@@ -508,7 +508,7 @@ impl BitSet {
         let w_idx = bit / 64
         let shift = builtin.bitcast[u64](bit % 64)
         let one: u64 = 1
-        let word = self.words.index_get(w_idx)
+        let word = self.words.as_slice()[w_idx]
         return Some(((word >> shift) & one) != 0)
     }
 
@@ -528,7 +528,7 @@ impl BitSet {
     @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_ok) && ((bit >= 0 && bit < self.num_bits) ==> (result.is_ok && buf_len(self.words.handle) == old(buf_len(self.words.handle))))")
     @proves(fact: "std.collections.BitSet.insert: rejects_out_of_domain_bit_without_growth")
     @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn insert(self, bit: i64) -> Result[bool, CollectionErrorKind] {
+    pub fn insert(mut self, bit: i64) -> Result[bool, CollectionErrorKind] {
         if bit < 0 || bit >= self.num_bits {
             return Err(CollectionErrorKind.IndexOutOfRange)
         }
@@ -536,7 +536,7 @@ impl BitSet {
         let shift = builtin.bitcast[u64](bit % 64)
         let one: u64 = 1
         let mask = one << shift
-        let old_word = self.words.index_get(w_idx)
+        let old_word = self.words.as_slice()[w_idx]
         let was_new = (old_word & mask) == 0
         let _ = self.words.set(w_idx, old_word | mask)
         return Ok(was_new)
@@ -547,7 +547,7 @@ impl BitSet {
     @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_ok) && ((bit >= 0 && bit < self.num_bits) ==> (result.is_ok && buf_len(self.words.handle) == old(buf_len(self.words.handle))))")
     @proves(fact: "std.collections.BitSet.remove: clears_bit_in_place_without_shrinking_or_growing")
     @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn remove(self, bit: i64) -> Result[bool, CollectionErrorKind] {
+    pub fn remove(mut self, bit: i64) -> Result[bool, CollectionErrorKind] {
         if bit < 0 || bit >= self.num_bits {
             return Err(CollectionErrorKind.IndexOutOfRange)
         }
@@ -555,7 +555,7 @@ impl BitSet {
         let shift = builtin.bitcast[u64](bit % 64)
         let one: u64 = 1
         let mask = one << shift
-        let old_word = self.words.index_get(w_idx)
+        let old_word = self.words.as_slice()[w_idx]
         let existed = (old_word & mask) != 0
         let all_ones: u64 = 18446744073709551615
         let _ = self.words.set(w_idx, old_word & (all_ones ^ mask))
@@ -566,7 +566,7 @@ impl BitSet {
     @requires(expr: "self.num_bits >= 0 && self.words.handle > 0 && self.words.handle < 1048576 && buf_alive(self.words.handle) && (self.num_bits == 0 || buf_len(self.words.handle) * 64 >= self.num_bits)")
     @ensures(expr: "((bit < 0 || bit >= self.num_bits) ==> !result.is_ok) && ((bit >= 0 && bit < self.num_bits) ==> result.is_ok)")
     @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn toggle(self, bit: i64) -> Result[bool, CollectionErrorKind] {
+    pub fn toggle(mut self, bit: i64) -> Result[bool, CollectionErrorKind] {
         if bit < 0 || bit >= self.num_bits {
             return Err(CollectionErrorKind.IndexOutOfRange)
         }
@@ -574,8 +574,9 @@ impl BitSet {
         let shift = builtin.bitcast[u64](bit % 64)
         let one: u64 = 1
         let mask = one << shift
-        let next_word = self.words.index_get(w_idx) ^ mask
-        let _ = self.words.set(w_idx, next_word)
+        let next_word = self.words.as_slice()[w_idx] ^ mask
+        let mut words = self.words.as_mut_slice()
+        words[w_idx] = next_word
         return Ok((next_word & mask) != 0)
     }
 
@@ -584,7 +585,7 @@ impl BitSet {
         let mut total = 0
         let mut i = 0
         while i < wc {
-            total += popcount_u64(self.words.index_get(i))
+            total += popcount_u64(self.words.as_slice()[i])
             i += 1
         }
         return total
@@ -594,7 +595,7 @@ impl BitSet {
         return self.count() == 0
     }
 
-    pub fn clear(self) -> void {
+    pub fn clear(mut self) -> void {
         let wc = self.words.len()
         let mut i = 0
         while i < wc {
@@ -604,20 +605,20 @@ impl BitSet {
     }
 
     /// Explicit domain resize (`COL-09`); clears newly added bits and masks tail padding.
-    pub fn resize(mut self, new_num_bits: i64) -> Result[BitSet, CollectionErrorKind] {
+    pub fn resize(move self, new_num_bits: i64) -> Result[BitSet, CollectionErrorKind] {
         if new_num_bits < 0 {
             return Err(CollectionErrorKind.IndexOutOfRange)
         }
         let new_wc = bitset_word_count(new_num_bits)
-        let out = BitSet.with_bit_len(new_num_bits)
+        let mut out = BitSet.with_bit_len(new_num_bits)
         let copy_wc = if self.words.len() < new_wc { self.words.len() } else { new_wc }
         let mut i = 0
         while i < copy_wc {
-            let _ = out.words.set(i, self.words.index_get(i))
+            let _ = out.words.set(i, self.words.as_slice()[i])
             i += 1
         }
         out.mask_tail()
-        self.words.destroy()
+        self.drop()
         return Ok(out)
     }
 
@@ -625,11 +626,11 @@ impl BitSet {
         if self.num_bits != other.num_bits {
             return Err(CollectionErrorKind.RangeMismatch)
         }
-        let out = BitSet.with_bit_len(self.num_bits)
+        let mut out = BitSet.with_bit_len(self.num_bits)
         let wc = self.words.len()
         let mut i = 0
         while i < wc {
-            let _ = out.words.set(i, self.words.index_get(i) | other.words.index_get(i))
+            let _ = out.words.set(i, self.words.as_slice()[i] | other.words.as_slice()[i])
             i += 1
         }
         out.mask_tail()
@@ -640,11 +641,11 @@ impl BitSet {
         if self.num_bits != other.num_bits {
             return Err(CollectionErrorKind.RangeMismatch)
         }
-        let out = BitSet.with_bit_len(self.num_bits)
+        let mut out = BitSet.with_bit_len(self.num_bits)
         let wc = self.words.len()
         let mut i = 0
         while i < wc {
-            let _ = out.words.set(i, self.words.index_get(i) & other.words.index_get(i))
+            let _ = out.words.set(i, self.words.as_slice()[i] & other.words.as_slice()[i])
             i += 1
         }
         out.mask_tail()
@@ -655,12 +656,12 @@ impl BitSet {
         if self.num_bits != other.num_bits {
             return Err(CollectionErrorKind.RangeMismatch)
         }
-        let out = BitSet.with_bit_len(self.num_bits)
+        let mut out = BitSet.with_bit_len(self.num_bits)
         let wc = self.words.len()
         let all_ones: u64 = 18446744073709551615
         let mut i = 0
         while i < wc {
-            let _ = out.words.set(i, self.words.index_get(i) & (all_ones ^ other.words.index_get(i)))
+            let _ = out.words.set(i, self.words.as_slice()[i] & (all_ones ^ other.words.as_slice()[i]))
             i += 1
         }
         out.mask_tail()
@@ -669,11 +670,12 @@ impl BitSet {
 
     /// Ascending domain order snapshot (`COL-09`).
     pub fn to_vec(self) -> Vec[i64] {
-        let out = Vec[i64].with_capacity(self.count())
+        let mut out = Vec[i64].with_capacity(self.count())
         let mut b = 0
         while b < self.num_bits {
             if self.contains(b) {
-                out.push(b)
+                let bit = b
+                out.push(bit)
             }
             b += 1
         }
@@ -689,13 +691,10 @@ impl BitSet {
             arena_backed: self.words.is_arena_backed(),
         }
     }
+}
 
-    /// @deprecated(hidden): Use destroy().
-    pub fn release(self) -> void {
-        self.words.destroy()
-    }
-
-    pub fn destroy(self) -> void {
-        self.words.destroy()
+impl Drop for BitSet {
+    fn drop(move self) -> void {
+        self.words.drop()
     }
 }

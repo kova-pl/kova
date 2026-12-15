@@ -373,9 +373,7 @@ static ready_task_t* current_ready_task(void) {
     return task && keel_task_current_exec() == task->rec ? task : NULL;
 }
 
-static uint64_t obs_rotl(uint64_t x, unsigned shift) {
-    return (x << shift) | (x >> (64 - shift));
-}
+static uint64_t obs_rotl(uint64_t x, unsigned shift) { return (x << shift) | (x >> (64 - shift)); }
 
 static void obs_sip_round(uint64_t v[4]) {
     v[0] += v[1];
@@ -530,9 +528,7 @@ void keel_sim_chaos_checkpoint(unsigned points) {
     }
 }
 
-int64_t keel_vthread_worker_index(void) {
-    return current_worker ? (int64_t)current_worker->index : -1;
-}
+int64_t keel_vthread_worker_index(void) { return current_worker ? (int64_t)current_worker->index : -1; }
 
 bool kova_sched_admission_init(admission_t* admission, size_t max_tasks) {
     admission->slots = (keel_cleanup_reserve_t){.lanes = {
@@ -793,9 +789,7 @@ static void flush_wake_batch(void) {
     atomic_fetch_sub_explicit(&sched->in_flight_wakes, count, memory_order_release);
 }
 
-void keel_sched_wake_batch_begin(void) {
-    ++wake_batch.depth;
-}
+void keel_sched_wake_batch_begin(void) { ++wake_batch.depth; }
 
 void keel_sched_wake_batch_end(void) {
     --wake_batch.depth;
@@ -837,9 +831,7 @@ keel_sched_obs_worker_t* keel_ws_sched_obs_worker(keel_ws_sched_t* sched, size_t
     return sched && index < sched->ready.num_workers ? &sched->ready.workers[index].obs : NULL;
 }
 
-keel_sched_obs_worker_t* keel_local_sched_obs_worker(keel_local_sched_t* sched) {
-    return sched ? &sched->obs : NULL;
-}
+keel_sched_obs_worker_t* keel_local_sched_obs_worker(keel_local_sched_t* sched) { return sched ? &sched->obs : NULL; }
 
 bool keel_sched_obs_poll(keel_sched_obs_worker_t* worker, keel_sched_obs_page_t* page,
                          keel_obs_entity_snap_t* out, size_t out_cap) {
@@ -1506,9 +1498,7 @@ keel_coro_slab_stats_t keel_ws_sched_slab_stats(keel_ws_sched_t* sched) {
     return keel_stack_pool_slab_stats(sched ? &sched->ready.stacks : NULL);
 }
 
-size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched) {
-    return sched ? sched->ready.num_workers : 0;
-}
+size_t keel_ws_sched_num_workers(const keel_ws_sched_t* sched) { return sched ? sched->ready.num_workers : 0; }
 
 void keel_ws_sched_set_freeze(keel_ws_sched_t* sched, bool enabled) {
     if (!sched) return;

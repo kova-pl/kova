@@ -442,16 +442,16 @@ fn hir_frontend_lift(st: CompilerState, symbol: String, result_type: i64, block:
 
 fn hir_frontend_begin(statement_buffer: i64) -> Option[HirFrontendCapture] {
     let Some(expressions) = Vec[(String, HirFrontendExpr)].try_owned_with_capacity(0) else { return None }
-    let statements = Vec[HirFrontendStmt].try_owned_with_capacity(0) ?? { expressions.destroy(); return None }
-    let arguments = Vec[HirFrontendArgument].try_owned_with_capacity(0) ?? { expressions.destroy(); statements.destroy(); return None }
+    let statements = Vec[HirFrontendStmt].try_owned_with_capacity(0) ?? { expressions.drop(); return None }
+    let arguments = Vec[HirFrontendArgument].try_owned_with_capacity(0) ?? { expressions.drop(); statements.drop(); return None }
     let blocks = Vec[HirFrontendStmt].try_owned_with_capacity(0) ?? {
-        expressions.destroy(); statements.destroy(); arguments.destroy(); return None
+        expressions.drop(); statements.drop(); arguments.drop(); return None
     }
     let inline = Vec[HirFrontendInlineStmt].try_owned_with_capacity(0) ?? {
-        expressions.destroy(); statements.destroy(); arguments.destroy(); blocks.destroy(); return None
+        expressions.drop(); statements.drop(); arguments.drop(); blocks.drop(); return None
     }
     let matches = Vec[HirFrontendMatchArm].try_owned_with_capacity(0) ?? {
-        expressions.destroy(); statements.destroy(); arguments.destroy(); blocks.destroy(); inline.destroy(); return None
+        expressions.drop(); statements.drop(); arguments.drop(); blocks.drop(); inline.drop(); return None
     }
     return Some(HirFrontendCapture {
         expressions: expressions, arguments: arguments, statements: statements,
@@ -466,12 +466,12 @@ fn hir_frontend_end(capture: HirFrontendCapture) {
     let inline = capture.inline_statements
     let blocks = capture.inline_blocks
     let matches = capture.match_arms
-    expressions.destroy()
-    arguments.destroy()
-    statements.destroy()
-    inline.destroy()
-    blocks.destroy()
-    matches.destroy()
+    expressions.drop()
+    arguments.drop()
+    statements.drop()
+    inline.drop()
+    blocks.drop()
+    matches.drop()
 }
 
 // Translate the resolved source reads to the shared HIR place query. Emit the
@@ -494,9 +494,9 @@ fn hir_frontend_emit_loop_facts(st: CompilerState, capture: HirFrontendCapture, 
 
     let symbol = kir_function_name(st, svec_get(st.fn_names, owner))
     let hir = hir_module(symbol)
-    let types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
-    let element = frontend_hir_type(st, types, type_component(st, array_ty, 0))
-    let array = frontend_hir_type(st, types, array_ty)
+    let mut types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
+    let element = frontend_hir_type(st, mut types, type_component(st, array_ty, 0))
+    let array = frontend_hir_type(st, mut types, array_ty)
     let function = hir_add_fn(hir, symbol, element)
     let func = hir.functions.index_get(function.slot)
     defer hir_destroy_loop_projection(hir, func)
@@ -544,15 +544,15 @@ fn hir_destroy_loop_projection(hir: HirModule, func: HirFn) {
         let args = expr.args
         let fields = expr.arg_fields
         let params = expr.param_types
-        args.destroy()
-        fields.destroy()
-        params.destroy()
+        args.drop()
+        fields.drop()
+        params.drop()
     }
     for ty in hir.types.rows {
         let fields = ty.fields
         let variants = ty.variants
-        fields.destroy()
-        variants.destroy()
+        fields.drop()
+        variants.drop()
     }
     let types = hir.types.rows
     let bindings = func.bindings
@@ -562,14 +562,14 @@ fn hir_destroy_loop_projection(hir: HirModule, func: HirFn) {
     let exprs = hir.exprs
     let stmts = hir.stmts
     let islands = hir.islands
-    types.destroy()
-    bindings.destroy()
-    body.destroy()
-    functions.destroy()
-    bodies.destroy()
-    exprs.destroy()
-    stmts.destroy()
-    islands.destroy()
+    types.drop()
+    bindings.drop()
+    body.drop()
+    functions.drop()
+    bodies.drop()
+    exprs.drop()
+    stmts.drop()
+    islands.drop()
 }
 
 // Resolve semantic types from the parser's interned declarations. Reserve
@@ -647,13 +647,13 @@ fn frontend_hir_kind(st: CompilerState, ty: i64) -> i64 {
     return HIR_TY_DYN_TRAIT
 }
 
-fn frontend_hir_fields(st: CompilerState, types: FrontendHirTypes, owner: HirTypeId,
+fn frontend_hir_fields(st: CompilerState, mut types: FrontendHirTypes, owner: HirTypeId,
                        ty: i64, members: i64, fields: Vec[HirField], pos: i64) {
     let named = is_struct_type(st, ty)
     let infos = if named { ivec_get(aggregate_entry(st, ty), 12) } else { 0 }
     let mut i = 0
     while i < ivec_len(members) {
-        let member = frontend_hir_type(st, types, ivec_get(members, i))
+        let member = frontend_hir_type(st, mut types, ivec_get(members, i))
         if member.slot >= 0 {
             let info = ivec_get(infos, i)
             let field = HirField {
@@ -667,7 +667,7 @@ fn frontend_hir_fields(st: CompilerState, types: FrontendHirTypes, owner: HirTyp
     }
 }
 
-fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> HirTypeId {
+fn frontend_hir_type(st: CompilerState, mut types: FrontendHirTypes, ty: i64) -> HirTypeId {
     if ty < 0 { return HirTypeId { slot: -1 } }
     if let Some(prior) = types.slots.get(ty) { return HirTypeId { slot: prior } }
     let source_kind = aggregate_kind(st, ty)
@@ -693,52 +693,60 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
         row.has_frozen_backing = declaration_in_package(st, ty, "std.mem", "SharedBuffer") &&
             bundled_mem_declaration(st, ivec_get(aggregate_entry(st, ty), 0))
     }
-    let id = hir_add_type(types.table, row)
+    // Reserve the ID for recursive references while constructing the owned row.
+    let id = hir_add_type(mut types.table, hir_type(kind, name))
     let _slot = types.slots.insert(ty, id.slot)
     if source_kind == AGG_ARRAY {
-        row.element = frontend_hir_type(st, types, type_component(st, ty, 0))
+        row.element = frontend_hir_type(st, mut types, type_component(st, ty, 0))
         row.array_len = type_component(st, ty, 1)
     } else if source_kind == AGG_CLOSURE {
-        row.element = frontend_hir_type(st, types, type_component(st, ty, 0))
+        row.element = frontend_hir_type(st, mut types, type_component(st, ty, 0))
     } else if source_kind == AGG_FN {
         let members = member_types(st, ty)
         let params = Vec[HirTypeId].new()
         for i in 2..ivec_len(members) {
-            params.push(frontend_hir_type(st, types, ivec_get(members, i)))
+            params.push(frontend_hir_type(st, mut types, ivec_get(members, i)))
         }
         row.callable = Some(HirCallableType {
-            result: frontend_hir_type(st, types, type_component(st, ty, 0)),
+            result: frontend_hir_type(st, mut types, type_component(st, ty, 0)),
             params: params, effects: function_effects(st, ty),
         })
     } else if qualifier != HIR_REF_NONE || kind == HIR_TY_SLICE || kind == HIR_TY_OPTION || kind == HIR_TY_RESULT {
-        row.element = frontend_hir_type(st, types, type_component(st, ty, 0))
-        if kind == HIR_TY_RESULT { row.second = frontend_hir_type(st, types, type_component(st, ty, 1)) }
+        row.element = frontend_hir_type(st, mut types, type_component(st, ty, 0))
+        if kind == HIR_TY_RESULT { row.second = frontend_hir_type(st, mut types, type_component(st, ty, 1)) }
     } else if kind == HIR_TY_VEC || kind == HIR_TY_UNSAFE_CELL || kind == HIR_TY_MUT_ISLAND ||
         kind == HIR_TY_FROZEN_ISLAND || kind == HIR_TY_SLOT_MAP || kind == HIR_TY_HANDLE {
         let args = aggregate_arguments(st, ty)
-        if ivec_len(args) > 0 { row.element = frontend_hir_type(st, types, ivec_get(args, 0)) }
-        if ivec_len(args) > 1 { row.second = frontend_hir_type(st, types, ivec_get(args, 1)) }
+        if ivec_len(args) > 0 { row.element = frontend_hir_type(st, mut types, ivec_get(args, 0)) }
+        if ivec_len(args) > 1 { row.second = frontend_hir_type(st, mut types, ivec_get(args, 1)) }
     }
-    let _updated = types.table.rows.set(id.slot, row)
     if source_kind == AGG_ENUM {
         let members = member_types(st, ty)
         let mut i = 0
         while i < ivec_len(members) {
             let fields = Vec[HirField].new()
-            frontend_hir_fields(st, types, HirTypeId { slot: -1 }, ty, ivec_get(members, i), fields, ivec_get(aggregate_entry(st, ty), 0))
+            frontend_hir_fields(st, mut types, HirTypeId { slot: -1 }, ty, ivec_get(members, i), fields, ivec_get(aggregate_entry(st, ty), 0))
             row.variants.push(HirVariant { name: svec_get(member_names(st, ty), i), fields: fields })
             i += 1
         }
-    } else if kind == HIR_TY_STRUCT {
+    }
+    let reserved = types.table.rows.replace(id.slot, move row) catch {
+        assert_msg(false, "missing reserved HIR type")
+        return HirTypeId { slot: -1 }
+    }
+    let HirType { fields: move empty_fields, variants: move empty_variants, .. } = move reserved
+    defer empty_fields.drop()
+    empty_variants.drop()
+    if kind == HIR_TY_STRUCT {
         let members = member_types(st, ty)
         let pos = ivec_get(aggregate_entry(st, ty), 0)
-        frontend_hir_fields(st, types, id, ty, members, row.fields, pos)
+        frontend_hir_fields(st, mut types, id, ty, members, empty_fields, pos)
     } else if source_kind == AGG_CLOSURE {
         let members = member_types(st, ty)
         for i in 2..ivec_len(members) {
             hir_add_field(types.table, id, HirField {
                 name: "capture" + i64_text(i - 2),
-                type_id: frontend_hir_type(st, types, ivec_get(members, i)),
+                type_id: frontend_hir_type(st, mut types, ivec_get(members, i)),
                 span_pos: ivec_get(aggregate_entry(st, ty), 0),
             })
         }
@@ -747,14 +755,14 @@ fn frontend_hir_type(st: CompilerState, types: FrontendHirTypes, ty: i64) -> Hir
 }
 
 fn frontend_hir_type_facts(st: CompilerState, ty: i64) -> i64 {
-    let types = frontend_hir_types()
-    defer types.slots.destroy()
-    let id = frontend_hir_type(st, types, ty)
+    let mut types = frontend_hir_types()
+    defer types.slots.drop()
+    let id = frontend_hir_type(st, mut types, ty)
     return hir_modal_type_facts(types.table, id, hir_cfg_vector(types.table.rows.len(), 0))
 }
 
-fn frontend_query_value_facts(st: CompilerState, types: FrontendHirTypes, ty: i64) -> HirValueFacts {
-    let id = frontend_hir_type(st, types, ty)
+fn frontend_query_value_facts(st: CompilerState, mut types: FrontendHirTypes, ty: i64) -> HirValueFacts {
+    let id = frontend_hir_type(st, mut types, ty)
     if id.slot < 0 { return HirValueFacts {} }
     let row = hir_get_type(types.table, id)
     let mut facts = hir_query_value_facts(row)
@@ -772,8 +780,7 @@ fn report_hir_diagnostics(st: CompilerState, diagnostics: Vec[HirDiagnostic]) {
     let mut i = 0
     while i < diagnostics.len() {
         let issue = diagnostics.index_get(i)
-        let message = if str_eq(issue.causal_trace, "") { issue.message } else { issue.message + " (" + issue.causal_trace + ")" }
-        report_error_at(st, issue.pos, issue.code, message)
+        report_error_at_with_trace(st, issue.pos, issue.code, issue.message, issue.causal_trace)
         i += 1
     }
 }
@@ -789,10 +796,10 @@ struct FrontendActivation {
 fn frontend_activation(st: CompilerState, pos: i64, receiver: i64, root_pos: i64,
                        root: i64, result: i64, writable: bool) -> FrontendActivation {
     let hir = hir_module("activation")
-    let types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
-    let unit = frontend_hir_type(st, types, TY_VOID)
-    let receiver_ty = frontend_hir_type(st, types, receiver)
-    let root_ty = frontend_hir_type(st, types, root)
+    let mut types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
+    let unit = frontend_hir_type(st, mut types, TY_VOID)
+    let receiver_ty = frontend_hir_type(st, mut types, receiver)
+    let root_ty = frontend_hir_type(st, mut types, root)
     let world = hir_add_island(hir, HirIsland {
         parent: HirIslandId { slot: -1 }, span_pos: pos,
         mode: if frontend_hir_kind(st, receiver) == HIR_TY_FROZEN_ISLAND { HIR_WORLD_FROZEN_RO } else { HIR_WORLD_LOCAL_MUT },
@@ -811,7 +818,7 @@ fn frontend_activation(st: CompilerState, pos: i64, receiver: i64, root_pos: i64
     scope.island_id = world
     scope.value = hir_var(hir, function, handle, pos)
     scope.binding = binder
-    scope.return_type = frontend_hir_type(st, types, result)
+    scope.return_type = frontend_hir_type(st, mut types, result)
     let _scope = hir_add_stmt(hir, function.body, scope)
     return FrontendActivation {
         hir: hir, types: types, function: function, scope: scope,
@@ -843,8 +850,8 @@ fn frontend_island_operand(hir: HirModule, func: HirFn, ty: HirTypeId, world: Hi
 fn frontend_verify_island_transfer(st: CompilerState, pos: i64, kind: i64, target: i64,
                                    source: i64, result: i64, same_owner: bool, consuming: bool) {
     let hir = hir_module("island transfer")
-    let types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
-    let result_id = frontend_hir_type(st, types, result)
+    let mut types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
+    let result_id = frontend_hir_type(st, mut types, result)
     let id = hir_add_fn(hir, "island transfer", result_id)
     let func = hir.functions.index_get(id.slot)
     let destination = hir_add_island(hir, HirIsland {
@@ -856,12 +863,12 @@ fn frontend_verify_island_transfer(st: CompilerState, pos: i64, kind: i64, targe
             mode: if frontend_hir_kind(st, source) == HIR_TY_FROZEN_ISLAND { HIR_WORLD_FROZEN_RO } else { HIR_WORLD_LOCAL_MUT },
         })
     }
-    let from = frontend_island_operand(hir, func, frontend_hir_type(st, types, source), origin, pos, "source", consuming)
+    let from = frontend_island_operand(hir, func, frontend_hir_type(st, mut types, source), origin, pos, "source", consuming)
     let mut operation = hir_expr(kind, result_id, pos)
     if kind == HIR_EXPR_FREEZE {
         operation.operand = from
     } else {
-        operation.operand = frontend_island_operand(hir, func, frontend_hir_type(st, types, target), destination, pos, "destination", false)
+        operation.operand = frontend_island_operand(hir, func, frontend_hir_type(st, mut types, target), destination, pos, "destination", false)
         operation.right = from
     }
     let mut ret = hir_stmt(HIR_STMT_RETURN, pos)
@@ -876,13 +883,13 @@ fn frontend_verify_island_transfer(st: CompilerState, pos: i64, kind: i64, targe
 
 // Parser places contain a binding slot, followed by field token/type pairs.
 // The solver compares the projection tree while both receiver loans are live.
-fn frontend_projection(st: CompilerState, hir: HirModule, types: FrontendHirTypes, func: HirFn,
+fn frontend_projection(st: CompilerState, hir: HirModule, mut types: FrontendHirTypes, func: HirFn,
                        root: HirBindingId, place: i64, pos: i64) -> HirExprId {
     let mut subject = hir_var(hir, func, root, pos)
     let mut i = 1
     while i < ivec_len(place) {
         let field = ivec_get(place, i)
-        let ty = frontend_hir_type(st, types, ivec_get(place, i + 1))
+        let ty = frontend_hir_type(st, mut types, ivec_get(place, i + 1))
         let mut projected = hir_expr(HIR_EXPR_FIELD, ty, field)
         projected.operand = subject
         projected.text = token_text(st, field)
@@ -928,17 +935,17 @@ fn verify_receiver_projections(st: CompilerState, prior: i64, current: i64, pos:
         field += 2
     }
     let hir = hir_module("mut self projections")
-    let types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
-    let unit = frontend_hir_type(st, types, TY_VOID)
+    let mut types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
+    let unit = frontend_hir_type(st, mut types, TY_VOID)
     let id = hir_add_fn(hir, "mut self projections", unit)
     let func = hir.functions.index_get(id.slot)
     let root = hir_add_binding(func, HirBinding {
-        name: "self", type_id: frontend_hir_type(st, types, var_type(st, binding)), span_pos: pos,
+        name: "self", type_id: frontend_hir_type(st, mut types, var_type(st, binding)), span_pos: pos,
         is_param: true, is_mut: true, is_mut_self: true, is_borrowed: true,
     })
     let mut call = hir_expr(HIR_EXPR_METHOD_CALL, unit, pos)
-    call.operand = frontend_projection(st, hir, types, func, root, prior, pos)
-    call.args.push(frontend_projection(st, hir, types, func, root, current, pos))
+    call.operand = frontend_projection(st, hir, mut types, func, root, prior, pos)
+    call.args.push(frontend_projection(st, hir, mut types, func, root, current, pos))
     let mut use = hir_stmt(HIR_STMT_EXPR, pos)
     use.value = hir_add_expr(hir, call)
     let _call = hir_add_stmt(hir, func.body, use)

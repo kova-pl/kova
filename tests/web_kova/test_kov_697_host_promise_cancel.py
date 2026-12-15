@@ -51,8 +51,8 @@ class TestKov697HostPromiseCancel(unittest.TestCase):
         self.assertEqual(ctx5.exception.code, "KC3_0005")
 
     def test_six_exit_outcomes_lifo_cleanup_late_write_suppression_and_webcrypto(self) -> None:
-        rt_url = json.dumps((ROOT / "std/web/host_async_runtime.mjs").as_uri())
-        esm_url = json.dumps((ROOT / "std/web/esm_runtime.mjs").as_uri())
+        rt_url = json.dumps((ROOT / "runtime/web/host_async_runtime.mjs").as_uri())
+        esm_url = json.dumps((ROOT / "runtime/web/esm_runtime.mjs").as_uri())
         js = f"""
 import {{ runStructuredAsync, SingleWriterBox, webHostCaps }} from {rt_url};
 import {{ Ok, Err, trap }} from {esm_url};

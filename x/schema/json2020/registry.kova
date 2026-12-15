@@ -1,0 +1,528 @@
+//! Parsed schema resources, anchors, and registry lookup.
+
+package x.schema.json2020
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+
+struct SchemaResource {
+    uri: String,
+    node: i64,
+}
+
+struct SchemaAnchor {
+    uri: String,
+    name: String,
+    node: i64,
+}
+
+struct SchemaLocation {
+    doc: i64,
+    node: i64,
+    pointer: String,
+    base: String,
+}
+
+struct SchemaDocument {
+    doc: JsonDocument,
+    bases: Vec[String],
+    pointers: Vec[String],
+    resources: Vec[SchemaResource],
+    anchors: Vec[SchemaAnchor],
+    dynamic_anchors: Vec[SchemaAnchor],
+    root_uri: String,
+}
+
+@unique
+pub struct SchemaRegistry {
+    docs: Vec[SchemaDocument],
+    next_uri: i64,
+}
+
+pub type Engine = SchemaRegistry
+pub type Validator = SchemaRegistry
+pub type JsonSchemaEngine = SchemaRegistry
+pub type JsonSchemaValidator = SchemaRegistry
+
+impl SchemaRegistry {
+    pub fn create() -> SchemaRegistry {
+        return SchemaRegistry {
+            docs: Vec[SchemaDocument].new(),
+            next_uri: 0,
+        }
+    }
+
+    pub fn add(mut self, schema_text: String) -> Result[String, SchemaError] {
+        return self.add_at("", schema_text)
+    }
+
+    // retrieval_uri supplies a base for schemas that omit a root $id.
+    pub fn add_at(
+        mut self,
+        retrieval_uri: String,
+        schema_text: String,
+    ) -> Result[String, SchemaError] {
+        if uri_fragment_offset(retrieval_uri) >= 0 {
+            return Err(SchemaError.InvalidId(retrieval_uri))
+        }
+        let document = try parse_json(schema_text)
+        let base = if retrieval_uri == "" {
+            generated_uri(self.next_uri)
+        } else {
+            retrieval_uri
+        }
+        let parsed = try index_schema_document(self.view(), move document, base)
+        self.next_uri += 1
+        let uri = parsed.root_uri
+        self.docs.push(move parsed)
+        return Ok(uri)
+    }
+
+    pub fn document_count(self) -> i64 {
+        return self.docs.len()
+    }
+
+    pub fn validate(self, schema_uri: String, instance_json: String,
+    ) -> Result[ValidationReport, SchemaError] {
+        return validate_instance_with_limits(
+            self.view(),
+            schema_uri,
+            instance_json,
+            ValidationLimits.defaults(),
+        )
+    }
+
+    pub fn validate_limited(self, schema_uri: String, instance_json: String,
+        limits: ValidationLimits,
+    ) -> Result[ValidationReport, SchemaError] {
+        return validate_instance_with_limits(self.view(), schema_uri, instance_json, limits)
+    }
+
+    fn view(self) -> RegistryView { return RegistryView { docs: self.docs.as_slice() } }
+
+    pub fn contains(self, uri: String) -> bool {
+        return match self.view().find_resource(uri_strip_fragment(uri)) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+}
+
+impl Drop for SchemaRegistry {
+    fn drop(move self) -> void {
+        let SchemaRegistry { docs: move docs,..} = move self
+        let mut owned = move docs
+        while let Some(move document) = owned.pop() {
+            let SchemaDocument { doc: move doc, bases: move bases, pointers: move pointers,
+                resources: move resources,
+                anchors: move anchors,
+                dynamic_anchors: move dynamic_anchors,
+                ..,
+            } = move document
+            doc.drop()
+            bases.drop()
+            pointers.drop()
+            resources.drop()
+            anchors.drop()
+            dynamic_anchors.drop()
+        }
+        owned.drop()
+    }
+}
+
+struct RegistryView {
+    docs: []SchemaDocument,
+}
+
+impl RegistryView {
+    fn find_resource(self, uri: String) -> Option[SchemaLocation] {
+        let mut doc_index = 0
+        while doc_index < self.docs.len() {
+            let mut index = 0
+            while index < self.docs[doc_index].resources.len() {
+                let resource = self.docs[doc_index].resources.index_get(index)
+                if resource.uri == uri {
+                    return Some(SchemaLocation {
+                        doc: doc_index,
+                        node: resource.node,
+                        pointer: self.docs[doc_index].pointers.index_get(resource.node),
+                        base: self.docs[doc_index].bases.index_get(resource.node),
+                    })
+                }
+                index += 1
+            }
+            doc_index += 1
+        }
+        return None
+    }
+
+    fn find_anchor(self, uri: String, name: String) -> Option[SchemaLocation] {
+        let mut doc_index = 0
+        while doc_index < self.docs.len() {
+            let mut index = 0
+            while index < self.docs[doc_index].anchors.len() {
+                let anchor = self.docs[doc_index].anchors.index_get(index)
+                if anchor.uri == uri && anchor.name == name {
+                    return Some(SchemaLocation {
+                        doc: doc_index,
+                        node: anchor.node,
+                        pointer: self.docs[doc_index].pointers.index_get(anchor.node),
+                        base: self.docs[doc_index].bases.index_get(anchor.node),
+                    })
+                }
+                index += 1
+            }
+            doc_index += 1
+        }
+        return None
+    }
+
+    fn find_dynamic_anchor(self, uri: String, name: String) -> Option[SchemaLocation] {
+        let mut doc_index = 0
+        while doc_index < self.docs.len() {
+            let mut index = 0
+            while index < self.docs[doc_index].dynamic_anchors.len() {
+                let anchor = self.docs[doc_index].dynamic_anchors.index_get(index)
+                if anchor.uri == uri && anchor.name == name {
+                    return Some(SchemaLocation {
+                        doc: doc_index,
+                        node: anchor.node,
+                        pointer: self.docs[doc_index].pointers.index_get(anchor.node),
+                        base: self.docs[doc_index].bases.index_get(anchor.node),
+                    })
+                }
+                index += 1
+            }
+            doc_index += 1
+        }
+        return None
+    }
+
+}
+
+fn anchor_exists(mut anchors: Vec[SchemaAnchor], uri: String, name: String) -> bool {
+    let mut index = 0
+    while index < anchors.len() {
+        let anchor = anchors[index]
+        if anchor.uri == uri && anchor.name == name {
+            return true
+        }
+        index += 1
+    }
+    return false
+}
+
+fn add_resource(mut resources: Vec[SchemaResource], uri: String,
+    node: i64,
+) -> Result[void, SchemaError] {
+    let mut index = 0
+    while index < resources.len() {
+        let resource = resources[index]
+        if resource.uri == uri {
+            if resource.node == node {
+                return Ok(void)
+            }
+            return Err(SchemaError.DuplicateId(uri))
+        }
+        index += 1
+    }
+    resources.push(SchemaResource { uri: uri, node: node })
+    return Ok(void)
+}
+
+fn add_anchor(mut anchors: Vec[SchemaAnchor], uri: String, name: String,
+    node: i64,
+) -> Result[void, SchemaError] {
+    if anchor_exists(mut anchors, uri, name) {
+        return Err(SchemaError.InvalidAnchor(name))
+    }
+    anchors.push(SchemaAnchor { uri: uri, name: name, node: node })
+    return Ok(void)
+}
+
+fn schema_child_array(schema: JsonView, node: i64, keyword: String,
+    base: String, pointer: String, mut bases: Vec[String], mut pointers: Vec[String],
+    mut resources: Vec[SchemaResource], mut anchors: Vec[SchemaAnchor],
+    mut dynamic_anchors: Vec[SchemaAnchor],
+) -> Result[void, SchemaError] {
+    let Some(child_array) = schema.object_member(node, keyword) else { return Ok(void) }
+    if !schema.is_array(child_array) {
+        return Err(SchemaError.InvalidSchema(keyword + " must be an array"))
+    }
+    let mut index = 0
+    while index < schema.array_len(child_array) {
+        let Some(child) = schema.array_at(child_array, index) else {
+            return Err(SchemaError.InvalidSchema(keyword + " contains an invalid schema"))
+        }
+        try index_schema_node(schema, child, base,
+            pointer_child(pointer_child(pointer, keyword), fmt_count(index)),
+            mut bases, mut pointers, mut resources, mut anchors, mut dynamic_anchors,
+        )
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn schema_child_map(schema: JsonView, node: i64, keyword: String,
+    base: String, pointer: String, mut bases: Vec[String], mut pointers: Vec[String],
+    mut resources: Vec[SchemaResource], mut anchors: Vec[SchemaAnchor],
+    mut dynamic_anchors: Vec[SchemaAnchor],
+) -> Result[void, SchemaError] {
+    let Some(child_map) = schema.object_member(node, keyword) else { return Ok(void) }
+    if !schema.is_object(child_map) {
+        return Err(SchemaError.InvalidSchema(keyword + " must be an object"))
+    }
+    let map_pointer = pointer_child(pointer, keyword)
+    let mut index = 0
+    while index < schema.object_len(child_map) {
+        let Some(name) = schema.object_key_at(child_map, index) else {
+            return Err(SchemaError.InvalidSchema(keyword + " contains an invalid schema"))
+        }
+        let Some(child) = schema.object_value_at(child_map, index) else {
+            return Err(SchemaError.InvalidSchema(keyword + " contains an invalid schema"))
+        }
+        try index_schema_node(schema, child, base, pointer_child(map_pointer, name),
+            mut bases, mut pointers, mut resources, mut anchors, mut dynamic_anchors,
+        )
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn schema_child_one(schema: JsonView, node: i64, keyword: String,
+    base: String, pointer: String, mut bases: Vec[String], mut pointers: Vec[String],
+    mut resources: Vec[SchemaResource], mut anchors: Vec[SchemaAnchor],
+    mut dynamic_anchors: Vec[SchemaAnchor],
+) -> Result[void, SchemaError] {
+    let Some(child) = schema.object_member(node, keyword) else { return Ok(void) }
+    return index_schema_node(schema, child, base, pointer_child(pointer, keyword),
+        mut bases, mut pointers, mut resources, mut anchors, mut dynamic_anchors,
+    )
+}
+
+fn fmt_count(index: i64) -> String {
+    return fmt_i64(index)
+}
+
+fn index_schema_node(schema: JsonView, node: i64, parent_base: String,
+    pointer: String, mut bases: Vec[String], mut pointers: Vec[String],
+    mut resources: Vec[SchemaResource], mut anchors: Vec[SchemaAnchor],
+    mut dynamic_anchors: Vec[SchemaAnchor],
+) -> Result[void, SchemaError] {
+    if !schema.is_object(node) && schema.kind_at(node) != 1 {
+        return Err(SchemaError.InvalidSchema("schema must be an object or boolean at " + pointer))
+    }
+    let mut base = parent_base
+    if schema.is_object(node) {
+        let id_node = schema.object_member(node, "$id")
+        if let Some(id_node) = id_node {
+            if !schema.is_string(id_node) {
+                return Err(SchemaError.InvalidSchema("$id must be a string"))
+            }
+            let raw = schema.text_at(id_node)
+            let hash = uri_fragment_offset(raw)
+            if hash >= 0 && hash + 1 < byte_len(raw) {
+                return Err(SchemaError.InvalidId(raw))
+            }
+            let id = uri_strip_fragment(raw)
+            base = uri_resolve(parent_base, id)
+            try add_resource(mut resources, base, node)
+        }
+    }
+    let stored = base
+    let location = pointer
+    bases.set(node, stored)
+    pointers.set(node, location)
+    if !schema.is_object(node) {
+        return Ok(void)
+    }
+    try check_dialect(schema, node)
+    let anchor_node = schema.object_member(node, "$anchor")
+    if let Some(anchor_node) = anchor_node {
+        if !schema.is_string(anchor_node) {
+            return Err(SchemaError.InvalidAnchor(""))
+        }
+        let name = try uri_anchor_name(schema.text_at(anchor_node))
+        try add_anchor(mut anchors, base, name, node)
+    }
+    let dynamic_node = schema.object_member(node, "$dynamicAnchor")
+    if let Some(dynamic_node) = dynamic_node {
+        if !schema.is_string(dynamic_node) {
+            return Err(SchemaError.InvalidAnchor(""))
+        }
+        let name = try uri_anchor_name(schema.text_at(dynamic_node))
+        if !anchor_exists(mut anchors, base, name) {
+            try add_anchor(mut anchors, base, name, node)
+        }
+        try add_anchor(mut dynamic_anchors, base, name, node)
+    }
+
+    try schema_child_map(schema, node, "$defs", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_map(schema, node, "properties", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_map(schema, node, "patternProperties", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_map(schema, node, "dependentSchemas", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema,
+        node,
+        "additionalProperties",
+        base,
+        pointer,
+        mut bases,
+        mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema, node, "propertyNames", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema, node, "items", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema, node, "contains", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema, node, "not", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema, node, "if", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema, node, "then", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema, node, "else", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema,
+        node,
+        "unevaluatedProperties",
+        base,
+        pointer,
+        mut bases,
+        mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_one(schema, node, "unevaluatedItems", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_array(schema, node, "allOf", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_array(schema, node, "anyOf", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_array(schema, node, "oneOf", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    try schema_child_array(schema, node, "prefixItems", base, pointer, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    return Ok(void)
+}
+
+fn index_schema_document(registry: RegistryView, move document: JsonDocument,
+    base: String,
+) -> Result[SchemaDocument, SchemaError] {
+    let count = document.nodes.len()
+    let mut bases = Vec[String].with_capacity(count)
+    let mut pointers = Vec[String].with_capacity(count)
+    let mut resources = Vec[SchemaResource].new()
+    let mut anchors = Vec[SchemaAnchor].new()
+    let mut dynamic_anchors = Vec[SchemaAnchor].new()
+    let root = document.root
+    build_index(registry, document.view(), root, base, mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    ) catch error {
+        document.drop()
+        bases.drop()
+        pointers.drop()
+        resources.drop()
+        anchors.drop()
+        dynamic_anchors.drop()
+        return Err(error)
+    }
+    let root_uri = bases[root]
+    return Ok(SchemaDocument {
+        doc: move document,
+        bases: move bases,
+        pointers: move pointers,
+        resources: move resources,
+        anchors: move anchors,
+        dynamic_anchors: move dynamic_anchors,
+        root_uri: root_uri,
+    })
+}
+
+fn build_index(registry: RegistryView, document: JsonView, root: i64, base: String,
+    mut bases: Vec[String], mut pointers: Vec[String], mut resources: Vec[SchemaResource],
+    mut anchors: Vec[SchemaAnchor], mut dynamic_anchors: Vec[SchemaAnchor],
+) -> Result[void, SchemaError] {
+    let count = document.nodes.len()
+    let mut index = 0
+    while index < count {
+        bases.push("")
+        pointers.push("")
+        index += 1
+    }
+    try add_resource(mut resources, base, root)
+    try index_schema_node(document, root, base, "", mut bases, mut pointers,
+        mut resources, mut anchors, mut dynamic_anchors,
+    )
+    fill_metadata(document, root, base, "", mut bases, mut pointers)
+    index = 0
+    while index < resources.len() {
+        let resource = resources[index]
+        if registry.find_resource(resource.uri) != None {
+            return Err(SchemaError.DuplicateId(resource.uri))
+        }
+        index += 1
+    }
+    return Ok(void)
+}
+
+fn fill_metadata(document: JsonView, node: i64, inherited_base: String,
+    pointer: String, mut bases: Vec[String], mut pointers: Vec[String],
+) -> void {
+    let stored_base = bases[node]
+    let base = if stored_base == "" { inherited_base } else { stored_base }
+    let stored = base
+    let location = pointer
+    bases.set(node, stored)
+    pointers.set(node, location)
+    if document.is_object(node) {
+        let mut index = 0
+        while index < document.object_len(node) {
+            let Some(key) = document.object_key_at(node, index) else { break }
+            let Some(child) = document.object_value_at(node, index) else { break }
+            fill_metadata(
+                document,
+                child,
+                base,
+                pointer_child(pointer, key),
+                mut bases,
+                mut pointers,
+            )
+            index += 1
+        }
+    } else if document.is_array(node) {
+        let mut index = 0
+        while index < document.array_len(node) {
+            let Some(child) = document.array_at(node, index) else { break }
+            fill_metadata(
+                document,
+                child,
+                base,
+                pointer_index(pointer, index),
+                mut bases,
+                mut pointers,
+            )
+            index += 1
+        }
+    }
+}

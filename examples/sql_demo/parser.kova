@@ -2,9 +2,8 @@
 
 package sql_demo.sql
 
-import std.collections.{Vec}
 import std.encoding.{ByteString}
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.text.{byte_at, byte_slice, to_lower}
 
 fn is_ident_start(ch: i64) -> bool {
@@ -74,9 +73,9 @@ fn sql_part(name: String) -> SqlPart {
 struct SqlPlan {
     command: SqlCommand,
     table: String,
-    fields: Vec[SqlPart],
-    filters: Vec[SqlPart],
-    parameters: Vec[i64],
+    fields: SqlVec[SqlPart],
+    filters: SqlVec[SqlPart],
+    parameters: SqlVec[i64],
     order_by: String,
     descending: bool,
     if_not_exists: bool,
@@ -98,7 +97,7 @@ struct SqlParser {
     source: String,
     bytes: ByteString,
     pos: i64,
-    parameters: Vec[i64],
+    parameters: SqlVec[i64],
     highest: i64,
 }
 
@@ -164,8 +163,8 @@ impl SqlParser {
     }
 
     fn text(mut self) -> Result[SqlExpr, SqlErr] {
-        let buffer = ByteBuffer.create() catch { return Err(sql_error("out of memory")) }
-        defer buffer.destroy()
+        let mut buffer = Bytes.new()
+        defer buffer.drop()
         while true {
             let ch = self.peek()
             if ch <= 0 { return Err(sql_error("unterminated SQL text literal")) }
@@ -253,7 +252,7 @@ impl SqlParser {
         return Err(sql_error("expected SQL comparison operator"))
     }
 
-    fn names(mut self, fields: Vec[SqlPart]) -> Result[void, SqlErr] {
+    fn names(mut self, fields: SqlVec[SqlPart]) -> Result[void, SqlErr] {
         while true {
             fields.push(sql_part(try self.name()))
             if !self.token(44) { return Ok(void) }
@@ -261,7 +260,7 @@ impl SqlParser {
         return Ok(void)
     }
 
-    fn filters(mut self, filters: Vec[SqlPart]) -> Result[void, SqlErr] {
+    fn filters(mut self, filters: SqlVec[SqlPart]) -> Result[void, SqlErr] {
         if !self.keyword("where") { return Ok(void) }
         while true {
             let mut part = sql_part(try self.name())
@@ -365,9 +364,12 @@ impl SqlParser {
 }
 
 fn sql_parse(source: String) -> Result[SqlPlan, SqlErr] {
+    let parameters = try sql_vector[i64](0)
+    let mut keep = false
+    defer { if !keep { parameters.drop() } }
     let mut parser = SqlParser {
         source: source, bytes: ByteString.from_str(source), pos: 0,
-        parameters: Vec[i64].new(), highest: 0,
+        parameters: parameters, highest: 0,
     }
     let command = if parser.keyword("create") { SqlCommand.Create }
         else if parser.keyword("insert") { SqlCommand.Insert }
@@ -378,8 +380,12 @@ fn sql_parse(source: String) -> Result[SqlPlan, SqlErr] {
         else if parser.keyword("commit") { SqlCommand.Commit }
         else if parser.keyword("rollback") { SqlCommand.Rollback }
         else { return Err(sql_error("unsupported SQL statement")) }
+    let fields = try sql_vector[SqlPart](0)
+    defer { if !keep { fields.drop() } }
+    let filters = try sql_vector[SqlPart](0)
+    defer { if !keep { filters.drop() } }
     let empty = SqlPlan {
-        command: command, table: "", fields: Vec[SqlPart].new(), filters: Vec[SqlPart].new(),
+        command: command, table: "", fields: fields, filters: filters,
         parameters: parser.parameters, order_by: "", descending: false, if_not_exists: false,
         limit: 9223372036854775807,
     }
@@ -394,5 +400,14 @@ fn sql_parse(source: String) -> Result[SqlPlan, SqlErr] {
     parser.token(59)
     parser.skip_space()
     if parser.peek() > 0 { return Err(sql_error("unexpected SQL after statement")) }
+    keep = true
     return Ok(plan)
+}
+
+impl SqlPlan {
+    fn destroy(self) -> void {
+        self.parameters.drop()
+        self.fields.drop()
+        self.filters.drop()
+    }
 }

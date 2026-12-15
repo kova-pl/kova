@@ -23,7 +23,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools" / "hir_facts"))
 import source_to_hir_cfg_extractor as hir_facts  # noqa: E402
 
-RUNTIME_SRC_PATH = ROOT / "std" / "web" / "esm_runtime.mjs"
+RUNTIME_SRC_PATH = ROOT / "runtime" / "web" / "esm_runtime.mjs"
 
 
 class EsmCompileError(Exception):

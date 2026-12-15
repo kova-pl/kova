@@ -1,9 +1,10 @@
 package issue_77_cmap
 
+import std.time.{Deadline}
 import std.collections.{HashKey}
 import std.collections.cmap.{ComputeError, ConcurrentMap}
 import std.mem.{__alloc_state, __free_state}
-import std.os.{exit}
+import std.process.{exit}
 import std.task.{TaskMgr, monotonic_now_ns}
 
 @no_suspend
@@ -18,7 +19,7 @@ const SEQ_CST: i32 = 4
 const TIMEOUT_NS: i64 = 10000000000
 
 fn join_before(tasks: TaskMgr, deadline: i64) -> void {
-    if !tasks.join(deadline) {
+    if !tasks.join(Deadline.at_ns(deadline)) {
         // Destruction waits for every worker and would hang on a deadlock.
         println("concurrent map workers failed to finish before the deadline")
         exit(1)
@@ -221,12 +222,14 @@ fn only_writes_to_the_observed_shard_cause_a_conflict() -> void {
 }
 
 pub struct ReentrantKey {
-    on_equal: Option[fn() -> void],
+    on_equal: Option[@no_suspend fn() -> void],
 }
 
 impl HashKey for ReentrantKey {
+    @no_suspend
     pub fn hash(self) -> i64 { return 0 }
 
+    @no_suspend
     @io
     pub fn equal(self, other: ReentrantKey) -> bool {
         if let Some(on_equal) = other.on_equal { on_equal() }
@@ -234,23 +237,30 @@ impl HashKey for ReentrantKey {
     }
 }
 
-@test("same-key reentry during lookup can read and write without locking the callback")
-fn same_key_reentry_during_lookup_can_read_and_write_without_locking_the_callback() -> void {
+@test("same-key reads and writes can complete during equality")
+fn same_key_reads_and_writes_can_complete_during_equality() -> void {
     let map = ConcurrentMap[ReentrantKey, i64].with_shards(1)
     defer map.destroy()
     let tasks = TaskMgr.isolated(1, 2)
     defer tasks.destroy()
     let key = ReentrantKey { on_equal: None }
     let _ = map.insert(key, 10)
+    // Equality cannot suspend. Rendezvous with the caller to exercise the
+    // same shard while the lookup is still inside the equality callback.
+    let phase = Counter.create()
+    defer phase.destroy()
+    let deadline = monotonic_now_ns() + TIMEOUT_NS
     let spawned = tasks.spawn(move || {
         let reading = ReentrantKey { on_equal: Some(move || {
-            assert_eq(map.get_cloned(key) ?? -1, 10)
+            phase.bump()
+            phase.wait_for(2, deadline)
         }) }
         let read = map.compute[i64](reading, |old| { return Ok(old) })
         assert(match read { Ok(Some(value)) => value == 10, _ => false })
 
         let writing = ReentrantKey { on_equal: Some(move || {
-            assert_eq(map.insert(key, 20) ?? -1, 10)
+            phase.bump()
+            phase.wait_for(4, deadline)
         }) }
         let stale = map.compute[i64](writing, |old| {
             assert_eq(old ?? -1, 10)
@@ -260,6 +270,12 @@ fn same_key_reentry_during_lookup_can_read_and_write_without_locking_the_callbac
         assert_eq(map.get_cloned(key) ?? -1, 20)
     })
     assert(match spawned { Ok(_) => true, Err(_) => false })
-    join_before(tasks, monotonic_now_ns() + TIMEOUT_NS)
+    phase.wait_for(1, deadline)
+    assert_eq(map.get_cloned(key) ?? -1, 10)
+    phase.bump()
+    phase.wait_for(3, deadline)
+    assert_eq(map.insert(key, 20) ?? -1, 10)
+    phase.bump()
+    join_before(tasks, deadline)
     assert_eq(map.get_cloned(key) ?? -1, 20)
 }

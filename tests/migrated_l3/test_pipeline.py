@@ -56,7 +56,9 @@ def read(path: Path) -> str:
 class Case(unittest.TestCase):
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix='keel-pipeline-py-')
+        self.tmp = tempfile.TemporaryDirectory(
+            prefix='keel-pipeline-py-', ignore_cleanup_errors=(os.name == "nt")
+        )
         self.work = Path(self.tmp.name)
         self.source_dir = self.work
         self.executable = compiler()
@@ -216,6 +218,10 @@ class PhaseEvidenceTests(Case):
 
     def test_project_default_dag_builds_and_ejects(self) -> None:
         root = self.project('hello_pkg')
+        self.assertEqual(
+            read(root / 'src' / 'main.kova'),
+            'package hello_pkg\n\nfn main() {\n    println("Hello from hello_pkg!")\n}\n',
+        )
         manifest = read(root / 'mod.kova')
         self.assertIn('name: "hello_pkg"', manifest)
         self.assertIn('fingerprint:', manifest)
@@ -577,28 +583,41 @@ class ProgramExecutionTests(Case):
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, 'cleanup\ntail\ntail\n')
-    TEMPLATE = 'fn once(x: i64, counter: []mut i64) -> i64 {\n    counter[0] += 1\n    print_i64(x)\n    return x\n}\nfn main() -> i64 {\n    let counter: []mut i64 = [0]\n    let values = f"{{{once(1, counter)}{once(2, counter):X}}} {1.25:.1f} {-0.0} {"a\\"b":?} {\'界\'}"\n    println(values)\n    println(f"{0.0 / 0.0} {1.0 / 0.0}")\n    assert_eq(counter[0], 2)\n    let input = "a\'; b"\n    let query = sql"SELECT x FROM t WHERE name = {input} AND id = {42}"\n    println(query.sql)\n    assert_eq(query.params.len(), 2)\n    match query.params[0] {\n        SqlParam.Text(value) => { println(value) },\n        _ => { return 1 },\n    };\n    let cmdline = cmd"git -C {input} status"\n    println(cmdline.program)\n    assert_eq(cmdline.argv.len(), 3)\n    println(cmdline.argv[1])\n    log"event={once(9, counter)} {once(8, counter)}"\n    println(f"calls={counter[0]}")\n    return 0\n}\n'
 
-    def test_tagged_template_rendering_and_log_hole_counts(self) -> None:
-        source = self.source('templates.kova', self.TEMPLATE)
-        disabled, _ = self.build_and_run(source)
-        self.assertEqual(disabled.returncode, 0, disabled.stderr)
-        self.assertIn('{12} 1.2 -0.0 "a\\"b" 界', disabled.stdout)
-        self.assertIn('SELECT x FROM t WHERE name = $1 AND id = $2', disabled.stdout)
-        self.assertIn("a'; b\ngit\na'; b", disabled.stdout)
-        self.assertIn('nan inf', disabled.stdout)
-        self.assertTrue(disabled.stdout.endswith('calls=2\n'), disabled.stdout)
-        self.assertNotIn('event=', disabled.stdout)
-        enabled_env = {**self.env, 'KEEL_LOG': '1'}
-        enabled, _ = self.build_and_run(source, env=enabled_env)
-        self.assertEqual(enabled.returncode, 0, enabled.stderr)
-        self.assertTrue(enabled.stdout.endswith('9\n8\nevent=9 8\ncalls=4\n'), enabled.stdout)
-        for name, program, code in (('display', 'struct Value {} fn f(v: Value) { let s = f"{v}" }', 'E0833'), ('alloc', '@no_alloc\nfn f() { let s = f"text" }', 'E0834'), ('sql-comment', 'fn f() { let x = sql"SELECT 1 -- {42}" }', 'E0835'), ('sql-empty', 'fn f() { let x = sql" " }', 'E0835'), ('cmd', 'fn f() { let x = cmd"{42}" }', 'E0836')):
+    def test_formatted_template_rendering_and_types(self) -> None:
+        source = self.source('templates.kova', r"""
+fn once(x: i64, counter: []mut i64) -> i64 {
+    counter[0] += 1
+    print_i64(x)
+    return x
+}
+fn main() -> i64 {
+    let counter: []mut i64 = [0]
+    let values = f"{{{once(1, counter)}{once(2, counter):X}}} {1.25:.1f} {-0.0} {"a\"b":?} {'界'}"
+    println(values)
+    println(f"{0.0 / 0.0} {1.0 / 0.0}")
+    assert_eq(counter[0], 2)
+    println(f"calls={counter[0]}")
+    return 0
+}
+""")
+        run, _ = self.build_and_run(source)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn(r'{12} 1.2 -0.0 "a\"b" 界', run.stdout)
+        self.assertIn('nan inf', run.stdout)
+        self.assertTrue(run.stdout.endswith('calls=2\n'), run.stdout)
+        for name, program, code in (
+            ('display', 'struct Value {} fn f(v: Value) { let s = f"{v}" }', 'E0833'),
+            ('alloc', '@no_alloc\nfn f() { let s = f"text" }', 'E0834'),
+            ('sql', 'fn f() { let x = sql"SELECT 1 -- {42}" }', 'E0920'),
+            ('cmd', 'fn f() { let x = cmd"{42}" }', 'E0920'),
+            ('log', 'fn f() { log"message" }', 'E0920'),
+        ):
             path = self.source(f'template-{name}.kova', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), name)
 
     def test_structural_patterns_execute_and_diagnose(self) -> None:
-        source = self.source('patterns.kova', 'struct Point { x: i64, y: i64 }\nenum Shape { Left(i64), Right(i64) }\n@unique\nstruct Ticket { value: i64 }\nimpl Ticket { fn destroy(self) {} }\nstruct Holder { ticket: Ticket }\n@no_suspend\nfn no() -> bool { return false }\nfn packet(data: []u8) -> i64 {\n    return match data {\n        [magic: 4, ver, len: 2, ..rest] =>\n            (magic[0] as i64) + (ver as i64) + (len[1] as i64) + rest.len(),\n        [] => 0,\n        [head, .., last] => (head as i64) + (last as i64),\n        [_] => 1,\n    }\n}\nfn main() -> i64 {\n    let p = Point { x: 5, y: 6 }\n    let Point { x: a, y } = p\n    assert_eq(a + y, 11)\n    let value = match Shape.Right(7) {\n        Shape.Left(n) | Shape.Right(n) => n,\n    };\n    assert_eq(value, 7)\n    let candidate = Holder { ticket: Ticket { value: 43 } }\n    let guarded = match candidate {\n        Holder { ticket: move first } if no() => { first.destroy(); 0 },\n        Holder { ticket: move next } => { let n = next.value; next.destroy(); n },\n    };\n    assert_eq(guarded, 43)\n    let data: []u8 = [1, 2, 3, 4, 5, 6, 7, 8]\n    assert_eq(packet(data), 14)\n    if let [first, .., last] = "AZ" {\n        assert_eq((first as i64) + (last as i64), 155)\n    } else { return 1 }\n    let suffix = match "abcdef" {\n        [left: 2, ..middle, end: 2] => left + middle + end,\n        _ => "missing",\n    };\n    println(suffix)\n    return 0\n}\n')
+        source = self.source('patterns.kova', 'struct Point { x: i64, y: i64 }\nenum Shape { Left(i64), Right(i64) }\n@unique\nstruct Ticket { value: i64 }\nimpl Drop for Ticket { fn drop(move self) {} }\nstruct Holder { ticket: Ticket }\n@no_suspend\nfn no() -> bool { return false }\nfn packet(data: []u8) -> i64 {\n    return match data {\n        [magic: 4, ver, len: 2, ..rest] =>\n            (magic[0] as i64) + (ver as i64) + (len[1] as i64) + rest.len(),\n        [] => 0,\n        [head, .., last] => (head as i64) + (last as i64),\n        [_] => 1,\n    }\n}\nfn main() -> i64 {\n    let p = Point { x: 5, y: 6 }\n    let Point { x: a, y } = p\n    assert_eq(a + y, 11)\n    let value = match Shape.Right(7) {\n        Shape.Left(n) | Shape.Right(n) => n,\n    };\n    assert_eq(value, 7)\n    let candidate = Holder { ticket: Ticket { value: 43 } }\n    let guarded = match candidate {\n        Holder { ticket: move first } if no() => { drop(move first); 0 },\n        Holder { ticket: move next } => { let n = next.value; drop(move next); n },\n    };\n    assert_eq(guarded, 43)\n    let data: []u8 = [1, 2, 3, 4, 5, 6, 7, 8]\n    assert_eq(packet(data), 14)\n    if let [first, .., last] = "AZ" {\n        assert_eq((first as i64) + (last as i64), 155)\n    } else { return 1 }\n    let suffix = match "abcdef" {\n        [left: 2, ..middle, end: 2] => left + middle + end,\n        _ => "missing",\n    };\n    println(suffix)\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(run.stdout, 'abcdef\n')
@@ -647,7 +666,7 @@ class ProgramExecutionTests(Case):
             self.assertNotIn('call ptr @malloc(', function)
 
 class EffectAndOwnershipTests(Case):
-    RESOURCE = '@unique\nstruct Ticket { n: i64 }\nimpl Ticket { fn destroy(self) {} }\nstruct Pair { ticket: Ticket }\nenum Payload { Has(Ticket), Empty }\n'
+    RESOURCE = '@unique\nstruct Ticket { n: i64 }\nimpl Ticket { fn destroy(move self) {} }\nstruct Pair { ticket: Ticket }\nenum Payload { Has(Ticket), Empty }\n'
 
     def assert_codes(self, name: str, program: str, *codes: str) -> None:
         path = self.source(name + '.kova', program)
@@ -664,8 +683,8 @@ class EffectAndOwnershipTests(Case):
         self.assertEqual(run.stdout, 'effect contracts\n')
 
     def test_wave1_ownership_diagnostics(self) -> None:
-        resource = self.RESOURCE
-        cases = (('E0709', resource + 'fn f() { let h = Ticket { n: 1 } }'), ('E0709', resource + 'fn f() {\n    let mut h = Pair { ticket: Ticket { n: 1 } }\n    h = Pair { ticket: Ticket { n: 2 } }\n}'), ('E0713', resource + 'fn f() { let h = Ticket { n: 1 }; let duplicate = h }'), ('E0713', resource + 'fn f() { let h = Payload.Has(Ticket { n: 1 }); let duplicate = h }'), ('E0714', resource + 'fn f() { let h = new Pair { ticket: Ticket { n: 1 } } }'), ('E0715', resource + 'fn f(h: Ticket) { let same = h == h }'), ('E0715', 'struct N { x: f64 }; enum V { N(N) }; fn f(a: V) { let same = a != a }'), ('E0208', resource + 'fn f(flag: bool) {\n    let h = Ticket { n: 1 }\n    if flag { h.destroy() }\n    let code = h.n\n}'), ('E0208', resource + 'fn f(flag: bool) {\n    let h = Ticket { n: 1 }\n    while flag { h.destroy() }\n}'), ('E0208', resource + 'fn f() {\n    let h = Ticket { n: 1 }\n    defer h.destroy()\n    h.destroy()\n}'), ('E0709', resource + 'fn f() {\n    let mut pair = Pair { ticket: Ticket { n: 1 } }\n    pair.ticket = Ticket { n: 2 }\n    pair.ticket.destroy()\n}'), ('E0208', resource + 'fn f() {\n    let pair = Pair { ticket: Ticket { n: 1 } }\n    let ticket = move pair.ticket\n    let n = pair.ticket.n\n    ticket.destroy()\n}'), ('E0713', resource + 'enum GenericPayload[T] { Held(T), Empty }\nfn f() {\n    let original = GenericPayload[Ticket].Held(Ticket { n: 1 })\n    let copy = original\n}'), ('E0715', 'enum Payload[T] { Held(T), Empty }\nfn f(x: Payload[f64]) { let same = x == x }'), ('E0710', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { let pending = fail(); let duplicate = pending }'), ('E0710', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn drain(r: Result[i64, E]) { let v = r catch e { 0 } }; fn f() { let pending = fail(); drain(pending) }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { fail(); }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { let _ = fail() }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { let pending = fail() }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f(flag: bool) {\n    let pending = fail()\n    if flag { return }\n    let value = pending catch err { 0 }\n}'), ('E0920', '@view\nstruct View { n: i64 }; fn f() -> View { return View { n: 1 } }'), ('E0920', '@view\nstruct View { n: i64 }; fn f() { let v = new View { n: 1 } }'), ('E0920', '@view\nstruct View { n: i64 }; struct Stored { v: Option[View] }'), ('E0920', '@view\nstruct View { n: i64 }; enum Stored { Held(View) }'), ('E0920', '@view\nstruct View { n: i64 }; fn f() -> fn() -> i64 { let v = View { n: 1 }; let cb = || v.n; return cb }'))
+        resource = self.RESOURCE.replace("@unique", '@unique\n@must_use("consume the ticket")')
+        cases = (('E0709', resource + 'fn f() { let h = Ticket { n: 1 } }'), ('E0709', resource + 'fn f() {\n    let mut h = Pair { ticket: Ticket { n: 1 } }\n    h = Pair { ticket: Ticket { n: 2 } }\n}'), ('E0713', resource + 'fn f() { let h = Ticket { n: 1 }; let duplicate = h }'), ('E0713', resource + 'fn f() { let h = Payload.Has(Ticket { n: 1 }); let duplicate = h }'), ('E0714', resource + 'fn f() { let h = new Pair { ticket: Ticket { n: 1 } } }'), ('E0715', resource + 'fn f(h: Ticket) { let same = h == h }'), ('E0715', 'struct N { x: f64 }; enum V { N(N) }; fn f(a: V) { let same = a != a }'), ('E0208', resource + 'fn f(flag: bool) {\n    let h = Ticket { n: 1 }\n    if flag { h.destroy() }\n    let code = h.n\n}'), ('E0208', resource + 'fn f(flag: bool) {\n    let h = Ticket { n: 1 }\n    while flag { h.destroy() }\n}'), ('E0208', resource + 'fn f() {\n    let h = Ticket { n: 1 }\n    defer h.destroy()\n    h.destroy()\n}'), ('E0709', resource + 'fn f() {\n    let mut pair = Pair { ticket: Ticket { n: 1 } }\n    pair.ticket = Ticket { n: 2 }\n    pair.ticket.destroy()\n}'), ('E0208', self.RESOURCE + 'fn f() {\n    let pair = Pair { ticket: Ticket { n: 1 } }\n    let ticket = move pair.ticket\n    let n = pair.ticket.n\n    ticket.destroy()\n}'), ('E0713', resource + 'enum GenericPayload[T] { Held(T), Empty }\nfn f() {\n    let original = GenericPayload[Ticket].Held(Ticket { n: 1 })\n    let copy = original\n}'), ('E0715', 'enum Payload[T] { Held(T), Empty }\nfn f(x: Payload[f64]) { let same = x == x }'), ('E0710', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { let pending = fail(); let duplicate = pending }'), ('E0710', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn drain(r: Result[i64, E]) { let v = r catch e { 0 } }; fn f() { let pending = fail(); drain(pending) }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { fail(); }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { let _ = fail() }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f() { let pending = fail() }'), ('E0711', 'enum E { Fail }; fn fail() -> Result[i64, E] { return Err(E.Fail) }; fn f(flag: bool) {\n    let pending = fail()\n    if flag { return }\n    let value = pending catch err { 0 }\n}'), ('E0920', '@view\nstruct View { n: i64 }; fn f() -> View { return View { n: 1 } }'), ('E0920', '@view\nstruct View { n: i64 }; fn f() { let v = new View { n: 1 } }'), ('E0920', '@view\nstruct View { n: i64 }; struct Stored { v: Option[View] }'), ('E0920', '@view\nstruct View { n: i64 }; enum Stored { Held(View) }'), ('E0920', '@view\nstruct View { n: i64 }; fn f() -> fn() -> i64 { let v = View { n: 1 }; let cb = || v.n; return cb }'))
         for index, (code, program) in enumerate(cases):
             self.assert_codes(f'ownership-{index}', program + '\n', code)
 
@@ -684,7 +703,7 @@ class EffectAndOwnershipTests(Case):
         self.assert_codes('dyn-associated-mismatch', 'trait Iter { type Item; fn next(self) -> Self.Wrong }; fn f(x: dyn Iter[Item = i64]) {}\n', 'E0724')
 
     def test_spawn_rejects_borrowed_capture_inputs(self) -> None:
-        source = self.source('spawn-invalid.kova', 'import std.task\nimport std.mem\nstruct Data { n: i64 }\nstruct ManagerHolder { arena: ArenaMgr }\nfn allocate() -> ref Data { new Data { n: 1 } }\nfn bad(mgr: TaskMgr) {\n    let arena = ArenaMgr.create(65536)\n    let data = new (arena) Data { n: 1 }\n    let holder = new ManagerHolder { arena: arena }\n    match mgr.spawn(move || { print_i64(data.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { holder.arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    with (mem: arena) {\n        let message = "request" + " arena"\n        let indirect = allocate()\n        match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }\n        match mgr.spawn(move || { print_i64(indirect.n) }) { .Ok(_) => void, .Err(_) => void }\n    }\n    let n = 42\n    match mgr.spawn(|| { print_i64(n) }) { .Ok(_) => void, .Err(_) => void }\n    arena.destroy()\n}\n')
+        source = self.source('spawn-invalid.kova', 'import std.task\nimport std.mem\nstruct Data { n: i64 }\nstruct ManagerHolder { arena: ArenaMgr }\nfn allocate() -> ref Data { new Data { n: 1 } }\nfn bad(mgr: TaskMgr) {\n    let arena = ArenaMgr.create(ByteSize.b(65536))\n    let data = new (arena) Data { n: 1 }\n    let holder = new ManagerHolder { arena: arena }\n    match mgr.spawn(move || { print_i64(data.n) }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    match mgr.spawn(move || { holder.arena.destroy() }) { .Ok(_) => void, .Err(_) => void }\n    with (mem: arena) {\n        let message = "request" + " arena"\n        let indirect = allocate()\n        match mgr.spawn(move || { println(message) }) { .Ok(_) => void, .Err(_) => void }\n        match mgr.spawn(move || { print_i64(indirect.n) }) { .Ok(_) => void, .Err(_) => void }\n    }\n    let n = 42\n    match mgr.spawn(|| { print_i64(n) }) { .Ok(_) => void, .Err(_) => void }\n    arena.destroy()\n}\n')
         _, report = self.diagnostics(source)
         counts = {}
         for item in report['diagnostics']:
@@ -868,7 +887,7 @@ class MetadataContractTests(Case):
         traits = metadata['summary']['traits']
         self.assertEqual(traits[1]['name'], 'Reader')
         self.assertEqual(traits[1]['supertraits'], ['Parent'])
-        self.assertEqual(traits[1]['associated_types'], [{'name': 'Item', 'index': 0}])
+        self.assertEqual(traits[1]['associated_types'], [{'name': 'Item', 'decl_index': 0}])
         self.assertEqual([item['name'] for item in traits[1]['methods']], ['read', 'size'])
         read_slot = traits[1]['methods'][0]
         self.assertEqual(read_slot['slot'], 1)

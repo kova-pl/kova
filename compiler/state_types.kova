@@ -98,6 +98,7 @@ fn ty_to_kir(st: CompilerState, ty: i64) -> String {
     if kind == 10 {
         return "mem"
     }
+    if kind == AGG_MAYBE_UNINIT { return "struct:" + maybe_uninit_name(st, ty) }
     if kind == 20 {
         return "struct:" + fixed_array_name(st, ty)
     }
@@ -177,6 +178,10 @@ fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
             append_type_names(st, out, args, 0, ", ")
             buf_push_str(out, "]")
         }
+    } else if kind == AGG_MAYBE_UNINIT {
+        buf_push_str(out, "MaybeUninit[")
+        append_type_name(st, out, type_component(st, ty, 0))
+        buf_push_str(out, "]")
     } else if kind == AGG_OPTION || kind == AGG_RESULT {
         let prefix = if kind == AGG_OPTION { "Option[" } else { "Result[" }
         buf_push_str(out, prefix)
@@ -283,6 +288,7 @@ fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
 }
 
 fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: String) -> bool {
+    if actual == TY_NEVER && expected >= 0 { return true }
     if expected < 0 || actual < 0 {
         return false
     }
@@ -628,7 +634,7 @@ fn function_value_type(st: CompilerState, id: i64) -> i64 {
     }
     if is_extern_c(flags) {
         if !modeled_non_io_foreign(st, id, flags) { effects = effects & ~4 }
-        effects += 8
+        effects = effects | FN_ABI_EXTERN_C
     }
     return function_type(st, ivec_get(st.fn_positions, id), fn_param_types(st, id),
         fn_ret(st, id), effects)
@@ -660,8 +666,12 @@ fn function_effects(st: CompilerState, ty: i64) -> i64 {
     return type_component(st, ty, 1)
 }
 
+fn callable_carries_environment(word: i64) -> bool {
+    return !has_decl_flag(word, FN_ABI_EXTERN_C)
+}
+
 fn c_function_pointer(st: CompilerState, ty: i64) -> bool {
-    return aggregate_kind(st, ty) == 12 && has_decl_flag(function_effects(st, ty), 8)
+    return aggregate_kind(st, ty) == AGG_FN && !callable_carries_environment(function_effects(st, ty))
 }
 
 fn kir_callable_type(st: CompilerState, ty: i64) -> String {
@@ -714,6 +724,34 @@ fn type_contains_slice_or_ref(st: CompilerState, ty: i64) -> bool {
     return type_reaches(st, ty, 8, 0)
 }
 
+// Wrappers maintain their own initialized ranges. They participate in access
+// checks without opting into the compiler-generated Vec/HashMap drop loop.
+fn container_storage_type(st: CompilerState, ty: i64) -> bool {
+    if aggregate_kind(st, ty) != AGG_STRUCT { return false }
+    let name = aggregate_base_name(st, ty)
+    let pkg = svec_get(st.module_packages, token_package(st, ivec_get(aggregate_entry(st, ty), 0)))
+    if pkg == "std.collections" {
+        return collection_storage_name(name) || name == "EntityStore"
+    }
+    if pkg == "std.collections.inline_vec" {
+        return name == "SmallVec" || name == "ArrayVec" || name == "IndexMap" || name == "IndexSet"
+    }
+    return (pkg == "std.collections.ring_buf" && name == "RingBuf") ||
+        (pkg == "std.collections.btree" && (name == "BTreeMap" || name == "BTreeSet")) ||
+        (pkg == "std.collections.lru" && name == "LruCache")
+}
+
+// A unique buffer owns its allocation even when every slot is Copy.
+fn buffer_has_unique_elements(st: CompilerState, owner: i64) -> bool {
+    if !container_storage_type(st, owner) { return false }
+    let args = aggregate_arguments(st, owner)
+    if args == 0 { return false }
+    for i in 0..ivec_len(args) {
+        if type_is_unique(st, ivec_get(args, i)) { return true }
+    }
+    return false
+}
+
 fn type_is_unique(st: CompilerState, ty: i64) -> bool {
     return type_reaches(st, ty, 2, 0)
 }
@@ -734,13 +772,8 @@ fn arena_storage_type(st: CompilerState, ty: i64) -> bool {
     let name = aggregate_base_name(st, ty)
     let owner_package = package_name(st, ivec_get(aggregate_entry(st, ty), 0))
     if str_eq(owner_package, "std.bytes") { return str_eq(name, "Bytes") }
-    if str_eq(owner_package, "std.collections.inline_vec") {
-        return str_eq(name, "IndexMap") || str_eq(name, "IndexSet")
-    }
-    return str_eq(owner_package, "std.collections") &&
-        (str_eq(name, "Vec") || str_eq(name, "HashMap") || str_eq(name, "HashSet") ||
-         str_eq(name, "Deque") || str_eq(name, "BoundedVec") || str_eq(name, "PriorityQueue") ||
-         str_eq(name, "MinHeap") || str_eq(name, "MaxHeap") || str_eq(name, "SlotMap") || str_eq(name, "TaggedSlotMap"))
+    // ArrayVec stores its slots inline. Its element types are still traversed.
+    return container_storage_type(st, ty) && name != "ArrayVec"
 }
 
 // Aggregate members can still be filled in between queries. Reuse the marks
@@ -772,6 +805,8 @@ fn mark_type_reached(marks: i64, slot: i64, generation: i64) {
     ivec_set(marks, slot, generation)
 }
 
+const REACH_MANUAL_OWNER: i64 = 10
+
 // References carry view restrictions through their pointees. Ownership and
 // equality follow by-value components.
 fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64) -> bool {
@@ -786,8 +821,14 @@ fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64)
     if property == 1 && (kind == 1 || kind == 2) && has_decl_flag(ivec_get(entry, 7), 8) {
         return true
     }
-    if property == 2 && kind >= 1 && kind <= 3 && has_decl_flag(ivec_get(entry, 7), 4) {
-        return true
+    if (property == 2 || property == 9) && kind >= 1 && kind <= 3 && has_decl_flag(ivec_get(entry, 7), 4) {
+        if property == 2 || annotation_named(st, ivec_get(entry, 0) - 1, "must_use") != 0 { return true }
+    }
+    // Canonical Drop owns the entire subtree. Otherwise a nominal
+    // @unique owner requires consumption even through structural wrappers.
+    if property == REACH_MANUAL_OWNER && kind >= AGG_STRUCT && kind <= AGG_ENUM &&
+        has_decl_flag(ivec_get(entry, 7), 4) {
+        return lookup_trait_impl(st, builtin_drop_trait(st), ty) == 0
     }
     if property == 3 && (kind == AGG_REF || kind == AGG_SLICE || kind == AGG_DYN || kind == AGG_RAW_POINTER) {
         return true
@@ -796,7 +837,7 @@ fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64)
     if property == 4 && (kind == 10 || ((kind == 1 || kind == 2) && is_arena_manager(st, ty))) {
         return true
     }
-    if (property == 3 || property == 6 || property == 7) && kind == 12 && !has_decl_flag(ivec_get(types, 1), 8) {
+    if (property == 3 || property == 6 || property == 7) && kind == AGG_FN && callable_carries_environment(ivec_get(types, 1)) {
         return true
     }
     if kind >= 7 && kind != 17 && kind != 20 && kind != 22 && !(kind == 9 && property == 1) {
@@ -805,6 +846,12 @@ fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64)
     let marks = st.type_reach_marks
     if ivec_get(marks, slot) == generation { return false }
     mark_type_reached(marks, slot, generation)
+    if (property == 2 || property == 9) && kind == AGG_STRUCT && ivec_get(entry, 5) != 0 && affine_buffer_type(st, ty) {
+        let args = ivec_get(entry, 5)
+        for index in 0..ivec_len(args) {
+            if type_reaches_from(st, ivec_get(args, index), property, generation) { return true }
+        }
+    }
     if kind == 20 { return type_reaches_from(st, ivec_get(types, 0), property, generation) }
     let mut i: i64 = 0
     if kind == 17 { i = 2 }
@@ -880,6 +927,7 @@ fn error_member_index(st: CompilerState, union_ty: i64, member: i64) -> i64 {
 fn assignable(st: CompilerState, expected: i64, actual: i64) -> bool {
     // Poison is compatible only for recovery. Unresolved placeholders must
     // not become assignable merely because their sentinel values match.
+    if actual == TY_NEVER && expected >= 0 { return true }
     if expected == TY_ERROR || actual == TY_ERROR { return true }
     if expected < 0 || actual < 0 { return false }
     return expected == actual ||
@@ -913,6 +961,12 @@ fn can_widen_result(st: CompilerState, expected: i64, actual: i64) -> bool {
 
 fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site: String) -> String {
     let actual: i64 = get_last_ty(st)
+    if actual == TY_NEVER && expected >= 0 {
+        // Value contexts (arguments and annotated bindings) need a typed
+        // block. The trap terminates it before any value can be read.
+        set_last_ty(st, expected)
+        return "(with_expr " + ty_to_kir(st, expected) + " (mem none) (block (expr " + value + ")))"
+    }
     // Keep poison on the expression instead of turning it into a valid
     // wrapper or triggering conversion diagnostics in an enclosing node.
     if actual == TY_ERROR || expected == TY_ERROR { return value }
@@ -931,7 +985,7 @@ fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site:
     if aggregate_kind(st, expected) == 8 && expected != actual && actual >= 0 {
         if is_bind_local_kir(st, value) {
             report_error_at(st, pos, "E0930",
-                "[HIR_VOM_DYN_FORBIDDEN] read-only `bind[T]` virtual object cannot be coerced into dynamic dispatch `" +
+                "[HIR_VOM_DYN_FORBIDDEN] read-only projection cannot be coerced into dynamic dispatch `" +
                 type_name(st, expected) + "`; repair: materialize a concrete struct value first")
             return value
         }

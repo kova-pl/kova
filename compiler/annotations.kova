@@ -78,6 +78,7 @@ fn annotation_targets(name: String) -> String {
     if name == "internal" { return "|fn|struct|enum|trait|type|const|" }
     if name == "thread_local" { return "|let|const|" }
     if name == "doc" || name == "no_sanitize" { return "|fn|" }
+    if name == "experimental" { return "|package|fn|struct|enum|trait|type|const|" }
     if name == "qualified_imports" { return "|package|" }
     if str_eq(name, "cfg") || str_eq(name, "preview") {
         return "|package|fn|struct|enum|trait|impl|field|variant|type|const|let|test|"
@@ -135,6 +136,12 @@ fn annotation_repeatable(name: String) -> bool {
         str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid") ||
         str_eq(name, "requires") || str_eq(name, "ensures") || str_eq(name, "loop_invariant") ||
         str_eq(name, "wire_tombstone")
+}
+
+// Compiler-generated stubs carry the reserved guarantees without exposing syntax.
+fn declaration_annotation_flag(st: CompilerState, subject: i64, name: String) -> i64 {
+    if name == "bmeta.no_block" && metadata_declaration(st, subject) { return DECL_NO_BLOCK }
+    return annotation_flag(name)
 }
 
 fn annotation_flag(name: String) -> i64 {
@@ -444,6 +451,10 @@ fn valid_layout_alignment(st: CompilerState, start: i64, end: i64) -> bool {
     return alignment >= 1 && alignment <= 4096 && (alignment & (alignment - 1)) == 0
 }
 
+fn enum_repr_mode(mode: String) -> bool {
+    return mode == "c" || mode == "u8" || mode == "u16" || mode == "u32" || mode == "u64" || mode == "i32"
+}
+
 fn record_repr_alignment(st: CompilerState, entry: i64, args: i64) {
     let alignment = annotation_argument_named(st, args, "align")
     let count = ivec_len(args)
@@ -451,7 +462,7 @@ fn record_repr_alignment(st: CompilerState, entry: i64, args: i64) {
     let mut representation: i64 = 0
     if count == 2 {
         let other = if ivec_get(args, 0) == alignment { ivec_get(args, 1) } else { ivec_get(args, 0) }
-        if ivec_get(other, 0) >= 0 || annotation_mode(st, other) != "c" { return }
+        if ivec_get(other, 0) >= 0 || !enum_repr_mode(annotation_mode(st, other)) { return }
         representation = layout_annotation_record(ivec_get(entry, 0), other, "repr")
     }
     // The declaration index retains the first read of a prefix. Store the
@@ -466,20 +477,20 @@ fn annotation_repr_layout(st: CompilerState, entry: i64, target: String) -> i64 
     if target == "struct" {
         if mode == "c" { return 1 }
         if mode == "packed" || mode == "transparent" { return 0 }
-    } else if target == "enum" &&
-        (mode == "c" || mode == "u8" || mode == "u16" || mode == "u32" || mode == "u64" || mode == "i32") {
+    } else if target == "enum" && enum_repr_mode(mode) {
         return 0
     }
 
     if ivec_len(entry) > 4 {
         let representation = ivec_get(entry, 5)
-        if target == "struct" || (target == "field" && representation == 0) {
+        let record = target == "struct" && (representation == 0 || annotation_mode(st, representation) == "c")
+        if record || (target == "enum" && representation != 0) || (target == "field" && representation == 0) {
             let align = ivec_get(entry, 4)
             let start = ivec_get(align, 1)
             if ivec_get(st.tok_kinds, ivec_get(align, 0) + 1) == TOK_COLON && valid_layout_alignment(st, start, ivec_get(align, 2)) {
-                return if representation == 0 { 0 } else { 1 }
+                return if record && representation != 0 { 1 } else { 0 }
             }
-            report_error_at(st, start, "E0815", "alignment must be a power of two in 1..4096")
+            report_error_at(st, start, "E0816", "alignment must be a power of two in 1..4096")
             return 0
         }
     }
@@ -608,7 +619,7 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
             i += 1
             continue
         }
-        let intrinsic: i64 = annotation_flag(name)
+        let intrinsic = declaration_annotation_flag(st, subject, name)
         if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
         if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
         if str_eq(name, "context_value") {
@@ -636,6 +647,10 @@ fn parse_annotation_prefix(st: CompilerState, host: String) -> i64 {
         } else {
             if str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid") {
                 validate_annotation_policy(st, records, entry, name)
+            } else if name == "experimental" {
+                if read_state_cell(st.annotation_name_pass) == 0 {
+                    validate_experimental(st, entry, subject, target)
+                }
             } else if str_eq(name, "must_use") || str_eq(name, "deprecated") {
                 validate_policy_arguments(st, entry, name)
             } else if name == "doc" && annotation_mode(st, entry) != "hidden" {
@@ -860,6 +875,10 @@ fn validate_package_annotations(st: CompilerState) {
             let _flags: i64 = parse_annotation_prefix(st, "package")
         }
         module += 1
+    }
+    for binding in st.package_imports {
+        let marker = sym_index_find(st.experimental_packages, binding.owner)
+        if marker >= 0 { experimental_use(st, binding.position, binding.owner, marker, binding.owner) }
     }
 }
 

@@ -137,6 +137,7 @@ fn operand_list() -> i64 {
     let _preludes: i64 = ivec_push(list, svec_new())
     let _types: i64 = ivec_push(list, ivec_new())
     let _borrows = ivec_push(list, ivec_new())
+    let _transfers = ivec_push(list, 0)
     return list
 }
 
@@ -171,10 +172,17 @@ fn operand_index(order: i64, first: i64) -> i64 {
     return order
 }
 
+fn placement_temporary(st: CompilerState, ty: i64, value: String) -> String {
+    let origin = placement_origin(st, ty, value)
+    let temporary = temporary_value(st, ty, value)
+    remember_placement_origin(st, temporary, origin)
+    return temporary
+}
+
 fn open_slice_receiver(st: CompilerState, base_ty: i64, operands: i64) -> String {
     let base: String = svec_get(ivec_get(operands, 0), 0)
     if aggregate_kind(st, base_ty) == 20 { return base }
-    let receiver: String = temporary_value(st, base_ty, base)
+    let receiver: String = placement_temporary(st, base_ty, base)
     svec_set(ivec_get(operands, 0), 0, receiver)
     return receiver
 }
@@ -233,7 +241,7 @@ fn integer_operation_hint(st: CompilerState, checked: bool) -> i64 {
 }
 
 fn is_compiler_builtin(name: String) -> bool {
-    return has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || is_pointer_conversion(name) || str_eq(name, "freeze") ||
+    return name == "drop_in_place" || has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || is_pointer_conversion(name) || str_eq(name, "freeze") ||
         str_eq(name, "sizeof") || str_eq(name, "stack_addr") || str_eq(name, "__keel_invariant_check") ||
         !str_eq(storage_operation(name), "")
 }
@@ -404,9 +412,125 @@ fn install_string_method_support(st: CompilerState) {
     collect_signatures(st, start, ivec_new())
 }
 
+// A negative view denotes a lexical loan (String), zero an expression
+// temporary, and a positive value the token naming a bound buffer view.
+fn record_slice_loan(st: CompilerState, binding: i64, pos: i64, view: i64) {
+    let mut active = read_state_cell(st.receiver_loans)
+    while active != 0 {
+        if ivec_get(ivec_get(active, 1), 0) == binding {
+            report_error_at(st, pos, "E0712", "cannot borrow a slice of a mutably borrowed owner")
+        }
+        active = ivec_get(active, 0)
+    }
+    let loan = ivec_new()
+    let _parent = ivec_push(loan, read_state_cell(st.string_loans))
+    let _owner = ivec_push(loan, binding)
+    let _view = ivec_push(loan, view)
+    write_state_cell(st.string_loans, loan)
+}
+
+// A loan assigned to an enclosing binding must survive both statement
+// cleanup here and this block's exit. Compare declaration positions so
+// a shadowing local with the same spelling stays local.
+fn outer_slice_view(st: CompilerState, view: i64, bindings: i64) -> bool {
+    if view <= 0 { return false }
+    for i in 0..bindings {
+        if ivec_get(st.var_positions, i) == view { return true }
+    }
+    return false
+}
+
+fn restore_slice_loans(st: CompilerState, base: i64, bindings: i64) {
+    let mut loan = read_state_cell(st.string_loans)
+    let mut retained = base
+    while loan != base {
+        let parent = ivec_get(loan, 0)
+        if ivec_get(loan, 1) >= 0 && outer_slice_view(st, ivec_get(loan, 2), bindings) {
+            ivec_set(loan, 0, retained)
+            retained = loan
+        }
+        loan = parent
+    }
+    write_state_cell(st.string_loans, retained)
+}
+
+// Retain a view through the statement containing its final reference.
+// Nested blocks may use a view again on a loop back edge, so only end
+// loans at statement boundaries in their declaring block.
+fn finish_slice_loans(st: CompilerState, base: i64, bindings: i64, start: i64) {
+    let mut loan = read_state_cell(st.string_loans)
+    while loan != base {
+        let view = ivec_get(loan, 2)
+        if view >= 0 && ivec_get(loan, 1) >= 0 && !outer_slice_view(st, view, bindings) {
+            let mut live = false
+            let mut depth = 0
+            let mut at = start
+            while view > 0 && at < ivec_len(st.tok_kinds) {
+                let kind = ivec_get(st.tok_kinds, at)
+                if kind == 0 || (kind == 125 && depth == 0) { break }
+                if kind == 123 { depth += 1 }
+                if kind == 125 { depth -= 1 }
+                if kind == 1 && token_text(st, at) == token_text(st, view) {
+                    live = true
+                    break
+                }
+                at += 1
+            }
+            if !live { ivec_set(loan, 1, -2) }
+        }
+        loan = ivec_get(loan, 0)
+    }
+}
+
+fn bind_slice_loans(st: CompilerState, previous: i64, name: i64, first: i64) {
+    let mut loan = read_state_cell(st.string_loans)
+    while loan != previous {
+        if ivec_get(loan, 2) == 0 { ivec_set(loan, 2, name) }
+        loan = ivec_get(loan, 0)
+    }
+    // Reborrowing or aliasing an existing view extends the owner's loan.
+    while loan != 0 {
+        let view = ivec_get(loan, 2)
+        if view > 0 && ivec_get(loan, 1) >= 0 {
+            for at in first..cur_pos(st) {
+                if token_text(st, at) == token_text(st, view) {
+                    record_slice_loan(st, ivec_get(loan, 1), name, name)
+                    break
+                }
+            }
+        }
+        loan = ivec_get(loan, 0)
+    }
+}
+
+// Like a .$place receiver, the source must stay addressable. Even a
+// by-value String parameter has its own inline bytes in this frame.
+fn string_bytes_place(st: CompilerState, pos: i64, receiver: String) -> String {
+    let binding = operand_binding(st, receiver, false)
+    if binding < 0 {
+        report_error_at(st, pos, "E0712", "as_bytes() requires a named String place")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    record_slice_loan(st, binding, pos, -1)
+    let ty = slice_type(st, pos, scalar_type("u8"), false)
+    let args = svec_new()
+    let _source = svec_push(args, receiver)
+    let zero = hir_frontend_index_literal(st, 0)
+    let end = hir_frontend_length(st, "(SLICE_LEN " + receiver + ")", receiver)
+    let _start = svec_push(args, zero)
+    let _end = svec_push(args, end)
+    let range = "(SLICE_RANGE " + receiver + " " + zero + " " + end + ")"
+    let view = temporary_value(st, ty, hir_frontend_operand_form(st, range, ty, "SLICE_RANGE", args))
+    remember_placement_origin(st, view, read_state_cell(st.scope_depth) * 4 + PLACEMENT_STACK_SLICE)
+    set_last_ty(st, ty)
+    return view
+}
+
 fn open_receiver_loan(st: CompilerState, projection: i64, pos: i64) -> i64 {
     let previous = read_state_cell(st.receiver_loans)
     if projection == 0 { return previous }
+    check_string_write(st, ivec_get(projection, 0), pos)
     let mut loan = previous
     while loan != 0 {
         verify_receiver_projections(st, ivec_get(loan, 1), projection, pos)
@@ -472,7 +596,8 @@ const PLACEMENT_PARAMETER: i64 = 3
 fn track_borrowed_parameter(st: CompilerState, pos: i64, ty: i64) {
     // The bundled implementations still use raw views behind their public
     // APIs. Distribution provenance is established by the loader.
-    if !bundled_effect_declaration(st, pos) && type_contains_slice_or_ref(st, ty) {
+    if !bundled_effect_declaration(st, pos) && type_reaches(st, ty, 3, 0) &&
+        type_contains_slice_or_ref(st, ty) {
         ivec_set(st.var_managers, var_count(st) - 1, PLACEMENT_PARAMETER)
     }
 }
@@ -748,6 +873,12 @@ fn placement_result_tail(value: String) -> String {
     return if start >= 0 && end > start { str_slice(value, start, end) } else { "" }
 }
 
+fn assign_placement_origin(st: CompilerState, pos: i64, binding: i64, origin: i64) {
+    check_placement_origin_escape(st, pos, origin, ivec_get(st.var_depths, binding))
+    let prior = ivec_get(st.var_managers, binding)
+    ivec_set(st.var_managers, binding, merge_placement_origins(prior, origin))
+}
+
 fn check_placement_origin_escape(st: CompilerState, pos: i64, origin: i64, destination: i64) {
     check_arena_escape(st, pos, origin, destination, false)
 }
@@ -782,7 +913,7 @@ fn report_arena_escape(st: CompilerState, pos: i64, origin: i64, channel: bool) 
         return
     }
     let message = if channel { "a channel cannot transfer a local arena allocation" }
-        else if origin % 4 == PLACEMENT_BIND { "`bind[T]` projected view cannot escape its lexical scope" }
+        else if origin % 4 == PLACEMENT_BIND { "projected view cannot escape its lexical scope" }
         else { "managed reference escapes its local arena manager; use explicit evacuate or Bytes.owned_from_str / owned transfer" }
     report_error_at(st, pos, "E0707", message)
 }
@@ -839,6 +970,25 @@ fn validate_pending_arena_escapes(st: CompilerState) {
     }
 }
 
+// Caller-owned slice results take the union of the argument origins at
+// each call (placement_origin). References and mutable slices retain the
+// separate ownership rules, including when nested in a record.
+fn input_slice_result(st: CompilerState, ty: i64, depth: i64) -> bool {
+    if depth >= 128 { return false }
+    if aggregate_kind(st, ty) == AGG_SLICE { return !slice_is_mutable(st, ty) }
+    if aggregate_kind(st, ty) != AGG_STRUCT { return false }
+    let fields = member_types(st, ty)
+    let mut found = false
+    for i in 0..ivec_len(fields) {
+        let field = ivec_get(fields, i)
+        if type_contains_slice_or_ref(st, field) {
+            if !input_slice_result(st, field, depth + 1) { return false }
+            found = true
+        }
+    }
+    return found
+}
+
 fn check_return_placement(st: CompilerState, pos: i64, origin: i64, ty: i64) {
     // Scoped callback borrows retain the lexical escape diagnostic. Ordinary
     // caller-owned parameter borrows below still use the C8 return diagnostic.
@@ -847,6 +997,11 @@ fn check_return_placement(st: CompilerState, pos: i64, origin: i64, ty: i64) {
         return
     }
     let ordinary = unconditional_placement(origin)
+    if ordinary == PLACEMENT_PARAMETER && input_slice_result(st, ty, 0) {
+        // Conditional arena origins must still be discharged.
+        check_placement_origin_escape(st, pos, origin, 0)
+        return
+    }
     let arena = ordinary % 4 == PLACEMENT_ARENA
     let retained = if arena && aggregate_kind(st, ty) == AGG_REF { pointee_type(st, ty) } else { ty }
     if ordinary != 0 && (!arena || placement_scope_depth(ordinary) > 0) && type_contains_slice_or_ref(st, retained) {
@@ -983,7 +1138,7 @@ fn flow_transfer_return(st: CompilerState, pos: i64, value: String, ty: i64) {
     if lint_flow_active(st) {
         lint_flow_binding_event(st, LINT_FLOW_RELEASE, operand_binding(st, value, false), pos)
     }
-    if aggregate_kind(st, ty) == 5 {
+    if aggregate_kind(st, ty) == 5 || linear_obligation(st, ty) == FLOW_AFFINE {
         flow_value_use(st, pos, value, ty, 2)
     } else {
         flow_value_use(st, pos, value, ty, 8)

@@ -2,9 +2,10 @@
 
 package std.sync
 
+import std.time.{Deadline}
 import channel
 
-import std.collections.{Vec}
+import std.mem.{__alloc_state, __free_state}
 import std.internal.rt.{keel_sync_completion_create, keel_sync_completion_complete}
 import std.internal.rt.{keel_sync_completion_destroy}
 import std.internal.rt.{keel_task_ambient_cancel}
@@ -107,10 +108,14 @@ impl Completion {
         return wait_result(unsafe { keel_sync_completion_wait(self.handle.raw()) })
     }
 
-    // Wait with the current cancellation scope and an absolute monotonic
-    // deadline in nanoseconds. Zero means no deadline.
-    pub fn wait_until(self, deadline_ns: i64) -> Result[void, SyncErr] {
-        let status = unsafe { keel_completion_wait(self.handle.raw(), keel_task_ambient_cancel(), deadline_ns) }
+    pub fn wait_deadline(self, limit: Deadline) -> Result[void, SyncErr] {
+        let status = unsafe { keel_completion_wait(self.handle.raw(), keel_task_ambient_cancel(), limit.as_ns()) }
+        return wait_result(builtin.to[i64](status))
+    }
+
+    pub fn wait_until(self, deadline: Deadline) -> Result[void, SyncErr] {
+        let status = unsafe { keel_completion_wait(self.handle.raw(), keel_task_ambient_cancel(), deadline.as_ns()) }
+        if status == 3 { return Err(SyncErr.TimedOut) }
         return wait_result(builtin.to[i64](status))
     }
 
@@ -120,74 +125,156 @@ impl Completion {
     }
 }
 
-fn sync_cell_create[T](value: T) -> Vec[T] {
-    let cell = Vec[T].with_capacity(1)
-    cell.push(value)
-    return cell
+// One aligned heap slot independent of the caller's ambient arena. The
+// enclosing gate protects every access. Only the last user calls destroy.
+@internal
+pub struct LockSlot[T] {
+    base: i64,
+    address: i64,
 }
 
-fn sync_cell_get[T](cell: Vec[T]) -> T {
-    return cell.index_get(0)
+impl[T] LockSlot[T] {
+    pub fn new(move value: T) -> LockSlot[T] {
+        let align = alignof[T]()
+        let base = __alloc_state(sizeof[T]() + align)
+        assert_msg(base != 0, "std.sync: out of memory")
+        let address = (base + align - 1) & -align
+        let slot = LockSlot[T] { base: base, address: address }
+        let storage = slot.pointer()
+        unsafe { *storage = move value }
+        return slot
+    }
+
+    @no_suspend
+    fn pointer(self) -> *mut T {
+        return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](self.address)) }
+    }
+
+    // ptr_load rejects non-Copy instantiations of get and update.
+    @no_suspend
+    pub fn get(self) -> T {
+        return unsafe { ptr_load[T](self.address, 0) }
+    }
+
+    pub fn read[R](self, f: fn(T) -> R) -> R {
+        let storage = self.pointer()
+        return unsafe { f(*storage) }
+    }
+
+    pub fn write[R](self, f: fn(mut T) -> R) -> R {
+        let storage = self.pointer()
+        return unsafe { f(mut *storage) }
+    }
+
+    @no_suspend
+    pub fn replace(self, move value: T) -> T {
+        let storage = self.pointer()
+        let previous = unsafe { *storage }
+        unsafe { *storage = move value }
+        return previous
+    }
+
+    pub fn set(self, move value: T) {
+        builtin.drop_in_place[T](self.replace(move value))
+    }
+
+    pub fn destroy(self) {
+        defer __free_state(self.base)
+        let storage = self.pointer()
+        unsafe { builtin.drop_in_place[T](*storage) }
+    }
 }
 
-fn sync_cell_set[T](cell: Vec[T], value: T) -> void {
-    let _ = cell.set(0, value)
+extern "C" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "C" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+extern "C" fn keel_coro_yield() -> void
+
+// Mutex operations and flight cleanup must finish even when the task
+// has already been canceled or an enclosing shield deadline expires.
+fn lock_unconditionally(gate: CoMutex) {
+    let previous = unsafe { keel_cancel_shield_enter(18446744073709551615) }
+    let locked = gate.lock_status()
+    unsafe { keel_cancel_shield_leave(previous) }
+    if locked { return }
+    while !gate.try_lock() {
+        unsafe { keel_coro_yield() }
+    }
 }
 
-fn sync_i64_cell_create(value: i64) -> Vec[i64] {
-    return sync_cell_create[i64](value)
-}
-
-// The data lives in a one-element typed buffer behind a CoMutex. Copies of
-// this value share the storage; callers must not destroy it while in use.
+// Copies share the gate and slot. Destroy once after all users finish.
 pub struct Mutex[T] {
     gate: CoMutex,
-    cell: Vec[T],
+    cell: LockSlot[T],
+}
+
+@unique
+pub struct MutexGuard[T] {
+    mutex: Mutex[T],
+}
+
+impl[T] MutexGuard[T] {
+    pub fn with_lock[R](self, f: fn(mut T) -> R) -> R {
+        return self.mutex.cell.write[R](f)
+    }
+}
+
+impl[T] Drop for MutexGuard[T] {
+    fn drop(move self) -> void {
+        self.mutex.gate.unlock()
+    }
 }
 
 impl[T] Mutex[T] {
-    pub fn new(initial: T) -> Mutex[T] {
+    pub fn new(move initial: T) -> Mutex[T] {
+        let gate = CoMutex.create()
+        errdefer gate.destroy()
         return Mutex[T] {
-            gate: CoMutex.create(),
-            cell: sync_cell_create[T](initial),
+            gate: gate,
+            cell: LockSlot[T].new(move initial),
         }
     }
 
     @doc(hidden)
-    pub fn create(initial: T) -> Mutex[T] { return Mutex[T].new(initial) }
+    pub fn create(move initial: T) -> Mutex[T] { return Mutex[T].new(move initial) }
+
+    // May suspend. The unique guard releases the gate on destruction.
+    pub fn lock(self) -> MutexGuard[T] {
+        lock_unconditionally(self.gate)
+        return MutexGuard[T] { mutex: self }
+    }
 
     pub fn get(self) -> T {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return sync_cell_get[T](self.cell)
+        let guard = self.lock()
+        defer guard.drop()
+        return self.cell.get()
     }
 
-    pub fn set(self, value: T) -> void {
-        self.gate.lock()
-        defer self.gate.unlock()
-        sync_cell_set[T](self.cell, value)
+    pub fn set(self, move value: T) -> void {
+        let guard = self.lock()
+        defer guard.drop()
+        self.cell.set(move value)
     }
 
-    pub fn replace(self, value: T) -> T {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let previous = sync_cell_get[T](self.cell)
-        sync_cell_set[T](self.cell, value)
-        return previous
+    pub fn replace(self, move value: T) -> T {
+        let guard = self.lock()
+        defer guard.drop()
+        return self.cell.replace(move value)
     }
 
-    pub fn with_lock[R](self, f: fn(T) -> R) -> R {
-        self.gate.lock()
-        defer self.gate.unlock()
-        return f(sync_cell_get[T](self.cell))
+    // May wait for the gate. Borrows the payload exclusively for f without
+    // allocating or copying it. Unlocks on every exit.
+    pub fn with_lock[R](self, f: fn(mut T) -> R) -> R {
+        let guard = self.lock()
+        defer guard.drop()
+        return guard.with_lock[R](f)
     }
 
     pub fn update(self, f: fn(T) -> T) -> T {
-        self.gate.lock()
-        defer self.gate.unlock()
-        let next = f(sync_cell_get[T](self.cell))
-        sync_cell_set[T](self.cell, next)
-        return next
+        let guard = self.lock()
+        defer guard.drop()
+        let next = f(self.cell.get())
+        self.cell.set(next)
+        return self.cell.get()
     }
 
     pub fn destroy(self) -> void {
@@ -202,12 +289,12 @@ impl[T] Mutex[T] {
 // observes a fully initialized side effect.
 pub struct Once {
     gate: CoMutex,
-    done: Vec[i64],
+    done: LockSlot[i64],
 }
 
 impl Once {
     pub fn new() -> Once {
-        return Once { gate: CoMutex.create(), done: sync_i64_cell_create(0) }
+        return Once { gate: CoMutex.create(), done: LockSlot[i64].new(0) }
     }
 
     @doc(hidden)
@@ -216,18 +303,18 @@ impl Once {
     pub fn call_once(self, f: fn() -> void) -> bool {
         self.gate.lock()
         defer self.gate.unlock()
-        if sync_cell_get[i64](self.done) != 0 {
+        if self.done.get() != 0 {
             return false
         }
         f()
-        sync_cell_set[i64](self.done, 1)
+        self.done.set(1)
         return true
     }
 
     pub fn is_done(self) -> bool {
         self.gate.lock()
         defer self.gate.unlock()
-        return sync_cell_get[i64](self.done) != 0
+        return self.done.get() != 0
     }
 
     pub fn destroy(self) -> void {
@@ -242,7 +329,7 @@ impl Once {
 // single-use: once it reaches zero, later positive adds are not observable.
 pub struct WaitGroup {
     gate: CoMutex,
-    count_cell: Vec[i64],
+    count_cell: LockSlot[i64],
     finished: Completion,
 }
 
@@ -250,7 +337,7 @@ impl WaitGroup {
     pub fn new() -> WaitGroup {
         return WaitGroup {
             gate: CoMutex.create(),
-            count_cell: sync_i64_cell_create(0),
+            count_cell: LockSlot[i64].new(0),
             finished: Completion.create(),
         }
     }
@@ -261,19 +348,19 @@ impl WaitGroup {
     fn add_checked(self, delta: i64) -> bool {
         self.gate.lock()
         defer self.gate.unlock()
-        let current = sync_cell_get[i64](self.count_cell)
+        let current = self.count_cell.get()
         let Some(next) = current.checked_add(delta) else { return false }
         if next < 0 {
             return false
         }
         if next == 0 {
-            sync_cell_set[i64](self.count_cell, 0)
+            self.count_cell.set(0)
             if current > 0 {
                 self.finished.complete()
             }
             return true
         }
-        sync_cell_set[i64](self.count_cell, next)
+        self.count_cell.set(next)
         return true
     }
 
@@ -287,7 +374,7 @@ impl WaitGroup {
 
     pub fn wait(self) -> Result[void, SyncErr] {
         self.gate.lock()
-        let remaining = sync_cell_get[i64](self.count_cell)
+        let remaining = self.count_cell.get()
         self.gate.unlock()
         if remaining == 0 {
             return Ok(void)
@@ -298,7 +385,7 @@ impl WaitGroup {
     pub fn count(self) -> i64 {
         self.gate.lock()
         defer self.gate.unlock()
-        return sync_cell_get[i64](self.count_cell)
+        return self.count_cell.get()
     }
 
     pub fn destroy(self) -> void {

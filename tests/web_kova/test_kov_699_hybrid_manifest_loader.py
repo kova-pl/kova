@@ -148,7 +148,7 @@ class TestKov699HybridManifestLoader(unittest.TestCase):
             manifest_path = out / "kova-web-manifest.json"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-            loader_url = (REPO_ROOT / "std" / "wasm" / "loader" / "kova-hybrid-loader.mjs").as_uri()
+            loader_url = (REPO_ROOT / "runtime" / "wasm" / "loader" / "kova-hybrid-loader.mjs").as_uri()
             script = f"""
 import fs from "node:fs/promises";
 import path from "node:path";

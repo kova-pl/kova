@@ -19,6 +19,10 @@ pub struct PathView {
     pub size: usize,
 }
 
+pub type Read = extern "C" fn(usize, usize, usize, usize, usize, usize) -> i32
+pub type Write = extern "C" fn(usize, bool, usize, usize, usize, usize) -> i32
+pub type Remove = extern "C" fn(usize, bool, usize, usize) -> i32
+
 @repr(.c)
 pub struct Fs {
     pub context: usize,
@@ -56,6 +60,27 @@ pub fn store[T](address: usize, value: T) {
         let target = ptr.from_addr[*mut T](address)
         *target = value
     }
+}
+
+// The ABI type checker accepts scalar fields in returned C aggregates.
+@no_suspend
+extern "C" fn keel_pal_fs_callback_slot() -> usize
+
+fn encode[T](callback: T) -> usize {
+    let address = unsafe { keel_pal_fs_callback_slot() }
+    store[T](address, callback)
+    return load[usize](address)
+}
+
+fn decode[T](bits: usize) -> T {
+    let address = unsafe { keel_pal_fs_callback_slot() }
+    store[usize](address, bits)
+    return load[T](address)
+}
+
+pub fn fs_view(ctx: usize, read_only: bool, read: Read, write: Write, remove: Remove) -> Fs {
+    return Fs { context: ctx, read_only: read_only, read: encode[Read](read),
+        write: encode[Write](write), remove: encode[Remove](remove) }
 }
 
 @io
@@ -97,6 +122,24 @@ pub fn validate_read(path: PathView) -> i32 {
 pub fn validate_write(path: PathView, read_only: bool) -> i32 {
     if read_only { return READ_ONLY }
     return if unsafe { keel_cap_require(FS_WRITE) } { validate(path) } else { DENIED }
+}
+
+pub fn reject_write(_ctx: usize, _ro: bool, _path: PathView, _data: usize, _size: usize) -> i32 {
+    return READ_ONLY
+}
+
+pub fn reject_remove(_ctx: usize, _ro: bool, _path: PathView) -> i32 { return READ_ONLY }
+
+pub fn narrow(fs: Fs) -> Fs {
+    let write: Write = |ctx: usize, ro: bool, address: usize, length: usize, data: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        reject_write(ctx, ro, path, data, size)
+    }
+    let remove: Remove = |ctx: usize, ro: bool, address: usize, length: usize| {
+        let path = PathView { address: address, size: length }
+        reject_remove(ctx, ro, path)
+    }
+    return Fs { context: fs.context, read_only: true, read: fs.read, write: encode[Write](write), remove: encode[Remove](remove) }
 }
 
 fn matches(path: PathView, name: usize) -> bool {
@@ -151,7 +194,7 @@ fn mem_find(fs: usize, path: PathView, create: bool) -> usize {
     return if create { vacant } else { 0 }
 }
 
-pub fn mem_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
+fn mem_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
     let status = validate_read(path)
     if status != OK { return status }
     let address = mem_find(fs, path, false)
@@ -160,7 +203,7 @@ pub fn mem_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size
     return read_bytes(entry.data, entry.len, out, capacity, out_size)
 }
 
-pub fn mem_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) -> i32 {
+fn mem_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) -> i32 {
     let status = validate_write(path, ro)
     if status != OK { return status }
     if path.size >= 64 { return INVALID }
@@ -182,7 +225,7 @@ pub fn mem_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) 
     return OK
 }
 
-pub fn mem_remove(fs: usize, ro: bool, path: PathView) -> i32 {
+fn mem_remove(fs: usize, ro: bool, path: PathView) -> i32 {
     let status = validate_write(path, ro)
     if status != OK { return status }
     let address = mem_find(fs, path, false)
@@ -193,6 +236,22 @@ pub fn mem_remove(fs: usize, ro: bool, path: PathView) -> i32 {
     entry.used = false
     store[MemEntry](address, entry)
     return OK
+}
+
+pub fn mem_view(fs: usize) -> Fs {
+    let read: Read = |ctx: usize, address: usize, length: usize, out: usize, capacity: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        mem_read(ctx, path, out, capacity, size)
+    }
+    let write: Write = |ctx: usize, ro: bool, address: usize, length: usize, data: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        mem_write(ctx, ro, path, data, size)
+    }
+    let remove: Remove = |ctx: usize, ro: bool, address: usize, length: usize| {
+        let path = PathView { address: address, size: length }
+        mem_remove(ctx, ro, path)
+    }
+    return fs_view(fs, false, read, write, remove)
 }
 
 @repr(.c)
@@ -208,7 +267,7 @@ struct EmbeddedFiles {
     count: usize,
 }
 
-pub fn embed_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
+fn embed_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
     let status = validate_read(path)
     if status != OK { return status }
     let list = load[EmbeddedFiles](fs)
@@ -221,12 +280,28 @@ pub fn embed_read(fs: usize, path: PathView, out: usize, capacity: usize, out_si
     return MISSING
 }
 
+pub fn embed_view(fs: usize) -> Fs {
+    let read: Read = |ctx: usize, address: usize, length: usize, out: usize, capacity: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        embed_read(ctx, path, out, capacity, size)
+    }
+    let write: Write = |ctx: usize, ro: bool, address: usize, length: usize, data: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        reject_write(ctx, ro, path, data, size)
+    }
+    let remove: Remove = |ctx: usize, ro: bool, address: usize, length: usize| {
+        let path = PathView { address: address, size: length }
+        reject_remove(ctx, ro, path)
+    }
+    return fs_view(fs, true, read, write, remove)
+}
+
 // Mirrors the byte-only prefix and page arrays of keel_sim_file_t.
 const SIM_NAME: usize = 32
 const SIM_PAGE: usize = 4096
 const SIM_ENTRY: usize = 32 + 2 + 2 * 16 * 4096 + 16
 
-pub fn sim_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
+fn sim_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size: usize) -> i32 {
     let status = validate_read(path)
     if status != OK { return status }
     if path.size >= SIM_NAME { return INVALID }
@@ -248,7 +323,7 @@ pub fn sim_read(fs: usize, path: PathView, out: usize, capacity: usize, out_size
     return MISSING
 }
 
-pub fn sim_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) -> i32 {
+fn sim_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) -> i32 {
     let status = validate_write(path, ro)
     if status != OK { return status }
     if path.size >= SIM_NAME || size > SIM_PAGE { return INVALID }
@@ -266,6 +341,22 @@ pub fn sim_write(fs: usize, ro: bool, path: PathView, data: usize, size: usize) 
         keel_sim_storage_fsync_dir(storage)
     }
     return OK
+}
+
+pub fn sim_view(fs: usize) -> Fs {
+    let read: Read = |ctx: usize, address: usize, length: usize, out: usize, capacity: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        sim_read(ctx, path, out, capacity, size)
+    }
+    let write: Write = |ctx: usize, ro: bool, address: usize, length: usize, data: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        sim_write(ctx, ro, path, data, size)
+    }
+    let remove: Remove = |_ctx: usize, ro: bool, address: usize, length: usize| {
+        let path = PathView { address: address, size: length }
+        validate_write(path, ro)
+    }
+    return fs_view(fs, false, read, write, remove)
 }
 
 @repr(.c)
@@ -301,7 +392,7 @@ pub fn mount_add(router: usize, prefix: usize, target: Fs) -> bool {
     return true
 }
 
-pub fn resolve(router: usize, path: PathView) -> usize {
+fn resolve(router: usize, path: PathView) -> usize {
     let count = load[usize](mount_entry(router, MOUNT_MAX))
     let mut i: usize = 0
     while i < count {
@@ -316,7 +407,44 @@ pub fn resolve(router: usize, path: PathView) -> usize {
     return 0
 }
 
-pub fn relative(path: PathView, entry: usize) -> PathView {
+fn relative(path: PathView, entry: usize) -> PathView {
     let skip = unsafe { strlen(entry) } + 1
     return PathView { address: path.address + skip, size: path.size - skip }
+}
+
+pub fn mount_view(router: usize) -> Fs {
+    let read: Read = |ctx: usize, address: usize, length: usize, out: usize, capacity: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        let status = validate_read(path)
+        if status != OK { return status }
+        let entry = resolve(ctx, path)
+        if entry == 0 { return MISSING }
+        let target = load[Fs](entry + 32)
+        let child = relative(path, entry)
+        let callback = decode[Read](target.read)
+        return unsafe { callback(target.context, child.address, child.size, out, capacity, size) }
+    }
+    let write: Write = |ctx: usize, ro: bool, address: usize, length: usize, data: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        let status = validate_write(path, ro)
+        if status != OK { return status }
+        let entry = resolve(ctx, path)
+        if entry == 0 { return MISSING }
+        let target = load[Fs](entry + 32)
+        let child = relative(path, entry)
+        let callback = decode[Write](target.write)
+        return unsafe { callback(target.context, target.read_only, child.address, child.size, data, size) }
+    }
+    let remove: Remove = |ctx: usize, ro: bool, address: usize, length: usize| {
+        let path = PathView { address: address, size: length }
+        let status = validate_write(path, ro)
+        if status != OK { return status }
+        let entry = resolve(ctx, path)
+        if entry == 0 { return MISSING }
+        let target = load[Fs](entry + 32)
+        let child = relative(path, entry)
+        let callback = decode[Remove](target.remove)
+        return unsafe { callback(target.context, target.read_only, child.address, child.size) }
+    }
+    return fs_view(router, false, read, write, remove)
 }

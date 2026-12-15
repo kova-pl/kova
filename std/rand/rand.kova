@@ -2,7 +2,7 @@
 
 package std.rand
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 extern "C" fn keel_crypto_random_buffer(out: i64) -> i32
@@ -16,30 +16,31 @@ pub enum RandErr {
 pub struct Csprng {}
 
 impl Csprng {
-    pub fn bytes(len: i64) -> Result[ByteBuffer, RandErr] {
+    pub fn bytes(len: i64) -> Result[Bytes, RandErr] {
         if len < 0 {
             return Err(RandErr.InvalidRange)
         }
-        let output = Bytes.with_capacity(len) catch { return Err(RandErr.SystemEntropy) }
-        let status = unsafe { keel_crypto_random_buffer(output.runtime_handle()) }
-        if status != 0 {
-            output.destroy()
-            return Err(RandErr.SystemEntropy)
-        }
+        let mut output = Bytes.try_with_capacity(len) catch { return Err(RandErr.SystemEntropy) }
+        try Csprng.fill(mut output)
         return Ok(output)
     }
 
-    pub fn fill(buf: ByteBuffer) -> Result[void, RandErr] {
+    pub fn fill(mut buf: Bytes) -> Result[void, RandErr] {
+        let count = buf.capacity()
+        if count == 0 { buf.set_len(0); return Ok(void) }
         let status = unsafe { keel_crypto_random_buffer(buf.runtime_handle()) }
+        // The native writer wipes the previous contents before filling.
         if status != 0 {
+            buf.set_len(0)
             return Err(RandErr.SystemEntropy)
         }
+        buf.set_len(count)
         return Ok(void)
     }
 
     pub fn next_u64() -> Result[u64, RandErr] {
         let bytes = try Csprng.bytes(8)
-        defer bytes.destroy()
+        defer bytes.drop()
         let mut value: u64 = 0
         let mut index = 0
         while index < 8 {
@@ -59,9 +60,9 @@ impl Csprng {
             return Err(RandErr.InvalidRange)
         }
         let random = try Csprng.bytes(num_bytes)
-        defer random.destroy()
-        let output = Bytes.with_capacity(num_bytes * 2) catch { return Err(RandErr.SystemEntropy) }
-        defer output.destroy()
+        defer random.drop()
+        let mut output = Bytes.try_with_capacity(num_bytes * 2) catch { return Err(RandErr.SystemEntropy) }
+        defer output.drop()
         let mut index = 0
         while index < num_bytes {
             let byte = builtin.to[i64](random.at(index) ?? { return Err(RandErr.SystemEntropy) })
@@ -166,17 +167,15 @@ impl Rng {
         return self.range_i64(0, len)
     }
 
-    pub fn shuffle_i64(mut self, items: Vec[i64]) -> void {
-        if items.len() < 2 { return }
-        let mut index = items.len() - 1
-        while index > 0 {
-            let selected = self.range_i64(0, index + 1) catch { return }
-            let Some(left) = items.get(index) else { return }
-            let Some(right) = items.get(selected) else { return }
-            let _ = items.set(index, right)
-            let _ = items.set(selected, left)
-            index -= 1
-        }
+}
+
+/// Fisher-Yates with unbiased bounded draws. The caller owns the RNG state.
+pub fn shuffle[T](mut rng: Rng, mut items: Vec[T]) -> void {
+    let mut remaining = items.len()
+    while remaining > 1 {
+        let selected = rng.choose_index(remaining) catch { return }
+        remaining -= 1
+        let _ = items.swap(remaining, selected)
     }
 }
 

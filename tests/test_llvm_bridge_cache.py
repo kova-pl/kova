@@ -205,6 +205,13 @@ class BridgeCacheTests(unittest.TestCase):
                 keys.add(key)
         self.assertEqual(len(self.calls()), 7)
 
+    def test_macho_stack_source_invalidates_the_cache(self):
+        source = self.root / SOURCE.with_name("macho_stack.c")
+        source.write_text("int stack = 0;\n")
+        original = self.key(self.build())
+        source.write_text("int stack = 33554432;\n")
+        self.assertNotEqual(original, self.key(self.build()))
+
     def test_compiler_command_changes_invalidate_the_cache(self):
         original = self.key(self.build())
         changed = self.command[:-1] + ["-DVALUE=changed"]

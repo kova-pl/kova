@@ -1,0 +1,56 @@
+//! Verify rollback with a real allocation failure in the output buffer.
+package std.http.hpack
+
+import encoder
+import types
+import std.bytes.{Bytes}
+import std.encoding.{ByteString, hex_encode_bytes}
+import std.mem.{ByteSize, QuotaArenaMgr}
+
+fn check_encoder_rollback(policy: Option[HeaderIndexing]) -> Result[void, HpackErr] {
+    let original: []HeaderField = [
+        HeaderField.new("x-old", "keep"),
+        HeaderField.new("x-survive", ""),
+    ]
+    let fields: []HeaderField = [
+        HeaderField.new("x-large", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        HeaderField.new("x-two", "e"),
+        HeaderField.new("x-end", "f"),
+        HeaderField.new("x-end", "f"),
+    ]
+    let mut encoder = HpackEncoder.create(128, false)
+    let seed = try encoder.encode(original)
+    seed.drop()
+    try encoder.set_max_table_size(84)
+    try encoder.set_max_table_size(112)
+
+    // Permit both size updates and the first insertion, then deny growth.
+    // Bytes allocates directly through its manager, outside the runtime audit hooks.
+    let quota = QuotaArenaMgr.new(ByteSize.b(200))
+    defer { unsafe { quota.destroy() } }
+    let mut output = Bytes.with_capacity_in(48, quota)
+    assert(encoder.write_block(mut output, fields, policy) == Err(HpackErr.BufferError))
+    assert_eq(quota.quota_exceeded_count(), 1)
+    assert(output.len() > 4)
+    output.drop()
+    assert_eq(encoder.table_len(), 2)
+    assert_eq(encoder.table_size(), 82)
+    let retry = try encoder.encode(original)
+    assert_eq(hex_encode_bytes(ByteString.from_slice(retry.as_slice())), "3f353f51bfbe")
+    retry.drop()
+    let following = try encoder.encode(original)
+    assert_eq(hex_encode_bytes(ByteString.from_slice(following.as_slice())), "bfbe")
+    following.drop()
+    let block = try encoder.encode_block(fields, policy)
+    assert_eq(encoder.table_len(), 2)
+    assert_eq(encoder.table_size(), 76)
+    block.drop()
+    encoder.drop()
+    return Ok(void)
+}
+
+@test("HPACK failed output growth preserves the live table and pending size updates")
+fn encoder_rollback() {
+    assert(check_encoder_rollback(None).is_ok())
+    assert(check_encoder_rollback(Some(HeaderIndexing.Incremental)).is_ok())
+}

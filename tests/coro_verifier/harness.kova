@@ -6,8 +6,13 @@ import llvm_ir_stackless
 import std.collections.{HashMap}
 import std.text.{contains, replace_all, split_vec}
 
+fn read_fixture(path: String) -> String {
+    let contents = unsafe { keel_read_file(path) }
+    return replace_all(contents, "\r\n", "\n")
+}
+
 fn verify_cleanup_fixture(path: String, diagnostic: String) {
-    let kir = unsafe { keel_read_file(path) }
+    let kir = read_fixture(path)
     let closures = kir_verify_stage(kir, path, KIR_VERIFY_CLOSURES)
     assert_msg(closures.valid, closures.message)
     let cleanup = kir_verify_stage(kir, path, KIR_VERIFY_CLEANUP)
@@ -54,9 +59,9 @@ fn verify_resumable_function_address() {
 
 fn verify_frame_fixture(assembly: String, slot: String, valid: bool) {
     let lines = split_vec(assembly, "\n")
-    defer lines.destroy()
+    defer lines.drop()
     let completed = HashMap[String, String].new()
-    defer completed.destroy()
+    defer completed.drop()
     match kir_verify_frame(lines, "keel.sl.", completed, false) {
         Ok(_) => { assert_msg(valid, "uninitialized resume slot passed legalization") },
         Err(reason) => { assert_msg(!valid && contains(reason, "uninitialized coroutine frame slot " + slot) &&
@@ -70,7 +75,7 @@ fn verify_derived_frame_pointers(root: String) {
     assert_msg(kir_frame_pointer("load ptr (i64, ptr addrspace(1)), ptr %slot", 0) == "%slot", "function pointer operand")
     assert_msg(kir_frame_pointer("call i32 @keel_sl_reactor_sleep_arm(i64 0, i64 0, i64 0, ptr %slot)",
         36) == "%slot", "sleep argument pointer operand")
-    let frame = unsafe { keel_read_file(root + "/uninitialized_source_gep_resume.ll") }
+    let frame = read_fixture(root + "/uninitialized_source_gep_resume.ll")
     verify_frame_fixture(frame, "%source.local", false)
     let initialized = replace_all(frame, "join:\n",
         "join:\n  store { i64, i64 } zeroinitializer, ptr %source.local\n")
@@ -105,7 +110,7 @@ fn verify_derived_frame_pointers(root: String) {
 }
 
 fn verify_quoted_frame_pointers(root: String) {
-    let frame = unsafe { keel_read_file(root + "/uninitialized_source_gep_resume.ll") }
+    let frame = read_fixture(root + "/uninitialized_source_gep_resume.ll")
     for name in ["%\"T(\"", "%\"T)\"", "%\"T, ptr %decoy\"", "%\"T\\22(\""] {
         let quoted = name + " = type { i64, i64 }\n" + replace_all(frame, "{ i64, i64 }", name)
         let write = "join:\n  store " + name + " zeroinitializer, ptr %source.local\n"
@@ -124,7 +129,7 @@ fn main() -> i64 {
     let closure_check = kir_verify_stage(bad_closure, "closure", KIR_VERIFY_CLOSURES)
     assert_msg(!closure_check.valid && contains(closure_check.message, "undefined closure entry 'absent'"),
         closure_check.message)
-    let wrong_env = unsafe { keel_read_file(root + "/wrong_closure_env.kir") }
+    let wrong_env = read_fixture(root + "/wrong_closure_env.kir")
     let layout_check = kir_verify_stage(wrong_env, "closure layout", KIR_VERIFY_CLOSURES)
     assert_msg(!layout_check.valid && contains(layout_check.message,
         "closure environment type: expected ref:struct:EnvB, got ref:struct:EnvA"), layout_check.message)
@@ -134,7 +139,7 @@ fn main() -> i64 {
     verify_cleanup_fixture(root + "/double_cleanup.kir", "moved-out resource")
     verify_cleanup_fixture(root + "/missing_cleanup.kir", "missing cleanup on normal exit")
     verify_cleanup_fixture(root + "/conditional_cleanup.kir", "missing cleanup on normal exit")
-    let conditional = unsafe { keel_read_file(root + "/conditional_cleanup.kir") }
+    let conditional = read_fixture(root + "/conditional_cleanup.kir")
     let unwind = "EXPR (call keel_cleanup_unwind_to (var mark) (scalar i32 0))"
     let both_arms = replace_all(conditional, "ENDIF", "ELSE\n" + unwind + "\nENDIF")
     let both_arms_check = kir_verify_stage(both_arms, "both arms", KIR_VERIFY_CLEANUP)
@@ -173,8 +178,8 @@ fn main() -> i64 {
     verify_resumable_function_address()
     verify_derived_frame_pointers(root)
     verify_quoted_frame_pointers(root)
-    verify_frame_fixture(unsafe { keel_read_file(root + "/uninitialized_resume.ll") }, "%keel.sl.b0.i0.slot", false)
-    let source_frame = unsafe { keel_read_file(root + "/uninitialized_source_resume.ll") }
+    verify_frame_fixture(read_fixture(root + "/uninitialized_resume.ll"), "%keel.sl.b0.i0.slot", false)
+    let source_frame = read_fixture(root + "/uninitialized_source_resume.ll")
     verify_frame_fixture(source_frame, "%source.local", false)
     verify_frame_fixture(replace_all(source_frame, "join:\n", "join:\n  store i64 0, ptr %source.local\n"),
         "%source.local", true)

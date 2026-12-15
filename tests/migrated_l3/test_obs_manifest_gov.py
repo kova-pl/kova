@@ -243,21 +243,21 @@ def governance_acks(evidence, expires):
 def check_trap_cli(compiler, work):
     local = """package local_trap
 enum TrapDecision { Continue }
-trait ErrorManagerV1 {
+trait ErrorManager {
     @no_suspend
     fn decide(self, info: i64, holding_shared_lock: bool) -> TrapDecision
 }
 struct Policy {}
-impl ErrorManagerV1 for Policy {
+impl ErrorManager for Policy {
     @no_suspend
     fn decide(self, info: i64, holding_shared_lock: bool) -> TrapDecision { TrapDecision.Continue }
 }
 """
     standard = """package standard_trap
-import std.err.{ErrorManagerV1, TrapDecision, TrapInfo}
+import std.err.{ErrorManager, TrapDecision, TrapInfo}
 type Decision = TrapDecision
 struct Policy {}
-impl ErrorManagerV1 for Policy {
+impl ErrorManager for Policy {
     @no_suspend
     pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> Decision {
 """
@@ -285,7 +285,7 @@ impl ErrorManagerV1 for Policy {
 def check_effects_cli(compiler, work):
     effects = """package effects
 import std.err.{AnyError}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 fn pure_value() -> i64 { return 42 }
 fn evacuate_value(arena: ArenaMgr) -> i64 {
@@ -295,8 +295,8 @@ fn caller(arena: ArenaMgr) -> i64 { return evacuate_value(arena) }
 fn construct() -> AnyError { return AnyError.msg("cold") }
 fn construct_caller() -> AnyError { return construct() }
 fn construct_coded() -> AnyError { return AnyError.coded("CODE", "cold") }
-fn with_context(err: AnyError) -> AnyError { return err.context("cold") }
-fn with_field(err: AnyError) -> AnyError { return err.with_field("key", "value") }
+fn with_context(move err: AnyError) -> AnyError { return err.context("cold") }
+fn with_field(move err: AnyError) -> AnyError { return err.with_field("key", "value") }
 fn access(err: AnyError) -> String { return err.code() }
 fn invoke(callback: fn() -> i64) -> i64 { return callback() }
 trait Read { fn read(self) -> i64 }
@@ -339,8 +339,10 @@ fn main() -> i64 { return 0 }
     add_rule("access", False, False)
     add_rule("evacuate_value", True, False)
     add_rule("caller", True, False)
-    for name in ("construct", "construct_caller", "construct_coded",
-                 "with_context", "with_field"):
+    # Constructors conservatively inherit the effects of their opaque runtime calls.
+    for name in ("construct", "construct_caller", "construct_coded"):
+        add_rule(name, True, True)
+    for name in ("with_context", "with_field"):
         add_rule(name, False, True)
     for name in ("invoke", "invoke_dyn", "invoke_opaque"):
         add_rule(name, True, True)
@@ -385,7 +387,7 @@ fn main() -> i64 { return 0 }
 
 def check_retention_cli(compiler, work):
     retention = """package retention
-import std.mem.{ArenaMgr, MutIsland}
+import std.mem.{ByteSize, ArenaMgr, MutIsland}
 
 struct Node { value: i64 }
 struct Entry { child: Option[ref mut Node] }
@@ -432,7 +434,7 @@ fn reassign_cycle(arena: MutIsland[i64], replace: bool) -> bool {
 
 fn place() -> i64 {
     let global_node = new Node { value: 1 }
-    let arena = ArenaMgr.create(4096)
+    let arena = ArenaMgr.create(ByteSize.b(4096))
     defer arena.destroy()
     let holder = new(arena) RetainedWrapper { interior: Some(global_node) }
     return if holder.interior.is_some() { 1 } else { 0 }
@@ -678,52 +680,83 @@ def check_manifest_cli(compiler, work):
     assert fallback["coro_frame_bytes"] is None, fallback
     assert fallback["coro_frame_includes_header_align"] is None, fallback
 
-    # Each --verify-perf-lock rebuilds the same -O3 coroutine fixture.
-    # Batch passing rules, but verify each rejecting rule independently so
-    # one failure cannot mask another rule returning a successful exit status.
-    symbol = "coro_stackless_demo.spill_child"
-    fallback_symbol = fallback["symbol"]
-    size = frame["coro_frame_bytes"]
-
-    def rule(**overrides):
-        return {
-            "symbol": symbol,
-            "opt_mode": "-O3",
-            "require_zero_stackful_fallbacks": True,
-            "target": observed["target"],
-            "max_coro_frame_bytes": size,
-            **overrides,
-        }
-
-    def verify(rules, expected):
+    def lock(limit):
         write(work / "keel.perf-lock.json", json.dumps({
             "schema": "keel.perf-lock.v1",
             "forbid_effects": [],
-            "frame_budgets": rules,
+            "frame_budgets": [{
+                "symbol": "coro_stackless_demo.spill_child",
+                "opt_mode": "-O3",
+                "require_zero_stackful_fallbacks": True,
+                "target": observed["target"],
+                "max_coro_frame_bytes": limit,
+            }],
         }))
-        result = run(
+
+    def build_verify():
+        return run(
             [compiler, "build", "observed.kova", "-O3", "--verify-perf-lock",
              "-o", "observed"], cwd=work)
-        assert result.returncode == int(bool(expected)), transcript(result)
-        assert result.stderr.splitlines() == expected, transcript(result)
 
-    verify([
-        rule(),
-        rule(opt_mode="-O2", max_coro_frame_bytes=0),
-        rule(target="wasm32-unknown-unknown", max_coro_frame_bytes=0),
-        rule(symbol=fallback_symbol, max_coro_frame_bytes=0, require_zero_stackful_fallbacks=False),
-    ], [])
-    verify([rule(max_coro_frame_bytes=size - 1)], [
-        f"perf-lock: {symbol}: exceeded ({size} B)"])
-    verify([rule(generic_specialization="spill_child[Bytes]")], [
-        f"perf-lock: {symbol}: missing_mapping"])
-    verify([rule(symbol="coro_stackless_demo.not_emitted")], [
-        "perf-lock: coro_stackless_demo.not_emitted: missing_mapping"])
-    verify([rule(symbol=fallback_symbol, max_coro_frame_bytes=0)], [
-        f"perf-lock: {fallback_symbol}: fallback"])
-    verify([rule(coro_frame_includes_header_align=False)], [
-        f"perf-lock: {symbol}: missing_mapping ({size} B)",
-    ])
+    lock(frame["coro_frame_bytes"])
+    assert build_verify().returncode == 0
+    lock(frame["coro_frame_bytes"] - 1)
+    rejected = build_verify()
+    assert rejected.returncode == 1, transcript(rejected)
+    assert "perf-lock: coro_stackless_demo.spill_child: exceeded" in rejected.stderr, transcript(rejected)
+    assert f"({frame['coro_frame_bytes']} B)" in rejected.stderr, transcript(rejected)
+
+    def lock_frame(**overrides):
+        rule = {
+            "symbol": "coro_stackless_demo.spill_child",
+            "opt_mode": "-O3",
+            "require_zero_stackful_fallbacks": True,
+            "target": observed["target"],
+            "max_coro_frame_bytes": frame["coro_frame_bytes"],
+        }
+        rule.update(overrides)
+        write(work / "keel.perf-lock.json", json.dumps({
+            "schema": "keel.perf-lock.v1",
+            "forbid_effects": [],
+            "frame_budgets": [rule],
+        }))
+
+    def check_frame_failure(**overrides):
+        lock_frame(**overrides)
+        result = build_verify()
+        assert result.returncode == 1, transcript(result)
+        messages = [
+            line for line in result.stderr.splitlines()
+            if line.startswith("perf-lock:")
+        ]
+        assert len(messages) == 1, transcript(result)
+        return messages[0]
+
+    assert check_frame_failure(
+        coro_frame_includes_header_align=False) == (
+            "perf-lock: coro_stackless_demo.spill_child: missing_mapping "
+            f"({frame['coro_frame_bytes']} B)"), transcript(rejected)
+    assert check_frame_failure(
+        generic_specialization="spill_child[Bytes]") == (
+            "perf-lock: coro_stackless_demo.spill_child: missing_mapping"), transcript(rejected)
+    assert check_frame_failure(symbol="coro_stackless_demo.not_emitted") == (
+        "perf-lock: coro_stackless_demo.not_emitted: missing_mapping"), transcript(rejected)
+    lock_frame(opt_mode="-O2")
+    assert build_verify().returncode == 0
+    lock_frame(target="aarch64-linux-gnu")
+    assert build_verify().returncode == 0
+
+    fallback_symbol = fallback["symbol"]
+    lock_frame(symbol=fallback_symbol, max_coro_frame_bytes=0)
+    rejected_fallback = build_verify()
+    assert rejected_fallback.returncode == 1, transcript(rejected_fallback)
+    assert [line for line in rejected_fallback.stderr.splitlines() if line.startswith("perf-lock:")] == [
+        f"perf-lock: {fallback_symbol}: fallback"], transcript(rejected_fallback)
+    lock_frame(symbol=fallback_symbol, max_coro_frame_bytes=0,
+               require_zero_stackful_fallbacks=False)
+    assert build_verify().returncode == 0
+    lock_frame()
+    assert build_verify().returncode == 0
 
     generic_source = (work / "observed.kova").read_text()
     declaration = "fn spill_child("
@@ -751,7 +784,7 @@ def check_manifest_cli(compiler, work):
 
 
 def check_evidence_cli(compiler, work):
-    write(work / "test-evidence.kova", """import std.os.{env_get}
+    write(work / "test-evidence.kova", """import std.process.{env_get}
 
 extern "C" fn keel_write_file(path: String, content: String) -> i64
 

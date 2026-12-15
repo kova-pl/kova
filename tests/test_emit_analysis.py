@@ -169,7 +169,11 @@ fn main() {
     }
     assert export(source, temp / "bare-filter.json", "--analysis-filter=inspect") == small
     group = export(source, temp / "package.json", "--analysis-filter=demo")
-    assert group == report
+    # The unfiltered report also includes the implicitly loaded prelude.
+    expected_group = dict(report)
+    expected_group["packages"] = [p for p in report["packages"] if p["name"] != "std.prelude"]
+    expected_group["functions"] = [f for f in report["functions"] if f["package"] != "std.prelude"]
+    assert group == expected_group
     missing = export(source, temp / "missing.json", "--analysis-filter=demo.an")
     assert not missing["structs"] and not missing["enums"] and not missing["functions"]
 

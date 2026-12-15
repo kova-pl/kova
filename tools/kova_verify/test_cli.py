@@ -63,6 +63,44 @@ class VerifierCliTests(unittest.TestCase):
         self.assertGreater(report["total_vcs"], 0, report)
         return report
 
+    def test_usage_errors_go_to_stderr(self):
+        for args, expected in [
+            (["verify"], "requires at least one"),
+            (["--typo"], "unknown option"),
+            (["verify", "source.kova", "--typo"], "unknown option"),
+            (["verify", "--analysis-json=missing.json", "--typo"], "unknown option"),
+        ]:
+            with self.subTest(args=args):
+                result = subprocess.run([self.verifier, *args], capture_output=True, text=True, timeout=90)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("error:", result.stderr)
+                self.assertIn(expected, result.stderr)
+                if "--typo" in args:
+                    self.assertIn("--typo", result.stderr)
+
+    def test_incomplete_helper_prevents_proof(self):
+        self.assert_incomplete('fn helper() -> i64 { std.todo("pending") }', "helper()")
+
+    def test_unused_generic_prevents_proof(self):
+        self.assert_incomplete('fn unused[T](x: T) -> T { std.todo("unused") }', "1")
+
+    def assert_incomplete(self, helper, body):
+        source = self.scratch / "incomplete.kova"
+        source.write_text(f"""package verify_smoke
+{helper}
+@ensures(result == 1)
+pub fn target() -> i64 {{ return {body} }}
+""")
+        result = subprocess.run(
+            [self.verifier, "verify", source, "--filter=.target"],
+            env={**os.environ, "KOVA_BIN": str(COMPILER), "TMPDIR": str(self.scratch)},
+            capture_output=True, text=True, timeout=90,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("E1906", result.stdout + result.stderr)
+        self.assertIn("std.todo", result.stdout + result.stderr)
+
     def test_typed_loop_contract(self):
         for body, status, verdict in (("cursor + 1", 0, "PROVED"), ("cursor", 1, "REFUTED")):
             with self.subTest(body=body):

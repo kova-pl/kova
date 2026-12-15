@@ -1,0 +1,237 @@
+//! URI reference resolution and JSON Pointer fragment helpers.
+
+package x.schema.json2020
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.internal.rt
+import std.text.scan.{byte_at, byte_len, byte_slice}
+
+fn uri_fragment_offset(uri: String) -> i64 {
+    let size = byte_len(uri)
+    let mut index = 0
+    while index < size {
+        if byte_at(uri, index) == 35 {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+fn uri_strip_fragment(uri: String) -> String {
+    let offset = uri_fragment_offset(uri)
+    if offset < 0 {
+        return uri
+    }
+    return byte_slice(uri, 0, offset)
+}
+
+fn uri_fragment(uri: String) -> String {
+    let offset = uri_fragment_offset(uri)
+    if offset < 0 {
+        return ""
+    }
+    return byte_slice(uri, offset + 1, byte_len(uri))
+}
+
+fn uri_scheme_end(uri: String) -> i64 {
+    let size = byte_len(uri)
+    let mut index = 0
+    while index < size {
+        let ch = byte_at(uri, index)
+        if ch == 58 {
+            if index == 0 {
+                return -1
+            }
+            return index
+        }
+        let alpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122)
+        let valid = alpha || (index > 0 && (
+            (ch >= 48 && ch <= 57) || ch == 43 || ch == 45 || ch == 46))
+        if !valid {
+            return -1
+        }
+        index += 1
+    }
+    return -1
+}
+
+struct UriParts {
+    scheme: String,
+    authority: String,
+    path: String,
+    query: String,
+    fragment: String,
+}
+
+fn split_uri(uri: String, scheme_end: i64) -> UriParts {
+    let size = byte_len(uri)
+    let authority_start = scheme_end + 1
+    let mut pos = authority_start
+    if byte_at(uri, pos) == 47 && byte_at(uri, pos + 1) == 47 {
+        pos += 2
+        while pos < size && byte_at(uri, pos) != 47 &&
+        byte_at(uri, pos) != 63 && byte_at(uri, pos) != 35 {
+            pos += 1
+        }
+    }
+    let path_start = pos
+    while pos < size && byte_at(uri, pos) != 63 && byte_at(uri, pos) != 35 {
+        pos += 1
+    }
+    let query_start = pos
+    while pos < size && byte_at(uri, pos) != 35 {
+        pos += 1
+    }
+    // Keep the delimiters so an empty query can replace a base query.
+    return UriParts {
+        scheme: byte_slice(uri, 0, authority_start),
+        authority: byte_slice(uri, authority_start, path_start),
+        path: byte_slice(uri, path_start, query_start),
+        query: byte_slice(uri, query_start, pos),
+        fragment: byte_slice(uri, pos, size),
+    }
+}
+
+fn path_normalize(path: String) -> String {
+    let size = byte_len(path)
+    let mut segments = Vec[String].new()
+    defer segments.drop()
+    let mut pos = 0
+    while pos < size {
+        let slash = byte_at(path, pos) == 47
+        let start = pos
+        if slash {
+            pos += 1
+        }
+        let name = pos
+        while pos < size && byte_at(path, pos) != 47 {
+            pos += 1
+        }
+        let dot = byte_at(path, name) == 46
+        let single = dot && pos - name == 1
+        let double = dot && pos - name == 2 && byte_at(path, name + 1) == 46
+        if single || double {
+            if slash && double {
+                let _ = segments.pop()
+            }
+            if slash && pos == size {
+                segments.push("/")
+            }
+            if !slash && pos < size {
+                pos += 1
+            }
+        } else {
+            segments.push(byte_slice(path, start, pos))
+        }
+    }
+    let output = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(output) } }
+    let mut index = 0
+    while index < segments.len() {
+        let segment = segments[index]
+        unsafe { keel_buf_push_str(output, segment) }
+        index += 1
+    }
+    return unsafe { keel_buf_as_str(output) } + ""
+}
+
+fn uri_merge(base: UriParts, path: String) -> String {
+    if byte_at(path, 0) == 47 {
+        return path
+    }
+    if base.authority != "" && base.path == "" {
+        return "/" + path
+    }
+    let mut end = byte_len(base.path)
+    while end > 0 && byte_at(base.path, end - 1) != 47 {
+        end -= 1
+    }
+    return byte_slice(base.path, 0, end) + path
+}
+
+fn uri_resolve(base: String, reference: String) -> String {
+    if base == "" || uri_scheme_end(reference) >= 0 {
+        return reference
+    }
+    let origin = split_uri(base, uri_scheme_end(base))
+    let target = split_uri(reference, -1)
+    if target.authority != "" {
+        return origin.scheme + target.authority + path_normalize(target.path) +
+        target.query + target.fragment
+    }
+    let path = if target.path == "" { origin.path } else { path_normalize(uri_merge(
+        origin,
+        target.path,
+    )) }
+    let query = if target.path == "" && target.query == "" { origin.query } else { target.query }
+    return origin.scheme + origin.authority + path + query + target.fragment
+}
+
+fn uri_hex_digit(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 {
+        return ch - 48
+    }
+    if ch >= 65 && ch <= 70 {
+        return ch - 55
+    }
+    if ch >= 97 && ch <= 102 {
+        return ch - 87
+    }
+    return -1
+}
+
+fn uri_percent_decode(text: String) -> String {
+    let size = byte_len(text)
+    if size == 0 {
+        return ""
+    }
+    let output = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(output) } }
+    let mut index = 0
+    while index < size {
+        if byte_at(text, index) == 37 && index + 2 < size {
+            let high = uri_hex_digit(byte_at(text, index + 1))
+            let low = uri_hex_digit(byte_at(text, index + 2))
+            if high >= 0 && low >= 0 {
+                let value = high * 16 + low
+                unsafe { keel_buf_push_byte(output, value) }
+                index += 3
+                continue
+            }
+        }
+        unsafe { keel_buf_push_byte(output, byte_at(text, index)) }
+        index += 1
+    }
+    return schema_buffer_text(output)
+}
+
+fn uri_anchor_name(text: String) -> Result[String, SchemaError] {
+    return check_anchor_name(uri_percent_decode(text), text)
+}
+
+fn check_anchor_name(decoded: String, text: String) -> Result[String, SchemaError] {
+    if decoded == "" {
+        return Err(SchemaError.InvalidAnchor(text))
+    }
+    let first = byte_at(decoded, 0)
+    if ! ((first >= 65 && first <= 90) || (first >= 97 && first <= 122) || first == 95) {
+        return Err(SchemaError.InvalidAnchor(text))
+    }
+    let mut index = 1
+    while index < byte_len(decoded) {
+        let ch = byte_at(decoded, index)
+        let valid = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+        (ch >= 48 && ch <= 57) || ch == 95 || ch == 45 || ch == 46 || ch == 58
+        if !valid {
+            return Err(SchemaError.InvalidAnchor(text))
+        }
+        index += 1
+    }
+    return Ok(decoded)
+}
+
+fn generated_uri(index: i64) -> String {
+    return "urn:keel:json-schema:" + fmt_i64(index)
+}

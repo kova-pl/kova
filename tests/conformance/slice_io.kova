@@ -1,0 +1,161 @@
+import std.bytes.bytesize.{ByteSize}
+import std.io.{Reader, Writer, IoErr, MemoryReader, MemoryWriter, read_exact, write_all, read_append, write_buffer, BufReader, copy}
+import std.bytes.{Bytes}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+struct ShortStream {
+    calls: i64,
+}
+
+impl Reader for ShortStream {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        assert_msg(dst.len() > 0, "empty read reached stream")
+        if self.calls == 3 { return Err(IoErr.Canceled) }
+        dst[0] = builtin.lossy_to[u8](97 + self.calls)
+        self.calls += 1
+        return Ok(1)
+    }
+}
+
+impl Writer for ShortStream {
+    fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        assert_msg(src.len() > 0, "empty write reached stream")
+        if self.calls == 3 { return Ok(0) }
+        if self.calls > 3 { return Err(IoErr.TimedOut) }
+        assert_msg(src[0] == builtin.lossy_to[u8](97 + self.calls), "wrong write suffix")
+        self.calls += 1
+        return Ok(1)
+    }
+
+    fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+struct GrowingStream {
+    storage: Bytes,
+    written: i64,
+}
+
+impl Reader for GrowingStream {
+    fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
+        assert(builtin.addr(dst.as_ptr()) != builtin.addr(self.storage.as_mut_ptr()))
+        self.storage.try_reserve(65536) catch { return Err(IoErr.OutOfMemory) }
+        self.storage.push_byte(97) catch { return Err(IoErr.OutOfMemory) }
+        dst[0] = 98
+        return Ok(1)
+    }
+}
+
+impl Writer for GrowingStream {
+    fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        if self.written == 0 {
+            assert(builtin.addr(src.as_ptr()) != builtin.addr(self.storage.as_mut_ptr()))
+            self.storage.try_reserve(1048576) catch { return Err(IoErr.OutOfMemory) }
+            assert(src[0] == 97)
+            self.written = 1
+            return Ok(1)
+        }
+        assert(src[0] == 98)
+        self.written += src.len()
+        return Ok(builtin.lossy_to[usize](src.len()))
+    }
+
+    fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+fn check_growth() -> Result[void, IoErr] {
+    let mut buf = Bytes.from_str("a") catch { return Err(IoErr.OutOfMemory) }
+    defer buf.drop()
+    let mut stream = GrowingStream { storage: Bytes.new(), written: 0 }
+    assert((try read_append(mut stream, mut buf, 8)) == 1)
+    assert((buf.to_str() catch { "" }) == "ab")
+    while buf.len() < 4097 {
+        buf.push_byte(98) catch { return Err(IoErr.OutOfMemory) }
+    }
+    try write_buffer(mut stream, mut buf)
+    assert_eq(stream.written, 4097)
+    let text = "small"
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(text.as_bytes()), 2)
+    defer reader.drop()
+    match reader.read_all(ByteSize.b(9223372036854775808)) {
+        Err(IoErr.InvalidInput) => {},
+        Ok(move bytes) => { bytes.drop(); assert(false) },
+        Err(_) => assert(false),
+    }
+    let all = try reader.read_all(ByteSize.b(9223372036854775807))
+    defer all.drop()
+    assert((all.to_str() catch { "" }) == text)
+    let empty = try reader.read_all(ByteSize.b(9223372036854775807))
+    defer empty.drop()
+    assert_eq(empty.len(), 0)
+    return Ok(void)
+}
+
+fn check_line_snapshots() -> Result[void, IoErr] {
+    let input = "a\r\nb\nlast"
+    let mut reader = BufReader[MemoryReader].new(MemoryReader.new(input.as_bytes()), 2)
+    defer reader.drop()
+    let first = try reader.read_line(8)
+    let second = try reader.read_line(8)
+    let last = try reader.read_line(8)
+    assert((try reader.read_line(8)) == None)
+    assert((first ?? "") == "a" && (second ?? "") == "b" && (last ?? "") == "last")
+    return Ok(void)
+}
+
+fn exercise() -> Result[void, IoErr] {
+    try check_line_snapshots()
+    try check_growth()
+    let text = "abc"
+    let dst: []mut u8 = [0, 0, 0, 255]
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut reader = MemoryReader.new(text.as_bytes())
+    try read_exact(mut reader, dst[0..3])
+    assert_msg(dst[0] == 97 && dst[2] == 99 && dst[3] == 255, "read changed suffix")
+    assert_eq(reader.position(), 3)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, before)
+    assert_msg(match read_exact(mut reader, dst) {
+        Err(IoErr.UnexpectedEof) => true, _ => false,
+    }, "expected premature EOF")
+    let mut short = ShortStream { calls: 0 }
+    try read_exact(mut short, dst[0..0])
+    try write_all(mut short, text.as_bytes()[0..0])
+    assert_eq(short.calls, 0)
+    assert_msg(match read_exact(mut short, dst) {
+        Err(IoErr.Canceled) => true, _ => false,
+    }, "lost cancellation")
+    assert_msg(dst[0] == 97 && dst[1] == 98 && dst[2] == 99 && dst[3] == 255, "wrong read suffix")
+    short.calls = 0
+    try write_all(mut short, text.as_bytes())
+    assert_eq(short.calls, 3)
+    assert_msg(match write_all(mut short, text.as_bytes()) {
+        Err(IoErr.WriteZero) => true, _ => false,
+    }, "expected WriteZero")
+    short.calls = 4
+    assert_msg(match write_all(mut short, text.as_bytes()) {
+        Err(IoErr.TimedOut) => true, _ => false,
+    }, "lost timeout")
+    reader.reset()
+    let mut buf = Bytes.from_str("prefix") catch { return Err(IoErr.Other) }
+    defer buf.drop()
+    assert_msg((try read_append(mut reader, mut buf, 8)) == 3, "wrong append count")
+    assert_msg((buf.to_str() catch { "" }) == "prefixabc", "lost prefix")
+    assert_msg((try read_append(mut reader, mut buf, 8)) == 0, "EOF appended data")
+    short.calls = 3
+    assert(match read_append(mut short, mut buf, 3) {
+        Err(IoErr.Canceled) => true, _ => false,
+    })
+    assert_eq(buf.len(), 9)
+    assert((buf.to_str() catch { "" }) == "prefixabc")
+    reader.reset()
+    let mut sink = MemoryWriter.new()
+    defer sink.drop()
+    assert_msg((try copy(mut reader, mut sink)) == 3, "wrong copy count")
+    assert_msg((sink.to_str() catch { return Err(IoErr.Other) }) == text, "wrong copy output")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    assert_msg(exercise().is_ok(), "unexpected I/O error")
+    return 0
+}

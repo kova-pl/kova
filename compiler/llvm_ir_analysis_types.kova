@@ -357,6 +357,10 @@ struct LiaOrigin {
     arena_owner: i64 = -1,
     chain: String = "",
     manager_site: i64 = -1,
+    // Manager creation site plus lexical activation identifies a region.
+    // Site IDs remain stable when the dataflow solver revisits a loop.
+    generation: i64 = -1,
+    parent_region: i64 = -1,
 }
 struct LiaOriginLink { origin: LiaOrigin, next: i64 = -1, }
 struct LiaManagerValue { refs: i64 = -1, managers: i64 = -1, homes: i64 = -1, fields: i64 = -1, }
@@ -382,11 +386,27 @@ struct LiaManagerRun {
     returned: Vec[LiaManagerValue],
     scope_start: i64 = 0,
     ambient: i64,
+    parent_ambient: i64 = -1,
 }
 
 fn lia_origin_link(flow: LiaManagerFlow, origin: LiaOrigin, next: i64) -> i64 {
     flow.origins.push(LiaOriginLink { origin: origin, next: next })
     return flow.origins.len() - 1
+}
+
+// Compare lexical sites, since a loop revisit can allocate fresh links.
+fn lia_same_ancestry(flow: LiaManagerFlow, left: i64, right: i64) -> bool {
+    let mut a = left
+    let mut b = right
+    while a != b {
+        if a < 0 || b < 0 { return false }
+        let x = flow.origins.index_get(a).origin
+        let y = flow.origins.index_get(b).origin
+        if x.generation != y.generation { return false }
+        a = x.parent_region
+        b = y.parent_region
+    }
+    return true
 }
 
 fn lia_add_origin(flow: LiaManagerFlow, head: i64, origin: LiaOrigin) -> i64 {
@@ -395,7 +415,8 @@ fn lia_add_origin(flow: LiaManagerFlow, head: i64, origin: LiaOrigin) -> i64 {
         let link = flow.origins.index_get(cursor)
         let prior = link.origin
         if prior.role == origin.role && prior.site == origin.site && prior.arena_owner == origin.arena_owner &&
-           prior.manager_site == origin.manager_site { return head }
+           prior.manager_site == origin.manager_site && prior.generation == origin.generation &&
+           lia_same_ancestry(flow, prior.parent_region, origin.parent_region) { return head }
         cursor = link.next
     }
     return lia_origin_link(flow, origin, head)
@@ -589,15 +610,15 @@ fn lia_cfg_predecessors(cfg: LiaCfg) -> Vec[Vec[i64]] {
 }
 
 fn lia_destroy_preds(preds: Vec[Vec[i64]]) {
-    for incoming in preds { incoming.destroy() }
-    preds.destroy()
+    for incoming in preds { incoming.drop() }
+    preds.drop()
 }
 
 fn lia_cfg_rpo(cfg: LiaCfg) -> Vec[i64] {
     let visited = HashSet[i64].create()
-    defer visited.destroy()
+    defer visited.drop()
     let stack = Vec[i64].new()
-    defer stack.destroy()
+    defer stack.drop()
     let order = Vec[i64].new()
     if cfg.entry < 0 || cfg.entry >= cfg.blocks.len() { return order }
     stack.push(cfg.entry)

@@ -3,6 +3,7 @@ package kova_stage1
 // Standalone: copy beside compiler/obs*.kova and runtime_abi.kova, then
 // kova check and kova test this file --verify-llvm --link-lib=<libkeel_rt_obs_stub.a>.
 // Child modes isolate listeners and signal policy.
+import std.time.{Duration}
 import obsd_main
 import obs_client
 import obs_server
@@ -10,7 +11,7 @@ import obs_mtls
 import runtime_abi
 import std.bytes.{Bytes}
 import std.collections.{Vec}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 import std.process.{Cmd}
 import std.text.{byte_at, byte_len, contains}
 
@@ -32,13 +33,13 @@ fn e2e_bytes(size: i64) -> Bytes {
 }
 fn e2e_command(program: String, args: Vec[String]) -> String {
     let command = Cmd.new(program) catch { assert_msg(false, "e2e command"); return "" }
-    let output = command.args(args).timeout_ms(30000).output() catch { assert_msg(false, "e2e process"); return "" }; defer output.destroy()
+    let output = command.args(args).timeout(Duration.from_ms(30000)).output() catch { assert_msg(false, "e2e process"); return "" }; defer output.drop()
     let error = output.stderr_str() catch { assert_msg(false, "invalid stderr"); return "" }
     assert_msg(output.success(), error)
     return output.stdout_str() catch { assert_msg(false, "e2e stdout"); return "" }
 }
 fn e2e_shell(script: String, executable: String, path: String, extra: String) -> String {
-    let args = Vec[String].new(); defer args.destroy()
+    let args = Vec[String].new(); defer args.drop()
     for arg in ["-c", script, "obs-e2e", executable, path, extra] { args.push(arg) }
     return e2e_command("/bin/sh", args)
 }
@@ -69,7 +70,7 @@ fn e2e_transfer(fd: i32, bytes: Bytes, start: i64, end: i64, writing: bool) {
     }
 }
 fn e2e_peer(path: String) -> i64 {
-    let address = e2e_bytes(106); defer address.destroy(); e2e_sockaddr(address)
+    let address = e2e_bytes(106); defer address.drop(); e2e_sockaddr(address)
     let socket_path = path + "/control.sock"
     for i in 0..byte_len(socket_path) { assert_msg(obs_write_le(address, 2 + i, 1, builtin.lossy_to[u64](byte_at(socket_path, i))), "socket path") }
     let fd = unsafe { socket(1, 1, 0) }; assert_msg(fd >= 0, "UDS socket"); defer { let _closed = unsafe { keel_rt_host_close(fd) } }
@@ -77,15 +78,15 @@ fn e2e_peer(path: String) -> i64 {
     assert_eq(unsafe { chmod(socket_path, 384) }, builtin.truncate[i32](0))
     assert_eq(unsafe { listen(fd, 4) }, builtin.truncate[i32](0))
     assert_eq(unsafe { keel_write_file(path + "/ready", "ready") }, 0)
-    let manifest = e2e_manifest(); defer manifest.destroy()
+    let manifest = e2e_manifest(); defer manifest.drop()
     // One direct exchange and the two manifest checks in routed dispatch.
     for _ in 0..3 {
         let peer = unsafe { accept(fd, ptr.from_addr[*mut u8](0), ptr.from_addr[*mut u8](0)) }
         assert_msg(peer >= 0, "UDS accept"); defer { let _closed = unsafe { keel_rt_host_close(peer) } }
-        let request = e2e_bytes(32); defer request.destroy(); e2e_transfer(peer, request, 0, 32, false)
-        let Some(frame) = obs_decode_frame(request) else { assert_msg(false, "manifest request"); return 1 }; defer frame.payload.destroy()
+        let request = e2e_bytes(32); defer request.drop(); e2e_transfer(peer, request, 0, 32, false)
+        let Some(frame) = obs_decode_frame(request) else { assert_msg(false, "manifest request"); return 1 }; defer frame.payload.drop()
         assert_eq(frame.opcode, 1); assert_eq(frame.payload.len(), 0)
-        let Some(reply) = obs_encode_frame(ObsFrame { opcode: 1, flags: 0, request_id: frame.request_id, status: OBS_OK, payload: manifest }) else { assert_msg(false, "manifest reply"); return 1 }; defer reply.destroy()
+        let Some(reply) = obs_encode_frame(ObsFrame { opcode: 1, flags: 0, request_id: frame.request_id, status: OBS_OK, payload: manifest }) else { assert_msg(false, "manifest reply"); return 1 }; defer reply.drop()
         // Split both the header and payload across writes.
         for part in [0, 7, 32, 63] {
             let end = if part == 0 { 7 } else if part == 7 { 32 } else if part == 32 { 63 } else { reply.len() }
@@ -96,16 +97,16 @@ fn e2e_peer(path: String) -> i64 {
 }
 fn e2e_client(path: String) -> i64 {
     let Some(directory) = obsd_directory(path) else { assert_msg(false, "trusted directory"); return 1 }; defer { unsafe { keel_rt_host_dir_close(directory.handle) } }
-    let Some(identity) = obsd_socket_identity(directory, "control.sock") else { assert_msg(false, "C99 identity"); return 1 }; defer identity.destroy()
+    let Some(identity) = obsd_socket_identity(directory, "control.sock") else { assert_msg(false, "C99 identity"); return 1 }; defer identity.drop()
     assert_eq(identity.len(), 24)
-    let discovered = obsd_discover(directory, 64) catch { assert_msg(false, "C99 discovery"); return 1 }; defer discovered.names.destroy()
+    let discovered = obsd_discover(directory, 64) catch { assert_msg(false, "C99 discovery"); return 1 }; defer discovered.names.drop()
     assert_msg(!discovered.unavailable && !discovered.limited, "complete socket catalog")
     assert_eq(discovered.names.len(), 1); assert_eq(discovered.names.index_get(0), "control.sock")
-    let empty = e2e_bytes(0); defer empty.destroy()
+    let empty = e2e_bytes(0); defer empty.drop()
     let request = ObsFrame { opcode: 1, flags: 0, request_id: 71, status: OBS_OK, payload: empty }
-    let Some(wire) = obs_encode_frame(request) else { assert_msg(false, "encode request"); return 1 }; defer wire.destroy()
+    let Some(wire) = obs_encode_frame(request) else { assert_msg(false, "encode request"); return 1 }; defer wire.drop()
     for field in [8, 16] {
-        let wrong = identity.slice_owned(0, 24) catch { assert_msg(false, "wrong identity"); return 1 }; defer wrong.destroy()
+        let wrong = identity.slice_owned(0, 24) catch { assert_msg(false, "wrong identity"); return 1 }; defer wrong.drop()
         assert_msg(obs_write_le(wrong, field, 8, obs_read_le(identity, field, 8) + 1), "different inode or owner")
         assert_msg(obs_uds_exchange(unsafe { keel_rt_host_dir_fd(directory.handle) }, "control.sock", wrong, wire, 100).is_none(), "identity mismatch rejected before sending")
     }
@@ -114,14 +115,14 @@ fn e2e_client(path: String) -> i64 {
     for name in ["../control.sock", "alias.sock", "regular", ".", "..", "control.sock\0suffix"] {
         assert_msg(obsd_socket_identity(directory, name).is_none(), "reject untrusted target path")
     }
-    let Some(reply) = obsd_exchange(directory, "control.sock", request, builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000) else { assert_msg(false, "C99 UDS exchange"); return 1 }; defer reply.payload.destroy()
-    let manifest = e2e_manifest(); defer manifest.destroy()
+    let Some(reply) = obsd_exchange(directory, "control.sock", request, builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000) else { assert_msg(false, "C99 UDS exchange"); return 1 }; defer reply.payload.drop()
+    let manifest = e2e_manifest(); defer manifest.drop()
     assert_eq(reply.request_id, 71); assert_msg(reply.payload.eq(manifest), "manifest round trip")
-    let route = Bytes.owned_from_str("\x0ccontrol.sock") catch { assert_msg(false, "route"); return 1 }; defer route.destroy()
+    let route = Bytes.owned_from_str("\x0ccontrol.sock") catch { assert_msg(false, "route"); return 1 }; defer route.drop()
     let options = ObsdOptions { host: "127.0.0.1", port: 0, tls: ObsMtlsConfig { cert: "cert", key: "key", client_ca: "ca" },
         uds_dir: path, audit_log: path + "/route.jsonl", max_instances: 64, max_tokens: 16384 }
     let Some(routed) = obsd_dispatch(directory, options, "reader", ObsFrame { opcode: 1, flags: OBS_SERVER_INSTANCE_ROUTE, request_id: 72, status: OBS_OK, payload: route },
-        builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000) else { assert_msg(false, "routed manifest"); return 1 }; defer routed.payload.destroy()
+        builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000) else { assert_msg(false, "routed manifest"); return 1 }; defer routed.payload.drop()
     assert_eq(routed.status, OBS_OK); assert_msg(routed.payload.eq(manifest), "daemon forwards authenticated UDS reply")
     assert_msg(contains(unsafe { keel_read_file(options.audit_log) }, "\"request_id\":72"), "routed request audited")
     assert_eq(unsafe { chmod(path + "/control.sock", 438) }, builtin.truncate[i32](0))
@@ -134,9 +135,9 @@ fn e2e_client(path: String) -> i64 {
 fn e2e_audit_limit(path: String) -> i64 {
     let first = "{\"status\":\"ok\"}\n"; let log = path + "/limited.jsonl"
     assert_msg(obsd_audit(log, first), "initial record")
-    let previous = e2e_bytes(16); defer previous.destroy()
+    let previous = e2e_bytes(16); defer previous.drop()
     assert_eq(unsafe { getrlimit(1, previous.as_mut_ptr()) }, builtin.truncate[i32](0))
-    let limited = previous.slice_owned(0, 16) catch { assert_msg(false, "file limit"); return 1 }; defer limited.destroy()
+    let limited = previous.slice_owned(0, 16) catch { assert_msg(false, "file limit"); return 1 }; defer limited.drop()
     assert_msg(obs_write_le(limited, 0, 8, builtin.lossy_to[u64](byte_len(first) + 3)), "short write limit")
     assert_eq(unsafe { setrlimit(1, limited.as_mut_ptr()) }, builtin.truncate[i32](0))
     let written = obsd_audit(log, "{\"status\":\"long enough to force a short write\"}\n")
@@ -179,11 +180,11 @@ fn e2e_audit(path: String) {
     assert_msg(!obsd_audit(path + "/audit-link", "{}\n") && !obsd_audit(path, "{}\n"), "reject symlink and directory audit sinks")
     assert_msg(!obsd_audit(log + "\0suffix", "{}\n"), "reject NUL path")
     assert_msg(obsd_directory(path + "\0suffix").is_none(), "reject NUL deployment path")
-    let discovered = obsd_discover(directory, 64) catch { assert_msg(false, "regular file discovery"); return }; defer discovered.names.destroy()
+    let discovered = obsd_discover(directory, 64) catch { assert_msg(false, "regular file discovery"); return }; defer discovered.names.drop()
     assert_msg(!discovered.unavailable && discovered.names.len() == 0, "audit files excluded from socket catalog")
 }
 fn e2e_run(executable: String) -> i64 {
-    let template = Bytes.owned_from_str("/tmp/ko-e2e-XXXXXX") catch { assert_msg(false, "temporary directory"); return 1 }; defer template.destroy()
+    let template = Bytes.owned_from_str("/tmp/ko-e2e-XXXXXX") catch { assert_msg(false, "temporary directory"); return 1 }; defer template.drop()
     template.push_byte(builtin.truncate[u8](0)) catch { assert_msg(false, "terminate template"); return 1 }
     assert_msg(unsafe { mkdtemp(template.as_mut_ptr()) } != 0, "private temporary directory"); template.set_len(template.len() - 1)
     let path = template.to_str() catch { assert_msg(false, "temporary path"); return 1 }
@@ -192,13 +193,13 @@ fn e2e_run(executable: String) -> i64 {
         let _removed = unsafe { keel_remove_dir(path) }
     }
     e2e_audit(path)
-    let limited = Vec[String].new(); defer limited.destroy(); limited.push("--audit-limit"); limited.push(path)
+    let limited = Vec[String].new(); defer limited.drop(); limited.push("--audit-limit"); limited.push(path)
     let _limited = e2e_command(executable, limited)
     assert_eq(unsafe { keel_write_file(path + "/regular", "") }, 0)
     assert_eq(unsafe { symlink(path + "/control.sock", path + "/alias.sock") }, builtin.truncate[i32](0))
     let _uds = e2e_shell("set -eu\n\"$1\" --peer \"$2\" &\npid=$!\ntrap 'kill -TERM \"$pid\" 2>/dev/null || true' EXIT\ni=0\nwhile [ ! -f \"$2/ready\" ]; do i=$((i+1)); [ \"$i\" -lt 100 ]; kill -0 \"$pid\"; sleep 0.05; done\n\"$1\" --client \"$2\"\nwait \"$pid\"\ntrap - EXIT", executable, path, "")
     let openssl = unsafe { keel_env_get("OPENSSL") }
-    let cert = Vec[String].new(); defer cert.destroy()
+    let cert = Vec[String].new(); defer cert.drop()
     for arg in ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-keyout", path + "/key.pem", "-out", path + "/cert.pem"] { cert.push(arg) }
     let _cert = e2e_command(if openssl == "" { "openssl" } else { openssl }, cert)
     for signal in ["INT", "TERM"] {
@@ -208,7 +209,7 @@ fn e2e_run(executable: String) -> i64 {
     println("obs/obsd C99 e2e ok"); return 0
 }
 fn e2e_entry() -> i64 {
-    let arena = ArenaMgr.create(67108864); defer arena.destroy(); let mut status = 1
+    let arena = ArenaMgr.create(ByteSize.b(67108864)); defer arena.destroy(); let mut status = 1
     with (mem: arena) {
         let executable = unsafe { keel_argv(0) }; let argument = unsafe { keel_argv(1) }
         // Allow a single child case to be checked through kova test as well.
@@ -219,7 +220,7 @@ fn e2e_entry() -> i64 {
         else if mode == "--audit-limit" { status = e2e_audit_limit(path) }
         else if mode == "--audit" { e2e_audit(path); status = 0 }
         else if mode == "--daemon" {
-            let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push(executable)
+            let arguments = Vec[String].new(); defer arguments.drop(); arguments.push(executable)
             for i in 2..unsafe { keel_argc() } { arguments.push(unsafe { keel_argv(i) }) }; status = obsd_run(arguments)
         } else { status = e2e_run(executable) }
     }

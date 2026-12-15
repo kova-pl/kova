@@ -133,6 +133,21 @@ fn parse_qualified_pattern_type(st: CompilerState, expected: i64) -> i64 {
     return parse_type(st)
 }
 
+fn pattern_moves(bindings: i64) -> bool {
+    for i in 0..ivec_len(bindings) {
+        if ivec_get(ivec_get(bindings, i), 2) == PATTERN_BIND_MOVE { return true }
+    }
+    return false
+}
+
+// Check each product independently, including nested alternatives, before
+// merging its bindings. Borrow-only arms leave the subject intact.
+fn check_pattern_ownership(st: CompilerState, pos: i64, bindings: i64, residual: bool) {
+    if residual && pattern_moves(bindings) {
+        report_error_at(st, pos, "E0713", "move pattern must transfer every owned payload; bind each with `move`")
+    }
+}
+
 fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
     let pos = cur_pos(st)
     let name = peek_text(st)
@@ -147,6 +162,7 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
     }
     let used = ivec_new()
     let merged = ivec_new()
+    let mut residual = false
     let mut condition = "(bool 1)"
     let mut rest = false
     let fields = svec_new()
@@ -186,6 +202,7 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
             } else {
                 part = binding_pattern(st, field_pos, field_ty, PATTERN_BIND_VALUE, value)
             }
+            if type_is_unique(st, field_ty) && !pattern_moves(part.bindings) { residual = true }
             if sensitive_member(st, ty, index) { mark_sensitive_pattern(part.bindings) }
             if !str_eq(part.key, "_") {
                 let _field = svec_push(fields, field + ":" + part.key)
@@ -204,6 +221,12 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
     if !str_eq(condition, "(bool 1)") {
         key = name + "{" + bmeta_join(fields, ",") + "}"
     }
+    if rest {
+        for i in 0..ivec_len(member_types(st, ty)) {
+            if !contains_number(used, i) && type_is_unique(st, type_component(st, ty, i)) { residual = true }
+        }
+    }
+    check_pattern_ownership(st, pos, merged, residual)
     let node = coverage_node(PATTERN_NODE_STRUCT, aggregate_name(st, ty), nodes, 0, -1, 0)
     return PatternPlan { condition: condition, key: key, bindings: merged, node: node }
 }
@@ -452,6 +475,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String, imported: 
     }
     let label = key
     let nodes = ivec_new()
+    let mut residual = false
     let condition_record = variant_pattern_record(st, record, payload, -1, "")
     let mut condition = "(match_expr bool " + subject + " (arm " + condition_record + " (bool 1)) (default (bool 0)))"
     let bindings = ivec_new()
@@ -467,6 +491,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String, imported: 
                 value = "(match_expr " + ty_to_kir(st, part_ty) + " " + subject + " (arm " + extract + " (var " + name + ")) (default " + fallback + "))"
             }
             let plan: PatternPlan = parse_nested_pattern(st, part_ty, value)
+            if type_is_unique(st, part_ty) && !pattern_moves(plan.bindings) { residual = true }
             let _child = ivec_push(nodes, plan.node)
             if !str_eq(plan.key, "_") {
                 key = key + ":" + i64_text(count) + "=" + plan.key
@@ -481,6 +506,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String, imported: 
     if count != 0 && count != arity {
         report_error_at(st, pos, "E0844", "variant pattern expects " + i64_text(arity) + " payload pattern(s)")
     }
+    check_pattern_ownership(st, pos, bindings, residual)
     let node = coverage_node(PATTERN_NODE_VARIANT, label, nodes, 0, -1, 0)
     return PatternPlan { condition: condition, key: key, bindings: bindings, node: node }
 }
@@ -500,6 +526,7 @@ fn variant_pattern_record(st: CompilerState, record: String, payload: i64, selec
 }
 
 fn parse_tuple_pattern(st: CompilerState, pos: i64, ty: i64, subject: String) -> PatternPlan {
+    let mut residual = false
     let tuple = aggregate_kind(st, ty) == AGG_TUPLE
     let arity = if tuple { ivec_len(member_types(st, ty)) } else { 0 }
     let bindings = ivec_new()
@@ -511,6 +538,7 @@ fn parse_tuple_pattern(st: CompilerState, pos: i64, ty: i64, subject: String) ->
         let field_ty = if index < arity { type_component(st, ty, index) } else { -1 }
         let field = pattern_field(subject, "_" + i64_text(index), index)
         let part = parse_nested_pattern(st, field_ty, field)
+        if type_is_unique(st, field_ty) && !pattern_moves(part.bindings) { residual = true }
         let _node = ivec_push(nodes, part.node)
         let _key = svec_push(keys, part.key)
         append_pattern_bindings(st, bindings, part.bindings)
@@ -524,6 +552,7 @@ fn parse_tuple_pattern(st: CompilerState, pos: i64, ty: i64, subject: String) ->
     } else if index != arity {
         report_error_at(st, pos, "E0844", "tuple pattern expects " + i64_text(arity) + " elements, got " + i64_text(index))
     }
+    check_pattern_ownership(st, pos, bindings, residual)
     let node = coverage_node(PATTERN_NODE_STRUCT, TUPLE_COVERAGE_LABEL, nodes, 0, -1, 0)
     let key = if condition == "(bool 1)" { "_" } else { "(" + bmeta_join(keys, ",") + ")" }
     return PatternPlan { condition: condition, key: key, bindings: bindings, node: node }
@@ -833,7 +862,7 @@ fn activate_pattern_bindings(st: CompilerState, bindings: i64, base: i64, guard:
         if type_is_unique(st, ivec_get(binding, 1)) && mode != PATTERN_BIND_MOVE { operation = 10 }
         let owns_value = operation == 3 && !guard && owned_subject
         if owns_value { hir_lint_local(st, base + i, false, false) }
-        flow_binding_event_with_ownership(st, base + i, operation, ivec_get(binding, 0), owns_value)
+        flow_binding_event_with_ownership(st, base + i, operation, ivec_get(binding, 0), owns_value, false)
         i += 1
     }
 }
@@ -844,7 +873,9 @@ fn emit_pattern_bindings(st: CompilerState, bindings: i64, selector: String) {
         let binding = ivec_get(bindings, i)
         let args = pattern_binding_kir(st, binding, selector)
         emit_stmt(st, "LET", "let", args)
-        emit_cleanup_place(st, lookup_var(st, token_text(st, ivec_get(binding, 0))))
+        let local = lookup_var(st, token_text(st, ivec_get(binding, 0)))
+        emit_cleanup_place(st, local)
+        if ivec_get(binding, 2) == PATTERN_BIND_MOVE { register_affine_drop(st, local) }
         i += 1
     }
 }

@@ -83,7 +83,10 @@ fn cleanup_field(word: i64) -> String {
 }
 
 fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
-    if read_state_cell(st.unwind_defers) == 0 || ivec_get(st.tok_kinds, start) != TOK_LBRACE { return 0 }
+    if ivec_get(st.tok_kinds, start) != TOK_LBRACE { return 0 }
+    // An isolate can trap through callees. An errdefer alone only needs
+    // the unwind chain in its own body, including earlier ordinary defers.
+    let trap = read_state_cell(st.unwind_defers) != 0
     let mut pos = start + 1
     let mut depth = 1
     while depth > 0 {
@@ -93,7 +96,7 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
         if kind == TOK_RBRACE { depth -= 1 }
         if kind == TOK_IDENT {
             let word = token_text(st, pos)
-            if str_eq(word, "defer") || str_eq(word, "errdefer") { return 1 }
+            if (trap && str_eq(word, "defer")) || str_eq(word, "errdefer") { return 1 }
         }
         pos += 1
     }
@@ -101,7 +104,9 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
 }
 
 fn bind_cleanup_place(st: CompilerState, binding: i64, borrowed: bool) {
-    if binding < 0 || read_state_cell(st.cleanup_addressing) == 0 || !var_mutable(st, binding) { return }
+    if binding < 0 || !var_mutable(st, binding) { return }
+    if read_state_cell(st.cleanup_addressing) == 0 &&
+        (read_state_cell(st.unwind_defers) == 0 || !type_is_unique(st, var_type(st, binding))) { return }
     let ty = var_type(st, binding)
     if ty < 0 { return }
     let ptr = new_temporary(st)
@@ -292,6 +297,18 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
         buf_push_str(initializers, f" {field}=(var {name})")
         buf_push_str(locals, f"LET {name} {kir} (field (var $env) {field} {i64_text(index)})\n")
         index += 1
+        // Explicit deferred moves also update the original owner's flags.
+        let plan = ivec_get(st.var_drop_plans, binding)
+        let mut j = 0
+        while plan != 0 && j < svec_len(plan) {
+            let flag = svec_get(plan, j + 1)
+            let slot = f"capture{i64_text(index)}"
+            buf_push_str(fields, f" {slot}:ptr_mut:i64")
+            buf_push_str(initializers, f" {slot}=(var {flag})")
+            buf_push_str(locals, f"LET {flag} ptr_mut:i64 (field (var $env) {slot} {i64_text(index)})\n")
+            index += 1
+            j += 3
+        }
         i += 1
     }
     let mut entry = f"FN {callback} void $record:i64 $reason:i32\n"
@@ -364,8 +381,7 @@ fn enable_unwind_defers(st: CompilerState) {
     while pos < ivec_len(st.tok_kinds) {
         if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
             let word = token_text(st, pos)
-            if str_eq(word, "errdefer") ||
-                isolate_call_prefix(st, pos) > 0 ||
+            if isolate_call_prefix(st, pos) > 0 ||
                 (str_eq(word, "with") && ivec_get(st.tok_kinds, pos + 1) == TOK_LPAREN &&
                  str_eq(token_text(st, pos + 2), "err") && ivec_get(st.tok_kinds, pos + 3) == TOK_COLON) {
                 write_state_cell(st.unwind_defers, 1)
@@ -389,4 +405,316 @@ fn island_pin_statements(st: CompilerState, pos: i64, handle: String, ticket: St
     let target = f"(var {handle})"
     let token = f"(var {ticket})"
     return f" (let {mark} i64 (call keel_cleanup_top)) (let {node} i64 {stack_words(st, pos, "island_pin_node", 6)}) (expr (call keel_island_pin_mut {target} (cast u64 {token}))) (expr (PTR_STORE ptr_mut:void {address}{island_handle_field(st)} {target})) (expr (PTR_STORE i64 {address} (int 5) {token})) (expr (call keel_cleanup_push {address} (scalar i32 5) {cleanup_callback(st, pos, "$cleanup.island.unpin")} {address})) (defer (block (expr (call keel_cleanup_unwind_to (var {mark}) (scalar i32 0)))))"
+}
+
+fn resolve_drop_method(st: CompilerState, pos: i64, owner: i64) -> i64 {
+    let trait_ty = builtin_drop_trait(st)
+    if trait_ty < 0 { return -1 }
+    return lookup_trait_method_function(st, pos, owner, "drop", trait_ty)
+}
+
+fn owner_destructor(st: CompilerState, pos: i64, ty: i64) -> i64 {
+    if !is_struct_type(st, ty) && aggregate_kind(st, ty) != AGG_ENUM { return -1 }
+    let method = resolve_drop_method(st, pos, ty)
+    if method >= 0 && has_receiver(st, method) && ivec_len(fn_param_types(st, method)) == 1 &&
+        fn_ret(st, method) == TY_VOID && !container_mut_receiver(st, method) { return method }
+    return -1
+}
+
+// A destructor replaces structural cleanup for every descendant. Its own
+// consuming receiver is unarmed, but nested owners still have boundaries.
+fn inside_drop_owner(st: CompilerState, pos: i64, binding: i64, place: String) -> bool {
+    let mut path = place
+    if str_starts_with(path, "(ARRAY_GET ") {
+        path = field_base_fragment("(field " + str_slice(path, 11, str_len(path)))
+    }
+    while str_starts_with(path, "(field ") {
+        path = field_base_fragment(path)
+        let ty = mutable_place_storage_type(st, path)
+        if ty < 0 || !type_is_unique(st, ty) { continue }
+        let method = owner_destructor(st, pos, ty)
+        if method < 0 { continue }
+        if binding == 0 && path == var_kir_value(st, binding) &&
+            method == read_state_cell(st.current_fn_id) { continue }
+        return true
+    }
+    return false
+}
+
+// Nested array and variant destructors share the enclosing place's flag.
+// Zero means an explicit drop, and -1 means the storage owns the cleanup.
+fn check_drop_effect(st: CompilerState, pos: i64, method: i64, scope: i64, boundary: bool) {
+    let name = token_text(st, ivec_get(st.fn_positions, method))
+    record_callee_suspension(st, pos, name, method, scope, boundary)
+    let effects = declared_effect_mask(ivec_get(st.fn_flags, method))
+    check_resolved_call_effects(st, pos, method, name, effects, false)
+}
+
+// A plan consists of (place, live flag, destructor) triples. Split records
+// into independently movable places. A destructor owns its receiver
+// and therefore replaces structural cleanup at that boundary.
+fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i64, tracked: bool, pending: i64) {
+    if !type_is_unique(st, ty) { return }
+    let kind = aggregate_kind(st, ty)
+    let methods = if tracked && pending >= 0 { ivec_new() } else { pending }
+    let mut drop = ""
+    let method = owner_destructor(st, pos, ty)
+    if method >= 0 {
+        if methods >= 0 {
+            let effects = declared_effect_mask(ivec_get(st.fn_flags, method))
+            check_scoped_suspend(st, pos, token_text(st, ivec_get(st.fn_positions, method)), effects, false)
+            if methods == 0 { check_drop_effect(st, pos, method, current_suspend_scope(st), err_boundary_active(st)) }
+            else { let _method = ivec_push(methods, method) }
+        }
+        drop = container_call(st, method, place, "")
+    }
+    if drop == "" && (is_struct_type(st, ty) || kind == AGG_TUPLE) {
+        let fields = member_types(st, ty)
+        for i in 0..ivec_len(fields) {
+            let name = if kind == AGG_TUPLE { "_" + i64_text(i) } else { svec_get(member_names(st, ty), i) }
+            affine_drop_plan(st, pos, ivec_get(fields, i), pattern_field(place, name, i), plan, tracked, pending)
+        }
+        return
+    }
+    let flag = if tracked { new_temporary(st) } else { "" }
+    if kind == AGG_ARRAY {
+        let cursor = new_temporary(st)
+        let index = f"(var {cursor})"
+        let body = affine_drop_expr(st, pos, type_component(st, ty, 0), f"(ARRAY_GET {place} {index})", methods)
+        let count = i64_text(type_component(st, ty, 1))
+        // Flow rejects reads after the first partial move until reinitialization.
+        // A single index suffices even for very large arrays. 0 = dead, 1 =
+        // all live, n + 2 = skip element n.
+        let visit = if tracked {
+            f"(if (bin != {affine_flag(st, flag)} (bin + {index} (int 2))) (block (expr {body})))"
+        } else { f"(expr {body})" }
+        drop = f"(with_expr void none (block (let {cursor} i64 (int {count})) (while (bin > {index} (int 0)) (block (update -= {index} (int 1)) {visit}))))"
+    } else if drop == "" && (kind == AGG_ENUM || kind == AGG_RESULT || kind == AGG_OPTION) {
+        let members = member_types(st, ty)
+        let out = buf_new()
+        buf_push_str(out, "(match_expr i64 " + place)
+        for tag in 0..ivec_len(members) {
+            let mut pattern = if kind == AGG_OPTION { "some" } else if tag == 0 { "ok" } else { "err" }
+            let mut types = ivec_new()
+            if kind == AGG_ENUM {
+                pattern = "variant:" + aggregate_name(st, ty) + ":" + i64_text(tag)
+                types = ivec_get(members, tag)
+            } else {
+                let _payload = ivec_push(types, ivec_get(members, tag))
+            }
+            let parts = svec_new()
+            for i in 0..ivec_len(types) {
+                let item = ivec_get(types, i)
+                let name = if item == TY_VOID { "_" } else { new_temporary(st) }
+                pattern = pattern + (if i == 0 { ":" } else { "," }) + name + ":" + ty_to_kir(st, item)
+                affine_drop_plan(st, pos, item, "(var " + name + ")", parts, false, methods)
+            }
+            buf_push_str(out, " (arm " + pattern + " (with_expr i64 none (block" +
+                affine_drop_body(parts) + " (tail (int 0)))))")
+        }
+        if kind == AGG_OPTION { buf_push_str(out, " (arm none (int 0))") }
+        buf_push_byte(out, TOK_RPAREN)
+        drop = buf_as_str(out)
+    }
+    if drop == "" { return }
+    if tracked && methods > 0 && ivec_len(methods) > 0 {
+        flow_register_drop(st, pos, plan, svec_len(plan), methods)
+    }
+    let _place = svec_push(plan, place)
+    let _flag = svec_push(plan, flag)
+    let _drop = svec_push(plan, drop)
+}
+
+fn affine_drop_body(plan: i64) -> String {
+    let out = buf_new()
+    let mut i = svec_len(plan)
+    while i > 0 {
+        i -= 3
+        buf_push_str(out, " (expr " + svec_get(plan, i + 2) + ")")
+    }
+    return buf_as_str(out)
+}
+
+fn drop_in_place(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
+    return affine_drop_expr(st, pos, ty, value, 0)
+}
+
+fn affine_drop_expr(st: CompilerState, pos: i64, ty: i64, value: String, methods: i64) -> String {
+    let name = new_temporary(st)
+    let plan = svec_new()
+    affine_drop_plan(st, pos, ty, "(var " + name + ")", plan, false, methods)
+    return "(with_expr void none (block (let " + name + " " + ty_to_kir(st, ty) + " " + value + ")" +
+        affine_drop_body(plan) + "))"
+}
+
+fn affine_flag(st: CompilerState, name: String) -> String {
+    if read_state_cell(st.unwind_defers) != 0 { return f"(un * (var {name}))" }
+    return f"(var {name})"
+}
+
+fn register_unwind_drop(st: CompilerState, binding: i64, plan: i64) {
+    let pos = ivec_get(st.var_positions, binding)
+    let mut i = 0
+    while i < svec_len(plan) {
+        let flag = svec_get(plan, i + 1)
+        let slot = stack_slot_address(st, pos, "drop_flag:" + flag, "ptr_mut:i64", "(int 1)")
+        emit_stmt(st, "LET", "let", f" {flag} ptr_mut:i64 {slot}")
+        i += 3
+    }
+    let mode = read_state_cell(st.inline_mode)
+    write_state_cell(st.inline_mode, 1)
+    let previous = begin_capture(st)
+    while i > 0 {
+        i -= 3
+        emit_guarded_drop(st, svec_get(plan, i + 1), svec_get(plan, i + 2))
+    }
+    let body = end_capture(st, previous)
+    write_state_cell(st.inline_mode, mode)
+    let captures = ivec_new()
+    let _owner = ivec_push(captures, binding)
+    let mark = emit_defer_callback(st, pos, captures, body, false)
+    emit_control(st, "DEFER", " (defer (block")
+    emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_unwind_to (var {mark}) (scalar i32 0))")
+    emit_control(st, "ENDDEFER", "))")
+}
+
+fn register_affine_drop(st: CompilerState, binding: i64) {
+    if binding < 0 || !type_is_unique(st, var_type(st, binding)) { return }
+    if linear_obligation(st, var_type(st, binding)) == 1 { return }
+    if declaration_in_package(st, var_type(st, binding), "std.collections", "MapEntry") &&
+        affine_storage_method(st, ivec_get(st.var_positions, binding)) != "" { return }
+    let plan = svec_new()
+    let pos = ivec_get(st.var_positions, binding)
+    // A storage transfer disarms the parameter's plan. The initialized
+    // container slot owns the drop, including its nested destructor effects.
+    affine_drop_plan(st, pos, var_type(st, binding), var_kir_value(st, binding), plan, true,
+        if affine_storage_transfer(st, pos, binding) { -1 } else { 0 })
+    ivec_set(st.var_drop_plans, binding, plan)
+    if svec_len(plan) > 0 && read_state_cell(st.unwind_defers) != 0 {
+        register_unwind_drop(st, binding, plan)
+        return
+    }
+    let mut i = 0
+    while i < svec_len(plan) {
+        let flag = svec_get(plan, i + 1)
+        emit_stmt(st, "LET", "let", f" {flag} i64 (int 1)")
+        emit_control(st, "DEFER", " (defer (block")
+        emit_guarded_drop(st, flag, svec_get(plan, i + 2))
+        emit_control(st, "ENDDEFER", "))")
+        i += 3
+    }
+}
+
+fn emit_guarded_drop(st: CompilerState, flag: String, drop: String) {
+    emit_control(st, f"IF (bin != {affine_flag(st, flag)} (int 0))", f" (if (bin != {affine_flag(st, flag)} (int 0)) (block")
+    emit_stmt(st, "EXPR", "expr", " " + drop)
+    emit_control(st, "ENDIF", "))")
+}
+
+// Reinitialization evaluates the new value first. On a failing RHS the
+// original flags remain armed for the ordinary early-return cleanup.
+fn update_affine_drop(st: CompilerState, binding: i64, place: String, replace: bool) {
+    if binding < 0 { return }
+    let plan = ivec_get(st.var_drop_plans, binding)
+    if plan == 0 { return }
+    let mut i = svec_len(plan)
+    while i > 0 {
+        i -= 3
+        let mut target = svec_get(plan, i)
+        if !replace && str_starts_with(place, "(ARRAY_GET " + target + " ") {
+            let offset = str_slice(place, 12 + str_len(target), str_len(place) - 1)
+            emit_stmt(st, "SET", "set", " " + affine_flag(st, svec_get(plan, i + 1)) + " (bin + " + offset + " (int 2))")
+            continue
+        }
+        while target != place && str_starts_with(target, "(field ") { target = field_base_fragment(target) }
+        if target != place { continue }
+        let flag = svec_get(plan, i + 1)
+        flow_update_drop(st, plan, i, replace)
+        if replace { emit_guarded_drop(st, flag, svec_get(plan, i + 2)) }
+        emit_stmt(st, "SET", "set", " " + affine_flag(st, flag) + " " + (if replace { "(int 1)" } else { "(int 0)" }))
+    }
+}
+
+// The RHS has already run. Its move may have left this exact slot empty.
+// A different source slot must stay excluded from the eventual array drop.
+fn replace_array_element(st: CompilerState, pos: i64, binding: i64, places: i64, old: String, drop: String) {
+    let plan = if binding >= 0 { ivec_get(st.var_drop_plans, binding) } else { 0 }
+    if plan != 0 && svec_len(places) == 3 && old == svec_get(places, 2) {
+        let mut i = 0
+        while i < svec_len(plan) {
+            if svec_get(plan, i) == svec_get(places, 0) {
+                let flag = svec_get(plan, i + 1)
+                let offset = svec_get(places, 1)
+                let same = f"(bin == {affine_flag(st, flag)} (bin + {offset} (int 2)))"
+                emit_control(st, "IF " + same, " (if " + same + " (block")
+                emit_stmt(st, "SET", "set", f" {affine_flag(st, flag)} (int 1)")
+                emit_control(st, "ELSE", ") (block")
+                emit_stmt(st, "EXPR", "expr", " " + drop)
+                emit_control(st, "ENDIF", "))")
+                return
+            }
+            i += 3
+        }
+    }
+    emit_stmt(st, "EXPR", "expr", " " + drop)
+}
+
+// Only Vec and HashMap require synthesized slot drops. Other containers
+// drain or drop their own storage, even when subject to the same copy checks.
+// Only these
+// concrete owner types propagate ownership through type arguments. In
+// particular, Channel and shared synchronization handles stay copyable.
+fn affine_buffer_type(st: CompilerState, ty: i64) -> bool {
+    return declaration_in_package(st, ty, "std.collections", "Vec") ||
+        declaration_in_package(st, ty, "std.collections", "HashMap")
+}
+
+// Only the bundled storage implementation can materialize a temporary
+// snapshot of a slot. The initialized range, not the snapshot, owns it.
+fn affine_storage_method(st: CompilerState, pos: i64) -> String {
+    if !bundled_effect_declaration(st, pos) || package_name(st, pos) != "std.collections" { return "" }
+    let file = host_path_basename(svec_get(st.tok_files, pos))
+    if file != "vec.kova" && file != "map.kova" { return "" }
+    return token_text(st, ivec_get(st.fn_positions, read_state_cell(st.suspend_scope)))
+}
+
+fn affine_slot_access(st: CompilerState, pos: i64) -> bool {
+    let method = affine_storage_method(st, pos)
+    return method == "read" || method == "write" || method == "map_entry_at" || method == "map_store_entry"
+}
+
+fn affine_storage_transfer(st: CompilerState, pos: i64, binding: i64) -> bool {
+    if binding < 0 { return false }
+    let method = affine_storage_method(st, pos)
+    if method == "" { return false }
+    let ty = var_type(st, binding)
+    if declaration_in_package(st, ty, "std.collections", "MapEntry") { return true }
+    if binding >= read_state_cell(st.parameter_count) { return false }
+    return method == "push" || method == "write" || method == "insert" || method == "upsert" ||
+        method == "update_entry" || method == "write_new_entry"
+}
+
+// Iterate the initialized range only. HashMap.iter_len compacts holes before
+// iter_get projects the key/value pair. Reallocation and removal transfer
+// ownership and never enter this path.
+fn emit_buffer_drops(st: CompilerState, pos: i64, owner: i64, canonical_drop: bool) {
+    let method = token_text(st, pos)
+    if !canonical_drop && method != "clear" && method != "reset" { return }
+    if !affine_buffer_type(st, owner) || !type_is_unique(st, owner) { return }
+    let receiver = var_kir_value(st, 0)
+    let length = container_method(st, pos, receiver, owner, "iter_len")
+    let get = container_method(st, pos, receiver, owner, "iter_get")
+    if length < 0 || get < 0 {
+        report_error_at(st, pos, "E0709", "cannot enumerate owned elements of " + type_name(st, owner))
+        return
+    }
+    let cursor = new_temporary(st)
+    let index = "(var " + cursor + ")"
+    let item = container_call(st, get, receiver, " " + index)
+    let drop = drop_in_place(st, pos, fn_ret(st, get), item)
+    emit_stmt(st, "LET", "let", " " + cursor + " i64 " + container_call(st, length, receiver, ""))
+    emit_control(st, "WHILE (bin > " + index + " (int 0))", " (while (bin > " + index + " (int 0)) (block")
+    emit_stmt(st, "UPDATE", "update", " -= " + index + " (int 1)")
+    emit_stmt(st, "EXPR", "expr", " " + drop)
+    emit_control(st, "ENDWHILE", "))")
 }

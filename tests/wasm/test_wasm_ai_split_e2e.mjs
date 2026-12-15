@@ -7,7 +7,7 @@ import test from "node:test"
 import {pathToFileURL} from "node:url"
 import {gzipSync} from "node:zlib"
 
-import {createTraceRecorder} from "../../std/wasm/loader/keel-trace-recorder.mjs"
+import {createTraceRecorder} from "../../runtime/wasm/loader/keel-trace-recorder.mjs"
 
 const inputs = process.argv.slice(2)
 const compilers = inputs.length ? inputs : [`build/wave-int-rfc6-rfc7/kova${process.platform === "win32" ? ".exe" : ""}`]

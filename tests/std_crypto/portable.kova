@@ -1,79 +1,99 @@
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.crypto
 import std.encoding.{ByteString, hex_decode, hex_encode_bytes}
 
-type Aead = fn(ByteBuffer, ByteBuffer, ByteBuffer, ByteBuffer) -> Result[ByteBuffer, CryptoErr]
-
-fn decode_hex(text: String) -> Result[ByteBuffer, CryptoErr] {
+fn decode_hex(text: String) -> Result[Bytes, CryptoErr] {
     let view = hex_decode(text) catch { return Err(CryptoErr.InvalidArgument) }
     let bytes = view.to_bytes() catch { return Err(CryptoErr.System) }
     return Ok(bytes)
 }
 
-fn hex(bytes: ByteBuffer) -> String {
-    return hex_encode_bytes(ByteString.from_bytes(bytes))
+fn hex(bytes: []u8) -> String {
+    return hex_encode_bytes(ByteString.from_slice(bytes))
 }
 
-fn reject(result: Result[ByteBuffer, CryptoErr], expected: CryptoErr) {
+fn reject(move result: Result[Bytes, CryptoErr], expected: CryptoErr) {
     match result {
-        Ok(bytes) => {
-            bytes.destroy()
+        Ok(move bytes) => {
+            bytes.drop()
             assert(false)
         },
         Err(err) => { assert_eq(err, expected) },
     }
 }
 
-fn check_aead(encrypt: Aead, decrypt: Aead, key_hex: String, nonce_hex: String,
+fn check_aead(encrypt: fn([]u8, []u8, []u8, []u8) -> Result[Bytes, CryptoErr],
+              decrypt: fn([]u8, []u8, []u8, []u8) -> Result[Bytes, CryptoErr],
+              key_hex: String, nonce_hex: String,
               aad_hex: String, plaintext_hex: String, expected: String) -> Result[void, CryptoErr] {
-    let key = try decode_hex(key_hex)
-    defer key.destroy()
-    let nonce = try decode_hex(nonce_hex)
-    defer nonce.destroy()
-    let aad = try decode_hex(aad_hex)
-    defer aad.destroy()
+    let mut key = try decode_hex(key_hex)
+    defer key.drop()
+    let mut nonce = try decode_hex(nonce_hex)
+    defer nonce.drop()
+    let mut aad = try decode_hex(aad_hex)
+    defer aad.drop()
     let plaintext = try decode_hex(plaintext_hex)
-    defer plaintext.destroy()
+    defer plaintext.drop()
 
-    let sealed = try encrypt(key, nonce, aad, plaintext)
-    defer sealed.destroy()
-    assert_eq(hex(sealed), expected)
-    let opened = try decrypt(key, nonce, aad, sealed)
-    defer opened.destroy()
-    assert(opened.eq(plaintext))
+    let mut sealed = try encrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), plaintext.as_slice())
+    defer sealed.drop()
+    assert_eq(hex(sealed.as_slice()), expected)
+    let opened = try decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), sealed.as_slice())
+    defer opened.drop()
+    assert(opened.eq(plaintext.as_slice()))
 
     let empty = try decode_hex("")
-    defer empty.destroy()
-    reject(encrypt(empty, nonce, aad, plaintext), CryptoErr.InvalidArgument)
-    reject(encrypt(key, empty, aad, plaintext), CryptoErr.InvalidArgument)
-    reject(decrypt(key, nonce, aad, empty), CryptoErr.InvalidArgument)
+    defer empty.drop()
+    reject(encrypt(empty.as_slice(), nonce.as_slice(), aad.as_slice(), plaintext.as_slice()), CryptoErr.InvalidArgument)
+    reject(encrypt(key.as_slice(), empty.as_slice(), aad.as_slice(), plaintext.as_slice()), CryptoErr.InvalidArgument)
+    reject(decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), empty.as_slice()), CryptoErr.InvalidArgument)
 
-    for buffer in [key, nonce, aad, sealed] {
-        if buffer.len() > 0 {
-            let index = buffer.len() - 1
-            let original = buffer.at(index) ?? 0
-            buffer.set(index, original ^ 1) catch { return Err(CryptoErr.System) }
-            reject(decrypt(key, nonce, aad, sealed), CryptoErr.AuthenticationFailed)
-            buffer.set(index, original) catch { return Err(CryptoErr.System) }
-        }
+    // Flip and restore each input without copying its owning descriptor.
+    if key.len() > 0 {
+        let index = key.len() - 1
+        let original = key.at(index) ?? 0
+        key.set(index, original ^ 1) catch { return Err(CryptoErr.System) }
+        reject(decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), sealed.as_slice()), CryptoErr.AuthenticationFailed)
+        key.set(index, original) catch { return Err(CryptoErr.System) }
+    }
+    if nonce.len() > 0 {
+        let index = nonce.len() - 1
+        let original = nonce.at(index) ?? 0
+        nonce.set(index, original ^ 1) catch { return Err(CryptoErr.System) }
+        reject(decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), sealed.as_slice()), CryptoErr.AuthenticationFailed)
+        nonce.set(index, original) catch { return Err(CryptoErr.System) }
+    }
+    if aad.len() > 0 {
+        let index = aad.len() - 1
+        let original = aad.at(index) ?? 0
+        aad.set(index, original ^ 1) catch { return Err(CryptoErr.System) }
+        reject(decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), sealed.as_slice()), CryptoErr.AuthenticationFailed)
+        aad.set(index, original) catch { return Err(CryptoErr.System) }
+    }
+    if sealed.len() > 0 {
+        let index = sealed.len() - 1
+        let original = sealed.at(index) ?? 0
+        sealed.set(index, original ^ 1) catch { return Err(CryptoErr.System) }
+        reject(decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), sealed.as_slice()), CryptoErr.AuthenticationFailed)
+        sealed.set(index, original) catch { return Err(CryptoErr.System) }
     }
     if plaintext.len() > 0 {
         let original = sealed.at(0) ?? 0
         sealed.set(0, original ^ 1) catch { return Err(CryptoErr.System) }
-        reject(decrypt(key, nonce, aad, sealed), CryptoErr.AuthenticationFailed)
+        reject(decrypt(key.as_slice(), nonce.as_slice(), aad.as_slice(), sealed.as_slice()), CryptoErr.AuthenticationFailed)
     }
     return Ok(void)
 }
 
 fn check_sha(input_hex: String, expected384: String, expected512: String) -> Result[void, CryptoErr] {
     let input = try decode_hex(input_hex)
-    defer input.destroy()
-    let digest384 = try sha384(input)
-    defer digest384.destroy()
-    let digest512 = try sha512(input)
-    defer digest512.destroy()
-    assert_eq(hex(digest384), expected384)
-    assert_eq(hex(digest512), expected512)
+    defer input.drop()
+    let digest384 = try sha384(input.as_slice())
+    defer digest384.drop()
+    let digest512 = try sha512(input.as_slice())
+    defer digest512.drop()
+    assert_eq(hex(digest384.as_slice()), expected384)
+    assert_eq(hex(digest512.as_slice()), expected512)
     return Ok(void)
 }
 

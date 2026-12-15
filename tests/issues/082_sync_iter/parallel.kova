@@ -1,7 +1,8 @@
+import std.time.{Deadline, Duration}
 import std.collections.{Vec}
 import std.fmt.{fmt_i64}
 import std.iter.par.{ParErr, ParOptions, par_for_each_chunk, par_map_into}
-import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.mem.{ByteSize, ArenaMgr, __alloc_state, __free_state}
 import std.sync.{Channel, SyncErr}
 import std.task.{SpawnErr, TaskMgr, __scope_workers, cancel_current, with_cancel_shield}
 
@@ -33,7 +34,7 @@ fn parallel_chunks_report_cancellation_before_all_chunks_run() -> void {
         chunk[0] = 42
         cancel_current()
     })
-    assert(match result { Err(ParErr.Spawn(SpawnErr.ShuttingDown)) => true, _ => false })
+    assert(match result { Err(ParErr.Spawn(SpawnErr.Canceled)) => true, _ => false })
     assert_eq(items[0], 42)
     assert_eq(items[1], 2)
     assert_eq(items[2], 3)
@@ -56,7 +57,7 @@ fn partial_worker_admission_cancels_a_worker_waiting_for_its_peer() -> void {
             canceled => true,
             tick_ns(1000000000) => false,
         })
-        with_cancel_shield[void](1000, || { observed.send(1) catch { assert(false) } })
+        with_cancel_shield[void](Duration.from_ms(1000), || { observed.send(1) catch { assert(false) } })
     })
     assert(match result { Err(SpawnErr.Overloaded) => true, _ => false })
     assert_eq(observed.try_recv() ?? -1, 1)
@@ -64,7 +65,7 @@ fn partial_worker_admission_cancels_a_worker_waiting_for_its_peer() -> void {
 
 @test("parallel writes evacuate strings into the caller arena")
 fn parallel_writes_evacuate_strings_into_the_caller_arena() -> void {
-    let destination = ArenaMgr.create(65536)
+    let destination = ArenaMgr.create(ByteSize.b(65536))
     defer destination.destroy()
     let source: []i64 = [1, 2, 3, 4, 5]
     let output: []mut String = ["", "", "", "", ""]
@@ -162,5 +163,5 @@ fn parallel_map_borrows_a_coroutine_stack_slice_until_join() -> void {
             })
         }
     }) catch { assert(false); return }
-    assert(manager.join(0))
+    assert(manager.join(Deadline.none()))
 }

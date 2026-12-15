@@ -1,11 +1,11 @@
 //! Task-local field snapshots shared by the logging adapters.
 
+@experimental(reason: "Observation and tracing interfaces may change")
 package std.obs.logging.task_fields
 
 import std.internal.rt.{keel_task_local_pop}
 import std.mem.{__alloc_state, __free_state}
 
-@repr(.c)
 pub struct TaskLogField {
     pub key: String,
     pub text: String,
@@ -20,6 +20,10 @@ extern "C" fn keel_task_log_fields_count() -> i64
 @no_suspend
 extern "C" fn keel_task_log_fields_read(address: i64, count: i64) -> void
 
+// scoped_log_field_io_t contains two native keel_str_t values and two i64s.
+// Access each slot directly so TaskLogField needs no foreign layout.
+fn task_log_row_size() -> i64 { return 2 * sizeof[String]() + 2 * sizeof[i64]() }
+
 /// Temporary storage for the standard loggers' task-local field snapshots.
 pub struct TaskLogFields {
     address: i64,
@@ -29,7 +33,7 @@ pub struct TaskLogFields {
 impl TaskLogFields {
     pub fn create(count: i64) -> TaskLogFields {
         if count == 0 { return TaskLogFields { address: 0, count: 0 } }
-        let address = __alloc_state(count * sizeof[TaskLogField]())
+        let address = __alloc_state(count * task_log_row_size())
         assert_msg(address != 0, "cannot allocate task log field storage")
         return TaskLogFields { address: address, count: count }
     }
@@ -45,12 +49,24 @@ impl TaskLogFields {
 
     pub fn at(self, index: i64) -> TaskLogField {
         assert(index >= 0 && index < self.count)
-        return unsafe { ptr_load[TaskLogField](self.address, index) }
+        let row = self.address + index * task_log_row_size()
+        let scalars = row + 2 * sizeof[String]()
+        return unsafe { TaskLogField {
+            key: ptr_load[String](row, 0), text: ptr_load[String](row, 1),
+            number: ptr_load[i64](scalars, 0), kind: ptr_load[i64](scalars, 1),
+        } }
     }
 
     pub fn set(self, index: i64, field: TaskLogField) -> void {
         assert(index >= 0 && index < self.count)
-        unsafe { ptr_store[TaskLogField](self.address, index, field) }
+        let row = self.address + index * task_log_row_size()
+        let scalars = row + 2 * sizeof[String]()
+        unsafe {
+            ptr_store[String](row, 0, field.key)
+            ptr_store[String](row, 1, field.text)
+            ptr_store[i64](scalars, 0, field.number)
+            ptr_store[i64](scalars, 1, field.kind)
+        }
     }
 
     pub fn destroy(self) -> void {

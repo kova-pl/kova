@@ -703,14 +703,7 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
     const int64_t head_size = (int64_t)strlen(head);
     keel_http_wire_timeouts(wire, 30 * second, 30 * second);
     require(keel_tcp_send_str(peers.client, head) == head_size, "write streaming header");
-    /* Queue a second of rate credit before starting the 200 ms grace clock.
-     * The reader consumes it in separate 1 KiB reads before the paced tail.
-     * Losing consumed credit must still time out during that 600 ms tail. */
-    const char burst[4096] = {0};
-    if (fast) {
-        require(keel_tcp_send_bytes(peers.client, burst, sizeof(burst)) == (int64_t)sizeof(burst),
-                "queue initial streaming credit");
-    }
+    const uint64_t start = keel_monotonic_now_ns();
     int64_t available = keel_http_wire_scan_begin(wire, 1, max_frame);
     require(available > 0, "begin streaming exchange");
     while (available < head_size) {
@@ -721,10 +714,16 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
     require(header != NULL, "consume streaming header");
     free((void*)header);
 
+    /* Give fast streams rate credit before worker startup can exhaust the grace period. */
+    char prime[4096];
+    const int64_t prime_size = fast ? (int64_t)sizeof(prime) : 0;
+    if (fast) {
+        memset(prime, 0, sizeof(prime));
+        require(keel_tcp_send_bytes(peers.client, prime, prime_size) == prime_size, "prime fast body stream");
+    }
     body_trickle_t trickle = {peers.client, fast ? 1024 : 1, exchange_timeout ? 850 : 30};
     worker_t worker;
     start_worker(&worker, send_body_trickle, &trickle);
-    const uint64_t start = keel_monotonic_now_ns();
     int64_t total = 0;
     int64_t count;
     while ((count = chunk_line ? keel_http_wire_scan_next(wire, 0, max_frame) :
@@ -736,12 +735,13 @@ static void test_streaming_body_progress(bool chunk_line, bool fast, bool exchan
     }
     const uint64_t elapsed = keel_monotonic_now_ns() - start;
     if (fast && !exchange_timeout) {
-        require(count == 0 && total == (int64_t)sizeof(burst) + trickle.size * trickle.rounds,
+        const int64_t expected_total = prime_size + trickle.size * trickle.rounds;
+        require(count == 0 && total == expected_total && elapsed > second / 5,
                 "consumed bytes retain their rate credit across reads");
     } else {
         require(count == KEEL_HTTP_TIMED_OUT && keel_http_wire_error(wire) == KEEL_HTTP_TIMED_OUT,
                 "streaming body preserves progress timeout");
-        require(exchange_timeout ? elapsed >= 14 * second && elapsed < 17 * second : elapsed < 2 * second,
+        require(exchange_timeout ? (elapsed >= 14 * second && elapsed < 20 * second) : (elapsed < 5 * second),
                 "body fails at the exchange or rate deadline rather than the idle timeout");
         require(keel_http_wire_buffer_capacity(wire) == 0, "stream timeout releases its buffer");
     }

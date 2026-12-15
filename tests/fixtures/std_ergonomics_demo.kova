@@ -3,15 +3,23 @@
 package fixtures.std_ergonomics_demo
 
 import std.fmt
-import std.validate
+import std.bytes.bytesize.{ByteSize}
+import x.validate
 import std.err
 import std.cli
-import std.config
+import x.config
 import std.json
 import std.text.{contains}
 
 fn require(label: String, passed: bool) -> void {
     assert_msg(passed, label)
+}
+
+fn string_at_is(value: Option[[]String], expected: String) -> bool {
+    return match value {
+        Some(value) => value[0] == expected,
+        None => false,
+    }
 }
 
 fn test_fmt() -> void {
@@ -24,14 +32,14 @@ fn test_fmt() -> void {
     require("bool", fmt_bool(true) == "true" && fmt_bool(false) == "false")
     require("debug string", fmt_debug_str("猫\n\t\"\\") == "\"猫\\n\\t\\\"\\\\\"")
 
-    let mut text = StringWriter.create()
+    let mut text = Buf.new()
     require("growing writer", match text.write_str("keel") { Ok(_) => true, Err(_) => false, })
     require("growing writer append", match text.write_str("fmt") { Ok(_) => true, Err(_) => false, })
     let owned = text.finish()
-    text.close()
+    text.drop()
     require("snapshot survives close", owned == "keelfmt")
 
-    let mut bounded = BoundedWriter.create(4)
+    let mut bounded = BoundedWriter.create(ByteSize.b(4))
     defer bounded.close()
     require("bounded write", match format_to(bounded, "猫") { Ok(_) => true, Err(_) => false, })
     require("bounded overflow", match format_to(bounded, "ab") {
@@ -41,6 +49,12 @@ fn test_fmt() -> void {
     require("bounded prefix", bounded.finish() == "猫")
     require("bounded exact fit", match bounded.write_str("!") { Ok(_) => true, Err(_) => false, })
     require("bounded final text", bounded.finish() == "猫!")
+    let mut zero = BoundedWriter.new(ByteSize.b(0))
+    defer zero.close()
+    require("zero byte cap", match zero.write_str("x") { Err(FmtErr.BufferFull) => true, _ => false })
+    let mut large = BoundedWriter.new(ByteSize.b(18446744073709551615))
+    defer large.close()
+    require("large byte cap", match large.write_str("x") { Ok(_) => true, _ => false })
     println("std.fmt PASS")
 }
 
@@ -76,7 +90,7 @@ fn test_validate() -> void {
         .check_invariant("tls", true, "requires a token")
     require("empty summary", valid.violation_count() == 0 && valid.summary() == "")
     require("valid input", match valid.finish() { Ok(_) => true, Err(_) => false, })
-    println("std.validate PASS")
+    println("x.validate PASS")
 }
 
 fn test_err() -> void {
@@ -88,7 +102,6 @@ fn test_err() -> void {
         Err(_) => false,
     })
     let failure = AnyError.coded("CONFIG", "cannot load")
-    defer failure.destroy()
     require("bare error", failure.code() == "CONFIG" && failure.message() == "cannot load")
     let failed: Result[i64, AnyError] = Err(failure.with_field("file", "app.json"))
     require("layered error context", match err_field[i64](failed, "phase", "startup") {
@@ -117,17 +130,17 @@ fn test_cli() -> i64 {
         ParseResult.Matched(parsed) => {
             require("long flag", parsed.get_bool("flag") == Some(true))
             let options = parsed.get_all_str("opt")
-            defer options.destroy()
+            defer options.drop()
             require("attached and detached options", options.len() == 3 &&
-                options.get(0) == Some("one=two") && options.get(1) == Some("two") &&
-                options.get(2) == Some(""))
+                string_at_is(options.get(0), "one=two") && string_at_is(options.get(1), "two") &&
+                string_at_is(options.get(2), ""))
             let files = parsed.get_arg_all("files")
-            defer files.destroy()
+            defer files.drop()
             let trailing = parsed.trailing()
-            defer trailing.destroy()
+            defer trailing.drop()
             require("sentinel and positional order", files.len() == 1 &&
-                files.get(0) == Some("file") && trailing.len() == 2 &&
-                trailing.get(0) == Some("--help") && trailing.get(1) == Some("-p"))
+                string_at_is(files.get(0), "file") && trailing.len() == 2 &&
+                string_at_is(trailing.get(0), "--help") && string_at_is(trailing.get(1), "-p"))
             parsed.get_i64_or("port", 0)
         },
         ParseResult.ExitText(_) => 0,
@@ -188,7 +201,7 @@ fn test_config(port: i64) -> void {
         },
         None => false,
     })
-    println("std.config PASS")
+    println("x.config PASS")
 }
 
 fn main() -> i64 {

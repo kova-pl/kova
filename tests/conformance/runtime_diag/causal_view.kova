@@ -3,6 +3,7 @@
 package tests.conformance.runtime_diag.causal_view
 
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
 
 import stage1.diagnostics.causal_view.{
     CausalEventInput, CausalRelationKind, CausalViewLimits, PhaseIntervalInput, PhysicalFrame,
@@ -21,11 +22,13 @@ fn task_ref(id: i64, gen_num: i64) -> EntityRef {
 
 @test("cross-worker resume, duplicate wakeup dedup, late cancel completion, and parallel critical path")
 fn test_cross_worker_resume_duplicate_wakeup_dedup_late_cancel_completion_and_parallel_critical_path() {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
     let t_parent = task_ref(1, 1)
     let t_child_a = task_ref(2, 1)
     let t_child_b = task_ref(3, 1)
 
-    let events = Vec[CausalEventInput].create()
+    let mut events = Vec[CausalEventInput].new_in(arena)
     events.push(CausalEventInput {
         event_id: "e-spawn-a",
         relation: CausalRelationKind.SpawnedBy,
@@ -102,7 +105,7 @@ fn test_cross_worker_resume_duplicate_wakeup_dedup_late_cancel_completion_and_pa
     })
 
     // Parallel sibling waits (80ms and 70ms in same parallel_group_id) must NOT sum to 150ms!
-    let intervals = Vec[PhaseIntervalInput].create()
+    let mut intervals = Vec[PhaseIntervalInput].new_in(arena)
     intervals.push(PhaseIntervalInput {
         interval_id: "iv-serial-run",
         task: t_parent,
@@ -140,7 +143,7 @@ fn test_cross_worker_resume_duplicate_wakeup_dedup_late_cancel_completion_and_pa
         parallel_group_id: "fanout-1",
     })
 
-    let frames = Vec[PhysicalFrame].create()
+    let mut frames = Vec[PhysicalFrame].new_in(arena)
     frames.push(PhysicalFrame {
         symbol: "orders.handle",
         body_revision: "rev-2",
@@ -153,7 +156,7 @@ fn test_cross_worker_resume_duplicate_wakeup_dedup_late_cancel_completion_and_pa
         worker_id: 3,
         captured_at_ns: 240,
         clock_domain: "mono_unix",
-        frames: frames,
+        frames: move frames,
         truncated: false,
         truncation_reason: "",
     }
@@ -162,15 +165,12 @@ fn test_cross_worker_resume_duplicate_wakeup_dedup_late_cancel_completion_and_pa
         t_parent,
         "build-8bea5cd6",
         "epoch-2",
-        events,
-        intervals,
-        Some(stk),
+        move events,
+        move intervals,
+        Some(move stk),
         0,
         CausalViewLimits.default_v1(),
     )
-    events.destroy()
-    intervals.destroy()
-    stk.destroy()
     defer rep.destroy()
 
     assert_msg(result_status_name(rep.status) == "ok", "complete aligned causal view is ok")
@@ -190,11 +190,13 @@ fn test_cross_worker_resume_duplicate_wakeup_dedup_late_cancel_completion_and_pa
 
 @test("negative cases: homonym epochs, inline gap, cross-clock/negative duration, cycle, and stale gen")
 fn test_negative_cases_homonym_epochs_inline_gap_cross_clock_negative_duration_cycle_and_stale_gen() {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
     let root = task_ref(10, 3)
     let stale_root = task_ref(10, 2)
     let peer = task_ref(20, 1)
 
-    let events = Vec[CausalEventInput].create()
+    let mut events = Vec[CausalEventInput].new_in(arena)
     events.push(CausalEventInput {
         event_id: "e-stale",
         relation: CausalRelationKind.SpawnedBy,
@@ -233,7 +235,7 @@ fn test_negative_cases_homonym_epochs_inline_gap_cross_clock_negative_duration_c
         span_parent_id: "",
     })
 
-    let intervals = Vec[PhaseIntervalInput].create()
+    let mut intervals = Vec[PhaseIntervalInput].new_in(arena)
     intervals.push(PhaseIntervalInput {
         interval_id: "iv-cross-clock",
         task: root,
@@ -260,7 +262,7 @@ fn test_negative_cases_homonym_epochs_inline_gap_cross_clock_negative_duration_c
     })
 
     // Homonym frames across epoch-1 and epoch-2 + missing inline frame + truncated stack
-    let frames = Vec[PhysicalFrame].create()
+    let mut frames = Vec[PhysicalFrame].new_in(arena)
     frames.push(PhysicalFrame {
         symbol: "ui.render_card",
         body_revision: "rev-1",
@@ -280,7 +282,7 @@ fn test_negative_cases_homonym_epochs_inline_gap_cross_clock_negative_duration_c
         worker_id: 0,
         captured_at_ns: 300,
         clock_domain: "mono_host_a",
-        frames: frames,
+        frames: move frames,
         truncated: true,
         truncation_reason: "stack_depth_budget",
     }
@@ -289,15 +291,12 @@ fn test_negative_cases_homonym_epochs_inline_gap_cross_clock_negative_duration_c
         root,
         "build-8bea5cd6",
         "epoch-2",
-        events,
-        intervals,
-        Some(stk),
+        move events,
+        move intervals,
+        Some(move stk),
         2,
         CausalViewLimits.default_v1(),
     )
-    events.destroy()
-    intervals.destroy()
-    stk.destroy()
     defer rep.destroy()
 
     assert_msg(result_status_name(rep.status) == "partial", "gaps + cycle degrade to partial")

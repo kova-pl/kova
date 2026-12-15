@@ -3,6 +3,7 @@ package std.mem
 import blocks
 import endian
 import witness
+import std.bytes.bytesize.{ByteSize}
 import std.internal.allocation.{malloc, free}
 import core.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
 import std.internal.opaque.{OpaqueHandle}
@@ -53,16 +54,29 @@ pub struct ArenaMgr {
     handle: ArenaWord,
 }
 
+// The runtime stores limits in signed words. Larger limits admit every
+// representable allocation, without wrapping to a non-positive chunk default.
+fn budget_bytes(size: ByteSize) -> i64 {
+    if size.as_bytes() > 9223372036854775807 { return 9223372036854775807 }
+    return builtin.lossy_to[i64](size.as_bytes())
+}
+
 impl ArenaMgr {
-    pub fn new(budget: i64) -> ArenaMgr {
-        return ArenaMgr { handle: unsafe { keel_arena_create(budget) } }
+    /// Creates an arena without a practical byte limit. Zero would select
+    /// one runtime chunk. Prefer an explicit budget in production.
+    pub fn default() -> ArenaMgr {
+        return ArenaMgr.new(ByteSize.b(9223372036854775807))
+    }
+
+    pub fn new(budget: ByteSize) -> ArenaMgr {
+        return ArenaMgr { handle: unsafe { keel_arena_create(budget_bytes(budget)) } }
     }
 
     @doc(hidden)
-    pub fn create(budget: i64) -> ArenaMgr { return ArenaMgr.new(budget) }
+    pub fn create(budget: ByteSize) -> ArenaMgr { return ArenaMgr.new(budget) }
 
-    pub fn try_create(budget: i64) -> Option[ArenaMgr] {
-        let handle = unsafe { keel_chunk_mgr_create(budget) }
+    pub fn try_create(budget: ByteSize) -> Option[ArenaMgr] {
+        let handle = unsafe { keel_chunk_mgr_create(budget_bytes(budget)) }
         if handle == 0 { return None }
         return Some(ArenaMgr { handle: builtin.lossy_to[i64](handle) })
     }
@@ -83,6 +97,12 @@ impl ArenaMgr {
         return island_arena_budget(self.handle)
     }
 }
+
+// Explicit arena identity for contiguous storage. The caller keeps mgr alive.
+@internal
+@no_alloc
+@no_suspend
+pub fn __arena_handle(mgr: ArenaMgr) -> i64 { return mgr.handle }
 
 // Borrows the current arena for lexical code that joins all its workers.
 @internal
@@ -134,50 +154,6 @@ impl[T] ArenaRef[T] {
 
     pub fn end_borrow_write(self) -> void {
         unsafe { keel_borrow_write_end(self.reference.address) }
-    }
-}
-
-extern "C" fn keel_local_gc_create(budget: i64) -> *mut void
-extern "C" fn keel_local_gc_destroy(handle: *mut void) -> void
-extern "C" fn keel_local_gc_collect(handle: *mut void) -> void
-extern "C" fn keel_local_gc_used_bytes(handle: *mut void) -> u64
-extern "C" fn keel_local_gc_live_objects(handle: *mut void) -> u64
-extern "C" fn keel_local_gc_reclaimed_objects(handle: *mut void) -> u64
-
-// A single-owner manager for typed island allocations. Collection requires
-// quiescence, when the island's root is the only entry into its graph.
-@unique
-pub struct LocalGcMgr {
-    handle: *mut void,
-}
-
-impl LocalGcMgr {
-    pub fn new(budget: i64) -> LocalGcMgr {
-        return LocalGcMgr { handle: unsafe { keel_local_gc_create(budget) } }
-    }
-
-    @doc(hidden)
-    pub fn create(budget: i64) -> LocalGcMgr { return LocalGcMgr.new(budget) }
-
-    pub fn destroy(move self) -> void {
-        let LocalGcMgr { handle: handle } = move self
-        unsafe { keel_local_gc_destroy(handle) }
-    }
-
-    pub fn collect(self) -> void {
-        unsafe { keel_local_gc_collect(self.handle) }
-    }
-
-    pub fn used_bytes(self) -> u64 {
-        return unsafe { keel_local_gc_used_bytes(self.handle) }
-    }
-
-    pub fn live_objects(self) -> u64 {
-        return unsafe { keel_local_gc_live_objects(self.handle) }
-    }
-
-    pub fn reclaimed_objects(self) -> u64 {
-        return unsafe { keel_local_gc_reclaimed_objects(self.handle) }
     }
 }
 
@@ -234,6 +210,11 @@ pub trait IslandManager {
     fn island_budget(self) -> i64
 }
 
+fn checked_island_budget(budget: i64) -> Result[ByteSize, IslandCreateErr] {
+    if budget < 0 { return Err(IslandCreateErr.BudgetExceeded) }
+    return Ok(ByteSize.b(builtin.lossy_to[u64](budget)))
+}
+
 // Prefix of keel_chunk_mgr_t in rt_mem.h.
 @repr(.c)
 struct IslandArenaHeader {
@@ -273,6 +254,7 @@ pub struct MutIsland[Root] {
     mgr_handle: i64,
 }
 
+@experimental(reason: "Island memory management interfaces may change")
 pub type ArenaIsland[Root] = MutIsland[Root]
 
 @unique
@@ -284,7 +266,10 @@ impl[Root] MutIsland[Root] {
     /// Creates an island with the manager's configured limit. The caller owns
     /// the manager and remains responsible for destroying it.
     pub fn new[Mgr: IslandManager](mgr: Mgr, value: Root) -> MutIsland[Root] {
-        return MutIsland[Root].create_with_budget(mgr.island_budget(), value)
+        return MutIsland[Root].try_create_with_mgr(mgr, value) catch {
+            assert_msg(false, "island root allocation failed")
+            MutIsland[Root] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
+        }
     }
 
     @doc(hidden)
@@ -299,25 +284,27 @@ impl[Root] MutIsland[Root] {
 
     /// The caller owns the manager on both success and failure.
     pub fn try_create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
-        return MutIsland[Root].try_create_with_budget(mgr.island_budget(), value)
+        let budget = try checked_island_budget(mgr.island_budget())
+        return MutIsland[Root].try_create_with_budget(budget, value)
     }
 
     /// Creates an island directly from a byte budget.
-    pub fn create_with_budget(budget: i64, value: Root) -> MutIsland[Root] {
+    pub fn create_with_budget(budget: ByteSize, value: Root) -> MutIsland[Root] {
         return MutIsland[Root].try_create_with_budget(budget, value) catch {
             assert_msg(false, "island root allocation failed")
             MutIsland[Root] { handle: unsafe { ptr.from_addr[*mut void](0) }, mgr_handle: 0 }
         }
     }
 
-    pub fn try_create_with_budget(budget: i64, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
+    pub fn try_create_with_budget(budget: ByteSize, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
+        let bytes = budget_bytes(budget)
         let align = builtin.lossy_to[usize](alignof[Root]())
         let size = builtin.lossy_to[usize](sizeof[Root]())
-        if !unsafe { keel_island_root_fits_budget(budget, size, align) } {
+        if !unsafe { keel_island_root_fits_budget(bytes, size, align) } {
             return Err(IslandCreateErr.BudgetExceeded)
         }
 
-        let handle = unsafe { keel_island_create(budget) }
+        let handle = unsafe { keel_island_create(bytes) }
         let address = builtin.lossy_to[i64](builtin.addr(handle))
         if address == 0 { return Err(IslandCreateErr.OutOfMemory) }
         let manager = unsafe { keel_island_get_manager(handle) }
@@ -363,7 +350,7 @@ impl[Root] MutIsland[Root] {
 
     pub fn import_frozen(self, move source: FrozenIsland[Root]) -> Root {
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_import_frozen(self.handle, source.handle)) }
-        source.destroy()
+        source.drop()
         return unsafe { *pointer }
     }
 
@@ -372,8 +359,10 @@ impl[Root] MutIsland[Root] {
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_adopt(self.handle, handle)) }
         return unsafe { *pointer }
     }
+}
 
-    pub fn destroy(self) -> void {
+impl[Root] Drop for MutIsland[Root] {
+    fn drop(move self) -> void {
         unsafe { keel_island_destroy(self.handle) }
     }
 }
@@ -399,8 +388,10 @@ impl[Root] FrozenIsland[Root] {
     pub fn retain(self) -> FrozenIsland[Root] {
         return FrozenIsland[Root] { handle: unsafe { keel_island_retain_frozen(self.handle) } }
     }
+}
 
-    pub fn destroy(self) -> void {
+impl[Root] Drop for FrozenIsland[Root] {
+    fn drop(move self) -> void {
         unsafe { keel_island_release_frozen(self.handle) }
     }
 }
@@ -511,22 +502,21 @@ pub struct QuotaArenaMgr {
 }
 
 impl QuotaArenaMgr {
-    pub fn new(limit_bytes: i64) -> QuotaArenaMgr {
-        let mut limit = limit_bytes
-        if limit < 0 { limit = 0 }
+    pub fn new(limit: ByteSize) -> QuotaArenaMgr {
+        let limit_bytes = budget_bytes(limit)
         let address = unsafe { malloc(sizeof[QuotaState]()) }
         assert_eq(if address != 0 { 1 } else { 0 }, 1)
         quota_store(address, QuotaState {
             blocks: 0,
             used: 0,
-            limit: limit,
+            limit: limit_bytes,
             exceeded: 0,
         })
         return QuotaArenaMgr { state: OpaqueHandle[QuotaState].from_raw(address) }
     }
 
     @doc(hidden)
-    pub fn create(limit_bytes: i64) -> QuotaArenaMgr { return QuotaArenaMgr.new(limit_bytes) }
+    pub fn create(limit: ByteSize) -> QuotaArenaMgr { return QuotaArenaMgr.new(limit) }
 
     pub fn destroy(self) -> void {
         let state = quota_state(self.state.raw())
@@ -630,14 +620,17 @@ struct PoolState {
     used_bytes: i64,
 }
 
+@no_suspend
 fn pool_state(address: i64) -> PoolState {
     return unsafe { ptr_load[PoolState](address, 0) }
 }
 
+@no_suspend
 fn pool_store(address: i64, state: PoolState) -> void {
     unsafe { ptr_store[PoolState](address, 0, state) }
 }
 
+@no_suspend
 fn pool_slot_address(state: PoolState, index: i64) -> i64 {
     return state.base + index * state.slot_size
 }
@@ -701,6 +694,7 @@ impl PoolMgr {
     @doc(hidden)
     pub fn create(slot_size: i64, slot_count: i64) -> PoolMgr { return PoolMgr.new(slot_size, slot_count) }
 
+    @no_suspend
     pub fn alloc_slot(self) -> i64 {
         let state = pool_state(self.state.raw())
         if state.free_head < 0 { return 0 }
@@ -721,6 +715,7 @@ impl PoolMgr {
         return pointer
     }
 
+    @no_suspend
     pub fn free_slot(self, pointer: i64) -> bool {
         let state = pool_state(self.state.raw())
         if state.slot_size <= 0 || pointer < state.base ||
@@ -774,6 +769,7 @@ impl IslandManager for PoolMgr {
 }
 
 impl MemManager for PoolMgr {
+    @no_suspend
     pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
         let state = pool_state(self.state.raw())
         let request = if size > 0 { size } else { 1 }
@@ -844,15 +840,16 @@ fn budget_arena_alloc_slow(raw_state: i64, size: i64, align: i64) -> i64 {
 }
 
 impl BudgetArenaMgr {
-    pub fn new(limit_bytes: i64) -> BudgetArenaMgr {
-        return BudgetArenaMgr.with_id(0, limit_bytes)
+    pub fn new(limit: ByteSize) -> BudgetArenaMgr {
+        return BudgetArenaMgr.with_id(0, limit)
     }
 
     @doc(hidden)
-    pub fn create(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr { return BudgetArenaMgr.with_id(pool_id, limit_bytes) }
+    pub fn create(pool_id: u32, limit: ByteSize) -> BudgetArenaMgr { return BudgetArenaMgr.with_id(pool_id, limit) }
 
-    pub fn with_id(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr {
-        let backing = QuotaArenaMgr.create(limit_bytes)
+    pub fn with_id(pool_id: u32, limit: ByteSize) -> BudgetArenaMgr {
+        let backing = QuotaArenaMgr.new(limit)
+        let limit_bytes = backing.limit_bytes()
         let slab_cap = if limit_bytes > 0 && limit_bytes <= 16777216 { limit_bytes } else { 0 }
         let fast_raw = if slab_cap > 0 { __alloc_state(slab_cap + 64) } else { 0 }
         let aligned_base = if fast_raw == 0 {
@@ -1130,11 +1127,19 @@ fn __block_slab_retain(ctrl: i64) -> i64 {
     }
 }
 
-fn __block_slab_release(ctrl: i64) -> bool {
+fn __block_slab_release[T](ctrl: i64, initialized_len: i64) -> bool {
     if ctrl == 0 { return false }
     // Adding the unsigned representation of -1 performs an acq_rel decrement.
     let previous = atomic_fetch_add_u64(builtin.lossy_to[usize](ctrl + 24), 18446744073709551615)
     if previous != 1 { return false }
+    // Only the last owner may destroy elements, including those outside its slice.
+    let data = __block_slab_data_addr(ctrl)
+    let mut i = initialized_len
+    while i > 0 {
+        i -= 1
+        let slot = block_slot[T](data, i)
+        builtin.drop_in_place[T](unsafe { *slot })
+    }
     let raw_data = mem_state_load(ctrl)
     if raw_data != 0 { __free_state(raw_data) }
     __free_state(ctrl)

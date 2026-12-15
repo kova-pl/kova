@@ -205,7 +205,7 @@ static void signal_first_park(void* arg, keel_switch_stage_t stage) {
     keel_carrier_set_switch_observer(NULL, NULL); signal_post(arg);
 }
 typedef struct {
-    int64_t listener, client, server; char* payload; size_t payload_size; test_signal_t accepting, receiving, sending;
+    int64_t listener, client, server, sent; char* payload; size_t payload_size; test_signal_t accepting, receiving, sending;
 } tcp_transfer_t;
 static void tcp_accept_and_receive(void* arg) {
     tcp_transfer_t* test = arg; keel_carrier_set_switch_observer(signal_first_park, &test->accepting); test->server = keel_tcp_accept(test->listener); CHECK(test->server >= 0);
@@ -224,6 +224,15 @@ static void tcp_write_transfer(void* arg) {
     }
     keel_carrier_set_switch_observer(NULL, NULL);
 }
+#if !defined(_WIN32)
+static void tcp_send_until_peer_close(void* arg) {
+    tcp_transfer_t* test = arg;
+    keel_carrier_set_switch_observer(signal_first_park, &test->sending);
+    test->sent = keel_tcp_send_bytes(test->client, test->payload, (int64_t)test->payload_size);
+    keel_carrier_set_switch_observer(NULL, NULL);
+}
+#endif
+
 static void tcp_read_transfer(void* arg) {
     tcp_transfer_t* test = arg; size_t received = 0, largest = 0;
     while (received < test->payload_size) {
@@ -264,7 +273,20 @@ static void test_socket_reactor(size_t workers) {
 #endif
     const int socket_buffer = 16 * 1024; CHECK(setsockopt((test_socket_t)state.client, SOL_SOCKET, SO_SNDBUF, (const char*)&socket_buffer, sizeof(socket_buffer)) == 0);
     CHECK(ws_spawned(sched, tcp_write_transfer, &state) && signal_take(&state.sending, 2 * SECOND_NS)); CHECK(ws_spawned(sched, tcp_read_transfer, &state));
-    CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5))); keel_tcp_close(state.server); keel_tcp_close(state.client); keel_tcp_close(state.listener); keel_ws_sched_destroy(sched);
+    CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
+#if !defined(_WIN32)
+    // Force a short send, then close with unread data while the retry is parked.
+    CHECK(ws_spawned(sched, tcp_send_until_peer_close, &state));
+    CHECK(signal_take(&state.sending, 2 * SECOND_NS));
+    char first;
+    CHECK(keel_tcp_recv_bytes(state.server, &first, 1, 0) == 1 && first == state.payload[0]);
+    keel_tcp_close(state.server);
+    CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
+    CHECK(state.sent > 0 && state.sent < (int64_t)state.payload_size);
+#else
+    keel_tcp_close(state.server);
+#endif
+    keel_tcp_close(state.client); keel_tcp_close(state.listener); keel_ws_sched_destroy(sched);
     free(state.payload);
 }
 typedef struct { int64_t fd; test_signal_t parking; } udp_receive_t;
@@ -630,6 +652,7 @@ static void remove_tree(const char* path) {
                 test_path_t name; path_utf8(entry.cFileName, name.text, sizeof(name.text)); test_path_t child = join_path(path, name.text); remove_tree(child.text);
             } while (FindNextFileW(search, &entry)); CHECK(GetLastError() == ERROR_NO_MORE_FILES && FindClose(search));
         }
+        if (attributes & FILE_ATTRIBUTE_READONLY) CHECK(SetFileAttributesW(wide, attributes & ~FILE_ATTRIBUTE_READONLY));
     }
     CHECK(RemoveDirectoryW(wide));
 }
@@ -682,11 +705,11 @@ static void write_test_file(const char* path, const char* text) {
 }
 static keel_path_view_t path_view(const char* text) { return (keel_path_view_t){text, strlen(text)}; }
 static keel_io_err_t atomic_write(keel_fs_t fs, const char* path, const char* payload) {
-    return fs.write_atomic(fs.ctx, fs.read_only, path_view(path),
+    return fs.write_atomic(fs.ctx, fs.read_only, path, strlen(path),
                            (const uint8_t*)payload, strlen(payload));
 }
 static bool bounded_read_equals(keel_fs_t fs, const char* path, const char* expected) {
-    uint8_t buffer[128]; size_t n = 0; CHECK(fs.read_bounded(fs.ctx, path_view(path), buffer, sizeof(buffer), &n) == KEEL_IO_OK);
+    uint8_t buffer[128]; size_t n = 0; CHECK(fs.read_bounded(fs.ctx, path, strlen(path), buffer, sizeof(buffer), &n) == KEEL_IO_OK);
     return n == strlen(expected) && memcmp(buffer, expected, n) == 0;
 }
 
@@ -861,15 +884,15 @@ static void test_host_cache_publish(void) {
 
 static void test_fs_attenuation(void) {
     fs_fixture_t fixture; fs_fixture_init(&fixture); const keel_path_view_t path = path_view("file"); const uint8_t value = 42; uint8_t output = 0; size_t count = 0;
-    keel_fs_t disk = keel_osfs_as_fs(&fixture.os); CHECK(disk.write_atomic(disk.ctx, false, path, &value, 1) == KEEL_IO_OK); keel_attenuation_cap_t read_only = push_cap(KEEL_CAP_FS_READ);
-    CHECK(disk.read_bounded(disk.ctx, path, &output, 1, &count) == KEEL_IO_OK && output == value);
-    CHECK(disk.write_atomic(disk.ctx, false, path, &value, 1) == KEEL_IO_PERMISSION_DENIED &&
+    keel_fs_t disk = keel_osfs_as_fs(&fixture.os); CHECK(disk.write_atomic(disk.ctx, false, path.ptr, path.len, &value, 1) == KEEL_IO_OK); keel_attenuation_cap_t read_only = push_cap(KEEL_CAP_FS_READ);
+    CHECK(disk.read_bounded(disk.ctx, path.ptr, path.len, &output, 1, &count) == KEEL_IO_OK && output == value);
+    CHECK(disk.write_atomic(disk.ctx, false, path.ptr, path.len, &value, 1) == KEEL_IO_PERMISSION_DENIED &&
           keel_osfs_write_at(&fixture.os, path, 0, &value, 1, &count) == KEEL_IO_PERMISSION_DENIED &&
           keel_osfs_remove(&fixture.os, path) == KEEL_IO_PERMISSION_DENIED &&
           keel_osfs_mkdir_all(&fixture.os, path_view("dir")) == KEEL_IO_PERMISSION_DENIED);
     keel_attenuation_cap_t denied = push_cap(KEEL_CAP_FS_WRITE); CHECK(keel_osfs_read_at(&fixture.os, path, 0, &output, 1, &count) == KEEL_IO_PERMISSION_DENIED); keel_cap_pop(denied);
     keel_cap_pop(read_only); keel_memfs_t mem = {0}; keel_fs_t mem_view = keel_memfs_as_fs(&mem); keel_attenuation_cap_t write_only = push_cap(KEEL_CAP_FS_WRITE);
-    CHECK(mem_view.write_atomic(mem_view.ctx, false, path, &value, 1) == KEEL_IO_OK && mem_view.read_bounded(mem_view.ctx, path, &output, 1, &count) == KEEL_IO_PERMISSION_DENIED);
+    CHECK(mem_view.write_atomic(mem_view.ctx, false, path.ptr, path.len, &value, 1) == KEEL_IO_OK && mem_view.read_bounded(mem_view.ctx, path.ptr, path.len, &output, 1, &count) == KEEL_IO_PERMISSION_DENIED);
     keel_cap_pop(write_only); keel_memfs_destroy(&mem); fs_fixture_destroy(&fixture);
 }
 static void test_fs_os_scalars_and_scoped_strings(void) {
@@ -882,10 +905,34 @@ static void test_fs_os_scalars_and_scoped_strings(void) {
     CHECK(keel_fs_os_rename(fs, "a.txt", "nested/b.txt") == KEEL_IO_OK && !keel_fs_os_exists(fs, "a.txt") && keel_fs_os_is_file(fs, "nested/b.txt"));
     CHECK(keel_fs_os_write_atomic(fs, "nested/a-\xe2\x80\x93.txt", "unicode name") == KEEL_IO_OK);
     keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE); keel_mem_push(arena); const char* text = keel_fs_os_read_string(fs, "nested/b.txt", 64);
-    CHECK(text_equals(text, "hello") && keel_chunk_validate((keel_managed_ref_t){(char*)text, arena->generation})); const char* entries = keel_fs_os_read_dir(fs, "nested");
-    CHECK(text_equals(entries, "a-\xe2\x80\x93.txt\nb.txt\n") && keel_chunk_validate((keel_managed_ref_t){(char*)entries, arena->generation})); keel_managed_ref_t entries_ref = {(char*)entries, arena->generation};
+    CHECK(text_equals(text, "hello") && keel_chunk_validate((keel_managed_ref_t){(char*)text, arena->generation}));
+    const char* entries = keel_fs_os_read_dir(fs, "nested");
+    CHECK(entries && *entries);
+    CHECK(text_equals(entries, "a-\xe2\x80\x93.txt\nb.txt\n"));
+    keel_managed_ref_t entries_ref = {(char*)entries, arena->generation};
+    CHECK(keel_chunk_validate(entries_ref));
     keel_mem_pop(); keel_arena_destroy(arena); CHECK(!keel_chunk_validate(entries_ref)); const char* cwd = keel_os_cwd(); CHECK(cwd && *cwd && strlen(cwd) > 1); free((char*)cwd);
     CHECK(keel_os_pid() > 0 && keel_wall_now_ns() > INT64_C(1700000000000000000)); CHECK(keel_os_args_count() >= 0); keel_fs_os_destroy(fs); fs_fixture_destroy(&fixture);
+}
+static void test_osfs_callback_abi(void) {
+    fs_fixture_t fixture;
+    fs_fixture_init(&fixture);
+    keel_fs_t disk = keel_osfs_as_fs(&fixture.os);
+    const char path[] = "probe/ignored";
+    const size_t len = sizeof("probe") - 1;
+    const uint8_t bytes[] = {42, 0, 17};
+    CHECK(disk.write_atomic(disk.ctx, false, path, len, bytes, sizeof(bytes)) == KEEL_IO_OK);
+
+    /* Match osfs_read_string's size probe. On Win64 out_len is argument six. */
+    size_t n = SIZE_MAX;
+    CHECK(disk.read_bounded(disk.ctx, path, len, NULL, 64, &n) == KEEL_IO_OK && n == sizeof(bytes));
+    uint8_t out[sizeof(bytes)] = {0};
+    n = SIZE_MAX;
+    CHECK(disk.read_bounded(disk.ctx, path, len, out, sizeof(out), &n) == KEEL_IO_OK);
+    CHECK(n == sizeof(bytes) && memcmp(out, bytes, sizeof(bytes)) == 0);
+    CHECK(disk.remove_file(disk.ctx, false, path, len) == KEEL_IO_OK);
+    CHECK(disk.read_bounded(disk.ctx, path, len, NULL, 64, &n) == KEEL_IO_NOT_FOUND && n == 0);
+    fs_fixture_destroy(&fixture);
 }
 static void test_osfs_and_mounts(void) {
     fs_fixture_t fixture; fs_fixture_init(&fixture); keel_osfs_t* os = &fixture.os; keel_fs_t disk = keel_osfs_as_fs(os); const keel_path_view_t file = path_view("nested/child/state");
@@ -894,12 +941,12 @@ static void test_osfs_and_mounts(void) {
     CHECK(keel_osfs_read_at(os, file, 3, buf, sizeof(buf), &n) == KEEL_IO_OK && n == 3 && memcmp(buf, "def", n) == 0); const uint8_t patch[] = {'X', 'Y'};
     CHECK(keel_osfs_write_at(os, file, 2, patch, sizeof(patch), &n) == KEEL_IO_OK && n == 2); CHECK(bounded_read_equals(disk, "nested/child/state", "abXYef"));
     CHECK(keel_osfs_write_at(os, file, UINT64_MAX, patch, sizeof(patch), &n) == KEEL_IO_LIMIT_EXCEEDED && n == 0);
-    CHECK(disk.read_bounded(disk.ctx, file, buf, 1, &n) == KEEL_IO_LIMIT_EXCEEDED && n == 0);
+    CHECK(disk.read_bounded(disk.ctx, file.ptr, file.len, buf, 1, &n) == KEEL_IO_LIMIT_EXCEEDED && n == 0);
     CHECK(atomic_write(disk, "nested/child/state", "new") == KEEL_IO_OK && bounded_read_equals(disk, "nested/child/state", "new"));
     keel_fs_t readonly_disk = keel_fs_read_only(keel_fs_read_only(disk));
     CHECK(atomic_write(readonly_disk, "nested/child/state", "unexpected") == KEEL_IO_READ_ONLY &&
-          readonly_disk.write_atomic(readonly_disk.ctx, false, file, patch, sizeof(patch)) == KEEL_IO_READ_ONLY &&
-          readonly_disk.remove_file(readonly_disk.ctx, false, file) == KEEL_IO_READ_ONLY &&
+          readonly_disk.write_atomic(readonly_disk.ctx, false, file.ptr, file.len, patch, sizeof(patch)) == KEEL_IO_READ_ONLY &&
+          readonly_disk.remove_file(readonly_disk.ctx, false, file.ptr, file.len) == KEEL_IO_READ_ONLY &&
           bounded_read_equals(readonly_disk, "nested/child/state", "new"));
     keel_memfs_t memory; keel_memfs_init(&memory); const uint8_t asset_data[] = {'o', 'k'}; const keel_embed_entry_t asset = {"logo", asset_data, sizeof(asset_data)};
     const keel_embedfs_t assets = {&asset, 1}; keel_mountfs_t router; keel_mountfs_init(&router);
@@ -916,7 +963,7 @@ static void test_osfs_and_mounts(void) {
           keel_osfs_temp_dir(os, second, sizeof(second)) == KEEL_IO_OK && strcmp(first, second) != 0 &&
           path_is_dir(join_path(fixture.root.text, first).text) && path_is_dir(join_path(fixture.root.text, second).text));
     CHECK(keel_osfs_remove(os, path_view(first)) == KEEL_IO_OK && keel_osfs_remove(os, path_view(second)) == KEEL_IO_OK &&
-          vfs.remove_file(vfs.ctx, vfs.read_only, path_view("disk/nested/child/state")) == KEEL_IO_OK &&
+          vfs.remove_file(vfs.ctx, vfs.read_only, "disk/nested/child/state", sizeof("disk/nested/child/state") - 1) == KEEL_IO_OK &&
           keel_osfs_remove(os, path_view("nested/child")) == KEEL_IO_OK);
     fs_fixture_destroy(&fixture);
 }
@@ -974,8 +1021,8 @@ static void test_osfs_windows_delete_type(void) {
 
 static void assert_blocked(keel_osfs_t* os, keel_path_view_t path) {
     keel_fs_t disk = keel_osfs_as_fs(os); uint8_t buffer[32]; const uint8_t changed[] = "changed"; uint8_t byte = 'X'; size_t n;
-    CHECK(path_denied(disk.read_bounded(disk.ctx, path, buffer, sizeof(buffer), &n)) &&
-          path_denied(disk.write_atomic(disk.ctx, disk.read_only, path, changed, sizeof(changed) - 1)) &&
+    CHECK(path_denied(disk.read_bounded(disk.ctx, path.ptr, path.len, buffer, sizeof(buffer), &n)) &&
+          path_denied(disk.write_atomic(disk.ctx, disk.read_only, path.ptr, path.len, changed, sizeof(changed) - 1)) &&
           path_denied(keel_osfs_write_at(os, path, 0, &byte, 1, &n)) && path_denied(keel_osfs_remove(os, path)));
 }
 #if !defined(_WIN32)
@@ -1064,7 +1111,7 @@ typedef struct {
 static void read_while_replacing(void* arg) {
     atomic_visibility_t* test = arg; uint8_t bytes[fresh_record_size]; bool first_read = true;
     do {
-        size_t n; CHECK(test->disk.read_bounded(test->disk.ctx, path_view("record"), bytes, sizeof(bytes), &n) == KEEL_IO_OK);
+        size_t n; CHECK(test->disk.read_bounded(test->disk.ctx, "record", 6, bytes, sizeof(bytes), &n) == KEEL_IO_OK);
         CHECK((n == old_record_size && memcmp(bytes, test->old, n) == 0) || (n == fresh_record_size && memcmp(bytes, test->fresh, n) == 0));
         if (first_read) {
             signal_post(&test->started); first_read = false;
@@ -1136,7 +1183,7 @@ int main(void) {
     keel_reactor_destroy(standalone);
     test_offload_saturation(); test_offload_shutdown(); test_offload_deadlines(); test_single_carrier_destroy(); test_legacy_offload();
     test_host_cache_digest(); test_host_cache_publish(); test_fs_os_scalars_and_scoped_strings();
-    test_fs_attenuation(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
+    test_fs_attenuation(); test_osfs_callback_abi(); test_osfs_and_mounts(); test_host_resolve_leaf(); test_osfs_confinement();
 #if defined(_WIN32)
     test_osfs_windows_delete_type();
 #endif

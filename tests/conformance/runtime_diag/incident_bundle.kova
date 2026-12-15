@@ -45,20 +45,20 @@ fn build_sample_bundle(redacted: bool, claim_sufficient: bool) -> IncidentBundle
     let snap_text = "{\"tasks\":[{\"id\":7,\"state\":\"blocked\"}]}"
     let diag_text = "{\"rule\":\"wait_chain_v1\",\"hypothesis\":\"upstream_channel_full\"}"
 
-    let req_feats = Vec[String].create()
+    let mut req_feats = Vec[String].new()
     req_feats.push("packed_blobs_v1")
     req_feats.push("external_artifact_refs_v1")
     req_feats.push("separated_diagnosis_claims_v1")
 
-    let epochs = Vec[String].create()
+    let mut epochs = Vec[String].new()
     epochs.push("epoch-v1")
 
-    let missing = Vec[String].create()
+    let mut missing = Vec[String].new()
     if redacted {
         missing.push("redacted_sensitive_headers")
     }
 
-    let comps = Vec[BundleComponentSpec].create()
+    let mut comps = Vec[BundleComponentSpec].new()
     let mut ev_spec = make_inline_component(
         "ev-0",
         ComponentKind.EventsChunk,
@@ -111,22 +111,22 @@ fn build_sample_bundle(redacted: bool, claim_sufficient: bool) -> IncidentBundle
         required: false,
         external_available: true,
         claim_basis: ClaimBasis.Observed,
-        fact_refs: Vec[String].create(),
+        fact_refs: Vec[String].new(),
         missing_reason: "",
     })
 
-    let blobs = Vec[PackedPayloadBlob].create()
+    let mut blobs = Vec[PackedPayloadBlob].new()
     blobs.push(PackedPayloadBlob { component_id: "ev-0", content: ev_text })
     blobs.push(PackedPayloadBlob { component_id: "snap-0", content: snap_text })
     blobs.push(PackedPayloadBlob { component_id: "diag-0", content: diag_text })
 
     let manifest = IncidentManifest {
         schema: incident_bundle_schema_v1(),
-        required_features: req_feats,
+        required_features: move req_feats,
         incident_id: "inc-rt-001",
         process_incarnation: "proc-boot-77",
         build_id: "build-abc123",
-        code_epochs: epochs,
+        code_epochs: move epochs,
         trigger_source: "long_wait",
         trigger_fingerprint: 424242,
         rule_version: 1,
@@ -139,7 +139,7 @@ fn build_sample_bundle(redacted: bool, claim_sufficient: bool) -> IncidentBundle
         capabilities_digest: sha256_hex("caps"),
         capture_plan_id: "plan-01",
         completeness: if redacted { "partial" } else { "complete" },
-        missing_reasons: missing,
+        missing_reasons: move missing,
         dropped_events: 0,
         dropped_intervals: 0,
         capture_work_units: 12,
@@ -149,9 +149,9 @@ fn build_sample_bundle(redacted: bool, claim_sufficient: bool) -> IncidentBundle
         projection_policy: "typed_safe_v1",
         replay_readiness: ReplayReadiness.ReplayCandidate,
         replay_material_sufficient: claim_sufficient,
-        components: comps,
+        components: move comps,
     }
-    return IncidentBundleContainer { manifest: manifest, blobs: blobs }
+    return IncidentBundleContainer { manifest: move manifest, blobs: move blobs }
 }
 
 struct BundleFixtureCase {
@@ -164,28 +164,28 @@ struct BundleFixtureCase {
 fn decode_bundle_fixture_cases(raw: String) -> Option[Vec[BundleFixtureCase]] {
     let cur = JsonCursor.create(raw)
     cur.expect_object_start() catch { return None }
-    let list = Vec[BundleFixtureCase].create()
+    let mut list = Vec[BundleFixtureCase].new()
     while true {
         let key_opt = cur.next_object_field() catch {
-            list.destroy()
+            list.drop()
             return None
         }
         let key = key_opt ?? { break }
         if key == "cases" {
             cur.expect_array_start() catch {
-                list.destroy()
+                list.drop()
                 return None
             }
             while true {
                 let has_elem = cur.next_array_elem() catch {
-                    list.destroy()
+                    list.drop()
                     return None
                 }
                 if !has_elem {
                     break
                 }
                 cur.expect_object_start() catch {
-                    list.destroy()
+                    list.drop()
                     return None
                 }
                 let mut id = ""
@@ -194,33 +194,33 @@ fn decode_bundle_fixture_cases(raw: String) -> Option[Vec[BundleFixtureCase]] {
                 let mut bjson = ""
                 while true {
                     let ck_opt = cur.next_object_field() catch {
-                        list.destroy()
+                        list.drop()
                         return None
                     }
                     let ck = ck_opt ?? { break }
                     if ck == "id" {
                         id = cur.read_string() catch {
-                            list.destroy()
+                            list.drop()
                             return None
                         }
                     } else if ck == "expected_status" {
                         exp_status = cur.read_string() catch {
-                            list.destroy()
+                            list.drop()
                             return None
                         }
                     } else if ck == "expected_reject_code" {
                         exp_reject = cur.read_string() catch {
-                            list.destroy()
+                            list.drop()
                             return None
                         }
                     } else if ck == "bundle_json" {
                         bjson = cur.read_string() catch {
-                            list.destroy()
+                            list.drop()
                             return None
                         }
                     } else {
                         cur.skip_value() catch {
-                            list.destroy()
+                            list.drop()
                             return None
                         }
                     }
@@ -234,7 +234,7 @@ fn decode_bundle_fixture_cases(raw: String) -> Option[Vec[BundleFixtureCase]] {
             }
         } else {
             cur.skip_value() catch {
-                list.destroy()
+                list.drop()
                 return None
             }
         }
@@ -346,12 +346,9 @@ fn test_malicious_logical_paths_oversized_inputs_reference_cycles_and_claim_basi
     check_true(over_reader.reject_reason_code() == "oversized_length", "oversized_length code")
 
     // Reference cycle / excessive depth rejection + diagnosis claiming `observed` quarantined
-    let cyc_bundle = build_sample_bundle(false, false)
-    let mut c0 = cyc_bundle.manifest.components.index_get(0).clone_spec()
-    c0.fact_refs.push("diag-0")
-    cyc_bundle.manifest.components.index_get(0).destroy()
-    let mut comps = cyc_bundle.manifest.components
-    comps.index_set(0, c0)
+    let mut cyc_bundle = build_sample_bundle(false, false)
+    let mut cycle = cyc_bundle.manifest.components.index_get(0)
+    cycle.fact_refs.push("diag-0")
     let cyc_json = encode_incident_bundle(cyc_bundle)
     cyc_bundle.destroy()
 
@@ -366,27 +363,19 @@ fn test_malicious_logical_paths_oversized_inputs_reference_cycles_and_claim_basi
 
 @test("partial bundle quarantines missing or mismatched components without synthesizing zero values")
 fn test_partial_bundle_quarantines_missing_or_mismatched_components_without_synthesizing_zero_values() {
-    let b = build_sample_bundle(false, false)
-    // Make snap-0 missing, diag-0 falsely claim `observed`, and sym-ext-0 have wrong build_id
-    let mut snap_missing = b.manifest.components.index_get(1).clone_spec()
-    snap_missing.storage_mode = StorageMode.Missing
-    snap_missing.declared_length = 0
-    snap_missing.missing_reason = "snapshot_timeout"
-    b.manifest.components.index_get(1).destroy()
+    let mut b = build_sample_bundle(false, false)
+    let mut missing = b.manifest.components.index_get(1)
+    let mut diagnostic = b.manifest.components.index_get(2)
+    let mut symbol = b.manifest.components.index_get(3)
+    missing.storage_mode = StorageMode.Missing
+    missing.declared_length = 0
+    missing.missing_reason = "snapshot_timeout"
+    diagnostic.claim_basis = ClaimBasis.Observed
+    symbol.build_id = "wrong-build-999"
 
-    let mut diag_bad = b.manifest.components.index_get(2).clone_spec()
-    diag_bad.claim_basis = ClaimBasis.Observed
-    b.manifest.components.index_get(2).destroy()
-
-    let mut sym_bad = b.manifest.components.index_get(3).clone_spec()
-    sym_bad.build_id = "wrong-build-999"
-    b.manifest.components.index_get(3).destroy()
-
-    let mut comps = b.manifest.components
-    comps.index_set(1, snap_missing)
-    comps.index_set(2, diag_bad)
-    comps.index_set(3, sym_bad)
-
+    b.manifest.components.index_set(1, missing)
+    b.manifest.components.index_set(2, diagnostic)
+    b.manifest.components.index_set(3, symbol)
     let encoded = encode_incident_bundle(b)
     b.destroy()
 
@@ -437,7 +426,7 @@ fn test_golden_and_adversarial_fixture_json_corpus_matches_expected_statuses_and
         assert_msg(false, "failed to parse incident_bundle.json fixture suite")
         return
     }
-    defer cases.destroy()
+    defer cases.drop()
     assert_eq(cases.len(), 9)
 
     let mut i = 0

@@ -6,6 +6,7 @@ import std.mem.{__alloc_state, __free_state}
 import std.sync.rwlock.{RwLock, RwLockErr}
 import std.sync.{Completion, Mutex}
 import std.task.{SpawnErr, TaskMgr, TaskScope, cancel_current, monotonic_now_ns}
+import std.time.{Deadline}
 
 struct CancelProbe {
     canceled: i64,
@@ -16,12 +17,12 @@ fn require(label: String, passed: bool) -> void {
     if !passed {
         println("FAIL: " + label)
     }
-    assert_eq(if passed { 1 } else { 0 }, 1)
+    assert_msg(passed, label)
 }
 
 fn pause(nanoseconds: i64) -> void {
     let timer = Completion.create()
-    match timer.wait_until(monotonic_now_ns() + nanoseconds) {
+    match timer.wait_until(Deadline.at_ns(monotonic_now_ns() + nanoseconds)) {
         Ok(_) => {},
         Err(_) => {},
     }
@@ -46,7 +47,7 @@ fn canceled_writer(lock: RwLock[i64], started: Completion, canceled: Mutex[i64],
     let granted = lock.write()
     match granted {
         Ok(move guard) => {
-            guard.destroy()
+            guard.drop()
             let _ = failures.update(|count| count + 1)
         },
         Err(RwLockErr.Canceled) => {
@@ -65,7 +66,7 @@ fn poisoned_writer(lock: RwLock[i64], started: Completion, poisoned: Mutex[i64],
     let granted = lock.write()
     match granted {
         Ok(move guard) => {
-            guard.destroy()
+            guard.drop()
             let _ = failures.update(|count| count + 1)
         },
         Err(RwLockErr.Poisoned) => {
@@ -102,18 +103,18 @@ fn self_canceled_guard(lock: RwLock[i64], probe: i64) -> void {
     match upgradable {
         Ok(move guard) => {
             let held_reader = lock.read() catch {
-                guard.destroy()
+                guard.drop()
                 probe_failure(probe)
                 return
             }
             cancel_current()
-            held_reader.destroy()
+            held_reader.drop()
             match lock.read() {
                 Err(RwLockErr.Canceled) => {
                     probe_canceled(probe)
                 },
                 Ok(move reader) => {
-                    reader.destroy()
+                    reader.drop()
                     probe_failure(probe)
                 },
                 Err(_) => {
@@ -125,7 +126,7 @@ fn self_canceled_guard(lock: RwLock[i64], probe: i64) -> void {
                     probe_canceled(probe)
                 },
                 Ok(move writer) => {
-                    writer.destroy()
+                    writer.drop()
                     probe_failure(probe)
                 },
                 Err(_) => {
@@ -147,20 +148,20 @@ fn exercise() -> Result[void, RwLockErr] {
     let canceled = Mutex[i64].create(0)
     {
         let reader = try lock.read()
-        let scope = TaskScope.create(manager, 0)
+        let scope = TaskScope.new(manager, Deadline.none())
         let started = Completion.create()
         match scope.spawn(move || { canceled_writer(lock, started, canceled, failures) }) {
             Ok(_) => {},
-            Err(_) => { reader.destroy(); return Err(RwLockErr.Other) },
+            Err(_) => { reader.drop(); return Err(RwLockErr.Other) },
         }
         if !wait_for_waiters(lock, 1) {
-            reader.destroy()
+            reader.drop()
             return Err(RwLockErr.TimedOut)
         }
         scope.cancel()
-        reader.destroy()
-        let status = scope.join()
-        require("canceled scope reports cancellation", status == Err(SpawnErr.ShuttingDown))
+        reader.drop()
+        let canceled_scope = match scope.join() { Err(SpawnErr.Canceled) => true, _ => false }
+        require("canceled scope reports cancellation", canceled_scope)
         started.destroy()
         scope.destroy()
     }
@@ -185,21 +186,21 @@ fn exercise() -> Result[void, RwLockErr] {
             failures,
         ) }) {
             Ok(_) => {},
-            Err(_) => { reader.destroy(); return Err(RwLockErr.Other) },
+            Err(_) => { reader.drop(); return Err(RwLockErr.Other) },
         }
         if !wait_for_waiters(poisoned_lock, 1) {
-            reader.destroy()
+            reader.drop()
             return Err(RwLockErr.TimedOut)
         }
         poisoned_lock.poison()
-        reader.destroy()
-        match started.wait_until(monotonic_now_ns() + 2_000_000_000) {
+        reader.drop()
+        match started.wait_until(Deadline.at_ns(monotonic_now_ns() + 2_000_000_000)) {
             Ok(_) => {},
             Err(_) => { return Err(RwLockErr.TimedOut) },
         }
         started.destroy()
     }
-    match manager.join(monotonic_now_ns() + 3_000_000_000) {
+    match manager.join(Deadline.at_ns(monotonic_now_ns() + 3_000_000_000)) {
         true => {},
         false => { return Err(RwLockErr.TimedOut) },
     }
@@ -217,7 +218,7 @@ fn exercise() -> Result[void, RwLockErr] {
     let probe_address = __alloc_state(sizeof[CancelProbe]())
     assert_eq(if probe_address != 0 { 1 } else { 0 }, 1)
     probe_store(probe_address, CancelProbe { canceled: 0, failures: 0 })
-    let sticky_scope = TaskScope.create(manager, 0)
+    let sticky_scope = TaskScope.new(manager, Deadline.none())
     match sticky_scope.spawn(move || {
         self_canceled_guard(sticky_lock, probe_address)
     }) {
@@ -226,7 +227,10 @@ fn exercise() -> Result[void, RwLockErr] {
     }
     let sticky_status = sticky_scope.join()
     let probe = probe_load(probe_address)
-    require("self-canceled child joins cleanly", sticky_status.is_ok() || sticky_status == Err(SpawnErr.ShuttingDown))
+    require(
+        "self-canceled child joins cleanly",
+        sticky_status.is_ok() || sticky_status == Err(SpawnErr.Canceled),
+    )
     require("sticky cancellation rejects both fast paths", probe.canceled == 2)
     require("sticky cancellation produced no other error", probe.failures == 0 &&
         failures.get() == 0,

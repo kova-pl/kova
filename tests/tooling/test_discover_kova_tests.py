@@ -90,6 +90,12 @@ class DiscoveryTests(Fixture):
             expected,
         )
 
+    def test_filter_matches_whole_suite(self):
+        expected = discover.discover(self.root, ["tests/conformance"])
+        for name in ("tests/conformance", "conformance"):
+            with self.subTest(name=name):
+                self.assertEqual(discover.discover(self.root, self.suites, filter_glob=name), expected)
+
     def test_filter_matches_relative_path_or_filename(self):
         suites = discover.discover(self.root, self.suites, filter_glob="nested/*")
         self.assertEqual(
@@ -354,6 +360,24 @@ class RunnerTests(Fixture):
             json_path.write_text(output.getvalue())
             report = json.loads(json_path.read_text())
             self.assertIn("assertion failed", report["summary"]["failures"][0]["stderr"])
+
+    def test_whitebox_selection_keeps_standalone_conformance_on_checkout_std(self):
+        fixture = self.write("tests/conformance/obs_capture_session.kova",
+                             "import stage1.obs_capture_session.{CaptureSessionLimits}\n")
+        self.assertTrue(discover.needs_whitebox(self.root, fixture))
+        self.assertTrue(discover.needs_whitebox(self.root, self.root / "tests/dev_cache/test_runner.kova"))
+        self.assertFalse(discover.needs_whitebox(self.root, self.root / "tests/conformance/alpha.kova"))
+
+    def test_compiler_opt_whitebox_requires_compiler_import(self):
+        for source, expected in (
+            ("import stage1.opt.target_layout.{TargetLayout}", True),
+            ("import stage1.direct_x86_64.x86_64_enc.{Encoder}", True),
+            ('import "../../compiler/opt/target_layout.kova"', True),
+            ("// import stage1.opt.target_layout.{TargetLayout}\nimport std.collections.{Vec}", False),
+        ):
+            with self.subTest(source=source):
+                suite = self.write("tests/compiler_opt/test_layout.kova", source)
+                self.assertEqual(discover.needs_whitebox(self.root, suite), expected)
 
     def test_dev_cache_suite_runs_with_sibling_modules(self):
         self.write("compiler/dev_cache/helper.kova", "package dev_cache\n")

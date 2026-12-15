@@ -1,10 +1,10 @@
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.{Bytes}
 import std.err.{AnyError}
-import std.mem.{ArenaMgr, MutIsland}
+import std.mem.{ByteSize, ArenaMgr, MutIsland}
 import std.text.{contains}
 
-fn decode_in_destination(bytes: ByteBuffer) -> Result[String, AnyError] {
-    let copied: ByteBuffer = match bytes.evacuate() {
+fn decode_in_destination(bytes: Bytes) -> Result[String, AnyError] {
+    let copied: Bytes = match bytes.evacuate() {
         Ok(value) => value,
         Err(_) => { return Err(AnyError.msg("evacuate bytes")) },
     }
@@ -20,7 +20,7 @@ fn materialize_in_scratch(destination: ArenaMgr, fail: bool) -> Result[String, A
         let err = AnyError.coded("SCRATCH", text).with_field("phase", "decode")
         return Err(err.context_coded("OUTER", "operation failed"))
     }
-    let bytes: ByteBuffer = match Bytes.from_str(text) {
+    let bytes: Bytes = match Bytes.from_str(text) {
         Ok(value) => value,
         Err(_) => { return Err(AnyError.msg("source bytes")) },
     }
@@ -28,19 +28,19 @@ fn materialize_in_scratch(destination: ArenaMgr, fail: bool) -> Result[String, A
 }
 
 fn produce(destination: ArenaMgr, fail: bool) -> Result[String, AnyError] {
-    let scratch = MutIsland[i64].create_with_budget(65536, 0)
+    let scratch = MutIsland[i64].create_with_budget(ByteSize.b(65536), 0)
     let result = with (mem: destination) {
         scratch.with_mut(|_: ref mut i64| -> Result[String, AnyError] {
             let text = try materialize_in_scratch(destination, fail)
             Ok(scratch.evacuate(text))
         })
     }
-    scratch.destroy()
+    scratch.drop()
     return move result
 }
 
 fn main() -> i64 {
-    let destination = ArenaMgr.create(65536)
+    let destination = ArenaMgr.create(ByteSize.b(65536))
     defer destination.destroy()
     assert_eq(AnyError.live_count(), 0)
     match produce(destination, false) {
@@ -50,7 +50,7 @@ fn main() -> i64 {
         },
         Err(error) => {
             println(error.format_chain())
-            error.destroy()
+            error.drop()
             return 1
         },
     }
@@ -67,7 +67,7 @@ fn main() -> i64 {
             assert_msg(contains(rendered, "\n  [SCRATCH] scratch-allocated text longer than 23 bytes (phase=decode) @ "),
                 "indented cause retained its scratch data")
             println("cold error tree survives scratch destruction")
-            error.destroy()
+            error.drop()
         },
     }
     assert_eq(AnyError.live_count(), 0)

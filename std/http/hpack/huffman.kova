@@ -2,6 +2,8 @@
 
 package std.http.hpack
 
+import types
+
 import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 
@@ -65,7 +67,7 @@ fn huffman_lengths() -> [257]i64 {
     ]
 }
 
-fn huffman_push(output: Bytes, byte: i64) -> Result[void, HpackErr] {
+fn huffman_push(mut output: Bytes, byte: i64) -> Result[void, HpackErr] {
     output.push_byte(builtin.truncate[u8](byte)) catch { return Err(HpackErr.BufferError) }
     return Ok(void)
 }
@@ -77,19 +79,22 @@ pub fn huffman_encode(input: String) -> Result[Bytes, HpackErr] {
 fn huffman_encode_bytes(input: ByteString) -> Result[Bytes, HpackErr] {
     let codes = huffman_codes()
     let lengths = huffman_lengths()
-    let output = Bytes.with_capacity(input.len()) catch { return Err(HpackErr.BufferError) }
+    let mut output = Bytes.try_with_capacity(input.len()) catch { return Err(HpackErr.BufferError) }
     let mut accumulator = 0
     let mut bits = 0
     let mut index = 0
     while index < input.len() {
-        let symbol = builtin.to[i64](input.at(index) ?? 0)
+        let symbol = builtin.to[i64](input.at(index) ?? {
+            output.drop()
+            return Err(HpackErr.Truncated)
+        })
         let length = lengths[symbol]
         accumulator = (accumulator << length) | codes[symbol]
         bits += length
         while bits >= 8 {
             bits -= 8
-            huffman_push(output, (accumulator >> bits) & 255) catch error {
-                output.destroy()
+            huffman_push(mut output, (accumulator >> bits) & 255) catch error {
+                output.drop()
                 return Err(error)
             }
         }
@@ -103,12 +108,12 @@ fn huffman_encode_bytes(input: ByteString) -> Result[Bytes, HpackErr] {
     if bits > 0 {
         let padding = 8 - bits
         accumulator = (accumulator << padding) | ((1 << padding) - 1)
-        huffman_push(output, accumulator & 255) catch error {
-            output.destroy()
+        huffman_push(mut output, accumulator & 255) catch error {
+            output.drop()
             return Err(error)
         }
     }
-    return Ok(output)
+    return Ok(move output)
 }
 
 pub fn huffman_decode(input: ByteString) -> Result[Bytes, HpackErr] {
@@ -127,13 +132,13 @@ fn huffman_decode_range(input: ByteString, start: i64, end: i64, max_len: i64)
         None => max_len,
     }
     let capacity = if max_symbols < max_len { max_symbols } else { max_len }
-    let output = Bytes.owned_with_capacity(capacity) catch { return Err(HpackErr.BufferError) }
+    let mut output = Bytes.try_with_capacity(capacity) catch { return Err(HpackErr.BufferError) }
     let mut code = 0
     let mut code_len = 0
     let mut offset = start
     while offset < end {
         let byte = builtin.to[i64](input.at(offset) ?? {
-            output.destroy()
+            output.drop()
             return Err(HpackErr.Truncated)
         })
         let mut bit_index = 7
@@ -142,7 +147,7 @@ fn huffman_decode_range(input: ByteString, start: i64, end: i64, max_len: i64)
             code = (code << 1) | bit
             code_len += 1
             if code_len > 30 {
-                output.destroy()
+                output.drop()
                 return Err(HpackErr.InvalidHuffman)
             }
 
@@ -156,16 +161,16 @@ fn huffman_decode_range(input: ByteString, start: i64, end: i64, max_len: i64)
                 symbol += 1
             }
             if found == 256 {
-                output.destroy()
+                output.drop()
                 return Err(HpackErr.InvalidHuffman)
             }
             if found >= 0 {
                 if output.len() == max_len {
-                    output.destroy()
+                    output.drop()
                     return Err(HpackErr.HeaderListTooLarge)
                 }
-                huffman_push(output, found) catch error {
-                    output.destroy()
+                huffman_push(mut output, found) catch error {
+                    output.drop()
                     return Err(error)
                 }
                 code = 0
@@ -179,8 +184,8 @@ fn huffman_decode_range(input: ByteString, start: i64, end: i64, max_len: i64)
     // Padding is always a prefix of the all-ones EOS code and is strictly
     // shorter than one octet.
     if code_len > 7 || (code_len > 0 && code != (1 << code_len) - 1) {
-        output.destroy()
+        output.drop()
         return Err(HpackErr.InvalidHuffman)
     }
-    return Ok(output)
+    return Ok(move output)
 }

@@ -757,7 +757,7 @@ def stage1_keys(
         f'{keys["native_bridge_key"]}\n{sources}\n{bootstrap_sources}\n'.encode()
     ).hexdigest()[:24]
     stage0_std_inputs = (
-        "cmake/prepare_stage0_std.py", "cmake/std_bootstrap_tier0.txt", "bootstrap/stage0_atomic.kova",
+        "cmake/prepare_stage0_std.py", "cmake/stage0_std.zip", "cmake/std_bootstrap_tier0.txt", "bootstrap/stage0_atomic.kova",
     )
     stage0_std_preparation = tree_hash(root, (), stage0_std_inputs)
     objects = hashlib.sha256(
@@ -768,7 +768,7 @@ def stage1_keys(
         root, Path("compiler") / Path(harness_entry).name, (harness_entry, *fixtures),
     )
     harness = hashlib.sha256(
-        f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
+        f"{stage0_std_preparation}\n{tree_hash(root, (), (staging, 'tests/migrated_l3/compiler_sidecar.py'))}\n{harness_sources}\n".encode()
     ).hexdigest()[:24]
     runtime_core = tree_hash(root, ("runtime", "core"), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
@@ -852,7 +852,7 @@ def stage1_keys(
                 # After release cutover, the pinned manifest represents the
                 # seed in the source-tree hash without downloading at key time.
                 manifest = regular_file(root / "bootstrap/SEED_MANIFEST.txt", "Stage-1 seed manifest")
-                fields = dict(line.split("=", 1) for line in manifest.read_text().splitlines()
+                fields = dict(line.split("=", 1) for line in manifest.read_text(encoding="utf-8").splitlines()
                               if "=" in line and not line.lstrip().startswith("#"))
                 if not re.fullmatch(r"[0-9a-f]{64}", fields.get("bitcode_sha256", "")):
                     raise ValueError("Stage-1 seed manifest lacks a valid bitcode_sha256")

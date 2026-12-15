@@ -119,7 +119,7 @@ fn main() { assert_eq(fast(middle(slow(42))), 42) }
 
     def test_modal_temporary_keeps_observable_manager_allocations(self):
         self.source.write_text("""
-import std.mem.{MemManager, QuotaArenaMgr}
+import std.mem.{ByteSize, MemManager, QuotaArenaMgr}
 @repr(align: 32)
 struct Point { x: i64 }
 fn field_read(x: i64) -> i64 { return (new Point { x: x }).x }
@@ -127,7 +127,7 @@ fn reference_return(x: i64) -> ref Point { return new Point { x: x } }
 fn main() {
     assert_eq(field_read(42), 42)
     assert_eq(reference_return(17).x, 17)
-    let quota = QuotaArenaMgr.create(512)
+    let quota = QuotaArenaMgr.create(ByteSize.b(512))
     defer { unsafe { quota.destroy() } }
     with (mem: quota) { assert_eq(field_read(19), 19) }
     assert(quota.used_bytes() > 0)
@@ -151,7 +151,7 @@ fn main() {
         fixture = ROOT / "tests" / "fixtures" / "coro_stackless_demo.kova"
         self.source.write_text(fixture.read_text())
         output = self.root / "app"
-        env = {"KEEL_CGU_COUNT": "4", "KEEL_CGU_CACHE": "1", "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled"}
+        env = {"KEEL_CGU_COUNT": "4", "KEEL_CGU_CACHE": "1"}
         args = ["build", self.source, "--release", "--coro-mode=stackless", "--timings",
                 "--json", "--global-cache-dir", self.root / "cache", "-o", output]
         cold = json.loads(self.kova(*args, env=env))

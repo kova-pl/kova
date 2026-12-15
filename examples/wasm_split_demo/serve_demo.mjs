@@ -6,7 +6,7 @@ import {pipeline} from "node:stream/promises"
 import {fileURLToPath} from "node:url"
 
 const index = fileURLToPath(new URL("./index.html", import.meta.url))
-const recorder = fileURLToPath(new URL("../../std/wasm/loader/keel-trace-recorder.mjs", import.meta.url))
+const recorder = fileURLToPath(new URL("../../runtime/wasm/loader/keel-trace-recorder.mjs", import.meta.url))
 const dist = await realpath(resolve(process.argv[2] ?? "dist"))
 const types = new Map([
   [".html", "text/html; charset=utf-8"],
@@ -22,7 +22,7 @@ function fail(response, status, text) {
 
 async function locate(path) {
   if (path === "/" || path === "/index.html") return index
-  if (path === "/std/wasm/loader/keel-trace-recorder.mjs") return recorder
+  if (path === "/runtime/wasm/loader/keel-trace-recorder.mjs") return recorder
   if (!path.startsWith("/dist/")) return
   const file = await realpath(resolve(dist, path.slice("/dist/".length)))
   const within = relative(dist, file)

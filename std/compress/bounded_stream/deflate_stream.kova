@@ -4,11 +4,13 @@
 //! Readers accept compressed chunks, validate the complete stream and its
 //! configured window, then expose expanded bytes through bounded reads.
 
+@experimental(reason: "Streaming codecs and buffer contracts may change")
 package std.compress.bounded_stream.deflate_stream
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.bytes.{Bytes}
 import std.compress.deflate.{DeflateErr, decode}
-import std.encoding.{ByteString}
+import std.encoding.{ByteString, hex_decode}
 
 import deflate_encoder
 
@@ -665,14 +667,28 @@ fn bounded_deflate_map_error(error: DeflateErr) -> BoundedError {
     }
 }
 
-fn bounded_deflate_new_buffer() -> Result[ByteBuffer, BoundedError] {
-    let buffer = Bytes.owned_with_capacity(0) catch {
+// Keep the binary input NUL-safe and verify the backing text before any at() reads.
+fn bounded_deflate_snapshot(input: []u8) -> Result[ByteString, BoundedError] {
+    if input.len() > 0x7fffffffffffffff / 2 {
         return Err(BoundedError.AllocationFailed)
     }
-    return Ok(buffer)
+    let size = input.len() * 2
+    let mut hex = Bytes.try_with_capacity(size) catch {
+        return Err(BoundedError.AllocationFailed)
+    }
+    defer hex.drop()
+    let digits: [16]u8 = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    for i in 0..input.len() {
+        let byte = builtin.to[i64](input[i])
+        hex.push_byte(digits[byte >> 4]) catch { return Err(BoundedError.AllocationFailed) }
+        hex.push_byte(digits[byte & 15]) catch { return Err(BoundedError.AllocationFailed) }
+    }
+    let text = hex.to_str() catch { return Err(BoundedError.AllocationFailed) }
+    if text.len() != size { return Err(BoundedError.AllocationFailed) }
+    return Ok(hex_decode(text) catch { return Err(BoundedError.InvalidArgument) })
 }
 
-fn bounded_deflate_append(dst: ByteBuffer, src: ByteString) -> Result[void, BoundedError] {
+fn bounded_deflate_append(mut dst: Bytes, src: ByteString) -> Result[void, BoundedError] {
     let mut offset = 0
     while offset < src.len() {
         let Some(byte) = src.at(offset) else { return Err(BoundedError.InvalidArgument) }
@@ -683,19 +699,15 @@ fn bounded_deflate_append(dst: ByteBuffer, src: ByteString) -> Result[void, Boun
 }
 
 fn bounded_deflate_append_range(
-    dst: ByteBuffer,
-    src: ByteBuffer,
+    mut dst: Bytes,
+    src: []u8,
     start: i64,
     end: i64,
 ) -> Result[void, BoundedError] {
     if start < 0 || end < start || end > src.len() {
         return Err(BoundedError.InvalidArgument)
     }
-    let chunk = src.slice_owned(start, end) catch {
-        return Err(BoundedError.AllocationFailed)
-    }
-    defer chunk.destroy()
-    dst.append_bytes(chunk) catch { return Err(BoundedError.AllocationFailed) }
+    dst.append_bytes(src[start..end]) catch { return Err(BoundedError.AllocationFailed) }
     return Ok(void)
 }
 
@@ -728,8 +740,8 @@ fn bounded_deflate_minimum_wire_size(payload_bytes: i64)
 
 @unique
 pub struct DeflateWriter {
-    input: ByteBuffer,
-    output: ByteBuffer,
+    input: Bytes,
+    output: Bytes,
     limits: BoundedLimits,
     received: i64,
     compressed: i64,
@@ -737,31 +749,22 @@ pub struct DeflateWriter {
     state: i64,
     failed: bool,
     failure: BoundedError,
-    input_released: bool,
-    output_released: bool,
 }
 
 impl DeflateWriter {
     pub fn create(limits: BoundedLimits) -> Result[DeflateWriter, BoundedError] {
         try limits.validate()
-        let input = try bounded_deflate_new_buffer()
-        let output = bounded_deflate_new_buffer() catch error {
-            input.destroy()
-            return Err(error)
-        }
         let headroom = if limits.max_compressed_bytes < 4096 {
             limits.max_compressed_bytes
         } else {
             4096
         }
-        output.reserve(headroom) catch {
-            input.destroy()
-            output.destroy()
+        let output = Bytes.try_with_capacity(headroom) catch {
             return Err(BoundedError.AllocationFailed)
         }
         return Ok(DeflateWriter {
-            input: input,
-            output: output,
+            input: Bytes.new(),
+            output: move output,
             limits: limits,
             received: 0,
             compressed: 0,
@@ -769,8 +772,6 @@ impl DeflateWriter {
             state: DEFLATE_STATE_OPEN,
             failed: false,
             failure: BoundedError.MalformedDeflate,
-            input_released: false,
-            output_released: false,
         })
     }
 
@@ -785,16 +786,8 @@ impl DeflateWriter {
     }
 
     fn release_storage(mut self) -> void {
-        if !self.input_released {
-            let input = self.input
-            input.destroy()
-            self.input_released = true
-        }
-        if !self.output_released {
-            let output = self.output
-            output.destroy()
-            self.output_released = true
-        }
+        self.input = Bytes.new()
+        self.output = Bytes.new()
     }
 
     fn fail(mut self, error: BoundedError) -> BoundedError {
@@ -824,7 +817,7 @@ impl DeflateWriter {
         if data.len() > self.limits.max_expanded_bytes - self.received {
             return Err(self.fail(BoundedError.ExpandedLimitExceeded))
         }
-        bounded_deflate_append(self.input, data) catch error {
+        bounded_deflate_append(mut self.input, data) catch error {
             return Err(self.fail(error))
         }
         self.received += data.len()
@@ -843,25 +836,26 @@ impl DeflateWriter {
         if self.state == DEFLATE_STATE_FINISHED {
             return Err(BoundedError.AlreadyFinished)
         }
-        let input = self.input
-        let source = ByteString.from_bytes(input)
-        let minimum = match bounded_deflate_minimum_wire_size(source.len()) {
+        let minimum = match bounded_deflate_minimum_wire_size(self.input.len()) {
             Ok(value) => value,
             Err(error) => { return Err(self.fail(error)) },
         }
         if minimum > self.limits.max_compressed_bytes {
             return Err(self.fail(BoundedError.CompressedLimitExceeded))
         }
+        let snapshot = bounded_deflate_snapshot(self.input.as_slice())
+        let source = snapshot catch error {
+            return Err(self.fail(error))
+        }
         bounded_emit_fixed(
             source,
-            self.output,
+            mut self.output,
             self.limits.max_window_bytes,
             self.limits.max_compressed_bytes,
         ) catch error {
             return Err(self.fail(error))
         }
-        input.destroy()
-        self.input_released = true
+        self.input = Bytes.new()
         self.compressed = self.output.len()
         self.output_cursor = 0
         self.state = DEFLATE_STATE_FINISHED
@@ -870,26 +864,29 @@ impl DeflateWriter {
 
     pub fn read(
         mut self,
-        dst: ByteBuffer,
-        max_bytes: i64,
+        mut dst: Bytes,
+        max_bytes: ByteSize,
     ) -> Result[i64, BoundedError] {
         match self.usable_failure() {
             Some(error) => { return Err(error) },
             None => {},
         }
-        if max_bytes < 0 {
+        let Some(limit) = builtin.try_to[i64](max_bytes.as_bytes()) else {
             return Err(BoundedError.InvalidArgument)
         }
         if self.state != DEFLATE_STATE_FINISHED {
             return Err(BoundedError.NotFinished)
         }
         let available = self.output.len() - self.output_cursor
-        let count = if max_bytes < available { max_bytes } else { available }
+        let count = if limit < available { limit } else { available }
         if count == 0 {
             return Ok(0)
         }
         let end = self.output_cursor + count
-        bounded_deflate_append_range(dst, self.output, self.output_cursor, end) catch error {
+        let result = bounded_deflate_append_range(
+            mut dst, self.output.as_slice(), self.output_cursor, end,
+        )
+        result catch error {
             return Err(self.fail(error))
         }
         self.output_cursor = end
@@ -931,25 +928,20 @@ impl DeflateWriter {
     }
 
     pub fn close(move self) -> void {
-        self.destroy()
+        self.drop()
     }
+}
 
-    fn destroy(self) -> void {
-        if !self.input_released {
-            let input = self.input
-            input.destroy()
-        }
-        if !self.output_released {
-            let output = self.output
-            output.destroy()
-        }
+impl Drop for DeflateWriter {
+    fn drop(move self) -> void {
+        let DeflateWriter { input: move input, output: move output, .. } = move self
     }
 }
 
 @unique
 pub struct DeflateReader {
-    input: ByteBuffer,
-    output: ByteBuffer,
+    input: Bytes,
+    output: Bytes,
     limits: BoundedLimits,
     compressed: i64,
     expanded: i64,
@@ -957,21 +949,14 @@ pub struct DeflateReader {
     state: i64,
     failed: bool,
     failure: BoundedError,
-    input_released: bool,
-    output_released: bool,
 }
 
 impl DeflateReader {
     pub fn create(limits: BoundedLimits) -> Result[DeflateReader, BoundedError] {
         try limits.validate()
-        let input = try bounded_deflate_new_buffer()
-        let output = bounded_deflate_new_buffer() catch error {
-            input.destroy()
-            return Err(error)
-        }
         return Ok(DeflateReader {
-            input: input,
-            output: output,
+            input: Bytes.new(),
+            output: Bytes.new(),
             limits: limits,
             compressed: 0,
             expanded: 0,
@@ -979,8 +964,6 @@ impl DeflateReader {
             state: DEFLATE_STATE_OPEN,
             failed: false,
             failure: BoundedError.MalformedDeflate,
-            input_released: false,
-            output_released: false,
         })
     }
 
@@ -995,16 +978,8 @@ impl DeflateReader {
     }
 
     fn release_storage(mut self) -> void {
-        if !self.input_released {
-            let input = self.input
-            input.destroy()
-            self.input_released = true
-        }
-        if !self.output_released {
-            let output = self.output
-            output.destroy()
-            self.output_released = true
-        }
+        self.input = Bytes.new()
+        self.output = Bytes.new()
     }
 
     fn fail(mut self, error: BoundedError) -> BoundedError {
@@ -1042,7 +1017,7 @@ impl DeflateReader {
         if chunk.len() > self.limits.max_compressed_bytes - self.input.len() {
             return Err(self.fail(BoundedError.CompressedLimitExceeded))
         }
-        bounded_deflate_append(self.input, chunk) catch error {
+        bounded_deflate_append(mut self.input, chunk) catch error {
             return Err(self.fail(error))
         }
         return Ok(void)
@@ -1058,7 +1033,10 @@ impl DeflateReader {
         }
         self.compressed = self.input.len()
         let ceiling = self.limits.expansion_allowance(self.compressed)
-        let source = ByteString.from_bytes(self.input)
+        let snapshot = bounded_deflate_snapshot(self.input.as_slice())
+        let source = snapshot catch error {
+            return Err(self.fail(error))
+        }
         let probed = probe_deflate(
             source,
             0,
@@ -1080,12 +1058,8 @@ impl DeflateReader {
             return Err(self.fail(bounded_deflate_map_error(error)))
         }
         self.expanded = expanded.len()
-        let input = self.input
-        input.destroy()
-        self.input_released = true
-        let previous_output = self.output
-        previous_output.destroy()
-        self.output = expanded
+        self.input = Bytes.new()
+        self.output = move expanded
         self.output_cursor = 0
         self.state = DEFLATE_STATE_FINISHED
         return Ok(void)
@@ -1093,26 +1067,29 @@ impl DeflateReader {
 
     pub fn read(
         mut self,
-        dst: ByteBuffer,
-        max_bytes: i64,
+        mut dst: Bytes,
+        max_bytes: ByteSize,
     ) -> Result[i64, BoundedError] {
         match self.usable_failure() {
             Some(error) => { return Err(error) },
             None => {},
         }
-        if max_bytes < 0 {
+        let Some(limit) = builtin.try_to[i64](max_bytes.as_bytes()) else {
             return Err(BoundedError.InvalidArgument)
         }
         if self.state != DEFLATE_STATE_FINISHED {
             return Err(BoundedError.NotFinished)
         }
         let available = self.output.len() - self.output_cursor
-        let count = if max_bytes < available { max_bytes } else { available }
+        let count = if limit < available { limit } else { available }
         if count == 0 {
             return Ok(0)
         }
         let end = self.output_cursor + count
-        bounded_deflate_append_range(dst, self.output, self.output_cursor, end) catch error {
+        let result = bounded_deflate_append_range(
+            mut dst, self.output.as_slice(), self.output_cursor, end,
+        )
+        result catch error {
             return Err(self.fail(error))
         }
         self.output_cursor = end
@@ -1154,17 +1131,12 @@ impl DeflateReader {
     }
 
     pub fn close(move self) -> void {
-        self.destroy()
+        self.drop()
     }
+}
 
-    fn destroy(self) -> void {
-        if !self.input_released {
-            let input = self.input
-            input.destroy()
-        }
-        if !self.output_released {
-            let output = self.output
-            output.destroy()
-        }
+impl Drop for DeflateReader {
+    fn drop(move self) -> void {
+        let DeflateReader { input: move input, output: move output, .. } = move self
     }
 }

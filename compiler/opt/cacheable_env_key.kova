@@ -2,7 +2,7 @@
 
 package kova_stage1
 
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.crypto.{blake3_hex}
 import std.fmt.{Buf, fmt_i64}
@@ -11,8 +11,8 @@ import std.fmt.{Buf, fmt_i64}
 // delimiter without aliasing another environment.
 pub fn cacheable_environment_fingerprint(domain: String, inputs: []String) -> String {
     let mut material = Buf.new()
-    defer material.close()
-    material.append("kova.cache-environment.v2:0.4.7:")
+    defer material.drop()
+    material.append("kova.cache-environment.v2:0.5.0:")
     material.append(fmt_i64(domain.len()))
     material.append(":")
     material.append(domain)
@@ -68,13 +68,13 @@ impl CacheableQuota {
         return Ok(CacheableQuota { remaining: remaining })
     }
 
-    pub fn destroy(self) { self.remaining.destroy() }
+    pub fn destroy(self) { self.remaining.drop() }
     pub fn remaining_bytes(self) -> i64 { return self.remaining.index_get(0) }
 
-    fn deliver(self, value: ByteBuffer, bytes: i64) -> Result[ByteBuffer, CacheableError] {
+    fn deliver(self, value: Bytes, bytes: i64) -> Result[Bytes, CacheableError] {
         let remaining = self.remaining_bytes()
         if bytes > remaining {
-            value.destroy()
+            value.drop()
             return Err(CacheableError.UserQuotaExceeded)
         }
         self.remaining.set(0, remaining - bytes)
@@ -85,7 +85,7 @@ impl CacheableQuota {
 struct CacheableEntry {
     env: CacheableEnvKey,
     allocation_bytes: i64,
-    value: ByteBuffer,
+    value: Bytes,
 }
 
 // A serialized UI owner keeps cached encodings within both limits. FIFO
@@ -109,14 +109,14 @@ impl CacheableMemo {
     pub fn len(self) -> i64 { return self.entries.len() }
 
     pub fn clear(mut self) {
-        for entry in self.entries { entry.value.destroy() }
+        for entry in self.entries { entry.value.drop() }
         self.entries.clear()
         self.live_bytes = 0
     }
 
     pub fn destroy(self) {
-        for entry in self.entries { entry.value.destroy() }
-        self.entries.destroy()
+        for entry in self.entries { entry.value.drop() }
+        self.entries.drop()
     }
 
     fn find(self, env: CacheableEnvKey) -> i64 {
@@ -131,11 +131,11 @@ impl CacheableMemo {
     fn forget(mut self, index: i64) {
         if let Some(entry) = self.entries.remove(index) {
             self.live_bytes -= entry.value.len()
-            entry.value.destroy()
+            entry.value.drop()
         }
     }
 
-    fn remember(mut self, env: CacheableEnvKey, index: i64, allocation_bytes: i64, value: ByteBuffer) {
+    fn remember(mut self, env: CacheableEnvKey, index: i64, allocation_bytes: i64, value: Bytes) {
         if self.max_entries == 0 || self.max_bytes == 0 || value.len() > self.max_bytes { return }
         let owned = value.slice_owned(0, value.len()) catch { return }
         if index >= 0 { self.forget(index) }
@@ -150,9 +150,9 @@ impl CacheableMemo {
     // derivation. The callback returns an owned encoding. The declared cost is
     // the allocation footprint of recomputation, including transient work.
     // Cache storage uses its own budget and never changes the caller charge.
-    pub fn evaluate(mut self, env: CacheableEnvKey, input: ByteBuffer, allocation_bytes: i64,
-            quota: CacheableQuota, derive: fn(CacheableEnvKey, ByteBuffer) -> Result[ByteBuffer, CacheableError])
-            -> Result[ByteBuffer, CacheableError] {
+    pub fn evaluate(mut self, env: CacheableEnvKey, input: Bytes, allocation_bytes: i64,
+            quota: CacheableQuota, derive: fn(CacheableEnvKey, Bytes) -> Result[Bytes, CacheableError])
+            -> Result[Bytes, CacheableError] {
         if allocation_bytes < 0 { return Err(CacheableError.InvalidFootprint) }
         if allocation_bytes > quota.remaining_bytes() { return Err(CacheableError.UserQuotaExceeded) }
         let index = self.find(env)
@@ -166,7 +166,7 @@ impl CacheableMemo {
         }
         let derived = derive(env, input)?
         if derived.len() > allocation_bytes {
-            derived.destroy()
+            derived.drop()
             return Err(CacheableError.InvalidFootprint)
         }
         let value = quota.deliver(derived, allocation_bytes)?

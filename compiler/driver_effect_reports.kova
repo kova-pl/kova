@@ -13,11 +13,12 @@ import host_platform_governance
 import process
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
+import std.text.{byte_at, byte_len, starts_with}
 
 fn explain_metadata(symbol: String, metadata: String) -> Result[String, String] {
     let manifest = hac_text(metadata, "schema") == "keel.obs-manifest.v1"
     let rows = try hps_required_items(metadata, if manifest { "sites" } else { "summary.explain" })
-    defer rows.destroy()
+    defer rows.drop()
     let mut selected = ""
     for row in rows {
         if hac_text(row, "symbol") != symbol { continue }
@@ -31,11 +32,11 @@ fn explain_metadata(symbol: String, metadata: String) -> Result[String, String] 
     let vars = Vec[CrossSuspendVarFact].new()
     let sites = Vec[SuspendPointSiteFact].new()
     let copies = Vec[MvsCopyFact].new()
-    defer { vars.destroy(); sites.destroy(); copies.destroy() }
+    defer { vars.drop(); sites.drop(); copies.drop() }
     let var_rows = hps_gov_array(selected, "cross_suspend_vars")
     let site_rows = hps_gov_array(selected, "suspend_sites")
     let copy_rows = hps_gov_array(selected, "mvs_copies")
-    defer { var_rows.destroy(); site_rows.destroy(); copy_rows.destroy() }
+    defer { var_rows.drop(); site_rows.drop(); copy_rows.drop() }
     for row in var_rows {
         vars.push(CrossSuspendVarFact { var_name: hac_text(row, "var_name"), type_name: hac_text(row, "type_name"),
             size_bytes: lsp_integer(row, "size_bytes") ?? { 0 },
@@ -67,7 +68,7 @@ fn explain_metadata(symbol: String, metadata: String) -> Result[String, String] 
 fn effect_report_snapshots(text: String, functions: Vec[FnEffectSnapshot]) -> Result[void, String] {
     if hac_text(text, "schema") != "keel.analysis.v1" { return Err("expected kova --emit-analysis JSON") }
     let rows = try hps_required_items(text, "functions")
-    defer rows.destroy()
+    defer rows.drop()
     for row in rows {
         let symbol = hac_text(row, "qualified_name")
         if symbol == "" { return Err("missing function name in analysis") }
@@ -78,7 +79,7 @@ fn effect_report_snapshots(text: String, functions: Vec[FnEffectSnapshot]) -> Re
         let body = lsp_raw(row, "kir_body")
         let covered = body != "" && body != "null"
         let params = try hps_required_items(row, "params")
-        defer params.destroy()
+        defer params.drop()
         let mut signature = hac_text(row, "return_type") + "("
         for param in params { signature = signature + hac_text(param, "type") + "," }
         functions.push(FnEffectSnapshot { symbol: symbol, is_public: lsp_raw(row, "pub") == "true",
@@ -93,7 +94,7 @@ fn effect_report_diff(args: Vec[String]) -> Result[String, String] {
     let after = try driver_tool_read(args.index_get(2))
     let old_functions = Vec[FnEffectSnapshot].new()
     let new_functions = Vec[FnEffectSnapshot].new()
-    defer { old_functions.destroy(); new_functions.destroy() }
+    defer { old_functions.drop(); new_functions.drop() }
     try effect_report_snapshots(before, old_functions)
     try effect_report_snapshots(after, new_functions)
     let with_sources = args.len() == 5
@@ -157,7 +158,7 @@ fn diagnostic_rule_card(code: String) -> Option[(String, String, String)] {
         ("E0238", "An I/O effect must be permitted by the function or trait contract.",
             "Read a file in a method of a non-I/O trait.", "Read the file before the method call and pass its contents."),
         ("E0707", "A projected view or arena reference must stay within its origin's lifetime.",
-            "Return a local bind[T] projection.", "Use the projection within its lexical scope."),
+            "Return a local projection.", "Use the projection within its lexical scope."),
         ("E0709", "A live unique resource needs an explicit owner until it is consumed.",
             "Overwrite a live unique resource.", "Consume the current resource before assigning a replacement."),
         ("E0710", "An unobserved Result cannot be implicitly copied.",
@@ -192,10 +193,10 @@ fn diagnostic_rule_card(code: String) -> Option[(String, String, String)] {
             "Store a borrowed view and then evacuate its backing storage.", d3_repair_hint("E0906")),
         ("E0907", "AnyError cannot be stored in arena-backed memory.",
             "Put AnyError in an arena allocation.", "Store a typed error value that supports arena placement."),
-        ("E0935", "bind[T] projections require a plain non-@unique struct without cross-package @invariant or private-field violations.",
-            "Use bind[T] across packages on a struct with @invariant or private fields.",
+        ("E0935", "Read-only projections require a plain non-@unique struct without cross-package @invariant or private-field violations.",
+            "Construct a value across packages on a struct with @invariant or private fields.",
             "Project into a plain public DTO struct or call the target package's public constructor."),
-        ("E0936", "Structs use bind[T] for views. An @unique capsule has one owner and one consuming cleanup.",
+        ("E0936", "Use `let value = T { ... }` for a read-only struct. An @unique capsule has one owner and one consuming cleanup.",
             "Declare an @view struct or treat an external capsule as a copyable view.", d3_repair_hint("E0936")),
         ("E0948", "An external buffer must remain immutable for the lifetime of its shared views.",
             "Import a writable shared mmap.", "Use a sealed read-only mapping or copy the data into owned storage."),
@@ -220,10 +221,23 @@ fn diagnostic_rule_card(code: String) -> Option[(String, String, String)] {
     return None
 }
 
+fn diagnostic_code_shape(code: String) -> bool {
+    let cli = starts_with(code, "CLI")
+    if !cli && !starts_with(code, "E") && !starts_with(code, "W") { return false }
+    let prefix = if cli { 3 } else { 1 }
+    if byte_len(code) != prefix + 4 { return false }
+    for i in prefix..byte_len(code) {
+        let digit = byte_at(code, i)
+        if digit < 48 || digit > 57 { return false }
+    }
+    return true
+}
+
 fn explain_diagnostic(args: Vec[String]) -> i64 {
-    let code = args.get(1) ?? ""
+    let index = if args.index_get(0) == "--diagnostic" { 1 } else { 0 }
+    let code = args.get(index) ?? ""
     let header = "{\"schema\":\"kova.diag-explain.v1\",\"code\":" + bmeta_quote(code)
-    if args.len() != 2 || code == "" {
+    if args.len() != index + 1 || code == "" {
         println(header + ",\"error\":\"expected one diagnostic code\"}")
         return DRIVER_USAGE
     }
@@ -241,8 +255,10 @@ pub fn driver_effect_report(plan: DriverCommandPlan) -> i64 {
     let args = plan.program_args
     let first = args.get(0) ?? { "" }
     let explain = plan.command == "explain"
-    if explain && first == "--diagnostic" { return explain_diagnostic(args) }
-    let usage = if explain { "kova explain <symbol> [metadata.json]" }
+    if explain && (first == "--diagnostic" || (args.len() == 1 && diagnostic_code_shape(first))) {
+        return explain_diagnostic(args)
+    }
+    let usage = if explain { "kova explain <symbol> [metadata.json]\nkova explain [--diagnostic] <CODE>" }
         else { "kova diff effects <before.analysis.json> <after.analysis.json> [<before-source> <after-source>]" }
     if first == "--help" || first == "-h" || (!explain && first == "effects" && args.len() == 2 &&
         (args.index_get(1) == "--help" || args.index_get(1) == "-h")) {

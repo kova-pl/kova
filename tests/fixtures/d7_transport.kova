@@ -1,0 +1,49 @@
+import std.bytes.bytesize.{ByteSize}
+import std.bytes.{Bytes}
+import std.io.{IoErr, Reader, Writer}
+import std.net.{tcp_listen_loopback, tcp_connect_loopback, NetErr}
+import std.task.{TaskMgr, TaskScope, SpawnErr, cancel_current}
+import std.time.{Duration, Deadline}
+
+fn exercise(manager: TaskMgr, cancel: bool, adapter: bool) -> Result[void, NetErr] {
+    let mut listener = try tcp_listen_loopback()
+    defer listener.close()
+    let mut client = try tcp_connect_loopback(listener.port)
+    defer client.close()
+    let mut server = try listener.accept()
+    defer server.close()
+    let limit = Deadline.after(Duration.from_ms(if cancel { 2000 } else { 100 }))
+    let group = TaskScope.new(manager, limit)
+    defer group.destroy()
+    assert(group.spawn(move || {
+        if cancel { cancel_current() }
+        if adapter {
+            let mut stream = server
+            let mut data = Bytes.from_str("payload") catch { assert(false); return }
+            defer data.drop()
+            let expected = if cancel { IoErr.Canceled } else { IoErr.TimedOut }
+            assert(stream.read(data.as_mut_slice()) == Err(expected))
+            assert_eq(data.len(), 7)
+            assert(stream.write(data.as_slice()) == Err(expected))
+            return
+        }
+        let result: Result[String, NetErr] = server.recv_bounded(ByteSize.b(4))
+        assert(match result {
+            Err(NetErr.Canceled) => cancel,
+            Err(NetErr.Timeout) => !cancel,
+            _ => false,
+        })
+    }).is_ok())
+    if cancel { assert(group.join().is_ok()) }
+    else { assert(group.join() == Err(SpawnErr.TimedOut)) }
+    return Ok(void)
+}
+
+fn main() {
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(exercise(manager, false, false).is_ok())
+    assert(exercise(manager, true, false).is_ok())
+    assert(exercise(manager, false, true).is_ok())
+    assert(exercise(manager, true, true).is_ok())
+}

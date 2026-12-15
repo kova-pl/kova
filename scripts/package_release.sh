@@ -120,7 +120,7 @@ while IFS= read -r -d '' source; do
     relative=${source#"$root/"}
     mkdir -p "$package/${relative%/*}"
     cp "$source" "$package/$relative"
-done < <(find "$root/runtime" -type f \( -name '*.kova' -o -name '*.def' \) -print0)
+done < <(find "$root/runtime" -type f \( -name '*.kova' -o -name '*.def' -o -name '*.mjs' \) -print0)
 cp -R "$build/index" "$package/index"
 mkdir -p "$package/include"
 cp -R "$root/runtime/abi/include/keel" "$package/include/"

@@ -99,7 +99,7 @@ class SelfDiscoveryTests(unittest.TestCase):
         pairs = [
             ("std.encoding.json", "std.json"),
             ("std.encoding.toml", "x.toml"),
-            ("std.tar", "std.archive.tar"),
+            ("std.tar", "x.archive.tar"),
         ]
         for wrong, correct in pairs:
             with self.subTest(wrong=wrong):

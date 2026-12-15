@@ -4,11 +4,13 @@ package kova_stage1
 // into an isolated source directory. Build with `kova build driver_cli_test.kova
 // --self-link -o <test-exe>` and KEEL_BACKEND_RSP=<build>/keel_backend_libs.rsp;
 // run `<test-exe> <compiler> <private-cache-dir>` for live HostProject tests.
+import std.time.{Duration}
 import driver_cli
 import driver_check
 import runtime_abi
 import std.collections.{Vec}
-import std.os.{args, run_process}
+import std.os.{args}
+import std.process.{Cmd}
 import std.text.{ends_with}
 
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
@@ -22,7 +24,7 @@ fn cli_args(arguments: []String) -> Vec[String] {
 }
 
 fn cli_parse(arguments: []String) -> DriverCommandPlan {
-    let argv = cli_args(arguments); defer argv.destroy(); return driver_parse_cli(argv)
+    let argv = cli_args(arguments); defer argv.drop(); return driver_parse_cli(argv)
 }
 
 fn cli_expect_bad(arguments: []String) {
@@ -113,7 +115,7 @@ fn cli_test_sources(root: String, fs: i64) {
         "src/node_modules/skip.kova", "src/kova-out/skip.kova", "src/build/skip.kova", "src/not.kova.txt"] {
         assert_eq(unsafe { keel_fs_os_write_atomic(fs, name, "") }, 0)
     }
-    let paths = Vec[String].new(); defer paths.destroy(); paths.push(root + "/src/...")
+    let paths = Vec[String].new(); defer paths.drop(); paths.push(root + "/src/...")
     paths.push(root + "/src/nested/../z.kova"); paths.push(root + "/src")
     let sources = cli_ok(driver_discover_sources(paths)); defer driver_sources_destroy(sources)
     assert_eq(sources.files.len(), 2)
@@ -158,7 +160,7 @@ fn cli_test_graph() {
 }
 
 fn cli_test_orchestration() {
-    let seen = Vec[i64].new(); defer seen.destroy()
+    let seen = Vec[i64].new(); defer seen.drop()
     let check = cli_parse(["check", "a.kova", "b.kova"]); defer driver_plan_destroy(check)
     let compile: fn(DriverCommandPlan, i64, i64) -> i64 = |plan: DriverCommandPlan, project: i64, index: i64| {
         assert_msg(plan.command == "check", "command reaches compiler"); assert_eq(project, 42); seen.push(index)
@@ -186,10 +188,10 @@ fn cli_test_compiler_snapshot(compiler: String, root: String, fs: i64) {
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "main.kova", "package driver_fixture\nimport helper\nfn main() -> i64 { return answer() }\n") }, 0)
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "helper.kova", "package driver_fixture\npub fn answer() -> i64 { return 0 }\n") }, 0)
     defer { let _main = unsafe { keel_fs_os_remove(fs, "main.kova") }; let _helper = unsafe { keel_fs_os_remove(fs, "helper.kova") } }
-    let flags = Vec[String].new(); defer flags.destroy(); flags.push("check"); flags.push(root + "/main.kova"); flags.push("--emit-sema-json")
-    let output = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "execute reference compiler"); return }
-    defer output.destroy(); assert_eq(output.exit_code, 0)
-    let text = output.stdout.to_str() catch { assert_msg(false, "snapshot UTF-8"); return }
+    let flags = Vec[String].new(); defer flags.drop(); flags.push("check"); flags.push(root + "/main.kova"); flags.push("--emit-sema-json")
+    let output = (Cmd.new(compiler) catch { assert(false); return }).args(flags).max_output_bytes(1048576).timeout(Duration.from_ms(30000)).output() catch { assert_msg(false, "execute reference compiler"); return }
+    defer output.drop(); assert_eq(output.exit_code, 0)
+    let text = output.stdout_str() catch { assert_msg(false, "snapshot UTF-8"); return }
     let graph = cli_ok(driver_collect_module_graph(text, root)); defer driver_graph_destroy(graph)
     assert_eq(graph.modules.len(), 2); assert_eq(graph.order.len(), 2)
     assert_msg(ends_with(graph.modules.index_get(graph.order.index_get(0)).path, "/helper.kova"), "real loader dependency order")
@@ -202,14 +204,14 @@ fn cli_test_dispatch(compiler: String, cache: String, root: String, fs: i64) {
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "project/src/main.kova", "package driver_fixture\nfn main() -> i64 { return 0 }\n") }, 0)
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "project/tests/a_test.kova", "package driver_fixture\ntest \"first\" { assert_eq(1, 1) }\n") }, 0)
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "project/tests/b_test.kova", "package driver_fixture\ntest \"second\" { assert_eq(2, 2) }\n") }, 0)
-    let seen = Vec[String].new(); defer seen.destroy()
+    let seen = Vec[String].new(); defer seen.drop()
     let compile: fn(DriverCommandPlan, i64, i64) -> i64 = |plan: DriverCommandPlan, project: i64, index: i64| {
         let input = unsafe { host_project_input(project, index) }; seen.push(plan.command + ":" + input)
         assert_msg(unsafe { host_project_root(project) } == root + "/project", "live project root")
-        let flags = Vec[String].new(); defer flags.destroy(); flags.push(plan.command); flags.push(input)
+        let flags = Vec[String].new(); defer flags.drop(); flags.push(plan.command); flags.push(input)
         flags.push("--global-cache-dir=" + cache)
         if plan.command == "build" { flags.push("-o"); flags.push(plan.output) }
-        let output = run_process(compiler, flags, 1048576, 30000000000) catch { return 2 }; defer output.destroy()
+        let output = (Cmd.new(compiler) catch { return 2 }).args(flags).max_output_bytes(1048576).timeout(Duration.from_ms(30000)).output() catch { return 2 }; defer output.drop()
         return output.exit_code
     }
     let project_path = root + "/project"
@@ -248,7 +250,7 @@ fn main() -> i64 {
     defer { let _removed = unsafe { keel_remove_dir(root) } }
     let fs = unsafe { keel_fs_os_open(root) }; assert_msg(fs != 0, "fixture filesystem"); defer { unsafe { keel_fs_os_destroy(fs) } }
     cli_test_sources(root, fs)
-    let argv = args(); defer argv.destroy()
+    let argv = args(); defer argv.drop()
     if argv.len() > 1 { cli_test_compiler_snapshot(argv.index_get(1), root, fs) }
     if argv.len() > 2 { cli_test_dispatch(argv.index_get(1), argv.index_get(2), root, fs) }
     println("driver CLI conformance passed"); return 0

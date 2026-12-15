@@ -1,15 +1,15 @@
 package rt.fs.c_abi_exports
 
 import rt.fs.views.{
-    CLOSED, INVALID, MISSING, OTHER, READ_ONLY, Fs, PathView, c_path, embed_read, load,
-    mem_destroy, mem_init, mem_read, mem_remove, mem_write, mount_add, mount_init,
-    relative, resolve, sim_read, sim_write, strlen, traversal, validate, validate_read, validate_write,
+    Fs, PathView, embed_view, mem_destroy, mem_init, mem_view, mount_add, mount_init,
+    mount_view, narrow, sim_view, traversal, validate,
 }
 
 import rt.fs.atomic.{rename, temp_dir, write_atomic}
 import rt.fs.beneath.{same_entry}
 import rt.fs.file.{read_at, read_bounded, write_at}
 import rt.fs.root.{acquire_handle, destroy, destroy_id, init, open_handle, release_handle}
+import rt.fs.views.{Read, Remove, Write, c_path, fs_view, READ_ONLY}
 import rt.fs.walk.{kind_id, mkdir_all, remove_entry}
 
 import rt.fs.dir.{count, destroy_names, dir_kind, dir_name, read_dir}
@@ -23,17 +23,32 @@ fn c_path_has_traversal(path: PathView) -> bool { return traversal(path) }
 @export("keel_path_validate")
 fn c_path_validate(path: PathView) -> i32 { return validate(path) }
 
+@export("keel_fs_read_only")
+fn c_fs_read_only(fs: Fs) -> Fs { return narrow(fs) }
+
 @export("keel_memfs_init")
 fn c_memfs_init(fs: usize) { mem_init(fs) }
 
 @export("keel_memfs_destroy")
 fn c_memfs_destroy(fs: usize) { mem_destroy(fs) }
 
+@export("keel_memfs_as_fs")
+fn c_memfs_as_fs(fs: usize) -> Fs { return mem_view(fs) }
+
+@export("keel_embedfs_as_fs")
+fn c_embedfs_as_fs(fs: usize) -> Fs { return embed_view(fs) }
+
+@export("keel_simfs_as_fs")
+fn c_simfs_as_fs(fs: usize) -> Fs { return sim_view(fs) }
+
 @export("keel_mountfs_init")
 fn c_mountfs_init(fs: usize) { mount_init(fs) }
 
 @export("keel_mountfs_mount")
 fn c_mountfs_mount(fs: usize, prefix: usize, target: Fs) -> bool { return mount_add(fs, prefix, target) }
+
+@export("keel_mountfs_as_fs")
+fn c_mountfs_as_fs(fs: usize) -> Fs { return mount_view(fs) }
 
 @export("keel_osfs_init")
 fn c_osfs_init(fs: usize, path: usize) -> i32 { return init(fs, path) }
@@ -96,102 +111,21 @@ fn c_osfs_same_file_entry(fd: i32, parent: i32, name: usize) -> bool {
     return same_entry(builtin.to[i64](fd), builtin.to[i64](parent), name)
 }
 
-// Keep C callback addresses and indirect calls in rt_fs.c. Only scalar
-// arguments cross this boundary, including for user-supplied mount targets.
-const OS: i32 = 0
-const MEM: i32 = 1
-const EMBED: i32 = 2
-const SIM: i32 = 3
-const MOUNT: i32 = 4
-
-extern "C" fn kova_fs_call_read(target: usize, path: usize, len: usize, data: usize, limit: usize, out: usize) -> i32
-extern "C" fn kova_fs_call_write(target: usize, path: usize, len: usize, data: usize, size: usize) -> i32
-extern "C" fn kova_fs_call_remove(target: usize, path: usize, len: usize) -> i32
-
-@export("kova_fs_read")
-fn view_read(kind: i32, ctx: usize, name: usize, data: usize, limit: usize, out: usize) -> i32 {
-    let path = load[PathView](name)
-    if kind == OS { return read_bounded(ctx, path, data, limit, out) }
-    if kind == MEM { return mem_read(ctx, path, data, limit, out) }
-    if kind == EMBED { return embed_read(ctx, path, data, limit, out) }
-    if kind == SIM { return sim_read(ctx, path, data, limit, out) }
-    if kind != MOUNT { return INVALID }
-    let status = validate_read(path)
-    if status != 0 { return status }
-    let entry = resolve(ctx, path)
-    if entry == 0 { return MISSING }
-    let sub = relative(path, entry)
-    return unsafe { kova_fs_call_read(entry + 32, sub.address, sub.size, data, limit, out) }
-}
-
-@export("kova_fs_write")
-fn view_write(kind: i32, ctx: usize, ro: bool, name: usize, data: usize, size: usize) -> i32 {
-    let path = load[PathView](name)
-    if kind == OS { return write_atomic(ctx, ro, path, data, size) }
-    if kind == MEM { return mem_write(ctx, ro, path, data, size) }
-    if kind == SIM { return sim_write(ctx, ro, path, data, size) }
-    if kind != MOUNT { return READ_ONLY }
-    let status = validate_write(path, ro)
-    if status != 0 { return status }
-    let entry = resolve(ctx, path)
-    if entry == 0 { return MISSING }
-    let sub = relative(path, entry)
-    return unsafe { kova_fs_call_write(entry + 32, sub.address, sub.size, data, size) }
-}
-
-@export("kova_fs_remove")
-fn view_remove(kind: i32, ctx: usize, ro: bool, name: usize) -> i32 {
-    let path = load[PathView](name)
-    if ro || kind == EMBED { return READ_ONLY }
-    if kind == OS { return remove_entry(ctx, path, false) }
-    if kind == MEM { return mem_remove(ctx, ro, path) }
-    let status = validate_write(path, ro)
-    if status != 0 || kind == SIM { return status }
-    let entry = resolve(ctx, path)
-    if entry == 0 { return MISSING }
-    let sub = relative(path, entry)
-    return unsafe { kova_fs_call_remove(entry + 32, sub.address, sub.size) }
-}
-
-@export("keel_fs_os_mkdir_all")
-fn os_mkdir(id: i64, path: usize) -> i64 {
-    let fs = acquire_handle(id)
-    defer release_handle(fs)
-    return builtin.to[i64](mkdir_all(fs, c_path(path)))
-}
-
-@export("keel_fs_os_remove")
-fn os_remove(id: i64, path: usize) -> i64 {
-    let fs = acquire_handle(id)
-    defer release_handle(fs)
-    return builtin.to[i64](remove_entry(fs, c_path(path), true))
-}
-
-extern "C" fn keel_bytes_len(bytes: i64) -> i64
-extern "C" fn keel_bytes_data(bytes: i64) -> usize
-
-fn os_write(id: i64, path: usize, data: usize, size: usize) -> i64 {
-    let fs = acquire_handle(id)
-    defer release_handle(fs)
-    return builtin.to[i64](write_atomic(fs, false, c_path(path), data, size))
-}
-
-@export("keel_fs_os_write_atomic")
-fn os_write_string(id: i64, path: usize, data: usize) -> i64 {
-    if id == 0 { return builtin.to[i64](CLOSED) }
-    if data == 0 { return builtin.to[i64](OTHER) }
-    return os_write(id, path, data, unsafe { strlen(data) })
-}
-
-@export("keel_fs_os_write_bytes_atomic")
-fn os_write_bytes(id: i64, path: usize, bytes: i64) -> i64 {
-    if id == 0 { return builtin.to[i64](CLOSED) }
-    if path == 0 { return builtin.to[i64](INVALID) }
-    if bytes == 0 { return builtin.to[i64](OTHER) }
-    let data = unsafe { keel_bytes_data(bytes) }
-    let size = unsafe { keel_bytes_len(bytes) }
-    if size < 0 || (data == 0 && size > 0) { return builtin.to[i64](OTHER) }
-    return os_write(id, path, data, builtin.lossy_to[usize](size))
+@export("keel_osfs_as_fs")
+fn c_osfs_as_fs(fs: usize) -> Fs {
+    let read: Read = |ctx: usize, address: usize, length: usize, data: usize, limit: usize, out: usize| {
+        let path = PathView { address: address, size: length }
+        read_bounded(ctx, path, data, limit, out)
+    }
+    let write: Write = |ctx: usize, readonly: bool, address: usize, length: usize, data: usize, size: usize| {
+        let path = PathView { address: address, size: length }
+        write_atomic(ctx, readonly, path, data, size)
+    }
+    let remove: Remove = |ctx: usize, readonly: bool, address: usize, length: usize| {
+        let path = PathView { address: address, size: length }
+        return if readonly { READ_ONLY } else { remove_entry(ctx, path, false) }
+    }
+    return fs_view(fs, false, read, write, remove)
 }
 
 @export("keel_fs_os_read_dir")

@@ -57,8 +57,8 @@ pub fn host_semantic_id_64(fingerprint: String, canonical: String) -> u64 {
 }
 
 pub fn host_float_bits(value: f64, width: i64) -> u64 {
-    let storage = Bytes.with_capacity(8) catch { assert_msg(false, "cannot allocate float bit storage"); return 0 }
-    defer storage.destroy()
+    let mut storage = Bytes.try_with_capacity(8) catch { assert_msg(false, "cannot allocate float bit storage"); return 0 }
+    defer storage.drop()
     let address = hfc_bytes_address(storage)
     return unsafe {
         if width == 4 {
@@ -160,17 +160,17 @@ fn hfc_read_stamped_bytes(path: String, size: i64, limit: i64) -> Result[Bytes, 
     let fs = try BuildCacheFs.open(hfc_dirname(path))
     defer fs.destroy()
     let name = hfc_basename(path)
-    let data = Bytes.with_capacity(size + 1) catch { return Err("cannot allocate input buffer") }
-    let count_storage = Bytes.with_capacity(sizeof[usize]()) catch {
-        data.destroy()
+    let mut data = Bytes.try_with_capacity(size + 1) catch { return Err("cannot allocate input buffer") }
+    let mut count_storage = Bytes.try_with_capacity(sizeof[usize]()) catch {
+        data.drop()
         return Err("cannot allocate input read count")
     }
-    defer count_storage.destroy()
+    defer count_storage.drop()
     let count = unsafe { builtin.ptr_cast[*mut usize](count_storage.as_mut_ptr()) }
     let status = unsafe { keel_osfs_read_at_bytes(fs.handle, name, builtin.lossy_to[usize](name.len()),
         0, data.as_mut_ptr(), builtin.lossy_to[usize](size + 1), count) }
     if status != 0 || unsafe { *count } != builtin.lossy_to[usize](size) {
-        data.destroy()
+        data.drop()
         return Err("cannot read input at expected size")
     }
     data.set_len(size)
@@ -199,7 +199,7 @@ fn hfc_binary_digest(bytes: Bytes) -> String { return blake3_hex_bytes_buf(bytes
 
 fn hfc_file_digest(path: String) -> Result[String, String] {
     let bytes = try hfc_read_bytes(path, HFC_INPUT_LIMIT)
-    defer bytes.destroy()
+    defer bytes.drop()
     return Ok(hca_sha256(bytes))
 }
 
@@ -219,15 +219,9 @@ fn hfc_compiler_path() -> Result[String, String] {
 
 @cfg(target_os: "windows")
 fn hfc_compiler_path() -> Result[String, String] {
-    // The host converts GetModuleFileNameW to UTF-8 and normalizes separators.
-    // Restore extended drive/UNC spelling before opening long paths.
     let path = unsafe { keel_rt_host_executable() }
     if path == "" { return Err("cannot resolve compiler executable") }
-    let native = replace_all(path, "/", "\\")
-    if starts_with(path, "//") {
-        return Ok("\\\\?\\UNC\\" + build_str_slice(native, 2, native.len()))
-    }
-    return Ok("\\\\?\\" + native)
+    return Ok(path)
 }
 
 extern "C" fn openat(directory: i32, path: String, flags: i32) -> i32
@@ -245,18 +239,13 @@ fn hfc_compiler_open(path: String) -> i32 {
 }
 
 @cfg(target_os: "windows")
-extern "C" fn _open_osfhandle(handle: i64, flags: i32) -> i32
-@cfg(target_os: "windows")
-extern "C" fn _get_osfhandle(fd: i32) -> i64
+extern "C" fn keel_rt_host_open_image() -> i32
 
 @cfg(target_os: "windows")
 fn hfc_compiler_open(path: String) -> i32 {
-    // Share read/write/delete with updaters. Validate the open descriptor
-    // across memo lookup and hashing. The CRT owns the handle on success.
-    let file = hca_open_windows_file(path, 0x80000000, 7) catch { return -1 }
-    let fd = unsafe { _open_osfhandle(file, 0x8000) } // _O_RDONLY | _O_BINARY
-    if fd < 0 { let _closed = unsafe { CloseHandle(file) } }
-    return fd
+    // The normalized path is only a cache label. Open and authenticate the
+    // original module path before converting the pinned handle to a descriptor.
+    return unsafe { keel_rt_host_open_image() }
 }
 
 @cfg(target_os: "linux")
@@ -264,8 +253,8 @@ extern "C" fn fstat(fd: i32, storage: *mut u8) -> i32
 
 @cfg(target_os: "linux", target_arch: "x86_64")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
-    let storage = Bytes.with_capacity(144) catch { return Err("cannot allocate compiler metadata") }
-    defer storage.destroy()
+    let mut storage = Bytes.try_with_capacity(144) catch { return Err("cannot allocate compiler metadata") }
+    defer storage.drop()
     let p = storage.as_mut_ptr()
     if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
     let file = unsafe { *builtin.ptr_cast[*const LinuxX8664Stat](p) }
@@ -275,8 +264,8 @@ fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String
 
 @cfg(target_os: "linux", target_arch: "aarch64")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
-    let storage = Bytes.with_capacity(128) catch { return Err("cannot allocate compiler metadata") }
-    defer storage.destroy()
+    let mut storage = Bytes.try_with_capacity(128) catch { return Err("cannot allocate compiler metadata") }
+    defer storage.drop()
     let p = storage.as_mut_ptr()
     if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
     let file = unsafe { *builtin.ptr_cast[*const LinuxAarch64Stat](p) }
@@ -305,8 +294,8 @@ extern "C" fn proc_pidfdinfo(process: i32, fd: i32, flavor: i32, buffer: *mut u8
 @cfg(target_os: "macos")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
     // sys/proc_info.h: PROC_PIDFDVNODEINFO returns struct vnode_fdinfo.
-    let storage = Bytes.with_capacity(176) catch { return Err("cannot allocate compiler metadata") }
-    defer storage.destroy()
+    let mut storage = Bytes.try_with_capacity(176) catch { return Err("cannot allocate compiler metadata") }
+    defer storage.drop()
     if unsafe { proc_pidfdinfo(getpid(), fd, 1, storage.as_mut_ptr(), 176) } != 176 {
         return Err("cannot stat open compiler")
     }
@@ -332,7 +321,7 @@ extern "C" fn _dyld_get_image_header(index: u32) -> *const u8
 extern "C" fn proc_pidinfo(process: i32, flavor: i32, argument: u64, buffer: *mut u8, size: i32) -> i32
 
 @cfg(target_os: "macos")
-fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, String] {
+fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
     // _NSGetExecutablePath supplies a candidate pathname. Authenticate the
     // opened file against the vnode backing the main Mach-O header mapping.
     let header = unsafe { builtin.lossy_to[i64](builtin.addr(_dyld_get_image_header(0))) }
@@ -340,8 +329,8 @@ fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, S
         return Err("cannot locate main Mach-O image")
     }
     // sys/proc_info.h: PROC_PIDREGIONPATHINFO returns proc_regionwithpathinfo.
-    let storage = Bytes.with_capacity(1272) catch { return Err("cannot allocate running image metadata") }
-    defer storage.destroy()
+    let mut storage = Bytes.try_with_capacity(1272) catch { return Err("cannot allocate running image metadata") }
+    defer storage.drop()
     if unsafe { proc_pidinfo(getpid(), 8, builtin.lossy_to[u64](header), storage.as_mut_ptr(), 1272) } != 1272 {
         return Err("cannot inspect running compiler image")
     }
@@ -356,117 +345,18 @@ fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, S
 }
 
 @cfg(target_os: "linux")
-fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, String] { return Ok(void) }
+fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] { return Ok(void) }
 
 @cfg(target_os: "windows")
-extern "C" fn GetCurrentProcess() -> i64
-@cfg(target_os: "windows")
-extern "C" fn GetProcessTimes(process: i64, created: i64, exited: i64, kernel: i64, user: i64) -> i32
-@cfg(target_os: "windows")
-extern "C" fn K32GetMappedFileNameW(process: i64, address: i64, name: i64, capacity: u32) -> u32
-@cfg(target_os: "windows")
-extern "C" fn GetFinalPathNameByHandleW(file: i64, name: i64, capacity: u32, flags: u32) -> u32
-@cfg(target_os: "windows")
-extern "C" fn GetModuleHandleW(name: i64) -> i64
-@cfg(target_os: "windows")
-extern "C" fn ReadProcessMemory(process: i64, source: i64, dest: i64, size: usize, count: i64) -> i32
-
-@cfg(target_os: "windows")
-fn hfc_same_bytes(left: i64, right: i64, size: i64) -> bool {
-    for i in 0..size {
-        if unsafe { ptr_load[u8](left, i) != ptr_load[u8](right, i) } { return false }
-    }
-    return true
-}
-
-@cfg(target_os: "windows")
-fn hfc_verify_image_path(process: i64, base: i64, file: i64) -> Result[void, String] {
-    // A process creation path can outlive a rename. Compare the mapping's
-    // current NT device path with the open handle's VOLUME_NAME_NT path.
-    if base == 0 { return Err("cannot locate running compiler image") }
-    let storage = Bytes.with_capacity(2 * 65536) catch { return Err("cannot allocate image paths") }
-    defer storage.destroy()
-    let image = hfc_bytes_address(storage)
-    let opened = image + 65536
-    let mapped = unsafe { K32GetMappedFileNameW(process, base, image, 32768) }
-    if mapped == 0 || mapped >= 32768 { return Err("cannot query mapped compiler path") }
-    let length = unsafe { GetFinalPathNameByHandleW(file, opened, 32768, 2) }
-    if length != mapped ||
-        !hfc_same_bytes(image, opened, builtin.to[i64](length) * 2) {
-        return Err("compiler path refers to a different image")
-    }
-    return Ok(void)
-}
-
-@cfg(target_os: "windows")
-fn hfc_verify_running_compiler(fd: i32, stamp: InputFileStamp) -> Result[void, String] {
-    let process = unsafe { GetCurrentProcess() }
-    let base = unsafe { GetModuleHandleW(0) }
-    try hfc_verify_image_path(process, base, unsafe { _get_osfhandle(fd) })
-    // Bound all offsets before accessing the PE32+ fields. ReadProcessMemory
-    // fails on inaccessible pages instead of dereferencing an unchecked RVA.
-    let prefix = Bytes.with_capacity(4096) catch { return Err("cannot allocate PE prefix") }
-    defer prefix.destroy()
-    let dos = hfc_bytes_address(prefix)
-    if unsafe { ReadProcessMemory(process, base, dos, 4096, 0) } == 0 ||
-        unsafe { ptr_load[u16](dos, 0) } != 0x5a4d {
-        return Err("cannot read running compiler DOS header")
-    }
-    let offset = unsafe { builtin.to[i64](ptr_load[u32](dos, 15)) }
-    if offset < 64 || offset > 4096 - 24 - 112 || offset % 4 != 0 {
-        return Err("invalid compiler PE offset")
-    }
-    let nt = dos + offset
-    let sections = unsafe { builtin.to[i64](ptr_load[u16](nt, 3)) }
-    let optional = unsafe { builtin.to[i64](ptr_load[u16](nt, 10)) }
-    if unsafe { ptr_load[u32](nt, 0) } != 0x4550 || sections == 0 || sections > 96 ||
-        optional < 112 || unsafe { ptr_load[u16](nt, 12) } != 0x20b {
-        return Err("invalid compiler PE header")
-    }
-    let entry = unsafe { builtin.to[i64](ptr_load[u32](nt, 10)) }
-    let size = unsafe { builtin.to[i64](ptr_load[u32](nt, 20)) }
-    let headers = unsafe { builtin.to[i64](ptr_load[u32](nt, 21)) }
-    if headers < offset + 24 + optional + sections * 40 || headers > 1048576 ||
-        headers > stamp.size || entry < headers || entry >= size {
-        return Err("invalid compiler PE image bounds")
-    }
-    // ASLR may rewrite only PE32+ ImageBase. Compare every other header
-    // byte, including the section table and padding.
-    let image_base_offset = offset + 48
-    let after_base = image_base_offset + 8
-    let bytes = Bytes.with_capacity(headers * 2) catch { return Err("cannot allocate PE headers") }
-    defer bytes.destroy()
-    let disk = hfc_bytes_address(bytes)
-    let mapped = disk + headers
-    let count = builtin.lossy_to[usize](headers)
-    if unsafe { ReadProcessMemory(process, base, mapped, count, 0) } == 0 ||
-        builtin.to[i64](unsafe { pread(fd, bytes.as_mut_ptr(), count, 0) }) != headers ||
-        !hfc_same_bytes(mapped, disk, image_base_offset) ||
-        !hfc_same_bytes(mapped + after_base, disk + after_base, headers - after_base) {
-        return Err("compiler headers differ from running image")
-    }
-    let mapped_base = unsafe { ptr_load[i64](mapped + image_base_offset, 0) }
-    let disk_base = unsafe { ptr_load[i64](disk + image_base_offset, 0) }
-    let dll_characteristics = unsafe { ptr_load[u16](disk + offset + 94, 0) }
-    if mapped_base != disk_base && ((dll_characteristics & 0x40) == 0 || mapped_base != base) {
-        return Err("compiler headers differ from running image")
-    }
-    // A rename over the same name can even preserve the mapped bytes
-    // (different PE overlay). Windows stamps retain raw FILETIME ticks.
-    // Reuse the prefix buffer for the four FILETIME outputs.
-    if unsafe { GetProcessTimes(process, dos, dos + 8, dos + 16, dos + 24) } == 0 ||
-        stamp.ctime_ns > unsafe { ptr_load[i64](dos, 0) } {
-        return Err("cannot verify compiler predates process")
-    }
+fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
+    // keel_rt_host_open_image already verified the backing image.
+    if stamp.size <= 0 { return Err("empty compiler image") }
     return Ok(void)
 }
 
 @cfg(target_os: "windows")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
-    let file = unsafe { _get_osfhandle(fd) }
-    let stamp = try hca_windows_handle_stamp(file, path)
-    if stamp.size <= 0 { return Err("empty compiler executable") }
-    return Ok(stamp)
+    return hca_handle_stamp(unsafe { _get_osfhandle(fd) }, path)
 }
 
 @cfg(target_os: "linux")
@@ -476,14 +366,15 @@ extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
 extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
 
 @cfg(target_os: "windows")
+extern "C" fn _get_osfhandle(fd: i32) -> i64
+@cfg(target_os: "windows")
 extern "C" fn _lseeki64(fd: i32, offset: i64, origin: i32) -> i64
 @cfg(target_os: "windows")
 extern "C" fn _read(fd: i32, data: *mut u8, count: u32) -> i32
 
 @cfg(target_os: "windows")
 fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize {
-    // This descriptor is private to hfc_shared_compiler_digest. The read
-    // limit bounds count below the CRT's signed 32-bit maximum.
+    // This binary descriptor is private to one fingerprint operation.
     if unsafe { _lseeki64(fd, offset, 0) } != offset { return -1 }
     return builtin.to[isize](unsafe { _read(fd, data, builtin.lossy_to[u32](count)) })
 }
@@ -492,7 +383,6 @@ fn hfc_verify_compiler_stamp(fd: i32, stamp: InputFileStamp) -> Result[void, Str
     if !input_stamp_equal(stamp, try hfc_compiler_fd_stamp(fd, stamp.target)) {
         return Err("compiler changed while fingerprinting")
     }
-    if hfc_os() == "windows" { try hfc_verify_running_compiler(fd, stamp) }
     return Ok(void)
 }
 
@@ -500,8 +390,8 @@ fn hfc_compiler_digest(fd: i32, stamp: InputFileStamp) -> Result[String, String]
     if stamp.size > HFC_INPUT_LIMIT { return Err("compiler exceeds read limit") }
     try hfc_verify_compiler_stamp(fd, stamp)
     let capacity = stamp.size + 1
-    let bytes = Bytes.with_capacity(capacity) catch { return Err("cannot allocate compiler buffer") }
-    defer bytes.destroy()
+    let mut bytes = Bytes.try_with_capacity(capacity) catch { return Err("cannot allocate compiler buffer") }
+    defer bytes.drop()
     let mut size: i64 = 0
     while size < capacity {
         let tail = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](size)) }
@@ -511,8 +401,8 @@ fn hfc_compiler_digest(fd: i32, stamp: InputFileStamp) -> Result[String, String]
         size += builtin.to[i64](count)
     }
     if size != stamp.size { return Err("compiler changed size while fingerprinting") }
-    let digest = Bytes.with_capacity(32) catch { return Err("cannot allocate compiler digest") }
-    defer digest.destroy()
+    let mut digest = Bytes.try_with_capacity(32) catch { return Err("cannot allocate compiler digest") }
+    defer digest.drop()
     let hashed = unsafe { keel_host_sha256(builtin.ptr_cast[*const u8](bytes.as_mut_ptr()),
         builtin.lossy_to[u32](size), digest.as_mut_ptr()) }
     if unsafe { builtin.addr(hashed) } == 0 { return Err("cannot hash open compiler") }
@@ -527,8 +417,8 @@ fn hfc_directory(path: String, entries: Vec[HfcDirEntry]) -> Result[void, String
     let directory = unsafe { keel_rt_host_dir_open(path) }
     if directory == 0 { return Err("cannot open frontend source directory " + path) }
     defer { unsafe { keel_rt_host_dir_close(directory) } }
-    let result = Bytes.with_capacity(8) catch { return Err("cannot allocate directory cursor") }
-    defer result.destroy()
+    let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    defer result.drop()
     let kind_slot = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
     while true {
         let name = unsafe { keel_rt_host_dir_next(directory, kind_slot) }
@@ -570,7 +460,7 @@ fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
     let stamp = inputs.snapshot.observe(path) catch { return hfc_file_digest(path) }
     if stamp.ctime_ns == 0 { return inputs.snapshot.digest(path, hfc_file_digest) }
     let mut material = Buf.new()
-    defer material.close()
+    defer material.drop()
     hca_std_stamp(material, path, stamp)
     let identity = host_frontend_digest(material.finish())
     let slot = host_frontend_digest(path)
@@ -603,7 +493,7 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
             mappings: Vec[HacPathMapping],
             frozen: Option[Vec[HfcFile]]) -> Result[void, String] {
     let entries = Vec[HfcDirEntry].new()
-    defer entries.destroy()
+    defer entries.drop()
     let capture = inputs.capture
     let before = if capture.is_some() { hca_directory_stamp(directory) } else { 0 }
     try hfc_directory(directory, entries)
@@ -671,7 +561,7 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
 
 fn hfc_extension_candidate(root: String) -> bool {
     let entries = Vec[HfcDirEntry].new()
-    defer entries.destroy()
+    defer entries.drop()
     hfc_directory(root, entries) catch { return true }
     for item in entries {
         if hfc_source_name(item.name, true) { return true }
@@ -694,7 +584,7 @@ fn hfc_extension_root(recording: Option[HnoCapture], roots: Vec[String], path: S
         if let Some(capture) = recording {
             if !capture.project.is_empty() && hfc_is_directory(root) {
                 let entries = Vec[HfcDirEntry].new()
-                defer entries.destroy()
+                defer entries.drop()
                 let before = hca_directory_stamp(root)
                 hfc_directory(root, entries) catch error { hno_abort(capture, error) }
                 entries.sort_by(|a: HfcDirEntry, b: HfcDirEntry| { return build_less(a.name, b.name) })
@@ -709,13 +599,13 @@ fn hfc_extension_root(recording: Option[HnoCapture], roots: Vec[String], path: S
 fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: String,
                 ancestors: HashSet[String], mappings: Vec[HacPathMapping]) -> Result[void, String] {
     let files = Vec[HfcFile].new()
-    defer files.destroy()
+    defer files.drop()
     try hfc_walk(inputs, root, root, "", "@std/", true, false, ancestors, mappings, Some(files))
     files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
     let exports = Vec[StdKbm3Export].new()
-    defer exports.destroy()
+    defer exports.drop()
     let mut material = Buf.new()
-    defer material.close()
+    defer material.drop()
     material.append("keel.frontend.std-content.v1\n")
     for file in files {
         let digest = try hfc_input_digest(inputs, file.path)
@@ -781,17 +671,17 @@ fn hfc_read_runtime(inputs: HfcInputs, source: String, ancestors: HashSet[String
 fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: String,
                    services: HostFrontendServices, project: i64) -> Result[String, String] {
     let ancestors = HashSet[String].with_capacity(8)
-    defer ancestors.destroy()
+    defer ancestors.drop()
     let std_root = host_root_path(services.std_root())
     let mappings = hac_source_mappings(project, root, std_root)
-    defer mappings.destroy()
+    defer mappings.drop()
     try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, mappings, None)
     if inputs.files.len() == 0 { return Err("frontend project has no source files") }
     inputs.files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
     if std_root != "" { try hfc_read_std(inputs, fs, std_root, cache_root, ancestors, mappings) }
 
     let roots = Vec[String].new()
-    defer roots.destroy()
+    defer roots.drop()
     let source = host_source_root()
     try hfc_read_runtime(inputs, source, ancestors, mappings)
     if source != "" {
@@ -822,7 +712,7 @@ fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root
         if inputs.dependencies.len() != before { contributing += 1 }
     }
     let overlays = services.overlays(project)
-    defer overlays.destroy()
+    defer overlays.drop()
     for overlay in overlays {
         let virtual = hac_mapped_path(mappings, hps_canonical(overlay.path))
         if virtual == "" { return Err("overlay outside frontend input roots") }
@@ -869,7 +759,7 @@ fn hno_path_valid(path: String) -> bool {
 
 fn hno_file(path: String, stamp: InputFileStamp) -> Result[HnoFile, String] {
     let bytes = try hfc_read_stamped_bytes(path, stamp.size, 268435456)
-    defer bytes.destroy()
+    defer bytes.drop()
     let digest = hca_sha256(bytes)
     if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
         return Err("file changed while hashing " + path)
@@ -935,7 +825,7 @@ fn hno_track_path(capture: HnoCapture, path: String) -> Result[void, String] {
 
 fn hno_listing(path: String, entries: Vec[HfcDirEntry], output: String) -> String {
     let mut out = Buf.new()
-    defer out.close()
+    defer out.drop()
     for entry in entries {
         let name = entry.name
         if name == ".git" || name == ".kova-cache" || name == "kova-out" ||
@@ -962,7 +852,7 @@ fn hno_check_directory(dir: HnoDirectory, output: String) -> bool {
     if stamp == dir.stamp { return true }
     if dir.listing == "" { return false }
     let entries = Vec[HfcDirEntry].new()
-    defer entries.destroy()
+    defer entries.drop()
     hfc_directory(dir.path, entries) catch { return false }
     entries.sort_by(|a: HfcDirEntry, b: HfcDirEntry| { return build_less(a.name, b.name) })
     return hno_listing(dir.path, entries, output) == dir.listing &&

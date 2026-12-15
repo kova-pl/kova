@@ -1,12 +1,13 @@
 //! Bounded RFC 1951 raw Deflate block codec for Kova.
 //!
-//! The core API consumes and returns binary `ByteString`/`ByteBuffer` values.
+//! The core API consumes and returns binary `ByteString`/`Bytes` values.
 //! Hex entry points are provided because bootstrap `String` values are
 //! NUL-terminated, while Deflate payloads are arbitrary octets.
 
+@experimental(reason: "Streaming codecs and buffer contracts may change")
 package std.compress.deflate
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{ByteString, hex_decode}
 
@@ -330,17 +331,16 @@ struct CompressedState {
 }
 
 struct BitWriter {
-    output: ByteBuffer,
     bits: u64,
     count: i64,
 }
 
 impl BitWriter {
-    fn create(output: ByteBuffer) -> BitWriter {
-        return BitWriter { output: output, bits: 0, count: 0 }
+    fn new() -> BitWriter {
+        return BitWriter { bits: 0, count: 0 }
     }
 
-    fn write_bits(mut self, value: u64, width: i64) -> Result[void, DeflateErr] {
+    fn write_bits(mut self, mut output: Bytes, value: u64, width: i64) -> Result[void, DeflateErr] {
         if width < 0 || width > 32 {
             return Err(DeflateErr.InvalidArgument)
         }
@@ -352,30 +352,30 @@ impl BitWriter {
         self.count += width
         while self.count >= 8 {
             let byte = builtin.truncate[u8](self.bits & 255)
-            self.output.push_byte(byte) catch { return Err(DeflateErr.AllocationFailed) }
+            output.push_byte(byte) catch { return Err(DeflateErr.AllocationFailed) }
             self.bits >>= 8
             self.count -= 8
         }
         return Ok(void)
     }
 
-    fn align_byte(mut self) -> Result[void, DeflateErr] {
+    fn align_byte(mut self, mut output: Bytes) -> Result[void, DeflateErr] {
         let padding = (8 - self.count % 8) % 8
         if padding == 0 {
             return Ok(void)
         }
-        return self.write_bits(0, padding)
+        return self.write_bits(mut output, 0, padding)
     }
 
-    fn finish(mut self) -> Result[void, DeflateErr] {
-        return self.align_byte()
+    fn finish(mut self, mut output: Bytes) -> Result[void, DeflateErr] {
+        return self.align_byte(mut output)
     }
 
-    fn write_code(mut self, code: i64, width: i64) -> Result[void, DeflateErr] {
+    fn write_code(mut self, mut output: Bytes, code: i64, width: i64) -> Result[void, DeflateErr] {
         if width <= 0 || width > MAX_HUFFMAN_BITS {
             return Err(DeflateErr.InvalidSymbol)
         }
-        return self.write_bits(reverse_bits(builtin.bitcast[u64](code), width), width)
+        return self.write_bits(mut output, reverse_bits(builtin.bitcast[u64](code), width), width)
     }
 }
 
@@ -394,15 +394,16 @@ fn deflate_hex_digit(value: i64) -> u8 {
     return if value < 10 { builtin.truncate[u8](48 + value) } else { builtin.truncate[u8](87 + value) }
 }
 
-fn hex_encode_fallible(input: ByteString) -> Result[String, DeflateErr] {
+fn hex_encode_fallible(move input: Bytes) -> Result[String, DeflateErr] {
+    defer input.drop()
     let size = input.len()
     if size < 0 || size > 0x7fffffffffffffff / 2 {
         return Err(DeflateErr.InvalidArgument)
     }
-    let output = Bytes.owned_with_capacity(size * 2) catch {
+    let mut output = Bytes.try_with_capacity(size * 2) catch {
         return Err(DeflateErr.AllocationFailed)
     }
-    defer output.destroy()
+    defer output.drop()
     let mut index = 0
     while index < size {
         let Some(byte) = input.at(index) else { return Err(DeflateErr.Truncated) }
@@ -572,16 +573,15 @@ fn hash_three(input: ByteString, index: i64) -> i64 {
     return (((first * 251 + second) * 251 + third) & (HASH_SIZE - 1))
 }
 
-fn encode_lz_tokens(mut writer: BitWriter, input: ByteString, move literal: HuffmanEncoder,
+fn encode_lz_tokens(mut writer: BitWriter, mut output: Bytes, input: ByteString, move literal: HuffmanEncoder,
     move distance: HuffmanEncoder,
-) -> Result[BitWriter, DeflateErr] {
+) -> Result[void, DeflateErr] {
     let size = input.len()
     let mut head: [4096]i64 = [0; 4096]
-    let mut previous = match Vec[i64].try_owned_with_capacity(size) {
-        Some(value) => value,
-        None => { return Err(DeflateErr.AllocationFailed) },
+    let mut previous = Vec[i64].try_with_capacity(size) catch {
+        return Err(DeflateErr.AllocationFailed)
     }
-    defer previous.destroy()
+    defer previous.drop()
     let mut position = 0
     while position < size {
         let mut best_length = 0
@@ -610,7 +610,7 @@ fn encode_lz_tokens(mut writer: BitWriter, input: ByteString, move literal: Huff
                         break
                     }
                 }
-                entry = previous.get(candidate) ?? 0
+                entry = previous.index_get(candidate)
                 attempts += 1
             }
         }
@@ -621,18 +621,18 @@ fn encode_lz_tokens(mut writer: BitWriter, input: ByteString, move literal: Huff
             if length_width <= 0 {
                 return Err(DeflateErr.InvalidSymbol)
             }
-            try writer.write_code(literal.codes[length_code.symbol], length_width)
+            try writer.write_code(mut output, literal.codes[length_code.symbol], length_width)
             if length_code.extra_bits > 0 {
-                try writer.write_bits(builtin.bitcast[u64](length_code.extra_value), length_code.extra_bits)
+                try writer.write_bits(mut output, builtin.bitcast[u64](length_code.extra_value), length_code.extra_bits)
             }
             let distance_code = try encoded_distance(best_distance)
             let distance_width = distance.lengths[distance_code.symbol]
             if distance_width <= 0 {
                 return Err(DeflateErr.InvalidSymbol)
             }
-            try writer.write_code(distance.codes[distance_code.symbol], distance_width)
+            try writer.write_code(mut output, distance.codes[distance_code.symbol], distance_width)
             if distance_code.extra_bits > 0 {
-                try writer.write_bits(builtin.bitcast[u64](distance_code.extra_value), distance_code.extra_bits)
+                try writer.write_bits(mut output, builtin.bitcast[u64](distance_code.extra_value), distance_code.extra_bits)
             }
             advance = best_length
         } else {
@@ -644,14 +644,15 @@ fn encode_lz_tokens(mut writer: BitWriter, input: ByteString, move literal: Huff
             if width <= 0 {
                 return Err(DeflateErr.InvalidSymbol)
             }
-            try writer.write_code(literal.codes[value], width)
+            try writer.write_code(mut output, literal.codes[value], width)
         }
 
         let end = position + advance
         while position < end {
             if position + 2 < size {
                 hash = hash_three(input, position)
-                previous.push(head[hash])
+                let prior: i64 = head[hash] + 0
+                previous.push(prior)
                 head[hash] = position + 1
             } else {
                 previous.push(0)
@@ -663,26 +664,26 @@ fn encode_lz_tokens(mut writer: BitWriter, input: ByteString, move literal: Huff
     if eob_width <= 0 {
         return Err(DeflateErr.InvalidSymbol)
     }
-    try writer.write_code(literal.codes[256], eob_width)
-    return Ok(writer)
+    try writer.write_code(mut output, literal.codes[256], eob_width)
+    return Ok(void)
 }
 
-fn encode_fixed_impl(input: ByteString, output: ByteBuffer) -> Result[void, DeflateErr] {
+fn encode_fixed_impl(input: ByteString, mut output: Bytes) -> Result[void, DeflateErr] {
     let literal = try fixed_literal_encoder()
     let distance = try fixed_distance_encoder()
-    let mut writer = BitWriter.create(output)
-    try writer.write_bits(1, 1)
-    try writer.write_bits(1, 2)
-    writer = try encode_lz_tokens(writer, input, literal, distance)
-    return writer.finish()
+    let mut writer = BitWriter.new()
+    try writer.write_bits(mut output, 1, 1)
+    try writer.write_bits(mut output, 1, 2)
+    try encode_lz_tokens(mut writer, mut output, input, literal, distance)
+    return writer.finish(mut output)
 }
 
-pub fn encode_fixed(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
-    let output = Bytes.owned_with_capacity(0) catch { return Err(DeflateErr.AllocationFailed) }
-    match encode_fixed_impl(input, output) {
+pub fn encode_fixed(input: ByteString) -> Result[Bytes, DeflateErr] {
+    let mut output = Bytes.try_with_capacity(0) catch { return Err(DeflateErr.AllocationFailed) }
+    match encode_fixed_impl(input, mut output) {
         Ok(_) => { return Ok(output) },
         Err(error) => {
-            output.destroy()
+            output.drop()
             return Err(error)
         },
     }
@@ -690,8 +691,7 @@ pub fn encode_fixed(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
 
 pub fn encode_fixed_hex(data: String) -> Result[String, DeflateErr] {
     let output = try encode_fixed(ByteString.from_str(data))
-    defer output.destroy()
-    return hex_encode_fallible(ByteString.from_bytes(output))
+    return hex_encode_fallible(move output)
 }
 
 fn dynamic_literal_lengths() -> [288]i64 {
@@ -734,19 +734,19 @@ fn dynamic_code_length_lengths() -> [288]i64 {
     return lengths
 }
 
-fn encode_dynamic_impl(input: ByteString, output: ByteBuffer) -> Result[void, DeflateErr] {
+fn encode_dynamic_impl(input: ByteString, mut output: Bytes) -> Result[void, DeflateErr] {
     let literal_lengths = dynamic_literal_lengths()
     let distance_lengths = dynamic_distance_lengths()
     let code_lengths = dynamic_code_length_lengths()
     let literal = try build_huffman_encoder(literal_lengths, 286)
     let distance = try build_huffman_encoder(distance_lengths, 30)
     let code_tree = try build_huffman_encoder(code_lengths, 19)
-    let mut writer = BitWriter.create(output)
-    try writer.write_bits(1, 1)
-    try writer.write_bits(2, 2)
-    try writer.write_bits(29, 5)
-    try writer.write_bits(29, 5)
-    try writer.write_bits(15, 4)
+    let mut writer = BitWriter.new()
+    try writer.write_bits(mut output, 1, 1)
+    try writer.write_bits(mut output, 2, 2)
+    try writer.write_bits(mut output, 29, 5)
+    try writer.write_bits(mut output, 29, 5)
+    try writer.write_bits(mut output, 15, 4)
 
     let mut index = 0
     while index < 19 {
@@ -754,33 +754,33 @@ fn encode_dynamic_impl(input: ByteString, output: ByteBuffer) -> Result[void, De
         if symbol < 0 {
             return Err(DeflateErr.InvalidHuffmanTree)
         }
-        try writer.write_bits(builtin.bitcast[u64](code_lengths[symbol]), 3)
+        try writer.write_bits(mut output, builtin.bitcast[u64](code_lengths[symbol]), 3)
         index += 1
     }
     index = 0
     while index < 286 {
-        try writer.write_code(code_tree.codes[literal_lengths[index]],
+        try writer.write_code(mut output, code_tree.codes[literal_lengths[index]],
             code_tree.lengths[literal_lengths[index]],
         )
         index += 1
     }
     index = 0
     while index < 30 {
-        try writer.write_code(code_tree.codes[distance_lengths[index]],
+        try writer.write_code(mut output, code_tree.codes[distance_lengths[index]],
             code_tree.lengths[distance_lengths[index]],
         )
         index += 1
     }
-    writer = try encode_lz_tokens(writer, input, literal, distance)
-    return writer.finish()
+    try encode_lz_tokens(mut writer, mut output, input, literal, distance)
+    return writer.finish(mut output)
 }
 
-pub fn encode_dynamic(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
-    let output = Bytes.owned_with_capacity(0) catch { return Err(DeflateErr.AllocationFailed) }
-    match encode_dynamic_impl(input, output) {
+pub fn encode_dynamic(input: ByteString) -> Result[Bytes, DeflateErr] {
+    let mut output = Bytes.try_with_capacity(0) catch { return Err(DeflateErr.AllocationFailed) }
+    match encode_dynamic_impl(input, mut output) {
         Ok(_) => { return Ok(output) },
         Err(error) => {
-            output.destroy()
+            output.drop()
             return Err(error)
         },
     }
@@ -788,12 +788,11 @@ pub fn encode_dynamic(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
 
 pub fn encode_dynamic_hex(data: String) -> Result[String, DeflateErr] {
     let output = try encode_dynamic(ByteString.from_str(data))
-    defer output.destroy()
-    return hex_encode_fallible(ByteString.from_bytes(output))
+    return hex_encode_fallible(move output)
 }
 
 // Choose fixed blocks for small payloads and dynamic blocks otherwise.
-pub fn encode(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+pub fn encode(input: ByteString) -> Result[Bytes, DeflateErr] {
     if input.len() < 512 {
         return encode_fixed(input)
     }
@@ -802,18 +801,17 @@ pub fn encode(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
 
 pub fn encode_hex(data: String) -> Result[String, DeflateErr] {
     let output = try encode(ByteString.from_str(data))
-    defer output.destroy()
-    return hex_encode_fallible(ByteString.from_bytes(output))
+    return hex_encode_fallible(move output)
 }
 
-fn write_stored_block(mut writer: BitWriter, input: ByteString, offset: i64, count: i64,
+fn write_stored_block(mut writer: BitWriter, mut output: Bytes, input: ByteString, offset: i64, count: i64,
     final: bool,
-) -> Result[BitWriter, DeflateErr] {
-    try writer.write_bits(if final { 1 } else { 0 }, 1)
-    try writer.write_bits(0, 2)
-    try writer.align_byte()
-    try writer.write_bits(builtin.bitcast[u64](count), 16)
-    try writer.write_bits(builtin.bitcast[u64](65535 - count), 16)
+) -> Result[void, DeflateErr] {
+    try writer.write_bits(mut output, if final { 1 } else { 0 }, 1)
+    try writer.write_bits(mut output, 0, 2)
+    try writer.align_byte(mut output)
+    try writer.write_bits(mut output, builtin.bitcast[u64](count), 16)
+    try writer.write_bits(mut output, builtin.bitcast[u64](65535 - count), 16)
     let end = offset + count
     let mut cursor = offset
     while cursor < end {
@@ -821,32 +819,32 @@ fn write_stored_block(mut writer: BitWriter, input: ByteString, offset: i64, cou
         if byte < 0 {
             return Err(DeflateErr.Truncated)
         }
-        try writer.write_bits(builtin.bitcast[u64](byte), 8)
+        try writer.write_bits(mut output, builtin.bitcast[u64](byte), 8)
         cursor += 1
     }
-    return Ok(writer)
+    return Ok(void)
 }
 
-fn encode_stored_chunked_impl(input: ByteString, output: ByteBuffer, chunk_bytes: i64)
+fn encode_stored_chunked_impl(input: ByteString, mut output: Bytes, chunk_bytes: i64)
 -> Result[void, DeflateErr] {
-    let mut writer = BitWriter.create(output)
+    let mut writer = BitWriter.new()
     let size = input.len()
     if size == 0 {
-        writer = try write_stored_block(writer, input, 0, 0, true)
-        return writer.finish()
+        try write_stored_block(mut writer, mut output, input, 0, 0, true)
+        return writer.finish(mut output)
     }
     let mut offset = 0
     while offset < size {
         let count = deflate_min(chunk_bytes, size - offset)
         let final = offset + count == size
-        writer = try write_stored_block(writer, input, offset, count, final)
+        try write_stored_block(mut writer, mut output, input, offset, count, final)
         offset += count
     }
-    return writer.finish()
+    return writer.finish(mut output)
 }
 
 /// Emit one or more stored blocks. The final block carries BFINAL=1.
-pub fn encode_stored(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
+pub fn encode_stored(input: ByteString) -> Result[Bytes, DeflateErr] {
     return encode_stored_chunked(input, 65535)
 }
 
@@ -854,21 +852,21 @@ pub fn encode_stored(input: ByteString) -> Result[ByteBuffer, DeflateErr] {
 pub fn encode_stored_chunked(
     input: ByteString,
     chunk_bytes: i64,
-) -> Result[ByteBuffer, DeflateErr] {
+) -> Result[Bytes, DeflateErr] {
     if chunk_bytes <= 0 || chunk_bytes > 65535 {
         return Err(DeflateErr.InvalidArgument)
     }
-    let output = Bytes.owned_with_capacity(0) catch { return Err(DeflateErr.AllocationFailed) }
-    match encode_stored_chunked_impl(input, output, chunk_bytes) {
+    let mut output = Bytes.try_with_capacity(0) catch { return Err(DeflateErr.AllocationFailed) }
+    match encode_stored_chunked_impl(input, mut output, chunk_bytes) {
         Ok(_) => { return Ok(output) },
         Err(error) => {
-            output.destroy()
+            output.drop()
             return Err(error)
         },
     }
 }
 
-fn inflate_stored(mut reader: BitReader, output: ByteBuffer, max_output: i64)
+fn inflate_stored(mut reader: BitReader, mut output: Bytes, max_output: i64)
 -> Result[BitReader, DeflateErr] {
     reader.align_byte()
     let low = try reader.read_bits(8)
@@ -1000,7 +998,7 @@ fn inflate_dynamic(reader: BitReader) -> Result[CompressedState, DeflateErr] {
     return Ok(CompressedState { reader: input, literal: literal, distance: distance })
 }
 
-fn inflate_compressed(mut state: CompressedState, output: ByteBuffer, max_output: i64)
+fn inflate_compressed(mut state: CompressedState, mut output: Bytes, max_output: i64)
 -> Result[BitReader, DeflateErr] {
     while true {
         let mut symbol = -1
@@ -1082,7 +1080,7 @@ fn inflate_compressed(mut state: CompressedState, output: ByteBuffer, max_output
     return Err(DeflateErr.Truncated)
 }
 
-fn inflate_stream(reader: BitReader, output: ByteBuffer, max_output: i64)
+fn inflate_stream(reader: BitReader, mut output: Bytes, max_output: i64)
 -> Result[void, DeflateErr] {
     let mut input = reader
     let mut final = false
@@ -1090,15 +1088,15 @@ fn inflate_stream(reader: BitReader, output: ByteBuffer, max_output: i64)
         final = (try input.read_bits(1)) != 0
         let block_type = try input.read_bits(2)
         if block_type == 0 {
-            input = try inflate_stored(input, output, max_output)
+            input = try inflate_stored(input, mut output, max_output)
         } else if block_type == 1 {
             let literal = try fixed_literal_decoder()
             let distance = try fixed_distance_decoder()
             let state = CompressedState { reader: input, literal: literal, distance: distance }
-            input = try inflate_compressed(state, output, max_output)
+            input = try inflate_compressed(state, mut output, max_output)
         } else if block_type == 2 {
             let state = try inflate_dynamic(input)
-            input = try inflate_compressed(state, output, max_output)
+            input = try inflate_compressed(state, mut output, max_output)
         } else if block_type == 3 {
             return Err(DeflateErr.ReservedBlockType)
         } else {
@@ -1112,28 +1110,27 @@ fn inflate_stream(reader: BitReader, output: ByteBuffer, max_output: i64)
 }
 
 /// Decode exactly one raw Deflate stream and reject bytes after BFINAL.
-pub fn decode(input: ByteString, max_output: i64) -> Result[ByteBuffer, DeflateErr] {
+pub fn decode(input: ByteString, max_output: i64) -> Result[Bytes, DeflateErr] {
     if max_output < 0 {
         return Err(DeflateErr.InvalidArgument)
     }
     let capacity = deflate_min(max_output, 4096)
-    let output = Bytes.owned_with_capacity(capacity) catch { return Err(DeflateErr.AllocationFailed) }
-    match inflate_stream(BitReader.create(input), output, max_output) {
+    let mut output = Bytes.try_with_capacity(capacity) catch { return Err(DeflateErr.AllocationFailed) }
+    match inflate_stream(BitReader.create(input), mut output, max_output) {
         Ok(_) => { return Ok(output) },
         Err(error) => {
-            output.destroy()
+            output.drop()
             return Err(error)
         },
     }
 }
 
-pub fn decode_hex_bounded(encoded_hex: String, max_output: i64) -> Result[ByteBuffer, DeflateErr] {
+pub fn decode_hex_bounded(encoded_hex: String, max_output: i64) -> Result[Bytes, DeflateErr] {
     let input = hex_decode(encoded_hex) catch { return Err(DeflateErr.InvalidArgument) }
     return decode(input, max_output)
 }
 
 pub fn encode_stored_hex(data: String) -> Result[String, DeflateErr] {
     let output = try encode_stored(ByteString.from_str(data))
-    defer output.destroy()
-    return hex_encode_fallible(ByteString.from_bytes(output))
+    return hex_encode_fallible(move output)
 }

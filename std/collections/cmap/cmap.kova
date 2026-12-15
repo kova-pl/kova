@@ -3,6 +3,7 @@
 package std.collections
 
 import std.collections.{HashKey, HashMap, Vec}
+import std.sync.{LockSlot}
 import std.internal.sync.{CoMutex}
 import std.internal.task.{is_canceled}
 import gate.{lock_upsert_gate}
@@ -20,7 +21,7 @@ struct MapRecord[K, V] {
 // evaluated on copies after unlocking, including for custom HashKey types.
 struct MapBucket[K, V] {
     first: MapRecord[K, V],
-    collisions: Option[Vec[MapRecord[K, V]]],
+    collisions: Option[LockSlot[Vec[MapRecord[K, V]]]],
     revision: i64,
 }
 
@@ -29,8 +30,8 @@ impl[K, V] MapBucket[K, V] {
         if self.first.revision == revision { return 0 }
         if let Some(collisions) = self.collisions {
             let mut i = 0
-            while i < collisions.len() {
-                if collisions.index_get(i).revision == revision { return i + 1 }
+            while i < collisions.read[i64](|items| { return items.len() }) {
+                if collisions.read[MapRecord[K, V]](|items| { return items.index_get(i) }).revision == revision { return i + 1 }
                 i += 1
             }
         }
@@ -57,28 +58,31 @@ impl[K, V] MapObservation[K, V] {
 
 struct MapShard[K, V] {
     gate: CoMutex,
-    buckets: HashMap[i64, MapBucket[K, V]],
-    sequence: Vec[i64],
+    buckets: LockSlot[HashMap[i64, MapBucket[K, V]]],
+    sequence: LockSlot[i64],
 }
 
 impl[K: HashKey, V] MapShard[K, V] {
     fn create() -> MapShard[K, V] {
-        let sequence = Vec[i64].with_capacity(1)
-        sequence.push(0)
         return MapShard[K, V] {
-            gate: CoMutex.create(), buckets: HashMap[i64, MapBucket[K, V]].create(),
-            sequence: sequence,
+            gate: CoMutex.create(), buckets: LockSlot[HashMap[i64, MapBucket[K, V]]].new(HashMap[i64, MapBucket[K, V]].new()),
+            sequence: LockSlot[i64].new(0),
         }
     }
 
     fn copy_bucket_locked(self, hash: i64) -> Option[MapBucket[K, V]] {
-        let Some(mut bucket) = self.buckets.get(hash) else { return None }
+        let found = self.buckets.read[Option[MapBucket[K, V]]](|table| {
+            let Some(items) = table.get(hash) else { return None }
+            return Some(items[0])
+        })
+        let Some(mut bucket) = found else { return None }
         if let Some(collisions) = bucket.collisions {
-            let Some(copy) = collisions.try_clone_owned() else {
-                assert_msg(false, "could not copy map collision bucket")
-                return None
-            }
-            bucket.collisions = Some(copy)
+            let copy = collisions.read[Vec[MapRecord[K, V]]](|items| {
+                let mut records = Vec[MapRecord[K, V]].with_capacity(items.len())
+                for i in 0..items.len() { records.push(items.index_get(i)) }
+                return records
+            })
+            bucket.collisions = Some(LockSlot[Vec[MapRecord[K, V]]].new(move copy))
         }
         return Some(bucket)
     }
@@ -92,7 +96,7 @@ impl[K: HashKey, V] MapShard[K, V] {
         let (copy, revision) = {
             self.gate.lock()
             defer self.gate.unlock()
-            (self.copy_bucket_locked(hash), self.sequence.index_get(0))
+            (self.copy_bucket_locked(hash), self.sequence.get())
         }
         return (self.observe_bucket(copy, key), revision)
     }
@@ -112,8 +116,8 @@ impl[K: HashKey, V] MapShard[K, V] {
             observation.index = 0
         } else if let Some(collisions) = bucket.collisions {
             let mut i = 0
-            while i < collisions.len() {
-                let record = collisions.index_get(i)
+            while i < collisions.read[i64](|items| { return items.len() }) {
+                let record = collisions.read[MapRecord[K, V]](|items| { return items.index_get(i) })
                 if record.key.equal(key) {
                     observation.record = Some(record)
                     observation.index = i + 1
@@ -134,7 +138,7 @@ impl[K: HashKey, V] MapShard[K, V] {
     fn commit_versioned(self, hash: i64, key: K, seen: MapObservation[K, V], revision: i64, next: Option[V]) -> bool {
         self.gate.lock()
         defer self.gate.unlock()
-        if self.sequence.index_get(0) != revision { return false }
+        if self.sequence.get() != revision { return false }
         return self.commit_locked(hash, key, seen, next)
     }
 
@@ -148,7 +152,9 @@ impl[K: HashKey, V] MapShard[K, V] {
     }
 
     fn commit_locked(self, hash: i64, key: K, seen: MapObservation[K, V], next: Option[V]) -> bool {
-        let current = self.buckets.get(hash)
+        let mut table = self.buckets.replace(HashMap[i64, MapBucket[K, V]].new())
+        defer self.buckets.set(move table)
+        let current: Option[MapBucket[K, V]] = match table.get(hash) { Some(items) => Some(items[0]), None => None }
         let revision = match current { Some(bucket) => bucket.revision, None => 0 }
         let mut index = seen.index
         if revision != seen.bucket_revision {
@@ -162,16 +168,16 @@ impl[K: HashKey, V] MapShard[K, V] {
         }
 
         if index < 0 && next.is_none() { return true }
-        let Some(stamp) = self.sequence.index_get(0).checked_add(1) else {
+        let Some(stamp) = self.sequence.get().checked_add(1) else {
             assert_msg(false, "ConcurrentMap revision overflow")
             return false
         }
-        let _ = self.sequence.set(0, stamp)
+        self.sequence.set(stamp + 0)
         if let Some(value) = next {
             let mut record = MapRecord[K, V] { key: key, value: value, revision: stamp }
             if let Some(old) = seen.record { record.key = old.key }
             let Some(mut bucket) = current else {
-                let _ = self.buckets.insert(hash, MapBucket[K, V] {
+                let _ = table.insert(hash, MapBucket[K, V] {
                     first: record, collisions: None, revision: stamp,
                 })
                 return true
@@ -180,39 +186,39 @@ impl[K: HashKey, V] MapShard[K, V] {
                 bucket.first = record
             } else {
                 let collisions = bucket.collisions ?? {
-                    let Some(owned) = Vec[MapRecord[K, V]].try_owned_with_capacity(1) else {
-                        assert_msg(false, "could not allocate map collision bucket")
-                        return false
-                    }
+                    let owned = LockSlot[Vec[MapRecord[K, V]]].new(Vec[MapRecord[K, V]].with_capacity(1))
                     bucket.collisions = Some(owned)
                     owned
                 }
                 if index < 0 {
-                    collisions.push(record)
+                    collisions.write[void](|items| { items.push(record) })
                 } else {
-                    let _ = collisions.set(index - 1, record)
+                    collisions.write[void](|items| { let _ = items.set(index - 1, record) })
                 }
             }
             bucket.revision = stamp
-            let _ = self.buckets.insert(hash, bucket)
+            let _ = table.insert(hash, bucket)
         } else if index >= 0 {
             let Some(mut bucket) = current else { return false }
             let Some(collisions) = bucket.collisions else {
-                let _ = self.buckets.remove(hash)
+                let _ = table.remove(hash)
                 return true
             }
             if index == 0 {
-                let Some(record) = collisions.pop() else { return false }
+                let mut records = collisions.replace(Vec[MapRecord[K, V]].new())
+                let last = records.pop()
+                collisions.set(move records)
+                let Some(record) = last else { return false }
                 bucket.first = record
             } else {
-                let _ = collisions.swap_remove(index - 1)
+                collisions.write[void](|items| { let _ = items.swap_remove(index - 1) })
             }
-            if collisions.is_empty() {
+            if collisions.read[bool](|items| { return items.is_empty() }) {
                 collisions.destroy()
                 bucket.collisions = None
             }
             bucket.revision = stamp
-            let _ = self.buckets.insert(hash, bucket)
+            let _ = table.insert(hash, bucket)
         }
         return true
     }
@@ -220,39 +226,33 @@ impl[K: HashKey, V] MapShard[K, V] {
     fn snapshot(self) -> Vec[MapRecord[K, V]] {
         self.gate.lock()
         defer self.gate.unlock()
-        let Some(result) = Vec[MapRecord[K, V]].try_owned_with_capacity(self.buckets.len()) else {
-            assert_msg(false, "could not allocate map snapshot")
-            return Vec[MapRecord[K, V]].create()
-        }
-        let mut complete = false
-        defer {
-            if !complete { result.destroy() }
-        }
-        let mut i = 0
-        while i < self.buckets.len() {
-            let bucket = self.buckets.iter_get(i).value
+        let mut table = self.buckets.replace(HashMap[i64, MapBucket[K, V]].new())
+        defer self.buckets.set(move table)
+        let mut result = Vec[MapRecord[K, V]].with_capacity(table.len())
+        for i in 0..table.len() {
+            let bucket = table.iter_get(i).value
             result.push(bucket.first)
-            if let Some(collisions) = bucket.collisions { result.extend(collisions) }
-            i += 1
+            if let Some(collisions) = bucket.collisions {
+                let count = collisions.read[i64](|items| { return items.len() })
+                for j in 0..count {
+                    result.push(collisions.read[MapRecord[K, V]](|items| { return items.index_get(j) }))
+                }
+            }
         }
-        complete = true
         return result
     }
 
     fn destroy(self) -> void {
-        let mut i = 0
-        while i < self.buckets.len() {
-            if let Some(collisions) = self.buckets.iter_get(i).value.collisions {
+        let table = self.buckets.replace(HashMap[i64, MapBucket[K, V]].new())
+        for i in 0..table.len() {
+            if let Some(collisions) = table.iter_get(i).value.collisions {
                 collisions.destroy()
             }
-            i += 1
         }
-        let buckets = self.buckets
-        let sequence = self.sequence
-        let gate = self.gate
-        buckets.destroy()
-        sequence.destroy()
-        gate.destroy()
+        table.drop()
+        self.buckets.destroy()
+        self.sequence.destroy()
+        self.gate.destroy()
     }
 }
 
@@ -266,7 +266,7 @@ pub enum ComputeError[E] {
 // their referents alive and synchronize any shared mutable referents.
 // Hash and equality must be stable for keys stored in the map.
 pub struct ConcurrentMap[K, V] {
-    shards: Vec[MapShard[K, V]],
+    shards: LockSlot[Vec[MapShard[K, V]]],
 }
 
 impl[K: HashKey, V] ConcurrentMap[K, V] {
@@ -280,16 +280,13 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
     pub fn with_shards(count: i64) -> ConcurrentMap[K, V] {
         assert_msg(count > 0, "ConcurrentMap requires at least one shard")
         assert_msg(!unsafe { keel_mem_has_scoped_arena() }, "create ConcurrentMap outside a memory scope")
-        let Some(shards) = Vec[MapShard[K, V]].try_owned_with_capacity(count) else {
-            assert_msg(false, "could not allocate map shards")
-            return ConcurrentMap[K, V] { shards: Vec[MapShard[K, V]].create() }
-        }
+        let mut shards = Vec[MapShard[K, V]].with_capacity(count)
         let mut i = 0
         while i < count {
             shards.push(MapShard[K, V].create())
             i += 1
         }
-        return ConcurrentMap[K, V] { shards: shards }
+        return ConcurrentMap[K, V] { shards: LockSlot[Vec[MapShard[K, V]]].new(move shards) }
     }
 
     fn hash(self, key: K) -> i64 {
@@ -297,7 +294,9 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
     }
 
     fn shard(self, hash: i64) -> MapShard[K, V] {
-        return self.shards.index_get((hash & 9223372036854775807) % self.shards.len())
+        return self.shards.read[MapShard[K, V]](|items| {
+            return items.index_get((hash & 9223372036854775807) % items.len())
+        })
     }
 
     // Return a value copy that can outlive its slot in the map.
@@ -376,8 +375,8 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
     // revision visited, so a concurrent or re-entrant replacement survives.
     pub fn retain(self, keep: fn(K, V) -> bool) -> void {
         let mut i = 0
-        while i < self.shards.len() {
-            let shard = self.shards.index_get(i)
+        while i < self.shards.read[i64](|items| { return items.len() }) {
+            let shard = self.shards.read[MapShard[K, V]](|items| { return items.index_get(i) })
             self.retain_shard(shard, keep)
             i += 1
         }
@@ -385,7 +384,7 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
 
     fn retain_shard(self, shard: MapShard[K, V], keep: fn(K, V) -> bool) -> void {
         let records = shard.snapshot()
-        defer records.destroy()
+        defer records.drop()
         let mut i = 0
         while i < records.len() {
             let record = records.index_get(i)
@@ -403,8 +402,8 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
 
     pub fn destroy(self) -> void {
         let mut i = 0
-        while i < self.shards.len() {
-            self.shards.index_get(i).destroy()
+        while i < self.shards.read[i64](|items| { return items.len() }) {
+            self.shards.read[MapShard[K, V]](|items| { return items.index_get(i) }).destroy()
             i += 1
         }
         self.shards.destroy()

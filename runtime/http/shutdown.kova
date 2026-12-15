@@ -20,9 +20,13 @@ pub extern "C" fn keel_tcp_close(fd: i64)
 extern "C" fn keel_default_reactor() -> usize
 extern "C" fn keel_reactor_wait_fd(reactor: usize, fd: i64, events: u32, cancel: usize, deadline: u64) -> i32
 
+extern "C" fn keel_task_deadline_ns() -> u64
+
+pub const HTTP_CANCELED: i32 = -10
 pub const HTTP_IO_FAILED: i32 = -5
 pub const HTTP_TIMED_OUT: i32 = -4
 pub const WAIT_OK: i32 = 0
+const WAIT_CANCELED: i32 = 4
 pub const WAIT_PENDING: i32 = 9
 pub const READ_READY: u32 = 1
 pub const WRITE_READY: u32 = 2
@@ -72,7 +76,14 @@ pub fn wait_socket(fd: i64, events: u32, cancel: usize, deadline: u64) -> i32 {
     return unsafe { keel_reactor_wait_fd(keel_default_reactor(), fd, events, cancel, deadline) }
 }
 
+pub fn cancellation_error() -> i32 {
+    let limit = unsafe { keel_task_deadline_ns() }
+    if limit != 0 && unsafe { keel_monotonic_now_ns() } >= limit { return HTTP_TIMED_OUT }
+    return HTTP_CANCELED
+}
+
 pub fn readiness_error(status: i32) -> i32 {
+    if status == WAIT_CANCELED { return cancellation_error() }
     return if status == WAIT_PENDING { HTTP_TIMED_OUT } else { HTTP_IO_FAILED }
 }
 
@@ -148,6 +159,7 @@ pub fn shutdown_wait(stop: usize) -> i32 {
         peer = entry.next
     }
     unsafe { keel_os_mutex_unlock(gate) }
+    if status == 2 { return cancellation_error() }
     return if status == 3 { HTTP_TIMED_OUT } else { HTTP_IO_FAILED }
 }
 
@@ -211,7 +223,9 @@ pub fn shutdown_accept(stop: usize, listener: i64) -> i64 {
         if fd >= 0 { return builtin.lossy_to[i64](peer) }
         if fd != -1 {
             unsafe { free(peer) }
-            return if state.stopping { 0 } else { fd }
+            if state.stopping { return 0 }
+            if ready != WAIT_OK { return readiness_error(ready) as i64 }
+            return fd
         }
     }
     return HTTP_IO_FAILED as i64

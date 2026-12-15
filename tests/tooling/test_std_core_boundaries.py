@@ -75,19 +75,140 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.assertEqual(report["schema_version"], 1)
         self.assertIn(report["roots"]["runtime"], {"rt", "runtime"})
         self.assertIn(report["roots"]["compiler"], {"compiler", "stage1"})
-        self.assertGreaterEqual(report["inventory"]["top_level_packages"], 55)
-        self.assertGreaterEqual(report["inventory"]["keel_files"]["std"], 236)
-        self.assertEqual(report["inventory"]["keel_files"]["x"], 3)
+        self.assertEqual(report["inventory"]["top_level_packages"], 52)
+        for scope in ("std", "x"):
+            self.assertEqual(report["inventory"]["keel_files"][scope],
+                             len(list((ROOT / scope).rglob("*.kova"))))
         self.assertEqual(report["summary"], {"violations": 0, "warnings": 0})
         self.assertEqual(
             report["checks"]["package_cycles"]["actual"],
             [
-                ["std.sync", "std.task"],
+                ["std.bytes", "std.mem"],
+                ["std.collections", "std.crypto", "std.sync", "std.task", "std.text", "std.time"],
+                ["x.config", "x.dotenv", "x.toml", "x.yaml"],
             ],
         )
         self.assertEqual(report["checks"]["compiler_boundary"]["x_imports"], [])
         self.assertEqual(report["checks"]["runtime_boundary"]["imports"], [])
         self.assertEqual(len(report["checks"]["internal_opaque"]["imports"]), 16)
+
+    def test_resource_failure_and_policy_contracts(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/owner.kova", """
+            package std.io
+            @unique pub struct Owner { handle: i64 }
+            pub fn parse_size() -> i64 { return decode() catch { 0 } }
+            pub fn read_name() -> String { read() catch { return "" } }
+            pub fn read_data() -> []u8 { read() catch { return [] } }
+        """)
+        self.write("x/resilience/policy.kova", """
+            package x.resilience
+            pub struct RetryPolicy { pub delay: i64, pub attempts: i64 }
+            fn use_policy(mut p: RetryPolicy) -> i64 {
+                // ignore p.delay
+                let example = "p.delay"
+                p.delay = 1
+                return p.attempts
+            }
+        """)
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertCountEqual([item["kind"] for item in report["violations"]],
+                              ["LINT-STD-UNIQUE-DESTROY", "LINT-STD-DEAD-POLICY"] +
+                              ["LINT-STD-NO-SILENT-EMPTY"] * 3)
+
+    def test_policy_reads_follow_package_factory_results(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/access.kova", """
+            package std.io
+            fn limit() -> i64 { let p = make_policy(); return p.limit }
+            fn retries() -> i64 { let p = Builder.build(2); return p.retries }
+        """)
+        self.write("std/io/factory.kova", """
+            package std.io
+            struct ReadPolicy { limit: i64, retries: i64 }
+            struct Builder {}
+            fn make_policy() -> ReadPolicy { return Builder.build(1) }
+            impl Builder {
+                fn build(n: i64) -> ReadPolicy { return ReadPolicy { limit: 1, retries: n } }
+            }
+        """)
+        result, report = self.audit_json()
+        self.assertEqual(result.returncode, 0, report["violations"])
+
+    def test_unrelated_factory_result_does_not_count_as_policy_read(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/policy.kova", """
+            package std.io
+            struct ReadPolicy { limit: i64 }
+            struct Other { limit: i64 }
+            impl ReadPolicy { fn build() -> ReadPolicy { return ReadPolicy { limit: 1 } } }
+            impl Other { fn build() -> Other { return Other { limit: 2 } } }
+            fn limit() -> i64 { let p = Other.build(); return p.limit }
+        """)
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        violation, = report["violations"]
+        self.assertEqual(violation["kind"], "LINT-STD-DEAD-POLICY")
+        self.assertIn("ReadPolicy.limit", violation["message"])
+
+    def test_policy_reads_are_scoped_to_the_receiver(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/policy.kova", """
+            package std.io
+            pub struct ReadPolicy { pub limit: i64, pub retries: i64 }
+            pub struct Other { pub limit: i64 }
+            fn limit(p: Other) -> i64 { return p.limit }
+            impl Other { pub fn get(self) -> i64 { return self.limit } }
+            impl ReadPolicy { pub fn attempts(self) -> i64 { return self.retries } }
+        """)
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        violation, = report["violations"]
+        self.assertEqual(violation["kind"], "LINT-STD-DEAD-POLICY")
+        self.assertIn("ReadPolicy.limit", violation["message"])
+
+    def test_named_catch_cannot_hide_an_empty_return(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/read.kova", """
+            package std.io
+            pub fn read_name() -> String { return read() catch error { return "" } }
+        """)
+        result, report = self.audit_json()
+        self.assertNotEqual(result.returncode, 0)
+        violation, = report["violations"]
+        self.assertEqual(violation["kind"], "LINT-STD-NO-SILENT-EMPTY")
+
+    def test_split_cleanup_nested_owner_and_fallible_result(self):
+        self.write_manifest()
+        self.write("runtime/main.kova", "package rt")
+        self.write("compiler/main.kova", "package kova_stage1")
+        self.write("std/io/owner.kova", """
+            package std.io
+            @unique pub struct Owner { ptr: *mut u8 }
+            @unique pub struct Parent { child: Owner }
+            pub fn parse_size() -> Option[i64] { return None }
+            pub fn read_data() -> Result[String, E] { return Err(E.Bad) }
+            pub struct Config { pub limit: i64 }
+        """)
+        self.write("std/io/use.kova", """
+            package std.io
+            impl Drop for Owner { fn drop(move self) -> void { free(self.ptr) } }
+            fn limit(c: Config) -> i64 { return c.limit }
+        """)
+        result, report = self.audit_json()
+        self.assertEqual(result.returncode, 0, report["violations"])
+        self.assertTrue(report["checks"]["std_contracts"]["ok"])
 
     def test_import_parser_handles_lazy_multiline_comments_and_strings(self):
         source = textwrap.dedent(
@@ -121,7 +242,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -253,7 +374,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -278,7 +399,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -304,7 +425,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -361,7 +482,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
                 {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],
@@ -395,7 +516,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         def classify(manifest):
             for package in ("std.foo", "std.bar"):
                 manifest["packages"][package] = {
-                    "tier": "core",
+                    "tier": "TIER1_FREEZE",
                     "target_repo": "kova-pl/kova",
                     "owner": "R08",
                     "allow_internal_opaque": [],

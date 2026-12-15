@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check archive lookup diagnostics and platform-specific build names."""
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -62,7 +63,9 @@ def check_search(root, probe):
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="keel-runtime-search-") as directory:
+    with TemporaryDirectory(
+        prefix="keel-runtime-search-", ignore_cleanup_errors=(os.name == "nt")
+    ) as directory:
         root = Path(directory).resolve()
         probe = build_probe(Path(sys.argv[1]).resolve(), root, PROBE)
         check_search(root, probe)

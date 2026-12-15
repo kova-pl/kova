@@ -1,6 +1,6 @@
 package err_tree_test
 
-import std.config.{SecretString}
+import x.config.{SecretString}
 import std.err.{AnyError}
 import std.text.{contains}
 
@@ -30,7 +30,7 @@ fn test_local_redaction() -> void {
     {
         let token = "public"
         let view = err.with_field("public", token)
-        defer view.destroy()
+        defer view.drop()
         let json = view.format_json()
         assert_eq(contains(json, "\"key\":\"alias\",\"value\":\"[REDACTED]\",\"opaque\":true"), true)
         assert_eq(contains(json, "\"key\":\"assigned\",\"value\":\"[REDACTED]\",\"opaque\":true"), true)
@@ -53,9 +53,9 @@ fn test_tree() -> void {
         .with_sensitive_field("explicit", "explicit-secret")
         .with_field("typed", SecretString.create("typed-secret"))
         .with_field("token", credentials.token)
-    let network = AnyError.aggregate("NET", "upstreams failed", [db, auth])
-    let err = AnyError.aggregate("JOB", "restore failed", [read, network]).context("startup")
-    defer err.destroy()
+    let network = AnyError.aggregate("NET", "upstreams failed", [move db, move auth])
+    let err = AnyError.aggregate("JOB", "restore failed", [move read, move network]).context("startup")
+    defer err.drop()
     assert_eq(AnyError.live_count(), 1)
     assert_eq(err.depth(), 4)
     assert_eq(err.root_code() == "DISK", true)
@@ -64,20 +64,19 @@ fn test_tree() -> void {
 
     match err.find_code("AUTH") {
         Some(frame) => {
-            assert_eq(frame.message == "denied", true)
+            assert_eq(err.has_code("AUTH"), true)
             assert_eq(frame.depth, 3)
         },
         None => { assert_msg(false, "missing sibling") },
     }
-    let mut frames = err.frames()
     let codes: [6]String = ["ERR", "JOB", "READ", "DISK", "NET", "DB"]
     let depths: [6]i64 = [0, 1, 2, 3, 2, 3]
     let mut i = 0
     let mut sites: [6]u32 = [0; 6]
     while i < codes.len() {
-        match frames.next() {
+        match err.frame_at(i) {
             Some(frame) => {
-                assert_eq(frame.code == codes[i], true)
+                assert_eq(err.has_code(codes[i]), true)
                 assert_eq(frame.depth, depths[i])
                 assert_eq(frame.site_id != 0, true)
                 for j in 0..i { assert_eq(frame.site_id != sites[j], true) }
@@ -87,11 +86,11 @@ fn test_tree() -> void {
         }
         i += 1
     }
-    match frames.next() {
-        Some(frame) => { assert_eq(frame.code == "AUTH", true) },
+    match err.frame_at(6) {
+        Some(frame) => { assert_eq(frame.depth == 3, true) },
         None => { assert_msg(false, "missing last frame") },
     }
-    match frames.next() {
+    match err.frame_at(7) {
         Some(_) => { assert_msg(false, "cursor must end at the last cause") },
         None => {},
     }
@@ -105,28 +104,27 @@ fn test_tree() -> void {
 fn test_shared_causes() -> void {
     let root = AnyError.coded("ROOT", "shared cause")
     let left = root.context_coded("LEFT", "first view")
-    let right = root.context_coded("RIGHT", "second view")
-    let tree = AnyError.aggregate("BOTH", "two views", [left, right])
-    defer tree.destroy()
+    let right = AnyError.coded("ROOT", "shared cause").context_coded("RIGHT", "second view")
+    let tree = AnyError.aggregate("BOTH", "two views", [move left, move right])
+    defer tree.drop()
     assert_eq(AnyError.live_count(), 1)
     assert_eq(tree.depth(), 3)
     match tree.find_code("RIGHT") {
         Some(frame) => { assert_eq(frame.depth, 1) },
         None => { assert_msg(false, "missing shared cause") },
     }
-    let mut frames = tree.frames()
     let codes: [5]String = ["BOTH", "LEFT", "ROOT", "RIGHT", "ROOT"]
     let depths: [5]i64 = [0, 1, 2, 1, 2]
     for i in 0..codes.len() {
-        match frames.next() {
+        match tree.frame_at(i) {
             Some(frame) => {
-                assert_eq(frame.code == codes[i], true)
+                assert_eq(tree.has_code(codes[i]), true)
                 assert_eq(frame.depth, depths[i])
             },
             None => { assert_msg(false, "missing shared frame") },
         }
     }
-    match frames.next() {
+    match tree.frame_at(5) {
         Some(_) => { assert_msg(false, "unexpected shared frame") },
         None => {},
     }

@@ -97,10 +97,10 @@ fn main() -> i64 {
     let mode = unsafe { keel_argv(1) }
     if mode == "escape" {
         let paths = Vec[String].new()
-        defer paths.destroy()
+        defer paths.drop()
         let quoted = escaped_quote()
         let fields = "{\"fields\":[42,true,null,{\"text\":" + quoted + "}]}"
-        let Some(record) = obs_agent_record("build\n", fields, paths) else { print_str("RECORD-FAILED\n"); return 5 }
+        let Some(record) = obs_agent_record("build\n", fields, paths.as_slice()) else { print_str("RECORD-FAILED\n"); return 5 }
         print_str("QUOTE:" + quoted + "\n")
         print_str("RECORD:" + record)
         print_str("ESCAPE-COMPLETE\n")
@@ -108,54 +108,50 @@ fn main() -> i64 {
     }
     if mode == "callback" {
         let paths = Vec[String].new()
-        defer paths.destroy()
+        defer paths.drop()
         let quoted = escaped_quote()
         let fields = "{\"fields\":[42,true,null,{\"text\":" + quoted + "}]}"
-        let stream = obs_agent_stream(65536, 16, 16, 1000, 0)
-        defer obs_agent_destroy(stream)
-        assert_msg(obs_agent_emit(stream, "build\n", fields, paths, 0), "callback emit must succeed")
-        assert_eq(obs_agent_drain(stream, capture), true)
-        assert_eq(obs_agent_pending(stream), 0)
+        let mut stream = obs_agent_stream(65536, 16, 16, 1000, 0)
+        assert_msg(obs_agent_emit(mut stream, "build\n", fields, paths.as_slice(), 0), "callback emit must succeed")
+        assert_eq(obs_agent_drain(mut stream, capture), true)
+        assert_eq(obs_agent_pending(mut stream), 0)
         print_str("CALLBACK-COMPLETE\n")
         return 0
     }
     if mode == "disabled" {
         let paths = Vec[String].new()
-        defer paths.destroy()
-        let stream = obs_agent_stream(65536, 0, 4, 1000, 0)
-        defer obs_agent_destroy(stream)
-        assert_eq(obs_agent_emit(stream, "build", "{}", paths, 0), false)
+        defer paths.drop()
+        let mut stream = obs_agent_stream(65536, 0, 4, 1000, 0)
+        assert_eq(obs_agent_emit(mut stream, "build", "{}", paths.as_slice(), 0), false)
         print_str("DISABLED-PENDING:")
-        print_i64(obs_agent_pending(stream))
-        assert_eq(obs_agent_drain(stream, capture), true)
-        assert_eq(obs_agent_pending(stream), 0)
+        print_i64(obs_agent_pending(mut stream))
+        assert_eq(obs_agent_drain(mut stream, capture), true)
+        assert_eq(obs_agent_pending(mut stream), 0)
         print_str("DISABLED-COMPLETE\n")
         return 0
     }
     if mode == "descriptor" {
         let paths = Vec[String].new()
-        defer paths.destroy()
-        let stream = obs_agent_stream(65536, 16, 16, 1000, 0)
-        defer obs_agent_destroy(stream)
-        assert_msg(obs_agent_emit(stream, "start", "{}", paths, 0), "start emit must succeed")
-        assert_msg(obs_agent_emit(stream, "done", "{}", paths, 0), "done emit must succeed")
-        assert_eq(obs_agent_drain(stream, chunked), true)
-        assert_eq(obs_agent_pending(stream), 0)
+        defer paths.drop()
+        let mut stream = obs_agent_stream(65536, 16, 16, 1000, 0)
+        assert_msg(obs_agent_emit(mut stream, "start", "{}", paths.as_slice(), 0), "start emit must succeed")
+        assert_msg(obs_agent_emit(mut stream, "done", "{}", paths.as_slice(), 0), "done emit must succeed")
+        assert_eq(obs_agent_drain(mut stream, chunked), true)
+        assert_eq(obs_agent_pending(mut stream), 0)
         print_str("DESCRIPTOR-COMPLETE\n")
         return 0
     }
     if mode == "broken" {
         let paths = Vec[String].new()
-        defer paths.destroy()
-        let stream = obs_agent_stream(65536, 16, 16, 1000, 0)
-        defer obs_agent_destroy(stream)
-        assert_msg(obs_agent_emit(stream, "build", "{}", paths, 0), "broken emit must succeed")
-        assert_eq(obs_agent_drain(stream, reject), false)
+        defer paths.drop()
+        let mut stream = obs_agent_stream(65536, 16, 16, 1000, 0)
+        assert_msg(obs_agent_emit(mut stream, "build", "{}", paths.as_slice(), 0), "broken emit must succeed")
+        assert_eq(obs_agent_drain(mut stream, reject), false)
         print_str("BROKEN-PENDING:")
-        print_i64(obs_agent_pending(stream))
-        assert_eq(obs_agent_drain(stream, capture), true)
+        print_i64(obs_agent_pending(mut stream))
+        assert_eq(obs_agent_drain(mut stream, capture), true)
         print_str("BROKEN-AFTER:")
-        print_i64(obs_agent_pending(stream))
+        print_i64(obs_agent_pending(mut stream))
         print_str("BROKEN-COMPLETE\n")
         return 0
     }
@@ -178,7 +174,9 @@ class AgentStreamTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        directory = tempfile.TemporaryDirectory(prefix="keel-agent-stream-")
+        directory = tempfile.TemporaryDirectory(
+            prefix="keel-agent-stream-", ignore_cleanup_errors=(os.name == "nt")
+        )
         cls.addClassCleanup(directory.cleanup)
         cls.work = Path(directory.name).resolve()
         cls.env = dict(os.environ)

@@ -6,10 +6,6 @@
 bool keel_net_egress_check(const char* host, int64_t port) { (void)host; (void)port; abort(); }
 int64_t keel_tcp_listen_addr(const char* host, int64_t port) { (void)host; (void)port; abort(); }
 int64_t keel_tcp_connect_addr(const char* host, int64_t port) { (void)host; (void)port; abort(); }
-int64_t keel_udp_bind_addr(const char* host, int64_t port) { (void)host; (void)port; abort(); }
-int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port, const char* data, int64_t length) {
-    (void)fd; (void)host; (void)port; (void)data; (void)length; abort();
-}
 int64_t keel_net_local_port(int64_t fd) { (void)fd; abort(); }
 const char* keel_net_resolve_host(const char* host, int64_t port) { (void)host; (void)port; abort(); }
 int64_t keel_net_send_buffer(int64_t fd, int64_t buf) { (void)fd; (void)buf; abort(); }

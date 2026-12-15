@@ -3,11 +3,12 @@
 
 package stage1.opt.persistent_test_host
 
+import std.bytes.bytesize.{ByteSize}
 import scratch_arena.{ScratchArena}
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{hex_decode}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 import std.net.{NetErr, TcpListener, TcpStream, tcp_recv_frame, tcp_send_frame}
 import std.text.{parse_i64, split, split_once}
 
@@ -54,18 +55,18 @@ struct Dependent {
 
 // Serialize access to the host. The owner destroys it after serving requests.
 pub struct PersistentTestHost {
-    slots: Vec[Option[ByteBuffer]],
+    slots: Vec[Option[Bytes]],
     dependents: Vec[i64],
     edges: Vec[Dependent],
     tests_per_package: i64,
     arena: ScratchArena,
 }
 
-fn destroy_programs(programs: Vec[Option[ByteBuffer]]) {
+fn destroy_programs(programs: Vec[Option[Bytes]]) {
     for program in programs {
-        if let Some(code) = program { code.destroy() }
+        if let Some(code) = program { code.drop() }
     }
-    programs.destroy()
+    programs.drop()
 }
 
 impl PersistentTestHost {
@@ -73,22 +74,22 @@ impl PersistentTestHost {
         if package_count < 0 || package_count > MAX_PACKAGES {
             return Err(TestHostError.InvalidConfiguration)
         }
-        let Some(slots) = Vec[Option[ByteBuffer]].try_owned_with_capacity(package_count) else {
+        let Some(slots) = Vec[Option[Bytes]].try_owned_with_capacity(package_count) else {
             return Err(TestHostError.OutOfMemory)
         }
         let Some(dependents) = Vec[i64].try_owned_with_capacity(package_count) else {
-            slots.destroy()
+            slots.drop()
             return Err(TestHostError.OutOfMemory)
         }
         let Some(edges) = Vec[Dependent].try_owned_with_capacity(0) else {
-            dependents.destroy()
-            slots.destroy()
+            dependents.drop()
+            slots.drop()
             return Err(TestHostError.OutOfMemory)
         }
         let arena = ScratchArena.create(SCRATCH_BYTES) catch {
-            edges.destroy()
-            dependents.destroy()
-            slots.destroy()
+            edges.drop()
+            dependents.drop()
+            slots.drop()
             return Err(TestHostError.OutOfMemory)
         }
         for _index in 0..package_count {
@@ -107,8 +108,8 @@ impl PersistentTestHost {
         let edges = self.edges
         let arena = self.arena
         destroy_programs(slots)
-        dependents.destroy()
-        edges.destroy()
+        dependents.drop()
+        edges.drop()
         arena.destroy()
     }
 
@@ -134,14 +135,14 @@ impl PersistentTestHost {
         return Ok(void)
     }
 
-    fn install(self, index: i64, next: ByteBuffer) {
+    fn install(self, index: i64, next: Bytes) {
         let previous = self.slots.index_get(index)
         let _set = self.slots.set(index, Some(next))
-        if let Some(old) = previous { old.destroy() }
+        if let Some(old) = previous { old.drop() }
     }
 
     // Publish one owned snapshot only after validation succeeds.
-    pub fn patch(self, index: i64, program: ByteBuffer) -> Result[void, TestHostError] {
+    pub fn patch(self, index: i64, program: Bytes) -> Result[void, TestHostError] {
         if !self.valid_package(index) { return Err(TestHostError.InvalidPackage) }
         try validate_program(program)
         let owned = program.slice_owned(0, program.len()) catch { return Err(TestHostError.OutOfMemory) }
@@ -156,10 +157,10 @@ impl PersistentTestHost {
     pub fn run_impacted(mut self, index: i64) -> Result[TestRunSummary, TestHostError] {
         if !self.valid_package(index) { return Err(TestHostError.InvalidPackage) }
         let selected = Vec[bool].with_capacity(self.slots.len())
-        defer selected.destroy()
+        defer selected.drop()
         for _slot in 0..self.slots.len() { selected.push(false) }
         let queue = Vec[i64].with_capacity(self.slots.len())
-        defer queue.destroy()
+        defer queue.drop()
         let _first = selected.set(index, true)
         queue.push(index)
         let mut cursor = 0
@@ -208,7 +209,7 @@ impl PersistentTestHost {
         return summary
     }
 
-    fn execute(mut self, program: ByteBuffer, input: i64) -> TestOutcome {
+    fn execute(mut self, program: Bytes, input: i64) -> TestOutcome {
         self.arena.reset()
         let Some(scratch) = self.arena.alloc(SCRATCH_BYTES, 8) else { return TestOutcome.Trapped }
         let mut offset = 0
@@ -291,7 +292,7 @@ impl PersistentTestHost {
             if args == "" { return Ok(void) }
             return Err(TestHostError.BadRequest)
         }
-        let staged = Vec[Option[ByteBuffer]].with_capacity(count)
+        let staged = Vec[Option[Bytes]].with_capacity(count)
         defer destroy_programs(staged)
         let mut parts = split(args, " ")
         for _index in 0..count {
@@ -323,12 +324,13 @@ impl PersistentTestHost {
     }
 
     fn serve_connection(mut self, stream: TcpStream) -> bool {
-        let memory = ArenaMgr.create(9223372036854775807)
+        let memory = ArenaMgr.create(ByteSize.b(9223372036854775807))
         defer memory.destroy()
         return with (mem: memory) {
-            let request = tcp_recv_frame(stream, TEST_HOST_MAX_FRAME) catch { return false }
+            let limit = ByteSize.b(builtin.bitcast[u64](TEST_HOST_MAX_FRAME))
+            let request = tcp_recv_frame(stream, limit) catch { return false }
             let reply = self.handle_request(request)
-            tcp_send_frame(stream, encode_test_host_reply(reply), TEST_HOST_MAX_FRAME) catch {}
+            tcp_send_frame(stream, encode_test_host_reply(reply), limit) catch {}
             match reply {
                 .Bye => true,
                 _ => false,
@@ -337,7 +339,7 @@ impl PersistentTestHost {
     }
 }
 
-fn read_operand(program: ByteBuffer, offset: i64, width: i64) -> i64 {
+fn read_operand(program: Bytes, offset: i64, width: i64) -> i64 {
     let mut value: u64 = 0
     for i in 0..width {
         let byte = program.at(offset + i) ?? { 0 }
@@ -346,7 +348,7 @@ fn read_operand(program: ByteBuffer, offset: i64, width: i64) -> i64 {
     return builtin.bitcast[i64](value)
 }
 
-fn validate_program(program: ByteBuffer) -> Result[void, TestHostError] {
+fn validate_program(program: Bytes) -> Result[void, TestHostError] {
     let size = program.len()
     if size == 0 || size > MAX_PROGRAM_BYTES { return Err(TestHostError.InvalidProgram) }
     let mut i = 0
@@ -367,19 +369,19 @@ fn validate_program(program: ByteBuffer) -> Result[void, TestHostError] {
     return Err(TestHostError.InvalidProgram)
 }
 
-fn decode_program(hex: String) -> Result[ByteBuffer, TestHostError] {
+fn decode_program(hex: String) -> Result[Bytes, TestHostError] {
     if hex.len() == 0 || hex.len() > 2 * MAX_PROGRAM_BYTES { return Err(TestHostError.InvalidProgram) }
     let bytes = hex_decode(hex) catch { return Err(TestHostError.InvalidProgram) }
-    let program = ByteBuffer.owned_with_capacity(bytes.len()) catch { return Err(TestHostError.OutOfMemory) }
+    let mut program = Bytes.try_with_capacity(bytes.len()) catch { return Err(TestHostError.OutOfMemory) }
     for i in 0..bytes.len() {
         let byte = bytes.at(i) ?? { 0 }
         program.push_byte(byte) catch {
-            program.destroy()
+            program.drop()
             return Err(TestHostError.OutOfMemory)
         }
     }
     validate_program(program) catch error {
-        program.destroy()
+        program.drop()
         return Err(error)
     }
     return Ok(program)

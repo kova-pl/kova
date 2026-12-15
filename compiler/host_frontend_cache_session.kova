@@ -41,10 +41,10 @@ fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
 pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn(HfcScope) -> T) -> T {
     let sessions = Vec[HfcSession].new()
     let compiler_digest = Vec[Bytes].new()
-    defer sessions.destroy()
+    defer sessions.drop()
     defer {
-        for digest in compiler_digest { digest.destroy() }
-        compiler_digest.destroy()
+        for digest in compiler_digest { digest.drop() }
+        compiler_digest.drop()
     }
     let scope = HfcScope { services: services, session: sessions, compiler_digest: compiler_digest }
     defer host_frontend_end(Some(scope))
@@ -57,7 +57,7 @@ fn hfc_shared_compiler_digest(override: String) -> Result[String, String] {
     if fd < 0 { return Err("cannot open compiler executable") }
     defer { let _closed = unsafe { keel_rt_host_close(fd) } }
     let stamp = try hfc_compiler_fd_stamp(fd, executable)
-    try hfc_verify_running_compiler(fd, stamp)
+    try hfc_verify_running_compiler(stamp)
     if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) {
         return hfc_compiler_digest(fd, stamp)
     }
@@ -68,7 +68,7 @@ fn hfc_shared_compiler_digest(override: String) -> Result[String, String] {
     let fs = build_cache_directory(root.path) catch { return hfc_compiler_digest(fd, stamp) }
     defer fs.destroy()
     let mut material = Buf.new()
-    defer material.close()
+    defer material.drop()
     material.append("kova.compiler-content-digest.v2\n")
     hca_std_stamp(material, stamp.target, stamp)
     let key = host_frontend_digest(material.finish())
@@ -154,24 +154,24 @@ fn hfc_destroy_session(session: HfcSession) {
     let displays = session.displays
     fs.destroy()
     if let Some(cache) = session.interface_cas { cache.close() }
-    files.destroy()
-    dependencies.destroy()
-    ids.destroy()
-    paths.destroy()
+    files.drop()
+    dependencies.drop()
+    ids.drop()
+    paths.drop()
     let memo = inputs.memo
     inputs.snapshot.destroy()
     if let Some(directory) = memo { directory.destroy() }
     if let Some(entry) = base { hfc_destroy_entry(entry) }
     hfc_destroy_packages(pending)
-    loaded.destroy()
-    if let Some(digests) = session.check_digests { digests.destroy() }
-    patches.destroy()
-    imports.destroy()
-    for i in 0..import_graph.len() { import_graph.iter_get(i).value.destroy() }
-    import_graph.destroy()
-    surfaces.destroy()
-    projections.destroy()
-    displays.destroy()
+    loaded.drop()
+    if let Some(digests) = session.check_digests { digests.drop() }
+    patches.drop()
+    imports.drop()
+    for i in 0..import_graph.len() { import_graph.iter_get(i).value.drop() }
+    import_graph.drop()
+    surfaces.drop()
+    projections.drop()
+    displays.drop()
 }
 
 fn hfc_read_cached_kir(session: HfcSession, digest: String, limit: i64) -> Result[String, String] {
@@ -203,7 +203,7 @@ fn hfc_write_cached_kir(session: HfcSession, kir: String, limit: i64) -> Result[
     let old = hfc_read_cached_kir(session, digest, kir.len()) catch { "" }
     if old != kir {
         let frame = shm_encode_comptime_file(kir) catch { return Err("cannot encode cached comptime frame") }
-        defer frame.destroy()
+        defer frame.drop()
         try session.fs.publish_cache_file(path, frame)
     }
     return Ok(digest)
@@ -223,13 +223,13 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
     let files = Vec[HfcFile].new()
     let packages = Vec[HfcPackage].new()
     let mut success = false
-    defer { if !success { loaded.destroy(); files.destroy(); hfc_destroy_packages(packages) } }
+    defer { if !success { loaded.drop(); files.drop(); hfc_destroy_packages(packages) } }
     if loaded.len() == 0 { return Err("frontend entry has no loaded sources") }
     for id in loaded {
         if !session.inputs.paths.contains(id) { return Err("invalid frontend loaded source") }
     }
     let file_objects = try build_json_array(build_json_raw(manifest, "files"))
-    defer file_objects.destroy()
+    defer file_objects.drop()
     let mut previous = ""
     for item in file_objects {
         let path = build_json_text(item, "path")
@@ -243,9 +243,9 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
     if hfc_entry_key(session.state_key, files) != key { return Err("frontend entry key mismatch") }
 
     let package_objects = try build_json_array(build_json_raw(manifest, "packages"))
-    defer package_objects.destroy()
+    defer package_objects.drop()
     let seen_packages = HashSet[String].with_capacity(package_objects.len())
-    defer seen_packages.destroy()
+    defer seen_packages.drop()
     for item in package_objects {
         let pkg = try hfc_parse_package(item)
         packages.push(pkg)
@@ -281,7 +281,7 @@ fn hfc_state_path(session: HfcSession) -> String {
 fn hfc_previous_key(session: HfcSession) -> String {
     let state = hfc_read_text(hfc_state_path(session), 1048576) catch { return "" }
     let words = split_vec(state, "\n")
-    defer words.destroy()
+    defer words.drop()
     if words.len() < 2 || words.index_get(0) != session.state_key { return "" }
     let key = words.index_get(1)
     return if build_digest_valid(key) { key } else { "" }
@@ -346,8 +346,8 @@ fn hfc_schedule_patches(session: HfcSession, base: HfcEntry) -> Result[void, Str
     let pending = HashMap[i64, HfcPatch].new()
     let roots = Vec[i64].new()
     let graph = Vec[Vec[i64]].new()
-    defer { owners.destroy(); pending.destroy(); roots.destroy(); graph.destroy() }
-    defer { for edges in graph { edges.destroy() } }
+    defer { owners.drop(); pending.drop(); roots.drop(); graph.drop() }
+    defer { for edges in graph { edges.drop() } }
     for i in 0..base.packages.len() {
         for file in base.packages.index_get(i).files {
             if owners.contains(file) { return Err("ambiguous frontend package ownership") }
@@ -366,7 +366,7 @@ fn hfc_schedule_patches(session: HfcSession, base: HfcEntry) -> Result[void, Str
         let _pending = pending.insert(patch.package_index, patch)
     }
     let batches = scc_dependency_batches(graph, roots) catch { return Err("invalid frontend dependency graph") }
-    defer { for batch in batches { batch.destroy() }; batches.destroy() }
+    defer { for batch in batches { batch.drop() }; batches.drop() }
     session.patches.clear()
     for batch in batches {
         for node in batch {
@@ -700,7 +700,7 @@ pub fn host_frontend_bmeta(frontend: Option[HfcScope], path: String) -> String {
         hfc_set_session(frontend, session)
         return ""
     }
-    defer metadata.symbols.destroy()
+    defer metadata.symbols.drop()
     hfc_debug("projection CAS hit for " + pkg.name)
     return if metadata.payload != "" { metadata.payload } else { build_bmeta_json(metadata) }
 }
@@ -805,13 +805,13 @@ fn hfc_lookup_bmeta(session: HfcSession, pkg: HfcPackage) -> Result[BuildBmeta, 
     let cache = session.interface_cas ?? { return Err("projection cache unavailable") }
     let artifact = (try cache.lookup_blob(pkg.bmeta)) ?? { return Err("missing or invalid projection blob") }
     let data = artifact.bytes
-    defer data.destroy()
+    defer data.drop()
     if artifact.digest != pkg.bmeta || data.len() > HFC_BMETA_LIMIT {
         return Err("projected interface differs from frontend manifest")
     }
     let metadata = try build_bmeta_decode(data)
     if metadata.pkg != pkg.name || metadata.semantic != pkg.semantic {
-        metadata.symbols.destroy()
+        metadata.symbols.drop()
         return Err("projected interface identity mismatch")
     }
     return Ok(metadata)
@@ -820,7 +820,7 @@ fn hfc_lookup_bmeta(session: HfcSession, pkg: HfcPackage) -> Result[BuildBmeta, 
 fn hfc_store_bmeta(session: HfcSession, metadata: BuildBmeta) -> Result[String, String] {
     let cache = session.interface_cas ?? { return Err("projection cache unavailable") }
     let bytes = try build_bmeta_encode(metadata)
-    defer bytes.destroy()
+    defer bytes.drop()
     if bytes.len() > HFC_BMETA_LIMIT { return Err("frontend metadata exceeds read limit") }
     return cache.store_blob(bytes)
 }
@@ -828,9 +828,9 @@ fn hfc_store_bmeta(session: HfcSession, metadata: BuildBmeta) -> Result[String, 
 fn hfc_store_package(session: HfcSession, name: String, files_json: String, functions_json: String,
                      has_main: bool, body: String) -> Result[void, String] {
     let displays = try hfc_json_strings(files_json)
-    defer displays.destroy()
+    defer displays.drop()
     let metadata = try build_bmeta_parse_json(bmeta_envelope(body, 1))
-    defer metadata.symbols.destroy()
+    defer metadata.symbols.drop()
     if metadata.pkg != name { return Err("frontend package metadata name mismatch") }
     let digest = try hfc_store_bmeta(session, metadata)
 
@@ -874,9 +874,9 @@ pub fn host_frontend_store_package(frontend: Option[HfcScope], name: String, fil
 fn hfc_create_entry(session: HfcSession, kir: String, patchable: bool, shadowed_json: String) -> Result[HfcEntry, String] {
     if session.loaded.len() == 0 || session.pending.len() == 0 { return Err("frontend entry is incomplete") }
     let spans = scan_kir_function_spans(kir) catch { return Err("invalid frontend KIR function spans") }
-    defer spans.destroy()
+    defer spans.drop()
     let defined_set = HashMap[String, i64].new()
-    defer defined_set.destroy()
+    defer defined_set.drop()
     for span in spans { let _added = defined_set.insert(span.name, 1) }
     let shadowed = try hfc_json_strings(shadowed_json)
     let files = Vec[HfcFile].new()
@@ -890,7 +890,7 @@ fn hfc_create_entry(session: HfcSession, kir: String, patchable: bool, shadowed_
         let defined = Vec[String].new()
         for name in declared { if defined_set.contains(name) { defined.push(name) } }
         pkg.functions = defined
-        declared.destroy()
+        declared.drop()
         packages.push(pkg)
     }
     // Transfer the package file vectors and the filtered function lists.
@@ -938,8 +938,8 @@ fn hfc_unused_changes(session: HfcSession, entry: HfcEntry, patch: HfcPatch, pkg
     let current = session.projections.get(patch.file.id) ?? { return false }
     let before = split_vec(pkg.projection, "\n")
     let after = split_vec(current, "\n")
-    defer before.destroy()
-    defer after.destroy()
+    defer before.drop()
+    defer after.drop()
     if before.len() < 3 || before.len() != after.len() || before.index_get(0) != after.index_get(0) { return false }
     for i in 1..before.len() {
         let row = before.index_get(i)
@@ -984,18 +984,18 @@ pub fn host_frontend_patch(frontend: Option[HfcScope], kir: String, bmeta: Strin
     }
     let surface = session.surfaces.get(patch.file.id) ?? { return 0 }
     let unused = HashSet[String].create()
-    defer unused.destroy()
+    defer unused.drop()
     let projected = surface != pkg.surface
     if projected && !hfc_unused_changes(session, entry, patch, pkg, unused) {
         hfc_debug("patch: declarations changed, rebuilding")
         return 0
     }
     let updated = build_bmeta_parse_json(bmeta) catch { return 0 }
-    defer updated.symbols.destroy()
+    defer updated.symbols.drop()
     if updated.pkg != pkg.name { return 0 }
     if projected {
         let previous = hfc_read_bmeta(session, pkg) catch { return 0 }
-        defer previous.symbols.destroy()
+        defer previous.symbols.drop()
         if !hca_exports_agree(previous, updated, unused) { return 0 }
     } else if updated.semantic != pkg.semantic {
         hfc_debug("patch: changed package exports changed, rebuilding")
@@ -1035,11 +1035,11 @@ pub fn host_frontend_patch(frontend: Option[HfcScope], kir: String, bmeta: Strin
     for file in session.inputs.files { files.push(file) }
     entry.files = files
     hfc_publish_entry(session, entry) catch error {
-        files.destroy()
+        files.drop()
         hfc_debug("patch: " + error)
         return 0
     }
-    old_files.destroy()
+    old_files.drop()
     session.base = Some(entry)
     session.mode = 1
     session.patch_hits = session.patches.len()

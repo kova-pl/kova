@@ -442,7 +442,7 @@ async function verifyExhaustedWasiRandom(module) {
 
 const pureFixture = `
 import std.collections.{Vec}
-import std.decimal.{Decimal}
+import x.decimal.{Decimal}
 import std.math.{FloatMath, total_cmp_f64}
 import std.rand.{Rng}
 import std.time.{Duration, DateTime}
@@ -469,7 +469,7 @@ fn main() -> i64 {
     if !decimal_formats_as(sum, "43.010") { return 8 }
     let mut rng = Rng.seeded(1)
     let items = Vec[i64].new()
-    defer items.destroy()
+    defer items.drop()
     rng.shuffle_i64(items)
     if items.len() != 0 { return 13 }
     items.push(42)
@@ -493,7 +493,7 @@ fn main() -> i64 {
     if future.elapsed_ns() != 0 { return 2 }
     if unix_now_ms() < 1600000000000 { return 3 }
     let random = Csprng.bytes(10) catch { return 4 }
-    defer random.destroy()
+    defer random.drop()
     if random.len() != 10 { return 5 }
     Csprng.fill(random) catch { return 6 }
     if random.len() != 10 { return 7 }
@@ -537,13 +537,20 @@ fn main() -> i64 {
 }
 `
 
-async function verifyFixture(work, compiler, name, imports) {
+async function verifyFixture(work, compiler, name, imports, wasmObserverStub = false) {
   const source = join(work, `${name}.kova`)
   const executable = join(work, name + suffix)
   run(compiler, ["build", source, "-o", executable], work)
   run(executable, [], work)
+  const linkFlags = []
+  if (wasmObserverStub) {
+    const clock = join(work, "observer_clock.o")
+    run(compiler, ["build", join(root, "tests/wasm/fixtures/observer_clock.kova"),
+      `--target=${wasmTarget}`, "--freestanding-archive=standalone", "--emit-obj", "-o", clock], work)
+    linkFlags.push(`--link-lib=${clock}`)
+  }
   const wasmPath = join(work, `${name}.wasm`)
-  run(compiler, ["build", source, `--target=${wasiTarget}`, "--wasm-chunks=single", "-o", wasmPath], work)
+  run(compiler, ["build", source, `--target=${wasiTarget}`, "--wasm-chunks=single", ...linkFlags, "-o", wasmPath], work)
   const {wasm, state} = await instantiateWasi(await loadModule(wasmPath, imports))
   assert.equal(wasm.keel_fn_main(), 0n, `${name} fixture`)
   return state
@@ -620,16 +627,31 @@ test("Tier 2 WebAssembly stdlib", async t => {
       const fixtures = await mkdtemp(join(work, "fixtures-"))
       // Only frozen Stage-0 inputs retain legacy fallback and early-return syntax.
       await writeFile(join(fixtures, "pure.kova"), isStage1 ? pureFixture
+        .replace("import std.rand.{Rng}", "import std.rand.{Rng, shuffle}")
+        .replace("import std.time.{Duration, DateTime}", "import std.time.{Duration}\nimport std.time.civil.{OffsetDateTime}")
+        .replace("let items = Vec[i64].new()", "let mut items = Vec[i64].new()")
+        .replaceAll("rng.shuffle_i64(items)", "shuffle[i64](mut rng, mut items)")
+        .replace("(items.get(0) ?? 0)", "items[0]")
+        .replace("DateTime.parse_rfc3339", "OffsetDateTime.parse_rfc3339")
+        .replace('if calendar.format_rfc3339() != "2000-02-29T23:59:59.123Z" { return 12 }', `
+    let formatted = calendar.format_rfc3339() catch { return 12 }
+    let expected = "2000-02-29T23:59:59.123Z"
+    if formatted.len != expected.len() { return 12 }
+    for i in 0..formatted.len {
+        if formatted.bytes[i] != expected[i] { return 12 }
+    }`)
         : pureFixture.replace("items.get(0) ?? 0", "items.get(0) orelse 0")
           .replace("FloatMath, total_cmp_f64", "sin, sqrt, pow, total_cmp_f64")
           .replace("(81.0).sqrt()", "unsafe { sqrt(81.0) }")
           .replace("(0.0).sin()", "unsafe { sin(0.0) }")
           .replace("(2.0).pow(10.0)", "unsafe { pow(2.0, 10.0) }"))
       await writeFile(join(fixtures, "services.kova"), isStage1 ? servicesFixture
+        .replace("let random = Csprng.bytes(10)", "let mut random = Csprng.bytes(10)")
+        .replace("Csprng.fill(random)", "Csprng.fill(mut random)")
         : servicesFixture.replace(
           "let Some(future) = instant.checked_add_ns(3000000000) else { return 1 }",
           "let future = instant.checked_add_ns(3000000000) orelse { return 1 }"))
-      await verifyFixture(fixtures, compiler, "pure", [])
+      await verifyFixture(fixtures, compiler, "pure", [], isStage1)
       const state = await verifyFixture(fixtures, compiler, "services", [monotonicImport, wallImport, randomImport])
       assert.deepEqual(state.lengths, [10, 10, 8])
     })

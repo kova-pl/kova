@@ -2,32 +2,25 @@
 
 package tests.dwu.d035_deflate_limits
 
-import std.bytes.{ByteBuffer, Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.bytes.{Bytes}
 import std.compress.bounded_stream.deflate_stream.{BoundedError, BoundedLimits,
     DeflateReader, DeflateWriter,
 }
 import std.compress.deflate.{encode_stored_chunked}
 import std.encoding.{ByteString, hex_encode_bytes}
 
+import std.mem.{ArenaMgr}
+
 extern "C" fn keel_rt_audit_oom_arm(after: i64) -> void
 extern "C" fn keel_rt_audit_oom_disarm() -> void
 
-fn dl_buffer() -> ByteBuffer {
-    return match Bytes.owned_with_capacity(0) {
-        Ok(value) => value,
-        Err(_) => {
-            assert_msg(false, "test buffer allocation failed")
-            dl_buffer()
-        },
-    }
-}
-
 fn dl_compress(input: ByteString, limits: BoundedLimits, chunk_bytes: i64)
--> Result[ByteBuffer, BoundedError] {
+-> Result[Bytes, BoundedError] {
     let mut writer = try DeflateWriter.create(limits)
     defer writer.close()
     let all = input.to_bytes() catch { return Err(BoundedError.AllocationFailed) }
-    defer all.destroy()
+    defer all.drop()
     let mut offset = 0
     while offset < all.len() {
         let count = if all.len() - offset < chunk_bytes {
@@ -35,22 +28,23 @@ fn dl_compress(input: ByteString, limits: BoundedLimits, chunk_bytes: i64)
         } else {
             chunk_bytes
         }
-        let chunk = all.slice(offset, offset + count) catch {
-            return Err(BoundedError.InvalidArgument)
-        }
-        let written = writer.write(ByteString.from_bytes(chunk))
-        chunk.destroy()
+        let chunk = all.as_slice()[offset..offset + count]
+        let written = writer.write(ByteString.from_slice(chunk))
         try written
         offset += count
     }
     try writer.finish()
-    let output = dl_buffer()
+    let mut output = Bytes.new()
+    assert(match writer.read(mut output, ByteSize.b(9223372036854775808)) {
+        Err(BoundedError.InvalidArgument) => true,
+        _ => false,
+    })
     while true {
-        match writer.read(output, 2) {
+        match writer.read(mut output, ByteSize.b(2)) {
             Ok(0) => { break },
             Ok(_) => {},
             Err(error) => {
-                output.destroy()
+                output.drop()
                 return Err(error)
             },
         }
@@ -60,17 +54,13 @@ fn dl_compress(input: ByteString, limits: BoundedLimits, chunk_bytes: i64)
 
 fn dl_feed(
     move mut reader: DeflateReader,
-    input: ByteBuffer,
+    input: []u8,
 ) -> Result[DeflateReader, BoundedError] {
     let mut offset = 0
     while offset < input.len() {
         let count = if input.len() - offset < 3 { input.len() - offset } else { 3 }
-        let chunk = input.slice(offset, offset + count) catch {
-            reader.close()
-            return Err(BoundedError.InvalidArgument)
-        }
-        let fed = reader.feed(ByteString.from_bytes(chunk))
-        chunk.destroy()
+        let chunk = input[offset..offset + count]
+        let fed = reader.feed(ByteString.from_slice(chunk))
         match fed {
             Ok(_) => {},
             Err(error) => {
@@ -83,15 +73,15 @@ fn dl_feed(
     return Ok(move reader)
 }
 
-fn dl_drain(move mut reader: DeflateReader) -> Result[ByteBuffer, BoundedError] {
+fn dl_drain(move mut reader: DeflateReader) -> Result[Bytes, BoundedError] {
     defer reader.close()
-    let output = dl_buffer()
+    let mut output = Bytes.new()
     while true {
-        match reader.read(output, 7) {
+        match reader.read(mut output, ByteSize.b(7)) {
             Ok(0) => { break },
             Ok(_) => {},
             Err(error) => {
-                output.destroy()
+                output.drop()
                 return Err(error)
             },
         }
@@ -106,11 +96,11 @@ fn deflate_compressed_input_quota_is_sticky() -> void {
         assert_msg(false, "compress failed")
         return
     }
-    defer wire.destroy()
+    defer wire.drop()
     let mut small = BoundedLimits.new()
     small.max_compressed_bytes = 4
     let mut reader = DeflateReader.create(small) catch { return }
-    assert(match reader.feed(ByteString.from_bytes(wire)) {
+    assert(match reader.feed(ByteString.from_slice(wire.as_slice())) {
         Err(BoundedError.CompressedLimitExceeded) => true,
         _ => false,
     })
@@ -123,7 +113,7 @@ fn deflate_compressed_input_quota_is_sticky() -> void {
     let mut chunk_limits = BoundedLimits.new()
     chunk_limits.max_chunk_bytes = 2
     let mut chunk_reader = DeflateReader.create(chunk_limits) catch { return }
-    assert(match chunk_reader.feed(ByteString.from_bytes(wire)) {
+    assert(match chunk_reader.feed(ByteString.from_slice(wire.as_slice())) {
         Err(BoundedError.ChunkLimitExceeded) => true,
         _ => false,
     })
@@ -137,13 +127,13 @@ fn deflate_expanded_output_quota_and_ratio_bomb() -> void {
         assert_msg(false, "compress failed")
         return
     }
-    defer wire.destroy()
+    defer wire.drop()
 
     let mut small = BoundedLimits.new()
     small.max_expanded_bytes = 3
     small.max_expansion_ratio = 0
     let mut reader = DeflateReader.create(small) catch { return }
-    reader = dl_feed(move reader, wire) catch { return }
+    reader = dl_feed(move reader, wire.as_slice()) catch { return }
     assert(match reader.finish_input() {
         Err(BoundedError.ExpandedLimitExceeded) => true,
         _ => false,
@@ -160,12 +150,12 @@ fn deflate_expanded_output_quota_and_ratio_bomb() -> void {
         assert_msg(false, "bomb compress failed")
         return
     }
-    defer bomb.destroy()
+    defer bomb.drop()
     let mut ratio = BoundedLimits.new()
     ratio.max_expanded_bytes = 65536
     ratio.max_expansion_ratio = 2
     let mut bomb_reader = DeflateReader.create(ratio) catch { return }
-    bomb_reader = dl_feed(move bomb_reader, bomb) catch { return }
+    bomb_reader = dl_feed(move bomb_reader, bomb.as_slice()) catch { return }
     assert(match bomb_reader.finish_input() {
         Err(BoundedError.ExpansionRatioExceeded) => true,
         _ => false,
@@ -175,28 +165,28 @@ fn deflate_expanded_output_quota_and_ratio_bomb() -> void {
 
 @test("deflate decoder window is enforced")
 fn deflate_decoder_window_is_enforced() -> void {
-    let block = dl_buffer()
-    defer block.destroy()
+    let mut block = Bytes.new()
+    defer block.drop()
     let mut index = 0
     while index < 200 {
         block.push_byte(builtin.truncate[u8](index)) catch {}
         index += 1
     }
-    let repeated = dl_buffer()
-    defer repeated.destroy()
-    repeated.append_bytes(block) catch {}
-    repeated.append_bytes(block) catch {}
+    let mut repeated = Bytes.new()
+    defer repeated.drop()
+    repeated.append_bytes(block.as_slice()) catch {}
+    repeated.append_bytes(block.as_slice()) catch {}
     let limits = BoundedLimits.new()
-    let wire = dl_compress(ByteString.from_bytes(repeated), limits, 7) catch {
+    let wire = dl_compress(ByteString.from_slice(repeated.as_slice()), limits, 7) catch {
         assert_msg(false, "window compress failed")
         return
     }
-    defer wire.destroy()
+    defer wire.drop()
 
     let mut narrow = BoundedLimits.new()
     narrow.max_window_bytes = 64
     let mut reader = DeflateReader.create(narrow) catch { return }
-    reader = dl_feed(move reader, wire) catch { return }
+    reader = dl_feed(move reader, wire.as_slice()) catch { return }
     assert(match reader.finish_input() {
         Err(BoundedError.WindowLimitExceeded) => true,
         _ => false,
@@ -219,9 +209,9 @@ fn deflate_writer_emits_only_configured_window_matches() -> void {
         assert_msg(false, "window-bounded writer failed")
         return
     }
-    defer wire.destroy()
+    defer wire.drop()
     let mut reader = DeflateReader.create(limits) catch { return }
-    reader = dl_feed(move reader, wire) catch { return }
+    reader = dl_feed(move reader, wire.as_slice()) catch { return }
     assert(match reader.finish_input() {
         Ok(_) => true,
         Err(_) => false,
@@ -230,8 +220,8 @@ fn deflate_writer_emits_only_configured_window_matches() -> void {
         assert_msg(false, "window-bounded reader failed")
         return
     }
-    defer expanded.destroy()
-    let actual_hex = hex_encode_bytes(ByteString.from_bytes(expanded))
+    defer expanded.drop()
+    let actual_hex = hex_encode_bytes(ByteString.from_slice(expanded.as_slice()))
     let expected_hex = hex_encode_bytes(ByteString.from_str("aaaa"))
     assert_eq(actual_hex, expected_hex)
 }
@@ -257,18 +247,19 @@ fn deflate_quotas_and_read_allocation_errors_are_preserved() -> void {
         assert_msg(false, "compress failed")
         return
     }
-    defer wire.destroy()
+    defer wire.drop()
     let mut reader = DeflateReader.create(normal) catch { return }
-    reader = dl_feed(move reader, wire) catch { return }
+    reader = dl_feed(move reader, wire.as_slice()) catch { return }
     reader.finish_input() catch {
         reader.close()
         return
     }
-    let output = dl_buffer()
-    defer output.destroy()
-    unsafe { keel_rt_audit_oom_arm(0) }
-    let read_result = reader.read(output, 1)
-    unsafe { keel_rt_audit_oom_disarm() }
+    // The arena cannot fit the first output allocation.
+    let arena = ArenaMgr.create(8)
+    defer arena.destroy()
+    let mut output = Bytes.new_in(arena)
+    defer output.drop()
+    let read_result = reader.read(mut output, ByteSize.b(1))
     assert(match read_result {
         Err(BoundedError.AllocationFailed) => true,
         _ => false,
@@ -288,14 +279,14 @@ fn deflate_compressed_quota_admits_the_exact_emitted_length() -> void {
         assert_msg(false, "baseline compression failed")
         return
     }
-    defer base.destroy()
+    defer base.drop()
     let mut exact = BoundedLimits.new()
     exact.max_compressed_bytes = base.len()
     let accepted = dl_compress(source, exact, 2) catch {
         assert_msg(false, "exact compressed quota was rejected")
         return
     }
-    defer accepted.destroy()
+    defer accepted.drop()
     assert_eq(accepted.len(), base.len())
 
     let mut tight = BoundedLimits.new()
@@ -325,11 +316,11 @@ fn deflate_stored_multi_block_stream_crosses_chunk_boundaries() -> void {
         assert_msg(false, "stored multi-block encode failed")
         return
     }
-    defer wire.destroy()
+    defer wire.drop()
     let mut limits = BoundedLimits.new()
     limits.max_expanded_bytes = 100000
     let mut reader = DeflateReader.create(limits) catch { return }
-    reader = dl_feed(move reader, wire) catch { return }
+    reader = dl_feed(move reader, wire.as_slice()) catch { return }
     assert(match reader.finish_input() {
         Ok(_) => true,
         Err(_) => false,
@@ -338,7 +329,7 @@ fn deflate_stored_multi_block_stream_crosses_chunk_boundaries() -> void {
         assert_msg(false, "multi-block drain failed")
         return
     }
-    defer expanded.destroy()
+    defer expanded.drop()
     assert_eq(expanded.len(), 70000)
-    assert_eq(hex_encode_bytes(ByteString.from_bytes(expanded)), hex_encode_bytes(source))
+    assert_eq(hex_encode_bytes(ByteString.from_slice(expanded.as_slice())), hex_encode_bytes(source))
 }

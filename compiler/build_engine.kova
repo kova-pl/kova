@@ -56,7 +56,7 @@ pub fn build_engine_new(toolchain: String, target: String, release: bool, optimi
         target: triple, profile: profile, include_dev: include_dev, targets: Vec[ScriptTarget].new() })
 }
 pub fn build_engine_destroy(engine: BuildEngine) {
-    let steps = engine.steps; let targets = engine.targets; build_dag_destroy(engine.dag); steps.destroy(); targets.destroy()
+    let steps = engine.steps; let targets = engine.targets; build_dag_destroy(engine.dag); steps.drop(); targets.drop()
 }
 fn build_engine_find(engine: BuildEngine, name: String) -> i64 { let mut i = 0
     while i < engine.steps.len() { if engine.steps.index_get(i).name == name { return i }; i += 1 }
@@ -246,7 +246,7 @@ fn build_engine_deps(out: Bytes, deps: Vec[ManifestDependency]) {
         build_frame(out, dep.alias); build_frame(out, dep.package); build_frame(out, dep.version); build_frame(out, f"{dep.fingerprint}")
         build_frame(out, dep.path); build_frame(out, dep.url); build_frame(out, dep.git); build_frame(out, dep.rev); build_frame(out, dep.hash)
         build_frame(out, build_bool(dep.lazy)); build_frame(out, dep.workspace_alias ?? "")
-        let options = Vec[String].new(); defer options.destroy(); let mut j = 0
+        let options = Vec[String].new(); defer options.drop(); let mut j = 0
         while j < dep.options.len() { let option = dep.options.index_get(j)
             options.push(build_quote(option.name) + ":" + build_quote(build_engine_value(option.value))); j += 1
         }
@@ -258,15 +258,16 @@ fn build_engine_deps(out: Bytes, deps: Vec[ManifestDependency]) {
 // for options; descriptions/defaults do not affect the selected build.
 pub fn build_engine_input_key(engine: BuildEngine, id: i64) -> Result[String, String] {
     if id < 0 || id >= engine.steps.len() { return Err("invalid build step") }
-    let step = engine.steps.index_get(id); let m = step.manifest; let data = build_hash_frame("keel.stage1.engine.v1"); defer data.destroy()
+    let step = engine.steps.index_get(id); let m = step.manifest; let data = build_hash_frame("keel.stage1.engine.v1"); defer data.drop()
     build_frame(data, engine.toolchain); build_frame(data, engine.target.arch); build_frame(data, engine.target.os); build_frame(data, engine.target.abi)
     build_frame(data, build_bool(engine.target.system_libs)); build_frame(data, build_i64_text(engine.profile.opt_level)); build_frame(data, engine.profile.release_symbols)
     build_frame(data, build_bool(engine.include_dev)); build_frame(data, build_bool(step.link)); build_frame(data, step.source_digest)
     build_frame(data, m.name); build_frame(data, m.version); build_frame(data, f"{m.fingerprint}"); build_frame(data, m.min_keel_version); build_frame(data, m.links_native)
+    build_frame(data, m.edition); build_engine_strings(data, m.allow_experimental)
     build_engine_strings(data, m.paths); build_engine_strings(data, m.capabilities); build_engine_strings(data, m.dependencies)
     build_engine_deps(data, m.deps); build_engine_deps(data, m.build_deps)
     if engine.include_dev || build_engine_uses_dev(step) { build_engine_deps(data, m.dev_deps) }
-    let values = Vec[String].new(); defer values.destroy(); let mut i = 0
+    let values = Vec[String].new(); defer values.drop(); let mut i = 0
     while i < step.options.definitions.len() { let definition = step.options.definitions.index_get(i)
         try build_option_check(definition, definition.current_value)
         values.push(build_quote(definition.name) + ":" + build_quote(build_engine_value(definition.current_value))); i += 1
@@ -284,19 +285,19 @@ pub struct BuildEngineArtifact { bytes: Bytes, bmeta: Bytes, used: Vec[BuildUsed
 pub struct BuildEngineResult { step: i64, bytes: Bytes, digest: String, metadata: BuildBmeta, hit: bool, cutoff: i64, }
 pub fn build_engine_results_destroy(results: Vec[BuildEngineResult]) { let mut i = 0
     while i < results.len() { let result = results.index_get(i); let bytes = result.bytes; let symbols = result.metadata.symbols
-        bytes.destroy(); symbols.destroy(); i += 1
+        bytes.drop(); symbols.drop(); i += 1
     }
-    results.destroy()
+    results.drop()
 }
 fn build_engine_usage_destroy(used: Vec[BuildUsedSymbols]) { let mut i = 0
     while i < used.len() { let entry = used.index_get(i); let referenced = entry.referenced; let negative = entry.negative
-        referenced.destroy(); negative.destroy(); i += 1
+        referenced.drop(); negative.drop(); i += 1
     }
-    used.destroy()
+    used.drop()
 }
 fn build_engine_upstreams(engine: BuildEngine, id: i64, dependencies: Vec[BuildEngineResult], out: Vec[BuildBmeta]) -> Result[String, String] {
-    let base = try build_engine_input_key(engine, id); let data = build_hash_frame("keel.stage1.engine.inputs.v1"); defer data.destroy(); build_frame(data, base)
-    let names = Vec[String].new(); defer names.destroy(); let mut i = 0
+    let base = try build_engine_input_key(engine, id); let data = build_hash_frame("keel.stage1.engine.inputs.v1"); defer data.drop(); build_frame(data, base)
+    let names = Vec[String].new(); defer names.drop(); let mut i = 0
     while i < dependencies.len() { let dependency = dependencies.index_get(i)
         if dependency.step < 0 || dependency.step >= engine.steps.len() || dependency.step == id { return Err("invalid build dependency result") }
         if dependency.metadata.pkg != engine.steps.index_get(dependency.step).name { return Err("dependency metadata package mismatch") }
@@ -317,8 +318,8 @@ fn build_engine_unpack(engine: BuildEngine, id: i64, cached: BuildCachedOutput) 
     if packed.len() < 8 || build_byte(packed, 0) != 75 || build_byte(packed, 1) != 69 || build_byte(packed, 2) != 66 || build_byte(packed, 3) != 49 { return Err("invalid cached build envelope") }
     let size = build_uint(packed, 4, 4)
     if size > packed.len() - 8 { return Err("truncated cached build metadata") }
-    let bmeta = packed.slice(8, 8 + size) catch { return Err("cannot read cached build metadata") }; defer bmeta.destroy()
-    let metadata = try build_bmeta_decode(bmeta); let mut success = false; defer { if !success { metadata.symbols.destroy() } }
+    let bmeta = packed.slice(8, 8 + size) catch { return Err("cannot read cached build metadata") }; defer bmeta.drop()
+    let metadata = try build_bmeta_decode(bmeta); let mut success = false; defer { if !success { metadata.symbols.drop() } }
     if metadata.pkg != engine.steps.index_get(id).name { return Err("build metadata package mismatch") }
     let bytes = packed.slice(8 + size, packed.len()) catch { return Err("cannot read cached build artifact") }
     success = true; return Ok(BuildEngineResult { step: id, bytes: bytes, digest: build_blake3_bytes(bytes), metadata: metadata, hit: cached.hit, cutoff: cached.cutoff })
@@ -329,41 +330,41 @@ pub fn build_engine_cache_lookup(engine: BuildEngine, cache: BuildCas, id: i64,
     dependencies: Vec[BuildEngineResult]) -> Result[Option[BuildEngineResult], String] {
     if id < 0 || id >= engine.steps.len() { return Err("invalid build step") }
     if build_engine_effect(engine.steps.index_get(id)) { return Ok(None) }
-    let upstreams = Vec[BuildBmeta].new(); defer upstreams.destroy(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
+    let upstreams = Vec[BuildBmeta].new(); defer upstreams.drop(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
     let found = try build_cache_lookup(cache, key, upstreams)
     match found {
-        Some(cached) => { let bytes = cached.bytes; defer bytes.destroy(); return Ok(Some(try build_engine_unpack(engine, id, cached))) },
+        Some(cached) => { let bytes = cached.bytes; defer bytes.drop(); return Ok(Some(try build_engine_unpack(engine, id, cached))) },
         None => { return Ok(None) },
     }
 }
 fn build_engine_run_step(engine: BuildEngine, cache: BuildCas, id: i64, dependencies: Vec[BuildEngineResult],
     execute: fn(BuildEngineStep, Vec[BuildEngineResult]) -> Result[BuildEngineArtifact, String]) -> Result[BuildEngineResult, String] {
-    let upstreams = Vec[BuildBmeta].new(); defer upstreams.destroy(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
+    let upstreams = Vec[BuildBmeta].new(); defer upstreams.drop(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
     let emitted = Vec[Vec[BuildUsedSymbols]].new()
     defer { let mut i = 0
         while i < emitted.len() { build_engine_usage_destroy(emitted.index_get(i)); i += 1 }
-        emitted.destroy()
+        emitted.drop()
     }
     let step = engine.steps.index_get(id)
     let compile: fn() -> Result[BuildActionOutput, String] = || {
         let output = try execute(step, dependencies); let artifact = output.bytes; let bmeta = output.bmeta; let used = output.used
-        defer artifact.destroy(); defer bmeta.destroy(); emitted.push(used)
-        let mut metadata = try build_bmeta_decode(bmeta); defer metadata.symbols.destroy()
+        defer artifact.drop(); defer bmeta.drop(); emitted.push(used)
+        let mut metadata = try build_bmeta_decode(bmeta); defer metadata.symbols.drop()
         if metadata.pkg != step.name { return Err("build metadata package mismatch") }
         // The actual artifact binds link identity even when a legacy producer
         // omits its artifact digest. Compile cutoff still uses semantic/usage.
         metadata.link = build_link_fingerprint(metadata.semantic, build_blake3_bytes(artifact))
-        let normalized = try build_bmeta_encode(metadata); defer normalized.destroy()
+        let normalized = try build_bmeta_encode(metadata); defer normalized.drop()
         let packed = build_hash_frame("KEB1"); build_put(packed, normalized.len(), 4)
-        packed.append_bytes(normalized) catch { packed.destroy(); return Err("cannot pack build metadata") }
-        packed.append_bytes(artifact) catch { packed.destroy(); return Err("cannot pack build artifact") }
+        packed.append_bytes(normalized) catch { packed.drop(); return Err("cannot pack build metadata") }
+        packed.append_bytes(artifact) catch { packed.drop(); return Err("cannot pack build artifact") }
         return Ok(BuildActionOutput { bytes: packed, used: used })
     }
     let cached = if build_engine_effect(step) {
         let output = try compile()
         BuildCachedOutput { bytes: output.bytes, digest: build_blake3_bytes(output.bytes), hit: false, cutoff: 0 }
     } else { try build_cached_action(cache, key, upstreams, compile) }
-    let bytes = cached.bytes; defer bytes.destroy()
+    let bytes = cached.bytes; defer bytes.drop()
     return build_engine_unpack(engine, id, cached)
 }
 // Execute the dependency closure in the deterministic DAG order. A failing
@@ -374,10 +375,10 @@ pub fn build_engine_run(engine: BuildEngine, cache: BuildCas, target: String,
     let dag = try build_engine_edges(engine); defer build_dag_destroy(dag)
     let plan = try build_engine_plan_dag(engine, dag, target); defer build_plan_destroy(plan)
     let results = Vec[BuildEngineResult].new(); let mut success = false; defer { if !success { build_engine_results_destroy(results) } }
-    let slots = Vec[i64].new(); defer slots.destroy(); let mut i = 0
+    let slots = Vec[i64].new(); defer slots.drop(); let mut i = 0
     while i < engine.steps.len() { slots.push(-1); i += 1 }
     i = 0
-    while i < plan.order.len() { let id = plan.order.index_get(i); let dependencies = Vec[BuildEngineResult].new(); defer dependencies.destroy()
+    while i < plan.order.len() { let id = plan.order.index_get(i); let dependencies = Vec[BuildEngineResult].new(); defer dependencies.drop()
         let producers = dag.dependencies.index_get(id); producers.sort_by(|a: i64, b: i64| { return a < b }); let mut j = 0
         while j < producers.len() { let slot = slots.index_get(producers.index_get(j))
             if slot < 0 { return Err("build plan is missing a producer") }

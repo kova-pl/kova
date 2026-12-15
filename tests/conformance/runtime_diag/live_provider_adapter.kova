@@ -9,6 +9,7 @@
 package tests.conformance.runtime_diag.live_provider_adapter
 
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
 import std.text.scan.{contains}
 
 import rt.obs.event_ring.{init_producer_ring_header}
@@ -27,7 +28,7 @@ import stage1.diagnostics.obs_readonly_router.{
 }
 import stage1.obs_runtime_contract.{BoundQueryCursor, EntityKind, EntityRef, result_status_name}
 
-fn make_sample_bundle(profile_code: u8, in_ffi: u8, timed_out: bool) -> LiveProviderBundle {
+fn make_sample_bundle(arena: ArenaMgr, profile_code: u8, in_ffi: u8, timed_out: bool) -> LiveProviderBundle {
     let inc = "inc-v052-prod-01"
     let bid = "build-8bea5cd6"
     let hdr = PublishedInstanceHeader {
@@ -47,7 +48,7 @@ fn make_sample_bundle(profile_code: u8, in_ffi: u8, timed_out: bool) -> LiveProv
     ledger = account_retain_alloc(ledger, builtin.bitcast[u64](4096), builtin.bitcast[u64](4096), builtin.bitcast[u64](2000))
     ledger = update_quiescence_tracking(ledger, true, builtin.truncate[u32](0), builtin.truncate[u32](0), builtin.truncate[u32](1), false, false)
 
-    let tasks = Vec[PublishedTaskSlot].create()
+    let mut tasks = Vec[PublishedTaskSlot].new_in(arena)
     tasks.push(PublishedTaskSlot {
         local_id: builtin.bitcast[u64](10),
         generation: builtin.bitcast[u64](1),
@@ -65,7 +66,7 @@ fn make_sample_bundle(profile_code: u8, in_ffi: u8, timed_out: bool) -> LiveProv
         reserved2: builtin.truncate[u32](0),
     })
 
-    let waits = Vec[PublishedWaitSlot].create()
+    let mut waits = Vec[PublishedWaitSlot].new_in(arena)
     waits.push(PublishedWaitSlot {
         waiter_id: builtin.bitcast[u64](10),
         waiter_gen: builtin.bitcast[u64](1),
@@ -79,7 +80,7 @@ fn make_sample_bundle(profile_code: u8, in_ffi: u8, timed_out: bool) -> LiveProv
         since_mono_ns: builtin.bitcast[u64](2000),
     })
 
-    let retains = Vec[PublishedRetentionSlot].create()
+    let mut retains = Vec[PublishedRetentionSlot].new_in(arena)
     retains.push(PublishedRetentionSlot {
         region_id: builtin.bitcast[u64](50),
         region_gen: builtin.bitcast[u64](1),
@@ -105,9 +106,9 @@ fn make_sample_bundle(profile_code: u8, in_ffi: u8, timed_out: bool) -> LiveProv
         target_arch: "x86_64",
         ring_header: ring,
         owner_ledger: ledger,
-        task_slots: tasks,
-        wait_slots: waits,
-        retention_slots: retains,
+        task_slots: move tasks,
+        wait_slots: move waits,
+        retention_slots: move retains,
         provider_timed_out: timed_out,
     }
 }
@@ -148,7 +149,6 @@ fn verify_wire_framing_and_cli_mcp_parity() -> bool {
         }
     }
 
-    let bundle = make_sample_bundle(builtin.lossy_to[u8](1), builtin.lossy_to[u8](0), false)
     let peer_ok = PeerCredResult {
         uid: builtin.lossy_to[u32](1000),
         gid: builtin.lossy_to[u32](1000),
@@ -161,8 +161,8 @@ fn verify_wire_framing_and_cli_mcp_parity() -> bool {
         local_id: 10,
         generation: 1,
     }
-    let ce = Vec[CausalEventInput].create()
-    let pi = Vec[PhaseIntervalInput].create()
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
 
     let cli_req = ReadonlyQueryRequest {
         surface: ObsEntrySurface.Cli,
@@ -184,7 +184,7 @@ fn verify_wire_framing_and_cli_mcp_parity() -> bool {
     mcp_req.surface = ObsEntrySurface.Mcp
 
     let cli_res = dispatch_readonly_obs_query(
-        bundle,
+        make_sample_bundle(arena, 1, 0, false),
         cli_req,
         HostOsKind.Linux,
         true,
@@ -193,11 +193,11 @@ fn verify_wire_framing_and_cli_mcp_parity() -> bool {
         builtin.lossy_to[u32](0),
         builtin.lossy_to[u32](0),
         builtin.lossy_to[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
     let mcp_res = dispatch_readonly_obs_query(
-        bundle,
+        make_sample_bundle(arena, 1, 0, false),
         mcp_req,
         HostOsKind.Linux,
         true,
@@ -206,14 +206,14 @@ fn verify_wire_framing_and_cli_mcp_parity() -> bool {
         builtin.lossy_to[u32](0),
         builtin.lossy_to[u32](0),
         builtin.lossy_to[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
 
     let mut disc_req = cli_req
     disc_req.query_kind = ReadonlyQueryKind.DiscoveryManifest
     let disc_res = dispatch_readonly_obs_query(
-        bundle,
+        make_sample_bundle(arena, 1, 0, false),
         disc_req,
         HostOsKind.Linux,
         true,
@@ -222,13 +222,10 @@ fn verify_wire_framing_and_cli_mcp_parity() -> bool {
         builtin.lossy_to[u32](0),
         builtin.lossy_to[u32](0),
         builtin.lossy_to[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
 
-    ce.destroy()
-    pi.destroy()
-    bundle.destroy()
 
     if cli_res.response_json != mcp_res.response_json ||
         result_status_name(cli_res.status) != "partial" ||
@@ -258,11 +255,10 @@ fn verify_negative_cases_distinct() -> bool {
         local_id: 10,
         generation: 1,
     }
-    let ce = Vec[CausalEventInput].create()
-    let pi = Vec[PhaseIntervalInput].create()
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
 
     // 1. Cross-UID peer -> Denied (never empty Ok).
-    let b1 = make_sample_bundle(builtin.truncate[u8](1), builtin.truncate[u8](0), false)
     let base_req = ReadonlyQueryRequest {
         surface: ObsEntrySurface.Cli,
         query_kind: ReadonlyQueryKind.SnapshotPage,
@@ -280,7 +276,7 @@ fn verify_negative_cases_distinct() -> bool {
         os_rss_bytes: 65536,
     }
     let r_denied = dispatch_readonly_obs_query(
-        b1,
+        make_sample_bundle(arena, 1, 0, false),
         base_req,
         HostOsKind.Linux,
         true,
@@ -289,13 +285,10 @@ fn verify_negative_cases_distinct() -> bool {
         builtin.truncate[u32](0),
         builtin.truncate[u32](0),
         builtin.truncate[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
     if result_status_name(r_denied.status) != "denied" {
-        ce.destroy()
-        pi.destroy()
-        b1.destroy()
         return false
     }
 
@@ -303,7 +296,7 @@ fn verify_negative_cases_distinct() -> bool {
     let mut wrong_inc_req = base_req
     wrong_inc_req.req_incarnation = "inc-old-00"
     let r_exp = dispatch_readonly_obs_query(
-        b1,
+        make_sample_bundle(arena, 1, 0, false),
         wrong_inc_req,
         HostOsKind.Linux,
         true,
@@ -312,13 +305,13 @@ fn verify_negative_cases_distinct() -> bool {
         builtin.truncate[u32](0),
         builtin.truncate[u32](0),
         builtin.truncate[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
     let mut stale_ep_req = base_req
     stale_ep_req.req_epoch_id = builtin.bitcast[u64](99)
     let r_stale = dispatch_readonly_obs_query(
-        b1,
+        make_sample_bundle(arena, 1, 0, false),
         stale_ep_req,
         HostOsKind.Linux,
         true,
@@ -327,15 +320,15 @@ fn verify_negative_cases_distinct() -> bool {
         builtin.truncate[u32](0),
         builtin.truncate[u32](0),
         builtin.truncate[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
 
     // 3. Exhausted budget -> Denied.
     let mut zero_budget_req = base_req
     zero_budget_req.cursor = make_default_cursor(0, 32768)
     let r_budget = dispatch_readonly_obs_query(
-        b1,
+        make_sample_bundle(arena, 1, 0, false),
         zero_budget_req,
         HostOsKind.Linux,
         true,
@@ -344,15 +337,13 @@ fn verify_negative_cases_distinct() -> bool {
         builtin.truncate[u32](0),
         builtin.truncate[u32](0),
         builtin.truncate[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
-    b1.destroy()
 
     // 4. Minimal profile -> Unsupported; Provider timeout -> Unavailable; Long opaque FFI -> Partial.
-    let b_min = make_sample_bundle(builtin.truncate[u8](0), builtin.truncate[u8](0), false)
     let r_unsup = dispatch_readonly_obs_query(
-        b_min,
+        make_sample_bundle(arena, 0, 0, false),
         base_req,
         HostOsKind.Linux,
         true,
@@ -361,14 +352,12 @@ fn verify_negative_cases_distinct() -> bool {
         builtin.truncate[u32](0),
         builtin.truncate[u32](0),
         builtin.truncate[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
-    b_min.destroy()
 
-    let b_timeout = make_sample_bundle(builtin.truncate[u8](1), builtin.truncate[u8](0), true)
     let r_timeout = dispatch_readonly_obs_query(
-        b_timeout,
+        make_sample_bundle(arena, 1, 0, true),
         base_req,
         HostOsKind.Linux,
         true,
@@ -377,16 +366,14 @@ fn verify_negative_cases_distinct() -> bool {
         builtin.truncate[u32](0),
         builtin.truncate[u32](0),
         builtin.truncate[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
-    b_timeout.destroy()
 
-    let b_ffi = make_sample_bundle(builtin.truncate[u8](1), builtin.truncate[u8](1), false)
     let mut wait_req = base_req
     wait_req.query_kind = ReadonlyQueryKind.WhyWaiting
     let r_partial = dispatch_readonly_obs_query(
-        b_ffi,
+        make_sample_bundle(arena, 1, 1, false),
         wait_req,
         HostOsKind.Linux,
         true,
@@ -395,12 +382,9 @@ fn verify_negative_cases_distinct() -> bool {
         builtin.truncate[u32](0),
         builtin.truncate[u32](0),
         builtin.truncate[i32](0),
-        ce,
-        pi,
+        Vec[CausalEventInput].new(),
+        Vec[PhaseIntervalInput].new(),
     )
-    b_ffi.destroy()
-    ce.destroy()
-    pi.destroy()
 
     return result_status_name(r_exp.status) == "expired" &&
     result_status_name(r_stale.status) == "stale" &&

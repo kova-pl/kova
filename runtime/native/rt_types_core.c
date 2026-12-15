@@ -173,31 +173,16 @@ keel_str_t keel_str_retain(keel_str_t s) { return s; }
 void keel_str_release(keel_str_t s) { (void)s; }
 #endif
 
-bool keel_str_is_sso(keel_str_t s) {
-    return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO;
-}
+bool keel_str_is_sso(keel_str_t s) { return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO; }
 
 #if !defined(KEEL_WASM_MINIMAL)
-bool keel_str_is_static(keel_str_t s) {
-    return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_STATIC;
-}
+bool keel_str_is_static(keel_str_t s) { return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_STATIC; }
 #endif
 
-bool keel_str_is_island(keel_str_t s) {
-    return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_ISLAND;
-}
-
-static bool text_is_inline(const keel_str_t* s) {
-    return (s->u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO;
-}
-
-static size_t text_length(const keel_str_t* s) {
-    return text_is_inline(s) ? s->u.sso.meta : s->u.view.len;
-}
-
-KEEL_WASM_ABI size_t keel_str_len(keel_str_t s) {
-    return text_length(&s);
-}
+bool keel_str_is_island(keel_str_t s) { return (s.u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_ISLAND; }
+static bool text_is_inline(const keel_str_t* s) { return (s->u.sso.meta & KEEL_STR_TAG_MASK) == KEEL_STR_TAG_SSO; }
+static size_t text_length(const keel_str_t* s) { return text_is_inline(s) ? s->u.sso.meta : s->u.view.len; }
+KEEL_WASM_ABI size_t keel_str_len(keel_str_t s) { return text_length(&s); }
 
 KEEL_WASM_ABI const uint8_t* keel_str_data(const keel_str_t* s) {
     return text_is_inline(s) ? s->u.sso.buf : s->u.view.ptr;
@@ -218,9 +203,7 @@ KEEL_WASM_ABI keel_str_t keel_str_slice(keel_str_t s, size_t start, size_t end, 
     return s;
 }
 
-KEEL_WASM_ABI bool keel_str_eq(keel_str_t a, keel_str_t b) {
-    return keel_str_value_eq(&a, &b);
-}
+KEEL_WASM_ABI bool keel_str_eq(keel_str_t a, keel_str_t b) { return keel_str_value_eq(&a, &b); }
 
 KEEL_WASM_ABI bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b) {
 #if !defined(__wasm__)
@@ -253,9 +236,7 @@ KEEL_WASM_ABI bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b) {
 #endif
 }
 
-KEEL_WASM_ABI void keel_copy_bytes(void* dst, const void* src, size_t len) {
-    if (len) memcpy(dst, src, len);
-}
+KEEL_WASM_ABI void keel_copy_bytes(void* dst, const void* src, size_t len) { if (len) memcpy(dst, src, len); }
 
 KEEL_WASM_ABI bool keel_str_value_try_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing) {
     bool ok;
@@ -300,9 +281,7 @@ KEEL_WASM_ABI void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s)
     *out = keel_str_evacuate(*s, keel_mem_scoped_arena());
 }
 
-KEEL_WASM_ABI int64_t keel_str_value_byte_len(const keel_str_t* s) {
-    return (int64_t)text_length(s);
-}
+KEEL_WASM_ABI int64_t keel_str_value_byte_len(const keel_str_t* s) { return (int64_t)text_length(s); }
 
 KEEL_WASM_ABI int64_t keel_str_value_byte_at(const keel_str_t* s, int64_t index) {
     return keel_str_byte_at_known((const char*)keel_str_data(s), keel_str_value_byte_len(s), index);
@@ -379,9 +358,7 @@ KEEL_LEGACY_TEXT_ABI const char* keel_str_concat(const char* a, const char* b) {
     return out;
 }
 
-KEEL_LEGACY_TEXT_ABI int64_t keel_str_byte_len(const char* s) {
-    return s ? (int64_t)strlen(s) : 0;
-}
+KEEL_LEGACY_TEXT_ABI int64_t keel_str_byte_len(const char* s) { return s ? (int64_t)strlen(s) : 0; }
 
 KEEL_LEGACY_TEXT_ABI int64_t keel_str_byte_at(const char* s, int64_t idx) {
     if (!s || idx < 0 || (uint64_t)idx >= SIZE_MAX) return -1;
@@ -420,6 +397,7 @@ typedef struct {
     size_t len;
     size_t cap;
     void* arena;
+    bool transferable;
 } keel_c_strbuf_t;
 
 enum { KEEL_STRBUF_INITIAL_CAPACITY = 64 };
@@ -467,6 +445,10 @@ KEEL_WASM_ABI int64_t keel_buf_new_with_prefix(int64_t bytes) {
 
 static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
     if (extra < b->cap - b->len) return true;
+    if (b->transferable) {
+        if (extra > UINT32_MAX - b->len) return false;
+        return keel_buf_text_reserve((int64_t)(uintptr_t)b, (int64_t)(b->len + extra)) != 0;
+    }
     if (extra >= SIZE_MAX - b->len) keel_trap(KEEL_RT_TRAP_TEXT("out of memory growing string buffer"));
     size_t need = b->len + extra + 1;
     size_t cap = b->cap;
@@ -521,6 +503,11 @@ KEEL_WASM_ABI int64_t keel_buf_data_address(int64_t h) {
     return b ? (int64_t)(uintptr_t)b->data : 0;
 }
 
+KEEL_WASM_ABI int64_t keel_buf_capacity(int64_t h) {
+    const keel_c_strbuf_t* b = (const keel_c_strbuf_t*)(intptr_t)h;
+    return b && b->cap ? (int64_t)(b->cap - 1) : 0;
+}
+
 KEEL_WASM_ABI void keel_buf_reset(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b) return;
@@ -528,9 +515,51 @@ KEEL_WASM_ABI void keel_buf_reset(int64_t h) {
     b->data[0] = '\0';
 }
 
+/* Formatting scratch belongs to the sink until conversion. Only the final
+ * string needs to survive destruction of the sink. */
+typedef struct {
+    keel_c_strbuf_t buf;
+    keel_str_t result;
+    char small[KEEL_STR_INLINE_CAP + 1];
+} keel_text_sink_t;
+
+KEEL_WASM_ABI int64_t keel_buf_text_reserve(int64_t h, int64_t total) {
+    if (total < 0 || (uint64_t)total > UINT32_MAX || (uint64_t)total >= SIZE_MAX) return 0;
+    keel_text_sink_t* sink = (keel_text_sink_t*)(uintptr_t)h;
+    if (!sink) {
+        sink = keel_rt_audit_calloc(sizeof(*sink));
+        if (!sink) return 0;
+        sink->buf = (keel_c_strbuf_t){.data = sink->small, .cap = sizeof(sink->small),
+                                     .transferable = true};
+        keel_rt_audit_change_handles(1);
+    }
+    keel_c_strbuf_t* b = &sink->buf;
+    if ((size_t)total >= b->cap) {
+        size_t cap = (size_t)total + 1;
+        if (b->cap <= UINT32_MAX / 2 && cap < b->cap * 2) cap = b->cap * 2;
+        bool small = b->data == sink->small;
+        char* data = small ? keel_rt_audit_malloc(cap)
+                           : keel_rt_audit_realloc(b->data, b->cap, cap);
+        if (!data) {
+            if (!h) keel_buf_free((int64_t)(uintptr_t)b);
+            return 0;
+        }
+        if (small) memcpy(data, sink->small, b->len + 1);
+        b->data = data;
+        b->cap = cap;
+    }
+    return (int64_t)(uintptr_t)b;
+}
+
 KEEL_WASM_ABI int64_t keel_buf_take_text_value(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b) return 0;
+    if (b->transferable) {
+        keel_text_sink_t* sink = (keel_text_sink_t*)b;
+        keel_str_value_copy(&sink->result, (const uint8_t*)b->data, b->len, false);
+        keel_buf_reset(h);
+        return (int64_t)(uintptr_t)&sink->result;
+    }
     keel_str_t text;
     keel_str_value_copy(&text, (const uint8_t*)b->data, b->len, false);
     /* Leave the empty buffer's terminator ahead of the aligned value. */
@@ -564,7 +593,14 @@ const char* keel_buf_take_str(int64_t h) {
 
 KEEL_WASM_ABI void keel_buf_free_with_prefix(int64_t h, int64_t bytes) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    if (!b || b->arena) return;
+    if (!b) return;
+    if (b->transferable) {
+        if (b->data != ((keel_text_sink_t*)b)->small) keel_rt_audit_free(b->data, b->cap);
+        keel_rt_audit_free(b, sizeof(keel_text_sink_t));
+        keel_rt_audit_change_handles(-1);
+        return;
+    }
+    if (b->arena) return;
     keel_rt_audit_free(b->data, b->cap);
     keel_rt_audit_free((char*)b - (size_t)bytes, sizeof(*b) + (size_t)bytes);
     keel_rt_audit_change_handles(-1);
@@ -587,18 +623,14 @@ KEEL_BUF_STATUS_ABI int64_t keel_buf_push_byte_r(int64_t h, int64_t ch) {
     return 0;
 }
 
-KEEL_WASM_ABI void keel_buf_push_byte(int64_t h, int64_t ch) {
-    (void)keel_buf_push_byte_r(h, ch);
-}
+KEEL_WASM_ABI void keel_buf_push_byte(int64_t h, int64_t ch) { (void)keel_buf_push_byte_r(h, ch); }
 
 KEEL_BUF_STATUS_ABI int64_t keel_buf_push_str_r(int64_t h, const char* s) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     return b && s ? keel_buf_append(b, s, strlen(s)) : 0;
 }
 
-KEEL_WASM_ABI void keel_buf_push_str(int64_t h, const char* s) {
-    (void)keel_buf_push_str_r(h, s);
-}
+KEEL_WASM_ABI void keel_buf_push_str(int64_t h, const char* s) { (void)keel_buf_push_str_r(h, s); }
 
 KEEL_BUF_STATUS_ABI int64_t keel_buf_push_i64_r(int64_t h, int64_t v) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
@@ -615,6 +647,4 @@ KEEL_BUF_STATUS_ABI int64_t keel_buf_push_i64_r(int64_t h, int64_t v) {
     return keel_buf_append(b, start, (size_t)(end - start));
 }
 
-KEEL_WASM_ABI void keel_buf_push_i64(int64_t h, int64_t v) {
-    (void)keel_buf_push_i64_r(h, v);
-}
+KEEL_WASM_ABI void keel_buf_push_i64(int64_t h, int64_t v) { (void)keel_buf_push_i64_r(h, v); }

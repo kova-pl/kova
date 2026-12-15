@@ -55,6 +55,14 @@ class PackageConformance(unittest.TestCase):
             self.assertIn(error, result.stderr)
         return result
 
+    def build_and_run(self, name, *link_args):
+        executable = self.root / (name + ".exe" if os.name == "nt" else name)
+        self.kova("build", "main.kova", *link_args, "-o", executable)
+        result = subprocess.run(
+            [executable], cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
+        )
+        return result.stdout.strip()
+
     def test_file_local_import_and_same_package_visibility(self):
         self.source("dep.kova", "@qualified_imports\npackage dep\npub fn parse() -> i64 { return 41 }\n")
         self.source("main.kova", """\
@@ -70,6 +78,41 @@ fn main() { print_i64(input.parse() + one()) }
         self.kova("check", "helper.kova", error="undefined")
         sibling.write_text("package app\nfn one() -> i64 { return parse() }\n")
         self.kova("check", "main.kova", error="undefined function")
+
+    def test_public_package_and_file_scope(self):
+        self.source("dep.kova", """@qualified_imports
+package dep
+fn hidden() -> i64 { return 1 }
+pub fn exported() -> i64 { return hidden() }
+""")
+        prefix = "@qualified_imports\npackage app\nimport dep as api\n"
+        self.source("main.kova", prefix + "fn main() -> i64 { return local() + api.exported() }\n")
+        helper = self.source("helper.kova", "package app\nfn local() -> i64 { return 0 }\n")
+        self.kova("check", "main.kova")
+        helper.write_text("package app\nfn local() -> i64 { return api.exported() }\n")
+        self.kova("check", "main.kova", error="undefined")
+        helper.write_text("package app\nfn local() -> i64 { return 0 }\n")
+        self.source("main.kova", prefix + "fn main() -> i64 { return api.hidden() }\n")
+        self.kova("check", "main.kova", error="E0211")
+
+    def test_trait_impl_requires_one_local_owner_and_unique_pair(self):
+        self.source("dep.kova", """@qualified_imports
+package dep
+pub trait ForeignTrait {}
+pub struct ForeignValue {}
+""")
+        prefix = "@qualified_imports\npackage app\nimport dep\ntrait LocalTrait {}\nstruct LocalValue {}\n"
+        valid = "impl LocalTrait for dep.ForeignValue {}\nimpl dep.ForeignTrait for LocalValue {}\n"
+        self.source("main.kova", prefix + valid)
+        self.kova("check", "main.kova")
+        for extra, diagnostic in (
+            ("impl dep.ForeignTrait for dep.ForeignValue {}", "E0720"),
+            ("type Alias = dep.ForeignValue\nimpl dep.ForeignTrait for Alias {}", "E0720"),
+            ("impl dep.ForeignTrait for LocalValue {}", "E0721"),
+        ):
+            with self.subTest(extra=extra):
+                self.source("main.kova", prefix + valid + extra + "\n")
+                self.kova("check", "main.kova", error=diagnostic)
 
     def test_duplicate_import_bindings_require_alias_at_import(self):
         self.source("a/dep.kova", "package a.dep\npub fn first() -> i64 { return 1 }\n")
@@ -228,13 +271,7 @@ import a
 import a_b
 fn main() { print_i64(a.parse() + a_b.parse() + a.b_c() + a_b.c()) }
 """)
-        executable = self.root / ("downstream.exe" if os.name == "nt" else "downstream")
-        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=a_b.o", "-o", executable)
-        result = subprocess.run(
-            [executable],
-            cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
-        )
-        self.assertEqual(result.stdout.strip(), "33")
+        self.assertEqual(self.build_and_run("downstream", "--link-lib=a.o", "--link-lib=a_b.o"), "33")
 
     def test_trait_methods_and_coherence_survive_metadata(self):
         dep = self.package_artifact("dep", """\
@@ -259,10 +296,7 @@ fn main() {
     print_i64(value.measure() + value.offset())
 }
 """)
-        executable = self.root / ("consumer.exe" if os.name == "nt" else "consumer")
-        self.kova("build", "main.kova", "--link-lib=dep.o", "-o", executable)
-        result = subprocess.run([executable], cwd=self.root, text=True, capture_output=True, timeout=30, check=True)
-        self.assertEqual(result.stdout.strip(), "42")
+        self.assertEqual(self.build_and_run("consumer", "--link-lib=dep.o"), "42")
         self.source("main.kova", prelude + "impl dep.Measure for dep.Value {}\n")
         self.kova("check", "main.kova", error="trait or nominal receiver must be defined in the current package")
 
@@ -391,13 +425,7 @@ pub fn checked(value: i64) -> T { return a.checked(value) }
 pub fn forward(value: b.T) -> b.T { return value }
 fn main() { print_i64(forward(b.checked(42)).value) }
 """)
-        executable = self.root / ("consumer.exe" if os.name == "nt" else "consumer")
-        self.kova("build", "main.kova", "--link-lib=a.o", "--link-lib=b.o", "-o", executable)
-        result = subprocess.run(
-            [executable],
-            cwd=self.root, text=True, capture_output=True, timeout=30, check=True,
-        )
-        self.assertEqual(result.stdout.strip(), "42")
+        self.assertEqual(self.build_and_run("consumer", "--link-lib=a.o", "--link-lib=b.o"), "42")
         for body, diagnostic in (
             ("fn main() { let x = b.T { value: 1 } }", "private field"),
             ("fn bad(x: b.T) { match x { b.T { secret, .. } => {} } }", "struct pattern field"),

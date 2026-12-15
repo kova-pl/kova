@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SUITES = (
     "tests/conformance",
     "tests/dwu/044",
-    "std/cache/s3fifo",
+    "x/cache/s3fifo",
     "tests/std_compress",
     "tests/std_units",
     "tests/dev_cache",
@@ -168,12 +168,13 @@ def discover(
             directory_prefix = directory.relative_to(resolved_root).as_posix() + "/"
         except ValueError:
             directory_prefix = directory.relative_to(root.resolve()).as_posix() + "/"
+        whole_suite = filter_glob in (directory_prefix.rstrip("/"), directory.name)
         for path in sorted(directory.rglob("*.kova")):
             if not path.is_file() or not contains_test(path):
                 continue
             display = path.relative_to(root.resolve()).as_posix()
             filter_targets = (display, display.removeprefix(directory_prefix))
-            if filter_glob and not any(
+            if filter_glob and not whole_suite and not any(
                 fnmatch.fnmatch(value, filter_glob) or fnmatch.fnmatch(Path(value).name, filter_glob)
                 for value in filter_targets
             ):
@@ -218,11 +219,12 @@ def run_suite(
     timeout: float | None,
     *,
     source: Path | None = None,
+    environment: dict[str, str] | None = None,
 ) -> dict:
     started = time.monotonic()
     relative = suite.relative_to(root)
     command = [str(compiler), "test", str(source or relative)]
-    env = {**os.environ, "KOVA": str(compiler)}
+    env = {**os.environ, **(environment or {}), "KOVA": str(compiler)}
     if relative.as_posix() == "tests/std_units/signal/signal_test.kova":
         # The signal harness compiles and links the native process fixture.
         command = ["bash", str(suite.with_name("run_tests.sh"))]
@@ -305,6 +307,17 @@ def check_suite(root: Path, suite: Path) -> dict:
     }
 
 
+def needs_whitebox(root: Path, suite: Path) -> bool:
+    relative = suite.relative_to(root)
+    if relative.parent == Path("tests/dev_cache"):
+        return True
+    if relative.is_relative_to("tests/compiler_opt"):
+        return bool(re.search(r'(?m)^import\s+(?:stage1\.|"?(?:\.\./)+compiler/)', suite.read_text(encoding="utf-8")))
+    if relative.is_relative_to("tests/conformance"):
+        return bool(re.search(r"(?m)^import stage1\.(?:obs_|diagnostics\.|pir\.)", suite.read_text(encoding="utf-8")))
+    return False
+
+
 def run_all(
     root: Path,
     suites: list[Path],
@@ -319,12 +332,34 @@ def run_all(
     slot_directory = job_slot_directory() if shared_slots is not None else None
 
     with (
-        tempfile.TemporaryDirectory(prefix="kova-discovery-") as temporary,
+        tempfile.TemporaryDirectory(
+            prefix="kova-discovery-", ignore_cleanup_errors=(os.name == "nt")
+        ) as temporary,
         ThreadPoolExecutor(max_workers=min(parallel, len(suites))) as executor,
     ):
+        # Compiler modules still use the handle-backed collections pinned by
+        # CTest. Stage one distribution per shard, keeping fixture paths distinct
+        # from compiler modules with the same basename.
+        whitebox = {}
+        if (root / "cmake/stage0_std.zip").is_file():
+            whitebox_suites = [suite for suite in suites if needs_whitebox(root, suite)]
+            if whitebox_suites:
+                sys.path.insert(0, str(ROOT))
+                from tests.stage_stage1_test_harness import stage_fixture, stage_models, stage_whitebox
+
+                distribution = Path(temporary).resolve() / "sources"
+                binary, paths = stage_whitebox(compiler, distribution, root)
+                paths["KEEL_SOURCE_ROOT"] = str(distribution)
+                stage_models(distribution, root)
+                for suite in whitebox_suites:
+                    directory = distribution / suite.parent.relative_to(root)
+                    if suite.parent == root / "tests/dev_cache":
+                        directory = distribution / "compiler/dev_cache"
+                    whitebox[suite] = stage_fixture(distribution, suite, directory=directory)
+
         staged = {}
         for family in ("dev_cache", "compile_baseline"):
-            family_suites = [suite for suite in suites if suite.parent == root / "tests" / family]
+            family_suites = [suite for suite in suites if suite.parent == root / "tests" / family and suite not in whitebox]
             modules = root / "compiler" / family
             if family_suites and modules.is_dir():
                 # Match the sibling-import layout of the Python harnesses.
@@ -342,6 +377,8 @@ def run_all(
                 else nullcontext()
             )
             with slot:
+                if suite in whitebox:
+                    return run_suite(root, binary, suite, timeout, source=whitebox[suite], environment=paths)
                 return run_suite(root, compiler, suite, timeout, source=staged.get(suite))
 
         futures = [executor.submit(execute, suite) for suite in suites]
@@ -508,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--parallel", type=positive_int,
         help="cap local workers within the shared kova resources budget (also capped by KOVA_MAX_JOBS)",
     )
-    parser.add_argument("--filter", help="fnmatch glob against repository-relative paths")
+    parser.add_argument("--filter", help="suite directory, suite name, or fnmatch glob against test paths")
     parser.add_argument("--json", action="store_true", help="emit JSON")
     parser.add_argument("--timeout", type=positive_float, help="per-suite timeout in seconds")
     parser.add_argument("--check", action="store_true",

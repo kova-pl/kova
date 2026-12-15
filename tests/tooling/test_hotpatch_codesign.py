@@ -47,7 +47,6 @@ class Fixture:
             os.environ,
             KEEL_GLOBAL_CACHE_DIR=str(root / "cache"),
             KEEL_LOCAL_CACHE_DIR=str(root / "local"),
-            KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
             KEEL_CGU_CACHE="0",
             KEEL_FRONTEND_CACHE="0",
             KEEL_NO_CACHE="0",

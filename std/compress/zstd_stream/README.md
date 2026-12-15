@@ -25,17 +25,19 @@ raw or RLE blocks, emits a final empty block from `finish`, and can append an
 XXH64 content checksum.
 
 ```kova
+import std.bytes.bytesize.{ByteSize}
+
 fn encode_chunks() -> Result[void, ZstdErr] {
     let limits = ZstdLimits.defaults()
     let options = ZstdOptions.defaults()
     let mut encoder = try ZstdEncoder.create(limits, options)
     defer encoder.close()
     try encoder.write(ByteString.from_str("first chunk"))
-    let first = try encoder.read(encoder.available())
-    defer first.destroy()
+    let first = try encoder.read(ByteSize.b(builtin.lossy_to[u64](encoder.available())))
+    defer first.drop()
     try encoder.finish()
-    let tail = try encoder.read(encoder.available())
-    defer tail.destroy()
+    let tail = try encoder.read(ByteSize.b(builtin.lossy_to[u64](encoder.available())))
+    defer tail.drop()
     return Ok(void)
 }
 ```

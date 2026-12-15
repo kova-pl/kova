@@ -1,5 +1,5 @@
-import std.bytes.{ByteBuffer, Bytes}
-import std.io.{BufWriter, IoErr, MemoryReader, Writer, io_copy, io_copy_n}
+import std.bytes.bytesize.{ByteSize}
+import std.io.{BufWriter, IoErr, MemoryReader, Writer, io_copy, io_copy_n, write_all}
 
 pub struct CountingWriter {
     next: u8,
@@ -7,10 +7,10 @@ pub struct CountingWriter {
 }
 
 impl Writer for CountingWriter {
-    pub fn write_bytes(mut self, bytes: ByteBuffer) -> Result[i64, IoErr] {
+    pub fn write(mut self, bytes: []u8) -> Result[usize, IoErr] {
         // Each call accepts one byte and checks state carried over from
         // the preceding call, even across separate full writes.
-        assert_msg((bytes.at(0) ?? 0) == self.next, "write lost the writer's cursor")
+        if bytes[0] != self.next { assert_msg(false, f"want {self.next} got {bytes[0]}") }
         assert_msg(self.next < self.end, "wrote more bytes than expected")
         self.next += 1
         return Ok(1)
@@ -28,16 +28,24 @@ impl Writer for CountingWriter {
 
 fn check_buffered(capacity: i64) -> Result[void, IoErr] {
     let mut writer = BufWriter[CountingWriter].create(CountingWriter { next: 97, end: 103 }, capacity)
-    defer writer.destroy()
-    let _ = try writer.write_str("abc")
-    let _ = try writer.write_str("def")
+    defer writer.drop()
+    let first = "abc"
+    let second = "def"
+    if capacity == 3 {
+        assert_eq(try writer.write_str("abcdef"), 1)
+        let rest = "bcdef"
+        try write_all(mut writer, rest.as_bytes())
+    } else {
+        try write_all(mut writer, first.as_bytes())
+        try write_all(mut writer, second.as_bytes())
+    }
     try writer.flush()
     return Ok(void)
 }
 
 fn check_flush_writeback() -> Result[void, IoErr] {
     let mut writer = BufWriter[CountingWriter].create(CountingWriter { next: 97, end: 104 }, 8)
-    defer writer.destroy()
+    defer writer.drop()
     let _ = try writer.write_str("abc")
     try writer.flush()
     let _ = try writer.write_str("efg")
@@ -46,19 +54,64 @@ fn check_flush_writeback() -> Result[void, IoErr] {
 }
 
 fn check_copy() -> Result[void, IoErr] {
-    let reader = try MemoryReader.from_str("abcdef")
-    defer reader.destroy()
+    let text = "abcdef"
+    let reader = MemoryReader.new(text.as_bytes())
     let writer = CountingWriter { next: 97, end: 103 }
-    assert_eq(try io_copy(reader, writer, 3), 6)
+    assert_eq(try io_copy(reader, writer, ByteSize.b(3)), 6)
     assert_eq(try io_copy_n(reader, writer, 6), 6)
     return Ok(void)
 }
 
+pub struct RetryWriter {
+    accepted: i64,
+    failed: bool,
+    successful_flushes: i64,
+}
+
+impl Writer for RetryWriter {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        if self.accepted == 1 && !self.failed {
+            self.failed = true
+            return Err(IoErr.TimedOut)
+        }
+        assert_msg(src[0] == builtin.lossy_to[u8](97 + self.accepted), f"retry expected {self.accepted} got {src[0]}")
+        self.accepted += 1
+        return Ok(1)
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] {
+        if self.successful_flushes == 0 {
+            assert_eq(self.accepted, 4)
+        } else {
+            assert_eq(self.accepted, 6)
+        }
+        self.successful_flushes += 1
+        return Ok(void)
+    }
+}
+
+fn check_retry() -> Result[void, IoErr] {
+    let mut writer = BufWriter[RetryWriter].new(RetryWriter { accepted: 0, failed: false, successful_flushes: 0 }, 4)
+    defer writer.drop()
+    assert_eq(try writer.write_str("ab"), 2)
+    assert_eq(try writer.write_str("cd"), 2)
+    assert_eq(writer.buffered(), 4)
+    assert(match writer.write_str("ef") {
+        Err(IoErr.TimedOut) => true, _ => false,
+    })
+    // Retaining three bytes after one was written exercises overlapping ranges.
+    assert_eq(writer.buffered(), 3)
+    assert_eq(try writer.write_str("ef"), 2)
+    try writer.flush()
+    assert_eq(writer.buffered(), 0)
+    return Ok(void)
+}
+
 fn main() -> i64 {
+    assert(check_retry().is_ok())
     check_buffered(8) catch { assert_msg(false, "buffered partial writes") }
     check_buffered(3) catch { assert_msg(false, "direct partial writes") }
     check_flush_writeback() catch { assert_msg(false, "flush write-back") }
     check_copy() catch { assert_msg(false, "copy partial writes") }
-    println("stateful Writer PASS")
     return 0
 }

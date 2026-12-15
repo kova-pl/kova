@@ -1,14 +1,15 @@
 import std.err.{isolate}
 import std.io.{IoErr, Reactor}
-import std.mem.{MutIsland}
+import std.mem.{ByteSize, MutIsland}
 import std.sync.{Completion}
+import std.time.{Duration, Deadline}
 import std.task.{TaskMgr, TaskScope, cancel_current, is_canceled, scope, with_cancel_shield}
 
 fn shielded_sleep() -> i64 {
     assert_msg(!is_canceled(), "shield masks cancellation")
     let reactor = Reactor.create()
     defer reactor.destroy()
-    match reactor.sleep_ns(1000000) {
+    match reactor.sleep(Duration.from_ns(1000000)) {
         Ok(_) => {},
         Err(_) => assert_msg(false, "shield permits sleep"),
     }
@@ -23,13 +24,13 @@ fn verify_cancellation() -> void {
     let mut i = 0
     while i < 2 {
         assert_msg(is_canceled(), "cancellation is sticky")
-        match reactor.sleep_ns(1000000) {
+        match reactor.sleep(Duration.from_ns(1000000)) {
             Ok(_) => assert_msg(false, "canceled sleep must return an error"),
             Err(error) => assert_msg(error == IoErr.Canceled, "canceled sleep result"),
         }
         i += 1
     }
-    assert_eq(with_cancel_shield[i64](2000, shielded_sleep), 17)
+    assert_eq(with_cancel_shield[i64](Duration.from_ms(2000), shielded_sleep), 17)
     assert_msg(is_canceled(), "shield restores cancellation")
 }
 
@@ -50,7 +51,7 @@ fn keel_vthread_entry(entry: i64, arg: i64) -> void {
     let reactor = Reactor.create()
     defer reactor.destroy()
     ready.complete()
-    match reactor.sleep_ns(1000000000) {
+    match reactor.sleep(Duration.from_ns(1000000000)) {
         Ok(_) => assert_msg(false, "scope unwind should cancel the child"),
         Err(error) => assert_msg(error == IoErr.Canceled, "unwinding scope canceled the child"),
     }
@@ -80,7 +81,7 @@ fn trap_with_child(children: TaskScope, ready: Completion) -> i64 {
 }
 
 fn fail_scope(manager: TaskMgr, ready: Completion) -> i64 {
-    match scope[i64](manager, 0, |children| { return trap_with_child(children, ready) }) {
+    match scope[i64](manager, Deadline.none(), |children| { return trap_with_child(children, ready) }) {
         Ok(_) => {},
         Err(_) => assert_msg(false, "scope setup failed"),
     }
@@ -94,8 +95,8 @@ fn main() -> i64 {
         Ok(_) => {},
         Err(_) => assert_msg(false, "cancellation test task should be admitted"),
     }
-    assert_msg(manager.join(0), "cancellation test joined")
-    match scope[i64](manager, 0, start_child) {
+    assert_msg(manager.join(Deadline.none()), "cancellation test joined")
+    match scope[i64](manager, Deadline.none(), start_child) {
         Ok(result) => assert_eq(result, 23),
         Err(_) => assert_msg(false, "structured scope should join successfully"),
     }
@@ -108,15 +109,15 @@ fn main() -> i64 {
     }
     println("scope unwind joined")
 
-    let parent = MutIsland[i64].create_with_budget(131072, 1)
-    let child = MutIsland[i64].create_with_budget(65536, 27)
+    let parent = MutIsland[i64].create_with_budget(ByteSize.b(131072), 1)
+    let child = MutIsland[i64].create_with_budget(ByteSize.b(65536), 27)
     let adopted = parent.with_mut(|root: ref mut i64| -> i64 {
         let branch = parent.adopt(move child)
         return *root + *branch
     })
     assert_eq(adopted, 28)
     assert_eq(parent.root(), 1)
-    parent.destroy()
+    parent.drop()
     println("island adoption PASS")
     return 0
 }

@@ -25,7 +25,7 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonCursor, JsonDecodeErr}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 import std.process.{Cmd}
 import std.text.{split_vec, replace_all, trim, ends_with}
 
@@ -37,7 +37,7 @@ pub fn host_begin_build_timings() -> HostBuildTimings {
     return HostBuildTimings { spans: Vec[HpsTimingSpan].new() }
 }
 
-pub fn host_close_build_timings(timings: HostBuildTimings) { timings.spans.destroy() }
+pub fn host_close_build_timings(timings: HostBuildTimings) { timings.spans.drop() }
 
 pub fn host_build_timing_span(timings: HostBuildTimings, phase: i64, start_ns: i64, elapsed_ns: i64) {
     if start_ns < 0 || elapsed_ns < 0 { return }
@@ -167,7 +167,7 @@ fn hps_percent(hits: i64, total: i64) -> String {
 
 fn hps_percent_tenths(percent: String) -> String {
     let parts = split_vec(percent, ".")
-    defer parts.destroy()
+    defer parts.drop()
     let integer = builtin.lossy_to[i64](hps_unsigned(parts.index_get(0)) ?? { 0 })
     let fraction = parts.get(1) ?? { "" }
     let first = if str_len(fraction) > 0 { str_at(fraction, 0) - 48 } else { 0 }
@@ -274,7 +274,7 @@ fn hps_worker_request(fields: Vec[HpsJsonField], changed: Vec[String]) -> Result
     let raw_overlays = hps_json_find(fields, "overlays")
     if raw_overlays != "" {
         let files = Vec[HpsJsonField].new()
-        defer files.destroy()
+        defer files.drop()
         hps_json_fields(raw_overlays, files) catch { return Err("overlays must be an object") }
         for file in files {
             if hps_has_nul(file.key) { return Err("overlay path contains a NUL byte") }
@@ -286,7 +286,7 @@ fn hps_worker_request(fields: Vec[HpsJsonField], changed: Vec[String]) -> Result
     let raw_changed = hps_json_find(fields, "changed")
     if raw_changed != "" {
         let items = Vec[String].new()
-        defer items.destroy()
+        defer items.drop()
         hps_json_items(raw_changed, items) catch { return Err("changed must be an array") }
         for item in items {
             changed.push(try hps_worker_path(try hps_worker_string(item, "changed path"), "changed path"))
@@ -304,12 +304,12 @@ fn hps_worker_failure(error: String, diagnostics: String) -> String {
 fn hps_worker_check(fields: Vec[HpsJsonField], analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> Result[String, String] {
     let start = unsafe { keel_monotonic_now_ns() }
     let changed = Vec[String].new()
-    defer changed.destroy()
+    defer changed.drop()
     let request = try hps_worker_request(fields, changed)
     let result = try analyze(request)
     if result.diagnostics != "" {
         let items = driver_lint_array(result.diagnostics, "diagnostics")
-        defer items.destroy()
+        defer items.drop()
         let mut message = "analysis failed"
         for item in items {
             if driver_lint_text(item, "severity") == "error" {
@@ -336,7 +336,7 @@ fn hps_worker_check(fields: Vec[HpsJsonField], analyze: fn(HostAnalysisRequest) 
 
 fn hps_worker_line(line: String, analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> i64 {
     let fields = Vec[HpsJsonField].new()
-    defer fields.destroy()
+    defer fields.drop()
     let cursor = JsonCursor.create(line)
     cursor.skip_ws()
     let mut id = "null"
@@ -364,7 +364,7 @@ fn hps_worker_line(line: String, analyze: fn(HostAnalysisRequest) -> Result[Host
 }
 
 fn hps_worker_emit(line: Bytes, analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> i64 {
-    let arena = ArenaMgr.create(9223372036854775807)
+    let arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
     defer arena.destroy()
     return with (mem: arena) {
         let text = line.to_str() catch { "" }
@@ -375,14 +375,14 @@ fn hps_worker_emit(line: Bytes, analyze: fn(HostAnalysisRequest) -> Result[HostA
 fn hps_worker_append(line: Bytes, chunk: Bytes, start: i64, end: i64) -> bool {
     if start == end { return true }
     let part = chunk.slice(start, end) catch { return false }
-    defer part.destroy()
+    defer part.drop()
     line.append_bytes(part) catch { return false }
     return true
 }
 
 fn hps_worker_chunk(line: Bytes, analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> i64 {
-    let chunk = Bytes.with_capacity(4096) catch { return 1 }
-    defer chunk.destroy()
+    let mut chunk = Bytes.try_with_capacity(4096) catch { return 1 }
+    defer chunk.drop()
     let count = stage1_read_bytes(chunk.as_mut_ptr(), 4096)
     if count < 0 { return 1 }
     if count == 0 {
@@ -409,10 +409,10 @@ fn hps_worker_chunk(line: Bytes, analyze: fn(HostAnalysisRequest) -> Result[Host
 // request.output. changed supplies cache invalidation hints to the callback.
 pub fn host_run_analysis_worker(analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> i64 {
     stage1_init_streams()
-    let line = Bytes.owned_with_capacity(4096) catch { return 1 }
-    defer line.destroy()
+    let mut line = Bytes.try_with_capacity(4096) catch { return 1 }
+    defer line.drop()
     while true {
-        let arena = ArenaMgr.create(9223372036854775807)
+        let arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
         let status = with (mem: arena) { hps_worker_chunk(line, analyze) }
         arena.destroy()
         if status != 0 { return if status == 2 { 0 } else { status } }

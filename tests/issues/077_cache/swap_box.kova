@@ -1,8 +1,9 @@
 package std.mem
 
+import std.time.{Deadline}
 import std.collections.cmap.{SwapBox}
 import std.err.{isolate}
-import std.mem.{MutIsland}
+import std.mem.{ByteSize, MutIsland}
 import std.sync.{Completion, SyncErr}
 import std.task.{TaskMgr, cancel_current, is_canceled, monotonic_now_ns}
 import std.testing.{TestDomain}
@@ -21,17 +22,17 @@ fn snapshot(generation: i64) -> Snapshot {
 fn retained_frozen_snapshots_outlive_publication_and_cell_destruction() -> void {
     let domain = TestDomain.create(77)
     defer domain.destroy()
-    let initial = MutIsland[Snapshot].create_with_budget(65536, snapshot(1))
+    let initial = MutIsland[Snapshot].create_with_budget(ByteSize.b(65536), snapshot(1))
     let box = SwapBox[Snapshot].from_frozen(initial.freeze())
     let retained = box.load_frozen()
-    let next = MutIsland[Snapshot].create_with_budget(65536, snapshot(2))
+    let next = MutIsland[Snapshot].create_with_budget(ByteSize.b(65536), snapshot(2))
     let previous = box.swap_frozen(next.freeze())
     assert_eq(previous.root().generation, 1)
-    previous.destroy()
+    previous.drop()
     assert_eq(box.load().generation, 2)
     box.destroy()
     assert_eq(retained.root().generation, 1)
-    retained.destroy()
+    retained.drop()
     assert(domain.audit())
 }
 
@@ -71,7 +72,7 @@ fn concurrent_snapshot_readers_see_complete_monotonic_generations() -> void {
         done.complete()
     })
     assert(match spawned { Ok(_) => true, Err(_) => false })
-    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    assert(tasks.join(Deadline.at_ns(monotonic_now_ns() + 10000000000)))
     tasks.destroy()
     done.destroy()
     start.destroy()
@@ -88,7 +89,7 @@ pub struct Settings {
 fn retained_snapshots_keep_island_owned_buffers_alive() -> void {
     let domain = TestDomain.create(79)
     defer domain.destroy()
-    let island = MutIsland[Settings].create_with_budget(65536, Settings { label: "" })
+    let island = MutIsland[Settings].create_with_budget(ByteSize.b(65536), Settings { label: "" })
     island.with_mut(|root: ref mut Settings| -> void {
         root.label = "label stored in the " + "frozen settings island"
     })
@@ -99,7 +100,7 @@ fn retained_snapshots_keep_island_owned_buffers_alive() -> void {
         return root.label == "label stored in the frozen settings island"
     })
     assert(matches)
-    retained.destroy()
+    retained.drop()
     assert(domain.audit())
 }
 
@@ -115,15 +116,15 @@ fn a_canceled_swap_releases_its_unpublished_frozen_island() -> void {
         cancel_current()
         assert(is_canceled())
         let attempted = isolate(|| -> i64 {
-            let next = MutIsland[Snapshot].create_with_budget(65536, snapshot(2))
+            let next = MutIsland[Snapshot].create_with_budget(ByteSize.b(65536), snapshot(2))
             let previous = box.swap_frozen(next.freeze())
-            previous.destroy()
+            previous.drop()
             return 0
         })
         assert(match attempted { Err(_) => true, Ok(_) => false })
     })
     assert(match spawned { Ok(_) => true, Err(_) => false })
-    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    assert(tasks.join(Deadline.at_ns(monotonic_now_ns() + 10000000000)))
     tasks.destroy()
     assert_eq(box.load().generation, 1)
     box.destroy()
@@ -157,15 +158,15 @@ fn a_reader_of_the_new_snapshot_does_not_delay_retired_reclamation() -> void {
     }
     let new_slot = box.pin()
     defer box.unpin(new_slot)
-    assert(match reclaimed.wait_until(monotonic_now_ns() + 1000000) {
+    assert(match reclaimed.wait_until(Deadline.at_ns(monotonic_now_ns() + 1000000)) {
         Err(SyncErr.TimedOut) => true,
         _ => false,
     })
     box.unpin(old_slot)
     old_pinned = false
 
-    assert_msg(match reclaimed.wait_until(until) { Ok(_) => true, Err(_) => false },
+    assert_msg(match reclaimed.wait_until(Deadline.at_ns(until)) { Ok(_) => true, Err(_) => false },
                "new reader blocked retired reclamation")
-    assert(tasks.join(until))
+    assert(tasks.join(Deadline.at_ns(until)))
     assert_eq(box.load().generation, 2)
 }

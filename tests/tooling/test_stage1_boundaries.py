@@ -810,6 +810,20 @@ jobs:
             report["facade_inversions"],
         )
 
+    def test_only_standalone_query_recipes_can_import_extensions(self):
+        root = self.temporary_repo()
+        self.write_module(root, "std/recipes/example.kova", "// @snippet x.config\npackage main\nimport x.config\nimport rt.mem\n")
+        self.write_module(root, "std/recipes/lib.kova", "package std.lib\nimport x.config\n")
+        self.write_module(root, "std/other.kova", "package main\nimport x.config\n")
+
+        _, report = self.audit_json(root)
+        self.assertCountEqual(
+            [(v["module"], v["import"]) for v in report["layering_violations"]],
+            [("std/recipes/example.kova", "rt.mem"),
+             ("std/recipes/lib.kova", "x.config"),
+             ("std/other.kova", "x.config")],
+        )
+
     def test_repository_layering_violations(self):
         root = self.temporary_repo()
         self.write_module(root, "compiler/compiler.kova", "fn compile() -> i64 { return 0 }\n")

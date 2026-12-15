@@ -19,7 +19,7 @@ STAGE0_LIBRARIES = {
 }
 PRODUCTION_LIBRARIES = {
     "keel_llvm_bridge",
-    "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub", "keel_rt_tls_static",
+    "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub", "keel_rt_obs_uds", "keel_rt_tls_static",
     "kova_rt_core",
 }
 STAGE0_OBJECT = re.compile(
@@ -244,11 +244,11 @@ class SelfTests(unittest.TestCase):
             self.audit("libkeel_llvm_bridge.a -Wl,--start-group,libkeel_frontend.a,--end-group")
 
     def test_bare_coff_library_names(self):
-        self.audit("msvcprt.lib /DEFAULTLIB:msvcprt.lib")
-        with self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):
-            self.audit("keel_frontend.lib")
+        self.audit("msvcprt.lib /DEFAULTLIB:msvcprt.lib keel_rt_obs_uds.lib")
         with self.assertRaisesRegex(AuditError, "outside the production allowlist"):
             self.audit("keel_seed_obs_uds.lib")
+        with self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):
+            self.audit("keel_frontend.lib")
 
         directory = self.build_dir / "local"
         directory.mkdir()

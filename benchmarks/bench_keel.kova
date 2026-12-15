@@ -1,6 +1,7 @@
 //! End-to-end benchmarks using the public Keel standard library.
 //! Each output row is workload, operation count, elapsed ns, and ops/sec.
 
+import std.time.{Deadline}
 import std.crypto
 import std.fmt
 import std.http
@@ -9,7 +10,8 @@ import std.mem
 import std.sync
 import std.task
 import std.text
-import std.validate
+import std.regex.{Regex, RegexErr}
+import x.validate
 
 fn require(label: String, condition: bool) -> void {
     if !condition {
@@ -31,7 +33,7 @@ fn bench_hashes() -> void {
     let mut elapsed = 0
     let mut batch = 0
     while batch < 4 {
-        let arena = ArenaMgr.create(65536)
+        let arena = ArenaMgr.create(ByteSize.b(65536))
         with (mem: arena) {
             let start = monotonic_now_ns()
             let mut sha = "POST /v1/orders HTTP/1.1 request body fingerprint"
@@ -52,12 +54,14 @@ fn bench_hashes() -> void {
     report("SHA-256 + BLAKE3 (pairs)", 1000, elapsed)
 }
 
-fn bench_regex() -> Result[void, TextErr] {
-    let arena = ArenaMgr.create(65536)
+fn bench_regex() -> Result[void, RegexErr] {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     with (mem: arena) {
         let route = try Regex.compile("^/v[12]/orders/[0-9]+$")
+        defer route.destroy()
         let nested = try Regex.compile("^(a+)+b$")
+        defer nested.destroy()
         let prefix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         let good = prefix ++ "b"
         let bad = prefix ++ "c"
@@ -155,7 +159,7 @@ fn bench_channels() -> void {
     mgr.spawn(2, producer_b.task_arg()) catch |_| { require("spawn producer B", false) }
     mgr.spawn(3, consumer_a.task_arg()) catch |_| { require("spawn consumer A", false) }
     mgr.spawn(4, consumer_b.task_arg()) catch |_| { require("spawn consumer B", false) }
-    require("four transfer workers completed", mgr.join(deadline()) && mgr.completed() == 4)
+    require("four transfer workers completed", mgr.join(Deadline.at_ns(deadline())) && mgr.completed() == 4)
     let elapsed = monotonic_now_ns() - start
     let sum_a = consumer_a.try_recv() orelse - 1
     let sum_b = consumer_b.try_recv() orelse - 1
@@ -189,7 +193,7 @@ fn order_response(request: HttpRequest) -> HttpResponse {
 }
 
 fn serve_request(server: HttpServer) -> Result[void, HttpErr] {
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     // Destroy consumes the Keel handle. Check for a clean arena on entry and
     // confirm the handler allocates through the request arena before teardown.
@@ -207,7 +211,7 @@ fn serve_orders(arg: i64) -> Result[void, HttpErr] {
     defer ready.close()
     let server = try HttpServer.bind_loopback()
     defer server.close()
-    ready.send(server.port()) catch |_| { return Err(HttpErr.InvalidPort) }
+    ready.send(builtin.to[i64](server.port())) catch |_| { return Err(HttpErr.InvalidPort) }
     let mut i = 0
     while i < request_count() {
         try serve_request(server)
@@ -216,8 +220,8 @@ fn serve_orders(arg: i64) -> Result[void, HttpErr] {
     return Ok(void)
 }
 
-fn client_request(port: i64, quantity: i64) -> Result[void, HttpErr] {
-    let arena = ArenaMgr.create(65536)
+fn client_request(port: u16, quantity: i64) -> Result[void, HttpErr] {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     require("client request arena starts empty", arena.live() == 0)
     with (mem: arena) {
@@ -239,7 +243,8 @@ fn bench_requests() -> void {
     let mgr = TaskMgr.isolated(1, 1)
     defer mgr.destroy()
     mgr.spawn(5, ready.task_arg()) catch |_| { require("spawn loopback HTTP server", false) }
-    let port = ready.recv() catch |_| { 0 }
+    let raw_port = ready.recv() catch |_| { 0 }
+    let Some(port) = builtin.try_to[u16](raw_port) else { return require("valid listener port", false) }
     require("receive loopback listener port", port > 0)
     let start = monotonic_now_ns()
     let mut i = 0
@@ -249,7 +254,7 @@ fn bench_requests() -> void {
         client_request(port, quantity) catch |_| { require("send loopback HTTP request", false) }
         i += 1
     }
-    require("loopback HTTP server drained", mgr.join(deadline()) && mgr.completed() == 1)
+    require("loopback HTTP server drained", mgr.join(Deadline.at_ns(deadline())) && mgr.completed() == 1)
     report("Loopback HTTP + arena + JSON validation", i, monotonic_now_ns() - start)
 }
 

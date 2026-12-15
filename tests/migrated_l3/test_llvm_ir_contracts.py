@@ -276,6 +276,7 @@ def test_aggregate_stack_lifetimes(work, compiler):
     largest = (branches + elements) * 8
     source = [
         """
+import std.time.{Deadline}
 import std.task.{TaskMgr}
 
 extern "C" fn keel_coro_current_stack_limit() -> usize
@@ -357,7 +358,7 @@ fn main() -> void {{
         verify_loop(3)
         println("aggregate stack lifetimes PASS")
     }}) catch {{ assert(false) }}
-    assert(tasks.join(0))
+    assert(tasks.join(Deadline.none()))
 }}
 """)
     (work / "branches.kova").write_text("\n".join(source), encoding="utf-8")
@@ -430,12 +431,12 @@ def main():
 struct Payload { value: i64 }
 fn update(target: ref mut Payload) { target.value = 42 }
 fn main() -> i64 {
-    let island = MutIsland[Payload].create_with_budget(65536, Payload { value: 1 })
+    let island = MutIsland[Payload].create_with_budget(ByteSize.b(65536), Payload { value: 1 })
     let result = island.with_mut(|target: ref mut Payload| -> i64 {
         update(target)
         return target.value
     })
-    island.destroy()
+    island.drop()
     assert_eq(result, 42)
     return 0
 }

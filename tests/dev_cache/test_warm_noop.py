@@ -87,16 +87,20 @@ def exercise(compiler: Path, root: Path) -> None:
     cache.mkdir()
     checked_run([compiler, "cache", "gc"], cwd=workspace, env=env)
 
-    last_stderr = ""
+    previous_stderr = last_stderr = ""
 
     def build(*extra: str, opt: str = "-O0", changes: dict[str, str] | None = None,
               timing_options: tuple[str, ...] = ("--timings", "--format=json")) -> dict:
-        nonlocal last_stderr
+        nonlocal previous_stderr, last_stderr
+        if os.name == "nt":
+            # hno_track_file refuses to publish a memo for inputs changed on
+            # the same GetSystemTimeAsFileTime tick as the build started.
+            time.sleep(0.025)
         run = checked_run(
             [compiler, "build", ".", "-o", output, opt, *timing_options, *extra],
             cwd=workspace, env={**env, **(changes or {})},
         )
-        last_stderr = run.stderr
+        previous_stderr, last_stderr = last_stderr, run.stderr
         try:
             return json.loads(run.stdout.splitlines()[-1])
         except (IndexError, json.JSONDecodeError) as error:
@@ -106,22 +110,15 @@ def exercise(compiler: Path, root: Path) -> None:
         assert not timing.get("noop_fastpath"), (timing, last_stderr)
         assert timing["project_resolve_us"] > 0, (timing, last_stderr)
 
-    def miss_after_mutation() -> None:
-        # Let Windows advance past the write's FILETIME tick. The compiler
-        # skips manifest publication for inputs as new as the capture start.
-        if os.name == "nt":
-            time.sleep(0.025)
-        miss(build())
-
     def hit(timing: dict, *, restored: bool = False) -> None:
-        assert timing.get("noop_fastpath") is True, (timing, last_stderr)
+        assert timing.get("noop_fastpath") is True, (timing, previous_stderr, last_stderr)
         assert timing["noop_restored"] is restored, timing
         assert all(timing[phase] == 0 for phase in PHASES), timing
 
     def program(expected: str) -> None:
         assert checked_run([output]).stdout.strip() == expected
 
-    miss_after_mutation()
+    miss(build())
     before = snapshot(root)
     hit(build())
     assert snapshot(root) == before, "intact hit rewrote cache or output files"
@@ -137,7 +134,7 @@ def exercise(compiler: Path, root: Path) -> None:
     debug_object = output.with_name(output.name + ".o")
     if debug_object.exists():
         debug_object.unlink()
-        miss_after_mutation()
+        miss(build())
         assert debug_object.is_file()
         hit(build())
 
@@ -148,7 +145,7 @@ def exercise(compiler: Path, root: Path) -> None:
     if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
         # Check change time by restoring the recorded modification time.
         os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    miss_after_mutation()
+    miss(build())
     program("onE")
     hit(build())
 
@@ -158,17 +155,17 @@ def exercise(compiler: Path, root: Path) -> None:
 
     extra = leaf / "extra.kova"
     extra.write_text("package leaf\npub fn extra() -> i64 { return 1 }\n", encoding="utf-8")
-    miss_after_mutation()
+    miss(build())
     hit(build())
     extra.unlink()
-    miss_after_mutation()
+    miss(build())
     hit(build())
 
     (workspace / "kova.lock").write_text("# added lockfile\n", encoding="utf-8")
-    miss_after_mutation()
+    miss(build())
     hit(build())
     manifest.write_text(MANIFEST.replace("0.1.0", "0.1.1"), encoding="utf-8")
-    miss_after_mutation()
+    miss(build())
     hit(build())
 
     miss(build(changes={"KEEL_NO_CACHE": "1"}))
@@ -201,7 +198,7 @@ def exercise(compiler: Path, root: Path) -> None:
     output.write_bytes(bytes([executable[0] ^ 1]) + executable[1:])
     if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
         os.utime(output, ns=(stat.st_atime_ns, stat.st_mtime_ns))
-    miss_after_mutation()
+    miss(build())
     program("onE")
     hit(build())
 
@@ -214,7 +211,7 @@ def exercise(compiler: Path, root: Path) -> None:
         blob.chmod(0o600)
         blob.write_bytes(b"corrupt")
     output.unlink()
-    miss_after_mutation()
+    miss(build())
     program("onE")
     hit(build())
 
@@ -223,7 +220,7 @@ def exercise(compiler: Path, root: Path) -> None:
     for bundle in bundles:
         bundle.chmod(0o600)
         bundle.write_bytes(b"corrupt")
-    miss_after_mutation()
+    miss(build())
     hit(build())
 
     # Exercise a native dependency reported by the linker on hosts with cc.

@@ -103,66 +103,6 @@ fn wrap_custom_mem_scope(st: CompilerState, pos: i64, ty: i64, manager: String, 
     return wrap_with_clause("(ctx " + key + " " + manager + ")", body, result)
 }
 
-fn with_err_expression(st: CompilerState, pos: i64, manager_ty: i64, manager: String, body: String,
-                       tail: String, captures: i64) -> String {
-    let entry = "$evidence.legacy.body." + new_temporary(st)
-    let dispatch = "$evidence.legacy.decide." + new_temporary(st)
-    let manager_key = evidence_key(st, pos, "legacy_err_policy")
-    let env_key = evidence_key(st, pos, "legacy_err_body")
-    let env = "$evidence.legacy.env." + new_temporary(st)
-    let mut helper = "FN " + entry + " i64 $arg:i64\n"
-    let mut fields = ""
-    let mut initializers = ""
-    let mut loads = ""
-    let mut i = 0
-    while i < ivec_len(captures) {
-        let binding = ivec_get(captures, i)
-        let kir = ty_to_kir(st, var_type(st, binding))
-        let name = var_kir_name(st, binding)
-        let field = "capture" + i64_text(i)
-        fields = fields + " " + field + ":" + kir
-        initializers = initializers + " " + field + "=" + var_kir_value(st, binding)
-        loads = loads + "LET " + name + " " + kir + " (field (var $env) " + field + " " + i64_text(i) + ")\n"
-        i += 1
-    }
-    if ivec_len(captures) > 0 {
-        let _layout = svec_push(st.closure_structs, "STRUCT " + env + fields)
-        let env_kir = "struct:" + env
-        let missing = "$evidence.legacy.missing." + new_temporary(st)
-        let _missing = svec_push(st.closure_functions, "FN " + missing + " " + env_kir +
-            "\nEXPR (call keel_trap (str \"missing legacy error scope\"))\nENDFN")
-        helper = helper + "LET $env " + env_kir + " " +
-            evidence_read(env_kir, env_key, "(call " + missing + ")") + "\n" + loads
-    }
-    helper = helper + "EXPR (with_expr void none " + kir_block(body, tail) + ")\nRET (int 0)\nENDFN"
-    let _helper = svec_push(st.closure_functions, helper)
-    let manager_use = evidence_read(ty_to_kir(st, manager_ty), manager_key, pattern_unreachable_value(st, manager_ty))
-    let on_trap = evidence_method(st, pos, manager_ty, lookup_trait(st, "ErrorManager"), "on_trap",
-        manager_use, " (var $message)")
-    let _dispatch = svec_push(st.closure_functions, "FN " + dispatch +
-        " i64 $ctx:i64 $kind:str $message:str $locked:i64\nRET (call trap_action_code " + on_trap + ")\nENDFN")
-    let callback = "(FN_ADDR (fnptr:((i64),(str),(str),(i64)):(i64)) " + dispatch + ")"
-    let work = "(block (expr (call keel_err_mgr_push " + callback + " (int 0)))" +
-        " (expr (call keel_rt_trap_try_call (FN_ADDR (fnptr:((i64)):(i64)) " + entry + ") (int 0) " +
-        callback + " (int 0) (int 0))) (expr (call keel_err_mgr_pop)))"
-    let mut result = wrap_with_clause("(ctx " + manager_key + " " + manager + ")", work, "void")
-    if ivec_len(captures) > 0 {
-        result = wrap_with_clause("(ctx " + env_key + " (struct " + env + initializers + "))", result, "void")
-    }
-    return result
-}
-
-fn typed_error_trait(st: CompilerState, ty: i64) -> i64 {
-    if manager_implements(st, ty, "ErrorManagerV1") {
-        return lookup_trait(st, "ErrorManagerV1")
-    }
-    if is_error_manager(st, ty) {
-        let trait_ty = lookup_trait(st, "ErrorManager")
-        return if lookup_member(st, trait_ty, "decide") >= 0 { trait_ty } else { -1 }
-    }
-    return -1
-}
-
 fn emit_typed_evidence_runtime(st: CompilerState) {
     if read_state_cell(st.task_evidence) != 0 {
         emit_line(st, "EXT keel_evidence_task_push void i64 i64 i64")
@@ -193,7 +133,7 @@ fn wrap_typed_error_scope(st: CompilerState, pos: i64, ty: i64, manager: String,
     write_state_cell(st.typed_error_evidence, 1)
     let dispatch = "$evidence.error.decide." + new_temporary(st)
     let kir = ty_to_kir(st, ty)
-    let call = evidence_method(st, pos, ty, typed_error_trait(st, ty), "decide",
+    let call = evidence_method(st, pos, ty, lookup_trait(st, "ErrorManager"), "decide",
         "(BOX_LOAD " + kir + " (var $ctx))", " " + isolate_trap_info(st, trap_ty, "$trap", false) + " (var $locked)")
     let _dispatch = svec_push(st.closure_functions, "FN " + dispatch + " i32 $ctx:i64 $raw:i64 $locked:bool\n" +
         "LET $trap struct:$isolate.native_trap (BOX_LOAD struct:$isolate.native_trap (var $raw))\n" +

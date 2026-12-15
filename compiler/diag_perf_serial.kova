@@ -44,8 +44,8 @@ fn serial_perf(lint_mode: bool) -> SerialPerf {
     }
 }
 
-fn serial_origin_key(st: CompilerState, binding: i64) -> String {
-    return f"{current_suspend_scope(st)}:{ivec_get(st.var_positions, binding)}"
+fn serial_origin_key(scope: StateCell, position: i64) -> String {
+    return f"{read_state_cell(scope)}:{position}"
 }
 
 fn serial_place_origin(st: CompilerState, perf: SerialPerf, value: String) -> SerialOrigin {
@@ -53,8 +53,9 @@ fn serial_place_origin(st: CompilerState, perf: SerialPerf, value: String) -> Se
     // other than a named place or projection leave provenance unknown.
     let binding = operand_binding(st, value, true)
     if binding < 0 || var_mutable(st, binding) { return SerialOrigin {} }
-    let origin = perf.origins.get(serial_origin_key(st, binding)) ??
-        SerialOrigin { root: ivec_get(st.var_positions, binding) }
+    let position = ivec_get(st.var_positions, binding)
+    let origin = perf.origins.get(serial_origin_key(st.suspend_scope, position)) ??
+        SerialOrigin { root: position }
     return if perf.released.contains(origin.root) { SerialOrigin { root: origin.root } } else { origin }
 }
 
@@ -86,7 +87,7 @@ fn serial_observe_call(st: CompilerState, pos: i64, callee: i64, operands: i64, 
         return
     }
     // Model operations whose resource footprint is limited to their receiver.
-    if !((channel && method == "recv") || (reactor && method == "sleep_ns")) { return }
+    if !((channel && method == "recv") || (reactor && method == "sleep")) { return }
     for i in 0..svec_len(values) {
         if svec_get(ivec_get(operands, 1), i) != "" { return }
     }
@@ -125,7 +126,7 @@ fn serial_observe_value(st: CompilerState, value: String, binding: i64) {
         call.output = root
         let origin = if call.fresh && call.expression == value { SerialOrigin { root: root, fresh: true } }
             else { serial_place_origin(st, perf, value) }
-        let _prior = perf.origins.insert(serial_origin_key(st, binding),
+        let _prior = perf.origins.insert(serial_origin_key(st.suspend_scope, root),
             if origin.root < 0 { SerialOrigin { root: root } } else { origin })
     }
     // A candidate must be the entire expression. Hidden calls, catch
@@ -159,7 +160,7 @@ fn serial_parse_stmt(st: CompilerState, allow_tail: bool, previous: SerialHirCal
 fn serial_suspend_diagnostics(st: CompilerState) {
     let Some(perf) = st.serial_perf else { return }
     let emitted = HashMap[i64, bool].new()
-    defer emitted.destroy()
+    defer emitted.drop()
     for pair in perf.pairs {
         let first = pair.first
         let pos = pair.second.pos

@@ -2,7 +2,7 @@ package rt.os.capture
 
 import rt.mem.allocation.{calloc, free}
 import rt.mem.arena_layout.{at, store}
-import rt.os.process.{Output, Stream, destroy_output, memcpy, run_at}
+import rt.os.process.{Output, Stream, destroy_output, memcpy, run_configured}
 
 extern "C" fn memchr(address: usize, byte: i32, length: usize) -> usize
 extern "C" fn keel_bytes_data(buffer: i64) -> usize
@@ -61,6 +61,12 @@ pub fn set_arg(handle: i64, index: i64, arg: usize, length: i64) -> i32 {
 }
 
 pub fn run(handle: i64, limit: i64, timeout: i64) -> i32 {
+    return run_with(handle, 0, limit, timeout)
+}
+
+// Options use the same copied, NUL-checked string slots as argv. The first
+// slot holds the directory (empty inherits), followed by KEY=value overrides.
+pub fn run_with(handle: i64, options: i64, limit: i64, timeout: i64) -> i32 {
     if handle == 0 || limit < 0 || timeout < 0 ||
         limit as u64 > (0 as usize).wrapping_sub(1) as u64 { return -2 }
     let capture = at[Capture](handle as usize)
@@ -72,7 +78,16 @@ pub fn run(handle: i64, limit: i64, timeout: i64) -> i32 {
         }
         let result = output(capture)
         destroy_output(result)
-        return run_at((*capture).argv, 0, limit as usize, timeout as u64, keel_cancel_current(), result)
+        let mut directory: usize = 0
+        let mut env: usize = 0
+        if options != 0 {
+            let config = at[Capture](options as usize)
+            directory = *at[usize]((*config).argv)
+            if directory == 0 { return -2 }
+            if *at[u8](directory) == 0 { directory = 0 }
+            if (*config).argc > 1 { env = slot(config, 1) }
+        }
+        return run_configured((*capture).argv, directory, env, limit as usize, timeout as u64, keel_cancel_current(), result)
     }
 }
 

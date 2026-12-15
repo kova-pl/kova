@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+from bundled_sdk import stage_distribution_compiler
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -16,10 +18,8 @@ class StdPackageProvenanceTests(unittest.TestCase):
     def test_external_package_cannot_access_std_private_fields(self):
         compiler = Path(os.environ["KOVA_BIN"]).resolve()
         cases = (
-            ("std.bytes", "std.sys.mmap", "PageLease", "mapping_cookie"),
-            ("std.bytes", "std.sys.verified_frame", "ExternalBufferCapsule", "release_cookie"),
-            ("core.mem", "std.sys.mmap", "PageLease", "mapping_cookie"),
-            ("core.mem", "std.sys.verified_frame", "ExternalBufferCapsule", "release_cookie"),
+            ("std.bytes", "std.bytes.bytes", "Bytes", "handle"),
+            ("core.mem", "std.bytes.bytes", "Bytes", "handle"),
         )
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "consumer.kova"
@@ -79,6 +79,7 @@ class StdPackageProvenanceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             workspace = Path(directory)
             distribution = workspace / "distribution"
+            compiler = stage_distribution_compiler(compiler, distribution)
             std = distribution / "std"
             # Debug lowering uses the bundled formatter; stage it as part of the
             # distribution so every loaded module has trusted provenance.

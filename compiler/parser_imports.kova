@@ -1,6 +1,7 @@
 package kova_stage1
 
 import runtime_abi
+import kinds.{TOK_DOT, TOK_LPAREN}
 import state
 import aggregates
 import generics
@@ -182,16 +183,28 @@ fn extern_abi(st: CompilerState) -> i64 {
 }
 
 fn qualified_package(st: CompilerState, module: i64) -> bool {
-    return module >= 0 && ivec_get(st.qualified_packages, 1) != 0 && sym_index_find(st.qualified_packages, svec_get(st.module_packages, module)) >= 0
+    return module >= 0 && (module == read_state_cell(st.drop_module) ||
+        (ivec_get(st.qualified_packages, 1) != 0 &&
+            sym_index_find(st.qualified_packages, svec_get(st.module_packages, module)) >= 0))
 }
 
 fn package_symbol(owner: String, name: String) -> String {
     return "$pkg." + i64_text(str_len(owner)) + "_" + owner + i64_text(str_len(name)) + "_" + name
 }
 
+// Unqualified metadata shares the legacy public namespace. Give only
+// its private layouts a package identity outside the importable symbols.
+fn metadata_layout_name(st: CompilerState, pos: i64, name: String) -> String {
+    if ivec_get(st.bmeta_private_layouts, 1) != 0 && metadata_declaration(st, pos) {
+        let key = package_symbol(package_name(st, pos), name)
+        if sym_index_find(st.bmeta_private_layouts, key) >= 0 { return "$private." + key }
+    }
+    return name
+}
+
 fn package_declaration_name(st: CompilerState, pos: i64) -> String {
     let name = token_text(st, pos)
-    if !qualified_package(st, token_package(st, pos)) { return name }
+    if !qualified_package(st, token_package(st, pos)) { return metadata_layout_name(st, pos, name) }
     return package_symbol(package_name(st, pos), name)
 }
 
@@ -302,6 +315,13 @@ fn legacy_package_call_binding(st: CompilerState, module: i64, root: String) -> 
     return member
 }
 
+// An explicit namespace owns its members even if lookup of one fails.
+fn std_todo_call(st: CompilerState, pos: i64) -> bool {
+    return ivec_get(st.tok_kinds, pos + 1) == TOK_DOT && token_text(st, pos + 2) == "todo" &&
+        ivec_get(st.tok_kinds, pos + 3) == TOK_LPAREN &&
+        sym_index_find(st.package_import_index, package_import_key(token_package(st, pos), "std")) < 0
+}
+
 fn primary_import_binding(st: CompilerState, pos: i64, module: i64, name: String, strict: bool) -> String {
     if strict {
         if lookup_var(st, name) >= 0 { return "" }
@@ -320,10 +340,20 @@ fn primary_import_variant(st: CompilerState, module: i64, name: String) -> i64 {
     return -1
 }
 
+fn prelude_name(st: CompilerState, name: String, type_only: bool) -> String {
+    if name == "Drop" && builtin_drop_trait(st) >= 0 ||
+        (!type_only && name == "drop" && read_state_cell(st.drop_template) != 0) {
+        return package_symbol("std.prelude", name)
+    }
+    return name
+}
+
 fn local_package_name(st: CompilerState, pos: i64, name: String, type_only: bool) -> String {
     let owner = package_name(st, pos)
     let canonical = package_member_name(st, owner, name, type_only)
     if package_member_position(st, canonical, type_only) >= 0 { return canonical }
+    let fallback = prelude_name(st, name, type_only)
+    if fallback != name { return fallback }
     if package_member_position(st, name, type_only) >= 0 {
         report_error_at(st, pos, "E0152", "`" + name + "` requires a file-local package qualifier")
         return canonical
@@ -367,7 +397,16 @@ fn resolve_metadata_value_name(st: CompilerState, pos: i64, name: String) -> Str
 }
 
 fn resolve_package_type_name(st: CompilerState, pos: i64, name: String) -> String {
-    if !qualified_package(st, token_package(st, pos)) { return name }
+    if name == "std" && metadata_declaration(st, pos) && peek_kind(st) == TOK_DOT &&
+        token_text(st, cur_pos(st) + 1) == "prelude" && peek_kind_at(st, 2) == TOK_DOT &&
+        token_text(st, cur_pos(st) + 3) == "Drop" {
+        set_pos(st, cur_pos(st) + 4)
+        return package_symbol("std.prelude", "Drop")
+    }
+    if !qualified_package(st, token_package(st, pos)) {
+        if name == "Drop" && package_type_position(st, name) < 0 { return prelude_name(st, name, true) }
+        return metadata_layout_name(st, pos, name)
+    }
     if metadata_declaration(st, pos) && peek_kind(st) == TOK_DOT {
         let mut owner = name
         let mut member = name

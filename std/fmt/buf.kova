@@ -1,0 +1,121 @@
+//! Growable UTF-8 formatting sink. The empty owner has no runtime handle.
+package std.fmt
+
+import std.internal.rt
+
+// These runtime helpers only operate on the formatting buffer and perform no I/O.
+@pure
+@no_suspend
+extern "C" fn keel_buf_text_reserve(h: i64, total: i64) -> i64
+@pure
+@no_suspend
+extern "C" fn keel_buf_take_text_value(h: i64) -> i64
+@pure
+@no_suspend
+extern "C" fn keel_buf_capacity(h: i64) -> i64
+@pure
+@no_suspend
+extern "C" fn keel_buf_reset(h: i64) -> void
+@pure
+@no_suspend
+extern "C" fn keel_buf_byte_len(h: i64) -> usize
+@pure
+@no_suspend
+extern "C" fn keel_buf_push_span(h: i64, data: i64, count: usize) -> void
+
+@unique
+pub struct Buf {
+    buffer: i64,
+}
+
+impl Buf {
+    @no_alloc
+    pub fn new() -> Buf { return Buf { buffer: 0 } }
+
+    pub fn try_with_capacity(capacity: usize) -> Result[Buf, FmtErr] {
+        let mut out = Buf.new()
+        try out.try_reserve_total(capacity)
+        return Ok(out)
+    }
+
+    pub fn with_capacity(capacity: usize) -> Buf {
+        let mut out = Buf.new()
+        out.reserve_total(capacity)
+        return out
+    }
+
+    pub fn len(self) -> i64 {
+        return builtin.lossy_to[i64](unsafe { keel_buf_byte_len(self.buffer) })
+    }
+
+    pub fn capacity(self) -> i64 { return unsafe { keel_buf_capacity(self.buffer) } }
+
+    pub fn clear(mut self) -> void { unsafe { keel_buf_reset(self.buffer) } }
+
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    pub fn reserve(mut self, additional: usize) -> void {
+        self.try_reserve(additional) catch { assert_msg(false, "format buffer full") }
+    }
+
+    pub fn reserve_total(mut self, capacity: usize) -> void {
+        self.try_reserve_total(capacity) catch { assert_msg(false, "format buffer full") }
+    }
+
+    pub fn try_reserve(mut self, additional: usize) -> Result[void, FmtErr] {
+        let count = unsafe { keel_buf_byte_len(self.buffer) }
+        if additional > ~count { return Err(FmtErr.BufferFull) }
+        return self.try_reserve_total(count + additional)
+    }
+
+    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, FmtErr] {
+        if capacity == 0 { return Ok(void) }
+        let Some(total) = builtin.try_to[i64](capacity) else { return Err(FmtErr.BufferFull) }
+        let handle = unsafe { keel_buf_text_reserve(self.buffer, total) }
+        if handle == 0 { return Err(FmtErr.BufferFull) }
+        self.buffer = handle
+        return Ok(void)
+    }
+
+    pub fn push_str(mut self, s: String) -> void {
+        self.write_str(s) catch { assert_msg(false, "format buffer full") }
+    }
+
+    pub fn append(mut self, s: String) -> void { self.push_str(s) }
+
+    /// Copy a snapshot. The sink remains writable.
+    pub fn finish(self) -> String {
+        if self.is_empty() { return "" }
+        let mut copy = Buf.with_capacity(builtin.lossy_to[usize](self.len()))
+        unsafe { keel_buf_push_span(copy.buffer, keel_buf_data_address(self.buffer), keel_buf_byte_len(self.buffer)) }
+        return copy.into_string()
+    }
+
+    pub fn as_str(self) -> String { return self.finish() }
+
+    /// Materialize the string before releasing the scratch storage.
+    pub fn into_string(move self) -> String {
+        if self.buffer == 0 { return "" }
+        let value = unsafe { ptr_load[String](keel_buf_take_text_value(self.buffer), 0) }
+        // B0 drops the consumed receiver after copying the descriptor.
+        return value
+    }
+}
+
+impl Drop for Buf {
+    fn drop(move self) -> void { unsafe { keel_buf_free(self.buffer) } }
+}
+
+@pure
+@no_suspend
+extern "C" fn keel_buf_data_address(h: i64) -> i64
+
+impl FormatWriter for Buf {
+    pub fn write_str(mut self, s: String) -> Result[void, FmtErr] {
+        let bytes = s.as_bytes()
+        let count = builtin.lossy_to[usize](bytes.len())
+        try self.try_reserve(count)
+        unsafe { keel_buf_push_span(self.buffer, builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), count) }
+        return Ok(void)
+    }
+}

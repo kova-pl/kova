@@ -125,7 +125,7 @@ pub fn parse_http_request(raw: String) -> Result[HttpRequest, HttpErr] {
         try http_copy_bytes(string_base(raw) + head.body_offset, size - head.body_offset)
     }
     return Ok(HttpRequest {
-        method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: body,
+        method: line.method, path: line.target.path, query: line.target.query, headers: head.headers, body: move body,
     })
 }
 
@@ -141,7 +141,7 @@ pub fn parse_http_response(raw: String) -> Result[HttpResponse, HttpErr] {
         try http_copy_bytes(string_base(raw) + head.body_offset, size)
     }
     return Ok(HttpResponse {
-        status: status, content_type: head.fields.content_type, headers: additional_response_headers(head), body: body,
+        status: status, content_type: head.fields.content_type, headers: additional_response_headers(head), body: move body,
     })
 }
 
@@ -164,20 +164,20 @@ fn connection_line(keep_alive: bool) -> String {
     return if keep_alive { "Connection: keep-alive\r\n" } else { "Connection: close\r\n" }
 }
 
-pub fn format_http_request(request: HttpRequest) -> Result[String, HttpErr] {
-    return format_http_request_with_connection(request, true)
+pub fn format_http_request(mut request: HttpRequest) -> Result[String, HttpErr] {
+    return format_http_request_with_connection(mut request, true)
 }
 
-pub fn format_http_request_with_connection(request: HttpRequest, keep_alive: bool) -> Result[String, HttpErr] {
+pub fn format_http_request_with_connection(mut request: HttpRequest, keep_alive: bool) -> Result[String, HttpErr] {
     let fields = try inspect_headers(request.headers)
-    let head = try format_request_head(request, fields, keep_alive, max_body_bytes())
+    let head = try format_request_head(mut request, fields, keep_alive, max_body_bytes())
     let text = try request.body_text()
     if !fields.chunked { return Ok(head + text) }
     let chunks = [text]
     return join_http_chunks(head, try encode_http_chunks(chunks))
 }
 
-fn format_request_head(request: HttpRequest, fields: HeaderFields, keep_alive: bool, limit: i64) -> Result[String, HttpErr] {
+fn format_request_head(mut request: HttpRequest, fields: HeaderFields, keep_alive: bool, limit: i64) -> Result[String, HttpErr] {
     if !is_token(request.method) || !valid_target(request.method, request.path, request.query) || !fields.has_host {
         return Err(HttpErr.Malformed)
     }
@@ -218,8 +218,8 @@ fn reason_phrase(status: i64) -> String {
     }
 }
 
-pub fn format_http_response(response: HttpResponse) -> Result[String, HttpErr] {
-    return format_http_response_with_connection(response, true)
+pub fn format_http_response(mut response: HttpResponse) -> Result[String, HttpErr] {
+    return format_http_response_with_connection(mut response, true)
 }
 
 fn response_header_managed(name: String) -> bool {
@@ -257,12 +257,12 @@ fn validate_response_extra_headers(headers: String) -> Result[void, HttpErr] {
     return Ok(void)
 }
 
-pub fn format_http_response_with_connection(response: HttpResponse, keep_alive: bool) -> Result[String, HttpErr] {
-    let head = try format_response_head(response, keep_alive, "", false, max_body_bytes())
+pub fn format_http_response_with_connection(mut response: HttpResponse, keep_alive: bool) -> Result[String, HttpErr] {
+    let head = try format_response_head(mut response, keep_alive, "", false, max_body_bytes())
     return Ok(head + try response.body_text())
 }
 
-fn format_response_head(response: HttpResponse, keep_alive: bool, allow: String,
+fn format_response_head(mut response: HttpResponse, keep_alive: bool, allow: String,
     chunked: bool, limit: i64) -> Result[String, HttpErr] {
     let status = response.status
     let size = response.body.len()
@@ -372,15 +372,15 @@ pub fn decode_http_chunk_bytes(raw: String, offset: i64) -> Result[Bytes, HttpEr
     if size > max_message_bytes() { return Err(HttpErr.MessageTooLarge) }
     if offset < 0 || offset > size { return Err(HttpErr.Malformed) }
     if offset == size { return Err(HttpErr.Incomplete) }
-    let output = Bytes.create() catch { return Err(HttpErr.OutOfMemory) }
-    decode_chunks_into(string_base(raw), offset, size, output) catch error {
-        output.destroy()
+    let mut output = Bytes.new()
+    decode_chunks_into(string_base(raw), offset, size, mut output) catch error {
+        output.drop()
         return Err(error)
     }
     return Ok(output)
 }
 
-fn decode_chunks_into(address: i64, offset: i64, size: i64, output: Bytes) -> Result[void, HttpErr] {
+fn decode_chunks_into(address: i64, offset: i64, size: i64, mut output: Bytes) -> Result[void, HttpErr] {
     let mut pos = offset
     while true {
         let end = try chunk_line(address, pos, size)
@@ -389,7 +389,7 @@ fn decode_chunks_into(address: i64, offset: i64, size: i64, output: Bytes) -> Re
         if count == 0 { return http_check_trailers(address, pos, size) }
         if count + 2 > size - pos { return Err(HttpErr.Incomplete) }
         if !scan_payload(address, pos + count) { return Err(HttpErr.Malformed) }
-        try http_append_span(output, address + pos, count)
+        try http_append_span(mut output, address + pos, count)
         pos += count + 2
     }
     return Err(HttpErr.Incomplete)
@@ -397,14 +397,14 @@ fn decode_chunks_into(address: i64, offset: i64, size: i64, output: Bytes) -> Re
 
 pub fn decode_http_chunks(raw: String, offset: i64) -> Result[String, HttpErr] {
     let bytes = try decode_http_chunk_bytes(raw, offset)
-    defer bytes.destroy()
+    defer bytes.drop()
     return Ok(bytes.to_str() catch { return Err(HttpErr.Malformed) })
 }
 
 // Empty entries are skipped. The encoder appends the sole terminal chunk.
 pub fn encode_http_chunks(chunks: []String) -> Result[String, HttpErr] {
-    let mut writer = StringWriter.create()
-    defer writer.close()
+    let mut writer = Buf.new()
+    defer writer.drop()
     let mut body_bytes = 0
     let mut wire_bytes = 5
     let mut index = 0
@@ -433,10 +433,10 @@ fn join_http_chunks(head: String, chunks: String) -> Result[String, HttpErr] {
     return Ok(head + chunks)
 }
 
-pub fn format_http_chunked_response(status: i64, content_type: String, chunks: []String,
+pub fn format_http_chunked_response(status: HttpStatus, content_type: String, chunks: []String,
     keep_alive: bool) -> Result[String, HttpErr] {
-    let response = HttpResponse.binary(status, content_type, http_text_bytes(""))
-    defer response.body.destroy()
-    return join_http_chunks(try format_response_head(response, keep_alive, "", true, max_body_bytes()),
+    let mut response = HttpResponse.binary(status, content_type, http_text_bytes(""))
+
+    return join_http_chunks(try format_response_head(mut response, keep_alive, "", true, max_body_bytes()),
         try encode_http_chunks(chunks))
 }

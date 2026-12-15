@@ -17,9 +17,10 @@ from generate_std_query_index import mask_keel_source, scan_std
 
 
 PROGRAM = """\
+import std.bytes.bytesize.{ByteSize}
 import std.collections.{Vec}
-import std.time.{MonoInstant}
-import std.mem.{Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
+import std.time.{Deadline, Instant}
+import std.mem.{ByteSize, Block, BufferBuilder, BudgetArenaMgr, GenPool64Mgr, SharedBuffer}
 import std.mem.frozen_version_slot.{FrozenVersionSlot}
 import std.sync.{ByteBoundedChannel, ByteChanErr, Channel, PermitErr, PermitLease, PermitPool, SyncErr}
 import std.task.{SpawnErr, TaskMgr, TaskScope, deadline, monotonic_now_ns}
@@ -69,22 +70,22 @@ fn channels() -> void {
 
     let bytes = ByteBoundedChannel[i64].new(8)
     defer bytes.destroy()
-    let first: Result[void, ByteChanErr] = bytes.try_send(8, 31)
+    let first: Result[void, ByteChanErr] = bytes.try_send(ByteSize.b(8), 31)
     first catch { assert(false); return }
     assert_eq(bytes.recv() catch { -1 }, 31)
-    let second: Result[void, ByteChanErr] = bytes.send_sized(8, 42)
+    let second: Result[void, ByteChanErr] = bytes.send_sized(ByteSize.b(8), 42)
     second catch { assert(false); return }
     assert_eq(bytes.recv() catch { -1 }, 42)
 }
 
 fn signed_clock_elapsed() -> void {
-    assert_eq(MonoInstant.new(1).saturating_duration_since(MonoInstant.new(-1)).as_nanos(), 2)
-    assert_eq(MonoInstant.new(-1).saturating_duration_since(MonoInstant.new(1)).as_nanos(), 0)
+    assert_eq(Instant.from_raw_ns(1).saturating_duration_since(Instant.from_raw_ns(-1)).as_nanos(), 2)
+    assert_eq(Instant.from_raw_ns(-1).saturating_duration_since(Instant.from_raw_ns(1)).as_nanos(), 0)
 
 }
 
 fn memory() -> void {
-    let arena = BudgetArenaMgr.new(64)
+    let arena = BudgetArenaMgr.new(ByteSize.b(64))
     defer { unsafe { arena.destroy() } }
     let pool = GenPool64Mgr.new(8, 2)
     defer { unsafe { pool.destroy() } }
@@ -94,35 +95,33 @@ fn memory() -> void {
     assert_eq(builder.len(), 0)
     builder.write_next(42) catch { assert(false); return }
     assert_eq(builder.len(), 1)
-    let block = Block[i64].new(move builder) catch { assert(false); return }
+    assert(Block[i64].new().is_empty())
+    let block = (move builder).finish() catch { assert(false); return }
     assert(!block.is_empty())
     assert_eq(block.len(), 1)
     let shared = SharedBuffer[i64].new(move block) catch { assert(false); return }
     assert(!shared.is_empty())
     assert_eq(shared.len(), 1)
     assert_eq(shared.get(0) catch { -1 }, 42)
-    shared.destroy()
+    shared.drop()
 
-    let slot = FrozenVersionSlot[i64].new(32, 1, 8) catch { assert(false); return }
-    defer slot.destroy()
+    let slot = FrozenVersionSlot[i64].new(ByteSize.b(32), 1, ByteSize.b(8)) catch { assert(false); return }
+    defer slot.drop()
     assert_eq(slot.slot_id, builtin.lossy_to[u32](0))
-    let epoch = slot.publish(42, 8) catch { assert(false); return }
+    let epoch = slot.publish(42, ByteSize.b(8)) catch { assert(false); return }
     assert(epoch > 1)
 }
 
 fn main() -> i64 {
-    let primary = Vec[i64].new()
-    defer primary.destroy()
-    let legacy = Vec[i64].create()
-    defer legacy.destroy()
+    let mut primary = Vec[i64].new()
+    defer primary.drop()
     primary.push(42)
     assert_eq(primary.len(), 1)
-    assert_eq(legacy.len(), 0)
-    let ambient: Option[i64] = deadline()
+    let ambient: Option[Deadline] = deadline()
     assert(ambient == None)
     let manager = TaskMgr.new(1)
     defer manager.destroy()
-    let scope = TaskScope.new(manager, 0)
+    let scope = TaskScope.new(manager, Deadline.none())
     defer scope.destroy()
     let joined: Result[void, SpawnErr] = scope.join()
     joined catch { return 1 }
@@ -137,23 +136,21 @@ fn main() -> i64 {
 
 
 CUSTOM_ERROR_MANAGER_PROGRAM = """\
-import std.err.{ErrorManager, TrapAction}
+import std.err.{ErrorManager, TrapDecision, TrapInfo, isolate}
 
 struct CustomErrorManager {}
 
 impl ErrorManager for CustomErrorManager {
-    pub fn on_trap(self, message: String) -> TrapAction {
-        return TrapAction.IsolateTask
+    @no_suspend
+    pub fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision {
+        return if holding_shared_lock { TrapDecision.PoisonAndAbort } else { TrapDecision.IsolateTask }
     }
-
-    pub fn trap_count(self) -> i64 { return 0 }
-    pub fn last_trap(self) -> String { return "" }
 }
 
 fn main() -> i64 {
     let manager = CustomErrorManager {}
-    assert(match manager.on_trap("test") { TrapAction.IsolateTask => true, _ => false })
-    assert_eq(manager.trap_count(), 0)
+    let answer = with (err: manager) { 42 }
+    assert_eq(answer, 42)
     println("custom error manager PASS")
     return 0
 }
@@ -167,7 +164,7 @@ class StdlibPre10HygieneTests(unittest.TestCase):
         cls.l0_sources = {
             path: (package, exports)
             for path, (package, exports, _) in scan_std(ROOT)[0].items()
-            if policy["packages"][".".join(path.parts[:2])]["tier"] == "core"
+            if policy["packages"][".".join(path.parts[:2])]["tier"] == "TIER1_FREEZE"
         }
 
     def test_l0_symbol_budget(self):

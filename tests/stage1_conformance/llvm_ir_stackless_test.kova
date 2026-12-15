@@ -3,8 +3,9 @@ package kova_stage1
 // Copy this file and compiler/llvm_ir_stackless.kova into the same directory
 // before running kova check or kova test.
 import llvm_ir_stackless
+import llvm_ir_lower
 import std.collections.{HashMap, Vec}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 import std.text.{contains}
 
 fn lis_test_vec[T](items: []T) -> Vec[T] {
@@ -111,7 +112,8 @@ fn lis_test_native() -> LisOutput {
     functions.push(lis_test_fn("dispatch", "i64", empty, dispatch, None))
 
     let inferred = lis_infer_stackless_functions(functions)
-    assert_eq(inferred.len(), 4)
+    // select_root may suspend even though it requires stackful fallback.
+    assert_eq(inferred.len(), 5)
     return lis_lower_module("", functions, lis_test_options(false, false)) catch error {
         assert_msg(false, error)
         return LisOutput { ir: "", suspend_sites: Vec[LisSuspendSite].new() }
@@ -195,6 +197,24 @@ fn lis_test_metadata_assertions() {
     assert(records.index_get(1).frame_bytes.is_none())
 }
 
+fn lis_test_cleanup_rejection() {
+    for wasm in [false, true] {
+        let functions = Vec[LisFunction].new()
+        let body = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
+            LisInst.Return(""),
+        ]))])
+        let root = lis_test_fn("guarded", "void", Vec[LisValue].new(), body, Some("guarded"))
+        functions.push(LisFunction { attrs: "\"keel.has_defer\"", ..root })
+        match lis_lower_module("", functions, lis_test_options(wasm, false)) {
+            Ok(_) => { assert_msg(false, "destroy would bypass defer") },
+            Err(reason) => { assert(contains(reason, "deferred cleanup")) },
+        }
+    }
+}
+
+@test("required polls cannot discard armed cleanup on cancellation")
+fn lis_cleanup_test() { lis_test_scope(lis_test_cleanup_rejection) }
+
 fn lis_test_required_rejection() {
     let functions = Vec[LisFunction].new()
     let select_body = lis_test_vec[LisBlock]([lis_test_block("entry", lis_test_vec[LisInst]([
@@ -210,7 +230,7 @@ fn lis_test_required_rejection() {
 }
 
 fn lis_test_scope(test: fn() -> void) {
-    let arena = ArenaMgr.create(67108864)
+    let arena = ArenaMgr.create(ByteSize.b(67108864))
     defer arena.destroy()
     with (mem: arena) { test() }
 }

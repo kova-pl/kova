@@ -10,14 +10,10 @@ trap 'rm -rf "$scratch"' EXIT
 # The compiler searches its installed std first. Use this worktree's sources.
 mkdir "$scratch/bin"
 cp "$compiler" "$scratch/bin/kova"
-compiler_dir=$(dirname "$compiler")
 for bridge in libkeel_llvm_bridge.dylib libkeel_llvm_bridge.so keel_llvm_bridge.dll; do
-    for dir in "$compiler_dir" "$compiler_dir/.."; do
-        if [[ -f "$dir/$bridge" ]]; then
-            cp "$dir/$bridge" "$scratch/bin/"
-            break
-        fi
-    done
+    if [[ -f "$(dirname "$compiler")/$bridge" ]]; then
+        cp "$(dirname "$compiler")/$bridge" "$scratch/bin/"
+    fi
 done
 cp -R "$root/core" "$root/runtime" "$root/std" "$scratch/"
 kova="$scratch/bin/kova"

@@ -52,7 +52,9 @@ fn target_case() {}
 
 test "legacy case" { assert(true) }
 
-@requires(x >= 0)
+fn unrestricted(x: i64) -> i64 { return x }
+
+@requires(x >= 0 && x >= -1)
 @ensures(result >= 0 && result <= 10)
 fn bounded(x: i64) -> i64 { return x }
 
@@ -108,7 +110,7 @@ def check_todo(compiler, directory, environment):
         ('@test("empty", todo: "  ")', "non-empty quoted"),
         ('@test(todo: 3)', "non-empty quoted"),
         ('@test(todo: "one", todo: "two")', "duplicate `todo:`"),
-        ('@fuzz(todo: "production")', "only supported on `@test`"),
+        ('@fuzz(todo: "production")', "`@fuzz` is retired"),
         ('@deprecated(todo: "production")', "only supported on `@test`"),
         ('@todo("production")', "`@todo` is not supported"),
     ):
@@ -141,11 +143,50 @@ def check_ratchet(compiler, directory, environment):
     source.write_text(BASE)
     legacy.write_text("fn original_escape() { unsafe {} }\n")
     contract_only.write_text("@ensures(result >= 0)\nfn nonnegative() -> i64 { return 0 }\n")
+    variants = directory / "variants.kova"
+    linux = '@cfg(target_os: "linux", pointer_width: 64)\n'
+    requires = "@requires(x > 0)\n"
+    ensures = "@ensures(result == x)\n"
+    identity = "fn identity(x: i64) -> i64 { return x }\n"
+    other = '@cfg(target_os: "macos")\n' + requires + ensures + identity
+    variants.write_text(linux + ensures + identity + other)
     git("add", ".")
     git("commit", "-qm", "verification baseline")
     base = git("rev-parse", "HEAD")
     explicit = ("--base-ref", base)
     check(*explicit)
+
+    variants.write_text(linux + requires + ensures + identity + other)
+    check(*explicit, expected="@requires on fn identity")
+    variants.write_text(linux + identity + other)
+    check(*explicit, expected="@ensures on fn identity")
+    variants.write_text('@cfg(pointer_width = 64)\n@cfg(target_os = "linux")\n' + ensures + identity + other)
+    check(*explicit)
+    # A guard change must not hide obligations on any overlapping variant.
+    variants.write_text(requires + ensures + identity)
+    check(*explicit, expected="@requires on fn identity")
+    variants.write_text(ensures + identity + other)
+    check(*explicit)
+    variants.write_text(linux + identity + other)
+    check(*explicit, expected="@ensures on fn identity")
+    # Different OS values are disjoint; contracts on one do not affect the other.
+    variants.write_text(linux + ensures + identity + other.replace(requires, ""))
+    check(*explicit)
+    git("checkout", base, "--", variants.name)
+
+    declaration = "fn unrestricted(x: i64) -> i64 { return x }"
+    source.write_text(BASE.replace(declaration, '@cfg(target_os: "linux")\n@requires(x > 0)\n' + declaration))
+    check(*explicit, expected="@requires on fn ratchet_fixture::unrestricted")
+    source.write_text(BASE)
+
+    moved = directory / "moved.kova"
+    source.write_text(BASE.replace(declaration, "") + "\n// @governance-ack: reviewed source removal\n")
+    moved.write_text("package ratchet_fixture\n@requires(x > 0)\n" + declaration)
+    check(*explicit, expected="@requires on fn ratchet_fixture::unrestricted")
+    moved.write_text(moved.read_text() + "\n// @governance-ack: reviewed destination\n")
+    check(*explicit)
+    moved.unlink()
+    source.write_text(BASE)
 
     removed = BASE.replace('@test("deleted case")\nfn deleted_case() {}\n', "")
     degraded = BASE.replace('@test("green case")', '@test("green case", todo: "known failure")')
@@ -171,7 +212,8 @@ def check_ratchet(compiler, directory, environment):
         (BASE.replace(" && result <= 10", ""), "@ensures"),
         (BASE.replace("fn bounded(x: i64) -> i64 { return x }", "fn renamed_bounded(x: i64) -> i64 { return x }"),
          "@ensures on fn ratchet_fixture::bounded"),
-        (BASE.replace("@requires(x >= 0)", "@requires(x >= -1)"), "@requires"),
+        (BASE.replace("fn unrestricted", "@requires(x > 0)\nfn unrestricted"), "@requires on fn ratchet_fixture::unrestricted"),
+        (BASE.replace("x >= -1)", "x >= -1 && x <= 10)"), "@requires on fn ratchet_fixture::bounded"),
         (BASE.replace("@invariant(self.value >= 0)\n", ""), "@invariant"),
         (BASE + extra_unsafe, "net increase in unsafe"),
         (BASE + "\n@allow(unused_binding)\nfn silenced() {}\n", "net increase in @allow"),
@@ -179,6 +221,15 @@ def check_ratchet(compiler, directory, environment):
     ):
         source.write_text(change)
         check(*explicit, expected=evidence)
+
+    for change in (
+        BASE.replace(" && x >= -1", ""),
+        BASE.replace("@requires(x >= 0 && x >= -1)\n", ""),
+        BASE + "\n@requires(x > 0)\nfn fresh(x: i64) -> i64 { return x }\n",
+        BASE.replace("fn bounded", "@ensures(result == x)\nfn bounded"),
+    ):
+        source.write_text(change)
+        check(*explicit)
 
     source.unlink()
     check(*explicit, expected="deleted_case")

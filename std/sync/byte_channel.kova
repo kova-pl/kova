@@ -2,6 +2,8 @@
 
 package std.sync
 
+import std.time.{Deadline}
+import std.bytes.bytesize.{ByteSize}
 import std.internal.rt.{keel_resource_next_incarnation, keel_task_ambient_cancel}
 import std.mem.{__alloc_state, __free_state}
 import std.internal.sync.{keel_sync_resource_lock, keel_sync_resource_unlock}
@@ -28,7 +30,7 @@ pub enum ByteChanErr {
     Closed,
     Empty,
     Canceled,
-    TimedOut,
+    Timeout,
     QuotaCanceled(u32),
     QuotaTimedOut(u32),
     InvalidReservation,
@@ -76,8 +78,10 @@ impl ByteReservation {
         let ByteReservation { owner: owner, owner_incarnation: incarnation, issued_seq: sequence, .. } = move self
         return byte_release_claim(owner, incarnation, sequence)
     }
+}
 
-    pub fn destroy(move self) -> void {
+impl Drop for ByteReservation {
+    fn drop(move self) -> void {
         match self.release() { Ok(_) => {}, Err(_) => {} };
     }
 }
@@ -192,7 +196,7 @@ fn byte_wait_error(status: i32, held: bool) -> ByteChanErr {
         return if held { ByteChanErr.QuotaCanceled(HOLD_REASON_BYTE_QUOTA_FULL) } else { ByteChanErr.Canceled }
     }
     if status == BYTE_WAIT_TIMED_OUT {
-        return if held { ByteChanErr.QuotaTimedOut(HOLD_REASON_BYTE_QUOTA_FULL) } else { ByteChanErr.TimedOut }
+        return if held { ByteChanErr.QuotaTimedOut(HOLD_REASON_BYTE_QUOTA_FULL) } else { ByteChanErr.Timeout }
     }
     if status == BYTE_WAIT_CLOSED { return ByteChanErr.Closed }
     return ByteChanErr.OverByteQuota(HOLD_REASON_BYTE_QUOTA_FULL)
@@ -228,23 +232,31 @@ impl[T] ByteBoundedChannel[T] {
     }
 
     @must_use("check the byte quota reservation")
-    pub fn try_reserve_bytes(self, payload_bytes: i64) -> Result[ByteReservation, ByteChanErr] {
+    pub fn try_reserve_bytes(self, payload_bytes: ByteSize) -> Result[ByteReservation, ByteChanErr] {
         return self.reserve_claim(payload_bytes, 0, false)
     }
 
     @must_use("check the byte quota reservation")
-    pub fn reserve(self, payload_bytes: i64) -> Result[ByteReservation, ByteChanErr] {
-        return self.reserve_until(payload_bytes, 0)
+    pub fn reserve(self, payload_bytes: ByteSize) -> Result[ByteReservation, ByteChanErr] {
+        return self.reserve_until(payload_bytes, Deadline.none())
     }
 
     // A zero deadline uses the ambient deadline, if any.
     @must_use("check the byte quota reservation")
-    pub fn reserve_until(self, payload_bytes: i64, deadline_ns: i64) -> Result[ByteReservation, ByteChanErr] {
+    pub fn reserve_until(self, payload_bytes: ByteSize, limit: Deadline) -> Result[ByteReservation, ByteChanErr] {
+        let deadline_ns = limit.as_ns()
         return self.reserve_claim(payload_bytes, deadline_ns, true)
     }
 
-    fn reserve_claim(self, payload_bytes: i64, deadline_ns: i64, wait: bool) -> Result[ByteReservation, ByteChanErr] {
-        let bytes = if payload_bytes > 0 { payload_bytes } else { 1 }
+    fn reserve_claim(self, payload_bytes: ByteSize, deadline_ns: i64, wait: bool) -> Result[ByteReservation, ByteChanErr] {
+        let Some(size) = builtin.try_to[i64](payload_bytes.as_bytes()) else {
+            let owner = builtin.lossy_to[usize](self.state)
+            let gate = unsafe { keel_sync_resource_lock(owner) }
+            let closed = byte_state_load(self.state).closed
+            unsafe { keel_sync_resource_unlock(gate) }
+            return Err(if closed { ByteChanErr.Closed } else { ByteChanErr.OverByteQuota(HOLD_REASON_BYTE_QUOTA_FULL) })
+        }
+        let bytes = if size > 0 { size } else { 1 }
         let mask = alignof[T]() - 1
         let address = __alloc_state(sizeof[ByteNode]() + mask + sizeof[T]())
         assert_msg(address != 0, "ByteBoundedChannel node allocation failed")
@@ -278,13 +290,13 @@ impl[T] ByteBoundedChannel[T] {
     }
 
     @must_use("check the channel send result")
-    pub fn try_send(self, payload_bytes: i64, value: T) -> Result[void, ByteChanErr] {
+    pub fn try_send(self, payload_bytes: ByteSize, value: T) -> Result[void, ByteChanErr] {
         let reservation = self.try_reserve_bytes(payload_bytes) catch err { return Err(err) }
         return self.send(reservation, value)
     }
 
     @must_use("check the channel send result")
-    pub fn send_sized(self, payload_bytes: i64, value: T) -> Result[void, ByteChanErr] {
+    pub fn send_sized(self, payload_bytes: ByteSize, value: T) -> Result[void, ByteChanErr] {
         let reservation = try self.reserve(payload_bytes)
         return self.send(reservation, value)
     }
@@ -298,7 +310,7 @@ impl[T] ByteBoundedChannel[T] {
     @must_use("check the channel send result")
     pub fn try_send_reserved(self, move reservation: ByteReservation, value: T) -> Result[i64, ByteChanErr] {
         if reservation.owner != self.state || reservation.owner_incarnation != self.incarnation {
-            reservation.destroy()
+            reservation.drop()
             return Err(ByteChanErr.InvalidReservation)
         }
         let ByteReservation { issued_seq: sequence, .. } = move reservation
@@ -339,7 +351,7 @@ impl[T] ByteBoundedChannel[T] {
 
     pub fn release_reservation(self, move reservation: ByteReservation) -> Result[i64, ByteChanErr] {
         if reservation.owner != self.state || reservation.owner_incarnation != self.incarnation {
-            reservation.destroy()
+            reservation.drop()
             return Err(ByteChanErr.InvalidReservation)
         }
         return reservation.release()
@@ -368,10 +380,11 @@ impl[T] ByteBoundedChannel[T] {
     }
 
     pub fn recv(self) -> Result[T, ByteChanErr] {
-        return self.recv_until(0)
+        return self.recv_until(Deadline.none())
     }
 
-    pub fn recv_until(self, deadline_ns: i64) -> Result[T, ByteChanErr] {
+    pub fn recv_until(self, limit: Deadline) -> Result[T, ByteChanErr] {
+        let deadline_ns = limit.as_ns()
         while true {
             match self.try_recv() {
                 Ok(value) => { return Ok(value) },

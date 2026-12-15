@@ -1,4 +1,4 @@
-import std.mem.{MutIsland, UnsafeCell}
+import std.mem.{ByteSize, MutIsland, UnsafeCell}
 import std.collections.{Deque, HashMap, HashSet, Vec}
 
 enum Text {
@@ -8,38 +8,40 @@ enum Text {
 
 struct Message {
     text: Text,
-    labels: Vec[String],
-    tags: HashMap[String, String],
-    names: HashSet[String],
-    pending: Deque[String],
+    label: String,
 }
 
 fn main() -> i64 {
-    let scratch = MutIsland[i64].create_with_budget(65536, 1)
+    let scratch = MutIsland[i64].create_with_budget(ByteSize.b(65536), 1)
     let result = scratch.with_mut(|root: ref mut i64| -> Message {
         let title = "value allocated in the scratch island: " + "forty two"
-        let labels = Vec[String].new()
-        labels.push("label allocated in scratch: " + "first")
-        let tags = HashMap[String, String].new()
-        let names = HashSet[String].create()
-        let pending = Deque[String].create()
-        let _ = tags.insert("key", title)
-        let _ = names.insert(title)
-        pending.push_back(title)
-        let data = Message { text: Text.Title(title), labels: labels, tags: tags, names: names, pending: pending }
+        let data = Message {
+            text: Text.Title(title),
+            label: "label allocated in scratch: " + "first",
+        }
         let copied = scratch.evacuate(data)
         copied
     })
-    scratch.destroy()
+    scratch.drop()
     let title = match result.text {
         Text.Title(text) => text,
         Text.Missing => "",
     }
     assert_eq(title, "value allocated in the scratch island: forty two")
-    assert_eq(result.labels.index_get(0), "label allocated in scratch: first")
-    assert_eq(result.tags.index_get("key"), title)
-    assert(result.names.contains(title))
-    assert_eq(result.pending.iter_get(0), title)
+    // Unique collections stay in the destination scope. Populate each
+    // with its own copy of the evacuated payload after dropping scratch.
+    let mut labels = Vec[String].new()
+    let mut tags = HashMap[String, String].new()
+    let mut names = HashSet[String].create()
+    let mut pending = Deque[String].new()
+    labels.push(result.label)
+    let _ = tags.insert("key", title + "")
+    let _ = names.insert(title + "")
+    pending.push_back(title + "")
+    assert_eq(labels.index_get(0), "label allocated in scratch: first")
+    assert_eq(tags.index_get("key"), title)
+    assert(names.contains(title))
+    assert_eq(pending.iter_get(0), title)
     let cell = UnsafeCell[i64].create(41)
     cell.set(42)
     assert_eq(cell.get(), 42)

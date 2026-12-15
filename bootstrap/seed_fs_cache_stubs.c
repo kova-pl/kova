@@ -107,9 +107,9 @@ static keel_io_err_t seed_read_at(keel_osfs_t *fs, keel_path_view_t path, uint64
     return (keel_io_err_t)status;
 }
 
-int32_t kova_fs_read(int kind, void *ctx, const keel_path_view_t *name, uint8_t *out, size_t capacity, size_t *size) {
-    if (kind != 0) return KEEL_IO_CLOSED;
-    keel_path_view_t path = *name;
+static keel_io_err_t seed_read_bounded(void *ctx, const char *path_ptr, size_t path_len, uint8_t *out,
+                                       size_t capacity, size_t *size) {
+    keel_path_view_t path = {path_ptr, path_len};
     if (out) {
         size_t actual;
         keel_io_err_t status = seed_read_at(ctx, path, 0, NULL, capacity, &actual);
@@ -117,17 +117,14 @@ int32_t kova_fs_read(int kind, void *ctx, const keel_path_view_t *name, uint8_t 
     }
     return seed_read_at(ctx, path, 0, out, capacity, size);
 }
-int32_t kova_fs_write(int kind, void *ctx, bool ro, const keel_path_view_t *path, const uint8_t *data, size_t size) {
-    (void)kind; (void)ctx; (void)ro; (void)path; (void)data; (void)size; return KEEL_IO_CLOSED;
+static keel_io_err_t write_unavailable(void *ctx, bool ro, const char *path_ptr, size_t path_len,
+                                       const uint8_t *data, size_t size) {
+    (void)ctx; (void)ro; (void)path_ptr; (void)path_len; (void)data; (void)size;
+    return KEEL_IO_CLOSED;
 }
-int32_t kova_fs_remove(int kind, void *ctx, bool ro, const keel_path_view_t *path) {
-    (void)kind; (void)ctx; (void)ro; (void)path; return KEEL_IO_CLOSED;
-}
-int64_t keel_fs_os_write_atomic(int64_t id, const char *path, const char *text) {
-    (void)id; (void)path; (void)text; return KEEL_IO_CLOSED;
-}
-int64_t keel_fs_os_write_bytes_atomic(int64_t id, const char *path, int64_t bytes) {
-    (void)id; (void)path; (void)bytes; return KEEL_IO_CLOSED;
+static keel_io_err_t remove_unavailable(void *ctx, bool ro, const char *path_ptr, size_t path_len) {
+    (void)ctx; (void)ro; (void)path_ptr; (void)path_len;
+    return KEEL_IO_CLOSED;
 }
 
 int64_t keel_osfs_open_handle(const char *root, keel_io_err_t *status) {
@@ -158,16 +155,19 @@ int64_t keel_osfs_open_handle(const char *root, keel_io_err_t *status) {
 }
 keel_osfs_t *keel_osfs_acquire_handle(int64_t id) { return (keel_osfs_t *)(intptr_t)id; }
 void keel_osfs_release_handle(keel_osfs_t *fs) { (void)fs; }
+keel_fs_t keel_osfs_as_fs(keel_osfs_t *fs) {
+    return (keel_fs_t){fs, true, seed_read_bounded, write_unavailable, remove_unavailable};
+}
 keel_io_err_t keel_osfs_read_at_bytes(int64_t fs, const char *path, size_t path_len,
                                       uint64_t offset, uint8_t *out, size_t size, size_t *count) {
     if (!count) return KEEL_IO_OTHER;
     return seed_read_at(keel_osfs_acquire_handle(fs), (keel_path_view_t){path, path_len},
                         offset, out, size, count);
 }
-int64_t keel_fs_os_mkdir_all(int64_t fs, const char *path) {
+keel_io_err_t keel_osfs_mkdir_all(keel_osfs_t *fs, keel_path_view_t path) {
     (void)fs; (void)path; return KEEL_IO_CLOSED;
 }
-int64_t keel_fs_os_remove(int64_t fs, const char *path) {
+keel_io_err_t keel_osfs_remove(keel_osfs_t *fs, keel_path_view_t path) {
     (void)fs; (void)path; return KEEL_IO_CLOSED;
 }
 keel_io_err_t keel_osfs_temp_dir(keel_osfs_t *fs, char *out, size_t capacity) {

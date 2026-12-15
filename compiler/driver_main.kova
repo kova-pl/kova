@@ -30,8 +30,8 @@ extern "C" fn keel_rt_host_getenv(name: String, found: *mut i64) -> String
 
 fn driver_env_get(name: String) -> Option[String] {
     if host_os() != "windows" { return env_get(name) }
-    let slot = Bytes.with_capacity(8) catch { return None }
-    defer slot.destroy()
+    let mut slot = Bytes.try_with_capacity(8) catch { return None }
+    defer slot.drop()
     let found = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
     let value = unsafe { keel_rt_host_getenv(name, found) }
     return if unsafe { *found } != 0 { Some(value) } else { None }
@@ -63,7 +63,7 @@ fn driver_env_set_compat(saved: Vec[DriverSavedEnv], suffix: String, value: Stri
 fn driver_env_restore(saved: Vec[DriverSavedEnv]) {
     let mut i = saved.len()
     while i > 0 { i -= 1; let entry = saved.index_get(i); let _restored = driver_env_write(entry.name, entry.value) }
-    saved.destroy()
+    saved.drop()
 }
 
 fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSavedEnv]) -> Result[DriverCommandPlan, String] {
@@ -170,7 +170,7 @@ pub fn driver_usage() -> String {
         "  cache [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n" +
         "  resources status [--json]\n" +
         "  explain <symbol> [metadata.json]\n" +
-        "  explain --diagnostic <E-code>\n" +
+        "  explain [--diagnostic] <CODE>\n" +
         "  check --format=agent [--diagnostic-page=N|--explain-trace=E-code]\n" +
         "  diff effects <before.analysis.json> <after.analysis.json> [<before-source> <after-source>]\n" +
         "  wasm pack-base --target=<triple> --out <dir>\n" +
@@ -379,9 +379,9 @@ fn driver_header(plan: DriverCommandPlan, services: DriverServices) -> i64 {
     let interface = services.c_interface(plan.inputs.index_get(0)) catch error { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
     let records = interface.records; let exports = interface.exports
     defer {
-        for record in records { let fields = record.fields; fields.destroy() }
-        for function in exports { let params = function.params; params.destroy() }
-        records.destroy(); exports.destroy()
+        for record in records { let fields = record.fields; fields.drop() }
+        for function in exports { let params = function.params; params.drop() }
+        records.drop(); exports.drop()
     }
     let header = driver_emit_c_header(records, exports) catch error { return driver_main_error(plan, services, error, DRIVER_FAILURE) }
     driver_tool_write(plan.output, header) catch error { return driver_main_error(plan, services, error, DRIVER_USAGE) }
@@ -434,7 +434,7 @@ fn driver_external_available(command: String, compiler: String) -> bool {
             if value == "" { continue }
             let separator = if suffix == ".exe" { ";" } else { ":" }
             let paths = split_vec(if key != "PATH" { replace_all(value, ";", separator) } else { value }, separator)
-            defer paths.destroy()
+            defer paths.drop()
             for directory in paths {
                 let candidate = host_path_join(if directory == "" { "." } else { directory }, name)
                 if canonical_file(candidate + suffix) != "" || canonical_file(candidate) != "" { return true }
@@ -557,7 +557,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     }
     if plan.command == "test" && driver_has_option(plan, "--doc") && !driver_has_option(plan, "--json") {
         let report = driver_test_doc_paths(plan.inputs, driver_option(plan, "--compiler") ?? { services.compiler })
-        let diagnostics = Vec[DriverToolDiagnostic].new(); defer diagnostics.destroy()
+        let diagnostics = Vec[DriverToolDiagnostic].new(); defer diagnostics.drop()
         return driver_tool_output(plan, services, report.status, report.output, diagnostics)
     }
     if driver_compile_command(plan.command) {

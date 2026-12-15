@@ -2,7 +2,9 @@
 
 package std.compress
 
-import std.bytes.{Bytes, ByteBuffer}
+import types
+
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{byte_len}
 
@@ -11,44 +13,45 @@ pub enum TarEntryKind {
     Directory,
 }
 
+@unique
 pub struct TarArchiveEntry {
     pub path: String,
-    pub data: ByteBuffer,
+    pub data: Bytes,
     pub mode: i64,
     pub mtime: i64,
     pub kind: TarEntryKind,
 }
 
-impl TarArchiveEntry {
-    pub fn destroy(self) -> void {
-        self.data.destroy()
+impl Drop for TarArchiveEntry {
+    fn drop(move self) -> void {
+        self.data.drop()
     }
 }
 
-fn tar_write_zeros(out: ByteBuffer, count: i64) -> Result[void, CompressErr] {
+fn tar_write_zeros(mut out: Bytes, count: i64) -> Result[void, CompressErr] {
     if count <= 0 {
         return Ok(void)
     }
-    out.reserve(count) catch { return Err(CompressErr.QuotaExceeded) }
+    out.try_reserve(builtin.lossy_to[usize](count)) catch { return Err(CompressErr.QuotaExceeded) }
     let mut i = 0
     while i < count {
-        try buf_push_i64(out, 0)
+        buf_push_i64(mut out, 0)?
         i += 1
     }
     return Ok(void)
 }
 
-fn tar_write_padded_str(out: ByteBuffer, text: String, width: i64) -> Result[void, CompressErr] {
+fn tar_write_padded_str(mut out: Bytes, text: String, width: i64) -> Result[void, CompressErr] {
     let raw = Bytes.from_str(text) catch { return Err(CompressErr.InvalidText) }
-    defer raw.destroy()
+    defer raw.drop()
     let copy_len = if raw.len() < width { raw.len() } else { width }
-    try buf_append_range(out, raw, 0, copy_len)
-    return tar_write_zeros(out, width - copy_len)
+    buf_append_range(mut out, raw.as_slice(), 0, copy_len)?
+    return tar_write_zeros(mut out, width - copy_len)
 }
 
-fn tar_write_octal_field(out: ByteBuffer, mut value: i64, digits: i64) -> Result[void, CompressErr] {
-    let buf = vec_i64_zeros(digits)
-    defer buf.destroy()
+fn tar_write_octal_field(mut out: Bytes, mut value: i64, digits: i64) -> Result[void, CompressErr] {
+    let mut buf = vec_i64_zeros(digits)?
+    defer buf.drop()
     let mut i = digits - 1
     while i >= 0 {
         buf.set(i, 48 + (value & 7))
@@ -57,20 +60,20 @@ fn tar_write_octal_field(out: ByteBuffer, mut value: i64, digits: i64) -> Result
     }
     i = 0
     while i < digits {
-        try buf_push_i64(out, buf.get(i) ?? 48)
+        buf_push_i64(mut out, buf[i])?
         i += 1
     }
-    return buf_push_i64(out, 0)
+    return buf_push_i64(mut out, 0)
 }
 
-fn tar_header_checksum_at(buf: ByteBuffer, hdr_offset: i64) -> i64 {
+fn tar_header_checksum_at(buf: []u8, hdr_offset: i64) -> i64 {
     let mut sum = 0
     let mut i = 0
     while i < 512 {
         let b = if i >= 148 && i < 156 {
             32
         } else {
-            u8_to_i64(buf.at(hdr_offset + i) ?? to_u8(0))
+            u8_to_i64(buf[hdr_offset + i])
         }
         sum += b
         i += 1
@@ -79,7 +82,7 @@ fn tar_header_checksum_at(buf: ByteBuffer, hdr_offset: i64) -> i64 {
 }
 
 fn tar_emit_raw_ustar_header(
-    out: ByteBuffer,
+    mut out: Bytes,
     name: String,
     prefix: String,
     mode: i64,
@@ -88,35 +91,35 @@ fn tar_emit_raw_ustar_header(
     typeflag: i64,
 ) -> Result[void, CompressErr] {
     let hdr_start = out.len()
-    try tar_write_padded_str(out, name, 100)
-    try tar_write_octal_field(out, mode & 0xfff, 7)
-    try tar_write_octal_field(out, 0, 7)
-    try tar_write_octal_field(out, 0, 7)
-    try tar_write_octal_field(out, size, 11)
-    try tar_write_octal_field(out, if mtime < 0 { 0 } else { mtime }, 11)
+    tar_write_padded_str(mut out, name, 100)?
+    tar_write_octal_field(mut out, mode & 0xfff, 7)?
+    tar_write_octal_field(mut out, 0, 7)?
+    tar_write_octal_field(mut out, 0, 7)?
+    tar_write_octal_field(mut out, size, 11)?
+    tar_write_octal_field(mut out, if mtime < 0 { 0 } else { mtime }, 11)?
     // Placeholder 8 spaces for checksum [148..156)
     let mut c = 0
     while c < 8 {
-        try buf_push_i64(out, 32)
+        buf_push_i64(mut out, 32)?
         c += 1
     }
-    try buf_push_i64(out, typeflag)
-    try tar_write_zeros(out, 100) // linkname
+    buf_push_i64(mut out, typeflag)?
+    tar_write_zeros(mut out, 100)? // linkname
     // magic "ustar\0" + version "00"
-    try buf_push_i64(out, 117)
-    try buf_push_i64(out, 115)
-    try buf_push_i64(out, 116)
-    try buf_push_i64(out, 97)
-    try buf_push_i64(out, 114)
-    try buf_push_i64(out, 0)
-    try buf_push_i64(out, 48)
-    try buf_push_i64(out, 48)
-    try tar_write_zeros(out, 64) // uname + gname
-    try tar_write_zeros(out, 16) // devmajor + devminor
-    try tar_write_padded_str(out, prefix, 155)
-    try tar_write_zeros(out, 12)
+    buf_push_i64(mut out, 117)?
+    buf_push_i64(mut out, 115)?
+    buf_push_i64(mut out, 116)?
+    buf_push_i64(mut out, 97)?
+    buf_push_i64(mut out, 114)?
+    buf_push_i64(mut out, 0)?
+    buf_push_i64(mut out, 48)?
+    buf_push_i64(mut out, 48)?
+    tar_write_zeros(mut out, 64)? // uname + gname
+    tar_write_zeros(mut out, 16)? // devmajor + devminor
+    tar_write_padded_str(mut out, prefix, 155)?
+    tar_write_zeros(mut out, 12)?
 
-    let mut csum = tar_header_checksum_at(out, hdr_start)
+    let mut csum = tar_header_checksum_at(out.as_slice(), hdr_start)
     let mut d = 5
     while d >= 0 {
         out.set(hdr_start + 148 + d, to_u8(48 + (csum & 7))) catch { return Err(CompressErr.Malformed) }
@@ -128,7 +131,7 @@ fn tar_emit_raw_ustar_header(
     return Ok(void)
 }
 
-fn tar_format_pax_record(key: String, val: String) -> Result[ByteBuffer, CompressErr] {
+fn tar_format_pax_record(key: String, val: String) -> Result[Bytes, CompressErr] {
     let body = " " + key + "=" + val + "\n"
     let body_len = byte_len(body)
     // Self-referential decimal length `<len> <key>=<val>\n`
@@ -150,9 +153,9 @@ fn tar_format_pax_record(key: String, val: String) -> Result[ByteBuffer, Compres
         total_len += 1
         digits = check_digits
     }
-    let rec = try buf_new_cap(total_len)
-    let dec = vec_i64_zeros(digits)
-    defer dec.destroy()
+    let mut rec = buf_new_cap(total_len)?
+    let mut dec = vec_i64_zeros(digits)?
+    defer dec.drop()
     let mut v = total_len
     let mut i = digits - 1
     while i >= 0 {
@@ -162,27 +165,27 @@ fn tar_format_pax_record(key: String, val: String) -> Result[ByteBuffer, Compres
     }
     i = 0
     while i < digits {
-        buf_push_i64(rec, dec.get(i) ?? 48) catch err {
-            rec.destroy()
+        buf_push_i64(mut rec, dec[i]) catch err {
+            rec.drop()
             return Err(err)
         }
         i += 1
     }
     rec.append_str(body) catch {
-        rec.destroy()
+        rec.drop()
         return Err(CompressErr.QuotaExceeded)
     }
     return Ok(rec)
 }
 
-fn tar_dec_string(mut v: i64) -> String {
+fn tar_dec_string(mut v: i64) -> Result[String, CompressErr] {
     if v <= 0 {
-        return "0"
+        return Ok("0")
     }
-    let b = Bytes.with_capacity(24) catch { return "0" }
-    defer b.destroy()
-    let digits = vec_i64_zeros(24)
-    defer digits.destroy()
+    let mut b = buf_new_cap(24)?
+    defer b.drop()
+    let mut digits = vec_i64_zeros(24)?
+    defer digits.drop()
     let mut n = 0
     while v > 0 {
         digits.set(n, 48 + (v % 10))
@@ -191,18 +194,18 @@ fn tar_dec_string(mut v: i64) -> String {
     }
     let mut i = n - 1
     while i >= 0 {
-        b.push_byte(to_u8(digits.get(i) ?? 48)) catch {}
+        b.push_byte(to_u8(digits[i])) catch { return Err(CompressErr.QuotaExceeded) }
         i -= 1
     }
-    return b.to_str() catch { "0" }
+    let text = b.to_str() catch { return Err(CompressErr.InvalidText) }
+    return Ok(text)
 }
 
 fn tar_is_ascii_only(text: String) -> bool {
-    let raw = Bytes.from_str(text) catch { return false }
-    defer raw.destroy()
+    let raw = text.as_bytes()
     let mut i = 0
     while i < raw.len() {
-        if u8_to_i64(raw.at(i) ?? to_u8(0)) >= 128 {
+        if u8_to_i64(raw[i]) >= 128 {
             return false
         }
         i += 1
@@ -210,35 +213,36 @@ fn tar_is_ascii_only(text: String) -> bool {
     return true
 }
 
+@unique
 pub struct TarWriter {
-    out: ByteBuffer,
-    closed_archive: bool,
+    out: Bytes,
 }
 
 impl TarWriter {
-    pub fn create() -> Result[TarWriter, CompressErr] {
-        return Ok(TarWriter { out: try buf_new_cap(1024), closed_archive: false })
+    pub fn new() -> Result[TarWriter, CompressErr] {
+        return Ok(TarWriter { out: buf_new_cap(1024)? })
     }
 
-    pub fn add_file(mut self, path: String, data: ByteBuffer, mode: i64, mtime: i64) -> Result[TarWriter, CompressErr] {
-        if self.closed_archive {
-            return Err(CompressErr.Malformed)
-        }
-        let safe_path = try validate_safe_archive_path(path)
+    pub fn create() -> Result[TarWriter, CompressErr] {
+        return TarWriter.new()
+    }
+
+    pub fn add_file(mut self, path: String, data: []u8, mode: i64, mtime: i64) -> Result[void, CompressErr] {
+        let safe_path = validate_safe_archive_path(path)?
         let size = data.len()
         let need_pax = byte_len(safe_path) > 100 || !tar_is_ascii_only(safe_path) || size > 8589934591
         if need_pax {
-            let pax_path = try tar_format_pax_record("path", safe_path)
-            defer pax_path.destroy()
+            let mut pax_path = tar_format_pax_record("path", safe_path)?
+            defer pax_path.drop()
             if size > 8589934591 {
-                let pax_size = try tar_format_pax_record("size", tar_dec_string(size))
-                defer pax_size.destroy()
-                try buf_append_range(pax_path, pax_size, 0, pax_size.len())
+                let pax_size = tar_format_pax_record("size", tar_dec_string(size)?)?
+                defer pax_size.drop()
+                buf_append_range(mut pax_path, pax_size.as_slice(), 0, pax_size.len())?
             }
-            try tar_emit_raw_ustar_header(self.out, "PaxHeader/entry", "", 0o644, pax_path.len(), 0, 120) // 'x'
-            try buf_append_range(self.out, pax_path, 0, pax_path.len())
+            tar_emit_raw_ustar_header(mut self.out, "PaxHeader/entry", "", 0o644, pax_path.len(), 0, 120)? // 'x'
+            buf_append_range(mut self.out, pax_path.as_slice(), 0, pax_path.len())?
             let pax_pad = (512 - (pax_path.len() % 512)) % 512
-            try tar_write_zeros(self.out, pax_pad)
+            tar_write_zeros(mut self.out, pax_pad)?
         }
         let short_name = if byte_len(safe_path) <= 100 && tar_is_ascii_only(safe_path) {
             safe_path
@@ -246,60 +250,58 @@ impl TarWriter {
             "pax_entry"
         }
         let ustar_size = if size > 8589934591 { 0 } else { size }
-        try tar_emit_raw_ustar_header(
-            self.out,
+        tar_emit_raw_ustar_header(
+            mut self.out,
             short_name,
             "",
             if mode <= 0 { 420 } else { mode },
             ustar_size,
             mtime,
             48, // '0'
-        )
-        try buf_append_range(self.out, data, 0, size)
+        )?
+        buf_append_range(mut self.out, data, 0, size)?
         let pad = (512 - (size % 512)) % 512
-        try tar_write_zeros(self.out, pad)
-        return Ok(self)
+        tar_write_zeros(mut self.out, pad)?
+        return Ok(void)
     }
 
-    pub fn add_dir(mut self, path: String, mode: i64, mtime: i64) -> Result[TarWriter, CompressErr] {
-        if self.closed_archive {
-            return Err(CompressErr.Malformed)
-        }
+    pub fn add_dir(mut self, path: String, mode: i64, mtime: i64) -> Result[void, CompressErr] {
         let raw = Bytes.from_str(path) catch { return Err(CompressErr.InvalidText) }
-        defer raw.destroy()
-        let safe_dir = try validate_safe_archive_path_range(raw, 0, raw.len(), true)
+        defer raw.drop()
+        let safe_dir = validate_safe_archive_path_range(raw.as_slice(), 0, raw.len(), true)?
         let dir_wire = safe_dir + "/"
         if byte_len(dir_wire) > 100 || !tar_is_ascii_only(dir_wire) {
-            let pax_path = try tar_format_pax_record("path", dir_wire)
-            defer pax_path.destroy()
-            try tar_emit_raw_ustar_header(self.out, "PaxHeader/dir", "", 0o644, pax_path.len(), 0, 120)
-            try buf_append_range(self.out, pax_path, 0, pax_path.len())
+            let mut pax_path = tar_format_pax_record("path", dir_wire)?
+            defer pax_path.drop()
+            tar_emit_raw_ustar_header(mut self.out, "PaxHeader/dir", "", 0o644, pax_path.len(), 0, 120)?
+            buf_append_range(mut self.out, pax_path.as_slice(), 0, pax_path.len())?
             let pax_pad = (512 - (pax_path.len() % 512)) % 512
-            try tar_write_zeros(self.out, pax_pad)
-            try tar_emit_raw_ustar_header(self.out, "pax_dir/", "", if mode <= 0 { 493 } else { mode }, 0, mtime, 53)
+            tar_write_zeros(mut self.out, pax_pad)?
+            tar_emit_raw_ustar_header(mut self.out, "pax_dir/", "", if mode <= 0 { 493 } else { mode }, 0, mtime, 53)?
         } else {
-            try tar_emit_raw_ustar_header(self.out, dir_wire, "", if mode <= 0 { 493 } else { mode }, 0, mtime, 53) // '5'
+            tar_emit_raw_ustar_header(mut self.out, dir_wire, "", if mode <= 0 { 493 } else { mode }, 0, mtime, 53)? // '5'
         }
-        return Ok(self)
+        return Ok(void)
     }
 
-    pub fn finish(mut self) -> Result[ByteBuffer, CompressErr] {
-        if !self.closed_archive {
-            try tar_write_zeros(self.out, 1024)
-            self.closed_archive = true
-        }
-        return Ok(self.out)
-    }
-
-    pub fn destroy(self) -> void {
-        self.out.destroy()
+    pub fn finish(move self) -> Result[Bytes, CompressErr] {
+        let TarWriter { out: move buffer } = move self
+        let mut out = move buffer
+        tar_write_zeros(mut out, 1024)?
+        return Ok(out)
     }
 }
 
-fn tar_block_is_zero(buf: ByteBuffer, offset: i64) -> bool {
+impl Drop for TarWriter {
+    fn drop(move self) -> void {
+        self.out.drop()
+    }
+}
+
+fn tar_block_is_zero(buf: []u8, offset: i64) -> bool {
     let mut i = 0
     while i < 512 {
-        if u8_to_i64(buf.at(offset + i) ?? to_u8(0)) != 0 {
+        if u8_to_i64(buf[offset + i]) != 0 {
             return false
         }
         i += 1
@@ -307,8 +309,8 @@ fn tar_block_is_zero(buf: ByteBuffer, offset: i64) -> bool {
     return true
 }
 
-fn tar_parse_octal_or_base256(buf: ByteBuffer, start: i64, width: i64) -> Result[i64, CompressErr] {
-    let first_byte = u8_to_i64(buf.at(start) ?? to_u8(0))
+fn tar_parse_octal_or_base256(buf: []u8, start: i64, width: i64) -> Result[i64, CompressErr] {
+    let first_byte = u8_to_i64(buf[start])
     if (first_byte & 0x80) != 0 {
         // POSIX/GNU base-256 big-endian non-negative integer
         if (first_byte & 0x40) != 0 {
@@ -320,14 +322,14 @@ fn tar_parse_octal_or_base256(buf: ByteBuffer, start: i64, width: i64) -> Result
             if v > (9223372036854775807 >> 8) {
                 return Err(CompressErr.QuotaExceeded)
             }
-            v = (v << 8) | u8_to_i64(buf.at(start + i) ?? to_u8(0))
+            v = (v << 8) | u8_to_i64(buf[start + i])
             i += 1
         }
         return Ok(v)
     }
     let mut i = start
     let end = start + width
-    while i < end && (u8_to_i64(buf.at(i) ?? to_u8(0)) == 32 || u8_to_i64(buf.at(i) ?? to_u8(0)) == 0) {
+    while i < end && (u8_to_i64(buf[i]) == 32 || u8_to_i64(buf[i]) == 0) {
         i += 1
     }
     if i == end {
@@ -335,7 +337,7 @@ fn tar_parse_octal_or_base256(buf: ByteBuffer, start: i64, width: i64) -> Result
     }
     let mut val = 0
     while i < end {
-        let ch = u8_to_i64(buf.at(i) ?? to_u8(0))
+        let ch = u8_to_i64(buf[i])
         if ch == 0 || ch == 32 {
             break
         }
@@ -346,7 +348,7 @@ fn tar_parse_octal_or_base256(buf: ByteBuffer, start: i64, width: i64) -> Result
         i += 1
     }
     while i < end {
-        let pad = u8_to_i64(buf.at(i) ?? to_u8(0))
+        let pad = u8_to_i64(buf[i])
         if pad != 0 && pad != 32 {
             return Err(CompressErr.Malformed)
         }
@@ -355,38 +357,36 @@ fn tar_parse_octal_or_base256(buf: ByteBuffer, start: i64, width: i64) -> Result
     return Ok(val)
 }
 
-fn tar_extract_header_bytes(buf: ByteBuffer, start: i64, width: i64) -> Result[ByteBuffer, CompressErr] {
+fn tar_extract_header_bytes(buf: []u8, start: i64, width: i64) -> Result[Bytes, CompressErr] {
     let mut stop = start
     let end = start + width
-    while stop < end && u8_to_i64(buf.at(stop) ?? to_u8(0)) != 0 {
+    while stop < end && u8_to_i64(buf[stop]) != 0 {
         stop += 1
     }
-    let sliced = buf.slice(start, stop) catch { return Err(CompressErr.Malformed) }
-    return Ok(sliced)
+    return copy_bytes(buf, start, stop)
 }
 
 // Parses PAX extended header `<len> <key>=<value>\n` records, extracting `path`
 // and `size` overrides and rejecting `linkpath` traversal or malformed records.
 fn tar_parse_pax_records(
-    buf: ByteBuffer,
+    buf: []u8,
     start: i64,
     end: i64,
-) -> Result[(Option[ByteBuffer], i64), CompressErr] {
+) -> Result[(Option[(i64, i64)], i64), CompressErr] {
     let mut pos = start
-    let mut path_override: Option[ByteBuffer] = None
+    let mut path_override: Option[(i64, i64)] = None
     let mut size_override = -1
     while pos < end {
         let rec_start = pos
         let mut rec_len = 0
         let mut digits = 0
         while pos < end {
-            let ch = u8_to_i64(buf.at(pos) ?? to_u8(0))
+            let ch = u8_to_i64(buf[pos])
             if ch == 32 {
                 pos += 1
                 break
             }
             if ch < 48 || ch > 57 || digits > 12 {
-                if let Some(prev) = path_override { prev.destroy() }
                 return Err(CompressErr.Malformed)
             }
             rec_len = rec_len * 10 + (ch - 48)
@@ -395,46 +395,39 @@ fn tar_parse_pax_records(
         }
         let rec_end = rec_start + rec_len
         if digits == 0 || rec_end <= pos || rec_end > end ||
-            u8_to_i64(buf.at(rec_end - 1) ?? to_u8(0)) != 10 {
-            if let Some(prev) = path_override { prev.destroy() }
+            u8_to_i64(buf[rec_end - 1]) != 10 {
             return Err(CompressErr.Malformed)
         }
         let mut eq_pos = pos
-        while eq_pos < rec_end - 1 && u8_to_i64(buf.at(eq_pos) ?? to_u8(0)) != 61 {
+        while eq_pos < rec_end - 1 && u8_to_i64(buf[eq_pos]) != 61 {
             eq_pos += 1
         }
         if eq_pos >= rec_end - 1 {
-            if let Some(prev) = path_override { prev.destroy() }
             return Err(CompressErr.Malformed)
         }
-        let key_buf = buf.slice(pos, eq_pos) catch {
-            if let Some(prev) = path_override { prev.destroy() }
-            return Err(CompressErr.Malformed)
+        let key_buf = copy_bytes(buf, pos, eq_pos)?
+        let key_str = key_buf.to_str() catch {
+            key_buf.drop()
+            return Err(CompressErr.InvalidText)
         }
-        let key_str = key_buf.to_str() catch { "" }
-        key_buf.destroy()
+        key_buf.drop()
 
         let val_start = eq_pos + 1
         let val_end = rec_end - 1
         if key_str == "path" {
-            if let Some(prev) = path_override { prev.destroy() }
-            let pb = buf.slice(val_start, val_end) catch { return Err(CompressErr.Malformed) }
-            path_override = Some(pb)
+            path_override = Some((val_start, val_end))
         } else if key_str == "linkpath" {
             // Validate linkpath even though links are rejected so Tar-Slip payloads fail with UnsafePath
-            let _validated = validate_safe_archive_path_range(buf, val_start, val_end, false) catch err {
-                if let Some(prev) = path_override { prev.destroy() }
-                return Err(err)
-            }
+            let _validated = validate_safe_archive_path_range(buf, val_start, val_end, false)?
         } else if key_str == "size" {
             let mut parsed_sz = 0
             let mut k = val_start
             while k < val_end {
-                let d = u8_to_i64(buf.at(k) ?? to_u8(0))
+                let d = u8_to_i64(buf[k])
                 if d < 48 || d > 57 {
-                    if let Some(prev) = path_override { prev.destroy() }
                     return Err(CompressErr.Malformed)
                 }
+                if parsed_sz > (9223372036854775807 - (d - 48)) / 10 { return Err(CompressErr.QuotaExceeded) }
                 parsed_sz = parsed_sz * 10 + (d - 48)
                 k += 1
             }
@@ -446,7 +439,7 @@ fn tar_parse_pax_records(
 }
 
 pub struct TarReader {
-    archive: ByteBuffer,
+    archive: []u8,
     pos: i64,
     entries_read: i64,
     bytes_unpacked: i64,
@@ -454,7 +447,7 @@ pub struct TarReader {
 }
 
 impl TarReader {
-    pub fn open(archive: ByteBuffer) -> Result[TarReader, CompressErr] {
+    pub fn new(archive: []u8) -> Result[TarReader, CompressErr] {
         if archive.len() < 1024 || archive.len() % 512 != 0 {
             return Err(CompressErr.Malformed)
         }
@@ -467,21 +460,23 @@ impl TarReader {
         })
     }
 
-    pub fn next_entry(mut self, limits: DecompressLimits) -> Result[(TarReader, Option[TarArchiveEntry]), CompressErr] {
+    pub fn open(archive: []u8) -> Result[TarReader, CompressErr] {
+        return TarReader.new(archive)
+    }
+
+    pub fn next_entry(mut self, limits: DecompressLimits) -> Result[Option[TarArchiveEntry], CompressErr] {
         if self.finished {
-            return Ok((self, None))
+            return Ok(None)
         }
-        let mut pax_path_opt: Option[ByteBuffer] = None
+        let mut pax_path_opt: Option[(i64, i64)] = None
         let mut pax_size = -1
 
         while self.pos < self.archive.len() {
             if self.archive.len() - self.pos < 512 {
-                if let Some(p) = pax_path_opt { p.destroy() }
                 return Err(CompressErr.Malformed)
             }
             if tar_block_is_zero(self.archive, self.pos) {
-                if let Some(p) = pax_path_opt {
-                    p.destroy()
+                if let Some(_) = pax_path_opt {
                     return Err(CompressErr.Malformed)
                 }
                 // Require at least one more 512-byte zero block and all trailing blocks zero
@@ -497,125 +492,93 @@ impl TarReader {
                 }
                 self.pos = self.archive.len()
                 self.finished = true
-                return Ok((self, None))
+                return Ok(None)
             }
 
             let hdr_off = self.pos
-            let expected_csum = tar_parse_octal_or_base256(self.archive, hdr_off + 148, 8) catch err {
-                if let Some(p) = pax_path_opt { p.destroy() }
-                return Err(err)
-            }
+            let expected_csum = tar_parse_octal_or_base256(self.archive, hdr_off + 148, 8)?
             if expected_csum != tar_header_checksum_at(self.archive, hdr_off) {
-                if let Some(p) = pax_path_opt { p.destroy() }
                 return Err(CompressErr.ChecksumMismatch)
             }
 
-            let typeflag = u8_to_i64(self.archive.at(hdr_off + 156) ?? to_u8(0))
-            let mode = tar_parse_octal_or_base256(self.archive, hdr_off + 100, 8) catch err {
-                if let Some(p) = pax_path_opt { p.destroy() }
-                return Err(err)
-            }
-            let raw_size = tar_parse_octal_or_base256(self.archive, hdr_off + 124, 12) catch err {
-                if let Some(p) = pax_path_opt { p.destroy() }
-                return Err(err)
-            }
-            let mtime = tar_parse_octal_or_base256(self.archive, hdr_off + 136, 12) catch err {
-                if let Some(p) = pax_path_opt { p.destroy() }
-                return Err(err)
-            }
+            let typeflag = u8_to_i64(self.archive[hdr_off + 156])
+            let mode = tar_parse_octal_or_base256(self.archive, hdr_off + 100, 8)?
+            let raw_size = tar_parse_octal_or_base256(self.archive, hdr_off + 124, 12)?
+            let mtime = tar_parse_octal_or_base256(self.archive, hdr_off + 136, 12)?
 
             let data_off = hdr_off + 512
             let eff_size = if (typeflag == 0 || typeflag == 48) && pax_size >= 0 { pax_size } else { raw_size }
+            if eff_size < 0 || eff_size > self.archive.len() - data_off { return Err(CompressErr.Malformed) }
             let padded_size = eff_size + ((512 - (eff_size % 512)) % 512)
-            if eff_size < 0 || padded_size > self.archive.len() - data_off {
-                if let Some(p) = pax_path_opt { p.destroy() }
+            if padded_size > self.archive.len() - data_off {
                 return Err(CompressErr.Malformed)
             }
 
             // PAX extended header ('x' = 120, 'g' = 103) or GNU LongName ('L' = 76)
             if typeflag == 120 || typeflag == 103 {
                 if eff_size > 65536 {
-                    if let Some(p) = pax_path_opt { p.destroy() }
                     return Err(CompressErr.QuotaExceeded)
                 }
-                let (new_path, new_size) = tar_parse_pax_records(self.archive, data_off, data_off + eff_size) catch err {
-                    if let Some(p) = pax_path_opt { p.destroy() }
-                    return Err(err)
-                }
+                let (new_path, new_size) = tar_parse_pax_records(self.archive, data_off, data_off + eff_size)?
                 if typeflag == 120 {
                     if let Some(np) = new_path {
-                        if let Some(old) = pax_path_opt { old.destroy() }
                         pax_path_opt = Some(np)
                     }
                     if new_size >= 0 {
                         pax_size = new_size
                     }
-                } else if let Some(np) = new_path {
-                    np.destroy()
                 }
                 self.pos = data_off + padded_size
             } else if typeflag == 76 {
                 // GNU LongName ('L')
                 if eff_size <= 0 || eff_size > 4096 {
-                    if let Some(p) = pax_path_opt { p.destroy() }
                     return Err(CompressErr.QuotaExceeded)
                 }
                 let mut str_end = data_off + eff_size
-                if u8_to_i64(self.archive.at(str_end - 1) ?? to_u8(0)) == 0 {
+                if u8_to_i64(self.archive[str_end - 1]) == 0 {
                     str_end -= 1
                 }
-                if let Some(old) = pax_path_opt { old.destroy() }
-                let lb = self.archive.slice(data_off, str_end) catch { return Err(CompressErr.Malformed) }
-                pax_path_opt = Some(lb)
+                pax_path_opt = Some((data_off, str_end))
                 self.pos = data_off + padded_size
             } else {
                 // Reject symlinks ('2'=50), hardlinks ('1'=49), char/block/fifo ('3','4','6')
                 // to enforce KOV-42 `openat2` confinement (`Tar-Slip` symlink breakout defense).
                 if typeflag == 49 || typeflag == 50 {
-                    if let Some(p) = pax_path_opt { p.destroy() }
                     return Err(CompressErr.UnsafePath)
                 }
                 if typeflag != 0 && typeflag != 48 && typeflag != 53 {
-                    if let Some(p) = pax_path_opt { p.destroy() }
                     return Err(CompressErr.Unsupported)
                 }
-                let link_bytes = tar_extract_header_bytes(self.archive, hdr_off + 157, 100) catch err {
-                    if let Some(p) = pax_path_opt { p.destroy() }
-                    return Err(err)
-                }
+                let link_bytes = tar_extract_header_bytes(self.archive, hdr_off + 157, 100)?
                 let has_link = !link_bytes.is_empty()
-                link_bytes.destroy()
+                link_bytes.drop()
                 if has_link {
-                    if let Some(p) = pax_path_opt { p.destroy() }
                     return Err(CompressErr.UnsafePath)
                 }
 
                 self.entries_read += 1
                 if limits.max_entries > 0 && self.entries_read > limits.max_entries {
-                    if let Some(p) = pax_path_opt { p.destroy() }
                     return Err(CompressErr.QuotaExceeded)
                 }
 
                 let is_dir = typeflag == 53
                 let mut safe_path = ""
-                if let Some(pax_buf) = pax_path_opt {
-                    pax_path_opt = None
-                    let validated = validate_safe_archive_path_range(pax_buf, 0, pax_buf.len(), is_dir)
-                    pax_buf.destroy()
-                    safe_path = try validated
+                if let Some(bounds) = pax_path_opt {
+                    let (begin, end) = bounds
+                    safe_path = validate_safe_archive_path_range(self.archive, begin, end, is_dir)?
                 } else {
-                    let name_b = try tar_extract_header_bytes(self.archive, hdr_off, 100)
-                    defer name_b.destroy()
-                    let pref_b = try tar_extract_header_bytes(self.archive, hdr_off + 345, 155)
-                    defer pref_b.destroy()
-                    let full_b = try buf_new_cap(name_b.len() + pref_b.len() + 1)
-                    defer full_b.destroy()
+                    let name_b = tar_extract_header_bytes(self.archive, hdr_off, 100)?
+                    defer name_b.drop()
+                    let pref_b = tar_extract_header_bytes(self.archive, hdr_off + 345, 155)?
+                    defer pref_b.drop()
+                    let mut full_b = buf_new_cap(name_b.len() + pref_b.len() + 1)?
+                    defer full_b.drop()
                     if !pref_b.is_empty() {
-                        try buf_append_range(full_b, pref_b, 0, pref_b.len())
-                        try buf_push_i64(full_b, 47)
+                        buf_append_range(mut full_b, pref_b.as_slice(), 0, pref_b.len())?
+                        buf_push_i64(mut full_b, 47)?
                     }
-                    try buf_append_range(full_b, name_b, 0, name_b.len())
-                    safe_path = try validate_safe_archive_path_range(full_b, 0, full_b.len(), is_dir)
+                    buf_append_range(mut full_b, name_b.as_slice(), 0, name_b.len())?
+                    safe_path = validate_path_buffer(mut full_b, is_dir)?
                 }
 
                 if is_dir && eff_size != 0 {
@@ -624,52 +587,49 @@ impl TarReader {
                 if limits.max_output_bytes < 0 || eff_size > limits.max_output_bytes - self.bytes_unpacked {
                     return Err(CompressErr.QuotaExceeded)
                 }
-                let payload = self.archive.slice(data_off, data_off + eff_size) catch {
-                    return Err(CompressErr.QuotaExceeded)
-                }
+                let payload = copy_bytes(self.archive, data_off, data_off + eff_size)?
                 self.bytes_unpacked += eff_size
                 self.pos = data_off + padded_size
                 let kind = if is_dir { TarEntryKind.Directory } else { TarEntryKind.Regular }
-                return Ok((self, Some(TarArchiveEntry {
+                return Ok(Some(TarArchiveEntry {
                     path: safe_path,
-                    data: payload,
+                    data: move payload,
                     mode: mode,
                     mtime: mtime,
                     kind: kind,
-                })))
+                }))
             }
         }
-        if let Some(p) = pax_path_opt {
-            p.destroy()
+        if let Some(_) = pax_path_opt {
             return Err(CompressErr.Malformed)
         }
         self.finished = true
-        return Ok((self, None))
+        return Ok(None)
     }
 }
 
 pub fn tar_unpack_all_bytes(
-    archive: ByteBuffer,
+    archive: []u8,
     limits: DecompressLimits,
 ) -> Result[Vec[TarArchiveEntry], CompressErr] {
-    let mut reader = try TarReader.open(archive)
-    let entries = Vec[TarArchiveEntry].with_capacity(8)
+    let mut reader = TarReader.open(archive)?
+    let mut entries = Vec[TarArchiveEntry].new()
     while true {
         let step = reader.next_entry(limits) catch err {
-            let mut i = 0
-            while i < entries.len() {
-                if let Some(e) = entries.get(i) {
-                    e.destroy()
-                }
-                i += 1
-            }
-            entries.destroy()
+            while let Some(move e) = entries.pop() { e.drop() }
+            entries.drop()
             return Err(err)
         }
-        let (r2, item_opt) = step
-        reader = r2
-        match item_opt {
-            Some(entry) => { entries.push(entry) },
+        match move step {
+            Some(move entry) => {
+                entries.try_reserve(1) catch {
+                    entry.drop()
+                    while let Some(move e) = entries.pop() { e.drop() }
+                    entries.drop()
+                    return Err(CompressErr.QuotaExceeded)
+                }
+                entries.push(move entry)
+            },
             None => { break },
         }
     }

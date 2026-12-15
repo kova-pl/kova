@@ -5,7 +5,6 @@ import shlex
 import shutil
 import subprocess
 import tempfile
-import time
 import unittest
 
 
@@ -15,27 +14,10 @@ WINDOWS = os.name == "nt"
 KOVA = "kova.exe" if WINDOWS else "kova"
 
 
-def cleanup_directory(directory):
-    # TemporaryDirectory clears read-only files and directories. Windows can
-    # still hold a sharing lock briefly after the child process exits.
-    deadline = time.monotonic() + 5
-    delay = 0.05
-    while True:
-        try:
-            directory.cleanup()
-            return
-        except OSError:
-            remaining = deadline - time.monotonic()
-            if not WINDOWS or remaining <= 0:
-                raise
-            time.sleep(min(delay, remaining))
-            delay = min(delay * 2, 0.2)
-
-
 class CliTest(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory(prefix="kova-cli-")
-        self.addCleanup(cleanup_directory, directory)
+        self.addCleanup(directory.cleanup)
         self.work = Path(directory.name).resolve()
 
     @classmethod
@@ -55,7 +37,7 @@ class LinkArgsTest(CliTest):
     @classmethod
     def setUpClass(cls):
         directory = tempfile.TemporaryDirectory(prefix="kova-sdk-test-")
-        cls.addClassCleanup(cleanup_directory, directory)
+        cls.addClassCleanup(directory.cleanup)
         work = Path(directory.name).resolve()
         dist = work / "dist"
         cls.env = os.environ.copy()
@@ -70,7 +52,7 @@ class LinkArgsTest(CliTest):
             package = ["bash", ROOT / "scripts/package_release.sh"]
         log = work / "package.log"
         with log.open("w", encoding="utf-8") as stream:
-            proc = subprocess.run([*package, BUILD, "0.4.7"], cwd=work, env=package_env,
+            proc = subprocess.run([*package, BUILD, "0.5.0"], cwd=work, env=package_env,
                                   stdout=stream, stderr=subprocess.STDOUT, timeout=300)
         if proc.returncode:
             tail = "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-80:])
@@ -168,7 +150,17 @@ class PerfHintsTest(CliTest):
         return self.run_command([BUILD / KOVA, "lint", source, "--no-baseline", *args], cwd=self.work)
 
     def warnings(self, source, *args):
-        return json.loads(self.lint(source, *args))["warnings"]
+        if "--format=agent" not in args:
+            return json.loads(self.lint(source, *args))["warnings"]
+        warnings = []
+        for page in range(1, 100):
+            output = self.lint(source, *args, f"--diagnostic-page={page}")
+            self.assertLessEqual(len(output.encode()), 1024)
+            report = json.loads(output)
+            warnings.extend(report["warnings"])
+            if not report["more"]:
+                return warnings
+        self.fail("lint pagination did not terminate")
 
     def test_scoped_update_preserves_imported_perf_acknowledgment(self):
         imported = self.write("shared.kova", """package shared
@@ -223,6 +215,8 @@ pub fn exercise(value: Huge, exact: Boundary, addr: i64) -> i64 {
         findings = [item for item in self.warnings(source, "--perf-hints", "--format=agent")
                     if item["code"].startswith("KOV-PERF-")]
         self.assertEqual({item["code"] for item in findings}, {"KOV-PERF-001", "KOV-PERF-002", "KOV-PERF-003"})
+        self.assertTrue(all(item["id"] and item["col"] > 0 and item["file"].endswith(source.name)
+                            for item in findings))
         by_line = source.read_text(encoding="utf-8").splitlines()
         reported = [by_line[item["line"] - 1].strip() for item in findings]
         for fragment in ("fn hot(", "fn inspect(", "take(identity(", "ptr_store[Huge]", "ptr_load[Huge]"):
@@ -232,7 +226,9 @@ pub fn exercise(value: Huge, exact: Boundary, addr: i64) -> i64 {
         self.assertIn("[hint: Pass a ref", self.lint(source, "--perf-hints", "--ai-hints"))
 
     def test_deferred_call_inside_loop_is_hot(self):
-        source = self.write("deferred.kova", """struct Huge { words: [20]i64 }
+        directory = Path("long_component_" * 4) / "diagnostics"
+        (self.work / directory).mkdir(parents=True)
+        source = self.write(directory / "obs_readonly_router.kova", """struct Huge { words: [20]i64 }
 fn consume(value: Huge) -> void { }
 pub fn exercise(value: Huge) -> void {
     for i in 0..3 {
@@ -241,7 +237,8 @@ pub fn exercise(value: Huge) -> void {
 }
 """)
         findings = self.warnings(source, "--perf-hints", "--format=agent")
-        self.assertTrue(any(item["code"] == "KOV-PERF-001" and item["line"] == 5 for item in findings), findings)
+        item = next(item for item in findings if item["code"] == "KOV-PERF-001" and item["line"] == 5)
+        self.assertEqual(item["file"].replace("\\", "/"), "…/diagnostics/obs_readonly_router.kova")
 
     def test_sixty_four_byte_copies_only_trigger_the_parameter_rule(self):
         source = self.write("small.kova", """struct Small { words: [8]i64 }

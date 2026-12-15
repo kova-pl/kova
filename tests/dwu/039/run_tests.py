@@ -77,7 +77,7 @@ def render_array(name: str, values: list[int]) -> str:
 def text_encoder(name: str, length: int) -> str:
     return f"""fn {name}(codes: [{length}]i64, offset: i64, count: i64) -> Result[String, BytesErr] {{
     let buffer = try Bytes.new()
-    defer buffer.destroy()
+    defer buffer.drop()
     let mut index = 0
     while index < count {{
         let code = codes[offset + index]
@@ -309,7 +309,7 @@ EDGE_SOURCE = r"""import std.unicode.text.{
 }
 import std.text.{byte_slice}
 import std.fmt.{Buf}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 extern "C" fn keel_rt_audit_alloc_total() -> i64
 extern "C" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
@@ -449,7 +449,7 @@ fn main() -> i64 {
     }
     require(cursor.offset() == 0, "cursor offset stays stable")
 
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     let evacuated = with (mem: scratch) {
         let island_text = "a" + acute + "b" + acute + "cdefghijklmnopqrstuvwxyz"
         require(scratch.used() > 0, "cursor input lives in scratch arena")

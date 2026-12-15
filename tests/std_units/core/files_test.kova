@@ -1,0 +1,62 @@
+package tests.std_units.core
+
+import std.bytes.bytesize.{ByteSize}
+import std.fs.{ScopedTempFile, read_to_string, write_bytes, write_string}
+import std.fs.capability.{FsErr}
+
+@test("whole-file helpers replace text and preserve arbitrary bytes")
+fn files() {
+    let file = ScopedTempFile.new(".") catch { assert(false); return }
+    defer file.close()
+    let path = file.relative_path()
+    write_string(path, "café") catch { assert(false); return }
+    assert_eq(read_to_string(path) catch { assert(false); return }, "café")
+    let binary: [3]u8 = [1, 0, 255]
+    write_bytes(path, binary[..]) catch { assert(false); return }
+    let actual = file.read_bytes(ByteSize.b(3)) catch { assert(false); return }
+    defer actual.drop()
+    assert(actual.len() == 3 && actual.as_slice()[1] == 0 && actual.as_slice()[2] == 255)
+}
+
+@test("NUL in a filename or directory cannot redirect a file operation")
+fn reject_nul_paths() {
+    let file = ScopedTempFile.new(".") catch { assert(false); return }
+    defer file.close()
+    let path = file.relative_path()
+    file.write_atomic("safe") catch { assert(false); return }
+    let bad = path + "\0suffix"
+    let replacement = "lost"
+    let Err(bytes_err) = write_bytes(bad, replacement.as_bytes()) else { assert(false); return }
+    assert(bytes_err == FsErr.InvalidPath)
+    let Err(text_err) = write_string(bad, "lost") else { assert(false); return }
+    assert(text_err == FsErr.InvalidPath)
+    let Err(read_err) = read_to_string(bad) else { assert(false); return }
+    assert(read_err == FsErr.InvalidPath)
+    let Err(dir_err) = write_string(".\0suffix/" + path, "lost") else { assert(false); return }
+    assert(dir_err == FsErr.InvalidPath)
+    assert_eq(read_to_string(path) catch { assert(false); return }, "safe")
+}
+
+@test("atomic text writes preserve bytes after NUL")
+fn write_nul_text() {
+    let file = ScopedTempFile.new(".") catch { assert(false); return }
+    defer file.close()
+    write_string(file.relative_path(), "a\0b") catch { assert(false); return }
+    let actual = file.read_bytes(ByteSize.b(3)) catch { assert(false); return }
+    defer actual.drop()
+    let bytes = actual.as_slice()
+    assert(bytes.len() == 3 && bytes[0] == 97 && bytes[1] == 0 && bytes[2] == 98)
+}
+
+@test("text reads validate multibyte UTF-8")
+fn validate_text() {
+    let file = ScopedTempFile.new(".") catch { assert(false); return }
+    defer file.close()
+    let path = file.relative_path()
+    write_string(path, "你好🌍") catch { assert(false); return }
+    assert_eq(read_to_string(path) catch { assert(false); return }, "你好🌍")
+    let truncated: [3]u8 = [97, 240, 159]
+    write_bytes(path, truncated[..]) catch { assert(false); return }
+    let Err(err) = read_to_string(path) else { assert(false); return }
+    assert(err == FsErr.InvalidData)
+}

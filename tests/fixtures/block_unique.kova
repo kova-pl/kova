@@ -1,0 +1,86 @@
+import std.mem.{Block, BlockErr, BufferBuilder}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+fn allocations() -> i64 { return unsafe { keel_rt_audit_alloc_total() } }
+
+fn round_trip() -> Result[void, BlockErr] {
+    let start = allocations()
+    let mut empty = Block[i64].new()
+    try empty.map_in_place(|x: i64| -> i64 { return x + 1 })
+    let frozen = try (move empty).freeze()
+    assert(frozen.is_empty())
+    let thawed = (move frozen).try_thaw() catch original {
+        return Err(BlockErr.SharedThawForbidden)
+    }
+    assert(thawed.is_empty())
+    assert_eq(allocations(), start)
+
+    let mut builder = try BufferBuilder[i64].with_ids(42, 7, 3, 64)
+    try builder.write_next(-9)
+    try builder.write_next(0)
+    try builder.write_next(20000000000)
+    let before = allocations()
+    let mut block = try (move builder).finish()
+    assert_eq(block.alloc_id(), 42)
+    assert_eq(block.owner_pool_id(), 7)
+    try block.map_in_place(|x: i64| -> i64 { return x * 2 + 1 })
+    let shared = try (move block).freeze()
+    assert_eq(allocations(), before)
+    assert_eq(shared.len(), 3)
+    assert_eq(shared.alignment(), 64)
+    assert_eq(shared.alloc_id, 42)
+    assert_eq(shared.owner_pool_id, 7)
+    assert_eq(try shared.get(0), -17)
+    assert_eq(try shared.get(1), 1)
+    assert_eq(try shared.get(2), 40000000001)
+    return Ok(void)
+}
+
+@unique
+struct Ticket { id: i64 }
+
+impl Drop for Ticket {
+    fn drop(move self) -> void { println(f"drop {self.id}") }
+}
+
+struct Entry { ticket: Ticket }
+
+fn entry(id: i64) -> Entry { return Entry { ticket: Ticket { id: id } } }
+
+fn teardown() -> Result[void, BlockErr] {
+    {
+        let mut partial = try BufferBuilder[Entry].new(2, 8)
+        try partial.write_next(entry(1))
+    }
+    {
+        let mut partial = try BufferBuilder[Entry].new(2, 8)
+        try partial.write_next(entry(2))
+        assert((move partial).finish().is_err())
+    }
+    {
+        let mut builder = try BufferBuilder[Entry].new(1, 8)
+        try builder.write_next(entry(3))
+        assert(builder.write_next(entry(4)).is_err())
+        let mut block = try (move builder).finish()
+        try block.set(0, entry(5))
+        assert(block.set(1, entry(6)).is_err())
+    }
+    {
+        let mut builder = try BufferBuilder[Entry].new(2, 64)
+        try builder.write_next(entry(7))
+        try builder.write_next(entry(8))
+        let block = try (move builder).finish()
+        let shared = try (move block).freeze()
+        let last = try shared.slice(1, 1)
+        assert(!(move shared).release())
+        assert_eq(last.ref_count(), 1)
+        println("last slice")
+    }
+    return Ok(void)
+}
+
+fn main() {
+    round_trip() catch { assert(false) }
+    teardown() catch { assert(false) }
+}

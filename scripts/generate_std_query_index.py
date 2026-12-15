@@ -1,24 +1,24 @@
 """Compile the public std surface into the versioned kova query index."""
 
 import argparse
-from collections import defaultdict
-from dataclasses import dataclass
-import hashlib
+from collections import Counter, defaultdict
+from math import log
+from dataclasses import dataclass, replace
+import struct
 import json
 from pathlib import Path
 import re
 import tempfile
 
+from std_visibility import PRIVATE_STD
 from audit_std_core_boundaries import keel_imports, mask_keel_source
-from generate_std_capability_index import import_paths, signatures_in_module
+from generate_std_capability_index import EXPERIMENTAL_PACKAGE, import_paths, signatures_in_module
 
 
 CARD_LIMIT = 450
 SCHEMA_VERSION = 2
 PACKAGE_LINE = re.compile(r"(?m)^package\s+((?:std|x)(?:\.[A-Za-z_]\w*)+)[ \t]*$")
 PRIVATE_NAME = re.compile(r"\b_\w*\b(?!\s*:)")
-# The compiler reserves std.contracts alongside std.internal for trusted sources.
-PRIVATE_CONTRACT = re.compile(r"\bstd\.contracts\b")
 TOKEN = re.compile(
     r"(?P<attribute>@[A-Za-z_]\w*)"
     r"|(?P<visibility>\bpub\s+(?:extern\s+)?|\bextern\s+(?:pub\s+)?)?"
@@ -36,7 +36,7 @@ ALIASES = {
     "anyhow": "std.err.AnyError",
     "hashmap": "std.collections.HashMap",
     "vec": "std.collections.Vec",
-    "regex": "std.text.Regex",
+    "regex": "std.regex.Regex",
     "json": "std.json.JsonBuilder",
     "http": "std.http.HttpClient",
     "tcplistener": "std.net.TcpListener",
@@ -58,14 +58,14 @@ EXAMPLES = {
     "std.mem.SharedBuffer":
         'fn share(buf: SharedBuffer[u8]) -> SharedBuffer[u8] { return buf.retain() }',
     "std.err.AnyError": 'fn report() -> AnyError { return AnyError.msg("missing configuration") }',
-    "std.collections.HashMap": 'let map = HashMap[String, i64].new(); defer map.destroy()',
-    "std.collections.Vec": 'let values = Vec[i64].new(); defer values.destroy()',
-    "std.text.Regex": 'let re = Regex.compile("a+") catch { return }',
+    "std.collections.HashMap": 'let map = HashMap[String, i64].new(); defer map.drop()',
+    "std.collections.Vec": 'let values = Vec[i64].new(); defer values.drop()',
+    "std.regex.Regex": 'let re = Regex.compile("a+") catch { return }; defer re.drop()',
     "std.json.JsonBuilder": 'let mut json = JsonBuilder.new(); defer json.close()',
     "std.http.HttpClient":
         'fn fetch() -> i64 { let r = HttpClient.get_url("http://localhost/") catch { return 0 }; return r.status }',
     "std.net.TcpListener": 'let mut s = TcpListener.bind("127.0.0.1", 0) catch { return }; defer s.close()',
-    "std.fs.File": 'fn read(file: File) -> i64 { let b = file.read(64) catch { return 0 }; return b.len() }',
+    "std.fs.File": 'fn read(mut file: File, dst: []mut u8) -> usize { return file.read(dst) catch { return 0 } }',
 }
 PREFERRED_MEMBERS = {
     "std.collections.HashMap": ("insert", "get", "remove"),
@@ -79,7 +79,7 @@ PREFERRED_MEMBERS = {
     "std.sync.Mutex": ("with_lock", "update", "replace"),
     "std.task.TaskMgr": ("spawn", "join", "isolated"),
 }
-CLEANUP = ("destroy", "close", "release", "dispose", "deinit", "teardown", "abort")
+CLEANUP = ("drop", "destroy", "close", "release", "dispose", "deinit", "teardown", "abort")
 FACTORIES = ("new", "create", "open", "bind", "connect", "compile", "msg", "parse", "with_capacity")
 
 
@@ -88,10 +88,20 @@ class Export:
     owner: str
     name: str
     kind: str
-    signature: str
+    declaration: str
     trait: str = ""
     file: str = ""
     line: int = 1
+    experimental: bool = False
+    unique: bool = False
+    annotations: tuple[str, ...] = ()
+
+    def render_signature(self, prefix=""):
+        return " ".join((*self.annotations, prefix + self.declaration))
+
+    @property
+    def signature(self):
+        return self.render_signature()
 
 
 def compact(text):
@@ -99,7 +109,7 @@ def compact(text):
 
 
 def public_text(text):
-    return not (PRIVATE_NAME.search(text) or re.search(r"\bstd\.internal\b", text) or PRIVATE_CONTRACT.search(text)
+    return not (PRIVATE_NAME.search(text) or PRIVATE_STD.search(text)
                 or re.search(r'\bextern\s+"C"', text) or "@internal" in text)
 
 
@@ -194,14 +204,19 @@ def scan_exports(source, masked, file=""):
     index = 0
     internal = False
     hidden = False
+    experimental = False
     forbidden = set()
     exports = set()
     owner = trait = ""
     fields = False
+    attributes = []
     while match := TOKEN.search(masked, index):
         index = match.end()
         if match["attribute"]:
+            if match[0] in {"@io", "@pure", "@unsafe", "@must_use", "@unique"}:
+                attributes.append(match[0])
             internal |= match[0] == "@internal"
+            experimental |= match[0] == "@experimental"
             suffix = re.match(r"\s*\(", masked[index:])
             if suffix:
                 end = balanced_end(masked, index + suffix.end() - 1)
@@ -241,7 +256,8 @@ def scan_exports(source, masked, file=""):
                 if owner:
                     signature = signature.removeprefix("pub ").removeprefix("fn ")
                 exports.add(Export(owner, name, "method" if owner else kind, signature, trait, file,
-                                   source.count("\n", 0, match.start()) + 1))
+                                   source.count("\n", 0, match.start()) + 1, experimental, "@unique" in attributes,
+                                   tuple(attributes) if kind == "fn" else ()))
                 if masked[end:end + 1] == "{":
                     if kind == "enum":
                         exports.update(enum_variants(source, masked, end, name, file))
@@ -249,8 +265,10 @@ def scan_exports(source, masked, file=""):
                         fields = kind == "struct"
                         owner, trait = name, "" if fields else name
                         index += 1
+        attributes.clear()
         internal = False
         hidden = False
+        experimental = False
     return exports, forbidden
 
 
@@ -264,21 +282,27 @@ def restricted_bindings(masked):
     return names
 
 
-def scan_std(root):
+def scan_std(root, experimental_modules=None):
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
     sources, modules = {}, {}
     forbidden = defaultdict(set)
+    for symbol in policy.get("query_excluded_symbols", []):
+        package, name = symbol.rsplit(".", 1)
+        forbidden[package].add(name)
     restricted = {}
+    experimental_packages = set()
     for path in sorted(path for scope in ("std", "x") for path in (root / scope).rglob("*.kova")):
         relative = path.relative_to(root)
         package = ".".join(relative.parts[:2])
-        if package not in policy["packages"] or not public_text(package):
+        if policy["packages"].get(package, {}).get("tier", "INTERNAL_ONLY") == "INTERNAL_ONLY" or not public_text(package):
             continue
         source = path.read_text(encoding="utf-8")
         masked = mask_keel_source(source)
         declared = PACKAGE_LINE.search(masked)
-        if not declared or not public_text(declared[1]):
+        if not declared or policy.get("query_files", {}).get(relative.as_posix()) != declared[1] or not public_text(declared[1]):
             continue
+        if policy["packages"][package]["tier"] == "STD_EXPERIMENTAL" or EXPERIMENTAL_PACKAGE.search(masked):
+            experimental_packages.add(declared[1])
         exports, hidden = scan_exports(source, masked, relative.as_posix())
         forbidden[declared[1]].update(hidden)
         restricted[relative] = restricted_bindings(masked)
@@ -291,13 +315,18 @@ def scan_std(root):
         exports.difference_update({
             e for e in exports
             if e.owner in excluded or e.trait in excluded or e.name in excluded
-            or excluded.intersection(re.findall(r"[A-Za-z_]\w*", e.signature))
+            or excluded.intersection(re.findall(r"[A-Za-z_]\w*", re.sub(r"\b\w+\s*:(?!:)", "", e.signature)))
         })
+        if package in experimental_packages:
+            sources[relative] = (package, {replace(e, experimental=True) for e in exports}, sources[relative][2])
+    if experimental_modules is not None:
+        experimental_modules.update(module for module, path in modules.items()
+                                    if sources[path][0] in experimental_packages)
     return sources, modules
 
 
-def public_modules(root):
-    sources, modules = scan_std(root)
+def public_modules(root, experimental_modules=None):
+    sources, modules = scan_std(root, experimental_modules)
     exports = {}
     canonical = {}
     for module, entry in sorted(modules.items(), key=lambda item: (item[0].count("."), item[0])):
@@ -338,12 +367,13 @@ BUILTINS = set("String bool i8 i16 i32 i64 isize u8 u16 u32 u64 usize f32 f64".s
 PRIORITY = [
     "std.collections.Vec", "std.collections.HashMap", "std.collections.HashSet", "std.collections.Deque",
     "std.json.JsonBuilder", "std.json.JsonCursor", "std.http.HttpClient", "std.http.HttpResponse",
-    "std.regex.RxRegex",
+    "std.regex.Regex", "std.io.Reader", "std.io.Writer", "std.io.read_exact", "std.io.write_all",
+    "std.err.AnyError", "std.task.TaskScope",
 ]
 HINTS = {
     "string": "std.text", "option": "std.collections.Vec.get", "result": "std.err.AnyError",
     "box": "std.collections.cmap.swap_box.SwapBox", "rwlock": "std.sync.rwlock.RwLock", "duration": "std.time.Duration",
-    "path": "std.path.components.PathBuf", "command": "std.os.Command", "vec.lenght": "Vec.len",
+    "path": "std.path.components.PathBuf", "command": "std.process.Cmd", "vec.lenght": "Vec.len",
 }
 
 
@@ -353,12 +383,17 @@ def type_card(symbol, export, members, import_line, example=None, preferred=""):
     by_name = {member.name: member for member in methods}
     primary = next((by_name[name] for name in FACTORIES if name in by_name), None)
     clean = next((name for name in CLEANUP if name in by_name), None)
+    cleanup = None
+    if clean:
+        cleanup = f"defer .{clean}()"
+        if clean != "drop":
+            cleanup += " (no using let)"
     if export.kind != "trait":
         example = example or EXAMPLES.get(symbol) or fallback_example(export, methods)
     card = {
         "import": import_line,
-        "constructor": f"{export.name}.{primary.signature}" if primary else None,
-        "cleanup": f"Cleanup: defer .{clean}() ('using let' is unavailable)" if clean else None,
+        "constructor": primary.render_signature(export.name + ".") if primary else None,
+        "cleanup": cleanup,
         "example": example,
         "total_members": len(methods),
         "members": [],
@@ -380,7 +415,7 @@ def type_card(symbol, export, members, import_line, example=None, preferred=""):
             card["constructor"] = None
         else:
             raise ValueError(f"Type-Card for {symbol} exceeds {CARD_LIMIT} bytes")
-    return card, [m.signature for m in candidates], fields
+    return card, [m.signature for m in candidates], fields, primary
 
 
 def result(module, export, members=(), example=None, preferred="", imported=None):
@@ -388,10 +423,15 @@ def result(module, export, members=(), example=None, preferred="", imported=None
     symbol = f"{module}.{name}"
     import_line = f"import {module}.{{{imported or name}}}"
     row = {"symbol": symbol, "kind": export.kind, "module": module, "scope": module.split(".")[0],
+           "stability": "x" if module.startswith("x.") else "experimental" if export.experimental else "stable",
            "file": export.file, "line": export.line}
+    row["_ownership"] = ("unique" if export.unique else "shared_handle" if name in
+                         {"SharedBuffer", "Channel", "Mutex", "RwLock", "TaskMgr"} else "value")
     if export.kind in {"struct", "enum", "trait"}:
-        row["card"], row["_members"], row["_fields"] = type_card(
+        row["card"], row["_members"], row["_fields"], primary = type_card(
             symbol, export, members, import_line, example, preferred)
+        if primary:
+            row["_constructor"] = primary.declaration
     else:
         row.update(signature=export.signature, **{"import": import_line})
         if export.owner:
@@ -402,7 +442,8 @@ def result(module, export, members=(), example=None, preferred="", imported=None
 def render(row):
     card = row.get("card")
     if not card:
-        lines = [row["symbol"], row.get("import"), row.get("signature")]
+        # query_record prepends the symbol from the first field of the JSON row.
+        lines = [row.get("import"), row.get("signature")]
     else:
         lines = [card["import"], card["constructor"], card["cleanup"], *card["members"],
                  *card["fields"], card["example"]]
@@ -412,7 +453,7 @@ def render(row):
 def rank(row):
     symbol = row["symbol"]
     priority = PRIORITY.index(symbol) if symbol in PRIORITY else len(PRIORITY)
-    return priority, row["kind"] not in TYPE_KINDS, symbol.count("."), symbol
+    return row["stability"] != "stable", priority, row["kind"] not in TYPE_KINDS, symbol.count("."), symbol
 
 
 def build_rows(root):
@@ -420,8 +461,9 @@ def build_rows(root):
     implementations = defaultdict(list)
     suggestions = defaultdict(set)
     policy = json.loads((root / "contracts/std_core_manifest.json").read_text(encoding="utf-8"))
-    core = {name for name, package in policy["packages"].items() if package["tier"] == "core"}
-    modules = public_modules(root)
+    core = {name for name, package in policy["packages"].items() if package["tier"] == "TIER1_FREEZE"}
+    experimental_modules = set()
+    modules = public_modules(root, experimental_modules)
     declarations = {}
     owners = defaultdict(set)
     entries = sorted({pair for entries in modules.values() for pair in entries})
@@ -442,15 +484,23 @@ def build_rows(root):
         candidates = owners.get(export.owner, set())
         if module not in candidates and len(candidates) == 1:
             module, = candidates
-        if export.trait and export.trait not in traits:
-            continue
         primitive = export.owner in BUILTINS and bool(export.trait)
         if module not in candidates and not primitive:
             continue
+        if export.trait and export.trait not in traits:
+            # Built-in Drop has no importable std trait. Show its method on
+            # the owner card without creating a separate trait lookup.
+            if export.trait == "Drop" and export.name == "drop":
+                members[f"{module}.{export.owner}"].append(export)
+            continue
+        parent = declarations.get(f"{module}.{export.owner}")
+        if parent:
+            export = replace(export, experimental=export.experimental or parent[1].experimental, unique=parent[1].unique)
         row = result(module, export, imported=export.trait if primitive else export.owner)
         if export.trait and export.owner != export.trait:
             key = f"i:{module}.{export.trait}.{export.owner}".lower()
-            implementations[key].append(row)
+            for lookup in (key, f"i:{export.trait}.{export.owner}".lower(), f"i:{export.trait}".lower()):
+                implementations[lookup].append(row)
         symbol = f"{module}.{export.owner}"
         members[symbol].append(export)
         short = f"{export.owner}.{export.name}"
@@ -470,8 +520,14 @@ def build_rows(root):
         for key in {*words(export.name), " ".join(words(export.name))}:
             keywords[key][symbol] = row
         for member in members[symbol]:
+            if member.trait == "Drop":
+                continue
             for key in words(member.name):
                 keywords[key].setdefault(symbol, row)
+
+    def module_row(package):
+        return {"symbol": package, "kind": "module", "module": package, "scope": "std",
+                "stability": "experimental" if package in experimental_modules else "stable"}
 
     for module, entries in modules.items():
         paths = sorted({f"{owner}.{e.owner or e.name}" for owner, e in entries} & cards.keys())
@@ -493,7 +549,7 @@ def build_rows(root):
                 exact[f"{alias}.{member.name.lower()}"].update(exact[key])
         if package in core:
             for key in words(module.removeprefix("std.")):
-                summary[key][package] = {"symbol": package, "kind": "module", "module": package, "scope": "std"}
+                summary[key][package] = module_row(package)
 
     for key, matches in keywords.items():
         for row in matches.values():
@@ -501,12 +557,15 @@ def build_rows(root):
             if package in core:
                 if package not in modules:
                     package = row["module"]
-                summary[key][package] = {"symbol": package, "kind": "module", "module": package, "scope": "std"}
+                summary[key][package] = module_row(package)
 
     for alias, symbol in ALIASES.items():
         if symbol not in cards:
             raise ValueError(f"Rosetta alias {alias!r} cannot import {symbol}")
-        exact[alias] = {symbol: cards[symbol]}
+        if alias in {"json", "http", "regex"}:
+            exact[alias].update(domains[alias])
+        else:
+            exact[alias] = {symbol: cards[symbol]}
     parser = (root / "compiler/parser.kova").read_text(encoding="utf-8")
     for word, (symbol, example) in COMPILER_SURFACE.items():
         if f'at_kw(st, "{word}")' not in parser or ALIASES.get(word) != symbol:
@@ -514,7 +573,7 @@ def build_rows(root):
         module, export = declarations[symbol]
         exact[word] = {symbol: result(module, export, members[symbol], example, preferred="recv")}
 
-    rows = dict(implementations)
+    rows = {key: sorted(group, key=rank) for key, group in implementations.items()}
     for prefix, table in (("e", exact), ("d", domains), ("a", keywords), ("l", summary), ("t", types)):
         for key, results in table.items():
             if results:
@@ -526,11 +585,89 @@ def build_rows(root):
     # Only misses consult these bounded buckets of public spellings.
     for key, names in suggestions.items():
         rows["s:" + key] = ",".join(sorted(names))
+    for package in policy["packages"]:
+        if package.startswith("x.") and "d:" + package in rows:
+            rows["r:std." + package[2:]] = package
+    rows["r:std.extract"] = "std.bytes.bitpack"
+    rows["r:std.bytesize"] = "std.bytes.bytesize"
     for key, name in HINTS.items():
         if "e:" + name.lower() not in rows and "d:" + name.lower() not in rows:
             raise ValueError(f"Unknown suggestion {name}")
         rows["r:" + key] = name
     return rows, examples
+
+
+CONSTRAINTS = ("zero_copy", "no_alloc", "bounded", "atomic")
+HAN = re.compile(r"[\u3400-\u9fff]+")
+
+
+def intent_terms(text):
+    yield from words(text)
+    for run in HAN.findall(text):
+        for i in range(len(run) - 1):
+            yield run[i:i + 2]
+
+
+def recipe_index(root, rows, sdk):
+    """Compile the posting lists once. Runtime only adds integer scores."""
+    directory = {}
+    documents = []
+    for file in sorted((root / "std/recipes").glob("*.kova")):
+        header, code = file.read_text(encoding="utf-8").split("package main", 1)
+        name, contract_text, terms = [line.split(" ", 2)[2] for line in header.strip().splitlines()]
+        ownership, movement, failure, *tags = contract_text.split()
+        if "p:" + name in directory or f'@test("{name}")' not in code or "std.obs.Counter" in code:
+            raise ValueError(f"Invalid recipe: {name}")
+        row = {"symbol": name, "id": name, "kind": "recipe", "constraints": tags,
+               "stability": "x" if name.startswith("x.") else "stable",
+               "_contract": [ownership, movement, failure], "_code": "package main" + code}
+        directory["p:" + name] = [row]
+        mask = sum(1 << CONSTRAINTS.index(tag) for tag in tags)
+        documents.append((name, mask, (name, terms, " ".join(tags))))
+    recipe_count = len(documents)
+    # A single canonical posting per public declaration, including Rosetta
+    # spellings. Reuse the symbol index for the corresponding card.
+    aliases = defaultdict(list)
+    for alias, symbol in ALIASES.items():
+        aliases[symbol].append(alias)
+    symbols = {r["symbol"]: r for key, group in rows.items() if key.startswith("t:") or key.startswith("d:")
+               for r in group}
+    for name, row in sorted(symbols.items(), key=lambda pair: rank(pair[1])):
+        short = name.rsplit(".", 1)[1]
+        documents.append((name.lower(), 0, (short + " " + short.lower(), " ".join(aliases[name]), row["module"])))
+    postings = defaultdict(list)
+    descriptors = []
+    # BM25F field lengths are normalized separately for recipes and symbols.
+    for start, group in ((0, documents[:recipe_count]), (recipe_count, documents[recipe_count:])):
+        fields = [[Counter(intent_terms(text)) for text in doc[2]] for doc in group]
+        means = [max(1, sum(sum(f.values()) for f in column) / len(group)) for column in zip(*fields)]
+        df = Counter(term for doc in fields for term in set().union(*doc))
+        for number, ((key, tags, _), doc) in enumerate(zip(group, fields), start):
+            descriptors.append(f"{key}:{tags}:{len(set().union(*doc))}")
+            for term in sorted(set().union(*doc)):
+                tf = sum(weight * field[term] / (0.5 + 0.5 * sum(field.values()) / mean)
+                         for field, mean, weight in zip(doc, means, (4, 3, 1)))
+                idf = log((len(group) + 1) / (df[term] + 0.5))
+                score = round(100 * idf * 2.2 * tf / (1.2 + tf))
+                if number < recipe_count:
+                    score *= 6
+                postings[term].append(f"{number}:{score}")
+    directory["n:docs"] = ",".join(descriptors)
+    directory["n:recipes"] = str(recipe_count)
+    for term, hits in postings.items():
+        directory["w:" + term] = ",".join(hits)
+    return index_bytes(directory, sdk)
+
+
+def contract(row):
+    if "_contract" in row:
+        return row["_contract"]
+    signature = row.get("_constructor", row.get("signature", ""))
+    movement = ("move" if re.search(r"\bmove ", signature) else
+                "borrow" if "self" in signature or "[]" in signature or "mut " in signature else "copy")
+    returns = signature.rpartition(" -> ")[2] if " -> " in signature else ""
+    return [row.get("_ownership", "value"), movement,
+            returns if returns.startswith(("Result[", "Option[")) else "infallible"]
 
 
 def index_bytes(rows, version):
@@ -540,17 +677,17 @@ def index_bytes(rows, version):
     directory = []
     spans = {}
     for key, rows_at_key in sorted(rows.items()):
-        if not re.fullmatch(r"[a-z]:[A-Za-z0-9_. ]+", key):
+        if not (re.fullmatch(r"[a-z]:[A-Za-z0-9_. ]+", key) or (key.startswith("w:") and HAN.fullmatch(key[2:]))):
             raise ValueError(f"Invalid unescaped ASCII directory key: {key!r}")
         if isinstance(rows_at_key, str):
-            if not re.fullmatch(r"[A-Za-z0-9_.,]+", rows_at_key):
+            if not re.fullmatch(r"[A-Za-z0-9_.,:]+", rows_at_key):
                 raise ValueError(f"Invalid suggestion list for {key}")
             directory.append(f'{encoded(key)}:{encoded(rows_at_key)}')
             continue
         offsets = []
         for row in rows_at_key:
             public = {k: v for k, v in row.items() if not k.startswith("_")}
-            parts = [public, render(row) + "\n"]
+            parts = [public, row.get("_code") or render(row) + "\n", contract(row)]
             if "card" in row:
                 parts.extend((row["_members"], row["_fields"]))
             record = ",\t".join(map(encoded, parts)).encode()
@@ -563,13 +700,19 @@ def index_bytes(rows, version):
                 payload.extend(b"]")
             offsets.append(spans[record])
         directory.append(f'{encoded(key)}:"{",".join(offsets)}"')
-    directory_bytes = (",\n".join(directory) + "\n").encode("ascii")
-    digest = hashlib.sha256(directory_bytes)
-    digest.update(payload)
+    directory_bytes = (",\n".join(directory) + "\n").encode("utf-8")
     header = (f'{{"schema_version":{SCHEMA_VERSION},"version":{encoded(version)},'
-              f'"fingerprint":"{digest.hexdigest()[:16]}","directory_bytes":{len(directory_bytes)},'
+              f'"sdk_id":"query-v3-{version}","fingerprint":"0000000000000000","directory_bytes":{len(directory_bytes)},'
               f'"payload_bytes":{len(payload)},\n"directory":{{\n').encode("ascii")
-    return header + directory_bytes + b'},\n"records":[\n' + payload + b"\n]}\n"
+    data = header + directory_bytes + b'},\n"records":[\n' + payload + b"\n]}\n"
+    # Word-wise FNV on aligned little-endian blocks, mirrored by query_open.
+    checksum = 0xcbf29ce484222325
+    end = len(data) & ~7
+    for word, in struct.iter_unpack("<Q", memoryview(data)[len(header) & ~7:end]):
+        checksum = ((checksum ^ word) * 1099511628211) & 0xffffffffffffffff
+    for byte in data[end:]:
+        checksum = ((checksum ^ byte) * 1099511628211) & 0xffffffffffffffff
+    return data.replace(b'0000000000000000', f"{checksum:016x}".encode(), 1)
 
 
 def doc_examples(examples):
@@ -609,12 +752,34 @@ def main():
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--doc-examples", type=Path, required=True)
+    parser.add_argument("--update-fingerprints", action="store_true",
+                        help="refresh the checked-in compiler constants after changing the SDK surface")
     args = parser.parse_args()
     version = VERSION.search((args.root / "compiler/kova_s1.kova").read_text(encoding="utf-8"))
     if not version:
         raise ValueError("Cannot bind the query index to the Stage-1 compiler version")
     rows, examples = build_rows(args.root)
-    publish(args.out, index_bytes(rows, version[1]))
+    symbols = index_bytes(rows, version[1])
+    surface = json.loads(symbols)["fingerprint"]
+    sdk = version[1] + "-" + surface
+    recipes = recipe_index(args.root, rows, sdk)
+    if len(symbols) > 5_000_000 or len(recipes) > 300_000:
+        raise ValueError(f"Query index budget exceeded: {len(symbols)}, {len(recipes)}")
+    # Keep std battery inputs outside Stage-1 while pinning both installed
+    # indexes to this compiler, including recipe-only changes.
+    constants = args.root / "compiler/query_fingerprints.kova"
+    expected = (
+        "// Generated by scripts/generate_std_query_index.py --update-fingerprints\n"
+        "package kova_stage1\n\n"
+        f'pub const QUERY_SYMBOLS: String = "{surface}"\n'
+        f'pub const QUERY_RECIPES: String = "{json.loads(recipes)["fingerprint"]}"\n'
+    )
+    if args.update_fingerprints:
+        publish(constants, expected.encode())
+    elif constants.read_text(encoding="utf-8") != expected:
+        parser.error("stale compiler/query_fingerprints.kova, rerun this command with --update-fingerprints")
+    publish(args.out.with_name("std_query_recipes.index"), recipes)
+    publish(args.out, symbols)
     publish(args.doc_examples, doc_examples(examples))
 
 

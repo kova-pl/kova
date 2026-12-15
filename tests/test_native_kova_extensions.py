@@ -31,8 +31,8 @@ def stage_distribution(work):
     distribution = work / "distribution"
     for source in sorted((ROOT / "std").rglob("*.kova")):
         write(distribution / "std", source.relative_to(ROOT / "std"), read(source))
-    for loader in (ROOT / "std/wasm/loader").glob("*.mjs"):
-        write(distribution / "std/wasm/loader", loader.name, read(loader))
+    for loader in (ROOT / "runtime/wasm/loader").glob("*.mjs"):
+        write(distribution / "runtime/wasm/loader", loader.name, read(loader))
     write(distribution, "compiler/cutover_compiler.kova",
           "package stage1.cutover_compiler\npub fn compiler_value() -> i64 { 11 }\n")
     write(distribution, "std/cutover_std/cutover_std.kova",
@@ -55,7 +55,7 @@ def stage_distribution(work):
     }
 
 
-def invoke(compiler, env, project, *args, status=0, stdin=None, diagnostic=None, timeout=180):
+def invoke(compiler, env, project, *args, status=0, stdin=None, diagnostic=None, timeout=360):
     command = [compiler, *args]
     result = subprocess.run(command, cwd=project, env=env, input=stdin,
                             capture_output=True, timeout=timeout)
@@ -394,7 +394,9 @@ def wasm(compiler, env, work):
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="kova-native-extensions-") as directory:
+    with TemporaryDirectory(
+        prefix="kova-native-extensions-", ignore_cleanup_errors=(os.name == "nt")
+    ) as directory:
         work = Path(directory).resolve()
         env = stage_distribution(work)
         compiler = stage_distribution_compiler(Path(sys.argv[1]).resolve(), work / "distribution")

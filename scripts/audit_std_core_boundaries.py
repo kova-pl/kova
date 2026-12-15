@@ -19,7 +19,7 @@ import sys
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = Path("contracts/std_core_manifest.json")
 PACKAGE_TREES = ("std", "x")
-TIERS = frozenset({"core", "extract_r09", "extract_r10", "optional_sdk"})
+TIERS = frozenset({"TIER1_FREEZE", "STD_EXPERIMENTAL", "MOVE_TO_X", "INTERNAL_ONLY"})
 
 IDENTIFIER_RE = re.compile(
     r"^[A-Za-z_][A-Za-z0-9_]*$"
@@ -401,6 +401,10 @@ def load_manifest(path: Path) -> tuple[dict | None, list[Violation]]:
                 )
             )
             continue
+        if (row.get("tier") == "INTERNAL_ONLY") != (row.get("visibility") == "internal"):
+            errors.append(Violation("manifest_invalid", "internal visibility disagrees with tier", package=package))
+        if package.startswith("x.") != (row.get("tier") == "MOVE_TO_X"):
+            errors.append(Violation("manifest_invalid", "extension namespace disagrees with tier", package=package))
         if row.get("tier") not in TIERS:
             errors.append(
                 Violation(
@@ -451,6 +455,114 @@ def opaque_allowlist(manifest: dict) -> dict[str, set[str]]:
         if paths:
             allowed[package] = paths
     return allowed
+
+
+def declaration_body(masked: str, start: int) -> str:
+    """Return a balanced block after its opening brace."""
+    depth = 1
+    for token in re.compile(r"[{}]").finditer(masked, start):
+        depth += 1 if token.group() == "{" else -1
+        if not depth:
+            return masked[start:token.start()]
+    return ""
+
+
+def contract_violations(root: Path) -> list[Violation]:
+    """Check source-level contracts within each package, including split impls."""
+    packages = {}
+    for tree in PACKAGE_TREES:
+        for path in keel_files(root / tree):
+            source = path.read_text(encoding="utf-8")
+            masked = mask_keel_source(source)
+            package = re.search(r"(?m)^package\s+([\w.]+)", masked)
+            key = package[1] if package else path.parent
+            packages.setdefault(key, []).append((relative_posix(path, root), source, masked))
+
+    failures = []
+    for files in packages.values():
+        cleanup = set()
+        reads = set()
+        returns = {}
+        functions = []
+        for _, _, masked in files:
+            impls = []
+            for impl in re.finditer(r"\bimpl(?:\[[^\]]*\])?\s+(\w+)\b[^{}]*\{", masked):
+                body = declaration_body(masked, impl.end())
+                target = re.search(r"\bfor\s+(\w+)", impl[0])
+                impls.append((impl.end(), impl.end() + len(body), target[1] if target else impl[1]))
+                if target and impl[1] == "Drop" and re.search(r"\bfn\s+drop\s*\(\s*move\s+self\s*\)", body):
+                    cleanup.add(target[1])
+                elif not target and re.search(r"\bpub\s+fn\s+(?:destroy|close|release|drop|free)\s*\((?:move |mut )?self\b", body):
+                    cleanup.add(impl[1])
+            for fn in re.finditer(r"\bfn\s+(\w+)[^{};]*\{", masked):
+                owner = next((name for start, end, name in impls if start <= fn.start() < end), None)
+                result = re.search(r"\)\s*->\s*(\w+)", fn[0])
+                if result:
+                    returns[owner, fn[1]] = owner if result[1] == "Self" else result[1]
+                functions.append((fn, owner))
+
+        # Factories can be declared later or in another file in this package.
+        for fn, owner in functions:
+            body = declaration_body(fn.string, fn.end())
+            receivers = dict(re.findall(r"\b(\w+)\s*:\s*(\w+)", fn[0].partition("(")[2]))
+            if owner:
+                receivers["self"] = owner
+            # Resolve directly typed locals and struct initializers in source order.
+            for access in re.finditer(
+                r"\blet\s+(?:mut\s+)?(\w+)\s*(?::\s*(\w+)|=\s*(?=(\w+)))"
+                r"|(?<![.\w])(\w+)\s*\.\s*(\w+)\b(?!\s*(?:=(?!=)|\())", body
+            ):
+                local, explicit, initializer, receiver, field = access.groups()
+                if local:
+                    if explicit:
+                        receivers[local] = explicit
+                    else:
+                        suffix = body[access.end() + len(initializer):].lstrip()
+                        method = re.match(r"\.\s*(\w+)\s*\(", suffix)
+                        if method:
+                            target = receivers.get(initializer, initializer)
+                            receivers[local] = returns.get((target, method[1])) if target else None
+                        elif suffix.startswith("("):
+                            receivers[local] = returns.get((None, initializer))
+                        elif suffix.startswith("."):
+                            receivers[local] = None  # Field projection
+                        else:
+                            receivers[local] = receivers.get(initializer, initializer)
+                elif receiver in receivers:
+                    reads.add((receivers[receiver], field))
+
+        for path, source, masked in files:
+            for decl in re.finditer(r"((?:@\w+(?:\([^)]*\))?\s+)*)(pub\s+)?struct\s+(\w+)[^{]*\{", masked):
+                attrs, public, name = decl.groups()
+                body = declaration_body(masked, decl.end())
+                if name.endswith(("Policy", "Config")):
+                    for field in re.findall(r"\b(\w+)\s*:", body):
+                        # LoadedConfig.value is decoded output for callers, not an input policy.
+                        if (path, name, field) == ("x/config/config.kova", "LoadedConfig", "value"):
+                            continue
+                        if (name, field) not in reads:
+                            failures.append(Violation("LINT-STD-DEAD-POLICY",
+                                                      f"{name}.{field} has no runtime read", path))
+                if not public or "@unique" not in attrs or name in cleanup:
+                    continue
+                # Aggregate owners of auto-dropping fields need no manual destructor.
+                if re.search(r":\s*(?:\*(?:mut|const)\b|(?:OpaqueHandle|Bytes|Vec|HashMap|File|Socket)\b)"
+                             r"|\b(?:handle|fd|ptr|addr|raw)\s*:\s*[iu]\d+", body):
+                    failures.append(Violation("LINT-STD-UNIQUE-DESTROY",
+                                              f"{name} owns a resource without cleanup", path))
+
+            for fn in re.finditer(r"\bpub\s+fn\s+(\w+)(?:\[[^\]]*\])?\s*\([^{};]*?\)\s*->\s*([^{};]+)\{", masked):
+                if not re.fullmatch(r"(?:String|\[\](?:mut )?\w+|[iu]\d+|usize)", fn[2].strip()):
+                    continue
+                body = declaration_body(masked, fn.end())
+                # Inspect original literal spelling only at a real, unmasked catch.
+                for catch in re.finditer(r"\bcatch\b", body):
+                    tail = source[fn.end() + catch.end():]
+                    if re.match(r'\s*(?:(?:\|\w+\||\w+)\s*)?\{\s*(?:return\s+)?(?:""|\[\]|0)\s*;?\s*\}', tail):
+                        failures.append(Violation("LINT-STD-NO-SILENT-EMPTY",
+                                                  f"{fn[1]} swallows failure without Result or Option", path))
+                        break
+    return failures
 
 
 def audit(root: Path, manifest_path: Path) -> dict:
@@ -656,7 +768,10 @@ def audit(root: Path, manifest_path: Path) -> dict:
         for row in manifest["packages"].values():
             tier = row["tier"]
             tier_counts[tier] = tier_counts.get(tier, 0) + 1
+    contracts = contract_violations(root)
+    violations.extend(contracts)
     checks = {
+        "std_contracts": {"ok": not contracts},
         "classification": {
             "ok": not unclassified,
             "unclassified": unclassified,

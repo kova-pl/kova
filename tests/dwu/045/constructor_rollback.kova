@@ -29,16 +29,33 @@ fn track_state_free(address: i64) -> void {
     adjust_live_state(counter, -1)
 }
 
+fn test_completion(counter: i64) -> i64 {
+    if unsafe { ptr_load[i64](counter, 1) } == 0 { return 0 }
+    return unsafe { keel_sync_completion_create() }
+}
+
+@unique
+struct TrappingPayload { value: i64 }
+
+impl Drop for TrappingPayload {
+    fn drop(move self) -> void {
+        assert_msg(self.value == 0, "payload destructor trapped")
+    }
+}
+
 fn construct_lock(counter: i64) -> void {
-    let lock = RwLock[i64].create(0, counter)
+    let lock = RwLock[i64].new(0, counter)
     lock.destroy()
 }
 
 fn main() -> i64 {
-    let counter = __alloc_state(sizeof[i64]())
+    let counter = __alloc_state(2 * sizeof[i64]())
     assert_eq(if counter != 0 { 1 } else { 0 }, 1)
     defer __free_state(counter)
-    unsafe { ptr_store[i64](counter, 0, 0) }
+    unsafe {
+        ptr_store[i64](counter, 0, 0)
+        ptr_store[i64](counter, 1, 0)
+    }
 
     let result = isolate[void](|| { construct_lock(counter) })
     match result {
@@ -52,6 +69,15 @@ fn main() -> i64 {
     assert_msg(unsafe { ptr_load[i64](counter, 0) } == 0,
         "constructor must free the probe buffer, gate, and lock state on failure",
     )
+    unsafe { ptr_store[i64](counter, 1, 1) }
+    let lock = RwLock[TrappingPayload].new(TrappingPayload { value: 1 }, counter)
+    assert_eq(unsafe { ptr_load[i64](counter, 0) }, 3)
+    let dropped = isolate[void](|| { lock.destroy() })
+    match dropped {
+        Ok(_) => assert_msg(false, "payload destruction must trap"),
+        Err(info) => assert_eq(info.message, "payload destructor trapped"),
+    }
+    assert_eq(unsafe { ptr_load[i64](counter, 0) }, 0)
     println("DWU 045 constructor rollback PASS")
     return 0
 }

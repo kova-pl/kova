@@ -1,9 +1,9 @@
 package compiler_opt_hotpatch_tests
 
 import stage1.opt.hotpatch_uds_protocol.{HotpatchRuntime, HotpatchError}
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 
-fn put_word(buf: ByteBuffer, offset: i64, width: i64, mut word: u64) {
+fn put_word(buf: Bytes, offset: i64, width: i64, mut word: u64) {
     let mut i = 0
     while i < width {
         buf.set(offset + i, builtin.truncate[u8](word)) catch { assert(false) }
@@ -12,7 +12,7 @@ fn put_word(buf: ByteBuffer, offset: i64, width: i64, mut word: u64) {
     }
 }
 
-fn word(buf: ByteBuffer, offset: i64, width: i64) -> u64 {
+fn word(buf: Bytes, offset: i64, width: i64) -> u64 {
     let mut value: u64 = 0
     let mut i = width
     while i > 0 {
@@ -23,7 +23,7 @@ fn word(buf: ByteBuffer, offset: i64, width: i64) -> u64 {
     return value
 }
 
-fn frame(op: u64, payload: i64) -> Result[ByteBuffer, String] {
+fn frame(op: u64, payload: i64) -> Result[Bytes, String] {
     let buf = Bytes.owned_with_capacity(12 + payload) catch { return Err("allocate request") }
     buf.set_len(12 + payload)
     put_word(buf, 0, 4, 0x50484c4b)
@@ -32,13 +32,13 @@ fn frame(op: u64, payload: i64) -> Result[ByteBuffer, String] {
     return Ok(buf)
 }
 
-fn reservation() -> Result[ByteBuffer, String] {
+fn reservation() -> Result[Bytes, String] {
     let buf = frame(2, 24)?
     put_word(buf, 12, 8, 4097)
     return Ok(buf)
 }
 
-fn patch(id: u64, slot: u64, base: u64) -> Result[ByteBuffer, String] {
+fn patch(id: u64, slot: u64, base: u64) -> Result[Bytes, String] {
     let buf = frame(3, 40 + 2 * 24 + 8192)?
     put_word(buf, 12, 4, id)
     put_word(buf, 16, 4, slot)
@@ -61,9 +61,9 @@ fn test_hotpatch_query_reserve_retire() -> Result[void, String] {
     assert(rt.register_export("runtime_helper", 0x123456789abcdef0))
     assert(!rt.register_export("", 1))
     let query = frame(1, 0)?
-    defer query.destroy()
+    defer query.drop()
     let symbols = rt.dispatch(query, 0) catch { return Err("query exports") }
-    defer symbols.destroy()
+    defer symbols.drop()
     assert_eq(symbols.len(), 76)
     assert_eq(word(symbols, 0, 4), 1)
     assert_eq(word(symbols, 4, 1), 114)
@@ -71,26 +71,26 @@ fn test_hotpatch_query_reserve_retire() -> Result[void, String] {
     assert_eq(word(symbols, 68, 8), 0x123456789abcdef0)
 
     let reserve = reservation()?
-    defer reserve.destroy()
+    defer reserve.drop()
     let bad = rt.dispatch(reserve, 0x1001) catch { return Err("reserve rejection reply") }
-    defer bad.destroy()
+    defer bad.drop()
     assert_eq(word(bad, 0, 4), 1)
     let first = rt.dispatch(reserve, 0x1000) catch { return Err("reserve rounded slab") }
-    defer first.destroy()
+    defer first.drop()
     assert_eq(word(first, 0, 4), 0)
     assert_eq(word(first, 4, 4), 1)
     assert_eq(word(first, 8, 8), 0x1000)
     let duplicate = rt.dispatch(reserve, 0x4000) catch { return Err("duplicate reservation reply") }
-    defer duplicate.destroy()
+    defer duplicate.drop()
     assert_eq(word(duplicate, 0, 4), 1)
     assert_eq(rt.slab_count(), 1)
     assert_eq(rt.epoch(), 0)
 
     let retire = frame(4, 4)?
-    defer retire.destroy()
+    defer retire.drop()
     put_word(retire, 12, 4, 1)
     let retired = rt.dispatch(retire, 0) catch { return Err("cancel pending slab") }
-    defer retired.destroy()
+    defer retired.drop()
     assert_eq(word(retired, 0, 4), 0)
     assert_eq(rt.slab_count(), 0)
     return Ok(void)
@@ -101,24 +101,24 @@ fn test_hotpatch_publication() -> Result[void, String] {
     let mut rt = HotpatchRuntime.create() catch { return Err("create runtime") }
     defer rt.destroy()
     let reserve = reservation()?
-    defer reserve.destroy()
+    defer reserve.drop()
     let first = rt.dispatch(reserve, 0x1000) catch { return Err("reserve first patch") }
-    defer first.destroy()
+    defer first.drop()
     let first_patch = patch(word(first, 4, 4), 7, 0x1000)?
-    defer first_patch.destroy()
+    defer first_patch.drop()
     let first_ack = rt.dispatch(first_patch, 0) catch { return Err("publish first patch") }
-    defer first_ack.destroy()
+    defer first_ack.drop()
     assert_eq(word(first_ack, 8, 8), 1)
     let Some(old) = rt.pin(7) else { return Err("pin published binding") }
     let Some(other_pin) = rt.pin(7) else { return Err("take second pin") }
     assert_eq(old.entry, 0x1010)
 
     let second = rt.dispatch(reserve, 0x4000) catch { return Err("reserve next patch") }
-    defer second.destroy()
+    defer second.drop()
     let second_patch = patch(word(second, 4, 4), 7, 0x4000)?
-    defer second_patch.destroy()
+    defer second_patch.drop()
     let second_ack = rt.dispatch(second_patch, 0) catch { return Err("publish next patch") }
-    defer second_ack.destroy()
+    defer second_ack.drop()
     assert_eq(word(second_ack, 8, 8), 2)
     assert_eq(rt.epoch(), 2)
     let Some(current) = rt.binding(7) else { return Err("read next binding") }
@@ -128,14 +128,14 @@ fn test_hotpatch_publication() -> Result[void, String] {
     assert_eq(rt.slab_count(), 2)
 
     let retire = frame(4, 4)?
-    defer retire.destroy()
+    defer retire.drop()
     put_word(retire, 12, 4, old.slab_id)
     let pinned = rt.dispatch(retire, 0) catch { return Err("reply for pinned slab") }
-    defer pinned.destroy()
+    defer pinned.drop()
     assert_eq(word(pinned, 0, 4), 1)
     put_word(retire, 12, 4, current.slab_id)
     let active = rt.dispatch(retire, 0) catch { return Err("reply for active slab") }
-    defer active.destroy()
+    defer active.drop()
     assert_eq(word(active, 0, 4), 1)
     assert(rt.release(old.slab_id))
     assert_eq(rt.slab_count(), 2)
@@ -151,26 +151,26 @@ fn test_hotpatch_rollback() -> Result[void, String] {
     let mut rt = HotpatchRuntime.create() catch { return Err("create runtime") }
     defer rt.destroy()
     let reserve = reservation()?
-    defer reserve.destroy()
+    defer reserve.drop()
     let first = rt.dispatch(reserve, 0x1000) catch { return Err("reserve first patch") }
-    defer first.destroy()
+    defer first.drop()
     let initial = patch(1, 0, 0x1000)?
-    defer initial.destroy()
+    defer initial.drop()
     let ack = rt.dispatch(initial, 0) catch { return Err("publish initial patch") }
-    defer ack.destroy()
+    defer ack.drop()
 
     let pending = rt.dispatch(reserve, 0x4000) catch { return Err("reserve pending slab") }
-    defer pending.destroy()
+    defer pending.drop()
     rt.disconnect()
     assert_eq(rt.slab_count(), 1)
     assert_eq(rt.epoch(), 1)
 
     let candidate = patch(0, 0, 0x4000)?
-    defer candidate.destroy()
+    defer candidate.drop()
     let mut variant = 0
     while variant < 7 {
         let response = rt.dispatch(reserve, 0x4000) catch { return Err("reserve after reconnect") }
-        defer response.destroy()
+        defer response.drop()
         put_word(candidate, 12, 4, word(response, 4, 4))
         // Exercise frame length, invalid permissions, overlap, RX entry,
         // out-of-range unwind data, slot bounds, and a stale reservation ID.
@@ -184,7 +184,7 @@ fn test_hotpatch_rollback() -> Result[void, String] {
         }
         put_word(candidate, offset, width, invalid)
         match rt.dispatch(candidate, 0) {
-            Ok(reply) => { reply.destroy(); return Err("accepted malformed commit") },
+            Ok(reply) => { reply.drop(); return Err("accepted malformed commit") },
             Err(error) => {
                 assert_eq(error, if variant == 0 { HotpatchError.InvalidFrame } else { HotpatchError.InvalidCommit })
             },

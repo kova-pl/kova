@@ -173,7 +173,9 @@ class CompilerTestCase(unittest.TestCase):
     def setUp(self):
         if self.compiler is None:
             self.fail("a public kova path is required")
-        self._temporary = tempfile.TemporaryDirectory(prefix="keel-migrated-wasm-split-")
+        self._temporary = tempfile.TemporaryDirectory(
+            prefix="keel-migrated-wasm-split-", ignore_cleanup_errors=(os.name == "nt")
+        )
         self.work = Path(self._temporary.name).resolve()
         self.project = self.work / "project"
         self.project.mkdir()

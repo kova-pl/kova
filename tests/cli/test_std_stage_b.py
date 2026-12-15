@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import tarfile
@@ -15,11 +16,23 @@ import unittest
 from unittest.mock import patch
 
 from test_diag_agent_format import Compiler
+from test_kpir_binary_protocol import blake3_256
 
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
-from precompile_std import SDK_ABI, publish, seal_generation, write_archive
+from precompile_std import SDK_ABI, publish, seal_generation, validate_metadata, write_archive
+
+
+def depfile_inputs(depfile):
+    # Kova emits one Make rule with forward slashes on Windows. Path
+    # compares separators and case using the host filesystem conventions.
+    rule = depfile.read_text(encoding="utf-8").rstrip("\n")
+    _, inputs = rule.split(": ", 1)
+    return {
+        Path(re.sub(r"\\([ \t#:])", r"\1", item).replace("$$", "$"))
+        for item in re.split(r"(?<!\\) ", inputs)
+    }
 
 
 def sdk_tool(key, fallback):
@@ -46,42 +59,83 @@ def native_sdk_target():
     return f"{arch}-unknown-linux-{libc}"
 
 
-def depfile_prerequisites(depfile):
-    """Decode the single rule emitted by hcd_write_depfile."""
-    _, _, sources = depfile.read_text(encoding="utf-8").partition(": ")
-    paths = set()
-    word = []
-    slashes = 0
-    for char in sources.rstrip("\n") + " ":
-        if char == "\\":
-            slashes += 1
-            continue
-        # hcd_depfile_path doubles backslashes before a delimiter or
-        # quoted character, then adds one more to quote the character.
-        quoted = char in " \t#:"
-        word.append("\\" * (slashes // 2 if quoted else slashes))
-        if char in " \t" and slashes % 2 == 0:
-            path = "".join(word).replace("$$", "$")
-            if path:
-                paths.add(Path(path))
-            word.clear()
-        else:
-            word.append(char)
-        slashes = 0
-    return paths
-
-
 class StageBSdkTests(unittest.TestCase):
-    def test_depfile_prerequisites_with_spaces(self):
-        with tempfile.TemporaryDirectory() as directory:
-            depfile = Path(directory) / "consumer.d"
-            depfile.write_text(
-                r"C:/build\ dir/out.exe: C:/SDK\ cache/lib\ \#1$$.a C:/src/main.kova" + "\n",
-                encoding="utf-8",
-            )
-            self.assertEqual(depfile_prerequisites(depfile), {
-                Path("C:/SDK cache/lib #1$.a"), Path("C:/src/main.kova"),
-            })
+    def metadata(self, rows, **declarations):
+        layers = dict(abi="l3_abi_v3", l3_anchored_to_l1=True, l1_public_contract="a"*16,
+                      l2_private_impl_summary="b"*16, l3_entry_abi="c"*16)
+        target = "wasm32-unknown-unknown 4 little"
+        payload = "kova.semantic-facts.v3\nstd.sdk_generic\n" + target + "\n" + json.dumps(rows, separators=(",", ":"))
+        facts = [3, target, blake3_256(payload.encode()).hex(), rows]
+        return dict(version=3, fingerprint="e"*16, semantic_fingerprint="e"*16,
+                    summary=dict(package="std.sdk_generic", bmeta_layers=layers,
+                                 semantic_facts=facts, **declarations))
+
+    def validate_document(self, doc, name):
+        return validate_metadata(json.dumps(doc, separators=(",", ":")), name)
+
+    def test_v3_digest_uses_raw_rows(self):
+        doc = self.metadata([])
+        _, target, digest, _ = doc["summary"]["semantic_facts"]
+        header = json.dumps(doc).replace("[]", "[  ]")
+        with self.assertRaisesRegex(ValueError, "invalid v3 metadata"):
+            validate_metadata(header, "std.sdk_generic")
+
+        payload = f"kova.semantic-facts.v3\nstd.sdk_generic\n{target}\n[  ]"
+        corrected = header.replace(digest, blake3_256(payload.encode()).hex())
+        self.assertEqual(validate_metadata(corrected, "std.sdk_generic")["semantic_facts"][3], [])
+
+    def test_metadata_versions_and_invalid_v3_sections(self):
+        doc = self.metadata([])
+        facts = doc["summary"]["semantic_facts"]
+        self.validate_document(doc, "std.sdk_generic")
+        for bad in ([], [2, *facts[1:]], [3.0, *facts[1:]], [3, "", *facts[2:]],
+                    [*facts[:2], "bad", []], [*facts[:3], {}], [*facts[:3], [[]]]):
+            with self.subTest(facts=bad), self.assertRaises(ValueError):
+                self.validate_document(dict(doc, summary=dict(doc["summary"], semantic_facts=bad)), "std.sdk_generic")
+        for bad in (dict(version=True), dict(version=4), dict(semantic_fingerprint=""),
+                    dict(summary=dict(semantic_facts=facts))):
+            with self.subTest(fields=bad), self.assertRaises(ValueError):
+                self.validate_document({**doc, **bad}, "std.sdk_generic")
+        self.validate_document(dict(version=1, fingerprint="legacy", summary={}), "std.sdk_generic")
+        self.validate_document(dict(version=2, fingerprint="legacy", summary=dict(
+            semantic_facts=[2, *facts[1:]])), "std.sdk_generic")
+
+    def test_v3_fact_invariants(self):
+        fn = dict(params=["T"], name="Box[T].read", trait="Read[Vec[T]]", param_names=["x"], comptime_body="...")
+        signature = blake3_256(b'["name":"Box[T].read","params":["T"],"trait":"Read[Vec[T]]"]').hex()
+        result = [0, 0, 0, 0, 0, None, None, None, None, 0, None, None]
+        param = [127, 3, 6, 4, 4, 8, 8, 8, True, 15, True, 8]
+        effects = [None, None, False, 0, True, 7, True, False, False]
+        row = ["fn", "Box.read.Read", signature, [result, param], effects]
+        nominal = ["type", "Box", blake3_256(b'["name":"Box"]').hex(), [result], effects]
+
+        def check(rows, **changes):
+            declarations = dict(methods=[fn], structs=[dict(name="Box")])
+            # Rehash malformed rows so a digest mismatch cannot mask a decoder bug.
+            doc = self.metadata(rows, **(declarations | changes))
+            self.validate_document(doc, "std.sdk_generic")
+
+        check([row, nominal])
+        for index, bad in ((0, 128), (0, 1), (1, 128), (2, 7), (3, 5), (4, 6), (5, 0),
+                           (6, None), (7, None), (7, 0), (7, 3), (9, 16), (9, 7),
+                           (10, False), (3, 1), (4, 3), (11, 7), (11, None)):
+            value = param.copy()
+            value[index] = bad
+            with self.subTest(field=index, bad=bad), self.assertRaises(ValueError):
+                check([[*row[:3], [result, value], effects]])
+        for rows in ([row, row], [nominal, row], [[*row[:3], [result], effects]],
+                     [[*row[:3], [param, param], effects]], [[*row[:2], "f"*64, *row[3:]]],
+                     [["fn", "missing", *row[2:]]], [[*row[:4], [*effects[:5], 8, *effects[6:]]]]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                check(rows)
+        with self.assertRaises(ValueError):
+            check([row], methods=[fn, fn])
+        with self.assertRaises(ValueError):
+            check([row], methods=[dict(fn, effects_of=["x"])])
+        doc = self.metadata([row], methods=[fn])
+        doc["summary"]["semantic_facts"][2] = "d"*64
+        with self.assertRaises(ValueError):
+            self.validate_document(doc, "std.sdk_generic")
 
     def test_unused_battery_does_not_change_binary(self):
         for target in ("native", "wasm32-unknown-unknown"):
@@ -142,10 +196,10 @@ class StageBSdkTests(unittest.TestCase):
                 assert package.extractfile(f"{generation}/packages.json").read() == manifest
                 assert records["target"] == triple
                 assert records["abi"] == SDK_ABI
-                assert {"std.archive.tar", "std.http", "std.decimal"} <= records["packages"].keys()
+                assert {"std.http", "std.crypto", "std.compress"} <= records["packages"].keys()
                 for name, row in records["packages"].items():
-                    metadata = json.load(package.extractfile(f"{generation}/{row['bmeta']}"))
-                    assert metadata["version"] in (1, 2) and metadata["fingerprint"]
+                    metadata = package.extractfile(f"{generation}/{row['bmeta']}").read().decode("utf-8")
+                    validate_metadata(metadata, name)
                     archive_bytes = package.extractfile(f"{generation}/{row['archive']}").read()
                     assert archive_bytes.startswith(b"!<arch>\n"), name
                     assert hashlib.sha256(archive_bytes).hexdigest() == row["archive_sha256"], name
@@ -157,7 +211,7 @@ class StageBSdkTests(unittest.TestCase):
     def test_consumer_links_precompiled_sdk(self):
         for target in (native_sdk_target(), "wasm32-unknown-unknown"):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as directory:
-                self.check_consumer_sdk(Path(directory).resolve(), target)
+                self.check_consumer_sdk(Path(directory), target)
 
     def check_consumer_sdk(self, root, target):
         kova = Compiler(Path(os.environ["KOVA_BIN"]).resolve(strict=True), root)
@@ -190,8 +244,6 @@ class StageBSdkTests(unittest.TestCase):
         records = json.loads(manifest_bytes)
         generation = cache / "generations" / hashlib.sha256(manifest_bytes).hexdigest()
         ready = root / "std/sdk_ready/sdk_ready.kova"
-        generic = root / "std/sdk_generic/sdk_generic.kova"
-        uncached = root / "std/sdk_uncached/sdk_uncached.kova"
         fallback_source = ready.read_text()
         ready.unlink()
         source = kova.source("consumer.kova", "import std.sdk_ready.{answer}\n"
@@ -209,48 +261,49 @@ class StageBSdkTests(unittest.TestCase):
                 target_flags.append("--libc=" + target.rsplit("-", 1)[1])
             command = ("build", source, *target_flags, f"--emit-depfile={depfile}", "-o", output)
             kova.run(*command)
-            dependencies = depfile_prerequisites(depfile)
+            dependencies = depfile_inputs(depfile)
             for name, row in records["packages"].items():
                 assert (generation / row["bmeta"]).resolve() in dependencies, name
                 assert (generation / row["archive"]).resolve() in dependencies, name
-            assert generic in dependencies and uncached in dependencies
-            assert ready not in dependencies
+            names = {path.name for path in dependencies}
+            assert {"sdk_generic.kova", "sdk_uncached.kova"} <= names
+            assert "sdk_ready.kova" not in names
             if wasm:
                 assert output.read_bytes().startswith(b"\x00asm")
             else:
                 subprocess.run([output], check=True, capture_output=True, timeout=30)
 
+            generic = root / "std/sdk_generic/sdk_generic.kova"
             generic_row = records["packages"]["std.sdk_generic"]
-            generic_archive = (generation / generic_row["archive"]).resolve()
             companion = generation / generic_row["comptime"]
             original_companion = companion.read_bytes()
             assert b"\n" in original_companion
             # Preserve the metadata fingerprint prefix while changing the body.
             companion.write_bytes(original_companion + b"\n// tampered\n")
             kova.run(*command)
-            dependencies = depfile_prerequisites(depfile)
+            dependencies = depfile_inputs(depfile)
             assert generic.resolve() in dependencies
-            assert generic_archive not in dependencies
+            assert (generation / generic_row["archive"]).resolve() not in dependencies
             if not wasm:
                 subprocess.run([output], check=True, capture_output=True, timeout=30)
             companion.unlink()
             kova.run(*command)
-            assert generic_archive not in depfile_prerequisites(depfile)
+            assert (generation / generic_row["archive"]).resolve() not in depfile_inputs(depfile)
             companion.write_bytes(original_companion)
 
             generic.write_text(generic.read_text().replace("return 1", "return 2"))
             kova.run(*command)
-            dependencies = depfile_prerequisites(depfile)
-            row = records["packages"]["std.sdk_ready"]
-            original_archive = generation / row["archive"]
-            assert original_archive in dependencies
-            assert generic_archive not in dependencies
+            dependencies = depfile_inputs(depfile)
+            assert (generation / records["packages"]["std.sdk_ready"]["archive"]).resolve() in dependencies
+            assert (generation / records["packages"]["std.sdk_generic"]["archive"]).resolve() not in dependencies
             if not wasm:
                 result = subprocess.run([output], capture_output=True, timeout=30)
                 assert result.returncode == 1
 
             # A linker holding the paths from the first build can still open
             # exactly the bytes it validated after another SDK is published.
+            row = records["packages"]["std.sdk_ready"]
+            original_archive = generation / row["archive"]
             original_bytes = original_archive.read_bytes()
             assert hashlib.sha256(original_bytes).hexdigest() == row["archive_sha256"]
             ready.write_text(fallback_source.replace("return 41", "return 43"))
@@ -264,13 +317,13 @@ class StageBSdkTests(unittest.TestCase):
             assert original_archive.read_bytes() == original_bytes
             assert (generation / "packages.json").read_bytes() == manifest_bytes
             kova.run(*command)
-            assert new_archive.resolve() in depfile_prerequisites(depfile)
+            assert new_archive.resolve() in depfile_inputs(depfile)
 
             # Swap in a well-formed archive with the wrong digest.
             new_archive.write_bytes(original_bytes)
             kova.run(*command)
-            dependencies = depfile_prerequisites(depfile)
-            assert ready in dependencies
+            dependencies = depfile_inputs(depfile)
+            assert ready.resolve() in dependencies
             assert new_archive.resolve() not in dependencies
             if not wasm:
                 result = subprocess.run([output], capture_output=True, timeout=30)
@@ -284,9 +337,9 @@ class StageBSdkTests(unittest.TestCase):
                     (wrong_generation / manifest.name).write_bytes(changed)
                     manifest.write_bytes(changed)
                     kova.run(*command)
-                    dependencies = depfile_prerequisites(depfile)
-                    assert ready in dependencies
-                    assert not any(cache in path.parents for path in dependencies)
+                    dependencies = depfile_inputs(depfile)
+                    assert ready.resolve() in dependencies
+                    assert all(cache.parent.resolve() not in path.parents for path in dependencies)
 
     def test_concurrent_publication_serializes_cache_and_archive(self):
         with tempfile.TemporaryDirectory() as directory:

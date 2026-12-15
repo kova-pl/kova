@@ -10,7 +10,7 @@ import sys
 import tempfile
 import unittest
 
-from migrated_l3.compiler_sidecar import stage_distribution_compiler, stage_shared_bridge
+from migrated_l3.compiler_sidecar import stage_distribution_compiler
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -367,7 +367,9 @@ pub fn value() -> i64 { return PRIVATE_RESULT }
 
         producer = self.work / COMPILER.name
         shutil.copy2(COMPILER, producer)
-        stage_shared_bridge(COMPILER, producer)
+        for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
+            for library in COMPILER.parent.glob(pattern):
+                shutil.copy2(library, self.work / library.name)
         self.assertEqual(self.counts(self.build(compiler=producer, **abi)), (27, 0))
         if sys.platform == "darwin":
             self.run_command("codesign", "--force", "--sign", "-", "--identifier",

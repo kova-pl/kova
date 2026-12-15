@@ -9,6 +9,18 @@ LOADER = ROOT / "compiler" / "loader.kova"
 
 
 class Stage1ImportResolutionTests(unittest.TestCase):
+    def test_projectless_import_keeps_local_candidates_and_skips_host_project(self):
+        source = LOADER.read_text(encoding="utf-8")
+        candidate = source.split("fn source_candidate(", 1)[1].split("\n}", 1)[0]
+        guard = candidate.index('if project == 0 { return "" }')
+        self.assertLess(candidate.index("return local"), guard)
+        self.assertLess(guard, candidate.index("host_source_path("))
+        relative = source.split("fn resolve_relative_import(", 1)[1].split("\n}", 1)[0]
+        guard = relative.index("if project == 0 { return candidate }")
+        self.assertLess(relative.index("host_path_join(root, nested)"), guard)
+        for lookup in ("host_project_root(", "host_project_cache_dir("):
+            self.assertLess(guard, relative.index(lookup))
+
     def test_logical_stage1_probes_compiler_before_legacy_stage1(self):
         source = LOADER.read_text(encoding="utf-8")
         helper = source.split("fn resolve_logical_stage1_import", 1)[1].split(

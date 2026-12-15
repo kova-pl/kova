@@ -1,0 +1,46 @@
+import std.time.{Deadline, Duration, Instant}
+import std.task.{TaskMgr, TaskScope, SpawnErr, TaskErr, cancel_current, scope, with_cancel_shield, deadline, is_canceled}
+
+fn main() {
+    let manager = TaskMgr.local(2)
+    defer manager.destroy()
+    let past = Deadline.after(Duration.zero())
+    assert(past.expired())
+    assert(Deadline.new(Instant.now()).expired())
+    assert(!Deadline.none().expired())
+    assert(manager.join_until(past) == Err(TaskErr.Timeout))
+    let limit = Deadline.after(Duration.from_ms(50))
+    assert(manager.spawn(move || {
+        while !limit.expired() {}
+    }).is_ok())
+    assert(manager.join_until(limit) == Err(TaskErr.Timeout))
+    assert_eq(manager.active(), 0)
+    let other = TaskMgr.isolated(1, 2)
+    defer other.destroy()
+    assert(manager.spawn(move || {
+        cancel_current()
+        with_cancel_shield[void](Duration.from_ms(30), || {
+            assert(!is_canceled())
+            let bound = deadline() ?? Deadline.none()
+            assert(bound.as_ns() != 0)
+            let child = TaskScope.new(other, Deadline.none())
+            defer child.destroy()
+            while !bound.expired() {}
+            assert(child.spawn(|| { assert(false) }) == Err(SpawnErr.TimedOut))
+            assert(child.join() == Err(SpawnErr.TimedOut))
+        })
+        assert(other.join_until(Deadline.none()) == Err(TaskErr.Canceled))
+    }).is_ok())
+    assert(manager.join_until(Deadline.after(Duration.from_ms(2000))).is_ok())
+    let expired = TaskScope.new(manager, past)
+    defer expired.destroy()
+    assert(expired.spawn(|| { assert(false) }) == Err(SpawnErr.TimedOut))
+    assert(expired.join() == Err(SpawnErr.TimedOut))
+    let canceled = TaskScope.new(manager, Deadline.none())
+    defer canceled.destroy()
+    canceled.cancel()
+    assert(canceled.spawn(|| { assert(false) }) == Err(SpawnErr.Canceled))
+    assert(canceled.join() == Err(SpawnErr.Canceled))
+    assert(scope[i64](manager, past, |_| { assert(false); return 0 }) == Err(SpawnErr.TimedOut))
+    assert(scope[i64](manager, Deadline.none(), |_| { return 42 }) == Ok(42))
+}

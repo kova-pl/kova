@@ -47,7 +47,7 @@ class TestV05xObsEffectExtensions13(unittest.TestCase):
         rt_io = (ROOT / "runtime/native/rt_io.c").read_text()
 
         self.assertIn("pub struct Duration", dur)
-        self.assertIn("pub struct MonoInstant", dur)
+        self.assertIn("pub struct Instant", tfile)
         self.assertIn("to_pal_timespec_clamped", dur)
         self.assertIn("to_pal_micros_clamped", dur)
         self.assertIn("to_pal_legacy_millis_clamped", dur)

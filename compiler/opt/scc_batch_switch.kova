@@ -4,7 +4,7 @@
 
 package kova_stage1
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 pub enum SccBatchError {
@@ -67,7 +67,7 @@ pub fn scc_dependency_batches(dependencies: Vec[Vec[i64]], roots: Vec[i64]) -> R
     let stack = Vec[SccFrame].new()
     let active = Vec[i64].new()
     let batches = Vec[Vec[i64]].new()
-    defer { visits.destroy(); stack.destroy(); active.destroy() }
+    defer { visits.drop(); stack.drop(); active.drop() }
     for _edges in dependencies { visits.push(SccVisit {}) }
     let mut index = 0
     for root in roots {
@@ -110,7 +110,7 @@ pub fn scc_dependency_batches(dependencies: Vec[Vec[i64]], roots: Vec[i64]) -> R
 pub fn scc_recompile_closure(functions: Vec[SccFunction], calls: Vec[SccCall]) -> Result[Vec[i64], SccBatchError] {
     let count = functions.len()
     let Some(selected) = Vec[bool].try_owned_with_capacity(count) else { return Err(SccBatchError.OutOfMemory) }
-    defer selected.destroy()
+    defer selected.drop()
     let mut i = 0
     while i < count { selected.push(false); i += 1 }
     for function in functions {
@@ -210,7 +210,7 @@ pub fn classify_state_root(old: StateRootLayout, next: StateRootLayout,
     return Ok(if same { StateRootTier.InPlace } else { StateRootTier.Projected })
 }
 
-fn state_root_read(bytes: ByteBuffer, offset: i64, width: i64) -> u64 {
+fn state_root_read(bytes: Bytes, offset: i64, width: i64) -> u64 {
     let mut word: u64 = 0
     let mut i = width
     while i > 0 {
@@ -221,7 +221,7 @@ fn state_root_read(bytes: ByteBuffer, offset: i64, width: i64) -> u64 {
     return word
 }
 
-fn state_root_write(bytes: ByteBuffer, offset: i64, width: i64, mut word: u64) {
+fn state_root_write(bytes: Bytes, offset: i64, width: i64, mut word: u64) {
     let mut i = 0
     while i < width {
         bytes.set(offset + i, builtin.truncate[u8](word)) catch {}
@@ -232,13 +232,13 @@ fn state_root_write(bytes: ByteBuffer, offset: i64, width: i64, mut word: u64) {
 
 // StateRoot uses little-endian scalar fields. Padding in a projected root is
 // zero. A retained raw handle is an opaque word whose ownership is external.
-fn project_state_root(old: StateRootLayout, next: StateRootLayout, bytes: ByteBuffer,
-        tier: StateRootTier) -> Result[ByteBuffer, SccBatchError] {
+fn project_state_root(old: StateRootLayout, next: StateRootLayout, bytes: Bytes,
+        tier: StateRootTier) -> Result[Bytes, SccBatchError] {
     if tier == StateRootTier.InPlace {
         let copy = bytes.slice_owned(0, bytes.len()) catch { return Err(SccBatchError.OutOfMemory) }
         return Ok(copy)
     }
-    let output = Bytes.owned_with_capacity(next.size) catch { return Err(SccBatchError.OutOfMemory) }
+    let mut output = Bytes.try_with_capacity(next.size) catch { return Err(SccBatchError.OutOfMemory) }
     output.set_len(next.size)
     for field in next.fields {
         let mut value: u64 = 0
@@ -284,7 +284,7 @@ struct SccSnapshot {
     pins: u64,
     slots: Vec[SccSlotBinding],
     layout: StateRootLayout,
-    state: ByteBuffer,
+    state: Bytes,
 }
 
 impl SccSnapshot {
@@ -292,9 +292,9 @@ impl SccSnapshot {
         let slots = self.slots
         let fields = self.layout.fields
         let state = self.state
-        slots.destroy()
-        fields.destroy()
-        state.destroy()
+        slots.drop()
+        fields.drop()
+        state.drop()
     }
 }
 
@@ -323,23 +323,23 @@ pub struct SccBatchSwitch {
 }
 
 impl SccBatchSwitch {
-    pub fn create(layout: StateRootLayout, state: ByteBuffer, boot: Vec[SccSlotUpdate]) -> Result[SccBatchSwitch, SccBatchError] {
+    pub fn create(layout: StateRootLayout, state: Bytes, boot: Vec[SccSlotUpdate]) -> Result[SccBatchSwitch, SccBatchError] {
         if !state_root_layout_valid(layout) || state.len() != layout.size { return Err(SccBatchError.InvalidLayout) }
         let _ = scc_slot_mask(boot)?
         let state_copy = state.slice_owned(0, state.len()) catch { return Err(SccBatchError.OutOfMemory) }
         let Some(fields) = layout.fields.try_clone_owned() else {
-            state_copy.destroy()
+            state_copy.drop()
             return Err(SccBatchError.OutOfMemory)
         }
         let Some(slots) = Vec[SccSlotBinding].try_owned_with_capacity(BATCH_SLOT_COUNT) else {
-            fields.destroy()
-            state_copy.destroy()
+            fields.drop()
+            state_copy.drop()
             return Err(SccBatchError.OutOfMemory)
         }
         let Some(snapshots) = Vec[SccSnapshot].try_owned_with_capacity(BATCH_EPOCH_COUNT) else {
-            slots.destroy()
-            fields.destroy()
-            state_copy.destroy()
+            slots.drop()
+            fields.drop()
+            state_copy.drop()
             return Err(SccBatchError.OutOfMemory)
         }
         let mut i = 0
@@ -357,7 +357,7 @@ impl SccBatchSwitch {
 
     pub fn destroy(self) {
         for snapshot in self.snapshots { snapshot.destroy() }
-        self.snapshots.destroy()
+        self.snapshots.drop()
     }
 
     fn active(self) -> SccSnapshot {
@@ -446,12 +446,12 @@ impl SccBatchSwitch {
         let tier = classify_state_root(current.layout, batch.layout, batch.pinned_c_abi_changed)?
         let state = project_state_root(current.layout, batch.layout, current.state, tier)?
         let Some(fields) = batch.layout.fields.try_clone_owned() else {
-            state.destroy()
+            state.drop()
             return Err(SccBatchError.OutOfMemory)
         }
         let Some(slots) = current.slots.try_clone_owned() else {
-            fields.destroy()
-            state.destroy()
+            fields.drop()
+            state.drop()
             return Err(SccBatchError.OutOfMemory)
         }
         scc_bind(slots, batch.updates, batch.slab_id)

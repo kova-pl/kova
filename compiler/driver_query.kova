@@ -1,13 +1,14 @@
 package kova_stage1
 
 import runtime_abi
+import query_fingerprints.{QUERY_SYMBOLS, QUERY_RECIPES}
 import driver_cli.{driver_write}
 import host_platform.{driver_tool_read}
 import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor}
-import std.text.{byte_address, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
+import std.text.{contains, byte_address, parse_i64, replace_all, split_vec, starts_with, to_lower, trim}
 
-pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--batch] [--json|--format=json] [--layer=l0|all] [--full] [--limit=N]\n"
+pub const QUERY_USAGE: String = "Usage: kova query <symbol>... [--module <pkg>] [--type <T>] [--impl <Trait.Type>] [--how|--problem|--intent <text>] [--recipe <id>] [--batch] [--json [--schema=3]|--format=json|agent|code] [--layer=l0|all] [--full] [--limit=N] [--timings]\n"
 
 struct QueryIndex {
     data: String,
@@ -44,8 +45,30 @@ fn query_number(text: String) -> Option[i64] {
     return parse_i64(text)
 }
 
-fn query_open(data: String, version: String) -> Option[QueryIndex] {
-    let header = "{\"schema_version\":2,\"version\":\"" + version + "\",\"fingerprint\":\""
+// Index data starts at the aligned allocation returned by driver_tool_read.
+fn query_checksum(base: i64, first: i64, size: i64) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325
+    let mut at = first / 8 * 8
+    while at + 8 <= size {
+        let word = unsafe { ptr_load[u64](base + at, 0) }
+        hash = (hash ^ word).wrapping_mul(1099511628211)
+        at += 8
+    }
+    while at < size {
+        hash = (hash ^ builtin.lossy_to[u64](query_byte(base, at))).wrapping_mul(1099511628211)
+        at += 1
+    }
+    let mut result = ""
+    for i in 0..16 {
+        let digit = builtin.lossy_to[i64](hash & 15)
+        result = str_slice("0123456789abcdef", digit, digit + 1) + result
+        hash = hash >> 4
+    }
+    return result
+}
+
+fn query_open(data: String, version: String, expected: String) -> Option[QueryIndex] {
+    let header = "{\"schema_version\":2,\"version\":\"" + version + "\",\"sdk_id\":\"query-v3-" + version + "\",\"fingerprint\":\""
     let length_marker = "\",\"directory_bytes\":"
     let payload_marker = ",\"payload_bytes\":"
     let directory_marker = ",\n\"directory\":{\n"
@@ -56,12 +79,7 @@ fn query_open(data: String, version: String) -> Option[QueryIndex] {
     if size <= number || str_slice(data, 0, start) != header ||
         str_slice(data, start + 16, number) != length_marker { return None }
     let base = byte_address(data)
-    let mut at = start
-    while at < start + 16 {
-        let byte = query_byte(base, at)
-        if (byte < 48 || byte > 57) && (byte < 97 || byte > 102) { return None }
-        at += 1
-    }
+    if str_slice(data, start, start + 16) != expected { return None }
     let end = query_delimiter(base, number, size, 44)
     let length = query_number(str_slice(data, number, end)) ?? { return None }
     let next = end + str_len(payload_marker)
@@ -75,7 +93,8 @@ fn query_open(data: String, version: String) -> Option[QueryIndex] {
     let payload = directory_end + str_len(records_marker)
     if bytes <= 0 || bytes != size - payload - 4 || str_slice(data, size - 4, size) != "\n]}\n" ||
         str_slice(data, directory_end, payload) != records_marker { return None }
-    return Some(QueryIndex { data: data, size: size, version: version, fingerprint: str_slice(data, start, start + 16),
+    if query_checksum(base, first_key, size) != expected { return None }
+    return Some(QueryIndex { data: data, size: size, version: version, fingerprint: expected,
         first_key: first_key, directory_end: directory_end, payload: payload })
 }
 
@@ -126,7 +145,7 @@ fn query_sdk_path(path: String) -> String {
     return str_slice(path, 0, end)
 }
 
-fn query_load(version: String) -> Option[QueryIndex] {
+fn query_load(version: String, file: String, expected: String) -> Option[QueryIndex] {
     let executable = unsafe { keel_rt_host_executable() }
     let resolved = canonical_file(executable)
     for path in [executable, resolved] {
@@ -134,8 +153,9 @@ fn query_load(version: String) -> Option[QueryIndex] {
         let directory = host_path_dirname(path)
         let prefix = host_path_dirname(directory)
         for root in [directory, prefix, host_path_join(prefix, "share/kova")] {
-            let data = driver_tool_read(host_path_join(root, "index/std_query.index")) catch { continue }
-            return query_open(data, version)
+            let data = driver_tool_read(host_path_join(root, file)) catch { continue }
+            let valid = query_open(data, version, expected) ?? { continue }
+            return Some(valid)
         }
         if executable == resolved { break }
     }
@@ -144,8 +164,9 @@ fn query_load(version: String) -> Option[QueryIndex] {
     for root in [query_sdk_path(unsafe { keel_env_get("KEEL_INSTALLED_ROOT") }), host_installed_root(),
         if std_dir == "" { "" } else { host_path_dirname(std_dir) }] {
         if root == "" { continue }
-        let data = driver_tool_read(host_path_join(root, "index/std_query.index")) catch { continue }
-        return query_open(data, version)
+        let data = driver_tool_read(host_path_join(root, file)) catch { continue }
+        let valid = query_open(data, version, expected) ?? { continue }
+        return Some(valid)
     }
     return None
 }
@@ -157,7 +178,11 @@ struct QueryInput {
 
 struct QueryOptions {
     json: bool,
+    agent: bool,
+    code: bool,
+    schema: i64,
     batch: bool,
+    timings: bool,
     layer: String,
     full: bool,
     limit: i64,
@@ -223,7 +248,7 @@ fn query_suggestions(index: QueryIndex, key: String, hints: Vec[String]) {
         let names = query_find(index, "s:" + suffix)
         if names != "" {
             let spellings = split_vec(names, ",")
-            defer spellings.destroy()
+            defer spellings.drop()
             for candidate in spellings {
                 if query_near(name, to_lower(candidate), 0, 0, 2) {
                     hints.push(candidate)
@@ -287,7 +312,7 @@ fn query_expand(row: String, record: JsonCursor, limit: i64) -> Option[(String, 
     return Some((builder.finish(), output))
 }
 
-fn query_record(index: QueryIndex, span: String, options: QueryOptions) -> Option[(String, String)] {
+fn query_record(index: QueryIndex, span: String, options: QueryOptions, expand: bool) -> Option[(String, String)] {
     let length = str_len(span)
     let colon = query_delimiter(byte_address(span), 0, length, 58)
     if colon == length { return None }
@@ -307,9 +332,18 @@ fn query_record(index: QueryIndex, span: String, options: QueryOptions) -> Optio
     let second = record.next_array_elem() catch { return None }
     if !second { return None }
     let rendered = record.read_string() catch { return None }
+    let metadata = record.next_array_elem() catch { return None }
+    if !metadata { return None }
+    record.expect_array_start() catch { return None }
+    let mut contract = Vec[String].new()
+    defer contract.drop()
+    while record.next_array_elem() catch { return None } {
+        contract.push(record.read_string() catch { return None })
+    }
+    if contract.len() != 3 { return None }
     let mut result = (row, rendered)
     if record.peek_byte() == 44 {
-        if options.full || options.limit > 0 {
+        if expand {
             result = query_expand(row, record, options.limit) ?? { return None }
         } else {
             for part in [0, 1] {
@@ -322,6 +356,31 @@ fn query_record(index: QueryIndex, span: String, options: QueryOptions) -> Optio
     let extra = record.next_array_elem() catch { return None }
     if extra { return None }
     record.expect_eof() catch { return None }
+    let recipe = contains(row, "\"kind\":\"recipe\"")
+    if (recipe && !options.code) || (!recipe && !contains(row, "\"card\":")) {
+        let name = JsonCursor.create(row)
+        name.expect_object_start() catch { return None }
+        let first_field = name.next_object_field() catch { return None }
+        if first_field != Some("symbol") { return None }
+        let id = name.read_string() catch { return None }
+        result = (row, id + "\n" + (if recipe || rendered == "\n" { "" } else { rendered }))
+    }
+    if options.schema == 3 || options.agent {
+        let (raw, text) = result
+        let mut fields = JsonBuilder.create()
+        defer fields.close()
+        fields.begin_object()
+        let mut agent = text
+        let mut i = 0
+        for label in ["ownership", "data_movement", "failure"] {
+            fields.field_str(label, contract.index_get(i))
+            agent = agent + label + "=" + contract.index_get(i) + "\n"
+            i += 1
+        }
+        fields.end_object()
+        let suffix = fields.finish()
+        return Some((str_slice(raw, 0, str_len(raw) - 1) + "," + str_slice(suffix, 1, str_len(suffix)), agent))
+    }
     return Some(result)
 }
 
@@ -332,38 +391,187 @@ fn query_seen(seen: Vec[String], span: String) -> bool {
     return false
 }
 
+fn query_constraints(key: String) -> i64 {
+    let mut mask = 0
+    if contains(key, "zero_copy") || contains(key, "zero copy") || contains(key, "zero-copy") || contains(key, "零拷贝") { mask += 1 }
+    if contains(key, "no_alloc") || contains(key, "no alloc") || contains(key, "no-alloc") || contains(key, "无分配") || contains(key, "零分配") { mask += 2 }
+    if contains(key, "bounded") || contains(key, "有界") { mask += 4 }
+    if contains(key, "atomic") || contains(key, "原子") { mask += 8 }
+    return mask
+}
+
+// Match ASCII identifiers and adjacent Han characters without ever cutting
+// a UTF-8 sequence into a directory key.
+fn query_terms(key: String, terms: Vec[String]) {
+    let base = byte_address(key)
+    let size = str_len(key)
+    let mut at = 0
+    let mut previous = -1
+    while at < size {
+        let start = at
+        let ch = query_byte(base, at)
+        at += 1
+        let mut term = ""
+        if ch >= 224 && ch < 240 && at + 2 <= size {
+            at += 2
+            if previous >= 0 { term = str_slice(key, previous, at) }
+            previous = start
+        } else {
+            previous = -1
+            if (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) {
+                while at < size {
+                    let b = query_byte(base, at)
+                    if (b < 97 || b > 122) && (b < 48 || b > 57) { break }
+                    at += 1
+                }
+                term = str_slice(key, start, at)
+            }
+        }
+        if term != "" && !query_seen(terms, term) { terms.push(term) }
+    }
+}
+
+fn query_intent(symbols: QueryIndex, recipes: QueryIndex, key: String, code: bool) -> Option[String] {
+    let terms = Vec[String].new()
+    defer terms.drop()
+    query_terms(key, terms)
+    let required = query_constraints(key)
+    let count = query_number(query_find(recipes, "n:recipes")) ?? { return None }
+    let docs = split_vec(query_find(recipes, "n:docs"), ",")
+    defer docs.drop()
+    if count > docs.len() { return None }
+    // Pack sum of BM25F weights and distinct match count in a single word.
+    let scores = Vec[i64].new()
+    defer scores.drop()
+    for i in 0..docs.len() { scores.push(0) }
+    for term in terms {
+        let posting = query_find(recipes, "w:" + term)
+        if posting == "" { continue }
+        let hits = split_vec(posting, ",")
+        defer hits.drop()
+        for hit in hits {
+            let end = str_len(hit)
+            let colon = query_delimiter(byte_address(hit), 0, end, 58)
+            if colon == end { return None }
+            let id = query_number(str_slice(hit, 0, colon)) ?? { return None }
+            let weight = query_number(str_slice(hit, colon + 1, end)) ?? { return None }
+            if id >= docs.len() || weight > 100000 { return None }
+            let _updated = scores.set(id, scores.index_get(id) + weight * 1024 + 1)
+        }
+    }
+    let mut best = ""
+    let mut second = ""
+    let mut first_score = 0
+    let mut second_score = 0
+    for id in 0..docs.len() {
+        let packed = scores.index_get(id)
+        if packed == 0 || (code && id >= count) { continue }
+        let fields = split_vec(docs.index_get(id), ":")
+        defer fields.drop()
+        if fields.len() != 3 { return None }
+        let mask = query_number(fields.index_get(1)) ?? { return None }
+        if (mask & required) != required { continue }
+        let length = query_number(fields.index_get(2)) ?? { return None }
+        let dice = 200 * (packed % 1024) / (terms.len() + length)
+        let score = packed / 1024 + dice
+        if score <= second_score { continue }
+        let name = fields.index_get(0)
+        let span = if id < count { "@" + query_find(recipes, "p:" + name) } else { query_find(symbols, "e:" + name) }
+        if span == "" { continue }
+        if score > first_score {
+            second_score = first_score
+            second = best
+            first_score = score
+            best = span
+        } else {
+            second_score = score
+            second = span
+        }
+    }
+    if second == "" || code { return Some(best) }
+    return Some(best + "," + second)
+}
+
 fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> Option[String] {
     let key = to_lower(replace_all(input.text, "::", "."))
-    let (layer, offsets) = query_results(index, key, input.selector, options.layer)
+    let intent = input.selector == "w:"
+    let recipe = input.selector == "p:"
+    let mut recipes = index
+    let (initial_layer, initial_offsets) = query_results(index, key, input.selector, options.layer)
+    let mut layer = initial_layer
+    let mut offsets = initial_offsets
+    if recipe || intent {
+        recipes = query_load(index.version + "-" + index.fingerprint, "index/std_query_recipes.index", QUERY_RECIPES) ?? { return None }
+        if recipe {
+            layer = "l2"
+            let match_span = query_find(recipes, "p:" + key)
+            if match_span != "" { offsets = "@" + match_span }
+        } else {
+            offsets = query_intent(index, recipes, key, options.code) ?? { return None }
+        }
+        if options.code && offsets == "" { return None }
+    }
     let mut builder = JsonBuilder.create()
     defer builder.close()
     let mut output = ""
     builder.begin_object()
     if !options.batch {
-        builder.field_i64("schema_version", 2)
+        builder.field_i64("schema_version", options.schema)
         builder.field_str("version", index.version)
         builder.field_str("fingerprint", index.fingerprint)
     }
     builder.field_str("query", input.text)
     builder.field_str("layer", layer)
     builder.begin_field_array("results")
+    let budget = if layer == "l0" { 512 } else if recipe || options.code || options.full || options.layer == "all" || input.selector == "d:" {
+        8192
+    } else { 1536 }
+    // Reserve envelope bytes, counting worst-case JSON escapes in the query.
+    let mut used = if options.json { 155 + 6 * str_len(input.text) } else { 0 }
     if offsets != "" {
         let spans = split_vec(offsets, ",")
-        defer spans.destroy()
+        defer spans.drop()
         let seen = Vec[String].new()
-        defer seen.destroy()
+        defer seen.drop()
         let unlimited = input.selector == "d:" || options.full || options.layer == "all"
         let cap = if options.limit > 0 { options.limit } else if unlimited { spans.len() } else { 5 }
-        for span in spans {
-            if seen.len() >= cap { break }
-            if query_seen(seen, span) { continue }
-            seen.push(span)
-            let (row, rendered) = query_record(index, span, options) ?? { return None }
-            if options.json {
-                builder.elem_raw(row)
-            } else {
-                if output != "" { output = output + "\n" }
-                output = output + rendered
+        // Individual posting lists are ranked at generation time. Preserve
+        // stable-first order when merging exact, domain and keyword matches.
+        for pass in 0..2 {
+            if pass == 1 && options.layer != "all" { break }
+            for span in spans {
+                if seen.len() >= cap { break }
+                if query_seen(seen, span) { continue }
+                let is_recipe = starts_with(span, "@")
+                let source = if is_recipe { recipes } else { index }
+                let location = if is_recipe { str_slice(span, 1, str_len(span)) } else { span }
+                let expand = options.full || options.limit > 0
+                let mut result = query_record(source, location, options, expand) ?? { return None }
+                if expand && seen.is_empty() {
+                    let (raw, text) = result
+                    let size = if options.json { str_len(raw) } else { str_len(text) }
+                    if used + size + 1 > budget {
+                        result = query_record(source, location, options, false) ?? { return None }
+                    }
+                }
+                let (row, rendered) = result
+                if options.code {
+                    if !is_recipe || str_len(rendered) > 8192 { return None }
+                    return Some(rendered)
+                }
+                if options.layer == "all" && (pass == 0) != contains(row, "\"stability\":\"stable\"") { continue }
+                seen.push(span)
+                used += if options.json { str_len(row) + 1 } else { str_len(rendered) + 1 }
+                if used > budget {
+                    if seen.len() == 1 { return None }
+                    break
+                }
+                if options.json {
+                    builder.elem_raw(row)
+                } else {
+                    if output != "" { output = output + "\n" }
+                    output = output + rendered
+                }
             }
         }
     }
@@ -371,7 +579,7 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     builder.begin_field_array("suggestions")
     if offsets == "" {
         let hints = Vec[String].new()
-        defer hints.destroy()
+        defer hints.drop()
         query_suggestions(index, key, hints)
         output = "No results for '" + input.text + "'\n"
         for hint in hints {
@@ -381,21 +589,31 @@ fn query_answer(index: QueryIndex, input: QueryInput, options: QueryOptions) -> 
     }
     builder.end_array()
     builder.end_object()
-    return Some(if options.json { builder.finish() } else { output })
+    let answer = if options.json { builder.finish() } else { output }
+    if str_len(answer) + 1 > budget { return None }
+    return Some(answer)
 }
 
 fn query_options(argv: Vec[String], inputs: Vec[QueryInput]) -> Option[QueryOptions] {
-    let mut options = QueryOptions { json: false, batch: false, layer: "", full: false, limit: 0 }
+    let mut options = QueryOptions { json: false, agent: false, code: false, schema: 2, batch: false, timings: false, layer: "", full: false, limit: 0 }
     let mut at = 2
     while at < argv.len() {
         let arg = argv.index_get(at)
         at += 1
         if (arg == "--json" || arg == "--format=json") && !options.json {
             options.json = true
+        } else if arg == "--format=code" && !options.code {
+            options.code = true
+        } else if arg == "--format=agent" && !options.agent {
+            options.agent = true
+        } else if arg == "--schema=3" && options.schema == 2 {
+            options.schema = 3
         } else if (arg == "--layer=l0" || arg == "--layer=all") && options.layer == "" {
             options.layer = if arg == "--layer=l0" { "l0" } else { "all" }
         } else if arg == "--batch" && !options.batch {
             options.batch = true
+        } else if arg == "--timings" && !options.timings {
+            options.timings = true
         } else if arg == "--full" && !options.full {
             options.full = true
         } else if starts_with(arg, "--limit=") && options.limit == 0 {
@@ -405,9 +623,14 @@ fn query_options(argv: Vec[String], inputs: Vec[QueryInput]) -> Option[QueryOpti
         } else {
             let mut selector = ""
             let mut text = trim(arg)
-            if arg == "--module" || arg == "--type" {
+            if arg == "--how" || arg == "--problem" || arg == "--intent" || arg == "--recipe" {
                 if at == argv.len() { return None }
-                selector = if arg == "--module" { "d:" } else { "t:" }
+                selector = if arg == "--recipe" { "p:" } else { "w:" }
+                text = trim(argv.index_get(at))
+                at += 1
+            } else if arg == "--module" || arg == "--type" || arg == "--impl" {
+                if at == argv.len() { return None }
+                selector = if arg == "--module" { "d:" } else if arg == "--impl" { "i:" } else { "t:" }
                 text = trim(argv.index_get(at))
                 at += 1
             }
@@ -415,17 +638,22 @@ fn query_options(argv: Vec[String], inputs: Vec[QueryInput]) -> Option[QueryOpti
             inputs.push(QueryInput { text: text, selector: selector })
         }
     }
-    if inputs.is_empty() { return None }
+    if inputs.is_empty() || (options.agent && options.json) || (options.schema == 3 && !options.json) { return None }
     if inputs.len() > 1 { options.batch = true }
+    if options.code {
+        if options.json || options.agent || options.batch { return None }
+        let selector = inputs.index_get(0).selector
+        if selector != "p:" && selector != "w:" { return None }
+    }
     return Some(options)
 }
 
-fn query_error(message: String, status: i64, json: bool, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+fn query_error(message: String, status: i64, json: bool, schema: i64, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     if json {
         let mut builder = JsonBuilder.create()
         defer builder.close()
         builder.begin_object()
-        builder.field_i64("schema_version", 2)
+        builder.field_i64("schema_version", schema)
         builder.field_bool("ok", false)
         builder.field_str("error", trim(message))
         builder.end_object()
@@ -436,29 +664,40 @@ fn query_error(message: String, status: i64, json: bool, out: fn(String) -> bool
 
 pub fn driver_query_cli(argv: Vec[String], version: String, out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     let mut json = false
+    let mut schema = 2
     for arg in argv {
         if arg == "--help" || arg == "-h" { return driver_write(QUERY_USAGE, out, 0) }
+        if arg == "--schema=3" { schema = 3 }
         if arg == "--json" || arg == "--format=json" { json = true }
     }
     let inputs = Vec[QueryInput].new()
-    defer inputs.destroy()
-    let options = query_options(argv, inputs) ?? { return query_error(QUERY_USAGE, 2, json, out, err) }
-    let index = query_load(version) ?? {
-        return query_error("kova query: offline index missing or incompatible with kova " + version + "\n", 1, json, out, err)
+    defer inputs.drop()
+    let options = query_options(argv, inputs) ?? { return query_error(QUERY_USAGE, 2, json, schema, out, err) }
+    let start = if options.timings { unsafe { keel_monotonic_now_ns() } } else { 0 }
+    let index = query_load(version, "index/std_query.index", QUERY_SYMBOLS) ?? {
+        return query_error("kova query: offline index missing or incompatible with kova " + version + "\n", 1, json, options.schema, out, err)
     }
     let mut builder = JsonBuilder.create()
     defer builder.close()
     if json && options.batch {
         builder.begin_object()
-        builder.field_i64("schema_version", 2)
+        builder.field_i64("schema_version", options.schema)
         builder.field_str("version", index.version)
         builder.field_str("fingerprint", index.fingerprint)
         builder.begin_field_array("queries")
     }
     let mut text = ""
+    let mut batch_bytes = 128
     for input in inputs {
+        if str_len(input.text) > 256 {
+            return query_error("kova query: query exceeds byte limit\n", 2, json, options.schema, out, err)
+        }
         let answer = query_answer(index, input, options) ?? {
-            return query_error("kova query: invalid offline index record\n", 1, json, out, err)
+            return query_error("kova query: invalid offline index record or unavailable recipe\n", 1, json, options.schema, out, err)
+        }
+        batch_bytes += str_len(answer) + 1
+        if options.batch && batch_bytes > 8192 {
+            return query_error("kova query: batch exceeds byte limit\n", 2, json, options.schema, out, err)
         }
         if json && options.batch {
             builder.elem_raw(answer)
@@ -473,5 +712,9 @@ pub fn driver_query_cli(argv: Vec[String], version: String, out: fn(String) -> b
         text = builder.finish()
     }
     if json { text = text + "\n" }
+    if options.timings {
+        let elapsed = unsafe { keel_monotonic_now_ns() } - start
+        if !err("lookup-ns=" + i64_text(elapsed) + "\n") { return 2 }
+    }
     return driver_write(text, out, 0)
 }

@@ -34,7 +34,15 @@ fn reg_fn(st: CompilerState, name: String, ret_ty: i64, param_types: i64, pos: i
 }
 
 fn method_name(st: CompilerState, owner: i64, name: String) -> String {
-    return "$method." + aggregate_name(st, owner) + "." + name
+    let entry = aggregate_entry(st, owner)
+    let pos = ivec_get(entry, 0)
+    let receiver = aggregate_name(st, owner)
+    // Provider objects also contain the original methods. Disambiguate
+    // private receivers whose aggregate name has no package qualifier.
+    if pos >= 0 && !has_decl_flag(ivec_get(entry, 7), 16) && receiver == token_text(st, pos) {
+        return "$method.$private." + package_name(st, pos) + "." + receiver + "." + name
+    }
+    return "$method." + receiver + "." + name
 }
 
 fn has_receiver(st: CompilerState, id: i64) -> bool {
@@ -194,6 +202,7 @@ fn reg_named_var(st: CompilerState, pos: i64, name: String, ty: i64, is_mut: i64
         let _kir_name: i64 = svec_push(kir_names, kir_name)
         let _parameter: i64 = ivec_push(st.var_type_parameters, -1)
         let _position: i64 = ivec_push(st.var_positions, pos)
+        let _drop_plan = ivec_push(st.var_drop_plans, 0)
         let _place = svec_push(st.var_cleanup_places, "")
         let _depth: i64 = ivec_push(st.var_depths, read_state_cell(st.scope_depth))
         let _manager: i64 = ivec_push(st.var_managers, 0)
@@ -209,6 +218,7 @@ fn reg_named_var(st: CompilerState, pos: i64, name: String, ty: i64, is_mut: i64
         svec_set(kir_names, id, kir_name)
         ivec_set(st.var_type_parameters, id, -1)
         ivec_set(st.var_positions, id, pos)
+        ivec_set(st.var_drop_plans, id, 0)
         svec_set(st.var_cleanup_places, id, "")
         ivec_set(st.var_depths, id, read_state_cell(st.scope_depth))
         ivec_set(st.var_managers, id, 0)
@@ -312,7 +322,7 @@ fn implements_trait(st: CompilerState, trait_ty: i64, owner: i64) -> bool {
         return true
     }
     return ivec_len(st.imported_impls) != 0 &&
-        imported_impl(st, bmeta_qualified_type(st, trait_ty), bmeta_qualified_type(st, owner)) != 0
+        imported_impl(st, bmeta_impl_identity(st, trait_ty), bmeta_impl_identity(st, owner)) != 0
 }
 
 fn manager_target_type(st: CompilerState, ty: i64) -> i64 {

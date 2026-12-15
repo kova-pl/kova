@@ -7,7 +7,7 @@ import elf64_direct_writer.{
     binary_buffer, binary_cstring, binary_le, binary_name_valid, binary_patch_le, binary_zeroes,
     build_elf64_relocatable,
 }
-import std.bytes.{ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 pub enum Aarch64Format { Elf64, MachO }
@@ -41,11 +41,11 @@ pub fn lite_sdk_route(release: bool, stackless_fallback: bool, plugin_installed:
     return LiteSdkRoute.InstallReleasePlugin
 }
 
-pub fn encode_aapcs64_call(add_imm12: i64) -> Result[ByteBuffer, Aarch64Error] {
+pub fn encode_aapcs64_call(add_imm12: i64) -> Result[Bytes, Aarch64Error] {
     if add_imm12 < 0 || add_imm12 > 4095 { return Err(Aarch64Error.InvalidImmediate) }
     let text = binary_buffer(TEXT_SIZE) catch error { return Err(Aarch64Error.Object(error)) }
     binary_zeroes(text, TEXT_SIZE) catch error {
-        text.destroy()
+        text.drop()
         return Err(Aarch64Error.Object(error))
     }
     binary_patch_le(text, 0, AARCH64_SAVE_FRAME, 4)
@@ -60,13 +60,13 @@ pub fn encode_aapcs64_call(add_imm12: i64) -> Result[ByteBuffer, Aarch64Error] {
 pub enum Aarch64IntegerOp { Add, Sub, Mul, And, Or, Xor }
 
 // General AAPCS64 integer frames store local and temporary words below x29.
-pub fn aarch64_frame_begin(text: ByteBuffer) -> Result[void, ElfError] {
+pub fn aarch64_frame_begin(text: Bytes) -> Result[void, ElfError] {
     try binary_le(text, AARCH64_SAVE_FRAME, 4)
     try binary_le(text, AARCH64_SET_FP, 4)
     return binary_zeroes(text, 4) // Patched once the required frame size is known.
 }
 
-pub fn aarch64_frame_end(text: ByteBuffer, start: i64, slots: i64) -> Result[void, ElfError] {
+pub fn aarch64_frame_end(text: Bytes, start: i64, slots: i64) -> Result[void, ElfError] {
     if slots < 0 || slots > 510 { return Err(ElfError.TooLarge) }
     let bytes = builtin.lossy_to[u64]((slots + 1) / 2 * 16)
     binary_patch_le(text, start + 8, 0xd10003ff | (bytes << 10), 4) // sub sp, sp, #bytes
@@ -75,13 +75,13 @@ pub fn aarch64_frame_end(text: ByteBuffer, start: i64, slots: i64) -> Result[voi
     return binary_le(text, AARCH64_RET, 4)
 }
 
-pub fn aarch64_stack_word(text: ByteBuffer, load: bool, reg: i64, slot: i64) -> Result[void, ElfError] {
+pub fn aarch64_stack_word(text: Bytes, load: bool, reg: i64, slot: i64) -> Result[void, ElfError] {
     if slot < 0 || slot >= 510 { return Err(ElfError.TooLarge) }
     let instruction: u64 = if load { 0xf94003e0 } else { 0xf90003e0 }
     return binary_le(text, instruction | (builtin.lossy_to[u64](slot) << 10) | builtin.lossy_to[u64](reg), 4)
 }
 
-pub fn aarch64_constant(text: ByteBuffer, value: i64, wide: bool) -> Result[void, ElfError] {
+pub fn aarch64_constant(text: Bytes, value: i64, wide: bool) -> Result[void, ElfError] {
     let bits = builtin.bitcast[u64](value)
     let sf: u64 = if wide { 0x80000000 } else { 0 }
     let count = if wide { 4 } else { 2 }
@@ -97,7 +97,7 @@ pub fn aarch64_constant(text: ByteBuffer, value: i64, wide: bool) -> Result[void
 }
 
 // Inputs are w9/x9 and w10/x10, with the result in w9/x9.
-pub fn aarch64_integer_op(text: ByteBuffer, op: Aarch64IntegerOp, wide: bool) -> Result[void, ElfError] {
+pub fn aarch64_integer_op(text: Bytes, op: Aarch64IntegerOp, wide: bool) -> Result[void, ElfError] {
     let instruction: u64 = match op {
         .Add => 0x0b0a0129,
         .Sub => 0x4b0a0129,
@@ -110,7 +110,7 @@ pub fn aarch64_integer_op(text: ByteBuffer, op: Aarch64IntegerOp, wide: bool) ->
     return binary_le(text, sf | instruction, 4)
 }
 
-pub fn aarch64_call(text: ByteBuffer, calls: Vec[ElfRelocation], callee: String) -> Result[void, ElfError] {
+pub fn aarch64_call(text: Bytes, calls: Vec[ElfRelocation], callee: String) -> Result[void, ElfError] {
     let offset = text.len()
     try binary_le(text, AARCH64_BL, 4)
     calls.push(ElfRelocation { offset: offset, target: callee, kind: R_AARCH64_CALL26, addend: 0 })
@@ -120,12 +120,12 @@ pub fn aarch64_call(text: ByteBuffer, calls: Vec[ElfRelocation], callee: String)
 // Emit a function that calls callee(x + add_imm12) and returns its result.
 // Function and callee are unprefixed linker names. The caller owns the object.
 pub fn emit_aarch64_call_object(format: Aarch64Format, source: String, function: String,
-    callee: String, add_imm12: i64) -> Result[ByteBuffer, Aarch64Error] {
+    callee: String, add_imm12: i64) -> Result[Bytes, Aarch64Error] {
     if !binary_name_valid(function) || !binary_name_valid(callee) || function == callee {
         return Err(Aarch64Error.InvalidSymbol)
     }
     let text = try encode_aapcs64_call(add_imm12)
-    defer text.destroy()
+    defer text.drop()
     let object = match format {
         .Elf64 => emit_elf_call(source, function, callee, text),
         .MachO => emit_macho_call(function, callee, text),
@@ -133,34 +133,34 @@ pub fn emit_aarch64_call_object(format: Aarch64Format, source: String, function:
     return Ok(object)
 }
 
-fn emit_elf_call(source: String, function: String, callee: String, text: ByteBuffer) -> Result[ByteBuffer, ElfError] {
+fn emit_elf_call(source: String, function: String, callee: String, text: Bytes) -> Result[Bytes, ElfError] {
     let defs = Vec[ElfSymbol].new()
-    defer defs.destroy()
+    defer defs.drop()
     defs.push(ElfSymbol { name: function, section: ".text", offset: 0, size: TEXT_SIZE, kind: ELF_FUNC })
     let externals = Vec[String].new()
-    defer externals.destroy()
+    defer externals.drop()
     externals.push(callee)
     let calls = Vec[ElfRelocation].new()
-    defer calls.destroy()
+    defer calls.drop()
     calls.push(ElfRelocation { offset: CALL_OFFSET, target: callee, kind: R_AARCH64_CALL26, addend: 0 })
     let extras = Vec[ElfExtraSection].new()
-    defer extras.destroy()
+    defer extras.drop()
     return build_elf64_relocatable(ElfMachine.AArch64, source, text, defs, externals, calls, extras)
 }
 
-fn emit_macho_call(function: String, callee: String, text: ByteBuffer) -> Result[ByteBuffer, ElfError] {
+fn emit_macho_call(function: String, callee: String, text: Bytes) -> Result[Bytes, ElfError] {
     // One segment with one section, one relocation, and two nlist_64 entries.
     let fixed_size = MACH_TEXT_OFFSET + TEXT_SIZE + 8 + 32
     if function.len() > 4294967295 - callee.len() - 12 { return Err(ElfError.TooLarge) }
     let out = try binary_buffer(fixed_size)
     encode_macho_call(out, function, callee, text) catch error {
-        out.destroy()
+        out.drop()
         return Err(error)
     }
     return Ok(out)
 }
 
-fn encode_macho_call(out: ByteBuffer, function: String, callee: String, text: ByteBuffer) -> Result[void, ElfError] {
+fn encode_macho_call(out: Bytes, function: String, callee: String, text: Bytes) -> Result[void, ElfError] {
     try binary_zeroes(out, MACH_TEXT_OFFSET)
     out.append_bytes(text) catch { return Err(ElfError.OutOfMemory) }
     let reloc_offset = out.len()

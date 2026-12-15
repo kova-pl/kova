@@ -46,6 +46,141 @@ class DynAbiTests(unittest.TestCase):
     def executable(self):
         return self.root / ("app.exe" if os.name == "nt" else "app")
 
+    def test_imported_mutable_method_borrows_both_places(self):
+        provider = self.write("provider.kova", """package provider
+pub struct Counter { pub value: i64 }
+impl Counter {
+    pub fn add(mut self, mut amount: i64) {
+        self.value += amount
+        amount += 1
+    }
+}
+""")
+        self.write("provider.bmeta", self.command(KOVA, "check", provider, "--emit-bmeta"))
+        obj = self.root / "provider.o"
+        definition = self.root / "definition.kir"
+        self.command(KOVA, "build", provider, "--emit-obj", "--emit-kir", definition, "-o", obj)
+        provider.unlink()
+        consumer = self.write("consumer.kova", """package consumer
+import provider.{Counter}
+fn main() -> i64 {
+    let mut counter = Counter { value: 40 }
+    let mut amount: i64 = 2
+    counter.add(mut amount)
+    assert_eq(counter.value, 42)
+    assert_eq(amount, 3)
+    return 0
+}
+""")
+        imported = self.root / "import.kir"
+        self.command(KOVA, "build", consumer, f"--link-lib={obj}", "--emit-kir", imported,
+                     "-o", self.executable())
+        for kir, kind in ((definition, "FN"), (imported, "IMPORT")):
+            text = kir.read_text()
+            [symbol] = re.findall(rf"(?m)^{kind} (\S*add\.\$mut) .*ptr_mut:i64", text)
+            self.assertIn(f"ATTR fn {symbol} borrow_mut_self", text)
+        self.command(self.executable())
+
+    def test_c_callback_round_trip(self):
+        provider = self.write("provider.kova", """package provider
+@repr(.c)
+pub struct Hooks { pub run: extern "C" fn(i64) -> i64 }
+pub fn echo(cb: extern "C" fn(i64) -> i64) -> extern "C" fn(i64) -> i64 {
+    return cb
+}
+""")
+        document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
+        provider.unlink()
+        consumer = self.write("consumer.kova", """package consumer
+import provider.{Hooks, echo}
+fn load(h: Hooks) -> extern "C" fn(i64) -> i64 { return echo(h.run) }
+""")
+        self.write("provider.bmeta", json.dumps(document))
+        self.command(KOVA, "check", consumer)
+        for invalid in ('extern "X" fn(i64)->i64', '"C" fn(i64)->i64', 'extern "C" i64'):
+            document["summary"]["fns"][0]["params"][0] = invalid
+            self.write("provider.bmeta", json.dumps(document))
+            result = subprocess.run([KOVA, "check", consumer], cwd=self.root, env=self.env,
+                                    text=True, capture_output=True, timeout=240)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("E0891", result.stderr)
+
+    def test_impl_identity_must_match_canonical_key(self):
+        provider = self.write("provider.kova", """package provider
+pub trait Label { fn label(self) -> i64 }
+pub struct Item[T] { pub n: T }
+impl Label for Item[i64] { fn label(self) -> i64 { return self.n } }
+""")
+        document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
+        provider.unlink()
+        consumer = self.write("consumer.kova", "package consumer\nimport provider.{Item, Label}\n")
+        self.write("provider.bmeta", json.dumps(document))
+        self.command(KOVA, "check", consumer)
+        [record] = document["summary"]["impls"]
+        trait, term = record["canonical_key"]
+        for change in ({"trait": "provider.Other"}, {"type": "provider.Other"},
+                       {"type_pkg": "other"}, {"trait_pkg": "other"}, {"impl_pkg": "other"},
+                       {"type": "provider.Item[u64]", "name": "impl provider.Label for provider.Item[u64]"},
+                       {"type_pkg": "$builtin", "canonical_key": [trait, [record["type"], []]]},
+                       {"canonical_key": [trait, [term[0], [["u64", []]]]]},
+                       {"canonical_key": [trait, ["$pkg.8_provider5_Other", []]]}):
+            with self.subTest(change=change):
+                if "canonical_key" in change:
+                    digest = 14695981039346656037
+                    for byte in json.dumps(change["canonical_key"], separators=(",", ":")).encode():
+                        digest = ((digest ^ byte) * 1099511628211) % (1 << 64)
+                    change["canonical_key_hash"] = f"{digest:016x}"
+                document["summary"]["impls"] = [{**record, **change}]
+                self.write("provider.bmeta", json.dumps(document))
+                result = subprocess.run([KOVA, "check", consumer], cwd=self.root, env=self.env,
+                                        text=True, capture_output=True, timeout=240)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("E0891", result.stderr)
+
+    def test_impl_flattened_type_leaves_are_complete_types(self):
+        provider = self.write("provider.kova", """package provider
+pub trait Label { fn label(self) -> i64 }
+pub struct Item[T] { pub n: T }
+impl Label for Item[i64] { fn label(self) -> i64 { return self.n } }
+""")
+        document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
+        provider.unlink()
+        consumer = self.write("consumer.kova", "package consumer\nimport provider.{Item, Label}\n")
+        [record] = document["summary"]["impls"]
+        trait, term = record["canonical_key"]
+        valid = ("*const i64", "[]mut provider.Item[i64]", "[4]*mut u8",
+                 "(i64,provider.Item[bool])", "fn(i64)->bool",
+                 'extern "C" fn(*const u8)->i64',
+                 "@bmeta.no_block @pure @no_alloc @no_suspend fn(mut i64)->void",
+                 "[]provider.Item[true]", "[]provider.Item[18446744073709551615]",
+                 "[]provider.Item['é']", "[]provider.Item['\\n']",
+                 "[]dyn provider.Label[Item=provider.Item[i64]]", "[]Option[Result[i64,bool]]",
+                 "[]ref mut $0")
+        invalid = ("@bmeta.no_panic fn()->void", "*garbage", "*const ", "*mut []", "[]", "[x]i64", "[4]",
+                   "[]provider..Item", "[]provider.Item[i64,]", "(i64,)",
+                   "fn(i64)->", "*const i64 trailing", "[]provider.Item[01]",
+                   "[]provider.Item[18446744073709551616]", "[]provider.Item['ab']",
+                   "[]Option[i64,bool]", "[]Result[i64]", "[]dyn provider.Label[B=i64,A=bool]",
+                   "@pure @pure fn()->void", 'extern "X" fn()->void')
+        for leaf in valid + invalid:
+            with self.subTest(leaf=leaf):
+                key = [trait, [term[0], [[leaf, []]]]]
+                digest = 14695981039346656037
+                for byte in json.dumps(key, separators=(",", ":"), ensure_ascii=False).encode():
+                    digest = ((digest ^ byte) * 1099511628211) % (1 << 64)
+                receiver = f"provider.Item[{leaf}]"
+                document["summary"]["impls"] = [{**record, "type": receiver,
+                    "name": f"impl provider.Label for {receiver}", "canonical_key": key,
+                    "canonical_key_hash": f"{digest:016x}"}]
+                self.write("provider.bmeta", json.dumps(document))
+                result = subprocess.run([KOVA, "check", consumer], cwd=self.root, env=self.env,
+                                        text=True, capture_output=True, timeout=240)
+                if leaf in valid:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("E0891", result.stderr)
+
     def test_associated_type_order_survives_metadata_only_import(self):
         provider = self.write("provider.kova", """\
 package provider
@@ -73,7 +208,7 @@ fn provider_probe() -> i64 {
         document = json.loads(self.command(KOVA, "check", provider, "--emit-bmeta"))
         [pair] = document["summary"]["traits"]
         self.assertEqual(
-            {row["name"]: row["index"] for row in pair["associated_types"]},
+            {row["name"]: row["decl_index"] for row in pair["associated_types"]},
             {"Zeta": 0, "Alpha": 1},
         )
         provider_kir = self.root / "provider.kir"
@@ -143,12 +278,12 @@ pub trait Pair {
         consumer = self.write("consumer.kova", "package consumer\nimport provider.{Pair}\n")
 
         for case, rows in (
-            ("duplicate", [zeta, {**alpha, "index": zeta["index"]}]),
+            ("duplicate", [zeta, {**alpha, "decl_index": zeta["decl_index"]}]),
             ("partial", [{"name": zeta["name"]}, alpha]),
-            ("negative", [zeta, {**alpha, "index": -1}]),
-            ("out of range", [zeta, {**alpha, "index": 2}]),
-            ("null", [zeta, {**alpha, "index": None}]),
-            ("string", [zeta, {**alpha, "index": str(alpha["index"])}]),
+            ("negative", [zeta, {**alpha, "decl_index": -1}]),
+            ("out of range", [zeta, {**alpha, "decl_index": 2}]),
+            ("null", [zeta, {**alpha, "decl_index": None}]),
+            ("string", [zeta, {**alpha, "decl_index": str(alpha["decl_index"])}]),
         ):
             with self.subTest(case=case):
                 pair["associated_types"] = rows
@@ -215,6 +350,7 @@ pub trait Pair {
     def test_no_suspend_impl_dispatches_from_native_and_suspending_callers(self):
         source = self.write("dispatch.kova", """\
 package dispatch
+import std.time.{Deadline}
 import std.task.{TaskMgr}
 
 extern "C" fn keel_coro_yield()
@@ -258,7 +394,7 @@ fn main() -> i64 {
     manager.spawn(move || {
         assert_eq(across_yield(value), 109)
     }) catch { assert(false) }
-    assert(manager.join(0))
+    assert(manager.join(Deadline.none()))
     return 0
 }
 """)

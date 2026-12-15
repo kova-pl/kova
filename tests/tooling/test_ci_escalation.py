@@ -143,11 +143,18 @@ class EscalationTests(unittest.TestCase):
                              "cold_seed=false\nmatched_paths=[]\nlane=lightweight\n"
                              "run_linux=false\nrun_macos=false\nrun_windows=false\n")
 
+    def test_std_units_changes_require_three_platforms(self):
+        for path in ("std/http/wire.kova", "x/main.kova", "std/LICENSE.txt",
+                     "tests/std_units/url/query_test.kova", "contracts/std_core_manifest.json",
+                     "scripts/run_std_units.py"):
+            with self.subTest(path=path):
+                self.assert_lane(self.run_cli("--event-name", "pull_request", path), "full")
+
     def test_pr_code_and_unclassified_paths_use_fast_linux(self):
         for path in (
-            "compiler/parser.kova", "std/http/wire.kova", "x/main.kova", "rt/mem/main.kova",
+            "compiler/parser.kova", "rt/mem/main.kova",
             "runtime/main.kova", "tests/new_test.py", "scripts/helper.py", "benchmarks/test.kova",
-            "scripts/audit_nested/ignored.py", "scripts/audit_inputs.json", "std/LICENSE.txt",
+            "scripts/audit_nested/ignored.py", "scripts/audit_inputs.json",
             "runtime/native/rt_carrier.c", ".github/workflows/ci.yml", "CMakeLists.txt",
             "bootstrap/stage1_seed.bc", "unclassified/root-file",
         ):
@@ -172,7 +179,7 @@ class EscalationTests(unittest.TestCase):
             with self.subTest(path=path):
                 matched = match_paths([path])
                 self.assert_lane(self.run_cli(
-                    "--event-name", "pull_request", "docs/guide.md", "std/io.kova", path,
+                    "--event-name", "pull_request", "docs/guide.md", path,
                 ), "fast_linux", cold_seed=bool(matched), matched=matched)
 
     def test_toolchain_lockfile_changes_require_full_ci_and_cold_seed(self):
@@ -289,7 +296,7 @@ class WorkflowContractTests(unittest.TestCase):
     DRAFT_PR_ENV = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
     PLATFORM_JOBS = {
         "linux-x64": ("build", "tests", "extras"),
-        "macos-arm64": ("build", "tests"),
+        "macos-arm64": ("build",),
         "windows-x64": ("build", "tests"),
     }
 

@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import unittest
 
+from pir_whitebox import stage_fixture, stage_pir
+
 
 ROOT = Path(__file__).resolve().parents[2]
 LINUX = "x86_64-unknown-linux-gnu"
@@ -121,7 +123,7 @@ RET (call combine (var a) (var b) (var d) (field (var p) a 0) (field (var p) b 1
 ENDFN
 '''
 
-DRIVER = """package direct_pir_diff
+DRIVER = """package kova_stage1
 
 import stage1.direct_x86_64.dir_lower.{direct_x86_64_object_for_target, direct_x86_64_object_from_pir}
 import stage1.llvm_kir_parse.{lkp_free_module, lkp_parse_kir}
@@ -129,13 +131,13 @@ import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_verify, lkp_to_pir, lkp_to_pir_lowered}
 import stage1.pir.pir_model.{PIR_NONE, PirError}
 import std.collections.{HashSet}
-import std.fs.{OsFs}
+import build_cas
 import std.io.{eprintln}
 import std.process.{env_get}
 
 @io
 fn main() -> i64 {
-    let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 2 }
+    let fs = BuildCacheFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 2 }
     defer fs.destroy()
     let kir = fs.read_to_string("slice.kir", 32768) catch { return 3 }
     let action = env_get("KOVA_PIR_DIFF_ACTION") ?? ""
@@ -153,7 +155,7 @@ fn main() -> i64 {
             let pools = pir.pools()
             assert(!pir.is_publishable())
             let views = HashSet[String].create()
-            defer views.destroy()
+            defer views.drop()
             let verified = lkp_pir_verify(parsed, pir, views, None) catch { return 21 }
             match verified { PirVerification.Published => {}, _ => { return 22 }, }
             assert(pir.is_publishable())
@@ -170,7 +172,7 @@ fn main() -> i64 {
                 let bytes = kpir_encode(pir) catch error {
                     return match error { PirError.UnverifiedModule => 0, _ => 24 }
                 }
-                bytes.destroy()
+                bytes.drop()
                 return 25
             }
             let object = direct_x86_64_object_from_pir(parsed, pir, "main.kova", target) catch message {
@@ -178,7 +180,7 @@ fn main() -> i64 {
                 eprintln(message)
                 return 26
             }
-            object.destroy()
+            object.drop()
             return 27
         }
         if action == "abi-mismatch" {
@@ -192,11 +194,11 @@ fn main() -> i64 {
                 eprintln(message)
                 return 0
             }
-            object.destroy()
+            object.drop()
             return 17
         }
         let bytes = kpir_encode(pir) catch { return 6 }
-        defer bytes.destroy()
+        defer bytes.drop()
         if action == "roundtrip" {
             let decoded = kpir_decode(bytes) catch { return 12 }
             defer decoded.destroy()
@@ -209,7 +211,7 @@ fn main() -> i64 {
                 eprintln(message)
                 return 13
             }
-            object.destroy()
+            object.drop()
             return 20
         } else {
             fs.write_bytes_atomic("slice.kpir", bytes) catch { return 7 }
@@ -219,24 +221,24 @@ fn main() -> i64 {
             eprintln(message)
             return 10
         }
-        defer obj.destroy()
+        defer obj.drop()
         fs.write_bytes_atomic("direct.o", obj) catch { return 11 }
     }
     return 0
 }
 """
 
-LLVM_DRIVER = """package direct_pir_llvm_reference
+LLVM_DRIVER = """package kova_stage1
 
 import stage1.llvm_ir_lower.{LilLowerOptions, LilTarget, lil_lower_module_to_ll}
 import stage1.target_abi.{lil_c_native_data_layout}
-import std.fs.{OsFs}
+import build_cas
 import std.io.{eprintln}
 import std.process.{env_get}
 
 @io
 fn main() -> i64 {
-    let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 2 }
+    let fs = BuildCacheFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 2 }
     defer fs.destroy()
     let kir = fs.read_to_string("slice.kir", 32768) catch { return 3 }
     let target = env_get("KOVA_PIR_DIFF_TARGET") ?? ""
@@ -359,7 +361,19 @@ class CompilerTest(unittest.TestCase):
         return log.read_text(errors="replace") if read else ""
 
 
-class DirectPirDifferential(CompilerTest):
+class PirCompilerTest(CompilerTest):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.pir_compiler, cls.pir_root, cls.pir_env = stage_pir(cls.compiler, cls.directory, cls.env)
+
+    @classmethod
+    def pir_command(cls, action, source, *args, **environment):
+        entry = stage_fixture(cls.pir_root, source)
+        cls.command(cls.pir_compiler, action, entry, *args, env=dict(cls.pir_env, **environment))
+
+
+class DirectPirDifferential(PirCompilerTest):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
@@ -373,7 +387,7 @@ class DirectPirDifferential(CompilerTest):
         source.write_text(DRIVER)
         cls.binary = cls.directory / ("driver.exe" if os.name == "nt" else "driver")
         (cls.directory / "slice.kir").write_text(KIR)
-        cls.command(cls.compiler, "build", source, "-o", cls.binary)
+        cls.pir_command("build", source, "-o", cls.binary)
 
     def test_raw_aggregate_equality_rejects_string_fields(self):
         source = self.directory / "slice.kir"
@@ -423,7 +437,7 @@ ENDFN
             reference_dir.mkdir(exist_ok=True)
             source = reference_dir / "driver.kova"
             source.write_text(LLVM_DRIVER)
-            self.command(self.compiler, "build", source, "-o", reference)
+            self.pir_command("build", source, "-o", reference)
         self.command(reference, env=dict(self.env, KOVA_PIR_DIFF_TARGET=target))
         obj = self.directory / f"llvm-{target}.o"
         # Match the direct writer's DWARF surface (.debug_info and .debug_line).
@@ -611,7 +625,7 @@ ENDFN
         self.assertEqual(results, ["64 94 86"] * 3)
 
 
-class DirectSmokeFixtures(CompilerTest):
+class DirectSmokeFixtures(PirCompilerTest):
     def test_struct_string_equality_uses_value_comparison(self):
         source = self.directory / "string_equality.kova"
         source.write_text("""\
@@ -637,11 +651,7 @@ fn main() -> i64 {
 
     def run_fixture(self, name):
         fixture = ROOT / "tests" / "stage1_conformance" / f"x86_64_direct_{name}_test.kova"
-        source = self.directory / fixture.name
-        source.write_text(fixture.read_text().replace(
-            "import direct_x86_64.", "import stage1.direct_x86_64."
-        ))
-        self.command(self.compiler, "test", source, env=dict(self.env, KEEL_DIRECT_X86_64_IR="pir"))
+        self.pir_command("test", fixture, KEEL_DIRECT_X86_64_IR="pir")
 
     def test_elf_m0_m2(self):
         self.run_fixture("m0_m2")

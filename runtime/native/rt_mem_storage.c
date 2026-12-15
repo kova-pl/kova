@@ -58,13 +58,9 @@ static BOOL CALLBACK create_cache_key(PINIT_ONCE once, PVOID arg, PVOID* context
     atexit(drain_arena_cache);
     return TRUE;
 }
-static bool init_cache_key(void) {
-    return InitOnceExecuteOnce(&cache_once, create_cache_key, NULL, NULL) != 0;
-}
+static bool init_cache_key(void) { return InitOnceExecuteOnce(&cache_once, create_cache_key, NULL, NULL) != 0; }
 /* FLS keeps the cleanup callback attached to the fiber that owns this cache. */
-arena_cache_t* keel_mem_current_cache(void) {
-    return init_cache_key() ? FlsGetValue(cache_key) : NULL;
-}
+arena_cache_t* keel_mem_current_cache(void) { return init_cache_key() ? FlsGetValue(cache_key) : NULL; }
 static bool set_cache(arena_cache_t* cache) { return FlsSetValue(cache_key, cache) != 0; }
 #else
 static pthread_once_t cache_once = PTHREAD_ONCE_INIT;
@@ -75,12 +71,8 @@ static void create_cache_key(void) {
     cache_key_ready = pthread_key_create(&cache_key, exit_thread_cache) == 0;
     atexit(drain_arena_cache);
 }
-static bool init_cache_key(void) {
-    return pthread_once(&cache_once, create_cache_key) == 0 && cache_key_ready;
-}
-arena_cache_t* keel_mem_current_cache(void) {
-    return init_cache_key() ? pthread_getspecific(cache_key) : NULL;
-}
+static bool init_cache_key(void) { return pthread_once(&cache_once, create_cache_key) == 0 && cache_key_ready; }
+arena_cache_t* keel_mem_current_cache(void) { return init_cache_key() ? pthread_getspecific(cache_key) : NULL; }
 static bool set_cache(arena_cache_t* cache) { return pthread_setspecific(cache_key, cache) == 0; }
 #endif
 
@@ -90,9 +82,7 @@ static void drain_arena_cache(void) {
     keel_mem_drain_shared_cache();
 }
 
-bool keel_mem_cache_attach(arena_cache_t* cache) {
-    return init_cache_key() && set_cache(cache);
-}
+bool keel_mem_cache_attach(arena_cache_t* cache) { return init_cache_key() && set_cache(cache); }
 #endif
 
 KEEL_WASM_ABI uint64_t keel_resource_next_incarnation(void) {
@@ -320,8 +310,3 @@ uint32_t keel_mem_capture_stack_id(uint64_t caller_pc) {
     return keel_mem_pc_intern(pcs);
 }
 #endif
-
-KEEL_WASM_ABI void keel_mem_gc_scrub(void* payload, size_t size) {
-    volatile unsigned char* bytes = payload;
-    for (size_t i = 0; i < size; ++i) bytes[i] = 0;
-}

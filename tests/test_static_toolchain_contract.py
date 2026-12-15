@@ -19,7 +19,22 @@ TOOLCHAIN_SDK_LOCK = ROOT / "toolchain-sdk.lock.json"
 FETCH_TOOLCHAIN_SDK = ROOT / "scripts" / "fetch_toolchain_sdk.py"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
 NIGHTLY_YML = ROOT / ".github" / "workflows" / "nightly.yml"
+NIGHTLY_BUILD_YML = ROOT / ".github" / "workflows" / "_nightly-build.yml"
 CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
+
+
+class CompilerStackTests(unittest.TestCase):
+    def test_compiler_stack_reserves_leave_user_defaults_unchanged(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        linker = (ROOT / "compiler/llvm_lower_link.kova").read_text(encoding="utf-8")
+        self.assertIn("-Wl,-stack_size,0x2000000", cmake)
+        self.assertIn("_keel_seed_link_before -dead_strip -stack_size 0x2000000", cmake)
+        self.assertIn("-z stack-size=33554432", cmake)
+        self.assertIn("/subsystem:console /OPT:REF /STACK:33554432", cmake)
+        self.assertIn('if options.self_link && !shared { args.push("-stack_size"); args.push("0x2000000") }', linker)
+        for prefix in ("stack-size=", "/STACK:"):
+            with self.subTest(prefix=prefix):
+                self.assertIn(f'if options.self_link {{ "{prefix}33554432" }} else {{ "{prefix}8388608" }}', linker)
 
 
 class SetupPosixStaticLlvmTests(unittest.TestCase):
@@ -205,7 +220,8 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         )
 
     def test_nightly_runtime_cache_hashes_native_configuration(self):
-        workflow = NIGHTLY_YML.read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/workflows/_nightly-build.yml", NIGHTLY_YML.read_text(encoding="utf-8"))
+        workflow = NIGHTLY_BUILD_YML.read_text(encoding="utf-8")
         self.assertIn("scripts/ci_cache_helper.py native-keys", workflow)
         self.assertIn("--llvm-root", workflow)
         self.assertIn("--github-output", workflow)
@@ -344,7 +360,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             workflow = workflow_path.read_text(encoding="utf-8")
             with self.subTest(workflow=workflow_path.name):
                 self.assertNotIn("setup_windows_llvm.ps1", workflow)
-        for workflow_path in (NIGHTLY_YML, RELEASE_YML):
+        for workflow_path in (NIGHTLY_BUILD_YML, RELEASE_YML):
             workflow = workflow_path.read_text(encoding="utf-8")
             with self.subTest(workflow=workflow_path.name):
                 self.assertIn(
@@ -402,6 +418,18 @@ class GenBackendRspStaticTests(unittest.TestCase):
             f"{self.sdk_lib}/liblldELF.a {self.sdk_lib}/libLLVMCore.a {extra}\n",
             encoding="utf-8",
         )
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX link.txt fixture")
+    def test_macos_strips_executable_stack_size(self):
+        for flag in ("-Wl,-stack_size,0x2000000", "-stack_size 0x2000000"):
+            with self.subTest(flag=flag):
+                self.write_link_txt(f"{flag} -lSystem")
+                subprocess.run([sys.executable, "-B", str(GEN_RSP), str(self.build), "false"],
+                               capture_output=True, check=True)
+                rsp = (self.build / "keel_backend_libs.rsp").read_text(encoding="utf-8")
+                self.assertNotIn("-stack_size", rsp)
+                self.assertNotIn("0x2000000", rsp)
+                self.assertIn("-lSystem", rsp)
 
     def test_linux_static_replaces_shared_libs_and_strips_rpath_and_stack_flag(self):
         if sys.platform == "win32":

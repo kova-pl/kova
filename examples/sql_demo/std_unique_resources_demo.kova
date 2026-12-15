@@ -1,5 +1,6 @@
 //! Linear SQL and temporary file ownership across successful and failed operations.
 
+import std.bytes.bytesize.{ByteSize}
 import std.fs
 import sql
 
@@ -112,22 +113,22 @@ fn read_temp_file(fs: OsFs) -> Result[String, FsErr] {
     let file = move created
     defer file.close()
     let path = file.relative_path()
-    let empty = try file.read_bytes(0)
-    defer empty.destroy()
+    let empty = try file.read_bytes(ByteSize.b(0))
+    defer empty.drop()
     assert_eq(empty.len(), 0)
 
     let expected: []u8 = [0, 75, 69, 69, 76, 0, 70, 83, 0]
     try write_binary_fixture(path, expected)
-    let actual = try fs.read_bytes(path, expected.len())
-    defer actual.destroy()
+    let actual = try fs.read_bytes(path, ByteSize.b(builtin.lossy_to[u64](expected.len())))
+    defer actual.drop()
     assert_eq(actual.len(), expected.len())
     let mut i = 0
     while i < expected.len() {
         require(actual.at(i) == Some(expected[i]))
         i += 1
     }
-    match fs.read_bytes(path, expected.len() - 1) {
-        Ok(buffer) => { buffer.destroy(); require(false) },
+    match fs.read_bytes(path, ByteSize.b(builtin.lossy_to[u64](expected.len() - 1))) {
+        Ok(_) => { require(false) },
         Err(error) => { require(error == FsErr.LimitExceeded) },
     }
     return Ok(path)
@@ -138,8 +139,8 @@ fn main() -> i64 {
     defer fs.destroy()
     exercise_sql(fs) catch { return 2 }
     let removed_path = read_temp_file(fs) catch { return 3 }
-    match fs.read_bytes(removed_path, 9) {
-        Ok(buffer) => { buffer.destroy(); return 4 },
+    match fs.read_bytes(removed_path, ByteSize.b(9)) {
+        Ok(_) => { return 4 },
         Err(error) => { require(error == FsErr.NotFound) },
     }
     println("linear resources, WAL transactions, and bounded binary reads PASS")

@@ -9,6 +9,7 @@
 extern "C" {
 #endif
 
+/* Slots 8 and 9 are reserved. Keep their ABI names and positions. */
 #define KEEL_PERF_EVENT_TOTALS(X) \
     X(evacuate_calls) \
     X(evacuate_bytes) \

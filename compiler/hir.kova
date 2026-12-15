@@ -367,12 +367,8 @@ struct HirDiagnostic {
 }
 
 fn hir_module(name: String) -> HirModule {
-    return hir_module_with_types(name, HirTypeTable { rows: Vec[HirType].new() })
-}
-
-fn hir_module_with_types(name: String, types: HirTypeTable) -> HirModule {
     return HirModule {
-        name: name, types: types,
+        name: name, types: HirTypeTable { rows: Vec[HirType].new() },
         exprs: Vec[HirExpr].new(), stmts: Vec[HirStmt].new(),
         bodies: Vec[HirBody].new(), functions: Vec[HirFn].new(),
         islands: Vec[HirIsland].new(),
@@ -387,10 +383,10 @@ fn hir_type(kind: i64, name: String) -> HirType {
 }
 
 // Reserve a nominal type before inserting its fields so that the field types
-// may refer back to it. Vec headers are shared across copies of a table row.
-fn hir_add_type(table: HirTypeTable, ty: HirType) -> HirTypeId {
+// may refer back to it. The table owns each inserted row.
+fn hir_add_type(mut table: HirTypeTable, move ty: HirType) -> HirTypeId {
     let id = HirTypeId { slot: table.rows.len() }
-    table.rows.push(ty)
+    table.rows.push(move ty)
     return id
 }
 
@@ -398,7 +394,7 @@ fn hir_get_type(table: HirTypeTable, id: HirTypeId) -> HirType {
     return table.rows.index_get(id.slot)
 }
 
-fn hir_ref_type(table: HirTypeTable, target: HirTypeId, ref_kind: i64) -> HirTypeId {
+fn hir_ref_type(mut table: HirTypeTable, target: HirTypeId, ref_kind: i64) -> HirTypeId {
     let mut i = 0
     while i < table.rows.len() {
         let row = table.rows.index_get(i)
@@ -411,7 +407,7 @@ fn hir_ref_type(table: HirTypeTable, target: HirTypeId, ref_kind: i64) -> HirTyp
     let mut ty = hir_type(base.kind, base.name)
     ty.ref_kind = ref_kind
     ty.element = target
-    return hir_add_type(table, ty)
+    return hir_add_type(mut table, move ty)
 }
 
 fn hir_add_field(table: HirTypeTable, id: HirTypeId, field: HirField) {
@@ -516,6 +512,18 @@ fn hir_place_root(hir: HirModule, id: HirExprId) -> HirBindingId {
 fn hir_is_linear(ty: HirType) -> bool {
     return ty.ref_kind == HIR_REF_NONE && (ty.is_unique || ty.kind == HIR_TY_UNIQUE ||
         ty.kind == HIR_TY_MUT_ISLAND || ty.kind == HIR_TY_FROZEN_ISLAND || ty.kind == HIR_TY_ANY_ERROR)
+}
+
+// A resolved, owned linear self parameter consumes the receiver. Use the
+// same decision for flow, modal pin checks and disarming KIR cleanup flags.
+fn hir_consumes_receiver(hir: HirModule, expr: HirExpr) -> bool {
+    if expr.intrinsic == HIR_INTRINSIC_DESTROY { return true }
+    if expr.kind != HIR_EXPR_METHOD_CALL || expr.callee.slot < 0 || expr.operand.slot < 0 { return false }
+    let callee = hir.functions.index_get(expr.callee.slot)
+    let id = hir_parameter_at(callee, 0)
+    if id.slot < 0 { return false }
+    let receiver = callee.bindings.index_get(id.slot)
+    return !receiver.is_borrowed && !receiver.is_mut_self && hir_is_linear(hir_get_type(hir.types, receiver.type_id))
 }
 
 fn hir_is_activation(kind: i64) -> bool {

@@ -163,7 +163,42 @@ static wchar_t* process_widen(const char* text) {
     return wide;
 }
 
-static bool process_start(process_t* process, const char* const argv[], const char* directory) {
+// Keep the inherited UTF-16 environment sorted and double-NUL terminated.
+// Windows keys are case-insensitive, including when replacing a previous edit.
+static wchar_t* child_environment(const char* const overrides[]) {
+    wchar_t* inherited = GetEnvironmentStringsW();
+    if (!inherited) return NULL;
+    size_t used = 0;
+    while (inherited[used]) used += wcslen(inherited + used) + 1;
+    wchar_t* block = malloc((used + 1) * sizeof(*block));
+    if (block) memcpy(block, inherited, (used + 1) * sizeof(*block));
+    FreeEnvironmentStringsW(inherited);
+    if (!block) return NULL;
+    for (size_t i = 0; overrides[i]; ++i) {
+        wchar_t* pair = process_widen(overrides[i]);
+        wchar_t* eq = pair ? wcschr(pair, L'=') : NULL;
+        if (!eq || eq == pair) { free(pair); free(block); return NULL; }
+        size_t pos = 0, old = 0, len = wcslen(pair) + 1;
+        while (pos < used) {
+            const wchar_t* entry = block + pos;
+            size_t key = 1 + wcscspn(entry + 1, L"=");
+            int cmp = CompareStringOrdinal(entry, (int)key, pair, (int)(eq - pair), TRUE);
+            if (cmp == CSTR_EQUAL) old = wcslen(entry) + 1;
+            if (cmp != CSTR_LESS_THAN) break;
+            pos += wcslen(entry) + 1;
+        }
+        wchar_t* next = realloc(block, (used + len + 1) * sizeof(*block));
+        if (!next) { free(pair); free(block); return NULL; }
+        block = next;
+        memmove(block + pos + len, block + pos + old, (used - pos - old + 1) * sizeof(*block));
+        memcpy(block + pos, pair, len * sizeof(*block));
+        used = used - old + len;
+        free(pair);
+    }
+    return block;
+}
+
+static bool process_start(process_t* process, const char* const argv[], const char* directory, const char* const overrides[]) {
     STARTUPINFOEXW startup = {0};
     startup.StartupInfo.cb = sizeof(startup);
     startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -175,8 +210,10 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     bool started = false;
     wchar_t* line = malloc(32767 * sizeof(*line));
     wchar_t* program = process_widen(argv[0]);
+    wchar_t* environment = overrides ? child_environment(overrides) : NULL;
     wchar_t* cwd = directory ? process_widen(directory) : NULL;
     wchar_t* executable = malloc(32768 * sizeof(*executable));
+    if (overrides && !environment) goto done;
     if (!line || !program || !executable || (directory && !cwd) || wcschr(program, L'"')) goto done;
     wchar_t* filename = NULL;
     DWORD resolved = SearchPathW(NULL, program, L".exe", 32768, executable, &filename);
@@ -210,8 +247,8 @@ static bool process_start(process_t* process, const char* const argv[], const ch
     startup.StartupInfo.hStdInput = child_io[0];
     startup.StartupInfo.hStdOutput = child_io[1];
     startup.StartupInfo.hStdError = child_io[2];
-    started = CreateProcessW(executable, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
-                             NULL, cwd, &startup.StartupInfo, &info) != 0;
+    started = CreateProcessW(executable, line, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                             environment, cwd, &startup.StartupInfo, &info) != 0;
     if (started) {
         process->child = info.hProcess;
         CloseHandle(info.hThread);
@@ -224,6 +261,7 @@ done:
         if (child_io[i]) CloseHandle(child_io[i]);
     }
     free(executable);
+    free(environment);
     free(cwd);
     free(program);
     free(line);
@@ -269,7 +307,7 @@ static void process_terminate(process_t* process) { TerminateProcess(process->ch
 extern char** environ;
 #endif
 
-static bool process_start(process_t* process, const char* const argv[], const char* directory) {
+static bool process_start(process_t* process, const char* const argv[], const char* directory, const char* const overrides[]) {
     int pipes[2][2] = { {-1, -1}, {-1, -1} };
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attrs;
@@ -313,11 +351,31 @@ static bool process_start(process_t* process, const char* const argv[], const ch
 #else
     char** env = environ;
 #endif
+    char** edited = NULL;
+    if (overrides) {
+        size_t count = 0, extra = 0;
+        while (env && env[count]) ++count;
+        while (overrides[extra]) ++extra;
+        edited = calloc(count + extra + 1, sizeof(*edited));
+        if (!edited) goto done;
+        if (count) memcpy(edited, env, count * sizeof(*edited));
+        for (size_t i = 0; i < extra; ++i) {
+            const char* pair = overrides[i];
+            size_t key = strcspn(pair, "=");
+            if (!key || !pair[key]) { free(edited); goto done; }
+            size_t j = 0;
+            while (j < count && strncmp(edited[j], pair, key + 1)) ++j;
+            edited[j] = (char*)pair;
+            if (j == count) ++count;
+        }
+        env = edited;
+    }
     pid_t child;
     if (posix_spawnp(&child, argv[0], &actions, &attrs, (char* const*)argv, env) == 0) {
         process->child = child;
         started = true;
     }
+    free(edited);
 done:
     if (attrs_ready) posix_spawnattr_destroy(&attrs);
     if (actions_ready) posix_spawn_file_actions_destroy(&actions);
@@ -334,9 +392,7 @@ static int read_pipe(int pipe, uint8_t* buffer, size_t len) {
     return errno == EAGAIN || errno == EINTR ? -2 : -1;
 }
 
-static void close_reader(keel_reactor_t* reactor, int reader) {
-    keel_reactor_close_fd(reactor, reader);
-}
+static void close_reader(keel_reactor_t* reactor, int reader) { keel_reactor_close_fd(reactor, reader); }
 
 static bool process_status(process_t* process, keel_process_output_t* output) {
     int status;
@@ -373,9 +429,9 @@ static int64_t process_reap_blocking(void* arg) {
 
 size_t kova_pal_process_size(void) { return sizeof(process_t); }
 
-bool kova_pal_process_start(process_t* process, const char* const argv[], const char* directory) {
+bool kova_pal_process_start(process_t* process, const char* const argv[], const char* directory, const char* const overrides[]) {
     process->readers[0] = process->readers[1] = INVALID_READER;
-    return process_start(process, argv, directory);
+    return process_start(process, argv, directory, overrides);
 }
 
 bool kova_pal_process_alive(const process_t* process) { return process->child && !process->exited; }
@@ -470,9 +526,7 @@ uint32_t kova_pal_debug_image_reserve(void) {
     return next;
 }
 
-keel_debug_image_record_t* kova_pal_debug_image_slot(uint32_t slot) {
-    return &debug_images[slot].record;
-}
+keel_debug_image_record_t* kova_pal_debug_image_slot(uint32_t slot) { return &debug_images[slot].record; }
 
 void kova_pal_debug_image_commit(uint32_t slot) {
     atomic_store_explicit(&debug_images[slot].ready, true, memory_order_release);
@@ -795,9 +849,7 @@ void kova_pal_debug_discover_images(void) {
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
-__attribute__((constructor)) static void keel_debug_discover_images_at_init(void) {
-    kova_pal_debug_discover_images();
-}
+__attribute__((constructor)) static void keel_debug_discover_images_at_init(void) { kova_pal_debug_discover_images(); }
 #endif
 
 

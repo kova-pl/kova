@@ -28,9 +28,7 @@ static bool collection_check_unpinned(uint32_t pin) {
     return false;
 }
 
-static size_t byte_limit(void) {
-    return SIZE_MAX < INT64_MAX ? SIZE_MAX : (size_t)INT64_MAX;
-}
+static size_t byte_limit(void) { return SIZE_MAX < INT64_MAX ? SIZE_MAX : (size_t)INT64_MAX; }
 
 typedef struct {
     /* Vec loads these words inline on both native and Wasm targets. */
@@ -48,9 +46,7 @@ typedef struct {
 _Static_assert(offsetof(typed_buf_t, data) == 0, "Vec data word");
 _Static_assert(offsetof(typed_buf_t, len) == sizeof(int64_t), "Vec length word");
 
-static typed_buf_t* typed_buf(int64_t handle) {
-    return (typed_buf_t*)(intptr_t)handle;
-}
+static typed_buf_t* typed_buf(int64_t handle) { return (typed_buf_t*)(intptr_t)handle; }
 
 static void* typed_heap_alloc(size_t size, size_t alignment) {
     if (alignment < sizeof(void*)) alignment = sizeof(void*);
@@ -134,17 +130,11 @@ KEEL_WASM_ABI int64_t keel_typed_buf_clone_owned(int64_t handle) {
     return (int64_t)(uintptr_t)target;
 }
 
-KEEL_WASM_ABI int64_t keel_typed_buf_data(int64_t handle) {
-    return handle ? typed_buf(handle)->data : 0;
-}
+KEEL_WASM_ABI int64_t keel_typed_buf_data(int64_t handle) { return handle ? typed_buf(handle)->data : 0; }
 
-KEEL_WASM_ABI int64_t keel_typed_buf_len(int64_t handle) {
-    return handle ? typed_buf(handle)->len : 0;
-}
+KEEL_WASM_ABI int64_t keel_typed_buf_len(int64_t handle) { return handle ? typed_buf(handle)->len : 0; }
 
-KEEL_WASM_ABI int64_t keel_typed_buf_cap(int64_t handle) {
-    return handle ? (int64_t)typed_buf(handle)->cap : 0;
-}
+KEEL_WASM_ABI int64_t keel_typed_buf_cap(int64_t handle) { return handle ? (int64_t)typed_buf(handle)->cap : 0; }
 
 KEEL_WASM_ABI int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap) {
     typed_buf_t* buffer = typed_buf(handle);
@@ -189,9 +179,7 @@ KEEL_WASM_ABI void keel_typed_buf_destroy(int64_t handle) {
     keel_rt_audit_change_handles(-1);
 }
 
-KEEL_WASM_ABI uint32_t keel_typed_buf_version(int64_t handle) {
-    return handle ? typed_buf(handle)->version : 0;
-}
+KEEL_WASM_ABI uint32_t keel_typed_buf_version(int64_t handle) { return handle ? typed_buf(handle)->version : 0; }
 
 KEEL_WASM_ABI void keel_typed_buf_check_version(int64_t handle, uint32_t expected) {
     if (keel_typed_buf_version(handle) != expected)

@@ -17,6 +17,124 @@ class SliceEscapeAndAlignTests(unittest.TestCase):
         executable = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
         self.kova = Compiler(executable, Path(directory))
 
+    def test_string_bytes_place(self):
+        source = self.kova.source("place.kova", """
+@no_alloc
+fn verify(text: String) {
+    let a = text.as_bytes()
+    let b = text.as_bytes()
+    assert(a.len() == text.len())
+    assert(builtin.addr(a.as_ptr()) == builtin.addr(b.as_ptr()))
+    assert(a[0] == 97)
+}
+fn main() -> i64 {
+    verify("abc")
+    verify("abcdefghijkl")
+    verify("abcdefghijklm")
+    return 0
+}
+""")
+        self.kova.run("run", source)
+
+    def test_string_bytes_direct_escape(self):
+        for expression in ('text.as_bytes()', '"abc".as_bytes()'):
+            with self.subTest(expression=expression):
+                source = self.kova.source("escape.kova", f"""
+fn leak(text: String) -> []u8 {{ return {expression} }}
+""")
+                self.assertIn("E0712", [d["code"] for d in self.kova.diagnostics(source)])
+
+    def test_open_string_slice_escape(self):
+        for bounds in ("1..", ".."):
+            with self.subTest(bounds=bounds):
+                source = self.kova.source("open.kova", f"""
+fn leak() -> []u8 {{
+    let s = "abc"
+    return s.as_bytes()[{bounds}]
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
+    def test_mutable_call_result_escape(self):
+        for ty, result in (("[]u8", "input"), ("Wrap", "Wrap { data: input }")):
+            with self.subTest(ty=ty):
+                source = self.kova.source("result.kova", f"""
+struct Wrap {{ data: []u8 }}
+fn pass_through(mut count: i64, input: []u8) -> {ty} {{
+    count += 1
+    return {result}
+}}
+fn leak() -> {ty} {{
+    let mut count = 0
+    let s = "abc"
+    return pass_through(mut count, s.as_bytes())
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
+    def test_mutable_writeback_escape(self):
+        for body in ("""
+    if true {
+        let s = "abc"
+        stash(mut dest, s.as_bytes())
+    }
+""", """
+    let s = "abc"
+    stash(mut dest, s.as_bytes())
+    return dest
+"""):
+            with self.subTest(body=body):
+                result = " -> []u8" if "return" in body else ""
+                source = self.kova.source("writeback.kova", f"""
+fn stash(mut out: []u8, input: []u8) {{ out = input }}
+fn leak(initial: []u8){result} {{
+    let mut dest = initial
+    {body}
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
+    def test_mutable_writeback_through_managed_reference_cannot_escape(self):
+        for target in ("r.data", "r.child.data"):
+            with self.subTest(target=target):
+                source = self.kova.source("managed_writeback.kova", f"""\
+struct Child {{ data: []u8 }}
+struct Wrap {{ data: []u8, child: Child }}
+fn stash(mut out: []u8, input: []u8) {{ out = input }}
+fn leak(target: ref mut Wrap) {{
+    let mut r = target
+    let s = "abc"
+    stash(mut {target}, s.as_bytes())
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
+    def test_mutable_writeback_to_local_field_can_borrow_locally(self):
+        source = self.kova.source("local_writeback.kova", """\
+struct Wrap { data: []u8 }
+fn stash(mut out: []u8, input: []u8) { out = input }
+fn use_locally(initial: []u8) -> u8 {
+    let s = "abc"
+    let mut local = Wrap { data: initial }
+    stash(mut local.data, s.as_bytes())
+    return local.data[0]
+}
+""")
+        self.kova.run("check", source)
+
+    def test_aggregate_string_slice_escape(self):
+        for ty, value in (("[2][]u8", "[s.as_bytes(); 2]"),
+                          ("Packet", "Packet.Data { bytes: s.as_bytes() }")):
+            with self.subTest(ty=ty):
+                source = self.kova.source("aggregate.kova", f"""
+enum Packet {{ Data {{ bytes: []u8 }} }}
+fn leak() -> {ty} {{
+    let s = "abc"
+    return {value}
+}}
+""")
+                self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0712"])
+
     def test_stack_slice_cannot_escape_inside_struct(self):
         for expression in ("return Wrap { s: items[..] }", "Wrap { s: items[..] }"):
             with self.subTest(expression=expression):
@@ -54,7 +172,7 @@ fn main() -> i64 {
 
     def test_struct_slice_cannot_be_stored_in_longer_lived_arena(self):
         source = self.kova.source("arena_slice.kova", """\
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 struct Wrap { s: []u8 }
 fn store(arena: ArenaMgr) {
@@ -84,15 +202,26 @@ fn stash(out: []mut Wrap, s: []u8) { out[0] = Wrap { s: s } }
     def test_conditional_arena_result_cannot_be_stored_in_caller_slice(self):
         source = self.kova.source("store_indexed_arena_result.kova", """\
 import std.bytes.{BytesErr}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 fn stash(out: []mut Result[Bytes, BytesErr]) {
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     defer scratch.destroy()
     with (mem: scratch) { out[0] = Bytes.from_str("arena") }
 }
 """)
         self.assertEqual([d["code"] for d in self.kova.diagnostics(source)], ["E0707"])
+
+    def test_custom_manager_adapter_cannot_escape_through_parameter(self):
+        source = self.kova.source("adapter_escape.kova", """\
+import std.mem.{ByteSize, MemManager, QuotaArenaMgr}
+import std.collections.{Vec}
+
+fn escape(mgr: QuotaArenaMgr) -> Vec[i64] {
+    return with (mem: mgr) { Vec[i64].new() }
+}
+""")
+        self.assertIn("E0707", [d["code"] for d in self.kova.diagnostics(source)])
 
     def test_borrowed_slice_can_be_stored_in_local_array(self):
         source = self.kova.source("store_local_array.kova", """\
@@ -156,7 +285,17 @@ fn main() -> i64 {
 """)
         self.kova.run("run", source)
 
-    def test_invalid_alignment_reports_e0815(self):
+    def test_overaligned_tag_cannot_derive_no_padding(self):
+        source = self.kova.source("padded_tag.kova", """
+@repr(.u8, align: 8)
+@derive(NoPadding)
+enum PaddedTag { First, Second }
+""")
+        diagnostics = self.kova.diagnostics(source)
+        self.assertEqual([d["code"] for d in diagnostics], ["E0946"])
+        self.assertIn("padding", diagnostics[0]["message"])
+
+    def test_invalid_alignment_reports_e0816(self):
         for alignment in ("0", "3", "8192", "-8", '"64"'):
             with self.subTest(alignment=alignment):
                 source = self.kova.source("invalid_alignment.kova", f"""\
@@ -164,7 +303,7 @@ fn main() -> i64 {
 struct Aligned {{ value: i64 }}
 """)
                 diagnostics = self.kova.diagnostics(source)
-                self.assertEqual([d["code"] for d in diagnostics], ["E0815"])
+                self.assertEqual([d["code"] for d in diagnostics], ["E0816"])
                 self.assertIn("power of two", diagnostics[0]["message"])
 
     def test_legacy_align_has_migration_diagnostic(self):

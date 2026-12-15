@@ -3,6 +3,7 @@
 package tests.conformance.runtime_diag.resource_explain
 
 import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
 
 import stage1.diagnostics.resource_explain.{
     HolderKind, MemoryLedgerSnapshot, ResourceExplainLimits, RetentionEdgeFact,
@@ -21,10 +22,12 @@ fn ref_of(kind: EntityKind, id: i64, gen_num: i64) -> EntityRef {
 
 @test("full 6-step trajectory: submit I/O -> cancel -> business finish -> late completion -> cleanup -> quiescent")
 fn test_full_6_step_trajectory_submit_i_o_cancel_business_finish_late_completion_cleanup_quiescent() {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
     let scope = ref_of(EntityKind.Scope, 70, 3)
 
     // Step 1: Submit I/O (business running, I/O in flight, cleanup not started)
-    let f1_ids = Vec[String].create()
+    let mut f1_ids = Vec[String].new_in(arena)
     f1_ids.push("ev-io-submit")
     let f1 = ScopeQuiescenceFacts {
         scope: scope,
@@ -40,16 +43,15 @@ fn test_full_6_step_trajectory_submit_i_o_cancel_business_finish_late_completion
         cleanup_completed: false,
         pinned_old_epoch_frames: 0,
         active_borrows_or_leases: 1,
-        supporting_fact_ids: f1_ids,
+        supporting_fact_ids: move f1_ids,
     }
-    let r1 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, f1)
-    f1.destroy()
+    let r1 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, move f1)
     assert_msg(!r1.diagnostic_quiescent, "step 1 not quiescent")
     assert_msg(!r1.is_reclamation_license, "never a reclamation license")
     r1.destroy()
 
     // Step 2 & 3: Cancel requested + business response finished, but kernel I/O still in-flight!
-    let f3_ids = Vec[String].create()
+    let mut f3_ids = Vec[String].new_in(arena)
     f3_ids.push("ev-cancel-req")
     f3_ids.push("ev-biz-done")
     let f3 = ScopeQuiescenceFacts {
@@ -66,10 +68,9 @@ fn test_full_6_step_trajectory_submit_i_o_cancel_business_finish_late_completion
         cleanup_completed: false,
         pinned_old_epoch_frames: 0,
         active_borrows_or_leases: 0,
-        supporting_fact_ids: f3_ids,
+        supporting_fact_ids: move f3_ids,
     }
-    let r3 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, f3)
-    f3.destroy()
+    let r3 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, move f3)
     assert_msg(!r3.diagnostic_quiescent, "cancel + business finish != quiescent while I/O active")
     assert_eq(r3.blockers.len(), 2)
     assert_msg(
@@ -79,7 +80,7 @@ fn test_full_6_step_trajectory_submit_i_o_cancel_business_finish_late_completion
     r3.destroy()
 
     // Step 4: Late I/O completion arrives (`io_final_observed = true`), but cleanup NOT yet complete!
-    let f4_ids = Vec[String].create()
+    let mut f4_ids = Vec[String].new_in(arena)
     f4_ids.push("ev-io-late-cqe")
     let f4 = ScopeQuiescenceFacts {
         scope: scope,
@@ -95,10 +96,9 @@ fn test_full_6_step_trajectory_submit_i_o_cancel_business_finish_late_completion
         cleanup_completed: false,
         pinned_old_epoch_frames: 0,
         active_borrows_or_leases: 0,
-        supporting_fact_ids: f4_ids,
+        supporting_fact_ids: move f4_ids,
     }
-    let r4 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, f4)
-    f4.destroy()
+    let r4 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, move f4)
     assert_msg(!r4.diagnostic_quiescent, "io_final cannot replace cleanup completion")
     assert_eq(r4.blockers.len(), 1)
     assert_msg(
@@ -109,7 +109,7 @@ fn test_full_6_step_trajectory_submit_i_o_cancel_business_finish_late_completion
     r4.destroy()
 
     // Step 5 & 6: Cleanup completed -> final quiescence!
-    let f6_ids = Vec[String].create()
+    let mut f6_ids = Vec[String].new_in(arena)
     f6_ids.push("ev-cleanup-done")
     let f6 = ScopeQuiescenceFacts {
         scope: scope,
@@ -125,10 +125,9 @@ fn test_full_6_step_trajectory_submit_i_o_cancel_business_finish_late_completion
         cleanup_completed: true,
         pinned_old_epoch_frames: 0,
         active_borrows_or_leases: 0,
-        supporting_fact_ids: f6_ids,
+        supporting_fact_ids: move f6_ids,
     }
-    let r6 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, f6)
-    f6.destroy()
+    let r6 = explain_why_not_quiescent("build-8bea5cd6", "epoch-1", scope, move f6)
     assert_msg(r6.diagnostic_quiescent, "step 6 reaches diagnostic quiescence")
     assert_eq(r6.blockers.len(), 0)
     assert_msg(!r6.is_reclamation_license, "still diagnostic-only, not reclamation license")
@@ -137,6 +136,8 @@ fn test_full_6_step_trajectory_submit_i_o_cancel_business_finish_late_completion
 
 @test("why_retained deduplicates shared buffers/diamond paths, rejects stale generation, and avoids leak false-positive")
 fn test_why_retained_deduplicates_shared_buffers_diamond_paths_rejects_stale_generation_and_avoids_leak_false_positive() {
+    let arena = ArenaMgr.create(ByteSize.b(65536))
+    defer arena.destroy()
     let region = ref_of(EntityKind.Island, 9, 4)
     let stale_region = ref_of(EntityKind.Island, 9, 3)
     let shared_buf = ref_of(EntityKind.IoOp, 500, 1)
@@ -151,7 +152,7 @@ fn test_why_retained_deduplicates_shared_buffers_diamond_paths_rejects_stale_gen
         observed_at_ns: 900,
     }
 
-    let edges = Vec[RetentionEdgeFact].create()
+    let mut edges = Vec[RetentionEdgeFact].new_in(arena)
     // Two distinct owners holding the same 4096-byte shared buffer + 1 duplicate edge
     edges.push(RetentionEdgeFact {
         fact_id: "ret-1",
@@ -206,17 +207,15 @@ fn test_why_retained_deduplicates_shared_buffers_diamond_paths_rejects_stale_gen
         release_condition: "stale",
     })
 
-    let missing = Vec[String].create()
+    let missing = Vec[String].new_in(arena)
     let rep = explain_why_retained(
         "build-8bea5cd6",
         "epoch-1",
         ledger,
-        edges,
-        missing,
+        move edges,
+        move missing,
         ResourceExplainLimits.default_v1(),
     )
-    edges.destroy()
-    missing.destroy()
     defer rep.destroy()
 
     // Shared 4096B counted ONCE in shared_attributed_bytes, cache 4096B in exclusive_attributed_bytes!

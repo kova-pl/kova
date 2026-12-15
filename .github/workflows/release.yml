@@ -149,6 +149,7 @@ jobs:
       RELEASE_TARGET: ${{ matrix.target }}
       CC: /usr/lib/llvm-23/bin/clang-23
       CXX: /usr/bin/clang++-23
+      KEEL_CGU_JOBS: '1'
     defaults:
       run:
         shell: bash
@@ -227,7 +228,7 @@ jobs:
             -DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT" \
             -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
-          cmake --build "$BUILD_DIR"
+          cmake --build "$BUILD_DIR" --parallel 2
 
       - name: Verify pure static musl linkage and 8 MiB stack guard
         run: |
@@ -244,7 +245,9 @@ jobs:
           done
 
       - name: Test the public Stage-1 compiler and native libraries
-        run: ctest --test-dir "$BUILD_DIR" --parallel 4 --output-on-failure
+        run: ctest --test-dir "$BUILD_DIR" --parallel 4 -LE release_bootstrap --output-on-failure
+      - name: Full stage 2/3 bootstrap reproducibility
+        run: ctest --test-dir "$BUILD_DIR" -L release_bootstrap --no-tests=error --output-on-failure
 
       - name: Verify public compiler bootstrap fixed point
         run: bash scripts/verify_bootstrap.sh "$BUILD_DIR"
@@ -283,10 +286,12 @@ jobs:
   macos-arm64:
     needs: plan
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 240
     env:
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       RELEASE_TARGET: macos-arm64
+      KEEL_CGU_JOBS: '2'
+      KOVA_CACHE_GC_INTERVAL_SECONDS: disabled
     defaults:
       run:
         shell: bash
@@ -343,15 +348,25 @@ jobs:
             minos=$(otool -l "$exe" | awk '$1 == "minos" { print $2 }')
             test "$minos" = "13.0"
           done
+          stacksize=$(otool -l "$BUILD_DIR/kova" | awk '$1 == "cmd" { main = ($2 == "LC_MAIN") } main && $1 == "stacksize" { print $2 }')
+          test "$stacksize" -ge 33554432
 
       - name: Test the public Stage-1 compiler and native libraries
-        run: ctest --test-dir "$BUILD_DIR" --parallel 3 --output-on-failure
+        env:
+          KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-release-cas
+          KEEL_CGU_CACHE: '1'
+        run: ctest --test-dir "$BUILD_DIR" --parallel 2 -LE release_bootstrap --output-on-failure
+      - name: Full stage 2/3 bootstrap reproducibility
+        run: ctest --test-dir "$BUILD_DIR" -L release_bootstrap --no-tests=error --output-on-failure
 
       - name: Verify public compiler bootstrap fixed point
         run: bash scripts/verify_bootstrap.sh "$BUILD_DIR"
 
       # --gate=all already runs verify_core, so the stage1-core gate is redundant here.
       - name: Verify public Stage-1 conformance
+        env:
+          KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-release-cas
+          KEEL_CGU_CACHE: '1'
         run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
 
       - name: Package and smoke test the relocated public compiler
@@ -397,30 +412,6 @@ jobs:
           ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
 
-      - name: Configure Windows CI temporary files and crash handling
-        shell: pwsh
-        run: |
-          # Keep negative tests from blocking on crash dialogs on hosted runners.
-          $wer = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting'
-          foreach ($setting in 'Disabled', 'DontShowUI') {
-            try {
-              New-ItemProperty -Path $wer -Name $setting -Value 1 -PropertyType DWord -Force -ErrorAction Stop | Out-Null
-            } catch {}
-          }
-          try { Stop-Service -Name WSearch -Force -ErrorAction SilentlyContinue } catch {}
-
-          try {
-            $tmp = Join-Path $env:RUNNER_TEMP 'tmp'
-            New-Item -ItemType Directory -Path $tmp -Force -ErrorAction Stop | Out-Null
-            "TEMP=$tmp" >> $env:GITHUB_ENV
-            "TMP=$tmp" >> $env:GITHUB_ENV
-          } catch {}
-
-          $site = Join-Path $env:GITHUB_WORKSPACE 'tests\ci_win_site'
-          if ($env:PYTHONPATH) { $site += ";$env:PYTHONPATH" }
-          "PYTHONPATH=$site" >> $env:GITHUB_ENV
-          "KOVA_WIN_CI_RETRY_CLEANUP=1" >> $env:GITHUB_ENV
-
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -459,7 +450,8 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $allowed = @(
             'kernel32.dll', 'ws2_32.dll', 'advapi32.dll', 'bcrypt.dll',
-            'ntdll.dll', 'shell32.dll', 'ole32.dll', 'oleaut32.dll', 'user32.dll', 'dbghelp.dll'
+            'ntdll.dll', 'shell32.dll', 'ole32.dll', 'oleaut32.dll', 'user32.dll', 'dbghelp.dll',
+            'api-ms-win-core-synch-l1-2-0.dll'
           )
           foreach ($name in @('kova.exe', 'kova-obsd.exe')) {
             $exe = Join-Path $env:BUILD_DIR $name
@@ -477,7 +469,9 @@ jobs:
           }
 
       - name: Test the public Stage-1 compiler and native libraries
-        run: ctest --test-dir $env:BUILD_DIR --parallel 4 --output-on-failure
+        run: ctest --test-dir $env:BUILD_DIR --parallel 4 -LE release_bootstrap --output-on-failure
+      - name: Full stage 2/3 bootstrap reproducibility
+        run: ctest --test-dir $env:BUILD_DIR -L release_bootstrap --no-tests=error --output-on-failure
 
       - name: Verify public compiler bootstrap fixed point
         run: pwsh -File scripts/verify_bootstrap.ps1 -BuildDir $env:BUILD_DIR

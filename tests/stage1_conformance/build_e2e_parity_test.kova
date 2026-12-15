@@ -9,7 +9,7 @@ import build_options
 import build_script
 import std.collections.{Vec}
 import std.bytes.{Bytes}
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 extern "C" fn keel_make_temp_dir(prefix: String) -> String
 extern "C" fn keel_remove_dir(path: String) -> i64
 fn e2e_ok[T](result: Result[T, String]) -> T {
@@ -27,15 +27,15 @@ fn e2e_bytes(text: String) -> Bytes {
 fn e2e_manifest(name: String) -> BuildManifest { return e2e_ok(build_check_manifest("Mod {name: \"" + name + "\"}", "mod.kova", None)) }
 fn e2e_script(manifest: BuildManifest, body: String) -> BuildScriptResult {
     let script = e2e_ok(build_script_parse("package build\nimport std.build\nfn build(b: Build) {\n" + body + "\n}")); defer build_script_destroy(script)
-    let flags = Vec[ManifestEntry].new(); defer flags.destroy()
+    let flags = Vec[ManifestEntry].new(); defer flags.drop()
     return e2e_ok(build_script_evaluate(script, manifest, "aarch64-macos-none", "aarch64-macos-none", flags))
 }
 fn e2e_summary(name: String, signature: String, unused: String, future: bool) -> Bytes {
-    let symbols = Vec[BuildSymbol].new(); defer symbols.destroy()
+    let symbols = Vec[BuildSymbol].new(); defer symbols.drop()
     symbols.push(build_symbol(0, "answer", signature, false, false, ""))
     symbols.push(build_symbol(0, "unused", "fn unused[T](T) -> T", true, false, unused))
     if future { symbols.push(build_symbol(0, "future", "fn future()", false, false, "")) }
-    let metadata = e2e_ok(build_bmeta(name, symbols, "")); defer metadata.symbols.destroy()
+    let metadata = e2e_ok(build_bmeta(name, symbols, "")); defer metadata.symbols.drop()
     return e2e_ok(build_bmeta_encode(metadata))
 }
 fn e2e_usage(deps: Vec[BuildEngineResult]) -> Vec[BuildUsedSymbols] {
@@ -97,10 +97,10 @@ fn e2e_pipeline(cache: BuildCas, root: String) {
     assert_eq(plan.order.index_get(3), compile_id); assert_eq(plan.order.index_get(4), exe_id); assert_eq(plan.order.index_get(5), app_id)
     // Scripts and manifests remain usable after registration; engine borrows them.
     assert_eq(script.steps.len(), 4); assert_msg(app.deps.index_get(0).package == "library", "workspace resolved")
-    let state = Vec[String].new(); defer state.destroy()
+    let state = Vec[String].new(); defer state.drop()
     state.push("fn answer() -> i64"); state.push("unused-v1"); state.push("object-v1"); state.push("")
-    let flags = Vec[bool].new(); defer flags.destroy(); flags.push(false); flags.push(false)
-    let calls = Vec[String].new(); defer calls.destroy()
+    let flags = Vec[bool].new(); defer flags.drop(); flags.push(false); flags.push(false)
+    let calls = Vec[String].new(); defer calls.drop()
     let execute: fn(BuildEngineStep, Vec[BuildEngineResult]) -> Result[BuildEngineArtifact, String] = |step: BuildEngineStep, deps: Vec[BuildEngineResult]| {
         calls.push(step.name)
         if step.name == state.index_get(3) { return Err("executor failure") }
@@ -126,7 +126,7 @@ fn e2e_pipeline(cache: BuildCas, root: String) {
     let warm = e2e_ok(build_engine_run(engine, cache, "app", execute)); defer build_engine_results_destroy(warm)
     assert_eq(calls.len(), 1); assert_msg(calls.index_get(0) == "app", "side effect reruns")
     assert_msg(e2e_result(warm, compile_id).hit && !e2e_result(warm, app_id).hit, "cacheable actions only")
-    let borrowed = Vec[BuildEngineResult].new(); defer borrowed.destroy(); borrowed.push(e2e_result(warm, exe_id))
+    let borrowed = Vec[BuildEngineResult].new(); defer borrowed.drop(); borrowed.push(e2e_result(warm, exe_id))
     assert_msg(!e2e_ok(build_engine_cache_lookup(engine, cache, app_id, borrowed)).is_some(), "effects never reported cached")
     e2e_error(build_engine_cache_lookup(engine, cache, -1, borrowed), "invalid build step")
     // A separately opened CAS restores the same artifacts.
@@ -193,12 +193,12 @@ fn e2e_errors_and_dev() {
     let empty = e2e_script(other, ""); defer build_script_result_destroy(empty)
     e2e_error(build_engine_add_script(engine, other, empty, build_blake3_hex("other")), "default target")
     let bad = e2e_ok(build_script_parse("fn build(b: Build) { b.add_system_cmd([\"tool\"]) }")); defer build_script_destroy(bad)
-    let flags = Vec[ManifestEntry].new(); defer flags.destroy()
+    let flags = Vec[ManifestEntry].new(); defer flags.drop()
     e2e_error(build_script_evaluate(bad, other, "wasm32-wasi", "aarch64-macos-none", flags), ".proc capability")
     e2e_error(build_check_manifest("Mod {name: \"bad\", deps: {missing: .workspace}}", "mod.kova", None), "requires a workspace")
 }
 fn main() -> i64 {
-    let arena = ArenaMgr.create(268435456); defer arena.destroy()
+    let arena = ArenaMgr.create(ByteSize.b(268435456)); defer arena.destroy()
     with (mem: arena) {
         let root = unsafe { keel_make_temp_dir("keel-build-e2e-") }; assert_msg(root != "", "temporary cache")
         defer { let _removed = unsafe { keel_remove_dir(root) } }

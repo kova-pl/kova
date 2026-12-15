@@ -349,7 +349,7 @@ fn push_u32_be(buf: Vec[i64], val: i64) {{
 fn d12_keel_vs_python_hashlib_cdhash_exact_bit_parity() {{
     let code_limit: i64 = 20000
     let img = Vec[i64].new()
-    defer img.destroy()
+    defer img.drop()
 
     let n_special: i64 = 1
     let n_code: i64 = 2
@@ -400,19 +400,19 @@ fn d12_keel_vs_python_hashlib_cdhash_exact_bit_parity() {{
     }}
 
     let d0 = sha256_bytes_range(img, 0, 16384)
-    defer d0.destroy()
+    defer d0.drop()
     let d1 = sha256_bytes_range(img, 16384, code_limit)
-    defer d1.destroy()
+    defer d1.drop()
     let mut b: i64 = 0
     while b < 32 {{ img.push(d0.index_get(b)); b += 1 }}
     b = 0
     while b < 32 {{ img.push(d1.index_get(b)); b += 1 }}
 
     let patch = Vec[i64].new()
-    defer patch.destroy()
+    defer patch.drop()
     patch.push(0x42); patch.push(0x99)
     let tramp = Vec[i64].new()
-    defer tramp.destroy()
+    defer tramp.drop()
 
     let out = refresh_macho_arm64_adhoc_image(img, 100, 101, 18000, patch, 0, tramp)
     assert_eq(out.dirty_slots_refreshed, 1)

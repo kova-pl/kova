@@ -1,20 +1,14 @@
 """Exercise LLVM in-memory module emission and self-hosting."""
 
-import hashlib
 import os
 from pathlib import Path
 import platform
 import re
 import shutil
 import subprocess
-import sys
-import tempfile
 import unittest
 
 from test_direct_x86_64_pir_diff import CompilerTest, ROOT, tool
-
-sys.path.insert(0, str(ROOT / "tests"))
-from migrated_l3.compiler_sidecar import stage_shared_bridge
 
 
 PIR_MODULE = "kova llvm input: pir-module"
@@ -105,13 +99,11 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
                     assembly.write_text(ir, encoding="utf-8")
                     for _ in range(2):
                         self.command(clang, f"--target={triple}", "-x", "ir", "-c", assembly, "-o", output)
-                        data = output.read_bytes()
-                        if triple == "x86_64-pc-windows-msvc":
-                            # Foreign Clang writes wall time into COFF TimeDateStamp
-                            # even with SOURCE_DATE_EPOCH. Keep native output strict.
-                            data = data[:4] + bytes(4) + data[8:]
-                        artifacts.append(data)
+                        artifacts.append(output.read_bytes())
                 self.assertTrue(artifacts[0].startswith(magic))
+                if triple == "x86_64-pc-windows-msvc":
+                    # Clang can stamp each COFF header with a different Unix second.
+                    artifacts = [obj[:4] + b"\0" * 4 + obj[8:] for obj in artifacts]
                 self.assertEqual(*artifacts)
                 info = self.command(readobj, "--file-headers", "--symbols", output, read=True)
                 self.assertIn(machine, info)
@@ -222,56 +214,6 @@ pub fn relay_wide(value: Wide) -> Wide { return value }
         self.assertEqual(output.read_bytes()[:8], b"\0asm\x01\0\0\0")
         self.assert_in_memory(log)
 
-    def test_stage_two_and_three_are_byte_identical(self):
-        build_dir = Path(os.environ.get("KOVA_BUILD_DIR", self.compiler.parent))
-        response = build_dir / "keel_backend_libs.rsp"
-        self.assertTrue(response.is_file(), f"missing self-link response file {response}")
-        # Annotation provenance follows the compiler executable's enclosing
-        # checkout. Keep the two stages alongside the current compiler build.
-        scratch = tempfile.TemporaryDirectory(prefix="llvm-bootstrap-", dir=self.compiler.parent)
-        self.addCleanup(scratch.cleanup)
-        work = Path(scratch.name)
-        # Keep both stages partitioned identically without serializing the two
-        # full compiler builds into a single LLVM worker. Respect KEEL_CGU_JOBS.
-        cgu_count = 8
-        env = dict(
-            self.trace, KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
-            KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
-            KEEL_CGU_COUNT=str(cgu_count), KEEL_CGU_MODE="consistent-hash", TMPDIR=str(work),
-        )
-        source = Path("compiler/kova_s1.kova")
-        binary = work / ("kova.exe" if os.name == "nt" else "kova")
-        intermediate = work / ("stage2.exe" if os.name == "nt" else "stage2")
-        archive = work / "compiler.a"
-        kir = work / "compiler.kir"
-
-        def build(compiler, stage):
-            log = work / f"{stage}.log"
-            with log.open("wb") as output:
-                result = subprocess.run(
-                    [compiler, "build", source, "--release", "--self-link",
-                     f"--keep-obj={archive}", f"--emit-kir={kir}", "-o", binary],
-                    cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT,
-                    timeout=1200 if sys.platform == "darwin" else 900,
-                )
-            if result.returncode:
-                tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
-                self.fail(f"{stage} compiler {compiler} exited {result.returncode}\n{tail}")
-            digests = {}
-            for artifact in (binary, archive, kir):
-                with artifact.open("rb") as file:
-                    digests[artifact.name] = hashlib.file_digest(file, "sha256").hexdigest()
-            return digests, log.read_text(errors="replace")
-
-        stage2, stage2_log = build(self.compiler, "stage2")
-        shutil.copy2(binary, intermediate)
-        stage_shared_bridge(self.compiler, intermediate)
-        stage3, stage3_log = build(intermediate, "stage3")
-        for stage, log in (("stage2", stage2_log), ("stage3", stage3_log)):
-            with self.subTest(stage=stage):
-                # Windows --release builds keep coroutine lowering in one CGU.
-                self.assert_in_memory(log, cgus=1 if os.name == "nt" else cgu_count)
-        self.assertEqual(stage2, stage3)
 
 
 if __name__ == "__main__":

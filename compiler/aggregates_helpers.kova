@@ -226,7 +226,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
             i += 1
             continue
         }
-        let intrinsic: i64 = annotation_flag(name)
+        let intrinsic = declaration_annotation_flag(st, subject, name)
         if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
         if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
         if str_eq(name, "context_value") {
@@ -360,9 +360,9 @@ fn type_alias_dependency_cycle(st: CompilerState, alias: i64, pos: i64) -> bool 
         write_state_cell(st.comptime_declaration_depth, depth)
     }
     let work = Vec[TypeAliasDependency].new()
-    defer work.destroy()
+    defer work.drop()
     let visited = HashSet[i64].create()
-    defer visited.destroy()
+    defer visited.drop()
     work.push(TypeAliasDependency { alias: alias, pos: pos })
     while let Some(edge) = work.pop() {
         if edge.pos < 0 {
@@ -420,7 +420,7 @@ fn plain_type_alias_target(st: CompilerState, pos: i64, parameters: i64, substit
     let saved = cur_pos(st)
     defer set_pos(st, saved)
     set_pos(st, pos + 1)
-    if peek_kind(st) == TOK_DOT && package_name(st, pos) == "std.config" { return (0, 0) }
+    if peek_kind(st) == TOK_DOT && package_name(st, pos) == "x.config" { return (0, 0) }
     let resolved = resolve_package_type_name(st, pos, name)
     let next = lookup_type_alias(st, resolved)
     if next == 0 { return (0, 0) }
@@ -596,6 +596,9 @@ fn mangle_type(st: CompilerState, out: i64, ty: i64) {
     } else if kind == AGG_CONST_ARG {
         buf_push_str(out, "C" + ty_to_kir(st, type_component(st, ty, 0)) + "$" +
             unsigned_text(type_component(st, ty, 1).bitcast[u64]()) + "$")
+    } else if kind == AGG_MAYBE_UNINIT {
+        buf_push_str(out, "MU$")
+        mangle_type(st, out, type_component(st, ty, 0))
     } else if kind == AGG_ARRAY {
         buf_push_str(out, "Y" + i64_text(type_component(st, ty, 1)) + "$")
         mangle_type(st, out, type_component(st, ty, 0))
@@ -839,7 +842,7 @@ fn validate_layout(st: CompilerState, ty: i64, marks: i64) {
 
 fn validate_modal_aggregate_layouts(st: CompilerState) {
     let diagnostics = Vec[HirDiagnostic].new()
-    let types = frontend_hir_types()
+    let mut types = frontend_hir_types()
     let declarations = Vec[HirTypeId].new()
     let mut i = 0
     while i < ivec_len(aggregate_table(st)) {
@@ -847,11 +850,10 @@ fn validate_modal_aggregate_layouts(st: CompilerState) {
         let kind = aggregate_kind(st, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
             let pos = ivec_get(aggregate_entry(st, ty), 0)
-            // Templates provide trusted synthetic layouts with no source declaration.
             // Bundled library modules may use internal layouts.
             if pos >= 0 &&
                 !contains_number(st.bundled_layout_modules, token_package(st, pos)) {
-                declarations.push(frontend_hir_type(st, types, ty))
+                declarations.push(frontend_hir_type(st, mut types, ty))
             }
         }
         i += 1

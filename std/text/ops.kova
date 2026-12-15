@@ -105,7 +105,7 @@ pub fn join(items: Vec[String], sep: String) -> String {
         if index > 0 {
             unsafe { keel_buf_push_str(buffer, sep) }
         }
-        let item = items.get(index) ?? ""
+        let item = items[index]
         unsafe { keel_buf_push_str(buffer, item) }
         index += 1
     }
@@ -239,13 +239,13 @@ impl Split {
 }
 
 pub fn split_vec(s: String, sep: String) -> Vec[String] {
-    let items = Vec[String].create()
+    let mut items = Vec[String].new()
     let mut cursor = split(s, sep)
     while true {
         match cursor.next() {
             Some(part) => {
-                items.push(part.value)
                 cursor = part.rest
+                items.push(part.value)
             },
             None => { break },
         }
@@ -254,7 +254,7 @@ pub fn split_vec(s: String, sep: String) -> Vec[String] {
 }
 
 pub fn lines(s: String) -> Vec[String] {
-    let items = Vec[String].create()
+    let mut items = Vec[String].new()
     if s == "" {
         return items
     }
@@ -313,4 +313,69 @@ pub fn replace_all(s: String, old: String, replacement: String) -> String {
         }
     }
     return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+pub fn parse_bool(text: String) -> Option[bool] {
+    if text == "true" { return Some(true) }
+    if text == "false" { return Some(false) }
+    return None
+}
+
+pub fn parse_u64(text: String) -> Option[u64] {
+    let bytes = text.as_bytes()
+    let mut pos: i64 = 0
+    if bytes.len() > 0 && bytes[0] == 43 { pos = 1 }
+    if pos == bytes.len() { return None }
+    let mut value: u64 = 0
+    while pos < bytes.len() {
+        let ch = bytes[pos]
+        if ch < 48 || ch > 57 { return None }
+        let digit = builtin.to[u64](ch) - 48
+        if value > (0xffffffffffffffff - digit) / 10 { return None }
+        value = value * 10 + digit
+        pos += 1
+    }
+    return Some(value)
+}
+
+@pure
+@no_suspend
+extern "C" fn keel_json_parse_f64(text: String) -> f64
+@pure
+@no_suspend
+extern "C" fn keel_json_decimal_point() -> String
+
+fn decimal_end(bytes: []u8, start: i64) -> i64 {
+    let mut pos = start
+    while pos < bytes.len() && bytes[pos] >= 48 && bytes[pos] <= 57 { pos += 1 }
+    return pos
+}
+
+/// Parse a complete finite decimal, with optional sign and exponent.
+pub fn parse_f64(text: String) -> Option[f64] {
+    let bytes = text.as_bytes()
+    let size = bytes.len()
+    if size == 0 { return None }
+    let start = if bytes[0] == 43 || bytes[0] == 45 { 1 } else { 0 }
+    let mut pos = decimal_end(bytes, start)
+    let mut digits = pos - start
+    if pos < size && bytes[pos] == 46 {
+        let fraction = pos + 1
+        pos = decimal_end(bytes, fraction)
+        digits += pos - fraction
+    }
+    if digits == 0 { return None }
+    if pos < size && (bytes[pos] == 69 || bytes[pos] == 101) {
+        pos += 1
+        if pos < size && (bytes[pos] == 43 || bytes[pos] == 45) { pos += 1 }
+        let end = decimal_end(bytes, pos)
+        if end == pos { return None }
+        pos = end
+    }
+    if pos != size { return None }
+    let decimal = unsafe { keel_json_decimal_point() }
+    let normalized = if decimal == "." { text } else { replace_all(text, ".", decimal) }
+    let value = unsafe { keel_json_parse_f64(normalized) }
+    if value - value != 0.0 { return None }
+    return Some(value)
 }

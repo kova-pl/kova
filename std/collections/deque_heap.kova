@@ -1,746 +1,275 @@
-//! Integer and typed deques plus the legacy binary heap (`COL-08`).
-
+//! Circular storage. Only the two ranges described by as_slices own values.
 package std.collections
 
-// Each deque has one owner. Destroy/release it once when finished.
-pub struct VecDeque {
-    state: OpaqueHandle[WordStorageTag],
-}
+import std.mem.buffer
 
-impl VecDeque {
-    pub fn new() -> VecDeque {
-        let state = allocate_words(5)
-        store_word(state, data_word(), allocate_words(8))
-        store_word(state, capacity_word(), 8)
-        return VecDeque { state: OpaqueHandle[WordStorageTag].from_raw(state) }
-    }
-
-    @doc(hidden)
-    pub fn create() -> VecDeque { return VecDeque.new() }
-
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4")
-    @ensures(expr: "result == word_at(self.state.word, 3)")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn len(self) -> i64 {
-        return load_word(self.state.raw(), length_word())
-    }
-
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4")
-    @ensures(expr: "result == word_at(self.state.word, 1)")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn capacity(self) -> i64 {
-        return load_word(self.state.raw(), capacity_word())
-    }
-
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4")
-    @ensures(expr: "result == (word_at(self.state.word, 3) == 0)")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn is_empty(self) -> bool {
-        return self.len() == 0
-    }
-
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4 && word_at(self.state.word, 1) > 0 && word_at(self.state.word, 1) <= 1048576 && word_at(self.state.word, 2) >= 0 && word_at(self.state.word, 2) < word_at(self.state.word, 1) && index >= 0 && index < word_at(self.state.word, 1)")
-    @ensures(expr: "result >= 0 && result < word_at(self.state.word, 1)")
-    @proves(fact: "std.collections.VecDeque.slot: circular_index_always_in_bounds")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    fn slot(self, index: i64) -> i64 {
-        return (load_word(self.state.raw(), head_word()) + index) % load_word(self.state.raw(), capacity_word())
-    }
-
-    fn raw_get(self, index: i64) -> i64 {
-        return load_word(load_word(self.state.raw(), data_word()), self.slot(index))
-    }
-
-    fn raw_set(self, index: i64, value: i64) -> void {
-        store_word(load_word(self.state.raw(), data_word()), self.slot(index), value)
-    }
-
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4 && word_at(self.state.word, 1) > 0 && word_at(self.state.word, 1) <= 1048576 && word_at(self.state.word, 2) >= 0 && word_at(self.state.word, 2) < word_at(self.state.word, 1) && word_at(self.state.word, 3) >= 0 && word_at(self.state.word, 3) <= word_at(self.state.word, 1) && word_alive(word_at(self.state.word, 0)) && word_cap(word_at(self.state.word, 0)) == word_at(self.state.word, 1)")
-    @ensures(expr: "((index < 0 || index >= word_at(self.state.word, 3)) ==> !result.is_some) && ((index >= 0 && index < word_at(self.state.word, 3)) ==> result.is_some)")
-    @proves(fact: "std.collections.VecDeque.get: checked_logical_index_without_reorganization")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn get(self, index: i64) -> Option[i64] {
-        if index < 0 || index >= self.len() {
-            return None
-        }
-        return Some(self.raw_get(index))
-    }
-
-    pub fn replace(self, index: i64, value: i64) -> Result[i64, ReplaceRejected[i64]] {
-        if index < 0 || index >= self.len() {
-            return Err(ReplaceRejected[i64] {
-                kind: CollectionErrorKind.IndexOutOfRange,
-                value: value,
-            })
-        }
-        let prev = self.raw_get(index)
-        self.raw_set(index, value)
-        return Ok(prev)
-    }
-
-    fn reserve_one(self) -> void {
-        let capacity = load_word(self.state.raw(), capacity_word())
-        if self.len() < capacity {
-            return
-        }
-        let next = allocate_words(capacity * 2)
-        let mut i = 0
-        while i < capacity {
-            store_word(next, i, self.raw_get(i))
-            i += 1
-        }
-        unsafe { keel_collection_words_destroy(load_word(self.state.raw(), data_word())) }
-        store_word(self.state.raw(), data_word(), next)
-        store_word(self.state.raw(), head_word(), 0)
-        store_word(self.state.raw(), capacity_word(), capacity * 2)
-    }
-
-    pub fn push_back(mut self, value: i64) -> void {
-        self.reserve_one()
-        let len = self.len()
-        self.raw_set(len, value)
-        store_word(self.state.raw(), length_word(), len + 1)
-    }
-
-    /// COL-08 `push_back_reserved`: prohibits backing growth (`max_allocs: 0`),
-    /// returning unconsumed `value` when `len == capacity`.
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4 && word_at(self.state.word, 1) > 0 && word_at(self.state.word, 1) <= 1048576 && word_at(self.state.word, 2) >= 0 && word_at(self.state.word, 2) < word_at(self.state.word, 1) && word_at(self.state.word, 3) >= 0 && word_at(self.state.word, 3) <= word_at(self.state.word, 1) && self.state.word > 0 && self.state.word < 1048576 && word_at(self.state.word, 0) > 0 && word_at(self.state.word, 0) < 1048576 && self.state.word != word_at(self.state.word, 0) && word_alive(word_at(self.state.word, 0)) && word_cap(word_at(self.state.word, 0)) == word_at(self.state.word, 1)")
-    @ensures(expr: "(old(word_at(self.state.word, 3)) >= old(word_at(self.state.word, 1)) ==> (!result.is_ok && result.err.value == value && word_at(self.state.word, 3) == old(word_at(self.state.word, 3)))) && (old(word_at(self.state.word, 3)) < old(word_at(self.state.word, 1)) ==> (result.is_ok && word_at(self.state.word, 3) == old(word_at(self.state.word, 3)) + 1))")
-    @proves(fact: "std.collections.VecDeque.push_back_reserved: zero_alloc_and_returns_unconsumed_value_when_full")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn push_back_reserved(mut self, value: i64) -> Result[void, CapacityRejected[i64]] {
-        let len = self.len()
-        let cap = self.capacity()
-        if len >= cap {
-            return Err(CapacityRejected[i64] {
-                kind: CollectionErrorKind.CapacityExceeded,
-                value: value,
-            })
-        }
-        self.raw_set(len, value)
-        store_word(self.state.raw(), length_word(), len + 1)
-        return Ok(void)
-    }
-
-    pub fn push_front(mut self, value: i64) -> void {
-        self.reserve_one()
-        let head = load_word(self.state.raw(), head_word())
-        let new_head = if head == 0 { load_word(self.state.raw(), capacity_word()) - 1 } else { head - 1 }
-        store_word(self.state.raw(), head_word(), new_head)
-        self.raw_set(0, value)
-        store_word(self.state.raw(), length_word(), self.len() + 1)
-    }
-
-    /// COL-08 `push_front_reserved`: prohibits backing growth (`max_allocs: 0`),
-    /// returning unconsumed `value` when `len == capacity`.
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4 && word_at(self.state.word, 1) > 0 && word_at(self.state.word, 1) <= 1048576 && word_at(self.state.word, 2) >= 0 && word_at(self.state.word, 2) < word_at(self.state.word, 1) && word_at(self.state.word, 3) >= 0 && word_at(self.state.word, 3) <= word_at(self.state.word, 1) && self.state.word > 0 && self.state.word < 1048576 && word_at(self.state.word, 0) > 0 && word_at(self.state.word, 0) < 1048576 && self.state.word != word_at(self.state.word, 0) && word_alive(word_at(self.state.word, 0)) && word_cap(word_at(self.state.word, 0)) == word_at(self.state.word, 1)")
-    @ensures(expr: "(old(word_at(self.state.word, 3)) >= old(word_at(self.state.word, 1)) ==> (!result.is_ok && result.err.value == value && word_at(self.state.word, 3) == old(word_at(self.state.word, 3)))) && (old(word_at(self.state.word, 3)) < old(word_at(self.state.word, 1)) ==> (result.is_ok && word_at(self.state.word, 3) == old(word_at(self.state.word, 3)) + 1))")
-    @proves(fact: "std.collections.VecDeque.push_front_reserved: zero_alloc_circular_head_wrap_and_returns_input_when_full")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn push_front_reserved(mut self, value: i64) -> Result[void, CapacityRejected[i64]] {
-        let len = self.len()
-        let cap = self.capacity()
-        if len >= cap {
-            return Err(CapacityRejected[i64] {
-                kind: CollectionErrorKind.CapacityExceeded,
-                value: value,
-            })
-        }
-        let head = load_word(self.state.raw(), head_word())
-        let new_head = if head == 0 { cap - 1 } else { head - 1 }
-        store_word(self.state.raw(), head_word(), new_head)
-        self.raw_set(0, value)
-        store_word(self.state.raw(), length_word(), len + 1)
-        return Ok(void)
-    }
-
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4 && word_at(self.state.word, 1) > 0 && word_at(self.state.word, 1) <= 1048576 && word_at(self.state.word, 2) >= 0 && word_at(self.state.word, 2) < word_at(self.state.word, 1) && word_at(self.state.word, 3) >= 0 && word_at(self.state.word, 3) <= word_at(self.state.word, 1) && word_alive(word_at(self.state.word, 0)) && word_cap(word_at(self.state.word, 0)) == word_at(self.state.word, 1)")
-    @ensures(expr: "(word_at(self.state.word, 3) == 0 ==> !result.is_some) && (word_at(self.state.word, 3) > 0 ==> result.is_some)")
-    @proves(fact: "std.collections.VecDeque.peek_front: empty_safe_and_live_word_read")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn peek_front(self) -> Option[i64] {
-        if self.is_empty() {
-            return None
-        }
-        return Some(self.raw_get(0))
-    }
-
-    pub fn front(self) -> Option[i64] {
-        return self.peek_front()
-    }
-
-    pub fn peek_back(self) -> Option[i64] {
-        let len = self.len()
-        if len == 0 {
-            return None
-        }
-        return Some(self.raw_get(len - 1))
-    }
-
-    pub fn back(self) -> Option[i64] {
-        return self.peek_back()
-    }
-
-    pub fn pop_back(mut self) -> Option[i64] {
-        let len = self.len()
-        if len == 0 {
-            return None
-        }
-        let value = self.raw_get(len - 1)
-        store_word(self.state.raw(), length_word(), len - 1)
-        return Some(value)
-    }
-
-    pub fn pop_front(mut self) -> Option[i64] {
-        let len = self.len()
-        if len == 0 {
-            return None
-        }
-        let value = self.raw_get(0)
-        store_word(self.state.raw(), head_word(), self.slot(1))
-        store_word(self.state.raw(), length_word(), len - 1)
-        return Some(value)
-    }
-
-    /// COL-08 `as_slice_ranges`: decomposes the circular buffer into at most two
-    /// physical contiguous ranges without reorganizing storage on the read path.
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4 && word_at(self.state.word, 1) > 0 && word_at(self.state.word, 1) <= 1048576 && word_at(self.state.word, 2) >= 0 && word_at(self.state.word, 2) < word_at(self.state.word, 1) && word_at(self.state.word, 3) >= 0 && word_at(self.state.word, 3) <= word_at(self.state.word, 1)")
-    @ensures(expr: "result.first_len >= 0 && result.second_len >= 0 && result.first_len + result.second_len == word_at(self.state.word, 3)")
-    @proves(fact: "std.collections.VecDeque.as_slice_ranges: exact_two_segment_partition_without_read_mutation")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn as_slice_ranges(self) -> DequeSliceRanges {
-        return circular_slice_ranges(load_word(self.state.raw(), head_word()), self.len(), self.capacity())
-    }
-
-    /// Two physical contiguous ranges, in logical order.
-    pub fn as_slices(self) -> DequeSliceRanges {
-        return self.as_slice_ranges()
-    }
-
-    /// COL-08 `make_contiguous`: explicitly linearizes wrapped elements so `head == 0`.
-    pub fn make_contiguous(mut self) -> void {
-        let head = load_word(self.state.raw(), head_word())
-        if head == 0 {
-            return
-        }
-        let len = self.len()
-        if len == 0 {
-            store_word(self.state.raw(), head_word(), 0)
-            return
-        }
-        let cap = self.capacity()
-        let next = allocate_words(cap)
-        let mut i = 0
-        while i < len {
-            store_word(next, i, self.raw_get(i))
-            i += 1
-        }
-        unsafe { keel_collection_words_destroy(load_word(self.state.raw(), data_word())) }
-        store_word(self.state.raw(), data_word(), next)
-        store_word(self.state.raw(), head_word(), 0)
-    }
-
-    pub fn clear(mut self) -> void {
-        store_word(self.state.raw(), head_word(), 0)
-        store_word(self.state.raw(), length_word(), 0)
-    }
-
-    pub fn release(self) -> void {
-        self.destroy()
-    }
-
-    pub fn destroy(self) -> void {
-        unsafe {
-            keel_collection_words_destroy(load_word(self.state.raw(), data_word()))
-            keel_collection_words_destroy(self.state.raw())
-        }
-    }
-}
-
-struct HeapEntry {
-    priority: i64,
-    value: i64,
-    sequence: u64,
-}
-
-// The priority queue uses the same ownership rule as VecDeque.
-pub struct BinaryHeap {
-    entries: VecDeque,
-    min_first: bool,
-}
-
-impl BinaryHeap {
-    pub fn new() -> BinaryHeap {
-        return BinaryHeap.max_heap()
-    }
-
-    pub fn min_heap() -> BinaryHeap {
-        return BinaryHeap { entries: VecDeque.create(), min_first: true }
-    }
-
-    pub fn max_heap() -> BinaryHeap {
-        return BinaryHeap { entries: VecDeque.create(), min_first: false }
-    }
-
-    pub fn len(self) -> i64 {
-        return self.entries.len() / 3
-    }
-
-    pub fn is_empty(self) -> bool {
-        return self.entries.is_empty()
-    }
-
-    fn entry(self, index: i64) -> HeapEntry {
-        let base = index * 3
-        return HeapEntry {
-            priority: self.entries.raw_get(base),
-            value: self.entries.raw_get(base + 1),
-            sequence: builtin.bitcast[u64](self.entries.raw_get(base + 2)),
-        }
-    }
-
-    fn set_entry(self, index: i64, entry: HeapEntry) -> void {
-        let base = index * 3
-        self.entries.raw_set(base, entry.priority)
-        self.entries.raw_set(base + 1, entry.value)
-        self.entries.raw_set(base + 2, builtin.bitcast[i64](entry.sequence))
-    }
-
-    @ensures(expr: "(a.priority == b.priority ==> result == (a.sequence < b.sequence)) && (a.priority != b.priority && self.min_first ==> result == (a.priority < b.priority)) && (a.priority != b.priority && !self.min_first ==> result == (a.priority > b.priority))")
-    @proves(fact: "std.collections.BinaryHeap.precedes: deterministic_fifo_tie_breaking_strict_weak_order")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    fn precedes(self, a: HeapEntry, b: HeapEntry) -> bool {
-        if a.priority == b.priority {
-            return a.sequence < b.sequence
-        }
-        return if self.min_first { a.priority < b.priority } else { a.priority > b.priority }
-    }
-
-    // Plain integers use their value as their priority.
-    pub fn push(mut self, value: i64) -> void {
-        self.push_with_priority(value, value)
-    }
-
-    // Equal priorities are served in insertion order in both heap modes.
-    pub fn push_with_priority(mut self, priority: i64, value: i64) -> void {
-        let sequence = builtin.bitcast[u64](load_word(self.entries.state.raw(), sequence_word()))
-        store_word(self.entries.state.raw(), sequence_word(), builtin.bitcast[i64](sequence + 1))
-        let entry = HeapEntry { priority: priority, value: value, sequence: sequence }
-        let mut index = self.len()
-        let mut entries = self.entries
-        entries.push_back(priority)
-        entries.push_back(value)
-        entries.push_back(builtin.bitcast[i64](sequence))
-
-        while index > 0 {
-            let parent_index = (index - 1) / 2
-            let parent = self.entry(parent_index)
-            if !self.precedes(entry, parent) {
-                break
-            }
-            self.set_entry(index, parent)
-            index = parent_index
-        }
-        self.set_entry(index, entry)
-    }
-
-    pub fn peek(self) -> Option[i64] {
-        if self.is_empty() {
-            return None
-        }
-        return Some(self.entry(0).value)
-    }
-
-    pub fn pop(mut self) -> Option[i64] {
-        let count = self.len()
-        if count == 0 {
-            return None
-        }
-        let result = self.entry(0).value
-        let last = self.entry(count - 1)
-        let mut entries = self.entries
-        entries.pop_back()
-        entries.pop_back()
-        entries.pop_back()
-        let remaining = count - 1
-        if remaining == 0 {
-            store_word(self.entries.state.raw(), sequence_word(), 0)
-            return Some(result)
-        }
-
-        let mut index = 0
-        while index < remaining / 2 {
-            let left = index * 2 + 1
-            let right = left + 1
-            let mut child_index = left
-            let mut child = self.entry(left)
-            if right < remaining {
-                let candidate = self.entry(right)
-                if self.precedes(candidate, child) {
-                    child_index = right
-                    child = candidate
-                }
-            }
-            if !self.precedes(child, last) {
-                break
-            }
-            self.set_entry(index, child)
-            index = child_index
-        }
-        self.set_entry(index, last)
-        return Some(result)
-    }
-
-    pub fn release(self) -> void {
-        self.destroy()
-    }
-
-    pub fn destroy(self) -> void {
-        self.entries.destroy()
-    }
-}
-
+@unique
 pub struct Deque[T] {
-    state: OpaqueHandle[WordStorageTag],
-}
-
-@no_suspend
-fn deque_data_word() -> i64 { return 0 }
-@no_suspend
-fn deque_capacity_word() -> i64 { return 1 }
-@no_suspend
-fn deque_head_word() -> i64 { return 2 }
-@no_suspend
-fn deque_length_word() -> i64 { return 3 }
-
-fn deque_power_of_two(cap: i64) -> i64 {
-    let mut next = 8
-    while next < cap {
-        next = next.checked_mul(2) ?? {
-            assert_eq(0, 1)
-            cap
-        }
-    }
-    return next
-}
-
-fn deque_buffer_create[T](capacity: i64) -> i64 {
-    return typed_buffer_create(contiguous_stride[T](), contiguous_align[T](), capacity)
-}
-
-@no_suspend
-fn deque_buffer_read[T](handle: i64, index: i64) -> T {
-    return unsafe { ptr_load[T](keel_typed_buf_data(handle), index) }
-}
-
-@no_suspend
-fn deque_buffer_write[T](handle: i64, index: i64, value: T) -> void {
-    unsafe { ptr_store[T](keel_typed_buf_data(handle), index, value) }
+    data: i64,
+    cap: i64,
+    head: i64,
+    count: i64,
 }
 
 impl[T] Deque[T] {
+    @no_alloc
     pub fn new() -> Deque[T] {
-        return Deque[T].with_capacity(8)
+        return Deque[T] { data: 0, cap: 0, head: 0, count: 0 }
     }
 
-    @doc(hidden)
-    pub fn create() -> Deque[T] { return Deque[T].new() }
-
-    pub fn with_capacity(cap: i64) -> Deque[T] {
-        let requested = if cap > 0 { cap } else { 8 }
-        let capacity = deque_power_of_two(requested)
-        let state = allocate_words(4)
-        store_word(state, deque_data_word(), deque_buffer_create[T](capacity))
-        store_word(state, deque_capacity_word(), capacity)
-        store_word(state, deque_head_word(), 0)
-        return Deque[T] { state: OpaqueHandle[WordStorageTag].from_raw(state) }
+    pub fn with_capacity(capacity: i64) -> Deque[T] {
+        return Deque[T].try_with_capacity(capacity) catch {
+            assert_msg(false, "invalid deque capacity")
+            Deque[T].new()
+        }
     }
 
+    @no_alloc
     @no_suspend
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4")
-    @ensures(expr: "result == word_at(self.state.word, 3)")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn len(self) -> i64 {
-        return load_word(self.state.raw(), deque_length_word())
-    }
-
-    pub fn is_empty(self) -> bool {
-        return self.len() == 0
-    }
-
+    pub fn len(self) -> i64 { return self.count }
     @no_suspend
-    @requires(expr: "word_alive(self.state.word) && word_cap(self.state.word) >= 4")
-    @ensures(expr: "result == word_at(self.state.word, 1)")
-    @complexity(steps: "O(1)", max_allocs: 0)
-    pub fn capacity(self) -> i64 {
-        return load_word(self.state.raw(), deque_capacity_word())
-    }
+    pub fn is_empty(self) -> bool { return self.count == 0 }
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 { return self.cap }
 
+    @no_alloc
     @no_suspend
     fn physical(self, index: i64) -> i64 {
-        let capacity = self.capacity()
-        let head = load_word(self.state.raw(), deque_head_word())
-        return (head + index) % capacity
+        let tail = self.cap - self.head
+        return if index < tail { self.head + index } else { index - tail }
     }
 
-    @no_suspend
     fn read(self, index: i64) -> T {
-        let handle = load_word(self.state.raw(), deque_data_word())
-        return deque_buffer_read[T](handle, self.physical(index))
+        let slots = RawSlots[T] { address: self.data }
+        return unsafe { slots.read(self.physical(index)) }
     }
 
+    @no_alloc
     @no_suspend
-    fn write(self, index: i64, value: T) -> void {
-        let handle = load_word(self.state.raw(), deque_data_word())
-        deque_buffer_write[T](handle, self.physical(index), value)
+    fn write(mut self, index: i64, move value: T) -> void {
+        let slots = RawSlots[T] { address: self.data }
+        unsafe { slots.write(self.physical(index), move value) }
     }
 
-    fn grow(self) -> void {
-        let capacity = self.capacity()
-        let next_capacity = capacity * 2
-        let next = deque_buffer_create[T](next_capacity)
-        let length = self.len()
-        let mut index = 0
-        while index < length {
-            deque_buffer_write[T](next, index, self.read(index))
-            index += 1
-        }
-        unsafe { keel_typed_buf_destroy(load_word(self.state.raw(), deque_data_word())) }
-        store_word(self.state.raw(), deque_data_word(), next)
-        store_word(self.state.raw(), deque_capacity_word(), next_capacity)
-        store_word(self.state.raw(), deque_head_word(), 0)
-    }
-
-    /// COL-00 / COL-08: Explicit checked `reserve(additional)` on `Deque[T]`.
-    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] {
-        if additional < 0 {
-            return Err(CollectionErrorKind.IndexOutOfRange)
-        }
-        let length = self.len()
-        if length > 9223372036854775807 - additional {
-            return Err(CollectionErrorKind.CapacityExceeded)
-        }
-        let target = length + additional
-        if target <= self.capacity() {
-            return Ok(void)
-        }
-        let next_capacity = deque_power_of_two(target)
-        let next = unsafe {
-            keel_typed_buf_create(contiguous_stride[T](), contiguous_align[T](), next_capacity)
-        }
-        if next == 0 {
-            return Err(CollectionErrorKind.AllocationFailed)
-        }
-        let mut index = 0
-        while index < length {
-            deque_buffer_write[T](next, index, self.read(index))
-            index += 1
-        }
-        unsafe { keel_typed_buf_destroy(load_word(self.state.raw(), deque_data_word())) }
-        store_word(self.state.raw(), deque_data_word(), next)
-        store_word(self.state.raw(), deque_capacity_word(), next_capacity)
-        store_word(self.state.raw(), deque_head_word(), 0)
+    // Relocate the live ranges in FIFO order only after allocation succeeds.
+    fn relocate(mut self, target: i64) -> Result[void, CollectionErrorKind] {
+        let stride = contiguous_stride[T]()
+        let alignment = contiguous_align[T]()
+        if target > buffer_limit(stride, alignment) { return Err(CollectionErrorKind.CapacityExceeded) }
+        let next = buffer_alloc(0, target * stride, alignment)
+        if next == 0 { return Err(CollectionErrorKind.AllocationFailed) }
+        let ranges = self.as_slices()
+        buffer_copy(next, self.data + self.head * stride, ranges.first_len * stride)
+        buffer_copy(next + ranges.first_len * stride, self.data, ranges.second_len * stride)
+        buffer_free(self.data, self.cap, alignment)
+        self.head = 0
+        self.data = next
+        self.cap = target
         return Ok(void)
     }
 
-    pub fn push_back(self, value: T) -> void {
+    pub fn try_with_capacity(capacity: i64) -> Result[Deque[T], CollectionErrorKind] {
+        if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+        let Some(total) = builtin.try_to[usize](capacity) else { return Err(CollectionErrorKind.CapacityExceeded) }
+        let mut out = Deque[T].new()
+        try out.try_reserve_total(total)
+        return Ok(out)
+    }
+
+    pub fn reserve(mut self, additional: usize) -> void {
+        self.try_reserve(additional) catch { assert_msg(false, "reserve failed") }
+    }
+
+    pub fn reserve_total(mut self, capacity: usize) -> void {
+        self.try_reserve_total(capacity) catch { assert_msg(false, "reserve_total failed") }
+    }
+
+    pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
+        let Some(count) = builtin.try_to[usize](self.len()) else { return Err(CollectionErrorKind.CapacityExceeded) }
+        if additional > ~count { return Err(CollectionErrorKind.CapacityExceeded) }
+        return self.try_reserve_total(count + additional)
+    }
+
+    pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
+        let target = try checked_usize_to_i64(capacity)
+        if target <= self.cap { return Ok(void) }
+        let limit = buffer_limit(contiguous_stride[T](), contiguous_align[T]())
+        return self.relocate(if self.cap <= limit / 2 && target < self.cap * 2 { self.cap * 2 } else { target })
+    }
+
+    pub fn push_back(mut self, move value: T) -> void {
         let length = self.len()
         if length == self.capacity() {
-            self.grow()
+            self.reserve(1)
         }
-        self.write(length, value)
-        store_word(self.state.raw(), deque_length_word(), length + 1)
+        self.write(length, move value)
+        self.count = length + 1
     }
 
     /// COL-08 `push_back_reserved`: zero growth (`max_allocs: 0`), returns unconsumed `value` when full.
+    @no_alloc
     @no_suspend
-    pub fn push_back_reserved(self, value: T) -> Result[void, CapacityRejected[T]] {
+    pub fn push_back_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
         let length = self.len()
         if length >= self.capacity() {
             return Err(CapacityRejected[T] {
                 kind: CollectionErrorKind.CapacityExceeded,
-                value: value,
+                value: move value,
             })
         }
-        self.write(length, value)
-        store_word(self.state.raw(), deque_length_word(), length + 1)
+        self.write(length, move value)
+        self.count = length + 1
         return Ok(void)
     }
 
-    pub fn push_front(self, value: T) -> void {
+    pub fn push_front(mut self, move value: T) -> void {
         let length = self.len()
         if length == self.capacity() {
-            self.grow()
+            self.reserve(1)
         }
         let capacity = self.capacity()
-        let head = load_word(self.state.raw(), deque_head_word())
+        let head = self.head
         let next_head = if head == 0 { capacity - 1 } else { head - 1 }
-        store_word(self.state.raw(), deque_head_word(), next_head)
-        self.write(0, value)
-        store_word(self.state.raw(), deque_length_word(), length + 1)
+        self.head = next_head
+        self.write(0, move value)
+        self.count = length + 1
     }
 
     /// COL-08 `push_front_reserved`: zero growth (`max_allocs: 0`), returns unconsumed `value` when full.
     @no_suspend
-    pub fn push_front_reserved(self, value: T) -> Result[void, CapacityRejected[T]] {
+    pub fn push_front_reserved(mut self, move value: T) -> Result[void, CapacityRejected[T]] {
         let length = self.len()
         let capacity = self.capacity()
         if length >= capacity {
             return Err(CapacityRejected[T] {
                 kind: CollectionErrorKind.CapacityExceeded,
-                value: value,
+                value: move value,
             })
         }
-        let head = load_word(self.state.raw(), deque_head_word())
+        let head = self.head
         let next_head = if head == 0 { capacity - 1 } else { head - 1 }
-        store_word(self.state.raw(), deque_head_word(), next_head)
-        self.write(0, value)
-        store_word(self.state.raw(), deque_length_word(), length + 1)
+        self.head = next_head
+        self.write(0, move value)
+        self.count = length + 1
         return Ok(void)
     }
 
-    pub fn pop_front(self) -> Option[T] {
+    pub fn pop_front(mut self) -> Option[T] {
         let length = self.len()
         if length == 0 {
             return None
         }
         let value = self.read(0)
         let capacity = self.capacity()
-        let head = load_word(self.state.raw(), deque_head_word())
+        let head = self.head
         let next_head = if head + 1 == capacity { 0 } else { head + 1 }
-        store_word(self.state.raw(), deque_head_word(), next_head)
-        store_word(self.state.raw(), deque_length_word(), length - 1)
+        self.head = next_head
+        self.count = length - 1
         if length == 1 {
-            store_word(self.state.raw(), deque_head_word(), 0)
+            self.head = 0
         }
-        return Some(value)
+        return Some(move value)
     }
 
-    pub fn pop_back(self) -> Option[T] {
+    pub fn pop_back(mut self) -> Option[T] {
         let length = self.len()
         if length == 0 {
             return None
         }
         let value = self.read(length - 1)
-        store_word(self.state.raw(), deque_length_word(), length - 1)
-        return Some(value)
+        self.count = length - 1
+        return Some(move value)
     }
 
-    pub fn front(self) -> Option[T] {
-        if self.is_empty() {
-            return None
+    pub fn remove(mut self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.count { return None }
+        let removed = self.read(index)
+        let mut next = index + 1
+        while next < self.count {
+            let value = self.read(next)
+            self.write(next - 1, move value)
+            next += 1
         }
-        return Some(self.read(0))
+        self.count -= 1
+        if self.count == 0 { self.head = 0 }
+        return Some(move removed)
     }
 
-    pub fn back(self) -> Option[T] {
-        let length = self.len()
-        if length == 0 {
-            return None
+    pub fn take(mut self, index: i64) -> Option[T] { return self.remove(index) }
+
+    pub fn swap_remove(mut self, index: i64) -> Option[T] {
+        if index < 0 || index >= self.count { return None }
+        let removed = self.read(index)
+        self.count -= 1
+        if index < self.count {
+            let last = self.read(self.count)
+            self.write(index, move last)
         }
-        return Some(self.read(length - 1))
+        if self.count == 0 { self.head = 0 }
+        return Some(move removed)
     }
 
-    pub fn get(self, index: i64) -> Option[T] {
-        if index < 0 || index >= self.len() {
-            return None
-        }
-        return Some(self.read(index))
+    pub fn front(self) -> Option[[]T] { return self.get(0) }
+    pub fn back(self) -> Option[[]T] { return self.get(self.count - 1) }
+
+    pub fn get(self, index: i64) -> Option[[]T] {
+        if index < 0 || index >= self.count { return None }
+        let [..view] = buffer_slice[T](self.data + self.physical(index) * contiguous_stride[T](), 1)
+        return Some(view)
     }
 
-    /// COL-00 / COL-08 `replace`: swaps live element returning previous owner or returns input on OOB.
-    pub fn replace(self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
-        if index < 0 || index >= self.len() {
-            return Err(ReplaceRejected[T] {
-                kind: CollectionErrorKind.IndexOutOfRange,
-                value: value,
-            })
+    pub fn get_mut(mut self, index: i64) -> Option[[]mut T] {
+        if index < 0 || index >= self.count { return None }
+        return Some(buffer_slice[T](self.data + self.physical(index) * contiguous_stride[T](), 1))
+    }
+
+    pub fn replace(mut self, index: i64, move value: T) -> Result[T, ReplaceRejected[T]] {
+        if index < 0 || index >= self.count {
+            return Err(ReplaceRejected[T] { kind: CollectionErrorKind.IndexOutOfRange, value: move value })
         }
         let previous = self.read(index)
-        self.write(index, value)
-        return Ok(previous)
+        self.write(index, move value)
+        return Ok(move previous)
     }
 
-    pub fn set(self, index: i64, value: T) -> bool {
-        if index < 0 || index >= self.len() {
-            return false
-        }
-        self.write(index, value)
-        return true
-    }
-
-    /// COL-08 `as_slice_ranges`: reports physical two-segment ranges without read-path mutation.
     pub fn as_slice_ranges(self) -> DequeSliceRanges {
-        return circular_slice_ranges(load_word(self.state.raw(), deque_head_word()), self.len(), self.capacity())
+        return circular_slice_ranges(self.head, self.count, self.cap)
     }
 
-    /// Two physical contiguous ranges, in logical order.
-    pub fn as_slices(self) -> DequeSliceRanges {
-        return self.as_slice_ranges()
+    pub fn as_slices(self) -> DequeSliceRanges { return self.as_slice_ranges() }
+
+    pub fn make_contiguous(mut self) -> void {
+        if self.head != 0 { self.relocate(self.cap) catch { assert_msg(false, "deque compaction failed") } }
     }
 
-    /// COL-08 `make_contiguous`: explicit compaction setting `head = 0` without changing capacity.
-    pub fn make_contiguous(self) -> void {
-        let head = load_word(self.state.raw(), deque_head_word())
-        if head == 0 {
-            return
+    pub fn clear(mut self) -> void {
+        while self.count > 0 {
+            self.count -= 1
+            builtin.drop_in_place[T](self.read(self.count))
         }
-        let length = self.len()
-        if length == 0 {
-            store_word(self.state.raw(), deque_head_word(), 0)
-            return
-        }
-        let capacity = self.capacity()
-        let next = deque_buffer_create[T](capacity)
-        let mut index = 0
-        while index < length {
-            deque_buffer_write[T](next, index, self.read(index))
-            index += 1
-        }
-        unsafe { keel_typed_buf_destroy(load_word(self.state.raw(), deque_data_word())) }
-        store_word(self.state.raw(), deque_data_word(), next)
-        store_word(self.state.raw(), deque_head_word(), 0)
+        self.head = 0
     }
 
-    pub fn clear(self) -> void {
-        store_word(self.state.raw(), deque_head_word(), 0)
-        store_word(self.state.raw(), deque_length_word(), 0)
+    pub fn clear_with(mut self, cleanup: fn(T) -> void) -> void {
+        while let Some(value) = self.pop_front() { cleanup(value) }
     }
 
-    /// Clean up elements from front to back and retain capacity.
-    /// The callback must leave the collection unchanged.
-    pub fn clear_with(self, cleanup: fn(T) -> void) -> void {
-        self.cleanup_entries(cleanup)
-        self.clear()
+    pub fn destroy_with(move self, cleanup: fn(T) -> void) -> void {
+        let mut queue = move self
+        queue.clear_with(cleanup)
     }
 
-    /// Run element cleanup before destroying backing storage.
-    /// The callback must leave the collection unchanged.
-    pub fn destroy_with(self, cleanup: fn(T) -> void) -> void {
-        self.cleanup_entries(cleanup)
-        self.destroy()
-    }
-
-    fn cleanup_entries(self, cleanup: fn(T) -> void) -> void {
-        for index in 0..self.len() { cleanup(self.read(index)) }
-    }
-
-    pub fn iter_len(self) -> i64 { return self.len() }
-
+    pub fn iter_len(self) -> i64 { return self.count }
     pub fn iter_get(self, index: i64) -> T {
-        if index < 0 || index >= self.len() {
-            assert_msg(false, "Deque index out of bounds")
-        }
+        assert(index >= 0 && index < self.count)
         return self.read(index)
     }
+}
 
-    /// @deprecated(hidden): Use destroy().
-    pub fn release(self) -> void {
-        self.destroy()
-    }
-
-    pub fn destroy(self) -> void {
-        unsafe { keel_typed_buf_destroy(load_word(self.state.raw(), deque_data_word())) }
-        unsafe { keel_collection_words_destroy(self.state.raw()) }
+impl[T] Drop for Deque[T] {
+    fn drop(move self) -> void {
+        for index in 0..self.count { builtin.drop_in_place[T](self.read(index)) }
+        buffer_free(self.data, self.cap, contiguous_align[T]())
     }
 }

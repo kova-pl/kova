@@ -4,12 +4,12 @@ import json
 import subprocess
 import unittest
 
-from test_direct_x86_64_pir_diff import CompilerTest
+from test_direct_x86_64_pir_diff import PirCompilerTest
 
 
 TYPED_SOURCE = """package typed_window
 
-import std.mem.{ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr}
 
 @repr(.c)
 struct Packet { tag: i8, data: [3]i16, }
@@ -28,7 +28,7 @@ fn apply(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(40) }
 fn identity(value: i64) -> i64 { return value }
 
 fn main() -> i64 {
-    let arena = ArenaMgr.create(65536)
+    let arena = ArenaMgr.create(ByteSize.b(65536))
     defer arena.destroy()
     let bias = 2
     let adjust: fn(i64) -> i64 = |x: i64| x + bias
@@ -110,7 +110,7 @@ ENDFN
 ATTR fn second no_suspend
 """
 
-PIR_DRIVER = """package verify_pir_scc
+PIR_DRIVER = """package kova_stage1
 
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
@@ -123,7 +123,7 @@ import stage1.pir.pir_grammar.{PIR_CALL}
 import stage1.pir.pir_model.{PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirReadPools}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract, pir_text}
 import std.collections.{HashSet, Vec}
-import std.fs.{OsFs}
+import build_cas
 import std.process.{env_get}
 
 fn operand(pools: PirReadPools, at: i64) -> PirOperand {
@@ -190,7 +190,7 @@ fn typed_forms(text: String) -> bool {
 
 @io
 fn main() -> i64 {
-    let fs = OsFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 1 }
+    let fs = BuildCacheFs.open(env_get("KOVA_PIR_DIFF_DIR") ?? "") catch { return 1 }
     defer fs.destroy()
     let text = fs.read_to_string("scc.kir", 4096) catch { return 2 }
     let parsed = lkp_parse_kir(text) catch { return 3 }
@@ -201,9 +201,9 @@ fn main() -> i64 {
     assert(pir.fn_hir_high_watermark() > 0)
     assert(pir.fn_hir_high_watermark() < 2097152)
     let contracts = Vec[PirEffectContract].new()
-    defer contracts.destroy()
+    defer contracts.drop()
     let views = HashSet[String].create()
-    defer views.destroy()
+    defer views.drop()
     contracts.push(PirEffectContract { symbol: "first", forbidden: PIR_EFFECT_ALLOC })
     contracts.push(PirEffectContract { symbol: "heap", roots: PIR_EFFECT_ALLOC })
     let rejected = lkp_pir_verify(parsed, pir, views, Some(contracts)) catch { return 5 }
@@ -223,7 +223,7 @@ fn main() -> i64 {
     match verified { PirVerification.Published => {}, _ => { return 8 }, }
     assert(pir.is_publishable())
     let encoded = kpir_encode(pir) catch { return 10 }
-    defer encoded.destroy()
+    defer encoded.drop()
     let decoded = kpir_decode(encoded) catch { return 11 }
     defer decoded.destroy()
     let _restore = contracts.set(0, PirEffectContract { symbol: "first", forbidden: PIR_EFFECT_ALLOC })
@@ -243,7 +243,7 @@ fn main() -> i64 {
 """
 
 
-class PirSccAndTooling(CompilerTest):
+class PirSccAndTooling(PirCompilerTest):
     def source(self, name, text):
         result = self.directory / name
         result.write_text(text, encoding="utf-8")
@@ -273,10 +273,11 @@ class PirSccAndTooling(CompilerTest):
         self.check_failure(allocation, "E0219")
 
     def test_completion_wait_until_may_suspend(self):
-        prefix = """import std.sync.{Completion}
+        prefix = """import std.time.{Deadline}
+import std.sync.{Completion}
 
 fn wait_for_completion(ready: Completion) {
-    ready.wait_until(1_000_000) catch {}
+    ready.wait_until(Deadline.at_ns(1_000_000)) catch {}
 }
 """
         no_suspend = self.source("completion_contract.kova", prefix + """
@@ -362,7 +363,7 @@ fn main() {
                      f"--emit-kir={kir}")
         forms = kir.read_text()
         for manager in ("ServiceErrMgr", "StrictErrMgr"):
-            self.assertIn(f"$impl.ErrorManagerV1.{manager}.decide", forms)
+            self.assertIn(f"$impl.ErrorManager.{manager}.decide", forms)
         self.assertNotIn("(call keel_rt_trap_try_call", forms)
         self.command(self.directory / "typed_error_scope")
 
@@ -373,8 +374,7 @@ fn main() {
         self.source("scc.kir", SCC_KIR)
         driver = self.source("scc.kova", PIR_DRIVER)
         binary = self.directory / "verify-scc"
-        self.command(self.compiler, "build", driver, "-o", binary,
-                     env=dict(self.env, KEEL_KIR_LOCS="0"))
+        self.pir_command("build", driver, "-o", binary, KEEL_KIR_LOCS="0")
         self.command(binary)
 
     def test_arena_peak_tracks_largest_body_across_many_functions(self):

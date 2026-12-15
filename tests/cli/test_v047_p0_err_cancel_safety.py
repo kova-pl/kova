@@ -25,6 +25,7 @@ class ErrCancelSafetyTest(unittest.TestCase):
     def test_scope_cancellation_and_elapsed_deadline_run_errdefer(self):
         self.run_kova(r"""
 import std.sync.{Channel}
+import std.time.{Deadline}
 import std.task.{SpawnErr, TaskMgr, TaskScope, monotonic_now_ns}
 
 extern "C" fn keel_task_is_canceled() -> bool
@@ -32,14 +33,14 @@ extern "C" fn keel_task_is_canceled() -> bool
 fn main() {
     let manager = TaskMgr.new(2)
     defer manager.destroy()
-    let parent = TaskScope.create(manager, 0)
+    let parent = TaskScope.new(manager, Deadline.none())
     defer parent.destroy()
     let ready = Channel[i64].create(1)
     defer ready.destroy()
     let gate = Channel[i64].create(1)
     defer gate.destroy()
     parent.spawn(move || {
-        let inner = TaskScope.create(manager, 0)
+        let inner = TaskScope.new(manager, Deadline.none())
         defer inner.destroy()
         inner.spawn(move || {
             errdefer println("inherited cancellation cleanup")
@@ -53,19 +54,19 @@ fn main() {
     }) catch { assert(false) }
     assert_eq(ready.recv() catch { 0 }, 1)
     parent.cancel()
-    assert(parent.join() == Err(SpawnErr.ShuttingDown))
+    assert(parent.join() == Err(SpawnErr.Canceled))
 
     let local = TaskMgr.local(0)
     defer local.destroy()
     let deadline = monotonic_now_ns() + 500000000
-    let timed = TaskScope.create(local, deadline)
+    let timed = TaskScope.new(local, Deadline.at_ns(deadline))
     defer timed.destroy()
     timed.spawn(move || {
         errdefer println("elapsed deadline cleanup")
         while monotonic_now_ns() < deadline {}
         assert(!unsafe { keel_task_is_canceled() })
     }) catch { assert(false) }
-    assert(local.join(0))
+    assert(local.join(Deadline.none()))
 }
 """, ["inherited cancellation cleanup", "elapsed deadline cleanup"])
 
@@ -117,7 +118,7 @@ fn main() {
     assert_eq(error.depth(), 1)
     assert(error.code() == "OUT_OF_MEMORY" && error.root_code() == "OUT_OF_MEMORY")
     println(error.format_json())
-    error.destroy()
+    error.drop()
     assert_eq(AnyError.live_count(), baseline)
 }
 """, ['{"code":"OUT_OF_MEMORY","message":"cold error allocation failed","site_id":0,"fields":[],"causes":[]}'])

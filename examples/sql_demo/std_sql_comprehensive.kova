@@ -2,12 +2,13 @@
 
 package sql_demo.sql
 
+import std.bytes.bytesize.{ByteSize}
+import std.time.{Deadline}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.encoding.{hex_decode}
 import std.fs.{OsFs}
-import std.mem.{ArenaMgr}
-import std.sys.allocation.{allocate_state, free_state}
+import std.mem.{ByteSize, ArenaMgr}
 import sql
 import std.sync.{Completion, Semaphore}
 import std.task.{monotonic_now_ns}
@@ -15,7 +16,7 @@ import std.text.{contains}
 
 const MAX_I64: i64 = 9223372036854775807
 const MIN_I64: i64 = ~MAX_I64
-const MAX_WAL: i64 = 2097152
+const MAX_WAL: u64 = 2097152
 const WORKERS: i64 = 6
 const ITERATIONS: i64 = 40
 
@@ -31,7 +32,7 @@ fn error_message[T](move result: Result[T, SqlErr]) -> String {
 fn assert_rows(move rows: SqlStmt, expected: []i64) -> Result[void, SqlErr] {
     defer rows.finalize()
     let mut values = Vec[i64].new()
-    defer values.destroy()
+    defer values.drop()
     for value in expected {
         values.push(value)
     }
@@ -67,7 +68,7 @@ fn crud_and_binding() -> Result[void, SqlErr] {
     try insert.bind_bool(3, true)
     require(error_message(insert.exec()) == "unbound SQL parameter")
     // A bound string must remain valid after the caller's scratch arena dies.
-    let scratch = ArenaMgr.create(65536)
+    let scratch = ArenaMgr.create(ByteSize.b(65536))
     let bound = with (mem: scratch) { insert.bind_text(2, hostile + "") }
     scratch.destroy()
     try bound
@@ -241,7 +242,7 @@ fn transactions() -> Result[void, SqlErr] {
 fn wal_io_error() -> SqlErr { return SqlErr.Runtime("cannot read test WAL") }
 
 fn read_wal(fs: OsFs, path: String) -> Result[Bytes, SqlErr] {
-    let bytes = fs.read_bytes(path, MAX_WAL) catch { return Err(wal_io_error()) }
+    let bytes = fs.read_bytes(path, ByteSize.b(MAX_WAL)) catch { return Err(wal_io_error()) }
     return Ok(bytes)
 }
 
@@ -251,16 +252,16 @@ extern "C" fn GetFileAttributesExA(path: String, level: i32, info: i64) -> i32
 @cfg(target_os: "windows")
 fn file_size(fs: OsFs, path: String) -> Result[i64, SqlErr] {
     // Query metadata without reading through the mandatory journal lock.
-    let info = allocate_state(36)
+    let info = sql_allocate_state(36)
     require(info != 0)
-    defer free_state(info)
+    defer sql_free_state(info)
     require(unsafe { GetFileAttributesExA(path, 0, info) } != 0)
     return Ok(builtin.to[i64](unsafe { ptr_load[u32](info + 32, 0) }))
 }
 
 fn posix_file_size(fs: OsFs, path: String) -> Result[i64, SqlErr] {
     let bytes = try read_wal(fs, path)
-    defer bytes.destroy()
+    defer bytes.drop()
     return Ok(bytes.len())
 }
 
@@ -270,13 +271,13 @@ fn file_size(fs: OsFs, path: String) -> Result[i64, SqlErr] { return posix_file_
 @cfg(target_os: "linux")
 fn file_size(fs: OsFs, path: String) -> Result[i64, SqlErr] { return posix_file_size(fs, path) }
 
-fn write_wal(fs: OsFs, path: String, bytes: Bytes) -> void {
-    fs.write_bytes_atomic(path, bytes) catch { require(false) }
+fn write_wal(fs: OsFs, path: String, mut bytes: Bytes) -> void {
+    fs.write_bytes_atomic(path, mut bytes) catch { require(false) }
 }
 
-fn same_wal(fs: OsFs, path: String, expected: Bytes) -> Result[void, SqlErr] {
+fn same_wal(fs: OsFs, path: String, expected: []u8) -> Result[void, SqlErr] {
     let actual = try read_wal(fs, path)
-    defer actual.destroy()
+    defer actual.drop()
     require(actual.eq(expected))
     return Ok(void)
 }
@@ -341,16 +342,16 @@ fn wal_recovery(fs: OsFs, directory: String) -> Result[void, SqlErr] {
         require(!(try rows.step()))
     }
 
-    let complete = try read_wal(fs, path)
-    defer complete.destroy()
+    let mut complete = try read_wal(fs, path)
+    defer complete.drop()
     let frame_size = committed_size - previous_size
     assert_eq(complete.len(), committed_size)
     let torn_lengths: [5]i64 = [1, 15, 16, frame_size / 2, frame_size - 1]
     for i in 0..torn_lengths.len() {
         let n = torn_lengths[i]
-        let prefix = complete.slice(0, previous_size + n) catch { return Err(wal_io_error()) }
-        write_wal(fs, torn, prefix)
-        prefix.destroy()
+        let mut prefix = complete.slice_copy(0, previous_size + n) catch { return Err(wal_io_error()) }
+        write_wal(fs, torn, mut prefix)
+        prefix.drop()
         {
             let recovered = try SqlDb.open(torn)
             defer recovered.close()
@@ -375,9 +376,9 @@ fn wal_recovery(fs: OsFs, directory: String) -> Result[void, SqlErr] {
         let offset = damage_offsets[i]
         let Some(original) = complete.at(offset) else { require(false); return Ok(void) }
         complete.set(offset, original ^ 1) catch { require(false) }
-        write_wal(fs, corrupt, complete)
+        write_wal(fs, corrupt, mut complete)
         require(contains(error_message(SqlDb.open(corrupt)), "checksum"))
-        try same_wal(fs, corrupt, complete)
+        try same_wal(fs, corrupt, complete.as_slice())
         complete.set(offset, original) catch { require(false) }
     }
     return Ok(void)
@@ -395,10 +396,10 @@ fn posix_wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlErr] {
         try db.exec("CREATE TABLE t (id INT)")
         try db.exec("INSERT INTO t VALUES (1)")
         let committed = try read_wal(fs, path)
-        defer committed.destroy()
-        let limits = allocate_state(32)
+        defer committed.drop()
+        let limits = sql_allocate_state(32)
         require(limits != 0)
-        defer free_state(limits)
+        defer sql_free_state(limits)
         assert_eq(builtin.to[i64](unsafe { getrlimit(1, limits) }), 0) // RLIMIT_FSIZE
         let restricted = limits + 16
         unsafe {
@@ -409,13 +410,13 @@ fn posix_wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlErr] {
         require(previous_handler != -1)
         assert_eq(builtin.to[i64](unsafe { setrlimit(1, restricted) }), 0)
         error_message(db.exec("INSERT INTO t VALUES (2)"))
-        try same_wal(fs, path, committed)
+        try same_wal(fs, path, committed.as_slice())
         assert_eq(try read_int(try db.prepare("SELECT id FROM t")), 1)
         try db.begin()
         assert_eq(try db.exec("UPDATE t SET id = 3"), 1)
         error_message(db.commit())
         try db.rollback()
-        try same_wal(fs, path, committed)
+        try same_wal(fs, path, committed.as_slice())
         assert_eq(try read_int(try db.prepare("SELECT id FROM t")), 1)
 
         assert_eq(builtin.to[i64](unsafe { setrlimit(1, limits) }), 0)
@@ -491,14 +492,14 @@ fn concurrent_transactions() -> Result[void, SqlErr] {
     try db.begin()
     assert_eq(try db.exec("UPDATE counter SET n = 99"), 1)
 
-    let observed = allocate_state(8)
-    let shared_slot = allocate_state(sizeof[ConcurrentSql]())
-    let threads = allocate_state(WORKERS * 8)
+    let observed = sql_allocate_state(8)
+    let shared_slot = sql_allocate_state(sizeof[ConcurrentSql]())
+    let threads = sql_allocate_state(WORKERS * 8)
     require(observed != 0 && shared_slot != 0 && threads != 0)
     defer {
-        free_state(threads)
-        free_state(observed)
-        free_state(shared_slot)
+        sql_free_state(threads)
+        sql_free_state(observed)
+        sql_free_state(shared_slot)
     }
     let started = Completion.create()
     defer started.destroy()
@@ -519,12 +520,12 @@ fn concurrent_transactions() -> Result[void, SqlErr] {
         }
     }
     require(unsafe { keel_os_thread_start(threads, observer, shared_slot) })
-    started.wait_until(sql_test_deadline(5000)) catch { require(false) }
+    started.wait_until(Deadline.at_ns(sql_test_deadline(5000))) catch { require(false) }
     let mut blocked = false
-    finished.wait_until(sql_test_deadline(30)) catch { blocked = true }
+    finished.wait_until(Deadline.at_ns(sql_test_deadline(30))) catch { blocked = true }
     require(blocked)
     try db.rollback()
-    finished.wait_until(sql_test_deadline(5000)) catch { require(false) }
+    finished.wait_until(Deadline.at_ns(sql_test_deadline(5000))) catch { require(false) }
     unsafe { keel_os_thread_join(ptr_load[i64](threads, 0)) }
     assert_eq(unsafe { ptr_load[i64](observed, 0) }, 0)
 
@@ -557,12 +558,12 @@ fn legacy_wal(fs: OsFs, directory: String) -> Result[void, SqlErr] {
         "6402040000000000000074657874030400000000000000666c61670401f9" +
         "ffffffffffffff010300000000000000e78cab01015fcd8a15444f4e45"
     let data = hex_decode(hex) catch { return Err(wal_io_error()) }
-    let bytes = Bytes.with_capacity(data.len()) catch { return Err(wal_io_error()) }
-    defer bytes.destroy()
+    let mut bytes = Bytes.try_with_capacity(data.len()) catch { return Err(wal_io_error()) }
+    defer bytes.drop()
     for i in 0..data.len() {
         bytes.push_byte(data.at(i) ?? 0) catch { return Err(wal_io_error()) }
     }
-    write_wal(fs, old, bytes)
+    write_wal(fs, old, mut bytes)
     {
         let db = try SqlDb.open(old)
         defer db.close()
@@ -582,7 +583,7 @@ fn legacy_wal(fs: OsFs, directory: String) -> Result[void, SqlErr] {
         try db.exec("INSERT INTO old VALUES (-7, '猫', TRUE)")
         try db.commit()
     }
-    try same_wal(fs, current, bytes)
+    try same_wal(fs, current, bytes.as_slice())
     return Ok(void)
 }
 

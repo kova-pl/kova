@@ -7,7 +7,7 @@ import annotations
 import std.text.{contains}
 
 fn syntax_migration_message(rule: String) -> String {
-    if rule == "bind" { return "`bind[T](...)` is retired; use `T { ... }`" }
+    if rule == "bind" { return "`bind` construction is retired; use `T { ... }`" }
     if rule == "string" { return "`string` and `str` type aliases are retired; use `String`" }
     if rule == "pointer" { return "unqualified raw pointer `*T` is retired; use `*const T`" }
     if rule == "own" { return "`own` is retired; use `move` to transfer ownership" }
@@ -58,6 +58,10 @@ fn check_public_annotation(st: CompilerState, pos: i64) {
     let legacy_contract = token_text(st, pos + 2) == "expr" && ivec_get(st.tok_kinds, pos + 3) == TOK_COLON
     if parenthesized && (name == "aspect" || (hir_contract_annotation(name) && !legacy_contract)) { return }
     if ivec_get(st.tok_kinds, pos + 1) == TOK_DOT || name == "no_sanitize" || name == "thread_local" || !internal_annotation(name) { return }
+    if name == "experimental" {
+        report_error_at(st, pos, "E0920", "`@experimental` is reserved for bundled std and x packages")
+        return
+    }
     if name == "align" {
         let alignment = if parenthesized && ivec_get(st.tok_kinds, pos + 2) == TOK_INT &&
             ivec_get(st.tok_kinds, pos + 3) == TOK_RPAREN { token_text(st, pos + 2) } else { "N" }
@@ -422,8 +426,13 @@ fn migration_annotation_prefix(st: CompilerState, first: i64, source: String, in
         }
         let last = end - 1
         let next = if i + 1 < ivec_len(starts) { ivec_get(starts, i + 1) } else { end }
-        let inline = (at > 0 && svec_get(st.tok_files, at - 1) == svec_get(st.tok_files, at) &&
-            token_line(st, at - 1) == token_line(st, at)) || token_line(st, last) == token_line(st, next)
+        // Each adjacent pair is checked once, at its left annotation.
+        let stacked = i + 1 < ivec_len(starts) && end == next && end == at + 2 &&
+            ivec_get(ends, i + 1) == next + 2 && effect_modifier_rank(name) != 0 &&
+            effect_modifier_rank(token_text(st, next + 1)) != 0
+        let check_previous = i == 0 || ivec_get(ends, i - 1) != at
+        let inline = (check_previous && at > 0 && svec_get(st.tok_files, at - 1) == svec_get(st.tok_files, at) &&
+            token_line(st, at - 1) == token_line(st, at)) || (!stacked && token_line(st, last) == token_line(st, next))
         let mut message = ""
         if inline {
             message = "declaration annotations must occupy separate lines; hint: put each @annotation and the declaration on its own line"

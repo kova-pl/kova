@@ -60,7 +60,7 @@ fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchM
 fn hpb_dependency_files(root: String, dir: String, git: bool, files: Vec[String], depth: i64) -> Result[void, String] {
     if depth > 128 { return Err("dependency directory nesting limit") }
     let names = try hpb_list(host_path_join(root, dir))
-    defer names.destroy()
+    defer names.drop()
     let mut i = 0
     while i < names.len() {
         let name = names.index_get(i)
@@ -87,17 +87,17 @@ fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open dependency tree " + root) }
     defer fs.destroy()
     let files = Vec[String].new()
-    defer files.destroy()
+    defer files.drop()
     try hpb_dependency_files(root, "", git, files, 0)
     hpb_sort(files)
     let framed = build_bytes()
-    defer framed.destroy()
+    defer framed.drop()
     build_append_text(framed, if git { "keel.package.tree.v1" } else { "keel.fetch.path.v1" })
     let mut i = 0
     while i < files.len() {
         let path = files.index_get(i)
         let data = fs.read_bytes(path, HPB_ARTIFACT_LIMIT) catch { return Err("cannot read dependency file " + path) }
-        defer data.destroy()
+        defer data.drop()
         if fetch_native_input(path) { try fetch_check_native_header(data, path) }
         let name_length = path.len()
         let data_length = data.len()
@@ -159,7 +159,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Bu
         None => None,
     }
     let parsed = try hpb_manifest(root, file, workspace)
-    defer parsed.git_sources.destroy()
+    defer parsed.git_sources.drop()
     let mut retained = false
     defer { if !retained { build_manifest_destroy(parsed.manifest) } }
     let m = parsed.manifest
@@ -214,9 +214,9 @@ fn hpb_load_dependencies(root: String, parsed: FetchManifest,
     let fetch = try hpb_fetch_state(lock_root, lock, FetchOptions { update: false, offline: true })
     defer fetch_state_destroy(fetch)
     let visiting = Vec[String].new()
-    defer visiting.destroy()
+    defer visiting.drop()
     let options = Vec[String].new()
-    defer options.destroy()
+    defer options.drop()
     let state = HpbDependencyState { sources: sources, visiting: visiting, options: options, workspace: workspace }
     return hpb_walk_dependencies(state, root, parsed, "", fetch, parsed.manifest)
 }
@@ -230,7 +230,7 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     let workspace = try hpb_find_workspace(location.root)
     defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
     let roots = Vec[String].new()
-    defer roots.destroy()
+    defer roots.drop()
     let owner = match workspace { Some(w) => w.root, None => location.root }
     if let Some(w) = workspace { try hpb_workspace_scope(w, HpbWorkspaceScope { all: true }, roots) }
     else { roots.push(owner) }
@@ -247,7 +247,7 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
         let parsed = try hpb_manifest(root, hpb_manifest_file(root), workspace)
         defer fetch_manifest_destroy(parsed)
         let dependencies = try fetch_visit(state, root, parsed.manifest, parsed.git_sources, "")
-        dependencies.destroy()
+        dependencies.drop()
     }
     if !options.offline {
         let path = host_path_join(owner, "kova.lock")
@@ -270,7 +270,7 @@ fn hpb_script_new(project: HpbProject, input: ManifestEntry, target: String) -> 
     let completed = Vec[bool].new()
     let mut success = false
     defer {
-        if !success { build_script_result_destroy(graph); build_dag_destroy(dag); completed.destroy() }
+        if !success { build_script_result_destroy(graph); build_dag_destroy(dag); completed.drop() }
     }
     try hpb_check_host_build(project.root, project.manifest.name, graph.steps)
     let mut i = 0
@@ -299,19 +299,22 @@ fn hpb_script_destroy(script: HpbScript) {
     let completed = script.completed
     let dag = script.dag
     let graph = script.graph
-    scratch.destroy()
-    completed.destroy()
+    scratch.drop()
+    completed.drop()
     build_dag_destroy(dag)
     build_script_result_destroy(graph)
 }
 
 fn hpb_graph_key(project: HpbProject, script: HpbScript) -> String {
     let material = build_bytes()
-    defer material.destroy()
+    defer material.drop()
     build_frame(material, "kova.project.graph.v1")
     build_frame(material, project.manifest.name)
     build_frame(material, project.manifest.version)
     build_frame(material, project.manifest.links_native)
+    build_frame(material, project.manifest.min_keel_version)
+    build_frame(material, project.manifest.edition)
+    build_engine_strings(material, project.manifest.allow_experimental)
     build_engine_strings(material, project.manifest.capabilities)
     build_engine_deps(material, project.manifest.deps)
     build_engine_deps(material, project.manifest.build_deps)
@@ -376,7 +379,7 @@ fn hpb_script_modules(project: HpbProject, script: HpbScript, step: ScriptStep) 
 
 fn hpb_system_step(project: HpbProject, generated: String, step: ScriptStep) -> Result[void, String] {
     let args = Vec[String].new()
-    defer args.destroy()
+    defer args.drop()
     if step.kind == "run" { args.push(hpb_input_path(project.root, generated, step.inputs.index_get(0))) }
     let mut i = 0
     while i < step.outputs.len() {
@@ -419,7 +422,7 @@ fn hpb_doc_step(project: HpbProject, script: HpbScript, step: ScriptStep) -> Res
     let input = step.inputs.index_get(0)
     let generated = if input.producer >= 0 { try hpb_script_generated(project, script) } else { "" }
     let args = Vec[String].new()
-    defer args.destroy()
+    defer args.drop()
     let invocation = unsafe { keel_argv(0) }
     let program = if build_text_contains(hpb_slashes(invocation), "/") {
         hpb_absolute(hpb_real("."), invocation)
@@ -469,7 +472,7 @@ fn hpb_add_native_input(link: HpbLink, path: String) -> Result[void, String] {
     let fs = try hpb_open_parent(path)
     defer fs.destroy()
     let header = fs.read_range(host_path_basename(path), 0, 8) catch { return Err("cannot read native link input: " + path) }
-    defer header.destroy()
+    defer header.drop()
     try fetch_check_native_header(header, path)
     link.objects.push(path)
     return Ok(void)
@@ -487,7 +490,7 @@ fn hpb_prepare_script(project: HpbProject, script: HpbScript, id: i64, link: Hpb
     let generated = try hpb_cache_generated(staging, cache)
     let scratch = script.scratch.index_get(0)
     let includes = Vec[String].new()
-    defer includes.destroy()
+    defer includes.drop()
     let runtime = hpb_runtime_include()
     if runtime != "" { includes.push(runtime) }
     i = 0
@@ -573,7 +576,7 @@ fn hpb_prelink_digest(path: String) -> Result[String, String] {
     let fs = try hpb_open_parent(path)
     defer fs.destroy()
     let bytes = fs.read_bytes(host_path_basename(path), HPB_ARTIFACT_LIMIT) catch { return Err("cannot read prelink object") }
-    defer bytes.destroy()
+    defer bytes.drop()
     if bytes.is_empty() { return Err("empty prelink object") }
     return Ok(build_blake3_bytes(bytes))
 }
@@ -585,7 +588,7 @@ fn hpb_prelink_c_objects(range: HpbPrelinkRange, target: String, objects: Vec[St
     let packages = Vec[PrelinkPackage].new()
     let first_inputs = Vec[String].new()
     let cached = HashSet[String].create()
-    defer { inputs.destroy(); packages.destroy(); first_inputs.destroy(); cached.destroy() }
+    defer { inputs.drop(); packages.drop(); first_inputs.drop(); cached.drop() }
     for i in range.first..range.end {
         let path = objects.index_get(i)
         inputs.push(PrelinkObject { path: path, digest: try hpb_prelink_digest(path) })
@@ -597,7 +600,7 @@ fn hpb_prelink_c_objects(range: HpbPrelinkRange, target: String, objects: Vec[St
         linker_fingerprint: compiler, cache_dir: range.cache,
     }
     let plan = plan_package_prelink(config, first_inputs, packages, cached) catch { return Err("cannot plan ELF prelink") }
-    defer plan.destroy()
+    defer plan.drop()
     let job = plan.jobs.get(0) ?? { return Ok("") }
     let expected = hpb_read(job.artifact_path + ".digest", 64) catch { "" }
     let present = hpb_prelink_digest(job.artifact_path) catch { "" }
@@ -606,7 +609,7 @@ fn hpb_prelink_c_objects(range: HpbPrelinkRange, target: String, objects: Vec[St
         defer hpb_remove_scratch(scratch)
         let temporary = host_path_join(scratch, "package.ro")
         let arguments = job.partial_link_args(temporary) catch { return Err("cannot prepare ELF prelink arguments") }
-        defer arguments.destroy()
+        defer arguments.drop()
         try host_prelink_elf(config.target, temporary, arguments)
         let digest = try hpb_prelink_digest(temporary)
         let fs = try hpb_open_parent(job.artifact_path)
@@ -631,15 +634,15 @@ fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: 
         if step >= 0 { try hpb_prepare_script(project, script, step, link) }
     } else {
         let sources = try hpb_default_sources(root, "native", ".c")
-        defer sources.destroy()
+        defer sources.drop()
         if !sources.is_empty() {
             if !hpb_native_target(target) { return Err("native sources require the host target, got " + target) }
             let scratch = try hpb_scratch(cache)
             defer hpb_remove_scratch(scratch)
             let flags = Vec[String].new()
-            defer flags.destroy()
+            defer flags.drop()
             let includes = Vec[String].new()
-            defer includes.destroy()
+            defer includes.drop()
             let runtime = hpb_runtime_include()
             if runtime != "" { includes.push(runtime) }
             let first = link.objects.len()
@@ -652,7 +655,7 @@ fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: 
         }
         let native = host_path_join(root, "native")
         let names = try hpb_list(native)
-        defer names.destroy()
+        defer names.drop()
         for name in names {
             let path = host_path_join(native, name)
             if fetch_native_input(name) && manifest_path_valid(name, false, false) && hpb_is_file(path) {
@@ -681,23 +684,23 @@ fn hpb_direct_dependency(manifest: BuildManifest, dependency: String) -> bool {
 
 fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, link: HpbLink) -> Result[void, String] {
     let roots = Vec[String].new()
-    defer roots.destroy()
+    defer roots.drop()
     let loaded = Vec[ManifestEntry].new()
-    defer loaded.destroy()
+    defer loaded.drop()
     hpb_loaded_roots(project, roots, loaded)
     hpb_sort(roots)
     let packages = Vec[HpbProject].new()
     defer {
         let mut i = 0
         while i < packages.len() { hpb_destroy(packages.index_get(i)); i += 1 }
-        packages.destroy()
+        packages.drop()
     }
     let dag = build_dag_new()
     defer build_dag_destroy(dag)
     let domains = HashMap[String, String].new()
     let artifacts = Vec[ManifestEntry].new()
     let prelinks = Vec[HpbPrelinkRange].new()
-    defer { domains.destroy(); artifacts.destroy(); prelinks.destroy() }
+    defer { domains.drop(); artifacts.drop(); prelinks.drop() }
     try hpb_claim_domains(project, domains)
     hpb_claim_artifacts(artifacts, project, link.objects, 0)
     let mut i = 0
@@ -750,7 +753,7 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
     try hpb_check_native_symbols(artifacts)
     if prelinks.is_empty() { return Ok(void) }
     let linked = Vec[String].new()
-    defer linked.destroy()
+    defer linked.drop()
     let mut next = 0
     for range in prelinks {
         let artifact = hpb_prelink_c_objects(range, target, link.objects) catch { "" }
@@ -781,7 +784,7 @@ fn hpb_native_manifest(project: HpbProject, root: String, file: String) -> Resul
     defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
     let parsed = try hpb_manifest(root, file, workspace)
     let selections = parsed.git_sources
-    selections.destroy()
+    selections.drop()
     return Ok(parsed.manifest)
 }
 
@@ -800,6 +803,7 @@ fn hpb_clone_deps(deps: Vec[ManifestDependency]) -> Vec[ManifestDependency] {
 fn hpb_clone_manifest(value: BuildManifest) -> BuildManifest {
     let mut manifest = value
     manifest.paths = value.paths.clone()
+    manifest.allow_experimental = value.allow_experimental.clone()
     manifest.capabilities = value.capabilities.clone()
     manifest.dependencies = value.dependencies.clone()
     manifest.deps = hpb_clone_deps(value.deps)
@@ -822,7 +826,7 @@ fn hpb_compile_prerequisite(project: HpbProject, script: HpbScript, id: i64) -> 
     let loaded = view.loaded
     let modules = view.modules
     let children = view.children
-    defer { loaded.destroy(); modules.destroy(); children.destroy() }
+    defer { loaded.drop(); modules.drop(); children.drop() }
     try hpb_script_modules(view, script, step)
     let handle = try hpb_store(view)
     defer { unsafe { free(handle) } }

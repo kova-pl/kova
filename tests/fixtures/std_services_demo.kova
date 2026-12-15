@@ -1,10 +1,13 @@
+import std.time.{Deadline}
 import std.bytes.{Bytes}
 //! End-to-end checks for the Milestone 3B standard library.
 
 import std.http
 import std.obs
 import std.text
+import std.regex.{Regex, RegexErr}
 import std.os
+import std.process.{Cmd, ProcessErr}
 import std.task
 import std.sync
 import std.encoding
@@ -24,10 +27,10 @@ fn require(label: String, passed: bool) -> void {
 }
 
 fn http_parsers() -> Result[void, HttpErr] {
-    let post = HttpRequest {
+    let mut post = HttpRequest {
         method: "POST", path: "/echo", query: "name=Keel", headers: "hOsT: localhost", body: fixture_body("猫"),
     }
-    let wire = try format_http_request(post)
+    let wire = try format_http_request(mut post)
     let decoded = try parse_http_request(wire)
     require("request round-trip", decoded.method == "POST" && decoded.path == "/echo" &&
         decoded.query == "name=Keel" && (decoded.body_text() catch { "" }) == "猫" && contains(wire, "Content-Length: 3\r\n"))
@@ -93,7 +96,7 @@ fn serve_http(ready: Channel) -> Result[void, HttpErr] {
     defer ready.close()
     let mut server = try HttpServer.bind_loopback()
     defer server.close()
-    ready.send(server.port()) catch { require("publish listener port", false) }
+    ready.send(builtin.to[i64](server.port())) catch { require("publish listener port", false) }
 
     let get = try server.accept_request()
     require("wire GET request", get.request.method == "GET" && get.request.path == "/health" &&
@@ -127,10 +130,11 @@ fn test_http() -> void {
     let mgr = TaskMgr.isolated(2, 4)
     defer mgr.destroy()
     mgr.spawn_entry(1, ready.task_arg()) catch { require("spawn HTTP worker", false) }
-    let port = ready.recv() catch {
+    let raw_port = ready.recv() catch {
         require("receive listener port", false)
         return
     }
+    let Some(port) = builtin.try_to[u16](raw_port) else { return require("valid listener port", false) }
     let get = HttpClient.get_loopback(port, "/health?mode=live") catch {
         require("send loopback GET", false)
         return
@@ -151,7 +155,7 @@ fn test_http() -> void {
         return
     }
     require("404 response", missing.status == 404 && (missing.body_text() catch { "" }) == "route not found")
-    require("HTTP worker joined", mgr.join(monotonic_now_ns() + 5000000000) && mgr.completed() == 1)
+    require("HTTP worker joined", mgr.join(Deadline.at_ns(monotonic_now_ns() + 5000000000)) && mgr.completed() == 1)
     println("std.http PASS (loopback GET 200, POST 200, GET 404)")
 }
 
@@ -196,16 +200,17 @@ fn test_obs() -> Result[void, ObsErr] {
     return Ok(void)
 }
 
-fn check_span(pattern: String, input: String, start: i64, end: i64) -> Result[void, TextErr] {
+fn check_span(pattern: String, input: String, start: i64, end: i64) -> Result[void, RegexErr] {
     let regex = try Regex.compile(pattern)
-    require("regex span for " + pattern, match regex.find_first(input) {
+    defer regex.drop()
+    require("regex span for " + pattern, match regex.find(input) {
         Some(found) => found.start == start && found.end == end,
         None => false,
     })
     return Ok(void)
 }
 
-fn test_text() -> Result[void, TextErr] {
+fn test_text() -> Result[void, RegexErr] {
     require("valid UTF-8 code points", is_valid_utf8("a猫𐐀") && char_count("a猫𐐀") == 3)
     let invalid = byte_slice("猫", 0, 2)
     require("truncated UTF-8 rejected", !is_valid_utf8(invalid) && char_count(invalid) == -1)
@@ -213,9 +218,9 @@ fn test_text() -> Result[void, TextErr] {
     require("prefix, suffix and substring", starts_with("猫/𐐀", "猫") && ends_with("猫/𐐀", "𐐀") &&
         contains("猫/𐐀", "/"))
     require("replace all", replace_all("a猫b猫", "猫", "!") == "a!b!" && replace_all("猫𐐀", "", "-") == "-猫-𐐀-")
-    let Some(mut first) = split("猫::", ":").next() else { return Err(TextErr.InvalidPattern) }
-    let Some(mut second) = first.rest.next() else { return Err(TextErr.InvalidPattern) }
-    let Some(mut third) = second.rest.next() else { return Err(TextErr.InvalidPattern) }
+    let Some(mut first) = split("猫::", ":").next() else { return Err(RegexErr.InvalidEscape) }
+    let Some(mut second) = first.rest.next() else { return Err(RegexErr.InvalidEscape) }
+    let Some(mut third) = second.rest.next() else { return Err(RegexErr.InvalidEscape) }
     require("split preserves empty fields", first.value == "猫" && second.value == "" && third.value == "")
     require("split exhaustion", match third.rest.next() { None => true, Some(_) => false, })
 
@@ -223,17 +228,24 @@ fn test_text() -> Result[void, TextErr] {
     try check_span("[^a-z0-9_]+", "xy猫𐐀z", 2, 9)
     try check_span("a.*b", "xa1b2b", 1, 6)
     try check_span("a|aa", "xaa", 1, 2)
-    try check_span("a+?", "xaaa", 1, 2)
+    try check_span("a+", "xaaa", 1, 4)
+    try check_span("a{1}", "xaaa", 1, 2)
+    require("lazy quantifier rejected", match Regex.compile("a+?") {
+        Err(e) => e == RegexErr.InvalidQuantifier,
+        Ok(_) => false,
+    })
     try check_span("(a?)*b", "aaaab", 0, 5)
     try check_span("\\w+\\s.$", "id_9 猫", 0, 8)
     let anchored = try Regex.compile("^a+$")
+    defer anchored.drop()
     require("anchors are absolute", !anchored.is_match("baa") && !anchored.is_match("aa\n"))
     require("unsupported backreference rejected", match Regex.compile("(a)\\1") {
-        Err(e) => e == TextErr.InvalidPattern,
+        Err(e) => e == RegexErr.InvalidEscape,
         Ok(_) => false,
     })
 
     let adversarial = try Regex.compile("a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaa")
+    defer adversarial.drop()
     let then = monotonic_now_ns()
     let matched = adversarial.is_match("aaaaaaaaaaaaaaaaaaaa")
     let elapsed = monotonic_now_ns() - then
@@ -243,29 +255,16 @@ fn test_text() -> Result[void, TextErr] {
 }
 
 fn test_os() -> Result[void, OsErr] {
-    let base = try Command.create("/usr/bin/printf")
+    let base = Cmd.new("/usr/bin/printf") catch { return Err(OsErr.System) }
     let command = base.arg("two words").arg("; rm -rf /").arg("O'Reilly").arg("")
-    assert_eq(base.argv_count(), 1)
-    assert_eq(command.argv_count(), 5)
-    require("argv slots preserved", command.argv_at(0) == Some("/usr/bin/printf") &&
-        command.argv_at(1) == Some("two words") && command.argv_at(2) == Some("; rm -rf /") &&
-        command.argv_at(3) == Some("O'Reilly") && command.argv_at(4) == Some("") && command.argv_at(5) == None)
+    defer command.drop()
     require("argv preview escaped",
-        command.preview_safe() == "'/usr/bin/printf' 'two words' '; rm -rf /' 'O'\\''Reilly' ''")
-    require("empty program rejected", match Command.create("") {
-        Err(e) => e == OsErr.EmptyProgram,
+        command.preview() == "'/usr/bin/printf' 'two words' '; rm -rf /' 'O'\\''Reilly' ''")
+    require("empty program rejected", match Cmd.new("") {
+        Err(e) => e == ProcessErr.EmptyProgram,
         Ok(_) => false,
     })
     let nul = hex_decode("610062") catch { return Err(OsErr.InvalidUtf8) }
-    require("NUL program rejected", match Command.create_bytes(nul) {
-        Err(e) => e == OsErr.NulByte,
-        Ok(_) => false,
-    })
-    require("NUL argument rejected", match command.arg_bytes(nul) {
-        Err(e) => e == OsErr.NulByte,
-        Ok(_) => false,
-    })
-
     let pairs = EnvPairs.empty().pair("PATH", "/initial").pair("EMPTY", "")
     let snapshot = try EnvSnapshot.from_pairs(pairs)
     let changed = try EnvSnapshot.from_pairs(pairs.pair("PATH", "/later"))

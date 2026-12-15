@@ -1,338 +1,18 @@
 //! Hashes, operating-system randomness, key derivation, and authenticated encryption.
 
+@experimental(reason: "Cryptographic interfaces are under review")
 package std.crypto
 
-import std.bytes.{Bytes, ByteBuffer, BytesErr}
+import std.time.civil.{Timestamp}
+import std.bytes.{Bytes, BytesErr}
 import std.encoding
+import random
+import sha256
 import std.json
 import std.internal.rt
 
-struct HashWords {
-    a: u32,
-    b: u32,
-    c: u32,
-    d: u32,
-    e: u32,
-    f: u32,
-    g: u32,
-    h: u32,
-}
-
-fn hash_iv() -> HashWords {
-    return HashWords {
-        a: 0x6a09e667, b: 0xbb67ae85, c: 0x3c6ef372, d: 0xa54ff53a,
-        e: 0x510e527f, f: 0x9b05688c, g: 0x1f83d9ab, h: 0x5be0cd19,
-    }
-}
-
-struct HashBlock {
-    w0: u32,
-    w1: u32,
-    w2: u32,
-    w3: u32,
-    w4: u32,
-    w5: u32,
-    w6: u32,
-    w7: u32,
-    w8: u32,
-    w9: u32,
-    w10: u32,
-    w11: u32,
-    w12: u32,
-    w13: u32,
-    w14: u32,
-    w15: u32,
-}
-
-impl HashBlock {
-    fn word(self, index: i64) -> u32 {
-        return match index {
-            0 => self.w0,
-            1 => self.w1,
-            2 => self.w2,
-            3 => self.w3,
-            4 => self.w4,
-            5 => self.w5,
-            6 => self.w6,
-            7 => self.w7,
-            8 => self.w8,
-            9 => self.w9,
-            10 => self.w10,
-            11 => self.w11,
-            12 => self.w12,
-            13 => self.w13,
-            14 => self.w14,
-            _ => self.w15,
-        }
-    }
-
-    fn replace(mut self, index: i64, value: u32) -> HashBlock {
-        match index {
-            0 => { self.w0 = value },
-            1 => { self.w1 = value },
-            2 => { self.w2 = value },
-            3 => { self.w3 = value },
-            4 => { self.w4 = value },
-            5 => { self.w5 = value },
-            6 => { self.w6 = value },
-            7 => { self.w7 = value },
-            8 => { self.w8 = value },
-            9 => { self.w9 = value },
-            10 => { self.w10 = value },
-            11 => { self.w11 = value },
-            12 => { self.w12 = value },
-            13 => { self.w13 = value },
-            14 => { self.w14 = value },
-            _ => { self.w15 = value },
-        }
-        return self
-    }
-}
-
-fn hash_block(left: HashWords, right: HashWords) -> HashBlock {
-    return HashBlock {
-        w0: left.a, w1: left.b, w2: left.c, w3: left.d,
-        w4: left.e, w5: left.f, w6: left.g, w7: left.h,
-        w8: right.a, w9: right.b, w10: right.c, w11: right.d,
-        w12: right.e, w13: right.f, w14: right.g, w15: right.h,
-    }
-}
-
-fn zero_hash_words() -> HashWords {
-    return HashWords { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 }
-}
-
-fn zero_hash_block() -> HashBlock {
-    let zero = zero_hash_words()
-    return hash_block(zero, zero)
-}
-
-fn hash_byte(input: ByteString, index: i64) -> u32 {
-    return builtin.to[u32](input.at(index) ?? 0)
-}
-
-// Read up to one 64-byte block. Unfilled bytes are zero.
-fn read_hash_block(input: ByteString, start: i64, size: i64, little: bool) -> HashBlock {
-    let mut words = zero_hash_block()
-    let mut offset = 0
-    while offset + 4 <= size {
-        let index = start + offset
-        let a = hash_byte(input, index)
-        let b = hash_byte(input, index + 1)
-        let c = hash_byte(input, index + 2)
-        let d = hash_byte(input, index + 3)
-        let word = if little { a | (b << 8) | (c << 16) | (d << 24) }
-            else { (a << 24) | (b << 16) | (c << 8) | d }
-        words = words.replace(offset / 4, word)
-        offset += 4
-    }
-    if offset < size {
-        let slot = offset / 4
-        let mut word: u32 = 0
-        let mut byte = 0
-        while offset < size {
-            let shift = if little { byte * 8 } else { (3 - byte) * 8 }
-            word |= hash_byte(input, start + offset) << builtin.truncate[u32](shift)
-            offset += 1
-            byte += 1
-        }
-        words = words.replace(slot, word)
-    }
-    return words
-}
-
-fn hash_rotr(x: u32, bits: u32) -> u32 {
-    return (x >> bits) | (x << (builtin.truncate[u32](32) - bits))
-}
-
-// FIPS 180-4 §4.2.2. The bootstrap supports match over integer constants.
-fn sha256_constant(round: i64) -> u32 {
-    return match round {
-        0 => 0x428a2f98,
-        1 => 0x71374491,
-        2 => 0xb5c0fbcf,
-        3 => 0xe9b5dba5,
-        4 => 0x3956c25b,
-        5 => 0x59f111f1,
-        6 => 0x923f82a4,
-        7 => 0xab1c5ed5,
-        8 => 0xd807aa98,
-        9 => 0x12835b01,
-        10 => 0x243185be,
-        11 => 0x550c7dc3,
-        12 => 0x72be5d74,
-        13 => 0x80deb1fe,
-        14 => 0x9bdc06a7,
-        15 => 0xc19bf174,
-        16 => 0xe49b69c1,
-        17 => 0xefbe4786,
-        18 => 0x0fc19dc6,
-        19 => 0x240ca1cc,
-        20 => 0x2de92c6f,
-        21 => 0x4a7484aa,
-        22 => 0x5cb0a9dc,
-        23 => 0x76f988da,
-        24 => 0x983e5152,
-        25 => 0xa831c66d,
-        26 => 0xb00327c8,
-        27 => 0xbf597fc7,
-        28 => 0xc6e00bf3,
-        29 => 0xd5a79147,
-        30 => 0x06ca6351,
-        31 => 0x14292967,
-        32 => 0x27b70a85,
-        33 => 0x2e1b2138,
-        34 => 0x4d2c6dfc,
-        35 => 0x53380d13,
-        36 => 0x650a7354,
-        37 => 0x766a0abb,
-        38 => 0x81c2c92e,
-        39 => 0x92722c85,
-        40 => 0xa2bfe8a1,
-        41 => 0xa81a664b,
-        42 => 0xc24b8b70,
-        43 => 0xc76c51a3,
-        44 => 0xd192e819,
-        45 => 0xd6990624,
-        46 => 0xf40e3585,
-        47 => 0x106aa070,
-        48 => 0x19a4c116,
-        49 => 0x1e376c08,
-        50 => 0x2748774c,
-        51 => 0x34b0bcb5,
-        52 => 0x391c0cb3,
-        53 => 0x4ed8aa4a,
-        54 => 0x5b9cca4f,
-        55 => 0x682e6ff3,
-        56 => 0x748f82ee,
-        57 => 0x78a5636f,
-        58 => 0x84c87814,
-        59 => 0x8cc70208,
-        60 => 0x90befffa,
-        61 => 0xa4506ceb,
-        62 => 0xbef9a3f7,
-        _ => 0xc67178f2,
-    }
-}
-
-fn sha256_compress(state: HashWords, mut schedule: HashBlock) -> HashWords {
-    let mut a = state.a
-    let mut b = state.b
-    let mut c = state.c
-    let mut d = state.d
-    let mut e = state.e
-    let mut f = state.f
-    let mut g = state.g
-    let mut h = state.h
-    let mut round = 0
-    while round < 64 {
-        let slot = round % 16
-        let mut word = schedule.word(slot)
-        if round >= 16 {
-            let x = schedule.word((slot + 1) % 16)
-            let y = schedule.word((slot + 14) % 16)
-            let small0 = hash_rotr(x, 7) ^ hash_rotr(x, 18) ^ (x >> 3)
-            let small1 = hash_rotr(y, 17) ^ hash_rotr(y, 19) ^ (y >> 10)
-            word = word.wrapping_add(small0).wrapping_add(schedule.word((slot + 9) % 16)).wrapping_add(small1)
-            schedule = schedule.replace(slot, word)
-        }
-
-        let large1 = hash_rotr(e, 6) ^ hash_rotr(e, 11) ^ hash_rotr(e, 25)
-        let choose = (e & f) ^ (~e & g)
-        let temp1 = h.wrapping_add(large1).wrapping_add(choose)
-            .wrapping_add(sha256_constant(round)).wrapping_add(word)
-        let large0 = hash_rotr(a, 2) ^ hash_rotr(a, 13) ^ hash_rotr(a, 22)
-        let majority = (a & b) ^ (a & c) ^ (b & c)
-        let temp2 = large0.wrapping_add(majority)
-
-        h = g
-        g = f
-        f = e
-        e = d.wrapping_add(temp1)
-        d = c
-        c = b
-        b = a
-        a = temp1.wrapping_add(temp2)
-        round += 1
-    }
-
-    return HashWords {
-        a: a.wrapping_add(state.a), b: b.wrapping_add(state.b),
-        c: c.wrapping_add(state.c), d: d.wrapping_add(state.d),
-        e: e.wrapping_add(state.e), f: f.wrapping_add(state.f),
-        g: g.wrapping_add(state.g), h: h.wrapping_add(state.h),
-    }
-}
-
-fn sha256_finish(mut state: HashWords, input: ByteString, prefix_bytes: u64) -> HashWords {
-    let size = input.len()
-    let total = prefix_bytes + builtin.bitcast[u64](size)
-    let Some(bit_length) = total.checked_mul(8) else {
-        assert_eq(0, 1)
-        return state
-    }
-    let mut offset = 0
-    while size - offset >= 64 {
-        let block = read_hash_block(input, offset, 64, false)
-        state = sha256_compress(state, block)
-        offset += 64
-    }
-
-    let remaining = size - offset
-    let slot = remaining / 4
-    let shift = builtin.truncate[u32]((3 - remaining % 4) * 8)
-    let mut final_block = read_hash_block(input, offset, remaining, false)
-    final_block = final_block.replace(slot, final_block.word(slot) | (builtin.truncate[u32](128) << shift))
-    if remaining >= 56 {
-        state = sha256_compress(state, final_block)
-        final_block = zero_hash_block()
-    }
-    final_block.w14 = builtin.truncate[u32](bit_length >> 32)
-    final_block.w15 = builtin.truncate[u32](bit_length)
-    return sha256_compress(state, final_block)
-}
-
-fn digest_hex_digit(n: i64) -> i64 {
-    return if n < 10 { n + 48 } else { n + 87 }
-}
-
-fn write_hash_word(buffer: i64, word: u32, little: bool) -> void {
-    let mut i = 0
-    while i < 4 {
-        let slot = if little { i } else { 3 - i }
-        let byte = builtin.to[i64]((word >> builtin.truncate[u32](slot * 8)) & 255)
-        unsafe {
-            keel_buf_push_byte(buffer, digest_hex_digit(byte >> 4))
-            keel_buf_push_byte(buffer, digest_hex_digit(byte & 15))
-        }
-        i += 1
-    }
-}
-
-fn hash_hex(words: HashWords, little: bool) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    write_hash_word(buffer, words.a, little)
-    write_hash_word(buffer, words.b, little)
-    write_hash_word(buffer, words.c, little)
-    write_hash_word(buffer, words.d, little)
-    write_hash_word(buffer, words.e, little)
-    write_hash_word(buffer, words.f, little)
-    write_hash_word(buffer, words.g, little)
-    write_hash_word(buffer, words.h, little)
-    return unsafe { keel_buf_as_str(buffer) } + ""
-}
-
-pub fn sha256_hex(input: String) -> String {
-    return sha256_hex_bytes(ByteString.from_str(input))
-}
-
-pub fn sha256_hex_bytes(input: ByteString) -> String {
-    return hash_hex(sha256_finish(hash_iv(), input, 0), false)
-}
-
-pub fn sha256_hex_bytes_buf(input: ByteBuffer) -> String {
-    return sha256_hex_bytes(ByteString.from_bytes(input))
+pub fn sha256_hex_bytes_buf(input: Bytes) -> String {
+    return sha256_hex_bytes(ByteString.from_slice(input.as_slice()))
 }
 
 fn hmac_pad(mut block: HashBlock, pad: u32) -> HashBlock {
@@ -368,8 +48,8 @@ pub fn hmac_sha256_hex_bytes(key: ByteString, msg: ByteString) -> String {
     return hash_hex(hmac_sha256(key, msg), false)
 }
 
-pub fn hmac_sha256_hex_bytes_buf(key: ByteBuffer, msg: ByteBuffer) -> String {
-    return hmac_sha256_hex_bytes(ByteString.from_bytes(key), ByteString.from_bytes(msg))
+pub fn hmac_sha256_hex_bytes_buf(key: Bytes, msg: Bytes) -> String {
+    return hmac_sha256_hex_bytes(ByteString.from_slice(key.as_slice()), ByteString.from_slice(msg.as_slice()))
 }
 
 struct BlakeLane {
@@ -497,8 +177,8 @@ pub fn blake3_hex_bytes(input: ByteString) -> String {
     return hash_hex(root.compress(true), true)
 }
 
-pub fn blake3_hex_bytes_buf(input: ByteBuffer) -> String {
-    return blake3_hex_bytes(ByteString.from_bytes(input))
+pub fn blake3_hex_bytes_buf(input: Bytes) -> String {
+    return blake3_hex_bytes(ByteString.from_slice(input.as_slice()))
 }
 
 // String length is public. For equal lengths, visit every byte and combine
@@ -521,18 +201,16 @@ pub fn ct_eq(a: String, b: String) -> bool {
     return difference == 0
 }
 
-extern "C" fn keel_rt_crypto_zeroize(data: *mut u8, length: usize) -> void
-
 pub fn zeroize(buf: []mut u8) -> void {
     if buf.len() == 0 { return }
 
     // Kova slices use two target-sized words. Copy only the descriptor
     // through aligned Bytes storage to read its data pointer for the C ABI.
-    let bridge = Bytes.with_capacity(16) catch {
+    let mut bridge = Bytes.try_with_capacity(16) catch {
         assert_msg(false, "could not allocate the zeroize slice adapter")
         return
     }
-    defer bridge.destroy()
+    defer bridge.drop()
     let address = builtin.lossy_to[i64](builtin.addr(bridge.as_mut_ptr()))
     unsafe {
         ptr_store[[]mut u8](address, 0, buf)
@@ -541,14 +219,10 @@ pub fn zeroize(buf: []mut u8) -> void {
     }
 }
 
-pub fn zeroize_bytes(buf: ByteBuffer) -> void {
-    unsafe { keel_rt_crypto_zeroize(buf.as_mut_ptr(), builtin.lossy_to[usize](buf.len())) }
-}
-
-/// Owns a private copy. Call destroy to wipe and release it.
+/// Owns a private copy. Call drop to wipe and release it.
 @unique
 pub struct SecretBytes {
-    value: Option[ByteBuffer],
+    value: Option[Bytes],
 }
 
 impl SecretBytes {
@@ -560,7 +234,7 @@ impl SecretBytes {
     pub fn create(value: String) -> SecretBytes { return SecretBytes.new(value) }
 
     pub fn from_bytes(value: ByteString) -> SecretBytes {
-        let bytes = Bytes.owned_with_capacity(value.len()) catch {
+        let mut bytes = Bytes.try_with_capacity(value.len()) catch {
             assert_msg(false, "could not allocate SecretBytes")
             return SecretBytes { value: None }
         }
@@ -574,89 +248,28 @@ impl SecretBytes {
 
     /// Copies the secret into an independently owned buffer. The caller is
     /// responsible for wiping and destroying the copy.
-    pub fn to_bytes(self) -> Result[ByteBuffer, BytesErr] {
-        if let Some(bytes) = self.value { return bytes.slice_owned(0, bytes.len()) }
-        return Bytes.owned_with_capacity(0)
+    pub fn to_bytes(self) -> Result[Bytes, BytesErr] {
+        if let Some(bytes) = self.value { return bytes.slice_copy(0, bytes.len()) }
+        return Bytes.try_with_capacity(0)
     }
 
     pub fn format(self) -> String {
         return "[REDACTED]"
     }
+}
 
-    pub fn destroy(mut self) -> void {
-        if let Some(bytes) = self.value {
-            self.value = None
-            crypto_wipe_and_destroy(bytes)
-        }
+impl Drop for SecretBytes {
+    fn drop(move self) -> void {
+        let SecretBytes { value: move value } = move self
+        if let Some(move bytes) = value { crypto_wipe_and_destroy(move bytes) }
     }
 }
 
-pub enum CryptoErr {
-    InvalidArgument,
-    System,
-    BackendUnavailable,
-    AuthenticationFailed,
-    InvalidToken,
-    UnsupportedAlgorithm,
-    Expired,
-    NotYetValid,
-}
-
-extern "C" fn keel_crypto_random_buffer(out: i64) -> i32
-extern "C" fn keel_rt_crypto_chacha20_poly1305(seal: i32, key: *mut u8, nonce: *mut u8,
-    aad: *mut u8, aad_len: usize, input: *mut u8, input_len: usize, output: *mut u8, output_len: usize) -> i32
-extern "C" fn keel_rt_crypto_aes256_gcm(seal: i32, key: *mut u8, nonce: *mut u8,
-    aad: *mut u8, aad_len: usize, input: *mut u8, input_len: usize, output: *mut u8, output_len: usize) -> i32
-extern "C" fn keel_rt_crypto_sha512(input: *mut u8, length: usize, output: *mut u8, output_len: usize) -> i32
-
-fn crypto_err(status: i32) -> CryptoErr {
-    return match status {
-        -1 => CryptoErr.InvalidArgument,
-        -3 => CryptoErr.BackendUnavailable,
-        -4 => CryptoErr.AuthenticationFailed,
-        _ => CryptoErr.System,
-    }
-}
-
-fn crypto_buffer(capacity: i64) -> Result[ByteBuffer, CryptoErr] {
-    if capacity < 0 { return Err(CryptoErr.InvalidArgument) }
-    let bytes = Bytes.with_capacity(capacity) catch { return Err(CryptoErr.System) }
-    return Ok(bytes)
-}
-
-fn crypto_output(bytes: ByteBuffer, status: i32) -> Result[ByteBuffer, CryptoErr] {
-    if status == 0 { return Ok(bytes) }
-    bytes.destroy()
-    return Err(crypto_err(status))
-}
-
-fn crypto_wipe_and_destroy(bytes: ByteBuffer) -> void {
-    zeroize_bytes(bytes)
-    bytes.destroy()
-}
-
-pub fn random_bytes(count: i64) -> Result[ByteBuffer, CryptoErr] {
-    let bytes = try crypto_buffer(count)
-    let status = unsafe { keel_crypto_random_buffer(bytes.runtime_handle()) }
-    return crypto_output(bytes, status)
-}
-
-pub fn random_hex(byte_count: i64) -> Result[String, CryptoErr] {
-    if byte_count < 0 || byte_count > 4611686018427387903 { return Err(CryptoErr.InvalidArgument) }
-    let bytes = try random_bytes(byte_count)
-    defer crypto_wipe_and_destroy(bytes)
-    let hex = try crypto_buffer(byte_count * 2)
-    defer hex.destroy()
-    let mut index = 0
-    while index < byte_count {
-        let byte = builtin.to[i64](bytes.at(index) ?? { return Err(CryptoErr.System) })
-        hex.push_byte(builtin.truncate[u8](digest_hex_digit(byte >> 4))) catch { return Err(CryptoErr.System) }
-        hex.push_byte(builtin.truncate[u8](digest_hex_digit(byte & 15))) catch { return Err(CryptoErr.System) }
-        index += 1
-    }
-    let output = hex.to_str() catch { return Err(CryptoErr.System) }
-    return Ok(output)
-}
+extern "C" fn keel_rt_crypto_chacha20_poly1305(seal: i32, key: *const u8, nonce: *const u8,
+    aad: *const u8, aad_len: usize, input: *const u8, input_len: usize, output: *mut u8, output_len: usize) -> i32
+extern "C" fn keel_rt_crypto_aes256_gcm(seal: i32, key: *const u8, nonce: *const u8,
+    aad: *const u8, aad_len: usize, input: *const u8, input_len: usize, output: *mut u8, output_len: usize) -> i32
+extern "C" fn keel_rt_crypto_sha512(input: *const u8, length: usize, output: *mut u8, output_len: usize) -> i32
 
 // RFC 5869 HKDF using the shared SHA-256 and HMAC implementation.
 fn digest_byte(words: HashBlock, index: i64) -> u8 {
@@ -665,9 +278,9 @@ fn digest_byte(words: HashBlock, index: i64) -> u8 {
 }
 
 // An empty HMAC key pads to the same block as 32 zero bytes.
-pub fn hkdf_sha256_extract(salt: ByteBuffer, ikm: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
-    let words = hash_block(hmac_sha256(ByteString.from_bytes(salt), ByteString.from_bytes(ikm)), zero_hash_words())
-    let prk = try crypto_buffer(32)
+pub fn hkdf_sha256_extract(mut salt: Bytes, mut ikm: Bytes) -> Result[Bytes, CryptoErr] {
+    let words = hash_block(hmac_sha256(ByteString.from_slice(salt.as_slice()), ByteString.from_slice(ikm.as_slice())), zero_hash_words())
+    let mut prk = try crypto_buffer(32)
     let address = builtin.lossy_to[i64](builtin.addr(prk.as_mut_ptr()))
     for i in 0..32 {
         unsafe { ptr_store[u8](address, i, digest_byte(words, i)) }
@@ -676,17 +289,17 @@ pub fn hkdf_sha256_extract(salt: ByteBuffer, ikm: ByteBuffer) -> Result[ByteBuff
     return Ok(prk)
 }
 
-pub fn hkdf_sha256_expand(prk: ByteBuffer, info: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
+pub fn hkdf_sha256_expand(mut prk: Bytes, mut info: Bytes, length: i64) -> Result[Bytes, CryptoErr] {
     if length < 0 || length > 8160 || prk.len() < 32 || info.len() > 9223372036854775774 {
         return Err(CryptoErr.InvalidArgument)
     }
     if length == 0 { return crypto_buffer(0) }
 
     let info_len = info.len()
-    let scratch = try crypto_buffer(info_len + 33)
-    defer crypto_wipe_and_destroy(scratch)
-    let output = try crypto_buffer(length)
-    let key = ByteString.from_bytes(prk)
+    let mut scratch = try crypto_buffer(info_len + 33)
+    defer crypto_wipe_and_destroy(move scratch)
+    let mut output = try crypto_buffer(length)
+    let key = ByteString.from_slice(prk.as_slice())
     let message = builtin.lossy_to[i64](builtin.addr(scratch.as_mut_ptr()))
     let destination = builtin.lossy_to[i64](builtin.addr(output.as_mut_ptr()))
 
@@ -700,7 +313,7 @@ pub fn hkdf_sha256_expand(prk: ByteBuffer, info: ByteBuffer, length: i64) -> Res
     let mut counter = 1
     while offset < length {
         unsafe { ptr_store[u8](message, scratch.len() - 1, builtin.truncate[u8](counter)) }
-        let block = hash_block(hmac_sha256(key, ByteString.from_bytes(scratch)), zero_hash_words())
+        let block = hash_block(hmac_sha256(key, ByteString.from_slice(scratch.as_slice())), zero_hash_words())
         let count = if length - offset < 32 { length - offset } else { 32 }
         for i in 0..count {
             unsafe { ptr_store[u8](destination, offset + i, digest_byte(block, i)) }
@@ -723,65 +336,65 @@ pub fn hkdf_sha256_expand(prk: ByteBuffer, info: ByteBuffer, length: i64) -> Res
     return Ok(output)
 }
 
-pub fn hkdf_sha256(salt: ByteBuffer, ikm: ByteBuffer, info: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
-    let prk = try hkdf_sha256_extract(salt, ikm)
-    defer crypto_wipe_and_destroy(prk)
-    return hkdf_sha256_expand(prk, info, length)
+pub fn hkdf_sha256(mut salt: Bytes, mut ikm: Bytes, mut info: Bytes, length: i64) -> Result[Bytes, CryptoErr] {
+    let mut prk = try hkdf_sha256_extract(mut salt, mut ikm)
+    defer crypto_wipe_and_destroy(move prk)
+    return hkdf_sha256_expand(mut prk, mut info, length)
 }
 
-type AeadOp = extern "C" fn(i32, *mut u8, *mut u8, *mut u8, usize, *mut u8, usize, *mut u8, usize) -> i32
+type AeadOp = extern "C" fn(i32, *const u8, *const u8, *const u8, usize, *const u8, usize, *mut u8, usize) -> i32
 
-fn crypto_aead(op: AeadOp, max_payload: i64, encrypt: i32, key: ByteBuffer, nonce: ByteBuffer,
-               aad: ByteBuffer, input: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+fn crypto_aead(op: AeadOp, max_payload: i64, encrypt: i32, key: []u8, nonce: []u8,
+               aad: []u8, input: []u8) -> Result[Bytes, CryptoErr] {
     if key.len() != 32 || nonce.len() != 12 { return Err(CryptoErr.InvalidArgument) }
     let length = input.len()
     let payload = if encrypt != 0 { length } else { length - 16 }
     if payload < 0 || payload > max_payload { return Err(CryptoErr.InvalidArgument) }
     let output_len = if encrypt != 0 { payload + 16 } else { payload }
-    let output = try crypto_buffer(output_len)
+    let mut output = try crypto_buffer(output_len)
     let status = unsafe {
-        op(encrypt, key.as_mut_ptr(), nonce.as_mut_ptr(), aad.as_mut_ptr(),
-           builtin.lossy_to[usize](aad.len()), input.as_mut_ptr(), builtin.lossy_to[usize](length),
+        op(encrypt, key.as_ptr(), nonce.as_ptr(), aad.as_ptr(),
+           builtin.lossy_to[usize](aad.len()), input.as_ptr(), builtin.lossy_to[usize](length),
            output.as_mut_ptr(), builtin.lossy_to[usize](output_len))
     }
     if status == 0 { output.set_len(output_len) }
-    return crypto_output(output, status)
+    return crypto_output(move output, status)
 }
 
 // RFC 8439 ChaCha20-Poly1305. Use a fresh 12-byte nonce with each key.
 // The tag follows the ciphertext.
-pub fn seal(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, plaintext: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+pub fn seal(key: []u8, nonce: []u8, aad: []u8, plaintext: []u8) -> Result[Bytes, CryptoErr] {
     return crypto_aead(keel_rt_crypto_chacha20_poly1305, 274877906880, 1, key, nonce, aad, plaintext)
 }
 
-pub fn open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, ciphertext_with_tag: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+pub fn open(key: []u8, nonce: []u8, aad: []u8, ciphertext_with_tag: []u8) -> Result[Bytes, CryptoErr] {
     return crypto_aead(keel_rt_crypto_chacha20_poly1305, 274877906880, 0, key, nonce, aad, ciphertext_with_tag)
 }
 
 // AES-256-GCM with a unique 12-byte nonce per key and a trailing 16-byte tag.
-pub fn aes256_gcm_seal(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, plaintext: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+pub fn aes256_gcm_seal(key: []u8, nonce: []u8, aad: []u8, plaintext: []u8) -> Result[Bytes, CryptoErr] {
     return crypto_aead(keel_rt_crypto_aes256_gcm, 68719476704, 1, key, nonce, aad, plaintext)
 }
 
-pub fn aes256_gcm_open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, ciphertext_with_tag: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+pub fn aes256_gcm_open(key: []u8, nonce: []u8, aad: []u8, ciphertext_with_tag: []u8) -> Result[Bytes, CryptoErr] {
     return crypto_aead(keel_rt_crypto_aes256_gcm, 68719476704, 0, key, nonce, aad, ciphertext_with_tag)
 }
 
-fn sha512_family(input: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
-    let output = try crypto_buffer(length)
+fn sha512_family(input: []u8, length: i64) -> Result[Bytes, CryptoErr] {
+    let mut output = try crypto_buffer(length)
     let status = unsafe {
-        keel_rt_crypto_sha512(input.as_mut_ptr(), builtin.lossy_to[usize](input.len()),
+        keel_rt_crypto_sha512(input.as_ptr(), builtin.lossy_to[usize](input.len()),
                              output.as_mut_ptr(), builtin.lossy_to[usize](length))
     }
     if status == 0 { output.set_len(length) }
-    return crypto_output(output, status)
+    return crypto_output(move output, status)
 }
 
-pub fn sha384(input: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+pub fn sha384(input: []u8) -> Result[Bytes, CryptoErr] {
     return sha512_family(input, 48)
 }
 
-pub fn sha512(input: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+pub fn sha512(input: []u8) -> Result[Bytes, CryptoErr] {
     return sha512_family(input, 64)
 }
 
@@ -793,47 +406,47 @@ extern "C" fn keel_rt_crypto_p256_verify(public_key: *mut u8, digest: *mut u8, s
 
 type CryptoPublicKeyOp = extern "C" fn(*mut u8, *mut u8) -> i32
 
-fn crypto_public_key(op: CryptoPublicKeyOp, private_key: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
+fn crypto_public_key(op: CryptoPublicKeyOp, mut private_key: Bytes, length: i64) -> Result[Bytes, CryptoErr] {
     if private_key.len() != 32 { return Err(CryptoErr.InvalidArgument) }
-    let output = try crypto_buffer(length)
+    let mut output = try crypto_buffer(length)
     let status = unsafe { op(private_key.as_mut_ptr(), output.as_mut_ptr()) }
     if status == 0 { output.set_len(length) }
-    return crypto_output(output, status)
+    return crypto_output(move output, status)
 }
 
 /// Derives a raw X25519 public key from a 32-byte private key.
-pub fn x25519_public_key(private_key: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
-    return crypto_public_key(keel_rt_crypto_x25519_public, private_key, 32)
+pub fn x25519_public_key(mut private_key: Bytes) -> Result[Bytes, CryptoErr] {
+    return crypto_public_key(keel_rt_crypto_x25519_public, mut private_key, 32)
 }
 
 /// Returns the raw X25519 shared secret. Derive session keys with a KDF.
-pub fn x25519_shared_secret(private_key: ByteBuffer, peer_public_key: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+pub fn x25519_shared_secret(mut private_key: Bytes, mut peer_public_key: Bytes) -> Result[Bytes, CryptoErr] {
     if private_key.len() != 32 || peer_public_key.len() != 32 { return Err(CryptoErr.InvalidArgument) }
-    let output = try crypto_buffer(32)
+    let mut output = try crypto_buffer(32)
     let status = unsafe {
         keel_rt_crypto_x25519_shared(private_key.as_mut_ptr(), peer_public_key.as_mut_ptr(), output.as_mut_ptr())
     }
     if status == 0 { output.set_len(32) }
-    return crypto_output(output, status)
+    return crypto_output(move output, status)
 }
 
 /// Returns the 65-byte uncompressed SEC 1 P-256 public key.
-pub fn p256_public_key(private_key: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
-    return crypto_public_key(keel_rt_crypto_p256_public, private_key, 65)
+pub fn p256_public_key(mut private_key: Bytes) -> Result[Bytes, CryptoErr] {
+    return crypto_public_key(keel_rt_crypto_p256_public, mut private_key, 65)
 }
 
 /// Signs a 32-byte SHA-256 digest. The signature is the 64-byte pair r || s.
-pub fn p256_sign_sha256(private_key: ByteBuffer, digest: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+pub fn p256_sign_sha256(mut private_key: Bytes, mut digest: Bytes) -> Result[Bytes, CryptoErr] {
     if private_key.len() != 32 || digest.len() != 32 { return Err(CryptoErr.InvalidArgument) }
-    let output = try crypto_buffer(64)
+    let mut output = try crypto_buffer(64)
     let status = unsafe {
         keel_rt_crypto_p256_sign(private_key.as_mut_ptr(), digest.as_mut_ptr(), output.as_mut_ptr())
     }
     if status == 0 { output.set_len(64) }
-    return crypto_output(output, status)
+    return crypto_output(move output, status)
 }
 
-pub fn p256_verify_sha256(public_key: ByteBuffer, digest: ByteBuffer, signature: ByteBuffer) -> Result[bool, CryptoErr] {
+pub fn p256_verify_sha256(mut public_key: Bytes, mut digest: Bytes, mut signature: Bytes) -> Result[bool, CryptoErr] {
     if public_key.len() != 65 || digest.len() != 32 || signature.len() != 64 { return Err(CryptoErr.InvalidArgument) }
     let status = unsafe {
         keel_rt_crypto_p256_verify(public_key.as_mut_ptr(), digest.as_mut_ptr(), signature.as_mut_ptr())
@@ -850,8 +463,8 @@ pub fn p256_verify_sha256(public_key: ByteBuffer, digest: ByteBuffer, signature:
 fn jwt_base64url_encode(input: ByteString) -> Result[String, CryptoErr] {
     let padded = base64_encode_bytes(input)
     let view = ByteString.from_str(padded)
-    let buffer = try crypto_buffer(view.len())
-    defer buffer.destroy()
+    let mut buffer = try crypto_buffer(view.len())
+    defer buffer.drop()
     for i in 0..view.len() {
         let byte = view.at(i) ?? 0
         if byte == 61 { break }
@@ -867,8 +480,8 @@ fn jwt_base64url_decode(input: String) -> Result[String, CryptoErr] {
     let length = view.len()
     if length % 4 == 1 || length > 9223372036854775804 { return Err(CryptoErr.InvalidToken) }
     let padded = (length + 3) / 4 * 4
-    let buffer = try crypto_buffer(padded)
-    defer buffer.destroy()
+    let mut buffer = try crypto_buffer(padded)
+    defer buffer.drop()
     for i in 0..length {
         let byte = view.at(i) ?? 0
         let symbol: u8 = match byte {
@@ -900,12 +513,12 @@ fn jwt_find_dot(input: String, start: i64) -> i64 {
 fn jwt_signature(input: String, secret: String) -> Result[String, CryptoErr] {
     let digest = hmac_sha256(ByteString.from_str(secret), ByteString.from_str(input))
     let words = hash_block(digest, zero_hash_words())
-    let buffer = try crypto_buffer(32)
-    defer buffer.destroy()
+    let mut buffer = try crypto_buffer(32)
     for i in 0..32 {
         buffer.push_byte(digest_byte(words, i)) catch { return Err(CryptoErr.System) }
     }
-    return jwt_base64url_encode(ByteString.from_bytes(buffer))
+    let snapshot = ByteString.from_bytes(move buffer)
+    return jwt_base64url_encode(snapshot)
 }
 
 fn jwt_validate_object(json: String) -> Result[void, CryptoErr] {
@@ -1034,7 +647,7 @@ pub fn jwt_sign_hs256(payload_json: String, secret: String) -> Result[String, Cr
     return Ok(input + "." + signature)
 }
 
-pub fn jwt_verify_hs256(token: String, secret: String, now_unix_secs: i64) -> Result[String, CryptoErr] {
+pub fn jwt_verify_hs256(token: String, secret: String, now: Timestamp) -> Result[String, CryptoErr] {
     if secret.len() == 0 { return Err(CryptoErr.InvalidArgument) }
     let first = jwt_find_dot(token, 0)
     if first < 0 { return Err(CryptoErr.InvalidToken) }
@@ -1049,6 +662,7 @@ pub fn jwt_verify_hs256(token: String, secret: String, now_unix_secs: i64) -> Re
 
     let payload = try jwt_base64url_decode(token[first + 1..second])
     try jwt_validate_object(payload)
+    let now_unix_secs = now.epoch_s()
     if now_unix_secs > 0 {
         try jwt_check_date(payload, "$.exp", now_unix_secs, true)
         try jwt_check_date(payload, "$.nbf", now_unix_secs, false)

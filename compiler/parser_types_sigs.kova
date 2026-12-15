@@ -61,10 +61,6 @@ fn mutable_value_parameter(st: CompilerState, id: i64, index: i64) -> bool {
         ivec_get(ivec_get(st.fn_moves, id), index) == 0
 }
 
-fn mutable_parameter_output(index: i64) -> String {
-    return "$mut.output." + i64_text(index)
-}
-
 // Match the seed's two private bootstrap signatures exactly. Both still
 // require an unsafe call site.
 fn bootstrap_ffi_record(st: CompilerState, ty: i64, pkg: String, name: String, first: i64, second: i64) -> bool {
@@ -86,7 +82,7 @@ fn bootstrap_foreign_signature(st: CompilerState, id: i64) -> bool {
     let name: String = token_text(st, pos)
     let params: i64 = fn_param_types(st, id)
     let result: i64 = fn_ret(st, id)
-    if str_eq(pkg, "std.cache") && str_eq(name, "keel_chunk_mgr_alloc") {
+    if str_eq(pkg, "x.cache") && str_eq(name, "keel_chunk_mgr_alloc") {
         return ivec_len(params) == 2 && ivec_get(params, 0) == 0 && ivec_get(params, 1) == 0 &&
             bootstrap_ffi_record(st, result, pkg, "NativeCacheBlock", 0, 12)
     }
@@ -185,6 +181,7 @@ fn matches_trait_signature(st: CompilerState, signature: i64, contract: i64, imp
         !same_trait_type(st, ivec_get(contract, 6), ivec_get(signature, 6), implementation) ||
         !effect_superset(declared_effect_mask(flags), declared_effect_mask(guarantees)) ||
         (has_decl_flag(flags, DECL_IO) && !has_decl_flag(guarantees, DECL_IO) &&
+         ivec_get(implementation, 1) != builtin_drop_trait(st) &&
          !bundled_effect_declaration(st, ivec_get(contract, 13))) ||
         !same_numbers(ivec_get(signature, 2), ivec_get(contract, 2)) ||
         !same_numbers(ivec_get(signature, 11), ivec_get(contract, 11)) {
@@ -267,10 +264,33 @@ fn lookup_trait_method_template_name(st: CompilerState, pos: i64, owner: i64, me
     return found
 }
 
+// Check after signature collection so declaration order cannot hide a conflict.
+fn inherent_drop_conflict(st: CompilerState, owner: i64) -> bool {
+    let target = method_name(st, owner, "drop")
+    if lookup_fn(st, target) >= 0 || lookup_function_template(st, target) != 0 { return true }
+    if aggregate_arguments(st, owner) == 0 { return false }
+    let declaration = ivec_get(aggregate_entry(st, owner), 0)
+    let root = package_declaration_name(st, declaration)
+    if lookup_function_template(st, impl_template_name(root, "drop")) != 0 { return true }
+    if !is_impl_pattern(st, owner) { return false }
+    for i in 0..ivec_len(st.declarations) {
+        let decl = ivec_get(st.declarations, i)
+        let id = ivec_get(decl, 0)
+        if ivec_get(decl, 5) == 0 && token_text(st, ivec_get(st.fn_positions, id)) == "drop" {
+            let ty = ivec_get(ivec_get(decl, 1), 10)
+            if ty >= 0 && unify_impl_patterns(st, ivec_new(), owner, ty) { return true }
+        }
+    }
+    return false
+}
+
 fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
     let pos: i64 = ivec_get(entry, 0)
     let trait_ty: i64 = ivec_get(entry, 1)
     let owner: i64 = ivec_get(entry, 2)
+    if !emit && trait_ty == builtin_drop_trait(st) && inherent_drop_conflict(st, owner) {
+        report_error_at(st, pos, "E0724", "inherent method drop conflicts with Drop::drop")
+    }
     let trait_name: String = aggregate_name(st, trait_ty)
     let owner_name: String = type_name(st, owner)
     let associated: i64 = trait_assoc_names(st, trait_ty)
@@ -310,6 +330,9 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
             }
             if actual == 0 {
                 report_error_at(st, pos, "E0723", "implementation of `" + trait_name + "` is missing method `" + method + "`")
+            } else if trait_ty == builtin_drop_trait(st) && (ivec_get(actual, 3) != 1 ||
+                ivec_get(ivec_get(actual, 2), 0) != 0 || ivec_get(ivec_get(actual, 11), 0) != 1) {
+                report_error_at(st, pos, "E0724", "Kova's Drop::drop consumes by value; use fn drop(move self)")
             } else if complete && (ivec_len(ivec_get(actual, 12)) != ivec_len(ivec_get(contract, 12)) ||
                 !matches_trait_signature(st, actual, contract, entry, flags, trait_method_flags(st, trait_ty, i))) {
                 report_error_at(st, pos, "E0724", "signature or effects of method `" + method + "` do not match trait `" + trait_name + "`")
@@ -333,7 +356,8 @@ fn process_trait_impls(st: CompilerState, emit: bool) {
         let implementation = ivec_get(st.trait_implementations, i)
         // Metadata restores the public dispatch entries of a checked
         // implementation. Its body and associated-type layout stay upstream.
-        if !metadata_declaration(st, ivec_get(implementation, 0)) {
+        if !metadata_declaration(st, ivec_get(implementation, 0)) ||
+            (!emit && ivec_get(implementation, 1) == builtin_drop_trait(st)) {
             validate_impl(st, implementation, emit)
         }
         i += 1

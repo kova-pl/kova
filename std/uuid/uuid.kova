@@ -1,8 +1,9 @@
 //! RFC 9562 UUIDs and Crockford Base32 ULIDs.
 
+@experimental(reason: "UUID generation and parsing interfaces may change")
 package std.uuid
 
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.rand.{Csprng, Rng, RandErr}
 import std.time.{unix_now_ms}
 
@@ -21,11 +22,11 @@ fn entropy_err(err: RandErr) -> UuidErr {
     }
 }
 
-fn hex_digit(value: i64) -> i64 {
+fn uuid_hex_digit(value: i64) -> i64 {
     return if value < 10 { value + 48 } else { value + 87 }
 }
 
-fn hex_value(byte: i64) -> i64 {
+fn uuid_hex_value(byte: i64) -> i64 {
     if byte >= 48 && byte <= 57 {
         return byte - 48
     }
@@ -38,12 +39,12 @@ fn hex_value(byte: i64) -> i64 {
     return -1
 }
 
-fn push_hex(out: ByteBuffer, value: u64, digits: i64) -> Result[void, UuidErr] {
+fn push_hex(mut out: Bytes, value: u64, digits: i64) -> Result[void, UuidErr] {
     let mut index = 0
     while index < digits {
         let shift = builtin.bitcast[u64]((digits - 1 - index) * 4)
         let digit = builtin.bitcast[i64]((value >> shift) & 15)
-        out.push_byte(builtin.truncate[u8](hex_digit(digit))) catch {
+        out.push_byte(builtin.truncate[u8](uuid_hex_digit(digit))) catch {
             return Err(UuidErr.InvalidFormat)
         }
         index += 1
@@ -52,26 +53,26 @@ fn push_hex(out: ByteBuffer, value: u64, digits: i64) -> Result[void, UuidErr] {
 }
 
 fn uuid_string(hi: u64, lo: u64, simple: bool) -> String {
-    let out = Bytes.with_capacity(if simple { 32 } else { 36 }) catch { return "" }
-    defer out.destroy()
-    push_hex(out, hi >> 32, 8) catch { return "" }
+    let mut out = Bytes.with_capacity(if simple { 32 } else { 36 })
+    defer out.drop()
+    push_hex(mut out, hi >> 32, 8) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
     if !simple {
-        out.push_byte(45) catch { return "" }
+        out.push_byte(45) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
     }
-    push_hex(out, (hi >> 16) & 65535, 4) catch { return "" }
+    push_hex(mut out, (hi >> 16) & 65535, 4) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
     if !simple {
-        out.push_byte(45) catch { return "" }
+        out.push_byte(45) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
     }
-    push_hex(out, hi & 65535, 4) catch { return "" }
+    push_hex(mut out, hi & 65535, 4) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
     if !simple {
-        out.push_byte(45) catch { return "" }
+        out.push_byte(45) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
     }
-    push_hex(out, lo >> 48, 4) catch { return "" }
+    push_hex(mut out, lo >> 48, 4) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
     if !simple {
-        out.push_byte(45) catch { return "" }
+        out.push_byte(45) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
     }
-    push_hex(out, lo, 12) catch { return "" }
-    return out.to_str() catch { "" }
+    push_hex(mut out, lo, 12) catch { assert_msg(false, "UUID output exceeded reserved capacity") }
+    return out.to_str() catch { assert_msg(false, "invalid UUID ASCII output"); return "" }
 }
 
 pub struct Uuid {
@@ -150,7 +151,7 @@ impl Uuid {
                 index += 1
                 continue
             }
-            let value = hex_value(byte)
+            let value = uuid_hex_value(byte)
             if value < 0 {
                 return Err(UuidErr.InvalidHex)
             }
@@ -300,7 +301,7 @@ impl Ulid {
 
     pub fn generate() -> Result[Ulid, UuidErr] {
         let random = Csprng.bytes(10) catch err { return Err(entropy_err(err)) }
-        defer random.destroy()
+        defer random.drop()
         let mut rand_hi: u64 = 0
         let mut rand_lo: u64 = 0
         let mut index = 0
@@ -341,15 +342,21 @@ impl Ulid {
     }
 
     pub fn to_string(self) -> String {
-        let out = Bytes.with_capacity(26) catch { return "" }
-        defer out.destroy()
+        let mut out = Bytes.with_capacity(26)
+        defer out.drop()
         let mut group = 0
         while group < 26 {
             let value = ulid_group(self.hi, self.lo, group)
-            out.push_byte(builtin.truncate[u8](ulid_char(value))) catch { return "" }
+            out.push_byte(builtin.truncate[u8](ulid_char(value))) catch {
+                assert_msg(false, "ULID output exceeded 26 bytes")
+                return ""
+            }
             group += 1
         }
-        return out.to_str() catch { "" }
+        return out.to_str() catch {
+            assert_msg(false, "invalid ULID ASCII output")
+            return ""
+        }
     }
 
     pub fn timestamp_ms(self) -> i64 {

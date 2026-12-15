@@ -6,15 +6,13 @@ import shlex
 import shutil
 import struct
 import subprocess
-import sys
 import tempfile
 import unittest
 
+from pir_whitebox import stage_pir, stage_fixture
+
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tests"))
-from migrated_l3.temp_cleanup import cleanup_temp_directory
-
 FIXTURE = ROOT / "tests/conformance/pir_roundtrip_and_hash.kova"
 NONE = 0xFFFFFFFF
 HEADER = struct.Struct("<4sHHQQII32s")
@@ -146,24 +144,26 @@ class KpirBinaryProtocol(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         temporary = tempfile.TemporaryDirectory(prefix="kova-kpir-")
-        cls.addClassCleanup(cleanup_temp_directory, temporary)
+        cls.addClassCleanup(temporary.cleanup)
         cls.directory = Path(temporary.name).resolve()
         suffix = ".exe" if os.name == "nt" else ""
         cls.compiler = Path(os.environ.get("KOVA_BIN", ROOT / "build" / f"kova{suffix}")).resolve(strict=True)
         cls.fixture = cls.directory / f"pir-fixture{suffix}"
         cls.env = dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KOVA_KPIR_FIXTURE_DIR=str(cls.directory))
         cls.env.pop("KOVA_KPIR_FIXTURE_MODE", None)
-        cls.command(cls.compiler, "build", FIXTURE, "-o", cls.fixture, timeout=240 if os.name == "nt" else 120)
+        cls.compiler, root, cls.env = stage_pir(cls.compiler, cls.directory, cls.env)
+        cls.source = stage_fixture(root, FIXTURE)
+        cls.command(cls.compiler, "build", cls.source, "-o", cls.fixture)
         cls.command(cls.fixture)
         cls.data = (cls.directory / "fixture.kpir").read_bytes()
 
     @classmethod
-    def command(cls, *args, status=0, env=None, timeout=120):
+    def command(cls, *args, status=0, env=None):
         log = cls.directory / "command.log"
         with log.open("wb") as output:
             result = subprocess.run(
                 args, cwd=cls.directory, env=cls.env if env is None else env,
-                stdout=output, stderr=subprocess.STDOUT, timeout=timeout, check=False,
+                stdout=output, stderr=subprocess.STDOUT, timeout=240, check=False,
             )
         if result.returncode != status:
             tail = "\n".join(log.read_text(errors="replace").splitlines()[-80:])
@@ -187,8 +187,8 @@ class KpirBinaryProtocol(unittest.TestCase):
         pod_data, inst_data, operands, spans, edges, scopes, extra, files, content = (s[1] for s in sections)
         self.assertEqual(len(pod_data), 2 * POD.size)
         pods = tuple(POD.iter_unpack(pod_data))
-        self.assertEqual(pods[0][:-1], (76, 38, 0, 14, 0, 9, 0, 2, 0, 1, 0, 0, 0))
-        self.assertEqual(pods[1][:-1], (125, 39, 14, 15, 9, 14, 2, 0, 1, 1, 0, 0, 0x0102030405060709))
+        self.assertEqual(pods[0][:-1], (71, 33, 0, 14, 0, 9, 0, 2, 0, 1, 0, 0, 0))
+        self.assertEqual(pods[1][:-1], (120, 34, 14, 15, 9, 14, 2, 0, 1, 1, 0, 0, 0x0102030405060709))
         self.assertEqual(pod_data[44:48], b"\0" * 4)
         self.assertEqual(tuple(SPAN.iter_unpack(spans)), ((4, 1, 0),) + ((5, 3, 0),) * 8 + (
             (10, 1, 1), (11, 5, 1), (12, 5, 1), (13, 5, 1), (14, 5, 1),
@@ -202,29 +202,29 @@ class KpirBinaryProtocol(unittest.TestCase):
         operand_rows = tuple(OPERAND.iter_unpack(operands))
         for operand_id, tag, type_id, payload in (
             (0, 2, NONE, b"lkp.intrinsic"),
-            (41, 3, 14, struct.pack("<Q", 0)),
-            (62, 3, 14, struct.pack("<Q", 1)),
-            (76, 1, 38, b"demo.helper"),
-            (125, 1, 39, b"demo.entry"),
+            (36, 3, 14, struct.pack("<Q", 0)),
+            (57, 3, 14, struct.pack("<Q", 1)),
+            (71, 1, 33, b"demo.helper"),
+            (120, 1, 34, b"demo.entry"),
         ):
             kind, ty, start, size = operand_rows[operand_id]
             self.assertEqual((kind, ty, content[start:start + size]), (tag, type_id, payload))
-        self.assertEqual(operand_rows[100], (4, 37, 9, 0))
+        self.assertEqual(operand_rows[95], (4, 32, 9, 0))
         self.assertEqual(tuple(content[start:start + size] for start, size in PAIR.iter_unpack(files)),
                          (b"helper.kova", b"entry.kova"))
 
         insts = tuple(INST.iter_unpack(inst_data))
         self.assertEqual(len(insts), 29)
         self.assertEqual(insts[0], (14, 0, NONE, NONE, 0, 4, 0, 1, 0))
-        self.assertEqual(insts[6], (3, 0, 6, 14, 62, 0, 0, 7, 0))
+        self.assertEqual(insts[6], (3, 0, 6, 14, 57, 0, 0, 7, 0))
         self.assertEqual(insts[18], (13, 0, 4, 14, 56, 2, 0, 5, 0))
         self.assertEqual(insts[20], (13, 0, 6, 14, 63, 2, 0, 7, 0))
         self.assertEqual(insts[21], (15, 0, 7, 31, 65, 2, 0, 8, 0))
         words = tuple(value for value, in U32.iter_unpack(extra))
-        self.assertEqual(words[:4], (40, 2, 41, 1))  # Switch selector, default, case and block.
-        self.assertEqual(words[56:58], (76, 94))     # Direct call.
-        self.assertEqual(words[63:65], (100, 101))   # Indirect call.
-        self.assertEqual(words[65:67], (102, 103))   # Aggregate fields.
+        self.assertEqual(words[:4], (35, 2, 36, 1))  # Switch selector, default, case and block.
+        self.assertEqual(words[56:58], (71, 89))     # Direct call.
+        self.assertEqual(words[63:65], (95, 96))   # Indirect call.
+        self.assertEqual(words[65:67], (97, 98))   # Aggregate fields.
         for pod in pods:
             self.assertEqual(pod[-1], body_digest(pod, insts, operand_rows, words, edge_rows, content))
 
@@ -314,7 +314,7 @@ class KpirBinaryProtocol(unittest.TestCase):
 
     def test_static_c_layout(self):
         header = self.directory / "pir-layout.h"
-        self.command(self.compiler, "emit-header", FIXTURE, "-o", header)
+        self.command(self.compiler, "emit-header", self.source, "-o", header)
         layouts = {
             "PirSpan8": (8, {"line": 0, "column": 4, "file_id": 6}),
             "PirOperand": (16, dict(zip("kind type_id lo hi".split(), range(0, 16, 4)))),

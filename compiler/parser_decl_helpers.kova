@@ -181,10 +181,25 @@ fn parse_no_argument_method(st: CompilerState, pos: i64, name: String) -> bool {
 
 fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
     let empty = str_eq(name, "is_empty")
-    if !empty && !str_eq(name, "len") { return "" }
+    let pointer = aggregate_kind(st, ty) == AGG_SLICE && str_eq(name, "as_ptr")
+    if !pointer && !empty && !str_eq(name, "len") { return "" }
     if !parse_no_argument_method(st, pos, name) {
         set_last_ty(st, -1)
         return if empty { "(bool 0)" } else { "(int 0)" }
+    }
+    if pointer {
+        // Project the data word even for an empty slice. Never index element zero.
+        let result = raw_pointer_type(st, pos, type_component(st, ty, 0), false)
+        let symbol = buf_new()
+        buf_push_str(symbol, "$ffi.slice_ptr.")
+        mangle_type(st, symbol, ty)
+        let intrinsic = buf_as_str(symbol)
+        let declaration = "EXT " + intrinsic + " " + ty_to_kir(st, result) + " " + ty_to_kir(st, ty)
+        if find_member_name(st.closure_functions, declaration) < 0 {
+            let _entry = svec_push(st.closure_functions, declaration)
+        }
+        set_last_ty(st, result)
+        return "(call " + intrinsic + " " + receiver + ")"
     }
     let result_ty = if empty { 2 } else { 0 }
     set_last_ty(st, result_ty)
@@ -310,8 +325,10 @@ fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: Str
     }
     if qualifier == HIR_REF_MUT || root == HIR_REF_MUT || !receiver_starts_with_binding(value) { return }
     if !receiver_place_mutable(st, value) {
+        let binding = operand_binding(st, value, true)
+        let owner = if binding >= 0 { token_text(st, ivec_get(st.var_positions, binding)) } else { "owner" }
         report_error_at(st, pos, "E0203", "`mut self` method `" + name +
-            "` requires a mutable receiver; declare the binding with `let mut` or use a mutable field place")
+            "` requires a mutable receiver; declare `let mut " + owner + "` or pass `mut " + owner + "`")
     }
 }
 
@@ -321,8 +338,8 @@ fn container_call(st: CompilerState, id: i64, receiver: String, args: String) ->
     return "(call " + name + " " + receiver + args + ")"
 }
 
-fn receiver_moves(moves: i64, name: String) -> bool {
-    return ivec_get(moves, 0) != 0 || str_eq(name, "destroy")
+fn receiver_moves(moves: i64) -> bool {
+    return ivec_get(moves, 0) != 0
 }
 
 fn option_payload_type(st: CompilerState, ty: i64) -> i64 {
@@ -525,6 +542,20 @@ fn assignment_kind(st: CompilerState) -> i64 {
     return 0
 }
 
+fn discard_operand(st: CompilerState, pos: i64, value: String, ty: i64) -> String {
+    if linear_obligation(st, ty) == FLOW_AFFINE {
+        check_must_use(st, pos, must_use_annotation(st, value, ty))
+        if requires_manual_consumption(st, ty) {
+            report_error_at(st, pos, "E0709", "implement Drop or explicitly consume `@unique` resource")
+            return value
+        }
+        flow_value_use(st, pos, value, ty, 2)
+        return drop_in_place(st, pos, ty, value)
+    }
+    check_discard(st, pos, value, ty)
+    return value
+}
+
 fn check_discard(st: CompilerState, pos: i64, value: String, ty: i64) {
     let annotation = must_use_annotation(st, value, ty)
     check_must_use(st, pos, annotation)
@@ -688,7 +719,11 @@ fn specialize_function(st: CompilerState, pos: i64, name: String, template: i64,
     }
     let saved_scope: i64 = read_state_cell(st.policy_scope)
     write_state_cell(st.policy_scope, ivec_get(template, 7))
+    // Ordinary templates do not belong to the caller's trait implementation.
+    let caller_impl = read_state_cell(st.active_impl)
+    write_state_cell(st.active_impl, 0)
     let specialized: i64 = register_signature(st, ivec_get(template, 0), mangled, signature, parameters, args, depth + 1, ivec_get(template, 6))
+    write_state_cell(st.active_impl, caller_impl)
     write_state_cell(st.policy_scope, saved_scope)
     return specialized
 }
@@ -745,7 +780,7 @@ fn format_template_call(st: CompilerState, pos: i64, ty: i64, operands: i64, nam
     let value: String = svec_get(values, index)
     let method: i64 = container_method(st, pos, value, owner, name)
     if method < 0 || !has_receiver(st, method) || ivec_len(fn_param_types(st, method)) != 1 ||
-        fn_ret(st, method) != 1 || container_mut_receiver(st, method) || receiver_moves(ivec_get(st.fn_moves, method), name) {
+        fn_ret(st, method) != 1 || container_mut_receiver(st, method) || receiver_moves(ivec_get(st.fn_moves, method)) {
         return ty
     }
     let _ok: bool = validate_container_method(st, pos, method, name, owner, 1)
@@ -792,7 +827,7 @@ fn builder_finish(st: CompilerState, pos: i64, builder: i64, owner: i64) -> Stri
         if slot >= 0 {
             if meta_binding_index(st, slot, 5) != 0 { initialized = true }
         }
-        if !initialized && str_eq(package_name(st, pos), "std.config") && meta_field_has_default(st, owner, i) {
+        if !initialized && str_eq(package_name(st, pos), "x.config") && meta_field_has_default(st, owner, i) {
             let vm = comptime_vm(st)
             let value = comptime_field_default(vm, owner, i, 0)
             buf_push_str(out, " " + svec_get(names, i) + "=" + comptime_kir_value(st, pos, value.ty, value, 0))

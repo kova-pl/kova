@@ -1,10 +1,10 @@
-import std.bytes.{Bytes, ByteBuffer}
+import std.bytes.{Bytes}
 import std.collections
 import std.err.{AnyError}
 import std.mem
 
 enum Payload {
-    Records(Vec[String], ByteBuffer),
+    Records(Vec[String], Bytes),
     Empty,
 }
 
@@ -13,7 +13,7 @@ struct Dto {
     title: Option[String],
 }
 
-fn read_bytes(buffer: ByteBuffer) -> Result[String, AnyError] {
+fn read_bytes(buffer: Bytes) -> Result[String, AnyError] {
     match buffer.to_str() {
         Ok(text) => Ok(text),
         Err(_) => Err(AnyError.msg("byte buffer is invalid")),
@@ -25,14 +25,14 @@ fn fail(message: String) -> Result[void, AnyError] {
 }
 
 fn main() -> i64 {
-    let scratch = MutIsland[i64].create_with_budget(65536, 0)
-    let parent = MutIsland[i64].create_with_budget(65536, 0)
+    let scratch = MutIsland[i64].create_with_budget(ByteSize.b(65536), 0)
+    let parent = MutIsland[i64].create_with_budget(ByteSize.b(65536), 0)
     let answer = parent.with_mut(|root: ref mut i64| -> i64 {
         let result = scratch.with_mut(|_: ref mut i64| -> Result[Dto, AnyError] {
             let long = "allocated in scratch: " + "a second long fragment"
             let values = Vec[String].new()
             values.push(long)
-            let buffer: ByteBuffer = match Bytes.from_str(long) {
+            let buffer: Bytes = match Bytes.from_str(long) {
                 Ok(bytes) => bytes,
                 Err(_) => { return Err(AnyError.msg("could not allocate byte buffer")) },
             }
@@ -44,19 +44,19 @@ fn main() -> i64 {
         })
         let dto = match result {
             Ok(value) => value,
-            Err(error) => { error.destroy(); scratch.destroy(); return 1 },
+            Err(error) => { error.drop(); scratch.drop(); return 1 },
         }
         let error = scratch.with_mut(|tmp: ref mut i64| -> Result[void, AnyError] {
             let message = "cold error message from " + "the short-lived arena"
             try fail(message)
             return Ok(void)
         })
-        scratch.destroy()
+        scratch.drop()
         match error {
             Ok(_) => { return 1 },
             Err(value) => {
                 assert_msg(value.root_message() == "cold error message from the short-lived arena", "cold error survives")
-                value.destroy()
+                value.drop()
             },
         }
         let expected = "allocated in scratch: a second long fragment"
@@ -67,14 +67,14 @@ fn main() -> i64 {
                 assert_msg(values.index_get(0) == expected, "deep copied Vec[String]")
                 match read_bytes(buffer) {
                     Ok(text) => { assert_msg(text == expected, "copied binary buffer") },
-                    Err(value) => { value.destroy(); return 2 },
+                    Err(value) => { value.drop(); return 2 },
                 }
             },
             Payload.Empty => { return 3 },
         }
         return 42
     })
-    parent.destroy()
+    parent.drop()
     assert_eq(answer, 42)
     println("modal evacuation PASS")
     return 0
