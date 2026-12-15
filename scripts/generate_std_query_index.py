@@ -13,6 +13,7 @@ import tempfile
 from std_visibility import PRIVATE_STD
 from audit_std_core_boundaries import keel_imports, mask_keel_source
 from generate_std_capability_index import EXPERIMENTAL_PACKAGE, import_paths, signatures_in_module
+from check_diagnostic_registry import parse_registry
 
 
 CARD_LIMIT = 450
@@ -95,6 +96,8 @@ class Export:
     experimental: bool = False
     unique: bool = False
     annotations: tuple[str, ...] = ()
+    cost_tags: tuple[str, ...] = ()
+    complexity: str = ""
 
     def render_signature(self, prefix=""):
         return " ".join((*self.annotations, prefix + self.declaration))
@@ -210,17 +213,32 @@ def scan_exports(source, masked, file=""):
     owner = trait = ""
     fields = False
     attributes = []
+    cost_tags = []
+    complexity = ""
     while match := TOKEN.search(masked, index):
         index = match.end()
         if match["attribute"]:
             if match[0] in {"@io", "@pure", "@unsafe", "@must_use", "@unique"}:
                 attributes.append(match[0])
+            if match[0] in {"@io", "@pure", "@unsafe", "@no_alloc", "@no_suspend", "@view"}:
+                cost_tags.append(match[0])
             internal |= match[0] == "@internal"
             experimental |= match[0] == "@experimental"
             suffix = re.match(r"\s*\(", masked[index:])
             if suffix:
                 end = balanced_end(masked, index + suffix.end() - 1)
+                raw_args = source[index + suffix.end():end - 1]
                 hidden |= match[0] == "@doc" and masked[index + suffix.end():end - 1].strip() == "hidden"
+                if match[0] == "@complexity":
+                    steps_m = re.search(r'steps\s*:\s*"([^"]+)"', raw_args)
+                    if steps_m:
+                        complexity = steps_m.group(1).strip()
+                    alloc_m = re.search(r'max_allocs\s*:\s*(\d+)', raw_args)
+                    if alloc_m:
+                        if int(alloc_m.group(1)) == 0:
+                            cost_tags.append("@no_alloc")
+                        else:
+                            cost_tags.append("@bounded_alloc")
                 index = end
             continue
         if match[0] == "impl" and not owner:
@@ -257,7 +275,8 @@ def scan_exports(source, masked, file=""):
                     signature = signature.removeprefix("pub ").removeprefix("fn ")
                 exports.add(Export(owner, name, "method" if owner else kind, signature, trait, file,
                                    source.count("\n", 0, match.start()) + 1, experimental, "@unique" in attributes,
-                                   tuple(attributes) if kind == "fn" else ()))
+                                   tuple(attributes) if kind == "fn" else (),
+                                   tuple(dict.fromkeys(cost_tags)), complexity))
                 if masked[end:end + 1] == "{":
                     if kind == "enum":
                         exports.update(enum_variants(source, masked, end, name, file))
@@ -266,6 +285,8 @@ def scan_exports(source, masked, file=""):
                         owner, trait = name, "" if fields else name
                         index += 1
         attributes.clear()
+        cost_tags.clear()
+        complexity = ""
         internal = False
         hidden = False
         experimental = False
@@ -418,6 +439,39 @@ def type_card(symbol, export, members, import_line, example=None, preferred=""):
     return card, [m.signature for m in candidates], fields, primary
 
 
+def encode_cost(export, primary=None):
+    tags = set(export.cost_tags)
+    complexity = export.complexity
+    if primary is not None:
+        tags.update(primary.cost_tags)
+        if not complexity:
+            complexity = primary.complexity
+    alloc = ""
+    if "@no_alloc" in tags:
+        alloc = "0"
+    elif "@bounded_alloc" in tags or export.name.startswith(("Bounded", "Inline", "Fixed", "Bitpack")):
+        alloc = "b"
+    elif "@view" in tags:
+        alloc = "z"
+    suspend = ""
+    if "@no_suspend" in tags:
+        suspend = "0"
+    elif "@io" in tags:
+        suspend = "m"
+    elif "@pure" in tags:
+        suspend = "0"
+    effects = ""
+    if "@pure" in tags:
+        effects += "p"
+    if "@io" in tags:
+        effects += "i"
+    if "@unsafe" in tags:
+        effects += "u"
+    if not (alloc or suspend or effects or complexity):
+        return ""
+    return f"{alloc}|{suspend}|{effects}|{complexity}"
+
+
 def result(module, export, members=(), example=None, preferred="", imported=None):
     name = export.owner or export.name
     symbol = f"{module}.{name}"
@@ -427,6 +481,7 @@ def result(module, export, members=(), example=None, preferred="", imported=None
            "file": export.file, "line": export.line}
     row["_ownership"] = ("unique" if export.unique else "shared_handle" if name in
                          {"SharedBuffer", "Channel", "Mutex", "RwLock", "TaskMgr"} else "value")
+    primary = None
     if export.kind in {"struct", "enum", "trait"}:
         row["card"], row["_members"], row["_fields"], primary = type_card(
             symbol, export, members, import_line, example, preferred)
@@ -436,6 +491,9 @@ def result(module, export, members=(), example=None, preferred="", imported=None
         row.update(signature=export.signature, **{"import": import_line})
         if export.owner:
             row.update(symbol=f"{symbol}.{export.name}", owner=name, trait=export.trait or None)
+    cost_code = encode_cost(export, primary)
+    if cost_code:
+        row["_cost"] = cost_code
     return row
 
 
@@ -599,6 +657,53 @@ def build_rows(root):
 
 CONSTRAINTS = ("zero_copy", "no_alloc", "bounded", "atomic")
 HAN = re.compile(r"[\u3400-\u9fff]+")
+DIAGNOSTIC_BILINGUAL_TERMS = {
+    "E0101": "syntax parse token expected 语法 解析 期望",
+    "E0120": "expected type syntax 缺少 类型 语法",
+    "E0121": "legacy error union result syntax 旧语法 错误联合 返回值",
+    "E0200": "duplicate type definition 重复 类型 定义",
+    "E0201": "duplicate symbol definition 重复 符号 定义",
+    "E0202": "type mismatch unknown type generic arity 类型 不匹配 未知类型 泛型 参数",
+    "E0225": "c struct field ffi layout 结构体 字段 布局",
+    "E0700": "retired value annotation struct pure 废弃 注解 纯值",
+    "E0702": "retired context_value capability explicit 废弃 上下文 能力 显式传递",
+    "E0712": "borrow escape view lifetime owner mutation slice 借用 逃逸 视图 生命周期 所有者 切片",
+    "E0716": "view field enum struct storage 视图 字段 枚举 存储",
+    "E0725": "retired may_suspend no_suspend suspendable 废弃 挂起 注解 协程",
+    "E0801": "annotation target invalid 注解 目标 无效",
+    "E0802": "duplicate conflicting annotation 重复 冲突 注解",
+    "E0803": "annotation argument invalid 注解 参数 错误",
+    "E0813": "comptime quota overflow bounds division zero 编译期 溢出 越界 除零",
+    "E0815": "wire descriptor layout metadata annotation 布局 元数据 注解",
+    "E0925": "internal private import package boundary std.internal 内部 私有 导入 边界 禁止",
+    "E0935": "invariant seal ownership hir 不变量 所有权 封闭",
+    "E0943": "scoped mutable callback escape overlap suspend 作用域 可变 回调 逃逸 挂起",
+    "W0101": "unused import remove 未使用 导入 清理",
+    "W0102": "unused variable binding 未使用 变量 绑定",
+    "W0103": "unused mut mutable constant 可变 常量 警告",
+    "W0104": "dead code unreachable helper 死代码 未使用 函数",
+    "W0105": "unreachable code after return 不可达 代码",
+    "KOV-PERF-001": "large parameter copy hot path reference 大参数 拷贝 热路径 引用 性能",
+    "KOV-PERF-002": "large return copy hot path caller storage 大返回值 拷贝 热路径 性能",
+    "KOV-PERF-003": "large pointer copy raw load fields 大指针 拷贝 字段 性能",
+}
+DIAGNOSTIC_RELATED = {
+    "E0121": ["err.anyerror_context"],
+    "E0712": ["io.memory_writer", "std.mem.SharedBuffer"],
+    "E0925": ["std.collections"],
+    "E0943": ["sync.mutex_with_lock"],
+    "KOV-PERF-001": ["io.memory_writer"],
+}
+
+
+def recipe_cost_code(tags, code):
+    alloc = "0" if "no_alloc" in tags else "b" if "bounded" in tags else "z" if "zero_copy" in tags else ""
+    has_io = any(mod in code for mod in ("std.fs.", "std.net.", "std.http.", "std.task.", "std.sync.", "x.resilience."))
+    suspend = "m" if has_io else "0" if ("no_alloc" in tags or "zero_copy" in tags) else ""
+    effects = "i" if any(mod in code for mod in ("std.fs.", "std.net.", "std.http.", "std.task.")) else ""
+    if not (alloc or suspend or effects):
+        return ""
+    return f"{alloc}|{suspend}|{effects}|"
 
 
 def intent_terms(text):
@@ -618,9 +723,12 @@ def recipe_index(root, rows, sdk):
         ownership, movement, failure, *tags = contract_text.split()
         if "p:" + name in directory or f'@test("{name}")' not in code or "std.obs.Counter" in code:
             raise ValueError(f"Invalid recipe: {name}")
+        full_code = "package main" + code
+        cost_code = recipe_cost_code(tags, full_code)
+        recipe_contract = [ownership, movement, failure] + ([cost_code] if cost_code else [])
         row = {"symbol": name, "id": name, "kind": "recipe", "constraints": tags,
                "stability": "x" if name.startswith("x.") else "stable",
-               "_contract": [ownership, movement, failure], "_code": "package main" + code}
+               "_contract": recipe_contract, "_code": full_code}
         directory["p:" + name] = [row]
         mask = sum(1 << CONSTRAINTS.index(tag) for tag in tags)
         documents.append((name, mask, (name, terms, " ".join(tags))))
@@ -635,10 +743,52 @@ def recipe_index(root, rows, sdk):
     for name, row in sorted(symbols.items(), key=lambda pair: rank(pair[1])):
         short = name.rsplit(".", 1)[1]
         documents.append((name.lower(), 0, (short + " " + short.lower(), " ".join(aliases[name]), row["module"])))
+    diag_start = len(documents)
+    registry_path = root / "compiler/diagnostics/registry.kova"
+    if registry_path.is_file():
+        rules = parse_registry(registry_path.read_text(encoding="utf-8"))
+        for code, rule in sorted(rules.items()):
+            if rule.get("status") != "active":
+                continue
+            key = code.lower()
+            slug = rule["slug"]
+            rendered = (f"{slug} [{rule['category']}]\n"
+                        f"invariant: {rule['invariant']}\n"
+                        f"wrong: {rule['wrong']}\n"
+                        f"right: {rule['right']}\n")
+            diag_row = {
+                "symbol": code, "id": code, "kind": "diagnostic",
+                "code": code, "slug": slug, "category": rule["category"],
+                "invariant": rule["invariant"], "wrong": rule["wrong"], "right": rule["right"],
+                "stability": "stable",
+                "_contract": [rule["category"], "machine" if rule.get("machine_applicable") else "manual",
+                              "agent_deny" if rule.get("agent_deny") else "diagnostic"],
+                "_code": rendered,
+            }
+            if code in DIAGNOSTIC_RELATED:
+                diag_row["related"] = DIAGNOSTIC_RELATED[code]
+            directory["x:" + key] = [diag_row]
+            slug_key = slug.lower()
+            if slug_key != key and ("x:" + slug_key) not in directory:
+                directory["x:" + slug_key] = [diag_row]
+            bilingual = DIAGNOSTIC_BILINGUAL_TERMS.get(code, "")
+            # Index curated bilingual diagnostics + exact code/slug in BM25F.
+            if bilingual or code in DIAGNOSTIC_RELATED:
+                documents.append((key, 0, (code + " " + slug, bilingual,
+                                           rule["invariant"] + " " + rule["wrong"])))
+            else:
+                documents.append((key, 0, (code + " " + slug, "", "")))
     postings = defaultdict(list)
     descriptors = []
-    # BM25F field lengths are normalized separately for recipes and symbols.
-    for start, group in ((0, documents[:recipe_count]), (recipe_count, documents[recipe_count:])):
+    # BM25F field lengths are normalized separately for recipes, symbols, and diagnostics.
+    groups = [
+        (0, documents[:recipe_count]),
+        (recipe_count, documents[recipe_count:diag_start]),
+        (diag_start, documents[diag_start:]),
+    ]
+    for start, group in groups:
+        if not group:
+            continue
         fields = [[Counter(intent_terms(text)) for text in doc[2]] for doc in group]
         means = [max(1, sum(sum(f.values()) for f in column) / len(group)) for column in zip(*fields)]
         df = Counter(term for doc in fields for term in set().union(*doc))
@@ -651,9 +801,12 @@ def recipe_index(root, rows, sdk):
                 score = round(100 * idf * 2.2 * tf / (1.2 + tf))
                 if number < recipe_count:
                     score *= 6
+                elif number >= diag_start:
+                    score *= 3
                 postings[term].append(f"{number}:{score}")
     directory["n:docs"] = ",".join(descriptors)
     directory["n:recipes"] = str(recipe_count)
+    directory["n:diags"] = str(diag_start)
     for term, hits in postings.items():
         directory["w:" + term] = ",".join(hits)
     return index_bytes(directory, sdk)
@@ -666,8 +819,11 @@ def contract(row):
     movement = ("move" if re.search(r"\bmove ", signature) else
                 "borrow" if "self" in signature or "[]" in signature or "mut " in signature else "copy")
     returns = signature.rpartition(" -> ")[2] if " -> " in signature else ""
-    return [row.get("_ownership", "value"), movement,
+    base = [row.get("_ownership", "value"), movement,
             returns if returns.startswith(("Result[", "Option[")) else "infallible"]
+    if row.get("_cost"):
+        base.append(row["_cost"])
+    return base
 
 
 def index_bytes(rows, version):
@@ -677,10 +833,10 @@ def index_bytes(rows, version):
     directory = []
     spans = {}
     for key, rows_at_key in sorted(rows.items()):
-        if not (re.fullmatch(r"[a-z]:[A-Za-z0-9_. ]+", key) or (key.startswith("w:") and HAN.fullmatch(key[2:]))):
+        if not (re.fullmatch(r"[a-z]:[A-Za-z0-9_. -]+", key) or (key.startswith("w:") and HAN.fullmatch(key[2:]))):
             raise ValueError(f"Invalid unescaped ASCII directory key: {key!r}")
         if isinstance(rows_at_key, str):
-            if not re.fullmatch(r"[A-Za-z0-9_.,:]+", rows_at_key):
+            if not re.fullmatch(r"[A-Za-z0-9_.,:-]+", rows_at_key):
                 raise ValueError(f"Invalid suggestion list for {key}")
             directory.append(f'{encoded(key)}:{encoded(rows_at_key)}')
             continue

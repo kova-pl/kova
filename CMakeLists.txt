@@ -2228,6 +2228,7 @@ add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_ko
     DEPENDS "${_kova_query_script}" ${_kova_query_inputs}
         scripts/std_visibility.py scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
         contracts/std_core_manifest.json compiler/kova_s1.kova compiler/parser.kova compiler/query_fingerprints.kova
+        compiler/diagnostics/registry.kova scripts/check_diagnostic_registry.py
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     VERBATIM
     COMMENT "Generating the offline std query index and doc-tests")
