@@ -239,7 +239,7 @@ fn find_impl_signature(st: CompilerState, entry: i64, name: String, id: i64) -> 
         let mut i: i64 = 0
         while i < ivec_len(methods) {
             let method: i64 = ivec_get(methods, i)
-            if str_eq(token_text(st, ivec_get(method, 0)), name) {
+            if str_eq(token_text(token_buffer_of(st), ivec_get(method, 0)), name) {
                 let _signature: i64 = ivec_push(result, ivec_get(method, 2))
                 let _flags: i64 = ivec_push(result, ivec_get(method, 1))
                 break
@@ -251,13 +251,13 @@ fn find_impl_signature(st: CompilerState, entry: i64, name: String, id: i64) -> 
 }
 
 fn impl_has_local_owner(st: CompilerState, pos: i64, trait_ty: i64, owner: i64) -> bool {
-    let current_package: i64 = token_package(st, pos)
-    if same_package(st, current_package, token_package(st, ivec_get(aggregate_entry(st, trait_ty), 0))) {
+    let current_package: i64 = token_package(source_snapshot_of(st), pos)
+    if same_package(source_snapshot_of(st), current_package, token_package(source_snapshot_of(st), ivec_get(aggregate_entry(st, trait_ty), 0))) {
         return true
     }
     let kind: i64 = aggregate_kind(st, owner)
     return kind >= 1 && kind <= 3 &&
-        same_package(st, current_package, token_package(st, ivec_get(aggregate_entry(st, owner), 0)))
+        same_package(source_snapshot_of(st), current_package, token_package(source_snapshot_of(st), ivec_get(aggregate_entry(st, owner), 0)))
 }
 
 fn new_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, parameters: i64, body: i64, specialized: i64) -> i64 {
@@ -282,7 +282,7 @@ fn new_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, parame
 }
 
 fn valid_drop_owner(st: CompilerState, pos: i64, trait_ty: i64, owner: i64) -> bool {
-    if trait_ty != builtin_drop_trait(st) { return true }
+    if trait_ty != builtin_drop_trait(helper_needs_of(st)) { return true }
     let kind = aggregate_kind(st, owner)
     if kind >= 1 && kind <= 3 && has_decl_flag(ivec_get(aggregate_entry(st, owner), 7), 4) {
         return true
@@ -309,14 +309,14 @@ fn register_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, p
     }
     if lookup_trait_impl(st, trait_ty, owner) != 0 ||
         imported_impl(st, bmeta_impl_identity(st, trait_ty), bmeta_impl_identity(st, owner)) != 0 {
-        record_trait_conflict(st, pos, trait_ty, owner)
+        record_trait_conflict(impl_index_of(st), pos, trait_ty, owner)
         return -1
     }
     let mut i: i64 = 0
     while i < ivec_len(impl_index_of(st).trait_implementations) {
         let entry: i64 = ivec_get(impl_index_of(st).trait_implementations, i)
         if ivec_get(entry, 1) == trait_ty && unify_impl_patterns(st, ivec_new(), owner, ivec_get(entry, 2)) {
-            record_trait_conflict(st, pos, trait_ty, owner)
+            record_trait_conflict(impl_index_of(st), pos, trait_ty, owner)
             return -1
         }
         i += 1
@@ -359,7 +359,7 @@ fn trait_impl_head(st: CompilerState, pos: i64) -> bool {
     while ivec_get(token_buffer_of(st).tok_kinds, next) == TOK_DOT && ivec_get(token_buffer_of(st).tok_kinds, next + 1) == TOK_IDENT {
         next += 2
     }
-    return token_text(st, next) == "for"
+    return token_text(token_buffer_of(st), next) == "for"
 }
 
 fn collect_metadata_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, parameters: i64) -> i64 {
@@ -373,7 +373,7 @@ fn collect_metadata_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner
     let existing = lookup_trait_impl(st, trait_ty, owner)
     if existing == 0 { return new_trait_impl(st, pos, trait_ty, owner, parameters, cur_pos(st), 0) }
     if svec_get(token_buffer_of(st).tok_files, ivec_get(existing, 0)) == svec_get(token_buffer_of(st).tok_files, pos) { return existing }
-    record_trait_conflict(st, pos, trait_ty, owner)
+    record_trait_conflict(impl_index_of(st), pos, trait_ty, owner)
     return -1
 }
 
@@ -409,8 +409,8 @@ fn collect_impl(st: CompilerState) -> bool {
     }
     let mut implementation: i64 = 0
     if trait_ty >= 0 {
-        implementation = if metadata_declaration(st, pos) &&
-            (trait_ty == builtin_drop_trait(st) || qualified_package(st, token_package(st, pos))) {
+        implementation = if metadata_declaration(token_buffer_of(st), pos) &&
+            (trait_ty == builtin_drop_trait(helper_needs_of(st)) || qualified_package(st, token_package(source_snapshot_of(st), pos))) {
             collect_metadata_trait_impl(st, pos, trait_ty, owner, 0)
         } else { register_trait_impl(st, pos, trait_ty, owner, 0) }
         if implementation < 0 {
@@ -451,7 +451,7 @@ fn collect_impl_members(st: CompilerState, owner: i64, implementation: i64) -> b
         let external: bool = consume_kw(st, "extern")
         let mut abi: i64 = 0
         if external {
-            if implementation != 0 && !metadata_declaration(st, cur_pos(st)) {
+            if implementation != 0 && !metadata_declaration(token_buffer_of(st), cur_pos(st)) {
                 report_error_at(st, cur_pos(st), "E0101", "expected a C ABI declaration in an inherent impl")
                 return false
             }
@@ -534,7 +534,7 @@ fn collect_symbolic_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner
     if owner < 0 || !expect_kind(st, 123, "`{` before generic trait impl members") {
         return false
     }
-    let entry = if metadata_declaration(st, pos) && trait_ty == builtin_drop_trait(st) {
+    let entry = if metadata_declaration(token_buffer_of(st), pos) && trait_ty == builtin_drop_trait(helper_needs_of(st)) {
         collect_metadata_trait_impl(st, pos, trait_ty, owner, parameters)
     } else { register_trait_impl(st, pos, trait_ty, owner, parameters) }
     if entry < 0 {
@@ -569,7 +569,7 @@ fn collect_symbolic_impl_methods(st: CompilerState, entry: i64, owner: i64) -> b
             continue
         }
         let name_pos: i64 = cur_pos(st) + 1
-        let name: String = token_text(st, name_pos)
+        let name: String = token_text(token_buffer_of(st), name_pos)
         if !consume_kw(st, "fn") || !expect_kind(st, 1, "a trait impl method name") { return false }
         let member = lookup_member(st, trait_ty, name)
         if member < 0 || ivec_get(find_impl_signature(st, entry, name, -1), 0) != 0 {
@@ -577,7 +577,7 @@ fn collect_symbolic_impl_methods(st: CompilerState, entry: i64, owner: i64) -> b
         } else if has_decl_flag(trait_method_flags(st, trait_ty, member), DECL_INTERNAL) {
             flags = add_decl_flag(flags, DECL_INTERNAL)
         }
-        if trait_ty == builtin_drop_trait(st) && has_decl_flag(ivec_get(aggregate_entry(st, owner), 7), 16) {
+        if trait_ty == builtin_drop_trait(helper_needs_of(st)) && has_decl_flag(ivec_get(aggregate_entry(st, owner), 7), 16) {
             flags = add_decl_flag(flags, 16)
         }
         check_error_manager_decide(st, trait_ty, name_pos, flags)

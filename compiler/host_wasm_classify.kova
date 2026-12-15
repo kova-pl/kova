@@ -622,13 +622,13 @@ pub struct HwsSourceImports { pub package: String, pub imports: Vec[HwsSourceImp
 
 fn hws_import_ident(st: CompilerState, at: i64) -> bool {
     if ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_IDENT { return false }
-    let word = token_text(st, at)
+    let word = token_text(token_buffer_of(st), at)
     return keyword_kind(word) == TOK_IDENT && word != "test" && word != "fuzz" && word != "bench"
 }
 
-fn hws_skip_semis(st: CompilerState, start: i64) -> i64 {
+fn hws_skip_semis(domain: FrontendTokenBuffer, start: i64) -> i64 {
     let mut at = start
-    while ivec_get(token_buffer_of(st).tok_kinds, at) == TOK_SEMI { at += 1 }
+    while ivec_get(domain.tok_kinds, at) == TOK_SEMI { at += 1 }
     return at
 }
 
@@ -649,7 +649,7 @@ fn hws_skip_annotations(st: CompilerState, start: i64) -> i64 {
                 at += 1
             }
         }
-        at = hws_skip_semis(st, at)
+        at = hws_skip_semis(token_buffer_of(st), at)
     }
     return at
 }
@@ -663,7 +663,7 @@ fn hws_import_path(st: CompilerState, start: i64, allow_selection: bool) -> Opti
     while true {
         if !hws_import_ident(st, at) { return None }
         if at != start { buf_push_str(out, ".") }
-        buf_push_str(out, token_text(st, at))
+        buf_push_str(out, token_text(token_buffer_of(st), at))
         at += 1
         if ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_DOT { break }
         at += 1
@@ -671,7 +671,7 @@ fn hws_import_path(st: CompilerState, start: i64, allow_selection: bool) -> Opti
             at += 1
             while hws_import_ident(st, at) {
                 at += 1
-                if token_text(st, at) == "as" {
+                if token_text(token_buffer_of(st), at) == "as" {
                     if !hws_import_ident(st, at + 1) { return None }
                     at += 2
                 }
@@ -683,19 +683,19 @@ fn hws_import_path(st: CompilerState, start: i64, allow_selection: bool) -> Opti
             break
         }
     }
-    if allow_selection && token_text(st, at) == "as" {
+    if allow_selection && token_text(token_buffer_of(st), at) == "as" {
         if !hws_import_ident(st, at + 1) { return None }
         at += 2
     }
     return Some(HwsImportPath { name: buf_as_str(out) + "", next: at })
 }
 
-fn hws_balanced(st: CompilerState, start: i64) -> bool {
+fn hws_balanced(domain: FrontendTokenBuffer, start: i64) -> bool {
     let closes = Vec[i64].new()
     defer closes.drop()
     let mut at = start
-    while ivec_get(token_buffer_of(st).tok_kinds, at) != TOK_EOF {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, at)
+    while ivec_get(domain.tok_kinds, at) != TOK_EOF {
+        let kind = ivec_get(domain.tok_kinds, at)
         at += 1
         if kind == TOK_LPAREN { closes.push(TOK_RPAREN) }
         else if kind == TOK_LBRACKET { closes.push(TOK_RBRACKET) }
@@ -718,30 +718,30 @@ fn hws_lazy_start(src: String, offset: i64) -> i64 {
 }
 
 fn hws_scan_import_tokens(st: CompilerState, src: String, imports: Vec[HwsSourceImport]) -> Option[String] {
-    let mut at = hws_skip_semis(st, 0)
+    let mut at = hws_skip_semis(token_buffer_of(st), 0)
     let annotated = hws_skip_annotations(st, at)
     if annotated < 0 { return None }
-    if token_text(st, annotated) == "package" { at = annotated }
+    if token_text(token_buffer_of(st), annotated) == "package" { at = annotated }
     let mut package = ""
-    if token_text(st, at) == "package" {
+    if token_text(token_buffer_of(st), at) == "package" {
         let Some(path) = hws_import_path(st, at + 1, false) else { return None }
         package = path.name
-        at = hws_skip_semis(st, path.next)
+        at = hws_skip_semis(token_buffer_of(st), path.next)
     }
     let mut lazy_at = 0
-    while token_text(st, at) == "import" {
+    while token_text(token_buffer_of(st), at) == "import" {
         let Some(path) = hws_import_path(st, at + 1, true) else { return None }
         let import_offset = ivec_get(token_buffer_of(st).tok_offsets, at)
         let is_lazy = lazy_at < ivec_len(token_buffer_of(st).lazy_import_positions) && ivec_get(token_buffer_of(st).lazy_import_positions, lazy_at) == at
         if is_lazy { lazy_at += 1 }
         imports.push(HwsSourceImport {
             target: path.name, start: if is_lazy { hws_lazy_start(src, import_offset) } else { import_offset },
-            end: ivec_get(token_buffer_of(st).tok_offsets, path.next - 1) + token_text(st, path.next - 1).len(),
-            import_offset: import_offset, line: token_line(st, at),
+            end: ivec_get(token_buffer_of(st).tok_offsets, path.next - 1) + token_text(token_buffer_of(st), path.next - 1).len(),
+            import_offset: import_offset, line: token_line(token_buffer_of(st), at),
         })
-        at = hws_skip_semis(st, path.next)
+        at = hws_skip_semis(token_buffer_of(st), path.next)
     }
-    if !hws_balanced(st, at) { return None }
+    if !hws_balanced(token_buffer_of(st), at) { return None }
     return Some(package)
 }
 

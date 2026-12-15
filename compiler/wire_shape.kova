@@ -34,12 +34,12 @@ fn wire_direction_name(direction: i64) -> String {
 fn wire_json_string(st: CompilerState, entry: i64, name: String) -> String {
     let pos = annotation_arg(st, entry, name)
     if pos < 0 || ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_STR { return "" }
-    return template_text(token_text(st, pos))
+    return template_text(token_text(token_buffer_of(st), pos))
 }
 
 fn wire_json_flag(st: CompilerState, entry: i64, name: String) -> bool {
     let pos = annotation_arg(st, entry, name)
-    return pos >= 0 && str_eq(token_text(st, pos), "true")
+    return pos >= 0 && str_eq(token_text(token_buffer_of(st), pos), "true")
 }
 
 fn wire_type_annotation(st: CompilerState, ty: i64) -> i64 {
@@ -89,7 +89,7 @@ fn wire_member(st: CompilerState, owner: i64, index: i64, direction: i64) -> Wir
             aliases = svec_new()
             let mut pos = start + 1
             while ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_STR {
-                let _alias = svec_push(aliases, template_text(token_text(st, pos)))
+                let _alias = svec_push(aliases, template_text(token_text(token_buffer_of(st), pos)))
                 pos += 1
                 if ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_COMMA { break }
                 pos += 1
@@ -118,7 +118,7 @@ fn wire_member_indices(st: CompilerState, ty: i64, direction: i64) -> i64 {
     let mut i = 0
     while i < svec_len(member_names(st, ty)) {
         if aggregate_kind(st, ty) == AGG_ENUM || meta_field_is_pub(st, ty, i) ||
-            ((!metadata_declaration(st, meta_field_position(st, ty, i)) && wire_transparent(st, ty)) ||
+            ((!metadata_declaration(token_buffer_of(st), meta_field_position(st, ty, i)) && wire_transparent(st, ty)) ||
                 annotation_named(st, meta_field_position(st, ty, i), "json") != 0) {
             let _entry = ivec_push(indices, i)
         }
@@ -271,7 +271,7 @@ fn comptime_wire_shape(vm: ComptimeVM, pos: i64, ty: i64, direction: i64) -> Com
         comptime_fail(vm, pos, "E0815", "import std.meta to use WireShape values")
         return comptime_void()
     }
-    meta_record_reflection(st, ty)
+    meta_record_reflection(helper_needs_of(st), ty)
     let indices = wire_member_indices(st, ty, direction)
     let node = comptime_alloc(vm, pos, COMPTIME_NODE_STRUCT, shape, 0, 5)
     comptime_elem_set(st, node, 0, comptime_value(TY_STRING, 0, wire_direction_name(direction)))
@@ -349,7 +349,7 @@ fn validate_wire_aliases(st: CompilerState, start: i64, end: i64) -> bool {
         ivec_get(token_buffer_of(st).tok_kinds, end - 1) != TOK_RBRACKET { return false }
     let mut i = start + 1
     while i < end - 1 {
-        if ivec_get(token_buffer_of(st).tok_kinds, i) != TOK_STR || str_eq(token_text(st, i), "") { return false }
+        if ivec_get(token_buffer_of(st).tok_kinds, i) != TOK_STR || str_eq(token_text(token_buffer_of(st), i), "") { return false }
         i += 1
         if i < end - 1 {
             if ivec_get(token_buffer_of(st).tok_kinds, i) != TOK_COMMA { return false }
@@ -360,7 +360,7 @@ fn validate_wire_aliases(st: CompilerState, start: i64, end: i64) -> bool {
 }
 
 fn validate_wire_annotation(st: CompilerState, entry: i64, target: String) {
-    let args = annotation_arguments(st, entry)
+    let args = annotation_arguments(token_buffer_of(st), entry)
     let field = str_eq(target, "field")
     let variant = str_eq(target, "variant")
     let structure = str_eq(target, "struct")
@@ -370,8 +370,8 @@ fn validate_wire_annotation(st: CompilerState, entry: i64, target: String) {
         let label = ivec_get(arg, 0)
         let start = ivec_get(arg, 1)
         let end = ivec_get(arg, 2)
-        let name = if label >= 0 { token_text(st, label) } else { "" }
-        let value = token_text(st, start)
+        let name = if label >= 0 { token_text(token_buffer_of(st), label) } else { "" }
+        let value = token_text(token_buffer_of(st), start)
         let mut valid = false
         if str_eq(name, "rename") || str_eq(name, "decoder") {
             let allowed = if str_eq(name, "rename") { field || variant } else { !variant }
@@ -537,7 +537,7 @@ fn wire_config_root_decoder(st: CompilerState, ty: i64) -> i64 {
 fn wire_derived_json(st: CompilerState, ty: i64) -> bool {
     let pos = ivec_get(aggregate_entry(st, ty), 0)
     return has_derive_recipe(st, pos - 1, "Json") ||
-        (metadata_declaration(st, pos) && lookup_fn(st, method_name(st, ty, "__keel_json_read")) >= 0)
+        (metadata_declaration(token_buffer_of(st), pos) && lookup_fn(decl_table_of(st), method_name(st, ty, "__keel_json_read")) >= 0)
 }
 
 fn wire_has_codec(st: CompilerState, ty: i64, read: bool) -> bool {
@@ -545,15 +545,15 @@ fn wire_has_codec(st: CompilerState, ty: i64, read: bool) -> bool {
     if read && !str_eq(wire_decoder(st, ty), "") { return true }
     if !read && !wire_derived_json(st, ty) { return false }
     let name = if read { "from_json" } else { "to_json" }
-    return lookup_fn(st, method_name(st, ty, name)) >= 0
+    return lookup_fn(decl_table_of(st), method_name(st, ty, name)) >= 0
 }
 
 fn parse_wire_codec_call(st: CompilerState, pos: i64, ty: i64, method: String, read: bool) -> String {
     let _open = expect_kind(st, TOK_LPAREN, "`(` before the wire codec argument")
     let args = operand_list()
     let target = method_name(st, ty, method)
-    let id = lookup_fn(st, target)
-    if id < 0 || !has_decl_flag(ivec_get(decl_table_of(st).fn_flags, id), 16) || has_receiver(st, id) == read {
+    let id = lookup_fn(decl_table_of(st), target)
+    if id < 0 || !has_decl_flag(ivec_get(decl_table_of(st).fn_flags, id), 16) || has_receiver(decl_table_of(st), id) == read {
         report_error_at(st, pos, "E0827", "configuration codec requires a public `" + method + "` method")
         let _skip = parse_arguments(st, pos, method, 0, 0, args)
         set_last_ty(st, -1)
@@ -562,7 +562,7 @@ fn parse_wire_codec_call(st: CompilerState, pos: i64, ty: i64, method: String, r
     let params = fn_param_types(st, id)
     check_resolved_call_effects(st, pos, id, method, effect_mask(ivec_get(decl_table_of(st).fn_flags, id)), false)
     let text = parse_arguments(st, pos, method, params, 0, args)
-    set_last_ty(st, fn_ret(st, id))
+    set_last_ty(st, fn_ret(decl_table_of(st), id))
     return "(call " + kir_function_name(st, target) + text + ")"
 }
 

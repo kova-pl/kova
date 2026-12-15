@@ -37,7 +37,7 @@ fn collect_signatures(st: CompilerState, start: i64, tests: i64) {
         }
     }
     if cache_transaction_of(st).frontend_caching == 0 { return }
-    let module = token_package(st, start)
+    let module = token_package(source_snapshot_of(st), start)
     if module < 0 || module * 2 >= svec_len(cache_transaction_of(st).frontend_sources) { return }
     let source = svec_get(cache_transaction_of(st).frontend_sources, module * 2)
     if str_eq(source, "") { return }
@@ -54,7 +54,7 @@ fn collect_signatures(st: CompilerState, start: i64, tests: i64) {
         buf_push_str(surface, "{}")
         let mut shape_end = first
         if project_signatures && position >= 0 {
-            let name = token_text(st, position)
+            let name = token_text(token_buffer_of(st), position)
             shape_end = ivec_get(token_buffer_of(st).tok_offsets, position) + str_len(name)
             let header = str_slice(source, shape_end, first)
             buf_push_str(headers, name + " " + (unsafe { host_frontend_digest(header) }) + "\n")
@@ -115,7 +115,7 @@ fn collect_declaration(st: CompilerState, tests: i64) -> bool {
     }
     let tls = annotation_named(st, cur_pos(st), "thread_local")
     if tls != 0 { return collect_thread_local(st, tls) }
-    if at_kw(st, "let") && str_eq(token_text(st, cur_pos(st) + 1), "mut") {
+    if at_kw(st, "let") && str_eq(token_text(token_buffer_of(st), cur_pos(st) + 1), "mut") {
         report_error_at(st, cur_pos(st), "E0213", "module-level mutable globals are forbidden")
         return false
     }
@@ -163,7 +163,7 @@ fn collect_type_alias(st: CompilerState) -> bool {
     ivec_set(alias, 5, target)
     ivec_set(alias, 6, cur_pos(st))
     let declaration = ivec_get(alias, 0)
-    if metadata_declaration(st, declaration) && qualified_package(st, token_package(st, declaration)) {
+    if metadata_declaration(token_buffer_of(st), declaration) && qualified_package(st, token_package(source_snapshot_of(st), declaration)) {
         let identity = sym_index_find(metadata_builder_of(st).bmeta_alias_index, package_declaration_name(st, declaration))
         if identity < 0 || svec_get(metadata_builder_of(st).bmeta_alias_identities, identity) != bmeta_nominal_identity(st, target) {
             report_error_at(st, declaration, "E0891", "transparent re-export has an inconsistent metadata identity")
@@ -175,12 +175,12 @@ fn collect_type_alias(st: CompilerState) -> bool {
 }
 
 fn collect_function_discovery(st: CompilerState, tests: i64, subject: i64, name_pos: i64, external: bool) {
-    let records = annotations_at(st, subject)
+    let records = annotations_at(annotation_table_of(st), subject)
     let mut i = 0
     while i < ivec_len(records) {
         let entry = ivec_get(records, i)
         if discovery_annotation(annotation_name(entry)) {
-            let id = lookup_fn(st, top_level_function_name(st, name_pos, 0))
+            let id = lookup_fn(decl_table_of(st), top_level_function_name(st, name_pos, 0))
             if external || id < 0 {
                 report_error_at(st, name_pos, "E0801", "test discovery requires an ordinary concrete function body")
                 return
@@ -190,17 +190,17 @@ fn collect_function_discovery(st: CompilerState, tests: i64, subject: i64, name_
             if annotation_name(entry) == "test" {
                 let reason = test_todo_reason(st, entry)
                 if reason != "" {
-                    if ivec_len(fn_param_types(st, id)) != 0 || token_text(st, name_pos + 1) == "[" ||
-                        token_text(st, subject) == "comptime" {
+                    if ivec_len(fn_param_types(st, id)) != 0 || token_text(token_buffer_of(st), name_pos + 1) == "[" ||
+                        token_text(token_buffer_of(st), subject) == "comptime" {
                         report_error_at(st, name_pos, "E0801", "`@test` with `todo:` requires a concrete runtime function with no parameters")
                         return
                     }
-                    if test_mode(st) {
+                    if test_mode(build_plan_of(st)) {
                         append_test_todo(st, TestTodoCase { index: ivec_len(tests) / 2,
-                            name: token_text(st, display), reason: reason,
-                            file: svec_get(token_buffer_of(st).tok_files, name_pos), line: token_line(st, name_pos),
+                            name: token_text(token_buffer_of(st), display), reason: reason,
+                            file: svec_get(token_buffer_of(st).tok_files, name_pos), line: token_line(token_buffer_of(st), name_pos),
                             col: ivec_get(token_buffer_of(st).tok_cols, name_pos), offset: token_offset(st, name_pos),
-                            length: str_len(token_text(st, name_pos)) })
+                            length: str_len(token_text(token_buffer_of(st), name_pos)) })
                     }
                 }
             }
@@ -246,7 +246,7 @@ fn parse_meta_type_arguments(st: CompilerState) -> i64 {
 fn parse_meta_string_argument(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st)
     if !expect_kind(st, 3, "a string metacompute argument") { return "" }
-    return token_text(st, pos)
+    return token_text(token_buffer_of(st), pos)
 }
 
 fn parse_meta_primary(st: CompilerState, pos: i64) -> String {
@@ -255,7 +255,7 @@ fn parse_meta_primary(st: CompilerState, pos: i64) -> String {
         set_last_ty(st, -1)
         return "(void)"
     }
-    let member: String = token_text(st, member_pos)
+    let member: String = token_text(token_buffer_of(st), member_pos)
     if member == "fields" {
         let source = read_meta_fields(st, pos, true)
         if source >= 0 {
@@ -308,7 +308,7 @@ fn parse_meta_primary(st: CompilerState, pos: i64) -> String {
             set_last_ty(st, -1)
             return "(void)"
         }
-        meta_record_reflection(st, ty)
+        meta_record_reflection(helper_needs_of(st), ty)
         set_last_ty(st, 1)
         return kir_string(type_name(st, ty))
     }
@@ -326,7 +326,7 @@ fn parse_meta_primary(st: CompilerState, pos: i64) -> String {
             set_last_ty(st, -1)
             return "(void)"
         }
-        meta_record_reflection(st, owner)
+        meta_record_reflection(helper_needs_of(st), owner)
         let subject: i64 = ivec_get(aggregate_entry(st, owner), 0) - 1
         let option: i64 = option_type(st, pos, attribute)
         set_last_ty(st, option)
@@ -360,7 +360,7 @@ fn parse_ct_int_atom(st: CompilerState) -> i64 {
     if peek_kind(st) == 2 {
         advance(st)
         let _checked: String = checked_integer_literal_text(st, pos, 14, false, "E0813")
-        return const_decimal_bits(token_text(st, pos))
+        return const_decimal_bits(token_text(token_buffer_of(st), pos))
     }
     let prefix = meta_prefix_length(st, pos)
     if prefix > 0 && str_eq(package_name(st, pos), "x.config") {

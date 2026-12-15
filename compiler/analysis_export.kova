@@ -41,7 +41,7 @@ fn record_analysis_site(st: CompilerState, kind: i64, first: i64, last: i64, cal
                         call_effects: i64, term: String) {
     // Annotation terms contribute their symbols when serialized by analysis_annotations.
     if st_contract_declaration_arena(st).is_some() { return }
-    let scope = current_suspend_scope(st)
+    let scope = current_suspend_scope(body_frame_of(st))
     if scope == -1 || last < first { return }
     let index = analysis_index_of(st).analysis_site_index
     let key = i64_text(scope)
@@ -89,7 +89,7 @@ fn analysis_index(st: CompilerState, kir: Vec[String], effects: HashMap[String, 
         sym_index_insert(index.declarations, name, decl)
     }
     i = first_aggregate_type()
-    while i < first_aggregate_type() + ivec_len(aggregate_table(st)) {
+    while i < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) {
         let kind = aggregate_kind(st, i)
         let mut name = ""
         if kind >= AGG_STRUCT && kind <= AGG_ENUM { name = aggregate_name(st, i) }
@@ -124,31 +124,31 @@ fn analysis_index_bodies(index: i64, kir: Vec[String]) {
     }
 }
 
-fn analysis_mark_source(st: CompilerState, index: AnalysisIndex, pos: i64) -> i64 {
+fn analysis_mark_source(domain: FrontendTokenBuffer, index: AnalysisIndex, pos: i64) -> i64 {
     if pos < 0 { return -1 }
-    let file = sym_index_find(index.files, svec_get(token_buffer_of(st).tok_files, pos))
+    let file = sym_index_find(index.files, svec_get(domain.tok_files, pos))
     if file >= 0 { ivec_set(index.used_files, file, 1) }
     return file
 }
 
 fn analysis_span(st: CompilerState, index: AnalysisIndex, first: i64, last: i64) -> String {
     if first < 0 || last < first { return "null" }
-    let file = analysis_mark_source(st, index, first)
-    let width = str_len(token_text(st, last))
+    let file = analysis_mark_source(token_buffer_of(st), index, first)
+    let width = str_len(token_text(token_buffer_of(st), last))
     return "{\"file\":" + bmeta_quote(svec_get(token_buffer_of(st).tok_files, first)) +
-        ",\"source_id\":" + i64_text(file) + ",\"line\":" + i64_text(token_line(st, first)) +
+        ",\"source_id\":" + i64_text(file) + ",\"line\":" + i64_text(token_line(token_buffer_of(st), first)) +
         ",\"col\":" + i64_text(ivec_get(token_buffer_of(st).tok_cols, first)) +
-        ",\"end_line\":" + i64_text(token_line(st, last)) +
+        ",\"end_line\":" + i64_text(token_line(token_buffer_of(st), last)) +
         ",\"end_col\":" + i64_text(ivec_get(token_buffer_of(st).tok_cols, last) + width) +
         ",\"offset\":" + i64_text(token_offset(st, first)) +
         ",\"end_offset\":" + i64_text(token_offset(st, last) + width) + "}"
 }
 
-fn analysis_body_end(st: CompilerState, first: i64) -> i64 {
+fn analysis_body_end(domain: FrontendTokenBuffer, first: i64) -> i64 {
     let mut depth = 0
     let mut i = first
-    while ivec_get(token_buffer_of(st).tok_kinds, i) != TOK_EOF {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, i)
+    while ivec_get(domain.tok_kinds, i) != TOK_EOF {
+        let kind = ivec_get(domain.tok_kinds, i)
         if kind == TOK_LBRACE { depth += 1 }
         if kind == TOK_RBRACE {
             depth -= 1
@@ -166,20 +166,20 @@ fn analysis_unlowered_constructs(st: CompilerState, index: AnalysisIndex, first:
     let mut i = first + 1
     while i < end {
         if ivec_get(token_buffer_of(st).tok_kinds, i) == TOK_IDENT && ivec_get(token_buffer_of(st).tok_kinds, i - 1) != TOK_DOT {
-            let word = token_text(st, i)
+            let word = token_text(token_buffer_of(st), i)
             if str_eq(word, "unsafe") && ivec_get(token_buffer_of(st).tok_kinds, i + 1) == TOK_LBRACE {
-                let _span = svec_push(blocks, analysis_span(st, index, i, analysis_body_end(st, i + 1)))
+                let _span = svec_push(blocks, analysis_span(st, index, i, analysis_body_end(token_buffer_of(st), i + 1)))
             }
             if str_eq(word, "while") {
                 let prev = ivec_get(token_buffer_of(st).tok_kinds, i - 1)
                 if prev == TOK_LBRACE || prev == TOK_RBRACE || prev == TOK_SEMI ||
-                    token_line(st, i) > token_line(st, i - 1) {
+                    token_line(token_buffer_of(st), i) > token_line(token_buffer_of(st), i - 1) {
                     let mut depth = 0
                     let mut j = i + 1
                     while j < end {
                         let kind = ivec_get(token_buffer_of(st).tok_kinds, j)
                         if kind == TOK_LBRACE && depth == 0 {
-                            let last = analysis_body_end(st, j)
+                            let last = analysis_body_end(token_buffer_of(st), j)
                             let _span = svec_push(loops, analysis_span(st, index, i, last))
                             break
                         }
@@ -210,7 +210,7 @@ fn analysis_annotation_identity(st: CompilerState, record: i64) -> String {
         let application = ivec_get(annotation_table_of(st).schema_applications, i)
         if ivec_get(ivec_get(application, 0), 0) == position {
             let declaration = ivec_get(aggregate_entry(st, ivec_get(application, 1)), 0)
-            return qualified_name(package_name(st, declaration), token_text(st, declaration))
+            return qualified_name(package_name(st, declaration), token_text(token_buffer_of(st), declaration))
         }
         i += 1
     }
@@ -243,7 +243,7 @@ fn analysis_selected(st: CompilerState, filters: i64, pos: i64, subject: i64) ->
         if str_eq(pkg, filter) || str_starts_with(pkg, filter + ".") { return true }
         i += 1
     }
-    let records = annotations_at(st, subject)
+    let records = annotations_at(annotation_table_of(st), subject)
     i = 0
     while i < ivec_len(records) {
         let identity = analysis_annotation_identity(st, ivec_get(records, i))
@@ -259,7 +259,7 @@ fn analysis_selected(st: CompilerState, filters: i64, pos: i64, subject: i64) ->
 }
 
 fn analysis_annotations(st: CompilerState, index: AnalysisIndex, subject: i64) -> String {
-    let records = annotations_at(st, subject)
+    let records = annotations_at(annotation_table_of(st), subject)
     let out = svec_new()
     let mut i = 0
     while i < ivec_len(records) {
@@ -267,7 +267,7 @@ fn analysis_annotations(st: CompilerState, index: AnalysisIndex, subject: i64) -
         let name = annotation_name(entry)
         let pos = ivec_get(entry, 0)
         let end = ivec_get(entry, 2)
-        let args = annotation_arguments(st, entry)
+        let args = annotation_arguments(token_buffer_of(st), entry)
         let values = svec_new()
         let file = sym_index_find(index.files, svec_get(token_buffer_of(st).tok_files, pos))
         let details = ivec_get(ivec_get(analysis_index_of(st).snapshot_file_records, file), 0)
@@ -278,7 +278,7 @@ fn analysis_annotations(st: CompilerState, index: AnalysisIndex, subject: i64) -
             let label = ivec_get(arg, 0)
             let first = token_offset(st, ivec_get(arg, 1))
             let last = token_offset(st, ivec_get(arg, 2))
-            let key = if label < 0 { "null" } else { bmeta_quote(token_text(st, label)) }
+            let key = if label < 0 { "null" } else { bmeta_quote(token_text(token_buffer_of(st), label)) }
             let _value = svec_push(values, "{\"name\":" + key + ",\"source\":" +
                 bmeta_quote(str_slice(source, first, last)) + "}")
             a += 1
@@ -399,7 +399,7 @@ fn analysis_body(st: CompilerState, index: AnalysisIndex, kir: Vec[String], link
 fn analysis_fn_identity(st: CompilerState, id: i64, sig: i64, args: i64) -> String {
     let pos = ivec_get(decl_table_of(st).fn_positions, id)
     let owner = ivec_get(sig, 10)
-    let source_name = token_text(st, pos)
+    let source_name = token_text(token_buffer_of(st), pos)
     let mut name = if source_has_extension(svec_get(decl_table_of(st).fn_names, id), "$inner") { source_name + "$inner" } else { source_name }
     if ivec_len(args) > 0 {
         let types = svec_new()
@@ -463,7 +463,7 @@ fn analysis_call_target(st: CompilerState, index: AnalysisIndex, site: AnalysisS
         let trait_ty = type_component(st, id, 0)
         let pos = ivec_get(aggregate_entry(st, trait_ty), 0)
         return AnalysisCallTarget {
-            identity: qualified_name(bmeta_qualified_type(st, trait_ty), token_text(st, site.first)),
+            identity: qualified_name(bmeta_qualified_type(st, trait_ty), token_text(token_buffer_of(st), site.first)),
             link: "dyn " + body_token(form, 2) + "#" + body_token(form, 3),
             resolved_pkg: package_name(st, pos), suspends: suspends, external: false,
         }
@@ -520,7 +520,7 @@ fn analysis_params(st: CompilerState, index: AnalysisIndex, sig: i64) -> String 
     while i < ivec_len(positions) {
         let ty = ivec_get(types, i)
         collect_layout_types(st, index.type_index, index.types, ty)
-        let name = token_text(st, ivec_get(positions, i))
+        let name = token_text(token_buffer_of(st), ivec_get(positions, i))
         let display = snapshot_type(st, ty, ivec_get(ivec_get(sig, 4), i), ivec_get(ivec_get(sig, 8), i))
         let _param = svec_push(params, "{\"name\":" + bmeta_quote(name) + ",\"type\":" + bmeta_quote(display) +
             ",\"type_ref\":" + analysis_type_ref(st, ty) + "}")
@@ -537,13 +537,13 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: Vec[String], 
                      name: String, pos: i64, flags: i64, body: bool, synthetic: bool) -> String {
     let subject = function_subject(st, pos)
     let start = ivec_get(sig, 7)
-    let end = if start < 0 { ivec_get(sig, 9) - 1 } else { analysis_body_end(st, start) }
+    let end = if start < 0 { ivec_get(sig, 9) - 1 } else { analysis_body_end(token_buffer_of(st), start) }
     let span = analysis_span(st, index, subject, end)
     let pkg = package_name(st, pos)
-    sym_index_insert(index.used_packages, pkg, token_package(st, pos))
+    sym_index_insert(index.used_packages, pkg, token_package(source_snapshot_of(st), pos))
     let decl = sym_index_find(index.declarations, name)
     let identity = if id >= 0 { analysis_fn_identity(st, id, sig, ivec_get(decl, 3)) }
-        else { qualified_name(pkg, token_text(st, pos)) }
+        else { qualified_name(pkg, token_text(token_buffer_of(st), pos)) }
     let loops = svec_new()
     let blocks = svec_new()
     let ffi = svec_new()
@@ -552,7 +552,7 @@ fn analysis_function(st: CompilerState, index: AnalysisIndex, kir: Vec[String], 
     if id < 0 && start >= 0 { analysis_unlowered_constructs(st, index, start, end, loops, blocks) }
     let ret = ivec_get(sig, 6)
     collect_layout_types(st, index.type_index, index.types, ret)
-    let display_name = token_text(st, pos) + (if synthetic { "$inner" } else { "" })
+    let display_name = token_text(token_buffer_of(st), pos) + (if synthetic { "$inner" } else { "" })
     return "{\"qualified_name\":" + bmeta_quote(identity) + ",\"package\":" + bmeta_quote(pkg) +
         ",\"name\":" + bmeta_quote(display_name) + ",\"link_name\":" + bmeta_quote(name) +
         ",\"file\":" + bmeta_quote(svec_get(token_buffer_of(st).tok_files, pos)) + ",\"span\":" + span +
@@ -803,10 +803,10 @@ fn analysis_fingerprint_members(st: CompilerState, layouts: AnalysisLayouts, sha
 
 fn analysis_aggregate_header(st: CompilerState, index: AnalysisIndex, ty: i64, entry: i64) -> String {
     let pos = ivec_get(entry, 0)
-    let _file = analysis_mark_source(st, index, pos)
+    let _file = analysis_mark_source(token_buffer_of(st), index, pos)
     let pkg = package_name(st, pos)
-    sym_index_insert(index.used_packages, pkg, token_package(st, pos))
-    let name = if ty < 0 { qualified_name(pkg, token_text(st, pos)) } else { bmeta_qualified_type(st, ty) }
+    sym_index_insert(index.used_packages, pkg, token_package(source_snapshot_of(st), pos))
+    let name = if ty < 0 { qualified_name(pkg, token_text(token_buffer_of(st), pos)) } else { bmeta_qualified_type(st, ty) }
     let kind = ivec_get(entry, 1)
     return "{\"qualified_name\":" + bmeta_quote(name) + ",\"package\":" + bmeta_quote(pkg) +
         ",\"link_name\":" + bmeta_quote(svec_get(ivec_get(entry, 4), 0)) +
@@ -909,19 +909,19 @@ fn analysis_linked_symbol(st: CompilerState, index: AnalysisIndex, kir: Vec[Stri
         ",\"effects\":" + effects + "}"
 }
 
-fn analysis_sources(st: CompilerState, index: AnalysisIndex, filter: String) -> String {
+fn analysis_sources(domain: FrontendAnalysisIndex, index: AnalysisIndex, filter: String) -> String {
     let sources = svec_new()
     let mut i = 0
-    while i < svec_len(analysis_index_of(st).snapshot_files) {
+    while i < svec_len(domain.snapshot_files) {
         if i == 0 || str_eq(filter, "") || ivec_get(index.used_files, i) != 0 {
-            let record = ivec_get(analysis_index_of(st).snapshot_file_records, i)
+            let record = ivec_get(domain.snapshot_file_records, i)
             let details = ivec_get(record, 0)
             let digest = unsafe { host_content_sha256(svec_get(details, 0)) }
             let source_origin = ivec_get(record, SNAPSHOT_SOURCE_ORIGIN)
             let origin = if source_origin == 1 { ",\"from_dependency\":true" }
                          else if source_origin == 2 { ",\"from_bundled\":true" } else { "" }
             let _source = svec_push(sources, "{\"id\":" + i64_text(i) +
-                ",\"path\":" + bmeta_quote(svec_get(analysis_index_of(st).snapshot_files, i)) +
+                ",\"path\":" + bmeta_quote(svec_get(domain.snapshot_files, i)) +
                 ",\"package\":" + bmeta_quote(svec_get(details, 1)) +
                 ",\"content_sha256\":" + bmeta_quote(digest) + origin + "}")
         }
@@ -1069,7 +1069,7 @@ fn emit_analysis_lines(st: CompilerState, kir: Vec[String], path: String, select
     let enums = svec_new()
     let shapes = svec_new()
     i = first_aggregate_type()
-    while i < first_aggregate_type() + ivec_len(aggregate_table(st)) {
+    while i < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) {
         let kind = aggregate_kind(st, i)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
             let entry = aggregate_entry(st, i)
@@ -1121,7 +1121,7 @@ fn emit_analysis_lines(st: CompilerState, kir: Vec[String], path: String, select
         ",\"has_todo\":" + bmeta_bool(output_journal_of(st).has_todo != 0) +
         ",\"target_triple\":" + bmeta_quote(triple) + ",\"pointer_bytes\":" + pointer +
         ",\"byte_order\":" + bmeta_quote(if little { "little" } else { "big" }) +
-        ",\"sources\":" + analysis_sources(st, index, filter) + ",\"packages\":" + analysis_packages(st, index, referenced) +
+        ",\"sources\":" + analysis_sources(analysis_index_of(st), index, filter) + ",\"packages\":" + analysis_packages(st, index, referenced) +
         ",\"enums\":[" + bmeta_join(enums, ",") + "],\"structs\":[" + bmeta_join(structs, ",") +
         "],\"functions\":[" + bmeta_join(functions, ",") + "],\"symbols\":[" + bmeta_join(symbols, ",") +
         "],\"synthetic_types\":[" + bmeta_join(shapes, ",") + "]}\n"

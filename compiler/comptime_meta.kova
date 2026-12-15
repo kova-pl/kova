@@ -27,20 +27,20 @@ const META_VARIANTS_LIST: i64 = -1004
 const META_WIRE_FIELD_VALUE: i64 = -1005
 const META_WIRE_VARIANT_VALUE: i64 = -1006
 
-fn meta_stack_cursor(st: CompilerState) -> i64 {
-    if ivec_len(helper_needs_of(st).array_accessors) == 0 {
-        let _cursor: i64 = ivec_push(helper_needs_of(st).array_accessors, 0)
+fn meta_stack_cursor(domain: FrontendHelperNeeds) -> i64 {
+    if ivec_len(domain.array_accessors) == 0 {
+        let _cursor: i64 = ivec_push(domain.array_accessors, 0)
     }
-    return ivec_get(helper_needs_of(st).array_accessors, 0)
+    return ivec_get(domain.array_accessors, 0)
 }
 
 fn meta_stack_set_cursor(st: CompilerState, value: i64) {
-    let _cursor: i64 = meta_stack_cursor(st)
+    let _cursor: i64 = meta_stack_cursor(helper_needs_of(st))
     ivec_set(helper_needs_of(st).array_accessors, 0, value)
 }
 
 fn meta_binding_count(st: CompilerState) -> i64 {
-    return meta_stack_cursor(st)
+    return meta_stack_cursor(helper_needs_of(st))
 }
 
 fn meta_binding_slot(st: CompilerState, index: i64, offset: i64) -> i64 {
@@ -48,7 +48,7 @@ fn meta_binding_slot(st: CompilerState, index: i64, offset: i64) -> i64 {
 }
 
 fn meta_binding_push(st: CompilerState, name_pos: i64, kind: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
-    let index: i64 = meta_stack_cursor(st)
+    let index: i64 = meta_stack_cursor(helper_needs_of(st))
     let mut slot: i64 = meta_binding_slot(st, index, 0)
     while ivec_len(helper_needs_of(st).array_accessors) <= slot + META_BINDING_WIDTH - 1 {
         let _grow: i64 = ivec_push(helper_needs_of(st).array_accessors, 0)
@@ -67,7 +67,7 @@ fn meta_binding_push(st: CompilerState, name_pos: i64, kind: i64, a: i64, b: i64
 
 fn meta_binding_restore(st: CompilerState, scope: i64) {
     let mut value: i64 = scope
-    if value < 0 || value > meta_stack_cursor(st) { value = 0 }
+    if value < 0 || value > meta_stack_cursor(helper_needs_of(st)) { value = 0 }
     meta_stack_set_cursor(st, value)
 }
 
@@ -76,11 +76,11 @@ fn meta_binding_index(st: CompilerState, index: i64, offset: i64) -> i64 {
 }
 
 fn meta_binding_find(st: CompilerState, name: String) -> i64 {
-    let mut i: i64 = meta_stack_cursor(st) - 1
+    let mut i: i64 = meta_stack_cursor(helper_needs_of(st)) - 1
     while i >= 0 {
         let kind: i64 = meta_binding_index(st, i, 1)
         if kind != META_BUILDER_LOCAL &&
-            str_eq(token_text(st, meta_binding_index(st, i, 0)), name) {
+            str_eq(token_text(token_buffer_of(st), meta_binding_index(st, i, 0)), name) {
             return i
         }
         i -= 1
@@ -89,7 +89,7 @@ fn meta_binding_find(st: CompilerState, name: String) -> i64 {
 }
 
 fn meta_builder_local_find(st: CompilerState, builder: i64, field: i64) -> i64 {
-    let mut i: i64 = meta_stack_cursor(st) - 1
+    let mut i: i64 = meta_stack_cursor(helper_needs_of(st)) - 1
     while i >= 0 {
         if meta_binding_index(st, i, 1) == META_BUILDER_LOCAL &&
             meta_binding_index(st, i, 2) == builder &&
@@ -101,10 +101,10 @@ fn meta_builder_local_find(st: CompilerState, builder: i64, field: i64) -> i64 {
     return -1
 }
 
-fn meta_record_reflection(st: CompilerState, ty: i64) {
+fn meta_record_reflection(domain: FrontendHelperNeeds, ty: i64) {
     if ty < 0 { return }
-    if contains_number(helper_needs_of(st).array_writers, ty) { return }
-    let _record: i64 = ivec_push(helper_needs_of(st).array_writers, ty)
+    if contains_number(domain.array_writers, ty) { return }
+    let _record: i64 = ivec_push(domain.array_writers, ty)
 }
 
 fn meta_require_concrete(st: CompilerState, pos: i64, ty: i64, noun: String) -> bool {
@@ -115,7 +115,7 @@ fn meta_require_concrete(st: CompilerState, pos: i64, ty: i64, noun: String) -> 
     if ty < first_aggregate_type() {
         return true
     }
-    if ty >= first_aggregate_type() + ivec_len(aggregate_table(st)) {
+    if ty >= first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) {
         report_error_at(st, pos, "E0815", "meta." + noun + " requires a concrete declared type")
         return false
     }
@@ -297,7 +297,7 @@ fn meta_read_layout_property(st: CompilerState, pos: i64, name: String, types: i
     }
     let ty = ivec_get(types, 0)
     if !meta_require_concrete(st, pos, ty, name) { return -1 }
-    meta_record_reflection(st, ty)
+    meta_record_reflection(helper_needs_of(st), ty)
     if name == "is_repr_c" { return if meta_is_repr_c(st, ty) { 1 } else { 0 } }
     let recipe = if name == "is_bitwise_copy_sound" { "BitwiseCopy" }
         else if name == "is_any_bit_pattern_sound" { "AnyBitPattern" } else { "NoPadding" }
@@ -324,9 +324,9 @@ fn meta_require_enum(st: CompilerState, pos: i64, ty: i64, noun: String) -> bool
 }
 
 fn meta_prefix_length(st: CompilerState, pos: i64) -> i64 {
-    if str_eq(token_text(st, pos), "meta") && ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == 46 { return 2 }
-    if str_eq(token_text(st, pos), "std") && ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == 46 &&
-        str_eq(token_text(st, pos + 2), "meta") && ivec_get(token_buffer_of(st).tok_kinds, pos + 3) == 46 { return 4 }
+    if str_eq(token_text(token_buffer_of(st), pos), "meta") && ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == 46 { return 2 }
+    if str_eq(token_text(token_buffer_of(st), pos), "std") && ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == 46 &&
+        str_eq(token_text(token_buffer_of(st), pos + 2), "meta") && ivec_get(token_buffer_of(st).tok_kinds, pos + 3) == 46 { return 4 }
     return 0
 }
 
@@ -442,7 +442,7 @@ fn meta_annotation_name_for(st: CompilerState, ty: i64) -> String {
 
 fn meta_annotation_entry(st: CompilerState, subject: i64, ty: i64) -> i64 {
     let wanted: String = meta_annotation_name_for(st, ty)
-    let records: i64 = annotations_at(st, subject)
+    let records: i64 = annotations_at(annotation_table_of(st), subject)
     let mut i: i64 = 0
     while i < ivec_len(records) {
         let entry: i64 = ivec_get(records, i)

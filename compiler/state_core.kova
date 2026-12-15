@@ -2784,16 +2784,16 @@ fn kir_comment_quote(value: String) -> String {
     return buf_as_str(out)
 }
 
-fn kir_source_file_id(st: CompilerState, file: String) -> i64 {
+fn kir_source_file_id(domain: FrontendSourceSnapshot, file: String) -> i64 {
     let mut i: i64 = 0
-    while i < svec_len(source_snapshot_of(st).source_files) {
-        if str_eq(svec_get(source_snapshot_of(st).source_files, i), file) {
+    while i < svec_len(domain.source_files) {
+        if str_eq(svec_get(domain.source_files, i), file) {
             return i
         }
         i += 1
     }
-    let id: i64 = svec_len(source_snapshot_of(st).source_files)
-    let _file: i64 = svec_push(source_snapshot_of(st).source_files, file)
+    let id: i64 = svec_len(domain.source_files)
+    let _file: i64 = svec_push(domain.source_files, file)
     return id
 }
 
@@ -2809,20 +2809,20 @@ fn emit_kir_source_location(st: CompilerState, pos: i64, is_pub: bool) {
     let display = svec_get(token_buffer_of(st).tok_files, pos)
     let file = st_kir_source_paths(st).get(display) ?? display
     let known: i64 = svec_len(source_snapshot_of(st).source_files)
-    let id: i64 = kir_source_file_id(st, file)
+    let id: i64 = kir_source_file_id(source_snapshot_of(st), file)
     if inline {
         if id == known {
             buf_push_str(form_builder_of(st).kir_inline_location_files, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
             buf_push_byte(form_builder_of(st).kir_inline_location_files, 10)
         }
         buf_push_str(form_builder_of(st).kir_buf, " (@loc " + i64_text(id) + " " +
-            i64_text(token_line(st, pos)) + " " + i64_text(ivec_get(token_buffer_of(st).tok_cols, pos)) + ")")
+            i64_text(token_line(token_buffer_of(st), pos)) + " " + i64_text(ivec_get(token_buffer_of(st).tok_cols, pos)) + ")")
         return
     }
     if id == known {
         emit_line(st, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
     }
-    emit_line(st, "; @loc " + i64_text(id) + " " + i64_text(token_line(st, pos)) +
+    emit_line(st, "; @loc " + i64_text(id) + " " + i64_text(token_line(token_buffer_of(st), pos)) +
         " " + i64_text(ivec_get(token_buffer_of(st).tok_cols, pos)) + (if is_pub { " pub" } else { "" }))
 }
 
@@ -2855,23 +2855,23 @@ fn peek_kind_at(st: CompilerState, offset: i64) -> i64 {
 }
 
 fn peek_text(st: CompilerState) -> String {
-    return token_text(st, cur_pos(st))
+    return token_text(token_buffer_of(st), cur_pos(st))
 }
 
-fn token_text(st: CompilerState, pos: i64) -> String {
-    return svec_get(token_buffer_of(st).tok_texts, pos)
+fn token_text(domain: FrontendTokenBuffer, pos: i64) -> String {
+    return svec_get(domain.tok_texts, pos)
 }
 
-fn token_line(st: CompilerState, pos: i64) -> i64 {
-    return ivec_get(token_buffer_of(st).tok_lines, pos)
+fn token_line(domain: FrontendTokenBuffer, pos: i64) -> i64 {
+    return ivec_get(domain.tok_lines, pos)
 }
 
-fn token_package(st: CompilerState, pos: i64) -> i64 {
+fn token_package(domain: FrontendSourceSnapshot, pos: i64) -> i64 {
     let mut first: i64 = 0
-    let mut end: i64 = ivec_len(source_snapshot_of(st).module_starts)
+    let mut end: i64 = ivec_len(domain.module_starts)
     while first < end {
         let mid: i64 = first + (end - first) / 2
-        if ivec_get(source_snapshot_of(st).module_starts, mid) <= pos {
+        if ivec_get(domain.module_starts, mid) <= pos {
             first = mid + 1
         } else {
             end = mid
@@ -2880,37 +2880,37 @@ fn token_package(st: CompilerState, pos: i64) -> i64 {
     return first - 1
 }
 
-fn snapshot_file_record(st: CompilerState, file: String) -> i64 {
-    let record = sym_index_find(analysis_index_of(st).snapshot_record_by_path, file)
+fn snapshot_file_record(domain: FrontendAnalysisIndex, file: String) -> i64 {
+    let record = sym_index_find(domain.snapshot_record_by_path, file)
     return if record == -1 { 0 } else { record }
 }
 
 fn token_offset(st: CompilerState, pos: i64) -> i64 {
-    let record: i64 = snapshot_file_record(st, svec_get(token_buffer_of(st).tok_files, pos))
+    let record: i64 = snapshot_file_record(analysis_index_of(st), svec_get(token_buffer_of(st).tok_files, pos))
     if record == 0 { return 0 }
-    let line: i64 = token_line(st, pos)
+    let line: i64 = token_line(token_buffer_of(st), pos)
     let lines: i64 = ivec_get(record, 2)
     if line < 1 || line > ivec_len(lines) { return 0 }
     return ivec_get(lines, line - 1) + ivec_get(token_buffer_of(st).tok_cols, pos) - 1
 }
 
 fn modal_package(st: CompilerState, pos: i64) -> bool {
-    let module = token_package(st, pos)
+    let module = token_package(source_snapshot_of(st), pos)
     let mut i = 0
     while i < ivec_len(import_table_of(st).modal_packages) {
-        if same_package(st, module, ivec_get(import_table_of(st).modal_packages, i)) { return true }
+        if same_package(source_snapshot_of(st), module, ivec_get(import_table_of(st).modal_packages, i)) { return true }
         i += 1
     }
     return false
 }
 
-fn same_package(st: CompilerState, left: i64, right: i64) -> bool {
+fn same_package(domain: FrontendSourceSnapshot, left: i64, right: i64) -> bool {
     if left == right { return true }
-    let name = svec_get(source_snapshot_of(st).module_packages, left)
-    if !str_eq(name, svec_get(source_snapshot_of(st).module_packages, right)) { return false }
+    let name = svec_get(domain.module_packages, left)
+    if !str_eq(name, svec_get(domain.module_packages, right)) { return false }
     if str_starts_with(name, "std.") || str_starts_with(name, "core.") {
         // A matching package declaration cannot confer distribution privileges.
-        return ivec_get(source_snapshot_of(st).internal_source_modules, left) == ivec_get(source_snapshot_of(st).internal_source_modules, right)
+        return ivec_get(domain.internal_source_modules, left) == ivec_get(domain.internal_source_modules, right)
     }
     return true
 }
@@ -3068,14 +3068,14 @@ fn internal_module_name(name: String) -> bool {
 }
 
 fn runtime_compat_access(st: CompilerState, module: i64, declaration: i64, owner: String) -> bool {
-    if ivec_get(source_snapshot_of(st).internal_source_modules, token_package(st, declaration)) == 0 { return false }
-    let name = token_text(st, declaration)
+    if ivec_get(source_snapshot_of(st).internal_source_modules, token_package(source_snapshot_of(st), declaration)) == 0 { return false }
+    let name = token_text(token_buffer_of(st), declaration)
     for binding_row in 0..package_import_count(st) {
         let binding = package_import_at(st, binding_row)
         if binding.module != module || binding.compat_module < 0 || binding.owner != owner { continue }
         if binding.item != "" && binding.item != name && !str_starts_with(binding.item, name + ".") { continue }
         // The runtime atomic leaf now owns its implementation and exports.
-        if binding.path == "rt.atomic" && binding.compat_module == token_package(st, declaration) {
+        if binding.path == "rt.atomic" && binding.compat_module == token_package(source_snapshot_of(st), declaration) {
             return true
         }
         for exported_row in 0..package_import_count(st) {
@@ -3089,16 +3089,16 @@ fn runtime_compat_access(st: CompilerState, module: i64, declaration: i64, owner
 }
 
 fn check_internal_access(st: CompilerState, pos: i64, declaration: i64, flags: i64) -> bool {
-    if declaration < 0 || ivec_get(source_snapshot_of(st).internal_source_modules, token_package(st, pos)) != 0 {
+    if declaration < 0 || ivec_get(source_snapshot_of(st).internal_source_modules, token_package(source_snapshot_of(st), pos)) != 0 {
         return true
     }
     let owner = package_name(st, declaration)
     if !has_decl_flag(flags, DECL_INTERNAL) && (!internal_module_name(owner) ||
-        (has_decl_flag(flags, 16) && runtime_compat_access(st, token_package(st, pos), declaration, owner))) {
+        (has_decl_flag(flags, 16) && runtime_compat_access(st, token_package(source_snapshot_of(st), pos), declaration, owner))) {
         return true
     }
     report_error_at(st, pos, "E0925", "cannot access internal symbol `" +
-        owner + "." + token_text(st, declaration) + "`")
+        owner + "." + token_text(token_buffer_of(st), declaration) + "`")
     return false
 }
 
@@ -3108,16 +3108,16 @@ fn check_decl_access(st: CompilerState, use_pos: i64, decl_pos: i64, flags: i64,
         if action != "import" { check_experimental_item(st, use_pos, decl_pos) }
         return
     }
-    let owner: i64 = token_package(st, decl_pos)
-    if !same_package(st, token_package(st, use_pos), owner) {
-        report_error_at(st, use_pos, "E0211", "cannot " + action + " private " + kind + " `" + token_text(st, decl_pos) + "` from package `" + svec_get(source_snapshot_of(st).module_packages, owner) + "`")
+    let owner: i64 = token_package(source_snapshot_of(st), decl_pos)
+    if !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), use_pos), owner) {
+        report_error_at(st, use_pos, "E0211", "cannot " + action + " private " + kind + " `" + token_text(token_buffer_of(st), decl_pos) + "` from package `" + svec_get(source_snapshot_of(st).module_packages, owner) + "`")
     }
 }
 
 fn check_type_decl_access(st: CompilerState, pos: i64, decl_pos: i64, flags: i64, kind: String) {
     let request: i64 = instantiation_frame_of(st).alias_request
     check_decl_access(st, pos, decl_pos, flags, kind, "use")
-    if request >= 0 && !same_package(st, token_package(st, pos), token_package(st, request)) {
+    if request >= 0 && !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), token_package(source_snapshot_of(st), request)) {
         check_decl_access(st, request, decl_pos, flags, kind, "use")
     }
 }
@@ -3216,12 +3216,12 @@ fn report_error_at_with_trace(st: CompilerState, pos: i64, code: String, msg: St
         if diagnostic_kind == 4 { diagnostic = "E0844" }
         if diagnostic_kind != 0 && origin >= 0 { location = origin }
     }
-    let mut length: i64 = str_len(token_text(st, location))
+    let mut length: i64 = str_len(token_text(token_buffer_of(st), location))
     if ivec_get(token_buffer_of(st).tok_kinds, location) == 3 { length += 2 }
     let span = ivec_len(diagnostic_bag_of(st).diagnostic_spans)
     let note = if trace == "" { "" } else { replace_all(replace_all(trace, "\r", " "), "\n", " ") }
     let human = note != "" && build_plan_of(st).json_diagnostics == 0
-    save_error_from(st, diagnostic, code, svec_get(token_buffer_of(st).tok_files, location), token_line(st, location),
+    save_error_from(st, diagnostic, code, svec_get(token_buffer_of(st).tok_files, location), token_line(token_buffer_of(st), location),
         ivec_get(token_buffer_of(st).tok_cols, location), length, if human { msg + " (note: " + note + ")" } else { msg })
     if note != "" && ivec_len(diagnostic_bag_of(st).diagnostic_spans) > span {
         let _stored = st_diagnostic_traces(st).insert(span, note)
@@ -3263,8 +3263,8 @@ fn set_last_ty(st: CompilerState, ty: i64) {
     state_set_last_expr_ty(st, ty)
 }
 
-fn get_last_ty(st: CompilerState) -> i64 {
-    return body_frame_of(st).last_expr_ty
+fn get_last_ty(domain: FrontendBodyFrame) -> i64 {
+    return domain.last_expr_ty
 }
 
 fn fn_param_types(st: CompilerState, id: i64) -> i64 {
@@ -3276,7 +3276,7 @@ fn var_count(st: CompilerState) -> i64 {
 }
 
 fn package_name(st: CompilerState, pos: i64) -> String {
-    return svec_get(source_snapshot_of(st).module_packages, token_package(st, pos))
+    return svec_get(source_snapshot_of(st).module_packages, token_package(source_snapshot_of(st), pos))
 }
 
 // A capture is observed only once it is attached to a finalized form.

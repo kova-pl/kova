@@ -74,7 +74,7 @@ fn projection_capability(st: CompilerState, ty: i64) -> i64 {
 }
 
 fn parse_field(st: CompilerState, base: String) -> String {
-    let receiver = get_last_ty(st)
+    let receiver = get_last_ty(body_frame_of(st))
     let view = projection_capability(st, receiver)
     let projection = loan_facts_of(st).projection_place
     let ty: i64 = pointee_type(st, receiver)
@@ -136,7 +136,7 @@ fn parse_field(st: CompilerState, base: String) -> String {
     if (ty == 1 || aggregate_kind(st, ty) == 18) && str_eq(field, "len") {
         report_syntax_migration(st, pos, "len")
         set_last_ty(st, 0)
-        return slice_expression(st, ty, "SLICE_LEN", " " + base)
+        return slice_expression(helper_needs_of(st), ty, "SLICE_LEN", " " + base)
     }
     if aggregate_kind(st, ty) != 1 && aggregate_kind(st, ty) != 2 {
         report_error_at(st, pos, "E0202", "field access requires a struct, found " + type_name(st, ty))
@@ -154,8 +154,8 @@ fn parse_field(st: CompilerState, base: String) -> String {
     }
     record_reference(st, pos, field, ivec_get(field_info, 0), field, "field",
         ivec_get(member_types(st, ty), index))
-    let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
-    if !same_package(st, token_package(st, pos), owner) && !has_decl_flag(ivec_get(ivec_get(aggregate_entry(st, ty), 8), index), 16) {
+    let owner: i64 = token_package(source_snapshot_of(st), ivec_get(aggregate_entry(st, ty), 0))
+    if !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), owner) && !has_decl_flag(ivec_get(ivec_get(aggregate_entry(st, ty), 8), index), 16) {
         report_error_at(st, pos, "E0212", "cannot access private field `" + field + "` on `" + aggregate_name(st, ty) + "` from package `" + svec_get(source_snapshot_of(st).module_packages, owner) + "`")
     }
     let member = ivec_get(member_types(st, ty), index)
@@ -167,7 +167,7 @@ fn parse_field(st: CompilerState, base: String) -> String {
         state_set_projection_place(st, projection)
     }
     let projected = "(field " + base + " " + field + " " + i64_text(index) + ")"
-    return hir_frontend_field(st, projected, get_last_ty(st), base, field, index)
+    return hir_frontend_field(st, projected, get_last_ty(body_frame_of(st)), base, field, index)
 }
 
 fn parse_no_argument_method(st: CompilerState, pos: i64, name: String) -> bool {
@@ -211,7 +211,7 @@ fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, na
         return "(with_expr " + ty_to_kir(st, result_ty) + " (mem none) " +
             kir_block(" (expr " + receiver + ")", result) + ")"
     }
-    let length = slice_expression(st, ty, "SLICE_LEN", " " + receiver)
+    let length = slice_expression(helper_needs_of(st), ty, "SLICE_LEN", " " + receiver)
     return if empty { "(bin == " + length + " (int 0))" } else { length }
 }
 
@@ -219,11 +219,11 @@ fn container_method(st: CompilerState, pos: i64, receiver: String, owner: i64, n
     let bound: i64 = method_trait_bound(st, receiver, owner, name)
     if bound >= 0 { return lookup_trait_method_function(st, pos, owner, name, bound) }
     let target: String = method_name(st, owner, name)
-    let id: i64 = lookup_fn(st, target)
+    let id: i64 = lookup_fn(decl_table_of(st), target)
     if id >= 0 { return id }
     if aggregate_arguments(st, owner) != 0 {
         let declaration = ivec_get(aggregate_entry(st, owner), 0)
-        let template: i64 = lookup_function_template(st, impl_template_name(package_declaration_name(st, declaration), name))
+        let template: i64 = lookup_function_template(specialization_queue_of(st), impl_template_name(package_declaration_name(st, declaration), name))
         let parameters: i64 = ivec_get(template, 1)
         if template != 0 && ivec_len(parameters) == ivec_get(template, 5) {
             let args: i64 = empty_type_arguments(parameters)
@@ -238,7 +238,7 @@ fn container_method(st: CompilerState, pos: i64, receiver: String, owner: i64, n
 }
 
 fn validate_container_method(st: CompilerState, pos: i64, id: i64, name: String, owner: i64, arity: i64) -> bool {
-    if id < 0 || !has_receiver(st, id) || ivec_len(fn_param_types(st, id)) != arity {
+    if id < 0 || !has_receiver(decl_table_of(st), id) || ivec_len(fn_param_types(st, id)) != arity {
         report_error_at(st, pos, "E0202", type_name(st, owner) + " requires `" + name + "` with " +
             i64_text(arity - 1) + " argument(s) and a self receiver")
         return false
@@ -251,8 +251,8 @@ fn validate_container_method(st: CompilerState, pos: i64, id: i64, name: String,
     return true
 }
 
-fn container_mut_receiver(st: CompilerState, id: i64) -> bool {
-    return ivec_get(ivec_get(decl_table_of(st).fn_param_mut, id), 0) != 0
+fn container_mut_receiver(domain: FrontendDeclTable, id: i64) -> bool {
+    return ivec_get(ivec_get(domain.fn_param_mut, id), 0) != 0
 }
 
 fn receiver_starts_with_binding(value: String) -> bool {
@@ -273,8 +273,8 @@ fn receiver_place_mutable(st: CompilerState, value: String) -> bool {
     let mut i: i64 = var_count(st)
     while i > 0 {
         i -= 1
-        if str_eq(name, var_kir_name(st, i)) {
-            return var_mutable(st, i)
+        if str_eq(name, var_kir_name(local_table_of(st), i)) {
+            return var_mutable(local_table_of(st), i)
         }
     }
     return false
@@ -309,8 +309,8 @@ fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: Str
     let binding = operand_binding(st, value, true)
     lint_flow_binding_event(st, LINT_FLOW_WRITE, binding, pos)
     let qualifier = managed_ref_kind(st, receiver)
-    let root = if binding < 0 { HIR_REF_NONE } else { managed_ref_kind(st, var_type(st, binding)) }
-    if binding >= 0 && modal_binding_downgraded(st, binding) && modal_contains_writable(st, var_type(st, binding)) {
+    let root = if binding < 0 { HIR_REF_NONE } else { managed_ref_kind(st, var_type(local_table_of(st), binding)) }
+    if binding >= 0 && modal_binding_downgraded(st, binding) && modal_contains_writable(st, var_type(local_table_of(st), binding)) {
         report_error_at(st, pos, "E0903", "cannot call a mut self method through a downgraded binding")
         return
     }
@@ -326,7 +326,7 @@ fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: Str
     if qualifier == HIR_REF_MUT || root == HIR_REF_MUT || !receiver_starts_with_binding(value) { return }
     if !receiver_place_mutable(st, value) {
         let binding = operand_binding(st, value, true)
-        let owner = if binding >= 0 { token_text(st, ivec_get(local_table_of(st).var_positions, binding)) } else { "owner" }
+        let owner = if binding >= 0 { token_text(token_buffer_of(st), ivec_get(local_table_of(st).var_positions, binding)) } else { "owner" }
         report_error_at(st, pos, "E0203", "`mut self` method `" + name +
             "` requires a mutable receiver; declare `let mut " + owner + "` or pass `mut " + owner + "`")
     }
@@ -334,7 +334,7 @@ fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: Str
 
 fn container_call(st: CompilerState, id: i64, receiver: String, args: String) -> String {
     let mut name: String = svec_get(decl_table_of(st).fn_names, id)
-    if container_mut_receiver(st, id) { name = name + ".$place" }
+    if container_mut_receiver(decl_table_of(st), id) { name = name + ".$place" }
     return "(call " + name + " " + receiver + args + ")"
 }
 
@@ -353,7 +353,7 @@ fn option_pattern(st: CompilerState, binding: String, payload: i64) -> String {
 }
 
 fn raw_dereference(st: CompilerState, pos: i64, operand: String, writing: bool) -> String {
-    let pointer: i64 = get_last_ty(st)
+    let pointer: i64 = get_last_ty(body_frame_of(st))
     let element: i64 = type_component(st, pointer, 0)
     let qualifier = managed_ref_kind(st, pointer)
     if qualifier != HIR_REF_NONE && element != TY_VOID {
@@ -389,7 +389,7 @@ fn skip_binding_pattern(st: CompilerState) -> bool {
         let kind: i64 = peek_kind(st)
         if depth == 0 {
             if kind == 61 { return true }
-            if kind == 125 || kind == 59 || (cur_pos(st) > start && token_line(st, cur_pos(st)) != token_line(st, cur_pos(st) - 1)) {
+            if kind == 125 || kind == 59 || (cur_pos(st) > start && token_line(token_buffer_of(st), cur_pos(st)) != token_line(token_buffer_of(st), cur_pos(st) - 1)) {
                 break
             }
         }
@@ -429,12 +429,12 @@ fn tuple_binding_start(st: CompilerState) -> bool {
     let mut count: i64 = 0
     while true {
         if peek_kind_at(st, offset) == 1 {
-            let mode = token_text(st, cur_pos(st) + offset)
+            let mode = token_text(token_buffer_of(st), cur_pos(st) + offset)
             if mode == "mut" || mode == "move" { offset += 1 }
         }
         if peek_kind_at(st, offset) != 1 { return false }
         let pos = cur_pos(st) + offset
-        let name = token_text(st, pos)
+        let name = token_text(token_buffer_of(st), pos)
         if name == "true" || name == "false" || name == "null" || name == "none" || name == "void" ||
             builtin_pattern_variant(name) || imported_pattern_variant(st, pos) >= 0 { return false }
         offset += 1
@@ -469,7 +469,7 @@ fn tuple_binding_plan(st: CompilerState, ty: i64, names: i64, modes: i64, subjec
 }
 
 fn emit_loop_binding(st: CompilerState, pos: i64, ty: i64, value: String) {
-    if str_eq(token_text(st, pos), "_") {
+    if str_eq(token_text(token_buffer_of(st), pos), "_") {
         check_discard(st, pos, value, ty)
         hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
         return
@@ -687,7 +687,7 @@ fn specialize_function(st: CompilerState, pos: i64, name: String, template: i64,
         if let Some(function) = gec_exact_instance(memo, slot, template, owner, argument, name) { return function }
     }
     let mangled: String = specialized_name(st, name, args)
-    let existing: i64 = lookup_fn(st, mangled)
+    let existing: i64 = lookup_fn(decl_table_of(st), mangled)
     if existing >= 0 {
         if single {
             while memo.len() <= slot {
@@ -763,8 +763,8 @@ fn debug_string_expr(st: CompilerState, pos: i64, ty: i64, value: String) -> Str
     let kind: i64 = aggregate_kind(st, owner)
     if kind < 1 || kind > 3 { return "" }
     let method: i64 = container_method(st, pos, value, owner, "debug_str")
-    if method < 0 || !has_receiver(st, method) || ivec_len(fn_param_types(st, method)) != 1 ||
-        fn_ret(st, method) != 1 || container_mut_receiver(st, method) {
+    if method < 0 || !has_receiver(decl_table_of(st), method) || ivec_len(fn_param_types(st, method)) != 1 ||
+        fn_ret(decl_table_of(st), method) != 1 || container_mut_receiver(decl_table_of(st), method) {
         return ""
     }
     let _ok: bool = validate_container_method(st, pos, method, "debug_str", owner, 1)
@@ -779,8 +779,8 @@ fn format_template_call(st: CompilerState, pos: i64, ty: i64, operands: i64, nam
     let index: i64 = svec_len(values) - 1
     let value: String = svec_get(values, index)
     let method: i64 = container_method(st, pos, value, owner, name)
-    if method < 0 || !has_receiver(st, method) || ivec_len(fn_param_types(st, method)) != 1 ||
-        fn_ret(st, method) != 1 || container_mut_receiver(st, method) || receiver_moves(ivec_get(decl_table_of(st).fn_moves, method)) {
+    if method < 0 || !has_receiver(decl_table_of(st), method) || ivec_len(fn_param_types(st, method)) != 1 ||
+        fn_ret(decl_table_of(st), method) != 1 || container_mut_receiver(decl_table_of(st), method) || receiver_moves(ivec_get(decl_table_of(st).fn_moves, method)) {
         return ty
     }
     let _ok: bool = validate_container_method(st, pos, method, name, owner, 1)
@@ -799,7 +799,7 @@ fn builder_assign(st: CompilerState, pos: i64, builder: i64, owner: i64, depth: 
     let slot: i64 = meta_builder_local_find(st, builder, field)
     if slot >= 0 {
         let id: i64 = meta_binding_index(st, slot, 4)
-        let name: String = var_kir_name(st, id)
+        let name: String = var_kir_name(local_table_of(st), id)
         if meta_binding_index(st, slot, 6) == 0 {
             emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, meta_field_type(st, owner, field)) + " " + value)
             ivec_set(helper_needs_of(st).array_accessors, meta_binding_slot(st, slot, 6), 1)
@@ -838,7 +838,7 @@ fn builder_finish(st: CompilerState, pos: i64, builder: i64, owner: i64) -> Stri
             let _name: i64 = svec_push(missing, name)
         } else {
             let id: i64 = meta_binding_index(st, slot, 4)
-            buf_push_str(out, " " + svec_get(names, i) + "=(var " + var_kir_name(st, id) + ")")
+            buf_push_str(out, " " + svec_get(names, i) + "=(var " + var_kir_name(local_table_of(st), id) + ")")
         }
         i += 1
     }
@@ -868,7 +868,7 @@ fn parse_builder_decl(st: CompilerState, name_pos: i64, annotated: i64) {
     if !expect_kind(st, 1, "builder after `meta.`") {
         return
     }
-    if !str_eq(token_text(st, member_pos), "builder") {
+    if !str_eq(token_text(token_buffer_of(st), member_pos), "builder") {
         report_error_at(st, name_pos, "E0813", "unknown meta constructor")
         return
     }
@@ -884,7 +884,7 @@ fn parse_builder_decl(st: CompilerState, name_pos: i64, annotated: i64) {
     if annotated >= 0 && annotated != ty {
         report_error_at(st, name_pos, "E0202", "builder binding type does not match meta.builder")
     }
-    meta_record_reflection(st, ty)
+    meta_record_reflection(helper_needs_of(st), ty)
     meta_binding_push(st, name_pos, META_BUILDER, name_pos, ty, body_frame_of(st).scope_depth, 0)
     let names: i64 = member_names(st, ty)
     let types: i64 = member_types(st, ty)

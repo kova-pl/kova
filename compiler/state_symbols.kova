@@ -12,7 +12,7 @@ import std.collections.{Vec}
 import rt_pkg_policy.{is_rt_package_name}
 
 fn enable_modal_package(st: CompilerState, pos: i64) {
-    let module = token_package(st, pos)
+    let module = token_package(source_snapshot_of(st), pos)
     if !contains_number(import_table_of(st).modal_packages, module) {
         let _enabled = ivec_push(import_table_of(st).modal_packages, module)
     }
@@ -39,20 +39,20 @@ fn method_name(st: CompilerState, owner: i64, name: String) -> String {
     let receiver = aggregate_name(st, owner)
     // Provider objects also contain the original methods. Disambiguate
     // private receivers whose aggregate name has no package qualifier.
-    if pos >= 0 && !has_decl_flag(ivec_get(entry, 7), 16) && receiver == token_text(st, pos) {
+    if pos >= 0 && !has_decl_flag(ivec_get(entry, 7), 16) && receiver == token_text(token_buffer_of(st), pos) {
         return "$method.$private." + package_name(st, pos) + "." + receiver + "." + name
     }
     return "$method." + receiver + "." + name
 }
 
-fn has_receiver(st: CompilerState, id: i64) -> bool {
-    return ivec_get(decl_table_of(st).fn_receivers, id) != 0
+fn has_receiver(domain: FrontendDeclTable, id: i64) -> bool {
+    return ivec_get(domain.fn_receivers, id) != 0
 }
 
-fn lookup_fn(st: CompilerState, name: String) -> i64 {
-    let index: i64 = decl_table_of(st).fn_index
+fn lookup_fn(domain: FrontendDeclTable, name: String) -> i64 {
+    let index: i64 = domain.fn_index
     let mut i: i64 = ivec_get(index, 2)
-    let names: i64 = decl_table_of(st).fn_names
+    let names: i64 = domain.fn_names
     while i < svec_len(names) {
         sym_index_insert(index, svec_get(names, i), i)
         i += 1
@@ -61,18 +61,18 @@ fn lookup_fn(st: CompilerState, name: String) -> i64 {
     return sym_index_find(index, name)
 }
 
-fn test_mode(st: CompilerState) -> bool {
-    return (build_plan_of(st).running_tests != 0)
+fn test_mode(domain: FrontendBuildPlan) -> bool {
+    return (domain.running_tests != 0)
 }
 
 fn check_function_access(st: CompilerState, pos: i64, id: i64, action: String) {
     let flags = ivec_get(decl_table_of(st).fn_flags, id)
     if is_extern_c(flags) {
         let sites = decl_table_of(st).fn_extern_redeclarations
-        let module = token_package(st, pos)
+        let module = token_package(source_snapshot_of(st), pos)
         let mut i = 0
         while i < ivec_len(sites) {
-            if ivec_get(sites, i) == id && same_package(st, module, token_package(st, ivec_get(sites, i + 1))) {
+            if ivec_get(sites, i) == id && same_package(source_snapshot_of(st), module, token_package(source_snapshot_of(st), ivec_get(sites, i + 1))) {
                 return
             }
             i += 2
@@ -83,12 +83,12 @@ fn check_function_access(st: CompilerState, pos: i64, id: i64, action: String) {
 
 fn kir_function_name(st: CompilerState, name: String) -> String {
     if str_eq(name, "keel_trap_with_kind") {
-        let id = lookup_fn(st, name)
+        let id = lookup_fn(decl_table_of(st), name)
         if id >= 0 && is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) {
             return typed_trap_kir_symbol()
         }
     }
-    if test_mode(st) && str_eq(name, "main") {
+    if test_mode(build_plan_of(st)) && str_eq(name, "main") {
         return "$source.main"
     }
     return name
@@ -113,8 +113,8 @@ fn lookup_var(st: CompilerState, name: String) -> i64 {
     return -1
 }
 
-fn var_type(st: CompilerState, id: i64) -> i64 {
-    return ivec_get(local_table_of(st).var_types, id)
+fn var_type(domain: FrontendLocalTable, id: i64) -> i64 {
+    return ivec_get(domain.var_types, id)
 }
 
 // Each activation stores its parent, the owner binding's token position,
@@ -130,8 +130,8 @@ fn active_island_pin(st: CompilerState, owner: i64) -> i64 {
     return -1
 }
 
-fn active_mutable_frame(st: CompilerState) -> i64 {
-    let mut frame = region_facts_of(st).island_frame
+fn active_mutable_frame(domain: FrontendRegionFacts) -> i64 {
+    let mut frame = domain.island_frame
     while frame != 0 {
         if ivec_get(frame, 4) != 0 { return frame }
         frame = ivec_get(frame, 0)
@@ -140,16 +140,16 @@ fn active_mutable_frame(st: CompilerState) -> i64 {
 }
 
 fn modal_binding_downgraded(st: CompilerState, binding: i64) -> bool {
-    let frame = active_mutable_frame(st)
+    let frame = active_mutable_frame(region_facts_of(st))
     let isolated = region_facts_of(st).isolate_base
     return (frame != 0 && binding < ivec_get(frame, 2)) || (isolated >= 0 && binding < isolated)
 }
 
 fn modal_var_type(st: CompilerState, pos: i64, binding: i64) -> i64 {
-    let ty = var_type(st, binding)
+    let ty = var_type(local_table_of(st), binding)
     let kind = managed_ref_kind(st, ty)
     if !modal_binding_downgraded(st, binding) { return ty }
-    if kind == HIR_REF_MUT || (kind == HIR_REF_FROZEN && active_mutable_frame(st) != 0) {
+    if kind == HIR_REF_MUT || (kind == HIR_REF_FROZEN && active_mutable_frame(region_facts_of(st)) != 0) {
         return managed_ref_type(st, pos, pointee_type(st, ty), HIR_REF_TEMP_RO)
     }
     if kind == HIR_REF_NONE && modal_contains_writable(st, ty) {
@@ -158,12 +158,12 @@ fn modal_var_type(st: CompilerState, pos: i64, binding: i64) -> i64 {
     return ty
 }
 
-fn var_mutable(st: CompilerState, id: i64) -> bool {
-    return ivec_get(local_table_of(st).var_is_mut, id) != 0
+fn var_mutable(domain: FrontendLocalTable, id: i64) -> bool {
+    return ivec_get(domain.var_is_mut, id) != 0
 }
 
-fn var_kir_name(st: CompilerState, id: i64) -> String {
-    return svec_get(local_table_of(st).var_kir_names, id)
+fn var_kir_name(domain: FrontendLocalTable, id: i64) -> String {
+    return svec_get(domain.var_kir_names, id)
 }
 
 fn cleanup_place_name(st: CompilerState, id: i64) -> String {
@@ -173,12 +173,12 @@ fn cleanup_place_name(st: CompilerState, id: i64) -> String {
 
 fn var_kir_value(st: CompilerState, id: i64) -> String {
     let place = cleanup_place_name(st, id)
-    if str_eq(place, "") { return "(var " + var_kir_name(st, id) + ")" }
+    if str_eq(place, "") { return "(var " + var_kir_name(local_table_of(st), id) + ")" }
     return "(un * (var " + place + "))"
 }
 
 fn reg_var(st: CompilerState, pos: i64, ty: i64, is_mut: i64) -> String {
-    return reg_named_var(st, pos, token_text(st, pos), ty, is_mut)
+    return reg_named_var(st, pos, token_text(token_buffer_of(st), pos), ty, is_mut)
 }
 
 fn reg_named_var(st: CompilerState, pos: i64, name: String, ty: i64, is_mut: i64) -> String {
@@ -234,12 +234,12 @@ fn reg_named_var(st: CompilerState, pos: i64, name: String, ty: i64, is_mut: i64
 fn lookup_trait(st: CompilerState, name: String) -> i64 {
     let index: i64 = impl_index_of(st).trait_index
     let mut i: i64 = ivec_get(index, 2)
-    let table: i64 = aggregate_table(st)
+    let table: i64 = aggregate_table(type_store_of(st))
     while i < ivec_len(table) {
         let ty: i64 = i + first_aggregate_type()
         if aggregate_kind(st, ty) == 7 {
             let pos = ivec_get(aggregate_entry(st, ty), 0)
-            let name = if qualified_package(st, token_package(st, pos)) { aggregate_name(st, ty) }
+            let name = if qualified_package(st, token_package(source_snapshot_of(st), pos)) { aggregate_name(st, ty) }
                 else { aggregate_base_name(st, ty) }
             sym_index_insert(index, name, ty)
         }
@@ -252,9 +252,9 @@ fn lookup_trait(st: CompilerState, name: String) -> i64 {
     // same public name (for example a bespoke `TaskManager` next to `std.task`).
     // Resolve the name from the package that is currently being checked so each
     // module keeps its own trait instead of the flat table hiding one of them.
-    if shadow_name_registered(st, name) {
-        let current: i64 = token_package(st, cur_pos(st))
-        if !same_package(st, token_package(st, ivec_get(aggregate_entry(st, found), 0)), current) {
+    if shadow_name_registered(impl_index_of(st), name) {
+        let current: i64 = token_package(source_snapshot_of(st), cur_pos(st))
+        if !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), ivec_get(aggregate_entry(st, found), 0)), current) {
             let local: i64 = trait_in_package(st, name, current)
             if local >= 0 { return local }
         }
@@ -262,22 +262,22 @@ fn lookup_trait(st: CompilerState, name: String) -> i64 {
     return found
 }
 
-fn shadow_name_registered(st: CompilerState, name: String) -> bool {
+fn shadow_name_registered(domain: FrontendImplIndex, name: String) -> bool {
     let mut i: i64 = 0
-    while i < svec_len(impl_index_of(st).trait_shadow_names) {
-        if str_eq(svec_get(impl_index_of(st).trait_shadow_names, i), name) { return true }
+    while i < svec_len(domain.trait_shadow_names) {
+        if str_eq(svec_get(domain.trait_shadow_names, i), name) { return true }
         i += 1
     }
     return false
 }
 
 fn trait_in_package(st: CompilerState, name: String, owner_pkg: i64) -> i64 {
-    let table: i64 = aggregate_table(st)
+    let table: i64 = aggregate_table(type_store_of(st))
     let mut i: i64 = 0
     while i < ivec_len(table) {
         let ty: i64 = i + first_aggregate_type()
         if aggregate_kind(st, ty) == 7 && str_eq(aggregate_base_name(st, ty), name) &&
-            same_package(st, token_package(st, ivec_get(aggregate_entry(st, ty), 0)), owner_pkg) {
+            same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), ivec_get(aggregate_entry(st, ty), 0)), owner_pkg) {
             return ty
         }
         i += 1
@@ -357,7 +357,7 @@ fn manager_implements(st: CompilerState, ty: i64, trait_name: String) -> bool {
 // providers. Policy implementations never return addresses or reclaim storage.
 fn bundled_mem_declaration(st: CompilerState, pos: i64) -> bool {
     return str_eq(package_name(st, pos), "std.mem") &&
-        contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(st, pos))
+        contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(source_snapshot_of(st), pos))
 }
 
 fn is_mem_manager_trait(st: CompilerState, ty: i64) -> bool {
@@ -377,7 +377,7 @@ fn raw_mem_operation(st: CompilerState, id: i64) -> bool {
     if id < 0 { return false }
     let pos = ivec_get(decl_table_of(st).fn_positions, id)
     if !bundled_mem_declaration(st, pos) { return false }
-    let name = token_text(st, pos)
+    let name = token_text(token_buffer_of(st), pos)
     if str_eq(name, "custom_mem_alloc") ||
         str_eq(name, "custom_mem_destroy") || str_eq(name, "custom_mem_used") { return true }
     let params = fn_param_types(st, id)

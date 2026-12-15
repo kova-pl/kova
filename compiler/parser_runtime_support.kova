@@ -59,7 +59,7 @@ fn record_local(st: CompilerState, pos: i64, ty: i64, is_mut: i64, owner: String
     let _ty: i64 = ivec_push(analysis_index_of(st).snapshot_locals, ty)
     let _mut: i64 = ivec_push(analysis_index_of(st).snapshot_locals, is_mut)
     let _depth: i64 = ivec_push(analysis_index_of(st).snapshot_locals, body_frame_of(st).scope_depth)
-    let _name: i64 = svec_push(analysis_index_of(st).snapshot_local_strings, token_text(st, pos))
+    let _name: i64 = svec_push(analysis_index_of(st).snapshot_local_strings, token_text(token_buffer_of(st), pos))
     let _owner: i64 = svec_push(analysis_index_of(st).snapshot_local_strings, owner)
 }
 
@@ -110,7 +110,7 @@ fn function_reference(st: CompilerState, pos: i64, name: String, id: i64) -> Str
     let lazy = ty >= 0 && is_lazy_import_call(st, pos, declaration, name, -1)
     if lazy {
         let effects = function_effects(st, ty)
-        ty = function_type(st, declaration, fn_param_types(st, id), fn_ret(st, id), effects - effects % 2)
+        ty = function_type(st, declaration, fn_param_types(st, id), fn_ret(decl_table_of(st), id), effects - effects % 2)
     }
     let expected: i64 = body_frame_of(st).expected_expr_ty
     let target: String = kir_function_name(st, name)
@@ -148,15 +148,15 @@ fn add_operand(list: i64, expr: String, prelude: String, ty: i64) {
     let _borrow = ivec_push(ivec_get(list, 3), 0)
 }
 
-fn group_followed_by_optional(st: CompilerState, open: i64) -> bool {
+fn group_followed_by_optional(domain: FrontendTokenBuffer, open: i64) -> bool {
     let mut pos = open + 1
     let mut depth = 1
-    while pos < ivec_len(token_buffer_of(st).tok_kinds) {
-        let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
+    while pos < ivec_len(domain.tok_kinds) {
+        let kind = ivec_get(domain.tok_kinds, pos)
         if kind == 0 { return false }
         if kind == 40 { depth += 1 }
         if kind == 41 { depth -= 1 }
-        if depth == 0 { return ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == TOK_QUESTION_DOT }
+        if depth == 0 { return ivec_get(domain.tok_kinds, pos + 1) == TOK_QUESTION_DOT }
         pos += 1
     }
     return false
@@ -191,13 +191,13 @@ fn open_slice_end(st: CompilerState, base_ty: i64, receiver: String) -> String {
     if aggregate_kind(st, base_ty) == 20 {
         return "(int " + i64_text(type_component(st, base_ty, 1)) + ")"
     }
-    return slice_expression(st, base_ty, "SLICE_LEN", " " + receiver)
+    return slice_expression(helper_needs_of(st), base_ty, "SLICE_LEN", " " + receiver)
 }
 
 fn lossless_numeric_conversion(st: CompilerState, source: i64, target: i64) -> bool {
     if source == target { return true }
-    let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(st))
-    let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(st))
+    let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(target_info_of(st)))
+    let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(target_info_of(st)))
     if is_integer_type(source) && is_integer_type(target) {
         if is_unsigned_type(source) == is_unsigned_type(target) { return tw >= sw }
         return is_unsigned_type(source) && !is_unsigned_type(target) && tw > sw
@@ -222,7 +222,7 @@ fn integer_bound(st: CompilerState, ty: i64, minimum: bool) -> String {
         return if minimum { zero } else { "(un ~ " + zero + ")" }
     }
     let shift: String = "(scalar " + kir + " " +
-        i64_text(integer_bit_width_for_target(ty, configured_pointer_width(st)) - 1) + ")"
+        i64_text(integer_bit_width_for_target(ty, configured_pointer_width(target_info_of(st))) - 1) + ")"
     let low: String = "(bin << (scalar " + kir + " 1) " + shift + ")"
     return if minimum { low } else { "(un ~ " + low + ")" }
 }
@@ -282,7 +282,7 @@ fn cgu_function_annotation(scope: CguEmissionScope, shared_body: String) -> Stri
 
 fn emit_cgu_owner(st: CompilerState, kind: String, name: String, pos: i64) {
     if !(build_plan_of(st).emit_cgu_sources != 0) || pos < 0 { return }
-    let owner = token_package(st, pos)
+    let owner = token_package(source_snapshot_of(st), pos)
     if owner < 0 { return }
     emit_line(st, "; cgu-owner " + kind + " " + kir_comment_quote(name) + " " +
         kir_comment_quote(svec_get(source_snapshot_of(st).module_packages, owner)))
@@ -365,12 +365,12 @@ fn install_builtin_support(st: CompilerState) {
 }
 
 fn install_string_method_support(st: CompilerState) {
-    if lookup_fn(st, "__keel_str_contains") >= 0 { return }
+    if lookup_fn(decl_table_of(st), "__keel_str_contains") >= 0 { return }
     let mut source: String = ""
-    if lookup_fn(st, "keel_str_byte_len") < 0 {
+    if lookup_fn(decl_table_of(st), "keel_str_byte_len") < 0 {
         source = source + "extern \"C\" fn keel_str_byte_len(s: String) -> i64\n"
     }
-    if lookup_fn(st, "keel_str_byte_at_known") < 0 {
+    if lookup_fn(decl_table_of(st), "keel_str_byte_at_known") < 0 {
         source = source + "extern \"C\" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64\n"
     }
     source = source +
@@ -432,10 +432,10 @@ fn record_slice_loan(st: CompilerState, binding: i64, pos: i64, view: i64) {
 // A loan assigned to an enclosing binding must survive both statement
 // cleanup here and this block's exit. Compare declaration positions so
 // a shadowing local with the same spelling stays local.
-fn outer_slice_view(st: CompilerState, view: i64, bindings: i64) -> bool {
+fn outer_slice_view(domain: FrontendLocalTable, view: i64, bindings: i64) -> bool {
     if view <= 0 { return false }
     for i in 0..bindings {
-        if ivec_get(local_table_of(st).var_positions, i) == view { return true }
+        if ivec_get(domain.var_positions, i) == view { return true }
     }
     return false
 }
@@ -445,7 +445,7 @@ fn restore_slice_loans(st: CompilerState, base: i64, bindings: i64) {
     let mut retained = base
     while loan != base {
         let parent = ivec_get(loan, 0)
-        if ivec_get(loan, 1) >= 0 && outer_slice_view(st, ivec_get(loan, 2), bindings) {
+        if ivec_get(loan, 1) >= 0 && outer_slice_view(local_table_of(st), ivec_get(loan, 2), bindings) {
             ivec_set(loan, 0, retained)
             retained = loan
         }
@@ -461,7 +461,7 @@ fn finish_slice_loans(st: CompilerState, base: i64, bindings: i64, start: i64) {
     let mut loan = loan_facts_of(st).string_loans
     while loan != base {
         let view = ivec_get(loan, 2)
-        if view >= 0 && ivec_get(loan, 1) >= 0 && !outer_slice_view(st, view, bindings) {
+        if view >= 0 && ivec_get(loan, 1) >= 0 && !outer_slice_view(local_table_of(st), view, bindings) {
             let mut live = false
             let mut depth = 0
             let mut at = start
@@ -470,7 +470,7 @@ fn finish_slice_loans(st: CompilerState, base: i64, bindings: i64, start: i64) {
                 if kind == 0 || (kind == 125 && depth == 0) { break }
                 if kind == 123 { depth += 1 }
                 if kind == 125 { depth -= 1 }
-                if kind == 1 && token_text(st, at) == token_text(st, view) {
+                if kind == 1 && token_text(token_buffer_of(st), at) == token_text(token_buffer_of(st), view) {
                     live = true
                     break
                 }
@@ -493,7 +493,7 @@ fn bind_slice_loans(st: CompilerState, previous: i64, name: i64, first: i64) {
         let view = ivec_get(loan, 2)
         if view > 0 && ivec_get(loan, 1) >= 0 {
             for at in first..cur_pos(st) {
-                if token_text(st, at) == token_text(st, view) {
+                if token_text(token_buffer_of(st), at) == token_text(token_buffer_of(st), view) {
                     record_slice_loan(st, ivec_get(loan, 1), name, name)
                     break
                 }
@@ -631,14 +631,14 @@ fn merge_placement_origins(a: i64, b: i64) -> i64 {
     return deeper
 }
 
-fn record_placement_origin(st: CompilerState, value: String, origin: i64) {
-    let _value = svec_push(region_facts_of(st).placed_refs, value)
-    let _depth = ivec_push(region_facts_of(st).placement_depths, placement_scope_depth(origin))
-    let _origin = ivec_push(region_facts_of(st).placement_origins, origin)
+fn record_placement_origin(domain: FrontendRegionFacts, value: String, origin: i64) {
+    let _value = svec_push(domain.placed_refs, value)
+    let _depth = ivec_push(domain.placement_depths, placement_scope_depth(origin))
+    let _origin = ivec_push(domain.placement_origins, origin)
 }
 
 fn remember_placement_origin(st: CompilerState, value: String, origin: i64) {
-    if origin != 0 { record_placement_origin(st, value, origin) }
+    if origin != 0 { record_placement_origin(region_facts_of(st), value, origin) }
 }
 
 fn remember_placement(st: CompilerState, value: String, depth: i64) {
@@ -657,7 +657,7 @@ fn bytes_return_payload(st: CompilerState, ty: i64) -> i64 {
 
 fn track_scoped_allocation(st: CompilerState, value: String) -> String {
     let depth: i64 = region_facts_of(st).ambient_manager_depth
-    let ty: i64 = get_last_ty(st)
+    let ty: i64 = get_last_ty(body_frame_of(st))
     if depth == 0 || !type_contains_arena_storage(st, ty) {
         return value
     }
@@ -675,15 +675,15 @@ fn track_scoped_allocation(st: CompilerState, value: String) -> String {
     let payload = bytes_return_payload(st, ty)
     let target = if payload >= 0 { kir_direct_target(value) } else { "" }
     if owned_bytes_constructor(st, payload, target) {
-        remember_bytes_evidence(st, temporary, 0)
+        remember_bytes_evidence(region_facts_of(st), temporary, 0)
     } else {
-        let callee = if target != "" { lookup_fn(st, target) } else { -1 }
+        let callee = if target != "" { lookup_fn(decl_table_of(st), target) } else { -1 }
         if callee >= 0 {
             let condition = ivec_new()
             let _depth = ivec_push(condition, depth)
             let _callee = ivec_push(condition, callee)
             remember_placement_origin(st, temporary, -condition)
-            remember_bytes_evidence(st, temporary, bytes_callee_evidence(callee))
+            remember_bytes_evidence(region_facts_of(st), temporary, bytes_callee_evidence(callee))
         } else {
             remember_placement(st, temporary, depth)
         }
@@ -704,15 +704,15 @@ fn bytes_callee_evidence(callee: i64) -> i64 {
     return evidence
 }
 
-fn remember_bytes_evidence(st: CompilerState, temporary: String, evidence: i64) {
-    if evidence >= 0 { sym_index_insert(region_facts_of(st).bytes_temporary_evidence, temporary, evidence) }
+fn remember_bytes_evidence(domain: FrontendRegionFacts, temporary: String, evidence: i64) {
+    if evidence >= 0 { sym_index_insert(domain.bytes_temporary_evidence, temporary, evidence) }
 }
 
 fn bytes_value_with_evidence(st: CompilerState, ty: i64, value: String, evidence: i64, origin: i64) -> String {
     let name = new_temporary(st)
     let local = "(var " + name + ")"
     let kir = ty_to_kir(st, ty)
-    remember_bytes_evidence(st, local, evidence)
+    remember_bytes_evidence(region_facts_of(st), local, evidence)
     remember_placement_origin(st, local, origin)
     return "(with_expr " + kir + " none (block (let " + name + " " + kir + " " + value + ") (tail " + local + ")))"
 }
@@ -738,15 +738,15 @@ fn owned_bytes_evidence(st: CompilerState, ty: i64, value: String) -> i64 {
     }
     let target = kir_direct_target(value)
     if owned_bytes_constructor(st, payload, target) { return 0 }
-    let callee = if target != "" { lookup_fn(st, target) } else { -1 }
+    let callee = if target != "" { lookup_fn(decl_table_of(st), target) } else { -1 }
     return if callee >= 0 { bytes_callee_evidence(callee) } else { -1 }
 }
 
 fn record_bytes_return(st: CompilerState, ty: i64, value: String) {
-    let owner = current_suspend_scope(st)
+    let owner = current_suspend_scope(body_frame_of(st))
     if owner < 0 || region_facts_of(st).island_return != 0 || diagnostic_scope_of(st).suppress_diagnostics != 0 ||
         has_decl_flag(body_frame_of(st).current_fn_flags, WITH_ERR_BOUNDARY_FLAG) ||
-        bytes_return_payload(st, fn_ret(st, owner)) < 0 { return }
+        bytes_return_payload(st, fn_ret(decl_table_of(st), owner)) < 0 { return }
     let returns = escape_summary_of(st).bytes_return_evidence
     while ivec_len(returns) <= owner { let _entry = ivec_push(returns, 0) }
     let previous = ivec_get(returns, owner)
@@ -1036,7 +1036,7 @@ fn ensure_string_concat(st: CompilerState, count: i64) {
             let mut declared = name == "keel_str_value_address" || name == "keel_str_value_copy" || name == "keel_copy_bytes"
             let mut j = 0
             while j < svec_len(decl_table_of(st).fn_names) {
-                if is_extern_c(ivec_get(decl_table_of(st).fn_flags, j)) && token_text(st, ivec_get(decl_table_of(st).fn_positions, j)) == name {
+                if is_extern_c(ivec_get(decl_table_of(st).fn_flags, j)) && token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, j)) == name {
                     declared = true
                 }
                 j += 1
@@ -1114,7 +1114,7 @@ fn native_index_item(st: CompilerState, pos: i64, ty: i64, receiver: String, ind
     if aggregate_kind(st, ty) == 20 {
         return fixed_array_index(st, pos, ty, receiver, index)
     }
-    return slice_expression(st, ty, "SLICE_BYTE", " " + receiver + " " + index)
+    return slice_expression(helper_needs_of(st), ty, "SLICE_BYTE", " " + receiver + " " + index)
 }
 
 // Keep RHS evaluation inside SET: KIR obtains the destination address first.
@@ -1159,7 +1159,7 @@ fn coerce_dyn_branch(st: CompilerState, parts: i64, index: i64, pos: i64, expect
     if !str_eq(tail, "") {
         set_last_ty(st, ivec_get(types, index))
         svec_set(values, index, coerce_value(st, pos, expected, tail, "branch result"))
-        ivec_set(types, index, get_last_ty(st))
+        ivec_set(types, index, get_last_ty(body_frame_of(st)))
     }
 }
 
@@ -1206,7 +1206,7 @@ fn uses_branch_value(st: CompilerState) -> bool {
         return true
     }
     let pos: i64 = cur_pos(st)
-    return binary_precedence(kind) > 0 && token_line(st, pos) == token_line(st, pos - 1)
+    return binary_precedence(kind) > 0 && token_line(token_buffer_of(st), pos) == token_line(token_buffer_of(st), pos - 1)
 }
 
 fn protocol_place_method(name: String) -> bool {
@@ -1216,7 +1216,7 @@ fn protocol_place_method(name: String) -> bool {
 fn test_discovery_id(st: CompilerState, tests: i64, index: i64) -> String {
     let display = ivec_get(tests, index * 2)
     let body = ivec_get(tests, index * 2 + 1)
-    let symbol = if body < 0 { svec_get(decl_table_of(st).fn_names, -1 - body) } else { token_text(st, display) }
+    let symbol = if body < 0 { svec_get(decl_table_of(st).fn_names, -1 - body) } else { token_text(token_buffer_of(st), display) }
     return package_name(st, display) + "::" + symbol
 }
 
@@ -1228,7 +1228,7 @@ fn discovered_test_function(st: CompilerState, tests: i64, index: i64) -> String
 
 fn test_function_name(st: CompilerState, index: i64) -> String {
     let name: String = "__keel_test_" + i64_text(index)
-    if lookup_fn(st, name) >= 0 {
+    if lookup_fn(decl_table_of(st), name) >= 0 {
         return "$" + name
     }
     return name
@@ -1252,10 +1252,10 @@ fn test_pass_literal(name: String) -> String {
 }
 
 fn emit_test_main(st: CompilerState, tests: i64) {
-    if (build_plan_of(st).agent_test != 0) && lookup_fn(st, "keel_eprintln") < 0 { emit_line(st, "EXT keel_eprintln void str") }
+    if (build_plan_of(st).agent_test != 0) && lookup_fn(decl_table_of(st), "keel_eprintln") < 0 { emit_line(st, "EXT keel_eprintln void str") }
     let todo_count = test_todo_count(st)
     if todo_count > 0 {
-        if lookup_fn(st, "keel_argv") < 0 { emit_line(st, "EXT keel_argv str i64") }
+        if lookup_fn(decl_table_of(st), "keel_argv") < 0 { emit_line(st, "EXT keel_argv str i64") }
     }
     emit_line(st, "FN main i64")
     if todo_count > 0 {
@@ -1280,7 +1280,7 @@ fn emit_test_main(st: CompilerState, tests: i64) {
             i += 2
             continue
         }
-        let name: String = token_text(st, ivec_get(tests, i))
+        let name: String = token_text(token_buffer_of(st), ivec_get(tests, i))
         let body = ivec_get(tests, i + 1)
         let id = if body < 0 { -1 - body } else { -1 }
         if id >= 0 && ivec_len(fn_param_types(st, id)) != 0 {
@@ -1303,7 +1303,7 @@ fn emit_test_main(st: CompilerState, tests: i64) {
 
 fn emit_test_call(st: CompilerState, tests: i64, index: i64) {
     let body = ivec_get(tests, index * 2 + 1)
-    let ret = if body < 0 { fn_ret(st, -1 - body) } else { 3 }
+    let ret = if body < 0 { fn_ret(decl_table_of(st), -1 - body) } else { 3 }
     let call = "(call " + discovered_test_function(st, tests, index) + ")"
     if aggregate_kind(st, ret) == 5 {
         let ok = ty_to_kir(st, type_component(st, ret, 0))
@@ -1317,5 +1317,5 @@ fn emit_test_call(st: CompilerState, tests: i64, index: i64) {
 
 fn branch_hint_start(st: CompilerState) -> bool {
     return peek_kind(st) == 64 && peek_kind_at(st, 2) == 40 &&
-        expression_annotation(token_text(st, cur_pos(st) + 1))
+        expression_annotation(token_text(token_buffer_of(st), cur_pos(st) + 1))
 }

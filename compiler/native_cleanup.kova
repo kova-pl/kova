@@ -14,18 +14,18 @@ const ERR_SITE_ORIGIN: i64 = 2
 
 fn emit_cleanup_runtime(st: CompilerState) {
     let err_sites = helper_needs_of(st).err_site_used
-    if (err_sites & ERR_SITE_PROPAGATION) != 0 && lookup_fn(st, "keel_obs_record_err_propagation") < 0 {
+    if (err_sites & ERR_SITE_PROPAGATION) != 0 && lookup_fn(decl_table_of(st), "keel_obs_record_err_propagation") < 0 {
         emit_line(st, "EXT keel_obs_record_err_propagation void u32")
     }
-    if (err_sites & ERR_SITE_ORIGIN) != 0 && lookup_fn(st, "keel_obs_record_err_origin") < 0 {
+    if (err_sites & ERR_SITE_ORIGIN) != 0 && lookup_fn(decl_table_of(st), "keel_obs_record_err_origin") < 0 {
         emit_line(st, "EXT keel_obs_record_err_origin void u32")
     }
-    if helper_needs_of(st).error_cleanup_used != 0 && lookup_fn(st, "keel_task_is_cancelled") < 0 {
+    if helper_needs_of(st).error_cleanup_used != 0 && lookup_fn(decl_table_of(st), "keel_task_is_cancelled") < 0 {
         emit_line(st, "EXT keel_task_is_cancelled bool")
     }
     if helper_needs_of(st).cleanup_runtime == 0 { return }
-    if lookup_fn(st, "keel_cleanup_top") < 0 { emit_line(st, "EXT keel_cleanup_top i64") }
-    if lookup_fn(st, "keel_cleanup_push") < 0 {
+    if lookup_fn(decl_table_of(st), "keel_cleanup_top") < 0 { emit_line(st, "EXT keel_cleanup_top i64") }
+    if lookup_fn(decl_table_of(st), "keel_cleanup_push") < 0 {
         emit_line(st, "EXT keel_cleanup_push void i64 i32 (fnptr:((i64),(i32)):(void)) i64")
     }
     emit_line(st, "EXT keel_cleanup_unwind_to void i64 i32")
@@ -71,7 +71,7 @@ fn prepare_returning_error(st: CompilerState, pos: i64, ty: i64, value: String) 
 
 fn cleanup_callback(st: CompilerState, pos: i64, callback: String) -> String {
     let address = f"(FN_ADDR (fnptr:((i64),(i32)):(void)) {callback})"
-    let runtime = lookup_fn(st, "keel_cleanup_push")
+    let runtime = lookup_fn(decl_table_of(st), "keel_cleanup_push")
     if runtime >= 0 && ivec_get(fn_param_types(st, runtime), 2) == 0 {
         return f"(PTR_LOAD i64 {stack_slot(st, pos, "cleanup_callback", address)} (int 0))"
     }
@@ -95,7 +95,7 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
         if kind == TOK_LBRACE { depth += 1 }
         if kind == TOK_RBRACE { depth -= 1 }
         if kind == TOK_IDENT {
-            let word = token_text(st, pos)
+            let word = token_text(token_buffer_of(st), pos)
             if (trap && str_eq(word, "defer")) || str_eq(word, "errdefer") { return 1 }
         }
         pos += 1
@@ -104,16 +104,16 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
 }
 
 fn bind_cleanup_place(st: CompilerState, binding: i64, borrowed: bool) {
-    if binding < 0 || !var_mutable(st, binding) { return }
+    if binding < 0 || !var_mutable(local_table_of(st), binding) { return }
     if move_graph_of(st).cleanup_addressing == 0 &&
-        (move_graph_of(st).unwind_defers == 0 || !type_is_unique(st, var_type(st, binding))) { return }
-    let ty = var_type(st, binding)
+        (move_graph_of(st).unwind_defers == 0 || !type_is_unique(st, var_type(local_table_of(st), binding))) { return }
+    let ty = var_type(local_table_of(st), binding)
     if ty < 0 { return }
     let ptr = new_temporary(st)
     let pos = ivec_get(local_table_of(st).var_positions, binding)
     let kir = ty_to_kir(st, ty)
     let ptr_ty = f"ptr_mut:{kir}"
-    let value = f"(var {var_kir_name(st, binding)})"
+    let value = f"(var {var_kir_name(local_table_of(st), binding)})"
     let storage = if borrowed {
         scoped_mut_address(st, raw_pointer_type(st, pos, ty, true), value)
     } else {
@@ -180,8 +180,8 @@ fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> S
     if guard == 0 || aggregate_kind(st, ty) != AGG_RESULT { return value }
     let err = type_component(st, ty, 1)
     if !declaration_in_package(st, err, "std.err", "AnyError") { return value }
-    let same_packet = lookup_fn(st, method_name(st, err, "__shares_packet"))
-    let unpin = lookup_fn(st, method_name(st, err, "__unpin_packet"))
+    let same_packet = lookup_fn(decl_table_of(st), method_name(st, err, "__shares_packet"))
+    let unpin = lookup_fn(decl_table_of(st), method_name(st, err, "__unpin_packet"))
     if same_packet < 0 || unpin < 0 { return value }
     let returned = new_temporary(st)
     let checks = buf_new()
@@ -202,7 +202,7 @@ fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> S
     let kir = ty_to_kir(st, ty)
     let local = f"(var {saved})"
     remember_placement_origin(st, local, placement_origin(st, ty, value))
-    remember_bytes_evidence(st, local, owned_bytes_evidence(st, ty, value))
+    remember_bytes_evidence(region_facts_of(st), local, owned_bytes_evidence(st, ty, value))
     return f"(with_expr {kir} none (block (let {saved} {kir} {value}) (expr (match_expr bool {local} (arm err:{returned}:{ty_to_kir(st, err)} (block{disarm} (tail (bool 1)))) (default (bool 0)))) (tail {local})))"
 }
 
@@ -238,7 +238,7 @@ fn cleanup_exit_value(st: CompilerState, base: i64, ty: i64, value: String) -> S
     let flags = errdefer_statements(st, base, condition)
     if str_eq(flags, "") { return value }
     remember_placement_origin(st, local, placement_origin(st, ty, value))
-    remember_bytes_evidence(st, local, owned_bytes_evidence(st, ty, value))
+    remember_bytes_evidence(region_facts_of(st), local, owned_bytes_evidence(st, ty, value))
     let kir = ty_to_kir(st, ty)
     let rendered = f"(with_expr {kir} none (block (let {name} {kir} {value}){flags} (tail {local})))"
     if st_hir_frontend_capture(st).is_none() { return rendered }
@@ -264,12 +264,12 @@ fn cleanup_exit_value(st: CompilerState, base: i64, ty: i64, value: String) -> S
     return hir_frontend_scoped_expr(st, rendered, ty, kir_block(body, local))
 }
 
-fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
+fn cleanup_capture_bindings(domain: FrontendLocalTable, cleanup: i64) -> i64 {
     let bindings = ivec_new()
     let references = ivec_get(cleanup, 3)
     let mut i = 0
     while i < ivec_get(cleanup, 4) {
-        if contains_number(references, ivec_get(local_table_of(st).var_positions, i)) {
+        if contains_number(references, ivec_get(domain.var_positions, i)) {
             let _binding = ivec_push(bindings, i)
         }
         i += 1
@@ -290,9 +290,9 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
         let binding = ivec_get(captures, i)
         let field = f"capture{i64_text(index)}"
         let place = cleanup_place_name(st, binding)
-        let value_type = ty_to_kir(st, var_type(st, binding))
+        let value_type = ty_to_kir(st, var_type(local_table_of(st), binding))
         let kir = if str_eq(place, "") { value_type } else { f"ptr_mut:{value_type}" }
-        let name = if str_eq(place, "") { var_kir_name(st, binding) } else { place }
+        let name = if str_eq(place, "") { var_kir_name(local_table_of(st), binding) } else { place }
         buf_push_str(fields, f" {field}:{kir}")
         buf_push_str(initializers, f" {field}=(var {name})")
         buf_push_str(locals, f"LET {name} {kir} (field (var $env) {field} {i64_text(index)})\n")
@@ -355,7 +355,7 @@ fn emit_captured_defer(st: CompilerState, pos: i64, cleanup: i64, body: String, 
         let initial = hir_frontend_bool(st, false)
         hir_frontend_statement(st, "LET", "let", f" {flag} bool {initial}", flag, "bool", "", "", initial)
     }
-    let captures = cleanup_capture_bindings(st, cleanup)
+    let captures = cleanup_capture_bindings(local_table_of(st), cleanup)
     let mark = emit_defer_callback(st, pos, captures, body, on_error)
     hir_frontend_control(st, "DEFER", "", " (defer (block", "", "", "", "")
     let normal_exit = hir_frontend_integer(st, 8, 0)
@@ -380,10 +380,10 @@ fn enable_unwind_defers(st: CompilerState) {
     let mut pos = 0
     while pos < ivec_len(token_buffer_of(st).tok_kinds) {
         if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT {
-            let word = token_text(st, pos)
+            let word = token_text(token_buffer_of(st), pos)
             if isolate_call_prefix(st, pos) > 0 ||
                 (str_eq(word, "with") && ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == TOK_LPAREN &&
-                 str_eq(token_text(st, pos + 2), "err") && ivec_get(token_buffer_of(st).tok_kinds, pos + 3) == TOK_COLON) {
+                 str_eq(token_text(token_buffer_of(st), pos + 2), "err") && ivec_get(token_buffer_of(st).tok_kinds, pos + 3) == TOK_COLON) {
                 state_set_unwind_defers(st, 1)
                 return
             }
@@ -393,7 +393,7 @@ fn enable_unwind_defers(st: CompilerState) {
 }
 
 fn island_handle_field(st: CompilerState) -> String {
-    return cleanup_field(CLEANUP_PAYLOAD_WORD * 64 / configured_pointer_width(st))
+    return cleanup_field(CLEANUP_PAYLOAD_WORD * 64 / configured_pointer_width(target_info_of(st)))
 }
 
 fn island_pin_statements(st: CompilerState, pos: i64, handle: String, ticket: String) -> String {
@@ -408,7 +408,7 @@ fn island_pin_statements(st: CompilerState, pos: i64, handle: String, ticket: St
 }
 
 fn resolve_drop_method(st: CompilerState, pos: i64, owner: i64) -> i64 {
-    let trait_ty = builtin_drop_trait(st)
+    let trait_ty = builtin_drop_trait(helper_needs_of(st))
     if trait_ty < 0 { return -1 }
     return lookup_trait_method_function(st, pos, owner, "drop", trait_ty)
 }
@@ -416,8 +416,8 @@ fn resolve_drop_method(st: CompilerState, pos: i64, owner: i64) -> i64 {
 fn owner_destructor(st: CompilerState, pos: i64, ty: i64) -> i64 {
     if !is_struct_type(st, ty) && aggregate_kind(st, ty) != AGG_ENUM { return -1 }
     let method = resolve_drop_method(st, pos, ty)
-    if method >= 0 && has_receiver(st, method) && ivec_len(fn_param_types(st, method)) == 1 &&
-        fn_ret(st, method) == TY_VOID && !container_mut_receiver(st, method) { return method }
+    if method >= 0 && has_receiver(decl_table_of(st), method) && ivec_len(fn_param_types(st, method)) == 1 &&
+        fn_ret(decl_table_of(st), method) == TY_VOID && !container_mut_receiver(decl_table_of(st), method) { return method }
     return -1
 }
 
@@ -444,7 +444,7 @@ fn inside_drop_owner(st: CompilerState, pos: i64, binding: i64, place: String) -
 // Nested array and variant destructors share the enclosing place's flag.
 // Zero means an explicit drop, and -1 means the storage owns the cleanup.
 fn check_drop_effect(st: CompilerState, pos: i64, method: i64, scope: i64, boundary: bool) {
-    let name = token_text(st, ivec_get(decl_table_of(st).fn_positions, method))
+    let name = token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, method))
     record_callee_suspension(st, pos, name, method, scope, boundary)
     let effects = declared_effect_mask(ivec_get(decl_table_of(st).fn_flags, method))
     check_resolved_call_effects(st, pos, method, name, effects, false)
@@ -462,8 +462,8 @@ fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i
     if method >= 0 {
         if methods >= 0 {
             let effects = declared_effect_mask(ivec_get(decl_table_of(st).fn_flags, method))
-            check_scoped_suspend(st, pos, token_text(st, ivec_get(decl_table_of(st).fn_positions, method)), effects, false)
-            if methods == 0 { check_drop_effect(st, pos, method, current_suspend_scope(st), err_boundary_active(st)) }
+            check_scoped_suspend(st, pos, token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, method)), effects, false)
+            if methods == 0 { check_drop_effect(st, pos, method, current_suspend_scope(body_frame_of(st)), err_boundary_active(body_frame_of(st))) }
             else { let _method = ivec_push(methods, method) }
         }
         drop = container_call(st, method, place, "")
@@ -486,7 +486,7 @@ fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i
         // A single index suffices even for very large arrays. 0 = dead, 1 =
         // all live, n + 2 = skip element n.
         let visit = if tracked {
-            f"(if (bin != {affine_flag(st, flag)} (bin + {index} (int 2))) (block (expr {body})))"
+            f"(if (bin != {affine_flag(move_graph_of(st), flag)} (bin + {index} (int 2))) (block (expr {body})))"
         } else { f"(expr {body})" }
         drop = f"(with_expr void none (block (let {cursor} i64 (int {count})) (while (bin > {index} (int 0)) (block (update -= {index} (int 1)) {visit}))))"
     } else if drop == "" && (kind == AGG_ENUM || kind == AGG_RESULT || kind == AGG_OPTION) {
@@ -547,8 +547,8 @@ fn affine_drop_expr(st: CompilerState, pos: i64, ty: i64, value: String, methods
         affine_drop_body(plan) + "))"
 }
 
-fn affine_flag(st: CompilerState, name: String) -> String {
-    if move_graph_of(st).unwind_defers != 0 { return f"(un * (var {name}))" }
+fn affine_flag(domain: FrontendMoveGraph, name: String) -> String {
+    if domain.unwind_defers != 0 { return f"(un * (var {name}))" }
     return f"(var {name})"
 }
 
@@ -579,15 +579,15 @@ fn register_unwind_drop(st: CompilerState, binding: i64, plan: i64) {
 }
 
 fn register_affine_drop(st: CompilerState, binding: i64) {
-    if binding < 0 || !type_is_unique(st, var_type(st, binding)) { return }
-    if linear_obligation(st, var_type(st, binding)) == 1 { return }
-    if declaration_in_package(st, var_type(st, binding), "std.collections", "MapEntry") &&
+    if binding < 0 || !type_is_unique(st, var_type(local_table_of(st), binding)) { return }
+    if linear_obligation(st, var_type(local_table_of(st), binding)) == 1 { return }
+    if declaration_in_package(st, var_type(local_table_of(st), binding), "std.collections", "MapEntry") &&
         affine_storage_method(st, ivec_get(local_table_of(st).var_positions, binding)) != "" { return }
     let plan = svec_new()
     let pos = ivec_get(local_table_of(st).var_positions, binding)
     // A storage transfer disarms the parameter's plan. The initialized
     // container slot owns the drop, including its nested destructor effects.
-    affine_drop_plan(st, pos, var_type(st, binding), var_kir_value(st, binding), plan, true,
+    affine_drop_plan(st, pos, var_type(local_table_of(st), binding), var_kir_value(st, binding), plan, true,
         if affine_storage_transfer(st, pos, binding) { -1 } else { 0 })
     ivec_set(move_graph_of(st).var_drop_plans, binding, plan)
     if svec_len(plan) > 0 && move_graph_of(st).unwind_defers != 0 {
@@ -606,7 +606,7 @@ fn register_affine_drop(st: CompilerState, binding: i64) {
 }
 
 fn emit_guarded_drop(st: CompilerState, flag: String, drop: String) {
-    emit_control(st, f"IF (bin != {affine_flag(st, flag)} (int 0))", f" (if (bin != {affine_flag(st, flag)} (int 0)) (block")
+    emit_control(st, f"IF (bin != {affine_flag(move_graph_of(st), flag)} (int 0))", f" (if (bin != {affine_flag(move_graph_of(st), flag)} (int 0)) (block")
     emit_stmt(st, "EXPR", "expr", " " + drop)
     emit_control(st, "ENDIF", "))")
 }
@@ -623,7 +623,7 @@ fn update_affine_drop(st: CompilerState, binding: i64, place: String, replace: b
         let mut target = svec_get(plan, i)
         if !replace && str_starts_with(place, "(ARRAY_GET " + target + " ") {
             let offset = str_slice(place, 12 + str_len(target), str_len(place) - 1)
-            emit_stmt(st, "SET", "set", " " + affine_flag(st, svec_get(plan, i + 1)) + " (bin + " + offset + " (int 2))")
+            emit_stmt(st, "SET", "set", " " + affine_flag(move_graph_of(st), svec_get(plan, i + 1)) + " (bin + " + offset + " (int 2))")
             continue
         }
         while target != place && str_starts_with(target, "(field ") { target = field_base_fragment(target) }
@@ -631,7 +631,7 @@ fn update_affine_drop(st: CompilerState, binding: i64, place: String, replace: b
         let flag = svec_get(plan, i + 1)
         flow_update_drop(st, plan, i, replace)
         if replace { emit_guarded_drop(st, flag, svec_get(plan, i + 2)) }
-        emit_stmt(st, "SET", "set", " " + affine_flag(st, flag) + " " + (if replace { "(int 1)" } else { "(int 0)" }))
+        emit_stmt(st, "SET", "set", " " + affine_flag(move_graph_of(st), flag) + " " + (if replace { "(int 1)" } else { "(int 0)" }))
     }
 }
 
@@ -645,9 +645,9 @@ fn replace_array_element(st: CompilerState, pos: i64, binding: i64, places: i64,
             if svec_get(plan, i) == svec_get(places, 0) {
                 let flag = svec_get(plan, i + 1)
                 let offset = svec_get(places, 1)
-                let same = f"(bin == {affine_flag(st, flag)} (bin + {offset} (int 2)))"
+                let same = f"(bin == {affine_flag(move_graph_of(st), flag)} (bin + {offset} (int 2)))"
                 emit_control(st, "IF " + same, " (if " + same + " (block")
-                emit_stmt(st, "SET", "set", f" {affine_flag(st, flag)} (int 1)")
+                emit_stmt(st, "SET", "set", f" {affine_flag(move_graph_of(st), flag)} (int 1)")
                 emit_control(st, "ELSE", ") (block")
                 emit_stmt(st, "EXPR", "expr", " " + drop)
                 emit_control(st, "ENDIF", "))")
@@ -675,7 +675,7 @@ fn affine_storage_method(st: CompilerState, pos: i64) -> String {
     if !bundled_effect_declaration(st, pos) || package_name(st, pos) != "std.collections" { return "" }
     let file = host_path_basename(svec_get(token_buffer_of(st).tok_files, pos))
     if file != "vec.kova" && file != "map.kova" { return "" }
-    return token_text(st, ivec_get(decl_table_of(st).fn_positions, body_frame_of(st).suspend_scope))
+    return token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, body_frame_of(st).suspend_scope))
 }
 
 fn affine_slot_access(st: CompilerState, pos: i64) -> bool {
@@ -687,7 +687,7 @@ fn affine_storage_transfer(st: CompilerState, pos: i64, binding: i64) -> bool {
     if binding < 0 { return false }
     let method = affine_storage_method(st, pos)
     if method == "" { return false }
-    let ty = var_type(st, binding)
+    let ty = var_type(local_table_of(st), binding)
     if declaration_in_package(st, ty, "std.collections", "MapEntry") { return true }
     if binding >= body_frame_of(st).parameter_count { return false }
     return method == "push" || method == "write" || method == "insert" || method == "upsert" ||
@@ -698,7 +698,7 @@ fn affine_storage_transfer(st: CompilerState, pos: i64, binding: i64) -> bool {
 // iter_get projects the key/value pair. Reallocation and removal transfer
 // ownership and never enter this path.
 fn emit_buffer_drops(st: CompilerState, pos: i64, owner: i64, canonical_drop: bool) {
-    let method = token_text(st, pos)
+    let method = token_text(token_buffer_of(st), pos)
     if !canonical_drop && method != "clear" && method != "reset" { return }
     if !affine_buffer_type(st, owner) || !type_is_unique(st, owner) { return }
     let receiver = var_kir_value(st, 0)
@@ -711,7 +711,7 @@ fn emit_buffer_drops(st: CompilerState, pos: i64, owner: i64, canonical_drop: bo
     let cursor = new_temporary(st)
     let index = "(var " + cursor + ")"
     let item = container_call(st, get, receiver, " " + index)
-    let drop = drop_in_place(st, pos, fn_ret(st, get), item)
+    let drop = drop_in_place(st, pos, fn_ret(decl_table_of(st), get), item)
     emit_stmt(st, "LET", "let", " " + cursor + " i64 " + container_call(st, length, receiver, ""))
     emit_control(st, "WHILE (bin > " + index + " (int 0))", " (while (bin > " + index + " (int 0)) (block")
     emit_stmt(st, "UPDATE", "update", " -= " + index + " (int 1)")

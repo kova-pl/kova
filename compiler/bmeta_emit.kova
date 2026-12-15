@@ -146,13 +146,13 @@ fn bmeta_fact_insert(rows: i64, kind: String, key: String, values: String, funct
     bmeta_insert(rows, row)
 }
 
-fn bmeta_fact_target(st: CompilerState) -> String {
-    let triple = svec_get(target_info_of(st).target_config, 3)
+fn bmeta_fact_target(domain: FrontendTargetInfo) -> String {
+    let triple = svec_get(domain.target_config, 3)
     let layout = target_layout_description(triple)
     if layout != "" { return layout }
     if triple != "" { return triple }
-    return svec_get(target_info_of(st).target_config, 1) + "-" + svec_get(target_info_of(st).target_config, 0) + "-" +
-        svec_get(target_info_of(st).target_config, 2)
+    return svec_get(domain.target_config, 1) + "-" + svec_get(domain.target_config, 0) + "-" +
+        svec_get(domain.target_config, 2)
 }
 
 fn bmeta_fact_section(rows: i64, owner: String, target: String) -> String {
@@ -214,7 +214,7 @@ fn bmeta_type(st: CompilerState, ty: i64) -> String {
     }
     if kind == AGG_TRAIT {
         // The compiler recreates this identity without loading a package.
-        if ty == builtin_drop_trait(st) { return "std.prelude.Drop" }
+        if ty == builtin_drop_trait(helper_needs_of(st)) { return "std.prelude.Drop" }
         return if metadata_builder_of(st).bmeta_dependencies == 0 { aggregate_name(st, ty) }
             else { bmeta_nominal_type_name(st, ty) }
     }
@@ -300,9 +300,9 @@ fn bmeta_type_tokens(st: CompilerState, start: i64, end: i64) -> String {
             buf_push_byte(out, BYTE_SPACE)
         }
         if kind == TOK_CHAR {
-            buf_push_str(out, source_char(const_decimal_bits(token_text(st, i))))
+            buf_push_str(out, source_char(const_decimal_bits(token_text(token_buffer_of(st), i))))
         } else {
-            buf_push_str(out, token_text(st, i))
+            buf_push_str(out, token_text(token_buffer_of(st), i))
         }
         previous = kind
         i += 1
@@ -345,11 +345,11 @@ fn bmeta_expr_tokens(st: CompilerState, start: i64, end: i64) -> String {
             buf_push_byte(out, BYTE_SPACE)
         }
         if kind == TOK_STR {
-            buf_push_str(out, "\"" + token_text(st, i) + "\"")
+            buf_push_str(out, "\"" + token_text(token_buffer_of(st), i) + "\"")
         } else if kind == TOK_CHAR {
-            buf_push_str(out, source_char(const_decimal_bits(token_text(st, i))))
+            buf_push_str(out, source_char(const_decimal_bits(token_text(token_buffer_of(st), i))))
         } else {
-            buf_push_str(out, token_text(st, i))
+            buf_push_str(out, token_text(token_buffer_of(st), i))
         }
         previous = kind
         previous_binary = binary
@@ -364,13 +364,13 @@ fn bmeta_string_const_source(st: CompilerState, start: i64, end: i64, depth: i64
     if end != start + 1 || depth >= MAX_COMPTIME_SOURCE_DEPTH { return "" }
     let kind = ivec_get(token_buffer_of(st).tok_kinds, start)
     if kind == TOK_IDENT {
-        let entry = comptime_constant_named_at(st, token_text(st, start), start)
+        let entry = comptime_constant_named_at(st, token_text(token_buffer_of(st), start), start)
         if entry != 0 {
             return bmeta_string_const_source(st, ivec_get(entry, 1), ivec_get(entry, 2), depth + 1)
         }
     }
     if kind != TOK_STR { return "" }
-    let text = token_text(st, start)
+    let text = token_text(token_buffer_of(st), start)
     let mut i = 0
     while i + 1 < str_len(text) {
         if str_at(text, i) == BYTE_BACKSLASH {
@@ -387,7 +387,7 @@ fn bmeta_default_tokens(st: CompilerState, start: i64, end: i64) -> String {
     let mut i = start
     while i >= 0 && i < end {
         if ivec_get(token_buffer_of(st).tok_kinds, i) == TOK_IDENT {
-            let word = token_text(st, i)
+            let word = token_text(token_buffer_of(st), i)
             if str_eq(word, "as") { return bmeta_expr_tokens(st, start, end) }
             if comptime_constant_named_at(st, word, i) != 0 { constant = true }
         }
@@ -464,11 +464,11 @@ fn bmeta_identity(kind: String, symbol: String) -> String {
 fn bmeta_nominal_fields(st: CompilerState, entry: i64, parameters: i64) -> String {
     let pos = ivec_get(entry, 0)
     let flags = ivec_get(entry, 7)
-    let name = token_text(st, pos)
+    let name = token_text(token_buffer_of(st), pos)
     let declaration = package_declaration_name(st, pos)
     let unique = has_decl_flag(flags, 4) || (parameters == 0 && type_is_unique(st, lookup_aggregate(st, declaration)))
     let owner = package_name(st, pos)
-    let identity = if qualified_package(st, token_package(st, pos)) {
+    let identity = if qualified_package(st, token_package(source_snapshot_of(st), pos)) {
         bmeta_identity("opaque", package_symbol(owner, name))
     } else { "" }
     return ",\"owner\":" + bmeta_quote(owner) + identity +
@@ -487,7 +487,7 @@ fn bmeta_explicit_annotations(st: CompilerState, subject: i64) -> String {
 }
 
 fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String {
-    let annotations = annotations_at(st, subject)
+    let annotations = annotations_at(annotation_table_of(st), subject)
     if ivec_len(annotations) == 0 { return "" }
     let records = svec_new()
     let mut i = 0
@@ -507,7 +507,7 @@ fn bmeta_annotations(st: CompilerState, subject: i64, wire_only: bool) -> String
             while pos < end {
                 let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
                 if kind != TOK_SEMI {
-                    let mut text = token_text(st, pos)
+                    let mut text = token_text(token_buffer_of(st), pos)
                     if kind == TOK_STR { text = "\"" + text + "\"" }
                     if kind == TOK_CHAR { text = source_char(const_decimal_bits(text)) }
                     let _arg = svec_push(args, bmeta_quote(text))
@@ -572,7 +572,7 @@ fn bmeta_embedded_layout_digest(st: CompilerState, types: i64) -> String {
 fn bmeta_generic_drop_owner(st: CompilerState, pos: i64) -> bool {
     for i in 0..ivec_len(impl_index_of(st).trait_implementations) {
         let entry = ivec_get(impl_index_of(st).trait_implementations, i)
-        if ivec_get(entry, 5) == 0 || ivec_get(entry, 1) != builtin_drop_trait(st) { continue }
+        if ivec_get(entry, 5) == 0 || ivec_get(entry, 1) != builtin_drop_trait(helper_needs_of(st)) { continue }
         let receiver = ivec_get(entry, 2)
         if is_struct_type(st, receiver) && ivec_get(aggregate_entry(st, receiver), 0) == pos { return true }
     }
@@ -591,7 +591,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64, 
     let public_indices = svec_new()
     let layout = svec_new()
     let pos = ivec_get(entry, 0)
-    let qualified = qualified_package(st, token_package(st, pos))
+    let qualified = qualified_package(st, token_package(source_snapshot_of(st), pos))
     let drop_layout = (parameters != 0 && bmeta_generic_drop_owner(st, pos)) ||
         (drop_types != 0 && contains_number(drop_types, pos))
     let mut has_private = false
@@ -607,7 +607,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64, 
                 else { "" }
             let alignment = annotation_named(st, ivec_get(info, 0), "align")
             let align = if alignment == 0 { "" }
-                else { ",\"align\":" + token_text(st, ivec_get(alignment, 1)) }
+                else { ",\"align\":" + token_text(token_buffer_of(st), ivec_get(alignment, 1)) }
             let _field = svec_push(layout, "{\"type\":" + field_type + field + align +
                 ",\"public\":" + bmeta_bool(public) + "}")
         }
@@ -626,7 +626,7 @@ fn bmeta_struct(st: CompilerState, entry: i64, parameters: i64, contracts: i64, 
         }
         i += 1
     }
-    let head = "{\"name\":" + bmeta_quote(token_text(st, ivec_get(entry, 0))) +
+    let head = "{\"name\":" + bmeta_quote(token_text(token_buffer_of(st), ivec_get(entry, 0))) +
         ",\"repr_c\":" + bmeta_bool(has_decl_flag(flags, 1)) +
         bmeta_nominal_fields(st, entry, parameters) +
         ",\"type_params\":" + bmeta_type_parameters(st, parameters) +
@@ -682,7 +682,7 @@ fn bmeta_enum(st: CompilerState, entry: i64, parameters: i64, layout_roots: i64)
     }
     let wire = if svec_len(wire_annotations) == 0 { "" }
         else { ",\"variant_wire_annotations\":{" + bmeta_join(wire_annotations, ",") + "}" }
-    return "{\"name\":" + bmeta_quote(token_text(st, ivec_get(entry, 0))) +
+    return "{\"name\":" + bmeta_quote(token_text(token_buffer_of(st), ivec_get(entry, 0))) +
         bmeta_nominal_fields(st, entry, parameters) +
         ",\"type_params\":" + bmeta_type_parameters(st, parameters) +
         ",\"variants\":[" + bmeta_join(variants, ",") +
@@ -696,14 +696,14 @@ fn bmeta_param_names(st: CompilerState, signature: i64) -> String {
     let names = svec_new()
     let mut i = 0
     while i < ivec_len(positions) {
-        let _name = svec_push(names, bmeta_quote(token_text(st, ivec_get(positions, i))))
+        let _name = svec_push(names, bmeta_quote(token_text(token_buffer_of(st), ivec_get(positions, i))))
         i += 1
     }
     return ",\"param_names\":[" + bmeta_join(names, ",") + "]"
 }
 
 fn bmeta_effects_of(st: CompilerState, subject: i64, signature: i64) -> String {
-    let records = annotations_at(st, subject)
+    let records = annotations_at(annotation_table_of(st), subject)
     let params = svec_new()
     let mut i = 0
     while i < ivec_len(records) {
@@ -712,7 +712,7 @@ fn bmeta_effects_of(st: CompilerState, subject: i64, signature: i64) -> String {
             let mut pos = ivec_get(entry, 1)
             while pos < ivec_get(entry, 2) {
                 if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT {
-                    let _param = svec_push(params, bmeta_quote(token_text(st, pos)))
+                    let _param = svec_push(params, bmeta_quote(token_text(token_buffer_of(st), pos)))
                 }
                 pos += 1
             }
@@ -813,7 +813,7 @@ fn bmeta_signature(st: CompilerState, name: String, signature: i64, flags: i64, 
 
 fn bmeta_trait(st: CompilerState, entry: i64) -> String {
     let pos = ivec_get(entry, 0)
-    let name = token_text(st, pos)
+    let name = token_text(token_buffer_of(st), pos)
     let trait_ty = lookup_trait(st, package_declaration_name(st, pos))
     let names = ivec_get(entry, 2)
     let signatures = ivec_get(entry, 3)
@@ -848,7 +848,7 @@ fn bmeta_trait(st: CompilerState, entry: i64) -> String {
     }
     let mut supertraits: String = ""
     if svec_len(bounds_text) > 0 { supertraits = ",\"supertraits\":[" + bmeta_join(bounds_text, ",") + "]" }
-    let identity = if qualified_package(st, token_package(st, pos)) {
+    let identity = if qualified_package(st, token_package(source_snapshot_of(st), pos)) {
         bmeta_identity("opaque", package_declaration_name(st, pos))
     } else { "" }
     return "{\"name\":" + bmeta_quote(name) + ",\"owner\":" + bmeta_quote(package_name(st, pos)) + identity +
@@ -857,7 +857,7 @@ fn bmeta_trait(st: CompilerState, entry: i64) -> String {
 }
 
 fn bmeta_is_export(st: CompilerState, owner: i64, pos: i64, flags: i64) -> bool {
-    return pos >= 0 && has_decl_flag(flags, 16) && same_package(st, owner, token_package(st, pos))
+    return pos >= 0 && has_decl_flag(flags, 16) && same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos))
 }
 
 fn bmeta_nominal_identity(st: CompilerState, ty: i64) -> String {
@@ -874,10 +874,10 @@ fn bmeta_collect_alias(st: CompilerState, owner: i64, alias: i64, aliases: i64) 
     if bmeta_is_export(st, owner, pos, ivec_get(alias, 3)) {
         let ty = ivec_get(alias, 5)
         let target = bmeta_type_or_tokens(st, ty, ivec_get(alias, 2), ivec_get(alias, 6))
-        let identity = if qualified_package(st, token_package(st, pos)) {
+        let identity = if qualified_package(st, token_package(source_snapshot_of(st), pos)) {
             bmeta_identity("transparent", bmeta_nominal_identity(st, ty))
         } else { "" }
-        bmeta_insert(aliases, "{\"name\":" + bmeta_quote(token_text(st, pos)) + identity +
+        bmeta_insert(aliases, "{\"name\":" + bmeta_quote(token_text(token_buffer_of(st), pos)) + identity +
             ",\"type_params\":" + bmeta_type_parameters(st, ivec_get(alias, 1)) +
             ",\"target\":" + target + bmeta_policy(st, pos - 1) + bmeta_internal(ivec_get(alias, 3)) + "}")
     }
@@ -923,7 +923,7 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
         return
     }
     let mut exports = functions
-    let mut name = token_text(st, pos)
+    let mut name = token_text(token_buffer_of(st), pos)
     let mut parameters = 0
     let method_owner = ivec_get(signature, 10)
     if template != 0 {
@@ -943,18 +943,18 @@ fn bmeta_collect_function(st: CompilerState, owner: i64, functions: i64, methods
     }
     let mut record = bmeta_signature(st, name, signature, flags, parameters, pos, implementation)
     let trait_ty = if trait_impl == 0 { -1 } else { ivec_get(trait_impl, 1) }
-    if qualified_package(st, token_package(st, pos)) || (trait_ty >= 0 && trait_ty == builtin_drop_trait(st)) {
+    if qualified_package(st, token_package(source_snapshot_of(st), pos)) || (trait_ty >= 0 && trait_ty == builtin_drop_trait(helper_needs_of(st))) {
         let trait_field = if trait_ty < 0 { "" } else { ",\"trait\":" + bmeta_quote(bmeta_type(st, trait_ty)) }
         // Keep declared guarantees and the entry ABI anchored to the provider.
         // Body effects are a separate input to the consumer's inference graph.
-        if id >= 0 && trait_ty >= 0 && trait_ty == builtin_drop_trait(st) {
+        if id >= 0 && trait_ty >= 0 && trait_ty == builtin_drop_trait(helper_needs_of(st)) {
             let node = ivec_get(effect_graph_of(st).fn_effect_nodes, id)
             if node > 0 {
                 record = str_slice(record, 0, str_len(record) - 1) +
                     ",\"drop_body_effects\":" + i64_text(st_effect_nodes(st).index_get(node - 1).mask) + "}"
             }
         }
-        let method = token_text(st, pos)
+        let method = token_text(token_buffer_of(st), pos)
         let symbol = if trait_ty >= 0 { trait_impl_method_name(st, trait_ty, method_owner, method) }
             else if method_owner >= 0 { method_name(st, method_owner, method) }
             else { top_level_function_name(st, pos, flags) }
@@ -1023,11 +1023,11 @@ fn bmeta_collect_functions(st: CompilerState, owner: i64, functions: i64, method
 }
 
 fn bmeta_private_fn_id(st: CompilerState, reference: i64, owner: i64) -> i64 {
-    let id = lookup_fn(st, package_declaration_name(st, reference))
+    let id = lookup_fn(decl_table_of(st), package_declaration_name(st, reference))
     if id < 0 { return -1 }
     let pos = ivec_get(decl_table_of(st).fn_positions, id)
     let flags = ivec_get(decl_table_of(st).fn_flags, id)
-    if pos < 0 || has_decl_flag(flags, 16) || !same_package(st, owner, token_package(st, pos)) {
+    if pos < 0 || has_decl_flag(flags, 16) || !same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
         return -1
     }
     return id
@@ -1038,8 +1038,8 @@ fn bmeta_private_const_entry(st: CompilerState, name: String, owner: i64) -> i64
     while i < ivec_len(const_table_of(st).comptime_constants) {
         let entry = ivec_get(const_table_of(st).comptime_constants, i)
         let pos = ivec_get(entry, 0)
-        if str_eq(token_text(st, pos), name) && !has_decl_flag(ivec_get(entry, 6), 16) &&
-            same_package(st, owner, token_package(st, pos)) {
+        if str_eq(token_text(token_buffer_of(st), pos), name) && !has_decl_flag(ivec_get(entry, 6), 16) &&
+            same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
             return i
         }
         i += 1
@@ -1081,7 +1081,7 @@ fn bmeta_body_index() -> BmetaBodyIndex {
 
 fn bmeta_index_body(st: CompilerState, index: BmetaBodyIndex, pos: i64,
                     end: i64, symbol: String, shared: bool) {
-    let name = token_text(st, pos)
+    let name = token_text(token_buffer_of(st), pos)
     let mut matches = sym_index_find(index.names, name)
     if matches < 0 {
         matches = ivec_new()
@@ -1127,7 +1127,7 @@ fn bmeta_index_template_body(st: CompilerState, index: BmetaBodyIndex, template_
 fn bmeta_index_const_body(st: CompilerState, index: BmetaBodyIndex, entry: i64) {
     if !has_decl_flag(ivec_get(entry, 6), 16) {
         let pos = ivec_get(entry, 0)
-        bmeta_index_body(st, index, pos, ivec_get(entry, 2), "$const." + token_text(st, pos), false)
+        bmeta_index_body(st, index, pos, ivec_get(entry, 2), "$const." + token_text(token_buffer_of(st), pos), false)
     }
 }
 
@@ -1139,7 +1139,7 @@ fn bmeta_body_summary_for(st: CompilerState, owner: i64) -> String {
         let declaration = ivec_get(decl_table_of(st).declarations, i)
         let id = ivec_get(declaration, 0)
         let pos = ivec_get(decl_table_of(st).fn_positions, id)
-        if pos >= 0 && ivec_get(declaration, 4) == 0 && same_package(st, owner, token_package(st, pos)) {
+        if pos >= 0 && ivec_get(declaration, 4) == 0 && same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
             bmeta_index_function_body(st, index, declaration)
         }
         i += 1
@@ -1148,7 +1148,7 @@ fn bmeta_body_summary_for(st: CompilerState, owner: i64) -> String {
     while i < ivec_len(specialization_queue_of(st).fn_templates) {
         let template = ivec_get(specialization_queue_of(st).fn_templates, i)
         let pos = ivec_get(template, 0)
-        if same_package(st, owner, token_package(st, pos)) {
+        if same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
             bmeta_index_template_body(st, index, i)
         }
         i += 1
@@ -1157,7 +1157,7 @@ fn bmeta_body_summary_for(st: CompilerState, owner: i64) -> String {
     while i < ivec_len(const_table_of(st).comptime_constants) {
         let entry = ivec_get(const_table_of(st).comptime_constants, i)
         let pos = ivec_get(entry, 0)
-        if same_package(st, owner, token_package(st, pos)) {
+        if same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) {
             bmeta_index_const_body(st, index, entry)
         }
         i += 1
@@ -1165,7 +1165,7 @@ fn bmeta_body_summary_for(st: CompilerState, owner: i64) -> String {
 
     for n in 0..ivec_len(impl_index_of(st).trait_implementations) {
         let implementation = ivec_get(impl_index_of(st).trait_implementations, n)
-        if same_package(st, owner, token_package(st, ivec_get(implementation, 0))) {
+        if same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), ivec_get(implementation, 0))) {
             bmeta_private_impl(st, implementation, index)
         }
     }
@@ -1199,7 +1199,7 @@ fn bmeta_codegen_body_index(st: CompilerState) -> BmetaBodyIndex {
     while i < ivec_len(const_table_of(st).comptime_constants) {
         let entry = ivec_get(const_table_of(st).comptime_constants, i)
         let pos = ivec_get(entry, 0)
-        bmeta_index_body(st, index, pos, ivec_get(entry, 2), "$const." + token_text(st, pos), false)
+        bmeta_index_body(st, index, pos, ivec_get(entry, 2), "$const." + token_text(token_buffer_of(st), pos), false)
         i += 1
     }
     return index
@@ -1236,13 +1236,13 @@ fn bmeta_shared_body_digest_impl(st: CompilerState, index: BmetaBodyIndex, root:
         let mut pos = body.pos + 1
         while pos < body.end {
             if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT {
-                let matches = sym_index_find(index.names, token_text(st, pos))
+                let matches = sym_index_find(index.names, token_text(token_buffer_of(st), pos))
                 let mut j = 0
                 while matches >= 0 && j < ivec_len(matches) {
                     let mut dependency = index.bodies.index_get(ivec_get(matches, j))
                     // Specializations at the same declaration share a source body.
                     if seen.insert(dependency.pos) {
-                        dependency.symbol = token_text(st, dependency.pos)
+                        dependency.symbol = token_text(token_buffer_of(st), dependency.pos)
                         pending.push(dependency)
                     }
                     j += 1
@@ -1281,7 +1281,7 @@ fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
         let mut pos = start + 1
         while pos < end {
             if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT {
-                let referenced = sym_index_find(index.names, token_text(st, pos))
+                let referenced = sym_index_find(index.names, token_text(token_buffer_of(st), pos))
                 if referenced >= 0 {
                     let mut j = 0
                     while j < ivec_len(referenced) {
@@ -1303,7 +1303,7 @@ fn bmeta_trace_range(st: CompilerState, start: i64, end: i64, owner: i64,
     while i < end {
         if ivec_get(token_buffer_of(st).tok_kinds, i) == TOK_IDENT &&
             (i == 0 || ivec_get(token_buffer_of(st).tok_kinds, i - 1) != TOK_DOT) {
-            let name = token_text(st, i)
+            let name = token_text(token_buffer_of(st), i)
             let fn_id = bmeta_private_fn_id(st, i, owner)
             if fn_id >= 0 {
                 if has_decl_flag(ivec_get(decl_table_of(st).fn_flags, fn_id), 1024) {
@@ -1391,7 +1391,7 @@ fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
     let signature = ivec_get(const_table_of(st).comptime_signatures, id)
     if signature == 0 { return "" }
     let out = buf_new()
-    buf_push_str(out, "comptime fn " + token_text(st, ivec_get(decl_table_of(st).fn_positions, id)) + "(")
+    buf_push_str(out, "comptime fn " + token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, id)) + "(")
     let types = ivec_get(signature, 0)
     let positions = ivec_get(signature, 1)
     let mutability = ivec_get(signature, 2)
@@ -1403,7 +1403,7 @@ fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
         if i > 0 { buf_push_str(out, ", ") }
         if ivec_get(moves, i) != 0 { buf_push_str(out, "move ") }
         if ivec_get(mutability, i) != 0 { buf_push_str(out, "mut ") }
-        buf_push_str(out, token_text(st, ivec_get(positions, i)) + ": ")
+        buf_push_str(out, token_text(token_buffer_of(st), ivec_get(positions, i)) + ": ")
         let start = ivec_get(type_starts, i)
         let end = ivec_get(type_ends, i)
         if start >= 0 && end >= start {
@@ -1434,7 +1434,7 @@ fn bmeta_private_fn_source(st: CompilerState, id: i64) -> String {
 
 fn bmeta_private_const_source(st: CompilerState, entry: i64) -> String {
     let out = buf_new()
-    buf_push_str(out, "const " + token_text(st, ivec_get(entry, 0)))
+    buf_push_str(out, "const " + token_text(token_buffer_of(st), ivec_get(entry, 0)))
     let ty = ivec_get(entry, 3)
     if ty >= 0 {
         buf_push_str(out, ": " + bmeta_type(st, ty))
@@ -1450,7 +1450,7 @@ fn bmeta_collect_private_entries(st: CompilerState, owner: i64, fn_entries: i64,
     let mut i = 0
     while i < ivec_len(private_fns) {
         let id = ivec_get(private_fns, i)
-        let name = token_text(st, ivec_get(decl_table_of(st).fn_positions, id))
+        let name = token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, id))
         let source = bmeta_private_fn_source(st, id)
         bmeta_insert(fn_entries, "{\"name\":" + bmeta_quote(name) + ",\"source\":" + bmeta_quote(source) + "}")
         i += 1
@@ -1458,7 +1458,7 @@ fn bmeta_collect_private_entries(st: CompilerState, owner: i64, fn_entries: i64,
     i = 0
     while i < ivec_len(private_constants) {
         let entry = ivec_get(const_table_of(st).comptime_constants, ivec_get(private_constants, i))
-        let name = token_text(st, ivec_get(entry, 0))
+        let name = token_text(token_buffer_of(st), ivec_get(entry, 0))
         let source = bmeta_private_const_source(st, entry)
         bmeta_insert(const_entries, "{\"name\":" + bmeta_quote(name) + ",\"source\":" + bmeta_quote(source) + "}")
         i += 1
@@ -1512,7 +1512,7 @@ fn bmeta_qualified_type(st: CompilerState, ty: i64) -> String {
     let kind = aggregate_kind(st, ty)
     if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
         let position = ivec_get(aggregate_entry(st, ty), 0)
-        if qualified_package(st, token_package(st, position)) { return aggregate_name(st, ty) }
+        if qualified_package(st, token_package(source_snapshot_of(st), position)) { return aggregate_name(st, ty) }
         let owner = package_name(st, position)
         if metadata_builder_of(st).bmeta_dependencies != 0 { return bmeta_type(st, ty) }
         return qualified_name(owner, bmeta_type(st, ty))
@@ -1617,7 +1617,7 @@ fn bmeta_drop_prefix(st: CompilerState, pos: i64) -> String {
 // consumer knows the concrete receiver for every call in a generic body.
 fn bmeta_drop_receiver(st: CompilerState, helper: BmetaDropHelper, pos: i64) -> i64 {
     if ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_IDENT { return -1 }
-    let name = token_text(st, pos)
+    let name = token_text(token_buffer_of(st), pos)
     let previous = ivec_get(token_buffer_of(st).tok_kinds, pos - 1)
     if previous == TOK_DOT || previous == PARAMETER_VALUE_DOT {
         let base = bmeta_drop_receiver(st, helper, pos - 2)
@@ -1635,7 +1635,7 @@ fn bmeta_drop_receiver(st: CompilerState, helper: BmetaDropHelper, pos: i64) -> 
     if name == "self" { return helper.receiver }
     let params = ivec_get(helper.signature, 1)
     for i in 0..ivec_len(params) {
-        if token_text(st, ivec_get(params, i)) == name {
+        if token_text(token_buffer_of(st), ivec_get(params, i)) == name {
             let source = ivec_get(ivec_get(helper.signature, 4), i)
             if source >= 0 { return generic_definition_type_atom(st, source) }
         }
@@ -1651,7 +1651,7 @@ fn bmeta_drop_impl_head(st: CompilerState, helper: BmetaDropHelper) -> String {
     }
     let target = ivec_get(helper.template, 4)
     let mut start = target
-    while start > 0 && token_text(st, start) != "impl" { start -= 1 }
+    while start > 0 && token_text(token_buffer_of(st), start) != "impl" { start -= 1 }
     let saved = cur_pos(st)
     set_pos(st, target + 1)
     skip_type_arguments(st)
@@ -1662,7 +1662,7 @@ fn bmeta_drop_impl_head(st: CompilerState, helper: BmetaDropHelper) -> String {
 
 fn bmeta_drop_callee(st: CompilerState, owner: i64, symbol: String, receiver: i64,
                      pending: Vec[BmetaDropHelper], seen: i64) -> bool {
-    let template = lookup_function_template(st, symbol)
+    let template = lookup_function_template(specialization_queue_of(st), symbol)
     let mut decl = -1
     let mut callee = 0
     let mut flags = 0
@@ -1671,7 +1671,7 @@ fn bmeta_drop_callee(st: CompilerState, owner: i64, symbol: String, receiver: i6
         flags = ivec_get(template, 6)
         callee = ivec_get(template, 3)
     } else {
-        let id = lookup_fn(st, symbol)
+        let id = lookup_fn(decl_table_of(st), symbol)
         if id < 0 { return false }
         decl = ivec_get(decl_table_of(st).fn_positions, id)
         flags = ivec_get(decl_table_of(st).fn_flags, id)
@@ -1681,7 +1681,7 @@ fn bmeta_drop_callee(st: CompilerState, owner: i64, symbol: String, receiver: i6
         }
     }
     if decl < 0 || has_decl_flag(flags, 16) || has_decl_flag(flags, 1024) ||
-        !same_package(st, owner, token_package(st, decl)) || callee == 0 || ivec_get(callee, 7) < 0 { return false }
+        !same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), decl)) || callee == 0 || ivec_get(callee, 7) < 0 { return false }
     if seen != 0 && !contains_number(seen, decl) {
         let _seen = ivec_push(seen, decl)
         pending.push(BmetaDropHelper { decl: decl, signature: callee, receiver: receiver, template: template })
@@ -1691,8 +1691,8 @@ fn bmeta_drop_callee(st: CompilerState, owner: i64, symbol: String, receiver: i6
 
 fn bmeta_drop_method(st: CompilerState, pos: i64, receiver: i64, pending: Vec[BmetaDropHelper], seen: i64) -> bool {
     let target = package_declaration_name(st, receiver)
-    let method = token_text(st, pos)
-    let owner = token_package(st, pos)
+    let method = token_text(token_buffer_of(st), pos)
+    let owner = token_package(source_snapshot_of(st), pos)
     if lookup_aggregate_template(st, target) != 0 {
         return bmeta_drop_callee(st, owner, impl_template_name(target, method), receiver, pending, seen)
     }
@@ -1705,14 +1705,14 @@ fn bmeta_drop_source(st: CompilerState, helper: BmetaDropHelper, pending: Vec[Bm
     let signature = helper.signature
     let first = ivec_get(signature, 7)
     let end = bmeta_fn_body_end(st, signature)
-    let owner = token_package(st, first)
+    let owner = token_package(source_snapshot_of(st), first)
     let prefix = bmeta_drop_prefix(st, first)
     let positions = ivec_new()
     let mut start = first
     if helper.decl >= 0 {
         let _name = ivec_push(positions, helper.decl)
         let subject = function_subject(st, helper.decl)
-        let annotations = annotations_at(st, subject)
+        let annotations = annotations_at(annotation_table_of(st), subject)
         start = if ivec_len(annotations) > 0 { ivec_get(ivec_get(annotations, 0), 0) - 1 } else { subject }
     }
     for pos in first..end {
@@ -1729,12 +1729,12 @@ fn bmeta_drop_source(st: CompilerState, helper: BmetaDropHelper, pending: Vec[Bm
             } else {
                 // Collect candidates for locals and call results without
                 // changing the spelling of any dotted call.
-                let entries = aggregate_table(st)
+                let entries = aggregate_table(type_store_of(st))
                 for i in 0..(ivec_len(entries) + ivec_len(specialization_queue_of(st).aggregate_templates)) {
                     let entry = if i < ivec_len(entries) { ivec_get(entries, i) }
                         else { ivec_get(ivec_get(specialization_queue_of(st).aggregate_templates, i - ivec_len(entries)), 5) }
                     let target = ivec_get(entry, 0)
-                    if target < 0 || ivec_get(entry, 5) != 0 || !same_package(st, owner, token_package(st, target)) { continue }
+                    if target < 0 || ivec_get(entry, 5) != 0 || !same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), target)) { continue }
                     let _method = bmeta_drop_method(st, pos, target, pending, seen)
                 }
             }
@@ -1760,8 +1760,8 @@ fn bmeta_drop_helpers(st: CompilerState, owner: i64, drop_types: i64) -> String 
     let seen = ivec_new()
     for i in 0..ivec_len(impl_index_of(st).trait_implementations) {
         let entry = ivec_get(impl_index_of(st).trait_implementations, i)
-        if ivec_get(entry, 5) != 0 && ivec_get(entry, 1) == builtin_drop_trait(st) &&
-            same_package(st, owner, token_package(st, ivec_get(entry, 0))) && bmeta_public_impl(st, entry) {
+        if ivec_get(entry, 5) != 0 && ivec_get(entry, 1) == builtin_drop_trait(helper_needs_of(st)) &&
+            same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), ivec_get(entry, 0))) && bmeta_public_impl(st, entry) {
             let _root = bmeta_drop_source(st, bmeta_drop_root(st, entry), pending, seen)
         }
     }
@@ -1774,7 +1774,7 @@ fn bmeta_drop_helpers(st: CompilerState, owner: i64, drop_types: i64) -> String 
             let _receiver = ivec_push(drop_types, helper.receiver)
         }
         let source = bmeta_drop_source(st, helper, pending, seen)
-        bmeta_insert(records, "{\"name\":" + bmeta_quote(token_text(st, helper.decl)) + ",\"source\":" + bmeta_quote(source) + "}")
+        bmeta_insert(records, "{\"name\":" + bmeta_quote(token_text(token_buffer_of(st), helper.decl)) + ",\"source\":" + bmeta_quote(source) + "}")
     }
     return if svec_len(records) == 0 { "" } else { ",\"drop_helpers\":[" + bmeta_join(records, ",") + "]" }
 }
@@ -1784,13 +1784,13 @@ fn bmeta_drop_helpers(st: CompilerState, owner: i64, drop_types: i64) -> String 
 // canonical pattern and carry just the checked Drop body for specialization.
 fn bmeta_drop_template(st: CompilerState, entry: i64) -> String {
     let parameters = ivec_get(entry, 5)
-    if parameters == 0 || ivec_get(entry, 1) != builtin_drop_trait(st) { return "" }
+    if parameters == 0 || ivec_get(entry, 1) != builtin_drop_trait(helper_needs_of(st)) { return "" }
     let method = ivec_get(ivec_get(entry, 6), 0)
     let flags = ivec_get(method, 1)
     let body = bmeta_drop_source(st, bmeta_drop_root(st, entry), Vec[BmetaDropHelper].new(), 0)
     let end = ivec_get(entry, 7) - 1
     let mut start = ivec_get(entry, 0)
-    while start < end && token_text(st, start) != "for" { start += 1 }
+    while start < end && token_text(token_buffer_of(st), start) != "for" { start += 1 }
     let owner = bmeta_type_tokens(st, start + 1, end)
     return ",\"drop_template\":{\"type_params\":" + bmeta_type_parameters(st, parameters) +
         ",\"receiver\":" + bmeta_quote(owner) + ",\"body\":" + bmeta_quote(body) +
@@ -1800,7 +1800,7 @@ fn bmeta_drop_template(st: CompilerState, entry: i64) -> String {
 
 fn bmeta_collect_impl(st: CompilerState, owner: i64, entry: i64, impls: i64) {
     let pos = ivec_get(entry, 0)
-    if ivec_get(entry, 8) != 0 || !same_package(st, owner, token_package(st, pos)) || !bmeta_public_impl(st, entry) { return }
+    if ivec_get(entry, 8) != 0 || !same_package(source_snapshot_of(st), owner, token_package(source_snapshot_of(st), pos)) || !bmeta_public_impl(st, entry) { return }
     let tr = ivec_get(entry, 1)
     let ty = ivec_get(entry, 2)
     let trait_name = bmeta_impl_identity(st, tr)

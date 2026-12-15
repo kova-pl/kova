@@ -21,14 +21,14 @@ fn annotation_layout_diagnostic(st: CompilerState, entry: i64, message: String) 
     // Dependency diagnostics must not pollute the caller's snapshot. Bundled
     // stdlib sources are migrated separately; strict mode still checks them.
     if STRICT_ANNOTATION_LAYOUT_ERROR == 0 &&
-        contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(st, pos)) { return }
+        contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(source_snapshot_of(st), pos)) { return }
     // Legacy full semantic snapshots retain their existing diagnostic set.
     // Parser clients and check-only snapshots receive the transition warning;
     // the strict switch applies to every output mode.
     if STRICT_ANNOTATION_LAYOUT_ERROR == 0 && build_plan_of(st).structured_output != 0 &&
         build_plan_of(st).check_only == 0 { return }
     let file = svec_get(token_buffer_of(st).tok_files, pos)
-    let line = token_line(st, pos)
+    let line = token_line(token_buffer_of(st), pos)
     let col = ivec_get(token_buffer_of(st).tok_cols, pos)
     let length = str_len(annotation_name(entry)) + 1
     if STRICT_ANNOTATION_LAYOUT_ERROR != 0 {
@@ -40,9 +40,9 @@ fn annotation_layout_diagnostic(st: CompilerState, entry: i64, message: String) 
 
 fn annotation_layout_source(st: CompilerState, pos: i64) -> String {
     let file = svec_get(token_buffer_of(st).tok_files, pos)
-    let record = snapshot_file_record(st, file)
+    let record = snapshot_file_record(analysis_index_of(st), file)
     if record != 0 { return svec_get(ivec_get(record, 0), 0) }
-    let module = token_package(st, pos)
+    let module = token_package(source_snapshot_of(st), pos)
     if module >= 0 && module * 2 < svec_len(cache_transaction_of(st).frontend_sources) {
         return svec_get(cache_transaction_of(st).frontend_sources, module * 2)
     }
@@ -50,11 +50,11 @@ fn annotation_layout_source(st: CompilerState, pos: i64) -> String {
 }
 
 fn annotation_blank_gap(st: CompilerState, last: i64, next: i64) -> bool {
-    if token_line(st, next) <= token_line(st, last) + 1 { return false }
+    if token_line(token_buffer_of(st), next) <= token_line(token_buffer_of(st), last) + 1 { return false }
     let source = annotation_layout_source(st, last)
     if source == "" { return true }
     let end = ivec_get(token_buffer_of(st).tok_offsets, next)
-    let mut pos = ivec_get(token_buffer_of(st).tok_offsets, last) + str_len(token_text(st, last))
+    let mut pos = ivec_get(token_buffer_of(st).tok_offsets, last) + str_len(token_text(token_buffer_of(st), last))
     let mut full_line = false
     let mut blank = true
     while pos < end {
@@ -71,7 +71,7 @@ fn annotation_blank_gap(st: CompilerState, last: i64, next: i64) -> bool {
 }
 
 fn check_declaration_annotation_layout(st: CompilerState, subject: i64) {
-    let records = annotations_at(st, subject)
+    let records = annotations_at(annotation_table_of(st), subject)
     let mut i = 0
     while i < ivec_len(records) {
         let entry = ivec_get(records, i)
@@ -82,8 +82,8 @@ fn check_declaration_annotation_layout(st: CompilerState, subject: i64) {
             let next = last + 1
             let at = ivec_get(entry, 0) - 1
             let prior_inline = at > 0 && svec_get(token_buffer_of(st).tok_files, at - 1) == svec_get(token_buffer_of(st).tok_files, at) &&
-                token_line(st, at - 1) == token_line(st, at)
-            if prior_inline || token_line(st, last) == token_line(st, next) {
+                token_line(token_buffer_of(st), at - 1) == token_line(token_buffer_of(st), at)
+            if prior_inline || token_line(token_buffer_of(st), last) == token_line(token_buffer_of(st), next) {
                 annotation_layout_diagnostic(st, entry,
                     "declaration annotations must occupy separate lines; hint: put each @annotation and the declaration on its own line")
             } else if annotation_blank_gap(st, last, next) {
@@ -107,9 +107,9 @@ fn discovery_annotation_targets(name: String) -> String {
 
 fn has_discovery_prefix(st: CompilerState) -> bool {
     let mut pos = cur_pos(st)
-    if token_text(st, pos) == "pub" { pos += 1 }
+    if token_text(token_buffer_of(st), pos) == "pub" { pos += 1 }
     while ivec_get(token_buffer_of(st).tok_kinds, pos) == 64 {
-        if discovery_annotation(token_text(st, pos + 1)) { return true }
+        if discovery_annotation(token_text(token_buffer_of(st), pos + 1)) { return true }
         pos += 2
         while ivec_get(token_buffer_of(st).tok_kinds, pos) == 46 { pos += 2 }
         if ivec_get(token_buffer_of(st).tok_kinds, pos) == 40 {
@@ -121,7 +121,7 @@ fn has_discovery_prefix(st: CompilerState) -> bool {
                 pos += 1
             }
         }
-        if token_text(st, pos) == "pub" { pos += 1 }
+        if token_text(token_buffer_of(st), pos) == "pub" { pos += 1 }
     }
     return false
 }
@@ -172,7 +172,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
     let subject: i64 = cur_pos(st)
     let mut target: String = host
     if str_eq(host, "") { target = declaration_target(st) }
-    if annotations_at(st, subject) == 0 {
+    if annotations_at(annotation_table_of(st), subject) == 0 {
         let index: i64 = ivec_new()
         let _subject: i64 = ivec_push(index, subject)
         let _records: i64 = ivec_push(index, records)
@@ -238,7 +238,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
         } else if str_eq(targets, "") {
             // Qualified markers in metadata describe a declaration already
             // checked by its producer. Its schema need not be imported here.
-            let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(st, subject)
+            let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(token_buffer_of(st), subject)
             if annotation_table_of(st).annotation_name_pass == 0 && !metadata_marker {
                 validate_schema_application(st, records, i, subject, target, "")
             }
@@ -274,7 +274,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
 fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
     let index = type_store_of(st).aggregate_index
     let mut i = ivec_get(index, 2)
-    let table = aggregate_table(st)
+    let table = aggregate_table(type_store_of(st))
     while i < ivec_len(table) {
         let ty = i + first_aggregate_type()
         let kind = aggregate_kind(st, ty)
@@ -304,13 +304,13 @@ fn find_member_name(names: i64, name: String) -> i64 {
 
 fn struct_has_invariant(st: CompilerState, pos: i64) -> bool {
     return annotation_named(st, pos - 1, "invariant") != 0 ||
-        (metadata_declaration(st, pos) &&
-            sym_index_find(metadata_builder_of(st).bmeta_invariant_types, package_symbol(package_name(st, pos), token_text(st, pos))) >= 0)
+        (metadata_declaration(token_buffer_of(st), pos) &&
+            sym_index_find(metadata_builder_of(st).bmeta_invariant_types, package_symbol(package_name(st, pos), token_text(token_buffer_of(st), pos))) >= 0)
 }
 
 fn check_struct_invariant_access(st: CompilerState, pos: i64, ty: i64) {
     let declaration = ivec_get(aggregate_entry(st, ty), 0)
-    if !same_package(st, token_package(st, pos), token_package(st, declaration)) &&
+    if !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), token_package(source_snapshot_of(st), declaration)) &&
         struct_has_invariant(st, declaration) {
         report_error_at(st, pos, "E0935", "[HIR_VOM_INVARIANT_SEAL] `" + aggregate_base_name(st, ty) +
             "` carries an `@invariant` seal; use its public constructor")
@@ -396,7 +396,7 @@ fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64
         check_type_decl_access(st, use_pos, name_pos, ivec_get(current, 3), "type alias")
         if ivec_len(parameters) != ivec_len(substitutions) {
             report_error_at(st, use_pos, "E0202", "incorrect number of type arguments for alias `" +
-                token_text(st, name_pos) + "`")
+                token_text(token_buffer_of(st), name_pos) + "`")
             return -1
         }
         if !comptime_enter_declaration(st, use_pos, name_pos) { return -1 }
@@ -414,7 +414,7 @@ fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64
 // Follow a direct alias application, carrying its resolved arguments forward.
 fn plain_type_alias_target(st: CompilerState, pos: i64, parameters: i64, substitutions: i64) -> (i64, i64) {
     if ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_IDENT || instantiation_frame_of(st).active_trait >= 0 { return (0, 0) }
-    let name = token_text(st, pos)
+    let name = token_text(token_buffer_of(st), pos)
     if name == "Self" || name == "own" || name == "ref" || name == "dyn" ||
         name == "extern" || name == "fn" || type_parameter_index(st, parameters, name) >= 0 { return (0, 0) }
     let saved = cur_pos(st)
@@ -511,7 +511,7 @@ fn tuple_type(st: CompilerState, pos: i64, types: i64) -> i64 {
         }
         i += 1
     }
-    let next = first_aggregate_type() + ivec_len(aggregate_table(st))
+    let next = first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st)))
     let ty = intern_type(st, pos, AGG_TUPLE, types)
     if ty == next {
         let _declaration = svec_push(closure_table_of(st).closure_structs, tuple_declaration(st, ty))
@@ -537,7 +537,7 @@ fn resolve_associated_slot(st: CompilerState, pos: i64, trait_ty: i64, slot: i64
 
 fn qualified_aggregate_name(st: CompilerState, ty: i64) -> String {
     let pos = ivec_get(aggregate_entry(st, ty), 0)
-    let owner = token_package(st, pos)
+    let owner = token_package(source_snapshot_of(st), pos)
     return svec_get(source_snapshot_of(st).module_packages, owner) + "." + aggregate_name(st, ty)
 }
 
@@ -674,7 +674,7 @@ fn new_aggregate_entry(pos: i64, name: String, kind: i64, args: i64, annotations
 
 fn new_aggregate(st: CompilerState, pos: i64, name: String, kind: i64, args: i64, annotations: i64) -> i64 {
     let entry = new_aggregate_entry(pos, name, kind, args, annotations, 0)
-    return ivec_push(aggregate_table(st), entry) + first_aggregate_type()
+    return ivec_push(aggregate_table(type_store_of(st)), entry) + first_aggregate_type()
 }
 
 fn hash_stack_storage_site(name: String) -> i64 {
@@ -845,14 +845,14 @@ fn validate_modal_aggregate_layouts(st: CompilerState) {
     let mut types = frontend_hir_types()
     let declarations = Vec[HirTypeId].new()
     let mut i = 0
-    while i < ivec_len(aggregate_table(st)) {
+    while i < ivec_len(aggregate_table(type_store_of(st))) {
         let ty = i + first_aggregate_type()
         let kind = aggregate_kind(st, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
             let pos = ivec_get(aggregate_entry(st, ty), 0)
             // Bundled library modules may use internal layouts.
             if pos >= 0 &&
-                !contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(st, pos)) {
+                !contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(source_snapshot_of(st), pos)) {
                 declarations.push(frontend_hir_type(st, mut types, ty))
             }
         }
@@ -869,7 +869,7 @@ fn validate_modal_aggregate_layouts(st: CompilerState) {
 }
 
 fn validate_aggregate_layouts(st: CompilerState) {
-    let count = ivec_len(aggregate_table(st))
+    let count = ivec_len(aggregate_table(type_store_of(st)))
     let marks = ivec_new()
     let mut i = 0
     while i < count {

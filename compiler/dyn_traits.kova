@@ -279,12 +279,12 @@ fn dyn_method_params(st: CompilerState, pos: i64, dyn_ty: i64, signature: i64) -
 
 fn dyn_receiver_mutable(st: CompilerState, value: String) -> bool {
     let binding = operand_binding(st, value, true)
-    return binding >= 0 && var_mutable(st, binding) && aggregate_kind(st, var_type(st, binding)) != 9
+    return binding >= 0 && var_mutable(local_table_of(st), binding) && aggregate_kind(st, var_type(local_table_of(st), binding)) != 9
 }
 
 fn dyn_place_mutable(st: CompilerState, value: String) -> bool {
     let binding = operand_binding(st, value, true)
-    return binding >= 0 && var_mutable(st, binding)
+    return binding >= 0 && var_mutable(local_table_of(st), binding)
 }
 
 fn trait_has_mut_method(st: CompilerState, trait_ty: i64) -> bool {
@@ -323,7 +323,7 @@ fn dyn_impl_bounds(st: CompilerState, entry: i64, owner: i64) -> bool {
     let mut valid = true
     while valid && i < ivec_len(parameters) {
         let parameter = ivec_get(parameters, i)
-        if const_parameter_type(st, parameter) < 0 && str_eq(token_text(st, parameter + 1), ":") {
+        if const_parameter_type(st, parameter) < 0 && str_eq(token_text(token_buffer_of(st), parameter + 1), ":") {
             let argument = pattern_binding(substitutions, ivec_get(patterns, i))
             set_pos(st, parameter + 2)
             let mut more = true
@@ -339,13 +339,13 @@ fn dyn_impl_bounds(st: CompilerState, entry: i64, owner: i64) -> bool {
     return valid
 }
 
-fn record_trait_conflict(st: CompilerState, pos: i64, trait_ty: i64, owner: i64) {
+fn record_trait_conflict(domain: FrontendImplIndex, pos: i64, trait_ty: i64, owner: i64) {
     let entry = ivec_new()
     let _pos = ivec_push(entry, pos)
     let _trait = ivec_push(entry, trait_ty)
     let _owner = ivec_push(entry, owner)
     let _reported = ivec_push(entry, 0)
-    let _entry = ivec_push(impl_index_of(st).trait_conflicts, entry)
+    let _entry = ivec_push(domain.trait_conflicts, entry)
 }
 
 fn dyn_impl_conflicts(st: CompilerState, trait_ty: i64, owner: i64) -> bool {
@@ -381,17 +381,17 @@ fn dyn_wrapped_owner(st: CompilerState, owner: i64) -> String {
     return buf_as_str(out)
 }
 
-fn require_dyn_vtable(st: CompilerState, dyn_ty: i64, owner: i64) {
+fn require_dyn_vtable(domain: FrontendImplIndex, dyn_ty: i64, owner: i64) {
     let mut i = 0
-    while i < ivec_len(impl_index_of(st).dyn_vtables) {
-        let entry = ivec_get(impl_index_of(st).dyn_vtables, i)
+    while i < ivec_len(domain.dyn_vtables) {
+        let entry = ivec_get(domain.dyn_vtables, i)
         if ivec_get(entry, 0) == dyn_ty && ivec_get(entry, 1) == owner { return }
         i += 1
     }
     let entry = ivec_new()
     let _type = ivec_push(entry, dyn_ty)
     let _owner = ivec_push(entry, owner)
-    let _entry = ivec_push(impl_index_of(st).dyn_vtables, entry)
+    let _entry = ivec_push(domain.dyn_vtables, entry)
 }
 
 fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: String) -> String {
@@ -456,8 +456,8 @@ fn coerce_dyn(st: CompilerState, pos: i64, dyn_ty: i64, actual: i64, value: Stri
     // Source impls emit ordinary struct tables during impl processing.
     // Metadata impls have signatures only, so build their tables on demand.
     if ivec_len(member_types(st, dyn_ty)) > 1 || !is_struct_type(st, owner) ||
-        metadata_declaration(st, ivec_get(concrete, 0)) {
-        require_dyn_vtable(st, dyn_ty, owner)
+        metadata_declaration(token_buffer_of(st), ivec_get(concrete, 0)) {
+        require_dyn_vtable(impl_index_of(st), dyn_ty, owner)
     }
     set_last_ty(st, dyn_ty)
     return f"(make_dyn {dyn_contract_name(st, dyn_ty)} {name} {receiver})"
@@ -497,9 +497,9 @@ fn emit_dyn_contracts(st: CompilerState) {
 }
 
 fn emit_dyn_forwarder(st: CompilerState, wrapper: String, target: String, forwarder: String) {
-    let fn_id = lookup_fn(st, target)
+    let fn_id = lookup_fn(decl_table_of(st), target)
     let types = fn_param_types(st, fn_id)
-    let ret = fn_ret(st, fn_id)
+    let ret = fn_ret(decl_table_of(st), fn_id)
     let mut args = " (field (var self) inner 0)"
     let mut signature = f"FN {forwarder} {ty_to_kir(st, ret)} self:struct:{wrapper}"
     let mut i = 1
@@ -539,7 +539,7 @@ fn emit_dyn_vtables(st: CompilerState) {
         if boxed { emit_dyn_box(st, owner, wrapper) }
         let names = member_names(st, trait_ty)
         let implementation = lookup_trait_impl(st, trait_ty, owner)
-        let imported = implementation != 0 && metadata_declaration(st, ivec_get(implementation, 0))
+        let imported = implementation != 0 && metadata_declaration(token_buffer_of(st), ivec_get(implementation, 0))
         let prefix = if imported { "$vtable.import." } else { "$vtable." }
         let table_name = f"{prefix}{contract}.{wrapper}"
         let mut table = f"VTABLE {table_name} {contract} {wrapper} ["
@@ -692,7 +692,7 @@ fn rewrite_dyn_receiver(st: CompilerState, receiver: DynMutableReceiver, fragmen
 
 fn emit_dyn_mut_method(st: CompilerState, name: String, owner: i64, types: i64, ret: i64, body: String,
                        no_suspend: bool) {
-    let binding = var_kir_name(st, 0)
+    let binding = var_kir_name(local_table_of(st), 0)
     let value = f"(var {binding})"
     let boxed = !is_struct_type(st, owner)
     let wrapper = dyn_wrapped_owner(st, owner)
@@ -714,7 +714,7 @@ fn emit_dyn_mut_method(st: CompilerState, name: String, owner: i64, types: i64, 
     let mut signature = f"FN {name}.$dyn_mut {ty_to_kir(st, ret)} {binding}:ref:struct:{wrapper}"
     let mut i = 1
     while i < ivec_len(types) {
-        signature = f"{signature} {var_kir_name(st, i)}:{ty_to_kir(st, ivec_get(types, i))}"
+        signature = f"{signature} {var_kir_name(local_table_of(st), i)}:{ty_to_kir(st, ivec_get(types, i))}"
         i += 1
     }
     emit_line(st, signature)

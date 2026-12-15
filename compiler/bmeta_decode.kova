@@ -46,7 +46,7 @@ fn bmeta_json_value(meta: CompilerState, depth: i64) -> i64 {
     } else if kind == TOK_MINUS {
         if !consume_kind(meta, TOK_INT) && !consume_kind(meta, TOK_FLOAT) { return 0 }
     } else if kind == TOK_IDENT {
-        let word = token_text(meta, pos)
+        let word = token_text(token_buffer_of(meta), pos)
         if !str_eq(word, "true") && !str_eq(word, "false") && !str_eq(word, "null") { return 0 }
     } else if kind != TOK_STR && kind != TOK_INT && kind != TOK_FLOAT {
         return 0
@@ -63,7 +63,7 @@ fn bmeta_field(meta: CompilerState, node: i64, name: String) -> i64 {
     let children = ivec_get(node, 2)
     let mut i = 0
     while i < ivec_len(children) {
-        if str_eq(token_text(meta, ivec_get(children, i)), name) {
+        if str_eq(token_text(token_buffer_of(meta), ivec_get(children, i)), name) {
             return ivec_get(children, i + 1)
         }
         i += 2
@@ -80,13 +80,13 @@ fn bmeta_array(node: i64) -> i64 {
 
 fn bmeta_string(meta: CompilerState, node: i64) -> String {
     if ivec_get(node, 0) == TOK_STR {
-        return token_text(meta, ivec_get(node, 1))
+        return token_text(token_buffer_of(meta), ivec_get(node, 1))
     }
     return ""
 }
 
 fn bmeta_flag(meta: CompilerState, node: i64) -> bool {
-    return ivec_get(node, 0) == TOK_IDENT && str_eq(token_text(meta, ivec_get(node, 1)), "true")
+    return ivec_get(node, 0) == TOK_IDENT && str_eq(token_text(token_buffer_of(meta), ivec_get(node, 1)), "true")
 }
 
 // Lookup shares the same typed rows and validation as the KBM3/CAS reader.
@@ -111,7 +111,7 @@ pub fn bmeta_decode_semantic_facts(data: String, expected_target: String) -> Res
 
 fn bmeta_number(meta: CompilerState, node: i64) -> i64 {
     if ivec_get(node, 0) != TOK_INT && ivec_get(node, 0) != TOK_STR { return -1 }
-    let text = token_text(meta, ivec_get(node, 1))
+    let text = token_text(token_buffer_of(meta), ivec_get(node, 1))
     let mut number = 0
     let mut i = 0
     while i < str_len(text) {
@@ -314,11 +314,11 @@ fn bmeta_record_invariant(meta: CompilerState, node: i64) -> bool {
     return false
 }
 
-fn bmeta_read_struct(st: CompilerState, meta: CompilerState, out: i64, node: i64, owner: String) {
+fn bmeta_read_struct(domain: FrontendMetadataBuilder, meta: CompilerState, out: i64, node: i64, owner: String) {
     let name = bmeta_string(meta, bmeta_field(meta, node, "name"))
     if !bmeta_identifier(name, false) { return }
     if bmeta_flag(meta, bmeta_field(meta, node, "invariant_sealed")) || bmeta_record_invariant(meta, node) {
-        sym_index_insert(metadata_builder_of(st).bmeta_invariant_types, package_symbol(owner, name), 0)
+        sym_index_insert(domain.bmeta_invariant_types, package_symbol(owner, name), 0)
     }
     if bmeta_flag(meta, bmeta_field(meta, node, "unique")) { buf_push_str(out, "@unique ") }
     if bmeta_flag(meta, bmeta_field(meta, node, "view")) { buf_push_str(out, "@view ") }
@@ -902,7 +902,7 @@ fn bmeta_read_impl(st: CompilerState, meta: CompilerState, node: i64, owner: Str
 fn bmeta_source_has_word(source: CompilerState, word: String) -> bool {
     let mut i = 0
     while i < ivec_len(token_buffer_of(source).tok_kinds) {
-        if ivec_get(token_buffer_of(source).tok_kinds, i) == TOK_IDENT && str_eq(token_text(source, i), word) {
+        if ivec_get(token_buffer_of(source).tok_kinds, i) == TOK_IDENT && str_eq(token_text(token_buffer_of(source), i), word) {
             return true
         }
         i += 1
@@ -1029,7 +1029,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
                 }
                 bmeta_read_alias(meta, out, node)
             } else if category == 1 {
-                bmeta_read_struct(st, meta, out, node, owner)
+                bmeta_read_struct(metadata_builder_of(st), meta, out, node, owner)
             } else if category == 2 {
                 bmeta_read_enum(meta, out, node)
             } else if category == 3 {
@@ -1088,7 +1088,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
                 sym_index_insert(metadata_builder_of(st).bmeta_private_layouts, package_symbol(owner, name), 0)
             }
             if kind == "enum" { bmeta_read_enum(meta, out, node) }
-            else { bmeta_read_struct(st, meta, out, node, owner) }
+            else { bmeta_read_struct(metadata_builder_of(st), meta, out, node, owner) }
             i += 1
         }
     }
@@ -1096,7 +1096,7 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     bmeta_read_private_list(st, meta, out, summary, "private_comptime_fns", "fn", file)
     bmeta_read_private_list(st, meta, out, summary, "private_consts", "const", file)
     if version == 3 || bmeta_field(meta, summary, "semantic_facts") != 0 {
-        let facts = bmeta_decode_semantic_facts(data, bmeta_fact_target(st)) catch error {
+        let facts = bmeta_decode_semantic_facts(data, bmeta_fact_target(target_info_of(st))) catch error {
             let code = if error == FACT_WIRE_TARGET_ERROR { "E0890" } else { "KFCT0003" }
             report_error(st, code, file, 1, 1, error)
             return ""
@@ -1112,16 +1112,16 @@ fn bmeta_module_source(st: CompilerState, data: String, file: String,
     return buf_as_str(out)
 }
 
-fn bmeta_package_experimental(st: CompilerState, owner: String) -> String {
-    let marker = sym_index_find(package_policy_of(st).experimental_packages, owner)
+fn bmeta_package_experimental(domain: FrontendPackagePolicy, owner: String) -> String {
+    let marker = sym_index_find(domain.experimental_packages, owner)
     if marker <= 0 { return "" }
-    return ",\"experimental\":" + bmeta_quote(svec_get(package_policy_of(st).experimental_reasons, marker - 1))
+    return ",\"experimental\":" + bmeta_quote(svec_get(domain.experimental_reasons, marker - 1))
 }
 
 fn bmeta_experimental(marker: i64, st: CompilerState) -> String {
     if marker <= 0 { return "" }
     let reason = annotation_arg(st, marker, "reason")
-    return ",\"experimental\":" + bmeta_quote(template_text(token_text(st, reason)))
+    return ",\"experimental\":" + bmeta_quote(template_text(token_text(token_buffer_of(st), reason)))
 }
 
 fn bmeta_policy(st: CompilerState, subject: i64) -> String {
@@ -1129,7 +1129,7 @@ fn bmeta_policy(st: CompilerState, subject: i64) -> String {
     buf_push_str(out, bmeta_experimental(annotation_named(st, subject, "experimental"), st))
     let use_record = annotation_named(st, subject, "must_use")
     if use_record != 0 {
-        let reason = template_text(token_text(st, ivec_get(use_record, 1)))
+        let reason = template_text(token_text(token_buffer_of(st), ivec_get(use_record, 1)))
         buf_push_str(out, ",\"must_use\":" + bmeta_quote(reason))
     }
     let deprecated = annotation_named(st, subject, "deprecated")
@@ -1144,7 +1144,7 @@ fn bmeta_policy(st: CompilerState, subject: i64) -> String {
             let key = svec_get(names, i)
             let pos = annotation_arg(st, deprecated, key)
             if pos >= 0 {
-                let value = template_text(token_text(st, pos))
+                let value = template_text(token_text(token_buffer_of(st), pos))
                 let _arg = svec_push(args, bmeta_quote(key) + ":" + bmeta_quote(value))
             }
             i += 1
@@ -1236,7 +1236,7 @@ fn bmeta_schema_extensions(st: CompilerState, entry: i64, parameters: i64) -> St
         i += 1
     }
     let repeat = annotation_arg(st, schema, "repeatable")
-    let repeatable = repeat >= 0 && str_eq(token_text(st, repeat), "true")
+    let repeatable = repeat >= 0 && str_eq(token_text(token_buffer_of(st), repeat), "true")
     return ",\"annotation_schema\":{\"fields\":" + contents + ",\"repeatable\":" + bmeta_bool(repeatable) +
         ",\"targets\":[" + bmeta_join(targets, ",") + "]}"
 }
@@ -1260,7 +1260,7 @@ fn bmeta_target_extension(st: CompilerState, owner: i64) -> String {
     let mut features = if scoped { "\"scoped_mut_callbacks_v2\"" } else { "" }
     let mut layout = ""
     let mut ty = first_aggregate_type()
-    while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
+    while ty < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) {
         let entry = aggregate_entry(st, ty)
         let kind = aggregate_kind(st, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM &&
@@ -1310,7 +1310,7 @@ fn bmeta_scoped_mut_package(st: CompilerState, owner: i64) -> bool {
         i += 1
     }
     let mut ty = first_aggregate_type()
-    while ty < first_aggregate_type() + ivec_len(aggregate_table(st)) {
+    while ty < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) {
         if aggregate_kind(st, ty) == AGG_TRAIT {
             let entry = aggregate_entry(st, ty)
             if bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) {
@@ -1532,7 +1532,7 @@ fn bmeta_parameter_flags(meta: CompilerState, flags_node: i64, count: i64) -> bo
     let mut i = 0
     while i < count {
         let flag = ivec_get(flags, i)
-        let text = token_text(meta, ivec_get(flag, 1))
+        let text = token_text(token_buffer_of(meta), ivec_get(flag, 1))
         if ivec_get(flag, 0) != TOK_IDENT || (!str_eq(text, "true") && !str_eq(text, "false")) {
             return false
         }
@@ -1647,7 +1647,7 @@ fn bmeta_validate_trait(meta: CompilerState, node: i64, v3: bool) -> bool {
             if contains_number(slots, slot) { return false }
             let _slot = ivec_push(slots, slot)
         } else if slot_node != 0 &&
-            (ivec_get(slot_node, 0) != 45 || !str_eq(token_text(meta, ivec_get(slot_node, 1) + 1), "1")) {
+            (ivec_get(slot_node, 0) != 45 || !str_eq(token_text(token_buffer_of(meta), ivec_get(slot_node, 1) + 1), "1")) {
             return false
         }
         i += 1

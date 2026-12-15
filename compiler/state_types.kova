@@ -34,13 +34,13 @@ fn is_integer_type(ty: i64) -> bool {
     return ty == 0 || (ty >= 6 && ty <= 14) || ty == 17 || ty == 18
 }
 
-fn configured_pointer_width(st: CompilerState) -> i64 {
-    if str_eq(svec_get(target_info_of(st).target_config, 2), "32") { return 32 }
+fn configured_pointer_width(domain: FrontendTargetInfo) -> i64 {
+    if str_eq(svec_get(domain.target_config, 2), "32") { return 32 }
     return 64
 }
 
 fn configured_integer_bit_width(st: CompilerState, ty: i64) -> i64 {
-    return integer_bit_width_for_target(ty, configured_pointer_width(st))
+    return integer_bit_width_for_target(ty, configured_pointer_width(target_info_of(st)))
 }
 
 fn integer_bit_width_for_target(ty: i64, pointer_width: i64) -> i64 {
@@ -255,10 +255,10 @@ fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
         let identity = ivec_get(parts, 1)
         let pos = ivec_get(aggregate_entry(st, ty), 0)
         if pos == 0 && identity >= first_aggregate_type() &&
-            identity < first_aggregate_type() + ivec_len(aggregate_table(st)) && aggregate_kind(st, identity) == 16 {
+            identity < first_aggregate_type() + ivec_len(aggregate_table(type_store_of(st))) && aggregate_kind(st, identity) == 16 {
             append_type_name(st, out, identity)
         } else {
-            buf_push_str(out, token_text(st, ivec_get(parts, 0)))
+            buf_push_str(out, token_text(token_buffer_of(st), ivec_get(parts, 0)))
         }
     } else if kind == AGG_CONST_ARG {
         let scalar = type_component(st, ty, 0)
@@ -325,8 +325,8 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
     return false
 }
 
-fn fn_ret(st: CompilerState, id: i64) -> i64 {
-    return ivec_get(decl_table_of(st).fn_rets, id)
+fn fn_ret(domain: FrontendDeclTable, id: i64) -> i64 {
+    return ivec_get(domain.fn_rets, id)
 }
 
 // Aggregate IDs follow the built-in types and share one table. Named aggregates store
@@ -343,12 +343,12 @@ fn fn_ret(st: CompilerState, id: i64) -> i64 {
 // the callable signature and their captured field types. Slices (18),
 // canonical const arguments (19), fixed arrays (20), and C pointers (21)
 // use structural keys.
-fn aggregate_table(st: CompilerState) -> i64 {
-    return type_store_of(st).aggregates
+fn aggregate_table(domain: FrontendTypeStore) -> i64 {
+    return domain.aggregates
 }
 
 fn aggregate_entry(st: CompilerState, ty: i64) -> i64 {
-    return ivec_get(aggregate_table(st), ty - first_aggregate_type())
+    return ivec_get(aggregate_table(type_store_of(st)), ty - first_aggregate_type())
 }
 
 fn aggregate_name(st: CompilerState, ty: i64) -> String {
@@ -356,7 +356,7 @@ fn aggregate_name(st: CompilerState, ty: i64) -> String {
 }
 
 fn aggregate_base_name(st: CompilerState, ty: i64) -> String {
-    return token_text(st, ivec_get(aggregate_entry(st, ty), 0))
+    return token_text(token_buffer_of(st), ivec_get(aggregate_entry(st, ty), 0))
 }
 
 fn aggregate_kind(st: CompilerState, ty: i64) -> i64 {
@@ -494,7 +494,7 @@ fn intern_type(st: CompilerState, pos: i64, kind: i64, types: i64) -> i64 {
     let _kind: i64 = ivec_push(entry, kind)
     let _names: i64 = ivec_push(entry, 0)
     let _types: i64 = ivec_push(entry, types)
-    let ty = ivec_push(aggregate_table(st), entry) + first_aggregate_type()
+    let ty = ivec_push(aggregate_table(type_store_of(st)), entry) + first_aggregate_type()
     ivec_set(slots, slot, ty)
     state_set_structural_type_count(st, count + 1)
     return ty
@@ -584,7 +584,7 @@ fn is_arena_manager(st: CompilerState, ty: i64) -> bool {
     if !is_struct_type(st, ty) || !str_eq(aggregate_base_name(st, ty), "ArenaMgr") {
         return false
     }
-    let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
+    let owner: i64 = token_package(source_snapshot_of(st), ivec_get(aggregate_entry(st, ty), 0))
     let index: i64 = find_member_name(member_names(st, ty), "handle")
     return str_eq(svec_get(source_snapshot_of(st).module_packages, owner), "std.mem") &&
         index >= 0 && ivec_get(member_types(st, ty), index) == 0
@@ -621,7 +621,7 @@ fn function_type(st: CompilerState, pos: i64, params: i64, ret: i64, effects: i6
 fn function_value_type(st: CompilerState, id: i64) -> i64 {
     let flags: i64 = ivec_get(decl_table_of(st).fn_flags, id)
     let mut effects: i64 = declared_effect_mask(flags)
-    let mask = effect_parameter_index(st, id)
+    let mask = effect_parameter_index(decl_table_of(st), id)
     if mask != 0 {
         let ptypes = fn_param_types(st, id)
         let mut pi = 0
@@ -637,7 +637,7 @@ fn function_value_type(st: CompilerState, id: i64) -> i64 {
         effects = effects | FN_ABI_EXTERN_C
     }
     return function_type(st, ivec_get(decl_table_of(st).fn_positions, id), fn_param_types(st, id),
-        fn_ret(st, id), effects)
+        fn_ret(decl_table_of(st), id), effects)
 }
 
 fn same_function_shape(st: CompilerState, expected: i64, actual: i64) -> bool {
@@ -729,7 +729,7 @@ fn type_contains_slice_or_ref(st: CompilerState, ty: i64) -> bool {
 fn container_storage_type(st: CompilerState, ty: i64) -> bool {
     if aggregate_kind(st, ty) != AGG_STRUCT { return false }
     let name = aggregate_base_name(st, ty)
-    let pkg = svec_get(source_snapshot_of(st).module_packages, token_package(st, ivec_get(aggregate_entry(st, ty), 0)))
+    let pkg = svec_get(source_snapshot_of(st).module_packages, token_package(source_snapshot_of(st), ivec_get(aggregate_entry(st, ty), 0)))
     if pkg == "std.collections" {
         return collection_storage_name(name) || name == "EntityStore"
     }
@@ -828,7 +828,7 @@ fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64)
     // @unique owner requires consumption even through structural wrappers.
     if property == REACH_MANUAL_OWNER && kind >= AGG_STRUCT && kind <= AGG_ENUM &&
         has_decl_flag(ivec_get(entry, 7), 4) {
-        return lookup_trait_impl(st, builtin_drop_trait(st), ty) == 0
+        return lookup_trait_impl(st, builtin_drop_trait(helper_needs_of(st)), ty) == 0
     }
     if property == 3 && (kind == AGG_REF || kind == AGG_SLICE || kind == AGG_DYN || kind == AGG_RAW_POINTER) {
         return true
@@ -960,7 +960,7 @@ fn can_widen_result(st: CompilerState, expected: i64, actual: i64) -> bool {
 }
 
 fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site: String) -> String {
-    let actual: i64 = get_last_ty(st)
+    let actual: i64 = get_last_ty(body_frame_of(st))
     if actual == TY_NEVER && expected >= 0 {
         // Value contexts (arguments and annotated bindings) need a typed
         // block. The trap terminates it before any value can be read.

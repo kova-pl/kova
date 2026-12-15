@@ -35,8 +35,8 @@ fn append_pattern_bindings(st: CompilerState, to: i64, from: i64) {
     while i < ivec_len(from) {
         let binding = ivec_get(from, i)
         let pos = ivec_get(binding, 0)
-        if plan_binding_named(st, to, token_text(st, pos)) != 0 {
-            report_error_at(st, pos, "E0840", "duplicate pattern binding `" + token_text(st, pos) + "`")
+        if plan_binding_named(st, to, token_text(token_buffer_of(st), pos)) != 0 {
+            report_error_at(st, pos, "E0840", "duplicate pattern binding `" + token_text(token_buffer_of(st), pos) + "`")
         }
         let _binding = ivec_push(to, binding)
         i += 1
@@ -47,7 +47,7 @@ fn plan_binding_named(st: CompilerState, bindings: i64, name: String) -> i64 {
     let mut i = 0
     while i < ivec_len(bindings) {
         let binding = ivec_get(bindings, i)
-        if str_eq(token_text(st, ivec_get(binding, 0)), name) { return binding }
+        if str_eq(token_text(token_buffer_of(st), ivec_get(binding, 0)), name) { return binding }
         i += 1
     }
     return 0
@@ -55,7 +55,7 @@ fn plan_binding_named(st: CompilerState, bindings: i64, name: String) -> i64 {
 
 fn binding_pattern(st: CompilerState, pos: i64, ty: i64, mode: i64, subject: String) -> PatternPlan {
     let plan: PatternPlan = pattern_plan("(bool 1)", "_")
-    if !str_eq(token_text(st, pos), "_") {
+    if !str_eq(token_text(token_buffer_of(st), pos), "_") {
         if ty == TY_VOID {
             report_error_at(st, pos, "E0844", "cannot bind a void payload")
         }
@@ -151,7 +151,7 @@ fn check_pattern_ownership(st: CompilerState, pos: i64, bindings: i64, residual:
 fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
     let pos = cur_pos(st)
     let name = peek_text(st)
-    let strict = qualified_package(st, token_package(st, pos))
+    let strict = qualified_package(st, token_package(source_snapshot_of(st), pos))
     let owner = if strict { parse_qualified_pattern_type(st, ty) } else {
         advance(st)
         if aggregate_base_name(st, ty) == name { ty } else { lookup_aggregate(st, name) }
@@ -188,8 +188,8 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
                 report_error_at(st, field_pos, "E0841", "unknown or duplicate struct pattern field `" + field + "`")
             }
             let declaration = ivec_get(aggregate_entry(st, ty), 0)
-            if index >= 0 && (strict || qualified_package(st, token_package(st, declaration))) &&
-                !same_package(st, token_package(st, pos), token_package(st, declaration)) &&
+            if index >= 0 && (strict || qualified_package(st, token_package(source_snapshot_of(st), declaration))) &&
+                !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), token_package(source_snapshot_of(st), declaration)) &&
                 !has_decl_flag(ivec_get(ivec_get(aggregate_entry(st, ty), 8), index), 16) {
                 report_error_at(st, field_pos, "E0212", "cannot destructure private field `" + field + "`")
             }
@@ -231,14 +231,14 @@ fn parse_struct_pattern(st: CompilerState, ty: i64, subject: String) -> PatternP
     return PatternPlan { condition: condition, key: key, bindings: merged, node: node }
 }
 
-fn slice_expression(st: CompilerState, ty: i64, op: String, args: String) -> String {
+fn slice_expression(domain: FrontendHelperNeeds, ty: i64, op: String, args: String) -> String {
     if ty == TY_STRING {
         if str_eq(op, "SLICE_BYTE") || str_eq(op, "SLICE_LEN") {
             return "(" + op + args + ")"
         }
         let runtime = "keel_str_slice_cstr"
-        if !pattern_keys_have(helper_needs_of(st).pattern_runtime, runtime) {
-            let _runtime = svec_push(helper_needs_of(st).pattern_runtime, runtime)
+        if !pattern_keys_have(domain.pattern_runtime, runtime) {
+            let _runtime = svec_push(domain.pattern_runtime, runtime)
         }
         return "(call " + runtime + args + ")"
     }
@@ -338,16 +338,16 @@ fn parse_slice_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPl
         if size == 0 {
             if ivec_get(part, 1) > part_pos + 1 {
                 let limit = "(bin - " + length + " (int " + i64_text(after) + "))"
-                let value = slice_expression(st, ty, "SLICE_SUB", " " + subject + " " + index + " " + limit)
+                let value = slice_expression(helper_needs_of(st), ty, "SLICE_SUB", " " + subject + " " + index + " " + limit)
                 plan = binding_pattern(st, part_pos + 1, segment, 0, value)
             }
         } else if ivec_get(part, 3) != 0 {
             let limit = "(bin + " + index + " (int " + i64_text(size) + "))"
-            let value = slice_expression(st, ty, "SLICE_SUB", " " + subject + " " + index + " " + limit)
+            let value = slice_expression(helper_needs_of(st), ty, "SLICE_SUB", " " + subject + " " + index + " " + limit)
             plan = binding_pattern(st, part_pos, segment, 0, value)
         } else {
             set_pos(st, part_pos)
-            let value = slice_expression(st, ty, "SLICE_BYTE", " " + subject + " " + index)
+            let value = slice_expression(helper_needs_of(st), ty, "SLICE_BYTE", " " + subject + " " + index)
             plan = parse_nested_pattern(st, element, value)
             if cur_pos(st) != ivec_get(part, 1) {
                 report_error_at(st, cur_pos(st), "E0844", "invalid slice element pattern")
@@ -382,7 +382,7 @@ fn parse_slice_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPl
 fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String, imported: i64) -> PatternPlan {
     let pos = cur_pos(st)
     if peek_kind(st) == TOK_DOT {
-        let name = token_text(st, pos + 1)
+        let name = token_text(token_buffer_of(st), pos + 1)
         let kind = aggregate_kind(st, ty)
         if (kind == AGG_OPTION && (str_eq(name, "None") || str_eq(name, "Some"))) ||
             (kind == AGG_RESULT && (str_eq(name, "Ok") || str_eq(name, "Err"))) {
@@ -422,7 +422,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String, imported: 
             advance(st)
         } else {
             if !consume_kind(st, TOK_DOT) {
-                if qualified_package(st, token_package(st, pos)) { owner = parse_qualified_pattern_type(st, ty) }
+                if qualified_package(st, token_package(source_snapshot_of(st), pos)) { owner = parse_qualified_pattern_type(st, ty) }
                 else {
                     advance(st)
                     if !str_eq(aggregate_base_name(st, ty), word) { owner = lookup_aggregate(st, word) }
@@ -487,7 +487,7 @@ fn parse_variant_pattern(st: CompilerState, ty: i64, subject: String, imported: 
             let extract = variant_pattern_record(st, record, payload, count, name)
             let mut value = "(void)"
             if part_ty >= 0 && part_ty != TY_VOID {
-                let fallback = pattern_unreachable_value(st, part_ty)
+                let fallback = pattern_unreachable_value(pattern_frame_of(st), part_ty)
                 value = "(match_expr " + ty_to_kir(st, part_ty) + " " + subject + " (arm " + extract + " (var " + name + ")) (default " + fallback + "))"
             }
             let plan: PatternPlan = parse_nested_pattern(st, part_ty, value)
@@ -559,9 +559,9 @@ fn parse_tuple_pattern(st: CompilerState, pos: i64, ty: i64, subject: String) ->
 }
 
 fn imported_pattern_variant(st: CompilerState, pos: i64) -> i64 {
-    let module = token_package(st, pos)
+    let module = token_package(source_snapshot_of(st), pos)
     if qualified_package(st, module) {
-        let binding = sym_index_find(import_table_of(st).package_import_index, package_import_key(module, token_text(st, pos)))
+        let binding = sym_index_find(import_table_of(st).package_import_index, package_import_key(module, token_text(token_buffer_of(st), pos)))
         if binding >= 0 && import_variant_dot(package_import_at(st, binding).item) >= 0 {
             return binding
         }
@@ -585,7 +585,7 @@ fn parse_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {
     if kind == TOK_LBRACKET { return parse_slice_pattern(st, ty, subject) }
     let mut imported = -1
     if kind == TOK_IDENT {
-        let module = token_package(st, pos)
+        let module = token_package(source_snapshot_of(st), pos)
         if peek_kind_at(st, 1) == TOK_LBRACE ||
             (qualified_package(st, module) && peek_kind_at(st, 1) == TOK_DOT &&
              peek_kind_at(st, 2) == TOK_IDENT && peek_kind_at(st, 3) == TOK_LBRACE) {
@@ -624,7 +624,7 @@ fn merge_pattern_alternative(st: CompilerState, into: i64, from: i64, pos: i64) 
     let mut i = 0
     while i < ivec_len(into) {
         let binding = ivec_get(into, i)
-        let name = token_text(st, ivec_get(binding, 0))
+        let name = token_text(token_buffer_of(st), ivec_get(binding, 0))
         let other = plan_binding_named(st, from, name)
         if other == 0 || ivec_get(binding, 1) != ivec_get(other, 1) || ivec_get(binding, 2) != ivec_get(other, 2) {
             report_error_at(st, pos, "E0840", "OR-pattern binding `" + name + "` changes name, type, or mode")
@@ -720,9 +720,9 @@ fn pattern_width(key: String) -> i64 {
     return width
 }
 
-fn pattern_unreachable_value(st: CompilerState, ty: i64) -> String {
-    if !contains_number(pattern_frame_of(st).pattern_unreachable_types, ty) {
-        let _type = ivec_push(pattern_frame_of(st).pattern_unreachable_types, ty)
+fn pattern_unreachable_value(domain: FrontendPatternFrame, ty: i64) -> String {
+    if !contains_number(domain.pattern_unreachable_types, ty) {
+        let _type = ivec_push(domain.pattern_unreachable_types, ty)
     }
     return "(call $pattern.unreachable." + i64_text(ty) + ")"
 }
@@ -739,7 +739,7 @@ fn emit_pattern_runtime(st: CompilerState) {
     let mut i = 0
     while i < svec_len(helper_needs_of(st).pattern_runtime) {
         let name = svec_get(helper_needs_of(st).pattern_runtime, i)
-        if lookup_fn(st, name) < 0 {
+        if lookup_fn(decl_table_of(st), name) < 0 {
             let mut signature = " i64 str"
             if str_eq(name, "keel_str_byte_at") { signature = " i64 str i64" }
             if str_eq(name, "keel_str_slice_cstr") { signature = " str str i64 i64" }
@@ -882,7 +882,7 @@ fn emit_pattern_bindings(st: CompilerState, bindings: i64, selector: String) {
         let binding = ivec_get(bindings, i)
         let args = pattern_binding_kir(st, binding, selector)
         emit_stmt(st, "LET", "let", args)
-        let local = lookup_var(st, token_text(st, ivec_get(binding, 0)))
+        let local = lookup_var(st, token_text(token_buffer_of(st), ivec_get(binding, 0)))
         emit_cleanup_place(st, local)
         if ivec_get(binding, 2) == PATTERN_BIND_MOVE { register_affine_drop(st, local) }
         i += 1
@@ -892,7 +892,7 @@ fn emit_pattern_bindings(st: CompilerState, bindings: i64, selector: String) {
 fn pattern_save_subject(st: CompilerState, ty: i64, value: String) -> String {
     let subject = temporary_value(st, ty, value)
     if ty == TY_STRING || aggregate_kind(st, ty) == AGG_SLICE {
-        let length = temporary_value(st, 0, slice_expression(st, ty, "SLICE_LEN", " " + subject))
+        let length = temporary_value(st, 0, slice_expression(helper_needs_of(st), ty, "SLICE_LEN", " " + subject))
         let _subject = svec_push(loan_facts_of(st).slice_subject_lengths, subject)
         let _length = svec_push(loan_facts_of(st).slice_subject_lengths, length)
     }
@@ -905,7 +905,7 @@ fn pattern_find_length(st: CompilerState, ty: i64, subject: String) -> String {
         if str_eq(svec_get(loan_facts_of(st).slice_subject_lengths, i), subject) { return svec_get(loan_facts_of(st).slice_subject_lengths, i + 1) }
         i -= 2
     }
-    return slice_expression(st, ty, "SLICE_LEN", " " + subject)
+    return slice_expression(helper_needs_of(st), ty, "SLICE_LEN", " " + subject)
 }
 
 fn parse_nested_pattern(st: CompilerState, ty: i64, subject: String) -> PatternPlan {

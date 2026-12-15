@@ -14,15 +14,15 @@ import opt.scc_batch_switch.{scc_dependency_batches}
 
 // Argument slices allow intrinsic and schema checks to share the same
 // named-argument grammar, including either spelling of its separator.
-fn annotation_arguments(st: CompilerState, entry: i64) -> i64 {
+fn annotation_arguments(domain: FrontendTokenBuffer, entry: i64) -> i64 {
     let result = ivec_new()
     let end = ivec_get(entry, 2)
     let mut first = ivec_get(entry, 1)
     while first < end {
-        let separator = ivec_get(token_buffer_of(st).tok_kinds, first + 1)
+        let separator = ivec_get(domain.tok_kinds, first + 1)
         let mut label = -1
         let mut value = first
-        if ivec_get(token_buffer_of(st).tok_kinds, first) == TOK_IDENT &&
+        if ivec_get(domain.tok_kinds, first) == TOK_IDENT &&
             (separator == TOK_COLON || separator == TOK_EQ) {
             label = first
             value += 2
@@ -30,7 +30,7 @@ fn annotation_arguments(st: CompilerState, entry: i64) -> i64 {
         let mut last = value
         let mut depth = 0
         while last < end {
-            let kind = ivec_get(token_buffer_of(st).tok_kinds, last)
+            let kind = ivec_get(domain.tok_kinds, last)
             if depth == 0 && kind == TOK_COMMA { break }
             if kind == TOK_LPAREN || kind == TOK_LBRACKET || kind == TOK_LBRACE ||
                 kind == TOK_TEMPLATE_START { depth += 1 }
@@ -53,15 +53,15 @@ fn annotation_argument_named(st: CompilerState, args: i64, name: String) -> i64 
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
         let label = ivec_get(arg, 0)
-        if label >= 0 && str_eq(token_text(st, label), name) { return arg }
+        if label >= 0 && str_eq(token_text(token_buffer_of(st), label), name) { return arg }
         i += 1
     }
     return 0
 }
 
-fn annotation_string_argument(st: CompilerState, arg: i64) -> bool {
+fn annotation_string_argument(domain: FrontendTokenBuffer, arg: i64) -> bool {
     let first = ivec_get(arg, 1)
-    return arg != 0 && first + 1 == ivec_get(arg, 2) && ivec_get(token_buffer_of(st).tok_kinds, first) == TOK_STR
+    return arg != 0 && first + 1 == ivec_get(arg, 2) && ivec_get(domain.tok_kinds, first) == TOK_STR
 }
 
 fn annotation_word_argument(st: CompilerState, arg: i64) -> String {
@@ -70,13 +70,13 @@ fn annotation_word_argument(st: CompilerState, arg: i64) -> String {
     if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_DOT { pos += 1 }
     let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
     if pos + 1 == ivec_get(arg, 2) && (kind == TOK_IDENT || kind == TOK_STR) {
-        return token_text(st, pos)
+        return token_text(token_buffer_of(st), pos)
     }
     return ""
 }
 
 fn annotation_policy_rule(st: CompilerState, entry: i64) -> String {
-    let first = ivec_get(annotation_arguments(st, entry), 0)
+    let first = ivec_get(annotation_arguments(token_buffer_of(st), entry), 0)
     if first == 0 || ivec_get(first, 0) >= 0 { return "" }
     let name = annotation_word_argument(st, first)
     let slug = driver_lint_rule(name)
@@ -94,7 +94,7 @@ fn hard_diagnostic_name(name: String) -> bool {
 }
 
 fn annotation_scope(st: CompilerState, subject: i64, parent: i64) -> i64 {
-    let entries = annotations_at(st, subject)
+    let entries = annotations_at(annotation_table_of(st), subject)
     let mut found = false
     let mut i = 0
     while i < ivec_len(entries) {
@@ -121,15 +121,15 @@ fn known_policy_rule(rule: String) -> bool {
     return driver_lint_rule(rule) != ""
 }
 
-fn register_expect_annotation(st: CompilerState, entry: i64, rule: String) {
+fn register_expect_annotation(domain: FrontendLintState, entry: i64, rule: String) {
     let mut i: i64 = 0
-    while i < ivec_len(lint_state_of(st).expect_entries) {
-        if ivec_get(ivec_get(lint_state_of(st).expect_entries, i), 0) == ivec_get(entry, 0) { return }
+    while i < ivec_len(domain.expect_entries) {
+        if ivec_get(ivec_get(domain.expect_entries, i), 0) == ivec_get(entry, 0) { return }
         i += 1
     }
-    let _e = ivec_push(lint_state_of(st).expect_entries, entry)
-    let _r = svec_push(lint_state_of(st).expect_rules, rule)
-    let _f = ivec_push(lint_state_of(st).expect_fulfilled, 0)
+    let _e = ivec_push(domain.expect_entries, entry)
+    let _r = svec_push(domain.expect_rules, rule)
+    let _f = ivec_push(domain.expect_fulfilled, 0)
 }
 
 fn fulfill_expect_in_records(st: CompilerState, records: i64, rule: String) -> bool {
@@ -145,7 +145,7 @@ fn fulfill_expect_in_records(st: CompilerState, records: i64, rule: String) -> b
                 }
                 j += 1
             }
-            register_expect_annotation(st, entry, rule)
+            register_expect_annotation(lint_state_of(st), entry, rule)
             ivec_set(lint_state_of(st).expect_fulfilled, ivec_len(lint_state_of(st).expect_fulfilled) - 1, 1)
             return true
         }
@@ -160,9 +160,9 @@ fn fulfill_active_expect(st: CompilerState, pos: i64, rule: String) -> bool {
         if fulfill_expect_in_records(st, ivec_get(scope, 0), rule) { return true }
         scope = ivec_get(scope, 1)
     }
-    let module = token_package(st, pos)
+    let module = token_package(source_snapshot_of(st), pos)
     let package_token = ivec_get(source_snapshot_of(st).module_package_attributes, module)
-    return fulfill_expect_in_records(st, annotations_at(st, package_token), rule)
+    return fulfill_expect_in_records(st, annotations_at(annotation_table_of(st), package_token), rule)
 }
 
 // Both tokenizers supply the entire value span and the unquoted literal.
@@ -171,12 +171,12 @@ fn valid_policy_reason(width: i64, string_literal: bool, text: String) -> bool {
 }
 
 fn annotation_policy_has_reason(st: CompilerState, entry: i64) -> bool {
-    let args = annotation_arguments(st, entry)
+    let args = annotation_arguments(token_buffer_of(st), entry)
     let reason = annotation_argument_named(st, args, "reason")
     if reason == 0 || ivec_len(args) != 2 { return false }
     let first = ivec_get(reason, 1)
     return valid_policy_reason(ivec_get(reason, 2) - first,
-        ivec_get(token_buffer_of(st).tok_kinds, first) == TOK_STR, token_text(st, first))
+        ivec_get(token_buffer_of(st).tok_kinds, first) == TOK_STR, token_text(token_buffer_of(st), first))
 }
 
 fn policy_in_records(st: CompilerState, records: i64, rule: String) -> i64 {
@@ -214,9 +214,9 @@ fn effective_policy(st: CompilerState, pos: i64, rule: String) -> i64 {
         if result == POLICY_NONE { result = policy }
         scope = ivec_get(scope, 1)
     }
-    let module = token_package(st, pos)
+    let module = token_package(source_snapshot_of(st), pos)
     let package_token = ivec_get(source_snapshot_of(st).module_package_attributes, module)
-    let policy = policy_in_records(st, annotations_at(st, package_token), rule)
+    let policy = policy_in_records(st, annotations_at(annotation_table_of(st), package_token), rule)
     if policy == POLICY_FORBID || result == POLICY_NONE { return policy }
     return result
 }
@@ -245,17 +245,17 @@ fn validate_annotation_policy(st: CompilerState, records: i64, entry: i64, name:
             report_error_at(st, pos, "E0806", "cannot " + name + " forbidden rule `" + rule + "`")
         }
         if str_eq(name, "expect") {
-            register_expect_annotation(st, entry, rule)
+            register_expect_annotation(lint_state_of(st), entry, rule)
         }
     }
 }
 
 fn validate_policy_arguments(st: CompilerState, entry: i64, name: String) {
-    let args = annotation_arguments(st, entry)
+    let args = annotation_arguments(token_buffer_of(st), entry)
     let pos = ivec_get(entry, 0)
     if str_eq(name, "must_use") {
         let arg = ivec_get(args, 0)
-        if ivec_len(args) != 1 || ivec_get(arg, 0) >= 0 || !annotation_string_argument(st, arg) {
+        if ivec_len(args) != 1 || ivec_get(arg, 0) >= 0 || !annotation_string_argument(token_buffer_of(st), arg) {
             report_error_at(st, pos, "E0803", "`@must_use` requires a reason string")
         }
         return
@@ -263,9 +263,9 @@ fn validate_policy_arguments(st: CompilerState, entry: i64, name: String) {
     let mut i = 0
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
-        let label = token_text(st, ivec_get(arg, 0))
+        let label = token_text(token_buffer_of(st), ivec_get(arg, 0))
         if (!str_eq(label, "since") && !str_eq(label, "note") && !str_eq(label, "replace_with")) ||
-            !annotation_string_argument(st, arg) || annotation_argument_named(st, args, label) != arg {
+            !annotation_string_argument(token_buffer_of(st), arg) || annotation_argument_named(st, args, label) != arg {
             report_error_at(st, pos, "E0803", "`@deprecated` accepts since, note, and replace_with strings")
             return
         }
@@ -286,21 +286,21 @@ fn emit_policy_warning(st: CompilerState, pos: i64, rule: String, message: Strin
         report_error_at(st, pos, "E0809", message)
     } else if policy != POLICY_ALLOW {
         let code = lint_rule_spec(rule).code
-        save_diagnostic(st, "warning", code, svec_get(token_buffer_of(st).tok_files, pos), token_line(st, pos),
-            ivec_get(token_buffer_of(st).tok_cols, pos), str_len(token_text(st, pos)), message)
+        save_diagnostic(st, "warning", code, svec_get(token_buffer_of(st).tok_files, pos), token_line(token_buffer_of(st), pos),
+            ivec_get(token_buffer_of(st).tok_cols, pos), str_len(token_text(token_buffer_of(st), pos)), message)
     }
 }
 
 fn function_subject(st: CompilerState, name_pos: i64) -> i64 {
     if name_pos < 0 { return -1 }
-    if str_eq(token_text(st, name_pos - 2), "comptime") {
-        if str_eq(token_text(st, name_pos - 4), "extern") &&
+    if str_eq(token_text(token_buffer_of(st), name_pos - 2), "comptime") {
+        if str_eq(token_text(token_buffer_of(st), name_pos - 4), "extern") &&
             ivec_get(token_buffer_of(st).tok_kinds, name_pos - 3) == TOK_STR {
             return name_pos - 4
         }
         return name_pos - 2
     }
-    if str_eq(token_text(st, name_pos - 3), "extern") &&
+    if str_eq(token_text(token_buffer_of(st), name_pos - 3), "extern") &&
         ivec_get(token_buffer_of(st).tok_kinds, name_pos - 2) == TOK_STR {
         return name_pos - 3
     }
@@ -327,7 +327,7 @@ fn declared_callable_parameter(st: CompilerState, signature: i64, index: i64) ->
     let end = ivec_get(ivec_get(signature, 8), index)
     while pos >= 0 && pos < end {
         let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
-        if kind == TOK_IDENT && str_eq(token_text(st, pos), "fn") { return true }
+        if kind == TOK_IDENT && str_eq(token_text(token_buffer_of(st), pos), "fn") { return true }
         if kind != TOK_AT { return false }
         pos += 2
     }
@@ -348,7 +348,7 @@ fn effect_param_selected(mask: i64, index: i64) -> bool {
 
 fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -> i64 {
     let subject = function_subject(st, name_pos)
-    let records = annotations_at(st, subject)
+    let records = annotations_at(annotation_table_of(st), subject)
     let positions = ivec_get(signature, 1)
     let mut mask: u16 = 0
     let mut r = 0
@@ -369,7 +369,7 @@ fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -
                 if kind == TOK_IDENT {
                     let mut i = 0
                     while i < ivec_len(positions) {
-                        if str_eq(token_text(st, ivec_get(positions, i)), token_text(st, pos)) &&
+                        if str_eq(token_text(token_buffer_of(st), ivec_get(positions, i)), token_text(token_buffer_of(st), pos)) &&
                             declared_callable_parameter(st, signature, i) && ivec_get(ivec_get(signature, 2), i) == 0 {
                             matched = i
                             break
@@ -394,19 +394,19 @@ fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -
     return builtin.to[i64](mask)
 }
 
-fn effect_parameter_index(st: CompilerState, id: i64) -> i64 {
-    return if id >= 0 { ivec_get(decl_table_of(st).fn_effect_params, id) } else { 0 }
+fn effect_parameter_index(domain: FrontendDeclTable, id: i64) -> i64 {
+    return if id >= 0 { ivec_get(domain.fn_effect_params, id) } else { 0 }
 }
 
-fn call_effect_requirements(st: CompilerState) -> i64 {
-    let effects = declared_effect_mask(body_frame_of(st).current_fn_flags)
-    return if body_frame_of(st).guard_depth > 0 { add_decl_flag(effects, 1) } else { effects }
+fn call_effect_requirements(domain: FrontendBodyFrame) -> i64 {
+    let effects = declared_effect_mask(domain.current_fn_flags)
+    return if domain.guard_depth > 0 { add_decl_flag(effects, 1) } else { effects }
 }
 
 fn forwarded_effect_parameter(st: CompilerState, value: String) -> bool {
     let id = body_frame_of(st).current_fn_id
-    let mask = effect_parameter_index(st, id)
-    return mask != 0 && current_suspend_scope(st) == id &&
+    let mask = effect_parameter_index(decl_table_of(st), id)
+    return mask != 0 && current_suspend_scope(body_frame_of(st)) == id &&
         effect_param_selected(mask, operand_binding(st, value, false))
 }
 
@@ -450,8 +450,8 @@ fn warn_deprecated_call(st: CompilerState, pos: i64, id: i64, name: String) {
     let note = annotation_arg(st, annotation, "note")
     let since = annotation_arg(st, annotation, "since")
     let mut message = "call to deprecated function `" + name + "`"
-    if since >= 0 { message = message + " (since " + template_text(token_text(st, since)) + ")" }
-    if note >= 0 { message = message + ": " + template_text(token_text(st, note)) }
+    if since >= 0 { message = message + " (since " + template_text(token_text(token_buffer_of(st), since)) + ")" }
+    if note >= 0 { message = message + ": " + template_text(token_text(token_buffer_of(st), note)) }
     warn_policy(st, pos, "deprecated", message)
 }
 
@@ -464,7 +464,7 @@ fn kir_direct_target(value: String) -> String {
 
 fn must_use_annotation(st: CompilerState, value: String, ty: i64) -> i64 {
     let name = kir_direct_target(value)
-    let id = lookup_fn(st, name)
+    let id = lookup_fn(decl_table_of(st), name)
     let mut annotation = function_annotation(st, id, "must_use")
     if annotation == 0 && aggregate_kind(st, ty) >= AGG_STRUCT &&
         aggregate_kind(st, ty) <= AGG_ENUM {
@@ -477,26 +477,26 @@ fn check_must_use(st: CompilerState, pos: i64, annotation: i64) {
     if annotation == 0 { return }
     let policy = effective_policy(st, pos, "must_use")
     if build_plan_of(st).emit_lints == 0 || policy == POLICY_EXPECT || policy >= POLICY_DENY {
-        warn_policy(st, pos, "must_use", "unused value: " + template_text(token_text(st, ivec_get(annotation, 1))))
+        warn_policy(st, pos, "must_use", "unused value: " + template_text(token_text(token_buffer_of(st), ivec_get(annotation, 1))))
     }
 }
 
 fn export_symbol(st: CompilerState, entry: i64, id: i64) -> String {
     let symbol = annotation_arg(st, entry, "symbol")
-    if symbol >= 0 { return token_text(st, symbol) }
+    if symbol >= 0 { return token_text(token_buffer_of(st), symbol) }
     let name = annotation_arg(st, entry, "name")
-    if name >= 0 { return token_text(st, name) }
-    let args = annotation_arguments(st, entry)
+    if name >= 0 { return token_text(token_buffer_of(st), name) }
+    let args = annotation_arguments(token_buffer_of(st), entry)
     let mut i = 0
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
-        if ivec_get(arg, 0) < 0 && annotation_string_argument(st, arg) {
-            return token_text(st, ivec_get(arg, 1))
+        if ivec_get(arg, 0) < 0 && annotation_string_argument(token_buffer_of(st), arg) {
+            return token_text(token_buffer_of(st), ivec_get(arg, 1))
         }
         i += 1
     }
     let pos = ivec_get(decl_table_of(st).fn_positions, id)
-    return if qualified_package(st, token_package(st, pos)) { token_text(st, pos) }
+    return if qualified_package(st, token_package(source_snapshot_of(st), pos)) { token_text(token_buffer_of(st), pos) }
         else { svec_get(decl_table_of(st).fn_names, id) }
 }
 
@@ -519,7 +519,7 @@ fn valid_export_symbol(symbol: String) -> bool {
 }
 
 fn validate_export_arguments(st: CompilerState, entry: i64) {
-    let args = annotation_arguments(st, entry)
+    let args = annotation_arguments(token_buffer_of(st), entry)
     let pos = ivec_get(entry, 0)
     let mut positional = false
     let mut named_symbol = false
@@ -528,16 +528,16 @@ fn validate_export_arguments(st: CompilerState, entry: i64) {
     while i < ivec_len(args) {
         let arg = ivec_get(args, i)
         let label_pos = ivec_get(arg, 0)
-        let label = token_text(st, label_pos)
-        let symbol = token_text(st, ivec_get(arg, 1))
+        let label = token_text(token_buffer_of(st), label_pos)
+        let symbol = token_text(token_buffer_of(st), ivec_get(arg, 1))
         let mut valid = false
         if label_pos < 0 {
-            valid = !positional && annotation_string_argument(st, arg) && valid_export_symbol(symbol)
+            valid = !positional && annotation_string_argument(token_buffer_of(st), arg) && valid_export_symbol(symbol)
             positional = true
         } else if str_eq(label, "abi") {
             valid = str_eq(annotation_word_argument(st, arg), "c")
         } else if str_eq(label, "symbol") || str_eq(label, "name") {
-            valid = annotation_string_argument(st, arg) && valid_export_symbol(symbol)
+            valid = annotation_string_argument(token_buffer_of(st), arg) && valid_export_symbol(symbol)
             if str_eq(label, "symbol") { named_symbol = true }
             if str_eq(label, "name") { named_name = true }
         }
@@ -623,7 +623,7 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     let flags = ivec_get(decl_table_of(st).fn_flags, id)
     let pos = ivec_get(decl_table_of(st).fn_positions, id)
     let defining_pkg = package_name(st, pos)
-    if qualified_package(st, token_package(st, pos)) && has_decl_flag(flags, 16) && !is_extern_c(flags) {
+    if qualified_package(st, token_package(source_snapshot_of(st), pos)) && has_decl_flag(flags, 16) && !is_extern_c(flags) {
         emit_line(st, prefix + "package_abi")
     }
     if external && is_extern_c(flags) && str_eq(defining_pkg, "std.math") {
@@ -663,7 +663,7 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
     let pos = ivec_get(exporting, 0)
     let types = fn_param_types(st, id)
     let mut compatible = !external && !has_decl_flag(ivec_get(decl_table_of(st).fn_flags, id), 1024) &&
-        !has_receiver(st, id) && c_abi_type(st, fn_ret(st, id), true)
+        !has_receiver(decl_table_of(st), id) && c_abi_type(st, fn_ret(decl_table_of(st), id), true)
     let mut i = 0
     while compatible && i < ivec_len(types) {
         let param = ivec_get(types, i)
@@ -696,9 +696,9 @@ fn emit_function_attributes(st: CompilerState, id: i64, external: bool) {
 
 fn must_tail_valid(st: CompilerState, value: String) -> bool {
     let parent = body_frame_of(st).current_fn_id
-    let target = lookup_fn(st, kir_direct_target(value))
+    let target = lookup_fn(decl_table_of(st), kir_direct_target(value))
     return target >= 0 && parent >= 0 && flow_defer_count(st) == 0 &&
-        fn_ret(st, parent) == fn_ret(st, target) &&
+        fn_ret(decl_table_of(st), parent) == fn_ret(decl_table_of(st), target) &&
         same_numbers(fn_param_types(st, parent), fn_param_types(st, target))
 }
 
@@ -804,7 +804,7 @@ const BODY_EFFECT_IO: i64 = 32
 const BODY_EFFECT_ALL: i64 = BODY_GUARANTEES | BODY_EFFECT_IO
 
 fn bundled_effect_declaration(st: CompilerState, pos: i64) -> bool {
-    return pos >= 0 && contains_number(source_snapshot_of(st).bundled_effect_modules, token_package(st, pos))
+    return pos >= 0 && contains_number(source_snapshot_of(st).bundled_effect_modules, token_package(source_snapshot_of(st), pos))
 }
 
 fn add_effect_node(st: CompilerState, flags: i64, pos: i64, name: String) -> i64 {
@@ -818,7 +818,7 @@ fn function_effect_node(st: CompilerState, id: i64) -> i64 {
     let existing = ivec_get(effect_graph_of(st).fn_effect_nodes, id)
     if existing != 0 { return existing }
     let pos = ivec_get(decl_table_of(st).fn_positions, id)
-    let node = add_effect_node(st, ivec_get(decl_table_of(st).fn_flags, id), pos, token_text(st, pos))
+    let node = add_effect_node(st, ivec_get(decl_table_of(st).fn_flags, id), pos, token_text(token_buffer_of(st), pos))
     ivec_set(effect_graph_of(st).fn_effect_nodes, id, node)
     return node
 }
@@ -853,7 +853,7 @@ fn body_effect_dependency(st: CompilerState, pos: i64, name: String, node: i64, 
     let edge = BodyEffectEdge { target: node, mask: mask, pos: pos, name: name }
     add_effect_edge(st, edge)
     let callback = body_frame_of(st).checking_effect_argument != 0
-    let required = (if callback { call_effect_requirements(st) }
+    let required = (if callback { call_effect_requirements(body_frame_of(st)) }
         else { declared_effect_mask(body_frame_of(st).current_fn_flags) }) & mask & BODY_GUARANTEES
     if required != 0 && diagnostic_scope_of(st).suppress_diagnostics == 0 {
         st_effect_checks(st).push(BodyEffectCheck {
@@ -866,7 +866,7 @@ fn modeled_non_io_foreign(st: CompilerState, id: i64, flags: i64) -> bool {
     let pos = ivec_get(decl_table_of(st).fn_positions, id)
     if !bundled_effect_declaration(st, pos) { return false }
     let owner = package_name(st, pos)
-    let name = token_text(st, pos)
+    let name = token_text(token_buffer_of(st), pos)
     if (owner == "core.atomic" || owner == "rt.atomic") && is_rt_atomic_intrinsic_symbol(name) {
         return true
     }
@@ -942,19 +942,19 @@ fn infer_local_body_effects(st: CompilerState, pos: i64, id: i64) -> bool {
     if node > 0 && st_effect_nodes(st).index_get(node - 1).drop_impl { return true }
     let decl = ivec_get(decl_table_of(st).fn_positions, id)
     let flags = ivec_get(decl_table_of(st).fn_flags, id)
-    return decl >= 0 && !is_extern_c(flags) && !metadata_declaration(st, decl) &&
-        !requires_public_io_annotation(flags, token_text(st, decl)) &&
+    return decl >= 0 && !is_extern_c(flags) && !metadata_declaration(token_buffer_of(st), decl) &&
+        !requires_public_io_annotation(flags, token_text(token_buffer_of(st), decl)) &&
         !has_decl_flag(flags, DECL_EFFECTS_OF) &&
-        same_package(st, token_package(st, pos), token_package(st, decl))
+        same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), token_package(source_snapshot_of(st), decl))
 }
 
 fn bounded_diagnostic_entry(st: CompilerState, id: i64) -> bool {
     let decl = ivec_get(decl_table_of(st).fn_positions, id)
-    if !bundled_effect_declaration(st, decl) || metadata_declaration(st, decl) { return false }
+    if !bundled_effect_declaration(st, decl) || metadata_declaration(token_buffer_of(st), decl) { return false }
     let package = package_name(st, decl)
-    let name = token_text(st, decl)
+    let name = token_text(token_buffer_of(st), decl)
     if package == "core.obs.log_export" { return name == "export_log_submit_bounded" }
-    if package != "std.obs" || !has_receiver(st, id) { return false }
+    if package != "std.obs" || !has_receiver(decl_table_of(st), id) { return false }
     let receiver = aggregate_base_name(st, ivec_get(fn_param_types(st, id), 0))
     if receiver == "SelfBoundedLogger" { return name == "emit_bounded" }
     return receiver == "Logger" &&
@@ -1003,8 +1003,8 @@ fn note_resolved_io_body(st: CompilerState, pos: i64, id: i64, name: String) {
     let decl = ivec_get(decl_table_of(st).fn_positions, id)
     let flags = ivec_get(decl_table_of(st).fn_flags, id)
     if body_frame_of(st).effect_scope != 0 && decl >= 0 && !is_extern_c(flags) &&
-        !metadata_declaration(st, decl) &&
-        (!requires_public_io_annotation(flags, token_text(st, decl)) || bundled_effect_declaration(st, decl)) {
+        !metadata_declaration(token_buffer_of(st), decl) &&
+        (!requires_public_io_annotation(flags, token_text(token_buffer_of(st), decl)) || bundled_effect_declaration(st, decl)) {
         body_effect_dependency(st, pos, name, function_effect_node(st, id), BODY_EFFECT_IO)
     }
 }
@@ -1037,7 +1037,7 @@ fn check_indirect_call_effects(st: CompilerState, pos: i64, name: String, value:
     let target = effect_callable(st, value)
     if target > 0 {
         let decl = ivec_get(decl_table_of(st).fn_positions, target - 1)
-        let callee = if decl < 0 { svec_get(decl_table_of(st).fn_names, target - 1) } else { token_text(st, decl) }
+        let callee = if decl < 0 { svec_get(decl_table_of(st).fn_names, target - 1) } else { token_text(token_buffer_of(st), decl) }
         check_resolved_call_effects(st, pos, target - 1, callee, effects, false)
     } else if target < 0 && body_frame_of(st).effect_scope != 0 {
         body_effect_dependency(st, pos, name, -target, BODY_EFFECT_ALL)
@@ -1236,27 +1236,27 @@ fn body_effect_signature_flags(st: CompilerState, id: i64, flags: i64) -> i64 {
 fn validate_experimental(st: CompilerState, entry: i64, subject: i64, target: String) {
     let pos = ivec_get(entry, 0)
     let owner = package_name(st, subject)
-    if !contains_number(source_snapshot_of(st).distribution_source_modules, token_package(st, subject)) ||
+    if !contains_number(source_snapshot_of(st).distribution_source_modules, token_package(source_snapshot_of(st), subject)) ||
         (!str_starts_with(owner, "std.") && !str_starts_with(owner, "x.")) {
         report_error_at(st, pos, "E0920", "`@experimental` is reserved for bundled std and x packages")
         return
     }
-    let args = annotation_arguments(st, entry)
+    let args = annotation_arguments(token_buffer_of(st), entry)
     let reason = annotation_argument_named(st, args, "reason")
-    if ivec_len(args) != 1 || !annotation_string_argument(st, reason) ||
-        annotation_blank(token_text(st, ivec_get(reason, 1))) {
+    if ivec_len(args) != 1 || !annotation_string_argument(token_buffer_of(st), reason) ||
+        annotation_blank(token_text(token_buffer_of(st), ivec_get(reason, 1))) {
         report_error_at(st, pos, "E0803", "`@experimental` requires a nonblank reason string")
         return
     }
-    let marker = svec_push(package_policy_of(st).experimental_reasons, template_text(token_text(st, ivec_get(reason, 1)))) + 1
+    let marker = svec_push(package_policy_of(st).experimental_reasons, template_text(token_text(token_buffer_of(st), ivec_get(reason, 1)))) + 1
     if target == "package" { sym_index_insert(package_policy_of(st).experimental_packages, owner, marker) }
     else { pair_index_insert(package_policy_of(st).experimental_items, subject, 0, marker) }
 }
 
 // Resolve the entry project's manifest once. Imported files never change
 // the consumer's opt-in policy, and projects without uses skip parsing it.
-fn initialize_experimental_policy(st: CompilerState, root: String) {
-    let _entry = svec_push(package_policy_of(st).experimental_roots, root)
+fn initialize_experimental_policy(domain: FrontendPackagePolicy, root: String) {
+    let _entry = svec_push(domain.experimental_roots, root)
 }
 
 fn experimental_opt_in(st: CompilerState, pos: i64, owner: String) -> bool {
@@ -1278,14 +1278,14 @@ fn experimental_opt_in(st: CompilerState, pos: i64, owner: String) -> bool {
 }
 
 fn experimental_use(st: CompilerState, pos: i64, owner: String, marker: i64, symbol: String) {
-    if pos < 0 || contains_number(source_snapshot_of(st).distribution_source_modules, token_package(st, pos)) ||
+    if pos < 0 || contains_number(source_snapshot_of(st).distribution_source_modules, token_package(source_snapshot_of(st), pos)) ||
         experimental_opt_in(st, pos, owner) { return }
     // A single use can be checked during construction and again at every
     // projection. Keep distinct callers and nested policy scopes independent.
     let caller = body_frame_of(st).current_fn_id
     let scope = body_frame_of(st).policy_scope
     let caller_scope = if scope != 0 { scope } else {
-        if caller >= 0 { caller * 2 + 1 } else { token_package(st, pos) * 2 + 2 }
+        if caller >= 0 { caller * 2 + 1 } else { token_package(source_snapshot_of(st), pos) * 2 + 2 }
     }
     if pair_index_find(package_policy_of(st).experimental_seen, marker, caller_scope) != 0 { return }
     pair_index_insert(package_policy_of(st).experimental_seen, marker, caller_scope, 1)
@@ -1302,6 +1302,6 @@ fn check_experimental_item(st: CompilerState, pos: i64, decl: i64) {
     if marker == 0 { return }
     let owner = package_name(st, decl)
     if sym_index_find(package_policy_of(st).experimental_packages, owner) < 0 {
-        experimental_use(st, pos, owner, marker, owner + "." + token_text(st, decl))
+        experimental_use(st, pos, owner, marker, owner + "." + token_text(token_buffer_of(st), decl))
     }
 }

@@ -38,7 +38,7 @@ fn parse_closure_parameters(st: CompilerState, expected: i64, positions: i64, pa
             ty = 0
         } else {
             report_error_at(st, pos, "E0202", "cannot infer the type of closure parameter `" +
-                token_text(st, pos) + "`; add an explicit type annotation")
+                token_text(token_buffer_of(st), pos) + "`; add an explicit type annotation")
             ty = 0
         }
         let _position: i64 = ivec_push(positions, pos)
@@ -56,7 +56,7 @@ fn parameter_use(moves: i64, index: i64) -> i64 {
 }
 
 fn mutable_value_parameter(st: CompilerState, id: i64, index: i64) -> bool {
-    return (!has_receiver(st, id) || index != 0) &&
+    return (!has_receiver(decl_table_of(st), id) || index != 0) &&
         ivec_get(ivec_get(decl_table_of(st).fn_param_mut, id), index) != 0 &&
         ivec_get(ivec_get(decl_table_of(st).fn_moves, id), index) == 0
 }
@@ -77,11 +77,11 @@ fn bootstrap_ffi_record(st: CompilerState, ty: i64, pkg: String, name: String, f
 
 fn bootstrap_foreign_signature(st: CompilerState, id: i64) -> bool {
     let pos: i64 = ivec_get(decl_table_of(st).fn_positions, id)
-    if has_decl_flag(ivec_get(decl_table_of(st).fn_flags, id), 16) || metadata_declaration(st, pos) { return false }
+    if has_decl_flag(ivec_get(decl_table_of(st).fn_flags, id), 16) || metadata_declaration(token_buffer_of(st), pos) { return false }
     let pkg: String = package_name(st, pos)
-    let name: String = token_text(st, pos)
+    let name: String = token_text(token_buffer_of(st), pos)
     let params: i64 = fn_param_types(st, id)
-    let result: i64 = fn_ret(st, id)
+    let result: i64 = fn_ret(decl_table_of(st), id)
     if str_eq(pkg, "x.cache") && str_eq(name, "keel_chunk_mgr_alloc") {
         return ivec_len(params) == 2 && ivec_get(params, 0) == 0 && ivec_get(params, 1) == 0 &&
             bootstrap_ffi_record(st, result, pkg, "NativeCacheBlock", 0, 12)
@@ -181,7 +181,7 @@ fn matches_trait_signature(st: CompilerState, signature: i64, contract: i64, imp
         !same_trait_type(st, ivec_get(contract, 6), ivec_get(signature, 6), implementation) ||
         !effect_superset(declared_effect_mask(flags), declared_effect_mask(guarantees)) ||
         (has_decl_flag(flags, DECL_IO) && !has_decl_flag(guarantees, DECL_IO) &&
-         ivec_get(implementation, 1) != builtin_drop_trait(st) &&
+         ivec_get(implementation, 1) != builtin_drop_trait(helper_needs_of(st)) &&
          !bundled_effect_declaration(st, ivec_get(contract, 13))) ||
         !same_numbers(ivec_get(signature, 2), ivec_get(contract, 2)) ||
         !same_numbers(ivec_get(signature, 11), ivec_get(contract, 11)) {
@@ -206,7 +206,7 @@ fn concrete_trait_method(st: CompilerState, entry: i64, owner: i64, method: Stri
         return -1
     }
     let _implementation: i64 = instantiate_trait_impl(st, entry, owner)
-    return lookup_fn(st, trait_impl_method_name(st, trait_ty, owner, method))
+    return lookup_fn(decl_table_of(st), trait_impl_method_name(st, trait_ty, owner, method))
 }
 
 fn lookup_trait_method_function(st: CompilerState, pos: i64, owner: i64, method: String, bound: i64) -> i64 {
@@ -251,7 +251,7 @@ fn lookup_trait_method_template_name(st: CompilerState, pos: i64, owner: i64, me
         let generic: bool = ivec_get(entry, 5) != 0 && unify_impl_patterns(st, ivec_new(), ivec_get(entry, 2), owner)
         if (exact || generic) && lookup_member(st, ivec_get(entry, 1), method) >= 0 {
             let candidate: String = trait_impl_method_name(st, ivec_get(entry, 1), owner, method)
-            if lookup_function_template(st, candidate) != 0 {
+            if lookup_function_template(specialization_queue_of(st), candidate) != 0 {
                 if !str_eq(found, "") && !str_eq(found, candidate) {
                     report_error_at(st, pos, "E0724", "more than one implemented trait defines `" + method + "`")
                     return ""
@@ -267,16 +267,16 @@ fn lookup_trait_method_template_name(st: CompilerState, pos: i64, owner: i64, me
 // Check after signature collection so declaration order cannot hide a conflict.
 fn inherent_drop_conflict(st: CompilerState, owner: i64) -> bool {
     let target = method_name(st, owner, "drop")
-    if lookup_fn(st, target) >= 0 || lookup_function_template(st, target) != 0 { return true }
+    if lookup_fn(decl_table_of(st), target) >= 0 || lookup_function_template(specialization_queue_of(st), target) != 0 { return true }
     if aggregate_arguments(st, owner) == 0 { return false }
     let declaration = ivec_get(aggregate_entry(st, owner), 0)
     let root = package_declaration_name(st, declaration)
-    if lookup_function_template(st, impl_template_name(root, "drop")) != 0 { return true }
+    if lookup_function_template(specialization_queue_of(st), impl_template_name(root, "drop")) != 0 { return true }
     if !is_impl_pattern(st, owner) { return false }
     for i in 0..ivec_len(decl_table_of(st).declarations) {
         let decl = ivec_get(decl_table_of(st).declarations, i)
         let id = ivec_get(decl, 0)
-        if ivec_get(decl, 5) == 0 && token_text(st, ivec_get(decl_table_of(st).fn_positions, id)) == "drop" {
+        if ivec_get(decl, 5) == 0 && token_text(token_buffer_of(st), ivec_get(decl_table_of(st).fn_positions, id)) == "drop" {
             let ty = ivec_get(ivec_get(decl, 1), 10)
             if ty >= 0 && unify_impl_patterns(st, ivec_new(), owner, ty) { return true }
         }
@@ -288,7 +288,7 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
     let pos: i64 = ivec_get(entry, 0)
     let trait_ty: i64 = ivec_get(entry, 1)
     let owner: i64 = ivec_get(entry, 2)
-    if !emit && trait_ty == builtin_drop_trait(st) && inherent_drop_conflict(st, owner) {
+    if !emit && trait_ty == builtin_drop_trait(helper_needs_of(st)) && inherent_drop_conflict(st, owner) {
         report_error_at(st, pos, "E0724", "inherent method drop conflicts with Drop::drop")
     }
     let trait_name: String = aggregate_name(st, trait_ty)
@@ -317,20 +317,20 @@ fn validate_impl(st: CompilerState, entry: i64, emit: bool) {
     while i < svec_len(methods) {
         let method: String = svec_get(methods, i)
         let target: String = trait_impl_method_name(st, trait_ty, owner, method)
-        let id: i64 = lookup_fn(st, target)
+        let id: i64 = lookup_fn(decl_table_of(st), target)
         if !emit {
             let record: i64 = find_impl_signature(st, entry, method, id)
             let mut actual: i64 = ivec_get(record, 0)
             let mut flags: i64 = ivec_get(record, 1)
             let contract: i64 = ivec_get(member_types(st, trait_ty), i)
-            let generic: i64 = lookup_function_template(st, target)
+            let generic: i64 = lookup_function_template(specialization_queue_of(st), target)
             if actual == 0 && generic != 0 {
                 actual = ivec_get(generic, 3)
                 flags = ivec_get(generic, 6)
             }
             if actual == 0 {
                 report_error_at(st, pos, "E0723", "implementation of `" + trait_name + "` is missing method `" + method + "`")
-            } else if trait_ty == builtin_drop_trait(st) && (ivec_get(actual, 3) != 1 ||
+            } else if trait_ty == builtin_drop_trait(helper_needs_of(st)) && (ivec_get(actual, 3) != 1 ||
                 ivec_get(ivec_get(actual, 2), 0) != 0 || ivec_get(ivec_get(actual, 11), 0) != 1) {
                 report_error_at(st, pos, "E0724", "Kova's Drop::drop consumes by value; use fn drop(move self)")
             } else if complete && (ivec_len(ivec_get(actual, 12)) != ivec_len(ivec_get(contract, 12)) ||
@@ -356,8 +356,8 @@ fn process_trait_impls(st: CompilerState, emit: bool) {
         let implementation = ivec_get(impl_index_of(st).trait_implementations, i)
         // Metadata restores the public dispatch entries of a checked
         // implementation. Its body and associated-type layout stay upstream.
-        if !metadata_declaration(st, ivec_get(implementation, 0)) ||
-            (!emit && ivec_get(implementation, 1) == builtin_drop_trait(st)) {
+        if !metadata_declaration(token_buffer_of(st), ivec_get(implementation, 0)) ||
+            (!emit && ivec_get(implementation, 1) == builtin_drop_trait(helper_needs_of(st))) {
             validate_impl(st, implementation, emit)
         }
         i += 1
@@ -419,7 +419,7 @@ fn instantiate_trait_impl(st: CompilerState, template: i64, owner: i64) -> i64 {
             let method: i64 = ivec_get(methods, i)
             let name_pos: i64 = ivec_get(method, 0)
             set_pos(st, name_pos + 1)
-            let name: String = trait_impl_method_name(st, trait_ty, owner, token_text(st, name_pos))
+            let name: String = trait_impl_method_name(st, trait_ty, owner, token_text(token_buffer_of(st), name_pos))
             let signature: i64 = read_signature(st, false, owner)
             if signature != 0 {
                 let _id: i64 = register_signature(st, name_pos, name, signature, parameters, args, 1, ivec_get(method, 1))

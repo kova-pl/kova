@@ -60,7 +60,7 @@ fn parse_primary_type(st: CompilerState) -> i64 {
     if peek_kind(st) == TOK_DERIVE_TYPE { return parse_derived_type(st) }
     if consume_kind(st, TOK_STAR) {
         let mutable = consume_kw(st, "mut")
-        if !mutable && !consume_kw(st, "const") && !metadata_declaration(st, pos) {
+        if !mutable && !consume_kw(st, "const") && !metadata_declaration(token_buffer_of(st), pos) {
             report_syntax_migration(st, pos, "pointer")
         }
         return raw_pointer_type(st, pos, parse_primary_type(st), mutable)
@@ -194,7 +194,7 @@ fn parse_primary_type(st: CompilerState) -> i64 {
             report_error_at(st, pos, "E0872", "a const parameter is a value, not a type")
             return -1
         }
-        return active_type_argument(st, parameter)
+        return active_type_argument(instantiation_frame_of(st), parameter)
     }
     if trait_ty >= 0 {
         let slot = find_member_name(trait_assoc_names(st, trait_ty), name)
@@ -219,9 +219,9 @@ fn parse_primary_type(st: CompilerState) -> i64 {
         let _inner = ivec_push(parts, inner)
         let _bytes = ivec_push(parts, bytes)
         let _alignment = ivec_push(parts, alignment)
-        let before = ivec_len(aggregate_table(st))
+        let before = ivec_len(aggregate_table(type_store_of(st)))
         let slot = intern_type(st, pos, AGG_MAYBE_UNINIT, parts)
-        if ivec_len(aggregate_table(st)) > before {
+        if ivec_len(aggregate_table(type_store_of(st))) > before {
             let _decl = svec_push(closure_table_of(st).closure_structs, maybe_uninit_declaration(st, slot))
         }
         return slot
@@ -336,7 +336,7 @@ fn scoped_mut_parameter_type(st: CompilerState, pos: i64) -> bool {
                     }
                 }
                 return cursor > 0 && ivec_get(token_buffer_of(st).tok_kinds, cursor) == TOK_IDENT &&
-                    token_text(st, cursor - 1) == "fn"
+                    token_text(token_buffer_of(st), cursor - 1) == "fn"
             }
             depth -= 1
         }
@@ -357,7 +357,7 @@ fn scoped_mut_type_syntax(st: CompilerState, start: i64) -> (i64, i64) {
             i += 2
         }
     }
-    if token_text(st, i) != "fn" || ivec_get(token_buffer_of(st).tok_kinds, i + 1) != TOK_LPAREN { return (0, -1) }
+    if token_text(token_buffer_of(st), i) != "fn" || ivec_get(token_buffer_of(st).tok_kinds, i + 1) != TOK_LPAREN { return (0, -1) }
     i += 2
     let mut depth = 0
     let mut param = 0
@@ -369,7 +369,7 @@ fn scoped_mut_type_syntax(st: CompilerState, start: i64) -> (i64, i64) {
             return (mask, if ivec_get(token_buffer_of(st).tok_kinds, i + 1) == TOK_ARROW { i + 2 } else { -1 })
         }
         if depth == 0 && first {
-            if param < 55 && token_text(st, i) == "mut" { mask = mask | (1 << param) }
+            if param < 55 && token_text(token_buffer_of(st), i) == "mut" { mask = mask | (1 << param) }
             first = false
         }
         if kind == TOK_LPAREN || kind == TOK_LBRACKET { depth += 1 }
@@ -435,7 +435,7 @@ fn read_function_type(st: CompilerState, pos: i64, effects: i64, infer_return: b
 fn type_parameter_index(st: CompilerState, parameters: i64, name: String) -> i64 {
     let mut i = 0
     while i < ivec_len(parameters) {
-        if str_eq(token_text(st, ivec_get(parameters, i)), name) {
+        if str_eq(token_text(token_buffer_of(st), ivec_get(parameters, i)), name) {
             return i
         }
         i += 1
@@ -447,9 +447,9 @@ fn parse_trait_bound(st: CompilerState, resolve: bool) -> (String, i64) {
     let pos = cur_pos(st)
     let name = peek_text(st)
     if !expect_kind(st, TOK_IDENT, "a trait bound") { return (name, -1) }
-    let qualified = qualified_package(st, token_package(st, pos))
+    let qualified = qualified_package(st, token_package(source_snapshot_of(st), pos))
     let mut resolved = if resolve { resolve_package_type_name(st, pos, name) } else { name }
-    let mut spelling = token_text(st, cur_pos(st) - 1)
+    let mut spelling = token_text(token_buffer_of(st), cur_pos(st) - 1)
     let mut unresolved_qualifier = false
     while consume_kind(st, TOK_DOT) {
         spelling = peek_text(st)
@@ -472,15 +472,15 @@ fn parse_type_parameters(st: CompilerState, validate_bounds: bool) -> i64 {
         if !expect_kind(st, TOK_IDENT, "a type parameter") {
             return parameters
         }
-        if type_parameter_index(st, parameters, token_text(st, pos)) >= 0 {
-            report_error_at(st, pos, "E0200", "duplicate type parameter `" + token_text(st, pos) + "`")
+        if type_parameter_index(st, parameters, token_text(token_buffer_of(st), pos)) >= 0 {
+            report_error_at(st, pos, "E0200", "duplicate type parameter `" + token_text(token_buffer_of(st), pos) + "`")
         }
         let _param = ivec_push(parameters, pos)
         if constant {
             let _colon = expect_kind(st, TOK_COLON, "`:` before the const parameter type")
             let scalar_pos = cur_pos(st)
             let _scalar = expect_kind(st, TOK_IDENT, "a scalar const parameter type")
-            if !allowed_const_scalar(scalar_type(token_text(st, scalar_pos))) {
+            if !allowed_const_scalar(scalar_type(token_text(token_buffer_of(st), scalar_pos))) {
                 report_error_at(st, scalar_pos, "E0870", "unsupported const parameter scalar type")
             }
         } else if consume_kind(st, TOK_COLON) {
@@ -509,7 +509,7 @@ fn record_trait_bounds(st: CompilerState, pos: i64, parameters: i64, args: i64) 
     let mut i = 0
     while i < ivec_len(parameters) {
         let parameter = ivec_get(parameters, i)
-        if const_parameter_type(st, parameter) < 0 && str_eq(token_text(st, parameter + 1), ":") {
+        if const_parameter_type(st, parameter) < 0 && str_eq(token_text(token_buffer_of(st), parameter + 1), ":") {
             let check = ivec_new()
             let _site = ivec_push(check, pos)
             let _bound = ivec_push(check, parameter + 2)
@@ -870,11 +870,11 @@ fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
     return true
 }
 
-fn record_pending_struct_default(st: CompilerState, pos: i64, field_ty: i64,
+fn record_pending_struct_default(domain: FrontendDeclTable, pos: i64, field_ty: i64,
                                  start: i64, end: i64) {
     let mut i = 0
-    while i < ivec_len(decl_table_of(st).pending_struct_defaults) {
-        let entry = ivec_get(decl_table_of(st).pending_struct_defaults, i)
+    while i < ivec_len(domain.pending_struct_defaults) {
+        let entry = ivec_get(domain.pending_struct_defaults, i)
         if ivec_get(entry, 1) == field_ty && ivec_get(entry, 2) == start && ivec_get(entry, 3) == end {
             return
         }
@@ -885,7 +885,7 @@ fn record_pending_struct_default(st: CompilerState, pos: i64, field_ty: i64,
     let _type = ivec_push(entry, field_ty)
     let _start = ivec_push(entry, start)
     let _end = ivec_push(entry, end)
-    let _entry = ivec_push(decl_table_of(st).pending_struct_defaults, entry)
+    let _entry = ivec_push(domain.pending_struct_defaults, entry)
 }
 
 fn validate_pending_struct_defaults(st: CompilerState) {
@@ -936,7 +936,7 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
             default_start = cur_pos(st)
             default_end = comptime_expression_end(st, true)
             if decl_table_of(st).struct_defaults_sealed == 0 {
-                record_pending_struct_default(st, field_pos, field_ty, default_start, default_end)
+                record_pending_struct_default(decl_table_of(st), field_pos, field_ty, default_start, default_end)
             } else {
                 let _valid_default = validate_struct_field_default(st, field_pos, field_ty, default_start, default_end)
             }
@@ -960,10 +960,10 @@ fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
             let _type_start = ivec_push(spans, type_pos)
             let _type_end = ivec_push(spans, end_type)
         }
-        let field_end = token_line(st, cur_pos(st) - 1)
+        let field_end = token_line(token_buffer_of(st), cur_pos(st) - 1)
         let mut separated = consume_kind(st, TOK_COMMA)
         while consume_kind(st, TOK_SEMI) { separated = true }
-        if !separated && token_line(st, cur_pos(st)) == field_end {
+        if !separated && token_line(token_buffer_of(st), cur_pos(st)) == field_end {
             break
         }
     }

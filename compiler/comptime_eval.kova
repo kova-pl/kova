@@ -440,14 +440,14 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
         // A `value.field` read of a local or constant is handled by the
         // postfix loop; only a type name can begin a static member access.
         if comptime_local(frame, first) < 0 {
-            if qualified_package(st, token_package(st, pos)) {
-                let canonical = if metadata_declaration(st, pos) && peek_kind(st) == TOK_DOT {
+            if qualified_package(st, token_package(source_snapshot_of(st), pos)) {
+                let canonical = if metadata_declaration(token_buffer_of(st), pos) && peek_kind(st) == TOK_DOT {
                     resolve_metadata_value_name(st, pos, first)
                 } else { "" }
                 let imported = if canonical != "" { canonical } else { resolve_package_binding(st, pos, first, false) }
                 name = if imported != "" { imported } else { local_package_name(st, pos, first, false) }
             } else {
-                let imported = legacy_package_call_binding(st, token_package(st, pos), first)
+                let imported = legacy_package_call_binding(st, token_package(source_snapshot_of(st), pos), first)
                 if imported != "" { name = imported }
             }
             if comptime_constant_named(st, name) == 0 {
@@ -475,7 +475,7 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
                 return comptime_struct_literal(vm, frame, pos, ty, enabled, depth + 1)
             }
         }
-        if peek_kind(st) == 91 && lookup_function_template(st, name) != 0 {
+        if peek_kind(st) == 91 && lookup_function_template(specialization_queue_of(st), name) != 0 {
             let types: i64 = parse_meta_type_arguments(st)
             if consume_kind(st, 40) {
                 return comptime_call_generic(vm, frame, pos, name, types, enabled, depth)
@@ -547,7 +547,7 @@ fn comptime_expression(vm: ComptimeVM, frame: ComptimeFrame, precedence: i64, en
         let op: i64 = peek_kind(st)
         let next: i64 = binary_precedence(op)
         let coalesce = op == 22 || op == TOK_QUESTION_QUESTION
-        if next < precedence || (!coalesce && token_line(st, pos) != token_line(st, pos - 1)) { break }
+        if next < precedence || (!coalesce && token_line(token_buffer_of(st), pos) != token_line(token_buffer_of(st), pos - 1)) { break }
         advance(st)
         let mut evaluate_right: bool = enabled
         if enabled && (op == 15 || op == 16) {
@@ -555,7 +555,7 @@ fn comptime_expression(vm: ComptimeVM, frame: ComptimeFrame, precedence: i64, en
             evaluate_right = condition == (op == 15)
         } else if enabled && coalesce {
             if !comptime_is_option(st, left) {
-                comptime_fail(vm, pos, "E0202", "`" + token_text(st, pos) + "` requires an Option operand")
+                comptime_fail(vm, pos, "E0202", "`" + token_text(token_buffer_of(st), pos) + "` requires an Option operand")
                 return comptime_void()
             }
             evaluate_right = left.result == 3
@@ -594,18 +594,18 @@ fn comptime_for_loop(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, depth: i64)
     let pair: bool = consume_kind(st, 40)
     let first_pos: i64 = cur_pos(st)
     if !expect_kind(st, 1, "a comptime for binding") { return comptime_void() }
-    let first: String = token_text(st, first_pos)
+    let first: String = token_text(token_buffer_of(st), first_pos)
     let mut second: String = ""
     if pair {
         let _comma: bool = expect_kind(st, 44, "`,` between comptime for bindings")
         let second_pos: i64 = cur_pos(st)
         if !expect_kind(st, 1, "a second comptime for binding") ||
             !expect_kind(st, 41, "`)` after comptime for bindings") { return comptime_void() }
-        second = token_text(st, second_pos)
+        second = token_text(token_buffer_of(st), second_pos)
     } else if consume_kind(st, 44) {
         let second_pos: i64 = cur_pos(st)
         if !expect_kind(st, 1, "a second comptime for binding") { return comptime_void() }
-        second = token_text(st, second_pos)
+        second = token_text(token_buffer_of(st), second_pos)
     }
     if !consume_kw(st, "in") {
         comptime_fail(vm, pos, "E0101", "expected `in` after a comptime for binding")
@@ -758,7 +758,7 @@ fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> Compt
     if !comptime_step(vm, pos, depth) { return comptime_void() }
     if consume_kw(st, "return") {
         let mut result: ComptimeValue = comptime_void()
-        if token_line(st, cur_pos(st)) == token_line(st, pos) && peek_kind(st) != 125 && peek_kind(st) != 59 {
+        if token_line(token_buffer_of(st), cur_pos(st)) == token_line(token_buffer_of(st), pos) && peek_kind(st) != 125 && peek_kind(st) != 59 {
             result = comptime_expression(vm, frame, 1, true, depth + 1)
         }
         write_state_cell(frame.transfer, 1)
@@ -766,7 +766,7 @@ fn comptime_statement(vm: ComptimeVM, frame: ComptimeFrame, depth: i64) -> Compt
     }
     if consume_kw(st, "break") || consume_kw(st, "continue") {
         let mut transfer: i64 = 2
-        if str_eq(token_text(st, pos), "continue") { transfer = 3 }
+        if str_eq(token_text(token_buffer_of(st), pos), "continue") { transfer = 3 }
         write_state_cell(frame.transfer, transfer)
         return comptime_void()
     }
@@ -1022,15 +1022,15 @@ fn comptime_constant_named_at(st: CompilerState, name: String, pos: i64) -> i64 
         let entry = sym_index_find(const_table_of(st).comptime_constant_index, name)
         return if entry < 0 { 0 } else { entry }
     }
-    let owner: i64 = token_package(st, pos)
+    let owner: i64 = token_package(source_snapshot_of(st), pos)
     let mut fallback: i64 = 0
     let mut i: i64 = 0
     while i < ivec_len(const_table_of(st).comptime_constants) {
         let constant: i64 = ivec_get(const_table_of(st).comptime_constants, i)
         let declaration = ivec_get(constant, 0)
-        let raw = token_text(st, declaration)
+        let raw = token_text(token_buffer_of(st), declaration)
         if raw == name {
-            if same_package(st, token_package(st, declaration), owner) { return constant }
+            if same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), declaration), owner) { return constant }
             if fallback == 0 { fallback = constant }
         }
         i += 1
@@ -1051,7 +1051,7 @@ fn comptime_expression_end(st: CompilerState, comma: bool) -> i64 {
         let kind: i64 = peek_kind(st)
         if depth == 0 {
             if kind == 125 || kind == 59 || (comma && kind == 44) { break }
-            if cur_pos(st) > start && token_line(st, cur_pos(st)) != token_line(st, cur_pos(st) - 1) && !at_kw(st, "else") {
+            if cur_pos(st) > start && token_line(token_buffer_of(st), cur_pos(st)) != token_line(token_buffer_of(st), cur_pos(st) - 1) && !at_kw(st, "else") {
                 // A trailing binary operator continues the initializer onto the next line.
                 if binary_precedence(peek_kind_at(st, -1)) == 0 { break }
             }
@@ -1081,7 +1081,7 @@ fn discover_comptime_constant(st: CompilerState, flags: i64) -> bool {
     if !expect_kind(st, 61, "`=` before the constant initializer") { return false }
     let first = cur_pos(st)
     let end = comptime_expression_end(st, false)
-    let name = token_text(st, pos)
+    let name = token_text(token_buffer_of(st), pos)
     check_package_import_shadow(st, pos)
     if first == end {
         report_error_at(st, pos, "E0101", "empty constant initializer")
@@ -1299,11 +1299,11 @@ fn comptime_static_closure(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
     let _close = expect_kind(st, TOK_RPAREN, "`)` after static_closure")
     if !enabled || read_state_cell(vm.failed) != 0 { return comptime_void() }
     if !vm.aspect { return comptime_not_allowed(vm, pos, "let a ComptimeClosure escape the annotation evaluator") }
-    let module = token_package(st, pos)
+    let module = token_package(source_snapshot_of(st), pos)
     let name = if qualified_package(st, module) { local_package_name(st, pos, target, false) } else { target }
-    let id = lookup_fn(st, name)
+    let id = lookup_fn(decl_table_of(st), name)
     let flags = ivec_get(decl_table_of(st).fn_flags, id)
-    if id < 0 || is_extern_c(flags) || has_decl_flag(flags, 1024) || has_receiver(st, id) {
+    if id < 0 || is_extern_c(flags) || has_decl_flag(flags, 1024) || has_receiver(decl_table_of(st), id) {
         return comptime_not_allowed(vm, pos, "capture a non-static runtime target in static_closure")
     }
     check_function_access(st, pos, id, "reference")
@@ -1342,13 +1342,13 @@ fn comptime_invoke(vm: ComptimeVM, pos: i64, name: String, arguments: ComptimeFr
         let payload = if name == "Some" { COMPTIME_UNTYPED_SOME } else { -1 }
         return comptime_tagged(value.ty, payload, value.bits, value.text, value.node, tag)
     }
-    let id = lookup_fn(st, name)
+    let id = lookup_fn(decl_table_of(st), name)
     if name == "builtin.rotl" || name == "builtin.rotr" || (id < 0 && is_rotate_operation(name)) {
         if count != 2 { return comptime_not_allowed(vm, pos, "rotate without two operands") }
         return comptime_rotate(vm, pos, name == "rotl" || name == "builtin.rotl",
             arguments.locals.index_get(0).value, arguments.locals.index_get(1).value)
     }
-    let source = if id < 0 { comptime_function_source(st, name) } else { -1 }
+    let source = if id < 0 { comptime_function_source(const_table_of(st), name) } else { -1 }
     if id < 0 && source < 0 { return comptime_not_allowed(vm, pos, "call `" + name + "`") }
     let flags = if id >= 0 { ivec_get(decl_table_of(st).fn_flags, id) } else { ivec_get(source, 1) }
     let decl = if id >= 0 { ivec_get(decl_table_of(st).fn_positions, id) } else { ivec_get(source, 0) }
@@ -1387,7 +1387,7 @@ fn comptime_invoke(vm: ComptimeVM, pos: i64, name: String, arguments: ComptimeFr
         let token: i64 = ivec_get(ivec_get(signature, 1), i)
         let argument: ComptimeValue = arguments.locals.index_get(i).value
         let coerced: ComptimeValue = comptime_coerce(vm, pos, ivec_get(types, i), argument)
-        comptime_bind(vm, pos, callee, token_text(st, token), coerced, ivec_get(ivec_get(signature, 2), i) != 0)
+        comptime_bind(vm, pos, callee, token_text(token_buffer_of(st), token), coerced, ivec_get(ivec_get(signature, 2), i) != 0)
         i += 1
     }
     let saved: i64 = cur_pos(st)
@@ -1427,7 +1427,7 @@ fn comptime_call_generic(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: S
     }
     let _close: bool = expect_kind(st, 41, "`)` after comptime arguments")
     if !enabled || read_state_cell(vm.failed) != 0 { return comptime_void() }
-    let template: i64 = lookup_function_template(st, name)
+    let template: i64 = lookup_function_template(specialization_queue_of(st), name)
     let mut comptime_template: bool = false
     if template != 0 {
         if has_decl_flag(ivec_get(template, 6), 1024) { comptime_template = true }
@@ -1466,7 +1466,7 @@ fn comptime_call_generic(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: S
         if ivec_get(parameter_types, i) >= 0 {
             coerced = comptime_coerce(vm, pos, ivec_get(parameter_types, i), argument)
         }
-        comptime_bind(vm, pos, callee, token_text(st, token), coerced, ivec_get(ivec_get(signature, 2), i) != 0)
+        comptime_bind(vm, pos, callee, token_text(token_buffer_of(st), token), coerced, ivec_get(ivec_get(signature, 2), i) != 0)
         i += 1
     }
     let saved: i64 = cur_pos(st)
@@ -1667,7 +1667,7 @@ fn comptime_meta_primary(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
     let st: CompilerState = vm.st
     let member_pos: i64 = cur_pos(st)
     if !expect_kind(st, 1, "a meta member") { return comptime_void() }
-    let member: String = token_text(st, member_pos)
+    let member: String = token_text(token_buffer_of(st), member_pos)
     if member == "fields" {
         let owner = read_meta_fields(st, pos, enabled)
         if !enabled { return comptime_void() }
@@ -1675,7 +1675,7 @@ fn comptime_meta_primary(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
             write_state_cell(vm.failed, 1)
             return comptime_void()
         }
-        meta_record_reflection(st, owner)
+        meta_record_reflection(helper_needs_of(st), owner)
         let indices = meta_visible_field_indices(st, pos, owner)
         return ComptimeValue { ty: META_FIELDS_LIST, bits: indices, text: "", result: 0, node: -1, payload: owner }
     }
@@ -1714,7 +1714,7 @@ fn comptime_meta_primary(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
         let _open: bool = expect_kind(st, 40, "`(` after meta.type_name")
         let _close: bool = expect_kind(st, 41, "`)` after meta.type_name")
         let ty: i64 = ivec_get(types, 0)
-        meta_record_reflection(st, ty)
+        meta_record_reflection(helper_needs_of(st), ty)
         return comptime_value(1, 0, type_name(st, ty))
     }
     if str_eq(member, "variants") {
@@ -1726,7 +1726,7 @@ fn comptime_meta_primary(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
         if !meta_require_enum(st, pos, owner, "variants") { return comptime_void() }
         let _open: bool = expect_kind(st, 40, "`(` after a meta source")
         let _close: bool = expect_kind(st, 41, "`)` after a meta source")
-        meta_record_reflection(st, owner)
+        meta_record_reflection(helper_needs_of(st), owner)
         return ComptimeValue { ty: META_VARIANTS_LIST, bits: meta_variant_count(st, owner),
             text: "", result: 0, node: -1, payload: owner }
     }
@@ -1739,7 +1739,7 @@ fn comptime_meta_primary(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
         if !meta_require_struct(st, pos, owner, "attr") { return comptime_void() }
         let _open: bool = expect_kind(st, 40, "`(` after meta.attr")
         let _close: bool = expect_kind(st, 41, "`)` after meta.attr")
-        meta_record_reflection(st, owner)
+        meta_record_reflection(helper_needs_of(st), owner)
         let subject: i64 = ivec_get(aggregate_entry(st, owner), 0) - 1
         return comptime_meta_attribute(vm, pos, ivec_get(types, 1), subject, depth)
     }
@@ -1817,9 +1817,9 @@ fn comptime_inferred_variant(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
 fn comptime_struct_allowed(vm: ComptimeVM, pos: i64, ty: i64) -> bool {
     let st = vm.st
     let declaration = ivec_get(aggregate_entry(st, ty), 0)
-    if qualified_package(st, token_package(st, pos)) || qualified_package(st, token_package(st, declaration)) {
+    if qualified_package(st, token_package(source_snapshot_of(st), pos)) || qualified_package(st, token_package(source_snapshot_of(st), declaration)) {
         check_struct_invariant_access(st, pos, ty)
-        if !same_package(st, token_package(st, pos), token_package(st, declaration)) {
+        if !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), token_package(source_snapshot_of(st), declaration)) {
             let flags = ivec_get(aggregate_entry(st, ty), 8)
             let mut i = 0
             while i < ivec_len(flags) {
@@ -2035,7 +2035,7 @@ fn comptime_literal_at(vm: ComptimeVM, pos: i64, negative: bool) -> ComptimeValu
     let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
     if kind == 2 { return comptime_number(vm, pos, negative) }
     if kind == 5 { return comptime_value(16, annotation_small_integer(st, pos), "") }
-    let text = token_text(st, pos)
+    let text = token_text(token_buffer_of(st), pos)
     if kind == 3 { return comptime_string_literal(vm, pos, text) }
     return comptime_float(vm, pos, 4, unsafe { keel_rt_host_strtod(text) })
 }
@@ -2096,7 +2096,7 @@ fn comptime_lower_pir_expr(st: CompilerState, pir: ComptimePir, precedence: i64,
             continue
         }
         let binding = binary_precedence(op)
-        if binding < precedence || token_line(st, at) != token_line(st, at - 1) { break }
+        if binding < precedence || token_line(token_buffer_of(st), at) != token_line(token_buffer_of(st), at - 1) { break }
         // The structured evaluator handles short-circuit operators.
         if op == 15 || op == 16 || op == 22 || op == TOK_QUESTION_QUESTION { return PIR_NONE }
         advance(st)
@@ -2145,7 +2145,7 @@ fn comptime_lower_pir_list(st: CompilerState, pir: ComptimePir, pos: i64,
 
 fn comptime_pir_name(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, depth: i64) -> ComptimeValue {
     let st = vm.st
-    let name = token_text(st, pos)
+    let name = token_text(token_buffer_of(st), pos)
     if name == "true" || name == "false" { return comptime_bool(name == "true") }
     if name == "void" { return comptime_void() }
     if name == "None" { return comptime_tagged(-1, -1, 0, "", -1, 3) }
@@ -2161,7 +2161,7 @@ fn comptime_pir_name(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, depth: i64)
 }
 
 fn comptime_pir_resolve(st: CompilerState, pos: i64, name: String) -> String {
-    if !qualified_package(st, token_package(st, pos)) { return name }
+    if !qualified_package(st, token_package(source_snapshot_of(st), pos)) { return name }
     let saved = cur_pos(st)
     set_pos(st, pos + 1)
     let imported = resolve_package_binding(st, pos, name, false)
@@ -2251,7 +2251,7 @@ fn comptime_constant_dependency_cycle(st: CompilerState, entry: i64, pos: i64) -
             let inst = pir.insts.index_get(i)
             if inst.opcode != CT_NAME { continue }
             let reference = builtin.to[i64](inst.span_id)
-            let name = token_text(st, reference)
+            let name = token_text(token_buffer_of(st), reference)
             if name == "true" || name == "false" || name == "void" || name == "None" { continue }
             let dependency = comptime_constant_named_at(st, comptime_pir_resolve(st, reference, name), reference)
             if dependency != 0 {
@@ -2284,7 +2284,7 @@ fn comptime_pir_struct(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
                        arguments: ComptimeFrame, count: i64, depth: i64,
                        pir: ComptimePir, first: i64) -> ComptimeValue {
     let st = vm.st
-    let name = comptime_pir_resolve(st, pos, token_text(st, pos))
+    let name = comptime_pir_resolve(st, pos, token_text(token_buffer_of(st), pos))
     let ty = lookup_aggregate(st, name)
     let kind = aggregate_kind(st, ty)
     if kind != 1 && kind != 2 { return comptime_not_allowed(vm, pos, "construct `" + name + "`") }
@@ -2318,7 +2318,7 @@ fn comptime_pir_struct(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
 
 fn comptime_pir_variant(vm: ComptimeVM, pos: i64, arguments: ComptimeFrame, count: i64) -> ComptimeValue {
     let st = vm.st
-    let variant = "." + token_text(st, pos)
+    let variant = "." + token_text(token_buffer_of(st), pos)
     if count == 0 { return comptime_value(-1, 0, variant) }
     let node = comptime_alloc(vm, pos, COMPTIME_NODE_ENUM, -1, -1, count)
     if node < 0 { return comptime_void() }
@@ -2369,7 +2369,7 @@ fn comptime_execute_pir(vm: ComptimeVM, frame: ComptimeFrame, pir: ComptimePir, 
                 let name = if fields {
                     let at = builtin.to[i64](pir.operands.index_get(cursor))
                     cursor += 1
-                    token_text(st, at)
+                    token_text(token_buffer_of(st), at)
                 } else { "" }
                 let id = builtin.to[i64](pir.operands.index_get(cursor))
                 comptime_bind(vm, pos, arguments, name, registers.index_get(id), false)
@@ -2378,7 +2378,7 @@ fn comptime_execute_pir(vm: ComptimeVM, frame: ComptimeFrame, pir: ComptimePir, 
             }
             if read_state_cell(vm.failed) != 0 { return comptime_void() }
             if inst.opcode == PIR_CALL {
-                let name = comptime_pir_resolve(st, pos, token_text(st, pos))
+                let name = comptime_pir_resolve(st, pos, token_text(token_buffer_of(st), pos))
                 result = comptime_invoke(vm, pos, name, arguments, b, depth + 1)
             } else if inst.opcode == CT_STRUCT {
                 result = comptime_pir_struct(vm, frame, pos, arguments, b, depth + 1, pir, a)

@@ -196,7 +196,7 @@ fn bmeta_const_record(st: CompilerState, owner: i64, entry: i64) -> String {
     if !bmeta_type_exported(st, owner, ty, 0) { return "" }
     let source = comptime_source_value(st, ty, value, 0)
     if str_eq(source, "") { return "" }
-    return "{\"name\":" + bmeta_quote(token_text(st, ivec_get(entry, 0))) +
+    return "{\"name\":" + bmeta_quote(token_text(token_buffer_of(st), ivec_get(entry, 0))) +
         ",\"type\":" + bmeta_quote(bmeta_type(st, ty)) +
         ",\"value\":" + bmeta_quote(source) + bmeta_policy(st, ivec_get(entry, 0) - 1) + bmeta_internal(ivec_get(entry, 6)) + "}"
 }
@@ -224,7 +224,7 @@ fn bmeta_consts_extension(consts: i64) -> String {
 fn bmeta_l1_contract(st: CompilerState, owner_name: String, aliases: i64, contracts: i64, enums: i64, traits: i64,
                      method_contracts: i64, fn_contracts: i64, impls: i64, consts: i64) -> String {
     let l1_public_json: String = "{\"package\":" + bmeta_quote(owner_name) +
-        bmeta_package_experimental(st, owner_name) +
+        bmeta_package_experimental(package_policy_of(st), owner_name) +
         ",\"aliases\":[" + bmeta_join(aliases, ",") +
         "],\"structs\":[" + bmeta_join(contracts, ",") +
         "],\"enums\":[" + bmeta_join(enums, ",") +
@@ -267,7 +267,7 @@ fn bmeta_body(st: CompilerState, owner_name: String, aliases: i64, structs: i64,
     if svec_len(impls) > 0 { let _siv = svec_push(extensions, "\"siv_trait_coherence_v1\"") }
     let required = if svec_len(extensions) == 0 { "" } else { ",\"required_extensions\":[" + bmeta_join(extensions, ",") + "]" }
     return "{\"package\":" + bmeta_quote(owner_name) + required +
-        bmeta_package_experimental(st, owner_name) +
+        bmeta_package_experimental(package_policy_of(st), owner_name) +
         ",\"aliases\":[" + bmeta_join(aliases, ",") +
         "],\"structs\":[" + bmeta_join(structs, ",") +
         "],\"enums\":[" + bmeta_join(enums, ",") +
@@ -300,7 +300,7 @@ fn canonical_bmeta_all(st: CompilerState, owner: i64, implementation: bool,
                        private_fns: i64, private_consts: i64, layout_roots: i64,
                        fact_rows: i64, facts: BmetaFactCache, drop_types: i64) {
     let mut ty = first_aggregate_type()
-    while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
+    while ty < ivec_len(aggregate_table(type_store_of(st))) + first_aggregate_type() {
         let kind = aggregate_kind(st, ty)
         if ((kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT) &&
             aggregate_arguments(st, ty) == 0 {
@@ -346,10 +346,10 @@ fn bmeta_private_layout(st: CompilerState, module: i64, drop_types: i64, qualifi
     let discard = svec_new()
     let roots = ivec_new()
     let mut i = 0
-    while i < ivec_len(aggregate_table(st)) + ivec_len(specialization_queue_of(st).aggregate_templates) {
-        let concrete = i < ivec_len(aggregate_table(st))
-        let template = if concrete { 0 } else { ivec_get(specialization_queue_of(st).aggregate_templates, i - ivec_len(aggregate_table(st))) }
-        let entry = if concrete { ivec_get(aggregate_table(st), i) } else { ivec_get(template, 5) }
+    while i < ivec_len(aggregate_table(type_store_of(st))) + ivec_len(specialization_queue_of(st).aggregate_templates) {
+        let concrete = i < ivec_len(aggregate_table(type_store_of(st)))
+        let template = if concrete { 0 } else { ivec_get(specialization_queue_of(st).aggregate_templates, i - ivec_len(aggregate_table(type_store_of(st)))) }
+        let entry = if concrete { ivec_get(aggregate_table(type_store_of(st)), i) } else { ivec_get(template, 5) }
         let parameters = if concrete { 0 } else { ivec_get(template, 2) }
         let kind = ivec_get(entry, 1)
         let pos = ivec_get(entry, 0)
@@ -357,7 +357,7 @@ fn bmeta_private_layout(st: CompilerState, module: i64, drop_types: i64, qualifi
         if (!qualified && !contains_number(drop_types, pos)) ||
             kind < AGG_STRUCT || kind > AGG_ENUM || ivec_get(entry, 5) != 0 ||
             has_decl_flag(ivec_get(entry, 7), 16) || pos < 0 ||
-            !same_package(st, token_package(st, pos), module) { continue }
+            !same_package(source_snapshot_of(st), token_package(source_snapshot_of(st), pos), module) { continue }
         let record = if kind == AGG_ENUM { bmeta_enum(st, entry, parameters, roots) }
             else { bmeta_struct(st, entry, parameters, discard, drop_types) }
         let category = if kind == AGG_ENUM { "enum" } else { "struct" }
@@ -382,7 +382,7 @@ fn bmeta_package_dependencies(st: CompilerState, module: i64, owners: i64) -> St
             let binding = package_import_at(st, j)
             if binding.owner == dependency {
                 path = binding.path
-                if same_package(st, module, binding.module) { break }
+                if same_package(source_snapshot_of(st), module, binding.module) { break }
             }
             j += 1
         }
@@ -441,7 +441,7 @@ fn canonical_bmeta_body(st: CompilerState, owner: i64, extensions: i64, implemen
     let implementation_summary = bmeta_body_summary_for(st, owner)
     let target = svec_get(target_info_of(st).target_config, 3)
     let name = svec_get(source_snapshot_of(st).module_packages, owner)
-    extra = extra + bmeta_fact_section(fact_rows, name, bmeta_fact_target(st))
+    extra = extra + bmeta_fact_section(fact_rows, name, bmeta_fact_target(target_info_of(st)))
     return bmeta_body(st, name, aliases, structs, contracts, enums,
         traits, methods, functions, method_contracts, fn_contracts, impls, consts, private_fns,
         private_consts, implementation_summary, bmeta_embedded_layout_digest(st, layout_roots), target, dependencies != 0, extra)
@@ -476,7 +476,7 @@ fn canonical_bmeta(st: CompilerState) -> String {
 }
 
 // Per-package metadata derived from the merged program state. Collectors filter
-// exports through `same_package(st, owner, ...)`, so selecting the first module
+// exports through `same_package(source_snapshot_of(st), owner, ...)`, so selecting the first module
 // of the package is enough and no package needs a second parse. Program-wide
 // target-layout extension stays out so a package's record
 // depends only on its own declarations.
@@ -565,12 +565,12 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     }
 
     let mut ty = first_aggregate_type()
-    while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
+    while ty < ivec_len(aggregate_table(type_store_of(st))) + first_aggregate_type() {
         let kind = aggregate_kind(st, ty)
         if ((kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT) &&
             aggregate_arguments(st, ty) == 0 {
             let entry = aggregate_entry(st, ty)
-            let owner = token_package(st, ivec_get(entry, 0))
+            let owner = token_package(source_snapshot_of(st), ivec_get(entry, 0))
             if owner >= 0 {
                 let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_type(st, owner, entry, 0, ivec_get(structs, bucket), ivec_get(contracts, bucket),
@@ -584,7 +584,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     while i < ivec_len(specialization_queue_of(st).aggregate_templates) {
         let template = ivec_get(specialization_queue_of(st).aggregate_templates, i)
         let entry = ivec_get(template, 5)
-        let owner = token_package(st, ivec_get(entry, 0))
+        let owner = token_package(source_snapshot_of(st), ivec_get(entry, 0))
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_type(st, owner, entry, ivec_get(template, 2), ivec_get(structs, bucket), ivec_get(contracts, bucket),
@@ -597,7 +597,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     i = 0
     while i < ivec_len(type_store_of(st).type_aliases) {
         let alias = ivec_get(type_store_of(st).type_aliases, i)
-        let owner = token_package(st, ivec_get(alias, 0))
+        let owner = token_package(source_snapshot_of(st), ivec_get(alias, 0))
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_alias(st, owner, alias, ivec_get(aliases, bucket))
@@ -612,7 +612,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
         if ivec_get(declaration, 4) == 0 {
             let pos = ivec_get(decl_table_of(st).fn_positions, id)
             let flags = ivec_get(decl_table_of(st).fn_flags, id)
-            let owner = token_package(st, pos)
+            let owner = token_package(source_snapshot_of(st), pos)
             if owner >= 0 {
                 let bucket = ivec_get(module_bucket, owner)
                 bmeta_collect_function(st, owner, ivec_get(functions, bucket),
@@ -633,7 +633,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
         let template = ivec_get(specialization_queue_of(st).fn_templates, i)
         let pos = ivec_get(template, 0)
         let flags = ivec_get(template, 6)
-        let owner = token_package(st, pos)
+        let owner = token_package(source_snapshot_of(st), pos)
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_function(st, owner, ivec_get(functions, bucket), ivec_get(methods, bucket),
@@ -650,7 +650,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     i = 0
     while i < ivec_len(impl_index_of(st).trait_implementations) {
         let entry = ivec_get(impl_index_of(st).trait_implementations, i)
-        let owner = token_package(st, ivec_get(entry, 0))
+        let owner = token_package(source_snapshot_of(st), ivec_get(entry, 0))
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_impl(st, owner, entry, ivec_get(impls, bucket))
@@ -661,7 +661,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     i = 0
     while i < ivec_len(const_table_of(st).comptime_constants) {
         let entry = ivec_get(const_table_of(st).comptime_constants, i)
-        let owner = token_package(st, ivec_get(entry, 0))
+        let owner = token_package(source_snapshot_of(st), ivec_get(entry, 0))
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
             bmeta_collect_const(st, owner, entry, ivec_get(consts, bucket))
@@ -674,7 +674,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     while i < svec_len(decl_table_of(st).fn_names) {
         let pos = ivec_get(decl_table_of(st).fn_positions, i)
         if pos >= 0 {
-            let owner = token_package(st, pos)
+            let owner = token_package(source_snapshot_of(st), pos)
             if owner >= 0 {
                 let bucket = ivec_get(module_bucket, owner)
                 let name = svec_get(decl_table_of(st).fn_names, i)
@@ -687,17 +687,17 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
         i += 1
     }
 
-    let main_id = lookup_fn(st, "main")
+    let main_id = lookup_fn(decl_table_of(st), "main")
     let mut main_bucket = -1
     if main_id >= 0 {
         let pos = ivec_get(decl_table_of(st).fn_positions, main_id)
         if pos >= 0 {
-            let owner = token_package(st, pos)
+            let owner = token_package(source_snapshot_of(st), pos)
             if owner >= 0 { main_bucket = ivec_get(module_bucket, owner) }
         }
     }
 
-    let fact_target = if store { bmeta_fact_target(st) } else { "" }
+    let fact_target = if store { bmeta_fact_target(target_info_of(st)) } else { "" }
     i = 0
     while i < svec_len(names) {
         let name = svec_get(names, i)
@@ -751,7 +751,7 @@ fn public_contract_type(st: CompilerState, pos: i64, ty: i64, seen: i64) {
         if !has_decl_flag(ivec_get(entry, 7), 16) {
             let declaration = ivec_get(entry, 0)
             report_error_at(st, pos, "E0891", "public contract exposes private type `" +
-                qualified_name(package_name(st, declaration), token_text(st, declaration)) + "`")
+                qualified_name(package_name(st, declaration), token_text(token_buffer_of(st), declaration)) + "`")
         }
         public_contract_types(st, pos, aggregate_arguments(st, ty), 0, seen)
     } else if kind == AGG_OPTION || kind == AGG_ARRAY || kind == AGG_SLICE ||
@@ -774,7 +774,7 @@ fn public_contract_types(st: CompilerState, pos: i64, types: i64, start: i64, se
 }
 
 fn validate_qualified_public_signature(st: CompilerState, pos: i64, flags: i64, signature: i64) {
-    if !qualified_package(st, token_package(st, pos)) || !has_decl_flag(flags, 16) { return }
+    if !qualified_package(st, token_package(source_snapshot_of(st), pos)) || !has_decl_flag(flags, 16) { return }
     let seen = sym_index_new()
     public_contract_types(st, pos, ivec_get(signature, 0), 0, seen)
     public_contract_type(st, pos, ivec_get(signature, 6), seen)
@@ -782,7 +782,7 @@ fn validate_qualified_public_signature(st: CompilerState, pos: i64, flags: i64, 
 
 fn validate_qualified_public_aggregate(st: CompilerState, entry: i64) {
     let pos = ivec_get(entry, 0)
-    if !qualified_package(st, token_package(st, pos)) || !has_decl_flag(ivec_get(entry, 7), 16) { return }
+    if !qualified_package(st, token_package(source_snapshot_of(st), pos)) || !has_decl_flag(ivec_get(entry, 7), 16) { return }
     let kind = ivec_get(entry, 1)
     let fields = ivec_get(entry, 3)
     let seen = sym_index_new()
@@ -811,7 +811,7 @@ fn validate_qualified_public_contracts(st: CompilerState) {
     while i < ivec_len(type_store_of(st).type_aliases) {
         let alias = ivec_get(type_store_of(st).type_aliases, i)
         let pos = ivec_get(alias, 0)
-        if qualified_package(st, token_package(st, pos)) && has_decl_flag(ivec_get(alias, 3), 16) {
+        if qualified_package(st, token_package(source_snapshot_of(st), pos)) && has_decl_flag(ivec_get(alias, 3), 16) {
             public_contract_type(st, pos, ivec_get(alias, 5), sym_index_new())
         }
         i += 1
@@ -831,8 +831,8 @@ fn validate_qualified_public_contracts(st: CompilerState) {
         i += 1
     }
     i = 0
-    while i < ivec_len(aggregate_table(st)) {
-        let entry = ivec_get(aggregate_table(st), i)
+    while i < ivec_len(aggregate_table(type_store_of(st))) {
+        let entry = ivec_get(aggregate_table(type_store_of(st)), i)
         let kind = ivec_get(entry, 1)
         if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
             validate_qualified_public_aggregate(st, entry)
