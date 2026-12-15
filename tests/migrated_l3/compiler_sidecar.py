@@ -19,10 +19,10 @@ def stage_shared_bridge(compiler: Path, executable: Path) -> Path | None:
         "darwin": "libkeel_llvm_bridge.dylib",
         "win32": "keel_llvm_bridge.dll",
     }.get(sys.platform, "libkeel_llvm_bridge.so")
-    bridge = compiler.with_name(name)
     destination = executable.with_name(name)
-    if not bridge.is_file():
-        return None
-    if bridge.resolve() != destination.resolve():
-        shutil.copy2(bridge, destination)
-    return destination
+    for bridge in (compiler.with_name(name), compiler.parent.parent / name):
+        if bridge.is_file():
+            if bridge.resolve() != destination.resolve():
+                shutil.copy2(bridge, destination)
+            return destination
+    return None
