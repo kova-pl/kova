@@ -160,7 +160,9 @@ class LintCheckMigrationTests(unittest.TestCase):
     """Migrate test_lint_check.cpp assertions to observable subprocess contracts."""
 
     def setUp(self):
-        self._directory = tempfile.TemporaryDirectory(prefix='keel-lint-check-')
+        self._directory = tempfile.TemporaryDirectory(
+            prefix='keel-lint-check-', ignore_cleanup_errors=(os.name == "nt")
+        )
         self.root = Path(self._directory.name).resolve()
         self.fixture = self.root / 'fixture'
         self.home = self.root / 'home'

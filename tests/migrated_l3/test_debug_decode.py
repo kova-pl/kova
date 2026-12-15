@@ -197,7 +197,9 @@ class DebugDecodeMigrationTests(unittest.TestCase):
             rsp = str(sibling) if sibling.is_file() else None
         cls.backend_rsp = rsp
         cls.dwarfdump = find_llvm_tool("llvm-dwarfdump")
-        cls.suite = TemporaryDirectory(prefix="keel-debug-decode-migration-")
+        cls.suite = TemporaryDirectory(
+            prefix="keel-debug-decode-migration-", ignore_cleanup_errors=(os.name == "nt")
+        )
         cls.probe = None
         if cls.backend_rsp and Path(cls.backend_rsp).is_file():
             env = {k: v for k, v in os.environ.items() if k != "KEEL_CRASH_OUT"}

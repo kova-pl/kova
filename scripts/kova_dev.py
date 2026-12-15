@@ -1318,7 +1318,7 @@ def ensure_stage0(
     directory = stage0_directory(cache_dir, lock, target)
     directory.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
-        dir=directory.parent, prefix=f".{target}."
+        dir=directory.parent, prefix=f".{target}.", ignore_cleanup_errors=(os.name == "nt")
     ) as temporary:
         work = Path(temporary)
         archive = work / archive_name(record["url"])
@@ -1589,7 +1589,9 @@ def populate_native_sdk(
     preset: str,
 ) -> tuple[bool, str | None]:
     try:
-        with tempfile.TemporaryDirectory(dir=cache_dir, prefix=".native-sdk.") as temporary:
+        with tempfile.TemporaryDirectory(
+            dir=cache_dir, prefix=".native-sdk.", ignore_cleanup_errors=(os.name == "nt")
+        ) as temporary:
             work = Path(temporary)
             archive = work / "native-sdk.tar.gz"
             manifest = native_sdk_pack.pack(

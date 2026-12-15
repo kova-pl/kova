@@ -26,13 +26,14 @@ to Keel.
 
 ## Workload A · Error hot path
 
-The call chain is exactly three native frames:
+All profiles use the same three-function call chain:
 
 ```text
 root -> middle -> leaf
 ```
 
-Every implementation marks all three functions as non-inlined. The C++
+Kova 0.5.0 leaves inlining to the optimizer, so the native frame count can vary.
+Go, Rust and C++ mark all three functions as non-inlined. The C++
 profiles additionally use `[[clang::not_tail_called]]` so `-O3` cannot replace
 the middle or root frame with sibling calls.
 
