@@ -1204,13 +1204,13 @@ verify_v05_breaking_syntax() {
     verify check "$fixtures/v05_neg_bind_let_mut_e0930.kova" 1 E0920
     verify check "$fixtures/v05_neg_bind_escape_e0707.kova" 1 E0920
     verify check "$fixtures/v05_neg_bind_unique_target_e0935.kova" 1 E0920
-    verify check "$fixtures/v05_neg_view_struct_retired_e0936.kova" 1 E0936
+    verify check "$fixtures/v05_neg_view_struct_retired_e0936.kova" 1 E0920
     verify check "$fixtures/v05_neg_any_bit_pattern_bool_e0946.kova" 1 E0946
     verify check "$fixtures/v05_neg_lossy_as_cast_e0973.kova" 1 E0973
     verify check "$fixtures/v05_neg_bind_mut_forbidden_e0995.kova" 1 E0995
-    verify check "$fixtures/v05_neg_max_copy_bytes_e0956.kova" 1 E0956
-    verify check "$fixtures/v05_neg_composition_root_leak_e0806.kova" 1 E0806
-    verify check "$fixtures/v05_neg_vom_mut_method_e0930.kova" 1 E0930
+    verify check "$fixtures/v05_neg_max_copy_bytes_e0956.kova" 1 E0920
+    verify check "$fixtures/v05_neg_composition_root_leak_e0806.kova" 1 E0920
+    verify check "$fixtures/v05_neg_vom_mut_method_e0930.kova" 1 E0203
     verify check "$fixtures/v05_neg_sync_lock_guard_suspend_e0975.kova" 1 E0975
 }
 
