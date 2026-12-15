@@ -509,7 +509,10 @@ class KovaQueryTests(unittest.TestCase):
     def test_external_recipes(self):
         with tempfile.TemporaryDirectory() as temp:
             project = Path(temp)
-            paths = sorted((ROOT / "std/recipes").glob("*.kova"))
+            paths = sorted(
+                (*(ROOT / "std/recipes").glob("*.kova"), *(ROOT / "examples/recipes").glob("*.kova")),
+                key=lambda path: path.name,
+            )
             self.assertEqual(len(paths), 15)
 
             def run_recipe(path):

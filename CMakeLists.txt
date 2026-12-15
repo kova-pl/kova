@@ -2042,8 +2042,26 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
     set(_keel_bootstrap_prepare_args)
+    set(_keel_bootstrap_use_seed_compat OFF)
     if(KEEL_BOOTSTRAP_FROM_SEED)
+        set(_keel_bootstrap_use_seed_compat ON)
+    elseif(KOVA_BOOTSTRAP)
+        # Pre-0.5.0 native Stage-0 compilers (e.g. bootstrap.lock v0.4.5) predate
+        # Drop, ByteSize, Duration.from_ms, core.atomic, and W1001/W1210 lints.
+        execute_process(COMMAND "${KOVA_BOOTSTRAP}" --version
+            RESULT_VARIABLE _keel_bootstrap_ver_status
+            OUTPUT_VARIABLE _keel_bootstrap_ver_output
+            ERROR_QUIET TIMEOUT 5)
+        if(_keel_bootstrap_ver_status STREQUAL "0"
+           AND _keel_bootstrap_ver_output MATCHES "^kova 0\\.[0-4]\\.")
+            set(_keel_bootstrap_use_seed_compat ON)
+        endif()
+    endif()
+    if(_keel_bootstrap_use_seed_compat)
         list(APPEND _keel_bootstrap_prepare_args --portable-seed)
+        if(NOT KEEL_BOOTSTRAP_FROM_SEED)
+            set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-native-compat")
+        endif()
     else()
         # Keep outputs separate when reconfiguring between bootstrap modes.
         set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-native")
@@ -2218,7 +2236,8 @@ set(_kova_query_script "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_std_query_i
 set(_kova_query_index "${CMAKE_CURRENT_BINARY_DIR}/index/std_query.index")
 set(_kova_query_recipes "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_recipes.index")
 set(_kova_query_examples "${CMAKE_CURRENT_BINARY_DIR}/index/std_query_examples.kova")
-set(_kova_query_inputs ${_keel_std_sources} ${_keel_extension_sources})
+file(GLOB _kova_example_recipe_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/examples/recipes/*.kova")
+set(_kova_query_inputs ${_keel_std_sources} ${_keel_extension_sources} ${_kova_example_recipe_sources})
 list(JOIN _kova_query_inputs "\n" _kova_query_sources)
 file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     CONTENT "@_kova_query_sources@\n" @ONLY)

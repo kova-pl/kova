@@ -1,0 +1,325 @@
+//! Internal SHA-256 digest primitive over raw byte slices.
+//! Shared by lower-level packages (such as `std.time.tzdb`) without depending on `std.crypto`.
+
+package std.internal.sha256
+
+import std.internal.rt
+
+fn sha256_hex_digit(n: i64) -> i64 {
+    if n < 10 { return 48 + n }
+    return 87 + n
+}
+
+struct HashWords {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+    f: u32,
+    g: u32,
+    h: u32,
+}
+
+fn hash_iv() -> HashWords {
+    return HashWords {
+        a: 0x6a09e667, b: 0xbb67ae85, c: 0x3c6ef372, d: 0xa54ff53a,
+        e: 0x510e527f, f: 0x9b05688c, g: 0x1f83d9ab, h: 0x5be0cd19,
+    }
+}
+
+struct HashBlock {
+    w0: u32,
+    w1: u32,
+    w2: u32,
+    w3: u32,
+    w4: u32,
+    w5: u32,
+    w6: u32,
+    w7: u32,
+    w8: u32,
+    w9: u32,
+    w10: u32,
+    w11: u32,
+    w12: u32,
+    w13: u32,
+    w14: u32,
+    w15: u32,
+}
+
+impl HashBlock {
+    fn word(self, index: i64) -> u32 {
+        return match index {
+            0 => self.w0,
+            1 => self.w1,
+            2 => self.w2,
+            3 => self.w3,
+            4 => self.w4,
+            5 => self.w5,
+            6 => self.w6,
+            7 => self.w7,
+            8 => self.w8,
+            9 => self.w9,
+            10 => self.w10,
+            11 => self.w11,
+            12 => self.w12,
+            13 => self.w13,
+            14 => self.w14,
+            _ => self.w15,
+        }
+    }
+
+    fn replace(mut self, index: i64, value: u32) -> HashBlock {
+        match index {
+            0 => { self.w0 = value },
+            1 => { self.w1 = value },
+            2 => { self.w2 = value },
+            3 => { self.w3 = value },
+            4 => { self.w4 = value },
+            5 => { self.w5 = value },
+            6 => { self.w6 = value },
+            7 => { self.w7 = value },
+            8 => { self.w8 = value },
+            9 => { self.w9 = value },
+            10 => { self.w10 = value },
+            11 => { self.w11 = value },
+            12 => { self.w12 = value },
+            13 => { self.w13 = value },
+            14 => { self.w14 = value },
+            _ => { self.w15 = value },
+        }
+        return self
+    }
+}
+
+fn hash_block(left: HashWords, right: HashWords) -> HashBlock {
+    return HashBlock {
+        w0: left.a, w1: left.b, w2: left.c, w3: left.d,
+        w4: left.e, w5: left.f, w6: left.g, w7: left.h,
+        w8: right.a, w9: right.b, w10: right.c, w11: right.d,
+        w12: right.e, w13: right.f, w14: right.g, w15: right.h,
+    }
+}
+
+fn zero_hash_words() -> HashWords {
+    return HashWords { a: 0, b: 0, c: 0, d: 0, e: 0, f: 0, g: 0, h: 0 }
+}
+
+fn zero_hash_block() -> HashBlock {
+    let zero = zero_hash_words()
+    return hash_block(zero, zero)
+}
+
+fn hash_byte_slice(input: []u8, index: i64) -> u32 {
+    return builtin.to[u32](input[index])
+}
+
+fn read_hash_block_slice(input: []u8, start: i64, size: i64) -> HashBlock {
+    let mut words = zero_hash_block()
+    let mut offset = 0
+    while offset + 4 <= size {
+        let index = start + offset
+        let a = hash_byte_slice(input, index)
+        let b = hash_byte_slice(input, index + 1)
+        let c = hash_byte_slice(input, index + 2)
+        let d = hash_byte_slice(input, index + 3)
+        let word = (a << 24) | (b << 16) | (c << 8) | d
+        words = words.replace(offset / 4, word)
+        offset += 4
+    }
+    if offset < size {
+        let slot = offset / 4
+        let mut word: u32 = 0
+        let mut byte = 0
+        while offset < size {
+            let shift = (3 - byte) * 8
+            word |= hash_byte_slice(input, start + offset) << builtin.truncate[u32](shift)
+            offset += 1
+            byte += 1
+        }
+        words = words.replace(slot, word)
+    }
+    return words
+}
+
+fn hash_rotr(x: u32, bits: u32) -> u32 {
+    return (x >> bits) | (x << (builtin.truncate[u32](32) - bits))
+}
+
+// FIPS 180-4 §4.2.2. The bootstrap supports match over integer constants.
+fn sha256_constant(round: i64) -> u32 {
+    return match round {
+        0 => 0x428a2f98,
+        1 => 0x71374491,
+        2 => 0xb5c0fbcf,
+        3 => 0xe9b5dba5,
+        4 => 0x3956c25b,
+        5 => 0x59f111f1,
+        6 => 0x923f82a4,
+        7 => 0xab1c5ed5,
+        8 => 0xd807aa98,
+        9 => 0x12835b01,
+        10 => 0x243185be,
+        11 => 0x550c7dc3,
+        12 => 0x72be5d74,
+        13 => 0x80deb1fe,
+        14 => 0x9bdc06a7,
+        15 => 0xc19bf174,
+        16 => 0xe49b69c1,
+        17 => 0xefbe4786,
+        18 => 0x0fc19dc6,
+        19 => 0x240ca1cc,
+        20 => 0x2de92c6f,
+        21 => 0x4a7484aa,
+        22 => 0x5cb0a9dc,
+        23 => 0x76f988da,
+        24 => 0x983e5152,
+        25 => 0xa831c66d,
+        26 => 0xb00327c8,
+        27 => 0xbf597fc7,
+        28 => 0xc6e00bf3,
+        29 => 0xd5a79147,
+        30 => 0x06ca6351,
+        31 => 0x14292967,
+        32 => 0x27b70a85,
+        33 => 0x2e1b2138,
+        34 => 0x4d2c6dfc,
+        35 => 0x53380d13,
+        36 => 0x650a7354,
+        37 => 0x766a0abb,
+        38 => 0x81c2c92e,
+        39 => 0x92722c85,
+        40 => 0xa2bfe8a1,
+        41 => 0xa81a664b,
+        42 => 0xc24b8b70,
+        43 => 0xc76c51a3,
+        44 => 0xd192e819,
+        45 => 0xd6990624,
+        46 => 0xf40e3585,
+        47 => 0x106aa070,
+        48 => 0x19a4c116,
+        49 => 0x1e376c08,
+        50 => 0x2748774c,
+        51 => 0x34b0bcb5,
+        52 => 0x391c0cb3,
+        53 => 0x4ed8aa4a,
+        54 => 0x5b9cca4f,
+        55 => 0x682e6ff3,
+        56 => 0x748f82ee,
+        57 => 0x78a5636f,
+        58 => 0x84c87814,
+        59 => 0x8cc70208,
+        60 => 0x90befffa,
+        61 => 0xa4506ceb,
+        62 => 0xbef9a3f7,
+        _ => 0xc67178f2,
+    }
+}
+
+fn sha256_compress(state: HashWords, mut schedule: HashBlock) -> HashWords {
+    let mut a = state.a
+    let mut b = state.b
+    let mut c = state.c
+    let mut d = state.d
+    let mut e = state.e
+    let mut f = state.f
+    let mut g = state.g
+    let mut h = state.h
+    let mut round = 0
+    while round < 64 {
+        let slot = round % 16
+        let mut word = schedule.word(slot)
+        if round >= 16 {
+            let x = schedule.word((slot + 1) % 16)
+            let y = schedule.word((slot + 14) % 16)
+            let small0 = hash_rotr(x, 7) ^ hash_rotr(x, 18) ^ (x >> 3)
+            let small1 = hash_rotr(y, 17) ^ hash_rotr(y, 19) ^ (y >> 10)
+            word = word.wrapping_add(small0).wrapping_add(schedule.word((slot + 9) % 16)).wrapping_add(small1)
+            schedule = schedule.replace(slot, word)
+        }
+
+        let large1 = hash_rotr(e, 6) ^ hash_rotr(e, 11) ^ hash_rotr(e, 25)
+        let choose = (e & f) ^ (~e & g)
+        let temp1 = h.wrapping_add(large1).wrapping_add(choose)
+            .wrapping_add(sha256_constant(round)).wrapping_add(word)
+        let large0 = hash_rotr(a, 2) ^ hash_rotr(a, 13) ^ hash_rotr(a, 22)
+        let majority = (a & b) ^ (a & c) ^ (b & c)
+        let temp2 = large0.wrapping_add(majority)
+
+        h = g
+        g = f
+        f = e
+        e = d.wrapping_add(temp1)
+        d = c
+        c = b
+        b = a
+        a = temp1.wrapping_add(temp2)
+        round += 1
+    }
+
+    return HashWords {
+        a: a.wrapping_add(state.a), b: b.wrapping_add(state.b),
+        c: c.wrapping_add(state.c), d: d.wrapping_add(state.d),
+        e: e.wrapping_add(state.e), f: f.wrapping_add(state.f),
+        g: g.wrapping_add(state.g), h: h.wrapping_add(state.h),
+    }
+}
+
+fn sha256_finish_slice(mut state: HashWords, input: []u8) -> HashWords {
+    let size = input.len()
+    let total = builtin.bitcast[u64](size)
+    let Some(bit_length) = total.checked_mul(8) else {
+        assert_eq(0, 1)
+        return state
+    }
+    let mut offset = 0
+    while size - offset >= 64 {
+        let block = read_hash_block_slice(input, offset, 64)
+        state = sha256_compress(state, block)
+        offset += 64
+    }
+
+    let remaining = size - offset
+    let slot = remaining / 4
+    let shift = builtin.truncate[u32]((3 - remaining % 4) * 8)
+    let mut final_block = read_hash_block_slice(input, offset, remaining)
+    final_block = final_block.replace(slot, final_block.word(slot) | (builtin.truncate[u32](128) << shift))
+    if remaining >= 56 {
+        state = sha256_compress(state, final_block)
+        final_block = zero_hash_block()
+    }
+    final_block.w14 = builtin.truncate[u32](bit_length >> 32)
+    final_block.w15 = builtin.truncate[u32](bit_length)
+    return sha256_compress(state, final_block)
+}
+
+fn write_hash_word(buffer: i64, word: u32, little: bool) -> void {
+    let mut i = 0
+    while i < 4 {
+        let slot = if little { i } else { 3 - i }
+        let byte = builtin.to[i64]((word >> builtin.truncate[u32](slot * 8)) & 255)
+        unsafe {
+            keel_buf_push_byte(buffer, sha256_hex_digit(byte >> 4))
+            keel_buf_push_byte(buffer, sha256_hex_digit(byte & 15))
+        }
+        i += 1
+    }
+}
+
+fn hash_hex(words: HashWords, little: bool) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    write_hash_word(buffer, words.a, little)
+    write_hash_word(buffer, words.b, little)
+    write_hash_word(buffer, words.c, little)
+    write_hash_word(buffer, words.d, little)
+    write_hash_word(buffer, words.e, little)
+    write_hash_word(buffer, words.f, little)
+    write_hash_word(buffer, words.g, little)
+    write_hash_word(buffer, words.h, little)
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+pub fn sha256_hex_slice(input: []u8) -> String {
+    return hash_hex(sha256_finish_slice(hash_iv(), input), false)
+}
