@@ -1,37 +1,33 @@
 import std.collections.{Vec}
-import std.mem.{ByteSize, ArenaMgr}
+import std.mem.{ByteSize, ArenaMgr, QuotaArenaMgr}
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
-extern "C" fn keel_rt_audit_oom_arm(after: i64) -> void
-extern "C" fn keel_rt_audit_oom_disarm() -> void
-
 @repr(align: 64)
 struct Wide {
     value: i64,
 }
 
-fn clone_values() -> Option[Vec[i64]] {
-    let arena = ArenaMgr.create(ByteSize.b(65536))
+fn clone_values() -> Vec[i64] {
+    let arena = ArenaMgr.new(ByteSize.b(65536))
     defer arena.destroy()
-    return with (mem: arena) {
-        let source = Vec[i64].with_capacity(16)
-        source.push(10)
-        source.push(20)
-        let Some(copy) = source.try_clone_owned() else { return None }
-        assert_msg(!copy.is_arena_backed(), "clone storage is owned")
-        assert_eq(copy.len(), 2)
-        assert_eq(copy.capacity(), 2)
-        assert_msg(copy.set(0, 30), "write to the clone")
-        assert_eq(source[0], 10)
-        source.clear()
-        Some(copy)
-    }
+    let mut source = Vec[i64].with_capacity_in(16, arena)
+    assert(source.is_arena_backed())
+    source.push(10)
+    source.push(20)
+    let mut copy = source.clone()
+    assert_msg(!copy.is_arena_backed(), "clone storage is owned")
+    assert_eq(copy.len(), 2)
+    assert_eq(copy.capacity(), 2)
+    assert_msg(copy.set(0, 30), "write to the clone")
+    assert_eq(source[0], 10)
+    source.clear()
+    source.drop()
+    return copy
 }
 
 fn main() -> i64 {
-    let Some(copy) = clone_values() else { return 1 }
-    defer copy.drop()
+    let mut copy = clone_values()
     assert_eq(copy[0], 30)
     assert_eq(copy[1], 20)
     copy.push(40)
@@ -39,45 +35,50 @@ fn main() -> i64 {
     assert_msg(copy.get(-1).is_none() && copy.get(3).is_none(), "checked reads reject invalid indices")
     assert_msg(!copy.set(-1, 0) && !copy.set(3, 0), "checked writes reject invalid indices")
 
-    let mut unique = copy
+    let mut unique = move copy
     unique[1] = unique[1] + 2
-    let reader = unique
+    let reader = unique.as_slice()
     assert_eq(reader[1], 22)
-    assert_eq(copy[1], 22)
+    assert_eq(unique[1], 22)
 
-    let source = Vec[String].with_capacity(10)
-    defer source.drop()
-    let Some(empty) = source.try_clone_owned() else { return 1 }
-    defer empty.drop()
+    let mut source = Vec[String].with_capacity(10)
+    let empty = source.clone()
     assert_msg(empty.is_empty(), "empty clone")
     assert_eq(empty.capacity(), 0)
     let inline = "abcdefghijklmnopqrst" + "uvw"
-    source.push(inline)
+    source.push(inline + "")
     source.push(inline + "xyz")
-    let Some(strings) = source.try_clone_owned() else { return 1 }
-    defer strings.drop()
+    let strings = source.clone()
+    source.drop()
     assert_msg(strings[0] == inline, "inline String survives bulk copy")
     assert_msg(strings[1] == "abcdefghijklmnopqrstuvwxyz", "long String survives bulk copy")
 
-    let wide = Vec[Wide].with_capacity(2)
-    defer wide.drop()
+    // Vec.clone is infallible. Exercise failed growth on a quota-backed
+    // source before cloning the intact, over-aligned element.
+    let quota = QuotaArenaMgr.new(ByteSize.b(4096))
+    let mut wide = Vec[Wide].with_capacity_in(2, quota)
     wide.push(Wide { value: 17 })
     let bytes = unsafe { keel_rt_audit_live_bytes() }
     let handles = unsafe { keel_rt_audit_live_handles() }
-    unsafe { keel_rt_audit_oom_arm(0) }
-    let failed = wide.try_clone_owned()
-    unsafe { keel_rt_audit_oom_disarm() }
-    assert_msg(failed.is_none(), "allocation failure preserves the source")
+    let used = quota.used_bytes()
+    assert_msg(wide.try_reserve_total(8192).is_err(), "quota rejects growth")
+    assert_eq(quota.used_bytes(), used)
+    assert_eq(wide.capacity(), 2)
+    assert_eq(wide.len(), 1)
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
     assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
     assert_eq(wide[0].value, 17)
-    let Some(aligned) = wide.try_clone_owned() else { return 1 }
+    let mut aligned = wide.clone()
+    assert(!aligned.is_arena_backed())
     aligned.push(Wide { value: 29 })
     assert_eq(aligned[0].value, 17)
     assert_eq(aligned[1].value, 29)
     aligned.drop()
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
     assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+
+    wide.drop()
+    unsafe { quota.destroy() }
 
     println("owned Vec bulk copy ok")
     return 0
