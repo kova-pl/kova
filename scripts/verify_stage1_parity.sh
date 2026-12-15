@@ -758,7 +758,7 @@ verify_stdlib_batteries() {
 
 verify_cross_wave() {
     verify_stage1 run "$root_dir/tests/fixtures/coro_stackless_demo.kova" 0
-    verify_stage1 check "$fixtures/coro_neg_with_err_suspend.kova" 1 E0220
+    verify check "$fixtures/coro_neg_with_err_suspend.kova" 1 E0220
     verify_stage1 run "$fixtures/generic_static_trait_call.kova" 0
     verify_stage1 check "$fixtures/generic_static_trait_neg.kova" 1 E0201
     verify_stage1 run "$fixtures/std_flat_submodule_import.kova" 0
