@@ -169,308 +169,7 @@ fn parse_primary(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fr
         return parse_enum_literal(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
     }
     if k == 1 {
-        let root_pos: i64 = cur_pos(frame_scope)
-        let mut pos: i64 = root_pos
-        let mut name: String = peek_text(input_scope, frame_scope)
-        advance(input_scope, frame_scope)
-        let mut compiler_builtin: bool = false
-        if str_eq(name, "builtin") && peek_kind(input_scope, frame_scope) == 46 {
-            advance(input_scope, frame_scope)
-            pos = cur_pos(frame_scope)
-            if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 1, "a compiler builtin name") {
-                set_last_ty(frame_scope, -1)
-                return "(void)"
-            }
-            name = token_text(token_buffer_of(input_scope), pos)
-            compiler_builtin = true
-        }
-        let module = if compiler_builtin { -1 } else { token_package(source_snapshot_of(input_scope), root_pos) }
-        let strict = qualified_package(input_scope, emit_scope, module)
-        if strict && lookup_var(decl_scope, frame_scope, name) < 0 {
-            let binding = primary_import_variant(input_scope, module, name)
-            if binding >= 0 {
-                let import = package_import_at(input_scope, binding)
-                let dot = import_variant_dot(import.item)
-                let ty = imported_enum_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import, dot)
-                return parse_enum_constructor(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, str_slice(import.item, dot + 1, str_len(import.item)))
-            }
-        }
-        let imported = if compiler_builtin { "" } else { primary_import_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, module, name, strict) }
-        let has_import = !str_eq(imported, "")
-        if has_import { name = imported }
-        if !compiler_builtin && !has_import && name == "std" && lookup_var(decl_scope, frame_scope, name) < 0 &&
-            std_todo_call(input_scope, pos) {
-            set_pos(frame_scope, pos + 4)
-            return parse_std_todo(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos)
-        }
-        if !compiler_builtin && !has_import && str_eq(name, "ptr") &&
-            lookup_var(decl_scope, frame_scope, name) < 0 && lookup_aggregate(decl_scope, name) < 0 && lookup_type_alias(input_scope, decl_scope, emit_scope, name) == 0 &&
-            peek_kind(input_scope, frame_scope) == 46 && str_eq(token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1), "from_addr") {
-            advance(input_scope, frame_scope)
-            advance(input_scope, frame_scope)
-            let mut types: i64 = 0
-            if peek_kind(input_scope, frame_scope) == 91 { types = parse_parameter_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, 0, 0) }
-            if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 40, "`(` before ptr.from_addr arguments") {
-                set_last_ty(frame_scope, -1)
-                return "(void)"
-            }
-            return parse_pointer_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, "ptr.from_addr", types, operand_list())
-        }
-        if !compiler_builtin && !has_import && str_eq(svec_get(source_snapshot_of(input_scope).module_packages, module), "std.fmt") &&
-            lookup_var(decl_scope, frame_scope, name) < 0 {
-            let private_name = std_fmt_private_name(name)
-            if lookup_fn(decl_table_of(decl_scope), private_name) >= 0 || lookup_function_template(specialization_queue_of(decl_scope), private_name) != 0 {
-                name = private_name
-            }
-        }
-        let isolate = resolve_isolate_symbol(input_scope, decl_scope, frame_scope, pos, name)
-        if isolate > 0 {
-            set_pos(frame_scope, pos + isolate)
-            return parse_isolate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos)
-        }
-        let meta_prefix = meta_prefix_length(input_scope, pos)
-        if meta_prefix > 0 {
-            set_pos(frame_scope, pos + meta_prefix)
-            return parse_meta_primary(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos)
-        }
-        let meta_binding: i64 = meta_binding_find(input_scope, emit_scope, name)
-        if meta_binding >= 0 && lookup_var(decl_scope, frame_scope, name) < 0 {
-            return parse_meta_binding_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, meta_binding)
-        }
-        if str_eq(name, "None") {
-            let ty = body_frame_of(frame_scope).expected_expr_ty
-            if ty != 5 && aggregate_kind(decl_scope, ty) != AGG_OPTION {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "cannot infer Option element type for None")
-                set_last_ty(frame_scope, -1)
-                return "(void)"
-            }
-            set_last_ty(frame_scope, ty)
-            return hir_frontend_wrap(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "(wrap none " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + ")", ty, "none", "")
-        }
-        if str_eq(name, "void") {
-            set_last_ty(frame_scope, 3)
-            return "(void)"
-        }
-        let const_parameter: i64 = active_const_argument(input_scope, frame_scope, name)
-        if const_parameter >= 0 && lookup_var(decl_scope, frame_scope, name) < 0 {
-            let scalar: i64 = type_component(decl_scope, const_parameter, 0)
-            return comptime_kir(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, comptime_value(scalar, type_component(decl_scope, const_parameter, 1), ""), -1)
-        }
-        let mut var_id: i64 = if compiler_builtin { -1 } else {
-            bracket_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, lookup_var(decl_scope, frame_scope, name))
-        }
-        if strict && !has_import && var_id < 0 &&
-            type_parameter_index(input_scope, instantiation_frame_of(frame_scope).active_type_params, name) < 0 {
-            name = local_package_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, false)
-        } else if !strict && !compiler_builtin && !has_import && var_id < 0 && name == "drop" &&
-            package_member_position(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name, false) < 0 {
-            name = prelude_name(emit_scope, name, false)
-        } else if !strict && !compiler_builtin && !has_import && var_id < 0 {
-            name = metadata_layout_name(input_scope, decl_scope, pos, name)
-        }
-        if var_id < 0 && !compiler_builtin {
-            if let Some(declaration) = tls_lookup(input_scope, eval_scope, pos, name) {
-                return tls_value(input_scope, frame_scope, report_scope, declaration)
-            }
-        }
-        let mut type_args: i64 = 0
-        // `TABLE[2]` indexes a folded array constant; only treat `[...]` as a
-        // generic suffix when the name does not resolve to a pure value.
-        let mut generic_suffix: bool = compiler_builtin || var_id < 0
-        if !compiler_builtin && generic_suffix && comptime_constant_named(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name) != 0 {
-            generic_suffix = lookup_aggregate(decl_scope, name) >= 0 ||
-                lookup_aggregate_template(input_scope, decl_scope, emit_scope, name) != 0 ||
-                lookup_type_alias(input_scope, decl_scope, emit_scope, name) != 0 ||
-                lookup_function_template(specialization_queue_of(decl_scope), name) != 0
-        }
-        if !compiler_builtin && var_id < 0 && str_eq(name, "bind") && at_kw(input_scope, frame_scope, "mut") {
-            advance(input_scope, frame_scope)
-            if peek_kind(input_scope, frame_scope) == 91 { skip_type_arguments(input_scope, frame_scope, report_scope, request_scope) }
-            if consume_kind(input_scope, frame_scope, 40) {
-                let _discard = collect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, "bind", 0, 0, operand_list(), false)
-            }
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0995",
-                "[HIR_VOM_MUTABLE_BIND_FORBIDDEN] mutable virtual projection `bind mut[T]` is permanently rejected; repair: mutate entities via `store.modify(id, |mut e| ...)` or `store.modify_pair(...)`")
-            set_last_ty(frame_scope, -1)
-            return "(void)"
-        }
-        if name == "bind" && peek_kind(input_scope, frame_scope) == TOK_LBRACKET && !has_import &&
-            (compiler_builtin || (generic_suffix && lookup_fn(decl_table_of(decl_scope), name) < 0 && lookup_function_template(specialization_queue_of(decl_scope), name) == 0)) {
-            let end = migration_after_pair(token_buffer_of(input_scope), cur_pos(frame_scope), TOK_LBRACKET, TOK_RBRACKET)
-            if end >= 0 && ivec_get(token_buffer_of(input_scope).tok_kinds, end) == TOK_LPAREN {
-                report_syntax_migration(input_scope, frame_scope, report_scope, request_scope, pos, "bind")
-                set_pos(frame_scope, end + 1)
-                skip_retired_call_arguments(input_scope, frame_scope)
-                set_last_ty(frame_scope, -1)
-                return "(void)"
-            }
-        }
-        if peek_kind(input_scope, frame_scope) == 91 && generic_suffix {
-            let parameters: i64 = if compiler_builtin { 0 } else { named_generic_parameters(input_scope, decl_scope, emit_scope, name) }
-            type_args = parse_parameter_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, 0)
-        }
-        if !strict && !compiler_builtin && str_eq(name, "eprintln") && var_id < 0 &&
-            lookup_fn(decl_table_of(decl_scope), name) < 0 && lookup_function_template(specialization_queue_of(decl_scope), name) == 0 &&
-            lookup_fn(decl_table_of(decl_scope), std_io_eprintln_name()) >= 0 {
-            name = std_io_eprintln_name()
-        }
-        if consume_kind(input_scope, frame_scope, 40) {
-            if type_args == 0 && is_wrapper_constructor(name) && (compiler_builtin ||
-                (!has_import && var_id < 0 && lookup_fn(decl_table_of(decl_scope), name) < 0 && lookup_function_template(specialization_queue_of(decl_scope), name) == 0)) {
-                return parse_constructor(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
-            }
-            return track_scoped_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, parse_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, type_args,
-                has_import, compiler_builtin))
-        }
-        let template: i64 = lookup_function_template(specialization_queue_of(decl_scope), name)
-        if type_args != 0 && template != 0 {
-            let parameters: i64 = ivec_get(template, 1)
-            if ivec_len(type_args) != ivec_len(parameters) || ivec_get(template, 5) != 0 {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "incorrect number of type arguments for `" + name + "`")
-                set_last_ty(frame_scope, -1)
-                return "(void)"
-            }
-            let id: i64 = specialize_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, template, type_args, -1)
-            return function_reference(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, id)
-        }
-        let active_parameters: i64 = instantiation_frame_of(frame_scope).active_type_params
-        let parameter_index: i64 = type_parameter_index(input_scope, active_parameters, name)
-        let mut ty: i64 = lookup_aggregate(decl_scope, name)
-        let alias: i64 = lookup_type_alias(input_scope, decl_scope, emit_scope, name)
-        if alias != 0 && (var_id < 0 || peek_kind(input_scope, frame_scope) == 266) && (peek_kind(input_scope, frame_scope) == 46 || peek_kind(input_scope, frame_scope) == 123 || peek_kind(input_scope, frame_scope) == 266) {
-            ty = resolve_type_alias(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, alias, type_args)
-        } else if type_args != 0 && parameter_index < 0 {
-            ty = instantiate_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, type_args)
-        } else if ty < 0 && lookup_aggregate_template(input_scope, decl_scope, emit_scope, name) != 0 {
-            let expected: i64 = body_frame_of(frame_scope).expected_expr_ty
-            if aggregate_arguments(decl_scope, expected) != 0 && str_eq(aggregate_base_name(input_scope, decl_scope, expected), name) {
-                ty = expected
-            } else if var_id < 0 && channel_template(input_scope, name, lookup_aggregate_template(input_scope, decl_scope, emit_scope, name)) {
-                ty = default_channel(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
-            } else if var_id < 0 {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "missing type arguments for `" + name + "`")
-            }
-        }
-        let mut type_parameter: i64 = -1
-        if parameter_index >= 0 {
-            ty = active_type_argument(instantiation_frame_of(frame_scope), parameter_index)
-            if type_args != 0 && ty >= 0 {
-                ty = instantiate_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, aggregate_base_name(input_scope, decl_scope, ty), type_args)
-            }
-            if ty < 0 {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "unresolved generic type parameter `" + name + "`")
-            }
-            type_parameter = ivec_get(active_parameters, parameter_index)
-        } else if str_eq(name, "Self") {
-            let implementation: i64 = instantiation_frame_of(frame_scope).active_impl
-            if implementation != 0 {
-                ty = ivec_get(implementation, 2)
-            } else {
-                ty = instantiation_frame_of(frame_scope).active_impl_owner
-                if ty < 0 { ty = current_function_owner(decl_scope, frame_scope) }
-            }
-        } else if ty < 0 {
-            ty = scalar_type(name)
-        }
-        if ty >= 0 && peek_kind(input_scope, frame_scope) == 266 { var_id = -1 }
-        if var_id >= 0 && ty >= 0 && peek_kind(input_scope, frame_scope) == 46 {
-            let member = token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1)
-            let value_ty = pointee_type(decl_scope, var_type(local_table_of(frame_scope), var_id))
-            let value_method = lookup_fn(decl_table_of(decl_scope), method_name(input_scope, decl_scope, value_ty, member))
-            let value_member = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, value_ty, member) >= 0 ||
-                (value_method >= 0 && has_receiver(decl_table_of(decl_scope), value_method))
-            let associated_method = lookup_fn(decl_table_of(decl_scope), method_name(input_scope, decl_scope, ty, member))
-            let associated = (associated_method >= 0 && !has_receiver(decl_table_of(decl_scope), associated_method)) ||
-                (aggregate_kind(decl_scope, ty) == AGG_ENUM && lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, member) >= 0)
-            if associated && value_member {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "ambiguous member access `" + name + "." + member +
-                    "`: both a value and a type define this member; rename the value or the type to disambiguate `.` access")
-            } else if associated { var_id = -1 }
-        }
-        let kind: i64 = aggregate_kind(decl_scope, ty)
-        if var_id < 0 && type_parameter < 0 && ty >= 0 && kind >= 1 && kind <= 3 {
-            let mut target_kind: String = "struct"
-            if kind == 3 { target_kind = "enum" }
-            record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(aggregate_entry(decl_scope, ty), 0), name, target_kind, ty)
-        }
-        if var_id < 0 && type_parameter < 0 && ty >= 0 && peek_kind(input_scope, frame_scope) == 46 {
-            if alias == 0 && type_args == 0 {
-                check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty)
-            }
-            advance(input_scope, frame_scope)
-            if kind == 3 && (lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, peek_text(input_scope, frame_scope)) >= 0 || peek_kind_at(input_scope, frame_scope, 1) != 40) {
-                return parse_enum_literal(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
-            }
-            return track_scoped_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, parse_method_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, "", false))
-        }
-        if var_id < 0 && type_parameter >= 0 && (peek_kind(input_scope, frame_scope) == 266 || peek_kind(input_scope, frame_scope) == 46) {
-            advance(input_scope, frame_scope)
-            return track_scoped_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, parse_static_method_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, type_parameter))
-        }
-        if var_id < 0 && ty >= 0 && peek_kind(input_scope, frame_scope) == 266 {
-            if kind >= 1 && kind <= 3 && alias == 0 && type_args == 0 && !str_eq(name, "Self") {
-                check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty)
-            }
-            advance(input_scope, frame_scope)
-            if kind == 3 && (lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, peek_text(input_scope, frame_scope)) >= 0 || peek_kind_at(input_scope, frame_scope, 1) != 40) {
-                return parse_enum_literal(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
-            }
-            return track_scoped_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, parse_static_method_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, -1))
-        }
-        if var_id < 0 && type_parameter >= 0 && peek_kind(input_scope, frame_scope) == 123 {
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202",
-                "generic type parameter `" + name + "` cannot be constructed with a struct literal")
-            let _body: bool = skip_braced_body(input_scope, frame_scope, report_scope, request_scope)
-            set_last_ty(frame_scope, -1)
-            return "(void)"
-        }
-        if var_id < 0 && type_parameter < 0 && (kind == 1 || kind == 2) && peek_kind(input_scope, frame_scope) == 123 &&
-            !(ivec_get(token_buffer_of(input_scope).tok_kinds, pos - 1) == TOK_CATCH && catch_in_control_head(input_scope, pos - 1)) &&
-            (var_id < 0 || peek_kind_at(input_scope, frame_scope, 1) == 20 || peek_kind_at(input_scope, frame_scope, 2) == 58) {
-            if alias == 0 && type_args == 0 {
-                check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty)
-            }
-            return parse_struct_literal(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty)
-        }
-        if var_id < 0 {
-            if retired_arena_builtin(input_scope, frame_scope, report_scope, request_scope, pos, name) {
-                set_last_ty(frame_scope, -1)
-                return "(void)"
-            }
-            let constant: i64 = comptime_constant_named(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name)
-            if constant != 0 {
-                check_decl_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ivec_get(constant, 0), ivec_get(constant, 6), "constant", "read")
-                record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(constant, 0), name, "const", ivec_get(constant, 3))
-                return comptime_kir(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, comptime_load(eval_scope, ivec_get(constant, 5)), -1)
-            }
-            let function: i64 = lookup_fn(decl_table_of(decl_scope), name)
-            if function >= 0 {
-                record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(decl_table_of(decl_scope).fn_positions, function), name, "fn",
-                    function_value_type(input_scope, decl_scope, eval_scope, function))
-                return function_reference(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, function)
-            }
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "undefined variable `" + name + "`")
-            set_last_ty(frame_scope, -1)
-            return "(int 0)"
-        }
-        check_scoped_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, var_id)
-        let scoped = scoped_mut_cb_mask(decl_scope, var_type(local_table_of(frame_scope), var_id))
-        if scoped != 0 && scoped_mut_cb_mask(decl_scope, body_frame_of(frame_scope).expected_expr_ty) == 0 {
-            scoped_mut_type_error(input_scope, frame_scope, report_scope, request_scope, pos)
-        }
-        record_closure_capture(closure_frame_of(frame_scope), var_id)
-        flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_id, 1, pos)
-        let sensitivity = ivec_get(local_table_of(frame_scope).var_sensitive, var_id)
-        if sensitivity != 0 { mark_sensitive_expression(frame_scope) }
-        if sensitivity > 0 { remember_sensitive_tuple(frame_scope, pos, sensitivity) }
-        record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(local_table_of(frame_scope).var_positions, var_id), name, "local", var_type(local_table_of(frame_scope), var_id))
-        set_modal_binding_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, var_id)
-        if var_mutable(local_table_of(frame_scope), var_id) {
-            let place = ivec_new()
-            let _root = ivec_push(place, var_id)
-            state_set_projection_place(frame_scope, place)
-        }
-        return hir_frontend_binding(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_id, get_last_ty(body_frame_of(frame_scope)))
+        return parse_named_primary(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
     }
     if body_frame_of(frame_scope).template_depth > 0 {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, cur_pos(frame_scope), "E0831", "malformed interpolation hole")
@@ -480,6 +179,313 @@ fn parse_primary(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fr
     advance(input_scope, frame_scope)
     set_last_ty(frame_scope, -1)
     return "(int 0)"
+}
+
+// Keep name resolution and its lookup temporaries off the recursive path
+// for grouped expressions, literals and control flow.
+fn parse_named_primary(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) -> String {
+    let root_pos: i64 = cur_pos(frame_scope)
+    let mut pos: i64 = root_pos
+    let mut name: String = peek_text(input_scope, frame_scope)
+    advance(input_scope, frame_scope)
+    let mut compiler_builtin: bool = false
+    if str_eq(name, "builtin") && peek_kind(input_scope, frame_scope) == 46 {
+        advance(input_scope, frame_scope)
+        pos = cur_pos(frame_scope)
+        if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 1, "a compiler builtin name") {
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        name = token_text(token_buffer_of(input_scope), pos)
+        compiler_builtin = true
+    }
+    let module = if compiler_builtin { -1 } else { token_package(source_snapshot_of(input_scope), root_pos) }
+    let strict = qualified_package(input_scope, emit_scope, module)
+    if strict && lookup_var(decl_scope, frame_scope, name) < 0 {
+        let binding = primary_import_variant(input_scope, module, name)
+        if binding >= 0 {
+            let import = package_import_at(input_scope, binding)
+            let dot = import_variant_dot(import.item)
+            let ty = imported_enum_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, import, dot)
+            return parse_enum_constructor(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, str_slice(import.item, dot + 1, str_len(import.item)))
+        }
+    }
+    let imported = if compiler_builtin { "" } else { primary_import_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, module, name, strict) }
+    let has_import = !str_eq(imported, "")
+    if has_import { name = imported }
+    if !compiler_builtin && !has_import && name == "std" && lookup_var(decl_scope, frame_scope, name) < 0 &&
+        std_todo_call(input_scope, pos) {
+        set_pos(frame_scope, pos + 4)
+        return parse_std_todo(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos)
+    }
+    if !compiler_builtin && !has_import && str_eq(name, "ptr") &&
+        lookup_var(decl_scope, frame_scope, name) < 0 && lookup_aggregate(decl_scope, name) < 0 && lookup_type_alias(input_scope, decl_scope, emit_scope, name) == 0 &&
+        peek_kind(input_scope, frame_scope) == 46 && str_eq(token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1), "from_addr") {
+        advance(input_scope, frame_scope)
+        advance(input_scope, frame_scope)
+        let mut types: i64 = 0
+        if peek_kind(input_scope, frame_scope) == 91 { types = parse_parameter_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, 0, 0) }
+        if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 40, "`(` before ptr.from_addr arguments") {
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        return parse_pointer_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, "ptr.from_addr", types, operand_list())
+    }
+    if !compiler_builtin && !has_import && str_eq(svec_get(source_snapshot_of(input_scope).module_packages, module), "std.fmt") &&
+        lookup_var(decl_scope, frame_scope, name) < 0 {
+        let private_name = std_fmt_private_name(name)
+        if lookup_fn(decl_table_of(decl_scope), private_name) >= 0 || lookup_function_template(specialization_queue_of(decl_scope), private_name) != 0 {
+            name = private_name
+        }
+    }
+    let isolate = resolve_isolate_symbol(input_scope, decl_scope, frame_scope, pos, name)
+    if isolate > 0 {
+        set_pos(frame_scope, pos + isolate)
+        return parse_isolate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos)
+    }
+    let meta_prefix = meta_prefix_length(input_scope, pos)
+    if meta_prefix > 0 {
+        set_pos(frame_scope, pos + meta_prefix)
+        return parse_meta_primary(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos)
+    }
+    let meta_binding: i64 = meta_binding_find(input_scope, emit_scope, name)
+    if meta_binding >= 0 && lookup_var(decl_scope, frame_scope, name) < 0 {
+        return parse_meta_binding_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, meta_binding)
+    }
+    if str_eq(name, "None") {
+        let ty = body_frame_of(frame_scope).expected_expr_ty
+        if ty != 5 && aggregate_kind(decl_scope, ty) != AGG_OPTION {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "cannot infer Option element type for None")
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        set_last_ty(frame_scope, ty)
+        return hir_frontend_wrap(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "(wrap none " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + ")", ty, "none", "")
+    }
+    if str_eq(name, "void") {
+        set_last_ty(frame_scope, 3)
+        return "(void)"
+    }
+    let const_parameter: i64 = active_const_argument(input_scope, frame_scope, name)
+    if const_parameter >= 0 && lookup_var(decl_scope, frame_scope, name) < 0 {
+        let scalar: i64 = type_component(decl_scope, const_parameter, 0)
+        return comptime_kir(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, comptime_value(scalar, type_component(decl_scope, const_parameter, 1), ""), -1)
+    }
+    let mut var_id: i64 = if compiler_builtin { -1 } else {
+        bracket_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, lookup_var(decl_scope, frame_scope, name))
+    }
+    if strict && !has_import && var_id < 0 &&
+        type_parameter_index(input_scope, instantiation_frame_of(frame_scope).active_type_params, name) < 0 {
+        name = local_package_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, false)
+    } else if !strict && !compiler_builtin && !has_import && var_id < 0 && name == "drop" &&
+        package_member_position(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name, false) < 0 {
+        name = prelude_name(emit_scope, name, false)
+    } else if !strict && !compiler_builtin && !has_import && var_id < 0 {
+        name = metadata_layout_name(input_scope, decl_scope, pos, name)
+    }
+    if var_id < 0 && !compiler_builtin {
+        if let Some(declaration) = tls_lookup(input_scope, eval_scope, pos, name) {
+            return tls_value(input_scope, frame_scope, report_scope, declaration)
+        }
+    }
+    let mut type_args: i64 = 0
+    // `TABLE[2]` indexes a folded array constant; only treat `[...]` as a
+    // generic suffix when the name does not resolve to a pure value.
+    let mut generic_suffix: bool = compiler_builtin || var_id < 0
+    if !compiler_builtin && generic_suffix && comptime_constant_named(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name) != 0 {
+        generic_suffix = lookup_aggregate(decl_scope, name) >= 0 ||
+            lookup_aggregate_template(input_scope, decl_scope, emit_scope, name) != 0 ||
+            lookup_type_alias(input_scope, decl_scope, emit_scope, name) != 0 ||
+            lookup_function_template(specialization_queue_of(decl_scope), name) != 0
+    }
+    if !compiler_builtin && var_id < 0 && str_eq(name, "bind") && at_kw(input_scope, frame_scope, "mut") {
+        advance(input_scope, frame_scope)
+        if peek_kind(input_scope, frame_scope) == 91 { skip_type_arguments(input_scope, frame_scope, report_scope, request_scope) }
+        if consume_kind(input_scope, frame_scope, 40) {
+            let _discard = collect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, "bind", 0, 0, operand_list(), false)
+        }
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0995",
+            "[HIR_VOM_MUTABLE_BIND_FORBIDDEN] mutable virtual projection `bind mut[T]` is permanently rejected; repair: mutate entities via `store.modify(id, |mut e| ...)` or `store.modify_pair(...)`")
+        set_last_ty(frame_scope, -1)
+        return "(void)"
+    }
+    if name == "bind" && peek_kind(input_scope, frame_scope) == TOK_LBRACKET && !has_import &&
+        (compiler_builtin || (generic_suffix && lookup_fn(decl_table_of(decl_scope), name) < 0 && lookup_function_template(specialization_queue_of(decl_scope), name) == 0)) {
+        let end = migration_after_pair(token_buffer_of(input_scope), cur_pos(frame_scope), TOK_LBRACKET, TOK_RBRACKET)
+        if end >= 0 && ivec_get(token_buffer_of(input_scope).tok_kinds, end) == TOK_LPAREN {
+            report_syntax_migration(input_scope, frame_scope, report_scope, request_scope, pos, "bind")
+            set_pos(frame_scope, end + 1)
+            skip_retired_call_arguments(input_scope, frame_scope)
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+    }
+    if peek_kind(input_scope, frame_scope) == 91 && generic_suffix {
+        let parameters: i64 = if compiler_builtin { 0 } else { named_generic_parameters(input_scope, decl_scope, emit_scope, name) }
+        type_args = parse_parameter_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, 0)
+    }
+    if !strict && !compiler_builtin && str_eq(name, "eprintln") && var_id < 0 &&
+        lookup_fn(decl_table_of(decl_scope), name) < 0 && lookup_function_template(specialization_queue_of(decl_scope), name) == 0 &&
+        lookup_fn(decl_table_of(decl_scope), std_io_eprintln_name()) >= 0 {
+        name = std_io_eprintln_name()
+    }
+    if consume_kind(input_scope, frame_scope, 40) {
+        if type_args == 0 && is_wrapper_constructor(name) && (compiler_builtin ||
+            (!has_import && var_id < 0 && lookup_fn(decl_table_of(decl_scope), name) < 0 && lookup_function_template(specialization_queue_of(decl_scope), name) == 0)) {
+            return parse_constructor(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
+        }
+        return track_scoped_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, parse_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, type_args,
+            has_import, compiler_builtin))
+    }
+    let template: i64 = lookup_function_template(specialization_queue_of(decl_scope), name)
+    if type_args != 0 && template != 0 {
+        let parameters: i64 = ivec_get(template, 1)
+        if ivec_len(type_args) != ivec_len(parameters) || ivec_get(template, 5) != 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "incorrect number of type arguments for `" + name + "`")
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        let id: i64 = specialize_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, template, type_args, -1)
+        return function_reference(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, id)
+    }
+    let active_parameters: i64 = instantiation_frame_of(frame_scope).active_type_params
+    let parameter_index: i64 = type_parameter_index(input_scope, active_parameters, name)
+    let mut ty: i64 = lookup_aggregate(decl_scope, name)
+    let alias: i64 = lookup_type_alias(input_scope, decl_scope, emit_scope, name)
+    if alias != 0 && (var_id < 0 || peek_kind(input_scope, frame_scope) == 266) && (peek_kind(input_scope, frame_scope) == 46 || peek_kind(input_scope, frame_scope) == 123 || peek_kind(input_scope, frame_scope) == 266) {
+        ty = resolve_type_alias(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, alias, type_args)
+    } else if type_args != 0 && parameter_index < 0 {
+        ty = instantiate_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, type_args)
+    } else if ty < 0 && lookup_aggregate_template(input_scope, decl_scope, emit_scope, name) != 0 {
+        let expected: i64 = body_frame_of(frame_scope).expected_expr_ty
+        if aggregate_arguments(decl_scope, expected) != 0 && str_eq(aggregate_base_name(input_scope, decl_scope, expected), name) {
+            ty = expected
+        } else if var_id < 0 && channel_template(input_scope, name, lookup_aggregate_template(input_scope, decl_scope, emit_scope, name)) {
+            ty = default_channel(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
+        } else if var_id < 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "missing type arguments for `" + name + "`")
+        }
+    }
+    let mut type_parameter: i64 = -1
+    if parameter_index >= 0 {
+        ty = active_type_argument(instantiation_frame_of(frame_scope), parameter_index)
+        if type_args != 0 && ty >= 0 {
+            ty = instantiate_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, aggregate_base_name(input_scope, decl_scope, ty), type_args)
+        }
+        if ty < 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "unresolved generic type parameter `" + name + "`")
+        }
+        type_parameter = ivec_get(active_parameters, parameter_index)
+    } else if str_eq(name, "Self") {
+        let implementation: i64 = instantiation_frame_of(frame_scope).active_impl
+        if implementation != 0 {
+            ty = ivec_get(implementation, 2)
+        } else {
+            ty = instantiation_frame_of(frame_scope).active_impl_owner
+            if ty < 0 { ty = current_function_owner(decl_scope, frame_scope) }
+        }
+    } else if ty < 0 {
+        ty = scalar_type(name)
+    }
+    if ty >= 0 && peek_kind(input_scope, frame_scope) == 266 { var_id = -1 }
+    if var_id >= 0 && ty >= 0 && peek_kind(input_scope, frame_scope) == 46 {
+        let member = token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1)
+        let value_ty = pointee_type(decl_scope, var_type(local_table_of(frame_scope), var_id))
+        let value_method = lookup_fn(decl_table_of(decl_scope), method_name(input_scope, decl_scope, value_ty, member))
+        let value_member = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, value_ty, member) >= 0 ||
+            (value_method >= 0 && has_receiver(decl_table_of(decl_scope), value_method))
+        let associated_method = lookup_fn(decl_table_of(decl_scope), method_name(input_scope, decl_scope, ty, member))
+        let associated = (associated_method >= 0 && !has_receiver(decl_table_of(decl_scope), associated_method)) ||
+            (aggregate_kind(decl_scope, ty) == AGG_ENUM && lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, member) >= 0)
+        if associated && value_member {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "ambiguous member access `" + name + "." + member +
+                "`: both a value and a type define this member; rename the value or the type to disambiguate `.` access")
+        } else if associated { var_id = -1 }
+    }
+    let kind: i64 = aggregate_kind(decl_scope, ty)
+    if var_id < 0 && type_parameter < 0 && ty >= 0 && kind >= 1 && kind <= 3 {
+        let mut target_kind: String = "struct"
+        if kind == 3 { target_kind = "enum" }
+        record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(aggregate_entry(decl_scope, ty), 0), name, target_kind, ty)
+    }
+    if var_id < 0 && type_parameter < 0 && ty >= 0 && peek_kind(input_scope, frame_scope) == 46 {
+        if alias == 0 && type_args == 0 {
+            check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty)
+        }
+        advance(input_scope, frame_scope)
+        if kind == 3 && (lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, peek_text(input_scope, frame_scope)) >= 0 || peek_kind_at(input_scope, frame_scope, 1) != 40) {
+            return parse_enum_literal(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
+        }
+        return track_scoped_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, parse_method_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, "", false))
+    }
+    if var_id < 0 && type_parameter >= 0 && (peek_kind(input_scope, frame_scope) == 266 || peek_kind(input_scope, frame_scope) == 46) {
+        advance(input_scope, frame_scope)
+        return track_scoped_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, parse_static_method_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, type_parameter))
+    }
+    if var_id < 0 && ty >= 0 && peek_kind(input_scope, frame_scope) == 266 {
+        if kind >= 1 && kind <= 3 && alias == 0 && type_args == 0 && !str_eq(name, "Self") {
+            check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty)
+        }
+        advance(input_scope, frame_scope)
+        if kind == 3 && (lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, peek_text(input_scope, frame_scope)) >= 0 || peek_kind_at(input_scope, frame_scope, 1) != 40) {
+            return parse_enum_literal(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
+        }
+        return track_scoped_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, parse_static_method_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, -1))
+    }
+    if var_id < 0 && type_parameter >= 0 && peek_kind(input_scope, frame_scope) == 123 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202",
+            "generic type parameter `" + name + "` cannot be constructed with a struct literal")
+        let _body: bool = skip_braced_body(input_scope, frame_scope, report_scope, request_scope)
+        set_last_ty(frame_scope, -1)
+        return "(void)"
+    }
+    if var_id < 0 && type_parameter < 0 && (kind == 1 || kind == 2) && peek_kind(input_scope, frame_scope) == 123 &&
+        !(ivec_get(token_buffer_of(input_scope).tok_kinds, pos - 1) == TOK_CATCH && catch_in_control_head(input_scope, pos - 1)) &&
+        (var_id < 0 || peek_kind_at(input_scope, frame_scope, 1) == 20 || peek_kind_at(input_scope, frame_scope, 2) == 58) {
+        if alias == 0 && type_args == 0 {
+            check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ty)
+        }
+        return parse_struct_literal(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty)
+    }
+    if var_id < 0 {
+        if retired_arena_builtin(input_scope, frame_scope, report_scope, request_scope, pos, name) {
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        let constant: i64 = comptime_constant_named(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name)
+        if constant != 0 {
+            check_decl_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, ivec_get(constant, 0), ivec_get(constant, 6), "constant", "read")
+            record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(constant, 0), name, "const", ivec_get(constant, 3))
+            return comptime_kir(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, comptime_load(eval_scope, ivec_get(constant, 5)), -1)
+        }
+        let function: i64 = lookup_fn(decl_table_of(decl_scope), name)
+        if function >= 0 {
+            record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(decl_table_of(decl_scope).fn_positions, function), name, "fn",
+                function_value_type(input_scope, decl_scope, eval_scope, function))
+            return function_reference(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, function)
+        }
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "undefined variable `" + name + "`")
+        set_last_ty(frame_scope, -1)
+        return "(int 0)"
+    }
+    check_scoped_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, var_id)
+    let scoped = scoped_mut_cb_mask(decl_scope, var_type(local_table_of(frame_scope), var_id))
+    if scoped != 0 && scoped_mut_cb_mask(decl_scope, body_frame_of(frame_scope).expected_expr_ty) == 0 {
+        scoped_mut_type_error(input_scope, frame_scope, report_scope, request_scope, pos)
+    }
+    record_closure_capture(closure_frame_of(frame_scope), var_id)
+    flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_id, 1, pos)
+    let sensitivity = ivec_get(local_table_of(frame_scope).var_sensitive, var_id)
+    if sensitivity != 0 { mark_sensitive_expression(frame_scope) }
+    if sensitivity > 0 { remember_sensitive_tuple(frame_scope, pos, sensitivity) }
+    record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(local_table_of(frame_scope).var_positions, var_id), name, "local", var_type(local_table_of(frame_scope), var_id))
+    set_modal_binding_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, var_id)
+    if var_mutable(local_table_of(frame_scope), var_id) {
+        let place = ivec_new()
+        let _root = ivec_push(place, var_id)
+        state_set_projection_place(frame_scope, place)
+    }
+    return hir_frontend_binding(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_id, get_last_ty(body_frame_of(frame_scope)))
 }
 
 fn is_wrapper_constructor(name: String) -> bool {
