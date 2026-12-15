@@ -384,6 +384,55 @@ pub fn sha256_hex_slice(input: []u8) -> String {
     return hash_hex(sha256_finish(hash_iv(), ByteString.from_slice(input), 0), false)
 }
 
+fn digest_byte(words: HashBlock, index: i64) -> u8 {
+    let shift = builtin.truncate[u32]((3 - index % 4) * 8)
+    return builtin.truncate[u8](words.word(index / 4) >> shift)
+}
+
+/// Incremental SHA-256. Finalization takes a snapshot, so further updates
+/// continue the original message. The message must be shorter than 2^64 bits.
+pub struct Sha256Hasher {
+    state: HashWords,
+    block: HashBlock,
+    total: u64,
+}
+
+impl Sha256Hasher {
+    pub fn new() -> Sha256Hasher {
+        return Sha256Hasher { state: hash_iv(), block: zero_hash_block(), total: 0 }
+    }
+
+    /// Consume the chunk without retaining a reference to its storage.
+    pub fn update(mut self, chunk: []u8) -> void {
+        let mut used = builtin.bitcast[i64](self.total & 63)
+        self.total += builtin.bitcast[u64](chunk.len())
+        // Pack directly into the big-endian schedule. Unused bytes stay zero.
+        for i in 0..chunk.len() {
+            let slot = used / 4
+            let shift = builtin.truncate[u32]((3 - used % 4) * 8)
+            let word = self.block.word(slot) | (builtin.to[u32](chunk[i]) << shift)
+            self.block = self.block.replace(slot, word)
+            used += 1
+            if used == 64 {
+                self.state = sha256_compress(self.state, self.block)
+                self.block = zero_hash_block()
+                used = 0
+            }
+        }
+    }
+
+    pub fn finalize(self) -> [32]u8 {
+        let words = hash_block(sha256_pad(self.state, self.block, self.total), zero_hash_words())
+        let mut bytes: [32]u8 = [0; 32]
+        for i in 0..32 { bytes[i] = digest_byte(words, i) }
+        return bytes
+    }
+
+    pub fn finalize_hex(self) -> String {
+        return hash_hex(sha256_pad(self.state, self.block, self.total), false)
+    }
+}
+
 pub fn sha256_hex(input: String) -> String {
     let raw = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](string_base(input))) }
     match sha256_native_raw(raw, input.len()) {
