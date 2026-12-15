@@ -596,49 +596,64 @@ fn stage1_direct_object_path(project: i64, output: String, target: String) -> St
     return object
 }
 
+struct Stage1DirectObject {
+    contents: Bytes,
+    label: String,
+    create_directory: bool,
+}
+
+enum Stage1DirectObjectResult {
+    Llvm,
+    Emitted(Stage1DirectObject),
+    Fallback(String),
+    Rejected(String),
+}
+
+// Select and lower once; neither emitter decides whether to fall back.
+fn stage1_lower_direct_object(opts: CliOptions, plan: Stage1BackendPlan,
+    kir: String, input: String) -> Stage1DirectObjectResult {
+    if plan.route == Stage1BackendRoute.Llvm { return Stage1DirectObjectResult.Llvm }
+    if plan.route == Stage1BackendRoute.Unsupported {
+        if plan.strict {
+            return Stage1DirectObjectResult.Rejected("direct-strict backend does not support the requested target or build flags")
+        }
+        return Stage1DirectObjectResult.Fallback(plan.reason)
+    }
+    let x86 = plan.route == Stage1BackendRoute.DirectX86
+    if !x86 && plan.route != Stage1BackendRoute.DirectAarch64 {
+        return Stage1DirectObjectResult.Rejected("invalid native object backend route")
+    }
+    let lowered = if x86 { stage1_direct_debug_object(opts, kir, input, plan.target) }
+        else { direct_aarch64_object(kir, input) }
+    return match lowered {
+        Ok(contents) => Stage1DirectObjectResult.Emitted(Stage1DirectObject {
+            contents: contents,
+            label: if x86 { stage1_direct_x86_64_format_label(plan.target) } else { "aarch64 ELF64" },
+            create_directory: x86,
+        }),
+        Err(reason) => if plan.strict { Stage1DirectObjectResult.Rejected("direct-strict backend failed: " + reason) }
+            else { Stage1DirectObjectResult.Fallback(reason) },
+    }
+}
+
 fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String, input: String,
     output: String, inspect_ir: bool, timings: i64) -> i64 {
     let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let plan = stage1_backend_plan(opts, Stage1BackendOperation.Object, inspect_ir, "", "", false, false, false, false)
-    if plan.route != Stage1BackendRoute.Llvm {
-        let strict = plan.strict
-        let direct_target = plan.target
-        if plan.route == Stage1BackendRoute.DirectX86 {
-            match stage1_direct_debug_object(opts, kir, input, direct_target) {
-                Ok(contents) => {
-                    defer contents.drop()
-                    if unsafe { host_create_output_directory(output) } != 0 { return 1 }
-                    if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
-                    direct_backend_note(opts, "direct (" + stage1_direct_x86_64_format_label(direct_target) + ")")
-                    if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
-                    return 0
-                },
-                Err(reason) => {
-                    if strict { cli_error("direct-strict backend failed: " + reason); return 1 }
-                    direct_backend_note(opts, "direct -> llvm (" + reason + ")")
-                },
-            }
-        } else if plan.route == Stage1BackendRoute.DirectAarch64 {
-            match direct_aarch64_object(kir, input) {
-                Ok(contents) => {
-                    defer contents.drop()
-                    if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
-                    direct_backend_note(opts, "direct (aarch64 ELF64)")
-                    if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
-                    return 0
-                },
-                Err(reason) => {
-                    if strict { cli_error("direct-strict backend failed: " + reason); return 1 }
-                    direct_backend_note(opts, "direct -> llvm (" + reason + ")")
-                },
-            }
-        } else {
-            if strict {
-                cli_error("direct-strict backend does not support the requested target or build flags")
-                return 1
-            }
-            direct_backend_note(opts, "direct -> llvm (" + plan.reason + ")")
-        }
+    match stage1_lower_direct_object(opts, plan, kir, input) {
+        Stage1DirectObjectResult.Emitted(object) => {
+            defer object.contents.drop()
+            if object.create_directory && unsafe { host_create_output_directory(output) } != 0 { return 1 }
+            if !hcd_write_atomic(output, object.contents) { cli_error("cannot write " + output); return 2 }
+            direct_backend_note(opts, "direct (" + object.label + ")")
+            if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
+            return 0
+        },
+        Stage1DirectObjectResult.Llvm => {},
+        Stage1DirectObjectResult.Fallback(reason) => {
+            direct_backend_note(opts, "direct -> llvm (" + reason + ")")
+        },
+        Stage1DirectObjectResult.Rejected(reason) => { cli_error(reason); return 1 },
     }
     if unsafe { host_create_output_directory(output) } != 0 { return 1 }
     let status = host_kir_status(lil_backend_emit_native_object(backend, kir, output, LilBackendOptions {
