@@ -72,9 +72,8 @@ fn write_word_at(mut data: Bytes, at: i64, value: u64) -> Result[void, PirError]
     return Ok(void)
 }
 
-fn write_header(mut out: Bytes, size: i64, counts: [10]i64) -> Result[void, PirError] {
+fn write_header(mut out: Bytes, size: i64, counts: [10]i64, sections: i64) -> Result[void, PirError] {
     try pir_append_word(mut out, KPIR_MAGIC, 4)
-    let sections = if counts[9] == 0 { KPIR_SECTIONS } else { KPIR_SECTIONS + 1 }
     try pir_append_word(mut out, if sections == KPIR_SECTIONS { KPIR_VERSION } else { KPIR_READ_SET_VERSION }, 2)
     try pir_append_word(mut out, builtin.bitcast[u64](KPIR_HEADER), 2)
     try pir_append_word(mut out, builtin.bitcast[u64](size), 8)
@@ -163,8 +162,8 @@ fn write_sections(mut out: Bytes, pools: PirReadPools) -> Result[void, PirError]
     return Ok(void)
 }
 
-fn write_kpir(mut out: Bytes, pools: PirReadPools, size: i64, counts: [10]i64) -> Result[void, PirError] {
-    try write_header(mut out, size, counts)
+fn write_kpir(mut out: Bytes, pools: PirReadPools, size: i64, counts: [10]i64, sections: i64) -> Result[void, PirError] {
+    try write_header(mut out, size, counts, sections)
     try write_sections(mut out, pools)
     let digest = try checksum(out)
     try write_word_at(mut out, 32, digest.word0)
@@ -175,6 +174,15 @@ fn write_kpir(mut out: Bytes, pools: PirReadPools, size: i64, counts: [10]i64) -
 
 // The writer derives the stored body digests from the supplied pools.
 pub fn kpir_encode(module: PirModule) -> Result[Bytes, PirError] {
+    return encode_module(module, false)
+}
+
+// A complete empty read set is different from a v1 snapshot without evidence.
+pub fn kpir_encode_readers(module: PirModule) -> Result[Bytes, PirError] {
+    return encode_module(module, true)
+}
+
+fn encode_module(module: PirModule, include_reads: bool) -> Result[Bytes, PirError] {
     if !module.is_publishable() { return Err(PirError.UnverifiedModule) }
     let pools = module.read_pools()
     let counts: [10]i64 = [
@@ -182,7 +190,7 @@ pub fn kpir_encode(module: PirModule) -> Result[Bytes, PirError] {
         pools.edges.len(), pools.scopes.len(), pools.extra_u32_pool.len(),
         pools.files.len(), pools.content.len(), pools.decl_reads.len(),
     ]
-    let sections = if counts[9] == 0 { KPIR_SECTIONS } else { KPIR_SECTIONS + 1 }
+    let sections = if !include_reads && counts[9] == 0 { KPIR_SECTIONS } else { KPIR_SECTIONS + 1 }
     let mut size = KPIR_HEADER + sections * KPIR_ENTRY
     for i in 0..sections {
         if counts[i] > (KPIR_MAX - size) / KPIR_STRIDES[i] { return Err(PirError.TooLarge) }
@@ -192,7 +200,7 @@ pub fn kpir_encode(module: PirModule) -> Result[Bytes, PirError] {
     try pir_validate(module.read_pools())
     try pir_check_body_budget(module.read_pools())
     let mut out = Bytes.try_with_capacity(size) catch { return Err(PirError.OutOfMemory) }
-    write_kpir(mut out, move pools, size, counts) catch error {
+    write_kpir(mut out, move pools, size, counts, sections) catch error {
         out.drop()
         return Err(error)
     }

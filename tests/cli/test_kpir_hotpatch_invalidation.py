@@ -288,7 +288,7 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
         self.assertEqual(len(snapshots), 1)
         snapshot = snapshots[0]
         original = snapshot.read_bytes()
-        self.assertTrue(original.startswith(b"KPIR"))
+        self.assertEqual(original[:6], b"KPIR\x02\x00")
         warm = self.build_native(source, output)
         self.assertNotIn("kova kpir invalidated ", warm)
         for damaged in (b"", b"KPIR\x02\x00broken"):
