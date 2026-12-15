@@ -2,7 +2,7 @@
 // Reuses runtime/wasm/loader/keel-wasm-host.mjs while keeping DOM/UI state single-authority in JS.
 // Handles exact BigInt i64/u64, UTF-8, Bytes, nested Option/Result, memory.grow reentry,
 // scoped borrow invalidation, transfer detachment, (instanceId, slot, generation) handles,
-// callback deregistration, revision-scoped partial-init cleanup, disposer error isolation,
+// callback deregistration, per-call revision-scoped partial-init cleanup, disposer error isolation,
 // and revision-fenced commits.
 
 import { layout, bindHost } from "./keel-wasm-host.mjs";
@@ -13,6 +13,96 @@ const UTF8_DEC = new TextDecoder("utf-8", { fatal: true });
 
 export { layout, bindHost };
 
+function combinePrimaryAndCleanupError(primaryErr, cleanupErr) {
+  const primaryMsg =
+    primaryErr && typeof primaryErr === "object" && "message" in primaryErr
+      ? String(primaryErr.message)
+      : String(primaryErr);
+  const cleanupMsg =
+    cleanupErr && typeof cleanupErr === "object" && "message" in cleanupErr
+      ? String(cleanupErr.message)
+      : String(cleanupErr);
+  const combined = new AggregateError(
+    [primaryErr, cleanupErr],
+    `${primaryMsg} (cleanup also failed: ${cleanupMsg})`,
+    { cause: primaryErr }
+  );
+  combined.primaryError = primaryErr;
+  combined.cleanupError = cleanupErr;
+  if (primaryErr && typeof primaryErr === "object" && "trapCode" in primaryErr) {
+    combined.trapCode = primaryErr.trapCode;
+  }
+  return combined;
+}
+
+export class HandleScope {
+  constructor(table, revision, scopeId) {
+    this._table = table;
+    this.revision = revision;
+    this.scopeId = scopeId;
+    this._disposed = false;
+    this._committed = false;
+    this.handles = this;
+  }
+
+  insertOwned(resource, disposer = null) {
+    if (this._disposed) {
+      throw new KovaTrapError("disposed_call_scope");
+    }
+    return this._table._insertOwnedWithScope(
+      resource,
+      disposer,
+      this.revision,
+      this.scopeId,
+      this._committed
+    );
+  }
+
+  allocate(resource, disposer = null) {
+    return this.insertOwned(resource, disposer);
+  }
+
+  registerCallback(fn) {
+    if (this._disposed) {
+      throw new KovaTrapError("disposed_call_scope");
+    }
+    return this._table._registerCallbackWithScope(
+      fn,
+      this.revision,
+      this.scopeId,
+      this._committed
+    );
+  }
+
+  resolve(handle) {
+    return this._table.resolve(handle);
+  }
+
+  dispose(handle) {
+    return this._table.dispose(handle);
+  }
+
+  unregisterCallback(id) {
+    return this._table.unregisterCallback(id);
+  }
+
+  invokeCallback(id, ...args) {
+    return this._table.invokeCallback(id, ...args);
+  }
+
+  commit() {
+    if (this._disposed || this._committed) return;
+    this._committed = true;
+    this._table.commitScope(this.scopeId);
+  }
+
+  rollback() {
+    if (this._disposed) return;
+    this._disposed = true;
+    this._table.disposeScope(this.scopeId, { uncommittedOnly: true });
+  }
+}
+
 export class GenerationHandleTable {
   constructor(instanceId, initialRevision = 0) {
     this.instanceId = instanceId >>> 0;
@@ -20,25 +110,53 @@ export class GenerationHandleTable {
     this.callbacks = new Map();
     this.callbackMeta = new Map();
     this.nextSlot = 1;
+    this.nextScopeId = 1;
     this.currentRevision = initialRevision;
-    this._scopedRevision = undefined;
+    this._syncScopeStack = [];
   }
 
-  _defaultRevision() {
-    return this._scopedRevision !== undefined ? this._scopedRevision : this.currentRevision;
+  createScope(revision = this.currentRevision) {
+    const scopeId = this.nextScopeId++;
+    return new HandleScope(this, revision, scopeId);
   }
 
-  withRevisionScope(revision, fn) {
-    const prev = this._scopedRevision;
-    this._scopedRevision = revision;
+  _currentSyncScope() {
+    if (this._syncScopeStack.length === 0) return null;
+    const scope = this._syncScopeStack[this._syncScopeStack.length - 1];
+    if (!scope || scope._disposed || scope.revision !== this.currentRevision) {
+      return null;
+    }
+    return scope;
+  }
+
+  withSyncScope(scope, fn) {
+    this._syncScopeStack.push(scope);
     try {
       return fn();
     } finally {
-      this._scopedRevision = prev;
+      this._syncScopeStack.pop();
     }
   }
 
-  insertOwned(resource, disposer = null, ownerRevision = this._defaultRevision()) {
+  adoptUnscopedForRevision(revision, scopeId) {
+    for (const entry of this.slots.values()) {
+      if (entry.alive && !entry.committed && entry.ownerRevision === revision && entry.ownerScope === null) {
+        entry.ownerScope = scopeId;
+      }
+    }
+    for (const [id, meta] of this.callbackMeta.entries()) {
+      if (
+        this.callbacks.has(id) &&
+        !meta.committed &&
+        meta.ownerRevision === revision &&
+        meta.ownerScope === null
+      ) {
+        meta.ownerScope = scopeId;
+      }
+    }
+  }
+
+  _insertOwnedWithScope(resource, disposer, ownerRevision, ownerScope, committed = false) {
     const slot = this.nextSlot++;
     const prevGen = this.slots.get(slot)?.generation ?? 0;
     const generation = (prevGen + 1) >>> 0;
@@ -48,12 +166,33 @@ export class GenerationHandleTable {
       resource,
       disposer,
       ownerRevision,
-      committed: false,
+      ownerScope,
+      committed,
     });
     return Object.freeze({ instanceId: this.instanceId, slot, generation });
   }
 
-  allocate(resource, disposer = null, ownerRevision = this._defaultRevision()) {
+  insertOwned(resource, disposer = null, ownerRevision = undefined) {
+    if (ownerRevision instanceof HandleScope) {
+      return ownerRevision.insertOwned(resource, disposer);
+    }
+    if (ownerRevision !== undefined) {
+      return this._insertOwnedWithScope(resource, disposer, ownerRevision, null, false);
+    }
+    const syncScope = this._currentSyncScope();
+    if (syncScope) {
+      return this._insertOwnedWithScope(
+        resource,
+        disposer,
+        syncScope.revision,
+        syncScope.scopeId,
+        syncScope._committed
+      );
+    }
+    return this._insertOwnedWithScope(resource, disposer, this.currentRevision, null, false);
+  }
+
+  allocate(resource, disposer = null, ownerRevision = undefined) {
     return this.insertOwned(resource, disposer, ownerRevision);
   }
 
@@ -81,11 +220,30 @@ export class GenerationHandleTable {
     if (d) d();
   }
 
-  registerCallback(fn, ownerRevision = this._defaultRevision()) {
+  _registerCallbackWithScope(fn, ownerRevision, ownerScope, committed = false) {
     const id = this.nextSlot++;
     this.callbacks.set(id, fn);
-    this.callbackMeta.set(id, { ownerRevision, committed: false });
+    this.callbackMeta.set(id, { ownerRevision, ownerScope, committed });
     return id;
+  }
+
+  registerCallback(fn, ownerRevision = undefined) {
+    if (ownerRevision instanceof HandleScope) {
+      return ownerRevision.registerCallback(fn);
+    }
+    if (ownerRevision !== undefined) {
+      return this._registerCallbackWithScope(fn, ownerRevision, null, false);
+    }
+    const syncScope = this._currentSyncScope();
+    if (syncScope) {
+      return this._registerCallbackWithScope(
+        fn,
+        syncScope.revision,
+        syncScope.scopeId,
+        syncScope._committed
+      );
+    }
+    return this._registerCallbackWithScope(fn, this.currentRevision, null, false);
   }
 
   unregisterCallback(id) {
@@ -97,6 +255,19 @@ export class GenerationHandleTable {
     const fn = this.callbacks.get(id);
     if (!fn) throw new KovaTrapError("deregistered_callback");
     return fn(...args);
+  }
+
+  commitScope(scopeId) {
+    for (const entry of this.slots.values()) {
+      if (entry.alive && entry.ownerScope === scopeId) {
+        entry.committed = true;
+      }
+    }
+    for (const [id, meta] of this.callbackMeta.entries()) {
+      if (this.callbacks.has(id) && meta.ownerScope === scopeId) {
+        meta.committed = true;
+      }
+    }
   }
 
   commitRevision(revision) {
@@ -147,6 +318,12 @@ export class GenerationHandleTable {
     if (hasErr) {
       throw firstErr;
     }
+  }
+
+  disposeScope(scopeId, { uncommittedOnly = true } = {}) {
+    this.disposeWhere(
+      (item) => item.ownerScope === scopeId && (!uncommittedOnly || !item.committed)
+    );
   }
 
   disposeRevision(revision, { uncommittedOnly = false } = {}) {
@@ -277,6 +454,10 @@ export class RevisionFencedBridge {
     return this.currentRevision;
   }
 
+  createCallScope(revision = this.currentRevision) {
+    return this.handles.createScope(revision);
+  }
+
   withBorrowedSlice(memory, ptr, len, consumer) {
     const view = new ScopedBorrowView(memory, ptr, len);
     try {
@@ -286,92 +467,128 @@ export class RevisionFencedBridge {
     }
   }
 
-  _rollbackRevision(revision) {
-    this.handles.disposeRevision(revision, { uncommittedOnly: true });
+  _mapWasmError(err) {
+    return err instanceof WebAssembly.RuntimeError
+      ? new KovaTrapError("wasm_unreachable_trap", err.message)
+      : err;
   }
 
-  _rollbackRevisionPreservingPrimaryError(revision, primaryErr) {
+  _rollbackScopePreservingPrimaryError(scope, primaryErr) {
+    let cleanupErr;
+    let hasCleanupErr = false;
     try {
-      this._rollbackRevision(revision);
-    } catch (cleanupErr) {
-      if (primaryErr && typeof primaryErr === "object") {
-        primaryErr.cleanupError = cleanupErr;
-      }
+      scope.rollback();
+    } catch (err) {
+      hasCleanupErr = true;
+      cleanupErr = err;
+    }
+    if (hasCleanupErr) {
+      throw combinePrimaryAndCleanupError(primaryErr, cleanupErr);
     }
   }
 
   async runSuspendableCall(expectedRevision, abortSignal, loaderOrKernelFn, fallbackConfig = null) {
+    const primaryScope = this.handles.createScope(expectedRevision);
+    this.handles.adoptUnscopedForRevision(expectedRevision, primaryScope.scopeId);
+
     if (abortSignal?.aborted) {
-      this._rollbackRevision(expectedRevision);
+      primaryScope.rollback();
       return Err("cancelled_before_start");
     }
     if (expectedRevision !== this.currentRevision) {
-      this._rollbackRevision(expectedRevision);
+      primaryScope.rollback();
       return Err("stale_revision_suppressed");
     }
+
+    let primarySucceeded = false;
+    let primaryVal;
+    let primaryErr;
     try {
-      const val = await this.handles.withRevisionScope(expectedRevision, () => loaderOrKernelFn());
+      primaryVal = await this.handles.withSyncScope(primaryScope, () =>
+        loaderOrKernelFn(primaryScope)
+      );
+      primarySucceeded = true;
+    } catch (err) {
+      primaryErr = err;
+    }
+
+    if (primarySucceeded) {
       if (abortSignal?.aborted) {
-        this._rollbackRevision(expectedRevision);
+        primaryScope.rollback();
         return Err("cancelled_during_load");
       }
       if (expectedRevision !== this.currentRevision) {
-        this._rollbackRevision(expectedRevision);
+        primaryScope.rollback();
         return Err("stale_revision_suppressed");
       }
-      this.handles.commitRevision(expectedRevision);
-      this.committedState = val;
-      return Ok(val);
-    } catch (err) {
+      primaryScope.commit();
+      this.committedState = primaryVal;
+      return Ok(primaryVal);
+    }
+
+    if (abortSignal?.aborted) {
+      primaryScope.rollback();
+      return Err("cancelled_during_load");
+    }
+
+    if (fallbackConfig) {
+      if (!fallbackConfig.verifiedSemanticEquivalent) {
+        const trap = new KovaTrapError("unverified_js_fallback_forbidden");
+        this._rollbackScopePreservingPrimaryError(primaryScope, trap);
+        throw trap;
+      }
+      if (expectedRevision !== this.currentRevision) {
+        primaryScope.rollback();
+        return Err("stale_revision_suppressed");
+      }
+      const mappedPrimaryErr = this._mapWasmError(primaryErr);
+      this._rollbackScopePreservingPrimaryError(primaryScope, mappedPrimaryErr);
+
       if (abortSignal?.aborted) {
-        this._rollbackRevision(expectedRevision);
         return Err("cancelled_during_load");
       }
-      if (fallbackConfig) {
-        if (!fallbackConfig.verifiedSemanticEquivalent) {
-          const trap = new KovaTrapError("unverified_js_fallback_forbidden");
-          this._rollbackRevisionPreservingPrimaryError(expectedRevision, trap);
-          throw trap;
+      if (expectedRevision !== this.currentRevision) {
+        return Err("stale_revision_suppressed");
+      }
+
+      const fallbackScope = this.handles.createScope(expectedRevision);
+      let fbSucceeded = false;
+      let fbVal;
+      let fbErr;
+      try {
+        fbVal = await this.handles.withSyncScope(fallbackScope, () =>
+          fallbackConfig.runJsFallback(fallbackScope)
+        );
+        fbSucceeded = true;
+      } catch (err) {
+        fbErr = err;
+      }
+
+      if (fbSucceeded) {
+        if (abortSignal?.aborted) {
+          fallbackScope.rollback();
+          return Err("cancelled_during_load");
         }
         if (expectedRevision !== this.currentRevision) {
-          this._rollbackRevision(expectedRevision);
+          fallbackScope.rollback();
           return Err("stale_revision_suppressed");
         }
-        this._rollbackRevision(expectedRevision);
-        try {
-          const fbVal = await this.handles.withRevisionScope(expectedRevision, () =>
-            fallbackConfig.runJsFallback()
-          );
-          if (abortSignal?.aborted) {
-            this._rollbackRevision(expectedRevision);
-            return Err("cancelled_during_load");
-          }
-          if (expectedRevision !== this.currentRevision) {
-            this._rollbackRevision(expectedRevision);
-            return Err("stale_revision_suppressed");
-          }
-          this.handles.commitRevision(expectedRevision);
-          this.committedState = fbVal;
-          return Ok(fbVal);
-        } catch (fbErr) {
-          if (abortSignal?.aborted) {
-            this._rollbackRevision(expectedRevision);
-            return Err("cancelled_during_load");
-          }
-          const mappedFbErr =
-            fbErr instanceof WebAssembly.RuntimeError
-              ? new KovaTrapError("wasm_unreachable_trap", fbErr.message)
-              : fbErr;
-          this._rollbackRevisionPreservingPrimaryError(expectedRevision, mappedFbErr);
-          throw mappedFbErr;
-        }
+        fallbackScope.commit();
+        this.committedState = fbVal;
+        return Ok(fbVal);
       }
-      const mappedErr =
-        err instanceof WebAssembly.RuntimeError
-          ? new KovaTrapError("wasm_unreachable_trap", err.message)
-          : err;
-      this._rollbackRevisionPreservingPrimaryError(expectedRevision, mappedErr);
-      throw mappedErr;
+
+      if (abortSignal?.aborted) {
+        fallbackScope.rollback();
+        return Err("cancelled_during_load");
+      }
+      const mappedFbErr = this._mapWasmError(fbErr);
+      this._rollbackScopePreservingPrimaryError(fallbackScope, mappedFbErr);
+      throw mappedFbErr;
     }
+
+    const mappedErr = this._mapWasmError(primaryErr);
+    this._rollbackScopePreservingPrimaryError(primaryScope, mappedErr);
+    throw mappedErr;
   }
 }
