@@ -180,6 +180,14 @@ fn hir_verify_modal_types(hir: HirModule, out: Vec[HirDiagnostic]) {
     }
 }
 
+struct HirSliceLoan {
+    owner: HirBindingId,
+    view: HirBindingId,
+    borrow_pos: i64,
+    owner_moved: bool = false,
+    move_pos: i64 = -1,
+}
+
 struct HirModalAnalysis {
     hir: HirModule,
     func: HirFn,
@@ -189,6 +197,8 @@ struct HirModalAnalysis {
     // Linked declaration scopes. A deferred body can be cloned into
     // several CFG regions, so a binding can have multiple declarations.
     declarations: Vec[Vec[i64]],
+    // KOV-1522: Source-owner borrow locks for `@unique` container `.as_slice()` views.
+    slice_loans: Vec[HirSliceLoan],
 }
 
 struct HirModalValue {
@@ -721,6 +731,7 @@ fn hir_modal_try(a: HirModalAnalysis, scope: i64, expr: HirExpr) {
 
 fn hir_modal_verify_stmt(a: HirModalAnalysis, scope: i64, stmt: HirStmt) {
     if stmt.kind == HIR_STMT_RETURN {
+        hir_modal_check_slice_escape(a, stmt.value, stmt.span_pos, "return or Result escape")
         hir_modal_return(a, scope, stmt)
     } else if hir_is_activation(stmt.kind) {
         let facts = hir_modal_type_facts(a.hir.types, stmt.return_type, a.visiting)
@@ -758,10 +769,165 @@ fn hir_modal_decl(a: HirModalAnalysis, block: HirCfgBlock, op: HirCfgOp) {
     }
 }
 
+// KOV-1522: Detect whether a type is a slice or a plain aggregate (struct/enum/Option/Result/array)
+// containing a slice. Parameter-derived views without a local `@unique` owner remain zero-<'a>.
+fn hir_modal_type_contains_slice(table: HirTypeTable, id: HirTypeId, visiting: i64) -> bool {
+    if id.slot < 0 { return false }
+    if ivec_get(visiting, id.slot) != 0 { return false }
+    let ty = hir_get_type(table, id)
+    if ty.kind == HIR_TY_SLICE || ty.has_raw_slice_field { return true }
+    ivec_set(visiting, id.slot, 1)
+    let mut found = false
+    if ty.kind == HIR_TY_OPTION || ty.kind == HIR_TY_ARRAY || ty.kind == HIR_TY_UNIQUE {
+        found = hir_modal_type_contains_slice(table, ty.element, visiting)
+    } else if ty.kind == HIR_TY_RESULT {
+        found = hir_modal_type_contains_slice(table, ty.element, visiting) ||
+            hir_modal_type_contains_slice(table, ty.second, visiting)
+    } else if ty.kind == HIR_TY_STRUCT {
+        let mut i = 0
+        while i < ty.fields.len() {
+            if hir_modal_type_contains_slice(table, ty.fields.index_get(i).type_id, visiting) {
+                found = true
+                break
+            }
+            i += 1
+        }
+    } else if ty.kind == HIR_TY_ENUM {
+        let mut i = 0
+        while i < ty.variants.len() {
+            let v = ty.variants.index_get(i)
+            let mut j = 0
+            while j < v.fields.len() {
+                if hir_modal_type_contains_slice(table, v.fields.index_get(j).type_id, visiting) {
+                    found = true
+                    break
+                }
+                j += 1
+            }
+            if found { break }
+            i += 1
+        }
+    }
+    ivec_set(visiting, id.slot, 0)
+    return found
+}
+
+fn hir_modal_expr_slice_owner(a: HirModalAnalysis, id: HirExprId) -> HirBindingId {
+    if id.slot < 0 { return HirBindingId { slot: -1 } }
+    let expr = a.hir.exprs.index_get(id.slot)
+    if expr.kind == HIR_EXPR_METHOD_CALL && expr.text == "as_slice" && expr.operand.slot >= 0 {
+        let recv = a.hir.exprs.index_get(expr.operand.slot)
+        if recv.kind == HIR_EXPR_VAR && recv.binding.slot >= 0 {
+            let owner_ty = hir_get_type(a.hir.types, a.func.bindings.index_get(recv.binding.slot).type_id)
+            if owner_ty.ref_kind == HIR_REF_NONE && (owner_ty.is_unique || owner_ty.kind == HIR_TY_UNIQUE) {
+                return recv.binding
+            }
+        }
+        return HirBindingId { slot: -1 }
+    }
+    if expr.kind == HIR_EXPR_VAR && expr.binding.slot >= 0 {
+        let mut i = 0
+        while i < a.slice_loans.len() {
+            let loan = a.slice_loans.index_get(i)
+            if loan.view.slot == expr.binding.slot { return loan.owner }
+            i += 1
+        }
+        return HirBindingId { slot: -1 }
+    }
+    if expr.kind == HIR_EXPR_STRUCT || expr.kind == HIR_EXPR_ENUM {
+        let mut i = 0
+        while i < expr.args.len() {
+            let found = hir_modal_expr_slice_owner(a, expr.args.index_get(i))
+            if found.slot >= 0 { return found }
+            i += 1
+        }
+        return HirBindingId { slot: -1 }
+    }
+    if expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX || expr.kind == HIR_EXPR_CAST {
+        return hir_modal_expr_slice_owner(a, expr.operand)
+    }
+    return HirBindingId { slot: -1 }
+}
+
+fn hir_modal_expr_reads_binding(a: HirModalAnalysis, id: HirExprId, target: i64) -> bool {
+    if id.slot < 0 { return false }
+    let expr = a.hir.exprs.index_get(id.slot)
+    if expr.kind == HIR_EXPR_VAR && expr.binding.slot == target { return true }
+    if hir_modal_expr_reads_binding(a, expr.operand, target) { return true }
+    if hir_modal_expr_reads_binding(a, expr.right, target) { return true }
+    let mut i = 0
+    while i < expr.args.len() {
+        if hir_modal_expr_reads_binding(a, expr.args.index_get(i), target) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn hir_modal_check_slice_reads_after_move(a: HirModalAnalysis, id: HirExprId) {
+    if id.slot < 0 || a.slice_loans.len() == 0 { return }
+    let expr = a.hir.exprs.index_get(id.slot)
+    if expr.kind == HIR_EXPR_VAR && expr.binding.slot >= 0 {
+        let mut i = 0
+        while i < a.slice_loans.len() {
+            let loan = a.slice_loans.index_get(i)
+            if loan.view.slot == expr.binding.slot && loan.owner_moved {
+                hir_diagnose(a.diagnostics, "E0208", expr.span_pos,
+                    "use of `.as_slice()` view after its source `@unique` owner was moved",
+                    "owner moved at " + i64_text(loan.move_pos))
+                return
+            }
+            i += 1
+        }
+        return
+    }
+    hir_modal_check_slice_reads_after_move(a, expr.operand)
+    hir_modal_check_slice_reads_after_move(a, expr.right)
+    let mut i = 0
+    while i < expr.args.len() {
+        hir_modal_check_slice_reads_after_move(a, expr.args.index_get(i))
+        i += 1
+    }
+}
+
+fn hir_modal_check_slice_owner_move(a: HirModalAnalysis, id: HirExprId, pos: i64) {
+    if id.slot < 0 || a.slice_loans.len() == 0 { return }
+    let expr = a.hir.exprs.index_get(id.slot)
+    let moved_var = if expr.kind == HIR_EXPR_MOVE && expr.operand.slot >= 0 {
+        a.hir.exprs.index_get(expr.operand.slot)
+    } else {
+        expr
+    }
+    if moved_var.kind != HIR_EXPR_VAR || moved_var.binding.slot < 0 { return }
+    let mut i = 0
+    while i < a.slice_loans.len() {
+        let mut loan = a.slice_loans.index_get(i)
+        if loan.owner.slot == moved_var.binding.slot && !loan.owner_moved {
+            loan.owner_moved = true
+            loan.move_pos = pos
+            let _set = a.slice_loans.set(i, loan)
+            hir_diagnose(a.diagnostics, "E0707", pos,
+                "cannot move `@unique` owner while `.as_slice()` borrow is active",
+                "borrowed at " + i64_text(loan.borrow_pos))
+        }
+        i += 1
+    }
+}
+
+fn hir_modal_check_slice_escape(a: HirModalAnalysis, id: HirExprId, pos: i64, reason: String) {
+    if id.slot < 0 { return }
+    let owner = hir_modal_expr_slice_owner(a, id)
+    if owner.slot >= 0 {
+        hir_diagnose(a.diagnostics, "E0707", pos,
+            "`.as_slice()` view cannot escape its source `@unique` owner",
+            reason)
+    }
+}
+
 fn hir_verify_modal(hir: HirModule, func: HirFn, cfg: HirCfg, reachable: i64, out: Vec[HirDiagnostic]) {
     let a = HirModalAnalysis {
         hir: hir, func: func, cfg: cfg, diagnostics: out,
         visiting: hir_cfg_vector(hir.types.rows.len(), 0), declarations: Vec[Vec[i64]].new(),
+        slice_loans: Vec[HirSliceLoan].new(),
     }
     let mut i = 0
     while i < func.bindings.len() {
@@ -791,13 +957,40 @@ fn hir_verify_modal(hir: HirModule, func: HirFn, cfg: HirCfg, reachable: i64, ou
             while j < block.ops.len() {
                 let op = block.ops.index_get(j)
                 if op.kind == HIR_CFG_EVAL {
+                    hir_modal_check_slice_reads_after_move(a, op.expr)
                     hir_modal_verify_expr(a, block.scope, op.expr)
+                    let ev = hir.exprs.index_get(op.expr.slot)
+                    if ev.kind == HIR_EXPR_MOVE || ev.intrinsic == HIR_INTRINSIC_DESTROY || hir_consumes_receiver(hir, ev) {
+                        hir_modal_check_slice_owner_move(a, ev.operand, ev.span_pos)
+                    }
+                    if ev.may_cancel && a.slice_loans.len() > 0 {
+                        let mut k = 0
+                        while k < a.slice_loans.len() {
+                            let loan = a.slice_loans.index_get(k)
+                            if !loan.owner_moved {
+                                hir_diagnose(out, "E0707", ev.span_pos,
+                                    "`.as_slice()` view cannot stay live across a suspend point",
+                                    "borrowed at " + i64_text(loan.borrow_pos))
+                            }
+                            k += 1
+                        }
+                    }
                 } else if op.kind == HIR_CFG_INIT && op.expr.slot >= 0 {
+                    hir_modal_check_slice_reads_after_move(a, op.expr)
                     let local = func.bindings.index_get(op.binding.slot)
                     hir_modal_coerce(a, hir_modal_value(a, block.scope, op.expr), local.type_id, op.pos)
+                    if hir_modal_type_contains_slice(hir.types, local.type_id, a.visiting) {
+                        let owner = hir_modal_expr_slice_owner(a, op.expr)
+                        if owner.slot >= 0 {
+                            a.slice_loans.push(HirSliceLoan {
+                                owner: owner, view: op.binding, borrow_pos: op.pos,
+                            })
+                        }
+                    }
                 } else if op.kind == HIR_CFG_STATEMENT {
                     let stmt = hir.stmts.index_get(op.stmt.slot)
                     if stmt.kind == HIR_STMT_ASSIGN || stmt.kind == HIR_STMT_FIELD_ASSIGN {
+                        hir_modal_check_slice_reads_after_move(a, stmt.value)
                         hir_modal_write(a, block.scope, stmt)
                     }
                 }
@@ -819,5 +1012,7 @@ fn hir_verify_modal(hir: HirModule, func: HirFn, cfg: HirCfg, reachable: i64, ou
         a.declarations.index_get(i).drop()
         i += 1
     }
+    let loans = a.slice_loans
     a.declarations.drop()
+    loans.drop()
 }

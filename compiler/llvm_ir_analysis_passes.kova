@@ -4,7 +4,7 @@ import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import llvm_kir_parse.{LkpModule, LkpOperand, LkpInst, lkp_display_type}
 import std.collections.{HashKey, HashMap, HashSet, Vec}
 import std.fmt.{Buf, fmt_i64}
-import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with}
+import std.text.{byte_at, byte_len, byte_slice, contains, ends_with, starts_with}
 
 import llvm_ir_analysis_types
 import llvm_ir_analysis_manager
@@ -768,4 +768,146 @@ pub fn lia_module_from_kir(kir: LkpModule) -> LiaModule {
         })
     }
     return module
+}
+
+// ---------------------------------------------------------------------------
+// KOV-1522: LLVM 23 !invariant.load strict whitelist, zero structured C-TBAA,
+// and 0-instruction provenance-laundering modal barriers.
+// ---------------------------------------------------------------------------
+
+pub enum LiaInvariantLoadKind {
+    RodataGlobal,
+    DynVtable,
+    HeapPayload,
+    ThawablePayload,
+    StackSlot,
+    Unknown,
+}
+
+pub enum LiaModalBarrierKind {
+    Freeze,
+    Thaw,
+}
+
+pub enum LiaPointerProvenance {
+    LiveBackingPointer,
+    IntegerAddress,
+    AllocIdReconstruction,
+    Unknown,
+}
+
+pub struct LiaBarrierPlan {
+    pub valid: bool,
+    pub zero_instruction_asm: String,
+    pub memory_attr: String,
+    pub alias_scope_domain: String,
+    pub alias_scope_name: String,
+    pub epoch_id: i64,
+}
+
+pub struct LiaIrContractAudit {
+    pub has_illegal_invariant_load: bool,
+    pub has_unpaired_invariant_intrinsic: bool,
+    pub has_structured_c_tbaa: bool,
+    pub uses_only_byte_tbaa: bool,
+}
+
+// Strict whitelist: only .rodata globals and dyn Trait vtables may carry !invariant.load.
+// Thawable containers (Block/SharedBuffer) and mounted heap payloads are strictly forbidden.
+pub fn lia_invariant_load_allowed(kind: LiaInvariantLoadKind) -> bool {
+    return match kind {
+        LiaInvariantLoadKind.RodataGlobal => true,
+        LiaInvariantLoadKind.DynVtable => true,
+        _ => false,
+    }
+}
+
+// Pointer provenance for FreezeBarrier / ThawBarrier must derive from a live
+// backing pointer; reconstructing provenance from an integer address or alloc_id is forbidden.
+pub fn lia_provenance_valid(provenance: LiaPointerProvenance) -> bool {
+    return match provenance {
+        LiaPointerProvenance.LiveBackingPointer => true,
+        _ => false,
+    }
+}
+
+// LLVM 23 parameter attribute formatter for MVS readonly + captures(none).
+pub fn lia_mvs_llvm23_param_attrs(contract: LiaMvsContract) -> String {
+    let mut out = ""
+    if contract.noalias { out += " noalias" }
+    if contract.nonnull { out += " nonnull" }
+    if contract.noundef { out += " noundef" }
+    if contract.readonly { out += " readonly" }
+    if contract.captures_none { out += " captures(none)" }
+    if contract.alignment > 1 { out += " align " + fmt_i64(builtin.bitcast[i64](contract.alignment)) }
+    if contract.dereferenceable_bytes > 0 {
+        out += " dereferenceable(" + fmt_i64(builtin.bitcast[i64](contract.dereferenceable_bytes)) + ")"
+    }
+    return out
+}
+
+// Plan a 0-CPU-instruction provenance-laundering barrier for FreezeBarrier / ThawBarrier
+// using memory(argmem: readwrite) and a fresh !alias.scope epoch domain.
+pub fn lia_plan_modal_barrier(kind: LiaModalBarrierKind, provenance: LiaPointerProvenance,
+                              epoch_id: i64) -> Result[LiaBarrierPlan, String] {
+    if !lia_provenance_valid(provenance) {
+        return Err("modal barrier requires a live backing pointer provenance")
+    }
+    if epoch_id < 0 {
+        return Err("modal barrier epoch_id must be non-negative")
+    }
+    let phase = match kind {
+        LiaModalBarrierKind.Freeze => "freeze",
+        LiaModalBarrierKind.Thaw => "thaw",
+    }
+    return Ok(LiaBarrierPlan {
+        valid: true,
+        zero_instruction_asm: "asm sideeffect \"\", \"=r,0\"",
+        memory_attr: "nounwind willreturn memory(argmem: readwrite)",
+        alias_scope_domain: "Keel modal epoch " + fmt_i64(epoch_id),
+        alias_scope_name: "Keel modal " + phase + " epoch " + fmt_i64(epoch_id),
+        epoch_id: epoch_id,
+    })
+}
+
+// Audit textual LLVM IR against the KOV-1522 aliasing and immutability contracts:
+// - zero illegal !invariant.load (only whitelisted vtable/rodata loads allowed)
+// - zero llvm.invariant.start / llvm.invariant.end intrinsics on thawable payloads
+// - zero structured C-TBAA nodes (only single catch-all byte TBAA "Keel memory" / "byte access")
+pub fn lia_audit_llvm_ir(ir: String) -> LiaIrContractAudit {
+    let mut illegal_invariant = false
+    let mut has_structured_tbaa = false
+    let mut has_tbaa = false
+    let mut inv_start_count: i64 = 0
+    let mut inv_end_count: i64 = 0
+    let total = byte_len(ir)
+    let mut line_start: i64 = 0
+    while line_start < total {
+        let mut line_end = line_start
+        while line_end < total && byte_at(ir, line_end) != 10 { line_end += 1 }
+        let line = byte_slice(ir, line_start, line_end)
+        if contains(line, "!invariant.load") {
+            // Only whitelisted dyn Trait vtable loads (tagged with immutable vtables or loading ptr from vtable)
+            // or explicit rodata globals may carry !invariant.load.
+            let is_vtable_or_rodata = contains(line, "load ptr, ptr ") || contains(line, "@.rodata")
+            if !is_vtable_or_rodata {
+                illegal_invariant = true
+            }
+        }
+        if contains(line, "llvm.invariant.start") { inv_start_count += 1 }
+        if contains(line, "llvm.invariant.end") { inv_end_count += 1 }
+        if contains(line, "!tbaa") { has_tbaa = true }
+        if contains(line, "!\"Simple C/C++ TBAA\"") || contains(line, "!\"omnipotent char\"") ||
+            contains(line, "!\"any pointer\"") || contains(line, "!\"long long\"") {
+            has_structured_tbaa = true
+        }
+        line_start = line_end + 1
+    }
+    let unpaired = inv_start_count != inv_end_count || inv_end_count > 0
+    return LiaIrContractAudit {
+        has_illegal_invariant_load: illegal_invariant,
+        has_unpaired_invariant_intrinsic: unpaired,
+        has_structured_c_tbaa: has_structured_tbaa,
+        uses_only_byte_tbaa: !has_structured_tbaa && (!has_tbaa || contains(ir, "!\"byte access\"")),
+    }
 }

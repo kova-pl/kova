@@ -1,7 +1,7 @@
 package stage1.pir.pir_validate
 
 import pir_model.{PirReadPools, PirPod, PirInst, PirError, PIR_NONE, PIR_SYMBOL, PIR_TYPE, PIR_LITERAL, PIR_VALUE, pir_index, pir_range}
-import pir_grammar.{PirSlot, PirResult, PirExtra, PirGrammar, pir_grammar, pir_extra_shape, pir_extra_slot}
+import pir_grammar.{PirSlot, PirResult, PirExtra, PirGrammar, pir_grammar, pir_extra_shape, pir_extra_slot, pir_is_modal_barrier, pir_flags_valid}
 
 fn operand_kind(module: PirReadPools, id: u32) -> u32 {
     if !pir_index(id, module.operands.len()) { return 0 }
@@ -140,10 +140,17 @@ fn validate_pod_budget(module: PirReadPools, pod: PirPod, remaining: i64) -> Res
             if count > remaining - used { return Err(PirError.TooLarge) }
             used += count
         }
-        if inst.flags != 0 || !optional_index(inst.span_id, pod.spans_len) ||
+        if !pir_flags_valid(inst.opcode, inst.flags) || !optional_index(inst.span_id, pod.spans_len) ||
             !optional_index(inst.scope_id, pod.scopes_len) || !result_valid(module, inst, grammar.result) ||
             !inst_operands_valid(module, inst, grammar) {
             return Err(PirError.InvalidRecord)
+        }
+        if pir_is_modal_barrier(inst.opcode) {
+            // Modal barriers must launder a live SSA backing pointer value (forbidding literal/alloc_id reconstruction)
+            // and branch to distinct success (op1) and failure (op2) CFG blocks.
+            if operand_kind(module, inst.op0) != PIR_VALUE || inst.op1 == inst.op2 {
+                return Err(PirError.InvalidRecord)
+            }
         }
         index += 1
     }
