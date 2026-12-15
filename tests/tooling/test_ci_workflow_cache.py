@@ -738,7 +738,7 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertFalse(any(step.get("id") == "prune-cas" for step in steps))
 
         macos = jobs["macos-arm64-build"]
-        self.assertEqual(macos["runs-on"], "macos-15")
+        self.assertIn("|| 'macos-15'", macos["runs-on"])
         self.assertNotIn("strategy", macos)
         self.assertNotIn("macos-arm64-tests", jobs)
         self.assertNotIn("macos-arm64-extras", jobs)

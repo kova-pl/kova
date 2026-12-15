@@ -274,11 +274,11 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertLess(names.index("Configure and build"), names.index(smoke["name"]))
         self.assertEqual(names.count(smoke["name"]), 1)
 
-    def test_macos_runner_allocation_is_one_build_plus_two_shards(self):
+    def test_macos_runner_allocation_keeps_fork_prs_on_hosted_runners(self):
         macos_jobs = {
             name: job
             for name, job in self.jobs.items()
-            if job.get("runs-on") == "macos-15"
+            if "macos-15" in job.get("runs-on", "")
         }
         self.assertEqual(set(macos_jobs), {"macos-arm64-build"})
         self.assertNotIn("macos-arm64-tests", self.jobs)
@@ -287,7 +287,12 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("macos-arm64-extras", self.text)
 
         build = macos_jobs["macos-arm64-build"]
-        self.assertEqual(build["runs-on"], "macos-15")
+        self.assertEqual(
+            build["runs-on"],
+            "${{ (github.event_name != 'pull_request' || "
+            "github.event.pull_request.head.repo.full_name == github.repository) && "
+            """fromJSON('["self-hosted", "macOS", "ARM64", "kova"]') || 'macos-15' }}""",
+        )
         self.assertEqual(build["timeout-minutes"], 120)
         self.assertNotIn("strategy", build)
 
