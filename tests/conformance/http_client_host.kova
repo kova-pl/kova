@@ -1,6 +1,15 @@
 package tests.conformance.http_client_host
 
-import std.http.{format_http_host}
+import std.bytes.bytesize.{ByteSize}
+import std.fmt.{fmt_i64}
+import std.http.{HttpClientConn, HttpErr, format_http_host}
+import std.net.{TcpStream, tcp_listen_loopback}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.text.{byte_len, contains}
+import std.time.{Deadline}
+import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream}
+
+extern "C" fn keel_env_get(name: String) -> String
 
 @test("Host omits only the default port for the active transport")
 fn test_host_ports() {
@@ -17,4 +26,90 @@ fn test_host_ipv6() {
     assert_eq(format_http_host("::1", 80, false) catch { "" }, "[::1]")
     assert_eq(format_http_host("::1", 8080, false) catch { "" }, "[::1]:8080")
     assert_eq(format_http_host("[::1]", 443, true) catch { "" }, "[::1]")
+}
+
+@test("malformed Host is rejected before TCP or TLS connection")
+fn test_host_validation() {
+    reject_host("")
+    reject_host("a\rb")
+    reject_host("a\nb")
+    reject_host("a b")
+    reject_host("a\tb")
+    reject_host("a\r\nX: bad")
+    reject_host("a\x7fb")
+}
+
+fn reject_host(host: String) {
+    assert(match HttpClientConn.connect_addr("127.0.0.1", host, 1) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+    assert(match HttpClientConn.connect_tls_addr("127.0.0.1", host, 1, TlsClientConfig.create("localhost")) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+}
+
+fn capture_host(peer: TcpStream, tls: Option[TlsStream], port: u16) -> Result[void, HttpErr] {
+    let mut head = ""
+    while !contains(head, "\r\n\r\n0\r\n\r\n") {
+        let bytes = match tls {
+            Some(stream) => stream.recv_bytes(ByteSize.b(1024)) catch error { return Err(HttpErr.Tls(error)) },
+            None => peer.recv_bytes(ByteSize.b(1024)) catch error { return Err(HttpErr.Network(error)) },
+        }
+        defer bytes.drop()
+        if bytes.is_empty() || byte_len(head) > 8192 { return Err(HttpErr.Incomplete) }
+        head = head + (bytes.to_str() catch { return Err(HttpErr.Malformed) })
+    }
+    assert(contains(head, "\r\nHost: api.example.com:" + fmt_i64(builtin.to[i64](port)) + "\r\n"))
+    return Ok(void)
+}
+
+fn pinned_exchange(secure: bool, ca: String, cert: String, key: String) -> Result[void, HttpErr] {
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let port = listener.port
+    let deadline = monotonic_now_ns() + 5000000000
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.at_ns(deadline))
+    defer scope.destroy()
+    scope.spawn(move || {
+        let mut peer = listener.accept() catch { assert(false); return }
+        if secure {
+            let config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline }
+            let tls = TlsStream.accept(peer, config) catch { peer.close(); assert(false); return }
+            defer tls.abort()
+            assert(capture_host(peer, Some(tls), port).is_ok())
+        } else {
+            defer peer.close()
+            assert(capture_host(peer, None, port).is_ok())
+        }
+    }) catch { return Err(HttpErr.Incomplete) }
+    // The localhost certificate verifies the configured identity independently of Host and the IP.
+    let config = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline }
+    let client = if secure {
+        try HttpClientConn.connect_tls_addr("127.0.0.1", "api.example.com", port, config)
+    } else {
+        try HttpClientConn.connect_addr("127.0.0.1", "api.example.com", port)
+    }
+    defer client.close()
+    let mut writer = try client.begin_chunked_request(.Post, "/", "")
+    try writer.finish()
+    assert(scope.join().is_ok())
+    return Ok(void)
+}
+
+@test("pinned TCP destination preserves the virtual host on the wire")
+fn test_pinned_http() {
+    assert(pinned_exchange(false, "", "", "").is_ok())
+}
+
+@test("pinned TLS destination preserves Host and the configured peer identity")
+fn test_pinned_https() {
+    let ca = unsafe { keel_env_get("KEEL_HTTP_TLS_CA") }
+    let cert = unsafe { keel_env_get("KEEL_HTTP_TLS_CERT") }
+    let key = unsafe { keel_env_get("KEEL_HTTP_TLS_KEY") }
+    if ca == "" || cert == "" || key == "" { return }
+    assert(pinned_exchange(true, ca, cert, key).is_ok())
 }
