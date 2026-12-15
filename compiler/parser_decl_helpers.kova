@@ -44,8 +44,8 @@ import parser_runtime_support
 // Declaration, field, builder, specialization and pattern helpers.
 
 fn record_must_use_site(st: CompilerState, pos: i64) {
-    if st_slot(st, ST_STRUCTURED_OUTPUT) == 0 { return }
-    let _pos: i64 = ivec_push(st_slot(st, ST_MUST_USE_SITES), pos)
+    if build_plan_of(st).structured_output == 0 { return }
+    let _pos: i64 = ivec_push(lint_state_of(st).must_use_sites, pos)
 }
 
 fn tuple_index_segments(field: String) -> i64 {
@@ -69,14 +69,14 @@ fn continues_projection(st: CompilerState) -> bool {
 }
 
 fn projection_capability(st: CompilerState, ty: i64) -> i64 {
-    let view = st_slot(st, ST_PROJECTION_VIEW)
+    let view = loan_facts_of(st).projection_view
     return if view != HIR_REF_NONE { view } else { managed_ref_kind(st, ty) }
 }
 
 fn parse_field(st: CompilerState, base: String) -> String {
     let receiver = get_last_ty(st)
     let view = projection_capability(st, receiver)
-    let projection = st_slot(st, ST_PROJECTION_PLACE)
+    let projection = loan_facts_of(st).projection_place
     let ty: i64 = pointee_type(st, receiver)
     let pos: i64 = cur_pos(st)
     let field: String = peek_text(st)
@@ -149,14 +149,14 @@ fn parse_field(st: CompilerState, base: String) -> String {
     }
     check_named_type_access(st, pos, ty)
     let field_info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
-    if st_slot(st, ST_EXPRESSION_SENSITIVITY) == 1 && sensitive_member(st, ty, index) {
+    if body_frame_of(st).expression_sensitivity == 1 && sensitive_member(st, ty, index) {
         mark_sensitive_expression(st)
     }
     record_reference(st, pos, field, ivec_get(field_info, 0), field, "field",
         ivec_get(member_types(st, ty), index))
     let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
     if !same_package(st, token_package(st, pos), owner) && !has_decl_flag(ivec_get(ivec_get(aggregate_entry(st, ty), 8), index), 16) {
-        report_error_at(st, pos, "E0212", "cannot access private field `" + field + "` on `" + aggregate_name(st, ty) + "` from package `" + svec_get(st_slot(st, ST_MODULE_PACKAGES), owner) + "`")
+        report_error_at(st, pos, "E0212", "cannot access private field `" + field + "` on `" + aggregate_name(st, ty) + "` from package `" + svec_get(source_snapshot_of(st).module_packages, owner) + "`")
     }
     let member = ivec_get(member_types(st, ty), index)
     let qualifier = managed_ref_kind(st, member)
@@ -164,7 +164,7 @@ fn parse_field(st: CompilerState, base: String) -> String {
     if projection != 0 && qualifier == HIR_REF_NONE {
         let _field = ivec_push(projection, pos)
         let _type = ivec_push(projection, member)
-        st_set_slot(st, ST_PROJECTION_PLACE, projection)
+        state_set_projection_place(st, projection)
     }
     let projected = "(field " + base + " " + field + " " + i64_text(index) + ")"
     return hir_frontend_field(st, projected, get_last_ty(st), base, field, index)
@@ -195,8 +195,8 @@ fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, na
         mangle_type(st, symbol, ty)
         let intrinsic = buf_as_str(symbol)
         let declaration = "EXT " + intrinsic + " " + ty_to_kir(st, result) + " " + ty_to_kir(st, ty)
-        if find_member_name(st_slot(st, ST_CLOSURE_FUNCTIONS), declaration) < 0 {
-            let _entry = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), declaration)
+        if find_member_name(closure_table_of(st).closure_functions, declaration) < 0 {
+            let _entry = svec_push(closure_table_of(st).closure_functions, declaration)
         }
         set_last_ty(st, result)
         return "(call " + intrinsic + " " + receiver + ")"
@@ -243,16 +243,16 @@ fn validate_container_method(st: CompilerState, pos: i64, id: i64, name: String,
             i64_text(arity - 1) + " argument(s) and a self receiver")
         return false
     }
-    let flags: i64 = ivec_get(st_slot(st, ST_FN_FLAGS), id)
+    let flags: i64 = ivec_get(decl_table_of(st).fn_flags, id)
     check_named_type_access(st, pos, owner)
-    check_decl_access(st, pos, ivec_get(st_slot(st, ST_FN_POSITIONS), id), flags, "method", "call")
+    check_decl_access(st, pos, ivec_get(decl_table_of(st).fn_positions, id), flags, "method", "call")
     check_resolved_call_effects(st, pos, id, name, declared_effect_mask(flags), false)
     warn_deprecated_call(st, pos, id, name)
     return true
 }
 
 fn container_mut_receiver(st: CompilerState, id: i64) -> bool {
-    return ivec_get(ivec_get(st_slot(st, ST_FN_PARAM_MUT), id), 0) != 0
+    return ivec_get(ivec_get(decl_table_of(st).fn_param_mut, id), 0) != 0
 }
 
 fn receiver_starts_with_binding(value: String) -> bool {
@@ -326,14 +326,14 @@ fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: Str
     if qualifier == HIR_REF_MUT || root == HIR_REF_MUT || !receiver_starts_with_binding(value) { return }
     if !receiver_place_mutable(st, value) {
         let binding = operand_binding(st, value, true)
-        let owner = if binding >= 0 { token_text(st, ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)) } else { "owner" }
+        let owner = if binding >= 0 { token_text(st, ivec_get(local_table_of(st).var_positions, binding)) } else { "owner" }
         report_error_at(st, pos, "E0203", "`mut self` method `" + name +
             "` requires a mutable receiver; declare `let mut " + owner + "` or pass `mut " + owner + "`")
     }
 }
 
 fn container_call(st: CompilerState, id: i64, receiver: String, args: String) -> String {
-    let mut name: String = svec_get(st_slot(st, ST_FN_NAMES), id)
+    let mut name: String = svec_get(decl_table_of(st).fn_names, id)
     if container_mut_receiver(st, id) { name = name + ".$place" }
     return "(call " + name + " " + receiver + args + ")"
 }
@@ -371,7 +371,7 @@ fn raw_dereference(st: CompilerState, pos: i64, operand: String, writing: bool) 
         set_last_ty(st, -1)
         return "(void)"
     }
-    if st_slot(st, ST_UNSAFE_DEPTH) == 0 {
+    if body_frame_of(st).unsafe_depth == 0 {
         report_error_at(st, pos, "E0223", "raw pointer dereference requires an unsafe block")
     }
     if writing && !raw_pointer_mutable(st, pointer) {
@@ -651,14 +651,14 @@ fn lower_pattern_match(plans: i64, arms: i64, result_type: String, value_mode: b
 }
 
 fn validate_mem_operation(st: CompilerState, pos: i64, id: i64) -> void {
-    if raw_mem_operation(st, id) && st_slot(st, ST_UNSAFE_DEPTH) == 0 {
+    if raw_mem_operation(st, id) && body_frame_of(st).unsafe_depth == 0 {
         report_error_at(st, pos, "E0223", "reclaiming manager storage requires an unsafe block and no live allocations or aliases")
     }
 }
 
 fn validate_extern_call(st: CompilerState, pos: i64, flags: i64, name: String) {
     if !is_extern_c(flags) { return }
-    if st_slot(st, ST_UNSAFE_DEPTH) == 0 {
+    if body_frame_of(st).unsafe_depth == 0 {
         report_error_at(st, pos, "E0224", "calling extern C function `" + name + "` requires an unsafe block")
     }
 }
@@ -699,32 +699,32 @@ fn specialize_function(st: CompilerState, pos: i64, name: String, template: i64,
         return existing
     }
     record_trait_bounds(st, pos, parameters, args)
-    let depth: i64 = st_slot(st, ST_FN_SPECIALIZATION_DEPTH)
+    let depth: i64 = specialization_queue_of(st).fn_specialization_depth
     if depth == 128 {
         report_error_at(st, pos, "E0202", "function specialization is recursively expanding")
         return -1
     }
     let saved: i64 = cur_pos(st)
-    let old_parameters: i64 = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
-    let old_args: i64 = st_slot(st, ST_ACTIVE_TYPE_ARGS)
+    let old_parameters: i64 = instantiation_frame_of(st).active_type_params
+    let old_args: i64 = instantiation_frame_of(st).active_type_args
     set_pos(st, ivec_get(template, 2))
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, args)
+    state_set_active_type_params(st, parameters)
+    state_set_active_type_args(st, args)
     let signature: i64 = read_signature(st, false, owner)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, old_parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, old_args)
+    state_set_active_type_params(st, old_parameters)
+    state_set_active_type_args(st, old_args)
     set_pos(st, saved)
     if signature == 0 {
         return -1
     }
-    let saved_scope: i64 = st_slot(st, ST_POLICY_SCOPE)
-    st_set_slot(st, ST_POLICY_SCOPE, ivec_get(template, 7))
+    let saved_scope: i64 = body_frame_of(st).policy_scope
+    state_set_policy_scope(st, ivec_get(template, 7))
     // Ordinary templates do not belong to the caller's trait implementation.
-    let caller_impl = st_slot(st, ST_ACTIVE_IMPL)
-    st_set_slot(st, ST_ACTIVE_IMPL, 0)
+    let caller_impl = instantiation_frame_of(st).active_impl
+    state_set_active_impl(st, 0)
     let specialized: i64 = register_signature(st, ivec_get(template, 0), mangled, signature, parameters, args, depth + 1, ivec_get(template, 6))
-    st_set_slot(st, ST_ACTIVE_IMPL, caller_impl)
-    st_set_slot(st, ST_POLICY_SCOPE, saved_scope)
+    state_set_active_impl(st, caller_impl)
+    state_set_policy_scope(st, saved_scope)
     return specialized
 }
 
@@ -780,7 +780,7 @@ fn format_template_call(st: CompilerState, pos: i64, ty: i64, operands: i64, nam
     let value: String = svec_get(values, index)
     let method: i64 = container_method(st, pos, value, owner, name)
     if method < 0 || !has_receiver(st, method) || ivec_len(fn_param_types(st, method)) != 1 ||
-        fn_ret(st, method) != 1 || container_mut_receiver(st, method) || receiver_moves(ivec_get(st_slot(st, ST_FN_MOVES), method)) {
+        fn_ret(st, method) != 1 || container_mut_receiver(st, method) || receiver_moves(ivec_get(decl_table_of(st).fn_moves, method)) {
         return ty
     }
     let _ok: bool = validate_container_method(st, pos, method, name, owner, 1)
@@ -790,7 +790,7 @@ fn format_template_call(st: CompilerState, pos: i64, ty: i64, operands: i64, nam
 }
 
 fn builder_assign(st: CompilerState, pos: i64, builder: i64, owner: i64, depth: i64, field: i64, value: String) {
-    if st_slot(st, ST_SCOPE_DEPTH) != depth {
+    if body_frame_of(st).scope_depth != depth {
         report_error_at(st, pos, "E0816",
             "builder field `" + svec_get(member_names(st, owner), field) +
             "` must be initialized in the builder's enclosing block")
@@ -802,11 +802,11 @@ fn builder_assign(st: CompilerState, pos: i64, builder: i64, owner: i64, depth: 
         let name: String = var_kir_name(st, id)
         if meta_binding_index(st, slot, 6) == 0 {
             emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, meta_field_type(st, owner, field)) + " " + value)
-            ivec_set(st_slot(st, ST_ARRAY_ACCESSORS), meta_binding_slot(st, slot, 6), 1)
+            ivec_set(helper_needs_of(st).array_accessors, meta_binding_slot(st, slot, 6), 1)
         } else {
             emit_stmt(st, "SET", "set", " (var " + name + ") " + value)
         }
-        ivec_set(st_slot(st, ST_ARRAY_ACCESSORS), meta_binding_slot(st, slot, 5), 1)
+        ivec_set(helper_needs_of(st).array_accessors, meta_binding_slot(st, slot, 5), 1)
         return
     }
     let name: String = "__keel_bld_" + i64_text(builder) + "_f" + i64_text(field)
@@ -885,7 +885,7 @@ fn parse_builder_decl(st: CompilerState, name_pos: i64, annotated: i64) {
         report_error_at(st, name_pos, "E0202", "builder binding type does not match meta.builder")
     }
     meta_record_reflection(st, ty)
-    meta_binding_push(st, name_pos, META_BUILDER, name_pos, ty, st_slot(st, ST_SCOPE_DEPTH), 0)
+    meta_binding_push(st, name_pos, META_BUILDER, name_pos, ty, body_frame_of(st).scope_depth, 0)
     let names: i64 = member_names(st, ty)
     let types: i64 = member_types(st, ty)
     let mut i: i64 = 0
@@ -899,7 +899,7 @@ fn parse_builder_decl(st: CompilerState, name_pos: i64, annotated: i64) {
         }
         let id: i64 = meta_reg_local(st, name_pos, local, ivec_get(types, i), 1)
         let slot: i64 = meta_binding_push(st, 0, META_BUILDER_LOCAL, name_pos, i, id, 0)
-        ivec_set(st_slot(st, ST_ARRAY_ACCESSORS), meta_binding_slot(st, slot, 6), emitted)
+        ivec_set(helper_needs_of(st).array_accessors, meta_binding_slot(st, slot, 6), emitted)
         i += 1
     }
     set_last_ty(st, ty)

@@ -23,16 +23,16 @@ fn parse_spawn_operand(st: CompilerState, signature: i64, permitted: bool) -> St
     if kind != 16 && kind != 124 {
         return parse_expected(st, signature)
     }
-    let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, signature)
+    let expected: i64 = body_frame_of(st).expected_expr_ty
+    state_set_expected_expr_ty(st, signature)
     if offset != 0 { advance(st) }
     let value: String = parse_closure_with_policy(st, true, false, permitted)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, expected)
+    state_set_expected_expr_ty(st, expected)
     return value
 }
 
 fn check_spawn_buffer_capture(st: CompilerState, pos: i64, binding: i64, ty: i64) {
-    if ivec_get(st_slot(st, ST_VAR_ISLAND_ORIGINS), binding) != 0 &&
+    if ivec_get(region_facts_of(st).var_island_origins, binding) != 0 &&
         (frontend_hir_type_facts(st, ty) & HIR_MODAL_BUFFER) != 0 {
         report_error_at(st, pos, "E0908", "spawn cannot capture an island-bound buffer; evacuate it first")
     }
@@ -42,10 +42,10 @@ fn check_spawn_buffer_capture(st: CompilerState, pos: i64, binding: i64, ty: i64
 // caller's cleanup records. The caller's records are disarmed at commit.
 fn own_spawn_capture(st: CompilerState, binding: i64) {
     if !type_is_unique(st, var_type(st, binding)) { return }
-    let graph = st_slot(st, ST_MOVE_FLOW)
+    let graph = move_graph_of(st).move_flow
     let tracked = ivec_get(graph, 2)
     let obligations = ivec_get(graph, 8)
-    let pos = ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)
+    let pos = ivec_get(local_table_of(st).var_positions, binding)
     let mut i = 0
     while i < ivec_len(tracked) {
         if ivec_get(tracked, i) == pos {
@@ -77,19 +77,19 @@ fn spawn_payload_matches(st: CompilerState, owner: i64, ty: i64, has_env: bool) 
 
 fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, receiver: String, method: i64,
                     permitted: bool) -> String {
-    let flags: i64 = ivec_get(st_slot(st, ST_FN_FLAGS), method)
-    check_decl_access(st, pos, ivec_get(st_slot(st, ST_FN_POSITIONS), method), flags, "method", "call")
+    let flags: i64 = ivec_get(decl_table_of(st).fn_flags, method)
+    check_decl_access(st, pos, ivec_get(decl_table_of(st).fn_positions, method), flags, "method", "call")
     let method_name = if permitted { "spawn_with_permit" } else { "spawn" }
     check_resolved_call_effects(st, pos, method, method_name, declared_effect_mask(flags), false)
-    if permitted && st_slot(st, ST_GUARD_DEPTH) > 0 {
+    if permitted && body_frame_of(st).guard_depth > 0 {
         report_error_at(st, pos, "E0845", "match guard cannot commit a spawn permit")
     }
     let limited = aggregate_base_name(st, owner) == "LimitMgr"
     let handle: i64 = lookup_member(st, owner, "handle")
     let arg_pos: i64 = cur_pos(st)
     let signature: i64 = function_type(st, pos, ivec_new(), 3, 0)
-    let mode: i64 = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let mode: i64 = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let saved: i64 = begin_capture(st)
     let manager: String = temporary_value(st, receiver_ty, receiver)
     let value: String = parse_spawn_operand(st, signature, permitted)
@@ -109,7 +109,7 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
         report_error_at(st, arg_pos, "E0202", "spawn permit payload type must match the callable's captures in order of first use")
         valid = false
     }
-    if has_env && (modal_package(st, pos) || st_slot(st, ST_ISLAND_FRAME) != 0) {
+    if has_env && (modal_package(st, pos) || region_facts_of(st).island_frame != 0) {
         let captures = member_types(st, ty)
         let mut i = 2
         while i < ivec_len(captures) {
@@ -160,7 +160,7 @@ fn parse_spawn_call(st: CompilerState, pos: i64, owner: i64, receiver_ty: i64, r
         }
     }
     let body: String = end_capture(st, saved)
-    st_set_slot(st, ST_INLINE_MODE, mode)
+    state_set_inline_mode(st, mode)
     let ret: i64 = fn_ret(st, method)
     set_last_ty(st, ret)
     return "(with_expr " + ty_to_kir(st, ret) + " none " + kir_block(body, call) + ")"
@@ -211,7 +211,7 @@ fn emit_spawn_trampoline(st: CompilerState, ty: i64, scoped: bool, permitted: bo
     } else {
         body = body + "(INVOKE " + value + ")"
     }
-    let _declaration: i64 = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), body + ret + "\nENDFN")
+    let _declaration: i64 = svec_push(closure_table_of(st).closure_functions, body + ret + "\nENDFN")
     return name
 }
 
@@ -231,7 +231,7 @@ fn spawn_capture_destructor(st: CompilerState, pos: i64, ty: i64) -> i64 {
         report_error_at(st, pos, "E0910", "owned spawn capture requires a resource implementing Drop")
         return -1
     }
-    let _valid = validate_container_method(st, pos, id, token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id)), owner, 1)
+    let _valid = validate_container_method(st, pos, id, token_text(st, ivec_get(decl_table_of(st).fn_positions, id)), owner, 1)
     return id
 }
 
@@ -253,7 +253,7 @@ fn emit_spawn_permit_commit(st: CompilerState, pos: i64, ty: i64, value: String,
             i += 1
         }
     }
-    let _drop = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), body + "ENDFN")
+    let _drop = svec_push(closure_table_of(st).closure_functions, body + "ENDFN")
     let kir = ty_to_kir(st, ty)
     emit_stmt(st, "EXPR", "expr", " (PTR_STORE " + kir + " (call keel_vthread_spawn_permit_storage " + handle + ") (int 0) " + value + ")")
     let callback = "(FN_ADDR (fnptr:((i64)):(void)) "

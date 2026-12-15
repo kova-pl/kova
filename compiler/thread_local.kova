@@ -41,7 +41,7 @@ fn collect_thread_local(st: CompilerState, annotation: i64) -> bool {
     let mut destructor = ""
     if arg != arg_end {
         if arg + 3 != arg_end || token_text(st, arg) != "dtor" ||
-            ivec_get(st_slot(st, ST_TOK_KINDS), arg + 1) != TOK_COLON || ivec_get(st_slot(st, ST_TOK_KINDS), arg + 2) != TOK_IDENT {
+            ivec_get(token_buffer_of(st).tok_kinds, arg + 1) != TOK_COLON || ivec_get(token_buffer_of(st).tok_kinds, arg + 2) != TOK_IDENT {
             report_error_at(st, arg, "E0929", "`@thread_local` expects a single named `dtor: function` argument")
             return false
         }
@@ -83,9 +83,9 @@ fn tls_zero(st: CompilerState, value: ComptimeValue) -> bool {
 
 fn configure_thread_locals(st: CompilerState) {
     if st_thread_local_order(st).is_empty() { return }
-    let arch = svec_get(st_slot(st, ST_TARGET_CONFIG), 1)
-    let os = svec_get(st_slot(st, ST_TARGET_CONFIG), 0)
-    let triple = svec_get(st_slot(st, ST_TARGET_CONFIG), 3)
+    let arch = svec_get(target_info_of(st).target_config, 1)
+    let os = svec_get(target_info_of(st).target_config, 0)
+    let triple = svec_get(target_info_of(st).target_config, 3)
     let single_wasm = arch == "wasm32" && !contains(triple, "+atomics")
     let native = (arch == "x86_64" || arch == "aarch64") &&
         (os == "macos" || os == "linux" || os == "windows" || str_starts_with(os, "macosx"))
@@ -116,12 +116,12 @@ fn configure_thread_locals(st: CompilerState) {
         if declaration.destructor != "" {
             let name = local_package_name(st, pos, declaration.destructor, false)
             let id = lookup_fn(st, name)
-            let flags = if id >= 0 { ivec_get(st_slot(st, ST_FN_FLAGS), id) } else { 0 }
+            let flags = if id >= 0 { ivec_get(decl_table_of(st).fn_flags, id) } else { 0 }
             let params = if id >= 0 { fn_param_types(st, id) } else { 0 }
             if id < 0 || !declaration.mutable || !has_decl_flag(flags, 128) || is_extern_c(flags) ||
-                !same_package(st, token_package(st, pos), token_package(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id))) ||
+                !same_package(st, token_package(st, pos), token_package(st, ivec_get(decl_table_of(st).fn_positions, id))) ||
                 ivec_len(params) != 1 || ivec_get(params, 0) != declaration.pointer ||
-                ivec_get(st_slot(st, ST_FN_RETS), id) != TY_VOID {
+                ivec_get(decl_table_of(st).fn_rets, id) != TY_VOID {
                 report_error_at(st, pos, "E0929", "thread-local destructor must be a local `@no_suspend fn(*mut T) -> void`")
                 continue
             }
@@ -135,16 +135,16 @@ fn emit_thread_local_declarations(st: CompilerState) {
     for symbol in st_thread_local_order(st) {
         let declaration = st_thread_locals(st).get(symbol) ?? { continue }
         let destructor = if declaration.dtor_id < 0 { "-" }
-            else { kir_function_name(st, svec_get(st_slot(st, ST_FN_NAMES), declaration.dtor_id)) }
+            else { kir_function_name(st, svec_get(decl_table_of(st).fn_names, declaration.dtor_id)) }
         emit_line(st, "EXT " + symbol + " " + ty_to_kir(st, declaration.pointer))
         emit_line(st, "ATTR fn " + symbol + " thread_local " + destructor)
     }
 }
 
 fn tls_require_pinned(st: CompilerState, pos: i64) {
-    let id = st_slot(st, ST_CURRENT_FN_ID)
-    if id < 0 || !has_decl_flag(ivec_get(st_slot(st, ST_FN_FLAGS), id), 128) ||
-        st_slot(st, ST_EFFECT_SCOPE) != function_effect_node(st, id) {
+    let id = body_frame_of(st).current_fn_id
+    if id < 0 || !has_decl_flag(ivec_get(decl_table_of(st).fn_flags, id), 128) ||
+        body_frame_of(st).effect_scope != function_effect_node(st, id) {
         report_error_at(st, pos, "E0924", "thread-local address requires a `@no_suspend` function")
         return
     }
@@ -161,7 +161,7 @@ fn tls_is_destructor(st: CompilerState, id: i64) -> bool {
 
 fn validate_thread_local_effects(st: CompilerState) {
     for pin in st_thread_local_pins(st) {
-        let node = ivec_get(st_slot(st, ST_FN_EFFECT_NODES), pin.key)
+        let node = ivec_get(effect_graph_of(st).fn_effect_nodes, pin.key)
         if node > 0 && (st_effect_nodes(st).index_get(node - 1).mask & BODY_EFFECT_SUSPEND) != 0 {
             report_error_at(st, pin.value, "E0924", "thread-local address cannot cross a suspension point")
         }
@@ -169,7 +169,7 @@ fn validate_thread_local_effects(st: CompilerState) {
     for pair in st_thread_locals(st) {
         let declaration = pair.value
         if declaration.dtor_id < 0 { continue }
-        let node = ivec_get(st_slot(st, ST_FN_EFFECT_NODES), declaration.dtor_id)
+        let node = ivec_get(effect_graph_of(st).fn_effect_nodes, declaration.dtor_id)
         if node > 0 && (st_effect_nodes(st).index_get(node - 1).mask & BODY_EFFECT_SUSPEND) != 0 {
             report_error_at(st, declaration.pos, "E0929", "thread-local destructor may suspend")
         }

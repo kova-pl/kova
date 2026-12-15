@@ -210,8 +210,8 @@ fn bmeta_collect_const(st: CompilerState, owner: i64, entry: i64, consts: i64) {
 
 fn bmeta_collect_consts(st: CompilerState, owner: i64, consts: i64) {
     let mut i = 0
-    while i < ivec_len(st_slot(st, ST_COMPTIME_CONSTANTS)) {
-        bmeta_collect_const(st, owner, ivec_get(st_slot(st, ST_COMPTIME_CONSTANTS), i), consts)
+    while i < ivec_len(const_table_of(st).comptime_constants) {
+        bmeta_collect_const(st, owner, ivec_get(const_table_of(st).comptime_constants, i), consts)
         i += 1
     }
 }
@@ -310,8 +310,8 @@ fn canonical_bmeta_all(st: CompilerState, owner: i64, implementation: bool,
         ty += 1
     }
     let mut i = 0
-    while i < ivec_len(st_slot(st, ST_AGGREGATE_TEMPLATES)) {
-        let template = ivec_get(st_slot(st, ST_AGGREGATE_TEMPLATES), i)
+    while i < ivec_len(specialization_queue_of(st).aggregate_templates) {
+        let template = ivec_get(specialization_queue_of(st).aggregate_templates, i)
         bmeta_collect_type(st, owner, ivec_get(template, 5), ivec_get(template, 2), structs, contracts, enums, traits, layout_roots,
             fact_rows, Some(facts), -1, drop_types)
         i += 1
@@ -330,7 +330,7 @@ fn bmeta_lazy_imports(st: CompilerState, owner: String) -> String {
     while i < lazy_import_count(st) {
         let record = lazy_import_at(st, i)
         let path = bmeta_quote(record.path)
-        if str_eq(svec_get(st_slot(st, ST_MODULE_PACKAGES), record.module), owner) {
+        if str_eq(svec_get(source_snapshot_of(st).module_packages, record.module), owner) {
             let mut j = 0
             while j < svec_len(paths) && !str_eq(svec_get(paths, j), path) { j += 1 }
             if j == svec_len(paths) { bmeta_insert(paths, path) }
@@ -346,9 +346,9 @@ fn bmeta_private_layout(st: CompilerState, module: i64, drop_types: i64, qualifi
     let discard = svec_new()
     let roots = ivec_new()
     let mut i = 0
-    while i < ivec_len(aggregate_table(st)) + ivec_len(st_slot(st, ST_AGGREGATE_TEMPLATES)) {
+    while i < ivec_len(aggregate_table(st)) + ivec_len(specialization_queue_of(st).aggregate_templates) {
         let concrete = i < ivec_len(aggregate_table(st))
-        let template = if concrete { 0 } else { ivec_get(st_slot(st, ST_AGGREGATE_TEMPLATES), i - ivec_len(aggregate_table(st))) }
+        let template = if concrete { 0 } else { ivec_get(specialization_queue_of(st).aggregate_templates, i - ivec_len(aggregate_table(st))) }
         let entry = if concrete { ivec_get(aggregate_table(st), i) } else { ivec_get(template, 5) }
         let parameters = if concrete { 0 } else { ivec_get(template, 2) }
         let kind = ivec_get(entry, 1)
@@ -370,7 +370,7 @@ fn bmeta_private_layout(st: CompilerState, module: i64, drop_types: i64, qualifi
 
 fn bmeta_package_dependencies(st: CompilerState, module: i64, owners: i64) -> String {
     let paths = svec_new()
-    let owner = svec_get(st_slot(st, ST_MODULE_PACKAGES), module)
+    let owner = svec_get(source_snapshot_of(st).module_packages, module)
     let mut i = 0
     while i < svec_len(owners) {
         let dependency = svec_get(owners, i)
@@ -399,10 +399,10 @@ fn bmeta_package_dependencies(st: CompilerState, module: i64, owners: i64) -> St
 }
 
 fn canonical_bmeta_body(st: CompilerState, owner: i64, extensions: i64, implementation: bool) -> String {
-    let previous_dependencies = st_slot(st, ST_BMETA_DEPENDENCIES)
+    let previous_dependencies = metadata_builder_of(st).bmeta_dependencies
     let dependencies = if qualified_package(st, owner) { svec_new() } else { 0 }
-    st_set_slot(st, ST_BMETA_DEPENDENCIES, dependencies)
-    defer st_set_slot(st, ST_BMETA_DEPENDENCIES, previous_dependencies)
+    state_set_bmeta_dependencies(st, dependencies)
+    defer state_set_bmeta_dependencies(st, previous_dependencies)
     let aliases = svec_new()
     let structs = svec_new()
     let contracts = svec_new()
@@ -429,7 +429,7 @@ fn canonical_bmeta_body(st: CompilerState, owner: i64, extensions: i64, implemen
         method_contracts = svec_new()
         bmeta_collect_functions(st, owner, fn_contracts, method_contracts, false, layout_roots, 0, None)
     }
-    let mut extra: String = bmeta_lazy_imports(st, svec_get(st_slot(st, ST_MODULE_PACKAGES), owner))
+    let mut extra: String = bmeta_lazy_imports(st, svec_get(source_snapshot_of(st).module_packages, owner))
     extra = extra + helpers
     if dependencies != 0 { extra = extra + bmeta_package_dependencies(st, owner, dependencies) }
     if dependencies != 0 || ivec_len(drop_types) > 0 {
@@ -439,8 +439,8 @@ fn canonical_bmeta_body(st: CompilerState, owner: i64, extensions: i64, implemen
         extra = extra + bmeta_target_extension(st, owner)
     }
     let implementation_summary = bmeta_body_summary_for(st, owner)
-    let target = svec_get(st_slot(st, ST_TARGET_CONFIG), 3)
-    let name = svec_get(st_slot(st, ST_MODULE_PACKAGES), owner)
+    let target = svec_get(target_info_of(st).target_config, 3)
+    let name = svec_get(source_snapshot_of(st).module_packages, owner)
     extra = extra + bmeta_fact_section(fact_rows, name, bmeta_fact_target(st))
     return bmeta_body(st, name, aliases, structs, contracts, enums,
         traits, methods, functions, method_contracts, fn_contracts, impls, consts, private_fns,
@@ -458,10 +458,10 @@ fn canonical_bmeta(st: CompilerState) -> String {
     // Keep the executable closure out of the header and verify its binding at
     // import time, since the header may be distributed independently.
     let mut i = 0
-    while i < ivec_len(st_slot(st, ST_DECLARATIONS)) {
-        let id = ivec_get(ivec_get(st_slot(st, ST_DECLARATIONS), i), 0)
-        let pos = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
-        let flags = ivec_get(st_slot(st, ST_FN_FLAGS), id)
+    while i < ivec_len(decl_table_of(st).declarations) {
+        let id = ivec_get(ivec_get(decl_table_of(st).declarations, i), 0)
+        let pos = ivec_get(decl_table_of(st).fn_positions, id)
+        let flags = ivec_get(decl_table_of(st).fn_flags, id)
         if has_decl_flag(flags, 1024) && bmeta_is_export(st, 0, pos, flags) {
             let path = unsafe { host_bmeta_companion_path() }
             if !str_eq(path, "") {
@@ -481,10 +481,10 @@ fn canonical_bmeta(st: CompilerState) -> String {
 // target-layout extension stays out so a package's record
 // depends only on its own declarations.
 fn canonical_bmeta_for(st: CompilerState, owner: String) -> String {
-    if svec_len(st_slot(st, ST_MODULE_PACKAGES)) == 0 { return "" }
+    if svec_len(source_snapshot_of(st).module_packages) == 0 { return "" }
     let mut i = 0
-    while i < svec_len(st_slot(st, ST_MODULE_PACKAGES)) {
-        if str_eq(svec_get(st_slot(st, ST_MODULE_PACKAGES), i), owner) {
+    while i < svec_len(source_snapshot_of(st).module_packages) {
+        if str_eq(svec_get(source_snapshot_of(st).module_packages, i), owner) {
             return canonical_bmeta_with(st, i, 0, false)
         }
         i += 1
@@ -534,8 +534,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
         body_indexes.drop()
     }
     let mut i = 0
-    while i < svec_len(st_slot(st, ST_MODULE_PACKAGES)) {
-        let name = svec_get(st_slot(st, ST_MODULE_PACKAGES), i)
+    while i < svec_len(source_snapshot_of(st).module_packages) {
+        let name = svec_get(source_snapshot_of(st).module_packages, i)
         let mut bucket = find_member_name(names, name)
         if bucket < 0 {
             let _name = svec_push(names, name)
@@ -556,7 +556,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
             bucket = svec_len(names) - 1
         }
         let _b = ivec_push(module_bucket, bucket)
-        let file = svec_get(st_slot(st, ST_TOK_FILES), ivec_get(st_slot(st, ST_MODULE_STARTS), i))
+        let file = svec_get(token_buffer_of(st).tok_files, ivec_get(source_snapshot_of(st).module_starts, i))
         let bucket_files = ivec_get(files, bucket)
         if find_member_name(bucket_files, file) < 0 {
             let _file = svec_push(bucket_files, file)
@@ -581,8 +581,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
         ty += 1
     }
     i = 0
-    while i < ivec_len(st_slot(st, ST_AGGREGATE_TEMPLATES)) {
-        let template = ivec_get(st_slot(st, ST_AGGREGATE_TEMPLATES), i)
+    while i < ivec_len(specialization_queue_of(st).aggregate_templates) {
+        let template = ivec_get(specialization_queue_of(st).aggregate_templates, i)
         let entry = ivec_get(template, 5)
         let owner = token_package(st, ivec_get(entry, 0))
         if owner >= 0 {
@@ -595,8 +595,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     }
 
     i = 0
-    while i < ivec_len(st_slot(st, ST_TYPE_ALIASES)) {
-        let alias = ivec_get(st_slot(st, ST_TYPE_ALIASES), i)
+    while i < ivec_len(type_store_of(st).type_aliases) {
+        let alias = ivec_get(type_store_of(st).type_aliases, i)
         let owner = token_package(st, ivec_get(alias, 0))
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
@@ -606,12 +606,12 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     }
 
     i = 0
-    while i < ivec_len(st_slot(st, ST_DECLARATIONS)) {
-        let declaration = ivec_get(st_slot(st, ST_DECLARATIONS), i)
+    while i < ivec_len(decl_table_of(st).declarations) {
+        let declaration = ivec_get(decl_table_of(st).declarations, i)
         let id = ivec_get(declaration, 0)
         if ivec_get(declaration, 4) == 0 {
-            let pos = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
-            let flags = ivec_get(st_slot(st, ST_FN_FLAGS), id)
+            let pos = ivec_get(decl_table_of(st).fn_positions, id)
+            let flags = ivec_get(decl_table_of(st).fn_flags, id)
             let owner = token_package(st, pos)
             if owner >= 0 {
                 let bucket = ivec_get(module_bucket, owner)
@@ -629,8 +629,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
         i += 1
     }
     i = 0
-    while i < ivec_len(st_slot(st, ST_FN_TEMPLATES)) {
-        let template = ivec_get(st_slot(st, ST_FN_TEMPLATES), i)
+    while i < ivec_len(specialization_queue_of(st).fn_templates) {
+        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
         let pos = ivec_get(template, 0)
         let flags = ivec_get(template, 6)
         let owner = token_package(st, pos)
@@ -648,8 +648,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     }
 
     i = 0
-    while i < ivec_len(st_slot(st, ST_TRAIT_IMPLEMENTATIONS)) {
-        let entry = ivec_get(st_slot(st, ST_TRAIT_IMPLEMENTATIONS), i)
+    while i < ivec_len(impl_index_of(st).trait_implementations) {
+        let entry = ivec_get(impl_index_of(st).trait_implementations, i)
         let owner = token_package(st, ivec_get(entry, 0))
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
@@ -659,8 +659,8 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
         i += 1
     }
     i = 0
-    while i < ivec_len(st_slot(st, ST_COMPTIME_CONSTANTS)) {
-        let entry = ivec_get(st_slot(st, ST_COMPTIME_CONSTANTS), i)
+    while i < ivec_len(const_table_of(st).comptime_constants) {
+        let entry = ivec_get(const_table_of(st).comptime_constants, i)
         let owner = token_package(st, ivec_get(entry, 0))
         if owner >= 0 {
             let bucket = ivec_get(module_bucket, owner)
@@ -671,13 +671,13 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     }
 
     i = 0
-    while i < svec_len(st_slot(st, ST_FN_NAMES)) {
-        let pos = ivec_get(st_slot(st, ST_FN_POSITIONS), i)
+    while i < svec_len(decl_table_of(st).fn_names) {
+        let pos = ivec_get(decl_table_of(st).fn_positions, i)
         if pos >= 0 {
             let owner = token_package(st, pos)
             if owner >= 0 {
                 let bucket = ivec_get(module_bucket, owner)
-                let name = svec_get(st_slot(st, ST_FN_NAMES), i)
+                let name = svec_get(decl_table_of(st).fn_names, i)
                 let bucket_names = ivec_get(fn_names, bucket)
                 if !str_starts_with(name, "$closure.") && find_member_name(bucket_names, name) < 0 {
                     let _name = svec_push(bucket_names, name)
@@ -690,7 +690,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     let main_id = lookup_fn(st, "main")
     let mut main_bucket = -1
     if main_id >= 0 {
-        let pos = ivec_get(st_slot(st, ST_FN_POSITIONS), main_id)
+        let pos = ivec_get(decl_table_of(st).fn_positions, main_id)
         if pos >= 0 {
             let owner = token_package(st, pos)
             if owner >= 0 { main_bucket = ivec_get(module_bucket, owner) }
@@ -701,7 +701,7 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
     i = 0
     while i < svec_len(names) {
         let name = svec_get(names, i)
-        if st_flag(st, ST_EMIT_CGU_SOURCES) {
+        if (build_plan_of(st).emit_cgu_sources != 0) {
             let contract = bmeta_l1_contract(st, name, ivec_get(aliases, i), ivec_get(contracts, i),
                 ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
                 ivec_get(impls, i), ivec_get(consts, i))
@@ -712,14 +712,14 @@ fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: b
             }
         }
         if !store { i += 1; continue }
-        let qualified = sym_index_find(st_slot(st, ST_QUALIFIED_PACKAGES), name)
+        let qualified = sym_index_find(import_table_of(st).qualified_packages, name)
         let body = if qualified >= 0 { canonical_bmeta_body(st, qualified, 0, false) } else {
             let implementation_summary = bmeta_body_summary(st, body_indexes.index_get(i))
             bmeta_body(st, name, ivec_get(aliases, i), ivec_get(structs, i), ivec_get(contracts, i),
                 ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
                 ivec_get(methods, i), ivec_get(functions, i), ivec_get(impls, i),
                 ivec_get(consts, i), 0, 0, implementation_summary, bmeta_embedded_layout_digest(st, ivec_get(layout_roots, i)),
-                svec_get(st_slot(st, ST_TARGET_CONFIG), 3), false, bmeta_lazy_imports(st, name) +
+                svec_get(target_info_of(st).target_config, 3), false, bmeta_lazy_imports(st, name) +
                     bmeta_fact_section(ivec_get(fact_rows, i), name, fact_target))
         }
         let mut is_main = 0
@@ -806,10 +806,10 @@ fn validate_qualified_public_aggregate(st: CompilerState, entry: i64) {
 }
 
 fn validate_qualified_public_contracts(st: CompilerState) {
-    if ivec_get(st_slot(st, ST_QUALIFIED_PACKAGES), 1) == 0 { return }
+    if ivec_get(import_table_of(st).qualified_packages, 1) == 0 { return }
     let mut i = 0
-    while i < ivec_len(st_slot(st, ST_TYPE_ALIASES)) {
-        let alias = ivec_get(st_slot(st, ST_TYPE_ALIASES), i)
+    while i < ivec_len(type_store_of(st).type_aliases) {
+        let alias = ivec_get(type_store_of(st).type_aliases, i)
         let pos = ivec_get(alias, 0)
         if qualified_package(st, token_package(st, pos)) && has_decl_flag(ivec_get(alias, 3), 16) {
             public_contract_type(st, pos, ivec_get(alias, 5), sym_index_new())
@@ -817,16 +817,16 @@ fn validate_qualified_public_contracts(st: CompilerState) {
         i += 1
     }
     i = 0
-    while i < ivec_len(st_slot(st, ST_DECLARATIONS)) {
-        let declaration = ivec_get(st_slot(st, ST_DECLARATIONS), i)
+    while i < ivec_len(decl_table_of(st).declarations) {
+        let declaration = ivec_get(decl_table_of(st).declarations, i)
         let function = ivec_get(declaration, 0)
-        validate_qualified_public_signature(st, ivec_get(st_slot(st, ST_FN_POSITIONS), function),
-            ivec_get(st_slot(st, ST_FN_FLAGS), function), ivec_get(declaration, 1))
+        validate_qualified_public_signature(st, ivec_get(decl_table_of(st).fn_positions, function),
+            ivec_get(decl_table_of(st).fn_flags, function), ivec_get(declaration, 1))
         i += 1
     }
     i = 0
-    while i < ivec_len(st_slot(st, ST_FN_TEMPLATES)) {
-        let template = ivec_get(st_slot(st, ST_FN_TEMPLATES), i)
+    while i < ivec_len(specialization_queue_of(st).fn_templates) {
+        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
         validate_qualified_public_signature(st, ivec_get(template, 0), ivec_get(template, 6), ivec_get(template, 3))
         i += 1
     }
@@ -840,8 +840,8 @@ fn validate_qualified_public_contracts(st: CompilerState) {
         i += 1
     }
     i = 0
-    while i < ivec_len(st_slot(st, ST_AGGREGATE_TEMPLATES)) {
-        validate_qualified_public_aggregate(st, ivec_get(ivec_get(st_slot(st, ST_AGGREGATE_TEMPLATES), i), 5))
+    while i < ivec_len(specialization_queue_of(st).aggregate_templates) {
+        validate_qualified_public_aggregate(st, ivec_get(ivec_get(specialization_queue_of(st).aggregate_templates, i), 5))
         i += 1
     }
 }

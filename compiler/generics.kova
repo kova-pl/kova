@@ -9,11 +9,11 @@ import std.collections.{Vec}
 // Function templates hold a name, source signature, and type parameter tokens.
 // Their concrete declarations share the same emission queue as ordinary functions.
 fn lookup_function_template(st: CompilerState, name: String) -> i64 {
-    let names: i64 = st_slot(st, ST_FN_TEMPLATE_NAMES)
-    let index: i64 = st_slot(st, ST_FUNCTION_TEMPLATE_INDEX)
+    let names: i64 = specialization_queue_of(st).fn_template_names
+    let index: i64 = specialization_queue_of(st).function_template_index
     let mut i: i64 = ivec_get(index, 2)
     while i < svec_len(names) {
-        sym_index_insert(index, svec_get(names, i), ivec_get(st_slot(st, ST_FN_TEMPLATES), i))
+        sym_index_insert(index, svec_get(names, i), ivec_get(specialization_queue_of(st).fn_templates, i))
         i += 1
     }
     ivec_set(index, 2, i)
@@ -78,7 +78,7 @@ fn require_generic_arguments(st: CompilerState, pos: i64, params: i64, args: i64
 }
 
 fn active_type_argument(st: CompilerState, index: i64) -> i64 {
-    let args = st_slot(st, ST_ACTIVE_TYPE_ARGS)
+    let args = instantiation_frame_of(st).active_type_args
     if index < 0 || index >= ivec_len(args) { return -1 }
     return ivec_get(args, index)
 }
@@ -88,14 +88,14 @@ fn resolve_signature_type(st: CompilerState, pos: i64, parameters: i64, args: i6
         return -1
     }
     let saved: i64 = cur_pos(st)
-    let old_parameters: i64 = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
-    let old_args: i64 = st_slot(st, ST_ACTIVE_TYPE_ARGS)
+    let old_parameters: i64 = instantiation_frame_of(st).active_type_params
+    let old_args: i64 = instantiation_frame_of(st).active_type_args
     set_pos(st, pos)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, args)
+    state_set_active_type_params(st, parameters)
+    state_set_active_type_args(st, args)
     let ty: i64 = parse_type(st)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, old_parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, old_args)
+    state_set_active_type_params(st, old_parameters)
+    state_set_active_type_args(st, old_args)
     set_pos(st, saved)
     return ty
 }
@@ -104,7 +104,7 @@ fn bare_type_parameter(st: CompilerState, start: i64, end: i64) -> i64 {
     if start < 0 || end != start + 1 {
         return -1
     }
-    let parameters: i64 = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
+    let parameters: i64 = instantiation_frame_of(st).active_type_params
     let index: i64 = type_parameter_index(st, parameters, token_text(st, start))
     if index < 0 {
         return -1
@@ -114,7 +114,7 @@ fn bare_type_parameter(st: CompilerState, start: i64, end: i64) -> i64 {
 
 fn receiver_type_parameter(st: CompilerState, receiver: String) -> i64 {
     let binding = operand_binding(st, receiver, false)
-    return if binding >= 0 { ivec_get(st_slot(st, ST_VAR_TYPE_PARAMETERS), binding) } else { -1 }
+    return if binding >= 0 { ivec_get(local_table_of(st).var_type_parameters, binding) } else { -1 }
 }
 
 // Find the unique trait in `trait_ty`'s supertrait graph that declares
@@ -235,7 +235,7 @@ fn generic_definition_left_paren(st: CompilerState, close: i64) -> i64 {
     let mut depth = 1
     while depth > 0 && pos > 0 {
         pos -= 1
-        let kind = ivec_get(st_slot(st, ST_TOK_KINDS), pos)
+        let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
         if kind == TOK_RPAREN { depth += 1 }
         if kind == TOK_LPAREN { depth -= 1 }
     }
@@ -248,8 +248,8 @@ fn generic_definition_argument(st: CompilerState, start: i64, index: i64) -> i64
     let mut depth = 0
     let mut item = 0
     let mut first = true
-    while ivec_get(st_slot(st, ST_TOK_KINDS), pos) != TOK_EOF {
-        let kind = ivec_get(st_slot(st, ST_TOK_KINDS), pos)
+    while ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_EOF {
+        let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
         if depth == 0 && (kind == TOK_RPAREN || kind == TOK_RBRACKET) { break }
         if depth == 0 && first && item == index { return pos }
         first = depth == 0 && kind == TOK_COMMA
@@ -264,7 +264,7 @@ fn generic_definition_argument(st: CompilerState, start: i64, index: i64) -> i64
 fn generic_definition_field(st: CompilerState, type_pos: i64, field: String) -> i64 {
     if type_pos < 0 { return -1 }
     let aggregate = lookup_aggregate_template(st, token_text(st, type_pos))
-    if aggregate == 0 || ivec_get(st_slot(st, ST_TOK_KINDS), type_pos + 1) != TOK_LBRACKET { return -1 }
+    if aggregate == 0 || ivec_get(token_buffer_of(st).tok_kinds, type_pos + 1) != TOK_LBRACKET { return -1 }
     let entry = ivec_get(aggregate, 5)
     let index = find_member_name(ivec_get(entry, 2), field)
     if index < 0 { return -1 }
@@ -276,10 +276,10 @@ fn generic_definition_field(st: CompilerState, type_pos: i64, field: String) -> 
 
 fn generic_definition_receiver(st: CompilerState, locals: Vec[GenericBodyBinding], end: i64, start: i64) -> i64 {
     if end < start { return -1 }
-    let kind = ivec_get(st_slot(st, ST_TOK_KINDS), end)
+    let kind = ivec_get(token_buffer_of(st).tok_kinds, end)
     if kind == TOK_RPAREN {
         let open = generic_definition_left_paren(st, end)
-        if open <= start || ivec_get(st_slot(st, ST_TOK_KINDS), open - 1) != TOK_IDENT ||
+        if open <= start || ivec_get(token_buffer_of(st).tok_kinds, open - 1) != TOK_IDENT ||
             str_eq(token_text(st, open - 1), "return") {
             return generic_definition_receiver(st, locals, end - 1, open + 1)
         }
@@ -301,8 +301,8 @@ fn generic_definition_receiver(st: CompilerState, locals: Vec[GenericBodyBinding
         return -1
     }
     if kind != TOK_IDENT { return -1 }
-    if ivec_get(st_slot(st, ST_TOK_KINDS), end - 1) == TOK_DOT ||
-        ivec_get(st_slot(st, ST_TOK_KINDS), end - 1) == PARAMETER_VALUE_DOT {
+    if ivec_get(token_buffer_of(st).tok_kinds, end - 1) == TOK_DOT ||
+        ivec_get(token_buffer_of(st).tok_kinds, end - 1) == PARAMETER_VALUE_DOT {
         let base = generic_definition_receiver(st, locals, end - 2, start)
         return generic_definition_field(st, base, token_text(st, end))
     }
@@ -379,7 +379,7 @@ fn generic_definition_call_open(st: CompilerState, next: i64) -> i64 {
 }
 
 fn note_generic_definition_call(st: CompilerState, pos: i64, name: String, id: i64, template: i64) {
-    if st_slot(st, ST_EFFECT_SCOPE) == 0 { return }
+    if body_frame_of(st).effect_scope == 0 { return }
     if template != 0 {
         let flags = ivec_get(template, 6)
         let node = ivec_get(template, TEMPLATE_EFFECT_NODE)
@@ -394,9 +394,9 @@ fn note_generic_definition_call(st: CompilerState, pos: i64, name: String, id: i
             note_body_effect(st, pos, name, 7 & ~declared_effect_mask(flags))
         }
     } else if id >= 0 {
-        let lazy = is_lazy_import_call(st, pos, ivec_get(st_slot(st, ST_FN_POSITIONS), id), name, -1)
+        let lazy = is_lazy_import_call(st, pos, ivec_get(decl_table_of(st).fn_positions, id), name, -1)
         if lazy { note_body_effect(st, pos, "load " + name, BODY_EFFECT_IO | BODY_EFFECT_SUSPEND) }
-        check_resolved_call_effects(st, pos, id, name, declared_effect_mask(ivec_get(st_slot(st, ST_FN_FLAGS), id)), lazy)
+        check_resolved_call_effects(st, pos, id, name, declared_effect_mask(ivec_get(decl_table_of(st).fn_flags, id)), lazy)
     }
 }
 
@@ -412,7 +412,7 @@ fn generic_callback_guarantees(st: CompilerState, start: i64) -> i64 {
     if start < 0 { return 0 }
     let mut at = start
     let mut guarantees = 0
-    while ivec_get(st_slot(st, ST_TOK_KINDS), at) == TOK_AT {
+    while ivec_get(token_buffer_of(st).tok_kinds, at) == TOK_AT {
         let annotation = token_text(st, at + 1)
         if annotation == "pure" { guarantees = guarantees | 4 }
         if annotation == "no_alloc" { guarantees = guarantees | 2 }
@@ -438,12 +438,12 @@ fn generic_definition_call_name(st: CompilerState, pos: i64, name: String) -> St
 fn generic_local_callable(st: CompilerState, locals: Vec[GenericBodyBinding], source: i64, end: i64) -> GenericCallable {
     if source < 0 { return GenericCallable.Unknown }
     let value = if token_text(st, source) == "move" { source + 1 } else { source }
-    if value + 1 != end || ivec_get(st_slot(st, ST_TOK_KINDS), value) != TOK_IDENT { return GenericCallable.Unknown }
+    if value + 1 != end || ivec_get(token_buffer_of(st).tok_kinds, value) != TOK_IDENT { return GenericCallable.Unknown }
     let name = token_text(st, value)
     let local = generic_definition_binding_index(st, locals, name)
     if local >= 0 { return locals.index_get(local).callable }
     let id = lookup_fn(st, generic_definition_call_name(st, value, name))
-    if id < 0 || is_lazy_import_call(st, value, ivec_get(st_slot(st, ST_FN_POSITIONS), id), name, -1) {
+    if id < 0 || is_lazy_import_call(st, value, ivec_get(decl_table_of(st).fn_positions, id), name, -1) {
         return GenericCallable.Unknown
     }
     return GenericCallable.Function(id)
@@ -471,12 +471,12 @@ fn note_generic_binding_call(st: CompilerState, signature: i64, callable: Generi
 
 fn note_generic_effect_arguments(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding],
                                  arguments: i64, mask: i64) {
-    if st_slot(st, ST_EFFECT_SCOPE) == 0 || mask == 0 { return }
+    if body_frame_of(st).effect_scope == 0 || mask == 0 { return }
     for index in 0..16 {
         if !effect_param_selected(mask, index) { continue }
         let pos = generic_definition_argument(st, arguments, index)
-        if pos < 0 || ivec_get(st_slot(st, ST_TOK_KINDS), pos) != TOK_IDENT { continue }
-        let next = ivec_get(st_slot(st, ST_TOK_KINDS), pos + 1)
+        if pos < 0 || ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_IDENT { continue }
+        let next = ivec_get(token_buffer_of(st).tok_kinds, pos + 1)
         if next != TOK_COMMA && next != TOK_RPAREN { continue }
         let name = token_text(st, pos)
         let binding = generic_definition_binding_index(st, locals, name)
@@ -492,22 +492,22 @@ fn note_generic_effect_arguments(st: CompilerState, signature: i64, locals: Vec[
 // The prelude template is lowered at its call site. Only concrete
 // operands can contribute cleanup edges before specialization.
 fn note_generic_drop(st: CompilerState, parameters: i64, locals: Vec[GenericBodyBinding], pos: i64, open: i64) {
-    if st_slot(st, ST_EFFECT_SCOPE) == 0 { return }
+    if body_frame_of(st).effect_scope == 0 { return }
     let first = if token_text(st, open + 1) == "move" { open + 2 } else { open + 1 }
     let close = migration_after_pair(st, open, TOK_LPAREN, TOK_RPAREN) - 1
     if close <= first { return }
     let mut source = if open > pos + 1 { pos + 2 } else { generic_definition_receiver(st, locals, close - 1, first) }
-    if source < 0 && ivec_get(st_slot(st, ST_TOK_KINDS), first) == TOK_IDENT &&
-        ivec_get(st_slot(st, ST_TOK_KINDS), first + 1) == TOK_LBRACE { source = first }
+    if source < 0 && ivec_get(token_buffer_of(st).tok_kinds, first) == TOK_IDENT &&
+        ivec_get(token_buffer_of(st).tok_kinds, first + 1) == TOK_LBRACE { source = first }
     let mut ty = -1
     if source >= 0 {
-        let end = migration_type_end(st, source, ivec_len(st_slot(st, ST_TOK_KINDS)))
+        let end = migration_type_end(st, source, ivec_len(token_buffer_of(st).tok_kinds))
         if end <= source { return }
         for i in source..end {
             if type_parameter_index(st, parameters, token_text(st, i)) >= 0 { return }
         }
         ty = resolve_signature_type(st, source, 0, 0)
-    } else if ivec_get(st_slot(st, ST_TOK_KINDS), first) == TOK_IDENT && ivec_get(st_slot(st, ST_TOK_KINDS), first + 1) == TOK_LPAREN &&
+    } else if ivec_get(token_buffer_of(st).tok_kinds, first) == TOK_IDENT && ivec_get(token_buffer_of(st).tok_kinds, first + 1) == TOK_LPAREN &&
         migration_after_pair(st, first + 1, TOK_LPAREN, TOK_RPAREN) == close {
         let callee = lookup_fn(st, generic_definition_call_name(st, first, token_text(st, first)))
         if callee >= 0 { ty = fn_ret(st, callee) }
@@ -517,7 +517,7 @@ fn note_generic_drop(st: CompilerState, parameters: i64, locals: Vec[GenericBody
     affine_drop_plan(st, pos, ty, "(var $drop)", svec_new(), false, methods)
     for i in 0..ivec_len(methods) {
         let method = ivec_get(methods, i)
-        check_resolved_call_effects(st, pos, method, "drop", declared_effect_mask(ivec_get(st_slot(st, ST_FN_FLAGS), method)), false)
+        check_resolved_call_effects(st, pos, method, "drop", declared_effect_mask(ivec_get(decl_table_of(st).fn_flags, method)), false)
     }
 }
 
@@ -526,7 +526,7 @@ fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
     let name = token_text(st, pos)
     let binding = generic_definition_binding_index(st, locals, name)
     if binding >= 0 {
-        if st_slot(st, ST_EFFECT_SCOPE) != 0 {
+        if body_frame_of(st).effect_scope != 0 {
             let callable = locals.index_get(binding).callable
             note_generic_binding_call(st, signature, callable, pos)
             if let GenericCallable.Function(id) = callable {
@@ -553,9 +553,9 @@ fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
         lookup_fn(st, std_io_eprintln_name())
     } else { id }
     if resolved >= 0 || template != 0 {
-        record_tidy_call(st, pos, if template != 0 { ivec_get(template, 0) } else { ivec_get(st_slot(st, ST_FN_POSITIONS), resolved) })
+        record_tidy_call(st, pos, if template != 0 { ivec_get(template, 0) } else { ivec_get(decl_table_of(st).fn_positions, resolved) })
     }
-    if template != 0 && template == st_slot(st, ST_DROP_TEMPLATE) {
+    if template != 0 && template == helper_needs_of(st).drop_template {
         note_generic_drop(st, parameters, locals, pos, open)
         return true
     }
@@ -568,17 +568,17 @@ fn check_generic_direct_call(st: CompilerState, parameters: i64, signature: i64,
 
 fn note_generic_postfix_call(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding],
                              close: i64) {
-    if ivec_get(st_slot(st, ST_TOK_KINDS), close) == TOK_RPAREN {
+    if ivec_get(token_buffer_of(st).tok_kinds, close) == TOK_RPAREN {
         let open = generic_definition_left_paren(st, close)
-        let previous = ivec_get(st_slot(st, ST_TOK_KINDS), open - 1)
+        let previous = ivec_get(token_buffer_of(st).tok_kinds, open - 1)
         let head = token_text(st, open - 1)
         // The parentheses of a preceding call enclose its arguments.
         if previous != TOK_RPAREN && previous != TOK_RBRACKET &&
             (previous != TOK_IDENT || head == "return" || head == "move") {
             let mut first = open + 1
             let mut end = close
-            while first < end && ivec_get(st_slot(st, ST_TOK_KINDS), first) == TOK_LPAREN &&
-                ivec_get(st_slot(st, ST_TOK_KINDS), end - 1) == TOK_RPAREN {
+            while first < end && ivec_get(token_buffer_of(st).tok_kinds, first) == TOK_LPAREN &&
+                ivec_get(token_buffer_of(st).tok_kinds, end - 1) == TOK_RPAREN {
                 first += 1
                 end -= 1
             }
@@ -602,8 +602,8 @@ fn note_generic_postfix_call(st: CompilerState, signature: i64, locals: Vec[Gene
 }
 
 fn note_std_todo(st: CompilerState, pos: i64) {
-    st_set_slot(st, ST_HAS_TODO, 1)
-    if st_flag(st, ST_REJECT_TODO) {
+    state_set_has_todo(st, 1)
+    if (build_plan_of(st).reject_todo != 0) {
         report_error_at(st, pos, "E0242", "incomplete implementation: replace `std.todo` before a release build")
     }
 }
@@ -632,9 +632,9 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
     let mut non_postfix_end = start
     i = start
     while i < end {
-        let kind = ivec_get(st_slot(st, ST_TOK_KINDS), i)
+        let kind = ivec_get(token_buffer_of(st).tok_kinds, i)
         let name = token_text(st, i)
-        let next = ivec_get(st_slot(st, ST_TOK_KINDS), i + 1)
+        let next = ivec_get(token_buffer_of(st).tok_kinds, i + 1)
         let mut local = 0
         while local < ivec_len(local_starts) {
             if ivec_get(local_starts, local) == i {
@@ -643,11 +643,11 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
             local += 1
         }
         if kind == TOK_IDENT && name == "std" && next == TOK_DOT && i + 3 < end &&
-            ivec_get(st_slot(st, ST_TOK_KINDS), i - 1) != TOK_DOT && generic_definition_binding_index(st, locals, name) < 0 &&
+            ivec_get(token_buffer_of(st).tok_kinds, i - 1) != TOK_DOT && generic_definition_binding_index(st, locals, name) < 0 &&
             std_todo_call(st, i) {
             note_std_todo(st, i)
         }
-        if st_slot(st, ST_EFFECT_SCOPE) != 0 && i >= non_postfix_end {
+        if body_frame_of(st).effect_scope != 0 && i >= non_postfix_end {
             if (kind == TOK_RPAREN || kind == TOK_RBRACKET) && next == TOK_LPAREN {
                 note_generic_postfix_call(st, signature, locals, i)
             } else if kind == TOK_ARROW || (kind == TOK_IDENT && name == "as") {
@@ -666,15 +666,15 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
         } else if str_eq(name, "let") {
             let mutable = str_eq(token_text(st, i + 1), "mut")
             let binding = if mutable { i + 2 } else { i + 1 }
-            let separator = ivec_get(st_slot(st, ST_TOK_KINDS), binding + 1)
-            if ivec_get(st_slot(st, ST_TOK_KINDS), binding) == TOK_IDENT && (separator == TOK_COLON || separator == TOK_EQ) {
+            let separator = ivec_get(token_buffer_of(st).tok_kinds, binding + 1)
+            if ivec_get(token_buffer_of(st).tok_kinds, binding) == TOK_IDENT && (separator == TOK_COLON || separator == TOK_EQ) {
                 let mut type_pos = -1
                 if separator == TOK_COLON {
                     type_pos = generic_definition_type_atom(st, binding + 2)
                     non_postfix_end = migration_type_end(st, binding + 2, end)
                 } else if separator == TOK_EQ {
                     let source = if str_eq(token_text(st, binding + 2), "move") { binding + 3 } else { binding + 2 }
-                    let suffix = ivec_get(st_slot(st, ST_TOK_KINDS), source + 1)
+                    let suffix = ivec_get(token_buffer_of(st).tok_kinds, source + 1)
                     if suffix == TOK_SEMI || suffix == TOK_RBRACE || token_line(st, source + 1) > token_line(st, source) {
                         type_pos = generic_definition_receiver(st, locals, source, start)
                     } else if suffix == TOK_LBRACE && parameter_brace_literal(st, signature, locals, source + 1, source) {
@@ -687,7 +687,7 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                 let conditional = head == "if" || head == "while"
                 let (initializer, activation) = if conditional { (-1, parameter_binding_body(st, signature, locals, binding, end)) }
                     else { parameter_local_initializer(st, signature, locals, binding, end) }
-                let callable = if st_slot(st, ST_EFFECT_SCOPE) == 0 { GenericCallable.Unknown }
+                let callable = if body_frame_of(st).effect_scope == 0 { GenericCallable.Unknown }
                     else { generic_binding_callable(st, locals, initializer, activation, mutable,
                         if separator == TOK_COLON { type_pos } else { -1 }) }
                 let _start = ivec_push(local_starts, activation)
@@ -699,7 +699,7 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
             // A marked dot is always a value receiver. Resolve its declared
             // type and bounds, but never fall back to an associated type item.
             let static_parameter = if kind != PARAMETER_VALUE_DOT && receiver < 0 &&
-                ivec_get(st_slot(st, ST_TOK_KINDS), i - 2) != TOK_DOT && ivec_get(st_slot(st, ST_TOK_KINDS), i - 2) != PARAMETER_VALUE_DOT {
+                ivec_get(token_buffer_of(st).tok_kinds, i - 2) != TOK_DOT && ivec_get(token_buffer_of(st).tok_kinds, i - 2) != PARAMETER_VALUE_DOT {
                 generic_definition_type(st, parameters, i - 1)
             } else { -1 }
             let parameter = if static_parameter >= 0 { static_parameter }
@@ -710,7 +710,7 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                 report_error_at(st, i - 1, code, f"type parameter `{word}` requires `{word}.method(...)` through a trait bound")
             } else if bounded_type_parameter(st, parameter) {
                 let member = token_text(st, i + 1)
-                let suffix = ivec_get(st_slot(st, ST_TOK_KINDS), i + 2)
+                let suffix = ivec_get(token_buffer_of(st).tok_kinds, i + 2)
                 if suffix != TOK_LPAREN && suffix != TOK_LBRACKET {
                     report_error_at(st, i + 1, "E0913", f"cannot project a field from type parameter `{token_text(st, parameter)}`")
                 } else {
@@ -726,7 +726,7 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
                         if open > non_postfix_end { non_postfix_end = open }
                     }
                 }
-            } else if st_slot(st, ST_EFFECT_SCOPE) != 0 {
+            } else if body_frame_of(st).effect_scope != 0 {
                 let open = generic_definition_call_open(st, i + 2)
                 if open >= 0 {
                     let member = token_text(st, i + 1)
@@ -778,8 +778,8 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
         } else if kind == TOK_IDENT &&
             (next == TOK_LPAREN || (next == TOK_LBRACKET &&
                 generic_definition_binding_index(st, locals, name) < 0)) &&
-            ivec_get(st_slot(st, ST_TOK_KINDS), i - 1) != TOK_DOT && ivec_get(st_slot(st, ST_TOK_KINDS), i - 1) != PARAMETER_VALUE_DOT &&
-            ivec_get(st_slot(st, ST_TOK_KINDS), i - 1) != TOK_COLON_COLON {
+            ivec_get(token_buffer_of(st).tok_kinds, i - 1) != TOK_DOT && ivec_get(token_buffer_of(st).tok_kinds, i - 1) != PARAMETER_VALUE_DOT &&
+            ivec_get(token_buffer_of(st).tok_kinds, i - 1) != TOK_COLON_COLON {
             let open = generic_definition_call_open(st, i + 1)
             if open >= 0 {
                 let direct = check_generic_direct_call(st, parameters, signature, locals, i, open)
@@ -792,10 +792,10 @@ fn check_generic_definition(st: CompilerState, parameters: i64, signature: i64, 
 
 fn check_generic_definitions(st: CompilerState) {
     let saved = cur_pos(st)
-    let saved_effect_scope = st_slot(st, ST_EFFECT_SCOPE)
+    let saved_effect_scope = body_frame_of(st).effect_scope
     let mut i = 0
-    while i < ivec_len(st_slot(st, ST_FN_TEMPLATES)) {
-        let template = ivec_get(st_slot(st, ST_FN_TEMPLATES), i)
+    while i < ivec_len(specialization_queue_of(st).fn_templates) {
+        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
         let pos = ivec_get(template, 0)
         if !bundled_effect_declaration(st, pos) && !metadata_declaration(st, pos) {
             let flags = ivec_get(template, 6)
@@ -808,15 +808,15 @@ fn check_generic_definitions(st: CompilerState) {
         i += 1
     }
     i = 0
-    while i < ivec_len(st_slot(st, ST_FN_TEMPLATES)) {
-        let template = ivec_get(st_slot(st, ST_FN_TEMPLATES), i)
+    while i < ivec_len(specialization_queue_of(st).fn_templates) {
+        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
         let signature = ivec_get(template, 3)
         set_pos(st, ivec_get(template, 0))
-        st_set_slot(st, ST_EFFECT_SCOPE, ivec_get(template, TEMPLATE_EFFECT_NODE))
+        state_set_effect_scope(st, ivec_get(template, TEMPLATE_EFFECT_NODE))
         check_generic_definition(st, ivec_get(template, 1), signature, ivec_get(template, 4), ivec_get(template, 8))
         i += 1
     }
-    st_set_slot(st, ST_EFFECT_SCOPE, saved_effect_scope)
+    state_set_effect_scope(st, saved_effect_scope)
     set_pos(st, saved)
 }
 
@@ -1073,9 +1073,9 @@ fn unify_impl_patterns(st: CompilerState, bindings: i64, first: i64, second: i64
 
 
 fn metadata_type_name(st: CompilerState, name: String) -> i64 {
-    let mut index: i64 = find_member_name(st_slot(st, ST_METADATA_TYPE_NAMES), name)
+    let mut index: i64 = find_member_name(type_store_of(st).metadata_type_names, name)
     if index < 0 {
-        index = svec_push(st_slot(st, ST_METADATA_TYPE_NAMES), name)
+        index = svec_push(type_store_of(st).metadata_type_names, name)
     }
     let identity: i64 = ivec_new()
     let _name: i64 = ivec_push(identity, index)

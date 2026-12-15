@@ -16,20 +16,20 @@ import std.collections
 const STRICT_ANNOTATION_LAYOUT_ERROR: i64 = 0
 
 fn annotation_layout_diagnostic(st: CompilerState, entry: i64, message: String) {
-    if st_slot(st, ST_SUPPRESS_DIAGNOSTICS) != 0 { return }
+    if diagnostic_scope_of(st).suppress_diagnostics != 0 { return }
     let pos = ivec_get(entry, 0) - 1
     // Dependency diagnostics must not pollute the caller's snapshot. Bundled
     // stdlib sources are migrated separately; strict mode still checks them.
     if STRICT_ANNOTATION_LAYOUT_ERROR == 0 &&
-        contains_number(st_slot(st, ST_BUNDLED_LAYOUT_MODULES), token_package(st, pos)) { return }
+        contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(st, pos)) { return }
     // Legacy full semantic snapshots retain their existing diagnostic set.
     // Parser clients and check-only snapshots receive the transition warning;
     // the strict switch applies to every output mode.
-    if STRICT_ANNOTATION_LAYOUT_ERROR == 0 && st_slot(st, ST_STRUCTURED_OUTPUT) != 0 &&
-        st_slot(st, ST_CHECK_ONLY) == 0 { return }
-    let file = svec_get(st_slot(st, ST_TOK_FILES), pos)
+    if STRICT_ANNOTATION_LAYOUT_ERROR == 0 && build_plan_of(st).structured_output != 0 &&
+        build_plan_of(st).check_only == 0 { return }
+    let file = svec_get(token_buffer_of(st).tok_files, pos)
     let line = token_line(st, pos)
-    let col = ivec_get(st_slot(st, ST_TOK_COLS), pos)
+    let col = ivec_get(token_buffer_of(st).tok_cols, pos)
     let length = str_len(annotation_name(entry)) + 1
     if STRICT_ANNOTATION_LAYOUT_ERROR != 0 {
         save_error(st, "E0921", file, line, col, length, message)
@@ -39,12 +39,12 @@ fn annotation_layout_diagnostic(st: CompilerState, entry: i64, message: String) 
 }
 
 fn annotation_layout_source(st: CompilerState, pos: i64) -> String {
-    let file = svec_get(st_slot(st, ST_TOK_FILES), pos)
+    let file = svec_get(token_buffer_of(st).tok_files, pos)
     let record = snapshot_file_record(st, file)
     if record != 0 { return svec_get(ivec_get(record, 0), 0) }
     let module = token_package(st, pos)
-    if module >= 0 && module * 2 < svec_len(st_slot(st, ST_FRONTEND_SOURCES)) {
-        return svec_get(st_slot(st, ST_FRONTEND_SOURCES), module * 2)
+    if module >= 0 && module * 2 < svec_len(cache_transaction_of(st).frontend_sources) {
+        return svec_get(cache_transaction_of(st).frontend_sources, module * 2)
     }
     return unsafe { keel_read_file(file) }
 }
@@ -53,8 +53,8 @@ fn annotation_blank_gap(st: CompilerState, last: i64, next: i64) -> bool {
     if token_line(st, next) <= token_line(st, last) + 1 { return false }
     let source = annotation_layout_source(st, last)
     if source == "" { return true }
-    let end = ivec_get(st_slot(st, ST_TOK_OFFSETS), next)
-    let mut pos = ivec_get(st_slot(st, ST_TOK_OFFSETS), last) + str_len(token_text(st, last))
+    let end = ivec_get(token_buffer_of(st).tok_offsets, next)
+    let mut pos = ivec_get(token_buffer_of(st).tok_offsets, last) + str_len(token_text(st, last))
     let mut full_line = false
     let mut blank = true
     while pos < end {
@@ -78,10 +78,10 @@ fn check_declaration_annotation_layout(st: CompilerState, subject: i64) {
         let name = annotation_name(entry)
         if name != "likely" && name != "unlikely" {
             let args = ivec_get(entry, 1)
-            let last = if ivec_get(st_slot(st, ST_TOK_KINDS), args - 1) == 40 { ivec_get(entry, 2) } else { args - 1 }
+            let last = if ivec_get(token_buffer_of(st).tok_kinds, args - 1) == 40 { ivec_get(entry, 2) } else { args - 1 }
             let next = last + 1
             let at = ivec_get(entry, 0) - 1
-            let prior_inline = at > 0 && svec_get(st_slot(st, ST_TOK_FILES), at - 1) == svec_get(st_slot(st, ST_TOK_FILES), at) &&
+            let prior_inline = at > 0 && svec_get(token_buffer_of(st).tok_files, at - 1) == svec_get(token_buffer_of(st).tok_files, at) &&
                 token_line(st, at - 1) == token_line(st, at)
             if prior_inline || token_line(st, last) == token_line(st, next) {
                 annotation_layout_diagnostic(st, entry,
@@ -108,16 +108,16 @@ fn discovery_annotation_targets(name: String) -> String {
 fn has_discovery_prefix(st: CompilerState) -> bool {
     let mut pos = cur_pos(st)
     if token_text(st, pos) == "pub" { pos += 1 }
-    while ivec_get(st_slot(st, ST_TOK_KINDS), pos) == 64 {
+    while ivec_get(token_buffer_of(st).tok_kinds, pos) == 64 {
         if discovery_annotation(token_text(st, pos + 1)) { return true }
         pos += 2
-        while ivec_get(st_slot(st, ST_TOK_KINDS), pos) == 46 { pos += 2 }
-        if ivec_get(st_slot(st, ST_TOK_KINDS), pos) == 40 {
+        while ivec_get(token_buffer_of(st).tok_kinds, pos) == 46 { pos += 2 }
+        if ivec_get(token_buffer_of(st).tok_kinds, pos) == 40 {
             let mut depth = 1
             pos += 1
-            while depth > 0 && ivec_get(st_slot(st, ST_TOK_KINDS), pos) != 0 {
-                if ivec_get(st_slot(st, ST_TOK_KINDS), pos) == 40 { depth += 1 }
-                if ivec_get(st_slot(st, ST_TOK_KINDS), pos) == 41 { depth -= 1 }
+            while depth > 0 && ivec_get(token_buffer_of(st).tok_kinds, pos) != 0 {
+                if ivec_get(token_buffer_of(st).tok_kinds, pos) == 40 { depth += 1 }
+                if ivec_get(token_buffer_of(st).tok_kinds, pos) == 41 { depth -= 1 }
                 pos += 1
             }
         }
@@ -136,22 +136,22 @@ fn validate_discovery_annotation(st: CompilerState, records: i64, index: i64, en
     }
     let start = ivec_get(entry, 1)
     let end = ivec_get(entry, 2)
-    if start < end && ivec_get(st_slot(st, ST_TOK_KINDS), start) != 3 &&
-        !(ivec_get(st_slot(st, ST_TOK_KINDS), start) == 1 && ivec_get(st_slot(st, ST_TOK_KINDS), start + 1) == 58) {
+    if start < end && ivec_get(token_buffer_of(st).tok_kinds, start) != 3 &&
+        !(ivec_get(token_buffer_of(st).tok_kinds, start) == 1 && ivec_get(token_buffer_of(st).tok_kinds, start + 1) == 58) {
         report_error_at(st, start, "E0803", "expected an optional quoted display name or named discovery options")
     }
-    if start + 1 < end && ivec_get(st_slot(st, ST_TOK_KINDS), start) == 3 && ivec_get(st_slot(st, ST_TOK_KINDS), start + 1) != 44 {
+    if start + 1 < end && ivec_get(token_buffer_of(st).tok_kinds, start) == 3 && ivec_get(token_buffer_of(st).tok_kinds, start + 1) != 44 {
         report_error_at(st, start + 1, "E0803", "expected `,` after the discovery display name")
     }
 }
 
 fn parse_declaration_annotations(st: CompilerState, host: String) -> i64 {
-    let known = ivec_len(st_slot(st, ST_ANNOTATIONS))
+    let known = ivec_len(annotation_table_of(st).annotations)
     let flags = if has_discovery_prefix(st) { parse_discovery_prefix(st, host) } else { parse_annotation_prefix(st, host) }
     // Layout diagnostics never discard the declaration, including in strict
     // mode. The first prefix pass owns the diagnostic so later passes recover
     // the same annotation records without issuing duplicate warnings.
-    if flags >= 0 && ivec_len(st_slot(st, ST_ANNOTATIONS)) > known {
+    if flags >= 0 && ivec_len(annotation_table_of(st).annotations) > known {
         check_declaration_annotation_layout(st, cur_pos(st))
     }
     return flags
@@ -176,7 +176,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
         let index: i64 = ivec_new()
         let _subject: i64 = ivec_push(index, subject)
         let _records: i64 = ivec_push(index, records)
-        let _index: i64 = ivec_push(st_slot(st, ST_ANNOTATIONS), index)
+        let _index: i64 = ivec_push(annotation_table_of(st).annotations, index)
     }
 
     let before: i64 = error_count(st)
@@ -215,7 +215,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
         let targets: String = discovery_annotation_targets(name)
         if !str_eq(targets, "") && !annotation_has_target(targets, target) {
             let imported = annotation_import_package(st, name, pos)
-            if st_slot(st, ST_ANNOTATION_NAME_PASS) == 0 {
+            if annotation_table_of(st).annotation_name_pass == 0 {
                 validate_schema_application(st, records, i, subject, target, imported)
             }
             i += 1
@@ -239,7 +239,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
             // Qualified markers in metadata describe a declaration already
             // checked by its producer. Its schema need not be imported here.
             let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(st, subject)
-            if st_slot(st, ST_ANNOTATION_NAME_PASS) == 0 && !metadata_marker {
+            if annotation_table_of(st).annotation_name_pass == 0 && !metadata_marker {
                 validate_schema_application(st, records, i, subject, target, "")
             }
         } else if annotation_conflict(st, records, i, name) {
@@ -272,7 +272,7 @@ fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
 }
 
 fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
-    let index = st_slot(st, ST_AGGREGATE_INDEX)
+    let index = type_store_of(st).aggregate_index
     let mut i = ivec_get(index, 2)
     let table = aggregate_table(st)
     while i < ivec_len(table) {
@@ -305,7 +305,7 @@ fn find_member_name(names: i64, name: String) -> i64 {
 fn struct_has_invariant(st: CompilerState, pos: i64) -> bool {
     return annotation_named(st, pos - 1, "invariant") != 0 ||
         (metadata_declaration(st, pos) &&
-            sym_index_find(st_slot(st, ST_BMETA_INVARIANT_TYPES), package_symbol(package_name(st, pos), token_text(st, pos))) >= 0)
+            sym_index_find(metadata_builder_of(st).bmeta_invariant_types, package_symbol(package_name(st, pos), token_text(st, pos))) >= 0)
 }
 
 fn check_struct_invariant_access(st: CompilerState, pos: i64, ty: i64) {
@@ -332,10 +332,10 @@ fn check_named_type_access(st: CompilerState, pos: i64, ty: i64) {
 }
 
 fn lookup_type_alias(st: CompilerState, name: String) -> i64 {
-    let index = st_slot(st, ST_TYPE_ALIAS_INDEX)
+    let index = type_store_of(st).type_alias_index
     let mut i = ivec_get(index, 2)
-    while i < ivec_len(st_slot(st, ST_TYPE_ALIASES)) {
-        let alias = ivec_get(st_slot(st, ST_TYPE_ALIASES), i)
+    while i < ivec_len(type_store_of(st).type_aliases) {
+        let alias = ivec_get(type_store_of(st).type_aliases, i)
         sym_index_insert(index, package_declaration_name(st, ivec_get(alias, 0)), alias)
         i += 1
     }
@@ -354,10 +354,10 @@ struct TypeAliasDependency {
 // Exit entries keep the comptime declaration path in sync with the DFS stack.
 fn type_alias_dependency_cycle(st: CompilerState, alias: i64, pos: i64) -> bool {
     let saved = cur_pos(st)
-    let depth = st_slot(st, ST_COMPTIME_DECLARATION_DEPTH)
+    let depth = eval_frame_of(st).comptime_declaration_depth
     defer {
         set_pos(st, saved)
-        st_set_slot(st, ST_COMPTIME_DECLARATION_DEPTH, depth)
+        state_set_comptime_declaration_depth(st, depth)
     }
     let work = Vec[TypeAliasDependency].new()
     defer work.drop()
@@ -380,12 +380,12 @@ fn type_alias_dependency_cycle(st: CompilerState, alias: i64, pos: i64) -> bool 
 
 fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64 {
     let saved = cur_pos(st)
-    let depth = st_slot(st, ST_COMPTIME_DECLARATION_DEPTH)
-    let request = st_slot(st, ST_ALIAS_REQUEST)
+    let depth = eval_frame_of(st).comptime_declaration_depth
+    let request = instantiation_frame_of(st).alias_request
     defer {
         set_pos(st, saved)
-        st_set_slot(st, ST_COMPTIME_DECLARATION_DEPTH, depth)
-        st_set_slot(st, ST_ALIAS_REQUEST, request)
+        state_set_comptime_declaration_depth(st, depth)
+        state_set_alias_request(st, request)
     }
     let mut current = alias
     let mut use_pos = pos
@@ -400,7 +400,7 @@ fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64
             return -1
         }
         if !comptime_enter_declaration(st, use_pos, name_pos) { return -1 }
-        if st_slot(st, ST_ALIAS_REQUEST) < 0 { st_set_slot(st, ST_ALIAS_REQUEST, pos) }
+        if instantiation_frame_of(st).alias_request < 0 { state_set_alias_request(st, pos) }
         let target = ivec_get(current, 2)
         let (next, next_args) = plain_type_alias_target(st, target, parameters, substitutions)
         if next == 0 { return resolve_signature_type(st, target, parameters, substitutions) }
@@ -413,7 +413,7 @@ fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64
 
 // Follow a direct alias application, carrying its resolved arguments forward.
 fn plain_type_alias_target(st: CompilerState, pos: i64, parameters: i64, substitutions: i64) -> (i64, i64) {
-    if ivec_get(st_slot(st, ST_TOK_KINDS), pos) != TOK_IDENT || st_slot(st, ST_ACTIVE_TRAIT) >= 0 { return (0, 0) }
+    if ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_IDENT || instantiation_frame_of(st).active_trait >= 0 { return (0, 0) }
     let name = token_text(st, pos)
     if name == "Self" || name == "own" || name == "ref" || name == "dyn" ||
         name == "extern" || name == "fn" || type_parameter_index(st, parameters, name) >= 0 { return (0, 0) }
@@ -431,13 +431,13 @@ fn plain_type_alias_target(st: CompilerState, pos: i64, parameters: i64, substit
     set_pos(st, args_pos)
     let mut args = 0
     if peek_kind(st) == TOK_LBRACKET {
-        let old_params = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
-        let old_args = st_slot(st, ST_ACTIVE_TYPE_ARGS)
-        st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
-        st_set_slot(st, ST_ACTIVE_TYPE_ARGS, substitutions)
+        let old_params = instantiation_frame_of(st).active_type_params
+        let old_args = instantiation_frame_of(st).active_type_args
+        state_set_active_type_params(st, parameters)
+        state_set_active_type_args(st, substitutions)
         args = parse_parameter_arguments(st, ivec_get(next, 1), 0)
-        st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, old_params)
-        st_set_slot(st, ST_ACTIVE_TYPE_ARGS, old_args)
+        state_set_active_type_params(st, old_params)
+        state_set_active_type_args(st, old_args)
     }
     return (next, args)
 }
@@ -514,7 +514,7 @@ fn tuple_type(st: CompilerState, pos: i64, types: i64) -> i64 {
     let next = first_aggregate_type() + ivec_len(aggregate_table(st))
     let ty = intern_type(st, pos, AGG_TUPLE, types)
     if ty == next {
-        let _declaration = svec_push(st_slot(st, ST_CLOSURE_STRUCTS), tuple_declaration(st, ty))
+        let _declaration = svec_push(closure_table_of(st).closure_structs, tuple_declaration(st, ty))
     }
     let entry = aggregate_entry(st, ty)
     if ivec_get(entry, 2) == 0 {
@@ -530,7 +530,7 @@ fn tuple_type(st: CompilerState, pos: i64, types: i64) -> i64 {
 }
 
 fn resolve_associated_slot(st: CompilerState, pos: i64, trait_ty: i64, slot: i64) -> i64 {
-    let implementation = st_slot(st, ST_ACTIVE_IMPL)
+    let implementation = instantiation_frame_of(st).active_impl
     if implementation != 0 { return ivec_get(ivec_get(implementation, 4), slot) }
     return trait_projection(st, pos, trait_ty, slot)
 }
@@ -538,7 +538,7 @@ fn resolve_associated_slot(st: CompilerState, pos: i64, trait_ty: i64, slot: i64
 fn qualified_aggregate_name(st: CompilerState, ty: i64) -> String {
     let pos = ivec_get(aggregate_entry(st, ty), 0)
     let owner = token_package(st, pos)
-    return svec_get(st_slot(st, ST_MODULE_PACKAGES), owner) + "." + aggregate_name(st, ty)
+    return svec_get(source_snapshot_of(st).module_packages, owner) + "." + aggregate_name(st, ty)
 }
 
 fn name_before(left: String, right: String) -> bool {
@@ -635,8 +635,8 @@ fn specialized_name(st: CompilerState, name: String, args: i64) -> String {
 }
 
 fn lookup_aggregate_template(st: CompilerState, name: String) -> i64 {
-    let templates = st_slot(st, ST_AGGREGATE_TEMPLATES)
-    let index = st_slot(st, ST_AGGREGATE_TEMPLATE_INDEX)
+    let templates = specialization_queue_of(st).aggregate_templates
+    let index = specialization_queue_of(st).aggregate_template_index
     let mut i = ivec_get(index, 2)
     while i < ivec_len(templates) {
         let entry = ivec_get(templates, i)
@@ -852,7 +852,7 @@ fn validate_modal_aggregate_layouts(st: CompilerState) {
             let pos = ivec_get(aggregate_entry(st, ty), 0)
             // Bundled library modules may use internal layouts.
             if pos >= 0 &&
-                !contains_number(st_slot(st, ST_BUNDLED_LAYOUT_MODULES), token_package(st, pos)) {
+                !contains_number(source_snapshot_of(st).bundled_layout_modules, token_package(st, pos)) {
                 declarations.push(frontend_hir_type(st, mut types, ty))
             }
         }
@@ -887,8 +887,8 @@ fn validate_aggregate_layouts(st: CompilerState) {
         i += 1
     }
     i = 0
-    while i < ivec_len(st_slot(st, ST_AGGREGATE_TEMPLATES)) {
-        validate_view_members(st, ivec_get(ivec_get(st_slot(st, ST_AGGREGATE_TEMPLATES), i), 5))
+    while i < ivec_len(specialization_queue_of(st).aggregate_templates) {
+        validate_view_members(st, ivec_get(ivec_get(specialization_queue_of(st).aggregate_templates, i), 5))
         i += 1
     }
 }

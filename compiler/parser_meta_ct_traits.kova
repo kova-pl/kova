@@ -86,9 +86,9 @@ fn collect_trait(st: CompilerState, associated_pass: bool) -> bool {
         return skip_braced_body(st)
     }
     let dyn_ty: i64 = unary_type(st, pos, 8, trait_ty)
-    st_set_slot(st, ST_ACTIVE_TRAIT, trait_ty)
+    state_set_active_trait(st, trait_ty)
     let valid: bool = collect_trait_methods(st, trait_ty, dyn_ty)
-    st_set_slot(st, ST_ACTIVE_TRAIT, -1)
+    state_set_active_trait(st, -1)
     if !valid { return false }
     emit_trait_declaration(st, trait_ty)
     return expect_kind(st, 125, "`}` after trait members")
@@ -123,13 +123,13 @@ fn collect_trait_methods(st: CompilerState, trait_ty: i64, dyn_ty: i64) -> bool 
             return false
         }
         let parameters: i64 = parse_type_parameters(st, true)
-        let saved_params: i64 = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
-        let saved_args: i64 = st_slot(st, ST_ACTIVE_TYPE_ARGS)
-        st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
-        st_set_slot(st, ST_ACTIVE_TYPE_ARGS, empty_type_arguments(parameters))
+        let saved_params: i64 = instantiation_frame_of(st).active_type_params
+        let saved_args: i64 = instantiation_frame_of(st).active_type_args
+        state_set_active_type_params(st, parameters)
+        state_set_active_type_args(st, empty_type_arguments(parameters))
         let signature: i64 = read_signature(st, true, dyn_ty)
-        st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, saved_params)
-        st_set_slot(st, ST_ACTIVE_TYPE_ARGS, saved_args)
+        state_set_active_type_params(st, saved_params)
+        state_set_active_type_args(st, saved_args)
         if signature == 0 {
             return false
         }
@@ -232,7 +232,7 @@ fn find_impl_signature(st: CompilerState, entry: i64, name: String, id: i64) -> 
         let declaration: i64 = find_impl_method(st, entry, id)
         if declaration != 0 {
             let _signature: i64 = ivec_push(result, ivec_get(declaration, 1))
-            let _flags: i64 = ivec_push(result, ivec_get(st_slot(st, ST_FN_FLAGS), id))
+            let _flags: i64 = ivec_push(result, ivec_get(decl_table_of(st).fn_flags, id))
         }
     } else {
         let methods: i64 = ivec_get(entry, 6)
@@ -277,7 +277,7 @@ fn new_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, parame
     let _templates: i64 = ivec_push(entry, ivec_new())
     let _body: i64 = ivec_push(entry, body)
     let _specialized: i64 = ivec_push(entry, specialized)
-    let _entry: i64 = ivec_push(st_slot(st, ST_TRAIT_IMPLEMENTATIONS), entry)
+    let _entry: i64 = ivec_push(impl_index_of(st).trait_implementations, entry)
     return entry
 }
 
@@ -313,8 +313,8 @@ fn register_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, p
         return -1
     }
     let mut i: i64 = 0
-    while i < ivec_len(st_slot(st, ST_TRAIT_IMPLEMENTATIONS)) {
-        let entry: i64 = ivec_get(st_slot(st, ST_TRAIT_IMPLEMENTATIONS), i)
+    while i < ivec_len(impl_index_of(st).trait_implementations) {
+        let entry: i64 = ivec_get(impl_index_of(st).trait_implementations, i)
         if ivec_get(entry, 1) == trait_ty && unify_impl_patterns(st, ivec_new(), owner, ivec_get(entry, 2)) {
             record_trait_conflict(st, pos, trait_ty, owner)
             return -1
@@ -354,9 +354,9 @@ fn collect_impl_associated_types(st: CompilerState, entry: i64) -> bool {
 }
 
 fn trait_impl_head(st: CompilerState, pos: i64) -> bool {
-    if ivec_get(st_slot(st, ST_TOK_KINDS), pos) != TOK_IDENT && ivec_get(st_slot(st, ST_TOK_KINDS), pos) != TOK_DERIVE_TYPE { return false }
+    if ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_IDENT && ivec_get(token_buffer_of(st).tok_kinds, pos) != TOK_DERIVE_TYPE { return false }
     let mut next = pos + 1
-    while ivec_get(st_slot(st, ST_TOK_KINDS), next) == TOK_DOT && ivec_get(st_slot(st, ST_TOK_KINDS), next + 1) == TOK_IDENT {
+    while ivec_get(token_buffer_of(st).tok_kinds, next) == TOK_DOT && ivec_get(token_buffer_of(st).tok_kinds, next + 1) == TOK_IDENT {
         next += 2
     }
     return token_text(st, next) == "for"
@@ -372,7 +372,7 @@ fn collect_metadata_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner
     }
     let existing = lookup_trait_impl(st, trait_ty, owner)
     if existing == 0 { return new_trait_impl(st, pos, trait_ty, owner, parameters, cur_pos(st), 0) }
-    if svec_get(st_slot(st, ST_TOK_FILES), ivec_get(existing, 0)) == svec_get(st_slot(st, ST_TOK_FILES), pos) { return existing }
+    if svec_get(token_buffer_of(st).tok_files, ivec_get(existing, 0)) == svec_get(token_buffer_of(st).tok_files, pos) { return existing }
     record_trait_conflict(st, pos, trait_ty, owner)
     return -1
 }
@@ -422,14 +422,14 @@ fn collect_impl(st: CompilerState) -> bool {
             return false
         }
     }
-    st_set_slot(st, ST_ACTIVE_TRAIT, trait_ty)
-    st_set_slot(st, ST_ACTIVE_IMPL, implementation)
-    let old_owner: i64 = st_slot(st, ST_ACTIVE_IMPL_OWNER)
-    st_set_slot(st, ST_ACTIVE_IMPL_OWNER, owner)
+    state_set_active_trait(st, trait_ty)
+    state_set_active_impl(st, implementation)
+    let old_owner: i64 = instantiation_frame_of(st).active_impl_owner
+    state_set_active_impl_owner(st, owner)
     let valid: bool = collect_impl_members(st, owner, implementation)
-    st_set_slot(st, ST_ACTIVE_IMPL_OWNER, old_owner)
-    st_set_slot(st, ST_ACTIVE_TRAIT, -1)
-    st_set_slot(st, ST_ACTIVE_IMPL, 0)
+    state_set_active_impl_owner(st, old_owner)
+    state_set_active_trait(st, -1)
+    state_set_active_impl(st, 0)
     return valid
 }
 
@@ -519,14 +519,14 @@ fn collect_generic_trait_impl(st: CompilerState, parameters: i64) -> bool {
         return false
     }
     check_named_type_access(st, pos, trait_ty)
-    let old_params: i64 = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
-    let old_args: i64 = st_slot(st, ST_ACTIVE_TYPE_ARGS)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, impl_type_parameters(st, parameters))
+    let old_params: i64 = instantiation_frame_of(st).active_type_params
+    let old_args: i64 = instantiation_frame_of(st).active_type_args
+    state_set_active_type_params(st, parameters)
+    state_set_active_type_args(st, impl_type_parameters(st, parameters))
     let owner: i64 = parse_type(st)
     let valid: bool = collect_symbolic_trait_impl(st, pos, trait_ty, owner, parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, old_params)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, old_args)
+    state_set_active_type_params(st, old_params)
+    state_set_active_type_args(st, old_args)
     return valid
 }
 
@@ -543,11 +543,11 @@ fn collect_symbolic_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner
     }
     if entry == 0 { return false }
     if !collect_impl_associated_types(st, entry) { return false }
-    st_set_slot(st, ST_ACTIVE_TRAIT, trait_ty)
-    st_set_slot(st, ST_ACTIVE_IMPL, entry)
+    state_set_active_trait(st, trait_ty)
+    state_set_active_impl(st, entry)
     let valid: bool = collect_symbolic_impl_methods(st, entry, owner)
-    st_set_slot(st, ST_ACTIVE_TRAIT, -1)
-    st_set_slot(st, ST_ACTIVE_IMPL, 0)
+    state_set_active_trait(st, -1)
+    state_set_active_impl(st, 0)
     return valid
 }
 
@@ -613,16 +613,16 @@ fn collect_generic_impl(st: CompilerState) -> bool {
     // aggregate kind during template normalization. Its concrete
     // argument pattern is matched against the receiver at each call site.
     set_pos(st, pos)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, impl_parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, impl_type_parameters(st, impl_parameters))
+    state_set_active_type_params(st, impl_parameters)
+    state_set_active_type_args(st, impl_type_parameters(st, impl_parameters))
     let target: i64 = parse_type(st)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, 0)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, 0)
+    state_set_active_type_params(st, 0)
+    state_set_active_type_args(st, 0)
     if !expect_kind(st, 123, "`{` before impl methods") {
         return false
     }
-    let old_owner: i64 = st_slot(st, ST_ACTIVE_IMPL_OWNER)
-    st_set_slot(st, ST_ACTIVE_IMPL_OWNER, target)
+    let old_owner: i64 = instantiation_frame_of(st).active_impl_owner
+    state_set_active_impl_owner(st, target)
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         if !consume_kind(st, 59) {
             let flags: i64 = parse_declaration_annotations(st, "")
@@ -651,7 +651,7 @@ fn collect_generic_impl(st: CompilerState) -> bool {
         }
     }
     let valid: bool = expect_kind(st, 125, "`}` after impl methods")
-    st_set_slot(st, ST_ACTIVE_IMPL_OWNER, old_owner)
+    state_set_active_impl_owner(st, old_owner)
     return valid
 }
 

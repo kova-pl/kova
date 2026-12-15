@@ -41,12 +41,12 @@ fn pir_effect_diagnostic(effects: u64) -> String {
 
 fn stage1_pir_contracts(st: CompilerState) -> Vec[PirEffectContract] {
     let contracts = Vec[PirEffectContract].new()
-    for id in 0..svec_len(st_slot(st, ST_FN_NAMES)) {
-        let flags = ivec_get(st_slot(st, ST_FN_FLAGS), id)
-        let node = ivec_get(st_slot(st, ST_FN_EFFECT_NODES), id)
+    for id in 0..svec_len(decl_table_of(st).fn_names) {
+        let flags = ivec_get(decl_table_of(st).fn_flags, id)
+        let node = ivec_get(effect_graph_of(st).fn_effect_nodes, id)
         // Source contract checking assumes unannotated FFI can suspend. PIR
         // suspension follows the lowered calls and explicit KIR annotations.
-        let symbol = kir_function_name(st, svec_get(st_slot(st, ST_FN_NAMES), id))
+        let symbol = kir_function_name(st, svec_get(decl_table_of(st).fn_names, id))
         let declared_roots = if node > 0 {
             // PIR has its own effect encoding. Translate I/O at the boundary.
             let mask = st_effect_nodes(st).index_get(node - 1).mask
@@ -54,7 +54,7 @@ fn stage1_pir_contracts(st: CompilerState) -> Vec[PirEffectContract] {
             builtin.bitcast[u64](mask & ~BODY_EFFECT_IO) & ~PIR_EFFECT_SUSPEND | io
         } else { 0 }
         let roots = declared_roots | (if is_suspend_primitive(symbol) { PIR_EFFECT_SUSPEND } else { 0 })
-        let pos = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
+        let pos = ivec_get(decl_table_of(st).fn_positions, id)
         let forbidden = if pos >= 0 && !bundled_effect_declaration(st, pos) {
             builtin.bitcast[u64](effect_mask(flags)) & (PIR_EFFECT_ALLOC | PIR_EFFECT_SUSPEND)
         } else { 0 }
@@ -113,8 +113,8 @@ fn stage1_build_pir_source(st: CompilerState, mut source: LkpBodySource, fallbac
             contracts.drop()
         }
     }
-    stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "kir_verify_borrow_parse_scratch")
-    defer stage_mem_mark(st_flag(st, ST_TRACE_MEMORY), "kir_verify_borrow_walk_scratch")
+    stage_mem_mark((build_plan_of(st).trace_memory != 0), "kir_verify_borrow_parse_scratch")
+    defer stage_mem_mark((build_plan_of(st).trace_memory != 0), "kir_verify_borrow_walk_scratch")
     let views = HashSet[String].create()
     defer views.drop()
     for name in inputs.views { let _view = views.insert(name) }
@@ -126,7 +126,7 @@ fn stage1_build_pir_source(st: CompilerState, mut source: LkpBodySource, fallbac
         source.disarmed_drop_flags = Some(disarmed)
     }
     let (pir, verification) = try lkp_pir_build_source_with_mode(source, fallback, views, inputs.contracts, reads, mode)
-    if st_flag(st, ST_TRACE_MEMORY) {
+    if (build_plan_of(st).trace_memory != 0) {
         if source.frontend_body_count(false) > 0 { stage_mem_mark(true, "frontend_typed_hir_to_pir") }
         if source.frontend_body_count(true) > 0 {
             stage_mem_mark(true, "frontend_typed_hir_without_kir")

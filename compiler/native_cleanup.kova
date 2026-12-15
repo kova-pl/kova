@@ -13,24 +13,24 @@ const ERR_SITE_PROPAGATION: i64 = 1
 const ERR_SITE_ORIGIN: i64 = 2
 
 fn emit_cleanup_runtime(st: CompilerState) {
-    let err_sites = st_slot(st, ST_ERR_SITE_USED)
+    let err_sites = helper_needs_of(st).err_site_used
     if (err_sites & ERR_SITE_PROPAGATION) != 0 && lookup_fn(st, "keel_obs_record_err_propagation") < 0 {
         emit_line(st, "EXT keel_obs_record_err_propagation void u32")
     }
     if (err_sites & ERR_SITE_ORIGIN) != 0 && lookup_fn(st, "keel_obs_record_err_origin") < 0 {
         emit_line(st, "EXT keel_obs_record_err_origin void u32")
     }
-    if st_slot(st, ST_ERROR_CLEANUP_USED) != 0 && lookup_fn(st, "keel_task_is_cancelled") < 0 {
+    if helper_needs_of(st).error_cleanup_used != 0 && lookup_fn(st, "keel_task_is_cancelled") < 0 {
         emit_line(st, "EXT keel_task_is_cancelled bool")
     }
-    if st_slot(st, ST_CLEANUP_RUNTIME) == 0 { return }
+    if helper_needs_of(st).cleanup_runtime == 0 { return }
     if lookup_fn(st, "keel_cleanup_top") < 0 { emit_line(st, "EXT keel_cleanup_top i64") }
     if lookup_fn(st, "keel_cleanup_push") < 0 {
         emit_line(st, "EXT keel_cleanup_push void i64 i32 (fnptr:((i64),(i32)):(void)) i64")
     }
     emit_line(st, "EXT keel_cleanup_unwind_to void i64 i32")
     emit_line(st, "EXT keel_cleanup_disarm void i64")
-    if st_slot(st, ST_ISLAND_PIN_CLEANUP) != 0 {
+    if move_graph_of(st).island_pin_cleanup != 0 {
         emit_line(st, "FN $cleanup.island.unpin void $node:i64 $reason:i32")
         emit_line(st, f"EXPR (call keel_island_unpin_mut (PTR_LOAD ptr_mut:void (var $node){island_handle_field(st)}) (cast u64 (PTR_LOAD i64 (var $node) (int 5))))")
         emit_line(st, "ENDFN")
@@ -38,12 +38,12 @@ fn emit_cleanup_runtime(st: CompilerState) {
 }
 
 fn error_site_call(st: CompilerState, pos: i64, is_origin: bool) -> String {
-    if st_slot(st, ST_ERR_SITE_RECORDING) == 0 { return "" }
+    if move_graph_of(st).err_site_recording == 0 { return "" }
     let flag = if is_origin { ERR_SITE_ORIGIN } else { ERR_SITE_PROPAGATION }
     let hook = if is_origin { "keel_obs_record_err_origin" } else { "keel_obs_record_err_propagation" }
-    st_set_slot(st, ST_ERR_SITE_USED, st_slot(st, ST_ERR_SITE_USED) | flag)
-    let file = host_path_basename(svec_get(st_slot(st, ST_TOK_FILES), pos))
-    let key = f"{package_name(st, pos)}:{file}:{i64_text(ivec_get(st_slot(st, ST_TOK_OFFSETS), pos))}:err"
+    state_set_err_site_used(st, helper_needs_of(st).err_site_used | flag)
+    let file = host_path_basename(svec_get(token_buffer_of(st).tok_files, pos))
+    let key = f"{package_name(st, pos)}:{file}:{i64_text(ivec_get(token_buffer_of(st).tok_offsets, pos))}:err"
     let hash = sym_index_hash(key) & 4294967295
     let site = if hash == 0 { 1 } else { hash }
     let scalar = f"(scalar u32 {i64_text(site)})"
@@ -83,14 +83,14 @@ fn cleanup_field(word: i64) -> String {
 }
 
 fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
-    if ivec_get(st_slot(st, ST_TOK_KINDS), start) != TOK_LBRACE { return 0 }
+    if ivec_get(token_buffer_of(st).tok_kinds, start) != TOK_LBRACE { return 0 }
     // An isolate can trap through callees. An errdefer alone only needs
     // the unwind chain in its own body, including earlier ordinary defers.
-    let trap = st_slot(st, ST_UNWIND_DEFERS) != 0
+    let trap = move_graph_of(st).unwind_defers != 0
     let mut pos = start + 1
     let mut depth = 1
     while depth > 0 {
-        let kind = ivec_get(st_slot(st, ST_TOK_KINDS), pos)
+        let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
         if kind == TOK_EOF { return 0 }
         if kind == TOK_LBRACE { depth += 1 }
         if kind == TOK_RBRACE { depth -= 1 }
@@ -105,12 +105,12 @@ fn cleanup_addressing_needed(st: CompilerState, start: i64) -> i64 {
 
 fn bind_cleanup_place(st: CompilerState, binding: i64, borrowed: bool) {
     if binding < 0 || !var_mutable(st, binding) { return }
-    if st_slot(st, ST_CLEANUP_ADDRESSING) == 0 &&
-        (st_slot(st, ST_UNWIND_DEFERS) == 0 || !type_is_unique(st, var_type(st, binding))) { return }
+    if move_graph_of(st).cleanup_addressing == 0 &&
+        (move_graph_of(st).unwind_defers == 0 || !type_is_unique(st, var_type(st, binding))) { return }
     let ty = var_type(st, binding)
     if ty < 0 { return }
     let ptr = new_temporary(st)
-    let pos = ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)
+    let pos = ivec_get(local_table_of(st).var_positions, binding)
     let kir = ty_to_kir(st, ty)
     let ptr_ty = f"ptr_mut:{kir}"
     let value = f"(var {var_kir_name(st, binding)})"
@@ -120,7 +120,7 @@ fn bind_cleanup_place(st: CompilerState, binding: i64, borrowed: bool) {
         stack_slot_address(st, pos, f"cleanup_place:{kir}", ptr_ty, value)
     }
     emit_stmt(st, "LET", "let", f" {ptr} {ptr_ty} {storage}")
-    svec_set(st_slot(st, ST_VAR_CLEANUP_PLACES), binding, ptr)
+    svec_set(move_graph_of(st).var_cleanup_places, binding, ptr)
 }
 
 fn emit_cleanup_place(st: CompilerState, binding: i64) {
@@ -128,13 +128,13 @@ fn emit_cleanup_place(st: CompilerState, binding: i64) {
 }
 
 fn register_cold_error_guard(st: CompilerState, pos: i64, ty: i64, value: String, id: i64) -> String {
-    st_set_slot(st, ST_CLEANUP_RUNTIME, 1)
+    state_set_cleanup_runtime(st, 1)
     let kir = ty_to_kir(st, ty)
     let callback = f"$cold_error.cleanup.{new_temporary(st)}"
     let mark = new_temporary(st)
     let record = new_temporary(st)
     let snapshot = new_temporary(st)
-    let _callback = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), f"FN {callback} void $record:i64 $reason:i32\nLET $snapshot i64 (PTR_LOAD i64 (var $record){cleanup_field(CLEANUP_PAYLOAD_WORD)})\nLET $resource {kir} (PTR_LOAD {kir} (var $snapshot) (int 0))\nEXPR {container_call(st, id, "(var $resource)", "")}\nENDFN")
+    let _callback = svec_push(closure_table_of(st).closure_functions, f"FN {callback} void $record:i64 $reason:i32\nLET $snapshot i64 (PTR_LOAD i64 (var $record){cleanup_field(CLEANUP_PAYLOAD_WORD)})\nLET $resource {kir} (PTR_LOAD {kir} (var $snapshot) (int 0))\nEXPR {container_call(st, id, "(var $resource)", "")}\nENDFN")
     emit_stmt(st, "LET", "let", f" {mark} i64 (call keel_cleanup_top)")
     emit_stmt(st, "LET", "let", f" {record} i64 {stack_words(st, pos, "cold_error_node", 5)}")
     let payload = stack_slot(st, pos, f"cold_error_payload:{kir}", value)
@@ -158,25 +158,25 @@ fn register_cold_error_cleanup(st: CompilerState, pos: i64, ty: i64, value: Stri
 }
 
 fn track_cold_error_guard(st: CompilerState, record: String, original: String) -> i64 {
-    let previous = st_slot(st, ST_COLD_ERROR_GUARDS)
+    let previous = move_graph_of(st).cold_error_guards
     if record == "" { return previous }
     let names = svec_new()
     let _record = svec_push(names, record)
     let _original = svec_push(names, original)
     let guard = ivec_new()
     let _previous = ivec_push(guard, previous)
-    let _function = ivec_push(guard, st_slot(st, ST_MOVE_FLOW))
-    let _activation = ivec_push(guard, st_slot(st, ST_ISLAND_RETURN))
-    let _closure = ivec_push(guard, st_slot(st, ST_CLOSURE_CAPTURES))
+    let _function = ivec_push(guard, move_graph_of(st).move_flow)
+    let _activation = ivec_push(guard, region_facts_of(st).island_return)
+    let _closure = ivec_push(guard, closure_frame_of(st).closure_captures)
     let _names = ivec_push(guard, names)
-    st_set_slot(st, ST_COLD_ERROR_GUARDS, guard)
+    state_set_cold_error_guards(st, guard)
     return previous
 }
 
 // The error payload is evaluated before cleanup runs. An outgoing view of
 // the same packet takes ownership from the pending enrichment guard.
 fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> String {
-    let mut guard = st_slot(st, ST_COLD_ERROR_GUARDS)
+    let mut guard = move_graph_of(st).cold_error_guards
     if guard == 0 || aggregate_kind(st, ty) != AGG_RESULT { return value }
     let err = type_component(st, ty, 1)
     if !declaration_in_package(st, err, "std.err", "AnyError") { return value }
@@ -186,9 +186,9 @@ fn preserve_returning_cold_error(st: CompilerState, ty: i64, value: String) -> S
     let returned = new_temporary(st)
     let checks = buf_new()
     while guard != 0 {
-        if ivec_get(guard, 1) == st_slot(st, ST_MOVE_FLOW) &&
-            ivec_get(guard, 2) == st_slot(st, ST_ISLAND_RETURN) &&
-            ivec_get(guard, 3) == st_slot(st, ST_CLOSURE_CAPTURES) {
+        if ivec_get(guard, 1) == move_graph_of(st).move_flow &&
+            ivec_get(guard, 2) == region_facts_of(st).island_return &&
+            ivec_get(guard, 3) == closure_frame_of(st).closure_captures {
             let names = ivec_get(guard, 4)
             let same = container_call(st, same_packet, svec_get(names, 1), f" (var {returned})")
             let release = container_call(st, unpin, svec_get(names, 1), "")
@@ -211,7 +211,7 @@ fn cleanup_error_name(cleanup: i64) -> String {
 }
 
 fn errdefer_statements(st: CompilerState, base: i64, condition: String) -> String {
-    let cleanups = ivec_get(st_slot(st, ST_MOVE_FLOW), 5)
+    let cleanups = ivec_get(move_graph_of(st).move_flow, 5)
     let out = buf_new()
     let mut i = base
     while i < flow_defer_count(st) {
@@ -231,7 +231,7 @@ fn cleanup_result_reason(st: CompilerState, ty: i64, value: String) -> i64 {
 }
 
 fn cleanup_exit_value(st: CompilerState, base: i64, ty: i64, value: String) -> String {
-    if st_slot(st, ST_ERROR_CLEANUP_USED) == 0 || aggregate_kind(st, ty) != AGG_RESULT { return value }
+    if helper_needs_of(st).error_cleanup_used == 0 || aggregate_kind(st, ty) != AGG_RESULT { return value }
     let name = new_temporary(st)
     let local = f"(var {name})"
     let condition = f"(match_expr bool {local} (arm err:_:{ty_to_kir(st, type_component(st, ty, 1))} (bool 1)) (default (bool 0)))"
@@ -242,13 +242,13 @@ fn cleanup_exit_value(st: CompilerState, base: i64, ty: i64, value: String) -> S
     let kir = ty_to_kir(st, ty)
     let rendered = f"(with_expr {kir} none (block (let {name} {kir} {value}){flags} (tail {local})))"
     if st_hir_frontend_capture(st).is_none() { return rendered }
-    let mode = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let mode = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let previous = begin_capture(st)
     hir_frontend_statement(st, "LET", "let", f" {name} {kir} {value}", name, kir, "", "", value)
     let _local = hir_frontend_record(st, local, ty, HirFrontendValue.Binding(name))
     let failed = hir_frontend_error_flag(st, condition, local)
-    let cleanups = ivec_get(st_slot(st, ST_MOVE_FLOW), 5)
+    let cleanups = ivec_get(move_graph_of(st).move_flow, 5)
     for i in base..flow_defer_count(st) {
         let cleanup = ivec_get(cleanups, i)
         if flow_defer_is_error_only(cleanup) {
@@ -257,9 +257,9 @@ fn cleanup_exit_value(st: CompilerState, base: i64, ty: i64, value: String) -> S
             hir_frontend_statement(st, "SET", "set", f" {place} {failed}", "", "", "", place, failed)
         }
     }
-    let buffer = st_slot(st, ST_KIR_BUF)
+    let buffer = form_builder_of(st).kir_buf
     let body = end_capture(st, previous)
-    st_set_slot(st, ST_INLINE_MODE, mode)
+    state_set_inline_mode(st, mode)
     hir_frontend_inline_block(st, buffer, body, local, ty)
     return hir_frontend_scoped_expr(st, rendered, ty, kir_block(body, local))
 }
@@ -269,7 +269,7 @@ fn cleanup_capture_bindings(st: CompilerState, cleanup: i64) -> i64 {
     let references = ivec_get(cleanup, 3)
     let mut i = 0
     while i < ivec_get(cleanup, 4) {
-        if contains_number(references, ivec_get(st_slot(st, ST_VAR_POSITIONS), i)) {
+        if contains_number(references, ivec_get(local_table_of(st).var_positions, i)) {
             let _binding = ivec_push(bindings, i)
         }
         i += 1
@@ -298,7 +298,7 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
         buf_push_str(locals, f"LET {name} {kir} (field (var $env) {field} {i64_text(index)})\n")
         index += 1
         // Explicit deferred moves also update the original owner's flags.
-        let plan = ivec_get(st_slot(st, ST_VAR_DROP_PLANS), binding)
+        let plan = ivec_get(move_graph_of(st).var_drop_plans, binding)
         let mut j = 0
         while plan != 0 && j < svec_len(plan) {
             let flag = svec_get(plan, j + 1)
@@ -314,16 +314,16 @@ fn emit_defer_callback(st: CompilerState, pos: i64, captures: i64, body: String,
     let mut entry = f"FN {callback} void $record:i64 $reason:i32\n"
     let mut payload = "(int 0)"
     if ivec_len(captures) > 0 {
-        let _layout = svec_push(st_slot(st, ST_CLOSURE_STRUCTS), f"STRUCT {env}{buf_as_str(fields)}")
+        let _layout = svec_push(closure_table_of(st).closure_structs, f"STRUCT {env}{buf_as_str(fields)}")
         payload = stack_slot(st, pos, f"defer_payload:{env}", f"(struct {env}{buf_as_str(initializers)})")
         entry = f"{entry}LET $snapshot i64 (PTR_LOAD i64 (var $record){cleanup_field(CLEANUP_PAYLOAD_WORD)})\nLET $env {env_kir} (PTR_LOAD {env_kir} (var $snapshot) (int 0))\n{buf_as_str(locals)}"
     }
     let block = kir_block(body, "")
     let omitted = ivec_len(captures) == 0 && hir_frontend_lift(st, callback, TY_VOID, block, "", 0)
     let work = if omitted { "" } else { f"EXPR (with_expr void none {block})\n" }
-    let _callback = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), f"{entry}{work}ENDFN")
+    let _callback = svec_push(closure_table_of(st).closure_functions, f"{entry}{work}ENDFN")
 
-    st_set_slot(st, ST_CLEANUP_RUNTIME, 1)
+    state_set_cleanup_runtime(st, 1)
     let mark = new_temporary(st)
     let record = new_temporary(st)
     let top = hir_frontend_render_call(st, 0, "keel_cleanup_top", 0)
@@ -360,7 +360,7 @@ fn emit_captured_defer(st: CompilerState, pos: i64, cleanup: i64, body: String, 
     hir_frontend_control(st, "DEFER", "", " (defer (block", "", "", "", "")
     let normal_exit = hir_frontend_integer(st, 8, 0)
     let reason = if on_error {
-        st_set_slot(st, ST_ERROR_CLEANUP_USED, 1)
+        state_set_error_cleanup_used(st, 1)
         let place = hir_frontend_record(st, f"(var {flag})", TY_BOOL, HirFrontendValue.Binding(flag))
         let error_exit = hir_frontend_integer(st, 8, 1)
         let result = hir_frontend_if(st, f"(ifexpr i32 {place} {error_exit} {normal_exit})", 8, place, error_exit, normal_exit)
@@ -378,13 +378,13 @@ fn emit_captured_defer(st: CompilerState, pos: i64, cleanup: i64, body: String, 
 
 fn enable_unwind_defers(st: CompilerState) {
     let mut pos = 0
-    while pos < ivec_len(st_slot(st, ST_TOK_KINDS)) {
-        if ivec_get(st_slot(st, ST_TOK_KINDS), pos) == TOK_IDENT {
+    while pos < ivec_len(token_buffer_of(st).tok_kinds) {
+        if ivec_get(token_buffer_of(st).tok_kinds, pos) == TOK_IDENT {
             let word = token_text(st, pos)
             if isolate_call_prefix(st, pos) > 0 ||
-                (str_eq(word, "with") && ivec_get(st_slot(st, ST_TOK_KINDS), pos + 1) == TOK_LPAREN &&
-                 str_eq(token_text(st, pos + 2), "err") && ivec_get(st_slot(st, ST_TOK_KINDS), pos + 3) == TOK_COLON) {
-                st_set_slot(st, ST_UNWIND_DEFERS, 1)
+                (str_eq(word, "with") && ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == TOK_LPAREN &&
+                 str_eq(token_text(st, pos + 2), "err") && ivec_get(token_buffer_of(st).tok_kinds, pos + 3) == TOK_COLON) {
+                state_set_unwind_defers(st, 1)
                 return
             }
         }
@@ -397,8 +397,8 @@ fn island_handle_field(st: CompilerState) -> String {
 }
 
 fn island_pin_statements(st: CompilerState, pos: i64, handle: String, ticket: String) -> String {
-    st_set_slot(st, ST_CLEANUP_RUNTIME, 1)
-    st_set_slot(st, ST_ISLAND_PIN_CLEANUP, 1)
+    state_set_cleanup_runtime(st, 1)
+    state_set_island_pin_cleanup(st, 1)
     let mark = new_temporary(st)
     let node = new_temporary(st)
     let address = f"(var {node})"
@@ -435,7 +435,7 @@ fn inside_drop_owner(st: CompilerState, pos: i64, binding: i64, place: String) -
         let method = owner_destructor(st, pos, ty)
         if method < 0 { continue }
         if binding == 0 && path == var_kir_value(st, binding) &&
-            method == st_slot(st, ST_CURRENT_FN_ID) { continue }
+            method == body_frame_of(st).current_fn_id { continue }
         return true
     }
     return false
@@ -444,9 +444,9 @@ fn inside_drop_owner(st: CompilerState, pos: i64, binding: i64, place: String) -
 // Nested array and variant destructors share the enclosing place's flag.
 // Zero means an explicit drop, and -1 means the storage owns the cleanup.
 fn check_drop_effect(st: CompilerState, pos: i64, method: i64, scope: i64, boundary: bool) {
-    let name = token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), method))
+    let name = token_text(st, ivec_get(decl_table_of(st).fn_positions, method))
     record_callee_suspension(st, pos, name, method, scope, boundary)
-    let effects = declared_effect_mask(ivec_get(st_slot(st, ST_FN_FLAGS), method))
+    let effects = declared_effect_mask(ivec_get(decl_table_of(st).fn_flags, method))
     check_resolved_call_effects(st, pos, method, name, effects, false)
 }
 
@@ -461,8 +461,8 @@ fn affine_drop_plan(st: CompilerState, pos: i64, ty: i64, place: String, plan: i
     let method = owner_destructor(st, pos, ty)
     if method >= 0 {
         if methods >= 0 {
-            let effects = declared_effect_mask(ivec_get(st_slot(st, ST_FN_FLAGS), method))
-            check_scoped_suspend(st, pos, token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), method)), effects, false)
+            let effects = declared_effect_mask(ivec_get(decl_table_of(st).fn_flags, method))
+            check_scoped_suspend(st, pos, token_text(st, ivec_get(decl_table_of(st).fn_positions, method)), effects, false)
             if methods == 0 { check_drop_effect(st, pos, method, current_suspend_scope(st), err_boundary_active(st)) }
             else { let _method = ivec_push(methods, method) }
         }
@@ -548,12 +548,12 @@ fn affine_drop_expr(st: CompilerState, pos: i64, ty: i64, value: String, methods
 }
 
 fn affine_flag(st: CompilerState, name: String) -> String {
-    if st_slot(st, ST_UNWIND_DEFERS) != 0 { return f"(un * (var {name}))" }
+    if move_graph_of(st).unwind_defers != 0 { return f"(un * (var {name}))" }
     return f"(var {name})"
 }
 
 fn register_unwind_drop(st: CompilerState, binding: i64, plan: i64) {
-    let pos = ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)
+    let pos = ivec_get(local_table_of(st).var_positions, binding)
     let mut i = 0
     while i < svec_len(plan) {
         let flag = svec_get(plan, i + 1)
@@ -561,15 +561,15 @@ fn register_unwind_drop(st: CompilerState, binding: i64, plan: i64) {
         emit_stmt(st, "LET", "let", f" {flag} ptr_mut:i64 {slot}")
         i += 3
     }
-    let mode = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let mode = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let previous = begin_capture(st)
     while i > 0 {
         i -= 3
         emit_guarded_drop(st, svec_get(plan, i + 1), svec_get(plan, i + 2))
     }
     let body = end_capture(st, previous)
-    st_set_slot(st, ST_INLINE_MODE, mode)
+    state_set_inline_mode(st, mode)
     let captures = ivec_new()
     let _owner = ivec_push(captures, binding)
     let mark = emit_defer_callback(st, pos, captures, body, false)
@@ -582,15 +582,15 @@ fn register_affine_drop(st: CompilerState, binding: i64) {
     if binding < 0 || !type_is_unique(st, var_type(st, binding)) { return }
     if linear_obligation(st, var_type(st, binding)) == 1 { return }
     if declaration_in_package(st, var_type(st, binding), "std.collections", "MapEntry") &&
-        affine_storage_method(st, ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)) != "" { return }
+        affine_storage_method(st, ivec_get(local_table_of(st).var_positions, binding)) != "" { return }
     let plan = svec_new()
-    let pos = ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)
+    let pos = ivec_get(local_table_of(st).var_positions, binding)
     // A storage transfer disarms the parameter's plan. The initialized
     // container slot owns the drop, including its nested destructor effects.
     affine_drop_plan(st, pos, var_type(st, binding), var_kir_value(st, binding), plan, true,
         if affine_storage_transfer(st, pos, binding) { -1 } else { 0 })
-    ivec_set(st_slot(st, ST_VAR_DROP_PLANS), binding, plan)
-    if svec_len(plan) > 0 && st_slot(st, ST_UNWIND_DEFERS) != 0 {
+    ivec_set(move_graph_of(st).var_drop_plans, binding, plan)
+    if svec_len(plan) > 0 && move_graph_of(st).unwind_defers != 0 {
         register_unwind_drop(st, binding, plan)
         return
     }
@@ -615,7 +615,7 @@ fn emit_guarded_drop(st: CompilerState, flag: String, drop: String) {
 // original flags remain armed for the ordinary early-return cleanup.
 fn update_affine_drop(st: CompilerState, binding: i64, place: String, replace: bool) {
     if binding < 0 { return }
-    let plan = ivec_get(st_slot(st, ST_VAR_DROP_PLANS), binding)
+    let plan = ivec_get(move_graph_of(st).var_drop_plans, binding)
     if plan == 0 { return }
     let mut i = svec_len(plan)
     while i > 0 {
@@ -638,7 +638,7 @@ fn update_affine_drop(st: CompilerState, binding: i64, place: String, replace: b
 // The RHS has already run. Its move may have left this exact slot empty.
 // A different source slot must stay excluded from the eventual array drop.
 fn replace_array_element(st: CompilerState, pos: i64, binding: i64, places: i64, old: String, drop: String) {
-    let plan = if binding >= 0 { ivec_get(st_slot(st, ST_VAR_DROP_PLANS), binding) } else { 0 }
+    let plan = if binding >= 0 { ivec_get(move_graph_of(st).var_drop_plans, binding) } else { 0 }
     if plan != 0 && svec_len(places) == 3 && old == svec_get(places, 2) {
         let mut i = 0
         while i < svec_len(plan) {
@@ -673,9 +673,9 @@ fn affine_buffer_type(st: CompilerState, ty: i64) -> bool {
 // snapshot of a slot. The initialized range, not the snapshot, owns it.
 fn affine_storage_method(st: CompilerState, pos: i64) -> String {
     if !bundled_effect_declaration(st, pos) || package_name(st, pos) != "std.collections" { return "" }
-    let file = host_path_basename(svec_get(st_slot(st, ST_TOK_FILES), pos))
+    let file = host_path_basename(svec_get(token_buffer_of(st).tok_files, pos))
     if file != "vec.kova" && file != "map.kova" { return "" }
-    return token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), st_slot(st, ST_SUSPEND_SCOPE)))
+    return token_text(st, ivec_get(decl_table_of(st).fn_positions, body_frame_of(st).suspend_scope))
 }
 
 fn affine_slot_access(st: CompilerState, pos: i64) -> bool {
@@ -689,7 +689,7 @@ fn affine_storage_transfer(st: CompilerState, pos: i64, binding: i64) -> bool {
     if method == "" { return false }
     let ty = var_type(st, binding)
     if declaration_in_package(st, ty, "std.collections", "MapEntry") { return true }
-    if binding >= st_slot(st, ST_PARAMETER_COUNT) { return false }
+    if binding >= body_frame_of(st).parameter_count { return false }
     return method == "push" || method == "write" || method == "insert" || method == "upsert" ||
         method == "update_entry" || method == "write_new_entry"
 }

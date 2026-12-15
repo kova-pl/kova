@@ -35,7 +35,7 @@ fn is_integer_type(ty: i64) -> bool {
 }
 
 fn configured_pointer_width(st: CompilerState) -> i64 {
-    if str_eq(svec_get(st_slot(st, ST_TARGET_CONFIG), 2), "32") { return 32 }
+    if str_eq(svec_get(target_info_of(st).target_config, 2), "32") { return 32 }
     return 64
 }
 
@@ -269,7 +269,7 @@ fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
             buf_push_str(out, unsigned_text(bits.bitcast[u64]()))
         } else { buf_push_decimal_i64(out, bits) }
     } else if kind == 16 {
-        buf_push_str(out, svec_get(st_slot(st, ST_METADATA_TYPE_NAMES), type_component(st, ty, 0)))
+        buf_push_str(out, svec_get(type_store_of(st).metadata_type_names, type_component(st, ty, 0)))
     } else if kind == 15 {
         let parts = member_types(st, ty)
         let head = diagnostic_type_name(st, ivec_get(parts, 0))
@@ -326,7 +326,7 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
 }
 
 fn fn_ret(st: CompilerState, id: i64) -> i64 {
-    return ivec_get(st_slot(st, ST_FN_RETS), id)
+    return ivec_get(decl_table_of(st).fn_rets, id)
 }
 
 // Aggregate IDs follow the built-in types and share one table. Named aggregates store
@@ -344,7 +344,7 @@ fn fn_ret(st: CompilerState, id: i64) -> i64 {
 // canonical const arguments (19), fixed arrays (20), and C pointers (21)
 // use structural keys.
 fn aggregate_table(st: CompilerState) -> i64 {
-    return st_slot(st, ST_AGGREGATES)
+    return type_store_of(st).aggregates
 }
 
 fn aggregate_entry(st: CompilerState, ty: i64) -> i64 {
@@ -458,7 +458,7 @@ fn grow_structural_types(st: CompilerState, old: i64, capacity: i64) -> i64 {
         }
         i += 1
     }
-    st_set_slot(st, ST_STRUCTURAL_TYPES, slots)
+    state_set_structural_types(st, slots)
     return slots
 }
 
@@ -471,7 +471,7 @@ fn intern_type(st: CompilerState, pos: i64, kind: i64, types: i64) -> i64 {
         defer st_set_contract_declaration_arena(st, Some(arena))
         return with (mem: arena) { intern_type(st, pos, kind, copy_number_row(types)) }
     }
-    let mut slots = st_slot(st, ST_STRUCTURAL_TYPES)
+    let mut slots = type_store_of(st).structural_types
     let mut capacity = ivec_len(slots)
     let mut slot = 0
     if capacity > 0 {
@@ -479,7 +479,7 @@ fn intern_type(st: CompilerState, pos: i64, kind: i64, types: i64) -> i64 {
         let found = ivec_get(slots, slot)
         if found != 0 { return found }
     }
-    let count = st_slot(st, ST_STRUCTURAL_TYPE_COUNT)
+    let count = type_store_of(st).structural_type_count
     if (count + 1) * 100 >= capacity * 65 {
         if capacity == 0 {
             capacity = 16
@@ -496,7 +496,7 @@ fn intern_type(st: CompilerState, pos: i64, kind: i64, types: i64) -> i64 {
     let _types: i64 = ivec_push(entry, types)
     let ty = ivec_push(aggregate_table(st), entry) + first_aggregate_type()
     ivec_set(slots, slot, ty)
-    st_set_slot(st, ST_STRUCTURAL_TYPE_COUNT, count + 1)
+    state_set_structural_type_count(st, count + 1)
     return ty
 }
 
@@ -586,7 +586,7 @@ fn is_arena_manager(st: CompilerState, ty: i64) -> bool {
     }
     let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
     let index: i64 = find_member_name(member_names(st, ty), "handle")
-    return str_eq(svec_get(st_slot(st, ST_MODULE_PACKAGES), owner), "std.mem") &&
+    return str_eq(svec_get(source_snapshot_of(st).module_packages, owner), "std.mem") &&
         index >= 0 && ivec_get(member_types(st, ty), index) == 0
 }
 
@@ -619,7 +619,7 @@ fn function_type(st: CompilerState, pos: i64, params: i64, ret: i64, effects: i6
 }
 
 fn function_value_type(st: CompilerState, id: i64) -> i64 {
-    let flags: i64 = ivec_get(st_slot(st, ST_FN_FLAGS), id)
+    let flags: i64 = ivec_get(decl_table_of(st).fn_flags, id)
     let mut effects: i64 = declared_effect_mask(flags)
     let mask = effect_parameter_index(st, id)
     if mask != 0 {
@@ -636,7 +636,7 @@ fn function_value_type(st: CompilerState, id: i64) -> i64 {
         if !modeled_non_io_foreign(st, id, flags) { effects = effects & ~4 }
         effects = effects | FN_ABI_EXTERN_C
     }
-    return function_type(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id), fn_param_types(st, id),
+    return function_type(st, ivec_get(decl_table_of(st).fn_positions, id), fn_param_types(st, id),
         fn_ret(st, id), effects)
 }
 
@@ -729,7 +729,7 @@ fn type_contains_slice_or_ref(st: CompilerState, ty: i64) -> bool {
 fn container_storage_type(st: CompilerState, ty: i64) -> bool {
     if aggregate_kind(st, ty) != AGG_STRUCT { return false }
     let name = aggregate_base_name(st, ty)
-    let pkg = svec_get(st_slot(st, ST_MODULE_PACKAGES), token_package(st, ivec_get(aggregate_entry(st, ty), 0)))
+    let pkg = svec_get(source_snapshot_of(st).module_packages, token_package(st, ivec_get(aggregate_entry(st, ty), 0)))
     if pkg == "std.collections" {
         return collection_storage_name(name) || name == "EntityStore"
     }
@@ -782,14 +782,14 @@ fn type_reaches(st: CompilerState, ty: i64, property: i64, visited: i64) -> bool
     if ty < first_aggregate_type() {
         return ty == TY_STRING && (property == 3 || property == 5 || property == 7)
     }
-    let generation = st_slot(st, ST_TYPE_REACH_GENERATION) + 1
-    st_set_slot(st, ST_TYPE_REACH_GENERATION, generation)
+    let generation = type_store_of(st).type_reach_generation + 1
+    state_set_type_reach_generation(st, generation)
     let count = ivec_len(visited)
     let mut i = 0
     while i < count {
         let seed = ivec_get(visited, i)
         if seed >= first_aggregate_type() {
-            mark_type_reached(st_slot(st, ST_TYPE_REACH_MARKS), seed - first_aggregate_type(), generation)
+            mark_type_reached(type_store_of(st).type_reach_marks, seed - first_aggregate_type(), generation)
         }
         i += 1
     }
@@ -813,7 +813,7 @@ fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64)
     let first = first_aggregate_type()
     if ty < first { return ty == TY_STRING && (property == 3 || property == 5 || property == 7) }
     let slot = ty - first
-    let entry = ivec_get(st_slot(st, ST_AGGREGATES), slot)
+    let entry = ivec_get(type_store_of(st).aggregates, slot)
     if entry == 0 { return false }
     let kind = ivec_get(entry, 1)
     let types = ivec_get(entry, 3)
@@ -843,7 +843,7 @@ fn type_reaches_from(st: CompilerState, ty: i64, property: i64, generation: i64)
     if kind >= 7 && kind != 17 && kind != 20 && kind != 22 && !(kind == 9 && property == 1) {
         return false
     }
-    let marks = st_slot(st, ST_TYPE_REACH_MARKS)
+    let marks = type_store_of(st).type_reach_marks
     if ivec_get(marks, slot) == generation { return false }
     mark_type_reached(marks, slot, generation)
     if (property == 2 || property == 9) && kind == AGG_STRUCT && ivec_get(entry, 5) != 0 && affine_buffer_type(st, ty) {
@@ -1016,28 +1016,28 @@ fn contains_number(values: i64, value: i64) -> bool {
 // Expressions that need KIR statements collect them before deciding where
 // their value is evaluated. A capture can be nested inside another capture.
 fn begin_capture(st: CompilerState) -> i64 {
-    let previous: i64 = st_slot(st, ST_KIR_BUF)
-    st_set_slot(st, ST_KIR_BUF, buf_new())
+    let previous: i64 = form_builder_of(st).kir_buf
+    state_set_kir_buf(st, buf_new())
     return previous
 }
 
 fn end_capture(st: CompilerState, previous: i64) -> String {
-    let captured: String = buf_as_str(st_slot(st, ST_KIR_BUF))
-    st_set_slot(st, ST_KIR_BUF, previous)
+    let captured: String = buf_as_str(form_builder_of(st).kir_buf)
+    state_set_kir_buf(st, previous)
     return captured
 }
 
 fn emit_statements(st: CompilerState, statements: String) {
     record_snapshot_body_chunk(st, statements)
-    let buffer = st_slot(st, ST_KIR_BUF)
+    let buffer = form_builder_of(st).kir_buf
     if buffer == 0 {
         if let Some(lines) = st_kir_check_lines(st) { kir_append_lines(lines, statements, false) }
     } else { buf_push_str(buffer, statements) }
 }
 
 fn new_temporary(st: CompilerState) -> String {
-    let id: i64 = st_slot(st, ST_NEXT_TEMPORARY)
-    st_set_slot(st, ST_NEXT_TEMPORARY, id + 1)
+    let id: i64 = body_frame_of(st).next_temporary
+    state_set_next_temporary(st, id + 1)
     return "$tmp." + i64_text(id)
 }
 

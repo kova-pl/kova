@@ -323,7 +323,7 @@ fn hir_frontend_control(st: CompilerState, opcode: String, args: String, form: S
 fn hir_frontend_record_statement(st: CompilerState, opcode: String, binding: String, binding_type: String,
                                  operator: String, place: String, value: String, rendered: String) {
     let Some(capture) = st_hir_frontend_capture(st) else { return }
-    let buffer = st_slot(st, ST_KIR_BUF)
+    let buffer = form_builder_of(st).kir_buf
     let lhs = if place == "" { -1 } else { hir_frontend_find(capture, place) ?? { return } }
     let rhs = if value == "" { -1 } else { hir_frontend_find(capture, value) ?? { return } }
     let mut statement = HirFrontendStmt {
@@ -387,12 +387,12 @@ fn hir_frontend_finish(st: CompilerState, symbol: String, result_type: i64, firs
         stmt.line -= first_line
         statements.push(stmt)
         // Keep the line slot so the typed statement can use its source anchor.
-        if st_flag(st, ST_OMIT_FRONTEND_BODY_KIR) { let _changed = lines.set(row.line, "") }
+        if (build_plan_of(st).omit_frontend_body_kir != 0) { let _changed = lines.set(row.line, "") }
     }
     bodies.push(HirFrontendBody {
         symbol: symbol, expressions: expressions, arguments: capture.arguments.clone(), statements: statements,
         inline_blocks: capture.inline_blocks.clone(), match_arms: capture.match_arms.clone(),
-        result_type: ty_to_kir(st, result_type), without_kir: st_flag(st, ST_OMIT_FRONTEND_BODY_KIR),
+        result_type: ty_to_kir(st, result_type), without_kir: (build_plan_of(st).omit_frontend_body_kir != 0),
     })
 }
 
@@ -435,9 +435,9 @@ fn hir_frontend_lift(st: CompilerState, symbol: String, result_type: i64, block:
     bodies.push(HirFrontendBody {
         symbol: symbol, expressions: expressions, statements: statements,
         arguments: capture.arguments.clone(), inline_blocks: blocks,
-        match_arms: capture.match_arms.clone(), result_type: ty_to_kir(st, result_type), without_kir: st_flag(st, ST_OMIT_FRONTEND_BODY_KIR),
+        match_arms: capture.match_arms.clone(), result_type: ty_to_kir(st, result_type), without_kir: (build_plan_of(st).omit_frontend_body_kir != 0),
     })
-    return st_flag(st, ST_OMIT_FRONTEND_BODY_KIR)
+    return (build_plan_of(st).omit_frontend_body_kir != 0)
 }
 
 fn hir_frontend_begin(statement_buffer: i64) -> Option[HirFrontendCapture] {
@@ -478,7 +478,7 @@ fn hir_frontend_end(capture: HirFrontendCapture) {
 // proof with the loop so cached KIR and whole-module lowering use the same facts.
 fn hir_frontend_emit_loop_facts(st: CompilerState, capture: HirFrontendCapture, base: i64) {
     if capture.statements.len() != 2 { return }
-    let owner = st_slot(st, ST_SUSPEND_SCOPE)
+    let owner = body_frame_of(st).suspend_scope
     if owner < 0 { return }
     let left = capture.statements.index_get(0)
     let right = capture.statements.index_get(1)
@@ -492,7 +492,7 @@ fn hir_frontend_emit_loop_facts(st: CompilerState, capture: HirFrontendCapture, 
     let array_ty = var_type(st, binding)
     if aggregate_kind(st, array_ty) != AGG_ARRAY || type_component(st, array_ty, 0) != 0 { return }
 
-    let symbol = kir_function_name(st, svec_get(st_slot(st, ST_FN_NAMES), owner))
+    let symbol = kir_function_name(st, svec_get(decl_table_of(st).fn_names, owner))
     let hir = hir_module(symbol)
     let mut types = FrontendHirTypes { table: hir.types, slots: HashMap[i64, i64].create() }
     let element = frontend_hir_type(st, mut types, type_component(st, array_ty, 0))
@@ -500,10 +500,10 @@ fn hir_frontend_emit_loop_facts(st: CompilerState, capture: HirFrontendCapture, 
     let function = hir_add_fn(hir, symbol, element)
     let func = hir.functions.index_get(function.slot)
     defer hir_destroy_loop_projection(hir, func)
-    let pos = ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)
+    let pos = ivec_get(local_table_of(st).var_positions, binding)
     let name = var_kir_name(st, binding)
     let local = hir_add_binding(func, HirBinding { name: name, type_id: array, span_pos: pos })
-    let ordinal = pos - ivec_get(st_slot(st, ST_FN_POSITIONS), owner)
+    let ordinal = pos - ivec_get(decl_table_of(st).fn_positions, owner)
     if ordinal < 0 || ordinal > 4294967295 { return }
     let root = StableLocalIdentity {
         owner_item_key: symbol, scope_ordinal: 0, decl_ordinal: builtin.lossy_to[u32](ordinal), debug_name: name,
@@ -592,7 +592,7 @@ fn declaration_in_package(st: CompilerState, ty: i64, package_name: String, name
     let kind = aggregate_kind(st, ty)
     return kind >= AGG_STRUCT && kind <= AGG_ENUM &&
         str_eq(aggregate_base_name(st, ty), name) &&
-        str_eq(svec_get(st_slot(st, ST_MODULE_PACKAGES), token_package(st, ivec_get(aggregate_entry(st, ty), 0))), package_name)
+        str_eq(svec_get(source_snapshot_of(st).module_packages, token_package(st, ivec_get(aggregate_entry(st, ty), 0))), package_name)
 }
 
 fn legacy_collection_storage_name(name: String) -> bool {

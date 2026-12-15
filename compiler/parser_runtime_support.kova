@@ -44,39 +44,39 @@ import parser_types_sigs
 // Test discovery, builtin/string/protocol support and shared leaf utilities.
 
 fn snapshot_owner(st: CompilerState) -> String {
-    let id: i64 = st_slot(st, ST_CURRENT_FN_ID)
-    if id >= 0 && id < svec_len(st_slot(st, ST_FN_NAMES)) {
-        return svec_get(st_slot(st, ST_FN_NAMES), id)
+    let id: i64 = body_frame_of(st).current_fn_id
+    if id >= 0 && id < svec_len(decl_table_of(st).fn_names) {
+        return svec_get(decl_table_of(st).fn_names, id)
     }
     return ""
 }
 
 fn record_local(st: CompilerState, pos: i64, ty: i64, is_mut: i64, owner: String) {
-    if st_slot(st, ST_STRUCTURED_OUTPUT) == 0 || pos < 0 { return }
-    if pair_index_find(st_slot(st, ST_SNAPSHOT_LOCAL_SEEN), pos, 0) != 0 { return }
-    pair_index_insert(st_slot(st, ST_SNAPSHOT_LOCAL_SEEN), pos, 0, 1)
-    let _pos: i64 = ivec_push(st_slot(st, ST_SNAPSHOT_LOCALS), pos)
-    let _ty: i64 = ivec_push(st_slot(st, ST_SNAPSHOT_LOCALS), ty)
-    let _mut: i64 = ivec_push(st_slot(st, ST_SNAPSHOT_LOCALS), is_mut)
-    let _depth: i64 = ivec_push(st_slot(st, ST_SNAPSHOT_LOCALS), st_slot(st, ST_SCOPE_DEPTH))
-    let _name: i64 = svec_push(st_slot(st, ST_SNAPSHOT_LOCAL_STRINGS), token_text(st, pos))
-    let _owner: i64 = svec_push(st_slot(st, ST_SNAPSHOT_LOCAL_STRINGS), owner)
+    if build_plan_of(st).structured_output == 0 || pos < 0 { return }
+    if pair_index_find(analysis_index_of(st).snapshot_local_seen, pos, 0) != 0 { return }
+    pair_index_insert(analysis_index_of(st).snapshot_local_seen, pos, 0, 1)
+    let _pos: i64 = ivec_push(analysis_index_of(st).snapshot_locals, pos)
+    let _ty: i64 = ivec_push(analysis_index_of(st).snapshot_locals, ty)
+    let _mut: i64 = ivec_push(analysis_index_of(st).snapshot_locals, is_mut)
+    let _depth: i64 = ivec_push(analysis_index_of(st).snapshot_locals, body_frame_of(st).scope_depth)
+    let _name: i64 = svec_push(analysis_index_of(st).snapshot_local_strings, token_text(st, pos))
+    let _owner: i64 = svec_push(analysis_index_of(st).snapshot_local_strings, owner)
 }
 
 fn record_deprecated_site(st: CompilerState, pos: i64, name: String, id: i64) {
-    if st_slot(st, ST_STRUCTURED_OUTPUT) == 0 || id < 0 { return }
+    if build_plan_of(st).structured_output == 0 || id < 0 { return }
     if function_annotation(st, id, "deprecated") == 0 { return }
-    let _pos: i64 = ivec_push(st_slot(st, ST_DEPRECATED_SITES), pos)
-    let _name: i64 = svec_push(st_slot(st, ST_DEPRECATED_NAMES), name)
+    let _pos: i64 = ivec_push(lint_state_of(st).deprecated_sites, pos)
+    let _name: i64 = svec_push(lint_state_of(st).deprecated_names, name)
 }
 
 fn current_function_owner(st: CompilerState) -> i64 {
-    let id: i64 = st_slot(st, ST_CURRENT_FN_ID)
+    let id: i64 = body_frame_of(st).current_fn_id
     if id < 0 { return -1 }
-    let mut i: i64 = ivec_len(st_slot(st, ST_DECLARATIONS))
+    let mut i: i64 = ivec_len(decl_table_of(st).declarations)
     while i > 0 {
         i -= 1
-        let declaration: i64 = ivec_get(st_slot(st, ST_DECLARATIONS), i)
+        let declaration: i64 = ivec_get(decl_table_of(st).declarations, i)
         if ivec_get(declaration, 0) == id {
             return ivec_get(ivec_get(declaration, 1), 10)
         }
@@ -89,12 +89,12 @@ fn function_reference(st: CompilerState, pos: i64, name: String, id: i64) -> Str
         set_last_ty(st, -1)
         return "(void)"
     }
-    if comptime_closure_signature(st, ivec_get(st_slot(st, ST_COMPTIME_SIGNATURES), id)) {
+    if comptime_closure_signature(st, ivec_get(const_table_of(st).comptime_signatures, id)) {
         report_error_at(st, pos, "E0812", "ComptimeClosure cannot escape the annotation evaluator")
         set_last_ty(st, -1)
         return "(void)"
     }
-    if is_rt_atomic_intrinsic_symbol(svec_get(st_slot(st, ST_FN_NAMES), id)) {
+    if is_rt_atomic_intrinsic_symbol(svec_get(decl_table_of(st).fn_names, id)) {
         report_error_at(st, pos, "E0926", "atomic intrinsics require a direct call")
         set_last_ty(st, -1)
         return "(void)"
@@ -105,14 +105,14 @@ fn function_reference(st: CompilerState, pos: i64, name: String, id: i64) -> Str
     if raw_mem_operation(st, id) {
         report_error_at(st, pos, "E0223", "raw memory reclamation cannot be used as a safe function value; wrap the call in an unsafe block")
     }
-    let declaration: i64 = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
+    let declaration: i64 = ivec_get(decl_table_of(st).fn_positions, id)
     let mut ty: i64 = function_value_type(st, id)
     let lazy = ty >= 0 && is_lazy_import_call(st, pos, declaration, name, -1)
     if lazy {
         let effects = function_effects(st, ty)
         ty = function_type(st, declaration, fn_param_types(st, id), fn_ret(st, id), effects - effects % 2)
     }
-    let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+    let expected: i64 = body_frame_of(st).expected_expr_ty
     let target: String = kir_function_name(st, name)
     if c_function_pointer(st, ty) || can_form_c_callback(st, expected, ty) {
         let mut thin: i64 = ty
@@ -151,12 +151,12 @@ fn add_operand(list: i64, expr: String, prelude: String, ty: i64) {
 fn group_followed_by_optional(st: CompilerState, open: i64) -> bool {
     let mut pos = open + 1
     let mut depth = 1
-    while pos < ivec_len(st_slot(st, ST_TOK_KINDS)) {
-        let kind = ivec_get(st_slot(st, ST_TOK_KINDS), pos)
+    while pos < ivec_len(token_buffer_of(st).tok_kinds) {
+        let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
         if kind == 0 { return false }
         if kind == 40 { depth += 1 }
         if kind == 41 { depth -= 1 }
-        if depth == 0 { return ivec_get(st_slot(st, ST_TOK_KINDS), pos + 1) == TOK_QUESTION_DOT }
+        if depth == 0 { return ivec_get(token_buffer_of(st).tok_kinds, pos + 1) == TOK_QUESTION_DOT }
         pos += 1
     }
     return false
@@ -228,7 +228,7 @@ fn integer_bound(st: CompilerState, ty: i64, minimum: bool) -> String {
 }
 
 fn integer_operation_hint(st: CompilerState, checked: bool) -> i64 {
-    let mut expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+    let mut expected: i64 = body_frame_of(st).expected_expr_ty
     if checked && aggregate_kind(st, expected) == 4 {
         expected = type_component(st, expected, 0)
     } else if checked && peek_kind(st) != 22 {
@@ -248,13 +248,13 @@ fn is_compiler_builtin(name: String) -> bool {
 
 fn frontend_shadowed_builtins(st: CompilerState) -> String {
     let names = svec_new()
-    collect_shadowed_builtins(st_slot(st, ST_FN_NAMES), names)
-    collect_shadowed_builtins(st_slot(st, ST_FN_TEMPLATE_NAMES), names)
+    collect_shadowed_builtins(decl_table_of(st).fn_names, names)
+    collect_shadowed_builtins(specialization_queue_of(st).fn_template_names, names)
     return bmeta_cache_quoted(names)
 }
 
 fn note_builtin_call_fallback(st: CompilerState, name: String) {
-    if st_slot(st, ST_FRONTEND_CACHING) != 0 {
+    if cache_transaction_of(st).frontend_caching != 0 {
         unsafe { host_frontend_builtin_fallback(st_frontend(st), name) }
     }
 }
@@ -281,11 +281,11 @@ fn cgu_function_annotation(scope: CguEmissionScope, shared_body: String) -> Stri
 }
 
 fn emit_cgu_owner(st: CompilerState, kind: String, name: String, pos: i64) {
-    if !st_flag(st, ST_EMIT_CGU_SOURCES) || pos < 0 { return }
+    if !(build_plan_of(st).emit_cgu_sources != 0) || pos < 0 { return }
     let owner = token_package(st, pos)
     if owner < 0 { return }
     emit_line(st, "; cgu-owner " + kind + " " + kir_comment_quote(name) + " " +
-        kir_comment_quote(svec_get(st_slot(st, ST_MODULE_PACKAGES), owner)))
+        kir_comment_quote(svec_get(source_snapshot_of(st).module_packages, owner)))
 }
 
 fn cgu_helper_annotation(st: CompilerState) -> String {
@@ -304,8 +304,8 @@ fn next_closure_id(st: CompilerState) -> i64 {
         let hash = lkp_hash_shard(scope.symbol + ":" + i64_text(scope.next_closure))
         return builtin.bitcast[i64]((hash & 2305843009213693951) + 2305843009213693952)
     }
-    let id = st_slot(st, ST_NEXT_CLOSURE)
-    st_set_slot(st, ST_NEXT_CLOSURE, id + 1)
+    let id = closure_table_of(st).next_closure
+    state_set_next_closure(st, id + 1)
     return id
 }
 
@@ -321,9 +321,9 @@ fn record_closure_return(st: CompilerState, pos: i64, ty: i64) {
     if ty < 0 {
         return
     }
-    let known: i64 = st_slot(st, ST_CLOSURE_RETURN_TY)
+    let known: i64 = closure_frame_of(st).closure_return_ty
     if known < 0 {
-        st_set_slot(st, ST_CLOSURE_RETURN_TY, ty)
+        state_set_closure_return_ty(st, ty)
     } else if known != ty && !assignable(st, known, ty) {
         report_error_at(st, pos, "E0202", "conflicting closure return types: expected " +
             type_name(st, known) + ", found " + type_name(st, ty))
@@ -338,11 +338,11 @@ fn save_closure_body(st: CompilerState, pos: i64, name: String, ret: i64, params
     let expression = if omitted { "" } else { "EXPR (with_expr void none " + kir_block(body, "") + ")\n" }
     let declaration: String = "FN " + name + " " + ty_to_kir(st, ret) + params +
         "\n" + cgu_helper_annotation(st) + expression + "ENDFN"
-    let index = svec_len(st_slot(st, ST_CLOSURE_FUNCTIONS))
-    if st_slot(st, ST_EMIT_KIR_LOCS) == 1 {
+    let index = svec_len(closure_table_of(st).closure_functions)
+    if build_plan_of(st).emit_kir_locs == 1 {
         let _position = st_closure_function_positions(st).insert(index, pos)
     }
-    let _declaration: i64 = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), declaration)
+    let _declaration: i64 = svec_push(closure_table_of(st).closure_functions, declaration)
 }
 
 fn builtin_comparable_type(st: CompilerState, ty: i64) -> bool {
@@ -352,16 +352,16 @@ fn builtin_comparable_type(st: CompilerState, ty: i64) -> bool {
 }
 
 fn request_builtin_support(st: CompilerState, flag: i64) {
-    let mask: i64 = st_slot(st, ST_BUILTIN_METHODS)
-    if flag == 1 && mask % 2 == 0 { st_set_slot(st, ST_BUILTIN_METHODS, mask + 1) }
+    let mask: i64 = helper_needs_of(st).builtin_methods
+    if flag == 1 && mask % 2 == 0 { state_set_builtin_methods(st, mask + 1) }
 }
 
 fn install_builtin_support(st: CompilerState) {
-    let mask: i64 = st_slot(st, ST_BUILTIN_METHODS)
+    let mask: i64 = helper_needs_of(st).builtin_methods
     if mask == 0 { return }
-    let saved: i64 = st_slot(st, ST_POS)
+    let saved: i64 = body_frame_of(st).pos
     if mask % 2 == 1 { install_string_method_support(st) }
-    st_set_slot(st, ST_POS, saved)
+    state_set_pos(st, saved)
 }
 
 fn install_string_method_support(st: CompilerState) {
@@ -415,7 +415,7 @@ fn install_string_method_support(st: CompilerState) {
 // A negative view denotes a lexical loan (String), zero an expression
 // temporary, and a positive value the token naming a bound buffer view.
 fn record_slice_loan(st: CompilerState, binding: i64, pos: i64, view: i64) {
-    let mut active = st_slot(st, ST_RECEIVER_LOANS)
+    let mut active = loan_facts_of(st).receiver_loans
     while active != 0 {
         if ivec_get(ivec_get(active, 1), 0) == binding {
             report_error_at(st, pos, "E0712", "cannot borrow a slice of a mutably borrowed owner")
@@ -423,10 +423,10 @@ fn record_slice_loan(st: CompilerState, binding: i64, pos: i64, view: i64) {
         active = ivec_get(active, 0)
     }
     let loan = ivec_new()
-    let _parent = ivec_push(loan, st_slot(st, ST_STRING_LOANS))
+    let _parent = ivec_push(loan, loan_facts_of(st).string_loans)
     let _owner = ivec_push(loan, binding)
     let _view = ivec_push(loan, view)
-    st_set_slot(st, ST_STRING_LOANS, loan)
+    state_set_string_loans(st, loan)
 }
 
 // A loan assigned to an enclosing binding must survive both statement
@@ -435,13 +435,13 @@ fn record_slice_loan(st: CompilerState, binding: i64, pos: i64, view: i64) {
 fn outer_slice_view(st: CompilerState, view: i64, bindings: i64) -> bool {
     if view <= 0 { return false }
     for i in 0..bindings {
-        if ivec_get(st_slot(st, ST_VAR_POSITIONS), i) == view { return true }
+        if ivec_get(local_table_of(st).var_positions, i) == view { return true }
     }
     return false
 }
 
 fn restore_slice_loans(st: CompilerState, base: i64, bindings: i64) {
-    let mut loan = st_slot(st, ST_STRING_LOANS)
+    let mut loan = loan_facts_of(st).string_loans
     let mut retained = base
     while loan != base {
         let parent = ivec_get(loan, 0)
@@ -451,22 +451,22 @@ fn restore_slice_loans(st: CompilerState, base: i64, bindings: i64) {
         }
         loan = parent
     }
-    st_set_slot(st, ST_STRING_LOANS, retained)
+    state_set_string_loans(st, retained)
 }
 
 // Retain a view through the statement containing its final reference.
 // Nested blocks may use a view again on a loop back edge, so only end
 // loans at statement boundaries in their declaring block.
 fn finish_slice_loans(st: CompilerState, base: i64, bindings: i64, start: i64) {
-    let mut loan = st_slot(st, ST_STRING_LOANS)
+    let mut loan = loan_facts_of(st).string_loans
     while loan != base {
         let view = ivec_get(loan, 2)
         if view >= 0 && ivec_get(loan, 1) >= 0 && !outer_slice_view(st, view, bindings) {
             let mut live = false
             let mut depth = 0
             let mut at = start
-            while view > 0 && at < ivec_len(st_slot(st, ST_TOK_KINDS)) {
-                let kind = ivec_get(st_slot(st, ST_TOK_KINDS), at)
+            while view > 0 && at < ivec_len(token_buffer_of(st).tok_kinds) {
+                let kind = ivec_get(token_buffer_of(st).tok_kinds, at)
                 if kind == 0 || (kind == 125 && depth == 0) { break }
                 if kind == 123 { depth += 1 }
                 if kind == 125 { depth -= 1 }
@@ -483,7 +483,7 @@ fn finish_slice_loans(st: CompilerState, base: i64, bindings: i64, start: i64) {
 }
 
 fn bind_slice_loans(st: CompilerState, previous: i64, name: i64, first: i64) {
-    let mut loan = st_slot(st, ST_STRING_LOANS)
+    let mut loan = loan_facts_of(st).string_loans
     while loan != previous {
         if ivec_get(loan, 2) == 0 { ivec_set(loan, 2, name) }
         loan = ivec_get(loan, 0)
@@ -522,13 +522,13 @@ fn string_bytes_place(st: CompilerState, pos: i64, receiver: String) -> String {
     let _end = svec_push(args, end)
     let range = "(SLICE_RANGE " + receiver + " " + zero + " " + end + ")"
     let view = temporary_value(st, ty, hir_frontend_operand_form(st, range, ty, "SLICE_RANGE", args))
-    remember_placement_origin(st, view, st_slot(st, ST_SCOPE_DEPTH) * 4 + PLACEMENT_STACK_SLICE)
+    remember_placement_origin(st, view, body_frame_of(st).scope_depth * 4 + PLACEMENT_STACK_SLICE)
     set_last_ty(st, ty)
     return view
 }
 
 fn open_receiver_loan(st: CompilerState, projection: i64, pos: i64) -> i64 {
-    let previous = st_slot(st, ST_RECEIVER_LOANS)
+    let previous = loan_facts_of(st).receiver_loans
     if projection == 0 { return previous }
     check_string_write(st, ivec_get(projection, 0), pos)
     let mut loan = previous
@@ -539,36 +539,36 @@ fn open_receiver_loan(st: CompilerState, projection: i64, pos: i64) -> i64 {
     let live = ivec_new()
     let _parent = ivec_push(live, previous)
     let _place = ivec_push(live, projection)
-    st_set_slot(st, ST_RECEIVER_LOANS, live)
+    state_set_receiver_loans(st, live)
     return previous
 }
 
 fn begin_sensitive_expression(st: CompilerState) -> i64 {
-    let enclosing = st_slot(st, ST_EXPRESSION_SENSITIVITY)
-    st_set_slot(st, ST_EXPRESSION_SENSITIVITY, 1)
-    st_set_slot(st, ST_SENSITIVE_TUPLE, 0)
+    let enclosing = body_frame_of(st).expression_sensitivity
+    state_set_expression_sensitivity(st, 1)
+    state_set_sensitive_tuple(st, 0)
     return enclosing
 }
 
 fn end_sensitive_expression(st: CompilerState, enclosing: i64) -> bool {
-    let sensitive = st_slot(st, ST_EXPRESSION_SENSITIVITY) == 2
-    st_set_slot(st, ST_EXPRESSION_SENSITIVITY, enclosing)
+    let sensitive = body_frame_of(st).expression_sensitivity == 2
+    state_set_expression_sensitivity(st, enclosing)
     return sensitive
 }
 
 // A tuple's elements describe the value only when it spans the entire
 // expression. Calls and other enclosing expressions keep the aggregate taint.
 fn remember_sensitive_tuple(st: CompilerState, start: i64, elements: i64) {
-    if elements == 0 || st_slot(st, ST_EXPRESSION_SENSITIVITY) == 0 { return }
+    if elements == 0 || body_frame_of(st).expression_sensitivity == 0 { return }
     let span = ivec_new()
     let _start = ivec_push(span, start)
     let _end = ivec_push(span, cur_pos(st))
     let _elements = ivec_push(span, elements)
-    st_set_slot(st, ST_SENSITIVE_TUPLE, span)
+    state_set_sensitive_tuple(st, span)
 }
 
 fn sensitive_tuple_at(st: CompilerState, start: i64) -> i64 {
-    let span = st_slot(st, ST_SENSITIVE_TUPLE)
+    let span = body_frame_of(st).sensitive_tuple
     if span == 0 || ivec_get(span, 0) != start || ivec_get(span, 1) != cur_pos(st) { return 0 }
     return ivec_get(span, 2)
 }
@@ -598,7 +598,7 @@ fn track_borrowed_parameter(st: CompilerState, pos: i64, ty: i64) {
     // APIs. Distribution provenance is established by the loader.
     if !bundled_effect_declaration(st, pos) && type_reaches(st, ty, 3, 0) &&
         type_contains_slice_or_ref(st, ty) {
-        ivec_set(st_slot(st, ST_VAR_MANAGERS), var_count(st) - 1, PLACEMENT_PARAMETER)
+        ivec_set(local_table_of(st).var_managers, var_count(st) - 1, PLACEMENT_PARAMETER)
     }
 }
 
@@ -632,9 +632,9 @@ fn merge_placement_origins(a: i64, b: i64) -> i64 {
 }
 
 fn record_placement_origin(st: CompilerState, value: String, origin: i64) {
-    let _value = svec_push(st_slot(st, ST_PLACED_REFS), value)
-    let _depth = ivec_push(st_slot(st, ST_PLACEMENT_DEPTHS), placement_scope_depth(origin))
-    let _origin = ivec_push(st_slot(st, ST_PLACEMENT_ORIGINS), origin)
+    let _value = svec_push(region_facts_of(st).placed_refs, value)
+    let _depth = ivec_push(region_facts_of(st).placement_depths, placement_scope_depth(origin))
+    let _origin = ivec_push(region_facts_of(st).placement_origins, origin)
 }
 
 fn remember_placement_origin(st: CompilerState, value: String, origin: i64) {
@@ -656,7 +656,7 @@ fn bytes_return_payload(st: CompilerState, ty: i64) -> i64 {
 }
 
 fn track_scoped_allocation(st: CompilerState, value: String) -> String {
-    let depth: i64 = st_slot(st, ST_AMBIENT_MANAGER_DEPTH)
+    let depth: i64 = region_facts_of(st).ambient_manager_depth
     let ty: i64 = get_last_ty(st)
     if depth == 0 || !type_contains_arena_storage(st, ty) {
         return value
@@ -664,7 +664,7 @@ fn track_scoped_allocation(st: CompilerState, value: String) -> String {
     // Evacuation lowers to a fresh temporary with an explicit destination,
     // which can have depth zero even inside a local arena.
     if str_starts_with(value, "(var $tmp.") {
-        let values = st_slot(st, ST_PLACED_REFS)
+        let values = region_facts_of(st).placed_refs
         let mut i = svec_len(values) - 1
         while i >= 0 {
             if str_eq(value, svec_get(values, i)) { return value }
@@ -705,7 +705,7 @@ fn bytes_callee_evidence(callee: i64) -> i64 {
 }
 
 fn remember_bytes_evidence(st: CompilerState, temporary: String, evidence: i64) {
-    if evidence >= 0 { sym_index_insert(st_slot(st, ST_BYTES_TEMPORARY_EVIDENCE), temporary, evidence) }
+    if evidence >= 0 { sym_index_insert(region_facts_of(st).bytes_temporary_evidence, temporary, evidence) }
 }
 
 fn bytes_value_with_evidence(st: CompilerState, ty: i64, value: String, evidence: i64, origin: i64) -> String {
@@ -723,10 +723,10 @@ fn owned_bytes_evidence(st: CompilerState, ty: i64, value: String) -> i64 {
     let payload = bytes_return_payload(st, ty)
     if payload < 0 { return -1 }
     if str_starts_with(value, "(var $tmp.") {
-        return sym_index_find(st_slot(st, ST_BYTES_TEMPORARY_EVIDENCE), value)
+        return sym_index_find(region_facts_of(st).bytes_temporary_evidence, value)
     }
     let binding = operand_binding(st, value, false)
-    if binding >= 0 { return ivec_get(st_slot(st, ST_VAR_BYTES_EVIDENCE), binding) }
+    if binding >= 0 { return ivec_get(local_table_of(st).var_bytes_evidence, binding) }
     let tail = placement_result_tail(value)
     if tail != "" { return owned_bytes_evidence(st, ty, tail) }
     if aggregate_kind(st, ty) == AGG_RESULT {
@@ -744,10 +744,10 @@ fn owned_bytes_evidence(st: CompilerState, ty: i64, value: String) -> i64 {
 
 fn record_bytes_return(st: CompilerState, ty: i64, value: String) {
     let owner = current_suspend_scope(st)
-    if owner < 0 || st_slot(st, ST_ISLAND_RETURN) != 0 || st_slot(st, ST_SUPPRESS_DIAGNOSTICS) != 0 ||
-        has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), WITH_ERR_BOUNDARY_FLAG) ||
+    if owner < 0 || region_facts_of(st).island_return != 0 || diagnostic_scope_of(st).suppress_diagnostics != 0 ||
+        has_decl_flag(body_frame_of(st).current_fn_flags, WITH_ERR_BOUNDARY_FLAG) ||
         bytes_return_payload(st, fn_ret(st, owner)) < 0 { return }
-    let returns = st_slot(st, ST_BYTES_RETURN_EVIDENCE)
+    let returns = escape_summary_of(st).bytes_return_evidence
     while ivec_len(returns) <= owner { let _entry = ivec_push(returns, 0) }
     let previous = ivec_get(returns, owner)
     if previous < 0 { return }
@@ -795,7 +795,7 @@ fn parameter_scalar_copy(st: CompilerState, ty: i64, value: String) -> bool {
     if ty < 0 || type_reaches(st, ty, 3, 0) { return false }
     let mut i = 0
     while i < var_count(st) {
-        if ivec_get(st_slot(st, ST_VAR_MANAGERS), i) == PLACEMENT_PARAMETER && contains_expression(value, var_kir_value(st, i)) {
+        if ivec_get(local_table_of(st).var_managers, i) == PLACEMENT_PARAMETER && contains_expression(value, var_kir_value(st, i)) {
             return true
         }
         i += 1
@@ -812,8 +812,8 @@ fn placement_origin(st: CompilerState, ty: i64, value: String) -> i64 {
     // along the way (notably the source of an owned copy or evacuation).
     let tail = placement_result_tail(value)
     if !str_eq(tail, "") { return placement_origin(st, ty, tail) }
-    let values: i64 = st_slot(st, ST_PLACED_REFS)
-    let origins = st_slot(st, ST_PLACEMENT_ORIGINS)
+    let values: i64 = region_facts_of(st).placed_refs
+    let origins = region_facts_of(st).placement_origins
     let mut result: i64 = 0
     let mut i: i64 = 0
     while i < svec_len(values) {
@@ -826,7 +826,7 @@ fn placement_origin(st: CompilerState, ty: i64, value: String) -> i64 {
     }
     i = 0
     while i < var_count(st) {
-        let origin = ivec_get(st_slot(st, ST_VAR_MANAGERS), i)
+        let origin = ivec_get(local_table_of(st).var_managers, i)
         if origin != 0 && contains_expression(value, var_kir_value(st, i)) {
             let carried = placement_for_type(st, origin, ty)
             if placement_carries_into(st, carried, ty, value) { result = merge_placement_origins(result, carried) }
@@ -874,9 +874,9 @@ fn placement_result_tail(value: String) -> String {
 }
 
 fn assign_placement_origin(st: CompilerState, pos: i64, binding: i64, origin: i64) {
-    check_placement_origin_escape(st, pos, origin, ivec_get(st_slot(st, ST_VAR_DEPTHS), binding))
-    let prior = ivec_get(st_slot(st, ST_VAR_MANAGERS), binding)
-    ivec_set(st_slot(st, ST_VAR_MANAGERS), binding, merge_placement_origins(prior, origin))
+    check_placement_origin_escape(st, pos, origin, ivec_get(local_table_of(st).var_depths, binding))
+    let prior = ivec_get(local_table_of(st).var_managers, binding)
+    ivec_set(local_table_of(st).var_managers, binding, merge_placement_origins(prior, origin))
 }
 
 fn check_placement_origin_escape(st: CompilerState, pos: i64, origin: i64, destination: i64) {
@@ -897,8 +897,8 @@ fn check_arena_escape(st: CompilerState, pos: i64, origin: i64, destination: i64
     let ordinary = unconditional_placement(origin)
     if placement_scope_depth(ordinary) > destination {
         report_arena_escape(st, pos, ordinary, channel)
-    } else if origin < 0 && st_slot(st, ST_SUPPRESS_DIAGNOSTICS) == 0 {
-        let pending = st_slot(st, ST_PENDING_ARENA_ESCAPES)
+    } else if origin < 0 && diagnostic_scope_of(st).suppress_diagnostics == 0 {
+        let pending = escape_summary_of(st).pending_arena_escapes
         let _pos = ivec_push(pending, pos)
         let _origin = ivec_push(pending, origin)
         let _destination = ivec_push(pending, destination)
@@ -908,7 +908,7 @@ fn check_arena_escape(st: CompilerState, pos: i64, origin: i64, destination: i64
 
 fn report_arena_escape(st: CompilerState, pos: i64, origin: i64, channel: bool) {
     if origin > 0 && origin % 4 == PLACEMENT_STACK_SLICE &&
-        !has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), SCOPED_MUT_BODY_FLAG) {
+        !has_decl_flag(body_frame_of(st).current_fn_flags, SCOPED_MUT_BODY_FLAG) {
         report_error_at(st, pos, "E0712", "a borrowed stack slice or reference cannot escape its lexical scope")
         return
     }
@@ -929,9 +929,9 @@ fn unresolved_arena_escape(origin: i64, destination: i64, owned: i64) -> bool {
 }
 
 fn validate_pending_arena_escapes(st: CompilerState) {
-    let pending = st_slot(st, ST_PENDING_ARENA_ESCAPES)
+    let pending = escape_summary_of(st).pending_arena_escapes
     if ivec_len(pending) == 0 { return }
-    let returns = st_slot(st, ST_BYTES_RETURN_EVIDENCE)
+    let returns = escape_summary_of(st).bytes_return_evidence
     let owned = ivec_new()
     let mut i = 0
     while i < ivec_len(returns) {
@@ -992,7 +992,7 @@ fn input_slice_result(st: CompilerState, ty: i64, depth: i64) -> bool {
 fn check_return_placement(st: CompilerState, pos: i64, origin: i64, ty: i64) {
     // Scoped callback borrows retain the lexical escape diagnostic. Ordinary
     // caller-owned parameter borrows below still use the C8 return diagnostic.
-    if has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), SCOPED_MUT_BODY_FLAG) && placement_scope_depth(origin) > 0 {
+    if has_decl_flag(body_frame_of(st).current_fn_flags, SCOPED_MUT_BODY_FLAG) && placement_scope_depth(origin) > 0 {
         check_placement_origin_escape(st, pos, origin, 0)
         return
     }
@@ -1019,8 +1019,8 @@ fn integer_only_operator(kind: i64) -> bool {
 fn ensure_string_concat(st: CompilerState, count: i64) {
     let helper = "FN $syntax.concat." + i64_text(count) + " str"
     let mut i = 0
-    while i < svec_len(st_slot(st, ST_CLOSURE_FUNCTIONS)) {
-        if suspend_contains(svec_get(st_slot(st, ST_CLOSURE_FUNCTIONS), i), helper) { return }
+    while i < svec_len(closure_table_of(st).closure_functions) {
+        if suspend_contains(svec_get(closure_table_of(st).closure_functions, i), helper) { return }
         i += 1
     }
     let runtime = hir_kir_concat_runtime()
@@ -1035,23 +1035,23 @@ fn ensure_string_concat(st: CompilerState, count: i64) {
             // emit_aggregate_declarations emits these before foreign adapters.
             let mut declared = name == "keel_str_value_address" || name == "keel_str_value_copy" || name == "keel_copy_bytes"
             let mut j = 0
-            while j < svec_len(st_slot(st, ST_FN_NAMES)) {
-                if is_extern_c(ivec_get(st_slot(st, ST_FN_FLAGS), j)) && token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), j)) == name {
+            while j < svec_len(decl_table_of(st).fn_names) {
+                if is_extern_c(ivec_get(decl_table_of(st).fn_flags, j)) && token_text(st, ivec_get(decl_table_of(st).fn_positions, j)) == name {
                     declared = true
                 }
                 j += 1
             }
             j = 0
-            while j < svec_len(st_slot(st, ST_CLOSURE_FUNCTIONS)) {
-                if svec_get(st_slot(st, ST_CLOSURE_FUNCTIONS), j) == line { declared = true }
+            while j < svec_len(closure_table_of(st).closure_functions) {
+                if svec_get(closure_table_of(st).closure_functions, j) == line { declared = true }
                 j += 1
             }
-            if !declared { let _line = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), line) }
+            if !declared { let _line = svec_push(closure_table_of(st).closure_functions, line) }
             start = i + 1
         }
         i += 1
     }
-    let _helper = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), hir_kir_concat_helper(count))
+    let _helper = svec_push(closure_table_of(st).closure_functions, hir_kir_concat_helper(count))
 }
 
 // Use the same primitive and ambient memory context as `++`. A short chain
@@ -1073,7 +1073,7 @@ fn string_concat_value(st: CompilerState, values: i64) -> String {
     let value = "(ifexpr str (bin <= " + size + " (int 23)) " + joined + " " +
         hir_kir_string_concat(values, "") + ")"
     let result = track_scoped_allocation(st, value)
-    remember_island_value(st, result, st_slot(st, ST_ISLAND_MEMORY))
+    remember_island_value(st, result, region_facts_of(st).island_memory)
     return result
 }
 
@@ -1081,7 +1081,7 @@ fn string_concat_value(st: CompilerState, values: i64) -> String {
 // outer-loop jump or an infinite loop cannot reach the end of this block.
 fn flow_reaches_binding_end(st: CompilerState, entry: i64, end: i64) -> bool {
     if end < 0 { return false }
-    let graph = st_slot(st, ST_MOVE_FLOW)
+    let graph = move_graph_of(st).move_flow
     if graph == 0 { return !block_exits(st) }
     let nodes = ivec_get(graph, 0)
     let edges = ivec_get(graph, 1)
@@ -1121,8 +1121,8 @@ fn native_index_item(st: CompilerState, pos: i64, ty: i64, receiver: String, ind
 // Only the old String snapshot precedes the assignment; concatenation still
 // happens after every RHS operand (including an early exit) completes.
 fn string_update_value(st: CompilerState, old: String, right: String) -> String {
-    let mode = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let mode = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let capture = begin_capture(st)
     let values = svec_new()
     let _left = svec_push(values, old)
@@ -1130,7 +1130,7 @@ fn string_update_value(st: CompilerState, old: String, right: String) -> String 
     set_last_ty(st, 1)
     let result = string_concat_value(st, values)
     let body = end_capture(st, capture)
-    st_set_slot(st, ST_INLINE_MODE, mode)
+    state_set_inline_mode(st, mode)
     return "(with_expr str (mem none) " + kir_block(body, result) + ")"
 }
 
@@ -1180,11 +1180,11 @@ fn builtin_scope_slot(name: String) -> i64 {
 
 fn manager_scope(st: CompilerState, manager: String) -> i64 {
     let binding: i64 = operand_binding(st, manager, true)
-    if binding >= st_slot(st, ST_PARAMETER_COUNT) {
-        return ivec_get(st_slot(st, ST_VAR_DEPTHS), binding)
+    if binding >= body_frame_of(st).parameter_count {
+        return ivec_get(local_table_of(st).var_depths, binding)
     }
     if binding < 0 {
-        return st_slot(st, ST_SCOPE_DEPTH)
+        return body_frame_of(st).scope_depth
     }
     return 0
 }
@@ -1216,13 +1216,13 @@ fn protocol_place_method(name: String) -> bool {
 fn test_discovery_id(st: CompilerState, tests: i64, index: i64) -> String {
     let display = ivec_get(tests, index * 2)
     let body = ivec_get(tests, index * 2 + 1)
-    let symbol = if body < 0 { svec_get(st_slot(st, ST_FN_NAMES), -1 - body) } else { token_text(st, display) }
+    let symbol = if body < 0 { svec_get(decl_table_of(st).fn_names, -1 - body) } else { token_text(st, display) }
     return package_name(st, display) + "::" + symbol
 }
 
 fn discovered_test_function(st: CompilerState, tests: i64, index: i64) -> String {
     let body = ivec_get(tests, index * 2 + 1)
-    if body < 0 { return kir_function_name(st, svec_get(st_slot(st, ST_FN_NAMES), -1 - body)) }
+    if body < 0 { return kir_function_name(st, svec_get(decl_table_of(st).fn_names, -1 - body)) }
     return test_function_name(st, index)
 }
 
@@ -1252,7 +1252,7 @@ fn test_pass_literal(name: String) -> String {
 }
 
 fn emit_test_main(st: CompilerState, tests: i64) {
-    if st_flag(st, ST_AGENT_TEST) && lookup_fn(st, "keel_eprintln") < 0 { emit_line(st, "EXT keel_eprintln void str") }
+    if (build_plan_of(st).agent_test != 0) && lookup_fn(st, "keel_eprintln") < 0 { emit_line(st, "EXT keel_eprintln void str") }
     let todo_count = test_todo_count(st)
     if todo_count > 0 {
         if lookup_fn(st, "keel_argv") < 0 { emit_line(st, "EXT keel_argv str i64") }
@@ -1290,7 +1290,7 @@ fn emit_test_main(st: CompilerState, tests: i64) {
             continue
         }
         // A helper may contain the failing assertion. Identify its caller at runtime.
-        if st_flag(st, ST_AGENT_TEST) {
+        if (build_plan_of(st).agent_test != 0) {
             emit_line(st, "EXPR (call keel_eprintln " + kir_string("[kova-test] " + name) + ")")
         }
         emit_test_call(st, tests, i / 2)

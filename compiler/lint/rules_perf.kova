@@ -20,25 +20,25 @@ struct LintAllocation {
 }
 
 fn lint_record_allocation(st: CompilerState, pos: i64, callee: String, small: bool) {
-    if !lint_source_rule(st, pos) || st_slot(st, ST_LOOP_DEPTH) == 0 ||
-        st_slot(st, ST_AMBIENT_MANAGER_DEPTH) != 0 || st_slot(st, ST_ARENA_CONTEXT) != 0 ||
-        st_slot(st, ST_ISLAND_MEMORY) != 0 { return }
-    let id = st_slot(st, ST_CURRENT_FN_ID)
+    if !lint_source_rule(st, pos) || body_frame_of(st).loop_depth == 0 ||
+        region_facts_of(st).ambient_manager_depth != 0 || region_facts_of(st).arena_context != 0 ||
+        region_facts_of(st).island_memory != 0 { return }
+    let id = body_frame_of(st).current_fn_id
     if id < 0 { return }
     st_lint_allocations(st).push(LintAllocation {
-        pos: pos, statement_line: token_line(st, st_slot(st, ST_KIR_STMT_POS)),
-        caller: kir_function_name(st, svec_get(st_slot(st, ST_FN_NAMES), id)), callee: callee, small: small,
+        pos: pos, statement_line: token_line(st, form_builder_of(st).kir_stmt_pos),
+        caller: kir_function_name(st, svec_get(decl_table_of(st).fn_names, id)), callee: callee, small: small,
     })
 }
 
 fn lint_allocation_call(st: CompilerState, pos: i64, id: i64) {
-    if !lint_source_rule(st, pos) || id < 0 || st_slot(st, ST_LOOP_DEPTH) == 0 { return }
-    let declaration = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
+    if !lint_source_rule(st, pos) || id < 0 || body_frame_of(st).loop_depth == 0 { return }
+    let declaration = ivec_get(decl_table_of(st).fn_positions, id)
     if declaration < 0 { return }
     let name = token_text(st, declaration)
-    if is_extern_c(ivec_get(st_slot(st, ST_FN_FLAGS), id)) &&
+    if is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) &&
         (name == "malloc" || name == "calloc" || name == "realloc" || name == "keel_mem_alloc") {
-        lint_record_allocation(st, pos, kir_function_name(st, svec_get(st_slot(st, ST_FN_NAMES), id)), false)
+        lint_record_allocation(st, pos, kir_function_name(st, svec_get(decl_table_of(st).fn_names, id)), false)
     }
 }
 
@@ -115,22 +115,22 @@ fn pir_lint_allocations(st: CompilerState, output: Vec[DriverToolDiagnostic], pi
 
 fn lint_string_update(st: CompilerState, pos: i64, id: i64, ty: i64, op: i64, rhs_pos: i64, rhs: String) {
     if ty != 1 || id < 0 || !lint_flow_active(st) || !lint_source_rule(st, pos) { return }
-    let graph = st_slot(st, ST_MOVE_FLOW)
+    let graph = move_graph_of(st).move_flow
     let loop = ivec_get(graph, 4)
-    let binding = ivec_get(st_slot(st, ST_VAR_POSITIONS), id)
+    let binding = ivec_get(local_table_of(st).var_positions, id)
     let appended = op == 18 && rhs != "(str \"\")"
     let root_token = token_text(st, rhs_pos)
     let spelling = token_text(st, rhs_pos + 1)
     let concat = op == 61 && root_token == token_text(st, pos) && lookup_var(st, root_token) == id &&
         (spelling == "+" || spelling == "++") &&
         (str_starts_with(rhs, "(bin ++ ") || str_starts_with(rhs, "(ifexpr str "))
-    let empty = ivec_get(st_slot(st, ST_TOK_KINDS), rhs_pos + 2) == 3 && token_text(st, rhs_pos + 2) == "" &&
+    let empty = ivec_get(token_buffer_of(st).tok_kinds, rhs_pos + 2) == 3 && token_text(st, rhs_pos + 2) == "" &&
         cur_pos(st) == rhs_pos + 3
     if loop != 0 && id < ivec_get(loop, 3) && (appended || (concat && !empty)) {
         let row = lint_flow_event(st, LINT_FLOW_STRING_GROW, binding, pos)
         let _loop = ivec_push(row, loop)
     } else if op == 61 && !concat && operand_binding(st, rhs, false) != id &&
-        (loop != 0 || st_slot(st, ST_LOOP_DEPTH) > 0) {
+        (loop != 0 || body_frame_of(st).loop_depth > 0) {
         let _reset = lint_flow_event(st, LINT_FLOW_STRING_RESET, binding, pos)
     }
 }

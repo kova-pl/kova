@@ -1019,14 +1019,14 @@ fn comptime_kir_value(st: CompilerState, pos: i64, expected: i64, value: Comptim
 
 fn comptime_constant_named_at(st: CompilerState, name: String, pos: i64) -> i64 {
     if str_starts_with(name, "$pkg.") {
-        let entry = sym_index_find(st_slot(st, ST_COMPTIME_CONSTANT_INDEX), name)
+        let entry = sym_index_find(const_table_of(st).comptime_constant_index, name)
         return if entry < 0 { 0 } else { entry }
     }
     let owner: i64 = token_package(st, pos)
     let mut fallback: i64 = 0
     let mut i: i64 = 0
-    while i < ivec_len(st_slot(st, ST_COMPTIME_CONSTANTS)) {
-        let constant: i64 = ivec_get(st_slot(st, ST_COMPTIME_CONSTANTS), i)
+    while i < ivec_len(const_table_of(st).comptime_constants) {
+        let constant: i64 = ivec_get(const_table_of(st).comptime_constants, i)
         let declaration = ivec_get(constant, 0)
         let raw = token_text(st, declaration)
         if raw == name {
@@ -1088,7 +1088,7 @@ fn discover_comptime_constant(st: CompilerState, flags: i64) -> bool {
         return false
     }
     let key = package_symbol(package_name(st, pos), name)
-    if sym_index_find(st_slot(st, ST_COMPTIME_CONSTANT_INDEX), key) >= 0 {
+    if sym_index_find(const_table_of(st).comptime_constant_index, key) >= 0 {
         report_error_at(st, pos, "E0200", "duplicate constant `" + name + "`")
         return false
     }
@@ -1104,8 +1104,8 @@ fn discover_comptime_constant(st: CompilerState, flags: i64) -> bool {
     let _state = ivec_push(entry, 0)
     let _value = ivec_push(entry, comptime_slot())
     let _flags = ivec_push(entry, flags)
-    let _entry = ivec_push(st_slot(st, ST_COMPTIME_CONSTANTS), entry)
-    sym_index_insert(st_slot(st, ST_COMPTIME_CONSTANT_INDEX), key, entry)
+    let _entry = ivec_push(const_table_of(st).comptime_constants, entry)
+    sym_index_insert(const_table_of(st).comptime_constant_index, key, entry)
     return true
 }
 
@@ -1302,7 +1302,7 @@ fn comptime_static_closure(vm: ComptimeVM, frame: ComptimeFrame, pos: i64,
     let module = token_package(st, pos)
     let name = if qualified_package(st, module) { local_package_name(st, pos, target, false) } else { target }
     let id = lookup_fn(st, name)
-    let flags = ivec_get(st_slot(st, ST_FN_FLAGS), id)
+    let flags = ivec_get(decl_table_of(st).fn_flags, id)
     if id < 0 || is_extern_c(flags) || has_decl_flag(flags, 1024) || has_receiver(st, id) {
         return comptime_not_allowed(vm, pos, "capture a non-static runtime target in static_closure")
     }
@@ -1350,8 +1350,8 @@ fn comptime_invoke(vm: ComptimeVM, pos: i64, name: String, arguments: ComptimeFr
     }
     let source = if id < 0 { comptime_function_source(st, name) } else { -1 }
     if id < 0 && source < 0 { return comptime_not_allowed(vm, pos, "call `" + name + "`") }
-    let flags = if id >= 0 { ivec_get(st_slot(st, ST_FN_FLAGS), id) } else { ivec_get(source, 1) }
-    let decl = if id >= 0 { ivec_get(st_slot(st, ST_FN_POSITIONS), id) } else { ivec_get(source, 0) }
+    let flags = if id >= 0 { ivec_get(decl_table_of(st).fn_flags, id) } else { ivec_get(source, 1) }
+    let decl = if id >= 0 { ivec_get(decl_table_of(st).fn_positions, id) } else { ivec_get(source, 0) }
     if !has_decl_flag(flags, 1024) || is_extern_c(flags) || has_decl_flag(flags, DECL_IO) {
         return comptime_not_allowed(vm, pos, "call `" + name + "`")
     }
@@ -1362,7 +1362,7 @@ fn comptime_invoke(vm: ComptimeVM, pos: i64, name: String, arguments: ComptimeFr
     defer comptime_leave_declaration(st)
     let before = error_count(st)
     check_decl_access(st, pos, decl, flags, "function", "call")
-    let signature = if id >= 0 { ivec_get(st_slot(st, ST_COMPTIME_SIGNATURES), id) } else {
+    let signature = if id >= 0 { ivec_get(const_table_of(st).comptime_signatures, id) } else {
         lower_comptime_signature(st, source)
     }
     if error_count(st) != before {
@@ -1470,15 +1470,15 @@ fn comptime_call_generic(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: S
         i += 1
     }
     let saved: i64 = cur_pos(st)
-    let old_parameters: i64 = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
-    let old_args: i64 = st_slot(st, ST_ACTIVE_TYPE_ARGS)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, types)
+    let old_parameters: i64 = instantiation_frame_of(st).active_type_params
+    let old_args: i64 = instantiation_frame_of(st).active_type_args
+    state_set_active_type_params(st, parameters)
+    state_set_active_type_args(st, types)
     set_pos(st, first)
     let result: ComptimeValue = comptime_block(vm, callee, true, depth + 1)
     set_pos(st, saved)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, old_parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, old_args)
+    state_set_active_type_params(st, old_parameters)
+    state_set_active_type_args(st, old_args)
     return result
 }
 
@@ -2032,7 +2032,7 @@ fn comptime_array_repeated(vm: ComptimeVM, pos: i64, value: ComptimeValue, count
 
 fn comptime_literal_at(vm: ComptimeVM, pos: i64, negative: bool) -> ComptimeValue {
     let st = vm.st
-    let kind = ivec_get(st_slot(st, ST_TOK_KINDS), pos)
+    let kind = ivec_get(token_buffer_of(st).tok_kinds, pos)
     if kind == 2 { return comptime_number(vm, pos, negative) }
     if kind == 5 { return comptime_value(16, annotation_small_integer(st, pos), "") }
     let text = token_text(st, pos)
@@ -2208,10 +2208,10 @@ fn comptime_cycle_guard_prefix(st: CompilerState, end: i64) -> bool {
 
 fn comptime_constant_dependency_cycle(st: CompilerState, entry: i64, pos: i64) -> bool {
     let saved = cur_pos(st)
-    let depth = st_slot(st, ST_COMPTIME_DECLARATION_DEPTH)
+    let depth = eval_frame_of(st).comptime_declaration_depth
     defer {
         set_pos(st, saved)
-        st_set_slot(st, ST_COMPTIME_DECLARATION_DEPTH, depth)
+        state_set_comptime_declaration_depth(st, depth)
     }
     let work = Vec[ComptimeConstantEdge].new()
     defer work.drop()

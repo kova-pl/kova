@@ -48,8 +48,8 @@ extern "C" fn keel_rt_audit_live_handles() -> i64
 
 fn decl_fixture(source: String) -> CompilerState {
     let st = st_new(false)
-    st_set_slot(st, ST_JSON_DIAGNOSTICS, 1)
-    st_set_slot(st, ST_CHECK_ONLY, 1)
+    state_set_json_diagnostics(st, 1)
+    state_set_check_only(st, 1)
     let _source = snapshot_source(st, "decl-ops.kova", source, "", 0)
     lex_source(st, source, "decl-ops.kova")
     collect_aggregate_names(st, 0)
@@ -62,8 +62,8 @@ fn decl_fixture(source: String) -> CompilerState {
     let cgu_bodies = bmeta_codegen_body_index(st)
     defer cgu_bodies.bodies.drop()
     let mut i = 0
-    while error_count(st) == 0 && i < ivec_len(st_slot(st, ST_DECLARATIONS)) {
-        emit_declaration(st, ivec_get(st_slot(st, ST_DECLARATIONS), i), cgu_bodies)
+    while error_count(st) == 0 && i < ivec_len(decl_table_of(st).declarations) {
+        emit_declaration(st, ivec_get(decl_table_of(st).declarations, i), cgu_bodies)
         i += 1
     }
     return st
@@ -73,9 +73,9 @@ fn decl_error(source: String, code: String, message: String) {
     let st = decl_fixture(source)
     let mut found = false
     let mut i = 0
-    while i < svec_len(st_slot(st, ST_DIAGNOSTIC_STRINGS)) {
-        if svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), i + 1) == code &&
-            suspend_contains(svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), i + 2), message) { found = true }
+    while i < svec_len(diagnostic_bag_of(st).diagnostic_strings) {
+        if svec_get(diagnostic_bag_of(st).diagnostic_strings, i + 1) == code &&
+            suspend_contains(svec_get(diagnostic_bag_of(st).diagnostic_strings, i + 2), message) { found = true }
         i += 4
     }
     assert_msg(found, source)
@@ -148,7 +148,7 @@ fn decl_strings() {
     decl_error("fn f() { let mut a = \"a\" a += 1 }", "E0202", "String")
     let st = decl_fixture("fn f(a: String, b: String, c: String, d: String) -> String { return a + b + c + d }")
     assert_eq(error_count(st), 0)
-    assert_eq(decl_occurrences(buf_as_str(st_slot(st, ST_KIR_BUF)), "(call $syntax.concat.4"), 1)
+    assert_eq(decl_occurrences(buf_as_str(form_builder_of(st).kir_buf), "(call $syntax.concat.4"), 1)
 }
 
 fn decl_hir_concat() {
@@ -235,34 +235,34 @@ fn decl_conditional_shadow[T: DeclFactory](local: DeclLocal) -> i64 {
 fn decl_subject_access(body: String) {
     let source = "trait Factory { fn make() -> i64 } struct DeclLocal { value: i64 } impl DeclLocal { fn read(self) -> i64 { return self.value } } impl Factory for DeclLocal { fn make() -> i64 { return 42 } } " + body
     let st = st_new(false)
-    st_set_slot(st, ST_JSON_DIAGNOSTICS, 1)
-    st_set_slot(st, ST_CHECK_ONLY, 1)
+    state_set_json_diagnostics(st, 1)
+    state_set_check_only(st, 1)
     lex_source(st, source, "decl-subject.kova")
     collect_aggregate_names(st, 0)
     collect_trait_signatures(st, 0, true)
     collect_trait_signatures(st, 0, false)
     collect_signatures(st, 0, ivec_new())
-    let diagnostic = if svec_len(st_slot(st, ST_DIAGNOSTIC_STRINGS)) > 0 { svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), 2) } else { "" }
+    let diagnostic = if svec_len(diagnostic_bag_of(st).diagnostic_strings) > 0 { svec_get(diagnostic_bag_of(st).diagnostic_strings, 2) } else { "" }
     assert_msg(error_count(st) == 0, "signature normalization: " + diagnostic + "\n" + body)
     let mut i = 0
-    while i + 2 < ivec_len(st_slot(st, ST_TOK_KINDS)) {
+    while i + 2 < ivec_len(token_buffer_of(st).tok_kinds) {
         if token_text(st, i) == "T" && token_text(st, i + 2) == "read" {
-            assert_eq(ivec_get(st_slot(st, ST_TOK_KINDS), i + 1), PARAMETER_VALUE_DOT)
+            assert_eq(ivec_get(token_buffer_of(st).tok_kinds, i + 1), PARAMETER_VALUE_DOT)
         }
         if token_text(st, i) == "T" && token_text(st, i + 2) == "make" {
-            assert_eq(ivec_get(st_slot(st, ST_TOK_KINDS), i + 1), 266)
+            assert_eq(ivec_get(token_buffer_of(st).tok_kinds, i + 1), 266)
         }
         i += 1
     }
     let checked = st_new(false)
-    st_set_slot(checked, ST_JSON_DIAGNOSTICS, 1)
-    st_set_slot(checked, ST_CHECK_ONLY, 1)
+    state_set_json_diagnostics(checked, 1)
+    state_set_check_only(checked, 1)
     let _source = snapshot_source(checked, "decl-subject.kova", source, "", 0)
     lex_source(checked, source, "decl-subject.kova")
     let starts = ivec_new()
     let _start = ivec_push(starts, 0)
     let kir = compile_program_to_kir(checked, starts, 0, false, None)
-    let checked_diagnostic = if svec_len(st_slot(checked, ST_DIAGNOSTIC_STRINGS)) > 0 { svec_get(st_slot(checked, ST_DIAGNOSTIC_STRINGS), 2) } else { "" }
+    let checked_diagnostic = if svec_len(diagnostic_bag_of(checked).diagnostic_strings) > 0 { svec_get(diagnostic_bag_of(checked).diagnostic_strings, 2) } else { "" }
     assert_msg(error_count(checked) == 0, "compiler pipeline: " + checked_diagnostic + "\n" + body)
     assert_msg(str_len(kir) > 0, body)
 }
@@ -345,7 +345,7 @@ fn decl_associated() {
     assert_eq(error_count(callback), 0)
     let qualified = decl_fixture("struct Name {} impl Name { fn make() -> i64 { return 1 } } struct Value { make: i64 } fn f(Name: Value) -> i64 { return Name::make() }")
     assert_eq(error_count(qualified), 1)
-    assert_eq(svec_get(st_slot(qualified, ST_DIAGNOSTIC_STRINGS), 1), "E0920")
+    assert_eq(svec_get(diagnostic_bag_of(qualified).diagnostic_strings, 1), "E0920")
     decl_error("struct Name {} impl Name { fn make() -> i64 { return 1 } } struct Value { make: i64 } fn f(Name: Value) { let value = Name.make }", "E0201", "ambiguous member access")
 }
 
@@ -368,7 +368,7 @@ fn decl_discovery() {
     decl_fuzz("input")
     decl_bench()
     let st = st_new(false)
-    st_set_slot(st, ST_JSON_DIAGNOSTICS, 1)
+    state_set_json_diagnostics(st, 1)
     lex_source(st, "@test(\"display\", isolation: .process)\nfn real_name() -> Result[void, i64] { let value: Result[void, i64] = Err(9) try value return Ok(void) }\n@fuzz\nfn fuzz_input(input: String) {}\n@bench\nfn bench_work() {}\n@test(\"ordinary declaration\")\nfn ordinary_test() {}", "decl-ops.kova")
     collect_aggregate_names(st, 0)
     let tests = ivec_new()
@@ -381,13 +381,13 @@ fn decl_discovery() {
     let cgu_bodies = bmeta_codegen_body_index(st)
     defer cgu_bodies.bodies.drop()
     let mut i = 0
-    while i < ivec_len(st_slot(st, ST_DECLARATIONS)) {
-        emit_declaration(st, ivec_get(st_slot(st, ST_DECLARATIONS), i), cgu_bodies)
+    while i < ivec_len(decl_table_of(st).declarations) {
+        emit_declaration(st, ivec_get(decl_table_of(st).declarations, i), cgu_bodies)
         i += 1
     }
     assert_eq(error_count(st), 0)
     emit_test_main(st, tests)
-    let kir = buf_as_str(st_slot(st, ST_KIR_BUF))
+    let kir = buf_as_str(form_builder_of(st).kir_buf)
     assert(suspend_contains(kir, "FN real_name res:void:i64"))
     assert(suspend_contains(kir, "(call real_name)"))
     assert(suspend_contains(kir, "annotated test returned Err"))
@@ -397,65 +397,65 @@ fn decl_discovery() {
 }
 
 fn decl_warning(st: CompilerState, index: i64, line: i64, col: i64, length: i64, message: String) {
-    assert_eq(svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), index * 4 + 1), "W0921")
-    assert_eq(svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), index * 4 + 3), "warning")
-    let text = svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), index * 4 + 2)
+    assert_eq(svec_get(diagnostic_bag_of(st).diagnostic_strings, index * 4 + 1), "W0921")
+    assert_eq(svec_get(diagnostic_bag_of(st).diagnostic_strings, index * 4 + 3), "warning")
+    let text = svec_get(diagnostic_bag_of(st).diagnostic_strings, index * 4 + 2)
     assert(suspend_contains(text, message))
     assert(suspend_contains(text, "hint:"))
-    assert_eq(ivec_get(st_slot(st, ST_DIAGNOSTIC_SPANS), index * 3), line)
-    assert_eq(ivec_get(st_slot(st, ST_DIAGNOSTIC_SPANS), index * 3 + 1), col)
-    assert_eq(ivec_get(st_slot(st, ST_DIAGNOSTIC_SPANS), index * 3 + 2), length)
+    assert_eq(ivec_get(diagnostic_bag_of(st).diagnostic_spans, index * 3), line)
+    assert_eq(ivec_get(diagnostic_bag_of(st).diagnostic_spans, index * 3 + 1), col)
+    assert_eq(ivec_get(diagnostic_bag_of(st).diagnostic_spans, index * 3 + 2), length)
 }
 
 fn decl_annotation_layout() {
     assert_eq(STRICT_ANNOTATION_LAYOUT_ERROR, 0)
     let inline = decl_fixture("  @no_alloc @pure pub fn first() {}\nfn recovered() {}")
     assert_eq(error_count(inline), 0)
-    assert_eq(ivec_len(st_slot(inline, ST_DECLARATIONS)), 2)
-    assert_eq(svec_len(st_slot(inline, ST_DIAGNOSTIC_STRINGS)), 8)
+    assert_eq(ivec_len(decl_table_of(inline).declarations), 2)
+    assert_eq(svec_len(diagnostic_bag_of(inline).diagnostic_strings), 8)
     decl_warning(inline, 0, 1, 3, 9, "separate lines")
     decl_warning(inline, 1, 1, 13, 5, "separate lines")
     let blank = decl_fixture("@no_alloc\n\nfn first() {}\nfn recovered() {}")
     assert_eq(error_count(blank), 0)
-    assert_eq(ivec_len(st_slot(blank, ST_DECLARATIONS)), 2)
-    assert_eq(svec_len(st_slot(blank, ST_DIAGNOSTIC_STRINGS)), 4)
+    assert_eq(ivec_len(decl_table_of(blank).declarations), 2)
+    assert_eq(svec_len(diagnostic_bag_of(blank).diagnostic_strings), 4)
     decl_warning(blank, 0, 1, 1, 9, "blank line")
     let stacked = decl_fixture("@no_alloc\n\n@pure\nfn first() {}")
     assert_eq(error_count(stacked), 0)
-    assert_eq(svec_len(st_slot(stacked, ST_DIAGNOSTIC_STRINGS)), 4)
+    assert_eq(svec_len(diagnostic_bag_of(stacked).diagnostic_strings), 4)
     let comments = decl_fixture("@no_alloc\n// attached comment\nfn first() {}")
     assert_eq(error_count(comments), 0)
-    assert_eq(svec_len(st_slot(comments, ST_DIAGNOSTIC_STRINGS)), 0)
+    assert_eq(svec_len(diagnostic_bag_of(comments).diagnostic_strings), 0)
     let multiline = decl_fixture("@inline(\n    .always\n) fn first() {}")
     assert_eq(error_count(multiline), 0)
-    assert_eq(svec_len(st_slot(multiline, ST_DIAGNOSTIC_STRINGS)), 4)
+    assert_eq(svec_len(diagnostic_bag_of(multiline).diagnostic_strings), 4)
     decl_warning(multiline, 0, 1, 1, 7, "separate lines")
     let crlf = decl_fixture("@pure\r\n\r\nfn first() {}")
     assert_eq(error_count(crlf), 0)
     decl_warning(crlf, 0, 1, 1, 5, "blank line")
     let hints = decl_fixture("fn f(value: bool) -> i64 { if @likely(value) { return 1 } if @unlikely(value) { return 2 } return 0 }")
     assert_eq(error_count(hints), 0)
-    assert_eq(svec_len(st_slot(hints, ST_DIAGNOSTIC_STRINGS)), 0)
+    assert_eq(svec_len(diagnostic_bag_of(hints).diagnostic_strings), 0)
     let leading = decl_fixture("pub @pure\nfn first() {}")
     assert_eq(error_count(leading), 0)
     decl_warning(leading, 0, 1, 5, 5, "separate lines")
     let clean = decl_fixture("@no_alloc\n@pure\npub fn first() {}")
     assert_eq(error_count(clean), 0)
-    assert_eq(svec_len(st_slot(clean, ST_DIAGNOSTIC_STRINGS)), 0)
+    assert_eq(svec_len(diagnostic_bag_of(clean).diagnostic_strings), 0)
 }
 
 fn decl_layout_snapshot_compatibility() {
     let legacy = st_new(false)
-    st_set_slot(legacy, ST_JSON_DIAGNOSTICS, 1)
-    st_set_slot(legacy, ST_STRUCTURED_OUTPUT, 1)
+    state_set_json_diagnostics(legacy, 1)
+    state_set_structured_output(legacy, 1)
     lex_source(legacy, "@pure fn legacy_snapshot() {}", "legacy-layout.kova")
     collect_aggregate_names(legacy, 0)
     assert_eq(error_count(legacy), 0)
-    assert_eq(svec_len(st_slot(legacy, ST_DIAGNOSTIC_STRINGS)), 0)
+    assert_eq(svec_len(diagnostic_bag_of(legacy).diagnostic_strings), 0)
     let modern = st_new(false)
-    st_set_slot(modern, ST_JSON_DIAGNOSTICS, 1)
-    st_set_slot(modern, ST_STRUCTURED_OUTPUT, 1)
-    st_set_slot(modern, ST_CHECK_ONLY, 1)
+    state_set_json_diagnostics(modern, 1)
+    state_set_structured_output(modern, 1)
+    state_set_check_only(modern, 1)
     lex_source(modern, "@pure fn check_snapshot() {}", "check-layout.kova")
     collect_aggregate_names(modern, 0)
     assert_eq(error_count(modern), 0)
@@ -466,15 +466,15 @@ fn decl_layout_snapshot_compatibility() {
 // exercise fatal severity and declaration recovery, without changing fixtures.
 fn decl_strict_layout_recovery() {
     let st = st_new(false)
-    st_set_slot(st, ST_JSON_DIAGNOSTICS, 1)
+    state_set_json_diagnostics(st, 1)
     lex_source(st, "@no_alloc fn first() {}\nfn recovered() {}", "strict-layout.kova")
     collect_aggregate_names(st, 0)
     let tests = ivec_new()
     collect_signatures(st, 0, tests)
     assert_eq(error_count(st), 1)
-    assert_eq(ivec_len(st_slot(st, ST_DECLARATIONS)), 2)
-    assert_eq(svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), 1), "E0921")
-    assert_eq(svec_get(st_slot(st, ST_DIAGNOSTIC_STRINGS), 3), "error")
+    assert_eq(ivec_len(decl_table_of(st).declarations), 2)
+    assert_eq(svec_get(diagnostic_bag_of(st).diagnostic_strings, 1), "E0921")
+    assert_eq(svec_get(diagnostic_bag_of(st).diagnostic_strings, 3), "error")
 }
 
 fn main() {

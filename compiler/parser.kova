@@ -59,7 +59,7 @@ fn parse_primary(st: CompilerState) -> String {
         let pos = cur_pos(st)
         let value = comptime_load(st, const_decimal_bits(peek_text(st)))
         advance(st)
-        return comptime_kir(st, pos, value, st_slot(st, ST_EXPECTED_EXPR_TY))
+        return comptime_kir(st, pos, value, body_frame_of(st).expected_expr_ty)
     }
     if k == TOK_ASPECT_CALLEE {
         // Only compiler-synthesized tokens carry a fully resolved symbol.
@@ -106,7 +106,7 @@ fn parse_primary(st: CompilerState) -> String {
         advance(st)
         set_last_ty(st, 1)
         let value = "(str \"" + t + "\")"
-        if st_slot(st, ST_CONTRACT_CONTEXT) != 0 {
+        if contract_table_of(st).contract_context != 0 {
             return hir_frontend_record(st, value, TY_STRING, HirFrontendValue.Text(t))
         }
         return value
@@ -143,11 +143,11 @@ fn parse_primary(st: CompilerState) -> String {
     if at_kw(st, "unsafe") {
         let first = cur_pos(st)
         advance(st)
-        let depth: i64 = st_slot(st, ST_UNSAFE_DEPTH)
-        st_set_slot(st, ST_UNSAFE_DEPTH, depth + 1)
+        let depth: i64 = body_frame_of(st).unsafe_depth
+        state_set_unsafe_depth(st, depth + 1)
         let value: String = parse_block_expr(st)
-        st_set_slot(st, ST_UNSAFE_DEPTH, depth)
-        if st_slot(st, ST_ANALYSIS_SITE_INDEX) != 0 {
+        state_set_unsafe_depth(st, depth)
+        if analysis_index_of(st).analysis_site_index != 0 {
             record_analysis_site(st, ANALYSIS_UNSAFE, first, cur_pos(st) - 1, -1, 0, "")
         }
         return value
@@ -163,7 +163,7 @@ fn parse_primary(st: CompilerState) -> String {
         let pos: i64 = cur_pos(st)
         let mut ty: i64 = -1
         if peek_kind(st) == 1 {
-            ty = infer_dot_enum(st, pos, st_slot(st, ST_EXPECTED_EXPR_TY), peek_text(st))
+            ty = infer_dot_enum(st, pos, body_frame_of(st).expected_expr_ty, peek_text(st))
             check_named_type_access(st, pos, ty)
         }
         return parse_enum_literal(st, ty)
@@ -216,7 +216,7 @@ fn parse_primary(st: CompilerState) -> String {
             }
             return parse_pointer_conversion(st, pos, "ptr.from_addr", types, operand_list())
         }
-        if !compiler_builtin && !has_import && str_eq(svec_get(st_slot(st, ST_MODULE_PACKAGES), module), "std.fmt") &&
+        if !compiler_builtin && !has_import && str_eq(svec_get(source_snapshot_of(st).module_packages, module), "std.fmt") &&
             lookup_var(st, name) < 0 {
             let private_name = std_fmt_private_name(name)
             if lookup_fn(st, private_name) >= 0 || lookup_function_template(st, private_name) != 0 {
@@ -238,7 +238,7 @@ fn parse_primary(st: CompilerState) -> String {
             return parse_meta_binding_expr(st, pos, meta_binding)
         }
         if str_eq(name, "None") {
-            let ty = st_slot(st, ST_EXPECTED_EXPR_TY)
+            let ty = body_frame_of(st).expected_expr_ty
             if ty != 5 && aggregate_kind(st, ty) != AGG_OPTION {
                 report_error_at(st, pos, "E0202", "cannot infer Option element type for None")
                 set_last_ty(st, -1)
@@ -260,7 +260,7 @@ fn parse_primary(st: CompilerState) -> String {
             bracket_binding(st, pos, name, lookup_var(st, name))
         }
         if strict && !has_import && var_id < 0 &&
-            type_parameter_index(st, st_slot(st, ST_ACTIVE_TYPE_PARAMS), name) < 0 {
+            type_parameter_index(st, instantiation_frame_of(st).active_type_params, name) < 0 {
             name = local_package_name(st, pos, name, false)
         } else if !strict && !compiler_builtin && !has_import && var_id < 0 && name == "drop" &&
             package_member_position(st, name, false) < 0 {
@@ -297,7 +297,7 @@ fn parse_primary(st: CompilerState) -> String {
         if name == "bind" && peek_kind(st) == TOK_LBRACKET && !has_import &&
             (compiler_builtin || (generic_suffix && lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
             let end = migration_after_pair(st, cur_pos(st), TOK_LBRACKET, TOK_RBRACKET)
-            if end >= 0 && ivec_get(st_slot(st, ST_TOK_KINDS), end) == TOK_LPAREN {
+            if end >= 0 && ivec_get(token_buffer_of(st).tok_kinds, end) == TOK_LPAREN {
                 report_syntax_migration(st, pos, "bind")
                 set_pos(st, end + 1)
                 skip_retired_call_arguments(st)
@@ -333,7 +333,7 @@ fn parse_primary(st: CompilerState) -> String {
             let id: i64 = specialize_function(st, pos, name, template, type_args, -1)
             return function_reference(st, pos, name, id)
         }
-        let active_parameters: i64 = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
+        let active_parameters: i64 = instantiation_frame_of(st).active_type_params
         let parameter_index: i64 = type_parameter_index(st, active_parameters, name)
         let mut ty: i64 = lookup_aggregate(st, name)
         let alias: i64 = lookup_type_alias(st, name)
@@ -342,7 +342,7 @@ fn parse_primary(st: CompilerState) -> String {
         } else if type_args != 0 && parameter_index < 0 {
             ty = instantiate_aggregate(st, pos, name, type_args)
         } else if ty < 0 && lookup_aggregate_template(st, name) != 0 {
-            let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+            let expected: i64 = body_frame_of(st).expected_expr_ty
             if aggregate_arguments(st, expected) != 0 && str_eq(aggregate_base_name(st, expected), name) {
                 ty = expected
             } else if var_id < 0 && channel_template(st, name, lookup_aggregate_template(st, name)) {
@@ -362,11 +362,11 @@ fn parse_primary(st: CompilerState) -> String {
             }
             type_parameter = ivec_get(active_parameters, parameter_index)
         } else if str_eq(name, "Self") {
-            let implementation: i64 = st_slot(st, ST_ACTIVE_IMPL)
+            let implementation: i64 = instantiation_frame_of(st).active_impl
             if implementation != 0 {
                 ty = ivec_get(implementation, 2)
             } else {
-                ty = st_slot(st, ST_ACTIVE_IMPL_OWNER)
+                ty = instantiation_frame_of(st).active_impl_owner
                 if ty < 0 { ty = current_function_owner(st) }
             }
         } else if ty < 0 {
@@ -425,7 +425,7 @@ fn parse_primary(st: CompilerState) -> String {
             return "(void)"
         }
         if var_id < 0 && type_parameter < 0 && (kind == 1 || kind == 2) && peek_kind(st) == 123 &&
-            !(ivec_get(st_slot(st, ST_TOK_KINDS), pos - 1) == TOK_CATCH && catch_in_control_head(st, pos - 1)) &&
+            !(ivec_get(token_buffer_of(st).tok_kinds, pos - 1) == TOK_CATCH && catch_in_control_head(st, pos - 1)) &&
             (var_id < 0 || peek_kind_at(st, 1) == 20 || peek_kind_at(st, 2) == 58) {
             if alias == 0 && type_args == 0 {
                 check_named_type_access(st, pos, ty)
@@ -445,7 +445,7 @@ fn parse_primary(st: CompilerState) -> String {
             }
             let function: i64 = lookup_fn(st, name)
             if function >= 0 {
-                record_reference(st, pos, name, ivec_get(st_slot(st, ST_FN_POSITIONS), function), name, "fn",
+                record_reference(st, pos, name, ivec_get(decl_table_of(st).fn_positions, function), name, "fn",
                     function_value_type(st, function))
                 return function_reference(st, pos, name, function)
             }
@@ -455,24 +455,24 @@ fn parse_primary(st: CompilerState) -> String {
         }
         check_scoped_capture(st, pos, var_id)
         let scoped = scoped_mut_cb_mask(st, var_type(st, var_id))
-        if scoped != 0 && scoped_mut_cb_mask(st, st_slot(st, ST_EXPECTED_EXPR_TY)) == 0 {
+        if scoped != 0 && scoped_mut_cb_mask(st, body_frame_of(st).expected_expr_ty) == 0 {
             scoped_mut_type_error(st, pos)
         }
         record_closure_capture(st, var_id)
         flow_binding_event(st, var_id, 1, pos)
-        let sensitivity = ivec_get(st_slot(st, ST_VAR_SENSITIVE), var_id)
+        let sensitivity = ivec_get(local_table_of(st).var_sensitive, var_id)
         if sensitivity != 0 { mark_sensitive_expression(st) }
         if sensitivity > 0 { remember_sensitive_tuple(st, pos, sensitivity) }
-        record_reference(st, pos, name, ivec_get(st_slot(st, ST_VAR_POSITIONS), var_id), name, "local", var_type(st, var_id))
+        record_reference(st, pos, name, ivec_get(local_table_of(st).var_positions, var_id), name, "local", var_type(st, var_id))
         set_modal_binding_type(st, pos, var_id)
         if var_mutable(st, var_id) {
             let place = ivec_new()
             let _root = ivec_push(place, var_id)
-            st_set_slot(st, ST_PROJECTION_PLACE, place)
+            state_set_projection_place(st, place)
         }
         return hir_frontend_binding(st, var_id, get_last_ty(st))
     }
-    if st_slot(st, ST_TEMPLATE_DEPTH) > 0 {
+    if body_frame_of(st).template_depth > 0 {
         report_error_at(st, cur_pos(st), "E0831", "malformed interpolation hole")
     } else {
         report_error_at(st, cur_pos(st), "E0101", "expected an expression")
@@ -489,7 +489,7 @@ fn is_wrapper_constructor(name: String) -> bool {
 fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     // An optional member's result context does not describe its receiver.
     let expected: i64 = if group_followed_by_optional(st, cur_pos(st) - 1) { -1 } else {
-        st_slot(st, ST_EXPECTED_EXPR_TY)
+        body_frame_of(st).expected_expr_ty
     }
     let some: bool = str_eq(name, "Some")
     let success: bool = str_eq(name, "Ok")
@@ -515,7 +515,7 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
         payload = parse_expected(st, payload_ty)
     }
     let actual: i64 = get_last_ty(st)
-    let frame = st_slot(st, ST_ISLAND_FRAME)
+    let frame = region_facts_of(st).island_frame
     let origin = island_value_origin(st, actual, payload)
     flow_value_use(st, payload_pos, payload, actual, if linear_obligation(st, actual) == FLOW_AFFINE { 2 } else { 8 })
     let _comma: bool = consume_kind(st, 44)
@@ -566,18 +566,18 @@ fn group_is_tuple_literal(st: CompilerState) -> bool {
 fn parse_parenthesized(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st)
     advance(st)
-    let outer_expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+    let outer_expected: i64 = body_frame_of(st).expected_expr_ty
     let expected: i64 = if group_followed_by_optional(st, pos) { -1 } else { outer_expected }
     let expected_tuple: bool = aggregate_kind(st, expected) == 22
-    let tracking = st_slot(st, ST_EXPRESSION_SENSITIVITY) != 0
+    let tracking = body_frame_of(st).expression_sensitivity != 0
     let mut first_expected: i64 = expected
     if expected_tuple && group_is_tuple_literal(st) {
         first_expected = type_component(st, expected, 0)
     }
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, first_expected)
+    state_set_expected_expr_ty(st, first_expected)
     let enclosing = if tracking { begin_sensitive_expression(st) } else { 0 }
     let left: String = parse_binary(st, 1)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, outer_expected)
+    state_set_expected_expr_ty(st, outer_expected)
     let first_sensitivity = if tracking { end_sensitive_value(st, enclosing, pos + 1) } else { 0 }
     if !consume_kind(st, 44) {
         let _close: bool = expect_kind(st, 41, "`)` after expression")
@@ -657,7 +657,7 @@ fn capture_operand(st: CompilerState, list: i64, expected: i64, defer_number: bo
 fn parse_slice_literal(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st)
     advance(st)
-    let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+    let expected: i64 = body_frame_of(st).expected_expr_ty
     let fixed: bool = aggregate_kind(st, expected) == 20
     if !fixed { check_no_alloc(st, pos, "construct an owned slice") }
     let mut element: i64 = -1
@@ -874,19 +874,19 @@ fn public_member_names(st: CompilerState, owner: i64, instance: bool, constructo
     let method_prefix = method_name(st, owner, "")
     let template_prefix = impl_template_name(package_declaration_name(st, ivec_get(aggregate_entry(st, owner), 0)), "")
     let mut i = 0
-    while i < svec_len(st_slot(st, ST_FN_NAMES)) {
-        if str_starts_with(svec_get(st_slot(st, ST_FN_NAMES), i), method_prefix) &&
-            public_hint_member(ivec_get(st_slot(st, ST_FN_FLAGS), i)) && has_receiver(st, i) == instance &&
+    while i < svec_len(decl_table_of(st).fn_names) {
+        if str_starts_with(svec_get(decl_table_of(st).fn_names, i), method_prefix) &&
+            public_hint_member(ivec_get(decl_table_of(st).fn_flags, i)) && has_receiver(st, i) == instance &&
             (!constructors || constructor_returns(st, owner, fn_ret(st, i))) {
-            let name = token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), i))
+            let name = token_text(st, ivec_get(decl_table_of(st).fn_positions, i))
             if seen.insert(name) { names.push(name) }
         }
         i += 1
     }
     i = 0
-    while i < svec_len(st_slot(st, ST_FN_TEMPLATE_NAMES)) {
-        let symbol = svec_get(st_slot(st, ST_FN_TEMPLATE_NAMES), i)
-        let template = ivec_get(st_slot(st, ST_FN_TEMPLATES), i)
+    while i < svec_len(specialization_queue_of(st).fn_template_names) {
+        let symbol = svec_get(specialization_queue_of(st).fn_template_names, i)
+        let template = ivec_get(specialization_queue_of(st).fn_templates, i)
         let signature = ivec_get(template, 3)
         if (str_starts_with(symbol, method_prefix) || str_starts_with(symbol, template_prefix)) &&
             public_hint_member(ivec_get(template, 6)) && (ivec_get(signature, 3) != 0) == instance &&
@@ -993,7 +993,7 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
                 let field: String = svec_get(member_names(st, ty), i)
                 let constructors = member_discovery_hint(st, ty, "", false, true, false)
                 report_error_at(st, pos, "E0212", "cannot construct struct `" + display + "` with private field `" +
-                    field + "` outside package `" + svec_get(st_slot(st, ST_MODULE_PACKAGES), owner) + "`" + constructors)
+                    field + "` outside package `" + svec_get(source_snapshot_of(st).module_packages, owner) + "`" + constructors)
                 break
             }
             i += 1
@@ -1294,15 +1294,15 @@ fn parse_optional_member(st: CompilerState, pos: i64, receiver: String) -> Strin
     let present = "(match_expr bool " + subject + " (arm " + option_pattern(st, "_", payload) +
         " (bool 1)) (default (bool 0)))"
     let absent = flow_split(st, present)
-    let mode = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let mode = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let previous = begin_capture(st)
     // Until guarded moves can update the Option's source binding, expose its
     // payload as a borrowed binding so consuming methods cannot move a copy.
     let base = var_count(st)
     let _payload = reg_var(st, pos, payload, 0)
-    svec_set(st_slot(st, ST_VAR_NAMES), base, binding)
-    svec_set(st_slot(st, ST_VAR_KIR_NAMES), base, binding)
+    svec_set(local_table_of(st).var_names, base, binding)
+    svec_set(local_table_of(st).var_kir_names, base, binding)
     flow_binding_event(st, base, 10, pos)
     set_last_ty(st, payload)
     let mut member = parse_dot_member(st, "(var " + binding + ")")
@@ -1318,7 +1318,7 @@ fn parse_optional_member(st: CompilerState, pos: i64, receiver: String) -> Strin
     if member_ty != result { member = "(wrap some " + ty_to_kir(st, result) + " " + member + ")" }
     let body = end_capture(st, previous)
     restore_vars(st, base)
-    st_set_slot(st, ST_INLINE_MODE, mode)
+    state_set_inline_mode(st, mode)
     flow_join(st, absent)
     set_last_ty(st, result)
     set_block_exit(st, false)
@@ -1354,7 +1354,7 @@ fn parse_pointer_conversion(st: CompilerState, pos: i64, name: String, types: i6
         set_last_ty(st, -1)
         return "(void)"
     }
-    if !address && st_slot(st, ST_UNSAFE_DEPTH) == 0 {
+    if !address && body_frame_of(st).unsafe_depth == 0 {
         report_error_at(st, pos, "E0223", "`" + name + "` requires an unsafe block")
     }
     let prelude: String = svec_get(ivec_get(operands, 1), 0)
@@ -1403,8 +1403,8 @@ fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i6
         return "(void)"
     }
     if name == "lossy_to" && direct_call && lossless_numeric_conversion(st, source, target) &&
-        st_slot(st, ST_EMIT_LINTS) != 0 {
-        let _site = ivec_push(st_slot(st, ST_LOSSY_CONVERSION_SITES), pos)
+        build_plan_of(st).emit_lints != 0 {
+        let _site = ivec_push(lint_state_of(st).lossy_conversion_sites, pos)
     }
     // Keep argument preludes and the source expression inside this expression.
     // This preserves short circuiting, branch selection and evaluation exactly once.
@@ -1514,14 +1514,14 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         check_scoped_capture(st, pos, binding)
         record_closure_capture(st, binding)
         flow_binding_event(st, binding, 1, pos)
-        record_reference(st, pos, name, ivec_get(st_slot(st, ST_VAR_POSITIONS), binding), name, "local", var_type(st, binding))
+        record_reference(st, pos, name, ivec_get(local_table_of(st).var_positions, binding), name, "local", var_type(st, binding))
         let ty = var_type(st, binding)
         return parse_indirect_call(st, pos, ty, hir_frontend_binding(st, binding, ty))
     }
     if compiler_builtin && name == "stack_addr" {
         return parse_runtime_stack_address(st, pos, type_args)
     }
-    if name == "old" && st_slot(st, ST_CONTRACT_CONTEXT) != 0 { return parse_contract_old(st, pos) }
+    if name == "old" && contract_table_of(st).contract_context != 0 { return parse_contract_old(st, pos) }
     if str_eq(name, "__keel_invariant_check") { return parse_invariant_check(st, pos) }
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
@@ -1573,17 +1573,17 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     if id < 0 {
         report_error_at(st, pos, "E0201", "undefined function `" + name + "`")
     } else {
-        record_reference(st, pos, name, ivec_get(st_slot(st, ST_FN_POSITIONS), id), name, "fn",
+        record_reference(st, pos, name, ivec_get(decl_table_of(st).fn_positions, id), name, "fn",
             function_value_type(st, id))
-        let flags: i64 = ivec_get(st_slot(st, ST_FN_FLAGS), id)
-        if comptime_closure_signature(st, ivec_get(st_slot(st, ST_COMPTIME_SIGNATURES), id)) {
+        let flags: i64 = ivec_get(decl_table_of(st).fn_flags, id)
+        if comptime_closure_signature(st, ivec_get(const_table_of(st).comptime_signatures, id)) {
             report_error_at(st, pos, "E0812", "ComptimeClosure cannot escape the annotation evaluator")
         }
         validate_extern_call(st, pos, flags, name)
         validate_mem_operation(st, pos, id)
         check_function_access(st, pos, id, "call")
-        let resolved_name = svec_get(st_slot(st, ST_FN_NAMES), id)
-        if name == "todo" && package_name(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id)) == "std" {
+        let resolved_name = svec_get(decl_table_of(st).fn_names, id)
+        if name == "todo" && package_name(st, ivec_get(decl_table_of(st).fn_positions, id)) == "std" {
             lint_production_placeholder(st, pos)
         }
         if is_rt_atomic_intrinsic_symbol(resolved_name) {
@@ -1600,10 +1600,10 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
         ret_ty = fn_ret(st, id)
     }
     let sent = runtime_send_operand(st, id)
-    let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(st_slot(st, ST_FN_MOVES), id), operands,
+    let args: String = parse_effect_arguments(st, pos, name, params, ivec_get(decl_table_of(st).fn_moves, id), operands,
         effect_parameter_index(st, id), sent)
     if id >= 0 {
-        let effects = resolved_scoped_call_effects(st, pos, id, declared_effect_mask(ivec_get(st_slot(st, ST_FN_FLAGS), id)), operands)
+        let effects = resolved_scoped_call_effects(st, pos, id, declared_effect_mask(ivec_get(decl_table_of(st).fn_flags, id)), operands)
         check_lazy_call_effects(st, pos, id, name, effects, -1, sent >= 0)
     }
     set_last_ty(st, ret_ty)
@@ -1612,7 +1612,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     let value = finish_mutable_call(st, pos, id, kir_function_name(st, name), args, operands)
     // The runtime's C trap entry never resumes this binding scope. Match the
     // resolved ABI rather than treating an arbitrary user function as a trap.
-    if name == "keel_trap" && id >= 0 && is_extern_c(ivec_get(st_slot(st, ST_FN_FLAGS), id)) &&
+    if name == "keel_trap" && id >= 0 && is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) &&
         ret_ty == 3 && ivec_len(params) == 1 && ivec_get(params, 0) == 1 {
         flow_run_defers_for(st, 0, HIR_EXIT_TRAP)
         flow_exit_bindings(st, 0, pos)
@@ -1641,10 +1641,10 @@ fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
             let outer_exit: bool = block_exits(st)
             flow_select(st, flow_label(st))
             let previous: i64 = begin_capture(st)
-            let effect_scope = st_slot(st, ST_EFFECT_SCOPE)
-            st_set_slot(st, ST_EFFECT_SCOPE, 0)
+            let effect_scope = body_frame_of(st).effect_scope
+            state_set_effect_scope(st, 0)
             let _value: String = parse_expected(st, -1)
-            st_set_slot(st, ST_EFFECT_SCOPE, effect_scope)
+            state_set_effect_scope(st, effect_scope)
             let _prelude: String = end_capture(st, previous)
             ty = get_last_ty(st)
             flow_select(st, outer_flow)
@@ -1676,9 +1676,9 @@ fn parse_std_todo(st: CompilerState, pos: i64) -> String {
 }
 
 fn test_assertion_message(st: CompilerState, pos: i64, message: String) -> String {
-    if !st_flag(st, ST_AGENT_TEST) { return message }
+    if !(build_plan_of(st).agent_test != 0) { return message }
     let site = "[kova-assert] " + i64_text(token_line(st, pos)) + ":" +
-        i64_text(ivec_get(st_slot(st, ST_TOK_COLS), pos)) + ":" + svec_get(st_slot(st, ST_TOK_FILES), pos) + "\t"
+        i64_text(ivec_get(token_buffer_of(st).tok_cols, pos)) + ":" + svec_get(token_buffer_of(st).tok_files, pos) + "\t"
     return "(bin ++ " + kir_string(site) + " " + message + ")"
 }
 
@@ -1692,7 +1692,7 @@ fn parse_assertion(st: CompilerState, pos: i64, name: String, operands: i64) -> 
         lint_production_placeholder(st, pos)
     }
     if !has_message { args = args + " " + test_assertion_message(st, pos, kir_string("assertion failed")) }
-    else if st_flag(st, ST_AGENT_TEST) && svec_len(ivec_get(operands, 0)) == 2 {
+    else if (build_plan_of(st).agent_test != 0) && svec_len(ivec_get(operands, 0)) == 2 {
         let values = ivec_get(operands, 0)
         args = " " + svec_get(values, 0) + " " + test_assertion_message(st, pos, svec_get(values, 1))
     }
@@ -1717,7 +1717,7 @@ fn parse_storage_intrinsic(st: CompilerState, pos: i64, name: String, op: String
         let _count: i64 = ivec_push(params, 0)
     } else if !str_eq(op, "ALIGNOF") {
         check_call_effects(st, pos, name, 3)
-        if st_slot(st, ST_UNSAFE_DEPTH) == 0 {
+        if body_frame_of(st).unsafe_depth == 0 {
             report_error_at(st, pos, "E0223", "`" + name + "` requires an unsafe block")
         }
         if (type_is_unique(st, ty) && !affine_slot_access(st, pos)) || type_contains_view(st, ty) {
@@ -1746,7 +1746,7 @@ const SCOPED_MUT_BODY_FLAG: i64 = 2147483648
 // validated. Their declaration alone does not describe this call's suspension.
 fn resolved_scoped_call_effects(st: CompilerState, pos: i64, id: i64, effects: i64, operands: i64) -> i64 {
     let mask = effect_parameter_index(st, id)
-    if !has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), SCOPED_MUT_BODY_FLAG) || mask == 0 { return effects }
+    if !has_decl_flag(body_frame_of(st).current_fn_flags, SCOPED_MUT_BODY_FLAG) || mask == 0 { return effects }
     let types = ivec_get(operands, 2)
     let values = ivec_get(operands, 0)
     let mut resolved = 1
@@ -1761,9 +1761,9 @@ fn resolved_scoped_call_effects(st: CompilerState, pos: i64, id: i64, effects: i
     // A safe callback alone cannot prove that the wrapper never suspends.
     // For source wrappers, check their independent effects after inference.
     if resolved != 0 && (effects & 1) == 0 {
-        let decl = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
-        if decl < 0 || metadata_declaration(st, decl) || is_extern_c(ivec_get(st_slot(st, ST_FN_FLAGS), id)) { return effects }
-        if st_slot(st, ST_SUPPRESS_DIAGNOSTICS) == 0 && scoped_lease_active(st) {
+        let decl = ivec_get(decl_table_of(st).fn_positions, id)
+        if decl < 0 || metadata_declaration(st, decl) || is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) { return effects }
+        if diagnostic_scope_of(st).suppress_diagnostics == 0 && scoped_lease_active(st) {
             let edge = BodyEffectEdge { target: function_effect_node(st, id), mask: BODY_EFFECT_SUSPEND,
                 pos: pos, name: token_text(st, decl) }
             st_effect_checks(st).push(BodyEffectCheck { edge: edge, required: BODY_EFFECT_SUSPEND,
@@ -1774,13 +1774,13 @@ fn resolved_scoped_call_effects(st: CompilerState, pos: i64, id: i64, effects: i
 }
 
 fn scoped_lease_active(st: CompilerState) -> bool {
-    return has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), SCOPED_MUT_BODY_FLAG) &&
+    return has_decl_flag(body_frame_of(st).current_fn_flags, SCOPED_MUT_BODY_FLAG) &&
         has_scoped_mut_binding(st, var_count(st))
 }
 
 fn runtime_send_operand(st: CompilerState, id: i64) -> i64 {
-    if id < 0 || !is_extern_c(ivec_get(st_slot(st, ST_FN_FLAGS), id)) { return -1 }
-    let name = svec_get(st_slot(st, ST_FN_NAMES), id)
+    if id < 0 || !is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) { return -1 }
+    let name = svec_get(decl_table_of(st).fn_names, id)
     if name == "keel_vthread_spawn_dispatch" || name == "keel_vthread_scope_spawn_dispatch" { return 2 }
     if name == "keel_sync_chan_send" || name == "keel_vthread_chan_send" ||
         name == "keel_mpmc_chan_try_send" || name == "keel_mpmc_chan_try_send_status" ||
@@ -1820,13 +1820,13 @@ fn check_scoped_suspend(st: CompilerState, pos: i64, name: String, effects: i64,
 }
 
 fn check_scoped_capture(st: CompilerState, pos: i64, binding: i64) {
-    let base = st_slot(st, ST_CLOSURE_BASE)
-    if st_slot(st, ST_CLOSURE_CAPTURES) == 0 || binding >= base { return }
+    let base = closure_frame_of(st).closure_base
+    if closure_frame_of(st).closure_captures == 0 || binding >= base { return }
     let escapes = scoped_mut_cb_mask(st, var_type(st, binding)) != 0 ||
-        str_starts_with(svec_get(st_slot(st, ST_VAR_CLEANUP_PLACES), binding), "$scoped_mut.") ||
-        (ivec_get(st_slot(st, ST_VAR_MANAGERS), binding) != 0 && type_reaches(st, var_type(st, binding), 3, 0) &&
+        str_starts_with(svec_get(move_graph_of(st).var_cleanup_places, binding), "$scoped_mut.") ||
+        (ivec_get(local_table_of(st).var_managers, binding) != 0 && type_reaches(st, var_type(st, binding), 3, 0) &&
             has_scoped_mut_binding(st, base))
-    if st_slot(st, ST_CLOSURE_SENDS) != 0 {
+    if closure_frame_of(st).closure_sends != 0 {
         fact_entity_lease(Some(escapes), true, false) catch {
             report_error_at(st, pos, "E0943", "spawn captures a scoped mutable borrow. Copy an owned value before spawning.")
         }
@@ -1840,7 +1840,7 @@ fn check_scoped_capture(st: CompilerState, pos: i64, binding: i64) {
 fn has_scoped_mut_binding(st: CompilerState, limit: i64) -> bool {
     let mut binding = 0
     while binding < limit {
-        if str_starts_with(svec_get(st_slot(st, ST_VAR_CLEANUP_PLACES), binding), "$scoped_mut.") { return true }
+        if str_starts_with(svec_get(move_graph_of(st).var_cleanup_places, binding), "$scoped_mut.") { return true }
         binding += 1
     }
     return false
@@ -1868,8 +1868,8 @@ fn scoped_mut_address(st: CompilerState, param: i64, place: String) -> String {
     // A typed declaration lets the KIR reader validate the operand and
     // result. LLVM lowers the intrinsic directly to the place's address.
     let declaration = "EXT " + intrinsic + " " + ty_to_kir(st, param) + " " + ty_to_kir(st, pointee)
-    if find_member_name(st_slot(st, ST_CLOSURE_FUNCTIONS), declaration) < 0 {
-        let _entry = svec_push(st_slot(st, ST_CLOSURE_FUNCTIONS), declaration)
+    if find_member_name(closure_table_of(st).closure_functions, declaration) < 0 {
+        let _entry = svec_push(closure_table_of(st).closure_functions, declaration)
     }
     return "(call " + intrinsic + " " + place + ")"
 }
@@ -1881,7 +1881,7 @@ fn parse_runtime_stack_address(st: CompilerState, pos: i64, type_args: i64) -> S
     let binding = lookup_var(st, name)
     let valid = consume_kind(st, TOK_IDENT) && binding >= 0 && var_mutable(st, binding)
     let _close = expect_kind(st, TOK_RPAREN, "`)` after stack_addr argument")
-    if type_args != 0 || !valid || st_slot(st, ST_UNSAFE_DEPTH) == 0 ||
+    if type_args != 0 || !valid || body_frame_of(st).unsafe_depth == 0 ||
        !str_starts_with(package_name(st, pos), "rt.sync.") {
         report_error_at(st, pos, "E0223", "builtin.stack_addr requires an unsafe native sync call on a mutable local")
         set_last_ty(st, -1)
@@ -1893,7 +1893,7 @@ fn parse_runtime_stack_address(st: CompilerState, pos: i64, type_args: i64) -> S
 }
 
 fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i64) -> String {
-    let loans = st_slot(st, ST_RECEIVER_LOANS)
+    let loans = loan_facts_of(st).receiver_loans
     let types = member_types(st, ty)
     let mask = scoped_mut_cb_mask(st, ty)
     let mut index = 0
@@ -1906,7 +1906,7 @@ fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i6
             if explicit_mut && peek_kind_at(st, 1) == 42 {
                 advance(st)
                 advance(st)
-                if st_slot(st, ST_UNSAFE_DEPTH) == 0 {
+                if body_frame_of(st).unsafe_depth == 0 {
                     report_error_at(st, arg_pos, "E0223", "borrowing a raw pointer requires an unsafe block")
                 }
                 capture_operand(st, operands, param, false)
@@ -1932,14 +1932,14 @@ fn parse_scoped_mut_arguments(st: CompilerState, pos: i64, ty: i64, operands: i6
         index += 1
         if !consume_kind(st, 44) { break }
     }
-    st_set_slot(st, ST_RECEIVER_LOANS, loans)
+    state_set_receiver_loans(st, loans)
     let _close = expect_kind(st, 41, "`)` after arguments")
     check_call_arity(st, pos, "scoped mutable callback", ivec_len(types) - 2, index)
     return emit_arguments(st, operands)
 }
 
 fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
-    if st_slot(st, ST_CONTRACT_CONTEXT) != 0 {
+    if contract_table_of(st).contract_context != 0 {
         hir_contract_check_call(st, pos, effect_callable(st, value) - 1)
     }
     let operands: i64 = operand_list()
@@ -1954,12 +1954,12 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     }
     let contract = function_effects(st, ty)
     let effects = conditional_callback_effects(st, value, contract)
-    if st_slot(st, ST_GUARD_DEPTH) > 0 && has_decl_flag(effects, 1) && !has_decl_flag(contract, 1) {
+    if body_frame_of(st).guard_depth > 0 && has_decl_flag(effects, 1) && !has_decl_flag(contract, 1) {
         report_error_at(st, pos, "E0845", "match guard cannot call a suspendable callback")
     }
     check_dispatch_suspend(st, pos, "function value", effects, false)
     let foreign = has_decl_flag(effects, FN_ABI_EXTERN_C)
-    if foreign && st_slot(st, ST_UNSAFE_DEPTH) == 0 {
+    if foreign && body_frame_of(st).unsafe_depth == 0 {
         report_error_at(st, pos, "E0224", "calling an extern C function value requires an unsafe block")
     }
     check_indirect_call_effects(st, pos, "function value", value, effects)
@@ -1983,7 +1983,7 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     if !scoped { perf_lint_call(st, pos, params, 0, get_last_ty(st), operands, 1) }
     let op = if has_decl_flag(contract, 1) { "INVOKE_NOSUSPEND" } else { "INVOKE" }
     let call = "(" + op + arguments + ")"
-    if st_slot(st, ST_ANALYSIS_SITE_INDEX) != 0 {
+    if analysis_index_of(st).analysis_site_index != 0 {
         record_analysis_site(st, ANALYSIS_INDIRECT, pos, cur_pos(st) - 1, -1, effects, call)
     }
     return hir_frontend_operand_form(st, call, get_last_ty(st), op, ivec_get(operands, 0))
@@ -1995,7 +1995,7 @@ fn parse_closure(st: CompilerState) -> String {
 
 fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool, owned_captures: bool) -> String {
     let pos: i64 = cur_pos(st)
-    let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+    let expected: i64 = body_frame_of(st).expected_expr_ty
     let scoped = scoped_mut_cb_mask(st, expected)
     let mut ret: i64 = -1
     let mut effects: i64 = 0
@@ -2017,53 +2017,53 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
 
     let base: i64 = var_count(st)
     let captures: i64 = ivec_new()
-    let old_captures: i64 = st_slot(st, ST_CLOSURE_CAPTURES)
-    let old_base: i64 = st_slot(st, ST_CLOSURE_BASE)
-    let old_sends = st_slot(st, ST_CLOSURE_SENDS)
-    let old_ret: i64 = st_slot(st, ST_RETURN_TY)
-    let old_inferred: i64 = st_slot(st, ST_CLOSURE_RETURN_TY)
-    let old_flags: i64 = st_slot(st, ST_CURRENT_FN_FLAGS)
-    let old_effect_scope = st_slot(st, ST_EFFECT_SCOPE)
+    let old_captures: i64 = closure_frame_of(st).closure_captures
+    let old_base: i64 = closure_frame_of(st).closure_base
+    let old_sends = closure_frame_of(st).closure_sends
+    let old_ret: i64 = body_frame_of(st).return_ty
+    let old_inferred: i64 = closure_frame_of(st).closure_return_ty
+    let old_flags: i64 = body_frame_of(st).current_fn_flags
+    let old_effect_scope = body_frame_of(st).effect_scope
     let effect_scope = if old_effect_scope != 0 { add_effect_node(st, 0, pos, "closure") } else { 0 }
-    st_set_slot(st, ST_EFFECT_SCOPE, effect_scope)
-    let old_isolate = st_slot(st, ST_ISOLATE_BASE)
+    state_set_effect_scope(st, effect_scope)
+    let old_isolate = region_facts_of(st).isolate_base
     if isolating {
-        st_set_slot(st, ST_ISOLATE_BASE, base)
+        state_set_isolate_base(st, base)
         effects = effects | declared_effect_mask(old_flags)
     }
     if effect_scope != 0 && has_decl_flag(effects, 4) {
         set_body_effect_contract(st, effect_scope, true, false)
     }
-    let old_flow: i64 = st_slot(st, ST_MOVE_FLOW)
-    let old_activation_return = st_slot(st, ST_ISLAND_RETURN)
-    let old_loans = st_slot(st, ST_RECEIVER_LOANS)
-    st_set_slot(st, ST_RECEIVER_LOANS, 0)
-    let old_arena = st_slot(st, ST_ARENA_CONTEXT)
-    let old_island_memory = st_slot(st, ST_ISLAND_MEMORY)
-    let old_evacuation = st_slot(st, ST_ARENA_EVACUATION_FRAME)
-    st_set_slot(st, ST_ISLAND_RETURN, 0)
-    st_set_slot(st, ST_ARENA_CONTEXT, 0)
-    st_set_slot(st, ST_ISLAND_MEMORY, 0)
-    st_set_slot(st, ST_ARENA_EVACUATION_FRAME, 0)
-    let old_placed: i64 = st_slot(st, ST_PLACED_REFS)
-    let old_depths: i64 = st_slot(st, ST_PLACEMENT_DEPTHS)
-    let old_origins = st_slot(st, ST_PLACEMENT_ORIGINS)
-    let old_parameters: i64 = st_slot(st, ST_PARAMETER_COUNT)
+    let old_flow: i64 = move_graph_of(st).move_flow
+    let old_activation_return = region_facts_of(st).island_return
+    let old_loans = loan_facts_of(st).receiver_loans
+    state_set_receiver_loans(st, 0)
+    let old_arena = region_facts_of(st).arena_context
+    let old_island_memory = region_facts_of(st).island_memory
+    let old_evacuation = region_facts_of(st).arena_evacuation_frame
+    state_set_island_return(st, 0)
+    state_set_arena_context(st, 0)
+    state_set_island_memory(st, 0)
+    state_set_arena_evacuation_frame(st, 0)
+    let old_placed: i64 = region_facts_of(st).placed_refs
+    let old_depths: i64 = region_facts_of(st).placement_depths
+    let old_origins = region_facts_of(st).placement_origins
+    let old_parameters: i64 = body_frame_of(st).parameter_count
     let old_exit: bool = block_exits(st)
-    let old_loop: i64 = st_slot(st, ST_LOOP_DEPTH)
-    let old_ambient: i64 = st_slot(st, ST_AMBIENT_MANAGER_DEPTH)
-    st_set_slot(st, ST_AMBIENT_MANAGER_DEPTH, 0)
-    st_set_slot(st, ST_CLOSURE_CAPTURES, captures)
-    st_set_slot(st, ST_CLOSURE_BASE, base)
-    st_set_slot(st, ST_CLOSURE_SENDS, if spawning { 1 } else { 0 })
-    st_set_slot(st, ST_CLOSURE_RETURN_TY, -1)
-    if ret < 0 { st_set_slot(st, ST_RETURN_TY, -3) } else { st_set_slot(st, ST_RETURN_TY, ret) }
+    let old_loop: i64 = body_frame_of(st).loop_depth
+    let old_ambient: i64 = region_facts_of(st).ambient_manager_depth
+    state_set_ambient_manager_depth(st, 0)
+    state_set_closure_captures(st, captures)
+    state_set_closure_base(st, base)
+    state_set_closure_sends(st, if spawning { 1 } else { 0 })
+    state_set_closure_return_ty(st, -1)
+    if ret < 0 { state_set_return_ty(st, -3) } else { state_set_return_ty(st, ret) }
     let scoped_action = has_decl_flag(old_flags, SCOPED_MUT_BODY_FLAG) &&
-        st_slot(st, ST_CHECKING_EFFECT_ARGUMENT) != 0
-    st_set_slot(st, ST_CURRENT_FN_FLAGS, effect_flags(effects) |
+        body_frame_of(st).checking_effect_argument != 0
+    state_set_current_fn_flags(st, effect_flags(effects) |
         (if scoped != 0 || scoped_action { SCOPED_MUT_BODY_FLAG } else { 0 }))
     move_flow_start(st)
-    st_set_slot(st, ST_LOOP_DEPTH, 0)
+    state_set_loop_depth(st, 0)
     let param_kir: i64 = buf_new()
     let mut i: i64 = 0
     while i < ivec_len(params) {
@@ -2076,36 +2076,36 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
         let argument = if mutable { "$scoped_mut." + name } else { name }
         if mutable {
             let binding = var_count(st) - 1
-            svec_set(st_slot(st, ST_VAR_CLEANUP_PLACES), binding, argument)
-            ivec_set(st_slot(st, ST_VAR_MANAGERS), binding, (st_slot(st, ST_SCOPE_DEPTH) + 1) * 4 + PLACEMENT_STACK_SLICE)
+            svec_set(move_graph_of(st).var_cleanup_places, binding, argument)
+            ivec_set(local_table_of(st).var_managers, binding, (body_frame_of(st).scope_depth + 1) * 4 + PLACEMENT_STACK_SLICE)
         }
         buf_push_str(param_kir, " " + argument + ":" + ty_to_kir(st, ty))
         i += 1
     }
-    let mode: i64 = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let mode: i64 = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let previous: i64 = begin_capture(st)
-    let old_suspend_scope: i64 = st_slot(st, ST_SUSPEND_SCOPE)
-    st_set_slot(st, ST_SUSPEND_SCOPE, -2 - id)
-    let old_cleanup_addressing = st_slot(st, ST_CLEANUP_ADDRESSING)
-    st_set_slot(st, ST_CLEANUP_ADDRESSING, cleanup_addressing_needed(st, cur_pos(st)))
+    let old_suspend_scope: i64 = body_frame_of(st).suspend_scope
+    state_set_suspend_scope(st, -2 - id)
+    let old_cleanup_addressing = move_graph_of(st).cleanup_addressing
+    state_set_cleanup_addressing(st, cleanup_addressing_needed(st, cur_pos(st)))
     let mut tail: String = ""
     let body_pos = cur_pos(st)
     let block_body = peek_kind(st) == 123
     if block_body {
-        let prior: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
-        st_set_slot(st, ST_EXPECTED_EXPR_TY, ret)
+        let prior: i64 = body_frame_of(st).expected_expr_ty
+        state_set_expected_expr_ty(st, ret)
         tail = parse_block_impl(st, true, !spawning, false)
-        st_set_slot(st, ST_EXPECTED_EXPR_TY, prior)
+        state_set_expected_expr_ty(st, prior)
     } else {
         tail = parse_expected(st, ret)
     }
-    st_set_slot(st, ST_CLEANUP_ADDRESSING, old_cleanup_addressing)
-    st_set_slot(st, ST_SUSPEND_SCOPE, old_suspend_scope)
-    st_set_slot(st, ST_ISOLATE_BASE, old_isolate)
+    state_set_cleanup_addressing(st, old_cleanup_addressing)
+    state_set_suspend_scope(st, old_suspend_scope)
+    state_set_isolate_base(st, old_isolate)
     let actual: i64 = get_last_ty(st)
     if ret < 0 {
-        let inferred: i64 = st_slot(st, ST_CLOSURE_RETURN_TY)
+        let inferred: i64 = closure_frame_of(st).closure_return_ty
         ret = if inferred >= 0 { inferred } else { actual }
     }
     if !str_eq(tail, "") {
@@ -2141,32 +2141,32 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
         }
     }
     move_flow_finish(st)
-    let closure_buffer = st_slot(st, ST_KIR_BUF)
+    let closure_buffer = form_builder_of(st).kir_buf
     let body: String = end_capture(st, previous)
-    st_set_slot(st, ST_INLINE_MODE, mode)
+    state_set_inline_mode(st, mode)
     if type_contains_view(st, ret) {
         report_error_at(st, pos, "E0712", "a closure cannot return an `@view` value")
     }
     restore_vars(st, base)
-    st_set_slot(st, ST_CLOSURE_CAPTURES, old_captures)
-    st_set_slot(st, ST_CLOSURE_BASE, old_base)
-    st_set_slot(st, ST_CLOSURE_SENDS, old_sends)
-    st_set_slot(st, ST_RETURN_TY, old_ret)
-    st_set_slot(st, ST_CLOSURE_RETURN_TY, old_inferred)
-    st_set_slot(st, ST_CURRENT_FN_FLAGS, old_flags)
-    st_set_slot(st, ST_EFFECT_SCOPE, old_effect_scope)
-    st_set_slot(st, ST_PLACED_REFS, old_placed)
-    st_set_slot(st, ST_PLACEMENT_DEPTHS, old_depths)
-    st_set_slot(st, ST_PLACEMENT_ORIGINS, old_origins)
-    st_set_slot(st, ST_PARAMETER_COUNT, old_parameters)
-    st_set_slot(st, ST_MOVE_FLOW, old_flow)
-    st_set_slot(st, ST_ISLAND_RETURN, old_activation_return)
-    st_set_slot(st, ST_RECEIVER_LOANS, old_loans)
-    st_set_slot(st, ST_ARENA_CONTEXT, old_arena)
-    st_set_slot(st, ST_ISLAND_MEMORY, old_island_memory)
-    st_set_slot(st, ST_ARENA_EVACUATION_FRAME, old_evacuation)
-    st_set_slot(st, ST_LOOP_DEPTH, old_loop)
-    st_set_slot(st, ST_AMBIENT_MANAGER_DEPTH, old_ambient)
+    state_set_closure_captures(st, old_captures)
+    state_set_closure_base(st, old_base)
+    state_set_closure_sends(st, old_sends)
+    state_set_return_ty(st, old_ret)
+    state_set_closure_return_ty(st, old_inferred)
+    state_set_current_fn_flags(st, old_flags)
+    state_set_effect_scope(st, old_effect_scope)
+    state_set_placed_refs(st, old_placed)
+    state_set_placement_depths(st, old_depths)
+    state_set_placement_origins(st, old_origins)
+    state_set_parameter_count(st, old_parameters)
+    state_set_move_flow(st, old_flow)
+    state_set_island_return(st, old_activation_return)
+    state_set_receiver_loans(st, old_loans)
+    state_set_arena_context(st, old_arena)
+    state_set_island_memory(st, old_island_memory)
+    state_set_arena_evacuation_frame(st, old_evacuation)
+    state_set_loop_depth(st, old_loop)
+    state_set_ambient_manager_depth(st, old_ambient)
     set_block_exit(st, old_exit)
     let signature: i64 = function_type(st, pos, params, ret, effects)
     let target: String = closure_function_name(id)
@@ -2209,13 +2209,13 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
         if spawning { check_spawn_buffer_capture(st, pos, binding, ty) }
         if isolating && var_mutable(st, binding) {
             report_error_at(st, pos, "E0911", "isolate cannot capture outer mutable binding `" +
-                token_text(st, ivec_get(st_slot(st, ST_VAR_POSITIONS), binding)) + "`")
+                token_text(st, ivec_get(local_table_of(st).var_positions, binding)) + "`")
         }
-        if !spawning && !isolating && st_slot(st, ST_ISLAND_FRAME) != 0 &&
+        if !spawning && !isolating && region_facts_of(st).island_frame != 0 &&
             (frontend_hir_type_facts(st, ty) & (HIR_MODAL_RAW_REF | HIR_MODAL_WRITABLE)) != 0 {
             report_error_at(st, pos, "E0905", "closure cannot capture a reference from an activation")
         }
-        let scope: i64 = ivec_get(st_slot(st, ST_VAR_MANAGERS), binding)
+        let scope: i64 = ivec_get(local_table_of(st).var_managers, binding)
         managed_origin = merge_placement_origins(managed_origin, scope)
         buf_push_str(fields, " " + field + ":" + kir_type)
         buf_push_str(initializers, " " + field + "=" + var_kir_value(st, binding))
@@ -2224,7 +2224,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool,
             field + " " + i64_text(i) + "))")
         i += 1
     }
-    let _struct: i64 = svec_push(st_slot(st, ST_CLOSURE_STRUCTS), "STRUCT " + environment + buf_as_str(fields))
+    let _struct: i64 = svec_push(closure_table_of(st).closure_structs, "STRUCT " + environment + buf_as_str(fields))
     let captured: String = "(struct " + environment + buf_as_str(initializers) + ")"
     if c_function_pointer(st, signature) {
         report_error_at(st, pos, "E0729", "a capturing closure cannot be used as a C callback")
@@ -2283,7 +2283,7 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
     check_arena_collection(st, pos, get_last_ty(st))
     perf_lint_call(st, pos, params, 0, get_last_ty(st), args, ivec_len(params) - (ivec_len(sig_types) - 2))
     let call = "(call " + name + arguments + ")"
-    if st_slot(st, ST_ANALYSIS_SITE_INDEX) != 0 {
+    if analysis_index_of(st).analysis_site_index != 0 {
         record_analysis_site(st, ANALYSIS_CLOSURE, pos, cur_pos(st) - 1, type_component(st, ty, 1), effects, call)
     }
     return call
@@ -2293,9 +2293,9 @@ fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
 // explicit type argument collect the operand here, using the same move bit.
 // Lower in the caller so the cleanup edges retain the caller's effect scope.
 fn check_recursive_drop(st: CompilerState, pos: i64, receiver: String) {
-    let id = st_slot(st, ST_CURRENT_FN_ID)
+    let id = body_frame_of(st).current_fn_id
     if id < 0 || operand_binding(st, receiver, false) != 0 { return }
-    let node = ivec_get(st_slot(st, ST_FN_EFFECT_NODES), id)
+    let node = ivec_get(effect_graph_of(st).fn_effect_nodes, id)
     if node > 0 && st_effect_nodes(st).index_get(node - 1).drop_impl {
         report_error_at(st, pos, "E0713", "cannot recursively destroy `self` inside Drop::drop")
     }
@@ -2385,7 +2385,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
             i += 1
         }
     }
-    if template == st_slot(st, ST_DROP_TEMPLATE) {
+    if template == helper_needs_of(st).drop_template {
         return lower_prelude_drop(st, pos, template, type_args, explicit, operands, positions)
     }
     let id: i64 = specialize_function(st, pos, name, template, type_args, owner)
@@ -2397,7 +2397,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
         return "(void)"
     }
     check_err_boundary_callee(st, pos, name, id)
-    let mut target: String = svec_get(st_slot(st, ST_FN_NAMES), id)
+    let mut target: String = svec_get(decl_table_of(st).fn_names, id)
     let place_call = owner >= 0 && container_mut_receiver(st, id) && is_struct_type(st, owner)
     if place_call {
         ivec_set(ivec_get(operands, 3), 0, 1)
@@ -2408,7 +2408,7 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
     let params: i64 = fn_param_types(st, id)
     let mut args: String = ""
     if explicit != 0 {
-        args = parse_effect_arguments(st, pos, name, params, ivec_get(st_slot(st, ST_FN_MOVES), id), operands,
+        args = parse_effect_arguments(st, pos, name, params, ivec_get(decl_table_of(st).fn_moves, id), operands,
             effect_parameter_index(st, id), sent)
     } else {
         let types: i64 = ivec_get(operands, 2)
@@ -2461,11 +2461,11 @@ fn parse_specialized_call(st: CompilerState, pos: i64, name: String, template: i
 }
 
 fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i64, positions: i64, sent: i64) {
-    let loans = st_slot(st, ST_RECEIVER_LOANS)
+    let loans = loan_facts_of(st).receiver_loans
     let parameters: i64 = ivec_get(template, 1)
     let signature: i64 = ivec_get(template, 3)
     let sources: i64 = ivec_get(signature, 4)
-    let expected_result: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+    let expected_result: i64 = body_frame_of(st).expected_expr_ty
     let result_source: i64 = ivec_get(signature, 5)
     let types: i64 = ivec_get(operands, 2)
     let first: i64 = ivec_len(types)
@@ -2485,8 +2485,8 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
         check_scoped_borrow_transfer(st, arg_pos, get_last_ty(st), value, i == sent)
         let use = if ivec_get(ivec_get(operands, 3), i) != 0 { 1 } else { parameter_use(ivec_get(signature, 11), i) }
         flow_argument(st, operands, i, arg_pos, use)
-        let saved_deduction: i64 = st_slot(st, ST_CONST_DEDUCTION_POS)
-        st_set_slot(st, ST_CONST_DEDUCTION_POS, arg_pos)
+        let saved_deduction: i64 = body_frame_of(st).const_deduction_pos
+        state_set_const_deduction_pos(st, arg_pos)
         let actual = get_last_ty(st)
         if scoped != 0 {
             if scoped_mut_cb_mask(st, actual) == scoped {
@@ -2499,13 +2499,13 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
         } else {
             infer_signature_type(st, source, parameters, args, actual)
         }
-        st_set_slot(st, ST_CONST_DEDUCTION_POS, saved_deduction)
+        state_set_const_deduction_pos(st, saved_deduction)
         i += 1
         if !consume_kind(st, 44) {
             break
         }
     }
-    st_set_slot(st, ST_RECEIVER_LOANS, loans)
+    state_set_receiver_loans(st, loans)
     let _close: bool = expect_kind(st, 41, "`)` after arguments")
     let next: i64 = peek_kind(st)
     if is_numeric_type(expected_result) && !at_kw(st, "as") && next != 46 &&
@@ -2525,16 +2525,16 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
 
 fn infer_scoped_callback_type(st: CompilerState, source: i64, parameters: i64, args: i64) -> i64 {
     let saved = cur_pos(st)
-    let old_parameters = st_slot(st, ST_ACTIVE_TYPE_PARAMS)
-    let old_args = st_slot(st, ST_ACTIVE_TYPE_ARGS)
+    let old_parameters = instantiation_frame_of(st).active_type_params
+    let old_args = instantiation_frame_of(st).active_type_args
     set_pos(st, source)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, args)
+    state_set_active_type_params(st, parameters)
+    state_set_active_type_args(st, args)
     let flags = parse_annotation_prefix(st, "fn_type")
     let _fn = consume_kw(st, "fn")
     let ty = read_function_type(st, source, declared_effect_mask(flags), true)
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, old_parameters)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, old_args)
+    state_set_active_type_params(st, old_parameters)
+    state_set_active_type_args(st, old_args)
     set_pos(st, saved)
     return ty
 }
@@ -2649,8 +2649,8 @@ fn parse_result_error_context(st: CompilerState, pos: i64, ty: i64, receiver: St
     // Reuse AnyError method resolution and keep argument evaluation on the
     // Err branch, including preludes from nested expressions.
     set_pos(st, pos)
-    let inline_mode = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let inline_mode = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let capture = begin_capture(st)
     let guard = if source == target {
         let pin = container_method(st, pos, original, target, "__pin_packet")
@@ -2665,7 +2665,7 @@ fn parse_result_error_context(st: CompilerState, pos: i64, ty: i64, receiver: St
     } else { "" }
     let previous_guards = track_cold_error_guard(st, guard, original)
     let mut enriched = parse_method_call_with_type_parameter(st, target, converted, true, -1, source != target)
-    st_set_slot(st, ST_COLD_ERROR_GUARDS, previous_guards)
+    state_set_cold_error_guards(st, previous_guards)
     if guard != "" {
         // The enriched view owns the same packet after the call succeeds.
         enriched = temporary_value(st, target, enriched)
@@ -2676,7 +2676,7 @@ fn parse_result_error_context(st: CompilerState, pos: i64, ty: i64, receiver: St
         emit_stmt(st, "EXPR", "expr", f" (call keel_cleanup_disarm (var {guard}))")
     }
     let prelude = end_capture(st, capture)
-    st_set_slot(st, ST_INLINE_MODE, inline_mode)
+    state_set_inline_mode(st, inline_mode)
     flow_join(st, success)
     return map_result_error(st, ty, target, receiver, binding, enriched, prelude)
 }
@@ -2794,8 +2794,8 @@ fn check_buffer_call(st: CompilerState, pos: i64, owner: i64, receiver: String, 
             report_error_at(st, pos, "E0712", "a borrowed slice requires a named owner")
         } else {
             record_slice_loan(st, binding, pos, 0)
-            if binding >= st_slot(st, ST_PARAMETER_COUNT) {
-                remember_placement_origin(st, result, st_slot(st, ST_SCOPE_DEPTH) * 4 + PLACEMENT_STACK_SLICE)
+            if binding >= body_frame_of(st).parameter_count {
+                remember_placement_origin(st, result, body_frame_of(st).scope_depth * 4 + PLACEMENT_STACK_SLICE)
             }
         }
     }
@@ -2813,8 +2813,8 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
                                          instance: bool, type_parameter: i64, defer_receiver: bool) -> String {
     let pos: i64 = cur_pos(st)
     // Negative offsets are compiler-generated method tokens carrying a validated trait.
-    let derived_target = ivec_get(st_slot(st, ST_TOK_OFFSETS), pos)
-    let projection = if instance { st_slot(st, ST_PROJECTION_PLACE) } else { 0 }
+    let derived_target = ivec_get(token_buffer_of(st).tok_offsets, pos)
+    let projection = if instance { loan_facts_of(st).projection_place } else { 0 }
     let name: String = peek_text(st)
     if !expect_kind(st, 1, "a method name") {
         set_last_ty(st, -1)
@@ -2955,7 +2955,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             return parse_dyn_call(st, pos, receiver_ty, receiver, name, explicit)
         }
     }
-    if is_mem_manager_trait(st, bound) && str_eq(name, "reset") && st_slot(st, ST_UNSAFE_DEPTH) == 0 {
+    if is_mem_manager_trait(st, bound) && str_eq(name, "reset") && body_frame_of(st).unsafe_depth == 0 {
         report_error_at(st, pos, "E0223", "resetting manager storage requires an unsafe block and no live allocations or aliases")
     }
     let through_bound: bool = bound >= 0
@@ -2985,7 +2985,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         let trait_id: i64 = lookup_trait_method_function(st, pos, owner, name, bound)
         if trait_id >= 0 {
             id = trait_id
-            target = svec_get(st_slot(st, ST_FN_NAMES), id)
+            target = svec_get(decl_table_of(st).fn_names, id)
         }
     }
     if id < 0 && private_target != "" {
@@ -3006,7 +3006,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             let mutable = instance && ivec_get(ivec_get(ivec_get(template, 3), 2), 0) != 0
             let previous = open_receiver_loan(st, if mutable { projection } else { 0 }, pos)
             let call = parse_specialized_call(st, pos, template_name, template, explicit, owner, operands, through_bound)
-            st_set_slot(st, ST_RECEIVER_LOANS, previous)
+            state_set_receiver_loans(st, previous)
             if instance { check_buffer_call(st, pos, owner, receiver, name, get_last_ty(st), call) }
             return call
         }
@@ -3038,31 +3038,31 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     } else if explicit != 0 {
         report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" + name + "`")
     } else {
-        let mut flags: i64 = ivec_get(st_slot(st, ST_FN_FLAGS), id)
+        let mut flags: i64 = ivec_get(decl_table_of(st).fn_flags, id)
         validate_extern_call(st, pos, flags, name)
         validate_mem_operation(st, pos, id)
         if through_bound {
-            let _visible = check_internal_access(st, pos, ivec_get(st_slot(st, ST_FN_POSITIONS), id), flags)
+            let _visible = check_internal_access(st, pos, ivec_get(decl_table_of(st).fn_positions, id), flags)
             if bound != builtin_drop_trait(st) {
                 flags = trait_method_flags(st, bound, lookup_member(st, bound, name))
             }
         } else {
-            check_decl_access(st, pos, ivec_get(st_slot(st, ST_FN_POSITIONS), id), flags, "method", "call")
+            check_decl_access(st, pos, ivec_get(decl_table_of(st).fn_positions, id), flags, "method", "call")
         }
         call_effects = declared_effect_mask(flags)
         check_err_boundary_callee(st, pos, name, id)
         warn_deprecated_call(st, pos, id, name)
-        record_reference(st, pos, name, ivec_get(st_slot(st, ST_FN_POSITIONS), id), name, "fn", function_value_type(st, id))
+        record_reference(st, pos, name, ivec_get(decl_table_of(st).fn_positions, id), name, "fn", function_value_type(st, id))
         record_deprecated_site(st, pos, name, id)
         params = fn_param_types(st, id)
         ret_ty = fn_ret(st, id)
     }
-    if instance && id >= 0 && st_slot(st, ST_GUARD_DEPTH) > 0 && ivec_get(ivec_get(st_slot(st, ST_FN_PARAM_MUT), id), 0) != 0 {
+    if instance && id >= 0 && body_frame_of(st).guard_depth > 0 && ivec_get(ivec_get(decl_table_of(st).fn_param_mut, id), 0) != 0 {
         report_error_at(st, pos, "E0845", "match guard cannot use a mutable receiver")
     }
     let mut place_call: bool = false
     if instance && id >= 0 && is_bind_local_kir(st, receiver) &&
-        (container_mut_receiver(st, id) || receiver_moves(ivec_get(st_slot(st, ST_FN_MOVES), id))) {
+        (container_mut_receiver(st, id) || receiver_moves(ivec_get(decl_table_of(st).fn_moves, id))) {
         report_error_at(st, pos, "E0930",
             "[HIR_VOM_MUT_METHOD_FORBIDDEN] cannot call mutating or consuming method `" + name +
             "` on read-only projection; repair: call read-only methods or mutate the underlying owner")
@@ -3075,8 +3075,8 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         ivec_set(ivec_get(operands, 3), 0, 1)
         place_call = true
     }
-    if instance && id >= 0 && receiver_moves(ivec_get(st_slot(st, ST_FN_MOVES), id)) {
-        if id == st_slot(st, ST_CURRENT_FN_ID) { check_recursive_drop(st, pos, receiver) }
+    if instance && id >= 0 && receiver_moves(ivec_get(decl_table_of(st).fn_moves, id)) {
+        if id == body_frame_of(st).current_fn_id { check_recursive_drop(st, pos, receiver) }
         flow_argument(st, operands, 0, pos, 2)
     }
     let previous = open_receiver_loan(st, if place_call { projection } else { 0 }, pos)
@@ -3084,7 +3084,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         declaration_in_package(st, owner, "std.err", "AnyError") {
         lookup_fn(st, method_name(st, owner, "__with_field"))
     } else { -1 }
-    let moves = ivec_get(st_slot(st, ST_FN_MOVES), id)
+    let moves = ivec_get(decl_table_of(st).fn_moves, id)
     let effect_param = effect_parameter_index(st, id)
     let sent = if instance && id >= 0 { method_send_operand(st, owner, name) } else { -1 }
     let args: String = if opaque_field < 0 && !defer_receiver {
@@ -3113,14 +3113,14 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         lint_record_blocking(st, pos, id)
         if !instance && name == "default" && st_hir_lint_findings(st).is_some() &&
             kind == AGG_STRUCT && aggregate_base_name(st, owner) == "ArenaMgr" &&
-            package_name(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id)) == "std.mem" {
+            package_name(st, ivec_get(decl_table_of(st).fn_positions, id)) == "std.mem" {
             hir_lint_report(st, "W0117", "ArenaMgr.default() is unbounded. In production, specify a ByteSize budget with ArenaMgr.new(ByteSize.b(4096)) or a checked ByteSize.kib(...) value.", pos)
         }
         if instance { lint_legacy_close(st, pos, owner, id, receiver) }
         let effects = resolved_scoped_call_effects(st, pos, id, call_effects, operands)
         check_lazy_call_effects(st, pos, id, name, effects, owner, sent >= 0)
     }
-    st_set_slot(st, ST_RECEIVER_LOANS, previous)
+    state_set_receiver_loans(st, previous)
     if instance {
         check_island_method_storage(st, pos, owner, operands, has_receiver(st, id))
         let receiver_depth: i64 = expression_arena_depth(st, receiver)
@@ -3143,12 +3143,12 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         target = target + ".$place"
     }
     if opaque_field >= 0 {
-        return finish_mutable_call(st, pos, opaque_field, svec_get(st_slot(st, ST_FN_NAMES), opaque_field), args, operands)
+        return finish_mutable_call(st, pos, opaque_field, svec_get(decl_table_of(st).fn_names, opaque_field), args, operands)
     }
     if id >= 0 && ret_ty == owner {
         let stamped = cold_error_site_method(st, owner, name)
         if stamped >= 0 {
-            return finish_mutable_call(st, pos, stamped, svec_get(st_slot(st, ST_FN_NAMES), stamped),
+            return finish_mutable_call(st, pos, stamped, svec_get(decl_table_of(st).fn_names, stamped),
                 args + cold_error_site(st, pos), operands)
         }
     }
@@ -3169,7 +3169,7 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
         set_last_ty(st, -1)
         return "(void)"
     }
-    if is_mem_manager_trait(st, trait_ty) && str_eq(name, "reset") && st_slot(st, ST_UNSAFE_DEPTH) == 0 {
+    if is_mem_manager_trait(st, trait_ty) && str_eq(name, "reset") && body_frame_of(st).unsafe_depth == 0 {
         report_error_at(st, pos, "E0223", "resetting manager storage requires an unsafe block and no live allocations or aliases")
     }
     let valid: bool = check_dyn_contract(st, pos, dyn_ty)
@@ -3188,8 +3188,8 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
         BODY_EFFECT_IO
     } else { 0 }
     note_body_effect(st, pos, name, (7 & ~guarantees) | io)
-    let caller: i64 = declared_effect_mask(st_slot(st, ST_CURRENT_FN_FLAGS))
-    if !effect_superset(guarantees, caller) || (st_slot(st, ST_GUARD_DEPTH) > 0 && !has_decl_flag(guarantees, 1)) {
+    let caller: i64 = declared_effect_mask(body_frame_of(st).current_fn_flags)
+    if !effect_superset(guarantees, caller) || (body_frame_of(st).guard_depth > 0 && !has_decl_flag(guarantees, 1)) {
         report_error_at(st, pos, "E0886", "erased method `" + name + "` does not provide the required effects")
     }
     if ivec_get(ivec_get(signature, 2), 0) != 0 && !dyn_receiver_mutable(st, receiver) {
@@ -3208,7 +3208,7 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     let slot: i64 = dyn_contract_slot(st, dyn_ty, index)
     let op = if has_decl_flag(guarantees, 1) { "dyn_call_nosuspend" } else { "dyn_call" }
     let call = "(" + op + " " + dyn_contract_name(st, dyn_ty) + " " + i64_text(slot) + " " + ty_to_kir(st, ret) + args + ")"
-    if st_slot(st, ST_ANALYSIS_SITE_INDEX) != 0 {
+    if analysis_index_of(st).analysis_site_index != 0 {
         record_analysis_site(st, ANALYSIS_DYN, pos, cur_pos(st) - 1, dyn_ty, guarantees, call)
     }
     return call
@@ -3218,14 +3218,14 @@ fn parse_container_operand(st: CompilerState, id: i64, index: i64, site: String)
     let pos: i64 = cur_pos(st)
     let mut expected: i64 = -1
     if id >= 0 { expected = ivec_get(fn_param_types(st, id), index) }
-    let mode: i64 = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let mode: i64 = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let previous: i64 = begin_capture(st)
     let value: String = parse_expected(st, expected)
-    flow_value_use(st, pos, value, get_last_ty(st), parameter_use(ivec_get(st_slot(st, ST_FN_MOVES), id), index))
+    flow_value_use(st, pos, value, get_last_ty(st), parameter_use(ivec_get(decl_table_of(st).fn_moves, id), index))
     let coerced: String = coerce_value(st, pos, expected, value, site)
     let prelude: String = end_capture(st, previous)
-    st_set_slot(st, ST_INLINE_MODE, mode)
+    state_set_inline_mode(st, mode)
     if str_eq(prelude, "") { return coerced }
     return "(with_expr " + ty_to_kir(st, get_last_ty(st)) + " (mem none) " + kir_block(prelude, coerced) + ")"
 }
@@ -3245,10 +3245,10 @@ fn parse_container_index(st: CompilerState, pos: i64, receiver: String, ty: i64)
         set_last_ty(st, -1)
         return "(void)"
     }
-    if container_mut_receiver(st, id) && (!dyn_receiver_mutable(st, receiver) || st_slot(st, ST_GUARD_DEPTH) > 0) {
+    if container_mut_receiver(st, id) && (!dyn_receiver_mutable(st, receiver) || body_frame_of(st).guard_depth > 0) {
         report_error_at(st, pos, "E0203", "`index_get` requires a mutable receiver outside guards")
     }
-    if receiver_moves(ivec_get(st_slot(st, ST_FN_MOVES), id)) { flow_value_use(st, pos, receiver, ty, 2) }
+    if receiver_moves(ivec_get(decl_table_of(st).fn_moves, id)) { flow_value_use(st, pos, receiver, ty, 2) }
     set_last_ty(st, fn_ret(st, id))
     return track_scoped_allocation(st, container_call(st, id, receiver, " " + key))
 }
@@ -3256,7 +3256,7 @@ fn parse_container_index(st: CompilerState, pos: i64, receiver: String, ty: i64)
 fn mutable_owner_hint(st: CompilerState, value: String) -> String {
     let binding = operand_binding(st, value, true)
     if binding < 0 { return "bind the value to a mutable local first" }
-    let owner = token_text(st, ivec_get(st_slot(st, ST_VAR_POSITIONS), binding))
+    let owner = token_text(st, ivec_get(local_table_of(st).var_positions, binding))
     return "declare `let mut " + owner + "` or mark the parameter `mut " + owner + "`"
 }
 
@@ -3277,9 +3277,9 @@ fn parse_container_set(st: CompilerState, receiver: String, ty: i64, writable: b
     if container_mut_receiver(st, id) && (!writable || ty != owner) {
         report_error_at(st, pos, "E0203", "`index_set` requires a mutable receiver; " + mutable_owner_hint(st, receiver))
     }
-    if receiver_moves(ivec_get(st_slot(st, ST_FN_MOVES), id)) { flow_value_use(st, pos, receiver, ty, 2) }
+    if receiver_moves(ivec_get(decl_table_of(st).fn_moves, id)) { flow_value_use(st, pos, receiver, ty, 2) }
     check_placement_origin_escape(st, pos, placement_origin(st, get_last_ty(st), value), expression_arena_depth(st, receiver))
-    if st_slot(st, ST_ISLAND_FRAME) != 0 {
+    if region_facts_of(st).island_frame != 0 {
         let destination = island_value_origin(st, owner, receiver)
         check_island_store(st, pos, island_value_origin(st, ivec_get(fn_param_types(st, id), 1), key), destination)
         check_island_store(st, pos, island_value_origin(st, get_last_ty(st), value), destination)
@@ -3316,7 +3316,7 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
             "[HIR_VOM_MUT_ARG_FORBIDDEN] cannot borrow read-only projection as `mut` argument")
         return
     }
-    let place = st_slot(st, ST_PROJECTION_PLACE)
+    let place = loan_facts_of(st).projection_place
     let prelude = svec_get(ivec_get(operands, 1), index)
     if place == 0 || !str_eq(prelude, "") {
         report_error_at(st, pos, "E0203", "`mut` argument requires a mutable binding or field place; " +
@@ -3333,7 +3333,7 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
     if expected >= 0 && expected != get_last_ty(st) {
         report_error_at(st, pos, "E0902", "a mutable borrow requires the exact parameter type")
     }
-    if st_slot(st, ST_GUARD_DEPTH) != 0 {
+    if body_frame_of(st).guard_depth != 0 {
         report_error_at(st, pos, "E0845", "match guard cannot borrow a mutable argument")
     }
     let _prior = open_receiver_loan(st, place, pos)
@@ -3349,23 +3349,23 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
     let required = call_effect_requirements(st)
     let pos = cur_pos(st)
     let mut start = pos
-    while ivec_get(st_slot(st, ST_TOK_KINDS), start) == 40 { start += 1 }
-    let kind = ivec_get(st_slot(st, ST_TOK_KINDS), start)
-    let previous = st_slot(st, ST_CHECKING_EFFECT_ARGUMENT)
+    while ivec_get(token_buffer_of(st).tok_kinds, start) == 40 { start += 1 }
+    let kind = ivec_get(token_buffer_of(st).tok_kinds, start)
+    let previous = body_frame_of(st).checking_effect_argument
     let closure = kind == 124 || kind == 16
-    if required != 0 { st_set_slot(st, ST_CHECKING_EFFECT_ARGUMENT, 1) }
+    if required != 0 { state_set_checking_effect_argument(st, 1) }
     let callback_expected = if required != 0 && closure {
         effect_callback_expectation(st, pos, expected, required)
     } else { expected }
     capture_operand(st, operands, callback_expected, defer_numbers)
-    st_set_slot(st, ST_CHECKING_EFFECT_ARGUMENT, previous)
+    state_set_checking_effect_argument(st, previous)
     let ty = get_last_ty(st)
     if callable_type(st, ty) {
         let signature = if aggregate_kind(st, ty) == 17 { type_component(st, ty, 0) } else { ty }
         let value = svec_get(ivec_get(operands, 0), index)
         let effects = function_effects(st, signature)
         // Forwarding defers body effects only. A guard must be safe here.
-        let guard_suspend = st_slot(st, ST_GUARD_DEPTH) > 0 && !has_decl_flag(effects, 1)
+        let guard_suspend = body_frame_of(st).guard_depth > 0 && !has_decl_flag(effects, 1)
         if guard_suspend {
             report_error_at(st, pos, "E0845", "match guard requires a non-suspending callback")
         }
@@ -3375,10 +3375,10 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
         let missing = BODY_GUARANTEES & ~effects
         if target < 0 || (target > 0 && infer_local_body_effects(st, pos, target - 1)) {
             let node = if target < 0 { -target } else { function_effect_node(st, target - 1) }
-            st_set_slot(st, ST_CHECKING_EFFECT_ARGUMENT, 1)
+            state_set_checking_effect_argument(st, 1)
             body_effect_dependency(st, pos, "callback", node, missing)
-            st_set_slot(st, ST_CHECKING_EFFECT_ARGUMENT, previous)
-            if st_slot(st, ST_GUARD_DEPTH) == 0 { return }
+            state_set_checking_effect_argument(st, previous)
+            if body_frame_of(st).guard_depth == 0 { return }
         } else {
             note_body_effect(st, pos, "callback", missing)
         }
@@ -3390,7 +3390,7 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
 
 fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves: i64,
                             operands: i64, defer_numbers: bool, effect_param: i64, cold_field: bool, sent: i64) -> i64 {
-    let loans = st_slot(st, ST_RECEIVER_LOANS)
+    let loans = loan_facts_of(st).receiver_loans
     let arity: i64 = ivec_len(params)
     let mut argc: i64 = svec_len(ivec_get(operands, 0))
     let mut opaque = false
@@ -3429,7 +3429,7 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
             break
         }
     }
-    st_set_slot(st, ST_RECEIVER_LOANS, loans)
+    state_set_receiver_loans(st, loans)
     let _close: bool = expect_kind(st, 41, "`)` after arguments")
     if cold_field { add_operand(operands, if opaque { "(bool 1)" } else { "(bool 0)" }, "", TY_BOOL) }
     return argc
@@ -3455,7 +3455,7 @@ fn parse_unary(st: CompilerState) -> String {
         return raw_dereference(st, pos, parse_unary(st), false)
     }
     if consume_kw(st, "move") {
-        if st_slot(st, ST_GUARD_DEPTH) > 0 {
+        if body_frame_of(st).guard_depth > 0 {
             report_error_at(st, pos, "E0845", "match guard cannot move a value")
         }
         let operand: String = parse_unary(st)
@@ -3471,11 +3471,11 @@ fn parse_unary(st: CompilerState) -> String {
     }
     if consume_kw(st, "try") {
         hir_lint_report(st, "W0114", "replace prefix `try expr` with postfix `expr?`", pos)
-        let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
-        st_set_slot(st, ST_EXPECTED_EXPR_TY, -1)
+        let expected: i64 = body_frame_of(st).expected_expr_ty
+        state_set_expected_expr_ty(st, -1)
         let operand_pos: i64 = cur_pos(st)
         let operand: String = resolve_numeric(st, parse_unary(st), -1)
-        st_set_slot(st, ST_EXPECTED_EXPR_TY, expected)
+        state_set_expected_expr_ty(st, expected)
         if option_payload_type(st, get_last_ty(st)) >= 0 {
             return lower_try_option(st, pos, operand)
         }
@@ -3529,10 +3529,10 @@ fn parse_unary(st: CompilerState) -> String {
 
 fn parse_new(st: CompilerState, pos: i64) -> String {
     check_no_alloc(st, pos, "allocate with `new`")
-    let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+    let expected: i64 = body_frame_of(st).expected_expr_ty
     let mut manager: String = ""
     let mut manager_depth: i64 = 0
-    let mut arena = st_slot(st, ST_ARENA_CONTEXT) != 0
+    let mut arena = region_facts_of(st).arena_context != 0
     if consume_kind(st, 40) {
         let operand: String = parse_expected(st, -1)
         let ty: i64 = get_last_ty(st)
@@ -3550,15 +3550,15 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
         inner_expected = pointee_type(st, expected)
     }
     if str_eq(manager, "") {
-        manager_depth = st_slot(st, ST_AMBIENT_MANAGER_DEPTH)
+        manager_depth = region_facts_of(st).ambient_manager_depth
     }
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, inner_expected)
+    state_set_expected_expr_ty(st, inner_expected)
     let mut value: String = resolve_numeric(st, parse_primary(st), inner_expected)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, expected)
+    state_set_expected_expr_ty(st, expected)
     let inner: i64 = get_last_ty(st)
     let requested_mutable = managed_ref_kind(st, expected) == HIR_REF_MUT
     let active = active_mutable_frame(st)
-    let local_allocation = active != 0 && active == st_slot(st, ST_ISLAND_MEMORY) && str_eq(manager, "")
+    let local_allocation = active != 0 && active == region_facts_of(st).island_memory && str_eq(manager, "")
     let qualifier = if requested_mutable || local_allocation { HIR_REF_MUT } else { HIR_REF_ANY }
     let ref_ty: i64 = managed_ref_type(st, pos, inner, qualifier)
     let borrowed = if type_contains_slice_or_ref(st, inner) { placement_origin(st, inner, value) } else { 0 }
@@ -3586,7 +3586,7 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
         }
     }
     set_last_ty(st, ref_ty)
-    if lint_source_rule(st, pos) && st_slot(st, ST_LOOP_DEPTH) > 0 && !arena && manager_depth == 0 {
+    if lint_source_rule(st, pos) && body_frame_of(st).loop_depth > 0 && !arena && manager_depth == 0 {
         let size = estimate_static_type_bytes(st, inner, 0)
         lint_record_allocation(st, pos, "new", size >= 0 && size <= 1024)
     }
@@ -3627,13 +3627,13 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
             lhs = parse_recovery(st, pos, kind, lhs, get_last_ty(st), right_prec)
         } else {
             let previous: i64 = begin_capture(st)
-            let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+            let expected: i64 = body_frame_of(st).expected_expr_ty
             if left_ty >= 0 && !str_eq(lhs, "(wrap none opt:i64)") {
-                st_set_slot(st, ST_EXPECTED_EXPR_TY, left_ty)
+                state_set_expected_expr_ty(st, left_ty)
             }
             let short_circuit: bool = kind == 15 || kind == 16
             let lhs_exits = block_exits(st)
-            let previous_inline: i64 = st_slot(st, ST_INLINE_MODE)
+            let previous_inline: i64 = body_frame_of(st).inline_mode
             let mut skipped: i64 = 0
             if short_circuit {
                 let other: i64 = flow_split(st, lhs)
@@ -3643,7 +3643,7 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
                 } else {
                     skipped = other
                 }
-                st_set_slot(st, ST_INLINE_MODE, 1)
+                state_set_inline_mode(st, 1)
             }
             let rhs: String = parse_binary(st, prec + 1)
             let mut true_exit: i64 = -1
@@ -3661,9 +3661,9 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
                     flow_join(st, skipped)
                     false_exit = flow_current(st)
                 }
-                st_set_slot(st, ST_INLINE_MODE, previous_inline)
+                state_set_inline_mode(st, previous_inline)
             }
-            st_set_slot(st, ST_EXPECTED_EXPR_TY, expected)
+            state_set_expected_expr_ty(st, expected)
             let prelude: String = end_capture(st, previous)
             if short_circuit && lint_flow_active(st) && prelude == "" && lint_guards_opposite(lhs, rhs) {
                 if kind == 15 { true_exit = flow_label(st) }
@@ -3748,12 +3748,12 @@ fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, mi
             }
             cleanup = " (expr " + drop_in_place(st, pos, error_ty, "(var " + binding + ")") + ")"
         } else {
-            let inline = st_slot(st, ST_INLINE_MODE)
-            st_set_slot(st, ST_INLINE_MODE, 1)
+            let inline = body_frame_of(st).inline_mode
+            state_set_inline_mode(st, 1)
             let previous = begin_capture(st)
             register_affine_drop(st, base)
             cleanup = end_capture(st, previous)
-            st_set_slot(st, ST_INLINE_MODE, inline)
+            state_set_inline_mode(st, inline)
         }
     }
     parse_typed_branch(st, parts, payload, min_prec)
@@ -3796,10 +3796,10 @@ fn parse_expected(st: CompilerState, ty: i64) -> String {
 }
 
 fn parse_with_expected(st: CompilerState, ty: i64) -> String {
-    let previous: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, ty)
+    let previous: i64 = body_frame_of(st).expected_expr_ty
+    state_set_expected_expr_ty(st, ty)
     let value: String = parse_binary(st, 1)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, previous)
+    state_set_expected_expr_ty(st, previous)
     return value
 }
 
@@ -3962,7 +3962,7 @@ fn parse_destructuring_let(st: CompilerState) {
     if !skip_binding_pattern(st) { return }
     let equals: i64 = cur_pos(st)
     advance(st)
-    let previous_loans = st_slot(st, ST_STRING_LOANS)
+    let previous_loans = loan_facts_of(st).string_loans
     let subject_pos: i64 = cur_pos(st)
     let enclosing = begin_sensitive_expression(st)
     let value: String = parse_expected(st, -1)
@@ -3992,10 +3992,10 @@ fn parse_destructuring_let(st: CompilerState) {
         let irrefutable = str_eq(missing, "")
         if irrefutable { condition = "(bool 1)" }
         // The failed pattern binds no view.
-        let success_loans = st_slot(st, ST_STRING_LOANS)
-        st_set_slot(st, ST_STRING_LOANS, previous_loans)
+        let success_loans = loan_facts_of(st).string_loans
+        state_set_string_loans(st, previous_loans)
         pattern_let_else(st, else_pos, condition, irrefutable)
-        st_set_slot(st, ST_STRING_LOANS, success_loans)
+        state_set_string_loans(st, success_loans)
     } else if !str_eq(missing, "") {
         report_error_at(st, pos, "E0844", "let pattern must be irrefutable; missing witness: " + missing)
         return
@@ -4011,13 +4011,13 @@ fn parse_destructuring_let(st: CompilerState) {
     emit_pattern_bindings(st, group.bindings, selector)
     for binding in base..var_count(st) {
         if type_contains_slice_or_ref(st, var_type(st, binding)) {
-            bind_slice_loans(st, previous_loans, ivec_get(st_slot(st, ST_VAR_POSITIONS), binding), subject_pos)
+            bind_slice_loans(st, previous_loans, ivec_get(local_table_of(st).var_positions, binding), subject_pos)
         }
     }
 }
 
 fn emit_loop_contract(st: CompilerState, subject: i64) {
-    if st_slot(st, ST_ANALYSIS_SITE_INDEX) != 0 && !inline_statements(st) &&
+    if analysis_index_of(st).analysis_site_index != 0 && !inline_statements(st) &&
         (annotation_named(st, subject, "loop_invariant") != 0 || annotation_named(st, subject, "invariant") != 0) {
         emit_line(st, "; @loop-contract " + i64_text(subject))
     }
@@ -4085,18 +4085,18 @@ fn parse_for_stmt(st: CompilerState, subject: i64) {
     emit_loop_contract(st, subject)
     hir_frontend_control(st, "FOR", " " + header, " (for " + header + " (block", binding, inclusive,
         svec_get(exprs, 0), svec_get(exprs, 1))
-    let depth: i64 = st_slot(st, ST_LOOP_DEPTH)
-    st_set_slot(st, ST_LOOP_DEPTH, depth + 1)
+    let depth: i64 = body_frame_of(st).loop_depth
+    state_set_loop_depth(st, depth + 1)
     parse_vector_loop_body(st, base)
     flow_leave_loop(st, loop)
-    st_set_slot(st, ST_LOOP_DEPTH, depth)
+    state_set_loop_depth(st, depth)
     restore_vars(st, base)
     hir_frontend_control(st, "ENDFOR", "", "))", "", "", "", "")
     emit_activation_loop_exit(st)
 }
 
 fn parse_vector_loop_body(st: CompilerState, base: i64) {
-    let buffer = st_slot(st, ST_KIR_BUF)
+    let buffer = form_builder_of(st).kir_buf
     let outer = st_hir_frontend_capture(st)
     let capture_buffer = if let Some(parent) = outer { parent.statement_buffer } else { buffer }
     if buffer == 0 || inline_statements(st) || buffer != capture_buffer {
@@ -4134,8 +4134,8 @@ fn parse_native_for(st: CompilerState, pos: i64, ty: i64, value: String, first: 
     let start = hir_frontend_index_literal(st, 0)
     let index_value = hir_frontend_record(st, "(var " + index + ")", 0, HirFrontendValue.Binding(index))
     let header: String = index + " " + start + " " + length + " 0"
-    let depth: i64 = st_slot(st, ST_LOOP_DEPTH)
-    st_set_slot(st, ST_LOOP_DEPTH, depth + 1)
+    let depth: i64 = body_frame_of(st).loop_depth
+    state_set_loop_depth(st, depth + 1)
     hir_frontend_control(st, "FOR", " " + header, " (for " + header + " (block", index, "0", start, length)
     let item: String = native_index_item(st, pos, ty, receiver, index_value)
     if second >= 0 {
@@ -4147,7 +4147,7 @@ fn parse_native_for(st: CompilerState, pos: i64, ty: i64, value: String, first: 
     let _body: String = parse_block(st, false)
     flow_exit_bindings(st, base, cur_pos(st) - 1)
     flow_leave_loop(st, loop)
-    st_set_slot(st, ST_LOOP_DEPTH, depth)
+    state_set_loop_depth(st, depth)
     restore_vars(st, base)
     hir_frontend_control(st, "ENDFOR", "", "))", "", "", "", "")
     emit_activation_loop_exit(st)
@@ -4165,7 +4165,7 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
         let _get: bool = validate_container_method(st, pos, get, "iter_get", owner, 2)
         item_ty = fn_ret(st, get)
         if container_mut_receiver(st, len) || container_mut_receiver(st, get) ||
-            receiver_moves(ivec_get(st_slot(st, ST_FN_MOVES), len)) || receiver_moves(ivec_get(st_slot(st, ST_FN_MOVES), get)) ||
+            receiver_moves(ivec_get(decl_table_of(st).fn_moves, len)) || receiver_moves(ivec_get(decl_table_of(st).fn_moves, get)) ||
             fn_ret(st, len) != 0 || ivec_get(fn_param_types(st, get), 1) != 0 || item_ty == 3 {
             report_error_at(st, pos, "E0202", "expected `iter_len(self) -> i64` and `iter_get(self, i64) -> T`")
         }
@@ -4197,8 +4197,8 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
     flow_step(st, head)
     let exit: i64 = flow_split(st, "")
     let loop: i64 = flow_enter_loop(st, head, exit)
-    let depth: i64 = st_slot(st, ST_LOOP_DEPTH)
-    st_set_slot(st, ST_LOOP_DEPTH, depth + 1)
+    let depth: i64 = body_frame_of(st).loop_depth
+    state_set_loop_depth(st, depth + 1)
     let mut item: String = ""
     if indexed {
         let index: String = new_temporary(st)
@@ -4213,7 +4213,7 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
     let _body: String = parse_block(st, false)
     flow_exit_bindings(st, base, cur_pos(st) - 1)
     flow_leave_loop(st, loop)
-    st_set_slot(st, ST_LOOP_DEPTH, depth)
+    state_set_loop_depth(st, depth)
     restore_vars(st, base)
     if indexed { emit_control(st, "ENDFOR", "))") }
     else { emit_control(st, "ENDWHILE", "))") }
@@ -4221,8 +4221,8 @@ fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, firs
 }
 
 fn is_bind_projection(st: CompilerState, value: String) -> bool {
-    let values = st_slot(st, ST_PLACED_REFS)
-    let origins = st_slot(st, ST_PLACEMENT_ORIGINS)
+    let values = region_facts_of(st).placed_refs
+    let origins = region_facts_of(st).placement_origins
     let mut i = svec_len(values)
     while i > 0 {
         i -= 1
@@ -4261,7 +4261,7 @@ fn parse_let(st: CompilerState) {
         return
     }
     let init_pos: i64 = cur_pos(st)
-    let previous_loans = st_slot(st, ST_STRING_LOANS)
+    let previous_loans = loan_facts_of(st).string_loans
     let enclosing = begin_sensitive_expression(st)
     let mut init: String = parse_expected(st, ty)
     lint_record_initializer(st, name_pos, init_pos, cur_pos(st), init)
@@ -4310,7 +4310,7 @@ fn parse_let(st: CompilerState) {
         hir_frontend_statement(st, "EXPR", "expr", " " + init, "", "", "", "", init)
         return
     }
-    if st_slot(st, ST_STRING_LOANS) != 0 && (ty == TY_STRING || type_contains_slice_or_ref(st, ty)) {
+    if loan_facts_of(st).string_loans != 0 && (ty == TY_STRING || type_contains_slice_or_ref(st, ty)) {
         bind_slice_loans(st, previous_loans, name_pos, init_pos)
     }
     record_local(st, name_pos, ty, is_mut, snapshot_owner(st))
@@ -4323,23 +4323,23 @@ fn parse_let(st: CompilerState) {
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
     hir_lint_local(st, binding, false, false)
-    ivec_set(st_slot(st, ST_VAR_BYTES_EVIDENCE), binding, bytes)
+    ivec_set(local_table_of(st).var_bytes_evidence, binding, bytes)
     serial_observe_value(st, init, binding)
-    if !var_mutable(st, binding) { ivec_set(st_slot(st, ST_VAR_EFFECT_NODES), binding, target) }
+    if !var_mutable(st, binding) { ivec_set(effect_graph_of(st).var_effect_nodes, binding, target) }
     if is_bind_rhs {
         append_bind_local(st, var_kir_value(st, binding))
     }
-    ivec_set(st_slot(st, ST_VAR_SENSITIVE), binding, sensitivity)
-    ivec_set(st_slot(st, ST_VAR_ISLAND_ORIGINS), binding, origin)
+    ivec_set(local_table_of(st).var_sensitive, binding, sensitivity)
+    ivec_set(region_facts_of(st).var_island_origins, binding, origin)
     flow_binding_event(st, binding, 3, name_pos)
     let placement = placement_origin(st, ty, init)
-    ivec_set(st_slot(st, ST_VAR_MANAGERS), binding, placement)
+    ivec_set(local_table_of(st).var_managers, binding, placement)
     let manager_depth = placement_scope_depth(placement)
-    let ambient_depth: i64 = st_slot(st, ST_AMBIENT_MANAGER_DEPTH)
-    ivec_set(st_slot(st, ST_VAR_ARENA_DEPTHS), var_count(st) - 1,
+    let ambient_depth: i64 = region_facts_of(st).ambient_manager_depth
+    ivec_set(local_table_of(st).var_arena_depths, var_count(st) - 1,
         if ambient_depth > manager_depth { ambient_depth } else { manager_depth })
-    check_placement_origin_escape(st, init_pos, placement, st_slot(st, ST_SCOPE_DEPTH))
-    ivec_set(st_slot(st, ST_VAR_TYPE_PARAMETERS), var_count(st) - 1, type_parameter)
+    check_placement_origin_escape(st, init_pos, placement, body_frame_of(st).scope_depth)
+    ivec_set(local_table_of(st).var_type_parameters, var_count(st) - 1, type_parameter)
     hir_frontend_statement(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + init, name, ty_to_kir(st, ty), "", "", init)
     emit_cleanup_place(st, binding)
     register_affine_drop(st, binding)
@@ -4347,7 +4347,7 @@ fn parse_let(st: CompilerState) {
 
 fn parse_raw_assignment(st: CompilerState, op: i64) {
     let pos: i64 = cur_pos(st)
-    if st_slot(st, ST_GUARD_DEPTH) > 0 {
+    if body_frame_of(st).guard_depth > 0 {
         report_error_at(st, pos, "E0845", "match guard cannot mutate a binding")
     }
     advance(st)
@@ -4392,7 +4392,7 @@ fn parse_raw_assignment(st: CompilerState, op: i64) {
 
 fn parse_assignment(st: CompilerState, op: i64) {
     let pos: i64 = cur_pos(st)
-    if st_slot(st, ST_GUARD_DEPTH) > 0 {
+    if body_frame_of(st).guard_depth > 0 {
         report_error_at(st, pos, "E0845", "match guard cannot mutate a binding")
     }
     let name: String = peek_text(st)
@@ -4405,7 +4405,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let whole_binding: bool = peek_kind(st) != 46 && peek_kind(st) != PARAMETER_VALUE_DOT && peek_kind(st) != 91
     let modal_projection = id >= 0 && !whole_binding && modal_binding_downgraded(st, id) &&
         modal_contains_writable(st, var_type(st, id))
-    if id >= 0 && !modal_projection && st_slot(st, ST_CLOSURE_BASE) != 0 && id < st_slot(st, ST_CLOSURE_BASE) {
+    if id >= 0 && !modal_projection && closure_frame_of(st).closure_base != 0 && id < closure_frame_of(st).closure_base {
         report_error_at(st, pos, "E0203", "cannot mutate `" + name +
             "` inside a closure: captured variables are read-only snapshots unless owned or shared through an explicit cell or handle")
     }
@@ -4433,7 +4433,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     let mut indexed: bool = false
     let mut indexed_slice: bool = false
     let mut array_places: i64 = 0
-    let scoped_place = id >= 0 && str_starts_with(svec_get(st_slot(st, ST_VAR_CLEANUP_PLACES), id), "$scoped_mut.")
+    let scoped_place = id >= 0 && str_starts_with(svec_get(move_graph_of(st).var_cleanup_places, id), "$scoped_mut.")
     while true {
         let base_ty: i64 = get_last_ty(st)
         let qualifier = projection_capability(st, base_ty)
@@ -4477,14 +4477,14 @@ fn parse_assignment(st: CompilerState, op: i64) {
     advance(st)
     let rhs_pos: i64 = cur_pos(st)
     let old_string = if ty == 1 && op == 18 { temporary_value(st, 1, place) } else { "" }
-    let mode: i64 = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let mode: i64 = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let previous: i64 = begin_capture(st)
     let sensitivity = begin_sensitive_expression(st)
-    let previous_loans = st_slot(st, ST_STRING_LOANS)
+    let previous_loans = loan_facts_of(st).string_loans
     let rhs: String = parse_expected(st, ty)
-    if id >= 0 && (ty == TY_STRING || type_contains_slice_or_ref(st, ty)) && st_slot(st, ST_STRING_LOANS) != 0 {
-        bind_slice_loans(st, previous_loans, ivec_get(st_slot(st, ST_VAR_POSITIONS), id), rhs_pos)
+    if id >= 0 && (ty == TY_STRING || type_contains_slice_or_ref(st, ty)) && loan_facts_of(st).string_loans != 0 {
+        bind_slice_loans(st, previous_loans, ivec_get(local_table_of(st).var_positions, id), rhs_pos)
     }
     if whole_binding { lint_string_update(st, pos, id, ty, op, rhs_pos, rhs) }
     if op == 61 && whole_binding && id >= 0 && lint_flow_active(st) && operand_binding(st, rhs, false) == id {
@@ -4494,15 +4494,15 @@ fn parse_assignment(st: CompilerState, op: i64) {
     if end_sensitive_expression(st, sensitivity) {
         mark_sensitive_expression(st)
         // Keep taint across branches that may leave the sensitive value in place.
-        if id >= 0 && whole_binding { ivec_set(st_slot(st, ST_VAR_SENSITIVE), id, -1) }
+        if id >= 0 && whole_binding { ivec_set(local_table_of(st).var_sensitive, id, -1) }
     }
     flow_value_use(st, rhs_pos, rhs, get_last_ty(st), 8)
     let prelude: String = end_capture(st, previous)
-    st_set_slot(st, ST_INLINE_MODE, mode)
+    state_set_inline_mode(st, mode)
     let actual_qualifier = managed_ref_kind(st, get_last_ty(st))
-    let frame = st_slot(st, ST_ISLAND_FRAME)
-    let source = if old_string != "" && st_slot(st, ST_ISLAND_MEMORY) != 0 {
-        st_slot(st, ST_ISLAND_MEMORY)
+    let frame = region_facts_of(st).island_frame
+    let source = if old_string != "" && region_facts_of(st).island_memory != 0 {
+        region_facts_of(st).island_memory
     } else { island_value_origin(st, get_last_ty(st), rhs) }
     if !whole_binding && actual_qualifier == HIR_REF_TEMP_RO {
         report_error_at(st, rhs_pos, "E0903", "cannot store a temporarily downgraded reference")
@@ -4510,12 +4510,12 @@ fn parse_assignment(st: CompilerState, op: i64) {
         report_error_at(st, rhs_pos, "E0901", "cannot store a universal reference in a field")
     } else if frame != 0 && id >= 0 && writable {
         if through_heap {
-            check_island_store(st, rhs_pos, source, ivec_get(st_slot(st, ST_VAR_ISLAND_ORIGINS), id))
+            check_island_store(st, rhs_pos, source, ivec_get(region_facts_of(st).var_island_origins, id))
         } else if id < ivec_get(frame, 2) {
-            check_island_store(st, rhs_pos, source, ivec_get(st_slot(st, ST_VAR_ISLAND_ORIGINS), id))
+            check_island_store(st, rhs_pos, source, ivec_get(region_facts_of(st).var_island_origins, id))
         } else if source != 0 {
-            let prior = ivec_get(st_slot(st, ST_VAR_ISLAND_ORIGINS), id)
-            ivec_set(st_slot(st, ST_VAR_ISLAND_ORIGINS), id, merge_island_origins(prior, source))
+            let prior = ivec_get(region_facts_of(st).var_island_origins, id)
+            ivec_set(region_facts_of(st).var_island_origins, id, merge_island_origins(prior, source))
         }
     }
     if through_heap && (type_contains_view(st, ty) || type_contains_view(st, get_last_ty(st))) {
@@ -4547,7 +4547,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
     }
     if indexed && id >= 0 {
         let origin = placement_origin(st, get_last_ty(st), rhs)
-        let destination = ivec_get(st_slot(st, ST_VAR_ARENA_DEPTHS), id)
+        let destination = ivec_get(local_table_of(st).var_arena_depths, id)
         let errors = error_count(st)
         if indexed_slice {
             check_borrowed_storage(st, rhs_pos, origin, destination)
@@ -4576,7 +4576,7 @@ fn parse_assignment(st: CompilerState, op: i64) {
             // The enclosing destructor stays armed. Commit only after the RHS succeeds.
             value = temporary_value(st, ty, value)
             emit_stmt(st, "EXPR", "expr", " " + drop_in_place(st, pos, ty, place))
-        } else if ivec_get(st_slot(st, ST_VAR_DROP_PLANS), id) != 0 {
+        } else if ivec_get(move_graph_of(st).var_drop_plans, id) != 0 {
             value = temporary_value(st, ty, value)
             update_affine_drop(st, id, place, true)
         }
@@ -4595,23 +4595,23 @@ fn parse_assignment(st: CompilerState, op: i64) {
 
 fn parse_defer_stmt(st: CompilerState, on_error: bool) {
     let origin = cur_pos(st) - 1
-    let depth = st_slot(st, ST_LOOP_DEPTH)
-    let return_ty = st_slot(st, ST_RETURN_TY)
+    let depth = body_frame_of(st).loop_depth
+    let return_ty = body_frame_of(st).return_ty
     if on_error && option_payload_type(st, return_ty) >= 0 {
         report_error_at(st, origin, "E0205", "errdefer is not allowed in an Option-returning function")
     }
     let cleanup = flow_defer_start(st)
-    let native = on_error || st_slot(st, ST_CLEANUP_ADDRESSING) != 0
-    let mode = st_slot(st, ST_INLINE_MODE)
+    let native = on_error || move_graph_of(st).cleanup_addressing != 0
+    let mode = body_frame_of(st).inline_mode
     let mut previous = 0
-    let perf_condition = st_slot(st, ST_PERF_LINT_CONDITION)
-    if depth > 0 && st_slot(st, ST_PERF_LINT_SITES) != 0 {
-        st_set_slot(st, ST_PERF_LINT_CONDITION, current_suspend_scope(st))
+    let perf_condition = lint_state_of(st).perf_lint_condition
+    if depth > 0 && lint_state_of(st).perf_lint_sites != 0 {
+        state_set_perf_lint_condition(st, current_suspend_scope(st))
     }
-    st_set_slot(st, ST_LOOP_DEPTH, 0)
-    st_set_slot(st, ST_RETURN_TY, -2)
+    state_set_loop_depth(st, 0)
+    state_set_return_ty(st, -2)
     if native {
-        st_set_slot(st, ST_INLINE_MODE, 1)
+        state_set_inline_mode(st, 1)
         previous = begin_capture(st)
     } else {
         hir_frontend_control(st, "DEFER", "", " (defer (block", "", "", "", "")
@@ -4625,7 +4625,7 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
         hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
     }
     // Deferred reads execute on scope exit, after later statements.
-    let mut loan = st_slot(st, ST_STRING_LOANS)
+    let mut loan = loan_facts_of(st).string_loans
     while loan != 0 {
         let view = ivec_get(loan, 2)
         if view > 0 && ivec_get(loan, 1) >= 0 {
@@ -4641,14 +4641,14 @@ fn parse_defer_stmt(st: CompilerState, on_error: bool) {
     if on_error { ivec_set(cleanup, 8, 1) }
     flow_defer_finish(st, cleanup)
     if lint_flow_active(st) { let _site = lint_flow_event(st, LINT_FLOW_REGISTER, cleanup, origin) }
-    st_set_slot(st, ST_RETURN_TY, return_ty)
-    st_set_slot(st, ST_LOOP_DEPTH, depth)
-    st_set_slot(st, ST_PERF_LINT_CONDITION, perf_condition)
+    state_set_return_ty(st, return_ty)
+    state_set_loop_depth(st, depth)
+    state_set_perf_lint_condition(st, perf_condition)
     if native {
-        let buffer = st_slot(st, ST_KIR_BUF)
+        let buffer = form_builder_of(st).kir_buf
         let body = end_capture(st, previous)
         hir_frontend_inline_block(st, buffer, body, "", TY_VOID)
-        st_set_slot(st, ST_INLINE_MODE, mode)
+        state_set_inline_mode(st, mode)
         emit_captured_defer(st, origin, cleanup, body, on_error)
     } else {
         hir_frontend_control(st, "ENDDEFER", "", "))", "", "", "", "")
@@ -4665,11 +4665,11 @@ fn parse_stmt(st: CompilerState, allow_tail: bool) -> String {
 }
 
 fn parse_stmt_with_policy(st: CompilerState, allow_tail: bool) -> String {
-    let saved_pos = if st_slot(st, ST_KIR_INLINE_LOCATION_FILES) != 0 { st_slot(st, ST_KIR_STMT_POS) } else { -1 }
+    let saved_pos = if form_builder_of(st).kir_inline_location_files != 0 { form_builder_of(st).kir_stmt_pos } else { -1 }
     defer {
-        if st_slot(st, ST_KIR_INLINE_LOCATION_FILES) != 0 { st_set_slot(st, ST_KIR_STMT_POS, saved_pos) }
+        if form_builder_of(st).kir_inline_location_files != 0 { state_set_kir_stmt_pos(st, saved_pos) }
     }
-    st_set_slot(st, ST_KIR_STMT_POS, cur_pos(st))
+    state_set_kir_stmt_pos(st, cur_pos(st))
     if peek_kind(st) != 64 || branch_hint_start(st) {
         return parse_annotated_stmt(st, allow_tail)
     }
@@ -4684,13 +4684,13 @@ fn parse_stmt_with_policy(st: CompilerState, allow_tail: bool) -> String {
         advance(st)
         return ""
     }
-    let saved: i64 = st_slot(st, ST_POLICY_SCOPE)
+    let saved: i64 = body_frame_of(st).policy_scope
     let first = cur_pos(st)
-    st_set_slot(st, ST_POLICY_SCOPE, annotation_scope(st, first, saved))
+    state_set_policy_scope(st, annotation_scope(st, first, saved))
     hir_contracts_check(st, first, TY_VOID, true)
     let value: String = parse_annotated_stmt(st, allow_tail)
     record_lint_policy_range(st, first, cur_pos(st))
-    st_set_slot(st, ST_POLICY_SCOPE, saved)
+    state_set_policy_scope(st, saved)
     return value
 }
 
@@ -4726,7 +4726,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let first = cur_pos(st) - 1
         if consume_kw(st, "let") {
             parse_while_let(st)
-            if st_slot(st, ST_ANALYSIS_SITE_INDEX) != 0 {
+            if analysis_index_of(st).analysis_site_index != 0 {
                 record_analysis_site(st, ANALYSIS_WHILE, first, cur_pos(st) - 1, -1, 0, "")
             }
             set_block_exit(st, false)
@@ -4736,11 +4736,11 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         flow_step(st, head)
         let previous: i64 = begin_capture(st)
         let cond_pos: i64 = cur_pos(st)
-        let perf = st_slot(st, ST_PERF_LINT_SITES) != 0
-        let prior_condition = st_slot(st, ST_PERF_LINT_CONDITION)
-        if perf { st_set_slot(st, ST_PERF_LINT_CONDITION, current_suspend_scope(st)) }
+        let perf = lint_state_of(st).perf_lint_sites != 0
+        let prior_condition = lint_state_of(st).perf_lint_condition
+        if perf { state_set_perf_lint_condition(st, current_suspend_scope(st)) }
         let cond = parse_condition(st, cond_pos, "while condition")
-        if perf { st_set_slot(st, ST_PERF_LINT_CONDITION, prior_condition) }
+        if perf { state_set_perf_lint_condition(st, prior_condition) }
         let prelude: String = end_capture(st, previous)
         let exit: i64 = flow_split(st, cond)
         let loop: i64 = flow_enter_loop(st, head, exit)
@@ -4754,14 +4754,14 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             hir_frontend_statement(st, "BREAK", "break", "", "", "", "", "", "")
             emit_control(st, "ENDIF", "))")
         }
-        let depth: i64 = st_slot(st, ST_LOOP_DEPTH)
-        st_set_slot(st, ST_LOOP_DEPTH, depth + 1)
+        let depth: i64 = body_frame_of(st).loop_depth
+        state_set_loop_depth(st, depth + 1)
         let _body: String = parse_block(st, false)
-        if st_slot(st, ST_ANALYSIS_SITE_INDEX) != 0 {
+        if analysis_index_of(st).analysis_site_index != 0 {
             record_analysis_site(st, ANALYSIS_WHILE, first, cur_pos(st) - 1, -1, 0, "")
         }
         flow_leave_loop(st, loop)
-        st_set_slot(st, ST_LOOP_DEPTH, depth)
+        state_set_loop_depth(st, depth)
         hir_frontend_control(st, "ENDWHILE", "", "))", "", "", "", "")
         emit_activation_loop_exit(st)
         set_block_exit(st, false)
@@ -4776,20 +4776,20 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         let pos: i64 = cur_pos(st)
         let keyword: String = peek_text(st)
         advance(st)
-        let activation = st_slot(st, ST_ISLAND_RETURN)
-        if activation != 0 && st_slot(st, ST_LOOP_DEPTH) == ivec_get(activation, 4) {
+        let activation = region_facts_of(st).island_return
+        if activation != 0 && body_frame_of(st).loop_depth == ivec_get(activation, 4) {
             report_error_at(st, pos, "E0206", "`" + keyword + "` requires a loop inside the activation")
             return ""
         }
-        if st_slot(st, ST_LOOP_DEPTH) == 0 &&
-            has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), WITH_ERR_BOUNDARY_FLAG) {
+        if body_frame_of(st).loop_depth == 0 &&
+            has_decl_flag(body_frame_of(st).current_fn_flags, WITH_ERR_BOUNDARY_FLAG) {
             report_error_at(st, pos, "E0202",
                 "`" + keyword + "` cannot exit a `with (err: ...)` body")
             flow_select(st, -1)
             set_block_exit(st, true)
             return ""
         }
-        if st_slot(st, ST_LOOP_DEPTH) == 0 {
+        if body_frame_of(st).loop_depth == 0 {
             report_error_at(st, pos, "E0206", "`" + keyword + "` requires an enclosing loop")
         }
         if str_eq(keyword, "break") {
@@ -4806,19 +4806,19 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
     if at_kw(st, "return") {
         let pos: i64 = cur_pos(st)
         advance(st)
-        let activation = st_slot(st, ST_ISLAND_RETURN)
-        if activation != 0 && st_slot(st, ST_RETURN_TY) != -2 &&
-            !has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), WITH_ERR_BOUNDARY_FLAG) {
+        let activation = region_facts_of(st).island_return
+        if activation != 0 && body_frame_of(st).return_ty != -2 &&
+            !has_decl_flag(body_frame_of(st).current_fn_flags, WITH_ERR_BOUNDARY_FLAG) {
             parse_activation_return(st, activation, pos)
             return ""
         }
-        if has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), WITH_ERR_BOUNDARY_FLAG) {
+        if has_decl_flag(body_frame_of(st).current_fn_flags, WITH_ERR_BOUNDARY_FLAG) {
             report_error_at(st, pos, "E0202",
                 "`return` cannot exit a `with (err: ...)` body")
             let value_pos: i64 = cur_pos(st)
             let kind: i64 = peek_kind(st)
             if kind != 125 && kind != 59 && kind != 0 && token_line(st, value_pos) == token_line(st, pos) {
-                let declared: i64 = st_slot(st, ST_RETURN_TY)
+                let declared: i64 = body_frame_of(st).return_ty
                 let expected: i64 = if declared >= 0 { declared } else { -1 }
                 let _value: String = parse_expected(st, expected)
             }
@@ -4826,7 +4826,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
             return ""
         }
         let mut cleanup_reason = HIR_EXIT_NORMAL
-        let ret_ty: i64 = st_slot(st, ST_RETURN_TY)
+        let ret_ty: i64 = body_frame_of(st).return_ty
         let inferring: bool = ret_ty == -3
         let must_tail: i64 = annotation_named(st, pos, "must_tail")
         if ret_ty == -2 {
@@ -4852,7 +4852,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
                 hir_frontend_statement(st, "EXPR", "expr", " " + value, "", "", "", "", value)
                 return ""
             }
-            if st_slot(st, ST_PERF_LINT_SITES) != 0 && perf_lint_in_loop(st) {
+            if lint_state_of(st).perf_lint_sites != 0 && perf_lint_in_loop(st) {
                 perf_lint_record(st, pos, if inferring { actual } else { ret_ty }, PERF_COPY_RETURN, 0)
             }
             if inferring {
@@ -4916,7 +4916,7 @@ fn parse_annotated_stmt(st: CompilerState, allow_tail: bool) -> String {
         expr = parse_binary(st, 1)
     }
     if allow_tail && peek_kind(st) == 125 && !block_exits(st) {
-        let tail: String = resolve_numeric(st, expr, st_slot(st, ST_EXPECTED_EXPR_TY))
+        let tail: String = resolve_numeric(st, expr, body_frame_of(st).expected_expr_ty)
         serial_observe_value(st, tail, -1)
         flow_transfer_return(st, expr_pos, tail, get_last_ty(st))
         return tail
@@ -4939,8 +4939,8 @@ fn parse_while_let(st: CompilerState) {
     flow_step(st, head)
     let exit: i64 = flow_split(st, "")
     let loop: i64 = flow_enter_loop(st, head, exit)
-    let depth: i64 = st_slot(st, ST_LOOP_DEPTH)
-    st_set_slot(st, ST_LOOP_DEPTH, depth + 1)
+    let depth: i64 = body_frame_of(st).loop_depth
+    state_set_loop_depth(st, depth + 1)
     emit_control(st, "WHILE (bool 1)", " (while (bool 1) (block")
     let subject_pos: i64 = cur_pos(st)
     let previous: i64 = begin_capture(st)
@@ -4980,7 +4980,7 @@ fn parse_while_let(st: CompilerState) {
     let _body: String = parse_block(st, false)
     flow_exit_bindings(st, base, cur_pos(st) - 1)
     flow_leave_loop(st, loop)
-    st_set_slot(st, ST_LOOP_DEPTH, depth)
+    state_set_loop_depth(st, depth)
     restore_vars(st, base)
     emit_control(st, "ENDWHILE", "))")
     emit_activation_loop_exit(st)
@@ -4997,9 +4997,9 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     }
     let base: i64 = var_count(st)
     let cleanup_base: i64 = flow_defer_count(st)
-    let string_loans = st_slot(st, ST_STRING_LOANS)
-    let depth: i64 = st_slot(st, ST_SCOPE_DEPTH)
-    st_set_slot(st, ST_SCOPE_DEPTH, depth + 1)
+    let string_loans = loan_facts_of(st).string_loans
+    let depth: i64 = body_frame_of(st).scope_depth
+    state_set_scope_depth(st, depth + 1)
     let mut tail: String = ""
     let mut tail_pos = cur_pos(st)
     let mut exits: bool = false
@@ -5007,13 +5007,13 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     let mut previous = SerialHirCall {}
     while peek_kind(st) != 125 && peek_kind(st) != 0 {
         tail_pos = cur_pos(st)
-        if exits && !reported_unreachable && peek_kind(st) != 59 && st_slot(st, ST_EMIT_LINTS) != 0 &&
+        if exits && !reported_unreachable && peek_kind(st) != 59 && build_plan_of(st).emit_lints != 0 &&
             st_hir_lint_findings(st).is_none() {
             let policy = effective_policy(st, tail_pos, "unreachable_code")
             if policy == POLICY_EXPECT || policy >= POLICY_DENY {
                 warn_policy(st, tail_pos, "unreachable_code", "unreachable statement")
             } else {
-                let _site = ivec_push(st_slot(st, ST_UNREACHABLE_SITES), tail_pos)
+                let _site = ivec_push(lint_state_of(st).unreachable_sites, tail_pos)
             }
             reported_unreachable = true
         }
@@ -5029,7 +5029,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     }
     let _close: bool = expect_kind(st, 125, "`}`")
     if !str_eq(tail, "") {
-        if returning && st_slot(st, ST_KIR_INLINE_LOCATION_FILES) != 0 { st_set_slot(st, ST_KIR_STMT_POS, tail_pos) }
+        if returning && form_builder_of(st).kir_inline_location_files != 0 { state_set_kir_stmt_pos(st, tail_pos) }
         if activation { check_activation_result(st, tail_pos, get_last_ty(st), tail) }
         remember_island_value(st, tail, island_value_origin(st, get_last_ty(st), tail))
         let origin: i64 = placement_origin(st, get_last_ty(st), tail)
@@ -5052,7 +5052,7 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
     flow_exit_bindings(st, base, cur_pos(st) - 1)
     restore_vars(st, base)
     restore_slice_loans(st, string_loans, base)
-    st_set_slot(st, ST_SCOPE_DEPTH, depth)
+    state_set_scope_depth(st, depth)
     set_block_exit(st, exits)
     if str_eq(tail, "") {
         set_last_ty(st, 3)
@@ -5061,14 +5061,14 @@ fn parse_block_impl(st: CompilerState, allow_tail: bool, returning: bool, activa
 }
 
 fn parse_branch(st: CompilerState, parts: i64) {
-    parse_typed_branch(st, parts, st_slot(st, ST_EXPECTED_EXPR_TY), 1)
+    parse_typed_branch(st, parts, body_frame_of(st).expected_expr_ty, 1)
 }
 
 fn parse_typed_branch(st: CompilerState, parts: i64, expected: i64, min_prec: i64) {
-    let old_expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, expected)
-    let mode: i64 = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let old_expected: i64 = body_frame_of(st).expected_expr_ty
+    state_set_expected_expr_ty(st, expected)
+    let mode: i64 = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let previous: i64 = begin_capture(st)
     let mut tail: String = ""
     if peek_kind(st) == 123 {
@@ -5081,11 +5081,11 @@ fn parse_typed_branch(st: CompilerState, parts: i64, expected: i64, min_prec: i6
             set_last_ty(st, TY_VOID)
         }
     }
-    let buffer = st_slot(st, ST_KIR_BUF)
+    let buffer = form_builder_of(st).kir_buf
     let body: String = end_capture(st, previous)
     hir_frontend_inline_block(st, buffer, body, tail, get_last_ty(st))
-    st_set_slot(st, ST_INLINE_MODE, mode)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, old_expected)
+    state_set_inline_mode(st, mode)
+    state_set_expected_expr_ty(st, old_expected)
     add_operand(parts, tail, body, get_last_ty(st))
 }
 
@@ -5110,7 +5110,7 @@ fn parse_manager_context(st: CompilerState) -> String {
     let slot = builtin_scope_slot(name)
     if slot >= 1 && slot <= 5 {
         note_body_effect(st, pos, "context." + name, BODY_EFFECT_IMPURE)
-        if has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), 32) {
+        if has_decl_flag(body_frame_of(st).current_fn_flags, 32) {
             report_error_at(st, pos, "E0209", "`@pure` function cannot read `context." + name + "`")
         }
     }
@@ -5130,12 +5130,12 @@ fn parse_manager_context(st: CompilerState) -> String {
 
 fn parse_scoped_expr(st: CompilerState, expected: i64) -> String {
     // Keep any operand temporaries at the point where the expression runs.
-    let mode: i64 = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let mode: i64 = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let previous: i64 = begin_capture(st)
     let value: String = parse_expected(st, expected)
     let prelude: String = end_capture(st, previous)
-    st_set_slot(st, ST_INLINE_MODE, mode)
+    state_set_inline_mode(st, mode)
     if str_eq(prelude, "") {
         return value
     }
@@ -5148,10 +5148,10 @@ fn parse_with(st: CompilerState) -> String {
         return "(void)"
     }
     let with_pos: i64 = cur_pos(st)
-    let ambient: i64 = st_slot(st, ST_AMBIENT_MANAGER_DEPTH)
-    let outer_arena = st_slot(st, ST_ARENA_CONTEXT)
-    let outer_island_memory = st_slot(st, ST_ISLAND_MEMORY)
-    let outer_evacuation = st_slot(st, ST_ARENA_EVACUATION_FRAME)
+    let ambient: i64 = region_facts_of(st).ambient_manager_depth
+    let outer_arena = region_facts_of(st).arena_context
+    let outer_island_memory = region_facts_of(st).island_memory
+    let outer_evacuation = region_facts_of(st).arena_evacuation_frame
     let mut arena_evacuation = 0
     let mut body_arena = outer_arena
     let mut body_island_memory = outer_island_memory
@@ -5183,7 +5183,7 @@ fn parse_with(st: CompilerState) -> String {
             if slot == 0 {
                 report_error_at(st, pos, "E0733",
                     "named `with` bindings require a built-in manager slot; use Local.with for task metadata or pass a capability explicitly")
-            } else if slot <= 3 && !has_decl_flag(st_slot(st, ST_CURRENT_FN_FLAGS), 256) {
+            } else if slot <= 3 && !has_decl_flag(body_frame_of(st).current_fn_flags, 256) {
                 report_error_at(st, pos, "E0730", "DomainScope slot `" + name + "` can only be bound in `main` or `@domain_entry`")
             }
         }
@@ -5209,7 +5209,7 @@ fn parse_with(st: CompilerState) -> String {
                 let binding = operand_binding(st, source_raw, false)
                 arena_evacuation = ivec_new()
                 let _destination = ivec_push(arena_evacuation, evacuation_destination(ambient))
-                let _owner = ivec_push(arena_evacuation, if binding >= 0 { ivec_get(st_slot(st, ST_VAR_POSITIONS), binding) } else { -1 })
+                let _owner = ivec_push(arena_evacuation, if binding >= 0 { ivec_get(local_table_of(st).var_positions, binding) } else { -1 })
             } else if is_custom_mem_manager(st, ty) {
                 let _kind: i64 = ivec_push(kinds, 3)
                 let _value: i64 = svec_push(values, raw)
@@ -5218,12 +5218,12 @@ fn parse_with(st: CompilerState) -> String {
                 let custom_binding = operand_binding(st, source_raw, false)
                 arena_evacuation = ivec_new()
                 let _custom_dst = ivec_push(arena_evacuation, evacuation_destination(ambient))
-                let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(st_slot(st, ST_VAR_POSITIONS), custom_binding) } else { -1 })
+                let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(local_table_of(st).var_positions, custom_binding) } else { -1 })
                 body_island_memory = 0
                 // The callback adapter installed by wrap_custom_mem_scope
                 // is destroyed on block exit, even for a caller-owned manager.
                 // Its handle must not be retained by an escaping container.
-                body_ambient = st_slot(st, ST_SCOPE_DEPTH) + 1
+                body_ambient = body_frame_of(st).scope_depth + 1
             } else {
                 report_error_at(st, pos, "E0202", "`with (mem: ...)` requires an ArenaMgr or MemManager")
             }
@@ -5258,23 +5258,23 @@ fn parse_with(st: CompilerState) -> String {
     }
     if !expect_kind(st, 41, "`)` after with bindings") || peek_kind(st) != 123 {
         report_error_at(st, cur_pos(st), "E0101", "expected a block after with bindings")
-        st_set_slot(st, ST_AMBIENT_MANAGER_DEPTH, ambient)
-        st_set_slot(st, ST_ARENA_CONTEXT, outer_arena)
-        st_set_slot(st, ST_ISLAND_MEMORY, outer_island_memory)
-        st_set_slot(st, ST_ARENA_EVACUATION_FRAME, outer_evacuation)
+        state_set_ambient_manager_depth(st, ambient)
+        state_set_arena_context(st, outer_arena)
+        state_set_island_memory(st, outer_island_memory)
+        state_set_arena_evacuation_frame(st, outer_evacuation)
         set_last_ty(st, -1)
         return "(void)"
     }
     let parts: i64 = operand_list()
-    st_set_slot(st, ST_AMBIENT_MANAGER_DEPTH, body_ambient)
-    st_set_slot(st, ST_ARENA_CONTEXT, body_arena)
-    st_set_slot(st, ST_ISLAND_MEMORY, body_island_memory)
-    if arena_evacuation != 0 { st_set_slot(st, ST_ARENA_EVACUATION_FRAME, arena_evacuation) }
+    state_set_ambient_manager_depth(st, body_ambient)
+    state_set_arena_context(st, body_arena)
+    state_set_island_memory(st, body_island_memory)
+    if arena_evacuation != 0 { state_set_arena_evacuation_frame(st, arena_evacuation) }
     parse_branch(st, parts)
-    st_set_slot(st, ST_AMBIENT_MANAGER_DEPTH, ambient)
-    st_set_slot(st, ST_ARENA_CONTEXT, outer_arena)
-    st_set_slot(st, ST_ISLAND_MEMORY, outer_island_memory)
-    st_set_slot(st, ST_ARENA_EVACUATION_FRAME, outer_evacuation)
+    state_set_ambient_manager_depth(st, ambient)
+    state_set_arena_context(st, outer_arena)
+    state_set_island_memory(st, outer_island_memory)
+    state_set_arena_evacuation_frame(st, outer_evacuation)
     let body: String = svec_get(ivec_get(parts, 1), 0)
     let tail: String = svec_get(ivec_get(parts, 0), 0)
     let ty = get_last_ty(st)
@@ -5345,11 +5345,11 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
     }
     let otherwise: i64 = flow_split(st, cond)
     let base = var_count(st)
-    let old_inline = st_slot(st, ST_INLINE_MODE)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    let old_inline = body_frame_of(st).inline_mode
+    state_set_inline_mode(st, 1)
     let init = if bindings != 0 { begin_if_pattern(st, bindings, selector, subject_pos, subject, subject_ty) } else { "" }
     parse_branch(st, arms)
-    st_set_slot(st, ST_INLINE_MODE, old_inline)
+    state_set_inline_mode(st, old_inline)
     svec_set(ivec_get(arms, 1), 0, init + svec_get(ivec_get(arms, 1), 0))
     flow_exit_bindings(st, base, cur_pos(st) - 1)
     restore_vars(st, base)
@@ -5362,7 +5362,7 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
         if exhaustive {
             report_error_at(st, else_pos, "E0847", "unreachable else after irrefutable if let pattern")
         }
-        let outer_expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+        let outer_expected: i64 = body_frame_of(st).expected_expr_ty
         let then_ty: i64 = ivec_get(ivec_get(arms, 2), 0)
         let then_has_tail: bool = !str_eq(svec_get(ivec_get(arms, 0), 0), "")
         let else_expected: i64 = if outer_expected >= 0 {
@@ -5373,16 +5373,16 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
             outer_expected
         }
         if at_kw(st, "if") && mode != 1 {
-            let old_mode: i64 = st_slot(st, ST_INLINE_MODE)
-            st_set_slot(st, ST_INLINE_MODE, 1)
-            st_set_slot(st, ST_EXPECTED_EXPR_TY, else_expected)
+            let old_mode: i64 = body_frame_of(st).inline_mode
+            state_set_inline_mode(st, 1)
+            state_set_expected_expr_ty(st, else_expected)
             let previous: i64 = begin_capture(st)
             let tail: String = parse_if(st, mode)
-            let buffer = st_slot(st, ST_KIR_BUF)
+            let buffer = form_builder_of(st).kir_buf
             let body: String = end_capture(st, previous)
             hir_frontend_inline_block(st, buffer, body, tail, get_last_ty(st))
-            st_set_slot(st, ST_EXPECTED_EXPR_TY, outer_expected)
-            st_set_slot(st, ST_INLINE_MODE, old_mode)
+            state_set_expected_expr_ty(st, outer_expected)
+            state_set_inline_mode(st, old_mode)
             add_operand(arms, tail, body, get_last_ty(st))
         } else if peek_kind(st) == 123 || at_kw(st, "if") {
             parse_typed_branch(st, arms, else_expected, 1)
@@ -5402,7 +5402,7 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
     let mut yes: String = ""
     let mut no = hir_frontend_record(st, "(block)", TY_VOID, HirFrontendValue.Block(0, 0, -1, false))
     if value_mode {
-        let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+        let expected: i64 = body_frame_of(st).expected_expr_ty
         if aggregate_kind(st, expected) == 8 {
             coerce_dyn_branch(st, arms, 0, then_pos, expected)
             coerce_dyn_branch(st, arms, 1, else_pos, expected)
@@ -5428,8 +5428,8 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
                 let _ok: bool = require_type(st, else_pos, ty, other, "if expression branch")
             }
         }
-        if mode == 1 && str_eq(yes_tail, "") && str_eq(no_tail, "") && st_slot(st, ST_EXPECTED_EXPR_TY) >= 0 {
-            ty = st_slot(st, ST_EXPECTED_EXPR_TY)
+        if mode == 1 && str_eq(yes_tail, "") && str_eq(no_tail, "") && body_frame_of(st).expected_expr_ty >= 0 {
+            ty = body_frame_of(st).expected_expr_ty
         }
         yes = branch_at(arms, 0)
         no = branch_at(arms, 1)
@@ -5517,7 +5517,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         let commit_move: bool = register_pattern_bindings(st, group.bindings)
         let mut local = base
         while local < var_count(st) {
-            ivec_set(st_slot(st, ST_VAR_ISLAND_ORIGINS), local, origin)
+            ivec_set(region_facts_of(st).var_island_origins, local, origin)
             local += 1
         }
         let mut guard: String = ""
@@ -5525,10 +5525,10 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
             // The guard reads initialized pattern bindings without moving the subject.
             activate_pattern_bindings(st, group.bindings, base, true, false)
             let guard_pos: i64 = cur_pos(st)
-            let depth: i64 = st_slot(st, ST_GUARD_DEPTH)
-            st_set_slot(st, ST_GUARD_DEPTH, depth + 1)
+            let depth: i64 = body_frame_of(st).guard_depth
+            state_set_guard_depth(st, depth + 1)
             guard = parse_scoped_expr(st, 2)
-            st_set_slot(st, ST_GUARD_DEPTH, depth)
+            state_set_guard_depth(st, depth)
             let _bool: bool = require_type(st, guard_pos, 2, get_last_ty(st), "match guard")
         }
         if !expect_kind(st, 21, "`=>` after the pattern") {
@@ -5539,8 +5539,8 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         flow_match_guard(st, match_flow, guard)
         // The guard sees a borrow. Only the selected arm disarms the subject
         // and takes responsibility for the moved bindings.
-        let inline = st_slot(st, ST_INLINE_MODE)
-        st_set_slot(st, ST_INLINE_MODE, 1)
+        let inline = body_frame_of(st).inline_mode
+        state_set_inline_mode(st, 1)
         let previous = begin_capture(st)
         if commit_move {
             flow_value_use(st, subject_pos, scrutinee, ty, 2)
@@ -5554,7 +5554,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
             }
         }
         let arm_setup = end_capture(st, previous)
-        st_set_slot(st, ST_INLINE_MODE, inline)
+        state_set_inline_mode(st, inline)
         let mut i: i64 = 0
         let mut reachable: bool = false
         i = 0
@@ -5622,7 +5622,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     let operand_types: i64 = ivec_get(arms, 2)
     let tails: i64 = ivec_get(arms, 0)
     let value_mode: bool = mode == 1 || (mode == 2 && uses_branch_value(st)) || (peek_kind(st) != 125 && uses_branch_value(st))
-    let expected: i64 = st_slot(st, ST_EXPECTED_EXPR_TY)
+    let expected: i64 = body_frame_of(st).expected_expr_ty
     let mut result_ty: i64 = 3
     let mut inferred: bool = false
     let mut i: i64 = 0
@@ -5663,7 +5663,7 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
     }
     let pos = ivec_get(entry, 0)
     let signature = ivec_get(declaration, 1)
-    let flags = ivec_get(st_slot(st, ST_FN_FLAGS), id)
+    let flags = ivec_get(decl_table_of(st).fn_flags, id)
     if ivec_get(signature, 7) < 0 || has_receiver(st, id) || ivec_get(declaration, 5) != 0 ||
         has_decl_flag(flags, 1024) {
         report_error_at(st, pos, "E0812", "@aspect requires an ordinary function definition")
@@ -5672,7 +5672,7 @@ fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIn
     let Some(closure) = hir_aspect_value(st, entry) else { return }
     if !hir_aspect_validate(st, declaration, entry, closure) { return }
     let inner = hir_aspect_inner(st, declaration)
-    if st_slot(st, ST_ANALYSIS_SITE_INDEX) != 0 { let _inner = ivec_push(st_slot(st, ST_ANALYSIS_ASPECT_INNERS), inner) }
+    if analysis_index_of(st).analysis_site_index != 0 { let _inner = ivec_push(analysis_index_of(st).analysis_aspect_inners, inner) }
     let wrapper = hir_aspect_wrapper(st, declaration, ivec_get(inner, 0), closure, pos)
     emit_declaration_body(st, inner, cgu_bodies, true, false)
     emit_declaration_body(st, wrapper, cgu_bodies, false, true)
@@ -5702,14 +5702,14 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
     let id: i64 = ivec_get(declaration, 0)
     let saved_kpir_fn = st_kpir_read_function(st)
     let saved_hir_capture = st_hir_frontend_capture(st)
-    let saved_inline_loc_files = st_slot(st, ST_KIR_INLINE_LOCATION_FILES)
+    let saved_inline_loc_files = form_builder_of(st).kir_inline_location_files
     defer {
         st_set_kpir_read_function(st, saved_kpir_fn)
         st_set_hir_frontend_capture(st, saved_hir_capture)
-        st_set_slot(st, ST_KIR_INLINE_LOCATION_FILES, saved_inline_loc_files)
+        state_set_kir_inline_location_files(st, saved_inline_loc_files)
     }
     if st_kpir_read_capture(st).is_some() {
-        st_set_kpir_read_function(st, kir_function_name(st, svec_get(st_slot(st, ST_FN_NAMES), id)))
+        st_set_kpir_read_function(st, kir_function_name(st, svec_get(decl_table_of(st).fn_names, id)))
     }
     let declaration_signature: i64 = ivec_get(declaration, 1)
     if comptime_closure_signature(st, declaration_signature) { return }
@@ -5721,8 +5721,8 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
     let param_types: i64 = fn_param_types(st, id)
     let param_positions: i64 = ivec_get(declaration_signature, 1)
     let param_mut: i64 = ivec_get(declaration_signature, 2)
-    let pos = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
-    let name: String = svec_get(st_slot(st, ST_FN_NAMES), id)
+    let pos = ivec_get(decl_table_of(st).fn_positions, id)
+    let name: String = svec_get(decl_table_of(st).fn_names, id)
     if is_rt_atomic_intrinsic_symbol(name) {
         validate_atomic_declaration(st, id, start < 0)
         return
@@ -5730,7 +5730,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
     let sdk_import = st_std_sdk_entries(st).is_some() && ivec_len(ivec_get(declaration, 3)) == 0 &&
         function_annotation(st, id, "export") == 0 && function_annotation(st, id, "may_suspend") == 0 &&
         sdk_function_import(st, pos, name)
-    let validate_c_abi: bool = is_extern_c(ivec_get(st_slot(st, ST_FN_FLAGS), id)) && !bootstrap_foreign_signature(st, id)
+    let validate_c_abi: bool = is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) && !bootstrap_foreign_signature(st, id)
     if validate_c_abi && !c_abi_type(st, ret_ty, true) {
         report_error_at(st, ivec_get(declaration_signature, 5), "E0226", "extern C return type must use a C-ABI type. Use @repr(.c) for structs and pass slices as .as_ptr() and .len()")
     }
@@ -5738,7 +5738,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         container_mut_receiver(st, id)
     let signature: i64 = buf_new()
     if start < 0 || sdk_import {
-        let package_import = sdk_import || (!is_extern_c(ivec_get(st_slot(st, ST_FN_FLAGS), id)) &&
+        let package_import = sdk_import || (!is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) &&
             (place_receiver || type_is_unique(st, ret_ty) || qualified_package(st, token_package(st, pos)) ||
              (ivec_get(declaration, 5) != 0 && ivec_get(ivec_get(declaration, 5), 1) == builtin_drop_trait(st))) &&
             metadata_declaration(st, pos))
@@ -5752,8 +5752,8 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
     if start >= 0 {
         move_flow_start(st)
     }
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, ivec_get(declaration, 2))
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, ivec_get(declaration, 3))
+    state_set_active_type_params(st, ivec_get(declaration, 2))
+    state_set_active_type_args(st, ivec_get(declaration, 3))
     let mut i: i64 = 0
     while i < ivec_len(param_types) {
         buf_push_str(signature, " ")
@@ -5774,7 +5774,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
             track_borrowed_parameter(st, pos, param_ty)
             let type_pos: i64 = ivec_get(ivec_get(declaration_signature, 4), i)
             let type_end: i64 = ivec_get(ivec_get(declaration_signature, 8), i)
-            ivec_set(st_slot(st, ST_VAR_TYPE_PARAMETERS), var_count(st) - 1, bare_type_parameter(st, type_pos, type_end))
+            ivec_set(local_table_of(st).var_type_parameters, var_count(st) - 1, bare_type_parameter(st, type_pos, type_end))
             if !sdk_import { buf_push_str(signature, binding + ":") }
         }
         buf_push_str(signature, ty_to_kir(st, param_ty))
@@ -5786,23 +5786,23 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         emit_line(st, "ATTR fn " + kir_name + " package_abi")
     }
     let generic_args: i64 = ivec_get(declaration, 3)
-    if start >= 0 && st_slot(st, ST_EMIT_KIR_LOCS) == 1 && ivec_len(generic_args) > 0 {
+    if start >= 0 && build_plan_of(st).emit_kir_locs == 1 && ivec_len(generic_args) > 0 {
         let args: i64 = svec_new()
         let mut arg: i64 = 0
         while arg < ivec_len(generic_args) {
             let _type = svec_push(args, bmeta_type(st, ivec_get(generic_args, arg)))
             arg += 1
         }
-        let base = token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id))
+        let base = token_text(st, ivec_get(decl_table_of(st).fn_positions, id))
         emit_line(st, "; @specialization " + kir_name + " " + kir_quote(base + "[" + bmeta_join(args, ",") + "]"))
     }
-    emit_kir_source_location(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id), has_decl_flag(ivec_get(st_slot(st, ST_FN_FLAGS), id), 16))
-    if start < 0 && is_extern_c(ivec_get(st_slot(st, ST_FN_FLAGS), id)) {
-        emit_cgu_owner(st, "function", kir_name, ivec_get(st_slot(st, ST_FN_POSITIONS), id))
+    emit_kir_source_location(st, ivec_get(decl_table_of(st).fn_positions, id), has_decl_flag(ivec_get(decl_table_of(st).fn_flags, id), 16))
+    if start < 0 && is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) {
+        emit_cgu_owner(st, "function", kir_name, ivec_get(decl_table_of(st).fn_positions, id))
     }
     emit_line(st, buf_as_str(signature))
     // Mirror the provider's .$place entry for imported mut self calls.
-    if place_receiver && start < 0 && metadata_declaration(st, pos) && !is_extern_c(ivec_get(st_slot(st, ST_FN_FLAGS), id)) {
+    if place_receiver && start < 0 && metadata_declaration(st, pos) && !is_extern_c(ivec_get(decl_table_of(st).fn_flags, id)) {
         let header = buf_as_str(signature)
         emit_line(st, "ATTR fn " + kir_name + ".$place borrow_mut_self")
         emit_line(st, "IMPORT " + kir_name + ".$place" + str_slice(header, str_len("IMPORT ") + str_len(kir_name), str_len(header)))
@@ -5828,7 +5828,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
                 i += 1
             }
             emit_line(st, buf_as_str(shim))
-            if has_decl_flag(effect_mask(ivec_get(st_slot(st, ST_FN_FLAGS), id)), 1) {
+            if has_decl_flag(effect_mask(ivec_get(decl_table_of(st).fn_flags, id)), 1) {
                 emit_line(st, f"ATTR fn {name}.$dyn_mut no_suspend")
             }
         }
@@ -5838,17 +5838,17 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         // metadata cannot describe their full layout or implementation.
         let sdk_capture = if sdk_import { begin_capture(st) } else { 0 }
         let implementation: i64 = ivec_get(declaration, 5)
-        if st_flag(st, ST_EMIT_CGU_SOURCES) {
-            let pos = ivec_get(st_slot(st, ST_FN_POSITIONS), id)
-            let package_name = svec_get(st_slot(st, ST_MODULE_PACKAGES), token_package(st, pos))
-            let display = svec_get(st_slot(st, ST_TOK_FILES), pos)
+        if (build_plan_of(st).emit_cgu_sources != 0) {
+            let pos = ivec_get(decl_table_of(st).fn_positions, id)
+            let package_name = svec_get(source_snapshot_of(st).module_packages, token_package(st, pos))
+            let display = svec_get(token_buffer_of(st).tok_files, pos)
             let file = st_kir_source_paths(st).get(display) ?? host_path_basename(display)
             let scope = CguEmissionScope { symbol: kir_name, path: package_name + "/" + file, package_name: package_name }
             st_cgu_emission_scopes(st).push(scope)
             // Keep the origin inside the function segment so the frontend
             // patch cache can splice it along with the edited body.
             let mut shared = ""
-            if ivec_len(generic_args) > 0 || bmeta_shareable_body(st, pos, ivec_get(st_slot(st, ST_FN_FLAGS), id)) {
+            if ivec_len(generic_args) > 0 || bmeta_shareable_body(st, pos, ivec_get(decl_table_of(st).fn_flags, id)) {
                 let end = bmeta_fn_body_end(st, declaration_signature)
                 if end >= 0 {
                     shared = bmeta_shared_body_digest(st, cgu_bodies,
@@ -5860,26 +5860,26 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
                 emit_cgu_owner(st, "function", kir_name, ivec_get(implementation, 0))
             }
         }
-        defer { if st_flag(st, ST_EMIT_CGU_SOURCES) { let _scope = st_cgu_emission_scopes(st).pop() } }
+        defer { if (build_plan_of(st).emit_cgu_sources != 0) { let _scope = st_cgu_emission_scopes(st).pop() } }
         set_pos(st, start)
         if implementation != 0 {
-            st_set_slot(st, ST_ACTIVE_IMPL, implementation)
-            st_set_slot(st, ST_ACTIVE_TRAIT, ivec_get(implementation, 1))
+            state_set_active_impl(st, implementation)
+            state_set_active_trait(st, ivec_get(implementation, 1))
         }
-        st_set_slot(st, ST_PARAMETER_COUNT, ivec_len(param_types))
-        let mut flags: i64 = ivec_get(st_slot(st, ST_FN_FLAGS), id)
+        state_set_parameter_count(st, ivec_len(param_types))
+        let mut flags: i64 = ivec_get(decl_table_of(st).fn_flags, id)
         if str_eq(name, "main") {
             flags = add_decl_flag(flags, 256)
         }
-        st_set_slot(st, ST_CURRENT_FN_FLAGS, flags)
-        st_set_slot(st, ST_CURRENT_FN_ID, id)
+        state_set_current_fn_flags(st, flags)
+        state_set_current_fn_id(st, id)
         let effect_scope = function_effect_node(st, id)
-        st_set_slot(st, ST_EFFECT_SCOPE, effect_scope)
+        state_set_effect_scope(st, effect_scope)
         let canonical_drop = implementation != 0 && ivec_get(implementation, 1) == builtin_drop_trait(st) &&
-            token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id)) == "drop"
+            token_text(st, ivec_get(decl_table_of(st).fn_positions, id)) == "drop"
         if implementation != 0 && !canonical_drop {
             let trait_ty = ivec_get(implementation, 1)
-            let member = lookup_member(st, trait_ty, token_text(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id)))
+            let member = lookup_member(st, trait_ty, token_text(st, ivec_get(decl_table_of(st).fn_positions, id)))
             if member >= 0 {
                 let contract = ivec_get(member_types(st, trait_ty), member)
                 let strict = !bundled_effect_declaration(st, ivec_get(contract, 13)) &&
@@ -5888,32 +5888,32 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
             }
         }
         if has_decl_flag(flags, DECL_IO) {
-            note_body_effect(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id), "declared @io", BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
+            note_body_effect(st, ivec_get(decl_table_of(st).fn_positions, id), "declared @io", BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
         }
-        let old_owner: i64 = st_slot(st, ST_ACTIVE_IMPL_OWNER)
-        st_set_slot(st, ST_ACTIVE_IMPL_OWNER, ivec_get(declaration_signature, 10))
-        st_set_slot(st, ST_RETURN_TY, ret_ty)
-        st_set_slot(st, ST_EXPECTED_EXPR_TY, ret_ty)
-        st_set_slot(st, ST_FN_SPECIALIZATION_DEPTH, ivec_get(declaration, 4))
-        let saved_policy: i64 = st_slot(st, ST_POLICY_SCOPE)
-        let saved_copy_budget: i64 = st_slot(st, ST_MAX_COPY_BUDGET)
+        let old_owner: i64 = instantiation_frame_of(st).active_impl_owner
+        state_set_active_impl_owner(st, ivec_get(declaration_signature, 10))
+        state_set_return_ty(st, ret_ty)
+        state_set_expected_expr_ty(st, ret_ty)
+        state_set_fn_specialization_depth(st, ivec_get(declaration, 4))
+        let saved_policy: i64 = body_frame_of(st).policy_scope
+        let saved_copy_budget: i64 = body_frame_of(st).max_copy_budget
         let max_copy_ann: i64 = function_annotation(st, id, "max_copy_bytes")
-        st_set_slot(st, ST_MAX_COPY_BUDGET, max_copy_bytes_budget(st, max_copy_ann))
-        let subject: i64 = function_subject(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id))
-        st_set_slot(st, ST_POLICY_SCOPE, annotation_scope(st, subject, ivec_get(declaration, 6)))
+        state_set_max_copy_budget(st, max_copy_bytes_budget(st, max_copy_ann))
+        let subject: i64 = function_subject(st, ivec_get(decl_table_of(st).fn_positions, id))
+        state_set_policy_scope(st, annotation_scope(st, subject, ivec_get(declaration, 6)))
         let mutable_receiver: bool = implementation != 0 && mutable_dyn_method(declaration_signature)
         let captured_body = mutable_receiver || place_receiver || has_mut_entry
-        let mode: i64 = st_slot(st, ST_INLINE_MODE)
+        let mode: i64 = body_frame_of(st).inline_mode
         let mut previous: i64 = 0
         if captured_body {
-            st_set_slot(st, ST_INLINE_MODE, 1)
+            state_set_inline_mode(st, 1)
             previous = begin_capture(st)
         }
-        let old_suspend_scope: i64 = st_slot(st, ST_SUSPEND_SCOPE)
-        st_set_slot(st, ST_SUSPEND_SCOPE, id)
+        let old_suspend_scope: i64 = body_frame_of(st).suspend_scope
+        state_set_suspend_scope(st, id)
         if !aspect_wrapper { hir_contracts_check(st, subject, ret_ty, false) }
-        let old_cleanup_addressing = st_slot(st, ST_CLEANUP_ADDRESSING)
-        st_set_slot(st, ST_CLEANUP_ADDRESSING, cleanup_addressing_needed(st, start))
+        let old_cleanup_addressing = move_graph_of(st).cleanup_addressing
+        state_set_cleanup_addressing(st, cleanup_addressing_needed(st, start))
         let mut local_places = ""
         for parameter in 0..ivec_len(param_types) {
             if mutable_value_parameter(st, id, parameter) {
@@ -5923,8 +5923,8 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
                 let pointer = raw_pointer_type(st, pos, ty, true)
                 let address = scoped_mut_address(st, pointer, "(var " + binding + ")")
                 local_places = local_places + " (let " + ptr + " " + ty_to_kir(st, pointer) + " " + address + ")"
-                svec_set(st_slot(st, ST_VAR_CLEANUP_PLACES), parameter, ptr)
-            } else if st_slot(st, ST_CLEANUP_ADDRESSING) != 0 || st_slot(st, ST_UNWIND_DEFERS) != 0 {
+                svec_set(move_graph_of(st).var_cleanup_places, parameter, ptr)
+            } else if move_graph_of(st).cleanup_addressing != 0 || move_graph_of(st).unwind_defers != 0 {
                 bind_cleanup_place(st, parameter, parameter == 0 && (mutable_receiver || place_receiver))
             }
         }
@@ -5938,19 +5938,19 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         let mut_header = if has_mut_entry { mutable_entry_signature(st, id, kir_name, false) } else { "" }
         let direct_candidate = st_hir_frontend_bodies(st).is_some() && !captured_body && !sdk_import
         if direct_candidate { st_set_hir_frontend_capture(st, hir_frontend_begin(-1)) }
-        if aspect_inner && has_mut_entry && st_slot(st, ST_EMIT_KIR_LOCS) == 1 {
-            st_set_slot(st, ST_KIR_INLINE_LOCATION_FILES, buf_new())
+        if aspect_inner && has_mut_entry && build_plan_of(st).emit_kir_locs == 1 {
+            state_set_kir_inline_location_files(st, buf_new())
         }
         let tail: String = parse_block_impl(st, ret_ty != 3, true, false)
         record_lint_policy_range(st, subject, cur_pos(st))
-        st_set_slot(st, ST_CLEANUP_ADDRESSING, old_cleanup_addressing)
-        st_set_slot(st, ST_SUSPEND_SCOPE, old_suspend_scope)
-        st_set_slot(st, ST_MAX_COPY_BUDGET, saved_copy_budget)
-        st_set_slot(st, ST_POLICY_SCOPE, saved_policy)
+        state_set_cleanup_addressing(st, old_cleanup_addressing)
+        state_set_suspend_scope(st, old_suspend_scope)
+        state_set_max_copy_budget(st, saved_copy_budget)
+        state_set_policy_scope(st, saved_policy)
         flow_exit_bindings(st, 0, cur_pos(st) - 1)
         move_flow_finish(st)
-        st_set_slot(st, ST_EXPECTED_EXPR_TY, -1)
-        st_set_slot(st, ST_FN_SPECIALIZATION_DEPTH, 0)
+        state_set_expected_expr_ty(st, -1)
+        state_set_fn_specialization_depth(st, 0)
         if tail != "" {
             let value = coerce_value(st, cur_pos(st) - 1, ret_ty, tail, "function body")
             hir_frontend_statement(st, "RET", "ret", " " + value, "", "", "", "", value)
@@ -5963,14 +5963,14 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         if captured_body {
             let body: String = end_capture(st, previous)
             let setup = local_places
-            st_set_slot(st, ST_INLINE_MODE, mode)
-            if st_slot(st, ST_KIR_INLINE_LOCATION_FILES) != 0 { emit_statements(st, buf_as_str(st_slot(st, ST_KIR_INLINE_LOCATION_FILES))) }
+            state_set_inline_mode(st, mode)
+            if form_builder_of(st).kir_inline_location_files != 0 { emit_statements(st, buf_as_str(form_builder_of(st).kir_inline_location_files)) }
             let block: String = "EXPR (with_expr void none " + kir_block(setup + body, "") + ")"
             emit_line(st, block)
             emit_line(st, "ENDFN")
             if mutable_receiver {
                 emit_dyn_mut_method(st, name, ivec_get(implementation, 2), param_types, ret_ty, setup + body,
-                    has_decl_flag(effect_mask(ivec_get(st_slot(st, ST_FN_FLAGS), id)), 1))
+                    has_decl_flag(effect_mask(ivec_get(decl_table_of(st).fn_flags, id)), 1))
             }
             if place_receiver {
                 let header: String = buf_as_str(signature)
@@ -5981,7 +5981,7 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
             }
             if has_mut_entry {
                 if place_receiver { emit_line(st, "ATTR fn " + kir_name + ".$mut borrow_mut_self") }
-                if aspect_inner { emit_kir_location(st, ivec_get(st_slot(st, ST_FN_POSITIONS), id)) }
+                if aspect_inner { emit_kir_location(st, ivec_get(decl_table_of(st).fn_positions, id)) }
                 emit_line(st, mut_header)
                 emit_line(st, cgu_helper_annotation(st) + "EXPR (with_expr void none " + kir_block(body, "") + ")")
                 emit_line(st, "ENDFN")
@@ -5989,14 +5989,14 @@ fn emit_declaration_body(mut st: CompilerState, declaration: i64, cgu_bodies: Bm
         } else {
             emit_line(st, "ENDFN")
         }
-        st_set_slot(st, ST_ACTIVE_IMPL, 0)
-        st_set_slot(st, ST_ACTIVE_TRAIT, -1)
-        st_set_slot(st, ST_ACTIVE_IMPL_OWNER, old_owner)
-        st_set_slot(st, ST_EFFECT_SCOPE, 0)
+        state_set_active_impl(st, 0)
+        state_set_active_trait(st, -1)
+        state_set_active_impl_owner(st, old_owner)
+        state_set_effect_scope(st, 0)
         if sdk_import { let _body = end_capture(st, sdk_capture) }
     }
-    st_set_slot(st, ST_ACTIVE_TYPE_PARAMS, 0)
-    st_set_slot(st, ST_ACTIVE_TYPE_ARGS, 0)
+    state_set_active_type_params(st, 0)
+    state_set_active_type_args(st, 0)
 }
 
 fn emit_test_declarations(st: CompilerState, tests: i64) {
@@ -6013,17 +6013,17 @@ fn emit_test_declarations(st: CompilerState, tests: i64) {
             previous = begin_capture(st)
         }
         restore_vars(st, 0)
-        st_set_slot(st, ST_CURRENT_FN_FLAGS, 0)
-        st_set_slot(st, ST_CURRENT_FN_ID, -1)
-        st_set_slot(st, ST_EFFECT_SCOPE, add_effect_node(st, 0, ivec_get(tests, i), name))
-        st_set_slot(st, ST_RETURN_TY, 3)
+        state_set_current_fn_flags(st, 0)
+        state_set_current_fn_id(st, -1)
+        state_set_effect_scope(st, add_effect_node(st, 0, ivec_get(tests, i), name))
+        state_set_return_ty(st, 3)
         set_pos(st, ivec_get(tests, i + 1))
         move_flow_start(st)
-        let old_cleanup_addressing = st_slot(st, ST_CLEANUP_ADDRESSING)
-        st_set_slot(st, ST_CLEANUP_ADDRESSING, cleanup_addressing_needed(st, cur_pos(st)))
+        let old_cleanup_addressing = move_graph_of(st).cleanup_addressing
+        state_set_cleanup_addressing(st, cleanup_addressing_needed(st, cur_pos(st)))
         let _tail: String = parse_block(st, false)
-        st_set_slot(st, ST_EFFECT_SCOPE, 0)
-        st_set_slot(st, ST_CLEANUP_ADDRESSING, old_cleanup_addressing)
+        state_set_effect_scope(st, 0)
+        state_set_cleanup_addressing(st, old_cleanup_addressing)
         move_flow_finish(st)
         if running {
             emit_line(st, "ENDFN")
@@ -6051,7 +6051,7 @@ fn parse_branch_hint(st: CompilerState) -> String {
 fn parse_template(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st)
     advance(st)
-    let flags: i64 = st_slot(st, ST_CURRENT_FN_FLAGS)
+    let flags: i64 = body_frame_of(st).current_fn_flags
     note_body_effect(st, pos, "format a template", BODY_EFFECT_ALLOC)
     if has_decl_flag(flags, 64) {
         report_error_at(st, pos, "E0834", "template violates the enclosing function effects")
@@ -6064,12 +6064,12 @@ fn parse_template(st: CompilerState) -> String {
         advance(st)
         if !consume_kind(st, 26) { break }
         let hole: i64 = cur_pos(st)
-        let depth: i64 = st_slot(st, ST_TEMPLATE_DEPTH)
-        st_set_slot(st, ST_TEMPLATE_DEPTH, depth + 1)
+        let depth: i64 = body_frame_of(st).template_depth
+        state_set_template_depth(st, depth + 1)
         parse_operand(st, operands)
         let mut ty: i64 = get_last_ty(st)
         if peek_kind(st) != 27 {
-            st_set_slot(st, ST_TEMPLATE_DEPTH, depth)
+            state_set_template_depth(st, depth)
             report_error_at(st, hole, "E0831", "malformed interpolation hole")
             set_last_ty(st, -1)
             return "(void)"
@@ -6088,7 +6088,7 @@ fn parse_template(st: CompilerState) -> String {
                     let method: i64 = container_method(st, hole, original, owner, "debug_str")
                     if method >= 0 && has_receiver(st, method) && ivec_len(fn_param_types(st, method)) == 1 &&
                         fn_ret(st, method) == 1 && !container_mut_receiver(st, method) &&
-                        !receiver_moves(ivec_get(st_slot(st, ST_FN_MOVES), method)) {
+                        !receiver_moves(ivec_get(decl_table_of(st).fn_moves, method)) {
                         let _ok: bool = validate_container_method(st, hole, method, "debug_str", owner, 1)
                         rendered = container_call(st, method, original, "")
                     }
@@ -6109,7 +6109,7 @@ fn parse_template(st: CompilerState) -> String {
                 ty = format_template_operand(st, hole, ty, operands)
             }
         }
-        st_set_slot(st, ST_TEMPLATE_DEPTH, depth)
+        state_set_template_depth(st, depth)
         if !reported && ty >= 0 && !template_accepts(ty, spec) {
             report_error_at(st, hole, "E0833", "invalid template parameter or format for " + type_name(st, ty))
         }
@@ -6135,7 +6135,7 @@ fn parse_invariant_check(st: CompilerState, pos: i64) -> String {
     let records = annotations_at(st, declaration - 1)
     let entry = ivec_get(records, index)
     if binding < 0 || var_type(st, binding) != owner || entry == 0 ||
-        annotation_name(entry) != "invariant" || !source_has_extension(svec_get(st_slot(st, ST_TOK_FILES), pos), " (derived " + recipe_type_name(st, owner) + ")") {
+        annotation_name(entry) != "invariant" || !source_has_extension(svec_get(token_buffer_of(st).tok_files, pos), " (derived " + recipe_type_name(st, owner) + ")") {
         report_error_at(st, pos, "E0821", "invalid generated invariant reference")
         set_last_ty(st, -1)
         return "(bool 0)"
@@ -6650,17 +6650,17 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let activation = frontend_activation(st, pos, receiver_ty, root_pos, root_ty, result_ty, writable)
     frontend_verify_activation(st, activation)
     let frame = ivec_new()
-    let prior_frame = st_slot(st, ST_ISLAND_FRAME)
+    let prior_frame = region_facts_of(st).island_frame
     let base = var_count(st)
     let _parent = ivec_push(frame, prior_frame)
-    let _owner = ivec_push(frame, if owner >= 0 { ivec_get(st_slot(st, ST_VAR_POSITIONS), owner) } else { -1 })
+    let _owner = ivec_push(frame, if owner >= 0 { ivec_get(local_table_of(st).var_positions, owner) } else { -1 })
     let _base = ivec_push(frame, base)
     let _position = ivec_push(frame, pos)
     let _writable = ivec_push(frame, if writable { 1 } else { 0 })
-    let destination = evacuation_destination(st_slot(st, ST_AMBIENT_MANAGER_DEPTH))
+    let destination = evacuation_destination(region_facts_of(st).ambient_manager_depth)
     let _destination = ivec_push(frame, destination)
     let root = flow_reg_var(st, root_pos, root_ty, 0)
-    ivec_set(st_slot(st, ST_VAR_ISLAND_ORIGINS), base, frame)
+    ivec_set(region_facts_of(st).var_island_origins, base, frame)
     let handle = new_temporary(st)
     let ticket = new_temporary(st)
     let island_args = aggregate_arguments(st, receiver_ty)
@@ -6671,18 +6671,18 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
             let mgr_field = lookup_member(st, receiver_ty, "mgr_handle")
             manager = "(field " + receiver + " mgr_handle " + i64_text(mgr_field) + ")"
         } else {
-            st_set_slot(st, ST_ISLAND_HEADER_USED, 1)
+            state_set_island_header_used(st, 1)
             let header = stack_reinterpret(st, pos, "island_header", "(var " + handle + ")", "ref:struct:$island.header")
             manager = island_arena_operand(st, "(field " + header + " manager 2)")
         }
     }
-    let prior_loop = st_slot(st, ST_LOOP_DEPTH)
-    let prior_return = st_slot(st, ST_ISLAND_RETURN)
-    let old_expected = st_slot(st, ST_EXPECTED_EXPR_TY)
-    let old_mode = st_slot(st, ST_INLINE_MODE)
-    let old_arena = st_slot(st, ST_ARENA_CONTEXT)
-    let old_memory = st_slot(st, ST_ISLAND_MEMORY)
-    let old_evacuation = st_slot(st, ST_ARENA_EVACUATION_FRAME)
+    let prior_loop = body_frame_of(st).loop_depth
+    let prior_return = region_facts_of(st).island_return
+    let old_expected = body_frame_of(st).expected_expr_ty
+    let old_mode = body_frame_of(st).inline_mode
+    let old_arena = region_facts_of(st).arena_context
+    let old_memory = region_facts_of(st).island_memory
+    let old_evacuation = region_facts_of(st).arena_evacuation_frame
     let result_slot = new_temporary(st)
     let result_storage = if result_ty == TY_VOID { "" } else { ty_to_kir(st, option_type(st, pos, result_ty)) }
     let names = svec_new()
@@ -6697,15 +6697,15 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     let _loop = ivec_push(state, prior_loop)
     let _defers = ivec_push(state, flow_defer_count(st))
     let _explicit = ivec_push(state, 0)
-    st_set_slot(st, ST_ISLAND_FRAME, frame)
+    state_set_island_frame(st, frame)
     if writable {
-        st_set_slot(st, ST_ARENA_CONTEXT, 1)
-        st_set_slot(st, ST_ISLAND_MEMORY, frame)
-        st_set_slot(st, ST_ARENA_EVACUATION_FRAME, 0)
+        state_set_arena_context(st, 1)
+        state_set_island_memory(st, frame)
+        state_set_arena_evacuation_frame(st, 0)
     }
-    st_set_slot(st, ST_ISLAND_RETURN, state)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, result_ty)
-    st_set_slot(st, ST_INLINE_MODE, 1)
+    state_set_island_return(st, state)
+    state_set_expected_expr_ty(st, result_ty)
+    state_set_inline_mode(st, 1)
     let previous = begin_capture(st)
     let mut tail = parse_block_impl(st, result_ty != TY_VOID, false, true)
     let exits = block_exits(st)
@@ -6715,14 +6715,14 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
         report_error_at(st, pos, "E0202", "activation must produce its declared result")
     }
     let captured = end_capture(st, previous)
-    st_set_slot(st, ST_ISLAND_FRAME, prior_frame)
-    st_set_slot(st, ST_ARENA_CONTEXT, old_arena)
-    st_set_slot(st, ST_ISLAND_MEMORY, old_memory)
-    st_set_slot(st, ST_ARENA_EVACUATION_FRAME, old_evacuation)
-    st_set_slot(st, ST_ISLAND_RETURN, prior_return)
-    st_set_slot(st, ST_LOOP_DEPTH, prior_loop)
-    st_set_slot(st, ST_EXPECTED_EXPR_TY, old_expected)
-    st_set_slot(st, ST_INLINE_MODE, old_mode)
+    state_set_island_frame(st, prior_frame)
+    state_set_arena_context(st, old_arena)
+    state_set_island_memory(st, old_memory)
+    state_set_arena_evacuation_frame(st, old_evacuation)
+    state_set_island_return(st, prior_return)
+    state_set_loop_depth(st, prior_loop)
+    state_set_expected_expr_ty(st, old_expected)
+    state_set_inline_mode(st, old_mode)
     restore_vars(st, base)
     flow_step(st, join)
     let _close = expect_kind(st, TOK_RPAREN, "`)` after the activation")
@@ -6791,7 +6791,7 @@ fn parse_island_transfer(st: CompilerState, pos: i64, destination: i64, receiver
     let start_errors = error_count(st)
     let owner = operand_binding(st, receiver, false)
     let frame = active_mutable_frame(st)
-    if owner < 0 || frame == 0 || ivec_get(st_slot(st, ST_VAR_POSITIONS), owner) != ivec_get(frame, 1) {
+    if owner < 0 || frame == 0 || ivec_get(local_table_of(st).var_positions, owner) != ivec_get(frame, 1) {
         report_error_at(st, pos, "E0908", "island transfer requires the active mutable destination")
     }
     if !adopt {
