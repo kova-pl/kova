@@ -28,6 +28,9 @@ class LlvmStage23Bootstrap(CompilerTest):
         # Keep both stages partitioned identically without serializing the two
         # full compiler builds into a single LLVM worker. Respect KEEL_CGU_JOBS.
         cgu_count = 8
+        # compiler/llvm_ir_lower.kova uses one CGU for Windows COFF coroutine
+        # executables so dead-code elimination is safe.
+        expected_cgus = 1 if os.name == "nt" else cgu_count
         env = dict(
             self.trace, KEEL_BACKEND_RSP=str(response), KEEL_INSTALLED_ROOT=str(ROOT),
             KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
@@ -60,7 +63,7 @@ class LlvmStage23Bootstrap(CompilerTest):
         stage3, stage3_log = build(intermediate, "stage3")
         for stage, log in (("stage2", stage2_log), ("stage3", stage3_log)):
             with self.subTest(stage=stage):
-                self.assert_in_memory(log, cgus=cgu_count)
+                self.assert_in_memory(log, cgus=expected_cgus)
         self.assertEqual(stage2, stage3)
 
 
