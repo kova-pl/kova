@@ -1,0 +1,166 @@
+package tests.conformance.pir_modal_barriers_and_kpir
+
+import std.collections.{Vec}
+import std.text.{contains}
+import stage1.pir.pir_model.{
+    PirModule, PirPools, PirPod, PirInst, PirOperand, PirEdge, PirDigest, PirError, PirOp,
+    PIR_NONE, PIR_SYMBOL, PIR_TYPE, PIR_LITERAL, PIR_VALUE,
+    PIR_BARRIER_EPOCH_FLIP, PIR_BARRIER_PROVENANCE_LAUNDER,
+    pir_op_code, pir_op_from_code, pir_empty_digest, pir_digest_eq,
+}
+import stage1.pir.pir_grammar.{
+    PIR_BLOCK, PIR_PARAM, PIR_COPY, PIR_RETURN, PIR_FREEZE_BARRIER, PIR_THAW_BARRIER,
+    pir_is_modal_barrier, pir_flags_valid,
+}
+import stage1.pir.pir_hash.{pir_body_blake3}
+import stage1.pir.pir_validate.{pir_validate}
+
+fn add_content(pools: PirPools, text: String) -> Result[(u32, u32), PirError] {
+    let start = builtin.truncate[u32](pools.content.len())
+    pools.content.append_str(text) catch { return Err(PirError.OutOfMemory) }
+    let len = builtin.truncate[u32](pools.content.len()) - start
+    return Ok((start, len))
+}
+
+fn add_type(pools: PirPools, text: String) -> Result[u32, PirError] {
+    let (lo, hi) = try add_content(pools, text)
+    let id = builtin.truncate[u32](pools.operands.len())
+    pools.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: lo, hi: hi })
+    return Ok(id)
+}
+
+fn add_symbol(pools: PirPools, ty: u32, text: String) -> Result[u32, PirError] {
+    let (lo, hi) = try add_content(pools, text)
+    let id = builtin.truncate[u32](pools.operands.len())
+    pools.operands.push(PirOperand { kind: PIR_SYMBOL, type_id: ty, lo: lo, hi: hi })
+    return Ok(id)
+}
+
+fn add_value(pools: PirPools, ty: u32, ssa: u32) -> u32 {
+    let id = builtin.truncate[u32](pools.operands.len())
+    pools.operands.push(PirOperand { kind: PIR_VALUE, type_id: ty, lo: ssa, hi: 0 })
+    return id
+}
+
+fn add_literal(pools: PirPools, ty: u32, text: String) -> Result[u32, PirError] {
+    let (lo, hi) = try add_content(pools, text)
+    let id = builtin.truncate[u32](pools.operands.len())
+    pools.operands.push(PirOperand { kind: PIR_LITERAL, type_id: ty, lo: lo, hi: hi })
+    return Ok(id)
+}
+
+fn build_barrier_module(barrier_op: u16, flags: u16, use_literal_provenance: bool,
+                        same_cfg_targets: bool) -> Result[PirModule, PirError] {
+    let module = try PirModule.create()
+    let pools = module.pools()
+    let sig_ty = try add_type(pools, "(ptr) -> ptr")
+    let ptr_ty = try add_type(pools, "ptr")
+    let fn_sym = try add_symbol(pools, sig_ty, "demo.modal_barrier")
+    let p0_val = add_value(pools, ptr_ty, 0)
+    let lit_addr = try add_literal(pools, ptr_ty, "0x1000")
+    let frozen_val = add_value(pools, ptr_ty, 1)
+    let src_op = if use_literal_provenance { lit_addr } else { p0_val }
+    let ok_bb: u32 = 1
+    let err_bb: u32 = if same_cfg_targets { 1 } else { 2 }
+
+    pools.insts.push(PirInst {
+        opcode: PIR_BLOCK, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE,
+        op0: 0, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE,
+    })
+    pools.insts.push(PirInst {
+        opcode: PIR_PARAM, flags: 0, result_id: 0, type_id: ptr_ty,
+        op0: 0, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE,
+    })
+    pools.insts.push(PirInst {
+        opcode: barrier_op, flags: flags, result_id: 1, type_id: ptr_ty,
+        op0: src_op, op1: ok_bb, op2: err_bb, span_id: PIR_NONE, scope_id: PIR_NONE,
+    })
+    pools.insts.push(PirInst {
+        opcode: PIR_BLOCK, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE,
+        op0: ok_bb, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE,
+    })
+    pools.insts.push(PirInst {
+        opcode: PIR_RETURN, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE,
+        op0: frozen_val, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE,
+    })
+    if !same_cfg_targets {
+        pools.insts.push(PirInst {
+            opcode: PIR_BLOCK, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE,
+            op0: err_bb, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE,
+        })
+        pools.insts.push(PirInst {
+            opcode: PIR_RETURN, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE,
+            op0: p0_val, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE,
+        })
+    }
+    pools.edges.push(PirEdge { from_block: 0, to_block: ok_bb })
+    pools.edges.push(PirEdge { from_block: 0, to_block: err_bb })
+
+    let inst_count = builtin.truncate[u32](pools.insts.len())
+    let edge_count = builtin.truncate[u32](pools.edges.len())
+    pools.pods.push(PirPod {
+        symbol_id: fn_sym, signature_id: sig_ty,
+        insts_start: 0, insts_len: inst_count,
+        spans_start: 0, spans_len: 0,
+        edges_start: 0, edges_len: edge_count,
+        scopes_start: 0, scopes_len: 0,
+        decl_span_id: PIR_NONE, scope_id: PIR_NONE,
+        effect_mask: 0,
+        body_blake3: pir_empty_digest(),
+    })
+    module.store_pools(pools)
+    return Ok(module)
+}
+
+@test
+fn pir_op_freeze_and_thaw_barrier_enum_roundtrip() -> Result[void, PirError] {
+    assert(pir_op_code(PirOp.FreezeBarrier) == PIR_FREEZE_BARRIER)
+    assert(pir_op_code(PirOp.ThawBarrier) == PIR_THAW_BARRIER)
+    assert(try pir_op_from_code(PIR_FREEZE_BARRIER) == PirOp.FreezeBarrier)
+    assert(try pir_op_from_code(PIR_THAW_BARRIER) == PirOp.ThawBarrier)
+    assert(pir_op_from_code(999).is_err())
+    assert(pir_is_modal_barrier(PIR_FREEZE_BARRIER))
+    assert(pir_is_modal_barrier(PIR_THAW_BARRIER))
+    assert(!pir_is_modal_barrier(PIR_COPY))
+    assert(pir_flags_valid(PIR_FREEZE_BARRIER, PIR_BARRIER_EPOCH_FLIP))
+    assert(pir_flags_valid(PIR_THAW_BARRIER, PIR_BARRIER_EPOCH_FLIP | PIR_BARRIER_PROVENANCE_LAUNDER))
+    assert(!pir_flags_valid(PIR_FREEZE_BARRIER, 0))
+    assert(!pir_flags_valid(PIR_COPY, PIR_BARRIER_EPOCH_FLIP))
+    return Ok(void)
+}
+
+@test
+fn pir_freeze_and_thaw_barriers_validate_and_hash_distinctly() -> Result[void, PirError] {
+    let flags = PIR_BARRIER_EPOCH_FLIP | PIR_BARRIER_PROVENANCE_LAUNDER
+    let freeze_mod = try build_barrier_module(PIR_FREEZE_BARRIER, flags, false, false)
+    defer freeze_mod.destroy()
+    try pir_validate(freeze_mod.read_pools())
+    let freeze_hash = try pir_body_blake3(freeze_mod, freeze_mod.read_pools().pods.index_get(0))
+
+    let thaw_mod = try build_barrier_module(PIR_THAW_BARRIER, flags, false, false)
+    defer thaw_mod.destroy()
+    try pir_validate(thaw_mod.read_pools())
+    let thaw_hash = try pir_body_blake3(thaw_mod, thaw_mod.read_pools().pods.index_get(0))
+    assert(!pir_digest_eq(freeze_hash, thaw_hash))
+    return Ok(void)
+}
+
+@test
+fn pir_modal_barrier_validation_rejects_invalid_flags_provenance_and_edges() -> Result[void, PirError] {
+    let m_zero_flags = try build_barrier_module(PIR_FREEZE_BARRIER, 0, false, false)
+    defer m_zero_flags.destroy()
+    assert(pir_validate(m_zero_flags.read_pools()).is_err())
+
+    let m_bad_flags = try build_barrier_module(PIR_THAW_BARRIER, 0x80, false, false)
+    defer m_bad_flags.destroy()
+    assert(pir_validate(m_bad_flags.read_pools()).is_err())
+
+    let m_lit_prov = try build_barrier_module(PIR_FREEZE_BARRIER, PIR_BARRIER_EPOCH_FLIP, true, false)
+    defer m_lit_prov.destroy()
+    assert(pir_validate(m_lit_prov.read_pools()).is_err())
+
+    let m_same_bb = try build_barrier_module(PIR_THAW_BARRIER, PIR_BARRIER_EPOCH_FLIP, false, true)
+    defer m_same_bb.destroy()
+    assert(pir_validate(m_same_bb.read_pools()).is_err())
+    return Ok(void)
+}

@@ -1,0 +1,93 @@
+package kova_stage1
+
+import llvm_ir_analysis
+import std.text.{contains}
+
+@test
+fn llvm23_invariant_load_strict_whitelist() {
+    // Only .rodata globals and dyn Trait vtables are whitelisted.
+    assert(lia_invariant_load_allowed(LiaInvariantLoadKind.RodataGlobal))
+    assert(lia_invariant_load_allowed(LiaInvariantLoadKind.DynVtable))
+    // Thawable containers, mounted heap payloads, stack slots, and unknown loads are strictly forbidden.
+    assert(!lia_invariant_load_allowed(LiaInvariantLoadKind.HeapPayload))
+    assert(!lia_invariant_load_allowed(LiaInvariantLoadKind.ThawablePayload))
+    assert(!lia_invariant_load_allowed(LiaInvariantLoadKind.StackSlot))
+    assert(!lia_invariant_load_allowed(LiaInvariantLoadKind.Unknown))
+}
+
+@test
+fn llvm23_modal_barrier_provenance_and_plan() {
+    assert(lia_provenance_valid(LiaPointerProvenance.LiveBackingPointer))
+    assert(!lia_provenance_valid(LiaPointerProvenance.IntegerAddress))
+    assert(!lia_provenance_valid(LiaPointerProvenance.AllocIdReconstruction))
+    assert(!lia_provenance_valid(LiaPointerProvenance.Unknown))
+
+    let freeze_plan = lia_plan_modal_barrier(
+        LiaModalBarrierKind.Freeze,
+        LiaPointerProvenance.LiveBackingPointer,
+        1,
+    ) catch {
+        panic("freeze plan should succeed for live backing pointer")
+    }
+    assert(freeze_plan.valid)
+    assert(contains(freeze_plan.zero_instruction_asm, "asm sideeffect"))
+    assert(contains(freeze_plan.memory_attr, "memory(argmem: readwrite)"))
+    assert(contains(freeze_plan.alias_scope_domain, "Keel modal epoch 1"))
+
+    let thaw_plan = lia_plan_modal_barrier(
+        LiaModalBarrierKind.Thaw,
+        LiaPointerProvenance.LiveBackingPointer,
+        2,
+    ) catch {
+        panic("thaw plan should succeed for live backing pointer")
+    }
+    assert(thaw_plan.valid)
+    assert(contains(thaw_plan.alias_scope_name, "thaw"))
+
+    // Reject integer address or alloc_id provenance reconstruction.
+    assert(lia_plan_modal_barrier(LiaModalBarrierKind.Freeze, LiaPointerProvenance.IntegerAddress, 3).is_err())
+    assert(lia_plan_modal_barrier(LiaModalBarrierKind.Thaw, LiaPointerProvenance.AllocIdReconstruction, 4).is_err())
+}
+
+@test
+fn llvm23_mvs_readonly_captures_none_attrs() {
+    let contract = lia_mvs_param_contract(LiaMvsParam {
+        borrowed: true,
+        borrowed_readonly: true,
+        is_slice: true,
+        is_slice_mut: false,
+        escapes: false,
+        alignment: 8,
+        dereferenceable_bytes: 16,
+    })
+    let attrs = lia_mvs_llvm23_param_attrs(contract)
+    assert(contains(attrs, "readonly"))
+    assert(contains(attrs, "captures(none)"))
+    assert(contains(attrs, "nonnull"))
+}
+
+@test
+fn llvm23_ir_audit_catches_illegal_invariant_and_c_tbaa() {
+    let clean_ir =
+        "  %fn = load ptr, ptr %vtable.slot, align 8, !invariant.load !0, !tbaa !3\n" +
+        "!3 = !{!4, !4, i64 0}\n" +
+        "!4 = !{!\"byte access\", !5, i64 0}\n"
+    let clean = lia_audit_llvm_ir(clean_ir)
+    assert(!clean.has_illegal_invariant_load)
+    assert(!clean.has_unpaired_invariant_intrinsic)
+    assert(!clean.has_structured_c_tbaa)
+    assert(clean.uses_only_byte_tbaa)
+
+    let bad_inv_ir = "  %x = load i64, ptr %buf.data, align 8, !invariant.load !0\n"
+    assert(lia_audit_llvm_ir(bad_inv_ir).has_illegal_invariant_load)
+
+    let bad_end_ir = "  call void @llvm.invariant.end.p0(ptr %tok, i64 8, ptr %buf.data)\n"
+    assert(lia_audit_llvm_ir(bad_end_ir).has_unpaired_invariant_intrinsic)
+
+    let bad_tbaa_ir =
+        "  %x = load i64, ptr %p, align 8, !tbaa !1\n" +
+        "!0 = !{!\"Simple C/C++ TBAA\"}\n"
+    let bad_tbaa = lia_audit_llvm_ir(bad_tbaa_ir)
+    assert(bad_tbaa.has_structured_c_tbaa)
+    assert(!bad_tbaa.uses_only_byte_tbaa)
+}
