@@ -1,6 +1,8 @@
 """Exercise the generated index, native lookup, and the published examples."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -963,6 +966,34 @@ class KovaQueryTests(unittest.TestCase):
     def compiler_env():
         return dict(os.environ, KOVA_STD_DIR=str(ROOT / "std"), KEEL_STD_DIR=str(ROOT / "std"),
                     KEEL_INSTALLED_ROOT=str(ROOT))
+
+    def test_index_publication_rejects_a_nonexistent_example_method(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "compiler").mkdir()
+            shutil.copy(ROOT / "compiler/kova_s1.kova", root / "compiler/kova_s1.kova")
+            rows = {"d:std.collections": [{"symbol": "std.collections.Vec", "module": "std.collections",
+                                          "kind": "struct", "stability": "stable"}]}
+            examples = {("import std.collections.{Vec}",
+                         "let v = Vec[i64].new(); defer v.drop(); v.missing_query_example()")}
+            argv = ["generate_std_query_index.py", "--root", str(root)]
+            out = root / "index"
+            errors = io.StringIO()
+            verify = generator.verify_doc_examples
+            with patch.object(generator, "build_rows", return_value=(rows, examples)), \
+                    patch.object(generator, "verify_doc_examples",
+                                 side_effect=lambda _, compiler, data: verify(ROOT, compiler, data)):
+                with patch.object(sys, "argv", [*argv, "--update-fingerprints"]):
+                    generator.main()
+                with patch.object(sys, "argv", [*argv, "--out", str(out / INDEX_NAME),
+                                               "--doc-examples", str(out / EXAMPLES_NAME),
+                                               "--compiler", str(BIN)]), redirect_stderr(errors):
+                    with self.assertRaises(SystemExit) as failed:
+                        generator.main()
+            self.assertEqual(failed.exception.code, 2)
+            self.assertIn("E0201", errors.getvalue())
+            self.assertIn("missing_query_example", errors.getvalue())
+            self.assertFalse(out.exists())
 
     def test_published_examples_pass_native_doc_runner(self):
         # The native runner checks each module in a separate compiler process.

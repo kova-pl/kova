@@ -2225,13 +2225,14 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
 add_custom_command(OUTPUT "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}"
     COMMAND "${Python3_EXECUTABLE}" -B "${_kova_query_script}"
         --out "${_kova_query_index}" --doc-examples "${_kova_query_examples}"
-    DEPENDS "${_kova_query_script}" ${_kova_query_inputs}
+        --compiler "${_keel_stage1_exe}"
+    DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} "${_kova_query_script}" ${_kova_query_inputs}
         scripts/std_visibility.py scripts/generate_std_capability_index.py scripts/audit_std_core_boundaries.py
         contracts/std_core_manifest.json compiler/kova_s1.kova compiler/parser.kova compiler/query_fingerprints.kova
         compiler/diagnostics/registry.kova scripts/check_diagnostic_registry.py
         "${CMAKE_CURRENT_BINARY_DIR}/kova_std_query_sources.txt"
     VERBATIM
-    COMMENT "Generating the offline std query index and doc-tests")
+    COMMENT "Generating the offline std query index and compile-checking its examples")
 add_custom_target(std-query-index DEPENDS "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}")
 add_dependencies(kova std-query-index)
 install(FILES "${_kova_query_index}" "${_kova_query_recipes}" "${_kova_query_examples}" DESTINATION index)

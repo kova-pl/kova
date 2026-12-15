@@ -6,8 +6,11 @@ from math import log
 from dataclasses import dataclass, replace
 import struct
 import json
+import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import tempfile
 
 from std_visibility import PRIVATE_STD
@@ -890,6 +893,38 @@ def doc_examples(examples):
     return ("\n///\n".join(blocks) + "\n").encode()
 
 
+def verify_doc_examples(root, compiler, data):
+    fences = data.count(b"/// ```kova,no_run\n")
+    expected = f"doc-test result: ok. {fences} passed; 0 failed; 0 ignored"
+    with tempfile.TemporaryDirectory(prefix="kova-query-doc-") as directory:
+        compiler = compiler.resolve()
+        if not compiler.is_relative_to(root):
+            # Bundled annotation privileges follow the executable's SDK.
+            sdk = Path(directory) / "sdk"
+            (sdk / "bin").mkdir(parents=True)
+            for name in ("std", "core", "runtime", "x"):
+                shutil.copytree(root / name, sdk / name)
+            for library in compiler.parent.glob("*keel_llvm_bridge*"):
+                if library.suffix in {".dll", ".dylib", ".so"}:
+                    shutil.copy2(library, sdk / "bin")
+            compiler = Path(shutil.copy2(compiler, sdk / "bin"))
+            root = sdk
+        env = dict(os.environ, KOVA_STD_DIR=str(root / "std"), KEEL_STD_DIR=str(root / "std"),
+                   KEEL_INSTALLED_ROOT=str(root), KEEL_SOURCE_ROOT=str(root))
+        source = Path(directory) / "std_query_examples.kova"
+        source.write_bytes(data)
+        compiler = str(compiler)
+        check = subprocess.run([compiler, "test", "--doc", str(source), "--compiler", compiler],
+                               cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, encoding="utf-8", errors="replace")
+    lines = check.stdout.splitlines()
+    if check.returncode or not fences or not lines or lines[-1] != expected:
+        # Keep diagnostics for early failures even when many later fences pass.
+        diagnostics = [line for line in lines if not (line.startswith("test ") and line.endswith(" ... ok"))]
+        raise ValueError("Indexed examples failed compilation\n" + "\n".join(diagnostics[-80:]))
+    print(expected)
+
+
 def publish(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as output:
@@ -906,11 +941,18 @@ def publish(path, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
-    parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--doc-examples", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--doc-examples", type=Path)
+    parser.add_argument("--compiler", type=Path, help="Stage-1 compiler required when publishing indexes")
     parser.add_argument("--update-fingerprints", action="store_true",
                         help="refresh the checked-in compiler constants after changing the SDK surface")
     args = parser.parse_args()
+    publishing = args.out is not None or args.doc_examples is not None
+    if publishing and not (args.out and args.doc_examples and args.compiler):
+        parser.error("publishing requires --out, --doc-examples and --compiler")
+    if not publishing and not args.update_fingerprints:
+        parser.error("specify outputs to publish or use --update-fingerprints alone")
+    args.root = args.root.resolve()
     version = VERSION.search((args.root / "compiler/kova_s1.kova").read_text(encoding="utf-8"))
     if not version:
         raise ValueError("Cannot bind the query index to the Stage-1 compiler version")
@@ -930,13 +972,21 @@ def main():
         f'pub const QUERY_SYMBOLS: String = "{surface}"\n'
         f'pub const QUERY_RECIPES: String = "{json.loads(recipes)["fingerprint"]}"\n'
     )
+    if not args.update_fingerprints and constants.read_text(encoding="utf-8") != expected:
+        parser.error("stale compiler/query_fingerprints.kova, rerun with --update-fingerprints alone")
+    if publishing:
+        data = doc_examples(examples)
+        try:
+            verify_doc_examples(args.root, args.compiler, data)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     if args.update_fingerprints:
         publish(constants, expected.encode())
-    elif constants.read_text(encoding="utf-8") != expected:
-        parser.error("stale compiler/query_fingerprints.kova, rerun this command with --update-fingerprints")
+    if not publishing:
+        return
     publish(args.out.with_name("std_query_recipes.index"), recipes)
     publish(args.out, symbols)
-    publish(args.doc_examples, doc_examples(examples))
+    publish(args.doc_examples, data)
 
 
 if __name__ == "__main__":
