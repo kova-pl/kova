@@ -2,67 +2,16 @@ package kova_stage1
 
 import v2_contracts
 import v2_program
-import std.text.{byte_at, byte_len}
-import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
-import stage1.pir.pir_model.{PIR_LITERAL, PIR_SYMBOL, PIR_TYPE, PIR_VALUE, PirOperand, PirReadPools}
+import v2_verify
+import stage1.pir.pir_publish.{pir_eval_closed_i64}
 
-// This is a deliberately narrow proof by inspection of a closed PIR program.
-// It establishes that the sole no-argument i64 function `main` returns its encoded i64 constant,
-// without executing calls, memory operations, arithmetic, or branches. It does
-// not prove frontend correctness, backend correctness, termination of other
-// programs, or any user-specified contracts. Unsupported programs fail closed.
-fn v2_formal_content_is(pools: PirReadPools, operand: PirOperand, expected: String) -> bool {
-    let start = builtin.to[i64](operand.lo)
-    let end = start + builtin.to[i64](operand.hi)
-    if end < start || end - start != byte_len(expected) || end > pools.content.len() { return false }
-    for i in 0..byte_len(expected) {
-        if pools.content.at(start + i) != Some(builtin.truncate[u8](byte_at(expected, i))) { return false }
-    }
-    return true
-}
-
+// A closed expression has one possible execution. Check the target-bound
+// identity and establish a defined signed result, including every intermediate
+// operation. This obligation says nothing about unmodeled programs or codegen.
 fn v2_formal_verify(program: Stage1VerifiedProgram, config: V2CodegenConfig) -> Result[i64, String] {
-    // Config is intentionally irrelevant to this PIR-level property.
-    let _config = config
-    if !program.pir.is_publishable() { return Err("formal: PIR is not verified") }
-    let pools = program.pir.read_pools()
-    if pools.pods.len() != 1 || pools.insts.len() != 2 || pools.operands.len() != 5 || pools.edges.len() != 0 {
-        return Err("formal: unsupported program shape")
+    try v2_check_program(program, config)
+    let _result = pir_eval_closed_i64(program.pir.read_pools()) catch {
+        return Err("formal: undefined or unsupported closed i64 computation")
     }
-    let pod = pools.pods.index_get(0)
-    if pod.symbol_id != 2 || pod.signature_id != 1 || pod.insts_start != 0 || pod.insts_len != 2 || pod.edges_len != 0 || pod.effect_mask != 0 {
-        return Err("formal: unsupported function")
-    }
-    let ty = pools.operands.index_get(0)
-    let sig = pools.operands.index_get(1)
-    let symbol = pools.operands.index_get(2)
-    let literal = pools.operands.index_get(3)
-    let value = pools.operands.index_get(4)
-    if ty.kind != PIR_TYPE || sig.kind != PIR_TYPE || symbol.kind != PIR_SYMBOL || symbol.type_id != 1 ||
-       literal.kind != PIR_LITERAL || literal.type_id != 0 || value.kind != PIR_VALUE || value.type_id != 0 || value.lo != 0 || value.hi != 0 {
-        return Err("formal: unsupported operands")
-    }
-    if !v2_formal_content_is(pools, ty, "i64") || !v2_formal_content_is(pools, sig, "fn()->i64") || !v2_formal_content_is(pools, symbol, "main") {
-        return Err("formal: unsupported signature")
-    }
-    let start = builtin.to[i64](literal.lo)
-    let end = start + builtin.to[i64](literal.hi)
-    if end < start || end - start != 8 || end > pools.content.len() {
-        return Err("formal: unsupported literal")
-    }
-    let mut bits: u64 = 0
-    for i in 0..8 {
-        let byte = pools.content.at(start + i) ?? { return Err("formal: invalid literal range") }
-        bits = bits | (builtin.to[u64](byte) << builtin.bitcast[u64](i * 8))
-    }
-    // Every 64-bit pattern denotes an i64; preserve the sign bit unchanged.
-    let _constant_value = builtin.bitcast[i64](bits)
-    let constant = pools.insts.index_get(0)
-    let ret = pools.insts.index_get(1)
-    if constant.opcode != PIR_CONST || constant.result_id != 0 || constant.type_id != 0 || constant.op0 != 3 ||
-       ret.opcode != PIR_RETURN || ret.op0 != 4 {
-        return Err("formal: unsupported instructions")
-    }
-    // One obligation: the only observable result of main is the decoded i64 constant.
     return Ok(1)
 }

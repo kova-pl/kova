@@ -5,10 +5,7 @@ import v2_program
 import v2_verify
 import v2_artifact
 import host_codegen_driver.{hcd_write_atomic}
-import stage1.pir.pir_model.{PIR_LITERAL, PIR_VALUE}
-import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
-import stage1.pir.pir_bytes.{pir_read_word}
-import stage1.pir.pir_verify_scc.{pir_symbol}
+import stage1.pir.pir_publish.{pir_eval_closed_i64}
 import stage1.opt.elf64_direct_writer.{
     ELF_FUNC, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbol,
     binary_buffer, binary_le, build_elf64_relocatable,
@@ -16,8 +13,8 @@ import stage1.opt.elf64_direct_writer.{
 import stage1.opt.coff_x86_64_writer.{CoffUnwindFn, build_coff_x86_64_relocatable}
 import std.collections.{Vec}
 
-// This first native profile deliberately accepts only one i64 constant return.
-// The verified PIR remains the sole source of executable code.
+// Evaluate closed SSA directly from the verified program. This folds all
+// supported arithmetic into one immediate without a machine stack frame.
 fn v2_direct_constant(program: Stage1VerifiedProgram, config: V2CodegenConfig) -> Result[u64, String] {
     try v2_check_program(program, config)
     if config.target != "x86_64-unknown-linux-gnu" && config.target != "x86_64-pc-windows-msvc" {
@@ -41,29 +38,10 @@ fn v2_direct_constant(program: Stage1VerifiedProgram, config: V2CodegenConfig) -
     if result < 0 || result >= abi.types.len() || abi.types.index_get(result).kind != "i64" {
         return Err("unsupported: Direct main must return i64")
     }
-    let pools = program.pir.read_pools()
-    if pools.pods.len() != 1 { return Err("unsupported: Direct requires one PIR pod") }
-    let pod = pools.pods.index_get(0)
-    let name = pir_symbol(pools, pod.symbol_id) catch { return Err("invalid PIR function symbol") }
-    if name != "main" || pod.insts_len != 2 || pod.edges_len != 0 || pod.scopes_len != 0 {
-        return Err("unsupported: Direct requires a constant-return PIR body")
+    let value = pir_eval_closed_i64(program.pir.read_pools()) catch {
+        return Err("invalid closed Direct PIR computation")
     }
-    let start = builtin.to[i64](pod.insts_start)
-    let constant = pools.insts.get(start) ?? { return Err("invalid PIR instruction range") }
-    let ret = pools.insts.get(start + 1) ?? { return Err("invalid PIR instruction range") }
-    if constant.opcode != PIR_CONST || ret.opcode != PIR_RETURN ||
-        constant.type_id != 0 || constant.result_id != 0 {
-        return Err("unsupported: Direct requires a constant return")
-    }
-    let literal = pools.operands.get(builtin.to[i64](constant.op0)) ?? { return Err("invalid PIR literal") }
-    let value = pools.operands.get(builtin.to[i64](ret.op0)) ?? { return Err("invalid PIR return") }
-    if literal.kind != PIR_LITERAL || literal.hi != 8 || value.kind != PIR_VALUE ||
-        value.lo != constant.result_id || value.hi != 0 || value.type_id != constant.type_id || literal.type_id != constant.type_id {
-        return Err("unsupported: Direct requires an i64 constant return")
-    }
-    let offset = builtin.to[i64](literal.lo)
-    if offset < 0 || offset > pools.content.len() - 8 { return Err("invalid PIR literal range") }
-    return Ok(pir_read_word(pools.content.byte_string(), offset, 8))
+    return Ok(builtin.bitcast[u64](value))
 }
 
 fn v2_direct_support(program: Stage1VerifiedProgram, config: V2CodegenConfig) -> Result[void, String] {
