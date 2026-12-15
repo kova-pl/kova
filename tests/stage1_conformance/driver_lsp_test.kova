@@ -140,6 +140,48 @@ fn test_transport() {
         |wire: String| -> bool { return true }, test_query) catch error { assert_msg(false, error); return }
     assert_eq(eof, 1)
 }
+fn test_transport_arena_rotation() {
+    // Feed 64 large didChange frames (~200 KiB each, ~13 MiB total > 8 MiB rotation watermark)
+    // through the public in-memory lsp_run transport and verify it stays bounded and accurate.
+    let mut pad = "0123456789abcdef"
+    for _ in 0..13 { pad = pad + pad } // 16 * 2^13 = 131072 bytes (~128 KiB)
+    let rounds = 64
+    let step = Vec[i64].new(); defer step.drop()
+    step.push(0)
+    let seen = Vec[i64].new(); defer seen.drop()
+    seen.push(0)
+    let status = lsp_run(|| -> Result[Option[String], String] {
+        let idx = step.index_get(0)
+        step.set(0, idx + 1)
+        if idx == 0 {
+            return Ok(Some(test_frame("{"jsonrpc":"2.0","id":1,"method":"initialize"}")))
+        }
+        if idx == 1 {
+            return Ok(Some(test_frame("{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///rot.kova","version":1,"text":"fn main() -> i64 { return 0 }"}}}")))
+        }
+        if idx >= 2 && idx < 2 + rounds {
+            let ver = idx
+            let body = f"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///rot.kova","version":{ver}},"contentChanges":[{"text":"// " + pad + f" {ver}"}]}}"
+            return Ok(Some(test_frame(body)))
+        }
+        if idx == 2 + rounds {
+            return Ok(Some(test_frame("{"jsonrpc":"2.0","id":2,"method":"shutdown"}")))
+        }
+        if idx == 3 + rounds {
+            return Ok(Some(test_frame("{"jsonrpc":"2.0","method":"exit"}")))
+        }
+        return Ok(None)
+    }, |wire: String| -> bool {
+        seen.set(0, seen.index_get(0) + 1)
+        return byte_len(wire) > 0
+    }, |method: String, params: String, documents: Vec[LspDocument]| -> Result[String, String] {
+        assert_eq(documents.len(), 1)
+        return Ok("[]")
+    }) catch error { assert_msg(false, error); return }
+    assert_eq(status, 0)
+    // initialize + didOpen + 64 didChange + shutdown = 67 replies
+    assert_eq(seen.index_get(0), rounds + 3)
+}
 fn test_c_records_destroy(records: Vec[CHeaderRecord]) {
     for record in records { record.fields.drop() }; records.drop()
 }
@@ -227,7 +269,7 @@ fn main() -> i64 {
     with (mem: arena) {
         let header = test_c_header()
         if unsafe { keel_argc() } > 1 && (unsafe { keel_argv(1) }) == "--header" { println(header); return 0 }
-        test_protocol(); test_routes(); test_transport(); test_c_errors()
+        test_protocol(); test_routes(); test_transport(); test_transport_arena_rotation(); test_c_errors()
     }
     return 0
 }

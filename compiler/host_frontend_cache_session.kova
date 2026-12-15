@@ -21,7 +21,8 @@ import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.fmt.{Buf}
 import runtime_abi
-import std.text.{contains, ends_with, find_byte_offset, split_vec, starts_with}
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{byte_at, byte_len, contains, ends_with, find_byte_offset, split_vec, starts_with}
 import host_frontend_cache_inputs
 import host_frontend_cache_entry
 
@@ -944,37 +945,63 @@ fn hfc_unused_changes(session: HfcSession, entry: HfcEntry, patch: HfcPatch, pkg
                       unused: HashSet[String]) -> bool {
     if !session.inputs.snapshot.enabled || session.patches.len() != 1 || pkg.projection == "" { return false }
     let current = session.projections.get(patch.file.id) ?? { return false }
-    let before = split_vec(pkg.projection, "\n")
-    let after = split_vec(current, "\n")
-    defer before.drop()
-    defer after.drop()
-    if before.len() < 3 || before.len() != after.len() || before.index_get(0) != after.index_get(0) { return false }
-    for i in 1..before.len() {
-        let row = before.index_get(i)
-        if row == after.index_get(i) { continue }
-        let space = find_byte_offset(row, " ", 0) ?? { return false }
-        if space == 0 { return false }
-        let name = build_str_slice(row, 0, space)
-        if !starts_with(after.index_get(i), name + " ") || hfc_strings_have(entry.shadowed, name) { return false }
-        let _inserted = unused.insert(name)
-    }
-    if unused.len() == 0 { return false }
     for dependency in session.inputs.dependencies {
         if starts_with(dependency.id, "@overlay/") { return false }
     }
-
-    // A spelling in any unchanged source may have resolved to this export,
-    // including an explicit import or a negative lookup before fallback.
-    // Metadata inputs and virtual sources can conceal such spellings.
-    for id in entry.loaded {
-        if id == patch.file.id { continue }
-        let path = session.inputs.paths.get(id) ?? { return false }
-        if !hfc_source_text_name(path) { return false }
-        let source = hfc_read_text(path, HFC_INPUT_LIMIT) catch { return false }
-        for i in 0..unused.len() {
-            if contains(source, unused.iter_get(i)) { return false }
+    let scratch = ArenaMgr.create(ByteSize.b(67108864))
+    let matched: Option[Vec[String]] = with (mem: scratch) {
+        let before = split_vec(pkg.projection, "\n")
+        let after = split_vec(current, "\n")
+        defer before.drop()
+        defer after.drop()
+        let mut ok = !(before.len() < 3 || before.len() != after.len() || before.index_get(0) != after.index_get(0))
+        let local_unused = HashSet[String].create()
+        defer local_unused.drop()
+        if ok {
+            for i in 1..before.len() {
+                let row = before.index_get(i)
+                let after_row = after.index_get(i)
+                if row == after_row { continue }
+                let Some(space) = find_byte_offset(row, " ", 0) else { ok = false; break }
+                if space == 0 { ok = false; break }
+                let name = build_str_slice(row, 0, space)
+                if byte_len(after_row) <= space || byte_at(after_row, space) != 32 ||
+                    !starts_with(after_row, name) || hfc_strings_have(entry.shadowed, name) {
+                    ok = false
+                    break
+                }
+                let _inserted = local_unused.insert(name)
+            }
         }
+        if ok && local_unused.len() == 0 { ok = false }
+        if ok {
+            // A spelling in any unchanged source may have resolved to this export,
+            // including an explicit import or a negative lookup before fallback.
+            // Metadata inputs and virtual sources can conceal such spellings.
+            for id in entry.loaded {
+                if id == patch.file.id { continue }
+                let Some(path) = session.inputs.paths.get(id) else { ok = false; break }
+                if !hfc_source_text_name(path) { ok = false; break }
+                let source = hfc_read_text(path, HFC_INPUT_LIMIT) catch { ok = false; break }
+                for i in 0..local_unused.len() {
+                    if contains(source, local_unused.iter_get(i)) { ok = false; break }
+                }
+                if !ok { break }
+            }
+        }
+        let mut result: Option[Vec[String]] = None
+        if ok {
+            let names = Vec[String].new()
+            for i in 0..local_unused.len() { names.push(local_unused.iter_get(i)) }
+            result = Some(scratch.evacuate(names))
+            names.drop()
+        }
+        result
     }
+    scratch.destroy()
+    let Some(names) = matched else { return false }
+    for name in names { let _inserted = unused.insert(name) }
+    names.drop()
     return true
 }
 
