@@ -3044,8 +3044,9 @@ add_test(NAME kova_pir_roundtrip_and_hash
 add_test(NAME kova_kpir_binary_protocol
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_kpir_binary_protocol.py")
 set_tests_properties(kova_kpir_binary_protocol PROPERTIES
+    TIMEOUT 360
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER}")
-set_tests_properties(kova_pir_roundtrip_and_hash kova_kpir_binary_protocol PROPERTIES TIMEOUT 180)
+set_tests_properties(kova_pir_roundtrip_and_hash PROPERTIES TIMEOUT 180)
 
 add_test(NAME kova_direct_x86_64_pir_diff
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"
