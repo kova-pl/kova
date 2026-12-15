@@ -205,6 +205,41 @@ class KovaPatchCasTest(unittest.TestCase):
             self.assertEqual(r3["error_code"], "CAS_CONTRACT_HASH_MISMATCH")
             self.assertEqual(r3["actual_contract_hash"], ent["contract_hash"])
 
+    def test_cli_and_json_require_body_hash(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "required_hash.kova"
+            request = Path(tmp) / "request.json"
+            original = "package main\n\nfn main() -> i64 { return 1 }\n"
+            replacement = "{ return 2 }"
+
+            for transport in ("cli", "json"):
+                src.write_text(original, encoding="utf-8")
+                body_hash = self.inspect_symbol(src, "main")["body_hash"]
+                for expected in (None, "", body_hash):
+                    with self.subTest(transport=transport, expected=expected):
+                        if transport == "cli":
+                            args = ["patch", str(src), "--symbol", "main", "--body", replacement]
+                            if expected is not None:
+                                args += ["--expected-body-hash", expected]
+                        else:
+                            payload = {"file": str(src), "symbol": "main", "mode": "body",
+                                       "replacement": replacement}
+                            if expected is not None:
+                                payload["expected_body_hash"] = expected
+                            request.write_text(json.dumps(payload), encoding="utf-8")
+                            args = ["patch", "--request", str(request)]
+                        proc = run_kova(args)
+                        result = parse_json_stdout(proc)
+                        if not expected:
+                            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+                            self.assertEqual(result["error_code"], "EXPECTED_BODY_HASH_REQUIRED")
+                            self.assertEqual(src.read_text(encoding="utf-8"), original)
+                        else:
+                            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                            self.assertEqual(result["status"], "applied")
+                            self.assertEqual(src.read_text(encoding="utf-8"),
+                                             original.replace("{ return 1 }", replacement))
+
     def test_dual_agent_concurrent_disjoint_and_same_entity(self):
         with tempfile.TemporaryDirectory() as tmp:
             temp_dirs = [Path(tmp) / name for name in ("agent-a", "agent-b")]
