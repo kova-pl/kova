@@ -210,7 +210,7 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
                 // needs, so the frontend arena can retire before verification.
                 if let Some(plan) = plans.pop() { plans.push(frontend_arena.evacuate(plan)) }
                 if let Some(snapshot) = capture.pop() { capture.push(frontend_arena.evacuate(snapshot)) }
-                host_snapshot_loaded_sources_into(project, loaded_buf) && status != ""
+                host_snapshot_loaded_sources_into(project, loaded_buf) && status.success
             }
             host_reset_loaded_sources(project)
             frontend_arena.destroy()
@@ -256,7 +256,7 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
                  cache_open: i64, patch_diagnostics: i64, check_result_only: bool,
-                 todos: Option[Vec[TestTodoCase]]) -> String {
+                 todos: Option[Vec[TestTodoCase]]) -> FrontCompileResult {
     let mut st: CompilerState = st_new_with_todos(testing, todos)
     defer st_free(st)
     state_set_agent_test(st, flag(testing && unsafe { keel_env_get(AGENT_TEST_DIAGNOSTICS_ENV) } != "" &&
@@ -313,11 +313,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         if error_count(st) == 0 {
             if opts.syntax_only {
                 check_succeeded = true
-                if !check_result_only { kir = "syntax checked" }
             }
             else if opts.check_without_kir {
                 check_succeeded = stage1_compile_check(st, starts, in_path, opts, timings, true)
-                if check_succeeded && !check_result_only { kir = "checked" }
             }
             else { kir = compile_program_to_kir(st, starts, timings, check_result_only, opts.build_timings) }
         }
@@ -337,7 +335,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         if let Some(capture) = opts.check_capture {
             capture.push(check_diagnostic_snapshot(st, in_path, success, false))
         }
-        return if error_count(st) == 0 && success { "checked" } else { "" }
+        return FrontCompileResult { success: error_count(st) == 0 && success, kir: "" }
     }
     if !opts.check_without_kir && error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
         if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { kir = "" }
@@ -352,12 +350,12 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         while diagnostic < svec_len(diagnostic_bag_of(st).diagnostic_strings) {
             if str_eq(svec_get(diagnostic_bag_of(st).diagnostic_strings, diagnostic + 1), "E9901") {
                 stage1_write_diagnostics(opts, diagnostic_json(st, in_path))
-                return ""
+                return FrontCompileResult { success: false, kir: "" }
             }
             diagnostic += 4
         }
     }
-    if patching && (error_count(st) != 0 || str_eq(kir, "")) {
+    if patching && (error_count(st) != 0 || (!check_succeeded && str_eq(kir, ""))) {
         // Patch-mode metadata can omit imports that the full program needs.
         // Discard the patch attempt (including its diagnostics), disable patch
         // mode, and retry from the original entry before reporting anything.
@@ -372,9 +370,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     } else if !patching && (emit_success_json || (opts.json_diagnostics && error_count(st) != 0)) {
         stage1_write_diagnostics(opts, diagnostic_json(st, in_path))
     }
-    if error_count(st) != 0 { return "" }
+    if error_count(st) != 0 { return FrontCompileResult { success: false, kir: "" } }
     if opts.header_path != "" && !opts.syntax_only && kir != "" {
-        stage1_emit_c_header(st, kir, opts.header_path) catch error { cli_error(error); return "" }
+        stage1_emit_c_header(st, kir, opts.header_path) catch error { cli_error(error); return FrontCompileResult { success: false, kir: "" } }
     }
     if !opts.syntax_only && kir != "" {
         if patching {
@@ -436,7 +434,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         (str_eq(opts.wasm_chunks, "layered") || opts.wasm_trace) {
         kir = kir + wasm_package_contracts(st)
     }
-    return kir
+    return FrontCompileResult { success: check_succeeded || kir != "", kir: kir }
 }
 
 fn shared_library_filename(input: String) -> String {
@@ -668,18 +666,18 @@ fn stage1_copy_test_manifest(source: Vec[TestTodoCase], output: Vec[TestTodoCase
 
 @allow(W1210, reason: "Frontend scratch scales with the package and retires after copying KIR")
 fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: CliOptions,
-                            timings: i64, cache_open: i64, todos: Vec[TestTodoCase]) -> String {
-    let mut kir_buf = Bytes.try_with_capacity(0) catch { return "" }
+                            timings: i64, cache_open: i64, todos: Vec[TestTodoCase]) -> FrontCompileResult {
+    let mut kir_buf = Bytes.try_with_capacity(0) catch { return FrontCompileResult { success: false, kir: "" } }
     defer kir_buf.drop()
-    let mut loaded_buf = Bytes.try_with_capacity(0) catch { return "" }
+    let mut loaded_buf = Bytes.try_with_capacity(0) catch { return FrontCompileResult { success: false, kir: "" } }
     defer loaded_buf.drop()
     let frontend_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
     let pending = with (mem: frontend_arena) { Vec[TestTodoCase].new() }
     let copy_ok = with (mem: frontend_arena) {
         let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(pending))
-        let mut ok_append = emitted != ""
+        let mut ok_append = emitted.success
         if ok_append {
-            kir_buf.append_str(emitted) catch { ok_append = false }
+            kir_buf.append_str(emitted.kir) catch { ok_append = false }
         }
         if !host_snapshot_loaded_sources_into(project, loaded_buf) { ok_append = false }
         if cache_open != 0 {
@@ -692,8 +690,9 @@ fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: Cl
     if copy_ok { stage1_copy_test_manifest(pending, todos) }
     frontend_arena.destroy()
     stage1_restore_loaded_sources(project, loaded_buf)
-    if !copy_ok { return "" }
-    return (kir_buf.to_str() catch { return "" }) + ""
+    if !copy_ok { return FrontCompileResult { success: false, kir: "" } }
+    let kir = (kir_buf.to_str() catch { return FrontCompileResult { success: false, kir: "" } }) + ""
+    return FrontCompileResult { success: true, kir: kir }
 }
 
 // Select an input representation only. Validation happens after lowering.
@@ -915,7 +914,7 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
     let pending = with (mem: scratch) { Vec[TestTodoCase].new() }
     let ok = with (mem: scratch) {
         let emitted = compile_input(input, project, testing, typed, timings, 0, 0, false, Some(pending))
-        emitted != "" && host_snapshot_loaded_sources_into(project, loaded)
+        emitted.success && host_snapshot_loaded_sources_into(project, loaded)
     }
     host_reset_loaded_sources(project)
     if ok { stage1_copy_test_manifest(pending, todos) }
@@ -1014,14 +1013,17 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode(opts.frontend) } } else { 0 }
     let todos = Vec[TestTodoCase].new()
     defer todos.drop()
-    let kir = if cache_mode == 1 {
+    let compiled = if cache_mode == 1 {
         capture_frontend_timings(opts.frontend, timings)
-        unsafe { host_frontend_kir(opts.frontend) }
+        let cached = unsafe { host_frontend_kir(opts.frontend) }
+        FrontCompileResult { success: cached != "", kir: cached }
     } else {
         stage1_compile_fresh_kir(input, project, testing, opts, timings, cache_open, todos)
     }
-    if str_eq(kir, "") { return 1 }
+    if !compiled.success { return 1 }
     if opts.syntax_only { return 0 }
+    let kir = compiled.kir
+    if str_eq(kir, "") { return 1 }
     if contains(kir, "\nATTR fn $tls.") {
         if opts.backend == "direct-strict" {
             cli_error("`@thread_local` requires the LLVM backend")
@@ -1412,7 +1414,8 @@ fn stage1_build_artifact(parent: Option[HfcScope], input: String, project: i64, 
         frontend.gc_queue = hfc_gc_queue(parent)
         let mut options = opts
         options.frontend = Some(frontend)
-        return compile_input(input, project, testing != 0, options, 0, 0, 0, false, None)
+        let result = compile_input(input, project, testing != 0, options, 0, 0, 0, false, None)
+        return result.kir
     })
 }
 
