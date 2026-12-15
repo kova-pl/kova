@@ -163,7 +163,9 @@ def configure_private_temp(
 
     parent = Path(parent_text).expanduser().resolve()
     parent.mkdir(parents=True, exist_ok=True)
-    private = tempfile.TemporaryDirectory(prefix="keel-unittest-shard-", dir=parent)
+    private = tempfile.TemporaryDirectory(
+        prefix="keel-unittest-shard-", dir=parent, ignore_cleanup_errors=(os.name == "nt")
+    )
     private_path = Path(private.name).resolve()
     for name in ("TMPDIR", "TMP", "TEMP"):
         os.environ[name] = str(private_path)

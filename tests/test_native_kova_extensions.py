@@ -394,7 +394,9 @@ def wasm(compiler, env, work):
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory(prefix="kova-native-extensions-") as directory:
+    with TemporaryDirectory(
+        prefix="kova-native-extensions-", ignore_cleanup_errors=(os.name == "nt")
+    ) as directory:
         work = Path(directory).resolve()
         env = stage_distribution(work)
         compiler = stage_distribution_compiler(Path(sys.argv[1]).resolve(), work / "distribution")

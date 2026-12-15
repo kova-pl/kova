@@ -636,7 +636,9 @@ def main():
 
     os.environ.setdefault("KEEL_BACKEND_RSP", str(compiler.with_name("keel_backend_libs.rsp")))
 
-    with TemporaryDirectory(prefix="keel-llvm-perf-") as directory:
+    with TemporaryDirectory(
+        prefix="keel-llvm-perf-", ignore_cleanup_errors=(os.name == "nt")
+    ) as directory:
         work = Path(directory)
         os.environ["KEEL_CACHE_DIR"] = str(work / "cache")
         probe = build_probe(compiler, work, KIR_PROBE)

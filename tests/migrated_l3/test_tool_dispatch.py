@@ -160,7 +160,9 @@ class ToolDispatchTests(unittest.TestCase):
         cls.compiler = compiler
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="keel-tool-dispatch-")
+        self.temporary = tempfile.TemporaryDirectory(
+            prefix="keel-tool-dispatch-", ignore_cleanup_errors=(os.name == "nt")
+        )
         self.addCleanup(self.temporary.cleanup)
         self.work = Path(self.temporary.name).resolve()
         python = Path(sys.executable)

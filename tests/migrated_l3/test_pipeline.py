@@ -56,7 +56,9 @@ def read(path: Path) -> str:
 class Case(unittest.TestCase):
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory(prefix='keel-pipeline-py-')
+        self.tmp = tempfile.TemporaryDirectory(
+            prefix='keel-pipeline-py-', ignore_cleanup_errors=(os.name == "nt")
+        )
         self.work = Path(self.tmp.name)
         self.source_dir = self.work
         self.executable = compiler()

@@ -85,5 +85,7 @@ def check_archive_precedence(root, compiler, std, fixture, archives):
 
 if __name__ == "__main__":
     compiler, std, fixture, *archives = map(lambda path: Path(path).resolve(), sys.argv[1:])
-    with TemporaryDirectory(prefix="keel-relocated-crypto-") as directory:
+    with TemporaryDirectory(
+        prefix="keel-relocated-crypto-", ignore_cleanup_errors=(os.name == "nt")
+    ) as directory:
         check_archive_precedence(Path(directory).resolve(), compiler, std, fixture, archives)

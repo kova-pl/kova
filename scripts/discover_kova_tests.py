@@ -332,7 +332,9 @@ def run_all(
     slot_directory = job_slot_directory() if shared_slots is not None else None
 
     with (
-        tempfile.TemporaryDirectory(prefix="kova-discovery-") as temporary,
+        tempfile.TemporaryDirectory(
+            prefix="kova-discovery-", ignore_cleanup_errors=(os.name == "nt")
+        ) as temporary,
         ThreadPoolExecutor(max_workers=min(parallel, len(suites))) as executor,
     ):
         # Compiler modules still use the handle-backed collections pinned by
