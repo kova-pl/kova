@@ -52,10 +52,14 @@ def run(*command, cwd=ROOT, env=None, timeout=300):
         result = subprocess.run(command, cwd=cwd, env=env, stdout=log,
                                 stderr=subprocess.STDOUT, timeout=timeout)
         if result.returncode:
-            log.seek(max(0, log.tell() - 32768))
+            size = log.tell()
+            log.seek(0)
+            failures = [line.decode(errors="replace").strip() for line in log
+                        if line.startswith((b"FAIL: ", b"ERROR: "))]
+            log.seek(max(0, size - 32768))
             tail = log.read().decode(errors="replace").splitlines()[-80:]
             raise RuntimeError(f"{subprocess.list2cmdline(command)} exited {result.returncode}\n"
-                               + "\n".join(tail))
+                               + "\n".join(failures + tail))
 
 
 def gitattributes_lf(kova, work, profile):
@@ -142,6 +146,7 @@ def prebuilt_suites(kova, work, profile):
         "tests/arg_governor/test_kov748_g01_config.py",
         "tests/test_fv_f4_frame_invariants.py",
         "tests/web_kova/test_web_c1_portable_profile.py", env=env)
+    return str(kova)
 
 
 def extras_standalone(kova, work, profile):
@@ -222,6 +227,8 @@ def save(path, state):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kova", help="compiler path (defaults to KOVA_BIN or build tree)")
+    parser.add_argument("--prebuilt-kova", type=Path,
+                        help="SDK compiler pinned by bootstrap.lock for prebuilt_suites (defaults to --kova)")
     parser.add_argument("--profile", choices=("quick", "full"), default="quick")
     parser.add_argument("--only", help="comma-separated check names")
     parser.add_argument("--rerun-failed", action="store_true",
@@ -266,12 +273,18 @@ def main(argv=None):
         try:
             with tempfile.TemporaryDirectory(prefix="kova-preflight-",
                                              ignore_cleanup_errors=os.name == "nt") as tmp:
-                detail = check(kova, Path(tmp), args.profile) or ""
+                target = kova
+                if name == "prebuilt_suites" and args.prebuilt_kova:
+                    target = args.prebuilt_kova.expanduser().resolve()
+                detail = check(target, Path(tmp), args.profile) or ""
             status = "pass"
         except Skip as exc:
             status, detail = "skip", str(exc)
         except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
             status, detail = "fail", str(exc)
+            if name == "prebuilt_suites" and not args.prebuilt_kova:
+                detail += ("\nTo use the SDK pinned by bootstrap.lock, retry with "
+                           "--rerun-failed --prebuilt-kova <sdk>/bin/kova")
         seconds = round(time.monotonic() - started, 2)
         statuses[name] = status
         save(args.state_file, state)

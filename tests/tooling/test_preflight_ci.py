@@ -51,6 +51,14 @@ class PreflightTests(unittest.TestCase):
             self.assertEqual(json.loads(self.state.read_text())["checks"],
                              {"ok": "pass", "retry": "pass", "later": "pass"})
 
+    def test_prebuilt_override_only_affects_sdk_suite(self):
+        harness = Mock(return_value="")
+        sdk = Mock(return_value="")
+        with patch.dict(gate.CHECKS, {"stage1_harness": harness, "prebuilt_suites": sdk}, clear=True):
+            self.invoke("--kova", "build/kova", "--prebuilt-kova", "sdk/bin/kova")
+        self.assertEqual(harness.call_args.args[0], Path("build/kova").resolve())
+        self.assertEqual(sdk.call_args.args[0], Path("sdk/bin/kova").resolve())
+
     def test_interrupted_run(self):
         done = Mock(return_value="")
         interrupted = Mock(side_effect=[KeyboardInterrupt, ""])
