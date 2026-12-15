@@ -207,7 +207,7 @@ jobs:
           HOST_TOOLS_TARGET: ${{ runner.os == 'macOS' && 'macos-arm64' || 'linux-x86_64' }}
         run: |
           python3 scripts/fetch_toolchain_sdk.py --host-tools --target "$HOST_TOOLS_TARGET" \
-            --dest "$RUNNER_TEMP/kova-host-clang" --github-env
+            --dest "${KOVA_CI_SDK_DIR:-$RUNNER_TEMP}/kova-host-clang" --github-env
 
       - &fetch-linux-sdk
         name: Fetch the pinned Linux toolchain SDK
@@ -231,6 +231,9 @@ jobs:
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
         run: |
+          if [[ -n "${KOVA_CI_CACHE_ROOT:-}" ]]; then
+            export KEEL_GLOBAL_CACHE_DIR="$KOVA_CI_CACHE_ROOT/cas"
+          fi
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py native-keys \
             --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --linkage "${CACHE_LINKAGE:-static}" \
             --llvm-root "$LLVM_ROOT" --stage1-seed-fallback --github-output --explain
@@ -240,6 +243,7 @@ jobs:
       - &restore-objects
         name: Restore the C/C++ object cache
         id: restore-objects
+        if: env.KOVA_CI_CACHE_ROOT == ''
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-objects
@@ -282,8 +286,13 @@ jobs:
         env:
           CCACHE_DIR: ${{ runner.temp }}/kova-ci-objects
         run: |
-          printf 'CCACHE_DIR=%s\nCCACHE_BASEDIR=%s\nCCACHE_MAXSIZE=512M\nCCACHE_COMPILERCHECK=content\n' \
-            "$CCACHE_DIR" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
+          max_size=512M
+          if [[ -n "${KOVA_CI_CACHE_ROOT:-}" ]]; then
+            CCACHE_DIR="$KOVA_CI_CACHE_ROOT/ccache"
+            max_size=4G
+          fi
+          printf 'CCACHE_DIR=%s\nCCACHE_BASEDIR=%s\nCCACHE_MAXSIZE=%s\nCCACHE_COMPILERCHECK=content\n' \
+            "$CCACHE_DIR" "$GITHUB_WORKSPACE" "$max_size" >> "$GITHUB_ENV"
 
       - &cache-stage1-objects
         name: Restore cached Stage-1 compiler objects
@@ -316,6 +325,7 @@ jobs:
       - &cache-cas
         name: Restore cached compiler CAS
         id: cache-cas
+        if: env.KOVA_CI_CACHE_ROOT == ''
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cas
@@ -396,6 +406,10 @@ jobs:
           CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
           STAGE1_EXE: ${{ steps.restore-stage1-exe.outputs.hit == 'true' && 'HIT' || 'MISS' }}
         run: |
+          if [[ -n "${KOVA_CI_CACHE_ROOT:-}" ]]; then
+            OBJECT=LOCAL
+            CAS=LOCAL
+          fi
           echo "cache summary mode=$MODE object_action_key=$OBJECT_ACTION_KEY object=$OBJECT bridge=$BRIDGE_ACTION_KEY runtime=$RUNTIME_ACTION_KEY:BUILD cas=$CAS stage1_exe=$STAGE1_EXE"
 
       - name: Configure and build
@@ -472,7 +486,7 @@ jobs:
 
       - &save-objects
         name: Save the C/C++ object cache
-        if: github.ref == 'refs/heads/main' && steps.restore-objects.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && env.KOVA_CI_CACHE_ROOT == '' && steps.restore-objects.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         continue-on-error: true
         with:
@@ -561,7 +575,7 @@ jobs:
 
       - &save-cas
         name: Save the compiler CAS
-        if: github.ref == 'refs/heads/main' && steps.prune-cas.outcome == 'success' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
+        if: github.ref == 'refs/heads/main' && env.KOVA_CI_CACHE_ROOT == '' && steps.prune-cas.outcome == 'success' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
         uses: actions/cache/save@v5
         continue-on-error: true
         with:
@@ -664,6 +678,15 @@ jobs:
     steps:
       - *checkout
 
+      - name: Select persistent macOS caches
+        if: runner.environment == 'self-hosted'
+        run: |
+          if [[ -n "${KOVA_PERSISTENT_CACHE_ROOT:-}" ]]; then
+            mkdir -p "$KOVA_PERSISTENT_CACHE_ROOT"/{cas,ccache,sdk}
+            printf 'KOVA_CI_CACHE_ROOT=%s\nKOVA_CI_SDK_DIR=%s/sdk\n' \
+              "$KOVA_PERSISTENT_CACHE_ROOT" "$KOVA_PERSISTENT_CACHE_ROOT" >> "$GITHUB_ENV"
+          fi
+
       - name: Install macOS build dependencies
         run: |
           test "$(uname -m)" = arm64
@@ -678,7 +701,7 @@ jobs:
       - name: Fetch the pinned macOS toolchain SDK
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-macos-arm64" --github-env
+        run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "${KOVA_CI_SDK_DIR:-$RUNNER_TEMP}/kova-toolchain-sdk-macos-arm64" --github-env
 
       - *node
 

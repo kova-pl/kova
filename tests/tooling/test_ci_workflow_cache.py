@@ -22,6 +22,7 @@ sys.path.insert(0, str(WORKFLOWS.parents[1] / "scripts"))
 import ci_cache_helper
 
 DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+REMOTE_CACHE = "env.KOVA_CI_CACHE_ROOT == ''"
 MAIN_REF = "github.ref == 'refs/heads/main'"
 REGULAR_CI = "inputs.warm_only != true"
 CACHE_DIR = "${{ runner.temp }}/kova-ci-cache"
@@ -327,6 +328,8 @@ class WorkflowCacheTests(unittest.TestCase):
         if bootstrap_provenance:
             condition += (" && (steps.prebuilt.outcome == 'success' || "
                           "steps.restore-stage1-objects.outputs.hit == 'true')")
+        if main_only and path == CAS_DIR:
+            condition = f"{REMOTE_CACHE} && {condition}"
         self.assertEqual(save["if"], f"{MAIN_REF} && {condition}" if main_only else condition)
         self.assertIs(save["continue-on-error"], True)
         self.assertLess(steps.index(preparer), steps.index(save))
@@ -406,6 +409,46 @@ class WorkflowCacheTests(unittest.TestCase):
                         expected_arch = "x86_64" if workflow == "ci" else '"${RELEASE_TARGET#linux-}"'
                         self.assertTrue(runtime["run"].endswith(expected_arch))
 
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "requires POSIX bash")
+    def test_macos_persistent_cache_paths(self):
+        job = load_workflow(WORKFLOWS / "ci.yml")["jobs"]["macos-arm64-build"]
+        steps = job["steps"]
+        by_name = {step.get("name"): step for step in steps}
+        select = by_name["Select persistent macOS caches"]
+        self.assertEqual(select["if"], "runner.environment == 'self-hosted'")
+        keys = by_name["Compute layered cache keys"]
+        self.assertNotIn("if", keys)
+        for name in ("Restore the C/C++ object cache", "Save the C/C++ object cache",
+                     "Restore cached compiler CAS", "Save the compiler CAS"):
+            self.assertIn(REMOTE_CACHE, by_name[name]["if"])
+
+        # Capture fetch destinations without downloading either toolchain.
+        fetches = [step["run"] for step in steps if "fetch_toolchain_sdk.py" in step.get("run", "")]
+        commands = [
+            select["run"],
+            'source "$GITHUB_ENV"',
+            'python3() { echo "$@"; }',
+            *fetches,
+            re.sub(r"\$\{\{.*?\}\}", "python3", keys["run"]),
+            by_name["Configure ccache"]["run"],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for root in ("", f"{tmp}/persistent"):
+                env_file = Path(tmp) / "env"
+                env_file.write_text("")
+                env = dict(PATH=os.environ["PATH"], GITHUB_ENV=str(env_file), RUNNER_TEMP=tmp,
+                           KOVA_PERSISTENT_CACHE_ROOT=root, KEEL_GLOBAL_CACHE_DIR=f"{tmp}/kova-ci-cas",
+                           CCACHE_DIR=f"{tmp}/kova-ci-objects")
+                output = subprocess.check_output(["bash", "-ec", "\n".join(commands)], env=env, text=True)
+                values = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
+                self.assertEqual(values["KEEL_GLOBAL_CACHE_DIR"], f"{root}/cas" if root else env["KEEL_GLOBAL_CACHE_DIR"])
+                self.assertEqual(values["CCACHE_DIR"], f"{root}/ccache" if root else env["CCACHE_DIR"])
+                self.assertEqual(values["CCACHE_MAXSIZE"], "4G" if root else "512M")
+                sdk = f"{root}/sdk" if root else tmp
+                for name in ("kova-host-clang", "kova-toolchain-sdk-macos-arm64"):
+                    self.assertIn(f"--dest {sdk}/{name} --github-env", output)
+                self.assertIn("ci_cache_helper.py native-keys", output)
+
     def test_native_object_caches_roll_across_revisions(self):
         prefix = "${{ steps.cache-keys.outputs.object_restore_prefix }}"
         for workflow, linux in (("ci", "linux-x64"), ("nightly", "linux")):
@@ -438,7 +481,7 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(save["with"]["path"], OBJECT_DIR)
                     self.assertEqual(save["with"]["key"], cache["with"]["key"])
                     guard = "steps.restore-objects.outputs.cache-hit != 'true'"
-                    self.assertEqual(save["if"], f"{MAIN_REF} && {guard}" if workflow == "ci" else guard)
+                    self.assertEqual(save["if"], f"{MAIN_REF} && {REMOTE_CACHE} && {guard}" if workflow == "ci" else guard)
                     self.assertIs(save["continue-on-error"], True)
                     self.assertEqual(config["env"][f"{launcher.upper()}_DIR"], OBJECT_DIR)
                     self.assertLess(steps.index(cache), steps.index(config))
