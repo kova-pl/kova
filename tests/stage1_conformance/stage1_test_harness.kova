@@ -177,6 +177,132 @@ fn check_shared_gcc_crt(root: String) -> Result[void, String] {
     return Ok(void)
 }
 
+fn check_racy_noop_fastpath(root: String) -> Result[void, String] {
+    // 1. Verify Windows 15.6ms NTFS tick (100ns FILETIME units) and POSIX racy cutoffs.
+    let wall_ns: i64 = 1765760000000000000
+    let win_cutoff = hno_racy_cutoff_for_os(wall_ns, "windows")
+    let win_now = wall_ns / 100 + HNO_WINDOWS_EPOCH_TICKS
+    let win_same_tick = InputFileStamp { target: "a.kova", device: 1, inode: 1, size: 5, mtime_ns: win_now, ctime_ns: win_now - 500000 }
+    let win_within_15ms = InputFileStamp { target: "a.kova", device: 1, inode: 1, size: 5, mtime_ns: win_now - 156000, ctime_ns: win_now - 500000 }
+    let win_old = InputFileStamp { target: "a.kova", device: 1, inode: 1, size: 5, mtime_ns: win_now - 250000, ctime_ns: win_now - 250000 }
+    assert_msg(hno_stamp_racy(win_same_tick, win_cutoff), "Windows same-tick mtime must be racy")
+    assert_msg(hno_stamp_racy(win_within_15ms, win_cutoff), "Windows 15.6ms tick mtime must be racy")
+    assert_msg(!hno_stamp_racy(win_old, win_cutoff), "Windows older mtime must be non-racy")
+
+    let posix_cutoff = hno_racy_cutoff_for_os(wall_ns, "linux")
+    let posix_same = InputFileStamp { target: "a.kova", device: 1, inode: 1, size: 5, mtime_ns: wall_ns, ctime_ns: wall_ns - 50000000 }
+    let posix_old = InputFileStamp { target: "a.kova", device: 1, inode: 1, size: 5, mtime_ns: wall_ns - 25000000, ctime_ns: wall_ns - 25000000 }
+    assert_msg(hno_stamp_racy(posix_same, posix_cutoff), "POSIX same-tick mtime must be racy")
+    assert_msg(!hno_stamp_racy(posix_old, posix_cutoff), "POSIX older mtime must be non-racy")
+
+    // 2. Capture, publish, and hit validation with real files on disk.
+    let racy_src = host_path_join(root, "racy.kova")
+    let clean_src = host_path_join(root, "clean.kova")
+    let out_bin = host_path_join(root, "prog.bin")
+    let cache_dir = host_path_join(root, "local_cache")
+    let dummy_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+    defer {
+        let _r = unsafe { keel_remove_file(racy_src) }
+        let _c = unsafe { keel_remove_file(clean_src) }
+        let _o = unsafe { keel_remove_file(out_bin) }
+    }
+    try hpb_write(racy_src, "alpha")
+    try hpb_write(clean_src, "bravo")
+    try hpb_write(out_bin, "bin")
+    let chmod = Cmd.new("chmod") catch { return Err("start chmod") }
+    let chmod_out = chmod.arg("+x").arg(out_bin).output_checked() catch { return Err("chmod +x output") }
+    chmod_out.drop()
+
+    let racy_stamp = try hca_file_stamp(racy_src)
+    let clean_stamp = try hca_file_stamp(clean_src)
+    let out_stamp = try hca_file_stamp(out_bin)
+    let racy_max = if racy_stamp.mtime_ns > racy_stamp.ctime_ns { racy_stamp.mtime_ns } else { racy_stamp.ctime_ns }
+    let clean_max = if clean_stamp.mtime_ns > clean_stamp.ctime_ns { clean_stamp.mtime_ns } else { clean_stamp.ctime_ns }
+
+    // 2a. Capture phase: racy file records sha256 without aborting; non-racy file skips hashing.
+    let project = Vec[i64].new()
+    let output = Vec[String].new()
+    let files = HashMap[String, HnoFile].new()
+    let dirs = Vec[HnoDirectory].new()
+    let aliases = HashMap[String, String].new()
+    let link = Vec[HnoLink].new()
+    defer {
+        project.drop(); output.drop(); files.drop()
+        dirs.drop(); aliases.drop(); link.drop()
+    }
+    project.push(1)
+    output.push(out_bin)
+    let out_file = HnoFile { path: out_bin, stamp: out_stamp, sha256: host_content_sha256("bin") }
+    let blob_digest = host_frontend_digest("bin")
+    link.push(HnoLink { output: out_file, blob: blob_digest })
+
+    let racy_capture = HnoCapture { cwd: root, racy_after: racy_max, project: project, output: output,
+        files: files, dirs: dirs, aliases: aliases, link: link }
+    try hno_track_file(racy_capture, racy_src)
+    let captured_racy = files.get(racy_src) ?? { return Err("missing captured racy file") }
+    assert_eq(captured_racy.sha256, host_content_sha256("alpha"))
+    assert_eq(captured_racy.stamp.size, 5)
+
+    let clean_files = HashMap[String, HnoFile].new()
+    defer clean_files.drop()
+    let clean_capture = HnoCapture { cwd: root, racy_after: clean_max + 100000000, project: project, output: output,
+        files: clean_files, dirs: dirs, aliases: aliases, link: link }
+    try hno_track_file(clean_capture, clean_src)
+    let captured_clean = clean_files.get(clean_src) ?? { return Err("missing captured clean file") }
+    assert_eq(captured_clean.sha256, "")
+
+    // 2b. Publish phase: unchanged racy file publishes an "R" row and hits hno_hit.
+    let key = host_frontend_digest("kov-1693-unit-key")
+    let slot = build_cache_path("noop-builds-v2", key)
+    try hno_publish(None, racy_capture, cache_dir, slot, key)
+    let fs = try BuildCacheFs.open(cache_dir)
+    defer fs.destroy()
+    let manifest_text = try fs.read_to_string(slot, HNO_MANIFEST_LIMIT)
+    assert_msg(contains(manifest_text, "\nR\trracy.kova\t"), "published manifest must preserve R row for racy input")
+    let restored = try hno_hit(fs, cache_dir, slot, root, key, None, racy_max + 100000000)
+    assert_msg(!restored, "unchanged racy manifest must hit without restore")
+
+    // 3. Non-racy hot path: "F" entry outside racy window uses zero-read input_stamp_equal fast path.
+    if clean_stamp.ctime_ns > 0 {
+        let fast_probe = HnoFile { path: clean_src, stamp: clean_stamp, sha256: dummy_sha }
+        assert_msg(hno_unchanged_file_at(fast_probe, "F", clean_max + 100000000),
+            "non-racy F entry outside racy window must take zero-read stamp fast path")
+    }
+
+    // 4. Mandatory Security Negative Test A:
+    //    Same-tick, exact same-byte-length edit on an "R" row MUST miss via SHA-256 verification.
+    let racy_collision = HnoFile { path: racy_src, stamp: racy_stamp, sha256: host_content_sha256("alphA") }
+    assert_msg(!hno_unchanged_file_at(racy_collision, "R", racy_max + 100000000),
+        "racy R entry must reject same-tick same-length content mismatch")
+    let racy_row = f"R\trracy.kova\t{racy_stamp.device}\t{racy_stamp.inode}\t{racy_stamp.size}\t{racy_stamp.mtime_ns}\t{racy_stamp.ctime_ns}\t" + host_content_sha256("alphA")
+    assert_msg(hno_validate_row_at(racy_row, root, out_bin, racy_max + 100000000).is_err(),
+        "hno_validate_row_at must reject R row on same-tick same-length mismatch")
+
+    // 5. Mandatory Security Negative Test B:
+    //    "F" row whose current timestamp is still in the racy window MUST enforce SHA-256 verification.
+    let f_window_collision = HnoFile { path: racy_src, stamp: racy_stamp, sha256: host_content_sha256("alphA") }
+    assert_msg(!hno_unchanged_file_at(f_window_collision, "F", racy_max),
+        "F entry inside current racy window must reject same-tick same-length content mismatch")
+    let f_row = f"F\trracy.kova\t{racy_stamp.device}\t{racy_stamp.inode}\t{racy_stamp.size}\t{racy_stamp.mtime_ns}\t{racy_stamp.ctime_ns}\t" + host_content_sha256("alphA")
+    assert_msg(hno_validate_row_at(f_row, root, out_bin, racy_max).is_err(),
+        "hno_validate_row_at must reject F row inside racy window on same-length mismatch")
+
+    // 6. Mandatory Security Negative Test C:
+    //    Modifying a racy file mid-build (exact same byte length) MUST safely abort hno_publish
+    //    and cause subsequent hno_hit to miss.
+    try hpb_write(racy_src, "alphA")
+    assert_msg(hno_publish(None, racy_capture, cache_dir, slot, key).is_err(),
+        "mid-build same-length modification of racy input must abort hno_publish")
+    assert_msg(hno_hit(fs, cache_dir, slot, root, key, None, racy_max + 100000000).is_err(),
+        "hno_hit must miss after racy input bytes changed")
+
+    // 7. Deleting a racy file mid-build MUST safely abort hno_publish.
+    let _rm = unsafe { keel_remove_file(racy_src) }
+    assert_msg(hno_publish(None, racy_capture, cache_dir, slot, key).is_err(),
+        "mid-build deletion of racy input must abort hno_publish")
+    return Ok(void)
+}
+
 fn main() -> i64 {
     let mode = unsafe { keel_argv(1) }
     if mode == "__internal_llvm_worker" && (unsafe { keel_argc() }) == 3 {
@@ -198,6 +324,13 @@ fn main() -> i64 {
         assert_msg(scratch != "", "create GNU link fixture directory")
         defer { let _dir = unsafe { keel_remove_dir(scratch) } }
         check_gnu_link_candidate(hfc_canonical(scratch)) catch error { assert_msg(false, error) }
+        return 0
+    }
+    if mode == "racy-noop-fastpath" {
+        let scratch = unsafe { keel_make_temp_dir("keel-racy-noop-fastpath-") }
+        assert_msg(scratch != "", "create racy noop fixture directory")
+        defer { let _dir = unsafe { keel_remove_dir(scratch) } }
+        check_racy_noop_fastpath(hfc_canonical(scratch)) catch error { assert_msg(false, error) }
         return 0
     }
     if mode == "shared-gcc-crt" {

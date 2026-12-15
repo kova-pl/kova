@@ -60,11 +60,18 @@ fn hno_read_file(row: Vec[String], path: String) -> Result[HnoFile, String] {
 }
 
 fn hno_unchanged_file(file: HnoFile, kind: String) -> bool {
+    return hno_unchanged_file_at(file, kind, 0)
+}
+
+fn hno_unchanged_file_at(file: HnoFile, kind: String, racy_after: i64) -> bool {
     let current = hca_file_stamp(file.path) catch { return false }
     if current.size != file.stamp.size { return false }
     if input_stamp_equal(file.stamp, current) {
         // Portable stamps cannot detect a same-size replacement with restored mtime.
-        if kind != "R" && current.ctime_ns > 0 { return true }
+        // Inputs marked racy ("R") or whose current stamp is still inside the racy
+        // window relative to this check must verify content SHA-256.
+        let in_racy_window = racy_after > 0 && kind != "O" && hno_stamp_racy(current, racy_after)
+        if kind != "R" && !in_racy_window && current.ctime_ns > 0 { return true }
     } else if kind != "F" { return false }
     // Only ordinary inputs allow a metadata-only touch. Racy inputs need
     // both the original identity and the original bytes, even on later hits.
@@ -127,13 +134,17 @@ fn hno_publish(frontend: Option[HfcScope], capture: HnoCapture, local: String, s
 }
 
 fn hno_validate_row(line: String, cwd: String, output: String) -> Result[void, String] {
+    return hno_validate_row_at(line, cwd, output, 0)
+}
+
+fn hno_validate_row_at(line: String, cwd: String, output: String, racy_after: i64) -> Result[void, String] {
     let row = split_vec(line, "\t")
     defer row.drop()
     if row.len() < 2 { return Err("incomplete no-op manifest row") }
     let path = try hno_decode_path(cwd, row.index_get(1))
     let kind = row.index_get(0)
     let unchanged = if kind == "F" || kind == "R" {
-        hno_unchanged_file(try hno_read_file(row, path), kind)
+        hno_unchanged_file_at(try hno_read_file(row, path), kind, racy_after)
     } else if kind == "A" {
         row.len() == 3 && hfc_canonical(path) == row.index_get(2)
     } else if kind == "D" {
@@ -155,7 +166,7 @@ fn hno_line(body: String, start: i64) -> Result[i64, String] {
 // always miss, even when a verified blob is available.
 @allow(W1001, reason: "Output is restored even if refreshing the fast path manifest fails")
 fn hno_hit(local: BuildCacheFs, root: String, slot: String, cwd: String, key: String,
-    queue: Option[HostCacheGcQueue]) -> Result[bool, String] {
+    queue: Option[HostCacheGcQueue], racy_after: i64) -> Result[bool, String] {
     let body = try hno_open_manifest(try local.read_to_string(slot, HNO_MANIFEST_LIMIT))
     let header_end = try hno_line(body, 0)
     let header = str_slice(body, 0, header_end)
@@ -178,7 +189,7 @@ fn hno_hit(local: BuildCacheFs, root: String, slot: String, cwd: String, key: St
     let mut start = blob_end + 1
     while start < body.len() {
         let end = try hno_line(body, start)
-        try hno_validate_row(str_slice(body, start, end), cwd, path)
+        try hno_validate_row_at(str_slice(body, start, end), cwd, path, racy_after)
         start = end + 1
     }
     if restoring {
@@ -306,8 +317,11 @@ pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, buil
     let key = hno_request_key(frontend, plan, cwd, input) catch { return build(frontend) }
     let slot = build_cache_path("noop-builds-v2", key)
     let root = hac_global_cache_root(driver_option(plan, "--global-cache-dir") ?? { "" })
+    // Include the 20 ms before dispatch to cover a 15.6 ms clock tick.
+    // Windows FILE_BASIC_INFO timestamps count 100 ns intervals since 1601.
+    let racy_after = hno_racy_cutoff_for_os(wall, host_os())
     if let Ok(fs) = BuildCacheFs.open(local) {
-        let hit = hno_hit(fs, root, slot, cwd, key, scope.gc_queue)
+        let hit = hno_hit(fs, root, slot, cwd, key, scope.gc_queue, racy_after)
         fs.destroy()
         if let Ok(restored) = hit {
             build_cas_trace("noop", root, 1, 0, key, "checkout-local stat memo")
@@ -327,11 +341,8 @@ pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, buil
     }
     project.push(0)
     output.push(if plan.output_specified { plan.output } else { "" })
-    // Include the 20 ms before dispatch to cover a 15.6 ms clock tick.
-    // Windows FILE_BASIC_INFO timestamps count 100 ns intervals since 1601.
-    let cutoff = wall - 20000000
     let capture = HnoCapture {
-        cwd: cwd, racy_after: if host_os() == "windows" { cutoff / 100 + 116444736000000000 } else { cutoff },
+        cwd: cwd, racy_after: racy_after,
         project: project, output: output, files: files, dirs: dirs, aliases: aliases, link: link,
     }
     hno_manifest_paths(capture, start) catch { return build(frontend) }
