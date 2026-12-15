@@ -7,7 +7,7 @@ import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
 import stage1.pir.pir_model.{PIR_LITERAL, PIR_SYMBOL, PIR_TYPE, PIR_VALUE, PirOperand, PirReadPools}
 
 // This is a deliberately narrow proof by inspection of a closed PIR program.
-// It establishes that the sole no-argument i64 function `main` returns 42,
+// It establishes that the sole no-argument i64 function `main` returns its encoded i64 constant,
 // without executing calls, memory operations, arithmetic, or branches. It does
 // not prove frontend correctness, backend correctness, termination of other
 // programs, or any user-specified contracts. Unsupported programs fail closed.
@@ -47,18 +47,22 @@ fn v2_formal_verify(program: Stage1VerifiedProgram, config: V2CodegenConfig) -> 
     }
     let start = builtin.to[i64](literal.lo)
     let end = builtin.to[i64](literal.hi)
-    if end < start || end - start != 8 || end > pools.content.len() || pools.content.at(start) != Some(42) {
+    if end < start || end - start != 8 || end > pools.content.len() {
         return Err("formal: unsupported literal")
     }
-    for i in 1..8 {
-        if pools.content.at(start + i) != Some(0) { return Err("formal: unsupported literal") }
+    let mut bits: u64 = 0
+    for i in 0..8 {
+        let byte = pools.content.at(start + i) ?? { return Err("formal: invalid literal range") }
+        bits = bits | (builtin.to[u64](byte) << builtin.bitcast[u64](i * 8))
     }
+    // Every 64-bit pattern denotes an i64; preserve the sign bit unchanged.
+    let _constant_value = builtin.bitcast[i64](bits)
     let constant = pools.insts.index_get(0)
     let ret = pools.insts.index_get(1)
     if constant.opcode != PIR_CONST || constant.result_id != 0 || constant.type_id != 0 || constant.op0 != 3 ||
        ret.opcode != PIR_RETURN || ret.op0 != 4 {
         return Err("formal: unsupported instructions")
     }
-    // One obligation: the only observable result of main is i64 42.
+    // One obligation: the only observable result of main is the decoded i64 constant.
     return Ok(1)
 }
