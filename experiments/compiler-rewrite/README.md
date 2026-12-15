@@ -1,49 +1,67 @@
-# Compiler rewrite experiment
+# Kova compiler rewrite
 
-This directory has no import edge from the production compiler. It preserves the existing CLI and the bootstrap seed. The reference revision is 813560b7757974f99e0bba8cd746c916c444ee4c.
+The reference revision is 813560b7757974f99e0bba8cd746c916c444ee4c.
+The candidate changes the production compiler in this checkout. The isolated
+policy probes here do not certify its production behavior.
 
-## Contracts
+## Intended boundary
 
-- Field-Owners.tsv traces the 311 fields from 45dbf2fe to the slab or substate in 813560b, then proposes a responsible domain. Ownership needs review before changing drop sites.
-- Target-API.tsv lists proposed operations. The in, mut and take notation specifies read, exclusive write and transfer. These are design signatures and include types that have yet to be implemented.
-- Leaf.signatures defines the exact ten isolated Kova functions in core.kova. The functions consume already classified facts. They cannot prove that the frontend has no outstanding borrows, or that a cache entry has been verified.
+Typed HIR owns language meaning, types, resolved calls, ownership and cleanup
+plans. IDE queries consume detached semantic facts. PIR represents executable
+control flow, data dependencies, explicit lifetime actions and effects. The
+verified image and its metadata must suffice for CGU partitioning, incremental
+compilation, verification, LLVM and Direct after releasing the frontend arena.
+KPIR is the wire format. KIR remains an explicit export and compatibility
+format. LKP, LLVM IR and machine lowering belong inside adapters.
 
-## Reproduction
+## Current implementation and limits
 
-From this directory, run the following commands with Python 3 and a working Kova toolchain.
+- The integer slab is gone. Seven scope types expose typed records. The
+  frontend collects declarations, drains a growing body queue, verifies
+  effects and emits forms. Many recursive functions still take all seven
+  scopes. The records still contain integer handles and six legacy collection
+  adapters. A clean lexical inventory does not prove move safety.
+- Stage1VerifiedProgram owns verified pools, ordered ABI declarations, TLS
+  and dependency digests. PirAbiImage has no instruction or block storage.
+  The driver destroys parser scratch before an emitter projects declarations.
+  A cache read with missing evidence causes conservative invalidation. Pending
+  reader snapshots are published only after successful request completion.
+- Eligible strict x86-64 object builds can discard covered body forms and use
+  typed HIR through the LKP adapter. The legacy parser still handles uncovered
+  bodies and declarations. LLVM still needs an independently copied form
+  stream to build its private nodes. Permissive Direct retains that stream for
+  fallback. Other Direct targets, hotpatch and explicit exports still have
+  legacy routes. The shared product alone cannot yet drive all emitters.
+- Full target identity verification, a common CGU plan, formal verification
+  backend, general HIR optimization, atomic publication of all artifacts and
+  original-source bootstrap parity remain open.
+
+## Reproduce
+
+Run from the repository root with the CMake build in build/. The regression
+suite requires Python with pytest, Node, CTest and a matching LLVM toolchain.
 
 ```sh
-KOVA=/absolute/path/to/kova python3 verify.py
-python3 inventory.py ../..
+cmake --build build --target kova
+bash experiments/compiler-rewrite/accept.sh
+(cd build && python3 ../experiments/compiler-rewrite/inventory.py ..)
+bash experiments/compiler-rewrite/verify-adapted.sh "$PWD/build/kova" --lsp
+bash experiments/compiler-rewrite/verify-adapted.sh "$PWD/build/kova"
+bash scripts/verify_bootstrap.sh "$PWD/build"
 ```
 
-The verifier checks signatures, builds temporary programs in default and release modes and executes 227 assertions per program. The inventory command creates Compiler-Inventory.tsv locally. This lexical report includes fixtures and external declarations. Treat every match as a review candidate. The report is not a type checker or a call graph.
+The native LSP fixture checks 47 allocation addresses over 32 lifecycles on
+macOS. The POSIX cache test holds the collector pin separately from warm-hit
+tests. The adapted bootstrap uses private portable sources, the archived
+three-word Bytes ABI and a context compatibility archive. It checks zero
+object hits and compares KIR, archives and binaries within one run. Only the
+last command checks the original sources against the repository standard
+library. Neither script promotes a seed.
 
-## Integration boundary
-
-Keep the old compiler for differential tests. Select a single production entry only after state isolation, cross-stage lifetime, capability parity, deterministic diagnostics, resource accounting and bootstrap reproducibility have been verified. See candidate integration below for the two copied, parity-checked functions.
-
-## Candidate integration
-
-The local candidate routes comment and template location tracking through
-rewrite_line_position and the LLVM PIR eligibility gate through
-rewrite_select_input. Other policy functions remain isolated. To compare
-the extracted production functions with 813560b, run:
-
-```sh
-KOVA=/absolute/path/to/kova python3 differential.py
-```
-
-This fixes scanner input and supplies the environment switch as a field.
-It does not execute the complete lexer, code generator or CLI. The raw
-inputs are byte classes, not Unicode display columns.
-
-## Import ownership pilot
-
-Run `KOVA=/absolute/path/to/kova python3 imports.py` to exercise the
-production table operations on a test allocation with a typed pointer.
-The probe interleaves 257 source bindings, lazy imports and test cases,
-then appends 257 generated bindings and checks their order. It replaces
-the slab lookup and reduces TestTodoCase to its index. The production
-adapter mutates individual fields in place. The existing LSP cleanup
-and caller-owned test manifest retain their original lifetimes.
+Field-Owners.tsv records the 311 historical fields. Target-API.tsv contains
+proposed signatures. Leaf.signatures describes ten isolated policies.
+verify.py exercises 227 assertions per mode. differential.py compares scanner
+ranges and input decisions with the reference revision. imports.py exercises
+the extracted import table. declarations.py destroys the source arena before
+projecting the captured ABI. inventory.py writes a lexical report to its
+working directory and measures the number of distinct scopes per signature.
