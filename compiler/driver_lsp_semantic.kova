@@ -311,18 +311,24 @@ struct LspToken {
     text: String,
 }
 
+struct LspMount {
+    file: String,
+    path: String,
+}
+
 struct LspImport {
     source: String,
     target: String,
 }
 
 struct LspSemantic {
-    state: CompilerState,
-    project: i64,
     symbols: Vec[LspSymbol],
     references: Vec[LspReference],
     imports: Vec[LspImport],
     tokens: Vec[LspToken],
+    diagnostics: String,
+    lint_facts: String,
+    mounts: Vec[LspMount],
 }
 
 fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
@@ -331,6 +337,12 @@ fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
 
 fn lsp_semantic_open_with_perf_lint(path: String, documents: Vec[LspDocument], perf_hints: bool) -> LspSemantic {
     let st = hir_lint_enable(st_new(false))
+    let semantic = lsp_semantic_build(path, documents, perf_hints, st)
+    lsp_semantic_free_state(st)
+    return semantic
+}
+
+fn lsp_semantic_build(path: String, documents: Vec[LspDocument], perf_hints: bool, st: CompilerState) -> LspSemantic {
     state_set_structured_output(st, 1)
     state_set_json_diagnostics(st, 1)
     state_set_snapshot_schema(st, 2)
@@ -397,7 +409,26 @@ fn lsp_semantic_open_with_perf_lint(path: String, documents: Vec[LspDocument], p
         tokens.push(LspToken { file: svec_get(token_buffer_of(st).tok_files, token), offset: token_offset(st, token),
             kind: kind, text: token_text(st, token) })
     }
-    return LspSemantic { state: st, project: project, symbols: symbols, references: references, imports: imports, tokens: tokens }
+    let lint_facts = snapshot_lints(st)
+    let diagnostics = lsp_semantic_diagnostics(st, path, lsp_semantic_source(path, documents))
+    let mounts = Vec[LspMount].new()
+    let mounted_files = HashMap[String, bool].create(); defer mounted_files.drop()
+    for reference in references {
+        lsp_snapshot_mount(mounts, mounted_files, project, reference.target_file)
+    }
+    for symbol in symbols {
+        lsp_snapshot_mount(mounts, mounted_files, project, symbol.file)
+    }
+    host_close_project(project)
+    return LspSemantic { symbols: symbols, references: references, imports: imports,
+        tokens: tokens, diagnostics: diagnostics, lint_facts: lint_facts, mounts: mounts }
+}
+
+fn lsp_snapshot_mount(mounts: Vec[LspMount], seen: HashMap[String, bool], project: i64, file: String) {
+    if file == "" || seen.contains(file) { return }
+    let _previous = seen.insert(file, true)
+    let path = host_mounted_source(project, file)
+    if path != "" { mounts.push(LspMount { file: file, path: path + "" }) }
 }
 
 fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, documents: Vec[LspDocument]) -> bool {
@@ -429,12 +460,14 @@ fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, d
 }
 
 fn lsp_semantic_destroy(semantic: LspSemantic) {
-    host_close_project(semantic.project)
     let symbols = semantic.symbols; symbols.drop()
     let references = semantic.references; references.drop()
     let imports = semantic.imports; imports.drop()
     let tokens = semantic.tokens; tokens.drop()
-    let st = semantic.state
+    let mounts = semantic.mounts; mounts.drop()
+}
+
+fn lsp_semantic_free_state(st: CompilerState) {
     drop_lazy_imports(st)
     let sites = st_analysis_sites(st); sites.drop()
     let forms = st_snapshot_body_forms(st); forms.drop()
@@ -870,6 +903,11 @@ fn lsp_completion(semantic: LspSemantic, path: String, source: String, cursor: i
     return "[" + bmeta_join(output, ",") + "]"
 }
 
+fn lsp_mounted_source(semantic: LspSemantic, file: String) -> String {
+    for mount in semantic.mounts { if mount.file == file { return mount.path } }
+    return ""
+}
+
 fn lsp_direct_import(semantic: LspSemantic, source: String, target: String) -> bool {
     for item in semantic.imports {
         if item.source == source && item.target == target { return true }
@@ -957,12 +995,12 @@ fn lsp_workspace_symbols(documents: Vec[LspDocument], query: String) -> String {
     return "[" + bmeta_join(items, ",") + "]"
 }
 
-fn lsp_code_actions(st: CompilerState, path: String, source: String, params: String, documents: Vec[LspDocument]) -> String {
+fn lsp_code_actions(semantic: LspSemantic, path: String, source: String, params: String, documents: Vec[LspDocument]) -> String {
     let start = lsp_item_offset(source, params, "range.start")
     let end = lsp_item_offset(source, params, "range.end")
     if start < 0 || end < start { return "[]" }
     let output = svec_new()
-    let items = JsonCursor.create(snapshot_lints(st))
+    let items = JsonCursor.create(semantic.lint_facts)
     if items.expect_array_start().is_err() { return "[]" }
     while items.next_array_elem() catch { false } {
         let item = items.read_raw_value() catch { break }
@@ -1167,10 +1205,10 @@ fn lsp_semantic_result(method: String, params: String, documents: Vec[LspDocumen
     }
     let semantic = lsp_semantic_open(path, documents); defer lsp_semantic_destroy(semantic)
     if method == "textDocument/didOpen" || method == "textDocument/didChange" || method == "textDocument/publishDiagnostics" {
-        return Ok(lsp_semantic_diagnostics(semantic.state, path, source))
+        return Ok(semantic.diagnostics)
     }
     if method == "textDocument/documentSymbol" { return Ok(lsp_outline(semantic, path, source)) }
-    if method == "textDocument/codeAction" { return Ok(lsp_code_actions(semantic.state, path, source, params, documents)) }
+    if method == "textDocument/codeAction" { return Ok(lsp_code_actions(semantic, path, source, params, documents)) }
     if method == "textDocument/inlayHint" { return Ok(lsp_inlay_hints(semantic, path, source, params)) }
     if method == "textDocument/semanticTokens/full" { return Ok(lsp_semantic_tokens(semantic, path, source)) }
 
@@ -1185,7 +1223,7 @@ fn lsp_semantic_result(method: String, params: String, documents: Vec[LspDocumen
     if method == "textDocument/definition" {
         if hit.target_file == "" || hit.target_offset < 0 { return Ok("null") }
         let target = if lsp_source_exists(hit.target_file, documents) { hit.target_file }
-            else { host_mounted_source(semantic.project, hit.target_file) }
+            else { lsp_mounted_source(semantic, hit.target_file) }
         if target == "" || !lsp_source_exists(target, documents) { return Ok("null") }
         return Ok(lsp_location(target, hit.target_offset, byte_len(hit.target_name), documents))
     }
