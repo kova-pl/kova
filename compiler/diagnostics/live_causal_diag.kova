@@ -1,0 +1,1324 @@
+//! Read-only live causal diagnostics (`why_waiting`, `why_retained`, `why_not_quiescent`,
+//! `why_slow`), Stable-vs-Canary behavior fingerprint diff (`kova obs diff`), permission
+//! stratification ("2 build tiers x orthogonal online intensity"), and multi-worker OS
+//! process IPC evidence ingestion (KOV-1605).
+//!
+//! Explicit Non-Goals (permanently rejected by `check_obs_permission`):
+//! - Arthas-style arbitrary object/local memory read/write (`ArbitraryMemoryReadWrite`)
+//! - Hot-patching live code (`HotPatchCode`)
+//! - Ad-hoc SQL/OGNL text query dialects (`AdHocSqlOgnlQuery`)
+//! - Online business parameter mutation (`MutateBusinessParam`; `Tunable[T]` deferred to v0.6+)
+
+package stage1.diagnostics.live_causal_diag
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.text.{byte_slice}
+import std.text.scan.{byte_at, byte_len}
+
+import stage1.obs_runtime_contract.{
+    CaptureConsistency, CaptureLifecycle, CaptureScope, CoverageSummary, DroppedRange,
+    EntityKind, EntityRef, ResultCost, ResultStatus, RuntimeResultEnvelope, ShardSampleMeta,
+    encode_result_envelope_json, result_status_name, runtime_result_schema_v1,
+}
+import stage1.obs_capture_session.{
+    CaptureSessionController, HindsightFlightRecorder, on_worker_native_event,
+    record_worker_dropped_range, register_worker_process,
+}
+
+// ============================================================================
+// 1. Permission Stratification & "2 Build Tiers x Orthogonal Online Intensity"
+// ============================================================================
+
+pub enum ObsPermissionLevel {
+    ReadOnlyQuery,
+    BoundedProbeOperator,
+}
+
+pub fn permission_level_name(p: ObsPermissionLevel) -> String {
+    return match p {
+        ObsPermissionLevel.ReadOnlyQuery => "read_only_query",
+        ObsPermissionLevel.BoundedProbeOperator => "bounded_probe_operator",
+    }
+}
+
+pub enum ObsBuildTier {
+    ReleaseTier,
+    InspectableTier,
+}
+
+pub fn build_tier_name(t: ObsBuildTier) -> String {
+    return match t {
+        ObsBuildTier.ReleaseTier => "release",
+        ObsBuildTier.InspectableTier => "inspectable",
+    }
+}
+
+pub enum ObsOnlineIntensity {
+    Off,
+    AlwaysOnLight,
+    HindsightTrigger,
+    BoundedProbe,
+}
+
+pub fn online_intensity_name(i: ObsOnlineIntensity) -> String {
+    return match i {
+        ObsOnlineIntensity.Off => "off",
+        ObsOnlineIntensity.AlwaysOnLight => "always_on_light",
+        ObsOnlineIntensity.HindsightTrigger => "hindsight_trigger",
+        ObsOnlineIntensity.BoundedProbe => "bounded_probe",
+    }
+}
+
+pub enum ObsOperationKind {
+    WhyWaiting,
+    WhyRetained,
+    WhyNotQuiescent,
+    WhySlow,
+    ObsDiff,
+    OpenBoundedProbe,
+    TriggerHindsight,
+    MutateBusinessParam,
+    ArbitraryMemoryReadWrite,
+    HotPatchCode,
+    AdHocSqlOgnlQuery,
+}
+
+pub fn operation_kind_name(op: ObsOperationKind) -> String {
+    return match op {
+        ObsOperationKind.WhyWaiting => "why_waiting",
+        ObsOperationKind.WhyRetained => "why_retained",
+        ObsOperationKind.WhyNotQuiescent => "why_not_quiescent",
+        ObsOperationKind.WhySlow => "why_slow",
+        ObsOperationKind.ObsDiff => "obs_diff",
+        ObsOperationKind.OpenBoundedProbe => "open_bounded_probe",
+        ObsOperationKind.TriggerHindsight => "trigger_hindsight",
+        ObsOperationKind.MutateBusinessParam => "mutate_business_param",
+        ObsOperationKind.ArbitraryMemoryReadWrite => "arbitrary_memory_rw",
+        ObsOperationKind.HotPatchCode => "hot_patch_code",
+        ObsOperationKind.AdHocSqlOgnlQuery => "adhoc_sql_ognl_query",
+    }
+}
+
+pub struct PermissionDecision {
+    pub allowed: bool,
+    pub error_code: String,
+    pub reason: String,
+    pub required_permission: String,
+    pub effective_tier: String,
+    pub effective_intensity: String,
+}
+
+pub fn check_obs_permission(
+    perm: ObsPermissionLevel,
+    tier: ObsBuildTier,
+    intensity: ObsOnlineIntensity,
+    op: ObsOperationKind,
+) -> PermissionDecision {
+    let tier_s = build_tier_name(tier)
+    let int_s = online_intensity_name(intensity)
+
+    // Permanently rejected Explicit Non-Goals regardless of privilege or build tier.
+    let op_s = operation_kind_name(op)
+    if op_s == "mutate_business_param" {
+        return PermissionDecision {
+            allowed: false,
+            error_code: "OBS_FORBIDDEN_BUSINESS_MUTATION_DEFERRED_V06",
+            reason: "Online mutation of business parameters is forbidden; Tunable[T] is deferred to v0.6+. Only OBS sampling/probe controls are permitted.",
+            required_permission: "none_forbidden",
+            effective_tier: tier_s,
+            effective_intensity: int_s,
+        }
+    }
+    if op_s == "arbitrary_memory_rw" {
+        return PermissionDecision {
+            allowed: false,
+            error_code: "OBS_FORBIDDEN_ARBITRARY_MEMORY_RW",
+            reason: "Arthas-style arbitrary object or local-variable memory read/write is permanently forbidden.",
+            required_permission: "none_forbidden",
+            effective_tier: tier_s,
+            effective_intensity: int_s,
+        }
+    }
+    if op_s == "hot_patch_code" {
+        return PermissionDecision {
+            allowed: false,
+            error_code: "OBS_FORBIDDEN_HOT_PATCH",
+            reason: "Live code hot-patching is permanently forbidden by Kova OBS safety invariants.",
+            required_permission: "none_forbidden",
+            effective_tier: tier_s,
+            effective_intensity: int_s,
+        }
+    }
+    if op_s == "adhoc_sql_ognl_query" {
+        return PermissionDecision {
+            allowed: false,
+            error_code: "OBS_FORBIDDEN_ADHOC_QUERY_DIALECT",
+            reason: "Ad-hoc SQL/OGNL text query dialects are permanently forbidden; use typed causal commands or verified pred_vm plans.",
+            required_permission: "none_forbidden",
+            effective_tier: tier_s,
+            effective_intensity: int_s,
+        }
+    }
+
+    // Online intensity = Off blocks live probes and hindsight triggers, while offline diff remains allowed.
+    if int_s == "off" && op_s != "obs_diff" {
+        return PermissionDecision {
+            allowed: false,
+            error_code: "OBS_INTENSITY_OFF",
+            reason: "OBS online intensity is off; enable always_on_light, hindsight_trigger, or bounded_probe.",
+            required_permission: permission_level_name(perm),
+            effective_tier: tier_s,
+            effective_intensity: int_s,
+        }
+    }
+
+    // Bounded probe opening requires BoundedProbeOperator + InspectableTier + BoundedProbe intensity.
+    if op_s == "open_bounded_probe" {
+        if permission_level_name(perm) != "bounded_probe_operator" {
+            return PermissionDecision {
+                allowed: false,
+                error_code: "OBS_PERMISSION_DENIED_READ_ONLY",
+                reason: "Opening a bounded probe requires BoundedProbeOperator permission; ReadOnlyQuery cannot arm probes.",
+                required_permission: "bounded_probe_operator",
+                effective_tier: tier_s,
+                effective_intensity: int_s,
+            }
+        }
+        if tier_s != "inspectable" {
+            return PermissionDecision {
+                allowed: false,
+                error_code: "OBS_TIER_REQUIRES_INSPECTABLE",
+                reason: "Bounded detailed probes require InspectableTier build; ReleaseTier allows read-only and hindsight only.",
+                required_permission: "bounded_probe_operator",
+                effective_tier: tier_s,
+                effective_intensity: int_s,
+            }
+        }
+        if int_s != "bounded_probe" {
+            return PermissionDecision {
+                allowed: false,
+                error_code: "OBS_INTENSITY_REQUIRES_BOUNDED_PROBE",
+                reason: "Opening a bounded probe requires online intensity set to bounded_probe.",
+                required_permission: "bounded_probe_operator",
+                effective_tier: tier_s,
+                effective_intensity: int_s,
+            }
+        }
+        return PermissionDecision {
+            allowed: true,
+            error_code: "",
+            reason: "allowed",
+            required_permission: "bounded_probe_operator",
+            effective_tier: tier_s,
+            effective_intensity: int_s,
+        }
+    }
+
+    // Hindsight trigger requires BoundedProbeOperator and HindsightTrigger or BoundedProbe intensity.
+    if op_s == "trigger_hindsight" {
+        if permission_level_name(perm) != "bounded_probe_operator" {
+            return PermissionDecision {
+                allowed: false,
+                error_code: "OBS_PERMISSION_DENIED_READ_ONLY",
+                reason: "Triggering Hindsight ring capture requires BoundedProbeOperator permission.",
+                required_permission: "bounded_probe_operator",
+                effective_tier: tier_s,
+                effective_intensity: int_s,
+            }
+        }
+        if int_s != "hindsight_trigger" && int_s != "bounded_probe" {
+            return PermissionDecision {
+                allowed: false,
+                error_code: "OBS_INTENSITY_REQUIRES_HINDSIGHT",
+                reason: "Hindsight trigger requires hindsight_trigger or bounded_probe online intensity.",
+                required_permission: "bounded_probe_operator",
+                effective_tier: tier_s,
+                effective_intensity: int_s,
+            }
+        }
+        return PermissionDecision {
+            allowed: true,
+            error_code: "",
+            reason: "allowed",
+            required_permission: "bounded_probe_operator",
+            effective_tier: tier_s,
+            effective_intensity: int_s,
+        }
+    }
+
+    // Read-only causal commands (`why_*`, `obs_diff`): allowed for both ReadOnlyQuery and BoundedProbeOperator.
+    return PermissionDecision {
+        allowed: true,
+        error_code: "",
+        reason: "allowed",
+        required_permission: "read_only_query",
+        effective_tier: tier_s,
+        effective_intensity: int_s,
+    }
+}
+
+// ============================================================================
+// 2. Read-Only Causal Commands: `why_waiting`, `why_retained`,
+//    `why_not_quiescent`, and `why_slow`
+// ============================================================================
+
+pub struct WaitChainFact {
+    pub fact_id: String,
+    pub waiter_id: String,
+    pub target_resource_id: String,
+    pub owner_id: String,
+    pub wait_category: String,
+    pub worker_id: i64,
+    pub worker_pid: i64,
+    pub since_mono_ns: i64,
+    pub recovery_condition: String,
+}
+
+pub struct WhyWaitingDiagReport {
+    pub status: ResultStatus,
+    pub error_code: String,
+    pub target_task_id: String,
+    pub hop_count: i64,
+    pub root_blocker_id: String,
+    pub observed_wait_cycle_candidate: bool,
+    pub dropped_range_count: i64,
+    pub report_json: String,
+}
+
+@io
+pub fn run_why_waiting(
+    perm: ObsPermissionLevel,
+    tier: ObsBuildTier,
+    intensity: ObsOnlineIntensity,
+    build_id: String,
+    code_epoch: String,
+    target_task_id: String,
+    facts: []WaitChainFact,
+    dropped_ranges: []DroppedRange,
+) -> WhyWaitingDiagReport {
+    let dec = check_obs_permission(perm, tier, intensity, ObsOperationKind.WhyWaiting)
+    if !dec.allowed {
+        return WhyWaitingDiagReport {
+            status: ResultStatus.Denied,
+            error_code: dec.error_code,
+            target_task_id: target_task_id,
+            hop_count: 0,
+            root_blocker_id: "",
+            observed_wait_cycle_candidate: false,
+            dropped_range_count: dropped_ranges.len(),
+            report_json: "",
+        }
+    }
+
+    let mut cur = target_task_id
+    let mut visited = Vec[String].new()
+    let mut chain_fact_ids = Vec[String].new()
+    let mut cycle = false
+    let mut hops: i64 = 0
+    let mut step = 0
+    while step < 16 {
+        visited.push("" + cur)
+        let mut found = false
+        let mut fi = 0
+        while fi < facts.len() {
+            if facts[fi].waiter_id == cur {
+                chain_fact_ids.push(facts[fi].fact_id)
+                hops += 1
+                let next_owner = if byte_len(facts[fi].owner_id) > 0 {
+                    facts[fi].owner_id
+                } else {
+                    facts[fi].target_resource_id
+                }
+                let mut vi = 0
+                while vi < visited.len() {
+                    if visited.index_get(vi) == next_owner {
+                        cycle = true
+                    }
+                    vi += 1
+                }
+                cur = next_owner
+                found = true
+                break
+            }
+            fi += 1
+        }
+        if !found || cycle {
+            break
+        }
+        step += 1
+    }
+
+    let status = if dropped_ranges.len() > 0 || hops == 0 {
+        ResultStatus.Partial
+    } else {
+        ResultStatus.Ok
+    }
+
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("command", "why_waiting")
+    b.field_str("status", result_status_name(status))
+    b.field_str("build_id", build_id)
+    b.field_str("code_epoch", code_epoch)
+    b.field_str("target_task_id", target_task_id)
+    b.field_i64("hop_count", hops)
+    b.field_str("root_blocker_id", cur)
+    b.field_bool("observed_wait_cycle_candidate", cycle)
+    b.field_bool("is_proven_deadlock", false)
+    b.field_i64("dropped_range_count", dropped_ranges.len())
+    b.begin_field_array("evidence_fact_ids")
+    let mut ci = 0
+    while ci < chain_fact_ids.len() {
+        b.elem_str(chain_fact_ids.index_get(ci))
+        ci += 1
+    }
+    b.end_array()
+    b.end_object()
+    let summary_json = b.finish()
+
+    let mut shards = Vec[ShardSampleMeta].new()
+    let mut missing = Vec[String].new()
+    if hops == 0 {
+        missing.push("no_observed_wait_edge_for_target")
+    }
+    let mut drops = Vec[DroppedRange].new()
+    let mut di = 0
+    while di < dropped_ranges.len() {
+        drops.push(dropped_ranges[di])
+        di += 1
+    }
+    let mut queries = Vec[String].new()
+    queries.push("why_waiting")
+    queries.push("why_slow")
+
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: "",
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Task, local_id: 1, generation: 1 },
+        build_id: build_id,
+        code_epoch: code_epoch,
+        symbolization_available: true,
+        window_start_ns: 0,
+        window_end_ns: 0,
+        scope: CaptureScope.ProcessLocal,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: move shards,
+        coverage: CoverageSummary {
+            missing: move missing,
+            dropped_ranges: move drops,
+            truncation: "none",
+        },
+        data_summary_json: summary_json,
+        next_cursor: "",
+        available_queries: move queries,
+        cost: ResultCost { work_units: hops + 1, copied_bytes: 0, charged_attempts: 1 },
+    }
+    let env_json = encode_result_envelope_json(move env)
+    visited.drop()
+    chain_fact_ids.drop()
+    return WhyWaitingDiagReport {
+        status: status,
+        error_code: "",
+        target_task_id: target_task_id,
+        hop_count: hops,
+        root_blocker_id: cur,
+        observed_wait_cycle_candidate: cycle,
+        dropped_range_count: dropped_ranges.len(),
+        report_json: env_json,
+    }
+}
+
+pub struct RetentionFact {
+    pub fact_id: String,
+    pub region_id: String,
+    pub holder_id: String,
+    pub holder_kind: String,
+    pub object_id: String,
+    pub object_bytes: i64,
+    pub release_condition: String,
+}
+
+pub struct WhyRetainedDiagReport {
+    pub status: ResultStatus,
+    pub error_code: String,
+    pub region_id: String,
+    pub requested_bytes: i64,
+    pub committed_bytes: i64,
+    pub live_estimate_bytes: i64,
+    pub os_rss_bytes: i64,
+    pub exclusive_bytes: i64,
+    pub shared_bytes: i64,
+    pub unique_retained_total_bytes: i64,
+    pub is_reclamation_license: bool,
+    pub is_complete_heap_graph: bool,
+    pub report_json: String,
+}
+
+@io
+pub fn run_why_retained(
+    perm: ObsPermissionLevel,
+    tier: ObsBuildTier,
+    intensity: ObsOnlineIntensity,
+    build_id: String,
+    code_epoch: String,
+    region_id: String,
+    requested_bytes: i64,
+    committed_bytes: i64,
+    live_estimate_bytes: i64,
+    os_rss_bytes: i64,
+    edges: []RetentionFact,
+    dropped_ranges: []DroppedRange,
+) -> WhyRetainedDiagReport {
+    let dec = check_obs_permission(perm, tier, intensity, ObsOperationKind.WhyRetained)
+    if !dec.allowed {
+        return WhyRetainedDiagReport {
+            status: ResultStatus.Denied,
+            error_code: dec.error_code,
+            region_id: region_id,
+            requested_bytes: requested_bytes,
+            committed_bytes: committed_bytes,
+            live_estimate_bytes: live_estimate_bytes,
+            os_rss_bytes: os_rss_bytes,
+            exclusive_bytes: 0,
+            shared_bytes: 0,
+            unique_retained_total_bytes: 0,
+            is_reclamation_license: false,
+            is_complete_heap_graph: false,
+            report_json: "",
+        }
+    }
+
+    // Deduplicate diamond/shared object retention so multi-holder paths never double-count.
+    let mut obj_ids = Vec[String].new()
+    let mut obj_bytes = Vec[i64].new()
+    let mut obj_holders = Vec[i64].new()
+
+    let mut ei = 0
+    while ei < edges.len() {
+        if edges[ei].region_id == region_id {
+            let mut found_idx: i64 = -1
+            let mut oi = 0
+            while oi < obj_ids.len() {
+                if obj_ids.index_get(oi) == edges[ei].object_id {
+                    found_idx = oi
+                    break
+                }
+                oi += 1
+            }
+            if found_idx < 0 {
+                obj_ids.push(edges[ei].object_id)
+                obj_bytes.push(edges[ei].object_bytes)
+                obj_holders.push(1)
+            } else {
+                let prev = obj_holders.index_get(found_idx)
+                obj_holders.index_set(found_idx, prev + 1)
+            }
+        }
+        ei += 1
+    }
+
+    let mut excl: i64 = 0
+    let mut shared: i64 = 0
+    let mut k = 0
+    while k < obj_ids.len() {
+        let sz = obj_bytes.index_get(k)
+        if obj_holders.index_get(k) > 1 {
+            shared += sz
+        } else {
+            excl += sz
+        }
+        k += 1
+    }
+    let unique_total = excl + shared
+    let status = if dropped_ranges.len() > 0 { ResultStatus.Partial } else { ResultStatus.Ok }
+
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("command", "why_retained")
+    b.field_str("status", result_status_name(status))
+    b.field_str("region_id", region_id)
+    b.field_i64("requested_bytes", requested_bytes)
+    b.field_i64("committed_bytes", committed_bytes)
+    b.field_i64("live_estimate_bytes", live_estimate_bytes)
+    b.field_i64("os_rss_bytes", os_rss_bytes)
+    b.field_i64("exclusive_bytes", excl)
+    b.field_i64("shared_bytes", shared)
+    b.field_i64("unique_retained_total_bytes", unique_total)
+    b.field_bool("is_reclamation_license", false)
+    b.field_bool("is_complete_heap_graph", false)
+    b.end_object()
+    let summary_json = b.finish()
+
+    let mut shards = Vec[ShardSampleMeta].new()
+    let mut missing = Vec[String].new()
+    let mut drops = Vec[DroppedRange].new()
+    let mut di = 0
+    while di < dropped_ranges.len() {
+        drops.push(dropped_ranges[di])
+        di += 1
+    }
+    let mut queries = Vec[String].new()
+    queries.push("why_retained")
+    queries.push("why_not_quiescent")
+
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: "",
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Manager, local_id: 1, generation: 1 },
+        build_id: build_id,
+        code_epoch: code_epoch,
+        symbolization_available: true,
+        window_start_ns: 0,
+        window_end_ns: 0,
+        scope: CaptureScope.ProcessLocal,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: move shards,
+        coverage: CoverageSummary {
+            missing: move missing,
+            dropped_ranges: move drops,
+            truncation: "none",
+        },
+        data_summary_json: summary_json,
+        next_cursor: "",
+        available_queries: move queries,
+        cost: ResultCost { work_units: edges.len() + 1, copied_bytes: 0, charged_attempts: 1 },
+    }
+    let env_json = encode_result_envelope_json(move env)
+    obj_ids.drop()
+    obj_bytes.drop()
+    obj_holders.drop()
+    return WhyRetainedDiagReport {
+        status: status,
+        error_code: "",
+        region_id: region_id,
+        requested_bytes: requested_bytes,
+        committed_bytes: committed_bytes,
+        live_estimate_bytes: live_estimate_bytes,
+        os_rss_bytes: os_rss_bytes,
+        exclusive_bytes: excl,
+        shared_bytes: shared,
+        unique_retained_total_bytes: unique_total,
+        is_reclamation_license: false,
+        is_complete_heap_graph: false,
+        report_json: env_json,
+    }
+}
+
+pub struct QuiescenceCheckInput {
+    pub scope_id: String,
+    pub active_child_tasks: i64,
+    pub business_response_finished: bool,
+    pub cancel_requested: bool,
+    pub in_flight_io_ops: i64,
+    pub io_final_observed: bool,
+    pub pending_callbacks: i64,
+    pub cleanup_completed: bool,
+    pub pinned_old_epoch_frames: i64,
+    pub active_borrows_or_leases: i64,
+}
+
+pub struct WhyNotQuiescentDiagReport {
+    pub status: ResultStatus,
+    pub error_code: String,
+    pub scope_id: String,
+    pub diagnostic_quiescent: bool,
+    pub is_reclamation_license: bool,
+    pub blocker_count: i64,
+    pub primary_blocker: String,
+    pub report_json: String,
+}
+
+@io
+pub fn run_why_not_quiescent(
+    perm: ObsPermissionLevel,
+    tier: ObsBuildTier,
+    intensity: ObsOnlineIntensity,
+    build_id: String,
+    code_epoch: String,
+    input: QuiescenceCheckInput,
+    dropped_ranges: []DroppedRange,
+) -> WhyNotQuiescentDiagReport {
+    let dec = check_obs_permission(perm, tier, intensity, ObsOperationKind.WhyNotQuiescent)
+    if !dec.allowed {
+        return WhyNotQuiescentDiagReport {
+            status: ResultStatus.Denied,
+            error_code: dec.error_code,
+            scope_id: input.scope_id,
+            diagnostic_quiescent: false,
+            is_reclamation_license: false,
+            blocker_count: 0,
+            primary_blocker: "",
+            report_json: "",
+        }
+    }
+
+    let mut blockers = Vec[String].new()
+    if input.active_child_tasks > 0 {
+        blockers.push("active_child_tasks_remaining")
+    }
+    if input.in_flight_io_ops > 0 || !input.io_final_observed {
+        blockers.push("in_flight_io_not_finalized")
+    }
+    if input.pending_callbacks > 0 {
+        blockers.push("pending_callbacks_not_drained")
+    }
+    if !input.cleanup_completed {
+        blockers.push("cleanup_not_completed")
+    }
+    if input.pinned_old_epoch_frames > 0 {
+        blockers.push("pinned_old_code_epoch_frames")
+    }
+    if input.active_borrows_or_leases > 0 {
+        blockers.push("active_borrows_or_leases")
+    }
+
+    let blocker_count = blockers.len()
+    let primary = if blocker_count > 0 { blockers.index_get(0) } else { "" }
+    let diag_q = blocker_count == 0 && dropped_ranges.len() == 0
+    let status = if dropped_ranges.len() > 0 { ResultStatus.Partial } else { ResultStatus.Ok }
+
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("command", "why_not_quiescent")
+    b.field_str("status", result_status_name(status))
+    b.field_str("scope_id", input.scope_id)
+    b.field_bool("business_response_finished", input.business_response_finished)
+    b.field_bool("cancel_requested", input.cancel_requested)
+    b.field_bool("io_final_observed", input.io_final_observed)
+    b.field_bool("cleanup_completed", input.cleanup_completed)
+    b.field_bool("diagnostic_quiescent", diag_q)
+    b.field_bool("is_reclamation_license", false)
+    b.begin_field_array("blockers")
+    let mut bi = 0
+    while bi < blockers.len() {
+        b.elem_str(blockers.index_get(bi))
+        bi += 1
+    }
+    b.end_array()
+    b.end_object()
+    let summary_json = b.finish()
+
+    let mut shards = Vec[ShardSampleMeta].new()
+    let mut missing = Vec[String].new()
+    let mut drops = Vec[DroppedRange].new()
+    let mut di = 0
+    while di < dropped_ranges.len() {
+        drops.push(dropped_ranges[di])
+        di += 1
+    }
+    let mut queries = Vec[String].new()
+    queries.push("why_not_quiescent")
+    queries.push("why_retained")
+
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: "",
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Scope, local_id: 1, generation: 1 },
+        build_id: build_id,
+        code_epoch: code_epoch,
+        symbolization_available: true,
+        window_start_ns: 0,
+        window_end_ns: 0,
+        scope: CaptureScope.ProcessLocal,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: move shards,
+        coverage: CoverageSummary {
+            missing: move missing,
+            dropped_ranges: move drops,
+            truncation: "none",
+        },
+        data_summary_json: summary_json,
+        next_cursor: "",
+        available_queries: move queries,
+        cost: ResultCost { work_units: blocker_count + 1, copied_bytes: 0, charged_attempts: 1 },
+    }
+    let env_json = encode_result_envelope_json(move env)
+    blockers.drop()
+    return WhyNotQuiescentDiagReport {
+        status: status,
+        error_code: "",
+        scope_id: input.scope_id,
+        diagnostic_quiescent: diag_q,
+        is_reclamation_license: false,
+        blocker_count: blocker_count,
+        primary_blocker: primary,
+        report_json: env_json,
+    }
+}
+
+pub struct SlowSpanNode {
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_id: String,
+    pub worker_id: i64,
+    pub worker_pid: i64,
+    pub operation: String,
+    pub start_ns: i64,
+    pub duration_ns: i64,
+    pub wait_ns: i64,
+    pub alloc_bytes: i64,
+    pub implicit_copies: i64,
+}
+
+pub struct WhySlowDiagReport {
+    pub status: ResultStatus,
+    pub error_code: String,
+    pub trace_id: String,
+    pub total_critical_path_ns: i64,
+    pub critical_path_len: i64,
+    pub bottleneck_span_id: String,
+    pub bottleneck_operation: String,
+    pub bottleneck_worker_id: i64,
+    pub bottleneck_worker_pid: i64,
+    pub bottleneck_duration_ns: i64,
+    pub missing_parent_links: i64,
+    pub dropped_range_count: i64,
+    pub report_json: String,
+}
+
+@io
+pub fn run_why_slow(
+    perm: ObsPermissionLevel,
+    tier: ObsBuildTier,
+    intensity: ObsOnlineIntensity,
+    build_id: String,
+    code_epoch: String,
+    trace_id: String,
+    spans: []SlowSpanNode,
+    dropped_ranges: []DroppedRange,
+) -> WhySlowDiagReport {
+    let dec = check_obs_permission(perm, tier, intensity, ObsOperationKind.WhySlow)
+    if !dec.allowed {
+        return WhySlowDiagReport {
+            status: ResultStatus.Denied,
+            error_code: dec.error_code,
+            trace_id: trace_id,
+            total_critical_path_ns: 0,
+            critical_path_len: 0,
+            bottleneck_span_id: "",
+            bottleneck_operation: "",
+            bottleneck_worker_id: -1,
+            bottleneck_worker_pid: 0,
+            bottleneck_duration_ns: 0,
+            missing_parent_links: 0,
+            dropped_range_count: dropped_ranges.len(),
+            report_json: "",
+        }
+    }
+
+    // Filter spans for trace_id, verify parent_id linkage, and extract critical path.
+    let mut matching = Vec[SlowSpanNode].new()
+    let mut i = 0
+    while i < spans.len() {
+        if spans[i].trace_id == trace_id {
+            matching.push(spans[i])
+        }
+        i += 1
+    }
+
+    let mut missing_parents: i64 = 0
+    let mut best_leaf_idx: i64 = -1
+    let mut best_leaf_dur: i64 = -1
+    let mut bottleneck_idx: i64 = -1
+    let mut bottleneck_dur: i64 = -1
+
+    let mut mi = 0
+    while mi < matching.len() {
+        let sp = matching.index_get(mi)
+        if sp.duration_ns > bottleneck_dur {
+            bottleneck_dur = sp.duration_ns
+            bottleneck_idx = mi
+        }
+        if byte_len(sp.parent_id) > 0 {
+            let mut found_parent = false
+            let mut pj = 0
+            while pj < matching.len() {
+                if matching.index_get(pj).span_id == sp.parent_id {
+                    found_parent = true
+                    break
+                }
+                pj += 1
+            }
+            if !found_parent {
+                missing_parents += 1
+            }
+        }
+        // Check if leaf (no child points to sp.span_id as parent_id)
+        let mut has_child = false
+        let mut cj = 0
+        while cj < matching.len() {
+            if matching.index_get(cj).parent_id == sp.span_id {
+                has_child = true
+                break
+            }
+            cj += 1
+        }
+        if !has_child && sp.duration_ns > best_leaf_dur {
+            best_leaf_dur = sp.duration_ns
+            best_leaf_idx = mi
+        }
+        mi += 1
+    }
+
+    // Walk up parent_id chain from slowest leaf to root across workers.
+    let mut path_indices = Vec[i64].new()
+    let mut total_cp_ns: i64 = 0
+    if best_leaf_idx >= 0 {
+        let mut cur_idx = best_leaf_idx
+        let mut depth = 0
+        while cur_idx >= 0 && depth < 32 {
+            path_indices.push(cur_idx + 0)
+            let cur_sp = matching.index_get(cur_idx)
+            total_cp_ns += cur_sp.duration_ns
+            if byte_len(cur_sp.parent_id) == 0 {
+                break
+            }
+            let mut next_idx: i64 = -1
+            let mut pj = 0
+            while pj < matching.len() {
+                if matching.index_get(pj).span_id == cur_sp.parent_id {
+                    next_idx = pj
+                    break
+                }
+                pj += 1
+            }
+            cur_idx = next_idx
+            depth += 1
+        }
+    }
+
+    let bn_span_id = if bottleneck_idx >= 0 { matching.index_get(bottleneck_idx).span_id } else { "" }
+    let bn_op = if bottleneck_idx >= 0 { matching.index_get(bottleneck_idx).operation } else { "" }
+    let bn_wid = if bottleneck_idx >= 0 { matching.index_get(bottleneck_idx).worker_id } else { -1 }
+    let bn_wpid = if bottleneck_idx >= 0 { matching.index_get(bottleneck_idx).worker_pid } else { 0 }
+    let bn_dur = if bottleneck_idx >= 0 { matching.index_get(bottleneck_idx).duration_ns } else { 0 }
+
+    let status = if matching.len() == 0 || dropped_ranges.len() > 0 || missing_parents > 0 {
+        ResultStatus.Partial
+    } else {
+        ResultStatus.Ok
+    }
+
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("command", "why_slow")
+    b.field_str("status", result_status_name(status))
+    b.field_str("trace_id", trace_id)
+    b.field_i64("total_critical_path_ns", total_cp_ns)
+    b.field_i64("critical_path_len", path_indices.len())
+    b.field_str("bottleneck_span_id", bn_span_id)
+    b.field_str("bottleneck_operation", bn_op)
+    b.field_i64("bottleneck_worker_id", bn_wid)
+    b.field_i64("bottleneck_worker_pid", bn_wpid)
+    b.field_i64("bottleneck_duration_ns", bn_dur)
+    b.field_i64("missing_parent_links", missing_parents)
+    b.field_i64("dropped_range_count", dropped_ranges.len())
+    b.begin_field_array("critical_path")
+    let mut pi = path_indices.len() - 1
+    while pi >= 0 {
+        let sp = matching.index_get(path_indices.index_get(pi))
+        b.begin_object()
+        b.field_str("span_id", sp.span_id)
+        b.field_str("parent_id", sp.parent_id)
+        b.field_i64("worker_id", sp.worker_id)
+        b.field_i64("worker_pid", sp.worker_pid)
+        b.field_str("operation", sp.operation)
+        b.field_i64("duration_ns", sp.duration_ns)
+        b.field_i64("wait_ns", sp.wait_ns)
+        b.field_i64("alloc_bytes", sp.alloc_bytes)
+        b.field_i64("implicit_copies", sp.implicit_copies)
+        b.end_object()
+        pi -= 1
+    }
+    b.end_array()
+    b.end_object()
+    let summary_json = b.finish()
+
+    let mut shards = Vec[ShardSampleMeta].new()
+    let mut missing = Vec[String].new()
+    if missing_parents > 0 {
+        missing.push("unlinked_parent_id_span")
+    }
+    let mut drops = Vec[DroppedRange].new()
+    let mut di = 0
+    while di < dropped_ranges.len() {
+        drops.push(dropped_ranges[di])
+        di += 1
+    }
+    let mut queries = Vec[String].new()
+    queries.push("why_slow")
+    queries.push("why_waiting")
+
+    let cp_len = path_indices.len()
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: "",
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: EntityRef { process_incarnation: "live-diag", kind: EntityKind.Task, local_id: 1, generation: 1 },
+        build_id: build_id,
+        code_epoch: code_epoch,
+        symbolization_available: true,
+        window_start_ns: 0,
+        window_end_ns: 0,
+        scope: CaptureScope.ProcessLocal,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: move shards,
+        coverage: CoverageSummary {
+            missing: move missing,
+            dropped_ranges: move drops,
+            truncation: "none",
+        },
+        data_summary_json: summary_json,
+        next_cursor: "",
+        available_queries: move queries,
+        cost: ResultCost { work_units: matching.len() + 1, copied_bytes: 0, charged_attempts: 1 },
+    }
+    let env_json = encode_result_envelope_json(move env)
+    matching.drop()
+    path_indices.drop()
+    return WhySlowDiagReport {
+        status: status,
+        error_code: "",
+        trace_id: trace_id,
+        total_critical_path_ns: total_cp_ns,
+        critical_path_len: cp_len,
+        bottleneck_span_id: bn_span_id,
+        bottleneck_operation: bn_op,
+        bottleneck_worker_id: bn_wid,
+        bottleneck_worker_pid: bn_wpid,
+        bottleneck_duration_ns: bn_dur,
+        missing_parent_links: missing_parents,
+        dropped_range_count: dropped_ranges.len(),
+        report_json: env_json,
+    }
+}
+
+// ============================================================================
+// 3. `kova obs diff`: Stable vs Canary Behavior Fingerprint Diff JSON
+// ============================================================================
+
+pub struct BehaviorFingerprint {
+    pub build_id: String,
+    pub code_epoch: String,
+    pub sample_requests: i64,
+    pub alloc_bytes_per_req: i64,
+    pub alloc_count_per_req: i64,
+    pub suspends_per_req: i64,
+    pub implicit_copies_per_req: i64,
+    pub quiescence_p95_us: i64,
+    pub p99_latency_us: i64,
+}
+
+pub struct ObsDiffThresholds {
+    pub max_alloc_bytes_delta: i64,
+    pub max_suspends_delta: i64,
+    pub max_implicit_copies_delta: i64,
+    pub max_quiescence_p95_delta_us: i64,
+}
+
+impl ObsDiffThresholds {
+    pub fn default_ci_v1() -> ObsDiffThresholds {
+        return ObsDiffThresholds {
+            max_alloc_bytes_delta: 1024,
+            max_suspends_delta: 0,
+            max_implicit_copies_delta: 0,
+            max_quiescence_p95_delta_us: 200,
+        }
+    }
+}
+
+pub struct ObsDiffReport {
+    pub status: ResultStatus,
+    pub error_code: String,
+    pub has_regression: bool,
+    pub alloc_regression: bool,
+    pub suspend_count_regression: bool,
+    pub implicit_copy_regression: bool,
+    pub quiescence_regression: bool,
+    pub alloc_bytes_delta: i64,
+    pub suspends_delta: i64,
+    pub implicit_copies_delta: i64,
+    pub quiescence_p95_delta_us: i64,
+    pub diff_json: String,
+}
+
+@io
+pub fn compute_obs_diff(
+    perm: ObsPermissionLevel,
+    tier: ObsBuildTier,
+    intensity: ObsOnlineIntensity,
+    stable: BehaviorFingerprint,
+    canary: BehaviorFingerprint,
+    thresholds: ObsDiffThresholds,
+) -> ObsDiffReport {
+    let dec = check_obs_permission(perm, tier, intensity, ObsOperationKind.ObsDiff)
+    if !dec.allowed {
+        return ObsDiffReport {
+            status: ResultStatus.Denied,
+            error_code: dec.error_code,
+            has_regression: false,
+            alloc_regression: false,
+            suspend_count_regression: false,
+            implicit_copy_regression: false,
+            quiescence_regression: false,
+            alloc_bytes_delta: 0,
+            suspends_delta: 0,
+            implicit_copies_delta: 0,
+            quiescence_p95_delta_us: 0,
+            diff_json: "",
+        }
+    }
+
+    let d_alloc = canary.alloc_bytes_per_req - stable.alloc_bytes_per_req
+    let d_susp = canary.suspends_per_req - stable.suspends_per_req
+    let d_copy = canary.implicit_copies_per_req - stable.implicit_copies_per_req
+    let d_quiesce = canary.quiescence_p95_us - stable.quiescence_p95_us
+    let d_p99 = canary.p99_latency_us - stable.p99_latency_us
+
+    let reg_alloc = d_alloc > thresholds.max_alloc_bytes_delta
+    let reg_susp = d_susp > thresholds.max_suspends_delta
+    let reg_copy = d_copy > thresholds.max_implicit_copies_delta
+    let reg_quiesce = d_quiesce > thresholds.max_quiescence_p95_delta_us
+    let any_reg = reg_alloc || reg_susp || reg_copy || reg_quiesce
+
+    let mut b = JsonBuilder.new()
+    b.begin_object()
+    b.field_str("schema", "kova.obs-diff.v1")
+    b.field_str("command", "kova obs diff")
+    b.field_str("verdict", if any_reg { "regression_detected" } else { "clean" })
+    b.field_bool("has_regression", any_reg)
+    b.begin_field_object("stable")
+    b.field_str("build_id", stable.build_id)
+    b.field_str("code_epoch", stable.code_epoch)
+    b.field_i64("sample_requests", stable.sample_requests)
+    b.field_i64("alloc_bytes_per_req", stable.alloc_bytes_per_req)
+    b.field_i64("alloc_count_per_req", stable.alloc_count_per_req)
+    b.field_i64("suspends_per_req", stable.suspends_per_req)
+    b.field_i64("implicit_copies_per_req", stable.implicit_copies_per_req)
+    b.field_i64("quiescence_p95_us", stable.quiescence_p95_us)
+    b.field_i64("p99_latency_us", stable.p99_latency_us)
+    b.end_object()
+    b.begin_field_object("canary")
+    b.field_str("build_id", canary.build_id)
+    b.field_str("code_epoch", canary.code_epoch)
+    b.field_i64("sample_requests", canary.sample_requests)
+    b.field_i64("alloc_bytes_per_req", canary.alloc_bytes_per_req)
+    b.field_i64("alloc_count_per_req", canary.alloc_count_per_req)
+    b.field_i64("suspends_per_req", canary.suspends_per_req)
+    b.field_i64("implicit_copies_per_req", canary.implicit_copies_per_req)
+    b.field_i64("quiescence_p95_us", canary.quiescence_p95_us)
+    b.field_i64("p99_latency_us", canary.p99_latency_us)
+    b.end_object()
+    b.begin_field_object("delta")
+    b.field_i64("alloc_bytes_per_req", d_alloc)
+    b.field_i64("suspends_per_req", d_susp)
+    b.field_i64("implicit_copies_per_req", d_copy)
+    b.field_i64("quiescence_p95_us", d_quiesce)
+    b.field_i64("p99_latency_us", d_p99)
+    b.end_object()
+    b.begin_field_array("regressions")
+    if reg_alloc { b.elem_str("ALLOC_BYTES_REGRESSION") }
+    if reg_susp { b.elem_str("SUSPEND_COUNT_REGRESSION") }
+    if reg_copy { b.elem_str("IMPLICIT_COPY_REGRESSION") }
+    if reg_quiesce { b.elem_str("QUIESCENCE_LATENCY_REGRESSION") }
+    b.end_array()
+    b.end_object()
+    let json_out = b.finish()
+
+    return ObsDiffReport {
+        status: ResultStatus.Ok,
+        error_code: "",
+        has_regression: any_reg,
+        alloc_regression: reg_alloc,
+        suspend_count_regression: reg_susp,
+        implicit_copy_regression: reg_copy,
+        quiescence_regression: reg_quiesce,
+        alloc_bytes_delta: d_alloc,
+        suspends_delta: d_susp,
+        implicit_copies_delta: d_copy,
+        quiescence_p95_delta_us: d_quiesce,
+        diff_json: json_out,
+    }
+}
+
+// ============================================================================
+// 4. Multi-Worker OS Process IPC Evidence Parser & Aggregator
+// ============================================================================
+
+fn parse_i64_ascii(s: String) -> i64 {
+    let n = byte_len(s)
+    if n == 0 { return 0 }
+    let mut idx = 0
+    let mut neg = false
+    if byte_at(s, 0) == 45 {
+        neg = true
+        idx = 1
+    }
+    let mut acc: i64 = 0
+    while idx < n {
+        let ch = byte_at(s, idx)
+        if ch >= 48 && ch <= 57 {
+            acc = acc * 10 + (ch - 48)
+        } else {
+            break
+        }
+        idx += 1
+    }
+    return if neg { -acc } else { acc }
+}
+
+@io
+fn split_pipe_fields(line: String) -> Vec[String] {
+    let mut out = Vec[String].new()
+    let n = byte_len(line)
+    let mut start = 0
+    let mut i = 0
+    while i < n {
+        if byte_at(line, i) == 124 {
+            out.push(byte_slice(line, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(byte_slice(line, start, n))
+    return out
+}
+
+pub struct WorkerIpcIngestStats {
+    pub hello_count: i64,
+    pub event_count: i64,
+    pub dropped_frame_count: i64,
+    pub session: CaptureSessionController,
+    pub hindsight: HindsightFlightRecorder,
+    pub slow_spans: Vec[SlowSpanNode],
+}
+
+/// Ingest newline-delimited IPC frames emitted by real worker OS child processes:
+///   WORKER_HELLO|worker_id|pid|epoch|ts_ns
+///   WORKER_EVENT|worker_id|pid|trace_id|span_id|parent_id|kind|ts_ns|duration_ns|f0|f1|f2|payload_bytes
+///   WORKER_DROPPED|worker_id|start_seq|end_seq|count|reason
+@io
+pub fn ingest_worker_ipc_output(
+    move mut session: CaptureSessionController,
+    move mut hindsight: HindsightFlightRecorder,
+    move mut slow_spans: Vec[SlowSpanNode],
+    stdout_text: String,
+    plan_addr: i64,
+    plan_count: u32,
+    allowed_fields: u64,
+    sensitive_fields: u64,
+) -> WorkerIpcIngestStats {
+    let mut hellos: i64 = 0
+    let mut events: i64 = 0
+    let mut drops: i64 = 0
+
+    let n = byte_len(stdout_text)
+    let mut line_start = 0
+    let mut i = 0
+    while i <= n {
+        let is_end = i == n || byte_at(stdout_text, i) == 10
+        if is_end {
+            let mut line_end = i
+            if line_end > line_start && byte_at(stdout_text, line_end - 1) == 13 {
+                line_end -= 1
+            }
+            if line_end > line_start {
+                let line = byte_slice(stdout_text, line_start, line_end)
+                let fields = split_pipe_fields(line)
+                if fields.len() >= 1 {
+                    let tag = fields.index_get(0)
+                    if tag == "WORKER_HELLO" && fields.len() >= 5 {
+                        let wid = parse_i64_ascii(fields.index_get(1))
+                        let pid = parse_i64_ascii(fields.index_get(2))
+                        let ep = parse_i64_ascii(fields.index_get(3))
+                        let ts = parse_i64_ascii(fields.index_get(4))
+                        session = register_worker_process(move session, wid, pid, ep, ts)
+                        hellos += 1
+                    } else if tag == "WORKER_EVENT" && fields.len() >= 13 {
+                        let wid = parse_i64_ascii(fields.index_get(1))
+                        let pid = parse_i64_ascii(fields.index_get(2))
+                        let trace_id = fields.index_get(3)
+                        let span_id = fields.index_get(4)
+                        let parent_id = fields.index_get(5)
+                        let kind = fields.index_get(6)
+                        let ts = parse_i64_ascii(fields.index_get(7))
+                        let dur = parse_i64_ascii(fields.index_get(8))
+                        let f0 = parse_i64_ascii(fields.index_get(9))
+                        let f1 = parse_i64_ascii(fields.index_get(10))
+                        let f2 = parse_i64_ascii(fields.index_get(11))
+                        let pbytes = parse_i64_ascii(fields.index_get(12))
+
+                        let event_fields: [3]i64 = [f0, f1, f2]
+                        session = on_worker_native_event(
+                            move session,
+                            wid,
+                            1,
+                            ts,
+                            plan_addr,
+                            plan_count,
+                            allowed_fields,
+                            sensitive_fields,
+                            event_fields,
+                            pbytes,
+                            false,
+                        )
+                        hindsight.record_event(
+                            wid,
+                            pid,
+                            ts,
+                            trace_id,
+                            span_id,
+                            parent_id,
+                            kind,
+                            pbytes,
+                            f0,
+                            f1,
+                        )
+                        slow_spans.push(SlowSpanNode {
+                            trace_id: trace_id,
+                            span_id: span_id,
+                            parent_id: parent_id,
+                            worker_id: wid,
+                            worker_pid: pid,
+                            operation: kind,
+                            start_ns: ts,
+                            duration_ns: dur,
+                            wait_ns: f1,
+                            alloc_bytes: pbytes,
+                            implicit_copies: f2,
+                        })
+                        events += 1
+                    } else if tag == "WORKER_DROPPED" && fields.len() >= 6 {
+                        let wid = parse_i64_ascii(fields.index_get(1))
+                        let sseq = parse_i64_ascii(fields.index_get(2))
+                        let eseq = parse_i64_ascii(fields.index_get(3))
+                        let cnt = parse_i64_ascii(fields.index_get(4))
+                        let reason = fields.index_get(5)
+                        session = record_worker_dropped_range(move session, wid, sseq, eseq, cnt, reason)
+                        drops += 1
+                    }
+                }
+                fields.drop()
+            }
+            line_start = i + 1
+        }
+        i += 1
+    }
+
+    return WorkerIpcIngestStats {
+        hello_count: hellos,
+        event_count: events,
+        dropped_frame_count: drops,
+        session: move session,
+        hindsight: move hindsight,
+        slow_spans: move slow_spans,
+    }
+}
