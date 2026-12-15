@@ -15,10 +15,14 @@ EXE_SUFFIX = ".exe" if os.name == "nt" else ""
 OPAQUE_SOURCE = ROOT / "std/internal/opaque/opaque.kova"
 
 TEXT_SOURCES = (
-    *(ROOT / "std/text" / f"{name}.kova" for name in ("text", "scan", "ops", "regex", "lexer")),
+    *(ROOT / "std/text" / f"{name}.kova" for name in ("text", "scan", "ops", "lexer")),
     *(ROOT / "std/collections" / f"{name}.kova"
       for name in ("collections", "vec", "map", "deque_heap", "priority", "slotmap", "key", "resource", "slice")),
     *(ROOT / "std/contracts" / f"{name}.kova" for name in ("collections", "math", "sim_caps")),
+    *(ROOT / "std/mem" / f"{name}.kova" for name in ("mem", "blocks", "buffer", "endian", "witness")),
+    ROOT / "runtime/atomic.kova",
+    ROOT / "std/bytes/bytesize/bytesize.kova",
+    ROOT / "std/internal/allocation.kova",
     ROOT / "std/internal/rt/rt.kova",
     OPAQUE_SOURCE,
 )
