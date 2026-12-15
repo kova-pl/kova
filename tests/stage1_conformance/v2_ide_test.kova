@@ -1,0 +1,74 @@
+package kova_stage1
+
+import v2_contracts
+import v2_memory
+import v2_ide
+import hir
+import pir_abi_image
+import stage1.pir.pir_model.{PirDigest}
+import std.collections.{HashMap, Vec}
+import std.mem.{ByteSize}
+import std.json.{json_get_i64, json_get_raw, json_get_string}
+
+// A synthetic HIR isolates ownership and query behavior. The integration
+// fixture should additionally feed the actual frontend capture into freeze.
+fn make_snapshot() -> Result[V2AnalysisSnapshot, String] {
+    let mut frontend = try v2_open_frontend(ByteSize.b(67108864))
+    let result = with (mem: frontend.arena) {
+        let image = PirAbiImage {
+            version: 1, package_name: "sample", global_text: "", cleanup_push_compat: false,
+            types: Vec[PirAbiType].new(), functions: Vec[PirAbiFunc].new(), globals: Vec[PirAbiGlobal].new(),
+            files: HashMap[i64, String].new(), cgu_contracts: HashMap[String, String].new(),
+            cgu_owners: HashMap[String, String].new(),
+        }
+        let sites = Vec[V2SemanticSite].new()
+        sites.push(V2SemanticSite { path: "/tmp/" + "sample.kova", start: 3, end: 7,
+            symbol: "ma" + "in", type_name: "i" + "64", kind: "defini" + "tion" })
+        let bodies = Vec[HirFrontendBody].new()
+        let digests = HashMap[String, PirDigest].new()
+        let hir = V2TypedHir { declarations: image, bodies: bodies, thread_local: false,
+            digests: digests, sites: sites, complete: false }
+        let frozen = v2_freeze_analysis(hir, 42)
+        pir_drop_abi(image)
+        bodies.drop(); digests.drop(); sites.drop()
+        frozen
+    }
+    v2_close_frontend(mut frontend)
+    return result
+}
+
+fn main() -> i64 {
+    let snapshot = make_snapshot() catch error { assert_msg(false, error); return 1 }
+    defer v2_drop_analysis(snapshot)
+    // Try to reuse the original arena's memory before reading the snapshot.
+    let mut churn = v2_open_frontend(ByteSize.b(67108864)) catch error { assert_msg(false, error); return 1 }
+    with (mem: churn.arena) {
+        let noise = Vec[String].new()
+        for i in 0..1024 { noise.push("overwritten frontend allocation") }
+        noise.drop()
+    }
+    v2_close_frontend(mut churn)
+    let hit = v2_query_analysis(snapshot, 42, "/tmp/sample.kova", 3, "definition") catch error {
+        assert_msg(false, error); return 1
+    }
+    assert_msg((json_get_i64(hit, "revision") catch { None }) == Some(42), "revision")
+    assert_msg((json_get_raw(hit, "incomplete") catch { None }) == Some("true"), "partial results marked")
+    assert_msg((json_get_string(hit, "site.path") catch { None }) == Some("/tmp/sample.kova"), "owned path")
+    assert_msg((json_get_string(hit, "site.symbol") catch { None }) == Some("main"), "owned symbol")
+    assert_msg((json_get_string(hit, "site.type_name") catch { None }) == Some("i64"), "owned type")
+    assert_msg((json_get_string(hit, "site.kind") catch { None }) == Some("definition"), "owned kind")
+    assert_msg((json_get_i64(hit, "site.start") catch { None }) == Some(3), "start")
+    assert_msg((json_get_i64(hit, "site.end") catch { None }) == Some(7), "end")
+    let last = v2_query_analysis(snapshot, 42, "/tmp/sample.kova", 6, "hover") catch error {
+        assert_msg(false, error); return 1
+    }
+    assert_msg((json_get_string(last, "site.symbol") catch { None }) == Some("main"), "last included byte")
+    let outside = v2_query_analysis(snapshot, 42, "/tmp/sample.kova", 7, "definition") catch error {
+        assert_msg(false, error); return 1
+    }
+    assert_msg((json_get_raw(outside, "site") catch { None }) == Some("null"), "end excluded")
+    assert_msg(v2_query_analysis(snapshot, 41, "/tmp/sample.kova", 3, "definition").is_err(), "stale revision rejected")
+    assert_msg(v2_query_analysis(snapshot, 42, "/tmp/sample.kova", -1, "definition").is_err(), "negative offset rejected")
+    assert_msg(v2_query_analysis(snapshot, 42, "/tmp/sample.kova", 3, "references").is_err(), "unsupported rejected")
+    return 0
+}
