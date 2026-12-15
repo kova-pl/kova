@@ -1,0 +1,287 @@
+//! Cross-process relative remaining Deadline TTL header propagation.
+//!
+//! Never transmits absolute wall-clock timestamps across network boundaries:
+//! local monotonic `deadline_mono_ns` is converted to/from relative remaining TTL
+//! (`kova-deadline-ttl-ms` and `grpc-timeout`), making deadline propagation
+//! completely immune to inter-host wall-clock skew.
+
+package x.otel
+
+import rt.obs.task_context.{TaskEnvelope64}
+import std.fmt.{fmt_u64}
+import std.text.{byte_at, byte_len, byte_slice, trim_ascii}
+
+pub const HEADER_KOVA_DEADLINE_TTL_MS: String = "kova-deadline-ttl-ms"
+pub const HEADER_GRPC_TIMEOUT: String = "grpc-timeout"
+
+pub const NS_PER_US: u64 = 1000
+pub const NS_PER_MS: u64 = 1000000
+pub const NS_PER_SEC: u64 = 1000000000
+pub const NS_PER_MIN: u64 = 60000000000
+pub const NS_PER_HOUR: u64 = 3600000000000
+
+/// Default saturation cap for propagated relative TTL (24 hours).
+pub const DEFAULT_MAX_DEADLINE_TTL_NS: u64 = 86400000000000
+
+/// Maximum `u64` value for overflow-safe saturating monotonic addition.
+const U64_MAX_SAFE: u64 = 18446744073709551615
+
+pub enum DeadlineErr {
+    InvalidHeader,
+    NegativeTtl,
+    Expired,
+    NoDeadline,
+    Overflow,
+}
+
+/// Policy controlling upper-bound saturation and optional network transit margin.
+pub struct DeadlinePolicy {
+    pub max_ttl_ns: u64,
+    pub network_margin_ns: u64,
+}
+
+pub fn default_deadline_policy() -> DeadlinePolicy {
+    return DeadlinePolicy {
+        max_ttl_ns: DEFAULT_MAX_DEADLINE_TTL_NS,
+        network_margin_ns: 0,
+    }
+}
+
+/// Decoded relative deadline budget metadata.
+pub struct DeadlineBudget {
+    pub remaining_ns: u64,
+    pub local_deadline_mono_ns: u64,
+    pub saturated: bool,
+}
+
+fn clamp_remaining_ns(raw_ns: u64, policy: DeadlinePolicy) -> (u64, bool) {
+    let cap = if policy.max_ttl_ns > 0 { policy.max_ttl_ns } else { DEFAULT_MAX_DEADLINE_TTL_NS }
+    if raw_ns > cap {
+        return (cap, true)
+    }
+    return (raw_ns, false)
+}
+
+fn saturating_add_u64(a: u64, b: u64) -> (u64, bool) {
+    if b > U64_MAX_SAFE - a {
+        return (U64_MAX_SAFE, true)
+    }
+    return (a + b, false)
+}
+
+fn parse_unsigned_decimal(s: String, start: i64, end: i64) -> Result[(u64, bool), DeadlineErr] {
+    if end <= start {
+        return Err(DeadlineErr.InvalidHeader)
+    }
+    let mut val: u64 = 0
+    let mut saturated = false
+    let mut i = start
+    while i < end {
+        let ch = byte_at(s, i)
+        if ch < 48 || ch > 57 {
+            return Err(DeadlineErr.InvalidHeader)
+        }
+        let digit = builtin.lossy_to[u64](ch - 48)
+        if !saturated {
+            if val > (U64_MAX_SAFE - digit) / 10 {
+                val = U64_MAX_SAFE
+                saturated = true
+            } else {
+                val = val * 10 + digit
+            }
+        }
+        i += 1
+    }
+    return Ok((val, saturated))
+}
+
+fn saturating_mul_u64(a: u64, b: u64) -> (u64, bool) {
+    if a == 0 || b == 0 {
+        return (0, false)
+    }
+    if a > U64_MAX_SAFE / b {
+        return (U64_MAX_SAFE, true)
+    }
+    return (a * b, false)
+}
+
+/// Compute remaining nanoseconds from a local monotonic deadline.
+pub fn remaining_deadline_ns(
+    deadline_mono_ns: u64,
+    now_mono_ns: u64,
+    policy: DeadlinePolicy,
+) -> Result[(u64, bool), DeadlineErr] {
+    if deadline_mono_ns == 0 {
+        return Err(DeadlineErr.NoDeadline)
+    }
+    if deadline_mono_ns <= now_mono_ns {
+        return Err(DeadlineErr.Expired)
+    }
+    let raw_remaining = deadline_mono_ns - now_mono_ns
+    if raw_remaining <= policy.network_margin_ns {
+        return Err(DeadlineErr.Expired)
+    }
+    let adjusted = raw_remaining - policy.network_margin_ns
+    return Ok(clamp_remaining_ns(adjusted, policy))
+}
+
+/// Encode local monotonic `deadline_mono_ns` as a `kova-deadline-ttl-ms` header value.
+/// Uses floor division to ms with a 1ms minimum when sub-millisecond budget remains.
+pub fn encode_kova_deadline_ttl_ms(
+    deadline_mono_ns: u64,
+    now_mono_ns: u64,
+    policy: DeadlinePolicy,
+) -> Result[String, DeadlineErr] {
+    let (rem_ns, _) = try remaining_deadline_ns(deadline_mono_ns, now_mono_ns, policy)
+    let rem_ms = rem_ns / NS_PER_MS
+    let wire_ms: u64 = if rem_ms == 0 { 1 } else { rem_ms }
+    return Ok(fmt_u64(wire_ms))
+}
+
+/// Decode `kova-deadline-ttl-ms` header value into a local monotonic deadline.
+/// Rejects negative values (`-5`) and zero (`0` -> `Expired`); saturates huge TTLs.
+pub fn decode_kova_deadline_ttl_ms(
+    header_value: String,
+    now_mono_ns: u64,
+    policy: DeadlinePolicy,
+) -> Result[DeadlineBudget, DeadlineErr] {
+    let trimmed = trim_ascii(header_value)
+    let n = byte_len(trimmed)
+    if n == 0 {
+        return Err(DeadlineErr.InvalidHeader)
+    }
+    if byte_at(trimmed, 0) == 45 {
+        return Err(DeadlineErr.NegativeTtl)
+    }
+    let (ms_val, parse_sat) = try parse_unsigned_decimal(trimmed, 0, n)
+    if ms_val == 0 {
+        return Err(DeadlineErr.Expired)
+    }
+    let (raw_ns, mul_sat) = saturating_mul_u64(ms_val, NS_PER_MS)
+    let (clamped_ns, cap_sat) = clamp_remaining_ns(raw_ns, policy)
+    let (local_dl, add_sat) = saturating_add_u64(now_mono_ns, clamped_ns)
+    return Ok(DeadlineBudget {
+        remaining_ns: clamped_ns,
+        local_deadline_mono_ns: local_dl,
+        saturated: parse_sat || mul_sat || cap_sat || add_sat,
+    })
+}
+
+/// Encode local monotonic `deadline_mono_ns` as a standard `grpc-timeout` wire value
+/// (`<digits><unit>` where unit is `n`, `u`, `m`, `S`, `M`, `H`).
+pub fn encode_grpc_timeout(
+    deadline_mono_ns: u64,
+    now_mono_ns: u64,
+    policy: DeadlinePolicy,
+) -> Result[String, DeadlineErr] {
+    let (rem_ns, _) = try remaining_deadline_ns(deadline_mono_ns, now_mono_ns, policy)
+    if rem_ns >= NS_PER_HOUR && (rem_ns % NS_PER_HOUR) == 0 {
+        return Ok(fmt_u64(rem_ns / NS_PER_HOUR) + "H")
+    }
+    if rem_ns >= NS_PER_MIN && (rem_ns % NS_PER_MIN) == 0 {
+        return Ok(fmt_u64(rem_ns / NS_PER_MIN) + "M")
+    }
+    if rem_ns >= NS_PER_SEC && (rem_ns % NS_PER_SEC) == 0 {
+        return Ok(fmt_u64(rem_ns / NS_PER_SEC) + "S")
+    }
+    if rem_ns >= NS_PER_MS {
+        return Ok(fmt_u64(rem_ns / NS_PER_MS) + "m")
+    }
+    if rem_ns >= NS_PER_US {
+        return Ok(fmt_u64(rem_ns / NS_PER_US) + "u")
+    }
+    return Ok(fmt_u64(rem_ns) + "n")
+}
+
+/// Decode a `grpc-timeout` header value (`H`/`M`/`S`/`m`/`u`/`n`) into a local
+/// monotonic deadline. Enforces gRPC's 1..8 digit wire constraint and saturates
+/// against `policy.max_ttl_ns`.
+pub fn decode_grpc_timeout(
+    header_value: String,
+    now_mono_ns: u64,
+    policy: DeadlinePolicy,
+) -> Result[DeadlineBudget, DeadlineErr] {
+    let trimmed = trim_ascii(header_value)
+    let n = byte_len(trimmed)
+    if n < 2 {
+        return Err(DeadlineErr.InvalidHeader)
+    }
+    if byte_at(trimmed, 0) == 45 {
+        return Err(DeadlineErr.NegativeTtl)
+    }
+    // Standard gRPC timeout has at most 8 ASCII digits + 1 unit character.
+    if n - 1 > 8 {
+        return Err(DeadlineErr.InvalidHeader)
+    }
+    let unit = byte_at(trimmed, n - 1)
+    let scale: u64 = if unit == 72 { NS_PER_HOUR }      // 'H'
+        else if unit == 77 { NS_PER_MIN }               // 'M'
+        else if unit == 83 { NS_PER_SEC }               // 'S'
+        else if unit == 109 { NS_PER_MS }               // 'm'
+        else if unit == 117 { NS_PER_US }               // 'u'
+        else if unit == 110 { 1 }                       // 'n'
+        else { return Err(DeadlineErr.InvalidHeader) }
+
+    let (num, parse_sat) = try parse_unsigned_decimal(trimmed, 0, n - 1)
+    if num == 0 {
+        return Err(DeadlineErr.Expired)
+    }
+    let (raw_ns, mul_sat) = saturating_mul_u64(num, scale)
+    let (clamped_ns, cap_sat) = clamp_remaining_ns(raw_ns, policy)
+    let (local_dl, add_sat) = saturating_add_u64(now_mono_ns, clamped_ns)
+    return Ok(DeadlineBudget {
+        remaining_ns: clamped_ns,
+        local_deadline_mono_ns: local_dl,
+        saturated: parse_sat || mul_sat || cap_sat || add_sat,
+    })
+}
+
+/// Extract a relative deadline from raw HTTP headers (`kova-deadline-ttl-ms` first,
+/// falling back to `grpc-timeout`).
+pub fn extract_deadline_from_headers(
+    raw_headers: String,
+    now_mono_ns: u64,
+    policy: DeadlinePolicy,
+) -> Result[DeadlineBudget, DeadlineErr] {
+    match find_http_header_ci(raw_headers, HEADER_KOVA_DEADLINE_TTL_MS) {
+        Some(v) => { return decode_kova_deadline_ttl_ms(v, now_mono_ns, policy) }
+        None => {}
+    }
+    match find_http_header_ci(raw_headers, HEADER_GRPC_TIMEOUT) {
+        Some(v) => { return decode_grpc_timeout(v, now_mono_ns, policy) }
+        None => { return Err(DeadlineErr.NoDeadline) }
+    }
+}
+
+/// Format both `kova-deadline-ttl-ms` and `grpc-timeout` HTTP headers for outbound calls.
+pub fn inject_deadline_headers(
+    deadline_mono_ns: u64,
+    now_mono_ns: u64,
+    policy: DeadlinePolicy,
+) -> Result[String, DeadlineErr] {
+    let ttl_ms = try encode_kova_deadline_ttl_ms(deadline_mono_ns, now_mono_ns, policy)
+    let grpc_t = try encode_grpc_timeout(deadline_mono_ns, now_mono_ns, policy)
+    return Ok("kova-deadline-ttl-ms: " + ttl_ms + "\r\ngrpc-timeout: " + grpc_t + "\r\n")
+}
+
+/// Apply a propagated local monotonic deadline onto `TaskEnvelope64`, strictly
+/// tightening if the envelope already carries an earlier deadline.
+pub fn envelope_with_deadline(env: TaskEnvelope64, local_deadline_mono_ns: u64) -> TaskEnvelope64 {
+    let effective = if env.deadline_mono_ns == 0 || local_deadline_mono_ns < env.deadline_mono_ns {
+        local_deadline_mono_ns
+    } else {
+        env.deadline_mono_ns
+    }
+    return TaskEnvelope64 {
+        task_id_gen: env.task_id_gen,
+        scope_id_gen: env.scope_id_gen,
+        trace_id_hi: env.trace_id_hi,
+        trace_id_lo: env.trace_id_lo,
+        span_id: env.span_id,
+        deadline_mono_ns: effective,
+        retry_budget_ptr: env.retry_budget_ptr,
+        owner_ledger_id: env.owner_ledger_id,
+        workload_id: env.workload_id,
+        flags: env.flags,
+    }
+}

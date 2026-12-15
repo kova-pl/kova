@@ -1,0 +1,204 @@
+//! W3C TraceContext (`traceparent` / `tracestate`) propagation bridged to
+//! Kova's native 64-byte `TaskEnvelope64` (128-bit `trace_id`, 64-bit `span_id`).
+
+package x.otel
+
+import rt.obs.task_context.{
+    TaskEnvelope64,
+    current_task_envelope,
+    set_current_task_trace,
+    task_envelope_spawn_child,
+}
+import std.fmt.{fmt_hex_lower}
+import std.obs.trace.{
+    TraceContextErr,
+    TraceParent,
+    TraceState,
+    format_traceparent,
+    format_tracestate,
+    parse_traceparent,
+    parse_tracestate,
+}
+import std.text.{byte_at, byte_len, byte_slice, to_lower, trim_ascii}
+
+pub const W3C_FLAG_SAMPLED: u8 = 1
+
+/// Combined W3C TraceContext carrier (`traceparent` + optional `tracestate`).
+pub struct W3cTraceContext {
+    pub parent: TraceParent,
+    pub state: TraceState,
+}
+
+/// Format a 64-bit value as zero-padded lowercase hexadecimal of `digits` width.
+pub fn hex_u64_padded(value: u64, digits: i64) -> String {
+    let hex = fmt_hex_lower(builtin.bitcast[i64](value))
+    let pad = digits - byte_len(hex)
+    if pad <= 0 {
+        return hex
+    }
+    return byte_slice("0000000000000000", 0, pad) + hex
+}
+
+/// Format the native 128-bit `TaskEnvelope64` trace ID as 32 lowercase hex digits.
+pub fn format_trace_id_hex(trace_id_hi: u64, trace_id_lo: u64) -> String {
+    return hex_u64_padded(trace_id_hi, 16) + hex_u64_padded(trace_id_lo, 16)
+}
+
+/// Format the native 64-bit `TaskEnvelope64` span ID as 16 lowercase hex digits.
+pub fn format_span_id_hex(span_id: u64) -> String {
+    return hex_u64_padded(span_id, 16)
+}
+
+/// Return true if the W3C trace flags indicate sampling (bit 0).
+pub fn is_trace_sampled(parent: TraceParent) -> bool {
+    return (parent.flags & W3C_FLAG_SAMPLED) != 0
+}
+
+/// Parse a `traceparent` header value (reusing `std.obs.trace.parse_traceparent`).
+pub fn w3c_parse_traceparent(wire: String) -> Result[TraceParent, TraceContextErr] {
+    return parse_traceparent(trim_ascii(wire))
+}
+
+/// Format a `TraceParent` as a canonical W3C `traceparent` header value.
+pub fn w3c_format_traceparent(parent: TraceParent) -> Result[String, TraceContextErr] {
+    return format_traceparent(parent)
+}
+
+/// Parse and canonicalize a W3C `tracestate` header value.
+pub fn w3c_parse_tracestate(wire: String) -> Result[TraceState, TraceContextErr] {
+    return parse_tracestate(wire)
+}
+
+/// Format a validated `TraceState` into its canonical wire string.
+pub fn w3c_format_tracestate(state: TraceState) -> String {
+    return format_tracestate(state)
+}
+
+/// Build a `W3cTraceContext` directly from a `TaskEnvelope64`'s 128-bit `trace_id`
+/// and 64-bit `span_id`.
+pub fn w3c_from_envelope(env: TaskEnvelope64, sampled: bool, tracestate_wire: String) -> Result[W3cTraceContext, TraceContextErr] {
+    if (env.trace_id_hi == 0 && env.trace_id_lo == 0) || env.span_id == 0 {
+        return Err(TraceContextErr.InvalidTraceparent)
+    }
+    let state = try parse_tracestate(tracestate_wire)
+    let flags: u8 = if sampled { W3C_FLAG_SAMPLED } else { 0 }
+    return Ok(W3cTraceContext {
+        parent: TraceParent {
+            trace_id_hi: env.trace_id_hi,
+            trace_id_lo: env.trace_id_lo,
+            span_id: env.span_id,
+            flags: flags,
+        },
+        state: state,
+    })
+}
+
+/// Build a `W3cTraceContext` from the currently active task's `TaskEnvelope64`.
+@io
+pub fn w3c_from_current_task(sampled: bool) -> Result[W3cTraceContext, TraceContextErr] {
+    return w3c_from_envelope(current_task_envelope(), sampled, "")
+}
+
+/// Apply a `W3cTraceContext` onto a `TaskEnvelope64`, preserving deadline,
+/// shared atomic `retry_budget_ptr`, and workload/ledger metadata untouched.
+pub fn w3c_apply_to_envelope(ctx: W3cTraceContext, base: TaskEnvelope64) -> TaskEnvelope64 {
+    return TaskEnvelope64 {
+        task_id_gen: base.task_id_gen,
+        scope_id_gen: base.scope_id_gen,
+        trace_id_hi: ctx.parent.trace_id_hi,
+        trace_id_lo: ctx.parent.trace_id_lo,
+        span_id: ctx.parent.span_id,
+        deadline_mono_ns: base.deadline_mono_ns,
+        retry_budget_ptr: base.retry_budget_ptr,
+        owner_ledger_id: base.owner_ledger_id,
+        workload_id: base.workload_id,
+        flags: base.flags,
+    }
+}
+
+/// Apply a `W3cTraceContext` directly to the active task's native trace slot.
+@io
+pub fn w3c_apply_to_current_task(ctx: W3cTraceContext) -> bool {
+    return set_current_task_trace(ctx.parent.trace_id_hi, ctx.parent.trace_id_lo, ctx.parent.span_id)
+}
+
+/// Derive a child `TaskEnvelope64` and child `W3cTraceContext` for an outbound
+/// RPC/HTTP hop while preserving `trace_id`, `tracestate`, and shared retry budget.
+pub fn w3c_spawn_child(
+    ctx: W3cTraceContext,
+    parent_env: TaskEnvelope64,
+    child_task_id_gen: u64,
+    child_span_id: u64,
+) -> Result[(TaskEnvelope64, W3cTraceContext), TraceContextErr] {
+    if child_span_id == 0 || (ctx.parent.trace_id_hi == 0 && ctx.parent.trace_id_lo == 0) {
+        return Err(TraceContextErr.InvalidTraceparent)
+    }
+    let synced_parent = w3c_apply_to_envelope(ctx, parent_env)
+    let child_env = task_envelope_spawn_child(synced_parent, child_task_id_gen, child_span_id)
+    let child_ctx = W3cTraceContext {
+        parent: TraceParent {
+            trace_id_hi: ctx.parent.trace_id_hi,
+            trace_id_lo: ctx.parent.trace_id_lo,
+            span_id: child_span_id,
+            flags: ctx.parent.flags,
+        },
+        state: ctx.state,
+    }
+    return Ok((child_env, child_ctx))
+}
+
+/// Case-insensitive header lookup over CRLF- or LF-delimited HTTP header blocks
+/// (matching `std.http.HttpRequest.headers`).
+pub fn find_http_header_ci(raw_headers: String, target_lower: String) -> Option[String] {
+    let n = byte_len(raw_headers)
+    let mut pos = 0
+    while pos < n {
+        let mut line_end = pos
+        while line_end < n && byte_at(raw_headers, line_end) != 10 {
+            line_end += 1
+        }
+        let mut content_end = line_end
+        if content_end > pos && byte_at(raw_headers, content_end - 1) == 13 {
+            content_end -= 1
+        }
+        let mut colon = pos
+        while colon < content_end && byte_at(raw_headers, colon) != 58 {
+            colon += 1
+        }
+        if colon < content_end {
+            let name = to_lower(trim_ascii(byte_slice(raw_headers, pos, colon)))
+            if name == target_lower {
+                let value = trim_ascii(byte_slice(raw_headers, colon + 1, content_end))
+                return Some(value)
+            }
+        }
+        pos = line_end + 1
+    }
+    return None
+}
+
+/// Extract W3C `traceparent` (required) and `tracestate` (optional) from raw HTTP headers.
+pub fn extract_w3c_from_headers(raw_headers: String) -> Result[W3cTraceContext, TraceContextErr] {
+    let tp_raw = match find_http_header_ci(raw_headers, "traceparent") {
+        Some(v) => v,
+        None => { return Err(TraceContextErr.InvalidTraceparent) }
+    }
+    let parent = try parse_traceparent(tp_raw)
+    let ts_raw = match find_http_header_ci(raw_headers, "tracestate") {
+        Some(v) => v,
+        None => "",
+    }
+    let state = try parse_tracestate(ts_raw)
+    return Ok(W3cTraceContext { parent: parent, state: state })
+}
+
+/// Format W3C `traceparent` (and `tracestate` when non-empty) as CRLF-terminated
+/// HTTP header lines suitable for `std.http.HttpClientConn.request_with_headers`.
+pub fn inject_w3c_headers(ctx: W3cTraceContext) -> Result[String, TraceContextErr] {
+    let tp = try format_traceparent(ctx.parent)
+    let ts = format_tracestate(ctx.state)
+    if byte_len(ts) > 0 {
+        return Ok("traceparent: " + tp + "\r\ntracestate: " + ts + "\r\n")
+    }
+    return Ok("traceparent: " + tp + "\r\n")
+}
