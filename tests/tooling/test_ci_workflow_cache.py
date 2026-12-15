@@ -795,6 +795,19 @@ class WorkflowCacheTests(unittest.TestCase):
             "--force-parallel --parallel 3 --timeout 300",
         )
 
+    def test_windows_ctest_shards_install_the_build_python(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        for job in ("windows-x64-build", "windows-x64-tests"):
+            with self.subTest(job=job):
+                steps = jobs[job]["steps"]
+                actions = [step.get("uses") for step in steps]
+                python = steps[actions.index("ilammy/msvc-dev-cmd@v1") + 1]
+                self.assertEqual(python["uses"], "actions/setup-python@v5")
+                self.assertEqual(python["with"]["python-version"], "3.12.10")
+        configure = next(step for step in jobs["windows-x64-build"]["steps"]
+                         if step.get("name") == "Configure and build")
+        self.assertIn('"-DPython3_EXECUTABLE=$((Get-Command python).Source)"', configure["run"])
+
     def test_windows_ctest_archive_uses_workspace_as_current_directory(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
         for action, job in (("Pack", "build"), ("Unpack", "tests")):
