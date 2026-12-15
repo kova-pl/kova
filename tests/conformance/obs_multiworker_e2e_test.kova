@@ -1,0 +1,705 @@
+//! End-to-end multi-worker OS process conformance tests for KOV-1605:
+//!   1. Real multi-worker OS child processes -> pred_vm + obs_capture_session + RetiredWaitingQuiescence
+//!   2. Coverage honesty: `no_match_under_full_coverage` vs `budget_or_coverage_shortfall` + DroppedRange
+//!   3. Hindsight 16KB local flight-recorder ring + 3/30s rate limit + no redeploy/business mutation
+//!   4. P-KOV-179 ADR piggyback: `std.obs.Span.log_fields()` propagates `parent_id`
+//!   5. Read-only causal commands: `why_waiting`, `why_retained`, `why_not_quiescent`, `why_slow`
+//!   6. Permission stratification (2 build tiers x orthogonal online intensity) & Explicit Non-Goals rejection
+//!   7. `kova obs diff` Stable-vs-Canary behavior fingerprint diff JSON & regression detection
+
+package tests.conformance.obs_multiworker_e2e_test
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.obs.{Span}
+import std.process.{Cmd, current_pid}
+import std.text.{byte_slice, contains}
+import std.text.scan.{byte_len}
+
+import rt.obs.pred_vm.{alloc_native_plan_4, free_native_plan, make_native_pred_insn, verify_native_plan}
+import stage1.diagnostics.live_causal_diag.{
+    BehaviorFingerprint, ObsBuildTier, ObsDiffThresholds, ObsOnlineIntensity,
+    ObsOperationKind, ObsPermissionLevel, QuiescenceCheckInput, RetentionFact,
+    SlowSpanNode, WaitChainFact, WorkerIpcIngestStats, check_obs_permission, compute_obs_diff,
+    ingest_worker_ipc_output, run_why_not_quiescent, run_why_retained,
+    run_why_slow, run_why_waiting,
+}
+import stage1.obs_capture_session.{
+    CaptureSessionLimits, HindsightFlightRecorder, OpenSessionPlan,
+    begin_arming, close_or_cancel_session, complete_in_flight_writers, confirm_worker_armed,
+    finalize_arming_window, on_worker_native_event, open_capture_session,
+    poll_session_envelope, session_state_name, underlying_lease_state_name,
+}
+import stage1.obs_runtime_contract.{DroppedRange, result_status_name}
+
+@io
+fn i64_to_str(v: i64) -> String {
+    let mut b = JsonBuilder.new()
+    b.begin_array()
+    b.elem_i64(v)
+    b.end_array()
+    let raw = b.finish()
+    // raw is "[12345]", strip leading '[' and trailing ']'
+    return byte_slice(raw, 1, byte_len(raw) - 1)
+}
+
+@io
+fn check(cond: bool, msg: String) -> void {
+    if !cond {
+        eprintln("[FAIL] " + msg)
+        assert(false)
+    }
+}
+
+@io
+fn spawn_worker_process(script: String) -> String {
+    let cmd = match Cmd.new("/bin/sh") {
+        Ok(move c) => move c,
+        Err(_) => {
+            println("[FAIL] failed to create /bin/sh Cmd")
+            assert(false)
+            return ""
+        },
+    }
+    let out = match cmd.arg("-c").arg(script).output() {
+        Ok(move o) => move o,
+        Err(_) => {
+            println("[FAIL] failed to execute worker OS child process")
+            assert(false)
+            return ""
+        },
+    }
+    check(out.success(), "worker OS child process exited non-zero")
+    return match out.stdout_str() {
+        Ok(s) => s,
+        Err(_) => {
+            println("[FAIL] failed to decode worker stdout")
+            assert(false)
+            return ""
+        },
+    }
+}
+
+fn base_plan(key: String, workers: i64, max_hits: i64) -> OpenSessionPlan {
+    return OpenSessionPlan {
+        idempotency_key: key,
+        process_incarnation: "inc-multiworker-1605",
+        build_id: "build-v051-stable",
+        code_epoch: "epoch-42",
+        site_id: 77,
+        worker_count: workers,
+        max_hits: max_hits,
+        ttl_ns: 5000000000,
+        require_all_workers_armed: true,
+        attempt_budget: 64,
+        capture_byte_budget: 8192,
+        export_byte_budget: 8192,
+        requests_multi_lease_fanout: false,
+    }
+}
+
+// ============================================================================
+// Test 1: Real multi-worker OS processes -> pred_vm + obs_capture_session + why_slow
+// ============================================================================
+@io
+@test("multi-worker OS processes: pred_vm + obs_capture_session max_hits=1 + RetiredWaitingQuiescence")
+fn test_real_multiworker_capture_and_quiescence() -> void {
+    let parent_pid = current_pid()
+    // Spawn 3 real independent OS worker child processes emitting WORKER_HELLO with their own OS PID ($$)
+    let w0_hello = spawn_worker_process("printf 'WORKER_HELLO|0|%s|42|1000\\n' \"$$\"")
+    let w1_hello = spawn_worker_process("printf 'WORKER_HELLO|1|%s|42|1005\\n' \"$$\"")
+    let w2_hello = spawn_worker_process("printf 'WORKER_HELLO|2|%s|42|1010\\n' \"$$\"")
+
+    // Native pred_vm plan: field[0] > 100
+    let plan_addr = alloc_native_plan_4(
+        make_native_pred_insn(1, 0, 0, 0, 0, 0),
+        make_native_pred_insn(2, 1, 0, 0, 0, 100),
+        make_native_pred_insn(7, 2, 0, 1, 0, 0),
+        make_native_pred_insn(13, 0, 2, 0, 0, 0),
+    )
+    check(verify_native_plan(plan_addr, 4, 7, 0), "valid pred_vm plan must verify")
+    check(!verify_native_plan(plan_addr, 4, 7, 1), "sensitive field[0] must be rejected by pred_vm")
+
+    let limits = CaptureSessionLimits.default_v1()
+    let mut s = open_capture_session(None, base_plan("mw-key-1", 3, 1), 1000, limits)
+    check(session_state_name(s.state) == "Validated", "session must start Validated")
+    s = begin_arming(move s)
+
+    let mut hr = HindsightFlightRecorder.new(16384)
+    let mut spans = Vec[SlowSpanNode].new()
+
+    // Phase 1: Ingest WORKER_HELLO from all 3 real OS worker processes and finalize arming window
+    let h0 = ingest_worker_ipc_output(move s, move hr, move spans, w0_hello, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move h0_s, hindsight: move h0_hr, slow_spans: move h0_sp, .. } = move h0
+    s = move h0_s
+    hr = move h0_hr
+    spans = move h0_sp
+    let h1 = ingest_worker_ipc_output(move s, move hr, move spans, w1_hello, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move h1_s, hindsight: move h1_hr, slow_spans: move h1_sp, .. } = move h1
+    s = move h1_s
+    hr = move h1_hr
+    spans = move h1_sp
+    let h2 = ingest_worker_ipc_output(move s, move hr, move spans, w2_hello, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move h2_s, hindsight: move h2_hr, slow_spans: move h2_sp, .. } = move h2
+    s = move h2_s
+    hr = move h2_hr
+    spans = move h2_sp
+    s = finalize_arming_window(move s)
+    check(session_state_name(s.state) == "Armed", "all 3 workers armed must transition session to Armed")
+
+    // Verify 3 distinct real OS worker PIDs != parent_pid
+    let pid0 = s.worker_pids.index_get(0)
+    let pid1 = s.worker_pids.index_get(1)
+    let pid2 = s.worker_pids.index_get(2)
+    check(pid0 > 0 && pid1 > 0 && pid2 > 0, "all 3 workers must report real OS PIDs")
+    check(pid0 != parent_pid && pid1 != parent_pid && pid2 != parent_pid, "worker PIDs must differ from parent PID")
+    check(pid0 != pid1 && pid1 != pid2 && pid0 != pid2, "worker OS PIDs must be distinct")
+
+    // Phase 2: Ingest real worker events with causal parent_id chain across the 3 workers
+    let w0_ev = spawn_worker_process(
+        "printf 'WORKER_EVENT|0|" + i64_to_str(pid0) + "|trace-mw-1|span-root||ingress_dispatch|1100|120000|50|10000|0|128\\n'"
+    )
+    let w1_ev = spawn_worker_process(
+        "printf 'WORKER_EVENT|1|" + i64_to_str(pid1) + "|trace-mw-1|span-w1|span-root|rpc_call|1200|240000|250|40000|1|256\\n'"
+    )
+    let w2_ev = spawn_worker_process(
+        "printf 'WORKER_EVENT|2|" + i64_to_str(pid2) + "|trace-mw-1|span-w2|span-w1|db_query|1300|850000|500|200000|2|512\\n'"
+    )
+    let st0 = ingest_worker_ipc_output(move s, move hr, move spans, w0_ev, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move st0_s, hindsight: move st0_hr, slow_spans: move st0_sp, .. } = move st0
+    s = move st0_s
+    hr = move st0_hr
+    spans = move st0_sp
+    let st1 = ingest_worker_ipc_output(move s, move hr, move spans, w1_ev, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move st1_s, hindsight: move st1_hr, slow_spans: move st1_sp, .. } = move st1
+    s = move st1_s
+    hr = move st1_hr
+    spans = move st1_sp
+    let st2 = ingest_worker_ipc_output(move s, move hr, move spans, w2_ev, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move st2_s, hindsight: move st2_hr, slow_spans: move st2_sp, .. } = move st2
+    s = move st2_s
+    hr = move st2_hr
+    spans = move st2_sp
+
+    // Worker 0 had field[0]=50 (no match), Worker 1 had field[0]=250 (match #1 -> max_hits=1 reached!)
+    check(s.records.len() == 1, "max_hits=1 must allow exactly 1 atomic claim across workers")
+    check(s.records.index_get(0).claim_seq == 1, "first claimed record must have claim_seq == 1")
+    check(s.records.index_get(0).worker_id == 1, "worker 1 must win the first claim")
+
+    // Run why_slow directly on the real multi-worker spans collected from OS child processes
+    let mut no_drops = Vec[DroppedRange].new()
+    let ws_live = run_why_slow(
+        ObsPermissionLevel.ReadOnlyQuery,
+        ObsBuildTier.ReleaseTier,
+        ObsOnlineIntensity.AlwaysOnLight,
+        "build-v051-stable",
+        "epoch-42",
+        "trace-mw-1",
+        spans.as_slice(),
+        no_drops.as_slice(),
+    )
+    check(result_status_name(ws_live.status) == "ok", "live multi-worker why_slow must be Ok")
+    check(ws_live.critical_path_len == 3, "live multi-worker critical path must span all 3 processes via parent_id")
+    check(ws_live.bottleneck_span_id == "span-w2", "live bottleneck must be span-w2")
+    check(ws_live.bottleneck_worker_pid == pid2, "live bottleneck PID must match OS worker 2 PID")
+    no_drops.drop()
+
+    // Verify sensitive plan rejection increments pred_rejected_count
+    let mut s_sens = open_capture_session(None, base_plan("mw-key-sens", 1, 2), 2000, limits)
+    s_sens = begin_arming(move s_sens)
+    s_sens = confirm_worker_armed(move s_sens, 0)
+    s_sens = finalize_arming_window(move s_sens)
+    let sens_fields: [3]i64 = [999, 0, 0]
+    s_sens = on_worker_native_event(move s_sens, 0, 1, 2100, plan_addr, 4, 7, 1, sens_fields, 64, false)
+    check(s_sens.pred_rejected_count == 1, "sensitive field plan must be rejected")
+    check(s_sens.records.len() == 0, "rejected plan must not claim hits")
+    s_sens.destroy()
+
+    // Verify RetiredWaitingQuiescence blocks new session until in-flight writers complete
+    let mut s_q = open_capture_session(None, base_plan("mw-key-q", 1, 1), 3000, limits)
+    s_q = begin_arming(move s_q)
+    s_q = confirm_worker_armed(move s_q, 0)
+    s_q = finalize_arming_window(move s_q)
+    let q_fields: [3]i64 = [300, 0, 0]
+    s_q = on_worker_native_event(move s_q, 0, 1, 3100, plan_addr, 4, 7, 0, q_fields, 64, true)
+    check(session_state_name(s_q.state) == "Draining", "in-flight writer must hold session in Draining")
+    check(underlying_lease_state_name(s_q.lease_state) == "retired_waiting_quiescence", "lease must be RetiredWaitingQuiescence")
+    check(s_q.retirement_pending, "retirement_pending must be true")
+
+    // Attempt to open a new session while retirement_pending -> must be rejected
+    let s_busy = open_capture_session(Some(move s_q), base_plan("mw-key-q2", 1, 1), 3200, limits)
+    check(session_state_name(s_busy.state) == "Rejected", "new session must be rejected during RetiredWaitingQuiescence")
+    check(s_busy.reject_code == "CAP_BUSY_RETIREMENT_PENDING_SLOT_NOT_QUIESCENT", "must report retirement pending reject code")
+    s_busy.destroy()
+
+    // Verify completing in-flight writers transitions cleanly to Closed + RetiredQuiescent
+    let mut s_q3 = open_capture_session(None, base_plan("mw-key-q3", 1, 1), 4000, limits)
+    s_q3 = begin_arming(move s_q3)
+    s_q3 = confirm_worker_armed(move s_q3, 0)
+    s_q3 = finalize_arming_window(move s_q3)
+    s_q3 = on_worker_native_event(move s_q3, 0, 1, 4100, plan_addr, 4, 7, 0, q_fields, 64, true)
+    s_q3 = complete_in_flight_writers(move s_q3)
+    check(session_state_name(s_q3.state) == "Closed", "completing writers must close session")
+    check(underlying_lease_state_name(s_q3.lease_state) == "reclaimed", "lease must transition to RetiredQuiescent")
+    s_q3.destroy()
+
+    s.destroy()
+    hr.destroy()
+    spans.drop()
+    free_native_plan(plan_addr)
+    println("[PASS] Test 1: real multi-worker OS processes (pids=" + i64_to_str(pid0) + "," + i64_to_str(pid1) + "," + i64_to_str(pid2) + ") + pred_vm + obs_capture_session + RetiredWaitingQuiescence")
+}
+
+// ============================================================================
+// Test 2: Coverage honesty: no_match_under_full_coverage vs budget_or_coverage_shortfall
+// ============================================================================
+@io
+@test("coverage honesty: no_match_under_full_coverage vs budget_or_coverage_shortfall + DroppedRange")
+fn test_coverage_honesty_disambiguation() -> void {
+    let plan_addr = alloc_native_plan_4(
+        make_native_pred_insn(1, 0, 0, 0, 0, 0),
+        make_native_pred_insn(2, 1, 0, 0, 0, 1000),
+        make_native_pred_insn(7, 2, 0, 1, 0, 0),
+        make_native_pred_insn(13, 0, 2, 0, 0, 0),
+    )
+    let limits = CaptureSessionLimits.default_v1()
+
+    // Case A: Full coverage across 2 real OS workers, 0 predicate matches, 0 DroppedRange
+    let w0_a = spawn_worker_process(
+        "printf 'WORKER_HELLO|0|%s|1|1000\\nWORKER_EVENT|0|%s|tr-a|sp-0||work|1100|5000|10|0|0|64\\n' \"$$\" \"$$\""
+    )
+    let w1_a = spawn_worker_process(
+        "printf 'WORKER_HELLO|1|%s|1|1005\\nWORKER_EVENT|1|%s|tr-a|sp-1|sp-0|work|1200|5000|20|0|0|64\\n' \"$$\" \"$$\""
+    )
+
+    let mut sa = open_capture_session(None, base_plan("cov-full-1", 2, 4), 1000, limits)
+    sa = begin_arming(move sa)
+    let mut hr_a = HindsightFlightRecorder.new(16384)
+    let mut sp_a = Vec[SlowSpanNode].new()
+    let r0 = ingest_worker_ipc_output(move sa, move hr_a, move sp_a, w0_a, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move r0_s, hindsight: move r0_hr, slow_spans: move r0_sp, .. } = move r0
+    sa = move r0_s
+    hr_a = move r0_hr
+    sp_a = move r0_sp
+    let r1 = ingest_worker_ipc_output(move sa, move hr_a, move sp_a, w1_a, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move r1_s, hindsight: move r1_hr, slow_spans: move r1_sp, .. } = move r1
+    sa = move r1_s
+    hr_a = move r1_hr
+    sp_a = move r1_sp
+    sa = finalize_arming_window(move sa)
+    sa = close_or_cancel_session(move sa, false, false)
+    let poll_a = poll_session_envelope(move sa)
+    check(result_status_name(poll_a.status) == "ok", "full coverage zero match must be Ok")
+    check(poll_a.coverage_verdict == "no_match_under_full_coverage", "must report no_match_under_full_coverage")
+    poll_a.session.destroy()
+    hr_a.destroy()
+    sp_a.drop()
+
+    // Case B: Worker 1 emits a DroppedRange frame -> budget_or_coverage_shortfall + Partial
+    let w1_b = spawn_worker_process(
+        "printf 'WORKER_HELLO|1|%s|1|2005\\nWORKER_DROPPED|1|10|24|15|ring_overflow\\n' \"$$\""
+    )
+    let mut sb = open_capture_session(None, base_plan("cov-drop-1", 2, 4), 2000, limits)
+    sb = begin_arming(move sb)
+    let mut hr_b = HindsightFlightRecorder.new(16384)
+    let mut sp_b = Vec[SlowSpanNode].new()
+    let rb0 = ingest_worker_ipc_output(move sb, move hr_b, move sp_b, w0_a, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move rb0_s, hindsight: move rb0_hr, slow_spans: move rb0_sp, .. } = move rb0
+    sb = move rb0_s
+    hr_b = move rb0_hr
+    sp_b = move rb0_sp
+    let rb1 = ingest_worker_ipc_output(move sb, move hr_b, move sp_b, w1_b, plan_addr, 4, 7, 0)
+    let WorkerIpcIngestStats { session: move rb1_s, hindsight: move rb1_hr, slow_spans: move rb1_sp, .. } = move rb1
+    sb = move rb1_s
+    hr_b = move rb1_hr
+    sp_b = move rb1_sp
+    sb = finalize_arming_window(move sb)
+    sb = close_or_cancel_session(move sb, false, false)
+    let poll_b = poll_session_envelope(move sb)
+    check(result_status_name(poll_b.status) == "partial", "dropped range must degrade status to Partial")
+    check(poll_b.coverage_verdict == "budget_or_coverage_shortfall", "must report budget_or_coverage_shortfall")
+    check(contains(poll_b.envelope_json, "ring_overflow"), "envelope JSON must preserve DroppedRange reason")
+    poll_b.session.destroy()
+    hr_b.destroy()
+    sp_b.drop()
+    free_native_plan(plan_addr)
+    println("[PASS] Test 2: coverage honesty disambiguates no_match_under_full_coverage vs budget_or_coverage_shortfall + DroppedRange")
+}
+
+// ============================================================================
+// Test 3: Hindsight 16KB ring cap + eviction DroppedRange + 3/30s rate limit
+// ============================================================================
+@io
+@test("Hindsight 16KB hard cap, FIFO eviction DroppedRange, and 3-per-30s rate limit")
+fn test_hindsight_flight_recorder() -> void {
+    let mut hr = HindsightFlightRecorder.new(65536)
+    check(hr.max_bytes == 16384, "Hindsight ring must be hard-capped at 16KB")
+
+    let mut i = 0
+    while i < 5 {
+        hr.record_event(i, 4000 + i, 10000 + i * 100, "tr-h", "sp-h", "sp-root", "anomaly_trace", 4096, i, 0)
+        i += 1
+    }
+    check(hr.used_bytes <= 16384, "Hindsight used_bytes must never exceed 16KB")
+    check(hr.records.len() == 4, "4 records of 4KB should fit in 16KB ring")
+    check(hr.evicted_total == 1, "exactly 1 oldest record must be evicted")
+    check(hr.dropped_ranges.len() == 1, "eviction must emit an honest DroppedRange")
+
+    let t0: i64 = 100000000000
+    let s1 = hr.trigger_snapshot("p99_spike_1", t0)
+    check(result_status_name(s1.status) == "partial", "evicted ring snapshot must be Partial")
+    check(contains(s1.snapshot_json, "\"redeploy_required\":false"), "must not require redeploy")
+    check(contains(s1.snapshot_json, "\"business_state_mutated\":false"), "must not mutate business state")
+    check(contains(s1.snapshot_json, "hindsight_ring_16kb_eviction"), "must include eviction DroppedRange")
+
+    let s2 = hr.trigger_snapshot("p99_spike_2", t0 + 5000000000)
+    check(s2.triggers_in_window == 2, "2nd trigger in 30s window must succeed")
+    let s3 = hr.trigger_snapshot("p99_spike_3", t0 + 10000000000)
+    check(s3.triggers_in_window == 3, "3rd trigger in 30s window must succeed")
+
+    let s4 = hr.trigger_snapshot("p99_spike_4", t0 + 15000000000)
+    check(result_status_name(s4.status) == "denied", "4th trigger within 30s must be Denied")
+    check(s4.error_code == "HINDSIGHT_RATE_LIMIT_3_PER_30S", "must return 3/30s rate limit error code")
+
+    let s5 = hr.trigger_snapshot("p99_spike_after_window", t0 + 45000000000)
+    check(result_status_name(s5.status) == "partial", "trigger after 30s window must succeed again")
+    check(s5.triggers_in_window == 1, "expired timestamps must be pruned from 30s window")
+
+    hr.destroy()
+    println("[PASS] Test 3: Hindsight 16KB hard cap + eviction DroppedRange + 3-per-30s rate limit")
+}
+
+// ============================================================================
+// Test 4: P-KOV-179 ADR piggyback: std.obs.Span.log_fields() propagates parent_id
+// ============================================================================
+@io
+@test("P-KOV-179: std.obs.Span.log_fields() propagates parent_id for child spans")
+fn test_std_obs_span_log_fields_parent_id() -> void {
+    let root = Span.start("http_ingress", "trace-kov1605", "span-root-1")
+    let child = root.child("worker_rpc", "span-child-2")
+    check(child.parent_span_id == "span-root-1", "child.parent_span_id must equal root.span_id")
+
+    let root_fields = root.log_fields()
+    check(root_fields.field_count() == 3, "root span log_fields should have 3 fields (trace_id, span_id, span)")
+    let root_has_parent = match root_fields.find_text("parent_id") {
+        Some(_) => true,
+        None => false,
+    }
+    check(!root_has_parent, "root span must not emit parent_id")
+
+    let child_fields = child.log_fields()
+    check(child_fields.field_count() == 4, "child span log_fields must have 4 fields including parent_id")
+    let parent_val = match child_fields.find_text("parent_id") {
+        Some(v) => v,
+        None => "",
+    }
+    check(parent_val == "span-root-1", "child.log_fields() must contain parent_id == span-root-1")
+    println("[PASS] Test 4: std.obs.Span.log_fields() propagates parent_id")
+}
+
+// ============================================================================
+// Test 5: Read-only causal commands: why_waiting, why_retained, why_not_quiescent, why_slow
+// ============================================================================
+@io
+@test("read-only causal commands: why_waiting, why_retained, why_not_quiescent, why_slow")
+fn test_four_readonly_causal_commands() -> void {
+    let perm = ObsPermissionLevel.ReadOnlyQuery
+    let tier = ObsBuildTier.ReleaseTier
+    let intensity = ObsOnlineIntensity.AlwaysOnLight
+    let mut empty_drops = Vec[DroppedRange].new()
+
+    // 5a. why_waiting with observed wait cycle candidate
+    let mut wait_facts = Vec[WaitChainFact].new()
+    wait_facts.push(WaitChainFact {
+        fact_id: "wf-1",
+        waiter_id: "task-A",
+        target_resource_id: "mutex-1",
+        owner_id: "task-B",
+        wait_category: "mutex_lock",
+        worker_id: 0,
+        worker_pid: 1001,
+        since_mono_ns: 100,
+        recovery_condition: "task-B releases mutex-1",
+    })
+    wait_facts.push(WaitChainFact {
+        fact_id: "wf-2",
+        waiter_id: "task-B",
+        target_resource_id: "mutex-2",
+        owner_id: "task-A",
+        wait_category: "mutex_lock",
+        worker_id: 1,
+        worker_pid: 1002,
+        since_mono_ns: 110,
+        recovery_condition: "task-A releases mutex-2",
+    })
+    let ww = run_why_waiting(perm, tier, intensity, "b-1", "e-1", "task-A", wait_facts.as_slice(), empty_drops.as_slice())
+    check(result_status_name(ww.status) == "ok", "why_waiting must succeed")
+    check(ww.hop_count == 2, "why_waiting must traverse 2 hops")
+    check(ww.observed_wait_cycle_candidate, "why_waiting must flag observed_wait_cycle_candidate")
+    check(contains(ww.report_json, "is_proven_deadlock") && !contains(ww.report_json, "is_proven_deadlock\\\":true"), "must never claim proven_deadlock")
+    wait_facts.drop()
+
+    // 5b. why_retained with diamond shared object deduplication
+    let mut ret_edges = Vec[RetentionFact].new()
+    ret_edges.push(RetentionFact {
+        fact_id: "rf-1",
+        region_id: "region-req-9",
+        holder_id: "task-1",
+        holder_kind: "active_task",
+        object_id: "buf-shared",
+        object_bytes: 4096,
+        release_condition: "task-1 finishes",
+    })
+    ret_edges.push(RetentionFact {
+        fact_id: "rf-2",
+        region_id: "region-req-9",
+        holder_id: "task-2",
+        holder_kind: "in_flight_io",
+        object_id: "buf-shared",
+        object_bytes: 4096,
+        release_condition: "io completes",
+    })
+    ret_edges.push(RetentionFact {
+        fact_id: "rf-3",
+        region_id: "region-req-9",
+        holder_id: "task-1",
+        holder_kind: "active_task",
+        object_id: "buf-excl",
+        object_bytes: 1024,
+        release_condition: "task-1 finishes",
+    })
+    let wr = run_why_retained(perm, tier, intensity, "b-1", "e-1", "region-req-9", 8192, 16384, 5120, 32768, ret_edges.as_slice(), empty_drops.as_slice())
+    check(result_status_name(wr.status) == "ok", "why_retained must succeed")
+    check(wr.exclusive_bytes == 1024, "exclusive_bytes must be 1024")
+    check(wr.shared_bytes == 4096, "shared_bytes must be deduplicated to 4096")
+    check(wr.unique_retained_total_bytes == 5120, "unique total must be 5120")
+    check(!wr.is_reclamation_license, "why_retained is never a reclamation license")
+    check(!wr.is_complete_heap_graph, "why_retained is never a complete heap graph")
+    ret_edges.drop()
+
+    // 5c. why_not_quiescent separates business finish from I/O finalization & cleanup
+    let q_in = QuiescenceCheckInput {
+        scope_id: "scope-order-7",
+        active_child_tasks: 0,
+        business_response_finished: true,
+        cancel_requested: true,
+        in_flight_io_ops: 1,
+        io_final_observed: false,
+        pending_callbacks: 1,
+        cleanup_completed: false,
+        pinned_old_epoch_frames: 0,
+        active_borrows_or_leases: 0,
+    }
+    let wq = run_why_not_quiescent(perm, tier, intensity, "b-1", "e-1", q_in, empty_drops.as_slice())
+    check(result_status_name(wq.status) == "ok", "why_not_quiescent must succeed")
+    check(!wq.diagnostic_quiescent, "scope with in-flight I/O and incomplete cleanup is not quiescent")
+    check(!wq.is_reclamation_license, "why_not_quiescent is never a reclamation license")
+    check(wq.blocker_count == 3, "must identify 3 distinct blockers")
+    check(wq.primary_blocker == "in_flight_io_not_finalized", "primary blocker must be in_flight_io_not_finalized")
+
+    // 5d. why_slow critical-path attribution across workers via parent_id
+    let mut slow_spans = Vec[SlowSpanNode].new()
+    slow_spans.push(SlowSpanNode {
+        trace_id: "trace-slow-1",
+        span_id: "sp-root",
+        parent_id: "",
+        worker_id: 0,
+        worker_pid: 2100,
+        operation: "ingress",
+        start_ns: 1000,
+        duration_ns: 100000,
+        wait_ns: 5000,
+        alloc_bytes: 128,
+        implicit_copies: 0,
+    })
+    slow_spans.push(SlowSpanNode {
+        trace_id: "trace-slow-1",
+        span_id: "sp-mid",
+        parent_id: "sp-root",
+        worker_id: 1,
+        worker_pid: 2101,
+        operation: "serialize",
+        start_ns: 2000,
+        duration_ns: 250000,
+        wait_ns: 10000,
+        alloc_bytes: 2048,
+        implicit_copies: 1,
+    })
+    slow_spans.push(SlowSpanNode {
+        trace_id: "trace-slow-1",
+        span_id: "sp-leaf",
+        parent_id: "sp-mid",
+        worker_id: 2,
+        worker_pid: 2102,
+        operation: "db_commit",
+        start_ns: 3000,
+        duration_ns: 900000,
+        wait_ns: 600000,
+        alloc_bytes: 512,
+        implicit_copies: 0,
+    })
+    let ws = run_why_slow(perm, tier, intensity, "b-1", "e-1", "trace-slow-1", slow_spans.as_slice(), empty_drops.as_slice())
+    check(result_status_name(ws.status) == "ok", "why_slow with complete parent_id chain must be Ok")
+    check(ws.critical_path_len == 3, "critical path must span all 3 workers")
+    check(ws.total_critical_path_ns == 1250000, "critical path total must be 1250000ns")
+    check(ws.bottleneck_span_id == "sp-leaf", "bottleneck must be sp-leaf")
+    check(ws.bottleneck_worker_pid == 2102, "bottleneck worker PID must be 2102")
+    check(ws.missing_parent_links == 0, "all parent_id links must resolve")
+
+    let mut some_drops = Vec[DroppedRange].new()
+    some_drops.push(DroppedRange { shard_id: 2, start_seq: 5, end_seq: 8, dropped_count: 4, reason: "shard_overflow" })
+    let ws_p = run_why_slow(perm, tier, intensity, "b-1", "e-1", "trace-slow-1", slow_spans.as_slice(), some_drops.as_slice())
+    check(result_status_name(ws_p.status) == "partial", "why_slow with DroppedRange must degrade to Partial")
+    slow_spans.drop()
+    some_drops.drop()
+    empty_drops.drop()
+    println("[PASS] Test 5: why_waiting, why_retained, why_not_quiescent, why_slow")
+}
+
+// ============================================================================
+// Test 6: Permission stratification & Explicit Non-Goals rejection
+// ============================================================================
+@io
+@test("permission stratification (2 tiers x orthogonal intensity) & Explicit Non-Goals rejection")
+fn test_permission_stratification_and_non_goals() -> void {
+    let d_ro = check_obs_permission(
+        ObsPermissionLevel.ReadOnlyQuery,
+        ObsBuildTier.ReleaseTier,
+        ObsOnlineIntensity.AlwaysOnLight,
+        ObsOperationKind.WhySlow,
+    )
+    check(d_ro.allowed, "ReadOnlyQuery must be allowed to run why_slow")
+
+    let d_probe_ro = check_obs_permission(
+        ObsPermissionLevel.ReadOnlyQuery,
+        ObsBuildTier.InspectableTier,
+        ObsOnlineIntensity.BoundedProbe,
+        ObsOperationKind.OpenBoundedProbe,
+    )
+    check(!d_probe_ro.allowed, "ReadOnlyQuery must be denied OpenBoundedProbe")
+    check(d_probe_ro.error_code == "OBS_PERMISSION_DENIED_READ_ONLY", "must return read-only denial code")
+
+    let d_rel = check_obs_permission(
+        ObsPermissionLevel.BoundedProbeOperator,
+        ObsBuildTier.ReleaseTier,
+        ObsOnlineIntensity.BoundedProbe,
+        ObsOperationKind.OpenBoundedProbe,
+    )
+    check(!d_rel.allowed, "ReleaseTier must deny OpenBoundedProbe")
+    check(d_rel.error_code == "OBS_TIER_REQUIRES_INSPECTABLE", "must require InspectableTier")
+
+    let d_ok = check_obs_permission(
+        ObsPermissionLevel.BoundedProbeOperator,
+        ObsBuildTier.InspectableTier,
+        ObsOnlineIntensity.BoundedProbe,
+        ObsOperationKind.OpenBoundedProbe,
+    )
+    check(d_ok.allowed, "InspectableTier + BoundedProbeOperator + BoundedProbe must be allowed")
+
+    let d_tunable = check_obs_permission(
+        ObsPermissionLevel.BoundedProbeOperator,
+        ObsBuildTier.InspectableTier,
+        ObsOnlineIntensity.BoundedProbe,
+        ObsOperationKind.MutateBusinessParam,
+    )
+    check(!d_tunable.allowed && d_tunable.error_code == "OBS_FORBIDDEN_BUSINESS_MUTATION_DEFERRED_V06", "business param mutation must be rejected")
+
+    let d_arthas = check_obs_permission(
+        ObsPermissionLevel.BoundedProbeOperator,
+        ObsBuildTier.InspectableTier,
+        ObsOnlineIntensity.BoundedProbe,
+        ObsOperationKind.ArbitraryMemoryReadWrite,
+    )
+    check(!d_arthas.allowed && d_arthas.error_code == "OBS_FORBIDDEN_ARBITRARY_MEMORY_RW", "Arthas-style memory RW must be rejected")
+
+    let d_hotpatch = check_obs_permission(
+        ObsPermissionLevel.BoundedProbeOperator,
+        ObsBuildTier.InspectableTier,
+        ObsOnlineIntensity.BoundedProbe,
+        ObsOperationKind.HotPatchCode,
+    )
+    check(!d_hotpatch.allowed && d_hotpatch.error_code == "OBS_FORBIDDEN_HOT_PATCH", "hot-patching must be rejected")
+
+    let d_sql = check_obs_permission(
+        ObsPermissionLevel.BoundedProbeOperator,
+        ObsBuildTier.InspectableTier,
+        ObsOnlineIntensity.BoundedProbe,
+        ObsOperationKind.AdHocSqlOgnlQuery,
+    )
+    check(!d_sql.allowed && d_sql.error_code == "OBS_FORBIDDEN_ADHOC_QUERY_DIALECT", "ad-hoc SQL/OGNL dialect must be rejected")
+    println("[PASS] Test 6: permission stratification & Explicit Non-Goals rejection")
+}
+
+// ============================================================================
+// Test 7: `kova obs diff` Stable vs Canary behavior fingerprint diff JSON
+// ============================================================================
+@io
+@test("kova obs diff: catches implicit copy and suspend count regressions between Stable and Canary")
+fn test_kova_obs_diff_regression_detection() -> void {
+    let stable = BehaviorFingerprint {
+        build_id: "build-0.5.1-stable-a1b2",
+        code_epoch: "epoch-100",
+        sample_requests: 10000,
+        alloc_bytes_per_req: 4096,
+        alloc_count_per_req: 6,
+        suspends_per_req: 1,
+        implicit_copies_per_req: 0,
+        quiescence_p95_us: 120,
+        p99_latency_us: 1800,
+    }
+    let clean_canary = BehaviorFingerprint {
+        build_id: "build-0.5.1-canary-c3d4",
+        code_epoch: "epoch-101",
+        sample_requests: 10000,
+        alloc_bytes_per_req: 4200,
+        alloc_count_per_req: 6,
+        suspends_per_req: 1,
+        implicit_copies_per_req: 0,
+        quiescence_p95_us: 140,
+        p99_latency_us: 1850,
+    }
+    let regressed_canary = BehaviorFingerprint {
+        build_id: "build-0.5.1-canary-bad9",
+        code_epoch: "epoch-102",
+        sample_requests: 10000,
+        alloc_bytes_per_req: 8192,
+        alloc_count_per_req: 10,
+        suspends_per_req: 3,
+        implicit_copies_per_req: 2,
+        quiescence_p95_us: 650,
+        p99_latency_us: 4200,
+    }
+
+    let thr = ObsDiffThresholds.default_ci_v1()
+    let clean_res = compute_obs_diff(
+        ObsPermissionLevel.ReadOnlyQuery,
+        ObsBuildTier.ReleaseTier,
+        ObsOnlineIntensity.Off,
+        stable,
+        clean_canary,
+        thr,
+    )
+    check(result_status_name(clean_res.status) == "ok", "clean diff must succeed even with intensity=Off")
+    check(!clean_res.has_regression, "clean canary must report no regressions")
+    check(contains(clean_res.diff_json, "\"verdict\":\"clean\""), "clean JSON must contain verdict=clean")
+
+    let bad_res = compute_obs_diff(
+        ObsPermissionLevel.ReadOnlyQuery,
+        ObsBuildTier.ReleaseTier,
+        ObsOnlineIntensity.Off,
+        stable,
+        regressed_canary,
+        thr,
+    )
+    check(bad_res.has_regression, "regressed canary must trigger has_regression")
+    check(bad_res.implicit_copy_regression, "must catch implicit_copy_regression")
+    check(bad_res.suspend_count_regression, "must catch suspend_count_regression")
+    check(bad_res.alloc_regression, "must catch alloc_regression")
+    check(bad_res.quiescence_regression, "must catch quiescence_regression")
+    check(bad_res.implicit_copies_delta == 2, "implicit_copies_delta must be 2")
+    check(bad_res.suspends_delta == 2, "suspends_delta must be 2")
+    check(contains(bad_res.diff_json, "IMPLICIT_COPY_REGRESSION"), "diff JSON must include IMPLICIT_COPY_REGRESSION")
+    check(contains(bad_res.diff_json, "SUSPEND_COUNT_REGRESSION"), "diff JSON must include SUSPEND_COUNT_REGRESSION")
+    check(contains(bad_res.diff_json, "build-0.5.1-canary-bad9"), "diff JSON must include Canary BuildID")
+    println("[PASS] Test 7: kova obs diff JSON captures implicit copy & suspend regressions")
+}

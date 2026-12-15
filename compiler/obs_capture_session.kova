@@ -20,6 +20,7 @@ package stage1.obs_capture_session
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
 import std.text.scan.{byte_len}
+import rt.obs.pred_vm.{eval_native_plan, verify_native_plan}
 
 import stage1.obs_runtime_contract.{
     CaptureConsistency, CaptureLifecycle, CaptureScope, CoverageSummary, DroppedRange,
@@ -169,26 +170,41 @@ pub struct CaptureSessionController {
     pub stale_gen_rejected: i64,
     pub collector_connected: bool,
     pub wire_remaining_attempts_known: bool,
+    pub pred_rejected_count: i64,
+    pub worker_pids: Vec[i64],
+    pub shard_metas: Vec[ShardSampleMeta],
+    pub dropped_ranges: Vec[DroppedRange],
     pub records: Vec[ClaimedCaptureRecord],
 }
 
 impl CaptureSessionController {
-    pub fn destroy(self) -> void {
-        let CaptureSessionController { worker_armed, records, .. } = move self
+    pub fn destroy(move self) -> void {
+        let CaptureSessionController {
+            worker_armed: move worker_armed,
+            worker_pids: move worker_pids,
+            shard_metas: move shard_metas,
+            dropped_ranges: move dropped_ranges,
+            records: move records,
+            ..
+        } = move self
         worker_armed.drop()
+        worker_pids.drop()
+        shard_metas.drop()
+        dropped_ranges.drop()
         records.drop()
     }
 }
 
+@io
 pub fn open_capture_session(
-    prev_opt: Option[CaptureSessionController],
+    move prev_opt: Option[CaptureSessionController],
     plan: OpenSessionPlan,
     now_ns: i64,
     limits: CaptureSessionLimits,
 ) -> CaptureSessionController {
     // Check idempotent replay or single-lease / retirement_pending busy conflict against previous session
     match prev_opt {
-        Some(prev) => {
+        Some(move prev) => {
             if prev.idempotency_key == plan.idempotency_key &&
             session_state_name(prev.state) != "Rejected" {
                 // Idempotent replay returns existing session WITHOUT extending expires_at_ns!
@@ -224,8 +240,11 @@ fn make_rejected_session(
     now_ns: i64,
     code: String,
 ) -> CaptureSessionController {
-    let armed = Vec[bool].create()
-    let recs = Vec[ClaimedCaptureRecord].create()
+    let mut armed = Vec[bool].new()
+    let mut pids = Vec[i64].new()
+    let mut metas = Vec[ShardSampleMeta].new()
+    let mut drops = Vec[DroppedRange].new()
+    let mut recs = Vec[ClaimedCaptureRecord].new()
     return CaptureSessionController {
         session_id: 0,
         session_generation: 0,
@@ -244,7 +263,7 @@ fn make_rejected_session(
         max_hits: plan.max_hits,
         require_all_workers_armed: plan.require_all_workers_armed,
         worker_count: plan.worker_count,
-        worker_armed: armed,
+        worker_armed: move armed,
         in_flight_writers: 0,
         retirement_pending: false,
         reserved_pool_bytes: 0,
@@ -261,7 +280,11 @@ fn make_rejected_session(
         stale_gen_rejected: 0,
         collector_connected: true,
         wire_remaining_attempts_known: false,
-        records: recs,
+        pred_rejected_count: 0,
+        worker_pids: move pids,
+        shard_metas: move metas,
+        dropped_ranges: move drops,
+        records: move recs,
     }
 }
 
@@ -296,13 +319,17 @@ fn admit_fresh_session(
         return make_rejected_session(plan, now_ns, "CAP_BUDGET_REJECTED")
     }
 
-    let armed = Vec[bool].create()
+    let mut armed = Vec[bool].new()
+    let mut pids = Vec[i64].new()
     let mut w = 0
     while w < plan.worker_count {
         armed.push(false)
+        pids.push(0)
         w += 1
     }
-    let recs = Vec[ClaimedCaptureRecord].create()
+    let mut metas = Vec[ShardSampleMeta].new()
+    let mut drops = Vec[DroppedRange].new()
+    let mut recs = Vec[ClaimedCaptureRecord].new()
     return CaptureSessionController {
         session_id: gen_num,
         session_generation: gen_num,
@@ -321,7 +348,7 @@ fn admit_fresh_session(
         max_hits: plan.max_hits,
         require_all_workers_armed: plan.require_all_workers_armed,
         worker_count: plan.worker_count,
-        worker_armed: armed,
+        worker_armed: move armed,
         in_flight_writers: 0,
         retirement_pending: false,
         reserved_pool_bytes: plan.max_hits * 128,
@@ -338,11 +365,15 @@ fn admit_fresh_session(
         stale_gen_rejected: 0,
         collector_connected: true,
         wire_remaining_attempts_known: false,
-        records: recs,
+        pred_rejected_count: 0,
+        worker_pids: move pids,
+        shard_metas: move metas,
+        dropped_ranges: move drops,
+        records: move recs,
     }
 }
 
-pub fn begin_arming(mut s: CaptureSessionController) -> CaptureSessionController {
+pub fn begin_arming(move mut s: CaptureSessionController) -> CaptureSessionController {
     if session_state_name(s.state) == "Validated" {
         s.state = SessionState.Arming
     }
@@ -350,7 +381,7 @@ pub fn begin_arming(mut s: CaptureSessionController) -> CaptureSessionController
 }
 
 pub fn confirm_worker_armed(
-    mut s: CaptureSessionController,
+    move mut s: CaptureSessionController,
     worker_id: i64,
 ) -> CaptureSessionController {
     if worker_id >= 0 && worker_id < s.worker_count {
@@ -358,14 +389,13 @@ pub fn confirm_worker_armed(
             s.state = SessionState.Arming
         }
         if session_state_name(s.state) == "Arming" || session_state_name(s.state) == "Armed" {
-            let mut wa = s.worker_armed
-            wa.index_set(worker_id, true)
+            s.worker_armed.index_set(worker_id, true)
         }
     }
     return s
 }
 
-pub fn finalize_arming_window(mut s: CaptureSessionController) -> CaptureSessionController {
+pub fn finalize_arming_window(move mut s: CaptureSessionController) -> CaptureSessionController {
     if session_state_name(s.state) != "Arming" && session_state_name(s.state) != "Validated" {
         return s
     }
@@ -389,11 +419,90 @@ pub fn finalize_arming_window(mut s: CaptureSessionController) -> CaptureSession
     return s
 }
 
+@io
+pub fn register_worker_process(
+    move mut s: CaptureSessionController,
+    worker_id: i64,
+    worker_pid: i64,
+    epoch: i64,
+    sampled_at_ns: i64,
+) -> CaptureSessionController {
+    if worker_id >= 0 && worker_id < s.worker_count && worker_pid > 0 {
+        s.worker_pids.index_set(worker_id, worker_pid)
+        s.shard_metas.push(ShardSampleMeta {
+            producer_id: worker_id,
+            epoch: epoch,
+            sampled_at_ns: sampled_at_ns,
+            stale: false,
+            in_systemstack: false,
+            missed_slots: false,
+        })
+        return confirm_worker_armed(move s, worker_id)
+    }
+    return s
+}
+
+@io
+pub fn record_worker_dropped_range(
+    move mut s: CaptureSessionController,
+    shard_id: i64,
+    start_seq: i64,
+    end_seq: i64,
+    dropped_count: i64,
+    reason: String,
+) -> CaptureSessionController {
+    if dropped_count <= 0 {
+        return s
+    }
+    s.dropped_ranges.push(DroppedRange {
+        shard_id: shard_id,
+        start_seq: start_seq,
+        end_seq: end_seq,
+        dropped_count: dropped_count,
+        reason: reason,
+    })
+    return s
+}
+
+@io
+pub fn on_worker_native_event(
+    move mut s: CaptureSessionController,
+    worker_id: i64,
+    writer_gen: i64,
+    now_ns: i64,
+    plan_addr: i64,
+    plan_count: u32,
+    allowed_fields: u64,
+    sensitive_fields: u64,
+    fields: [3]i64,
+    payload_bytes: i64,
+    keep_writer_in_flight: bool,
+) -> CaptureSessionController {
+    if !verify_native_plan(plan_addr, plan_count, allowed_fields, sensitive_fields) {
+        s.pred_rejected_count += 1
+        s.reject_code = "CAP_PREDICATE_PLAN_REJECTED"
+        return s
+    }
+    let matched = eval_native_plan(plan_addr, plan_count, fields)
+    return on_candidate_event(
+        s,
+        worker_id,
+        writer_gen,
+        now_ns,
+        matched,
+        payload_bytes,
+        fields[0],
+        fields[1],
+        keep_writer_in_flight,
+    )
+}
+
 // Simulates an event candidate arriving on `worker_id` with `writer_gen`.
 // If `keep_writer_in_flight` is true, simulates a producer still copying into the claimed slot
 // before completing quiescent handoff (for testing Draining + retirement_pending).
+@io
 pub fn on_candidate_event(
-    mut s: CaptureSessionController,
+    move mut s: CaptureSessionController,
     worker_id: i64,
     writer_gen: i64,
     now_ns: i64,
@@ -411,7 +520,7 @@ pub fn on_candidate_event(
 
     // Check TTL expiry before evaluation
     if now_ns >= s.expires_at_ns {
-        return transition_to_closed_or_draining(s, TerminalReason.Expired)
+        return transition_to_closed_or_draining(move s, TerminalReason.Expired)
     }
 
     // Only Armed state accepts new evaluations/claims (pre-arming or post-Draining never claims!)
@@ -426,7 +535,7 @@ pub fn on_candidate_event(
 
     // Deduct attempt & preparation budget BEFORE predicate / slot claim!
     if s.attempts_charged + 1 > s.attempt_budget {
-        return transition_to_closed_or_draining(s, TerminalReason.BudgetExhausted)
+        return transition_to_closed_or_draining(move s, TerminalReason.BudgetExhausted)
     }
     s.attempts_charged += 1
     s.prep_units_charged += 1
@@ -438,12 +547,12 @@ pub fn on_candidate_event(
     // Atomic reservation slot claim check (`max_hits` never exceeded!)
     if s.records.len() >= s.max_hits {
         s.failed_claims_charged += 1
-        return transition_to_closed_or_draining(s, TerminalReason.Completed)
+        return transition_to_closed_or_draining(move s, TerminalReason.Completed)
     }
     let used_bytes = s.records.len() * payload_bytes
     if used_bytes + payload_bytes > s.capture_byte_budget {
         s.failed_claims_charged += 1
-        return transition_to_closed_or_draining(s, TerminalReason.BudgetExhausted)
+        return transition_to_closed_or_draining(move s, TerminalReason.BudgetExhausted)
     }
 
     let seq = s.records.len() + 1
@@ -463,13 +572,13 @@ pub fn on_candidate_event(
 
     if s.records.len() >= s.max_hits {
         // Target hits reached -> immediately enter Draining (or Closed if all writers finished)!
-        return transition_to_closed_or_draining(s, TerminalReason.Completed)
+        return transition_to_closed_or_draining(move s, TerminalReason.Completed)
     }
     return s
 }
 
 fn transition_to_closed_or_draining(
-    mut s: CaptureSessionController,
+    move mut s: CaptureSessionController,
     reason: TerminalReason,
 ) -> CaptureSessionController {
     if session_state_name(s.state) == "Closed" || session_state_name(s.state) == "Rejected" {
@@ -493,7 +602,7 @@ fn transition_to_closed_or_draining(
 // Idempotent close / cancel; if a claimed writer is still in flight, enters Draining /
 // keeps `retirement_pending = true` rather than force-freeing active slot memory!
 pub fn close_or_cancel_session(
-    mut s: CaptureSessionController,
+    move mut s: CaptureSessionController,
     is_cancel: bool,
     force_close_expired: bool,
 ) -> CaptureSessionController {
@@ -513,7 +622,7 @@ pub fn close_or_cancel_session(
     } else {
         TerminalReason.Completed
     }
-    s = transition_to_closed_or_draining(s, reason)
+    s = transition_to_closed_or_draining(move s, reason)
     if force_close_expired && s.in_flight_writers > 0 {
         // Even if session transitions to Closed on hard deadline, physical slot stays retirement_pending!
         s.state = SessionState.Closed
@@ -523,7 +632,7 @@ pub fn close_or_cancel_session(
     return s
 }
 
-pub fn complete_in_flight_writers(mut s: CaptureSessionController) -> CaptureSessionController {
+pub fn complete_in_flight_writers(move mut s: CaptureSessionController) -> CaptureSessionController {
     s.in_flight_writers = 0
     if session_state_name(s.state) == "Draining" {
         s.state = SessionState.Closed
@@ -536,7 +645,7 @@ pub fn complete_in_flight_writers(mut s: CaptureSessionController) -> CaptureSes
     return s
 }
 
-pub fn mark_collector_disconnected(mut s: CaptureSessionController) -> CaptureSessionController {
+pub fn mark_collector_disconnected(move mut s: CaptureSessionController) -> CaptureSessionController {
     s.collector_connected = false
     return s
 }
@@ -545,10 +654,12 @@ pub struct PollSessionResult {
     pub session: CaptureSessionController,
     pub status: ResultStatus,
     pub empty_disambiguation: String,
+    pub coverage_verdict: String,
     pub envelope_json: String,
 }
 
-pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResult {
+@io
+pub fn poll_session_envelope(move mut s: CaptureSessionController) -> PollSessionResult {
     if s.records.len() == 0 {
         s.empty_polls_charged += 1
     } else {
@@ -556,7 +667,7 @@ pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResu
     }
 
     let mut armed_cnt: i64 = 0
-    let missing = Vec[String].create()
+    let mut missing = Vec[String].new()
     let mut w = 0
     while w < s.worker_count {
         if s.worker_armed.index_get(w) {
@@ -576,12 +687,26 @@ pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResu
         missing.push("retirement_pending_writer_not_quiescent")
     }
 
+    let has_dropped = s.dropped_ranges.len() > 0
+    let has_shortfall = terminal_reason_name(s.terminal_reason) == "budget_exhausted" ||
+        armed_cnt < s.worker_count ||
+        has_dropped ||
+        !s.collector_connected
+
     let empty_reason = if s.records.len() > 0 {
         "has_captures"
-    } else if terminal_reason_name(s.terminal_reason) == "budget_exhausted" || armed_cnt < s.worker_count {
+    } else if has_shortfall {
         "zero_captures_due_to_budget_or_partial_coverage"
     } else {
         "zero_captures_predicate_unmatched_in_window"
+    }
+
+    let coverage_verdict = if s.records.len() > 0 {
+        "has_captures"
+    } else if has_shortfall {
+        "budget_or_coverage_shortfall"
+    } else {
+        "no_match_under_full_coverage"
     }
 
     let status = if session_state_name(s.state) == "Rejected" {
@@ -590,14 +715,15 @@ pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResu
         ResultStatus.Unavailable
     } else if armed_cnt < s.worker_count ||
     terminal_reason_name(s.terminal_reason) == "budget_exhausted" ||
-    s.retirement_pending {
+    s.retirement_pending ||
+    has_dropped {
         ResultStatus.Partial
     } else {
         ResultStatus.Ok
     }
 
     // Note: for pure Kovar envelope without missing_wire masquerading `Ok` as error, only keep real gaps
-    let clean_missing = Vec[String].create()
+    let mut clean_missing = Vec[String].new()
     let mut mi = 0
     while mi < missing.len() {
         let item = missing.index_get(mi)
@@ -608,21 +734,43 @@ pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResu
     }
     missing.drop()
 
-    let shards = Vec[ShardSampleMeta].create()
-    let dropped = Vec[DroppedRange].create()
-    let queries = Vec[String].create()
+    let mut shards = Vec[ShardSampleMeta].new()
+    let mut si = 0
+    while si < s.shard_metas.len() {
+        shards.push(s.shard_metas.index_get(si))
+        si += 1
+    }
+    let mut dropped = Vec[DroppedRange].new()
+    let mut di = 0
+    while di < s.dropped_ranges.len() {
+        dropped.push(s.dropped_ranges.index_get(di))
+        di += 1
+    }
+    let mut registered_procs: i64 = 0
+    let mut pi = 0
+    while pi < s.worker_pids.len() {
+        if s.worker_pids.index_get(pi) > 0 {
+            registered_procs += 1
+        }
+        pi += 1
+    }
+    let mut queries = Vec[String].new()
     queries.push("capture.status")
 
-    let mut sb = JsonBuilder.create()
+    let mut sb = JsonBuilder.new()
     sb.begin_object()
     sb.field_str("session_state", session_state_name(s.state))
     sb.field_str("terminal_reason", terminal_reason_name(s.terminal_reason))
     sb.field_str("lease_state", underlying_lease_state_name(s.lease_state))
     sb.field_i64("armed_workers", armed_cnt)
+    sb.field_i64("registered_worker_processes", registered_procs)
     sb.field_i64("claimed_captures", s.records.len())
+    sb.field_i64("dropped_range_count", s.dropped_ranges.len())
+    sb.field_i64("pred_rejected_count", s.pred_rejected_count)
     sb.field_bool("retirement_pending", s.retirement_pending)
     sb.field_i64("reserved_pool_bytes", s.reserved_pool_bytes)
     sb.field_str("empty_disambiguation", empty_reason)
+    sb.field_str("coverage_verdict", coverage_verdict)
     sb.end_object()
     let summary_json = sb.finish()
 
@@ -655,10 +803,10 @@ pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResu
         window_end_ns: s.expires_at_ns,
         scope: CaptureScope.PerShard,
         consistency: CaptureConsistency.EntityConsistent,
-        shards: shards,
+        shards: move shards,
         coverage: CoverageSummary {
-            missing: clean_missing,
-            dropped_ranges: dropped,
+            missing: move clean_missing,
+            dropped_ranges: move dropped,
             truncation: if terminal_reason_name(s.terminal_reason) == "budget_exhausted" {
                 "work_budget"
             } else {
@@ -667,19 +815,284 @@ pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResu
         },
         data_summary_json: summary_json,
         next_cursor: "",
-        available_queries: queries,
+        available_queries: move queries,
         cost: ResultCost {
             work_units: total_work,
             copied_bytes: s.exported_bytes_charged,
             charged_attempts: s.attempts_charged,
         },
     }
-    let json_str = encode_result_envelope_json(env)
-    env.destroy()
+    let json_str = encode_result_envelope_json(move env)
     return PollSessionResult {
-        session: s,
+        session: move s,
         status: status,
         empty_disambiguation: empty_reason,
+        coverage_verdict: coverage_verdict,
         envelope_json: json_str,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hindsight Anomaly-Triggered Flight Recorder (16KB hard cap, 3 triggers / 30s)
+// ---------------------------------------------------------------------------
+
+pub const HINDSIGHT_RING_MAX_BYTES: i64 = 16384
+pub const HINDSIGHT_RATE_WINDOW_NS: i64 = 30000000000
+pub const HINDSIGHT_MAX_TRIGGERS_PER_WINDOW: i64 = 3
+
+pub struct HindsightRecord {
+    pub seq: i64,
+    pub mono_ns: i64,
+    pub worker_id: i64,
+    pub worker_pid: i64,
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_id: String,
+    pub event_kind: String,
+    pub payload_bytes: i64,
+    pub scalar0: i64,
+    pub scalar1: i64,
+}
+
+pub struct HindsightSnapshotResult {
+    pub status: ResultStatus,
+    pub error_code: String,
+    pub record_count: i64,
+    pub used_bytes: i64,
+    pub dropped_range_count: i64,
+    pub triggers_in_window: i64,
+    pub snapshot_json: String,
+}
+
+pub struct HindsightFlightRecorder {
+    pub max_bytes: i64,
+    pub used_bytes: i64,
+    pub next_seq: i64,
+    pub evicted_total: i64,
+    pub records: Vec[HindsightRecord],
+    pub dropped_ranges: Vec[DroppedRange],
+    pub trigger_timestamps_ns: Vec[i64],
+}
+
+impl HindsightFlightRecorder {
+    pub fn new(requested_max_bytes: i64) -> HindsightFlightRecorder {
+        let cap = if requested_max_bytes <= 0 || requested_max_bytes > HINDSIGHT_RING_MAX_BYTES {
+            HINDSIGHT_RING_MAX_BYTES
+        } else {
+            requested_max_bytes
+        }
+        return HindsightFlightRecorder {
+            max_bytes: cap,
+            used_bytes: 0,
+            next_seq: 1,
+            evicted_total: 0,
+            records: Vec[HindsightRecord].new(),
+            dropped_ranges: Vec[DroppedRange].new(),
+            trigger_timestamps_ns: Vec[i64].new(),
+        }
+    }
+
+    pub fn create(requested_max_bytes: i64) -> HindsightFlightRecorder {
+        return HindsightFlightRecorder.new(requested_max_bytes)
+    }
+
+    pub fn destroy(move self) -> void {
+        let HindsightFlightRecorder {
+            records: move records,
+            dropped_ranges: move dropped_ranges,
+            trigger_timestamps_ns: move trigger_timestamps_ns,
+            ..
+        } = move self
+        records.drop()
+        dropped_ranges.drop()
+        trigger_timestamps_ns.drop()
+    }
+
+    @io
+    pub fn record_event(
+        mut self,
+        worker_id: i64,
+        worker_pid: i64,
+        mono_ns: i64,
+        trace_id: String,
+        span_id: String,
+        parent_id: String,
+        event_kind: String,
+        payload_bytes: i64,
+        scalar0: i64,
+        scalar1: i64,
+    ) -> void {
+        let seq = self.next_seq
+        self.next_seq += 1
+        let entry_bytes = if payload_bytes > 0 { payload_bytes } else { 64 }
+        if entry_bytes > self.max_bytes {
+            self.evicted_total += 1
+            self.dropped_ranges.push(DroppedRange {
+                shard_id: worker_id,
+                start_seq: seq,
+                end_seq: seq,
+                dropped_count: 1,
+                reason: "hindsight_record_exceeds_16kb_cap",
+            })
+            return
+        }
+
+        let mut drop_count: i64 = 0
+        let mut drop_start: i64 = 0
+        let mut drop_end: i64 = 0
+        let mut drop_shard: i64 = worker_id
+        while self.records.len() > 0 && self.used_bytes + entry_bytes > self.max_bytes {
+            match self.records.remove(0) {
+                Some(evicted) => {
+                    if drop_count == 0 {
+                        drop_start = evicted.seq
+                        drop_shard = evicted.worker_id
+                    }
+                    drop_end = evicted.seq
+                    drop_count += 1
+                    self.used_bytes -= evicted.payload_bytes
+                    self.evicted_total += 1
+                },
+                None => { break },
+            }
+        }
+        if drop_count > 0 {
+            self.dropped_ranges.push(DroppedRange {
+                shard_id: drop_shard,
+                start_seq: drop_start,
+                end_seq: drop_end,
+                dropped_count: drop_count,
+                reason: "hindsight_ring_16kb_eviction",
+            })
+        }
+
+        self.records.push(HindsightRecord {
+            seq: seq,
+            mono_ns: mono_ns,
+            worker_id: worker_id,
+            worker_pid: worker_pid,
+            trace_id: trace_id,
+            span_id: span_id,
+            parent_id: parent_id,
+            event_kind: event_kind,
+            payload_bytes: entry_bytes,
+            scalar0: scalar0,
+            scalar1: scalar1,
+        })
+        self.used_bytes += entry_bytes
+    }
+
+    @io
+    pub fn trigger_snapshot(
+        mut self,
+        trigger_reason: String,
+        now_ns: i64,
+    ) -> HindsightSnapshotResult {
+        let mut recent: i64 = 0
+        let mut kept_ts = Vec[i64].new()
+        let mut ti = 0
+        while ti < self.trigger_timestamps_ns.len() {
+            let ts = self.trigger_timestamps_ns.index_get(ti)
+            if now_ns >= ts && (now_ns - ts) < HINDSIGHT_RATE_WINDOW_NS {
+                recent += 1
+                kept_ts.push(ts)
+            }
+            ti += 1
+        }
+        self.trigger_timestamps_ns.clear()
+        let mut ki = 0
+        while ki < kept_ts.len() {
+            self.trigger_timestamps_ns.push(kept_ts.index_get(ki))
+            ki += 1
+        }
+        kept_ts.drop()
+
+        if recent >= HINDSIGHT_MAX_TRIGGERS_PER_WINDOW {
+            let mut db = JsonBuilder.new()
+            db.begin_object()
+            db.field_str("schema", "kova.hindsight-snapshot.v1")
+            db.field_str("status", "denied")
+            db.field_str("error_code", "HINDSIGHT_RATE_LIMIT_3_PER_30S")
+            db.field_str("trigger_reason", trigger_reason)
+            db.field_i64("triggers_in_window", recent)
+            db.field_i64("max_triggers_per_30s", HINDSIGHT_MAX_TRIGGERS_PER_WINDOW)
+            db.end_object()
+            let err_json = db.finish()
+            return HindsightSnapshotResult {
+                status: ResultStatus.Denied,
+                error_code: "HINDSIGHT_RATE_LIMIT_3_PER_30S",
+                record_count: 0,
+                used_bytes: self.used_bytes,
+                dropped_range_count: self.dropped_ranges.len(),
+                triggers_in_window: recent,
+                snapshot_json: err_json,
+            }
+        }
+
+        self.trigger_timestamps_ns.push(now_ns)
+        let active_triggers = recent + 1
+        let status = if self.dropped_ranges.len() > 0 {
+            ResultStatus.Partial
+        } else {
+            ResultStatus.Ok
+        }
+
+        let mut sb = JsonBuilder.new()
+        sb.begin_object()
+        sb.field_str("schema", "kova.hindsight-snapshot.v1")
+        sb.field_str("status", if self.dropped_ranges.len() > 0 { "partial" } else { "ok" })
+        sb.field_str("trigger_reason", trigger_reason)
+        sb.field_bool("redeploy_required", false)
+        sb.field_bool("business_state_mutated", false)
+        sb.field_i64("max_bytes", self.max_bytes)
+        sb.field_i64("used_bytes", self.used_bytes)
+        sb.field_i64("record_count", self.records.len())
+        sb.field_i64("evicted_total", self.evicted_total)
+        sb.field_i64("triggers_in_window", active_triggers)
+        sb.begin_field_array("records")
+        let mut ri = 0
+        while ri < self.records.len() {
+            let rec = self.records.index_get(ri)
+            sb.begin_object()
+            sb.field_i64("seq", rec.seq)
+            sb.field_i64("mono_ns", rec.mono_ns)
+            sb.field_i64("worker_id", rec.worker_id)
+            sb.field_i64("worker_pid", rec.worker_pid)
+            sb.field_str("trace_id", rec.trace_id)
+            sb.field_str("span_id", rec.span_id)
+            sb.field_str("parent_id", rec.parent_id)
+            sb.field_str("event_kind", rec.event_kind)
+            sb.field_i64("payload_bytes", rec.payload_bytes)
+            sb.field_i64("scalar0", rec.scalar0)
+            sb.field_i64("scalar1", rec.scalar1)
+            sb.end_object()
+            ri += 1
+        }
+        sb.end_array()
+        sb.begin_field_array("dropped_ranges")
+        let mut di = 0
+        while di < self.dropped_ranges.len() {
+            let dr = self.dropped_ranges.index_get(di)
+            sb.begin_object()
+            sb.field_i64("shard_id", dr.shard_id)
+            sb.field_i64("start_seq", dr.start_seq)
+            sb.field_i64("end_seq", dr.end_seq)
+            sb.field_i64("dropped_count", dr.dropped_count)
+            sb.field_str("reason", dr.reason)
+            sb.end_object()
+            di += 1
+        }
+        sb.end_array()
+        sb.end_object()
+        let json_str = sb.finish()
+        return HindsightSnapshotResult {
+            status: status,
+            error_code: "",
+            record_count: self.records.len(),
+            used_bytes: self.used_bytes,
+            dropped_range_count: self.dropped_ranges.len(),
+            triggers_in_window: active_triggers,
+            snapshot_json: json_str,
+        }
     }
 }
