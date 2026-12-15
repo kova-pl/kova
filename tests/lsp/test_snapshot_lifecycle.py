@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Exercise 32 semantic LSP requests across unsaved document versions.
+"""Exercise semantic LSP requests across unsaved document versions.
 
-Run: python3 tests/lsp/test_snapshot_lifecycle.py /path/to/kova
+Run: python3 tests/lsp/test_snapshot_lifecycle.py /path/to/kova [--versions 250]
 """
+import argparse
 import json
 import subprocess
-import sys
 import tempfile
 from io import BytesIO
 from pathlib import Path
@@ -34,7 +34,7 @@ def replies(data):
     return result
 
 
-def run(kova):
+def run(kova, versions=8):
     with tempfile.TemporaryDirectory(prefix="kova-lsp-snapshot-") as directory:
         path = Path(directory) / "unsaved file.kova"
         document = {"uri": path.as_uri()}
@@ -44,7 +44,7 @@ def run(kova):
             "text": "fn main() -> i64 { missing }\n",
         }}))
         expected = []
-        for version in range(2, 10):
+        for version in range(2, versions + 2):
             name = "alpha" if version % 2 == 0 else "bravo"
             other = "bravo" if name == "alpha" else "alpha"
             source = f"fn {name}() -> i64 {{ 42 }}\nfn main() -> i64 {{ {name}() }}\n"
@@ -60,19 +60,20 @@ def run(kova):
                     params["position"] = position
                 messages.append(frame("textDocument/" + method, params, request_id))
                 expected.append((request_id, method, name, other, version))
-        messages += [frame("shutdown", request_id=100), frame("exit")]
+        shutdown = len(expected) + 10
+        messages += [frame("shutdown", request_id=shutdown), frame("exit")]
         process = subprocess.run([str(kova), "lsp"], input=b"".join(messages),
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
         assert process.returncode == 0, (process.returncode, process.stderr.decode(errors="replace"))
         result = replies(process.stdout)
         assert not path.exists(), "server wrote the unsaved document to disk"
         published = [m["params"] for m in result if m.get("method") == "textDocument/publishDiagnostics"]
-        assert [p["version"] for p in published] == list(range(1, 10)), published
+        assert [p["version"] for p in published] == list(range(1, versions + 2)), published
         assert any(d.get("code") == "E0201" for d in published[0]["diagnostics"]), published[0]
         for item in published[1:]:
             assert item["diagnostics"] == [], item
         by_id = {m["id"]: m for m in result if "id" in m}
-        assert len(expected) == 32
+        assert len(expected) == 4 * versions
         for request_id, method, name, other, version in expected:
             response = by_id[request_id]
             assert "error" not in response, (version, method, response)
@@ -87,11 +88,15 @@ def run(kova):
                 assert name in labels and other not in labels, (version, labels)
             else:
                 assert payload["uri"] == document["uri"] and payload["range"]["start"]["line"] == 0, (version, payload)
-        assert by_id[100]["result"] is None
-    print("PASS: 32 semantic requests, 9 diagnostic versions, unsaved overlays")
+        assert by_id[shutdown]["result"] is None
+    print(f"PASS: {len(expected)} semantic requests, {len(published)} diagnostic versions, unsaved overlays")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit(f"usage: {sys.argv[0]} /path/to/kova")
-    run(Path(sys.argv[1]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("--versions", type=int, default=8)
+    args = parser.parse_args()
+    if args.versions < 1:
+        parser.error("--versions must be positive")
+    run(args.compiler.resolve(), args.versions)
