@@ -1,0 +1,46 @@
+package kova_stage1
+
+import v2_memory
+import std.mem.{ByteSize, ArenaMgr, ArenaRef}
+
+@test("v2_memory_owned_and_borrowed_lifetimes")
+fn v2_memory_owned_and_borrowed_lifetimes() {
+    let limit = ByteSize.b(1048576)
+    let frontend = v2_open_frontend(limit) catch { assert(false); return }
+    let front_ref = ArenaRef[i64].try_alloc(frontend.arena) ?? { assert(false); return }
+    let program = v2_open_program(limit, None) catch { assert(false); return }
+    let program_ref = ArenaRef[i64].try_alloc(program.arena) ?? { assert(false); return }
+    let worker = v2_open_worker(limit) catch { assert(false); return }
+    let worker_ref = ArenaRef[i64].try_alloc(worker.arena) ?? { assert(false); return }
+    let analysis = v2_open_analysis(limit) catch { assert(false); return }
+    let analysis_ref = ArenaRef[i64].try_alloc(analysis.arena) ?? { assert(false); return }
+    assert(front_ref.is_valid() && program_ref.is_valid() && worker_ref.is_valid() && analysis_ref.is_valid())
+    v2_close_worker(worker)
+    assert(!worker_ref.is_valid() && program_ref.is_valid() && front_ref.is_valid())
+    v2_close_analysis(analysis)
+    assert(!analysis_ref.is_valid() && program_ref.is_valid())
+    v2_close_program(program)
+    assert(!program_ref.is_valid() && front_ref.is_valid())
+    v2_close_frontend(frontend)
+    assert(!front_ref.is_valid())
+
+    let external = ArenaMgr.create(limit)
+    let external_ref = ArenaRef[i64].try_alloc(external) ?? { assert(false); return }
+    let borrowed = v2_open_program(limit, Some(external)) catch { assert(false); return }
+    assert(!borrowed.owned)
+    v2_close_program(borrowed)
+    assert(external_ref.is_valid())
+    external.destroy()
+    assert(!external_ref.is_valid())
+}
+
+@test("v2_memory_bounded_allocation_failure")
+fn v2_memory_bounded_allocation_failure() {
+    let manager = v2_open_worker(ByteSize.b(1024)) catch { assert(false); return }
+    let mut count = 0
+    while count < 100000 && ArenaRef[i64].try_alloc(manager.arena).is_some() {
+        count = count + 1
+    }
+    assert_msg(count < 100000, "bounded arena must eventually reject allocation")
+    v2_close_worker(manager)
+}
