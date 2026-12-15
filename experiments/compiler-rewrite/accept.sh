@@ -19,6 +19,8 @@ suite() {
 suite version "$KOVA" --version
 suite hello env KOVA_STAGE_MEM_TRACE=1 "$KOVA" run examples/hello.kova
 suite pipeline python3 -m pytest -q tests/cli/test_frontend_phase_pipeline.py
+suite v2_pipeline python3 -m pytest -q tests/cli/test_v2_pipeline.py
+suite v2_handoff python3 experiments/compiler-rewrite/interfaces_probe.py
 suite lifecycle python3 tests/lsp/test_snapshot_lifecycle.py "$KOVA"
 suite long_lifecycle python3 tests/lsp/test_snapshot_lifecycle.py "$KOVA" --versions 250
 suite direct python3 tests/tooling/test_direct_backend.py "$KOVA" "$(command -v node)"
