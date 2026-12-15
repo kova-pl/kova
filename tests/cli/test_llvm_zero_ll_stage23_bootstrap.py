@@ -24,9 +24,11 @@ class LlvmStage23Bootstrap(CompilerTest):
         compiler, paths = stage_whitebox(self.compiler, root)
         # Both self-hosted executables need the same distribution provenance.
         work = compiler.parent
-        # Keep both stages partitioned identically without serializing the two
-        # full compiler builds into a single LLVM worker. Respect KEEL_CGU_JOBS.
+        # Request the same partitioning for both stages. Respect KEEL_CGU_JOBS.
         cgu_count = 8
+        # compiler/llvm_ir_lower.kova uses one CGU for Windows COFF coroutine
+        # executables so dead-code elimination is safe.
+        expected_cgus = 1 if os.name == "nt" else cgu_count
         env = dict(
             self.trace, **paths, KEEL_BACKEND_RSP=str(response), KEEL_KEEP_SELF_LINK_ARCHIVE="1",
             KEEL_CGU_COUNT=str(cgu_count), KEEL_CGU_MODE="consistent-hash", TMPDIR=str(work),
@@ -58,7 +60,7 @@ class LlvmStage23Bootstrap(CompilerTest):
         stage3, stage3_log = build(intermediate, "stage3")
         for stage, log in (("stage2", stage2_log), ("stage3", stage3_log)):
             with self.subTest(stage=stage):
-                self.assert_in_memory(log, cgus=cgu_count)
+                self.assert_in_memory(log, cgus=expected_cgus)
         self.assertEqual(stage2, stage3)
 
 
