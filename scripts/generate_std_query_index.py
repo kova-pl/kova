@@ -612,7 +612,11 @@ def recipe_index(root, rows, sdk):
     """Compile the posting lists once. Runtime only adds integer scores."""
     directory = {}
     documents = []
-    for file in sorted((root / "std/recipes").glob("*.kova")):
+    recipe_files = sorted(
+        (*(root / "std/recipes").glob("*.kova"), *(root / "examples/recipes").glob("*.kova")),
+        key=lambda path: path.name,
+    )
+    for file in recipe_files:
         header, code = file.read_text(encoding="utf-8").split("package main", 1)
         name, contract_text, terms = [line.split(" ", 2)[2] for line in header.strip().splitlines()]
         ownership, movement, failure, *tags = contract_text.split()
