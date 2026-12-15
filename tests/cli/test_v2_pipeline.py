@@ -56,7 +56,7 @@ def test_direct_object_identity_and_cache(compile_v2, target, magic, tmp_path):
         obj, trace = compile_v2(value, *flags)
         assert "v2_cgu_hit" in trace and "v2_direct_emit" not in trace
         assert obj.read_bytes() == data
-    for ref in (tmp_path / "cache").rglob("*.ref"):
+    for ref in (tmp_path / "cache" / "v2-cgu").rglob("*.ref"):
         ref.write_bytes(b"broken")
     obj, trace = compile_v2(value, *flags)
     assert "v2_direct_emit" in trace and obj.read_bytes() == data
@@ -66,3 +66,42 @@ def test_reject_unmodeled_program(compile_v2):
     output, trace = compile_v2("1 } fn other() -> i64 { return 2", fail=True)
     assert "unsupported:" in trace and "v2_llvm_emit" not in trace
     assert not output.exists()
+
+@pytest.mark.parametrize("expr,value", [("2 + 3 * 4", 14), ("(5 + 4) * 6 - 12", 42),
+                                        ("3 - 11", -8), ("37 + 0", 37)])
+@pytest.mark.parametrize("level", [0, 2])
+def test_closed_arithmetic(compile_v2, expr, value, level):
+    opt = f"--opt={level}"
+    exe, trace = compile_v2(expr, opt, "--backend=llvm", "--verify-llvm")
+    assert subprocess.run([exe], timeout=10).returncode == value % 256
+    if expr == "37 + 0":
+        assert f"pir optimizer changes {int(level > 0)}" in trace
+    obj, trace = compile_v2(expr, opt, "--emit-obj", "--backend=direct-strict",
+                            "--target=x86_64-unknown-linux-gnu")
+    assert "v2_direct_emit" in trace
+    assert b"\x48\xb8" + value.to_bytes(8, "little", signed=True) + b"\xc3" in obj.read_bytes()
+
+
+def test_overflow_never_publishes(compile_v2, tmp_path):
+    output, trace = compile_v2("9223372036854775807 + 1", "--emit-obj",
+                               "--backend=direct-strict", "--target=x86_64-unknown-linux-gnu", fail=True)
+    assert "v2_direct_emit" not in trace and not output.exists()
+    assert not list((tmp_path / "cache" / "v2-cgu").rglob("*.ref"))
+
+
+def test_publication_failure_never_commits_cache(compile_v2, tmp_path):
+    (tmp_path / "out").mkdir()
+    output, trace = compile_v2(9, "--emit-obj", "--backend=direct-strict",
+                               "--target=x86_64-unknown-linux-gnu", fail=True)
+    assert "v2_direct_emit" in trace and output.is_dir()
+    assert not list((tmp_path / "cache" / "v2-cgu").rglob("*.ref"))
+
+
+def test_direct_strict_never_falls_back(compile_v2):
+    flags = ("--emit-obj", "--verify-llvm")
+    output, trace = compile_v2(4, "--backend=direct-strict", *flags, fail=True)
+    assert "unsupported:" in trace and "v2_llvm_emit" not in trace
+    assert not output.exists()
+    output, trace = compile_v2(4, "--backend=direct", *flags)
+    assert "v2_llvm_emit" in trace and "v2_direct_emit" not in trace
+    assert output.stat().st_size > 0
