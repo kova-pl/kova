@@ -1,5 +1,6 @@
 """Stage the core sources required by the relocated SDK integration tests."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -37,6 +38,8 @@ def run_crypto(work, compiler, *args):
 
 if __name__ == "__main__":
     suite, executable, *arguments = sys.argv[1:]
-    with TemporaryDirectory(prefix="kova-relocated-sdk-") as directory:
+    with TemporaryDirectory(
+        prefix="kova-relocated-sdk-", ignore_cleanup_errors=(os.name == "nt")
+    ) as directory:
         run = {"extensions": run_extensions, "crypto": run_crypto}[suite]
         run(Path(directory).resolve(), Path(executable).resolve(), *arguments)

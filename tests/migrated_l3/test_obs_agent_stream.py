@@ -174,7 +174,9 @@ class AgentStreamTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        directory = tempfile.TemporaryDirectory(prefix="keel-agent-stream-")
+        directory = tempfile.TemporaryDirectory(
+            prefix="keel-agent-stream-", ignore_cleanup_errors=(os.name == "nt")
+        )
         cls.addClassCleanup(directory.cleanup)
         cls.work = Path(directory.name).resolve()
         cls.env = dict(os.environ)
