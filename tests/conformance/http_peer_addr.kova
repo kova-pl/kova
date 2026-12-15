@@ -1,0 +1,76 @@
+package tests.conformance.http_peer_addr
+
+import std.bytes.{Bytes}
+import std.bytes.bytesize.{ByteSize}
+import std.net.{TcpListener, TcpStream, NetErr, tcp_connect_loopback}
+import std.net.address.{AddrPort}
+import std.http
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+import std.text.scan.{byte_slice}
+
+fn endpoints(host: String) -> Result[void, NetErr] {
+    let mut listener = try TcpListener.bind(host, 0)
+    defer listener.close()
+    let mut client = try TcpStream.connect(host, listener.port)
+    defer client.close()
+    let accepted = try listener.accept()
+    let local = try client.local_addr()
+    assert(local.port() != 0)
+    assert(local.addr().to_string() == host)
+    assert((try accepted.peer_addr()).eq(local))
+    assert((try client.peer_addr()).port() == listener.port)
+    let conn = HttpKeepAliveConn.from_stream(accepted)
+    defer conn.close()
+    let Some(remote) = conn.peer_addr() else { return Err(NetErr.IoFailed) }
+    assert(remote.eq(local))
+    return Ok(void)
+}
+
+@test("TCP and HTTP endpoints retain IPv4 and IPv6 addresses and ports")
+fn test_endpoints() {
+    assert(endpoints("127.0.0.1").is_ok())
+    assert(endpoints("::1").is_ok())
+    let request = HttpRequest { method: "GET", path: "/", query: "", headers: "", body: Bytes.new() }
+    if let Some(_) = request.peer_addr() { assert(false) }
+}
+
+fn check_peer(req: HttpRequest, expected: AddrPort, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+    let Some(remote) = req.peer_addr() else { return Err(HttpErr.Malformed) }
+    assert(remote.eq(expected))
+    return Ok(HttpResponse.ok("ok"))
+}
+
+fn exchange() -> Result[void, HttpErr] {
+    let server = try HttpServer.bind_loopback()
+    let mut client = tcp_connect_loopback(server.port()) catch error { return Err(HttpErr.Network(error)) }
+    defer client.close()
+    let local = client.local_addr() catch error { return Err(HttpErr.Network(error)) }
+    let shutdown = try ServerShutdown.create()
+    defer shutdown.close()
+    let runner = TaskMgr.isolated(1, 2)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    assert(runner.spawn(move || {
+        let limits = HttpTimeouts { read_header_ns: 4000000000, idle_ns: 4000000000 }
+        assert(server.serve_with_shutdown(shutdown, workers, limits, check_peer, local).is_ok())
+    }).is_ok())
+    assert(client.send("GET / HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 192.0.2.1\r\nConnection: close\r\n\r\n").is_ok())
+    let mut reply = ""
+    while true {
+        let block = client.recv_bounded(ByteSize.b(4096)) catch error { return Err(HttpErr.Network(error)) }
+        if block == "" { break }
+        reply = reply + block
+    }
+    let end = Deadline.at_ns(monotonic_now_ns() + 4000000000)
+    shutdown.signal(end)
+    assert(runner.join(end))
+    assert(byte_slice(reply, 0, 13) == "HTTP/1.1 200 ")
+    return Ok(void)
+}
+
+@test("managed HTTP handler sees the socket peer regardless of forwarded headers")
+fn test_handler() {
+    assert(exchange().is_ok())
+}
