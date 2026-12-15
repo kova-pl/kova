@@ -7,6 +7,11 @@ import std.bytes.{Bytes}
 import std.fs.capability.{DirEntry, FileKind, FsErr, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
+import std.internal.io_manifest.{
+    io_manifest_check_write_fence,
+    io_manifest_record_fs_read,
+    io_manifest_record_fs_stat,
+}
 import std.io.{BufReader, BufWriter, IoErr, Reader, Writer, io_copy, read_append}
 
 @cfg(target_family: "native")
@@ -114,6 +119,9 @@ impl OsFs {
 
     pub fn mkdir_all(self, path: String) -> Result[void, FsErr] {
         if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !io_manifest_check_write_fence(path_join(self.root, path)) {
+            return Err(FsErr.PathEscape)
+        }
         return fs_result(unsafe { keel_fs_os_mkdir_all(self.handle.raw(), path) })
     }
 
@@ -151,11 +159,15 @@ impl OsFs {
     // Preserves every byte, including embedded NUL bytes.
     pub fn write_bytes_atomic(self, path: String, mut data: Bytes) -> Result[void, FsErr] {
         if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !io_manifest_check_write_fence(path_join(self.root, path)) {
+            return Err(FsErr.PathEscape)
+        }
         return fs_result(unsafe { keel_fs_os_write_bytes_atomic(self.handle.raw(), path, data.runtime_handle()) })
     }
 
     pub fn read_to_string(self, path: String, max_bytes: ByteSize) -> Result[String, FsErr] {
         if has_nul(path) { return Err(FsErr.InvalidPath) }
+        io_manifest_record_fs_read(path_join(self.root, path))
         let Some(max) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(FsErr.LimitExceeded) }
         let content = unsafe { keel_fs_os_read_string(self.handle.raw(), path, max) }
         let status = unsafe { keel_fs_os_last_err() }
@@ -168,6 +180,7 @@ impl OsFs {
     // The caller owns the returned buffer. A file over max_bytes is an error.
     pub fn read_bytes(self, rel_path: String, max_bytes: ByteSize) -> Result[Bytes, FsErr] {
         if has_nul(rel_path) { return Err(FsErr.InvalidPath) }
+        io_manifest_record_fs_read(path_join(self.root, rel_path))
         let Some(max) = builtin.try_to[i64](max_bytes.as_bytes()) else { return Err(FsErr.LimitExceeded) }
         let path_len = builtin.lossy_to[usize](rel_path.len())
         let count_buffer = Bytes.try_with_capacity(sizeof(max)) catch { return Err(FsErr.Other) }
@@ -212,22 +225,31 @@ impl OsFs {
 
     pub fn remove(self, path: String) -> Result[void, FsErr] {
         if has_nul(path) { return Err(FsErr.InvalidPath) }
+        if !io_manifest_check_write_fence(path_join(self.root, path)) {
+            return Err(FsErr.PathEscape)
+        }
         return fs_result(unsafe { keel_fs_os_remove(self.handle.raw(), path) })
     }
 
     pub fn exists(self, path: String) -> bool {
         if !self.valid_relative(path) { return false }
-        return unsafe { keel_fs_os_exists(self.handle.raw(), path) } != 0
+        let hit = unsafe { keel_fs_os_exists(self.handle.raw(), path) } != 0
+        io_manifest_record_fs_stat(path_join(self.root, path), if hit { "exists" } else { "missing" })
+        return hit
     }
 
     pub fn is_file(self, path: String) -> bool {
         if !self.valid_relative(path) { return false }
-        return unsafe { keel_fs_os_is_file(self.handle.raw(), path) } != 0
+        let hit = unsafe { keel_fs_os_is_file(self.handle.raw(), path) } != 0
+        io_manifest_record_fs_stat(path_join(self.root, path), if hit { "file" } else { "not_file" })
+        return hit
     }
 
     pub fn is_dir(self, path: String) -> bool {
         if !self.valid_relative(path) { return false }
-        return unsafe { keel_fs_os_is_dir(self.handle.raw(), path) } != 0
+        let hit = unsafe { keel_fs_os_is_dir(self.handle.raw(), path) } != 0
+        io_manifest_record_fs_stat(path_join(self.root, path), if hit { "dir" } else { "not_dir" })
+        return hit
     }
 
     pub fn copy(self, src_path: String, dst_path: String, max_bytes: ByteSize) -> Result[void, FsErr] {
@@ -288,6 +310,15 @@ impl File {
         if has_nul(path) { return Err(FsErr.InvalidPath) }
         if !options.is_valid() || options.follow_symlinks {
             return Err(FsErr.InvalidOptions)
+        }
+        let full_path = path_join(fs.root, path)
+        if options.write || options.create || options.truncate || options.append {
+            if !io_manifest_check_write_fence(full_path) {
+                return Err(FsErr.PathEscape)
+            }
+        }
+        if options.read {
+            io_manifest_record_fs_read(full_path)
         }
         // Mode bits in runtime/fs/stream.kova.
         let mode = (if options.read { 1 } else { 0 }) |

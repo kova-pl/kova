@@ -1,0 +1,520 @@
+//! KOV-1601: Conservative TestCas & Mandatory `--verify-rts` Shadow Gate.
+//!
+//! - Only caches `PASS` test receipts (`kova.test-receipt.v1`); never caches
+//!   failing, errored, timed-out, or skipped test results.
+//! - Forces re-run for any test statically tainted as `UNCACHEABLE_IO`
+//!   (unmodeled `extern "C"`, network access, or ambient clock reads).
+//! - Implements `--verify-rts` shadow verification comparing predicted skip
+//!   set `S_skip` against actual full/mutated test outcomes, requiring
+//!   `false_negatives == 0` and `>= 10,000` verified predicted skips for
+//!   graduation/promotion.
+
+package stage1.rts.test_cas
+
+import stage1.rts.sidecars.{
+    RECEIPT_STATUS_PASS,
+    RtsDigest,
+    RtsNodeDigest,
+    RtsSidecarV1,
+    SidecarError,
+    TAINT_NONE,
+    TestReceiptV1,
+    decode_test_receipt_v1,
+    digest_to_hex,
+    encode_test_receipt_v1,
+    rts_blake3_slice,
+    rts_digest_eq,
+    rts_empty_digest,
+    rts_str_lt,
+    taint_reason,
+}
+import std.bytes.{ByteString, Bytes}
+import std.collections.{HashMap, HashSet, Vec}
+import std.fmt.{fmt_i64}
+import std.text.{byte_slice}
+
+pub const SHADOW_GATE_GRADUATION_SKIPS: i64 = 10000
+
+pub const DECISION_RUN: u8 = 1
+pub const DECISION_SKIP: u8 = 2
+
+pub struct TestDecision {
+    pub test_symbol: String,
+    pub decision: u8,
+    pub reason: String,
+    pub h_trans: RtsDigest,
+    pub taint_flags: u32,
+}
+
+pub struct AffectedTestPlan {
+    pub module_name: String,
+    pub total_tests: i64,
+    pub selected_runs: Vec[String],
+    pub predicted_skips: Vec[String],
+    pub uncacheable_forced: Vec[String],
+    pub decisions: Vec[TestDecision],
+}
+
+pub struct IoManifestDigestEntry {
+    pub test_symbol: String,
+    pub digest: RtsDigest,
+}
+
+pub struct ShadowTestOutcome {
+    pub test_symbol: String,
+    pub actual_passed: bool,
+}
+
+pub struct ShadowGateReport {
+    pub schema: String,
+    pub module_name: String,
+    pub change_group: String,
+    pub total_tests: i64,
+    pub predicted_runs: i64,
+    pub predicted_skips: i64,
+    pub uncacheable_forced: i64,
+    pub change_groups_verified: i64,
+    pub false_negatives: i64,
+    pub false_negative_tests: Vec[String],
+    pub false_positives: i64,
+    pub gate_passed: bool,
+    pub cumulative_verified_skips: i64,
+    pub graduation_threshold: i64,
+    pub promotion_ready: bool,
+}
+
+pub struct TestCasStore {
+    receipts: HashMap[String, ByteString],
+}
+
+impl TestCasStore {
+    pub fn new() -> TestCasStore {
+        return TestCasStore { receipts: HashMap[String, ByteString].new() }
+    }
+
+    pub fn len(self) -> i64 {
+        return self.receipts.len()
+    }
+
+    /// Stores a test receipt in `kova.test-receipt.v1` format.
+    /// HARD INVARIANT: Refuses to cache any non-PASS or uncacheable receipt.
+    @io
+    pub fn store_receipt(mut self, receipt: TestReceiptV1) -> Result[void, SidecarError] {
+        if receipt.status != RECEIPT_STATUS_PASS || !receipt.cacheable {
+            return Err(SidecarError.UncacheableFailure)
+        }
+        let key = receipt.test_symbol + ""
+        let encoded = try encode_test_receipt_v1(receipt)
+        let bs = ByteString.from_bytes(move encoded)
+        let _ = self.receipts.insert(key, bs)
+        return Ok(void)
+    }
+
+    /// Looks up a previously cached PASS receipt and verifies that `h_trans`,
+    /// `io_manifest_digest`, and `toolchain_digest` all match.
+    @io
+    pub fn lookup_pass(
+        self,
+        test_symbol: String,
+        h_trans: RtsDigest,
+        io_manifest_digest: RtsDigest,
+        toolchain_digest: RtsDigest,
+    ) -> Result[bool, SidecarError] {
+        let Some(encoded_view) = self.receipts.get(test_symbol) else { return Ok(false) }
+        let bs = encoded_view[0]
+        let raw = bs.to_bytes() catch { return Err(SidecarError.OutOfMemory) }
+        defer raw.drop()
+        let receipt = try decode_test_receipt_v1(raw.as_slice())
+        if receipt.status != RECEIPT_STATUS_PASS || !receipt.cacheable {
+            return Ok(false)
+        }
+        if !rts_digest_eq(receipt.h_trans, h_trans) { return Ok(false) }
+        if !rts_digest_eq(receipt.io_manifest_digest, io_manifest_digest) { return Ok(false) }
+        if !rts_digest_eq(receipt.toolchain_digest, toolchain_digest) { return Ok(false) }
+        return Ok(true)
+    }
+
+    /// Returns whether any receipt (possibly stale) exists for `test_symbol`.
+    pub fn has_any_receipt(self, test_symbol: String) -> bool {
+        return self.receipts.get(test_symbol).is_some()
+    }
+
+    /// Computes the deterministic RTS/TIA affected test selection plan.
+    @io
+    pub fn plan_affected(
+        self,
+        module_name: String,
+        rts_nodes: []RtsNodeDigest,
+        io_digests: []IoManifestDigestEntry,
+        toolchain_digest: RtsDigest,
+    ) -> Result[AffectedTestPlan, SidecarError] {
+        let mut io_map = HashMap[String, RtsDigest].new()
+        defer io_map.drop()
+        let mut ii = 0
+        while ii < io_digests.len() {
+            let sym = io_digests[ii].test_symbol
+            let dig = io_digests[ii].digest
+            let _ = io_map.insert(sym + "", dig)
+            ii += 1
+        }
+        let test_nodes = tc_sort_test_nodes(rts_nodes)
+        defer test_nodes.drop()
+
+        let mut selected_runs = Vec[String].new()
+        let mut predicted_skips = Vec[String].new()
+        let mut uncacheable_forced = Vec[String].new()
+        let mut decisions = Vec[TestDecision].new()
+
+        let mut ti = 0
+        while ti < test_nodes.len() {
+            let node = test_nodes.index_get(ti)
+            let sym = node.symbol
+            let ht = node.h_trans
+            let tf = node.taint_flags
+            if tf != TAINT_NONE {
+                let reason = "UNCACHEABLE_IO:" + taint_reason(tf)
+                selected_runs.push(sym + "")
+                uncacheable_forced.push(sym + "")
+                decisions.push(TestDecision {
+                    test_symbol: sym + "",
+                    decision: DECISION_RUN,
+                    reason: reason,
+                    h_trans: ht,
+                    taint_flags: tf,
+                })
+                ti += 1
+                continue
+            }
+            let io_d = if let Some(v) = io_map.get(sym) { v[0] } else { rts_empty_digest() }
+            let hit = try self.lookup_pass(sym, ht, io_d, toolchain_digest)
+            if hit {
+                predicted_skips.push(sym + "")
+                decisions.push(TestDecision {
+                    test_symbol: sym + "",
+                    decision: DECISION_SKIP,
+                    reason: "cas_pass_hit",
+                    h_trans: ht,
+                    taint_flags: TAINT_NONE,
+                })
+            } else {
+                let reason = if self.has_any_receipt(sym) { "digest_or_io_changed" } else { "no_cached_pass" }
+                selected_runs.push(sym + "")
+                decisions.push(TestDecision {
+                    test_symbol: sym + "",
+                    decision: DECISION_RUN,
+                    reason: reason,
+                    h_trans: ht,
+                    taint_flags: TAINT_NONE,
+                })
+            }
+            ti += 1
+        }
+
+        return Ok(AffectedTestPlan {
+            module_name: module_name,
+            total_tests: test_nodes.len(),
+            selected_runs: move selected_runs,
+            predicted_skips: move predicted_skips,
+            uncacheable_forced: move uncacheable_forced,
+            decisions: move decisions,
+        })
+    }
+}
+
+@io
+pub fn hash_io_manifest_text(canonical_text: String) -> RtsDigest {
+    let bytes = Bytes.from_str(canonical_text) catch { return rts_empty_digest() }
+    defer bytes.drop()
+    return rts_blake3_slice(bytes.as_slice()) catch { return rts_empty_digest() }
+}
+
+@io
+pub fn hash_toolchain_id(toolchain_version: String) -> RtsDigest {
+    let bytes = Bytes.from_str("kova.toolchain.v1\n" + toolchain_version) catch { return rts_empty_digest() }
+    defer bytes.drop()
+    return rts_blake3_slice(bytes.as_slice()) catch { return rts_empty_digest() }
+}
+
+fn tc_sort_strings(src: []String) -> Vec[String] {
+    let mut out = Vec[String].new()
+    let mut i = 0
+    while i < src.len() {
+        out.push(src[i] + "")
+        i += 1
+    }
+    let mut j = 1
+    while j < out.len() {
+        let cur = out.index_get(j)
+        let mut k = j
+        while k > 0 && rts_str_lt(cur, out.index_get(k - 1)) {
+            let _ = out.set(k, out.index_get(k - 1))
+            k -= 1
+        }
+        let _ = out.set(k, cur + "")
+        j += 1
+    }
+    return move out
+}
+
+fn tc_sort_test_nodes(src: []RtsNodeDigest) -> Vec[RtsNodeDigest] {
+    let mut out = Vec[RtsNodeDigest].new()
+    let mut i = 0
+    while i < src.len() {
+        if src[i].is_test {
+            out.push(src[i])
+        }
+        i += 1
+    }
+    let mut j = 1
+    while j < out.len() {
+        let cur = out.index_get(j)
+        let mut k = j
+        while k > 0 && rts_str_lt(cur.symbol, out.index_get(k - 1).symbol) {
+            let _ = out.set(k, out.index_get(k - 1))
+            k -= 1
+        }
+        let _ = out.set(k, cur)
+        j += 1
+    }
+    return move out
+}
+
+/// Computes the deterministic RTS/TIA affected test selection plan.
+@io
+pub fn plan_affected_tests(
+    rts: RtsSidecarV1,
+    cas: TestCasStore,
+    io_manifest_digests: HashMap[String, RtsDigest],
+    toolchain_digest: RtsDigest,
+) -> Result[AffectedTestPlan, SidecarError] {
+    let test_nodes = tc_sort_test_nodes(rts.nodes.as_slice())
+    defer test_nodes.drop()
+
+    let mut selected_runs = Vec[String].new()
+    let mut predicted_skips = Vec[String].new()
+    let mut uncacheable_forced = Vec[String].new()
+    let mut decisions = Vec[TestDecision].new()
+
+    let mut ti = 0
+    while ti < test_nodes.len() {
+        let node = test_nodes.index_get(ti)
+        let sym = node.symbol
+        let ht = node.h_trans
+        let tf = node.taint_flags
+        if tf != TAINT_NONE {
+            let reason = "UNCACHEABLE_IO:" + taint_reason(tf)
+            selected_runs.push(sym + "")
+            uncacheable_forced.push(sym + "")
+            decisions.push(TestDecision {
+                test_symbol: sym + "",
+                decision: DECISION_RUN,
+                reason: reason,
+                h_trans: ht,
+                taint_flags: tf,
+            })
+            ti += 1
+            continue
+        }
+        let io_d = if let Some(v) = io_manifest_digests.get(sym) { v[0] } else { rts_empty_digest() }
+        let hit = try cas.lookup_pass(sym, ht, io_d, toolchain_digest)
+        if hit {
+            predicted_skips.push(sym + "")
+            decisions.push(TestDecision {
+                test_symbol: sym + "",
+                decision: DECISION_SKIP,
+                reason: "cas_pass_hit",
+                h_trans: ht,
+                taint_flags: TAINT_NONE,
+            })
+        } else {
+            let reason = if cas.has_any_receipt(sym) { "digest_or_io_changed" } else { "no_cached_pass" }
+            selected_runs.push(sym + "")
+            decisions.push(TestDecision {
+                test_symbol: sym + "",
+                decision: DECISION_RUN,
+                reason: reason,
+                h_trans: ht,
+                taint_flags: TAINT_NONE,
+            })
+        }
+        ti += 1
+    }
+
+    return Ok(AffectedTestPlan {
+        module_name: rts.module_name,
+        total_tests: test_nodes.len(),
+        selected_runs: move selected_runs,
+        predicted_skips: move predicted_skips,
+        uncacheable_forced: move uncacheable_forced,
+        decisions: move decisions,
+    })
+}
+
+/// Evaluates the `--verify-rts` shadow verification gate by comparing the
+/// predicted skip set `S_skip` against actual full/mutated test outcomes.
+///
+/// A false negative occurs whenever a test in `S_skip` actually fails
+/// (`actual_passed == false`). Any false negative immediately fails the gate
+/// and blocks promotion.
+@io
+pub fn evaluate_shadow_gate(
+    plan: AffectedTestPlan,
+    actual_outcomes: []ShadowTestOutcome,
+    change_group: String,
+    prior_change_groups: i64,
+    prior_verified_skips: i64,
+    prior_false_negatives: i64,
+    graduation_threshold: i64,
+) -> ShadowGateReport {
+    let mut outcome_map = HashMap[String, bool].new()
+    defer outcome_map.drop()
+    let mut oi = 0
+    while oi < actual_outcomes.len() {
+        let _ = outcome_map.insert(actual_outcomes[oi].test_symbol + "", actual_outcomes[oi].actual_passed)
+        oi += 1
+    }
+
+    let mut skip_set = HashSet[String].new()
+    defer skip_set.drop()
+    let skips = plan.predicted_skips.as_slice()
+    let mut si = 0
+    while si < skips.len() {
+        let _ = skip_set.insert(skips[si] + "")
+        si += 1
+    }
+
+    let mut fn_tests = Vec[String].new()
+    let mut fn_count: i64 = 0
+    let mut sj = 0
+    while sj < skips.len() {
+        let s = skips[sj]
+        let passed = if let Some(v) = outcome_map.get(s) { v[0] } else { false }
+        if !passed {
+            fn_count += 1
+            fn_tests.push(s + "")
+        }
+        sj += 1
+    }
+
+    let mut fp_count: i64 = 0
+    let runs = plan.selected_runs.as_slice()
+    let mut rj = 0
+    while rj < runs.len() {
+        let r = runs[rj]
+        let passed = if let Some(v) = outcome_map.get(r) { v[0] } else { true }
+        if passed {
+            fp_count += 1
+        }
+        rj += 1
+    }
+
+    let sorted_fn = tc_sort_strings(fn_tests.as_slice())
+    fn_tests.drop()
+
+    let total_fn = prior_false_negatives + fn_count
+    let total_skips = prior_verified_skips + skips.len()
+    let total_groups = prior_change_groups + 1
+    let threshold = if graduation_threshold > 0 { graduation_threshold } else { SHADOW_GATE_GRADUATION_SKIPS }
+    let passed = total_fn == 0
+    let ready = passed && total_skips >= threshold
+
+    return ShadowGateReport {
+        schema: "kova.rts.verify.v1",
+        module_name: plan.module_name,
+        change_group: change_group,
+        total_tests: plan.total_tests,
+        predicted_runs: runs.len(),
+        predicted_skips: skips.len(),
+        uncacheable_forced: plan.uncacheable_forced.len(),
+        change_groups_verified: total_groups,
+        false_negatives: total_fn,
+        false_negative_tests: move sorted_fn,
+        false_positives: fp_count,
+        gate_passed: passed,
+        cumulative_verified_skips: total_skips,
+        graduation_threshold: threshold,
+        promotion_ready: ready,
+    }
+}
+
+fn tc_json_escape(text: String) -> String {
+    let raw = text.as_bytes()
+    let mut out = ""
+    let mut i = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == 34 { out = out + "\\\"" }
+        else if b == 92 { out = out + "\\\\" }
+        else if b == 10 { out = out + "\\n" }
+        else if b == 13 { out = out + "\\r" }
+        else if b == 9 { out = out + "\\t" }
+        else { out = out + byte_slice(text, i, i + 1) }
+        i += 1
+    }
+    return out
+}
+
+fn tc_json_str_array(items: []String) -> String {
+    let mut out = "["
+    let mut i = 0
+    while i < items.len() {
+        if i > 0 { out = out + "," }
+        out = out + "\"" + tc_json_escape(items[i]) + "\""
+        i += 1
+    }
+    return out + "]"
+}
+
+/// Formats `kova test --affected --dry-run --json` output.
+pub fn rts_affected_plan_json(plan: AffectedTestPlan, dry_run: bool) -> String {
+    let mut decisions_json = "["
+    let mut i = 0
+    while i < plan.decisions.len() {
+        if i > 0 { decisions_json = decisions_json + "," }
+        let d = plan.decisions.index_get(i)
+        let action = if d.decision == DECISION_SKIP { "skip" } else { "run" }
+        decisions_json = decisions_json +
+            "{\"test\":\"" + tc_json_escape(d.test_symbol) +
+            "\",\"action\":\"" + action +
+            "\",\"reason\":\"" + tc_json_escape(d.reason) +
+            "\",\"h_trans\":\"" + digest_to_hex(d.h_trans) +
+            "\",\"uncacheable_io\":" + (if d.taint_flags != TAINT_NONE { "true" } else { "false" }) + "}"
+        i += 1
+    }
+    decisions_json = decisions_json + "]"
+
+    return "{" +
+        "\"schema\":\"kova.rts.affected.v1\"," +
+        "\"module\":\"" + tc_json_escape(plan.module_name) + "\"," +
+        "\"dry_run\":" + (if dry_run { "true" } else { "false" }) + "," +
+        "\"total_tests\":" + fmt_i64(plan.total_tests) + "," +
+        "\"selected_run_count\":" + fmt_i64(plan.selected_runs.len()) + "," +
+        "\"predicted_skip_count\":" + fmt_i64(plan.predicted_skips.len()) + "," +
+        "\"uncacheable_forced_count\":" + fmt_i64(plan.uncacheable_forced.len()) + "," +
+        "\"selected_runs\":" + tc_json_str_array(plan.selected_runs.as_slice()) + "," +
+        "\"predicted_skips\":" + tc_json_str_array(plan.predicted_skips.as_slice()) + "," +
+        "\"uncacheable_forced\":" + tc_json_str_array(plan.uncacheable_forced.as_slice()) + "," +
+        "\"decisions\":" + decisions_json +
+        "}"
+}
+
+/// Formats `kova test --verify-rts --json` output.
+pub fn rts_verify_report_json(report: ShadowGateReport) -> String {
+    return "{" +
+        "\"schema\":\"" + tc_json_escape(report.schema) + "\"," +
+        "\"module\":\"" + tc_json_escape(report.module_name) + "\"," +
+        "\"change_group\":\"" + tc_json_escape(report.change_group) + "\"," +
+        "\"total_tests\":" + fmt_i64(report.total_tests) + "," +
+        "\"predicted_runs\":" + fmt_i64(report.predicted_runs) + "," +
+        "\"predicted_skips\":" + fmt_i64(report.predicted_skips) + "," +
+        "\"uncacheable_forced\":" + fmt_i64(report.uncacheable_forced) + "," +
+        "\"change_groups_verified\":" + fmt_i64(report.change_groups_verified) + "," +
+        "\"false_negatives\":" + fmt_i64(report.false_negatives) + "," +
+        "\"false_negative_tests\":" + tc_json_str_array(report.false_negative_tests.as_slice()) + "," +
+        "\"false_positives\":" + fmt_i64(report.false_positives) + "," +
+        "\"gate_passed\":" + (if report.gate_passed { "true" } else { "false" }) + "," +
+        "\"cumulative_verified_skips\":" + fmt_i64(report.cumulative_verified_skips) + "," +
+        "\"graduation_threshold\":" + fmt_i64(report.graduation_threshold) + "," +
+        "\"promotion_ready\":" + (if report.promotion_ready { "true" } else { "false" }) +
+        "}"
+}

@@ -1,0 +1,651 @@
+//! KOV-1601: Independent versioned sidecar codecs for RTS/TIA.
+//!
+//! Defines three standalone versioned binary sidecars:
+//! - `kova.symbols.v1`       (magic "KVSY", schema version 1)
+//! - `kova.rts.v1`           (magic "KVRT", schema version 1)
+//! - `kova.test-receipt.v1`  (magic "KVTR", schema version 1)
+//!
+//! Never modifies `.bmeta` v2 or `kova.pir.body.v1`.
+
+package stage1.rts.sidecars
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex_bytes}
+import std.encoding.{ByteString, hex_decode}
+import std.fmt.{fmt_u64}
+
+pub const SCHEMA_SYMBOLS_V1: String = "kova.symbols.v1"
+pub const SCHEMA_RTS_V1: String = "kova.rts.v1"
+pub const SCHEMA_TEST_RECEIPT_V1: String = "kova.test-receipt.v1"
+
+pub const SIDECAR_VERSION_1: u32 = 1
+
+// Magic headers (little-endian 4-byte ASCII tags)
+const MAGIC_SYMBOLS: u32 = 0x5953564B // "KVSY"
+const MAGIC_RTS: u32 = 0x5452564B     // "KVRT"
+const MAGIC_RECEIPT: u32 = 0x5254564B // "KVTR"
+
+// Symbol kinds for `kova.symbols.v1`
+pub const SYM_KIND_FN: u8 = 1
+pub const SYM_KIND_TEST: u8 = 2
+pub const SYM_KIND_CONST: u8 = 3
+pub const SYM_KIND_LAYOUT: u8 = 4
+pub const SYM_KIND_COMPTIME: u8 = 5
+pub const SYM_KIND_TRAIT_SLOT: u8 = 6
+pub const SYM_KIND_GLOBAL: u8 = 7
+
+// Dependency edge kinds for `kova.rts.v1`
+pub const EDGE_CALL_RESOLVED: u8 = 1
+pub const EDGE_CALL: u8 = 2
+pub const EDGE_FNPTR: u8 = 3
+pub const EDGE_TRAIT_SLOT: u8 = 4
+pub const EDGE_GLOBAL: u8 = 5
+pub const EDGE_DECL_CONST: u8 = 6
+pub const EDGE_DECL_LAYOUT: u8 = 7
+pub const EDGE_DECL_COMPTIME: u8 = 8
+
+// Static UNCACHEABLE_IO taint flags
+pub const TAINT_NONE: u32 = 0
+pub const TAINT_EXTERN_C: u32 = 1
+pub const TAINT_NETWORK: u32 = 2
+pub const TAINT_AMBIENT_CLOCK: u32 = 4
+
+// Test receipt status values for `kova.test-receipt.v1`
+pub const RECEIPT_STATUS_PASS: u8 = 1
+pub const RECEIPT_STATUS_FAIL: u8 = 2
+pub const RECEIPT_STATUS_ERROR: u8 = 3
+pub const RECEIPT_STATUS_TIMEOUT: u8 = 4
+pub const RECEIPT_STATUS_SKIP: u8 = 5
+
+pub enum SidecarError {
+    BadMagic,
+    UnsupportedVersion,
+    SchemaMismatch,
+    Truncated,
+    ChecksumMismatch,
+    UncacheableFailure,
+    InvalidRecord,
+    OutOfMemory,
+}
+
+/// 256-bit BLAKE3 digest (identical 32-byte layout to `PirDigest`).
+pub struct RtsDigest {
+    pub word0: u64 = 0,
+    pub word1: u64 = 0,
+    pub word2: u64 = 0,
+    pub word3: u64 = 0,
+}
+
+pub fn rts_empty_digest() -> RtsDigest {
+    return RtsDigest { word0: 0, word1: 0, word2: 0, word3: 0 }
+}
+
+pub fn rts_digest_eq(a: RtsDigest, b: RtsDigest) -> bool {
+    return a.word0 == b.word0 && a.word1 == b.word1 && a.word2 == b.word2 && a.word3 == b.word3
+}
+
+pub fn rts_read_word(data: []u8, at: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = 0
+    while i < width {
+        let byte = if at + i < data.len() { data[at + i] } else { 0 }
+        value = value | (builtin.to[u64](byte) << builtin.bitcast[u64](i * 8))
+        i += 1
+    }
+    return value
+}
+
+pub fn rts_read_digest(data: []u8, at: i64) -> RtsDigest {
+    return RtsDigest {
+        word0: rts_read_word(data, at, 8),
+        word1: rts_read_word(data, at + 8, 8),
+        word2: rts_read_word(data, at + 16, 8),
+        word3: rts_read_word(data, at + 24, 8),
+    }
+}
+
+@io
+pub fn rts_append_word(mut out: Bytes, value: u64, width: i64) -> Result[void, SidecarError] {
+    let mut i = 0
+    while i < width {
+        let byte = builtin.truncate[u8](value >> builtin.bitcast[u64](i * 8))
+        out.push_byte(byte) catch { return Err(SidecarError.OutOfMemory) }
+        i += 1
+    }
+    return Ok(void)
+}
+
+@io
+pub fn rts_append_u32(mut out: Bytes, v: u32) -> Result[void, SidecarError] {
+    return rts_append_word(mut out, builtin.to[u64](v), 4)
+}
+
+@io
+pub fn rts_append_u64(mut out: Bytes, v: u64) -> Result[void, SidecarError] {
+    return rts_append_word(mut out, v, 8)
+}
+
+@io
+pub fn rts_append_digest(mut out: Bytes, d: RtsDigest) -> Result[void, SidecarError] {
+    try rts_append_u64(mut out, d.word0)
+    try rts_append_u64(mut out, d.word1)
+    try rts_append_u64(mut out, d.word2)
+    return rts_append_u64(mut out, d.word3)
+}
+
+@io
+pub fn rts_blake3_slice(data: []u8) -> Result[RtsDigest, SidecarError] {
+    let mut buf = Bytes.try_with_capacity(data.len()) catch { return Err(SidecarError.OutOfMemory) }
+    buf.append_bytes(data) catch { return Err(SidecarError.OutOfMemory) }
+    let hex = blake3_hex_bytes(ByteString.from_bytes(move buf))
+    let decoded = hex_decode(hex) catch { return Err(SidecarError.InvalidRecord) }
+    let mut raw = Bytes.try_with_capacity(32) catch { return Err(SidecarError.OutOfMemory) }
+    defer raw.drop()
+    let mut i = 0
+    while i < 32 {
+        raw.push_byte(decoded.at(i) ?? 0) catch { return Err(SidecarError.OutOfMemory) }
+        i += 1
+    }
+    return Ok(rts_read_digest(raw.as_slice(), 0))
+}
+
+@io
+pub fn rts_blake3_str(text: String) -> Result[RtsDigest, SidecarError] {
+    return rts_blake3_slice(text.as_bytes())
+}
+
+pub struct SymbolRecord {
+    pub symbol: String,
+    pub kind: u8,
+    pub body_digest: RtsDigest,
+    pub signature_digest: RtsDigest,
+    pub taint_flags: u32,
+}
+
+pub struct SymbolsSidecarV1 {
+    pub schema: String,
+    pub version: u32,
+    pub module_name: String,
+    pub symbols: Vec[SymbolRecord],
+}
+
+pub struct RtsNodeDigest {
+    pub symbol: String,
+    pub scc_id: u32,
+    pub is_test: bool,
+    pub body_digest: RtsDigest,
+    pub h_trans: RtsDigest,
+    pub taint_flags: u32,
+}
+
+pub struct RtsDepEdge {
+    pub from_symbol: String,
+    pub to_symbol: String,
+    pub kind: u8,
+}
+
+pub struct RtsSidecarV1 {
+    pub schema: String,
+    pub version: u32,
+    pub module_name: String,
+    pub nodes: Vec[RtsNodeDigest],
+    pub edges: Vec[RtsDepEdge],
+}
+
+pub struct TestReceiptV1 {
+    pub schema: String,
+    pub version: u32,
+    pub test_symbol: String,
+    pub h_trans: RtsDigest,
+    pub io_manifest_digest: RtsDigest,
+    pub toolchain_digest: RtsDigest,
+    pub status: u8,
+    pub cacheable: bool,
+    pub uncacheable_reason: String,
+    pub duration_ms: u64,
+}
+
+pub fn rts_str_lt(a: String, b: String) -> bool {
+    let ab = a.as_bytes()
+    let bb = b.as_bytes()
+    let limit = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let mut i = 0
+    while i < limit {
+        if ab[i] != bb[i] { return ab[i] < bb[i] }
+        i += 1
+    }
+    return ab.len() < bb.len()
+}
+
+pub fn edge_kind_name(kind: u8) -> String {
+    if kind == EDGE_CALL_RESOLVED { return "call_resolved" }
+    if kind == EDGE_CALL { return "call" }
+    if kind == EDGE_FNPTR { return "$fnptr" }
+    if kind == EDGE_TRAIT_SLOT { return "$trait_slot" }
+    if kind == EDGE_GLOBAL { return "$global" }
+    if kind == EDGE_DECL_CONST { return "$const" }
+    if kind == EDGE_DECL_LAYOUT { return "$layout" }
+    if kind == EDGE_DECL_COMPTIME { return "$comptime" }
+    return "unknown"
+}
+
+pub fn taint_reason(flags: u32) -> String {
+    if flags == TAINT_NONE { return "" }
+    let mut out = ""
+    if (flags & TAINT_EXTERN_C) != 0 { out = out + "extern_c" }
+    if (flags & TAINT_NETWORK) != 0 {
+        if out != "" { out = out + "," }
+        out = out + "network"
+    }
+    if (flags & TAINT_AMBIENT_CLOCK) != 0 {
+        if out != "" { out = out + "," }
+        out = out + "ambient_clock"
+    }
+    return out
+}
+
+pub fn digest_to_hex(d: RtsDigest) -> String {
+    return fmt_u64(d.word0) + "-" + fmt_u64(d.word1) + "-" + fmt_u64(d.word2) + "-" + fmt_u64(d.word3)
+}
+
+fn sc_append_u8(mut out: Bytes, v: u8) -> Result[void, SidecarError] {
+    out.push_byte(v) catch { return Err(SidecarError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn sc_append_str(mut out: Bytes, text: String) -> Result[void, SidecarError] {
+    let raw = text.as_bytes()
+    if raw.len() > 4294967295 { return Err(SidecarError.InvalidRecord) }
+    try rts_append_u32(mut out, builtin.truncate[u32](raw.len()))
+    out.append_bytes(raw) catch { return Err(SidecarError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn sc_finalize_checksum(mut out: Bytes) -> Result[void, SidecarError] {
+    let digest = try rts_blake3_slice(out.as_slice())
+    return rts_append_digest(mut out, digest)
+}
+
+fn sc_verify_and_payload_len(data: []u8) -> Result[i64, SidecarError] {
+    let total = data.len()
+    if total < 40 { return Err(SidecarError.Truncated) }
+    let payload_len = total - 32
+    let mut payload = Bytes.try_with_capacity(payload_len) catch { return Err(SidecarError.OutOfMemory) }
+    defer payload.drop()
+    let mut i = 0
+    while i < payload_len {
+        payload.push_byte(data[i]) catch { return Err(SidecarError.OutOfMemory) }
+        i += 1
+    }
+    let expected = try rts_blake3_slice(payload.as_slice())
+    let stored = rts_read_digest(data, payload_len)
+    if !rts_digest_eq(expected, stored) {
+        return Err(SidecarError.ChecksumMismatch)
+    }
+    return Ok(payload_len)
+}
+
+fn sc_read_u8(data: []u8, pos: i64, limit: i64) -> Result[(u8, i64), SidecarError] {
+    if pos + 1 > limit { return Err(SidecarError.Truncated) }
+    return Ok((data[pos], pos + 1))
+}
+
+fn sc_read_u32(data: []u8, pos: i64, limit: i64) -> Result[(u32, i64), SidecarError] {
+    if pos + 4 > limit { return Err(SidecarError.Truncated) }
+    let v = builtin.truncate[u32](rts_read_word(data, pos, 4))
+    return Ok((v, pos + 4))
+}
+
+fn sc_read_u64(data: []u8, pos: i64, limit: i64) -> Result[(u64, i64), SidecarError] {
+    if pos + 8 > limit { return Err(SidecarError.Truncated) }
+    return Ok((rts_read_word(data, pos, 8), pos + 8))
+}
+
+fn sc_read_digest(data: []u8, pos: i64, limit: i64) -> Result[(RtsDigest, i64), SidecarError] {
+    if pos + 32 > limit { return Err(SidecarError.Truncated) }
+    return Ok((rts_read_digest(data, pos), pos + 32))
+}
+
+fn sc_read_str(data: []u8, pos: i64, limit: i64) -> Result[(String, i64), SidecarError] {
+    let (slen, next_pos) = try sc_read_u32(data, pos, limit)
+    let len = builtin.to[i64](slen)
+    if next_pos + len > limit { return Err(SidecarError.Truncated) }
+    let mut buf = Bytes.try_with_capacity(len) catch { return Err(SidecarError.OutOfMemory) }
+    defer buf.drop()
+    let mut i = 0
+    while i < len {
+        buf.push_byte(data[next_pos + i]) catch { return Err(SidecarError.OutOfMemory) }
+        i += 1
+    }
+    let text = buf.to_str() catch { return Err(SidecarError.InvalidRecord) }
+    return Ok((text, next_pos + len))
+}
+
+fn sc_sort_symbols(src: []SymbolRecord) -> Vec[SymbolRecord] {
+    let mut out = Vec[SymbolRecord].new()
+    let mut i = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    let mut j = 1
+    while j < out.len() {
+        let cur = out.index_get(j)
+        let mut k = j
+        while k > 0 && rts_str_lt(cur.symbol, out.index_get(k - 1).symbol) {
+            let _ = out.set(k, out.index_get(k - 1))
+            k -= 1
+        }
+        let _ = out.set(k, cur)
+        j += 1
+    }
+    return move out
+}
+
+fn sc_sort_nodes(src: []RtsNodeDigest) -> Vec[RtsNodeDigest] {
+    let mut out = Vec[RtsNodeDigest].new()
+    let mut i = 0
+    while i < src.len() {
+        out.push(src[i])
+        i += 1
+    }
+    let mut j = 1
+    while j < out.len() {
+        let cur = out.index_get(j)
+        let mut k = j
+        while k > 0 && rts_str_lt(cur.symbol, out.index_get(k - 1).symbol) {
+            let _ = out.set(k, out.index_get(k - 1))
+            k -= 1
+        }
+        let _ = out.set(k, cur)
+        j += 1
+    }
+    return move out
+}
+
+fn sc_edge_lt(a: RtsDepEdge, b: RtsDepEdge) -> bool {
+    if a.from_symbol != b.from_symbol { return rts_str_lt(a.from_symbol, b.from_symbol) }
+    if a.to_symbol != b.to_symbol { return rts_str_lt(a.to_symbol, b.to_symbol) }
+    return a.kind < b.kind
+}
+
+fn sc_sort_and_dedup_edges(src: []RtsDepEdge) -> Vec[RtsDepEdge] {
+    let mut tmp = Vec[RtsDepEdge].new()
+    defer tmp.drop()
+    let mut i = 0
+    while i < src.len() {
+        tmp.push(src[i])
+        i += 1
+    }
+    let mut j = 1
+    while j < tmp.len() {
+        let cur = tmp.index_get(j)
+        let mut k = j
+        while k > 0 && sc_edge_lt(cur, tmp.index_get(k - 1)) {
+            let _ = tmp.set(k, tmp.index_get(k - 1))
+            k -= 1
+        }
+        let _ = tmp.set(k, cur)
+        j += 1
+    }
+    let mut out = Vec[RtsDepEdge].new()
+    let mut m = 0
+    while m < tmp.len() {
+        let cur = tmp.index_get(m)
+        if out.len() == 0 {
+            out.push(cur)
+        } else {
+            let prev = out.index_get(out.len() - 1)
+            if prev.from_symbol != cur.from_symbol || prev.to_symbol != cur.to_symbol || prev.kind != cur.kind {
+                out.push(cur)
+            }
+        }
+        m += 1
+    }
+    return move out
+}
+
+/// Encodes `kova.symbols.v1` deterministically with trailing BLAKE3 checksum.
+@io
+pub fn encode_symbols_v1(sidecar: SymbolsSidecarV1) -> Result[Bytes, SidecarError] {
+    if sidecar.schema != SCHEMA_SYMBOLS_V1 { return Err(SidecarError.SchemaMismatch) }
+    if sidecar.version != SIDECAR_VERSION_1 { return Err(SidecarError.UnsupportedVersion) }
+    let sorted = sc_sort_symbols(sidecar.symbols.as_slice())
+    defer sorted.drop()
+    let mut out = Bytes.try_with_capacity(256) catch { return Err(SidecarError.OutOfMemory) }
+    try rts_append_u32(mut out, MAGIC_SYMBOLS)
+    try rts_append_u32(mut out, sidecar.version)
+    try sc_append_str(mut out, sidecar.schema)
+    try sc_append_str(mut out, sidecar.module_name)
+    try rts_append_u32(mut out, builtin.truncate[u32](sorted.len()))
+    let mut i = 0
+    while i < sorted.len() {
+        let rec = sorted.index_get(i)
+        try sc_append_str(mut out, rec.symbol)
+        try sc_append_u8(mut out, rec.kind)
+        try rts_append_digest(mut out, rec.body_digest)
+        try rts_append_digest(mut out, rec.signature_digest)
+        try rts_append_u32(mut out, rec.taint_flags)
+        i += 1
+    }
+    try sc_finalize_checksum(mut out)
+    return Ok(move out)
+}
+
+/// Decodes and validates `kova.symbols.v1`.
+@io
+pub fn decode_symbols_v1(data: []u8) -> Result[SymbolsSidecarV1, SidecarError] {
+    let limit = try sc_verify_and_payload_len(data)
+    let (magic, p1) = try sc_read_u32(data, 0, limit)
+    if magic != MAGIC_SYMBOLS { return Err(SidecarError.BadMagic) }
+    let (ver, p2) = try sc_read_u32(data, p1, limit)
+    if ver != SIDECAR_VERSION_1 { return Err(SidecarError.UnsupportedVersion) }
+    let (schema, p3) = try sc_read_str(data, p2, limit)
+    if schema != SCHEMA_SYMBOLS_V1 { return Err(SidecarError.SchemaMismatch) }
+    let (mod_name, p4) = try sc_read_str(data, p3, limit)
+    let (count, mut pos) = try sc_read_u32(data, p4, limit)
+    let mut symbols = Vec[SymbolRecord].new()
+    let mut i: i64 = 0
+    while i < builtin.to[i64](count) {
+        let (sym, q1) = try sc_read_str(data, pos, limit)
+        let (kind, q2) = try sc_read_u8(data, q1, limit)
+        let (bd, q3) = try sc_read_digest(data, q2, limit)
+        let (sd, q4) = try sc_read_digest(data, q3, limit)
+        let (taint, q5) = try sc_read_u32(data, q4, limit)
+        symbols.push(SymbolRecord {
+            symbol: sym,
+            kind: kind,
+            body_digest: bd,
+            signature_digest: sd,
+            taint_flags: taint,
+        })
+        pos = q5
+        i += 1
+    }
+    if pos != limit { return Err(SidecarError.InvalidRecord) }
+    return Ok(SymbolsSidecarV1 {
+        schema: schema,
+        version: ver,
+        module_name: mod_name,
+        symbols: move symbols,
+    })
+}
+
+/// Encodes `kova.rts.v1` deterministically with trailing BLAKE3 checksum.
+@io
+pub fn encode_rts_v1(sidecar: RtsSidecarV1) -> Result[Bytes, SidecarError] {
+    if sidecar.schema != SCHEMA_RTS_V1 { return Err(SidecarError.SchemaMismatch) }
+    if sidecar.version != SIDECAR_VERSION_1 { return Err(SidecarError.UnsupportedVersion) }
+    let sorted_nodes = sc_sort_nodes(sidecar.nodes.as_slice())
+    defer sorted_nodes.drop()
+    let sorted_edges = sc_sort_and_dedup_edges(sidecar.edges.as_slice())
+    defer sorted_edges.drop()
+    let mut out = Bytes.try_with_capacity(512) catch { return Err(SidecarError.OutOfMemory) }
+    try rts_append_u32(mut out, MAGIC_RTS)
+    try rts_append_u32(mut out, sidecar.version)
+    try sc_append_str(mut out, sidecar.schema)
+    try sc_append_str(mut out, sidecar.module_name)
+    try rts_append_u32(mut out, builtin.truncate[u32](sorted_nodes.len()))
+    let mut i = 0
+    while i < sorted_nodes.len() {
+        let node = sorted_nodes.index_get(i)
+        try sc_append_str(mut out, node.symbol)
+        try rts_append_u32(mut out, node.scc_id)
+        try sc_append_u8(mut out, if node.is_test { 1 } else { 0 })
+        try rts_append_digest(mut out, node.body_digest)
+        try rts_append_digest(mut out, node.h_trans)
+        try rts_append_u32(mut out, node.taint_flags)
+        i += 1
+    }
+    try rts_append_u32(mut out, builtin.truncate[u32](sorted_edges.len()))
+    let mut e = 0
+    while e < sorted_edges.len() {
+        let edge = sorted_edges.index_get(e)
+        try sc_append_str(mut out, edge.from_symbol)
+        try sc_append_str(mut out, edge.to_symbol)
+        try sc_append_u8(mut out, edge.kind)
+        e += 1
+    }
+    try sc_finalize_checksum(mut out)
+    return Ok(move out)
+}
+
+/// Decodes and validates `kova.rts.v1`.
+@io
+pub fn decode_rts_v1(data: []u8) -> Result[RtsSidecarV1, SidecarError] {
+    let limit = try sc_verify_and_payload_len(data)
+    let (magic, p1) = try sc_read_u32(data, 0, limit)
+    if magic != MAGIC_RTS { return Err(SidecarError.BadMagic) }
+    let (ver, p2) = try sc_read_u32(data, p1, limit)
+    if ver != SIDECAR_VERSION_1 { return Err(SidecarError.UnsupportedVersion) }
+    let (schema, p3) = try sc_read_str(data, p2, limit)
+    if schema != SCHEMA_RTS_V1 { return Err(SidecarError.SchemaMismatch) }
+    let (mod_name, p4) = try sc_read_str(data, p3, limit)
+    let (node_count, mut pos) = try sc_read_u32(data, p4, limit)
+    let mut nodes = Vec[RtsNodeDigest].new()
+    let mut i: i64 = 0
+    while i < builtin.to[i64](node_count) {
+        let (sym, q1) = try sc_read_str(data, pos, limit)
+        let (scc, q2) = try sc_read_u32(data, q1, limit)
+        let (tst, q3) = try sc_read_u8(data, q2, limit)
+        let (bd, q4) = try sc_read_digest(data, q3, limit)
+        let (ht, q5) = try sc_read_digest(data, q4, limit)
+        let (taint, q6) = try sc_read_u32(data, q5, limit)
+        nodes.push(RtsNodeDigest {
+            symbol: sym,
+            scc_id: scc,
+            is_test: tst != 0,
+            body_digest: bd,
+            h_trans: ht,
+            taint_flags: taint,
+        })
+        pos = q6
+        i += 1
+    }
+    let (edge_count, pos2) = try sc_read_u32(data, pos, limit)
+    pos = pos2
+    let mut edges = Vec[RtsDepEdge].new()
+    let mut e: i64 = 0
+    while e < builtin.to[i64](edge_count) {
+        let (from_sym, q1) = try sc_read_str(data, pos, limit)
+        let (to_sym, q2) = try sc_read_str(data, q1, limit)
+        let (kind, q3) = try sc_read_u8(data, q2, limit)
+        edges.push(RtsDepEdge {
+            from_symbol: from_sym,
+            to_symbol: to_sym,
+            kind: kind,
+        })
+        pos = q3
+        e += 1
+    }
+    if pos != limit { return Err(SidecarError.InvalidRecord) }
+    return Ok(RtsSidecarV1 {
+        schema: schema,
+        version: ver,
+        module_name: mod_name,
+        nodes: move nodes,
+        edges: move edges,
+    })
+}
+
+/// Encodes `kova.test-receipt.v1`.
+/// HARD INVARIANT: Only PASS receipts may be persisted; failing/non-PASS
+/// receipts are unconditionally rejected with `SidecarError.UncacheableFailure`.
+@io
+pub fn encode_test_receipt_v1(receipt: TestReceiptV1) -> Result[Bytes, SidecarError] {
+    if receipt.schema != SCHEMA_TEST_RECEIPT_V1 { return Err(SidecarError.SchemaMismatch) }
+    if receipt.version != SIDECAR_VERSION_1 { return Err(SidecarError.UnsupportedVersion) }
+    if receipt.status != RECEIPT_STATUS_PASS { return Err(SidecarError.UncacheableFailure) }
+    if !receipt.cacheable { return Err(SidecarError.UncacheableFailure) }
+    let mut out = Bytes.try_with_capacity(256) catch { return Err(SidecarError.OutOfMemory) }
+    try rts_append_u32(mut out, MAGIC_RECEIPT)
+    try rts_append_u32(mut out, receipt.version)
+    try sc_append_str(mut out, receipt.schema)
+    try sc_append_str(mut out, receipt.test_symbol)
+    try rts_append_digest(mut out, receipt.h_trans)
+    try rts_append_digest(mut out, receipt.io_manifest_digest)
+    try rts_append_digest(mut out, receipt.toolchain_digest)
+    try sc_append_u8(mut out, receipt.status)
+    try sc_append_u8(mut out, if receipt.cacheable { 1 } else { 0 })
+    try sc_append_str(mut out, receipt.uncacheable_reason)
+    try rts_append_u64(mut out, receipt.duration_ms)
+    try sc_finalize_checksum(mut out)
+    return Ok(move out)
+}
+
+/// Decodes and validates `kova.test-receipt.v1`.
+@io
+pub fn decode_test_receipt_v1(data: []u8) -> Result[TestReceiptV1, SidecarError] {
+    let limit = try sc_verify_and_payload_len(data)
+    let (magic, p1) = try sc_read_u32(data, 0, limit)
+    if magic != MAGIC_RECEIPT { return Err(SidecarError.BadMagic) }
+    let (ver, p2) = try sc_read_u32(data, p1, limit)
+    if ver != SIDECAR_VERSION_1 { return Err(SidecarError.UnsupportedVersion) }
+    let (schema, p3) = try sc_read_str(data, p2, limit)
+    if schema != SCHEMA_TEST_RECEIPT_V1 { return Err(SidecarError.SchemaMismatch) }
+    let (test_sym, p4) = try sc_read_str(data, p3, limit)
+    let (ht, p5) = try sc_read_digest(data, p4, limit)
+    let (io_d, p6) = try sc_read_digest(data, p5, limit)
+    let (tc_d, p7) = try sc_read_digest(data, p6, limit)
+    let (status, p8) = try sc_read_u8(data, p7, limit)
+    if status != RECEIPT_STATUS_PASS { return Err(SidecarError.UncacheableFailure) }
+    let (cacheable_b, p9) = try sc_read_u8(data, p8, limit)
+    if cacheable_b == 0 { return Err(SidecarError.UncacheableFailure) }
+    let (reason, p10) = try sc_read_str(data, p9, limit)
+    let (dur, p11) = try sc_read_u64(data, p10, limit)
+    if p11 != limit { return Err(SidecarError.InvalidRecord) }
+    return Ok(TestReceiptV1 {
+        schema: schema,
+        version: ver,
+        test_symbol: test_sym,
+        h_trans: ht,
+        io_manifest_digest: io_d,
+        toolchain_digest: tc_d,
+        status: status,
+        cacheable: true,
+        uncacheable_reason: reason,
+        duration_ms: dur,
+    })
+}
+
+pub fn new_pass_receipt(
+    test_symbol: String,
+    h_trans: RtsDigest,
+    io_manifest_digest: RtsDigest,
+    toolchain_digest: RtsDigest,
+    duration_ms: u64,
+) -> TestReceiptV1 {
+    return TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1,
+        version: SIDECAR_VERSION_1,
+        test_symbol: test_symbol,
+        h_trans: h_trans,
+        io_manifest_digest: io_manifest_digest,
+        toolchain_digest: toolchain_digest,
+        status: RECEIPT_STATUS_PASS,
+        cacheable: true,
+        uncacheable_reason: "",
+        duration_ms: duration_ms,
+    }
+}

@@ -1,0 +1,657 @@
+//! KOV-1601 Conformance Suite:
+//! - Independent versioned sidecars (`kova.symbols.v1`, `kova.rts.v1`, `kova.test-receipt.v1`)
+//! - Two-layer exact dependency collection (`$const`/`$layout`/`$comptime` + `PIR_CALL_RESOLVED`/`PIR_CALL`/`PIR_ADDRESS_OF` `$fnptr`/RTA-lite `$trait_slot`/`$global`)
+//! - Tarjan SCC cycle condensation & deterministic `H_trans`
+//! - 0-Runtime-LOC `IoReadManifest` + temp-dir write fence (`std.fs` / `std.process` / `std.testing`)
+//! - Conservative PASS-only `TestCas` + `UNCACHEABLE_IO` (`extern "C"` / network / ambient clock) forced re-run
+//! - Mandatory `--verify-rts` shadow gate (0-FN positive + graduation >= 10,000 skips + FN interception negative) & CLI JSON rendering
+
+import stage1.rts.cli_runner.{rts_execute_cli_plan, rts_parse_test_cli_args}
+import stage1.rts.dep_graph.{
+    RTS_PIR_ADDRESS_OF,
+    RTS_PIR_CALL,
+    RTS_PIR_CALL_RESOLVED,
+    RtaGlobalBinding,
+    RtaTraitImpl,
+    RtsAnalysisConfig,
+    RtsDeclRead,
+    RtsPirInst,
+    RtsPirModule,
+    RtsPirPod,
+    RtsTaintOverride,
+    analyze_pir_rts,
+    rts_decl_digest,
+    rts_pir_body_digest,
+}
+import stage1.rts.sidecars.{
+    EDGE_CALL_RESOLVED,
+    RECEIPT_STATUS_FAIL,
+    RECEIPT_STATUS_PASS,
+    RtsDepEdge,
+    RtsDigest,
+    RtsNodeDigest,
+    RtsSidecarV1,
+    SCHEMA_RTS_V1,
+    SCHEMA_SYMBOLS_V1,
+    SCHEMA_TEST_RECEIPT_V1,
+    SIDECAR_VERSION_1,
+    SYM_KIND_FN,
+    SYM_KIND_TEST,
+    SymbolRecord,
+    SymbolsSidecarV1,
+    TAINT_AMBIENT_CLOCK,
+    TAINT_EXTERN_C,
+    TAINT_NETWORK,
+    TAINT_NONE,
+    TestReceiptV1,
+    decode_rts_v1,
+    decode_symbols_v1,
+    decode_test_receipt_v1,
+    encode_rts_v1,
+    encode_symbols_v1,
+    encode_test_receipt_v1,
+    rts_digest_eq,
+    rts_empty_digest,
+}
+import stage1.rts.test_cas.{
+    IoManifestDigestEntry,
+    SHADOW_GATE_GRADUATION_SKIPS,
+    ShadowTestOutcome,
+    TestCasStore,
+    hash_io_manifest_text,
+    hash_toolchain_id,
+}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.fs.{ByteSize, OsFs}
+import std.internal.io_manifest.{io_manifest_active}
+import std.process.{env_get}
+import std.testing.{format_io_manifest, io_path_within_fence, with_temp_write_fence}
+import std.text.{contains}
+
+fn check(cond: bool, msg: String) -> void {
+    if !cond {
+        eprintln("[FAIL] " + msg)
+        assert(false)
+    }
+}
+
+fn find_node(nodes: []RtsNodeDigest, sym: String) -> Option[RtsNodeDigest] {
+    let mut i = 0
+    while i < nodes.len() {
+        if nodes[i].symbol == sym {
+            return Some(nodes[i])
+        }
+        i += 1
+    }
+    return None
+}
+
+fn has_edge(edges: []RtsDepEdge, from_sym: String, to_sym: String) -> bool {
+    let mut i = 0
+    while i < edges.len() {
+        if edges[i].from_symbol == from_sym && edges[i].to_symbol == to_sym {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn has_str(items: []String, needle: String) -> bool {
+    let mut i = 0
+    while i < items.len() {
+        if items[i] == needle { return true }
+        i += 1
+    }
+    return false
+}
+
+@test
+fn test_sidecars_v1_roundtrip_and_version_guard() -> void {
+    let d1 = rts_decl_digest("sym_d1") catch { check(false, "d1"); return }
+    let d2 = rts_decl_digest("sym_d2") catch { check(false, "d2"); return }
+    let d3 = rts_decl_digest("sym_d3") catch { check(false, "d3"); return }
+
+    // 1. kova.symbols.v1 round-trip & deterministic canonical ordering
+    let mut syms_a = Vec[SymbolRecord].new()
+    syms_a.push(SymbolRecord { symbol: "pkg.zeta", kind: SYM_KIND_TEST, body_digest: d2, signature_digest: d1, taint_flags: TAINT_NONE })
+    syms_a.push(SymbolRecord { symbol: "pkg.alpha", kind: SYM_KIND_FN, body_digest: d1, signature_digest: d3, taint_flags: TAINT_NONE })
+    let sidecar_a = SymbolsSidecarV1 {
+        schema: SCHEMA_SYMBOLS_V1,
+        version: SIDECAR_VERSION_1,
+        module_name: "demo.mod",
+        symbols: move syms_a,
+    }
+    let bytes_a = encode_symbols_v1(move sidecar_a) catch { check(false, "encode_symbols_v1 a"); return }
+    defer bytes_a.drop()
+
+    // Reversed input order -> identical canonical bytes
+    let mut syms_b = Vec[SymbolRecord].new()
+    syms_b.push(SymbolRecord { symbol: "pkg.alpha", kind: SYM_KIND_FN, body_digest: d1, signature_digest: d3, taint_flags: TAINT_NONE })
+    syms_b.push(SymbolRecord { symbol: "pkg.zeta", kind: SYM_KIND_TEST, body_digest: d2, signature_digest: d1, taint_flags: TAINT_NONE })
+    let sidecar_b = SymbolsSidecarV1 {
+        schema: SCHEMA_SYMBOLS_V1,
+        version: SIDECAR_VERSION_1,
+        module_name: "demo.mod",
+        symbols: move syms_b,
+    }
+    let bytes_b = encode_symbols_v1(move sidecar_b) catch { check(false, "encode_symbols_v1 b"); return }
+    defer bytes_b.drop()
+
+    check(bytes_a.len() == bytes_b.len(), "symbols v1 deterministic length")
+    let sa = bytes_a.as_slice()
+    let sb = bytes_b.as_slice()
+    let mut bi = 0
+    while bi < sa.len() {
+        check(sa[bi] == sb[bi], "symbols v1 byte-for-byte deterministic")
+        bi += 1
+    }
+
+    let decoded_syms = decode_symbols_v1(bytes_a.as_slice()) catch { check(false, "decode_symbols_v1"); return }
+    check(decoded_syms.schema == SCHEMA_SYMBOLS_V1, "symbols schema matches")
+    check(decoded_syms.version == SIDECAR_VERSION_1, "symbols version matches")
+    check(decoded_syms.symbols.len() == 2, "symbols count matches")
+    check(decoded_syms.symbols.index_get(0).symbol == "pkg.alpha", "symbols canonically sorted")
+
+    // Negative: unsupported schema version rejected
+    let bad_ver_sidecar = SymbolsSidecarV1 {
+        schema: SCHEMA_SYMBOLS_V1,
+        version: 2,
+        module_name: "demo.mod",
+        symbols: Vec[SymbolRecord].new(),
+    }
+    let bad_ver_res = encode_symbols_v1(move bad_ver_sidecar)
+    check(bad_ver_res.is_err(), "symbols v2 version must be rejected")
+
+    // Negative: corrupted magic rejected on decode
+    let bad_magic = Bytes.from_str("NOT_KOVA_MAGIC_BYTES") catch { check(false, "bad_magic alloc"); return }
+    defer bad_magic.drop()
+    let bad_dec = decode_symbols_v1(bad_magic.as_slice())
+    check(bad_dec.is_err(), "bad magic must fail decode")
+
+    // 2. kova.rts.v1 round-trip
+    let mut nodes = Vec[RtsNodeDigest].new()
+    nodes.push(RtsNodeDigest {
+        symbol: "pkg.test_ok",
+        scc_id: 0,
+        is_test: true,
+        body_digest: d1,
+        h_trans: d2,
+        taint_flags: TAINT_NONE,
+    })
+    let mut edges = Vec[RtsDepEdge].new()
+    edges.push(RtsDepEdge { from_symbol: "pkg.test_ok", to_symbol: "pkg.helper", kind: EDGE_CALL_RESOLVED })
+    let rts_sc = RtsSidecarV1 {
+        schema: SCHEMA_RTS_V1,
+        version: SIDECAR_VERSION_1,
+        module_name: "demo.mod",
+        nodes: move nodes,
+        edges: move edges,
+    }
+    let rts_bytes = encode_rts_v1(move rts_sc) catch { check(false, "encode_rts_v1"); return }
+    defer rts_bytes.drop()
+    let dec_rts = decode_rts_v1(rts_bytes.as_slice()) catch { check(false, "decode_rts_v1"); return }
+    check(dec_rts.schema == SCHEMA_RTS_V1, "rts schema matches")
+    check(dec_rts.nodes.len() == 1, "rts nodes count")
+    check(dec_rts.edges.len() == 1, "rts edges count")
+    check(rts_digest_eq(dec_rts.nodes.index_get(0).h_trans, d2), "rts h_trans round-trip")
+
+    // 3. kova.test-receipt.v1 round-trip + negative FAIL receipt rejection
+    let pass_rcpt = TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1,
+        version: SIDECAR_VERSION_1,
+        test_symbol: "pkg.test_ok",
+        h_trans: d2,
+        io_manifest_digest: d3,
+        toolchain_digest: d1,
+        status: RECEIPT_STATUS_PASS,
+        cacheable: true,
+        uncacheable_reason: "",
+        duration_ms: 12,
+    }
+    let rcpt_bytes = encode_test_receipt_v1(pass_rcpt) catch { check(false, "encode receipt"); return }
+    defer rcpt_bytes.drop()
+    let dec_rcpt = decode_test_receipt_v1(rcpt_bytes.as_slice()) catch { check(false, "decode receipt"); return }
+    check(dec_rcpt.test_symbol == "pkg.test_ok", "receipt symbol matches")
+    check(dec_rcpt.status == RECEIPT_STATUS_PASS, "receipt status PASS")
+    check(dec_rcpt.cacheable, "receipt cacheable")
+
+    let fail_rcpt = TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1,
+        version: SIDECAR_VERSION_1,
+        test_symbol: "pkg.test_fail",
+        h_trans: d2,
+        io_manifest_digest: d3,
+        toolchain_digest: d1,
+        status: RECEIPT_STATUS_FAIL,
+        cacheable: true,
+        uncacheable_reason: "",
+        duration_ms: 7,
+    }
+    let fail_enc = encode_test_receipt_v1(fail_rcpt)
+    check(fail_enc.is_err(), "FAIL receipt must be rejected by encoder")
+    println("[PASS] test_sidecars_v1_roundtrip_and_version_guard")
+}
+
+fn build_two_layer_analysis(const_val: String, global_val: String) -> Option[RtsSidecarV1] {
+    let body_h = rts_pir_body_digest("m.helper", "helper_v1") catch { return None }
+    let body_cb = rts_pir_body_digest("m.callback", "cb_v1") catch { return None }
+    let body_t1 = rts_pir_body_digest("m.test_affected", "t1_v1") catch { return None }
+    let body_t2 = rts_pir_body_digest("m.test_isolated", "t2_v1") catch { return None }
+    let sig_d = rts_decl_digest("sig_v1") catch { return None }
+    let const_d = rts_decl_digest(const_val) catch { return None }
+    let layout_d = rts_decl_digest("layout_v1") catch { return None }
+    let comptime_d = rts_decl_digest("comptime_v1") catch { return None }
+    let global_d = rts_decl_digest(global_val) catch { return None }
+
+    let mut pods = Vec[RtsPirPod].new()
+    pods.push(RtsPirPod { symbol: "m.helper", body_digest: body_h, signature_digest: sig_d, insts_start: 0, insts_len: 3 })
+    pods.push(RtsPirPod { symbol: "m.callback", body_digest: body_cb, signature_digest: sig_d, insts_start: 3, insts_len: 0 })
+    pods.push(RtsPirPod { symbol: "m.test_affected", body_digest: body_t1, signature_digest: sig_d, insts_start: 3, insts_len: 1 })
+    pods.push(RtsPirPod { symbol: "m.test_isolated", body_digest: body_t2, signature_digest: sig_d, insts_start: 4, insts_len: 0 })
+
+    let mut insts = Vec[RtsPirInst].new()
+    insts.push(RtsPirInst { opcode: RTS_PIR_ADDRESS_OF, target_symbol: "m.callback", target_pod: 1 })
+    insts.push(RtsPirInst { opcode: RTS_PIR_CALL, target_symbol: "$trait_slot:Display.fmt", target_pod: -1 })
+    insts.push(RtsPirInst { opcode: RTS_PIR_CALL, target_symbol: "$global:APP_CONFIG", target_pod: -1 })
+    insts.push(RtsPirInst { opcode: RTS_PIR_CALL_RESOLVED, target_symbol: "m.helper", target_pod: 0 })
+
+    let mut decl_reads = Vec[RtsDeclRead].new()
+    decl_reads.push(RtsDeclRead { pod_index: 0, declaration: "$const:MAX_RETRIES", digest: const_d })
+    decl_reads.push(RtsDeclRead { pod_index: 0, declaration: "$layout:PacketHeader", digest: layout_d })
+    decl_reads.push(RtsDeclRead { pod_index: 0, declaration: "$comptime:TARGET_BITS", digest: comptime_d })
+
+    let mut test_syms = Vec[String].new()
+    test_syms.push("m.test_affected")
+    test_syms.push("m.test_isolated")
+
+    let mut globals = Vec[RtaGlobalBinding].new()
+    globals.push(RtaGlobalBinding { global_symbol: "$global:APP_CONFIG", digest: global_d, initializer_symbol: "" })
+
+    let cfg = RtsAnalysisConfig {
+        module_name: "m",
+        test_symbols: move test_syms,
+        trait_impls: Vec[RtaTraitImpl].new(),
+        globals: move globals,
+        extra_taints: Vec[RtsTaintOverride].new(),
+    }
+    let mod_v = RtsPirModule { module_name: "m", pods: move pods, insts: move insts, decl_reads: move decl_reads }
+    let out = analyze_pir_rts(move mod_v, move cfg) catch { return None }
+    return Some(move out.rts)
+}
+
+@test
+fn test_two_layer_deps_const_layout_comptime_fnptr_trait_global() -> void {
+    let Some(rts1) = build_two_layer_analysis("const_v1", "global_v1") else { check(false, "rts1"); return }
+    let Some(rts2) = build_two_layer_analysis("const_v2", "global_v1") else { check(false, "rts2"); return }
+    let Some(rts3) = build_two_layer_analysis("const_v1", "global_v2") else { check(false, "rts3"); return }
+
+    let edges1 = rts1.edges.as_slice()
+    check(has_edge(edges1, "m.helper", "$const:MAX_RETRIES"), "Layer 1 $const edge")
+    check(has_edge(edges1, "m.helper", "$layout:PacketHeader"), "Layer 1 $layout edge")
+    check(has_edge(edges1, "m.helper", "$comptime:TARGET_BITS"), "Layer 1 $comptime edge")
+    check(has_edge(edges1, "m.helper", "$fnptr:m.callback") || has_edge(edges1, "m.helper", "m.callback"), "Layer 2 $fnptr edge")
+    check(has_edge(edges1, "m.helper", "$trait_slot:Display.fmt"), "Layer 2 $trait_slot edge")
+    check(has_edge(edges1, "m.helper", "$global:APP_CONFIG"), "Layer 2 $global edge")
+    check(has_edge(edges1, "m.test_affected", "m.helper"), "Layer 2 PIR_CALL_RESOLVED edge")
+
+    let Some(aff1) = find_node(rts1.nodes.as_slice(), "m.test_affected") else { check(false, "aff1"); return }
+    let Some(aff2) = find_node(rts2.nodes.as_slice(), "m.test_affected") else { check(false, "aff2"); return }
+    let Some(aff3) = find_node(rts3.nodes.as_slice(), "m.test_affected") else { check(false, "aff3"); return }
+    let Some(iso1) = find_node(rts1.nodes.as_slice(), "m.test_isolated") else { check(false, "iso1"); return }
+    let Some(iso2) = find_node(rts2.nodes.as_slice(), "m.test_isolated") else { check(false, "iso2"); return }
+    let Some(iso3) = find_node(rts3.nodes.as_slice(), "m.test_isolated") else { check(false, "iso3"); return }
+
+    check(!rts_digest_eq(aff1.h_trans, aff2.h_trans), "$const change invalidates affected test H_trans")
+    check(!rts_digest_eq(aff1.h_trans, aff3.h_trans), "$global change invalidates affected test H_trans")
+    check(rts_digest_eq(iso1.h_trans, iso2.h_trans), "$const change keeps isolated test H_trans unchanged")
+    check(rts_digest_eq(iso1.h_trans, iso3.h_trans), "$global change keeps isolated test H_trans unchanged")
+    println("[PASS] test_two_layer_deps_const_layout_comptime_fnptr_trait_global")
+}
+
+fn build_cycle_rts(reverse_order: bool, b_body_tag: String) -> Option[RtsSidecarV1] {
+    let da = rts_pir_body_digest("cyc.a", "body_a") catch { return None }
+    let db = rts_pir_body_digest("cyc.b", b_body_tag) catch { return None }
+    let dt = rts_pir_body_digest("cyc.test_cycle", "body_test_cycle") catch { return None }
+    let sig_d = rts_decl_digest("sig") catch { return None }
+
+    let mut pods = Vec[RtsPirPod].new()
+    let mut insts = Vec[RtsPirInst].new()
+    if !reverse_order {
+        pods.push(RtsPirPod { symbol: "cyc.a", body_digest: da, signature_digest: sig_d, insts_start: 0, insts_len: 1 })
+        pods.push(RtsPirPod { symbol: "cyc.b", body_digest: db, signature_digest: sig_d, insts_start: 1, insts_len: 1 })
+        pods.push(RtsPirPod { symbol: "cyc.test_cycle", body_digest: dt, signature_digest: sig_d, insts_start: 2, insts_len: 1 })
+        insts.push(RtsPirInst { opcode: RTS_PIR_CALL_RESOLVED, target_symbol: "cyc.b", target_pod: 1 })
+        insts.push(RtsPirInst { opcode: RTS_PIR_CALL_RESOLVED, target_symbol: "cyc.a", target_pod: 0 })
+        insts.push(RtsPirInst { opcode: RTS_PIR_CALL_RESOLVED, target_symbol: "cyc.a", target_pod: 0 })
+    } else {
+        pods.push(RtsPirPod { symbol: "cyc.test_cycle", body_digest: dt, signature_digest: sig_d, insts_start: 0, insts_len: 1 })
+        pods.push(RtsPirPod { symbol: "cyc.b", body_digest: db, signature_digest: sig_d, insts_start: 1, insts_len: 1 })
+        pods.push(RtsPirPod { symbol: "cyc.a", body_digest: da, signature_digest: sig_d, insts_start: 2, insts_len: 1 })
+        insts.push(RtsPirInst { opcode: RTS_PIR_CALL_RESOLVED, target_symbol: "cyc.a", target_pod: 2 })
+        insts.push(RtsPirInst { opcode: RTS_PIR_CALL_RESOLVED, target_symbol: "cyc.a", target_pod: 2 })
+        insts.push(RtsPirInst { opcode: RTS_PIR_CALL_RESOLVED, target_symbol: "cyc.b", target_pod: 1 })
+    }
+    let mut test_syms = Vec[String].new()
+    test_syms.push("cyc.test_cycle")
+    let cfg = RtsAnalysisConfig {
+        module_name: "cyc",
+        test_symbols: move test_syms,
+        trait_impls: Vec[RtaTraitImpl].new(),
+        globals: Vec[RtaGlobalBinding].new(),
+        extra_taints: Vec[RtsTaintOverride].new(),
+    }
+    let out = analyze_pir_rts(
+        RtsPirModule { module_name: "cyc", pods: move pods, insts: move insts, decl_reads: Vec[RtsDeclRead].new() },
+        move cfg,
+    ) catch { return None }
+    return Some(move out.rts)
+}
+
+@test
+fn test_tarjan_scc_cycle_h_trans_determinism() -> void {
+    let Some(rts_fwd) = build_cycle_rts(false, "body_b_v1") else { check(false, "fwd"); return }
+    let Some(rts_rev) = build_cycle_rts(true, "body_b_v1") else { check(false, "rev"); return }
+    let Some(rts_mut) = build_cycle_rts(false, "body_b_v2") else { check(false, "mut"); return }
+
+    let Some(a_fwd) = find_node(rts_fwd.nodes.as_slice(), "cyc.a") else { check(false, "a_fwd"); return }
+    let Some(b_fwd) = find_node(rts_fwd.nodes.as_slice(), "cyc.b") else { check(false, "b_fwd"); return }
+    let Some(t_fwd) = find_node(rts_fwd.nodes.as_slice(), "cyc.test_cycle") else { check(false, "t_fwd"); return }
+    let Some(t_rev) = find_node(rts_rev.nodes.as_slice(), "cyc.test_cycle") else { check(false, "t_rev"); return }
+    let Some(t_mut) = find_node(rts_mut.nodes.as_slice(), "cyc.test_cycle") else { check(false, "t_mut"); return }
+
+    check(a_fwd.scc_id == b_fwd.scc_id, "mutual recursion a <-> b share Tarjan SCC id")
+    check(t_fwd.scc_id != a_fwd.scc_id, "test_cycle is in distinct SCC from a <-> b")
+    check(rts_digest_eq(t_fwd.h_trans, t_rev.h_trans), "Tarjan H_trans is invariant to pod ordering")
+    check(!rts_digest_eq(t_fwd.h_trans, t_mut.h_trans), "mutating cycle member b invalidates test_cycle H_trans")
+    println("[PASS] test_tarjan_scc_cycle_h_trans_determinism")
+}
+
+fn io_test_root() -> String {
+    let shm = OsFs.open("/dev/shm")
+    if shm.is_ok() { return "/dev/shm" }
+    return "/tmp"
+}
+
+fn io_scope_body_1() -> i64 {
+    check(io_manifest_active(), "manifest active inside scope")
+    let root = io_test_root()
+    let inner_fs = OsFs.open(root) catch { return -1 }
+    // Allowed write inside temp fence
+    let w_in = inner_fs.write_all("kova_rts_fence_test/scratch.txt", "ephemeral")
+    check(w_in.is_ok(), "write inside temp fence allowed")
+    // Blocked write outside temp fence
+    let w_out = inner_fs.write_all("kova_rts_blocked_out.txt", "forbidden")
+    check(w_out.is_err(), "write outside temp fence blocked")
+    // External read recorded in IoReadManifest
+    let got = inner_fs.read_to_string("kova_rts_ext_fixture.txt", ByteSize.new(4096)) catch { "" }
+    check(got == "fixture-v1", "external fixture content matches")
+    // Env read recorded in IoReadManifest
+    let _ = env_get("KOVA_RTS_TEST_ENV_KEY")
+    return 1
+}
+
+fn io_scope_body_2() -> i64 {
+    let _ = env_get("KOVA_RTS_OTHER_ENV_KEY")
+    return 1
+}
+
+@test
+fn test_zero_runtime_loc_io_read_manifest_and_temp_fence() -> void {
+    let root = io_test_root()
+    let fence = root + "/kova_rts_fence_test"
+    let fs = OsFs.open(root) catch { check(false, "OsFs.open"); return }
+    fs.mkdir_all("kova_rts_fence_test") catch { void }
+    fs.write_all("kova_rts_ext_fixture.txt", "fixture-v1") catch { check(false, "write fixture"); return }
+
+    check(!io_manifest_active(), "manifest inactive before scope")
+    check(io_path_within_fence(fence + "/a.txt", fence), "path inside fence")
+    check(!io_path_within_fence(root + "/kova_rts_outside.txt", fence), "path outside fence")
+
+    let (ok_val, snap1) = with_temp_write_fence(fence, io_scope_body_1)
+    check(ok_val == 1, "scope body returned 1")
+    check(!io_manifest_active(), "manifest inactive after scope")
+    check(snap1.blocked_write_count == 1, "exactly 1 blocked write outside temp fence")
+
+    let text1 = format_io_manifest(snap1)
+    check(contains(text1, "fs_read	" + root + "/kova_rts_ext_fixture.txt"), "external fs_read recorded")
+    check(contains(text1, "env_read	KOVA_RTS_TEST_ENV_KEY"), "env_read recorded")
+    check(contains(text1, "write_blocked	" + root + "/kova_rts_blocked_out.txt"), "blocked write recorded")
+
+    let (_, snap2) = with_temp_write_fence(fence, io_scope_body_2)
+    let md1 = hash_io_manifest_text(text1)
+    let md2 = hash_io_manifest_text(format_io_manifest(snap2))
+    check(!rts_digest_eq(md1, md2), "IoReadManifest digest changes when read set changes")
+
+    fs.remove("kova_rts_fence_test/scratch.txt") catch { void }
+    fs.remove("kova_rts_ext_fixture.txt") catch { void }
+    println("[PASS] test_zero_runtime_loc_io_read_manifest_and_temp_fence")
+}
+
+@test
+fn test_cas_pass_only_and_uncacheable_io_forced_rerun() -> void {
+    let d_pure = rts_pir_body_digest("t.pure_cached", "pure_body") catch { check(false, "d_pure"); return }
+    let d_ext = rts_pir_body_digest("t.uses_extern_c", "ext_body") catch { check(false, "d_ext"); return }
+    let d_net = rts_pir_body_digest("t.uses_network", "net_body") catch { check(false, "d_net"); return }
+    let d_clk = rts_pir_body_digest("t.uses_clock", "clk_body") catch { check(false, "d_clk"); return }
+    let sig_d = rts_decl_digest("sig") catch { check(false, "sig"); return }
+
+    let mut pods = Vec[RtsPirPod].new()
+    pods.push(RtsPirPod { symbol: "t.pure_cached", body_digest: d_pure, signature_digest: sig_d, insts_start: 0, insts_len: 0 })
+    pods.push(RtsPirPod { symbol: "t.uses_extern_c", body_digest: d_ext, signature_digest: sig_d, insts_start: 0, insts_len: 1 })
+    pods.push(RtsPirPod { symbol: "t.uses_network", body_digest: d_net, signature_digest: sig_d, insts_start: 1, insts_len: 1 })
+    pods.push(RtsPirPod { symbol: "t.uses_clock", body_digest: d_clk, signature_digest: sig_d, insts_start: 2, insts_len: 1 })
+
+    let mut insts = Vec[RtsPirInst].new()
+    insts.push(RtsPirInst { opcode: RTS_PIR_CALL, target_symbol: "extern_c_custom_ffi", target_pod: -1 })
+    insts.push(RtsPirInst { opcode: RTS_PIR_CALL, target_symbol: "std.net.tcp_connect", target_pod: -1 })
+    insts.push(RtsPirInst { opcode: RTS_PIR_CALL, target_symbol: "std.time.clock_now", target_pod: -1 })
+
+    let mut test_syms = Vec[String].new()
+    test_syms.push("t.pure_cached")
+    test_syms.push("t.uses_extern_c")
+    test_syms.push("t.uses_network")
+    test_syms.push("t.uses_clock")
+    let cfg = RtsAnalysisConfig {
+        module_name: "t",
+        test_symbols: move test_syms,
+        trait_impls: Vec[RtaTraitImpl].new(),
+        globals: Vec[RtaGlobalBinding].new(),
+        extra_taints: Vec[RtsTaintOverride].new(),
+    }
+    let out = analyze_pir_rts(
+        RtsPirModule { module_name: "t", pods: move pods, insts: move insts, decl_reads: Vec[RtsDeclRead].new() },
+        move cfg,
+    ) catch { check(false, "analyze_pir_rts"); return }
+
+    let nodes = out.rts.nodes.as_slice()
+    let Some(n_pure) = find_node(nodes, "t.pure_cached") else { check(false, "n_pure"); return }
+    let Some(n_ext) = find_node(nodes, "t.uses_extern_c") else { check(false, "n_ext"); return }
+    let Some(n_net) = find_node(nodes, "t.uses_network") else { check(false, "n_net"); return }
+    let Some(n_clk) = find_node(nodes, "t.uses_clock") else { check(false, "n_clk"); return }
+
+    check(n_pure.taint_flags == TAINT_NONE, "pure test has TAINT_NONE")
+    check((n_ext.taint_flags & TAINT_EXTERN_C) != 0, "extern C test tainted")
+    check((n_net.taint_flags & TAINT_NETWORK) != 0, "network test tainted")
+    check((n_clk.taint_flags & TAINT_AMBIENT_CLOCK) != 0, "clock test tainted")
+
+    let mut cas = TestCasStore.new()
+    let tc = hash_toolchain_id("kova-0.5.1")
+    let io_empty = rts_empty_digest()
+
+    // Negative: TestCasStore MUST refuse to store FAIL receipts
+    let fail_store = cas.store_receipt(TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1,
+        version: SIDECAR_VERSION_1,
+        test_symbol: "t.pure_cached",
+        h_trans: n_pure.h_trans,
+        io_manifest_digest: io_empty,
+        toolchain_digest: tc,
+        status: RECEIPT_STATUS_FAIL,
+        cacheable: true,
+        uncacheable_reason: "",
+        duration_ms: 5,
+    })
+    check(fail_store.is_err(), "TestCas must refuse FAIL receipt")
+    check(cas.len() == 0, "CAS remains empty after rejected FAIL")
+
+    // Positive: store PASS receipts
+    let s1 = cas.store_receipt(TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1,
+        version: SIDECAR_VERSION_1,
+        test_symbol: "t.pure_cached",
+        h_trans: n_pure.h_trans,
+        io_manifest_digest: io_empty,
+        toolchain_digest: tc,
+        status: RECEIPT_STATUS_PASS,
+        cacheable: true,
+        uncacheable_reason: "",
+        duration_ms: 3,
+    })
+    check(s1.is_ok(), "store PASS pure")
+    let s2 = cas.store_receipt(TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1,
+        version: SIDECAR_VERSION_1,
+        test_symbol: "t.uses_extern_c",
+        h_trans: n_ext.h_trans,
+        io_manifest_digest: io_empty,
+        toolchain_digest: tc,
+        status: RECEIPT_STATUS_PASS,
+        cacheable: true,
+        uncacheable_reason: "",
+        duration_ms: 4,
+    })
+    check(s2.is_ok(), "store PASS ext")
+
+    let io_entries = Vec[IoManifestDigestEntry].new()
+    defer io_entries.drop()
+    let plan = cas.plan_affected("t", nodes, io_entries.as_slice(), tc) catch {
+        check(false, "plan_affected")
+        return
+    }
+    check(plan.predicted_skips.len() == 1, "only pure cached test is skipped")
+    check(has_str(plan.predicted_skips.as_slice(), "t.pure_cached"), "pure test skipped")
+    check(plan.uncacheable_forced.len() == 3, "all 3 UNCACHEABLE_IO tests forced to re-run")
+    check(has_str(plan.uncacheable_forced.as_slice(), "t.uses_extern_c"), "extern C forced")
+    check(has_str(plan.uncacheable_forced.as_slice(), "t.uses_network"), "network forced")
+    check(has_str(plan.uncacheable_forced.as_slice(), "t.uses_clock"), "clock forced")
+    check(plan.selected_runs.len() == 3, "3 runs selected")
+    println("[PASS] test_cas_pass_only_and_uncacheable_io_forced_rerun")
+}
+
+fn make_seeded_cas(sym: String, ht: RtsDigest, tc: RtsDigest) -> TestCasStore {
+    let mut cas = TestCasStore.new()
+    cas.store_receipt(TestReceiptV1 {
+        schema: SCHEMA_TEST_RECEIPT_V1,
+        version: SIDECAR_VERSION_1,
+        test_symbol: sym,
+        h_trans: ht,
+        io_manifest_digest: rts_empty_digest(),
+        toolchain_digest: tc,
+        status: RECEIPT_STATUS_PASS,
+        cacheable: true,
+        uncacheable_reason: "",
+        duration_ms: 2,
+    }) catch { void }
+    return move cas
+}
+
+@test
+fn test_verify_rts_shadow_gate_positive_and_negative_cli() -> void {
+    let mut args1 = Vec[String].new()
+    defer args1.drop()
+    args1.push("test")
+    args1.push("--affected")
+    args1.push("--dry-run")
+    args1.push("--json")
+    args1.push("demo.mod")
+    let opts1 = rts_parse_test_cli_args(args1.as_slice()) catch { check(false, "parse args1"); return }
+    check(opts1.affected && opts1.dry_run && opts1.json, "parsed --affected --dry-run --json")
+    check(opts1.target == "demo.mod", "parsed target")
+
+    let mut args2 = Vec[String].new()
+    defer args2.drop()
+    args2.push("test")
+    args2.push("--verify-rts")
+    args2.push("--json")
+    args2.push("--change-group=cg-42")
+    let opts2 = rts_parse_test_cli_args(args2.as_slice()) catch { check(false, "parse args2"); return }
+    check(opts2.verify_rts && opts2.json, "parsed --verify-rts --json")
+    check(opts2.change_group == "cg-42", "parsed change-group")
+
+    let d1 = rts_pir_body_digest("s.t_skip", "t_skip_body") catch { check(false, "d1"); return }
+    let d2 = rts_pir_body_digest("s.t_run", "t_run_body") catch { check(false, "d2"); return }
+    let sig_d = rts_decl_digest("sig") catch { check(false, "sig"); return }
+    let mut pods = Vec[RtsPirPod].new()
+    pods.push(RtsPirPod { symbol: "s.t_skip", body_digest: d1, signature_digest: sig_d, insts_start: 0, insts_len: 0 })
+    pods.push(RtsPirPod { symbol: "s.t_run", body_digest: d2, signature_digest: sig_d, insts_start: 0, insts_len: 0 })
+    let mut test_syms = Vec[String].new()
+    test_syms.push("s.t_skip")
+    test_syms.push("s.t_run")
+    let cfg = RtsAnalysisConfig {
+        module_name: "s",
+        test_symbols: move test_syms,
+        trait_impls: Vec[RtaTraitImpl].new(),
+        globals: Vec[RtaGlobalBinding].new(),
+        extra_taints: Vec[RtsTaintOverride].new(),
+    }
+    let out = analyze_pir_rts(
+        RtsPirModule { module_name: "s", pods: move pods, insts: Vec[RtsPirInst].new(), decl_reads: Vec[RtsDeclRead].new() },
+        move cfg,
+    ) catch { check(false, "analyze failed"); return }
+    let nodes = out.rts.nodes.as_slice()
+    let Some(n_skip) = find_node(nodes, "s.t_skip") else { check(false, "n_skip"); return }
+    let tc = hash_toolchain_id("kova-0.5.1")
+
+    let io_entries = Vec[IoManifestDigestEntry].new()
+    defer io_entries.drop()
+
+    // 1. --affected --dry-run --json
+    let empty_outcomes = Vec[ShadowTestOutcome].new()
+    defer empty_outcomes.drop()
+    let cas1 = make_seeded_cas("s.t_skip", n_skip.h_trans, tc)
+    let aff_res = rts_execute_cli_plan(opts1, "s", nodes, move cas1, io_entries.as_slice(), tc, empty_outcomes.as_slice(), 0, 0, 0) catch {
+        check(false, "affected cli")
+        return
+    }
+    check(aff_res.exit_code == 0, "affected dry-run exit 0")
+    check(contains(aff_res.output, "\"schema\":\"kova.rts.affected.v1\""), "affected JSON schema")
+    check(contains(aff_res.output, "\"dry_run\":true"), "affected JSON dry_run")
+    check(contains(aff_res.output, "\"predicted_skip_count\":1"), "affected JSON 1 predicted skip")
+
+    // 2. Positive --verify-rts: 0 FN + 9,999 prior skips -> 10,000 graduation threshold reached!
+    let mut pos_outcomes = Vec[ShadowTestOutcome].new()
+    defer pos_outcomes.drop()
+    pos_outcomes.push(ShadowTestOutcome { test_symbol: "s.t_skip", actual_passed: true })
+    pos_outcomes.push(ShadowTestOutcome { test_symbol: "s.t_run", actual_passed: true })
+    let cas2 = make_seeded_cas("s.t_skip", n_skip.h_trans, tc)
+    let pos_res = rts_execute_cli_plan(opts2, "s", nodes, move cas2, io_entries.as_slice(), tc, pos_outcomes.as_slice(), 41, 9999, 0) catch {
+        check(false, "verify-rts pos")
+        return
+    }
+    check(pos_res.exit_code == 0, "verify-rts positive exit 0")
+    check(contains(pos_res.output, "\"false_negatives\":0"), "0 false negatives")
+    check(contains(pos_res.output, "\"gate_passed\":true"), "gate passed")
+    check(contains(pos_res.output, "\"cumulative_verified_skips\":10000"), "10,000 cumulative verified skips")
+    check(contains(pos_res.output, "\"promotion_ready\":true"), "promotion_ready at >= 10,000 skips")
+
+    // 3. Negative --verify-rts: predicted-skip test s.t_skip actually FAILS -> FN intercepted, exit 1!
+    let mut neg_outcomes = Vec[ShadowTestOutcome].new()
+    defer neg_outcomes.drop()
+    neg_outcomes.push(ShadowTestOutcome { test_symbol: "s.t_skip", actual_passed: false })
+    neg_outcomes.push(ShadowTestOutcome { test_symbol: "s.t_run", actual_passed: true })
+    let cas3 = make_seeded_cas("s.t_skip", n_skip.h_trans, tc)
+    let neg_res = rts_execute_cli_plan(opts2, "s", nodes, move cas3, io_entries.as_slice(), tc, neg_outcomes.as_slice(), 41, 9999, 0) catch {
+        check(false, "verify-rts neg")
+        return
+    }
+    check(neg_res.exit_code == 1, "verify-rts negative must return exit 1")
+    check(contains(neg_res.output, "\"false_negatives\":1"), "1 false negative detected")
+    check(contains(neg_res.output, "\"gate_passed\":false"), "gate failed on FN")
+    check(contains(neg_res.output, "\"promotion_ready\":false"), "promotion blocked on FN")
+    check(contains(neg_res.output, "s.t_skip"), "FN test name reported")
+
+    check(SHADOW_GATE_GRADUATION_SKIPS == 10000, "graduation threshold is 10,000")
+    println("[PASS] test_verify_rts_shadow_gate_positive_and_negative_cli")
+}
