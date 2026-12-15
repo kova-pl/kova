@@ -37,3 +37,13 @@ KOVA=/absolute/path/to/kova python3 differential.py
 This fixes scanner input and supplies the environment switch as a field.
 It does not execute the complete lexer, code generator or CLI. The raw
 inputs are byte classes, not Unicode display columns.
+
+## Import ownership pilot
+
+Run `KOVA=/absolute/path/to/kova python3 imports.py` to compile the
+extracted table, append 257 source bindings, copy them into a generated
+module, and verify order and indices after growth. The check also rejects
+remaining st_package_imports calls or access to the package_imports field
+outside state_core. The adapter still reads and writes an ImportSubState
+through a seed pointer. It is not a general solution for move-only values.
+The symbol index and duplicate diagnostics remain in their existing phases.

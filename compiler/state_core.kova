@@ -128,9 +128,21 @@ struct EffectSubState {
     suspend_sites: Vec[LegacySuspendSite],
 }
 
+// Keep module bindings in declaration order. Only insertion changes this table.
+// The symbol index is built after loading, except for generated recipe modules.
+struct PackageImportTable {
+    rows: Vec[PackageImport],
+}
+
+fn record_package_import(mut table: PackageImportTable, item: PackageImport) -> i64 {
+    let index = table.rows.len()
+    table.rows.push(item)
+    return index
+}
+
 struct ImportSubState {
     lazy_imports: Vec[LazyImport],
-    package_imports: Vec[PackageImport],
+    package_imports: PackageImportTable,
     bind_locals: Vec[String],
     test_todos: Vec[TestTodoCase],
 }
@@ -514,9 +526,26 @@ fn st_suspend_sites(st: CompilerState) -> Vec[LegacySuspendSite] {
 fn st_lazy_imports(st: CompilerState) -> Vec[LazyImport] {
     return unsafe { (*st_sub_imports(st)).lazy_imports }
 }
-fn st_package_imports(st: CompilerState) -> Vec[PackageImport] {
-    return unsafe { (*st_sub_imports(st)).package_imports }
+fn package_import_count(st: CompilerState) -> i64 {
+    return unsafe { (*st_sub_imports(st)).package_imports.rows.len() }
 }
+
+fn package_import_at(st: CompilerState, index: i64) -> PackageImport {
+    return unsafe { (*st_sub_imports(st)).package_imports.rows.index_get(index) }
+}
+
+// The seed represents Vec as a shared buffer handle. Keep this adaptation in
+// the state module until the owning table is passed directly by the driver.
+fn append_package_import(st: CompilerState, item: PackageImport) -> i64 {
+    let address = st_sub_imports(st)
+    let mut state = unsafe { *address }
+    let mut table = state.package_imports
+    let index = record_package_import(mut table, item)
+    state.package_imports = table
+    unsafe { *address = state }
+    return index
+}
+
 fn st_bind_locals(st: CompilerState) -> Vec[String] {
     return unsafe { (*st_sub_imports(st)).bind_locals }
 }
@@ -1136,7 +1165,7 @@ fn st_new_with_todos(running_tests: bool, todos: Option[Vec[TestTodoCase]]) -> C
     let imports = unsafe { ptr.from_addr[*mut ImportSubState](builtin.lossy_to[usize](imports_raw)) }
     unsafe { *imports = ImportSubState {
         lazy_imports: Vec[LazyImport].new(),
-        package_imports: Vec[PackageImport].new(),
+        package_imports: PackageImportTable { rows: Vec[PackageImport].new() },
         bind_locals: Vec[String].new(),
         test_todos: todos ?? { Vec[TestTodoCase].new() },
     } }
@@ -1552,14 +1581,16 @@ fn internal_module_name(name: String) -> bool {
 fn runtime_compat_access(st: CompilerState, module: i64, declaration: i64, owner: String) -> bool {
     if ivec_get(st_slot(st, ST_INTERNAL_SOURCE_MODULES), token_package(st, declaration)) == 0 { return false }
     let name = token_text(st, declaration)
-    for binding in st_package_imports(st) {
+    for binding_row in 0..package_import_count(st) {
+        let binding = package_import_at(st, binding_row)
         if binding.module != module || binding.compat_module < 0 || binding.owner != owner { continue }
         if binding.item != "" && binding.item != name && !str_starts_with(binding.item, name + ".") { continue }
         // The runtime atomic leaf now owns its implementation and exports.
         if binding.path == "rt.atomic" && binding.compat_module == token_package(st, declaration) {
             return true
         }
-        for exported in st_package_imports(st) {
+        for exported_row in 0..package_import_count(st) {
+            let exported = package_import_at(st, exported_row)
             if exported.module == binding.compat_module && exported.owner == owner && exported.item == name {
                 return true
             }
