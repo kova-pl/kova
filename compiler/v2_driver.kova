@@ -1,0 +1,174 @@
+package kova_stage1
+
+import v2_contracts
+import v2_program
+import v2_memory
+import v2_frontend
+import v2_lower
+import v2_optimize
+import v2_verify
+import v2_llvm
+import v2_direct
+import v2_cache
+import v2_artifact
+import v2_ide
+import v2_formal
+import runtime_abi
+import host_codegen_cache
+import host_artifact_cache
+import host_codegen_driver
+import host_frontend_cache
+import host_project_build
+import target_abi
+import llvm_ir_lower
+import state
+import std.collections.{Vec}
+import std.mem.{ByteSize, ArenaMgr}
+
+fn v2_finish_image(hir: V2TypedHir, config: V2CodegenConfig) -> Result[Stage1VerifiedProgram, String] {
+    let image = try v2_lower(hir, config)
+    let changes = v2_optimize(image, config) catch message {
+        v2_drop_image(image)
+        return Err(message)
+    }
+    if config.trace_memory { unsafe { keel_eprintln("pir optimizer changes " + i64_text(changes)) } }
+    return v2_verify(image, config)
+}
+
+fn v2_collect(opts: CliOptions, project: i64, timings: i64, config: V2CodegenConfig,
+              target: ArenaMgr, products: Vec[Stage1VerifiedProgram]) -> bool {
+    let mut typed = opts
+    typed.check_without_kir = true
+    typed.typed_sink = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
+        eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope| -> bool {
+        if !products.is_empty() { cli_error("duplicate typed HIR publication"); return false }
+        let hir = v2_capture_typed_hir(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope) catch message {
+            cli_error(message)
+            return false
+        }
+        defer v2_drop_typed_hir(hir)
+        stage_mem_mark(config.trace_memory, "v2_typed_hir")
+        let lowered = with (mem: target) { v2_finish_image(hir, config) }
+        let program = lowered catch message { cli_error(message); return false }
+        stage_mem_mark(config.trace_memory, "v2_verified_pir")
+        with (mem: target) { products.push(program) }
+        return true
+    })
+    let result = compile_input(config.input, project, false, typed, timings, 0, 0, false, None)
+    host_reset_loaded_sources(project)
+    return result.success
+}
+
+fn v2_select_backend(program: Stage1VerifiedProgram, initial: V2CodegenConfig, strict: bool) -> Result[V2CodegenConfig, String] {
+    try v2_check_program(program, initial)
+    if initial.backend == "direct" {
+        v2_direct_support(program, initial) catch message {
+            if strict || !str_starts_with(message, "unsupported:") { return Err(message) }
+            let mut fallback = initial
+            fallback.backend = "llvm"
+            // The Direct compiler identity does not identify LLVM.
+            fallback.toolchain = ""
+            return Ok(fallback)
+        }
+    }
+    return Ok(initial)
+}
+
+fn v2_build_artifact(program: Stage1VerifiedProgram, initial: V2CodegenConfig, strict: bool,
+                     backend: LilBackend, output: String, link: bool) -> Result[void, String] {
+    let config = try v2_select_backend(program, initial, strict)
+    let proofs = try v2_formal_verify(program, config)
+    if config.trace_memory { unsafe { keel_eprintln("pir verified obligations " + i64_text(proofs)) } }
+    let unit = try v2_plan_cgu(program, config)
+    let directory = hcd_scratch_dir("kova-pir-")
+    if directory == "" { return Err("cannot create PIR staging directory") }
+    let stage = host_path_join(directory, "unit.o")
+    let executable = host_path_join(directory, "program")
+    defer {
+        let _object = unsafe { keel_remove_file(stage) }
+        let _binary = unsafe { keel_remove_file(executable) }
+        let _directory = unsafe { keel_remove_dir(directory) }
+    }
+    let cached = try v2_lookup_cgu(unit, config, stage)
+    let object = if let Some(hit) = cached {
+        stage_mem_mark(config.trace_memory, "v2_cgu_hit")
+        hit
+    } else if config.backend == "direct" {
+        stage_mem_mark(config.trace_memory, "v2_direct_emit")
+        try v2_emit_direct(program, unit, config, stage)
+    } else {
+        stage_mem_mark(config.trace_memory, "v2_llvm_emit")
+        try v2_emit_llvm(program, unit, config, backend, stage)
+    }
+    let artifact = if link {
+        try v2_link_artifact(backend, object, config, "", false, false, executable)
+    } else { object }
+    if unsafe { host_create_output_directory(output) } != 0 { return Err("cannot create output directory") }
+    try v2_publish_artifact(artifact, output)
+    if cached.is_none() {
+        v2_commit_cgu(unit, config, object) catch message {
+            if config.trace_memory { unsafe { keel_eprintln("pir cache publication skipped: " + message) } }
+        }
+    }
+    return Ok(void)
+}
+
+fn v2_run_target(opts: CliOptions, project: i64, timings: i64, backend: LilBackend,
+                 config: V2CodegenConfig, output: String) -> i64 {
+    let limit = ByteSize.b(9223372036854775807)
+    let mut owner = v2_open_program(limit, opts.depfile_arena) catch message { cli_error(message); return 1 }
+    defer v2_close_program(mut owner)
+    let products = Vec[Stage1VerifiedProgram].with_capacity(1)
+    defer products.drop()
+    let mut frontend = v2_open_frontend(limit) catch message { cli_error(message); return 1 }
+    let ok = with (mem: frontend.arena) { v2_collect(opts, project, timings, config, owner.arena, products) }
+    v2_close_frontend(mut frontend)
+    stage_mem_mark(config.trace_memory, "v2_frontend_released")
+    if products.is_empty() { return 1 }
+    let program = products.index_get(0)
+    defer stage1_destroy_program(program)
+    if !ok { return 1 }
+    let mut worker = v2_open_worker(limit) catch message { cli_error(message); return 1 }
+    defer v2_close_worker(mut worker)
+    let built = with (mem: worker.arena) {
+        v2_build_artifact(program, config, opts.backend == "direct-strict", backend, output, !opts.emit_obj)
+    }
+    built catch message { cli_error(message); return 1 }
+    return 0
+}
+
+fn v2_target_triple(requested: String) -> Result[String, String] {
+    if requested != "" { return Ok(requested) }
+    let buffer = try lil_bytes(256)
+    defer buffer.drop()
+    if unsafe { keel_llvm_bridge_default_host_triple(buffer.as_mut_ptr(), 256) } != 0 {
+        return Err("cannot determine PIR target")
+    }
+    return Ok(lil_read_cstr(builtin.addr(buffer.as_mut_ptr()), 256))
+}
+
+fn v2_configure_target(opts: CliOptions, input: String, project: i64, timings: i64, backend: LilBackend, library_output: i64) -> i64 {
+    if !frontend_cache_outputs_eligible(opts) || opts.kir_path != "" || opts.depfile_path != "" ||
+        opts.object_path != "" || opts.output == "" || library_output != 0 || opts.shared || opts.self_link ||
+        opts.hotpatch || opts.probe != "" || opts.freestanding_archive != "" || wasm_target(opts.target) ||
+        opts.export_only || opts.object_sanitizer != 0 || opts.sanitize_mem || opts.coro_mode != "auto" ||
+        opts.timings_chrome != "" || buf_as_str(opts.libraries) != "" || buf_as_str(opts.definitions) != "" {
+        cli_error("unsupported: PIR build requires a native executable or object and explicit -o")
+        return 2
+    }
+    let triple = v2_target_triple(opts.target) catch message { cli_error(message); return 1 }
+    let layout = lil_c_native_data_layout(if str_starts_with(triple, "arm64-apple-") { "arm64-apple-darwin" } else { triple })
+    if layout == "" { cli_error("unsupported: PIR data layout for " + triple); return 2 }
+    let abi = hcc_runtime_header_abi() catch message { cli_error(message); return 1 }
+    let direct = opts.backend == "direct" || opts.backend == "direct-strict"
+    let cache = direct && unsafe { keel_env_get("KEEL_CGU_CACHE") } != "0" && unsafe { keel_env_get("KEEL_NO_CACHE") } != "1"
+    let identity = if cache { hfc_scoped_compiler_digest(opts.frontend, opts.global_cache_dir) catch { "" } } else { "" }
+    let config = V2CodegenConfig {
+        input: input, target: triple, abi: abi + ":" + layout, backend: if direct { "direct" } else { "llvm" },
+        opt_level: opts.opt_level, sanitizer: opts.object_sanitizer, verify_llvm: opts.verify_llvm,
+        release_symbols: opts.release_symbols == "line-tables", libc_mode: opts.libc_mode,
+        trace_memory: unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") } == "1",
+        cache_root: if cache { hac_global_cache_root(opts.global_cache_dir) } else { "" }, toolchain: identity,
+    }
+    return v2_run_target(opts, project, timings, backend, config, opts.output)
+}
