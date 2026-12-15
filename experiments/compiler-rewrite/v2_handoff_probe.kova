@@ -1,0 +1,147 @@
+package kova_stage1
+
+import v2_contracts
+import v2_memory
+import v2_program
+import v2_lower
+import v2_optimize
+import v2_verify
+import v2_formal
+import v2_ide
+import hir
+import pir_abi_image
+import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest, kpir_declaration_name}
+import stage1.pir.pir_bytes.{pir_read_word}
+import stage1.pir.pir_model.{PirDigest, pir_digest_eq}
+import std.collections.{HashMap, Vec}
+import std.mem.{ByteSize, ArenaMgr, ArenaRef}
+import std.json.{json_get_string}
+
+struct ProbeProducts {
+    program: Stage1VerifiedProgram,
+    snapshot: V2AnalysisSnapshot,
+}
+
+// The producer is synthetic. Run the production lowering and both consumers
+// with their actual allocators and no parser, compatibility forms or CLI.
+fn handoff_build(hir: V2TypedHir, config: V2CodegenConfig) -> Result[ProbeProducts, String] {
+    let mut partial = hir
+    partial.complete = false
+    assert_msg(v2_lower(partial, config).is_err(), "partial HIR cannot produce code")
+    let invalid = try v2_lower(hir, config)
+    let mut pools = invalid.pir.pools()
+    let mut ret = pools.insts.index_get(1)
+    ret.op0 = 0
+    pools.insts.index_set(1, ret)
+    invalid.pir.store_pools(pools)
+    assert_msg(v2_verify(invalid, config).is_err(), "invalid return must be rejected")
+    let image = try v2_lower(hir, config)
+    let changes = v2_optimize(image, config) catch message { v2_drop_image(image); return Err(message) }
+    assert_eq(changes, 0)
+    let program = try v2_verify(image, config)
+    let snapshot = v2_freeze_analysis(hir, 9) catch message { stage1_destroy_program(program); return Err(message) }
+    return Ok(ProbeProducts { program: program, snapshot: snapshot })
+}
+
+fn handoff_frontend(target: ArenaMgr, config: V2CodegenConfig, bits: u64) -> Result[ProbeProducts, String] {
+    let path = "source/" + "sample.kova"
+    let symbol = "ma" + "in"
+    let mut abi = PirAbiImage {
+        version: 2, package_name: "probe" + ".pkg", global_text: "", cleanup_push_compat: false,
+        types: v2_primitive_types(), functions: Vec[PirAbiFunc].new(), globals: Vec[PirAbiGlobal].new(),
+        files: HashMap[i64, String].new(), cgu_contracts: HashMap[String, String].new(),
+        cgu_owners: HashMap[String, String].new(),
+    }
+    defer pir_drop_abi(abi)
+    let _file = abi.files.insert(0, path)
+    abi.functions.push(PirAbiFunc {
+        signature: PirAbiSignature { name: symbol, result: 5, params: Vec[PirAbiField].new() },
+        is_extern: false, source_file: path, locations: Vec[PirAbiLocation].new(),
+        location: PirAbiLocation { file_id: 0, line: 1, column: 4 },
+    })
+    let sites = Vec[V2SemanticSite].new()
+    defer sites.drop()
+    sites.push(V2SemanticSite { path: path, start: 3, end: 7, symbol: symbol, type_name: "i64", kind: "definition" })
+    let bodies = Vec[HirFrontendBody].new()
+    defer bodies.drop()
+    let expressions = Vec[HirFrontendExpr].new()
+    let statements = Vec[HirFrontendStmt].new()
+    let args = Vec[HirFrontendArgument].new()
+    let blocks = Vec[HirFrontendStmt].new()
+    let arms = Vec[HirFrontendMatchArm].new()
+    defer { expressions.drop(); statements.drop(); args.drop(); blocks.drop(); arms.drop() }
+    expressions.push(HirFrontendExpr { type_name: "i64", value: HirFrontendValue.Integer(bits) })
+    statements.push(HirFrontendStmt { opcode: "RET", value: 0, line: 1 })
+    bodies.push(HirFrontendBody { symbol: symbol, expressions: expressions, arguments: args, statements: statements,
+        inline_blocks: blocks, match_arms: arms, result_type: "i64", without_kir: true })
+    let digests = HashMap[String, PirDigest].new()
+    defer digests.drop()
+    let reads = Vec[KpirDeclarationRead].new()
+    defer reads.drop()
+    let key = "const " + "sample"
+    let digest = kpir_declaration_digest("v1") catch { return Err("digest allocation failed") }
+    let _digest = digests.insert(key, digest)
+    reads.push(KpirDeclarationRead { function: symbol, declaration: key, digest: digest })
+    let hir = V2TypedHir { declarations: abi, bodies: bodies, thread_local: false, digests: digests,
+        sites: sites, complete: true, reads: Some(reads) }
+    return with (mem: target) { handoff_build(hir, config) }
+}
+
+fn handoff_check(config: V2CodegenConfig, bits: u64) -> Result[String, String] {
+    let mut program_mgr = try v2_open_program(ByteSize.b(67108864), None)
+    defer v2_close_program(mut program_mgr)
+    let mut frontend = try v2_open_frontend(ByteSize.b(67108864))
+    let Some(token) = ArenaRef[i64].try_alloc(frontend.arena) else {
+        v2_close_frontend(mut frontend)
+        return Err("frontend lifetime token allocation failed")
+    }
+    assert(token.is_valid())
+    let products = with (mem: frontend.arena) { handoff_frontend(program_mgr.arena, config, bits) }
+    v2_close_frontend(mut frontend)
+    assert_msg(!token.is_valid(), "frontend still live after close")
+    let result = try products
+    let program = result.program
+    defer stage1_destroy_program(program)
+    defer v2_drop_analysis(result.snapshot)
+    let mut churn = try v2_open_frontend(ByteSize.b(67108864))
+    with (mem: churn.arena) {
+        let noise = Vec[String].new()
+        for i in 0..2048 { noise.push("overwrite" + " reclaimed space") }
+        noise.drop()
+    }
+    v2_close_frontend(mut churn)
+    try v2_check_program(program, config)
+    assert_eq(try v2_formal_verify(program, config), 1)
+    assert_eq(program.declarations.files.get(0) ?? "", "source/sample.kova")
+    assert_eq(program.declarations.functions.index_get(0).source_file, "source/sample.kova")
+    assert_eq(program.declarations.package_name, "probe.pkg")
+    let pools = program.pir.read_pools()
+    let literal = pools.operands.index_get(3)
+    assert_eq(pir_read_word(pools.content.byte_string(), builtin.to[i64](literal.lo), 8), bits)
+    let read = pools.decl_reads.index_get(0)
+    let key = kpir_declaration_name(pools, read) catch { return Err("missing declaration key") }
+    assert_eq(key, "const sample")
+    let Some(digest) = program.digests.get(key) else { return Err("missing declaration digest") }
+    assert(pir_digest_eq(digest, read.digest))
+    let hit = try v2_query_analysis(result.snapshot, 9, "source/sample.kova", 3, "definition")
+    assert((json_get_string(hit, "site.symbol") catch { None }) == Some("main"))
+    assert(v2_query_analysis(result.snapshot, 8, "source/sample.kova", 3, "definition").is_err())
+    let mut other = config
+    other.abi = "other"
+    assert_msg(v2_check_program(program, other).is_err(), "wrong target ABI")
+    program.pir.mark_lowered()
+    assert_msg(v2_check_program(program, config).is_err(), "invalidated publication")
+    assert_msg(v2_formal_verify(program, config).is_err(), "unverified program reached formal verification")
+    return Ok(program.identity + "")
+}
+
+fn main() -> i64 {
+    let mut config = V2CodegenConfig { input: "source/sample.kova", target: "x86_64-unknown-linux-gnu", abi: "test" }
+    let first = handoff_check(config, 17) catch message { assert_msg(false, message); return 1 }
+    config.opt_level = 2
+    let same = handoff_check(config, 17) catch message { assert_msg(false, message); return 1 }
+    let other = handoff_check(config, 0xffffffffffffffff) catch message { assert_msg(false, message); return 1 }
+    assert_eq(first, same)
+    assert(first != other)
+    return 0
+}

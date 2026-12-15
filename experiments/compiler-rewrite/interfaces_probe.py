@@ -1,4 +1,4 @@
-"""Compile a small consumer of the actual stage contracts using the portable seed."""
+"""Run the contract and post-frontend handoff probes with the portable seed."""
 
 import os
 from pathlib import Path
@@ -60,17 +60,22 @@ def main():
         seed = Path(work) / "root"
         subprocess.run([sys.executable, ROOT / "cmake/prepare_stage0_std.py",
                         ROOT, seed, "mem.kova", "--portable-seed"], check=True)
-        source = seed / "compiler/v2_consumer.kova"
-        source.write_text(PROGRAM, encoding="utf-8")
+        sys.path.insert(0, str(ROOT / "cmake"))
+        from prepare_stage0_std import seed_compiler_source
+        fixture = Path(__file__).with_name("v2_handoff_probe.kova")
+        tests = {"v2_consumer.kova": PROGRAM, fixture.name: fixture.read_text(encoding="utf-8")}
         env = dict(os.environ, KEEL_INSTALLED_ROOT=str(seed), KOVA_STD_DIR=str(seed / "std"),
                    KEEL_STD_DIR=str(seed / "std"), KEEL_RT_LIB=str(BUILD / "libkeel_rt.a"),
                    KEEL_CGU_COUNT="1", KEEL_NO_CACHE="1", KEEL_CGU_CACHE="0")
         binary = Path(work) / "probe"
         link = f"--link-lib={BUILD}/libkeel_seed_context_compat.a"
-        subprocess.run([BUILD / "stage1-seed-bin/kova-seed", "build", source,
-                        link, "-o", binary], check=True, env=env)
-        subprocess.run([binary], check=True)
-        print("PASS portable seed contract consumer and program identity")
+        for name, content in tests.items():
+            source = seed / "compiler" / name
+            source.write_text(seed_compiler_source(name, content), encoding="utf-8")
+            subprocess.run([BUILD / "stage1-seed-bin/kova-seed", "build", source,
+                            link, "-o", binary], check=True, env=env)
+            subprocess.run([binary], check=True)
+            print(f"PASS portable seed {name}", flush=True)
 
 
 if __name__ == "__main__":
