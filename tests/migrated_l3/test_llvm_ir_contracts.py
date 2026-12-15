@@ -153,7 +153,7 @@ def function(ir, symbol):
 
 def test_param_and_scalar_signature_invariants(debug, optimized):
     result, params, _ = function(debug, "keel_fn_sync_increment")
-    assert result == "i32" and re.fullmatch(rf"i32 {SSA}", params), (result, params)
+    assert result == "i32" and re.fullmatch(rf"i32(?: noundef)? {SSA}", params), (result, params)
 
     result, params, body = function(debug, "keel_fn_modal_borrows")
     assert "readonly" not in params.split(", ", 1)[0].split(), params

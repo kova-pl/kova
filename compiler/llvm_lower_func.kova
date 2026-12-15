@@ -9,7 +9,10 @@ import std.collections.{Vec, HashMap}
 import std.text.{contains}
 import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reuse_native}
 import opt.compiler_pgo_layout.{compiler_layout_rank}
-import opt.mvs_llvm_attrs.{mvs_borrowed_mut_self_llvm_ty, mvs_ref_param_llvm_attrs}
+import opt.mvs_llvm_attrs.{
+    mvs_borrowed_mut_self_llvm_ty_ex, mvs_scoped_mut_param_llvm_attrs,
+    mvs_ref_param_llvm_attrs_ex, mvs_scalar_param_noundef,
+}
 
 fn lil_legacy_trap_parameter(f: LilFunction, index: i64) -> bool {
     return index < 3 && str_starts_with(f.symbol, "keel_fn_$evidence.legacy.decide.")
@@ -52,7 +55,8 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, S
     if f.dps_sret {
         arguments.push(try lil_dps_sret_attr(m, f.ty, names))
     }
-    let exclusive = !contains(f.symbol, ".$mut") || (try lil_scalar_places(m, f))
+    let is_ffi = f.foreign || f.imported || f.export_name != "" || f.host_entry != ""
+    let exclusive = !is_ffi && (!contains(f.symbol, ".$mut") || (try lil_scalar_places(m, f)))
     let hidden_arguments = arguments.len()
     let mut at = lil_arg(m, f.header, 2)
     while at >= 0 && at < lil_next(m, f.header) {
@@ -61,7 +65,9 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, S
         let index = arguments.len() - hidden_arguments
         let is_mut_self_ptr = index == 0 && f.borrowed
         let ty = if is_mut_self_ptr {
-            if exclusive { mvs_borrowed_mut_self_llvm_ty(lil_alignment(m, param.ty)) } else { "ptr nonnull nocapture" }
+            let layout = lil_layout(m, param.ty, 0) catch { LilLayout { size: 0, align: lil_alignment(m, param.ty) } }
+            let eff_align = if layout.align > 1 { layout.align } else { lil_alignment(m, param.ty) }
+            mvs_borrowed_mut_self_llvm_ty_ex(eff_align, layout.size, exclusive, f.attrs)
         } else if lil_legacy_trap_parameter(f, index) {
             "ptr"
         } else {
@@ -69,10 +75,18 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, S
             if byval != "" { byval } else { try lil_type(m, param.ty) }
         }
         let ref_attrs = if str_starts_with(param.name, "$scoped_mut.") {
-            if exclusive { " noalias nocapture nonnull" } else { " nocapture nonnull" }
+            let inner_ty = lil_inner(param.ty)
+            let layout = lil_layout(m, inner_ty, 0) catch { LilLayout { size: 0, align: 1 } }
+            mvs_scoped_mut_param_llvm_attrs(layout.align, layout.size, exclusive, f.attrs)
+        } else if is_mut_self_ptr || lil_legacy_trap_parameter(f, index) {
+            ""
+        } else if !is_ffi && (str_starts_with(param.ty, "ref:") || str_starts_with(param.ty, "ref_frozen:") || str_starts_with(param.ty, "ref_mut:")) {
+            let inner_ty = lil_inner(param.ty)
+            let layout = lil_layout(m, inner_ty, 0) catch { LilLayout { size: 0, align: 1 } }
+            mvs_ref_param_llvm_attrs_ex(param.ty, layout.align, layout.size, index, f.attrs)
+        } else {
+            mvs_scalar_param_noundef(param.ty, is_ffi)
         }
-            else if is_mut_self_ptr { "" }
-            else { mvs_ref_param_llvm_attrs(param.ty, f.attrs) }
         let name = if names { " %" + lil_quote(param.name + "." + i64_text(index)) } else { "" }
         arguments.push(ty + ref_attrs + name)
         at = param.next

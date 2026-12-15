@@ -3049,6 +3049,11 @@ add_test(NAME kova_kov1522_llvm23_and_borrow_lock
 set_tests_properties(kova_kov1522_llvm23_and_borrow_lock PROPERTIES
     ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER}")
 set_tests_properties(kova_pir_modal_barriers_and_kpir kova_llvm23_modal_barrier_contracts kova_kov1522_llvm23_and_borrow_lock PROPERTIES TIMEOUT 240)
+add_test(NAME kova_mvs_llvm_attrs
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_mvs_llvm_attrs.py")
+set_tests_properties(kova_mvs_llvm_attrs PROPERTIES
+    ENVIRONMENT "KOVA_BIN=${_keel_public_exe};KOVA_TEST_CC=${CMAKE_C_COMPILER}"
+    TIMEOUT 240)
 
 add_test(NAME kova_direct_x86_64_pir_diff
     COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/test_direct_x86_64_pir_diff.py"

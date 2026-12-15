@@ -1,23 +1,119 @@
-//! KOV-1194 (Comp-W3): Propagate MVS borrow & exclusivity proofs into LLVM IR parameter attributes.
+//! KOV-1194 (Comp-W3): Propagate MVS borrow, exclusivity, alignment, and non-undef
+//! proofs into LLVM IR parameter attributes while strictly obeying KOV-90 / KOV-22
+//! conservative alias-safety invariants.
 
 package kova_stage1.opt.mvs_llvm_attrs
 
 import std.fmt.{fmt_i64}
-import std.text.{starts_with}
+import std.text.{contains, starts_with}
+
+/// Returns true when function attributes forbid strong aliasing or capture promises
+/// (coroutine suspension boundaries, FFI/foreign boundaries, or Unknown alias state).
+pub fn mvs_fn_forbids_strong_alias_attrs(fn_attrs: String) -> bool {
+    return contains(fn_attrs, "keel.may_suspend") ||
+        contains(fn_attrs, "keel.ffi") ||
+        contains(fn_attrs, "keel.foreign") ||
+        contains(fn_attrs, "keel.alias_unknown")
+}
 
 pub fn mvs_borrowed_mut_self_llvm_ty(align_bytes: i64) -> String {
-    if align_bytes > 1 {
-        return "ptr noalias nonnull nocapture align " + fmt_i64(align_bytes)
+    return mvs_borrowed_mut_self_llvm_ty_ex(align_bytes, 0, true, "")
+}
+
+/// Conservative LLVM parameter type+attributes for an exclusive borrowed `mut self` pointer.
+/// - `noalias` is emitted ONLY when MVS exclusivity is proven AND strong attrs are not forbidden
+///   (never across coroutine suspend points, FFI boundaries, or same-island aliasing signatures).
+/// - `nonnull`, `noundef`, `align`, and `dereferenceable` are proved independently of `noalias`.
+pub fn mvs_borrowed_mut_self_llvm_ty_ex(align_bytes: i64, deref_bytes: i64,
+                                        exclusive: bool, fn_attrs: String) -> String {
+    let forbids = mvs_fn_forbids_strong_alias_attrs(fn_attrs)
+    let mut out = "ptr"
+    if exclusive && !forbids {
+        out += " noalias"
     }
-    return "ptr noalias nonnull nocapture"
+    out += " noundef nonnull"
+    if !forbids {
+        out += " nocapture"
+    }
+    if align_bytes > 1 {
+        out += " align " + fmt_i64(align_bytes)
+    }
+    if deref_bytes > 0 {
+        out += " dereferenceable(" + fmt_i64(deref_bytes) + ")"
+    }
+    return out
+}
+
+/// Conservative LLVM attributes for `$scoped_mut.` borrowed parameters.
+/// Same-island aliasing signatures (`exclusive == false`) or suspending/FFI functions
+/// never receive `noalias`.
+pub fn mvs_scoped_mut_param_llvm_attrs(align_bytes: i64, deref_bytes: i64,
+                                       exclusive: bool, fn_attrs: String) -> String {
+    let forbids = mvs_fn_forbids_strong_alias_attrs(fn_attrs)
+    let mut out = ""
+    if exclusive && !forbids {
+        out += " noalias"
+    }
+    out += " noundef nonnull"
+    if !forbids {
+        out += " nocapture"
+    }
+    if align_bytes > 1 {
+        out += " align " + fmt_i64(align_bytes)
+    }
+    if deref_bytes > 0 {
+        out += " dereferenceable(" + fmt_i64(deref_bytes) + ")"
+    }
+    return out
 }
 
 pub fn mvs_ref_param_llvm_attrs(param_kir_ty: String, fn_attrs: String) -> String {
-    if !starts_with(param_kir_ty, "ref:") {
+    return mvs_ref_param_llvm_attrs_ex(param_kir_ty, 0, 0, -1, fn_attrs)
+}
+
+/// Conservative LLVM attributes for reference parameters (`ref:`, `ref_frozen:`, `ref_mut:`).
+/// - `ref_frozen:` proves immutability -> `readonly` when not forbidden (never `noalias` blindly).
+/// - `ref_mut:` may alias same-island mutable references -> NEVER emits `noalias` or `readonly`.
+/// - `ref:` erases mut/frozen in KIR -> emits `readonly` ONLY if `fn_attrs` explicitly carries
+///   `keel.readonly_param.<param_index>` and strong attrs are not forbidden.
+/// - Raw pointers (`ptr:`, `ptr_mut:`) or Unknown types receive empty attributes.
+pub fn mvs_ref_param_llvm_attrs_ex(param_kir_ty: String, align_bytes: i64, deref_bytes: i64,
+                                   param_index: i64, fn_attrs: String) -> String {
+    let is_ref = starts_with(param_kir_ty, "ref:")
+    let is_frozen = starts_with(param_kir_ty, "ref_frozen:")
+    let is_mut = starts_with(param_kir_ty, "ref_mut:")
+    if !is_ref && !is_frozen && !is_mut {
         return ""
     }
-    // KIR ref: erases the source ref-mut/ref-frozen distinction. Only the
-    // pointee's non-null guarantee survives; infer access and capture facts
-    // from the body rather than promising readonly for a mutable reference.
-    return " nonnull"
+    let forbids = mvs_fn_forbids_strong_alias_attrs(fn_attrs)
+    let mut out = " noundef nonnull"
+    if !forbids {
+        if is_frozen {
+            out += " readonly"
+        } else if is_ref && param_index >= 0 &&
+            contains(fn_attrs, "keel.readonly_param." + fmt_i64(param_index)) {
+            out += " readonly"
+        }
+    }
+    if align_bytes > 1 {
+        out += " align " + fmt_i64(align_bytes)
+    }
+    if deref_bytes > 0 {
+        out += " dereferenceable(" + fmt_i64(deref_bytes) + ")"
+    }
+    return out
+}
+
+/// Kova primitive scalar parameters are always initialized (never poison) on internal
+/// non-foreign functions; mark them `noundef` to unlock LLVM value/range optimizations.
+pub fn mvs_scalar_param_noundef(param_kir_ty: String, is_foreign: bool) -> String {
+    if is_foreign { return "" }
+    if param_kir_ty == "bool" || param_kir_ty == "i8" || param_kir_ty == "i16" ||
+        param_kir_ty == "i32" || param_kir_ty == "i64" || param_kir_ty == "u8" ||
+        param_kir_ty == "u16" || param_kir_ty == "u32" || param_kir_ty == "u64" ||
+        param_kir_ty == "isize" || param_kir_ty == "usize" ||
+        param_kir_ty == "f32" || param_kir_ty == "f64" {
+        return " noundef"
+    }
+    return ""
 }

@@ -100,10 +100,20 @@ fn lil_branch(b: LilBody, cond: LilValue, yes: String, no: String) -> Result[voi
     return Ok(void)
 }
 
+// KOV-1194: Entry-block stack allocas always satisfy their ABI layout alignment,
+// enabling LLVM SROA/mem2reg to promote hot-path scalars and aggregates without
+// falling back to align 1 loads/stores.
+fn lil_stack_alignment(m: LilLowerer, ty: String) -> i64 {
+    let layout = lil_layout(m, ty, 0) catch { LilLayout { size: 1, align: lil_alignment(m, ty) } }
+    let base = lil_alignment(m, ty)
+    return if layout.align > base { layout.align } else { base }
+}
+
 fn lil_alloca_named(b: LilBody, ty: String, prefix: String) -> Result[LilPlace, String] {
     let llvm = try lil_type(b.module, ty)
     if llvm == "void" { return Err("cannot allocate void") }
-    let place = LilPlace { ty: ty, ptr: "%" + prefix + i64_text(lil_fresh(b.module)), alignment: lil_alignment(b.module, ty) }
+    let align = lil_stack_alignment(b.module, ty)
+    let place = LilPlace { ty: ty, ptr: "%" + prefix + i64_text(lil_fresh(b.module)), alignment: align }
     if b.module.options.optimized { b.module.stack_slots.insert(place.ptr, true) }
     lil_line(b.allocas, "  " + place.ptr + " = alloca " + llvm +
              if place.alignment > 1 { ", align " + i64_text(place.alignment) } else { "" })
@@ -167,7 +177,7 @@ fn lil_local(b: LilBody, name: String) -> Result[LilPlace, String] {
         i -= 1
         let local = b.locals.index_get(i)
         if local.name == name {
-            return Ok(LilPlace { ty: local.ty, ptr: local.slot, alignment: lil_alignment(b.module, local.ty) })
+            return Ok(LilPlace { ty: local.ty, ptr: local.slot, alignment: lil_stack_alignment(b.module, local.ty) })
         }
     }
     return Err("unknown local " + name)
