@@ -16,8 +16,6 @@ import wire
 import router
 import server
 
-const MAX_INTERIM_RESPONSES: i64 = 16
-
 pub struct HttpIncomingResponse {
     pub status: i64,
     pub content_type: String,
@@ -25,41 +23,53 @@ pub struct HttpIncomingResponse {
     pub body: HttpBodyReader,
 }
 
+// Format the Host field value from a host without a port and the actual transport.
+pub fn format_http_host(host: String, port: u16, is_tls: bool) -> Result[String, HttpErr] {
+    if port == 0 { return Err(HttpErr.InvalidPort) }
+    if host == "" || !http_url_safe(host) { return Err(HttpErr.Malformed) }
+    let bracket = contains(host, ":") && !(starts_with(host, "[") && ends_with(host, "]"))
+    let default_port: u16 = if is_tls { 443 } else { 80 }
+    let suffix = if port == default_port { "" } else { ":" + fmt_i64(builtin.to[i64](port)) }
+    let brackets = if bracket { 2 } else { 0 }
+    if byte_len(host) > max_head_bytes() - byte_len("Host: ") - brackets - byte_len(suffix) {
+        return Err(HttpErr.MessageTooLarge)
+    }
+    let name = if bracket { "[" + host + "]" } else { host }
+    return Ok(name + suffix)
+}
+
 pub struct HttpClientConn {
     socket: HttpSocket,
-    port: u16,
 }
 
 impl HttpClientConn {
-    fn open(stream: TcpStream, tls: i64, host: String, port: u16) -> Result[HttpClientConn, HttpErr] {
-        let socket = HttpSocket.try_open(stream, tls, host)?
-        return Ok(HttpClientConn { socket: socket, port: port })
+    // The wire owns a copy of the formatted authority for all requests on this connection.
+    fn open(stream: TcpStream, tls: i64, authority: String) -> Result[HttpClientConn, HttpErr] {
+        let socket = try HttpSocket.try_open(stream, tls, authority)
+        return Ok(HttpClientConn { socket: socket })
     }
 
     pub fn connect(host: String, port: u16) -> Result[HttpClientConn, HttpErr] {
-        if port == 0 { return Err(HttpErr.InvalidPort) }
-        if !is_field_value(host) { return Err(HttpErr.Malformed) }
-        if byte_len(host) > max_head_bytes() - byte_len("Host: []:") - 1 { return Err(HttpErr.MessageTooLarge) }
+        let authority = try format_http_host(host, port, false)
         let mut stream = TcpStream.connect(host, port) catch error { return Err(http_net_error(error)) }
-        return HttpClientConn.open(stream, 0, host, port)
+        return HttpClientConn.open(stream, 0, authority)
     }
 
     pub fn connect_loopback(port: u16) -> Result[HttpClientConn, HttpErr] {
-        return HttpClientConn.open(http_connect_http_stream(port)?, 0, "127.0.0.1", port)
+        let authority = try format_http_host("127.0.0.1", port, false)
+        return HttpClientConn.open(try http_connect_http_stream(port), 0, authority)
     }
 
     // The config hostname is used for SNI and peer identity verification.
     // host is the TCP destination and the HTTP Host header.
     pub fn connect_tls(host: String, port: u16, config: TlsClientConfig) -> Result[HttpClientConn, HttpErr] {
-        if port == 0 { return Err(HttpErr.InvalidPort) }
-        if !is_field_value(host) { return Err(HttpErr.Malformed) }
-        if byte_len(host) > max_head_bytes() - byte_len("Host: []:") - 1 { return Err(HttpErr.MessageTooLarge) }
+        let authority = try format_http_host(host, port, true)
         let mut stream = TcpStream.connect(host, port) catch error { return Err(http_net_error(error)) }
         let tls = TlsStream.connect(stream, config) catch error {
             stream.close()
             return Err(http_tls_error(error))
         }
-        return HttpClientConn.open(stream, tls.runtime_handle(), host, port)
+        return HttpClientConn.open(stream, tls.runtime_handle(), authority)
     }
 
     pub fn set_timeouts(self, timeouts: HttpTimeouts) -> void {
@@ -72,26 +82,21 @@ impl HttpClientConn {
     }
 
     fn read_response_head(self, method: HttpMethod) -> Result[HttpIncomingResponse, HttpErr] {
-        let mut interim_count: i64 = 0
         while true {
-            let Some(head) = self.socket.receive_head(false)? else { return Err(HttpErr.Incomplete) }
-            let status = status_from_line(head.line)?
-            let length = response_length(status, head.fields)?
+            let Some(head) = try self.socket.receive_head(false) else { return Err(HttpErr.Incomplete) }
+            let status = try status_from_line(head.line)
+            let length = try response_length(status, head.fields)
             if status >= 200 || status == 101 {
                 let with_body = method != HttpMethod.Head && !no_content(status)
                 let chunked = with_body && head.fields.chunked
                 let close_delimited = with_body && !chunked && length < 0
                 if close_delimited && !head.fields.close_connection { return Err(HttpErr.Incomplete) }
-                let body = HttpBodyReader.open(self.socket, if with_body && length >= 0 { length } else { 0 },
-                    chunked, close_delimited, head.fields.close_connection || status == 101)?
+                let body = try HttpBodyReader.open(self.socket, if with_body && length >= 0 { length } else { 0 },
+                    chunked, close_delimited, head.fields.close_connection || status == 101)
                 return Ok(HttpIncomingResponse {
                     status: status, content_type: head.fields.content_type,
                     headers: additional_response_headers(head), body: body,
                 })
-            }
-            interim_count += 1
-            if interim_count > MAX_INTERIM_RESPONSES {
-                return Err(HttpErr.Malformed)
             }
         }
         return Err(HttpErr.Incomplete)
@@ -106,8 +111,15 @@ impl HttpClientConn {
     }
 
     fn receive(self, method: HttpMethod) -> Result[HttpResponse, HttpErr] {
-        let mut incoming = self.receive_stream(method)?
-        let body = incoming.body.collect(None)?
+        let mut incoming = try self.receive_stream(method)
+        let mut body = Bytes.try_with_capacity(incoming.body.remaining) catch {
+            self.socket.disconnect()
+            return Err(HttpErr.OutOfMemory)
+        }
+        incoming.body.collect(mut body) catch error {
+            body.drop()
+            return Err(error)
+        }
         return Ok(HttpResponse {
             status: incoming.status, content_type: incoming.content_type, headers: incoming.headers, body: move body,
         })
@@ -115,36 +127,35 @@ impl HttpClientConn {
 
     fn request_head(self, content_type: String) -> Result[String, HttpErr] {
         if !is_field_value(content_type) { return Err(HttpErr.Malformed) }
-        let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
-        let authority = if contains(host, ":") { "[" + host + "]" } else { host }
-        let headers = "Host: " + authority + ":" + fmt_i64(builtin.to[i64](self.port))
+        let authority = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
+        let headers = "Host: " + authority
         return Ok(if content_type == "" { headers } else { headers + "\r\nContent-Type: " + content_type })
     }
 
     fn request_headers(self, extra_headers: String, content_type: String) -> Result[String, HttpErr] {
-        let base = self.request_head(content_type)?
+        let base = try self.request_head(content_type)
         let mut end = byte_len(extra_headers)
         while end >= 2 && http_byte(extra_headers, end - 2) == 13 && http_byte(extra_headers, end - 1) == 10 {
             end -= 2
         }
         let extra = if end == byte_len(extra_headers) { extra_headers } else { http_slice(extra_headers, 0, end) }
         let headers = if extra == "" { base } else { base + "\r\n" + extra }
-        inspect_headers(headers)?
+        try inspect_headers(headers)
         return Ok(headers)
     }
 
     fn send_request(self, method: HttpMethod, path: String, headers: String, move body: Bytes,
         keep_alive: bool) -> Result[void, HttpErr] {
-        self.socket.check()?
+        try self.socket.check()
         let parts = split_target(path)
         let mut request = HttpRequest { method: method.as_str(), path: parts.path, query: parts.query,
             headers: http_trace_request_headers(headers), body: move body }
-        let fields = inspect_headers(request.headers)?
-        let head = format_request_head(mut request, fields, keep_alive, self.socket.limits.body_bytes)?
+        let fields = try inspect_headers(request.headers)
+        let head = try format_request_head(mut request, fields, keep_alive, self.socket.limits.body_bytes)
         if fields.chunked {
-            self.socket.send_text(head)?
+            try self.socket.send_text(head)
             let mut writer = self.chunk_writer()
-            writer.write_chunk(request.body.as_slice())?
+            try writer.write_chunk(request.body.as_slice())
             return writer.finish()
         }
         return self.socket.send_spans(head, http_bytes_address(request.body.as_slice()), request.body.len())
@@ -152,8 +163,8 @@ impl HttpClientConn {
 
     fn request_with_connection(self, method: HttpMethod, path: String, content_type: String,
         body: String, keep_alive: bool) -> Result[HttpResponse, HttpErr] {
-        let bytes = http_bytes_from_text(body)?
-        self.send_request(method, path, self.request_head(content_type)?, move bytes, keep_alive)?
+        let bytes = try http_bytes_from_text(body)
+        try self.send_request(method, path, try self.request_head(content_type), move bytes, keep_alive)
         return self.receive(method)
     }
 
@@ -162,20 +173,20 @@ impl HttpClientConn {
     }
 
     pub fn request_bytes(self, method: HttpMethod, path: String, content_type: String, move body: Bytes) -> Result[HttpResponse, HttpErr] {
-        self.send_request(method, path, self.request_head(content_type)?, move body, true)?
+        try self.send_request(method, path, try self.request_head(content_type), move body, true)
         return self.receive(method)
     }
 
     pub fn request_with_headers(self, method: HttpMethod, path: String, extra_headers: String,
         content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
-        let bytes = http_bytes_from_text(body)?
-        self.send_request(method, path, self.request_headers(extra_headers, content_type)?, move bytes, true)?
+        let bytes = try http_bytes_from_text(body)
+        try self.send_request(method, path, try self.request_headers(extra_headers, content_type), move bytes, true)
         return self.receive(method)
     }
 
     pub fn request_stream(self, method: HttpMethod, path: String, extra_headers: String,
         content_type: String, move body: Bytes) -> Result[HttpIncomingResponse, HttpErr] {
-        self.send_request(method, path, self.request_headers(extra_headers, content_type)?, move body, true)?
+        try self.send_request(method, path, try self.request_headers(extra_headers, content_type), move body, true)
         return self.receive_stream(method)
     }
 
@@ -184,27 +195,27 @@ impl HttpClientConn {
     }
 
     pub fn begin_chunked_request(self, method: HttpMethod, path: String, content_type: String) -> Result[HttpBodyWriter, HttpErr] {
-        self.socket.check()?
+        try self.socket.check()
         let parts = split_target(path)
-        let headers = http_trace_request_headers(self.request_head(content_type)? + "\r\nTransfer-Encoding: chunked")
+        let headers = http_trace_request_headers(try self.request_head(content_type) + "\r\nTransfer-Encoding: chunked")
         let body = Bytes.new()
         let mut request = HttpRequest { method: method.as_str(), path: parts.path, query: parts.query, headers: headers, body: move body }
-        let fields = inspect_headers(headers)?
-        self.socket.send_text(format_request_head(mut request, fields, true, self.socket.limits.body_bytes)?)?
+        let fields = try inspect_headers(headers)
+        try self.socket.send_text(try format_request_head(mut request, fields, true, self.socket.limits.body_bytes))
         return Ok(self.chunk_writer())
     }
 
     pub fn request_chunked(self, method: HttpMethod, path: String, content_type: String,
         chunks: []String) -> Result[HttpResponse, HttpErr] {
-        let mut writer = self.begin_chunked_request(method, path, content_type)?
+        let mut writer = try self.begin_chunked_request(method, path, content_type)
         let mut i = 0
         while i < chunks.len() {
-            let bytes = http_bytes_from_text(chunks[i])?
+            let bytes = try http_bytes_from_text(chunks[i])
             defer bytes.drop()
-            writer.write_chunk(bytes.as_slice())?
+            try writer.write_chunk(bytes.as_slice())
             i += 1
         }
-        writer.finish()?
+        try writer.finish()
         return self.receive(method)
     }
 
@@ -286,7 +297,7 @@ fn parse_http_url(url: String) -> Result[HttpUrl, HttpErr] {
     let question = find_byte_offset(url, "?", start) ?? size
     let authority_end = if slash < question { slash } else { question }
     let authority = http_slice(url, start, authority_end)
-    if authority == "" || !valid_host(authority) {
+    if authority == "" {
         return Err(HttpErr.Malformed)
     }
     let mut host = authority
@@ -301,7 +312,7 @@ fn parse_http_url(url: String) -> Result[HttpUrl, HttpErr] {
             if http_byte(authority, bracket + 1) != 58 {
                 return Err(HttpErr.Malformed)
             }
-            port = http_url_port(http_slice(authority, bracket + 2, byte_len(authority)))?
+            port = try http_url_port(http_slice(authority, bracket + 2, byte_len(authority)))
         }
     } else {
         let colon = find_byte_offset(authority, ":", 0) ?? byte_len(authority)
@@ -310,7 +321,7 @@ fn parse_http_url(url: String) -> Result[HttpUrl, HttpErr] {
             return Err(HttpErr.Malformed)
         }
         if colon < byte_len(authority) {
-            port = http_url_port(http_slice(authority, colon + 1, byte_len(authority)))?
+            port = try http_url_port(http_slice(authority, colon + 1, byte_len(authority)))
         }
     }
     let tail = http_slice(url, authority_end, size)
@@ -320,7 +331,7 @@ fn parse_http_url(url: String) -> Result[HttpUrl, HttpErr] {
 
 impl HttpClient {
     fn exchange(port: u16, method: HttpMethod, path: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
-        let conn = HttpClientConn.connect_loopback(port)?
+        let conn = try HttpClientConn.connect_loopback(port)
         defer conn.close()
         return conn.request_with_connection(method, path, content_type, body, false)
     }
@@ -338,25 +349,25 @@ impl HttpClient {
     }
 
     pub fn get_url(url: String) -> Result[HttpResponse, HttpErr] {
-        let target = HttpClient.open_url(url)?
+        let target = try HttpClient.open_url(url)
         if target.secure {
-            let conn = HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))?
+            let conn = try HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))
             defer conn.close()
             return conn.request(.Get, target.path, "", "")
         }
-        let conn = HttpClientConn.connect(target.host, target.port)?
+        let conn = try HttpClientConn.connect(target.host, target.port)
         defer conn.close()
         return conn.request(.Get, target.path, "", "")
     }
 
     pub fn post_url(url: String, content_type: String, body: String) -> Result[HttpResponse, HttpErr] {
-        let target = HttpClient.open_url(url)?
+        let target = try HttpClient.open_url(url)
         if target.secure {
-            let conn = HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))?
+            let conn = try HttpClientConn.connect_tls(target.host, target.port, TlsClientConfig.create(target.host))
             defer conn.close()
             return conn.request(.Post, target.path, content_type, body)
         }
-        let conn = HttpClientConn.connect(target.host, target.port)?
+        let conn = try HttpClientConn.connect(target.host, target.port)
         defer conn.close()
         return conn.request(.Post, target.path, content_type, body)
     }
