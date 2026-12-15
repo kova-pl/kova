@@ -1,0 +1,99 @@
+package kova_stage1
+
+import v2_contracts
+import v2_program
+import v2_frontend
+import hir
+import pir_abi_image
+import stage1.pir.pir_model.{PirModule, PirOperand, PirInst, PirPod, PirDigest, PIR_NONE, PIR_TYPE, PIR_SYMBOL, PIR_LITERAL, PIR_VALUE, pir_empty_digest}
+import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
+import stage1.pir.pir_bytes.{pir_append_word}
+import stage1.pir.kpir_incremental.{kpir_record_read}
+import stage1.pir.pir_verify_scc.{pir_verify_scc}
+import std.collections.{Vec, HashMap}
+
+// V2's initial producer profile is a single, zero-argument i64 main.
+// Literal bits are stored little endian; value IDs are pod-local.
+fn v2_lower(hir: V2TypedHir, config: V2CodegenConfig) -> Result[V2PirImage, String] {
+    if !hir.complete { return Err("incomplete typed HIR") }
+    if hir.declarations.functions.len() != 1 { return Err("unsupported V2 function declarations") }
+    let f = hir.declarations.functions.index_get(0)
+    if f.signature.name != "main" || f.signature.result != 5 || !f.signature.params.is_empty() || f.is_extern || f.is_imported {
+        return Err("unsupported V2 main signature")
+    }
+    let mut found = false
+    let mut bits: u64 = 0
+    for body in hir.bodies {
+        if body.symbol == "main" {
+            if found || body.result_type != "i64" || body.statements.len() != 1 { return Err("unsupported V2 main body") }
+            let stmt = body.statements.index_get(0)
+            if stmt.opcode != "RET" || stmt.place != -1 || stmt.value < 0 || stmt.value >= body.expressions.len() { return Err("unsupported V2 return") }
+            let expr = body.expressions.index_get(stmt.value)
+            if expr.type_name != "i64" { return Err("unsupported V2 return type") }
+            match expr.value {
+                HirFrontendValue.Integer(value) => { bits = value },
+                _ => { return Err("unsupported V2 return expression") },
+            }
+            found = true
+        }
+    }
+    if !found { return Err("missing V2 main body") }
+    let pir = PirModule.create_in_arena() catch { return Err("cannot allocate V2 PIR") }
+    let built = v2_lower_main(pir, bits, hir)
+    built catch message { pir.destroy(); return Err(message) }
+    if let Some(effects) = hir.effects {
+        let violation = pir_verify_scc(pir, effects) catch { pir.destroy(); return Err("V2 effect verification failed") }
+        if violation.is_some() { pir.destroy(); return Err("V2 effect contract violated") }
+    }
+    // The ABI image is copied into the caller's program allocation domain.
+    let declarations = v2_copy_abi(hir.declarations)
+    let digests = HashMap[String, PirDigest].create()
+    for entry in hir.digests { let _stored = digests.insert(entry.key + "", entry.value) }
+    return Ok(V2PirImage { pir: pir, declarations: declarations, thread_local: hir.thread_local, digests: digests })
+}
+
+fn v2_lower_main(pir: PirModule, bits: u64, hir: V2TypedHir) -> Result[void, String] {
+    let mut p = pir.pools()
+    defer pir.store_pools(p)
+    p.content.append_str("i64fn()->i64main") catch { return Err("cannot allocate V2 PIR content") }
+    pir_append_word(mut p.content, bits, 8) catch { return Err("cannot allocate V2 literal") }
+    p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 0, hi: 3 })
+    p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 3, hi: 9 })
+    p.operands.push(PirOperand { kind: PIR_SYMBOL, type_id: 1, lo: 12, hi: 4 })
+    p.operands.push(PirOperand { kind: PIR_LITERAL, type_id: 0, lo: 16, hi: 8 })
+    p.operands.push(PirOperand { kind: PIR_VALUE, type_id: 0, lo: 0, hi: 0 })
+    p.insts.push(PirInst { opcode: PIR_CONST, flags: 0, result_id: 0, type_id: 0, op0: 3, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
+    p.insts.push(PirInst { opcode: PIR_RETURN, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE, op0: 4, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
+    p.pods.push(PirPod { symbol_id: 2, signature_id: 1, insts_start: 0, insts_len: 2, spans_start: 0, spans_len: 0, edges_start: 0, edges_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: PIR_NONE, scope_id: PIR_NONE, effect_mask: 0, body_blake3: pir_empty_digest() })
+    if let Some(reads) = hir.reads {
+        for read in reads {
+            if read.function != "main" { return Err("unsupported V2 declaration reader") }
+            kpir_record_read(mut p, 0, read.declaration, read.digest) catch { return Err("cannot record V2 declaration read") }
+        }
+    }
+    return Ok(void)
+}
+
+fn v2_drop_image(image: V2PirImage) {
+    pir_drop_abi(image.declarations)
+    let digests = image.digests
+    digests.drop()
+    image.pir.destroy()
+}
+
+// Capture currently admits only the primitive ABI and one main signature.
+fn v2_copy_abi(source: PirAbiImage) -> PirAbiImage {
+    let mut result = PirAbiImage {
+        version: source.version, package_name: source.package_name + "", global_text: source.global_text + "",
+        cleanup_push_compat: source.cleanup_push_compat, types: v2_primitive_types(),
+        functions: Vec[PirAbiFunc].new(), globals: Vec[PirAbiGlobal].new(), files: HashMap[i64, String].new(),
+        cgu_contracts: HashMap[String, String].new(), cgu_owners: HashMap[String, String].new(),
+    }
+    let f = source.functions.index_get(0)
+    result.functions.push(PirAbiFunc {
+        signature: PirAbiSignature { name: f.signature.name + "", result: f.signature.result, params: Vec[PirAbiField].new(), runtime: f.signature.runtime },
+        is_extern: false, location: f.location, source_file: f.source_file + "", locations: Vec[PirAbiLocation].new(),
+    })
+    for entry in source.files { let _stored = result.files.insert(entry.key, entry.value + "") }
+    return result
+}
