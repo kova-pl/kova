@@ -1,8 +1,11 @@
 """Rebuild a conservative function inventory. This is a lexical audit, not a type checker."""
 import csv,re,sys,pathlib,collections
 root=pathlib.Path(sys.argv[1])
+here=pathlib.Path(__file__).resolve().parent
+scope_type=re.compile(r'\b(Input|Decl|Frame|Eval|Emit|Report|Request)Scope\b')
+widths=collections.Counter()
 rows=[];fields={}
-for r in list(csv.reader(open('Field-Owners.tsv'),delimiter='\t'))[1:]:
+for r in list(csv.reader(open(here/'Field-Owners.tsv'),delimiter='\t'))[1:]:
     fields[r[1]]=r[5]
 rename={
 'compile_program':'compile_front','compile_program_to_kir':'compile_front + finish_kir',
@@ -21,7 +24,7 @@ rename={
 'collect_trait_signatures':'collect_trait_heads + collect_trait_members','fold_comptime_constants':'fold_constants',
 'validate_trait_conflicts':'check_conflicts','parse_method_call':'resolve_call + check_receiver + infer_call + record_call'}
 rename.pop('lookup_function')
-api={r['function']:r['signature'] for r in csv.DictReader(open('Target-API.tsv'),delimiter='\t')}
+api={r['function']:r['signature'] for r in csv.DictReader(open(here/'Target-API.tsv'),delimiter='\t')}
 def strip(s):
     pat=r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\\n])*"'
     return re.sub(pat,lambda m:re.sub('[^\n]',' ',m[0]) if m[0]!='"C"' else m[0],s)
@@ -42,16 +45,21 @@ for p in sorted((root/'compiler').rglob('*.kova')):
         body=clean[end:stop]; path=str(p.relative_to(root))
         ids=sorted(set((a or b).lower() for a,b in re.findall(r'\b(?:ST_([A-Z_0-9]+)|st_(?:set_)?([a-z_0-9]+)\s*\()',body) if (a or b).lower() in fields))
         domains=sorted(set(fields[x] for x in ids))
+        scopes=sorted(set(scope_type.findall(signature)))
+        widths[len(scopes)]+=1
         target='';intent='review-existing'
         if name in rename:target=rename[name];intent='replace-or-split'
         elif p.name=='state_core.kova' and name.startswith('st_'):intent='retire-state-helper'
         elif name in api and 'CompilerState' in signature:target=name;intent='replace-or-split'
         elif 'CompilerState' in signature or domains or re.search(r'\b(?:CompilerState|st_new|st_slot|st_set_slot)\b',body):intent='redesign-required'
+        elif 'FrontendOwners' in signature: intent='owner-lifecycle'
+        elif len(scopes)==7: intent='review-all-scopes'
+        elif scopes: intent='scoped'
         elif 'ComptimeVM' in signature or 'LspSemantic' in signature or 'CliOptions' in signature: intent='check-indirect-state'
         elif 'extern ' in signature: intent='isolate-ffi'
-        rows.append([path,ln,name,signature,intent,target,' | '.join(api[key] for key in target.split(' + ') if key in api),','.join(domains)])
+        rows.append([path,ln,name,signature,intent,target,' | '.join(api[key] for key in target.split(' + ') if key in api),','.join(domains),','.join(scopes)])
 with open('Compiler-Inventory.tsv','w') as out:
     w=csv.writer(out,delimiter='\t',lineterminator='\n')
-    w.writerow('path line name original_signature action proposed_operation proposed_signature observed_domains'.split());w.writerows(rows)
+    w.writerow('path line name original_signature action proposed_operation proposed_signature observed_domains scope_parameters'.split());w.writerows(rows)
 print(len(rows),len(set(r[0] for r in rows)),sum('CompilerState' in r[3] for r in rows),collections.Counter(r[4] for r in rows))
-print([r[3] for r in rows if len(r[3])>480][:1])
+print('Distinct scope types per signature:',dict(sorted(widths.items())))
