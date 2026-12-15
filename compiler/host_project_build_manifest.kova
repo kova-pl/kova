@@ -146,7 +146,14 @@ fn hpb_read(path: String, limit: i64) -> Result[String, String] {
 fn hpb_read_mod_kova(root: String) -> Result[ModKovaManifest, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open manifest directory " + root) }
     defer fs.destroy()
-    return parse_mod_kova(try fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT))
+    let source = try fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT)
+    let doc = parse_mod_kova(source) catch original {
+        let parsed = parse_fetch_mod_kova(source) catch { return Err(original) }
+        let sources = parsed.git_sources
+        sources.drop()
+        return Ok(ModKovaManifest { package: Some(parsed.manifest), workspace: None, build_fn_source: "" })
+    }
+    return Ok(doc)
 }
 
 fn hpb_mkdir(path: String) -> Result[void, String] {
@@ -362,12 +369,10 @@ fn hpb_dependency_group(manifest: BuildManifest, group: i64) -> Vec[ManifestDepe
 
 fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> Result[FetchManifest, String] {
     if file != "mod.kova" { return Err("unsupported manifest file `" + file + "`") }
-    let document = try hpb_read_mod_kova(root)
-    defer { if let Some(w) = document.workspace { workspace_manifest_destroy(w) } }
-    let Some(manifest) = document.package else {
-        return Err("mod.kova: missing Mod declaration")
-    }
-    let parsed = FetchManifest { manifest: manifest, git_sources: Vec[FetchGitSource].new() }
+    let fs = BuildCacheFs.open(root) catch { return Err("cannot open manifest directory " + root) }
+    defer fs.destroy()
+    let parsed = try parse_fetch_mod_kova(try fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT))
+    let manifest = parsed.manifest
     let mut success = false
     defer { if !success { fetch_manifest_destroy(parsed) } }
     let running = stage1_version()
@@ -398,6 +403,7 @@ fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> 
                     if entry.name == dep.alias || entry.name == dep.package {
                         dep.path = hpb_absolute(w.root, entry.value)
                         dep.git = ""
+                        dep.rev = ""
                         dep.url = ""
                         dep.hash = ""
                         break
@@ -406,11 +412,14 @@ fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> 
                 }
             }
             if dep.git != "" {
-                let git = if declaring == root { dep.git } else { try fetch_git_location(dep.git, declaring) }
-                parsed.git_sources.push(FetchGitSource {
-                    group: if group == 0 { "deps" } else if group == 1 { "build_deps" } else { "dev_deps" },
-                    alias: dep.alias, url: git, selector: if dep.rev == "" { "" } else { "rev" }, ref: dep.rev,
-                })
+                let group_name = if group == 0 { "deps" } else if group == 1 { "build_deps" } else { "dev_deps" }
+                if !fetch_source_for(parsed.git_sources, group_name, dep.alias).is_some() {
+                    let git = if declaring == root { dep.git } else { try fetch_git_location(dep.git, declaring) }
+                    parsed.git_sources.push(FetchGitSource {
+                        group: group_name,
+                        alias: dep.alias, url: git, selector: if dep.rev != "" { "rev" } else { "" }, ref: dep.rev, subdir: "",
+                    })
+                }
             }
             deps.set(i, dep)
             i += 1
