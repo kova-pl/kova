@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Run local non-CTest CI gates. Use --list for coverage and --rerun-failed to resume."""
+"""Run local non-CTest CI gates. Use --list for coverage and --rerun-failed to resume.
+
+verify_cmd: python3 scripts/preflight_ci.py --list --json && python3 -m unittest tests/tooling/test_preflight_ci.py
+"""
 
 from __future__ import annotations
 
