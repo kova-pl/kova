@@ -21,4 +21,19 @@ The verifier checks signatures, builds temporary programs in default and release
 
 ## Integration boundary
 
-Keep the old compiler for differential tests. Select a single production entry only after state isolation, cross-stage lifetime, capability parity, deterministic diagnostics, resource accounting and bootstrap reproducibility have been verified. No code here is wired into production yet.
+Keep the old compiler for differential tests. Select a single production entry only after state isolation, cross-stage lifetime, capability parity, deterministic diagnostics, resource accounting and bootstrap reproducibility have been verified. See candidate integration below for the two copied, parity-checked functions.
+
+## Candidate integration
+
+The local candidate routes comment and template location tracking through
+rewrite_line_position and the LLVM PIR eligibility gate through
+rewrite_select_input. Other policy functions remain isolated. To compare
+the extracted production functions with 813560b, run:
+
+```sh
+KOVA=/absolute/path/to/kova python3 differential.py
+```
+
+This fixes scanner input and supplies the environment switch as a field.
+It does not execute the complete lexer, code generator or CLI. The raw
+inputs are byte classes, not Unicode display columns.

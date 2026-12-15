@@ -634,11 +634,39 @@ fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: Cl
     return (kir_buf.to_str() catch { return "" }) + ""
 }
 
+// Select an input representation only. Validation happens after lowering.
+const REWRITE_ANALYSIS: i64 = 1
+const REWRITE_LEGACY: i64 = 2
+const REWRITE_VERIFIED: i64 = 3
+
+struct RewriteInputRequest {
+    analysis_only: bool,
+    export_kir: bool,
+    probe: bool,
+    hotpatch: bool,
+    legacy_cache: bool,
+    pir_complete: bool,
+}
+
+fn rewrite_select_input(request: RewriteInputRequest) -> i64 {
+    if request.analysis_only { return REWRITE_ANALYSIS }
+    if request.export_kir || request.probe || request.hotpatch || request.legacy_cache || !request.pir_complete {
+        return REWRITE_LEGACY
+    }
+    return REWRITE_VERIFIED
+}
+
 fn stage1_pir_build_eligible(command: String, opts: CliOptions) -> bool {
-    return (command == "build" || command == "run" || command == "test") &&
-        opts.backend == "llvm" && frontend_cache_outputs_eligible(opts) &&
-        opts.kir_path == "" && opts.probe == "" && !opts.hotpatch &&
-        unsafe { keel_env_get("KEEL_FRONTEND_CACHE") } != "1"
+    if command != "build" && command != "run" && command != "test" { return false }
+    if opts.backend != "llvm" || !frontend_cache_outputs_eligible(opts) { return false }
+    return rewrite_select_input(RewriteInputRequest {
+        analysis_only: false,
+        export_kir: opts.kir_path != "",
+        probe: opts.probe != "",
+        hotpatch: opts.hotpatch,
+        legacy_cache: unsafe { keel_env_get("KEEL_FRONTEND_CACHE") } == "1",
+        pir_complete: true,
+    }) == REWRITE_VERIFIED
 }
 
 fn stage1_pir_digest(digest: PirDigest) -> String {
