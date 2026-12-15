@@ -60,7 +60,7 @@ class FrontendBoundaries(unittest.TestCase):
 
     def test_products_cannot_retain_frontend_scopes(self):
         for file, name in (("driver_lsp_semantic.kova", "LspSemantic"),
-                           ("kova_s1_codegen.kova", "Stage1VerifiedProgram")):
+                           ("v2_program.kova", "Stage1VerifiedProgram")):
             product = definition(SOURCES[Path(file)], "struct", name)
             self.assertNotRegex(product, r"FrontendOwners|\w+Scope\b|\*mut|CliOptions|ComptimeVM|Lkp\w*|Lil\w*")
 
@@ -72,6 +72,70 @@ class FrontendBoundaries(unittest.TestCase):
         capture = definition(driver, "fn", "stage1_detach_program")
         self.assertNotIn("lil_", capture)
         self.assertIn("pir_capture_declarations", capture)
+
+
+class V2Interfaces(unittest.TestCase):
+    def test_module_signatures(self):
+        with (HERE / "Interfaces.tsv").open(encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream, delimiter="\t"))
+        owners = {"caller", "driver", "close", "snapshot", "frontend", "program",
+                  "exclusive", "transfer", "borrow", "staging"}
+        modules = {"contracts", "memory", "frontend", "ide", "lower", "optimizer",
+                   "verify", "formal", "cache", "llvm", "direct", "artifact", "program"}
+        self.assertEqual({row["module"] for row in rows}, modules)
+        seen = set()
+        for row in rows:
+            path = Path(row["file"])
+            signature = row["signature"]
+            name = signature.split("(")[0].removeprefix("fn ")
+            with self.subTest(path=path, name=name):
+                self.assertIn(row["owner"], owners)
+                self.assertNotIn(name, seen)
+                seen.add(name)
+                self.assertIn(path, SOURCES)
+                pattern = rf"(?m)^(?:pub )?(fn {re.escape(name)}\([^{{}}]*?)\s*\{{"
+                matches = re.findall(pattern, SOURCES[path])
+                self.assertEqual([" ".join(s.split()) for s in matches], [signature])
+
+    def test_handoff_contains_only_independent_tables(self):
+        contracts = SOURCES[Path("v2_contracts.kova")]
+        program = SOURCES[Path("v2_program.kova")]
+        for text, name in ((contracts, "V2PirImage"), (contracts, "V2Cgu"),
+                           (contracts, "V2Artifact"), (contracts, "V2CodegenConfig"),
+                           (program, "Stage1VerifiedProgram")):
+            with self.subTest(name=name):
+                product = definition(text, "struct", name)
+                self.assertNotRegex(product, r"\b(?:\w*Scope|\w*Mgr|Frontend\w*|Hir\w*|V2TypedHir|"
+                                             r"V2SemanticSite|CliOptions|Lkp\w*|Lil\w*|fn)\b|\*|Vec\[String\]")
+        for text, name in ((contracts, "V2PirImage"), (program, "Stage1VerifiedProgram")):
+            product = definition(text, "struct", name)
+            for field in ("pir: PirModule", "declarations: PirAbiImage", "thread_local: bool",
+                          "digests: HashMap[String, PirDigest]"):
+                self.assertIn(field, product)
+        self.assertIn("identity: String", definition(program, "struct", "Stage1VerifiedProgram"))
+
+    def test_v2_direction_and_read_only_consumers(self):
+        for name in ("lower", "verify", "optimize", "formal", "cache", "llvm", "direct", "artifact", "ide"):
+            with self.subTest(module=name):
+                source = SOURCES[Path(f"v2_{name}.kova")]
+                code = re.sub(r"//[^\n]*", "", source)
+                self.assertNotRegex(code, r"\b(?:CliOptions|FrontendOwners|\w+Scope|st_\w+|llvm_forms)\b")
+                self.assertNotRegex(code, r"\b(?:forms|kir_lines|lil_project_compat_forms)\b")
+                if name not in {"llvm", "direct"}:
+                    self.assertNotRegex(code, r"\b(?:Lkp\w*|lkp_\w*|lil_project_compat_forms)\b")
+                if name not in {"lower", "ide"}:
+                    self.assertNotRegex(code, r"\b(?:V2TypedHir|HirFrontend\w+|V2SemanticSite)\b")
+                if name not in {"lower", "verify", "optimize"}:
+                    self.assertNotRegex(code, r"\.(?:pools|store_pools|mark_lowered|mark_publishable)\(")
+                if name != "verify":
+                    self.assertNotRegex(code, r"\bStage1VerifiedProgram\s*\{")
+                if name == "ide":
+                    self.assertNotRegex(code, r"\b(?:PirModule|Stage1VerifiedProgram|V2PirImage|LilBackend)\b")
+        verify = definition(SOURCES[Path("v2_verify.kova")], "fn", "v2_verify")
+        self.assertLess(verify.index("pir_verify_and_publish_v2("), verify.index("Stage1VerifiedProgram {"))
+        publish = SOURCES[Path("pir/pir_publish.kova")]
+        self.assertLess(publish.index("try pir_validate_lowered("), publish.index(".mark_publishable("))
+        self.assertNotIn("pub fn mark_publishable(", SOURCES[Path("pir/pir_model.kova")])
 
 
 if __name__ == "__main__":
