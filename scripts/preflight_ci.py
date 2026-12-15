@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run local non-CTest CI gates. Use --list for coverage and --rerun-failed to resume.
 
-verify_cmd: python3 scripts/preflight_ci.py --list --json && python3 -m unittest tests/tooling/test_preflight_ci.py
+verify_cmd: python3 scripts/preflight_ci.py --list --json && actionlint -shellcheck= .github/workflows/ci.yml && uv run --no-project --with pyyaml python3 -m unittest tests/tooling/test_preflight_ci.py tests/tooling/test_win_test_hygiene.py tests.tooling.test_ci_macos_scheduling.CiWorkflowSchedulingTests.test_macos_runner_allocation_keeps_fork_prs_on_hosted_runners tests.tooling.test_ci_workflow_cache.WorkflowCacheTests.test_macos_persistent_cache_paths
 """
 
 from __future__ import annotations
