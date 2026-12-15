@@ -7,24 +7,30 @@ import kir_verify_borrow
 import std.collections.{Vec}
 import std.text.{byte_len}
 
-// This initial producer accepts only one source-level shape. The token gate
-// rejects declarations and annotations the image cannot yet represent; all
-// executable facts still come from the completed semantic/HIR tables.
+// This gate limits source-level declarations while the typed expression
+// validator below checks the actual semantics and dependency order.
 fn v2_single_main_tokens(input_scope: InputScope, path: String) -> bool {
     let tokens = token_buffer_of(input_scope)
-    let expected = ["fn", "main", "(", ")", "->", "i64", "{", "return", "", "}"]
+    let prefix = ["fn", "main", "(", ")", "->", "i64", "{", "return"]
     let mut n = 0
+    let mut closed = false
     for i in 0..ivec_len(tokens.tok_kinds) {
         if svec_get(tokens.tok_files, i) != path { continue }
         let kind = ivec_get(tokens.tok_kinds, i)
         if kind == 0 { continue }
-        if n >= 10 { return false }
-        if n == 8 {
-            if kind != 2 { return false }
-        } else if token_text(tokens, i) != expected[n] { return false }
+        if closed { return false }
+        let text = token_text(tokens, i)
+        if n < 8 {
+            if text != prefix[n] { return false }
+        } else if text == "}" {
+            if n == 8 { return false }
+            closed = true
+        } else if kind != 2 && text != "+" && text != "-" && text != "*" && text != "(" && text != ")" {
+            return false
+        }
         n += 1
     }
-    return n == 10
+    return closed
 }
 
 // Bodies, reads and digest maps remain owned by the frontend request. The
@@ -60,8 +66,14 @@ fn v2_capture_typed_hir(input_scope: InputScope, decl_scope: DeclScope, frame_sc
         }
         let expr = body.expressions.index_get(stmt.value)
         if expr.type_name != "i64" { return Err("unsupported: return type") }
-        if let HirFrontendValue.Integer(_) = expr.value { found = true }
-        else { return Err("unsupported: nonliteral return") }
+        match expr.value {
+            HirFrontendValue.Integer(_) => {},
+            HirFrontendValue.Binary(op, _, _) => {
+                if op != "+" && op != "-" && op != "*" { return Err("unsupported: return operator") }
+            },
+            _ => { return Err("unsupported: return expression") },
+        }
+        found = true
     }
     if !found { return Err("unsupported: missing typed main body") }
 

@@ -5,11 +5,39 @@ import v2_program
 import hir
 import pir_abi_image
 import stage1.pir.pir_model.{PirModule, PirOperand, PirInst, PirPod, PirDigest, PIR_NONE, PIR_TYPE, PIR_SYMBOL, PIR_LITERAL, PIR_VALUE, pir_digest_eq, pir_empty_digest}
-import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
+import stage1.pir.pir_grammar.{PIR_CONST, PIR_ADD, PIR_SUB, PIR_MUL, PIR_RETURN}
 import stage1.pir.pir_bytes.{pir_append_word}
 import stage1.pir.kpir_incremental.{kpir_record_read}
 import stage1.pir.pir_verify_scc.{pir_verify_scc}
 import std.collections.{Vec, HashMap}
+
+// HIR operands must precede their parent. Walk backwards to select exactly
+// the nodes used by the return; then the lowerer emits them in table order.
+fn v2_expression_reachable(body: HirFrontendBody, root: i64) -> Result[Vec[bool], String] {
+    if root < 0 || root >= body.expressions.len() { return Err("unsupported: invalid expression root") }
+    let live = Vec[bool].with_capacity(body.expressions.len())
+    for _ in 0..body.expressions.len() { live.push(false) }
+    live.index_set(root, true)
+    let mut i = body.expressions.len()
+    while i > 0 {
+        i -= 1
+        if !live.index_get(i) { continue }
+        let expr = body.expressions.index_get(i)
+        if expr.type_name != "i64" { live.drop(); return Err("unsupported: expression type") }
+        match expr.value {
+            HirFrontendValue.Integer(_) => {},
+            HirFrontendValue.Binary(op, left, right) => {
+                if (op != "+" && op != "-" && op != "*") || left < 0 || right < 0 || left >= i || right >= i {
+                    live.drop(); return Err("unsupported: expression operator or dependency")
+                }
+                live.index_set(left, true)
+                live.index_set(right, true)
+            },
+            _ => { live.drop(); return Err("unsupported: expression") },
+        }
+    }
+    return Ok(live)
+}
 
 // V2's initial producer profile is a single, zero-argument i64 main.
 // Literal bits are stored little endian; value IDs are pod-local.
@@ -19,25 +47,22 @@ fn v2_lower(hir: V2TypedHir, config: V2CodegenConfig) -> Result[V2PirImage, Stri
     if entry.symbol != "main" || entry.result != "i64" || entry.parameter_count != 0 || entry.path == "" {
         return Err("unsupported V2 main signature")
     }
-    let mut found = false
-    let mut bits: u64 = 0
+    let mut selected: Option[HirFrontendBody] = None
+    let mut root = -1
     for body in hir.bodies {
         if body.symbol == "main" {
-            if found || body.result_type != "i64" || body.statements.len() != 1 { return Err("unsupported V2 main body") }
+            if selected.is_some() || body.result_type != "i64" || body.statements.len() != 1 { return Err("unsupported V2 main body") }
             let stmt = body.statements.index_get(0)
             if stmt.opcode != "RET" || stmt.place != -1 || stmt.value < 0 || stmt.value >= body.expressions.len() { return Err("unsupported V2 return") }
-            let expr = body.expressions.index_get(stmt.value)
-            if expr.type_name != "i64" { return Err("unsupported V2 return type") }
-            match expr.value {
-                HirFrontendValue.Integer(value) => { bits = value },
-                _ => { return Err("unsupported V2 return expression") },
-            }
-            found = true
+            selected = Some(body)
+            root = stmt.value
         }
     }
-    if !found { return Err("missing V2 main body") }
+    let Some(body) = selected else { return Err("missing V2 main body") }
+    let reachable = try v2_expression_reachable(body, root)
+    defer reachable.drop()
     let pir = PirModule.create_in_arena() catch { return Err("cannot allocate V2 PIR") }
-    let built = v2_lower_main(pir, bits, hir)
+    let built = v2_lower_main(pir, body, root, reachable, hir)
     built catch message { pir.destroy(); return Err(message) }
     if let Some(effects) = hir.effects {
         let violation = pir_verify_scc(pir, effects) catch { pir.destroy(); return Err("V2 effect verification failed") }
@@ -60,19 +85,47 @@ fn v2_lower(hir: V2TypedHir, config: V2CodegenConfig) -> Result[V2PirImage, Stri
     return Ok(V2PirImage { pir: pir, declarations: declarations, thread_local: hir.thread_local, digests: digests })
 }
 
-fn v2_lower_main(pir: PirModule, bits: u64, hir: V2TypedHir) -> Result[void, String] {
+fn v2_lower_main(pir: PirModule, body: HirFrontendBody, root: i64, reachable: Vec[bool], hir: V2TypedHir) -> Result[void, String] {
     let mut p = pir.pools()
     defer pir.store_pools(p)
     p.content.append_str("i64fn()->i64main") catch { return Err("cannot allocate V2 PIR content") }
-    pir_append_word(mut p.content, bits, 8) catch { return Err("cannot allocate V2 literal") }
     p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 0, hi: 3 })
     p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 3, hi: 9 })
     p.operands.push(PirOperand { kind: PIR_SYMBOL, type_id: 1, lo: 12, hi: 4 })
-    p.operands.push(PirOperand { kind: PIR_LITERAL, type_id: 0, lo: 16, hi: 8 })
-    p.operands.push(PirOperand { kind: PIR_VALUE, type_id: 0, lo: 0, hi: 0 })
-    p.insts.push(PirInst { opcode: PIR_CONST, flags: 0, result_id: 0, type_id: 0, op0: 3, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
-    p.insts.push(PirInst { opcode: PIR_RETURN, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE, op0: 4, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
-    p.pods.push(PirPod { symbol_id: 2, signature_id: 1, insts_start: 0, insts_len: 2, spans_start: 0, spans_len: 0, edges_start: 0, edges_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: PIR_NONE, scope_id: PIR_NONE, effect_mask: 0, body_blake3: pir_empty_digest() })
+    let values = Vec[u32].with_capacity(body.expressions.len())
+    defer values.drop()
+    for _ in 0..body.expressions.len() { values.push(PIR_NONE) }
+    for i in 0..body.expressions.len() {
+        if !reachable.index_get(i) { continue }
+        let result = builtin.truncate[u32](p.insts.len())
+        let expr = body.expressions.index_get(i)
+        let mut opcode = PIR_CONST
+        let mut op0: u32 = 0
+        let mut op1: u32 = 0
+        match expr.value {
+            HirFrontendValue.Integer(bits) => {
+                let offset = builtin.truncate[u32](p.content.len())
+                pir_append_word(mut p.content, bits, 8) catch { return Err("cannot allocate V2 literal") }
+                op0 = builtin.truncate[u32](p.operands.len())
+                p.operands.push(PirOperand { kind: PIR_LITERAL, type_id: 0, lo: offset, hi: 8 })
+            },
+            HirFrontendValue.Binary(op, left, right) => {
+                opcode = if op == "+" { PIR_ADD } else if op == "-" { PIR_SUB } else { PIR_MUL }
+                op0 = values.index_get(left)
+                op1 = values.index_get(right)
+                if op0 == PIR_NONE || op1 == PIR_NONE { return Err("invalid V2 expression dependency") }
+            },
+            _ => { return Err("unsupported V2 return expression") },
+        }
+        p.insts.push(PirInst { opcode: opcode, flags: 0, result_id: result, type_id: 0, op0: op0, op1: op1, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
+        let value = builtin.truncate[u32](p.operands.len())
+        p.operands.push(PirOperand { kind: PIR_VALUE, type_id: 0, lo: result, hi: 0 })
+        values.index_set(i, value)
+    }
+    let result = values.index_get(root)
+    if result == PIR_NONE { return Err("missing V2 return value") }
+    p.insts.push(PirInst { opcode: PIR_RETURN, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE, op0: result, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
+    p.pods.push(PirPod { symbol_id: 2, signature_id: 1, insts_start: 0, insts_len: builtin.truncate[u32](p.insts.len()), spans_start: 0, spans_len: 0, edges_start: 0, edges_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: PIR_NONE, scope_id: PIR_NONE, effect_mask: 0, body_blake3: pir_empty_digest() })
     if let Some(reads) = hir.reads {
         for read in reads {
             if read.function != "main" { return Err("unsupported V2 declaration reader") }
