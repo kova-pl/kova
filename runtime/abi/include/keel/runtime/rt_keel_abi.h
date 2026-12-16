@@ -35,6 +35,13 @@ int64_t keel_vthread_local_create(int64_t max_tasks);
  * A self-join returns zero. Self-destroy is ignored and must be retried by
  * an external owner. Local drains require the creating thread. */
 void keel_vthread_close(int64_t manager);
+/* Report a positive application error during cleanup. Only the first
+ * report wins, including during retirement. False means the caller must
+ * handle the failure itself. Checked destruction returns that code, zero
+ * for success or -1 for a stale handle or invalid caller. The legacy void
+ * destructor aborts on an unobserved cleanup failure. */
+bool keel_vthread_report_cleanup_failure(int64_t manager, int64_t code);
+int64_t keel_vthread_destroy_checked(int64_t manager);
 void keel_vthread_destroy(int64_t manager);
 /* CPU callbacks use a separate bounded OS pool, borrow the caller's arena,
  * and complete before return. */

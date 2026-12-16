@@ -19,11 +19,15 @@ const M_ISOLATED: usize = 48
 const M_SHUTDOWN: usize = 49
 const M_DRAINING: usize = 50
 const M_PUMP_SL: usize = 51
+// Protected by the registry gate. A retiring manager is only reachable by
+// cleanup reports until the final task exits, never by another owner.
+const M_RETIRING: usize = 52
 const M_OWNER: usize = 56
 const M_ID: usize = 64
 const M_NEXT: usize = 72
 const M_USERS: usize = 80
-const M_BYTES: usize = 88
+const M_CLEANUP_FAILURE: usize = 88
+const M_BYTES: usize = 96
 
 @repr(.c)
 struct TaskStats {
@@ -203,6 +207,7 @@ fn manager_acquire(handle: i64) -> usize {
     let link = manager_find_link(handle)
     if link == 0 { return 0 }
     let manager = manager_read[usize](link, 0)
+    if manager_read[bool](manager, M_RETIRING) { return 0 }
     let users = manager_read[usize](manager, M_USERS)
     if users == MAX_SIZE { return 0 }
     manager_write[usize](manager, M_USERS, users + 1)
@@ -316,17 +321,44 @@ fn manager_can_drain(manager: usize) -> bool {
     }
 }
 
-@export("keel_vthread_destroy")
-fn manager_destroy(handle: i64) {
+// A cleanup on a child can run during destruction, after admission and
+// ordinary handle lookup have stopped. Never retain its borrowed error value.
+@export("keel_vthread_report_cleanup_failure")
+fn manager_report_cleanup_failure(handle: i64, code: i64) -> bool {
+    if code <= 0 { return false }
+    let gate = manager_lock_stackless()
+    defer atomic_store_u32(gate, 0, .Release)
+    let link = manager_find_link(handle)
+    if link == 0 { return false }
+    let manager = manager_read[usize](link, 0)
+    if manager_read[i64](manager, M_CLEANUP_FAILURE) != 0 { return false }
+    manager_write[i64](manager, M_CLEANUP_FAILURE, code)
+    return true
+}
+
+fn manager_unlink(handle: i64, manager: usize) -> i64 {
+    let gate = manager_lock_stackless()
+    defer atomic_store_u32(gate, 0, .Release)
+    // Other registrations can prepend to the bucket while this owner waits.
+    let link = manager_find_link(handle)
+    manager_write[usize](link, 0, manager_read[usize](manager, M_NEXT))
+    return manager_read[i64](manager, M_CLEANUP_FAILURE)
+}
+
+@export("keel_vthread_destroy_checked")
+fn manager_destroy_checked(handle: i64) -> i64 {
     let gate = manager_lock_stackless()
     let link = manager_find_link(handle)
-    if link == 0 { atomic_store_u32(gate, 0, .Release); return }
+    if link == 0 { atomic_store_u32(gate, 0, .Release); return -1 }
     let manager = manager_read[usize](link, 0)
-    if !manager_can_drain(manager) { atomic_store_u32(gate, 0, .Release); return }
-    manager_write[usize](link, 0, manager_read[usize](manager, M_NEXT))
+    if manager_read[bool](manager, M_RETIRING) || !manager_can_drain(manager) {
+        atomic_store_u32(gate, 0, .Release)
+        return -1
+    }
+    manager_write[bool](manager, M_RETIRING, true)
     atomic_store_u32(gate, 0, .Release)
     manager_stop_admission(manager)
-    // Users which acquired this ID before removal can still be in a
+    // Users which acquired this ID before retirement can still be in a
     // scheduler call. A prepared task itself holds a scheduler admission
     // until commit or abort, so the subsequent drain covers it too.
     while !manager_quiet(manager) { unsafe { keel_carrier_spin_yield() } }
@@ -342,8 +374,19 @@ fn manager_destroy(handle: i64) {
         else { keel_local_sched_destroy(manager_sched(manager)) }
         keel_offload_pool_destroy(atomic_load_usize(manager + M_CPU, .Acquire))
         keel_os_mutex_destroy(manager_read[usize](manager, M_CPU_GATE))
-        free(manager)
     }
+    let failure = manager_unlink(handle, manager)
+    unsafe { free(manager) }
+    return failure
+}
+
+extern "C" fn abort()
+
+@export("keel_vthread_destroy")
+fn manager_destroy(handle: i64) {
+    // The original ABI has no result channel. New callers reporting failures
+    // use checked destruction to handle the first error explicitly.
+    if manager_destroy_checked(handle) > 0 { unsafe { abort() } }
 }
 
 @export("keel_vthread_join")
