@@ -404,3 +404,112 @@ fn main() -> i64 {
     return state.output
 }
 """))
+
+# M5. A snapshot cannot become an implicit write-back slot. Scoped callback
+# parameters, on the other hand, must update the original storage immediately.
+CALLBACK_SORT = """import std.collections.{Vec}
+fn main() -> i64 {
+    let mut values = Vec[i64].with_capacity(3)
+    values.push(5)
+    values.push(42)
+    values.push(7)
+    let direction: i64 = 1
+    values.sort_by(|a: i64, b: i64| -> bool { return a * direction < b * direction })
+    return values.pop() ?? 1
+}
+"""
+MEASURE = """struct Size { width: i64, height: i64 }
+fn measure(mut out: Size, compute: fn(mut Size) -> i64) -> i64 {
+    return compute(mut out)
+}
+fn main() -> i64 {
+    let mut out = Size { width: 20, height: 0 }
+    let spacing = 2
+    let result = measure(mut out, |size| {
+        size.height = size.width + spacing
+        return size.height
+    })
+    return if result == 22 { out.width + out.height } else { 1 }
+}
+"""
+ENTITY_PAIR = """import std.collections.entity_store.{EntityStore, LeaseErr}
+struct Node { width: i64 }
+fn main() -> i64 {
+    let mut nodes = EntityStore[Node].new()
+    let a = nodes.insert(Node { width: 20 })
+    let b = nodes.insert(Node { width: 18 })
+    let delta = 2
+    let same = nodes.modify_pair(a, a, |l, r| -> i64 { assert(false); return 0 })
+    let Err(LeaseErr.SameEntityPairForbidden) = same else { return 1 }
+    let result = nodes.modify_pair(a, b, |l, r| -> Result[i64, i64] {
+        l.width += delta
+        r.width += delta
+        return Err(7)
+    }) catch _ { return 2 }
+    let Err(7) = result else { return 3 }
+    let left = nodes.remove(a) ?? { return 4 }
+    let right = nodes.remove(b) ?? { return 5 }
+    return left.width + right.width
+}
+"""
+MIXED_CALLBACK = """fn apply(cb: fn(mut i64, i64) -> i64) -> i64 {
+    let mut value: i64 = 21
+    return cb(mut value, value)
+}
+fn main() -> i64 { return apply(|a,b| { a += b; return a }) }
+"""
+CASES += [
+    Case("callback_sort", CALLBACK_SORT),
+    Case("callback_entity_pair", ENTITY_PAIR),
+    Case("callback_measure", MEASURE),
+    Case("callback_measure_capture", MEASURE.replace("size.width + spacing", "out.width + spacing"),
+         ("measure(mut out, |size|", "E0909.*capture")),
+    Case("callback_measure_reverse", MEASURE.replace(
+        "mut out: Size, compute: fn(mut Size) -> i64", "compute: fn(mut Size) -> i64, mut out: Size"
+    ).replace("measure(mut out, |size|", "measure(|size|").replace(
+        "size.width + spacing", "out.width + spacing").replace("    })", "    }, mut out)"),
+         ("}, mut out)", "E0909.*capture")),
+    Case("callback_measure_indirect_write", "@no_suspend\nfn update(mut n: i64) { n += 1 }\n" +
+         MEASURE.replace("let spacing", "let mut spacing").replace(
+             "size.height =", "update(mut spacing)\n        size.height ="),
+         ("update(mut spacing)", "E0203.*captured")),
+    Case("callback_measure_method_write", MEASURE.replace("fn measure", """impl Size {
+    @no_suspend
+    fn inc(mut self) { self.width += 1 }
+}
+fn measure""").replace("let spacing = 2", "let mut other = Size { width: 2, height: 0 }").replace(
+        "size.height = size.width + spacing", "other.inc()\n        size.height = size.width + other.width"),
+         ("other.inc()", "E0203.*captured")),
+    Case("callback_view_escape", """fn loan(cb: fn(mut [2]i64) -> []i64) -> []i64 {
+    let mut pair: [2]i64 = [20, 22]
+    return cb(mut pair)
+}
+fn main() -> i64 {
+    let view = loan(|items| { return items[..] })
+    return view[0] + view[1]
+}
+""", ("return items", "E0707|E0712|E0943")),
+    Case("callback_shorthand_escape", """struct Point { x: i64 }
+fn apply(cb: fn(mut i64) -> i64) -> i64 {
+    let mut x: i64 = 42
+    return cb(mut x)
+}
+fn main() -> i64 {
+    return apply(|x| {
+        let getter = || -> Point { return Point { x } }
+        return 42
+    })
+}
+""", ("return Point", "E0943.*scoped mutable")),
+    Case("callback_mixed", MIXED_CALLBACK, ("return cb", "E0909.*overlap")),
+    Case("callback_mixed_reverse", MIXED_CALLBACK.replace("mut i64, i64", "i64, mut i64").replace(
+        "mut value, value", "value, mut value").replace("a += b; return a", "b += a; return b"),
+         ("return cb", "E0909.*overlap")),
+    Case("callback_disjoint_fields", """struct Pair { x: i64, y: i64 }
+fn apply(cb: fn(mut i64, i64) -> i64) -> i64 {
+    let mut p = Pair { x: 20, y: 22 }
+    return cb(mut p.x, p.y)
+}
+fn main() -> i64 { return apply(|a,b| { a += b; return a }) }
+"""),
+]
