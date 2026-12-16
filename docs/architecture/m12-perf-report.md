@@ -71,7 +71,8 @@
 | M12.1a | Done | `c966a10d7` |
 | M12.1b | Done | `1daa8cc66` |
 | M12.2 | Done | `8bf1beb15` |
-| M12.3 | Done | (this commit) | Expanded `specialize_function` exact-instance memo (128 -> 1024 slots, mixed hash, populate on `register_signature`), added `KOVA_SPEC_STATS=1` & `KOVA_SPEC_FAST_MEMO=0` toggle. | Added typed in-memory query loop for constant & layout providers (`KpirReadCapture`), separate read-suppression stack, bounded eviction, `KOVA_QUERY_STATS=1`, `KOVA_QUERY_VERIFY_PARITY=1`, `KOVA_QUERY_CACHE=0`. | Memoized snapshot-scoped `BmetaBodyIndex` span/dep digests (-96.9% scans & source hashes, 0 parity drift). | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |
+| M12.3 | Done | `d8f3d4081` |
+| M12.4 | Done | (this commit) | Wired `host_noop_build` + `host_frontend_begin_noop` / `host_frontend_record_noop_sources` into default Verified PIR builds (`kova_s1_driver.kova`, `kova_s1_codegen.kova`, `host_frontend_cache_session.kova`), fixed arena lifetime & added `KEEL_VERIFY_MIDEND`/`KOVA_PIR_PIPELINE` to no-op key. No-op hits in 9.0–9.9ms (29x–137x speedup). | Expanded `specialize_function` exact-instance memo (128 -> 1024 slots, mixed hash, populate on `register_signature`), added `KOVA_SPEC_STATS=1` & `KOVA_SPEC_FAST_MEMO=0` toggle. | Added typed in-memory query loop for constant & layout providers (`KpirReadCapture`), separate read-suppression stack, bounded eviction, `KOVA_QUERY_STATS=1`, `KOVA_QUERY_VERIFY_PARITY=1`, `KOVA_QUERY_CACHE=0`. | Memoized snapshot-scoped `BmetaBodyIndex` span/dep digests (-96.9% scans & source hashes, 0 parity drift). | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |
 
 
 ### M12.1b Results — Snapshot-Scoped `BmetaBodyIndex` Digest Memoization
@@ -107,3 +108,17 @@
 ### M12.3 Results — Definition vs. Instance Specialization Fast-Path
 - **Observability (`KOVA_SPEC_STATS=1`, Workload C)**: `[spec-stats] emitted_decls=793 fn_templates=25 exact_memo_slots=1024`
 - **Regression tests**: `test_v051_generic_containers.py` (24 passed), `test_v051_instance_linkage.py` & `test_v051_dyn_clients.py` (26 passed, 39 subtests passed).
+
+### M12.4 Results — Result-Driven Invalidation & Safe No-Op Fastpath
+- **Root causes fixed**:
+  1. `kova_s1_driver.kova:185` previously bypassed `host_noop_build` whenever `stage1_verify_lowering` was true (all Debug `--opt=0` builds).
+  2. `stage1_compile_pir_in` previously bypassed `hno_begin_project` and loaded-source/directory discovery.
+  3. `stage1_with_pir_codegen` previously ran inside a temporary PIR arena destroyed before `hno_publish`.
+- **Measured No-Op & Same-Mtime Invalidation**:
+| Workload | No-op (ms) | Target (ms) | No-op Hit | Same-Mtime Edit Invalidated |
+|---|---:|---:|---|---|
+| A_debug | **9.0** | <= 30 | True | True |
+| A_release | **9.6** | <= 30 | True | True |
+| C_debug | **9.9** | <= 100 | True | True |
+| C_release | **9.2** | <= 100 | True | True |
+- **Regression tests**: `tests/dev_cache/test_warm_noop.py` PASS, `tests/cli/test_v051_incremental.py` (11 passed).

@@ -1110,11 +1110,19 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
     let path = kpir_cache_path(opts, command, input, replay)
     let root = if path == "" { "" } else { hac_global_cache_root(opts.global_cache_dir) }
     let trace = unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1"
+    let noop_eligible = command == "build" && opts.std_sdk == "" && !standard_input_path(input) &&
+        opts.depfile_path == "" && frontend_cache_eligible(command, opts)
+    if noop_eligible {
+        host_frontend_begin_noop(opts.frontend, project, input)
+    }
     let candidate: Option[DomainBytes] = if replay && path != "" { kpir_load_candidate(root, path) } else { None }
     defer { if let Some(bytes) = candidate { bytes.drop() } }
     let captured = with (mem: arena) { stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, compatibility, candidate) }
     let Some(program) = captured else { return 1 }
     defer stage1_destroy_program(program)
+    if noop_eligible {
+        host_frontend_record_noop_sources(opts.frontend, project)
+    }
     if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
     if trace && replay {
         let outcome = if path == "" { "disabled" } else if program.pir.was_restored() { "restored" }
@@ -1132,12 +1140,10 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
             return status
         }
     }
-    let status = with (mem: arena) {
-        stage1_with_pir_codegen(program, llvm_forms, path, root, trace, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
-            return stage1_finish_target(command, opts, project, index, timings, backend,
-                input, testing, library_output, release_cgus, "", todos, Some(prepared))
-        })
-    }
+    let status = stage1_with_pir_codegen(program, llvm_forms, path, root, trace, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
+        return stage1_finish_target(command, opts, project, index, timings, backend,
+            input, testing, library_output, release_cgus, "", todos, Some(prepared))
+    })
     return status catch message {
         let mut diagnostics_plan = frontend_plan(false)
         diagnostics_plan.json_diagnostics = flag(opts.json_diagnostics)
