@@ -14,7 +14,7 @@ TRACE = re.compile(r"kova-frame event=(enter|pending|complete|destroy) "
                    r"handle=(0x[0-9a-f]+) header=(0x[0-9a-f]+) pc=(\d+) tid=(\d+)")
 
 
-def check_frames(trace):
+def check_frames(trace, minimum):
     live = set()
     completed = set()
     parked = {}
@@ -40,7 +40,7 @@ def check_frames(trace):
             completed.add(handle)
         else:
             completed.remove(handle)
-    assert not live and not completed and not parked and resumed >= 5
+    assert not live and not completed and not parked and resumed >= minimum
 
 
 @pytest.mark.parametrize("level", [0, 2])
@@ -53,13 +53,19 @@ def test_owned_caller_and_callee_cleanup(tmp_path, level):
                            env=env, capture_output=True, text=True, timeout=180)
     assert build.returncode == 0, build.stderr
     for local in (True, False):
-        for cancel in (False, True):
+        for mode in ("normal", "cancel", "early", "error"):
+            cancel = mode == "cancel"
             settings = dict(env, KOVA_FRAME_TRACE="1", KOVA_TEST_LOCAL=str(int(local)),
-                            KOVA_TEST_CANCEL=str(int(cancel)))
+                            KOVA_TEST_CANCEL=str(int(cancel)), KOVA_TEST_ERROR=str(int(mode == "error")),
+                            KOVA_TEST_EARLY=str(int(mode == "early")))
             run = subprocess.run([exe], env=settings, text=True, capture_output=True, timeout=20)
-            assert run.returncode == 42, (local, cancel, run.stdout, run.stderr[-800:])
+            assert run.returncode == 42, (local, mode, run.stdout, run.stderr[-800:])
+            if mode == "early":
+                assert run.stdout.splitlines() == ["early", "drop 7", "drop 42", "drained"]
+                check_frames(run.stderr, 3)
+                continue
             assert run.stdout.splitlines() == [
-                "leaving", "left", *(["rollback"] if cancel else []),
+                "leaving", "left", *(["rollback"] if cancel or mode == "error" else []),
                 "drop 42", "outer", "drop 7", "drained",
             ]
-            check_frames(run.stderr)
+            check_frames(run.stderr, 4 if mode == "error" else 5)

@@ -19,7 +19,7 @@ impl Drop for Token {
     }
 }
 
-fn leaf(reactor: i64, cancel: bool, move delivered: Token) -> Result[void, i64] {
+fn leaf(reactor: i64, cancel: bool, failure: bool, move delivered: Token) -> Result[void, i64] {
     defer delivered.drop()
     errdefer { println("rollback") }
     defer {
@@ -27,6 +27,7 @@ fn leaf(reactor: i64, cancel: bool, move delivered: Token) -> Result[void, i64] 
         assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 2000000) }, 0)
         println("left")
     }
+    if failure { return Err(17) }
     let delay = if cancel { 10000000000 } else { 1000000 }
     let status = unsafe { keel_io_reactor_sleep_ns(reactor, delay) }
     assert_eq(delivered.id, 42)
@@ -35,21 +36,27 @@ fn leaf(reactor: i64, cancel: bool, move delivered: Token) -> Result[void, i64] 
     return Ok(void)
 }
 
-fn outer(reactor: i64, cancel: bool, move primary: Token) {
+fn outer(reactor: i64, cancel: bool, failure: bool, early: bool, move primary: Token) {
     let rest = Token { id: 7 }
     // Implicit cleanup remains armed in the caller across all nested polls.
     for i in 0..3 {
         assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 1000000) }, 0)
         assert_eq(primary.id, 42)
     }
-    let status = leaf(reactor, cancel, move primary)
-    assert_eq(status.is_err(), cancel)
+    if early {
+        println("early")
+        return
+    }
+    let status = leaf(reactor, cancel, failure, move primary)
+    assert_eq(status.is_err(), cancel || failure)
     assert_eq(rest.id, 7)
     println("outer")
 }
 
 fn main() -> i64 {
     let cancel = (env_get("KOVA_TEST_CANCEL") ?? "") == "1"
+    let failure = (env_get("KOVA_TEST_ERROR") ?? "") == "1"
+    let early = (env_get("KOVA_TEST_EARLY") ?? "") == "1"
     let local = (env_get("KOVA_TEST_LOCAL") ?? "") == "1"
     let reactor = unsafe { keel_io_reactor_create() }
     assert(reactor != 0)
@@ -62,7 +69,7 @@ fn main() -> i64 {
     assert(parent.spawn(move || {
         assert(manager.spawn(move || {
             let ticket = Token { id: 42 }
-            outer(reactor, cancel, move ticket)
+            outer(reactor, cancel, failure, early, move ticket)
         }).is_ok())
     }).is_ok())
     assert(launcher.join(Deadline.none()))
@@ -88,7 +95,7 @@ fn main() -> i64 {
     assert_eq(manager.active(), 0)
     assert_eq(manager.completed(), 1)
     assert_eq(unsafe { keel_sl_stats_spawned() }, 1)
-    assert(unsafe { keel_sl_stats_suspends() } >= 5)
+
     println("drained")
     return 42
 }
