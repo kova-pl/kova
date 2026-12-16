@@ -1262,6 +1262,28 @@ static void test_end_to_end_parity(char* compiler, char* fixture) {
     free(expected_stdout);
 }
 
+/* Erased callables carry no Send proof. The indirect-call execution case
+ * below creates them in the child, while this checks the transfer boundary. */
+static void test_erased_capture_rejected(char* compiler) {
+    const temp_source source = write_temp_source("capture-indirect",
+        "package capture_indirect\n"
+        "import std.task.{TaskMgr}\n"
+        "fn plus_one(value: i64) -> i64 { return value + 1 }\n"
+        "fn main() -> i64 {\n"
+        "    let mgr = TaskMgr.isolated(1, 4)\n"
+        "    defer mgr.destroy()\n"
+        "    let callback: fn(i64) -> i64 = plus_one\n"
+        "    assert(mgr.spawn(move || { assert_eq(callback(41), 42) }).is_ok())\n"
+        "    return 0\n"
+        "}\n");
+    char* const args[] = {compiler, "check", source.path, NULL};
+    process_result result = run_process(args);
+    remove_temp_source(source);
+    require(result.status == 1 && strstr(result.err, "E0905") && strstr(result.err, "Send"),
+            "expected Send diagnostic for erased capture:\n%s%s", result.out, result.err);
+    free_process_result(result);
+}
+
 static void test_conservative_fallback(char* compiler) {
     static const struct {
         const char* stem;
@@ -1279,10 +1301,10 @@ static void test_conservative_fallback(char* compiler) {
             "fn main() -> i64 {\n"
             "    let mgr = TaskMgr.isolated(1, 4)\n"
             "    defer mgr.destroy()\n"
-            "    let callback: fn(i64) -> i64 = plus_one\n"
             "    let bias = 40\n"
-            "    let closure = move || { return bias + 1 }\n"
             "    mgr.spawn(move || {\n"
+            "        let callback: fn(i64) -> i64 = plus_one\n"
+            "        let closure = move || { return bias + 1 }\n"
             "        assert_eq(callback(0) + closure(), 42)\n"
             "    }) catch { assert_eq(0, 1) }\n"
             "    assert_eq(if mgr.join(Deadline.none()) { 1 } else { 0 }, 1)\n"
@@ -1464,6 +1486,7 @@ int main(int argc, char** argv) {
 #if !defined(_WIN32)
     if (argc >= 3) {
         test_end_to_end_parity(argv[1], argv[2]);
+        test_erased_capture_rejected(argv[1]);
         test_conservative_fallback(argv[1]);
         test_nested_child_cleanup_ir(argv[1]);
     } else {
