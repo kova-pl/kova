@@ -130,7 +130,7 @@ fn stage1_verify_check_lines(report_scope: ReportScope, request_scope: RequestSc
 }
 
 fn stage1_compile_check(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64, input: String, opts: CliOptions, timings: i64,
-                        verify_final: bool) -> bool {
+                        verify_final: bool) -> (bool, Option[CheckVerification]) {
     let verify_lowering = stage1_verify_lowering(opts, false)
     let retain = verify_lowering || verify_final
     let header = DomainVec[String].new()
@@ -138,25 +138,25 @@ fn stage1_compile_check(input_scope: InputScope, decl_scope: DeclScope, frame_sc
     defer { header.drop(); body.drop() }
     let status = compile_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, timings, true, opts.build_timings,
         Some(KirCheckOutput { header: header, body: body, retain: retain, typed_sink: opts.typed_sink }))
-    if opts.typed_sink.is_some() || !status.success || !retain { return status.success }
+    if opts.typed_sink.is_some() || !status.success || !retain { return (status.success, None) }
     let live = DomainVec[String].new()
     kir_reachable_lines(header, body, live)
     stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "kir_reachable_lines")
-    if let Some(plans) = opts.check_verification {
-        plans.push(CheckVerification {
+    if opts.defer_verification {
+        let plan = CheckVerification {
             lines: live, pir_facts: stage1_pir_check_context(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope),
             verify_lowering: verify_lowering, trace_memory: (build_plan_of(request_scope).trace_memory != 0),
-        })
-        return status.success
+        }
+        return (status.success, Some(plan))
     }
     defer live.drop()
-    if !stage1_verify_check_lines(report_scope, request_scope, live, input, verify_lowering, st_hir_frontend_bodies(request_scope)) { return false }
+    if !stage1_verify_check_lines(report_scope, request_scope, live, input, verify_lowering, st_hir_frontend_bodies(request_scope)) { return (false, None) }
     if let Some(capture) = opts.capture_pir {
-        if !capture(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, live) { return false }
+        if !capture(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, live) { return (false, None) }
     } else if opts.analysis_path != "" {
-        if !emit_analysis_lines(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return false }
-    } else if !kir_verify_effects(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "", Some(live), input, None) { return false }
-    return status.success
+        if !emit_analysis_lines(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return (false, None) }
+    } else if !kir_verify_effects(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "", Some(live), input, None) { return (false, None) }
+    return (status.success, None)
 }
 
 fn stage1_verify_check_plan(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, plan: CheckVerification, input: String) -> bool {
@@ -194,51 +194,39 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         host_std_root(), host_source_root(), host_installed_root(), hps_real("."), opts.libc_mode,
     ])
     let result = host_frontend_check(opts.frontend, project, input, key, false, || {
-        let diagnosed = DomainVec[bool].with_capacity(1)
-        defer diagnosed.drop()
-        diagnosed.push(false)
-        let capture = DomainVec[CheckDiagnosticSnapshot].with_capacity(1)
-        defer capture.drop()
         let mut check_options = opts
-        check_options.check_diagnostics = Some(diagnosed)
-        if opts.json_diagnostics { check_options.check_capture = Some(capture) }
+        check_options.defer_verification = true
         let mut diag_buf = DomainBytes.try_with_capacity(0) catch { return ("failed", false) }
         defer diag_buf.drop()
         let mut loaded_buf = DomainBytes.try_with_capacity(0) catch { return ("failed", false) }
         defer loaded_buf.drop()
         let verification_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
-        let (ok, has_diag) = with (mem: verification_arena) {
+        let (ok, has_diag, diagnosed) = with (mem: verification_arena) {
             let frontend_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
-            let plans = DomainVec[CheckVerification].with_capacity(1)
-            check_options.check_verification = Some(plans)
-            let compiled = with (mem: frontend_arena) {
+            let (compiled, checked) = with (mem: frontend_arena) {
                 let status = compile_input(input, project, false, check_options, timings, 0, 0, true, None)
-                // Keep only reachable forms and the source facts the verifier
-                // needs, so the frontend arena can retire before verification.
-                if let Some(plan) = plans.pop() { plans.push(frontend_arena.evacuate(plan)) }
-                if let Some(snapshot) = capture.pop() { capture.push(frontend_arena.evacuate(snapshot)) }
-                host_snapshot_loaded_sources_into(project, loaded_buf) && status.success
+                let loaded = host_snapshot_loaded_sources_into(project, loaded_buf)
+                (loaded && status.success, frontend_arena.evacuate(status.check))
             }
             host_reset_loaded_sources(project)
             frontend_arena.destroy()
             let mut ok = compiled
             let mut verify_plan = frontend_plan(false)
             verify_plan.json_diagnostics = flag(opts.json_diagnostics)
-            if let Some(plan) = plans.get(0) { verify_plan.trace_memory = flag(plan.trace_memory) }
+            if let Some(plan) = checked.verification { verify_plan.trace_memory = flag(plan.trace_memory) }
             let mut verifier = st_open(verify_plan, None)
             defer st_free(verifier)
-            st_set_check_diagnostics(verifier.report_scope, Some(diagnosed))
-            if let Some(plan) = plans.get(0) {
+            if let Some(plan) = checked.verification {
                 stage_mem_mark(plan.trace_memory, "frontend_released")
                 let verified = stage1_verify_check_plan(verifier.input_scope, verifier.decl_scope, verifier.frame_scope, verifier.emit_scope, verifier.report_scope, verifier.request_scope, plan, input)
                 ok = ok && verified
             }
-            let has_diag = if let Some(snapshot) = capture.get(0) {
+            let has_diag = if let Some(snapshot) = checked.snapshot {
                 diag_buf.append_str(check_diagnostic_json(verifier.report_scope, snapshot, false)).is_ok()
             } else {
                 false
             }
-            (ok, has_diag)
+            (ok, has_diag, checked.diagnosed || st_check_diagnostics(verifier.report_scope))
         }
         verification_arena.destroy()
         stage1_restore_loaded_sources(project, loaded_buf)
@@ -248,7 +236,7 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
             let report = "{\"status\":" + status + ",\"diagnostic\":" + diagnostic + "}"
             return (report, ok && diagnostic != "null")
         }
-        return if !ok { ("failed", false) } else { ("ok", !diagnosed.index_get(0)) }
+        return if !ok { ("failed", false) } else { ("ok", !diagnosed) }
     })
     if result.hit && timings != 0 {
         ivec_set(timings, 15, 1)
@@ -309,7 +297,6 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if st_std_sdk(st.request_scope).is_some() { st_set_std_sdk_entries(st.request_scope, Some(DomainVec[HpbStdSdkEntry].new())) }
     defer { if let Some(entries) = st_std_sdk_entries(st.request_scope) { entries.drop() } }
     if opts.warn_serial_suspend { st_set_serial_perf(st.request_scope, Some(serial_perf(false))) }
-    st_set_check_diagnostics(st.report_scope, opts.check_diagnostics)
     st_set_frontend(st.request_scope, host_frontend_port(opts.frontend))
     let retain_locations = build_plan_of(st.request_scope).emit_kir_locs != 0
     state_set_frontend_caching(st.request_scope, cache_open)
@@ -321,6 +308,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     }
     let mut kir: String = ""
     let mut check_succeeded: bool = false
+    let mut checked = FrontCheckData {}
     let loaded = load_program(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, in_path, starts, project)
     stage_mem_mark((build_plan_of(st.request_scope).trace_memory != 0), "load_program")
     if loaded {
@@ -334,7 +322,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 check_succeeded = true
             }
             else if opts.check_without_kir {
-                check_succeeded = stage1_compile_check(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, starts, in_path, opts, timings, true)
+                let (succeeded, verification) = stage1_compile_check(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, starts, in_path, opts, timings, true)
+                check_succeeded = succeeded
+                checked.verification = verification
             }
             else { kir = compile_program_to_kir(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, starts, timings, check_result_only, opts.build_timings) }
         }
@@ -351,10 +341,11 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     // anchors. There is no consumer for a second, canonicalized KIR stream.
     if check_result_only {
         let success = check_succeeded || kir != ""
-        if let Some(capture) = opts.check_capture {
-            capture.push(check_diagnostic_snapshot(st.input_scope, st.decl_scope, st.frame_scope, st.emit_scope, st.report_scope, st.request_scope, in_path, success, false))
+        if opts.json_diagnostics {
+            checked.snapshot = Some(check_diagnostic_snapshot(st.input_scope, st.decl_scope, st.frame_scope, st.emit_scope, st.report_scope, st.request_scope, in_path, success, false))
         }
-        return FrontCompileResult { success: error_count(st.report_scope) == 0 && success, kir: "" }
+        checked.diagnosed = st_check_diagnostics(st.report_scope)
+        return FrontCompileResult { success: error_count(st.report_scope) == 0 && success, kir: "", check: checked }
     }
     if !opts.check_without_kir && error_count(st.report_scope) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
         if !emit_analysis(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, kir, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { kir = "" }
