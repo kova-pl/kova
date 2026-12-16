@@ -9,7 +9,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.hir_facts.domain_sources.{
     DomainOrigin, domain_column, domain_rows, domain_seed, domain_transfer,
-    domain_substitute, domain_solve,
+    domain_substitute, domain_solve, DOMAIN_AMBIENT,
 }
 
 fn domain_active(frame_scope: FrameScope) -> Option[DomainBody] {
@@ -24,7 +24,7 @@ fn domain_start(frame_scope: FrameScope) -> DomainBody {
     if let Some(body) = domain_active(frame_scope) { return body }
     let p = escape_summary_of(frame_scope).domains
     let graph = move_graph_of(frame_scope).move_flow
-    let body = DomainBody { graph: graph, returned: domain_column(p.relations), destroyed: domain_column(p.relations),
+    let body = DomainBody { graph: graph, ambient: domain_seed(p.relations, 0), returned: domain_column(p.relations), destroyed: domain_column(p.relations),
         expressions: DomainMap[String, i64].new(), locals: DomainVec[String].new(),
         accesses: DomainVec[DomainEvent].new(), cleanups: DomainVec[DomainCleanup].new() }
     let slot = p.bodies.len()
@@ -70,6 +70,9 @@ fn domain_parameters(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     // A scalar return cannot forward a String, so avoid building such summaries.
     let forwards_text = type_contains_string(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
         body_frame_of(frame_scope).return_ty)
+    // A function with no explicit domain arguments can still produce a
+    // record with both fresh and inherited storage.
+    if forwards_text { let _body = domain_start(frame_scope) }
     for i in 0..ivec_len(params) {
         let ty = ivec_get(params, i)
         let explicit = ty >= first_aggregate_type() &&
@@ -136,28 +139,37 @@ fn domain_enter_arena(frame_scope: FrameScope, frame: i64, outer: i64, source: S
     let Some(body) = domain_active(frame_scope) else { return }
     let p = escape_summary_of(frame_scope).domains
     let _owner = ivec_push(frame, domain_value(p, body, source, pos))
-    let _destination = ivec_push(frame, domain_arena_source(outer))
+    let _destination = ivec_push(frame, if outer == 0 { body.ambient } else { domain_arena_source(outer) })
 }
 
 // Normal allocations may also retain inputs. A verified recursive evacuation
 // produces fresh storage and must not inherit the operand's input domains.
-fn domain_allocated(frame_scope: FrameScope, value: String, evacuated: bool) {
+fn domain_ambient(frame_scope: FrameScope, body: DomainBody) -> i64 {
     let frame = region_facts_of(frame_scope).arena_evacuation_frame
-    if frame == 0 || ivec_len(frame) < 4 { return }
-    let owner = ivec_get(frame, if evacuated { 3 } else { 2 })
+    return if frame == 0 { body.ambient } else { domain_arena_source(frame) }
+}
+
+// Calls already carry a relation for each field. Only allocation primitives
+// and unmodelled expressions need an unconditional ambient dependency.
+fn domain_allocation_expression(frame_scope: FrameScope, value: String) {
     let Some(body) = domain_active(frame_scope) else { return }
-    if evacuated {
-        let _fresh = body.expressions.insert(value, owner)
-        return
-    }
+    if body.expressions.get(value).is_some() { return }
+    let owner = domain_ambient(frame_scope, body)
     if owner < 0 { return }
     let p = escape_summary_of(frame_scope).domains
-    let source = body.expressions.get(value) ?? -1
-    let column = domain_column(p.relations)
     let pos = cur_pos(frame_scope) - 1
+    let source = domain_value(p, body, value, pos)
+    let column = domain_column(p.relations)
     if source >= 0 { domain_transfer(p.relations, source, column, "", "", false, pos) }
     domain_transfer(p.relations, owner, column, "", "", true, pos)
     let _allocation = body.expressions.insert(value, column)
+}
+
+fn domain_evacuated(frame_scope: FrameScope, value: String) {
+    let frame = region_facts_of(frame_scope).arena_evacuation_frame
+    if frame == 0 || ivec_len(frame) < 4 { return }
+    let Some(body) = domain_active(frame_scope) else { return }
+    let _fresh = body.expressions.insert(value, ivec_get(frame, 3))
 }
 
 fn domain_scoped_result(frame_scope: FrameScope, expression: String, tail: String, pos: i64) {
@@ -297,7 +309,7 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
         let params = fn_param_types(decl_scope, id)
         if ivec_len(params) == 3 && ivec_get(params, 0) == TY_STRING &&
             ivec_get(params, 1) == 0 && ivec_get(params, 2) == 0 {
-            let _snapshot = body.expressions.insert(rendered, -1)
+            let _snapshot = body.expressions.insert(rendered, domain_ambient(frame_scope, body))
             return
         }
     }
@@ -313,7 +325,10 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
         actuals.push(value)
         if value >= 0 { found = true }
     }
-    if !found && !manager { actuals.drop(); return }
+    let ambient = if type_contains_arena_storage(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+        domain_ambient(frame_scope, body)
+    } else { -1 }
+    if !found && !manager && ambient < 0 { actuals.drop(); return }
     if id >= 0 && actuals.len() == 1 && ivec_len(fn_param_types(decl_scope, id)) == 1 {
         let receiver = ivec_get(fn_param_types(decl_scope, id), 0)
         if is_arena_manager(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, receiver) &&
@@ -342,7 +357,7 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
         domain_access(body, result, pos, false)
     }
     domain_transfer(p.relations, destroyed, body.destroyed, "", "", false, pos)
-    p.calls.push(DomainCall { callee: id, pos: pos, actuals: actuals, result: result, destroyed: destroyed,
+    p.calls.push(DomainCall { callee: id, ambient: ambient, pos: pos, actuals: actuals, result: result, destroyed: destroyed,
         retains: retains, opaque: opaque })
 }
 
@@ -353,6 +368,11 @@ fn domain_link(p: DomainProgram) {
         if callee >= 0 && call.retains && !call.opaque {
             let summary = p.bodies.index_get(callee).returned
             domain_substitute(p.relations, summary, -1, summary, call.result, call.pos)
+            if call.ambient >= 0 {
+                domain_substitute(p.relations, summary, DOMAIN_AMBIENT, call.ambient, call.result, call.pos)
+            }
+        } else if call.ambient >= 0 && !call.opaque {
+            domain_transfer(p.relations, call.ambient, call.result, "", "", true, call.pos)
         }
         for j in 0..call.actuals.len() {
             let actual = call.actuals.index_get(j)

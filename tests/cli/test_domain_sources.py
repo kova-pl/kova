@@ -190,6 +190,30 @@ fn relay[T](value: T) -> T { return value }
                 result = self.invoke(program, "run", option, "--verify-llvm")
                 self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
 
+    def test_callee_returns_independent_explicit_and_ambient_fields(self):
+        declarations = """struct Work[T] { scratch: String, product: Option[T] }
+fn compile(target: ArenaMgr) -> Work[String] {
+    let independent = with (mem: target) { "independent string allocation" + "!" }
+    return Work[String]{scratch: "ambient string allocation" + "!", product: Some(independent)}
+}
+"""
+        program = main("""
+    let result = with (mem: b) {
+        let emitted = compile(a)
+        emitted.product
+    }
+    b.destroy()
+    let Some(text) = result else { return 1 }
+    assert_eq(text, "independent string allocation!")
+    a.destroy()
+    return 42
+""", declarations)
+        result = self.invoke(program, "run", "--sanitize=mem")
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        self.rejected(program.replace("emitted.product", "Some(emitted.scratch)"), "let Some(text)")
+        self.rejected(program.replace("b.destroy()", "a.destroy()").replace(
+            "a.destroy()\n    return", "b.destroy()\n    return"), "let Some(text)")
+
     def test_fresh_string_snapshot_uses_the_destination_and_never_a_namesake(self):
         fixture = ROOT / "tests/conformance/text_copy_string.kova"
         text = fixture.read_text()
