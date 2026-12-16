@@ -70,3 +70,18 @@ def test_locked_unique_slot_lends_until_guard_release(kova):
 
     source = Path(__file__).resolve().parents[1] / "conformance/sync_shared_slots.kova"
     kova.run("run", source, "--verify-llvm", "--sanitize=mem")
+
+
+def test_lend_field_through_raw_place_but_never_transfer_it(kova):
+    source = """@unique
+struct Payload { tag: i64 }
+impl Drop for Payload { fn drop(move self) {} }
+struct Row { payload: Payload }
+fn inspect(value: Payload) -> i64 { return value.tag }
+fn read(p: *mut Row) -> i64 { return inspect(unsafe { (*p).payload }) }
+fn main() {}
+"""
+    kova.run("check", kova.source("place.kova", source))
+    invalid = source.replace("inspect(unsafe", "inspect(move unsafe")
+    errors = kova.diagnostics(kova.source("transfer.kova", invalid))
+    assert "E0713" in {e["code"] for e in errors}, errors
