@@ -2008,8 +2008,14 @@ fn parse_indirect_call(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         i += 1
     }
     let scoped = scoped_mut_cb_mask(decl_scope, ty) != 0
+    // An immutable alias still names its declaration. INVOKE prepends the
+    // callee at operand zero, so translate parameter bits to operand bits
+    // without truncating the sixteenth callback. Unknown values keep the
+    // conservative contract already checked by check_indirect_call_effects.
+    let target = effect_callable(frame_scope, value)
+    let selected = if target > 0 { effect_parameter_index(decl_table_of(decl_scope), target - 1) << 1 } else { 0 }
     let arguments = if scoped { parse_scoped_mut_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, operands) }
-        else { parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, "function value", params, 0, operands) }
+        else { parse_effect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, "function value", params, 0, operands, selected, -1) }
     if !scoped && has_mutable_arguments(operands) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0203", "`mut` argument requires a direct function call")
     }
@@ -3405,7 +3411,11 @@ fn capture_borrowed_argument(input_scope: InputScope, decl_scope: DeclScope, fra
 
 fn capture_call_operand(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, operands: i64, expected: i64, defer_numbers: bool,
                         index: i64, effect_param: i64) {
-    if !effect_param_selected(effect_param, index) {
+    // Direct argument masks are u16. Indirect calls need one extra slot
+    // for the callee, but no extra bit is stored in a signature or bmeta.
+    let selected = if index == 16 { effect_param >= 0 && (effect_param & 65536) != 0 }
+        else { effect_param_selected(effect_param, index) }
+    if !selected {
         capture_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, expected, defer_numbers)
         return
     }
