@@ -182,3 +182,15 @@ fn main() {
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_json_vec_decoder_uses_public_constructor(kova):
+    source = kova.source("array.kova", r'''import std.collections.{Vec}
+@derive(Json)
+struct Report { values: Vec[i64] }
+fn main() -> i64 {
+    let item = Report.from_json("{\"values\":[41,1]}") catch { return 1 }
+    return item.values.index_get(0) + item.values.index_get(1)
+}
+''')
+    kova.run("run", source, "--verify-llvm", "--sanitize=mem", status=42)
