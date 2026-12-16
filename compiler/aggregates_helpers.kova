@@ -868,6 +868,24 @@ fn validate_modal_aggregate_layouts(input_scope: InputScope, decl_scope: DeclSco
     report_hir_diagnostics(input_scope, frame_scope, report_scope, request_scope, diagnostics)
 }
 
+// Domain handles alias storage whose slots are copied by value. Neither the
+// handle nor a temporary slot snapshot can own a destructor or extend a loan.
+fn validate_domain_slots(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, args: i64) -> bool {
+    for i in 0..ivec_len(args) {
+        let item = ivec_get(args, i)
+        if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, item) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "compiler domain storage cannot copy an owned slot")
+            return false
+        }
+        if type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, item) ||
+            type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, item) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712", "compiler domain storage cannot retain a view, slice or reference")
+            return false
+        }
+    }
+    return true
+}
+
 fn validate_aggregate_layouts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
     let count = ivec_len(aggregate_table(type_store_of(decl_scope)))
     let marks = ivec_new()
@@ -883,6 +901,11 @@ fn validate_aggregate_layouts(input_scope: InputScope, decl_scope: DeclScope, fr
         let kind = aggregate_kind(decl_scope, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
             validate_view_members(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, aggregate_entry(decl_scope, ty))
+            // Forward declarations may have acquired fields since specialization.
+            let declaration = ivec_get(aggregate_entry(decl_scope, ty), 0)
+            if compiler_storage_declaration(input_scope, declaration) {
+                let _slots = validate_domain_slots(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, declaration, aggregate_arguments(decl_scope, ty))
+            }
         }
         i += 1
     }
