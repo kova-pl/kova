@@ -81,6 +81,68 @@ class IncrementalNative(unittest.TestCase):
         self.assertEqual(warm, diagnostics(dict(self.env, KEEL_NO_CACHE="1")))
         return warm
 
+    def test_generated_cleanup_and_isolate_symbols_are_module_unique(self):
+        # Different owners can emit the same local temporary ordinal. Their
+        # entry points, captured layouts and release functions remain global.
+        source = self.root / "captures.kova"
+        source.write_text("""import std.err.{isolate}
+fn first() {
+    assert(isolate(|| -> void { assert_msg(false, "first") }).is_err())
+}
+fn second() {
+    assert(isolate(|| -> void { assert_msg(false, "second") }).is_err())
+}
+fn main() {
+    first()
+    second()
+}
+""")
+        kir = self.root / "captures.kir"
+        output = self.root / ("captures.exe" if os.name == "nt" else "captures")
+        result = subprocess.run(
+            [KOVA, "build", source, "--opt=0", f"--emit-kir={kir}", "-o", output],
+            cwd=self.root, env=self.env, timeout=120, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        names = [line.split()[1] for line in kir.read_text().splitlines()
+                 if line.startswith(("FN $", "STRUCT $"))]
+        for prefix in ("$isolate.entry.", "$isolate.env.", "$unwind.cleanup.", "$unwind.env."):
+            generated = [name for name in names if name.startswith(prefix)]
+            self.assertGreaterEqual(len(generated), 2, prefix)
+            self.assertEqual(len(generated), len(set(generated)), prefix)
+        binary = subprocess.run([output], cwd=self.root, timeout=15, text=True, capture_output=True)
+        self.assertEqual(binary.returncode, 0, binary.stdout + binary.stderr)
+
+    def test_error_manager_unwind_layout_across_definitions(self):
+        # From test_stackless_coro.c fallback-err. This combination used to
+        # give an i64 slot the captured TextBytes layout from another owner.
+        source = self.root / "fallback.kova"
+        source.write_text("""import std.task.{TaskMgr}
+import std.time.{Deadline}
+import std.err.{ErrorManager, ServiceErrMgr, isolate}
+fn main() -> i64 {
+    let mgr = TaskMgr.isolated(1, 4)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let err_mgr = ServiceErrMgr.create()
+        defer err_mgr.destroy()
+        let boundary: dyn ErrorManager = err_mgr
+        with (err: boundary) {
+            assert(isolate(|| -> void { assert_msg(false, "handled") }).is_err())
+        }
+        assert_eq(err_mgr.trap_count(), 1)
+        assert_eq(err_mgr.last_trap() == "handled", true)
+    }) catch { assert_eq(0, 1) }
+    assert(mgr.join(Deadline.none()))
+    return 0
+}
+""")
+        result = subprocess.run(
+            [KOVA, "run", "-O3", "--coro-mode=auto", source], cwd=self.root, env=self.env,
+            capture_output=True, text=True, timeout=180,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_new_spawn_does_not_renumber_other_functions(self):
         helper = """fn check_spawn(manager: TaskMgr) -> Result[void, SpawnErr] {
     let copy = 3
