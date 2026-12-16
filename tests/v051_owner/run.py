@@ -57,6 +57,17 @@ def reject(cli, source, expected, work, env):
     return evidence
 
 
+def stress_workers(cli, work, env):
+    binary = work / "worker-o2"
+    run([cli, "build", HERE / "worker.kova", "--opt=2", "--backend=llvm", "-o", binary], work, env)
+    for index in range(100):
+        stdout, stderr = run([binary], work, env)
+        if stdout.splitlines() != PASS["worker"] or stderr:
+            raise AssertionError((index, stdout, stderr))
+    return {"runs": 100, "opt": 2, "binary": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "stdout": PASS["worker"]}
+
+
 def mutate(cli, work, env):
     # Compile the control and mutation under identical local import resolution.
     # No changes to the source tree or globally installed compiler.
@@ -120,6 +131,8 @@ def main():
         for key, expected in FAIL.items():
             report["results"][key] = reject(cli, HERE / f"{key}.kova", expected, work, env)
             print("PASS rejection", key, flush=True)
+        report["results"]["worker_o2"] = stress_workers(cli, work, env)
+        print("PASS 100 optimized worker runs", flush=True)
         report["results"]["mutation"] = mutate(cli, work, env)
         print("PASS reentry mutation", flush=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n")

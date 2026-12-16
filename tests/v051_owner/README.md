@@ -4,7 +4,7 @@
 python3 tests/v051_owner/run.py build/kova --report build/v051-owner.json
 ```
 
-用同一版本的编译器、标准库和运行库运行。需要 `TaskScope.poll` 和 `TaskMgr.pump`。驱动为七个正例执行 `check` 和 `run --sanitize=mem`，核对两组负例的 `check` 与 `build` 诊断，再在临时发行目录编译重入对照与变异程序。两个变体仅差一次回调返回后的版本检查。
+用同一版本的编译器、标准库和运行库运行。需要 `TaskScope.poll` 和 `TaskMgr.pump`。驱动为七个正例执行 `check` 和 `run --sanitize=mem`，核对两组负例的 `check` 与 `build` 诊断，用 `--opt=2` 编译双 worker 案例并运行 100 次，再在临时发行目录编译重入对照与变异程序。两个变体仅差一次回调返回后的版本检查。
 
 ## 使用约定
 
