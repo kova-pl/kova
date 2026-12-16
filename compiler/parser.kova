@@ -5923,6 +5923,10 @@ fn mutable_entry_signature(input_scope: InputScope, decl_scope: DeclScope, frame
     return buf_as_str(out)
 }
 
+fn emit_adapter_abi(emit_scope: EmitScope, report_scope: ReportScope, name: String, key: String) {
+    if key != "" { emit_line(emit_scope, report_scope, "ATTR fn " + name + " dyn_abi " + key) }
+}
+
 fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, declaration: i64, cgu_bodies: BmetaBodyIndex,
                          aspect_inner: bool, aspect_wrapper: bool) {
     let id: i64 = ivec_get(declaration, 0)
@@ -6015,8 +6019,12 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
     }
     if aspect_inner { emit_line(emit_scope, report_scope, "ATTR fn " + kir_name + " noinline") }
     else { emit_function_attributes(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, start < 0) }
+    // Mutating calls can resolve directly to a generated adapter without
+    // referencing the primary symbol. Both must guard the same contract.
+    let mut adapter_abi = ""
     if let Some(graph) = dyn_graph {
         let key = dyn_entry_abi(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, declaration_signature, graph, ivec_get(decl_table_of(decl_scope).fn_flags, id))
+        adapter_abi = key
         emit_line(emit_scope, report_scope, "ATTR fn " + kir_name + " dyn_abi " + key)
         // The import has no body to inspect. Its declared suspension
         // contract is bound into the dynamic ABI key above. Runtime and
@@ -6066,6 +6074,7 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
     // Mirror the provider's .$place entry for imported mut self calls.
     if place_receiver && start < 0 && metadata_declaration(token_buffer_of(input_scope), pos) && !is_extern_c(ivec_get(decl_table_of(decl_scope).fn_flags, id)) {
         let header = buf_as_str(signature)
+        emit_adapter_abi(emit_scope, report_scope, kir_name + ".$place", adapter_abi)
         emit_line(emit_scope, report_scope, "ATTR fn " + kir_name + ".$place borrow_mut_self")
         emit_line(emit_scope, report_scope, "IMPORT " + kir_name + ".$place" + str_slice(header, str_len("IMPORT ") + str_len(kir_name), str_len(header)))
     }
@@ -6074,6 +6083,7 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
         if mutable_value_parameter(decl_scope, id, n) { has_mut_entry = true }
     }
     if has_mut_entry && (sdk_import || (start < 0 && metadata_declaration(token_buffer_of(input_scope), pos))) {
+        emit_adapter_abi(emit_scope, report_scope, kir_name + ".$mut", adapter_abi)
         if place_receiver { emit_line(emit_scope, report_scope, "ATTR fn " + kir_name + ".$mut borrow_mut_self") }
         emit_line(emit_scope, report_scope, mutable_entry_signature(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, kir_name, true))
     }
@@ -6082,6 +6092,7 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
     if start < 0 && implementation != 0 && mutable_dyn_method(declaration_signature) {
         let owner = ivec_get(implementation, 2)
         if is_struct_type(decl_scope, owner) && metadata_declaration(token_buffer_of(input_scope), ivec_get(implementation, 0)) {
+            emit_adapter_abi(emit_scope, report_scope, name + ".$dyn_mut", adapter_abi)
             let shim = buf_new()
             buf_push_str(shim, f"IMPORT {name}.$dyn_mut {ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret_ty)} ref:struct:{dyn_wrapped_owner(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner)}")
             i = 1
@@ -6243,17 +6254,20 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
             emit_line(emit_scope, report_scope, block)
             emit_line(emit_scope, report_scope, "ENDFN")
             if mutable_receiver {
+                emit_adapter_abi(emit_scope, report_scope, name + ".$dyn_mut", adapter_abi)
                 emit_dyn_mut_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, name, ivec_get(implementation, 2), param_types, ret_ty, setup + body,
                     has_decl_flag(effect_mask(ivec_get(decl_table_of(decl_scope).fn_flags, id)), 1))
             }
             if place_receiver {
                 let header: String = buf_as_str(signature)
+                emit_adapter_abi(emit_scope, report_scope, kir_name + ".$place", adapter_abi)
                 emit_line(emit_scope, report_scope, "ATTR fn " + kir_name + ".$place borrow_mut_self")
                 emit_line(emit_scope, report_scope, "FN " + kir_name + ".$place" + str_slice(header, 3 + str_len(kir_name), str_len(header)))
                 emit_line(emit_scope, report_scope, cgu_helper_annotation(emit_scope) + block)
                 emit_line(emit_scope, report_scope, "ENDFN")
             }
             if has_mut_entry {
+                emit_adapter_abi(emit_scope, report_scope, kir_name + ".$mut", adapter_abi)
                 if place_receiver { emit_line(emit_scope, report_scope, "ATTR fn " + kir_name + ".$mut borrow_mut_self") }
                 if aspect_inner { emit_kir_location(input_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(decl_table_of(decl_scope).fn_positions, id)) }
                 emit_line(emit_scope, report_scope, mut_header)

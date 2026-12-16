@@ -277,6 +277,29 @@ class DynClients(unittest.TestCase):
         self.replace_nested(client, synchronous(COMPACT), synchronous(WIDE),
                             incompatible=(WIDE,))
 
+    def test_mut_entry_cannot_bypass_erased_layout(self):
+        def adapter(source):
+            return source.replace("pub fn make()", "pub fn make(mut count: i64)").replace(
+                "    return Compact", "    count += 1\n    return Compact").replace(
+                "    return Wide", "    count += 1\n    return Wide")
+
+        client = CLIENT.replace("fn main()", '@export("read_pair")\nfn read_pair()').replace(
+            "let value = make()", "let mut n = 0\n    let value = make(mut n)\n    assert_eq(n, 1)")
+        self.replace_nested(client, adapter(COMPACT), adapter(WIDE))
+
+    def test_place_entry_cannot_bypass_erased_layout(self):
+        def adapter(source):
+            head, rest = source.split("pub fn make()")
+            return (head + "pub struct Factory { pub count: i64 }\nimpl Factory {\n"
+                    "    pub fn make(mut self)" + rest.replace(
+                    "    return ", "    self.count += 1\n    return ") + "}\n")
+
+        client = CLIENT.replace("Source, make", "Source, Factory").replace(
+            "fn main()", '@export("read_pair")\nfn read_pair()').replace(
+            "let value = make()", "let mut source = Factory { count: 0 }\n"
+            "    let value = source.make()\n    assert_eq(source.count, 1)")
+        self.replace_nested(client, adapter(COMPACT), adapter(WIDE))
+
     def test_nested_object_replacement(self):
         # Keep exactly the client's .o after importing the initial provider.
         # Neither a source rebuild nor matching an updated .bmeta may hide
