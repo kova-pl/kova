@@ -1347,15 +1347,10 @@ fn bmeta_ensure_span_cache(input_scope: InputScope, index: BmetaBodyIndex, root:
     return slot
 }
 
-fn bmeta_shared_body_digest_cached(input_scope: InputScope, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
-    if index.track_stats != 0 { bmeta_stat_add(index, 0, 1) }
-    let slot = bmeta_ensure_span_cache(input_scope, index, root)
-    let root_digest = svec_get(index.span_src_digests, slot)
-    let deps = ivec_get(index.span_dep_lists, slot)
+fn bmeta_merge_root_digest(input_scope: InputScope, root: BmetaSharedBody, root_digest: String, deps: i64) -> String {
     let identity = package_name(input_scope, root.pos) + ":" + root.symbol
     let root_record = bmeta_quote(identity + ":" + root_digest)
     let dep_count = svec_len(deps)
-    if index.track_stats != 0 { bmeta_stat_add(index, 5, dep_count + 1) }
     let out = buf_new()
     let mut emitted_root = false
     let mut emitted_any = false
@@ -1378,6 +1373,20 @@ fn bmeta_shared_body_digest_cached(input_scope: InputScope, index: BmetaBodyInde
         buf_push_str(out, root_record)
     }
     return bmeta_fingerprint(buf_as_str(out))
+}
+
+@allow(W1210, reason: "Digest scratch scales with one shared body and is released after hashing")
+fn bmeta_shared_body_digest_cached(input_scope: InputScope, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
+    if index.track_stats != 0 { bmeta_stat_add(index, 0, 1) }
+    let slot = bmeta_ensure_span_cache(input_scope, index, root)
+    let root_digest = svec_get(index.span_src_digests, slot)
+    let deps = ivec_get(index.span_dep_lists, slot)
+    if index.track_stats != 0 { bmeta_stat_add(index, 5, svec_len(deps) + 1) }
+    let scratch = ArenaMgr.unbounded()
+    defer scratch.destroy()
+    return with (mem: scratch) {
+        scratch.evacuate(bmeta_merge_root_digest(input_scope, root, root_digest, deps))
+    }
 }
 
 @allow(W1210, reason: "Digest scratch scales with one shared body and is released after hashing")
