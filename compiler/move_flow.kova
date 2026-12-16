@@ -396,13 +396,18 @@ fn linear_obligation(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     return 0
 }
 
-fn operand_binding(frame_scope: FrameScope, operand: String, allow_field: bool) -> i64 {
+fn operand_root_offset(operand: String) -> i64 {
     let mut start = 0
-    while allow_field {
+    while true {
         if str_eq(str_slice(operand, start, start + 7), "(field ") { start += 7 }
         else if str_eq(str_slice(operand, start, start + 11), "(ARRAY_GET ") { start += 11 }
         else { break }
     }
+    return start
+}
+
+fn operand_binding(frame_scope: FrameScope, operand: String, allow_field: bool) -> i64 {
+    let mut start = if allow_field { operand_root_offset(operand) } else { 0 }
     let addressed = str_eq(str_slice(operand, start, start + 11), "(un * (var ")
     if addressed { start += 6 }
     if !str_eq(str_slice(operand, start, start + 5), "(var ") { return -1 }
@@ -668,9 +673,23 @@ fn flow_observe_tag(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     }
 }
 
+// Indexing through a slice grants access, never ownership of the slot.
+// Keep this distinction across nested projections: a projected field has
+// no local binding whose ordinary move flag could disarm the owner's drop.
+fn projected_slice_slot(value: String) -> bool {
+    let start = operand_root_offset(value)
+    return start > 0 && str_slice(value, start, start + 12) == "(SLICE_BYTE "
+}
+
 fn flow_value_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64, use: i64) {
     if body_frame_of(frame_scope).guard_depth > 0 && (use == 2 || (use == 9 && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845", "match guard cannot consume a borrowed value")
+        return
+    }
+    if (use == 2 || use == 8 || use == 9) && ty >= first_aggregate_type() &&
+        projected_slice_slot(value) && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713",
+            "cannot extract an owned field from a slice; remove the element from its owner first")
         return
     }
     if explicit_move(input_scope, pos) {
