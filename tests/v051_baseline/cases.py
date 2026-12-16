@@ -141,3 +141,78 @@ fn main() -> i64 {
 }
 """, output=("updated 42",)),
 ]
+
+# All four bounds have the same forwarding shape. No hand-written marker trait
+# could exercise the compiler's structural capability rules for i64.
+for capability in ("Copy", "Clone", "Send", "Sync"):
+    prefix = f"fn require[T: {capability}](move x: T) -> T {{ return move x }}\n"
+    for visibility in ("private", "public"):
+        export = "pub " if visibility == "public" else ""
+        CASES.append(Case(
+            f"missing_{capability}_{visibility}",
+            prefix + export + """fn relay[T](move x: T) -> T {
+    return require(move x)
+}
+fn main() -> i64 { return 42 }
+""", ("return require", rf"\b{capability}\b")))
+    CASES.append(Case(
+        f"explicit_{capability}",
+        prefix + f"fn relay[T: {capability}](move x: T) -> T {{ return require(move x) }}\n"
+        "fn main() -> i64 { return relay[i64](42) }\n"))
+
+LIBRARY = """package v051.lib
+pub trait Read { fn read(self) -> i64 }
+pub fn apply_read[T: Read](x: T) -> i64 { return x.read() }
+"""
+CONDITIONAL = """trait Read { fn read(self) -> i64 }
+struct Wrapper[T] { item: T }
+impl[T: Read] Read for Wrapper[T] {
+    fn read(self) -> i64 { return self.item.read() }
+}
+struct Reading { n: i64 }
+struct Opaque { n: i64 }
+impl Read for Reading { fn read(self) -> i64 { return self.n } }
+"""
+ASSOCIATED = """trait Source {
+    type Item
+    fn read(self) -> Self.Item
+}
+struct Slot { n: i64 }
+impl Source for Slot {
+    type Item = i64
+    fn read(self) -> i64 { return self.n }
+}
+"""
+
+CASES += [
+    Case("cross_package", """package v051.main
+import lib
+struct Reading { n: i64 }
+impl Read for Reading { fn read(self) -> i64 { return self.n } }
+fn relay[T: Read](x: T) -> i64 { return apply_read(x) }
+fn main() -> i64 { return relay(Reading { n: 42 }) }
+""", library=LIBRARY),
+    Case("cross_package_missing", """package v051.main
+import lib
+fn relay[T](x: T) -> i64 { return apply_read(x) }
+fn main() -> i64 { return 42 }
+""", ("apply_read", "bound.*Read"), library=LIBRARY),
+    Case("conditional_impl", CONDITIONAL + """
+fn main() -> i64 {
+    let x = Wrapper[Reading] { item: Reading { n: 42 } }
+    return x.read()
+}
+"""),
+    Case("conditional_impl_missing", CONDITIONAL + """
+fn relay[T](x: Wrapper[T]) -> i64 { return x.read() }
+fn main() -> i64 { return 42 }
+""", ("return x.read()", r"\bRead\b")),
+    Case("associated_type", ASSOCIATED + """
+fn read(slot: dyn Source[Item = i64]) -> i64 { return slot.read() }
+fn main() -> i64 { return read(Slot { n: 42 }) }
+"""),
+    Case("associated_type_mismatch", ASSOCIATED + """
+fn read(slot: dyn Source[Item = bool]) -> bool { return slot.read() }
+fn main() -> i64 { return if read(Slot { n: 42 }) { 42 } else { 1 } }
+""", ("read(Slot", "associated binding")),
+]
