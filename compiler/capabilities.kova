@@ -136,6 +136,48 @@ fn quota_send_layout(decl_scope: DeclScope, emit_scope: EmitScope, ty: i64, name
         quota_member(entry, 2, "issued_seq", "u64", true)
 }
 
+// A flight publishes a copied result to each follower. Authenticate the
+// handle layout before checking the result capability. The gate protects
+// interior mutation, not destruction. All users must join before destroy.
+fn gated_sdk_struct(input_scope: InputScope, decl_scope: DeclScope, ty: i64, pkg: String, name: String) -> bool {
+    return aggregate_kind(decl_scope, ty) == AGG_STRUCT &&
+        declaration_in_package(input_scope, decl_scope, ty, pkg, name) &&
+        bundled_effect_declaration(input_scope, ivec_get(aggregate_entry(decl_scope, ty), 0))
+}
+
+fn gated_send_layout(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, ty: i64, once: bool) -> bool {
+    let entry = aggregate_entry(decl_scope, ty)
+    let count = if once { 2 } else { 6 }
+    let args = aggregate_arguments(decl_scope, ty)
+    if aggregate_kind(decl_scope, ty) != AGG_STRUCT || has_decl_flag(ivec_get(entry, 7), 4) ||
+        lookup_trait_impl(decl_scope, builtin_drop_trait(helper_needs_of(emit_scope)), ty) != 0 ||
+        ivec_len(args) != (if once { 0 } else { 1 }) ||
+        ivec_len(ivec_get(entry, 3)) != count || ivec_len(ivec_get(entry, 8)) != count { return false }
+    for i in 0..count {
+        if has_decl_flag(ivec_get(ivec_get(entry, 8), i), 16) { return false }
+        let field = type_component(decl_scope, ty, i)
+        if i == 0 {
+            if !gated_sdk_struct(input_scope, decl_scope, field, "std.internal.sync", "CoMutex") { return false }
+            continue
+        }
+        if !gated_sdk_struct(input_scope, decl_scope, field, "std.sync", "LockSlot") { return false }
+        let slot = aggregate_arguments(decl_scope, field)
+        if ivec_len(slot) != 1 { return false }
+        let stored = ivec_get(slot, 0)
+        if once { return stored == scalar_type("i64") }
+        if i == 5 {
+            if !gated_sdk_struct(input_scope, decl_scope, stored, "std.collections", "HashMap") { return false }
+            let map = aggregate_arguments(decl_scope, stored)
+            return ivec_len(map) == 2 && ivec_get(map, 0) == TY_STRING && ivec_get(map, 1) == scalar_type("i64")
+        }
+        if !gated_sdk_struct(input_scope, decl_scope, stored, "std.collections", "Vec") { return false }
+        let vector = aggregate_arguments(decl_scope, stored)
+        let expected = if i == 3 { ivec_get(args, 0) } else { scalar_type("i64") }
+        if ivec_len(vector) != 1 || ivec_get(vector, 0) != expected { return false }
+    }
+    return false
+}
+
 fn explicit_clone_method(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
     let table = decl_table_of(decl_scope)
     let id = lookup_fn(table, method_name(input_scope, decl_scope, ty, "clone"))
@@ -242,12 +284,17 @@ fn prove_capability_shape(input_scope: InputScope, decl_scope: DeclScope, frame_
         if (bound == CAP_BOUND_SEND || bound == CAP_BOUND_SYNC) && package_name(input_scope, pos) == "std.sync" {
             if !bundled_effect_declaration(input_scope, pos) { return false }
             let name = aggregate_base_name(input_scope, decl_scope, ty)
-            if bound == CAP_BOUND_SEND && (name == "PermitPool" || name == "PermitLease" ||
-                name == "ByteReservation" || name == "ByteBoundedChannel") {
-                if !quota_send_layout(decl_scope, emit_scope, ty, name) { return false }
-                if name != "ByteBoundedChannel" { return true }
-                // Nodes are raw copies. Undrained payloads are freed without
-                // running a destructor, and may not borrow external storage.
+            if bound == CAP_BOUND_SEND && (name == "Once" || name == "SingleFlight" ||
+                name == "PermitPool" || name == "PermitLease" || name == "ByteReservation" || name == "ByteBoundedChannel") {
+                if name == "Once" || name == "SingleFlight" {
+                    if !gated_send_layout(input_scope, decl_scope, emit_scope, ty, name == "Once") { return false }
+                    if name == "Once" { return true }
+                } else {
+                    if !quota_send_layout(decl_scope, emit_scope, ty, name) { return false }
+                    if name != "ByteBoundedChannel" { return true }
+                }
+                // Both undrained byte-channel nodes and follower copies
+                // require independent, dropless, transferable payloads.
                 let payload = ivec_get(aggregate_arguments(decl_scope, ty), 0)
                 if is_impl_pattern(decl_scope, payload) ||
                     type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, payload) ||
