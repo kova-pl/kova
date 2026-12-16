@@ -1,6 +1,6 @@
 package rt.fs.dir
 
-import rt.fs.beneath.{DIRECTORY, close_fd, open_child}
+import rt.fs.beneath.{DIRECTORY, READ, close_fd, open_child}
 import rt.fs.root.{acquire_handle, release_handle}
 import rt.fs.views.{
     FS_READ, LIMIT, OK, OTHER, c_path, calloc, free, keel_cap_require, load, malloc, memcpy,
@@ -11,7 +11,7 @@ import rt.fs.walk.{walk, walk_close}
 @no_suspend
 extern "C" fn keel_pal_fs_callback_slot() -> usize
 @no_suspend
-extern "C" fn keel_pal_fs_scan(fd: i64) -> usize
+extern "C" fn keel_pal_fs_scan_borrowed(fd: i64) -> usize
 @no_suspend
 extern "C" fn keel_pal_fs_scan_next(cursor: usize, kind: usize) -> usize
 @no_suspend
@@ -82,7 +82,12 @@ pub fn destroy_names(list: usize) {
 }
 
 pub fn scan_names(fd: i64, limit: usize) -> i64 {
-    let cursor = unsafe { keel_pal_fs_scan(fd) }
+    // Windows restarts enumeration on the readable handle for each snapshot.
+    // POSIX still opens an independent descriptor for fdopendir.
+    return collect_names(unsafe { keel_pal_fs_scan_borrowed(fd) }, limit)
+}
+
+fn collect_names(cursor: usize, limit: usize) -> i64 {
     if cursor == 0 { return -builtin.to[i64](OTHER) }
     defer unsafe { keel_pal_fs_scan_close(cursor) }
     let list = unsafe { calloc(1, builtin.lossy_to[usize](sizeof[Names]())) }
@@ -133,7 +138,7 @@ pub fn read_dir(id: i64, path: usize) -> usize {
     defer release_handle(fs)
     let location = walk(fs, c_path(path), false, false) catch { return empty_cstr() }
     defer walk_close(location)
-    let fd = open_child(location.root, location.parent, location.relative, location.leaf, location.leaf, DIRECTORY)
+    let fd = open_child(location.root, location.parent, location.relative, location.leaf, location.leaf, DIRECTORY | READ)
     if fd < 0 { return empty_cstr() }
     defer close_fd(fd)
     let listed = scan_names(fd, 0xffffffffffffffff)

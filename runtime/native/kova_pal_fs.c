@@ -148,6 +148,10 @@ uintptr_t keel_pal_fs_scan(int64_t file) {
     if (!dir) close(fd);
     return (uintptr_t)dir;
 }
+uintptr_t keel_pal_fs_scan_borrowed(int64_t file) {
+    /* fdopendir takes ownership, so keep using a separate descriptor. */
+    return keel_pal_fs_scan(file);
+}
 const char *keel_pal_fs_scan_next(uintptr_t cursor, int *kind) {
     errno = 0;
     DIR *dir = (DIR*)cursor;
@@ -252,7 +256,7 @@ static int64_t nt_child(int64_t parent, const char *name, uint32_t mode, ULONG d
         .ObjectName = &relative, .Attributes = 0x1040};
     ULONG sharing = (mode & (PAL_FS_DIR | PAL_FS_LOCK)) ? DIR_SHARE : ALL_SHARE;
     ACCESS_MASK access = SYNCHRONIZE | FILE_READ_ATTRIBUTES;
-    if (mode & PAL_FS_READ) access |= FILE_READ_DATA;
+    if (mode & PAL_FS_READ) access |= (mode & PAL_FS_DIR) ? FILE_LIST_DIRECTORY : FILE_READ_DATA;
     if (mode & PAL_FS_DIR) access |= FILE_TRAVERSE;
     if (mode & PAL_FS_WRITE) access |= FILE_WRITE_DATA | FILE_APPEND_DATA;
     if (mode & (PAL_FS_EXCLUSIVE | PAL_FS_DELETE)) access |= DELETE | FILE_WRITE_ATTRIBUTES;
@@ -269,8 +273,9 @@ static int64_t nt_child(int64_t parent, const char *name, uint32_t mode, ULONG d
 
 int64_t keel_pal_fs_open_child(int64_t parent, const char *name, uint32_t mode) {
     if (name[0] == '.' && name[1] == '\0') {
-        HANDLE file = ReOpenFile(HANDLE_OF(parent), FILE_LIST_DIRECTORY, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
-        return file == INVALID_HANDLE_VALUE ? -keel_pal_fs_errno() : (int64_t)(intptr_t)file;
+        // An empty NT relative name reopens the pinned directory itself. A stream
+        // needs both FILE_READ_ATTRIBUTES for stat and FILE_LIST_DIRECTORY for scans.
+        return nt_child(parent, "", PAL_FS_DIR | PAL_FS_READ, 1);
     }
     return nt_child(parent, name, mode, mode & PAL_FS_EXCLUSIVE ? 2 : mode & PAL_FS_CREATE ? 3 : 1);
 }
@@ -386,19 +391,32 @@ bool keel_pal_fs_entropy(void *bytes, size_t size) {
 typedef struct {
     HANDLE file;
     FILE_INFO_BY_HANDLE_CLASS query;
+    bool borrowed;
     size_t next;
     char name[1024];
     _Alignas(FILE_ID_BOTH_DIR_INFO) unsigned char data[16384];
 } scan_t;
 
-uintptr_t keel_pal_fs_scan(int64_t fd) {
+static uintptr_t start_scan(HANDLE file, bool borrowed) {
+    if (file == INVALID_HANDLE_VALUE) return 0;
     scan_t *scan = calloc(1, sizeof(*scan));
-    if (!scan) return 0;
-    scan->file = ReOpenFile(HANDLE_OF(fd), FILE_LIST_DIRECTORY, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
+    if (!scan) {
+        if (!borrowed) CloseHandle(file);
+        return 0;
+    }
+    scan->file = file;
+    scan->borrowed = borrowed;
     scan->query = FileIdBothDirectoryRestartInfo;
-    if (scan->file != INVALID_HANDLE_VALUE) return (uintptr_t)scan;
-    free(scan);
-    return 0;
+    return (uintptr_t)scan;
+}
+
+uintptr_t keel_pal_fs_scan_borrowed(int64_t fd) {
+    return start_scan(HANDLE_OF(fd), true);
+}
+
+uintptr_t keel_pal_fs_scan(int64_t fd) {
+    HANDLE file = ReOpenFile(HANDLE_OF(fd), FILE_LIST_DIRECTORY, DIR_SHARE, FILE_FLAG_BACKUP_SEMANTICS);
+    return start_scan(file, false);
 }
 
 const char *keel_pal_fs_scan_next(uintptr_t cursor, int *kind) {
@@ -423,7 +441,7 @@ const char *keel_pal_fs_scan_next(uintptr_t cursor, int *kind) {
 
 void keel_pal_fs_scan_close(uintptr_t cursor) {
     scan_t *scan = (scan_t*)cursor;
-    CloseHandle(scan->file);
+    if (!scan->borrowed) CloseHandle(scan->file);
     free(scan);
 }
 int keel_pal_fs_lock(int64_t fd, int kind) {
