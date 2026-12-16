@@ -68,4 +68,16 @@
 ## Stage Ledger
 | Stage | Status | Commit | Summary |
 |---|---|---|---|
-| M12.1a | Done | (this commit) | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |
+| M12.1a | Done | `c966a10d7` |
+| M12.1b | Done | (this commit) | Memoized snapshot-scoped `BmetaBodyIndex` span/dep digests (-96.9% scans & source hashes, 0 parity drift). | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |
+
+
+### M12.1b Results — Snapshot-Scoped `BmetaBodyIndex` Digest Memoization
+- **Parity**: `KOVA_BMETA_VERIFY_PARITY=1` passed with 0 mismatches across all 768 generic roots on Workload C.
+- **Work reduction (`KOVA_BMETA_STATS=1`, Workload C)**: `candidate_scans` `384 -> 12` (-96.9%), `unique_deps` `384 -> 12` (-96.9%), `source_hashes` `1152 -> 36` (-96.9%), `cache_hits` `0 -> 744` (96.9%).
+- **Disable / Parity switches**: `KOVA_BMETA_LEGACY_DIGEST=1` (disable), `KOVA_BMETA_VERIFY_PARITY=1` (dual-compute assert).
+
+| Workload | First (ms, base -> cand) | No-op (ms) | Private (ms) | Sema+KIR (ms) |
+|---|---:|---:|---:|---:|
+| C_debug | 2862.4 -> 2624.1 | 1327.4 -> 1406.3 | 1473.2 -> 1537.3 | 0.0 -> 0.0 |
+| C_release | 2852.2 -> 2776.2 | 1210.0 -> 1231.1 | 1339.4 -> 1414.6 | 0.0 -> 0.0 |
