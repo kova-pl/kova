@@ -6,7 +6,10 @@ package compiler.storage
 import std.bytes.{BytesErr}
 import std.internal.rt
 import std.mem.buffer.{buffer_copy, buffer_slice}
-import std.encoding.{ByteString}
+import std.encoding.{ByteString, hex_decode}
+import std.crypto.{sha256_hex_bytes}
+import storage
+import vec.{DomainVec}
 
 extern "C" fn keel_bytes_create(capacity: i64) -> i64
 extern "C" fn keel_bytes_create_owned(capacity: i64) -> i64
@@ -217,4 +220,95 @@ pub fn domain_byte_string(data: DomainBytes) -> ByteString {
     let address = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
     let [..bytes] = buffer_slice[u8](address, data.len())
     return ByteString.from_slice(bytes)
+}
+
+// Compiler-only, process-local checksums. The native path borrows storage
+// synchronously and never exposes addresses beyond the hash call.
+@cfg(target_os: "windows")
+extern "C" fn BCryptHash(algorithm: i64, secret: i64, secret_size: u32,
+    input: *const u8, input_size: u32, output: *mut u8, output_size: u32) -> i32
+
+@cfg(target_os: "macos")
+extern "C" fn CC_SHA256(data: *const u8, length: u32, output: *mut u8) -> *mut u8
+
+@cfg(target_os: "linux")
+extern "C" fn keel_host_sha256(data: *const u8, length: u32, output: *mut u8) -> *mut u8
+
+@cfg(target_os: "windows")
+fn domain_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
+    // BCRYPT_SHA256_ALG_HANDLE is a predefined Windows algorithm handle.
+    return unsafe { BCryptHash(0x41, 0, 0, data, size, output, 32) } == 0
+}
+
+@cfg(target_os: "macos")
+fn domain_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
+    return unsafe { builtin.addr(CC_SHA256(data, size, output)) } != 0
+}
+
+@cfg(target_os: "linux")
+fn domain_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
+    return unsafe { builtin.addr(keel_host_sha256(data, size, output)) } != 0
+}
+
+@cfg(target_family: "wasm")
+fn domain_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
+    let source = builtin.lossy_to[i64](builtin.addr(data))
+    let [..bytes] = buffer_slice[u8](source, builtin.to[i64](size))
+    let digest = hex_decode(sha256_hex_bytes(ByteString.from_slice(bytes))) catch { return false }
+    let target = builtin.lossy_to[i64](builtin.addr(output))
+    for i in 0..32 {
+        let byte = digest.at(i) ?? { return false }
+        unsafe { ptr_store[u8](target, i, byte) }
+    }
+    return true
+}
+
+// The caller owns the returned 32-byte digest.
+pub fn domain_sha256(input: DomainBytes) -> Option[DomainBytes] {
+    if input.len() > 4294967295 { return None }
+    let digest = DomainBytes.try_with_capacity(32) catch { return None }
+    let data = unsafe { builtin.ptr_cast[*const u8](input.as_mut_ptr()) }
+    if !domain_hash_into(data, builtin.truncate[u32](input.len()), digest.as_mut_ptr()) {
+        digest.drop()
+        return None
+    }
+    digest.set_len(32)
+    return Some(digest)
+}
+
+// The caller frames the ordered sections by their lengths, including empty
+// sections. Split independently of capacity and alignment, below the u32 ABI
+// limit. No copies of the input and no zero-length dereference.
+fn domain_hash_chunks(frame: DomainBytes, address: usize, length: i64) -> bool {
+    if length < 0 || (length != 0 && address == 0) { return false }
+    let mut offset = 0
+    while offset < length {
+        let remaining = length - offset
+        let size = if remaining < 16777216 { remaining } else { 16777216 }
+        frame.reserve(32) catch { return false }
+        let end = frame.len()
+        let input = unsafe { ptr.from_addr[*const u8](address + builtin.lossy_to[usize](offset)) }
+        let out = unsafe { ptr.from_addr[*mut u8](builtin.addr(frame.as_mut_ptr()) + builtin.lossy_to[usize](end)) }
+        if !domain_hash_into(input, builtin.truncate[u32](size), out) { return false }
+        frame.set_len(end + 32)
+        offset += size
+    }
+    return true
+}
+
+pub fn domain_hash_prefix(frame: DomainBytes, bytes: DomainBytes, length: i64) -> bool {
+    if bytes.runtime_handle() == frame.runtime_handle() || length < 0 || length > bytes.len() { return false }
+    if length == 0 { return true }
+    return domain_hash_chunks(frame, builtin.addr(bytes.as_mut_ptr()), length)
+}
+
+// Only for fixed-width rows with no interior padding. Reject tail padding
+// and arithmetic overflow before accessing the initialized prefix.
+pub fn domain_hash_rows[T](frame: DomainBytes, rows: DomainVec[T], width: i64) -> bool {
+    if width <= 0 || sizeof[T]() != width || domain_contiguous_stride[T]() != width { return false }
+    let count = rows.len()
+    if count == 0 { return true }
+    if count < 0 || count > 9223372036854775807 / width { return false }
+    let address = unsafe { keel_typed_buf_data(rows.handle) }
+    return domain_hash_chunks(frame, builtin.lossy_to[usize](address), count * width)
 }

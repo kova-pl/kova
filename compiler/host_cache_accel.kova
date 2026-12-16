@@ -6,7 +6,7 @@ import runtime_abi
 import opt.input_discovery_index.{InputFileStamp, input_native_directory_stamp, input_native_file_stamp}
 import opt.sema_used_symbols_cutoff.{sema_exports_agree}
 import opt.std_kbm3_bundle.{StdKbm3Export, encode_std_kbm3}
-import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string, domain_sha256}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import std.crypto.{blake3_hex_bytes, sha256_hex_bytes}
@@ -22,40 +22,9 @@ const HCA_STD_LIMIT: i64 = 16777216
 
 pub fn hca_enabled(setting: String) -> bool { return setting != "0" }
 
-@cfg(target_os: "windows")
-extern "C" fn BCryptHash(algorithm: i64, secret: i64, secret_size: u32,
-    input: *const u8, input_size: u32, output: *mut u8, output_size: u32) -> i32
-
-@cfg(target_os: "macos")
-extern "C" fn CC_SHA256(data: *const u8, length: u32, output: *mut u8) -> *mut u8
-
-@cfg(target_os: "linux")
-extern "C" fn keel_host_sha256(data: *const u8, length: u32, output: *mut u8) -> *mut u8
-
-@cfg(target_os: "windows")
-fn hca_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
-    // BCRYPT_SHA256_ALG_HANDLE is a predefined Windows algorithm handle.
-    return unsafe { BCryptHash(0x41, 0, 0, data, size, output, 32) } == 0
-}
-
-@cfg(target_os: "macos")
-fn hca_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
-    return unsafe { builtin.addr(CC_SHA256(data, size, output)) } != 0
-}
-
-@cfg(target_os: "linux")
-fn hca_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
-    return unsafe { builtin.addr(keel_host_sha256(data, size, output)) } != 0
-}
-
 fn hca_native_sha256(input: DomainBytes) -> Option[String] {
-    if input.len() > 4294967295 { return None }
-    let mut digest = DomainBytes.try_with_capacity(32) catch { return None }
+    let Some(digest) = domain_sha256(input) else { return None }
     defer digest.drop()
-    // The synchronous hash call consumes the initialized prefix before any resize.
-    let data = unsafe { builtin.ptr_cast[*const u8](input.as_mut_ptr()) }
-    if !hca_hash_into(data, builtin.lossy_to[u32](input.len()), digest.as_mut_ptr()) { return None }
-    digest.set_len(32)
     return Some(hex_encode_bytes(domain_byte_string(digest)))
 }
 
