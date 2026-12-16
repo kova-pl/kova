@@ -302,9 +302,7 @@ fn flow_binding_event_with_ownership(input_scope: InputScope, decl_scope: DeclSc
             return
         }
     }
-    if op == 1 {
-        flow_capture_read(graph, id, binding)
-    } else if op == 2 || op == 3 || op == 10 {
+    if op == 2 || op == 3 || op == 10 {
         let tracked: i64 = ivec_get(graph, 2)
         let mut obligation: i64 = 0
         if op == 3 || op == 10 {
@@ -328,6 +326,7 @@ fn flow_binding_event_with_ownership(input_scope: InputScope, decl_scope: DeclSc
         }
     }
     let node = flow_node(graph, operation, binding, pos)
+    if op == 1 { flow_capture_read(graph, id, binding, ivec_get(ivec_get(graph, 0), node)) }
     if operation == 3 && !owns_value && lint_flow_active(frame_scope, report_scope) {
         // A match guard can read the payload before the arm acquires it.
         let _borrowed = ivec_push(ivec_get(ivec_get(graph, 0), node), 1)
@@ -592,7 +591,8 @@ fn flow_project_move(frame_scope: FrameScope, binding: i64, operand: String) {
     if current < 0 { return }
     let target = ivec_get(nodes, current)
     let owner = ivec_get(local_table_of(frame_scope).var_positions, binding)
-    if ivec_get(target, 0) != 2 || ivec_get(target, 1) != owner { return }
+    let op = ivec_get(target, 0)
+    if (op != 2 && op != 4) || ivec_get(target, 1) != owner { return }
     let mut i = current
     while i > 0 {
         i -= 1
@@ -600,6 +600,12 @@ fn flow_project_move(frame_scope: FrameScope, binding: i64, operand: String) {
         if ivec_get(source, 0) != 1 || ivec_get(source, 1) != owner || ivec_len(source) != 6 { continue }
         if svec_get(ivec_get(source, 5), 0) != operand { continue }
         let path = flow_field_path(source)
+        if op == 4 {
+            // A live cleanup protects the whole owner until both projections
+            // are known. A disjoint field then follows ordinary move rules.
+            if flow_defer_overlaps(graph, owner, path) { return }
+            ivec_set(target, 0, 2)
+        }
         let _path = ivec_push(target, path)
         let _read_position = ivec_push(target, ivec_get(source, 2))
         let fields = ivec_get(graph, 19)
@@ -740,15 +746,39 @@ fn flow_defer_count(frame_scope: FrameScope) -> i64 {
     return ivec_get(move_graph_of(frame_scope).move_flow, 6)
 }
 
-fn flow_capture_read(graph: i64, id: i64, binding: i64) {
+fn flow_capture_read(graph: i64, id: i64, binding: i64, read: i64) {
     let mut capture: i64 = ivec_get(graph, 7)
     while capture != 0 {
         let refs: i64 = ivec_get(capture, 3)
-        if id < ivec_get(capture, 4) && !contains_number(refs, binding) {
-            let _read: i64 = ivec_push(refs, binding)
+        if id < ivec_get(capture, 4) {
+            if !contains_number(refs, binding) { let _read = ivec_push(refs, binding) }
+            // Keep the detached graph's read node, not a copy of its path.
+            // Member resolution extends the node after the root is parsed.
+            let places = ivec_get(capture, 10)
+            let _owner = ivec_push(places, binding)
+            let _node = ivec_push(places, read)
         }
         capture = ivec_get(capture, 5)
     }
+}
+
+fn flow_defer_overlaps(graph: i64, binding: i64, moved: i64) -> bool {
+    let cleanups = ivec_get(graph, 5)
+    for i in 0..ivec_get(graph, 6) {
+        let places = ivec_get(ivec_get(cleanups, i), 10)
+        let mut j = 0
+        while j < ivec_len(places) {
+            if ivec_get(places, j) == binding {
+                let read = ivec_get(places, j + 1)
+                // Writes and unresolved projections protect the entire place.
+                if read == 0 { return true }
+                let path = flow_field_path(read)
+                if flow_field_prefix(path, moved) || flow_field_prefix(moved, path) { return true }
+            }
+            j += 2
+        }
+    }
+    return false
 }
 
 fn flow_defer_reads(graph: i64, binding: i64) -> bool {
@@ -782,6 +812,7 @@ fn flow_defer_start(frame_scope: FrameScope, origin: i64) -> i64 {
     let _loop: i64 = ivec_push(cleanup, ivec_get(graph, 4))
     let _on_error = ivec_push(cleanup, 0)
     let _origin = ivec_push(cleanup, origin)
+    let _places = ivec_push(cleanup, ivec_new())
     ivec_set(graph, 7, cleanup)
     ivec_set(graph, 4, 0)
     flow_select(move_graph_of(frame_scope), entry)
@@ -818,7 +849,7 @@ fn flow_defer_is_error_only(cleanup: i64) -> bool {
 fn flow_capture_assignment(frame_scope: FrameScope, id: i64) {
     let graph = move_graph_of(frame_scope).move_flow
     if graph != 0 && id >= 0 {
-        flow_capture_read(graph, id, ivec_get(local_table_of(frame_scope).var_positions, id))
+        flow_capture_read(graph, id, ivec_get(local_table_of(frame_scope).var_positions, id), 0)
     }
 }
 
