@@ -506,6 +506,26 @@ void keel_sim_chaos_checkpoint(unsigned points) {
 
 int64_t keel_vthread_worker_index(void) { return current_worker ? (int64_t)current_worker->index : -1; }
 
+/* Local scheduler diagnostics. Only its running task can inspect a suspended
+ * sibling. Hold admission while looking up the lease, excluding unpublished
+ * reservations (their records may already be recycling during abort). */
+int32_t keel_sched_local_freeze_pin_depth(uint64_t task_id) {
+    ready_task_t* current = current_ready_task();
+    if (!current || !current->sched->local_obs || !task_id) return -1;
+    ready_sched_t* sched = current->sched;
+    int32_t depth = -1;
+    keel_os_mutex_lock(&sched->admission.gate);
+    for (ready_task_t* t = sched->active; t; t = t->active_next) {
+        if (t->task_id == task_id && t->obs_owner) {
+            depth = keel_exec_freeze_pin_depth(t->rec);
+            break;
+        }
+    }
+    keel_os_mutex_unlock(&sched->admission.gate);
+    return depth;
+}
+
+
 bool kova_sched_admission_init(admission_t* admission, size_t max_tasks) {
     admission->slots.lanes[KEEL_ADMISSION_NORMAL].limit = max_tasks ? max_tasks : KEEL_SCHED_DEFAULT_MAX_TASKS;
     for (unsigned i = 1; i < KEEL_ADMISSION_LANES; ++i) admission->slots.lanes[i].limit = 1;
