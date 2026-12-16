@@ -3,6 +3,7 @@ package kova_stage1
 import state
 import stage1.storage.map.{DomainSet}
 import kinds
+import hir_modal
 import runtime_abi
 import stage1.hir_facts.fact_contract.{
     TypeCapabilityFlagsV2, fact_capability_grant, FACT_VALUE_COPY, FACT_VALUE_CLONE,
@@ -98,6 +99,12 @@ fn prove_capability_shape(input_scope: InputScope, decl_scope: DeclScope, frame_
         let bounds = generic_definition_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0))
         return generic_bound_includes(decl_scope, bounds, bound, ivec_new())
     }
+    // A frozen reference may cross only if readers may share its target.
+    // Lifetime and manager escape remain independent obligations.
+    if kind == AGG_REF && (bound == CAP_BOUND_SEND || bound == CAP_BOUND_SYNC) {
+        if managed_ref_kind(decl_scope, ty) != HIR_REF_FROZEN { return false }
+        return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), CAP_BOUND_SYNC, path, completed)
+    }
     if kind == AGG_SLICE {
         if slice_is_mutable(decl_scope, ty) { return false }
         if bound == CAP_BOUND_COPY || bound == CAP_BOUND_CLONE { return true }
@@ -130,6 +137,19 @@ fn prove_capability_shape(input_scope: InputScope, decl_scope: DeclScope, frame_
         if bound == CAP_BOUND_SEND || bound == CAP_BOUND_SYNC {
             let flags = ivec_get(entry, 7)
             if has_decl_flag(flags, DECL_THREAD_BOUND) || has_decl_flag(flags, DECL_SYNC_LOCK_GUARD) { return false }
+        }
+        // Handle layout alone proves nothing. Match only authenticated SDK
+        // declarations, and check the payload even if stored behind an ID.
+        if (bound == CAP_BOUND_SEND || bound == CAP_BOUND_SYNC) && package_name(input_scope, pos) == "std.sync" {
+            if !bundled_effect_declaration(input_scope, pos) { return false }
+            let name = aggregate_base_name(input_scope, decl_scope, ty)
+            if name == "Completion" || name == "Semaphore" || name == "WaitGroup" { return true }
+            if name == "Channel" || name == "Oneshot" || name == "Mutex" {
+                let args = aggregate_arguments(decl_scope, ty)
+                if ivec_len(args) != 1 { return false }
+                return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(args, 0), CAP_BOUND_SEND, next, completed)
+            }
+            return false
         }
         if capability_identity_handle(input_scope, decl_scope, ty) {
             return bound == CAP_BOUND_COPY || bound == CAP_BOUND_CLONE

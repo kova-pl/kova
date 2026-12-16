@@ -3,6 +3,7 @@ package kova_stage1
 import runtime_abi
 import state
 import aggregates
+import capabilities
 
 fn is_std_channel(input_scope: InputScope, decl_scope: DeclScope, ty: i64, name: String) -> bool {
     return aggregate_kind(decl_scope, ty) == 1 && str_eq(aggregate_base_name(input_scope, decl_scope, ty), name) &&
@@ -52,6 +53,18 @@ fn channel_send_operand(input_scope: InputScope, decl_scope: DeclScope, owner: i
         is_std_channel(input_scope, decl_scope, owner, "Oneshot") || is_std_channel(input_scope, decl_scope, owner, "Watch") ||
         declaration_in_package(input_scope, decl_scope, owner, "std.sync.broadcast", "Broadcast")) { return 1 }
     return -1
+}
+
+// Check the destination as well as the operand. Coercion may erase a
+// concrete payload to dyn, whose vtable does not promise Send.
+fn check_sent_value(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, actual: i64, expected: i64) {
+    let target = if expected >= 0 { expected } else { actual }
+    if target < 0 { return }
+    if !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, target, CAP_BOUND_SEND) ||
+        (actual >= 0 && actual != target && !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, actual, CAP_BOUND_SEND)) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0905",
+            "task transfer of `" + type_name(input_scope, decl_scope, target) + "` requires Send. Shared reads require Sync.")
+    }
 }
 
 fn check_channel_transfer(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, element: i64, value: String) {

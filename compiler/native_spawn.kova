@@ -7,6 +7,8 @@ import move_flow
 import hir_frontend
 import kinds
 import native_cleanup
+import capabilities
+import annotation_effects
 
 fn task_spawn_owner(input_scope: InputScope, decl_scope: DeclScope, owner: i64) -> bool {
     if aggregate_kind(decl_scope, owner) != 1 || !str_eq(package_name(input_scope, ivec_get(aggregate_entry(decl_scope, owner), 0)), "std.task") {
@@ -108,6 +110,36 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     if permitted && !spawn_payload_matches(decl_scope, owner, ty, has_env) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0202", "spawn permit payload type must match the callable's captures in order of first use")
         valid = false
+    }
+    // AGG_CLOSURE carries a signature, a closure id, then the captured
+    // types in first-use order. Validate every field before emitting a
+    // trampoline. Ordinary fn values have already erased the environment.
+    if valid && has_env {
+        let members = member_types(decl_scope, ty)
+        for i in 2..ivec_len(members) {
+            let captured = ivec_get(members, i)
+            if !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, captured, CAP_BOUND_SEND) {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0905",
+                    "spawn capture " + i64_text(i - 1) + " of type `" + type_name(input_scope, decl_scope, captured) +
+                    "` requires Send. Shared reads require Sync. Transfer independent data or keep this value in its owning task.")
+                valid = false
+                break
+            }
+        }
+    } else if valid {
+        let target = effect_callable(frame_scope, value)
+        let mut closed = target > 0
+        if target < 0 && -target <= st_effect_nodes(frame_scope).len() {
+            let node = st_effect_nodes(frame_scope).index_get(-target - 1)
+            if let Some(body) = node.source_body {
+                closed = body.closure && body.captures == 0
+            }
+        }
+        if !closed {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0905",
+                "spawn requires Send evidence for the callable environment. Pass a named function or a direct move closure.")
+            valid = false
+        }
     }
     if has_env && (modal_package(input_scope, pos) || region_facts_of(frame_scope).island_frame != 0) {
         let captures = member_types(decl_scope, ty)
