@@ -230,6 +230,28 @@ impl[K: HashKey, V] DomainMap[K, V] {
         return state
     }
 
+    // Ensure subsequent inserts have both dense storage and probe headroom.
+    // Compaction changes no visible entries, even if allocation then fails.
+    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] {
+        if additional < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
+        let mut state = domain_map_load_header(self.header)
+        if additional > 9223372036854775807 - state.length {
+            return Err(CollectionErrorKind.CapacityExceeded)
+        }
+        let needed = state.length + additional
+        let buckets = try domain_map_buckets_for_items(needed)
+        if state.holes > 0 { state = self.compact(state) }
+        if unsafe { keel_typed_buf_reserve(state.entries, needed) } == 0 {
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
+        if buckets > state.capacity || state.used > state.length {
+            let capacity = if buckets > state.capacity { buckets } else { state.capacity }
+            state = try self.rehash_checked(state, capacity)
+            domain_map_store_header(self.header, state)
+        }
+        return Ok(void)
+    }
+
     fn write_new_entry(self, mut state: DomainMapHeader, key: K, value: V, hash: i64, bucket: i64, next_used: i64) {
         let next = state.length + state.holes
         domain_map_store_entry[K, V](state.entries, next, DomainMapEntry[K, V] {
