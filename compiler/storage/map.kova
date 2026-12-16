@@ -1,0 +1,454 @@
+//! Compiler-local dense entries and open-addressed slots, derived from the
+//! bootstrap collection ABI in cmake/stage0_std.zip. A handle aliases one
+//! writer's storage. Only copyable keys and values with domain lifetime may
+//! be stored. No entry borrows a slot across growth, compaction or clearing.
+//! Retire heap storage once after the last reader. Arena storage is reclaimed
+//! by the domain, so explicit destruction there has no effect.
+package compiler.storage
+
+import storage
+import vec
+import std.collections.{HashKey, HashSeed, CollectionErrorKind, UpsertReplaced}
+
+struct DomainMapEntry[K, V] {
+    hash: i64,
+    bucket: i64,
+    alive: bool,
+    key: K,
+    value: V,
+}
+
+// Bucket zero holds the current generation. Its index is reset on every clear,
+// while the other buckets are empty whenever their generation is stale.
+struct DomainMapSlot {
+    index: i64,
+    generation: i64,
+}
+
+pub struct DomainEntryView[K, V] {
+    pub key: K,
+    pub value: V,
+}
+
+struct DomainMapHeader {
+    entries: i64,
+    slots: i64,
+    capacity: i64,
+    length: i64,
+    holes: i64,
+    used: i64,
+    seed: HashSeed,
+}
+
+fn domain_map_empty_slot() -> i64 { return -1 }
+
+fn domain_map_tombstone_slot() -> i64 { return -2 }
+
+/// pure load-factor & bucket reservation predicate (75% max load threshold
+/// ensures at least one empty bucket so linear probing always terminates).
+fn domain_map_has_probe_headroom(used: i64, capacity: i64) -> bool {
+    return used < capacity - capacity / 4
+}
+
+fn domain_map_load_header(header: i64) -> DomainMapHeader {
+    return unsafe { ptr_load[DomainMapHeader](keel_typed_buf_data(header), 0) }
+}
+
+fn domain_map_store_header(header: i64, state: DomainMapHeader) -> void {
+    unsafe { ptr_store[DomainMapHeader](keel_typed_buf_data(header), 0, state) }
+}
+
+fn domain_map_entry_at[K, V](entries: i64, index: i64) -> DomainMapEntry[K, V] {
+    return unsafe { ptr_load[DomainMapEntry[K, V]](keel_typed_buf_data(entries), index) }
+}
+
+fn domain_map_store_entry[K, V](entries: i64, index: i64, entry: DomainMapEntry[K, V]) -> void {
+    unsafe { ptr_store[DomainMapEntry[K, V]](keel_typed_buf_data(entries), index, entry) }
+}
+
+fn domain_map_read_slot(slots: i64, index: i64) -> i64 {
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let slot = unsafe { ptr_load[DomainMapSlot](data, index) }
+    let generation = unsafe { ptr_load[DomainMapSlot](data, 0) }.generation
+    return if slot.generation == generation { slot.index } else { domain_map_empty_slot() }
+}
+
+fn domain_map_write_slot(slots: i64, index: i64, value: i64) -> void {
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let generation = unsafe { ptr_load[DomainMapSlot](data, 0) }.generation
+    unsafe { ptr_store[DomainMapSlot](data, index, DomainMapSlot { index: value, generation: generation }) }
+}
+
+fn domain_map_fill_slots(slots: i64, capacity: i64, value: i64) -> void {
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let slot = DomainMapSlot { index: value, generation: 1 }
+    for index in 0..capacity {
+        unsafe { ptr_store[DomainMapSlot](data, index, slot) }
+    }
+    unsafe { keel_typed_buf_set_len(slots, capacity) }
+}
+
+fn domain_map_invalidate_slots(slots: i64) -> void {
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let generation = unsafe { ptr_load[DomainMapSlot](data, 0) }.generation
+    if generation == 9223372036854775807 {
+        // Reset may have reduced the logical capacity. Erase every initialized tag.
+        domain_map_fill_slots(slots, unsafe { keel_typed_buf_len(slots) }, domain_map_empty_slot())
+        return
+    }
+    unsafe { ptr_store[DomainMapSlot](data, 0, DomainMapSlot { index: domain_map_empty_slot(), generation: generation + 1 }) }
+}
+
+fn domain_map_min_capacity() -> i64 { return 8 }
+
+fn domain_map_buckets_for_items(target_items: i64) -> Result[i64, CollectionErrorKind] {
+    if target_items < 0 {
+        return Err(CollectionErrorKind.IndexOutOfRange)
+    }
+    let mut buckets = domain_map_min_capacity()
+    while buckets - buckets / 4 <= target_items {
+        if buckets > 4611686018427387903 {
+            return Err(CollectionErrorKind.CapacityExceeded)
+        }
+        buckets = buckets * 2
+    }
+    return Ok(buckets)
+}
+
+pub struct DomainMap[K, V] {
+    header: DomainBuffer,
+}
+
+impl[K: HashKey, V] DomainMap[K, V] {
+    pub fn new() -> DomainMap[K, V] {
+        return DomainMap[K, V].with_capacity(0)
+    }
+
+    pub fn create() -> DomainMap[K, V] { return DomainMap[K, V].new() }
+
+    pub fn with_capacity(capacity: i64) -> DomainMap[K, V] {
+        return DomainMap[K, V].with_capacity_and_seed(capacity, HashSeed.from_bits(0))
+    }
+
+    /// Bind a deterministic seed for this map's lifetime. Rehashing uses the
+    /// stored mixed hashes, including when rebuilding tombstone-filled buckets.
+    pub fn with_capacity_and_seed(capacity: i64, seed: HashSeed) -> DomainMap[K, V] {
+        assert_eq(if capacity >= 0 { 1 } else { 0 }, 1)
+        let buckets = domain_map_buckets_for_items(capacity) catch {
+            assert_eq(0, 1)
+            8
+        }
+        let entries = domain_typed_buffer_create(
+            domain_contiguous_stride[DomainMapEntry[K, V]](), domain_contiguous_align[DomainMapEntry[K, V]](), capacity)
+        let slots = domain_typed_buffer_create(sizeof[DomainMapSlot](), alignof[DomainMapSlot](), buckets)
+        domain_map_fill_slots(slots, buckets, domain_map_empty_slot())
+        let header = domain_typed_buffer_create(sizeof[DomainMapHeader](), alignof[DomainMapHeader](), 1)
+        unsafe { keel_typed_buf_set_len(header, 1) }
+        domain_map_store_header(header, DomainMapHeader {
+            entries: entries, slots: slots, capacity: buckets, length: 0, holes: 0, used: 0, seed: seed,
+        })
+        return DomainMap[K, V] { header: header }
+    }
+
+    pub fn len(self) -> i64 { return domain_map_load_header(self.header).length }
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    fn probe(self, state: DomainMapHeader, key: K, hash: i64) -> i64 {
+        let mask = state.capacity - 1
+        let mut index = hash & mask
+        let mut deleted = -1
+        // The load threshold guarantees at least one empty bucket.
+        while true {
+            let slot = domain_map_read_slot(state.slots, index)
+            if slot == domain_map_empty_slot() {
+                return if deleted >= 0 { deleted } else { index }
+            }
+            if slot == domain_map_tombstone_slot() {
+                if deleted < 0 { deleted = index }
+            } else {
+                let entry = domain_map_entry_at[K, V](state.entries, slot)
+                if entry.hash == hash && key.equal(entry.key) { return index }
+            }
+            index = (index + 1) & mask
+        }
+        return index
+    }
+
+    fn rebuild_slots(self, mut state: DomainMapHeader, capacity: i64) -> DomainMapHeader {
+        domain_map_fill_slots(state.slots, capacity, domain_map_empty_slot())
+        let mask = capacity - 1
+        let mut index = 0
+        while index < state.length + state.holes {
+            let mut entry = domain_map_entry_at[K, V](state.entries, index)
+            if entry.alive {
+                let mut dest = entry.hash & mask
+                while domain_map_read_slot(state.slots, dest) != domain_map_empty_slot() {
+                    dest = (dest + 1) & mask
+                }
+                domain_map_write_slot(state.slots, dest, index)
+                entry.bucket = dest
+                domain_map_store_entry[K, V](state.entries, index, entry)
+            }
+            index += 1
+        }
+        state.capacity = capacity
+        state.used = state.length
+        return state
+    }
+
+    fn rehash_checked(self, state: DomainMapHeader, capacity: i64) -> Result[DomainMapHeader, CollectionErrorKind] {
+        if unsafe { keel_typed_buf_reserve(state.slots, capacity) } == 0 {
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
+        return Ok(self.rebuild_slots(state, capacity))
+    }
+
+    fn compact(self, mut state: DomainMapHeader) -> DomainMapHeader {
+        let mut dst = 0
+        let mut src = 0
+        while src < state.length + state.holes {
+            let entry = domain_map_entry_at[K, V](state.entries, src)
+            if entry.alive {
+                if dst != src {
+                    domain_map_store_entry[K, V](state.entries, dst, entry)
+                    domain_map_write_slot(state.slots, entry.bucket, dst)
+                }
+                dst += 1
+            }
+            src += 1
+        }
+        unsafe { keel_typed_buf_set_len(state.entries, state.length) }
+        state.holes = 0
+        domain_map_store_header(self.header, state)
+        return state
+    }
+
+    fn prepare_dense_insert(self, state: DomainMapHeader) -> DomainMapHeader {
+        if state.holes > 0 && state.length + state.holes == unsafe { keel_typed_buf_cap(state.entries) } {
+            return self.compact(state)
+        }
+        return state
+    }
+
+    fn write_new_entry(self, mut state: DomainMapHeader, key: K, value: V, hash: i64, bucket: i64, next_used: i64) {
+        let next = state.length + state.holes
+        domain_map_store_entry[K, V](state.entries, next, DomainMapEntry[K, V] {
+            hash: hash, bucket: bucket, alive: true, key: key, value: value,
+        })
+        unsafe { keel_typed_buf_set_len(state.entries, next + 1) }
+        domain_map_write_slot(state.slots, bucket, next)
+        state.used = next_used
+        state.length += 1
+        domain_map_store_header(self.header, state)
+    }
+
+    fn update_entry(self, state: DomainMapHeader, dense: i64, key: K, value: V) -> UpsertReplaced[K, V] {
+        let mut entry = domain_map_entry_at[K, V](state.entries, dense)
+        let old_value = entry.value
+        entry.value = value
+        domain_map_store_entry[K, V](state.entries, dense, entry)
+        return UpsertReplaced[K, V] { unadopted_key: key, old_value: move old_value }
+    }
+
+    /// Preserve the original key on replacement and return the unused key and previous value.
+    pub fn upsert(self, key: K, value: V) -> Option[UpsertReplaced[K, V]] {
+        let mut state = domain_map_load_header(self.header)
+        let hash = state.seed.mix(key.hash())
+        let mut bucket = self.probe(state, key, hash)
+        let mut dense = domain_map_read_slot(state.slots, bucket)
+        if dense >= 0 { return Some(self.update_entry(state, dense, key, value)) }
+        state = self.prepare_dense_insert(state)
+        if !domain_map_has_probe_headroom(state.used, state.capacity) {
+            let next_cap = if state.length * 2 >= state.capacity { state.capacity * 2 } else { state.capacity }
+            state = self.rehash_checked(state, next_cap) catch {
+                assert_eq(0, 1)
+                state
+            }
+            bucket = self.probe(state, key, hash)
+            dense = domain_map_read_slot(state.slots, bucket)
+        }
+
+        domain_typed_buffer_reserve(state.entries, state.length + state.holes + 1)
+        let next_used = if dense == domain_map_empty_slot() { state.used + 1 } else { state.used }
+        self.write_new_entry(mut state, key, value, hash, bucket, next_used)
+        return None
+    }
+
+    pub fn insert(self, key: K, value: V) -> Option[V] {
+        return match self.upsert(key, value) {
+            Some(move rep) => Some(rep.old_value),
+            None => None,
+        }
+    }
+
+    /// Pure read lookup: never triggers rehash, maintenance, or mutation.
+    pub fn get(self, key: K) -> Option[V] {
+        let state = domain_map_load_header(self.header)
+        let hash = state.seed.mix(key.hash())
+        let bucket = self.probe(state, key, hash)
+        let dense = domain_map_read_slot(state.slots, bucket)
+        if dense < 0 { return None }
+        let entry = domain_map_entry_at[K, V](state.entries, dense)
+        return Some(entry.value)
+    }
+
+    pub fn contains(self, key: K) -> bool {
+        return match self.get(key) { Some(_) => true, None => false }
+    }
+
+    fn finish_remove(self, mut state: DomainMapHeader, bucket: i64) -> void {
+        domain_map_write_slot(state.slots, bucket, domain_map_tombstone_slot())
+        state.length -= 1
+        if state.length == 0 {
+            domain_map_invalidate_slots(state.slots)
+            state.used = 0
+        }
+        if state.holes > state.length && state.holes >= 32 {
+            let _ = self.compact(state)
+        } else {
+            domain_map_store_header(self.header, state)
+        }
+    }
+
+    /// Order-preserving removal with amortized O(1) maintenance.
+    pub fn remove_entry(self, key: K) -> Option[DomainEntryView[K, V]] {
+        let mut state = domain_map_load_header(self.header)
+        let hash = state.seed.mix(key.hash())
+        let bucket = self.probe(state, key, hash)
+        let dense = domain_map_read_slot(state.slots, bucket)
+        if dense < 0 { return None }
+        let mut removed = domain_map_entry_at[K, V](state.entries, dense)
+        removed.alive = false
+        domain_map_store_entry[K, V](state.entries, dense, removed)
+        state.holes += 1
+        self.finish_remove(state, bucket)
+        return Some(DomainEntryView[K, V] { key: removed.key, value: removed.value })
+    }
+
+    pub fn remove(self, key: K) -> Option[V] {
+        return match self.remove_entry(key) {
+            Some(move entry) => Some(entry.value),
+            None => None,
+        }
+    }
+
+    /// Discard entries in constant time while retaining capacity, except for generation rollover.
+    pub fn clear(self) -> void {
+        self.clear_buckets(domain_map_load_header(self.header))
+    }
+
+    /// Discard entries and return to the minimum bucket count, keeping both backing buffers.
+    pub fn reset(self) -> void {
+        let mut state = domain_map_load_header(self.header)
+        state.capacity = domain_map_min_capacity()
+        self.clear_buckets(state)
+    }
+
+    fn clear_buckets(self, mut state: DomainMapHeader) -> void {
+        unsafe { keel_typed_buf_clear(state.entries) }
+        domain_map_invalidate_slots(state.slots)
+        state.length = 0
+        state.holes = 0
+        state.used = 0
+        domain_map_store_header(self.header, state)
+    }
+
+    pub fn keys(self) -> DomainVec[K] {
+        let state = domain_map_load_header(self.header)
+        let output = DomainVec[K].with_capacity(state.length)
+        let mut index = 0
+        while index < state.length + state.holes {
+            let entry = domain_map_entry_at[K, V](state.entries, index)
+            if entry.alive { output.push(entry.key) }
+            index += 1
+        }
+        return output
+    }
+
+    pub fn get_or_insert(self, key: K, fallback: V) -> V {
+        if let Some(value) = self.get(key) {
+            return value
+        }
+        let _ = self.insert(key, fallback)
+        return fallback
+    }
+
+    pub fn index_get(self, key: K) -> V {
+        let Some(value) = self.get(key) else {
+            assert_msg(false, "DomainMap key not found")
+            return domain_map_entry_at[K, V](domain_map_load_header(self.header).entries, 0).value
+        }
+        return value
+    }
+
+    pub fn index_set(mut self, key: K, value: V) -> void {
+        let _ = self.insert(key, value)
+    }
+
+    pub fn iter_len(self) -> i64 {
+        let state = domain_map_load_header(self.header)
+        if state.holes > 0 { let _ = self.compact(state) }
+        return state.length
+    }
+
+    pub fn iter_get(self, index: i64) -> DomainEntryView[K, V] {
+        let state = domain_map_load_header(self.header)
+        if index < 0 || index >= state.length {
+            assert_msg(false, "DomainMap index out of bounds")
+        }
+        if state.holes > 0 { let _ = self.compact(state) }
+        let entry = domain_map_entry_at[K, V](state.entries, index)
+        return DomainEntryView[K, V] { key: entry.key, value: entry.value }
+    }
+
+    pub fn drop(self) -> void { self.destroy() }
+
+    pub fn destroy(self) -> void {
+        let state = domain_map_load_header(self.header)
+        unsafe {
+            keel_typed_buf_destroy(state.entries)
+            keel_typed_buf_destroy(state.slots)
+            keel_typed_buf_destroy(self.header)
+        }
+    }
+}
+
+// A set preserves DomainMap insertion order and supports native for-loops.
+pub struct DomainSet[T] {
+    map: DomainMap[T, bool],
+}
+
+impl[T: HashKey] DomainSet[T] {
+    pub fn new() -> DomainSet[T] {
+        return DomainSet[T] { map: DomainMap[T, bool].create() }
+    }
+
+    pub fn create() -> DomainSet[T] { return DomainSet[T].new() }
+
+    pub fn with_capacity(capacity: i64) -> DomainSet[T] {
+        return DomainSet[T] { map: DomainMap[T, bool].with_capacity(capacity) }
+    }
+
+    pub fn len(self) -> i64 { return self.map.len() }
+
+    pub fn is_empty(self) -> bool { return self.map.is_empty() }
+
+    // Returns true when the value was newly inserted.
+    pub fn insert(self, value: T) -> bool {
+        return match self.map.upsert(value, true) {
+            Some(_) => false,
+            None => true,
+        }
+    }
+
+    pub fn contains(self, value: T) -> bool {
+        return self.map.contains(value)
+    }
+
+    pub fn remove(self, value: T) -> bool { return self.map.remove(value).is_some() }
+    pub fn clear(self) -> void { self.map.clear() }
+    pub fn iter_len(self) -> i64 { return self.map.iter_len() }
+    pub fn iter_get(self, index: i64) -> T { return self.map.iter_get(index).key }
+    pub fn drop(self) -> void { self.destroy() }
+    pub fn destroy(self) -> void { self.map.destroy() }
+}
