@@ -20,10 +20,10 @@ def block(name):
 
 
 program = "package table_probe\n\nimport stage1.storage.vec.{DomainVec}\n"
+program += "import stage1.test_manifest.{TestTodoCase, test_todo_selector}\n"
 program += block("struct PackageImport {")
 program += block("struct PackageImportTable {")
 program += block("struct LazyImport {")
-program += "struct TestTodoCase { index: i64, }\n"
 program += block("struct ImportSubState {")
 program += """
 extern "C" fn calloc(count: i64, width: i64) -> i64
@@ -48,7 +48,10 @@ fn main() -> i64 {
     let mut i: i64 = 0
     while i < 257 {
         append_lazy_import(st, LazyImport { module: i, path: "p", binding: "q", item: "" })
-        append_test_todo(st, TestTodoCase { index: i })
+        append_test_todo(st, TestTodoCase {
+            index: i, name: "sample", reason: "pending", file: "input.kova",
+            line: i + 1, col: 3, offset: i * 2, length: 1,
+        })
         let id = append_package_import(st, PackageImport {
             module: 4, position: i, end: i + 1, owner: "p", path: "p",
             binding: "q", item: "q", compat_module: -1, distribution: false,
@@ -73,7 +76,12 @@ fn main() -> i64 {
     assert_eq(test_todo_count(st), initial)
     for k in 0..initial {
         assert_eq(lazy_import_at(st, k).module, k)
-        assert_eq(test_todo_at(st, k).index, k)
+        let todo = test_todo_at(st, k)
+        assert_eq(todo.index, k)
+        assert_eq(todo.line, k + 1)
+        assert_eq(todo.offset, k * 2)
+        assert_eq(todo.reason, "pending")
+        if k == 256 { assert_eq(test_todo_selector(todo.index), "--keel-test-todo=256") }
         assert_eq(package_import_at(st, k).position, k)
         assert_eq(package_import_at(st, k).module, 4)
         assert_eq(package_import_at(st, initial + k).position, k)
