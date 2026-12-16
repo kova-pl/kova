@@ -19,6 +19,10 @@ extern "C" fn keel_vthread_call_entry(entry: i64, arg: i64) -> void
 @no_suspend
 extern "C" fn keel_vthread_spawn_prepare(manager: i64, size: i64, alignment: i64) -> i64
 @no_suspend
+extern "C" fn keel_vthread_scope_spawn_prepare(scope: i64, size: i64, alignment: i64) -> i64
+@no_suspend
+extern "C" fn keel_vthread_scope_try_reserve(scope: i64, size: i64, alignment: i64) -> i64
+@no_suspend
 extern "C" fn keel_vthread_spawn_permit_storage(permit: i64) -> i64
 @no_suspend
 extern "C" fn keel_vthread_spawn_permit_commit(permit: i64, run: extern "C" fn(i64) -> void, drop: extern "C" fn(i64) -> void) -> void
@@ -75,6 +79,7 @@ pub enum SpawnErr {
     TimedOut,
     Canceled,
     Other,
+    UnresolvedPermit,
 }
 
 // The callable form of TaskMgr.spawn and TaskScope.spawn takes a zero-argument
@@ -305,6 +310,20 @@ impl TaskScope {
         return Err(SpawnErr.Other)
     }
 
+    /// Reserve before moving an owned payload. Failure leaves the payload
+    /// with the caller. Commit transfers it even if cancellation arrives
+    /// before dispatch. The worker then drops it without entering the body.
+    /// Commit or drop the permit before join, destroy, or leaving scope.
+    pub fn try_spawn_permit[Payload](self) -> Result[SpawnPermit[Payload], SpawnErr] {
+        let handle = unsafe { keel_vthread_scope_try_reserve(self.handle, sizeof[Payload](), alignof[Payload]()) }
+        if handle == -1 { return Err(SpawnErr.Overloaded) }
+        if handle == -2 { return Err(SpawnErr.ShuttingDown) }
+        if handle == -3 { return Err(SpawnErr.TimedOut) }
+        if handle == -4 { return Err(SpawnErr.Canceled) }
+        if handle <= 0 { return Err(SpawnErr.Other) }
+        return Ok(SpawnPermit[Payload] { handle: handle })
+    }
+
     @internal
     pub fn __spawn_entry(self, entry: i64, arg: i64) -> Result[void, SpawnErr] {
         return spawn_result(unsafe { keel_vthread_scope_spawn_dispatch(self.handle, entry, arg) })
@@ -326,9 +345,12 @@ impl TaskScope {
 
     // Closes admission and waits for the children. The owner of a local
     // manager can drain it with TaskMgr.join before joining pending children.
+    /// Closes admission. UnresolvedPermit means an explicit reservation
+    /// still exists. Commit or drop it, then retry join before destruction.
     pub fn join(self) -> Result[void, SpawnErr] {
         let status = unsafe { keel_vthread_scope_join(self.handle) }
         if status == 0 { return Ok(void) }
+        if status == -3 { return Err(SpawnErr.UnresolvedPermit) }
         if status == -2 { return Err(SpawnErr.TimedOut) }
         if status == -1 { return Err(SpawnErr.Canceled) }
         return Err(SpawnErr.Other)
