@@ -1,5 +1,6 @@
 """Exercise persisted PIR with a fresh compiler process for every request."""
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import subprocess
@@ -30,9 +31,9 @@ class KpirReplay(CompilerTest):
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout)
-        self.assertRegex(proc.stdout, rf"kova kpir replay {expect} pods=[1-9]", proc.stdout)
+        self.assertRegex(proc.stdout, rf"kova kpir replay (?:{expect}) pods=[1-9]", proc.stdout)
         if result is not None:
-            if expect == "restored":
+            if "kova kpir replay restored" in proc.stdout:
                 self.assertIn("kova kpir backend restored pods=", proc.stdout)
             else:
                 self.assertNotIn("kova kpir backend restored", proc.stdout)
@@ -119,6 +120,32 @@ fn main() -> i64 {
         self.assertNotIn("kova kpir replay restored", failed.stdout + failed.stderr)
         self.assertFalse((self.root / "bad").exists())
         self.assertEqual(image.read_bytes(), good)
+
+    def test_concurrent_same_locator_different_dependencies(self):
+        # Every process has the same entry path and bytes. Each dependency
+        # has a different value. The last publisher must not decide codegen.
+        roots = []
+        for value in range(41, 45):
+            root = self.root / str(value)
+            root.mkdir()
+            (root / "main.kova").write_text(
+                "import declared.{VALUE}\nfn main() -> i64 { return VALUE }\n")
+            (root / "declared.kova").write_text(
+                f"package declared\npub const VALUE: i64 = {value}\n")
+            roots.append(root)
+
+        def compile_entry(root):
+            self.build(root, "miss|rejected|restored", result=int(root.name))
+
+        self.build(roots[0], "miss", result=41)
+        with ThreadPoolExecutor(max_workers=len(roots)) as pool:
+            list(pool.map(compile_entry, roots))
+            self.snapshot().write_bytes(b"broken")
+            list(pool.map(compile_entry, roots[::-1]))
+        # Only a complete wire image from one of our four writers can exist.
+        self.assertEqual(self.snapshot().read_bytes()[:6], b"KPIR\x02\x00")
+        self.build(roots[0], "rejected|restored", result=41)
+        self.build(roots[0], "restored", result=41)
 
     def test_target_and_optimization_are_distinct(self):
         (self.root / "main.kova").write_text("fn main() -> i64 { return 42 }\n")
