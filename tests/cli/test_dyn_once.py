@@ -69,3 +69,63 @@ def test_consumed_callback_cannot_be_reused(kova, reuse):
         "return job.invoke()", f"let first = job.invoke()\n    return {reuse}"))
     errors = kova.diagnostics(client)
     assert [e["code"] for e in errors] == ["E0208"], errors
+
+
+WORKER = """package client
+import provider.{Job, make}
+import std.task.{TaskMgr, worker_index}
+import std.time.{Deadline}
+""" + CALLBACK + """
+@unique
+struct Request { id: i64, remote: bool }
+impl Drop for Request {
+    @io
+    @no_suspend
+    fn drop(move self) {
+        assert_eq(worker_index() >= 0, self.remote)
+        println(f"drop {self.id}")
+    }
+}
+impl Job for Request {
+    @io
+    @no_suspend
+    fn run(self) -> i64 { println(f"run {self.id}"); return self.id }
+}
+@io
+fn submit[J: Job + Send](manager: TaskMgr, move job: J, execute: bool) -> bool {
+    return manager.spawn(move || {
+        let erased: dyn Job = move job
+        let callback = Callback { job: move erased }
+        if execute { let _ = callback.invoke() }
+    }).is_ok()
+}
+fn main() -> i64 {
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    assert(submit(workers, Request { id: 1, remote: true }, true))
+    assert(submit(workers, Request { id: 2, remote: true }, false))
+    assert(workers.join(Deadline.none()))
+    workers.close()
+    assert(!submit(workers, Request { id: 3, remote: false }, true))
+    return 42
+}
+"""
+
+
+@pytest.mark.parametrize("mode", ["--sanitize=mem", "--opt=2"])
+def test_move_before_erasure(kova, mode):
+    kova.source("provider.kova", PROVIDER)
+    client = kova.source("worker.kova", WORKER)
+    result = kova.run("run", client, "--verify-llvm", mode, status=42)
+    assert sorted(result.stdout.splitlines()) == [b"drop 1", b"drop 2", b"drop 3", b"run 1"]
+
+
+def test_erasure_cannot_invent_send(kova):
+    kova.source("provider.kova", PROVIDER)
+    client = kova.source("worker.kova", WORKER.replace(
+        "    workers.close()", """    let erased = make(4)
+    let callback = Callback { job: move erased }
+    assert(workers.spawn(move || { let _ = callback.invoke() }).is_ok())
+    workers.close()"""))
+    errors = kova.diagnostics(client)
+    assert any(e["code"] == "E0905" and "Send" in e["message"] for e in errors), errors
