@@ -22,7 +22,6 @@ import host_project_build
 import target_abi
 import llvm_ir_lower
 import state
-import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr}
 
 fn v2_finish_image(hir: V2TypedHir, config: V2CodegenConfig) -> Result[Stage1VerifiedProgram, String] {
@@ -36,27 +35,29 @@ fn v2_finish_image(hir: V2TypedHir, config: V2CodegenConfig) -> Result[Stage1Ver
 }
 
 fn v2_collect(opts: CliOptions, project: i64, timings: i64, config: V2CodegenConfig,
-              target: ArenaMgr, products: DomainVec[Stage1VerifiedProgram]) -> bool {
+              target: ArenaMgr) -> Option[Stage1VerifiedProgram] {
     let mut typed = opts
     typed.check_without_kir = true
     typed.typed_sink = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
-        eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope| -> bool {
-        if !products.is_empty() { cli_error("duplicate typed HIR publication"); return false }
+        eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope| -> Option[Stage1VerifiedProgram] {
         let hir = v2_capture_typed_hir(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope) catch message {
             cli_error(message)
-            return false
+            return None
         }
         defer v2_drop_typed_hir(hir)
         stage_mem_mark(config.trace_memory, "v2_typed_hir")
         let lowered = with (mem: target) { v2_finish_image(hir, config) }
-        let program = lowered catch message { cli_error(message); return false }
+        let program = lowered catch message { cli_error(message); return None }
         stage_mem_mark(config.trace_memory, "v2_verified_pir")
-        with (mem: target) { products.push(program) }
-        return true
+        return Some(program)
     })
     let result = compile_input(config.input, project, false, typed, timings, 0, 0, false, None)
     host_reset_loaded_sources(project)
-    return result.success
+    if !result.success {
+        if let Some(program) = result.program { stage1_destroy_program(program) }
+        return None
+    }
+    return result.program
 }
 
 fn v2_select_backend(program: Stage1VerifiedProgram, initial: V2CodegenConfig, strict: bool) -> Result[V2CodegenConfig, String] {
@@ -126,16 +127,12 @@ fn v2_run_target(opts: CliOptions, project: i64, timings: i64, backend: LilBacke
 
 fn v2_run_target_in(opts: CliOptions, project: i64, timings: i64, backend: LilBackend,
                     config: V2CodegenConfig, output: String, arena: ArenaMgr, limit: ByteSize) -> i64 {
-    let products = DomainVec[Stage1VerifiedProgram].with_capacity(1)
-    defer products.drop()
     let mut frontend = v2_open_frontend(limit) catch message { cli_error(message); return 1 }
-    let ok = with (mem: frontend.arena) { v2_collect(opts, project, timings, config, arena, products) }
+    let result = with (mem: frontend.arena) { v2_collect(opts, project, timings, config, arena) }
     v2_close_frontend(mut frontend)
     stage_mem_mark(config.trace_memory, "v2_frontend_released")
-    if products.is_empty() { return 1 }
-    let program = products.index_get(0)
+    let Some(program) = result else { return 1 }
     defer stage1_destroy_program(program)
-    if !ok { return 1 }
     let mut worker = v2_open_worker(limit) catch message { cli_error(message); return 1 }
     defer v2_close_worker(mut worker)
     let built = with (mem: worker.arena) {

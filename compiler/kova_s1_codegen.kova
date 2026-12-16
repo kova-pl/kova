@@ -130,7 +130,7 @@ fn stage1_verify_check_lines(report_scope: ReportScope, request_scope: RequestSc
 }
 
 fn stage1_compile_check(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64, input: String, opts: CliOptions, timings: i64,
-                        verify_final: bool) -> (bool, Option[CheckVerification]) {
+                        verify_final: bool) -> FrontCompileResult {
     let verify_lowering = stage1_verify_lowering(opts, false)
     let retain = verify_lowering || verify_final
     let header = DomainVec[String].new()
@@ -138,7 +138,7 @@ fn stage1_compile_check(input_scope: InputScope, decl_scope: DeclScope, frame_sc
     defer { header.drop(); body.drop() }
     let status = compile_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, timings, true, opts.build_timings,
         Some(KirCheckOutput { header: header, body: body, retain: retain, typed_sink: opts.typed_sink }))
-    if opts.typed_sink.is_some() || !status.success || !retain { return (status.success, None) }
+    if opts.typed_sink.is_some() || !status.success || !retain { return status }
     let live = DomainVec[String].new()
     kir_reachable_lines(header, body, live)
     stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "kir_reachable_lines")
@@ -147,16 +147,17 @@ fn stage1_compile_check(input_scope: InputScope, decl_scope: DeclScope, frame_sc
             lines: live, pir_facts: stage1_pir_check_context(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope),
             verify_lowering: verify_lowering, trace_memory: (build_plan_of(request_scope).trace_memory != 0),
         }
-        return (status.success, Some(plan))
+        return FrontCompileResult { success: true, kir: "", check: FrontCheckData { verification: Some(plan) } }
     }
     defer live.drop()
-    if !stage1_verify_check_lines(report_scope, request_scope, live, input, verify_lowering, st_hir_frontend_bodies(request_scope)) { return (false, None) }
+    if !stage1_verify_check_lines(report_scope, request_scope, live, input, verify_lowering, st_hir_frontend_bodies(request_scope)) { return FrontCompileResult { success: false, kir: "" } }
     if let Some(capture) = opts.capture_pir {
-        if !capture(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, live) { return (false, None) }
+        let program = capture(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, live)
+        return FrontCompileResult { success: program.is_some(), kir: "", program: program }
     } else if opts.analysis_path != "" {
-        if !emit_analysis_lines(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return (false, None) }
-    } else if !kir_verify_effects(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "", Some(live), input, None) { return (false, None) }
-    return (status.success, None)
+        if !emit_analysis_lines(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, live, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { return FrontCompileResult { success: false, kir: "" } }
+    } else if !kir_verify_effects(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "", Some(live), input, None) { return FrontCompileResult { success: false, kir: "" } }
+    return status
 }
 
 fn stage1_verify_check_plan(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, plan: CheckVerification, input: String) -> bool {
@@ -308,7 +309,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     }
     let mut kir: String = ""
     let mut check_succeeded: bool = false
-    let mut checked = FrontCheckData {}
+    let mut checked = FrontCompileResult { success: false, kir: "" }
     let loaded = load_program(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, in_path, starts, project)
     stage_mem_mark((build_plan_of(st.request_scope).trace_memory != 0), "load_program")
     if loaded {
@@ -322,9 +323,8 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 check_succeeded = true
             }
             else if opts.check_without_kir {
-                let (succeeded, verification) = stage1_compile_check(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, starts, in_path, opts, timings, true)
-                check_succeeded = succeeded
-                checked.verification = verification
+                checked = stage1_compile_check(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, starts, in_path, opts, timings, true)
+                check_succeeded = checked.success
             }
             else { kir = compile_program_to_kir(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, starts, timings, check_result_only, opts.build_timings) }
         }
@@ -341,11 +341,12 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     // anchors. There is no consumer for a second, canonicalized KIR stream.
     if check_result_only {
         let success = check_succeeded || kir != ""
+        let mut data = checked.check
         if opts.json_diagnostics {
-            checked.snapshot = Some(check_diagnostic_snapshot(st.input_scope, st.decl_scope, st.frame_scope, st.emit_scope, st.report_scope, st.request_scope, in_path, success, false))
+            data.snapshot = Some(check_diagnostic_snapshot(st.input_scope, st.decl_scope, st.frame_scope, st.emit_scope, st.report_scope, st.request_scope, in_path, success, false))
         }
-        checked.diagnosed = st_check_diagnostics(st.report_scope)
-        return FrontCompileResult { success: error_count(st.report_scope) == 0 && success, kir: "", check: checked }
+        data.diagnosed = st_check_diagnostics(st.report_scope)
+        return FrontCompileResult { success: error_count(st.report_scope) == 0 && success, kir: "", check: data }
     }
     if !opts.check_without_kir && error_count(st.report_scope) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
         if !emit_analysis(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, kir, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { kir = "" }
@@ -380,7 +381,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     } else if !patching && (emit_success_json || (opts.json_diagnostics && error_count(st.report_scope) != 0)) {
         stage1_write_diagnostics(opts, diagnostic_json(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, in_path))
     }
-    if error_count(st.report_scope) != 0 { return FrontCompileResult { success: false, kir: "" } }
+    if error_count(st.report_scope) != 0 { return FrontCompileResult { success: false, kir: "", program: checked.program } }
     if opts.header_path != "" && !opts.syntax_only && kir != "" {
         stage1_emit_c_header(st.input_scope, st.decl_scope, st.frame_scope, st.emit_scope, st.report_scope, st.request_scope, kir, opts.header_path) catch error { cli_error(error); return FrontCompileResult { success: false, kir: "" } }
     }
@@ -444,7 +445,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         (str_eq(opts.wasm_chunks, "layered") || opts.wasm_trace) {
         kir = kir + wasm_package_contracts(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope)
     }
-    return FrontCompileResult { success: check_succeeded || kir != "", kir: kir }
+    return FrontCompileResult { success: check_succeeded || kir != "", kir: kir, program: checked.program }
 }
 
 fn shared_library_filename(input: String) -> String {
@@ -1016,15 +1017,12 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
                        replay: Option[DomainBytes]) -> Option[Stage1VerifiedProgram] {
     let loaded = DomainBytes.try_with_capacity(0) catch { return None }
     defer loaded.drop()
-    let result = DomainVec[Stage1VerifiedProgram].with_capacity(1)
-    defer result.drop()
     let mut typed = opts
     typed.check_without_kir = true
-    typed.capture_pir = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String]| -> bool {
-        if !result.is_empty() { report_error(report_scope, request_scope, "E0916", input, 1, 1, "duplicate PIR product"); return false }
+    typed.capture_pir = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String]| -> Option[Stage1VerifiedProgram] {
         let product = stage1_capture_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, forms, input, target, replay) catch message {
             if error_count(report_scope) == 0 { report_error(report_scope, request_scope, "E0916", input, 1, 1, message) }
-            return false
+            return None
         }
         // Only LLVM still needs a separate compatibility stream. Copy in the
         // target arena so no token or string borrows parser storage.
@@ -1033,20 +1031,18 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
                 for line in forms { lines.push(copy_string(line)) }
             }
         }
-        result.push(product)
-        return true
+        return Some(product)
     })
     let scratch = ArenaMgr.create(ByteSize.b(9223372036854775807))
     let pending = with (mem: scratch) { DomainVec[TestTodoCase].new() }
-    let ok = with (mem: scratch) {
+    let (ok, result) = with (mem: scratch) {
         let emitted = compile_input(input, project, testing, typed, timings, 0, 0, false, Some(pending))
-        emitted.success && host_snapshot_loaded_sources_into(project, loaded)
+        (emitted.success && host_snapshot_loaded_sources_into(project, loaded), emitted.program)
     }
     host_reset_loaded_sources(project)
     if ok { stage1_copy_test_manifest(pending, todos) }
     scratch.destroy()
-    if result.is_empty() { return None }
-    let program = result.index_get(0)
+    let Some(program) = result else { return None }
     if !ok { stage1_destroy_program(program); return None }
     stage1_restore_loaded_sources(project, loaded)
     stage_mem_mark(program.trace_memory, "pir_frontend_released")
