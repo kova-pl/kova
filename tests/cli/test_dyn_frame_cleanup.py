@@ -47,6 +47,37 @@ class DynamicFrame(unittest.TestCase):
                 self.assertRegex(result.stdout, r"^owner [1-9][0-9]*\ncancel requested\nfinal read\ndrained\n$")
                 self.assertIn("kova-frame event=pending", result.stderr)
 
+    def test_imported_optional_owner_drops_after_last_read(self):
+        provider = synchronous(clients.owned_provider("Compact", clients.COMPACT)) + """
+@io
+@no_suspend
+pub fn acquire(ticket: i64) -> Option[dyn Source[Item = Pair]] {
+    return Some(make(ticket))
+}
+"""
+        source = (clients.ROOT / "tests/v051_carriers/cancel.kova").read_text()
+        source = source.replace("package carriers.cancel", "package client\nimport provider.{Pair, Source, acquire}")
+        source = source.replace("    // KEEL_IO", """    let item = acquire(n)
+    defer {
+        match item {
+            Some(value) => {
+                let row = value.read(2)
+                assert_eq(row.left + row.right, 42)
+                println("final read")
+            },
+            None => { assert(false) },
+        }
+    }
+    // KEEL_IO""")
+        for opt in (0, 2):
+            with self.subTest(opt=opt):
+                self.compile_pair(provider, source, opt)
+                for mode in ("local", "4"):
+                    self.env["KOVA_TEST_CARRIERS"] = mode
+                    result = self.invoke(self.exe, expected=42)
+                    self.assertRegex(result.stdout, r"^owner [1-9][0-9]*\ncancel requested\ncanceled\nfinal read\ndrop 41\ndrained\n$")
+                    self.assertIn("kova-frame event=pending", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
