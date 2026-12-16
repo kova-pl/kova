@@ -6,8 +6,6 @@ import std.time.{Deadline}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.sync.{keel_sync_import_handle, share_for_task}
 
-import std.collections.{Vec}
-
 extern "C" fn keel_vthread_chan_close(channel: i64) -> void
 extern "C" fn keel_vthread_chan_try_recv(channel: i64, slot: i64) -> i64
 extern "C" fn keel_vthread_slot_create() -> i64
@@ -183,21 +181,18 @@ impl[T] SendPermit[T] {
 // receiver has already closed or destroyed.
 pub struct Oneshot[T] {
     gate: CoMutex,
-    state: Vec[i64],
+    state: LockSlot[i64],
     channel: Channel[T],
 }
 
-fn oneshot_sent_word() -> i64 { return 0 }
-fn oneshot_closed_word() -> i64 { return 1 }
+const ONESHOT_SENT: i64 = 1
+const ONESHOT_CLOSED: i64 = 2
 
 impl[T] Oneshot[T] {
     pub fn new() -> Oneshot[T] {
-        let state = Vec[i64].with_capacity(2)
-        state.push(0)
-        state.push(0)
         return Oneshot[T] {
             gate: CoMutex.create(),
-            state: state,
+            state: LockSlot[i64].new(0),
             channel: Channel[T].new(1),
         }
     }
@@ -208,21 +203,20 @@ impl[T] Oneshot[T] {
     pub fn send(self, value: T) -> Result[void, SyncErr] {
         self.gate.lock()
         defer self.gate.unlock()
-        if self.state.index_get(oneshot_sent_word()) != 0 ||
-            self.state.index_get(oneshot_closed_word()) != 0 {
+        if self.state.get() != 0 {
             return Err(SyncErr.Closed)
         }
-        let _ = self.state.set(oneshot_sent_word(), 1)
+        self.state.set(ONESHOT_SENT)
         let status = self.channel.send(value)
         if match status { Ok(_) => false, Err(_) => true } {
-            let _ = self.state.set(oneshot_sent_word(), 0)
+            self.state.set(0)
         }
         return status
     }
 
     pub fn recv(self) -> Result[T, SyncErr] {
         self.gate.lock()
-        if self.state.index_get(oneshot_closed_word()) != 0 {
+        if self.state.get() == ONESHOT_CLOSED {
             self.gate.unlock()
             return Err(SyncErr.Closed)
         }
@@ -230,7 +224,7 @@ impl[T] Oneshot[T] {
         let result = self.channel.recv()
         if match result { Ok(_) => true, Err(_) => false } {
             self.gate.lock()
-            let _ = self.state.set(oneshot_closed_word(), 1)
+            self.state.set(ONESHOT_CLOSED)
             self.channel.close()
             self.gate.unlock()
         }
@@ -239,7 +233,7 @@ impl[T] Oneshot[T] {
 
     pub fn try_recv(self) -> Option[T] {
         self.gate.lock()
-        if self.state.index_get(oneshot_closed_word()) != 0 {
+        if self.state.get() == ONESHOT_CLOSED {
             self.gate.unlock()
             return None
         }
@@ -247,7 +241,7 @@ impl[T] Oneshot[T] {
         let value = self.channel.try_recv()
         if match value { Some(_) => true, None => false } {
             self.gate.lock()
-            let _ = self.state.set(oneshot_closed_word(), 1)
+            self.state.set(ONESHOT_CLOSED)
             self.channel.close()
             self.gate.unlock()
         }
@@ -256,7 +250,7 @@ impl[T] Oneshot[T] {
 
     pub fn close(self) -> void {
         self.gate.lock()
-        let _ = self.state.set(oneshot_closed_word(), 1)
+        self.state.set(ONESHOT_CLOSED)
         self.channel.close()
         self.gate.unlock()
     }
@@ -266,11 +260,11 @@ impl[T] Oneshot[T] {
         let state = self.state
         let channel = self.channel
         gate.lock()
-        let _ = state.set(oneshot_closed_word(), 1)
+        state.set(ONESHOT_CLOSED)
         channel.close()
         channel.destroy()
         gate.unlock()
         gate.destroy()
-        state.drop()
+        state.destroy()
     }
 }
