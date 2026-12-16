@@ -3,7 +3,7 @@
 
 Three independent processes separate editing from reopen churn and new paths.
 Each sample follows an acknowledged semantic request or close notification.
-Use --leaks on macOS for independent live malloc reachability reports.
+Use --leaks on macOS for live malloc reachability and an exit-time check.
 """
 import argparse
 import hashlib
@@ -45,9 +45,13 @@ def leak_scan(pid):
     proc = subprocess.run(["leaks", "--noContent", "--nostacks", str(pid)],
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, timeout=60)
-    count = re.search(r"([\d,]+) leaks? for ([\d,]+) total leaked bytes", proc.stdout)
-    if not count or proc.returncode not in (0, 1):
-        raise RuntimeError(proc.stdout[:1000])
+    return leak_summary(proc.returncode, proc.stdout)
+
+
+def leak_summary(status, report):
+    count = re.search(r"^Process \d+: ([\d,]+) leaks? for ([\d,]+) total leaked bytes", report, re.M)
+    if not count or status not in (0, 1):
+        raise RuntimeError(report[-1000:])
     return dict(zip(("leaks", "leaked_bytes"),
                     (int(v.replace(",", "")) for v in count.groups())))
 
@@ -60,16 +64,21 @@ def measure(server, version, leaks):
     return point
 
 
-def probe(compiler, mode, steps, interval, leaks):
+def probe(compiler, mode, steps, interval, leaks, *, at_exit=False):
+    command = [compiler, "lsp"]
+    if at_exit:
+        # The leaks wrapper has a different PID. Use a separate run without
+        # live ps sampling to avoid reporting the wrapper's memory use.
+        command = ["leaks", "--noContent", "--nostacks", "--atExit", "--", *command]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KEEL_", "KOVA_"))}
     with tempfile.TemporaryDirectory(prefix="lsp-probe-") as root, subprocess.Popen(
-        [compiler, "lsp"], cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         env=env,
     ) as server:
         try:
             send(server, "initialize", {}, 1)
             send(server, "initialized", {})
-            samples = [measure(server, 0, leaks)]
+            samples = [] if at_exit else [measure(server, 0, leaks)]
             for version in range(1, steps + 1):
                 number = version if mode == "churn" else 1
                 path = Path(root) / f"draft-{number:07d}.kova"
@@ -90,12 +99,15 @@ def probe(compiler, mode, steps, interval, leaks):
                     raise ValueError(f"stale response at {version}: {hover}")
                 if mode != "edit" or version == steps:
                     send(server, "textDocument/didClose", {"textDocument": document})
-                if version % interval == 0 or version == steps:
+                if not at_exit and (version % interval == 0 or version == steps):
                     samples.append(measure(server, version, leaks and version == steps))
             if send(server, "shutdown", request=steps + 2) is not None:
                 raise ValueError("shutdown should return null")
             send(server, "exit")
             server.stdin.close()
+            if at_exit:
+                report = server.stdout.read().decode(errors="replace")
+                return leak_summary(server.wait(timeout=15), report)
             if server.wait(timeout=15):
                 raise RuntimeError(f"exit status {server.returncode}")
             if list(Path(root).glob("*.kova")):
@@ -130,7 +142,14 @@ def main():
         signal.alarm(600)
         output["modes"][mode] = probe(exe, mode, args.steps, args.interval, args.leaks)
         signal.alarm(0)
+    if args.leaks:
+        signal.alarm(180)
+        output["exit_churn"] = probe(exe, "churn", 250, 250, False, at_exit=True)
+        signal.alarm(0)
     print(json.dumps(output, indent=2))
+    if args.leaks and (output["exit_churn"]["leaks"] or any(
+            point.get("leaks") for samples in output["modes"].values() for point in samples)):
+        raise SystemExit("leaks reported unreachable allocations")
 
 
 if __name__ == "__main__":
