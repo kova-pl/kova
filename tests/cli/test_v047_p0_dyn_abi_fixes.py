@@ -391,8 +391,12 @@ fn main() -> i64 {
     assert_eq(dispatch_no_suspend(value), 13)
     let manager = TaskMgr.isolated(2, 0)
     defer manager.destroy()
+    // Transfer a proven concrete payload. Erase only inside the child.
+    // The dyn object is still live across the actual coroutine yield.
+    let payload = Direct { base: 13 }
     manager.spawn(move || {
-        assert_eq(across_yield(value), 109)
+        let local: dyn Calculator = payload
+        assert_eq(across_yield(local), 109)
     }) catch { assert(false) }
     assert(manager.join(Deadline.none()))
     return 0
