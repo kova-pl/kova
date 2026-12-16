@@ -520,8 +520,9 @@ fn check_spawn() {
             checks.append("    check([" + ",".join(map(str, header)) + "], " +
                           str(accepted).lower() + ")\n")
         source = '''\
-import std.bytes.{Bytes}
-import std.crypto.{blake3_hex_bytes_buf}
+import std.encoding.{ByteString}
+import std.crypto.{blake3_hex_bytes}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.build_dag.{build_bmeta_decode}
 fn hex(c: u8) -> i64 {
     let n = builtin.to[i64](c)
@@ -529,12 +530,18 @@ fn hex(c: u8) -> i64 {
     return n - 48
 }
 fn check(input: []u8, accepted: bool) {
-    let bytes = Bytes.new() catch { assert(false); return }
+    let bytes = DomainBytes.new()
     defer bytes.drop()
-    for byte in input { bytes.push_byte(byte) catch { assert(false) } }
-    let digest = blake3_hex_bytes_buf(bytes)
+    for byte in input {
+        bytes.push_byte(byte) catch { assert(false) }
+    }
+    let digest = blake3_hex_bytes(ByteString.from_slice(input))
     for i in 0..32 {
-        bytes.push_byte(builtin.truncate[u8](hex(digest[i * 2]) * 16 + hex(digest[i * 2 + 1]))) catch { assert(false) }
+        let pos = i * 2
+        let high = hex(digest[pos])
+        let low = hex(digest[pos + 1])
+        let byte = builtin.truncate[u8](high * 16 + low)
+        bytes.push_byte(byte) catch { assert(false) }
     }
     match build_bmeta_decode(bytes) {
         Ok(_) => assert(accepted),
