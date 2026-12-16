@@ -77,3 +77,50 @@ def test_no_field_authority(tmp_path, old, new):
     if "for i" in new:
         text = text.replace("}).is_ok())", "}).is_ok()) }")
     rejected(tmp_path, text)
+
+
+PARTS = HEADER + """    let values: []mut i64 = [0, 0, 0, 1]
+    let left = values[0..2]
+    let right = values[2..4]
+    let answer = scope[i64](pool, Deadline.none(), |group| {
+        assert(group.spawn(move || {
+            assert(unsafe { kova_pal_debug_thread_id() } != owner)
+            left[0] = 12
+            left[1] = 7
+        }).is_ok())
+        assert(group.spawn(move || {
+            assert(unsafe { kova_pal_debug_thread_id() } != owner)
+            right[0] = 20
+            right[1] += 2
+        }).is_ok())
+        return 0
+    })
+    let ok = answer catch { return 1 }
+    return values[0] + values[1] + values[2] + values[3] + ok
+}
+"""
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+def test_scoped_partition_writeback(tmp_path, opt):
+    native(tmp_path, PARTS, opt)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("values[2..4]", "values[1..4]"),
+    ("values[2..4]", "values[0..2]"),
+    ("return 0", "return values[0]"),
+    ("return 0", "return right[0]"),
+    ("right[0] = 20", "right[0] = left[0]"),
+    ("let left =", "let mut left ="),
+    ("let values:", "let mut values:"),
+    ("let answer =", "let alias = left\n    let answer ="),
+    ("let left =", "let alias = values\n    let left ="),
+    ("let left =", "let from = 0\n    let left ="),
+    ("group.spawn", "pool.spawn"),
+])
+def test_no_partition_authority(tmp_path, old, new):
+    text = PARTS.replace(old, new)
+    if "let from" in new:
+        text = text.replace("[0..2]", "[from..2]")
+    rejected(tmp_path, text)

@@ -8,6 +8,7 @@ import kinds
 import aggregates
 import capabilities
 import annotation_effects
+import scalar_literals
 
 // [first local, scope parameter, scope identity, write count, accesses...]
 // Access = [binding, source position, owner, start, end, submission].
@@ -31,7 +32,8 @@ fn exclusive_access(frame_scope: FrameScope, binding: i64, pos: i64) {
     if rows == 0 || binding < ivec_get(rows, 0) || binding >= ivec_get(rows, 1) { return }
     let _binding = ivec_push(rows, binding)
     let _pos = ivec_push(rows, pos)
-    let _owner = ivec_push(rows, binding)
+    let region = ivec_get(local_table_of(frame_scope).var_partition, binding)
+    let _owner = ivec_push(rows, if region != 0 { ivec_get(region, 0) } else { binding })
     let _start = ivec_push(rows, -1)
     let _end = ivec_push(rows, -1)
     let _site = ivec_push(rows, task.submit_site)
@@ -54,7 +56,19 @@ fn exclusive_write(input_scope: InputScope, decl_scope: DeclScope, frame_scope: 
     if at < EXCLUSIVE_HEADER || ivec_get(rows, at) != binding || ivec_get(rows, at + 1) != pos { return false }
     let locals = local_table_of(frame_scope)
     let ty = var_type(locals, binding)
-    if ivec_get(locals.var_managers, binding) != 0 || !var_mutable(locals, binding) ||
+    if ivec_get(locals.var_managers, binding) != 0 { return false }
+    if aggregate_kind(decl_scope, ty) == AGG_SLICE && slice_is_mutable(decl_scope, ty) &&
+        is_numeric_type(type_component(decl_scope, ty, 0)) && peek_kind(input_scope, frame_scope) == 91 {
+        let partition = ivec_get(locals.var_partition, binding)
+        if partition == 0 { return false }
+        let owner = ivec_get(partition, 0)
+        let root = ivec_get(locals.var_partition, owner)
+        if owner == binding || root == 0 || ivec_get(root, 3) != 0 || ivec_get(root, 4) != task.scope_site ||
+            ivec_get(locals.var_managers, owner) != 0 { return false }
+        exclusive_claim(rows, at, owner, ivec_get(partition, 1), ivec_get(partition, 2))
+        return true
+    }
+    if !var_mutable(locals, binding) ||
         aggregate_kind(decl_scope, ty) != AGG_STRUCT || peek_kind(input_scope, frame_scope) != TOK_DOT ||
         peek_kind_at(input_scope, frame_scope, 1) != TOK_IDENT || peek_kind_at(input_scope, frame_scope, 2) != op { return false }
     let field = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty,
@@ -119,4 +133,61 @@ fn exclusive_slot(decl_scope: DeclScope, frame_scope: FrameScope, value: String,
     return node.exclusive_slots != 0 && node.exclusive_scope == task.scope_site &&
         node.exclusive_site == site && node.exclusive_id == type_component(decl_scope, ty, 1) &&
         contains_number(node.exclusive_slots, slot)
+}
+
+// Only an unaliased, locally constructed slice can issue mutable partitions.
+// A root and all its views share the same use counter. Consuming a direct
+// constant range into a named, immutable holder accounts for exactly one
+// use. Forwarding or storing a view leaves an outstanding use on the root.
+fn exclusive_partition(owner: i64, start: i64, end: i64) -> i64 {
+    let parts = ivec_new()
+    let _owner = ivec_push(parts, owner)
+    let _start = ivec_push(parts, start)
+    let _end = ivec_push(parts, end)
+    let _uses = ivec_push(parts, 0)
+    let _scope = ivec_push(parts, -1)
+    return parts
+}
+
+fn exclusive_range(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope,
+                   report_scope: ReportScope, request_scope: RequestScope, source: i64, value: String, values: i64) {
+    if source < 0 || closure_frame_of(frame_scope).closure_captures != 0 { return }
+    let root = ivec_get(local_table_of(frame_scope).var_partition, source)
+    if root == 0 || ivec_get(root, 0) != source || ivec_get(root, 3) != 1 || ivec_get(root, 4) >= 0 { return }
+    let Some(start) = scalar_integer_constant(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
+                                             svec_get(values, 1), 0) else { return }
+    let Some(end) = scalar_integer_constant(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
+                                           svec_get(values, 2), 0) else { return }
+    if start < 0 || end <= start || end > 9223372036854775807 { return }
+    set_partition_range(frame_scope, value, exclusive_partition(source, builtin.lossy_to[i64](start), builtin.lossy_to[i64](end)))
+}
+
+fn exclusive_bind(frame_scope: FrameScope, binding: i64, init: String) {
+    let frame = closure_frame_of(frame_scope)
+    if frame.closure_captures != 0 || body_frame_of(frame_scope).loop_depth != 0 { return }
+    let rows = local_table_of(frame_scope).var_partition
+    if str_starts_with(init, "(SLICE_LITERAL ") {
+        ivec_set(rows, binding, exclusive_partition(binding, 0, 0))
+    } else if frame.partition != 0 && frame.partition_range == init {
+        let owner = ivec_get(frame.partition, 0)
+        if owner < 0 || owner >= binding { return }
+        let root = ivec_get(rows, owner)
+        if root == 0 || owner != ivec_get(root, 0) || ivec_get(root, 3) != 1 { return }
+        ivec_set(root, 3, 0)
+        ivec_set(rows, binding, frame.partition)
+    }
+}
+
+fn exclusive_note_partition_use(frame_scope: FrameScope, binding: i64) {
+    let parts = local_table_of(frame_scope).var_partition
+    let region = ivec_get(parts, binding)
+    if region == 0 { return }
+    let root = ivec_get(parts, ivec_get(region, 0))
+    let ledger = closure_frame_of(frame_scope).loan.exclusive
+    if ledger != 0 && binding < ivec_get(ledger, 1) {
+        let site = ivec_get(ledger, 2)
+        if ivec_get(root, 4) < 0 { ivec_set(root, 4, site) }
+        if ivec_get(root, 4) == site { return }
+    }
+    ivec_set(root, 3, ivec_get(root, 3) + 1)
 }

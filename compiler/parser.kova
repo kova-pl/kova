@@ -2272,9 +2272,10 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         let binding: i64 = ivec_get(captures, i)
         let original = var_type(local_table_of(frame_scope), binding)
         let writes = exclusive_capture(task_access, binding)
-        let ty = if writes { raw_pointer_type(decl_scope, eval_scope, pos, original, true) } else { original }
+        let by_address = writes && aggregate_kind(decl_scope, original) == AGG_STRUCT
+        let ty = if by_address { raw_pointer_type(decl_scope, eval_scope, pos, original, true) } else { original }
         let source_name = var_kir_name(local_table_of(frame_scope), binding)
-        let name = if writes { exclusive_pointer_name(source_name) } else { source_name }
+        let name = if by_address { exclusive_pointer_name(source_name) } else { source_name }
         let field: String = "capture" + i64_text(i)
         let kir_type: String = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
         let _type: i64 = ivec_push(shape, ty)
@@ -2288,7 +2289,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
             if exclusive_slots == 0 { exclusive_slots = ivec_new() }
             let _slot = ivec_push(exclusive_slots, i)
             "(var " + name + ")"
-        } else if writes {
+        } else if by_address {
             scoped_mut_address(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, var_kir_value(frame_scope, binding))
         } else { var_kir_value(frame_scope, binding) }
         buf_push_str(initializers, " " + field + "=" + source)
@@ -4421,6 +4422,7 @@ fn parse_let(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameS
     }
     let init_pos: i64 = cur_pos(frame_scope)
     set_array_view(frame_scope, "", -1)
+    set_partition_range(frame_scope, "", 0)
     let previous_loans = loan_facts_of(frame_scope).string_loans
     let enclosing = begin_sensitive_expression(frame_scope)
     let mut init: String = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
@@ -4486,6 +4488,7 @@ fn parse_let(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameS
     ivec_set(local_table_of(frame_scope).var_bytes_evidence, binding, bytes)
     if aggregate_kind(decl_scope, ty) == AGG_SLICE && is_mut == 0 {
         let frame = closure_frame_of(frame_scope)
+        if slice_is_mutable(decl_scope, ty) { exclusive_bind(frame_scope, binding, init) }
         if frame.array_owner >= 0 && frame.array_owner < binding && frame.array_view == init {
             ivec_set(local_table_of(frame_scope).var_slice_owner, binding, frame.array_owner)
         }
@@ -4589,7 +4592,7 @@ fn parse_assignment(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     } else if id < 0 {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201", "undefined variable `" + name + "`")
     } else {
-        place = if task_write {
+        place = if task_write && aggregate_kind(decl_scope, var_type(local_table_of(frame_scope), id)) == AGG_STRUCT {
             "(un * (var " + exclusive_pointer_name(var_kir_name(local_table_of(frame_scope), id)) + "))"
         } else { var_kir_value(frame_scope, id) }
         set_modal_binding_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, id)
