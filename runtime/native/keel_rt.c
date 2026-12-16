@@ -1147,6 +1147,9 @@ const char* keel_path_realpath(const char* path) {
     return result ? result : "";
 }
 
+// Like keel_fs_os_temp_dir, the returned name lives in the current memory
+// scope. Without one, a successful result remains caller-owned. Removing
+// the directory is a separate responsibility in both cases.
 const char* keel_make_temp_dir(const char* prefix) {
     if (!prefix) prefix = "";
     if (strpbrk(prefix, "/\\")) return "";
@@ -1173,9 +1176,9 @@ const char* keel_make_temp_dir(const char* prefix) {
     if (!created) return "";
 
     const int size = host_utf8_size(path);
-    char* result = size ? malloc((size_t)size) : NULL;
+    char* result = size ? keel_rt_alloc_cstr((size_t)size - 1) : NULL;
     if (!result || !host_utf8_write(path, result, size)) {
-        free(result);
+        if (!keel_mem_has_scoped_arena()) free(result);
         RemoveDirectoryW(path);
         return "";
     }
@@ -1190,11 +1193,11 @@ const char* keel_make_temp_dir(const char* prefix) {
     const size_t suffix_space = sizeof("/XXXXXX");
     if (root_len > SIZE_MAX - suffix_space || prefix_len > SIZE_MAX - suffix_space - root_len) return "";
     const size_t path_size = root_len + prefix_len + suffix_space;
-    char* path = (char*)malloc(path_size);
+    char* path = keel_rt_alloc_cstr(path_size - 1);
     if (!path) return "";
     snprintf(path, path_size, "%s%s%sXXXXXX", root, sep, prefix);
     if (mkdtemp(path)) return path;
-    free(path);
+    if (!keel_mem_has_scoped_arena()) free(path);
     return "";
 #endif
 }
