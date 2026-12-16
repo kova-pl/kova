@@ -336,11 +336,18 @@ pub trait Pair {
                 dispatch = re.search(rf"(?ms)^define i64 @keel_fn_{caller}\(.*?^\}}", ir)
                 self.assertIsNotNone(dispatch, f"Missing native definition for {caller}")
                 slot_args = ", ".join(f"{ty} {ssa_value}" for ty in ("ptr", *argument_types))
+                # Only the slot contract authorizes a synchronous call.
+                # Both implementations happen to be synchronous here.
+                call_attr = ""
+                if method == "read_base":
+                    sync = re.search(r'(?m)^attributes #(\d+) = \{ "keel\.dyn_sync" \}$', ir)
+                    self.assertIsNotNone(sync, "missing verified dynamic call attribute")
+                    call_attr = f" #{sync[1]}"
                 self.assertRegex(dispatch[0], (
                     rf"(?m)^  (?P<slot_ptr>{ssa_value}) = getelementptr inbounds ptr, ptr {ssa_value},"
                     rf" i64 {slot}(?:, [^\n]*)?\n"
                     rf"  (?P<callee>{ssa_value}) = load ptr, ptr (?P=slot_ptr), [^\n]*\n"
-                    rf"(?:  [^\n]*\n)*?  {ssa_value} = call i64 (?P=callee)\({slot_args}\)(?:, [^\n]*)?$"
+                    rf"(?:  [^\n]*\n)*?  {ssa_value} = call i64 (?P=callee)\({slot_args}\){call_attr}(?:, [^\n]*)?$"
                 ))
 
         table = re.search(rf'(?m)^@"{re.escape(vtable)}" = .*constant \[2 x ptr\] (.+)$', ir)
