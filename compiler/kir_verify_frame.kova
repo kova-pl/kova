@@ -255,6 +255,7 @@ struct KirFrameAbi {
     word_bits: i64,
     slab: bool,
     compact: bool,
+    pinned: bool = false,
 }
 
 fn kir_frame_edge(lines: DomainVec[String], index: i64, key: String, prefix: String,
@@ -283,10 +284,17 @@ fn kir_verify_frame_abi(lines: DomainVec[String], abi: KirFrameAbi, points: Doma
     defer states.drop()
     let mut pcs = 0
     let mut pushes = 0
+    let mut pins = 0
     let mut pops = 0
     let mut frees = 0
     for i in 0..lines.len() {
         let row = trim_ascii(lines.index_get(i))
+        if row == "call void @keel_sl_pin_current()" {
+            if i == 0 || trim_ascii(lines.index_get(i - 1)) != abi.entry + ":" {
+                return Err("carrier pin must precede the first user instruction")
+            }
+            pins += 1
+        }
         if contains(row, " = call i8 @llvm.coro.suspend(") { states.push(i) }
         if starts_with(row, "call void @keel_async_frame_set_point(") { pcs += 1 }
         if starts_with(row, "call void @keel_async_frame_push(") { pushes += 1 }
@@ -296,6 +304,7 @@ fn kir_verify_frame_abi(lines: DomainVec[String], abi: KirFrameAbi, points: Doma
             let _stored = rows.insert(row, i)
         }
     }
+    if pins != (if abi.pinned { 1 } else { 0 }) { return Err("carrier pin obligation mismatch") }
     let size = word + " " + v + "size"
     let marker = " \"keel.frame.owner\"=" + lis_quote(abi.clone_name)
     let cleanup = p + "cleanup"

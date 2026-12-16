@@ -19,8 +19,11 @@ fn assert_rejected(ir: String, pattern: String, replacement: String, abi: KirFra
 }
 
 fn frame_abi() {
+    let pinned = DomainMap[String, bool].new()
+    defer pinned.drop()
+    let _timer = pinned.insert("timer", true)
     let options = LisOptions { word_bits: 64, wasm: false, legacy_spawn: true, wasm_entry: false,
-        compact_wasm: false, collect_frames: true }
+        compact_wasm: false, collect_frames: true, pinned_functions: Some(pinned) }
     let source = "declare void @keel_coro_yield()\n" +
         "declare i64 @keel_io_reactor_sleep_ns(i64, i64)\n" +
         "define void @timer() \"keel.may_suspend\"=\"timer\" {\nentry:\n" +
@@ -37,8 +40,10 @@ fn frame_abi() {
     points.push(LisFramePoint { key: "keel.sl.b0.i0", resume: "keel.sl.b0.i0.cont", cancel: "keel.sl.cleanup" })
     points.push(LisFramePoint { key: "keel.sl.b0.i1", resume: "keel.sl.b0.i1.poll", cancel: "keel.sl.b0.i1.cancel", timer: true })
     let abi = KirFrameAbi { prefix: "keel.sl.", clone_name: "timer.sl", name_global: "__keel_sl_name_0",
-        entry: "entry", word_bits: 64, slab: true, compact: false }
+        entry: "entry", word_bits: 64, slab: true, compact: false, pinned: true }
     assert_msg(kir_verify_frame_abi(lines, abi, points).is_ok(), ir)
+    assert_rejected(ir, "call void @keel_sl_pin_current()", "", abi, points)
+    assert_rejected(ir, "call void @keel_sl_pin_current()", "call void @keel_sl_pin_current()\n  call void @keel_sl_pin_current()", abi, points)
     assert_rejected(ir, "@timer.sl(", "@other.sl(", abi, points)
     assert_rejected(ir, "@__keel_sl_name_0", "@__keel_sl_name_1", abi, points)
     assert_rejected(ir, "header = alloca { ptr, ptr, i32, i32 }", "header = alloca { ptr, i32, i32 }", abi, points)

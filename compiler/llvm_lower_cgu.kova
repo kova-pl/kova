@@ -201,6 +201,65 @@ fn lil_free_storage(storage: DomainVec[DomainBytes]) {
     storage.drop()
 }
 
+// The type graph may be recursive. Mark the closure of actual fields and
+// payloads; a trait declaration or an unused function type is not a value.
+fn lil_affine_at(marks: DomainVec[bool], id: i64) -> bool {
+    return id >= 0 && marks.index_get(id)
+}
+
+fn lil_affine_payload(ty: LkpType, marks: DomainVec[bool]) -> bool {
+    if ty.kind == "trait" || ty.kind == "fnptr" || ty.kind == "closure" { return false }
+    if lil_affine_at(marks, ty.first) || lil_affine_at(marks, ty.second) ||
+       lil_affine_at(marks, ty.array_element) { return true }
+    for id in ty.members { if lil_affine_at(marks, id) { return true } }
+    for field in ty.fields { if lil_affine_at(marks, field.type_id) { return true } }
+    for variant in ty.cases {
+        for payload in variant.params { if lil_affine_at(marks, payload.type_id) { return true } }
+    }
+    return false
+}
+
+fn lil_affine_activation(module: LkpModule, f: LkpFunc, marks: DomainVec[bool]) -> bool {
+    if lil_affine_at(marks, f.signature.result) { return true }
+    for param in f.signature.params { if lil_affine_at(marks, param.type_id) { return true } }
+    for j in f.instruction_start..f.instruction_end {
+        let inst = module.instructions.index_get(j)
+        if lil_affine_at(marks, inst.type_id) { return true }
+        for operand in inst.operands {
+            if (operand.kind == "type" || operand.kind == "binding") && lil_affine_at(marks, operand.index) { return true }
+        }
+    }
+    return false
+}
+
+fn lil_affine_activations(module: LkpModule) -> Option[DomainMap[String, bool]] {
+    let marks = DomainVec[bool].with_capacity(module.types.len())
+    defer marks.drop()
+    let mut changed = false
+    for ty in module.types {
+        let bound = ty.thread_bound || ty.kind == "dyn"
+        marks.push(bound)
+        changed = changed || bound
+    }
+    if !changed { return None }
+    while changed {
+        changed = false
+        for i in 0..module.types.len() {
+            if !marks.index_get(i) && lil_affine_payload(module.types.index_get(i), marks) {
+                let _marked = marks.set(i, true)
+                changed = true
+            }
+        }
+    }
+    let pinned = DomainMap[String, bool].new()
+    for f in module.functions {
+        if f.body < 0 || !lil_affine_activation(module, f, marks) { continue }
+        let name = "keel_fn_" + lil_dyn_abi_symbol(f.signature.name, f.dyn_abi)
+        let _added = pinned.insert(name, true)
+    }
+    return Some(pinned)
+}
+
 fn lil_stackless_options(parsed: LkpModule, options: LilLowerOptions) -> Result[Option[LisOptions], String] {
     let mode = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let legacy_spawn = lis_coro_mode_enables_stackless(mode, if options.optimized { 2 } else { 0 }, false)
@@ -230,6 +289,7 @@ fn lil_stackless_options(parsed: LkpModule, options: LilLowerOptions) -> Result[
     }
     return Ok(Some(LisOptions {
         pir_decisions: decisions,
+        pinned_functions: if options.target.kind == 1 { lil_affine_activations(parsed) } else { None },
         word_bits: if options.target.kind == 2 { 32 } else { 64 },
         wasm: options.target.kind != 1, legacy_spawn: legacy_spawn, wasm_entry: false,
         compact_wasm: options.target.kind != 1 && options.size_level >= 4 && !options.line_tables, collect_frames: false,
@@ -256,6 +316,7 @@ fn lil_lower_records(parsed: LkpModule, options: LilLowerOptions, records: Domai
     try lower()
     if let Some(stackless) = try lil_stackless_options(parsed, options) {
         defer { if let Some(table) = stackless.pir_decisions { table.drop() } }
+        defer { if let Some(pinned) = stackless.pinned_functions { pinned.drop() } }
         let lowered = DomainVec[String].new()
         defer lowered.drop()
         let _text = try lis_lower_records(records, stackless, None, Some(lowered))

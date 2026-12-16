@@ -406,6 +406,10 @@ fn lis_emit_clone(mut module_out: LisEmit, plan: LisPlan, removed: DomainMap[Str
                   index: i64, name_global: String, sites: DomainVec[LisSuspendSite]) -> Result[void, String] {
     let fnc = lis_function(plan, index)
     let prefix = lis_prefix(fnc)
+    let pinned = match options.pinned_functions {
+        Some(table) => table.contains(fnc.name),
+        None => false,
+    }
     let mut out = LisEmit { buffer: buf_new() }
     defer out.close()
     let completed = DomainMap[String, String].new()
@@ -466,6 +470,9 @@ fn lis_emit_clone(mut module_out: LisEmit, plan: LisPlan, removed: DomainMap[Str
     for b in 0..fnc.blocks.len() {
         let block = fnc.blocks.index_get(b)
         lis_label(out, block.label)
+        // The initial suspend precedes this block. Pin on the first actual
+        // poll, before the function can materialize a thread-affine value.
+        if b == 0 && pinned { lis_line(out, "call void @keel_sl_pin_current()") }
         if b == 0 && managed { lis_line(out, "call void @keel_sl_cleanup_claim()") }
         for i in 0..block.instructions.len() {
             if b == 0 && i < hoisted { continue }
@@ -527,7 +534,7 @@ fn lis_emit_clone(mut module_out: LisEmit, plan: LisPlan, removed: DomainMap[Str
     let lines = domain_split(assembly, "\n")
     defer lines.drop()
     let abi = KirFrameAbi { prefix: prefix, clone_name: plan.clones.index_get(index), name_global: name_global,
-        entry: entry.label, word_bits: options.word_bits, slab: ramp.explicit_slab, compact: ramp.compact }
+        entry: entry.label, word_bits: options.word_bits, slab: ramp.explicit_slab, compact: ramp.compact, pinned: pinned }
     kir_verify_frame_abi(lines, abi, expected) catch error {
         return Err("coroutine ABI verification of " + fnc.name + ": " + error)
     }
@@ -833,6 +840,7 @@ fn lis_emit_module(preamble: String, functions: DomainVec[LisFunction], options:
     out.append(preamble + "\n")
     if active {
         lis_declarations(out, plan, word)
+        if options.pinned_functions.is_some() { lis_add_declaration(out, plan, "keel_sl_pin_current", "void()") }
         if lis_needs_chunk_request(plan) { lis_add_declaration(out, plan, "keel_wasm_request_chunk", "i32(ptr)") }
     }
     out.flush()
