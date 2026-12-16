@@ -2,10 +2,9 @@ package stage1.pir.pir_model
 
 import std.bytes.{BytesErr}
 import pir_structured.{PIR_STRUCT_TYPE_BASE}
-import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string, domain_hash_prefix, domain_hash_rows, domain_sha256}
 import stage1.storage.vec.{DomainVec}
 import std.encoding.{ByteString}
-import std.hash.xxh3.{Xxh3Hash128, Xxh3State}
 import std.mem.{ByteSize, ArenaMgr, __alloc_state, __free_state}
 
 pub const PIR_NONE: u32 = 0xffffffff
@@ -205,7 +204,7 @@ pub struct PirBorrowType {
 
 struct PirBorrowTable {
     rows: DomainVec[PirBorrowType],
-    digest: Xxh3Hash128,
+    digest: PirDigest,
 }
 
 // Non-serialized expectations derived from the typed instruction graph.
@@ -230,7 +229,7 @@ struct PirStorage {
     borrow_types: Option[PirBorrowTable] = None,
     pools: PirPools,
     ir_arena: Option[ArenaMgr],
-    publication: Option[Xxh3Hash128] = None,
+    publication: Option[PirDigest] = None,
     fn_hir_high_watermark: i64 = 0,
 }
 
@@ -282,7 +281,7 @@ impl PirModule {
         let state = unsafe { ptr_load[PirStorage](self.storage, 0) }
         let table = state.borrow_types ?? { return Err(PirError.InvalidRecord) }
         let current = try pir_borrow_digest(state.pools, table.rows)
-        if current.low != table.digest.low || current.high != table.digest.high {
+        if !pir_digest_eq(current, table.digest) {
             return Err(PirError.InvalidRecord)
         }
         return Ok(PirRows[PirBorrowType] { rows: table.rows })
@@ -340,7 +339,7 @@ impl PirModule {
         let state = unsafe { ptr_load[PirStorage](self.storage, 0) }
         let Some(verified) = state.publication else { return false }
         if let Ok(current) = pir_pool_digest(state.pools) {
-            if verified.low == current.low && verified.high == current.high { return true }
+            if pir_digest_eq(current, verified) { return true }
         }
         self.mark_lowered()
         return false
@@ -374,40 +373,34 @@ impl PirModule {
     }
 }
 
-// All pool rows have fixed-width, padding-free layouts. Frame the native
-// bytes with the pool lengths and reuse one bounded buffer for typed rows.
-fn pir_digest_rows[T](mut hash: Xxh3State, scratch: DomainBytes, rows: DomainVec[T]) -> Xxh3State {
-    let stride = sizeof[T]()
-    let batch = scratch.capacity() / stride
-    let address = builtin.lossy_to[i64](builtin.addr(scratch.as_mut_ptr()))
-    let mut start = 0
-    while start < rows.len() {
-        let count = if rows.len() - start < batch { rows.len() - start } else { batch }
-        for i in 0..count {
-            let row = rows.index_get(start + i)
-            unsafe { ptr_store[T](address, i, row) }
-        }
-        scratch.set_len(count * stride)
-        hash.update(domain_byte_string(scratch))
-        start += count
-    }
-    return hash
+// Private, process-local seals. This does not change KPIR body hashes or
+// the wire format. Recompute every leaf on every check, even for aliases
+// that wrote through a borrowed pool without notifying PirModule.
+fn pir_finish_seal(frame: DomainBytes) -> Result[PirDigest, PirError] {
+    let Some(bytes) = domain_sha256(frame) else { return Err(PirError.InvalidRecord) }
+    defer bytes.drop()
+    let digest = PirContent { bytes: bytes }
+    return Ok(PirDigest {
+        word0: digest.read_word(0, 8), word1: digest.read_word(8, 8),
+        word2: digest.read_word(16, 8), word3: digest.read_word(24, 8),
+    })
 }
 
-// Bind flags to the exact ordered declaration prefix, including ABI and
-// type boundaries. SCC effects and pod body hashes are written later.
-// The contiguous prefix is guaranteed by both streaming and batch lowering.
-fn pir_borrow_digest(pools: PirPools, rows: DomainVec[PirBorrowType]) -> Result[Xxh3Hash128, PirError] {
+// Bind flags to the ordered declaration prefix, including ABI and type
+// boundaries. PirBorrowType is a homogeneous @repr(.c) bool record, so
+// its entire initialized width is meaningful, including new capability flags.
+// Frame that width explicitly rather than selecting individual fields.
+fn pir_borrow_digest(pools: PirPools, rows: DomainVec[PirBorrowType]) -> Result[PirDigest, PirError] {
     if rows.len() > pools.operands.len() - PIR_STRUCT_TYPE_BASE { return Err(PirError.InvalidRecord) }
     let count = PIR_STRUCT_TYPE_BASE + rows.len()
-    let mut scratch = DomainBytes.try_with_capacity(4096) catch { return Err(PirError.OutOfMemory) }
+    let frame = DomainBytes.try_with_capacity(128) catch { return Err(PirError.OutOfMemory) }
+    defer frame.drop()
+    let header: [3]i64 = [2, count, sizeof[PirBorrowType]()]
+    unsafe { ptr_store[[3]i64](builtin.lossy_to[i64](builtin.addr(frame.as_mut_ptr())), 0, header) }
+    frame.set_len(sizeof[[3]i64]())
+    let scratch = DomainBytes.try_with_capacity(4096) catch { return Err(PirError.OutOfMemory) }
     defer scratch.drop()
     let address = builtin.lossy_to[i64](builtin.addr(scratch.as_mut_ptr()))
-    let header: [2]i64 = [1, count]
-    unsafe { ptr_store[[2]i64](address, 0, header) }
-    scratch.set_len(sizeof[[2]i64]())
-    let mut hash = Xxh3State.new()
-    hash.update(domain_byte_string(scratch))
     let mut end = 0
     let mut used = 0
     for i in 0..count {
@@ -421,40 +414,36 @@ fn pir_borrow_digest(pools: PirPools, rows: DomainVec[PirBorrowType]) -> Result[
         used += 1
         if used == 1024 || i + 1 == count {
             scratch.set_len(used * sizeof[u32]())
-            hash.update(domain_byte_string(scratch))
+            if !domain_hash_prefix(frame, scratch, scratch.len()) { return Err(PirError.InvalidRecord) }
             used = 0
         }
     }
-    let prefix = pools.content.slice_owned(0, end) catch { return Err(PirError.OutOfMemory) }
-    defer prefix.drop()
-    hash.update(domain_byte_string(prefix))
-    hash = pir_digest_rows(hash, scratch, rows)
-    return Ok(hash.digest128())
+    if !domain_hash_prefix(frame, pools.content, end) ||
+        !domain_hash_rows(frame, rows, sizeof[PirBorrowType]()) { return Err(PirError.InvalidRecord) }
+    return pir_finish_seal(frame)
 }
 
-fn pir_pool_digest(pools: PirPools) -> Result[Xxh3Hash128, PirError] {
-    let mut scratch = DomainBytes.try_with_capacity(4096) catch { return Err(PirError.OutOfMemory) }
-    defer scratch.drop()
+// Counts frame every pool, including empty sections, in the exact order
+// below. For these padding-free @repr(.c) rows the width is the sum of
+// field widths. Reject ABI drift before reading contiguous initialized bytes.
+fn pir_pool_digest(pools: PirPools) -> Result[PirDigest, PirError] {
+    let frame = DomainBytes.try_with_capacity(512) catch { return Err(PirError.OutOfMemory) }
+    defer frame.drop()
     let counts: [10]i64 = [
         pools.pods.len(), pools.insts.len(), pools.operands.len(), pools.spans.len(),
-        pools.edges.len(), pools.scopes.len(), pools.extra_u32_pool.len(), pools.files.len(), pools.content.len(), pools.decl_reads.len(),
+        pools.edges.len(), pools.scopes.len(), pools.extra_u32_pool.len(), pools.files.len(),
+        pools.decl_reads.len(), pools.content.len(),
     ]
-    let address = builtin.lossy_to[i64](builtin.addr(scratch.as_mut_ptr()))
-    unsafe { ptr_store[[10]i64](address, 0, counts) }
-    scratch.set_len(sizeof[[10]i64]())
-    let mut hash = Xxh3State.new()
-    hash.update(domain_byte_string(scratch))
-    hash = pir_digest_rows(hash, scratch, pools.pods)
-    hash = pir_digest_rows(hash, scratch, pools.insts)
-    hash = pir_digest_rows(hash, scratch, pools.operands)
-    hash = pir_digest_rows(hash, scratch, pools.spans)
-    hash = pir_digest_rows(hash, scratch, pools.edges)
-    hash = pir_digest_rows(hash, scratch, pools.scopes)
-    hash = pir_digest_rows(hash, scratch, pools.extra_u32_pool)
-    hash = pir_digest_rows(hash, scratch, pools.files)
-    hash = pir_digest_rows(hash, scratch, pools.decl_reads)
-    hash.update(domain_byte_string(pools.content))
-    return Ok(hash.digest128())
+    unsafe { ptr_store[[10]i64](builtin.lossy_to[i64](builtin.addr(frame.as_mut_ptr())), 0, counts) }
+    frame.set_len(sizeof[[10]i64]())
+    if !domain_hash_rows(frame, pools.pods, 88) || !domain_hash_rows(frame, pools.insts, 32) ||
+        !domain_hash_rows(frame, pools.operands, 16) || !domain_hash_rows(frame, pools.spans, 8) ||
+        !domain_hash_rows(frame, pools.edges, 8) || !domain_hash_rows(frame, pools.scopes, 8) ||
+        !domain_hash_rows(frame, pools.extra_u32_pool, 4) || !domain_hash_rows(frame, pools.files, 8) ||
+        !domain_hash_rows(frame, pools.decl_reads, 48) || !domain_hash_prefix(frame, pools.content, pools.content.len()) {
+        return Err(PirError.InvalidRecord)
+    }
+    return pir_finish_seal(frame)
 }
 
 fn pir_growing_rows[T](arena: Option[ArenaMgr]) -> Option[DomainVec[T]] {
