@@ -17,12 +17,13 @@ import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest}
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
 import stage1.pir.lkp_to_pir.{
-    PirVerification, lkp_pir_build_source, lkp_pir_check_abi, lkp_to_pir, lkpp_identity_budget,
+    PirVerification, lkp_pir_build_source, lkp_pir_check_abi, lkp_pir_verify_with_input, lkp_to_pir, lkpp_identity_budget,
 }
 import stage1.pir.pir_hash.{PIR_MAX_HASH_BYTES}
 import stage1.pir.pir_model.{PirDigest, pir_digest_eq}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND, PirEffectContract}
-import std.collections.{HashSet, Vec}
+import stage1.storage.map.{DomainSet}
+import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_u64}
 
 fn key(text: String, fingerprint: String) -> Result[(PirDigest, String), String] {
@@ -65,11 +66,12 @@ fn check_bindings() -> Result[void, String] {
     if !pir_digest_eq(digest, right.read_pools().pods.index_get(1).body_blake3) {
         return Err("later materialized body changed")
     }
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.destroy()
-    let contracts = Vec[PirEffectContract].new()
+    let contracts = DomainVec[PirEffectContract].new()
     defer contracts.destroy()
-    for text in [before, after] {
+    for phase in 0..2 {
+        let text = if phase == 0 { before } else { after }
         try lkp_with_body_source[void](text, None, |source: LkpBodySource| -> Result[void, String] {
             let (pir, status) = try lkp_pir_build_source(source, "unit.kova", views, contracts, None)
             defer pir.destroy()
@@ -129,9 +131,9 @@ fn check() -> Result[i64, String] {
     defer full.destroy()
     let expected = kpir_encode(full) catch { return Ok(10) }
     defer expected.destroy()
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.destroy()
-    let contracts = Vec[PirEffectContract].new()
+    let contracts = DomainVec[PirEffectContract].new()
     defer contracts.destroy()
     return lkp_with_body_source[i64](text, None, |source: LkpBodySource| -> Result[i64, String] {
         let before = source.declarations().types.len()
@@ -144,15 +146,22 @@ fn check() -> Result[i64, String] {
         if !actual.eq(expected) { return Ok(14) }
         let decoded = kpir_decode(actual) catch { return Ok(15) }
         defer decoded.destroy()
+        if let Ok(unverified) = lkp_from_pir(module, decoded) {
+            lkp_from_pir_destroy(unverified)
+            return Ok(23)
+        }
+        let restored = lkp_pir_verify_with_input(module, decoded, views, Some(contracts), "unit.kova") catch { return Ok(24) }
+        match restored { PirVerification.Published => {}, _ => { return Ok(25) }, }
         let projected = try lkp_from_pir(module, decoded)
         defer lkp_from_pir_destroy(projected)
         for pod in decoded.read_pools().pods {
             if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { return Ok(16) }
         }
-        let reads = Vec[KpirDeclarationRead].new()
+        let reads = DomainVec[KpirDeclarationRead].new()
         defer reads.destroy()
         let mut prior = pir.read_pools().pods.index_get(0).body_blake3
-        for value in ["1", "2"] {
+        for revision in 1..3 {
+            let value = if revision == 1 { "1" } else { "2" }
             let digest = kpir_declaration_digest(value) catch { return Ok(17) }
             reads.clear()
             reads.push(KpirDeclarationRead { function: "a", declaration: "const limit", digest: digest })
