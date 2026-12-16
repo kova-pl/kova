@@ -160,6 +160,21 @@ fn two(x: ArenaMgr, y: ArenaMgr, c: bool) -> ArenaMgr {
         result = self.invoke(main(init + "return row.copied", row), "check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_unbounded_factories_keep_distinct_retirement_origins(self):
+        for create in ("let a = ArenaMgr.unbounded()",
+                       "let Some(a) = ArenaMgr.try_unbounded() else { return 1 }"):
+            with self.subTest(create=create):
+                program = HEADER + """fn main() -> i64 {
+    """ + create + """
+    let b = ArenaMgr.unbounded()
+    a.destroy()
+    return b.limit_bytes()
+}
+"""
+                self.rejected(program.replace("return b.", "return a."), "return a.")
+                result = self.invoke(program, "check")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_pattern_bindings_preserve_explicit_domains(self):
         optional = ("let Some(guard) = ArenaMgr.try_create(ByteSize.b(42)) else { return 0 }\n"
                     "    guard.destroy()\n    return guard.limit_bytes()")
