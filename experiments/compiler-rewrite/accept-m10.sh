@@ -6,6 +6,7 @@ export KOVA_BIN="$PWD/build/kova" KOVA="$PWD/build/kova"
 export PYTHONPATH="$PWD/tests/cli:$PWD"
 python3 tests/tooling/test_v051_bench.py
 python3 -m pytest -q \
+    tests/cli/test_comptime_constant_index.py \
     tests/cli/test_bmeta_fingerprint_bytes.py tests/cli/test_kpir_binary_protocol.py \
     tests/cli/test_kpir_hotpatch_invalidation.py tests/cli/test_kpir_replay.py \
     tests/cli/test_m10_cache_publication.py tests/cli/test_v051_incremental.py \
