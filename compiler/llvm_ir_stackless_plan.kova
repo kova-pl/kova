@@ -131,7 +131,7 @@ struct LisPlan {
     symbols: DomainMap[String, bool],
 }
 
-fn lis_plan_root(functions: DomainVec[LisFunction], plan: LisPlan, root: i64, required: bool, wasm: bool) -> Result[void, String] {
+fn lis_plan_root(functions: DomainVec[LisFunction], plan: LisPlan, root: i64, required: bool, wasm: bool, verified: bool) -> Result[void, String] {
     if functions.index_get(root).blocks.len() == 0 { return Err("spawn trampoline is not a defined function") }
     let seen = DomainVec[bool].new()
     let queue = DomainVec[i64].new()
@@ -145,11 +145,12 @@ fn lis_plan_root(functions: DomainVec[LisFunction], plan: LisPlan, root: i64, re
         let index = queue.index_get(at)
         at += 1
         let fnc = functions.index_get(index)
-        // coro.destroy currently frees the frame without replaying its
-        // cleanup stack. Reject required polls and let optional roots stay
-        // stackful until destruction can drain these frames.
+        // Only managed native tasks drain cooperatively. Exported poll ABIs
+        // and wasm may destroy pending frames directly, so keep them closed.
+        // A DEFER marker alone is not a proof of a validated lexical route.
         let suspended = index == root || plan.effects.may.index_get(index)
-        if suspended && contains(fnc.attrs, "keel.has_defer") {
+        let managed = !required && !wasm && verified && starts_with(fnc.name, "keel_fn_")
+        if suspended && contains(fnc.attrs, "keel.has_defer") && !managed {
             return Err("deferred cleanup in `" + fnc.name + "` requires stackful fallback")
         }
         if fnc.variadic && suspended {
@@ -409,13 +410,13 @@ fn lis_plan_module(plan: LisPlan, options: LisOptions) -> Result[bool, String] {
         let _symbol = plan.symbols.insert(symbol, true)
         let _poll = plan.polls.set(i, symbol)
         if fnc.blocks.len() != 0 {
-            lis_plan_root(functions, plan, i, true, options.wasm) catch error {
+            lis_plan_root(functions, plan, i, true, options.wasm, options.pir_decisions.is_some()) catch error {
                 return Err("cannot lower " + fnc.name + " to stackless ABI: " + error)
             }
         }
     }
     for n in 0..roots.len() {
-        lis_plan_root(functions, plan, roots.index_get(n), false, options.wasm) catch { }
+        lis_plan_root(functions, plan, roots.index_get(n), false, options.wasm, options.pir_decisions.is_some()) catch { }
     }
     for i in 0..functions.len() {
         let fnc = functions.index_get(i)

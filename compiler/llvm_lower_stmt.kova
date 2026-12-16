@@ -32,7 +32,19 @@ fn lil_cleanup_to(b: LilBody, base: i64) -> Result[void, String] {
             while at < cleanup.locals { locals.push(b.locals.index_get(at)); at += 1 }
             let child = LilBody { module: b.module, out: b.out, allocas: b.allocas, locals: locals,
                                  loops: b.loops, cleanups: cleanups, state: b.state, ty: b.ty, scope: b.scope }
+            // The marker survives only up to the coroutine transform. Ordinary
+            // LLVM code sees a no-op intrinsic, never a runtime cleanup stack.
+            if b.module.options.target.kind == 1 {
+                try lil_declare(b.module, "llvm.donothing", "void", "", "")
+                lil_instruction(b, "call void @llvm.donothing() \"keel.cleanup.enter\"")
+            }
             let _end = try lil_statements(child, cleanup.start, cleanup.end)
+            if !lil_dead(child) {
+                if !cleanups.is_empty() { try lil_cleanup_to(child, 0) }
+                if b.module.options.target.kind == 1 {
+                    lil_instruction(b, "call void @llvm.donothing() \"keel.cleanup.leave\"")
+                }
+            }
         }
     }
     return Ok(void)

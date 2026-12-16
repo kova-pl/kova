@@ -10,7 +10,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.fmt.{Buf, fmt_i64}
 import stage1.storage.text.{domain_split}
-import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, starts_with, strip_prefix, trim_ascii}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, starts_with, strip_prefix, trim_ascii, contains}
 
 fn lis_add_declaration(mut out: LisEmit, plan: LisPlan, name: String, signature: String) {
     if plan.symbols.contains(name) { return }
@@ -43,6 +43,10 @@ fn lis_declarations(mut out: LisEmit, plan: LisPlan, word: String) {
     lis_add_declaration(out, plan, "keel_sl_chan_send_try", "i32(i64, i64)")
     lis_add_declaration(out, plan, "keel_sl_chan_send_arm", "i32(i64, i64)")
     lis_add_declaration(out, plan, "keel_sl_last_status", "i64()")
+    lis_add_declaration(out, plan, "keel_sl_cleanup_claim", "void()")
+    lis_add_declaration(out, plan, "keel_sl_cleanup_finish", "void()")
+    lis_add_declaration(out, plan, "keel_sl_cleanup_enter", "void()")
+    lis_add_declaration(out, plan, "keel_sl_cleanup_leave", "void()")
     lis_add_declaration(out, plan, "keel_sl_coro_step", "i32(ptr)")
     lis_add_declaration(out, plan, "keel_sl_coro_destroy", "void(ptr)")
     lis_add_declaration(out, plan, LIS_SPAWN_STACKLESS, "i64(i64, ptr, ptr)")
@@ -369,7 +373,7 @@ fn lis_emit_prologue(out: LisEmit, ramp: LisRamp, name_global: String, entry: St
     lis_suspend(out, ramp, p + "initial", 0, entry, p + "cleanup", false)
 }
 
-fn lis_emit_epilogue(out: LisEmit, ramp: LisRamp) {
+fn lis_emit_epilogue(out: LisEmit, ramp: LisRamp, managed: bool) {
     let p = ramp.prefix
     let memory = "ptr %" + p + "memory"
     let size = ramp.word + " %" + p + "size"
@@ -392,6 +396,7 @@ fn lis_emit_epilogue(out: LisEmit, ramp: LisRamp) {
     lis_line(out, "ret ptr %" + p + "handle")
 
     lis_label(out, p + "final")
+    if managed { lis_line(out, "call void @keel_sl_cleanup_finish()") }
     lis_suspend(out, ramp, p + "final", 0, p + "final.dead", p + "cleanup", true)
     lis_label(out, p + "final.dead")
     lis_line(out, "unreachable")
@@ -456,15 +461,28 @@ fn lis_emit_clone(mut module_out: LisEmit, plan: LisPlan, removed: DomainMap[Str
     }
     lis_emit_prologue(out, ramp, name_global, entry.label, plan.clones.index_get(index))
 
+    let managed = contains(fnc.attrs, "keel.has_defer")
     let mut point = 0
     for b in 0..fnc.blocks.len() {
         let block = fnc.blocks.index_get(b)
         lis_label(out, block.label)
+        if b == 0 && managed { lis_line(out, "call void @keel_sl_cleanup_claim()") }
         for i in 0..block.instructions.len() {
             if b == 0 && i < hoisted { continue }
             let inst = block.instructions.index_get(i)
             match inst {
                 LisInst.Call(call) => {
+                    if managed && call.callee == "llvm.donothing" {
+                        let text = lis_strip_debug(call.text)
+                        if text == "call void @llvm.donothing() \"keel.cleanup.enter\"" {
+                            lis_line(out, "call void @keel_sl_cleanup_enter()")
+                            continue
+                        }
+                        if text == "call void @llvm.donothing() \"keel.cleanup.leave\"" {
+                            lis_line(out, "call void @keel_sl_cleanup_leave()")
+                            continue
+                        }
+                    }
                     let rewrite = lis_rewrite(plan, call)
                     let site = lis_site_key(prefix, b, i)
                     match rewrite {
@@ -503,7 +521,7 @@ fn lis_emit_clone(mut module_out: LisEmit, plan: LisPlan, removed: DomainMap[Str
             lis_plain_inst(out, plan, removed, fnc, inst, predecessor, true) catch error { return Err(error) }
         }
     }
-    lis_emit_epilogue(out, ramp)
+    lis_emit_epilogue(out, ramp, managed)
     out.append("}\n\n")
     let assembly = out.finish()
     let lines = domain_split(assembly, "\n")
