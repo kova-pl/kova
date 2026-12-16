@@ -13,6 +13,7 @@ import compile_baseline.cgu_partition.{r20_assign_hash_bucket}
 import opt.target_layout.{layout_target, llvm_scalar_layout}
 import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
 import llvm_kir_types
+import std.mem.{UnsafeCell}
 
 fn lkp_cursor(line: LkpLine) -> LkpCursor {
     return LkpCursor { line: line, position: 0 }
@@ -155,8 +156,8 @@ fn lkp_new_type(kind: String, name: String) -> LkpType {
 fn lkp_add_type(p: LkpParser, mut ty: LkpType) -> i64 {
     let id = p.module.types.len()
     if ty.kind != "trait" {
-        ty.abi_slot = p.semantic_count.index_get(0)
-        let _set = p.semantic_count.set(0, ty.abi_slot + 1)
+        ty.abi_slot = p.semantic_count.get()
+        p.semantic_count.set(ty.abi_slot + 1)
     }
     p.module.types.push(ty)
     return id
@@ -201,7 +202,7 @@ fn lkp_insert_derived(p: LkpParser, key: String, kind: String, first: i64, secon
     ty.second = second
     if kind == "closure" {
         let word = lkp_derived(p, "ptr", lkp_primitive(p, "void"), -1)
-        ty.name = "$kir.closure." + fmt_i64(p.semantic_count.index_get(0))
+        ty.name = "$kir.closure." + fmt_i64(p.semantic_count.get())
         ty.fields.push(LkpField { name: "entry", type_id: word })
         ty.fields.push(LkpField { name: "env", type_id: word })
     }
@@ -343,29 +344,24 @@ fn lkp_read_type(p: LkpParser, mut c: LkpCursor) -> Result[i64, String] {
 }
 
 fn lkp_new_parser(module: LkpModule, legacy: bool, lines: DomainVec[LkpLine]) -> LkpParser {
-    let parser = LkpParser {
-        module: module, legacy: legacy, lines: lines,
-        named: DomainMap[String, i64].new(), derived: DomainMap[String, i64].new(),
-        primitives: DomainMap[String, i64].new(), semantic_count: DomainVec[i64].new(),
-        traits: DomainMap[String, i64].new(), functions: DomainMap[String, i64].new(),
-        runtime: DomainMap[String, LkpSignature].new(), aliases: DomainMap[String, u64].new(),
-        contexts: DomainMap[u64, i64].new(),
-        comments: DomainVec[LkpLocation].try_owned_with_capacity(0) ?? DomainVec[LkpLocation].new(),
-        cgu_sources: DomainMap[i64, LkpCguOrigin].new(),
-        source_cursor: DomainVec[i64].new(), binding_counter: DomainVec[i64].new(), cleanup_compat: DomainVec[bool].new(),
-        assignments: DomainVec[String].new(),
-    }
     let mut types = 0
     let mut i = 0
     while i < module.types.len() {
         if module.types.index_get(i).kind != "trait" { types += 1 }
         i += 1
     }
-    parser.semantic_count.push(types)
-    parser.cleanup_compat.push(false)
-    parser.source_cursor.push(0)
-    parser.binding_counter.push(0)
-    return parser
+    return LkpParser {
+        module: module, legacy: legacy, lines: lines,
+        named: DomainMap[String, i64].new(), derived: DomainMap[String, i64].new(),
+        primitives: DomainMap[String, i64].new(), semantic_count: UnsafeCell[i64].new(types),
+        traits: DomainMap[String, i64].new(), functions: DomainMap[String, i64].new(),
+        runtime: DomainMap[String, LkpSignature].new(), aliases: DomainMap[String, u64].new(),
+        contexts: DomainMap[u64, i64].new(),
+        comments: DomainVec[LkpLocation].try_owned_with_capacity(0) ?? DomainVec[LkpLocation].new(),
+        cgu_sources: DomainMap[i64, LkpCguOrigin].new(),
+        source_cursor: UnsafeCell[i64].new(0), binding_counter: UnsafeCell[i64].new(0), cleanup_compat: UnsafeCell[bool].new(false),
+        assignments: DomainVec[String].new(),
+    }
 }
 
 fn lkp_free_parser(p: LkpParser) {
@@ -376,32 +372,24 @@ fn lkp_free_parser(p: LkpParser) {
     }
     let named = p.named
     let primitives = p.primitives
-    let semantic_count = p.semantic_count
     let derived = p.derived
     let traits = p.traits
     let functions = p.functions
     let runtime = p.runtime
     let aliases = p.aliases
     let contexts = p.contexts
-    let cleanup_compat = p.cleanup_compat
     let comments = p.comments
-    let source_cursor = p.source_cursor
-    let binding_counter = p.binding_counter
     let assignments = p.assignments
     named.drop()
     primitives.drop()
-    semantic_count.drop()
     derived.drop()
     traits.drop()
     functions.drop()
     runtime.drop()
     aliases.drop()
     contexts.drop()
-    cleanup_compat.drop()
     comments.drop()
     p.cgu_sources.drop()
-    source_cursor.drop()
-    binding_counter.drop()
     assignments.drop()
 }
 
@@ -689,9 +677,9 @@ fn lkp_declare_function(p: LkpParser, mut c: LkpCursor, external: bool, imported
             if external && old.is_extern && name == "keel_cleanup_push" &&
                 lkp_cleanup_signature(p, sig) && lkp_cleanup_signature(p, old.signature) &&
                 params.index_get(2).type_id != old.signature.params.index_get(2).type_id &&
-                !p.cleanup_compat.index_get(0) {
+                !p.cleanup_compat.get() {
                 let _set = old.signature.params.set(2, LkpField { name: "p2", type_id: lkp_primitive(p, "i64") })
-                let _flag = p.cleanup_compat.set(0, true)
+                p.cleanup_compat.set(true)
                 return Ok(-1)
             }
             return Err(lkp_error(c, "duplicate function or incompatible runtime declaration " + name))
@@ -784,7 +772,7 @@ fn lkp_check_assignment(p: LkpParser, c: LkpCursor, expected: i64, actual: i64) 
 // Only named parameters consume IDs. Scope restoration must never rewind
 // the counter within a body, even for disjoint blocks with the same names.
 fn lkp_scope(p: LkpParser, function_id: i64, bindings: DomainVec[LkpBinding]) -> LkpScope {
-    let _reset = p.binding_counter.set(0, bindings.len())
+    p.binding_counter.set(bindings.len())
     return LkpScope { function_id: function_id, bindings: bindings, cleanups: DomainVec[i64].new() }
 }
 
@@ -797,8 +785,8 @@ fn lkp_bind(p: LkpParser, scope: LkpScope, name: String, type_id: i64) -> LkpOpe
     let mut lowered = name
     if name != "_" {
         if !p.legacy {
-            let id = p.binding_counter.index_get(0)
-            let _set = p.binding_counter.set(0, id + 1)
+            let id = p.binding_counter.get()
+            p.binding_counter.set(id + 1)
             lowered = name + "." + fmt_i64(id)
         }
         scope.bindings.push(LkpBinding { name: lowered, source_name: name, type_id: type_id })
@@ -897,7 +885,7 @@ fn lkp_arg_types(p: LkpParser, c: LkpCursor, out: DomainVec[LkpOperand], start: 
         let actual = lkp_node_type(p, out.index_get(start + i).index)
         let deref = auto_deref && i == 0 && lkp_unwrap_ref(p, actual) == expected
         let cleanup = auto_deref && i == 2 && sig.name == "keel_cleanup_push" &&
-            p.cleanup_compat.index_get(0) && lkp_cleanup_callback(p, actual)
+            p.cleanup_compat.get() && lkp_cleanup_callback(p, actual)
         let exceptions = expected == lkp_primitive(p, "String") || expected == lkp_primitive(p, "mem") ||
             lkp_type(p, expected).kind == "ref"
         if (!deref || exceptions) && !cleanup { try lkp_check_type(p, c, expected, actual) }
