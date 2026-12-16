@@ -894,7 +894,7 @@ fn kpir_current_reads_complete(pools: PirReadPools, current: DomainMap[String, P
 }
 
 fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: DomainSet[String],
-                         invalidate_all: bool, trace: bool) -> Result[void, String] {
+                         prior_valid: bool, complete: bool, trace: bool) -> Result[void, String] {
     let reads = DomainMap[u32, String].create()
     defer reads.drop()
     for read in pools.decl_reads {
@@ -909,8 +909,13 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: Do
         if pod >= pools.pods.len() { return Err("PIR function and pod counts differ") }
         let dependencies = reads.get(builtin.truncate[u32](pod)) ?? ""
         f.pir_cache_key = stage1_pir_digest(pools.pods.index_get(pod).body_blake3) + dependencies
-        f.pir_invalidated = invalidate_all || invalidated.contains(f.signature.name)
-        if trace && f.pir_invalidated {
+        // Reverse reads are path-local history, never a publication proof.
+        // A fresh worktree has none. It still rebuilt and verified these pods
+        // and checked their current declaration reads before this lookup.
+        // Block object reuse for incomplete evidence or a changed reader;
+        // otherwise the complete content key can locate a matching object.
+        f.pir_invalidated = !complete || invalidated.contains(f.signature.name)
+        if trace && (!prior_valid || f.pir_invalidated) {
             unsafe { keel_eprintln("kova kpir invalidated " + f.signature.name) }
         }
         if trace && dependencies != "" {
@@ -973,7 +978,7 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec
     if let Some(open) = cache {
         prior_valid = kpir_previous_readers(open, cache_path, program.digests, invalidated)
     }
-    try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, !prior_valid || !complete, trace)
+    try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, prior_valid, complete, trace)
     stage_mem_mark(program.trace_memory, "pir_default_codegen")
     let nodes = try lil_project_compat_forms(llvm_forms)
     defer nodes.drop()
