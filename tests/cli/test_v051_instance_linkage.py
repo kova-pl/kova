@@ -89,6 +89,21 @@ class InstanceLinkage(unittest.TestCase):
         self.assertFalse(a & b)
         self.assertEqual(self.symbols(self.link(left, right)), a + b)
 
+    def test_vector_mutation_and_drop_from_two_independent_objects(self):
+        # The generated mutation shims remain local. Their parent methods
+        # have one content-addressed identity despite disjoint callers.
+        objects = []
+        for name in ("first", "second"):
+            objects.append(self.build_object(
+                name, "let mut v = Vec[i64].new()\nv.push(21)\nreturn v.index_get(0)",
+                decl="import std.collections.{Vec}"))
+        symbols = [re.findall(r"keel_fn_\$impl\.Vec\.new\$i64\$\$instance\$[0-9a-f]{64}",
+                              self.invoke(self.nm, obj)) for obj in objects]
+        self.assertEqual(len(symbols[0]), 1)
+        self.assertEqual(*symbols)
+        exe = self.link(*objects)
+        self.assertEqual(self.invoke(self.nm, exe).count(symbols[0][0]), 1)
+
     def test_synthesized_implementations_inherit_the_receiver_owner(self):
         template = TEMPLATE + "@derive(Clone)\npub struct Row[T] { pub value: T }\n"
         objects = []
@@ -96,7 +111,7 @@ class InstanceLinkage(unittest.TestCase):
             objects.append(self.build_object(
                 name, "let x = Row[i64] { value: 21 }\nreturn x.clone().value",
                 template=template, decl="import shared.{Row}"))
-        symbols = [re.findall(r"keel_fn_\$method.Row\$i64\$.clone\$instance\$[0-9a-f]{64}",
+        symbols = [re.findall(r"keel_fn_\$method\.Row\$i64\$\.clone\$instance\$[0-9a-f]{64}",
                               self.invoke(self.nm, obj)) for obj in objects]
         self.assertEqual(len(symbols[0]), 1)
         self.assertEqual(*symbols)
