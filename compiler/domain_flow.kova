@@ -302,6 +302,31 @@ fn domain_return_origins(frame_scope: FrameScope, id: i64) -> Option[DomainVec[D
     return Some(domain_rows(p.relations, p.bodies.index_get(index).returned))
 }
 
+// Distinct parameter indices are symbolic, not a promise that the caller
+// supplied distinct storage. Treat a potentially retiring parameter as
+// exclusive at the call boundary, including through a forwarding function.
+fn validate_domain_arguments(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope,
+                             request_scope: RequestScope, p: DomainProgram, call: DomainCall) {
+    if call.actuals.len() < 2 || domain_rows(p.relations, call.destroyed).is_empty() { return }
+    let index = p.functions.get(call.callee) ?? { return }
+    let retired = domain_rows(p.relations, p.bodies.index_get(index).destroyed)
+    for i in 0..retired.len() {
+        let parameter = -1 - retired.index_get(i).input
+        if parameter < 0 || parameter >= call.actuals.len() { continue }
+        let owner = call.actuals.index_get(parameter)
+        if owner < 0 { continue }
+        for j in 0..call.actuals.len() {
+            if j == parameter { continue }
+            let other = call.actuals.index_get(j)
+            if other < 0 || !domain_overlaps(p, owner, other) || !domain_overlaps(p, call.destroyed, other) { continue }
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, call.pos, "E0707",
+                "argument " + i64_text(j + 1) + " may depend on a destroyed ArenaMgr; argument " +
+                i64_text(parameter + 1) + " requires exclusive retirement")
+            return
+        }
+    }
+}
+
 fn validate_domain_sources(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
     let p = escape_summary_of(frame_scope).domains
     domain_link(p)
@@ -309,6 +334,9 @@ fn validate_domain_sources(input_scope: InputScope, frame_scope: FrameScope, rep
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0707",
             "cannot prove field domain independence within the recursive projection budget")
         return
+    }
+    for i in 0..p.calls.len() {
+        validate_domain_arguments(input_scope, frame_scope, report_scope, request_scope, p, p.calls.index_get(i))
     }
     for i in 0..p.bodies.len() {
         validate_domain_retirements(input_scope, frame_scope, report_scope, request_scope, p, p.bodies.index_get(i))

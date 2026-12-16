@@ -181,6 +181,20 @@ fn two(x: ArenaMgr, y: ArenaMgr, c: bool) -> ArenaMgr {
         result = self.invoke(safe, "check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_retiring_input_excludes_aliasing_arguments(self):
+        decl = """fn retire(x: ArenaMgr, y: ArenaMgr) -> i64 {
+    x.destroy()
+    return y.limit_bytes()
+}
+fn pass_on(x: ArenaMgr, y: ArenaMgr) -> i64 { return retire(x, y) }
+"""
+        for callee in ("retire", "pass_on"):
+            with self.subTest(callee=callee):
+                self.rejected(main(f"return {callee}(a, a)", decl), f"return {callee}(a, a)")
+                valid = main(f"return {callee}(a, b)", decl)
+                result = self.invoke(valid, "check")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_armed_cleanup_counts_as_last_use(self):
         source = """import std.collections.{Vec}
 import std.mem.{ArenaMgr, ByteSize}
