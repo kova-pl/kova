@@ -17,6 +17,10 @@ python3 -m pytest -q \
     tests/cli/test_v051_dyn_clients.py tests/cli/test_entity_incarnation.py \
     tests/cli/test_pattern_view_return.py tests/cli/test_entity_short_lease.py \
     tests/cli/test_task_loan_sets.py tests/cli/test_scoped_task_writes.py \
+    tests/cli/test_v051_frame_affinity.py tests/cli/test_task_loan_fields.py \
+    tests/cli/test_task_loan_relays.py tests/cli/test_defer_fields.py \
+    tests/cli/test_drop_suspension.py tests/cli/test_v051_object_ownership.py \
+    tests/cli/test_v051_generic_containers.py tests/cli/test_v047_p0_dyn_abi_fixes.py \
     tests/cli/test_cleanup_drain.py tests/cli/test_dyn_frame_cleanup.py \
     tests/cli/test_v051_instance_linkage.py tests/cli/test_generic_callback_context.py
 "$KOVA_BIN" test tests/conformance/rt_task_scope_permit_p0.kova
@@ -24,6 +28,12 @@ python3 -m pytest -q \
 "$KOVA_BIN" test tests/conformance/task_cleanup_drain.kova
 "$KOVA_BIN" test tests/conformance/pir_scoped_reads.kova
 "$KOVA_BIN" test tests/conformance/pir_read_relay.kova
+"$KOVA_BIN" test tests/conformance/pir_read_drain.kova
+"$KOVA_BIN" test tests/conformance/pir_exclusive.kova
+cancel=tests/stage1_conformance/v1_hardening_s0_cancel_exit
+"$KOVA_BIN" build "$cancel.kova" --verify-llvm --coro-mode=stackless -o "$dest/cancel"
+"$dest/cancel" > "$dest/cancel.stdout"
+diff -u "$cancel.stdout" "$dest/cancel.stdout"
 "$KOVA_BIN" build tests/stage1_conformance/v051_frame_contract.kova --verify-llvm -o "$dest/frame"
 status=0
 "$dest/frame" || status=$?
