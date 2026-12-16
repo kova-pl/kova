@@ -1,0 +1,222 @@
+// Parsed manifests own their vectors. Freeze once at the compiler boundary.
+// The request domain owns the resulting tables. Passes borrow their handles.
+// Explicit release is reserved for the root that received the snapshot.
+package stage1.storage.manifest
+
+import stage1.storage.vec.{DomainVec}
+import std.collections.{Vec}
+import std.sys.workspace.{ManifestOption, ManifestEntry, ManifestDependency, BuildManifest,
+    WorkspaceManifest, manifest_new, parse_manifest, parse_mod_kova, inherit_workspace_dependency}
+import std.sys.workspace.governance.{workspace_path_excluded, workspace_path_segments, workspace_host_build_allowed}
+
+pub struct DomainDependency {
+    pub alias: String, pub package: String, pub version: String, pub fingerprint: u64,
+    pub path: String, pub url: String, pub git: String, pub rev: String, pub hash: String, pub lazy: bool,
+    pub workspace_alias: Option[String], pub options: DomainVec[ManifestOption],
+}
+pub struct DomainLint {
+    pub preset: String,
+    pub deny: DomainVec[String],
+    pub warn: DomainVec[String],
+    pub allow: DomainVec[String],
+}
+pub struct DomainBuildManifest {
+    pub name: String, pub version: String, pub fingerprint: u64, pub min_keel_version: String,
+    pub paths: DomainVec[String], pub capabilities: DomainVec[String], pub dependencies: DomainVec[String], pub links_native: String,
+    pub deps: DomainVec[DomainDependency], pub build_deps: DomainVec[DomainDependency], pub dev_deps: DomainVec[DomainDependency],
+    pub capability_record: String = "",
+    pub edition: String = "",
+    pub allow_experimental: DomainVec[String],
+    pub lint: Option[DomainLint] = None,
+    pub has_explicit_version: bool = false,
+    pub publish: bool = true,
+    pub record_start: i64 = 0,
+    pub record_end: i64 = 0,
+}
+pub struct DomainWorkspace {
+    pub members: DomainVec[String], pub min_keel_version: String, pub overrides: DomainVec[ManifestEntry],
+    pub registries: DomainVec[ManifestEntry], pub remote_cache_url: String, pub remote_cache_mode: String,
+    pub deps: DomainVec[DomainDependency],
+    pub default_members: DomainVec[String],
+    pub exclude: DomainVec[String],
+    pub only_host_build_deps: DomainVec[String],
+}
+pub struct DomainDocument {
+    pub package: Option[DomainBuildManifest],
+    pub workspace: Option[DomainWorkspace],
+    pub build_fn_source: String,
+}
+
+fn freeze_rows[T](rows: []T) -> DomainVec[T] {
+    let out = DomainVec[T].with_capacity(rows.len())
+    for i in 0..rows.len() { out.push(rows[i]) }
+    return out
+}
+
+fn freeze_dependencies(rows: []ManifestDependency) -> DomainVec[DomainDependency] {
+    let out = DomainVec[DomainDependency].with_capacity(rows.len())
+    for i in 0..rows.len() {
+        let options = DomainVec[ManifestOption].with_capacity(rows[i].options.len())
+        for j in 0..rows[i].options.len() { options.push(rows[i].options.index_get(j)) }
+        out.push(DomainDependency {
+            alias: rows[i].alias, package: rows[i].package, version: rows[i].version,
+            fingerprint: rows[i].fingerprint, path: rows[i].path, url: rows[i].url,
+            git: rows[i].git, rev: rows[i].rev, hash: rows[i].hash, lazy: rows[i].lazy,
+            workspace_alias: rows[i].workspace_alias, options: options,
+        })
+    }
+    return out
+}
+
+pub fn freeze_manifest(move raw: BuildManifest) -> DomainBuildManifest {
+    let mut lint: Option[DomainLint] = None
+    if let Some(policy) = raw.lint {
+        let deny = freeze_rows(policy.deny.as_slice())
+        let warn = freeze_rows(policy.warn.as_slice())
+        let allow = freeze_rows(policy.allow.as_slice())
+        lint = Some(DomainLint { preset: policy.preset,
+            deny: deny, warn: warn,
+            allow: allow })
+    }
+    let paths = freeze_rows(raw.paths.as_slice())
+    let capabilities = freeze_rows(raw.capabilities.as_slice())
+    let dependencies = freeze_rows(raw.dependencies.as_slice())
+    let deps = freeze_dependencies(raw.deps.as_slice())
+    let build_deps = freeze_dependencies(raw.build_deps.as_slice())
+    let dev_deps = freeze_dependencies(raw.dev_deps.as_slice())
+    let allow_experimental = freeze_rows(raw.allow_experimental.as_slice())
+    return DomainBuildManifest {
+        name: raw.name, version: raw.version, fingerprint: raw.fingerprint, min_keel_version: raw.min_keel_version,
+        paths: paths, capabilities: capabilities,
+        dependencies: dependencies, links_native: raw.links_native,
+        deps: deps, build_deps: build_deps,
+        dev_deps: dev_deps, capability_record: raw.capability_record,
+        edition: raw.edition, allow_experimental: allow_experimental,
+        lint: lint, has_explicit_version: raw.has_explicit_version, publish: raw.publish,
+        record_start: raw.record_start, record_end: raw.record_end,
+    }
+}
+
+pub fn domain_manifest_new() -> DomainBuildManifest {
+    let raw = manifest_new()
+    return freeze_manifest(move raw)
+}
+
+pub fn domain_parse_manifest(source: String) -> Result[DomainBuildManifest, String] {
+    let raw = try parse_manifest(source)
+    return Ok(freeze_manifest(move raw))
+}
+
+pub fn domain_parse_document(source: String) -> Result[DomainDocument, String] {
+    let raw = try parse_mod_kova(source)
+    let mut package: Option[DomainBuildManifest] = None
+    let mut workspace: Option[DomainWorkspace] = None
+    if let Some(w) = raw.workspace {
+        let members = freeze_rows(w.members.as_slice())
+        let overrides = freeze_rows(w.overrides.as_slice())
+        let registries = freeze_rows(w.registries.as_slice())
+        let deps = freeze_dependencies(w.deps.as_slice())
+        let default_members = freeze_rows(w.default_members.as_slice())
+        let exclude = freeze_rows(w.exclude.as_slice())
+        let only_host_build_deps = freeze_rows(w.only_host_build_deps.as_slice())
+        workspace = Some(DomainWorkspace {
+            members: members, min_keel_version: w.min_keel_version,
+            overrides: overrides, registries: registries,
+            remote_cache_url: w.remote_cache_url, remote_cache_mode: w.remote_cache_mode,
+            deps: deps, default_members: default_members,
+            exclude: exclude, only_host_build_deps: only_host_build_deps,
+        })
+    }
+    let body = raw.build_fn_source
+    if let Some(move m) = move raw.package { package = Some(freeze_manifest(move m)) }
+    return Ok(DomainDocument { package: package, workspace: workspace, build_fn_source: body })
+}
+
+pub fn domain_dependency_release(dep: DomainDependency) { dep.options.drop() }
+
+fn domain_deps_release(deps: DomainVec[DomainDependency]) {
+    for d in deps { domain_dependency_release(d) }
+    deps.drop()
+}
+
+pub fn domain_manifest_release(m: DomainBuildManifest) {
+    m.paths.drop()
+    m.capabilities.drop()
+    m.dependencies.drop()
+    m.allow_experimental.drop()
+    domain_deps_release(m.deps)
+    domain_deps_release(m.build_deps)
+    domain_deps_release(m.dev_deps)
+    if let Some(lint) = m.lint { lint.deny.drop(); lint.warn.drop(); lint.allow.drop() }
+}
+
+pub fn domain_workspace_release(w: DomainWorkspace) {
+    w.members.drop()
+    w.overrides.drop()
+    w.registries.drop()
+    w.default_members.drop()
+    w.exclude.drop()
+    w.only_host_build_deps.drop()
+    domain_deps_release(w.deps)
+}
+
+pub fn domain_document_release(doc: DomainDocument) {
+    if let Some(m) = doc.package { domain_manifest_release(m) }
+    if let Some(w) = doc.workspace { domain_workspace_release(w) }
+}
+
+fn thaw_manifest_strings(rows: DomainVec[String]) -> Vec[String] {
+    let mut out = Vec[String].with_capacity(rows.len())
+    for row in rows { out.push(row) }
+    return move out
+}
+
+pub fn domain_path_excluded(patterns: DomainVec[String], candidate: String) -> bool {
+    let rows = thaw_manifest_strings(patterns)
+    return workspace_path_excluded(rows.as_slice(), candidate)
+}
+
+pub fn domain_host_allowed(allowed: DomainVec[String], package: String) -> bool {
+    let rows = thaw_manifest_strings(allowed)
+    return workspace_host_build_allowed(rows.as_slice(), package)
+}
+
+pub fn domain_path_segments(path: String) -> DomainVec[String] {
+    let parts = workspace_path_segments(path)
+    let out = freeze_rows(parts.as_slice())
+    return out
+}
+
+fn thaw_dependency(d: DomainDependency) -> ManifestDependency {
+    let mut options = Vec[ManifestOption].with_capacity(d.options.len())
+    for option in d.options { options.push(option) }
+    return ManifestDependency {
+        alias: d.alias, package: d.package, version: d.version, fingerprint: d.fingerprint,
+        path: d.path, url: d.url, git: d.git, rev: d.rev, hash: d.hash, lazy: d.lazy,
+        workspace_alias: d.workspace_alias, options: move options,
+    }
+}
+
+// Leave resolution and option conflict rules in std.sys.workspace.
+// Materialize only matching candidates in their original traversal order.
+fn resolve_manifest_member(mut member: Vec[ManifestDependency], mut pool: Vec[ManifestDependency]) -> Result[ManifestDependency, String] {
+    return inherit_workspace_dependency(member.as_slice(), pool.as_slice())
+}
+
+pub fn domain_inherit(d: DomainDependency, workspace: DomainWorkspace) -> Result[DomainDependency, String] {
+    let mut member = Vec[ManifestDependency].with_capacity(1)
+    member.push(thaw_dependency(d))
+    let mut pool = Vec[ManifestDependency].new()
+    let alias = d.workspace_alias ?? ""
+    for row in workspace.deps {
+        if row.alias == alias || row.alias == d.package { pool.push(thaw_dependency(row)) }
+    }
+    let resolved = try resolve_manifest_member(mut member, mut pool)
+    let options = freeze_rows(resolved.options.as_slice())
+    return Ok(DomainDependency {
+        alias: resolved.alias, package: resolved.package, version: resolved.version,
+        fingerprint: resolved.fingerprint, path: resolved.path, url: resolved.url,
+        git: resolved.git, rev: resolved.rev, hash: resolved.hash, lazy: resolved.lazy,
+        workspace_alias: resolved.workspace_alias, options: options,
+    })
+}
