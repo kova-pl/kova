@@ -229,7 +229,7 @@ impl HttpRouter {
             return RoutedResponse { response: HttpResponse.text(HttpStatus.method_not_allowed(), "Method Not Allowed"), allow: route.allow() }
         }
         let response = if let Some(handler) = selection.handler {
-            handler(move request, route.params) catch { HttpResponse.internal_error("Internal Server Error") }
+            handler(request, route.params) catch { HttpResponse.internal_error("Internal Server Error") }
         } else {
             HttpResponse.internal_error("Internal Server Error")
         }
@@ -268,9 +268,9 @@ pub struct MiddlewareContext {
 }
 
 impl MiddlewareContext {
-    // Each by-value hook owns its request. Keep the original for recovery
-    // and for after hooks when a before hook returns an early response.
-    fn snapshot(self) -> MiddlewareContext {
+    // Stored hooks borrow their arguments. To continue with an owned
+    // context, explicitly snapshot it, including a copy of the request body.
+    pub fn snapshot(self) -> MiddlewareContext {
         return MiddlewareContext { request: self.request.snapshot(),
             request_id: self.request_id, started_ns: self.started_ns }
     }
@@ -329,7 +329,7 @@ impl MiddlewareChain {
             while index < hooks.len() {
                 let before = hooks.iter_get(index).before
                 index += 1
-                match before(state.snapshot()) {
+                match before(state) {
                     MiddlewareStep.Continue(move updated) => { state = move updated },
                     MiddlewareStep.Reply(move response) => { reply = Some(response); break },
                 }
@@ -343,10 +343,10 @@ impl MiddlewareChain {
             } else {
                 match invoker {
                     RouteInvoker.Handler(handler) => {
-                        handler(route, state.snapshot()) catch error { recover(state.snapshot(), error) }
+                        handler(route, state) catch error { recover(state, error) }
                     },
                     RouteInvoker.Closure(handler) => {
-                        handler(state.request.snapshot(), route.params) catch error { recover(state.snapshot(), error) }
+                        handler(state.request, route.params) catch error { recover(state, error) }
                     },
                     RouteInvoker.None => {
                         HttpResponse.text(HttpStatus.internal_server_error(), "Internal Server Error")
@@ -358,7 +358,7 @@ impl MiddlewareChain {
             while index > 0 {
                 index -= 1
                 let after = hooks.iter_get(index).after
-                response = after(state.snapshot(), move response)
+                response = after(state, response)
             }
         }
         let allow = if route.status == 405 && response.status == 405 { route.allow() } else { "" }
