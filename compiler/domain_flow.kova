@@ -104,18 +104,18 @@ fn domain_value(p: DomainProgram, body: DomainBody, value: String, pos: i64) -> 
 }
 
 fn domain_bind(frame_scope: FrameScope, name: String, value: String, pos: i64, ty: i64, assignment: bool) {
-    domain_bind_at(frame_scope, name, value, pos, ty, assignment, "")
+    let _source = domain_bind_at(frame_scope, name, value, pos, ty, assignment, "")
 }
 
 fn domain_bind_at(frame_scope: FrameScope, name: String, value: String, pos: i64, ty: i64,
-                  assignment: bool, destination: String) {
-    if ty < first_aggregate_type() && ty != TY_STRING { return }
-    let Some(body) = domain_active(frame_scope) else { return }
+                  assignment: bool, destination: String) -> i64 {
+    if ty < first_aggregate_type() && ty != TY_STRING { return -1 }
+    let Some(body) = domain_active(frame_scope) else { return -1 }
     let p = escape_summary_of(frame_scope).domains
     let source = domain_value(p, body, value, pos)
     if source < 0 {
         if !assignment { let _stale = body.expressions.remove_entry(name) }
-        return
+        return -1
     }
     let target = domain_column(p.relations)
     if assignment {
@@ -126,6 +126,22 @@ fn domain_bind_at(frame_scope: FrameScope, name: String, value: String, pos: i64
     domain_transfer(p.relations, source, target, "", destination, false, pos)
     let _local = body.expressions.insert(name, target)
     body.locals.push(name)
+    return source
+}
+
+// A read near a loop head is parsed before an assignment near its tail.
+// Record the incoming value separately from the merged lexical expression.
+// Only writes to bindings that outlive the iteration need this back edge.
+fn domain_loop_write(frame_scope: FrameScope, id: i64, source: i64, pos: i64) {
+    if source < 0 { return }
+    let Some(body) = domain_active(frame_scope) else { return }
+    if body.graph == 0 { return }
+    let loop = ivec_get(body.graph, 4)
+    if loop == 0 || id >= ivec_get(loop, 3) { return }
+    let node = ivec_get(body.graph, 3)
+    if node < 0 { return }
+    let binding = ivec_get(local_table_of(frame_scope).var_positions, id)
+    body.accesses.push(DomainEvent { value: source, pos: pos, node: node, destroy: false, loop_write: binding })
 }
 
 // The lexical placement depth does not distinguish two managers created
@@ -224,7 +240,7 @@ fn domain_project(frame_scope: FrameScope, base: String, field: String, rendered
     // Narrow only the immediately preceding read of this base. Another
     // projection on a later expression cannot discharge an earlier access.
     if let Some(last) = body.accesses.last() {
-        if !last.destroy && !last.creation && last.value == source && last.node == ivec_get(body.graph, 3) {
+        if last.loop_write < 0 && !last.destroy && !last.creation && last.value == source && last.node == ivec_get(body.graph, 3) {
             let _narrowed = body.accesses.set(body.accesses.len() - 1,
                 DomainEvent { value: projected, node: last.node, pos: last.pos, destroy: false, call_result: last.call_result })
         }
@@ -519,7 +535,7 @@ fn domain_reachable_until(body: DomainBody, start: i64, stop_drop: i64, redefine
         ivec_set(seen, current, 1)
         let node = ivec_get(nodes, current)
         let op = ivec_get(node, 0)
-        if op == 3 && redefined >= 0 && ivec_get(node, 1) == redefined { continue }
+        if current != start && op == 3 && redefined >= 0 && ivec_get(node, 1) == redefined { continue }
         if stop_drop != 0 {
             let target = ivec_get(node, 1)
             if (op == FLOW_OP_DROP_DISARM && target == stop_drop) ||
@@ -573,6 +589,23 @@ fn domain_result_renewed(p: DomainProgram, body: DomainBody, kill: DomainEvent, 
     return false
 }
 
+// Follow the *same* binding version on both sides of retirement. A
+// subsequent whole-value initialization cuts this path, even when it is
+// the same assignment executed by the next iteration.
+fn domain_carried_read(body: DomainBody, write: DomainEvent, kill: DomainEvent) -> i64 {
+    let binding = write.loop_write
+    let to_kill = domain_reachable(body, write.node, 0, binding)
+    if ivec_get(to_kill, kill.node) == 0 { return -1 }
+    let after = domain_reachable(body, kill.node, 0, binding)
+    let nodes = ivec_get(body.graph, 0)
+    for index in 0..write.node {
+        if ivec_get(after, index) == 0 { continue }
+        let node = ivec_get(nodes, index)
+        if ivec_get(node, 0) == 1 && ivec_get(node, 1) == binding { return ivec_get(node, 2) }
+    }
+    return -1
+}
+
 fn validate_domain_retirements(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope,
                                request_scope: RequestScope, p: DomainProgram, body: DomainBody) {
     if domain_rows(p.relations, body.destroyed).is_empty() { return }
@@ -604,6 +637,18 @@ fn validate_domain_retirements(input_scope: InputScope, frame_scope: FrameScope,
         let reached = domain_reachable(body, kill.node, 0, -1)
         for j in 0..body.accesses.len() {
             let read = body.accesses.index_get(j)
+            if read.loop_write >= 0 {
+                if ivec_get(entry, read.node) != 0 && domain_overlaps(p, kill.value, read.value) {
+                    let use_pos = domain_carried_read(body, read, kill)
+                    if use_pos >= 0 {
+                        report_error_at_with_trace(input_scope, frame_scope, report_scope, request_scope, use_pos, "E0707",
+                            "loop reuses a value from a destroyed ArenaMgr; replace it before reading",
+                            "arena retired at line " + i64_text(token_line(token_buffer_of(input_scope), kill.pos)))
+                        break
+                    }
+                }
+                continue
+            }
             if read.creation || read.destroy || ivec_get(reached, read.node) == 0 || (read.node == kill.node && j <= i) { continue }
             if domain_overlaps(p, kill.value, read.value) {
                 if read.call_result && domain_result_renewed(p, body, kill, read) { continue }
