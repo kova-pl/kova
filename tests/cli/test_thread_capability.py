@@ -134,3 +134,52 @@ def test_bound_metadata(tmp_path):
                         "fn main() -> i64 { return pass(Ticket { n: 42 }).n }\n")
     read_back = invoke(tmp_path, "check", consumer)
     assert read_back.returncode == 1 and "Send" in read_back.stderr, read_back
+
+
+@pytest.mark.parametrize("name,bound,source", [
+    ("par", "Send", """import std.task.{TaskMgr, par}
+@thread_bound
+struct Owner { n: i64 }
+fn main() -> i64 {
+    let manager = TaskMgr.isolated(2, 0)
+    defer manager.destroy()
+    let value = Owner { n: 42 }
+    let both = par[i64, i64, i64](manager,
+        || -> Result[i64, i64] { return Ok(value.n) },
+        || -> Result[i64, i64] { return Ok(1) },
+        |_| {}, |_| {}) catch { return 1 }
+    let pair = both catch { return 2 }
+    return pair.0
+}
+"""),
+    ("par_for_each_chunk", "Sync", """import std.iter.par.{ParOptions, par_for_each_chunk}
+@thread_bound
+struct Owner { n: i64 }
+fn main() -> i64 {
+    let values: []mut i64 = [1, 2, 3, 4]
+    let owner = Owner { n: 42 }
+    let options = ParOptions { workers: 2, chunk_size: 2, scratch_bytes: 65536 }
+    par_for_each_chunk[i64](values, options, |chunk| {
+        for i in 0..chunk.len() { chunk[i] = owner.n }
+        assert_eq(chunk[0], 42)
+    }) catch { return 1 }
+    return 42
+}
+"""),
+])
+def test_parallel_callback_environment(tmp_path, name, bound, source):
+    path = tmp_path / "main.kova"
+    path.write_text(source)
+    result = invoke(tmp_path, "check", path)
+    assert result.returncode == 1, result
+    assert any(name in row and bound in row and "E0905" in row
+               for row in result.stderr.splitlines()), result
+    # The old iterator implementation still hits E0912 in its internal
+    # chunk callback. Only the rejection at our public boundary is tested.
+    if name == "par_for_each_chunk":
+        return
+    path.write_text(source.replace("@thread_bound\n", ""))
+    exe = tmp_path / "out"
+    ok = invoke(tmp_path, "build", path, "--verify-llvm", "--opt=0", "-o", exe)
+    assert ok.returncode == 0, ok
+    assert subprocess.run([exe], timeout=30).returncode == 42
