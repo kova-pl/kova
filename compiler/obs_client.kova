@@ -687,16 +687,16 @@ fn obs_ring_page(payload: []u8, windowed: bool, worker: u64, cursor: RingReadCur
     for i in 0..count { if obs_read_event(payload, prefix + i * 64).worker != worker { return None } }
     return Some(page)
 }
-fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error: Vec[i64]) -> Option[ObsSlice] {
-    let Some(move args_owner) = obs_client_args(mut client, 20) else { return None }
+fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64) -> Result[ObsSlice, i64] {
+    let Some(move args_owner) = obs_client_args(mut client, 20) else { return Err(OBS_UNAVAILABLE) }
     let mut args = move args_owner
     defer args.drop()
-    let Some(move overview_args_owner) = obs_client_args(mut client, 0) else { return None }
+    let Some(move overview_args_owner) = obs_client_args(mut client, 0) else { return Err(OBS_UNAVAILABLE) }
     let mut overview_args = move overview_args_owner
     defer overview_args.drop()
-    let Some(move overview) = obs_client_call(mut client, 2, mut overview_args) else { return None }
+    let Some(move overview) = obs_client_call(mut client, 2, mut overview_args) else { return Err(OBS_UNAVAILABLE) }
     defer overview.payload.drop()
-    if overview.status != OBS_OK || overview.payload.len() != 24 { let _error = error.set(0, obs_invalid_evidence_status(overview.status)); return None }
+    if overview.status != OBS_OK || overview.payload.len() != 24 { return Err(obs_invalid_evidence_status(overview.status)) }
     let workers = obs_read_le(overview.payload.as_slice(), 20, 4)
     let _lease = obs_write_le(mut args, 64, 8, lease)
     let _limit = obs_write_le(mut args, 76, 4, builtin.lossy_to[u64](OBS_RING_LIMIT))
@@ -707,6 +707,7 @@ fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error:
     let mut pages = 0
     let mut accepted = false
     let mut failed = false
+    let mut error = OBS_UNAVAILABLE
     let mut windowed = true
     while worker < workers && pages < OBS_RING_MAX_PAGES && !failed {
         let _worker = obs_write_le(mut args, 72, 4, worker)
@@ -723,7 +724,7 @@ fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error:
             }
             let ObsFrame { payload: move payload, status, .. } = move reply
             if status != OBS_OK && status != OBS_PARTIAL {
-                let _error = error.set(0, status); payload.drop(); failed = true; break
+                error = status; payload.drop(); failed = true; break
             }
             if !windowed && status == OBS_PARTIAL && payload.len() == 0 {
                 e.event_history_missing = true; payload.drop(); break
@@ -753,7 +754,7 @@ fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error:
         e.ring_gap = e.ring_gap || cursor.has_gap
         worker += 1
     }
-    if failed && !accepted { return None }
+    if failed && !accepted { return Err(error) }
     e.event_history_missing = e.event_history_missing || failed || worker < workers
     if !e.events.is_empty() {
         e.start = e.events.index_get(0).time; e.end = e.start
@@ -766,7 +767,7 @@ fn obs_client_ring_slice(mut client: ObsClient, lease: u64, tag: u64, mut error:
     let mut slice = obs_slice(mut e, OBS_PARTIAL, lease, tag, 0, "")
     // Keep validated pages after advancing the remote tail, even if page admission fails.
     client.captures.push(ObsCapture { lease: lease, evidence: move e })
-    return Some(move slice)
+    return Ok(move slice)
 }
 pub fn obs_client_causal_slice(mut client: ObsClient, lease: u64, tag: u64, budget: i64, cursor: String) -> ObsResponse {
     if obs_failure(client.build_id, OBS_DENIED, budget, "token_budget").json == "" { return obs_empty_response(OBS_DENIED) }
@@ -797,10 +798,9 @@ pub fn obs_client_causal_slice(mut client: ObsClient, lease: u64, tag: u64, budg
         let mut reply = move reply_owner
         defer reply.payload.drop()
         if reply.status == OBS_UNAVAILABLE && reply.payload.len() == 0 {
-            let mut error = Vec[i64].new(); error.push(OBS_UNAVAILABLE)
-            defer error.drop()
-            let Some(move frozen) = obs_client_ring_slice(mut client, lease, tag, mut error) else { return obs_failure(client.build_id, error.index_get(0), budget, "event_history") }
-            frozen
+            obs_client_ring_slice(mut client, lease, tag) catch status {
+                return obs_failure(client.build_id, status, budget, "event_history")
+            }
         } else {
             if reply.status != OBS_OK && reply.status != OBS_PARTIAL { return obs_failure(client.build_id, reply.status, budget, "event_history") }
             let Some(move e_owner) = obs_decode_evidence(mut reply.payload, client.build_id) else { return obs_failure(client.build_id, OBS_UNAVAILABLE, budget, "event_history") }

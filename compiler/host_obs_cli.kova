@@ -118,7 +118,7 @@ fn hoc_json_scalar(mut c: ObsJsonCursor, maximum: u64, signed: bool) -> Result[u
     let value = try hoc_number(str_slice(c.text, start, c.pos), if negative { 9223372036854775808 } else { maximum })
     return Ok(if negative && value != 0 { (~value) + 1 } else { value })
 }
-fn hoc_plan(path: String, site: DomainVec[u32]) -> Result[Bytes, String] {
+fn hoc_plan(path: String, mut site: u32) -> Result[Bytes, String] {
     let text = unsafe { keel_read_file(path) }; let paths = Vec[String].new(); defer paths.drop()
     if obs_json_redact(text, false, paths.as_slice()).is_none() { return Err("invalid lease plan JSON") }
     let mut c = ObsJsonCursor { text: text, pos: 0 }
@@ -130,7 +130,7 @@ fn hoc_plan(path: String, site: DomainVec[u32]) -> Result[Bytes, String] {
         if !hoc_json_take(mut c, 58) { bytes.drop(); return Err("invalid lease plan field") }
         if name == "site_id" && !have_site {
             let value = hoc_json_scalar(mut c, 4294967295, false) catch { bytes.drop(); return Err("invalid site_id") }
-            let _set = site.set(0, builtin.lossy_to[u32](value)); have_site = true
+            site = builtin.lossy_to[u32](value); have_site = true
         } else if name == "instructions" && !have_plan {
             have_plan = true
             if !hoc_json_take(mut c, 91) { bytes.drop(); return Err("invalid instructions") }
@@ -160,7 +160,7 @@ fn hoc_plan(path: String, site: DomainVec[u32]) -> Result[Bytes, String] {
         if hoc_json_take(mut c, 125) { break }
         if !hoc_json_take(mut c, 44) { bytes.drop(); return Err("invalid lease plan") }
     }
-    if !have_site || !have_plan || site.index_get(0) == 0 || bytes.len() == 0 { bytes.drop(); return Err("lease plan requires site_id and instructions") }
+    if !have_site || !have_plan || site == 0 || bytes.len() == 0 { bytes.drop(); return Err("lease plan requires site_id and instructions") }
     return Ok(bytes)
 }
 fn hoc_print(response: ObsResponse) -> i64 {
@@ -438,14 +438,15 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let checkpoint = audit_path + ".obs-" + str_slice(build_blake3_hex(target + "\n" + obs_hex(auth.as_slice(), 64)), 0, 32)
     if command == "overview" { return Ok(hoc_print(obs_client_overview(mut client, budget))) }
     if command == "open" {
-        let site = DomainVec[u32].new(); defer site.drop(); site.push(0)
-        let mut instructions = try hoc_plan(get("--plan", ""), site); defer instructions.drop()
+        let mut site: u32 = 0
+        let mut instructions = try hoc_plan(get("--plan", ""), mut site)
+        defer instructions.drop()
         let text = get("--ttl", "15s"); let ms = ends_with(text, "ms"); let suffix = if ms { 2 } else { 1 }
         if !ms && !ends_with(text, "s") { return Err("TTL requires a duration in s or ms") }
         let ttl = (try hoc_number(str_slice(text, 0, str_len(text) - suffix), if ms { 4294967295 } else { 4294967 })) * (if ms { 1 } else { 1000 })
         let key_text = get("--idempotency-key", ""); if key_text == "" { return Err("missing --idempotency-key") }
         let mut key = try hoc_hex(str_slice(build_blake3_hex(key_text), 0, 32), 16, false); defer key.drop()
-        let response = obs_client_open_lease(mut client, site.index_get(0), mut instructions, builtin.lossy_to[u32](ttl), mut key, builtin.lossy_to[u64](unsafe { keel_wall_now_ns() } / 1000000))
+        let response = obs_client_open_lease(mut client, site, mut instructions, builtin.lossy_to[u32](ttl), mut key, builtin.lossy_to[u64](unsafe { keel_wall_now_ns() } / 1000000))
         if response.status == OBS_OK {
             let lease = client.leases.index_get(0); let path = checkpoint + f".lease-{lease.id}"
             let now = (client.clock)(); let wall = builtin.lossy_to[u64](unsafe { keel_wall_now_ns() }) + (if lease.deadline > now { lease.deadline - now } else { 0 })
