@@ -959,7 +959,7 @@ fn stage1_detach_program(request_scope: RequestScope, pir: PirModule, declaratio
 }
 
 fn stage1_capture_program(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String], input: String,
-                          target: ArenaMgr, replay: Option[DomainBytes]) -> Result[Stage1VerifiedProgram, String] {
+                          replay: Option[DomainBytes]) -> Result[Stage1VerifiedProgram, String] {
     return lkp_with_frontend_body_source[Stage1VerifiedProgram]("", Some(forms), st_hir_frontend_bodies(request_scope),
         |source: LkpBodySource| -> Result[Stage1VerifiedProgram, String] {
             let pir = try stage1_build_pir_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, source, input, None, PirBuildMode.Publishable, replay)
@@ -967,7 +967,7 @@ fn stage1_capture_program(input_scope: InputScope, decl_scope: DeclScope, frame_
             if (build_plan_of(request_scope).emit_cgu_sources != 0) {
                 let _manifest = bmeta_cache_manifest(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, 0, false, Some(declarations.cgu_contracts))
             }
-            let snapshot = with (mem: target) { stage1_detach_program(request_scope, pir, declarations, forms) }
+            let snapshot = stage1_detach_program(request_scope, pir, declarations, forms)
             let owned = snapshot catch message { pir.destroy(); return Err(message) }
             return Ok(owned)
         })
@@ -1020,7 +1020,7 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
     let mut typed = opts
     typed.check_without_kir = true
     typed.capture_pir = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String]| -> Option[Stage1VerifiedProgram] {
-        let product = stage1_capture_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, forms, input, target, replay) catch message {
+        let product = stage1_capture_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, forms, input, replay) catch message {
             if error_count(report_scope) == 0 { report_error(report_scope, request_scope, "E0916", input, 1, 1, message) }
             return None
         }
@@ -1037,7 +1037,10 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
     let pending = with (mem: scratch) { DomainVec[TestTodoCase].new() }
     let (ok, result) = with (mem: scratch) {
         let emitted = compile_input(input, project, testing, typed, timings, 0, 0, false, Some(pending))
-        (emitted.success && host_snapshot_loaded_sources_into(project, loaded), emitted.program)
+        // The verified module owns a separate pool. Copy its ABI and
+        // digest rows into the parent domain before parser storage retires.
+        let ready = emitted.success && host_snapshot_loaded_sources_into(project, loaded)
+        scratch.evacuate((ready, emitted.program))
     }
     host_reset_loaded_sources(project)
     if ok { stage1_copy_test_manifest(pending, todos) }
