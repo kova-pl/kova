@@ -1,0 +1,94 @@
+package carriers.owned_cleanup
+
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline}
+import std.process.{env_get}
+
+extern "C" fn keel_io_reactor_create() -> i64
+extern "C" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
+extern "C" fn keel_io_reactor_destroy(reactor: i64)
+extern "C" fn keel_sl_stats_spawned() -> i64
+extern "C" fn keel_sl_stats_suspends() -> i64
+
+@unique
+struct Token { id: i64 }
+impl Drop for Token {
+    fn drop(move self) {
+        if self.id == 42 { println("drop 42") }
+        else { assert_eq(self.id, 7); println("drop 7") }
+    }
+}
+
+fn leaf(reactor: i64, cancel: bool, move delivered: Token) -> Result[void, i64] {
+    defer delivered.drop()
+    errdefer { println("rollback") }
+    defer {
+        println("leaving")
+        assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 2000000) }, 0)
+        println("left")
+    }
+    let delay = if cancel { 10000000000 } else { 1000000 }
+    let status = unsafe { keel_io_reactor_sleep_ns(reactor, delay) }
+    assert_eq(delivered.id, 42)
+    if cancel { assert_eq(status, 4); return Err(status) }
+    assert_eq(status, 0)
+    return Ok(void)
+}
+
+fn outer(reactor: i64, cancel: bool, move primary: Token) {
+    let rest = Token { id: 7 }
+    // Implicit cleanup remains armed in the caller across all nested polls.
+    for i in 0..3 {
+        assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 1000000) }, 0)
+        assert_eq(primary.id, 42)
+    }
+    let status = leaf(reactor, cancel, move primary)
+    assert_eq(status.is_err(), cancel)
+    assert_eq(rest.id, 7)
+    println("outer")
+}
+
+fn main() -> i64 {
+    let cancel = (env_get("KOVA_TEST_CANCEL") ?? "") == "1"
+    let local = (env_get("KOVA_TEST_LOCAL") ?? "") == "1"
+    let reactor = unsafe { keel_io_reactor_create() }
+    assert(reactor != 0)
+    defer { unsafe { keel_io_reactor_destroy(reactor) } }
+    let manager = if local { TaskMgr.local(1) } else { TaskMgr.isolated(4, 1) }
+    defer manager.destroy()
+    let launcher = TaskMgr.local(1)
+    defer launcher.destroy()
+    let parent = TaskScope.new(launcher, Deadline.none())
+    assert(parent.spawn(move || {
+        assert(manager.spawn(move || {
+            let ticket = Token { id: 42 }
+            outer(reactor, cancel, move ticket)
+        }).is_ok())
+    }).is_ok())
+    assert(launcher.join(Deadline.none()))
+    if cancel {
+        // Pump local work too. Cancel only when the fourth wait has parked,
+        // never during the three required successful resumptions.
+        let end = monotonic_now_ns() + 3000000000
+        while unsafe { keel_sl_stats_suspends() } < 4 {
+            assert(monotonic_now_ns() < end)
+            assert(!manager.join(Deadline.at_ns(monotonic_now_ns() + 10000000)))
+        }
+        assert_eq(manager.active(), 1)
+        parent.cancel()
+        parent.cancel()
+        assert(parent.join().is_err())
+        parent.destroy()
+    }
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    if !cancel {
+        assert(parent.join().is_ok())
+        parent.destroy()
+    }
+    assert_eq(manager.active(), 0)
+    assert_eq(manager.completed(), 1)
+    assert_eq(unsafe { keel_sl_stats_spawned() }, 1)
+    assert(unsafe { keel_sl_stats_suspends() } >= 5)
+    println("drained")
+    return 42
+}
