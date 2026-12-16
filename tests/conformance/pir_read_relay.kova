@@ -1,0 +1,49 @@
+package tests.conformance.pir_read_relay
+
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import stage1.llvm_kir_parse.{lkp_with_body_source}
+import stage1.pir.lkp_to_pir.{PirVerification, PirBuildMode, lkp_pir_build_source_with_mode}
+import stage1.pir.pir_borrow_verify.{pir_verify_semantics}
+import stage1.pir.pir_verify_scc.{PirEffectContract}
+import stage1.pir.pir_model.{PirModule, PirError}
+
+fn module(extra: String) -> Result[PirModule, PirError] {
+    let code = "KIR 2\nEXT keel_coro_yield void\n" +
+        "FN worker i64 a:slice:i64\nEXPR (call keel_coro_yield)\nRET (call helper (var a))\nENDFN\n" +
+        "FN helper i64 input:slice:i64\n" + extra + "RET (SLICE_BYTE (var input) (scalar i64 0))\nENDFN\n"
+    let views = DomainSet[String].create()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer { views.drop(); contracts.drop() }
+    let result = lkp_with_body_source[PirModule](code, None, |source| {
+        let (pir, verdict) = try lkp_pir_build_source_with_mode(source, "", views, contracts, None, PirBuildMode.VerifyOnly)
+        if let PirVerification.Borrow(_) = verdict { return Ok(pir) }
+        pir.destroy()
+        return Err("unprotected slice survived suspension")
+    }) catch { return Err(PirError.InvalidRecord) }
+    return Ok(result)
+}
+
+@test
+fn a_borrow_proof_requires_the_actual_helper_and_slot() -> Result[void, PirError] {
+    let pir = try module("")
+    defer pir.destroy()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer contracts.drop()
+    contracts.push(PirEffectContract { symbol: "worker", loan_binding: "a.0", loan_owner: 1, loan_scope: 2, loan_submission: 3 })
+    assert((try pir_verify_semantics(pir, contracts)).is_some())
+    let row = PirEffectContract { symbol: "helper", relay_slot: 0, relay_binding: "input.0" }
+    contracts.push(row)
+    assert((try pir_verify_semantics(pir, contracts)).is_none())
+    let copied = try module("LET alias slice:i64 (var input)\n")
+    defer copied.destroy()
+    assert(pir_verify_semantics(copied, contracts).is_err())
+    let _slot = contracts.set(1, PirEffectContract { symbol: "helper", relay_slot: 1, relay_binding: "input.0" })
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    let _target = contracts.set(1, PirEffectContract { symbol: "missing", relay_slot: 0, relay_binding: "input.0" })
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    let _ok = contracts.set(1, row)
+    contracts.push(row)
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    return Ok(void)
+}
