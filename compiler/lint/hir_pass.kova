@@ -7,6 +7,7 @@ import runtime_abi
 import driver_tool_inputs
 import driver_diag_explain
 import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 
 fn lint_source(report_scope: ReportScope, file: String) -> String {
     let record: i64 = snapshot_record(report_scope, file)
@@ -156,23 +157,6 @@ fn lint_contains(s: String, needle: String) -> bool {
     return false
 }
 
-fn lint_shadowed(domain: FrontendAnalysisIndex, index: i64) -> bool {
-    let pos: i64 = ivec_get(domain.snapshot_locals, index)
-    let name: String = svec_get(domain.snapshot_local_strings, index / 4 * 2)
-    let owner: String = svec_get(domain.snapshot_local_strings, index / 4 * 2 + 1)
-    let depth: i64 = ivec_get(domain.snapshot_locals, index + 3)
-    let mut i: i64 = 0
-    while i < index {
-        if str_eq(svec_get(domain.snapshot_local_strings, i / 4 * 2), name) &&
-            str_eq(svec_get(domain.snapshot_local_strings, i / 4 * 2 + 1), owner) &&
-            ivec_get(domain.snapshot_locals, i + 3) < depth {
-            return true
-        }
-        i += 4
-    }
-    return false
-}
-
 fn lint_unused_imports(usage: LintReferenceUsage, input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
     let mut f: i64 = 0
     while f < svec_len(analysis_index_of(report_scope).snapshot_files) {
@@ -221,16 +205,8 @@ fn lint_unused_imports(usage: LintReferenceUsage, input_scope: InputScope, decl_
     }
 }
 
-fn lint_name_in_file(input_scope: InputScope, file: String, name: String) -> bool {
-    let mut pos = 0
-    while pos < svec_len(token_buffer_of(input_scope).tok_texts) {
-        if str_eq(svec_get(token_buffer_of(input_scope).tok_files, pos), file) && str_eq(token_text(token_buffer_of(input_scope), pos), name) { return true }
-        pos += 1
-    }
-    return false
-}
-
 fn lint_unused_variables(usage: LintReferenceUsage, input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let cache = DomainMap[String, DomainSet[String]].new()
     let mut i: i64 = 0
     while i < ivec_len(analysis_index_of(report_scope).snapshot_locals) {
         let pos: i64 = ivec_get(analysis_index_of(report_scope).snapshot_locals, i)
@@ -241,13 +217,19 @@ fn lint_unused_variables(usage: LintReferenceUsage, input_scope: InputScope, dec
             let line: i64 = token_line(token_buffer_of(input_scope), pos)
             let col: i64 = ivec_get(token_buffer_of(input_scope).tok_cols, pos)
             let length: i64 = str_len(name)
+            let ty = ivec_get(analysis_index_of(report_scope).snapshot_locals, i + 1)
+            let skip = lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) ||
+                lint_rename_candidates(cache, file, lint_file_tokens(input_scope, report_scope, file),
+                    token_buffer_of(input_scope).tok_texts).contains("_" + name)
             lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0102", "unused variable `" + name + "`",
                 file, line, col, length,
-                if lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(analysis_index_of(report_scope).snapshot_locals, i + 1)) || lint_name_in_file(input_scope, file, "_" + name) { "" } else { "Prefix unused variable with `_`" },
+                if skip { "" } else { "Prefix unused variable with `_`" },
                 offset, offset, "_")
         }
         i += 4
     }
+    for item in cache { item.value.drop() }
+    cache.drop()
 }
 
 fn lint_dead_code(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
@@ -311,10 +293,15 @@ fn lint_unreachable(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
 }
 
 fn lint_shadowed_bindings(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let depths = DomainMap[String, i64].new()
+    defer depths.drop()
+    let domain = analysis_index_of(report_scope)
     let mut i: i64 = 0
-    while i < ivec_len(analysis_index_of(report_scope).snapshot_locals) {
-        let name: String = svec_get(analysis_index_of(report_scope).snapshot_local_strings, i / 4 * 2)
-        if !str_eq(name, "_") && !str_starts_with(name, "_") && lint_shadowed(analysis_index_of(report_scope), i) {
+    while i < ivec_len(domain.snapshot_locals) {
+        let name = svec_get(domain.snapshot_local_strings, i / 4 * 2)
+        let owner = svec_get(domain.snapshot_local_strings, i / 4 * 2 + 1)
+        let depth = ivec_get(domain.snapshot_locals, i + 3)
+        if !str_starts_with(name, "_") && lint_note_depth(depths, owner, name, depth) {
             let pos: i64 = ivec_get(analysis_index_of(report_scope).snapshot_locals, i)
             let file: String = svec_get(token_buffer_of(input_scope).tok_files, pos)
             lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0106", "binding `" + name + "` shadows an outer binding",
