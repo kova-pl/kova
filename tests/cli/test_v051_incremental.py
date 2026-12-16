@@ -64,6 +64,102 @@ class IncrementalNative(unittest.TestCase):
         self.assertEqual(binary.returncode, result, binary.stdout + binary.stderr)
         return run.stderr
 
+    def rejected(self, path):
+        binary = path / ("rejected.exe" if os.name == "nt" else "rejected")
+        command = [KOVA, "build", path, "--opt=0", "--format=json", "-o", binary]
+
+        def diagnostics(env):
+            result = subprocess.run(command, cwd=self.root, text=True, capture_output=True,
+                                    timeout=120, env=env)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertFalse(binary.exists())
+            errors = json.loads(result.stdout.splitlines()[0])["diagnostics"]
+            self.assertTrue(errors, result.stdout)
+            return errors
+
+        warm = diagnostics(self.env)
+        self.assertEqual(warm, diagnostics(dict(self.env, KEEL_NO_CACHE="1")))
+        return warm
+
+    def test_generic_instance_stays_in_its_own_module(self):
+        original = VALUE.replace("fn private_value", "fn identity[T](x: T) -> T { return x }\nfn private_value")
+        original = original.replace("return 41", "return identity(41)")
+        path = self.project("generics", original)
+        self.native(path, 41, 3)
+        self.native(path, 41, 0)
+        source = path / "src/provider.kova"
+        added = original.replace("return identity", "let _extra = identity(true)\n    return identity")
+        source.write_text(added)
+        self.native(path, 41, 1)
+        source.write_text(added.replace("41", "42"))
+        self.native(path, 42, 1)
+        self.native(path, 42, KEEL_NO_CACHE="1")
+
+    def test_changed_return_origin_and_shifted_diagnostics(self):
+        from test_domain_sources import SWAP
+
+        # Keep the generic recursive relay in another package. Changing only
+        # its callee swaps which of the caller's arenas is still live.
+        imports, definitions = SWAP.split("struct Pair", 1)
+        definitions, entry = definitions.split("fn main", 1)
+        provider = ("package provider\npub struct Pair" + definitions).replace(
+            "first: T, second: T", "pub first: T, pub second: T"
+        ).replace("fn relay", "pub fn relay")
+        main = "import provider.{Pair, relay}\n" + imports + "fn main" + entry
+        path = self.project("origins", provider, "package unused\n", main)
+        self.native(path, 42)
+        self.native(path, 42)
+        (path / "src/provider.kova").write_text(provider.replace(
+            "move p.second, second: move p.first", "move p.first, second: move p.second"
+        ))
+        failures = self.rejected(path)
+        self.assertEqual({d["code"] for d in failures}, {"E0707"})
+        self.assertTrue(any("let kept" in main.splitlines()[d["line"] - 1] for d in failures))
+        (path / "src/main.kova").write_text("// move source positions\n\n" + main)
+        shifted = self.rejected(path)
+        self.assertEqual([d["line"] for d in shifted], [d["line"] + 2 for d in failures])
+
+    def test_removed_impl_invalidates_unchanged_dyn_client(self):
+        implementation = "impl Read for Item { fn read(self) -> i64 { return self.value } }\n"
+        provider = """package provider
+pub trait Read { fn read(self) -> i64; }
+pub struct Item { pub value: i64 }
+"""
+        reader = """package reader
+import provider.{Item, Read}
+pub fn read_value() -> i64 {
+    let view: dyn Read = Item { value: 41 }
+    return view.read()
+}
+"""
+        path = self.project("dyn", provider + implementation, reader)
+        self.native(path, 41)
+        self.native(path, 41)
+        (path / "src/provider.kova").write_text(provider)
+        errors = self.rejected(path)
+        self.assertTrue(any("Read" in d["message"] and "Item" in d["message"] for d in errors), errors)
+
+    def test_target_change_cannot_reuse_native_objects_for_wasm(self):
+        path = self.project("targets")
+        self.native(path, 41, 3)
+        output = path / "program.wasm"
+
+        def wasm(env):
+            result = subprocess.run(
+                [KOVA, "build", path, "--target=wasm32-unknown-unknown", "--opt=0",
+                 "--format=json", "--timings", "-o", output],
+                cwd=self.root, env=env, timeout=120, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1])["cgu_hits"], 0)
+            artifact = output.read_bytes()
+            self.assertEqual(artifact[:4], b"\0asm")
+            output.unlink()
+            return artifact
+
+        self.assertEqual(wasm(self.env), wasm(dict(self.env, KEEL_NO_CACHE="1")))
+        self.native(path, 41, 0)
+
     def test_relocate_after_fresh_verification(self):
         self.native(self.project("a"), 41, 3)
         moved = self.project("b")

@@ -251,6 +251,13 @@ fn shifted(x: i64) -> i64 {
         self.assertEqual(rebuilt, clean)
 
     def test_only_referenced_shared_bodies_invalidate_callers(self):
+        self._only_referenced_shared_bodies_invalidate_callers()
+
+    def test_default_pir_only_referenced_shared_bodies_invalidate_callers(self):
+        self.env.pop("KEEL_FRONTEND_CACHE")
+        self._only_referenced_shared_bodies_invalidate_callers()
+
+    def _only_referenced_shared_bodies_invalidate_callers(self):
         self.use_bundled_sources()
         provider = """\
 package provider
@@ -358,6 +365,13 @@ pub fn value() -> i64 { return PRIVATE_RESULT }
         self.assert_uncached_behavior(self.checkout, 21)
 
     def test_producer_content_and_runtime_header_abi_are_independent(self):
+        self._producer_content_and_runtime_header_abi_are_independent()
+
+    def test_default_pir_producer_content_and_runtime_header_abi_are_independent(self):
+        self.env.pop("KEEL_FRONTEND_CACHE")
+        self._producer_content_and_runtime_header_abi_are_independent()
+
+    def _producer_content_and_runtime_header_abi_are_independent(self):
         self.graph()
         abi = {"RUNTIME_HEADER_ABI_SHA256": "a" * 64}
         different_abi = {"RUNTIME_HEADER_ABI_SHA256": "b" * 64}
