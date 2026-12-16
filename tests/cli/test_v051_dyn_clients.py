@@ -287,6 +287,9 @@ class DynClients(unittest.TestCase):
             (f"Result[{dyn}, i64]", "Ok(move value)", "match envelope { Ok(x) => evaluate(x), Err(_) => 0 }", ""),
             ("Envelope", "Envelope { value: move value }", "evaluate(envelope.value)",
              f"pub struct Envelope {{ pub value: {dyn} }}"),
+            ("Envelope", "Envelope.Wrapped(move value)",
+             "match envelope { Envelope.Wrapped(x) => evaluate(x), Envelope.Missing => 0 }",
+             f"pub enum Envelope {{ Wrapped({dyn}), Missing }}"),
         ):
             with self.subTest(ty=ty):
                 def nested(source):
@@ -300,6 +303,17 @@ class DynClients(unittest.TestCase):
                 if decl:
                     client = client.replace("Source, make", "Source, Envelope, make")
                 self.replace_nested(client, nested(COMPACT), nested(WIDE))
+
+    def test_enum_payload_consumes_dyn_owner(self):
+        self.provider.write_text(COMPACT)
+        for payload in ("move original", "original"):
+            with self.subTest(payload=payload):
+                self.client.write_text(CLIENT.replace(
+                    "fn main()", "enum Packet { Value(dyn Source[Item = Pair]) }\nfn main()").replace(
+                    "let value = make()", "let original = make()\n"
+                    f"    let packet = Packet.Value({payload})").replace(
+                    "return evaluate(value)", "return evaluate(original)"))
+                self.assertIn("E0208", self.invoke(KOVA, "check", self.client, expected=1).stderr)
 
     def test_explicit_wrapper_keeps_manual_ownership(self):
         source = COMPACT.replace("pub fn make() -> dyn Source[Item = Pair] {",
