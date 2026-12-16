@@ -13,10 +13,10 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / ("kova.exe" if os.name == "nt" else "kova"))).resolve()
 ARCH = platform.machine().lower()
 RUNNING_IMAGE_IDENTITY = (
-    sys.platform == "darwin"
+    sys.platform in {"darwin", "win32"}
     or (sys.platform.startswith("linux") and ARCH in {"x86_64", "aarch64"})
 )
 
@@ -50,6 +50,9 @@ class CompilerDigestReuseTests(unittest.TestCase):
         )
         for name in ("KEEL_CACHE_ACCEL", "KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"):
             self.env.pop(name, None)
+        if os.name == "nt":
+            # A copied compiler still needs the original installation's DLLs.
+            self.env["PATH"] = str(COMPILER.parent) + os.pathsep + self.env["PATH"]
         response = COMPILER.with_name("keel_backend_libs.rsp")
         if response.is_file():
             self.env["KEEL_BACKEND_RSP"] = str(response)
@@ -152,6 +155,7 @@ class CompilerDigestReuseTests(unittest.TestCase):
         self.assertEqual(replaced.read_bytes(), original.read_bytes())
         self.assertEqual(self.build("replacement-hit", cache, hit=True, compiler=compiler), replaced)
 
+    @unittest.skipIf(os.name == "nt", "requires cc and ar")
     def test_link_inputs_invalidate_on_touch_and_replacement(self):
         self.env["KEEL_GLOBAL_CACHE_DIR"] = str(self.root / "global")
         source = self.root / "main.kova"
@@ -212,7 +216,7 @@ class CompilerDigestReuseTests(unittest.TestCase):
         return project
 
     def project_build(self, project, *extra, expected=0):
-        output = project / "program"
+        output = project / ("program.exe" if os.name == "nt" else "program")
         result = subprocess.run(
             [COMPILER, "build", ".", "-O0", "-o", output, "--timings", "--format=json", *extra],
             cwd=project, env=self.env, capture_output=True, text=True, timeout=270)
@@ -249,6 +253,7 @@ class CompilerDigestReuseTests(unittest.TestCase):
                     self.assertEqual(ref.read_bytes(), digest)
                     self.assertEqual(check.read_bytes(), expected)
 
+    @unittest.skipIf(os.name == "nt", "requires cc and POSIX native object names")
     def test_no_cache_bypasses_warm_native_and_compiler_caches(self):
         project = self.project(native=True)
         self.project_build(project, expected=11)
@@ -279,6 +284,7 @@ class CompilerDigestReuseTests(unittest.TestCase):
         self.assertEqual(snapshot(), before)
         self.assertFalse(list(temporary.glob("keel-native-*")))
 
+    @unittest.skipIf(os.name == "nt", "requires a POSIX worker and dependency file")
     def test_noop_tracks_unused_archive(self):
         project = self.project()
         self.env.update(KEEL_NOOP_FASTPATH="1", KEEL_VERIFY_MIDEND="0", KEEL_BENCH_BUILD="0")
@@ -335,6 +341,7 @@ for i, arg in enumerate(args):
         build(False)
         build(True)
 
+    @unittest.skipIf(os.name == "nt", "requires a POSIX preload constructor")
     def test_running_image_survives_executable_path_swaps(self):
         # Run the swap after exec has selected the image, before the compiler
         # can inspect its own path. No timing window in the test process.

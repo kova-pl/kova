@@ -70,6 +70,38 @@ double keel_rt_host_strtod(const char *text) { return strtod(text, NULL); }
 double keel_rt_host_scalbn(double value, int exponent) { return scalbn(value, exponent); }
 
 #if defined(_WIN32)
+/* Keep the original UTF-16 spelling (including any extended path prefix).
+ * A module pathname alone can point at a replacement after a rename. */
+int keel_rt_host_open_image(void) {
+    typedef LONG (NTAPI *same_file_fn)(PVOID, PVOID);
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    FARPROC symbol = ntdll ? GetProcAddress(ntdll, "NtAreMappedFilesTheSame") : NULL;
+    same_file_fn same_file;
+    memcpy(&same_file, &symbol, sizeof(same_file));
+    if (!same_file) return -1;
+
+    wchar_t path[32768];
+    DWORD length = GetModuleFileNameW(NULL, path, 32768);
+    if (!length || length >= 32768) return -1;
+    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                              NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE) return -1;
+
+    int fd = -1;
+    HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (mapping) {
+        void *view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 1);
+        if (view) {
+            if (same_file(GetModuleHandleW(NULL), view) == 0)
+                fd = _open_osfhandle((intptr_t)file, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+            UnmapViewOfFile(view);
+        }
+        CloseHandle(mapping);
+    }
+    if (fd < 0) CloseHandle(file);
+    return fd;
+}
+
 /* Convert the already quoted argv or the environment to the flat Windows
  * representation. Environment entries end with a double NUL. */
 static wchar_t *host_windows_vector(const char *const entries[], bool environment) {

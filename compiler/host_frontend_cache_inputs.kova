@@ -216,7 +216,9 @@ fn hfc_compiler_path() -> Result[String, String] {
 
 @cfg(target_os: "windows")
 fn hfc_compiler_path() -> Result[String, String] {
-    return Err("running compiler image identity is unavailable")
+    let path = unsafe { keel_rt_host_executable() }
+    if path == "" { return Err("cannot resolve compiler executable") }
+    return Ok(path)
 }
 
 extern "C" fn openat(directory: i32, path: String, flags: i32) -> i32
@@ -234,7 +236,14 @@ fn hfc_compiler_open(path: String) -> i32 {
 }
 
 @cfg(target_os: "windows")
-fn hfc_compiler_open(path: String) -> i32 { return -1 }
+extern "C" fn keel_rt_host_open_image() -> i32
+
+@cfg(target_os: "windows")
+fn hfc_compiler_open(path: String) -> i32 {
+    // The normalized path is only a cache label. Open and authenticate the
+    // original module path before converting the pinned handle to a descriptor.
+    return unsafe { keel_rt_host_open_image() }
+}
 
 @cfg(target_os: "linux")
 extern "C" fn fstat(fd: i32, storage: *mut u8) -> i32
@@ -337,12 +346,14 @@ fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] { 
 
 @cfg(target_os: "windows")
 fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
-    return Err("running compiler image identity is unavailable")
+    // keel_rt_host_open_image already verified the backing image.
+    if stamp.size <= 0 { return Err("empty compiler image") }
+    return Ok(void)
 }
 
 @cfg(target_os: "windows")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
-    return Err("compiler handle metadata is unavailable")
+    return hca_handle_stamp(unsafe { _get_osfhandle(fd) }, path)
 }
 
 @cfg(target_os: "linux")
@@ -352,7 +363,18 @@ extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
 extern "C" fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize
 
 @cfg(target_os: "windows")
-fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize { return -1 }
+extern "C" fn _get_osfhandle(fd: i32) -> i64
+@cfg(target_os: "windows")
+extern "C" fn _lseeki64(fd: i32, offset: i64, origin: i32) -> i64
+@cfg(target_os: "windows")
+extern "C" fn _read(fd: i32, data: *mut u8, count: u32) -> i32
+
+@cfg(target_os: "windows")
+fn pread(fd: i32, data: *mut u8, count: usize, offset: i64) -> isize {
+    // This binary descriptor is private to one fingerprint operation.
+    if unsafe { _lseeki64(fd, offset, 0) } != offset { return -1 }
+    return builtin.to[isize](unsafe { _read(fd, data, builtin.lossy_to[u32](count)) })
+}
 
 fn hfc_verify_compiler_stamp(fd: i32, stamp: InputFileStamp) -> Result[void, String] {
     if !input_stamp_equal(stamp, try hfc_compiler_fd_stamp(fd, stamp.target)) {
