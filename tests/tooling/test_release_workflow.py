@@ -53,6 +53,17 @@ class ReleaseWorkflowTests(unittest.TestCase):
         build = self.step(job, "Configure and build")
         self.assertIn('cmake --build "$BUILD_DIR" --parallel 2', build["run"])
 
+    def test_linux_ctest_cgu_concurrency(self):
+        job = self.workflow["jobs"]["linux"]
+        tests = self.step(job, "Test the public Stage-1 compiler and native libraries")
+        self.assertEqual(tests["env"]["KEEL_CGU_CACHE"], "1")
+        self.assertEqual(tests["env"]["KEEL_CGU_JOBS"], "2")
+
+    def test_linux_and_windows_job_timeouts(self):
+        for name in ("linux", "windows-x64"):
+            with self.subTest(job=name):
+                self.assertEqual(self.workflow["jobs"][name]["timeout-minutes"], 240)
+
     def test_macos_cache_is_scoped_away_from_bootstrap(self):
         job = self.workflow["jobs"]["macos-arm64"]
         self.assertEqual(job["timeout-minutes"], 240)
