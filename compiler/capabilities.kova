@@ -90,6 +90,52 @@ fn capability_identity_handle(input_scope: InputScope, decl_scope: DeclScope, ty
          declaration_in_package(input_scope, decl_scope, ty, "std.collections", "Handle"))
 }
 
+// These contracts apply only to the distributed std.sync declarations.
+// Their implementation takes keel_sync_resource_lock around mutating
+// claims, unlinks the matching generation and publishes before freeing.
+// The lock does NOT extend the owner's lifetime. As for Channel, callers
+// must join users before destroy. A Send grant is not a Sync or Copy grant.
+fn quota_member(entry: i64, index: i64, name: String, scalar: String, visible: bool) -> bool {
+    return svec_get(ivec_get(entry, 2), index) == name &&
+        ivec_get(ivec_get(entry, 3), index) == scalar_type(scalar) &&
+        has_decl_flag(ivec_get(ivec_get(entry, 8), index), 16) == visible
+}
+
+fn quota_send_layout(decl_scope: DeclScope, emit_scope: EmitScope, ty: i64, name: String) -> bool {
+    if aggregate_kind(decl_scope, ty) != AGG_STRUCT { return false }
+    let entry = aggregate_entry(decl_scope, ty)
+    let count = svec_len(ivec_get(entry, 2))
+    if count != ivec_len(ivec_get(entry, 3)) || count != ivec_len(ivec_get(entry, 8)) { return false }
+    let lease = name == "PermitLease" || name == "ByteReservation"
+    if has_decl_flag(ivec_get(entry, 7), 4) != lease { return false }
+    let drop_impl = lookup_trait_impl(decl_scope, builtin_drop_trait(helper_needs_of(emit_scope)), ty)
+    if (drop_impl != 0) != lease { return false }
+    if name == "ByteBoundedChannel" {
+        return count == 3 && ivec_len(aggregate_arguments(decl_scope, ty)) == 1 &&
+            quota_member(entry, 0, "byte_limit", "i64", true) &&
+            quota_member(entry, 1, "state", "i64", false) &&
+            quota_member(entry, 2, "incarnation", "u64", false)
+    }
+    if ivec_len(aggregate_arguments(decl_scope, ty)) != 0 { return false }
+    if name == "PermitPool" {
+        return count == 4 && quota_member(entry, 0, "pool_id", "u32", true) &&
+            quota_member(entry, 1, "total", "i64", false) &&
+            quota_member(entry, 2, "state", "i64", false) &&
+            quota_member(entry, 3, "incarnation", "u64", false)
+    }
+    if !lease || count < 5 || !quota_member(entry, 3, "owner", "i64", false) ||
+        !quota_member(entry, 4, "owner_incarnation", "u64", false) { return false }
+    if name == "PermitLease" {
+        return count == 6 && quota_member(entry, 0, "pool_id", "u32", true) &&
+            quota_member(entry, 1, "acquired_mono_ns", "i64", true) &&
+            quota_member(entry, 2, "permits", "i64", true) &&
+            quota_member(entry, 5, "generation", "u64", false)
+    }
+    return count == 5 && quota_member(entry, 0, "bytes", "i64", true) &&
+        quota_member(entry, 1, "hold_reason", "u32", true) &&
+        quota_member(entry, 2, "issued_seq", "u64", true)
+}
+
 fn explicit_clone_method(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
     let table = decl_table_of(decl_scope)
     let id = lookup_fn(table, method_name(input_scope, decl_scope, ty, "clone"))
@@ -196,6 +242,19 @@ fn prove_capability_shape(input_scope: InputScope, decl_scope: DeclScope, frame_
         if (bound == CAP_BOUND_SEND || bound == CAP_BOUND_SYNC) && package_name(input_scope, pos) == "std.sync" {
             if !bundled_effect_declaration(input_scope, pos) { return false }
             let name = aggregate_base_name(input_scope, decl_scope, ty)
+            if bound == CAP_BOUND_SEND && (name == "PermitPool" || name == "PermitLease" ||
+                name == "ByteReservation" || name == "ByteBoundedChannel") {
+                if !quota_send_layout(decl_scope, emit_scope, ty, name) { return false }
+                if name != "ByteBoundedChannel" { return true }
+                // Nodes are raw copies. Undrained payloads are freed without
+                // running a destructor, and may not borrow external storage.
+                let payload = ivec_get(aggregate_arguments(decl_scope, ty), 0)
+                if is_impl_pattern(decl_scope, payload) ||
+                    type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, payload) ||
+                    type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, payload) { return false }
+                return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, payload, CAP_BOUND_COPY, next, completed) &&
+                    prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, payload, CAP_BOUND_SEND, next, completed)
+            }
             if name == "Completion" || name == "Semaphore" || name == "WaitGroup" { return true }
             if name == "Channel" || name == "Oneshot" || name == "Mutex" {
                 let args = aggregate_arguments(decl_scope, ty)
