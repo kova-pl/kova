@@ -1347,3 +1347,27 @@ fn check_experimental_item(input_scope: InputScope, decl_scope: DeclScope, frame
         experimental_use(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, owner, marker, owner + "." + token_text(token_buffer_of(input_scope), decl))
     }
 }
+
+// A self-contained object can embed a dependency even when no matching
+// standalone library exists. Only definitions from *another* source package
+// participate in content-addressed coalescing. Root API and explicit C export
+// collisions stay hard link errors. The loader authenticates the dependency
+// closure rather than granting ownership by a spelling such as "std.*".
+fn emit_sdk_owner(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope,
+                  report_scope: ReportScope, request_scope: RequestScope, id: i64) {
+    let table = decl_table_of(decl_scope)
+    let pos = ivec_get(table.fn_positions, id)
+    let snapshot = source_snapshot_of(input_scope)
+    if pos < 0 || same_package(snapshot, 0, token_package(snapshot, pos)) ||
+        metadata_declaration(token_buffer_of(input_scope), pos) ||
+        is_extern_c(ivec_get(table.fn_flags, id)) || function_annotation(input_scope, decl_scope, id, "export") != 0 { return }
+    let name = kir_function_name(decl_scope, request_scope, svec_get(table.fn_names, id))
+    if name == "main" { return }
+    let key = instance_digest(input_scope, pos, "dependency|" + name)
+    if key == "" {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202",
+            "cannot determine defining package of " + name)
+        return
+    }
+    emit_line(emit_scope, report_scope, "ATTR fn " + name + " instance_abi " + key)
+}
