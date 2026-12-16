@@ -391,6 +391,28 @@ struct Policy[T] { limit: i64, permit: T }""").replace(
                         self.assertIn(f"client.kova:{line}:", failure.stderr)
                     self.assertFalse(self.exe.exists())
 
+    def test_nodrop_alias_requires_matching_metadata_and_object(self):
+        # Preserve the metadata and client. Relink against a normal owning
+        # implementation with the same name, signature and public records.
+        plain = COMPACT.replace("trait Source {", "trait Source: NoDrop {")
+        plain = plain.replace("pub fn make()", "@io\npub fn make(ticket: i64)")
+        self.provider.write_text(plain)
+        obj = self.root / "provider.o"
+        self.invoke(KOVA, "build", self.provider, "--emit-obj", "-o", obj)
+        self.metadata.write_text(self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout)
+        self.provider.unlink()
+        self.client.write_text(CLIENT.replace("make()", "make(7)").replace(
+            "return evaluate(value)", "let alias = value\n    assert_eq(alias.tag(), value.tag())\n    return evaluate(alias)"))
+        self.native(["1 40 2"], f"--link-lib={obj}")
+        self.exe.unlink()
+        self.provider.write_text(owned_provider("Compact", COMPACT))
+        obj.unlink()
+        self.invoke(KOVA, "build", self.provider, "--emit-obj", "-o", obj)
+        self.provider.unlink()
+        failure = self.invoke(KOVA, "build", self.client, f"--link-lib={obj}", "-o", self.exe, expected=4)
+        self.assertIn("$dynabi$", failure.stderr)
+        self.assertFalse(self.exe.exists())
+
     def test_incompatible_method_metadata_rejected_before_codegen(self):
         self.provider.write_text(COMPACT)
         baseline = self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout
