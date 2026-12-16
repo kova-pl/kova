@@ -448,6 +448,48 @@ static void ready_coro_destroy(void* handle) {
 }
 
 #if !defined(_WIN32)
+// Internal compiler ABI, exercised without a frontend-generated wrapper.
+void keel_sl_cleanup_claim(void);
+void keel_sl_cleanup_enter(void);
+
+static void pending_cleanup_resume(void* handle) {
+    ready_coro* task = handle;
+    ++*task->resumed;
+    keel_sl_cleanup_claim();
+    keel_sl_cleanup_enter();
+    require(keel_sl_sleep_arm(INT64_C(5000000000)) == KEEL_IO_OK, "cleanup timer arm failed");
+}
+
+static void pending_cleanup_destroy(void* handle) {
+    (void)handle;
+    _Exit(17); // The raw destroy callback must never be reached.
+}
+
+static void test_pending_cleanup_rejects_raw_destroy(void) {
+    FILE* capture = tmpfile();
+    require(capture != NULL, "cleanup stderr capture");
+    const pid_t child = fork();
+    require(child >= 0, "fork pending cleanup");
+    if (child == 0) {
+        require(dup2(fileno(capture), STDERR_FILENO) >= 0, "redirect cleanup stderr");
+        int resumed = 0;
+        ready_coro task = {pending_cleanup_resume, pending_cleanup_destroy, &resumed};
+        keel_sl_sched_t* sched = keel_sl_sched_create_local(1);
+        require(sched && keel_sl_sched_spawn(sched, coro_entry, &task) == KEEL_SPAWN_OK, "cleanup spawn");
+        const int64_t until = (int64_t)keel_monotonic_now_ns() + INT64_C(50000000);
+        require(!keel_sl_sched_wait_idle(sched, until) && resumed == 1, "expected pending cleanup");
+        keel_sl_sched_destroy(sched);
+        _Exit(18);
+    }
+    int status = 0;
+    require(waitpid(child, &status, 0) == child, "pending cleanup waitpid");
+    char* diagnostic = read_capture(capture, NULL);
+    require(WIFEXITED(status) && WEXITSTATUS(status) == 101 &&
+            strstr(diagnostic, "pending cleanup requires cooperative drain") != NULL,
+            "expected drain guard, got %d: %s", status, diagnostic);
+    free(diagnostic);
+}
+
 static void* close_reactor(void* reactor) {
     keel_reactor_destroy(reactor);
     return NULL;
@@ -1461,6 +1503,9 @@ static void test_nested_child_cleanup_ir(char* compiler) {
 int main(int argc, char** argv) {
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
+#if !defined(_WIN32)
+    test_pending_cleanup_rejects_raw_destroy();
+#endif
     test_async_backtrace_chain();
     test_unbuffered_channel_ping_pong();
     test_buffered_close_drains_and_wakes();
