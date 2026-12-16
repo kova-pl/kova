@@ -1,5 +1,8 @@
 package tests.conformance.pir_transform_witness
 
+import stage1.storage.bytes.{DomainBytes, domain_byte_string, domain_hash_prefix, domain_hash_rows}
+import stage1.storage.vec.{DomainVec}
+import std.encoding.{hex_encode_bytes}
 import stage1.pir.pir_model.{
     PirInst, PirModule, PirOperand, PirPod, PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_TYPE, PIR_VALUE, pir_empty_digest,
 }
@@ -32,4 +35,43 @@ fn valid_rewrite_with_changed_semantics_cannot_publish() {
     p.content.set(16, 42) catch { assert(false); return }
     assert(pir_verify_and_publish_v2(pir, expected).is_ok())
     assert(pir.is_publishable())
+
+    // Retain the alias obtained before publication. Calling pools() again
+    // would revoke publication and hide any missing coverage in the seal.
+    p.content.set(23, 1) catch { assert(false); return }
+    assert(!pir.is_publishable())
+    p.content.set(23, 0) catch { assert(false); return }
+    assert(!pir.is_publishable())
+    assert(pir_verify_and_publish_v2(pir, expected).is_ok())
+    p.insts.reverse()
+    assert(!pir.is_publishable())
+    p.insts.reverse()
+    assert(pir_verify_and_publish_v2(pir, expected).is_ok())
+    p.extra_u32_pool.push(0)
+    assert(!pir.is_publishable())
+}
+
+@test
+fn seal_chunks_cover_prefix_and_last_byte() {
+    let frame = DomainBytes.new()
+    let data = DomainBytes.try_with_capacity(16777217) catch { assert(false); return }
+    let rows = DomainVec[u32].with_capacity(8)
+    defer { frame.drop(); data.drop(); rows.drop() }
+    assert(domain_hash_rows(frame, rows, 4))
+    assert(domain_hash_prefix(frame, data, 0))
+    assert_eq(frame.len(), 0)
+    assert(!domain_hash_prefix(frame, frame, 0))
+    assert(!domain_hash_prefix(frame, data, -1))
+    assert(!domain_hash_prefix(frame, data, 4294967296))
+    rows.push(42)
+    assert(!domain_hash_rows(frame, rows, 8))
+    data.set_len(16777217)
+    data.set(16777216, 97) catch { assert(false); return }
+    assert(domain_hash_prefix(frame, data, 16777216))
+    let zero = "080acf35a507ac9849cfcba47dc2ad83e01b75663a516279c8b9d243b719643e"
+    assert(hex_encode_bytes(domain_byte_string(frame)) == zero)
+    frame.clear()
+    assert(domain_hash_prefix(frame, data, 16777217))
+    let a = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+    assert(hex_encode_bytes(domain_byte_string(frame)) == zero + a)
 }
