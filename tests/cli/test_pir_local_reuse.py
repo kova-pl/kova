@@ -183,10 +183,15 @@ fn main() -> i64 { return check() catch message { println(message); 19 } }
 
 
 class StreamingPasses(unittest.TestCase):
-    def test_only_reopen_suspending_bodies(self):
+    def test_one_lowering_visit_then_check_suspending_pods(self):
         source = (ROOT / "compiler/pir/lkp_to_pir.kova").read_text(encoding="utf-8")
         self.assertEqual(source.count("source.visit(None,"), 1)
-        self.assertEqual(source.count("source.visit(Some(may_suspend),"), 1)
+        self.assertEqual(source.count("source.visit("), 1)
+        self.assertIn("pir_verify_semantics(pir, contracts)", source)
+        verifier = (ROOT / "compiler/pir/pir_borrow_verify.kova").read_text(encoding="utf-8")
+        walk = verifier.split("pub fn pir_verify_semantics(", 1)[1]
+        self.assertLess(walk.index("if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { continue }"),
+                        walk.index("pb_verify_function(pools, pod,"))
 
 
 class LocalReuse(CompilerTest):
