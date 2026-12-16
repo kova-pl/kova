@@ -39,6 +39,9 @@ def main():
     prefix, marker, _ = compiler.read_text(encoding="utf-8").rpartition("\nfn main() -> i64 {")
     if not marker:
         raise ValueError(f"could not find the compiler entry point in {compiler}")
+    # Remove attributes attached to the discarded main as well. Leaving
+    # a dangling @allow at EOF makes the staged module fail with E0801.
+    prefix = re.sub(r"(?:\n@[^\n]+)+\Z", "", prefix)
     compiler.write_text(prefix + "\n", encoding="utf-8", newline="\n")
 
     if args.checkout_imports:
