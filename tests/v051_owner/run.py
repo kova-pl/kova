@@ -24,6 +24,7 @@ PASS = {
     "reentry": ["retained nested write"],
 }
 FAIL = {
+    "disconnect": r"E0729.*disconnect",
     "invalid": r"E0(?:905|210).*Send",
     "lent": r"E0(?:912|712|707).*(?:borrow|view|escape|manager)",
 }
