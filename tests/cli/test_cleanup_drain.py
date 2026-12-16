@@ -67,3 +67,27 @@ fn main() {
 }
 """)
     assert [d["line"] for d in kova.diagnostics(source) if d["code"] == "E0711"] == [5, 6, 7]
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+def test_cleanup_report_can_run_in_stackless_task(kova, opt):
+    source = kova.source("report.kova", """import std.task.{TaskMgr, DrainErr}
+import std.time.{Deadline}
+
+extern "C" fn keel_coro_yield()
+extern "C" fn keel_sl_stats_spawned() -> i64
+
+fn signal(manager: TaskMgr) {
+    unsafe { keel_coro_yield() }
+    assert(manager.report_cleanup_failure(42).is_ok())
+}
+
+fn main() {
+    let manager = TaskMgr.isolated(2, 1)
+    assert(manager.spawn(move || { signal(manager) }).is_ok())
+    assert(manager.drain_until(Deadline.none()) == Err(DrainErr.Failed(42)))
+    manager.destroy()
+    assert_eq(unsafe { keel_sl_stats_spawned() }, 1)
+}
+""")
+    kova.run("run", source, f"--opt={opt}", "--verify-llvm", "--coro-mode=stackless")
