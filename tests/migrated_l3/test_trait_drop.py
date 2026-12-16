@@ -563,6 +563,21 @@ impl[T] Drop for Box[T] {
 pub fn make() -> Box[i64] { return Box[i64] { value: 7, handle: Handle { id: 42 } } }
 """, "import provider.{make}\nfn main() { let x = make() }", "42\n42\n42\n42\n")
 
+    def test_drop_rejects_opaque_import_without_suspension_evidence(self):
+        provider = self.source("provider.kova", """package provider
+pub fn release() {}
+""")
+        metadata = self.bmeta(provider)
+        provider.unlink()
+        self.source("provider.bmeta", json.dumps(metadata))
+        self.reject("""package client
+import provider.{release}
+@unique
+struct Ticket { id: i64 }
+impl Drop for Ticket { fn drop(move self) { release() } }
+fn main() { let t = Ticket { id: 1 } }
+""", "E0220", "Drop must be synchronous")
+
     def test_generic_mixed_visibility_receivers_metadata(self):
         self.metadata_client("""
 struct PrivHandle { id: i64 }
@@ -570,6 +585,7 @@ impl PrivHandle { fn release(mut self) { println(f"private {self.id}") } }
 pub struct PubHandle { pub id: i64 }
 impl PubHandle {
     @io
+    @no_suspend
     pub fn release(mut self) { println(f"public {self.id}") }
 }
 fn public_handle(id: i64) -> PubHandle { return PubHandle { id: id } }
