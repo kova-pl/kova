@@ -36,6 +36,7 @@ import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.mem.{ByteSize, ArenaMgr}
 import std.json.{JsonCursor, JsonDecodeErr}
+import std.crypto.{blake3_hex}
 import std.text.{copy_string, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
 
 fn lsp_semantic_source(path: String, documents: DomainVec[LspDocument]) -> String {
@@ -1204,6 +1205,79 @@ fn lsp_first_line_length(source: String, offset: i64, width: i64) -> i64 {
     return width
 }
 
+pub struct LspSemanticSlot {
+    key: String,
+    semantic: LspSemantic,
+    dep_paths: DomainVec[String],
+    dep_stamps: DomainVec[String],
+}
+
+pub fn lsp_semantic_slot_destroy(slot: LspSemanticSlot) {
+    lsp_semantic_destroy(slot.semantic)
+    let paths = slot.dep_paths; paths.drop()
+    let stamps = slot.dep_stamps; stamps.drop()
+}
+
+fn lsp_semantic_cache_enabled() -> bool {
+    return unsafe { keel_env_get("KOVA_LSP_SEMANTIC_CACHE") } != "0"
+}
+
+fn lsp_path_in_documents(path: String, documents: DomainVec[LspDocument]) -> bool {
+    for document in documents {
+        if lsp_path_for(document.uri) == path { return true }
+    }
+    return false
+}
+
+fn lsp_semantic_cache_key(path: String, documents: DomainVec[LspDocument]) -> String {
+    let mut key = path + "\n" + i64_text(documents.len())
+    for document in documents {
+        key = key + "\n" + document.uri + "\n" + i64_text(document.version) + ":" +
+            i64_text(byte_len(document.text)) + ":" + blake3_hex(document.text)
+    }
+    return blake3_hex(key)
+}
+
+fn lsp_file_stamp_key(path: String) -> Option[String] {
+    let stamp = hca_file_stamp(path) catch { return None }
+    return Some(i64_text(stamp.size) + ":" + i64_text(stamp.mtime_ns) + ":" + i64_text(stamp.ctime_ns))
+}
+
+fn lsp_semantic_deps_fresh(slot: LspSemanticSlot) -> bool {
+    for i in 0..slot.dep_paths.len() {
+        let Some(current) = lsp_file_stamp_key(slot.dep_paths.index_get(i)) else { return false }
+        if !str_eq(current, slot.dep_stamps.index_get(i)) { return false }
+    }
+    return true
+}
+
+fn lsp_semantic_collect_deps(path: String, semantic: LspSemantic, documents: DomainVec[LspDocument]) -> Option[(DomainVec[String], DomainVec[String])] {
+    let paths = DomainVec[String].new()
+    let stamps = DomainVec[String].new()
+    if !lsp_path_in_documents(path, documents) {
+        let Some(st) = lsp_file_stamp_key(path) else {
+            paths.drop(); stamps.drop(); return None
+        }
+        paths.push(copy_string(path))
+        stamps.push(st)
+    }
+    for imp in semantic.imports {
+        let target = imp.target
+        if target == "" || lsp_path_in_documents(target, documents) { continue }
+        let mut seen = false
+        for existing in paths {
+            if str_eq(existing, target) { seen = true; break }
+        }
+        if seen { continue }
+        let Some(st) = lsp_file_stamp_key(target) else {
+            paths.drop(); stamps.drop(); return None
+        }
+        paths.push(copy_string(target))
+        stamps.push(st)
+    }
+    return Some((paths, stamps))
+}
+
 fn lsp_semantic_result(method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
     if method == "workspace/symbol" { return Ok(lsp_workspace_symbols(documents, lsp_item_text(params, "query"))) }
     let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
@@ -1217,6 +1291,10 @@ fn lsp_semantic_result(method: String, params: String, documents: DomainVec[LspD
         return Ok(lsp_format_edits(source, byte_slice(formatted, byte_len(FMT_OK_PREFIX), byte_len(formatted))))
     }
     let semantic = lsp_semantic_open(path, documents); defer lsp_semantic_destroy(semantic)
+    return lsp_semantic_dispatch_with(semantic, method, params, path, source, documents)
+}
+
+fn lsp_semantic_dispatch_with(semantic: LspSemantic, method: String, params: String, path: String, source: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
     if method == "textDocument/didOpen" || method == "textDocument/didChange" || method == "textDocument/publishDiagnostics" {
         return Ok(semantic.diagnostics)
     }
@@ -1285,4 +1363,42 @@ pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[L
     let text = copy.to_str() catch { return Err("invalid semantic query result") }
     if success { return Ok(text) }
     return Err(text)
+}
+
+pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
+    if !lsp_semantic_cache_enabled() || method == "workspace/symbol" || method == "textDocument/formatting" {
+        return lsp_semantic_query(method, params, documents)
+    }
+    let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
+        return Err(lsp_query_error(-32602, error))
+    }
+    if path == "" || !lsp_source_exists(path, documents) {
+        return Ok(lsp_empty_result(method))
+    }
+    let key = lsp_semantic_cache_key(path, documents)
+
+    let mut hit = false
+    if let Some(slot) = server.semantic_cache {
+        if str_eq(slot.key, key) && lsp_semantic_deps_fresh(slot) {
+            hit = true
+        } else {
+            lsp_semantic_slot_destroy(slot)
+            server.semantic_cache = None
+        }
+    }
+    if !hit {
+        let sem = lsp_semantic_open(path, documents)
+        if let Some((dep_paths, dep_stamps)) = lsp_semantic_collect_deps(path, sem, documents) {
+            server.semantic_cache = Some(LspSemanticSlot {
+                key: copy_string(key), semantic: sem, dep_paths: dep_paths, dep_stamps: dep_stamps,
+            })
+        } else {
+            defer lsp_semantic_destroy(sem)
+            let source = lsp_semantic_source(path, documents)
+            return lsp_semantic_dispatch_with(sem, method, params, path, source, documents)
+        }
+    }
+    let Some(active) = server.semantic_cache else { return lsp_semantic_query(method, params, documents) }
+    let source = lsp_semantic_source(path, documents)
+    return lsp_semantic_dispatch_with(active.semantic, method, params, path, source, documents)
 }

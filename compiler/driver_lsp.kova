@@ -253,12 +253,22 @@ pub struct LspServer {
     // Open spellings live in documents. The parallel vectors below hold
     // recent closed aliases only, not a log of every past didOpen.
     paths: DomainVec[String], uris: DomainVec[String],
+    use_semantic_cache: bool,
+    semantic_cache: Option[LspSemanticSlot],
 }
 pub fn lsp_server_new() -> LspServer {
     return LspServer { initialized: false, shutdown: false, exited: false, workspace: "", revision: 0,
-        documents: DomainVec[LspDocument].new(), paths: DomainVec[String].new(), uris: DomainVec[String].new() }
+        documents: DomainVec[LspDocument].new(), paths: DomainVec[String].new(), uris: DomainVec[String].new(),
+        use_semantic_cache: false, semantic_cache: None }
+}
+fn lsp_server_clear_cache(mut server: LspServer) {
+    if let Some(slot) = server.semantic_cache {
+        lsp_semantic_slot_destroy(slot)
+        server.semantic_cache = None
+    }
 }
 pub fn lsp_server_destroy(server: LspServer) {
+    if let Some(slot) = server.semantic_cache { lsp_semantic_slot_destroy(slot) }
     let documents = server.documents
     let paths = server.paths
     let uris = server.uris
@@ -352,9 +362,13 @@ pub fn lsp_diagnostic_json(text: String, code: String, severity: i64, message: S
     return "{\"range\":" + lsp_range_json(text, offset, length) + f",\"severity\":{severity},\"code\":" +
         lsp_quote(code) + ",\"source\":\"kova\",\"message\":" + lsp_quote(message) + "}"
 }
-fn lsp_diagnose(server: LspServer, document: LspDocument, method: String, params: String,
+fn lsp_diagnose(mut server: LspServer, document: LspDocument, method: String, params: String,
     query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> String {
-    let diagnostics = query(method, params, server.documents) catch error {
+    let diagnostics = (if server.use_semantic_cache {
+        lsp_semantic_query_cached(mut server, method, params, server.documents)
+    } else {
+        query(method, params, server.documents)
+    }) catch error {
         return lsp_publish(document, "[" + lsp_diagnostic_json(document.text, "E0000", 1, error, 0, 0) + "]")
     }
     let valid = json_get_path(diagnostics, "$") catch {
@@ -410,7 +424,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
     if params != "" && byte_at(params, 0) != 123 && byte_at(params, 0) != 91 {
         return if request { lsp_error(id, -32600, "Invalid Request") } else { "" }
     }
-    if method == "exit" && !request { server.exited = true; return "" }
+    if method == "exit" && !request { lsp_server_clear_cache(mut server); server.exited = true; return "" }
     if !server.initialized {
         if method == "initialize" && request {
             let mut root_uri = lsp_string(params, "rootUri") ?? { "" }
@@ -431,7 +445,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
     }
     if server.shutdown { return if request { lsp_error(id, -32600, "Server shut down") } else { "" } }
     if method == "initialize" && request { return lsp_error(id, -32600, "Server already initialized") }
-    if method == "shutdown" && request { server.shutdown = true; return lsp_reply(id, "null") }
+    if method == "shutdown" && request { lsp_server_clear_cache(mut server); server.shutdown = true; return lsp_reply(id, "null") }
     if request {
         if !lsp_query_method(method) { return lsp_error(id, -32601, "Method not found") }
         if byte_at(params, 0) != 123 { return lsp_error(id, -32602, "Invalid params") }
@@ -440,7 +454,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
             let path = lsp_source_path(uri) catch error { return lsp_error(id, -32602, error) }
             if path == "" { return lsp_reply(id, lsp_empty_result(method)) }
         }
-        let result = query(method, params, server.documents) catch error { return lsp_adapter_error(id, error) }
+        let result = (if server.use_semantic_cache { lsp_semantic_query_cached(mut server, method, params, server.documents) } else { query(method, params, server.documents) }) catch error { return lsp_adapter_error(id, error) }
         let _valid = json_get_path(result, "$") catch { return lsp_error(id, -32603, "Invalid query result") }
         return lsp_reply(id, result)
     }
@@ -458,6 +472,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         if index < 0 { return "" }
         let Some(removed) = server.documents.remove(index) else { return "" }
         lsp_remember_closed_alias(server, path, removed.uri)
+        lsp_server_clear_cache(mut server)
         server.revision += 1
         return lsp_publish(removed, "[]")
     }
@@ -492,7 +507,7 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
     }
     server.revision += 1
     if !diagnose { return "" }
-    return lsp_diagnose(server, server.documents.index_get(lsp_document_index(server, uri)), method, params, query)
+    return lsp_diagnose(mut server, server.documents.index_get(lsp_document_index(server, uri)), method, params, query)
 }
 
 pub fn lsp_dispatch(mut server: LspServer, body: String,
@@ -528,7 +543,7 @@ pub fn lsp_dispatch_messages(mut server: LspServer, body: String,
             "{\"textDocument\":{\"uri\":" + lsp_quote(document.uri) +
                 f",\"version\":{document.version},\"text\":" + lsp_quote(document.text) + "}}"
         }
-        messages.push(lsp_diagnose(server, document, if changed { method } else { "textDocument/didChange" }, params, query))
+        messages.push(lsp_diagnose(mut server, document, if changed { method } else { "textDocument/didChange" }, params, query))
     }
     return messages
 }
@@ -584,6 +599,7 @@ fn lsp_copy_server(server: LspServer) -> LspServer {
     copy.exited = server.exited
     copy.workspace = copy_string(server.workspace)
     copy.revision = server.revision
+    copy.use_semantic_cache = server.use_semantic_cache
     for document in server.documents {
         copy.documents.push(LspDocument { uri: copy_string(document.uri), version: document.version, text: copy_string(document.text) })
     }
@@ -607,6 +623,7 @@ pub fn driver_lsp_run_stdio() -> i64 {
     stage1_init_streams()
     let mut arena = ArenaMgr.create(ByteSize.b(1073741824))
     let mut server = with (mem: arena) { lsp_server_new() }
+    server.use_semantic_cache = true
     let mut pending = ""
     let mut status = 1
     while true {

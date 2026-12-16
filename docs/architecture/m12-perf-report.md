@@ -157,3 +157,15 @@
   - **Coroutine Passes**: `CoroSplitPass` is already gated on `PresplitCoroutine` presence (`llvm_bridge.cpp:1006`).
   - **Linkage & Visibility**: Multi-CGU builds (`m.shard.is_some()`, default for Workloads A & C) already emit `hidden` for cross-CGU package functions and `weak_odr hidden` for content-addressed generic instances. Weakening `weak_odr hidden` to `linkonce_odr hidden` is unsound under single-owner CGU partitioning (other CGUs emit `declare` only and rely on the owner CGU retaining the out-of-line symbol). Single-module `internal` linkage (`llvm_lower_func.kova:487`) only applies to `KEEL_CGU_COUNT=1` and does not affect default multi-CGU builds.
 - **Decision**: **NO-CHANGE (AUDIT VERIFIED)** — no unsound linkage relaxation or redundant attribute churn; all safety invariants (overflow traps, Drop, FFI, vtables, cross-CGU linkage) preserved.
+
+### M12.9 · Single-Slot `LspServer` Semantic Snapshot Cache (`compiler/driver_lsp.kova`, `compiler/driver_lsp_semantic.kova`)
+- **Change**: Added an arena-safe single-slot `LspSemanticSlot` cache on `LspServer` (enabled in `driver_lsp_run_stdio`; rollback switch `KOVA_LSP_SEMANTIC_CACHE=0`).
+  - Cache key hashes target `path` + every open document `(uri, version, byte_len, blake3_hex(text))` and stamps all non-overlay disk dependencies via `hca_file_stamp(size, mtime_ns, ctime_ns)`.
+  - Eliminates redundant `lsp_semantic_open` across `didChange → hover/definition/completion/documentSymbol/inlayHint/semanticTokens/codeAction` on the same snapshot while never writing unsaved overlays to disk.
+  - Cleared immediately on any cache miss, `didClose`, `shutdown`, `exit`, `lsp_copy_server` (8 MiB arena compaction), and `lsp_server_destroy`.
+- **Verification & Same-Host A/B (`build/m12/m12_9_lsp_ab.json`)**:
+  - **30 edits (`scripts/bench_v051_lsp.py`)**: base `2.42 ms` (p95 `3.28 ms`) → cand **`1.65 ms` (-31.8%, 1.47x)** (p95 **`2.06 ms`**, -37.2%).
+  - **100 edits (`scripts/bench_v051_lsp.py`)**: base `2.20 ms` (p95 `2.87 ms`) → cand **`1.69 ms` (-23.2%)** (p95 **`2.29 ms`**, -20.2%), flat resident RSS `34.29 MiB` at edit 50 and edit 100.
+  - **Memory Leak Gate (`tests/lsp/probe_resident_memory.py`, 2,000 versions)**: `edit` `35,100 KiB` @ v100 → `35,100 KiB` @ v2000; `reopen` `35,104 KiB` @ v100 → `35,104 KiB` @ v1900; `churn` `35,100 KiB` @ v100 → `35,108 KiB` @ v1900 (0 bytes leaked).
+  - **Lifecycle Gate**: `tests/lsp/test_snapshot_lifecycle.py --versions 40` PASSED (160 semantic requests, 41 diagnostic versions, unsaved overlays).
+- **Decision**: **KEEP**.
