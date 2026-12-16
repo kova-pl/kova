@@ -299,6 +299,15 @@ def main():
             (args.destination / "std" / mem).read_text(encoding="utf-8"),
             flags=re.MULTILINE | re.DOTALL,
         )
+        # Backport the public budget constructors to the pinned integer SDK.
+        # Keep the same bodies for every Stage-0 consumer, including user
+        # fixtures. No rewriting of call sites or of allocation failures.
+        current_mem = (args.source / "std" / mem).read_text(encoding="utf-8")
+        start = current_mem.index("    pub fn unbounded_budget()")
+        end = current_mem.index("\n    }", current_mem.index("    pub fn try_unbounded()", start)) + 6
+        constructors = current_mem[start:end].replace("-> ByteSize", "-> i64")
+        constructors = re.sub(r"ByteSize\.b\(([0-9_]+)\)", r"\1", constructors)
+        compatible += "\nimpl ArenaMgr {\n" + constructors + "\n}\n"
         # The pinned memory module still carries the retired manager and its FFI.
         compatible = re.sub(
             r'^extern "C" fn keel_local_gc_create\(.*?^impl LocalGcMgr \{\n.*?^\}\n\n',

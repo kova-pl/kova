@@ -27,6 +27,10 @@ def test_stages_legacy_atomic_source_layout(tmp_path):
     assert not (staged / "std/compress/zstd.kova").exists()
     assert not (staged / "std/http").exists()
     mem = (staged / "std/mem/mem.kova").read_text(encoding="utf-8")
+    assert "pub fn unbounded_budget() -> i64" in mem
+    assert "pub fn unbounded() -> ArenaMgr" in mem
+    assert "pub fn try_unbounded() -> Option[ArenaMgr]" in mem
+    assert "return ArenaMgr.try_create(ArenaMgr.unbounded_budget())" in mem
     assert "import rt.atomic." in mem
     assert "@experimental" not in mem
     assert "@experimental" not in (staged / "std/crypto/crypto.kova").read_text()
