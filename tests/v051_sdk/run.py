@@ -5,6 +5,9 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
+import shutil
+import sys
 import subprocess
 import tempfile
 
@@ -83,11 +86,54 @@ class Gate:
         self.report["native"] = binaries
         print("PASS native owner O0/O2", flush=True)
 
+    def targets(self, llvm_dir):
+        """Foreign object verification does not establish foreign runtime support."""
+        if llvm_dir is None:
+            cache = self.compiler.with_name("CMakeCache.txt")
+            if cache.exists():
+                for line in cache.read_text().splitlines():
+                    if line.startswith("LLVM_DIR:"):
+                        llvm_dir = Path(line.split("=", 1)[1]).parents[2] / "bin"
+        tools = str(llvm_dir) if llvm_dir is not None else None
+        llc = shutil.which("llc", path=tools)
+        reader = shutil.which("llvm-readobj", path=tools)
+        if not llc or not reader:
+            raise RuntimeError("llc and llvm-readobj required, supply --llvm-bin")
+        self.run("llvm-version", llc, "--version")
+        self.run("abi", sys.executable, ROOT / "tests/test_target_abi_contract.py", self.compiler)
+        targets = self.report["desktop_objects"] = {}
+        for triple, fmt in (
+            ("aarch64-apple-darwin", "Mach-O"),
+            ("x86_64-pc-windows-msvc", "COFF"),
+            ("x86_64-unknown-linux-gnu", "elf64"),
+            ("x86_64-unknown-linux-musl", "elf64"),
+            ("aarch64-unknown-linux-gnu", "elf64"),
+            ("aarch64-unknown-linux-musl", "elf64"),
+        ):
+            ir = self.run(triple, self.compiler, "check", HERE / "owner.kova", "--emit-llvm",
+                          "--opt=0", "--verify-llvm", f"--target={triple}")
+            text = ir.read_text().replace("arm64-apple-darwin", "aarch64-apple-darwin")
+            if f'target triple = "{triple}"' not in text or not re.search(
+                    r"^define (?:dllexport )?i64 @owner_run\(", text, re.MULTILINE):
+                raise ValueError(f"{triple} did not lower the owner probe")
+            # The Kova CLI accepts --emit-obj for only a subset of host builds.
+            # Use the same external LLVM route everywhere and record its origin.
+            obj = self.dest / (triple + ".o")
+            self.run("llc-" + triple, llc, "-filetype=obj", "-O0", ir, "-o", obj)
+            header = self.run("header-" + triple, reader, "--file-headers", obj).read_text()
+            if f"Format: {fmt}" not in header or f"Arch: {triple.split('-')[0]}\n" not in header:
+                raise ValueError(f"wrong object type for {triple}")
+            targets[triple] = dict(object_sha256=digest(obj), producer="llc",
+                                   linked=False, executed=False)
+            self.save()
+        print("PASS 8 ABI contracts and 6 desktop LLVM objects (not executed)", flush=True)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--out", type=Path, default=ROOT / "build/m11/sdk")
+    parser.add_argument("--llvm-bin", type=Path, help="directory containing llc and llvm-readobj")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     dest = Path(tempfile.mkdtemp(prefix="gate-", dir=args.out.resolve()))
@@ -96,6 +142,7 @@ def main():
     gate.run("version", gate.compiler, "--version")
     gate.standard()
     gate.native()
+    gate.targets(args.llvm_bin)
     if digest(gate.compiler) != gate.report["compiler_sha256"]:
         raise RuntimeError("compiler changed during verification")
     gate.report["complete"] = True
