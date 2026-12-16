@@ -431,6 +431,17 @@ class GenBackendRspStaticTests(unittest.TestCase):
                 self.assertNotIn("0x2000000", rsp)
                 self.assertIn("-lSystem", rsp)
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX link.txt fixture")
+    def test_macos_static_cxx_visibility_reaches_embedded_linker(self):
+        masks = ("__Z*", "___cxa_*", "___gxx_*")
+        self.write_link_txt(" ".join(f"-Wl,-unexported_symbol,{mask}" for mask in masks))
+        subprocess.run([sys.executable, "-B", str(GEN_RSP), str(self.build), "false",
+                        "--static-toolchain", f"--llvm-lib-dir={self.sdk_lib}"],
+                       capture_output=True, check=True)
+        args = (self.build / "keel_backend_libs.rsp").read_text(encoding="utf-8").splitlines()
+        self.assertEqual([arg for flag, arg in zip(args, args[1:]) if flag == "-unexported_symbol"],
+                         list(masks))
+
     def test_linux_static_replaces_shared_libs_and_strips_rpath_and_stack_flag(self):
         if sys.platform == "win32":
             self.skipTest("POSIX link.txt fixture")

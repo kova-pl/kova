@@ -1336,7 +1336,13 @@ function(keel_apply_host_link_options target)
         list(GET LLVM_LIBRARY_DIRS 0 libdir)
         set(archives "${libdir}/libc++.a" "${libdir}/libc++abi.a")
         if(APPLE)
-            target_link_options(${target} PRIVATE -Wl,-dead_strip)
+            # Keep static C++ definitions from interposing on macOS 26+ typed
+            # allocation. gen_backend_rsp.py carries these pairs into both
+            # embedded LLD response files from the kova-seed-boot link line.
+            target_link_options(${target} PRIVATE -Wl,-dead_strip
+                "-Wl,-unexported_symbol,__Z*"
+                "-Wl,-unexported_symbol,___cxa_*"
+                "-Wl,-unexported_symbol,___gxx_*")
         else()
             list(APPEND archives "${libdir}/libunwind.a")
             target_link_options(${target} PRIVATE -Wl,--gc-sections)
