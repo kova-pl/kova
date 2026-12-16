@@ -1,0 +1,122 @@
+//! Exclusive child submissions borrow places, never a copied closure root.
+//! The ledger lives only while the containing scope callback is analyzed.
+//! A nested closure can report accesses but cannot grant itself authority.
+package kova_stage1
+
+import state
+import kinds
+import aggregates
+import capabilities
+import annotation_effects
+
+// [first local, scope parameter, scope identity, write count, accesses...]
+// Access = [binding, source position, owner, start, end, submission].
+// -1 start denotes an unproved use of the whole owner. Slots are resolved
+// local indices and field ordinals, not source names.
+const EXCLUSIVE_HEADER: i64 = 4
+const EXCLUSIVE_STRIDE: i64 = 6
+
+fn exclusive_begin(task: TaskLoanFrame, first: i64) -> i64 {
+    let rows = ivec_new()
+    let _first = ivec_push(rows, first)
+    let _end = ivec_push(rows, task.parameter)
+    let _scope = ivec_push(rows, task.scope_site)
+    let _count = ivec_push(rows, 0)
+    return rows
+}
+
+fn exclusive_access(frame_scope: FrameScope, binding: i64, pos: i64) {
+    let task = closure_frame_of(frame_scope).loan
+    let rows = task.exclusive
+    if rows == 0 || binding < ivec_get(rows, 0) || binding >= ivec_get(rows, 1) { return }
+    let _binding = ivec_push(rows, binding)
+    let _pos = ivec_push(rows, pos)
+    let _owner = ivec_push(rows, binding)
+    let _start = ivec_push(rows, -1)
+    let _end = ivec_push(rows, -1)
+    let _site = ivec_push(rows, task.submit_site)
+}
+
+fn exclusive_claim(rows: i64, at: i64, owner: i64, start: i64, end: i64) {
+    ivec_set(rows, at + 2, owner)
+    ivec_set(rows, at + 3, start)
+    ivec_set(rows, at + 4, end)
+    ivec_set(rows, 3, ivec_get(rows, 3) + 1)
+}
+
+fn exclusive_write(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope,
+                   emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
+                   binding: i64, pos: i64, op: i64) -> bool {
+    let task = closure_frame_of(frame_scope).loan
+    let rows = task.exclusive
+    if !task.exclusive_child || rows == 0 || binding < 0 { return false }
+    let at = ivec_len(rows) - EXCLUSIVE_STRIDE
+    if at < EXCLUSIVE_HEADER || ivec_get(rows, at) != binding || ivec_get(rows, at + 1) != pos { return false }
+    let locals = local_table_of(frame_scope)
+    let ty = var_type(locals, binding)
+    if ivec_get(locals.var_managers, binding) != 0 || !var_mutable(locals, binding) ||
+        aggregate_kind(decl_scope, ty) != AGG_STRUCT || peek_kind(input_scope, frame_scope) != TOK_DOT ||
+        peek_kind_at(input_scope, frame_scope, 1) != TOK_IDENT || peek_kind_at(input_scope, frame_scope, 2) != op { return false }
+    let field = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty,
+                              token_text(token_buffer_of(input_scope), pos + 2))
+    if field < 0 || !is_numeric_type(type_component(decl_scope, ty, field)) ||
+        !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, CAP_BOUND_SEND) ||
+        !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, CAP_BOUND_COPY) ||
+        type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) { return false }
+    exclusive_claim(rows, at, binding, field, field + 1)
+    return true
+}
+
+fn exclusive_active(task: TaskLoanFrame) -> bool {
+    return task.exclusive != 0 && task.scope_site == ivec_get(task.exclusive, 2) && ivec_get(task.exclusive, 3) > 0
+}
+
+fn exclusive_validate(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope,
+                      request_scope: RequestScope, rows: i64) {
+    let mut i = EXCLUSIVE_HEADER
+    while i < ivec_len(rows) {
+        let start = ivec_get(rows, i + 3)
+        let end = ivec_get(rows, i + 4)
+        if start >= 0 {
+            let mut j = EXCLUSIVE_HEADER
+            while j < ivec_len(rows) {
+                let other = ivec_get(rows, j + 3)
+                if i != j && ivec_get(rows, i + 2) == ivec_get(rows, j + 2) &&
+                    (other < 0 || (ivec_get(rows, i + 5) != ivec_get(rows, j + 5) &&
+                        start < ivec_get(rows, j + 4) && other < end)) {
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(rows, j + 1),
+                        "E0712", "access overlaps an exclusive task loan before scope drain")
+                    return
+                }
+                j += EXCLUSIVE_STRIDE
+            }
+        }
+        i += EXCLUSIVE_STRIDE
+    }
+}
+
+fn exclusive_capture(task: TaskLoanFrame, binding: i64) -> bool {
+    if !exclusive_active(task) || (!task.exclusive_child && task.submit_site != -1) { return false }
+    let rows = task.exclusive
+    let mut i = EXCLUSIVE_HEADER
+    while i < ivec_len(rows) {
+        if ivec_get(rows, i) == binding && ivec_get(rows, i + 3) >= 0 &&
+            (task.submit_site == -1 || task.submit_site == ivec_get(rows, i + 5)) { return true }
+        i += EXCLUSIVE_STRIDE
+    }
+    return false
+}
+
+fn exclusive_pointer_name(name: String) -> String { return "$task_place." + name }
+
+// Only the exact generated environment slot of this invocation receives the
+// exemption. Raw pointers and mutable slices still have no general Send.
+fn exclusive_slot(decl_scope: DeclScope, frame_scope: FrameScope, value: String,
+                  task: TaskLoanFrame, ty: i64, site: i64, slot: i64) -> bool {
+    let target = effect_callable(frame_scope, value)
+    if target >= 0 || -target > st_effect_nodes(frame_scope).len() { return false }
+    let node = st_effect_nodes(frame_scope).index_get(-target - 1)
+    return node.exclusive_slots != 0 && node.exclusive_scope == task.scope_site &&
+        node.exclusive_site == site && node.exclusive_id == type_component(decl_scope, ty, 1) &&
+        contains_number(node.exclusive_slots, slot)
+}

@@ -1,6 +1,7 @@
 """Exclusive captures must refer to the original place through a drained scope."""
 
 import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -33,6 +34,22 @@ FIELD = HEADER + """    let mut pair = Pair { left: 0, right: 1 }
     return pair.left + pair.right + ok
 }
 """
+
+
+def native(tmp_path, code, opt):
+    compiler = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+    source = compiler.source("write.kova", code)
+    compiler.run("check", source)
+    binary = tmp_path / "write"
+    compiler.run("build", source, "--backend=llvm", "--verify-llvm", f"--opt={opt}", "-o", binary)
+    for _ in range(8):
+        result = subprocess.run([binary], cwd=tmp_path, capture_output=True, timeout=10)
+        assert result.returncode == 42, result
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+def test_scoped_field_writeback(tmp_path, opt):
+    native(tmp_path, FIELD, opt)
 
 
 def rejected(tmp_path, code):

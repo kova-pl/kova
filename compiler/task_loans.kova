@@ -2,6 +2,7 @@ package kova_stage1
 
 import state
 import stage1.storage.vec.{DomainVec}
+import task_exclusive
 import kinds
 import move_flow
 import annotation_effects
@@ -50,6 +51,14 @@ fn task_enter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
     } else if outer.role >= TASK_CHILD {
         next = TaskLoanFrame { role: if role == TASK_SHIELD && outer.role == TASK_CHILD { TASK_SHIELD } else { TASK_UNPROVED },
             parameter: outer.parameter, floor: outer.floor, scope_site: outer.scope_site, submit_site: outer.submit_site }
+    }
+    next.exclusive = outer.exclusive
+    if next.role == TASK_BODY && outer.exclusive == 0 && previous.closure_captures == 0 {
+        next.exclusive = exclusive_begin(next, body_frame_of(frame_scope).parameter_count)
+    }
+    if next.role == TASK_CHILD && outer.exclusive != 0 {
+        // A loop can submit the same place more than once without draining.
+        next.exclusive_child = body_frame_of(frame_scope).loop_depth == 0 && outer.scope_site == ivec_get(outer.exclusive, 2)
     }
     set_task_loan(frame_scope, next)
     return outer
@@ -112,7 +121,10 @@ fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
                captures: i64, node_id: i64, symbol: String, pos: i64) {
     let task = closure_frame_of(frame_scope).loan
     set_task_loan(frame_scope, outer)
-    if task.role == TASK_BODY && task.has_loan {
+    if task.role == TASK_BODY && exclusive_active(task) {
+        exclusive_validate(input_scope, frame_scope, report_scope, request_scope, task.exclusive)
+    }
+    if task.role == TASK_BODY && (task.has_loan || exclusive_active(task)) {
         let mut parent = outer
         // Child-local sources end at this inner drain. For every external
         // source require a fresh grant at the enclosing submission as well.
