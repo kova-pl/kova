@@ -131,8 +131,10 @@ class DomainSourceTests(unittest.TestCase):
         self.rejected(bad, "return old")
         loop = main("for i in 0..2 { let arena = ArenaMgr.create(ByteSize.b(256)); "
                     "defer arena.destroy(); let _ = arena.limit_bytes() }\n    return 42")
-        result = self.invoke(loop, "check")
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for source in (loop, loop.replace("ArenaMgr.create(ByteSize.b(256))", "ArenaMgr.unbounded()")):
+            with self.subTest(source=source):
+                result = self.invoke(source, "check")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_mutual_recursion_and_repeated_allocations(self):
         recursive = """fn one(x: ArenaMgr, y: ArenaMgr, c: bool) -> ArenaMgr {
