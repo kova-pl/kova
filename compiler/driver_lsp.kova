@@ -247,25 +247,27 @@ pub fn lsp_path_uri(path: String) -> String {
 
 pub struct LspDocument { uri: String, version: i64, text: String, }
 pub struct LspServer {
-    flags: DomainVec[bool], documents: DomainVec[LspDocument],
+    initialized: bool, shutdown: bool, exited: bool,
+    workspace: String, revision: i64,
+    documents: DomainVec[LspDocument],
     // Open spellings live in documents. The parallel vectors below hold
     // recent closed aliases only, not a log of every past didOpen.
-    paths: DomainVec[String], uris: DomainVec[String], workspace: DomainVec[String], revision: DomainVec[i64],
+    paths: DomainVec[String], uris: DomainVec[String],
 }
 pub fn lsp_server_new() -> LspServer {
-    let flags = DomainVec[bool].new(); flags.push(false); flags.push(false); flags.push(false)
-    let workspace = DomainVec[String].new(); workspace.push("")
-    let revision = DomainVec[i64].new(); revision.push(0)
-    return LspServer { flags: flags, documents: DomainVec[LspDocument].new(),
-        paths: DomainVec[String].new(), uris: DomainVec[String].new(), workspace: workspace, revision: revision }
+    return LspServer { initialized: false, shutdown: false, exited: false, workspace: "", revision: 0,
+        documents: DomainVec[LspDocument].new(), paths: DomainVec[String].new(), uris: DomainVec[String].new() }
 }
 pub fn lsp_server_destroy(server: LspServer) {
-    let flags = server.flags; let documents = server.documents; flags.drop(); documents.drop()
-    let paths = server.paths; let uris = server.uris; let workspace = server.workspace; let revision = server.revision
-    paths.drop(); uris.drop(); workspace.drop(); revision.drop()
+    let documents = server.documents
+    let paths = server.paths
+    let uris = server.uris
+    documents.drop()
+    paths.drop()
+    uris.drop()
 }
-pub fn lsp_exited(server: LspServer) -> bool { return server.flags.index_get(2) }
-pub fn lsp_exit_status(server: LspServer) -> i64 { return if server.flags.index_get(1) { 0 } else { 1 } }
+pub fn lsp_exited(server: LspServer) -> bool { return server.exited }
+pub fn lsp_exit_status(server: LspServer) -> i64 { return if server.shutdown { 0 } else { 1 } }
 
 fn lsp_quote(text: String) -> String {
     let mut builder = JsonBuilder.create(); builder.begin_array(); builder.elem_str(text)
@@ -394,7 +396,7 @@ fn lsp_capabilities() -> String {
 // overlays (UTF-16 positions remain in params). It returns a JSON result;
 // didOpen/didChange return a diagnostics array. Storage is borrowed for the
 // duration of the call. No compiler subprocess or native LSP service is used.
-fn lsp_dispatch_one(server: LspServer, body: String,
+fn lsp_dispatch_one(mut server: LspServer, body: String,
     query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String], diagnose: bool) -> String {
     if lsp_exited(server) { return "" }
     let root = json_get_path(body, "$") catch { return lsp_error("null", -32700, "Parse error") }
@@ -408,8 +410,8 @@ fn lsp_dispatch_one(server: LspServer, body: String,
     if params != "" && byte_at(params, 0) != 123 && byte_at(params, 0) != 91 {
         return if request { lsp_error(id, -32600, "Invalid Request") } else { "" }
     }
-    if method == "exit" && !request { server.flags.set(2, true); return "" }
-    if !server.flags.index_get(0) {
+    if method == "exit" && !request { server.exited = true; return "" }
+    if !server.initialized {
         if method == "initialize" && request {
             let mut root_uri = lsp_string(params, "rootUri") ?? { "" }
             if root_uri == "" {
@@ -422,14 +424,14 @@ fn lsp_dispatch_one(server: LspServer, body: String,
                     }
                 }
             }
-            server.workspace.set(0, lsp_path_for(root_uri))
-            server.flags.set(0, true); return lsp_reply(id, lsp_capabilities())
+            server.workspace = lsp_path_for(root_uri)
+            server.initialized = true; return lsp_reply(id, lsp_capabilities())
         }
         return if request { lsp_error(id, -32002, "Server not initialized") } else { "" }
     }
-    if server.flags.index_get(1) { return if request { lsp_error(id, -32600, "Server shut down") } else { "" } }
+    if server.shutdown { return if request { lsp_error(id, -32600, "Server shut down") } else { "" } }
     if method == "initialize" && request { return lsp_error(id, -32600, "Server already initialized") }
-    if method == "shutdown" && request { server.flags.set(1, true); return lsp_reply(id, "null") }
+    if method == "shutdown" && request { server.shutdown = true; return lsp_reply(id, "null") }
     if request {
         if !lsp_query_method(method) { return lsp_error(id, -32601, "Method not found") }
         if byte_at(params, 0) != 123 { return lsp_error(id, -32602, "Invalid params") }
@@ -456,7 +458,7 @@ fn lsp_dispatch_one(server: LspServer, body: String,
         if index < 0 { return "" }
         let Some(removed) = server.documents.remove(index) else { return "" }
         lsp_remember_closed_alias(server, path, removed.uri)
-        server.revision.set(0, server.revision.index_get(0) + 1)
+        server.revision += 1
         return lsp_publish(removed, "[]")
     }
     if method == "textDocument/didOpen" {
@@ -464,10 +466,10 @@ fn lsp_dispatch_one(server: LspServer, body: String,
         let Some(text) = lsp_string(params, "textDocument.text") else { return "" }
         let document = LspDocument { uri: uri, version: version, text: text }
         if index >= 0 { server.documents.set(index, document) } else { server.documents.push(document) }
-        if server.workspace.index_get(0) == "" {
+        if server.workspace == "" {
             let mut end = byte_len(path) - 1
             while end > 0 && byte_at(path, end) != 47 { end -= 1 }
-            server.workspace.set(0, if end == 0 { "/" } else { byte_slice(path, 0, end) })
+            server.workspace = if end == 0 { "/" } else { byte_slice(path, 0, end) }
         }
     } else {
         if index < 0 { return "" }
@@ -488,14 +490,14 @@ fn lsp_dispatch_one(server: LspServer, body: String,
         }
         server.documents.set(index, LspDocument { uri: previous.uri, version: version, text: text })
     }
-    server.revision.set(0, server.revision.index_get(0) + 1)
+    server.revision += 1
     if !diagnose { return "" }
     return lsp_diagnose(server, server.documents.index_get(lsp_document_index(server, uri)), method, params, query)
 }
 
-pub fn lsp_dispatch(server: LspServer, body: String,
+pub fn lsp_dispatch(mut server: LspServer, body: String,
     query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> String {
-    return lsp_dispatch_one(server, body, query, true)
+    return lsp_dispatch_one(mut server, body, query, true)
 }
 
 fn lsp_path_less(a: LspDocument, b: LspDocument) -> bool {
@@ -508,12 +510,12 @@ fn lsp_path_less(a: LspDocument, b: LspDocument) -> bool {
 // A source change can alter diagnostics in every open importer. The transport
 // uses this multi-message entry point; lsp_dispatch remains the single reply
 // API for existing embedders. Each returned element is an independent message.
-pub fn lsp_dispatch_messages(server: LspServer, body: String,
+pub fn lsp_dispatch_messages(mut server: LspServer, body: String,
     query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> DomainVec[String] {
-    let messages = DomainVec[String].new(); let revision = server.revision.index_get(0)
-    let first = lsp_dispatch_one(server, body, query, false)
+    let messages = DomainVec[String].new(); let revision = server.revision
+    let first = lsp_dispatch_one(mut server, body, query, false)
     if first != "" { messages.push(first) }
-    if server.revision.index_get(0) == revision { return messages }
+    if server.revision == revision { return messages }
     let Some(method) = lsp_string(body, "method") else { return messages }
     let Some(uri) = lsp_string(body, "params.textDocument.uri") else { return messages }
     let changed_path = lsp_path_for(uri)
@@ -535,26 +537,26 @@ pub fn lsp_dispatch_messages(server: LspServer, body: String,
 // They can wrap stdio or an in-memory stream without changing the protocol.
 pub fn lsp_run(read: fn() -> Result[Option[String], String], write: fn(String) -> bool,
     query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> Result[i64, String] {
-    let server = lsp_server_new(); defer lsp_server_destroy(server); let mut pending = ""
+    let mut server = lsp_server_new(); defer lsp_server_destroy(server); let mut pending = ""
     while true {
         let Some(chunk) = (try read()) else {
             if pending != "" { return Err("truncated LSP frame") }
             return Ok(lsp_exit_status(server))
         }
-        pending = try lsp_consume_frames(server, pending, chunk, write, query)
+        pending = try lsp_consume_frames(mut server, pending, chunk, write, query)
         if lsp_exited(server) { return Ok(lsp_exit_status(server)) }
     }
     return Ok(1)
 }
 
-fn lsp_consume_frames(server: LspServer, tail: String, chunk: String, write: fn(String) -> bool,
+fn lsp_consume_frames(mut server: LspServer, tail: String, chunk: String, write: fn(String) -> bool,
     query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> Result[String, String] {
     if chunk == "" { return Err("empty LSP read") }
     let mut pending = tail + chunk
     while true {
         let Some(frame) = (try lsp_decode_frame(pending)) else { break }
         pending = byte_slice(pending, frame.consumed, byte_len(pending))
-        let replies = lsp_dispatch_messages(server, frame.body, query); defer replies.drop()
+        let replies = lsp_dispatch_messages(mut server, frame.body, query); defer replies.drop()
         for reply in replies { if !write(try lsp_encode_frame(reply)) { return Err("LSP write failed") } }
         if lsp_exited(server) { break }
     }
@@ -563,12 +565,12 @@ fn lsp_consume_frames(server: LspServer, tail: String, chunk: String, write: fn(
 
 // Production entry points bind the semantic provider. The callback variants
 // above remain available to transport embedders.
-pub fn lsp_dispatch_default(server: LspServer, body: String) -> String {
-    return lsp_dispatch(server, body, lsp_semantic_query)
+pub fn lsp_dispatch_default(mut server: LspServer, body: String) -> String {
+    return lsp_dispatch(mut server, body, lsp_semantic_query)
 }
 
-pub fn lsp_dispatch_messages_default(server: LspServer, body: String) -> DomainVec[String] {
-    return lsp_dispatch_messages(server, body, lsp_semantic_query)
+pub fn lsp_dispatch_messages_default(mut server: LspServer, body: String) -> DomainVec[String] {
+    return lsp_dispatch_messages(mut server, body, lsp_semantic_query)
 }
 
 pub fn lsp_run_default(read: fn() -> Result[Option[String], String], write: fn(String) -> bool) -> Result[i64, String] {
@@ -576,10 +578,12 @@ pub fn lsp_run_default(read: fn() -> Result[Option[String], String], write: fn(S
 }
 
 fn lsp_copy_server(server: LspServer) -> LspServer {
-    let copy = lsp_server_new()
-    for i in 0..server.flags.len() { copy.flags.set(i, server.flags.index_get(i)) }
-    copy.workspace.set(0, copy_string(server.workspace.index_get(0)))
-    copy.revision.set(0, server.revision.index_get(0))
+    let mut copy = lsp_server_new()
+    copy.initialized = server.initialized
+    copy.shutdown = server.shutdown
+    copy.exited = server.exited
+    copy.workspace = copy_string(server.workspace)
+    copy.revision = server.revision
     for document in server.documents {
         copy.documents.push(LspDocument { uri: copy_string(document.uri), version: document.version, text: copy_string(document.text) })
     }
@@ -590,12 +594,12 @@ fn lsp_copy_server(server: LspServer) -> LspServer {
     return copy
 }
 
-fn lsp_stdio_read(server: LspServer, pending: String) -> Result[Option[String], String] {
+fn lsp_stdio_read(mut server: LspServer, pending: String) -> Result[Option[String], String] {
     let Some(chunk) = (try stage1_read_stdin()) else {
         if pending != "" { return Err("truncated LSP frame") }
         return Ok(None)
     }
-    let rest = try lsp_consume_frames(server, pending, chunk, stage1_stdout, lsp_semantic_query)
+    let rest = try lsp_consume_frames(mut server, pending, chunk, stage1_stdout, lsp_semantic_query)
     return Ok(Some(rest))
 }
 
@@ -606,7 +610,7 @@ pub fn driver_lsp_run_stdio() -> i64 {
     let mut pending = ""
     let mut status = 1
     while true {
-        let result = with (mem: arena) { lsp_stdio_read(server, pending) }
+        let result = with (mem: arena) { lsp_stdio_read(mut server, pending) }
         let next = result catch error {
             unsafe { keel_eprintln(error) }
             break

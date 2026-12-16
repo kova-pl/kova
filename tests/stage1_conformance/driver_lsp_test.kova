@@ -8,7 +8,7 @@ import driver_lsp
 import driver_lsp_semantic
 import kova_s1
 import driver_c_bindgen
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr}
 import runtime_abi
 import std.json.{json_get_raw, json_get_i64, json_get_string}
@@ -20,7 +20,7 @@ fn test_raw(json: String, path: String) -> String {
 fn test_error(json: String, code: i64) {
     assert_msg((json_get_i64(json, "error.code") catch { assert_msg(false, "invalid error JSON"); return }) == Some(code), "JSON-RPC error code")
 }
-fn test_query(method: String, params: String, documents: Vec[LspDocument]) -> Result[String, String] {
+fn test_query(method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
     if method == "textDocument/didOpen" || method == "textDocument/didChange" {
         assert_eq(documents.len(), 1); return Ok("[]")
     }
@@ -62,64 +62,64 @@ fn test_protocol() {
     assert_msg(lsp_decode_frame(oversized + "\r\n\r\n").is_err(), "complete oversized header")
 }
 fn test_routes() {
-    let server = lsp_server_new(); defer lsp_server_destroy(server)
-    test_error(lsp_dispatch(server, "{", test_query), -32700)
+    let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+    test_error(lsp_dispatch(mut server, "{", test_query), -32700)
     let bad_requests: [5]String = ["[]", "null", "{}", "{\"jsonrpc\":\"1.0\",\"method\":\"initialize\",\"id\":1}",
         "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":true}"]
     for i in 0..5 {
         let invalid = bad_requests[i]
-        test_error(lsp_dispatch(server, invalid, test_query), -32600)
+        test_error(lsp_dispatch(mut server, invalid, test_query), -32600)
     }
-    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"unknown\"}", test_query), -32002)
-    assert_msg(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}", test_query) == "", "notification is silent")
-    let initialized = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"initialize\"}", test_query)
+    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"unknown\"}", test_query), -32002)
+    assert_msg(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}", test_query) == "", "notification is silent")
+    let initialized = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":\"a\\\"b\",\"method\":\"initialize\"}", test_query)
     assert_msg(test_raw(initialized, "id") == "\"a\\\"b\"", "string id exact spelling")
     assert_msg(test_raw(initialized, "result.capabilities.textDocumentSync") == "1", "full synchronization")
-    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", test_query), -32600)
-    let opened = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1,\"text\":\"old\"}}}", test_query)
+    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}", test_query), -32600)
+    let opened = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1,\"text\":\"old\"}}}", test_query)
     assert_msg(test_raw(opened, "params.diagnostics") == "[]", "open publishes diagnostics")
-    let changed = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":2},\"contentChanges\":[{\"text\":\"intermediate\"},{\"text\":\"new é😀\"}]}}", test_query)
+    let changed = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":2},\"contentChanges\":[{\"text\":\"intermediate\"},{\"text\":\"new é😀\"}]}}", test_query)
     assert_msg(test_raw(changed, "params.diagnostics") == "[]", "change publishes diagnostics")
-    let stale = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1},\"contentChanges\":[{\"text\":\"stale\"}]}}", test_query)
+    let stale = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":1},\"contentChanges\":[{\"text\":\"stale\"}]}}", test_query)
     assert_msg(stale == "" && server.documents.index_get(0).version == 2, "stale version ignored")
-    let invalid_change = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":3},\"contentChanges\":[{\"text\":\"partial\"},{\"text\":7}]}}", test_query)
+    let invalid_change = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\",\"version\":3},\"contentChanges\":[{\"text\":\"partial\"},{\"text\":7}]}}", test_query)
     assert_msg(invalid_change == "" && server.documents.index_get(0).version == 2, "invalid update is atomic")
-    assert_msg(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"unknown\",\"params\":1}", test_query) == "", "invalid notification params are silent")
-    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\",\"params\":1}", test_query), -32600)
-    let hover = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"},\"position\":{\"line\":0,\"character\":7}}}", test_query)
+    assert_msg(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"unknown\",\"params\":1}", test_query) == "", "invalid notification params are silent")
+    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\",\"params\":1}", test_query), -32600)
+    let hover = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":9007199254740993,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"},\"position\":{\"line\":0,\"character\":7}}}", test_query)
     assert_msg(test_raw(hover, "id") == "9007199254740993" && test_raw(hover, "result.contents") == "\"hover\"", "numeric id preserved without floating conversion")
     let core_methods: [9]String = ["textDocument/references", "textDocument/completion", "textDocument/documentSymbol", "workspace/symbol",
         "textDocument/signatureHelp", "textDocument/prepareRename", "textDocument/rename", "textDocument/codeAction", "textDocument/inlayHint"]
     for i in 0..9 {
         let method = core_methods[i]
-        let reply = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
+        let reply = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
         assert_msg(test_raw(reply, "result") == "[]" && test_raw(reply, "id") == "null", "core route and null id")
     }
     let unsupported_methods: [2]String = ["textDocument/definition", "textDocument/formatting"]
     for i in 0..2 {
         let method = unsupported_methods[i]
-        test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query), -32603)
+        test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query), -32603)
     }
-    let tokens = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
+    let tokens = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
     assert_msg(test_raw(tokens, "result.data") == "[]", "semantic tokens route")
-    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\"}", test_query), -32601)
-    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":[]}", test_query), -32602)
-    let closed = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
+    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown\"}", test_query), -32601)
+    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\",\"params\":[]}", test_query), -32602)
+    let closed = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.kova\"}}}", test_query)
     assert_msg(test_raw(closed, "params.diagnostics") == "[]" && server.documents.is_empty(), "close clears overlays and diagnostics")
-    assert_msg(test_raw(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}", test_query), "result") == "null", "shutdown response")
-    test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\"}", test_query), -32600)
-    let _exit = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
+    assert_msg(test_raw(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}", test_query), "result") == "null", "shutdown response")
+    test_error(lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"workspace/symbol\"}", test_query), -32600)
+    let _exit = lsp_dispatch(mut server, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
     assert_msg(lsp_exited(server) && lsp_exit_status(server) == 0, "clean shutdown")
-    let early = lsp_server_new(); defer lsp_server_destroy(early)
-    let _early = lsp_dispatch(early, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
+    let mut early = lsp_server_new(); defer lsp_server_destroy(early)
+    let _early = lsp_dispatch(mut early, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}", test_query)
     assert_msg(lsp_exited(early) && lsp_exit_status(early) == 1, "exit without shutdown")
 }
 fn test_transport() {
     let stream = test_frame("{\"jsonrpc\":\"2.0\",\"id\":\"é😀\",\"method\":\"initialize\"}") +
         test_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") +
         test_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
-    let chunks = Vec[String].new(); defer chunks.drop()
-    let replies = Vec[String].new(); defer replies.drop()
+    let chunks = DomainVec[String].new(); defer chunks.drop()
+    let replies = DomainVec[String].new(); defer replies.drop()
     // Include every header/body split and multiple frames in the same read.
     for split in 1..byte_len(stream) {
         chunks.push(byte_slice(stream, 0, split)); chunks.push(byte_slice(stream, split, byte_len(stream)))
@@ -147,30 +147,30 @@ fn test_transport() {
         |wire: String| -> bool { return true }, test_query) catch error { assert_msg(false, error); return }
     assert_eq(eof, 1)
 }
-fn test_c_records_destroy(records: Vec[CHeaderRecord]) {
+fn test_c_records_destroy(records: DomainVec[CHeaderRecord]) {
     for record in records { record.fields.drop() }; records.drop()
 }
-fn test_c_exports_destroy(exports: Vec[CHeaderExport]) {
+fn test_c_exports_destroy(exports: DomainVec[CHeaderExport]) {
     for function in exports { function.params.drop() }; exports.drop()
 }
 fn test_c_header() -> String {
-    let records = Vec[CHeaderRecord].new(); defer test_c_records_destroy(records)
-    let outer = Vec[CHeaderField].new(); outer.push(CHeaderField { name: "value", type_name: "Inner" })
+    let records = DomainVec[CHeaderRecord].new(); defer test_c_records_destroy(records)
+    let outer = DomainVec[CHeaderField].new(); outer.push(CHeaderField { name: "value", type_name: "Inner" })
     outer.push(CHeaderField { name: "items", type_name: "[2][3]u16" })
     outer.push(CHeaderField { name: "next", type_name: "*mut Outer" })
     outer.push(CHeaderField { name: "table", type_name: "*const [4]u8" })
     outer.push(CHeaderField { name: "pointer", type_name: "*const *mut i32" })
     outer.push(CHeaderField { name: "label", type_name: "String" })
     records.push(CHeaderRecord { name: "Outer", fields: outer, repr_c: true })
-    let inner = Vec[CHeaderField].new(); inner.push(CHeaderField { name: "number", type_name: "i64" })
+    let inner = DomainVec[CHeaderField].new(); inner.push(CHeaderField { name: "number", type_name: "i64" })
     inner.push(CHeaderField { name: "owner", type_name: "*const Outer" })
     records.push(CHeaderRecord { name: "Inner", fields: inner, repr_c: true })
-    let exports = Vec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
-    let params = Vec[CHeaderField].new(); params.push(CHeaderField { name: "value", type_name: "*const Outer" })
+    let exports = DomainVec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
+    let params = DomainVec[CHeaderField].new(); params.push(CHeaderField { name: "value", type_name: "*const Outer" })
     params.push(CHeaderField { name: "size", type_name: "usize" })
     exports.push(CHeaderExport { symbol: "consume", result: "bool", params: params })
-    exports.push(CHeaderExport { symbol: "reset", result: "void", params: Vec[CHeaderField].new() })
-    exports.push(CHeaderExport { symbol: "table", result: "*mut [4]u8", params: Vec[CHeaderField].new() })
+    exports.push(CHeaderExport { symbol: "reset", result: "void", params: DomainVec[CHeaderField].new() })
+    exports.push(CHeaderExport { symbol: "table", result: "*mut [4]u8", params: DomainVec[CHeaderField].new() })
     let header = driver_emit_c_header(records, exports) catch error { assert_msg(false, error); return "" }
     assert_msg(contains(header, "uint16_t items[2][3];"), "nested array declarator")
     assert_msg(contains(header, "const uint8_t (*table)[4];"), "pointer to const array")
@@ -183,10 +183,10 @@ fn test_c_header() -> String {
     return header
 }
 fn test_c_bad_type(ty: String) {
-    let records = Vec[CHeaderRecord].new(); defer test_c_records_destroy(records)
-    let fields = Vec[CHeaderField].new(); fields.push(CHeaderField { name: "field", type_name: ty })
+    let records = DomainVec[CHeaderRecord].new(); defer test_c_records_destroy(records)
+    let fields = DomainVec[CHeaderField].new(); fields.push(CHeaderField { name: "field", type_name: ty })
     records.push(CHeaderRecord { name: "Record", fields: fields, repr_c: true })
-    let exports = Vec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
+    let exports = DomainVec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
     assert_msg(driver_emit_c_header(records, exports).is_err(), "unsupported C field type rejected")
 }
 fn test_c_errors() {
@@ -200,16 +200,16 @@ fn test_c_errors() {
     for name in ["SIZE_MAX", "UINT64_C", "INT_FAST8_MAX", "intmax_t", "uint_least16_t", "KEEL_GENERATED_C_HEADER_0"] {
         assert_msg(!c_header_identifier(name), "standard headers and include guards cannot capture declarations")
     }
-    let records = Vec[CHeaderRecord].new(); defer test_c_records_destroy(records)
-    let exports = Vec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
-    let fields = Vec[CHeaderField].new()
+    let records = DomainVec[CHeaderRecord].new(); defer test_c_records_destroy(records)
+    let exports = DomainVec[CHeaderExport].new(); defer test_c_exports_destroy(exports)
+    let fields = DomainVec[CHeaderField].new()
     records.push(CHeaderRecord { name: "Empty", fields: fields, repr_c: true })
     assert_msg(driver_emit_c_header(records, exports).is_err(), "empty C99 record")
     fields.push(CHeaderField { name: "n", type_name: "i32" })
     records.set(0, CHeaderRecord { name: "Empty", fields: fields, repr_c: false })
     assert_msg(driver_emit_c_header(records, exports).is_err(), "repr(c) required")
     records.set(0, CHeaderRecord { name: "Record", fields: fields, repr_c: true })
-    exports.push(CHeaderExport { symbol: "Record", result: "void", params: Vec[CHeaderField].new() })
+    exports.push(CHeaderExport { symbol: "Record", result: "void", params: DomainVec[CHeaderField].new() })
     assert_msg(driver_emit_c_header(records, exports).is_err(), "export and typedef name collision")
     let parameters = exports.index_get(0).params
     exports.set(0, CHeaderExport { symbol: "api", result: "[2]u8", params: parameters })
@@ -226,7 +226,7 @@ fn test_c_errors() {
     fields.push(CHeaderField { name: "n", type_name: "u8" })
     assert_msg(driver_emit_c_header(records, exports).is_err(), "duplicate field name")
     let _duplicate = fields.pop()
-    exports.push(CHeaderExport { symbol: "api", result: "void", params: Vec[CHeaderField].new() })
+    exports.push(CHeaderExport { symbol: "api", result: "void", params: DomainVec[CHeaderField].new() })
     assert_msg(driver_emit_c_header(records, exports).is_err(), "duplicate exports")
 }
 @cfg(target_os: "macos")
@@ -237,7 +237,7 @@ struct TestCompilerAllocation {
     name: String,
 }
 
-fn test_compiler_allocations(st: FrontendOwners) -> [47]TestCompilerAllocation {
+fn test_compiler_allocations(st: FrontendOwners) -> [46]TestCompilerAllocation {
     return [
         TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.input_scope.records).token_buffer) }), name: "token_buffer" },
         TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.input_scope.records).source_snapshot) }), name: "source_snapshot" },
@@ -282,7 +282,7 @@ fn test_compiler_allocations(st: FrontendOwners) -> [47]TestCompilerAllocation {
         TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.report_scope.records).output_journal) }), name: "output_journal" },
         TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.report_scope.records).diags) }), name: "diags" },
         TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr(st.report_scope.records) }), name: "report_scope" },
-        TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.request_scope.records).build_plan) }), name: "build_plan" },
+        // build_plan is inline in RequestScopeRecords, not a separate allocation.
         TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.request_scope.records).cache_transaction) }), name: "cache_transaction" },
         TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr((*st.request_scope.records).session) }), name: "session" },
         TestCompilerAllocation { address: builtin.lossy_to[i64](unsafe { builtin.addr(st.request_scope.records) }), name: "request_scope" },
@@ -291,7 +291,7 @@ fn test_compiler_allocations(st: FrontendOwners) -> [47]TestCompilerAllocation {
 
 // Query allocator metadata for the saved addresses without reading freed memory.
 @cfg(target_os: "macos")
-fn test_compiler_allocation_liveness(allocations: [47]TestCompilerAllocation, expected_live: bool) {
+fn test_compiler_allocation_liveness(allocations: [46]TestCompilerAllocation, expected_live: bool) {
     for allocation in allocations {
         let live = (unsafe { malloc_size(allocation.address) }) != 0
         if live != expected_live {
@@ -302,13 +302,13 @@ fn test_compiler_allocation_liveness(allocations: [47]TestCompilerAllocation, ex
 }
 
 @cfg(target_os: "linux")
-fn test_compiler_allocation_liveness(_allocations: [47]TestCompilerAllocation, _expected_live: bool) {}
+fn test_compiler_allocation_liveness(_allocations: [46]TestCompilerAllocation, _expected_live: bool) {}
 
 @cfg(target_os: "windows")
-fn test_compiler_allocation_liveness(_allocations: [47]TestCompilerAllocation, _expected_live: bool) {}
+fn test_compiler_allocation_liveness(_allocations: [46]TestCompilerAllocation, _expected_live: bool) {}
 
 fn test_semantic_direct_import_index() {
-    let docs = Vec[LspDocument].new(); defer docs.drop()
+    let docs = DomainVec[LspDocument].new(); defer docs.drop()
     let main_uri = "file:///tmp/lsp_snapshot_main.kova"
     let helper_uri = "file:///tmp/lsp_snapshot_helper.kova"
     let main_path = lsp_path_for(main_uri)
@@ -321,7 +321,7 @@ fn test_semantic_direct_import_index() {
 }
 
 fn test_semantic_token_snapshot() {
-    let docs = Vec[LspDocument].new(); defer docs.drop()
+    let docs = DomainVec[LspDocument].new(); defer docs.drop()
     let uri = "file:///tmp/lsp_snapshot_tokens.kova"
     let path = lsp_path_for(uri)
     let source = "package sample\nenum Choice { First, Second }\nfn main() -> i64 { let value = 1; return value }\n"
@@ -334,7 +334,7 @@ fn test_semantic_token_snapshot() {
 }
 
 fn test_semantic_repeated_open_destroy() {
-    let docs = Vec[LspDocument].new()
+    let docs = DomainVec[LspDocument].new()
     defer docs.drop()
     let uri = "file:///tmp/kov1553_lsp_lifecycle_test.kova"
     let path = lsp_path_for(uri)
