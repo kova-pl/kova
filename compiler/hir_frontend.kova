@@ -12,6 +12,8 @@ import runtime_abi
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
+// Still bounds auxiliary statement, pattern and operand tables. Expression
+// indices grow independently and must never be silently truncated.
 const HIR_FRONTEND_CAPTURE_LIMIT: i64 = 128
 
 // The compatibility emitter and the typed producer share the parser's
@@ -25,19 +27,51 @@ fn hir_frontend_record(input_scope: InputScope, decl_scope: DeclScope, frame_sco
 
 fn hir_frontend_record_type(request_scope: RequestScope, rendered: String, ty: String, value: HirFrontendValue) -> String {
     if let Some(capture) = st_hir_frontend_capture(request_scope) {
-        // Keep the typed handoff small even for generated source programs.
-        if capture.expressions.len() < HIR_FRONTEND_CAPTURE_LIMIT {
-            capture.expressions.push((rendered, HirFrontendExpr { type_name: ty, value: value }))
+        if capture.failure != "" { return rendered }
+        let id = capture.expressions.len()
+        if id == 9223372036854775807 {
+            return hir_frontend_fail(request_scope, capture, rendered, "typed expression index overflow")
+        }
+        // Reserve the optional lookup table at vector growth boundaries.
+        // Its unique key count can never exceed the number of expressions.
+        if let Some(index) = capture.managed_index {
+            if id == capture.expressions.capacity() {
+                let needed = if id == 0 { 8 } else { if id > 4611686018427387903 { id + 1 } else { id * 2 } }
+                index.reserve(needed - index.len()) catch {
+                    return hir_frontend_fail(request_scope, capture, rendered, "cannot reserve typed expression index")
+                }
+            }
+        }
+        capture.expressions.try_push(HirFrontendExpr { type_name: ty, value: value }) catch {
+            return hir_frontend_fail(request_scope, capture, rendered, "cannot grow typed expression table")
+        }
+        capture.labels.try_push(rendered) catch {
+            let _discarded = capture.expressions.pop()
+            return hir_frontend_fail(request_scope, capture, rendered, "cannot grow typed expression labels")
+        }
+        if let Some(index) = capture.managed_index {
+            // Publish only after both appends. Repeated labels select the latest node.
+            let _previous = index.insert(rendered, id)
         }
     }
     return rendered
 }
 
+fn hir_frontend_fail(request_scope: RequestScope, capture: HirFrontendCapture,
+                     rendered: String, message: String) -> String {
+    let mut failed = capture
+    failed.failure = message
+    st_set_hir_frontend_capture(request_scope, Some(failed))
+    return rendered
+}
+
 fn hir_frontend_find(capture: HirFrontendCapture, rendered: String) -> Option[i64] {
+    if capture.failure != "" { return None }
+    if let Some(index) = capture.managed_index { return index.get(rendered) }
     let mut i = capture.expressions.len()
     while i > 0 {
         i -= 1
-        let (text, _) = capture.expressions.index_get(i)
+        let text = capture.labels.index_get(i)
         if text == rendered { return Some(i) }
     }
     return None
@@ -70,7 +104,7 @@ fn hir_frontend_binary(input_scope: InputScope, decl_scope: DeclScope, frame_sco
 fn hir_frontend_arguments(capture: HirFrontendCapture, values: i64, fields: i64,
                           first: i64, count: i64) -> Option[i64] {
     let start = capture.arguments.len()
-    if start + count > HIR_FRONTEND_CAPTURE_LIMIT || capture.expressions.len() >= HIR_FRONTEND_CAPTURE_LIMIT { return None }
+    if count < 0 || count > HIR_FRONTEND_CAPTURE_LIMIT - start { return None }
     for i in 0..count {
         if hir_frontend_find(capture, svec_get(values, first + i)).is_none() { return None }
     }
@@ -118,7 +152,7 @@ fn hir_frontend_array_write(request_scope: RequestScope, op: String, args: Strin
     let _index = svec_push(values, index)
     let _value = svec_push(values, value)
     let first = hir_frontend_arguments(capture, values, 0, 0, 3) ?? { return rendered }
-    let ty = if op == "ARRAY_WITH" { capture.expressions.index_get(base).1.type_name } else { "void" }
+    let ty = if op == "ARRAY_WITH" { capture.expressions.index_get(base).type_name } else { "void" }
     return hir_frontend_record_type(request_scope, rendered, ty, HirFrontendValue.OperandForm(op, first, 3))
 }
 
@@ -214,7 +248,7 @@ fn hir_frontend_error_origin(input_scope: InputScope, decl_scope: DeclScope, fra
     let Some(capture) = st_hir_frontend_capture(request_scope) else { return rendered }
     let value = hir_frontend_find(capture, original) ?? { return rendered }
     let hook = hir_frontend_find(capture, call) ?? { return rendered }
-    let (_, expr) = capture.expressions.index_get(value)
+    let expr = capture.expressions.index_get(value)
     if let .Wrap(tag, payload, _) = expr.value {
         return hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, rendered, ty, HirFrontendValue.Wrap(tag, payload, hook))
     }
@@ -370,6 +404,7 @@ fn hir_frontend_inline_block(input_scope: InputScope, decl_scope: DeclScope, fra
 fn hir_frontend_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, symbol: String, result_type: i64, first_line: i64) {
     let Some(capture) = st_hir_frontend_capture(request_scope) else { return }
     let Some(bodies) = st_hir_frontend_bodies(request_scope) else { return }
+    if capture.failure != "" { return }
     let Some(lines) = st_kir_check_lines(emit_scope) else { return }
     let mut covered = 0
     for i in first_line..lines.len() {
@@ -380,8 +415,10 @@ fn hir_frontend_finish(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         covered += 1
     }
     if covered == 0 || covered != capture.statements.len() { return }
-    let expressions = DomainVec[HirFrontendExpr].with_capacity(capture.expressions.len())
-    for (_, expr) in capture.expressions { expressions.push(expr) }
+    // Managed capture and its consumer share one frontend arena. Only the
+    // independently owned compatibility scratch needs a copy before close.
+    let expressions = if capture.managed_index.is_some() { capture.expressions }
+        else { capture.expressions.clone() }
     let statements = DomainVec[HirFrontendStmt].with_capacity(covered)
     for row in capture.statements {
         let mut stmt = row
@@ -403,15 +440,15 @@ fn hir_frontend_lift(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     let Some(bodies) = st_hir_frontend_bodies(request_scope) else { return false }
     let mut id = hir_frontend_find(capture, block) ?? { return false }
     let loads = if environment == "" { 0 } else { ivec_len(bindings) }
-    if loads + capture.expressions.len() > HIR_FRONTEND_CAPTURE_LIMIT { return false }
+    if loads > HIR_FRONTEND_CAPTURE_LIMIT || capture.expressions.len() > 9223372036854775804 - loads { return false }
     let (first, count, tail, effect) = if loads == 0 { (0, 0, -1, false) } else {
-        let .Block(first, count, tail, effect) = capture.expressions.index_get(id).1.value else { return false }
+        let .Block(first, count, tail, effect) = capture.expressions.index_get(id).value else { return false }
         if capture.inline_blocks.len() + loads + count > HIR_FRONTEND_CAPTURE_LIMIT { return false }
         (first, count, tail, effect)
     }
     let expressions = DomainVec[HirFrontendExpr].with_capacity(capture.expressions.len() + loads + 3)
     let blocks = capture.inline_blocks.clone()
-    for (_, expr) in capture.expressions { expressions.push(expr) }
+    for expr in capture.expressions { expressions.push(expr) }
     if loads > 0 {
         let start = blocks.len()
         let base = expressions.len()
@@ -441,8 +478,18 @@ fn hir_frontend_lift(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     return (build_plan_of(request_scope).omit_frontend_body_kir != 0)
 }
 
+fn hir_frontend_managed() -> HirFrontendCapture {
+    return HirFrontendCapture {
+        expressions: DomainVec[HirFrontendExpr].new(), labels: DomainVec[String].new(),
+        managed_index: Some(DomainMap[String, i64].create()),
+        statements: DomainVec[HirFrontendStmt].new(), arguments: DomainVec[HirFrontendArgument].new(),
+        inline_blocks: DomainVec[HirFrontendStmt].new(), inline_statements: DomainVec[HirFrontendInlineStmt].new(),
+        match_arms: DomainVec[HirFrontendMatchArm].new(),
+    }
+}
+
 fn hir_frontend_begin(statement_buffer: i64) -> Option[HirFrontendCapture] {
-    let Some(expressions) = DomainVec[(String, HirFrontendExpr)].try_owned_with_capacity(0) else { return None }
+    let Some(expressions) = DomainVec[HirFrontendExpr].try_owned_with_capacity(0) else { return None }
     let statements = DomainVec[HirFrontendStmt].try_owned_with_capacity(0) ?? { expressions.drop(); return None }
     let arguments = DomainVec[HirFrontendArgument].try_owned_with_capacity(0) ?? { expressions.drop(); statements.drop(); return None }
     let blocks = DomainVec[HirFrontendStmt].try_owned_with_capacity(0) ?? {
@@ -454,8 +501,11 @@ fn hir_frontend_begin(statement_buffer: i64) -> Option[HirFrontendCapture] {
     let matches = DomainVec[HirFrontendMatchArm].try_owned_with_capacity(0) ?? {
         expressions.drop(); statements.drop(); arguments.drop(); blocks.drop(); inline.drop(); return None
     }
+    let labels = DomainVec[String].try_owned_with_capacity(0) ?? {
+        expressions.drop(); statements.drop(); arguments.drop(); blocks.drop(); inline.drop(); matches.drop(); return None
+    }
     return Some(HirFrontendCapture {
-        expressions: expressions, arguments: arguments, statements: statements,
+        expressions: expressions, labels: labels, arguments: arguments, statements: statements,
         inline_blocks: blocks, inline_statements: inline, match_arms: matches, statement_buffer: statement_buffer,
     })
 }
@@ -467,7 +517,12 @@ fn hir_frontend_end(capture: HirFrontendCapture) {
     let inline = capture.inline_statements
     let blocks = capture.inline_blocks
     let matches = capture.match_arms
-    expressions.drop()
+    let labels = capture.labels
+    labels.drop()
+    if let Some(index) = capture.managed_index {
+        index.drop()
+        // The completed body borrows expressions until frontend close.
+    } else { expressions.drop() }
     arguments.drop()
     statements.drop()
     inline.drop()
@@ -478,18 +533,18 @@ fn hir_frontend_end(capture: HirFrontendCapture) {
 // Translate the resolved source reads to the shared HIR place query. Emit the
 // proof with the loop so cached KIR and whole-module lowering use the same facts.
 fn hir_frontend_emit_loop_facts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, capture: HirFrontendCapture, base: i64) {
-    if capture.statements.len() != 2 { return }
+    if capture.failure != "" || capture.statements.len() != 2 { return }
     let owner = body_frame_of(frame_scope).suspend_scope
     if owner < 0 { return }
     let left = capture.statements.index_get(0)
     let right = capture.statements.index_get(1)
     if left.opcode != "LET" || right.opcode != "LET" ||
         left.binding_type != "i64" || right.binding_type != "i64" || left.value < 0 || right.value < 0 { return }
-    let .Index(left_base, left_index) = capture.expressions.index_get(left.value).1.value else { return }
-    let .Index(right_base, right_index) = capture.expressions.index_get(right.value).1.value else { return }
-    let binding = operand_binding(frame_scope, capture.expressions.index_get(left_base).0, false)
+    let .Index(left_base, left_index) = capture.expressions.index_get(left.value).value else { return }
+    let .Index(right_base, right_index) = capture.expressions.index_get(right.value).value else { return }
+    let binding = operand_binding(frame_scope, capture.labels.index_get(left_base), false)
     if binding < 0 || binding >= base ||
-        binding != operand_binding(frame_scope, capture.expressions.index_get(right_base).0, false) { return }
+        binding != operand_binding(frame_scope, capture.labels.index_get(right_base), false) { return }
     let array_ty = var_type(local_table_of(frame_scope), binding)
     if aggregate_kind(decl_scope, array_ty) != AGG_ARRAY || type_component(decl_scope, array_ty, 0) != 0 { return }
 
@@ -526,7 +581,7 @@ fn hir_frontend_emit_loop_facts(input_scope: InputScope, decl_scope: DeclScope, 
 
 fn hir_frontend_loop_index(hir: HirModule, capture: HirFrontendCapture, base: HirExprId,
                            element: HirTypeId, offset: i64) -> Option[HirExprId] {
-    let source = capture.expressions.index_get(offset).1
+    let source = capture.expressions.index_get(offset)
     let value = match source.value {
         HirFrontendValue.Integer(value) => value,
         HirFrontendValue.IndexLiteral(value) => value,

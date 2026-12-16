@@ -5709,6 +5709,8 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
     let id: i64 = ivec_get(declaration, 0)
     let saved_kpir_fn = st_kpir_read_function(emit_scope)
     let saved_hir_capture = st_hir_frontend_capture(request_scope)
+    // A nested declaration must never append to or close its parent's capture.
+    st_set_hir_frontend_capture(request_scope, None)
     let saved_inline_loc_files = form_builder_of(emit_scope).kir_inline_location_files
     defer {
         st_set_kpir_read_function(emit_scope, saved_kpir_fn)
@@ -5944,7 +5946,14 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
         if has_receiver(decl_table_of(decl_scope), id) { emit_buffer_drops(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ivec_get(param_types, 0), canonical_drop) }
         let mut_header = if has_mut_entry { mutable_entry_signature(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, kir_name, false) } else { "" }
         let direct_candidate = st_hir_frontend_bodies(request_scope).is_some() && !captured_body && !sdk_import
-        if direct_candidate { st_set_hir_frontend_capture(request_scope, hir_frontend_begin(-1)) }
+        if direct_candidate {
+            let capture = if build_plan_of(request_scope).managed_hir { Some(hir_frontend_managed()) }
+                else { hir_frontend_begin(-1) }
+            if capture.is_none() {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E9902", "cannot allocate typed expression capture")
+            }
+            st_set_hir_frontend_capture(request_scope, capture)
+        }
         if aspect_inner && has_mut_entry && build_plan_of(request_scope).emit_kir_locs == 1 {
             state_set_kir_inline_location_files(emit_scope, buf_new())
         }
@@ -5964,8 +5973,11 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
         }
         if let Some(capture) = st_hir_frontend_capture(request_scope) {
             hir_frontend_finish(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, kir_name, ret_ty, body_start_line)
-            hir_frontend_end(capture)
             st_set_hir_frontend_capture(request_scope, None)
+            if capture.failure != "" {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E9902", capture.failure)
+            }
+            hir_frontend_end(capture)
         }
         if captured_body {
             let body: String = end_capture(emit_scope, previous)
