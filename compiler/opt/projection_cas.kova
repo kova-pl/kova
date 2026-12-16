@@ -9,7 +9,6 @@ import build_dag.{build_digest_valid}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.collections.ring_buf.{RingBuf}
 import std.fmt.{fmt_hex_lower}
 import std.text.{byte_slice}
 
@@ -114,37 +113,57 @@ pub fn projection_cas_key(local_digest: u64, fields: DomainVec[ProjectedFieldAcc
     return Ok(key)
 }
 
+// Each session has one writer. Copies of the session borrow all three
+// handles. Only close() releases them and the detached blob allocations.
+const PROJECTION_FIFO_HEAD: i64 = 0
+const PROJECTION_LIVE_BYTES: i64 = 1
+
 struct ProjectionRamRing {
-    fifo: RingBuf[String],
+    fifo: DomainVec[String],
     blobs: DomainMap[String, DomainBytes],
-    live_bytes: DomainVec[i64],
+    counters: DomainVec[i64],
+    entry_limit: i64,
     byte_limit: i64,
 }
 
 impl ProjectionRamRing {
     fn create(entries: i64, byte_limit: i64) -> ProjectionRamRing {
-        let live_bytes = DomainVec[i64].with_capacity(1)
-        live_bytes.push(0)
+        let counters = DomainVec[i64].with_capacity(2)
+        counters.push(0)
+        counters.push(0)
         return ProjectionRamRing {
-            fifo: RingBuf[String].with_capacity(entries), blobs: DomainMap[String, DomainBytes].new(),
-            live_bytes: live_bytes, byte_limit: byte_limit,
+            fifo: DomainVec[String].with_capacity(entries), blobs: DomainMap[String, DomainBytes].new(),
+            counters: counters, entry_limit: entries, byte_limit: byte_limit,
         }
     }
 
     fn remember(self, digest: String, bytes: DomainBytes) {
         let size = bytes.len()
-        if self.fifo.capacity() == 0 || size > self.byte_limit || self.blobs.contains(digest) { return }
+        if self.entry_limit == 0 || size > self.byte_limit || self.blobs.contains(digest) { return }
         let owned = bytes.slice_owned(0, size) catch { return }
-        let mut used = self.live_bytes.index_get(0)
-        while self.fifo.is_full() || size > self.byte_limit - used {
-            let Some(victim) = self.fifo.pop_front() else { break }
-            let Some(evicted) = self.blobs.remove(victim) else { continue }
+        let mut used = self.counters.index_get(PROJECTION_LIVE_BYTES)
+        let mut head = self.counters.index_get(PROJECTION_FIFO_HEAD)
+        while self.blobs.len() == self.entry_limit || size > self.byte_limit - used {
+            let victim = self.fifo.index_get(head)
+            self.fifo.set(head, "")
+            head += 1
+            if head == self.entry_limit { head = 0 }
+            let Some(evicted) = self.blobs.remove(victim) else {
+                owned.drop()
+                assert_msg(false, "projection FIFO and blob map disagree")
+                return
+            }
             used -= evicted.len()
             evicted.drop()
         }
-        self.fifo.push_back(digest)
+        // Before the first wrap, only the initialized prefix may be read.
+        let mut tail = head + self.blobs.len()
+        if tail >= self.entry_limit { tail -= self.entry_limit }
+        if tail == self.fifo.len() { self.fifo.push(digest) }
+        else { self.fifo.set(tail, digest) }
         let _ = self.blobs.insert(digest, owned)
-        self.live_bytes.set(0, used + size)
+        self.counters.set(PROJECTION_FIFO_HEAD, head)
+        self.counters.set(PROJECTION_LIVE_BYTES, used + size)
     }
 
     fn lookup(self, digest: String) -> Option[DomainBytes] {
@@ -156,7 +175,7 @@ impl ProjectionRamRing {
     fn destroy(self) {
         let blobs = self.blobs
         let fifo = self.fifo
-        let live_bytes = self.live_bytes
+        let counters = self.counters
         let mut i = 0
         while i < blobs.len() {
             let blob = blobs.iter_get(i).value
@@ -165,7 +184,7 @@ impl ProjectionRamRing {
         }
         blobs.drop()
         fifo.drop()
-        live_bytes.drop()
+        counters.drop()
     }
 }
 
