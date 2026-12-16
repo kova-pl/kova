@@ -53,6 +53,17 @@ class ReleaseWorkflowTests(unittest.TestCase):
         build = self.step(job, "Configure and build")
         self.assertIn('cmake --build "$BUILD_DIR" --parallel 2', build["run"])
 
+    def test_linux_test_workers_and_cache_are_scoped_away_from_bootstrap(self):
+        job = self.workflow["jobs"]["linux"]
+        tests = self.step(job, "Test the public Stage-1 compiler and native libraries")
+        self.assertIn('--parallel 2 -LE release_bootstrap --output-on-failure', tests["run"])
+        self.assertEqual(tests["env"], {"KEEL_CGU_JOBS": "2", "KEEL_CGU_CACHE": "1"})
+        self.assertNotIn("KEEL_CGU_CACHE", job["env"])
+        for name in ("Full stage 2/3 bootstrap reproducibility", "Verify public compiler bootstrap fixed point"):
+            env = self.step(job, name).get("env", {})
+            self.assertNotIn("KEEL_CGU_CACHE", env)
+            self.assertNotIn("KEEL_CGU_JOBS", env)
+
     def test_macos_cache_is_scoped_away_from_bootstrap(self):
         job = self.workflow["jobs"]["macos-arm64"]
         self.assertEqual(job["timeout-minutes"], 240)
