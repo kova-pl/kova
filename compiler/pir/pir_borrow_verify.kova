@@ -13,7 +13,7 @@ import std.fmt.{fmt_i64}
 
 struct BorrowFlow {
     body: BorrowBody,
-    loan_binding: String,
+    loans: Option[DomainVec[PirEffectContract]],
     types: PirRows[PirBorrowType],
     may_suspend: DomainSet[String],
     nodes: DomainVec[PirBorrowNode],
@@ -21,6 +21,35 @@ struct BorrowFlow {
     scoped_bindings: DomainSet[String],
     break_to: i64 = -1,
     continue_to: i64 = -1,
+}
+
+// Each witness names one lifted binding, including its physical slot.
+// Reading a different binding in the same worker needs its own evidence.
+fn pb_is_loan(loans: Option[DomainVec[PirEffectContract]], binding: String) -> bool {
+    let Some(rows) = loans else { return false }
+    for row in rows {
+        if row.loan_binding == binding { return true }
+    }
+    return false
+}
+
+fn pb_add_loan(index: DomainMap[String, DomainVec[PirEffectContract]], contract: PirEffectContract) -> Result[void, PirError] {
+    if contract.symbol == "" || contract.loan_count <= 0 || contract.loan_owner < 0 ||
+        contract.loan_owner >= contract.loan_scope || contract.loan_scope >= contract.loan_submission {
+        return Err(PirError.InvalidRecord)
+    }
+    if let Some(rows) = index.get(contract.symbol) {
+        let first = rows.index_get(0)
+        if first.loan_scope != contract.loan_scope || first.loan_submission != contract.loan_submission ||
+            first.loan_count != contract.loan_count || rows.len() >= contract.loan_count ||
+            pb_is_loan(Some(rows), contract.loan_binding) { return Err(PirError.InvalidRecord) }
+        rows.push(contract)
+    } else {
+        let rows = DomainVec[PirEffectContract].new()
+        rows.push(contract)
+        let _record = index.insert(contract.symbol, rows)
+    }
+    return Ok(void)
 }
 
 fn pb_temp(flow: BorrowFlow, id: i64) -> String {
@@ -225,7 +254,7 @@ fn pb_use(flow: BorrowFlow, id: i64, next: i64, cleanup: bool, indexed: bool) ->
             ((operand.index >= 0 && flow.types.index_get(operand.index).short) || flow.scoped_bindings.contains(operand.text)) {
             // Keep unrelated borrows and all untyped/arena-derived
             // operands in the ordinary liveness check.
-            if !indexed || flow.loan_binding == "" || operand.text != flow.loan_binding || operand.index < 0 ||
+            if !indexed || !pb_is_loan(flow.loans, operand.text) || operand.index < 0 ||
                 !flow.types.index_get(operand.index).readonly_slice || flow.scoped_bindings.contains(operand.text) {
                 uses.push(operand.text)
             }
@@ -244,26 +273,26 @@ fn pb_use(flow: BorrowFlow, id: i64, next: i64, cleanup: bool, indexed: bool) ->
 }
 
 fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrowType],
-                      may_suspend: DomainSet[String], loans: DomainMap[String, String]) -> Result[Option[i64], PirError] {
+                      may_suspend: DomainSet[String], loans: DomainMap[String, DomainVec[PirEffectContract]]) -> Result[Option[i64], PirError] {
     let body = try pb_read_body(pools, pod, types.len())
     try pb_check_body(body)
     let nodes = DomainVec[PirBorrowNode].new()
     let scoped_values = DomainSet[i64].create()
     let scoped_bindings = DomainSet[String].create()
-    let loan = if loans.len() == 0 { "" } else { loans.get(try pir_symbol(pools, pod.symbol_id)) ?? "" }
-    if loan != "" {
+    let loan: Option[DomainVec[PirEffectContract]] = if loans.len() == 0 { None } else { loans.get(try pir_symbol(pools, pod.symbol_id)) }
+    if loan.is_some() {
         // A mutable slot can never reuse a read-only declaration witness.
         for node in body.instructions {
             if node.opcode == "SET" || node.opcode == "set" {
                 if node.operands.index_get(0).kind != "expr" { return Err(PirError.InvalidRecord) }
                 let target = body.instructions.index_get(node.operands.index_get(0).index)
-                if target.opcode == "var" && target.operands.index_get(0).text == loan {
+                if target.opcode == "var" && pb_is_loan(loan, target.operands.index_get(0).text) {
                     return Err(PirError.InvalidRecord)
                 }
             }
         }
     }
-    let flow = BorrowFlow { body: body, loan_binding: loan, types: types, may_suspend: may_suspend, nodes: nodes,
+    let flow = BorrowFlow { body: body, loans: loan, types: types, may_suspend: may_suspend, nodes: nodes,
         scoped_values: scoped_values, scoped_bindings: scoped_bindings }
     pb_scoped_propagate(flow)
     let entry = pb_block_entry(flow, 0, -1)
@@ -304,13 +333,16 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
     let mut may_suspend = DomainSet[String].create()
     defer may_suspend.drop()
     try pb_suspend_set(pir, contracts, mut may_suspend)
-    let loans = DomainMap[String, String].new()
-    defer loans.drop()
+    let loans = DomainMap[String, DomainVec[PirEffectContract]].new()
+    defer {
+        for pair in loans { pair.value.drop() }
+        loans.drop()
+    }
     for contract in contracts {
-        if contract.loan_binding == "" { continue }
-        if contract.loan_owner < 0 || contract.loan_owner >= contract.loan_scope ||
-            contract.loan_scope >= contract.loan_submission ||
-            loans.insert(contract.symbol, contract.loan_binding).is_some() { return Err(PirError.InvalidRecord) }
+        if contract.loan_binding != "" { try pb_add_loan(loans, contract) }
+    }
+    for pair in loans {
+        if pair.value.len() != pair.value.index_get(0).loan_count { return Err(PirError.InvalidRecord) }
     }
     for pod in pools.pods {
         if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { continue }

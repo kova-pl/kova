@@ -1,0 +1,56 @@
+package tests.conformance.pir_scoped_reads
+
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import stage1.llvm_kir_parse.{lkp_with_body_source}
+import stage1.pir.lkp_to_pir.{PirVerification, PirBuildMode, lkp_pir_build_source_with_mode}
+import stage1.pir.pir_borrow_verify.{PirSemanticIssue, pir_verify_semantics}
+import stage1.pir.pir_verify_scc.{PirEffectContract}
+import stage1.pir.pir_model.{PirModule, PirError}
+
+const READS: String = "KIR 2\nEXT keel_coro_yield void\n" +
+    "FN sum i64 a:slice:i64 b:slice:i64\nEXPR (call keel_coro_yield)\n" +
+    "RET (bin + (SLICE_BYTE (var a) (scalar i64 0)) (SLICE_BYTE (var b) (scalar i64 1)))\nENDFN\n"
+
+fn worker() -> Result[PirModule, PirError] {
+    let views = DomainSet[String].create()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer { views.drop(); contracts.drop() }
+    let result = lkp_with_body_source[PirModule](READS, None, |source| {
+        let (pir, verdict) = try lkp_pir_build_source_with_mode(source, "", views, contracts, None, PirBuildMode.VerifyOnly)
+        if let PirVerification.Borrow(_) = verdict { return Ok(pir) }
+        pir.destroy()
+        return Err("unprotected slice survived suspension")
+    }) catch { return Err(PirError.InvalidRecord) }
+    return Ok(result)
+}
+
+fn witness(binding: String, owner: i64, scope: i64, submission: i64) -> PirEffectContract {
+    return PirEffectContract { symbol: "sum", loan_binding: binding, loan_owner: owner,
+        loan_scope: scope, loan_submission: submission, loan_count: 2 }
+}
+
+@test
+fn a_drain_protects_only_its_certified_slots() -> Result[void, PirError] {
+    let pir = try worker()
+    defer pir.destroy()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer contracts.drop()
+    contracts.push(witness("a.0", 1, 4, 6))
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    contracts.push(witness("b.1", 2, 4, 6))
+    assert((try pir_verify_semantics(pir, contracts)).is_none())
+    let _wrong = contracts.set(1, witness("b.0", 2, 4, 6))
+    let Some(issue) = try pir_verify_semantics(pir, contracts) else { return Err(PirError.InvalidRecord) }
+    let PirSemanticIssue.Borrow(report) = issue else { return Err(PirError.InvalidRecord) }
+    assert_eq(report.symbol, "sum")
+    let _duplicate = contracts.set(1, witness("a.0", 1, 4, 6))
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    let _foreign = contracts.set(1, witness("b.1", 2, 5, 6))
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    let _other = contracts.set(1, witness("b.1", 2, 4, 7))
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    let _after = contracts.set(1, witness("b.1", 5, 4, 6))
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    return Ok(void)
+}
