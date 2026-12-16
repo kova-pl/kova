@@ -14,3 +14,20 @@ python3 tests/v051_carriers/run.py build/kova --report build/m7-carriers-report
 - drain 使三层任务占满容量，第四个任务被拒。检查屏蔽取消期间的最后读取、各层 defer、返回顺序、最终活跃数及完成总数。此样本允许 stackful 回退，不计入无栈迁移证据。
 
 报告内的 summary.json 记录编译器、相邻归档、样本和可执行文件摘要，以及每轮迁移次数与首条迁移证据。只有 complete 为 true 才表示本轮矩阵完成。原始 stderr 含进程内地址和线程 ID，请仅在本地保存。相邻归档摘要便于复现，不单独证明链接器选用了哪个文件。计时器探针直接调用运行库 ABI，宿主负责在排空后销毁 reactor。此探针不授予业务类型任何 Send、Sync 或借用权限。
+
+## 可挂起清理
+
+```sh
+python3 tests/v051_carriers/check_cleanup.py build/kova --report build/m7-cleanup-report
+```
+
+每个优化级别和载体配置都运行两次。脚本要求生成 `parked.sl.resume` 和 `completed.sl.resume`，检查运行时实际使用的计时器帧、挂起点、恢复、完成和销毁顺序。两条路径都只接受一次任务完成和一次无栈提交。
+
+- 先取消的路径在 PC 1 等待业务计时器。父作用域连续请求取消两次。显式 `Ok` 不触发回滚，显式 `Err` 激活 `errdefer`。清理在同一帧的 PC 2 再次挂起，恢复后执行最后一次读，再执行已取消的外层 void 函数的 `errdefer` 和 `defer`。
+- 迟到取消的路径在 void 函数成功退出并进入 `defer` 后才请求取消。检查计时器正常完成，剩余清理保持成功结局，不临时激活 `errdefer`。原始轨迹位于报告目录的 `late` 子目录。
+
+清理期间只屏蔽环境取消，显式传入的操作令牌仍由调用者控制。任务帧持有屏蔽状态，恢复可以换载体。原生调度器尚有活动清理时，直接销毁挂起帧会触发排空保护。这个防护由 `tests/rt_c99/test_stackless_coro.c` 的独立子进程检查。正常调用方通过 Manager 等待排空。
+
+唯一捕获的许可提交由 `tests/cli/test_m7_spawn_transfer.py` 验证，已接收但在启动前取消的任务只销毁捕获，不运行任务体内尚未激活的清理。普通非许可提交仍为协作式取消，入口可能执行并观察取消。两种提交不能混用这一保证。
+
+此处的无栈保证限于原生 LLVM 的已验证 PIR 路径，需由受管任务拥有帧。需要非局部陷阱恢复的 `isolate`、外部轮询入口、未证明的间接调用、旧 KIR 输入与 Wasm 均不在这项验收内。单个清理样本不要求跨线程迁移，另由 timer 负载验证迁移。
