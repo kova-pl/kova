@@ -34,3 +34,24 @@ fn main() {
 }
 """)
     kova.run("run", src, "--verify-llvm", "--sanitize=mem")
+
+
+def test_watch_and_single_flight_storage_reuse(kova):
+    src = kova.source("flight.kova", """import std.sync.{Watch, SingleFlight}
+fn main() {
+    let watch = Watch[i64].new(0)
+    defer watch.destroy()
+    let requests = SingleFlight[i64].new()
+    defer requests.destroy()
+    for i in 0..100 {
+        let call = requests.do_call("key", || { return i })
+        assert(!call.shared)
+        assert_eq(call.value, i)
+        assert_eq(watch.send(call.value), i + 1)
+        assert_eq(watch.borrow(), i)
+    }
+    assert_eq(requests.waiter_count(), 0)
+    assert_eq(requests.in_flight_count(), 0)
+}
+""")
+    kova.run("run", src, "--verify-llvm", "--sanitize=mem")
