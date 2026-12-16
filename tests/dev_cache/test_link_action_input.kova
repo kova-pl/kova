@@ -1,6 +1,8 @@
 package compiler_wave1_tests
 
+import stage1.storage.vec.{DomainVec}
 import stage1.dev_cache.link_action_input.{
+    LinkActionInput, link_action_key, coff_closed_link_flag,
     CachedLinkOutputManifest, DELIVERY_BINARY_ONLY, DELIVERY_WITH_DEBUG_SIDECAR,
     r27_can_satisfy_delivery
 }
@@ -38,4 +40,32 @@ fn link_delivery_rejections() {
     }
     assert_msg(!r27_can_satisfy_delivery(escaped, DELIVERY_BINARY_ONLY), "unsafe path")
     assert_msg(!r27_can_satisfy_delivery(missing, DELIVERY_WITH_DEBUG_SIDECAR), "missing binary")
+}
+
+@test("COFF link keys distinguish stack reserves and reject opaque options")
+fn coff_stack_reserve() {
+    for flag in ["/brepro", "/opt:ref", "/stack:8388608", "/stack:33554432"] {
+        assert_msg(coff_closed_link_flag(flag), flag)
+    }
+    for flag in ["/stack:", "/stack:-1", "/stack:12x", "/stack:1,2",
+                 "/out:other.exe", "/machine:arm64", "@nested.rsp"] {
+        assert_msg(!coff_closed_link_flag(flag), flag)
+    }
+
+    let objects = DomainVec[String].new()
+    defer objects.drop()
+    let libraries = DomainVec[String].new()
+    defer libraries.drop()
+    let flags = DomainVec[String].new()
+    defer flags.drop()
+    flags.push("/Brepro")
+    flags.push("/STACK:8388608")
+    let input = LinkActionInput {
+        target: "x86_64-pc-windows-msvc", opt_level: 0, toolchain: "test",
+        objects: objects, libraries: libraries, flags: flags,
+    }
+    let ordinary = link_action_key(input)
+    flags.set(1, "/STACK:33554432")
+    let bootstrap = link_action_key(input)
+    assert_msg(ordinary != "" && bootstrap != "" && ordinary != bootstrap, "stack size must affect COFF key")
 }
