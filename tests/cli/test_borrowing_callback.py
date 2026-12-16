@@ -63,3 +63,10 @@ fn inspect(value: Payload, _n: i64) -> i64 { return value.tag }
 """)
     errors = kova.diagnostics(source)
     assert "E0712" in {d["code"] for d in errors}, errors
+
+
+def test_locked_unique_slot_lends_until_guard_release(kova):
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[1] / "conformance/sync_shared_slots.kova"
+    kova.run("run", source, "--verify-llvm", "--sanitize=mem")
