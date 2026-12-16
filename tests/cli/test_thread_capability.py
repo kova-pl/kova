@@ -1,0 +1,136 @@
+"""M2. Exercise actual admission boundaries, including erased values."""
+import json
+import os
+from pathlib import Path
+import subprocess
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+
+TASK = """import std.task.{TaskMgr}
+import std.time.{Deadline}
+"""
+BOUND = """@thread_bound
+struct Ticket { n: i64 }
+struct Envelope[T] { seq: i64, item: T }
+"""
+WRAPPED = """let item = Ticket { n: 42 }
+    let msg = Envelope[Ticket] { seq: 1, item: item }
+"""
+MANAGER = """fn main() -> i64 {
+    let manager = TaskMgr.isolated(2, 0)
+    defer manager.destroy()
+"""
+DONE = """
+    assert(manager.join(Deadline.none()))
+    return 42
+}
+"""
+DYN = """trait Read { fn read(self) -> i64 }
+struct Token { n: i64 }
+impl Read for Token { fn read(self) -> i64 { return self.n } }
+"""
+CHANNEL = """import std.sync.{Channel}
+""" + BOUND + """fn main() -> i64 {
+    let channel = Channel[Envelope[Ticket]].new(1)
+    defer channel.destroy()
+    """ + WRAPPED
+
+
+def invoke(cwd, *args):
+    env = dict(os.environ, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0",
+               KEEL_GLOBAL_CACHE_DIR=str(cwd / "cache"))
+    env.pop("KOVA_PIR_PIPELINE", None)
+    return subprocess.run([KOVA, *args], cwd=cwd, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=120, env=env)
+
+
+@pytest.mark.parametrize("source,anchor", [
+    (TASK + BOUND + MANAGER + WRAPPED +
+     "    assert(manager.spawn(move || { assert_eq(msg.item.n, 42) }).is_ok())" + DONE, "manager.spawn"),
+    (TASK + DYN + """
+fn launch(manager: TaskMgr, token: dyn Read) {
+    assert(manager.spawn(move || { assert_eq(token.read(), 42) }).is_ok())
+}
+""" + MANAGER + "    launch(manager, Token { n: 42 })" + DONE, "manager.spawn"),
+    (TASK + BOUND + MANAGER + WRAPPED + """
+    let callback = || { assert_eq(msg.item.n, 42) }
+    assert(manager.spawn(callback).is_ok())""" + DONE, "manager.spawn"),
+    (CHANNEL + "    assert(channel.send(msg).is_ok())\n    return 42\n}\n", "channel.send"),
+    (CHANNEL + "    return select { send(channel, msg) => 42, tick_ns(0) => 1 }\n}\n", "send(channel"),
+    (TASK + """import std.sync.{Channel}
+""" + BOUND + MANAGER + """
+    let channel = Channel[Ticket].new(1)
+    defer channel.destroy()
+    assert(manager.spawn(move || { channel.close() }).is_ok())""" + DONE, "manager.spawn"),
+    (TASK + BOUND + """
+fn launch(manager: TaskMgr, ticket: ref frozen Ticket) {
+    assert(manager.spawn(move || { assert_eq(ticket.n, 42) }).is_ok())
+}
+fn main() -> i64 { return 42 }
+""", "manager.spawn"),
+], ids=["nested", "dyn", "erased-fn", "channel", "select", "channel-handle", "shared-ref"])
+def test_reject_task_transfer(tmp_path, source, anchor):
+    path = tmp_path / "main.kova"
+    path.write_text(source)
+    line = next(i for i, row in enumerate(source.splitlines(), 1) if anchor in row)
+    for action in ("check", "build"):
+        result = invoke(tmp_path, action, path)
+        assert result.returncode == 1, result
+        assert any(f":{line}:" in row and "E0905" in row and "Send" in row
+                   for row in (result.stdout + result.stderr).splitlines()), result
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+def test_send_struct_and_share_signal(tmp_path, opt):
+    path = tmp_path / "main.kova"
+    path.write_text(TASK + """import std.sync.{Channel, Completion}
+""" + BOUND.replace("@thread_bound\n", "") + """
+fn named() { assert_eq(42, 42) }
+""" + MANAGER + WRAPPED + """
+    let signal = Completion.new()
+    defer signal.destroy()
+    let channel = Channel[Envelope[Ticket]].new(1)
+    defer channel.destroy()
+    assert(manager.spawn(named).is_ok())
+    assert(manager.spawn(|| { assert_eq(42, 42) }).is_ok())
+    assert(manager.spawn(move || {
+        assert(channel.send(msg).is_ok())
+        signal.complete()
+    }).is_ok())
+    assert(signal.wait().is_ok())
+    let received = channel.recv() catch { return 1 }
+    assert_eq(received.item.n, 42)""" + DONE)
+    exe = tmp_path / "out"
+    result = invoke(tmp_path, "build", path, "--verify-llvm", f"--opt={opt}", "-o", exe)
+    assert result.returncode == 0, result
+    assert subprocess.run([exe], timeout=30).returncode == 42
+
+
+@pytest.mark.parametrize("capability", ["Send", "Sync"])
+def test_restrict_nominal_bound(tmp_path, capability):
+    path = tmp_path / "main.kova"
+    path.write_text(BOUND + f"fn pass[T: {capability}](move value: T) -> T {{ return move value }}\n"
+                    + "fn main() -> i64 {\n    " + WRAPPED + "    return pass(move msg).item.n\n}\n")
+    result = invoke(tmp_path, "check", path)
+    assert result.returncode == 1 and capability in result.stderr, result
+
+
+def test_bound_metadata(tmp_path):
+    path = tmp_path / "provider.kova"
+    path.write_text("package provider\n@thread_bound\npub struct Ticket { pub n: i64 }\n"
+                    "@thread_bound\npub enum Owner { Local, Closed }\n")
+    result = invoke(tmp_path, "check", path, "--emit-bmeta")
+    assert result.returncode == 0, result
+    doc = json.loads(result.stdout)["summary"]
+    assert sum(1 for item in (doc["structs"] + doc["enums"]) if item.get("thread_bound")) == 2
+    path.unlink()
+    path.with_suffix(".bmeta").write_text(result.stdout)
+    consumer = tmp_path / "consumer.kova"
+    consumer.write_text("import provider.{Ticket}\n"
+                        "fn pass[T: Send](move x: T) -> T { return move x }\n"
+                        "fn main() -> i64 { return pass(Ticket { n: 42 }).n }\n")
+    read_back = invoke(tmp_path, "check", consumer)
+    assert read_back.returncode == 1 and "Send" in read_back.stderr, read_back
