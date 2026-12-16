@@ -8,12 +8,12 @@ import std.mem.{ByteSize, ArenaMgr}
 import pir_borrow.{PirBorrowNode, pir_live_borrow_at_suspend}
 import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import stage1.storage.vec.{DomainVec}
-import stage1.storage.map.{DomainSet}
+import stage1.storage.map.{DomainSet, DomainMap}
 import std.fmt.{fmt_i64}
 
 struct BorrowFlow {
     body: BorrowBody,
-    loan_reads: DomainSet[i64],
+    loan_binding: String,
     types: PirRows[PirBorrowType],
     may_suspend: DomainSet[String],
     nodes: DomainVec[PirBorrowNode],
@@ -177,6 +177,12 @@ fn pb_unknown_suspend(opcode: String, callee: String) -> bool {
 }
 
 fn pb_inst(flow: BorrowFlow, id: i64, next: i64, cleanup: bool) -> i64 {
+    return pb_use(flow, id, next, cleanup, false)
+}
+
+// A DAG node can have several consumers. Scope evidence applies to this
+// operand edge only, never to a sibling use of the same instruction.
+fn pb_use(flow: BorrowFlow, id: i64, next: i64, cleanup: bool, indexed: bool) -> i64 {
     let node = flow.body.instructions.index_get(id)
     let key = node.opcode
     if (key == "DEFER" || key == "defer") && !cleanup { return next }
@@ -219,7 +225,7 @@ fn pb_inst(flow: BorrowFlow, id: i64, next: i64, cleanup: bool) -> i64 {
             ((operand.index >= 0 && flow.types.index_get(operand.index).short) || flow.scoped_bindings.contains(operand.text)) {
             // Keep unrelated borrows and all untyped/arena-derived
             // operands in the ordinary liveness check.
-            if !flow.loan_reads.contains(id) || operand.index < 0 ||
+            if !indexed || flow.loan_binding == "" || operand.text != flow.loan_binding || operand.index < 0 ||
                 !flow.types.index_get(operand.index).readonly_slice || flow.scoped_bindings.contains(operand.text) {
                 uses.push(operand.text)
             }
@@ -228,39 +234,26 @@ fn pb_inst(flow: BorrowFlow, id: i64, next: i64, cleanup: bool) -> i64 {
             let value = pb_temp(flow, operand.index)
             if value != "" { uses.push(value) }
         }
-        entry = pb_operand(flow, operand, entry)
+        if key == "SLICE_BYTE" && i == 0 && node.operands.len() == 2 && operand.kind == "expr" {
+            entry = pb_use(flow, operand.index, entry, false, true)
+        } else {
+            entry = pb_operand(flow, operand, entry)
+        }
     }
     return entry
 }
 
 fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrowType],
-                      may_suspend: DomainSet[String], contracts: DomainVec[PirEffectContract]) -> Result[Option[i64], PirError] {
+                      may_suspend: DomainSet[String], loans: DomainMap[String, String]) -> Result[Option[i64], PirError] {
     let body = try pb_read_body(pools, pod, types.len())
     try pb_check_body(body)
     let nodes = DomainVec[PirBorrowNode].new()
     let scoped_values = DomainSet[i64].create()
     let scoped_bindings = DomainSet[String].create()
-    let symbol = try pir_symbol(pools, pod.symbol_id)
-    let mut loan = ""
-    for contract in contracts {
-        if contract.loan_binding == "" || contract.symbol != symbol { continue }
-        if loan != "" || contract.loan_owner < 0 || contract.loan_owner >= contract.loan_scope ||
-            contract.loan_scope >= contract.loan_submission { return Err(PirError.InvalidRecord) }
-        loan = contract.loan_binding
-    }
-    let loan_reads = DomainSet[i64].create()
+    let loan = if loans.len() == 0 { "" } else { loans.get(try pir_symbol(pools, pod.symbol_id)) ?? "" }
     if loan != "" {
         // A mutable slot can never reuse a read-only declaration witness.
         for node in body.instructions {
-            if node.opcode == "SLICE_BYTE" && node.operands.len() == 2 {
-                let source = node.operands.index_get(0)
-                if source.kind == "expr" {
-                    let read = body.instructions.index_get(source.index)
-                    if read.opcode == "var" && read.operands.index_get(0).text == loan {
-                        let _read = loan_reads.insert(source.index)
-                    }
-                }
-            }
             if node.opcode == "SET" || node.opcode == "set" {
                 if node.operands.index_get(0).kind != "expr" { return Err(PirError.InvalidRecord) }
                 let target = body.instructions.index_get(node.operands.index_get(0).index)
@@ -270,7 +263,7 @@ fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrow
             }
         }
     }
-    let flow = BorrowFlow { body: body, loan_reads: loan_reads, types: types, may_suspend: may_suspend, nodes: nodes,
+    let flow = BorrowFlow { body: body, loan_binding: loan, types: types, may_suspend: may_suspend, nodes: nodes,
         scoped_values: scoped_values, scoped_bindings: scoped_bindings }
     pb_scoped_propagate(flow)
     let entry = pb_block_entry(flow, 0, -1)
@@ -311,11 +304,19 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
     let mut may_suspend = DomainSet[String].create()
     defer may_suspend.drop()
     try pb_suspend_set(pir, contracts, mut may_suspend)
+    let loans = DomainMap[String, String].new()
+    defer loans.drop()
+    for contract in contracts {
+        if contract.loan_binding == "" { continue }
+        if contract.loan_owner < 0 || contract.loan_owner >= contract.loan_scope ||
+            contract.loan_scope >= contract.loan_submission ||
+            loans.insert(contract.symbol, contract.loan_binding).is_some() { return Err(PirError.InvalidRecord) }
+    }
     for pod in pools.pods {
         if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { continue }
         let Some(arena) = ArenaMgr.try_create(ByteSize.b(9223372036854775807)) else { return Err(PirError.OutOfMemory) }
         defer arena.destroy()
-        let checked = with (mem: arena) { pb_verify_function(pools, pod, types, may_suspend, contracts) }
+        let checked = with (mem: arena) { pb_verify_function(pools, pod, types, may_suspend, loans) }
         pir.record_fn_hir_watermark(arena.used())
         if let Some(anchor) = try checked {
             let row = pools.insts.index_get(builtin.to[i64](pod.insts_start) + anchor)
