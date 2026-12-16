@@ -1,0 +1,153 @@
+package tests.m7.transfer
+import std.task.{SpawnErr, TaskMgr, cancel_current, scope}
+import std.sync.{Completion}
+import std.time.{Deadline}
+
+extern "C" fn kova_core_os_thread_id() -> u64
+
+@unique
+struct Ticket {
+    id: i64,
+    submitter: u64,
+    remote: bool,
+}
+
+impl Drop for Ticket {
+    fn drop(move self) {
+        let here = unsafe { kova_core_os_thread_id() }
+        assert((here != self.submitter) == self.remote)
+        println(f"drop {self.id}")
+    }
+}
+
+fn ticket(id: i64, remote: bool) -> Ticket {
+    return Ticket { id: id, submitter: unsafe { kova_core_os_thread_id() }, remote: remote }
+}
+
+fn abandon(manager: TaskMgr) {
+    let _permit = manager.try_spawn_permit[Ticket]() catch { assert(false); return }
+    assert_eq(manager.active(), 1)
+    assert_eq(manager.spawned(), 0)
+}
+
+fn main() {
+    let manager = TaskMgr.local(1)
+    abandon(manager)
+    assert_eq(manager.active(), 0)
+    let reserve = manager.try_spawn_permit[Ticket]() catch { assert(false); return }
+    let retained = ticket(1, false)
+    match manager.try_spawn_permit[Ticket]() {
+        Err(SpawnErr.Overloaded) => {},
+        Err(_) => assert(false),
+        Ok(move unexpected) => { unexpected.drop(); assert(false) },
+    }
+    assert_eq(retained.id, 1)
+    retained.drop()
+    let full = ticket(2, false)
+    let result = manager.spawn(move || {
+        defer println("unexpected defer")
+        full.drop()
+        assert(false)
+    })
+    assert(match result { Err(SpawnErr.Overloaded) => true, _ => false })
+    manager.close()
+    let closed = ticket(3, false)
+    let refused = manager.spawn(move || {
+        defer println("unexpected defer")
+        closed.drop()
+        assert(false)
+    })
+    assert(match refused { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    let held = ticket(4, false)
+    reserve.spawn_with_permit(move || {
+        defer println("permitted defer")
+        held.drop()
+    })
+    assert(manager.join(Deadline.none()))
+    assert_eq(manager.completed(), 1)
+    manager.destroy()
+    let stale = ticket(5, false)
+    assert(manager.spawn(move || { stale.drop(); assert(false) }).is_err())
+
+    let remote = TaskMgr.isolated(2, 1)
+    let first = ticket(6, true)
+    let second = ticket(7, true)
+    assert(remote.spawn(move || {
+        defer println("body defer")
+        first.drop()
+        second.drop()
+    }).is_ok())
+    assert(remote.join(Deadline.none()))
+    assert_eq(remote.completed(), 1)
+    remote.destroy()
+
+    let parent = TaskMgr.local(1)
+    let child = TaskMgr.local(1)
+    assert(parent.spawn(move || {
+        let permit = child.try_spawn_permit[Ticket]() catch { assert(false); return }
+        let canceled = ticket(8, false)
+        cancel_current()
+        let rejected = ticket(9, false)
+        let refused = child.spawn(move || {
+            defer println("unexpected defer")
+            rejected.drop()
+            assert(false)
+        })
+        assert(match refused { Err(SpawnErr.ShuttingDown) => true, _ => false })
+        permit.spawn_with_permit(move || {
+            defer println("unexpected defer")
+            canceled.drop()
+            assert(false)
+        })
+    }).is_ok())
+    assert(parent.join(Deadline.none()))
+    assert(child.join(Deadline.none()))
+    assert_eq(child.completed(), 1)
+    parent.destroy()
+    child.destroy()
+
+    let source = TaskMgr.isolated(1, 1)
+    let queue = TaskMgr.local(1)
+    assert(scope[void](source, Deadline.none(), |children| {
+        assert(children.spawn(move || {
+            let pending = ticket(10, true)
+            assert(queue.spawn(move || {
+                defer println("unexpected defer")
+                pending.drop()
+                assert(false)
+            }).is_ok())
+        }).is_ok())
+    }).is_ok())
+    assert_eq(queue.completed(), 0)
+    assert(queue.join(Deadline.none()))
+    assert_eq(queue.completed(), 1)
+    source.destroy()
+    queue.destroy()
+    for i in 0..24 { race_submission(i) }
+}
+
+@unique
+struct RacingTicket { id: i64 }
+impl Drop for RacingTicket {
+    fn drop(move self) {
+        println(f"race {self.id}")
+    }
+}
+
+fn race_submission(id: i64) {
+    let ready = Completion.create()
+    let producer = TaskMgr.isolated(1, 1)
+    let target = TaskMgr.isolated(2, 1)
+    assert(producer.spawn(move || {
+        let value = RacingTicket { id: id }
+        ready.complete()
+        let outcome = target.spawn(move || { value.drop() })
+        assert(match outcome { Ok(_) => true, Err(SpawnErr.ShuttingDown) => true, _ => false })
+    }).is_ok())
+    assert(ready.wait().is_ok())
+    if id % 2 == 0 { target.close() }
+    target.destroy()
+    assert(producer.join(Deadline.none()))
+    producer.destroy()
+    ready.destroy()
+}

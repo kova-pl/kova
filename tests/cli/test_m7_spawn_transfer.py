@@ -31,3 +31,25 @@ class SubmissionTests(unittest.TestCase):
                 invalid = Path(temp) / "used_again.kova"
                 invalid.write_text(source.read_text().replace("assert(manager.join", extra + "\n    assert(manager.join"))
                 self.invoke("check", invalid, error="E0208")
+
+    def test_ordinary_and_reserved_lifecycle(self):
+        source = FIXTURES / "transfer.kova"
+        self.assertEqual(self.invoke("run", source).splitlines(), [
+            "drop 1", "drop 2", "drop 3", "drop 4", "permitted defer",
+            "drop 5", "drop 6", "drop 7", "body defer",
+            "drop 9", "drop 8", "drop 10",
+        ] + [f"race {i}" for i in range(24)])
+
+    def test_owned_submission_rejects_unproven_transfers(self):
+        source = (FIXTURES / "transfer.kova").read_text()
+        cases = [
+            ("assert(match result", "full.drop()\n    assert(match result", "E0208"),
+            ("full.drop()", "if full.id == 1 { return }\n        full.drop()", "E0709"),
+            ("assert(children.spawn(move || {", "let scoped = ticket(11, false)\n        assert(children.spawn(move || { scoped.drop()", "E0714"),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            for before, after, error in cases:
+                invalid = Path(temp) / "unsafe_transfer.kova"
+                self.assertIn(before, source)
+                invalid.write_text(source.replace(before, after, 1))
+                self.invoke("check", invalid, error=error)
