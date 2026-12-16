@@ -167,11 +167,12 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         !var_mutable(local_table_of(frame_scope), task.parameter) && operand_binding(frame_scope, receiver, false) == task.parameter &&
         declaration_in_package(input_scope, decl_scope, owner, "std.task", "TaskScope") && explicit_move(input_scope, arg_pos)
     if scoped_child { task_pending(frame_scope, TASK_CHILD, arg_pos + 1) }
-    // Only a direct move literal on TaskMgr has an owned environment and
-    // both run and reject continuations. Keep other owners conservative.
+    // Both managers and scopes reserve ownership before publishing a task.
+    // A scope reservation also registers the child in its cancellation group.
+    let scoped = declaration_in_package(input_scope, decl_scope, owner, "std.task", "TaskScope")
     let next = peek_kind_at(input_scope, frame_scope, 1)
     let direct_move = at_kw(input_scope, frame_scope, "move") && (next == 16 || next == 124) &&
-        declaration_in_package(input_scope, decl_scope, owner, "std.task", "TaskMgr")
+        (scoped || declaration_in_package(input_scope, decl_scope, owner, "std.task", "TaskMgr"))
     let value: String = parse_spawn_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, signature, permitted || direct_move)
     if scoped_child { task_pending(frame_scope, 0, -1) }
     let ty: i64 = get_last_ty(body_frame_of(frame_scope))
@@ -279,16 +280,15 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         // The callback can perform I/O after admission. Attribute it to the
         // spawn even though its body runs in a different task.
         note_indirect_io(input_scope, decl_scope, frame_scope, report_scope, pos, "spawn callback", value, function_effects(decl_scope, actual))
-        let scoped: bool = str_eq(aggregate_base_name(input_scope, decl_scope, owner), "TaskScope")
         let receiver_handle: String = "(field " + manager + " handle " + i64_text(handle) + ")"
         let transfer = direct_move && owns_unique
-        let trampoline: String = emit_spawn_trampoline(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, scoped, permitted || transfer)
+        let trampoline: String = emit_spawn_trampoline(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, scoped && !transfer, permitted || transfer)
         if permitted {
             flow_move_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, receiver)
             call = emit_spawn_permit_commit(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, arg_pos, ty, value, receiver_handle, trampoline, 0)
         } else if transfer {
             call = emit_owned_submission(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope,
-                request_scope, arg_pos, ty, value, receiver_handle, trampoline, fn_ret(decl_table_of(decl_scope), method))
+                request_scope, arg_pos, ty, value, receiver_handle, trampoline, fn_ret(decl_table_of(decl_scope), method), scoped)
         } else if limited {
             call = emit_limit_spawn(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, method, manager, trampoline, value)
         } else {
@@ -414,12 +414,13 @@ fn emit_spawn_permit_commit(input_scope: InputScope, decl_scope: DeclScope, fram
 fn emit_owned_submission(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
                          eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope,
                          request_scope: RequestScope, pos: i64, ty: i64, value: String,
-                         manager: String, run: String, result_ty: i64) -> String {
+                         manager: String, run: String, result_ty: i64, scoped: bool) -> String {
     let kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
     let result = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result_ty)
     let env = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value)
+    let prepare = if scoped { "keel_vthread_scope_spawn_prepare" } else { "keel_vthread_spawn_prepare" }
     let permit = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0,
-        "(call keel_vthread_spawn_prepare " + manager + " (sizeof " + kir + ") (ALIGNOF " + kir + "))")
+        "(call " + prepare + " " + manager + " (sizeof " + kir + ") (ALIGNOF " + kir + "))")
     // Record validated (field index, destructor) pairs in cancellation order.
     let rejection = ivec_new()
     let success = begin_capture(emit_scope)

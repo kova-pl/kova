@@ -46,7 +46,7 @@ class SubmissionTests(unittest.TestCase):
         cases = [
             ("assert(match result", "full.drop()\n    assert(match result", "E0208"),
             ("full.drop()", "if full.id == 1 { return }\n        full.drop()", "E0709"),
-            ("assert(children.spawn(move || {", "let scoped = ticket(11, false)\n        assert(children.spawn(move || { scoped.drop()", "E0714"),
+            ("assert(children.spawn(move || {", "let scoped = ticket(11, false)\n        assert(children.spawn(move || { scoped.drop(); scoped.drop()", "E0208"),
         ]
         with tempfile.TemporaryDirectory() as temp:
             for before, after, error in cases:
