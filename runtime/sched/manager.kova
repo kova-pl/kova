@@ -22,12 +22,14 @@ const M_PUMP_SL: usize = 51
 // Protected by the registry gate. A retiring manager is only reachable by
 // cleanup reports until the final task exits, never by another owner.
 const M_RETIRING: usize = 52
+const M_DRAINED: usize = 53
 const M_OWNER: usize = 56
 const M_ID: usize = 64
 const M_NEXT: usize = 72
 const M_USERS: usize = 80
 const M_CLEANUP_FAILURE: usize = 88
-const M_BYTES: usize = 96
+const M_OFFLOADS: usize = 96
+const M_BYTES: usize = 104
 
 @repr(.c)
 struct TaskStats {
@@ -331,22 +333,24 @@ fn manager_report_cleanup_failure(handle: i64, code: i64) -> bool {
     let link = manager_find_link(handle)
     if link == 0 { return false }
     let manager = manager_read[usize](link, 0)
-    if manager_read[i64](manager, M_CLEANUP_FAILURE) != 0 { return false }
+    if manager_read[bool](manager, M_DRAINED) || manager_read[i64](manager, M_CLEANUP_FAILURE) != 0 {
+        return false
+    }
     manager_write[i64](manager, M_CLEANUP_FAILURE, code)
     return true
 }
 
-fn manager_unlink(handle: i64, manager: usize) -> i64 {
+fn manager_unlink(handle: i64, manager: usize, checked: bool) -> i64 {
     let gate = manager_lock_stackless()
     defer atomic_store_u32(gate, 0, .Release)
     // Other registrations can prepend to the bucket while this owner waits.
     let link = manager_find_link(handle)
     manager_write[usize](link, 0, manager_read[usize](manager, M_NEXT))
+    if !checked && manager_read[bool](manager, M_DRAINED) { return 0 }
     return manager_read[i64](manager, M_CLEANUP_FAILURE)
 }
 
-@export("keel_vthread_destroy_checked")
-fn manager_destroy_checked(handle: i64) -> i64 {
+fn manager_retire(handle: i64, checked: bool) -> i64 {
     let gate = manager_lock_stackless()
     let link = manager_find_link(handle)
     if link == 0 { atomic_store_u32(gate, 0, .Release); return -1 }
@@ -375,10 +379,13 @@ fn manager_destroy_checked(handle: i64) -> i64 {
         keel_offload_pool_destroy(atomic_load_usize(manager + M_CPU, .Acquire))
         keel_os_mutex_destroy(manager_read[usize](manager, M_CPU_GATE))
     }
-    let failure = manager_unlink(handle, manager)
+    let failure = manager_unlink(handle, manager, checked)
     unsafe { free(manager) }
     return failure
 }
+
+@export("keel_vthread_destroy_checked")
+fn manager_destroy_checked(handle: i64) -> i64 { return manager_retire(handle, true) }
 
 extern "C" fn abort()
 
@@ -386,7 +393,7 @@ extern "C" fn abort()
 fn manager_destroy(handle: i64) {
     // The original ABI has no result channel. New callers reporting failures
     // use checked destruction to handle the first error explicitly.
-    if manager_destroy_checked(handle) > 0 { unsafe { abort() } }
+    if manager_retire(handle, false) > 0 { unsafe { abort() } }
 }
 
 @export("keel_vthread_join")
@@ -394,6 +401,10 @@ fn manager_join(handle: i64, deadline: i64) -> i64 {
     let manager = manager_acquire(handle)
     defer manager_release(manager)
     if manager == 0 || deadline < 0 || !manager_can_drain(manager) { return 0 }
+    return manager_wait_lanes(manager, deadline)
+}
+
+fn manager_wait_lanes(manager: usize, deadline: i64) -> i64 {
     let local = !manager_isolated(manager)
     if local { manager_write[bool](manager, M_DRAINING, true) }
     defer { if local { manager_write[bool](manager, M_DRAINING, false) } }
@@ -407,6 +418,59 @@ fn manager_join(handle: i64, deadline: i64) -> i64 {
         if (deadline > 0 && manager_now() >= deadline) || slice == deadline { return 0 }
     }
     return 0
+}
+
+// CPU jobs borrow the submitter arena. Admission and the last observation
+// of an empty CPU pool must serialize with the manager close gate.
+fn manager_start_cpu(manager: usize) -> bool {
+    let gate = manager_lock_stackless()
+    defer atomic_store_u32(gate, 0, .Release)
+    let count = manager_read[usize](manager, M_OFFLOADS)
+    if manager_closing(manager) || count == MAX_SIZE { return false }
+    manager_write[usize](manager, M_OFFLOADS, count + 1)
+    return true
+}
+
+fn manager_end_cpu(manager: usize) {
+    let gate = manager_lock_stackless()
+    manager_write[usize](manager, M_OFFLOADS, manager_read[usize](manager, M_OFFLOADS) - 1)
+    atomic_store_u32(gate, 0, .Release)
+}
+
+fn manager_cleanup_status(manager: usize, lanes_idle: bool) -> i64 {
+    let gate = manager_lock_stackless()
+    defer atomic_store_u32(gate, 0, .Release)
+    if !manager_read[bool](manager, M_DRAINED) {
+        if !lanes_idle || manager_read[usize](manager, M_OFFLOADS) != 0 { return -2 }
+        manager_write[bool](manager, M_DRAINED, true)
+    }
+    return manager_read[i64](manager, M_CLEANUP_FAILURE)
+}
+
+// This is a bounded observation of manager-owned work. No task, scope,
+// borrowed capture, permit or cancellation token is transferred by this call.
+// A pending or interrupted wait never deallocates or unpins a child.
+@export("keel_vthread_join_cleanup")
+fn manager_join_cleanup(handle: i64, deadline: i64) -> i64 {
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
+    if manager == 0 || deadline < 0 || !manager_can_drain(manager) { return -1 }
+    manager_stop_admission(manager)
+    let previous = manager_cleanup_status(manager, false)
+    if previous >= 0 { return previous }
+    while true {
+        let now = manager_now()
+        if deadline > 0 && now >= deadline { return -2 }
+        if unsafe { keel_task_is_cancelled() } { return -3 }
+        let next = now.wrapping_add(1000000)
+        let slice = if deadline > 0 && deadline < next { deadline } else { next }
+        if manager_wait_lanes(manager, slice) != 0 {
+            let status = manager_cleanup_status(manager, true)
+            if status >= 0 { return status }
+            unsafe { keel_carrier_spin_yield() }
+        }
+    }
+    return -2
 }
 
 fn manager_step(manager: usize, stackless: bool) -> i32 {
@@ -445,9 +509,10 @@ fn manager_offload(handle: i64, entry: usize, arg: i64) -> i64 {
     defer manager_release(manager)
     if manager == 0 || entry == 0 ||
         unsafe { keel_task_is_canceled() || keel_cancel_is_canceled(keel_task_ambient_cancel()) } ||
-        manager_closing(manager) {
+        !manager_start_cpu(manager) {
         return SHUTTING_DOWN
     }
+    defer manager_end_cpu(manager)
     unsafe {
         let gate = manager_read[usize](manager, M_CPU_GATE)
         keel_os_mutex_lock(gate)

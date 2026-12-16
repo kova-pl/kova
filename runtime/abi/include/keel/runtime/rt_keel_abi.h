@@ -76,6 +76,12 @@ int64_t keel_vthread_pump(int64_t manager, int64_t limit);
  * nanoseconds, or zero for an indefinite wait. The local manager's owner
  * drives its tasks by joining. Call join and destroy outside managed work. */
 int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns);
+/* Close admission, then observe both scheduling lanes and CPU jobs.
+ * 0 or a positive cleanup failure code is a stable terminal result.
+ * -1 invalid owner/deadline, -2 timeout, -3 caller canceled. Retry the
+ * last two on the same manager. No result transfers or releases a scope's
+ * loans. A local dispatch step cannot be preempted by the deadline. */
+int64_t keel_vthread_join_cleanup(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_spawned(int64_t manager);
 int64_t keel_vthread_completed(int64_t manager);
 int64_t keel_vthread_active(int64_t manager);
