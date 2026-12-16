@@ -282,7 +282,7 @@ fn pb_use(flow: BorrowFlow, id: i64, next: i64, cleanup: bool, indexed: bool) ->
 fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrowType],
                       may_suspend: DomainSet[String], loans: DomainMap[String, DomainVec[PirEffectContract]],
                       relays: DomainMap[String, DomainVec[PirEffectContract]],
-                      contracts: DomainVec[PirEffectContract]) -> Result[Option[i64], PirError] {
+                      contracts: DomainVec[PirEffectContract], pins: DomainVec[PirEffectContract]) -> Result[Option[i64], PirError] {
     let body = try pb_read_body(pools, pod, types.len())
     try pb_check_body(body)
     let nodes = DomainVec[PirBorrowNode].new()
@@ -307,6 +307,7 @@ fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrow
         scoped_values: scoped_values, scoped_bindings: scoped_bindings }
     pb_scoped_propagate(flow)
     let entry = pb_block_entry(flow, 0, -1)
+    if pins.len() > 0 { try pb_apply_pins(body, nodes, pins) }
     return Ok(pir_live_borrow_at_suspend(nodes, entry))
 }
 
@@ -341,6 +342,11 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
     try pir_verify_relations(pir)
     let types = try pir.borrow_type_facts()
     try pir_verify_exclusive(pools, types.len(), contracts)
+    let pins = DomainVec[PirEffectContract].new()
+    defer pins.drop()
+    for contract in contracts {
+        if contract.pinned_root != "" { pins.push(contract) }
+    }
     if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(Some(PirSemanticIssue.Effect(issue))) }
     let mut may_suspend = DomainSet[String].create()
     defer may_suspend.drop()
@@ -366,7 +372,7 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
         if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { continue }
         let Some(arena) = ArenaMgr.try_create(ByteSize.b(9223372036854775807)) else { return Err(PirError.OutOfMemory) }
         defer arena.destroy()
-        let checked = with (mem: arena) { pb_verify_function(pools, pod, types, may_suspend, loans, relays, contracts) }
+        let checked = with (mem: arena) { pb_verify_function(pools, pod, types, may_suspend, loans, relays, contracts, pins) }
         pir.record_fn_hir_watermark(arena.used())
         if let Some(anchor) = try checked {
             let row = pools.insts.index_get(builtin.to[i64](pod.insts_start) + anchor)

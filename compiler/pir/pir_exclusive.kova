@@ -8,6 +8,9 @@ import pir_model.{PirReadPools, PirError}
 import pir_verify_scc.{PirEffectContract, pir_symbol}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
+import std.text.{starts_with}
+import stage1.storage.map.{DomainSet}
+import pir_borrow.{PirBorrowNode}
 import std.mem.{ArenaMgr, ByteSize}
 
 fn exclusive_parent(body: BorrowBody, id: i64, position: i64) -> Result[i64, PirError] {
@@ -113,6 +116,57 @@ fn pir_verify_exclusive(pools: PirReadPools, types: i64, contracts: DomainVec[Pi
         defer arena.destroy()
         let verified = with (mem: arena) { exclusive_body(try pb_read_body(pools, pod, types), rows) }
         try verified
+    }
+    return Ok(void)
+}
+
+// A parent-owned literal can stay live through its specific pinned scope.
+// No relief for variables reaching a different suspension, including the
+// computation of arguments to this very call. Liveness still flows through.
+fn pb_pinned_literal(body: BorrowBody, local: String) -> Result[String, PirError] {
+    let mut name = ""
+    for node in body.instructions {
+        if node.opcode != "LET" && node.opcode != "let" { continue }
+        let binding = node.operands.index_get(2).text
+        if !starts_with(binding, local + ".") { continue }
+        let value = node.operands.index_get(1)
+        if name != "" || value.kind != "expr" || body.instructions.index_get(value.index).opcode != "SLICE_LITERAL" {
+            return Err(PirError.InvalidRecord)
+        }
+        name = binding
+    }
+    if name == "" { return Err(PirError.InvalidRecord) }
+    for node in body.instructions {
+        if node.opcode != "SET" && node.opcode != "set" { continue }
+        let target = node.operands.index_get(0)
+        if target.kind == "binding" && target.text == name { return Err(PirError.InvalidRecord) }
+        if target.kind != "expr" { continue }
+        let place = body.instructions.index_get(target.index)
+        if place.opcode == "var" && place.operands.index_get(0).text == name { return Err(PirError.InvalidRecord) }
+    }
+    return Ok(name)
+}
+
+fn pb_apply_pins(body: BorrowBody, nodes: DomainVec[PirBorrowNode],
+                 pins: DomainVec[PirEffectContract]) -> Result[void, PirError] {
+    for i in 0..nodes.len() {
+        let mut node = nodes.index_get(i)
+        if !node.suspend || node.anchor < 0 { continue }
+        let call = body.instructions.index_get(node.anchor)
+        if call.opcode != "call" || call.operands.len() != 3 || !starts_with(call.callee, "scope$") { continue }
+        let last = call.operands.index_get(2)
+        if last.kind != "expr" { continue }
+        let callback = body.instructions.index_get(last.index)
+        if callback.opcode != "CLOSURE" || callback.operands.len() != 3 { continue }
+        let target = callback.operands.index_get(1).text
+        let roots = DomainSet[String].create()
+        for grant in pins {
+            if target == grant.symbol {
+                let _added = roots.insert(try pb_pinned_literal(body, grant.pinned_root))
+            }
+        }
+        node.pinned = Some(roots)
+        let _saved = nodes.set(i, node)
     }
     return Ok(void)
 }

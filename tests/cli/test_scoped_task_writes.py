@@ -151,3 +151,14 @@ def test_parent_cannot_forward_frozen_field(tmp_path, read):
 
 def test_body_alias_cannot_read_child_slice(tmp_path):
     rejected(tmp_path, PARTS.replace("        return 0", "        let alias = right\n        return alias[0]"))
+
+
+@pytest.mark.parametrize("anchor", ["let answer =", "return values[0]"])
+def test_partition_root_pin_cannot_cross_another_suspend(tmp_path, anchor):
+    code = PARTS.replace("fn main", 'extern "C" fn keel_coro_yield()\nfn main')
+    code = code.replace(anchor, "unsafe { keel_coro_yield() }\n    " + anchor)
+    compiler = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+    source = compiler.source("suspend.kova", code)
+    diagnostics = compiler.diagnostics(source)
+    assert any(d["code"] == "E0912" for d in diagnostics), diagnostics
+    compiler.run("build", source, "-o", "reject", status=1)
