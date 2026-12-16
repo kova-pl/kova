@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import subprocess
@@ -134,12 +135,22 @@ def main():
     compiler = args.compiler.resolve(strict=True)
     if args.report:
         args.report.mkdir(parents=True, exist_ok=True)
-    summary = dict(compiler=digest(compiler), runs=[])
+    summary = dict(compiler=digest(compiler), host=platform.platform(), complete=False,
+                   sources={source.name: digest(source) for source in sorted(HERE.glob("*.kova"))},
+                   adjacent_archives={file.name: digest(file) for file in
+                                      (compiler.parent / "libkeel_rt.a", compiler.parent / "libkova_rt_core.a")
+                                      if file.is_file()}, runs=[])
+
+    def checkpoint():
+        if args.report:
+            (args.report / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+
+    checkpoint()
     with tempfile.TemporaryDirectory(prefix="kova-m7-") as name:
         folder = Path(name)
-        env = dict(os.environ, KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0",
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("KOVA_", "KEEL_"))}
+        env.update(KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0",
                    KEEL_GLOBAL_CACHE_DIR=str(folder / "cache"))
-        env.pop("KOVA_PIR_PIPELINE", None)
         for opt in (0, 2):
             timer = compile_case(compiler, "timer", opt, folder, env)
             drain = compile_case(compiler, "drain", opt, folder, env)
@@ -163,8 +174,9 @@ def main():
                            drains=ordered.stdout.splitlines(), **evidence)
                 print(json.dumps(run), flush=True)
                 summary["runs"].append(run)
-    if args.report:
-        (args.report / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+                checkpoint()
+    summary["complete"] = True
+    checkpoint()
 
 
 if __name__ == "__main__":
