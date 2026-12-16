@@ -49,15 +49,15 @@ fn main() -> i64 {
 """
 
 
-def build_consumer(kova, source, consumer, *flags):
+def build_consumer(kova, source, consumer, *flags, opt=0):
     provider = kova.source("provider.kova", source)
     client = kova.source("client.kova", consumer)
     obj = kova.directory / "provider.o"
     exe = kova.directory / ("once.exe" if os.name == "nt" else "once")
-    kova.run("build", provider, "--verify-llvm", "--emit-obj", "-o", obj)
+    kova.run("build", provider, "--verify-llvm", f"--opt={opt}", "--emit-obj", "-o", obj)
     (kova.directory / "provider.bmeta").write_bytes(kova.run("check", provider, "--emit-bmeta").stdout)
     (kova.directory / provider).unlink()
-    link = ("build", client, "--verify-llvm", *flags, f"--link-lib={obj}", "-o", exe)
+    link = ("build", client, "--verify-llvm", f"--opt={opt}", *flags, f"--link-lib={obj}", "-o", exe)
     kova.run(*link)
     return provider, obj, exe, link
 
@@ -177,7 +177,7 @@ def test_cancel_pending_dynamic_callback(kova, opt):
     defer { let _ = callback.invoke() }
     let result = unsafe""")
     provider = PROVIDER.replace("@io\npub fn make", "@io\n@no_suspend\npub fn make")
-    _, _, exe, _ = build_consumer(kova, provider, client, "--coro-mode=stackless", f"--opt={opt}")
+    _, _, exe, _ = build_consumer(kova, provider, client, "--coro-mode=stackless", opt=opt)
     for mode in ("local", "4"):
         env = dict(os.environ, KOVA_TEST_CARRIERS=mode, KOVA_FRAME_TRACE="1")
         result = subprocess.run([exe], capture_output=True, text=True, env=env, timeout=15)
