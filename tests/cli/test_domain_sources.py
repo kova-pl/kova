@@ -134,6 +134,32 @@ class DomainSourceTests(unittest.TestCase):
         result = self.invoke(loop, "check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_mutual_recursion_and_repeated_allocations(self):
+        recursive = """fn one(x: ArenaMgr, y: ArenaMgr, c: bool) -> ArenaMgr {
+    if c { return two(x, y, false) }
+    return x
+}
+fn two(x: ArenaMgr, y: ArenaMgr, c: bool) -> ArenaMgr {
+    if c { return one(x, y, false) }
+    return y
+}
+"""
+        for arena in ("a", "b"):
+            self.rejected(main("let used = one(a, b, true)\n    " + arena +
+                               ".destroy()\n    return used.limit_bytes()", recursive), "return used")
+        distinct = main("let p = make()\n    let q = make()\n    p.destroy()\n    return q.limit_bytes()",
+                        "fn make() -> ArenaMgr { return ArenaMgr.create(ByteSize.b(4096)) }")
+        result = self.invoke(distinct, "check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_updated_fields_and_copied_scalar(self):
+        row = "struct Row { arena: ArenaMgr, copied: i64 }"
+        init = ("let mut row = Row{arena: a, copied: a.limit_bytes()}\n"
+                "    row.arena = b\n    b.destroy()\n    ")
+        self.rejected(main(init + "return row.arena.limit_bytes()", row), "return row.")
+        result = self.invoke(main(init + "return row.copied", row), "check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_armed_cleanup_counts_as_last_use(self):
         source = """import std.collections.{Vec}
 import std.mem.{ArenaMgr, ByteSize}
