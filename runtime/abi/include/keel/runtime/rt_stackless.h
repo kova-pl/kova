@@ -89,6 +89,7 @@ int32_t keel_sl_sched_wait_idle(keel_sl_sched_t* sched, int64_t deadline_ns);
 keel_sl_stats_t keel_sl_sched_stats(keel_sl_sched_t* sched);
 
 /* Primitive stackless suspension operations, called from lowered functions. */
+void keel_sl_pin_current(void);
 int32_t keel_sl_yield_arm(void);
 int32_t keel_sl_sleep_try(int64_t ns);
 int32_t keel_sl_sleep_arm(int64_t ns);
