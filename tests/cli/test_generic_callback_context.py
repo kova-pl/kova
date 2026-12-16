@@ -26,3 +26,22 @@ def test_open_result_rejects_hidden_suspend(kova):
 """)
     errors = kova.diagnostics(source)
     assert any(e["code"] == "E0220" and "wait" in e["message"] for e in errors), errors
+
+
+def test_generic_closure_result_before_block(kova):
+    source = kova.source("generic.kova", """fn apply[T](value: T, f: fn(T) -> T) -> T { return f(value) }
+fn identity[R](value: R) -> R { return apply(value, |v: R| -> R { return v }) }
+fn main() -> i64 { return identity(42) }
+""")
+    kova.run("run", source, "--verify-llvm", status=42)
+
+
+def test_generic_record_literal_inside_typed_closure_is_still_illegal(kova):
+    source = kova.source("literal.kova", """fn bad[R](value: R) -> R {
+    let f = |v: R| -> R { return R {} }
+    return f(value)
+}
+fn main() {}
+""")
+    errors = kova.diagnostics(source)
+    assert any(e["code"] == "E0201" and "struct literal" in e["message"] for e in errors), errors
