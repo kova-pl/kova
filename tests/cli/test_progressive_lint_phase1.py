@@ -64,6 +64,8 @@ class ProgressiveLintTests(CliTest):
             ("b", "0x7fff_ffff_ffff_ffff", True),
             ("b", "9_223_372_036_854_775_807", True),
             ("b", "9223372036854775806", False),
+            ("b", "0O777777777777777777776", False),
+            ("b", "0b" + "1" * 62 + "0", False),
             ("kib", "9007199254740992", True),
             ("mib", "8796093022208", True),
             ("gib", "8589934592", True),
@@ -457,56 +459,61 @@ fn main() -> i64 {{
 
     def test_default_catch_and_arena_warnings_and_scoped_allow(self):
         path = self.source("defaults.kova", """
-            import std.mem.{ArenaMgr}
+            import std.mem.{ArenaMgr, ByteSize}
 
             fn fallible() -> Result[void, i64] { return Err(1) }
 
             @io
             @allow(W1210, reason: "Scratch lives for one compiler phase")
             pub fn phase() {
-                let scratch = ArenaMgr.create(9223372036854775807)
+                let scratch = ArenaMgr.create(ByteSize.b(9223372036854775807))
                 defer scratch.destroy()
                 fallible() catch {}
             }
 
             @io
             pub fn unbounded() {
-                let arena = ArenaMgr.create(9223372036854775807)
+                let arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
                 defer arena.destroy()
+            }
+
+            @io
+            pub fn unreleased() -> i64 {
+                let arena = ArenaMgr.create(ByteSize.b(4096))
+                return arena.used()
             }
         """)
         report = self.lint(path)
         self.assertEqual(report["errors"], [])
         self.assertEqual([(w["code"], w["line"], w["denied"]) for w in report["warnings"]],
-                         [("W0108", 8, False), ("W1001", 10, False),
-                          ("W0108", 15, False), ("W1210", 15, False)])
+                         [("W1001", 10, False), ("W1210", 15, False), ("W0108", 21, False)])
 
     def test_agent_denies_unbounded_arena_constructors(self):
         path = self.source("arenas.kova", """
-            import std.mem.{ArenaMgr}
+            import std.mem.{ArenaMgr, ByteSize}
 
             @io
             pub fn budgets() {
-                let bounded = ArenaMgr.new(4096)
+                let bounded = ArenaMgr.new(ByteSize.b(4096))
                 defer bounded.destroy()
-                let public_arena = ArenaMgr.new(9_223_372_036_854_775_807)
+                let public_arena = ArenaMgr.new(ByteSize.b(9_223_372_036_854_775_807))
                 defer public_arena.destroy()
-                let legacy = ArenaMgr.create(9223372036854775807)
+                let legacy = ArenaMgr.create(ByteSize.b(9223372036854775807))
                 defer legacy.destroy()
-                if let Some(arena) = ArenaMgr.try_create(9223372036854775807) {
+                if let Some(arena) = ArenaMgr.try_create(ByteSize.b(9223372036854775807)) {
                     arena.destroy()
                 }
-                let hex_max = ArenaMgr.new(0x7FFFFFFFFFFFFFFF)
+                let hex_max = ArenaMgr.new(ByteSize.b(0x7FFFFFFFFFFFFFFF))
                 defer hex_max.destroy()
-                let grouped = ArenaMgr.new(9223372036_854775807)
+                let grouped = ArenaMgr.new(ByteSize.b(9223372036_854775807))
                 defer grouped.destroy()
-                let octal = ArenaMgr.new(0o777777777777777777777)
+                let octal = ArenaMgr.new(ByteSize.b(0o777777777777777777777))
                 defer octal.destroy()
-                let binary = ArenaMgr.new(0B1111111_11111111_11111111_11111111_11111111_11111111_11111111_11111111)
+                let binary = ArenaMgr.new(ByteSize.b(0B1111111_11111111_11111111_11111111_11111111_11111111_11111111_11111111))
                 defer binary.destroy()
-                let hex_bounded = ArenaMgr.new(0X7fff_ffff_ffff_fffe)
+                let hex_bounded = ArenaMgr.new(ByteSize.b(0X7fff_ffff_ffff_fffe))
                 defer hex_bounded.destroy()
-                let decimal_bounded = ArenaMgr.new(9223372036854775806)
+                let decimal_bounded = ArenaMgr.new(ByteSize.b(9223372036854775806))
                 defer decimal_bounded.destroy()
             }
         """)
