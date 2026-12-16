@@ -30,7 +30,8 @@ MB = 1_000_000
 LINT_GROWTH = (180 if sys.platform == "darwin" else 80) * MB
 LINT_WARM_GROWTH = (100 if sys.platform == "darwin" else 40) * MB
 DIRECTORY_PEAK = (320 if sys.platform == "darwin" else 250) * MB
-DIRECTORY_GROWTH = (125 if sys.platform == "darwin" else 60) * MB
+# macos-15 static LLVM measured 76.3 MB for one file and 256.1 MB for 24 files.
+DIRECTORY_GROWTH = (220 if sys.platform == "darwin" else 60) * MB
 # A concurrent macOS run observed 310 MB for hello build, versus under
 # 150 MB when idle. Keep the check ceiling tight and allow build headroom.
 HELLO_BUILD_RSS = (375 if sys.platform == "darwin" else 150) * MB
