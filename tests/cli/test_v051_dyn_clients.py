@@ -1,0 +1,133 @@
+"""M8 replacement tests for a fixed client and two private provider layouts."""
+
+from pathlib import Path
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+
+INTERFACE = """package provider
+
+pub struct Pair { pub left: i64, pub right: i64 }
+pub trait Source {
+    type Item;
+    fn read(self, delta: i64) -> Self.Item
+    fn tag(self) -> i64
+}
+"""
+
+COMPACT = INTERFACE + """
+struct Compact { value: i64 }
+impl Source for Compact {
+    type Item = Pair;
+    fn read(self, delta: i64) -> Self.Item {
+        return Pair { left: self.value, right: delta }
+    }
+    fn tag(self) -> i64 { return 1 }
+}
+pub fn make() -> dyn Source[Item = Pair] {
+    return Compact { value: 40 }
+}
+"""
+
+WIDE = INTERFACE + """
+struct Wide { prefix: i64, value: i64, suffix: i64, guard: i64, marker: i64 }
+impl Source for Wide {
+    type Item = Pair;
+    fn read(self, delta: i64) -> Self.Item {
+        return Pair { left: self.value, right: self.prefix + self.suffix + delta }
+    }
+    fn tag(self) -> i64 { return self.guard - self.marker }
+}
+pub fn make() -> dyn Source[Item = Pair] {
+    return Wide { prefix: 11, value: 17, suffix: 12, guard: 19, marker: 17 }
+}
+"""
+
+CLIENT = """package client
+import provider.{Pair, Source, make}
+fn evaluate(value: dyn Source[Item = Pair]) -> i64 {
+    let row = value.read(2)
+    println(f"{value.tag()} {row.left} {row.right}")
+    return row.left + row.right
+}
+fn main() -> i64 {
+    let value = make()
+    return evaluate(value)
+}
+"""
+
+
+class DynClients(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(("KOVA_", "KEEL_"))}
+        self.env.update(KEEL_SOURCE_ROOT=str(ROOT), KEEL_INSTALLED_ROOT=str(ROOT),
+                        KEEL_STD_DIR=str(ROOT / "std"), KOVA_STD_DIR=str(ROOT / "std"),
+                        KEEL_NOOP_FASTPATH="0", KEEL_GLOBAL_CACHE_DIR=str(self.root / "cache"),
+                        KEEL_FRONTEND_CACHE="1", KEEL_CGU_CACHE="1", KEEL_CGU_COUNT="2", KEEL_CGU_JOBS="1")
+        self.provider = self.root / "provider.kova"
+        self.metadata = self.root / "provider.bmeta"
+        self.client = self.root / "client.kova"
+        self.client.write_text(CLIENT)
+        self.exe = self.root / ("result.exe" if os.name == "nt" else "result")
+
+    def invoke(self, *args, expected=0):
+        command = subprocess.run(args, env=self.env, cwd=self.root, timeout=240,
+                                 capture_output=True, text=True)
+        self.assertEqual(command.returncode, expected, command.stdout + command.stderr)
+        return command
+
+    def native(self, expected, *options):
+        self.exe.unlink(missing_ok=True)
+        report = self.invoke(KOVA, "build", self.client, "--verify-llvm", "--timings",
+                             "--format=json", *options, "-o", self.exe)
+        self.assertEqual(self.invoke(self.exe, expected=42).stdout.splitlines(), expected)
+        return json.loads(report.stdout.splitlines()[-1])
+
+    def test_private_provider_layout_switch_invalidates_warm_code(self):
+        # Preserve the client, public interface, provider path and cache root.
+        # Both versions return 42, so also check the two fields and second slot.
+        for source, row in ((COMPACT, "1 40 2"), (WIDE, "2 17 25"), (COMPACT, "1 40 2")):
+            with self.subTest(row=row):
+                self.provider.write_text(source)
+                changed = self.native([row])
+                self.assertGreater(changed["cgu_total"], 0)
+                if source == WIDE:
+                    self.assertGreater(changed["cgu_misses"], 0)
+                warm = self.native([row])
+                self.assertGreater(warm["cgu_hits"], 0)
+                self.assertEqual(warm["cgu_hits"], warm["cgu_total"])
+                self.assertEqual(self.client.read_text(), CLIENT)
+
+    def test_incompatible_method_metadata_rejected_before_codegen(self):
+        self.provider.write_text(COMPACT)
+        baseline = self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout
+        self.provider.unlink()
+        self.metadata.write_text(baseline)
+        self.invoke(KOVA, "check", self.client)
+        for key, value in (("slot", 1), ("param_abi", ["value", "mut"]),
+                           ("param_mut", [False, True]), ("l3_entry_abi", "invalid")):
+            with self.subTest(field=key):
+                document = json.loads(baseline)
+                [trait] = document["summary"]["traits"]
+                method = trait["methods"][0]
+                self.assertEqual(method["name"], "read")
+                self.assertNotEqual(method[key], value)
+                method[key] = value
+                self.metadata.write_text(json.dumps(document))
+                result = self.invoke(KOVA, "check", self.client, expected=1)
+                self.assertIn("provider.bmeta", result.stderr)
+                self.assertIn("E0891", result.stderr)
+                self.assertFalse(self.exe.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
