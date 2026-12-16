@@ -1018,6 +1018,17 @@ fn check_resolved_call_effects(input_scope: InputScope, decl_scope: DeclScope, f
         return
     }
     if !explicit_io { note_resolved_io_body(input_scope, decl_scope, frame_scope, report_scope, pos, id, name) }
+    // An unannotated source-level SDK helper is opaque at a public
+    // call site. A destructor can additionally prove the helper's actual
+    // suspension behavior when the same compilation owns its body.
+    if !lazy && !is_extern_c(flags) && !has_decl_flag(flags, DECL_EFFECTS_OF) &&
+        (effects & BODY_EFFECT_SUSPEND) == 0 && bundled_effect_declaration(input_scope, decl) &&
+        !metadata_declaration(token_buffer_of(input_scope), decl) {
+        add_effect_edge(frame_scope, report_scope, BodyEffectEdge { target: 0, mask: BODY_GUARANTEES & ~effects,
+            pos: pos, name: name, source_callee: id })
+        validate_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects)
+        return
+    }
     check_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects)
 }
 
@@ -1201,7 +1212,27 @@ fn effect_trace(frame_scope: FrameScope, start: i64, mask: i64) -> String {
     return "unknown effect"
 }
 
+// Resolve public SDK edges only when an actual checked source body was
+// published. An unavailable body is not evidence for synchronous cleanup.
+fn resolve_cleanup_effects(frame_scope: FrameScope) {
+    let nodes = st_effect_nodes(frame_scope)
+    let functions = effect_graph_of(frame_scope).fn_effect_nodes
+    for node in nodes {
+        let count = node.edges.len()
+        for i in 0..count {
+            let mut edge = node.edges.index_get(i)
+            if edge.source_callee < 0 { continue }
+            let callee = ivec_get(functions, edge.source_callee)
+            if callee <= 0 || nodes.index_get(callee - 1).source_body.is_none() { continue }
+            edge.mask &= ~BODY_EFFECT_SUSPEND
+            let _stored = node.edges.set(i, edge)
+            node.edges.push(BodyEffectEdge { target: callee, mask: BODY_EFFECT_SUSPEND, pos: edge.pos, name: edge.name })
+        }
+    }
+}
+
 fn validate_body_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
+    resolve_cleanup_effects(frame_scope)
     infer_body_effects(frame_scope)
     for check in st_effect_checks(frame_scope) {
         let missing = effect_edge_mask(frame_scope, check.edge) & check.required
@@ -1224,6 +1255,14 @@ fn validate_body_effects(input_scope: InputScope, decl_scope: DeclScope, frame_s
     }
     for index in 0..st_effect_nodes(frame_scope).len() {
         let node = st_effect_nodes(frame_scope).index_get(index)
+        // Destructors also run from implicit exits and frame destruction.
+        // Their synchronous contract belongs to the implementation, even
+        // when every currently visible caller transfers the value away.
+        if node.drop_impl && (node.mask & BODY_EFFECT_SUSPEND) != 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0220",
+                "Drop must be synchronous: " + node.name + " -> " +
+                effect_trace(frame_scope, index + 1, BODY_EFFECT_SUSPEND))
+        }
         if (node.mask & BODY_EFFECT_SUSPEND) != 0 && node.pos >= 0 &&
             annotation_named(decl_scope, function_subject(input_scope, node.pos), "no_sanitize") != 0 {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0922", "`@no_sanitize` function may suspend: " +

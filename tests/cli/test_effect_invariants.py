@@ -265,10 +265,11 @@ pub fn pass(move value: Item, flag: bool) -> Item {{ {body} }}
 
 
 @pytest.mark.parametrize("result,error", [
-    ("move value", None),
+    ("move value", "E0220"),
     ("Item { n: 0 }", "E0220"),
 ])
 def test_suspending_destructor_transfer(kova, result, error):
+    # A transfer disarms one caller, but the implementation itself is invalid.
     check(kova, f"""@unique
 struct Item {{ n: i64 }}
 impl Drop for Item {{ fn drop(move self) -> void {{ let n = select {{ tick_ns(0) => 0 }} }} }}

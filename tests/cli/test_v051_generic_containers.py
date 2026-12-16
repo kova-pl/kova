@@ -196,17 +196,18 @@ fn main() -> i64 {
 
 
 @pytest.mark.parametrize("fallible", [False, True])
-def test_partial_record_suspending_drop(kova, fallible):
+def test_partial_record_allocating_drop(kova, fallible):
     tail = "maybe()?" if fallible else "1"
     program = f"""
 @unique
 struct Ticket {{ id: i64 }}
 impl Drop for Ticket {{
-    fn drop(move self) -> void {{ let _n = select {{ tick_ns(0) => 0 }} }}
+    fn drop(move self) -> void {{ let _text = f"drop {{self.id}}" }}
 }}
 struct Row[T] {{ item: T, index: i64 }}
+@no_alloc
 fn maybe() -> Result[i64, i64] {{ return Err(42) }}
-@no_suspend
+@no_alloc
 fn pass(move input: Ticket) -> Result[Row[Ticket], i64] {{
     return Ok(Row[Ticket] {{ item: move input, index: {tail} }})
 }}
@@ -217,8 +218,8 @@ fn pass(move input: Ticket) -> Result[Row[Ticket], i64] {{
     else:
         diagnostics = kova.diagnostics(source)
         line = program[:program.index("return Ok(Row")].count("\n") + 1
-        assert [(d["code"], d["line"]) for d in diagnostics] == [("E0220", line)]
-        assert "drop -> select" in diagnostics[0]["message"]
+        assert [(d["code"], d["line"]) for d in diagnostics] == [("E0219", line)]
+        assert "drop -> format a template" in diagnostics[0]["message"]
 
 
 @pytest.mark.parametrize("override", ["Ticket { id: 7 }", "maybe()?"])
