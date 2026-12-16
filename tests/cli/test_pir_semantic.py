@@ -9,57 +9,118 @@ SEMANTIC_DRIVER = r"""
 package pir_semantic_probe
 
 import stage1.llvm_kir_module.{LkpBodySource, lkp_with_body_source}
-import stage1.pir.lkp_to_pir.{lkp_pir_build_source}
+import stage1.pir.lkp_to_pir.{lkp_pir_build_source_checked, PirBuildMode}
 import stage1.pir.pir_verify_scc.{PirEffectContract}
-import stage1.pir.pir_semantic.{PirSemanticInputs, PirCapabilityInput, PirOriginInput, pir_verify_semantic, PIR_CAP_COPY, PIR_CAP_SEND}
+import stage1.pir.pir_semantic.{PirCheckCapability, PirCheckOrigin, pir_freeze_semantic, PirSemanticInputs, PirCapabilityInput, PirOriginInput, pir_verify_semantic, PIR_CAP_COPY, PIR_CAP_SEND}
 import stage1.storage.map.{DomainSet}
 import stage1.storage.vec.{DomainVec}
 
 fn main() -> i64 {
-    let text = "KIR 2\nFN echo i64 x:i64 flag:bool\nRET (var x)\nENDFN\n"
+    let text = "KIR 2\nSTRUCT Inner data:i64\nSTRUCT Pair first:struct:Inner second:i64\nFN whole struct:Pair pair:struct:Pair\nRET (var pair)\nENDFN\nFN echo i64 x:i64 other:i64\nRET (var x)\nENDFN\n"
     let views = DomainSet[String].create()
     defer views.drop()
     let contracts = DomainVec[PirEffectContract].new()
     defer contracts.drop()
     return lkp_with_body_source[i64](text, None, |source: LkpBodySource| -> Result[i64, String] {
-        let (pir, _verification) = try lkp_pir_build_source(source, "echo", views, contracts, None)
+        let grants = DomainVec[PirCheckCapability].new()
+        let rows = DomainVec[PirCheckOrigin].new()
+        defer { grants.drop(); rows.drop() }
+        grants.push(PirCheckCapability { spelling: "i64", mask: PIR_CAP_COPY, required: PIR_CAP_COPY })
+        grants.push(PirCheckCapability { spelling: "slice:i16", mask: PIR_CAP_COPY, required: PIR_CAP_COPY })
+        let mut echo = PirCheckOrigin { symbol: "echo", result_type: "i64", arg_type: "i64", mutable_arg: false, arity: 2, result: "", input: -1, projection: "", opaque: false }
+        let mut field = PirCheckOrigin { symbol: "whole", result_type: "struct:Pair", arg_type: "struct:Pair", mutable_arg: false, arity: 1, result: "first.data.", input: -1, projection: "first.data.", opaque: false }
+        rows.push(echo)
+        rows.push(field)
+        let facts = pir_freeze_semantic(grants, rows)
+        defer facts.destroy()
+        let count = source.declarations().types.len()
+        let (pir, _verification) = try lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.Publishable, facts)
+        if source.declarations().types.len() != count { return Ok(10) }
         defer pir.destroy()
         let caps = DomainVec[PirCapabilityInput].new()
         let origins = DomainVec[PirOriginInput].new()
         defer { caps.drop(); origins.drop() }
         let inputs = PirSemanticInputs { capabilities: caps, origins: origins }
-        let slot = source.declarations().functions.index_get(0).signature.result
-        let mut cap = PirCapabilityInput { type_slot: slot, kind: "i64", identity: "i64", known: PIR_CAP_COPY, flags: PIR_CAP_COPY, required: PIR_CAP_COPY }
-        let mut origin = PirOriginInput { symbol: "echo", result_type: "i64", arg_type: "i64", arity: 2, result: "", input: -1, projection: "", opaque: false }
+        let slot = source.declarations().functions.index_get(1).signature.result
+        let mut cap = PirCapabilityInput { declaration: 0, type_slot: slot, kind: "i64", identity: "i64", known: PIR_CAP_COPY, flags: PIR_CAP_COPY, required: PIR_CAP_COPY }
+        let mut origin = PirOriginInput { declaration: 0, symbol: "echo", result_type: "i64", arg_type: "i64", arity: 2, result: "", input: -1, projection: "", opaque: false }
         caps.push(cap)
         origins.push(origin)
         let pools = pir.read_pools()
-        pir_verify_semantic(pools, inputs) catch { return Ok(1) }
+        pir_verify_semantic(pools, facts, inputs) catch { return Ok(1) }
         cap.required = PIR_CAP_SEND
         let _missing = caps.set(0, cap)
-        if let Ok(_) = pir_verify_semantic(pools, inputs) { return Ok(2) }
+        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(2) }
         cap.flags |= PIR_CAP_SEND
         let _unknown = caps.set(0, cap)
-        if let Ok(_) = pir_verify_semantic(pools, inputs) { return Ok(3) }
+        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(3) }
         cap.known |= PIR_CAP_SEND
+        cap.required = cap.flags
+        let _change = grants.set(0, PirCheckCapability { spelling: "i64", mask: cap.flags, required: cap.flags })
+        let _forge = caps.set(0, cap)
+        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(13) }
+        cap.known = PIR_CAP_COPY
+        cap.flags = PIR_CAP_COPY
+        cap.required = PIR_CAP_COPY
         cap.identity = "bool"
         let _wrong_type = caps.set(0, cap)
-        if let Ok(_) = pir_verify_semantic(pools, inputs) { return Ok(4) }
+        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(4) }
         caps.clear()
         origin.input = -2
         let _swap = origins.set(0, origin)
-        if let Ok(_) = pir_verify_semantic(pools, inputs) { return Ok(5) }
+        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(5) }
         origin.input = -3
         let _range = origins.set(0, origin)
-        if let Ok(_) = pir_verify_semantic(pools, inputs) { return Ok(6) }
+        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(6) }
         origin.input = -1
         origin.result = "first.."
         let _path = origins.set(0, origin)
-        if let Ok(_) = pir_verify_semantic(pools, inputs) { return Ok(7) }
+        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(7) }
         origin.result = ""
         origin.symbol = "absent"
         let _symbol = origins.set(0, origin)
-        if let Ok(_) = pir_verify_semantic(pools, inputs) { return Ok(8) }
+        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(8) }
+        let _escalate = grants.set(0, PirCheckCapability { spelling: "i64", mask: PIR_CAP_COPY, required: PIR_CAP_SEND })
+        let forged = pir_freeze_semantic(grants, rows)
+        defer forged.destroy()
+        if let Ok((bad, _v)) = lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.Publishable, forged) {
+            bad.destroy()
+            return Ok(15)
+        }
+        let _restore = grants.set(0, PirCheckCapability { spelling: "i64", mask: PIR_CAP_COPY, required: PIR_CAP_COPY })
+        // Even if the frontend supplies a bad summary, the direct PIR
+        // variable binding distinguishes two arguments of the same type.
+        echo.input = -2
+        let _bad_arg = rows.set(0, echo)
+        let wrong = pir_freeze_semantic(grants, rows)
+        defer wrong.destroy()
+        if let Ok((bad, _v)) = lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.Publishable, wrong) {
+            bad.destroy()
+            return Ok(14)
+        }
+        echo.input = -1
+        let _reset = rows.set(0, echo)
+        field.projection = "first.missing."
+        let _missing_field = rows.set(1, field)
+        let missing = pir_freeze_semantic(grants, rows)
+        defer missing.destroy()
+        if let Ok((bad, _v)) = lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.VerifyOnly, missing) {
+            bad.destroy()
+            return Ok(11)
+        }
+        field.projection = "first.data."
+        field.result = "first.missing."
+        let _missing_result = rows.set(1, field)
+        let missing_result = pir_freeze_semantic(grants, rows)
+        defer missing_result.destroy()
+        if let Ok((bad, _v)) = lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.Publishable, missing_result) {
+            bad.destroy()
+            return Ok(12)
+        }
+        // Ensure previous failures did not poison subsequent verification.
+        let (again, _verified) = try lkp_pir_build_source_checked(source, "echo", views, contracts, None, PirBuildMode.VerifyOnly, facts)
+        defer again.destroy()
+        if again.is_publishable() { return Ok(16) }
         return Ok(0)
     }) catch { return 9 }
 }

@@ -7,31 +7,9 @@ import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import stage1.pir.pir_model.{PirReadPools}
 import stage1.pir.pir_semantic.{
-    PirCapabilityInput, PirOriginInput, PirSemanticInputs, pir_verify_semantic,
+    PirCapabilityInput, PirOriginInput, PirSemanticInputs, PirCheckSemantic, pir_verify_semantic,
 }
 import std.text.{byte_len, byte_at, byte_slice}
-
-struct PirCheckCapability {
-    spelling: String,
-    mask: i64,
-}
-
-struct PirCheckOrigin {
-    symbol: String,
-    result_type: String,
-    arg_type: String,
-    mutable_arg: bool,
-    arity: i64,
-    result: String,
-    input: i64,
-    projection: String,
-    opaque: bool,
-}
-
-struct PirCheckSemantic {
-    capabilities: DomainVec[PirCheckCapability],
-    origins: DomainVec[PirCheckOrigin],
-}
 
 fn stage1_valid_projection(module: LkpModule, root: i64, path: String) -> bool {
     let mut at = root
@@ -49,8 +27,8 @@ fn stage1_valid_projection(module: LkpModule, root: i64, path: String) -> bool {
     return start == byte_len(path)
 }
 
-fn stage1_semantic_check(source: LkpBodySource, pools: PirReadPools, facts: PirCheckSemantic) -> Result[void, String] {
-    if facts.capabilities.is_empty() && facts.origins.is_empty() { return Ok(void) }
+pub fn stage1_semantic_check(source: LkpBodySource, pools: PirReadPools, facts: PirCheckSemantic) -> Result[void, String] {
+    if facts.capability_count() == 0 && facts.origin_count() == 0 { return Ok(void) }
     // Queries on dead declarations may mention types absent from this shard.
     // Give the type parser private interning storage: it must never extend the
     // already lowered ABI table or perturb a subsequent body visit.
@@ -79,15 +57,17 @@ fn stage1_semantic_check(source: LkpBodySource, pools: PirReadPools, facts: PirC
     for range in source.ranges {
         let _added = bodies.insert(module.functions.index_get(range.function_id).signature.name)
     }
-    for proof in facts.capabilities {
+    for i in 0..facts.capability_count() {
+        let proof = facts.capability(i)
         // An erased generic argument can have no runtime type slot. It
         // contributes no PIR grant and cannot satisfy any PIR-side demand.
         let id = lkp_frontend_type(parser, proof.spelling, LkpLocation {}) catch { continue }
         if id >= module.types.len() { continue }
-        caps.push(PirCapabilityInput { type_slot: id, kind: module.types.index_get(id).kind,
-            identity: lkp_identity_type(module, id), known: proof.mask, flags: proof.mask, required: proof.mask })
+        caps.push(PirCapabilityInput { declaration: i, type_slot: id, kind: module.types.index_get(id).kind,
+            identity: lkp_identity_type(module, id), known: proof.mask, flags: proof.mask, required: proof.required })
     }
-    for row in facts.origins {
+    for i in 0..facts.origin_count() {
+        let row = facts.origin(i)
         for variant in 0..3 {
             let symbol = if variant == 0 { row.symbol } else if variant == 1 { row.symbol + ".$mut" } else { row.symbol + ".$place" }
             if !bodies.contains(symbol) { continue }
@@ -104,11 +84,11 @@ fn stage1_semantic_check(source: LkpBodySource, pools: PirReadPools, facts: PirC
                 }
                 arg = lkp_identity_type(module, id)
             }
-            origins.push(PirOriginInput { symbol: symbol, result_type: lkp_identity_type(module, result), arg_type: arg,
+            origins.push(PirOriginInput { declaration: i, symbol: symbol, result_type: lkp_identity_type(module, result), arg_type: arg,
                 arity: row.arity, result: row.result, input: row.input, projection: row.projection, opaque: row.opaque })
         }
     }
-    pir_verify_semantic(pools, PirSemanticInputs { capabilities: caps, origins: origins }) catch {
+    pir_verify_semantic(pools, facts, PirSemanticInputs { capabilities: caps, origins: origins }) catch {
         return Err("PIR capability or return origin does not match lowered declarations")
     }
     return Ok(void)

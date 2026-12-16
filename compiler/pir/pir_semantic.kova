@@ -4,8 +4,9 @@ package stage1.pir.pir_semantic
 
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import pir_model.{PirReadPools, PirError, PIR_TYPE, PIR_NONE}
-import pir_structured.{PIR_STRUCT_TYPE_BASE}
+import pir_model.{PirReadPools, PirError, PirPod, PirInst, PirOperand, PIR_TYPE, PIR_SYMBOL, PIR_LITERAL, PIR_VALUE, PIR_NONE}
+import pir_grammar.{PIR_CALL, PIR_RETURN}
+import pir_structured.{PIR_STRUCT_TYPE_BASE, PIR_STRUCT_INTRINSIC}
 import pir_verify_scc.{pir_symbol, pir_text}
 import std.text.{byte_at, byte_len}
 
@@ -14,7 +15,50 @@ pub const PIR_CAP_CLONE: i64 = 2
 pub const PIR_CAP_SEND: i64 = 4
 pub const PIR_CAP_SYNC: i64 = 8
 
+pub struct PirCheckCapability {
+    pub spelling: String,
+    pub mask: i64,
+    pub required: i64,
+}
+
+pub struct PirCheckOrigin {
+    pub symbol: String,
+    pub result_type: String,
+    pub arg_type: String,
+    pub mutable_arg: bool,
+    pub arity: i64,
+    pub result: String,
+    pub input: i64,
+    pub projection: String,
+    pub opaque: bool,
+}
+
+pub struct PirCheckSemantic {
+    capabilities: DomainVec[PirCheckCapability],
+    origins: DomainVec[PirCheckOrigin],
+}
+
+// A frontend snapshot is not an alternative name for the mutable request
+// vectors. The projection and any optimizer only receive read access.
+pub fn pir_freeze_semantic(caps: DomainVec[PirCheckCapability], origins: DomainVec[PirCheckOrigin]) -> PirCheckSemantic {
+    return PirCheckSemantic { capabilities: caps.clone(), origins: origins.clone() }
+}
+
+impl PirCheckSemantic {
+    pub fn capability_count(self) -> i64 { return self.capabilities.len() }
+    pub fn origin_count(self) -> i64 { return self.origins.len() }
+    pub fn capability(self, i: i64) -> PirCheckCapability { return self.capabilities.index_get(i) }
+    pub fn origin(self, i: i64) -> PirCheckOrigin { return self.origins.index_get(i) }
+    pub fn destroy(self) {
+        let caps = self.capabilities
+        let origins = self.origins
+        caps.drop()
+        origins.drop()
+    }
+}
+
 pub struct PirCapabilityInput {
+    pub declaration: i64,
     pub type_slot: i64,
     pub kind: String,
     pub identity: String,
@@ -24,6 +68,7 @@ pub struct PirCapabilityInput {
 }
 
 pub struct PirOriginInput {
+    pub declaration: i64,
     pub symbol: String,
     pub result_type: String,
     pub arg_type: String,
@@ -83,29 +128,74 @@ fn semantic_path(path: String) -> bool {
     return start == byte_len(path)
 }
 
-fn semantic_origin(pools: PirReadPools, slot: i64, row: PirOriginInput) -> Result[void, PirError] {
+fn semantic_extra(pools: PirReadPools, inst: PirInst, index: i64) -> Result[PirOperand, PirError] {
+    if index >= builtin.to[i64](inst.op1) { return Err(PirError.InvalidRecord) }
+    let id = pools.extra_u32_pool.get(builtin.to[i64](inst.op0) + index) ?? { return Err(PirError.InvalidRecord) }
+    let op = pools.operands.get(builtin.to[i64](id)) ?? { return Err(PirError.InvalidRecord) }
+    return Ok(op)
+}
+
+// For a single direct return, independently recover the parameter binding
+// from the SSA edge and structured 'var' operand. Comparing types alone
+// cannot distinguish two parameters of the same nominal type.
+fn semantic_direct_binding(pools: PirReadPools, pod: PirPod) -> Result[String, PirError] {
+    // Two expression rows plus one label and one block descriptor. With
+    // other instructions there may be assignments or multiple returns.
+    if pod.insts_len != 4 { return Ok("") }
+    let start = builtin.to[i64](pod.insts_start)
+    for i in 0..2 {
+        let ret = pools.insts.get(start + i) ?? { return Err(PirError.InvalidRecord) }
+        if ret.opcode != PIR_RETURN || ret.op0 == PIR_NONE { continue }
+        let operand = pools.operands.get(builtin.to[i64](ret.op0)) ?? { return Err(PirError.InvalidRecord) }
+        if operand.kind != PIR_VALUE || operand.lo >= 2 { return Err(PirError.InvalidRecord) }
+        let expr = pools.insts.get(start + builtin.to[i64](operand.lo)) ?? { return Err(PirError.InvalidRecord) }
+        if expr.opcode != PIR_CALL { return Ok("") }
+        let tag = try semantic_extra(pools, expr, 0)
+        if tag.kind != PIR_SYMBOL || builtin.to[i64](tag.type_id) != PIR_STRUCT_INTRINSIC ||
+            (try pir_text(pools, tag.lo, tag.hi)) != "var" { return Ok("") }
+        let binding = try semantic_extra(pools, expr, 2)
+        if binding.kind != PIR_LITERAL || binding.hi < 2 || binding.type_id != operand.type_id ||
+            pools.content.at(builtin.to[i64](binding.lo)) != Some(58) { return Err(PirError.InvalidRecord) }
+        return pir_text(pools, binding.lo + 1, binding.hi - 1)
+    }
+    return Ok("")
+}
+
+fn semantic_origin(pools: PirReadPools, pod: PirPod, row: PirOriginInput) -> Result[void, PirError] {
     if row.symbol == "" || row.result_type == "" || row.arity < 0 || row.input < -row.arity ||
         !semantic_path(row.result) || !semantic_path(row.projection) ||
         (row.input >= 0 && (row.projection != "" || row.arg_type != "")) ||
         (row.input < 0 && row.arg_type == "") { return Err(PirError.InvalidRecord) }
-    let mut c = try semantic_cursor(pools, slot)
+    let mut c = try semantic_cursor(pools, builtin.to[i64](pod.signature_id))
     if (try semantic_text(mut c)) != row.symbol || (try semantic_text(mut c)) != row.result_type ||
         (try semantic_word(mut c)) != 0 || (try semantic_word(mut c)) != row.arity {
         return Err(PirError.InvalidRecord)
     }
     // Parameters are -(index + 1). Positive sites are never argument ids.
+    let binding = try semantic_direct_binding(pools, pod)
+    if binding != "" && row.input >= 0 { return Err(PirError.InvalidRecord) }
     for i in 0..row.arity {
-        let _name = try semantic_text(mut c)
+        let name = try semantic_text(mut c)
         let arg = try semantic_text(mut c)
         let _alignment = try semantic_word(mut c)
-        if row.input == -1 - i && row.arg_type != arg { return Err(PirError.InvalidRecord) }
+        if row.input == -1 - i && (row.arg_type != arg || (binding != "" && binding != name)) { return Err(PirError.InvalidRecord) }
     }
     return Ok(void)
 }
 
-pub fn pir_verify_semantic(pools: PirReadPools, inputs: PirSemanticInputs) -> Result[void, PirError] {
+pub fn pir_verify_semantic(pools: PirReadPools, facts: PirCheckSemantic, inputs: PirSemanticInputs) -> Result[void, PirError] {
     let allowed = PIR_CAP_COPY | PIR_CAP_CLONE | PIR_CAP_SEND | PIR_CAP_SYNC
+    // A dead declaration cannot issue a grant either. Check obligations
+    // before considering whether an ABI representation survives.
+    for proof in facts.capabilities {
+        if proof.spelling == "" || proof.required == 0 || (proof.mask & ~allowed) != 0 ||
+            (proof.required & ~proof.mask) != 0 { return Err(PirError.InvalidRecord) }
+    }
     for row in inputs.capabilities {
+        let proof = facts.capabilities.get(row.declaration) ?? { return Err(PirError.InvalidRecord) }
+        if proof.mask != row.known || proof.mask != row.flags || proof.required != row.required {
+            return Err(PirError.InvalidRecord)
+        }
         if row.type_slot < 0 || row.type_slot >= pools.operands.len() - PIR_STRUCT_TYPE_BASE ||
             row.kind == "" || row.identity == "" || row.required == 0 || (row.known & ~allowed) != 0 ||
             (row.flags & ~row.known) != 0 || (row.required & ~row.flags) != 0 {
@@ -117,14 +207,20 @@ pub fn pir_verify_semantic(pools: PirReadPools, inputs: PirSemanticInputs) -> Re
         }
     }
     if inputs.origins.is_empty() { return Ok(void) }
-    let signatures = DomainMap[String, i64].with_capacity(pools.pods.len())
+    let signatures = DomainMap[String, PirPod].with_capacity(pools.pods.len())
     defer signatures.drop()
     for pod in pools.pods {
         let name = try pir_symbol(pools, pod.symbol_id)
         if signatures.contains(name) { return Err(PirError.InvalidRecord) }
-        let _put = signatures.insert(name, builtin.to[i64](pod.signature_id))
+        let _put = signatures.insert(name, pod)
     }
     for row in inputs.origins {
+        let proof = facts.origins.get(row.declaration) ?? { return Err(PirError.InvalidRecord) }
+        if (row.symbol != proof.symbol && row.symbol != proof.symbol + ".$mut" && row.symbol != proof.symbol + ".$place") ||
+            proof.arity != row.arity || proof.input != row.input || proof.projection != row.projection ||
+            proof.result != row.result || proof.opaque != row.opaque {
+            return Err(PirError.InvalidRecord)
+        }
         let slot = signatures.get(row.symbol) ?? { return Err(PirError.InvalidRecord) }
         try semantic_origin(pools, slot, row)
     }

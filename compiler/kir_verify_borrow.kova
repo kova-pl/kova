@@ -2,11 +2,11 @@ package kova_stage1
 
 import stage1.rt_suspend_contracts.{is_suspend_primitive, kir_mentions_suspend_primitive}
 import llvm_kir_module
+import stage1.pir.pir_semantic.{PirCheckSemantic}
 import pir_semantic_bridge
-import pir_semantic_lower
 import hir
 import thread_local_verify
-import stage1.pir.lkp_to_pir.{PirBuildMode, PirVerification, lkp_pir_build_source_with_mode}
+import stage1.pir.lkp_to_pir.{PirBuildMode, PirVerification, lkp_pir_build_source_checked}
 import stage1.pir.pir_model.{PirModule}
 import stage1.pir.kpir_incremental.{KpirDeclarationRead}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_IO, PIR_EFFECT_SUSPEND, PirEffectContract}
@@ -116,8 +116,7 @@ fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame
             views.drop()
             sources.drop()
             contracts.drop()
-            let caps = inputs.semantic.capabilities; caps.drop()
-            let origins = inputs.semantic.origins; origins.drop()
+            inputs.semantic.destroy()
         }
     }
     stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "kir_verify_borrow_parse_scratch")
@@ -132,7 +131,7 @@ fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame
         for name in inputs.disarmed_drop_flags { let _flag = disarmed.insert(name) }
         source.disarmed_drop_flags = Some(disarmed)
     }
-    let (pir, verification) = try lkp_pir_build_source_with_mode(source, fallback, views, inputs.contracts, reads, mode)
+    let (pir, verification) = try lkp_pir_build_source_checked(source, fallback, views, inputs.contracts, reads, mode, inputs.semantic)
     if (build_plan_of(request_scope).trace_memory != 0) {
         if source.frontend_body_count(false) > 0 { stage_mem_mark(true, "frontend_typed_hir_to_pir") }
         if source.frontend_body_count(true) > 0 {
@@ -165,13 +164,7 @@ fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame
             pir.destroy()
             return Err("PIR borrow verification failed")
         },
-        PirVerification.Verified | PirVerification.Published => {
-            stage1_semantic_check(source, pir.read_pools(), inputs.semantic) catch error {
-                pir.destroy()
-                return Err(error)
-            }
-            return Ok(pir)
-        },
+        PirVerification.Verified | PirVerification.Published => { return Ok(pir) },
     }
 }
 
