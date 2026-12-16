@@ -1,0 +1,106 @@
+package kova_stage1
+
+import state
+import kinds
+import move_flow
+import annotation_effects
+import capabilities
+import hir_frontend
+
+const TASK_BODY: i64 = 1
+const TASK_CHILD: i64 = 2
+const TASK_SHIELD: i64 = 3
+const TASK_UNPROVED: i64 = 4
+const TASK_ROLE_SLOT: i64 = 6
+
+// Only the SDK entry installs a drain guard and pins the caller before
+// invoking its body. A same-named function or a naked TaskScope cannot.
+fn task_set_call_role(input_scope: InputScope, decl: i64, operands: i64) {
+    if !bundled_effect_declaration(input_scope, decl) || package_name(input_scope, decl) != "std.task" { return }
+    let name = token_text(token_buffer_of(input_scope), decl)
+    if name == "scope" { ivec_set(operands, TASK_ROLE_SLOT, TASK_BODY) }
+    if name == "with_cancel_shield" { ivec_set(operands, TASK_ROLE_SLOT, TASK_SHIELD) }
+}
+
+fn task_pending(frame_scope: FrameScope, role: i64, pos: i64) {
+    let mut frame = closure_frame_of(frame_scope).loan
+    frame.pending_role = role
+    frame.pending_site = pos
+    set_task_loan(frame_scope, frame)
+}
+
+fn task_enter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, pos: i64,
+              base: i64, params: i64, spawning: bool) -> TaskLoanFrame {
+    let previous = closure_frame_of(frame_scope)
+    let outer = previous.loan
+    let role = if outer.pending_site == pos { outer.pending_role } else { 0 }
+    let mut next = TaskLoanFrame {}
+    if role == TASK_BODY && !spawning && ivec_len(params) == 1 &&
+        declaration_in_package(input_scope, decl_scope, ivec_get(params, 0), "std.task", "TaskScope") {
+        next = TaskLoanFrame { role: TASK_BODY, parameter: base, floor: previous.closure_base, scope_site: pos }
+    } else if role == TASK_CHILD && spawning && outer.role == TASK_BODY {
+        next = TaskLoanFrame { role: TASK_CHILD, parameter: outer.parameter, floor: outer.floor,
+            scope_site: outer.scope_site, submit_site: pos }
+    } else if outer.role >= TASK_CHILD {
+        next = TaskLoanFrame { role: if role == TASK_SHIELD && outer.role == TASK_CHILD { TASK_SHIELD } else { TASK_UNPROVED },
+            parameter: outer.parameter, floor: outer.floor, scope_site: outer.scope_site, submit_site: outer.submit_site }
+    }
+    set_task_loan(frame_scope, next)
+    return outer
+}
+
+fn task_note_use(decl_scope: DeclScope, frame_scope: FrameScope, binding: i64, indexed: bool) {
+    let mut task = closure_frame_of(frame_scope).loan
+    if task.role < TASK_CHILD || binding < 0 || binding >= task.parameter { return }
+    if aggregate_kind(decl_scope, var_type(local_table_of(frame_scope), binding)) != AGG_SLICE { return }
+    if task.reader == -1 { task.reader = binding }
+    if task.reader != binding { task.reader = -2 }
+    if indexed { task.indexes += 1 } else { task.uses += 1 }
+    set_task_loan(frame_scope, task)
+}
+
+// Accept a single direct read-only slice. The named immutable array and
+// holder must both have been initialized by the caller before the scope.
+// Forwarding the slice, even to a nested callback, is not an index read.
+fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope,
+               emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, outer: TaskLoanFrame,
+               captures: i64, node_id: i64, symbol: String, pos: i64) {
+    let task = closure_frame_of(frame_scope).loan
+    set_task_loan(frame_scope, outer)
+    if task.role < TASK_CHILD || task.reader == -1 { return }
+    let locals = local_table_of(frame_scope)
+    let view = task.reader
+    let owner = if view >= task.floor && view < task.parameter { ivec_get(locals.var_slice_owner, view) } else { -1 }
+    if task.role == TASK_UNPROVED || owner < task.floor || owner >= view || task.uses == 0 ||
+        task.uses != task.indexes || node_id <= 0 || !contains_number(captures, view) ||
+        var_mutable(locals, owner) || var_mutable(locals, view) ||
+        aggregate_kind(decl_scope, var_type(locals, owner)) != AGG_ARRAY ||
+        slice_is_mutable(decl_scope, var_type(locals, view)) ||
+        !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
+            type_component(decl_scope, var_type(locals, view), 0), CAP_BOUND_SYNC) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712",
+            "structured task borrow requires a direct read of an immutable Sync array declared before scope")
+        return
+    }
+    let depth = ivec_get(locals.var_managers, view)
+    if depth <= 0 || depth % 4 != PLACEMENT_STACK_SLICE { return }
+    for i in 0..ivec_len(captures) {
+        let other = ivec_get(captures, i)
+        if other != view && ivec_get(locals.var_managers, other) != 0 { return }
+    }
+    let mut node = st_effect_nodes(frame_scope).index_get(node_id - 1)
+    node.loan_binding = var_kir_name(locals, view)
+    node.loan_symbol = symbol
+    node.loan_owner = ivec_get(locals.var_positions, owner)
+    node.loan_scope = task.scope_site
+    node.loan_submission = task.submit_site
+    node.loan_depth = placement_scope_depth(depth)
+    let _stored = st_effect_nodes(frame_scope).set(node_id - 1, node)
+    if task.role == TASK_SHIELD {
+        let mut parent = outer
+        parent.reader = if outer.reader == -1 || outer.reader == view { view } else { -2 }
+        parent.uses += task.uses
+        parent.indexes += task.indexes
+        set_task_loan(frame_scope, parent)
+    }
+}

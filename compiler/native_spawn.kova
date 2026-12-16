@@ -2,6 +2,7 @@ package kova_stage1
 
 import runtime_abi
 import state
+import task_loans
 import aggregates
 import move_flow
 import hir_frontend
@@ -160,7 +161,12 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     state_set_inline_mode(frame_scope, 1)
     let saved: i64 = begin_capture(emit_scope)
     let manager: String = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, receiver_ty, receiver)
+    let task = closure_frame_of(frame_scope).loan
+    let scoped_child = !permitted && task.role == TASK_BODY && operand_binding(frame_scope, receiver, false) == task.parameter &&
+        declaration_in_package(input_scope, decl_scope, owner, "std.task", "TaskScope") && explicit_move(input_scope, arg_pos)
+    if scoped_child { task_pending(frame_scope, TASK_CHILD, arg_pos + 1) }
     let value: String = parse_spawn_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, signature, permitted)
+    if scoped_child { task_pending(frame_scope, 0, -1) }
     let ty: i64 = get_last_ty(body_frame_of(frame_scope))
     check_scoped_borrow_transfer(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, ty, value, true)
     let has_env: bool = aggregate_kind(decl_scope, ty) == 17
@@ -238,7 +244,19 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     } else if !permitted && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0714", "a spawn closure cannot transfer an `@unique` resource across failed admission")
     }
-    check_placement_origin_escape(input_scope, frame_scope, report_scope, request_scope, arg_pos, placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value), 0)
+    let mut destination = 0
+    if scoped_child && valid && has_env {
+        let target = effect_callable(frame_scope, value)
+        if target < 0 && -target <= st_effect_nodes(frame_scope).len() {
+            let submitted = st_effect_nodes(frame_scope).index_get(-target - 1)
+            if submitted.loan_scope == task.scope_site && submitted.loan_submission == arg_pos + 1 &&
+                submitted.loan_symbol == closure_function_name(type_component(decl_scope, ty, 1)) {
+                destination = submitted.loan_depth
+            }
+        }
+    }
+    check_placement_origin_escape(input_scope, frame_scope, report_scope, request_scope, arg_pos,
+        placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value), destination)
     let _comma: bool = consume_kind(input_scope, frame_scope, 44)
     let _close: bool = expect_kind(input_scope, frame_scope, report_scope, request_scope, 41, "`)` after the spawn callable")
     let mut call: String = "(void)"

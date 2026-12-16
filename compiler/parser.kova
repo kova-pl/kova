@@ -13,6 +13,7 @@ import host_frontend_cache
 import runtime_abi
 import fmt_rules
 import state
+import task_loans
 import annotations
 import annotation_effects
 import thread_local
@@ -1241,7 +1242,12 @@ fn parse_index_place(input_scope: InputScope, decl_scope: DeclScope, frame_scope
         return "(void)"
     }
     let mut element: i64 = 9
-    if base_ty != 1 { element = type_component(decl_scope, base_ty, 0) }
+    if base_ty != 1 {
+        element = type_component(decl_scope, base_ty, 0)
+        if closure_frame_of(frame_scope).loan.role >= TASK_CHILD {
+            task_note_use(decl_scope, frame_scope, operand_binding(frame_scope, base, false), true)
+        }
+    }
     if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, element) && !continues_projection(input_scope, frame_scope) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "cannot copy an owned element from a slice")
     }
@@ -2058,6 +2064,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
 
     let base: i64 = var_count(frame_scope)
     let captures: i64 = ivec_new()
+    let outer_task = task_enter(input_scope, decl_scope, frame_scope, pos, base, params, spawning)
     let old_captures: i64 = closure_frame_of(frame_scope).closure_captures
     let old_base: i64 = closure_frame_of(frame_scope).closure_base
     let old_sends = closure_frame_of(frame_scope).closure_sends
@@ -2212,6 +2219,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     set_block_exit(frame_scope, old_exit)
     let signature: i64 = function_type(decl_scope, eval_scope, pos, params, ret, effects)
     let target: String = closure_function_name(id)
+    task_finish(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, outer_task, captures, effect_scope, target, pos)
     hir_frontend_inline_block(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, closure_buffer, body, "", TY_VOID)
     if ivec_len(captures) == 0 {
         let omitted = hir_frontend_lift(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, target, ret, kir_block(body, ""), "", 0)
@@ -2370,6 +2378,7 @@ fn parse_specialized_call(input_scope: InputScope, decl_scope: DeclScope, frame_
         noun = "method"
     }
     let flags: i64 = ivec_get(template, 6)
+    task_set_call_role(input_scope, ivec_get(template, 0), operands)
     if through_bound {
         let _visible = check_internal_access(input_scope, frame_scope, report_scope, request_scope, pos, ivec_get(template, 0), flags)
     } else {
@@ -3372,12 +3381,16 @@ fn collect_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_scope
 
 fn capture_borrowed_argument(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, operands: i64, expected: i64,
                              defer_numbers: bool, index: i64, effect_param: i64) {
+    let task_role = ivec_get(operands, TASK_ROLE_SLOT)
+    let task_argument = (task_role == TASK_BODY && index == 2) || (task_role == TASK_SHIELD && index == 1)
+    if task_argument { task_pending(frame_scope, task_role, pos) }
     let borrowed = consume_kw(input_scope, frame_scope, "mut")
     let scoped = scoped_mut_cb_mask(decl_scope, expected) != 0
     let outer = loan_facts_of(frame_scope).callback_reads
     if scoped { state_set_callback_reads(frame_scope, callback_read_set(operands)) }
     capture_call_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, expected, defer_numbers, index, effect_param)
     if scoped { state_set_callback_reads(frame_scope, outer) }
+    if task_argument { task_pending(frame_scope, 0, -1) }
     if !borrowed { return }
     if is_bind_local_kir(input_scope, svec_get(ivec_get(operands, 0), index)) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0930",
