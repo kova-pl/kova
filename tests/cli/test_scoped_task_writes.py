@@ -129,3 +129,25 @@ def test_no_partition_authority(tmp_path, old, new):
 def test_while_condition_cannot_resubmit_same_loan(tmp_path):
     text = FIELD.replace("assert(group.spawn", "while group.spawn").replace("}).is_ok())", "}).is_ok() { continue }")
     rejected(tmp_path, text)
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+def test_scoped_nested_value_and_bool(tmp_path, opt):
+    code = FIELD.replace("struct Pair { left: i64, right: i64 }",
+                         "struct Leaf { value: i64 }\nstruct Pair { left: Leaf, right: bool }")
+    code = code.replace("left: 0, right: 1", "left: Leaf { value: 0 }, right: false")
+    code = code.replace("pair.left = 19", "pair.left = Leaf { value: 42 }")
+    code = code.replace("pair.right += 22", "pair.right = true")
+    code = code.replace("return pair.left + pair.right + ok", "assert(pair.right)\n    return pair.left.value + ok")
+    native(tmp_path, code, opt)
+
+
+@pytest.mark.parametrize("read", ["pair", "pair.left"])
+def test_parent_cannot_forward_frozen_field(tmp_path, read):
+    kind = "Pair" if read == "pair" else "i64"
+    code = FIELD.replace("fn main", f"fn consume(x: {kind}) -> i64 {{ return 0 }}\nfn main")
+    rejected(tmp_path, code.replace("        return 0", f"        return consume({read})"))
+
+
+def test_body_alias_cannot_read_child_slice(tmp_path):
+    rejected(tmp_path, PARTS.replace("        return 0", "        let alias = right\n        return alias[0]"))
