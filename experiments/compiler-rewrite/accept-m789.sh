@@ -9,6 +9,7 @@ echo "M7 through M9 evidence in $dest"
 python3 tests/v051_carriers/test_trace.py
 python3 tests/v051_carriers/run.py "$KOVA_BIN" --report "$dest/carriers"
 python3 tests/v051_owner/run.py "$KOVA_BIN" --report "$dest/owner.json"
+python3 tests/v051_baseline/dyn_ownership.py "$KOVA_BIN"
 python3 -m pytest -q \
     tests/cli/test_scoped_task_loans.py tests/cli/test_thread_capability.py \
     tests/cli/test_v051_quota_transfer.py tests/cli/test_m7_spawn_transfer.py \
