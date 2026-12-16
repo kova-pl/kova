@@ -72,3 +72,32 @@ def test_reject_detached_or_unproved_descendant(tmp_path, old, new):
     cli = compiler(tmp_path)
     source = BASE.replace(old, new)
     assert any(d["code"] == "E0712" for d in cli.diagnostics(cli.source("bad.kova", source)))
+
+READ = """fn at[T: Copy](xs: []T, n: i64) -> T { return xs[n] }
+
+fn read(xs: []i64) -> i64 {
+    return at[i64](xs, 0) + at(xs, 1)
+}
+"""
+
+
+def relay(helpers):
+    return BASE.replace("fn main()", helpers + "\nfn main()").replace("view[0] + view[1]", "read(view)")
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+def test_resolved_helper_and_both_generic_call_forms(tmp_path, opt):
+    native(tmp_path, relay(READ), opt)
+
+
+@pytest.mark.parametrize("helper", [
+    "fn read(xs: []i64) -> i64 { let copy = xs\n return copy[0] }",
+    "fn read(xs: []i64) -> i64 { let cb = || { xs[0] }\n return cb() }",
+    "fn alias(xs: []i64) -> []i64 { return xs }\nfn read(xs: []i64) -> i64 { return alias(xs)[0] }",
+    "fn pair(xs: []i64, other: []i64) -> i64 { let copy = other\n return xs[0] + copy[1] }\n"
+    "fn read(xs: []i64) -> i64 { return pair(xs, xs) }",
+])
+def test_reject_escape_at_any_parameter(tmp_path, helper):
+    cli = compiler(tmp_path)
+    errors = cli.diagnostics(cli.source("bad.kova", relay(helper)))
+    assert any(row["code"] == "E0712" and "scoped read may escape" in row["message"] for row in errors), errors
