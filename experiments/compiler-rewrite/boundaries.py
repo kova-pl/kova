@@ -23,7 +23,7 @@ class FrontendBoundaries(unittest.TestCase):
             self.assertNotRegex(text, r"\b(?:CompilerState|ST_[A-Z_0-9]+|st_(?:set_)?(?:slot|flag))\b", path)
             for signature in re.findall(r"(?m)^\s*(?:pub )?fn [^{]+\{", text):
                 if "FrontendOwners" in signature:
-                    self.assertRegex(signature, r"fn (?:st_new|st_new_with_todos|st_free|lsp_semantic_free_state)\(", path)
+                    self.assertRegex(signature, r"fn (?:st_new|st_open|st_free|lsp_semantic_free_state)\(", path)
 
     def test_field_owners(self):
         with (HERE / "Field-Owners.tsv").open() as stream:
@@ -39,7 +39,7 @@ class FrontendBoundaries(unittest.TestCase):
                 self.assertRegex(definition(STATE, "struct", owner), rf"\b{re.escape(name)}:")
 
     def test_scope_allocations_have_a_single_release(self):
-        init = definition(STATE, "fn", "st_new_with_todos")
+        init = definition(STATE, "fn", "st_open")
         destroy = definition(STATE, "fn", "st_free")
         lifecycle = (ROOT / "tests/stage1_conformance/driver_lsp_test.kova").read_text()
         audited = definition(lifecycle, "fn", "test_compiler_allocations")
@@ -62,7 +62,7 @@ class FrontendBoundaries(unittest.TestCase):
         for file, name in (("driver_lsp_semantic.kova", "LspSemantic"),
                            ("v2_program.kova", "Stage1VerifiedProgram")):
             product = definition(SOURCES[Path(file)], "struct", name)
-            self.assertNotRegex(product, r"FrontendOwners|\w+Scope\b|\*mut|CliOptions|ComptimeVM|Lkp\w*|Lil\w*")
+            self.assertNotRegex(product, r"FrontendOwners|FrontendCachePort|\w+Scope\b|\*mut|CliOptions|ComptimeVM|Lkp\w*|Lil\w*")
 
 
     def test_pir_abi_has_no_backend_storage(self):
@@ -119,7 +119,7 @@ class V2Interfaces(unittest.TestCase):
             with self.subTest(module=name):
                 source = SOURCES[Path(f"v2_{name}.kova")]
                 code = re.sub(r"//[^\n]*", "", source)
-                self.assertNotRegex(code, r"\b(?:CliOptions|FrontendOwners|\w+Scope|st_\w+|llvm_forms)\b")
+                self.assertNotRegex(code, r"\b(?:CliOptions|FrontendOwners|FrontendCachePort|\w+Scope|st_\w+|llvm_forms)\b")
                 self.assertNotRegex(code, r"\b(?:forms|kir_lines|lil_project_compat_forms)\b")
                 self.assertNotRegex(code, r"(?m)^import (?:v2_frontend|state|parser|lexer)\b")
                 if name not in {"llvm", "direct"}:
