@@ -106,7 +106,7 @@ def test_domain_bytes_survive_via_copy_or_detached_owner(kova):
 import stage1.storage.bytes.{DomainBytes}
 import std.mem.{ByteSize, ArenaMgr}
 
-fn main() -> i64 {
+fn exercise_handoff() -> i64 {
     let scratch = ArenaMgr.create(ByteSize.b(1048576))
     let result = with (mem: scratch) {
         let source = DomainBytes.from_str("before") catch { return 1 }
@@ -118,7 +118,8 @@ fn main() -> i64 {
     }
     scratch.destroy()
     let (copies, owned) = result
-    assert(!copies.is_arena_backed())
+    // Evacuation allocates in the enclosing domain. slice_copy detaches.
+    assert(copies.is_arena_backed())
     assert(!owned.is_arena_backed())
     let text = copies.to_str() catch { return 3 }
     assert(text == "before")
@@ -126,6 +127,12 @@ fn main() -> i64 {
     copies.destroy()
     owned.destroy()
     return 0
+}
+
+fn main() -> i64 {
+    let parent = ArenaMgr.create(ByteSize.b(1048576))
+    defer parent.destroy()
+    return with (mem: parent) { exercise_handoff() }
 }
 """)
     kova.run("run", source)
