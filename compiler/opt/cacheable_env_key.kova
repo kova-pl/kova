@@ -56,28 +56,35 @@ pub enum CacheableError {
     DerivationFailed,
 }
 
+// The caller owns one budget across all cache hits and misses.
+@unique
 pub struct CacheableQuota {
-    remaining: DomainVec[i64],
+    remaining: i64,
+}
+
+// Discard unused credit on every exit. The amount cannot be copied back
+// into the owner after a successful debit.
+impl Drop for CacheableQuota {
+    fn drop(move self) {
+        let CacheableQuota { remaining: _ } = move self
+    }
 }
 
 impl CacheableQuota {
     pub fn create(bytes: i64) -> Result[CacheableQuota, CacheableError] {
         if bytes < 0 { return Err(CacheableError.InvalidLimit) }
-        let Some(remaining) = DomainVec[i64].try_owned_with_capacity(1) else { return Err(CacheableError.OutOfMemory) }
-        remaining.push(bytes)
-        return Ok(CacheableQuota { remaining: remaining })
+        return Ok(CacheableQuota { remaining: bytes })
     }
 
-    pub fn destroy(self) { self.remaining.drop() }
-    pub fn remaining_bytes(self) -> i64 { return self.remaining.index_get(0) }
+    pub fn remaining_bytes(self) -> i64 { return self.remaining }
 
-    fn deliver(self, value: DomainBytes, bytes: i64) -> Result[DomainBytes, CacheableError] {
+    fn deliver(mut self, value: DomainBytes, bytes: i64) -> Result[DomainBytes, CacheableError] {
         let remaining = self.remaining_bytes()
         if bytes > remaining {
             value.drop()
             return Err(CacheableError.UserQuotaExceeded)
         }
-        self.remaining.set(0, remaining - bytes)
+        self.remaining = remaining - bytes
         return Ok(value)
     }
 }
@@ -151,7 +158,7 @@ impl CacheableMemo {
     // the allocation footprint of recomputation, including transient work.
     // Cache storage uses its own budget and never changes the caller charge.
     pub fn evaluate(mut self, env: CacheableEnvKey, input: DomainBytes, allocation_bytes: i64,
-            quota: CacheableQuota, derive: fn(CacheableEnvKey, DomainBytes) -> Result[DomainBytes, CacheableError])
+            mut quota: CacheableQuota, derive: fn(CacheableEnvKey, DomainBytes) -> Result[DomainBytes, CacheableError])
             -> Result[DomainBytes, CacheableError] {
         if allocation_bytes < 0 { return Err(CacheableError.InvalidFootprint) }
         if allocation_bytes > quota.remaining_bytes() { return Err(CacheableError.UserQuotaExceeded) }
