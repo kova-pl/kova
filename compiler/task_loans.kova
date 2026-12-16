@@ -39,7 +39,11 @@ fn task_enter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
     let mut next = TaskLoanFrame {}
     if role == TASK_BODY && !spawning && ivec_len(params) == 1 &&
         declaration_in_package(input_scope, decl_scope, ivec_get(params, 0), "std.task", "TaskScope") {
-        next = TaskLoanFrame { role: TASK_BODY, parameter: base, floor: previous.closure_base, scope_site: pos }
+        // Only an active worker (or its synchronous shield) can relay a
+        // pre-existing parent loan. Every nested scope still uses its own
+        // parameter identity and independently verifies its submit edge.
+        let relay = outer.role == TASK_CHILD || outer.role == TASK_SHIELD
+        next = TaskLoanFrame { role: TASK_BODY, parameter: base, floor: if relay { outer.floor } else { previous.closure_base }, scope_site: pos }
     } else if role == TASK_CHILD && spawning && outer.role == TASK_BODY {
         next = TaskLoanFrame { role: TASK_CHILD, parameter: outer.parameter, floor: outer.floor,
             scope_site: outer.scope_site, submit_site: pos }
@@ -110,6 +114,17 @@ fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     set_task_loan(frame_scope, outer)
     if task.role == TASK_BODY && task.has_loan {
         let mut parent = outer
+        // Child-local sources end at this inner drain. For every external
+        // source require a fresh grant at the enclosing submission as well.
+        if (outer.role == TASK_CHILD || outer.role == TASK_SHIELD) && task.readers != 0 {
+            for i in 0..ivec_len(task.readers) {
+                let read = ivec_get(task.readers, i)
+                let binding = ivec_get(read, 0)
+                if binding < outer.parameter {
+                    parent = task_add_reads(parent, binding, ivec_get(read, 1), ivec_get(read, 2))
+                }
+            }
+        }
         parent.pending_node = node_id
         set_task_loan(frame_scope, parent)
     }
@@ -147,7 +162,10 @@ fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     node.loan_depth = depth
     let _stored = st_effect_nodes(frame_scope).set(node_id - 1, node)
     let mut parent = outer
-    if task.role == TASK_CHILD { parent.has_loan = true }
+    if task.role == TASK_CHILD {
+        parent.has_loan = true
+        parent = task_merge_reads(parent, task)
+    }
     if task.role == TASK_SHIELD {
         parent.pending_node = node_id
         parent = task_merge_reads(parent, task)
