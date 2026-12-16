@@ -1073,12 +1073,35 @@ fn check_indirect_call_effects(input_scope: InputScope, decl_scope: DeclScope, f
     }
 }
 
+// Passing a dependent function as a callback hides the operands of its
+// future invocation. Only guarantees common to every selected parameter
+// survive that erasure. The direct call path checks the actual arguments.
+fn erased_callback_guarantees(decl_scope: DeclScope, id: i64) -> i64 {
+    let selected = effect_parameter_index(decl_table_of(decl_scope), id)
+    if selected == 0 { return GUARANTEE_MASK }
+    let params = fn_param_types(decl_scope, id)
+    let mut guaranteed = GUARANTEE_MASK
+    for index in 0..16 {
+        if !effect_param_selected(selected, index) { continue }
+        if index >= ivec_len(params) { return 0 }
+        let ty = ivec_get(params, index)
+        if aggregate_kind(decl_scope, ty) != AGG_FN { return 0 }
+        let contract = function_effects(decl_scope, ty)
+        guaranteed = guaranteed & contract
+        if has_decl_flag(contract, FN_ABI_EXTERN_C) { guaranteed = guaranteed & ~BODY_EFFECT_IMPURE }
+    }
+    return guaranteed
+}
+
 fn note_indirect_io(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, pos: i64, name: String, value: String, effects: i64) {
     if forwarded_effect_parameter(decl_scope, frame_scope, value) { return }
     let target = effect_callable(frame_scope, value)
     if target > 0 {
         let id = target - 1
         let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+        if !has_decl_flag(erased_callback_guarantees(decl_scope, id), BODY_EFFECT_IMPURE) {
+            note_body_effect(frame_scope, report_scope, pos, name + " (nested callback)", BODY_EFFECT_IO)
+        }
         if has_decl_flag(flags, DECL_IO) || ivec_get(decl_table_of(decl_scope).fn_positions, id) < 0 ||
             (is_extern_c(flags) && !modeled_non_io_foreign(input_scope, decl_scope, id, flags)) {
             note_body_effect(frame_scope, report_scope, pos, name, BODY_EFFECT_IO)

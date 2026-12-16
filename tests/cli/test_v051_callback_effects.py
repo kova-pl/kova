@@ -49,3 +49,31 @@ def test_alias_io(consumer, call, arity):
         source = program(consumer, call, body, arity=arity, preamble=preamble)
         compiler.run("check", source)
         assert compiler.run("run", source, status=42).stdout == output
+
+
+@pytest.mark.parametrize("known_pure", [False, True])
+def test_dependent_callback_as_argument(consumer, known_pure):
+    compiler, module = consumer
+    contract = "@pure " if known_pure else ""
+    mark = "@pure\n" if known_pure else ""
+    body = "" if known_pure else 'println("event"); '
+    module.write_text(f"""package std.effect_probe
+@effects_of(action)
+pub fn apply(action: {contract}fn(i64) -> i64) -> i64 {{ return action(42) }}
+@effects_of(run)
+pub fn outer(run: fn({contract}fn(i64) -> i64) -> i64) -> i64 {{ return run(mark) }}
+{mark}fn mark(n: i64) -> i64 {{ {body}return n }}
+""", encoding="utf-8")
+    text = """package demo
+import std.effect_probe.{apply, outer}
+pub fn caller() -> i64 { return outer(apply) }
+fn main() -> i64 { return caller() }
+"""
+    source = compiler.source("main.kova", text)
+    if not known_pure:
+        errors = compiler.diagnostics(source)
+        assert [(e["code"], e["line"]) for e in errors] == [("E0238", 3)], errors
+        source = compiler.source("main.kova", text.replace("pub fn", "@io\npub fn"))
+    compiler.run("check", source)
+    expected = b"" if known_pure else b"event\n"
+    assert compiler.run("run", source, status=42).stdout == expected
