@@ -185,3 +185,13 @@ def test_scoped_field_mut_argument(tmp_path, opt):
 ])
 def test_no_unproven_mut_argument(tmp_path, old, new):
     rejected(tmp_path, FORWARDED.replace(old, new))
+
+
+def test_scoped_generic_record_and_mut_parameter(tmp_path):
+    code = FIELD.replace("struct Pair { left: i64, right: i64 }",
+                         "struct Pair[T] { left: T, right: T }\n"
+                         "@no_suspend\nfn assign[T: Copy + Send](mut x: T, value: T) { x = value }")
+    code = code.replace("= Pair {", "= Pair[i64] {")
+    code = code.replace("pair.left = 19", "assign[i64](mut pair.left, 19)")
+    code = code.replace("pair.right += 22", "assign[i64](mut pair.right, 23)")
+    native(tmp_path, code, 2)
