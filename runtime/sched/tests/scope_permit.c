@@ -1,0 +1,68 @@
+// Scope permits must participate in both manager admission and scope retirement.
+#include "keel/runtime/rt_keel_abi.h"
+#include <assert.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef struct { _Atomic int ran, dropped; } counters;
+
+static void take(int64_t permit, int ran) {
+    counters *c = *(counters **)(uintptr_t)keel_vthread_spawn_permit_storage(permit);
+    assert(!atomic_fetch_add(ran ? &c->ran : &c->dropped, 1));
+    free((void *)(uintptr_t)permit);
+}
+static void run(int64_t p) { take(p, 1); }
+static void drop(int64_t p) { take(p, 0); }
+
+static void check_scope(int workers, int cancel) {
+    int64_t mgr = workers ? keel_vthread_isolated_create(workers, 1) : keel_vthread_local_create(1);
+    int64_t scope = keel_vthread_scope_create(mgr, 0);
+    assert(scope);
+    assert(keel_vthread_scope_spawn_prepare(scope, 8, 3) == -1);
+    int64_t p = keel_vthread_scope_spawn_prepare(scope, 64, 64);
+    assert(p > 0 && !(keel_vthread_spawn_permit_storage(p) % 64));
+    assert(keel_vthread_scope_spawn_prepare(scope, 8, 8) == -1);
+    assert(keel_vthread_spawn_prepare(mgr, 8, 8) == -1);
+    assert(keel_vthread_active(mgr) == 1 && !keel_vthread_spawned(mgr));
+    keel_vthread_spawn_permit_abort(p);
+    assert(!keel_vthread_active(mgr));
+    p = keel_vthread_scope_spawn_prepare(scope, sizeof(counters *), _Alignof(counters *));
+    assert(p > 0);
+    assert(!keel_vthread_scope_poll(scope));
+    assert(keel_vthread_scope_spawn_prepare(scope, 8, 8) == -2);
+    counters c = {0};
+    if (cancel == 1) keel_vthread_scope_cancel(scope);
+    keel_vthread_close(mgr);
+    *(counters **)(uintptr_t)keel_vthread_spawn_permit_storage(p) = &c;
+    keel_vthread_spawn_permit_commit(p, run, drop);
+    if (cancel == 2) {
+        assert(!workers);
+        keel_vthread_scope_cancel(scope);
+    }
+    assert(keel_vthread_join(mgr, 0));
+    assert(keel_vthread_scope_poll(scope));
+    assert(keel_vthread_scope_join(scope) == (cancel ? -1 : 0));
+    assert(c.ran == !cancel && c.dropped == !!cancel);
+    keel_vthread_scope_destroy(scope);
+    keel_vthread_destroy(mgr);
+}
+
+int main(void) {
+    for (int i = 0; i < 8; ++i) {
+        check_scope(0, 0);
+        check_scope(0, 1);
+        check_scope(0, 2);
+        check_scope(2, 0);
+        check_scope(2, 1);
+    }
+    int64_t mgr = keel_vthread_local_create(1);
+    int64_t scope = keel_vthread_scope_create(mgr, 0);
+    keel_vthread_scope_cancel(scope);
+    assert(keel_vthread_scope_spawn_prepare(scope, 8, 8) == -4);
+    keel_vthread_scope_destroy(scope);
+    scope = keel_vthread_scope_create(mgr, 1);
+    assert(keel_vthread_scope_spawn_prepare(scope, 8, 8) == -3);
+    keel_vthread_scope_destroy(scope);
+    keel_vthread_destroy(mgr);
+}

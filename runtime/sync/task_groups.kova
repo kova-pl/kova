@@ -71,6 +71,7 @@ const CLEANUP_NORMAL: i32 = 0
 const CLEANUP_TASK_SCOPE: i32 = 3
 
 extern "C" fn keel_vthread_spawn_native(manager: i64, run: GroupEntry, arg: usize) -> i64
+extern "C" fn kova_vthread_prepare_native(manager: i64, run: GroupEntry, arg: usize, reservation: usize) -> i32
 extern "C" fn calloc(count: usize, bytes: usize) -> usize
 extern "C" fn free(address: usize)
 extern "C" fn abort()
@@ -181,7 +182,7 @@ fn run_group_child(child: usize) {
     unsafe { keel_carrier_set_switch_observer(observer, child) }
 }
 
-fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
+fn admit_group_child(group: usize) -> i32 {
     if group == 0 { return SPAWN_SHUTTING_DOWN }
     source_lock(group)
     let cancel = read[usize](group + GROUP_CANCEL)
@@ -207,6 +208,39 @@ fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
     write[usize](group + GROUP_ACTIVE, active + 1)
     source_unlock(group)
 
+    return SPAWN_OK
+}
+
+// An unpublished child already counts towards drain. Only abort or the
+// scheduler's final switch observer may release that reference.
+@export("kova_vscope_abort_child")
+fn abort_group_child(child: usize) {
+    let group = read[usize](child)
+    unsafe { free(child) }
+    group_release(group)
+}
+
+@export("kova_vscope_prepare_child")
+fn prepare_group_child(group: usize, entry: usize, arg: usize, reservation: usize, child_out: usize) -> i32 {
+    let admitted = admit_group_child(group)
+    if admitted != SPAWN_OK { return admitted }
+    let child = unsafe { calloc(1, sizeof[GroupChild]() as usize) }
+    if child == 0 {
+        group_release(group)
+        return SPAWN_OVERLOADED
+    }
+    write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7] })
+    let run: GroupEntry = |address: usize| { run_group_child(address) }
+    let manager = read[i64](group + GROUP_MANAGER)
+    let status = unsafe { kova_vthread_prepare_native(manager, run, child, reservation) }
+    if status == SPAWN_OK { write[usize](child_out, child) }
+    else { abort_group_child(child) }
+    return status
+}
+
+fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
+    let admitted = admit_group_child(group)
+    if admitted != SPAWN_OK { return admitted }
     let child: usize = if entry == 0 { 0 } else { unsafe { calloc(1, sizeof[GroupChild]() as usize) } }
     let mut status = SPAWN_OVERLOADED
     if child != 0 {

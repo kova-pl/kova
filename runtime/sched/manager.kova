@@ -44,7 +44,7 @@ struct SlStats {
 
 @repr(.c)
 struct SpawnPermit {
-    reservation: usize, payload: usize, run: usize, drop: usize, canceled: bool,
+    reservation: usize, payload: usize, run: usize, drop: usize, canceled: bool, child: usize,
 }
 
 @repr(.c)
@@ -104,6 +104,8 @@ extern "C" fn keel_sched_commit_spawn(reservation: usize)
 extern "C" fn keel_sched_abort_spawn(reservation: usize)
 extern "C" fn kova_vscope_create_managed(manager: i64, deadline: i64) -> usize
 extern "C" fn keel_vscope_spawn(scope: i64, entry: ScopeEntry, arg: usize) -> i32
+extern "C" fn kova_vscope_prepare_child(scope: i64, entry: ScopeEntry, arg: usize, reservation: usize, child_out: usize) -> i32
+extern "C" fn kova_vscope_abort_child(child: usize)
 extern "C" fn keel_vscope_cancel(scope: i64)
 extern "C" fn keel_vscope_join(scope: i64) -> i32
 extern "C" fn keel_vscope_destroy(scope: i64)
@@ -562,21 +564,43 @@ fn manager_spawn_stackless(handle: i64, entry: usize, arg: usize) -> i64 {
     return status
 }
 
-fn run_permit(address: usize) {
+fn run_permit(address: usize, cancel: usize) -> i32 {
     let permit = manager_read[SpawnPermit](address, 0)
-    let entry = if permit.canceled || unsafe { keel_task_is_cancelled() } {
+    let deadline = if cancel == 0 { 0 } else { unsafe { kova_sched_select_cancel_deadline(cancel) } }
+    let canceled = permit.canceled || unsafe { keel_task_is_cancelled() } ||
+        (cancel != 0 && unsafe { keel_cancel_is_canceled(cancel) }) ||
+        (deadline > 0 && unsafe { keel_monotonic_now_ns() } >= builtin.lossy_to[u64](deadline))
+    let entry = if canceled {
         manager_read[PermitEntry](address, 24)
     } else {
         manager_read[PermitEntry](address, 16)
     }
+    // Both continuations consume the environment, including its header.
     unsafe { entry(builtin.lossy_to[i64](address)) }
+    return if canceled { -1 } else { 0 }
 }
 
-@export("keel_vthread_spawn_prepare")
-fn manager_spawn_prepare(handle: i64, size: i64, alignment: i64) -> i64 {
+@export("kova_vthread_prepare_native")
+fn prepare_native_abi(handle: i64, entry: usize, arg: usize, reservation: usize) -> i32 {
+    let mut slot = entry
+    let addr = unsafe { builtin.addr(builtin.stack_addr(slot)) }
+    return prepare_native(handle, manager_read[VthreadEntry](addr, 0), arg, reservation)
+}
+
+fn prepare_native(handle: i64, callback: VthreadEntry, arg: usize, reservation: usize) -> i32 {
     let manager = manager_acquire(handle)
     defer manager_release(manager)
-    if manager == 0 || unsafe { keel_task_is_cancelled() } || manager_closing(manager) { return -SHUTTING_DOWN }
+    if manager == 0 || unsafe { keel_task_is_cancelled() } || manager_closing(manager) { return 2 }
+    let sched = manager_sched(manager)
+    let isolated = manager_isolated(manager)
+    return unsafe { keel_sched_prepare_spawn(if isolated { sched } else { 0 },
+        if isolated { 0 } else { sched }, callback, arg, reservation) }
+}
+
+const PERMIT_CHILD: usize = 40
+
+fn prepare_permit(handle: i64, size: i64, alignment: i64, scoped: bool) -> i64 {
+    if handle == 0 { return -SHUTTING_DOWN }
     if size < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 { return -OVERLOADED }
     let header = sizeof[SpawnPermit]() as usize
     let align = builtin.lossy_to[usize](alignment)
@@ -586,18 +610,29 @@ fn manager_spawn_prepare(handle: i64, size: i64, alignment: i64) -> i64 {
     if permit == 0 { return -OVERLOADED }
     let mask = align - 1
     manager_write[usize](permit, 8, ((permit + header) + mask) & ~mask)
-    let callback: VthreadEntry = |opaque: usize| { run_permit(opaque) }
-    unsafe {
-        let sched = manager_sched(manager)
-        let isolated = manager_isolated(manager)
-        let status = keel_sched_prepare_spawn(if isolated { sched } else { 0 },
-            if isolated { 0 } else { sched }, callback, permit, permit)
-        if status != 0 {
-            free(permit)
-            return -(status as i64)
-        }
+    manager_write[usize](permit, PERMIT_CHILD, 0)
+    let status = if scoped {
+        let child: ScopeEntry = |cancel: usize, address: usize, _result: usize| { return run_permit(address, cancel) }
+        unsafe { kova_vscope_prepare_child(handle, child, permit, permit, permit + PERMIT_CHILD) }
+    } else {
+        let callback: VthreadEntry = |opaque: usize| { let _ = run_permit(opaque, 0) }
+        prepare_native(handle, callback, permit, permit)
+    }
+    if status != 0 {
+        unsafe { free(permit) }
+        return -(status as i64)
     }
     return builtin.lossy_to[i64](permit)
+}
+
+@export("keel_vthread_spawn_prepare")
+fn manager_spawn_prepare(handle: i64, size: i64, alignment: i64) -> i64 {
+    return prepare_permit(handle, size, alignment, false)
+}
+
+@export("keel_vthread_scope_spawn_prepare")
+fn scope_spawn_prepare(scope: i64, size: i64, alignment: i64) -> i64 {
+    return prepare_permit(scope, size, alignment, true)
 }
 
 @export("keel_vthread_spawn_permit_storage")
@@ -617,7 +652,9 @@ fn spawn_permit_commit(handle: i64, run: usize, drop: usize) {
 @export("keel_vthread_spawn_permit_abort")
 fn spawn_permit_abort(handle: i64) {
     let permit = builtin.lossy_to[usize](handle)
+    let child = manager_read[usize](permit, PERMIT_CHILD)
     unsafe { keel_sched_abort_spawn(manager_read[usize](permit, 0)); free(permit) }
+    if child != 0 { unsafe { kova_vscope_abort_child(child) } }
 }
 
 fn manager_stats(handle: i64) -> TaskStats {
