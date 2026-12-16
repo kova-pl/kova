@@ -809,6 +809,7 @@ static void* local_owner_entry(void* arg) {
         require(!keel_sl_sched_wait_idle(probe->direct, end), "reentrant local scheduler drive");
     } else {
         require(!keel_vthread_join(probe->manager, end), "reentrant local manager drive");
+        require(keel_vthread_pump(probe->manager, 1) == -1, "reentrant local pump");
     }
     ++probe->callbacks;
     return NULL;
@@ -824,8 +825,35 @@ static void* foreign_local_join(void* arg) {
         require(keel_vthread_spawn_stackless(probe->manager, local_owner_entry, probe) ==
                     KEEL_SPAWN_OK, "foreign submission to local manager failed");
         require(!keel_vthread_join(probe->manager, end), "foreign thread drove local manager");
+        require(keel_vthread_pump(probe->manager, 1) == -1, "foreign pump");
     }
     return NULL;
+}
+
+static void test_local_mixed_pump(void) {
+    local_owner_probe probe = {.owner = pthread_self(), .manager = keel_vthread_local_create(8)};
+    require(probe.manager != 0, "mixed manager setup");
+    int native = 0;
+    for (int i = 0; i < 3; ++i) {
+        require(keel_vthread_spawn_native(probe.manager, native_manager_task, &native) ==
+                    KEEL_SPAWN_OK, "mixed native spawn");
+        require(keel_vthread_spawn_stackless(probe.manager, local_owner_entry, &probe) ==
+                    KEEL_SPAWN_OK, "mixed stackless spawn");
+    }
+    for (int i = 1; i <= 6; ++i) {
+        require(keel_vthread_pump(probe.manager, 1) == 1, "single step must progress");
+        require(native + probe.callbacks == i, "single step dispatched multiple tasks");
+        require((i & 1) || native == probe.callbacks, "pump starved a ready lane");
+    }
+    scheduler_sleep timer = {scheduler_sleep_resume, scheduler_sleep_destroy, 1, KEEL_IO_OK, 0, false};
+    require(keel_vthread_spawn_stackless(probe.manager, coro_entry, &timer) == KEEL_SPAWN_OK,
+            "pump timer spawn");
+    require(keel_vthread_pump(probe.manager, 1) == 1 && timer.resumes == 1, "pump timer arm");
+    pause_millisecond();
+    require(keel_vthread_pump(probe.manager, 1) == 1 && timer.resumes == 1, "unbudgeted timer resume");
+    require(keel_vthread_pump(probe.manager, 1) == 1 && timer.resumes == 2, "timer not resumed");
+    require(keel_vthread_pump(probe.manager, 1) == 0, "idle manager made progress");
+    keel_vthread_destroy(probe.manager);
 }
 
 static void test_local_stackless_owner(void) {
@@ -1348,6 +1376,7 @@ int main(int argc, char** argv) {
     test_ten_thousand_sleeping_tasks();
 #if !defined(_WIN32)
     test_local_stackless_owner();
+    test_local_mixed_pump();
     test_scheduler_destroy_waits_for_claimed_channel_wake();
     test_manager_destroy_races_first_stackless_spawn();
     test_reactor_sleep_concurrent_cancel();
