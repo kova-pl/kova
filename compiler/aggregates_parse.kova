@@ -475,6 +475,11 @@ fn parse_trait_bound(input_scope: InputScope, decl_scope: DeclScope, frame_scope
         if trait_ty < 0 {
             skip_type_arguments(input_scope, frame_scope, report_scope, request_scope)
         } else {
+            let declared = impl_argument(impl_index_of(decl_scope).dependent_method_bounds, pos)
+            if declared >= 0 {
+                skip_type_arguments(input_scope, frame_scope, report_scope, request_scope)
+                return (spelling, declared)
+            }
             advance(input_scope, frame_scope)
             return (spelling, parse_associated_bindings(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, trait_ty, false))
         }
@@ -538,10 +543,44 @@ fn record_trait_bounds(input_scope: InputScope, decl_scope: DeclScope, pos: i64,
             let _site = ivec_push(check, pos)
             let _bound = ivec_push(check, parameter + 2)
             let _argument = ivec_push(check, ivec_get(args, i))
+            let _arguments = ivec_push(check, args)
             let _check = ivec_push(impl_index_of(decl_scope).pending_trait_bounds, check)
         }
         i += 1
     }
+}
+
+// Substitute by binder index only in a fresh requirement. The shared symbolic
+// signature is used again by later specializations of the same method.
+fn specialize_bound(decl_scope: DeclScope, eval_scope: EvalScope, bound: i64, args: i64) -> i64 {
+    if aggregate_kind(decl_scope, bound) != AGG_TRAIT_BOUND { return bound }
+    let slots = member_types(decl_scope, bound)
+    let mut resolved = 0
+    for slot in 1..ivec_len(slots) {
+        let ty = ivec_get(slots, slot)
+        if aggregate_kind(decl_scope, ty) != AGG_GENERIC_VAR { continue }
+        let index = type_component(decl_scope, ty, 1)
+        if index < 0 || index >= ivec_len(args) || ivec_get(args, index) < 0 { return -1 }
+        if resolved == 0 { resolved = copy_number_row(slots) }
+        ivec_set(resolved, slot, ivec_get(args, index))
+    }
+    if resolved == 0 { return bound }
+    return intern_type(decl_scope, eval_scope, ivec_get(aggregate_entry(decl_scope, bound), 0), AGG_TRAIT_BOUND, resolved)
+}
+
+fn describe_bound(input_scope: InputScope, decl_scope: DeclScope, name: String, bound: i64) -> String {
+    if aggregate_kind(decl_scope, bound) != AGG_TRAIT_BOUND { return name }
+    let names = trait_assoc_names(decl_scope, trait_requirement_base(decl_scope, bound))
+    let mut text = name + "["
+    let mut first = true
+    for slot in 0..svec_len(names) {
+        let ty = trait_requirement_binding(decl_scope, bound, slot)
+        if ty < 0 { continue }
+        if !first { text += ", " }
+        text += svec_get(names, slot) + " = " + diagnostic_type_name(input_scope, decl_scope, ty)
+        first = false
+    }
+    return text + "]"
 }
 
 fn validate_trait_bounds(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
@@ -553,9 +592,10 @@ fn validate_trait_bounds(input_scope: InputScope, decl_scope: DeclScope, frame_s
         set_pos(frame_scope, ivec_get(check, 1))
         let mut more = true
         while more {
-            let (name, trait_ty) = parse_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true)
+            let (name, declared) = parse_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true)
+            let trait_ty = specialize_bound(decl_scope, eval_scope, declared, ivec_get(check, 3))
             if !satisfies_declared_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, owner) {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(check, 0), "E0210", "type " + type_name(input_scope, decl_scope, owner) + " does not implement trait `" + name + "`")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(check, 0), "E0210", "type " + type_name(input_scope, decl_scope, owner) + " does not implement trait `" + describe_bound(input_scope, decl_scope, name, trait_ty) + "`")
             }
             more = consume_kind(input_scope, frame_scope, TOK_PLUS)
         }

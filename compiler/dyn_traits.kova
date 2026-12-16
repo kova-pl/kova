@@ -56,6 +56,7 @@ fn parse_associated_bindings(input_scope: InputScope, decl_scope: DeclScope, fra
     let names = trait_assoc_names(decl_scope, trait_ty)
     let bindings = ivec_new()
     let seen = ivec_new()
+    let mut dependent = false
     let _trait = ivec_push(bindings, trait_ty)
     let mut i = 0
     while i < svec_len(names) {
@@ -70,9 +71,13 @@ fn parse_associated_bindings(input_scope: InputScope, decl_scope: DeclScope, fra
         let index = find_member_name(names, name)
         let before = error_count(report_scope)
         let ty = parse_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
-        if index < 0 || contains_number(seen, index) || ty < 0 || ty == TY_VOID || (!dynamic && is_impl_pattern(decl_scope, ty)) || error_count(report_scope) != before {
+        let variable = !dynamic && aggregate_kind(decl_scope, ty) == AGG_GENERIC_VAR &&
+            instantiation_frame_of(frame_scope).active_impl_owner >= 0
+        if index < 0 || contains_number(seen, index) || ty < 0 || ty == TY_VOID ||
+            (!dynamic && !variable && is_impl_pattern(decl_scope, ty)) || error_count(report_scope) != before {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, binding_pos, "E0883", f"cannot normalize associated type binding `{name}`")
         } else {
+            if variable { dependent = true }
             let _seen = ivec_push(seen, index)
             ivec_set(bindings, index + 1, ty)
         }
@@ -85,7 +90,15 @@ fn parse_associated_bindings(input_scope: InputScope, decl_scope: DeclScope, fra
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0883", "expected a concrete associated type binding")
             return -1
         }
-        return intern_type(decl_scope, eval_scope, pos, AGG_TRAIT_BOUND, bindings)
+        let bound = intern_type(decl_scope, eval_scope, pos, AGG_TRAIT_BOUND, bindings)
+        if dependent {
+            // Replaying a method signature inside a different template must
+            // never resolve the impl variable against a caller of the same name.
+            let entries = impl_index_of(decl_scope).dependent_method_bounds
+            let _pos = ivec_push(entries, pos)
+            let _bound = ivec_push(entries, bound)
+        }
+        return bound
     }
     if ivec_len(seen) == 0 {
         return validate_dyn_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, unary_type(decl_scope, eval_scope, pos, AGG_DYN, trait_ty))
