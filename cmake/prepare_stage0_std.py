@@ -164,6 +164,8 @@ def seed_compiler_source(name, text):
         text = text.replace("events[i]", "events.index_get(i)")
         text = re.sub(r"(client\.(?:slices|captures))\[i\]", r"\1.index_get(i)", text)
     if name == "selection.kova":
+        # The seed aliases CmdOutput.stdout instead of returning an owned copy.
+        text = text.replace("    defer names.destroy()\n", "")
         text = text.replace("names.slice_copy(", "names.slice_owned(")
     if name == "host_obs_cli.kova":
         text = text.replace(".slice_copy(", ".slice_owned(")
@@ -175,7 +177,10 @@ def seed_compiler_source(name, text):
         text = text.replace(".as_slice()", "")
         text = text.replace("wire.try_reserve(builtin.lossy_to[usize](length))", "wire.reserve(length)")
     if name == "engine.kova":
-        text = text.replace("let slot = item.value[0]", "let slot = item.value")
+        text = text.replace("item.value[0]", "item.value")
+        text = text.replace("driver_lint_policy_rules(rules: []String,", "driver_lint_policy_rules(rules: Vec[String],")
+        for field in ("warn", "deny", "allow"):
+            text = text.replace(f"policy.{field}.as_slice()", f"policy.{field}")
     return text
 
 
