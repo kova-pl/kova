@@ -79,6 +79,14 @@ class KpirReplay(CompilerTest):
             self.assertEqual(image.read_bytes(), valid)
             self.build(self.root, "restored")
 
+    def test_disabled_query_memo_still_publishes_read_evidence(self):
+        (self.root / "main.kova").write_text(
+            "import declared.{VALUE}\nfn main() -> i64 { return VALUE }\n")
+        (self.root / "declared.kova").write_text(
+            "package declared\npub const VALUE: i64 = 42\n")
+        self.build(self.root, "miss", KOVA_QUERY_CACHE="0")
+        self.build(self.root, "restored", KOVA_QUERY_CACHE="1")
+
     def test_transitive_change(self):
         (self.root / "main.kova").write_text(
             "import reader.{read_value}\nfn main() -> i64 { return read_value() }\n")
