@@ -1,4 +1,4 @@
-"""Exercise the real import table with the installed SDK's Vec."""
+"""Exercise the real import table with the compiler's domain-owned storage."""
 from pathlib import Path
 import os
 import subprocess
@@ -19,7 +19,7 @@ def block(name):
     return source[pos:source.index("\n}", pos)+2] + "\n"
 
 
-program = "package table_probe\n\nimport std.collections.{Vec}\n"
+program = "package table_probe\n\nimport stage1.storage.vec.{DomainVec}\n"
 program += block("struct PackageImport {")
 program += block("struct PackageImportTable {")
 program += block("struct LazyImport {")
@@ -40,9 +40,9 @@ fn main() -> i64 {
     let raw = unsafe { calloc(1, sizeof[ImportSubState]()) }
     let address = unsafe { ptr.from_addr[*mut ImportSubState](builtin.lossy_to[usize](raw)) }
     unsafe { *address = ImportSubState {
-        lazy_imports: Vec[LazyImport].new(),
-        package_imports: PackageImportTable { rows: Vec[PackageImport].new() },
-        bind_locals: Vec[String].new(), test_todos: Vec[TestTodoCase].new(),
+        lazy_imports: DomainVec[LazyImport].new(),
+        package_imports: PackageImportTable { rows: DomainVec[PackageImport].new() },
+        bind_locals: DomainVec[String].new(), test_todos: DomainVec[TestTodoCase].new(),
     } }
     let st = InputScope { imports: address }
     let mut i: i64 = 0
