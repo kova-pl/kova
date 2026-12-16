@@ -29,3 +29,13 @@ def test_manager_rejection_and_inherited_cancellation(mode):
         expected.extend([f"drop {base + 1}", "full", f"drop {base + 2}", "closed",
                          f"drop {base}", "drained"])
     assert run_fixture("manager", mode) == expected
+
+
+@pytest.mark.parametrize("mode", ["--opt=2", "--sanitize=mem"])
+def test_scope_rejection_and_cancellation_before_entry(mode):
+    expected = []
+    for i in range(ROUNDS):
+        base = 4 * i
+        expected.extend([f"drop {base + 1}", "full", f"drop {base + 2}", "closed",
+                         "canceled", f"drop {base}", "drained", f"drop {base + 3}", "refused"])
+    assert run_fixture("scope", mode) == expected
