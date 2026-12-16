@@ -118,6 +118,22 @@ class DomainSourceTests(unittest.TestCase):
             result = self.invoke(main(code), "check")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_returned_alias_observes_callee_defer(self):
+        bad = "fn bad(a: ArenaMgr) -> ArenaMgr { defer a.destroy(); return a }"
+        self.rejected(main("let v = bad(a)\n    return v.limit_bytes()", bad), "bad(a)")
+
+    def test_rebinding_never_refreshes_existing_aliases(self):
+        ops = "value.destroy()\n    value = b\n    "
+        good = main("let mut value = a\n    " + ops + "return value.limit_bytes()")
+        result = self.invoke(good, "check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        bad = main("let mut value = a\n    let old = value\n    " + ops + "return old.limit_bytes()")
+        self.rejected(bad, "return old")
+        loop = main("for i in 0..2 { let arena = ArenaMgr.create(ByteSize.b(256)); "
+                    "defer arena.destroy(); let _ = arena.limit_bytes() }\n    return 42")
+        result = self.invoke(loop, "check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_armed_cleanup_counts_as_last_use(self):
         source = """import std.collections.{Vec}
 import std.mem.{ArenaMgr, ByteSize}

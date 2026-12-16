@@ -59,6 +59,7 @@ fn domain_value(p: DomainProgram, body: DomainBody, value: String, pos: i64) -> 
         let key = body.locals.index_get(i)
         if contains_expression(value, key) {
             let actual = body.expressions.get(key) ?? { continue }
+            if actual < 0 { continue }
             if column < 0 { column = domain_column(p.relations) }
             domain_transfer(p.relations, actual, column, "", "", true, pos)
         }
@@ -116,6 +117,7 @@ fn domain_read(frame_scope: FrameScope, binding: i64, pos: i64) {
 fn domain_project(frame_scope: FrameScope, base: String, field: String, rendered: String, read: bool, copied_scalar: bool) {
     let Some(body) = domain_active(frame_scope) else { return }
     let Some(source) = body.expressions.get(base) else { return }
+    if source < 0 { return }
     let p = escape_summary_of(frame_scope).domains
     let projected = domain_column(p.relations)
     if !copied_scalar {
@@ -137,6 +139,7 @@ fn domain_project(frame_scope: FrameScope, base: String, field: String, rendered
 fn domain_arm_cleanup(frame_scope: FrameScope, place: String) {
     let Some(body) = domain_active(frame_scope) else { return }
     let Some(value) = body.expressions.get(place) else { return }
+    if value < 0 { return }
     let node = ivec_get(body.graph, 3)
     if node < 0 || ivec_get(ivec_get(ivec_get(body.graph, 0), node), 0) != FLOW_OP_DROP_ARM { return }
     body.cleanups.push(DomainCleanup { value: value, armed: node })
@@ -180,6 +183,11 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     }
     if manager { let _body = domain_start(frame_scope) }
     let Some(body) = domain_active(frame_scope) else { return }
+    if ty < first_aggregate_type() && ty != TY_STRING && ty != TY_VOID {
+        // A copied scalar argument inside a larger constructor cannot
+        // retain the storage used to compute it.
+        let _scalar = body.expressions.insert(rendered, -1)
+    }
     let actuals = DomainVec[i64].new()
     let mut found = false
     for i in 0..svec_len(values) {
@@ -209,6 +217,12 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
         (declared < 0 || str_starts_with(package_name(input_scope, declared), "std."))
     if retains { let _expr = body.expressions.insert(rendered, result) }
     domain_access(body, destroyed, pos, true)
+    // A call can both retire and yield the same argument via a deferred
+    // cleanup. The result exists after that cleanup, before the next let.
+    if retains && type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
+                                ty, REACH_EXPLICIT_DOMAIN, 0) {
+        domain_access(body, result, pos, false)
+    }
     domain_transfer(p.relations, destroyed, body.destroyed, "", "", false, pos)
     p.calls.push(DomainCall { callee: id, pos: pos, actuals: actuals, result: result, destroyed: destroyed,
         retains: retains, opaque: opaque })
@@ -355,7 +369,7 @@ fn validate_domain_retirements(input_scope: InputScope, frame_scope: FrameScope,
                 // A loop-local declaration or a complete reinitialization
                 // ends this binding version. Do not end other aliases.
                 let access = ivec_get(nodes, read.node)
-                if ivec_get(access, 0) == 1 {
+                if read.node != kill.node && ivec_get(access, 0) == 1 {
                     let root = ivec_get(access, 1)
                     let same = domain_reachable(body, kill.node, 0, root)
                     if ivec_get(same, read.node) == 0 { continue }
