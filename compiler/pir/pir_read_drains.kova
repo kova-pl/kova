@@ -1,0 +1,74 @@
+// A scope callback is an escaping use unless the *same* callback, with a
+// unique environment and no aliases, flows to the certified SDK argument.
+package stage1.pir.pir_borrow
+
+import pir_borrow_body
+import pir_verify_scc.{PirEffectContract}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+
+fn pb_sole_consumer(body: BorrowBody, value: i64) -> i64 {
+    let mut found = -1
+    for block in body.blocks {
+        if block.tail == value { return -1 }
+        for id in block.instructions { if id == value { return -1 } }
+        for id in block.cleanups { if id == value { return -1 } }
+    }
+    for i in 0..body.instructions.len() {
+        let row = body.instructions.index_get(i)
+        for id in row.cleanups { if id == value { return -1 } }
+        for operand in row.operands {
+            if operand.kind == "expr" && operand.index == value {
+                if found >= 0 { return -1 }
+                found = i
+            }
+        }
+    }
+    return found
+}
+
+fn pb_callback_slot(body: BorrowBody, callback: i64, target: String) -> bool {
+    let mut value = callback
+    let mut parent = pb_sole_consumer(body, value)
+    if parent < 0 { return false }
+    let stored = body.instructions.index_get(parent)
+    if stored.opcode == "let" || stored.opcode == "LET" {
+        if stored.operands.len() != 3 || stored.operands.index_get(1).kind != "expr" ||
+            stored.operands.index_get(1).index != callback || stored.operands.index_get(2).kind != "binding" { return false }
+        let name = stored.operands.index_get(2).text
+        value = -1
+        for id in 0..body.instructions.len() {
+            let inst = body.instructions.index_get(id)
+            if inst.opcode == "var" && inst.operands.index_get(0).text == name {
+                if value >= 0 { return false }
+                value = id
+            }
+        }
+        if value < 0 { return false }
+        parent = pb_sole_consumer(body, value)
+        if parent < 0 { return false }
+    }
+    let call = body.instructions.index_get(parent)
+    return call.opcode == "call" && call.callee == target && call.operands.len() == 3 &&
+        call.operands.index_get(2).kind == "expr" && call.operands.index_get(2).index == value
+}
+
+fn pb_drain_environments(body: BorrowBody, symbol: String, contracts: DomainVec[PirEffectContract], environments: DomainSet[i64]) {
+    for row in contracts {
+        if row.symbol != symbol || row.drain_callee == "" || row.drain_entry == "" { continue }
+        for id in 0..body.instructions.len() {
+            let callback = body.instructions.index_get(id)
+            if callback.opcode != "CLOSURE" || callback.operands.len() != 3 ||
+                callback.operands.index_get(1).kind != "word" || callback.operands.index_get(1).text != row.drain_entry ||
+                callback.operands.index_get(2).kind != "expr" || !pb_callback_slot(body, id, row.drain_callee) { continue }
+            let env = callback.operands.index_get(2).index
+            let allocation = body.instructions.index_get(env)
+            if (allocation.opcode != "new" && allocation.opcode != "NEW") || allocation.operands.len() != 1 ||
+                allocation.operands.index_get(0).kind != "expr" || pb_sole_consumer(body, env) != id { continue }
+            let record = allocation.operands.index_get(0).index
+            if body.instructions.index_get(record).opcode == "struct" && pb_sole_consumer(body, record) == env {
+                let _grant = environments.insert(record)
+            }
+        }
+    }
+}
