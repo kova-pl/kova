@@ -2,6 +2,7 @@
 package stage1.diagnostics.incident_bundle
 
 import stage1.storage.vec.{DomainVec}
+import std.mem.{UnsafeCell}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor}
 import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
@@ -50,7 +51,8 @@ pub struct OfflineBundleReader {
     entries: DomainVec[VerifiedComponentEntry],
     payloads: DomainVec[PackedPayloadBlob],
     findings: DomainVec[ValidationFinding],
-    quota: DomainVec[ReaderQuotaCell],
+    // Copies of this local reader must share the same non-renewable budget.
+    quota: UnsafeCell[ReaderQuotaCell],
 }
 
 fn empty_rejected_reader(
@@ -66,8 +68,7 @@ fn empty_rejected_reader(
         component_id: "",
         detail: detail,
     })
-    let quota = DomainVec[ReaderQuotaCell].with_capacity(1)
-    quota.push(ReaderQuotaCell { work_used: work_used, copied_bytes: 0, charged_attempts: 1 })
+    let quota = UnsafeCell[ReaderQuotaCell].new(ReaderQuotaCell { work_used: work_used, copied_bytes: 0, charged_attempts: 1 })
     return OfflineBundleReader {
         limits: limits,
         status: BundleOpenStatus.Rejected,
@@ -588,8 +589,7 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
         }
     }
 
-    let quota = DomainVec[ReaderQuotaCell].with_capacity(1)
-    quota.push(ReaderQuotaCell {
+    let quota = UnsafeCell[ReaderQuotaCell].new(ReaderQuotaCell {
         work_used: work,
         copied_bytes: total_payload_bytes,
         charged_attempts: 1,
@@ -634,7 +634,7 @@ pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> Off
 impl OfflineBundleReader {
     pub fn destroy(self) -> void {
         let OfflineBundleReader {
-            code_epochs, manifest_missing_reasons, entries, payloads, findings, quota,
+            code_epochs, manifest_missing_reasons, entries, payloads, findings,
             ..
         } = move self
         code_epochs.drop()
@@ -642,7 +642,6 @@ impl OfflineBundleReader {
         entries.drop()
         payloads.drop()
         findings.drop()
-        quota.drop()
     }
 
     pub fn open_status(self) -> BundleOpenStatus {
@@ -700,7 +699,7 @@ impl OfflineBundleReader {
             copy_findings.push(self.findings.index_get(f))
             f += 1
         }
-        let q = self.quota.index_get(0)
+        let q = self.quota.get()
         return BundleValidationReport {
             status: self.status,
             reject_code: self.reject_code,
@@ -731,15 +730,14 @@ impl OfflineBundleReader {
                 if !e.trusted || e.payload_index < 0 {
                     return None
                 }
-                let mut q = self.quota.index_get(0)
+                let mut q = self.quota.get()
                 if q.work_used + 1 > self.limits.max_scan_work_units {
                     return None
                 }
                 let text = self.payloads.index_get(e.payload_index).content
                 q.work_used += 1
                 q.charged_attempts += 1
-                let mut qvec = self.quota
-                qvec.index_set(0, q)
+                self.quota.set(q)
                 return Some(text)
             }
             i += 1
@@ -749,11 +747,10 @@ impl OfflineBundleReader {
 
     // Produce `kov.runtime-result.v1` envelope for `obs_client` offline summary integration.
     pub fn query_offline_summary_envelope(self) -> String {
-        let mut q = self.quota.index_get(0)
+        let mut q = self.quota.get()
         q.work_used += 2
         q.charged_attempts += 1
-        let mut qvec = self.quota
-        qvec.index_set(0, q)
+        self.quota.set(q)
 
         let mut b = JsonBuilder.create()
         defer b.close()
@@ -878,7 +875,7 @@ impl OfflineBundleReader {
         max_items: i64,
         max_page_bytes: i64,
     ) -> String {
-        let mut q = self.quota.index_get(0)
+        let mut q = self.quota.get()
         if q.work_used + 2 > self.limits.max_scan_work_units {
             let mut err_b = JsonBuilder.create()
             defer err_b.close()
@@ -934,8 +931,7 @@ impl OfflineBundleReader {
 
         q.work_used += 2 + emitted
         q.charged_attempts += 1
-        let mut qvec = self.quota
-        qvec.index_set(0, q)
+        self.quota.set(q)
 
         let mut env_status = bundle_open_status_name(self.status)
         if env_status == "ok" && truncated {
@@ -993,7 +989,7 @@ impl OfflineBundleReader {
 
     // Separate query path for derived / model-hypothesis diagnoses (never promoted to observed facts).
     pub fn query_diagnoses_envelope(self, start_offset: i64, max_items: i64) -> String {
-        let mut q = self.quota.index_get(0)
+        let mut q = self.quota.get()
         if q.work_used + 2 > self.limits.max_scan_work_units {
             let mut err_b = JsonBuilder.create()
             defer err_b.close()
@@ -1024,8 +1020,7 @@ impl OfflineBundleReader {
 
         q.work_used += 2 + selected.len()
         q.charged_attempts += 1
-        let mut qvec = self.quota
-        qvec.index_set(0, q)
+        self.quota.set(q)
 
         let mut b = JsonBuilder.create()
         defer b.close()
