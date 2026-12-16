@@ -302,6 +302,21 @@ pub fn make() -> dyn Source[Item = i64] {
         self.provider.write_text(ARENA_PROVIDER)
         self.client.write_text(ARENA_CLIENT)
         self.native([])
+        self.check_retired_domain()
+
+    def test_domain_survives_provider_metadata_only(self):
+        # Both packages import std.mem, so two whole-package objects would
+        # embed the SDK twice. Check client code generation separately.
+        self.provider.write_text(ARENA_PROVIDER)
+        self.metadata.write_text(self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout)
+        self.provider.unlink()
+        self.client.write_text(ARENA_CLIENT)
+        obj = self.root / "client.o"
+        self.invoke(KOVA, "build", self.client, "--verify-llvm", "--emit-obj", "-o", obj)
+        self.assertGreater(obj.stat().st_size, 0)
+        self.check_retired_domain()
+
+    def check_retired_domain(self):
         # The object and then its returned field depend on caller storage.
         # A copied integer has no such lifetime requirement.
         for operation in ("let row = object.read()", "assert_eq(row.arena.limit_bytes(), n)"):
