@@ -400,7 +400,28 @@ fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame
     let mut ty = -1
     let kind = ivec_get(tokens.tok_kinds, pos)
     let name = token_text(tokens, pos)
-    if kind == TOK_LPAREN {
+    if kind == TOK_IDENT && name == "if" {
+        let mut cursor = pos + 1
+        while cursor < end {
+            let part = ivec_get(tokens.tok_kinds, cursor)
+            if part == TOK_LPAREN { cursor = migration_after_pair(tokens, cursor, TOK_LPAREN, TOK_RPAREN) }
+            else if part == TOK_LBRACKET { cursor = migration_after_pair(tokens, cursor, TOK_LBRACKET, TOK_RBRACKET) }
+            else if part == TOK_LBRACE {
+                let after = migration_after_pair(tokens, cursor, TOK_LBRACE, TOK_RBRACE)
+                if after <= cursor || after >= end { return -1 }
+                if token_text(tokens, after) != "else" { cursor = after; continue }
+                let yes = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, cursor + 1, after - 1)
+                let no = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, after + 1, end)
+                return if yes == no { yes } else { -1 }
+            } else { cursor += 1 }
+            if cursor < 0 { return -1 }
+        }
+        return -1
+    } else if kind == TOK_LBRACE {
+        let after = migration_after_pair(tokens, pos, TOK_LBRACE, TOK_RBRACE)
+        if after != end { return -1 }
+        return generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, pos + 1, end - 1)
+    } else if kind == TOK_LPAREN {
         let after = migration_after_pair(tokens, pos, TOK_LPAREN, TOK_RPAREN)
         if after <= pos || after > end { return -1 }
         ty = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, pos + 1, after - 1)
@@ -510,6 +531,13 @@ fn generic_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_
         let end = generic_argument_end(token_buffer_of(input_scope), argument)
         if end <= argument { break }
         let actual = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, argument, end)
+        let source = ivec_get(sources, index)
+        if check && source >= 0 {
+            let formal = generic_definition_type(input_scope, formals, generic_definition_type_atom(input_scope, source))
+            if actual < 0 && bounded_type_parameter(input_scope, formal) {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, argument, "E0913", "cannot prove the generic argument bound for this expression")
+            }
+        }
         let inferred = empty_type_arguments(formals)
         infer_signature_type(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, ivec_get(sources, index), formals, inferred, actual)
         for i in 0..ivec_len(formals) {
