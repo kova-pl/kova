@@ -128,7 +128,8 @@ import stage1.llvm_kir_parse.{lkp_free_module, lkp_parse_kir}
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode}
 import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_verify, lkp_to_pir, lkp_to_pir_lowered}
 import stage1.pir.pir_model.{PIR_NONE, PirError}
-import std.collections.{HashSet}
+import stage1.storage.bytes.{domain_byte_string}
+import stage1.storage.map.{DomainSet}
 import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
 import std.io.{eprintln}
@@ -153,7 +154,7 @@ fn main() -> i64 {
         if action == "mutate-encode" || action == "mutate-direct" {
             let pools = pir.pools()
             assert(!pir.is_publishable())
-            let views = HashSet[String].create()
+            let views = DomainSet[String].create()
             defer views.drop()
             let verified = lkp_pir_verify(parsed, pir, views, None) catch { return 21 }
             match verified { PirVerification.Published => {}, _ => { return 22 }, }
@@ -213,7 +214,9 @@ fn main() -> i64 {
             object.drop()
             return 20
         } else {
-            fs.write_bytes_atomic("slice.kpir", bytes) catch { return 7 }
+            let mut file_bytes = domain_byte_string(bytes).to_bytes() catch { return 7 }
+            defer file_bytes.drop()
+            fs.write_bytes_atomic("slice.kpir", mut file_bytes) catch { return 7 }
         }
     } else {
         let obj = direct_x86_64_object_for_target(kir, "main.kova", target) catch message {
@@ -221,7 +224,9 @@ fn main() -> i64 {
             return 10
         }
         defer obj.drop()
-        fs.write_bytes_atomic("direct.o", obj) catch { return 11 }
+        let mut file_obj = domain_byte_string(obj).to_bytes() catch { return 11 }
+        defer file_obj.drop()
+        fs.write_bytes_atomic("direct.o", mut file_obj) catch { return 11 }
     }
     return 0
 }
