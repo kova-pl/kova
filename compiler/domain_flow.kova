@@ -373,7 +373,13 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
         domain_new_instance(p, body, rendered, pos)
         return
     }
-    if manager { let _body = domain_start(frame_scope) }
+    // A factory can return a fresh manager inside a Result or record even
+    // when every argument is scalar. Keep its return relation, otherwise
+    // domain_value would rediscover the containers used to compute scalars.
+    let carries_domain = manager || (ty >= first_aggregate_type() &&
+        type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
+                     ty, REACH_EXPLICIT_DOMAIN, 0))
+    if carries_domain { let _body = domain_start(frame_scope) }
     let Some(body) = domain_active(frame_scope) else { return }
     let payload_ty = if aggregate_kind(decl_scope, ty) == AGG_RESULT { type_component(decl_scope, ty, 0) } else { ty }
     if owned_bytes_constructor(input_scope, decl_scope, payload_ty, target) {
@@ -408,7 +414,7 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     let ambient = if type_contains_arena_storage(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
         domain_ambient(frame_scope, body)
     } else { -1 }
-    if !found && !manager && ambient < 0 { actuals.drop(); return }
+    if !found && !carries_domain && ambient < 0 { actuals.drop(); return }
     if id >= 0 && actuals.len() == 1 && ivec_len(fn_param_types(decl_scope, id)) == 1 {
         let receiver = ivec_get(fn_param_types(decl_scope, id), 0)
         if is_arena_manager(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, receiver) &&
@@ -432,8 +438,7 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     domain_access(frame_scope, body, destroyed, pos, true)
     // A call can both retire and yield the same argument via a deferred
     // cleanup. The result exists after that cleanup, before the next let.
-    if retains && type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
-                                ty, REACH_EXPLICIT_DOMAIN, 0) {
+    if retains && carries_domain {
         if body.graph != 0 {
             let node = ivec_get(body.graph, 3)
             if node >= 0 {
