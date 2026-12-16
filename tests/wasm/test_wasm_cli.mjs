@@ -11,6 +11,7 @@ import {gzipSync} from "node:zlib"
 const [target, ...compilers] = process.argv.slice(2)
 const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url))
 const browserTarget = "wasm32-unknown-unknown"
+const wasiClock = "wasi:clocks/monotonic-clock@0.2.0"
 const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
 const layeredGroups = {
@@ -51,6 +52,42 @@ function build(compiler, input, output, cwd, extra, env = {}) {
     .stderr.replaceAll("\r\n", "\n")
 }
 
+async function simulationCapabilities(compiler, work) {
+  const output = join(work, "sim_caps.wasm")
+  build(compiler, join(fixtures, "sim_caps.kova"), output, work,
+    [`--target=${target}`, "--wasm-chunks=single", "--verify-llvm"])
+  const module = await WebAssembly.compile(await readFile(output))
+  const wasi = target === "wasm32-wasip2"
+  assert.deepEqual(WebAssembly.Module.imports(module),
+    wasi ? [{module: wasiClock, name: "now", kind: "function"}] : [])
+  let calls = 0
+  const {exports} = await WebAssembly.instantiate(module, {
+    [wasiClock]: {now() { calls++; return 123456789n }},
+  })
+
+  // Zero the rt.debug.sim.Chaos record including the optional event sink.
+  const pointer = exports.keel_wasm_alloc_bytes(target.startsWith("wasm64-") ? 112n : 112)
+  const handle = BigInt(pointer)
+  assert.notEqual(handle, 0n)
+  const state = new DataView(exports.memory.buffer, Number(pointer), 112)
+  new Uint8Array(state.buffer, state.byteOffset, state.byteLength).fill(0)
+  state.setBigUint64(0, 42n, true)
+  state.setBigUint64(8, 14695981039346656037n, true)
+  assert.equal(exports.read_clock(handle), 1000001000n)
+  assert.equal(exports.read_clock(handle), 1000002000n)
+  assert.equal(BigInt.asUintN(64, exports.read_rng(handle)), 0xbdd732262feb6e95n)
+  assert.equal(BigInt.asUintN(64, exports.read_rng(handle)), 0x28efe333b266f103n)
+  assert.equal(state.getBigUint64(16, true), 2n, "clock dispatch count")
+  assert.equal(state.getBigUint64(8, true), 0x05479a2269fc2a02n, "four-event FNV transcript")
+  assert.equal(calls, 0)
+  if (wasi) {
+    assert.equal(exports.read_clock(0n), 123456789n)
+    assert.equal(calls, 1)
+  } else {
+    assert.throws(() => exports.read_clock(0n), WebAssembly.RuntimeError)
+  }
+}
+
 async function standalone(compiler, work, stage1) {
   const memory64 = target.startsWith("wasm64-")
   const word = memory64 ? BigInt : Number
@@ -64,19 +101,19 @@ async function standalone(compiler, work, stage1) {
   await writeFile(source, fixture)
   const output = join(work, "standalone.wasm")
   const flags = [`--target=${target}`, "--wasm-chunks=single"]
-  if (stage1) {
-    const clock = join(work, "observer_clock.o")
-    cli(compiler, ["build", join(fixtures, "observer_clock.kova"), `--target=${memory64 ? target : browserTarget}`,
-      "--freestanding-archive=standalone", "--emit-obj", "-o", clock], work)
-    flags.push(`--link-lib=${clock}`)
-  }
   build(compiler, source, output, work, flags)
 
   const bytes = await readFile(output)
   assert.ok(WebAssembly.validate(bytes))
   const module = await WebAssembly.compile(bytes)
-  assert.deepEqual(WebAssembly.Module.imports(module), [])
-  const {exports} = await WebAssembly.instantiate(module)
+  // Disabled observers cannot query the clock. A bare live call traps in the
+  // runtime, while WASI resolves it through the host.
+  const imports = stage1 && target === "wasm32-wasip2"
+    ? [{module: wasiClock, name: "now", kind: "function"}] : []
+  assert.deepEqual(WebAssembly.Module.imports(module), imports)
+  const {exports} = await WebAssembly.instantiate(module, {
+    [wasiClock]: {now() { assert.fail("unexpected observer clock call") }},
+  })
   assert.equal(exports.keel_fn_main(), 42n)
 
   const pointer = exports.keel_wasm_alloc_bytes(word(48))
@@ -1130,6 +1167,7 @@ for (const compilerPath of compilers) {
         await runLayeredSelection(compiler, work, t, stage1)
       else {
         await standaloneBridge(compiler, work)
+        if (stage1) await t.test("standalone simulation capabilities", () => simulationCapabilities(compiler, work))
         await standalone(compiler, work, stage1)
         if (target === browserTarget) {
           await mutableIsland(compiler, work, stage1)
