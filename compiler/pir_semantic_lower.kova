@@ -11,7 +11,7 @@ import stage1.pir.pir_semantic.{
 }
 import std.text.{byte_len, byte_at, byte_slice}
 
-fn stage1_valid_projection(module: LkpModule, root: i64, path: String) -> bool {
+fn stage1_valid_projection(module: LkpModule, root: i64, path: String, layout: Option[DomainVec[i64]]) -> bool {
     let mut at = root
     let mut start = 0
     for i in 0..byte_len(path) {
@@ -21,6 +21,7 @@ fn stage1_valid_projection(module: LkpModule, root: i64, path: String) -> bool {
         if ty.kind == "ref" || ty.kind == "ptr_mut" { ty = module.types.index_get(ty.first) }
         let field = lkp_find_field(ty.fields, byte_slice(path, start, i))
         if field < 0 { return false }
+        if let Some(fields) = layout { fields.push(field) }
         at = ty.fields.index_get(field).type_id
         start = i + 1
     }
@@ -50,6 +51,8 @@ pub fn stage1_semantic_check(source: LkpBodySource, pools: PirReadPools, facts: 
         let count = parser.semantic_count; count.drop()
         let derived = parser.derived; derived.drop()
     }
+    let fields = DomainVec[i64].new()
+    defer fields.drop()
     let slots = DomainVec[i64].with_capacity(facts.capability_count())
     defer slots.drop()
     let caps = DomainVec[PirCapabilityInput].new()
@@ -74,24 +77,25 @@ pub fn stage1_semantic_check(source: LkpBodySource, pools: PirReadPools, facts: 
         for variant in 0..3 {
             let symbol = if variant == 0 { row.symbol } else if variant == 1 { row.symbol + ".$mut" } else { row.symbol + ".$place" }
             if !bodies.contains(symbol) { continue }
+            let begin = fields.len()
             let result = try lkp_frontend_type(parser, row.result_type, LkpLocation {})
-            if result >= module.types.len() || !stage1_valid_projection(module, result, row.result) {
+            if result >= module.types.len() || !stage1_valid_projection(module, result, row.result, Some(fields)) {
                 return Err("PIR result projection mismatch in " + symbol + " at " + row.result)
             }
             let mut arg = ""
             if row.input < 0 {
                 let spelling = if row.mutable_arg && variant == 1 { "ptr_mut:" + row.arg_type } else { row.arg_type }
                 let id = try lkp_frontend_type(parser, spelling, LkpLocation {})
-                if id >= module.types.len() || !stage1_valid_projection(module, id, row.projection) {
+                if id >= module.types.len() || !stage1_valid_projection(module, id, row.projection, None) {
                     return Err("PIR argument projection mismatch in " + symbol + " at " + row.projection)
                 }
                 arg = lkp_identity_type(module, id)
             }
-            origins.push(PirOriginInput { declaration: i, symbol: symbol, result_type: lkp_identity_type(module, result), arg_type: arg,
+            origins.push(PirOriginInput { layout_start: begin, declaration: i, symbol: symbol, result_type: lkp_identity_type(module, result), arg_type: arg,
                 arity: row.arity, result: row.result, input: row.input, projection: row.projection, opaque: row.opaque })
         }
     }
-    pir_verify_semantic(pools, facts, PirSemanticInputs { type_slots: slots, capabilities: caps, origins: origins }) catch {
+    pir_verify_semantic(pools, facts, PirSemanticInputs { field_slots: fields, type_slots: slots, capabilities: caps, origins: origins }) catch {
         return Err("PIR capability or return origin does not match lowered declarations")
     }
     return Ok(void)
