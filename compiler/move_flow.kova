@@ -5,6 +5,7 @@ import state
 import native_cleanup
 import hir_cfg
 import hir_facts.fact_query
+import stage1.hir_facts.lifetime_flow.{HirLifetimeEvent, HirLoan, check_live_loans}
 import stage1.storage.vec.{DomainVec}
 import stage1.hir_facts.fact_contract.{FACT_CLEANUP_NORMAL, FACT_CLEANUP_ERROR, FACT_CLEANUP_CANCEL}
 import stage1.hir_facts.function_snapshot.{HirSourceBlock, HirSourceAnchor, HirBodySnapshot, snapshot_source_cfg}
@@ -244,6 +245,7 @@ const FLOW_OP_CLEANUP_GAP: i64 = 14
 const FLOW_OP_DROP_ARM: i64 = 15
 const FLOW_OP_DROP_DISARM: i64 = 16
 const FLOW_OP_DROP_REPLACE: i64 = 17
+const FLOW_OP_OWNER_WRITE: i64 = 18
 
 // Track each generated flag separately. A field move disarms only its own
 // cleanup, even though the whole binding becomes unavailable for reads.
@@ -413,6 +415,96 @@ fn operand_binding(frame_scope: FrameScope, operand: String, allow_field: bool) 
     return -1
 }
 
+// Rows are (owner declaration, holder declaration, defining node). A
+// reborrow keeps each possible ancestor alive, including the parent slice.
+// Only the current definition's rows are deduplicated. Later assignments
+// create fresh loan definitions even when they bind the same two names.
+fn flow_add_loan(rows: i64, owner: i64, holder: i64, issued: i64) {
+    if owner < 0 || holder < 0 || owner == holder { return }
+    let mut at = ivec_len(rows)
+    while at > 0 {
+        at -= 3
+        if ivec_get(rows, at + 2) != issued { break }
+        if ivec_get(rows, at) == owner { return }
+    }
+    let _owner = ivec_push(rows, owner)
+    let _holder = ivec_push(rows, holder)
+    let _issued = ivec_push(rows, issued)
+}
+
+fn flow_bind_slice(decl_scope: DeclScope, frame_scope: FrameScope, id: i64, ty: i64,
+                   value: String, previous: i64) {
+    if aggregate_kind(decl_scope, ty) != AGG_SLICE { return }
+    let graph = move_graph_of(frame_scope).move_flow
+    if graph == 0 { return }
+    let issued = ivec_get(graph, 3)
+    if issued < 0 { return }
+    let positions = local_table_of(frame_scope).var_positions
+    let holder = ivec_get(positions, id)
+    let node = ivec_get(ivec_get(graph, 0), issued)
+    if ivec_get(node, 0) != 3 || ivec_get(node, 1) != holder { return }
+    let rows = ivec_get(graph, 18)
+    let count = ivec_len(rows)
+    let mut loan = loan_facts_of(frame_scope).string_loans
+    while loan != 0 && loan != previous {
+        let owner = ivec_get(loan, 1)
+        if owner >= 0 && owner < var_count(frame_scope) && ivec_get(loan, 2) == holder {
+            flow_add_loan(rows, ivec_get(positions, owner), holder, issued)
+        }
+        loan = ivec_get(loan, 0)
+    }
+    let parent = operand_binding(frame_scope, value, false)
+    if parent < 0 || parent == id { return }
+    let parent_ty = var_type(local_table_of(frame_scope), parent)
+    if aggregate_kind(decl_scope, parent_ty) != AGG_SLICE { return }
+    let parent_pos = ivec_get(positions, parent)
+    if slice_is_mutable(decl_scope, parent_ty) { flow_add_loan(rows, parent_pos, holder, issued) }
+    let mut at = 0
+    while at < count {
+        if ivec_get(rows, at + 1) == parent_pos {
+            flow_add_loan(rows, ivec_get(rows, at), holder, issued)
+        }
+        at += 3
+    }
+}
+
+fn flow_check_live_loans(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope,
+                         request_scope: RequestScope, graph: i64, blocks: DomainVec[HirSourceBlock],
+                         edges: DomainVec[i64]) -> bool {
+    let rows = ivec_get(graph, 18)
+    if ivec_len(rows) == 0 { return true }
+    let nodes = ivec_get(graph, 0)
+    let events = DomainVec[HirLifetimeEvent].with_capacity(blocks.len())
+    let loans = DomainVec[HirLoan].with_capacity(ivec_len(rows) / 3)
+    defer events.drop()
+    defer loans.drop()
+    for i in 0..blocks.len() {
+        let node = ivec_get(nodes, i)
+        let op = ivec_get(node, 0)
+        let consume = op == 2 || op == 4
+        events.push(HirLifetimeEvent { binding: ivec_get(node, 1), defines: op == 3,
+            reads: op == 1 || consume || op == 8 || op == FLOW_OP_OWNER_WRITE,
+            invalidates: consume || op == FLOW_OP_OWNER_WRITE })
+    }
+    let mut at = 0
+    while at < ivec_len(rows) {
+        loans.push(HirLoan { owner: ivec_get(rows, at), holder: ivec_get(rows, at + 1), issued: ivec_get(rows, at + 2) })
+        at += 3
+    }
+    let result = check_live_loans(blocks, edges, events, loans)
+    if result.conflict >= 0 {
+        let conflict = ivec_get(nodes, result.conflict)
+        let witness = ivec_get(nodes, result.witness)
+        let position = ivec_get(conflict, 2)
+        let site = flow_source_anchor(input_scope, ivec_get(witness, 2))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, position, "E0712",
+            "cannot move or modify `" + token_text(token_buffer_of(input_scope), ivec_get(conflict, 1)) +
+            "` while its reborrow `" + token_text(token_buffer_of(input_scope), ivec_get(witness, 1)) +
+            "` is live on a path to line " + i64_text(site.line))
+    }
+    return result.complete
+}
+
 fn check_string_write(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, binding: i64, pos: i64) {
     let mut loan = loan_facts_of(frame_scope).string_loans
     while loan != 0 {
@@ -423,6 +515,11 @@ fn check_string_write(input_scope: InputScope, frame_scope: FrameScope, report_s
             return
         }
         loan = ivec_get(loan, 0)
+    }
+    let graph = move_graph_of(frame_scope).move_flow
+    if binding >= 0 && graph != 0 && ivec_len(ivec_get(graph, 18)) != 0 {
+        let owner = ivec_get(local_table_of(frame_scope).var_positions, binding)
+        flow_step(frame_scope, flow_node(graph, FLOW_OP_OWNER_WRITE, owner, pos))
     }
 }
 
@@ -999,8 +1096,8 @@ fn flow_reason_mask(reason: i64) -> i64 {
 
 // A flat adjacency projection avoids allocating an entire HirCfg per body.
 // Validate linked edge references before walking them, including cycles.
-fn flow_body_snapshot(input_scope: InputScope, frame_scope: FrameScope, effect: BodyEffectNode,
-                      graph: i64) -> Option[HirBodySnapshot] {
+fn flow_body_snapshot(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope,
+                      request_scope: RequestScope, effect: BodyEffectNode, graph: i64) -> Option[HirBodySnapshot] {
     let declaration = flow_source_anchor(input_scope, effect.pos)
     if declaration.line <= 0 { return None }
     let nodes = ivec_get(graph, 0)
@@ -1015,7 +1112,7 @@ fn flow_body_snapshot(input_scope: InputScope, frame_scope: FrameScope, effect: 
         let op = ivec_get(node, 0)
         let cleanup = op == 5 || op == 12
         let lint_only = op >= LINT_FLOW_STMT && op <= LINT_FLOW_STRING_GROW
-        let gap = op == FLOW_OP_CLEANUP_GAP || op < 0 || (op > FLOW_OP_DROP_REPLACE && !lint_only)
+        let gap = op == FLOW_OP_CLEANUP_GAP || op < 0 || (op > FLOW_OP_OWNER_WRITE && !lint_only)
         let mut mask = -1
         if cleanup {
             if ivec_len(node) < 5 || ivec_get(node, 1) == 0 { return None }
@@ -1033,6 +1130,7 @@ fn flow_body_snapshot(input_scope: InputScope, frame_scope: FrameScope, effect: 
         blocks.push(HirSourceBlock { successor_end: edges.len(), cleanup: cleanup, cleanup_mask: mask, gap: gap, anchor: anchor })
     }
     if consumed != ivec_len(links) { return None }
+    if !flow_check_live_loans(input_scope, frame_scope, report_scope, request_scope, graph, blocks, edges) { return None }
     let captures = if effect.closure_body { ivec_len(closure_frame_of(frame_scope).closure_captures) } else { 0 }
     return snapshot_source_cfg(package_name(input_scope, effect.pos), effect.body_name, declaration,
         effect.closure_body, captures, ivec_get(graph, 16) != 0, blocks, edges)
@@ -1043,7 +1141,11 @@ fn flow_publish_body(input_scope: InputScope, frame_scope: FrameScope, report_sc
     let scope = body_frame_of(frame_scope).effect_scope
     if scope == 0 || diagnostic_scope_of(report_scope).suppress_diagnostics != 0 { return }
     let mut effect = st_effect_nodes(frame_scope).index_get(scope - 1)
-    effect.source_body = flow_body_snapshot(input_scope, frame_scope, effect, graph)
+    effect.source_body = flow_body_snapshot(input_scope, frame_scope, report_scope, request_scope, effect, graph)
+    if effect.source_body.is_none() && ivec_len(ivec_get(graph, 18)) != 0 && error_count(report_scope) == 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, effect.pos, "E0712",
+            "cannot establish slice reborrow validity from incomplete source flow")
+    }
     // During migration, require independent agreement before exporting a mask.
     if build_plan_of(request_scope).collect_bmeta_cleanup != 0 {
         if let Some(body) = effect.source_body {

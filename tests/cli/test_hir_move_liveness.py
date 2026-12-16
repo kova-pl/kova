@@ -67,3 +67,60 @@ class MoveLivenessTests(unittest.TestCase):
         body += "fn main() { consume(true); consume(false) }\n"
         self.invoke("run", body)
         self.invoke("check", body.replace("move values.first", "move values.second"), "E0208")
+
+    def test_reborrow_freezes_parent_until_reachable_use(self):
+        for closure in (False, True):
+            with self.subTest(closure=closure):
+                head = "import std.collections.{Vec}\nfn main() {\n"
+                tail = "}\n"
+                if closure:
+                    head += "let work: fn(i64) -> i64 = |seed: i64| {\n"
+                    tail = "return seed\n}\nassert_eq(work(7), 7)\n}\n"
+                start = head + """
+    let mut owner = Vec[i64].new()
+    owner.push(42)
+    let mut parent = owner.as_mut_slice()
+    let child = parent
+"""
+                use = "assert_eq(child[0], 42)\n"
+                write = "parent[0] = 7\n"
+                self.invoke("run", start + use + write + tail)
+                self.invoke("check", start + write + use + tail, "E0712")
+                self.invoke("check", start + "let nested = child\n" + write +
+                            "assert_eq(nested[0], 42)\n" + tail, "E0712")
+                self.invoke("check", start + "defer { " + use + " }\n" + write + tail, "E0712")
+
+    def test_reborrow_branch_and_loop(self):
+        source = """import std.collections.{Vec}
+fn change(flag: bool) {
+    let mut owner = Vec[i64].new()
+    owner.push(42)
+    let mut parent = owner.as_mut_slice()
+    let child = parent
+    if flag { parent[0] = 7 } else { assert_eq(child[0], 42) }
+}
+fn main() { change(true); change(false) }
+"""
+        self.invoke("run", source)
+        self.invoke("check", source.replace("else {", "\n    {"), "E0712")
+        self.invoke("check", source.replace(
+            "if flag { parent[0] = 7 } else { assert_eq(child[0], 42) }",
+            "for i in 0..2 { assert_eq(child[0], 42); parent[0] = i }"
+        ), "E0712")
+
+    def test_overwriting_holder_kills_only_the_old_definition(self):
+        source = """fn change(parent: []mut i64, other: []mut i64) {
+    let mut child = parent
+    assert_eq(child[0], 42)
+    child = other
+    parent[0] = 7
+    assert_eq(child[0], 17)
+}
+fn main() {
+    let a: []mut i64 = [42]
+    let b: []mut i64 = [17]
+    change(a, b)
+}
+"""
+        self.invoke("run", source)
+        self.invoke("check", source.replace("parent[0] = 7", "other[0] = 7"), "E0712")
