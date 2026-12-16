@@ -119,6 +119,43 @@ fn main() -> i64 {
 """
 
 
+ARENA_PROVIDER = """package provider
+import std.mem.{ArenaMgr}
+
+pub struct ResultRow { pub arena: ArenaMgr, pub copied: i64 }
+pub trait Source {
+    type Item;
+    fn read(self) -> Self.Item
+    fn tag(self) -> i64
+}
+struct Worker { arena: ArenaMgr }
+impl Source for Worker {
+    type Item = ResultRow;
+    fn read(self) -> Self.Item {
+        return ResultRow { arena: self.arena, copied: self.arena.limit_bytes() }
+    }
+    fn tag(self) -> i64 { return 42 }
+}
+pub fn bind(a: ArenaMgr) -> dyn Source[Item = ResultRow] {
+    return Worker { arena: a }
+}
+"""
+
+ARENA_CLIENT = """package client
+import provider.{ResultRow, Source, bind}
+import std.mem.{ArenaMgr, ByteSize}
+fn main() -> i64 {
+    let arena = ArenaMgr.create(ByteSize.b(42))
+    let object = bind(arena)
+    let row = object.read()
+    let n = row.copied
+    assert_eq(row.arena.limit_bytes(), n)
+    arena.destroy()
+    return n
+}
+"""
+
+
 class DynClients(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -250,6 +287,29 @@ pub fn make() -> dyn Source[Item = i64] {
         self.provider.write_text(WIDE)
         self.native(["2 17 25"])
         self.assertEqual(self.client.read_text(), CLIENT)
+
+    def test_domain_survives_erasure_and_associated_output(self):
+        self.provider.write_text(ARENA_PROVIDER)
+        self.client.write_text(ARENA_CLIENT)
+        self.native([])
+        # The object and then its returned field depend on caller storage.
+        # A copied integer has no such lifetime requirement.
+        for operation in ("let row = object.read()", "assert_eq(row.arena.limit_bytes(), n)"):
+            source = ARENA_CLIENT.replace("    arena.destroy()\n", "").replace(
+                "    " + operation, "    arena.destroy()\n    " + operation)
+            self.client.write_text(source)
+            for phase in ("check", "build"):
+                with self.subTest(operation=operation, phase=phase):
+                    self.exe.unlink(missing_ok=True)
+                    options = ("-o", self.exe) if phase == "build" else ()
+                    failure = self.invoke(KOVA, phase, self.client, "--format=json", *options, expected=1)
+                    result = json.loads(failure.stdout)
+                    report = result["targets"][0] if phase == "check" else result
+                    diagnostics = report["diagnostics"]
+                    self.assertEqual({row["code"] for row in diagnostics}, {"E0707"}, diagnostics)
+                    self.assertTrue(any(operation in source.splitlines()[row["line"] - 1]
+                                        for row in diagnostics), diagnostics)
+                    self.assertFalse(self.exe.exists())
 
     def test_incompatible_method_metadata_rejected_before_codegen(self):
         self.provider.write_text(COMPACT)
