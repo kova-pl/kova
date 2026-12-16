@@ -442,6 +442,15 @@ class GenBackendRspStaticTests(unittest.TestCase):
         self.assertEqual([arg for flag, arg in zip(args, args[1:]) if flag == "-unexported_symbol"],
                          list(masks))
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX link.txt fixture")
+    def test_seed_udp_shims_are_omitted_from_production_link_inputs(self):
+        self.write_link_txt("seed_udp_stubs.c.o bootstrap/seed_udp_stubs.c.obj keep.c.o")
+        subprocess.run([sys.executable, "-B", str(GEN_RSP), str(self.build), "false"],
+                       capture_output=True, check=True)
+        args = (self.build / "keel_backend_libs.rsp").read_text(encoding="utf-8")
+        self.assertIn("keep.c.o", args)
+        self.assertNotIn("seed_udp_stubs", args)
+
     def test_linux_static_replaces_shared_libs_and_strips_rpath_and_stack_flag(self):
         if sys.platform == "win32":
             self.skipTest("POSIX link.txt fixture")
