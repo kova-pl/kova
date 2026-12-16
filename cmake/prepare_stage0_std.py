@@ -97,14 +97,35 @@ def seed_project_storage(text):
                   lambda m: SEED_MANIFEST_NAMES.get(m[0], m[0]), text)
 
 
+def seed_storage_seal(text):
+    # The pinned Vec owns its private buffer header in std.collections. Compile
+    # the very same synchronous hash code alongside it in the temporary seed
+    # tree. Do not export a data pointer or change the installed library.
+    first = text.index('@cfg(target_os: "windows")\nextern "C" fn BCryptHash')
+    wasm = text.index('@cfg(target_family: "wasm")', first)
+    shared = text.index("pub fn domain_sha256(", wasm)
+    native = text[first:wasm] + text[shared:]
+    return seed_compiler_source("compiler_seal.kova", (
+        "package std.collections\n\nimport collections\nimport std.bytes.{Bytes}\n\n"
+        + native.replace("domain_contiguous_stride[", "contiguous_stride[")
+    ))
+
+
 def seed_domain_storage(text):
     # Only the pinned compiler recognizes the old collection names for
     # evacuation. Its archived Vec and maps have the same header ABI.
     # Preserve diagnostic strings, emitted source, and HIR name comparisons.
     if "Domain" not in text or "package compiler.storage" in text.splitlines():
         return text
-    text = re.sub(r"(?m)^import stage1\.storage\.bytes\.\{DomainBytes(?:, domain_byte_string)?\}$",
-                  "import std.bytes.{Bytes}", text)
+    def bytes_import(match):
+        names = [n.strip() for n in match[1].split(",")]
+        seal = [n for n in names if n not in ("DomainBytes", "domain_byte_string")]
+        imports = ["import std.bytes.{Bytes}"] if "DomainBytes" in names else []
+        if seal:
+            imports.append("import std.collections.compiler_seal.{" + ", ".join(seal) + "}")
+        return "\n".join(imports)
+
+    text = re.sub(r"(?m)^import stage1\.storage\.bytes\.\{([^}]+)\}$", bytes_import, text)
     text = text.replace("domain_byte_string(", "ByteString.from_bytes(")
     names = {"DomainVec": "Vec", "DomainMap": "HashMap", "DomainSet": "HashSet", "DomainBytes": "Bytes"}
     text = re.sub(r"(?m)^import stage1\.storage\.(?:vec|map)\.\{", "import std.collections.{", text)
@@ -287,6 +308,9 @@ def main():
     compiler = args.destination / "compiler"
     shutil.copytree(args.source / "compiler", compiler)
     if args.portable_seed:
+        storage = compiler / "storage" / "bytes.kova"
+        seal = args.destination / "std" / "collections" / "compiler_seal.kova"
+        seal.write_text(seed_storage_seal(storage.read_text(encoding="utf-8")), encoding="utf-8")
         for path in compiler.rglob("*.kova"):
             source = path.read_text(encoding="utf-8")
             compatible = seed_compiler_source(path.name, source)

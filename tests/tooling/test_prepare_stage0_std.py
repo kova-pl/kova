@@ -105,3 +105,19 @@ def test_seed_uses_bounded_lz4_handle_calls():
     assert "lz4_block_decompress_into(out, data, STATE_SCHEMA_HEADER_BYTES, data.len()" in adapted
     assert "limits.max_output_bytes = decoded" in adapted
     assert "if out.len() != decoded" in adapted
+
+
+def test_portable_seed_reuses_storage_seals_without_exposing_buffer_addresses():
+    helpers = runpy.run_path(str(SCRIPT))
+    compiler = SCRIPT.parents[1] / "compiler"
+    seal = helpers["seed_storage_seal"]((compiler / "storage/bytes.kova").read_text())
+    assert "package std.collections" in seal
+    assert "keel_typed_buf_data(rows.handle)" in seal
+    assert "contiguous_stride[T]()" in seal
+    assert "target_family:" not in seal
+    assert "Domain" not in seal
+    for path in (compiler / "host_cache_accel.kova", compiler / "pir/pir_model.kova"):
+        adapted = helpers["seed_compiler_source"](path.name, path.read_text())
+        assert "import stage1.storage.bytes" not in adapted
+        assert "import std.collections.compiler_seal.{" in adapted
+        assert "import std.bytes.{Bytes}" in adapted
