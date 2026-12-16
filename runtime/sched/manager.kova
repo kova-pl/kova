@@ -18,6 +18,7 @@ const M_MAX_TASKS: usize = 40
 const M_ISOLATED: usize = 48
 const M_SHUTDOWN: usize = 49
 const M_DRAINING: usize = 50
+const M_PUMP_SL: usize = 51
 const M_OWNER: usize = 56
 const M_ID: usize = 64
 const M_NEXT: usize = 72
@@ -64,6 +65,8 @@ extern "C" fn keel_os_mutex_lock(gate: usize)
 extern "C" fn keel_os_mutex_unlock(gate: usize)
 extern "C" fn keel_os_mutex_destroy(gate: usize)
 extern "C" fn keel_ws_sched_create(workers: usize, max_tasks: usize) -> usize
+extern "C" fn kova_local_sched_step(sched: usize) -> i32
+extern "C" fn kova_sl_local_step(sched: usize) -> i32
 extern "C" fn keel_local_sched_create(max_tasks: usize) -> usize
 extern "C" fn keel_ws_sched_destroy(sched: usize)
 extern "C" fn keel_local_sched_destroy(sched: usize)
@@ -342,6 +345,36 @@ fn manager_join(handle: i64, deadline: i64) -> i64 {
         if (deadline > 0 && manager_now() >= deadline) || slice == deadline { return 0 }
     }
     return 0
+}
+
+fn manager_step(manager: usize, stackless: bool) -> i32 {
+    if stackless { return unsafe { kova_sl_local_step(manager_stackless(manager)) } }
+    return unsafe { kova_local_sched_step(manager_sched(manager)) }
+}
+
+// Remember the next lane across calls, including hosts with a one-step budget.
+@export("keel_vthread_pump")
+fn manager_pump(handle: i64, limit: i64) -> i64 {
+    let manager = manager_acquire(handle)
+    if manager == 0 { return -1 }
+    defer manager_release(manager)
+    if limit < 0 || manager_isolated(manager) || !manager_can_drain(manager) { return -1 }
+    manager_write[bool](manager, M_DRAINING, true)
+    defer manager_write[bool](manager, M_DRAINING, false)
+    let mut steps: i64 = 0
+    while steps < limit {
+        let mut lane = manager_read[bool](manager, M_PUMP_SL)
+        let mut status = manager_step(manager, lane)
+        if status == 0 {
+            lane = !lane
+            status = manager_step(manager, lane)
+        }
+        if status < 0 { return -1 }
+        if status == 0 { break }
+        manager_write[bool](manager, M_PUMP_SL, !lane)
+        steps += 1
+    }
+    return steps
 }
 
 @export("keel_vthread_offload_cpu")

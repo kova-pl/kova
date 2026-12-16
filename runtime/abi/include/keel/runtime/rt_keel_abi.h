@@ -59,6 +59,7 @@ int64_t keel_vthread_spawn_stackless(int64_t manager, keel_sl_entry_fn_t entry, 
  * timeout or an invalid caller. The deadline is absolute monotonic time in
  * nanoseconds, or zero for an indefinite wait. The local manager's owner
  * drives its tasks by joining. Call join and destroy outside managed work. */
+int64_t keel_vthread_pump(int64_t manager, int64_t limit);
 int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_spawned(int64_t manager);
 int64_t keel_vthread_completed(int64_t manager);
