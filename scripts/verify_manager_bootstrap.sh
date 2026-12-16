@@ -23,9 +23,9 @@ export KOVA_BIN="$build/kova" KOVA="$build/kova"
 python3 -m pytest -q --tb=short \
     tests/cli/test_{affine_branch_tail,arena_escape_and_budget_lint,arena_retirements}.py \
     tests/cli/test_{cacheable_quota,check_json_arena_release,compiler_domain_storage}.py \
-    tests/cli/test_{copy_string,domain_boundaries,domain_sources,kir_declaration_return}.py \
-    tests/cli/test_{manager_parity,scoped_arena}.py \
+    tests/cli/test_{copy_string,domain_boundaries,domain_renewal,domain_sources,kir_declaration_return}.py \
+    tests/cli/test_{gated_send,generic_derive,manager_parity,scoped_arena}.py \
     tests/cli/test_progressive_lint_phase1.py::ProgressiveLintTests::test_agent_denies_unbounded_arena_constructors
 # Verify the resulting compiler itself, independently of the producer.
 KOVA_BIN="$build/kova-stage3" KOVA="$build/kova-stage3" \
-    python3 -m pytest -q --tb=short tests/cli/test_manager_parity.py
+    python3 -m pytest -q --tb=short tests/cli/test_{manager_parity,domain_renewal}.py
