@@ -348,6 +348,48 @@ pub fn make() -> dyn Source[Item = i64] {
                              "drop 1", f"drained {row}", "drop 2"],
                             "--coro-mode=stackless", f"--opt={level}")
 
+    def test_sdk_policy_may_alias_only_nonowning_receivers(self):
+        source = """import std.mem.{MemPolicy}
+
+struct Policy { limit: i64 }
+impl MemPolicy for Policy {
+    pub fn admit(self, size: i64, align: i64) -> bool { return size <= self.limit }
+    pub fn record(self, size: i64, align: i64, success: bool) {}
+}
+fn main() -> i64 {
+    let policy: dyn MemPolicy = Policy { limit: 42 }
+    let alias = policy
+    assert(alias.admit(42, 1))
+    assert(!policy.admit(43, 1))
+    return 42
+}
+"""
+        self.client.write_text(source)
+        self.native([])
+        owned = source.replace("struct Policy", "@unique\nstruct Policy").replace(
+            "impl MemPolicy", "impl Drop for Policy { fn drop(move self) {} }\nimpl MemPolicy")
+        nested = source.replace("struct Policy { limit: i64 }", """@unique
+struct Permit { n: i64 }
+impl Drop for Permit { fn drop(move self) {} }
+struct Policy[T] { limit: i64, permit: T }""").replace(
+            "impl MemPolicy for Policy", "impl[T] MemPolicy for Policy[T]").replace(
+            "Policy { limit: 42 }", "Policy[Permit] { limit: 42, permit: Permit { n: 7 } }")
+        self.exe.unlink()
+        for label, program in (("direct", owned), ("nested", nested)):
+            self.client.write_text(program)
+            for phase in ("check", "build"):
+                with self.subTest(shape=label, phase=phase):
+                    options = ("-o", self.exe) if phase == "build" else ()
+                    failure = self.invoke(KOVA, phase, self.client, *options, expected=1)
+                    self.assertIn("E0881", failure.stderr)
+                    if label == "direct":
+                        self.assertIn("NoDrop", failure.stderr)
+                    else:
+                        line = next(i for i, text in enumerate(program.splitlines(), 1)
+                                    if "let policy: dyn MemPolicy" in text)
+                        self.assertIn(f"client.kova:{line}:", failure.stderr)
+                    self.assertFalse(self.exe.exists())
+
     def test_incompatible_method_metadata_rejected_before_codegen(self):
         self.provider.write_text(COMPACT)
         baseline = self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout
