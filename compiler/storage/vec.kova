@@ -1,0 +1,343 @@
+//! Compiler storage for copyable rows. The containing domain owns the buffer.
+//! Copying a DomainVec copies only its stable header address. Never retain a
+//! data pointer across growth or a handle across destruction of its domain.
+//! The *_owned escape hatches allocate detached storage. A designated owner
+//! must destroy that storage exactly once after all borrowed handles retire.
+package compiler.storage
+
+import storage
+import std.collections.{CollectionErrorKind, CapacityRejected, ReplaceRejected}
+
+extern "C" fn keel_typed_buf_clone_owned(buffer: DomainBuffer) -> DomainBuffer
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_check_unpinned(buffer: DomainBuffer) -> void
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_begin(buffer: DomainBuffer) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_end(buffer: DomainBuffer) -> void
+
+pub struct DomainVec[T] {
+    handle: DomainBuffer,
+}
+
+impl[T] DomainVec[T] {
+    @no_suspend
+    pub fn new() -> DomainVec[T] {
+        return DomainVec[T].with_capacity(0)
+    }
+
+    @no_suspend
+    pub fn create() -> DomainVec[T] { return DomainVec[T].new() }
+
+    @no_suspend
+    pub fn with_capacity(capacity: i64) -> DomainVec[T] {
+        assert_eq(if capacity >= 0 { 1 } else { 0 }, 1)
+        return DomainVec[T] {
+            handle: domain_typed_buffer_create(domain_contiguous_stride[T](), domain_contiguous_align[T](), capacity),
+        }
+    }
+
+    pub fn try_with_capacity(capacity: i64) -> Result[DomainVec[T], CollectionErrorKind] {
+        if capacity < 0 {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        let handle = unsafe { keel_typed_buf_create(domain_contiguous_stride[T](), domain_contiguous_align[T](), capacity) }
+        if handle == 0 {
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
+        return Ok(DomainVec[T] { handle: handle })
+    }
+
+    pub fn try_owned_with_capacity(capacity: i64) -> Option[DomainVec[T]] {
+        if capacity < 0 { return None }
+        let handle = unsafe { keel_typed_buf_create_owned(domain_contiguous_stride[T](), domain_contiguous_align[T](), capacity) }
+        if handle == 0 { return None }
+        return Some(DomainVec[T] { handle: handle })
+    }
+
+    pub fn try_clone_owned(self) -> Option[DomainVec[T]] {
+        let handle = unsafe { keel_typed_buf_clone_owned(self.handle) }
+        if handle == 0 { return None }
+        return Some(DomainVec[T] { handle: handle })
+    }
+
+    @no_suspend
+    @no_alloc
+    pub fn len(self) -> i64 {
+        return unsafe { keel_typed_buf_len(self.handle) }
+    }
+
+    @no_suspend
+    @no_alloc
+    pub fn capacity(self) -> i64 {
+        return unsafe { keel_typed_buf_cap(self.handle) }
+    }
+
+    @no_suspend
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+
+    @no_suspend
+    pub fn reserve(self, needed: i64) -> void {
+        self.check_unpinned()
+        assert_eq(if needed >= 0 { 1 } else { 0 }, 1)
+        domain_typed_buffer_reserve(self.handle, needed)
+    }
+
+    pub fn try_reserve(self, needed: i64) -> bool {
+        self.check_unpinned()
+        return unsafe { keel_typed_buf_reserve(self.handle, needed) } != 0
+    }
+
+    @no_suspend
+    @no_alloc
+    fn read(self, index: i64) -> T {
+        return unsafe { ptr_load[T](keel_typed_buf_data(self.handle), index) }
+    }
+
+    @no_suspend
+    @no_alloc
+    fn check_unpinned(self) -> void {
+        unsafe { keel_typed_buf_check_unpinned(self.handle) }
+    }
+
+    @no_suspend
+    @no_alloc
+    fn write(self, index: i64, value: T) -> void {
+        unsafe { ptr_store[T](keel_typed_buf_data(self.handle), index, value) }
+    }
+
+    @no_suspend
+    pub fn push(self, value: T) -> void {
+        self.try_push(value) catch { assert_msg(false, "cannot grow DomainVec") }
+    }
+
+    @no_suspend
+    pub fn try_push(self, value: T) -> Result[void, CapacityRejected[T]] {
+        self.check_unpinned()
+        let index = self.len()
+        let cap = self.capacity()
+        if index >= cap {
+            if index == 9223372036854775807 {
+                return Err(CapacityRejected[T] { kind: CollectionErrorKind.CapacityExceeded, value: value })
+            }
+            let next = if cap == 0 { 8 } else {
+                if cap > 4611686018427387903 { index + 1 } else { cap * 2 }
+            }
+            if unsafe { keel_typed_buf_reserve(self.handle, next) } == 0 {
+                return Err(CapacityRejected[T] {
+                    kind: CollectionErrorKind.AllocationFailed,
+                    value: value,
+                })
+            }
+        }
+        self.write(index, value)
+        unsafe { keel_typed_buf_set_len(self.handle, index + 1) }
+        return Ok(void)
+    }
+
+    pub fn replace(self, index: i64, value: T) -> Result[T, ReplaceRejected[T]] {
+        self.check_unpinned()
+        if !self.contains_index(index) {
+            return Err(ReplaceRejected[T] {
+                kind: CollectionErrorKind.IndexOutOfRange,
+                value: value,
+            })
+        }
+        let previous = self.read(index)
+        self.write(index, value)
+        return Ok(previous)
+    }
+
+    pub fn pop(self) -> Option[T] {
+        self.check_unpinned()
+        let len = self.len()
+        if len == 0 { return None }
+        let value = self.read(len - 1)
+        unsafe { keel_typed_buf_set_len(self.handle, len - 1) }
+        return Some(value)
+    }
+
+    pub fn first(self) -> Option[T] {
+        return self.get(0)
+    }
+
+    pub fn last(self) -> Option[T] {
+        return self.get(self.len() - 1)
+    }
+
+    pub fn remove(self, index: i64) -> Option[T] {
+        self.check_unpinned()
+        let count = self.len()
+        if index < 0 || index >= count { return None }
+        let value = self.read(index)
+        let mut cursor = index
+        while cursor + 1 < count {
+            self.write(cursor, self.read(cursor + 1))
+            cursor += 1
+        }
+        unsafe { keel_typed_buf_set_len(self.handle, count - 1) }
+        return Some(value)
+    }
+
+    pub fn swap_remove(self, index: i64) -> Option[T] {
+        self.check_unpinned()
+        let count = self.len()
+        if index < 0 || index >= count { return None }
+        let value = self.read(index)
+        let last = count - 1
+        if index != last {
+            self.write(index, self.read(last))
+        }
+        unsafe { keel_typed_buf_set_len(self.handle, last) }
+        return Some(value)
+    }
+
+    pub fn reverse(self) -> void {
+        self.check_unpinned()
+        let count = self.len()
+        let mut left = 0
+        let mut right = count - 1
+        while left < right {
+            let value = self.read(left)
+            self.write(left, self.read(right))
+            self.write(right, value)
+            left += 1
+            right -= 1
+        }
+    }
+
+    pub fn extend(self, other: DomainVec[T]) -> void {
+        self.check_unpinned()
+        let count = other.len()
+        let mut index = 0
+        while index < count {
+            self.push(other.read(index))
+            index += 1
+        }
+    }
+
+    pub fn clone(self) -> DomainVec[T] {
+        let output = DomainVec[T].with_capacity(self.len())
+        output.extend(self)
+        return output
+    }
+
+    @effects_of(less)
+    pub fn sort_by(self, less: fn(T, T) -> bool) -> void {
+        self.check_unpinned()
+        let count = self.len()
+        if count < 2 { return }
+        // The comparator can call back into the compiler through another
+        // handle. Pin against alias writes while the private sift writes run.
+        unsafe { keel_typed_buf_iter_begin(self.handle) }
+        defer unsafe { keel_typed_buf_iter_end(self.handle) }
+        let mut root = count / 2
+        while root > 0 {
+            root -= 1
+            self.sift_down(root, count, less)
+        }
+        let mut end = count - 1
+        while end > 0 {
+            let value = self.read(0)
+            self.write(0, self.read(end))
+            self.write(end, value)
+            self.sift_down(0, end, less)
+            end -= 1
+        }
+    }
+
+    @effects_of(less)
+    pub fn sort_by_no_suspend(self, less: @no_suspend fn(T, T) -> bool) -> void {
+        self.sort_by(less)
+    }
+
+    @effects_of(less)
+    fn sift_down(self, root: i64, end: i64, less: fn(T, T) -> bool) -> void {
+        let mut parent = root
+        while parent * 2 + 1 < end {
+            let mut child = parent * 2 + 1
+            let mut child_value = self.read(child)
+            let right = child + 1
+            if right < end {
+                let right_value = self.read(right)
+                if less(child_value, right_value) {
+                    child = right
+                    child_value = right_value
+                }
+            }
+            let parent_value = self.read(parent)
+            if !less(parent_value, child_value) {
+                return
+            }
+            self.write(parent, child_value)
+            self.write(child, parent_value)
+            parent = child
+        }
+    }
+
+    @no_suspend
+    @no_alloc
+    fn contains_index(self, index: i64) -> bool {
+        // A negative index becomes larger than any valid length.
+        return builtin.bitcast[u64](index) < builtin.bitcast[u64](self.len())
+    }
+
+    @no_suspend
+    pub fn get(self, index: i64) -> Option[T] {
+        if !self.contains_index(index) { return None }
+        return Some(self.read(index))
+    }
+
+    @no_suspend
+    pub fn set(self, index: i64, value: T) -> bool {
+        self.check_unpinned()
+        if !self.contains_index(index) { return false }
+        self.write(index, value)
+        return true
+    }
+
+    @no_suspend
+    pub fn clear(self) -> void {
+        self.check_unpinned()
+        unsafe { keel_typed_buf_clear(self.handle) }
+    }
+
+    pub fn destroy(self) -> void {
+        self.check_unpinned()
+        unsafe { keel_typed_buf_destroy(self.handle) }
+    }
+
+    pub fn drop(self) -> void { self.destroy() }
+
+    @no_suspend
+    @no_alloc
+    pub fn index_get(self, index: i64) -> T {
+        return self.iter_get(index)
+    }
+
+    @no_suspend
+    pub fn index_set(mut self, index: i64, value: T) -> void {
+        self.check_unpinned()
+        if !self.contains_index(index) {
+            assert_msg(false, "DomainVec index out of bounds")
+            return
+        }
+        self.write(index, value)
+    }
+
+    pub fn iter_len(self) -> i64 { return self.len() }
+
+    @no_suspend
+    @no_alloc
+    pub fn iter_get(self, index: i64) -> T {
+        if !self.contains_index(index) {
+            assert_msg(false, "DomainVec index out of bounds")
+        }
+        return self.read(index)
+    }
+}
