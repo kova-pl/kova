@@ -13,7 +13,7 @@ fn demand[U: """ + constraint + """](move value: U) -> U { return move value }
         source = prefix + f"fn unused[{parameter}]({argument}: {ty}) {{ {body} }}\n"
         source += "fn main() -> i64 { return 42 }\n"
         yield Case(name + ("_proved" if valid else "_missing"), source,
-                   None if valid else ("demand", "E0913.*" + constraint))
+                   None if valid else ("demand", "E0913.*requires bound.*" + constraint))
 
 
 def cases():
@@ -51,6 +51,13 @@ fn unused[T: Copy](value: T) {
 fn main() -> i64 { return 42 }
 """)
     yield from pair("tuple_field", "", "let y = demand((x, 0))")
+    for mode, requirement, proved in (("mut", "Send + Sync", False), ("frozen", "Send", False),
+                                      ("frozen", "Sync", True)):
+        yield Case("ref_" + mode + "_" + requirement.split()[0], """
+fn demand[T: Send](move value: T) -> T { return move value }
+fn unused[U: """ + requirement + """](move x: ref """ + mode + """ U) { let y = demand(move x) }
+fn main() -> i64 { return 42 }
+""", None if proved else ("demand(move x)", "E0913.*requires bound.*Send"))
     yield Case("unbound_method", """
 fn unused[A](x: A) -> i64 { return x.read() }
 fn main() -> i64 { return 42 }
