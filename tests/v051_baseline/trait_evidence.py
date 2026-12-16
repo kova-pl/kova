@@ -154,6 +154,14 @@ fn main() -> i64 { return accept(VALUE) }
             self.check(program.replace("VALUE", value))
             self.check(program.replace("VALUE", value.replace("i64", "bool").replace("42", "true")), "E0210")
 
+    def test_unused_unknown_bound(self):
+        for declaration in (
+            "impl[T: Missing] Read for Wrapper[T] {}",
+            "fn unused[T: Read + Missing](x: T) -> i64 { return 42 }",
+        ):
+            self.check("trait Read {}\nstruct Wrapper[T] { x: T }\n" + declaration +
+                       "\nfn main() -> i64 { return 42 }\n", "E0210")
+
     def test_cycle_not_evidence(self):
         self.check(CONDITIONAL + """
 trait Cycle { type Item: Cycle }
