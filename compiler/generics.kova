@@ -495,7 +495,7 @@ fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame
                 let template = lookup_function_template(specialization_queue_of(decl_scope), target)
                 if template != 0 {
                     let args = generic_call_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, template, pos, open, false)
-                    if has_unresolved_type_arguments(args) { return -1 }
+                    if args == 0 || has_unresolved_type_arguments(args) { return -1 }
                     ty = resolve_signature_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(ivec_get(template, 3), 5), ivec_get(template, 1), args)
                 } else {
                     let id = lookup_fn(decl_table_of(decl_scope), target)
@@ -566,7 +566,8 @@ fn generic_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_
     let args = empty_type_arguments(formals)
     if open > pos + 1 {
         let explicit = generic_explicit_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, pos + 1, formals)
-        if check && ivec_len(explicit) != ivec_len(formals) {
+        if ivec_len(explicit) != ivec_len(formals) {
+            if !check { return 0 }
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "wrong number of explicit type arguments")
             return 0
         }
@@ -580,6 +581,9 @@ fn generic_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_
         if end <= argument { break }
         let actual = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, argument, end)
         let source = ivec_get(sources, index)
+        // A nested call cannot supply its declared result as evidence
+        // until its operand bindings have succeeded.
+        if !check && actual < 0 { return 0 }
         if check && source >= 0 {
             let formal = generic_definition_type(input_scope, formals, generic_definition_type_atom(input_scope, source))
             if actual < 0 && bounded_type_parameter(input_scope, formal) {
@@ -593,9 +597,11 @@ fn generic_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_
             let found = ivec_get(inferred, i)
             let previous = ivec_get(args, i)
             if previous < 0 { ivec_set(args, i, found) }
-            else if check && found >= 0 && found != previous &&
-                (is_impl_pattern(decl_scope, found) || is_impl_pattern(decl_scope, previous) ||
-                 has_trait_projection(decl_scope, found) || has_trait_projection(decl_scope, previous)) {
+            else if found >= 0 && !assignable(decl_scope, previous, found) {
+                let literal = ivec_get(token_buffer_of(input_scope).tok_kinds, argument)
+                if argument + 1 == end && ((literal == TOK_INT && is_integer_type(previous)) ||
+                    (literal == TOK_FLOAT && is_float_type(previous))) { continue }
+                if !check { return 0 }
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, argument, "E0202", "conflicting generic arguments for `" + token_text(token_buffer_of(input_scope), ivec_get(formals, i)) + "`")
                 return 0
             }

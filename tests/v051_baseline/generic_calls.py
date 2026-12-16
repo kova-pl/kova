@@ -33,6 +33,14 @@ fn demand[T: Copy](value: T) -> T { return value }
 fn unused[A: Copy, B](left: A, right: B) { let v = demand[A](if true { left } else { right }) }
 fn main() -> i64 { return 42 }
 """, ("demand[A]", "E0913.*bound"))
+    for name, expr in (("substitution", "identity[B](x)"), ("repeated", "pick(y, x)")):
+        yield Case("nested_conflict_" + name, """
+fn demand[T: Copy](value: T) -> T { return value }
+fn identity[T](value: T) -> T { return value }
+fn pick[T](a: T, b: T) -> T { return a }
+fn unused[A, B: Copy](x: A, y: B) { let out = demand(""" + expr + """) }
+fn main() -> i64 { return 42 }
+""", ("let out = demand", "E0913.*Copy"))
     yield Case("unbound_method", """
 fn unused[A](x: A) -> i64 { return x.read() }
 fn main() -> i64 { return 42 }
