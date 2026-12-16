@@ -277,8 +277,15 @@ fn manager_stats_stackless(sl: usize, global: bool) -> SlStats {
 }
 
 fn manager_drained(manager: usize, sl: usize, deadline: i64) -> bool {
+    // The first local lane can consume the entire slice waiting for work
+    // from the second. Rotate priority so join and destroy make progress.
+    let local = !manager_isolated(manager)
+    let sl_first = local && manager_read[bool](manager, M_PUMP_SL)
+    if local { manager_write[bool](manager, M_PUMP_SL, !sl_first) }
+    let mut stackless_idle = false
+    if sl_first { stackless_idle = unsafe { keel_sl_sched_wait_idle(sl, deadline) } != 0 }
     let stackful_idle = manager_wait_stackful(manager, deadline)
-    let stackless_idle = unsafe { keel_sl_sched_wait_idle(sl, deadline) } != 0
+    if !sl_first { stackless_idle = unsafe { keel_sl_sched_wait_idle(sl, deadline) } != 0 }
     if !stackful_idle || !stackless_idle { return false }
     // Tasks can submit to the other lane while it drains.
     return manager_stats_stackful(manager).active == 0 && manager_stats_stackless(sl, false).active == 0

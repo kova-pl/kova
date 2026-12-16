@@ -883,6 +883,30 @@ static void* foreign_local_join(void* arg) {
     return NULL;
 }
 
+static void await_other_lane(void* arg) {
+    bool* ready = arg;
+    while (!*ready) keel_coro_yield();
+}
+
+static void* release_other_lane(void* arg) {
+    *(bool*)arg = true;
+    return NULL;
+}
+
+static void test_local_mixed_join(void) {
+    bool ready = false;
+    int64_t manager = keel_vthread_local_create(2);
+    require(manager != 0, "mixed join manager setup");
+    require(keel_vthread_spawn_native(manager, await_other_lane, &ready) == KEEL_SPAWN_OK,
+            "mixed join waiter");
+    require(keel_vthread_spawn_stackless(manager, release_other_lane, &ready) == KEEL_SPAWN_OK,
+            "mixed join release");
+    require(keel_vthread_join(manager, (int64_t)keel_monotonic_now_ns() + 250000000),
+            "local join starved the second lane");
+    require(ready, "second lane never ran");
+    keel_vthread_destroy(manager);
+}
+
 static void test_local_mixed_pump(void) {
     local_owner_probe probe = {.owner = pthread_self(), .manager = keel_vthread_local_create(8)};
     require(probe.manager != 0, "mixed manager setup");
@@ -1431,6 +1455,7 @@ int main(int argc, char** argv) {
 #if !defined(_WIN32)
     test_local_stackless_owner();
     test_local_mixed_pump();
+    test_local_mixed_join();
     test_scheduler_destroy_waits_for_claimed_channel_wake();
     test_manager_destroy_races_first_stackless_spawn();
     test_reactor_sleep_concurrent_cancel();
