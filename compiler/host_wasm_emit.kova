@@ -18,7 +18,8 @@ import kinds
 import fmt_rules
 import host_wasm_std_policy
 import std.bytes.{Bytes}
-import std.collections.{Vec, HashMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
 import std.fmt.{fmt_u64}
 import std.json.{JsonCursor, JsonBuilder}
@@ -27,12 +28,12 @@ import std.text.{split_vec, replace_all, find_byte_offset}
 
 struct HwsSizeChunk { path: String, package: String, id: String, layer: String, initial: bool }
 struct HwsSizeFunction { path: String, package: String, function: HwsBinaryFunction }
-pub struct HwsSizeOwners { pub entry: String, pub owners: HashMap[String, String] }
+pub struct HwsSizeOwners { pub entry: String, pub owners: DomainMap[String, String] }
 
 pub fn hws_size_trace_owners(raw: String, digest: String) -> Result[HwsSizeOwners, String] {
     let symbols = try hws_parse_trace_symbols(raw)
     defer hws_destroy_trace_symbols(symbols)
-    let owners = HashMap[String, String].new()
+    let owners = DomainMap[String, String].new()
     let mut complete = false
     defer { if !complete { owners.drop() } }
     for function in symbols.functions {
@@ -90,7 +91,7 @@ fn hws_local_url(url: String) -> Option[String] {
         }
     }
     let parts = split_vec(hps_path(url), "/")
-    let clean = Vec[String].new()
+    let clean = DomainVec[String].new()
     defer parts.drop()
     defer clean.drop()
     for part in parts {
@@ -104,21 +105,21 @@ fn hws_local_url(url: String) -> Option[String] {
     return Some(path)
 }
 
-fn hws_map_chunks(path: String, chunks: Vec[HwsSizeChunk], external: Vec[String]) -> Result[void, String] {
+fn hws_map_chunks(path: String, chunks: DomainVec[HwsSizeChunk], external: DomainVec[String]) -> Result[void, String] {
     let map = try hws_fields(try hws_read(path))
     defer map.drop()
     let imports = hws_fields(hws_get(map, "imports")) catch { return Err("Keel import map requires an imports object") }
     defer imports.drop()
     let entry = hps_json_string(hws_get(map, "entry")) ?? { "" }
     let preload = build_json_raw(hws_get(map, "preload"), entry)
-    let initial = if preload == "" { Vec[String].new() } else { try hws_strings(preload) }
+    let initial = if preload == "" { DomainVec[String].new() } else { try hws_strings(preload) }
     defer initial.drop()
     initial.push(entry)
     initial.sort_by(|a: String, b: String| { return build_less(a, b) })
     for id in initial {
         if hws_get(imports, id) == "" { return Err("missing initial WASM chunk: " + id) }
     }
-    let files = HashMap[String, bool].new()
+    let files = DomainMap[String, bool].new()
     defer files.drop()
     for item in imports {
         let id = item.key
@@ -137,9 +138,9 @@ fn hws_map_chunks(path: String, chunks: Vec[HwsSizeChunk], external: Vec[String]
     return Ok(void)
 }
 
-fn hws_size_counts(counts: HashMap[String, i64]) -> String {
+fn hws_size_counts(counts: DomainMap[String, i64]) -> String {
     let names = counts.keys()
-    let fields = Vec[HpsJsonField].new()
+    let fields = DomainVec[HpsJsonField].new()
     defer names.drop()
     defer fields.drop()
     names.sort_by(|a: String, b: String| { return build_less(a, b) })
@@ -154,7 +155,7 @@ fn hws_rank_before(a: HwsSizeFunction, b: HwsSizeFunction) -> bool {
 }
 
 fn hws_rank_functions(chunk: HwsSizeChunk, module: HwsBinarySizes, owners: Option[HwsSizeOwners],
-    packages: HashMap[String, i64], ranked: Vec[HwsSizeFunction], top: i64) {
+    packages: DomainMap[String, i64], ranked: DomainVec[HwsSizeFunction], top: i64) {
     let mut assigned = 0
     for body in module.functions {
         let mut package = chunk.package
@@ -182,7 +183,7 @@ fn hws_size_pad(value: String, width: i64, left: bool) -> String {
     return if left { space + value } else { value + space }
 }
 
-fn hws_human_table(title: String, counts: HashMap[String, i64]) -> String {
+fn hws_human_table(title: String, counts: DomainMap[String, i64]) -> String {
     let names = counts.keys()
     defer names.drop()
     names.sort_by(|a: String, b: String| { return build_less(a, b) })
@@ -204,16 +205,16 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
     let root = if directory { hps_canonical(input) } else { host_path_dirname(hps_absolute(input)) }
     let map = if directory { host_path_join(root, "importmap.json") } else { input }
     let mapped = !standalone && (!directory || hps_regular(map))
-    let chunks = Vec[HwsSizeChunk].new()
-    let external = Vec[String].new()
+    let chunks = DomainVec[HwsSizeChunk].new()
+    let external = DomainVec[String].new()
     defer chunks.drop()
     defer external.drop()
     if mapped { try hws_map_chunks(map, chunks, external) }
     else {
-        let names = if standalone { Vec[String].new() } else { try hpb_list(root) }
+        let names = if standalone { DomainVec[String].new() } else { try hpb_list(root) }
         defer names.drop()
         if standalone { names.push(host_path_basename(hps_path(input))) }
-        let wasm = Vec[String].new()
+        let wasm = DomainVec[String].new()
         defer wasm.drop()
         for name in names {
             if build_text_ends(name, ".wasm") && name != ".wasm" && hpb_is_file(host_path_join(root, name)) { wasm.push(name) }
@@ -236,11 +237,11 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
         if hpb_is_file(sidecar) { symbols = sidecar }
     }
     let symbol_text = if symbols == "" { "" } else { try hws_read(symbols) }
-    let sections = HashMap[String, i64].new()
-    let layers = HashMap[String, i64].new()
-    let packages = HashMap[String, i64].new()
-    let chunk_rows = Vec[String].new()
-    let ranked = Vec[HwsSizeFunction].new()
+    let sections = DomainMap[String, i64].new()
+    let layers = DomainMap[String, i64].new()
+    let packages = DomainMap[String, i64].new()
+    let chunk_rows = DomainVec[String].new()
+    let ranked = DomainVec[HwsSizeFunction].new()
     defer sections.drop()
     defer layers.drop()
     defer packages.drop()
@@ -270,7 +271,7 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
         if monolithic {
             if let Some(owners) = metadata { if owners.entry != "" { chunk.package = owners.entry } }
         }
-        let chunk_sections = HashMap[String, i64].new()
+        let chunk_sections = DomainMap[String, i64].new()
         defer chunk_sections.drop()
         chunk_sections.insert("header", 8)
         for section in module.sections { hws_add_count(chunk_sections, section.name, section.raw_bytes) }
@@ -294,7 +295,7 @@ pub fn hws_wasm_size(input: String, requested_symbols: String, json: bool, top: 
         }
     }
     if json {
-        let largest = Vec[String].new()
+        let largest = DomainVec[String].new()
         defer largest.drop()
         for entry in ranked {
             largest.push("{\"path\":" + hws_quote(entry.path) + ",\"package\":" + hws_quote(entry.package) +
@@ -371,7 +372,7 @@ fn hws_uses_island_abi(kir: String) -> bool {
 
 pub struct HwsBaseInputs {
     pub islands: bool,
-    pub target: String, pub abi: String, pub core: String, pub packages: HashMap[String, String],
+    pub target: String, pub abi: String, pub core: String, pub packages: DomainMap[String, String],
     pub math: String, pub std_root: String,
 }
 
@@ -401,7 +402,7 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String, is
     // Compiler builtins and portable math/crypto are linked on demand by each chunk.
     let math = hws_archive("libkeel_rt_math_" + arch + "_pic.a", arch, compiler_dir, runtime_dir)
     let required = ["collections", "bytes", "err", "json", "debug", "task"]
-    let packages = HashMap[String, String].new()
+    let packages = DomainMap[String, String].new()
     let mut complete = false
     defer { if !complete { packages.drop() } }
     let mut modular = micro != "" && math != ""
@@ -437,8 +438,8 @@ fn hws_runtime_package(base: HwsBaseInputs, name: String) -> HwsPackage {
     return package
 }
 
-fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[String, HwsPackage],
-    visiting: HashMap[String, bool]) -> Result[void, String] {
+fn hws_standard_package(base: HwsBaseInputs, name: String, packages: DomainMap[String, HwsPackage],
+    visiting: DomainMap[String, bool]) -> Result[void, String] {
     if packages.contains(name) { return Ok(void) }
     if base.std_root == "" || !hws_is_standard(name) { return Err("invalid WASM standard package or std root") }
     if visiting.contains(name) { return Err("cyclic eager WASM import at `" + name + "`") }
@@ -446,7 +447,7 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
     defer { let _removed = visiting.remove(name) }
     let primary = try hws_standard_source(base.std_root, name)
     let dir = host_path_dirname(primary)
-    let files = Vec[String].new()
+    let files = DomainVec[String].new()
     defer files.drop()
     let relative = hws_standard_relative(name)
     if dir == host_path_join(base.std_root, relative) { try hps_list_names(dir, files) }
@@ -478,7 +479,7 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
     }
     // The JSON pack supplies the C float conversion functions used by both packages.
     if name == "std.fmt" || name == "std.text" { hpb_unique(package.eager_imports, "std.json") }
-    let fingerprints = Vec[String].new()
+    let fingerprints = DomainVec[String].new()
     defer fingerprints.drop()
     for dep in package.eager_imports {
         try hws_standard_package(base, dep, packages, visiting)
@@ -490,7 +491,7 @@ fn hws_standard_package(base: HwsBaseInputs, name: String, packages: HashMap[Str
     return Ok(void)
 }
 
-fn hws_destroy_package_map(packages: HashMap[String, HwsPackage]) {
+fn hws_destroy_package_map(packages: DomainMap[String, HwsPackage]) {
     for row in packages { hws_destroy_package(row.value) }
     packages.drop()
 }
@@ -498,14 +499,14 @@ fn hws_destroy_package_map(packages: HashMap[String, HwsPackage]) {
 pub struct HwsBuildRequest {
     pub root: String, pub input: String, pub target: String, pub opt: i64, pub output: String, pub emit: bool,
     pub manifest: String, pub base_url: String, pub wasm_debug: bool, pub kir: String, pub snapshot: String,
-    pub trace: bool, pub keep_object: String, pub libraries: String, pub split: i64, pub overlays: Vec[HostProjectOverlay],
+    pub trace: bool, pub keep_object: String, pub libraries: String, pub split: i64, pub overlays: DomainVec[HostProjectOverlay],
 }
 
 pub struct HwsAbiEvidence {
     // Map function names to their owning packages only for published poll exports.
-    pub poll_exports: Vec[HpsJsonField],
+    pub poll_exports: DomainVec[HpsJsonField],
     // Each group maps a chunk to packages whose definitions were relocated there.
-    pub relocated: Vec[HwsGroup],
+    pub relocated: DomainVec[HwsGroup],
 }
 pub struct HwsLinkRequest {
     pub build: HwsBuildRequest, pub base: HwsBaseInputs, pub plan: HwsChunkPlan, pub chunk: HwsChunk, pub scratch: String,
@@ -530,8 +531,8 @@ pub fn hws_default_backend() -> HwsBackend {
 }
 
 pub fn hws_apply_chunk_abi(mut plan: HwsChunkPlan, evidence: HwsAbiEvidence) -> Result[void, String] {
-    let deps = HashMap[String, Vec[String]].new()
-    let groups = HashMap[String, Vec[String]].new()
+    let deps = DomainMap[String, DomainVec[String]].new()
+    let groups = DomainMap[String, DomainVec[String]].new()
     defer deps.drop()
     defer groups.drop()
     for group in evidence.relocated { groups.insert(group.name, group.members) }
@@ -546,10 +547,10 @@ pub fn hws_apply_chunk_abi(mut plan: HwsChunkPlan, evidence: HwsAbiEvidence) -> 
         let mut chunk = plan.chunks.index_get(i)
         i += 1
         if chunk.layer < 2 || evidence.poll_exports.is_empty() { continue }
-        let roots = Vec[String].new()
-        let seen = Vec[String].new()
-        let abi = Vec[HpsJsonField].new()
-        let fingerprints = Vec[String].new()
+        let roots = DomainVec[String].new()
+        let seen = DomainVec[String].new()
+        let abi = DomainVec[HpsJsonField].new()
+        let fingerprints = DomainVec[String].new()
         defer roots.drop()
         defer seen.drop()
         defer abi.drop()
@@ -557,7 +558,7 @@ pub fn hws_apply_chunk_abi(mut plan: HwsChunkPlan, evidence: HwsAbiEvidence) -> 
         roots.push(chunk.package.name)
         // Only the requester's relocation edges seed the walk.
         if let Some(moved) = groups.get(chunk.package.name) { for name in moved { roots.push(name) } }
-        let no_groups = HashMap[String, Vec[String]].new()
+        let no_groups = DomainMap[String, DomainVec[String]].new()
         defer no_groups.drop()
         hws_expand(roots, deps, no_groups, seen)
         for name in seen {
@@ -596,7 +597,7 @@ fn hws_package_name(path: String, declared: String) -> String {
     return buf_as_str(out) + ""
 }
 
-fn hws_overlay_read(overlays: Vec[HostProjectOverlay], path: String) -> Result[String, String] {
+fn hws_overlay_read(overlays: DomainVec[HostProjectOverlay], path: String) -> Result[String, String] {
     for overlay in overlays { if overlay.path == path { return Ok(overlay.text) } }
     return hws_read(path)
 }
@@ -607,7 +608,7 @@ fn hws_trace_relative(root: String, path: String) -> String {
 }
 
 fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: HwsTraceSymbols,
-    packages: HashMap[String, HwsPackage], owners: HashMap[String, String]) -> Result[String, String] {
+    packages: DomainMap[String, HwsPackage], owners: DomainMap[String, String]) -> Result[String, String] {
     let bad = "cannot resolve Stage-1 WASM package graph"
     let snapshot = hws_fields(request.snapshot) catch { return Err(bad) }
     defer snapshot.drop()
@@ -616,7 +617,7 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
     if files.is_empty() { return Err(bad) }
     let input = hps_canonical(request.input)
     let dir = host_path_dirname(input)
-    let visiting = HashMap[String, bool].new()
+    let visiting = DomainMap[String, bool].new()
     defer visiting.drop()
     try hws_standard_package(base, HWS_STD_CORE, packages, visiting)
     for row in files {
@@ -668,7 +669,7 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
             }
         }
     }
-    let packs = Vec[String].new()
+    let packs = DomainVec[String].new()
     defer packs.drop()
     if base.packages.contains("debug") && request.wasm_debug { hpb_unique(packs, "keel_rt_debug") }
     if base.packages.contains("task") && packages.contains("std.task") { hpb_unique(packs, "keel_rt_task") }
@@ -688,8 +689,8 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
             }
         }
     }
-    let contracts = HashMap[String, String].new()
-    let empty = Vec[String].new()
+    let contracts = DomainMap[String, String].new()
+    let empty = DomainVec[String].new()
     let lines = hpb_lines(request.kir)
     let names = packages.keys()
     defer contracts.drop()
@@ -723,7 +724,7 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
 
 pub fn hws_populate_trace_layout(mut symbols: HwsTraceSymbols, plan: HwsChunkPlan) -> HwsTraceSymbols {
     symbols.entry = plan.entry
-    let seen = HashMap[String, bool].new()
+    let seen = DomainMap[String, bool].new()
     defer seen.drop()
     for site in symbols.imports { seen.insert(hws_link_key(site.source, site.target), true) }
     for chunk in plan.chunks {
@@ -794,7 +795,7 @@ fn hws_emit_chunks(request: HwsBuildRequest, base: HwsBaseInputs, plan: HwsChunk
     let link = backend.link_chunk ?? { return Err("WASM per-package linker is unavailable") }
     let global_cache = build_cas_global_root("", host_os())
     let local = host_path_join(hws_local_cache(request.root), "wasm")
-    let static_rows = Vec[HpsJsonField].new()
+    let static_rows = DomainVec[HpsJsonField].new()
     defer static_rows.drop()
     for name in plan.order {
         let chunk = hws_chunk(plan, name)
@@ -881,7 +882,7 @@ fn hws_build_trace(request: HwsBuildRequest, base: HwsBaseInputs, plan: HwsChunk
         let _set = symbols.functions.set(i, function)
         i += 1
     }
-    let raw = HashMap[String, i64].new()
+    let raw = DomainMap[String, i64].new()
     defer raw.drop()
     for function in symbols.functions { hws_add_count(raw, function.package, function.raw_bytes) }
     i = 0
@@ -921,7 +922,7 @@ fn hws_finish_split(session: HwsSplitSession, chunks: HwsChunkPlan, destination:
         report.after = try hws_add_bytes(report.after, size)
     }
     if session.apply {
-        let candidates = Vec[HostProjectOverlay].new()
+        let candidates = DomainVec[HostProjectOverlay].new()
         defer candidates.drop()
         let edits = hws_stage_rewrites(session, false, candidates)
         defer edits.edits.drop()
@@ -951,12 +952,12 @@ pub fn hws_wasm_build(mut request: HwsBuildRequest, backend: HwsBackend) -> Resu
     defer base.packages.drop()
     let mut trace = hws_new_trace(request.target)
     defer hws_destroy_trace_symbols(trace)
-    let packages = HashMap[String, HwsPackage].new()
-    let owners = HashMap[String, String].new()
+    let packages = DomainMap[String, HwsPackage].new()
+    let owners = DomainMap[String, String].new()
     defer hws_destroy_package_map(packages)
     defer owners.drop()
     let entry = try hws_snapshot_packages(request, base, trace, packages, owners)
-    let inputs = Vec[HwsPackage].new()
+    let inputs = DomainVec[HwsPackage].new()
     defer inputs.drop()
     for row in packages { inputs.push(row.value) }
     let plan = try hws_plan_chunks(entry, base.abi, request.opt, inputs)
@@ -1001,9 +1002,9 @@ pub fn hws_wasm_build(mut request: HwsBuildRequest, backend: HwsBackend) -> Resu
 pub fn hws_pack_base(target: String, output: String, base_url: String, include: String, backend: HwsBackend) -> Result[i64, String] {
     let base = try hws_base_inputs(target, hws_compiler(), backend.runtime_dir, true)
     defer base.packages.drop()
-    let packages = HashMap[String, HwsPackage].new()
-    let visiting = HashMap[String, bool].new()
-    let runtime = Vec[String].new()
+    let packages = DomainMap[String, HwsPackage].new()
+    let visiting = DomainMap[String, bool].new()
+    let runtime = DomainVec[String].new()
     defer hws_destroy_package_map(packages)
     defer visiting.drop()
     defer runtime.drop()
@@ -1029,8 +1030,8 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
     }
     if packages.len() != 0 { try hws_standard_package(base, HWS_STD_CORE, packages, visiting) }
     for name in runtime { packages.insert(name, hws_runtime_package(base, name)) }
-    let inputs = Vec[HwsPackage].new()
-    let overlays = Vec[HostProjectOverlay].new()
+    let inputs = DomainVec[HwsPackage].new()
+    let overlays = DomainVec[HostProjectOverlay].new()
     defer inputs.drop()
     defer overlays.drop()
     for row in packages { inputs.push(row.value) }

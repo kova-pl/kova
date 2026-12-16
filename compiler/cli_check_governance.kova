@@ -9,7 +9,8 @@ import kinds
 import lexer
 import runtime_abi
 import state
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.fmt.{Buf}
 import std.process.{Cmd}
 import std.text.{split_vec, ends_with, trim, find_byte_offset}
@@ -17,13 +18,13 @@ import std.text.{split_vec, ends_with, trim, find_byte_offset}
 struct HpsGovFinding { code: String, reason: String, origin_code: String = "", scope: String, message: String, }
 struct HpsGovProcess { text: String, error: String, status: i64, }
 
-fn hps_args(values: []String) -> Vec[String] {
-    let args = Vec[String].new()
+fn hps_args(values: []String) -> DomainVec[String] {
+    let args = DomainVec[String].new()
     for arg in values { args.push(arg) }
     return args
 }
 
-fn hps_gov_capture(program: String, args: Vec[String]) -> Result[HpsGovProcess, String] {
+fn hps_gov_capture(program: String, args: DomainVec[String]) -> Result[HpsGovProcess, String] {
     let cmd = Cmd.new(program) catch { return Err("cannot create process for " + program) }
     return hps_capture_cmd(cmd.args(args), program)
 }
@@ -39,9 +40,9 @@ fn hps_capture_cmd(move cmd: Cmd, program: String) -> Result[HpsGovProcess, Stri
     return Ok(HpsGovProcess { text: text, error: error, status: code })
 }
 
-fn hps_gov_git(dir: String, argv: Vec[String]) -> Result[HpsGovProcess, String] {
+fn hps_gov_git(dir: String, argv: DomainVec[String]) -> Result[HpsGovProcess, String] {
     defer argv.drop()
-    let args = Vec[String].new()
+    let args = DomainVec[String].new()
     defer args.drop()
     args.push("-C")
     args.push(dir)
@@ -103,7 +104,7 @@ fn hps_trim_newlines(text: String) -> String {
     return str_slice(text, 0, end)
 }
 
-fn hps_gov_finding(findings: Vec[HpsGovFinding], code: String, scope: String, message: String) {
+fn hps_gov_finding(findings: DomainVec[HpsGovFinding], code: String, scope: String, message: String) {
     findings.push(HpsGovFinding { code: code, reason: diagnostic_reason(code, message), scope: scope, message: message })
 }
 
@@ -129,22 +130,22 @@ fn governance_base(dir: String, ref: String, exact: bool) -> Result[GovernanceBa
 
 struct GovContract { path: String, subject: String, annotation: String, predicate: String, }
 struct GovEscapes { unsafe_count: i64, allow_count: i64, }
-struct GovTest { todo: bool, targets: HashSet[String], }
+struct GovTest { todo: bool, targets: DomainSet[String], }
 struct GovRevision {
-    functions: HashSet[String],
-    contracts: Vec[GovContract],
-    approved: HashSet[String],
+    functions: DomainSet[String],
+    contracts: DomainVec[GovContract],
+    approved: DomainSet[String],
 }
 struct GovSource {
     path: String,
     revision: GovRevision,
-    tests: HashMap[String, Vec[GovTest]],
+    tests: DomainMap[String, DomainVec[GovTest]],
     legacy_contract: bool,
     escapes: GovEscapes,
 }
 
 fn gov_revision() -> GovRevision {
-    return GovRevision { functions: HashSet[String].create(), contracts: Vec[GovContract].new(), approved: HashSet[String].create() }
+    return GovRevision { functions: DomainSet[String].create(), contracts: DomainVec[GovContract].new(), approved: DomainSet[String].create() }
 }
 
 fn gov_revision_destroy(revision: GovRevision) {
@@ -224,8 +225,8 @@ fn gov_contract_terms(input_scope: InputScope, source: GovSource, subject: Strin
     }
 }
 
-fn gov_record_test(input_scope: InputScope, source: GovSource, subject: String, todo: bool, records: Vec[i64]) {
-    let targets = HashSet[String].create()
+fn gov_record_test(input_scope: InputScope, source: GovSource, subject: String, todo: bool, records: DomainVec[i64]) {
+    let targets = DomainSet[String].create()
     for entry in records {
         if annotation_name(entry) != "cfg" { continue }
         let mut pos = ivec_get(entry, 1)
@@ -239,7 +240,7 @@ fn gov_record_test(input_scope: InputScope, source: GovSource, subject: String, 
         }
     }
     let variants = source.tests.get(subject) ?? {
-        let first = Vec[GovTest].new()
+        let first = DomainVec[GovTest].new()
         let _inserted = source.tests.upsert(subject, first)
         first
     }
@@ -248,7 +249,7 @@ fn gov_record_test(input_scope: InputScope, source: GovSource, subject: String, 
 
 // cfg_matches accepts four target dimensions. Encode them in a fixed order
 // so repeated annotations, argument order and ':' versus '=' are immaterial.
-fn gov_cfg_suffix(input_scope: InputScope, records: Vec[i64]) -> String {
+fn gov_cfg_suffix(input_scope: InputScope, records: DomainVec[i64]) -> String {
     let mut os = ""
     let mut arch = ""
     let mut family = ""
@@ -270,7 +271,7 @@ fn gov_cfg_suffix(input_scope: InputScope, records: Vec[i64]) -> String {
     return f" @cfg({os},{arch},{family},{width})"
 }
 
-fn gov_record_declaration(input_scope: InputScope, source: GovSource, subject: String, fn_decl: bool, records: Vec[i64]) {
+fn gov_record_declaration(input_scope: InputScope, source: GovSource, subject: String, fn_decl: bool, records: DomainVec[i64]) {
     let variant = subject + gov_cfg_suffix(input_scope, records)
     if fn_decl { let _added = source.revision.functions.insert(variant) }
     for entry in records {
@@ -287,7 +288,7 @@ fn gov_record_declaration(input_scope: InputScope, source: GovSource, subject: S
 // Only declaration scopes are traversed. Bodies can contain statement
 // annotations and closures, which cannot acquire a top-level identity.
 fn gov_collect_declarations(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, source: GovSource, owner: String) {
-    let records = Vec[i64].new()
+    let records = DomainVec[i64].new()
     defer records.drop()
     let mut scope = owner
     while peek_kind(input_scope, frame_scope) != TOK_EOF && peek_kind(input_scope, frame_scope) != TOK_RBRACE {
@@ -360,7 +361,7 @@ fn gov_collect_members(input_scope: InputScope, frame_scope: FrameScope, report_
 }
 
 fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
-    let mut source = GovSource { path: path, revision: revision, tests: HashMap[String, Vec[GovTest]].new(),
+    let mut source = GovSource { path: path, revision: revision, tests: DomainMap[String, DomainVec[GovTest]].new(),
         legacy_contract: false, escapes: GovEscapes { unsafe_count: 0, allow_count: 0 } }
     if text == "" { return source }
     let st = st_new(false)
@@ -391,15 +392,15 @@ fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
     return source
 }
 
-fn gov_targets_cover(before: HashSet[String], after: HashSet[String]) -> bool {
+fn gov_targets_cover(before: DomainSet[String], after: DomainSet[String]) -> bool {
     for predicate in after {
         if !before.contains(predicate) { return false }
     }
     return true
 }
 
-fn gov_compare_test_variants(path: String, subject: String, before: Vec[GovTest], after: Vec[GovTest],
-    findings: Vec[HpsGovFinding]) {
+fn gov_compare_test_variants(path: String, subject: String, before: DomainVec[GovTest], after: DomainVec[GovTest],
+    findings: DomainVec[HpsGovFinding]) {
     for previous in before {
         let mut covered = false
         let mut retained = false
@@ -416,7 +417,7 @@ fn gov_compare_test_variants(path: String, subject: String, before: Vec[GovTest]
     }
 }
 
-fn gov_compare(path: String, before: GovSource, after: GovSource, findings: Vec[HpsGovFinding]) {
+fn gov_compare(path: String, before: GovSource, after: GovSource, findings: DomainVec[HpsGovFinding]) {
     for entry in before.tests {
         if let Some(current) = after.tests.get(entry.key) {
             gov_compare_test_variants(path, entry.key, entry.value, current, findings)
@@ -478,7 +479,7 @@ fn gov_guards_overlap(left: String, right: String) -> bool {
     return true
 }
 
-fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: Vec[HpsGovFinding]) {
+fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: DomainVec[HpsGovFinding]) {
     // Callers may rely on existing guarantees and must not acquire new obligations.
     for old in before.contracts {
         if before.approved.contains(old.path) || old.annotation == "requires" { continue }
@@ -506,7 +507,7 @@ fn gov_compare_contracts(before: GovRevision, after: GovRevision, findings: Vec[
     }
 }
 
-fn gov_has_subject_term(contracts: Vec[GovContract], subject: String, term: GovContract) -> bool {
+fn gov_has_subject_term(contracts: DomainVec[GovContract], subject: String, term: GovContract) -> bool {
     for candidate in contracts {
         if candidate.subject == subject && candidate.annotation == term.annotation && candidate.predicate == term.predicate {
             return true
@@ -515,7 +516,7 @@ fn gov_has_subject_term(contracts: Vec[GovContract], subject: String, term: GovC
     return false
 }
 
-fn gov_has_term(contracts: Vec[GovContract], term: GovContract) -> bool {
+fn gov_has_term(contracts: DomainVec[GovContract], term: GovContract) -> bool {
     for candidate in contracts {
         if candidate.subject == term.subject && candidate.annotation == term.annotation && candidate.predicate == term.predicate {
             return true
@@ -526,12 +527,12 @@ fn gov_has_term(contracts: Vec[GovContract], term: GovContract) -> bool {
 
 struct GovFile { path: String, in_base: bool, in_tree: bool, in_reviewed_diff: bool, }
 
-fn gov_source_changes(base: GovernanceBase, files: Vec[GovFile]) -> Result[void, String] {
+fn gov_source_changes(base: GovernanceBase, files: DomainVec[GovFile]) -> Result[void, String] {
     let tracked = try hps_gov_git(base.root, hps_args(["diff", "--no-ext-diff", "--name-status", "--no-renames",
         base.revision, "--", "*.kova", "*.kova"]))
     let untracked = try hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.kova", "*.kova"]))
     if tracked.status != 0 || untracked.status != 0 { return Err("cannot list reviewed Kova sources") }
-    let pending = HashSet[String].create()
+    let pending = DomainSet[String].create()
     defer pending.drop()
     let additions = split_vec(untracked.text, "\n")
     defer additions.drop()
@@ -556,9 +557,9 @@ fn gov_source_changes(base: GovernanceBase, files: Vec[GovFile]) -> Result[void,
 }
 
 fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bool,
-    findings: Vec[HpsGovFinding]) -> Result[void, String] {
+    findings: DomainVec[HpsGovFinding]) -> Result[void, String] {
     if trim(base.root) == "" || base.revision == "" { return Err("missing governance root or baseline") }
-    let files = Vec[GovFile].new()
+    let files = DomainVec[GovFile].new()
     defer files.drop()
     try gov_source_changes(base, files)
     let mut old = GovEscapes { unsafe_count: 0, allow_count: 0 }
@@ -610,7 +611,7 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
     return Ok(void)
 }
 
-fn gov_escape_finding(findings: Vec[HpsGovFinding], name: String, before: i64, after: i64, acknowledged: i64) {
+fn gov_escape_finding(findings: DomainVec[HpsGovFinding], name: String, before: i64, after: i64, acknowledged: i64) {
     if after - before > acknowledged {
         hps_gov_finding(findings, "E1905", "verification:escape-hatches",
             f"net increase in {name} escape hatches ({before} to {after}, {acknowledged} acknowledged)")

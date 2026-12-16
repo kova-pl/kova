@@ -7,7 +7,7 @@ import host_platform
 import build_dag
 import std.process.{Cmd}
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.text.{split_vec, replace_all, contains, parse_i64}
 import opt.scratch_arena.{ScratchArena}
 
@@ -82,13 +82,13 @@ pub fn lil_backend_source_root(roots: LilRoots) -> String {
     return roots.source
 }
 
-fn lil_add_path(paths: Vec[String], path: String) {
+fn lil_add_path(paths: DomainVec[String], path: String) {
     if path == "" { return }
     for existing in paths { if existing == path { return } }
     paths.push(path)
 }
 
-fn lil_add_dir(paths: Vec[String], dir: String, installed: String, built: String) {
+fn lil_add_dir(paths: DomainVec[String], dir: String, installed: String, built: String) {
     if dir == "" { return }
     lil_add_path(paths, host_path_join(dir, installed))
     if built != "" && built != installed { lil_add_path(paths, host_path_join(dir, built)) }
@@ -96,7 +96,7 @@ fn lil_add_dir(paths: Vec[String], dir: String, installed: String, built: String
 
 fn lil_native_archive(executable: String, override: String, built: String, installed: String,
                       main: bool) -> Result[String, String] {
-    let paths = Vec[String].new()
+    let paths = DomainVec[String].new()
     defer paths.drop()
     let basename = host_path_basename(built)
     lil_add_dir(paths, executable, installed, basename)
@@ -129,7 +129,7 @@ pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
     let executable = lil_executable_dir(roots)
     let build = if roots.runtime == "" { "" } else { host_path_dirname(lil_normal_path(roots.runtime)) }
     let arch = if contains(name, "_wasm64") { "wasm64" } else { "wasm32" }
-    let paths = Vec[String].new()
+    let paths = DomainVec[String].new()
     defer paths.drop()
     if executable != "" {
         let lib = host_path_join(host_path_dirname(executable), "lib")
@@ -236,7 +236,7 @@ extern "C" fn keel_llvm_bridge_write_archive(path: *mut u8, members: *mut usize,
 extern "C" fn keel_llvm_bridge_link_native(options: *mut LilBridgeLinkOptions, error: *mut u8) -> i32
 extern "C" fn keel_llvm_bridge_link_wasm(options: *mut LilBridgeLinkOptions, error: *mut u8) -> i32
 
-fn lil_arguments(args: Vec[String], storage: Vec[Bytes], mut scratch: ScratchArena) -> Result[Bytes, String] {
+fn lil_arguments(args: DomainVec[String], storage: DomainVec[Bytes], mut scratch: ScratchArena) -> Result[Bytes, String] {
     let table = try lil_bytes(args.len() * sizeof[usize]())
     storage.push(table)
     let address = lil_bytes_addr(table)
@@ -255,7 +255,7 @@ fn lil_arguments(args: Vec[String], storage: Vec[Bytes], mut scratch: ScratchAre
     return Ok(table)
 }
 
-fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
+fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: DomainVec[String], storage: DomainVec[Bytes]) -> Result[void, String] {
     let out = try lil_cstring(output, storage, false)
     let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate linker argument storage") }
     defer scratch.destroy()
@@ -275,7 +275,7 @@ fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], st
     return lil_bridge_check(status, cgu.error, "link LLVM objects")
 }
 
-fn lil_archive(cgu: LilCgu, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
+fn lil_archive(cgu: LilCgu, output: String, args: DomainVec[String], storage: DomainVec[Bytes]) -> Result[void, String] {
     let out = try lil_cstring(output, storage, false)
     let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate archive argument storage") }
     defer scratch.destroy()
@@ -287,15 +287,15 @@ fn lil_archive(cgu: LilCgu, output: String, args: Vec[String], storage: Vec[Byte
     return lil_bridge_check(status, cgu.error, "write LLVM archive")
 }
 
-pub fn host_prelink_elf(target: String, output: String, args: Vec[String]) -> Result[void, String] {
-    let storage = Vec[Bytes].new()
+pub fn host_prelink_elf(target: String, output: String, args: DomainVec[String]) -> Result[void, String] {
+    let storage = DomainVec[Bytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(LilBackendOptions { target: target }, true, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     return lil_bridge_link(cgu, 1, output, args, storage)
 }
 
-fn lil_append_inputs(args: Vec[String], libraries: String, format: String) {
+fn lil_append_inputs(args: DomainVec[String], libraries: String, format: String) {
     let lines = split_vec(libraries, "\n")
     defer lines.drop()
     for line in lines {
@@ -314,7 +314,7 @@ pub fn lil_linux_arch(target: LilTarget) -> String {
 
 fn lil_linux_library(target: LilTarget, roots: LilRoots, name: String) -> String {
     let machine = lil_linux_arch(target) + "-linux-gnu"
-    let dirs = Vec[String].new()
+    let dirs = DomainVec[String].new()
     defer dirs.drop()
     if roots.sdk != "" {
         let lib = host_path_join(roots.sdk, "usr/lib")
@@ -344,7 +344,7 @@ fn lil_linux_loader(target: LilTarget) -> String {
     return if lil_file_exists(standard) { standard } else { "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2" }
 }
 
-fn lil_gcc_version(name: String, version: Vec[i64]) -> bool {
+fn lil_gcc_version(name: String, version: DomainVec[i64]) -> bool {
     let components = split_vec(name, ".")
     defer components.drop()
     if components.len() == 0 || components.len() > 4 { return false }
@@ -362,7 +362,7 @@ fn lil_gcc_version(name: String, version: Vec[i64]) -> bool {
     return true
 }
 
-fn lil_gcc_newer(version: Vec[i64], latest: Vec[i64], dir: String, selected: String) -> bool {
+fn lil_gcc_newer(version: DomainVec[i64], latest: DomainVec[i64], dir: String, selected: String) -> bool {
     for i in 0..4 {
         let a = version.index_get(i)
         let b = latest.index_get(i)
@@ -373,20 +373,20 @@ fn lil_gcc_newer(version: Vec[i64], latest: Vec[i64], dir: String, selected: Str
 
 fn lil_select_linux_gcc_dir(arch: String, shared: bool, roots: [3]String) -> String {
     let prefix = arch + "-"
-    let version = Vec[i64].new()
+    let version = DomainVec[i64].new()
     defer version.drop()
-    let latest = Vec[i64].new()
+    let latest = DomainVec[i64].new()
     defer latest.drop()
     for i in 0..4 { version.push(0); latest.push(0) }
     let mut selected = ""
     for root in roots {
-        let triples = Vec[String].new()
+        let triples = DomainVec[String].new()
         defer triples.drop()
         hps_list_names(root, triples) catch { continue }
         for triple in triples {
             if !str_starts_with(triple, prefix) || !contains(triple + "-", "-linux-") { continue }
             let triple_dir = host_path_join(root, triple)
-            let versions = Vec[String].new()
+            let versions = DomainVec[String].new()
             defer versions.drop()
             hps_list_names(triple_dir, versions) catch { continue }
             for name in versions {
@@ -409,7 +409,7 @@ fn lil_linux_gcc_dir(target: LilTarget, shared: bool) -> String {
         ["/usr/lib/gcc", "/usr/lib64/gcc", "/usr/local/lib/gcc"])
 }
 
-fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRoots, gcc: String,
+fn lil_append_linux_libraries(args: DomainVec[String], target: LilTarget, roots: LilRoots, gcc: String,
     crtend: String) {
     let dir = lil_linux_library(target, roots, "")
     if dir != "" { args.push("-L" + dir) }
@@ -434,7 +434,7 @@ fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRo
     if crtn != "" { args.push(crtn) }
 }
 
-fn lil_append_windows_libraries(args: Vec[String]) {
+fn lil_append_windows_libraries(args: DomainVec[String]) {
     let crt = unsafe { keel_rt_host_win_crt() }
     let static_crt = crt == "MultiThreaded" || crt == "MultiThreadedDebug"
     let suffix = if crt == "MultiThreadedDebug" || crt == "MultiThreadedDebugDLL" { "d.lib" } else { ".lib" }
@@ -448,7 +448,7 @@ fn lil_append_windows_libraries(args: Vec[String]) {
     }
 }
 
-fn lil_append_windows_link_flags(args: Vec[String]) {
+fn lil_append_windows_link_flags(args: DomainVec[String]) {
     args.push("/OPT:REF")
     args.push("/Brepro")
     if unsafe { keel_env_get("KOVA_FORCE_BUNDLED_SYSROOT") } != "1" {
@@ -458,7 +458,7 @@ fn lil_append_windows_link_flags(args: Vec[String]) {
     }
 }
 
-pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
+pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
     let format = unsafe { keel_rt_host_os() }
     let compact = !shared && options.opt_level > 0 && !options.release_symbols &&
@@ -572,7 +572,7 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
     return Ok(void)
 }
 
-fn lil_wasm_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
+fn lil_wasm_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                    roots: LilRoots, layered: bool) -> Result[void, String] {
     args.push("--gc-sections")
     if !options.wasm_debug && (layered || options.opt_level > 0) { args.push("--strip-all") }
@@ -635,8 +635,8 @@ fn lil_object_scratch(prefix: String, options: LilBackendOptions) -> String {
 }
 
 fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
-                    objects: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
-    let args = Vec[String].new()
+                    objects: DomainVec[String], storage: DomainVec[Bytes]) -> Result[void, String] {
+    let args = DomainVec[String].new()
     defer args.drop()
     let start = lil_now()
     defer lil_tick(backend, 3, start)
@@ -650,7 +650,7 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
     if archive_debug_map {
         // ld64 records the path of each debug input. Use the retained archive
         // so the debug map refers to a durable path and deterministic members.
-        let input = Vec[String].new()
+        let input = DomainVec[String].new()
         defer input.drop()
         input.push("-force_load")
         input.push(options.keep_object)
@@ -676,7 +676,7 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
                     discard_object_paths: !options.retain_debug_object && objects.len() == 1 &&
                         str_starts_with(host_path_basename(host_path_dirname(objects.index_get(0))), "keel-lil-"),
                 }
-                return link(request, |arguments: Vec[String]| {
+                return link(request, |arguments: DomainVec[String]| {
                     return lil_bridge_link(cgu, kind, output, arguments, storage)
                 })
             }
@@ -707,12 +707,12 @@ fn host_llvm_default_roots() -> LilRoots {
     }
 }
 
-pub fn lil_external_link_args(args: Vec[String], requested: String, object_runtime: bool) -> Result[String, String] {
+pub fn lil_external_link_args(args: DomainVec[String], requested: String, object_runtime: bool) -> Result[String, String] {
     let roots = host_llvm_default_roots()
     let wasm32 = requested == "wasm32-unknown-unknown" || requested == "wasm32-unknown-wasip2" || requested == "wasm32-wasip2"
     if wasm32 || requested == "wasm64-unknown-unknown" {
         if object_runtime { return Err("--emit-obj-runtime requires a native target") }
-        let objects = Vec[String].new()
+        let objects = DomainVec[String].new()
         defer objects.drop()
         args.push("-m")
         args.push(if wasm32 { "wasm32" } else { "wasm64" })

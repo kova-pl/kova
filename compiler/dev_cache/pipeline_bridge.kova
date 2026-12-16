@@ -12,7 +12,7 @@ import chunk_kview
 import lean_disk_gc
 import blast_canary
 import cas_gc_quota
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 
 pub const CLI_ACTION_COMPILE: i64 = 0
 pub const CLI_ACTION_CACHE_DIFF: i64 = 1
@@ -48,8 +48,8 @@ pub struct PipelineModuleInput {
     pub strong_plan_digest: i64
     pub is_release_llvm23: bool
     pub recompute_us: i64
-    pub insts: Vec[RawMirInst]
-    pub simulated_obj_bytes: Vec[i64]
+    pub insts: DomainVec[RawMirInst]
+    pub simulated_obj_bytes: DomainVec[i64]
 }
 
 pub struct PipelineStepOutcome {
@@ -70,8 +70,8 @@ pub struct PipelineBuildBatchResult {
     pub early_cutoff_saved_count: i64
     pub backend_executed_count: i64
     pub total_ssd_bytes_written: i64
-    pub view_records: Vec[ModuleViewRecord]
-    pub kview_entries: Vec[KviewEntry]
+    pub view_records: DomainVec[ModuleViewRecord]
+    pub kview_entries: DomainVec[KviewEntry]
     pub quota_audit: CasQuotaAudit
     pub gc_result: CasSlidingGcResult
     pub active_lease_count: i64
@@ -129,7 +129,7 @@ fn combine_digest128(hi: i64, lo: i64) -> i64 {
 }
 
 @no_suspend
-fn compute_obj_stream_digest(bytes: Vec[i64], backend_key: i64) -> i64 {
+fn compute_obj_stream_digest(bytes: DomainVec[i64], backend_key: i64) -> i64 {
     let p: i64 = 1099511628211
     let mut h: i64 = 1469598103934665603 ^ backend_key
     let mut i: i64 = 0
@@ -140,7 +140,7 @@ fn compute_obj_stream_digest(bytes: Vec[i64], backend_key: i64) -> i64 {
     return h & 0x7FFFFFFFFFFFFFFF
 }
 
-fn find_prev_module_record(records: Vec[ModuleViewRecord], module_id: i64) -> Option[ModuleViewRecord] {
+fn find_prev_module_record(records: DomainVec[ModuleViewRecord], module_id: i64) -> Option[ModuleViewRecord] {
     let mut i: i64 = 0
     while i < records.len() {
         let rec = records.index_get(i)
@@ -156,11 +156,11 @@ fn find_prev_module_record(records: Vec[ModuleViewRecord], module_id: i64) -> Op
 // owns one action record plus one artifact blob; older view-tail records share
 // the same action key and are charged to the same dedup group.
 pub fn pipeline_quota_entries_from_kview(
-    entries: Vec[KviewEntry],
+    entries: DomainVec[KviewEntry],
     generation_epoch: i64,
     recompute_cost_ms: i64
-) -> Vec[CasQuotaEntry] {
-    let published = Vec[CasPublishedAction].new()
+) -> DomainVec[CasQuotaEntry] {
+    let published = DomainVec[CasPublishedAction].new()
     defer published.drop()
     let mut i: i64 = 0
     while i < entries.len() {
@@ -185,7 +185,7 @@ pub fn pipeline_quota_entries_from_kview(
         })
         i += 1
     }
-    let no_inflight = Vec[SingleflightSlot].new()
+    let no_inflight = DomainVec[SingleflightSlot].new()
     let roots = pipeline_active_lease_roots(entries, no_inflight, generation_epoch)
     no_inflight.drop()
     defer roots.drop()
@@ -196,10 +196,10 @@ pub fn pipeline_quota_entries_from_kview(
 // singleflight slots win over the published `.kview` heads; the returned
 // entries carry the action key that GC must not retire.
 pub fn pipeline_active_lease_roots(
-    kview_entries: Vec[KviewEntry],
-    singleflight: Vec[SingleflightSlot],
+    kview_entries: DomainVec[KviewEntry],
+    singleflight: DomainVec[SingleflightSlot],
     generation_epoch: i64
-) -> Vec[CasWorktreeLease] {
+) -> DomainVec[CasWorktreeLease] {
     let roots = cas_lease_roots_from_singleflight(singleflight, generation_epoch)
     let mut i: i64 = 0
     while i < kview_entries.len() {
@@ -232,8 +232,8 @@ pub fn pipeline_active_lease_roots(
 // when GC is disabled or deferred.
 pub fn pipeline_enforce_cas_quota(
     cfg: DevCacheConfig,
-    entries: Vec[CasQuotaEntry],
-    leases: Vec[CasWorktreeLease],
+    entries: DomainVec[CasQuotaEntry],
+    leases: DomainVec[CasWorktreeLease],
     now_epoch_ms: i64,
     dry_run: bool
 ) -> (CasQuotaAudit, CasSlidingGcResult) {
@@ -251,12 +251,12 @@ pub fn pipeline_enforce_cas_quota(
 pub fn pipeline_execute_module_step(
     cfg: DevCacheConfig,
     static_toolchain_digest: i64,
-    schema: Vec[WireTagEntry],
+    schema: DomainVec[WireTagEntry],
     pass_digests: PassDigest5,
     input: PipelineModuleInput,
-    prev_records: Vec[ModuleViewRecord],
-    cas_pool_hi: Vec[i64],
-    cas_pool_lo: Vec[i64]
+    prev_records: DomainVec[ModuleViewRecord],
+    cas_pool_hi: DomainVec[i64],
+    cas_pool_lo: DomainVec[i64]
 ) -> Result[PipelineStepOutcome, String] {
     // 1. Zero-overhead fast path when feature is compiled out or `--compiler-dev=off`
     if dev_cache_is_zero_overhead_bypass(cfg) {
@@ -430,24 +430,24 @@ pub fn pipeline_execute_module_step(
 pub fn pipeline_run_build_batch(
     cfg: DevCacheConfig,
     static_toolchain_digest: i64,
-    schema: Vec[WireTagEntry],
+    schema: DomainVec[WireTagEntry],
     pass_digests: PassDigest5,
-    modules: Vec[PipelineModuleInput],
-    prev_records: Vec[ModuleViewRecord],
+    modules: DomainVec[PipelineModuleInput],
+    prev_records: DomainVec[ModuleViewRecord],
     prev_pass_changed_backend: bool,
-    cas_pool_hi: Vec[i64],
-    cas_pool_lo: Vec[i64]
+    cas_pool_hi: DomainVec[i64],
+    cas_pool_lo: DomainVec[i64]
 ) -> Result[PipelineBuildBatchResult, String] {
     let mut sema_cnt: i64 = 0
     let mut cutoff_cnt: i64 = 0
     let mut backend_cnt: i64 = 0
     let mut ssd_bytes: i64 = 0
 
-    let view_records = Vec[ModuleViewRecord].new()
-    let kview_entries = Vec[KviewEntry].new()
+    let view_records = DomainVec[ModuleViewRecord].new()
+    let kview_entries = DomainVec[KviewEntry].new()
 
     // If backend PassDigest itself changed, invalidate prev_obj_digest so backend re-runs cleanly while Sema hits!
-    let effective_prev = Vec[ModuleViewRecord].new()
+    let effective_prev = DomainVec[ModuleViewRecord].new()
     defer effective_prev.drop()
     let mut p: i64 = 0
     while p < prev_records.len() {
@@ -508,7 +508,7 @@ pub fn pipeline_run_build_batch(
 
     kview_sort_entries(kview_entries)
     let quota_entries = pipeline_quota_entries_from_kview(kview_entries, i, 0)
-    let no_inflight = Vec[SingleflightSlot].new()
+    let no_inflight = DomainVec[SingleflightSlot].new()
     let lease_roots = pipeline_active_lease_roots(kview_entries, no_inflight, 0)
     no_inflight.drop()
     let (quota_audit, gc_result) = pipeline_enforce_cas_quota(

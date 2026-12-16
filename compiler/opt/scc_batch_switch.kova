@@ -5,7 +5,7 @@
 package kova_stage1
 
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 
 pub enum SccBatchError {
     InvalidGraph,
@@ -41,13 +41,13 @@ struct SccVisit {
 
 struct SccFrame { node: i64, next: i64 = 0, }
 
-fn scc_visit(visits: Vec[SccVisit], stack: Vec[SccFrame], active: Vec[i64], node: i64, index: i64) {
+fn scc_visit(visits: DomainVec[SccVisit], stack: DomainVec[SccFrame], active: DomainVec[i64], node: i64, index: i64) {
     visits.set(node, SccVisit { index: index, low: index, active: true })
     stack.push(SccFrame { node: node })
     active.push(node)
 }
 
-fn scc_lower(visits: Vec[SccVisit], node: i64, low: i64) {
+fn scc_lower(visits: DomainVec[SccVisit], node: i64, low: i64) {
     let mut visit = visits.index_get(node)
     if low < visit.low {
         visit.low = low
@@ -57,16 +57,16 @@ fn scc_lower(visits: Vec[SccVisit], node: i64, low: i64) {
 
 // Tarjan finishes each component after its dependencies. The explicit DFS
 // stack also handles long import chains without growing the compiler stack.
-pub fn scc_dependency_batches(dependencies: Vec[Vec[i64]], roots: Vec[i64]) -> Result[Vec[Vec[i64]], SccBatchError] {
+pub fn scc_dependency_batches(dependencies: DomainVec[DomainVec[i64]], roots: DomainVec[i64]) -> Result[DomainVec[DomainVec[i64]], SccBatchError] {
     let count = dependencies.len()
     for edges in dependencies {
         for edge in edges { if edge < 0 || edge >= count { return Err(SccBatchError.InvalidGraph) } }
     }
     for root in roots { if root < 0 || root >= count { return Err(SccBatchError.InvalidGraph) } }
-    let visits = Vec[SccVisit].with_capacity(count)
-    let stack = Vec[SccFrame].new()
-    let active = Vec[i64].new()
-    let batches = Vec[Vec[i64]].new()
+    let visits = DomainVec[SccVisit].with_capacity(count)
+    let stack = DomainVec[SccFrame].new()
+    let active = DomainVec[i64].new()
+    let batches = DomainVec[DomainVec[i64]].new()
     defer { visits.drop(); stack.drop(); active.drop() }
     for _edges in dependencies { visits.push(SccVisit {}) }
     let mut index = 0
@@ -88,7 +88,7 @@ pub fn scc_dependency_batches(dependencies: Vec[Vec[i64]], roots: Vec[i64]) -> R
             } else {
                 let state = visits.index_get(frame.node)
                 if state.index == state.low {
-                    let batch = Vec[i64].new()
+                    let batch = DomainVec[i64].new()
                     while let Some(node) = active.pop() {
                         let mut member = visits.index_get(node)
                         member.active = false
@@ -107,9 +107,9 @@ pub fn scc_dependency_batches(dependencies: Vec[Vec[i64]], roots: Vec[i64]) -> R
 
 // ABI changes reach direct callers. Each selected function brings its whole
 // SCC into the batch. Callers of an unchanged ABI can keep their existing code.
-pub fn scc_recompile_closure(functions: Vec[SccFunction], calls: Vec[SccCall]) -> Result[Vec[i64], SccBatchError] {
+pub fn scc_recompile_closure(functions: DomainVec[SccFunction], calls: DomainVec[SccCall]) -> Result[DomainVec[i64], SccBatchError] {
     let count = functions.len()
-    let Some(selected) = Vec[bool].try_owned_with_capacity(count) else { return Err(SccBatchError.OutOfMemory) }
+    let Some(selected) = DomainVec[bool].try_owned_with_capacity(count) else { return Err(SccBatchError.OutOfMemory) }
     defer selected.drop()
     let mut i = 0
     while i < count { selected.push(false); i += 1 }
@@ -126,7 +126,7 @@ pub fn scc_recompile_closure(functions: Vec[SccFunction], calls: Vec[SccCall]) -
             selected.set(caller.component, true)
         }
     }
-    let Some(closure) = Vec[i64].try_owned_with_capacity(count) else { return Err(SccBatchError.OutOfMemory) }
+    let Some(closure) = DomainVec[i64].try_owned_with_capacity(count) else { return Err(SccBatchError.OutOfMemory) }
     i = 0
     while i < count {
         if selected.index_get(functions.index_get(i).component) { closure.push(i) }
@@ -147,7 +147,7 @@ pub struct StateRootField {
 pub struct StateRootLayout {
     pub id: u64,
     pub size: i64,
-    pub fields: Vec[StateRootField],
+    pub fields: DomainVec[StateRootField],
 }
 
 pub enum StateRootTier { InPlace, Projected }
@@ -180,7 +180,7 @@ fn state_root_layout_valid(layout: StateRootLayout) -> bool {
     return true
 }
 
-fn state_root_field(fields: Vec[StateRootField], id: u64) -> Option[StateRootField] {
+fn state_root_field(fields: DomainVec[StateRootField], id: u64) -> Option[StateRootField] {
     for field in fields {
         if field.id == id { return Some(field) }
     }
@@ -274,7 +274,7 @@ pub struct SccBatch {
     pub slab_id: u64,
     // The linker supplies the complete affected slot mask for the batch.
     pub required_slots: u64,
-    pub updates: Vec[SccSlotUpdate],
+    pub updates: DomainVec[SccSlotUpdate],
     pub layout: StateRootLayout,
     pub pinned_c_abi_changed: bool,
 }
@@ -282,7 +282,7 @@ pub struct SccBatch {
 struct SccSnapshot {
     epoch: u64,
     pins: u64,
-    slots: Vec[SccSlotBinding],
+    slots: DomainVec[SccSlotBinding],
     layout: StateRootLayout,
     state: Bytes,
 }
@@ -298,7 +298,7 @@ impl SccSnapshot {
     }
 }
 
-fn scc_slot_mask(updates: Vec[SccSlotUpdate]) -> Result[u64, SccBatchError] {
+fn scc_slot_mask(updates: DomainVec[SccSlotUpdate]) -> Result[u64, SccBatchError] {
     let one: u64 = 1
     let mut mask: u64 = 0
     for update in updates {
@@ -312,18 +312,18 @@ fn scc_slot_mask(updates: Vec[SccSlotUpdate]) -> Result[u64, SccBatchError] {
     return Ok(mask)
 }
 
-fn scc_bind(slots: Vec[SccSlotBinding], updates: Vec[SccSlotUpdate], slab_id: u64) {
+fn scc_bind(slots: DomainVec[SccSlotBinding], updates: DomainVec[SccSlotUpdate], slab_id: u64) {
     for update in updates {
         slots.set(update.slot, SccSlotBinding { slab_id: slab_id, entry: update.entry })
     }
 }
 
 pub struct SccBatchSwitch {
-    snapshots: Vec[SccSnapshot],
+    snapshots: DomainVec[SccSnapshot],
 }
 
 impl SccBatchSwitch {
-    pub fn create(layout: StateRootLayout, state: Bytes, boot: Vec[SccSlotUpdate]) -> Result[SccBatchSwitch, SccBatchError] {
+    pub fn create(layout: StateRootLayout, state: Bytes, boot: DomainVec[SccSlotUpdate]) -> Result[SccBatchSwitch, SccBatchError] {
         if !state_root_layout_valid(layout) || state.len() != layout.size { return Err(SccBatchError.InvalidLayout) }
         let _ = scc_slot_mask(boot)?
         let state_copy = state.slice_owned(0, state.len()) catch { return Err(SccBatchError.OutOfMemory) }
@@ -331,12 +331,12 @@ impl SccBatchSwitch {
             state_copy.drop()
             return Err(SccBatchError.OutOfMemory)
         }
-        let Some(slots) = Vec[SccSlotBinding].try_owned_with_capacity(BATCH_SLOT_COUNT) else {
+        let Some(slots) = DomainVec[SccSlotBinding].try_owned_with_capacity(BATCH_SLOT_COUNT) else {
             fields.drop()
             state_copy.drop()
             return Err(SccBatchError.OutOfMemory)
         }
-        let Some(snapshots) = Vec[SccSnapshot].try_owned_with_capacity(BATCH_EPOCH_COUNT) else {
+        let Some(snapshots) = DomainVec[SccSnapshot].try_owned_with_capacity(BATCH_EPOCH_COUNT) else {
             slots.drop()
             fields.drop()
             state_copy.drop()

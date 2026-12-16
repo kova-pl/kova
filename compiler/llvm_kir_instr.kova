@@ -1,7 +1,8 @@
 //! KIR expression, instruction, statement, and pattern parsing.
 package kova_stage1
 
-import std.collections.{Vec, HashMap, HashSet}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.bytes.{Bytes}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, find_byte_offset, to_lower, contains}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -15,18 +16,18 @@ import llvm_kir_types
 import llvm_kir_scan
 import rt_atomic_intrinsics
 
-fn lkp_expr_arg(p: LkpParser, c: LkpCursor, scope: LkpScope, operands: Vec[LkpOperand]) -> Result[i64, String] {
+fn lkp_expr_arg(p: LkpParser, c: LkpCursor, scope: LkpScope, operands: DomainVec[LkpOperand]) -> Result[i64, String] {
     let id = try lkp_expr(p, c, scope)
     operands.push(LkpOperand { kind: "expr", index: id })
     return Ok(lkp_node_type(p, id))
 }
 
-fn lkp_cond_arg(p: LkpParser, c: LkpCursor, scope: LkpScope, operands: Vec[LkpOperand]) -> Result[void, String] {
+fn lkp_cond_arg(p: LkpParser, c: LkpCursor, scope: LkpScope, operands: DomainVec[LkpOperand]) -> Result[void, String] {
     let id = try lkp_expr_arg(p, c, scope, operands)
     return lkp_check_type(p, c, lkp_primitive(p, "bool"), id)
 }
 
-fn lkp_arguments(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]) -> Result[void, String] {
+fn lkp_arguments(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand]) -> Result[void, String] {
     while lkp_peek(c) != 41 { let _id = try lkp_expr_arg(p, c, scope, out) }
     return Ok(void)
 }
@@ -63,7 +64,7 @@ fn lkp_is_equality(p: LkpParser, id: i64) -> bool {
     return true
 }
 
-fn lkp_operator(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
+fn lkp_operator(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], head: String) -> Result[i64, String] {
     let op = try lkp_word_arg(c, out, "")
     let binary = op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "++" ||
         op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">=" ||
@@ -147,7 +148,7 @@ fn lkp_operator(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand
     return Ok(id)
 }
 
-fn lkp_structure_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
+fn lkp_structure_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], head: String) -> Result[i64, String] {
     if head == "field" {
         let base = try lkp_expr_arg(p, c, scope, out)
         let name = try lkp_word_arg(c, out, "")
@@ -174,7 +175,7 @@ fn lkp_structure_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpO
     let id = try lkp_named_type(p, c, name, "struct")
     let fields = lkp_type(p, id).fields
     if head == "struct_spread" { try lkp_check_type(p, c, id, try lkp_expr_arg(p, c, scope, out)) }
-    let initialized = Vec[i64].new()
+    let initialized = DomainVec[i64].new()
     defer initialized.drop()
     while lkp_peek(c) != 41 {
         let field = try lkp_word_arg(c, out, "=")
@@ -189,7 +190,7 @@ fn lkp_structure_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpO
     return Ok(id)
 }
 
-fn lkp_callable(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
+fn lkp_callable(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], head: String) -> Result[i64, String] {
     if head == "INVOKE" || head == "INVOKE_NOSUSPEND" {
         let ty = lkp_type(p, try lkp_expr_arg(p, c, scope, out))
         let start = out.len()
@@ -230,7 +231,7 @@ fn lkp_callable(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand
     return Ok(id)
 }
 
-fn lkp_array_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
+fn lkp_array_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], head: String) -> Result[i64, String] {
     let integer = lkp_primitive(p, "i64")
     if head == "ARRAY_LIT" || head == "ARRAY_REPEAT" {
         let name = try lkp_word_arg(c, out, "")
@@ -276,7 +277,7 @@ fn lkp_array_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOpera
     return Ok(lkp_derived(p, "slice", element, -1))
 }
 
-fn lkp_typed_intrinsic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
+fn lkp_typed_intrinsic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], head: String) -> Result[i64, String] {
     let integer = lkp_primitive(p, "i64")
     let unit = lkp_primitive(p, "void")
     if head == "BOX_ALLOC" || head == "BOX_FREE" {
@@ -309,7 +310,7 @@ fn lkp_typed_intrinsic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[Lkp
     return Ok(unit)
 }
 
-fn lkp_atomic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]) -> Result[i64, String] {
+fn lkp_atomic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand]) -> Result[i64, String] {
     let op = try lkp_word_arg(c, out, "")
     let width = try lkp_word_arg(c, out, "")
     let success = try lkp_word_arg(c, out, "")
@@ -327,7 +328,7 @@ fn lkp_atomic(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand])
     return Ok(lkp_primitive(p, atomic_result_type(op, width)))
 }
 
-fn lkp_format(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]) -> Result[i64, String] {
+fn lkp_format(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand]) -> Result[i64, String] {
     let _first = try lkp_string_arg(c, out)
     while lkp_peek(c) != 41 {
         let spec = try lkp_string_arg(c, out)
@@ -338,11 +339,11 @@ fn lkp_format(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand])
     return Ok(lkp_primitive(p, "String"))
 }
 
-fn lkp_trait_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], head: String) -> Result[i64, String] {
+fn lkp_trait_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], head: String) -> Result[i64, String] {
     let name = try lkp_word_arg(c, out, "")
     let id = p.traits.get(name) ?? -1
     if id < 0 { return Err(lkp_error(c, "unknown trait " + name)) }
-    let dyn_type = lkp_intern(p, "dyn", -1, -1, name, Vec[i64].new())
+    let dyn_type = lkp_intern(p, "dyn", -1, -1, name, DomainVec[i64].new())
     if head == "make_dyn" {
         let concrete = try lkp_word_arg(c, out, "")
         let type_id = try lkp_named_type(p, c, concrete, "struct")
@@ -630,7 +631,7 @@ fn lkp_is_place(p: LkpParser, id: i64) -> bool {
     return false
 }
 
-fn lkp_binding_type(p: LkpParser, c: LkpCursor, out: Vec[LkpOperand], expected: i64) -> Result[i64, String] {
+fn lkp_binding_type(p: LkpParser, c: LkpCursor, out: DomainVec[LkpOperand], expected: i64) -> Result[i64, String] {
     let id = try lkp_type_arg(p, c, out)
     let ty = lkp_type(p, id)
     let actual = if lkp_type(p, expected).kind == "errunion" && ty.kind == "res" { ty.second } else { id }
@@ -640,7 +641,7 @@ fn lkp_binding_type(p: LkpParser, c: LkpCursor, out: Vec[LkpOperand], expected: 
 
 fn lkp_new_block(p: LkpParser) -> i64 {
     let id = p.module.blocks.len()
-    p.module.blocks.push(LkpBlock { instructions: Vec[i64].new(), cleanups: Vec[i64].new() })
+    p.module.blocks.push(LkpBlock { instructions: DomainVec[i64].new(), cleanups: DomainVec[i64].new() })
     return id
 }
 
@@ -658,7 +659,7 @@ fn lkp_inline_block(p: LkpParser, c: LkpCursor, scope: LkpScope, expected: i64) 
     return Ok(id)
 }
 
-fn lkp_branch_arg(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], expected: i64) -> Result[void, String] {
+fn lkp_branch_arg(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], expected: i64) -> Result[void, String] {
     if try lkp_take_form(c, "block") {
         let body = try lkp_inline_block_body(p, c, scope, expected)
         try lkp_expect(c, 41, ")")
@@ -670,7 +671,7 @@ fn lkp_branch_arg(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOpera
     return lkp_check_assignment(p, c, expected, lkp_node_type(p, expr))
 }
 
-fn lkp_block_arg(out: Vec[LkpOperand], block: i64) {
+fn lkp_block_arg(out: DomainVec[LkpOperand], block: i64) {
     out.push(LkpOperand { kind: "block", index: block })
 }
 
@@ -715,7 +716,7 @@ fn lkp_inline_block_body(p: LkpParser, c: LkpCursor, scope: LkpScope, expected: 
     return Ok(id)
 }
 
-fn lkp_for_header(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]) -> Result[void, String] {
+fn lkp_for_header(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand]) -> Result[void, String] {
     let name = try lkp_word(c, "")
     let integer = lkp_primitive(p, "i64")
     let first = try lkp_expr_arg(p, c, scope, out)
@@ -797,7 +798,7 @@ fn lkp_simple_statement(p: LkpParser, c: LkpCursor, scope: LkpScope, node: LkpIn
 
 fn lkp_deferred_scope(scope: LkpScope) -> LkpScope {
     return LkpScope {
-        bindings: scope.bindings, cleanups: Vec[i64].new(), in_defer: true, function_id: scope.function_id,
+        bindings: scope.bindings, cleanups: DomainVec[i64].new(), in_defer: true, function_id: scope.function_id,
         inline_location: scope.inline_location,
     }
 }
@@ -837,7 +838,7 @@ fn lkp_inline_statement(p: LkpParser, c: LkpCursor, scope: LkpScope, id: i64) ->
     return Ok(void)
 }
 
-fn lkp_with_push(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], mem: bool) -> Result[void, String] {
+fn lkp_with_push(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], mem: bool) -> Result[void, String] {
     let id = lkp_node(p, c, scope, if mem { "mem" } else { "ctx" })
     let push = p.module.instructions.index_get(id)
     let pop_id = lkp_node(p, c, scope, if mem { "mem_pop" } else { "ctx_pop" })
@@ -856,7 +857,7 @@ fn lkp_with_push(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperan
     return Ok(void)
 }
 
-fn lkp_with_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]) -> Result[i64, String] {
+fn lkp_with_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand]) -> Result[i64, String] {
     let expected = try lkp_type_arg(p, c, out)
     let bindings = scope.bindings.len()
     let cleanup = scope.cleanups.len()
@@ -876,7 +877,7 @@ fn lkp_with_expr(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperan
     return Ok(expected)
 }
 
-fn lkp_pattern_bind(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], expected: i64,
+fn lkp_pattern_bind(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], expected: i64,
     binding_start: i64) -> Result[void, String] {
     let name = try lkp_word(c, ":,")
     try lkp_expect(c, 58, ":")
@@ -893,7 +894,7 @@ fn lkp_pattern_bind(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOpe
     return Ok(void)
 }
 
-fn lkp_pattern(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand], scrutinee: i64) -> Result[LkpPattern, String] {
+fn lkp_pattern(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand], scrutinee: i64) -> Result[LkpPattern, String] {
     let kind = try lkp_word_arg(c, out, ":")
     let mut pat = LkpPattern { kind: kind }
     if kind == "none" {
@@ -946,7 +947,7 @@ fn lkp_pattern(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]
     return Ok(pat)
 }
 
-fn lkp_has_pattern(patterns: Vec[LkpPattern], kind: String, tag: i64, member: i64) -> bool {
+fn lkp_has_pattern(patterns: DomainVec[LkpPattern], kind: String, tag: i64, member: i64) -> bool {
     let mut i = 0
     while i < patterns.len() {
         let pat = patterns.index_get(i)
@@ -956,7 +957,7 @@ fn lkp_has_pattern(patterns: Vec[LkpPattern], kind: String, tag: i64, member: i6
     return false
 }
 
-fn lkp_exhaustive(module: LkpModule, scrutinee: i64, patterns: Vec[LkpPattern]) -> bool {
+fn lkp_exhaustive(module: LkpModule, scrutinee: i64, patterns: DomainVec[LkpPattern]) -> bool {
     if lkp_has_pattern(patterns, "default", 0, -1) { return true }
     let ty = module.types.index_get(scrutinee)
     if ty.kind == "bool" { return lkp_has_pattern(patterns, "bool", 0, -1) && lkp_has_pattern(patterns, "bool", 1, -1) }
@@ -1018,7 +1019,7 @@ fn lkp_guard_facts(p: LkpParser, cond: i64, assignment_start: i64) -> Option[Lkp
     }
     let value = p.module.instructions.index_get(tail)
     if value.opcode != "bool" || value.operands.index_get(0).text != "0" { return None }
-    return Some(LkpMatchFacts { variable: variable, required: taken.pattern, excluded: Vec[LkpPattern].new() })
+    return Some(LkpMatchFacts { variable: variable, required: taken.pattern, excluded: DomainVec[LkpPattern].new() })
 }
 
 fn lkp_store_pattern(p: LkpParser, arm: i64, pattern: LkpPattern) {
@@ -1027,7 +1028,7 @@ fn lkp_store_pattern(p: LkpParser, arm: i64, pattern: LkpPattern) {
     let _set = p.module.instructions.set(arm, node)
 }
 
-fn lkp_match_coverage(module: LkpModule, scrutinee: i64, patterns: Vec[LkpPattern], facts: Option[LkpMatchFacts]) -> bool {
+fn lkp_match_coverage(module: LkpModule, scrutinee: i64, patterns: DomainVec[LkpPattern], facts: Option[LkpMatchFacts]) -> bool {
     if lkp_has_pattern(patterns, "default", 0, -1) { return true }
     match facts {
         Some(info) => {
@@ -1048,7 +1049,7 @@ fn lkp_match_coverage(module: LkpModule, scrutinee: i64, patterns: Vec[LkpPatter
     }
 }
 
-fn lkp_inline_match(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOperand]) -> Result[i64, String] {
+fn lkp_inline_match(p: LkpParser, c: LkpCursor, scope: LkpScope, out: DomainVec[LkpOperand]) -> Result[i64, String] {
     let expected = try lkp_type_arg(p, c, out)
     let scrutinee = try lkp_expr_arg(p, c, scope, out)
     try lkp_value(p, c, scrutinee)
@@ -1058,7 +1059,7 @@ fn lkp_inline_match(p: LkpParser, c: LkpCursor, scope: LkpScope, out: Vec[LkpOpe
         Some(info) => { if info.variable == variable { facts = Some(info) } },
         None => {},
     }
-    let patterns = Vec[LkpPattern].new()
+    let patterns = DomainVec[LkpPattern].new()
     defer patterns.drop()
     let mut defaulted = false
     while lkp_peek(c) != 41 {
@@ -1124,7 +1125,7 @@ fn lkp_node_falls_through(module: LkpModule, id: i64) -> bool {
         return lkp_block_falls_through(module, out.index_get(out.len() - 1).index)
     }
     if key == "MATCH" || key == "match" || key == "match_expr" {
-        let patterns = Vec[LkpPattern].new()
+        let patterns = DomainVec[LkpPattern].new()
         defer patterns.drop()
         let offset = if key == "MATCH" { 0 } else { 1 }
         let scrutinee = module.instructions.index_get(out.index_get(offset).index).type_id

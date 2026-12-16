@@ -5,7 +5,7 @@ import state
 import hir_derive
 import kinds
 import opt.table_derive_json.{JsonField, TableDeriveJson, emit_json_table_from}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 
 // Adapters used by the generated codecs in addition to the public JSON cursor.
 fn json_recipe_support(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
@@ -172,7 +172,7 @@ fn json_validate_shape(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     return true
 }
 
-fn json_write_open(out: Vec[DerivePiece], key: String, method: String) {
+fn json_write_open(out: DomainVec[DerivePiece], key: String, method: String) {
     if key == "" {
         derive_emit(out, "builder.@(", [DeriveArg.Name("elem_" + method)])
     } else {
@@ -180,7 +180,7 @@ fn json_write_open(out: Vec[DerivePiece], key: String, method: String) {
     }
 }
 
-fn json_write_value(input_scope: InputScope, decl_scope: DeclScope, out: Vec[DerivePiece], ty: i64, key: String, value: DeriveArg, depth: i64) {
+fn json_write_value(input_scope: InputScope, decl_scope: DeclScope, out: DomainVec[DerivePiece], ty: i64, key: String, value: DeriveArg, depth: i64) {
     let kind = aggregate_kind(decl_scope, ty)
     let element = json_vec_element(input_scope, decl_scope, ty)
     if wire_sensitive_type(input_scope, decl_scope, ty) {
@@ -227,7 +227,7 @@ fn json_write_value(input_scope: InputScope, decl_scope: DeclScope, out: Vec[Der
     }
 }
 
-fn json_write_field(input_scope: InputScope, decl_scope: DeclScope, out: Vec[DerivePiece], member: WireMember, key: String) {
+fn json_write_field(input_scope: InputScope, decl_scope: DeclScope, out: DomainVec[DerivePiece], member: WireMember, key: String) {
     if member.skipped { return }
     let field = DeriveArg.Name(member.name)
     if member.flatten {
@@ -248,10 +248,10 @@ fn json_write_field(input_scope: InputScope, decl_scope: DeclScope, out: Vec[Der
     if member.omit_none { derive_emit(out, "}\n", []) }
 }
 
-fn json_write_field_table(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, out: Vec[DerivePiece]) -> bool {
+fn json_write_field_table(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, out: DomainVec[DerivePiece]) -> bool {
     let count = svec_len(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty))
     if count > 65536 { return false }
-    let members = Vec[WireMember].with_capacity(count)
+    let members = DomainVec[WireMember].with_capacity(count)
     defer members.drop()
     for i in 0..count { members.push(wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, i, WIRE_WRITE)) }
     let data = emit_json_table_from(count, |i: i64| {
@@ -262,7 +262,7 @@ fn json_write_field_table(input_scope: InputScope, decl_scope: DeclScope, frame_
     }) catch { return false }
     defer data.drop()
     let table = TableDeriveJson.open(data) catch { return false }
-    let generated = Vec[DerivePiece].create()
+    let generated = DomainVec[DerivePiece].create()
     defer generated.drop()
     for i in 0..table.len() {
         let row = table.field(i) catch { return false }
@@ -275,7 +275,7 @@ fn json_write_field_table(input_scope: InputScope, decl_scope: DeclScope, frame_
     return true
 }
 
-fn json_recipe_write(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, out: Vec[DerivePiece]) {
+fn json_recipe_write(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, out: DomainVec[DerivePiece]) {
     let fields = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
     let types = member_types(decl_scope, ty)
     derive_emit(out, "pub fn to_json(self) -> String {\nlet mut builder = JsonBuilder.create()\ndefer builder.close()\n", [])
@@ -322,13 +322,13 @@ fn json_recipe_write(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     derive_emit(out, "return builder.finish()\n}\n", [])
 }
 
-fn json_read_checked(out: Vec[DerivePiece], call: String, path: String) {
+fn json_read_checked(out: DomainVec[DerivePiece], call: String, path: String) {
     derive_emit(out, "(", [])
     derive_emit(out, call, [])
     derive_emit(out, " catch error { return Err(__keel_json_problem(error, @)) })", [DeriveArg.Text(path)])
 }
 
-fn json_read_range(out: Vec[DerivePiece], ty: i64, path: String, read: String, condition: String) {
+fn json_read_range(out: DomainVec[DerivePiece], ty: i64, path: String, read: String, condition: String) {
     if condition != "" {
         derive_emit(out, "({ let number = ", [])
         json_read_checked(out, read, path)
@@ -343,14 +343,14 @@ fn json_read_range(out: Vec[DerivePiece], ty: i64, path: String, read: String, c
     }
 }
 
-fn json_read_custom(out: Vec[DerivePiece], ty: i64, path: String, decoder: String) {
+fn json_read_custom(out: DomainVec[DerivePiece], ty: i64, path: String, decoder: String) {
     // The decoder's error may expose the original input.
     derive_emit(out, "(@.@(", [DeriveArg.Type(ty), DeriveArg.Name(decoder)])
     json_read_checked(out, "__keel_json_read_raw(cursor)", path)
     derive_emit(out, ") catch _ { return Err(@) })", [DeriveArg.Text(path + ": custom JSON decoder rejected value")])
 }
 
-fn json_read_value(input_scope: InputScope, decl_scope: DeclScope, out: Vec[DerivePiece], ty: i64, path: String) {
+fn json_read_value(input_scope: InputScope, decl_scope: DeclScope, out: DomainVec[DerivePiece], ty: i64, path: String) {
     let decoder = wire_decoder(input_scope, decl_scope, ty)
     if decoder != "" { json_read_custom(out, ty, path, decoder); return }
     if wire_secret_string(input_scope, decl_scope, ty) {
@@ -400,12 +400,12 @@ fn json_read_value(input_scope: InputScope, decl_scope: DeclScope, out: Vec[Deri
 
 fn json_field_local(index: i64) -> DeriveArg { return DeriveArg.Name("__json_field" + i64_text(index)) }
 
-fn json_read_member(input_scope: InputScope, decl_scope: DeclScope, out: Vec[DerivePiece], field: WireMember, path: String) {
+fn json_read_member(input_scope: InputScope, decl_scope: DeclScope, out: DomainVec[DerivePiece], field: WireMember, path: String) {
     if field.decoder == "" { json_read_value(input_scope, decl_scope, out, field.ty, path) }
     else { json_read_custom(out, field.ty, path, field.decoder) }
 }
 
-fn json_matches_names(out: Vec[DerivePiece], names: i64, local: DeriveArg) {
+fn json_matches_names(out: DomainVec[DerivePiece], names: i64, local: DeriveArg) {
     if svec_len(names) == 0 { derive_emit(out, "false", []) }
     for i in 0..svec_len(names) {
         if i > 0 { derive_emit(out, " || ", []) }
@@ -413,7 +413,7 @@ fn json_matches_names(out: Vec[DerivePiece], names: i64, local: DeriveArg) {
     }
 }
 
-fn json_matches(out: Vec[DerivePiece], field: WireMember, local: DeriveArg) {
+fn json_matches(out: DomainVec[DerivePiece], field: WireMember, local: DeriveArg) {
     derive_emit(out, "@ == @", [local, DeriveArg.Text(field.wire_name)])
     if svec_len(field.aliases) > 0 {
         derive_emit(out, " || ", [])
@@ -424,7 +424,7 @@ fn json_matches(out: Vec[DerivePiece], field: WireMember, local: DeriveArg) {
 fn json_flatten_local(index: i64) -> DeriveArg { return DeriveArg.Name("__json_flat" + i64_text(index)) }
 fn json_flatten_seen(index: i64) -> DeriveArg { return DeriveArg.Name("__json_flat" + i64_text(index) + "_seen") }
 
-fn json_read_default(decl_scope: DeclScope, out: Vec[DerivePiece], ty: i64, index: i64, field: WireMember, path: String) {
+fn json_read_default(decl_scope: DeclScope, out: DomainVec[DerivePiece], ty: i64, index: i64, field: WireMember, path: String) {
     if field.defaulted {
         let info = meta_field_info(decl_scope, ty, index)
         derive_emit(out, "comptime (@)", [DeriveArg.Copy(ivec_get(info, 1), ivec_get(info, 2))])
@@ -435,7 +435,7 @@ fn json_read_default(decl_scope: DeclScope, out: Vec[DerivePiece], ty: i64, inde
     }
 }
 
-fn json_read_struct(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, name: String, out: Vec[DerivePiece]) {
+fn json_read_struct(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, name: String, out: DomainVec[DerivePiece]) {
     if wire_transparent(input_scope, decl_scope, ty) {
         let field = wire_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, 0, WIRE_READ)
         derive_emit(out, "return Ok(@ { @: ", [DeriveArg.Type(ty), DeriveArg.Name(field.name)])
@@ -513,7 +513,7 @@ fn json_read_struct(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     derive_emit(out, "\n})\n", [])
 }
 
-fn json_read_enum(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, name: String, out: Vec[DerivePiece]) {
+fn json_read_enum(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, name: String, out: DomainVec[DerivePiece]) {
     let variants = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
     let types = member_types(decl_scope, ty)
     json_read_checked(out, "cursor.expect_array_start()", name)
@@ -550,7 +550,7 @@ fn json_read_enum(input_scope: InputScope, decl_scope: DeclScope, frame_scope: F
     derive_emit(out, "return Err(@)\n", [DeriveArg.Text(name + ": unknown JSON variant")])
 }
 
-fn append_json_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, pos: i64, out: Vec[DerivePiece], methods: i64) {
+fn append_json_recipe(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, pos: i64, out: DomainVec[DerivePiece], methods: i64) {
     if !json_validate_shape(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, WIRE_WRITE) || !json_validate_shape(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, WIRE_READ) { return }
     if !recipe_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, "to_json", methods) || !recipe_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, "from_json", methods) ||
         !recipe_method(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, pos, "__keel_json_read", methods) { return }

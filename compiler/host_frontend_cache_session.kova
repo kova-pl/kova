@@ -16,7 +16,8 @@ import llvm_kir_parse.{lkp_hash_shard}
 import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_frontend_pass_stamp}
 import dev_cache.shm_zero_copy_comptime.{SHM_COMPTIME_FILE_HEADER, shm_encode_comptime_file, shm_comptime_file_payload}
 import std.bytes.{Bytes}
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.fmt.{Buf}
@@ -30,8 +31,8 @@ struct HfcScope {
     cache_override: String = "",
     gc_queue: Option[HostCacheGcQueue] = None,
     services: HostFrontendServices,
-    session: Vec[HfcSession],
-    compiler_digest: Vec[Bytes],
+    session: DomainVec[HfcSession],
+    compiler_digest: DomainVec[Bytes],
 }
 
 fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
@@ -40,8 +41,8 @@ fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
 }
 // A compiler entry owns its cache session and retained digest.
 pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn(HfcScope) -> T) -> T {
-    let sessions = Vec[HfcSession].new()
-    let compiler_digest = Vec[Bytes].new()
+    let sessions = DomainVec[HfcSession].new()
+    let compiler_digest = DomainVec[Bytes].new()
     defer sessions.drop()
     defer {
         for digest in compiler_digest { digest.drop() }
@@ -125,15 +126,15 @@ struct HfcSession {
     key: String,
     inputs: HfcInputs,
     base: Option[HfcEntry],
-    pending: Vec[HfcPackage],
-    loaded: Vec[String],
-    source_digests: HashMap[String, String],
-    patches: Vec[HfcPatch],
-    imports: HashMap[String, String],
-    import_graph: HashMap[String, Vec[String]],
-    surfaces: HashMap[String, String],
-    projections: HashMap[String, String],
-    displays: HashMap[String, String],
+    pending: DomainVec[HfcPackage],
+    loaded: DomainVec[String],
+    source_digests: DomainMap[String, String],
+    patches: DomainVec[HfcPatch],
+    imports: DomainMap[String, String],
+    import_graph: DomainMap[String, DomainVec[String]],
+    surfaces: DomainMap[String, String],
+    projections: DomainMap[String, String],
+    displays: DomainMap[String, String],
     mode: i64,
     next_patch: i64,
     cacheable: bool,
@@ -230,8 +231,8 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
     let kir = try hfc_read_cached_kir(session, digest, HFC_INPUT_LIMIT)
 
     let loaded = try hfc_json_strings(build_json_raw(manifest, "loaded"))
-    let files = Vec[HfcFile].new()
-    let packages = Vec[HfcPackage].new()
+    let files = DomainVec[HfcFile].new()
+    let packages = DomainVec[HfcPackage].new()
     let mut success = false
     defer { if !success { loaded.drop(); files.drop(); hfc_destroy_packages(packages) } }
     if loaded.len() == 0 { return Err("frontend entry has no loaded sources") }
@@ -254,7 +255,7 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
 
     let package_objects = try build_json_array(build_json_raw(manifest, "packages"))
     defer package_objects.drop()
-    let seen_packages = HashSet[String].with_capacity(package_objects.len())
+    let seen_packages = DomainSet[String].with_capacity(package_objects.len())
     defer seen_packages.drop()
     for item in package_objects {
         let pkg = try hfc_parse_package(item)
@@ -265,7 +266,7 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
     if packages.len() == 0 { return Err("frontend entry has no packages") }
     let shadowed_json = build_json_raw(manifest, "shadowed_builtins")
     let has_shadowed = starts_with(shadowed_json, "[")
-    let shadowed = if has_shadowed { try hfc_json_strings(shadowed_json) } else { Vec[String].new() }
+    let shadowed = if has_shadowed { try hfc_json_strings(shadowed_json) } else { DomainVec[String].new() }
     success = true
     return Ok(HfcEntry {
         files: files, loaded: loaded, packages: packages, shadowed: shadowed, kir: kir,
@@ -319,7 +320,7 @@ pub fn host_frontend_end(frontend: Option[HfcScope]) {
     if let Some(session) = scope.session.pop() { hfc_destroy_session(session) }
 }
 
-fn hfc_first_file_difference(current: Vec[HfcFile], previous: Vec[HfcFile]) -> String {
+fn hfc_first_file_difference(current: DomainVec[HfcFile], previous: DomainVec[HfcFile]) -> String {
     let shared = if current.len() < previous.len() { current.len() } else { previous.len() }
     for i in 0..shared {
         let file = current.index_get(i)
@@ -352,10 +353,10 @@ fn hfc_prepare_patches(session: HfcSession, base: HfcEntry) -> Result[bool, Stri
 }
 
 fn hfc_schedule_patches(session: HfcSession, base: HfcEntry) -> Result[void, String] {
-    let owners = HashMap[String, i64].new()
-    let pending = HashMap[i64, HfcPatch].new()
-    let roots = Vec[i64].new()
-    let graph = Vec[Vec[i64]].new()
+    let owners = DomainMap[String, i64].new()
+    let pending = DomainMap[i64, HfcPatch].new()
+    let roots = DomainVec[i64].new()
+    let graph = DomainVec[DomainVec[i64]].new()
     defer { owners.drop(); pending.drop(); roots.drop(); graph.drop() }
     defer { for edges in graph { edges.drop() } }
     for i in 0..base.packages.len() {
@@ -365,7 +366,7 @@ fn hfc_schedule_patches(session: HfcSession, base: HfcEntry) -> Result[void, Str
         }
     }
     for pkg in base.packages {
-        let edges = Vec[i64].new()
+        let edges = DomainVec[i64].new()
         for path in pkg.dependencies {
             if let Some(owner) = owners.get(path) { edges.push(owner) }
         }
@@ -417,19 +418,19 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     } else { None }
     let inputs = HfcInputs {
         capture: scope.capture,
-        files: Vec[HfcFile].new(), dependencies: Vec[HfcFile].new(),
-        ids: HashMap[String, String].new(), paths: HashMap[String, String].new(),
+        files: DomainVec[HfcFile].new(), dependencies: DomainVec[HfcFile].new(),
+        ids: DomainMap[String, String].new(), paths: DomainMap[String, String].new(),
         snapshot: HcaInputSnapshot.create(accelerated), memo: memo,
     }
     let mut session = HfcSession {
         project: project, services: services, fs: fs, interface_cas: Some(interface_cas), local: local,
         cache_root: cache_root, comptime_frame: comptime_frame,
-        state_key: "", key: "", inputs: inputs, source_digests: HashMap[String, String].new(),
-        base: None, pending: Vec[HfcPackage].new(), loaded: Vec[String].new(), patches: Vec[HfcPatch].new(),
-        imports: HashMap[String, String].new(), surfaces: HashMap[String, String].new(),
-        import_graph: HashMap[String, Vec[String]].new(),
-        projections: HashMap[String, String].new(),
-        displays: HashMap[String, String].new(), mode: 0, next_patch: 0,
+        state_key: "", key: "", inputs: inputs, source_digests: DomainMap[String, String].new(),
+        base: None, pending: DomainVec[HfcPackage].new(), loaded: DomainVec[String].new(), patches: DomainVec[HfcPatch].new(),
+        imports: DomainMap[String, String].new(), surfaces: DomainMap[String, String].new(),
+        import_graph: DomainMap[String, DomainVec[String]].new(),
+        projections: DomainMap[String, String].new(),
+        displays: DomainMap[String, String].new(), mode: 0, next_patch: 0,
         cacheable: true, shadowed_use: false, projection_failed: false, whole_hits: 0, patch_hits: 0, package_hits: 0,
         package_misses: 0, invalidations: 0,
     }
@@ -650,7 +651,7 @@ pub fn host_frontend_patch_file(frontend: Option[HfcScope]) -> String {
     return session.patches.index_get(session.next_patch).file.path
 }
 
-fn hfc_check_source_matches(digests: HashMap[String, String], id: String, path: String,
+fn hfc_check_source_matches(digests: DomainMap[String, String], id: String, path: String,
                             source: String, bmeta: HpbBmetaRead) -> bool {
     let expected = digests.get(id) ?? { return false }
     if ends_with(path, ".bmeta") {
@@ -740,7 +741,7 @@ pub fn host_frontend_record_dependency(frontend: Option[HfcScope], path: String,
     if let Some(edges) = session.import_graph.get(id) {
         edges.push(target)
     } else {
-        let edges = Vec[String].new()
+        let edges = DomainVec[String].new()
         edges.push(target)
         let _edges = session.import_graph.insert(id, edges)
     }
@@ -843,7 +844,7 @@ fn hfc_store_package(session: HfcSession, name: String, files_json: String, func
     let digest = try hfc_store_bmeta(session, metadata)
 
     let functions = try hfc_json_strings(functions_json)
-    let files = Vec[String].new()
+    let files = DomainVec[String].new()
     let mut surface = ""
     for display in displays {
         let id = hfc_package_file(session, display)
@@ -854,7 +855,7 @@ fn hfc_store_package(session: HfcSession, name: String, files_json: String, func
     }
     let imports = if files.len() == 1 { session.imports.get(files.index_get(0)) ?? "" } else { "" }
     let projection = if files.len() == 1 { session.projections.get(files.index_get(0)) ?? "" } else { "" }
-    let dependencies = Vec[String].new()
+    let dependencies = DomainVec[String].new()
     for file in files {
         if let Some(edges) = session.import_graph.get(file) {
             for edge in edges { if !hfc_strings_have(files, edge) { dependencies.push(edge) } }
@@ -883,19 +884,19 @@ fn hfc_create_entry(session: HfcSession, kir: String, patchable: bool, shadowed_
     if session.loaded.len() == 0 || session.pending.len() == 0 { return Err("frontend entry is incomplete") }
     let spans = scan_kir_function_spans(kir) catch { return Err("invalid frontend KIR function spans") }
     defer spans.drop()
-    let defined_set = HashMap[String, i64].new()
+    let defined_set = DomainMap[String, i64].new()
     defer defined_set.drop()
     for span in spans { let _added = defined_set.insert(span.name, 1) }
     let shadowed = try hfc_json_strings(shadowed_json)
-    let files = Vec[HfcFile].new()
-    let loaded = Vec[String].new()
-    let packages = Vec[HfcPackage].new()
+    let files = DomainVec[HfcFile].new()
+    let loaded = DomainVec[String].new()
+    let packages = DomainVec[HfcPackage].new()
     for source in session.inputs.files { files.push(source) }
     for id in session.loaded { loaded.push(id) }
     for i in 0..session.pending.len() {
         let mut pkg = session.pending.index_get(i)
         let declared = pkg.functions
-        let defined = Vec[String].new()
+        let defined = DomainVec[String].new()
         for name in declared { if defined_set.contains(name) { defined.push(name) } }
         pkg.functions = defined
         declared.drop()
@@ -941,7 +942,7 @@ fn hfc_patch_allowed(session: HfcSession, entry: HfcEntry) -> bool {
 }
 
 fn hfc_unused_changes(session: HfcSession, entry: HfcEntry, patch: HfcPatch, pkg: HfcPackage,
-                      unused: HashSet[String]) -> bool {
+                      unused: DomainSet[String]) -> bool {
     if !session.inputs.snapshot.enabled || session.patches.len() != 1 || pkg.projection == "" { return false }
     let current = session.projections.get(patch.file.id) ?? { return false }
     let before = split_vec(pkg.projection, "\n")
@@ -991,7 +992,7 @@ pub fn host_frontend_patch(frontend: Option[HfcScope], kir: String, bmeta: Strin
         return 0
     }
     let surface = session.surfaces.get(patch.file.id) ?? { return 0 }
-    let unused = HashSet[String].create()
+    let unused = DomainSet[String].create()
     defer unused.drop()
     let projected = surface != pkg.surface
     if projected && !hfc_unused_changes(session, entry, patch, pkg, unused) {
@@ -1039,7 +1040,7 @@ pub fn host_frontend_patch(frontend: Option[HfcScope], kir: String, bmeta: Strin
     }
 
     let old_files = entry.files
-    let files = Vec[HfcFile].new()
+    let files = DomainVec[HfcFile].new()
     for file in session.inputs.files { files.push(file) }
     entry.files = files
     hfc_publish_entry(session, entry) catch error {

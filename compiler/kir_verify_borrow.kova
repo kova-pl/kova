@@ -10,7 +10,8 @@ import stage1.pir.kpir_incremental.{KpirDeclarationRead}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_IO, PIR_EFFECT_SUSPEND, PirEffectContract}
 import annotation_effects.{BODY_EFFECT_IO, bundled_effect_declaration}
 import state
-import std.collections.{HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
 import std.text.{contains}
 
 fn kir_may_suspend(text: String) -> bool {
@@ -23,7 +24,7 @@ fn kir_verify_suspend_borrows(input_scope: InputScope, decl_scope: DeclScope, fr
     return kir_verify_effects(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, text, None, fallback, None)
 }
 
-fn kir_verify_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, text: String, forms: Option[Vec[String]], fallback: String,
+fn kir_verify_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, text: String, forms: Option[DomainVec[String]], fallback: String,
                       facts: Option[PirCheckContext]) -> bool {
     let pir = stage1_open_pir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, text, forms, fallback, facts, PirBuildMode.VerifyOnly) catch error {
         if error_count(report_scope) == 0 { report_error(report_scope, request_scope, "E0916", fallback, 1, 1, error) }
@@ -39,8 +40,8 @@ fn pir_effect_diagnostic(effects: u64) -> String {
     return "E0209"
 }
 
-fn stage1_pir_contracts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, request_scope: RequestScope) -> Vec[PirEffectContract] {
-    let contracts = Vec[PirEffectContract].new()
+fn stage1_pir_contracts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, request_scope: RequestScope) -> DomainVec[PirEffectContract] {
+    let contracts = DomainVec[PirEffectContract].new()
     for id in 0..svec_len(decl_table_of(decl_scope).fn_names) {
         let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
         let node = ivec_get(effect_graph_of(frame_scope).fn_effect_nodes, id)
@@ -71,21 +72,21 @@ struct PirCheckSource {
 }
 
 struct PirCheckContext {
-    views: Vec[String],
-    sources: Vec[PirCheckSource],
-    disarmed_drop_flags: Vec[String],
-    contracts: Vec[PirEffectContract],
-    frontend_bodies: Option[Vec[HirFrontendBody]],
+    views: DomainVec[String],
+    sources: DomainVec[PirCheckSource],
+    disarmed_drop_flags: DomainVec[String],
+    contracts: DomainVec[PirEffectContract],
+    frontend_bodies: Option[DomainVec[HirFrontendBody]],
 }
 
 fn stage1_pir_check_context(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, request_scope: RequestScope) -> PirCheckContext {
-    let views = Vec[String].new()
+    let views = DomainVec[String].new()
     let begin = first_aggregate_type()
     for slot in 0..ivec_len(aggregate_table(type_store_of(decl_scope))) {
         let ty = begin + slot
         if is_view_struct(decl_scope, ty) { views.push(aggregate_name(decl_scope, ty)) }
     }
-    let sources = Vec[PirCheckSource].new()
+    let sources = DomainVec[PirCheckSource].new()
     for mapping in st_kir_source_paths(emit_scope) {
         sources.push(PirCheckSource { display: mapping.key, kir_path: mapping.value })
     }
@@ -115,11 +116,11 @@ fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame
     }
     stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "kir_verify_borrow_parse_scratch")
     defer stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "kir_verify_borrow_walk_scratch")
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
     for name in inputs.views { let _view = views.insert(name) }
-    let reads: Option[Vec[KpirDeclarationRead]] = if let Some(capture) = st_kpir_read_capture(request_scope) { Some(capture.rows) } else { None }
-    let disarmed = HashSet[String].create()
+    let reads: Option[DomainVec[KpirDeclarationRead]] = if let Some(capture) = st_kpir_read_capture(request_scope) { Some(capture.rows) } else { None }
+    let disarmed = DomainSet[String].create()
     defer disarmed.drop()
     if !inputs.disarmed_drop_flags.is_empty() {
         for name in inputs.disarmed_drop_flags { let _flag = disarmed.insert(name) }
@@ -162,11 +163,11 @@ fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame
     }
 }
 
-fn stage1_open_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, text: String, forms: Option[Vec[String]], fallback: String) -> Result[PirModule, String] {
+fn stage1_open_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, text: String, forms: Option[DomainVec[String]], fallback: String) -> Result[PirModule, String] {
     return stage1_open_pir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, text, forms, fallback, None, PirBuildMode.Publishable)
 }
 
-fn stage1_open_pir(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, text: String, forms: Option[Vec[String]], fallback: String,
+fn stage1_open_pir(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, text: String, forms: Option[DomainVec[String]], fallback: String,
                    facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
     let frontend = if let Some(check) = facts { check.frontend_bodies } else { st_hir_frontend_bodies(request_scope) }
     return lkp_with_frontend_body_source[PirModule](text, forms, frontend, |source: LkpBodySource| -> Result[PirModule, String] {

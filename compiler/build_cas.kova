@@ -3,7 +3,7 @@ import std.internal.rt
 import build_dag
 import driver_stdio
 import runtime_abi
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.bytes.{Bytes}
 import std.text.{find_byte_offset, replace_all, split_vec, starts_with}
 import std.crypto.{sha256_hex}
@@ -13,7 +13,7 @@ extern "C" fn keel_env_get(name: String) -> String
 // No process-local index: independently opened caches share the global CAS.
 // Runtime filesystem capabilities supply confined, binary-safe atomic I/O.
 pub struct BuildCas { fs: BuildCacheFs, pin: i64 = 0 }
-pub struct BuildActionOutput { bytes: Bytes, used: Vec[BuildUsedSymbols], }
+pub struct BuildActionOutput { bytes: Bytes, used: DomainVec[BuildUsedSymbols], }
 pub struct BuildCachedOutput { bytes: Bytes, digest: String, hit: bool, cutoff: i64, }
 fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
     let opened = BuildCacheFs.open(path) catch { let mut end = build_str_len(path)
@@ -42,7 +42,7 @@ pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
     return Ok(BuildCas { fs: fs, pin: pin })
 }
 
-struct HostCacheGcQueue { arena: ArenaMgr, roots: Vec[String] }
+struct HostCacheGcQueue { arena: ArenaMgr, roots: DomainVec[String] }
 
 fn host_cache_gc_queue(queue: Option[HostCacheGcQueue], root: String) {
     let active = queue ?? { return }
@@ -85,7 +85,7 @@ fn build_cas_normalize_path(path: String) -> String {
     let absolute = starts_with(clean, "/") || drive
     let parts = split_vec(if drive { str_slice(clean, 3, clean.len()) } else { clean }, "/")
     defer parts.drop()
-    let stack = Vec[String].new()
+    let stack = DomainVec[String].new()
     defer stack.drop()
     // A UNC root includes both the server and share components.
     let minimum = if unc { 2 } else { 0 }
@@ -308,7 +308,7 @@ pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[Bytes], S
 fn build_cache_pack(out: Bytes, text: String) {
     build_append_text(out, build_i64_text(text.len()) + ":"); build_append_text(out, text)
 }
-fn build_cache_action_key(input: String, upstreams: Vec[BuildBmeta], early: bool) -> String {
+fn build_cache_action_key(input: String, upstreams: DomainVec[BuildBmeta], early: bool) -> String {
     let sorted = build_action_upstreams(upstreams) catch { return "" }; defer sorted.drop()
     let data = build_hash_frame(if early { "keel.early.v1" } else { "keel.action.v1" }); defer data.drop()
     build_cache_pack(data, "0"); build_cache_pack(data, ""); build_cache_pack(data, "keel.stage1")
@@ -325,8 +325,8 @@ fn build_cache_action_key(input: String, upstreams: Vec[BuildBmeta], early: bool
     while i < sorted.len() { let metadata = sorted.index_get(i); build_cache_pack(data, build_cache_upstream_path(metadata.pkg)); build_cache_pack(data, metadata.pkg); i += 1 }
     return build_blake3_bytes(data)
 }
-fn build_action_key(input: String, upstreams: Vec[BuildBmeta]) -> String { return build_cache_action_key(input, upstreams, false) }
-fn build_action_record(digest: String, upstreams: Vec[BuildBmeta], used: Vec[BuildUsedSymbols]) -> String {
+fn build_action_key(input: String, upstreams: DomainVec[BuildBmeta]) -> String { return build_cache_action_key(input, upstreams, false) }
+fn build_action_record(digest: String, upstreams: DomainVec[BuildBmeta], used: DomainVec[BuildUsedSymbols]) -> String {
     // Upstream metadata belongs in the separate native early record. This
     // compatibility helper uses the native renderer's unspecified-size value.
     return build_cache_render_action(digest, 0, used)
@@ -336,9 +336,9 @@ fn build_action_record(digest: String, upstreams: Vec[BuildBmeta], used: Vec[Bui
 // the logical output "artifact"; it has no public-bmeta output of its own.
 struct BuildCacheRecord {
     digest: String, size: Option[u64], bmeta: String, bmeta_size: Option[u64],
-    used: Vec[BuildUsedSymbols],
+    used: DomainVec[BuildUsedSymbols],
 }
-struct BuildCacheEarly { key: String, upstreams: Vec[BuildBmeta], paths: Vec[String] }
+struct BuildCacheEarly { key: String, upstreams: DomainVec[BuildBmeta], paths: DomainVec[String] }
 fn build_cache_hex(text: String) -> String { let out = build_buf_new(); let mut i = 0
     while i < text.len() { let ch = build_str_at(text, i)
         build_buf_push_byte(out, build_str_at("0123456789abcdef", ch / 16))
@@ -372,23 +372,23 @@ fn build_cache_unsigned(text: String) -> Result[u64, String] {
     }
     return Ok(value)
 }
-fn build_cache_fields(text: String, separator: i64) -> Vec[String] {
-    let fields = Vec[String].new(); let mut start = 0; let mut i = 0
+fn build_cache_fields(text: String, separator: i64) -> DomainVec[String] {
+    let fields = DomainVec[String].new(); let mut start = 0; let mut i = 0
     while i < text.len() {
         if build_str_at(text, i) == separator { fields.push(build_str_slice(text, start, i)); start = i + 1 }
         i += 1
     }
     fields.push(build_str_slice(text, start, text.len())); return fields
 }
-fn build_cache_lines(text: String) -> Result[Vec[String], String] {
+fn build_cache_lines(text: String) -> Result[DomainVec[String], String] {
     if text.len() == 0 || text.len() > 1048576 || build_str_at(text, text.len() - 1) != 10 { return Err("truncated or oversized cache record") }
     let lines = build_cache_fields(build_str_slice(text, 0, text.len() - 1), 10)
     return Ok(lines)
 }
-fn build_cache_normalize_usage(used: Vec[BuildUsedSymbols]) -> Vec[BuildUsedSymbols] {
-    let result = Vec[BuildUsedSymbols].new(); let mut i = 0
+fn build_cache_normalize_usage(used: DomainVec[BuildUsedSymbols]) -> DomainVec[BuildUsedSymbols] {
+    let result = DomainVec[BuildUsedSymbols].new(); let mut i = 0
     while i < used.len() { let usage = used.index_get(i)
-        let refs = Vec[BuildUsedSymbol].new(); let negative = Vec[String].new(); let mut j = 0
+        let refs = DomainVec[BuildUsedSymbol].new(); let negative = DomainVec[String].new(); let mut j = 0
         while j < usage.referenced.len() { let ref = usage.referenced.index_get(j); let mut k = 0
             while k < refs.len() && build_less(refs.index_get(k).name, ref.name) { k += 1 }
             if k == refs.len() || !build_str_eq(refs.index_get(k).name, ref.name) {
@@ -413,13 +413,13 @@ fn build_cache_normalize_usage(used: Vec[BuildUsedSymbols]) -> Vec[BuildUsedSymb
     }
     return result
 }
-fn build_cache_usage_destroy(used: Vec[BuildUsedSymbols]) { let mut i = 0
+fn build_cache_usage_destroy(used: DomainVec[BuildUsedSymbols]) { let mut i = 0
     while i < used.len() { used.index_get(i).referenced.drop(); used.index_get(i).negative.drop(); i += 1 }; used.drop()
 }
-fn build_cache_render_action(digest: String, size: u64, used: Vec[BuildUsedSymbols]) -> String {
+fn build_cache_render_action(digest: String, size: u64, used: DomainVec[BuildUsedSymbols]) -> String {
     return build_cache_render_native(digest, size, "", None, used)
 }
-fn build_cache_render_native(digest: String, size: u64, bmeta: String, bmeta_size: Option[u64], used: Vec[BuildUsedSymbols]) -> String {
+fn build_cache_render_native(digest: String, size: u64, bmeta: String, bmeta_size: Option[u64], used: DomainVec[BuildUsedSymbols]) -> String {
     let normalized = build_cache_normalize_usage(used); defer build_cache_usage_destroy(normalized)
     let out = build_buf_new(); build_buf_push_str(out, if used.is_empty() { "keel.action.v2\n" } else { "keel.action.v3\n" })
     let public_size = match bmeta_size { Some(value) => f"{value}", None => "-", }
@@ -456,7 +456,7 @@ fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
         if !v1 { size = Some(try build_cache_unsigned(fields.index_get(2))) }; i += 1
     }
     if build_str_eq(digest, "") || (v3 && !marker) { return Err("incomplete action record") }
-    let used = Vec[BuildUsedSymbols].new(); let mut ok = false
+    let used = DomainVec[BuildUsedSymbols].new(); let mut ok = false
     defer { if !ok { build_cache_usage_destroy(used) } }
     let mut positive: u64 = 0; let mut negative: u64 = 0; let mut seen_positive: u64 = 0; let mut seen_negative: u64 = 0
     while i < lines.len() { let fields = build_cache_fields(lines.index_get(i), 9); defer fields.drop()
@@ -467,7 +467,7 @@ fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
             if pkg.len() == 0 { return Err("empty usage package") }; let mut j = 0
             while j < used.len() { if build_str_eq(used.index_get(j).pkg, pkg) { return Err("duplicate usage package") }; j += 1 }
             positive = try build_cache_unsigned(fields.index_get(2)); negative = try build_cache_unsigned(fields.index_get(3)); seen_positive = 0; seen_negative = 0
-            used.push(BuildUsedSymbols { pkg: pkg, referenced: Vec[BuildUsedSymbol].new(), negative: Vec[String].new() })
+            used.push(BuildUsedSymbols { pkg: pkg, referenced: DomainVec[BuildUsedSymbol].new(), negative: DomainVec[String].new() })
         } else if build_str_eq(tag, "P") {
             if fields.len() != 3 || used.is_empty() { return Err("orphan symbol reference") }
             let name = try build_cache_unhex(fields.index_get(1)); let ref_digest = fields.index_get(2)
@@ -485,7 +485,7 @@ fn build_cache_parse_action(text: String) -> Result[BuildCacheRecord, String] {
 // A byte-preserving package -> logical bmeta path mapping, independent of host
 // path normalization. Native ActionSpec uses these same paths for both maps.
 fn build_cache_upstream_path(pkg: String) -> String { return "upstreams/" + build_cache_hex(pkg) + ".bmeta" }
-fn build_cache_render_early(key: String, dependencies: Vec[BuildBmeta]) -> String {
+fn build_cache_render_early(key: String, dependencies: DomainVec[BuildBmeta]) -> String {
     let upstreams = build_action_upstreams(dependencies) catch { return "" }; defer upstreams.drop()
     let out = build_buf_new(); build_buf_push_str(out, "keel.early.v1\n" + key + "\n" + build_i64_text(upstreams.len()) + "\n"); let mut i = 0
     while i < upstreams.len() { let metadata = upstreams.index_get(i)
@@ -508,7 +508,7 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
     if lines.len() < 3 || !build_str_eq(lines.index_get(0), "keel.early.v1") || !build_digest_valid(lines.index_get(1)) { return Err("invalid early record header") }
     let count = try build_cache_unsigned(lines.index_get(2))
     if count > 4096 { return Err("too many early upstreams") }
-    let upstreams = Vec[BuildBmeta].new(); let early = BuildCacheEarly { key: lines.index_get(1), upstreams: upstreams, paths: Vec[String].new() }; let mut ok = false
+    let upstreams = DomainVec[BuildBmeta].new(); let early = BuildCacheEarly { key: lines.index_get(1), upstreams: upstreams, paths: DomainVec[String].new() }; let mut ok = false
     defer { if !ok { build_cache_early_destroy(early) } }; let mut i = 3; let mut slot: u64 = 0
     while slot < count {
         if i + 1 >= lines.len() { return Err("truncated early metadata") }
@@ -520,7 +520,7 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
         while j < early.paths.len() { if build_str_eq(early.paths.index_get(j), path) { return Err("duplicate early upstream") }; j += 1 }
         let symbol_count = try build_cache_unsigned(h.index_get(4))
         if symbol_count > 1000000 { return Err("too many early symbols") }
-        early.paths.push(path); let symbols = Vec[BuildSymbol].new(); upstreams.push(BuildBmeta { pkg: pkg, semantic: semantic, link: link, symbols: symbols, payload: "" }); i += 2
+        early.paths.push(path); let symbols = DomainVec[BuildSymbol].new(); upstreams.push(BuildBmeta { pkg: pkg, semantic: semantic, link: link, symbols: symbols, payload: "" }); i += 2
         let mut symbol_slot: u64 = 0
         while symbol_slot < symbol_count {
             if i >= lines.len() { return Err("truncated early symbol") }
@@ -537,7 +537,7 @@ fn build_cache_parse_early(text: String) -> Result[BuildCacheEarly, String] {
     // Native v1 ignores complete trailing lines after its declared entries.
     ok = true; return Ok(early)
 }
-fn build_read_usage(text: String) -> Result[Vec[BuildUsedSymbols], String] {
+fn build_read_usage(text: String) -> Result[DomainVec[BuildUsedSymbols], String] {
     let record = try build_cache_parse_action(text); return Ok(record.used)
 }
 const BUILD_CACHE_RECORD_LIMIT: i64 = 1048576
@@ -583,19 +583,19 @@ fn build_publish_record(cache: BuildCas, area: String, key: String, text: String
 }
 // A standalone action record has usage but no previous semantic fingerprint.
 // It can prove only Level 2; lookup pairs it with early metadata for Level 1.
-fn build_record_cutoff(record: String, upstreams: Vec[BuildBmeta]) -> i64 {
+fn build_record_cutoff(record: String, upstreams: DomainVec[BuildBmeta]) -> i64 {
     let parsed = build_cache_parse_action(record) catch { return 0 }; defer build_cache_usage_destroy(parsed.used)
     if parsed.used.len() != upstreams.len() { return 0 }; let mut i = 0
     while i < upstreams.len() { let current = upstreams.index_get(i); let mut found = -1; let mut j = 0
         while j < parsed.used.len() { if build_str_eq(parsed.used.index_get(j).pkg, current.pkg) { found = j }; j += 1 }
         if found < 0 { return 0 }
-        let symbols = Vec[BuildSymbol].new(); defer symbols.drop()
+        let symbols = DomainVec[BuildSymbol].new(); defer symbols.drop()
         let unknown = BuildBmeta { pkg: current.pkg, semantic: "", link: "", symbols: symbols, payload: "" }
         if build_early_cutoff(unknown, current, parsed.used.index_get(found), true) == 0 { return 0 }; i += 1
     }
     return if upstreams.is_empty() { 1 } else { 2 }
 }
-fn build_cache_cutoff(previous: BuildCacheEarly, upstreams: Vec[BuildBmeta], used: Vec[BuildUsedSymbols]) -> i64 {
+fn build_cache_cutoff(previous: BuildCacheEarly, upstreams: DomainVec[BuildBmeta], used: DomainVec[BuildUsedSymbols]) -> i64 {
     if used.len() != upstreams.len() { return 0 }
     let mut verdict = 1; let mut i = 0
     while i < upstreams.len() { let current = upstreams.index_get(i); let mut old = -1; let mut usage = -1; let mut j = 0
@@ -607,9 +607,9 @@ fn build_cache_cutoff(previous: BuildCacheEarly, upstreams: Vec[BuildBmeta], use
     }
     return verdict
 }
-fn build_action_upstreams(dependencies: Vec[BuildBmeta]) -> Result[Vec[BuildBmeta], String] {
+fn build_action_upstreams(dependencies: DomainVec[BuildBmeta]) -> Result[DomainVec[BuildBmeta], String] {
     if dependencies.len() > 4096 { return Err("too many upstream packages") }
-    let upstreams = Vec[BuildBmeta].new(); let mut i = 0
+    let upstreams = DomainVec[BuildBmeta].new(); let mut i = 0
     while i < dependencies.len() { let upstream = dependencies.index_get(i)
         if build_str_eq(upstream.pkg, "") || !build_digest_valid(upstream.semantic) || !build_digest_valid(upstream.link) { upstreams.drop(); return Err("invalid upstream metadata") }
         let checked = build_sort_symbols(upstream.symbols) catch error { upstreams.drop(); return Err(error) }; checked.drop()
@@ -626,7 +626,7 @@ fn build_action_upstreams(dependencies: Vec[BuildBmeta]) -> Result[Vec[BuildBmet
 }
 // Read-only query: owns returned bytes, never executes or promotes records.
 // Missing or corrupt records/blobs are misses; invalid metadata is an error.
-pub fn build_cache_lookup(cache: BuildCas, input_key: String, dependencies: Vec[BuildBmeta]) -> Result[Option[BuildCachedOutput], String] {
+pub fn build_cache_lookup(cache: BuildCas, input_key: String, dependencies: DomainVec[BuildBmeta]) -> Result[Option[BuildCachedOutput], String] {
     let upstreams = try build_action_upstreams(dependencies); defer upstreams.drop()
     return build_lookup_action(cache, input_key, upstreams, false)
 }
@@ -650,7 +650,7 @@ fn build_cache_record_blob(cache: BuildCas, record: BuildCacheRecord) -> Result[
         None => { return Ok(None) },
     }
 }
-fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: Vec[BuildBmeta], promote: bool) -> Result[Option[BuildCachedOutput], String] {
+fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: DomainVec[BuildBmeta], promote: bool) -> Result[Option[BuildCachedOutput], String] {
     let key = build_action_key(input_key, upstreams); let early_key = build_cache_action_key(input_key, upstreams, true)
     let exact = build_read_cache_text(cache, build_cache_path("ac", key))
     // Invalid syntax, declared sizes and damaged CAS blobs are all misses.
@@ -696,7 +696,7 @@ fn build_lookup_action(cache: BuildCas, input_key: String, upstreams: Vec[BuildB
 }
 // input_key includes sources, toolchain, target, options and non-bmeta inputs.
 // Callbacks run only on a miss; successful results alone publish records.
-pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: Vec[BuildBmeta],
+pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: DomainVec[BuildBmeta],
     execute: fn() -> Result[BuildActionOutput, String]) -> Result[BuildCachedOutput, String] {
     let upstreams = try build_action_upstreams(dependencies); defer upstreams.drop()
     let found = try build_lookup_action(cache, input_key, upstreams, true)
@@ -717,7 +717,7 @@ pub fn build_cached_action(cache: BuildCas, input_key: String, dependencies: Vec
     if !upstreams.is_empty() && early_record.len() <= 1048576 { build_publish_record(cache, "early", early, early_record) catch error { output.bytes.drop(); return Err(error) } }
     return Ok(BuildCachedOutput { bytes: output.bytes, digest: digest, hit: false, cutoff: 0 })
 }
-fn build_record_cutoff_exact(record: String, upstreams: Vec[BuildBmeta]) -> bool {
+fn build_record_cutoff_exact(record: String, upstreams: DomainVec[BuildBmeta]) -> bool {
     // The native exact key already binds upstream inputs. No early metadata
     // or usage is required for an otherwise valid exact record.
     let parsed = build_cache_parse_action(record) catch { return false }; build_cache_usage_destroy(parsed.used); return true

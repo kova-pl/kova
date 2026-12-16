@@ -5,24 +5,25 @@ package kova_stage1
 import runtime_abi
 import llvm_lower_pir
 import std.bytes.{Bytes}
-import std.collections.{HashMap, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.internal.rt.{keel_str_address, keel_buf_free}
 import std.text.{parse_i64}
 
 extern "C" fn keel_buf_data_address(buffer: i64) -> i64
 extern "C" fn keel_buf_byte_len(buffer: i64) -> usize
 
-fn lmr_read_buffer(buffer: i64, records: Vec[String]) {
+fn lmr_read_buffer(buffer: i64, records: DomainVec[String]) {
     let address = unsafe { keel_buf_data_address(buffer) }
     let length = unsafe { builtin.lossy_to[i64](keel_buf_byte_len(buffer)) }
     lmr_read_span(address, length, records)
 }
 
-fn lmr_read_text(text: String, records: Vec[String]) {
+fn lmr_read_text(text: String, records: DomainVec[String]) {
     lmr_read_span(unsafe { keel_str_address(text) }, str_len(text), records)
 }
 
-fn lmr_read_span(address: i64, length: i64, records: Vec[String]) {
+fn lmr_read_span(address: i64, length: i64, records: DomainVec[String]) {
     let scratch = buf_new()
     defer { unsafe { keel_buf_free(scratch) } }
     let mut start = 0
@@ -35,7 +36,7 @@ fn lmr_read_span(address: i64, length: i64, records: Vec[String]) {
     if length > start { lmr_copy_record(scratch, address + start, length - start, records) }
 }
 
-fn lmr_copy_record(scratch: i64, address: i64, length: i64, records: Vec[String]) {
+fn lmr_copy_record(scratch: i64, address: i64, length: i64, records: DomainVec[String]) {
     unsafe {
         keel_buf_push_span(scratch, address, builtin.lossy_to[usize](length))
         records.push(ptr_load[String](keel_buf_take_text_value(scratch), 0))
@@ -46,7 +47,7 @@ struct LmrCursor {
     text: String,
     end: i64,
     address: i64,
-    offset: Vec[i64],
+    offset: DomainVec[i64],
 }
 
 struct LmrModule {
@@ -55,9 +56,9 @@ struct LmrModule {
     ctx: LlvmRef,
     builder: LlvmRef,
     di: LlvmRef,
-    types: HashMap[String, LlvmRef],
-    symbols: HashMap[String, LlvmRef],
-    metadata: HashMap[String, LlvmRef],
+    types: DomainMap[String, LlvmRef],
+    symbols: DomainMap[String, LlvmRef],
+    metadata: DomainMap[String, LlvmRef],
 }
 
 fn lmr_null() -> LlvmRef { return unsafe { ptr.from_addr[LlvmRef](0) } }
@@ -70,7 +71,7 @@ fn lmr_pointer(text: String) -> *mut u8 {
 fn lmr_u32(value: i64) -> u32 { return builtin.lossy_to[u32](value) }
 fn lmr_size(text: String) -> usize { return builtin.lossy_to[usize](str_len(text)) }
 
-fn lmr_refs(refs: Vec[LlvmRef]) -> Result[Bytes, String] {
+fn lmr_refs(refs: DomainVec[LlvmRef]) -> Result[Bytes, String] {
     return lil_llvm_refs(refs.len(), |i: i64| { return refs.index_get(i) })
 }
 
@@ -78,7 +79,7 @@ fn lmr_items(bytes: Bytes) -> *mut LlvmRef {
     return unsafe { ptr.from_addr[*mut LlvmRef](builtin.addr(bytes.as_mut_ptr())) }
 }
 
-fn lmr_cursor(text: String, mut offset: Vec[i64]) -> LmrCursor {
+fn lmr_cursor(text: String, mut offset: DomainVec[i64]) -> LmrCursor {
     offset.index_set(0, 0)
     return LmrCursor { text: text, end: str_len(text), address: unsafe { keel_str_address(text) }, offset: offset }
 }
@@ -171,7 +172,7 @@ fn lmr_name(c: LmrCursor) -> Result[String, String] {
     return Ok(lmr_unquote(token))
 }
 
-fn lmr_type_list(m: LmrModule, c: LmrCursor, close: String, types: Vec[LlvmRef]) -> Result[void, String] {
+fn lmr_type_list(m: LmrModule, c: LmrCursor, close: String, types: DomainVec[LlvmRef]) -> Result[void, String] {
     if lmr_take(c, close) { return Ok(void) }
     while true {
         types.push(try lmr_type(m, c))
@@ -203,7 +204,7 @@ fn lmr_type(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
     if token == "{" || token == "<" {
         let packed = token == "<"
         if packed { try lmr_expect(c, "{") }
-        let types = Vec[LlvmRef].new()
+        let types = DomainVec[LlvmRef].new()
         defer types.drop()
         try lmr_type_list(m, c, "}", types)
         if packed { try lmr_expect(c, ">") }
@@ -240,7 +241,7 @@ fn lmr_named_type(m: LmrModule, c: LmrCursor, declare: bool) -> Result[void, Str
     if lmr_take(c, "opaque") { return Ok(void) }
     let packed = lmr_take(c, "<")
     try lmr_expect(c, "{")
-    let fields = Vec[LlvmRef].new()
+    let fields = DomainVec[LlvmRef].new()
     defer fields.drop()
     try lmr_type_list(m, c, "}", fields)
     if packed { try lmr_expect(c, ">") }
@@ -303,7 +304,7 @@ fn lmr_constant(m: LmrModule, c: LmrCursor, ty: LlvmRef) -> Result[LlvmRef, Stri
         let packed = token == "<" && lmr_take(c, "{")
         let vector = token == "<" && !packed
         let close = if token == "[" { "]" } else if vector { ">" } else { "}" }
-        let values = Vec[LlvmRef].new()
+        let values = DomainVec[LlvmRef].new()
         defer values.drop()
         if !lmr_take(c, close) {
             while true {
@@ -349,7 +350,7 @@ fn lmr_const_gep(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
     try lmr_expect(c, ",")
     let pointer_type = try lmr_type(m, c)
     let base = try lmr_constant(m, c, pointer_type)
-    let indices = Vec[LlvmRef].new()
+    let indices = DomainVec[LlvmRef].new()
     defer indices.drop()
     while lmr_take(c, ",") {
         let ty = try lmr_type(m, c)
@@ -427,7 +428,7 @@ fn lmr_attr(m: LmrModule, c: LmrCursor, slot: u32) -> Result[Option[LmrAttr], St
     return Ok(Some(LmrAttr { token: token, value: value, slot: slot }))
 }
 
-fn lmr_attrs(m: LmrModule, c: LmrCursor, slot: u32, attrs: Vec[LmrAttr]) -> Result[void, String] {
+fn lmr_attrs(m: LmrModule, c: LmrCursor, slot: u32, attrs: DomainVec[LmrAttr]) -> Result[void, String] {
     while let Some(attr) = try lmr_attr(m, c, slot) { attrs.push(attr) }
     return Ok(void)
 }
@@ -493,7 +494,7 @@ fn lmr_calling_convention(c: LmrCursor) -> Result[u32, String] {
     return Ok(0)
 }
 
-fn lmr_function_type(m: LmrModule, result: LlvmRef, types: Vec[LlvmRef], vararg: bool) -> Result[LlvmRef, String] {
+fn lmr_function_type(m: LmrModule, result: LlvmRef, types: DomainVec[LlvmRef], vararg: bool) -> Result[LlvmRef, String] {
     let refs = try lmr_refs(types)
     defer refs.drop()
     return Ok(unsafe { (*m.api).function_type(result, lmr_items(refs), lmr_u32(types.len()), if vararg { 1 } else { 0 }) })
@@ -535,18 +536,18 @@ fn lmr_global(m: LmrModule, c: LmrCursor, declare: bool) -> Result[void, String]
     return Ok(void)
 }
 
-fn lmr_function(m: LmrModule, c: LmrCursor, names: Vec[String]) -> Result[LlvmRef, String] {
+fn lmr_function(m: LmrModule, c: LmrCursor, names: DomainVec[String]) -> Result[LlvmRef, String] {
     let defining = lmr_next(c) == "define"
     let props = try lmr_linkage(c)
     let cc = try lmr_calling_convention(c)
-    let attrs = Vec[LmrAttr].new()
+    let attrs = DomainVec[LmrAttr].new()
     defer attrs.drop()
     try lmr_attrs(m, c, 0, attrs)
     let ret = try lmr_type(m, c)
     try lmr_expect(c, "@")
     let name = try lmr_name(c)
     try lmr_expect(c, "(")
-    let types = Vec[LlvmRef].new()
+    let types = DomainVec[LlvmRef].new()
     defer types.drop()
     let mut vararg = false
     if !lmr_take(c, ")") {
@@ -606,7 +607,7 @@ fn lmr_metadata_operand(m: LmrModule, c: LmrCursor) -> Result[LlvmRef, String] {
     return Ok(unsafe { (*m.api).value_metadata(value) })
 }
 
-fn lmr_metadata_fields(c: LmrCursor, fields: HashMap[String, String]) -> Result[void, String] {
+fn lmr_metadata_fields(c: LmrCursor, fields: DomainMap[String, String]) -> Result[void, String] {
     try lmr_expect(c, "(")
     if lmr_take(c, ")") { return Ok(void) }
     while true {
@@ -624,13 +625,13 @@ fn lmr_metadata_fields(c: LmrCursor, fields: HashMap[String, String]) -> Result[
     return lmr_expect(c, ")")
 }
 
-fn lmr_field_ref(m: LmrModule, fields: HashMap[String, String], key: String, c: LmrCursor) -> Result[LlvmRef, String] {
+fn lmr_field_ref(m: LmrModule, fields: DomainMap[String, String], key: String, c: LmrCursor) -> Result[LlvmRef, String] {
     let ref = fields.get(key) ?? { return Err(lmr_error(c, "missing debug operand " + key)) }
     return Ok(m.metadata.get(ref) ?? { return Err(lmr_error(c, "unknown debug operand !" + ref)) })
 }
 
 fn lmr_debug_node(m: LmrModule, c: LmrCursor, kind: String) -> Result[LlvmRef, String] {
-    let fields = HashMap[String, String].new()
+    let fields = DomainMap[String, String].new()
     defer fields.drop()
     try lmr_metadata_fields(c, fields)
     if kind == "DIFile" {
@@ -697,7 +698,7 @@ fn lmr_metadata(m: LmrModule, c: LmrCursor, named: bool) -> Result[void, String]
         m.metadata.insert(key, temp)
         temp
     } else { lmr_null() }
-    let items = Vec[LlvmRef].new()
+    let items = DomainVec[LlvmRef].new()
     defer items.drop()
     if !lmr_take(c, "}") {
         while true {
@@ -753,9 +754,9 @@ struct LmrPhi {
 
 struct LmrBody {
     m: LmrModule,
-    locals: HashMap[String, LlvmRef],
-    blocks: HashMap[String, LlvmRef],
-    phis: Vec[LmrPhi],
+    locals: DomainMap[String, LlvmRef],
+    blocks: DomainMap[String, LlvmRef],
+    phis: DomainVec[LmrPhi],
 }
 
 struct LmrValue { ty: LlvmRef, value: LlvmRef }
@@ -786,11 +787,11 @@ fn lmr_label(b: LmrBody, c: LmrCursor) -> Result[LlvmRef, String] {
 fn lmr_call(b: LmrBody, c: LmrCursor, tail: u32) -> Result[LlvmRef, String] {
     let m = b.m
     let cc = try lmr_calling_convention(c)
-    let attrs = Vec[LmrAttr].new()
+    let attrs = DomainVec[LmrAttr].new()
     defer attrs.drop()
     try lmr_attrs(m, c, 0, attrs)
     let ret = try lmr_type(m, c)
-    let types = Vec[LlvmRef].new()
+    let types = DomainVec[LlvmRef].new()
     defer types.drop()
     let mut signature = lmr_null()
     if lmr_take(c, "(") {
@@ -825,7 +826,7 @@ fn lmr_call(b: LmrBody, c: LmrCursor, tail: u32) -> Result[LlvmRef, String] {
         try lmr_operand(b, c, pointer_type)
     }
     try lmr_expect(c, "(")
-    let args = Vec[LlvmRef].new()
+    let args = DomainVec[LlvmRef].new()
     defer args.drop()
     if !lmr_take(c, ")") {
         while true {
@@ -993,7 +994,7 @@ fn lmr_gep(b: LmrBody, c: LmrCursor) -> Result[LlvmRef, String] {
     let source = try lmr_type(m, c)
     try lmr_expect(c, ",")
     let pointer = try lmr_value(b, c)
-    let indices = Vec[LlvmRef].new()
+    let indices = DomainVec[LlvmRef].new()
     defer indices.drop()
     while true {
         let offset = c.offset.index_get(0)
@@ -1108,7 +1109,7 @@ fn lmr_aggregate(b: LmrBody, c: LmrCursor, insert: bool) -> Result[LlvmRef, Stri
         try lmr_expect(c, ",")
         value.value
     } else { lmr_null() }
-    let indices = Vec[u32].new()
+    let indices = DomainVec[u32].new()
     defer indices.drop()
     while true {
         indices.push(lmr_u32(try lmr_number(c)))
@@ -1225,16 +1226,16 @@ fn lmr_instruction(b: LmrBody, c: LmrCursor) -> Result[void, String] {
     return lmr_expect(c, "")
 }
 
-struct LmrFunction { value: LlvmRef, names: Vec[String], start: i64, end: i64 }
+struct LmrFunction { value: LlvmRef, names: DomainVec[String], start: i64, end: i64 }
 
 fn lmr_body_label(text: String) -> bool {
     return str_len(text) > 0 && str_at(text, 0) > 32 && str_at(text, str_len(text) - 1) == 58
 }
 
-fn lmr_body(m: LmrModule, lines: Vec[String], offset: Vec[i64], f: LmrFunction) -> Result[void, String] {
-    let locals = HashMap[String, LlvmRef].new()
-    let blocks = HashMap[String, LlvmRef].new()
-    let phis = Vec[LmrPhi].new()
+fn lmr_body(m: LmrModule, lines: DomainVec[String], offset: DomainVec[i64], f: LmrFunction) -> Result[void, String] {
+    let locals = DomainMap[String, LlvmRef].new()
+    let blocks = DomainMap[String, LlvmRef].new()
+    let phis = DomainVec[LmrPhi].new()
     defer { locals.drop(); blocks.drop(); phis.drop() }
     let b = LmrBody { m: m, locals: locals, blocks: blocks, phis: phis }
     for i in 0..f.names.len() {
@@ -1285,7 +1286,7 @@ fn lmr_body(m: LmrModule, lines: Vec[String], offset: Vec[i64], f: LmrFunction) 
     return Ok(void)
 }
 
-fn lmr_replay(m: LmrModule, lines: Vec[String], offset: Vec[i64]) -> Result[void, String] {
+fn lmr_replay(m: LmrModule, lines: DomainVec[String], offset: DomainVec[i64]) -> Result[void, String] {
     for text in lines {
         if str_starts_with(text, "%") { try lmr_named_type(m, lmr_cursor(text, offset), true) }
     }
@@ -1296,7 +1297,7 @@ fn lmr_replay(m: LmrModule, lines: Vec[String], offset: Vec[i64]) -> Result[void
     for text in lines {
         if str_starts_with(text, "!") { try lmr_metadata(m, lmr_cursor(text, offset), true) }
     }
-    let functions = Vec[LmrFunction].new()
+    let functions = DomainVec[LmrFunction].new()
     defer {
         for f in functions { f.names.drop() }
         functions.drop()
@@ -1308,7 +1309,7 @@ fn lmr_replay(m: LmrModule, lines: Vec[String], offset: Vec[i64]) -> Result[void
         if str_starts_with(text, "@") {
             try lmr_global(m, lmr_cursor(text, offset), true)
         } else if str_starts_with(text, "declare ") || str_starts_with(text, "define ") {
-            let names = Vec[String].new()
+            let names = DomainVec[String].new()
             let value = lmr_function(m, lmr_cursor(text, offset), names) catch error { names.drop(); return Err(error) }
             let start = i
             if str_starts_with(text, "define ") {
@@ -1330,7 +1331,7 @@ fn lmr_replay(m: LmrModule, lines: Vec[String], offset: Vec[i64]) -> Result[void
     return Ok(void)
 }
 
-fn lmr_construct(cgu: LilCgu, lines: Vec[String]) -> Result[void, String] {
+fn lmr_construct(cgu: LilCgu, lines: DomainVec[String]) -> Result[void, String] {
     let api = unsafe { keel_llvm_bridge_module_api(4) }
     if builtin.addr(api) == 0 { return Err("LLVM module builder ABI unavailable") }
     let handle = try lil_bytes(sizeof[usize]())
@@ -1347,14 +1348,14 @@ fn lmr_construct(cgu: LilCgu, lines: Vec[String]) -> Result[void, String] {
     return lil_bridge_check(verified, cgu.error, "verify constructed LLVM module")
 }
 
-fn lmr_populate(api: *const LilLlvmApi, module: LlvmRef, lines: Vec[String]) -> Result[void, String] {
+fn lmr_populate(api: *const LilLlvmApi, module: LlvmRef, lines: DomainVec[String]) -> Result[void, String] {
     let ctx = unsafe { (*api).module_context(module) }
     let builder = unsafe { (*api).create_builder(ctx) }
     let di = unsafe { (*api).di_create(module) }
-    let types = HashMap[String, LlvmRef].new()
-    let symbols = HashMap[String, LlvmRef].new()
-    let metadata = HashMap[String, LlvmRef].new()
-    let offset = Vec[i64].new()
+    let types = DomainMap[String, LlvmRef].new()
+    let symbols = DomainMap[String, LlvmRef].new()
+    let metadata = DomainMap[String, LlvmRef].new()
+    let offset = DomainVec[i64].new()
     offset.push(0)
     let m = LmrModule { api: api, module: module, ctx: ctx, builder: builder,
         di: di, types: types, symbols: symbols, metadata: metadata }
@@ -1370,7 +1371,7 @@ fn lmr_populate(api: *const LilLlvmApi, module: LlvmRef, lines: Vec[String]) -> 
     return Ok(void)
 }
 
-fn lmr_inspect_target(target: LilTarget, records: Vec[String]) -> Result[String, String] {
+fn lmr_inspect_target(target: LilTarget, records: DomainVec[String]) -> Result[String, String] {
     let api = unsafe { keel_llvm_bridge_module_api(4) }
     if builtin.addr(api) == 0 { return Err("LLVM module builder ABI unavailable") }
     let ctx = unsafe { (*api).context_create() }

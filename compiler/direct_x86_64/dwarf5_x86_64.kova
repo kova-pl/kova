@@ -12,7 +12,8 @@ import stage1.opt.elf64_direct_writer.{
     binary_buffer, binary_cstring, binary_le, binary_patch_le, binary_zeroes,
 }
 import std.bytes.{Bytes}
-import std.collections.{HashMap, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.text.{byte_at, byte_len, byte_slice}
 
 pub struct DxDebugLineRow {
@@ -31,8 +32,8 @@ pub struct DxDebugFn {
     pub text_size: i64,
     pub ret_type_id: i64,
     pub frame_restored_at: i64, // .text PC right after `pop rbp` (at `ret`), or -1
-    pub lines: Vec[DxDebugLineRow],
-    pub locals: Vec[DxLocalInfo],
+    pub lines: DomainVec[DxDebugLineRow],
+    pub locals: DomainVec[DxLocalInfo],
 }
 
 pub struct DxDebugFileEntry {
@@ -41,10 +42,10 @@ pub struct DxDebugFileEntry {
 }
 
 pub struct DxDebugFileTable {
-    pub dirs: Vec[String],
-    pub dir_map: HashMap[String, i64],
-    pub files: Vec[DxDebugFileEntry],
-    pub file_map: HashMap[String, i64],
+    pub dirs: DomainVec[String],
+    pub dir_map: DomainMap[String, i64],
+    pub files: DomainVec[DxDebugFileEntry],
+    pub file_map: DomainMap[String, i64],
 }
 
 fn dx_split_dir_base(path: String) -> (String, String) {
@@ -67,10 +68,10 @@ fn dx_split_dir_base(path: String) -> (String, String) {
 }
 
 pub fn dx_debug_files_new(primary_path: String) -> DxDebugFileTable {
-    let dirs = Vec[String].new()
-    let dir_map = HashMap[String, i64].new()
-    let files = Vec[DxDebugFileEntry].new()
-    let file_map = HashMap[String, i64].new()
+    let dirs = DomainVec[String].new()
+    let dir_map = DomainMap[String, i64].new()
+    let files = DomainVec[DxDebugFileEntry].new()
+    let file_map = DomainMap[String, i64].new()
     let tbl = DxDebugFileTable { dirs: dirs, dir_map: dir_map, files: files, file_map: file_map }
     let _zero = dx_debug_intern_file(tbl, if primary_path != "" { primary_path } else { "module.kova" })
     return tbl
@@ -250,7 +251,7 @@ fn dx_encode_info(
     module: LkpModule,
     files: DxDebugFileTable,
     text_size: i64,
-    fns: Vec[DxDebugFn],
+    fns: DomainVec[DxDebugFn],
 ) -> Result[void, ElfError] {
     let out = info_sec.data
     try binary_zeroes(out, 4) // unit_length placeholder
@@ -281,9 +282,9 @@ fn dx_encode_info(
     try binary_le(out, builtin.lossy_to[u64](fallback_u8_die), 4)
 
     // Emit a DIE for every type in `module.types` and backpatch `DW_FORM_ref4` edges!
-    let die_offsets = Vec[i64].new()
+    let die_offsets = DomainVec[i64].new()
     defer die_offsets.drop()
-    let patches = Vec[DxTypePatch].new()
+    let patches = DomainVec[DxTypePatch].new()
     defer patches.drop()
 
     let mut ti: i64 = 0
@@ -437,7 +438,7 @@ fn dx_encode_info(
 fn dx_encode_line_table(
     line_sec: ElfExtraSection,
     files: DxDebugFileTable,
-    fns: Vec[DxDebugFn],
+    fns: DomainVec[DxDebugFn],
 ) -> Result[void, ElfError] {
     let out = line_sec.data
     try binary_zeroes(out, 4) // unit_length
@@ -552,7 +553,7 @@ fn dx_cfi_advance(out: Bytes, delta: i64) -> Result[void, ElfError] {
     return binary_le(out, d, 4)
 }
 
-fn dx_encode_eh_frame(eh_sec: ElfExtraSection, fns: Vec[DxDebugFn]) -> Result[void, ElfError] {
+fn dx_encode_eh_frame(eh_sec: ElfExtraSection, fns: DomainVec[DxDebugFn]) -> Result[void, ElfError] {
     let out = eh_sec.data
     // CIE
     try binary_zeroes(out, 8) // length + CIE_id (0)
@@ -598,36 +599,36 @@ fn dx_encode_eh_frame(eh_sec: ElfExtraSection, fns: Vec[DxDebugFn]) -> Result[vo
 }
 
 pub fn dx_append_dwarf5_sections(
-    extras: Vec[ElfExtraSection],
+    extras: DomainVec[ElfExtraSection],
     module: LkpModule,
     files: DxDebugFileTable,
     text_size: i64,
-    fns: Vec[DxDebugFn],
+    fns: DomainVec[DxDebugFn],
 ) -> Result[void, String] {
     let eh_buf = binary_buffer(256) catch { return Err("cannot allocate .eh_frame") }
     let eh_sec = ElfExtraSection {
-        name: ".eh_frame", flags: ELF_ALLOC, alignment: 8, data: eh_buf, relocations: Vec[ElfRelocation].new(),
+        name: ".eh_frame", flags: ELF_ALLOC, alignment: 8, data: eh_buf, relocations: DomainVec[ElfRelocation].new(),
     }
     extras.push(eh_sec)
     dx_encode_eh_frame(eh_sec, fns) catch { return Err("failed to encode x86_64 .eh_frame") }
 
     let abbrev_buf = binary_buffer(128) catch { return Err("cannot allocate .debug_abbrev") }
     let abbrev_sec = ElfExtraSection {
-        name: ".debug_abbrev", flags: 0, alignment: 1, data: abbrev_buf, relocations: Vec[ElfRelocation].new(),
+        name: ".debug_abbrev", flags: 0, alignment: 1, data: abbrev_buf, relocations: DomainVec[ElfRelocation].new(),
     }
     extras.push(abbrev_sec)
     dx_encode_abbrev(abbrev_sec.data) catch { return Err("failed to encode .debug_abbrev") }
 
     let line_buf = binary_buffer(512) catch { return Err("cannot allocate .debug_line") }
     let line_sec = ElfExtraSection {
-        name: ".debug_line", flags: 0, alignment: 1, data: line_buf, relocations: Vec[ElfRelocation].new(),
+        name: ".debug_line", flags: 0, alignment: 1, data: line_buf, relocations: DomainVec[ElfRelocation].new(),
     }
     extras.push(line_sec)
     dx_encode_line_table(line_sec, files, fns) catch { return Err("failed to encode .debug_line") }
 
     let info_buf = binary_buffer(1024) catch { return Err("cannot allocate .debug_info") }
     let info_sec = ElfExtraSection {
-        name: ".debug_info", flags: 0, alignment: 1, data: info_buf, relocations: Vec[ElfRelocation].new(),
+        name: ".debug_info", flags: 0, alignment: 1, data: info_buf, relocations: DomainVec[ElfRelocation].new(),
     }
     extras.push(info_sec)
     dx_encode_info(info_sec, module, files, text_size, fns) catch { return Err("failed to encode .debug_info") }

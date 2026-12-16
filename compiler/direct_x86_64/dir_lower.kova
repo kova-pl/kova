@@ -28,7 +28,8 @@ import stage1.opt.elf64_direct_writer.{
     build_elf64_relocatable,
 }
 import std.bytes.{Bytes}
-import std.collections.{HashMap, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.text.{byte_at, byte_len, byte_slice, starts_with}
 import std.fmt.{fmt_i64}
 
@@ -59,11 +60,11 @@ struct DxLowerCtx {
     cache: DxRaxCache,
     frame: DxFrame,
     rodata: DxRodataPool,
-    fn_by_name: HashMap[String, i64],
-    vtables_by_pair: HashMap[String, String], // "Trait::Concrete" -> vtable symbol
+    fn_by_name: DomainMap[String, i64],
+    vtables_by_pair: DomainMap[String, String], // "Trait::Concrete" -> vtable symbol
     debug_files: DxDebugFileTable,
     fn_file_idx: i64,
-    line_rows: Vec[DxDebugLineRow],
+    line_rows: DomainVec[DxDebugLineRow],
     void_type_id: i64,
     i64_type_id: i64,
     bool_type_id: i64,
@@ -201,7 +202,7 @@ fn dx_eval_place_addr(mut ctx: DxLowerCtx, place_op: LkpOperand, dst_gpr: i64) -
     return Err("expression is not an addressable place in direct_x86_64: " + inst.opcode)
 }
 
-fn dx_emit_cleanups(mut ctx: DxLowerCtx, cleanups: Vec[i64]) -> Result[void, String] {
+fn dx_emit_cleanups(mut ctx: DxLowerCtx, cleanups: DomainVec[i64]) -> Result[void, String] {
     let mut i: i64 = 0
     while i < cleanups.len() {
         let cid = cleanups.index_get(i)
@@ -617,7 +618,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         if callee.is_extern || callee.is_imported {
             dx_require_extern(ctx.frame, sym)
         }
-        let call_args = Vec[DxSlot].new()
+        let call_args = DomainVec[DxSlot].new()
         defer call_args.drop()
         let mut borrowed_ptr_slot: i64 = 0
         let mut ai: i64 = 1
@@ -688,7 +689,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
     if op == "INVOKE" || op == "INVOKE_NOSUSPEND" {
         let callable = try dx_lower_expr(mut ctx, args.index_get(0).index)
         let cty = ctx.module.types.index_get(callable.type_id)
-        let user_args = Vec[DxSlot].new()
+        let user_args = DomainVec[DxSlot].new()
         defer user_args.drop()
         let mut ai: i64 = 1
         while ai < args.len() {
@@ -709,7 +710,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         x64_cmp_ri(ctx.enc, RAX, 0, 64)
         x64_jcc(ctx.enc, CC_E, plain_lbl)
 
-        let env_args = Vec[DxSlot].new()
+        let env_args = DomainVec[DxSlot].new()
         defer env_args.drop()
         env_args.push(DxSlot { rbp_off: callable.rbp_off + 8, type_id: ctx.i64_type_id, size: 8 })
         let mut ui: i64 = 0
@@ -765,7 +766,7 @@ fn dx_lower_expr(mut ctx: DxLowerCtx, expr_id: i64) -> Result[DxSlot, String] {
         // operands: [trait_name, method_idx_word, result_type, receiver_expr, extra_args...]
         let method_idx = builtin.lossy_to[i64](dx_parse_nat(args.index_get(1).text))
         let recv = try dx_lower_expr(mut ctx, args.index_get(3).index)
-        let call_args = Vec[DxSlot].new()
+        let call_args = DomainVec[DxSlot].new()
         defer call_args.drop()
         // First argument to vtable thunk is `data_ptr` at `[recv.rbp_off + 0]`
         call_args.push(DxSlot { rbp_off: recv.rbp_off, type_id: ctx.i64_type_id, size: 8 })
@@ -1461,7 +1462,7 @@ fn dx_emit_epilogue(module: LkpModule, enc: X64Encoder, cache: DxRaxCache, frame
     return dx_emit_epilogue_params(module, enc, cache, frame, f.signature.params, f.borrow_mut_self)
 }
 
-fn dx_emit_epilogue_params(module: LkpModule, enc: X64Encoder, cache: DxRaxCache, frame: DxFrame, params: Vec[LkpField], borrow_mut_self: bool) -> Result[i64, String] {
+fn dx_emit_epilogue_params(module: LkpModule, enc: X64Encoder, cache: DxRaxCache, frame: DxFrame, params: DomainVec[LkpField], borrow_mut_self: bool) -> Result[i64, String] {
     dx_bind_label_cached(enc, cache, frame.epilogue_label)
 
     if borrow_mut_self && params.len() > 0 {
@@ -1525,11 +1526,11 @@ fn dx_emit_vtable_thunk(
     abi: DxTargetAbi,
     module: LkpModule,
     enc: X64Encoder,
-    definitions: Vec[ElfSymbol],
-    unwind_fns: Vec[CoffUnwindFn],
-    extern_set: HashMap[String, i64],
-    externs: Vec[String],
-    debug_fns: Vec[DxDebugFn],
+    definitions: DomainVec[ElfSymbol],
+    unwind_fns: DomainVec[CoffUnwindFn],
+    extern_set: DomainMap[String, i64],
+    externs: DomainVec[String],
+    debug_fns: DomainVec[DxDebugFn],
     vtable_name: String,
     target_fn: LkpFunc,
     ptr_like_type_id: i64,
@@ -1554,7 +1555,7 @@ fn dx_emit_vtable_thunk(
 
     // Synthesize a temporary `LkpFunc` header whose param 0 is `ptr_like_type_id` (8-byte pointer)
     // followed by `params[1..]`!
-    let thunk_params = Vec[LkpField].new()
+    let thunk_params = DomainVec[LkpField].new()
     defer thunk_params.drop()
     thunk_params.push(LkpField { name: "$self_ptr.0", type_id: ptr_like_type_id })
     let mut pi: i64 = 1
@@ -1565,14 +1566,14 @@ fn dx_emit_vtable_thunk(
     }
 
 
-    let stack_bytes = Vec[i64].new()
+    let stack_bytes = DomainVec[i64].new()
     defer stack_bytes.drop()
     stack_bytes.push(0)
-    let locals_map = HashMap[String, DxLocalInfo].new()
+    let locals_map = DomainMap[String, DxLocalInfo].new()
     defer locals_map.drop()
-    let locals_list = Vec[DxLocalInfo].new()
+    let locals_list = DomainVec[DxLocalInfo].new()
     defer locals_list.drop()
-    let loops = Vec[DxLoopCtx].new()
+    let loops = DomainVec[DxLoopCtx].new()
     defer loops.drop()
     let cache = dx_cache_new()
     defer dx_cache_destroy(cache)
@@ -1617,7 +1618,7 @@ fn dx_emit_vtable_thunk(
     x64_load_mem(enc, RSI, RBP, ptr_local.rbp_offset, 8, false)
     dx_copy_mem_cached(enc, cache, RBP, unboxed_self.rbp_off, RSI, 0, unboxed_self.size)
 
-    let fwd_args = Vec[DxSlot].new()
+    let fwd_args = DomainVec[DxSlot].new()
     defer fwd_args.drop()
     fwd_args.push(unboxed_self)
     pi = 1
@@ -1653,8 +1654,8 @@ fn dx_emit_vtable_thunk(
         text_size: fn_size,
         ret_type_id: target_fn.signature.result,
         frame_restored_at: restored_at,
-        lines: Vec[DxDebugLineRow].new(),
-        locals: Vec[DxLocalInfo].new(),
+        lines: DomainVec[DxDebugLineRow].new(),
+        locals: DomainVec[DxLocalInfo].new(),
     })
 
     return Ok(thunk_sym)
@@ -1664,11 +1665,11 @@ fn dx_emit_c_main_entry(
     abi: DxTargetAbi,
     module: LkpModule,
     enc: X64Encoder,
-    definitions: Vec[ElfSymbol],
-    unwind_fns: Vec[CoffUnwindFn],
-    extern_set: HashMap[String, i64],
-    externs: Vec[String],
-    debug_fns: Vec[DxDebugFn],
+    definitions: DomainVec[ElfSymbol],
+    unwind_fns: DomainVec[CoffUnwindFn],
+    extern_set: DomainMap[String, i64],
+    externs: DomainVec[String],
+    debug_fns: DomainVec[DxDebugFn],
     main_fn: LkpFunc,
     main_file_idx: i64,
     hotpatch: DxHotpatch,
@@ -1734,8 +1735,8 @@ fn dx_emit_c_main_entry(
         text_size: size,
         ret_type_id: main_fn.signature.result,
         frame_restored_at: restored,
-        lines: Vec[DxDebugLineRow].new(),
-        locals: Vec[DxLocalInfo].new(),
+        lines: DomainVec[DxDebugLineRow].new(),
+        locals: DomainVec[DxLocalInfo].new(),
     })
     return Ok(void)
 }
@@ -1762,7 +1763,7 @@ fn dx_hotpatch_readers(enc: X64Encoder, release: bool) {
 }
 
 fn dx_emit_hotpatch_entry(enc: X64Encoder, frame: DxFrame, original: i64, stack_bytes: i64, f: LkpFunc,
-                           file_idx: i64, debug_fns: Vec[DxDebugFn]) {
+                           file_idx: i64, debug_fns: DomainVec[DxDebugFn]) {
     dx_require_extern(frame, "keel_hp_direct_push_reader")
     dx_require_extern(frame, "keel_hp_direct_pop_reader")
     let unpin = x64_new_label(enc)
@@ -1822,22 +1823,22 @@ fn dx_emit_hotpatch_entry(enc: X64Encoder, frame: DxFrame, original: i64, stack_
         source_name: f.signature.name + "$hotpatch_dispatch", linkage_name: dx_fn_symbol(f),
         file_idx: file_idx, decl_line: if f.location.line > 0 { f.location.line } else { 1 },
         text_offset: start, text_size: x64_pos(enc) - start, frame_restored_at: restored,
-        ret_type_id: f.signature.result, lines: Vec[DxDebugLineRow].new(), locals: Vec[DxLocalInfo].new(),
+        ret_type_id: f.signature.result, lines: DomainVec[DxDebugLineRow].new(), locals: DomainVec[DxLocalInfo].new(),
     })
     x64_bind_label(enc, unpin)
     dx_hotpatch_readers(enc, true)
     x64_jmp(enc, original)
 }
 
-fn dx_emit_hotpatch_data(data: Bytes, relocations: Vec[ElfRelocation], definitions: Vec[ElfSymbol],
-                          enc: X64Encoder, externs: HashMap[String, i64], hotpatch: DxHotpatch,
+fn dx_emit_hotpatch_data(data: Bytes, relocations: DomainVec[ElfRelocation], definitions: DomainVec[ElfSymbol],
+                          enc: X64Encoder, externs: DomainMap[String, i64], hotpatch: DxHotpatch,
                           has_main: bool) -> Result[void, String] {
     let slot_start = data.len()
     binary_zeroes(data, 16) catch { return Err("out of memory in .data hotpatch slot") }
     definitions.push(ElfSymbol { name: DX_HOTPATCH_SLOT, section: ".data", offset: slot_start, size: 16, kind: ELF_OBJECT })
     if !has_main { return Ok(void) }
 
-    let emitted = HashMap[String, i64].new()
+    let emitted = DomainMap[String, i64].new()
     defer emitted.drop()
     let table_start = data.len()
     for relocation in enc.relocs {
@@ -1861,10 +1862,10 @@ fn dx_emit_hotpatch_data(data: Bytes, relocations: Vec[ElfRelocation], definitio
 }
 
 fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
-    out_hits: Option[Vec[i64]], hotpatch_options: DxHotpatch) -> Result[Bytes, String] {
+    out_hits: Option[DomainVec[i64]], hotpatch_options: DxHotpatch) -> Result[Bytes, String] {
     let hotpatch_symbol = hotpatch_options.symbol
     if hotpatch_symbol != "" && abi != DxTargetAbi.SysV { return Err("Direct hotpatch requires ELF x86_64") }
-    let vtables_by_pair = HashMap[String, String].new()
+    let vtables_by_pair = DomainMap[String, String].new()
     defer vtables_by_pair.drop()
 
     let mut gi: i64 = 0
@@ -1886,7 +1887,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
     defer dx_rodata_destroy(rodata)
     let data_buf = binary_buffer(64) catch { return Err("cannot allocate .data buffer") }
     defer data_buf.drop()
-    let data_relocs = Vec[ElfRelocation].new()
+    let data_relocs = DomainVec[ElfRelocation].new()
     let mut data_relocs_moved = false
     defer { if !data_relocs_moved { data_relocs.drop() } }
 
@@ -1894,7 +1895,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
     let debug_files = dx_debug_files_new(primary_src)
     defer dx_debug_files_destroy(debug_files)
 
-    let mut debug_fns = Vec[DxDebugFn].new()
+    let mut debug_fns = DomainVec[DxDebugFn].new()
     defer {
         while let Some(move record) = debug_fns.pop() {
             let DxDebugFn { lines: move lines, locals: move locals, .. } = move record
@@ -1904,15 +1905,15 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         debug_fns.drop()
     }
 
-    let definitions = Vec[ElfSymbol].new()
+    let definitions = DomainVec[ElfSymbol].new()
     defer definitions.drop()
-    let unwind_fns = Vec[CoffUnwindFn].new()
+    let unwind_fns = DomainVec[CoffUnwindFn].new()
     defer unwind_fns.drop()
-    let extern_set = HashMap[String, i64].new()
+    let extern_set = DomainMap[String, i64].new()
     defer extern_set.drop()
-    let externs = Vec[String].new()
+    let externs = DomainVec[String].new()
     defer externs.drop()
-    let fn_by_name = HashMap[String, i64].new()
+    let fn_by_name = DomainMap[String, i64].new()
     defer fn_by_name.drop()
 
     let mut fi: i64 = 0
@@ -1970,15 +1971,15 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         let epilogue_lbl = x64_new_label(enc)
         let frame = DxFrame {
             abi: abi,
-            stack_bytes: Vec[i64].new(),
+            stack_bytes: DomainVec[i64].new(),
             sub_rsp_imm_offset: sub_imm_off,
             epilogue_label: epilogue_lbl,
             ret_type_id: f.signature.result,
             ret_sret_slot: 0,
             ret_val_slot: 0,
-            locals_map: HashMap[String, DxLocalInfo].new(),
-            locals_list: Vec[DxLocalInfo].new(),
-            loops: Vec[DxLoopCtx].new(),
+            locals_map: DomainMap[String, DxLocalInfo].new(),
+            locals_list: DomainVec[DxLocalInfo].new(),
+            loops: DomainVec[DxLoopCtx].new(),
             extern_set: extern_set,
             externs: externs,
         }
@@ -1993,7 +1994,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
             vtables_by_pair: vtables_by_pair,
             debug_files: debug_files,
             fn_file_idx: fn_fidx,
-            line_rows: Vec[DxDebugLineRow].new(),
+            line_rows: DomainVec[DxDebugLineRow].new(),
             void_type_id: void_id,
             i64_type_id: i64_id,
             bool_type_id: bool_id,
@@ -2132,7 +2133,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
         try dx_emit_hotpatch_data(data_buf, data_relocs, definitions, enc, extern_set, hotpatch_options, main_idx >= 0)
     }
 
-    let extras = Vec[ElfExtraSection].new()
+    let extras = DomainVec[ElfExtraSection].new()
     defer {
         let mut ei: i64 = 0
         while ei < extras.len() {
@@ -2152,7 +2153,7 @@ fn dx_emit_module(module: LkpModule, input: String, abi: DxTargetAbi,
             flags: ELF_ALLOC,
             alignment: 8,
             data: rodata.buf,
-            relocations: Vec[ElfRelocation].new(),
+            relocations: DomainVec[ElfRelocation].new(),
         })
     }
     if data_buf.len() > 0 {
@@ -2214,7 +2215,7 @@ struct DxPirAttempt {
     emit_ns: i64 = 0,
 }
 
-fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[Vec[i64]], hotpatch: DxHotpatch) -> DxPirAttempt {
+fn dx_try_pir(module: LkpModule, input: String, abi: DxTargetAbi, out_hits: Option[DomainVec[i64]], hotpatch: DxHotpatch) -> DxPirAttempt {
     let bridge = dx_pir_now()
     let bridged = lkp_to_pir(module, input)
     let bridge_ns = dx_pir_now() - bridge
@@ -2251,7 +2252,7 @@ pub fn direct_x86_64_object_for_target_with_stats(
     kir: String,
     input: String,
     target: String,
-    out_hits: Option[Vec[i64]],
+    out_hits: Option[DomainVec[i64]],
 ) -> Result[Bytes, String] {
     return dx_object_for_target(kir, input, target, out_hits, DxHotpatch {})
 }
@@ -2260,7 +2261,7 @@ pub fn direct_x86_64_hotpatch_object(kir: String, input: String, target: String,
     return dx_object_for_target(kir, input, target, None, hotpatch)
 }
 
-fn dx_object_for_target(kir: String, input: String, target: String, out_hits: Option[Vec[i64]],
+fn dx_object_for_target(kir: String, input: String, target: String, out_hits: Option[DomainVec[i64]],
                         hotpatch: DxHotpatch) -> Result[Bytes, String] {
     let abi = try dx_target_abi_for(target)
     let mode = dx_pir_env("KEEL_DIRECT_X86_64_IR")
@@ -2305,7 +2306,7 @@ pub fn direct_x86_64_object_for_target(kir: String, input: String, target: Strin
     return direct_x86_64_object_for_target_with_stats(kir, input, target, None)
 }
 
-pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Option[Vec[i64]]) -> Result[Bytes, String] {
+pub fn direct_x86_64_object_with_stats(kir: String, input: String, out_hits: Option[DomainVec[i64]]) -> Result[Bytes, String] {
     return direct_x86_64_object_for_target_with_stats(kir, input, DIRECT_X86_64_LINUX, out_hits)
 }
 

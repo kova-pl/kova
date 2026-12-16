@@ -17,7 +17,8 @@ import stage1.opt.elf64_direct_writer.{
     binary_patch_le, binary_zeroes,
 }
 import std.bytes.{Bytes}
-import std.collections.{HashMap, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.text.{byte_at}
 
 pub const IMAGE_FILE_MACHINE_AMD64: u64 = 0x8664
@@ -62,7 +63,7 @@ struct CoffSection {
     name: String,
     characteristics: u64,
     data: Bytes,
-    relocs: Vec[CoffRelocEntry],
+    relocs: DomainVec[CoffRelocEntry],
     raw_offset: i64,
     reloc_offset: i64,
 }
@@ -101,7 +102,7 @@ fn coff_digit_str(d: u64) -> String {
 
 fn coff_u64_decimal(v: u64) -> String {
     if v == 0 { return "0" }
-    let digits = Vec[u64].new()
+    let digits = DomainVec[u64].new()
     defer digits.drop()
     let mut n = v
     while n > 0 {
@@ -178,9 +179,9 @@ fn coff_append_section_aux(symtab: Bytes, sec_len: i64, reloc_count: i64) -> Res
 }
 
 fn coff_translate_relocs(
-    elf_relocs: Vec[ElfRelocation],
+    elf_relocs: DomainVec[ElfRelocation],
     sec_size: i64,
-    out_relocs: Vec[CoffRelocEntry],
+    out_relocs: DomainVec[CoffRelocEntry],
 ) -> Result[void, ElfError] {
     let mut i = 0
     while i < elf_relocs.len() {
@@ -255,11 +256,11 @@ fn coff_copy_buffer(src: Bytes) -> Result[Bytes, ElfError] {
 
 pub fn build_coff_x86_64_relocatable(
     text: Bytes,
-    definitions: Vec[ElfSymbol],
-    externals: Vec[String],
-    text_relocations: Vec[ElfRelocation],
-    extras: Vec[ElfExtraSection],
-    unwind_fns: Vec[CoffUnwindFn],
+    definitions: DomainVec[ElfSymbol],
+    externals: DomainVec[String],
+    text_relocations: DomainVec[ElfRelocation],
+    extras: DomainVec[ElfExtraSection],
+    unwind_fns: DomainVec[CoffUnwindFn],
 ) -> Result[Bytes, ElfError] {
     let out = try binary_buffer(COFF_HEADER_SIZE)
     encode_coff(out, text, definitions, externals, text_relocations, extras, unwind_fns) catch error {
@@ -272,13 +273,13 @@ pub fn build_coff_x86_64_relocatable(
 fn encode_coff(
     out: Bytes,
     text: Bytes,
-    definitions: Vec[ElfSymbol],
-    externals: Vec[String],
-    text_relocations: Vec[ElfRelocation],
-    extras: Vec[ElfExtraSection],
-    unwind_fns: Vec[CoffUnwindFn],
+    definitions: DomainVec[ElfSymbol],
+    externals: DomainVec[String],
+    text_relocations: DomainVec[ElfRelocation],
+    extras: DomainVec[ElfExtraSection],
+    unwind_fns: DomainVec[CoffUnwindFn],
 ) -> Result[void, ElfError] {
-    let sections = Vec[CoffSection].new()
+    let sections = DomainVec[CoffSection].new()
     defer {
         let mut si = 0
         while si < sections.len() {
@@ -289,12 +290,12 @@ fn encode_coff(
         }
         sections.drop()
     }
-    let sec_by_name = HashMap[String, i64].new()
+    let sec_by_name = DomainMap[String, i64].new()
     defer sec_by_name.drop()
 
     // Section 1: .text
     let text_copy = try coff_copy_buffer(text)
-    let text_relocs = Vec[CoffRelocEntry].new()
+    let text_relocs = DomainVec[CoffRelocEntry].new()
     coff_translate_relocs(text_relocations, text_copy.len(), text_relocs) catch error {
         text_copy.drop()
         text_relocs.drop()
@@ -321,7 +322,7 @@ fn encode_coff(
             return Err(ElfError.InvalidSection)
         }
         let sec_copy = try coff_copy_buffer(extra.data)
-        let sec_relocs = Vec[CoffRelocEntry].new()
+        let sec_relocs = DomainVec[CoffRelocEntry].new()
         coff_translate_relocs(extra.relocations, sec_copy.len(), sec_relocs) catch error {
             sec_copy.drop()
             sec_relocs.drop()
@@ -347,7 +348,7 @@ fn encode_coff(
     // Optional Windows x64 SEH unwind sections (.xdata + .pdata)
     if unwind_fns.len() > 0 {
         let xdata_buf = try coff_build_default_xdata()
-        let xdata_relocs = Vec[CoffRelocEntry].new()
+        let xdata_relocs = DomainVec[CoffRelocEntry].new()
         let xdata_num = sections.len() + 1
         let _ix = sec_by_name.insert(".xdata", xdata_num)
         sections.push(CoffSection {
@@ -360,7 +361,7 @@ fn encode_coff(
         })
 
         let pdata_buf = try binary_buffer(unwind_fns.len() * 12)
-        let pdata_relocs = Vec[CoffRelocEntry].new()
+        let pdata_relocs = DomainVec[CoffRelocEntry].new()
         let mut ui = 0
         while ui < unwind_fns.len() {
             let ufn = unwind_fns.index_get(ui)
@@ -434,7 +435,7 @@ fn encode_coff(
     defer strtab.drop()
     // First 4 bytes of COFF string table hold its total byte size (patched at end).
     try binary_zeroes(strtab, 4)
-    let sym_indices = HashMap[String, u64].new()
+    let sym_indices = DomainMap[String, u64].new()
     defer sym_indices.drop()
 
     // 1. Static section symbols (+ 1 aux section definition entry each).
@@ -509,11 +510,11 @@ fn encode_coff(
     }
 
     // Serialize section raw data and relocations, recording offsets.
-    let raw_offsets = Vec[i64].new()
+    let raw_offsets = DomainVec[i64].new()
     defer raw_offsets.drop()
-    let reloc_offsets = Vec[i64].new()
+    let reloc_offsets = DomainVec[i64].new()
     defer reloc_offsets.drop()
-    let reloc_overflows = Vec[bool].new()
+    let reloc_overflows = DomainVec[bool].new()
     defer reloc_overflows.drop()
 
     i = 0

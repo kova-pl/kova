@@ -5,7 +5,7 @@ import driver_diag_explain
 import driver_lsp_semantic
 import driver_stdio
 
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.json.{JsonCursor, JsonBuilder, json_get_path, json_get_raw, json_get_string, json_get_i64}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower, byte_address, starts_with, replace_all}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_path_realpath}
@@ -174,7 +174,7 @@ fn lsp_normalized(input: String) -> String {
     // Windows _fullpath returns native separators even for slash-separated input.
     let joined = if lsp_drive_absolute(resolved) { replace_all(resolved, "\\", "/") } else { resolved }
     let drive = lsp_drive_absolute(joined)
-    let parts = Vec[String].new(); defer parts.drop()
+    let parts = DomainVec[String].new(); defer parts.drop()
     let mut begin = if drive { 3 } else { 0 }
     for i in begin..byte_len(joined) + 1 {
         if i == byte_len(joined) || byte_at(joined, i) == 47 {
@@ -247,15 +247,15 @@ pub fn lsp_path_uri(path: String) -> String {
 
 pub struct LspDocument { uri: String, version: i64, text: String, }
 pub struct LspServer {
-    flags: Vec[bool], documents: Vec[LspDocument],
-    paths: Vec[String], uris: Vec[String], workspace: Vec[String], revision: Vec[i64],
+    flags: DomainVec[bool], documents: DomainVec[LspDocument],
+    paths: DomainVec[String], uris: DomainVec[String], workspace: DomainVec[String], revision: DomainVec[i64],
 }
 pub fn lsp_server_new() -> LspServer {
-    let flags = Vec[bool].new(); flags.push(false); flags.push(false); flags.push(false)
-    let workspace = Vec[String].new(); workspace.push("")
-    let revision = Vec[i64].new(); revision.push(0)
-    return LspServer { flags: flags, documents: Vec[LspDocument].new(),
-        paths: Vec[String].new(), uris: Vec[String].new(), workspace: workspace, revision: revision }
+    let flags = DomainVec[bool].new(); flags.push(false); flags.push(false); flags.push(false)
+    let workspace = DomainVec[String].new(); workspace.push("")
+    let revision = DomainVec[i64].new(); revision.push(0)
+    return LspServer { flags: flags, documents: DomainVec[LspDocument].new(),
+        paths: DomainVec[String].new(), uris: DomainVec[String].new(), workspace: workspace, revision: revision }
 }
 pub fn lsp_server_destroy(server: LspServer) {
     let flags = server.flags; let documents = server.documents; flags.drop(); documents.drop()
@@ -331,7 +331,7 @@ pub fn lsp_diagnostic_json(text: String, code: String, severity: i64, message: S
         lsp_quote(code) + ",\"source\":\"kova\",\"message\":" + lsp_quote(message) + "}"
 }
 fn lsp_diagnose(server: LspServer, document: LspDocument, method: String, params: String,
-    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> String {
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> String {
     let diagnostics = query(method, params, server.documents) catch error {
         return lsp_publish(document, "[" + lsp_diagnostic_json(document.text, "E0000", 1, error, 0, 0) + "]")
     }
@@ -375,7 +375,7 @@ fn lsp_capabilities() -> String {
 // didOpen/didChange return a diagnostics array. Storage is borrowed for the
 // duration of the call. No compiler subprocess or native LSP service is used.
 fn lsp_dispatch_one(server: LspServer, body: String,
-    query: fn(String, String, Vec[LspDocument]) -> Result[String, String], diagnose: bool) -> String {
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String], diagnose: bool) -> String {
     if lsp_exited(server) { return "" }
     let root = json_get_path(body, "$") catch { return lsp_error("null", -32700, "Parse error") }
     let id = lsp_raw(body, "id"); let request = id != ""
@@ -474,7 +474,7 @@ fn lsp_dispatch_one(server: LspServer, body: String,
 }
 
 pub fn lsp_dispatch(server: LspServer, body: String,
-    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> String {
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> String {
     return lsp_dispatch_one(server, body, query, true)
 }
 
@@ -489,15 +489,15 @@ fn lsp_path_less(a: LspDocument, b: LspDocument) -> bool {
 // uses this multi-message entry point; lsp_dispatch remains the single reply
 // API for existing embedders. Each returned element is an independent message.
 pub fn lsp_dispatch_messages(server: LspServer, body: String,
-    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> Vec[String] {
-    let messages = Vec[String].new(); let revision = server.revision.index_get(0)
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> DomainVec[String] {
+    let messages = DomainVec[String].new(); let revision = server.revision.index_get(0)
     let first = lsp_dispatch_one(server, body, query, false)
     if first != "" { messages.push(first) }
     if server.revision.index_get(0) == revision { return messages }
     let Some(method) = lsp_string(body, "method") else { return messages }
     let Some(uri) = lsp_string(body, "params.textDocument.uri") else { return messages }
     let changed_path = lsp_path_for(uri)
-    let documents = Vec[LspDocument].new(); defer documents.drop()
+    let documents = DomainVec[LspDocument].new(); defer documents.drop()
     for document in server.documents { documents.push(document) }
     documents.sort_by(lsp_path_less)
     for document in documents {
@@ -514,7 +514,7 @@ pub fn lsp_dispatch_messages(server: LspServer, body: String,
 // Transport adapters read a nonempty chunk or EOF and write a complete frame.
 // They can wrap stdio or an in-memory stream without changing the protocol.
 pub fn lsp_run(read: fn() -> Result[Option[String], String], write: fn(String) -> bool,
-    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> Result[i64, String] {
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> Result[i64, String] {
     let server = lsp_server_new(); defer lsp_server_destroy(server); let mut pending = ""
     while true {
         let Some(chunk) = (try read()) else {
@@ -528,7 +528,7 @@ pub fn lsp_run(read: fn() -> Result[Option[String], String], write: fn(String) -
 }
 
 fn lsp_consume_frames(server: LspServer, tail: String, chunk: String, write: fn(String) -> bool,
-    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> Result[String, String] {
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String]) -> Result[String, String] {
     if chunk == "" { return Err("empty LSP read") }
     let mut pending = tail + chunk
     while true {
@@ -547,7 +547,7 @@ pub fn lsp_dispatch_default(server: LspServer, body: String) -> String {
     return lsp_dispatch(server, body, lsp_semantic_query)
 }
 
-pub fn lsp_dispatch_messages_default(server: LspServer, body: String) -> Vec[String] {
+pub fn lsp_dispatch_messages_default(server: LspServer, body: String) -> DomainVec[String] {
     return lsp_dispatch_messages(server, body, lsp_semantic_query)
 }
 

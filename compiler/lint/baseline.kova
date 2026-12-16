@@ -7,7 +7,8 @@ import host_platform
 import runtime_abi
 import lint.model
 import lint.registry
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
 
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
@@ -19,7 +20,7 @@ fn baseline_split_rule(rule: String) -> bool {
         rule == "E1906" || rule == "E0815" || rule == driver_lint_rule("W1107")
 }
 
-fn driver_lint_baseline_parse(text: String, entries: Vec[DriverLintBaselineEntry]) -> Result[void, JsonDecodeErr] {
+fn driver_lint_baseline_parse(text: String, entries: DomainVec[DriverLintBaselineEntry]) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(text); try cursor.expect_object_start()
     while true { let Some(field) = (try cursor.next_object_field()) else { break }
         if field == "schema_version" { let version = try cursor.read_i64(); if version != 1 && version != 2 { return Err(JsonDecodeErr.InvalidSyntax) } }
@@ -51,16 +52,16 @@ fn driver_lint_baseline_parse(text: String, entries: Vec[DriverLintBaselineEntry
     }; try cursor.expect_eof(); return Ok(void)
 }
 
-pub fn driver_lint_read_baseline(path: String) -> Result[Vec[DriverLintBaselineEntry], String] {
-    let entries = Vec[DriverLintBaselineEntry].new()
+pub fn driver_lint_read_baseline(path: String) -> Result[DomainVec[DriverLintBaselineEntry], String] {
+    let entries = DomainVec[DriverLintBaselineEntry].new()
     if !driver_lint_path_exists(path) { return Ok(entries) }
     let source = driver_tool_read(path) catch error { entries.drop(); return Err(error) }
     driver_lint_baseline_parse(source, entries) catch { entries.drop(); return Err("invalid lint baseline `" + path + "`") }
     return Ok(entries)
 }
 
-pub fn driver_lint_baseline_json(entries: Vec[DriverLintBaselineEntry]) -> String {
-    let sorted = Vec[DriverLintBaselineEntry].new(); defer sorted.drop()
+pub fn driver_lint_baseline_json(entries: DomainVec[DriverLintBaselineEntry]) -> String {
+    let sorted = DomainVec[DriverLintBaselineEntry].new(); defer sorted.drop()
     for entry in entries { sorted.push(entry) }
     sorted.sort_by(|a: DriverLintBaselineEntry, b: DriverLintBaselineEntry| {
         if a.file != b.file { return driver_string_less(a.file, b.file) }
@@ -68,7 +69,7 @@ pub fn driver_lint_baseline_json(entries: Vec[DriverLintBaselineEntry]) -> Strin
         if a.symbol != b.symbol { return driver_string_less(a.symbol, b.symbol) }; return driver_string_less(a.id, b.id)
     })
     let mut builder = JsonBuilder.create(); defer builder.close(); builder.begin_object(); builder.field_i64("schema_version", 2)
-    builder.begin_field_array("entries"); let seen = Vec[String].new(); defer seen.drop()
+    builder.begin_field_array("entries"); let seen = DomainVec[String].new(); defer seen.drop()
     for entry in sorted {
         if driver_string_index(seen, entry.id) >= 0 { continue }; seen.push(entry.id)
         builder.begin_object(); builder.field_str("id", entry.id); builder.field_str("rule", entry.rule); builder.field_str("rel_file", entry.file)
@@ -78,7 +79,7 @@ pub fn driver_lint_baseline_json(entries: Vec[DriverLintBaselineEntry]) -> Strin
     }; builder.end_array(); builder.end_object(); return builder.finish() + "\n"
 }
 
-fn driver_lint_upsert(entries: Vec[DriverLintBaselineEntry], finding: DriverLintFinding, reason: String) {
+fn driver_lint_upsert(entries: DomainVec[DriverLintBaselineEntry], finding: DriverLintFinding, reason: String) {
     let stamp = driver_lint_today()
     let entry = DriverLintBaselineEntry { id: finding.finding_id, rule: finding.diagnostic.rule, file: finding.relative_file,
         symbol: finding.symbol, ast_subject_key: finding.ast_subject_key, ordinal: finding.ordinal,
@@ -105,8 +106,8 @@ fn driver_lint_entry_matches(entry: DriverLintBaselineEntry, finding: DriverLint
         entry.symbol == finding.symbol && entry.ast_subject_key == finding.ast_subject_key && entry.ordinal == finding.ordinal
 }
 
-fn driver_lint_apply_baseline(report: DriverLintRun, entries: Vec[DriverLintBaselineEntry]) -> i64 {
-    let consumed = HashSet[i64].create(); defer consumed.drop()
+fn driver_lint_apply_baseline(report: DriverLintRun, entries: DomainVec[DriverLintBaselineEntry]) -> i64 {
+    let consumed = DomainSet[i64].create(); defer consumed.drop()
     let mut count = 0
     for i in 0..report.warnings.len() {
         let mut finding = report.warnings.index_get(i)
@@ -133,8 +134,8 @@ fn driver_lint_apply_baseline(report: DriverLintRun, entries: Vec[DriverLintBase
     return count
 }
 
-fn driver_lint_baseline_covered(entry: DriverLintBaselineEntry, analyzed: Vec[String],
-    perf_analyzed: Vec[String], policies: HashMap[String, DriverLintOptions]) -> bool {
+fn driver_lint_baseline_covered(entry: DriverLintBaselineEntry, analyzed: DomainVec[String],
+    perf_analyzed: DomainVec[String], policies: DomainMap[String, DriverLintOptions]) -> bool {
     if entry.status == "needs_review" { return false }
     let Some(options) = policies.get(entry.file) else { return false }
     if !driver_lint_rule_active(entry.rule, options) { return false }
@@ -142,17 +143,17 @@ fn driver_lint_baseline_covered(entry: DriverLintBaselineEntry, analyzed: Vec[St
     return driver_string_index(coverage, entry.file) >= 0
 }
 
-pub fn driver_lint_prune_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding], analyzed: Vec[String]) {
-    let policies = HashMap[String, DriverLintOptions].new(); defer policies.drop()
+pub fn driver_lint_prune_baseline(entries: DomainVec[DriverLintBaselineEntry], warnings: DomainVec[DriverLintFinding], analyzed: DomainVec[String]) {
+    let policies = DomainMap[String, DriverLintOptions].new(); defer policies.drop()
     for file in analyzed {
         let _prior = policies.insert(file, DriverLintOptions { ai_hints: true, perf_hints: true })
     }
     driver_lint_prune_active_baseline(entries, warnings, analyzed, analyzed, policies)
 }
 
-fn driver_lint_prune_active_baseline(entries: Vec[DriverLintBaselineEntry], warnings: Vec[DriverLintFinding],
-    analyzed: Vec[String], perf_analyzed: Vec[String], policies: HashMap[String, DriverLintOptions]) {
-    let keep = Vec[DriverLintBaselineEntry].new(); defer keep.drop()
+fn driver_lint_prune_active_baseline(entries: DomainVec[DriverLintBaselineEntry], warnings: DomainVec[DriverLintFinding],
+    analyzed: DomainVec[String], perf_analyzed: DomainVec[String], policies: DomainMap[String, DriverLintOptions]) {
+    let keep = DomainVec[DriverLintBaselineEntry].new(); defer keep.drop()
     for entry in entries {
         let mut current = !driver_lint_baseline_covered(entry, analyzed, perf_analyzed, policies)
         for warning in warnings { if !warning.stale && driver_lint_entry_matches(entry, warning) { current = true; break } }
@@ -177,7 +178,7 @@ fn driver_lint_today() -> String {
         (if month < 10 { "0" } else { "" }) + i64_text(month) + "-" + (if day < 10 { "0" } else { "" }) + i64_text(day)
 }
 
-pub fn driver_lint_write_baseline(path: String, entries: Vec[DriverLintBaselineEntry]) -> Result[void, String] {
+pub fn driver_lint_write_baseline(path: String, entries: DomainVec[DriverLintBaselineEntry]) -> Result[void, String] {
     let path = driver_graph_path(hps_real("."), path)
     let parent = host_path_dirname(path); let mut ancestor = parent
     while !driver_lint_path_exists(ancestor) {

@@ -5,20 +5,21 @@ import stage1.pir.pir_model.{PirModule}
 import stage1.pir.pir_verify_scc.{pir_effect_index}
 
 import driver_cli
-import std.collections.{HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, trim_ascii, find_byte_offset}
 
 // Types use Keel scalar, record, pointer and array spellings. Field
 // alignment is supplied by the frontend for the selected target.
 // All input vectors are borrowed and remain owned by the caller.
 pub struct CHeaderField { name: String, type_name: String, alignment: i64 = 0, }
-pub struct CHeaderRecord { name: String, fields: Vec[CHeaderField], repr_c: bool, }
-pub struct CHeaderExport { symbol: String, result: String, params: Vec[CHeaderField], }
+pub struct CHeaderRecord { name: String, fields: DomainVec[CHeaderField], repr_c: bool, }
+pub struct CHeaderExport { symbol: String, result: String, params: DomainVec[CHeaderField], }
 
-fn driver_pir_c_exports(module: PirModule, declarations: LkpModule) -> Result[HashSet[String], String] {
+fn driver_pir_c_exports(module: PirModule, declarations: LkpModule) -> Result[DomainSet[String], String] {
     let bodies = pir_effect_index(module) catch { return Err("C header requires verified PIR") }
     defer bodies.drop()
-    let exports = HashSet[String].create()
+    let exports = DomainSet[String].create()
     for declaration in declarations.functions {
         if declaration.export_symbol != "" && bodies.get(declaration.signature.name).is_some() {
             let _added = exports.insert(declaration.export_symbol)
@@ -65,15 +66,15 @@ fn c_header_scalar(name: String) -> String {
     if name == "void" { return "void" }
     return ""
 }
-fn c_header_record_index(records: Vec[CHeaderRecord], name: String) -> i64 {
+fn c_header_record_index(records: DomainVec[CHeaderRecord], name: String) -> i64 {
     for i in 0..records.len() { if records.index_get(i).name == name { return i } }
     return -1
 }
-fn c_header_contains(values: Vec[i64], value: i64) -> bool {
+fn c_header_contains(values: DomainVec[i64], value: i64) -> bool {
     for entry in values { if entry == value { return true } }; return false
 }
 fn c_header_declaration(spelling: String, name: String, read_only: bool, indirect: bool, allow_void: bool,
-    records: Vec[CHeaderRecord], dependencies: Vec[i64], depth: i64) -> Result[String, String] {
+    records: DomainVec[CHeaderRecord], dependencies: DomainVec[i64], depth: i64) -> Result[String, String] {
     if depth > 64 { return Err("C type nesting exceeds 64") }
     let ty = trim_ascii(spelling)
     if starts_with(ty, "*") {
@@ -114,7 +115,7 @@ fn c_header_declaration(spelling: String, name: String, read_only: bool, indirec
     }
     return Ok((if read_only { "const " } else { "" }) + base + (if name == "" { "" } else { " " + name }))
 }
-fn c_header_validate_fields(fields: Vec[CHeaderField], records: Vec[CHeaderRecord], parameters: bool) -> Result[void, String] {
+fn c_header_validate_fields(fields: DomainVec[CHeaderField], records: DomainVec[CHeaderRecord], parameters: bool) -> Result[void, String] {
     for i in 0..fields.len() {
         let field = fields.index_get(i)
         if !c_header_identifier(field.name) { return Err("invalid C identifier: " + field.name) }
@@ -126,7 +127,7 @@ fn c_header_validate_fields(fields: Vec[CHeaderField], records: Vec[CHeaderRecor
     return Ok(void)
 }
 
-pub fn driver_emit_c_header(records: Vec[CHeaderRecord], exports: Vec[CHeaderExport]) -> Result[String, String] {
+pub fn driver_emit_c_header(records: DomainVec[CHeaderRecord], exports: DomainVec[CHeaderExport]) -> Result[String, String] {
     for i in 0..records.len() {
         let record = records.index_get(i)
         if !c_header_identifier(record.name) || c_header_scalar(record.name) != "" || record.name == "String" {
@@ -144,7 +145,7 @@ pub fn driver_emit_c_header(records: Vec[CHeaderRecord], exports: Vec[CHeaderExp
         for j in 0..i { if exports.index_get(j).symbol == function.symbol { return Err("duplicate C export: " + function.symbol) } }
         try c_header_validate_fields(function.params, records, true)
     }
-    let done = Vec[bool].new(); defer done.drop()
+    let done = DomainVec[bool].new(); defer done.drop()
     for record in records { done.push(false) }
     let mut out = "#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
     // Forward declarations permit recursive pointer graphs; definitions are
@@ -155,7 +156,7 @@ pub fn driver_emit_c_header(records: Vec[CHeaderRecord], exports: Vec[CHeaderExp
         let before = count
         for i in 0..records.len() {
             if done.index_get(i) { continue }
-            let record = records.index_get(i); let dependencies = Vec[i64].new(); defer dependencies.drop()
+            let record = records.index_get(i); let dependencies = DomainVec[i64].new(); defer dependencies.drop()
             let mut definition = "\n\nstruct " + record.name + " {\n"
             for field in record.fields {
                 let alignment = if field.alignment > 1 { f"_Alignas({field.alignment}) " } else { "" }
@@ -168,7 +169,7 @@ pub fn driver_emit_c_header(records: Vec[CHeaderRecord], exports: Vec[CHeaderExp
         if count == before { return Err("C record has a by-value dependency cycle") }
     }
     for function in exports {
-        let dependencies = Vec[i64].new(); defer dependencies.drop()
+        let dependencies = DomainVec[i64].new(); defer dependencies.drop()
         if starts_with(trim_ascii(function.result), "[") { return Err("C functions cannot return arrays") }
         let mut params = ""
         for i in 0..function.params.len() {
@@ -200,9 +201,9 @@ struct CBindgenType {
 struct CBindgenDecl { name: CBindgenToken, first: i64, end: i64, alignment: u64 = 0, }
 struct CBindgenAlias { tag: String, name: CBindgenToken, }
 struct CBindgenParser {
-    file: String, source: String, tokens: Vec[CBindgenToken], cursor: Vec[i64],
-    layers: Vec[CBindgenLayer], fields: Vec[CBindgenType],
-    records: Vec[CBindgenDecl], functions: Vec[CBindgenDecl], aliases: Vec[CBindgenAlias],
+    file: String, source: String, tokens: DomainVec[CBindgenToken], cursor: DomainVec[i64],
+    layers: DomainVec[CBindgenLayer], fields: DomainVec[CBindgenType],
+    records: DomainVec[CBindgenDecl], functions: DomainVec[CBindgenDecl], aliases: DomainVec[CBindgenAlias],
 }
 
 fn c_bindgen_error(parser: CBindgenParser, token: CBindgenToken, message: String) -> String {
@@ -322,7 +323,7 @@ fn c_bindgen_positive(parser: CBindgenParser) -> Result[u64, String] {
 
 fn c_bindgen_declarator(parser: CBindgenParser, optional: bool, depth: i64) -> Result[CBindgenName, String] {
     if depth >= 128 { return Err(c_bindgen_error(parser, c_bindgen_peek(parser, 0), "C declarator nesting limit exceeded")) }
-    let pointers = Vec[CBindgenLayer].new()
+    let pointers = DomainVec[CBindgenLayer].new()
     defer pointers.drop()
     while c_bindgen_take(parser, "*") {
         pointers.push(CBindgenLayer { pointer: true, read_only: c_bindgen_take(parser, "const"), count: 0 })
@@ -545,13 +546,13 @@ fn c_bindgen_parameter_name(parser: CBindgenParser, function: CBindgenDecl, inde
 }
 
 pub fn driver_bind_c_header(source: String, file: String) -> Result[String, String] {
-    let tokens = Vec[CBindgenToken].new(); defer tokens.drop()
-    let cursor = Vec[i64].new(); defer cursor.drop(); cursor.push(0)
-    let layers = Vec[CBindgenLayer].new(); defer layers.drop()
-    let fields = Vec[CBindgenType].new(); defer fields.drop()
-    let records = Vec[CBindgenDecl].new(); defer records.drop()
-    let functions = Vec[CBindgenDecl].new(); defer functions.drop()
-    let aliases = Vec[CBindgenAlias].new(); defer aliases.drop()
+    let tokens = DomainVec[CBindgenToken].new(); defer tokens.drop()
+    let cursor = DomainVec[i64].new(); defer cursor.drop(); cursor.push(0)
+    let layers = DomainVec[CBindgenLayer].new(); defer layers.drop()
+    let fields = DomainVec[CBindgenType].new(); defer fields.drop()
+    let records = DomainVec[CBindgenDecl].new(); defer records.drop()
+    let functions = DomainVec[CBindgenDecl].new(); defer functions.drop()
+    let aliases = DomainVec[CBindgenAlias].new(); defer aliases.drop()
     let parser = CBindgenParser { file: file, source: source, tokens: tokens, cursor: cursor,
         layers: layers, fields: fields, records: records, functions: functions, aliases: aliases }
     try c_bindgen_tokenize(parser)

@@ -14,7 +14,8 @@ import opt.package_prelink_plan.{PrelinkConfig, PrelinkObject, PrelinkPackage, p
 import build_engine
 import build_fetch
 import build_script
-import std.collections.{Vec, HashSet}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
 import std.bytes.{Bytes}
 import std.mem.{malloc, free}
 import std.internal.rt.{keel_buf_free}
@@ -34,19 +35,19 @@ pub struct HostProjectOverlay { pub path: String, pub text: String, }
 struct HpbEntry { source: String, step: i64, }
 
 struct HpbScript {
-    graph: BuildScriptResult, dag: BuildDag, completed: Vec[bool], scratch: Vec[String],
+    graph: BuildScriptResult, dag: BuildDag, completed: DomainVec[bool], scratch: DomainVec[String],
 }
 
 struct HpbProject {
     libc_mode: String = "",
     root: String, cwd: String, output: String, library_output: i64, x_dependency: bool,
     cache_dir: String, cache_owner: String, native_temp: String = "",
-    manifest: BuildManifest, dependencies: Vec[DependencySource], flags: Vec[ManifestEntry],
-    inputs: Vec[HpbEntry], loaded: Vec[String], overlays: Vec[HpbOverlay],
-    dependency_aliases: Vec[ManifestEntry], dependency_entries: Vec[ManifestEntry],
-    dependency_dirs: HashSet[String],
-    modules: Vec[HpbOverlay], analysis: Vec[HpbOverlay], link_args: Vec[String],
-    scripts: Vec[HpbScript], children: Vec[i64], active: Vec[i64],
+    manifest: BuildManifest, dependencies: DomainVec[DependencySource], flags: DomainVec[ManifestEntry],
+    inputs: DomainVec[HpbEntry], loaded: DomainVec[String], overlays: DomainVec[HpbOverlay],
+    dependency_aliases: DomainVec[ManifestEntry], dependency_entries: DomainVec[ManifestEntry],
+    dependency_dirs: DomainSet[String],
+    modules: DomainVec[HpbOverlay], analysis: DomainVec[HpbOverlay], link_args: DomainVec[String],
+    scripts: DomainVec[HpbScript], children: DomainVec[i64], active: DomainVec[i64],
     compile: Option[fn(String, i64, String, i64) -> String],
 }
 
@@ -63,11 +64,11 @@ struct HpbLocation { root: String, file: String, }
 struct HpbTarget { project: i64, index: i64, }
 
 struct HpbDependencyState {
-    sources: Vec[DependencySource], visiting: Vec[String],
-    options: Vec[String], workspace: Option[HpbWorkspace],
+    sources: DomainVec[DependencySource], visiting: DomainVec[String],
+    options: DomainVec[String], workspace: Option[HpbWorkspace],
 }
 
-struct HpbLink { objects: Vec[String], libraries: Vec[String], prelink: bool = false, musl_libdir: String = "", }
+struct HpbLink { objects: DomainVec[String], libraries: DomainVec[String], prelink: bool = false, musl_libdir: String = "", }
 
 fn hpb_os() -> String { return unsafe { keel_rt_host_os() } }
 
@@ -189,8 +190,8 @@ fn hpb_copy(source: String, destination: String) -> Result[void, String] {
     return Ok(void)
 }
 
-fn hpb_lines(text: String) -> Vec[String] {
-    let lines = Vec[String].new()
+fn hpb_lines(text: String) -> DomainVec[String] {
+    let lines = DomainVec[String].new()
     let mut first = 0
     let mut i = 0
     while i < text.len() {
@@ -204,13 +205,13 @@ fn hpb_lines(text: String) -> Vec[String] {
     return lines
 }
 
-fn hpb_list(path: String) -> Result[Vec[String], String] {
-    if !hpb_is_dir(path) { return Ok(Vec[String].new()) }
+fn hpb_list(path: String) -> Result[DomainVec[String], String] {
+    if !hpb_is_dir(path) { return Ok(DomainVec[String].new()) }
     return hpb_list_directory(hpb_real(path))
 }
 
-fn hpb_list_directory(path: String) -> Result[Vec[String], String] {
-    let names = Vec[String].new()
+fn hpb_list_directory(path: String) -> Result[DomainVec[String], String] {
+    let names = DomainVec[String].new()
     let mut success = false
     defer { if !success { names.drop() } }
     try hps_list_names(path, names)
@@ -218,7 +219,7 @@ fn hpb_list_directory(path: String) -> Result[Vec[String], String] {
     return Ok(names)
 }
 
-fn hpb_contains(items: Vec[String], value: String) -> bool {
+fn hpb_contains(items: DomainVec[String], value: String) -> bool {
     let mut i = 0
     while i < items.len() {
         if items.index_get(i) == value { return true }
@@ -227,7 +228,7 @@ fn hpb_contains(items: Vec[String], value: String) -> bool {
     return false
 }
 
-fn hpb_unique(items: Vec[String], value: String) {
+fn hpb_unique(items: DomainVec[String], value: String) {
     if !hpb_contains(items, value) { items.push(value) }
 }
 
@@ -284,8 +285,8 @@ fn hpb_workspace_at(root: String) -> Result[Option[HpbWorkspace], String] {
     return Ok(None)
 }
 
-fn hpb_expand_members(workspace: HpbWorkspace, dir: String, pattern: Vec[String], index: i64,
-    expanded: bool, depth: i64, members: Vec[String]) -> Result[void, String] {
+fn hpb_expand_members(workspace: HpbWorkspace, dir: String, pattern: DomainVec[String], index: i64,
+    expanded: bool, depth: i64, members: DomainVec[String]) -> Result[void, String] {
     if depth > 128 { return Err("workspace member directory nesting exceeds 128") }
     let canonical = hpb_weak_path(dir)
     let Some(relative) = workspace_relative_path(workspace.root, canonical) else {
@@ -321,7 +322,7 @@ fn hpb_expand_members(workspace: HpbWorkspace, dir: String, pattern: Vec[String]
     return Ok(void)
 }
 
-fn hpb_members(workspace: HpbWorkspace, members: Vec[String]) -> Result[void, String] {
+fn hpb_members(workspace: HpbWorkspace, members: DomainVec[String]) -> Result[void, String] {
     let patterns = workspace.manifest.members
     let mut i = 0
     while i < patterns.len() {
@@ -338,7 +339,7 @@ fn hpb_find_workspace(root: String) -> Result[Option[HpbWorkspace], String] {
     while true {
         if let Some(workspace) = try hpb_workspace_at(dir) {
             if dir == root { return Ok(Some(workspace)) }
-            let members = Vec[String].new()
+            let members = DomainVec[String].new()
             defer members.drop()
             let mut keep = false
             defer { if !keep { workspace_manifest_destroy(workspace.manifest) } }
@@ -354,7 +355,7 @@ fn hpb_find_workspace(root: String) -> Result[Option[HpbWorkspace], String] {
     return Ok(None)
 }
 
-fn hpb_dependency_group(manifest: BuildManifest, group: i64) -> Vec[ManifestDependency] {
+fn hpb_dependency_group(manifest: BuildManifest, group: i64) -> DomainVec[ManifestDependency] {
     if group == 0 { return manifest.deps }
     if group == 1 { return manifest.build_deps }
     return manifest.dev_deps
@@ -367,7 +368,7 @@ fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> 
     let Some(manifest) = document.package else {
         return Err("mod.kova: missing Mod declaration")
     }
-    let parsed = FetchManifest { manifest: manifest, git_sources: Vec[FetchGitSource].new() }
+    let parsed = FetchManifest { manifest: manifest, git_sources: DomainVec[FetchGitSource].new() }
     let mut success = false
     defer { if !success { fetch_manifest_destroy(parsed) } }
     let running = stage1_version()
@@ -425,7 +426,7 @@ fn hpb_fetch_state(root: String, lock: FetchLock, options: FetchOptions) -> Resu
     return fetch_state_for_os(root, options, lock, hpb_os())
 }
 
-fn hpb_overlay_index(overlays: Vec[HpbOverlay], path: String) -> i64 {
+fn hpb_overlay_index(overlays: DomainVec[HpbOverlay], path: String) -> i64 {
     let mut i = overlays.len()
     while i > 0 {
         i -= 1
@@ -482,7 +483,7 @@ fn hpb_mount_dependency(project: HpbProject, dep: DependencySource) -> Result[vo
     let mount = hpb_dependency_mount_dir(project, dep.package)
     let source = host_path_join(dep.root, "src")
     try hpb_mount_tree(project, dep, mount, source, "", 0)
-    let candidates = Vec[String].new()
+    let candidates = DomainVec[String].new()
     defer candidates.drop()
     candidates.push(hpb_source_file(source, "lib"))
     candidates.push(hpb_source_file(source, dep.package))
@@ -505,17 +506,17 @@ fn hpb_mount_dependency(project: HpbProject, dep: DependencySource) -> Result[vo
 
 fn hpb_new_project(root: String, manifest: BuildManifest,
     compile: Option[fn(String, i64, String, i64) -> String]) -> HpbProject {
-    let active = Vec[i64].new()
+    let active = DomainVec[i64].new()
     active.push(0)
     return HpbProject {
         root: root, cwd: "", output: "", library_output: 0, x_dependency: false,
         cache_dir: "", cache_owner: root,
-        manifest: manifest, dependencies: Vec[DependencySource].new(), flags: Vec[ManifestEntry].new(),
-        inputs: Vec[HpbEntry].new(), loaded: Vec[String].new(), overlays: Vec[HpbOverlay].new(),
-        dependency_aliases: Vec[ManifestEntry].new(), dependency_entries: Vec[ManifestEntry].new(),
-        dependency_dirs: HashSet[String].create(),
-        modules: Vec[HpbOverlay].new(), analysis: Vec[HpbOverlay].new(), link_args: Vec[String].new(),
-        scripts: Vec[HpbScript].new(), children: Vec[i64].new(), active: active, compile: compile,
+        manifest: manifest, dependencies: DomainVec[DependencySource].new(), flags: DomainVec[ManifestEntry].new(),
+        inputs: DomainVec[HpbEntry].new(), loaded: DomainVec[String].new(), overlays: DomainVec[HpbOverlay].new(),
+        dependency_aliases: DomainVec[ManifestEntry].new(), dependency_entries: DomainVec[ManifestEntry].new(),
+        dependency_dirs: DomainSet[String].create(),
+        modules: DomainVec[HpbOverlay].new(), analysis: DomainVec[HpbOverlay].new(), link_args: DomainVec[String].new(),
+        scripts: DomainVec[HpbScript].new(), children: DomainVec[i64].new(), active: active, compile: compile,
     }
 }
 
@@ -530,7 +531,7 @@ fn hpb_get(project: i64) -> HpbProject {
     return unsafe { ptr_load[HpbProject](project, 0) }
 }
 
-fn hpb_flags(text: String, flags: Vec[ManifestEntry]) {
+fn hpb_flags(text: String, flags: DomainVec[ManifestEntry]) {
     let lines = hpb_lines(text)
     defer lines.drop()
     let mut i = 0
@@ -549,11 +550,11 @@ fn hpb_flags(text: String, flags: Vec[ManifestEntry]) {
     }
 }
 
-fn hpb_default_sources(root: String, dir: String, suffix: String) -> Result[Vec[String], String] {
+fn hpb_default_sources(root: String, dir: String, suffix: String) -> Result[DomainVec[String], String] {
     let base = host_path_join(root, dir)
     let names = try hpb_list(base)
     defer names.drop()
-    let files = Vec[String].new()
+    let files = DomainVec[String].new()
     let mut i = 0
     while i < names.len() {
         let name = names.index_get(i)
@@ -627,7 +628,7 @@ fn hpb_eject(project: HpbProject) -> Result[void, String] {
 }
 
 fn hpb_help(options: BuildOptions) {
-    let names = Vec[String].new()
+    let names = DomainVec[String].new()
     defer names.drop()
     let mut i = 0
     while i < options.definitions.len() { names.push(options.definitions.index_get(i).name); i += 1 }
@@ -663,7 +664,7 @@ fn hpb_help(options: BuildOptions) {
     unsafe { keel_print_str(build_buf_as_str(out)) }
 }
 
-fn hpb_sort(items: Vec[String]) {
+fn hpb_sort(items: DomainVec[String]) {
     let mut i = 1
     while i < items.len() {
         let item = items.index_get(i)
@@ -700,9 +701,9 @@ fn hpb_process_text(bytes: HpbProcessBytes) -> String {
     return build_buf_as_str(buffer)
 }
 
-fn hpb_run(args: Vec[String], root: String, show_stdout: bool) -> Result[String, String] {
+fn hpb_run(args: DomainVec[String], root: String, show_stdout: bool) -> Result[String, String] {
     if args.is_empty() || args.len() > 512 || args.index_get(0) == "" { return Err("invalid native tool argv") }
-    let pointers = Vec[i64].new()
+    let pointers = DomainVec[i64].new()
     defer {
         let mut i = 0
         while i < pointers.len() { unsafe { free(pointers.index_get(i)) }; i += 1 }
@@ -824,7 +825,7 @@ fn hpb_build_source(root: String) -> Result[Option[ManifestEntry], String] {
     return Ok(Some(ManifestEntry { name: path, value: try hpb_read(path, HPB_FILE_LIMIT) }))
 }
 
-fn hpb_check_host_build(root: String, package: String, steps: Vec[ScriptStep]) -> Result[void, String] {
+fn hpb_check_host_build(root: String, package: String, steps: DomainVec[ScriptStep]) -> Result[void, String] {
     for i in 0..steps.len() {
         if steps.index_get(i).kind == "system" {
             let Some(workspace) = try hpb_find_workspace(root) else { return Ok(void) }

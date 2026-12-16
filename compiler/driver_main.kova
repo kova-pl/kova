@@ -19,7 +19,7 @@ import dev_cache.pipeline_bridge.{pipeline_parse_cli_plan}
 import runtime_abi
 import driver_stdio.{AGENT_TEST_DIAGNOSTICS_ENV, driver_missing_external_tool}
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.json.{JsonBuilder}
 import std.process.{env_get}
 import std.text.{split_vec, replace_all, starts_with}
@@ -46,7 +46,7 @@ fn driver_env_write(name: String, value: Option[String]) -> bool {
 
 struct DriverSavedEnv { name: String, value: Option[String], }
 
-fn driver_env_set(saved: Vec[DriverSavedEnv], name: String, value: String) -> Result[void, String] {
+fn driver_env_set(saved: DomainVec[DriverSavedEnv], name: String, value: String) -> Result[void, String] {
     saved.push(DriverSavedEnv { name: name, value: driver_env_get(name) })
     if !driver_env_write(name, Some(value)) { return Err("cannot set " + name) }
     return Ok(void)
@@ -54,19 +54,19 @@ fn driver_env_set(saved: Vec[DriverSavedEnv], name: String, value: String) -> Re
 
 // Keep legacy native consumers in sync while the public environment moves to KOVA_*.
 // Both names are saved so library calls restore the caller's environment exactly.
-fn driver_env_set_compat(saved: Vec[DriverSavedEnv], suffix: String, value: String) -> Result[void, String] {
+fn driver_env_set_compat(saved: DomainVec[DriverSavedEnv], suffix: String, value: String) -> Result[void, String] {
     try driver_env_set(saved, "KOVA_" + suffix, value)
     try driver_env_set(saved, "KEEL_" + suffix, value)
     return Ok(void)
 }
 
-fn driver_env_restore(saved: Vec[DriverSavedEnv]) {
+fn driver_env_restore(saved: DomainVec[DriverSavedEnv]) {
     let mut i = saved.len()
     while i > 0 { i -= 1; let entry = saved.index_get(i); let _restored = driver_env_write(entry.name, entry.value) }
     saved.drop()
 }
 
-fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSavedEnv]) -> Result[DriverCommandPlan, String] {
+fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: DomainVec[DriverSavedEnv]) -> Result[DriverCommandPlan, String] {
     for suffix in ["KIR_LOCS", "SANITIZE_MEM", "SIM_ENABLED", "SIM_SHRINK", "SANITIZE_QUARANTINE", "SIM_SEED", "TRACK_ALLOC"] {
         let value = match driver_env_get("KOVA_" + suffix) { Some(text) => Some(text), None => driver_env_get("KEEL_" + suffix) }
         if value.is_some() { try driver_env_set_compat(saved, suffix, value ?? { "" }) }
@@ -124,7 +124,7 @@ fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSave
 // The frontend owns semantic state and C ABI extraction. The entry point owns
 // routing, output and report lifetimes; it never reparses source or shells out
 // to a second driver. Streams are borrowed and write receives exact bytes.
-pub struct DriverCInterface { records: Vec[CHeaderRecord], exports: Vec[CHeaderExport], }
+pub struct DriverCInterface { records: DomainVec[CHeaderRecord], exports: DomainVec[CHeaderExport], }
 pub struct DriverServices {
     version: String,
     compiler: String,
@@ -139,12 +139,12 @@ pub struct DriverServices {
     read: fn() -> Result[Option[String], String],
     out: fn(String) -> bool,
     err: fn(String) -> bool,
-    query: fn(String, String, Vec[LspDocument]) -> Result[String, String],
+    query: fn(String, String, DomainVec[LspDocument]) -> Result[String, String],
 }
 pub struct DriverExecutable {
     compile: fn(DriverCommandPlan) -> i64,
     analyze_overlay: fn(String, String, bool, Option[DriverLintAnalysisOutput]) -> Result[String, String],
-    fetch: fn(Vec[String], fn(String) -> bool, fn(String) -> bool) -> i64,
+    fetch: fn(DomainVec[String], fn(String) -> bool, fn(String) -> bool) -> i64,
     lsp: fn() -> i64,
 }
 
@@ -282,7 +282,7 @@ fn driver_usage_errors(plan: DriverCommandPlan, services: DriverServices) -> i64
 }
 
 fn driver_tool_output(plan: DriverCommandPlan, services: DriverServices, status: i64,
-    output: String, diagnostics: Vec[DriverToolDiagnostic]) -> i64 {
+    output: String, diagnostics: DomainVec[DriverToolDiagnostic]) -> i64 {
     if plan.json_diagnostics {
         let mut json = JsonBuilder.create(); defer json.close()
         json.begin_object(); json.field_str("output", output); json.begin_field_array("diagnostics")
@@ -446,11 +446,11 @@ fn driver_external_available(command: String, compiler: String) -> bool {
 
 // argv includes argv[0]. All callbacks and their backing state are borrowed.
 // This library entry can be embedded without a second process-global main.
-pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
+pub fn driver_main(argv: DomainVec[String], services: DriverServices) -> i64 {
     return driver_main_with_compiler(argv, services, None)
 }
 
-pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
+pub fn driver_main_with_compiler(argv: DomainVec[String], services: DriverServices,
     executable: Option[DriverExecutable]) -> i64 {
     if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "std" {
         return driver_std_cli(argv, services.out, services.err)
@@ -482,7 +482,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     if executable.is_some() && plan.command == "resources" && plan.action == "host" {
         return host_resources_cli(plan.program_args, services.out, services.err)
     }
-    let saved = Vec[DriverSavedEnv].new(); defer driver_env_restore(saved)
+    let saved = DomainVec[DriverSavedEnv].new(); defer driver_env_restore(saved)
     let diagnostic_sink = driver_option(plan, "--internal-agent-test-diagnostics") ?? ""
     if diagnostic_sink != "" || driver_env_get(AGENT_TEST_DIAGNOSTICS_ENV).is_some() {
         // A compiler invoked by a test must not inherit that test's sink.
@@ -557,7 +557,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     }
     if plan.command == "test" && driver_has_option(plan, "--doc") && !driver_has_option(plan, "--json") {
         let report = driver_test_doc_paths(plan.inputs, driver_option(plan, "--compiler") ?? { services.compiler })
-        let diagnostics = Vec[DriverToolDiagnostic].new(); defer diagnostics.drop()
+        let diagnostics = DomainVec[DriverToolDiagnostic].new(); defer diagnostics.drop()
         return driver_tool_output(plan, services, report.status, report.output, diagnostics)
     }
     if driver_compile_command(plan.command) {

@@ -6,7 +6,7 @@ package dev_cache
 
 import lazy_dwarf_link
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 
 // Mach-O 64 (`arm64`) Little-Endian Header & Load Command Constants
 pub const MH_MAGIC_64: i64 = 0xFEEDFACF
@@ -61,7 +61,7 @@ pub struct MachoCodeSignPlan {
     pub total_code_slots: i64
     pub dirty_slot_count: i64
     pub saved_slot_hashes: i64
-    pub dirty_slots: Vec[i64]
+    pub dirty_slots: DomainVec[i64]
 }
 
 pub struct ParsedMachoCodeDir {
@@ -91,7 +91,7 @@ pub struct MachoCodeSignRefreshResult {
 }
 
 enum MachoCodeView {
-    Words(Vec[i64]),
+    Words(DomainVec[i64]),
     Buffer(Bytes),
 }
 
@@ -125,8 +125,8 @@ fn rotr32(x: i64, n: i64) -> i64 {
     return ((ux >> n) | ((ux << (32 - n)) & 0xFFFFFFFF)) & 0xFFFFFFFF
 }
 
-fn build_sha256_k() -> Vec[i64] {
-    let k = Vec[i64].new()
+fn build_sha256_k() -> DomainVec[i64] {
+    let k = DomainVec[i64].new()
     k.push(0x428A2F98); k.push(0x71374491); k.push(0xB5C0FBCF); k.push(0xE9B5DBA5)
     k.push(0x3956C25B); k.push(0x59F111F1); k.push(0x923F82A4); k.push(0xAB1C5ED5)
     k.push(0xD807AA98); k.push(0x12835B01); k.push(0x243185BE); k.push(0x550C7DC3)
@@ -148,7 +148,7 @@ fn build_sha256_k() -> Vec[i64] {
 
 @no_suspend
 fn sha256_padded_byte(
-    data: Vec[i64],
+    data: DomainVec[i64],
     start: i64,
     msg_len: i64,
     total_padded: i64,
@@ -169,7 +169,7 @@ fn sha256_padded_byte(
 }
 
 // Pure Kovar FIPS 180-4 SHA-256 over `data[start .. end_excl]` returning 32 big-endian bytes (`0..255`).
-pub fn sha256_bytes_range(data: Vec[i64], start: i64, end_excl: i64) -> Vec[i64] {
+pub fn sha256_bytes_range(data: DomainVec[i64], start: i64, end_excl: i64) -> DomainVec[i64] {
     let msg_len = if end_excl > start { end_excl - start } else { 0 }
     let rem = (msg_len + 9) % 64
     let zero_pad = if rem == 0 { 0 } else { 64 - rem }
@@ -178,7 +178,7 @@ pub fn sha256_bytes_range(data: Vec[i64], start: i64, end_excl: i64) -> Vec[i64]
     let k = build_sha256_k()
     defer k.drop()
 
-    let w = Vec[i64].new()
+    let w = DomainVec[i64].new()
     defer w.drop()
     let mut wi: i64 = 0
     while wi < 64 {
@@ -257,8 +257,8 @@ pub fn sha256_bytes_range(data: Vec[i64], start: i64, end_excl: i64) -> Vec[i64]
         blk += 64
     }
 
-    let out = Vec[i64].new()
-    let words = Vec[i64].new()
+    let out = DomainVec[i64].new()
+    let words = DomainVec[i64].new()
     defer words.drop()
     words.push(h0); words.push(h1); words.push(h2); words.push(h3)
     words.push(h4); words.push(h5); words.push(h6); words.push(h7)
@@ -275,7 +275,7 @@ pub fn sha256_bytes_range(data: Vec[i64], start: i64, end_excl: i64) -> Vec[i64]
     return out
 }
 
-fn push_unique_slot(slots: Vec[i64], slot: i64) {
+fn push_unique_slot(slots: DomainVec[i64], slot: i64) {
     let mut i: i64 = 0
     while i < slots.len() {
         if slots.index_get(i) == slot {
@@ -290,7 +290,7 @@ fn supported_page_shift(shift: i64) -> bool {
     return shift == ARM64_CS_LLD_PAGE_SHIFT || shift == ARM64_CS_PAGE_SHIFT
 }
 
-fn collect_range_dirty_slots(slots: Vec[i64], off: i64, length: i64, page_bytes: i64) {
+fn collect_range_dirty_slots(slots: DomainVec[i64], off: i64, length: i64, page_bytes: i64) {
     if length <= 0 {
         return
     }
@@ -305,7 +305,7 @@ fn collect_range_dirty_slots(slots: Vec[i64], off: i64, length: i64, page_bytes:
 
 // Plan dirty Apple Silicon CodeDirectory slots & enforce four safety guards before patching.
 pub fn plan_macho_arm64_codesign_refresh(req: MachoCodeSignPlanRequest) -> MachoCodeSignPlan {
-    let dirty = Vec[i64].new()
+    let dirty = DomainVec[i64].new()
 
     // Guard 1: Reject in-place mutation on the same live inode (prevents XNU `vnode ubc_cs_blob` SIGKILL)
     if req.staging_inode <= 0 || req.staging_inode == req.previous_live_inode {
@@ -551,7 +551,7 @@ fn parse_macho_codedir(image: MachoCodeView) -> ParsedMachoCodeDir {
     }
 }
 
-pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
+pub fn parse_macho_arm64_codedir(image: DomainVec[i64]) -> ParsedMachoCodeDir {
     return parse_macho_codedir(MachoCodeView.Words(image))
 }
 
@@ -559,7 +559,7 @@ pub fn parse_macho_arm64_codedir_bytes(image: Bytes) -> ParsedMachoCodeDir {
     return parse_macho_codedir(MachoCodeView.Buffer(image))
 }
 
-fn verify_single_code_slot(image: Vec[i64], cd: ParsedMachoCodeDir, slot_idx: i64) -> bool {
+fn verify_single_code_slot(image: DomainVec[i64], cd: ParsedMachoCodeDir, slot_idx: i64) -> bool {
     let page_bytes = 1 << cd.page_shift
     let page_start = slot_idx * page_bytes
     let mut page_end = page_start + page_bytes
@@ -581,7 +581,7 @@ fn verify_single_code_slot(image: Vec[i64], cd: ParsedMachoCodeDir, slot_idx: i6
 }
 
 // XNU-equivalent full-table SHA-256 auditor across all `0 .. nCodeSlots - 1` (including partial tail page).
-pub fn verify_macho_arm64_all_slots(image: Vec[i64]) -> bool {
+pub fn verify_macho_arm64_all_slots(image: DomainVec[i64]) -> bool {
     let cd = parse_macho_arm64_codedir(image)
     if !cd.valid {
         return false
@@ -597,7 +597,7 @@ pub fn verify_macho_arm64_all_slots(image: Vec[i64]) -> bool {
 }
 
 @no_suspend
-fn pack_be63(digest32: Vec[i64], off: i64) -> i64 {
+fn pack_be63(digest32: DomainVec[i64], off: i64) -> i64 {
     let mut v: i64 = 0
     let mut i: i64 = 0
     while i < 8 {
@@ -611,13 +611,13 @@ fn pack_be63(digest32: Vec[i64], off: i64) -> i64 {
 // the dirty `CS_CodeDirectory` SHA-256 slots (preserving negative `nSpecialSlots`), recompute `CDHash`,
 // and verify every refreshed slot; automatically falls back to `LINK_MODE_FULL_RELINK` on any hazard.
 pub fn refresh_macho_arm64_adhoc_image(
-    image: Vec[i64],
+    image: DomainVec[i64],
     previous_live_inode: i64,
     staging_inode: i64,
     patch_offset: i64,
-    patch_bytes: Vec[i64],
+    patch_bytes: DomainVec[i64],
     trampoline_offset: i64,
-    trampoline_bytes: Vec[i64]
+    trampoline_bytes: DomainVec[i64]
 ) -> MachoCodeSignRefreshResult {
     if staging_inode <= 0 || staging_inode == previous_live_inode {
         return MachoCodeSignRefreshResult {
@@ -751,7 +751,7 @@ pub fn refresh_macho_arm64_adhoc_image(
 
 // Post-verification gate for integrity tampering / corrupted staging buffer:
 // downgrades to `LINK_MODE_FULL_RELINK` (`CODESIGN_FALLBACK_POST_VERIFY_MISMATCH`) if any slot fails audit.
-pub fn audit_or_fallback_macho_image(image: Vec[i64]) -> MachoCodeSignRefreshResult {
+pub fn audit_or_fallback_macho_image(image: DomainVec[i64]) -> MachoCodeSignRefreshResult {
     let cd = parse_macho_arm64_codedir(image)
     if !cd.valid {
         return MachoCodeSignRefreshResult {
@@ -801,7 +801,7 @@ pub struct MachoCodeEdit {
 @cfg(target_os: "macos")
 @effects_of(write_range, hash_range)
 pub fn refresh_macho_arm64_staging(image: Bytes, cd: ParsedMachoCodeDir, live_inode: i64,
-    staging_inode: i64, edits: Vec[MachoCodeEdit], write_range: fn(i64, i64) -> bool,
+    staging_inode: i64, edits: DomainVec[MachoCodeEdit], write_range: fn(i64, i64) -> bool,
     hash_range: fn(i64, i64, i64) -> bool) -> Result[i64, i64] {
     if staging_inode <= 0 || staging_inode == live_inode {
         return Err(CODESIGN_FALLBACK_SAME_INODE_XNU_HAZARD)
@@ -809,7 +809,7 @@ pub fn refresh_macho_arm64_staging(image: Bytes, cd: ParsedMachoCodeDir, live_in
     if !cd.valid { return Err(cd.fallback_reason) }
 
     let page_bytes = 1 << cd.page_shift
-    let slots = Vec[i64].new()
+    let slots = DomainVec[i64].new()
     defer slots.drop()
     for edit in edits {
         if edit.offset % 4 != 0 || edit.offset < cd.min_writable_code_off || edit.offset > cd.code_limit - 4 {

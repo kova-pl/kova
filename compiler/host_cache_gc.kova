@@ -1,7 +1,9 @@
 package kova_stage1
 
 import build_cas
-import std.collections.{PriorityQueue, HashMap, Vec}
+import std.collections.{PriorityQueue}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.text.{ends_with, starts_with}
 
 const CACHE_GC_LOCK: String = "gc.lock"
@@ -43,7 +45,7 @@ fn host_cache_gc_due(root: String, interval: i64, path: String) -> bool {
     return interval == 0 || stamp == 0 || host_cache_gc_now() - host_cache_gc_seconds(stamp) >= interval
 }
 
-fn host_cache_gc_launch(roots: Vec[String], compiler: String) {
+fn host_cache_gc_launch(roots: DomainVec[String], compiler: String) {
     if compiler == "" { return }
     let interval = host_cache_gc_limit("KOVA_CACHE_GC_INTERVAL_SECONDS", None, 300, true) catch { return }
     for root in roots {
@@ -56,11 +58,11 @@ fn host_cache_gc_launch(roots: Vec[String], compiler: String) {
         if !host_cache_gc_due(root, interval, CACHE_GC_LAUNCH) { continue }
         fs.mkdir_all("cas/v2") catch { continue }
         fs.write_atomic(CACHE_GC_LAUNCH, "") catch { continue }
-        let mut args = Vec[String].new()
+        let mut args = DomainVec[String].new()
         defer args.drop()
         args.push("__internal_cache_gc")
         args.push(root)
-        let env = Vec[HpsEnvironment].new()
+        let env = DomainVec[HpsEnvironment].new()
         defer env.drop()
         let _ = hps_start(compiler, "", args, env, true, false)
     }
@@ -109,14 +111,14 @@ fn host_cache_gc_manifest(path: String) -> bool {
         host_cache_gc_frontend_key(path, "checks", ".ref") != ""
 }
 
-fn host_cache_gc_reference(path: String, files: HashMap[String, HostCacheEntry], mut refs: Vec[String]) -> bool {
+fn host_cache_gc_reference(path: String, files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> bool {
     if files.get(path).is_none() { return false }
     refs.push(path)
     return true
 }
 
 fn host_cache_gc_frontend_references(fs: BuildCacheFs, path: String,
-    files: HashMap[String, HostCacheEntry], mut refs: Vec[String]) -> bool {
+    files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> bool {
     if host_cache_gc_frontend_key(path, "checks", ".ref") != "" {
         let digest = build_read_cache_text_limit(fs, path, 64)
         return build_digest_valid(digest) &&
@@ -140,7 +142,7 @@ fn host_cache_gc_frontend_references(fs: BuildCacheFs, path: String,
 }
 
 fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntry,
-    files: HashMap[String, HostCacheEntry], mut refs: Vec[String]) -> bool {
+    files: DomainMap[String, HostCacheEntry], mut refs: DomainVec[String]) -> bool {
     let path = entry.path
     if host_cache_shard(path, "ac") { return host_cache_action_references(fs, entry, files, refs) }
     if starts_with(path, "frontend-v1/") { return host_cache_gc_frontend_references(fs, path, files, refs) }
@@ -171,20 +173,20 @@ fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntr
     return build_digest_valid(digest) && host_cache_gc_reference(build_cas_path(digest), files, refs)
 }
 
-struct HostCacheGcAction { file: HostCacheEntry, refs: Vec[String], forced: bool }
+struct HostCacheGcAction { file: HostCacheEntry, refs: DomainVec[String], forced: bool }
 
-fn host_cache_gc_enqueue(mut queue: PriorityQueue[i64], actions: Vec[HostCacheGcAction], slot: i64) {
+fn host_cache_gc_enqueue(mut queue: PriorityQueue[i64], actions: DomainVec[HostCacheGcAction], slot: i64) {
     let actions_view = actions.as_slice()
     queue.push(if actions_view[slot].forced { slot - actions.len() } else { slot }, slot)
 }
 
-fn host_cache_gc_count(counts: HashMap[String, i64], path: String, fallback: i64) -> i64 {
+fn host_cache_gc_count(counts: DomainMap[String, i64], path: String, fallback: i64) -> i64 {
     if let Some(count) = counts.get(path) { return count[0] }
     return fallback
 }
 
-fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: Vec[HostCacheEntry],
-    files: HashMap[String, HostCacheEntry], mut counts: HashMap[String, i64]) -> i64 {
+fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: DomainVec[HostCacheEntry],
+    files: DomainMap[String, HostCacheEntry], mut counts: DomainMap[String, i64]) -> i64 {
     let mut kept = 0
     let mut removed = 0
     for offset in 0..entries.len() {
@@ -202,7 +204,7 @@ fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: Vec[HostCacheEntry],
     return removed
 }
 
-fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry, mut files: HashMap[String, HostCacheEntry]) -> i64 {
+fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry, mut files: DomainMap[String, HostCacheEntry]) -> i64 {
     if fs.remove(entry.path).is_err() { return 0 }
     if host_cache_shard(entry.path, "cas") {
         let header = build_cache_path(BUILD_CACHE_BLOB_HEADERS, host_path_basename(entry.path))
@@ -223,12 +225,12 @@ fn host_cache_gc_needs_free_space(fs: BuildCacheFs, floor: i64) -> bool {
     return free >= 0 && free < floor
 }
 
-fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: Vec[HostCacheEntry],
+fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[HostCacheEntry],
     options: HostCacheGcOptions, json: bool, opportunistic: bool) {
-    let mut files = HashMap[String, HostCacheEntry].new()
-    let mut counts = HashMap[String, i64].new()
-    let mut slots = HashMap[String, i64].new()
-    let mut actions = Vec[HostCacheGcAction].new()
+    let mut files = DomainMap[String, HostCacheEntry].new()
+    let mut counts = DomainMap[String, i64].new()
+    let mut slots = DomainMap[String, i64].new()
+    let mut actions = DomainVec[HostCacheGcAction].new()
     let mut queue = PriorityQueue[i64].new()
     defer {
         actions.drop()
@@ -258,7 +260,7 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: Vec[HostCach
     let cutoff = if let Some(age) = options.age { now - age } else { 0 }
     for entry in entries {
         if !host_cache_gc_manifest(entry.path) { continue }
-        let mut refs = Vec[String].new()
+        let mut refs = DomainVec[String].new()
         let valid = host_cache_gc_references(fs, root, entry, files, refs)
         let _ = slots.insert(entry.path, actions.len())
         for path in refs { let _ = counts.insert(path, host_cache_gc_count(counts, path, 0) + 1) }
@@ -320,7 +322,7 @@ fn host_cache_gc_run(fs: BuildCacheFs, root: String, options: HostCacheGcOptions
     if pin == 0 { return Some(BUILD_CACHE_PIN) }
     defer { unsafe { keel_rt_host_unlock_file(pin) } }
 
-    let mut entries = Vec[HostCacheEntry].new()
+    let mut entries = DomainVec[HostCacheEntry].new()
     defer entries.drop()
     let areas: [7]String = ["cas", "ac", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1", "frontend-v1"]
     for index in 0..areas.len() {

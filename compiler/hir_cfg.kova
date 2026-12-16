@@ -61,11 +61,11 @@ struct HirCfgOp {
 }
 
 struct HirCfgBlock {
-    stmts: Vec[HirStmtId],
-    ops: Vec[HirCfgOp],
+    stmts: DomainVec[HirStmtId],
+    ops: DomainVec[HirCfgOp],
     terminator: HirCfgTerminator,
-    preds: Vec[HirBlockId],
-    succs: Vec[HirBlockId],
+    preds: DomainVec[HirBlockId],
+    succs: DomainVec[HirBlockId],
     scope: i64,
     scope_depth: i64,
     island_depth: i64,
@@ -85,10 +85,10 @@ struct HirCfgLoan {
 
 struct HirCfg {
     entry: HirBlockId,
-    blocks: Vec[HirCfgBlock],
-    scopes: Vec[HirCfgScope],
-    loans: Vec[HirCfgLoan],
-    using_stmts: Vec[HirStmtId],
+    blocks: DomainVec[HirCfgBlock],
+    scopes: DomainVec[HirCfgScope],
+    loans: DomainVec[HirCfgLoan],
+    using_stmts: DomainVec[HirStmtId],
 }
 
 struct HirCfgCleanup {
@@ -119,17 +119,17 @@ struct HirCfgBuilder {
     hir: HirModule,
     func: HirFn,
     cfg: HirCfg,
-    cleanups: Vec[HirCfgCleanup],
-    diagnostics: Vec[HirDiagnostic],
+    cleanups: DomainVec[HirCfgCleanup],
+    diagnostics: DomainVec[HirDiagnostic],
 }
 
 fn hir_cfg_block(cfg: HirCfg, scope: i64) -> HirBlockId {
     let region = cfg.scopes.index_get(scope)
     let id = HirBlockId { slot: cfg.blocks.len() }
     cfg.blocks.push(HirCfgBlock {
-        stmts: Vec[HirStmtId].new(), ops: Vec[HirCfgOp].new(),
+        stmts: DomainVec[HirStmtId].new(), ops: DomainVec[HirCfgOp].new(),
         terminator: HirCfgTerminator { kind: HIR_TERM_EXIT },
-        preds: Vec[HirBlockId].new(), succs: Vec[HirBlockId].new(),
+        preds: DomainVec[HirBlockId].new(), succs: DomainVec[HirBlockId].new(),
         scope: scope, scope_depth: region.depth, island_depth: region.island_depth,
     })
     return id
@@ -587,9 +587,9 @@ fn hir_cfg_body_to(b: HirCfgBuilder, outer: HirCfgContext, first: HirBlockId, bo
 
 fn hir_cfg_new() -> HirCfg {
     let cfg = HirCfg {
-        entry: HirBlockId { slot: 0 }, blocks: Vec[HirCfgBlock].new(),
-        scopes: Vec[HirCfgScope].new(), loans: Vec[HirCfgLoan].new(),
-        using_stmts: Vec[HirStmtId].new(),
+        entry: HirBlockId { slot: 0 }, blocks: DomainVec[HirCfgBlock].new(),
+        scopes: DomainVec[HirCfgScope].new(), loans: DomainVec[HirCfgLoan].new(),
+        using_stmts: DomainVec[HirStmtId].new(),
     }
     cfg.scopes.push(HirCfgScope { parent: -1, stmt: HirStmtId { slot: -1 }, depth: 0, island_depth: 0 })
     return cfg
@@ -616,10 +616,10 @@ fn hir_cfg_destroy(cfg: HirCfg) {
     using_stmts.drop()
 }
 
-fn hir_build_cfg(hir: HirModule, func: HirFn, diagnostics: Vec[HirDiagnostic]) -> HirCfg {
+fn hir_build_cfg(hir: HirModule, func: HirFn, diagnostics: DomainVec[HirDiagnostic]) -> HirCfg {
     let cfg = hir_cfg_new()
     let entry = hir_cfg_block(cfg, 0)
-    let b = HirCfgBuilder { hir: hir, func: func, cfg: cfg, cleanups: Vec[HirCfgCleanup].new(), diagnostics: diagnostics }
+    let b = HirCfgBuilder { hir: hir, func: func, cfg: cfg, cleanups: DomainVec[HirCfgCleanup].new(), diagnostics: diagnostics }
     let mut ctx = HirCfgContext { scope: 0 }
     let mut i = 0
     while i < func.bindings.len() {
@@ -658,7 +658,7 @@ struct HirCfgAnalysis {
     hir: HirModule,
     func: HirFn,
     cfg: HirCfg,
-    diagnostics: Vec[HirDiagnostic],
+    diagnostics: DomainVec[HirDiagnostic],
     obligations: i64,
 }
 
@@ -669,7 +669,7 @@ fn hir_cfg_projection(b: HirCfgBuilder, id: HirExprId) -> bool {
         b.func.bindings.index_get(root.slot).is_mut_self
 }
 
-fn hir_cfg_place_path(hir: HirModule, id: HirExprId, path: Vec[HirExprId]) {
+fn hir_cfg_place_path(hir: HirModule, id: HirExprId, path: DomainVec[HirExprId]) {
     let expr = hir.exprs.index_get(id.slot)
     if expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX {
         hir_cfg_place_path(hir, expr.operand, path)
@@ -683,8 +683,8 @@ fn hir_cfg_places_overlap(hir: HirModule, a: HirExprId, b: HirExprId) -> bool {
     if first.slot < 0 || first.slot != second.slot {
         return false
     }
-    let left = Vec[HirExprId].new()
-    let right = Vec[HirExprId].new()
+    let left = DomainVec[HirExprId].new()
+    let right = DomainVec[HirExprId].new()
     hir_cfg_place_path(hir, a, left)
     hir_cfg_place_path(hir, b, right)
     let mut overlap = true
@@ -921,7 +921,7 @@ fn hir_cfg_copy_state(target: i64, source: i64) {
 
 // Each reachable block has a joined input. Revisit successors only when
 // they gain a possible state, and diagnose once the fixed point is stable.
-fn hir_verify_cfg(hir: HirModule, func: HirFn, cfg: HirCfg, out: Vec[HirDiagnostic]) -> i64 {
+fn hir_verify_cfg(hir: HirModule, func: HirFn, cfg: HirCfg, out: DomainVec[HirDiagnostic]) -> i64 {
     let a = HirCfgAnalysis { hir: hir, func: func, cfg: cfg, diagnostics: out, obligations: hir_cfg_obligations(hir, func) }
     let width = func.bindings.len() + cfg.loans.len()
     let inputs = hir_cfg_vector(cfg.blocks.len(), 0)

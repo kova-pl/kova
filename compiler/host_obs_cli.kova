@@ -11,7 +11,7 @@ import obs_agent_stream
 import obs_client
 import obs_mtls
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.mem.{ByteSize, ArenaMgr, __alloc_state, __free_state}
 import std.text.{ends_with}
 
@@ -107,8 +107,8 @@ fn hoc_json_scalar(mut c: ObsJsonCursor, maximum: u64, signed: bool) -> Result[u
     let value = try hoc_number(str_slice(c.text, start, c.pos), if negative { 9223372036854775808 } else { maximum })
     return Ok(if negative && value != 0 { (~value) + 1 } else { value })
 }
-fn hoc_plan(path: String, site: Vec[u32]) -> Result[Bytes, String] {
-    let text = unsafe { keel_read_file(path) }; let paths = Vec[String].new(); defer paths.drop()
+fn hoc_plan(path: String, site: DomainVec[u32]) -> Result[Bytes, String] {
+    let text = unsafe { keel_read_file(path) }; let paths = DomainVec[String].new(); defer paths.drop()
     if obs_json_redact(text, false, paths.as_slice()).is_none() { return Err("invalid lease plan JSON") }
     let mut c = ObsJsonCursor { text: text, pos: 0 }
     if !hoc_json_take(mut c, 123) { return Err("lease plan must be an object") }
@@ -127,7 +127,7 @@ fn hoc_plan(path: String, site: Vec[u32]) -> Result[Bytes, String] {
                 while true {
                     if bytes.len() >= 512 || !hoc_json_take(mut c, 123) { bytes.drop(); return Err("invalid instruction count or object") }
                     let start = bytes.len(); bytes.set_len(start + 16)
-                    let fields = Vec[String].new(); defer fields.drop()
+                    let fields = DomainVec[String].new(); defer fields.drop()
                     if !hoc_json_take(mut c, 125) {
                         while true {
                             obs_json_ws(mut c); let Some(key) = obs_json_string(mut c, true) else { bytes.drop(); return Err("invalid instruction field") }
@@ -208,8 +208,8 @@ fn hoc_unlink_checkpoint(path: String, allow_missing: bool) -> bool {
     if !obs_mtls_c_text(path) { return false }
     return unsafe { keel_rt_host_unlink(path) } == 0 || (allow_missing && unsafe { keel_rt_host_errno() } == 2)
 }
-fn hoc_checkpoint_lines(body: String) -> Vec[String] {
-    let lines = Vec[String].new(); let mut start = 0
+fn hoc_checkpoint_lines(body: String) -> DomainVec[String] {
+    let lines = DomainVec[String].new(); let mut start = 0
     for i in 0..str_len(body) {
         if str_at(body, i) == 10 { lines.push(str_slice(body, start, i)); start = i + 1 }
     }
@@ -250,9 +250,9 @@ fn hoc_restore_slice(client: ObsClient, target: String, path: String, lease: u64
     if id != lease || saved_tag != tag || lines.index_get(10) != cursor || client.leases.is_empty() ||
         deadline != client.leases.index_get(0).deadline || offset > edges + entities + correlated ||
         builtin.lossy_to[u64](lines.len()) != 14 + edges + entities + correlated { return false }
-    let state = Vec[ObsPageState].new(); state.push(ObsPageState { offset: builtin.lossy_to[i64](offset), remaining: builtin.lossy_to[i64](remaining), cursor: cursor, started: true })
+    let state = DomainVec[ObsPageState].new(); state.push(ObsPageState { offset: builtin.lossy_to[i64](offset), remaining: builtin.lossy_to[i64](remaining), cursor: cursor, started: true })
     let slice = ObsSlice { envelope: ObsEnvelope { build_id: client.build_id, status: builtin.lossy_to[i64](status), coverage: lines.index_get(4), missing: lines.index_get(5), ttl: 0, lease: lease, breaker: lines.index_get(6) },
-        lease: lease, tag: tag, deadline: deadline, history_gap: lines.index_get(7) == "true", edges: Vec[String].new(), entities: Vec[String].new(), correlated: Vec[String].new(), state: state }
+        lease: lease, tag: tag, deadline: deadline, history_gap: lines.index_get(7) == "true", edges: DomainVec[String].new(), entities: DomainVec[String].new(), correlated: DomainVec[String].new(), state: state }
     let mut index = 14
     for i in 0..builtin.lossy_to[i64](edges) { slice.edges.push(lines.index_get(index)); index += 1 }
     for i in 0..builtin.lossy_to[i64](entities) { slice.entities.push(lines.index_get(index)); index += 1 }
@@ -282,14 +282,14 @@ fn hoc_causal_slice(mut client: ObsClient, target: String, prefix: String, lease
     }
     return response
 }
-fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
+fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     let argc = argv.len()
     if argc < 3 { hoc_usage(); return Ok(2) }
     let mut command = argv.index_get(2); let mut index = 3
     if command == "--help" || command == "-h" { hoc_usage(); return Ok(0) }
     if command == "probe" && index < argc { command = argv.index_get(index); index += 1 }
     if command != "overview" && command != "open" && command != "close" && command != "drill-down" && command != "causal-slice" { return Err("unknown observability command") }
-    let keys = Vec[String].new(); defer keys.drop(); let values = Vec[String].new(); defer values.drop()
+    let keys = DomainVec[String].new(); defer keys.drop(); let values = DomainVec[String].new(); defer values.drop()
     while index < argc {
         let arg = argv.index_get(index); index += 1
         if arg == "--json" { continue }
@@ -388,7 +388,7 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
         if reply.flags != 0 { return Err("invalid catalog flags") }
         if reply.payload.len() == 0 { return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 }) }
         let json = reply.payload.to_str() catch { return Err("invalid catalog JSON") }
-        let paths = Vec[String].new(); defer paths.drop()
+        let paths = DomainVec[String].new(); defer paths.drop()
         if obs_json_redact(json, false, paths.as_slice()).is_none() { return Err("invalid catalog JSON") }
         if str_len(json) > budget { return Err("catalog exceeds token budget") }
         println(json); return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 })
@@ -413,7 +413,7 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
     let checkpoint = audit_path + ".obs-" + str_slice(build_blake3_hex(target + "\n" + obs_hex(auth.as_slice(), 64)), 0, 32)
     if command == "overview" { return Ok(hoc_print(obs_client_overview(mut client, budget))) }
     if command == "open" {
-        let site = Vec[u32].new(); defer site.drop(); site.push(0)
+        let site = DomainVec[u32].new(); defer site.drop(); site.push(0)
         let mut instructions = try hoc_plan(get("--plan", ""), site); defer instructions.drop()
         let text = get("--ttl", "15s"); let ms = ends_with(text, "ms"); let suffix = if ms { 2 } else { 1 }
         if !ms && !ends_with(text, "s") { return Err("TTL requires a duration in s or ms") }
@@ -456,7 +456,7 @@ fn hoc_execute(argv: Vec[String]) -> Result[i64, String] {
     return Ok(hoc_print(obs_client_drill_down(mut client, lease, id, builtin.lossy_to[u32](generation), budget)))
 }
 // argv includes the executable at index 0 and the subcommand at index 1.
-pub fn host_obs_cli(argv: Vec[String]) -> Option[i64] {
+pub fn host_obs_cli(argv: DomainVec[String]) -> Option[i64] {
     if argv.len() < 2 || argv.index_get(1) != "obs" { return None }
     let arena = ArenaMgr.create(ByteSize.b(67108864))
     defer arena.destroy()

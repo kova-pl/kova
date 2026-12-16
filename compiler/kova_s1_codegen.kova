@@ -84,7 +84,8 @@ import driver_stdio
 import build_engine
 import build_fetch
 import std.bytes.{Bytes}
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.mem.{ByteSize, ArenaMgr}
 import std.text.{contains, find_byte_offset, split_vec}
 import kova_s1_frontend
@@ -108,14 +109,14 @@ fn stage1_verify_emitted_kir(report_scope: ReportScope, request_scope: RequestSc
 }
 
 struct CheckVerification {
-    lines: Vec[String],
+    lines: DomainVec[String],
     pir_facts: PirCheckContext,
     verify_lowering: bool,
     trace_memory: bool,
 }
 
-fn stage1_verify_check_lines(report_scope: ReportScope, request_scope: RequestScope, live: Vec[String], input: String,
-                             verify_lowering: bool, frontend: Option[Vec[HirFrontendBody]]) -> bool {
+fn stage1_verify_check_lines(report_scope: ReportScope, request_scope: RequestScope, live: DomainVec[String], input: String,
+                             verify_lowering: bool, frontend: Option[DomainVec[HirFrontendBody]]) -> bool {
     defer stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "stage1_verify_emitted_kir")
     if verify_lowering {
         return kir_verify_diagnostic(report_scope, request_scope, kir_verify_lines(live, input, KIR_VERIFY_CLOSURES, (build_plan_of(request_scope).trace_memory != 0), frontend), KIR_VERIFY_CLOSURES) &&
@@ -128,13 +129,13 @@ fn stage1_compile_check(input_scope: InputScope, decl_scope: DeclScope, frame_sc
                         verify_final: bool) -> bool {
     let verify_lowering = stage1_verify_lowering(opts, false)
     let retain = verify_lowering || verify_final
-    let header = Vec[String].new()
-    let body = Vec[String].new()
+    let header = DomainVec[String].new()
+    let body = DomainVec[String].new()
     defer { header.drop(); body.drop() }
     let status = compile_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, timings, true, opts.build_timings,
         Some(KirCheckOutput { header: header, body: body, retain: retain, typed_sink: opts.typed_sink }))
     if opts.typed_sink.is_some() || !status.success || !retain { return status.success }
-    let live = Vec[String].new()
+    let live = DomainVec[String].new()
     kir_reachable_lines(header, body, live)
     stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "kir_reachable_lines")
     if let Some(plans) = opts.check_verification {
@@ -189,10 +190,10 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         host_std_root(), host_source_root(), host_installed_root(), hps_real("."), opts.libc_mode,
     ])
     let result = host_frontend_check(opts.frontend, project, input, key, false, || {
-        let diagnosed = Vec[bool].with_capacity(1)
+        let diagnosed = DomainVec[bool].with_capacity(1)
         defer diagnosed.drop()
         diagnosed.push(false)
-        let capture = Vec[CheckDiagnosticSnapshot].with_capacity(1)
+        let capture = DomainVec[CheckDiagnosticSnapshot].with_capacity(1)
         defer capture.drop()
         let mut check_options = opts
         check_options.check_diagnostics = Some(diagnosed)
@@ -204,7 +205,7 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
         let verification_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
         let (ok, has_diag) = with (mem: verification_arena) {
             let frontend_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
-            let plans = Vec[CheckVerification].with_capacity(1)
+            let plans = DomainVec[CheckVerification].with_capacity(1)
             check_options.check_verification = Some(plans)
             let compiled = with (mem: frontend_arena) {
                 let status = compile_input(input, project, false, check_options, timings, 0, 0, true, None)
@@ -258,13 +259,13 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
                  cache_open: i64, patch_diagnostics: i64, check_result_only: bool,
-                 todos: Option[Vec[TestTodoCase]]) -> FrontCompileResult {
+                 todos: Option[DomainVec[TestTodoCase]]) -> FrontCompileResult {
     let mut st: FrontendOwners = st_new_with_todos(testing, todos)
     defer st_free(st)
     state_set_agent_test(st.request_scope, flag(testing && unsafe { keel_env_get(AGENT_TEST_DIAGNOSTICS_ENV) } != "" &&
         unsafe { keel_env_get("KEEL_TEST_JSON") } != "1"))
     if opts.check_without_kir || opts.emit_sema_json {
-        st_set_hir_frontend_bodies(st.request_scope, Some(Vec[HirFrontendBody].new()))
+        st_set_hir_frontend_bodies(st.request_scope, Some(DomainVec[HirFrontendBody].new()))
     }
     if opts.check_without_kir && opts.analysis_path == "" {
         // The check verifier needs source anchors, while CGU body hashes are
@@ -277,7 +278,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     }
     if opts.capture_pir.is_some() || opts.typed_sink.is_some() {
         st_set_kpir_read_capture(st.request_scope, Some(KpirReadCapture {
-            rows: Vec[KpirDeclarationRead].new(), seen: HashSet[String].create(), digests: HashMap[String, PirDigest].create(),
+            rows: DomainVec[KpirDeclarationRead].new(), seen: DomainSet[String].create(), digests: DomainMap[String, PirDigest].create(),
         }))
     }
     state_set_collect_bmeta_cleanup(st.request_scope, flag(opts.emit_bmeta || opts.analysis_path != "" || cache_open != 0 ||
@@ -285,7 +286,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     state_set_trace_memory(st.request_scope, flag((unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"))
     stage_mem_mark((build_plan_of(st.request_scope).trace_memory != 0), "frontend_start")
     st_set_std_sdk(st.request_scope, host_std_sdk_open(opts.std_sdk))
-    if st_std_sdk(st.request_scope).is_some() { st_set_std_sdk_entries(st.request_scope, Some(Vec[HpbStdSdkEntry].new())) }
+    if st_std_sdk(st.request_scope).is_some() { st_set_std_sdk_entries(st.request_scope, Some(DomainVec[HpbStdSdkEntry].new())) }
     defer { if let Some(entries) = st_std_sdk_entries(st.request_scope) { entries.drop() } }
     state_set_reject_todo(st.request_scope, flag(opts.reject_todo))
     if opts.warn_serial_suspend { st_set_serial_perf(st.request_scope, Some(serial_perf(false))) }
@@ -691,7 +692,7 @@ fn stage1_record_depfile_target(status: i64, opts: CliOptions, output: String) -
 
 // Called in the request allocator while frontend strings are still live.
 // As in lsp_copy_server, concatenation allocates text in the current arena.
-fn stage1_copy_test_manifest(source: Vec[TestTodoCase], output: Vec[TestTodoCase]) {
+fn stage1_copy_test_manifest(source: DomainVec[TestTodoCase], output: DomainVec[TestTodoCase]) {
     for item in source {
         output.push(TestTodoCase {
             index: item.index, name: item.name + "", reason: item.reason + "", file: item.file + "",
@@ -702,13 +703,13 @@ fn stage1_copy_test_manifest(source: Vec[TestTodoCase], output: Vec[TestTodoCase
 
 @allow(W1210, reason: "Frontend scratch scales with the package and retires after copying KIR")
 fn stage1_compile_fresh_kir(input: String, project: i64, testing: bool, opts: CliOptions,
-                            timings: i64, cache_open: i64, todos: Vec[TestTodoCase]) -> FrontCompileResult {
+                            timings: i64, cache_open: i64, todos: DomainVec[TestTodoCase]) -> FrontCompileResult {
     let mut kir_buf = Bytes.try_with_capacity(0) catch { return FrontCompileResult { success: false, kir: "" } }
     defer kir_buf.drop()
     let mut loaded_buf = Bytes.try_with_capacity(0) catch { return FrontCompileResult { success: false, kir: "" } }
     defer loaded_buf.drop()
     let frontend_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
-    let pending = with (mem: frontend_arena) { Vec[TestTodoCase].new() }
+    let pending = with (mem: frontend_arena) { DomainVec[TestTodoCase].new() }
     let copy_ok = with (mem: frontend_arena) {
         let emitted = compile_input(input, project, testing, opts, timings, cache_open, 0, false, Some(pending))
         let mut ok_append = emitted.success
@@ -805,8 +806,8 @@ fn kpir_cache_path(opts: CliOptions, command: String, input: String) -> String {
     return "kpir/" + key + ".kpir"
 }
 
-fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String, PirDigest],
-                         readers: HashSet[String]) -> bool {
+fn kpir_previous_readers(cache: BuildCas, path: String, current: DomainMap[String, PirDigest],
+                         readers: DomainSet[String]) -> bool {
     let bytes = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return false }
     defer bytes.drop()
     // Version 1 has no declaration-read section and cannot prove cache safety.
@@ -814,7 +815,7 @@ fn kpir_previous_readers(cache: BuildCas, path: String, current: HashMap[String,
     let previous = kpir_decode(bytes) catch { return false }
     defer previous.drop()
     let pools = previous.read_pools()
-    let invalidated = HashSet[u32].create()
+    let invalidated = DomainSet[u32].create()
     defer invalidated.drop()
     kpir_invalidate(pools, current, invalidated) catch { return false }
     for id in invalidated {
@@ -833,7 +834,7 @@ struct KpirPendingEntry {
 }
 struct KpirPendingJournal {
     arena: ArenaMgr,
-    entries: Vec[KpirPendingEntry],
+    entries: DomainVec[KpirPendingEntry],
 }
 
 @allow(W1001, reason: "Cache staging failure only requires encoding the module again")
@@ -868,7 +869,7 @@ fn kpir_discard_journal(journal: KpirPendingJournal) {
 }
 
 // A read row without its matching current digest cannot support a cache hit.
-fn kpir_current_reads_complete(pools: PirReadPools, current: HashMap[String, PirDigest]) -> bool {
+fn kpir_current_reads_complete(pools: PirReadPools, current: DomainMap[String, PirDigest]) -> bool {
     for read in pools.decl_reads {
         let name = kpir_declaration_name(pools, read) catch { return false }
         let Some(digest) = current.get(name) else { return false }
@@ -877,9 +878,9 @@ fn kpir_current_reads_complete(pools: PirReadPools, current: HashMap[String, Pir
     return true
 }
 
-fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: HashSet[String],
+fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: DomainSet[String],
                          invalidate_all: bool, trace: bool) -> Result[void, String] {
-    let reads = HashMap[u32, String].create()
+    let reads = DomainMap[u32, String].create()
     defer reads.drop()
     for read in pools.decl_reads {
         let name = kpir_declaration_name(pools, read) catch { return Err("invalid PIR declaration read") }
@@ -908,13 +909,13 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: Ha
 }
 
 fn stage1_detach_program(request_scope: RequestScope, pir: PirModule, declarations: LkpModule,
-                         forms: Vec[String]) -> Result[Stage1VerifiedProgram, String] {
+                         forms: DomainVec[String]) -> Result[Stage1VerifiedProgram, String] {
     if !pir.is_publishable() { return Err("unverified PIR at frontend boundary") }
     let mut tls = false
     for i in 0..forms.len() {
         if str_starts_with(forms.index_get(i), "ATTR fn $tls.") { tls = true; break }
     }
-    let digests = HashMap[String, PirDigest].create()
+    let digests = DomainMap[String, PirDigest].create()
     let Some(reads) = st_kpir_read_capture(request_scope) else { digests.drop(); return Err("missing PIR declaration read capture") }
     for entry in reads.digests { let _stored = digests.insert(entry.key + "", entry.value) }
     return Ok(Stage1VerifiedProgram {
@@ -923,7 +924,7 @@ fn stage1_detach_program(request_scope: RequestScope, pir: PirModule, declaratio
     })
 }
 
-fn stage1_capture_program(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: Vec[String], input: String,
+fn stage1_capture_program(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String], input: String,
                           target: ArenaMgr) -> Result[Stage1VerifiedProgram, String] {
     return lkp_with_frontend_body_source[Stage1VerifiedProgram]("", Some(forms), st_hir_frontend_bodies(request_scope),
         |source: LkpBodySource| -> Result[Stage1VerifiedProgram, String] {
@@ -938,7 +939,7 @@ fn stage1_capture_program(input_scope: InputScope, decl_scope: DeclScope, frame_
         })
 }
 
-fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: Vec[String], cache_path: String, cache_root: String, trace: bool,
+fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec[String], cache_path: String, cache_root: String, trace: bool,
                            journal: Option[KpirPendingJournal],
                            run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
     let pir = program.pir
@@ -950,7 +951,7 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: Vec[Strin
         if let Ok(open) = build_cas_open(cache_root) { Some(open) } else { None }
     } else { None }
     defer { if let Some(open) = cache { build_cas_close(open) } }
-    let invalidated = HashSet[String].create()
+    let invalidated = DomainSet[String].create()
     defer invalidated.drop()
     let complete = kpir_current_reads_complete(pir.read_pools(), program.digests)
     let mut prior_valid = false
@@ -973,14 +974,14 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: Vec[Strin
 
 @allow(W1210, reason: "Parser storage retires before projection into the native backend")
 fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: bool, timings: i64,
-                       target: ArenaMgr, todos: Vec[TestTodoCase], llvm_forms: Option[Vec[String]]) -> Option[Stage1VerifiedProgram] {
+                       target: ArenaMgr, todos: DomainVec[TestTodoCase], llvm_forms: Option[DomainVec[String]]) -> Option[Stage1VerifiedProgram] {
     let loaded = Bytes.try_with_capacity(0) catch { return None }
     defer loaded.drop()
-    let result = Vec[Stage1VerifiedProgram].with_capacity(1)
+    let result = DomainVec[Stage1VerifiedProgram].with_capacity(1)
     defer result.drop()
     let mut typed = opts
     typed.check_without_kir = true
-    typed.capture_pir = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: Vec[String]| -> bool {
+    typed.capture_pir = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String]| -> bool {
         if !result.is_empty() { report_error(report_scope, request_scope, "E0916", input, 1, 1, "duplicate PIR product"); return false }
         let product = stage1_capture_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, forms, input, target) catch message {
             if error_count(report_scope) == 0 { report_error(report_scope, request_scope, "E0916", input, 1, 1, message) }
@@ -997,7 +998,7 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
         return true
     })
     let scratch = ArenaMgr.create(ByteSize.b(9223372036854775807))
-    let pending = with (mem: scratch) { Vec[TestTodoCase].new() }
+    let pending = with (mem: scratch) { DomainVec[TestTodoCase].new() }
     let ok = with (mem: scratch) {
         let emitted = compile_input(input, project, testing, typed, timings, 0, 0, false, Some(pending))
         emitted.success && host_snapshot_loaded_sources_into(project, loaded)
@@ -1055,11 +1056,11 @@ fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, in
     let testing = command == "test"
     let arena = opts.depfile_arena ?? { ArenaMgr.create(ByteSize.b(9223372036854775807)) }
     defer { if opts.depfile_arena.is_none() { arena.destroy() } }
-    let todos = Vec[TestTodoCase].new()
+    let todos = DomainVec[TestTodoCase].new()
     defer todos.drop()
-    let llvm_forms = Vec[String].new()
+    let llvm_forms = DomainVec[String].new()
     defer llvm_forms.drop()
-    let compatibility: Option[Vec[String]] = if opts.backend == "direct-strict" { None } else { Some(llvm_forms) }
+    let compatibility: Option[DomainVec[String]] = if opts.backend == "direct-strict" { None } else { Some(llvm_forms) }
     let captured = with (mem: arena) { stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, compatibility) }
     let Some(program) = captured else { return 1 }
     defer stage1_destroy_program(program)
@@ -1150,7 +1151,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
             else { host_frontend_begin_exact(opts.frontend, project, key) }
     }
     let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode(opts.frontend) } } else { 0 }
-    let todos = Vec[TestTodoCase].new()
+    let todos = DomainVec[TestTodoCase].new()
     defer todos.drop()
     let compiled = if cache_mode == 1 {
         capture_frontend_timings(opts.frontend, timings)
@@ -1199,7 +1200,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
 
 fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
                         backend: LilBackend, input: String, testing: bool, library_output: i64,
-                        release_cgus: bool, kir: String, todos: Vec[TestTodoCase],
+                        release_cgus: bool, kir: String, todos: DomainVec[TestTodoCase],
                         prepared: Option[LilPreparedInput]) -> i64 {
     let uses_codegen_project = opts.wasm_chunks == "layered" || opts.wasm_trace ||
         opts.obs_anchors != "" || opts.verify_perf_lock || opts.probe != ""

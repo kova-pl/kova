@@ -4,24 +4,25 @@ package kova_stage1
 import llvm_ir_stackless_types
 import llvm_ir_analysis.{LiaSuspendFunction, lia_analyze_suspend_calls, lia_suspend_effects_destroy}
 import stage1.rt_suspend_contracts.{is_suspend_primitive, rt_has_stackless_suspend_lowering, LIS_CHUNK}
-import std.collections.{HashMap, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.fmt.{fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, contains, find_byte_offset, parse_i64, split_vec, starts_with, strip_prefix, trim_ascii}
 
 struct LisEffects {
-    ids: HashMap[String, i64],
-    may: Vec[bool],
-    required: Vec[bool],
+    ids: DomainMap[String, i64],
+    may: DomainVec[bool],
+    required: DomainVec[bool],
 }
 
-fn lis_effects(functions: Vec[LisFunction]) -> LisEffects {
-    let ids = HashMap[String, i64].new()
-    let graph = Vec[LiaSuspendFunction].new()
+fn lis_effects(functions: DomainVec[LisFunction]) -> LisEffects {
+    let ids = DomainMap[String, i64].new()
+    let graph = DomainVec[LiaSuspendFunction].new()
     defer graph.drop()
     for i in 0..functions.len() {
         let fnc = functions.index_get(i)
         ids.insert(fnc.name, i)
-        let edges = Vec[String].new()
+        let edges = DomainVec[String].new()
         for block in fnc.blocks {
             for inst in block.instructions {
                 if let Some(call) = lis_is_call(inst) {
@@ -35,8 +36,8 @@ fn lis_effects(functions: Vec[LisFunction]) -> LisEffects {
     defer { for node in graph { node.callees.drop() } }
     let facts = lia_analyze_suspend_calls(graph)
     defer lia_suspend_effects_destroy(facts)
-    let may = Vec[bool].new()
-    let required = Vec[bool].new()
+    let may = DomainVec[bool].new()
+    let required = DomainVec[bool].new()
     for fnc in functions {
         may.push(facts.may_suspend.contains(fnc.name))
         required.push(facts.requires_poll.contains(fnc.name))
@@ -44,10 +45,10 @@ fn lis_effects(functions: Vec[LisFunction]) -> LisEffects {
     return LisEffects { ids: ids, may: may, required: required }
 }
 
-pub fn lis_infer_stackless_functions(functions: Vec[LisFunction]) -> Vec[String] {
+pub fn lis_infer_stackless_functions(functions: DomainVec[LisFunction]) -> DomainVec[String] {
     let effects = lis_effects(functions)
     defer lis_close_effects(effects)
-    let names = Vec[String].new()
+    let names = DomainVec[String].new()
     for i in 0..functions.len() {
         if effects.may.index_get(i) { names.push(functions.index_get(i).name) }
     }
@@ -120,19 +121,19 @@ fn lis_allowed_external(name: String, wasm: bool) -> bool {
 }
 
 struct LisPlan {
-    functions: Vec[LisFunction],
+    functions: DomainVec[LisFunction],
     effects: LisEffects,
-    clones: Vec[String],
-    slab: Vec[bool],
-    polls: Vec[String],
-    ordered: Vec[i64],
-    symbols: HashMap[String, bool],
+    clones: DomainVec[String],
+    slab: DomainVec[bool],
+    polls: DomainVec[String],
+    ordered: DomainVec[i64],
+    symbols: DomainMap[String, bool],
 }
 
-fn lis_plan_root(functions: Vec[LisFunction], plan: LisPlan, root: i64, required: bool, wasm: bool) -> Result[void, String] {
+fn lis_plan_root(functions: DomainVec[LisFunction], plan: LisPlan, root: i64, required: bool, wasm: bool) -> Result[void, String] {
     if functions.index_get(root).blocks.len() == 0 { return Err("spawn trampoline is not a defined function") }
-    let seen = Vec[bool].new()
-    let queue = Vec[i64].new()
+    let seen = DomainVec[bool].new()
+    let queue = DomainVec[i64].new()
     defer seen.drop()
     defer queue.drop()
     for _i in 0..functions.len() { seen.push(false) }
@@ -201,7 +202,7 @@ fn lis_plan_root(functions: Vec[LisFunction], plan: LisPlan, root: i64, required
     return Ok(void)
 }
 
-fn lis_removed_reference(text: String, removed: HashMap[String, bool]) -> Option[String] {
+fn lis_removed_reference(text: String, removed: DomainMap[String, bool]) -> Option[String] {
     if removed.len() == 0 { return None }
     let mut start = lis_find_sigil(text, 64, 0)
     while start >= 0 {
@@ -212,7 +213,7 @@ fn lis_removed_reference(text: String, removed: HashMap[String, bool]) -> Option
     return None
 }
 
-fn lis_check_call_operands(call: LisCall, removed: HashMap[String, bool]) -> Result[void, String] {
+fn lis_check_call_operands(call: LisCall, removed: DomainMap[String, bool]) -> Result[void, String] {
     for i in 0..call.args.len() {
         let hit = lis_removed_reference(call.args.index_get(i).operand, removed)
         if hit.is_some() { return Err("synchronous reference to suspendable function " + (hit ?? "")) }
@@ -282,7 +283,7 @@ fn lis_prefix(fnc: LisFunction) -> String {
     return prefix
 }
 
-fn lis_record_site(sites: Vec[LisSuspendSite], origin: String, block: String, instruction: i64,
+fn lis_record_site(sites: DomainVec[LisSuspendSite], origin: String, block: String, instruction: i64,
                    callee: String, compact: bool, point: i64) -> i64 {
     let actual = if compact { 0 } else { point }
     sites.push(LisSuspendSite { origin: origin, block: block, instruction: instruction,
@@ -290,17 +291,17 @@ fn lis_record_site(sites: Vec[LisSuspendSite], origin: String, block: String, in
     return actual
 }
 
-fn lis_init_plan(functions: Vec[LisFunction], preamble: String) -> LisPlan {
-    let symbols = HashMap[String, bool].new()
+fn lis_init_plan(functions: DomainVec[LisFunction], preamble: String) -> LisPlan {
+    let symbols = DomainMap[String, bool].new()
     let lines = split_vec(preamble, "\n")
     defer lines.drop()
     for i in 0..lines.len() {
         let line = trim_ascii(lines.index_get(i))
         if starts_with(line, "@") { let _global = symbols.insert(lis_read_name(line, 1).name, true) }
     }
-    let clones = Vec[String].new()
-    let slab = Vec[bool].new()
-    let polls = Vec[String].new()
+    let clones = DomainVec[String].new()
+    let slab = DomainVec[bool].new()
+    let polls = DomainVec[String].new()
     for i in 0..functions.len() {
         let _fnc = symbols.insert(functions.index_get(i).name, true)
         clones.push("")
@@ -308,7 +309,7 @@ fn lis_init_plan(functions: Vec[LisFunction], preamble: String) -> LisPlan {
         polls.push("")
     }
     return LisPlan { functions: functions, effects: lis_effects(functions), clones: clones, slab: slab,
-        polls: polls, ordered: Vec[i64].new(), symbols: symbols }
+        polls: polls, ordered: DomainVec[i64].new(), symbols: symbols }
 }
 
 fn lis_close_plan(plan: LisPlan) {
@@ -329,8 +330,8 @@ fn lis_close_plan(plan: LisPlan) {
 @allow(W1001, reason: "Optional spawn roots retain stackful execution when lowering fails")
 fn lis_plan_module(plan: LisPlan, options: LisOptions) -> Result[bool, String] {
     let functions = plan.functions
-    let roots = Vec[i64].new()
-    let seen = HashMap[String, bool].new()
+    let roots = DomainVec[i64].new()
+    let seen = DomainMap[String, bool].new()
     defer roots.drop()
     defer seen.drop()
     let mut active = false
@@ -404,7 +405,7 @@ fn lis_needs_chunk_request(plan: LisPlan) -> bool {
     return false
 }
 
-fn lis_header_origin(header: String, groups: HashMap[String, String]) -> Option[String] {
+fn lis_header_origin(header: String, groups: DomainMap[String, String]) -> Option[String] {
     let name = lis_quote(LIS_ORIGIN) + "="
     let attr = find_byte_offset(header, name, 0) ?? -1
     if attr >= 0 { return Some(lis_read_name(header, attr + byte_len(name)).name) }
@@ -420,15 +421,15 @@ fn lis_header_origin(header: String, groups: HashMap[String, String]) -> Option[
 
 fn lis_source_symbol(name: String) -> String { return strip_prefix(name, "keel_fn_") ?? name }
 
-fn lis_frame_record(records: Vec[LisFrameEvidence], ids: HashMap[String, i64],
-                    specializations: HashMap[String, String], name: String) -> i64 {
+fn lis_frame_record(records: DomainVec[LisFrameEvidence], ids: DomainMap[String, i64],
+                    specializations: DomainMap[String, String], name: String) -> i64 {
     let symbol = lis_source_symbol(name)
     let existing = ids.get(symbol) ?? -1
     if existing >= 0 { return existing }
     let index = records.len()
     let _id = ids.insert(symbol, index)
     records.push(LisFrameEvidence { symbol: symbol, frame_bytes: None, stackful_fallback: false,
-        generic_specialization: specializations.get(symbol) ?? "", suspend_points: Vec[i64].new() })
+        generic_specialization: specializations.get(symbol) ?? "", suspend_points: DomainVec[i64].new() })
     return index
 }
 
@@ -453,8 +454,8 @@ fn lis_direct_text_call(line: String) -> Option[LisName] {
     return Some(LisName { name: callee.name, end: byte_len(line) - byte_len(tail) + open })
 }
 
-fn lis_call_args_text(line: String, open: i64) -> Vec[String] {
-    let args = Vec[String].new()
+fn lis_call_args_text(line: String, open: i64) -> DomainVec[String] {
+    let args = DomainVec[String].new()
     let mut depth = 0
     let mut pos = open + 1
     let mut first = pos
@@ -511,10 +512,10 @@ fn lis_point_less(a: i64, b: i64) -> bool { return a < b }
 // Consume canonical LLVM 23 assembly after coroutine cleanup, before normal
 // optimization. Specialization keys and returned symbols omit keel_fn_.
 // The caller owns the returned vector and each record's suspend_points.
-pub fn lis_collect_frame_evidence(ir: String, specializations: HashMap[String, String]) -> Vec[LisFrameEvidence] {
+pub fn lis_collect_frame_evidence(ir: String, specializations: DomainMap[String, String]) -> DomainVec[LisFrameEvidence] {
     let lines = split_vec(ir, "\n")
-    let groups = HashMap[String, String].new()
-    let ids = HashMap[String, i64].new()
+    let groups = DomainMap[String, String].new()
+    let ids = DomainMap[String, i64].new()
     defer lines.drop()
     defer groups.drop()
     defer ids.drop()
@@ -525,7 +526,7 @@ pub fn lis_collect_frame_evidence(ir: String, specializations: HashMap[String, S
         let origin = lis_header_origin(line, groups)
         if origin.is_some() { let _group = groups.insert(id.name, origin ?? "") }
     }
-    let records = Vec[LisFrameEvidence].new()
+    let records = DomainVec[LisFrameEvidence].new()
     let mut fnc = ""
     let mut frame = -1
     for i in 0..lines.len() {
@@ -627,8 +628,8 @@ fn lis_split_llvm_value(text: String, definition: bool, parameter: bool) -> LisV
     return LisValue { ty: ty, operand: tail, attrs: "" }
 }
 
-fn lis_assembly_params(line: String, open: i64, definition: bool) -> Vec[LisValue] {
-    let params = Vec[LisValue].new()
+fn lis_assembly_params(line: String, open: i64, definition: bool) -> DomainVec[LisValue] {
+    let params = DomainVec[LisValue].new()
     let items = lis_call_args_text(line, open)
     defer items.drop()
     for item in items {
@@ -669,7 +670,7 @@ fn lis_assembly_function(line: String, defined: bool, wasm_entry: bool,
     }
     if wasm_entry && name.name == "keel_fn_main" { poll = Some("main") }
     return Ok(LisFunction { name: name.name, ret: ret, params: lis_assembly_params(line, name.end, defined),
-        blocks: Vec[LisBlock].new(), linkage: linkage, cc: "",
+        blocks: DomainVec[LisBlock].new(), linkage: linkage, cc: "",
         attrs: attrs, variadic: contains(byte_slice(line, name.end + 1, close), "..."), poll_export: poll,
         poll_linkage: "", poll_attrs: "", no_suspend: promised.is_some() && poll.is_none(),
         result_layout: if name.name == "keel_fn_main" { result_layout } else { None } })
@@ -689,7 +690,7 @@ fn lis_assembly_instruction(line: String, return_type: String) -> LisInst {
     if let Some(callee) = lis_direct_text_call(rhs) {
         let items = lis_call_args_text(rhs, callee.end)
         defer items.drop()
-        let args = Vec[LisValue].new()
+        let args = DomainVec[LisValue].new()
         for item in items {
             if item != "" { args.push(lis_split_llvm_value(item, false, false)) }
         }
@@ -700,13 +701,13 @@ fn lis_assembly_instruction(line: String, return_type: String) -> LisInst {
             trampoline: trampoline, text: line })
     }
     if starts_with(rhs, "call ") || starts_with(rhs, "tail call ") {
-        return LisInst.Call(LisCall { callee: "", args: Vec[LisValue].new(), result: result,
+        return LisInst.Call(LisCall { callee: "", args: DomainVec[LisValue].new(), result: result,
             trampoline: "", text: line })
     }
     return LisInst.Raw(line)
 }
 
-fn lis_destroy_assembly(functions: Vec[LisFunction]) {
+fn lis_destroy_assembly(functions: DomainVec[LisFunction]) {
     for function in functions {
         for block in function.blocks {
             for inst in block.instructions {

@@ -33,7 +33,8 @@ import host_driver_tools
 import host_platform_services
 import host_wasm_std_policy
 import std.bytes.{Bytes}
-import std.collections.{Vec, HashSet, HashMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
 import std.sys.workspace.{ManifestEntry}
 import std.json.{JsonBuilder}
@@ -59,7 +60,7 @@ pub struct HacPathMapping {
 pub fn hac_workspace_virtual_prefix(package_name: String) -> String {
     return "/keel-ws/" + package_name
 }
-pub fn hac_add_path_mapping(mappings: Vec[HacPathMapping], real: String, virtual: String) {
+pub fn hac_add_path_mapping(mappings: DomainVec[HacPathMapping], real: String, virtual: String) {
     let real = host_root_path(real)
     let normalized = hac_normalize_cache_path(virtual)
     if real == "" || normalized == "" { return }
@@ -85,7 +86,7 @@ fn hac_path_suffix(root: String, path: String) -> Option[String] {
     return Some(str_slice(path, prefix.len(), path.len()))
 }
 
-fn hac_mapped_path(mappings: Vec[HacPathMapping], canonical: String) -> String {
+fn hac_mapped_path(mappings: DomainVec[HacPathMapping], canonical: String) -> String {
     let mut result = ""
     let mut length = -1
     for row in mappings {
@@ -97,13 +98,13 @@ fn hac_mapped_path(mappings: Vec[HacPathMapping], canonical: String) -> String {
     return result
 }
 
-pub fn hac_virtualize_path(mappings: Vec[HacPathMapping], path: String) -> String {
+pub fn hac_virtualize_path(mappings: DomainVec[HacPathMapping], path: String) -> String {
     let virtual = hac_mapped_path(mappings, host_root_path(path))
     return if virtual != "" { virtual } else { hac_normalize_cache_path(path) }
 }
 
-fn hac_source_mappings(project: i64, root: String, standard: String) -> Vec[HacPathMapping] {
-    let mappings = Vec[HacPathMapping].new()
+fn hac_source_mappings(project: i64, root: String, standard: String) -> DomainVec[HacPathMapping] {
+    let mappings = DomainVec[HacPathMapping].new()
     let executable = host_root_path(unsafe { keel_rt_host_executable() })
     let toolchain = host_source_root()
     if executable != "" { hac_add_path_mapping(mappings, host_path_dirname(executable), "@toolchain/bin") }
@@ -189,12 +190,12 @@ pub fn hac_cgu_key(fingerprint: String, locations: bool, shard_source: String) -
 pub fn hac_kir_key(fingerprint: String, count: i64, retain: bool, kir: String) -> String {
     return blake3_hex(f"keel-kir-module-v1\n{fingerprint}\n{count}\n{hac_bit(retain)}\n" + blake3_hex(kir))
 }
-pub fn hac_read_index(path: String) -> Vec[String] {
-    let text = hfc_read_text(path, HAC_INDEX_LIMIT) catch { return Vec[String].new() }
+pub fn hac_read_index(path: String) -> DomainVec[String] {
+    let text = hfc_read_text(path, HAC_INDEX_LIMIT) catch { return DomainVec[String].new() }
     return hac_parse_index(path, text)
 }
-fn hac_parse_index(path: String, text: String) -> Vec[String] {
-    let digests = Vec[String].new()
+fn hac_parse_index(path: String, text: String) -> DomainVec[String] {
+    let digests = DomainVec[String].new()
     if text.len() < 130 || text.len() % 65 != 0 || build_text_at(text, 64) != 10 { return digests }
     let rows = str_slice(text, 65, text.len())
     if str_slice(text, 0, 64) != blake3_hex(host_path_basename(path) + rows) { return digests }
@@ -203,7 +204,7 @@ fn hac_parse_index(path: String, text: String) -> Vec[String] {
         let hash = str_slice(rows, i, i + 64)
         if build_text_at(rows, i + 64) != 10 || !build_digest_valid(hash) {
             digests.drop()
-            return Vec[String].new()
+            return DomainVec[String].new()
         }
         digests.push(hash)
         i += 65
@@ -237,10 +238,10 @@ fn hac_generation_complete(fs: BuildCacheFs, key: String) -> bool {
     }
     return true
 }
-pub fn hac_write_index(path: String, digests: Vec[String]) -> Result[void, String] {
+pub fn hac_write_index(path: String, digests: DomainVec[String]) -> Result[void, String] {
     return hpb_write(path, try hac_render_index(path, digests))
 }
-fn hac_render_index(path: String, digests: Vec[String]) -> Result[String, String] {
+fn hac_render_index(path: String, digests: DomainVec[String]) -> Result[String, String] {
     if digests.is_empty() || digests.len() >= HAC_INDEX_LIMIT / 65 { return Err("invalid CGU cache index size") }
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
@@ -252,7 +253,7 @@ fn hac_render_index(path: String, digests: Vec[String]) -> Result[String, String
     let rows = buf_as_str(out)
     return Ok(blake3_hex(host_path_basename(path) + rows) + "\n" + rows)
 }
-fn hac_publish_index(fs: BuildCacheFs, path: String, digests: Vec[String]) -> Result[void, String] {
+fn hac_publish_index(fs: BuildCacheFs, path: String, digests: DomainVec[String]) -> Result[void, String] {
     let bytes = Bytes.from_str(try hac_render_index(path, digests)) catch { return Err("cannot allocate cache index") }
     defer bytes.drop()
     return fs.publish_cache_file(path, bytes)
@@ -301,7 +302,7 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Op
     let cache = try build_cas_open(layout.root)
     defer build_cas_close(cache)
     let fs = cache.fs
-    let digests = Vec[String].new()
+    let digests = DomainVec[String].new()
     defer digests.drop()
     let digest = blake3_hex_bytes_buf(object)
     digests.push(digest)
@@ -317,12 +318,12 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Op
     try hac_publish_index(fs, name + ".digests", digests)
     return Ok(path)
 }
-pub fn hac_kir_lookup(layout: HacCacheLayout, key: String, max_count: i64, split_dwarf: bool) -> Option[Vec[String]] {
+pub fn hac_kir_lookup(layout: HacCacheLayout, key: String, max_count: i64, split_dwarf: bool) -> Option[DomainVec[String]] {
     if layout.root == "" || !build_digest_valid(key) { return None }
     let keys = hac_read_index(hac_kir_manifest_path(layout, key))
     defer keys.drop()
     if keys.is_empty() || keys.len() > max_count { return None }
-    let objects = Vec[String].new()
+    let objects = DomainVec[String].new()
     for cgu in keys {
         let Some(path) = hac_cgu_lookup(layout, cgu, split_dwarf) else {
             objects.drop()
@@ -333,7 +334,7 @@ pub fn hac_kir_lookup(layout: HacCacheLayout, key: String, max_count: i64, split
     hac_touch_cache_hit(hac_kir_manifest_path(layout, key))
     return Some(objects)
 }
-pub fn hac_kir_store(layout: HacCacheLayout, key: String, keys: Vec[String]) -> Result[void, String] {
+pub fn hac_kir_store(layout: HacCacheLayout, key: String, keys: DomainVec[String]) -> Result[void, String] {
     if layout.root == "" || !build_digest_valid(key) { return Err("invalid KIR cache key") }
     let cache = try build_cas_open(layout.root)
     defer build_cas_close(cache)
@@ -493,10 +494,10 @@ fn hac_optional(row: String, field: String) -> bool {
     let raw = build_json_raw(row, field)
     return raw != "" && raw != "null"
 }
-fn hac_strings(row: String, field: String) -> Result[Vec[String], String] {
+fn hac_strings(row: String, field: String) -> Result[DomainVec[String], String] {
     let items = try hps_required_items(row, field)
     defer items.drop()
-    let strings = Vec[String].new()
+    let strings = DomainVec[String].new()
     for raw in items {
         let Some(value) = hps_json_string(raw) else { strings.drop(); return Err("invalid or missing " + field) }
         strings.push(value)
@@ -542,10 +543,10 @@ pub fn hac_wasm_sri(hash: String) -> Result[String, String] {
 }
 pub struct HacWasmStaticPackage {
     pub name: String, pub logical_id: String, pub semantic_fingerprint: String,
-    pub key: String, pub url: String, pub sha256: String, pub integrity: String, pub preload: Vec[String],
+    pub key: String, pub url: String, pub sha256: String, pub integrity: String, pub preload: DomainVec[String],
 }
 pub struct HacWasmStaticManifest {
-    pub target: String, pub abi_fingerprint: String, pub base_url: String, pub packages: Vec[HacWasmStaticPackage],
+    pub target: String, pub abi_fingerprint: String, pub base_url: String, pub packages: DomainVec[HacWasmStaticPackage],
 }
 const HAC_WASM_STATIC_SCHEMA: String = "keel.wasm-static-manifest.v1"
 fn hac_fingerprint_valid(value: String) -> bool {
@@ -579,7 +580,7 @@ pub fn hac_wasm_static_destroy(manifest: HacWasmStaticManifest) {
     manifest.packages.drop()
 }
 fn hac_wasm_package_parse(name: String, value: String) -> Result[HacWasmStaticPackage, String] {
-    let fields = Vec[HpsJsonField].new()
+    let fields = DomainVec[HpsJsonField].new()
     defer fields.drop()
     let error = "invalid base package `" + name + "`"
     hps_json_fields(value, fields) catch { return Err(error) }
@@ -598,8 +599,8 @@ fn hac_wasm_package_parse(name: String, value: String) -> Result[HacWasmStaticPa
         key: key, url: url, sha256: digest, integrity: integrity, preload: preload })
 }
 pub fn hac_wasm_static_parse(text: String) -> Result[HacWasmStaticManifest, String] {
-    let fields = Vec[HpsJsonField].new()
-    let packages = Vec[HpsJsonField].new()
+    let fields = DomainVec[HpsJsonField].new()
+    let packages = DomainVec[HpsJsonField].new()
     defer { fields.drop(); packages.drop() }
     let error = "invalid WASM static manifest header"
     hps_json_fields(text, fields) catch { return Err(error) }
@@ -609,7 +610,7 @@ pub fn hac_wasm_static_parse(text: String) -> Result[HacWasmStaticManifest, Stri
     if fields.len() != 5 || hac_text(text, "schema") != HAC_WASM_STATIC_SCHEMA ||
         target == "" || !hac_fingerprint_valid(abi) { return Err(error) }
     hps_json_fields(build_json_raw(text, "packages"), packages) catch { return Err(error) }
-    let values = Vec[HacWasmStaticPackage].new()
+    let values = DomainVec[HacWasmStaticPackage].new()
     let manifest = HacWasmStaticManifest { target: target, abi_fingerprint: abi, base_url: base, packages: values }
     for field in packages {
         let row = hac_wasm_package_parse(field.key, field.value) catch error {
@@ -622,7 +623,7 @@ pub fn hac_wasm_static_parse(text: String) -> Result[HacWasmStaticManifest, Stri
     return Ok(manifest)
 }
 pub fn hac_wasm_static_json(manifest: HacWasmStaticManifest) -> String {
-    let sorted = Vec[HacWasmStaticPackage].new()
+    let sorted = DomainVec[HacWasmStaticPackage].new()
     defer sorted.drop()
     for row in manifest.packages { sorted.push(row) }
     sorted.sort_by(|a: HacWasmStaticPackage, b: HacWasmStaticPackage| { return build_less(a.name, b.name) })

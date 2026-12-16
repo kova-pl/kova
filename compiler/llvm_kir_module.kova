@@ -1,7 +1,8 @@
 //! KIR module, declaration, body, and layout parsing orchestration.
 package kova_stage1
 
-import std.collections.{Vec, HashMap, HashSet}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.bytes.{Bytes}
 import std.mem.{ByteSize, ArenaMgr}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, find_byte_offset, to_lower, contains}
@@ -29,7 +30,7 @@ fn lkp_register_alias(p: LkpParser, c: LkpCursor) -> Result[void, String] {
     let digest = blake3_hex(fingerprint + "::" + canonical)
     let id = lkp_magnitude(byte_slice(digest, 0, 16), 0, 16) ?? 0
     let _old = p.aliases.insert(name, id)
-    lkp_global(p, LkpGlobal { kind: "CTX_SLOT", name: name, target: canonical, text: fingerprint, context_id: id, symbols: Vec[String].new() })
+    lkp_global(p, LkpGlobal { kind: "CTX_SLOT", name: name, target: canonical, text: fingerprint, context_id: id, symbols: DomainVec[String].new() })
     return Ok(void)
 }
 
@@ -218,7 +219,7 @@ fn lkp_vtable(p: LkpParser, c: LkpCursor) -> Result[void, String] {
     if trait_id < 0 { return Err(lkp_error(c, "unknown trait " + trait_name)) }
     let concrete = try lkp_named_type(p, c, concrete_name, "struct")
     let methods = lkp_type(p, trait_id).cases
-    let names = Vec[String].new()
+    let names = DomainVec[String].new()
     defer names.drop()
     let mut i = 0
     while i < p.module.globals.len() {
@@ -254,7 +255,7 @@ fn lkp_vtable(p: LkpParser, c: LkpCursor) -> Result[void, String] {
     return Ok(void)
 }
 
-fn lkp_layout_cycle(p: LkpParser, id: i64, active: Vec[i64]) -> Result[void, String] {
+fn lkp_layout_cycle(p: LkpParser, id: i64, active: DomainVec[i64]) -> Result[void, String] {
     if lkp_has_id(active, id) { return Err("recursive by-value type " + lkp_type_name(p.module, id)) }
     let ty = lkp_type(p, id)
     active.push(id)
@@ -288,7 +289,7 @@ fn lkp_layout_cycle(p: LkpParser, id: i64, active: Vec[i64]) -> Result[void, Str
 }
 
 fn lkp_validate_types(p: LkpParser) -> Result[void, String] {
-    let active = Vec[i64].new()
+    let active = DomainVec[i64].new()
     defer active.drop()
     let mut i = 0
     while i < p.module.types.len() {
@@ -325,8 +326,8 @@ fn lkp_skip_function(p: LkpParser, first: i64) -> Result[i64, String] {
 
 // Keep source names for lookup across visits. The canonical signature must
 // already be available when lowering callers, before any body arena exists.
-fn lkp_parameters(p: LkpParser, id: i64) -> Vec[LkpBinding] {
-    let scope = lkp_scope(p, id, Vec[LkpBinding].new())
+fn lkp_parameters(p: LkpParser, id: i64) -> DomainVec[LkpBinding] {
+    let scope = lkp_scope(p, id, DomainVec[LkpBinding].new())
     defer scope.cleanups.drop()
     let mut params = p.module.functions.index_get(id).signature.params
     for i in 0..params.len() {
@@ -338,7 +339,7 @@ fn lkp_parameters(p: LkpParser, id: i64) -> Vec[LkpBinding] {
     return scope.bindings
 }
 
-fn lkp_free_ranges(ranges: Vec[LkpBodyRange]) {
+fn lkp_free_ranges(ranges: DomainVec[LkpBodyRange]) {
     for range in ranges { range.parameters.drop() }
     ranges.drop()
 }
@@ -379,9 +380,9 @@ fn lkp_record_function(p: LkpParser, range: LkpBodyRange, retain_text: bool) {
     let _set = p.module.functions.set(range.function_id, f)
 }
 
-fn lkp_declarations(p: LkpParser, bodies: Vec[LkpBodyRange], package_name: Vec[String], global_text: Vec[String],
+fn lkp_declarations(p: LkpParser, bodies: DomainVec[LkpBodyRange], package_name: DomainVec[String], global_text: DomainVec[String],
                     retain_text: bool) -> Result[void, String] {
-    let starts = HashMap[i64, i64].new()
+    let starts = DomainMap[i64, i64].new()
     defer starts.drop()
     let mut i = 1
     while i < p.lines.len() {
@@ -409,8 +410,8 @@ fn lkp_declarations(p: LkpParser, bodies: Vec[LkpBodyRange], package_name: Vec[S
             i += 1
         }
     }
-    let attrs = Vec[LkpLine].new()
-    let vtables = Vec[LkpLine].new()
+    let attrs = DomainVec[LkpLine].new()
+    let vtables = DomainVec[LkpLine].new()
     defer attrs.drop()
     defer vtables.drop()
     let buffer = unsafe { keel_buf_new() }
@@ -442,7 +443,7 @@ fn lkp_declarations(p: LkpParser, bodies: Vec[LkpBodyRange], package_name: Vec[S
                 let ty = try lkp_read_type(p, c)
                 try lkp_check_context(p, c, id, ty)
                 try lkp_end(c)
-                lkp_global(p, LkpGlobal { kind: key, name: fmt_u64(id), type_id: ty, context_id: id, symbols: Vec[String].new() })
+                lkp_global(p, LkpGlobal { kind: key, name: fmt_u64(id), type_id: ty, context_id: id, symbols: DomainVec[String].new() })
             } else if !p.legacy && key == "PACKAGE" {
                 if !package_name.is_empty() { return Err(lkp_error(c, "duplicate package declaration")) }
                 let name = try lkp_quoted(c, false)
@@ -491,7 +492,7 @@ fn lkp_head(p: LkpParser, i: i64) -> Result[String, String] {
     return lkp_word(c, "")
 }
 
-fn lkp_ending(p: LkpParser, cursor: Vec[i64], expected: String) -> Result[void, String] {
+fn lkp_ending(p: LkpParser, cursor: DomainVec[i64], expected: String) -> Result[void, String] {
     let i = cursor.index_get(0)
     let c = lkp_cursor(lkp_line(p, i))
     defer c.position.drop()
@@ -501,7 +502,7 @@ fn lkp_ending(p: LkpParser, cursor: Vec[i64], expected: String) -> Result[void, 
     return Ok(void)
 }
 
-fn lkp_line_block(p: LkpParser, cursor: Vec[i64], scope: LkpScope, end_a: String, end_b: String, end_c: String) -> Result[i64, String] {
+fn lkp_line_block(p: LkpParser, cursor: DomainVec[i64], scope: LkpScope, end_a: String, end_b: String, end_c: String) -> Result[i64, String] {
     let base = scope.cleanups.len()
     let bindings = scope.bindings.len()
     defer lkp_restore(scope, bindings, base)
@@ -523,7 +524,7 @@ fn lkp_line_block(p: LkpParser, cursor: Vec[i64], scope: LkpScope, end_a: String
     return Ok(id)
 }
 
-fn lkp_line_match(p: LkpParser, c: LkpCursor, scope: LkpScope, cursor: Vec[i64], out: Vec[LkpOperand]) -> Result[void, String] {
+fn lkp_line_match(p: LkpParser, c: LkpCursor, scope: LkpScope, cursor: DomainVec[i64], out: DomainVec[LkpOperand]) -> Result[void, String] {
     let scrutinee = try lkp_expr_arg(p, c, scope, out)
     try lkp_value(p, c, scrutinee)
     try lkp_end(c)
@@ -555,7 +556,7 @@ fn lkp_line_match(p: LkpParser, c: LkpCursor, scope: LkpScope, cursor: Vec[i64],
     return lkp_ending(p, cursor, "ENDMATCH")
 }
 
-fn lkp_line_statement(p: LkpParser, c: LkpCursor, scope: LkpScope, cursor: Vec[i64], id: i64) -> Result[void, String] {
+fn lkp_line_statement(p: LkpParser, c: LkpCursor, scope: LkpScope, cursor: DomainVec[i64], id: i64) -> Result[void, String] {
     let node = p.module.instructions.index_get(id)
     if try lkp_simple_statement(p, c, scope, node) { return Ok(void) }
     let key = node.opcode
@@ -617,7 +618,7 @@ fn lkp_parse_body(p: LkpParser, range: LkpBodyRange) -> Result[LkpFunc, String] 
     let cleanups = scope.cleanups
     defer bindings.drop()
     defer cleanups.drop()
-    let cursor = Vec[i64].new()
+    let cursor = DomainVec[i64].new()
     defer cursor.drop()
     cursor.push(range.first + 1)
     f.instruction_start = p.module.instructions.len()
@@ -627,8 +628,8 @@ fn lkp_parse_body(p: LkpParser, range: LkpBodyRange) -> Result[LkpFunc, String] 
     return Ok(f)
 }
 
-fn lkp_prepare_module(scanner: LkpParser, bodies: Vec[LkpBodyRange], text: String,
-                      forms: Option[Vec[String]], retain_text: bool) -> Result[LkpParser, String] {
+fn lkp_prepare_module(scanner: LkpParser, bodies: DomainVec[LkpBodyRange], text: String,
+                      forms: Option[DomainVec[String]], retain_text: bool) -> Result[LkpParser, String] {
     // Determine the version after scanning comments and blank lines.
     if let Some(input) = forms {
         for i in 0..input.len() { lkp_scan_line(scanner, input.index_get(i), i + 1) }
@@ -644,8 +645,8 @@ fn lkp_prepare_module(scanner: LkpParser, bodies: Vec[LkpBodyRange], text: Strin
     let mut p = scanner
     p.legacy = version == "1"
     try lkp_initialize(p)
-    let package_name = Vec[String].new()
-    let globals = Vec[String].new()
+    let package_name = DomainVec[String].new()
+    let globals = DomainVec[String].new()
     defer package_name.drop()
     defer globals.drop()
     try lkp_declarations(p, bodies, package_name, globals, retain_text)
@@ -657,15 +658,15 @@ fn lkp_prepare_module(scanner: LkpParser, bodies: Vec[LkpBodyRange], text: Strin
 }
 
 fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
-    selection: Option[HashSet[String]]) -> LkpParseResult {
-    let lines = Vec[LkpLine].new()
-    let bodies = Vec[LkpBodyRange].new()
+    selection: Option[DomainSet[String]]) -> LkpParseResult {
+    let lines = DomainVec[LkpLine].new()
+    let bodies = DomainVec[LkpBodyRange].new()
     defer lines.drop()
     defer lkp_free_ranges(bodies)
     let scanner = lkp_new_parser(module, false, lines)
     defer lkp_free_parser(scanner)
     let p = try lkp_prepare_module(scanner, bodies, text, None, true)
-    let selected: Option[HashSet[String]] = if lkp_can_defer_bodies(p.module) { selection } else { None }
+    let selected: Option[DomainSet[String]] = if lkp_can_defer_bodies(p.module) { selection } else { None }
     let mut i = 0
     while !declarations_only && i < bodies.len() {
         let range = bodies.index_get(i)
@@ -684,7 +685,7 @@ fn lkp_parse_into(module: LkpModule, text: String, declarations_only: bool,
 // blocks, and body-local parser state are scoped to one visitor invocation.
 // PIR collects dependencies from every instruction in a block, including
 // deferred bodies. Remove only the generated branch proven dead by move flow.
-fn lkp_prune_disarmed_drops(module: LkpModule, flags: HashSet[String]) {
+fn lkp_prune_disarmed_drops(module: LkpModule, flags: DomainSet[String]) {
     for node in module.instructions {
         if (node.opcode != "IF" && node.opcode != "if") || node.operands.len() != 2 { continue }
         let condition = module.instructions.index_get(node.operands.index_get(0).index)
@@ -703,10 +704,10 @@ fn lkp_prune_disarmed_drops(module: LkpModule, flags: HashSet[String]) {
 }
 
 pub struct LkpBodySource {
-    pub disarmed_drop_flags: Option[HashSet[String]] = None,
+    pub disarmed_drop_flags: Option[DomainSet[String]] = None,
     parser: LkpParser,
-    ranges: Vec[LkpBodyRange],
-    frontend_bodies: Option[HashMap[String, HirFrontendBody]] = None,
+    ranges: DomainVec[LkpBodyRange],
+    frontend_bodies: Option[DomainMap[String, HirFrontendBody]] = None,
 }
 
 // Resolve type references through the same declaration table as the text
@@ -723,7 +724,7 @@ fn lkp_frontend_branch(p: LkpParser, body: HirFrontendBody, index: i64, scope: L
                        location: LkpLocation) -> LkpOperand {
     let expr = body.expressions.index_get(index)
     if let HirFrontendValue.Block(start, count, tail, effect) = expr.value {
-        let cursor = Vec[i64].with_capacity(2)
+        let cursor = DomainVec[i64].with_capacity(2)
         cursor.push(start)
         cursor.push(start + count)
         let binding_base = scope.bindings.len()
@@ -734,11 +735,11 @@ fn lkp_frontend_branch(p: LkpParser, body: HirFrontendBody, index: i64, scope: L
         if tail >= 0 && lkp_block_falls_through(p.module, id) {
             let value = lkp_frontend_expr(p, body, tail, scope, location)
             if effect {
-                let operands = Vec[LkpOperand].with_capacity(1)
+                let operands = DomainVec[LkpOperand].with_capacity(1)
                 operands.push(LkpOperand { kind: "expr", index: value })
                 block.instructions.push(p.module.instructions.len())
                 p.module.instructions.push(LkpInst {
-                    opcode: "expr", operands: operands, location: location, cleanups: Vec[i64].new(),
+                    opcode: "expr", operands: operands, location: location, cleanups: DomainVec[i64].new(),
                 })
             } else { block.tail = value }
         }
@@ -751,7 +752,7 @@ fn lkp_frontend_branch(p: LkpParser, body: HirFrontendBody, index: i64, scope: L
 fn lkp_frontend_environment(p: LkpParser, body: HirFrontendBody, name: String, start: i64,
                             count: i64, scope: LkpScope, location: LkpLocation) -> i64 {
     let ty = lkp_frontend_type(p, "struct:" + name, location) catch { -1 }
-    let fields = Vec[LkpOperand].with_capacity(1 + 2 * count)
+    let fields = DomainVec[LkpOperand].with_capacity(1 + 2 * count)
     fields.push(LkpOperand { kind: "word", text: name })
     for i in start..(start + count) {
         let field = body.arguments.index_get(i)
@@ -760,32 +761,32 @@ fn lkp_frontend_environment(p: LkpParser, body: HirFrontendBody, name: String, s
     }
     let entry = p.module.instructions.len()
     p.module.instructions.push(LkpInst { opcode: "struct", operands: fields, type_id: ty,
-        location: location, cleanups: Vec[i64].new() })
-    let arguments = Vec[LkpOperand].with_capacity(1)
+        location: location, cleanups: DomainVec[i64].new() })
+    let arguments = DomainVec[LkpOperand].with_capacity(1)
     arguments.push(LkpOperand { kind: "expr", index: entry })
     p.module.instructions.push(LkpInst { opcode: "new", operands: arguments, type_id: lkp_derived(p, "ref", ty, -1),
-        location: location, cleanups: Vec[i64].new() })
+        location: location, cleanups: DomainVec[i64].new() })
     return entry + 1
 }
 
-fn lkp_frontend_node(p: LkpParser, opcode: String, ty: i64, location: LkpLocation, args: Vec[LkpOperand]) -> i64 {
+fn lkp_frontend_node(p: LkpParser, opcode: String, ty: i64, location: LkpLocation, args: DomainVec[LkpOperand]) -> i64 {
     let id = p.module.instructions.len()
     p.module.instructions.push(LkpInst { opcode: opcode, operands: args, type_id: ty,
-        location: location, cleanups: Vec[i64].new() })
+        location: location, cleanups: DomainVec[i64].new() })
     return id
 }
 
 fn lkp_frontend_int(p: LkpParser, bits: u64, ty: i64, location: LkpLocation) -> LkpOperand {
-    let args = Vec[LkpOperand].with_capacity(1)
+    let args = DomainVec[LkpOperand].with_capacity(1)
     args.push(LkpOperand { kind: "word", integer_bits: Some(bits) })
     return LkpOperand { kind: "expr", index: lkp_frontend_node(p, "int", ty, location, args) }
 }
 
-fn lkp_frontend_stack_address(p: LkpParser, args: Vec[LkpOperand], name: String, count: i64,
+fn lkp_frontend_stack_address(p: LkpParser, args: DomainVec[LkpOperand], name: String, count: i64,
                               key: u64, wasm: bool, ty: i64, location: LkpLocation) {
     let storage_type = lkp_frontend_type(p, "struct:" + name, location) catch { -1 }
     let fields = lkp_type(p, storage_type).fields
-    let members = Vec[LkpOperand].with_capacity(1 + 2 * count)
+    let members = DomainVec[LkpOperand].with_capacity(1 + 2 * count)
     let zero = lkp_frontend_int(p, 0, ty, location)
     members.push(LkpOperand { kind: "word", text: name })
     for i in 0..count {
@@ -793,16 +794,16 @@ fn lkp_frontend_stack_address(p: LkpParser, args: Vec[LkpOperand], name: String,
         members.push(zero)
     }
     let storage = lkp_frontend_node(p, "struct", storage_type, location, members)
-    let binding = Vec[LkpOperand].with_capacity(2)
+    let binding = DomainVec[LkpOperand].with_capacity(2)
     binding.push(LkpOperand { kind: "word", text: fmt_u64(key), integer_bits: Some(key) })
     binding.push(LkpOperand { kind: "expr", index: storage })
     let installed = lkp_frontend_node(p, "ctx", -1, location, binding)
-    let call = Vec[LkpOperand].with_capacity(2)
+    let call = DomainVec[LkpOperand].with_capacity(2)
     call.push(LkpOperand { kind: "word", text: if wasm { "keel_wasm_stack_address" } else { "$stack.entry" } })
     call.push(lkp_frontend_int(p, key, ty, location))
     let mut address = lkp_frontend_node(p, "call", ty, location, call)
     if !wasm {
-        let load = Vec[LkpOperand].with_capacity(3)
+        let load = DomainVec[LkpOperand].with_capacity(3)
         load.push(LkpOperand { kind: "type", index: ty })
         load.push(LkpOperand { kind: "expr", index: address })
         load.push(lkp_frontend_int(p, 1, ty, location))
@@ -821,8 +822,8 @@ fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: Lkp
                      location: LkpLocation) -> i64 {
     let expr = body.expressions.index_get(index)
     let mut ty = lkp_frontend_type(p, expr.type_name, location) catch { -1 }
-    let operands = Vec[LkpOperand].with_capacity(3)
-    let cleanups = Vec[i64].new()
+    let operands = DomainVec[LkpOperand].with_capacity(3)
+    let cleanups = DomainVec[i64].new()
     let opcode = match expr.value {
         HirFrontendValue.Integer(bits) => {
             operands.push(LkpOperand { kind: "type", index: ty })
@@ -963,21 +964,21 @@ fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: Lkp
             defer lkp_restore(scope, binding_base, cleanup_base)
             let mut address = lkp_frontend_expr(p, body, manager, scope, location)
             if field != "" {
-                let access = Vec[LkpOperand].with_capacity(3)
+                let access = DomainVec[LkpOperand].with_capacity(3)
                 access.push(LkpOperand { kind: "expr", index: address })
                 access.push(LkpOperand { kind: "word", text: "handle" })
                 access.push(LkpOperand { kind: "word", text: field })
                 address = p.module.instructions.len()
                 p.module.instructions.push(LkpInst { opcode: "field", operands: access, location: location,
-                    type_id: lkp_primitive(p, "i64"), cleanups: Vec[i64].new() })
+                    type_id: lkp_primitive(p, "i64"), cleanups: DomainVec[i64].new() })
             }
-            let args = Vec[LkpOperand].with_capacity(1)
+            let args = DomainVec[LkpOperand].with_capacity(1)
             args.push(LkpOperand { kind: "expr", index: address })
             let manager_node = p.module.instructions.len()
-            p.module.instructions.push(LkpInst { opcode: "mem", operands: args, location: location, cleanups: Vec[i64].new() })
+            p.module.instructions.push(LkpInst { opcode: "mem", operands: args, location: location, cleanups: DomainVec[i64].new() })
             scope.cleanups.push(p.module.instructions.len())
-            p.module.instructions.push(LkpInst { opcode: "mem_pop", operands: Vec[LkpOperand].new(),
-                location: location, cleanups: Vec[i64].new() })
+            p.module.instructions.push(LkpInst { opcode: "mem_pop", operands: DomainVec[LkpOperand].new(),
+                location: location, cleanups: DomainVec[i64].new() })
             operands.push(LkpOperand { kind: "type", index: ty })
             operands.push(LkpOperand { kind: "expr", index: manager_node })
             operands.push(lkp_frontend_branch(p, body, block, scope, location))
@@ -989,7 +990,7 @@ fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: Lkp
             operands.push(LkpOperand { kind: "expr", index: selector })
             for i in start..(start + count) {
                 let arm = body.match_arms.index_get(i)
-                let args = Vec[LkpOperand].with_capacity(4)
+                let args = DomainVec[LkpOperand].with_capacity(4)
                 let defaulted = arm.pattern == "default"
                 if arm.pattern == "err" {
                     let result = lkp_type(p, lkp_node_type(p, selector))
@@ -1005,7 +1006,7 @@ fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: Lkp
                 operands.push(LkpOperand { kind: "expr", index: p.module.instructions.len() })
                 p.module.instructions.push(LkpInst {
                     opcode: if defaulted { "default" } else { "arm" },
-                    operands: args, location: location, cleanups: Vec[i64].new(),
+                    operands: args, location: location, cleanups: DomainVec[i64].new(),
                     pattern: Some(LkpPattern { kind: arm.pattern, tag: arm.tag }),
                 })
             }
@@ -1024,7 +1025,7 @@ fn lkp_frontend_expr(p: LkpParser, body: HirFrontendBody, index: i64, scope: Lkp
     return id
 }
 
-fn lkp_frontend_skip_dead(statements: Vec[HirFrontendStmt], cursor: Vec[i64]) {
+fn lkp_frontend_skip_dead(statements: DomainVec[HirFrontendStmt], cursor: DomainVec[i64]) {
     let mut i = cursor.index_get(0)
     let mut depth = 0
     while i < cursor.index_get(1) {
@@ -1039,7 +1040,7 @@ fn lkp_frontend_skip_dead(statements: Vec[HirFrontendStmt], cursor: Vec[i64]) {
     let _next = cursor.set(0, i)
 }
 
-fn lkp_frontend_block(p: LkpParser, body: HirFrontendBody, statements: Vec[HirFrontendStmt], cursor: Vec[i64], first: i64,
+fn lkp_frontend_block(p: LkpParser, body: HirFrontendBody, statements: DomainVec[HirFrontendStmt], cursor: DomainVec[i64], first: i64,
                       scope: LkpScope) -> Result[i64, String] {
     let id = lkp_new_block(p)
     let block = p.module.blocks.index_get(id)
@@ -1060,7 +1061,7 @@ fn lkp_frontend_block(p: LkpParser, body: HirFrontendBody, statements: Vec[HirFr
     return Ok(id)
 }
 
-fn lkp_frontend_end(statements: Vec[HirFrontendStmt], cursor: Vec[i64], opcode: String) -> Result[void, String] {
+fn lkp_frontend_end(statements: DomainVec[HirFrontendStmt], cursor: DomainVec[i64], opcode: String) -> Result[void, String] {
     let i = cursor.index_get(0)
     let row = statements.get(i) ?? { return Err("Typed HIR expected " + opcode) }
     if row.opcode != opcode { return Err("Typed HIR expected " + opcode) }
@@ -1068,12 +1069,12 @@ fn lkp_frontend_end(statements: Vec[HirFrontendStmt], cursor: Vec[i64], opcode: 
     return Ok(void)
 }
 
-fn lkp_frontend_stmt(p: LkpParser, body: HirFrontendBody, statements: Vec[HirFrontendStmt], cursor: Vec[i64], first: i64, scope: LkpScope,
+fn lkp_frontend_stmt(p: LkpParser, body: HirFrontendBody, statements: DomainVec[HirFrontendStmt], cursor: DomainVec[i64], first: i64, scope: LkpScope,
                      stmt: HirFrontendStmt) -> Result[i64, String] {
     let location = lkp_location(p, scope, if stmt.line < 0 { first } else { first + stmt.line })
     let opcode = stmt.opcode
     if opcode == "ARRAY_SET" { return Ok(lkp_frontend_expr(p, body, stmt.value, scope, location)) }
-    let operands = Vec[LkpOperand].with_capacity(4)
+    let operands = DomainVec[LkpOperand].with_capacity(4)
     let counted = opcode == "FOR"
     if stmt.operator != "" && !counted { operands.push(LkpOperand { kind: "word", text: stmt.operator }) }
     if stmt.place >= 0 {
@@ -1091,7 +1092,7 @@ fn lkp_frontend_stmt(p: LkpParser, body: HirFrontendBody, statements: Vec[HirFro
             operands.push(LkpOperand { kind: "expr", index: value })
         }
     }
-    let cleanups = Vec[i64].new()
+    let cleanups = DomainVec[i64].new()
     if opcode == "IF" {
         let binding_base = scope.bindings.len()
         let cleanup_base = scope.cleanups.len()
@@ -1141,7 +1142,7 @@ fn lkp_frontend_body(p: LkpParser, range: LkpBodyRange, body: HirFrontendBody) -
     let mut function = p.module.functions.index_get(range.function_id)
     let scope = lkp_scope(p, range.function_id, range.parameters.clone())
     let first = lkp_line(p, range.first).number + 1
-    let cursor = Vec[i64].with_capacity(2)
+    let cursor = DomainVec[i64].with_capacity(2)
     cursor.push(0)
     cursor.push(body.statements.len())
     function.instruction_start = p.module.instructions.len()
@@ -1181,7 +1182,7 @@ impl LkpBodySource {
     }
 
     @allow(W1210, reason: "Each selected body gets its own arena released after the visitor returns")
-    pub fn visit(self, selected: Option[HashSet[String]],
+    pub fn visit(self, selected: Option[DomainSet[String]],
                  body: fn(LkpModule, LkpFunc, ArenaMgr) -> Result[void, String]) -> Result[void, String] {
         for range in self.ranges {
             if let Some(names) = selected {
@@ -1201,9 +1202,9 @@ impl LkpBodySource {
             defer arena.destroy()
             let mut p = self.parser
             with (mem: arena) {
-                p.module.instructions = Vec[LkpInst].new()
-                p.module.blocks = Vec[LkpBlock].new()
-                p.assignments = Vec[String].new()
+                p.module.instructions = DomainVec[LkpInst].new()
+                p.module.blocks = DomainVec[LkpBlock].new()
+                p.assignments = DomainVec[String].new()
             }
             let parsed: Result[LkpFunc, String] = with (mem: arena) {
                 if let Some(typed) = frontend {
@@ -1220,28 +1221,28 @@ impl LkpBodySource {
     }
 }
 
-pub fn lkp_with_body_source[T](text: String, forms: Option[Vec[String]],
+pub fn lkp_with_body_source[T](text: String, forms: Option[DomainVec[String]],
                               run: fn(LkpBodySource) -> Result[T, String]) -> Result[T, String] {
     return lkp_with_frontend_body_source(text, forms, None, run)
 }
 
 @allow(W1210, reason: "Declaration storage must remain live while the module supplies bodies")
-fn lkp_with_frontend_body_source[T](text: String, forms: Option[Vec[String]], frontend: Option[Vec[HirFrontendBody]],
+fn lkp_with_frontend_body_source[T](text: String, forms: Option[DomainVec[String]], frontend: Option[DomainVec[HirFrontendBody]],
                                    run: fn(LkpBodySource) -> Result[T, String]) -> Result[T, String] {
     let Some(declarations) = ArenaMgr.try_create(ByteSize.b(9223372036854775807)) else { return Err("PIR declaration arena allocation failed") }
     defer declarations.drop()
     let module = lkp_new_module()
     defer lkp_free_module(module)
-    let lines = Vec[LkpLine].new()
-    let ranges = Vec[LkpBodyRange].new()
+    let lines = DomainVec[LkpLine].new()
+    let ranges = DomainVec[LkpBodyRange].new()
     defer lines.drop()
     defer lkp_free_ranges(ranges)
     let scanner = lkp_new_parser(module, false, lines)
     defer lkp_free_parser(scanner)
     let mut parser = try lkp_prepare_module(scanner, ranges, text, forms, false)
     parser.declaration_arena = Some(declarations)
-    let index: Option[HashMap[String, HirFrontendBody]] = if let Some(bodies) = frontend {
-        let names = HashMap[String, HirFrontendBody].create()
+    let index: Option[DomainMap[String, HirFrontendBody]] = if let Some(bodies) = frontend {
+        let names = DomainMap[String, HirFrontendBody].create()
         for body in bodies { let _insert = names.insert(body.symbol, body) }
         Some(names)
     } else { None }
@@ -1249,7 +1250,7 @@ fn lkp_with_frontend_body_source[T](text: String, forms: Option[Vec[String]], fr
     return run(LkpBodySource { parser: parser, ranges: ranges, frontend_bodies: index })
 }
 
-fn lkp_include_body(f: LkpFunc, selection: Option[HashSet[String]]) -> bool {
+fn lkp_include_body(f: LkpFunc, selection: Option[DomainSet[String]]) -> bool {
     return match selection {
         Some(names) => names.contains(f.signature.name) || contains(f.source, "ctx_get") || contains(f.source, "evidence_get") ||
             contains(f.source, "WITH_CTX") || contains(f.source, "with_expr"),
@@ -1258,7 +1259,7 @@ fn lkp_include_body(f: LkpFunc, selection: Option[HashSet[String]]) -> bool {
 }
 
 fn lkp_parse_internal(text: String, declarations_only: bool,
-                      selection: Option[HashSet[String]]) -> LkpParseResult {
+                      selection: Option[DomainSet[String]]) -> LkpParseResult {
     let module = lkp_new_module()
     return match lkp_parse_into(module, text, declarations_only, selection) {
         Ok(parsed) => Ok(parsed),
@@ -1288,7 +1289,7 @@ pub fn lkp_can_defer_bodies(module: LkpModule) -> bool {
 
 // Parse cache-miss definitions and all bodies that can infer a context slot
 // type. KIR 1 and modules containing C arrays require full materialization.
-pub fn lkp_parse_kir_selected(kir_text: String, definitions: HashSet[String]) -> LkpParseResult {
+pub fn lkp_parse_kir_selected(kir_text: String, definitions: DomainSet[String]) -> LkpParseResult {
     return lkp_parse_internal(kir_text, false, Some(definitions))
 }
 
@@ -1307,8 +1308,8 @@ fn lkp_c_text(bytes: Bytes, capacity: i64) -> String {
     return bytes.to_str() catch { "" }
 }
 
-fn lkp_offsets(text: String) -> Result[Vec[u64], String] {
-    let values = Vec[u64].new()
+fn lkp_offsets(text: String) -> Result[DomainVec[u64], String] {
+    let values = DomainVec[u64].new()
     let mut i = 1
     let mut valid = byte_at(text, 0) == 91
     while valid && byte_at(text, i) != 93 {
@@ -1335,7 +1336,7 @@ fn lkp_raw_query(triple: String, decls: String, llvm: String, capacity: i64) -> 
     if decls == "" && layout_target(triple).is_some() {
         if let Some(layout) = llvm_scalar_layout(llvm) {
             return Ok(LkpRawLayout { size: builtin.lossy_to[u64](layout.size()),
-                alignment: builtin.lossy_to[u64](layout.align()), offsets: Vec[u64].new() })
+                alignment: builtin.lossy_to[u64](layout.align()), offsets: DomainVec[u64].new() })
         }
     }
     let scalar = try lkp_layout_bytes(16)
@@ -1402,8 +1403,8 @@ fn lkp_layout_plan(module: LkpModule, triple: String, data_layout: String) -> Re
     unsafe { keel_buf_push_str(output, lkp_target_header(triple, data_layout)) }
     return Ok(LkpLayoutPlan {
         module: module, triple: triple, intptr: "i" + fmt_u64(pointer.size * 8),
-        offset_capacity: capacity, output: output, types: HashMap[i64, LkpPhysicalType].new(),
-        metrics: HashMap[String, LkpRawLayout].new(), active: HashSet[i64].create(),
+        offset_capacity: capacity, output: output, types: DomainMap[i64, LkpPhysicalType].new(),
+        metrics: DomainMap[String, LkpRawLayout].new(), active: DomainSet[i64].create(),
     })
 }
 
@@ -1445,7 +1446,7 @@ fn lkp_raw_type(plan: LkpLayoutPlan, llvm: String) -> Result[LkpRawLayout, Strin
 
 fn lkp_array_llvm(element: String, count: u64) -> String { return "[" + fmt_u64(count) + " x " + element + "]" }
 
-fn lkp_struct_llvm(fields: Vec[String], packed: bool) -> String {
+fn lkp_struct_llvm(fields: DomainVec[String], packed: bool) -> String {
     let mut text = if packed { "<{ " } else { "{ " }
     let mut i = 0
     while i < fields.len() {
@@ -1456,12 +1457,12 @@ fn lkp_struct_llvm(fields: Vec[String], packed: bool) -> String {
     return text + (if packed { " }>" } else { " }" })
 }
 
-fn lkp_add_physical(body: Vec[String], logical: Vec[LkpLayoutField], llvm: String, alignment: u64) {
+fn lkp_add_physical(body: DomainVec[String], logical: DomainVec[LkpLayoutField], llvm: String, alignment: u64) {
     logical.push(LkpLayoutField { llvm: llvm, physical_index: body.len(), explicit_alignment: alignment })
     body.push(llvm)
 }
 
-fn lkp_pad_alignment(body: Vec[String], align: u64) {
+fn lkp_pad_alignment(body: DomainVec[String], align: u64) {
     if align > 1 { body.push("[0 x <" + fmt_u64(align) + " x i8>]") }
 }
 
@@ -1503,8 +1504,8 @@ fn lkp_enum_payload(plan: LkpLayoutPlan, ty: LkpType) -> Result[u64, String] {
     return Ok(payload)
 }
 
-fn lkp_record_layout(plan: LkpLayoutPlan, ty: LkpType, fields: Vec[LkpLayoutField]) -> Result[LkpPhysicalType, String] {
-    let body = Vec[String].new()
+fn lkp_record_layout(plan: LkpLayoutPlan, ty: LkpType, fields: DomainVec[LkpLayoutField]) -> Result[LkpPhysicalType, String] {
+    let body = DomainVec[String].new()
     defer body.drop()
     let packed = ty.repr == "packed"
     let mut custom = packed && ty.alignment > 1
@@ -1562,7 +1563,7 @@ fn lkp_layout_payload(plan: LkpLayoutPlan, id: i64) -> Result[String, String] {
     return Ok(if child.llvm == "void" { "i8" } else { child.llvm })
 }
 
-fn lkp_build_physical(plan: LkpLayoutPlan, ty: LkpType, fields: Vec[LkpLayoutField]) -> Result[LkpPhysicalType, String] {
+fn lkp_build_physical(plan: LkpLayoutPlan, ty: LkpType, fields: DomainVec[LkpLayoutField]) -> Result[LkpPhysicalType, String] {
     let llvm = lkp_llvm_scalar(plan, ty)
     if llvm != "" { return Ok(LkpPhysicalType { llvm: llvm, fields: fields }) }
     if ty.fields.is_empty() {
@@ -1575,7 +1576,7 @@ fn lkp_build_physical(plan: LkpLayoutPlan, ty: LkpType, fields: Vec[LkpLayoutFie
         }
     }
     if ty.kind == "struct" { return lkp_record_layout(plan, ty, fields) }
-    let body = Vec[String].new()
+    let body = DomainVec[String].new()
     defer body.drop()
     if ty.kind == "enum" || ty.kind == "errunion" {
         let tag = "i" + fmt_i64(ty.tag_bits)
@@ -1618,7 +1619,7 @@ fn lkp_physical(plan: LkpLayoutPlan, id: i64) -> Result[LkpPhysicalType, String]
     }
     if !plan.active.insert(id) { return Err("recursive by-value type " + lkp_type_name(plan.module, id)) }
     defer { let _removed = plan.active.remove(id) }
-    let fields = Vec[LkpLayoutField].new()
+    let fields = DomainVec[LkpLayoutField].new()
     let ty = plan.module.types.index_get(id)
     return match lkp_build_physical(plan, ty, fields) {
         Ok(row) => {
@@ -1676,7 +1677,7 @@ fn lkp_query_layout_id(plan: LkpLayoutPlan, id: i64) -> Result[LkpTypeLayout, St
         let packed = try lkp_raw_type(plan, shape.packed_body)
         offsets = packed.offsets
     }
-    let fields = Vec[LkpFieldLayout].new()
+    let fields = DomainVec[LkpFieldLayout].new()
     let mut i = 0
     while i < shape.fields.len() {
         let field = shape.fields.index_get(i)
@@ -1702,7 +1703,7 @@ pub fn lkp_query_type_layout(decls: String, triple: String, data_layout: String,
     defer lkp_free_module(module)
     let c = lkp_cursor(LkpLine { number: 1, text: type_expr })
     defer c.position.drop()
-    let no_lines = Vec[LkpLine].new()
+    let no_lines = DomainVec[LkpLine].new()
     defer no_lines.drop()
     let p = lkp_new_parser(module, module.version == 1, no_lines)
     defer lkp_free_parser(p)

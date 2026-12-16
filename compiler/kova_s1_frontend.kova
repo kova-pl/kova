@@ -79,7 +79,8 @@ import driver_stdio
 import build_engine
 import build_fetch
 import std.bytes.{Bytes}
-import std.collections.{HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
 import std.mem.{ByteSize, ArenaMgr}
 import std.text.{split_vec}
 import llvm_kir_module.{LkpBodySource, lkp_with_body_source}
@@ -95,10 +96,10 @@ extern "C" fn keel_llvm_bridge_worker_entry(request_path: String) -> i32
 
 extern "C" fn keel_rt_set_env(name: String, value: String)
 
-fn stage1_frontend_overlays(project: i64) -> Vec[HostFrontendOverlay] {
+fn stage1_frontend_overlays(project: i64) -> DomainVec[HostFrontendOverlay] {
     let project_overlays = host_project_overlays(project)
     defer project_overlays.drop()
-    let overlays = Vec[HostFrontendOverlay].new()
+    let overlays = DomainVec[HostFrontendOverlay].new()
     for overlay in project_overlays {
         overlays.push(HostFrontendOverlay { path: overlay.path, text: overlay.text })
     }
@@ -470,15 +471,15 @@ fn emit_front_forms(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
 struct CliOptions {
     std_sdk: String = "",
     frontend: Option[HfcScope] = None,
-    check_diagnostics: Option[Vec[bool]] = None,
+    check_diagnostics: Option[DomainVec[bool]] = None,
     check_json_buffer: i64 = 0,
-    check_capture: Option[Vec[CheckDiagnosticSnapshot]] = None,
-    check_verification: Option[Vec[CheckVerification]] = None,
+    check_capture: Option[DomainVec[CheckDiagnosticSnapshot]] = None,
+    check_verification: Option[DomainVec[CheckVerification]] = None,
     check_without_kir: bool = false,
     typed_sink: Option[fn(InputScope, DeclScope, FrameScope, EvalScope, EmitScope, ReportScope, RequestScope) -> bool] = None,
-    capture_pir: Option[fn(InputScope, DeclScope, FrameScope, EvalScope, EmitScope, ReportScope, RequestScope, Vec[String]) -> bool] = None,
+    capture_pir: Option[fn(InputScope, DeclScope, FrameScope, EvalScope, EmitScope, ReportScope, RequestScope, DomainVec[String]) -> bool] = None,
     build_timings: Option[HostBuildTimings] = None,
-    depfile_targets: Option[Vec[String]] = None,
+    depfile_targets: Option[DomainVec[String]] = None,
     depfile_arena: Option[ArenaMgr] = None,
     kpir_journal: Option[KpirPendingJournal] = None,
     wasm_split_project: i64 = 0,
@@ -658,13 +659,13 @@ fn stage1_emit_c_header(input_scope: InputScope, decl_scope: DeclScope, frame_sc
 fn stage1_write_c_header(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, declarations: LkpModule, pir: PirModule, output: String) -> Result[void, String] {
     let published_exports = try driver_pir_c_exports(pir, declarations)
     defer published_exports.drop()
-    let c_records = HashSet[String].create()
+    let c_records = DomainSet[String].create()
     defer c_records.drop()
     for ty in declarations.types {
         if ty.kind == "struct" && ty.repr == "c" { let _added = c_records.insert(ty.name) }
     }
-    let records = Vec[CHeaderRecord].new()
-    let exports = Vec[CHeaderExport].new()
+    let records = DomainVec[CHeaderRecord].new()
+    let exports = DomainVec[CHeaderExport].new()
     defer {
         for record in records { record.fields.drop() }
         for export in exports { export.params.drop() }
@@ -691,7 +692,7 @@ fn stage1_write_c_header(input_scope: InputScope, decl_scope: DeclScope, frame_s
         let field_entries = ivec_get(entry, 12)
         let types = member_types(decl_scope, ty)
         let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
-        let fields = Vec[CHeaderField].new()
+        let fields = DomainVec[CHeaderField].new()
         for i in 0..ivec_len(types) {
             let field_type = ivec_get(types, i)
             let subject = ivec_get(ivec_get(field_entries, i), 0)
@@ -719,7 +720,7 @@ fn stage1_write_c_header(input_scope: InputScope, decl_scope: DeclScope, frame_s
         if !published_exports.contains(symbol) { continue }
         let names = ivec_get(ivec_get(declaration, 1), 1)
         let types = fn_param_types(decl_scope, id)
-        let params = Vec[CHeaderField].new()
+        let params = DomainVec[CHeaderField].new()
         for j in 0..ivec_len(types) {
             params.push(CHeaderField {
                 name: token_text(token_buffer_of(input_scope), ivec_get(names, j)), type_name: stage1_c_type(input_scope, decl_scope, ivec_get(types, j)),
@@ -732,13 +733,13 @@ fn stage1_write_c_header(input_scope: InputScope, decl_scope: DeclScope, frame_s
 }
 
 @allow(W1210, reason: "Token and symbol scratch is freed after copying findings for one file")
-fn stage1_progressive_file(file: String, source: String) -> Vec[DriverToolDiagnostic] {
+fn stage1_progressive_file(file: String, source: String) -> DomainVec[DriverToolDiagnostic] {
     let scratch = ArenaMgr.create(ByteSize.b(9223372036854775807))
     defer scratch.destroy()
     return with (mem: scratch) {
         let tokens = driver_lint_tokens(source); defer tokens.drop()
         let symbols = driver_lint_symbols(tokens); defer symbols.drop()
-        let findings = Vec[DriverToolDiagnostic].new(); defer findings.drop()
+        let findings = DomainVec[DriverToolDiagnostic].new(); defer findings.drop()
         let index = driver_finding_index(findings); defer index.slots.drop()
         for symbol in symbols {
             if symbol.kind == "fn" && !driver_lint_has(tokens, symbol.prefix, symbol.start, "extern") {
@@ -749,8 +750,8 @@ fn stage1_progressive_file(file: String, source: String) -> Vec[DriverToolDiagno
     }
 }
 
-fn stage1_replay_progressive_lints(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, file: String, output: Vec[DriverToolDiagnostic],
-    findings: Vec[DriverToolDiagnostic]) {
+fn stage1_replay_progressive_lints(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, file: String, output: DomainVec[DriverToolDiagnostic],
+    findings: DomainVec[DriverToolDiagnostic]) {
     // Warning policy and expectation tracking belong to the current origin.
     for item in findings {
         lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, item.code, item.message, file, item.line, item.col,
@@ -758,7 +759,7 @@ fn stage1_replay_progressive_lints(input_scope: InputScope, decl_scope: DeclScop
     }
 }
 
-fn stage1_progressive_lints(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], cache: Option[DriverLintSourceCache]) {
+fn stage1_progressive_lints(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], cache: Option[DriverLintSourceCache]) {
     let mut index = 0
     while index < svec_len(analysis_index_of(report_scope).snapshot_files) {
         let file = svec_get(analysis_index_of(report_scope).snapshot_files, index)
@@ -785,11 +786,11 @@ fn stage1_progressive_lints(input_scope: InputScope, decl_scope: DeclScope, fram
 }
 
 fn stage1_lint_snapshot(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String) -> String {
-    let progressive = Vec[DriverToolDiagnostic].new()
+    let progressive = DomainVec[DriverToolDiagnostic].new()
     defer progressive.drop()
     stage1_progressive_lints(input_scope, decl_scope, frame_scope, report_scope, request_scope, progressive, None)
     let perf = if lint_state_of(report_scope).perf_lint_sites != 0 && error_count(report_scope) == 0 {
-        let sites = Vec[DriverToolDiagnostic].new()
+        let sites = DomainVec[DriverToolDiagnostic].new()
         defer sites.drop()
         stage1_perf_copy_lints(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, path, sites)
         ",\"perf_lints\":" + lint_snapshot_json(sites)

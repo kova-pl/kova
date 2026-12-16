@@ -13,7 +13,8 @@ import build_dag
 import build_options
 import bmeta
 import std.bytes.{Bytes}
-import std.collections.{Vec, HashMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.mem.{malloc, free}
 import std.process.{Cmd, CmdOutput, env_get}
 import std.text.{contains, find_byte_offset, starts_with, ends_with, split_vec}
@@ -29,7 +30,7 @@ pub struct HcdSplitSession {
 
 pub struct HcdPreparedSplit {
     pub session: HcdSplitSession,
-    pub overlays: Vec[HostProjectOverlay],
+    pub overlays: DomainVec[HostProjectOverlay],
 }
 
 pub struct HcdSplitRequest {
@@ -107,7 +108,7 @@ pub struct HcdHooks {
 
 struct HcdProject {
     root: String, cwd: String, inputs: i64, has_x: bool,
-    overlays: HashMap[String, String], split: Option[HcdSplitSession],
+    overlays: DomainMap[String, String], split: Option[HcdSplitSession],
 }
 
 fn hcd_project(handle: i64) -> HcdProject {
@@ -120,7 +121,7 @@ pub fn hcd_project_open(root: String, cwd: String, inputs: i64, has_x: i64) -> i
     if handle == 0 { return 0 }
     let project = HcdProject {
         root: root, cwd: cwd, inputs: inputs, has_x: has_x != 0,
-        overlays: HashMap[String, String].new(), split: None,
+        overlays: DomainMap[String, String].new(), split: None,
     }
     unsafe { ptr_store[HcdProject](handle, 0, project) }
     return handle
@@ -158,8 +159,8 @@ pub fn hcd_overlay_get(handle: i64, path: String) -> Option[String] {
 }
 
 // The caller owns the returned vector. The project owns its overlay state.
-pub fn hcd_project_overlays(handle: i64) -> Vec[HostProjectOverlay] {
-    let overlays = Vec[HostProjectOverlay].new()
+pub fn hcd_project_overlays(handle: i64) -> DomainVec[HostProjectOverlay] {
+    let overlays = DomainVec[HostProjectOverlay].new()
     if handle != 0 {
         for entry in hcd_project(handle).overlays {
             overlays.push(HostProjectOverlay { path: entry.key, text: entry.value })
@@ -239,7 +240,7 @@ fn hcd_depfile_path(out: i64, path: String, windows: bool) -> bool {
     return true
 }
 
-pub fn hcd_write_depfile(path: String, target: String, sources: Vec[String]) -> bool {
+pub fn hcd_write_depfile(path: String, target: String, sources: DomainVec[String]) -> bool {
     let windows = host_os() == "windows"
     if windows {
         // Make and Ninja accept forward slashes in Windows paths, including drive roots.
@@ -281,7 +282,7 @@ pub struct HcdWasmArchive { pub pack: String, pub path: String, }
 
 pub struct HcdWasmBaseInputs {
     pub target: String, pub abi: String, pub core: String, pub modular: bool,
-    pub archives: Vec[HcdWasmArchive],
+    pub archives: DomainVec[HcdWasmArchive],
 }
 
 fn hcd_wasm_archive(name: String, compiler_dir: String, runtime_dir: String) -> String {
@@ -314,7 +315,7 @@ pub fn hcd_wasm_base_inputs(target: String, runtime_dir: String) -> Result[HcdWa
     if core == "" { return Err("missing WASM runtime archive for " + target) }
     let kind = if modular { "modular\n" } else { "legacy\n" }
     let mut material = "keel-wasm-abi.v11\n" + target + "\n" + kind + (try hcd_file_digest(core))
-    let archives = Vec[HcdWasmArchive].new()
+    let archives = DomainVec[HcdWasmArchive].new()
     let mut complete = false
     defer { if !complete { archives.drop() } }
     if modular {
@@ -479,7 +480,7 @@ pub struct HcdProbeProcess {
 pub fn hcd_probe_execute(request: HcdProbeRequest, executable: String, hits: String) -> Result[HcdProbeProcess, String] {
     let args = hps_argv(if request.testing { 9223372036854775807 } else { request.args_start })
     defer args.drop()
-    let storage = Vec[i64].new()
+    let storage = DomainVec[i64].new()
     defer {
         for buffer in storage { unsafe { keel_buf_free(buffer) } }
         storage.drop()
@@ -494,7 +495,7 @@ pub fn hcd_probe_execute(request: HcdProbeRequest, executable: String, hits: Str
         if hps_has_nul(arg) { return Err("NUL in probe argv") }
         unsafe { ptr_store[i64](argv, i + 1, hps_c_string(arg, storage)) }
     }
-    let saved = Vec[DriverSavedEnv].new()
+    let saved = DomainVec[DriverSavedEnv].new()
     defer driver_env_restore(saved)
     try driver_env_set(saved, "KEEL_EPHEMERAL_PROBE_OUT", hits)
     if request.testing {
@@ -544,7 +545,7 @@ const HCD_NATIVE_COUNTERS: [8]String = [
 struct HcdBenchOptions {
     input: String, opt: i64, iterations: u64, warmup: u64,
     baseline: String, pmu: bool, json: bool, metric: String,
-    libraries: Vec[String], system_libs: bool, filter: String, track_native: bool, profile: bool,
+    libraries: DomainVec[String], system_libs: bool, filter: String, track_native: bool, profile: bool,
 }
 
 struct HcdBenchCounter {
@@ -553,8 +554,8 @@ struct HcdBenchCounter {
 
 struct HcdBenchResult {
     build_id: String, digest: String, optimization: String, target: String, coro_mode: String,
-    latency: Vec[i64], missing: Vec[String], samples: u64, counters: Vec[HcdBenchCounter],
-    instructions: Vec[u64], pmu_reason: String, baseline: String, start_ns: i64, end_ns: i64, status: i64,
+    latency: DomainVec[i64], missing: DomainVec[String], samples: u64, counters: DomainVec[HcdBenchCounter],
+    instructions: DomainVec[u64], pmu_reason: String, baseline: String, start_ns: i64, end_ns: i64, status: i64,
     profile_data: HcdProfileData,
 }
 
@@ -595,10 +596,10 @@ fn hcd_counter_index(name: String) -> i64 {
 fn hcd_sample(result: HcdBenchResult, counters_path: String, opts: HcdBenchOptions) -> HcdBenchResult {
     let text = hcd_read_text(counters_path, 65536) catch { return result }
     let logical = build_json_raw(text, "logical_counters")
-    let fields = Vec[HpsJsonField].new()
+    let fields = DomainVec[HpsJsonField].new()
     defer fields.drop()
     hps_json_fields(logical, fields) catch { return result }
-    let counts = Vec[u64].new()
+    let counts = DomainVec[u64].new()
     defer counts.drop()
     let total = HCD_COUNTERS.len() + (if opts.track_native { HCD_NATIVE_COUNTERS.len() } else { 0 })
     for i in 0..total {
@@ -632,7 +633,7 @@ fn hcd_sample(result: HcdBenchResult, counters_path: String, opts: HcdBenchOptio
     return result
 }
 
-fn hcd_bench_env(saved: Vec[DriverSavedEnv], name: String, value: Option[String]) -> Result[void, String] {
+fn hcd_bench_env(saved: DomainVec[DriverSavedEnv], name: String, value: Option[String]) -> Result[void, String] {
     saved.push(DriverSavedEnv { name: name, value: env_get(name) })
     if !driver_env_write(name, value) { return Err("cannot set " + name) }
     return Ok(void)
@@ -660,7 +661,7 @@ fn hcd_native_audit_command(mut compile: Cmd) -> Result[Cmd, String] {
     return Ok(compile)
 }
 
-fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Result[void, String] {
+fn hcd_bench_execute(opts: HcdBenchOptions, result: DomainVec[HcdBenchResult]) -> Result[void, String] {
     let fixture = hps_real(opts.input)
     if fixture == "" { return Err("benchmark fixture must be a source file or package") }
     let mut report = result.index_get(0)
@@ -674,7 +675,7 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: Vec[HcdBenchResult]) -> Resu
     let counters = host_path_join(scratch, "counters.json")
     defer hpb_remove_scratch(scratch)
     let compiler = hcd_compiler_path()
-    let saved = Vec[DriverSavedEnv].new()
+    let saved = DomainVec[DriverSavedEnv].new()
     defer driver_env_restore(saved)
     try hcd_bench_env(saved, "KEEL_BENCH_COUNTERS_OUT", None)
     try hcd_bench_env(saved, "KEEL_BENCH_PMU", None)
@@ -741,7 +742,7 @@ fn hcd_compare_baseline(opts: HcdBenchOptions, report: HcdBenchResult) -> Result
     let metadata = build_json_raw(text, "data")
     let envelope = starts_with(metadata, "{")
     let limits = build_json_raw(if envelope { metadata } else { text }, "logical_counters")
-    let fields = Vec[HpsJsonField].new()
+    let fields = DomainVec[HpsJsonField].new()
     defer fields.drop()
     hps_json_fields(limits, fields) catch { return Err("baseline requires a logical_counters object") }
     if fields.is_empty() { return Err("baseline requires a logical_counters object") }
@@ -781,7 +782,7 @@ fn hcd_compare_baseline(opts: HcdBenchOptions, report: HcdBenchResult) -> Result
 }
 
 fn hcd_collect_bench(opts: HcdBenchOptions) -> HcdBenchResult {
-    let result = Vec[HcdBenchResult].new()
+    let result = DomainVec[HcdBenchResult].new()
     defer result.drop()
     let selected = hcd_selected_coro_mode()
     let coro_mode = if selected == "auto" {
@@ -789,8 +790,8 @@ fn hcd_collect_bench(opts: HcdBenchOptions) -> HcdBenchResult {
     } else { selected }
     result.push(HcdBenchResult {
         build_id: "", digest: "", optimization: hcd_bench_opt(opts.opt), target: host_arch() + "-" + host_os(),
-        coro_mode: coro_mode, latency: Vec[i64].new(), missing: Vec[String].new(), samples: 0,
-        counters: Vec[HcdBenchCounter].new(), instructions: Vec[u64].new(), pmu_reason: "",
+        coro_mode: coro_mode, latency: DomainVec[i64].new(), missing: DomainVec[String].new(), samples: 0,
+        counters: DomainVec[HcdBenchCounter].new(), instructions: DomainVec[u64].new(), pmu_reason: "",
         baseline: "{\"status\":\"not_requested\"}", start_ns: unsafe { keel_monotonic_now_ns() }, end_ns: 0, status: 0,
         profile_data: HcdProfileData {},
     })
@@ -863,7 +864,7 @@ fn hcd_bench_counters_json(report: HcdBenchResult) -> String {
 fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
     let status = if report.latency.is_empty() { "unavailable" } else if report.missing.is_empty() { "ok" } else { "partial" }
     let build_id = if report.build_id == "" { "null" } else { bmeta_quote(report.build_id) }
-    let varying = Vec[String].new()
+    let varying = DomainVec[String].new()
     defer varying.drop()
     for counter in report.counters {
         if counter.varying { varying.push(counter.name) }
@@ -957,8 +958,8 @@ fn hcd_help(arg: String) -> bool { return arg == "--help" || arg == "-h" }
 
 fn hcd_positional(arg: String) -> bool { return arg != "" && !starts_with(arg, "-") }
 
-fn hcd_bench_cli(args: Vec[String], profile: bool) -> i64 {
-    let libraries = Vec[String].new()
+fn hcd_bench_cli(args: DomainVec[String], profile: bool) -> i64 {
+    let libraries = DomainVec[String].new()
     defer libraries.drop()
     let mut opts = HcdBenchOptions {
         input: "", opt: 3, iterations: if profile { 1 } else { 10 }, warmup: if profile { 0 } else { 1 },
@@ -1061,7 +1062,7 @@ const HCD_WASM_TRACE_USAGE: String = "usage: kova wasm analyze-trace <trace.json
 struct HcdCliOption { name: String, value: String, consumed: i64, }
 
 // Consume --name=value or --name value. The caller owns duplicate handling.
-fn hcd_cli_option(args: Vec[String], index: i64) -> HcdCliOption {
+fn hcd_cli_option(args: DomainVec[String], index: i64) -> HcdCliOption {
     let arg = args.index_get(index)
     if let Some(eq) = find_byte_offset(arg, "=", 0) {
         return HcdCliOption { name: str_slice(arg, 0, eq), value: str_slice(arg, eq + 1, arg.len()), consumed: 1 }
@@ -1071,7 +1072,7 @@ fn hcd_cli_option(args: Vec[String], index: i64) -> HcdCliOption {
         else { HcdCliOption { name: arg, value: "", consumed: 1 } }
 }
 
-fn hcd_debug_cli(args: Vec[String], hooks: HcdHooks) -> i64 {
+fn hcd_debug_cli(args: DomainVec[String], hooks: HcdHooks) -> i64 {
     let sub = args.get(2) ?? { "" }
     if args.len() == 3 && hcd_help(sub) { return hcd_usage(HCD_DEBUG_USAGE, true) }
     if args.len() < 4 || sub != "decode" { return hcd_usage(HCD_DEBUG_USAGE, false) }
@@ -1097,7 +1098,7 @@ fn hcd_debug_cli(args: Vec[String], hooks: HcdHooks) -> i64 {
     return 0
 }
 
-fn hcd_wasm_analyze_cli(args: Vec[String], hooks: HcdHooks) -> i64 {
+fn hcd_wasm_analyze_cli(args: DomainVec[String], hooks: HcdHooks) -> i64 {
     let mut request = HcdWasmTraceRequest { trace: "", symbols: "", output: "", plan_output: "" }
     let mut i = 3
     while i < args.len() {
@@ -1119,7 +1120,7 @@ fn hcd_wasm_analyze_cli(args: Vec[String], hooks: HcdHooks) -> i64 {
     return analyze(request) catch error { hcd_error(error) }
 }
 
-fn hcd_wasm_pack_cli(args: Vec[String], hooks: HcdHooks, usage: String) -> i64 {
+fn hcd_wasm_pack_cli(args: DomainVec[String], hooks: HcdHooks, usage: String) -> i64 {
     let mut target = ""
     let mut output = ""
     let mut base_url = ""
@@ -1143,7 +1144,7 @@ fn hcd_wasm_pack_cli(args: Vec[String], hooks: HcdHooks, usage: String) -> i64 {
     }
 }
 
-fn hcd_wasm_cli(args: Vec[String], hooks: HcdHooks) -> i64 {
+fn hcd_wasm_cli(args: DomainVec[String], hooks: HcdHooks) -> i64 {
     let sub = args.get(2) ?? { "" }
     if sub == "analyze-trace" { return hcd_wasm_analyze_cli(args, hooks) }
     if sub == "size" { return hcd_wasm_size_cli(args, hooks) }
@@ -1152,7 +1153,7 @@ fn hcd_wasm_cli(args: Vec[String], hooks: HcdHooks) -> i64 {
     return hcd_usage(usage, args.len() == 3 && hcd_help(sub))
 }
 
-pub fn hcd_codegen_tool_args(hooks: HcdHooks, args: Vec[String]) -> i64 {
+pub fn hcd_codegen_tool_args(hooks: HcdHooks, args: DomainVec[String]) -> i64 {
     let command = args.get(1) ?? { return 2 }
     if command == "wasm" { return hcd_wasm_cli(args, hooks) }
     if command == "bench" { return hcd_bench_cli(args, false) }
@@ -1163,13 +1164,13 @@ pub fn hcd_codegen_tool_args(hooks: HcdHooks, args: Vec[String]) -> i64 {
 
 pub fn hcd_codegen_tool(hooks: HcdHooks, argc: i64) -> i64 {
     if argc < 2 || argc > unsafe { keel_argc() } { return 2 }
-    let args = Vec[String].new()
+    let args = DomainVec[String].new()
     defer args.drop()
     for i in 0..argc { args.push(unsafe { keel_argv(i) }) }
     return hcd_codegen_tool_args(hooks, args)
 }
 
-fn hcd_wasm_size_cli(args: Vec[String], hooks: HcdHooks) -> i64 {
+fn hcd_wasm_size_cli(args: DomainVec[String], hooks: HcdHooks) -> i64 {
     let mut input = ""
     let mut symbols = ""
     let mut json = false

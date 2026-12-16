@@ -1,7 +1,9 @@
 package kova_stage1
 
 import llvm_kir_parse.{LkpModule, LkpOperand, LkpInst, lkp_display_type}
-import std.collections.{HashKey, HashMap, HashSet, Vec}
+import std.collections.{HashKey}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.fmt.{Buf, fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with}
 
@@ -23,11 +25,11 @@ fn lia_context_facts_destroy(facts: LiaContextFacts) {
     calls.drop()
 }
 
-fn lia_context_bind(inits: HashMap[String, i64], name: String, init: i64) {
+fn lia_context_bind(inits: DomainMap[String, i64], name: String, init: i64) {
     let _old = inits.insert(name, if inits.contains(name) { -1 } else { init })
 }
 
-fn lia_context_bind_pattern(module: LiaModule, inits: HashMap[String, i64], id: i64, source: i64) {
+fn lia_context_bind_pattern(module: LiaModule, inits: DomainMap[String, i64], id: i64, source: i64) {
     if id < 0 { return }
     let pattern = module.patterns.index_get(id)
     if pattern.kind == LiaPatternKind.Bind { lia_context_bind(inits, pattern.binding, source) }
@@ -39,27 +41,27 @@ fn lia_context_bind_pattern(module: LiaModule, inits: HashMap[String, i64], id: 
     }
 }
 
-fn lia_trait_type(traits: HashMap[String, HashSet[String]], trait_name: String, concrete: String) {
+fn lia_trait_type(traits: DomainMap[String, DomainSet[String]], trait_name: String, concrete: String) {
     let known = traits.get(trait_name)
-    let set = known ?? { HashSet[String].create() }
+    let set = known ?? { DomainSet[String].create() }
     if known.is_none() { let _old = traits.insert(trait_name, set) }
     let _added = set.insert(concrete)
 }
 
 fn lia_context_facts(module: LiaModule, function: LiaFunction,
-                     traits: HashMap[String, HashSet[String]]) -> LiaContextFacts {
+                     traits: DomainMap[String, DomainSet[String]]) -> LiaContextFacts {
     let mut facts = LiaContextFacts {
-        initializers: HashMap[String, i64].new(), callees: HashSet[String].create(),
-        pushes: Vec[LiaPush].new(), cleanup_pops: HashSet[u64].create(),
-        reads: Vec[LiaRead].new(), dyn_calls: Vec[i64].new(),
+        initializers: DomainMap[String, i64].new(), callees: DomainSet[String].create(),
+        pushes: DomainVec[LiaPush].new(), cleanup_pops: DomainSet[u64].create(),
+        reads: DomainVec[LiaRead].new(), dyn_calls: DomainVec[i64].new(),
     }
-    let writes = HashSet[String].create()
+    let writes = DomainSet[String].create()
     defer writes.drop()
-    let invoked = HashSet[String].create()
+    let invoked = DomainSet[String].create()
     defer invoked.drop()
-    let path = Vec[i64].new()
+    let path = DomainVec[i64].new()
     defer path.drop()
-    let visits = Vec[LiaVisit].new()
+    let visits = DomainVec[LiaVisit].new()
     defer visits.drop()
     for i in function.params.start..lia_end(function.params) {
         lia_context_bind(facts.initializers, module.params.index_get(i).name, -1)
@@ -128,11 +130,11 @@ fn lia_context_facts(module: LiaModule, function: LiaFunction,
 }
 
 fn lia_dyn_sources() -> LiaDynSources {
-    return LiaDynSources { types: HashSet[String].create(), slots: HashSet[u64].create() }
+    return LiaDynSources { types: DomainSet[String].create(), slots: DomainSet[u64].create() }
 }
 
 fn lia_external_dyn_signature(module: LiaModule, function: LiaFunction) -> bool {
-    let visited = HashSet[i64].create()
+    let visited = DomainSet[i64].create()
     defer visited.drop()
     if lia_signature_type(module, function.return_type, visited) { return true }
     for i in function.params.start..lia_end(function.params) {
@@ -255,7 +257,7 @@ fn lia_merge_added_origins(flow: LiaManagerFlow, before: LiaManagerValue, after:
     return false
 }
 
-fn lia_join_locals(flow: LiaManagerFlow, into: Vec[LiaLocal], from: Vec[LiaLocal]) -> bool {
+fn lia_join_locals(flow: LiaManagerFlow, into: DomainVec[LiaLocal], from: DomainVec[LiaLocal]) -> bool {
     let mut changed = false
     for i in 0..into.len() {
         let slot = into.index_get(i)
@@ -268,7 +270,7 @@ fn lia_join_locals(flow: LiaManagerFlow, into: Vec[LiaLocal], from: Vec[LiaLocal
     return changed
 }
 
-fn lia_restore_locals(locals: Vec[LiaLocal], snapshot: Vec[LiaLocal]) {
+fn lia_restore_locals(locals: DomainVec[LiaLocal], snapshot: DomainVec[LiaLocal]) {
     locals.clear()
     locals.extend(snapshot)
 }
@@ -299,10 +301,10 @@ fn lia_manager_branches(flow: LiaManagerFlow, run: LiaManagerRun, a: i64, b: i64
     return lia_merge_value(flow, lhs, rhs)
 }
 
-fn lia_manager_run(flow: LiaManagerFlow, function: i64, arguments: Vec[LiaManagerValue], ambient: i64) -> LiaManagerValue {
-    let locals = Vec[LiaLocal].new()
+fn lia_manager_run(flow: LiaManagerFlow, function: i64, arguments: DomainVec[LiaManagerValue], ambient: i64) -> LiaManagerValue {
+    let locals = DomainVec[LiaLocal].new()
     defer locals.drop()
-    let returned = Vec[LiaManagerValue].new()
+    let returned = DomainVec[LiaManagerValue].new()
     defer returned.drop()
     returned.push(LiaManagerValue {})
     flow.calls.push(function)
@@ -337,7 +339,7 @@ fn lia_has_local_origin(flow: LiaManagerFlow, head: i64) -> bool {
 }
 
 fn lia_manager_call(flow: LiaManagerFlow, run: LiaManagerRun, id: i64, node: LiaNode) -> LiaManagerValue {
-    let args = Vec[LiaManagerValue].new()
+    let args = DomainVec[LiaManagerValue].new()
     defer args.drop()
     let mut local_context = lia_has_local_origin(flow, run.ambient)
     let mut ref_argument = false
@@ -568,7 +570,7 @@ fn lia_manager_eval(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaMan
         .Match => { return lia_manager_match(flow, run, node) },
         .With => { return lia_manager_with(flow, run, id, node) },
         _ => {
-            let children = Vec[i64].new()
+            let children = DomainVec[i64].new()
             defer children.drop()
             lia_children(module, node, children)
             for child in children { let _value = lia_manager_eval(flow, run, child) }

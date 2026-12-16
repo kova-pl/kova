@@ -2,7 +2,9 @@ package kova_stage1
 
 import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import llvm_kir_parse.{LkpModule, LkpOperand, LkpInst, lkp_display_type}
-import std.collections.{HashKey, HashMap, HashSet, Vec}
+import std.collections.{HashKey}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.fmt.{Buf, fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with}
 
@@ -12,10 +14,10 @@ import llvm_ir_analysis_manager
 
 pub fn lia_module_new() -> LiaModule {
     return LiaModule {
-        nodes: Vec[LiaNode].new(), ids: Vec[i64].new(), names: Vec[String].new(),
-        types: Vec[LiaType].new(), params: Vec[LiaParam].new(), functions: Vec[LiaFunction].new(),
-        fields: Vec[LiaField].new(), arms: Vec[LiaArm].new(), pushes: Vec[LiaPush].new(),
-        patterns: Vec[LiaPattern].new(), vtables: Vec[LiaVtable].new(), manager_policies: Vec[LiaPolicy].new(),
+        nodes: DomainVec[LiaNode].new(), ids: DomainVec[i64].new(), names: DomainVec[String].new(),
+        types: DomainVec[LiaType].new(), params: DomainVec[LiaParam].new(), functions: DomainVec[LiaFunction].new(),
+        fields: DomainVec[LiaField].new(), arms: DomainVec[LiaArm].new(), pushes: DomainVec[LiaPush].new(),
+        patterns: DomainVec[LiaPattern].new(), vtables: DomainVec[LiaVtable].new(), manager_policies: DomainVec[LiaPolicy].new(),
     }
 }
 
@@ -54,10 +56,10 @@ pub fn lia_cleanup_captures_destroy(captures: LiaCleanupCaptures) {
 }
 
 pub fn lia_analyze_cleanup_captures(module: LiaModule, body: i64) -> LiaCleanupCaptures {
-    let result = LiaCleanupCaptures { locals: Vec[String].new(), nodes: Vec[String].new() }
-    let path = Vec[i64].new()
+    let result = LiaCleanupCaptures { locals: DomainVec[String].new(), nodes: DomainVec[String].new() }
+    let path = DomainVec[i64].new()
     defer path.drop()
-    let visits = Vec[LiaVisit].new()
+    let visits = DomainVec[LiaVisit].new()
     defer visits.drop()
     lia_walk(module, body, false, false, path, visits)
     for visit in visits {
@@ -70,16 +72,16 @@ pub fn lia_analyze_cleanup_captures(module: LiaModule, body: i64) -> LiaCleanupC
 
 // One final read in the final reading top-level statement, with exactly one
 // binding and no borrowed-parameter or deferred use.
-pub fn lia_analyze_last_uses(module: LiaModule, function: LiaFunction) -> Vec[i64] {
-    let bindings = HashMap[String, LiaBinding].new()
+pub fn lia_analyze_last_uses(module: LiaModule, function: LiaFunction) -> DomainVec[i64] {
+    let bindings = DomainMap[String, LiaBinding].new()
     defer bindings.drop()
     for i in function.params.start..lia_end(function.params) {
         let p = module.params.index_get(i)
         lia_bind_site(bindings, p.name, p.borrowed || (i == function.params.start && function.borrow_mut_self))
     }
-    let path = Vec[i64].new()
+    let path = DomainVec[i64].new()
     defer path.drop()
-    let visits = Vec[LiaVisit].new()
+    let visits = DomainVec[LiaVisit].new()
     defer visits.drop()
     for i in function.body.start..lia_end(function.body) {
         visits.clear()
@@ -113,7 +115,7 @@ pub fn lia_analyze_last_uses(module: LiaModule, function: LiaFunction) -> Vec[i6
             }
         }
     }
-    let uses = Vec[i64].new()
+    let uses = DomainVec[i64].new()
     for binding in bindings {
         let entry = binding.value
         if entry.count == 1 && !entry.deferred && entry.last_site >= 0 { uses.push(entry.last_site) }
@@ -143,7 +145,7 @@ pub fn lia_context_summary_destroy(summary: LiaContextSummary) {
     direct.drop()
 }
 
-fn lia_trace_dyn(module: LiaModule, id: i64, facts: LiaContextFacts, active: HashSet[i64],
+fn lia_trace_dyn(module: LiaModule, id: i64, facts: LiaContextFacts, active: DomainSet[i64],
                  sources: LiaDynSources) -> bool {
     if id < 0 || !active.insert(id) { return true }
     defer { let _removed = active.remove(id) }
@@ -179,27 +181,27 @@ fn lia_trace_dyn(module: LiaModule, id: i64, facts: LiaContextFacts, active: Has
 }
 
 pub fn lia_analyze_context_devirt(module: LiaModule, open_world: bool,
-                                  private_traits: HashSet[String]) -> LiaContextSummary {
+                                  private_traits: DomainSet[String]) -> LiaContextSummary {
     let mut out = LiaContextSummary {
-        trait_bound_types: HashMap[String, HashSet[String]].new(),
-        monomorphic_targets: HashMap[String, String].new(),
-        slot_bound_types: HashMap[u64, HashSet[String]].new(), override_masks: HashMap[String, HashSet[u64]].new(),
-        read_slots: HashSet[u64].create(), absent_reads: HashSet[i64].create(),
-        lexical_load_reads: HashSet[i64].create(), direct_call_targets: HashMap[i64, String].new(),
+        trait_bound_types: DomainMap[String, DomainSet[String]].new(),
+        monomorphic_targets: DomainMap[String, String].new(),
+        slot_bound_types: DomainMap[u64, DomainSet[String]].new(), override_masks: DomainMap[String, DomainSet[u64]].new(),
+        read_slots: DomainSet[u64].create(), absent_reads: DomainSet[i64].create(),
+        lexical_load_reads: DomainSet[i64].create(), direct_call_targets: DomainMap[i64, String].new(),
     }
     if !module.has_types { return out }
-    let functions = HashMap[String, LiaContextFacts].new()
+    let functions = DomainMap[String, LiaContextFacts].new()
     defer {
         for entry in functions { lia_context_facts_destroy(entry.value) }
         functions.drop()
     }
-    let slots = HashMap[u64, LiaDynSources].new()
+    let slots = DomainMap[u64, LiaDynSources].new()
     defer {
         // Type sets were transferred to out.slot_bound_types.
         for entry in slots { let dependencies = entry.value.slots; dependencies.drop() }
         slots.drop()
     }
-    let active = HashSet[i64].create()
+    let active = DomainSet[i64].create()
     defer active.drop()
     let mut has_main = false
     out.open_world = open_world
@@ -210,7 +212,7 @@ pub fn lia_analyze_context_devirt(module: LiaModule, open_world: bool,
         has_main = has_main || function.name == "main"
         let facts = lia_context_facts(module, function, out.trait_bound_types)
         let _old = functions.insert(function.name, facts)
-        let mask = HashSet[u64].create()
+        let mask = DomainSet[u64].create()
         let _old_mask = out.override_masks.insert(function.name, mask)
         out.has_local_mem_override = out.has_local_mem_override || facts.mem_override
         out.dyn_call_sites += facts.dyn_calls.len()
@@ -273,9 +275,9 @@ pub fn lia_analyze_context_devirt(module: LiaModule, open_world: bool,
     }
     if !out.closed_world && out.monomorphic_targets.is_empty() { return out }
 
-    let reachable = HashSet[String].create()
+    let reachable = DomainSet[String].create()
     defer reachable.drop()
-    let pending = Vec[String].new()
+    let pending = DomainVec[String].new()
     defer pending.drop()
     if out.closed_world { pending.push("main") }
     while !pending.is_empty() {
@@ -351,24 +353,24 @@ pub fn lia_tir_analysis_destroy(result: LiaTirAnalysis) {
 }
 
 // An empty explicit policy uses the policy for each root function's package.
-pub fn lia_analyze_manager_flow(module: LiaModule, policy: Vec[String]) -> LiaManagerReport {
-    let result = LiaManagerReport { edges: Vec[LiaMgrHoldEdge].new(), diagnostics: Vec[LiaDiagnostic].new() }
+pub fn lia_analyze_manager_flow(module: LiaModule, policy: DomainVec[String]) -> LiaManagerReport {
+    let result = LiaManagerReport { edges: DomainVec[LiaMgrHoldEdge].new(), diagnostics: DomainVec[LiaDiagnostic].new() }
     if !module.has_types { return result }
-    let active_policy = Vec[String].new()
+    let active_policy = DomainVec[String].new()
     defer active_policy.drop()
-    let origins = Vec[LiaOriginLink].new()
+    let origins = DomainVec[LiaOriginLink].new()
     defer origins.drop()
-    let fields = Vec[LiaFieldLink].new()
+    let fields = DomainVec[LiaFieldLink].new()
     defer fields.drop()
-    let calls = Vec[i64].new()
+    let calls = DomainVec[i64].new()
     defer calls.drop()
-    let functions = HashMap[String, i64].new()
+    let functions = DomainMap[String, i64].new()
     defer functions.drop()
-    let heap = HashMap[i64, LiaManagerValue].new()
+    let heap = DomainMap[i64, LiaManagerValue].new()
     defer heap.drop()
-    let reported = HashSet[String].create()
+    let reported = DomainSet[String].create()
     defer reported.drop()
-    let no_arguments = Vec[LiaManagerValue].new()
+    let no_arguments = DomainVec[LiaManagerValue].new()
     defer no_arguments.drop()
     let flow = LiaManagerFlow { module: module, policy: active_policy, report: result, origins: origins, fields: fields, calls: calls, functions: functions, heap: heap, reported: reported }
     for i in 0..module.functions.len() {
@@ -400,14 +402,14 @@ pub fn lia_analyze_manager_flow(module: LiaModule, policy: Vec[String]) -> LiaMa
     return result
 }
 
-pub fn lia_analyze(module: LiaModule, policy: Vec[String]) -> LiaTirAnalysis {
-    let cfgs = Vec[LiaTirFunction].new()
-    let last_use_vars = HashSet[String].create()
+pub fn lia_analyze(module: LiaModule, policy: DomainVec[String]) -> LiaTirAnalysis {
+    let cfgs = DomainVec[LiaTirFunction].new()
+    let last_use_vars = DomainSet[String].create()
     for function in module.functions {
-        let ops = Vec[i64].new()
+        let ops = DomainVec[i64].new()
         for i in 0..function.body.count { ops.push(i) }
-        let blocks = Vec[LiaTirBlock].new()
-        blocks.push(LiaTirBlock { id: 0, label: "entry", ops: ops, succs: Vec[i64].new() })
+        let blocks = DomainVec[LiaTirBlock].new()
+        blocks.push(LiaTirBlock { id: 0, label: "entry", ops: ops, succs: DomainVec[i64].new() })
         cfgs.push(LiaTirFunction { name: function.name, blocks: blocks })
         let reads = lia_analyze_last_uses(module, function)
         for id in reads {
@@ -436,7 +438,7 @@ pub fn lia_dump_ir(module: LiaModule) -> String {
     return out.finish()
 }
 
-pub fn lia_mgr_graph_json(edges: Vec[LiaMgrHoldEdge]) -> String {
+pub fn lia_mgr_graph_json(edges: DomainVec[LiaMgrHoldEdge]) -> String {
     let mut out = Buf.new()
     defer out.drop()
     out.append("{\"edges\":[")
@@ -452,7 +454,7 @@ pub fn lia_mgr_graph_json(edges: Vec[LiaMgrHoldEdge]) -> String {
     return out.finish()
 }
 
-pub fn lia_mgr_graph_dot(edges: Vec[LiaMgrHoldEdge]) -> String {
+pub fn lia_mgr_graph_dot(edges: DomainVec[LiaMgrHoldEdge]) -> String {
     let mut out = Buf.new()
     defer out.drop()
     out.append("digraph mgr_graph {\n")
@@ -464,7 +466,7 @@ pub fn lia_mgr_graph_dot(edges: Vec[LiaMgrHoldEdge]) -> String {
     return out.finish()
 }
 
-pub fn lia_mgr_graph_mermaid(edges: Vec[LiaMgrHoldEdge]) -> String {
+pub fn lia_mgr_graph_mermaid(edges: DomainVec[LiaMgrHoldEdge]) -> String {
     let mut out = Buf.new()
     defer out.drop()
     out.append("graph TD\n")
@@ -476,14 +478,14 @@ pub fn lia_mgr_graph_mermaid(edges: Vec[LiaMgrHoldEdge]) -> String {
 
 // Return one immediate dominator per block. Entry dominates itself;
 // unreachable blocks have -1 and do not contribute to a reachable join.
-pub fn lia_analyze_dominators(cfg: LiaCfg) -> Vec[i64] {
+pub fn lia_analyze_dominators(cfg: LiaCfg) -> DomainVec[i64] {
     let preds = lia_cfg_predecessors(cfg)
     defer lia_destroy_preds(preds)
     let order = lia_cfg_rpo(cfg)
     defer order.drop()
-    let rank = Vec[i64].new()
+    let rank = DomainVec[i64].new()
     defer rank.drop()
-    let idom = Vec[i64].new()
+    let idom = DomainVec[i64].new()
     for _ in 0..cfg.blocks.len() { idom.push(-1); rank.push(-1) }
     if order.is_empty() { return idom }
     for i in 0..order.len() { let _rank = rank.set(order.index_get(i), i) }
@@ -507,7 +509,7 @@ pub fn lia_analyze_dominators(cfg: LiaCfg) -> Vec[i64] {
     return idom
 }
 
-pub fn lia_dominates(idom: Vec[i64], dominator: i64, block_id: i64) -> bool {
+pub fn lia_dominates(idom: DomainVec[i64], dominator: i64, block_id: i64) -> bool {
     if block_id < 0 || block_id >= idom.len() || dominator < 0 { return false }
     let mut cursor = block_id
     while cursor >= 0 {
@@ -522,14 +524,14 @@ pub fn lia_dominates(idom: Vec[i64], dominator: i64, block_id: i64) -> bool {
 
 // Natural loops, as used for the inline budget. An irreducible SCC alone
 // does not make a loop without a dominating backedge header.
-pub fn lia_natural_loop_blocks(cfg: LiaCfg, idom: Vec[i64]) -> HashSet[i64] {
+pub fn lia_natural_loop_blocks(cfg: LiaCfg, idom: DomainVec[i64]) -> DomainSet[i64] {
     let preds = lia_cfg_predecessors(cfg)
     defer lia_destroy_preds(preds)
-    let pending = Vec[i64].new()
+    let pending = DomainVec[i64].new()
     defer pending.drop()
-    let seen = HashSet[i64].create()
+    let seen = DomainSet[i64].create()
     defer seen.drop()
-    let loops = HashSet[i64].create()
+    let loops = DomainSet[i64].create()
     for b in 0..cfg.blocks.len() {
         let edges = cfg.blocks.index_get(b).successors
         for i in edges.start..lia_end(edges) {
@@ -564,14 +566,14 @@ pub fn lia_liveness_destroy(result: LiaLiveness) {
 
 pub fn lia_analyze_liveness(cfg: LiaCfg) -> LiaLiveness {
     let out = LiaLiveness {
-        live_in: Vec[HashSet[i64]].new(), live_out: Vec[HashSet[i64]].new(),
-        across_suspend: HashMap[i64, HashSet[i64]].new(),
+        live_in: DomainVec[DomainSet[i64]].new(), live_out: DomainVec[DomainSet[i64]].new(),
+        across_suspend: DomainMap[i64, DomainSet[i64]].new(),
     }
     for _ in 0..cfg.blocks.len() {
-        out.live_in.push(HashSet[i64].create())
-        out.live_out.push(HashSet[i64].create())
+        out.live_in.push(DomainSet[i64].create())
+        out.live_out.push(DomainSet[i64].create())
     }
-    let live = HashSet[i64].create()
+    let live = DomainSet[i64].create()
     defer live.drop()
     let mut changed = true
     while changed {
@@ -609,9 +611,9 @@ pub fn lia_frame_layout_destroy(frame: LiaFrameLayout) {
 // The caller selects live-across values plus any mandatory spill storage.
 // LLVM CoroSplit can coalesce/reorder its own slots; its emitted allocation
 // constant is the source of frame evidence when LLVM owns the frame.
-pub fn lia_size_stack_frame(header: LiaLayout, values: Vec[LiaFrameValue]) -> Option[LiaFrameLayout] {
+pub fn lia_size_stack_frame(header: LiaLayout, values: DomainVec[LiaFrameValue]) -> Option[LiaFrameLayout] {
     if !lia_is_power_of_two(header.align) { return None }
-    let offsets = HashMap[i64, u64].new()
+    let offsets = DomainMap[i64, u64].new()
     let mut size = header.size
     let mut align = header.align
     for value in values {
@@ -634,8 +636,8 @@ pub fn lia_suspend_effects_destroy(effects: LiaSuspendEffects) {
     poll.drop()
 }
 
-pub fn lia_analyze_suspend_calls(functions: Vec[LiaSuspendFunction]) -> LiaSuspendEffects {
-    let out = LiaSuspendEffects { may_suspend: HashSet[String].create(), requires_poll: HashSet[String].create() }
+pub fn lia_analyze_suspend_calls(functions: DomainVec[LiaSuspendFunction]) -> LiaSuspendEffects {
+    let out = LiaSuspendEffects { may_suspend: DomainSet[String].create(), requires_poll: DomainSet[String].create() }
     for function in functions {
         if function.annotated {
             let _may = out.may_suspend.insert(function.name)
@@ -704,7 +706,7 @@ pub fn lia_tail_kind(must_tail: bool) -> LiaTailKind {
 
 // Apply in caller block/instruction order with an initial budget of 400.
 // The result is the O3 threshold bonus, and zero leaves LLVM's budget intact.
-pub fn lia_inline_bonus(site: LiaInlineSite, aggregates: Vec[u64], remaining: u64) -> u64 {
+pub fn lia_inline_bonus(site: LiaInlineSite, aggregates: DomainVec[u64], remaining: u64) -> u64 {
     if site.caller_opt_size || site.callee_opt_size || !site.exact_definition || site.interposable ||
        site.recursive || site.no_inline || site.must_tail || site.cold { return 0 }
     let mut bonus: u64 = 0
@@ -724,7 +726,7 @@ pub fn lia_inline_bonus(site: LiaInlineSite, aggregates: Vec[u64], remaining: u6
 // First eligible argument pair in call-operand order. A lowerer schedules
 // at most one call edge per callee and must preserve the selector correlation
 // (including undef/poison) when specializing it.
-pub fn lia_selected_aggregate_args(site: LiaInlineSite, args: Vec[LiaSelectArgument], variadic: bool,
+pub fn lia_selected_aggregate_args(site: LiaInlineSite, args: DomainVec[LiaSelectArgument], variadic: bool,
                                   operand_bundles: bool, callee_insts: i64,
                                   already_scheduled: bool) -> Option[LiaSelectedAggregate] {
     if !site.in_loop || site.caller_opt_size || site.callee_opt_size || !site.exact_definition ||

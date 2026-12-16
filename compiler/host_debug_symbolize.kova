@@ -7,7 +7,7 @@ import runtime_abi
 import host_platform
 import build_cas
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len, byte_slice, ends_with, find_byte_offset, starts_with}
 
 fn hdd_read_object(path: String) -> Result[HddObject, String] {
@@ -15,8 +15,8 @@ fn hdd_read_object(path: String) -> Result[HddObject, String] {
     defer fs.destroy()
     // Reserve a sentinel byte in the shared reader's limit arithmetic.
     let bytes = fs.read_bytes(host_path_basename(path), 9223372036854775806) catch { return Err(HDD_INVALID_OBJECT) }
-    let sections = Vec[HddSection].new()
-    let symbols = Vec[HddSymbolTable].new()
+    let sections = DomainVec[HddSection].new()
+    let symbols = DomainVec[HddSymbolTable].new()
     let magic = hdd_load(bytes, 0, 4, false)
     let parsed: Result[HddObject, String] = if magic == 0x464c457f { hdd_elf(bytes, sections, symbols) }
         else if magic == 0xfeedface || magic == 0xfeedfacf || magic == 0xcefaedfe || magic == 0xcffaedfe {
@@ -77,10 +77,10 @@ fn hdd_inline_frame(name: String, location: HddLineLocation) -> HddInlineFrame {
 }
 
 fn hdd_unit_frames(image: HddObject, reader: HddReader, info: HddSection, header: HddUnit,
-    target: u64, chain: Vec[HddInlineFrame]) -> Result[bool, String] {
-    let dies = Vec[HddDie].new()
-    let matches = Vec[bool].new()
-    let files = Vec[String].new()
+    target: u64, chain: DomainVec[HddInlineFrame]) -> Result[bool, String] {
+    let dies = DomainVec[HddDie].new()
+    let matches = DomainVec[bool].new()
+    let files = DomainVec[String].new()
     defer {
         dies.drop()
         matches.drop()
@@ -135,7 +135,7 @@ fn hdd_prepare_dwarf(image: HddObject) -> Result[void, String] {
     return Ok(void)
 }
 
-fn hdd_symbolize(image: HddObject, address: u64, chain: Vec[HddInlineFrame]) -> Result[void, String] {
+fn hdd_symbolize(image: HddObject, address: u64, chain: DomainVec[HddInlineFrame]) -> Result[void, String] {
     if image.sections.is_empty() { return Err("debug_info_missing") }
     try hdd_prepare_dwarf(image)
     if let Some(info) = hdd_find_section(image, ".debug_info") {
@@ -158,12 +158,12 @@ fn hdd_symbolize(image: HddObject, address: u64, chain: Vec[HddInlineFrame]) -> 
 
 // Resolve a link-time PC in a single native object. The caller owns the
 // returned vector. A frame with an empty file has no source location.
-pub fn hdd_symbolize_address(path: String, address: u64) -> Result[Vec[HddInlineFrame], String] {
+pub fn hdd_symbolize_address(path: String, address: u64) -> Result[DomainVec[HddInlineFrame], String] {
     let real = hdd_regular_path(path)
     if real == "" { return Err("symbol_file_missing") }
     let image = try hdd_read_object(real)
     defer hdd_destroy_object(image)
-    let chain = Vec[HddInlineFrame].new()
+    let chain = DomainVec[HddInlineFrame].new()
     hdd_symbolize(image, address, chain) catch error {
         chain.drop()
         return Err(error)
@@ -211,7 +211,7 @@ fn hdd_dsym_file(bundle: String, name: String) -> String {
     return host_path_join(host_path_join(bundle, "Contents/Resources/DWARF"), name)
 }
 
-fn hdd_symbol_candidates(store: String, module: String, id: String, paths: Vec[String]) {
+fn hdd_symbol_candidates(store: String, module: String, id: String, paths: DomainVec[String]) {
     if store == "" { return }
     let directory = unsafe { keel_rt_host_dir_open(store) }
     if directory == 0 {
@@ -243,7 +243,7 @@ fn hdd_symbol_image(store: String, image: HddImageRecord) -> HddSymbolLookup {
     if image.build_id == "" { return HddSymbolLookup { reason: "build_id_missing" } }
     let id = hdd_normalized_id(image.build_id)
     if id == "" { return HddSymbolLookup { reason: "invalid_build_id" } }
-    let paths = Vec[String].new()
+    let paths = DomainVec[String].new()
     defer paths.drop()
     hdd_symbol_candidates(store, host_path_basename(image.name), id, paths)
     let mut reason = "symbol_file_missing"
@@ -309,7 +309,7 @@ fn hdd_nullable_quote(out: i64, text: String, present: bool) {
     else { buf_push_str(out, "null") }
 }
 
-fn hdd_frame_chain(out: i64, chain: Vec[HddInlineFrame]) {
+fn hdd_frame_chain(out: i64, chain: DomainVec[HddInlineFrame]) {
     for i in 0..chain.len() {
         if i != 0 { buf_push_byte(out, 44) }
         let frame = chain.index_get(i)
@@ -323,7 +323,7 @@ fn hdd_frame_chain(out: i64, chain: Vec[HddInlineFrame]) {
     }
 }
 
-fn hdd_resolve_frame(symbol: HddSymbolLookup, address: u64, chain: Vec[HddInlineFrame]) -> String {
+fn hdd_resolve_frame(symbol: HddSymbolLookup, address: u64, chain: DomainVec[HddInlineFrame]) -> String {
     let Some(object) = symbol.object else { return symbol.reason }
     hdd_symbolize(object, address, chain) catch error {
         chain.clear()
@@ -335,9 +335,9 @@ fn hdd_resolve_frame(symbol: HddSymbolLookup, address: u64, chain: Vec[HddInline
     return "source_location_missing"
 }
 
-fn hdd_decode_frames(wire: Bytes, legacy: bool, images: Vec[HddImageRecord], store: String, kind: String,
+fn hdd_decode_frames(wire: Bytes, legacy: bool, images: DomainVec[HddImageRecord], store: String, kind: String,
     frames: i64, missing: i64) -> bool {
-    let cache = Vec[HddSymbolLookup].new()
+    let cache = DomainVec[HddSymbolLookup].new()
     defer {
         for cached in cache {
             if let Some(object) = cached.object { hdd_destroy_object(object) }
@@ -353,7 +353,7 @@ fn hdd_decode_frames(wire: Bytes, legacy: bool, images: Vec[HddImageRecord], sto
     let interrupted = !legacy && hdd_load(wire, 0, 4, false) == HDD_CRASH_MAGIC &&
         (kind == "SIGSEGV" || kind == "SIGBUS" || kind == "SIGILL" || kind == "SIGABRT")
     let mut incomplete = false
-    let chain = Vec[HddInlineFrame].new()
+    let chain = DomainVec[HddInlineFrame].new()
     defer chain.drop()
     for i in 0..count {
         chain.clear()
@@ -417,7 +417,7 @@ fn hdd_trap_summary(out: i64, wire: Bytes, kind: String, message: String) {
     buf_push_str(out, f",\"trap_kind\":{trap}" + "}")
 }
 
-fn hdd_crash_report(wire: Bytes, packet_kind: String, legacy: bool, trap: bool, images: Vec[HddImageRecord], store: String) -> String {
+fn hdd_crash_report(wire: Bytes, packet_kind: String, legacy: bool, trap: bool, images: DomainVec[HddImageRecord], store: String) -> String {
     let frames = buf_new()
     let missing = buf_new()
     let kind = hdd_cstr(wire, 48, 111)
@@ -474,7 +474,7 @@ pub fn hdd_decode_crash_bytes(wire: Bytes, symbols: String) -> String {
         (trap && (hdd_load(wire, 4740, 4, false) > 1 || hdd_load(wire, 4744, 4, false) > 1024)) {
         return hdd_crash_error(kind, "invalid_packet")
     }
-    let images = Vec[HddImageRecord].new()
+    let images = DomainVec[HddImageRecord].new()
     defer images.drop()
     for i in 0..builtin.lossy_to[i64](count) { images.push(hdd_read_image(wire, i)) }
     return hdd_crash_report(wire, kind, legacy, trap, images, symbols)

@@ -12,7 +12,7 @@ import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, host
 import build_options
 import build_dag
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import build_cas
 import std.process.{Cmd}
 import std.text.{replace_all, to_lower}
@@ -43,7 +43,7 @@ impl BuildCacheFs {
 
 pub struct FetchOptions { update: bool, offline: bool, }
 pub struct FetchGitSource { group: String, alias: String, url: String, selector: String, ref: String, }
-pub struct FetchManifest { manifest: BuildManifest, git_sources: Vec[FetchGitSource], }
+pub struct FetchManifest { manifest: BuildManifest, git_sources: DomainVec[FetchGitSource], }
 pub struct DependencySource {
     root: String, alias: String, package: String, manifest: BuildManifest,
     importer: String, requester: String = "",
@@ -99,7 +99,7 @@ pub fn fetch_commit_id(text: String) -> bool { return text.len() == 40 && manife
 pub fn fetch_normal_path(path: String) -> Result[String, String] {
     if !fetch_clean(path) || build_text_contains(path, "\\") || build_text_contains(path, ":") {
         return Err("invalid dependency path") }
-    let absolute = build_text_starts(path, "/"); let parts = Vec[String].new(); defer parts.drop()
+    let absolute = build_text_starts(path, "/"); let parts = DomainVec[String].new(); defer parts.drop()
     let mut start = 0; let mut i = 0
     while i <= path.len() {
         if i == path.len() || build_text_at(path, i) == 47 {
@@ -194,7 +194,7 @@ pub fn fetch_git_ref(selector: String, ref: String) -> Result[String, String] {
     return Ok((if selector == "tag" { "refs/tags/" } else { "refs/remotes/origin/" }) + ref)
 }
 fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir: String, git: bool,
-    files: Vec[String], depth: i64) -> Result[void, String] {
+    files: DomainVec[String], depth: i64) -> Result[void, String] {
     if depth > 128 { return Err("dependency directory nesting limit") }
     // Opening each directory first makes unreadable directories an error rather
     // than treating the legacy enumerator's empty result as an empty subtree.
@@ -230,7 +230,7 @@ fn fetch_package_digest(root: String, git: bool) -> Result[String, String] {
     let parent = host_path_dirname(real); let leaf = host_path_basename(real)
     let handle = unsafe { keel_fs_os_open(parent) }
     if handle == 0 { return Err("cannot enumerate dependency tree") }; defer { unsafe { keel_fs_os_destroy(handle) } }
-    let files = Vec[String].new(); defer files.drop(); try fetch_collect(real, fs, handle, leaf, ".", git, files, 0)
+    let files = DomainVec[String].new(); defer files.drop(); try fetch_collect(real, fs, handle, leaf, ".", git, files, 0)
     let mut has_manifest = false; let mut f = 0
     while f < files.len() {
         let file = files.index_get(f)
@@ -288,13 +288,13 @@ fn fetch_value(r: ManifestReader, depth: i64) -> Result[i64, String] {
     }
     return Err("unterminated fetch data")
 }
-fn fetch_source_for(sources: Vec[FetchGitSource], group: String, alias: String) -> Option[FetchGitSource] {
+fn fetch_source_for(sources: DomainVec[FetchGitSource], group: String, alias: String) -> Option[FetchGitSource] {
     let mut i = 0
     while i < sources.len() { let source = sources.index_get(i)
         if source.group == group && source.alias == alias { return Some(source) }; i += 1 }
     return None
 }
-fn fetch_restore(deps: Vec[ManifestDependency], sources: Vec[FetchGitSource], group: String) {
+fn fetch_restore(deps: DomainVec[ManifestDependency], sources: DomainVec[FetchGitSource], group: String) {
     let mut i = 0
     while i < deps.len() { let mut dep = deps.index_get(i)
         match fetch_source_for(sources, group, dep.alias) {
@@ -305,7 +305,7 @@ fn fetch_restore(deps: Vec[ManifestDependency], sources: Vec[FetchGitSource], gr
 pub fn parse_fetch_manifest(text: String) -> Result[FetchManifest, String] {
     let r = manifest_reader(text, "mod.kova"); defer manifest_reader_destroy(r)
     let id = try fetch_value(r, 0); try manifest_end(r); let root = try manifest_require(r, id, 0, "package record")
-    let sources = Vec[FetchGitSource].new(); let mut success = false; defer { if !success { sources.drop() } }
+    let sources = DomainVec[FetchGitSource].new(); let mut success = false; defer { if !success { sources.drop() } }
     let mut g = 0
     while g < root.keys.len() {
         let group = root.keys.index_get(g)
@@ -326,7 +326,7 @@ pub fn parse_fetch_manifest(text: String) -> Result[FetchManifest, String] {
                     let ref = if selector < 0 { "" } else { try manifest_text(r, node.children.index_get(selector)) }
                     if !fetch_clean(url) { return Err("empty or invalid Git source") }; let _ref = try fetch_git_ref(selection, ref)
                     sources.push(FetchGitSource { group: group, alias: items.keys.index_get(d), url: url, selector: selection, ref: ref })
-                    let keys = Vec[String].new(); let children = Vec[i64].new(); j = 0
+                    let keys = DomainVec[String].new(); let children = DomainVec[i64].new(); j = 0
                     while j < node.keys.len() {
                         if j != selector {
                             keys.push(if j == git { "path" } else { node.keys.index_get(j) })
@@ -348,13 +348,13 @@ pub fn fetch_manifest_destroy(value: FetchManifest) { build_manifest_destroy(val
 
 pub struct FetchLockEntry {
     name: String, version: String, hash: String, url: String, git_revision: String,
-    fingerprint: u64, lazy: bool, links_native: String, capabilities: Vec[String],
-    options: Vec[ManifestOption], dependencies: Vec[ManifestEntry],
+    fingerprint: u64, lazy: bool, links_native: String, capabilities: DomainVec[String],
+    options: DomainVec[ManifestOption], dependencies: DomainVec[ManifestEntry],
 }
-pub struct FetchLock { entries: Vec[FetchLockEntry], }
+pub struct FetchLock { entries: DomainVec[FetchLockEntry], }
 fn fetch_lock_entry_new() -> FetchLockEntry {
     return FetchLockEntry { name: "", version: "", hash: "", url: "", git_revision: "", fingerprint: 0, lazy: false,
-        links_native: "", capabilities: Vec[String].new(), options: Vec[ManifestOption].new(), dependencies: Vec[ManifestEntry].new() }
+        links_native: "", capabilities: DomainVec[String].new(), options: DomainVec[ManifestOption].new(), dependencies: DomainVec[ManifestEntry].new() }
 }
 fn fetch_lock_entry_destroy(entry: FetchLockEntry) { let caps = entry.capabilities; let options = entry.options; let deps = entry.dependencies; caps.drop(); options.drop(); deps.drop() }
 pub fn fetch_lock_destroy(lock: FetchLock) {
@@ -475,7 +475,7 @@ pub fn parse_fetch_lock(text: String) -> Result[FetchLock, String] {
     let canonical = if json { try build_canonical_json(text) } else { text }
     let r = manifest_reader(canonical, if json { "kova.lock" } else { "kova.lock literal" }); defer manifest_reader_destroy(r)
     let id = try fetch_value(r, 0); try manifest_end(r); let node = try manifest_require(r, id, 0, "lock object")
-    let lock = FetchLock { entries: Vec[FetchLockEntry].new() }; let mut success = false
+    let lock = FetchLock { entries: DomainVec[FetchLockEntry].new() }; let mut success = false
     defer { if !success { fetch_lock_destroy(lock) } }; let mut version = false; let mut packages = false; let mut i = 0
     while i < node.keys.len() { let key = node.keys.index_get(i); let child = node.children.index_get(i)
         if key == "lock_version" { version = (try manifest_require(r, child, 3, "lock version")).text == "1" }
@@ -493,7 +493,7 @@ pub fn parse_fetch_lock(text: String) -> Result[FetchLock, String] {
     }
     if !version || !packages { return Err("expected lock_version 1 and packages array") }; fetch_sort_entries(lock.entries); success = true; return Ok(lock)
 }
-fn fetch_sort_text(items: Vec[String]) {
+fn fetch_sort_text(items: DomainVec[String]) {
     let mut i = 1
     while i < items.len() { let value = items.index_get(i); let mut j = i
         while j > 0 && build_less(value, items.index_get(j - 1)) { items.set(j, items.index_get(j - 1)); j -= 1 }; items.set(j, value); i += 1 }
@@ -502,8 +502,8 @@ fn fetch_option_json(value: BuildOptionValue) -> String {
     return match value { BuildOptionValue.Bool(v) => if v { "true" } else { "false" }, BuildOptionValue.Integer(v) => f"{v}",
         BuildOptionValue.Text(v) => build_quote(v), BuildOptionValue.Tag(v) => "{\"enum\":" + build_quote(v) + "}" }
 }
-fn fetch_options_json(options: Vec[ManifestOption]) -> String {
-    let fields = Vec[String].new(); defer fields.drop(); let mut i = 0
+fn fetch_options_json(options: DomainVec[ManifestOption]) -> String {
+    let fields = DomainVec[String].new(); defer fields.drop(); let mut i = 0
     while i < options.len() { let option = options.index_get(i); fields.push(build_quote(option.name) + ":" + fetch_option_json(option.value)); i += 1 }
     fetch_sort_text(fields); let array = build_json_list(fields); return "{" + build_text_slice(array, 1, array.len() - 1) + "}"
 }
@@ -511,13 +511,13 @@ fn fetch_entry_less(a: FetchLockEntry, b: FetchLockEntry) -> bool {
     if a.name != b.name { return build_less(a.name, b.name) }; if a.fingerprint != b.fingerprint { return a.fingerprint < b.fingerprint }
     if a.version != b.version { return fetch_version_less(a.version, b.version) }; if a.url != b.url { return build_less(a.url, b.url) }; return build_less(a.hash, b.hash)
 }
-fn fetch_sort_entries(entries: Vec[FetchLockEntry]) {
+fn fetch_sort_entries(entries: DomainVec[FetchLockEntry]) {
     let mut i = 1
     while i < entries.len() { let entry = entries.index_get(i); let mut j = i
         while j > 0 && fetch_entry_less(entry, entries.index_get(j - 1)) { entries.set(j, entries.index_get(j - 1)); j -= 1 }; entries.set(j, entry); i += 1 }
 }
 pub fn serialize_fetch_lock(lock: FetchLock) -> String {
-    let entries = Vec[FetchLockEntry].new(); defer entries.drop(); let mut i = 0
+    let entries = DomainVec[FetchLockEntry].new(); defer entries.drop(); let mut i = 0
     while i < lock.entries.len() { let mut entry = lock.entries.index_get(i)
         match manifest_hash(entry.hash) { Some(hash) => { entry.hash = hash }, None => {} }
         entry = fetch_lock_source(entry) catch { entry }; entries.push(entry); i += 1
@@ -535,12 +535,12 @@ pub fn serialize_fetch_lock(lock: FetchLock) -> String {
         }
         if entry.git_revision != "" { build_buf_push_str(out, ",\"rev\":" + build_quote(entry.git_revision)) }
         if entry.links_native != "" { build_buf_push_str(out, ",\"links_native\":" + build_quote(entry.links_native)) }
-        let caps = Vec[String].new(); let mut j = 0
+        let caps = DomainVec[String].new(); let mut j = 0
         while j < entry.capabilities.len() { caps.push(entry.capabilities.index_get(j)); j += 1 }; fetch_sort_text(caps)
-        let quoted = Vec[String].new(); j = 0
+        let quoted = DomainVec[String].new(); j = 0
         while j < caps.len() { if j == 0 || caps.index_get(j) != caps.index_get(j - 1) { quoted.push(build_quote(caps.index_get(j))) }; j += 1 }
         build_buf_push_str(out, ",\"capabilities\":" + build_json_list(quoted) + ",\"options\":" + fetch_options_json(entry.options) + ",\"deps\":{")
-        quoted.drop(); caps.drop(); let deps = Vec[String].new(); j = 0
+        quoted.drop(); caps.drop(); let deps = DomainVec[String].new(); j = 0
         while j < entry.dependencies.len() { let dep = entry.dependencies.index_get(j); deps.push(build_quote(dep.name) + ":" + build_quote(dep.value)); j += 1 }; fetch_sort_text(deps)
         j = 0; while j < deps.len() { if j > 0 { build_buf_push_str(out, ",") }; build_buf_push_str(out, deps.index_get(j)); j += 1 }; deps.drop()
         build_buf_push_str(out, "}}"); i += 1
@@ -573,11 +573,11 @@ fn fetch_write_named_lock(root: String, name: String, lock: FetchLock) -> Result
 
 struct FetchState {
     root: String, cache: String, global: bool, options: FetchOptions, prior: FetchLock,
-    result: FetchLock, sources: Vec[DependencySource], visiting: Vec[String], selected: Vec[String], links: Vec[ManifestEntry],
+    result: FetchLock, sources: DomainVec[DependencySource], visiting: DomainVec[String], selected: DomainVec[String], links: DomainVec[ManifestEntry],
     load_manifest: Option[fn(String) -> Result[FetchManifest, String]] = None,
 }
-pub struct LoadedDependencySources { manifest: BuildManifest, sources: Vec[DependencySource], }
-pub fn dependency_sources_destroy(sources: Vec[DependencySource]) {
+pub struct LoadedDependencySources { manifest: BuildManifest, sources: DomainVec[DependencySource], }
+pub fn dependency_sources_destroy(sources: DomainVec[DependencySource]) {
     let mut i = 0; while i < sources.len() { let source = sources.index_get(i); build_manifest_destroy(source.manifest); i += 1 }; sources.drop()
 }
 pub fn loaded_dependency_sources_destroy(value: LoadedDependencySources) {
@@ -601,7 +601,7 @@ fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, hos
         selected.path
     } else { try build_cache_root_path(host_path_join(root, ".kova-cache")) }
     return Ok(FetchState { root: root, cache: cache, global: global, options: options, prior: prior,
-        result: FetchLock { entries: Vec[FetchLockEntry].new() }, sources: Vec[DependencySource].new(), visiting: Vec[String].new(), selected: Vec[String].new(), links: Vec[ManifestEntry].new() })
+        result: FetchLock { entries: DomainVec[FetchLockEntry].new() }, sources: DomainVec[DependencySource].new(), visiting: DomainVec[String].new(), selected: DomainVec[String].new(), links: DomainVec[ManifestEntry].new() })
 }
 fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
     let opened = BuildCacheFs.open(path) catch {
@@ -622,7 +622,7 @@ fn fetch_pin(state: FetchState, dep: ManifestDependency, url: String) -> Result[
     }; return Ok(found)
 }
 // Cmd passes individual, length-bearing argv entries; no shell is involved.
-fn fetch_git(args: Vec[String]) -> Result[String, String] {
+fn fetch_git(args: DomainVec[String]) -> Result[String, String] {
     let cmd = Cmd.new("git") catch { return Err("cannot create Git command") }
     let configured = cmd.arg("-c").arg("protocol.allow=never").arg("-c").arg("protocol.https.allow=always")
         .arg("-c").arg("protocol.file.allow=always").arg("-c").arg("core.autocrlf=false").arg("-c").arg("core.eol=lf")
@@ -657,7 +657,7 @@ fn fetch_seal_package(root: String) -> Result[void, String] {
     let parent = host_path_dirname(root); let leaf = host_path_basename(root)
     let handle = unsafe { keel_fs_os_open(parent) }
     if handle == 0 { return Err("cannot enumerate package to seal") }; defer { unsafe { keel_fs_os_destroy(handle) } }
-    let files = Vec[String].new(); defer files.drop(); try fetch_collect(root, fs, handle, leaf, ".", true, files, 0)
+    let files = DomainVec[String].new(); defer files.drop(); try fetch_collect(root, fs, handle, leaf, ".", true, files, 0)
     let mut i = 0
     while i < files.len() {
         if !fetch_seal_file(root + "/" + files.index_get(i)) { return Err("cannot seal package file: " + files.index_get(i)) }; i += 1
@@ -687,7 +687,7 @@ fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSo
         let drive = build_text_slice(path, 1, path.len())
         if fetch_host_os() == "windows" && has_drive_root(drive) { drive } else { path }
     } else { build_text_slice(url, 4, url.len()) }
-    let args = Vec[String].new(); defer args.drop()
+    let args = DomainVec[String].new(); defer args.drop()
     args.push("clone"); args.push("--quiet"); args.push("--no-checkout"); args.push("--no-local"); args.push("--template="); args.push("--"); args.push(remote); args.push(checkout)
     let _clone = try fetch_git(args); args.clear()
     let revision = match pin { Some(entry) => entry.git_revision, None => try fetch_git_ref(source.selector, source.ref) }
@@ -730,7 +730,7 @@ fn fetch_read_manifest(root: String) -> Result[FetchManifest, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open dependency manifest directory") }
     defer fs.destroy()
     let manifest = try parse_manifest(try fetch_read_text(fs, "mod.kova", 16777216))
-    let sources = Vec[FetchGitSource].new()
+    let sources = DomainVec[FetchGitSource].new()
     for group in ["deps", "build_deps", "dev_deps"] {
         let deps = if group == "deps" { manifest.deps } else if group == "build_deps" { manifest.build_deps } else { manifest.dev_deps }
         for dep in deps {
@@ -741,8 +741,8 @@ fn fetch_read_manifest(root: String) -> Result[FetchManifest, String] {
     }
     return Ok(FetchManifest { manifest: manifest, git_sources: sources })
 }
-fn fetch_options_copy(options: Vec[ManifestOption]) -> Vec[ManifestOption] {
-    let out = Vec[ManifestOption].new(); let mut i = 0
+fn fetch_options_copy(options: DomainVec[ManifestOption]) -> DomainVec[ManifestOption] {
+    let out = DomainVec[ManifestOption].new(); let mut i = 0
     while i < options.len() { out.push(options.index_get(i)); i += 1 }; return out
 }
 fn fetch_version_conflict(package: String, first: String, first_requester: String,
@@ -757,7 +757,7 @@ fn fetch_native_conflict(kind: String, name: String, left: String, right: String
     return "native pre-link conflict: " + kind + " `" + name + "` claimed by packages `" + first + "` and `" + second + "`"
 }
 
-fn fetch_claim_native_library(links: Vec[ManifestEntry], library: String, owner: String) -> Result[void, String] {
+fn fetch_claim_native_library(links: DomainVec[ManifestEntry], library: String, owner: String) -> Result[void, String] {
     if library == "" { return Ok(void) }
     let key = try fetch_native_library_key(library)
     for prior in links {
@@ -775,7 +775,7 @@ fn fetch_requester(manifest: BuildManifest, dep: ManifestDependency) -> String {
 }
 
 fn fetch_resolve_one(state: FetchState, declaring: String, domain: BuildManifest, importer: BuildManifest,
-    git_root: String, dep: ManifestDependency, selections: Vec[FetchGitSource], group: String) -> Result[String, String] {
+    git_root: String, dep: ManifestDependency, selections: DomainVec[FetchGitSource], group: String) -> Result[String, String] {
     let requester = fetch_requester(importer, dep)
     let mut entry = fetch_lock_entry_new(); let mut owned = true; defer { if owned { fetch_lock_entry_destroy(entry) } }
     entry.name = dep.package; entry.lazy = dep.lazy; let empty_options = entry.options; empty_options.drop(); entry.options = fetch_options_copy(dep.options)
@@ -856,13 +856,13 @@ fn fetch_resolve_one(state: FetchState, declaring: String, domain: BuildManifest
     }
     return Ok(package.version)
 }
-fn fetch_visit(state: FetchState, root: String, manifest: BuildManifest, sources: Vec[FetchGitSource], git_root: String) -> Result[Vec[ManifestEntry], String] {
+fn fetch_visit(state: FetchState, root: String, manifest: BuildManifest, sources: DomainVec[FetchGitSource], git_root: String) -> Result[DomainVec[ManifestEntry], String] {
     return fetch_visit_in_domain(state, root, manifest, sources, git_root, manifest)
 }
-fn fetch_visit_in_domain(state: FetchState, root: String, manifest: BuildManifest, sources: Vec[FetchGitSource],
-    git_root: String, domain: BuildManifest) -> Result[Vec[ManifestEntry], String] {
+fn fetch_visit_in_domain(state: FetchState, root: String, manifest: BuildManifest, sources: DomainVec[FetchGitSource],
+    git_root: String, domain: BuildManifest) -> Result[DomainVec[ManifestEntry], String] {
     if state.visiting.len() > 128 { return Err("dependency graph nesting limit") }
-    let deps = Vec[ManifestEntry].new(); let mut success = false; defer { if !success { deps.drop() } }
+    let deps = DomainVec[ManifestEntry].new(); let mut success = false; defer { if !success { deps.drop() } }
     state.visiting.push(root); defer { let _root = state.visiting.pop() }
     // A native library may have only one package identity in the closure.
     try fetch_claim_native_library(state.links, manifest.links_native, manifest.name)
@@ -900,7 +900,7 @@ fn fetch_prior(root: String) -> Result[FetchLock, String] {
 fn fetch_named_prior(root: String, name: String) -> Result[FetchLock, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open project directory") }; defer fs.destroy()
     if fs.exists(name) || fetch_path_exists(root + "/" + name) { return read_fetch_lock(root + "/" + name) }
-    return Ok(FetchLock { entries: Vec[FetchLockEntry].new() })
+    return Ok(FetchLock { entries: DomainVec[FetchLockEntry].new() })
 }
 pub fn fetch_dependencies(project: String, options: FetchOptions) -> Result[void, String] {
     if options.update && options.offline { return Err("--update and --offline cannot be combined") }
@@ -922,7 +922,7 @@ pub fn load_dependency_sources(project: String) -> Result[LoadedDependencySource
     let mut has_sources = false; let mut group = 0
     while group < 3 { let deps = if group == 0 { manifest.deps } else if group == 1 { manifest.build_deps } else { manifest.dev_deps }; let mut i = 0
         while i < deps.len() { let dep = deps.index_get(i); if dep.path != "" || dep.git != "" { has_sources = true }; i += 1 }; group += 1 }
-    if !has_sources { success = true; return Ok(LoadedDependencySources { manifest: manifest, sources: Vec[DependencySource].new() }) }
+    if !has_sources { success = true; return Ok(LoadedDependencySources { manifest: manifest, sources: DomainVec[DependencySource].new() }) }
     let prior = try read_fetch_lock(root + "/kova.lock"); defer fetch_lock_destroy(prior)
     let state = try fetch_state(root, FetchOptions { update: false, offline: true }, prior)
     let mut transfer = false

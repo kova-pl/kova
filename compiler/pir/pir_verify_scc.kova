@@ -4,7 +4,8 @@ import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import stage1.opt.scc_batch_switch.{scc_dependency_batches}
 import pir_grammar.{PIR_CALL, PIR_CALL_RESOLVED, PIR_STORE}
 import pir_model.{PirError, PirModule, PirReadPools, PIR_SYMBOL}
-import std.collections.{HashMap, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 
 pub const PIR_EFFECT_SUSPEND: u64 = 1
 pub const PIR_EFFECT_ALLOC: u64 = 2
@@ -35,10 +36,10 @@ pub fn pir_symbol(pools: PirReadPools, id: u32) -> Result[String, PirError] {
     return pir_text(pools, symbol.lo, symbol.hi)
 }
 
-pub fn pir_effect_index(module: PirModule) -> Result[HashMap[String, u64], PirError] {
+pub fn pir_effect_index(module: PirModule) -> Result[DomainMap[String, u64], PirError] {
     if !module.is_publishable() { return Err(PirError.InvalidRecord) }
     let pools = module.read_pools()
-    let effects = HashMap[String, u64].with_capacity(pools.pods.len())
+    let effects = DomainMap[String, u64].with_capacity(pools.pods.len())
     for pod in pools.pods {
         let symbol = pir_symbol(pools, pod.symbol_id) catch error {
             effects.drop()
@@ -65,8 +66,8 @@ fn pir_operation_effects(name: String) -> u64 {
 
 // Tarjan returns components in dependency order. Unmasked PIR call edges mean
 // every member reaches the union of the component's roots and outgoing effects.
-pub fn pir_scc_propagate(dependencies: Vec[Vec[i64]], masks: Vec[u64]) -> Result[void, PirError] {
-    let roots = Vec[i64].with_capacity(masks.len())
+pub fn pir_scc_propagate(dependencies: DomainVec[DomainVec[i64]], masks: DomainVec[u64]) -> Result[void, PirError] {
+    let roots = DomainVec[i64].with_capacity(masks.len())
     defer roots.drop()
     for i in 0..masks.len() { roots.push(i) }
     let components = scc_dependency_batches(dependencies, roots) catch { return Err(PirError.InvalidRecord) }
@@ -87,15 +88,15 @@ pub fn pir_scc_propagate(dependencies: Vec[Vec[i64]], masks: Vec[u64]) -> Result
 
 // Fill every pod before checking its contract. A rejected module remains
 // lowered so tooling cannot publish a partial set of successful bodies.
-pub fn pir_verify_scc(module: PirModule, contracts: Vec[PirEffectContract]) -> Result[Option[PirEffectViolation], PirError] {
+pub fn pir_verify_scc(module: PirModule, contracts: DomainVec[PirEffectContract]) -> Result[Option[PirEffectViolation], PirError] {
     module.mark_lowered()
     let mutable_pools = module.pools()
     let pools = mutable_pools.read()
-    let indices = HashMap[u32, i64].new()
-    let policies = HashMap[String, PirEffectContract].new()
-    let symbols = Vec[String].new()
-    let dependencies = Vec[Vec[i64]].new()
-    let masks = Vec[u64].new()
+    let indices = DomainMap[u32, i64].new()
+    let policies = DomainMap[String, PirEffectContract].new()
+    let symbols = DomainVec[String].new()
+    let dependencies = DomainVec[DomainVec[i64]].new()
+    let masks = DomainVec[u64].new()
     defer {
         for edges in dependencies { edges.drop() }
         indices.drop(); policies.drop(); symbols.drop(); dependencies.drop(); masks.drop()
@@ -111,12 +112,12 @@ pub fn pir_verify_scc(module: PirModule, contracts: Vec[PirEffectContract]) -> R
         let _prior = indices.insert(pod.symbol_id, i)
         symbols.push(try pir_symbol(pools, pod.symbol_id))
     }
-    let external_masks = HashMap[u32, u64].new()
+    let external_masks = DomainMap[u32, u64].new()
     defer external_masks.drop()
     for i in 0..pools.pods.len() {
         let pod = pools.pods.index_get(i)
         let symbol = symbols.index_get(i)
-        let edges = Vec[i64].new()
+        let edges = DomainVec[i64].new()
         dependencies.push(edges)
         let mut mask = (policies.get(symbol) ?? PirEffectContract { symbol: symbol }).roots
         let start = builtin.to[i64](pod.insts_start)

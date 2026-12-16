@@ -1,7 +1,9 @@
 package kova_stage1
 
 import llvm_kir_parse.{LkpModule, LkpOperand, LkpInst, lkp_display_type}
-import std.collections.{HashKey, HashMap, HashSet, Vec}
+import std.collections.{HashKey}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.fmt.{Buf, fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with}
 
@@ -125,42 +127,42 @@ pub struct LiaPolicy {
 pub struct LiaModule {
     pub package_name: String = "",
     pub has_types: bool = true,
-    pub nodes: Vec[LiaNode],
-    pub ids: Vec[i64],
-    pub names: Vec[String],
-    pub types: Vec[LiaType],
-    pub params: Vec[LiaParam],
-    pub functions: Vec[LiaFunction],
-    pub fields: Vec[LiaField],
-    pub arms: Vec[LiaArm],
-    pub pushes: Vec[LiaPush],
-    pub patterns: Vec[LiaPattern],
-    pub vtables: Vec[LiaVtable],
-    pub manager_policies: Vec[LiaPolicy],
+    pub nodes: DomainVec[LiaNode],
+    pub ids: DomainVec[i64],
+    pub names: DomainVec[String],
+    pub types: DomainVec[LiaType],
+    pub params: DomainVec[LiaParam],
+    pub functions: DomainVec[LiaFunction],
+    pub fields: DomainVec[LiaField],
+    pub arms: DomainVec[LiaArm],
+    pub pushes: DomainVec[LiaPush],
+    pub patterns: DomainVec[LiaPattern],
+    pub vtables: DomainVec[LiaVtable],
+    pub manager_policies: DomainVec[LiaPolicy],
 }
 
 fn lia_end(range: LiaRange) -> i64 { return range.start + range.count }
 
-fn lia_truncate[T](items: Vec[T], count: i64) {
+fn lia_truncate[T](items: DomainVec[T], count: i64) {
     while items.len() > count { let _removed = items.pop() }
 }
 
-fn lia_contains[T](items: Vec[T], value: T) -> bool {
+fn lia_contains[T](items: DomainVec[T], value: T) -> bool {
     for item in items { if item == value { return true } }
     return false
 }
 
-fn lia_add[T](items: Vec[T], value: T) -> bool {
+fn lia_add[T](items: DomainVec[T], value: T) -> bool {
     if lia_contains(items, value) { return false }
     items.push(value)
     return true
 }
 
-fn lia_append_ids(module: LiaModule, range: LiaRange, out: Vec[i64]) {
+fn lia_append_ids(module: LiaModule, range: LiaRange, out: DomainVec[i64]) {
     for i in range.start..lia_end(range) { out.push(module.ids.index_get(i)) }
 }
 
-fn lia_children(module: LiaModule, node: LiaNode, out: Vec[i64]) {
+fn lia_children(module: LiaModule, node: LiaNode, out: DomainVec[i64]) {
     match node.kind {
         .Assign | .New | .Index | .Try | .OrElse | .Catch | .While => {
             out.push(node.a)
@@ -216,7 +218,7 @@ fn lia_children(module: LiaModule, node: LiaNode, out: Vec[i64]) {
 
 struct LiaVisit { id: i64, looped: bool, deferred: bool, }
 
-fn lia_walk(module: LiaModule, id: i64, looped: bool, deferred: bool, path: Vec[i64], out: Vec[LiaVisit]) {
+fn lia_walk(module: LiaModule, id: i64, looped: bool, deferred: bool, path: DomainVec[i64], out: DomainVec[LiaVisit]) {
     if id < 0 { return }
     let node = module.nodes.index_get(id)
     let in_loop = looped || node.kind == LiaKind.While || node.kind == LiaKind.ForRange
@@ -228,7 +230,7 @@ fn lia_walk(module: LiaModule, id: i64, looped: bool, deferred: bool, path: Vec[
     lia_truncate(path, first)
 }
 
-pub struct LiaCleanupCaptures { pub locals: Vec[String], pub nodes: Vec[String], }
+pub struct LiaCleanupCaptures { pub locals: DomainVec[String], pub nodes: DomainVec[String], }
 
 struct LiaBinding {
     count: i64 = 0,
@@ -237,14 +239,14 @@ struct LiaBinding {
     statement: i64 = -1,
 }
 
-fn lia_bind_site(bindings: HashMap[String, LiaBinding], name: String, deferred: bool) {
+fn lia_bind_site(bindings: DomainMap[String, LiaBinding], name: String, deferred: bool) {
     let prior = bindings.get(name) ?? { LiaBinding {} }
     let _set = bindings.insert(name, LiaBinding {
         count: prior.count + 1, deferred: prior.deferred || deferred, ..prior
     })
 }
 
-fn lia_bind_names(module: LiaModule, bindings: HashMap[String, LiaBinding], names: LiaRange) {
+fn lia_bind_names(module: LiaModule, bindings: DomainMap[String, LiaBinding], names: LiaRange) {
     for i in names.start..lia_end(names) { lia_bind_site(bindings, module.names.index_get(i), false) }
 }
 
@@ -264,21 +266,21 @@ pub fn lia_context_slot_id(module: LiaModule, get: LiaNode) -> Option[u64] {
 }
 
 pub struct LiaContextSummary {
-    pub trait_bound_types: HashMap[String, HashSet[String]],
-    pub monomorphic_targets: HashMap[String, String],
+    pub trait_bound_types: DomainMap[String, DomainSet[String]],
+    pub monomorphic_targets: DomainMap[String, String],
     pub has_local_mem_override: bool = false,
     pub dyn_call_sites: i64 = 0,
     pub closed_world: bool = false,
     pub open_world: bool = false,
-    pub slot_bound_types: HashMap[u64, HashSet[String]],
-    pub override_masks: HashMap[String, HashSet[u64]],
-    pub read_slots: HashSet[u64],
-    pub absent_reads: HashSet[i64],
-    pub lexical_load_reads: HashSet[i64],
-    pub direct_call_targets: HashMap[i64, String],
+    pub slot_bound_types: DomainMap[u64, DomainSet[String]],
+    pub override_masks: DomainMap[String, DomainSet[u64]],
+    pub read_slots: DomainSet[u64],
+    pub absent_reads: DomainSet[i64],
+    pub lexical_load_reads: DomainSet[i64],
+    pub direct_call_targets: DomainMap[i64, String],
 }
 
-fn lia_set_union[T: HashKey](into: HashSet[T], from: HashSet[T]) -> bool {
+fn lia_set_union[T: HashKey](into: DomainSet[T], from: DomainSet[T]) -> bool {
     let mut changed = false
     for value in from { if into.insert(value) { changed = true } }
     return changed
@@ -286,22 +288,22 @@ fn lia_set_union[T: HashKey](into: HashSet[T], from: HashSet[T]) -> bool {
 
 struct LiaRead { site: i64, slot: u64, }
 struct LiaContextFacts {
-    initializers: HashMap[String, i64],
-    callees: HashSet[String],
-    pushes: Vec[LiaPush],
-    cleanup_pops: HashSet[u64],
-    reads: Vec[LiaRead],
-    dyn_calls: Vec[i64],
+    initializers: DomainMap[String, i64],
+    callees: DomainSet[String],
+    pushes: DomainVec[LiaPush],
+    cleanup_pops: DomainSet[u64],
+    reads: DomainVec[LiaRead],
+    dyn_calls: DomainVec[i64],
     mem_override: bool = false,
 }
 
-struct LiaDynSources { types: HashSet[String], slots: HashSet[u64], unknown: bool = false, }
+struct LiaDynSources { types: DomainSet[String], slots: DomainSet[u64], unknown: bool = false, }
 
 fn lia_tail(module: LiaModule, block: i64) -> i64 {
     return if block >= 0 { module.nodes.index_get(block).a } else { -1 }
 }
 
-fn lia_signature_type(module: LiaModule, id: i64, visited: HashSet[i64]) -> bool {
+fn lia_signature_type(module: LiaModule, id: i64, visited: DomainSet[i64]) -> bool {
     if id < 0 || id >= module.types.len() || !visited.insert(id) { return false }
     let ty = module.types.index_get(id)
     match ty.kind {
@@ -335,19 +337,19 @@ pub struct LiaDiagnostic {
     pub hint: String,
 }
 pub struct LiaManagerReport {
-    pub edges: Vec[LiaMgrHoldEdge],
-    pub diagnostics: Vec[LiaDiagnostic],
+    pub edges: DomainVec[LiaMgrHoldEdge],
+    pub diagnostics: DomainVec[LiaDiagnostic],
 }
 pub struct LiaTirBlock {
     pub id: i64,
     pub label: String,
-    pub ops: Vec[i64],
-    pub succs: Vec[i64],
+    pub ops: DomainVec[i64],
+    pub succs: DomainVec[i64],
 }
-pub struct LiaTirFunction { pub name: String, pub blocks: Vec[LiaTirBlock], }
+pub struct LiaTirFunction { pub name: String, pub blocks: DomainVec[LiaTirBlock], }
 pub struct LiaTirAnalysis {
-    pub cfgs: Vec[LiaTirFunction],
-    pub last_use_vars: HashSet[String],
+    pub cfgs: DomainVec[LiaTirFunction],
+    pub last_use_vars: DomainSet[String],
     pub managers: LiaManagerReport,
 }
 
@@ -371,19 +373,19 @@ struct LiaLocal { name: String, value: LiaManagerValue, }
 // each other's writes. Origins are stored newest first, fields in name order.
 struct LiaManagerFlow {
     module: LiaModule,
-    policy: Vec[String],
+    policy: DomainVec[String],
     report: LiaManagerReport,
-    origins: Vec[LiaOriginLink],
-    fields: Vec[LiaFieldLink],
-    calls: Vec[i64],
-    functions: HashMap[String, i64],
-    heap: HashMap[i64, LiaManagerValue],
-    reported: HashSet[String],
+    origins: DomainVec[LiaOriginLink],
+    fields: DomainVec[LiaFieldLink],
+    calls: DomainVec[i64],
+    functions: DomainMap[String, i64],
+    heap: DomainMap[i64, LiaManagerValue],
+    reported: DomainSet[String],
 }
 struct LiaManagerRun {
     function: i64,
-    locals: Vec[LiaLocal],
-    returned: Vec[LiaManagerValue],
+    locals: DomainVec[LiaLocal],
+    returned: DomainVec[LiaManagerValue],
     scope_start: i64 = 0,
     ambient: i64,
     parent_ambient: i64 = -1,
@@ -564,12 +566,12 @@ fn lia_role_equal(a: String, b: String) -> bool {
     return true
 }
 
-fn lia_named_role(policy: Vec[String], name: String) -> String {
+fn lia_named_role(policy: DomainVec[String], name: String) -> String {
     for role in policy { if lia_role_equal(role, name) { return role } }
     return ""
 }
 
-fn lia_role_rank(policy: Vec[String], name: String) -> i64 {
+fn lia_role_rank(policy: DomainVec[String], name: String) -> i64 {
     for i in 0..policy.len() { if policy.index_get(i) == name { return i } }
     return -1
 }
@@ -593,15 +595,15 @@ pub struct LiaCfgBlock {
 }
 pub struct LiaCfg {
     pub entry: i64 = 0,
-    pub blocks: Vec[LiaCfgBlock],
-    pub instructions: Vec[LiaCfgInstruction],
-    pub edges: Vec[LiaCfgEdge],
-    pub values: Vec[i64],
+    pub blocks: DomainVec[LiaCfgBlock],
+    pub instructions: DomainVec[LiaCfgInstruction],
+    pub edges: DomainVec[LiaCfgEdge],
+    pub values: DomainVec[i64],
 }
 
-fn lia_cfg_predecessors(cfg: LiaCfg) -> Vec[Vec[i64]] {
-    let preds = Vec[Vec[i64]].new()
-    for _ in 0..cfg.blocks.len() { preds.push(Vec[i64].new()) }
+fn lia_cfg_predecessors(cfg: LiaCfg) -> DomainVec[DomainVec[i64]] {
+    let preds = DomainVec[DomainVec[i64]].new()
+    for _ in 0..cfg.blocks.len() { preds.push(DomainVec[i64].new()) }
     for b in 0..cfg.blocks.len() {
         let edges = cfg.blocks.index_get(b).successors
         for i in edges.start..lia_end(edges) { preds.index_get(cfg.edges.index_get(i).target).push(b) }
@@ -609,17 +611,17 @@ fn lia_cfg_predecessors(cfg: LiaCfg) -> Vec[Vec[i64]] {
     return preds
 }
 
-fn lia_destroy_preds(preds: Vec[Vec[i64]]) {
+fn lia_destroy_preds(preds: DomainVec[DomainVec[i64]]) {
     for incoming in preds { incoming.drop() }
     preds.drop()
 }
 
-fn lia_cfg_rpo(cfg: LiaCfg) -> Vec[i64] {
-    let visited = HashSet[i64].create()
+fn lia_cfg_rpo(cfg: LiaCfg) -> DomainVec[i64] {
+    let visited = DomainSet[i64].create()
     defer visited.drop()
-    let stack = Vec[i64].new()
+    let stack = DomainVec[i64].new()
     defer stack.drop()
-    let order = Vec[i64].new()
+    let order = DomainVec[i64].new()
     if cfg.entry < 0 || cfg.entry >= cfg.blocks.len() { return order }
     stack.push(cfg.entry)
     while !stack.is_empty() {
@@ -641,7 +643,7 @@ fn lia_cfg_rpo(cfg: LiaCfg) -> Vec[i64] {
     return order
 }
 
-fn lia_dom_intersect(idom: Vec[i64], rank: Vec[i64], a: i64, b: i64) -> i64 {
+fn lia_dom_intersect(idom: DomainVec[i64], rank: DomainVec[i64], a: i64, b: i64) -> i64 {
     let mut lhs = a
     let mut rhs = b
     while lhs != rhs {
@@ -652,23 +654,23 @@ fn lia_dom_intersect(idom: Vec[i64], rank: Vec[i64], a: i64, b: i64) -> i64 {
 }
 
 pub struct LiaLiveness {
-    pub live_in: Vec[HashSet[i64]],
-    pub live_out: Vec[HashSet[i64]],
-    pub across_suspend: HashMap[i64, HashSet[i64]], // keyed by instruction ID
+    pub live_in: DomainVec[DomainSet[i64]],
+    pub live_out: DomainVec[DomainSet[i64]],
+    pub across_suspend: DomainMap[i64, DomainSet[i64]], // keyed by instruction ID
 }
 
-fn lia_add_values(cfg: LiaCfg, set: HashSet[i64], range: LiaRange) {
+fn lia_add_values(cfg: LiaCfg, set: DomainSet[i64], range: LiaRange) {
     for i in range.start..lia_end(range) { let _added = set.insert(cfg.values.index_get(i)) }
 }
 
-fn lia_live_transfer(cfg: LiaCfg, block: LiaCfgBlock, live: HashSet[i64], out: LiaLiveness, capture: bool) {
+fn lia_live_transfer(cfg: LiaCfg, block: LiaCfgBlock, live: DomainSet[i64], out: LiaLiveness, capture: bool) {
     let mut i = lia_end(block.instructions)
     while i > block.instructions.start {
         i -= 1
         let inst = cfg.instructions.index_get(i)
         if inst.defines >= 0 { let _killed = live.remove(inst.defines) }
         if capture && inst.suspends {
-            let across = HashSet[i64].create()
+            let across = DomainSet[i64].create()
             let _copied = lia_set_union(across, live)
             let _stored = out.across_suspend.insert(i, across)
         }
@@ -681,7 +683,7 @@ pub struct LiaFrameValue { pub value: i64, pub layout: LiaLayout, }
 pub struct LiaFrameLayout {
     pub size: u64,
     pub align: u64,
-    pub offsets: HashMap[i64, u64],
+    pub offsets: DomainMap[i64, u64],
 }
 
 fn lia_is_power_of_two(value: u64) -> bool { return value > 0 && (value & (value - 1)) == 0 }
@@ -699,9 +701,9 @@ pub struct LiaSuspendFunction {
     pub name: String,
     pub is_declaration: bool = false,
     pub annotated: bool = false,
-    pub callees: Vec[String], // direct names after resolving pointer casts
+    pub callees: DomainVec[String], // direct names after resolving pointer casts
 }
-pub struct LiaSuspendEffects { pub may_suspend: HashSet[String], pub requires_poll: HashSet[String], }
+pub struct LiaSuspendEffects { pub may_suspend: DomainSet[String], pub requires_poll: DomainSet[String], }
 
 pub enum LiaParamOwnership { NoneKnown, Exclusive, SharedReadOnly, SliceExclusive, SliceSharedReadOnly, }
 pub struct LiaMvsParam {

@@ -22,7 +22,7 @@ import lexer
 import kinds
 import state
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.mem.{ByteSize, ArenaMgr}
@@ -31,10 +31,10 @@ import std.text.{split_vec, replace_all, trim, ends_with}
 
 struct HpsTimingSpan { name: String, category: String, start: i64, duration: i64, }
 
-pub struct HostBuildTimings { spans: Vec[HpsTimingSpan], }
+pub struct HostBuildTimings { spans: DomainVec[HpsTimingSpan], }
 
 pub fn host_begin_build_timings() -> HostBuildTimings {
-    return HostBuildTimings { spans: Vec[HpsTimingSpan].new() }
+    return HostBuildTimings { spans: DomainVec[HpsTimingSpan].new() }
 }
 
 pub fn host_close_build_timings(timings: HostBuildTimings) { timings.spans.drop() }
@@ -186,14 +186,14 @@ pub fn host_link_release_kir(kir: String, output: String, object: String,
 
 struct HpsJsonField { key: String, value: String, }
 
-fn hps_json_find(fields: Vec[HpsJsonField], key: String) -> String {
+fn hps_json_find(fields: DomainVec[HpsJsonField], key: String) -> String {
     for entry in fields {
         if entry.key == key { return entry.value }
     }
     return ""
 }
 
-fn hps_json_fields(text: String, fields: Vec[HpsJsonField]) -> Result[void, JsonDecodeErr] {
+fn hps_json_fields(text: String, fields: DomainVec[HpsJsonField]) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(text)
     try cursor.expect_object_start()
     while true {
@@ -204,7 +204,7 @@ fn hps_json_fields(text: String, fields: Vec[HpsJsonField]) -> Result[void, Json
     return cursor.expect_eof()
 }
 
-fn hps_json_items(text: String, items: Vec[String]) -> Result[void, JsonDecodeErr] {
+fn hps_json_items(text: String, items: DomainVec[String]) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(text)
     try cursor.expect_array_start()
     while try cursor.next_array_elem() { items.push(try cursor.read_raw_value()) }
@@ -225,7 +225,7 @@ fn hps_worker_string(raw: String, name: String) -> Result[String, String] {
     return Ok(value)
 }
 
-fn hps_worker_option(fields: Vec[HpsJsonField], name: String) -> Result[String, String] {
+fn hps_worker_option(fields: DomainVec[HpsJsonField], name: String) -> Result[String, String] {
     let raw = hps_json_find(fields, name)
     return if raw == "" { Ok("") } else { hps_worker_string(raw, name) }
 }
@@ -249,12 +249,12 @@ pub struct HostAnalysisRequest {
     filter: String,
     output: String,
     overlay: i64,
-    changed: Vec[String],
+    changed: DomainVec[String],
 }
 
 pub struct HostAnalysisResult { document: String, diagnostics: String, }
 
-fn hps_worker_request(fields: Vec[HpsJsonField], changed: Vec[String]) -> Result[HostAnalysisRequest, String] {
+fn hps_worker_request(fields: DomainVec[HpsJsonField], changed: DomainVec[String]) -> Result[HostAnalysisRequest, String] {
     let entry = try hps_worker_path(try hps_worker_option(fields, "entry"), "entry")
     if hps_is_dir(entry) { return Err("entry must be a source file") }
     let requested_root = try hps_worker_option(fields, "project_root")
@@ -273,7 +273,7 @@ fn hps_worker_request(fields: Vec[HpsJsonField], changed: Vec[String]) -> Result
     let overlay = host_overlay_new()
     let raw_overlays = hps_json_find(fields, "overlays")
     if raw_overlays != "" {
-        let files = Vec[HpsJsonField].new()
+        let files = DomainVec[HpsJsonField].new()
         defer files.drop()
         hps_json_fields(raw_overlays, files) catch { return Err("overlays must be an object") }
         for file in files {
@@ -285,7 +285,7 @@ fn hps_worker_request(fields: Vec[HpsJsonField], changed: Vec[String]) -> Result
     }
     let raw_changed = hps_json_find(fields, "changed")
     if raw_changed != "" {
-        let items = Vec[String].new()
+        let items = DomainVec[String].new()
         defer items.drop()
         hps_json_items(raw_changed, items) catch { return Err("changed must be an array") }
         for item in items {
@@ -301,9 +301,9 @@ fn hps_worker_failure(error: String, diagnostics: String) -> String {
         ",\"diagnostics\":" + (if diagnostics == "" { "[]" } else { diagnostics })
 }
 
-fn hps_worker_check(fields: Vec[HpsJsonField], analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> Result[String, String] {
+fn hps_worker_check(fields: DomainVec[HpsJsonField], analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> Result[String, String] {
     let start = unsafe { keel_monotonic_now_ns() }
-    let changed = Vec[String].new()
+    let changed = DomainVec[String].new()
     defer changed.drop()
     let request = try hps_worker_request(fields, changed)
     let result = try analyze(request)
@@ -335,7 +335,7 @@ fn hps_worker_check(fields: Vec[HpsJsonField], analyze: fn(HostAnalysisRequest) 
 }
 
 fn hps_worker_line(line: String, analyze: fn(HostAnalysisRequest) -> Result[HostAnalysisResult, String]) -> i64 {
-    let fields = Vec[HpsJsonField].new()
+    let fields = DomainVec[HpsJsonField].new()
     defer fields.drop()
     let cursor = JsonCursor.create(line)
     cursor.skip_ws()
@@ -422,11 +422,11 @@ pub fn host_run_analysis_worker(analyze: fn(HostAnalysisRequest) -> Result[HostA
     return 0
 }
 
-fn hps_has(values: Vec[String], value: String) -> bool {
+fn hps_has(values: DomainVec[String], value: String) -> bool {
     for item in values { if item == value { return true } }
     return false
 }
 
-fn hps_add(values: Vec[String], value: String) {
+fn hps_add(values: DomainVec[String], value: String) {
     if !hps_has(values, value) { values.push(value) }
 }

@@ -9,7 +9,8 @@ import hir_facts.fact_query
 import state
 import runtime_abi
 import driver_tool_inputs
-import std.collections.{HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
 
 const LINT_FLOW_STMT: i64 = 20
 const LINT_FLOW_WRITE: i64 = 21
@@ -75,8 +76,8 @@ fn hir_lint_local(input_scope: InputScope, decl_scope: DeclScope, frame_scope: F
 // detached defer regions before KIR inlines their cleanup code.
 fn lint_project_cfg(graph: i64) -> HirCfg {
     let cfg = HirCfg {
-        entry: HirBlockId { slot: 0 }, blocks: Vec[HirCfgBlock].new(),
-        scopes: Vec[HirCfgScope].new(), loans: Vec[HirCfgLoan].new(), using_stmts: Vec[HirStmtId].new(),
+        entry: HirBlockId { slot: 0 }, blocks: DomainVec[HirCfgBlock].new(),
+        scopes: DomainVec[HirCfgScope].new(), loans: DomainVec[HirCfgLoan].new(), using_stmts: DomainVec[HirStmtId].new(),
     }
     cfg.scopes.push(HirCfgScope { parent: -1, stmt: HirStmtId { slot: -1 }, depth: 0, island_depth: 0 })
     let nodes = ivec_get(graph, 0)
@@ -132,9 +133,9 @@ fn lint_destroy_cfg(cfg: HirCfg) {
     using_stmts.drop()
 }
 
-fn lint_cfg_reachable(cfg: HirCfg) -> HashSet[i64] {
-    let seen = HashSet[i64].create()
-    let queue = Vec[i64].new()
+fn lint_cfg_reachable(cfg: HirCfg) -> DomainSet[i64] {
+    let seen = DomainSet[i64].create()
+    let queue = DomainVec[i64].new()
     defer queue.drop()
     queue.push(cfg.entry.slot)
     let _entry = seen.insert(cfg.entry.slot)
@@ -155,7 +156,7 @@ fn lint_cfg_reachable(cfg: HirCfg) -> HashSet[i64] {
     return seen
 }
 
-fn lint_check_reachability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], cfg: HirCfg, seen: HashSet[i64]) {
+fn lint_check_reachability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], cfg: HirCfg, seen: DomainSet[i64]) {
     let mut covered = -1
     let mut dead = false
     for index in 0..cfg.blocks.len() {
@@ -176,10 +177,10 @@ fn lint_check_reachability(input_scope: InputScope, decl_scope: DeclScope, frame
 struct LintResourceFlow {
     cfg: HirCfg,
     binding: i64,
-    stray: Vec[i64],
+    stray: DomainVec[i64],
 }
 
-fn lint_resource_enqueue(seen: HashSet[i64], queue: Vec[i64], block: i64, state: i64) {
+fn lint_resource_enqueue(seen: DomainSet[i64], queue: DomainVec[i64], block: i64, state: i64) {
     let key = block * 2 + state
     if seen.insert(key) { queue.push(key) }
 }
@@ -188,8 +189,8 @@ fn lint_resource_enqueue(seen: HashSet[i64], queue: Vec[i64], block: i64, state:
 // already released or transferred it. The cleanup call applies its own CFG
 // before continuing to the scope exit. State 1 means the resource is live.
 fn lint_resource_region(flow: LintResourceFlow, entry: i64, stop: i64, initial: i64) -> i64 {
-    let seen = HashSet[i64].create()
-    let queue = Vec[i64].new()
+    let seen = DomainSet[i64].create()
+    let queue = DomainVec[i64].new()
     defer { seen.drop(); queue.drop() }
     lint_resource_enqueue(seen, queue, entry, initial)
     let mut exit_states = 0
@@ -228,10 +229,10 @@ fn lint_releases_resource(op: HirCfgOp, binding: i64) -> bool {
         op.use_kind == 2 || op.use_kind == 4)
 }
 
-fn lint_cleanup_after_try(flow: LintResourceFlow, reachable: HashSet[i64], pos: i64) -> bool {
-    let seen = HashSet[i64].create()
-    let queue = Vec[i64].new()
-    let exits = Vec[i64].new()
+fn lint_cleanup_after_try(flow: LintResourceFlow, reachable: DomainSet[i64], pos: i64) -> bool {
+    let seen = DomainSet[i64].create()
+    let queue = DomainVec[i64].new()
+    let exits = DomainVec[i64].new()
     defer { seen.drop(); queue.drop(); exits.drop() }
     let probe = LintResourceFlow { cfg: flow.cfg, binding: flow.binding, stray: exits }
     for index in 0..flow.cfg.blocks.len() {
@@ -265,9 +266,9 @@ fn lint_cleanup_after_try(flow: LintResourceFlow, reachable: HashSet[i64], pos: 
     return false
 }
 
-fn lint_check_resource(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], cfg: HirCfg, seen: HashSet[i64], local: HirBinding) {
+fn lint_check_resource(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], cfg: HirCfg, seen: DomainSet[i64], local: HirBinding) {
     if local.is_param { return }
-    let stray = Vec[i64].new()
+    let stray = DomainVec[i64].new()
     defer stray.drop()
     let flow = LintResourceFlow { cfg: cfg, binding: local.span_pos, stray: stray }
     let _exit = lint_resource_region(flow, cfg.entry.slot, -1, 0)
@@ -282,7 +283,7 @@ fn lint_check_resource(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     }
 }
 
-fn lint_check_mutability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: Vec[DriverToolDiagnostic], local: HirBinding, writes: HashSet[i64]) {
+fn lint_check_mutability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], local: HirBinding, writes: DomainSet[i64]) {
     let pos = local.span_pos
     if !local.is_mut || local.is_param || local.is_mut_self || writes.contains(pos) || pos <= 0 ||
         token_text(token_buffer_of(input_scope), pos - 1) != "mut" || token_text(token_buffer_of(input_scope), pos - 2) != "let" { return }
@@ -309,7 +310,7 @@ fn hir_lint_finish_flow(input_scope: InputScope, decl_scope: DeclScope, frame_sc
     defer seen.drop()
     lint_check_reachability(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, cfg, seen)
     lint_check_string_growth(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, graph, cfg, seen)
-    let writes = HashSet[i64].create()
+    let writes = DomainSet[i64].create()
     defer writes.drop()
     for block in cfg.blocks {
         for op in block.ops {

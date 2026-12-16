@@ -13,7 +13,8 @@ import host_platform
 import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import dev_cache.macho_adhoc_codesign
 import std.bytes.{Bytes}
-import std.collections.{Vec, HashMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.process.{Cmd}
 import std.crypto.{blake3_hex}
 import std.text.{starts_with}
@@ -99,7 +100,7 @@ fn mhp_layout(image: Bytes, file_type: i64) -> Result[MhpLayout, i64] {
     return Ok(layout)
 }
 
-fn mhp_symbols(image: Bytes, layout: MhpLayout, symbols: Vec[MhpSymbol]) -> bool {
+fn mhp_symbols(image: Bytes, layout: MhpLayout, symbols: DomainVec[MhpSymbol]) -> bool {
     for i in 0..layout.symbol_count {
         let pos = layout.symbols + i * 16
         let kind = mhp_le(image, pos + 4, 1)
@@ -139,7 +140,7 @@ fn mhp_wide_move(old: u32, changed: u32) -> bool {
         ((old ^ changed) & 0xffe0001f) == 0
 }
 
-fn mhp_relocations(object: Bytes, layout: MhpLayout, words: HashMap[i64, bool]) -> bool {
+fn mhp_relocations(object: Bytes, layout: MhpLayout, words: DomainMap[i64, bool]) -> bool {
     for i in 0..layout.reloc_count {
         let pos = layout.reloc + i * 8
         let at = mhp_le(object, pos, 4)
@@ -153,7 +154,7 @@ fn mhp_relocations(object: Bytes, layout: MhpLayout, words: HashMap[i64, bool]) 
 }
 
 fn mhp_plan(old: Bytes, current: Bytes, image: Bytes, cd: ParsedMachoCodeDir,
-    edits: Vec[MachoCodeEdit]) -> Result[void, i64] {
+    edits: DomainVec[MachoCodeEdit]) -> Result[void, i64] {
     let obj = try mhp_layout(old, 1) // MH_OBJECT
     let end = obj.text + obj.text_size
     if old.len() != current.len() || !mhp_range_eq(old, current, 0, obj.text) ||
@@ -162,10 +163,10 @@ fn mhp_plan(old: Bytes, current: Bytes, image: Bytes, cd: ParsedMachoCodeDir,
 
     let linked = try mhp_layout(image, MH_EXECUTE)
     if linked.text + linked.text_size > cd.code_limit { return Err(MHP_GEOMETRY) }
-    let before = Vec[MhpSymbol].new()
-    let after = Vec[MhpSymbol].new()
-    let relocated = HashMap[i64, bool].new()
-    let names = HashMap[String, i64].new()
+    let before = DomainVec[MhpSymbol].new()
+    let after = DomainVec[MhpSymbol].new()
+    let relocated = DomainMap[i64, bool].new()
+    let names = DomainMap[String, i64].new()
     defer before.drop()
     defer after.drop()
     defer relocated.drop()
@@ -215,7 +216,7 @@ extern "C" fn keel_host_sha256(data: *const u8, length: u32, output: *mut u8) ->
 
 @cfg(target_os: "macos", target_arch: "aarch64")
 fn mhp_write_stage(file: String, image: Bytes, cd: ParsedMachoCodeDir, live: InputFileStamp,
-    staged: InputFileStamp, edits: Vec[MachoCodeEdit]) -> Result[i64, i64] {
+    staged: InputFileStamp, edits: DomainVec[MachoCodeEdit]) -> Result[i64, i64] {
     let handle = unsafe { fopen(file, "r+b") }
     if handle == 0 { return Err(MHP_VERIFY) }
     defer { let _ = unsafe { fclose(handle) } }
@@ -243,7 +244,7 @@ fn mhp_update(output: String, expected: String, old: Bytes, current: Bytes) -> R
     let cd = parse_macho_arm64_codedir_bytes(image)
     if !cd.valid { return Err(cd.fallback_reason) }
     if mhp_stamp(live) != expected || unsafe { keel_rt_host_executable_access(output) } != 0 { return Err(MHP_VERIFY) }
-    let edits = Vec[MachoCodeEdit].new()
+    let edits = DomainVec[MachoCodeEdit].new()
     defer edits.drop()
     try mhp_plan(old, current, image, cd, edits)
     if edits.is_empty() { return Ok(MhpResult { pages: 0, page_shift: cd.page_shift, slots: cd.n_code_slots }) }

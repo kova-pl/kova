@@ -17,7 +17,8 @@ import llvm_kir_types.{KirGeneratedToken, kir_generated_tokens}
 import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_frontend_pass_stamp}
 import dev_cache.shm_zero_copy_comptime.{SHM_COMPTIME_FILE_HEADER, shm_encode_comptime_file, shm_comptime_file_payload}
 import std.bytes.{Bytes}
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
 import std.json.{JsonBuilder}
 import std.fmt.{Buf}
@@ -27,9 +28,9 @@ import host_frontend_cache_inputs
 
 struct HfcPackage {
     name: String,
-    files: Vec[String],
-    dependencies: Vec[String],
-    functions: Vec[String],
+    files: DomainVec[String],
+    dependencies: DomainVec[String],
+    functions: DomainVec[String],
     imports: String,
     surface: String,
     projection: String,
@@ -38,16 +39,16 @@ struct HfcPackage {
     has_main: bool,
 }
 struct HfcEntry {
-    files: Vec[HfcFile],
-    loaded: Vec[String],
-    packages: Vec[HfcPackage],
-    shadowed: Vec[String],
+    files: DomainVec[HfcFile],
+    loaded: DomainVec[String],
+    packages: DomainVec[HfcPackage],
+    shadowed: DomainVec[String],
     kir: String,
     patchable: bool,
 }
 struct HfcPatch { file: HfcFile, package_index: i64, }
 
-fn hfc_destroy_packages(packages: Vec[HfcPackage]) {
+fn hfc_destroy_packages(packages: DomainVec[HfcPackage]) {
     for pkg in packages {
         let files = pkg.files
         let functions = pkg.functions
@@ -70,11 +71,11 @@ fn hfc_destroy_entry(entry: HfcEntry) {
     shadowed.drop()
 }
 
-fn hfc_json_strings(json: String) -> Result[Vec[String], String] {
+fn hfc_json_strings(json: String) -> Result[DomainVec[String], String] {
     let reader = BuildJsonCursor.create(json)
     defer reader.close()
     try reader.expect_array_start()
-    let values = Vec[String].new()
+    let values = DomainVec[String].new()
     let mut success = false
     defer { if !success { values.drop() } }
     while try reader.next_array_elem() { values.push(try reader.read_string()) }
@@ -83,7 +84,7 @@ fn hfc_json_strings(json: String) -> Result[Vec[String], String] {
     return Ok(values)
 }
 
-fn hfc_json_write_strings(mut writer: JsonBuilder, field: String, values: Vec[String]) {
+fn hfc_json_write_strings(mut writer: JsonBuilder, field: String, values: DomainVec[String]) {
     writer.begin_field_array(field)
     for value in values { writer.elem_str(value) }
     writer.end_array()
@@ -150,7 +151,7 @@ fn hfc_render_entry(key: String, digest: String, entry: HfcEntry) -> String {
     return writer.finish()
 }
 
-fn hfc_entry_key(environment: String, files: Vec[HfcFile]) -> String {
+fn hfc_entry_key(environment: String, files: DomainVec[HfcFile]) -> String {
     let material = build_buf_new()
     build_buf_push_str(material, "keel.frontend.entry.v3\n" + environment + "\n")
     hfc_hash_files(material, files)
@@ -205,9 +206,9 @@ fn hfc_publish_check(fs: BuildCacheFs, slot: String, report: String) -> Result[v
 
 struct HfcKirSegment { name: String, start: i64, end: i64, }
 struct HfcKir {
-    lines: Vec[String],
-    segments: Vec[HfcKirSegment],
-    blocks: HashMap[String, i64],
+    lines: DomainVec[String],
+    segments: DomainVec[HfcKirSegment],
+    blocks: DomainMap[String, i64],
 }
 
 fn hfc_destroy_kir(kir: HfcKir) {
@@ -228,8 +229,8 @@ fn hfc_kir_name(line: String, start: i64) -> String {
 fn hfc_parse_kir(text: String) -> Result[HfcKir, String] {
     let lines = split_vec(text, "\n")
     if ends_with(text, "\n") { let _trailing = lines.pop() }
-    let segments = Vec[HfcKirSegment].new()
-    let blocks = HashMap[String, i64].new()
+    let segments = DomainVec[HfcKirSegment].new()
+    let blocks = DomainMap[String, i64].new()
     let kir = HfcKir { lines: lines, segments: segments, blocks: blocks }
     let mut success = false
     defer { if !success { hfc_destroy_kir(kir) } }
@@ -264,7 +265,7 @@ fn hfc_parse_kir(text: String) -> Result[HfcKir, String] {
 }
 
 fn hfc_collect_tokens(kir: HfcKir, segment: HfcKirSegment, prefix: String,
-                      names: Vec[String], seen: HashSet[String], tokens: Vec[KirGeneratedToken]) {
+                      names: DomainVec[String], seen: DomainSet[String], tokens: DomainVec[KirGeneratedToken]) {
     for i in segment.start..segment.end {
         tokens.clear()
         kir_generated_tokens(kir.lines.index_get(i), prefix, tokens)
@@ -272,7 +273,7 @@ fn hfc_collect_tokens(kir: HfcKir, segment: HfcKirSegment, prefix: String,
     }
 }
 
-fn hfc_replace_tokens(line: String, prefix: String, mapping: HashMap[String, String], tokens: Vec[KirGeneratedToken]) -> String {
+fn hfc_replace_tokens(line: String, prefix: String, mapping: DomainMap[String, String], tokens: DomainVec[KirGeneratedToken]) -> String {
     if mapping.is_empty() { return line }
     tokens.clear()
     kir_generated_tokens(line, prefix, tokens)
@@ -315,7 +316,7 @@ fn hfc_extern_matches(extern_line: String, definition: String) -> bool {
     return valid && expected == extern_line
 }
 
-fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Vec[KirGeneratedToken], unused: HashSet[String]) -> Result[void, String] {
+fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: DomainVec[KirGeneratedToken], unused: DomainSet[String]) -> Result[void, String] {
     for block in base.segments {
         if unused.len() == 0 { break }
         if block.name != "" && hfc_strings_have(package.functions, block.name) { continue }
@@ -327,7 +328,7 @@ fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Ve
             }
         }
     }
-    let directives = HashMap[String, i64].new()
+    let directives = DomainMap[String, i64].new()
     defer directives.drop()
     for block in base.segments {
         if block.name == "" {
@@ -381,11 +382,11 @@ fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Ve
 }
 
 fn hfc_old_closures(base: HfcKir, entry: HfcEntry, package: HfcPackage,
-                    selected: HashSet[String], tokens: Vec[KirGeneratedToken]) -> Result[void, String] {
-    let owners = HashMap[String, String].new()
-    let names = Vec[String].new()
-    let others = HashSet[String].with_capacity(8)
-    let other_names = Vec[String].new()
+                    selected: DomainSet[String], tokens: DomainVec[KirGeneratedToken]) -> Result[void, String] {
+    let owners = DomainMap[String, String].new()
+    let names = DomainVec[String].new()
+    let others = DomainSet[String].with_capacity(8)
+    let other_names = DomainVec[String].new()
     defer owners.drop()
     defer names.drop()
     defer others.drop()
@@ -409,7 +410,7 @@ fn hfc_old_closures(base: HfcKir, entry: HfcEntry, package: HfcPackage,
     return Ok(void)
 }
 
-fn hfc_follow_closures(kir: HfcKir, names: Vec[String], seen: HashSet[String], tokens: Vec[KirGeneratedToken]) -> Result[void, String] {
+fn hfc_follow_closures(kir: HfcKir, names: DomainVec[String], seen: DomainSet[String], tokens: DomainVec[KirGeneratedToken]) -> Result[void, String] {
     let mut i = 0
     while i < names.len() {
         let name = names.index_get(i)
@@ -421,11 +422,11 @@ fn hfc_follow_closures(kir: HfcKir, names: Vec[String], seen: HashSet[String], t
 }
 
 fn hfc_append_replacement(out: i64, base: HfcKir, old: HfcKirSegment, fresh: HfcKir, replacement: HfcKirSegment,
-                          tokens: Vec[KirGeneratedToken]) {
-    let old_temps = Vec[String].new()
-    let new_temps = Vec[String].new()
-    let seen = HashSet[String].with_capacity(8)
-    let temp_map = HashMap[String, String].new()
+                          tokens: DomainVec[KirGeneratedToken]) {
+    let old_temps = DomainVec[String].new()
+    let new_temps = DomainVec[String].new()
+    let seen = DomainSet[String].with_capacity(8)
+    let temp_map = DomainMap[String, String].new()
     defer old_temps.drop()
     defer new_temps.drop()
     defer seen.drop()
@@ -444,21 +445,21 @@ fn hfc_append_replacement(out: i64, base: HfcKir, old: HfcKirSegment, fresh: Hfc
     }
 }
 
-fn hfc_splice(entry: HfcEntry, package: HfcPackage, text: String, unused: HashSet[String],
+fn hfc_splice(entry: HfcEntry, package: HfcPackage, text: String, unused: DomainSet[String],
               contract: String) -> Result[String, String] {
     let base = try hfc_parse_kir(entry.kir)
     defer hfc_destroy_kir(base)
     let fresh = try hfc_parse_kir(text)
     defer hfc_destroy_kir(fresh)
-    let tokens = Vec[KirGeneratedToken].new()
+    let tokens = DomainVec[KirGeneratedToken].new()
     defer tokens.drop()
     try hfc_check_splice(base, fresh, package, tokens, unused)
 
-    let old_closures = HashSet[String].with_capacity(8)
-    let new_closures = Vec[String].new()
-    let changed = HashSet[String].with_capacity(package.functions.len())
-    let seen = HashSet[String].with_capacity(8)
-    let replacements = HashMap[String, i64].new()
+    let old_closures = DomainSet[String].with_capacity(8)
+    let new_closures = DomainVec[String].new()
+    let changed = DomainSet[String].with_capacity(package.functions.len())
+    let seen = DomainSet[String].with_capacity(8)
+    let replacements = DomainMap[String, i64].new()
     defer old_closures.drop()
     defer new_closures.drop()
     defer changed.drop()

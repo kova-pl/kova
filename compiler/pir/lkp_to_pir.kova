@@ -8,7 +8,8 @@ import stage1.llvm_kir_parse.{
     lkp_cgu_reference, lkp_identity_type, lkp_string_less,
 }
 import std.bytes.{Bytes}
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.text.{byte_at, byte_len, byte_slice}
 import pir_model
 import kpir_incremental.{KpirDeclarationRead, kpir_record_read}
@@ -42,13 +43,13 @@ pub const LKP_PIR_SELECT_FAIR: String = "/lkp/select_fair"
 
 struct LkpPirBuilder {
     module: LkpModule,
-    body_names: HashSet[String],
+    body_names: DomainSet[String],
     pools: PirPools,
-    symbols: HashMap[String, u32],
-    files: HashMap[String, u16],
-    signatures: HashMap[String, u32],
-    functions: HashMap[String, i64],
-    reads: HashMap[String, Vec[KpirDeclarationRead]],
+    symbols: DomainMap[String, u32],
+    files: DomainMap[String, u16],
+    signatures: DomainMap[String, u32],
+    functions: DomainMap[String, i64],
+    reads: DomainMap[String, DomainVec[KpirDeclarationRead]],
     mode: PirBuildMode,
     fallback_file: String,
 }
@@ -56,15 +57,15 @@ struct LkpPirBuilder {
 struct LkpPirBody {
     builder: LkpPirBuilder,
     function: LkpFunc,
-    blocks: HashMap[i64, u32],
-    block_order: Vec[i64],
-    instructions: HashMap[i64, u32],
-    instruction_order: Vec[i64],
-    statement_blocks: HashMap[i64, u32],
+    blocks: DomainMap[i64, u32],
+    block_order: DomainVec[i64],
+    instructions: DomainMap[i64, u32],
+    instruction_order: DomainVec[i64],
+    statement_blocks: DomainMap[i64, u32],
     spans_start: i64,
 }
 
-fn lkpp_push[T](mut rows: Vec[T], value: T) -> Result[void, PirError] {
+fn lkpp_push[T](mut rows: DomainVec[T], value: T) -> Result[void, PirError] {
     rows.try_push(value) catch { return Err(PirError.OutOfMemory) }
     return Ok(void)
 }
@@ -156,7 +157,7 @@ fn lkpp_identity_text(mut out: LkpIdentityWriter, text: String) -> Result[void, 
     return lkpp_append_text(mut out.data, text)
 }
 
-fn lkpp_identity_fields(mut out: LkpIdentityWriter, fields: Vec[LkpField]) -> Result[void, PirError] {
+fn lkpp_identity_fields(mut out: LkpIdentityWriter, fields: DomainVec[LkpField]) -> Result[void, PirError] {
     try lkpp_identity_int(mut out, fields.len())
     for field in fields {
         try lkpp_identity_text(mut out, field.name)
@@ -257,9 +258,9 @@ fn lkpp_signature_bytes(module: LkpModule, mut out: LkpIdentityWriter, f: LkpFun
 // Number reachable types in first-use order. Edges are visited in layout
 // order and a node is registered before expanding it, including back edges.
 struct LkpLocalAbi {
-    ids: HashMap[i64, i64],
-    order: Vec[i64],
-    callees: HashSet[String],
+    ids: DomainMap[i64, i64],
+    order: DomainVec[i64],
+    callees: DomainSet[String],
     out: LkpIdentityWriter,
 }
 
@@ -272,7 +273,7 @@ fn lkpp_local_edge(mut local: LkpLocalAbi, id: i64) -> Result[void, PirError] {
     return lkpp_identity_int(mut local.out, index)
 }
 
-fn lkpp_local_fields(mut local: LkpLocalAbi, fields: Vec[LkpField]) -> Result[void, PirError] {
+fn lkpp_local_fields(mut local: LkpLocalAbi, fields: DomainVec[LkpField]) -> Result[void, PirError] {
     try lkpp_identity_int(mut local.out, fields.len())
     for field in fields {
         try lkpp_identity_text(mut local.out, field.name)
@@ -375,11 +376,11 @@ fn lkpp_local_globals(builder: LkpPirBuilder, mut local: LkpLocalAbi, node: LkpI
     return Ok(void)
 }
 
-fn lkpp_dependencies(body: LkpPirBody, invokes: HashMap[i64, String]) -> Result[Option[PirDigest], PirError] {
+fn lkpp_dependencies(body: LkpPirBody, invokes: DomainMap[i64, String]) -> Result[Option[PirDigest], PirError] {
     let builder = body.builder
     let module = builder.module
     let mut local = LkpLocalAbi {
-        ids: HashMap[i64, i64].new(), order: Vec[i64].new(), callees: HashSet[String].create(),
+        ids: DomainMap[i64, i64].new(), order: DomainVec[i64].new(), callees: DomainSet[String].create(),
         out: LkpIdentityWriter { data: Bytes.new(), start: 0 },
     }
     defer {
@@ -838,9 +839,9 @@ fn lkpp_lower_block_descriptor(mut body: LkpPirBody, block_id: i64, local: i64, 
 
 fn lkpp_prepare_body(builder: LkpPirBuilder, f: LkpFunc) -> Result[LkpPirBody, PirError] {
     let mut body = LkpPirBody {
-        builder: builder, function: f, blocks: HashMap[i64, u32].new(), block_order: Vec[i64].new(),
-        instructions: HashMap[i64, u32].new(), instruction_order: Vec[i64].new(),
-        statement_blocks: HashMap[i64, u32].new(), spans_start: builder.pools.spans.len(),
+        builder: builder, function: f, blocks: DomainMap[i64, u32].new(), block_order: DomainVec[i64].new(),
+        instructions: DomainMap[i64, u32].new(), instruction_order: DomainVec[i64].new(),
+        statement_blocks: DomainMap[i64, u32].new(), spans_start: builder.pools.spans.len(),
     }
     try lkpp_collect_body(mut body)
     return Ok(body)
@@ -985,9 +986,9 @@ fn lkpp_builder(pir: PirModule, module: LkpModule, input: String, mode: PirBuild
     return LkpPirBuilder {
         module: module, body_names: pir_borrow_body_names(module), pools: pir.pools(),
         // Streaming callbacks copy the builder and must share initialized map headers.
-        symbols: HashMap[String, u32].with_capacity(1), files: HashMap[String, u16].with_capacity(1),
-        functions: HashMap[String, i64].new(), reads: HashMap[String, Vec[KpirDeclarationRead]].new(), mode: mode,
-        signatures: HashMap[String, u32].new(), fallback_file: if input == "" { "module.kova" } else { input },
+        symbols: DomainMap[String, u32].with_capacity(1), files: DomainMap[String, u16].with_capacity(1),
+        functions: DomainMap[String, i64].new(), reads: DomainMap[String, DomainVec[KpirDeclarationRead]].new(), mode: mode,
+        signatures: DomainMap[String, u32].new(), fallback_file: if input == "" { "module.kova" } else { input },
     }
 }
 
@@ -1051,8 +1052,8 @@ pub fn lkp_to_pir_lowered(module: LkpModule, input: String) -> Result[PirModule,
     return Ok(pir)
 }
 
-pub fn lkp_pir_effect_contracts(module: LkpModule) -> Vec[PirEffectContract] {
-    let mut contracts = Vec[PirEffectContract].new()
+pub fn lkp_pir_effect_contracts(module: LkpModule) -> DomainVec[PirEffectContract] {
+    let mut contracts = DomainVec[PirEffectContract].new()
     for f in module.functions {
         if f.suspension == "may_suspend" {
             contracts.push(PirEffectContract { symbol: f.signature.name, roots: PIR_EFFECT_SUSPEND })
@@ -1075,13 +1076,13 @@ pub enum PirVerification {
     Verified,
 }
 
-fn lkpp_effect_contracts(module: LkpModule, additional: Option[Vec[PirEffectContract]]) -> Vec[PirEffectContract] {
+fn lkpp_effect_contracts(module: LkpModule, additional: Option[DomainVec[PirEffectContract]]) -> DomainVec[PirEffectContract] {
     let mut contracts = lkp_pir_effect_contracts(module)
     if let Some(extra) = additional { for contract in extra { contracts.push(contract) } }
     return contracts
 }
 
-fn lkpp_suspend_set(pir: PirModule, contracts: Vec[PirEffectContract], mut may_suspend: HashSet[String]) -> Result[void, PirError] {
+fn lkpp_suspend_set(pir: PirModule, contracts: DomainVec[PirEffectContract], mut may_suspend: DomainSet[String]) -> Result[void, PirError] {
     let pools = pir.read_pools()
     for pod in pools.pods {
         if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
@@ -1153,15 +1154,15 @@ fn lkpp_matching_pools(actual: PirPools, expected: PirPools) -> bool {
     return true
 }
 
-pub fn lkp_pir_verify(module: LkpModule, pir: PirModule, views: HashSet[String],
-                     additional: Option[Vec[PirEffectContract]]) -> Result[PirVerification, PirError] {
+pub fn lkp_pir_verify(module: LkpModule, pir: PirModule, views: DomainSet[String],
+                     additional: Option[DomainVec[PirEffectContract]]) -> Result[PirVerification, PirError] {
     return lkp_pir_verify_with_input(module, pir, views, additional, "")
 }
 
 // Supply the same fallback source path used for lowering if KIR locations
 // rely on it. A decoded module must pass this comparison before publication.
-pub fn lkp_pir_verify_with_input(module: LkpModule, pir: PirModule, views: HashSet[String],
-                                additional: Option[Vec[PirEffectContract]], input: String) -> Result[PirVerification, PirError] {
+pub fn lkp_pir_verify_with_input(module: LkpModule, pir: PirModule, views: DomainSet[String],
+                                additional: Option[DomainVec[PirEffectContract]], input: String) -> Result[PirVerification, PirError] {
     pir.mark_lowered()
     let expected = try lkp_to_pir_lowered(module, input)
     let matches = lkpp_matching_pools(pir.pools(), expected.pools())
@@ -1170,12 +1171,12 @@ pub fn lkp_pir_verify_with_input(module: LkpModule, pir: PirModule, views: HashS
     return lkpp_verify_lowered(module, pir, views, additional)
 }
 
-fn lkpp_verify_lowered(module: LkpModule, pir: PirModule, views: HashSet[String],
-                       additional: Option[Vec[PirEffectContract]]) -> Result[PirVerification, PirError] {
+fn lkpp_verify_lowered(module: LkpModule, pir: PirModule, views: DomainSet[String],
+                       additional: Option[DomainVec[PirEffectContract]]) -> Result[PirVerification, PirError] {
     let contracts = lkpp_effect_contracts(module, additional)
     defer contracts.drop()
     if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(PirVerification.Effect(issue)) }
-    let mut may_suspend = HashSet[String].create()
+    let mut may_suspend = DomainSet[String].create()
     defer may_suspend.drop()
     try lkpp_suspend_set(pir, contracts, mut may_suspend)
     if !may_suspend.is_empty() {
@@ -1287,7 +1288,7 @@ fn lkpp_finish_source(builder: LkpPirBuilder, pir: PirModule) -> Result[void, Pi
 }
 
 fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode: PirBuildMode,
-                     reads: Option[Vec[KpirDeclarationRead]]) -> Result[void, String] {
+                     reads: Option[DomainVec[KpirDeclarationRead]]) -> Result[void, String] {
     let declarations = source.declarations()
     if declarations.version != 2 { return Err("PIR requires KIR version 2") }
     try source.visit(None, |_, _, arena| {
@@ -1300,7 +1301,7 @@ fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode:
     if let Some(recorded) = reads {
         for read in recorded {
             if !builder.functions.contains(read.function) { continue }
-            let mut rows = builder.reads.remove(read.function) ?? Vec[KpirDeclarationRead].new()
+            let mut rows = builder.reads.remove(read.function) ?? DomainVec[KpirDeclarationRead].new()
             rows.push(read)
             let _stored = builder.reads.insert(read.function, rows)
         }
@@ -1318,15 +1319,15 @@ fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode:
     return Ok(void)
 }
 
-fn lkpp_declaration_reads(pir: PirModule, reads: Vec[KpirDeclarationRead]) -> Result[void, PirError] {
+fn lkpp_declaration_reads(pir: PirModule, reads: DomainVec[KpirDeclarationRead]) -> Result[void, PirError] {
     let mut pools = pir.pools()
     let result = lkpp_declaration_reads_into(mut pools, reads)
     pir.store_pools(pools)
     return result
 }
 
-fn lkpp_declaration_reads_into(mut pools: PirPools, reads: Vec[KpirDeclarationRead]) -> Result[void, PirError] {
-    let mut by_symbol = HashMap[String, i64].create()
+fn lkpp_declaration_reads_into(mut pools: PirPools, reads: DomainVec[KpirDeclarationRead]) -> Result[void, PirError] {
+    let mut by_symbol = DomainMap[String, i64].create()
     defer by_symbol.drop()
     for i in 0..pools.pods.len() {
         let name = try pir_symbol(pools.read(), pools.pods.index_get(i).symbol_id)
@@ -1340,20 +1341,20 @@ fn lkpp_declaration_reads_into(mut pools: PirPools, reads: Vec[KpirDeclarationRe
     return Ok(void)
 }
 
-fn lkpp_verify_source(source: LkpBodySource, pir: PirModule, views: HashSet[String],
-                      additional: Vec[PirEffectContract], mode: PirBuildMode) -> Result[PirVerification, String] {
+fn lkpp_verify_source(source: LkpBodySource, pir: PirModule, views: DomainSet[String],
+                      additional: DomainVec[PirEffectContract], mode: PirBuildMode) -> Result[PirVerification, String] {
     let module = source.declarations()
     let contracts = lkpp_effect_contracts(module, Some(additional))
     defer contracts.drop()
     let violation = pir_verify_scc(pir, contracts) catch { return Err("PIR effect verification failed") }
     if let Some(issue) = violation { return Ok(PirVerification.Effect(issue)) }
-    let mut may_suspend = HashSet[String].create()
+    let mut may_suspend = DomainSet[String].create()
     defer may_suspend.drop()
     lkpp_suspend_set(pir, contracts, mut may_suspend) catch { return Err("PIR suspension facts unavailable") }
     if !may_suspend.is_empty() {
         let short = pir_borrow_types(module, views)
         let bodies = pir_borrow_body_names(module)
-        let mut failures = Vec[PirBorrowViolation].with_capacity(1)
+        let mut failures = DomainVec[PirBorrowViolation].with_capacity(1)
         defer { short.drop(); bodies.drop(); failures.drop() }
         source.visit(Some(may_suspend), |body, fnc, arena| {
             let issue = with (mem: arena) { pir_verify_borrow_function(body, fnc, short, bodies, may_suspend) }
@@ -1380,13 +1381,13 @@ fn lkpp_verify_source(source: LkpBodySource, pir: PirModule, views: HashSet[Stri
     return Ok(PirVerification.Published)
 }
 
-pub fn lkp_pir_build_source(source: LkpBodySource, input: String, views: HashSet[String],
-                           additional: Vec[PirEffectContract], reads: Option[Vec[KpirDeclarationRead]]) -> Result[(PirModule, PirVerification), String] {
+pub fn lkp_pir_build_source(source: LkpBodySource, input: String, views: DomainSet[String],
+                           additional: DomainVec[PirEffectContract], reads: Option[DomainVec[KpirDeclarationRead]]) -> Result[(PirModule, PirVerification), String] {
     return lkp_pir_build_source_with_mode(source, input, views, additional, reads, PirBuildMode.Publishable)
 }
 
-pub fn lkp_pir_build_source_with_mode(source: LkpBodySource, input: String, views: HashSet[String],
-                                     additional: Vec[PirEffectContract], reads: Option[Vec[KpirDeclarationRead]],
+pub fn lkp_pir_build_source_with_mode(source: LkpBodySource, input: String, views: DomainSet[String],
+                                     additional: DomainVec[PirEffectContract], reads: Option[DomainVec[KpirDeclarationRead]],
                                      mode: PirBuildMode) -> Result[(PirModule, PirVerification), String] {
     let pir = PirModule.create_in_arena() catch { return Err("PIR module allocation failed") }
     lkpp_lower_source(source, pir, input, mode, reads) catch error {
@@ -1407,7 +1408,7 @@ pub fn lkp_pir_build_source_with_mode(source: LkpBodySource, input: String, view
 }
 
 fn lkpp_verify_and_publish(module: LkpModule, pir: PirModule) -> Result[void, PirError] {
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
     return match try lkpp_verify_lowered(module, pir, views, None) {
         PirVerification.Published => Ok(void),

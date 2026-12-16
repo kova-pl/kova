@@ -7,7 +7,7 @@ import build_options
 import build_dag
 import build_cas
 import build_script
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.bytes.{Bytes}
 
 // This layer orchestrates resolved packages; it does not fetch sources or run a
@@ -17,9 +17,9 @@ import std.bytes.{Bytes}
 pub struct BuildEngineStep { manifest: BuildManifest, options: BuildOptions, source_digest: String, link: bool,
     name: String, script: Option[ScriptStep], }
 pub struct BuildEngine {
-    steps: Vec[BuildEngineStep], dag: BuildDag, toolchain: String,
+    steps: DomainVec[BuildEngineStep], dag: BuildDag, toolchain: String,
     target: TargetTriple, profile: BuildProfile, include_dev: bool,
-    targets: Vec[ScriptTarget],
+    targets: DomainVec[ScriptTarget],
 }
 
 // Return an owned package, resolving workspace aliases in every dependency
@@ -36,7 +36,7 @@ pub fn build_check_manifest(source: String, file: String, workspace: Option[Work
     try build_engine_inherit(package.dev_deps, pool)
     success = true; return Ok(package)
 }
-fn build_engine_inherit(deps: Vec[ManifestDependency], pool: Option[WorkspaceManifest]) -> Result[void, String] {
+fn build_engine_inherit(deps: DomainVec[ManifestDependency], pool: Option[WorkspaceManifest]) -> Result[void, String] {
     let mut i = 0
     while i < deps.len() { let dep = deps.index_get(i)
         if dep.workspace_alias.is_some() {
@@ -52,8 +52,8 @@ pub fn build_engine_new(toolchain: String, target: String, release: bool, optimi
     symbols: String, include_dev: bool) -> Result[BuildEngine, String] {
     if toolchain == "" { return Err("build toolchain identity is empty") }
     let triple = try build_target_parse(target); let profile = try build_profile(release, optimization, symbols)
-    return Ok(BuildEngine { steps: Vec[BuildEngineStep].new(), dag: build_dag_new(), toolchain: toolchain,
-        target: triple, profile: profile, include_dev: include_dev, targets: Vec[ScriptTarget].new() })
+    return Ok(BuildEngine { steps: DomainVec[BuildEngineStep].new(), dag: build_dag_new(), toolchain: toolchain,
+        target: triple, profile: profile, include_dev: include_dev, targets: DomainVec[ScriptTarget].new() })
 }
 pub fn build_engine_destroy(engine: BuildEngine) {
     let steps = engine.steps; let targets = engine.targets; build_dag_destroy(engine.dag); steps.drop(); targets.drop()
@@ -217,11 +217,11 @@ pub fn build_engine_plan(engine: BuildEngine, target: String) -> Result[BuildPla
     let dag = try build_engine_edges(engine); defer build_dag_destroy(dag)
     return build_engine_plan_dag(engine, dag, target)
 }
-fn build_engine_strings(out: Bytes, values: Vec[String]) {
+fn build_engine_strings(out: Bytes, values: DomainVec[String]) {
     build_frame(out, build_i64_text(values.len())); let mut i = 0
     while i < values.len() { build_frame(out, values.index_get(i)); i += 1 }
 }
-fn build_engine_entries(out: Bytes, entries: Vec[ManifestEntry]) {
+fn build_engine_entries(out: Bytes, entries: DomainVec[ManifestEntry]) {
     build_frame(out, build_i64_text(entries.len())); let mut i = 0
     while i < entries.len() { let entry = entries.index_get(i); build_frame(out, entry.name); build_frame(out, entry.value); i += 1 }
 }
@@ -240,13 +240,13 @@ fn build_engine_script_key(out: Bytes, script: ScriptStep) {
         build_frame(out, source.path); build_frame(out, build_i64_text(source.producer)); build_engine_strings(out, source.flags); i += 1
     }
 }
-fn build_engine_deps(out: Bytes, deps: Vec[ManifestDependency]) {
+fn build_engine_deps(out: Bytes, deps: DomainVec[ManifestDependency]) {
     build_frame(out, build_i64_text(deps.len())); let mut i = 0
     while i < deps.len() { let dep = deps.index_get(i)
         build_frame(out, dep.alias); build_frame(out, dep.package); build_frame(out, dep.version); build_frame(out, f"{dep.fingerprint}")
         build_frame(out, dep.path); build_frame(out, dep.url); build_frame(out, dep.git); build_frame(out, dep.rev); build_frame(out, dep.hash)
         build_frame(out, build_bool(dep.lazy)); build_frame(out, dep.workspace_alias ?? "")
-        let options = Vec[String].new(); defer options.drop(); let mut j = 0
+        let options = DomainVec[String].new(); defer options.drop(); let mut j = 0
         while j < dep.options.len() { let option = dep.options.index_get(j)
             options.push(build_quote(option.name) + ":" + build_quote(build_engine_value(option.value))); j += 1
         }
@@ -267,7 +267,7 @@ pub fn build_engine_input_key(engine: BuildEngine, id: i64) -> Result[String, St
     build_engine_strings(data, m.paths); build_engine_strings(data, m.capabilities); build_engine_strings(data, m.dependencies)
     build_engine_deps(data, m.deps); build_engine_deps(data, m.build_deps)
     if engine.include_dev || build_engine_uses_dev(step) { build_engine_deps(data, m.dev_deps) }
-    let values = Vec[String].new(); defer values.drop(); let mut i = 0
+    let values = DomainVec[String].new(); defer values.drop(); let mut i = 0
     while i < step.options.definitions.len() { let definition = step.options.definitions.index_get(i)
         try build_option_check(definition, definition.current_value)
         values.push(build_quote(definition.name) + ":" + build_quote(build_engine_value(definition.current_value))); i += 1
@@ -281,23 +281,23 @@ pub fn build_engine_input_key(engine: BuildEngine, id: i64) -> Result[String, St
 // dependency results are borrowed, in stable step order. Metadata must use
 // step.name as its package identity. Effects run on every request; other actions
 // run only on misses. The executor restores files from returned artifact bytes.
-pub struct BuildEngineArtifact { bytes: Bytes, bmeta: Bytes, used: Vec[BuildUsedSymbols], }
+pub struct BuildEngineArtifact { bytes: Bytes, bmeta: Bytes, used: DomainVec[BuildUsedSymbols], }
 pub struct BuildEngineResult { step: i64, bytes: Bytes, digest: String, metadata: BuildBmeta, hit: bool, cutoff: i64, }
-pub fn build_engine_results_destroy(results: Vec[BuildEngineResult]) { let mut i = 0
+pub fn build_engine_results_destroy(results: DomainVec[BuildEngineResult]) { let mut i = 0
     while i < results.len() { let result = results.index_get(i); let bytes = result.bytes; let symbols = result.metadata.symbols
         bytes.drop(); symbols.drop(); i += 1
     }
     results.drop()
 }
-fn build_engine_usage_destroy(used: Vec[BuildUsedSymbols]) { let mut i = 0
+fn build_engine_usage_destroy(used: DomainVec[BuildUsedSymbols]) { let mut i = 0
     while i < used.len() { let entry = used.index_get(i); let referenced = entry.referenced; let negative = entry.negative
         referenced.drop(); negative.drop(); i += 1
     }
     used.drop()
 }
-fn build_engine_upstreams(engine: BuildEngine, id: i64, dependencies: Vec[BuildEngineResult], out: Vec[BuildBmeta]) -> Result[String, String] {
+fn build_engine_upstreams(engine: BuildEngine, id: i64, dependencies: DomainVec[BuildEngineResult], out: DomainVec[BuildBmeta]) -> Result[String, String] {
     let base = try build_engine_input_key(engine, id); let data = build_hash_frame("keel.stage1.engine.inputs.v1"); defer data.drop(); build_frame(data, base)
-    let names = Vec[String].new(); defer names.drop(); let mut i = 0
+    let names = DomainVec[String].new(); defer names.drop(); let mut i = 0
     while i < dependencies.len() { let dependency = dependencies.index_get(i)
         if dependency.step < 0 || dependency.step >= engine.steps.len() || dependency.step == id { return Err("invalid build dependency result") }
         if dependency.metadata.pkg != engine.steps.index_get(dependency.step).name { return Err("dependency metadata package mismatch") }
@@ -327,20 +327,20 @@ fn build_engine_unpack(engine: BuildEngine, id: i64, cached: BuildCachedOutput) 
 // Query a single resolved action without executing or publishing anything.
 // dependencies must contain its direct producer results, as passed to execute.
 pub fn build_engine_cache_lookup(engine: BuildEngine, cache: BuildCas, id: i64,
-    dependencies: Vec[BuildEngineResult]) -> Result[Option[BuildEngineResult], String] {
+    dependencies: DomainVec[BuildEngineResult]) -> Result[Option[BuildEngineResult], String] {
     if id < 0 || id >= engine.steps.len() { return Err("invalid build step") }
     if build_engine_effect(engine.steps.index_get(id)) { return Ok(None) }
-    let upstreams = Vec[BuildBmeta].new(); defer upstreams.drop(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
+    let upstreams = DomainVec[BuildBmeta].new(); defer upstreams.drop(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
     let found = try build_cache_lookup(cache, key, upstreams)
     match found {
         Some(cached) => { let bytes = cached.bytes; defer bytes.drop(); return Ok(Some(try build_engine_unpack(engine, id, cached))) },
         None => { return Ok(None) },
     }
 }
-fn build_engine_run_step(engine: BuildEngine, cache: BuildCas, id: i64, dependencies: Vec[BuildEngineResult],
-    execute: fn(BuildEngineStep, Vec[BuildEngineResult]) -> Result[BuildEngineArtifact, String]) -> Result[BuildEngineResult, String] {
-    let upstreams = Vec[BuildBmeta].new(); defer upstreams.drop(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
-    let emitted = Vec[Vec[BuildUsedSymbols]].new()
+fn build_engine_run_step(engine: BuildEngine, cache: BuildCas, id: i64, dependencies: DomainVec[BuildEngineResult],
+    execute: fn(BuildEngineStep, DomainVec[BuildEngineResult]) -> Result[BuildEngineArtifact, String]) -> Result[BuildEngineResult, String] {
+    let upstreams = DomainVec[BuildBmeta].new(); defer upstreams.drop(); let key = try build_engine_upstreams(engine, id, dependencies, upstreams)
+    let emitted = DomainVec[DomainVec[BuildUsedSymbols]].new()
     defer { let mut i = 0
         while i < emitted.len() { build_engine_usage_destroy(emitted.index_get(i)); i += 1 }
         emitted.drop()
@@ -371,14 +371,14 @@ fn build_engine_run_step(engine: BuildEngine, cache: BuildCas, id: i64, dependen
 // step stops its consumers; successful predecessors remain cached for retries.
 // The caller owns every result, including bytes restored from the global CAS.
 pub fn build_engine_run(engine: BuildEngine, cache: BuildCas, target: String,
-    execute: fn(BuildEngineStep, Vec[BuildEngineResult]) -> Result[BuildEngineArtifact, String]) -> Result[Vec[BuildEngineResult], String] {
+    execute: fn(BuildEngineStep, DomainVec[BuildEngineResult]) -> Result[BuildEngineArtifact, String]) -> Result[DomainVec[BuildEngineResult], String] {
     let dag = try build_engine_edges(engine); defer build_dag_destroy(dag)
     let plan = try build_engine_plan_dag(engine, dag, target); defer build_plan_destroy(plan)
-    let results = Vec[BuildEngineResult].new(); let mut success = false; defer { if !success { build_engine_results_destroy(results) } }
-    let slots = Vec[i64].new(); defer slots.drop(); let mut i = 0
+    let results = DomainVec[BuildEngineResult].new(); let mut success = false; defer { if !success { build_engine_results_destroy(results) } }
+    let slots = DomainVec[i64].new(); defer slots.drop(); let mut i = 0
     while i < engine.steps.len() { slots.push(-1); i += 1 }
     i = 0
-    while i < plan.order.len() { let id = plan.order.index_get(i); let dependencies = Vec[BuildEngineResult].new(); defer dependencies.drop()
+    while i < plan.order.len() { let id = plan.order.index_get(i); let dependencies = DomainVec[BuildEngineResult].new(); defer dependencies.drop()
         let producers = dag.dependencies.index_get(id); producers.sort_by(|a: i64, b: i64| { return a < b }); let mut j = 0
         while j < producers.len() { let slot = slots.index_get(producers.index_get(j))
             if slot < 0 { return Err("build plan is missing a producer") }
@@ -405,7 +405,7 @@ pub fn build_engine_execute_project(count: i64, single_input: bool,
     return result
 }
 
-pub fn build_engine_fetch_cli(args: Vec[String], fetch: fn(String, bool, bool) -> Result[void, String],
+pub fn build_engine_fetch_cli(args: DomainVec[String], fetch: fn(String, bool, bool) -> Result[void, String],
     out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     let mut project = ""
     let mut update = false

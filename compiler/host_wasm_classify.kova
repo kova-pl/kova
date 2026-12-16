@@ -18,7 +18,8 @@ import kinds
 import fmt_rules
 import host_wasm_std_policy
 import std.bytes.{Bytes}
-import std.collections.{Vec, HashMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
 import std.fmt.{fmt_u64}
 import std.json.{JsonCursor, JsonBuilder}
@@ -35,9 +36,9 @@ const HWS_MAX_BYTES: i64 = 9223372036854775807
 pub struct HwsPackage {
     pub name: String,
     pub semantic_fingerprint: String,
-    pub sources: Vec[HpsJsonField],
-    pub eager_imports: Vec[String],
-    pub lazy_imports: Vec[String],
+    pub sources: DomainVec[HpsJsonField],
+    pub eager_imports: DomainVec[String],
+    pub lazy_imports: DomainVec[String],
 }
 
 pub struct HwsChunk {
@@ -46,8 +47,8 @@ pub struct HwsChunk {
     pub key: String,
     pub logical_id: String,
     pub url: String,
-    pub dependencies: Vec[String],
-    pub preload: Vec[String],
+    pub dependencies: DomainVec[String],
+    pub preload: DomainVec[String],
     pub external: bool,
     pub integrity: String,
 }
@@ -56,17 +57,17 @@ pub struct HwsChunkPlan {
     pub entry: String,
     pub abi: String,
     pub opt: i64,
-    pub chunks: Vec[HwsChunk],
-    pub indices: HashMap[String, i64],
-    pub order: Vec[String],
-    pub prefetch: Vec[HpsJsonField],
+    pub chunks: DomainVec[HwsChunk],
+    pub indices: DomainMap[String, i64],
+    pub order: DomainVec[String],
+    pub prefetch: DomainVec[HpsJsonField],
 }
 
-fn hws_get(fields: Vec[HpsJsonField], key: String) -> String { return hps_json_find(fields, key) }
+fn hws_get(fields: DomainVec[HpsJsonField], key: String) -> String { return hps_json_find(fields, key) }
 fn hws_field(key: String, value: String) -> HpsJsonField { return HpsJsonField { key: key, value: value } }
 
-fn hws_fields(raw: String) -> Result[Vec[HpsJsonField], String] {
-    let fields = Vec[HpsJsonField].new()
+fn hws_fields(raw: String) -> Result[DomainVec[HpsJsonField], String] {
+    let fields = DomainVec[HpsJsonField].new()
     hps_json_fields(raw, fields) catch {
         fields.drop()
         return Err("expected a WASM JSON object")
@@ -75,8 +76,8 @@ fn hws_fields(raw: String) -> Result[Vec[HpsJsonField], String] {
     return Ok(fields)
 }
 
-fn hws_items(raw: String) -> Result[Vec[String], String] {
-    let items = Vec[String].new()
+fn hws_items(raw: String) -> Result[DomainVec[String], String] {
+    let items = DomainVec[String].new()
     hps_json_items(raw, items) catch {
         items.drop()
         return Err("expected a WASM JSON array")
@@ -89,7 +90,7 @@ fn hws_string(raw: String) -> Result[String, String] {
     return Ok(value)
 }
 
-fn hws_text(fields: Vec[HpsJsonField], key: String) -> Result[String, String] {
+fn hws_text(fields: DomainVec[HpsJsonField], key: String) -> Result[String, String] {
     let value = hws_string(hws_get(fields, key)) catch reason { return Err(key + ": " + reason) }
     return Ok(value)
 }
@@ -102,24 +103,24 @@ fn hws_number(raw: String, limit: i64) -> Result[i64, String] {
     return Ok(value)
 }
 
-fn hws_uint(fields: Vec[HpsJsonField], key: String, limit: i64) -> Result[i64, String] {
+fn hws_uint(fields: DomainVec[HpsJsonField], key: String, limit: i64) -> Result[i64, String] {
     let value = hws_number(hws_get(fields, key), limit) catch reason { return Err(key + ": " + reason) }
     return Ok(value)
 }
 
-fn hws_optional_uint(fields: Vec[HpsJsonField], key: String, limit: i64) -> Result[Option[i64], String] {
+fn hws_optional_uint(fields: DomainVec[HpsJsonField], key: String, limit: i64) -> Result[Option[i64], String] {
     if hws_get(fields, key) == "" { return Ok(None) }
     return Ok(Some(try hws_uint(fields, key, limit)))
 }
 
-fn hws_bool(fields: Vec[HpsJsonField], key: String) -> Result[bool, String] {
+fn hws_bool(fields: DomainVec[HpsJsonField], key: String) -> Result[bool, String] {
     let value = hws_get(fields, key)
     if value == "true" { return Ok(true) }
     if value == "false" { return Ok(false) }
     return Err(key + ": unexpected WASM JSON field type")
 }
 
-fn hws_strings(raw: String) -> Result[Vec[String], String] {
+fn hws_strings(raw: String) -> Result[DomainVec[String], String] {
     let mut values = try hws_items(raw)
     let mut i = 0
     while i < values.len() {
@@ -162,7 +163,7 @@ fn hws_push_field(out: i64, key: String, raw: String, comma: bool) {
     buf_push_str(out, raw)
 }
 
-fn hws_object(fields: Vec[HpsJsonField]) -> String {
+fn hws_object(fields: DomainVec[HpsJsonField]) -> String {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
     buf_push_str(out, "{")
@@ -175,7 +176,7 @@ fn hws_object(fields: Vec[HpsJsonField]) -> String {
     return buf_as_str(out) + ""
 }
 
-fn hws_raw_array(items: Vec[String]) -> String {
+fn hws_raw_array(items: DomainVec[String]) -> String {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
     buf_push_str(out, "[")
@@ -236,8 +237,8 @@ fn hws_short(text: String) -> String { return build_text_slice(text, 0, 16) }
 
 pub fn hws_new_package(name: String) -> HwsPackage {
     return HwsPackage {
-        name: name, semantic_fingerprint: "", sources: Vec[HpsJsonField].new(),
-        eager_imports: Vec[String].new(), lazy_imports: Vec[String].new(),
+        name: name, semantic_fingerprint: "", sources: DomainVec[HpsJsonField].new(),
+        eager_imports: DomainVec[String].new(), lazy_imports: DomainVec[String].new(),
     }
 }
 
@@ -250,11 +251,11 @@ pub fn hws_destroy_package(package: HwsPackage) {
     lazy_imports.drop()
 }
 
-fn hws_sorted_unique(names: Vec[String]) -> Vec[String] {
-    let sorted = Vec[String].new()
+fn hws_sorted_unique(names: DomainVec[String]) -> DomainVec[String] {
+    let sorted = DomainVec[String].new()
     for name in names { sorted.push(name) }
     sorted.sort_by(|a: String, b: String| { return build_less(a, b) })
-    let unique = Vec[String].new()
+    let unique = DomainVec[String].new()
     let mut last = ""
     for name in sorted {
         if unique.is_empty() || name != last { unique.push(name) }
@@ -269,8 +270,8 @@ fn hws_key_field(out: Bytes, value: String) {
     build_append_text(out, value)
 }
 
-pub fn hws_chunk_key(abi: String, opt: i64, sources: Vec[HpsJsonField], fingerprints: Vec[String]) -> String {
-    let ordered = Vec[HpsJsonField].new()
+pub fn hws_chunk_key(abi: String, opt: i64, sources: DomainVec[HpsJsonField], fingerprints: DomainVec[String]) -> String {
+    let ordered = DomainVec[HpsJsonField].new()
     defer ordered.drop()
     for source in sources { ordered.push(source) }
     ordered.sort_by(|a: HpsJsonField, b: HpsJsonField| { return build_less(a.key, b.key) })
@@ -327,14 +328,14 @@ pub fn hws_destroy_chunk_plan(plan: HwsChunkPlan) {
     prefetch.drop()
 }
 
-fn hws_visit_chunk(mut plan: HwsChunkPlan, name: String, visiting: HashMap[String, bool],
-    urls: HashMap[String, bool]) -> Result[void, String] {
+fn hws_visit_chunk(mut plan: HwsChunkPlan, name: String, visiting: DomainMap[String, bool],
+    urls: DomainMap[String, bool]) -> Result[void, String] {
     let index = plan.indices.get(name) ?? { -1 }
     let mut chunk = plan.chunks.index_get(index)
     if chunk.key != "" { return Ok(void) }
     if visiting.contains(name) { return Err("cyclic eager WASM import at `" + name + "`") }
     visiting.insert(name, true)
-    let direct = Vec[String].new()
+    let direct = DomainVec[String].new()
     defer direct.drop()
     for dep in chunk.dependencies {
         let bad = "invalid eager WASM import `" + name + "` -> `" + dep + "`"
@@ -371,15 +372,15 @@ fn hws_visit_chunk(mut plan: HwsChunkPlan, name: String, visiting: HashMap[Strin
 }
 
 // The plan borrows package source and import vectors for its lifetime.
-pub fn hws_plan_chunks(entry: String, abi: String, opt: i64, packages: Vec[HwsPackage]) -> Result[HwsChunkPlan, String] {
+pub fn hws_plan_chunks(entry: String, abi: String, opt: i64, packages: DomainVec[HwsPackage]) -> Result[HwsChunkPlan, String] {
     if !hws_fingerprint(abi) || (opt != 0 && (opt < 2 || opt > HWS_SIZE_OPT)) {
         return Err("invalid WASM target ABI fingerprint or optimization level")
     }
-    let ordered = Vec[HwsPackage].new()
+    let ordered = DomainVec[HwsPackage].new()
     defer ordered.drop()
     for package in packages { ordered.push(package) }
     ordered.sort_by(|a: HwsPackage, b: HwsPackage| { return build_less(a.name, b.name) })
-    let routes = HashMap[String, bool].new()
+    let routes = DomainMap[String, bool].new()
     defer routes.drop()
     let mut invalid_route = false
     for package in ordered {
@@ -389,8 +390,8 @@ pub fn hws_plan_chunks(entry: String, abi: String, opt: i64, packages: Vec[HwsPa
         }
     }
     let plan = HwsChunkPlan {
-        entry: entry, abi: abi, opt: opt, chunks: Vec[HwsChunk].new(),
-        indices: HashMap[String, i64].new(), order: Vec[String].new(), prefetch: Vec[HpsJsonField].new(),
+        entry: entry, abi: abi, opt: opt, chunks: DomainVec[HwsChunk].new(),
+        indices: DomainMap[String, i64].new(), order: DomainVec[String].new(), prefetch: DomainVec[HpsJsonField].new(),
     }
     let mut complete = false
     defer { if !complete { hws_destroy_chunk_plan(plan) } }
@@ -401,7 +402,7 @@ pub fn hws_plan_chunks(entry: String, abi: String, opt: i64, packages: Vec[HwsPa
         }
         let layer = if hws_is_runtime(name) { 0 } else if hws_is_standard(name) { 1 }
             else if name == entry || routes.contains(name) { 3 } else { 2 }
-        let deps = Vec[String].new()
+        let deps = DomainVec[String].new()
         for dep in package.eager_imports { deps.push(dep) }
         if name != HWS_RUNTIME { deps.push(if layer == 0 || name == HWS_STD_CORE { HWS_RUNTIME } else { HWS_STD_CORE }) }
         let dependencies = hws_sorted_unique(deps)
@@ -409,15 +410,15 @@ pub fn hws_plan_chunks(entry: String, abi: String, opt: i64, packages: Vec[HwsPa
         plan.indices.insert(name, plan.chunks.len())
         plan.chunks.push(HwsChunk {
             package: package, layer: layer, key: "", logical_id: "keel:" + name + "@" + hws_short(package.semantic_fingerprint),
-            url: "", dependencies: dependencies, preload: Vec[String].new(), external: false, integrity: "",
+            url: "", dependencies: dependencies, preload: DomainVec[String].new(), external: false, integrity: "",
         })
     }
     if !plan.indices.contains(HWS_RUNTIME) || hws_is_base(entry) || invalid_route ||
         (entry != "" && (!plan.indices.contains(entry) || !plan.indices.contains(HWS_STD_CORE))) {
         return Err("WASM chunk plan needs distinct entry, base and lazy route packages")
     }
-    let visiting = HashMap[String, bool].new()
-    let urls = HashMap[String, bool].new()
+    let visiting = DomainMap[String, bool].new()
+    let urls = DomainMap[String, bool].new()
     defer visiting.drop()
     defer urls.drop()
     let mut layer = 0
@@ -434,9 +435,9 @@ pub fn hws_plan_chunks(entry: String, abi: String, opt: i64, packages: Vec[HwsPa
 }
 
 pub fn hws_importmap_json(plan: HwsChunkPlan) -> String {
-    let imports = Vec[HpsJsonField].new()
-    let preload = Vec[HpsJsonField].new()
-    let integrity = Vec[HpsJsonField].new()
+    let imports = DomainVec[HpsJsonField].new()
+    let preload = DomainVec[HpsJsonField].new()
+    let integrity = DomainVec[HpsJsonField].new()
     defer imports.drop()
     defer preload.drop()
     defer integrity.drop()
@@ -463,7 +464,7 @@ pub fn hws_mono_linkage(home: HwsMonoHome, caller: String) -> Result[String, Str
     return Ok(if home.internal { "internal" } else { "export" })
 }
 
-fn hws_visible(plan: HwsChunkPlan, from: HwsChunk, owner: String, types: Vec[HwsTypeOwner]) -> bool {
+fn hws_visible(plan: HwsChunkPlan, from: HwsChunk, owner: String, types: DomainVec[HwsTypeOwner]) -> bool {
     let id = hws_chunk(plan, owner).logical_id
     if id != from.logical_id && !hpb_contains(from.preload, id) { return false }
     for item in types {
@@ -474,7 +475,7 @@ fn hws_visible(plan: HwsChunkPlan, from: HwsChunk, owner: String, types: Vec[Hws
     return true
 }
 
-pub fn hws_assign_mono_home(plan: HwsChunkPlan, definition: String, types: Vec[HwsTypeOwner],
+pub fn hws_assign_mono_home(plan: HwsChunkPlan, definition: String, types: DomainVec[HwsTypeOwner],
     caller: String) -> Result[HwsMonoHome, String] {
     if !plan.indices.contains(definition) || !plan.indices.contains(caller) {
         return Err("no WASM chunk can own the specialization")
@@ -550,7 +551,7 @@ fn hws_manifest_url(path: String) -> bool {
 }
 
 fn hws_manifest_package(plan: HwsChunkPlan, field: HpsJsonField, base: String, compatible: bool,
-    changes: Vec[HwsChunk]) -> Result[void, String] {
+    changes: DomainVec[HwsChunk]) -> Result[void, String] {
     let name = field.key
     let bad = "invalid base package `" + name + "`"
     let row = hws_fields(field.value) catch { return Err(bad) }
@@ -599,7 +600,7 @@ pub fn hws_apply_static_manifest(mut plan: HwsChunkPlan, input: String, target: 
     if fields.len() != 5 || schema != "keel.wasm-static-manifest.v1" || manifest_target == "" || !hws_fingerprint(abi) {
         return Err(bad)
     }
-    let changes = Vec[HwsChunk].new()
+    let changes = DomainVec[HwsChunk].new()
     defer changes.drop()
     let base = if base_url == "" { manifest_base } else { base_url }
     let compatible = manifest_target == target && abi == plan.abi
@@ -618,7 +619,7 @@ pub struct HwsSourceImport {
     pub line: i64,
 }
 
-pub struct HwsSourceImports { pub package: String, pub imports: Vec[HwsSourceImport] }
+pub struct HwsSourceImports { pub package: String, pub imports: DomainVec[HwsSourceImport] }
 
 fn hws_import_ident(input_scope: InputScope, at: i64) -> bool {
     if ivec_get(token_buffer_of(input_scope).tok_kinds, at) != TOK_IDENT { return false }
@@ -691,7 +692,7 @@ fn hws_import_path(input_scope: InputScope, start: i64, allow_selection: bool) -
 }
 
 fn hws_balanced(domain: FrontendTokenBuffer, start: i64) -> bool {
-    let closes = Vec[i64].new()
+    let closes = DomainVec[i64].new()
     defer closes.drop()
     let mut at = start
     while ivec_get(domain.tok_kinds, at) != TOK_EOF {
@@ -717,7 +718,7 @@ fn hws_lazy_start(src: String, offset: i64) -> i64 {
     return start - 4
 }
 
-fn hws_scan_import_tokens(input_scope: InputScope, src: String, imports: Vec[HwsSourceImport]) -> Option[String] {
+fn hws_scan_import_tokens(input_scope: InputScope, src: String, imports: DomainVec[HwsSourceImport]) -> Option[String] {
     let mut at = hws_skip_semis(token_buffer_of(input_scope), 0)
     let annotated = hws_skip_annotations(input_scope, at)
     if annotated < 0 { return None }
@@ -761,7 +762,7 @@ pub fn hws_scan_source_imports(source: String, file: String) -> Result[HwsSource
         defer st_free(st)
         state_set_json_diagnostics(st.request_scope, 1)
         lex_source(st.input_scope, st.decl_scope, st.frame_scope, st.report_scope, st.request_scope, source, file)
-        let imports = Vec[HwsSourceImport].new()
+        let imports = DomainVec[HwsSourceImport].new()
         let package = hws_scan_import_tokens(st.input_scope, source, imports)
         if error_count(st.report_scope) != 0 || package.is_none() { return Err(invalid_source) }
         let out = buf_new()
@@ -775,7 +776,7 @@ pub fn hws_scan_source_imports(source: String, file: String) -> Result[HwsSource
     let lines = snapshot.to_str() catch { return Err(invalid_source) }
     let rows = split_vec(lines, "\n")
     defer rows.drop()
-    let imports = Vec[HwsSourceImport].new()
+    let imports = DomainVec[HwsSourceImport].new()
     let mut i = 1
     while i < rows.len() {
         let row = rows.index_get(i)

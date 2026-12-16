@@ -1,6 +1,6 @@
 package stage1.opt.outline_tape_dag
 
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.text.scan.{byte_address, byte_len, byte_slice}
 
 const LF: i64 = 10
@@ -134,7 +134,7 @@ struct ScanFrame {
     interpolation: bool = false,
 }
 
-fn add_span(tape: Vec[StructuralSpan], start: i64, end: i64, marker: i64) -> i64 {
+fn add_span(tape: DomainVec[StructuralSpan], start: i64, end: i64, marker: i64) -> i64 {
     let index = tape.len()
     tape.push(StructuralSpan {
         span: OutlineSpan { start: start, end: end },
@@ -143,7 +143,7 @@ fn add_span(tape: Vec[StructuralSpan], start: i64, end: i64, marker: i64) -> i64
     return index
 }
 
-fn finish_span(tape: Vec[StructuralSpan], frame: ScanFrame, end: i64, marker: i64) {
+fn finish_span(tape: DomainVec[StructuralSpan], frame: ScanFrame, end: i64, marker: i64) {
     if frame.entry >= 0 {
         let _saved = tape.set(frame.entry, StructuralSpan {
             span: OutlineSpan { start: frame.open, end: end },
@@ -152,8 +152,8 @@ fn finish_span(tape: Vec[StructuralSpan], frame: ScanFrame, end: i64, marker: i6
     }
 }
 
-fn fill_tape(source: SourceBytes, tape: Vec[StructuralSpan]) -> Result[void, OutlineError] {
-    let frames = Vec[ScanFrame].new()
+fn fill_tape(source: SourceBytes, tape: DomainVec[StructuralSpan]) -> Result[void, OutlineError] {
+    let frames = DomainVec[ScanFrame].new()
     defer frames.drop()
     let mut pos = 0
     let mut templates = 0
@@ -246,8 +246,8 @@ pub struct OutlineDeclaration {
 }
 
 pub struct SourceOutline {
-    pub tape: Vec[StructuralSpan],
-    pub declarations: Vec[OutlineDeclaration],
+    pub tape: DomainVec[StructuralSpan],
+    pub declarations: DomainVec[OutlineDeclaration],
 }
 
 impl SourceOutline {
@@ -269,7 +269,7 @@ struct HeaderToken {
 
 struct HeaderCursor {
     source: SourceBytes,
-    tape: Vec[StructuralSpan],
+    tape: DomainVec[StructuralSpan],
     pos: i64 = 0,
     entry: i64 = 0,
 }
@@ -407,8 +407,8 @@ fn module_directive_end(text: String, start: HeaderCursor) -> Option[HeaderCurso
     return Some(cursor)
 }
 
-fn fill_declarations(text: String, source: SourceBytes, tape: Vec[StructuralSpan],
-                     declarations: Vec[OutlineDeclaration]) -> Result[void, OutlineError] {
+fn fill_declarations(text: String, source: SourceBytes, tape: DomainVec[StructuralSpan],
+                     declarations: DomainVec[OutlineDeclaration]) -> Result[void, OutlineError] {
     let mut cursor = HeaderCursor { source: source, tape: tape }
     while cursor.pos < source.len {
         if let Some(end) = module_directive_end(text, cursor) {
@@ -451,12 +451,12 @@ fn fill_declarations(text: String, source: SourceBytes, tape: Vec[StructuralSpan
 // one scalar byte pass, and header extraction jumps whole nested groups.
 pub fn outline_source(text: String) -> Result[SourceOutline, OutlineError] {
     let source = SourceBytes { address: byte_address(text), len: byte_len(text) }
-    let tape = Vec[StructuralSpan].new()
+    let tape = DomainVec[StructuralSpan].new()
     fill_tape(source, tape) catch error {
         tape.drop()
         return Err(error)
     }
-    let declarations = Vec[OutlineDeclaration].new()
+    let declarations = DomainVec[OutlineDeclaration].new()
     fill_declarations(text, source, tape, declarations) catch error {
         declarations.drop()
         tape.drop()
@@ -494,18 +494,18 @@ const COMPLETED: i64 = 2
 // issued jobs concurrently. Completing PublishOutline records publication of
 // the interface artifact and releases importers without waiting for bodies.
 pub struct OutlineDag {
-    dependents: Vec[Vec[i64]],
-    remaining: Vec[i64],
-    outlines: Vec[i64],
-    bodies: Vec[i64],
-    ready_outlines: Vec[i64],
-    ready_bodies: Vec[i64],
+    dependents: DomainVec[DomainVec[i64]],
+    remaining: DomainVec[i64],
+    outlines: DomainVec[i64],
+    bodies: DomainVec[i64],
+    ready_outlines: DomainVec[i64],
+    ready_bodies: DomainVec[i64],
     next_outline: i64 = 0,
     next_body: i64 = 0,
     finished_bodies: i64 = 0,
 }
 
-fn release_importers(dependents: Vec[i64], remaining: Vec[i64], ready: Vec[i64]) {
+fn release_importers(dependents: DomainVec[i64], remaining: DomainVec[i64], ready: DomainVec[i64]) {
     for importer in dependents {
         let count = remaining.index_get(importer) - 1
         let _saved = remaining.set(importer, count)
@@ -567,22 +567,22 @@ impl OutlineDag {
 
 // Package IDs are zero-based. An importer waits for its dependencies'
 // published outlines before publishing its own outline.
-pub fn plan_outline_dag(package_count: i64, imports: Vec[OutlineImport]) -> Result[OutlineDag, OutlineDagError] {
+pub fn plan_outline_dag(package_count: i64, imports: DomainVec[OutlineImport]) -> Result[OutlineDag, OutlineDagError] {
     if package_count < 0 { return Err(OutlineDagError.InvalidPackage(package_count)) }
     for edge in imports {
         if edge.importer < 0 || edge.importer >= package_count { return Err(OutlineDagError.InvalidPackage(edge.importer)) }
         if edge.imported < 0 || edge.imported >= package_count { return Err(OutlineDagError.InvalidPackage(edge.imported)) }
     }
     let dag = OutlineDag {
-        dependents: Vec[Vec[i64]].with_capacity(package_count),
-        remaining: Vec[i64].with_capacity(package_count),
-        outlines: Vec[i64].with_capacity(package_count),
-        bodies: Vec[i64].with_capacity(package_count),
-        ready_outlines: Vec[i64].with_capacity(package_count),
-        ready_bodies: Vec[i64].with_capacity(package_count),
+        dependents: DomainVec[DomainVec[i64]].with_capacity(package_count),
+        remaining: DomainVec[i64].with_capacity(package_count),
+        outlines: DomainVec[i64].with_capacity(package_count),
+        bodies: DomainVec[i64].with_capacity(package_count),
+        ready_outlines: DomainVec[i64].with_capacity(package_count),
+        ready_bodies: DomainVec[i64].with_capacity(package_count),
     }
     for _index in 0..package_count {
-        dag.dependents.push(Vec[i64].new())
+        dag.dependents.push(DomainVec[i64].new())
         dag.remaining.push(0)
         dag.outlines.push(WAITING)
         dag.bodies.push(WAITING)

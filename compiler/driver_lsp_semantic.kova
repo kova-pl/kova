@@ -29,19 +29,20 @@ import kinds
 import fmt
 import fmt_rules
 import fmt_layout
-import std.collections.{Vec, HashMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.bytes.{Bytes}
 import std.mem.{ByteSize, ArenaMgr}
 import std.json.{JsonCursor, JsonDecodeErr}
 import std.text.{byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
 
-fn lsp_semantic_source(path: String, documents: Vec[LspDocument]) -> String {
+fn lsp_semantic_source(path: String, documents: DomainVec[LspDocument]) -> String {
     let (source, _document_path) = lsp_project_source(path, 0, documents)
     return source
 }
 
 // Return the document path alongside text supplied by an editor buffer.
-fn lsp_project_source(path: String, project: i64, documents: Vec[LspDocument]) -> (String, String) {
+fn lsp_project_source(path: String, project: i64, documents: DomainVec[LspDocument]) -> (String, String) {
     for document in documents {
         if lsp_path_for(document.uri) == path { return (document.text, path) }
     }
@@ -71,7 +72,7 @@ fn lsp_document_matches_disk(path: String, source: String) -> bool {
 // loader's overlay handle belongs to the legacy C++ host, so editor overlays
 // are resolved here before reading the filesystem.
 fn lsp_semantic_resolve(input_scope: InputScope, project: i64, root: String, dir: String, first: String, name: String,
-    relative: String, leaf: String, documents: Vec[LspDocument]) -> String {
+    relative: String, leaf: String, documents: DomainVec[LspDocument]) -> String {
     if first == "rt" || bundled_core_import(name) {
         return resolve_module_import(input_scope, project, dir, root, first, name, relative, leaf, false)
     }
@@ -125,7 +126,7 @@ fn lsp_semantic_resolve(input_scope: InputScope, project: i64, root: String, dir
     return ""
 }
 
-fn lsp_semantic_candidate(candidate: String, project: i64, importer_dir: String, documents: Vec[LspDocument]) -> String {
+fn lsp_semantic_candidate(candidate: String, project: i64, importer_dir: String, documents: DomainVec[LspDocument]) -> String {
     let path = lsp_normalized(candidate)
     if lsp_source_exists(path, documents) { return path }
     if project != 0 { return unsafe { host_source_path(project, path, importer_dir) } }
@@ -133,7 +134,7 @@ fn lsp_semantic_candidate(candidate: String, project: i64, importer_dir: String,
 }
 
 fn lsp_semantic_load(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, loader: i64, root: String, file: String,
-    logical_name: String, documents: Vec[LspDocument], eprintln_only: bool) -> bool {
+    logical_name: String, documents: DomainVec[LspDocument], eprintln_only: bool) -> bool {
     let paths = ivec_get(loader, 0)
     let loaded = ivec_get(loader, 1)
     let starts = ivec_get(loader, 2)
@@ -322,20 +323,20 @@ struct LspImport {
 }
 
 struct LspSemantic {
-    symbols: Vec[LspSymbol],
-    references: Vec[LspReference],
-    imports: Vec[LspImport],
-    tokens: Vec[LspToken],
+    symbols: DomainVec[LspSymbol],
+    references: DomainVec[LspReference],
+    imports: DomainVec[LspImport],
+    tokens: DomainVec[LspToken],
     diagnostics: String,
     lint_facts: String,
-    mounts: Vec[LspMount],
+    mounts: DomainVec[LspMount],
 }
 
-fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
+fn lsp_semantic_open(path: String, documents: DomainVec[LspDocument]) -> LspSemantic {
     return lsp_semantic_open_with_perf_lint(path, documents, false)
 }
 
-fn lsp_semantic_open_with_perf_lint(path: String, documents: Vec[LspDocument], perf_hints: bool) -> LspSemantic {
+fn lsp_semantic_open_with_perf_lint(path: String, documents: DomainVec[LspDocument], perf_hints: bool) -> LspSemantic {
     let st = st_new(false)
     hir_lint_enable(st.report_scope, st.request_scope)
     let semantic = lsp_semantic_build(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, path, documents, perf_hints)
@@ -343,7 +344,7 @@ fn lsp_semantic_open_with_perf_lint(path: String, documents: Vec[LspDocument], p
     return semantic
 }
 
-fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String, documents: Vec[LspDocument], perf_hints: bool) -> LspSemantic {
+fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String, documents: DomainVec[LspDocument], perf_hints: bool) -> LspSemantic {
     state_set_structured_output(request_scope, 1)
     state_set_json_diagnostics(request_scope, 1)
     state_set_snapshot_schema(request_scope, 2)
@@ -368,7 +369,7 @@ fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scop
         }
     }
 
-    let symbols = Vec[LspSymbol].new()
+    let symbols = DomainVec[LspSymbol].new()
     let anchors = SnapshotObsAnchors { records: svec_new(), seen: sym_index_new() }
     let items = JsonCursor.create(snapshot_symbols(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, anchors, svec_new(), false))
     if items.expect_array_start().is_ok() {
@@ -378,7 +379,7 @@ fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scop
         }
     }
 
-    let references = Vec[LspReference].new()
+    let references = DomainVec[LspReference].new()
     let mut i = 0
     while i < ivec_len(analysis_index_of(report_scope).snapshot_references) {
         let strings = i / 8 * 5
@@ -395,7 +396,7 @@ fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scop
         })
         i += 8
     }
-    let imports = Vec[LspImport].new()
+    let imports = DomainVec[LspImport].new()
     let files = analysis_index_of(report_scope).snapshot_files
     let records = analysis_index_of(report_scope).snapshot_file_records
     for file_index in 0..svec_len(files) {
@@ -404,7 +405,7 @@ fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scop
             imports.push(LspImport { source: svec_get(files, file_index), target: svec_get(resolved, import_index) })
         }
     }
-    let tokens = Vec[LspToken].new()
+    let tokens = DomainVec[LspToken].new()
     for token in 0..ivec_len(token_buffer_of(input_scope).tok_kinds) {
         let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, token)
         tokens.push(LspToken { file: svec_get(token_buffer_of(input_scope).tok_files, token), offset: token_offset(input_scope, report_scope, token),
@@ -412,8 +413,8 @@ fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scop
     }
     let lint_facts = snapshot_lints(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
     let diagnostics = lsp_semantic_diagnostics(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, path, lsp_semantic_source(path, documents))
-    let mounts = Vec[LspMount].new()
-    let mounted_files = HashMap[String, bool].create(); defer mounted_files.drop()
+    let mounts = DomainVec[LspMount].new()
+    let mounted_files = DomainMap[String, bool].create(); defer mounted_files.drop()
     for reference in references {
         lsp_snapshot_mount(mounts, mounted_files, project, reference.target_file)
     }
@@ -425,14 +426,14 @@ fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scop
         tokens: tokens, diagnostics: diagnostics, lint_facts: lint_facts, mounts: mounts }
 }
 
-fn lsp_snapshot_mount(mounts: Vec[LspMount], seen: HashMap[String, bool], project: i64, file: String) {
+fn lsp_snapshot_mount(mounts: DomainVec[LspMount], seen: DomainMap[String, bool], project: i64, file: String) {
     if file == "" || seen.contains(file) { return }
     let _previous = seen.insert(file, true)
     let path = host_mounted_source(project, file)
     if path != "" { mounts.push(LspMount { file: file, path: path + "" }) }
 }
 
-fn lsp_semantic_implicit_modules(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, loader: i64, root: String, documents: Vec[LspDocument]) -> bool {
+fn lsp_semantic_implicit_modules(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, loader: i64, root: String, documents: DomainVec[LspDocument]) -> bool {
     let paths = ivec_get(loader, 0)
     let index = ivec_get(loader, 3)
     let call = unqualified_call_token(input_scope, "eprintln")
@@ -484,7 +485,7 @@ fn lsp_item_int(item: String, key: String) -> i64 { return lsp_integer(item, key
 fn lsp_semantic_diagnostics(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String, source: String) -> String {
     let output = svec_new()
     // Denied lints append errors to diagnostic_spans during collection.
-    let lints = Vec[DriverToolDiagnostic].new()
+    let lints = DomainVec[DriverToolDiagnostic].new()
     defer lints.drop()
     hir_lint_collect(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, lints)
     lint_unfulfilled_expects(input_scope, decl_scope, frame_scope, report_scope, request_scope)
@@ -540,17 +541,17 @@ fn lsp_disk_source(path: String) -> bool {
     return unsafe { keel_file_exists(path) } != 0 && unsafe { keel_file_exists(host_path_join(path, ".")) } == 0
 }
 
-fn lsp_source_exists(path: String, documents: Vec[LspDocument]) -> bool {
+fn lsp_source_exists(path: String, documents: DomainVec[LspDocument]) -> bool {
     for document in documents { if lsp_path_for(document.uri) == path { return true } }
     return lsp_disk_source(path)
 }
 
-fn lsp_document_uri(path: String, documents: Vec[LspDocument]) -> String {
+fn lsp_document_uri(path: String, documents: DomainVec[LspDocument]) -> String {
     for document in documents { if lsp_path_for(document.uri) == path { return document.uri } }
     return lsp_path_uri(path)
 }
 
-fn lsp_location(path: String, offset: i64, width: i64, documents: Vec[LspDocument]) -> String {
+fn lsp_location(path: String, offset: i64, width: i64, documents: DomainVec[LspDocument]) -> String {
     let text = lsp_semantic_source(path, documents)
     return "{\"uri\":" + lsp_quote(lsp_document_uri(path, documents)) + ",\"range\":" +
         lsp_range_json(text, offset, width) + "}"
@@ -588,7 +589,7 @@ fn lsp_is_library(path: String) -> bool {
     return ends_with(path, ".bmeta") || (std != "" && starts_with(path, std + "/")) || starts_with(path, extension)
 }
 
-fn lsp_renameable(hit: LspReference, documents: Vec[LspDocument]) -> bool {
+fn lsp_renameable(hit: LspReference, documents: DomainVec[LspDocument]) -> bool {
     let name = hit.target_name
     if hit.target_file == "" || hit.target_offset < 0 || name == "" || name == "self" || name == "Self" ||
         hit.target_kind == "impl" || lsp_is_library(hit.target_file) { return false }
@@ -606,22 +607,22 @@ fn lsp_same_target(left: LspReference, right: LspReference) -> bool {
     return left.target_file == right.target_file && left.target_offset == right.target_offset
 }
 
-fn lsp_add_occurrence(hits: Vec[LspReference], hit: LspReference) {
+fn lsp_add_occurrence(hits: DomainVec[LspReference], hit: LspReference) {
     for previous in hits {
         if previous.file == hit.file && previous.offset == hit.offset { return }
     }
     hits.push(hit)
 }
 
-fn lsp_collect_occurrences(hits: Vec[LspReference], semantic: LspSemantic, hit: LspReference) {
+fn lsp_collect_occurrences(hits: DomainVec[LspReference], semantic: LspSemantic, hit: LspReference) {
     for reference in semantic.references {
         if lsp_same_target(reference, hit) { lsp_add_occurrence(hits, reference) }
     }
 }
 
-fn lsp_occurrences(semantic: LspSemantic, hit: LspReference, documents: Vec[LspDocument],
-    entry: String, include_declaration: bool) -> Vec[LspReference] {
-    let hits = Vec[LspReference].new()
+fn lsp_occurrences(semantic: LspSemantic, hit: LspReference, documents: DomainVec[LspDocument],
+    entry: String, include_declaration: bool) -> DomainVec[LspReference] {
+    let hits = DomainVec[LspReference].new()
     if hit.target_file == "" || hit.target_offset < 0 { return hits }
     if include_declaration {
         lsp_add_occurrence(hits, LspReference {
@@ -645,8 +646,8 @@ fn lsp_text_edit(source: String, start: i64, length: i64, replacement: String) -
     return "{\"range\":" + lsp_range_json(source, start, length) + ",\"newText\":" + lsp_quote(replacement) + "}"
 }
 
-fn lsp_rename_edits(hits: Vec[LspReference], name: String, documents: Vec[LspDocument]) -> String {
-    let files = Vec[String].new(); defer files.drop()
+fn lsp_rename_edits(hits: DomainVec[LspReference], name: String, documents: DomainVec[LspDocument]) -> String {
+    let files = DomainVec[String].new(); defer files.drop()
     for hit in hits {
         if lsp_is_library(hit.file) { continue }
         let mut known = false
@@ -774,7 +775,7 @@ fn lsp_outline_variants(semantic: LspSemantic, symbol: LspSymbol, source: String
 }
 
 fn lsp_outline(semantic: LspSemantic, path: String, source: String) -> String {
-    let declarations = Vec[LspSymbol].new(); defer declarations.drop()
+    let declarations = DomainVec[LspSymbol].new(); defer declarations.drop()
     for symbol in semantic.symbols {
         if symbol.file == path && symbol.owner == "" && symbol.kind != "local" && symbol.kind != "param" {
             declarations.push(symbol)
@@ -807,7 +808,7 @@ fn lsp_member_base(name: String) -> String {
     return byte_slice(name, start, at)
 }
 
-fn lsp_completion_add(output: i64, seen: HashMap[String, bool], label: String, kind: i64, detail: String, doc: String) {
+fn lsp_completion_add(output: i64, seen: DomainMap[String, bool], label: String, kind: i64, detail: String, doc: String) {
     if seen.contains(label) { return }
     let _previous = seen.insert(label, true)
     let _item = svec_push(output, "{\"label\":" + lsp_quote(label) + ",\"kind\":" + i64_text(kind) +
@@ -860,7 +861,7 @@ fn lsp_local_in_scope(semantic: LspSemantic, symbol: LspSymbol, source: String, 
 fn lsp_completion(semantic: LspSemantic, path: String, source: String, cursor: i64) -> String {
     if cursor < 0 { return "[]" }
     let output = svec_new()
-    let seen = HashMap[String, bool].create(); defer seen.drop()
+    let seen = DomainMap[String, bool].create(); defer seen.drop()
     let mut at = cursor
     while at > 0 && is_alnum(byte_at(source, at - 1)) { at -= 1 }
     while at > 0 && byte_at(source, at - 1) == 32 { at -= 1 }
@@ -980,7 +981,7 @@ fn lsp_signature_help(semantic: LspSemantic, path: String, source: String, curso
         bmeta_join(parameters, ",") + "]}],\"activeSignature\":0,\"activeParameter\":" + i64_text(active) + "}"
 }
 
-fn lsp_workspace_symbols(documents: Vec[LspDocument], query: String) -> String {
+fn lsp_workspace_symbols(documents: DomainVec[LspDocument], query: String) -> String {
     let items = svec_new()
     let needle = to_lower(query)
     for document in documents {
@@ -996,7 +997,7 @@ fn lsp_workspace_symbols(documents: Vec[LspDocument], query: String) -> String {
     return "[" + bmeta_join(items, ",") + "]"
 }
 
-fn lsp_code_actions(semantic: LspSemantic, path: String, source: String, params: String, documents: Vec[LspDocument]) -> String {
+fn lsp_code_actions(semantic: LspSemantic, path: String, source: String, params: String, documents: DomainVec[LspDocument]) -> String {
     let start = lsp_item_offset(source, params, "range.start")
     let end = lsp_item_offset(source, params, "range.end")
     if start < 0 || end < start { return "[]" }
@@ -1072,7 +1073,7 @@ fn lsp_semantic_advance(source: String, start: i64, end: i64, line: i64, charact
 
 struct LspTokenInterval { start: i64, end: i64, priority: i64 }
 
-fn lsp_token_heap_push(heap: Vec[LspTokenInterval], item: LspTokenInterval) {
+fn lsp_token_heap_push(heap: DomainVec[LspTokenInterval], item: LspTokenInterval) {
     heap.push(item)
     let mut index = heap.len() - 1
     while index > 0 {
@@ -1085,7 +1086,7 @@ fn lsp_token_heap_push(heap: Vec[LspTokenInterval], item: LspTokenInterval) {
     let _placed = heap.set(index, item)
 }
 
-fn lsp_token_heap_pop(heap: Vec[LspTokenInterval]) {
+fn lsp_token_heap_pop(heap: DomainVec[LspTokenInterval]) {
     let Some(last) = heap.pop() else { return }
     if heap.len() == 0 { return }
     let mut index = 0
@@ -1109,9 +1110,9 @@ fn lsp_token_symbol_key(path: String, offset: i64) -> String {
 fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> String {
     let pieces = fmt_scan(source).pieces
     let output = svec_new()
-    let intervals = Vec[LspTokenInterval].new(); defer intervals.drop()
-    let heap = Vec[LspTokenInterval].new(); defer heap.drop()
-    let targets = HashMap[String, i64].new(); defer targets.drop()
+    let intervals = DomainVec[LspTokenInterval].new(); defer intervals.drop()
+    let heap = DomainVec[LspTokenInterval].new(); defer heap.drop()
+    let targets = DomainMap[String, i64].new(); defer targets.drop()
     let references = semantic.references.len()
     for i in 0..references {
         let reference = semantic.references.index_get(i)
@@ -1192,7 +1193,7 @@ fn lsp_first_line_length(source: String, offset: i64, width: i64) -> i64 {
     return width
 }
 
-fn lsp_semantic_result(method: String, params: String, documents: Vec[LspDocument]) -> Result[String, String] {
+fn lsp_semantic_result(method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
     if method == "workspace/symbol" { return Ok(lsp_workspace_symbols(documents, lsp_item_text(params, "query"))) }
     let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
         return Err(lsp_query_error(-32602, error))
@@ -1258,7 +1259,7 @@ fn lsp_semantic_result(method: String, params: String, documents: Vec[LspDocumen
 
 // Keep the compiler's transient token, KIR and snapshot storage scoped to
 // the query. Move its JSON result into the caller's storage before releasing it.
-pub fn lsp_semantic_query(method: String, params: String, documents: Vec[LspDocument]) -> Result[String, String] {
+pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
     let scratch = ArenaMgr.create(ByteSize.b(268435456))
     defer scratch.destroy()
     let output = with (mem: scratch) {

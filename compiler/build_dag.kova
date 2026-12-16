@@ -1,7 +1,7 @@
 package kova_stage1
 import hir_facts.fact_wire
 import std.internal.rt
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.bytes.{Bytes}
 // The shared runtime operation is also declared privately by std.json and in
 // runtime_abi.kova. It transfers a length-bearing String from the buffer;
@@ -10,11 +10,11 @@ import std.bytes.{Bytes}
 pub extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 // Step IDs are insertion indices. Duplicate edges have set semantics, including
 // edges introduced by generated inputs. Plans contain sorted, parallel batches.
-pub struct BuildDag { names: Vec[String], dependencies: Vec[Vec[i64]], }
-pub struct BuildPlan { order: Vec[i64], batches: Vec[Vec[i64]], }
+pub struct BuildDag { names: DomainVec[String], dependencies: DomainVec[DomainVec[i64]], }
+pub struct BuildPlan { order: DomainVec[i64], batches: DomainVec[DomainVec[i64]], }
 
 pub fn build_dag_new() -> BuildDag {
-    return BuildDag { names: Vec[String].new(), dependencies: Vec[Vec[i64]].new() }
+    return BuildDag { names: DomainVec[String].new(), dependencies: DomainVec[DomainVec[i64]].new() }
 }
 pub fn build_dag_destroy(dag: BuildDag) {
     let dependencies = dag.dependencies; let names = dag.names; let mut i = 0
@@ -22,7 +22,7 @@ pub fn build_dag_destroy(dag: BuildDag) {
     dependencies.drop(); names.drop()
 }
 
-pub fn build_dag_add(dag: BuildDag, name: String) -> i64 { let id = dag.names.len(); dag.names.push(name); dag.dependencies.push(Vec[i64].new()); return id }
+pub fn build_dag_add(dag: BuildDag, name: String) -> i64 { let id = dag.names.len(); dag.names.push(name); dag.dependencies.push(DomainVec[i64].new()); return id }
 
 pub fn build_dag_depend(dag: BuildDag, consumer: i64, producer: i64) -> Result[void, String] {
     if consumer < 0 || consumer >= dag.names.len() || producer < 0 || producer >= dag.names.len() { return Err("invalid build dependency") }
@@ -48,15 +48,15 @@ pub fn build_dag_append(dag: BuildDag, source: BuildDag) -> Result[i64, String] 
     }
     return Ok(offset)
 }
-fn build_schedule(dag: BuildDag, active: Vec[bool]) -> Result[BuildPlan, String] {
-    let degree = Vec[i64].new(); let dependents = Vec[Vec[i64]].new(); defer degree.drop()
+fn build_schedule(dag: BuildDag, active: DomainVec[bool]) -> Result[BuildPlan, String] {
+    let degree = DomainVec[i64].new(); let dependents = DomainVec[DomainVec[i64]].new(); defer degree.drop()
     defer { let mut i = 0
         while i < dependents.len() { dependents.index_get(i).drop(); i += 1 }
         dependents.drop()
     }
     let mut id = 0; let mut count = 0
-    while id < dag.names.len() { degree.push(0); dependents.push(Vec[i64].new()); id += 1 }
-    let mut ready = Vec[i64].new(); id = 0
+    while id < dag.names.len() { degree.push(0); dependents.push(DomainVec[i64].new()); id += 1 }
+    let mut ready = DomainVec[i64].new(); id = 0
     while id < dag.names.len() {
         if active.index_get(id) { count += 1; let deps = dag.dependencies.index_get(id); let mut d = 0
             while d < deps.len() { let producer = deps.index_get(d)
@@ -67,9 +67,9 @@ fn build_schedule(dag: BuildDag, active: Vec[bool]) -> Result[BuildPlan, String]
         }
         id += 1
     }
-    let plan = BuildPlan { order: Vec[i64].new(), batches: Vec[Vec[i64]].new() }
+    let plan = BuildPlan { order: DomainVec[i64].new(), batches: DomainVec[DomainVec[i64]].new() }
     while !ready.is_empty() {
-        ready.sort_by(|a: i64, b: i64| { return a < b }); let batch = ready; ready = Vec[i64].new(); plan.batches.push(batch); let mut b = 0
+        ready.sort_by(|a: i64, b: i64| { return a < b }); let batch = ready; ready = DomainVec[i64].new(); plan.batches.push(batch); let mut b = 0
         while b < batch.len() { let producer = batch.index_get(b); plan.order.push(producer); let consumers = dependents.index_get(producer); let mut c = 0
             while c < consumers.len() { let consumer = consumers.index_get(c); let remaining = degree.index_get(consumer) - 1; degree.set(consumer, remaining)
                 if remaining == 0 { ready.push(consumer) }
@@ -97,13 +97,13 @@ pub fn build_plan_destroy(plan: BuildPlan) { let order = plan.order; let batches
 
 pub fn build_dag_plan(dag: BuildDag, target: i64) -> Result[BuildPlan, String] {
     if target < -1 || target >= dag.names.len() { return Err("unknown build target") }
-    let active = Vec[bool].new(); defer active.drop(); let mut id = 0
+    let active = DomainVec[bool].new(); defer active.drop(); let mut id = 0
     while id < dag.names.len() { active.push(true); id += 1 }
     let full = try build_schedule(dag, active)
     if target == -1 { return Ok(full) }
     build_plan_destroy(full); id = 0
     while id < active.len() { active.set(id, false); id += 1 }
-    let queue = Vec[i64].new(); defer queue.drop(); queue.push(target); active.set(target, true); id = 0
+    let queue = DomainVec[i64].new(); defer queue.drop(); queue.push(target); active.set(target, true); id = 0
     while id < queue.len() { let deps = dag.dependencies.index_get(queue.index_get(id)); let mut d = 0
         while d < deps.len() { let dep = deps.index_get(d)
             if !active.index_get(dep) { active.set(dep, true); queue.push(dep) }
@@ -118,12 +118,12 @@ pub struct BuildBmeta {
     pkg: String,
     semantic: String,
     link: String,
-    symbols: Vec[BuildSymbol],
+    symbols: DomainVec[BuildSymbol],
     // Legacy summaries must survive a binary round trip losslessly.
     payload: String,
 }
 pub struct BuildUsedSymbol { name: String, digest: String, }
-pub struct BuildUsedSymbols { pkg: String, referenced: Vec[BuildUsedSymbol], negative: Vec[String], }
+pub struct BuildUsedSymbols { pkg: String, referenced: DomainVec[BuildUsedSymbol], negative: DomainVec[String], }
 
 pub fn build_digest_valid(value: String) -> bool { return build_hex_valid(value, 64) }
 fn build_hex_valid(value: String, size: i64) -> bool {
@@ -178,9 +178,9 @@ pub fn build_symbol(kind: i64, name: String, signature: String,
     return BuildSymbol { kind: kind, name: name, signature: signature,
         digest: build_blake3_bytes(data), is_template: is_template, is_comptime: is_comptime }
 }
-fn build_sort_symbols(symbols: Vec[BuildSymbol]) -> Result[Vec[BuildSymbol], String] {
+fn build_sort_symbols(symbols: DomainVec[BuildSymbol]) -> Result[DomainVec[BuildSymbol], String] {
     // Copy so normalization never mutates a caller's table.
-    let sorted = Vec[BuildSymbol].new(); let mut i = 0
+    let sorted = DomainVec[BuildSymbol].new(); let mut i = 0
     while i < symbols.len() { let symbol = symbols.index_get(i)
         if symbol.kind < 0 || symbol.kind > 7 || build_str_len(symbol.name) == 0 ||
             build_str_len(symbol.name) > 65535 || build_str_len(symbol.signature) > 65535 || !build_digest_valid(symbol.digest) {
@@ -198,7 +198,7 @@ fn build_sort_symbols(symbols: Vec[BuildSymbol]) -> Result[Vec[BuildSymbol], Str
     return Ok(sorted)
 }
 
-pub fn build_bmeta(pkg: String, symbols: Vec[BuildSymbol], artifact: String) -> Result[BuildBmeta, String] {
+pub fn build_bmeta(pkg: String, symbols: DomainVec[BuildSymbol], artifact: String) -> Result[BuildBmeta, String] {
     if build_str_len(pkg) > 65535 { return Err("bmeta package name is too long") }
     if !build_str_eq(artifact, "") && !build_digest_valid(artifact) { return Err("invalid artifact digest") }
     let sorted = try build_sort_symbols(symbols); let data = build_hash_frame("keel.bmeta.semantic.v1"); defer data.drop(); build_frame(data, pkg)
@@ -215,7 +215,7 @@ fn build_link_fingerprint(semantic: String, artifact: String) -> String {
     let data = build_hash_frame("keel.bmeta.link.v1"); defer data.drop(); build_frame(data, build_zero_digest(semantic)); build_frame(data, build_zero_digest(artifact))
     return build_blake3_bytes(data)
 }
-fn build_json_list(items: Vec[String]) -> String { let out = build_buf_new(); build_buf_push_str(out, "["); let mut i = 0
+fn build_json_list(items: DomainVec[String]) -> String { let out = build_buf_new(); build_buf_push_str(out, "["); let mut i = 0
     while i < items.len() {
         if i > 0 { build_buf_push_str(out, ",") }
         build_buf_push_str(out, items.index_get(i)); i += 1
@@ -225,7 +225,7 @@ fn build_json_list(items: Vec[String]) -> String { let out = build_buf_new(); bu
 }
 fn build_bool(value: bool) -> String { return if value { "true" } else { "false" } }
 
-pub fn build_bmeta_json(metadata: BuildBmeta) -> String { let symbols = Vec[String].new(); defer symbols.drop(); let mut i = 0
+pub fn build_bmeta_json(metadata: BuildBmeta) -> String { let symbols = DomainVec[String].new(); defer symbols.drop(); let mut i = 0
     while i < metadata.symbols.len() { let symbol = metadata.symbols.index_get(i)
         symbols.push("{\"is_comptime\":" + build_bool(symbol.is_comptime) +
             ",\"is_template\":" + build_bool(symbol.is_template) + ",\"kind\":" + build_quote(build_kind(symbol.kind)) +
@@ -284,8 +284,8 @@ fn build_json_flag(text: String, key: String) -> bool { return build_str_eq(buil
 pub fn build_canonical_json(text: String) -> Result[String, String] { return build_canonical_value(text, 0) }
 fn build_canonical_value(text: String, depth: i64) -> Result[String, String] {
     if depth > 256 { return Err("bmeta JSON nesting limit") }
-    let cursor = BuildJsonCursor.create(text); defer cursor.close(); cursor.skip_ws(); let first = cursor.peek_byte(); let names = Vec[String].new()
-    let values = Vec[String].new(); defer names.drop(); defer values.drop()
+    let cursor = BuildJsonCursor.create(text); defer cursor.close(); cursor.skip_ws(); let first = cursor.peek_byte(); let names = DomainVec[String].new()
+    let values = DomainVec[String].new(); defer names.drop(); defer values.drop()
     if first == 123 { cursor.expect_object_start() catch { return Err("invalid JSON object") }
         while true { let next = cursor.next_object_field() catch { return Err("invalid JSON field") }; let Some(name) = next else { break }
             let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; let value = try build_canonical_value(raw, depth + 1); let mut j = names.len(); names.push(name); values.push(value)
@@ -316,7 +316,7 @@ fn build_canonical_value(text: String, depth: i64) -> Result[String, String] {
     build_buf_push_str(out, if first == 123 { "}" } else { "]" })
     return Ok(build_buf_as_str(out))
 }
-fn build_json_array(text: String) -> Result[Vec[String], String] { let result = Vec[String].new()
+fn build_json_array(text: String) -> Result[DomainVec[String], String] { let result = DomainVec[String].new()
     if build_str_eq(text, "") { return Ok(result) }
     let cursor = BuildJsonCursor.create(text); defer cursor.close(); cursor.expect_array_start() catch { return Err("expected bmeta array") }
     while cursor.next_array_elem() catch { return Err("invalid bmeta array") } {
@@ -358,9 +358,9 @@ fn build_layout(collection: String, item: String) -> Result[String, String] { le
     build_buf_push_str(out, "]")
     return Ok(build_buf_as_str(out))
 }
-fn build_legacy_symbols(summary: String) -> Result[Vec[BuildSymbol], String] {
-    let collections = Vec[String].new(); collections.push("fns"); collections.push("methods"); collections.push("structs"); collections.push("enums")
-    collections.push("traits"); collections.push("aliases"); collections.push("keys"); collections.push("consts"); collections.push("impls"); let symbols = Vec[BuildSymbol].new(); let mut c = 0
+fn build_legacy_symbols(summary: String) -> Result[DomainVec[BuildSymbol], String] {
+    let collections = DomainVec[String].new(); collections.push("fns"); collections.push("methods"); collections.push("structs"); collections.push("enums")
+    collections.push("traits"); collections.push("aliases"); collections.push("keys"); collections.push("consts"); collections.push("impls"); let symbols = DomainVec[BuildSymbol].new(); let mut c = 0
     while c < collections.len() {
         let collection = collections.index_get(c); let items = try build_json_array(build_json_raw(summary, collection)); let mut i = 0
         while i < items.len() { let item = items.index_get(i); let name = build_json_text(item, "name")
@@ -401,7 +401,7 @@ fn build_contains(text: String, needle: String) -> bool { let mut i = 0
 
 // Fact-bearing envelopes use the summary declarations as the canonical export
 // table. A second table must agree before it can drive cache dependency checks.
-fn build_bmeta_validate_exports(summary: String, symbols: Vec[BuildSymbol]) -> Result[void, String] {
+fn build_bmeta_validate_exports(summary: String, symbols: DomainVec[BuildSymbol]) -> Result[void, String] {
     if build_json_raw(summary, "semantic_facts") == "" { return Ok(void) }
     let declarations = try build_legacy_symbols(summary)
     defer declarations.drop()
@@ -429,7 +429,7 @@ pub fn build_bmeta_parse_json(text: String) -> Result[BuildBmeta, String] { let 
     let version = build_json_raw(canonical, "version")
     if version != "" && version != "1" && version != "3" { return Err(BMETA_VERSION_ERROR) }
     try bmeta_validate_fact_section(summary, pkg, version == "3" && summary != "")
-    let mut symbols = Vec[BuildSymbol].new(); let table = build_json_raw(canonical, "symbols")
+    let mut symbols = DomainVec[BuildSymbol].new(); let table = build_json_raw(canonical, "symbols")
     if build_str_starts_with(table, "[") { let entries = try build_json_array(table); let mut i = 0
         while i < entries.len() { let entry = entries.index_get(i)
             let mut symbol = build_symbol(build_kind_id(build_json_text(entry, "kind")), build_json_text(entry, "name"),
@@ -538,7 +538,7 @@ pub fn build_bmeta_decode(bytes: Bytes) -> Result[BuildBmeta, String] {
     if 84 + pkg_len > end || count > (end - 84 - pkg_len) / 39 { return Err("truncated bmeta symbol table") }
     let prefix = bytes.slice(0, end) catch { return Err("truncated bmeta checksum") }; let checksum = build_blake3_bytes(prefix); prefix.drop()
     if !build_str_eq(checksum, build_digest(bytes, end)) { return Err("bmeta checksum mismatch") }
-    let pkg = try build_text(bytes, 84, pkg_len); let symbols = Vec[BuildSymbol].new()
+    let pkg = try build_text(bytes, 84, pkg_len); let symbols = DomainVec[BuildSymbol].new()
     let mut complete = false
     defer { if !complete { symbols.drop() } }
     let mut pos = 84 + pkg_len; let mut i = 0; let mut previous = ""
@@ -709,9 +709,9 @@ fn build_json_scan(text: String, start: i64, depth: i64) -> Result[i64, String] 
     }
     return Ok(pos)
 }
-struct BuildJsonCursor { text: String, state: Vec[i64] }
+struct BuildJsonCursor { text: String, state: DomainVec[i64] }
 impl BuildJsonCursor {
-    fn create(text: String) -> BuildJsonCursor { let state = Vec[i64].new(); state.push(0); state.push(0); state.push(0)
+    fn create(text: String) -> BuildJsonCursor { let state = DomainVec[i64].new(); state.push(0); state.push(0); state.push(0)
         return BuildJsonCursor { text: text, state: state }
     }
     fn close(self) { self.state.drop() }
@@ -757,19 +757,19 @@ impl BuildJsonCursor {
 }
 // BLAKE3-256, unkeyed. The output node retains its final block so ROOT is
 // applied to the final compression rather than to an intermediate chain value.
-struct BuildBlakeOutput { cv: Vec[u32], block: Vec[u32], counter: u64, size: u32, flags: u32 }
-fn build_blake_iv() -> Vec[u32] { let words = Vec[u32].new(); words.push(0x6a09e667); words.push(0xbb67ae85); words.push(0x3c6ef372); words.push(0xa54ff53a)
+struct BuildBlakeOutput { cv: DomainVec[u32], block: DomainVec[u32], counter: u64, size: u32, flags: u32 }
+fn build_blake_iv() -> DomainVec[u32] { let words = DomainVec[u32].new(); words.push(0x6a09e667); words.push(0xbb67ae85); words.push(0x3c6ef372); words.push(0xa54ff53a)
     words.push(0x510e527f); words.push(0x9b05688c); words.push(0x1f83d9ab); words.push(0x5be0cd19)
     return words
 }
 fn build_rotr(word: u32, shift: u32) -> u32 { return (word >> shift) | (word << (32 - shift)) }
-fn build_blake_g(v: Vec[u32], a: i64, b: i64, c: i64, d: i64, x: u32, y: u32) {
+fn build_blake_g(v: DomainVec[u32], a: i64, b: i64, c: i64, d: i64, x: u32, y: u32) {
     v.set(a, v.index_get(a).wrapping_add(v.index_get(b)).wrapping_add(x)); v.set(d, build_rotr(v.index_get(d) ^ v.index_get(a), 16))
     v.set(c, v.index_get(c).wrapping_add(v.index_get(d))); v.set(b, build_rotr(v.index_get(b) ^ v.index_get(c), 12))
     v.set(a, v.index_get(a).wrapping_add(v.index_get(b)).wrapping_add(y)); v.set(d, build_rotr(v.index_get(d) ^ v.index_get(a), 8))
     v.set(c, v.index_get(c).wrapping_add(v.index_get(d))); v.set(b, build_rotr(v.index_get(b) ^ v.index_get(c), 7))
 }
-fn build_blake_compress(node: BuildBlakeOutput, root: bool) -> Vec[u32] {
+fn build_blake_compress(node: BuildBlakeOutput, root: bool) -> DomainVec[u32] {
     let v = node.cv.clone(); defer v.drop(); let iv = build_blake_iv(); defer iv.drop(); let mut i = 0
     while i < 4 { v.push(iv.index_get(i)); i += 1 }
     v.push(builtin.truncate[u32](node.counter)); v.push(builtin.truncate[u32](node.counter >> 32)); v.push(node.size); v.push(node.flags | (if root { 8 } else { 0 })); let mut m = node.block.clone()
@@ -777,11 +777,11 @@ fn build_blake_compress(node: BuildBlakeOutput, root: bool) -> Vec[u32] {
     while round < 7 { build_blake_g(v, 0, 4, 8, 12, m.index_get(0), m.index_get(1)); build_blake_g(v, 1, 5, 9, 13, m.index_get(2), m.index_get(3))
         build_blake_g(v, 2, 6, 10, 14, m.index_get(4), m.index_get(5)); build_blake_g(v, 3, 7, 11, 15, m.index_get(6), m.index_get(7))
         build_blake_g(v, 0, 5, 10, 15, m.index_get(8), m.index_get(9)); build_blake_g(v, 1, 6, 11, 12, m.index_get(10), m.index_get(11))
-        build_blake_g(v, 2, 7, 8, 13, m.index_get(12), m.index_get(13)); build_blake_g(v, 3, 4, 9, 14, m.index_get(14), m.index_get(15)); let next = Vec[u32].new(); i = 0
+        build_blake_g(v, 2, 7, 8, 13, m.index_get(12), m.index_get(13)); build_blake_g(v, 3, 4, 9, 14, m.index_get(14), m.index_get(15)); let next = DomainVec[u32].new(); i = 0
         while i < 16 { next.push(m.index_get(permutation[i])); i += 1 }
         m.drop(); m = next; round += 1
     }
-    m.drop(); let result = Vec[u32].new(); i = 0
+    m.drop(); let result = DomainVec[u32].new(); i = 0
     while i < 8 { result.push(v.index_get(i) ^ v.index_get(i + 8)); i += 1 }
     return result
 }
@@ -795,7 +795,7 @@ fn build_blake_tree(bytes: Bytes, start: i64, size: i64, chunk: u64) -> BuildBla
         return BuildBlakeOutput { cv: build_blake_iv(), block: block, counter: 0, size: 64, flags: 4 }
     }
     let mut cv = build_blake_iv(); let mut offset = 0
-    while true { let remaining = size - offset; let block_size = if remaining > 64 { 64 } else { remaining }; let block = Vec[u32].new(); let mut word = 0
+    while true { let remaining = size - offset; let block_size = if remaining > 64 { 64 } else { remaining }; let block = DomainVec[u32].new(); let mut word = 0
         while word < 16 { let mut value: u32 = 0; let mut byte = 0
             while byte < 4 {
                 if word * 4 + byte < block_size { value = value | (builtin.lossy_to[u32](build_byte(bytes, start + offset + word * 4 + byte)) << builtin.lossy_to[u32](byte * 8)) }

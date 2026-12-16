@@ -1,7 +1,8 @@
 //! KIR lexical scanning, type reading, and scalar operand helpers.
 package kova_stage1
 
-import std.collections.{Vec, HashMap, HashSet}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.bytes.{Bytes}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, find_byte_offset, to_lower, contains}
 import std.fmt.{fmt_i64, fmt_u64}
@@ -14,7 +15,7 @@ import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
 import llvm_kir_types
 
 fn lkp_cursor(line: LkpLine) -> LkpCursor {
-    let position = Vec[i64].with_capacity(1)
+    let position = DomainVec[i64].with_capacity(1)
     position.push(0)
     return LkpCursor { line: line, position: position }
 }
@@ -148,8 +149,8 @@ fn lkp_flag(c: LkpCursor, text: String) -> Result[void, String] {
 
 fn lkp_new_type(kind: String, name: String) -> LkpType {
     return LkpType {
-        kind: kind, name: name, fields: Vec[LkpField].new(),
-        cases: Vec[LkpSignature].new(), members: Vec[i64].new(),
+        kind: kind, name: name, fields: DomainVec[LkpField].new(),
+        cases: DomainVec[LkpSignature].new(), members: DomainVec[i64].new(),
     }
 }
 
@@ -171,7 +172,7 @@ fn lkp_type(p: LkpParser, id: i64) -> LkpType {
     return p.module.types.index_get(id)
 }
 
-fn lkp_intern(p: LkpParser, kind: String, first: i64, second: i64, name: String, members: Vec[i64]) -> i64 {
+fn lkp_intern(p: LkpParser, kind: String, first: i64, second: i64, name: String, members: DomainVec[i64]) -> i64 {
     defer members.drop()
     let mut key = kind + ":" + fmt_i64(first) + ":" + fmt_i64(second) + ":" + name
     let mut i = 0
@@ -196,7 +197,7 @@ fn lkp_copy_text(text: String) -> String {
 }
 
 fn lkp_insert_derived(p: LkpParser, key: String, kind: String, first: i64, second: i64,
-                      name: String, members: Vec[i64]) -> i64 {
+                      name: String, members: DomainVec[i64]) -> i64 {
     let mut ty = lkp_new_type(kind, name)
     ty.first = first
     ty.second = second
@@ -213,7 +214,7 @@ fn lkp_insert_derived(p: LkpParser, key: String, kind: String, first: i64, secon
 }
 
 fn lkp_derived(p: LkpParser, kind: String, first: i64, second: i64) -> i64 {
-    return lkp_intern(p, kind, first, second, "", Vec[i64].new())
+    return lkp_intern(p, kind, first, second, "", DomainVec[i64].new())
 }
 
 fn lkp_value(p: LkpParser, c: LkpCursor, type_id: i64) -> Result[void, String] {
@@ -230,7 +231,7 @@ fn lkp_named_type(p: LkpParser, c: LkpCursor, name: String, kind: String) -> Res
     return Ok(id)
 }
 
-fn lkp_type_list(p: LkpParser, c: LkpCursor, members: Vec[i64]) -> Result[void, String] {
+fn lkp_type_list(p: LkpParser, c: LkpCursor, members: DomainVec[i64]) -> Result[void, String] {
     try lkp_expect(c, 40, "(")
     if lkp_take(c, 41) { return Ok(void) }
     while true {
@@ -254,7 +255,7 @@ fn lkp_error_member(p: LkpParser, c: LkpCursor) -> Result[i64, String] {
 }
 
 fn lkp_error_union(p: LkpParser, c: LkpCursor, first: i64) -> Result[i64, String] {
-    let members = Vec[i64].new()
+    let members = DomainVec[i64].new()
     defer members.drop()
     members.push(first)
     while true {
@@ -296,13 +297,13 @@ fn lkp_read_type(p: LkpParser, c: LkpCursor) -> Result[i64, String] {
         let target = try lkp_word(c, ":,")
         if name == "dyn" {
             if !p.traits.contains(target) { return Err(lkp_error(c, "unknown trait " + target)) }
-            return Ok(lkp_intern(p, "dyn", -1, -1, target, Vec[i64].new()))
+            return Ok(lkp_intern(p, "dyn", -1, -1, target, DomainVec[i64].new()))
         }
         return lkp_named_type(p, c, target, name)
     }
     if name == "fnptr" || name == "closure" {
         try lkp_expect(c, 58, ":")
-        let members = Vec[i64].new()
+        let members = DomainVec[i64].new()
         defer members.drop()
         try lkp_type_list(p, c, members)
         try lkp_expect(c, 58, ":")
@@ -343,18 +344,18 @@ fn lkp_read_type(p: LkpParser, c: LkpCursor) -> Result[i64, String] {
     return lkp_named_type(p, c, name, "")
 }
 
-fn lkp_new_parser(module: LkpModule, legacy: bool, lines: Vec[LkpLine]) -> LkpParser {
+fn lkp_new_parser(module: LkpModule, legacy: bool, lines: DomainVec[LkpLine]) -> LkpParser {
     let parser = LkpParser {
         module: module, legacy: legacy, lines: lines,
-        named: HashMap[String, i64].new(), derived: HashMap[String, i64].new(),
-        primitives: HashMap[String, i64].new(), semantic_count: Vec[i64].new(),
-        traits: HashMap[String, i64].new(), functions: HashMap[String, i64].new(),
-        runtime: HashMap[String, LkpSignature].new(), aliases: HashMap[String, u64].new(),
-        contexts: HashMap[u64, i64].new(),
-        comments: Vec[LkpLocation].try_owned_with_capacity(0) ?? Vec[LkpLocation].new(),
-        cgu_sources: HashMap[i64, LkpCguOrigin].new(),
-        source_cursor: Vec[i64].new(), binding_counter: Vec[i64].new(), cleanup_compat: Vec[bool].new(),
-        assignments: Vec[String].new(),
+        named: DomainMap[String, i64].new(), derived: DomainMap[String, i64].new(),
+        primitives: DomainMap[String, i64].new(), semantic_count: DomainVec[i64].new(),
+        traits: DomainMap[String, i64].new(), functions: DomainMap[String, i64].new(),
+        runtime: DomainMap[String, LkpSignature].new(), aliases: DomainMap[String, u64].new(),
+        contexts: DomainMap[u64, i64].new(),
+        comments: DomainVec[LkpLocation].try_owned_with_capacity(0) ?? DomainVec[LkpLocation].new(),
+        cgu_sources: DomainMap[i64, LkpCguOrigin].new(),
+        source_cursor: DomainVec[i64].new(), binding_counter: DomainVec[i64].new(), cleanup_compat: DomainVec[bool].new(),
+        assignments: DomainVec[String].new(),
     }
     let mut types = 0
     let mut i = 0
@@ -450,7 +451,7 @@ fn lkp_register_runtime(p: LkpParser, text: String, alias: bool) -> Result[void,
     defer c.position.drop()
     let name = try lkp_word(c, "")
     let result = lkp_primitive(p, try lkp_word(c, ""))
-    let params = Vec[LkpField].new()
+    let params = DomainVec[LkpField].new()
     while lkp_peek(c) >= 0 {
         params.push(LkpField { name: "", type_id: lkp_primitive(p, try lkp_word(c, "")) })
     }
@@ -528,7 +529,7 @@ fn lkp_record_comment(p: LkpParser, c: LkpCursor) -> Result[void, String] {
             if prior.kind == tag && prior.name == name { return Ok(void) }
             i += 1
         }
-        lkp_global(p, LkpGlobal { kind: tag, name: name, text: value, symbols: Vec[String].new() })
+        lkp_global(p, LkpGlobal { kind: tag, name: name, text: value, symbols: DomainVec[String].new() })
     }
     return Ok(void)
 }
@@ -584,7 +585,7 @@ fn lkp_declare_type(p: LkpParser, c: LkpCursor, key: String) -> Result[void, Str
     return Ok(void)
 }
 
-fn lkp_find_field(fields: Vec[LkpField], name: String) -> i64 {
+fn lkp_find_field(fields: DomainVec[LkpField], name: String) -> i64 {
     let mut i = 0
     while i < fields.len() {
         if fields.index_get(i).name == name { return i }
@@ -616,7 +617,7 @@ fn lkp_define_type(p: LkpParser, c: LkpCursor, key: String) -> Result[void, Stri
                 }
                 i += 1
             }
-            let members = Vec[i64].new()
+            let members = DomainVec[i64].new()
             defer members.drop()
             if key == "TRAIT" || lkp_peek(c) == 40 { try lkp_type_list(p, c, members) }
             let mut result = -1
@@ -625,7 +626,7 @@ fn lkp_define_type(p: LkpParser, c: LkpCursor, key: String) -> Result[void, Stri
                 try lkp_expect(c, 62, ">")
                 result = try lkp_read_type(p, c)
             }
-            let params = Vec[LkpField].new()
+            let params = DomainVec[LkpField].new()
             i = 0
             while i < members.len() {
                 params.push(LkpField { name: "", type_id: members.index_get(i) })
@@ -663,7 +664,7 @@ fn lkp_declare_function(p: LkpParser, c: LkpCursor, external: bool, imported: bo
     let name = try lkp_word(c, "")
     if starts_with(name, "$kir.") { return Err(lkp_error(c, "reserved KIR intrinsic name " + name)) }
     let result = try lkp_read_type(p, c)
-    let params = Vec[LkpField].new()
+    let params = DomainVec[LkpField].new()
     defer params.drop()
     let bracketed = !p.legacy && lkp_take(c, 91)
     while lkp_peek(c) >= 0 && (!bracketed || lkp_peek(c) != 93) {
@@ -720,7 +721,7 @@ fn lkp_declare_function(p: LkpParser, c: LkpCursor, external: bool, imported: bo
     let id = p.module.functions.len()
     p.module.functions.push(LkpFunc {
         signature: LkpSignature { name: name, result: result, params: params.clone() },
-        is_extern: external, is_imported: imported, locations: Vec[LkpLocation].new(),
+        is_extern: external, is_imported: imported, locations: DomainVec[LkpLocation].new(),
     })
     let _old = p.functions.insert(name, id)
     return Ok(id)
@@ -787,9 +788,9 @@ fn lkp_check_assignment(p: LkpParser, c: LkpCursor, expected: i64, actual: i64) 
 
 // Only named parameters consume IDs. Scope restoration must never rewind
 // the counter within a body, even for disjoint blocks with the same names.
-fn lkp_scope(p: LkpParser, function_id: i64, bindings: Vec[LkpBinding]) -> LkpScope {
+fn lkp_scope(p: LkpParser, function_id: i64, bindings: DomainVec[LkpBinding]) -> LkpScope {
     let _reset = p.binding_counter.set(0, bindings.len())
-    return LkpScope { function_id: function_id, bindings: bindings, cleanups: Vec[i64].new() }
+    return LkpScope { function_id: function_id, bindings: bindings, cleanups: DomainVec[i64].new() }
 }
 
 fn lkp_restore(scope: LkpScope, bindings: i64, cleanups: i64) {
@@ -851,8 +852,8 @@ fn lkp_node(p: LkpParser, c: LkpCursor, scope: LkpScope, opcode: String) -> i64 
         else if opcode == "var" || opcode == "str" || opcode == "int" || opcode == "bool" || opcode == "float" { 1 }
         else { 0 }
     p.module.instructions.push(LkpInst {
-        opcode: opcode, operands: Vec[LkpOperand].with_capacity(capacity),
-        location: lkp_location(p, scope, c.line.number), cleanups: Vec[i64].new(),
+        opcode: opcode, operands: DomainVec[LkpOperand].with_capacity(capacity),
+        location: lkp_location(p, scope, c.line.number), cleanups: DomainVec[i64].new(),
     })
     return id
 }
@@ -867,7 +868,7 @@ fn lkp_set_node_type(p: LkpParser, id: i64, type_id: i64) {
     let _set = p.module.instructions.set(id, node)
 }
 
-fn lkp_exits(scope: LkpScope, base: i64, out: Vec[i64]) {
+fn lkp_exits(scope: LkpScope, base: i64, out: DomainVec[i64]) {
     let mut i = scope.cleanups.len()
     while i > base {
         i -= 1
@@ -875,25 +876,25 @@ fn lkp_exits(scope: LkpScope, base: i64, out: Vec[i64]) {
     }
 }
 
-fn lkp_word_arg(c: LkpCursor, operands: Vec[LkpOperand], delimiters: String) -> Result[String, String] {
+fn lkp_word_arg(c: LkpCursor, operands: DomainVec[LkpOperand], delimiters: String) -> Result[String, String] {
     let text = try lkp_word(c, delimiters)
     operands.push(LkpOperand { kind: "word", text: text })
     return Ok(text)
 }
 
-fn lkp_string_arg(c: LkpCursor, operands: Vec[LkpOperand]) -> Result[String, String] {
+fn lkp_string_arg(c: LkpCursor, operands: DomainVec[LkpOperand]) -> Result[String, String] {
     let text = try lkp_quoted(c, false)
     operands.push(LkpOperand { kind: "string", text: text })
     return Ok(text)
 }
 
-fn lkp_type_arg(p: LkpParser, c: LkpCursor, operands: Vec[LkpOperand]) -> Result[i64, String] {
+fn lkp_type_arg(p: LkpParser, c: LkpCursor, operands: DomainVec[LkpOperand]) -> Result[i64, String] {
     let id = try lkp_read_type(p, c)
     operands.push(LkpOperand { kind: "type", index: id })
     return Ok(id)
 }
 
-fn lkp_arg_types(p: LkpParser, c: LkpCursor, out: Vec[LkpOperand], start: i64, sig: LkpSignature, auto_deref: bool) -> Result[void, String] {
+fn lkp_arg_types(p: LkpParser, c: LkpCursor, out: DomainVec[LkpOperand], start: i64, sig: LkpSignature, auto_deref: bool) -> Result[void, String] {
     if out.len() - start != sig.params.len() { return Err(lkp_error(c, "wrong number of operands for " + sig.name)) }
     let mut i = 0
     while i < sig.params.len() {
@@ -910,7 +911,7 @@ fn lkp_arg_types(p: LkpParser, c: LkpCursor, out: Vec[LkpOperand], start: i64, s
     return Ok(void)
 }
 
-fn lkp_callable_params(p: LkpParser, c: LkpCursor, out: Vec[LkpOperand], start: i64, shape: LkpType, label: String) -> Result[void, String] {
+fn lkp_callable_params(p: LkpParser, c: LkpCursor, out: DomainVec[LkpOperand], start: i64, shape: LkpType, label: String) -> Result[void, String] {
     if out.len() - start != shape.members.len() { return Err(lkp_error(c, "wrong number of operands for " + label)) }
     let mut i = 0
     while i < shape.members.len() {
@@ -926,21 +927,21 @@ fn lkp_expect_kind(p: LkpParser, c: LkpCursor, id: i64, kind: String, label: Str
     return Ok(ty)
 }
 
-fn lkp_int_operand(out: Vec[LkpOperand], value: u64) {
+fn lkp_int_operand(out: DomainVec[LkpOperand], value: u64) {
     let index = out.len() - 1
     let mut operand = out.index_get(index)
     operand.integer_bits = Some(value)
     let _set = out.set(index, operand)
 }
 
-fn lkp_float_operand(out: Vec[LkpOperand], value: f64) {
+fn lkp_float_operand(out: DomainVec[LkpOperand], value: f64) {
     let index = out.len() - 1
     let mut operand = out.index_get(index)
     operand.float_value = Some(value)
     let _set = out.set(index, operand)
 }
 
-fn lkp_scalar(p: LkpParser, c: LkpCursor, out: Vec[LkpOperand]) -> Result[i64, String] {
+fn lkp_scalar(p: LkpParser, c: LkpCursor, out: DomainVec[LkpOperand]) -> Result[i64, String] {
     let id = try lkp_type_arg(p, c, out)
     let kind = lkp_type(p, id).kind
     let token = try lkp_word_arg(c, out, "")
@@ -1000,7 +1001,7 @@ fn lkp_float_exponent(text: String, start: i64) -> i64 {
     return if sign == 45 { -value } else { value }
 }
 
-fn lkp_decimal_divide(digits: Vec[i64], start: i64, divisor: i64) -> i64 {
+fn lkp_decimal_divide(digits: DomainVec[i64], start: i64, divisor: i64) -> i64 {
     let mut remainder = 0
     let mut i = start
     while i < digits.len() {
@@ -1034,7 +1035,7 @@ fn lkp_exact_subnormal(text: String, first: i64, last: i64, exponent: i64, fract
         }
         return exponent - 4 * fraction + zero_bits >= -1074
     }
-    let digits = Vec[i64].new()
+    let digits = DomainVec[i64].new()
     defer digits.drop()
     let mut i = first
     while i < last {
@@ -1162,7 +1163,7 @@ fn lkp_manager(p: LkpParser, operand: i64) -> bool {
     return name == "ArenaMgr" || name == "std.mem.ArenaMgr"
 }
 
-fn lkp_context_arg(p: LkpParser, c: LkpCursor, out: Vec[LkpOperand]) -> Result[u64, String] {
+fn lkp_context_arg(p: LkpParser, c: LkpCursor, out: DomainVec[LkpOperand]) -> Result[u64, String] {
     let id = try lkp_context_id(p, c)
     out.push(LkpOperand { kind: "word", text: fmt_u64(id), integer_bits: Some(id) })
     return Ok(id)

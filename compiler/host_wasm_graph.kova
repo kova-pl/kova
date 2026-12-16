@@ -17,7 +17,8 @@ import state
 import kinds
 import fmt_rules
 import std.bytes.{Bytes}
-import std.collections.{Vec, HashMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
 import std.fmt.{fmt_u64}
 import std.json.{JsonCursor, JsonBuilder}
@@ -27,21 +28,21 @@ import std.text.{split_vec, replace_all, find_byte_offset}
 pub struct HwsTraceCall { pub callee: i64, pub boundary: bool, pub line: i64 }
 pub struct HwsTraceFunction {
     pub id: i64, pub name: String, pub package: String, pub file: String, pub line: i64,
-    pub raw_bytes: i64, pub no_suspend: bool, pub calls: Vec[HwsTraceCall], pub is_pub: bool, pub layer: i64,
+    pub raw_bytes: i64, pub no_suspend: bool, pub calls: DomainVec[HwsTraceCall], pub is_pub: bool, pub layer: i64,
 }
 pub struct HwsTracePackage { pub name: String, pub layer: i64, pub raw_bytes: i64, pub gzip: Option[i64] }
 pub struct HwsTraceImport { pub file: String, pub source: String, pub target: String, pub is_lazy: bool }
 pub struct HwsTraceSymbols {
     pub build_id: String, pub entry: String, pub monolithic: i64, pub eager_std: i64,
-    pub packages: Vec[HwsTracePackage], pub functions: Vec[HwsTraceFunction], pub imports: Vec[HwsTraceImport],
-    pub source_hashes: Vec[HpsJsonField], pub target: String,
+    pub packages: DomainVec[HwsTracePackage], pub functions: DomainVec[HwsTraceFunction], pub imports: DomainVec[HwsTraceImport],
+    pub source_hashes: DomainVec[HpsJsonField], pub target: String,
     pub monolithic_gzip: Option[i64], pub loader_gzip: Option[i64],
 }
 
 fn hws_new_trace(target: String) -> HwsTraceSymbols {
     return HwsTraceSymbols {
-        build_id: "", entry: "", monolithic: 0, eager_std: 0, packages: Vec[HwsTracePackage].new(),
-        functions: Vec[HwsTraceFunction].new(), imports: Vec[HwsTraceImport].new(), source_hashes: Vec[HpsJsonField].new(),
+        build_id: "", entry: "", monolithic: 0, eager_std: 0, packages: DomainVec[HwsTracePackage].new(),
+        functions: DomainVec[HwsTraceFunction].new(), imports: DomainVec[HwsTraceImport].new(), source_hashes: DomainVec[HpsJsonField].new(),
         target: target, monolithic_gzip: None, loader_gzip: None,
     }
 }
@@ -80,7 +81,7 @@ fn hws_trace_call(raw: String) -> Result[HwsTraceCall, String] {
 fn hws_trace_function(raw: String) -> Result[HwsTraceFunction, String] {
     let fields = try hws_fields(raw)
     defer fields.drop()
-    let calls = Vec[HwsTraceCall].new()
+    let calls = DomainVec[HwsTraceCall].new()
     let mut complete = false
     defer { if !complete { calls.drop() } }
     let records = try hws_items(hws_get(fields, "calls"))
@@ -151,7 +152,7 @@ fn hws_trace_package_json(package: HwsTracePackage) -> String {
 }
 
 fn hws_trace_function_json(function: HwsTraceFunction) -> String {
-    let calls = Vec[String].new()
+    let calls = DomainVec[String].new()
     defer calls.drop()
     for site in function.calls {
         calls.push("{\"callee_fn_id\":" + i64_text(site.callee) + ",\"suspendable_boundary\":" +
@@ -167,10 +168,10 @@ fn hws_trace_function_json(function: HwsTraceFunction) -> String {
 }
 
 pub fn hws_trace_symbols_json(symbols: HwsTraceSymbols) -> String {
-    let packages = Vec[String].new()
-    let functions = Vec[String].new()
-    let imports = Vec[String].new()
-    let hashes = Vec[HpsJsonField].new()
+    let packages = DomainVec[String].new()
+    let functions = DomainVec[String].new()
+    let imports = DomainVec[String].new()
+    let hashes = DomainVec[HpsJsonField].new()
     defer packages.drop()
     defer functions.drop()
     defer imports.drop()
@@ -198,16 +199,16 @@ pub fn hws_trace_fingerprint(mut symbols: HwsTraceSymbols, artifact: String) -> 
 }
 
 pub struct HwsRewrite { pub file: String, pub target: String, pub make_lazy: bool }
-pub struct HwsGroup { pub name: String, pub members: Vec[String] }
+pub struct HwsGroup { pub name: String, pub members: DomainVec[String] }
 pub struct HwsSplitPlan {
-    pub build_id: String, pub entry: String, pub lazy_packages: Vec[String], pub eager_packages: Vec[String],
-    pub groups: Vec[HwsGroup], pub prefetch: Vec[HwsGroup], pub rewrites: Vec[HwsRewrite], pub rationale: String,
+    pub build_id: String, pub entry: String, pub lazy_packages: DomainVec[String], pub eager_packages: DomainVec[String],
+    pub groups: DomainVec[HwsGroup], pub prefetch: DomainVec[HwsGroup], pub rewrites: DomainVec[HwsRewrite], pub rationale: String,
 }
 
 fn hws_new_split_plan(build_id: String, entry: String) -> HwsSplitPlan {
     return HwsSplitPlan {
-        build_id: build_id, entry: entry, lazy_packages: Vec[String].new(), eager_packages: Vec[String].new(),
-        groups: Vec[HwsGroup].new(), prefetch: Vec[HwsGroup].new(), rewrites: Vec[HwsRewrite].new(), rationale: "",
+        build_id: build_id, entry: entry, lazy_packages: DomainVec[String].new(), eager_packages: DomainVec[String].new(),
+        groups: DomainVec[HwsGroup].new(), prefetch: DomainVec[HwsGroup].new(), rewrites: DomainVec[HwsRewrite].new(), rationale: "",
     }
 }
 
@@ -226,7 +227,7 @@ pub fn hws_destroy_split_plan(plan: HwsSplitPlan) {
     rewrites.drop()
 }
 
-fn hws_parse_groups(raw: String, groups: Vec[HwsGroup]) -> Result[void, String] {
+fn hws_parse_groups(raw: String, groups: DomainVec[HwsGroup]) -> Result[void, String] {
     let fields = try hws_fields(raw)
     defer fields.drop()
     for field in fields { groups.push(HwsGroup { name: field.key, members: try hws_strings(field.value) }) }
@@ -265,8 +266,8 @@ pub fn hws_parse_split_plan(raw: String) -> Result[HwsSplitPlan, String] {
     return Ok(plan)
 }
 
-fn hws_groups_json(groups: Vec[HwsGroup]) -> String {
-    let fields = Vec[HpsJsonField].new()
+fn hws_groups_json(groups: DomainVec[HwsGroup]) -> String {
+    let fields = DomainVec[HpsJsonField].new()
     defer fields.drop()
     for group in groups { fields.push(hws_field(group.name, hps_json_array(group.members))) }
     fields.sort_by(|a: HpsJsonField, b: HpsJsonField| { return build_less(a.key, b.key) })
@@ -274,7 +275,7 @@ fn hws_groups_json(groups: Vec[HwsGroup]) -> String {
 }
 
 pub fn hws_split_plan_json(plan: HwsSplitPlan) -> String {
-    let rewrites = Vec[String].new()
+    let rewrites = DomainVec[String].new()
     defer rewrites.drop()
     for rewrite in plan.rewrites {
         rewrites.push("{\"file\":" + hws_quote(rewrite.file) + ",\"target_package\":" + hws_quote(rewrite.target) +
@@ -295,13 +296,13 @@ pub struct HwsSavings {
     pub recommendation: String, pub reason: String,
 }
 pub struct HwsValidation {
-    pub errors: Vec[HwsSplitError], pub first_load: Vec[String],
+    pub errors: DomainVec[HwsSplitError], pub first_load: DomainVec[String],
     pub before: i64, pub after: i64, pub savings: HwsSavings,
 }
 
 fn hws_new_validation() -> HwsValidation {
     return HwsValidation {
-        errors: Vec[HwsSplitError].new(), first_load: Vec[String].new(), before: 0, after: 0,
+        errors: DomainVec[HwsSplitError].new(), first_load: DomainVec[String].new(), before: 0, after: 0,
         savings: HwsSavings { monolith_gzip: 0, overhead_gzip: 0, deferred_gzip: 0, delta: 0,
             recommendation: "keep_monolith", reason: "" },
     }
@@ -344,7 +345,7 @@ fn hws_f64_json(value: f64) -> String {
 }
 
 pub fn hws_validation_json(result: HwsValidation) -> String {
-    let errors = Vec[String].new()
+    let errors = DomainVec[String].new()
     defer errors.drop()
     for error in result.errors {
         errors.push("{\"code\":" + hws_quote(error.code) + ",\"package\":" + hws_quote(error.package) +
@@ -377,9 +378,9 @@ fn hws_link_key(file: String, target: String) -> String {
 }
 
 struct HwsTraceIndex {
-    packages: HashMap[String, HwsTracePackage], functions: HashMap[i64, HwsTraceFunction],
-    names: Vec[String], function_ids: Vec[i64], owners: HashMap[String, String],
-    incoming: HashMap[String, Vec[HwsTraceImport]], baseline: Vec[String], routes: Vec[String],
+    packages: DomainMap[String, HwsTracePackage], functions: DomainMap[i64, HwsTraceFunction],
+    names: DomainVec[String], function_ids: DomainVec[i64], owners: DomainMap[String, String],
+    incoming: DomainMap[String, DomainVec[HwsTraceImport]], baseline: DomainVec[String], routes: DomainVec[String],
     function_bytes: i64, package_bytes: i64,
 }
 
@@ -406,11 +407,11 @@ fn hws_destroy_trace_index(index: HwsTraceIndex) {
     routes.drop()
 }
 
-fn hws_expand(roots: Vec[String], deps: HashMap[String, Vec[String]], groups: HashMap[String, Vec[String]],
-    selected: Vec[String]) {
+fn hws_expand(roots: DomainVec[String], deps: DomainMap[String, DomainVec[String]], groups: DomainMap[String, DomainVec[String]],
+    selected: DomainVec[String]) {
     let pending = roots.clone()
     defer pending.drop()
-    let seen = HashMap[String, bool].new()
+    let seen = DomainMap[String, bool].new()
     defer seen.drop()
     while !pending.is_empty() {
         let name = pending.pop() ?? { "" }
@@ -422,12 +423,12 @@ fn hws_expand(roots: Vec[String], deps: HashMap[String, Vec[String]], groups: Ha
     }
 }
 
-fn hws_trace_graph(symbols: HwsTraceSymbols, roots: Vec[String], index: HwsTraceIndex) -> Result[void, String] {
-    let deps = HashMap[String, Vec[String]].new()
-    let groups = HashMap[String, Vec[String]].new()
+fn hws_trace_graph(symbols: HwsTraceSymbols, roots: DomainVec[String], index: HwsTraceIndex) -> Result[void, String] {
+    let deps = DomainMap[String, DomainVec[String]].new()
+    let groups = DomainMap[String, DomainVec[String]].new()
     defer deps.drop()
     defer groups.drop()
-    for name in index.names { deps.insert(name, Vec[String].new()) }
+    for name in index.names { deps.insert(name, DomainVec[String].new()) }
     defer {
         for name in index.names { if let Some(list) = deps.get(name) { list.drop() } }
     }
@@ -451,14 +452,14 @@ fn hws_trace_graph(symbols: HwsTraceSymbols, roots: Vec[String], index: HwsTrace
 fn hws_trace_index(symbols: HwsTraceSymbols) -> Result[HwsTraceIndex, String] {
     if symbols.build_id == "" { return Err("missing trace symbols build_id") }
     let mut index = HwsTraceIndex {
-        packages: HashMap[String, HwsTracePackage].new(), functions: HashMap[i64, HwsTraceFunction].new(),
-        names: Vec[String].new(), function_ids: Vec[i64].new(), owners: HashMap[String, String].new(),
-        incoming: HashMap[String, Vec[HwsTraceImport]].new(), baseline: Vec[String].new(), routes: Vec[String].new(),
+        packages: DomainMap[String, HwsTracePackage].new(), functions: DomainMap[i64, HwsTraceFunction].new(),
+        names: DomainVec[String].new(), function_ids: DomainVec[i64].new(), owners: DomainMap[String, String].new(),
+        incoming: DomainMap[String, DomainVec[HwsTraceImport]].new(), baseline: DomainVec[String].new(), routes: DomainVec[String].new(),
         function_bytes: 0, package_bytes: 0,
     }
     let mut complete = false
     defer { if !complete { hws_destroy_trace_index(index) } }
-    let roots = Vec[String].new()
+    let roots = DomainVec[String].new()
     defer roots.drop()
     roots.push(symbols.entry)
     for package in symbols.packages {
@@ -467,7 +468,7 @@ fn hws_trace_index(symbols: HwsTraceSymbols) -> Result[HwsTraceIndex, String] {
         }
         index.packages.insert(package.name, package)
         index.names.push(package.name)
-        index.incoming.insert(package.name, Vec[HwsTraceImport].new())
+        index.incoming.insert(package.name, DomainVec[HwsTraceImport].new())
         index.package_bytes = try hws_add_bytes(index.package_bytes, package.raw_bytes)
         if hws_static_layer(package) == 0 || package.name == HWS_STD_CORE { roots.push(package.name) }
     }
@@ -501,14 +502,14 @@ struct HwsConstraint {
     caller: String, caller_file: String, caller_line: i64, target: String, file: String, line: i64,
 }
 
-fn hws_constraints(index: HwsTraceIndex) -> Vec[HwsConstraint] {
-    let constraints = Vec[HwsConstraint].new()
+fn hws_constraints(index: HwsTraceIndex) -> DomainVec[HwsConstraint] {
+    let constraints = DomainVec[HwsConstraint].new()
     for id in index.function_ids {
         let Some(root) = index.functions.get(id) else { continue }
         if !root.no_suspend { continue }
-        let pending = Vec[i64].new()
-        let cuts = Vec[HwsConstraint].new()
-        let seen = HashMap[i64, bool].new()
+        let pending = DomainVec[i64].new()
+        let cuts = DomainVec[HwsConstraint].new()
+        let seen = DomainMap[i64, bool].new()
         defer pending.drop()
         defer cuts.drop()
         defer seen.drop()
@@ -563,8 +564,8 @@ fn hws_trace_gzip(index: HwsTraceIndex, name: String) -> i64 {
     return package.gzip ?? { hws_estimated_gzip(package.raw_bytes) }
 }
 
-fn hws_estimate_savings(symbols: HwsTraceSymbols, index: HwsTraceIndex, first_load: Vec[String],
-    lazy_packages: Vec[String], before: i64) -> Result[HwsSavings, String] {
+fn hws_estimate_savings(symbols: HwsTraceSymbols, index: HwsTraceIndex, first_load: DomainVec[String],
+    lazy_packages: DomainVec[String], before: i64) -> Result[HwsSavings, String] {
     let monolith = symbols.monolithic_gzip ?? { hws_estimated_gzip(before) }
     let mut deferred = 0
     let mut overhead = 0
@@ -595,8 +596,8 @@ fn hws_estimate_savings(symbols: HwsTraceSymbols, index: HwsTraceIndex, first_lo
 }
 
 fn hws_validate_modes(plan: HwsSplitPlan, entry: String, index: HwsTraceIndex, report: HwsValidation,
-    lazy_packages: Vec[String], eager_packages: Vec[String], groups: HashMap[String, Vec[String]],
-    rewrites: HashMap[String, bool]) {
+    lazy_packages: DomainVec[String], eager_packages: DomainVec[String], groups: DomainMap[String, DomainVec[String]],
+    rewrites: DomainMap[String, bool]) {
     for name in lazy_packages {
         if !hws_known(index, report, name, "") { continue }
         hws_mutable(index, report, name, "")
@@ -643,7 +644,7 @@ fn hws_validate_modes(plan: HwsSplitPlan, entry: String, index: HwsTraceIndex, r
     }
 }
 
-fn hws_projected_layer(index: HwsTraceIndex, entry: String, lazy_packages: Vec[String], name: String) -> i64 {
+fn hws_projected_layer(index: HwsTraceIndex, entry: String, lazy_packages: DomainVec[String], name: String) -> i64 {
     let Some(package) = index.packages.get(name) else { return 2 }
     let layer = hws_static_layer(package)
     if layer < 2 { return layer }
@@ -651,8 +652,8 @@ fn hws_projected_layer(index: HwsTraceIndex, entry: String, lazy_packages: Vec[S
 }
 
 fn hws_validate_graph(symbols: HwsTraceSymbols, index: HwsTraceIndex, report: HwsValidation,
-    lazy_packages: Vec[String], rewrites: HashMap[String, bool], deps: HashMap[String, Vec[String]]) {
-    for name in index.names { deps.insert(name, Vec[String].new()) }
+    lazy_packages: DomainVec[String], rewrites: DomainMap[String, bool], deps: DomainMap[String, DomainVec[String]]) {
+    for name in index.names { deps.insert(name, DomainVec[String].new()) }
     for site in symbols.imports {
         let is_lazy = rewrites.get(hws_link_key(site.file, site.target)) ?? { site.is_lazy }
         if is_lazy {
@@ -667,13 +668,13 @@ fn hws_validate_graph(symbols: HwsTraceSymbols, index: HwsTraceIndex, report: Hw
             if let Some(direct) = deps.get(site.source) { hpb_unique(direct, site.target) }
         }
     }
-    let waiting = HashMap[String, i64].new()
-    let dependents = HashMap[String, Vec[String]].new()
-    let ready = Vec[String].new()
+    let waiting = DomainMap[String, i64].new()
+    let dependents = DomainMap[String, DomainVec[String]].new()
+    let ready = DomainVec[String].new()
     defer waiting.drop()
     defer dependents.drop()
     defer ready.drop()
-    for name in index.names { dependents.insert(name, Vec[String].new()) }
+    for name in index.names { dependents.insert(name, DomainVec[String].new()) }
     defer {
         for name in index.names { if let Some(pending) = dependents.get(name) { pending.drop() } }
     }
@@ -716,7 +717,7 @@ fn hws_validate_graph(symbols: HwsTraceSymbols, index: HwsTraceIndex, report: Hw
     }
 }
 
-fn hws_check_plan(plan: HwsSplitPlan, symbols: HwsTraceSymbols, index: HwsTraceIndex, constraints: Vec[HwsConstraint]) -> Result[HwsValidation, String] {
+fn hws_check_plan(plan: HwsSplitPlan, symbols: HwsTraceSymbols, index: HwsTraceIndex, constraints: DomainVec[HwsConstraint]) -> Result[HwsValidation, String] {
     let mut report = hws_new_validation()
     let mut complete = false
     defer { if !complete { hws_destroy_validation(report) } }
@@ -731,9 +732,9 @@ fn hws_check_plan(plan: HwsSplitPlan, symbols: HwsTraceSymbols, index: HwsTraceI
     }
     let lazy_packages = hws_sorted_unique(plan.lazy_packages)
     let eager_packages = hws_sorted_unique(plan.eager_packages)
-    let groups = HashMap[String, Vec[String]].new()
-    let rewrites = HashMap[String, bool].new()
-    let deps = HashMap[String, Vec[String]].new()
+    let groups = DomainMap[String, DomainVec[String]].new()
+    let rewrites = DomainMap[String, bool].new()
+    let deps = DomainMap[String, DomainVec[String]].new()
     defer lazy_packages.drop()
     defer eager_packages.drop()
     defer groups.drop()
@@ -786,7 +787,7 @@ fn hws_validate_split(plan: HwsSplitPlan, symbols: HwsTraceSymbols) -> Result[Hw
 
 struct HwsPhase { name: String, start: f64, end: f64 }
 struct HwsHit { id: i64, order: i64, time: f64, phase: String, caller: i64, count: u64, phase_index: Option[i64] }
-struct HwsRuntimeTrace { id: String, phases: Vec[HwsPhase], hits: Vec[HwsHit] }
+struct HwsRuntimeTrace { id: String, phases: DomainVec[HwsPhase], hits: DomainVec[HwsHit] }
 
 fn hws_destroy_runtime_trace(trace: HwsRuntimeTrace) {
     let phases = trace.phases
@@ -795,7 +796,7 @@ fn hws_destroy_runtime_trace(trace: HwsRuntimeTrace) {
     hits.drop()
 }
 
-fn hws_f64(fields: Vec[HpsJsonField], key: String) -> Result[f64, String] {
+fn hws_f64(fields: DomainVec[HpsJsonField], key: String) -> Result[f64, String] {
     let cursor = JsonCursor.create(hws_get(fields, key))
     let value = cursor.read_f64() catch { return Err(key + ": invalid WASM JSON number") }
     cursor.expect_eof() catch { return Err(key + ": invalid WASM JSON number") }
@@ -824,7 +825,7 @@ fn hws_runtime_trace(raw: String) -> Result[HwsRuntimeTrace, String] {
     let fields = try hws_fields(raw)
     defer fields.drop()
     if (try hws_text(fields, "schema")) != "keel.wasm-trace.v1" { return Err("unexpected WASM JSON schema") }
-    let trace = HwsRuntimeTrace { id: try hws_text(fields, "build_id"), phases: Vec[HwsPhase].new(), hits: Vec[HwsHit].new() }
+    let trace = HwsRuntimeTrace { id: try hws_text(fields, "build_id"), phases: DomainVec[HwsPhase].new(), hits: DomainVec[HwsHit].new() }
     let mut complete = false
     defer { if !complete { hws_destroy_runtime_trace(trace) } }
     let phases = try hws_items(hws_get(fields, "phases"))
@@ -843,11 +844,11 @@ fn hws_runtime_trace(raw: String) -> Result[HwsRuntimeTrace, String] {
 
 struct HwsTouch { hit: HwsHit, phase: i64 }
 
-fn hws_first_touches(trace: HwsRuntimeTrace, index: HwsTraceIndex, touches: HashMap[i64, HwsTouch],
-    package_phase: HashMap[String, i64]) -> Result[void, String] {
+fn hws_first_touches(trace: HwsRuntimeTrace, index: HwsTraceIndex, touches: DomainMap[i64, HwsTouch],
+    package_phase: DomainMap[String, i64]) -> Result[void, String] {
     let mut end = 0.0
-    let last_phase = HashMap[String, i64].new()
-    let next_same = HashMap[i64, i64].new()
+    let last_phase = DomainMap[String, i64].new()
+    let next_same = DomainMap[i64, i64].new()
     defer last_phase.drop()
     defer next_same.drop()
     let mut i = 0
@@ -892,12 +893,12 @@ fn hws_first_touches(trace: HwsRuntimeTrace, index: HwsTraceIndex, touches: Hash
     return Ok(void)
 }
 
-fn hws_boot_package(phases: HashMap[String, i64], entry: String, name: String) -> bool {
+fn hws_boot_package(phases: DomainMap[String, i64], entry: String, name: String) -> bool {
     return name == entry || (phases.get(name) ?? { -1 }) == 0
 }
 
-fn hws_populate_plan(mut plan: HwsSplitPlan, symbols: HwsTraceSymbols, index: HwsTraceIndex, constraints: Vec[HwsConstraint],
-    phases: HashMap[String, i64]) -> Result[HwsValidation, String] {
+fn hws_populate_plan(mut plan: HwsSplitPlan, symbols: HwsTraceSymbols, index: HwsTraceIndex, constraints: DomainVec[HwsConstraint],
+    phases: DomainMap[String, i64]) -> Result[HwsValidation, String] {
     for name in index.routes { plan.lazy_packages.push(name) }
     let mut validated = try hws_check_plan(plan, symbols, index, constraints)
     let mut complete = false
@@ -908,7 +909,7 @@ fn hws_populate_plan(mut plan: HwsSplitPlan, symbols: HwsTraceSymbols, index: Hw
         if hws_boot_package(phases, symbols.entry, name) || hws_static_layer(package) < 2 ||
             hpb_contains(index.routes, name) || !hpb_contains(validated.first_load, name) { continue }
         let Some(sites) = index.incoming.get(name) else { continue }
-        let files = Vec[String].new()
+        let files = DomainVec[String].new()
         defer files.drop()
         let mut boot_site = false
         for site in sites {
@@ -956,11 +957,11 @@ fn hws_constraint_json(cut: HwsConstraint) -> String {
 }
 
 struct HwsPartitions {
-    total: i64, counts: HashMap[String, i64], phases: Vec[String], rows: Vec[String],
+    total: i64, counts: DomainMap[String, i64], phases: DomainVec[String], rows: DomainVec[String],
 }
 
 fn hws_partitions(total: i64) -> HwsPartitions {
-    return HwsPartitions { total: total, counts: HashMap[String, i64].new(), phases: Vec[String].new(), rows: Vec[String].new() }
+    return HwsPartitions { total: total, counts: DomainMap[String, i64].new(), phases: DomainVec[String].new(), rows: DomainVec[String].new() }
 }
 
 fn hws_destroy_partitions(partitions: HwsPartitions) {
@@ -972,7 +973,7 @@ fn hws_destroy_partitions(partitions: HwsPartitions) {
     rows.drop()
 }
 
-fn hws_add_count(counts: HashMap[String, i64], name: String, size: i64) {
+fn hws_add_count(counts: DomainMap[String, i64], name: String, size: i64) {
     counts.insert(name, (counts.get(name) ?? { 0 }) + size)
 }
 
@@ -987,7 +988,7 @@ fn hws_measure_json(raw: i64, total: i64) -> String {
 }
 
 fn hws_partition_json(partitions: HwsPartitions, boot: String, cold: String, deferred: String) -> String {
-    let names = Vec[HpsJsonField].new()
+    let names = DomainVec[HpsJsonField].new()
     defer names.drop()
     partitions.phases.sort_by(|a: String, b: String| { return build_less(a, b) })
     for phase in partitions.phases {
@@ -998,7 +999,7 @@ fn hws_partition_json(partitions: HwsPartitions, boot: String, cold: String, def
         "," + hws_quote(deferred) + ":" + hws_object(names)
 }
 
-fn hws_function_partitions(index: HwsTraceIndex, touches: HashMap[i64, HwsTouch], partitions: HwsPartitions) {
+fn hws_function_partitions(index: HwsTraceIndex, touches: DomainMap[i64, HwsTouch], partitions: HwsPartitions) {
     for id in index.function_ids {
         let Some(function) = index.functions.get(id) else { continue }
         let touch = touches.get(id) ?? {
@@ -1011,7 +1012,7 @@ fn hws_function_partitions(index: HwsTraceIndex, touches: HashMap[i64, HwsTouch]
     }
 }
 
-fn hws_package_partitions(index: HwsTraceIndex, trace: HwsRuntimeTrace, phases: HashMap[String, i64],
+fn hws_package_partitions(index: HwsTraceIndex, trace: HwsRuntimeTrace, phases: DomainMap[String, i64],
     plan: HwsSplitPlan, validated: HwsValidation, partitions: HwsPartitions) {
     for name in index.names {
         let Some(package) = index.packages.get(name) else { continue }
@@ -1047,8 +1048,8 @@ pub fn hws_analyze_trace(symbols: HwsTraceSymbols, raw_trace: String) -> Result[
     let trace = try hws_runtime_trace(raw_trace)
     defer hws_destroy_runtime_trace(trace)
     if trace.id != symbols.build_id { return Err("trace and symbols build_id mismatch") }
-    let touches = HashMap[i64, HwsTouch].new()
-    let package_phase = HashMap[String, i64].new()
+    let touches = DomainMap[i64, HwsTouch].new()
+    let package_phase = DomainMap[String, i64].new()
     defer touches.drop()
     defer package_phase.drop()
     try hws_first_touches(trace, index, touches, package_phase)
@@ -1065,8 +1066,8 @@ pub fn hws_analyze_trace(symbols: HwsTraceSymbols, raw_trace: String) -> Result[
     defer hws_destroy_partitions(packages)
     hws_function_partitions(index, touches, functions)
     hws_package_partitions(index, trace, package_phase, plan, validation, packages)
-    let phases = Vec[String].new()
-    let cuts = Vec[String].new()
+    let phases = DomainVec[String].new()
+    let cuts = DomainVec[String].new()
     defer phases.drop()
     defer cuts.drop()
     for phase in trace.phases {

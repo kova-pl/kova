@@ -17,7 +17,8 @@ import state
 import kinds
 import fmt_rules
 import std.bytes.{Bytes}
-import std.collections.{Vec, HashMap}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
 import std.fmt.{fmt_u64}
 import std.json.{JsonCursor, JsonBuilder}
@@ -30,12 +31,12 @@ pub struct HwsEdit {
 }
 
 struct HwsStagedSource { file: String, path: String, before: String, after: String, first: i64, end: i64 }
-pub struct HwsApplyResult { pub ok: bool, pub dry_run: bool, pub edits: Vec[HwsEdit], pub savings: HwsSavings }
-pub struct HwsVerifyRequest { pub input: String, pub project: i64, pub target: String, pub overlays: Vec[HostProjectOverlay] }
+pub struct HwsApplyResult { pub ok: bool, pub dry_run: bool, pub edits: DomainVec[HwsEdit], pub savings: HwsSavings }
+pub struct HwsVerifyRequest { pub input: String, pub project: i64, pub target: String, pub overlays: DomainVec[HostProjectOverlay] }
 pub struct HwsPrepareRequest {
     pub root: String, pub input: String, pub project: i64, pub plan: String, pub target: String, pub apply: bool, pub dry_run: bool,
 }
-pub struct HwsPrepared { pub handle: i64, pub overlays: Vec[HostProjectOverlay] }
+pub struct HwsPrepared { pub handle: i64, pub overlays: DomainVec[HostProjectOverlay] }
 
 struct HwsSplitSession {
     root: String, input: String, project: i64, target: String, apply: bool, plan: HwsSplitPlan,
@@ -43,7 +44,7 @@ struct HwsSplitSession {
 }
 
 pub fn hws_apply_result_json(result: HwsApplyResult) -> String {
-    let edits = Vec[String].new()
+    let edits = DomainVec[String].new()
     defer edits.drop()
     for edit in result.edits {
         edits.push("{\"file\":" + hws_quote(edit.file) + ",\"line\":" + i64_text(edit.line) +
@@ -55,7 +56,7 @@ pub fn hws_apply_result_json(result: HwsApplyResult) -> String {
         ",\"edits\":" + hws_raw_array(edits) + hws_savings_json(result.savings) + "}\n"
 }
 
-fn hws_block(edits: Vec[HwsEdit], file: String, package: String, reason: String) {
+fn hws_block(edits: DomainVec[HwsEdit], file: String, package: String, reason: String) {
     edits.push(HwsEdit { file: file, package: package, line: 0, before: "", after: "", applied: false, reason: reason })
 }
 
@@ -70,13 +71,13 @@ fn hws_source_path(root: String, file: String) -> Result[String, String] {
     return Ok(path)
 }
 
-fn hws_stage_source(session: HwsSplitSession, file: String, targets: Vec[HwsRewrite], edits: Vec[HwsEdit],
-    staged: Vec[HwsStagedSource]) -> Result[bool, String] {
+fn hws_stage_source(session: HwsSplitSession, file: String, targets: DomainVec[HwsRewrite], edits: DomainVec[HwsEdit],
+    staged: DomainVec[HwsStagedSource]) -> Result[bool, String] {
     let path = try hws_source_path(session.root, file)
     let source = driver_tool_read(path) catch { return Err("cannot read project source") }
     let parsed = try hws_scan_source_imports(source, file)
     defer parsed.imports.drop()
-    let matched = Vec[String].new()
+    let matched = DomainVec[String].new()
     defer matched.drop()
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
@@ -154,7 +155,7 @@ fn hws_replace_source(root: String, source: HwsStagedSource, restore: bool) -> R
     return Ok(void)
 }
 
-fn hws_mark_edits(edits: Vec[HwsEdit], first: i64, end: i64, applied: bool, reason: String) {
+fn hws_mark_edits(edits: DomainVec[HwsEdit], first: i64, end: i64, applied: bool, reason: String) {
     let mut i = first
     while i < end {
         let mut edit = edits.index_get(i)
@@ -165,7 +166,7 @@ fn hws_mark_edits(edits: Vec[HwsEdit], first: i64, end: i64, applied: bool, reas
     }
 }
 
-fn hws_publish_sources(root: String, staged: Vec[HwsStagedSource], edits: Vec[HwsEdit]) -> bool {
+fn hws_publish_sources(root: String, staged: DomainVec[HwsStagedSource], edits: DomainVec[HwsEdit]) -> bool {
     let mut next = 0
     while next < staged.len() {
         let source = staged.index_get(next)
@@ -190,8 +191,8 @@ fn hws_publish_sources(root: String, staged: Vec[HwsStagedSource], edits: Vec[Hw
     return true
 }
 
-fn hws_stage_rewrites(session: HwsSplitSession, dry_run: bool, candidates: Vec[HostProjectOverlay]) -> HwsApplyResult {
-    let edits = Vec[HwsEdit].new()
+fn hws_stage_rewrites(session: HwsSplitSession, dry_run: bool, candidates: DomainVec[HostProjectOverlay]) -> HwsApplyResult {
+    let edits = DomainVec[HwsEdit].new()
     let mut result = HwsApplyResult { ok: true, dry_run: dry_run, edits: edits, savings: session.validation.savings }
     if session.plan.rewrites.is_empty() { return result }
     let key = blake3_hex("wasm-split-apply\n" + session.root)
@@ -211,12 +212,12 @@ fn hws_stage_rewrites(session: HwsSplitSession, dry_run: bool, candidates: Vec[H
     requests.sort_by(|a: HwsRewrite, b: HwsRewrite| {
         return if a.file != b.file { build_less(a.file, b.file) } else { build_less(a.target, b.target) }
     })
-    let staged = Vec[HwsStagedSource].new()
+    let staged = DomainVec[HwsStagedSource].new()
     defer staged.drop()
     let mut i = 0
     while i < requests.len() {
         let file = requests.index_get(i).file
-        let targets = Vec[HwsRewrite].new()
+        let targets = DomainVec[HwsRewrite].new()
         defer targets.drop()
         while i < requests.len() && requests.index_get(i).file == file {
             targets.push(requests.index_get(i))
@@ -311,7 +312,7 @@ pub fn hws_close_split(handle: i64) {
 // handle is a successful dry run. The caller owns the overlays vector.
 pub fn hws_prepare_split(request: HwsPrepareRequest,
     verify: Option[fn(HwsVerifyRequest) -> String]) -> Result[HwsPrepared, String] {
-    let overlays = Vec[HostProjectOverlay].new()
+    let overlays = DomainVec[HostProjectOverlay].new()
     let failed = HwsPrepared { handle: 0, overlays: overlays }
     let session = hws_split_load(request, verify) catch reason {
         let report = hws_new_validation()
@@ -346,9 +347,9 @@ pub fn hws_prepare_split(request: HwsPrepareRequest,
     return Ok(HwsPrepared { handle: handle, overlays: overlays })
 }
 
-fn hws_split_dependencies(plan: HwsChunkPlan, roots: Vec[String], deps: HashMap[String, Vec[String]],
-    groups: HashMap[String, Vec[String]], requester: String, out: Vec[String]) -> Result[void, String] {
-    let selected = Vec[String].new()
+fn hws_split_dependencies(plan: HwsChunkPlan, roots: DomainVec[String], deps: DomainMap[String, DomainVec[String]],
+    groups: DomainMap[String, DomainVec[String]], requester: String, out: DomainVec[String]) -> Result[void, String] {
+    let selected = DomainVec[String].new()
     defer selected.drop()
     hws_expand(roots, deps, groups, selected)
     for name in selected {
@@ -360,13 +361,13 @@ fn hws_split_dependencies(plan: HwsChunkPlan, roots: Vec[String], deps: HashMap[
     return Ok(void)
 }
 
-fn hws_hint(plan: HwsSplitPlan, name: String, roots: Vec[String]) {
+fn hws_hint(plan: HwsSplitPlan, name: String, roots: DomainVec[String]) {
     for hint in plan.prefetch {
         if hint.name == name { for root in hint.members { roots.push(root) } }
     }
 }
 
-fn hws_set_field(fields: Vec[HpsJsonField], name: String, value: String, overwrite: bool) {
+fn hws_set_field(fields: DomainVec[HpsJsonField], name: String, value: String, overwrite: bool) {
     let mut i = 0
     while i < fields.len() {
         if fields.index_get(i).key == name {
@@ -385,9 +386,9 @@ pub fn hws_apply_split_layout(chunks: HwsChunkPlan, plan: HwsSplitPlan) -> Resul
             return Err("E_SPLIT_IMPORT: projected source does not produce lazy package " + name)
         }
     }
-    let groups = HashMap[String, Vec[String]].new()
-    let deps = HashMap[String, Vec[String]].new()
-    let roots = Vec[String].new()
+    let groups = DomainMap[String, DomainVec[String]].new()
+    let deps = DomainMap[String, DomainVec[String]].new()
+    let roots = DomainVec[String].new()
     defer groups.drop()
     defer deps.drop()
     defer roots.drop()
@@ -400,7 +401,7 @@ pub fn hws_apply_split_layout(chunks: HwsChunkPlan, plan: HwsSplitPlan) -> Resul
         if chunk.layer == 0 { roots.push(chunk.package.name) }
     }
     let entry = hws_chunk(chunks, chunks.entry)
-    let selected = Vec[String].new()
+    let selected = DomainVec[String].new()
     defer selected.drop()
     try hws_split_dependencies(chunks, roots, deps, groups, chunks.entry, selected)
     while !entry.preload.is_empty() { let _removed = entry.preload.pop() }
@@ -409,7 +410,7 @@ pub fn hws_apply_split_layout(chunks: HwsChunkPlan, plan: HwsSplitPlan) -> Resul
         for name in group.members {
             if name == chunks.entry { continue }
             let requests = group.members.clone()
-            let ids = Vec[String].new()
+            let ids = DomainVec[String].new()
             defer requests.drop()
             defer ids.drop()
             hws_hint(plan, name, requests)
@@ -419,7 +420,7 @@ pub fn hws_apply_split_layout(chunks: HwsChunkPlan, plan: HwsSplitPlan) -> Resul
     }
     for hint in plan.prefetch {
         if hint.name == chunks.entry { continue }
-        let ids = Vec[String].new()
+        let ids = DomainVec[String].new()
         defer ids.drop()
         try hws_split_dependencies(chunks, hint.members, deps, groups, "", ids)
         let raw = hps_json_array(ids)
@@ -584,7 +585,7 @@ fn hws_binary_imports(mut reader: HwsReader) -> Result[i64, String] {
     return Ok(functions)
 }
 
-fn hws_binary_names(mut section: HwsReader, names: HashMap[i64, String]) -> Result[void, String] {
+fn hws_binary_names(mut section: HwsReader, names: DomainMap[i64, String]) -> Result[void, String] {
     while section.position < section.end {
         let id = try section.byte()
         let size = try section.uint()
@@ -616,8 +617,8 @@ pub struct HwsBinaryExport { pub name: String, pub kind: i64, pub index: i64 }
 pub struct HwsDylinkMemory { pub size: i64, pub alignment: i64, pub table_size: i64, pub table_alignment: i64 }
 pub struct HwsBinarySizes {
     pub raw_bytes: i64, pub imported_functions: i64, pub start_function: Option[i64],
-    pub sections: Vec[HwsBinarySection], pub functions: Vec[HwsBinaryFunction], pub exports: Vec[HwsBinaryExport],
-    pub names: HashMap[i64, String], pub dylink_memory: Option[HwsDylinkMemory], pub dylink_needed: Vec[String],
+    pub sections: DomainVec[HwsBinarySection], pub functions: DomainVec[HwsBinaryFunction], pub exports: DomainVec[HwsBinaryExport],
+    pub names: DomainMap[i64, String], pub dylink_memory: Option[HwsDylinkMemory], pub dylink_needed: DomainVec[String],
 }
 
 pub fn hws_destroy_binary_sizes(module: HwsBinarySizes) {
@@ -727,7 +728,7 @@ fn hws_binary_elements(mut reader: HwsReader) -> Result[void, String] {
     return Ok(void)
 }
 
-fn hws_binary_dylink(mut reader: HwsReader, needed: Vec[String]) -> Result[Option[HwsDylinkMemory], String] {
+fn hws_binary_dylink(mut reader: HwsReader, needed: DomainVec[String]) -> Result[Option[HwsDylinkMemory], String] {
     let mut memory: Option[HwsDylinkMemory] = None
     while reader.position < reader.end {
         let id = try reader.byte()
@@ -754,7 +755,7 @@ fn hws_binary_dylink(mut reader: HwsReader, needed: Vec[String]) -> Result[Optio
     return Ok(memory)
 }
 
-fn hws_binary_code(mut section: HwsReader, types: Vec[i64], imported: i64, functions: Vec[HwsBinaryFunction]) -> Result[void, String] {
+fn hws_binary_code(mut section: HwsReader, types: DomainVec[i64], imported: i64, functions: DomainVec[HwsBinaryFunction]) -> Result[void, String] {
     let count = try section.count()
     for i in 0..count {
         if i >= types.len() || imported + i > HWS_LIMIT { return Err(section.fail("code body has no function declaration")) }
@@ -802,7 +803,7 @@ fn hws_binary_table(mut reader: HwsReader) -> Result[void, String] {
     return Ok(void)
 }
 
-fn hws_binary_exports(mut reader: HwsReader, exports: Vec[HwsBinaryExport]) -> Result[void, String] {
+fn hws_binary_exports(mut reader: HwsReader, exports: DomainVec[HwsBinaryExport]) -> Result[void, String] {
     let count = try reader.count()
     for _i in 0..count {
         let name = try reader.name()
@@ -814,7 +815,7 @@ fn hws_binary_exports(mut reader: HwsReader, exports: Vec[HwsBinaryExport]) -> R
 }
 
 fn hws_binary_names_finalize(result: HwsBinarySizes) {
-    let exports = HashMap[i64, String].new()
+    let exports = DomainMap[i64, String].new()
     defer exports.drop()
     for item in result.exports {
         if item.kind == 0 && !exports.contains(item.index) { exports.insert(item.index, item.name) }
@@ -836,13 +837,13 @@ pub fn hws_parse_binary_sizes(bytes: Bytes) -> Result[HwsBinarySizes, String] {
         if (try header.byte()) != expected { return Err(module.fail("invalid magic or core version")) }
     }
     let mut sizes = HwsBinarySizes {
-        raw_bytes: bytes.len(), imported_functions: 0, start_function: None, sections: Vec[HwsBinarySection].new(),
-        functions: Vec[HwsBinaryFunction].new(), exports: Vec[HwsBinaryExport].new(), names: HashMap[i64, String].new(),
-        dylink_memory: None, dylink_needed: Vec[String].new(),
+        raw_bytes: bytes.len(), imported_functions: 0, start_function: None, sections: DomainVec[HwsBinarySection].new(),
+        functions: DomainVec[HwsBinaryFunction].new(), exports: DomainVec[HwsBinaryExport].new(), names: DomainMap[i64, String].new(),
+        dylink_memory: None, dylink_needed: DomainVec[String].new(),
     }
     let mut complete = false
     defer { if !complete { hws_destroy_binary_sizes(sizes) } }
-    let types = Vec[i64].new()
+    let types = DomainVec[i64].new()
     defer types.drop()
     let mut data_count: Option[i64] = None
     let mut data_segments = 0

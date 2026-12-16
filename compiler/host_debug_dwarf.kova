@@ -3,7 +3,7 @@ package kova_stage1
 
 import host_debug_format
 import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len, byte_slice, starts_with}
 
 fn hdd_elf_note(bytes: Bytes, note: HddSection, big: bool, alignment: i64) -> String {
@@ -94,7 +94,7 @@ fn hdd_compressed_section(bytes: Bytes, mut section: HddSection, wide: bool, big
     return Ok(section)
 }
 
-fn hdd_elf(bytes: Bytes, sections: Vec[HddSection], symbols: Vec[HddSymbolTable]) -> Result[HddObject, String] {
+fn hdd_elf(bytes: Bytes, sections: DomainVec[HddSection], symbols: DomainVec[HddSymbolTable]) -> Result[HddObject, String] {
     let class = hdd_byte(bytes, 4)
     let encoding = hdd_byte(bytes, 5)
     if (class != 1 && class != 2) || (encoding != 1 && encoding != 2) { return Err(HDD_INVALID_OBJECT) }
@@ -145,7 +145,7 @@ fn hdd_elf(bytes: Bytes, sections: Vec[HddSection], symbols: Vec[HddSymbolTable]
         sections: sections, symbols: symbols, build_id: build_id })
 }
 
-fn hdd_macho_sections(bytes: Bytes, command: HddSection, wide: bool, big: bool, sections: Vec[HddSection]) -> Result[void, String] {
+fn hdd_macho_sections(bytes: Bytes, command: HddSection, wide: bool, big: bool, sections: DomainVec[HddSection]) -> Result[void, String] {
     let header = if wide { 72 } else { 56 }
     let stride = if wide { 80 } else { 68 }
     if command.end - command.start < header { return Err(HDD_INVALID_OBJECT) }
@@ -168,7 +168,7 @@ fn hdd_macho_sections(bytes: Bytes, command: HddSection, wide: bool, big: bool, 
     return Ok(void)
 }
 
-fn hdd_macho(bytes: Bytes, magic: u64, sections: Vec[HddSection], symbols: Vec[HddSymbolTable]) -> Result[HddObject, String] {
+fn hdd_macho(bytes: Bytes, magic: u64, sections: DomainVec[HddSection], symbols: DomainVec[HddSymbolTable]) -> Result[HddObject, String] {
     let big = magic == 0xcefaedfe || magic == 0xcffaedfe
     let wide = magic == 0xfeedfacf || magic == 0xcffaedfe
     let word = if wide { 8 } else { 4 }
@@ -209,12 +209,12 @@ fn hdd_macho(bytes: Bytes, magic: u64, sections: Vec[HddSection], symbols: Vec[H
 struct HddReader {
     bytes: Bytes,
     big_endian: bool,
-    position: Vec[i64],
+    position: DomainVec[i64],
     end: i64,
 }
 
 fn hdd_reader(image: HddObject, start: i64, end: i64) -> HddReader {
-    let position = Vec[i64].new()
+    let position = DomainVec[i64].new()
     position.push(start)
     return HddReader { bytes: image.bytes, big_endian: image.big_endian, position: position, end: end }
 }
@@ -420,7 +420,7 @@ struct HddAbbrev {
 
 struct HddAttribute { name: u64, form: u64, implicit: u64, }
 
-fn hdd_abbreviations(image: HddObject, offset: u64, entries: Vec[HddAbbrev], fields: Vec[HddAttribute]) -> Result[void, String] {
+fn hdd_abbreviations(image: HddObject, offset: u64, entries: DomainVec[HddAbbrev], fields: DomainVec[HddAttribute]) -> Result[void, String] {
     let Some(section) = hdd_find_section(image, ".debug_abbrev") else { return Err(HDD_INVALID_DWARF) }
     if offset >= builtin.lossy_to[u64](section.end - section.start) { return Err(HDD_INVALID_DWARF) }
     let reader = hdd_reader(image, section.start + builtin.lossy_to[i64](offset), section.end)
@@ -445,7 +445,7 @@ fn hdd_abbreviations(image: HddObject, offset: u64, entries: Vec[HddAbbrev], fie
     return Err(HDD_INVALID_DWARF)
 }
 
-fn hdd_find_abbrev(entries: Vec[HddAbbrev], code: u64) -> Result[HddAbbrev, String] {
+fn hdd_find_abbrev(entries: DomainVec[HddAbbrev], code: u64) -> Result[HddAbbrev, String] {
     if code != 0 && code <= builtin.lossy_to[u64](entries.len()) {
         let entry = entries.index_get(builtin.lossy_to[i64](code - 1))
         if entry.code == code { return Ok(entry) }
@@ -466,7 +466,7 @@ struct HddLineOps {
     line_base: i64,
     line_range: u64,
     opcode_base: u64,
-    operands: Vec[u64],
+    operands: DomainVec[u64],
 }
 
 fn hdd_old_line_file(reader: HddReader) -> Result[HddLineEntry, String] {
@@ -478,14 +478,14 @@ fn hdd_old_line_file(reader: HddReader) -> Result[HddLineEntry, String] {
     return Ok(HddLineEntry { path: path, directory: directory })
 }
 
-fn hdd_line_file(entry: HddLineEntry, directories: Vec[String]) -> String {
+fn hdd_line_file(entry: HddLineEntry, directories: DomainVec[String]) -> String {
     if entry.directory >= builtin.lossy_to[u64](directories.len()) { return entry.path }
     return hdd_debug_path(directories.index_get(builtin.lossy_to[i64](entry.directory)), entry.path)
 }
 
 fn hdd_line_v5_entries(image: HddObject, unit: HddUnit, encoding: HddEncoding, reader: HddReader,
-    output: Vec[String], directories: Vec[String], directory_table: bool, root: String) -> Result[void, String] {
-    let formats = Vec[HddLineFormat].new()
+    output: DomainVec[String], directories: DomainVec[String], directory_table: bool, root: String) -> Result[void, String] {
+    let formats = DomainVec[HddLineFormat].new()
     defer formats.drop()
     let count = try hdd_read(reader, 1)
     for i in 0..builtin.lossy_to[i64](count) {
@@ -526,13 +526,13 @@ fn hdd_line_adjust(line: i64, delta: i64) -> Result[i64, String] {
     return Ok(builtin.lossy_to[i64](total))
 }
 
-fn hdd_location(files: Vec[String], file: u64, line: u64, column: u64) -> HddLineLocation {
+fn hdd_location(files: DomainVec[String], file: u64, line: u64, column: u64) -> HddLineLocation {
     if file >= builtin.lossy_to[u64](files.len()) { return HddLineLocation {} }
     return HddLineLocation { file: files.index_get(builtin.lossy_to[i64](file)), line: line, column: column }
 }
 
 fn hdd_line_program(image: HddObject, reader: HddReader, encoding: HddEncoding, ops: HddLineOps,
-    directories: Vec[String], files: Vec[String], target: u64) -> Result[HddLineLocation, String] {
+    directories: DomainVec[String], files: DomainVec[String], target: u64) -> Result[HddLineLocation, String] {
     let mut state = HddLineState {}
     let mut previous = HddLineState {}
     let mut have_row = false
@@ -592,7 +592,7 @@ fn hdd_line_program(image: HddObject, reader: HddReader, encoding: HddEncoding, 
     return Ok(HddLineLocation {})
 }
 
-fn hdd_line_table(image: HddObject, unit: HddUnit, files: Vec[String], target: u64) -> Result[HddLineLocation, String] {
+fn hdd_line_table(image: HddObject, unit: HddUnit, files: DomainVec[String], target: u64) -> Result[HddLineLocation, String] {
     if unit.line_offset.code == 0 { return Ok(HddLineLocation {}) }
     let Some(section) = hdd_find_section(image, ".debug_line") else { return Err(HDD_INVALID_DWARF) }
     let offset = unit.line_offset.number
@@ -625,10 +625,10 @@ fn hdd_line_table(image: HddObject, unit: HddUnit, files: Vec[String], target: u
     let line_range = try hdd_read(header, 1)
     let opcode_base = try hdd_read(header, 1)
     if minimum == 0 || max_ops == 0 || line_range == 0 || opcode_base == 0 { return Err(HDD_INVALID_DWARF) }
-    let operands = Vec[u64].new()
+    let operands = DomainVec[u64].new()
     defer operands.drop()
     for i in 1..builtin.lossy_to[i64](opcode_base) { operands.push(try hdd_read(header, 1)) }
-    let directories = Vec[String].new()
+    let directories = DomainVec[String].new()
     defer directories.drop()
     let root = try hdd_form_text(image, unit, unit.directory)
     if version == 5 {
@@ -671,7 +671,7 @@ struct HddDie {
     call_column: u64 = 0,
 }
 
-fn hdd_read_die(reader: HddReader, unit: HddUnit, abbrev: HddAbbrev, fields: Vec[HddAttribute],
+fn hdd_read_die(reader: HddReader, unit: HddUnit, abbrev: HddAbbrev, fields: DomainVec[HddAttribute],
     mut die: HddDie) -> Result[HddDie, String] {
     for i in abbrev.first..abbrev.end {
         let attr = fields.index_get(i)
@@ -694,7 +694,7 @@ fn hdd_read_die(reader: HddReader, unit: HddUnit, abbrev: HddAbbrev, fields: Vec
 }
 
 fn hdd_read_unit_attributes(reader: HddReader, mut unit: HddUnit, abbrev: HddAbbrev,
-    fields: Vec[HddAttribute]) -> Result[HddUnit, String] {
+    fields: DomainVec[HddAttribute]) -> Result[HddUnit, String] {
     for i in abbrev.first..abbrev.end {
         let attr = fields.index_get(i)
         let value = try hdd_read_form(reader, unit.encoding, attr.form, attr.implicit)
@@ -712,10 +712,10 @@ fn hdd_read_unit_attributes(reader: HddReader, mut unit: HddUnit, abbrev: HddAbb
 }
 
 fn hdd_read_dies(image: HddObject, reader: HddReader, info: HddSection,
-    mut unit: HddUnit, dies: Vec[HddDie]) -> Result[HddUnit, String] {
-    let abbreviations = Vec[HddAbbrev].new()
-    let fields = Vec[HddAttribute].new()
-    let parents = Vec[i64].new()
+    mut unit: HddUnit, dies: DomainVec[HddDie]) -> Result[HddUnit, String] {
+    let abbreviations = DomainVec[HddAbbrev].new()
+    let fields = DomainVec[HddAttribute].new()
+    let parents = DomainVec[i64].new()
     defer {
         parents.drop()
         fields.drop()
@@ -831,7 +831,7 @@ fn hdd_die_contains(image: HddObject, unit: HddUnit, die: HddDie, target: u64) -
     return Ok(hdd_target_in(target, low, high))
 }
 
-fn hdd_die_index(dies: Vec[HddDie], offset: i64) -> i64 {
+fn hdd_die_index(dies: DomainVec[HddDie], offset: i64) -> i64 {
     let mut lo = 0
     let mut hi = dies.len()
     while lo < hi {
@@ -844,7 +844,7 @@ fn hdd_die_index(dies: Vec[HddDie], offset: i64) -> i64 {
     return -1
 }
 
-fn hdd_die_name(image: HddObject, unit: HddUnit, dies: Vec[HddDie], mut index: i64) -> Result[String, String] {
+fn hdd_die_name(image: HddObject, unit: HddUnit, dies: DomainVec[HddDie], mut index: i64) -> Result[String, String] {
     // References need not follow DIE order. The budget bounds malformed
     // abstract-origin/specification cycles without a recursive stack.
     for i in 0..dies.len() {
@@ -885,8 +885,8 @@ fn hdd_inflate_zlib(bytes: Bytes, start: i64, end: i64, size: i64) -> Result[Byt
 
 // RFC 1951 blocks used by compressed ELF and GNU DWARF sections. Keep the
 // reader bounded by both the compressed section and its declared output size.
-struct HddDeflateBits { bytes: Bytes, position: Vec[i64], end: i64, }
-struct HddHuffman { counts: Vec[i64], symbols: Vec[i64], }
+struct HddDeflateBits { bytes: Bytes, position: DomainVec[i64], end: i64, }
+struct HddHuffman { counts: DomainVec[i64], symbols: DomainVec[i64], }
 
 fn hdd_deflate_bits(bits: HddDeflateBits, count: i64) -> Result[i64, String] {
     let start = bits.position.index_get(0)
@@ -901,7 +901,7 @@ fn hdd_deflate_bits(bits: HddDeflateBits, count: i64) -> Result[i64, String] {
     return Ok(value)
 }
 
-fn hdd_huffman(lengths: Vec[i64], start: i64, count: i64, tree: HddHuffman) -> Result[void, String] {
+fn hdd_huffman(lengths: DomainVec[i64], start: i64, count: i64, tree: HddHuffman) -> Result[void, String] {
     let counts = tree.counts
     let symbols = tree.symbols
     counts.clear()
@@ -937,7 +937,7 @@ fn hdd_huffman_symbol(bits: HddDeflateBits, tree: HddHuffman) -> Result[i64, Str
 }
 
 fn hdd_deflate_tables(bits: HddDeflateBits, fixed: bool, alphabet: HddHuffman,
-    literal: HddHuffman, distance: HddHuffman, lengths: Vec[i64]) -> Result[void, String] {
+    literal: HddHuffman, distance: HddHuffman, lengths: DomainVec[i64]) -> Result[void, String] {
     lengths.clear()
     if fixed {
         for symbol in 0..288 {
@@ -1015,10 +1015,10 @@ fn hdd_deflate_block(bits: HddDeflateBits, literal: HddHuffman, distance: HddHuf
 }
 
 fn hdd_deflate_stream(bits: HddDeflateBits, output: Bytes, size: i64) -> Result[void, String] {
-    let alphabet = HddHuffman { counts: Vec[i64].new(), symbols: Vec[i64].new() }
-    let literal = HddHuffman { counts: Vec[i64].new(), symbols: Vec[i64].new() }
-    let distance = HddHuffman { counts: Vec[i64].new(), symbols: Vec[i64].new() }
-    let lengths = Vec[i64].new()
+    let alphabet = HddHuffman { counts: DomainVec[i64].new(), symbols: DomainVec[i64].new() }
+    let literal = HddHuffman { counts: DomainVec[i64].new(), symbols: DomainVec[i64].new() }
+    let distance = HddHuffman { counts: DomainVec[i64].new(), symbols: DomainVec[i64].new() }
+    let lengths = DomainVec[i64].new()
     defer {
         let counts = alphabet.counts
         let symbols = alphabet.symbols
@@ -1059,7 +1059,7 @@ fn hdd_deflate_stream(bits: HddDeflateBits, output: Bytes, size: i64) -> Result[
 
 fn hdd_inflate_raw(bytes: Bytes, start: i64, end: i64, size: i64) -> Result[Bytes, String] {
     if end > 1152921504606846975 { return Err(HDD_INVALID_DWARF) }
-    let position = Vec[i64].new()
+    let position = DomainVec[i64].new()
     defer position.drop()
     position.push(start * 8)
     let bits = HddDeflateBits { bytes: bytes, position: position, end: end * 8 }

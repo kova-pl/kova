@@ -2,12 +2,13 @@ package stage1.pir.pir_borrow
 
 import stage1.llvm_kir_types.{LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand}
 import stage1.rt_suspend_contracts.{is_suspend_primitive}
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.fmt.{fmt_i64}
 
 struct KirBorrowNode {
-    uses: Vec[String],
-    next: Vec[i64],
+    uses: DomainVec[String],
+    next: DomainVec[i64],
     defines: String,
     suspend: bool,
     location: LkpLocation,
@@ -15,22 +16,22 @@ struct KirBorrowNode {
 
 struct KirBorrowFlow {
     kir: LkpModule,
-    short: Vec[bool],
-    may_suspend: HashSet[String],
-    invoke_targets: HashMap[i64, String],
-    nodes: Vec[KirBorrowNode],
-    scoped_values: HashSet[i64],
-    scoped_bindings: HashSet[String],
+    short: DomainVec[bool],
+    may_suspend: DomainSet[String],
+    invoke_targets: DomainMap[i64, String],
+    nodes: DomainVec[KirBorrowNode],
+    scoped_values: DomainSet[i64],
+    scoped_bindings: DomainSet[String],
     break_to: i64 = -1,
     continue_to: i64 = -1,
 }
 
-fn kir_borrow_member(short: Vec[bool], id: i64) -> bool {
+fn kir_borrow_member(short: DomainVec[bool], id: i64) -> bool {
     return id >= 0 && short.index_get(id)
 }
 
-pub fn pir_borrow_types(kir: LkpModule, views: HashSet[String]) -> Vec[bool] {
-    let short = Vec[bool].new()
+pub fn pir_borrow_types(kir: LkpModule, views: DomainSet[String]) -> DomainVec[bool] {
+    let short = DomainVec[bool].new()
     for ty in kir.types { short.push(ty.kind == "slice" || ty.kind == "slice_mut" || views.contains(ty.name)) }
     let mut changed = true
     while changed {
@@ -144,14 +145,14 @@ fn kir_borrow_scoped_propagate(flow: KirBorrowFlow, fnc: LkpFunc) {
 
 fn kir_borrow_node(flow: KirBorrowFlow, next: i64, defines: String, suspend: bool, location: LkpLocation) -> i64 {
     let id = flow.nodes.len()
-    let edges = Vec[i64].new()
+    let edges = DomainVec[i64].new()
     if next >= 0 { edges.push(next) }
-    flow.nodes.push(KirBorrowNode { uses: Vec[String].new(), next: edges,
+    flow.nodes.push(KirBorrowNode { uses: DomainVec[String].new(), next: edges,
         defines: defines, suspend: suspend, location: location })
     return id
 }
 
-fn kir_borrow_cleanups(flow: KirBorrowFlow, cleanups: Vec[i64], next: i64) -> i64 {
+fn kir_borrow_cleanups(flow: KirBorrowFlow, cleanups: DomainVec[i64], next: i64) -> i64 {
     let mut entry = next
     let mut i = cleanups.len()
     while i > 0 {
@@ -216,19 +217,19 @@ fn kir_borrow_closure_target(node: LkpInst) -> String {
     return if node.opcode == "CLOSURE" { node.operands.index_get(1).text } else { "" }
 }
 
-pub fn pir_borrow_body_names(kir: LkpModule) -> HashSet[String] {
-    let bodies = HashSet[String].create()
+pub fn pir_borrow_body_names(kir: LkpModule) -> DomainSet[String] {
+    let bodies = DomainSet[String].create()
     for fnc in kir.functions {
         if !fnc.is_extern { let _added = bodies.insert(fnc.signature.name) }
     }
     return bodies
 }
 
-pub fn pir_borrow_invoke_targets(kir: LkpModule, fnc: LkpFunc, bodies: HashSet[String]) -> HashMap[i64, String] {
-    let targets = HashMap[i64, String].new()
+pub fn pir_borrow_invoke_targets(kir: LkpModule, fnc: LkpFunc, bodies: DomainSet[String]) -> DomainMap[i64, String] {
+    let targets = DomainMap[i64, String].new()
     if kir.version != 2 { return targets }
-    let locals = HashMap[String, String].new()
-    let invokes = Vec[i64].new()
+    let locals = DomainMap[String, String].new()
+    let invokes = DomainVec[i64].new()
     defer { locals.drop(); invokes.drop() }
     for id in fnc.instruction_start..fnc.instruction_end {
         let node = kir.instructions.index_get(id)
@@ -269,7 +270,7 @@ pub fn pir_borrow_invoke_targets(kir: LkpModule, fnc: LkpFunc, bodies: HashSet[S
     return targets
 }
 
-fn kir_borrow_callee(node: LkpInst, id: i64, invoke_targets: HashMap[i64, String]) -> String {
+fn kir_borrow_callee(node: LkpInst, id: i64, invoke_targets: DomainMap[i64, String]) -> String {
     if node.opcode == "call" { return node.operands.index_get(0).text }
     return if node.opcode == "INVOKE" { invoke_targets.get(id) ?? "" } else { "" }
 }
@@ -332,9 +333,9 @@ fn kir_borrow_inst(flow: KirBorrowFlow, id: i64, next: i64, cleanup: bool) -> i6
 
 fn kir_borrow_live(flow: KirBorrowFlow, entry: i64) -> Option[LkpLocation] {
     if entry < 0 { return None }
-    let live = Vec[HashSet[String]].new()
-    let reachable = HashSet[i64].create()
-    let queue = Vec[i64].new()
+    let live = DomainVec[DomainSet[String]].new()
+    let reachable = DomainSet[i64].create()
+    let queue = DomainVec[i64].new()
     defer {
         for values in live { values.drop() }
         live.drop()
@@ -351,7 +352,7 @@ fn kir_borrow_live(flow: KirBorrowFlow, entry: i64) -> Option[LkpLocation] {
             if reachable.insert(next) { queue.push(next) }
         }
     }
-    for _ in flow.nodes { live.push(HashSet[String].create()) }
+    for _ in flow.nodes { live.push(DomainSet[String].create()) }
     let mut changed = true
     while changed {
         changed = false
@@ -391,12 +392,12 @@ pub struct PirBorrowViolation {
 
 // The structured body retains lexical scopes, reborrows, and cleanup order.
 // The suspension set is finalized for the entire PIR module before liveness.
-pub fn pir_verify_borrow_function(kir: LkpModule, fnc: LkpFunc, short: Vec[bool], bodies: HashSet[String],
-                                  may_suspend: HashSet[String]) -> Option[PirBorrowViolation] {
+pub fn pir_verify_borrow_function(kir: LkpModule, fnc: LkpFunc, short: DomainVec[bool], bodies: DomainSet[String],
+                                  may_suspend: DomainSet[String]) -> Option[PirBorrowViolation] {
     let invokes = pir_borrow_invoke_targets(kir, fnc, bodies)
-    let nodes = Vec[KirBorrowNode].new()
-    let scoped_values = HashSet[i64].create()
-    let scoped_bindings = HashSet[String].create()
+    let nodes = DomainVec[KirBorrowNode].new()
+    let scoped_values = DomainSet[i64].create()
+    let scoped_bindings = DomainSet[String].create()
     defer {
         for node in nodes {
             let uses = node.uses

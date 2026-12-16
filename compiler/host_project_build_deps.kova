@@ -14,7 +14,8 @@ import opt.package_prelink_plan.{PrelinkConfig, PrelinkObject, PrelinkPackage, p
 import build_engine
 import build_fetch
 import build_script
-import std.collections.{Vec, HashMap, HashSet}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
 import std.bytes.{Bytes}
 import std.mem.{malloc, free}
 import std.internal.rt.{keel_buf_free}
@@ -57,7 +58,7 @@ fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchM
     return Ok(void)
 }
 
-fn hpb_dependency_files(root: String, dir: String, git: bool, files: Vec[String], depth: i64) -> Result[void, String] {
+fn hpb_dependency_files(root: String, dir: String, git: bool, files: DomainVec[String], depth: i64) -> Result[void, String] {
     if depth > 128 { return Err("dependency directory nesting limit") }
     let names = try hpb_list(host_path_join(root, dir))
     defer names.drop()
@@ -86,7 +87,7 @@ fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
     if hpb_os() != "windows" { return fetch_package_digest(root, git) }
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open dependency tree " + root) }
     defer fs.destroy()
-    let files = Vec[String].new()
+    let files = DomainVec[String].new()
     defer files.drop()
     try hpb_dependency_files(root, "", git, files, 0)
     hpb_sort(files)
@@ -109,7 +110,7 @@ fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
 }
 
 fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: BuildManifest, importer: BuildManifest, dep: ManifestDependency,
-    group: String, git: Vec[FetchGitSource], git_root: String, fetch: FetchState) -> Result[void, String] {
+    group: String, git: DomainVec[FetchGitSource], git_root: String, fetch: FetchState) -> Result[void, String] {
     let requester = fetch_requester(importer, dep)
     let mut root = ""
     let mut checkout_root = git_root
@@ -206,16 +207,16 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Bu
 }
 
 fn hpb_load_dependencies(root: String, parsed: FetchManifest,
-    workspace: Option[HpbWorkspace], sources: Vec[DependencySource]) -> Result[void, String] {
+    workspace: Option[HpbWorkspace], sources: DomainVec[DependencySource]) -> Result[void, String] {
     if !hpb_needs_sources(parsed.manifest) { return Ok(void) }
     let lock_root = match workspace { Some(w) => w.root, None => root }
     let lock = try fetch_prior(lock_root)
     defer fetch_lock_destroy(lock)
     let fetch = try hpb_fetch_state(lock_root, lock, FetchOptions { update: false, offline: true })
     defer fetch_state_destroy(fetch)
-    let visiting = Vec[String].new()
+    let visiting = DomainVec[String].new()
     defer visiting.drop()
-    let options = Vec[String].new()
+    let options = DomainVec[String].new()
     defer options.drop()
     let state = HpbDependencyState { sources: sources, visiting: visiting, options: options, workspace: workspace }
     return hpb_walk_dependencies(state, root, parsed, "", fetch, parsed.manifest)
@@ -229,7 +230,7 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     if location.root == "" { return Err("no mod.kova found") }
     let workspace = try hpb_find_workspace(location.root)
     defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
-    let roots = Vec[String].new()
+    let roots = DomainVec[String].new()
     defer roots.drop()
     let owner = match workspace { Some(w) => w.root, None => location.root }
     if let Some(w) = workspace { try hpb_workspace_scope(w, HpbWorkspaceScope { all: true }, roots) }
@@ -267,7 +268,7 @@ fn hpb_script_new(project: HpbProject, input: ManifestEntry, target: String) -> 
     let graph = try build_script_evaluate_mode(script, project.manifest, if target == "" { host } else { target },
         host, project.flags, implicit_entry)
     let dag = build_dag_new()
-    let completed = Vec[bool].new()
+    let completed = DomainVec[bool].new()
     let mut success = false
     defer {
         if !success { build_script_result_destroy(graph); build_dag_destroy(dag); completed.drop() }
@@ -290,7 +291,7 @@ fn hpb_script_new(project: HpbProject, input: ManifestEntry, target: String) -> 
         i += 1
     }
     success = true
-    return Ok(HpbScript { graph: graph, dag: dag, completed: completed, scratch: Vec[String].new() })
+    return Ok(HpbScript { graph: graph, dag: dag, completed: completed, scratch: DomainVec[String].new() })
 }
 
 fn hpb_script_destroy(script: HpbScript) {
@@ -378,7 +379,7 @@ fn hpb_script_modules(project: HpbProject, script: HpbScript, step: ScriptStep) 
 }
 
 fn hpb_system_step(project: HpbProject, generated: String, step: ScriptStep) -> Result[void, String] {
-    let args = Vec[String].new()
+    let args = DomainVec[String].new()
     defer args.drop()
     if step.kind == "run" { args.push(hpb_input_path(project.root, generated, step.inputs.index_get(0))) }
     let mut i = 0
@@ -421,7 +422,7 @@ fn hpb_system_step(project: HpbProject, generated: String, step: ScriptStep) -> 
 fn hpb_doc_step(project: HpbProject, script: HpbScript, step: ScriptStep) -> Result[void, String] {
     let input = step.inputs.index_get(0)
     let generated = if input.producer >= 0 { try hpb_script_generated(project, script) } else { "" }
-    let args = Vec[String].new()
+    let args = DomainVec[String].new()
     defer args.drop()
     let invocation = unsafe { keel_argv(0) }
     let program = if build_text_contains(hpb_slashes(invocation), "/") {
@@ -489,7 +490,7 @@ fn hpb_prepare_script(project: HpbProject, script: HpbScript, id: i64, link: Hpb
     let staging = try hpb_script_generated(project, script)
     let generated = try hpb_cache_generated(staging, cache)
     let scratch = script.scratch.index_get(0)
-    let includes = Vec[String].new()
+    let includes = DomainVec[String].new()
     defer includes.drop()
     let runtime = hpb_runtime_include()
     if runtime != "" { includes.push(runtime) }
@@ -530,7 +531,7 @@ fn hpb_extension_root(source: String) -> String {
     return ""
 }
 
-fn hpb_loaded_roots(project: HpbProject, roots: Vec[String], loaded: Vec[ManifestEntry]) {
+fn hpb_loaded_roots(project: HpbProject, roots: DomainVec[String], loaded: DomainVec[ManifestEntry]) {
     let mut i = 0
     while i < project.loaded.len() {
         let file = project.loaded.index_get(i)
@@ -545,7 +546,7 @@ fn hpb_loaded_roots(project: HpbProject, roots: Vec[String], loaded: Vec[Manifes
     }
 }
 
-fn hpb_matches_entry(root: String, step: ScriptStep, loaded: Vec[ManifestEntry]) -> bool {
+fn hpb_matches_entry(root: String, step: ScriptStep, loaded: DomainVec[ManifestEntry]) -> bool {
     if step.inputs.is_empty() || step.inputs.index_get(0).producer >= 0 { return false }
     let source = hpb_weak_path(host_path_join(root, step.root))
     let mut i = 0
@@ -557,7 +558,7 @@ fn hpb_matches_entry(root: String, step: ScriptStep, loaded: Vec[ManifestEntry])
     return false
 }
 
-fn hpb_native_step(root: String, script: HpbScript, loaded: Vec[ManifestEntry], testing: bool, dependency: bool) -> i64 {
+fn hpb_native_step(root: String, script: HpbScript, loaded: DomainVec[ManifestEntry], testing: bool, dependency: bool) -> i64 {
     let entry = script.graph.entry_step
     if !testing && entry >= 0 && hpb_matches_entry(root, script.graph.steps.index_get(entry), loaded) { return entry }
     let mut i = 0
@@ -583,11 +584,11 @@ fn hpb_prelink_digest(path: String) -> Result[String, String] {
 
 struct HpbPrelinkRange { name: String, cache: String, first: i64, end: i64, }
 
-fn hpb_prelink_c_objects(range: HpbPrelinkRange, target: String, objects: Vec[String]) -> Result[String, String] {
-    let inputs = Vec[PrelinkObject].new()
-    let packages = Vec[PrelinkPackage].new()
-    let first_inputs = Vec[String].new()
-    let cached = HashSet[String].create()
+fn hpb_prelink_c_objects(range: HpbPrelinkRange, target: String, objects: DomainVec[String]) -> Result[String, String] {
+    let inputs = DomainVec[PrelinkObject].new()
+    let packages = DomainVec[PrelinkPackage].new()
+    let first_inputs = DomainVec[String].new()
+    let cached = DomainSet[String].create()
     defer { inputs.drop(); packages.drop(); first_inputs.drop(); cached.drop() }
     for i in range.first..range.end {
         let path = objects.index_get(i)
@@ -623,7 +624,7 @@ fn hpb_prelink_c_objects(range: HpbPrelinkRange, target: String, objects: Vec[St
     return Ok(job.artifact_path)
 }
 
-fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: String, cache: String,
+fn hpb_prepare_package(project: HpbProject, loaded: DomainVec[ManifestEntry], target: String, cache: String,
     testing: bool, dependency: bool, link: HpbLink) -> Result[i64, String] {
     let root = project.root
     let mut compiled = 0
@@ -639,9 +640,9 @@ fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: 
             if !hpb_native_target(target) { return Err("native sources require the host target, got " + target) }
             let scratch = try hpb_scratch(cache)
             defer hpb_remove_scratch(scratch)
-            let flags = Vec[String].new()
+            let flags = DomainVec[String].new()
             defer flags.drop()
-            let includes = Vec[String].new()
+            let includes = DomainVec[String].new()
             defer includes.drop()
             let runtime = hpb_runtime_include()
             if runtime != "" { includes.push(runtime) }
@@ -683,13 +684,13 @@ fn hpb_direct_dependency(manifest: BuildManifest, dependency: String) -> bool {
 }
 
 fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, link: HpbLink) -> Result[void, String] {
-    let roots = Vec[String].new()
+    let roots = DomainVec[String].new()
     defer roots.drop()
-    let loaded = Vec[ManifestEntry].new()
+    let loaded = DomainVec[ManifestEntry].new()
     defer loaded.drop()
     hpb_loaded_roots(project, roots, loaded)
     hpb_sort(roots)
-    let packages = Vec[HpbProject].new()
+    let packages = DomainVec[HpbProject].new()
     defer {
         let mut i = 0
         while i < packages.len() { hpb_destroy(packages.index_get(i)); i += 1 }
@@ -697,9 +698,9 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
     }
     let dag = build_dag_new()
     defer build_dag_destroy(dag)
-    let domains = HashMap[String, String].new()
-    let artifacts = Vec[ManifestEntry].new()
-    let prelinks = Vec[HpbPrelinkRange].new()
+    let domains = DomainMap[String, String].new()
+    let artifacts = DomainVec[ManifestEntry].new()
+    let prelinks = DomainVec[HpbPrelinkRange].new()
     defer { domains.drop(); artifacts.drop(); prelinks.drop() }
     try hpb_claim_domains(project, domains)
     hpb_claim_artifacts(artifacts, project, link.objects, 0)
@@ -756,7 +757,7 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
     // package input before running the first prelink job.
     try hpb_check_native_symbols(artifacts)
     if prelinks.is_empty() { return Ok(void) }
-    let linked = Vec[String].new()
+    let linked = DomainVec[String].new()
     defer linked.drop()
     let mut next = 0
     for range in prelinks {
@@ -792,8 +793,8 @@ fn hpb_native_manifest(project: HpbProject, root: String, file: String) -> Resul
     return Ok(parsed.manifest)
 }
 
-fn hpb_clone_deps(deps: Vec[ManifestDependency]) -> Vec[ManifestDependency] {
-    let cloned = Vec[ManifestDependency].new()
+fn hpb_clone_deps(deps: DomainVec[ManifestDependency]) -> DomainVec[ManifestDependency] {
+    let cloned = DomainVec[ManifestDependency].new()
     let mut i = 0
     while i < deps.len() {
         let mut dep = deps.index_get(i)
@@ -824,9 +825,9 @@ fn hpb_compile_prerequisite(project: HpbProject, script: HpbScript, id: i64) -> 
     }
     let source = try hpb_source(project, script, step)
     let mut view = project
-    view.loaded = Vec[String].new()
-    view.modules = Vec[HpbOverlay].new()
-    view.children = Vec[i64].new()
+    view.loaded = DomainVec[String].new()
+    view.modules = DomainVec[HpbOverlay].new()
+    view.children = DomainVec[i64].new()
     let loaded = view.loaded
     let modules = view.modules
     let children = view.children

@@ -1,7 +1,7 @@
 package kova_stage1
 
 import runtime_abi
-import std.collections.{Vec}
+import stage1.storage.vec.{DomainVec}
 import std.internal.rt.{keel_buf_free}
 import std.text.{contains, ends_with}
 
@@ -254,7 +254,7 @@ struct LilAbiPiece { llvm: String, offset: i64, size: i64 }
 struct LilAbiLeaf { llvm: String, offset: i64, size: i64, align: i64 }
 struct LilAbiArg { mode: LilAbiPass, extend: String, layout: LilLayout, enum_tag: String = "" }
 
-fn lil_c_abi_leaves(m: LilLowerer, ty: String, offset: i64, leaves: Vec[LilAbiLeaf], limit: i64) -> Result[void, String] {
+fn lil_c_abi_leaves(m: LilLowerer, ty: String, offset: i64, leaves: DomainVec[LilAbiLeaf], limit: i64) -> Result[void, String] {
     let metric = try lil_layout(m, ty, 0)
     if metric.size == 0 { return Ok(void) }
     if !str_starts_with(ty, "struct:") {
@@ -291,7 +291,7 @@ fn lil_c_abi_leaves(m: LilLowerer, ty: String, offset: i64, leaves: Vec[LilAbiLe
     return Ok(void)
 }
 
-fn lil_c_abi_regs(mut regs: Vec[i64], integer: i64, floating: i64) -> bool {
+fn lil_c_abi_regs(mut regs: DomainVec[i64], integer: i64, floating: i64) -> bool {
     let gi = regs.index_get(0)
     let gf = regs.index_get(1)
     if gi < integer || gf < floating { return false }
@@ -300,8 +300,8 @@ fn lil_c_abi_regs(mut regs: Vec[i64], integer: i64, floating: i64) -> bool {
     return true
 }
 
-fn lil_c_regs() -> Vec[i64] {
-    let regs = Vec[i64].new()
+fn lil_c_regs() -> DomainVec[i64] {
+    let regs = DomainVec[i64].new()
     regs.push(6)
     regs.push(8)
     return regs
@@ -318,7 +318,7 @@ fn lil_c_piece(llvm: String, size: i64) -> LilAbiPiece {
 }
 
 fn lil_c_aapcs_record(layout: LilLayout, llvm: String, result: bool,
-                      leaves: Vec[LilAbiLeaf], pieces: Vec[LilAbiPiece]) -> LilAbiPass {
+                      leaves: DomainVec[LilAbiLeaf], pieces: DomainVec[LilAbiPiece]) -> LilAbiPass {
     // A homogeneous floating-point aggregate uses one FP register per member.
     if !leaves.is_empty() && leaves.len() <= 4 {
         let first = leaves.index_get(0)
@@ -344,8 +344,8 @@ fn lil_c_aapcs_record(layout: LilLayout, llvm: String, result: bool,
     return LilAbiPass.Direct
 }
 
-fn lil_c_sysv_record(layout: LilLayout, result: bool, leaves: Vec[LilAbiLeaf],
-                     regs: Vec[i64], pieces: Vec[LilAbiPiece]) -> LilAbiPass {
+fn lil_c_sysv_record(layout: LilLayout, result: bool, leaves: DomainVec[LilAbiLeaf],
+                     regs: DomainVec[i64], pieces: DomainVec[LilAbiPiece]) -> LilAbiPass {
     // An unaligned member or an exhausted register class sends the whole record to memory.
     for leaf in leaves {
         if leaf.offset % leaf.align != 0 { return lil_c_indirect(LilCAbi.SysV, result) }
@@ -384,7 +384,7 @@ fn lil_c_sysv_record(layout: LilLayout, result: bool, leaves: Vec[LilAbiLeaf],
     return LilAbiPass.Direct
 }
 
-fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Vec[LilAbiPiece]) -> Result[LilAbiArg, String] {
+fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: DomainVec[i64], pieces: DomainVec[LilAbiPiece]) -> Result[LilAbiArg, String] {
     let family = lil_c_target(m.options.target)
     if str_starts_with(ty, "enum:") {
         let tag = try lil_c_enum_tag(m, ty)
@@ -423,7 +423,7 @@ fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Ve
     if (family == LilCAbi.SysV && layout.size > 16) || (family == LilCAbi.Aapcs64 && layout.size > 32) {
         abi.mode = lil_c_indirect(family, result)
     } else {
-        let leaves = Vec[LilAbiLeaf].new()
+        let leaves = DomainVec[LilAbiLeaf].new()
         defer leaves.drop()
         try lil_c_abi_leaves(m, ty, 0, leaves, if family == LilCAbi.Wasm { 2 } else { 32 })
         if family == LilCAbi.Wasm {
@@ -445,10 +445,10 @@ fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Ve
     return Ok(abi)
 }
 
-fn lil_c_ret_type(abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> String {
+fn lil_c_ret_type(abi: LilAbiArg, pieces: DomainVec[LilAbiPiece]) -> String {
     if abi.mode == LilAbiPass.Sret || pieces.is_empty() { return "void" }
     if pieces.len() == 1 { return pieces.index_get(0).llvm }
-    let types = Vec[String].new()
+    let types = DomainVec[String].new()
     defer types.drop()
     for piece in pieces { types.push(piece.llvm) }
     return "{ " + lil_join(types, ", ") + " }"
@@ -478,17 +478,17 @@ fn lil_c_param(llvm: String, abi: LilAbiArg, attrs: bool) -> String {
     return llvm + (if attrs && abi.extend != "" { " " + abi.extend } else { "" })
 }
 
-fn lil_abi_temp_size(abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> i64 {
+fn lil_abi_temp_size(abi: LilAbiArg, pieces: DomainVec[LilAbiPiece]) -> i64 {
     let mut size = abi.layout.size
     for piece in pieces { size = lil_max(size, piece.offset + piece.size) }
     return size
 }
 
-fn lil_abi_temp(b: LilBody, abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> String {
+fn lil_abi_temp(b: LilBody, abi: LilAbiArg, pieces: DomainVec[LilAbiPiece]) -> String {
     return lil_raw_alloca(b, "[" + i64_text(lil_abi_temp_size(abi, pieces)) + " x i8]", abi.layout.align)
 }
 
-fn lil_abi_pack(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> Result[String, String] {
+fn lil_abi_pack(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: DomainVec[LilAbiPiece]) -> Result[String, String] {
     let slot = lil_abi_temp(b, abi, pieces)
     let size = lil_abi_temp_size(abi, pieces)
     lil_instruction(b, "store [" + i64_text(size) + " x i8] zeroinitializer, ptr " + slot + ", align 1")
@@ -507,9 +507,9 @@ fn lil_abi_write_piece(b: LilBody, slot: String, piece: LilAbiPiece, value: Stri
 }
 
 fn lil_foreign_signature(m: LilLowerer, f: LilFunction, returned: String, abi_ret: LilAbiArg,
-                         regs: Vec[i64], attrs: bool) -> Result[String, String] {
-    let signature = Vec[String].new()
-    let pieces = Vec[LilAbiPiece].new()
+                         regs: DomainVec[i64], attrs: bool) -> Result[String, String] {
+    let signature = DomainVec[String].new()
+    let pieces = DomainVec[LilAbiPiece].new()
     defer signature.drop()
     defer pieces.drop()
     if abi_ret.mode == LilAbiPass.Sret {
@@ -537,7 +537,7 @@ fn lil_foreign_signature(m: LilLowerer, f: LilFunction, returned: String, abi_re
 
 fn lil_foreign_prototype(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     let regs = lil_c_regs()
-    let pieces = Vec[LilAbiPiece].new()
+    let pieces = DomainVec[LilAbiPiece].new()
     defer regs.drop()
     defer pieces.drop()
     let ty = lil_foreign_type(m, f, -1, f.ty)
@@ -549,8 +549,8 @@ fn lil_foreign_prototype(m: LilLowerer, f: LilFunction) -> Result[void, String] 
                        try lil_foreign_signature(m, f, ty, abi, regs, true), attrs)
 }
 
-fn lil_foreign_pass(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
-                    arguments: Vec[String]) -> Result[void, String] {
+fn lil_foreign_pass(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: DomainVec[LilAbiPiece],
+                    arguments: DomainVec[String]) -> Result[void, String] {
     if abi.enum_tag != "" {
         let tag = try lil_extract(b, value, abi.enum_tag, "0")
         arguments.push(lil_c_param(pieces.index_get(0).llvm, abi, true) + " " + tag.ir)
@@ -571,7 +571,7 @@ fn lil_foreign_pass(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: Vec[Lil
     return Ok(void)
 }
 
-fn lil_foreign_result(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
+fn lil_foreign_result(b: LilBody, ty: String, abi: LilAbiArg, pieces: DomainVec[LilAbiPiece],
                       ret: String, call: String) -> Result[LilValue, String] {
     if ret == "void" {
         lil_instruction(b, call)
@@ -598,9 +598,9 @@ fn lil_foreign_call(b: LilBody, f: LilFunction, name: String, at: i64, musttail:
     if lil_is_text_ffi(name) { return lil_text_ffi(b, name, at) }
     let m = b.module
     let regs = lil_c_regs()
-    let ret_parts = Vec[LilAbiPiece].new()
-    let pieces = Vec[LilAbiPiece].new()
-    let arguments = Vec[String].new()
+    let ret_parts = DomainVec[LilAbiPiece].new()
+    let pieces = DomainVec[LilAbiPiece].new()
+    let arguments = DomainVec[String].new()
     defer regs.drop()
     defer ret_parts.drop()
     defer pieces.drop()
@@ -677,8 +677,8 @@ fn lil_foreign_call(b: LilBody, f: LilFunction, name: String, at: i64, musttail:
     return lil_cast(b, value, f.ty)
 }
 
-fn lil_export_arg(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
-                  signature: Vec[String]) -> Result[LilValue, String] {
+fn lil_export_arg(b: LilBody, ty: String, abi: LilAbiArg, pieces: DomainVec[LilAbiPiece],
+                  signature: DomainVec[String]) -> Result[LilValue, String] {
     let llvm = try lil_type(b.module, ty)
     let base = "%arg" + i64_text(signature.len())
     if abi.mode != LilAbiPass.Direct {
@@ -708,7 +708,7 @@ fn lil_export_arg(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbiPiec
     return lil_load(b, LilPlace { ty: ty, ptr: slot, alignment: abi.layout.align })
 }
 
-fn lil_export_ret(b: LilBody, value: LilValue, ret: String, abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> Result[void, String] {
+fn lil_export_ret(b: LilBody, value: LilValue, ret: String, abi: LilAbiArg, pieces: DomainVec[LilAbiPiece]) -> Result[void, String] {
     let m = b.module
     if abi.mode == LilAbiPass.Sret {
         try lil_store(b, LilPlace { ty: value.ty, ptr: "%result", alignment: abi.layout.align }, value)
@@ -748,14 +748,14 @@ fn lil_native_unwind_attrs(m: LilLowerer) -> String {
 
 fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     if f.borrowed { return Err("borrowed receiver cannot be exported as a C function") }
-    let signature = Vec[String].new()
-    let args = Vec[String].new()
-    let ret_parts = Vec[LilAbiPiece].new()
+    let signature = DomainVec[String].new()
+    let args = DomainVec[String].new()
+    let ret_parts = DomainVec[LilAbiPiece].new()
     let regs = lil_c_regs()
-    let state = Vec[i64].new()
-    let locals = Vec[LilBinding].new()
-    let loops = Vec[LilLoop].new()
-    let cleanups = Vec[LilCleanup].new()
+    let state = DomainVec[i64].new()
+    let locals = DomainVec[LilBinding].new()
+    let loops = DomainVec[LilLoop].new()
+    let cleanups = DomainVec[LilCleanup].new()
     let out = buf_new()
     let allocas = buf_new()
     defer signature.drop()
@@ -780,7 +780,7 @@ fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     while p >= 0 && p < lil_next(m, f.header) {
         if lil_text(m, p) == "[" || lil_text(m, p) == "]" { p += 1; continue }
         let param = try lil_parameter(m, p, false)
-        let pieces = Vec[LilAbiPiece].new()
+        let pieces = DomainVec[LilAbiPiece].new()
         defer pieces.drop()
         let abi = try lil_c_abi(m, param.ty, false, regs, pieces)
         let value = try lil_export_arg(b, param.ty, abi, pieces, signature)
