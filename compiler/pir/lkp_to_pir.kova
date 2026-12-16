@@ -845,6 +845,105 @@ fn lkpp_prepare_body(builder: LkpPirBuilder, f: LkpFunc) -> Result[LkpPirBody, P
     return Ok(body)
 }
 
+// Freeze graph edges before each temporary function arena is retired.
+// Only the profile choice (e.g. aggregate or structured construction)
+// comes from the encoder. Sources, names and cleanup sequences come from
+// typed operands, independently of the encoded pool indices.
+fn lkpp_witness_text(proof: PirRelations, text: String) -> Result[void, PirError] {
+    proof.words.try_push(try lkpp_id32(byte_len(text))) catch { return Err(PirError.OutOfMemory) }
+    proof.names.append_str(text) catch { return Err(PirError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn lkpp_word(proof: PirRelations, word: u32) -> Result[void, PirError] {
+    proof.words.try_push(word) catch { return Err(PirError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn lkpp_origin(proof: PirRelations, body: LkpPirBody, id: i64) -> Result[void, PirError] {
+    let local = try lkpp_local_id(body, id)
+    if local == PIR_NONE - 1 { return Err(PirError.TooLarge) }
+    try lkpp_word(proof, local)
+    let ty = body.builder.module.instructions.index_get(id).type_id
+    return lkpp_word(proof, if ty < 0 { PIR_NONE } else { try lkpp_type_id(ty) })
+}
+
+fn lkpp_witness_cleanups(proof: PirRelations, body: LkpPirBody, cleanups: DomainVec[i64]) -> Result[void, PirError] {
+    try lkpp_word(proof, try lkpp_id32(cleanups.len()))
+    for id in cleanups { try lkpp_word(proof, try lkpp_local_id(body, id)) }
+    return Ok(void)
+}
+
+fn lkpp_witness_node(proof: PirRelations, body: LkpPirBody, typed: HirLoweringNode,
+                     opcode: u16, resolved: Option[String]) -> Result[void, PirError] {
+    let node = typed.instruction
+    let args = node.operands
+    let op = node.opcode
+    try lkpp_word(proof, builtin.to[u32](opcode))
+    try lkpp_word(proof, if node.type_id < 0 { PIR_NONE } else { try lkpp_type_id(node.type_id) })
+    if opcode != PIR_CALL && opcode != PIR_CALL_RESOLVED {
+        if !node.cleanups.is_empty() || op == "call" || op == "INVOKE" { return Err(PirError.InvalidRecord) }
+        if opcode == PIR_RETURN {
+            if args.is_empty() { return lkpp_word(proof, PIR_NONE) }
+            return lkpp_origin(proof, body, args.index_get(0).index)
+        }
+        if opcode == PIR_AGGREGATE {
+            let count = (args.len() - 1) / 2
+            try lkpp_word(proof, try lkpp_id32(count))
+            for i in 0..count { try lkpp_origin(proof, body, args.index_get(2 + 2 * i).index) }
+        }
+        return Ok(void)
+    }
+    if node.location.line > 0 {
+        try lkpp_word(proof, try lkpp_id32(node.location.line))
+        try lkpp_word(proof, try lkpp_id32(node.location.column))
+    } else { try lkpp_word(proof, PIR_NONE) }
+    if let Some(target) = resolved { try lkpp_witness_text(proof, target) }
+    if op == "call" || op == "INVOKE" {
+        if !node.cleanups.is_empty() { return Err(PirError.InvalidRecord) }
+        if op == "call" {
+            try lkpp_word(proof, PIR_SYMBOL)
+            try lkpp_witness_text(proof, args.index_get(0).text)
+        } else {
+            try lkpp_word(proof, PIR_VALUE)
+            try lkpp_origin(proof, body, args.index_get(0).index)
+        }
+        try lkpp_word(proof, try lkpp_id32(args.len() - 1))
+        for i in 1..args.len() { try lkpp_origin(proof, body, args.index_get(i).index) }
+        return Ok(void)
+    }
+    try lkpp_word(proof, PIR_NONE)
+    if let HirLoweringKind.Select(form) = typed.kind {
+        try lkpp_witness_text(proof, if form.fair { LKP_PIR_SELECT_FAIR } else { LKP_PIR_SELECT })
+        try lkpp_word(proof, 3)
+        try lkpp_word(proof, PIR_NONE)
+        try lkpp_word(proof, PIR_NONE)
+        try lkpp_origin(proof, body, form.wait)
+    } else {
+        try lkpp_witness_text(proof, op)
+        try lkpp_word(proof, try lkpp_id32(args.len()))
+        for arg in args {
+            if arg.kind == "expr" {
+                try lkpp_origin(proof, body, arg.index)
+            } else if arg.kind == "word" && arg.integer_bits.is_none() && arg.float_value.is_none() {
+                try lkpp_word(proof, PIR_NONE - 1)
+                try lkpp_witness_text(proof, arg.text)
+            } else { try lkpp_word(proof, PIR_NONE) }
+        }
+    }
+    try lkpp_witness_text(proof, (node.pattern ?? LkpPattern { kind: "" }).kind)
+    return lkpp_witness_cleanups(proof, body, node.cleanups)
+}
+
+fn lkpp_witness_block(proof: PirRelations, body: LkpPirBody, id: i64) -> Result[void, PirError] {
+    let block = body.builder.module.blocks.index_get(id)
+    try lkpp_witness_text(proof, LKP_PIR_BLOCK_BODY)
+    try lkpp_word(proof, try lkpp_id32(block.instructions.len()))
+    try lkpp_word(proof, if block.tail < 0 { PIR_NONE } else { try lkpp_local_id(body, block.tail) })
+    for stmt in block.instructions { try lkpp_word(proof, try lkpp_local_id(body, stmt)) }
+    return lkpp_witness_cleanups(proof, body, block.cleanups)
+}
+
 fn lkpp_lower_function(mut builder: LkpPirBuilder, f: LkpFunc, pir: PirModule,
                        fn_hir_arena: ArenaMgr) -> Result[void, PirError] {
     let prepared = with (mem: fn_hir_arena) { lkpp_prepare_body(builder, f) }
@@ -860,6 +959,10 @@ fn lkpp_lower_function(mut builder: LkpPirBuilder, f: LkpFunc, pir: PirModule,
     let dependencies = try facts
     pir.record_fn_hir_watermark(fn_hir_arena.used())
 
+    let proof = try pir.relations()
+    try lkpp_witness_text(proof, f.signature.name)
+    try lkpp_word(proof, try lkpp_id32(body.instruction_order.len()))
+    try lkpp_word(proof, try lkpp_id32(body.block_order.len()))
     let insts = body.builder.pools.insts.len()
     let edges = body.builder.pools.edges.len()
     let scopes = body.builder.pools.scopes.len()
@@ -873,9 +976,11 @@ fn lkpp_lower_function(mut builder: LkpPirBuilder, f: LkpFunc, pir: PirModule,
             row.opcode = PIR_CALL_RESOLVED
             row.op2 = try lkpp_callee(mut body.builder, name, false, builtin.truncate[u32](LKP_PIR_INDEX))
         }
+        try lkpp_witness_node(proof, body, typed, row.opcode, invokes.get(id))
         try lkpp_push(mut body.builder.pools.insts, row)
     }
     for b in 0..body.block_order.len() {
+        try lkpp_witness_block(proof, body, body.block_order.index_get(b))
         try lkpp_lower_block_descriptor(mut body, body.block_order.index_get(b), b, dependencies)
     }
 
@@ -1005,6 +1110,7 @@ fn lkpp_free_builder(builder: LkpPirBuilder) {
 
 @allow(W1210, reason: "Temporary lowering storage is freed after processing each body")
 fn lkpp_lower(mut builder: LkpPirBuilder, pir: PirModule) -> Result[void, PirError] {
+    let _proof = try pir.start_relations()
     try lkpp_identity_prefix(builder.module, mut builder.pools, builder.mode)
     try lkpp_prepare(mut builder)
     let worklist = hir_monomorphization_worklist(builder.module)
@@ -1150,9 +1256,9 @@ pub fn lkp_pir_verify_with_input(module: LkpModule, pir: PirModule, views: Domai
                                 additional: Option[DomainVec[PirEffectContract]], input: String) -> Result[PirVerification, PirError] {
     pir.mark_lowered()
     let expected = try lkp_to_pir_lowered(module, input)
-    let matches = lkpp_matching_pools(pir.pools(), expected.pools())
-    expected.destroy()
-    if !matches { return Err(PirError.InvalidRecord) }
+    defer expected.destroy()
+    if !lkpp_matching_pools(pir.pools(), expected.pools()) { return Err(PirError.InvalidRecord) }
+    try pir.restore_relations(expected)
     return lkpp_verify_lowered(module, pir, views, additional, PirBuildMode.Publishable)
 }
 
@@ -1288,6 +1394,7 @@ fn lkpp_finish_source(builder: LkpPirBuilder, pir: PirModule) -> Result[void, Pi
 
 fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode: PirBuildMode,
                      reads: Option[DomainVec[KpirDeclarationRead]]) -> Result[void, String] {
+    let _proof = pir.start_relations() catch { return Err("PIR typed relations allocation failed") }
     let declarations = source.declarations()
     if declarations.version != 2 { return Err("PIR requires KIR version 2") }
     // Body-local types are interned during lowering. Finalize their IDs in
@@ -1312,7 +1419,6 @@ fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode:
         return Ok(void)
     })
     lkpp_finish_source(builder, pir) catch { return Err("PIR identity finalization failed") }
-    pir_validate_lowered(pir.read_pools()) catch { return Err("Invalid lowered PIR") }
     return Ok(void)
 }
 
