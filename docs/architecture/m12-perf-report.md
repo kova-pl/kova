@@ -139,3 +139,13 @@
   - **C Release**: `static_j2` 4758.7 ms (331.2 MiB) → `dyn_j4_default` **4206.4 ms (-11.6%)** (331.4 MiB, +0.2 MiB); `dyn_j1` 5070.7 ms; `dyn_j8` 4366.3 ms (331.5 MiB). All 4 modes produced byte-identical binary (`sha256: 93b872ce8ebb275e`).
   - **Regression**: `tests/cli/test_llvm_zero_ll_bootstrap.py -k "cgu or debug_parallel_deep_left_operands"` (1 passed), `tests/cli/test_v051_incremental.py` (**11 passed**).
 - **Decision**: **KEEP**.
+
+### M12.7 · PIR Parallel Borrow Verification & Exact-Capacity Pre-Allocation (`compiler/pir/`)
+- **Change**:
+  - `compiler/pir/pir_borrow_verify.kova`: Parallelized per-function borrow verification over suspending pods in `pir_verify_semantics` after freezing `pools`, `types`, `may_suspend`, `loans`, `relays`, `contracts`, and `pins`. Workers pull pod indices via `rt.atomic.atomic_fetch_add_u64`, run `pb_verify_function` in independent per-pod `ArenaMgr.try_unbounded()` instances destroyed immediately after each pod, and write disjoint per-task `PbTaskResult` slots. The main thread joins all workers and scans results in original pod order to preserve deterministic first-issue reporting and `record_fn_hir_watermark` updates. Controlled by `KOVA_PIR_VERIFY_JOBS` (default 4, clamped `1..8`; `KOVA_PIR_VERIFY_JOBS=1` disables parallelism).
+  - `compiler/pir/lkp_from_pir.kova` & `compiler/pir/pir_verify_scc.kova`: Pre-allocated `module.instructions`, `module.blocks`, `module.files`, `indices`, `policies`, `symbols`, `dependencies`, and `masks` with `with_capacity(...)` from known pool sizes to eliminate geometric reallocations.
+- **Verification & Same-Host Benchmark (`build/m12/m12_7_pir_bench.json`)**:
+  - **C Debug**: `pir_jobs=1` 4731.4 ms (378.7 MiB) → `pir_jobs=4` **4538.1 ms (-4.1%)** (378.5 MiB, byte-identical `sha256: 5b55253c00b545f9`).
+  - **C Release**: `pir_jobs=1` 4375.6 ms (330.0 MiB) → `pir_jobs=4` **4353.8 ms (-0.5%)** (330.2 MiB, byte-identical `sha256: 93b872ce8ebb275e`).
+  - **Regression**: `test_kpir_replay.py`, `test_kpir_hotpatch_invalidation.py` (**15 passed**); `test_borrowing_callback.py`, `test_consuming_closure.py` (**passed**).
+- **Decision**: **KEEP**.
