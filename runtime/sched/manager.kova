@@ -104,7 +104,8 @@ extern "C" fn keel_sched_commit_spawn(reservation: usize)
 extern "C" fn keel_sched_abort_spawn(reservation: usize)
 extern "C" fn kova_vscope_create_managed(manager: i64, deadline: i64) -> usize
 extern "C" fn keel_vscope_spawn(scope: i64, entry: ScopeEntry, arg: usize) -> i32
-extern "C" fn kova_vscope_prepare_child(scope: i64, entry: ScopeEntry, arg: usize, reservation: usize, child_out: usize) -> i32
+extern "C" fn kova_vscope_prepare_child(scope: i64, entry: ScopeEntry, arg: usize, reservation: usize, child_out: usize, explicit: bool) -> i32
+extern "C" fn kova_vscope_resolve_child(child: usize)
 extern "C" fn kova_vscope_abort_child(child: usize)
 extern "C" fn keel_vscope_cancel(scope: i64)
 extern "C" fn keel_vscope_join(scope: i64) -> i32
@@ -599,7 +600,7 @@ fn prepare_native(handle: i64, callback: VthreadEntry, arg: usize, reservation: 
 
 const PERMIT_CHILD: usize = 40
 
-fn prepare_permit(handle: i64, size: i64, alignment: i64, scoped: bool) -> i64 {
+fn prepare_permit(handle: i64, size: i64, alignment: i64, scoped: bool, explicit: bool) -> i64 {
     if handle == 0 { return -SHUTTING_DOWN }
     if size < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 { return -OVERLOADED }
     let header = sizeof[SpawnPermit]() as usize
@@ -613,7 +614,7 @@ fn prepare_permit(handle: i64, size: i64, alignment: i64, scoped: bool) -> i64 {
     manager_write[usize](permit, PERMIT_CHILD, 0)
     let status = if scoped {
         let child: ScopeEntry = |cancel: usize, address: usize, _result: usize| { return run_permit(address, cancel) }
-        unsafe { kova_vscope_prepare_child(handle, child, permit, permit, permit + PERMIT_CHILD) }
+        unsafe { kova_vscope_prepare_child(handle, child, permit, permit, permit + PERMIT_CHILD, explicit) }
     } else {
         let callback: VthreadEntry = |opaque: usize| { let _ = run_permit(opaque, 0) }
         prepare_native(handle, callback, permit, permit)
@@ -627,12 +628,19 @@ fn prepare_permit(handle: i64, size: i64, alignment: i64, scoped: bool) -> i64 {
 
 @export("keel_vthread_spawn_prepare")
 fn manager_spawn_prepare(handle: i64, size: i64, alignment: i64) -> i64 {
-    return prepare_permit(handle, size, alignment, false)
+    return prepare_permit(handle, size, alignment, false, false)
 }
 
 @export("keel_vthread_scope_spawn_prepare")
 fn scope_spawn_prepare(scope: i64, size: i64, alignment: i64) -> i64 {
-    return prepare_permit(scope, size, alignment, true)
+    return prepare_permit(scope, size, alignment, true, false)
+}
+
+// Unlike compiler-generated immediate submissions, explicit reservations
+// can outlive the next call to join. Detect that before blocking on them.
+@export("keel_vthread_scope_try_reserve")
+fn scope_try_reserve(scope: i64, size: i64, alignment: i64) -> i64 {
+    return prepare_permit(scope, size, alignment, true, true)
 }
 
 @export("keel_vthread_spawn_permit_storage")
@@ -646,6 +654,8 @@ fn spawn_permit_commit(handle: i64, run: usize, drop: usize) {
     manager_write[usize](permit, 16, run)
     manager_write[usize](permit, 24, drop)
     manager_write[bool](permit, 32, unsafe { keel_task_is_cancelled() })
+    let child = manager_read[usize](permit, PERMIT_CHILD)
+    if child != 0 { unsafe { kova_vscope_resolve_child(child) } }
     unsafe { keel_sched_commit_spawn(manager_read[usize](permit, 0)) }
 }
 

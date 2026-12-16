@@ -22,11 +22,11 @@ struct TaskGroup {
     drain: WaitSource,
     ws: usize, local: usize, cancel: usize, active: usize, limit: usize,
     detached: bool, sticky: bool, closing: bool, canceled: bool, failed_fast: bool, has_failure: bool, failure_oom: bool,
-    first_status: i32, first_failure: i64, last_failure: i64, manager: i64,
+    first_status: i32, first_failure: i64, last_failure: i64, manager: i64, pending: usize,
 }
 
 @repr(.c)
-struct GroupChild { group: usize, entry: usize, arg: usize, subscription: [7]usize }
+struct GroupChild { group: usize, entry: usize, arg: usize, subscription: [7]usize, explicit: bool }
 
 @repr(.c)
 struct TaskScopeGuard {
@@ -49,6 +49,7 @@ const GROUP_FIRST_STATUS: usize = 88
 const GROUP_FIRST_FAILURE: usize = 96
 const GROUP_LAST_FAILURE: usize = 104
 const GROUP_MANAGER: usize = 112
+const GROUP_PENDING: usize = 120
 
 const CHILD_SUBSCRIPTION: usize = 24
 const CANCEL_OWNER: usize = 152
@@ -66,6 +67,7 @@ const SPAWN_SHUTTING_DOWN: i32 = 2
 const SPAWN_TIMED_OUT: i32 = 3
 const SPAWN_CANCELED: i32 = 4
 const JOIN_TIMED_OUT: i32 = -2
+const JOIN_UNRESOLVED: i32 = -3
 const SWITCH_AFTER_RETURN: i32 = 1
 const CLEANUP_NORMAL: i32 = 0
 const CLEANUP_TASK_SCOPE: i32 = 3
@@ -182,7 +184,7 @@ fn run_group_child(child: usize) {
     unsafe { keel_carrier_set_switch_observer(observer, child) }
 }
 
-fn admit_group_child(group: usize) -> i32 {
+fn admit_group_child(group: usize, explicit: bool) -> i32 {
     if group == 0 { return SPAWN_SHUTTING_DOWN }
     source_lock(group)
     let cancel = read[usize](group + GROUP_CANCEL)
@@ -206,6 +208,7 @@ fn admit_group_child(group: usize) -> i32 {
         return SPAWN_OVERLOADED
     }
     write[usize](group + GROUP_ACTIVE, active + 1)
+    if explicit { write[usize](group + GROUP_PENDING, read[usize](group + GROUP_PENDING) + 1) }
     source_unlock(group)
 
     return SPAWN_OK
@@ -213,23 +216,37 @@ fn admit_group_child(group: usize) -> i32 {
 
 // An unpublished child already counts towards drain. Only abort or the
 // scheduler's final switch observer may release that reference.
+fn resolve_reservation(group: usize) {
+    source_lock(group)
+    write[usize](group + GROUP_PENDING, read[usize](group + GROUP_PENDING) - 1)
+    source_unlock(group)
+}
+
+@export("kova_vscope_resolve_child")
+fn resolve_group_child(child: usize) {
+    let state = read[GroupChild](child)
+    if state.explicit { resolve_reservation(state.group) }
+}
+
 @export("kova_vscope_abort_child")
 fn abort_group_child(child: usize) {
+    resolve_group_child(child)
     let group = read[usize](child)
     unsafe { free(child) }
     group_release(group)
 }
 
 @export("kova_vscope_prepare_child")
-fn prepare_group_child(group: usize, entry: usize, arg: usize, reservation: usize, child_out: usize) -> i32 {
-    let admitted = admit_group_child(group)
+fn prepare_group_child(group: usize, entry: usize, arg: usize, reservation: usize, child_out: usize, explicit: bool) -> i32 {
+    let admitted = admit_group_child(group, explicit)
     if admitted != SPAWN_OK { return admitted }
     let child = unsafe { calloc(1, sizeof[GroupChild]() as usize) }
     if child == 0 {
+        if explicit { resolve_reservation(group) }
         group_release(group)
         return SPAWN_OVERLOADED
     }
-    write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7] })
+    write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7], explicit: explicit })
     let run: GroupEntry = |address: usize| { run_group_child(address) }
     let manager = read[i64](group + GROUP_MANAGER)
     let status = unsafe { kova_vthread_prepare_native(manager, run, child, reservation) }
@@ -239,12 +256,12 @@ fn prepare_group_child(group: usize, entry: usize, arg: usize, reservation: usiz
 }
 
 fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
-    let admitted = admit_group_child(group)
+    let admitted = admit_group_child(group, false)
     if admitted != SPAWN_OK { return admitted }
     let child: usize = if entry == 0 { 0 } else { unsafe { calloc(1, sizeof[GroupChild]() as usize) } }
     let mut status = SPAWN_OVERLOADED
     if child != 0 {
-        write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7] })
+        write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7], explicit: false })
         let run: GroupEntry = |address: usize| { run_group_child(address) }
         let ws = read[usize](group + GROUP_WS)
         let manager = read[i64](group + GROUP_MANAGER)
@@ -263,10 +280,12 @@ fn group_drained(waiter: usize) -> i32 {
     return if read[usize](group + GROUP_ACTIVE) == 0 { WAIT_READY } else { WAIT_PENDING }
 }
 
-fn group_close(group: usize) {
+fn group_close(group: usize) -> bool {
     source_lock(group)
     write[bool](group + GROUP_CLOSING, true)
+    let resolved = read[usize](group + GROUP_PENDING) == 0
     source_unlock(group)
+    return resolved
 }
 
 fn group_wait(group: usize) {
@@ -347,7 +366,7 @@ fn scope_poll(scope: usize) -> bool {
 
 @export("keel_vscope_join")
 fn scope_join_native(scope: usize) -> i32 {
-    group_close(scope)
+    if !group_close(scope) { return JOIN_UNRESOLVED }
     let cancel = read[usize](scope + GROUP_CANCEL)
     let apply: WaitApply = |arg: usize| { return group_drained(arg) }
     let deadline = kova_cancel_deadline(cancel)
@@ -371,6 +390,7 @@ fn scope_join_native(scope: usize) -> i32 {
 @export("keel_vthread_scope_join_error")
 fn scope_join_error(scope: usize) -> i64 {
     let status = scope_join_native(scope)
+    if status == JOIN_UNRESOLVED { return unsafe { keel_cold_err_new("TASK_PERMIT", "unresolved scope permit", 0) } }
     source_lock(scope)
     let first = read[i64](scope + GROUP_FIRST_FAILURE)
     let last = read[i64](scope + GROUP_LAST_FAILURE)
@@ -395,7 +415,7 @@ fn scope_join_error(scope: usize) -> i64 {
 @export("keel_vscope_destroy")
 fn scope_destroy_native(scope: usize) {
     if scope == 0 { return }
-    group_close(scope)
+    if !group_close(scope) { assert_msg(false, "resolve TaskScope permits before destruction"); unsafe { abort() } }
     scope_cancel_native(scope)
     group_wait(scope)
     let mut error = read[i64](scope + GROUP_FIRST_FAILURE)
@@ -410,7 +430,9 @@ fn scope_destroy_native(scope: usize) {
 fn guard_cleanup(guard: usize, reason: i32) {
     let scope = read[usize](guard + SCOPE_GUARD_SCOPE)
     if reason != CLEANUP_NORMAL { scope_cancel_native(scope) }
-    write[i32](guard + SCOPE_GUARD_STATUS, scope_join_native(scope))
+    let joined = scope_join_native(scope)
+    if joined == JOIN_UNRESOLVED { assert_msg(false, "resolve TaskScope permits before scope exit"); unsafe { abort() } }
+    write[i32](guard + SCOPE_GUARD_STATUS, joined)
     group_destroy(scope)
     write[usize](guard + SCOPE_GUARD_SCOPE, 0)
     if read[bool](guard + SCOPE_GUARD_PINNED) { unsafe { keel_coro_unpin_freeze() } }
@@ -461,7 +483,7 @@ fn create_supervisor_local(sched: usize, limit: usize) -> usize { return group_c
 fn supervisor_adopt(group: usize, entry: usize, arg: usize) -> i32 { return group_spawn(group, entry, arg) }
 
 @export("keel_vsupervisor_stop")
-fn supervisor_stop(group: usize) { group_close(group); scope_cancel_native(group) }
+fn supervisor_stop(group: usize) { let _ = group_close(group); scope_cancel_native(group) }
 
 @export("keel_vsupervisor_drain")
 fn supervisor_drain(group: usize) { supervisor_stop(group); group_wait(group) }

@@ -63,6 +63,9 @@ int64_t keel_vthread_spawn_prepare(int64_t manager, int64_t size, int64_t alignm
  * Commit after cancellation runs the drop callback on the target worker.
  * Resolve all permits before joining or destroying their owner. */
 int64_t keel_vthread_scope_spawn_prepare(int64_t scope, int64_t size, int64_t alignment);
+/* Explicit reservations may span user calls. Join returns -3 until these
+ * are resolved. The prepare variant above is for immediate lowering only. */
+int64_t keel_vthread_scope_try_reserve(int64_t scope, int64_t size, int64_t alignment);
 int64_t keel_vthread_spawn_permit_storage(int64_t permit);
 void keel_vthread_spawn_permit_commit(int64_t permit, keel_spawn_permit_callback_t run,
                                       keel_spawn_permit_callback_t drop);

@@ -58,6 +58,26 @@ int main(void) {
     }
     int64_t mgr = keel_vthread_local_create(1);
     int64_t scope = keel_vthread_scope_create(mgr, 0);
+    int64_t p = keel_vthread_scope_try_reserve(scope, 8, 8);
+    assert(p > 0);
+    assert(!keel_vthread_scope_poll(scope));
+    assert(keel_vthread_scope_join(scope) == -3);
+    keel_vthread_spawn_permit_abort(p);
+    assert(keel_vthread_scope_join(scope) == 0);
+    keel_vthread_scope_destroy(scope);
+    scope = keel_vthread_scope_create(mgr, 0);
+    p = keel_vthread_scope_try_reserve(scope, 8, 8);
+    assert(p > 0);
+    assert(keel_vthread_scope_join(scope) == -3);
+    counters c = {0};
+    *(counters **)(uintptr_t)keel_vthread_spawn_permit_storage(p) = &c;
+    keel_vthread_scope_cancel(scope);
+    keel_vthread_spawn_permit_commit(p, run, drop);
+    assert(keel_vthread_join(mgr, 0));
+    assert(keel_vthread_scope_join(scope) == -1);
+    assert(!c.ran && c.dropped == 1);
+    keel_vthread_scope_destroy(scope);
+    scope = keel_vthread_scope_create(mgr, 0);
     keel_vthread_scope_cancel(scope);
     assert(keel_vthread_scope_spawn_prepare(scope, 8, 8) == -4);
     keel_vthread_scope_destroy(scope);
