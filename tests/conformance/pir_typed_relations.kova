@@ -1,0 +1,136 @@
+package tests.conformance.pir_typed_relations
+
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
+import stage1.pir.lkp_to_pir.{lkp_to_pir, lkp_pir_verify_with_input, PirVerification}
+import stage1.pir.pir_model.{PirModule, PirPools, PirError, PIR_SYMBOL, PIR_NONE}
+import stage1.pir.pir_grammar.{PIR_AGGREGATE, PIR_CALL}
+import stage1.pir.pir_validate.{pir_validate}
+import stage1.pir.pir_relations.{pir_verify_relations}
+import stage1.pir.pir_borrow_verify.{pir_verify_semantics}
+import stage1.pir.pir_verify_scc.{PirEffectContract, pir_symbol}
+import stage1.pir.kpir_codec.{kpir_encode, kpir_decode}
+
+const PAIR_KIR: String = "KIR 2\nSTRUCT Pair left:i64 right:i64\n" +
+    "FN make struct:Pair x:i64 y:i64\nRET (struct Pair left=(var x) right=(var y))\nENDFN\n"
+const CLEAN_KIR: String = "KIR 2\nEXT close void\nFN run i64\n" +
+    "DEFER\nEXPR (call close)\nENDDEFER\nRET (int 42)\nENDFN\n"
+const CALL_KIR: String = "KIR 2\nFN one i64\nRET (int 1)\nENDFN\n" +
+    "FN two i64\nRET (int 2)\nENDFN\nFN main i64\nRET (call one)\nENDFN\n"
+const FRAME_KIR: String = "KIR 2\nEXT keel_coro_yield void\n; @file 0 \"ui.kova\"\n" +
+    "; @loc 0 1 1\nFN tick void\n; @loc 0 2 5\nEXPR (call keel_coro_yield)\n" +
+    "; @loc 0 3 5\nEXPR (call keel_coro_yield)\nRET\nENDFN\n"
+
+fn detached(kir: String) -> Result[PirModule, PirError] {
+    let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let pir = try lkp_to_pir(parsed, "unit.kova")
+    assert(pir.is_publishable())
+    try pir_verify_relations(pir)
+    return Ok(pir)
+}
+
+// The physical validator must accept every mutation. This distinguishes
+// lost semantic edges from bad offsets or truncated records.
+fn rejected(pir: PirModule) -> Result[void, PirError] {
+    try pir_validate(pir.read_pools())
+    assert(pir_verify_relations(pir).is_err())
+    let contracts = DomainVec[PirEffectContract].new()
+    defer contracts.drop()
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    assert(!pir.is_publishable())
+    assert(kpir_encode(pir).is_err())
+    return Ok(void)
+}
+
+fn find_call(pools: PirPools, name: String, first: i64) -> Result[i64, PirError] {
+    for i in first..pools.insts.len() {
+        let row = pools.insts.index_get(i)
+        if row.opcode != PIR_CALL { continue }
+        let id = pools.extra_u32_pool.index_get(builtin.to[i64](row.op0))
+        if pools.operands.index_get(builtin.to[i64](id)).kind != PIR_SYMBOL { continue }
+        if (try pir_symbol(pools.read(), id)) == name { return Ok(i) }
+    }
+    return Err(PirError.InvalidRecord)
+}
+
+@test
+fn reject_same_type_field_exchange() -> Result[void, PirError] {
+    let pir = try detached(PAIR_KIR)
+    defer pir.destroy()
+    let mut pools = pir.pools()
+    for row in pools.insts {
+        if row.opcode == PIR_AGGREGATE {
+            let start = builtin.to[i64](row.op0)
+            let left = pools.extra_u32_pool.index_get(start)
+            let right = pools.extra_u32_pool.index_get(start + 1)
+            pools.extra_u32_pool.index_set(start, right)
+            pools.extra_u32_pool.index_set(start + 1, left)
+            return rejected(pir)
+        }
+    }
+    return Err(PirError.InvalidRecord)
+}
+
+@test
+fn reject_lost_return_cleanup() -> Result[void, PirError] {
+    let pir = try detached(CLEAN_KIR)
+    defer pir.destroy()
+    let mut pools = pir.pools()
+    let at = try find_call(pools, "RET", 0)
+    let mut row = pools.insts.index_get(at)
+    assert_eq(row.op1, 5)
+    row.op1 -= 1
+    pools.insts.index_set(at, row)
+    return rejected(pir)
+}
+
+@test
+fn reject_same_signature_callee_exchange() -> Result[void, PirError] {
+    let pir = try detached(CALL_KIR)
+    defer pir.destroy()
+    let mut pools = pir.pools()
+    let at = try find_call(pools, "one", 0)
+    let row = pools.insts.index_get(at)
+    let other = pools.pods.index_get(1).symbol_id
+    assert((try pir_symbol(pools.read(), other)) == "two")
+    pools.extra_u32_pool.index_set(builtin.to[i64](row.op0), other)
+    return rejected(pir)
+}
+
+@test
+fn reject_reused_suspend_site() -> Result[void, PirError] {
+    let pir = try detached(FRAME_KIR)
+    defer pir.destroy()
+    let mut pools = pir.pools()
+    let first = try find_call(pools, "keel_coro_yield", 0)
+    let second = try find_call(pools, "keel_coro_yield", first + 1)
+    let mut row = pools.insts.index_get(second)
+    let previous = pools.insts.index_get(first).span_id
+    assert(previous != PIR_NONE && row.span_id != previous)
+    row.span_id = previous
+    pools.insts.index_set(second, row)
+    return rejected(pir)
+}
+
+@test
+fn reject_untrusted_cached_relations_until_authenticated() -> Result[void, PirError] {
+    let pir = try detached(PAIR_KIR)
+    defer pir.destroy()
+    let bytes = try kpir_encode(pir)
+    defer bytes.drop()
+    let decoded = try kpir_decode(bytes)
+    defer decoded.destroy()
+    assert(!decoded.is_publishable())
+    assert(decoded.borrow_type_facts().is_err())
+    assert(pir_verify_relations(decoded).is_err())
+    let views = DomainSet[String].create()
+    defer views.drop()
+    let parsed = lkp_parse_kir(PAIR_KIR) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let result = try lkp_pir_verify_with_input(parsed, decoded, views, None, "unit.kova")
+    let PirVerification.Published = result else { return Err(PirError.InvalidRecord) }
+    assert(decoded.is_publishable())
+    return pir_verify_relations(decoded)
+}
