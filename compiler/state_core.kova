@@ -1208,9 +1208,18 @@ fn state_set_struct_defaults_sealed(decl_scope: DeclScope, value: i64) {
     unsafe { *address = record }
 }
 
+// Installed by the session owner, before imports can validate target metadata.
+// Both functions are noncapturing. The caller owns the output row, and no
+// backend module, allocation or typed handle crosses this boundary.
+struct FrontendLayoutProvider {
+    describe: fn(String) -> String,
+    measure: fn(String, String, String, i64),
+}
+
 // Host defaults are captured once, before parsing a cfg or a metadata
 // header. Target-specific overrides must not observe a later env change.
 struct FrontendTargetInfo {
+    layout: Option[FrontendLayoutProvider],
     native_os: String,
     native_arch: String,
     record_breadcrumbs: bool,
@@ -1219,6 +1228,14 @@ struct FrontendTargetInfo {
 
 fn target_info_of(decl_scope: DeclScope) -> FrontendTargetInfo {
     return unsafe { *(*decl_scope.records).target_info }
+}
+
+fn state_install_layout(decl_scope: DeclScope, provider: FrontendLayoutProvider) {
+    let address = unsafe { (*decl_scope.records).target_info }
+    let mut info = unsafe { *address }
+    assert_msg(info.layout.is_none(), "target layout provider already installed")
+    info.layout = Some(provider)
+    unsafe { *address = info }
 }
 
 struct FrontendDiagnosticScope {
@@ -2399,6 +2416,7 @@ fn st_open(build_plan: FrontendBuildPlan, todos: Option[DomainVec[TestTodoCase]]
     let target_info_raw = unsafe { calloc(1, sizeof[FrontendTargetInfo]()) }
     let target_info = unsafe { ptr.from_addr[*mut FrontendTargetInfo](builtin.lossy_to[usize](target_info_raw)) }
     unsafe { *target_info = FrontendTargetInfo {
+        layout: None,
         native_os: unsafe { keel_rt_host_os() },
         native_arch: unsafe { keel_rt_host_arch() },
         record_breadcrumbs: unsafe { keel_env_get("KEEL_ERR_BREADCRUMBS") } != "0",

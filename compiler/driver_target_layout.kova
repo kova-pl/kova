@@ -1,0 +1,40 @@
+package kova_stage1
+
+import state_core
+import runtime_abi
+import llvm_kir_module.{lkp_query_type_layout, lkp_free_type_layout}
+import stage1.storage.bytes.{DomainBytes}
+
+// The composition root owns the LLVM bridge and the lifetime of its layouts.
+fn driver_install_layout(decl_scope: DeclScope) {
+    state_install_layout(decl_scope, FrontendLayoutProvider {
+        describe: driver_layout_description, measure: driver_measure_layout,
+    })
+}
+
+extern "C" fn keel_llvm_bridge_canonical_layout_target(triple: String, output: *mut u8, capacity: usize) -> i32
+
+fn driver_layout_description(triple: String) -> String {
+    let mut storage = DomainBytes.try_with_capacity(256) catch { return "" }
+    defer storage.drop()
+    if unsafe { keel_llvm_bridge_canonical_layout_target(triple, storage.as_mut_ptr(), 256) } != 0 { return "" }
+    storage.set_len(256)
+    let mut end = 0
+    while end < 256 && storage.at(end) != Some(0) { end += 1 }
+    storage.set_len(end)
+    return storage.to_str() catch { "" }
+}
+
+// Append size, alignment, then offset/size/alignment for each logical field.
+// A rejected query leaves the caller's initially empty row unchanged.
+fn driver_measure_layout(declarations: String, triple: String, expression: String, result: i64) {
+    let metrics = lkp_query_type_layout(declarations, triple, "", expression) catch { return }
+    defer lkp_free_type_layout(metrics)
+    let _size = ivec_push(result, builtin.lossy_to[i64](metrics.size))
+    let _align = ivec_push(result, builtin.lossy_to[i64](metrics.alignment))
+    for field in metrics.fields {
+        let _offset = ivec_push(result, builtin.lossy_to[i64](field.offset))
+        let _field_size = ivec_push(result, builtin.lossy_to[i64](field.size))
+        let _field_align = ivec_push(result, builtin.lossy_to[i64](field.alignment))
+    }
+}
