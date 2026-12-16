@@ -193,7 +193,7 @@ def seed_compiler_source(name, text):
         text = text.replace('cmd.env("CI", "true")', "cmd")
     # The seed cannot track evacuation of nested diagnostic snapshots.
     if name == "kova_s1_driver.kova":
-        text = text.replace("let frontend = ArenaMgr.create(9223372036854775807)\n    ", "")
+        text = text.replace("let frontend = ArenaMgr.unbounded()\n    ", "")
         text = re.sub(r"let snapshot = with \(mem: frontend\) \{\n        let rows = ([^\n]+)\n.*?\n    \}",
                       r"let snapshot = \1", text, flags=re.DOTALL)
         text = text.replace("    frontend.destroy()\n", "")
@@ -354,7 +354,7 @@ def main():
         digest = compiler / "bmeta_emit.kova"
         source = digest.read_text(encoding="utf-8")
         digest.write_text(source.replace(
-            "    let scratch = ArenaMgr.create(9223372036854775807)\n"
+            "    let scratch = ArenaMgr.unbounded()\n"
             "    defer scratch.destroy()\n"
             "    return with (mem: scratch) {\n"
             "        scratch.evacuate(bmeta_shared_body_digest_impl(input_scope, index, root))\n"
