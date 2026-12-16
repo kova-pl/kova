@@ -1,6 +1,7 @@
 package kova_stage1
 
 import state
+import stage1.storage.vec.{DomainVec}
 import kinds
 import move_flow
 import annotation_effects
@@ -87,9 +88,21 @@ fn task_note_use(decl_scope: DeclScope, frame_scope: FrameScope, binding: i64, i
     set_task_loan(frame_scope, task_add_reads(task, binding, if indexed { 0 } else { 1 }, if indexed { 1 } else { 0 }))
 }
 
-// Accept a single direct read-only slice. The named immutable array and
-// holder must both have been initialized by the caller before the scope.
-// Forwarding the slice, even to a nested callback, is not an index read.
+// A task receives a scope-bound grant only when *every* borrowed environment
+// slot has a matching origin, transfer capability, and certified consumer.
+fn task_check_read(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope,
+                   emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
+                   task: TaskLoanFrame, view: i64, owner: i64, uses: i64, indexes: i64) -> bool {
+    let locals = local_table_of(frame_scope)
+    if task.role == TASK_UNPROVED || owner < task.floor || owner >= view || uses == 0 || uses != indexes ||
+        var_mutable(locals, owner) || var_mutable(locals, view) ||
+        aggregate_kind(decl_scope, var_type(locals, owner)) != AGG_ARRAY ||
+        type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(locals, owner)) ||
+        slice_is_mutable(decl_scope, var_type(locals, view)) { return false }
+    return capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
+        type_component(decl_scope, var_type(locals, view), 0), CAP_BOUND_SYNC)
+}
+
 fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope,
                emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, outer: TaskLoanFrame,
                captures: i64, node_id: i64, symbol: String, pos: i64) {
@@ -102,36 +115,36 @@ fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     }
     if task.role < TASK_CHILD || task.readers == 0 { return }
     let locals = local_table_of(frame_scope)
-    let row = ivec_get(task.readers, 0)
-    let view = ivec_get(row, 0)
-    let owner = if view >= task.floor && view < task.parameter { ivec_get(locals.var_slice_owner, view) } else { -1 }
-    if task.role == TASK_UNPROVED || owner < task.floor || owner >= view || ivec_len(task.readers) != 1 ||
-        ivec_get(row, 1) == 0 || ivec_get(row, 1) != ivec_get(row, 2) || node_id <= 0 || !contains_number(captures, view) ||
-        var_mutable(locals, owner) || var_mutable(locals, view) ||
-        aggregate_kind(decl_scope, var_type(locals, owner)) != AGG_ARRAY ||
-        // The array itself must own the elements. An embedded borrow
-        // needs its own provenance and may not inherit this witness.
-        type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(locals, owner)) ||
-        slice_is_mutable(decl_scope, var_type(locals, view)) ||
-        !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
-            type_component(decl_scope, var_type(locals, view), 0), CAP_BOUND_SYNC) {
-        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712",
-            "structured task borrow requires a direct read of an immutable Sync array declared before scope")
-        return
+    if node_id <= 0 { return }
+    let rows = DomainVec[TaskReadWitness].new()
+    let mut depth = 0
+    for slot in 0..ivec_len(captures) {
+        let view = ivec_get(captures, slot)
+        let origin = ivec_get(locals.var_managers, view)
+        if origin == 0 { continue }
+        if origin < 0 || origin % 4 != PLACEMENT_STACK_SLICE { return }
+        let mut read = 0
+        for i in 0..ivec_len(task.readers) {
+            let row = ivec_get(task.readers, i)
+            if ivec_get(row, 0) == view { read = row; break }
+        }
+        let owner = if view >= task.floor && view < task.parameter { ivec_get(locals.var_slice_owner, view) } else { -1 }
+        if read == 0 || !task_check_read(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
+            task, view, owner, ivec_get(read, 1), ivec_get(read, 2)) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712",
+                "scoped task read of " + var_kir_name(locals, view) + " requires an immutable Sync array declared before scope")
+            return
+        }
+        if placement_scope_depth(origin) > depth { depth = placement_scope_depth(origin) }
+        rows.push(TaskReadWitness { binding: var_kir_name(locals, view), owner: ivec_get(locals.var_positions, owner), slot: slot })
     }
-    let depth = ivec_get(locals.var_managers, view)
-    if depth <= 0 || depth % 4 != PLACEMENT_STACK_SLICE { return }
-    for i in 0..ivec_len(captures) {
-        let other = ivec_get(captures, i)
-        if other != view && ivec_get(locals.var_managers, other) != 0 { return }
-    }
+    if rows.len() != ivec_len(task.readers) { return }
     let mut node = st_effect_nodes(frame_scope).index_get(node_id - 1)
-    node.loan_binding = var_kir_name(locals, view)
+    node.loan_bindings = Some(rows)
     node.loan_symbol = symbol
-    node.loan_owner = ivec_get(locals.var_positions, owner)
     node.loan_scope = task.scope_site
     node.loan_submission = task.submit_site
-    node.loan_depth = placement_scope_depth(depth)
+    node.loan_depth = depth
     let _stored = st_effect_nodes(frame_scope).set(node_id - 1, node)
     let mut parent = outer
     if task.role == TASK_CHILD { parent.has_loan = true }
