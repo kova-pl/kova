@@ -233,7 +233,10 @@ impl[T] ByteBoundedChannel[T] {
 
     @must_use("check the byte quota reservation")
     pub fn try_reserve_bytes(self, payload_bytes: ByteSize) -> Result[ByteReservation, ByteChanErr] {
-        return self.reserve_claim(payload_bytes, 0, false)
+        // Keep the non-waiting path statically separate. Cleanup callers
+        // must never reach keel_sync_wait_resource through try_send.
+        let (address, bytes) = try self.prepare_request(payload_bytes)
+        return self.reserve_immediate(address, bytes)
     }
 
     @must_use("check the byte quota reservation")
@@ -245,10 +248,18 @@ impl[T] ByteBoundedChannel[T] {
     @must_use("check the byte quota reservation")
     pub fn reserve_until(self, payload_bytes: ByteSize, limit: Deadline) -> Result[ByteReservation, ByteChanErr] {
         let deadline_ns = limit.as_ns()
-        return self.reserve_claim(payload_bytes, deadline_ns, true)
+        let (address, bytes) = try self.prepare_request(payload_bytes)
+        if bytes > self.byte_limit { return self.reserve_immediate(address, bytes) }
+        let owner = builtin.lossy_to[usize](self.state)
+        let request = builtin.lossy_to[usize](address)
+        let status = unsafe {
+            keel_sync_wait_resource(owner, byte_reserve, BYTE_RESERVE_MODE, request, 0,
+                keel_task_ambient_cancel(), deadline_ns, true, false, false)
+        }
+        return self.finish_request(address, bytes, status)
     }
 
-    fn reserve_claim(self, payload_bytes: ByteSize, deadline_ns: i64, wait: bool) -> Result[ByteReservation, ByteChanErr] {
+    fn prepare_request(self, payload_bytes: ByteSize) -> Result[(i64, i64), ByteChanErr] {
         let Some(size) = builtin.try_to[i64](payload_bytes.as_bytes()) else {
             let owner = builtin.lossy_to[usize](self.state)
             let gate = unsafe { keel_sync_resource_lock(owner) }
@@ -261,20 +272,21 @@ impl[T] ByteBoundedChannel[T] {
         let address = __alloc_state(sizeof[ByteNode]() + mask + sizeof[T]())
         assert_msg(address != 0, "ByteBoundedChannel node allocation failed")
         byte_node_store(address, ByteNode { next: 0, bytes: bytes, sequence: 0, held: false })
+        return Ok((address, bytes))
+    }
+
+    fn reserve_immediate(self, address: i64, bytes: i64) -> Result[ByteReservation, ByteChanErr] {
         let owner = builtin.lossy_to[usize](self.state)
         let request = builtin.lossy_to[usize](address)
-        // Preserve the request record until the caller has read the token.
-        let status = if wait && bytes <= self.byte_limit {
-            unsafe {
-                keel_sync_wait_resource(owner, byte_reserve, BYTE_RESERVE_MODE, request, 0,
-                    keel_task_ambient_cancel(), deadline_ns, true, false, false)
-            }
-        } else {
-            let gate = unsafe { keel_sync_resource_lock(owner) }
-            let result = byte_reserve(owner, BYTE_RESERVE_MODE, request, 0, 0)
-            unsafe { keel_sync_resource_unlock(gate) }
-            result
-        }
+        let gate = unsafe { keel_sync_resource_lock(owner) }
+        let status = byte_reserve(owner, BYTE_RESERVE_MODE, request, 0, 0)
+        unsafe { keel_sync_resource_unlock(gate) }
+        return self.finish_request(address, bytes, status)
+    }
+
+    // Preserve the request record until the caller has read the token.
+    fn finish_request(self, address: i64, bytes: i64, status: i32) -> Result[ByteReservation, ByteChanErr] {
+        let owner = builtin.lossy_to[usize](self.state)
         if status != BYTE_WAIT_OK {
             let held = byte_node_load(address).held
             __free_state(address)
