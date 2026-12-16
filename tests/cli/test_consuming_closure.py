@@ -104,3 +104,40 @@ fn main() {
 """)
     result = kova.run("run", "--verify-llvm", "--sanitize=mem", source)
     assert result.stdout.decode().splitlines() == ["drop 12", "caught"]
+
+
+@pytest.mark.parametrize("body", [
+    "let f = move || { a.drop() }; ignore(move f)",
+    "ignore(move || { a.drop() })",
+    "ignore(move a)",
+    "consume_view(move a)",
+    "consume_view(Ticket { id: 2 })",
+    "ignore(Envelope { ticket: move a })",
+])
+def test_non_move_formal_cannot_adopt_an_owner(kova, body):
+    source = kova.source("borrowed.kova", HEADER + """
+struct Envelope { ticket: Ticket }
+fn ignore[J](job: J) {}
+fn consume_view(ticket: Ticket) {}
+fn main() {
+    let a = Ticket { id: 1 }
+    """ + body + """
+}
+""")
+    errors = kova.diagnostics(source)
+    assert {error["code"] for error in errors} == {"E0713"}, errors
+    assert any("borrowed parameter" in error["message"] for error in errors), errors
+
+
+def test_observing_result_does_not_transfer_its_payload(kova):
+    source = kova.source("observe.kova", HEADER + """
+fn observe(value: Result[Ticket, i64]) -> i64 {
+    return match value { Ok(ticket) => ticket.id, Err(_) => 0 }
+}
+fn main() {
+    let value: Result[Ticket, i64] = Ok(Ticket { id: 11 })
+    println(f"{observe(move value)}")
+}
+""")
+    errors = kova.diagnostics(source)
+    assert [error["code"] for error in errors] == ["E0713"], errors

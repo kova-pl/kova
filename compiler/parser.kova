@@ -788,12 +788,12 @@ fn parse_enum_constructor(input_scope: InputScope, decl_scope: DeclScope, frame_
     let mut arguments: String = ""
     let mut positional = true
     if consume_kind(input_scope, frame_scope, 40) {
-        // A variant stores its erased payload. It cannot use the default
-        // borrowed parameter convention of a function taking dyn T.
+        // A variant owns its payload. Treat construction like the matching
+        // consuming formal, including nested structural owners.
         let mut moves = 0
         for i in 0..ivec_len(params) {
             let payload = ivec_get(params, i)
-            if aggregate_kind(decl_scope, payload) != AGG_DYN || dyn_no_drop(decl_scope, type_component(decl_scope, payload, 0)) { continue }
+            if !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, payload) { continue }
             if moves == 0 { moves = ivec_new() }
             while ivec_len(moves) < i { let _skip = ivec_push(moves, 0) }
             let _move = ivec_push(moves, 1)
@@ -1822,10 +1822,10 @@ fn parse_storage_intrinsic(input_scope: InputScope, decl_scope: DeclScope, frame
             result = ty
         }
     }
-    // An unsafe typed store transfers its dyn payload into the target
-    // cell. Treating that slot as a borrowed parameter also breaks Vec.push.
+    // Ownership transfers into the initialized cell, just as for a
+    // consuming formal. The pointer and index remain ordinary inputs.
     let mut moves: i64 = 0
-    if result == TY_VOID && aggregate_kind(decl_scope, ty) == AGG_DYN {
+    if result == TY_VOID && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
         moves = ivec_new()
         let _pointer = ivec_push(moves, 0)
         let _index = ivec_push(moves, 0)
@@ -2652,7 +2652,9 @@ fn infer_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_sc
         if i == sent {
             check_sent_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, arg_pos, get_last_ty(body_frame_of(frame_scope)), expected)
         }
-        let use = if ivec_get(ivec_get(operands, 3), i) != 0 { 1 } else { parameter_use(ivec_get(signature, 11), i) }
+        let use = if ivec_get(ivec_get(operands, 3), i) != 0 { 1 }
+            else if i == sent && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, get_last_ty(body_frame_of(frame_scope))) { 2 }
+            else { parameter_use(ivec_get(signature, 11), i) }
         flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, i, arg_pos, use, expected)
         let saved_deduction: i64 = body_frame_of(frame_scope).const_deduction_pos
         state_set_const_deduction_pos(frame_scope, arg_pos)
@@ -3637,6 +3639,7 @@ fn collect_effect_arguments(input_scope: InputScope, decl_scope: DeclScope, fram
         }
         // Explicit mutable arguments lower to addresses, never value copies.
         let use = if ivec_get(ivec_get(operands, 3), argc) != 0 { 1 }
+            else if argc == sent && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual) { 2 }
             else if moves == CALLBACK_PARAMETERS { callback_parameter_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, value, actual) }
             else { parameter_use(moves, argc) }
         flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, argc, arg_pos, use, expected)
