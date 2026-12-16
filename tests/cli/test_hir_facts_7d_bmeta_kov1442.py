@@ -174,7 +174,13 @@ class HirFacts7DBmetaTests(unittest.TestCase):
         scalar, array, pair, boolean = items["fn", "inspect_bytes"][3]
         self.assertEqual(scalar[:3], [1023, 927, 1])  # D1 exact scalar, D2 value storage
         self.assertFalse(boolean[1] & 2)  # bool is not any-bit-pattern
-        self.assertEqual(items["fn", "unknown"][3][1][:6], [0, 0, 0, 0, 0, None])
+        # An erased owner is affine. The signature proves no Copy, Send or Sync.
+        unique_linear = 1 << 5
+        self.assertEqual(items["fn", "unknown"][3][1][:6], [unique_linear, unique_linear, 0, 0, 0, None])
+        borrowed = self.write("borrowed.kova", SOURCE.replace("trait Runner {", "trait Runner: NoDrop {"))
+        rows = self.emit(borrowed)["summary"]["semantic_facts"][3]
+        [reader] = [row for row in rows if row[:2] == ["fn", "unknown"]]
+        self.assertEqual(reader[3][1][:6], [0, 0, 0, 0, 0, None])
         self.assertEqual(array[5], 4)  # D4 full fixed-array parameter [0, 4)
         self.assertIsNone(scalar[5])  # a return value has no parameter place
         self.assertEqual(pair[6:9], [8, 4, True])  # D5 target size/alignment and repr C
