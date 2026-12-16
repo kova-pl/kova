@@ -983,15 +983,43 @@ fn lkp_cgu_module_ids(files: DomainSet[String], main: String, ids: DomainMap[Str
     return ordered
 }
 
+fn lkp_cgu_all_declarations(module: LkpModule, options: LkpCguOptions, count: i64) -> String {
+    let signatures = DomainVec[String].new()
+    defer signatures.drop()
+    for f in module.functions {
+        if options.release_nonlto {
+            // Keep ordered declarations that affect lowering in every shard's key.
+            if f.source != "" {
+                let end = find_byte_offset(f.source, "\n", 0) ?? byte_len(f.source)
+                signatures.push(byte_slice(f.source, 0, end))
+            } else if f.pir_cache_key != "" || f.is_extern {
+                signatures.push(lkp_signature_text(module, f))
+            }
+        } else if f.signature.name != "main" || count > 1 { signatures.push(lkp_signature_text(module, f)) }
+    }
+    if !options.release_nonlto { signatures.sort_by(lkp_string_less) }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_str(buffer, "aggregates\n") }
+    if options.release_nonlto { unsafe { keel_buf_push_str(buffer, module.global_text) } }
+    else { lkp_normalize(module.global_text, buffer) }
+    unsafe { keel_buf_push_str(buffer, "\nexterns\n") }
+    let mut i = 0
+    while i < signatures.len() {
+        unsafe { keel_buf_push_str(buffer, signatures.index_get(i) + "\n") }
+        i += 1
+    }
+    let declaration_text = lkp_buffer_text(buffer)
+    return if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
+}
+
 // max_cgus is the requested count. Zero selects backend heuristics, and one
 // disables sharding. A single returned shard also represents an unsharded build.
 pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptions) -> DomainVec[LkpShard] {
     let files = DomainSet[String].create()
     let assigned = DomainVec[i64].new()
-    let signatures = DomainVec[String].new()
     defer files.drop()
     defer assigned.drop()
-    defer signatures.drop()
     let mut i = 0
     let mut defined = 0
     let mut total_weight = 0
@@ -1049,15 +1077,6 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     while i < module.functions.len() {
         let f = module.functions.index_get(i)
         let name = f.signature.name
-        if options.release_nonlto {
-            // Keep ordered declarations that affect lowering in every shard's key.
-            if f.source != "" {
-                let end = find_byte_offset(f.source, "\n", 0) ?? byte_len(f.source)
-                signatures.push(byte_slice(f.source, 0, end))
-            } else if f.pir_cache_key != "" || f.is_extern {
-                signatures.push(lkp_signature_text(module, f))
-            }
-        } else if name != "main" || count > 1 { signatures.push(lkp_signature_text(module, f)) }
         let group = if let Some(affinity) = groups { affinity.index_get(i) } else { -1 }
         if name == "main" || (group >= 0 && group == main_group) { assigned.push(0) }
         else if f.is_extern { assigned.push(-1) }
@@ -1098,24 +1117,13 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         }
         i += 1
     }
-    if !options.release_nonlto { signatures.sort_by(lkp_string_less) }
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
-    unsafe { keel_buf_push_str(buffer, "aggregates\n") }
-    if options.release_nonlto { unsafe { keel_buf_push_str(buffer, module.global_text) } }
-    else { lkp_normalize(module.global_text, buffer) }
-    unsafe { keel_buf_push_str(buffer, "\nexterns\n") }
-    i = 0
-    while i < signatures.len() {
-        unsafe { keel_buf_push_str(buffer, signatures.index_get(i) + "\n") }
-        i += 1
-    }
-    let declaration_text = lkp_buffer_text(buffer)
-    let declarations = if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
     // PIR bodies are target independent. The final object key below also
     // includes the backend target and codegen options via options.fingerprint.
     let projected = module.cgu_contracts.len() > 0 || per_module || consistent ||
         (has_pir && options.fingerprint != "")
+    // A projected shard reads only its own dependencies below. Never format,
+    // sort or hash a second copy of all declarations just to discard it.
+    let declarations = if projected { "" } else { lkp_cgu_all_declarations(module, options, count) }
     let names = DomainMap[String, i64].new()
     defer names.drop()
     if projected {
