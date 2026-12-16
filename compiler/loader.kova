@@ -792,6 +792,17 @@ fn load_module_exports(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     // regardless of which import reaches the file first.
     let declared_package = if has_package_declaration { package_name } else { "" }
     let package_local = package_local_bare_imports(input_scope, project, file, dir, root, declared_package, origin)
+    // Reserve the slot before descending. The import DFS completes each
+    // dependency before its caller, including an already visited diamond.
+    let objects = build_plan_of(request_scope).package_objects
+    let versions = source_snapshot_of(input_scope).instance_versions
+    let closure = if objects { buf_new() } else { 0 }
+    if objects {
+        while svec_len(versions) <= module { let _slot = svec_push(versions, "") }
+        buf_push_str(closure, build_plan_of(request_scope).instance_options)
+        buf_push_str(closure, frontend_package_fingerprint(package_name))
+        buf_push_str(closure, frontend_digest(source))
+    }
     let import_start = cur_pos(frame_scope)
     while at_kw(input_scope, frame_scope, "import") {
         let Some(spec) = read_source_import(input_scope, frame_scope, report_scope, request_scope, snapshot) else { return false }
@@ -855,6 +866,14 @@ fn load_module_exports(input_scope: InputScope, decl_scope: DeclScope, frame_sco
             }
         }
         if !bind_source_import(input_scope, frame_scope, report_scope, request_scope, spec, resolved, imported) { return false }
+        if objects && imported >= 0 {
+            if imported >= svec_len(versions) || svec_get(versions, imported) == "" {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, import_pos,
+                    "E0150", "missing object identity for imported module " + name)
+                return false
+            }
+            buf_push_str(closure, svec_get(versions, imported))
+        }
         if snapshot != 0 {
             svec_set(ivec_get(snapshot, 4), svec_len(ivec_get(snapshot, 4)) - 1, resolved)
         }
@@ -866,6 +885,7 @@ fn load_module_exports(input_scope: InputScope, decl_scope: DeclScope, frame_sco
                                 ivec_get(token_buffer_of(input_scope).tok_offsets, cur_pos(frame_scope)))
         frontend_cache_record_imports(st_frontend(request_scope), file, display, imports)
     }
+    if objects { svec_set(versions, module, frontend_digest(buf_as_str(closure))) }
     ivec_set(loaded, id, module + 2)
     return true
 }
