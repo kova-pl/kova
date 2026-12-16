@@ -3,13 +3,16 @@ package tests.conformance.pir_typed_relations
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainSet}
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
-import stage1.pir.lkp_to_pir.{lkp_to_pir, lkp_pir_verify_with_input, PirVerification}
+import stage1.llvm_kir_module.{LkpBodySource, lkp_with_body_source}
+import stage1.pir.lkp_to_pir.{lkp_to_pir, lkp_pir_verify_with_input, PirVerification,
+    PirBuildMode, lkp_pir_build_source_with_mode, lkp_pir_build_source_checked}
+import stage1.pir.pir_semantic.{PirCheckCapability, PirCheckOrigin, pir_freeze_semantic, PIR_CAP_COPY}
 import stage1.pir.pir_model.{PirModule, PirPools, PirError, PIR_SYMBOL, PIR_NONE}
 import stage1.pir.pir_grammar.{PIR_AGGREGATE, PIR_CALL, PIR_CALL_RESOLVED}
 import stage1.pir.pir_validate.{pir_validate}
 import stage1.pir.pir_relations.{pir_verify_relations}
 import stage1.pir.pir_borrow_verify.{pir_verify_semantics}
-import stage1.pir.pir_verify_scc.{PirEffectContract, pir_symbol}
+import stage1.pir.pir_verify_scc.{PirEffectContract, pir_symbol, PIR_EFFECT_SUSPEND}
 import stage1.pir.kpir_codec.{kpir_encode, kpir_decode}
 
 const PAIR_KIR: String = "KIR 2\nSTRUCT Pair left:i64 right:i64\n" +
@@ -169,4 +172,52 @@ fn reject_changed_resolved_nosuspend_target() -> Result[void, PirError] {
         return rejected(pir)
     }
     return Err(PirError.InvalidRecord)
+}
+
+fn check_resolved_contract(mandatory: bool, reject: bool, mode: PirBuildMode) -> bool {
+    let text = "KIR 2\nFN safe i64 x:i64\nRET (var x)\nENDFN\nFN caller i64\n" +
+        "LET cb (closure:((i64)):(i64)) (CLOSURE (closure:((i64)):(i64)) safe)\n" +
+        "RET (INVOKE_NOSUSPEND (var cb) (int 42))\nENDFN\nATTR fn caller no_suspend\n"
+    let views = DomainSet[String].create()
+    defer views.drop()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer contracts.drop()
+    if reject { contracts.push(PirEffectContract { symbol: "safe", roots: PIR_EFFECT_SUSPEND }) }
+    return lkp_with_body_source[bool](text, None, |source: LkpBodySource| -> Result[bool, String] {
+        let caps = DomainVec[PirCheckCapability].new()
+        let origins = DomainVec[PirCheckOrigin].new()
+        defer { caps.drop(); origins.drop() }
+        caps.push(PirCheckCapability { spelling: "i64", mask: PIR_CAP_COPY, required: PIR_CAP_COPY })
+        origins.push(PirCheckOrigin { symbol: "safe", result_type: "i64", arg_type: "i64", mutable_arg: false, arity: 1, result: "", input: -1, projection: "", opaque: false })
+        let facts = pir_freeze_semantic(caps, origins)
+        defer facts.destroy()
+        let result = if mandatory { lkp_pir_build_source_checked(source, "small.kova", views, contracts, None, mode, facts) }
+            else { lkp_pir_build_source_with_mode(source, "small.kova", views, contracts, None, mode) }
+        let (pir, verdict) = try result
+        defer pir.destroy()
+        if pir_verify_relations(pir).is_err() { return Err("relations") }
+        let mut resolved = 0
+        for op in pir.read_pools().insts { if op.opcode == PIR_CALL_RESOLVED { resolved += 1 } }
+        if resolved != 1 { return Err("missing resolved call") }
+        if reject {
+            let PirVerification.Effect(issue) = verdict else { return Err("missing suspension rejection") }
+            return Ok(!pir.is_publishable() && issue.symbol == "caller" && issue.effects == PIR_EFFECT_SUSPEND)
+        }
+        if let PirBuildMode.VerifyOnly = mode {
+            let PirVerification.Verified = verdict else { return Err("missing verification") }
+            return Ok(!pir.is_publishable())
+        }
+        let PirVerification.Published = verdict else { return Err("missing publication") }
+        return Ok(pir.is_publishable())
+    }) catch { return false }
+}
+
+@test
+fn resolved_call_contracts_match_with_and_without_semantic_bridge() {
+    for bridge in 0..2 {
+        for negative in 0..2 {
+            assert(check_resolved_contract(bridge == 1, negative == 1, PirBuildMode.VerifyOnly))
+            assert(check_resolved_contract(bridge == 1, negative == 1, PirBuildMode.Publishable))
+        }
+    }
 }
