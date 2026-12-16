@@ -86,6 +86,26 @@ def seed_compiler_source(name, text):
         text = text.replace("limit: ByteSize", "limit: i64")
         text = text.replace("import std.mem.{ByteSize}\n", "")
         text = re.sub(r"ByteSize\.b\(([0-9_]+)\)", r"\1", text)
+    # The seed has the same LZ4 block format, but only its handle APIs
+    # can access the payload. The slice constructor depends on a newer ABI.
+    if name == "kbir_flat_snapshot.kova":
+        text = text.replace("import std.mem.buffer.{buffer_slice}\n", "")
+        text = text.replace("lz4_block_compress_slice, lz4_block_decompress_slice",
+                            "lz4_block_compress_into, lz4_block_decompress_into")
+        for source, publish, body in (
+            ("input", "STATE_SCHEMA_HEADER_BYTES + written",
+             "    out.set_len(STATE_SCHEMA_HEADER_BYTES)\n"
+             "    lz4_block_compress_into(out, input, 0, input.len()) catch { return Err(KbirError.OutOfMemory) }"),
+            ("data", "written",
+             "    lz4_block_decompress_into(out, data, STATE_SCHEMA_HEADER_BYTES, data.len(), 0, 0, 0,\n"
+             "        limits) catch { return Err(KbirError.InvalidLayout) }\n"
+             "    if out.len() != decoded { return Err(KbirError.InvalidLayout) }"),
+        ):
+            start = f"    let src = unsafe {{ builtin.lossy_to[i64](builtin.addr({source}.as_mut_ptr())) }}"
+            end = f"    out.set_len({publish})"
+            first = text.index(start)
+            last = text.index(end, first) + len(end)
+            text = text[:first] + body + text[last:]
     # The pinned TCP framing API also uses an integer byte limit.
     if name == "persistent_test_host.kova":
         text = text.replace("let limit = ByteSize.b(builtin.bitcast[u64](TEST_HOST_MAX_FRAME))",

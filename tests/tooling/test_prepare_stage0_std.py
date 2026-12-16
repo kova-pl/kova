@@ -94,3 +94,14 @@ import std.collections.{HashMap, HashSet}
 let rows = Vec[HashMap[String, HashSet[i64]]].new()
 let name = "DomainVec" // DomainMap
 """
+
+
+def test_seed_uses_bounded_lz4_handle_calls():
+    lower = runpy.run_path(str(SCRIPT))["seed_compiler_source"]
+    source = SCRIPT.parents[1] / "compiler/opt/kbir_flat_snapshot.kova"
+    adapted = lower(source.name, source.read_text())
+    assert "buffer_slice" not in adapted
+    assert "lz4_block_compress_into(out, input, 0, input.len())" in adapted
+    assert "lz4_block_decompress_into(out, data, STATE_SCHEMA_HEADER_BYTES, data.len()" in adapted
+    assert "limits.max_output_bytes = decoded" in adapted
+    assert "if out.len() != decoded" in adapted
