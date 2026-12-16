@@ -32,7 +32,20 @@ TaskScope 的显式预约尚未结算时 join 返回 UnresolvedPermit。提交�
 
 ## API 迁移和边界
 
-- UI 的 OwnerJob.run(move self) 可转交资源。TaskOwner[T] 要求 Send，value(id) 额外要求 Copy。对独占结果使用同步 read。无钩子的内部存储通过 publish_ticket 交付，带验证或通知的控制器不能借此绕过钩子。
-- HTTP 的 serve_with_shutdown 将原来的函数和上下文合为实现 HttpPeerHandler + Send + Sync 的对象。已接受的连接在提交前包装成所有者，防止取消发生在任务体注册清理之前。
+- UI 的 OwnerJob.run(move self) 可转交资源。TaskOwner[T] 要求 Send，value(id) 额外要求 Copy。对独占结果使用同步 read。统一走 commit_ticket。若配置验证器，它借用待提交的值并返回独立结果。通知回调在写入结束后借用新值。
+- HTTP 的 serve_with_shutdown 将原来的函数和上下文合为实现 HttpPeerHandler + Send + Sync 的对象。已接受的连接在提交前包装成所有者，取消发生在任务体注册清理之前也能释放连接。handle 显式接管请求。路由中间件借用输入，需要返回独立修改版本时显式 snapshot，响应体复制的成本由调用处承担。
 - dyn 可作为一次性包装器的字段，在消费包装器时借用动态接口。跨线程先传满足 Send 的具体对象，在工作线程擦除。没有给已擦除的 dyn 增加无条件 Send，也没有开放直接消费 dyn 接收者。
 - 直接移交独占捕获的 Permit 入口仍走有栈调度。无栈用例在任务内部创建资源，并检查实际帧记录。两者都测试了挂起和清理过程再次挂起，不能据此断言所有闭包都能无栈化。
+
+## 复验入口
+
+使用同一源码生成的原生构建，Python 环境提供 pytest。下面以 macOS Debug、4 个 CGU 为例。先复验自举与 UI，再用同一构建的 Stage-1、Stage-3 和运行时库复验闭包。
+
+```sh
+ulimit -s 32768
+bash scripts/verify_ui_compiler.sh build /path/to/keel-ui
+bash scripts/verify_closure_ownership.sh build
+KOVA_BIN="$PWD/build/kova" python3 -m pytest -q tests/cli/test_llvm_zero_ll_bootstrap.py -k debug_parallel_deep_left_operands
+```
+
+Debug 默认在调用线程生成各 CGU。并行回归显式请求 3 个工作线程。旧版本对 128 项混合运算链触发崩溃。新实现迭代处理二元表达式左侧链，检查求值顺序、短路和旋转优化。右侧任意深度、其他语法树及无限递归不在这项测试的保证范围。
