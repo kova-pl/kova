@@ -231,6 +231,7 @@ struct PirStorage {
     ir_arena: Option[ArenaMgr],
     publication: Option[PirDigest] = None,
     fn_hir_high_watermark: i64 = 0,
+    restored: bool = false,
 }
 
 impl PirModule {
@@ -254,6 +255,7 @@ impl PirModule {
     pub fn store_pools(self, pools: PirPools) {
         let mut state = unsafe { ptr_load[PirStorage](self.storage, 0) }
         state.pools = pools
+        state.restored = false
         state.publication = None
         unsafe { ptr_store[PirStorage](self.storage, 0, state) }
     }
@@ -323,6 +325,24 @@ impl PirModule {
         return Ok(void)
     }
 
+    // Only called after the complete decoded payload has been matched to
+    // freshly verified pools. No proof or publication seal comes from disk.
+    fn rebind_cached(self, trusted: PirModule) -> Result[void, PirError] {
+        let types = try trusted.borrow_type_facts()
+        try self.restore_relations(trusted)
+        try self.store_borrow_types(types.rows)
+        self.record_fn_hir_watermark(trusted.fn_hir_high_watermark())
+        try self.mark_publishable()
+        let mut state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        state.restored = true
+        unsafe { ptr_store[PirStorage](self.storage, 0, state) }
+        return Ok(void)
+    }
+
+    pub fn was_restored(self) -> bool {
+        return unsafe { ptr_load[PirStorage](self.storage, 0).restored }
+    }
+
     pub fn fn_hir_high_watermark(self) -> i64 {
         return unsafe { ptr_load[PirStorage](self.storage, 0).fn_hir_high_watermark }
     }
@@ -348,6 +368,7 @@ impl PirModule {
     pub fn mark_lowered(self) {
         let mut state = unsafe { ptr_load[PirStorage](self.storage, 0) }
         if state.publication.is_some() {
+            state.restored = false
             state.publication = None
             unsafe { ptr_store[PirStorage](self.storage, 0, state) }
         }

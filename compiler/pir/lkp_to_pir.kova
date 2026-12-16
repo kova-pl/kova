@@ -12,6 +12,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import std.text.{byte_at, byte_len, byte_slice}
 import pir_model
+import kpir_codec.{kpir_decode}
 import kpir_incremental.{KpirDeclarationRead, kpir_record_read}
 import pir_grammar
 import pir_structured
@@ -1267,6 +1268,10 @@ fn lkpp_effect_contracts(module: LkpModule, additional: Option[DomainVec[PirEffe
 // authenticate read rows supplied by a decoded or mutated module.
 fn lkpp_matching_pools(actual: PirPools, expected: PirPools) -> bool {
     if actual.decl_reads.len() != 0 || expected.decl_reads.len() != 0 { return false }
+    return lkpp_matching_payload(actual, expected)
+}
+
+fn lkpp_matching_payload(actual: PirPools, expected: PirPools) -> bool {
     if actual.pods.len() != expected.pods.len() || actual.insts.len() != expected.insts.len() ||
         actual.operands.len() != expected.operands.len() || actual.spans.len() != expected.spans.len() ||
         actual.edges.len() != expected.edges.len() || actual.scopes.len() != expected.scopes.len() ||
@@ -1528,18 +1533,52 @@ pub fn lkp_pir_build_source_with_mode(source: LkpBodySource, input: String, view
                                      additional: DomainVec[PirEffectContract], reads: Option[DomainVec[KpirDeclarationRead]],
                                      mode: PirBuildMode) -> Result[(PirModule, PirVerification), String] {
     // Raw KIR callers have no frontend grants.
-    return lkpp_build_checked(source, input, views, additional, reads, mode, None)
+    return lkpp_build_checked(source, input, views, additional, reads, mode, None, None)
 }
 
 pub fn lkp_pir_build_source_checked(source: LkpBodySource, input: String, views: DomainSet[String],
                                    additional: DomainVec[PirEffectContract], reads: Option[DomainVec[KpirDeclarationRead]],
                                    mode: PirBuildMode, facts: PirCheckSemantic) -> Result[(PirModule, PirVerification), String] {
-    return lkpp_build_checked(source, input, views, additional, reads, mode, Some(facts))
+    return lkpp_build_checked(source, input, views, additional, reads, mode, Some(facts), None)
+}
+
+// A wire image is a candidate, never evidence. Decode checks every body
+// digest. Compare everything else with the independent frontend replay,
+// including exact reader membership, dependency digests and solved effects.
+fn lkpp_restore(data: DomainBytes, verified: PirModule) -> Option[PirModule] {
+    if data.at(4) != Some(2) || data.at(5) != Some(0) { return None }
+    let candidate = kpir_decode(data) catch { return None }
+    if !lkpp_match_replay(candidate.pools(), verified.pools()) {
+        candidate.destroy()
+        return None
+    }
+    candidate.rebind_cached(verified) catch { candidate.destroy(); return None }
+    return Some(candidate)
+}
+
+fn lkpp_match_replay(actual: PirPools, expected: PirPools) -> bool {
+    if actual.decl_reads.len() != expected.decl_reads.len() || !lkpp_matching_payload(actual, expected) { return false }
+    for i in 0..expected.pods.len() {
+        if actual.pods.index_get(i).effect_mask != expected.pods.index_get(i).effect_mask { return false }
+    }
+    for i in 0..expected.decl_reads.len() {
+        let a = actual.decl_reads.index_get(i)
+        let b = expected.decl_reads.index_get(i)
+        if a.pod != b.pod || a.start != b.start || a.len != b.len || a.reserved != b.reserved ||
+            !pir_digest_eq(a.digest, b.digest) { return false }
+    }
+    return true
+}
+
+pub fn lkp_pir_build_source_replay(source: LkpBodySource, input: String, views: DomainSet[String],
+                                  additional: DomainVec[PirEffectContract], reads: Option[DomainVec[KpirDeclarationRead]],
+                                  facts: PirCheckSemantic, data: DomainBytes) -> Result[(PirModule, PirVerification), String] {
+    return lkpp_build_checked(source, input, views, additional, reads, PirBuildMode.Publishable, Some(facts), Some(data))
 }
 
 fn lkpp_build_checked(source: LkpBodySource, input: String, views: DomainSet[String],
                       additional: DomainVec[PirEffectContract], reads: Option[DomainVec[KpirDeclarationRead]],
-                      mode: PirBuildMode, facts: Option[PirCheckSemantic]) -> Result[(PirModule, PirVerification), String] {
+                      mode: PirBuildMode, facts: Option[PirCheckSemantic], replay: Option[DomainBytes]) -> Result[(PirModule, PirVerification), String] {
     let pir = PirModule.create_in_arena() catch { return Err("PIR module allocation failed") }
     lkpp_lower_source(source, pir, input, mode, reads) catch error {
         pir.destroy()
@@ -1559,9 +1598,23 @@ fn lkpp_build_checked(source: LkpBodySource, input: String, views: DomainSet[Str
             return Err(error)
         }
     }
-    let verification = lkpp_verify_lowered(source.declarations(), pir, views, Some(additional), mode) catch {
+    let check = if replay.is_some() { PirBuildMode.VerifyOnly } else { mode }
+    let verification = lkpp_verify_lowered(source.declarations(), pir, views, Some(additional), check) catch {
         pir.destroy()
         return Err("PIR verification or publication failed")
+    }
+    if let Some(data) = replay {
+        if let PirVerification.Verified = verification {
+            if let Some(restored) = lkpp_restore(data, pir) {
+                pir.destroy()
+                return Ok((restored, PirVerification.Published))
+            }
+            lkp_pir_publish(pir) catch {
+                pir.destroy()
+                return Err("PIR publication failed")
+            }
+            return Ok((pir, PirVerification.Published))
+        }
     }
     return Ok((pir, verification))
 }
