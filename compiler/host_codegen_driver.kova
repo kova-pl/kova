@@ -640,13 +640,14 @@ fn hcd_bench_env(saved: DomainVec[DriverSavedEnv], name: String, value: Option[S
     return Ok(void)
 }
 
-fn hcd_bench_status(output: CmdOutput) -> i64 {
+fn hcd_bench_status(mut output: CmdOutput) -> i64 {
     let error = output.stderr_str() catch { "" }
     if error != "" { let _written = stage1_stderr(error) }
     return if output.signaled && output.exit_code == 0 { 128 + output.signal_num } else { output.exit_code }
 }
 
-fn hcd_native_audit_command(mut compile: Cmd) -> Result[Cmd, String] {
+fn hcd_native_audit_command(move command: Cmd) -> Result[Cmd, String] {
+    let mut compile = move command
     let os = host_os()
     if os != "macos" && os != "linux" { return Err("native allocation tracking requires macOS or Linux") }
     if os == "macos" {
@@ -691,10 +692,10 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: DomainVec[HcdBenchResult]) -
     if opts.system_libs { compile = compile.arg("--system-libs") }
     for library in opts.libraries { compile = compile.arg("--link-lib=" + library) }
     if host_os() == "linux" { compile = compile.arg("--link-lib=--build-id") }
-    if opts.track_native { compile = try hcd_native_audit_command(compile) }
-    let compiled = compile.output() catch { return Err("benchmark compilation failed") }
+    if opts.track_native { compile = try hcd_native_audit_command(move compile) }
+    let mut compiled = compile.output() catch { return Err("benchmark compilation failed") }
     defer compiled.drop()
-    if hcd_bench_status(compiled) != 0 {
+    if hcd_bench_status(mut compiled) != 0 {
         let output = compiled.stdout_str() catch { "" }
         if output != "" { let _written = stage1_stderr(output) }
         return Err("benchmark compilation failed")
@@ -704,9 +705,9 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: DomainVec[HcdBenchResult]) -
     let mut index: u64 = 0
     while index < opts.warmup {
         let child = Cmd.new(program) catch { return Err("benchmark warmup failed") }
-        let output = child.max_output_bytes(65536).output() catch { return Err("benchmark warmup failed") }
+        let mut output = child.max_output_bytes(65536).output() catch { return Err("benchmark warmup failed") }
         defer output.drop()
-        if hcd_bench_status(output) != 0 { return Err("benchmark warmup failed") }
+        if hcd_bench_status(mut output) != 0 { return Err("benchmark warmup failed") }
         index += 1
     }
     try hcd_bench_env(saved, "KEEL_BENCH_COUNTERS_OUT", Some(counters))
@@ -719,10 +720,10 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: DomainVec[HcdBenchResult]) -
         let _removed = unsafe { keel_remove_file(counters) }
         let before = unsafe { keel_monotonic_now_ns() }
         let child = Cmd.new(program) catch { return Err("cannot start benchmark iteration") }
-        let output = child.max_output_bytes(65536).output() catch { return Err("cannot start benchmark iteration") }
+        let mut output = child.max_output_bytes(65536).output() catch { return Err("cannot start benchmark iteration") }
         defer output.drop()
         let elapsed = (unsafe { keel_monotonic_now_ns() }) - before
-        let status = hcd_bench_status(output)
+        let status = hcd_bench_status(mut output)
         if status != 0 { return Err("benchmark iteration exited with status " + i64_text(status)) }
         report.latency.push(elapsed)
         report = hcd_sample(report, counters, opts)
