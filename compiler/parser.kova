@@ -1796,7 +1796,16 @@ fn parse_storage_intrinsic(input_scope: InputScope, decl_scope: DeclScope, frame
             result = ty
         }
     }
-    let args: String = parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, params, 0, operand_list())
+    // An unsafe typed store transfers its dyn payload into the target
+    // cell. Treating that slot as a borrowed parameter also breaks Vec.push.
+    let mut moves: i64 = 0
+    if result == TY_VOID && aggregate_kind(decl_scope, ty) == AGG_DYN {
+        moves = ivec_new()
+        let _pointer = ivec_push(moves, 0)
+        let _index = ivec_push(moves, 0)
+        let _payload = ivec_push(moves, 1)
+    }
+    let args: String = parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, params, moves, operand_list())
     set_last_ty(frame_scope, result)
     if op != "TYPED_ALLOC" && op != "ALIGNOF" && perf_lint_active(input_scope, decl_scope, frame_scope, report_scope) {
         perf_lint_record(decl_scope, report_scope, pos, ty, if result == 3 { PERF_COPY_STORE } else { PERF_COPY_LOAD }, 0)
@@ -2416,7 +2425,7 @@ fn parse_specialized_call(input_scope: InputScope, decl_scope: DeclScope, frame_
     if svec_len(ivec_get(operands, 0)) != 0 {
         let signature: i64 = ivec_get(template, 3)
         if receiver_moves(ivec_get(signature, 11)) {
-            flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, 0, pos, 2)
+            flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, 0, pos, 2, -1)
         }
     }
     let sent = method_send_operand(input_scope, decl_scope, owner, token_text(token_buffer_of(input_scope), pos))
@@ -2548,7 +2557,7 @@ fn infer_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_sc
             check_sent_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, arg_pos, get_last_ty(body_frame_of(frame_scope)), expected)
         }
         let use = if ivec_get(ivec_get(operands, 3), i) != 0 { 1 } else { parameter_use(ivec_get(signature, 11), i) }
-        flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, i, arg_pos, use)
+        flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, i, arg_pos, use, expected)
         let saved_deduction: i64 = body_frame_of(frame_scope).const_deduction_pos
         state_set_const_deduction_pos(frame_scope, arg_pos)
         let actual = get_last_ty(body_frame_of(frame_scope))
@@ -3171,7 +3180,7 @@ fn parse_method_call_with_type_parameter(input_scope: InputScope, decl_scope: De
     }
     if instance && id >= 0 && receiver_moves(ivec_get(decl_table_of(decl_scope).fn_moves, id)) {
         if id == body_frame_of(frame_scope).current_fn_id { check_recursive_drop(input_scope, frame_scope, report_scope, request_scope, pos, receiver) }
-        flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, 0, pos, 2)
+        flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, 0, pos, 2, -1)
     }
     let previous = open_receiver_loan(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, if place_call { projection } else { 0 }, pos)
     let opaque_field = if id >= 0 && instance && str_eq(name, "with_field") &&
@@ -3529,13 +3538,7 @@ fn collect_effect_arguments(input_scope: InputScope, decl_scope: DeclScope, fram
         }
         // Explicit mutable arguments lower to addresses, never value copies.
         let use = if ivec_get(ivec_get(operands, 3), argc) != 0 { 1 } else { parameter_use(moves, argc) }
-        // Check before coercion. A temporary affine receiver has no binding
-        // to own its cleanup once the borrowed dyn argument goes out of scope.
-        if use == 8 && aggregate_kind(decl_scope, expected) == AGG_DYN && aggregate_kind(decl_scope, actual) != AGG_DYN &&
-            type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual) {
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0713", "bind the dyn owner before passing it to a borrowing parameter")
-        }
-        flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, argc, arg_pos, use)
+        flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, argc, arg_pos, use, expected)
         if track {
             let secret = declaration_in_package(input_scope, decl_scope, actual, "x.config", "SecretString")
             let sensitive = end_sensitive_expression(frame_scope, enclosing)
