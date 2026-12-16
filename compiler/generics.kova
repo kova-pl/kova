@@ -437,6 +437,29 @@ fn generic_method_result(input_scope: InputScope, decl_scope: DeclScope, frame_s
     return intern_type(decl_scope, eval_scope, parameter, AGG_TRAIT_PROJECTION, projection)
 }
 
+// Find the outer binary operation using the parser's precedence. Skip
+// balanced subexpressions and distinguish unary prefixes from infix tokens.
+fn generic_binary_root(tokens: FrontendTokenBuffer, start: i64, end: i64) -> i64 {
+    let mut root = -1
+    let mut lowest = 0
+    let mut depth = 0
+    let mut operand = true
+    for pos in start..end {
+        let kind = ivec_get(tokens.tok_kinds, pos)
+        if kind == TOK_LPAREN || kind == TOK_LBRACE || kind == TOK_LBRACKET || kind == TOK_TEMPLATE_START { depth += 1 }
+        if kind == TOK_RPAREN || kind == TOK_RBRACE || kind == TOK_RBRACKET || kind == TOK_TEMPLATE_END { depth -= 1 }
+        if depth != 0 { continue }
+        let precedence = binary_precedence(kind)
+        if precedence > 0 && !operand {
+            if root < 0 || precedence <= lowest { root = pos; lowest = precedence }
+            operand = true
+        } else if kind != TOK_MINUS && kind != TOK_BANG && kind != TOK_STAR && kind != TOK_AMP {
+            operand = false
+        }
+    }
+    return root
+}
+
 fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, parameters: i64, variables: i64, locals: DomainVec[GenericBodyBinding], limit: i64, start: i64, end: i64) -> i64 {
     let tokens = token_buffer_of(input_scope)
     let mut pos = start
@@ -445,6 +468,23 @@ fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame
     let mut ty = -1
     let kind = ivec_get(tokens.tok_kinds, pos)
     let name = token_text(tokens, pos)
+    let op = if pos + 1 < end && name != "if" { generic_binary_root(tokens, pos, end) } else { -1 }
+    if op >= 0 {
+        let operator = ivec_get(tokens.tok_kinds, op)
+        if binary_precedence(operator) == 1 { return -1 }
+        let mut left = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, pos, op)
+        let mut right = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, op + 1, end)
+        if left < 0 || right < 0 || is_impl_pattern(decl_scope, left) || is_impl_pattern(decl_scope, right) { return -1 }
+        if pos + 1 == op && kind == TOK_INT && is_integer_type(right) { left = right }
+        if op + 2 == end && ivec_get(tokens.tok_kinds, op + 1) == TOK_INT && is_integer_type(left) { right = left }
+        return binary_result_type(input_scope, decl_scope, frame_scope, report_scope, request_scope, op, operator, left, right)
+    }
+    if kind == TOK_MINUS || kind == TOK_BANG {
+        let inner = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, pos + 1, end)
+        if kind == TOK_BANG && inner == TY_BOOL { return TY_BOOL }
+        if kind == TOK_MINUS && is_numeric_type(inner) { return inner }
+        return -1
+    }
     if kind == TOK_IDENT && name == "if" {
         let mut cursor = pos + 1
         while cursor < end {
@@ -469,7 +509,26 @@ fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame
     } else if kind == TOK_LPAREN {
         let after = migration_after_pair(tokens, pos, TOK_LPAREN, TOK_RPAREN)
         if after <= pos || after > end { return -1 }
-        ty = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, pos + 1, after - 1)
+        let first_end = generic_argument_end(tokens, pos + 1)
+        if first_end == after - 1 {
+            ty = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, pos + 1, after - 1)
+        } else {
+            let fields = ivec_new()
+            let mut cursor = pos + 1
+            let mut symbolic = false
+            while cursor < after - 1 {
+                let next = generic_argument_end(tokens, cursor)
+                if next <= cursor || next >= after { return -1 }
+                let field = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, limit, cursor, next)
+                if field < 0 || field == TY_VOID { return -1 }
+                if is_impl_pattern(decl_scope, field) || has_trait_projection(decl_scope, field) { symbolic = true }
+                let _field = ivec_push(fields, field)
+                cursor = next + 1
+            }
+            if ivec_len(fields) < 2 || ivec_len(fields) > 8 { return -1 }
+            ty = if symbolic { intern_type(decl_scope, eval_scope, pos, AGG_TUPLE, fields) }
+                else { tuple_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, fields) }
+        }
         pos = after
     } else if kind == TOK_IDENT && name != "true" && name != "false" {
         // A new local is not visible in its own initializer. The decreasing
@@ -513,6 +572,7 @@ fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame
         } else { pos += 1 }
     } else {
         if kind == TOK_INT { ty = scalar_type("i64") }
+        if kind == TOK_FLOAT { ty = scalar_type("f64") }
         if kind == TOK_STR { ty = TY_STRING }
         if kind == TOK_CHAR { ty = TY_CHAR }
         if name == "true" || name == "false" { ty = TY_BOOL }
@@ -521,7 +581,11 @@ fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame
     while pos < end && ty >= 0 {
         let suffix = ivec_get(tokens.tok_kinds, pos)
         let shape = aggregate_kind(decl_scope, ty)
-        if suffix == TOK_QUESTION && (shape == AGG_OPTION || shape == AGG_RESULT) {
+        if suffix == TOK_IDENT && token_text(tokens, pos) == "as" && migration_type_end(input_scope, pos + 1, end) == end {
+            let target = resolve_signature_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos + 1, parameters, variables)
+            if ty == target || (is_numeric_type(ty) && is_numeric_type(target) && lossless_numeric_conversion(decl_scope, ty, target)) { return target }
+            return -1
+        } else if suffix == TOK_QUESTION && (shape == AGG_OPTION || shape == AGG_RESULT) {
             ty = type_component(decl_scope, ty, 0)
             pos += 1
         } else if suffix == TOK_LBRACKET && (shape == AGG_ARRAY || shape == AGG_SLICE) {

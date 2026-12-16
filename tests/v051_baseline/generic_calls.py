@@ -41,6 +41,16 @@ fn pick[T](a: T, b: T) -> T { return a }
 fn unused[A, B: Copy](x: A, y: B) { let out = demand(""" + expr + """) }
 fn main() -> i64 { return 42 }
 """, ("let out = demand", "E0913.*Copy"))
+    yield Case("compound_operands", """
+fn demand[T: Copy](value: T) -> T { return value }
+fn unused[T: Copy](value: T) {
+    let a = demand(1 + 2 * 3 == 7 && !false)
+    let b = demand((value, 1 + 2))
+    let c = demand((-2) as i64)
+}
+fn main() -> i64 { return 42 }
+""")
+    yield from pair("tuple_field", "", "let y = demand((x, 0))")
     yield Case("unbound_method", """
 fn unused[A](x: A) -> i64 { return x.read() }
 fn main() -> i64 { return 42 }
