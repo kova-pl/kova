@@ -40,3 +40,42 @@ fn rejected(rows: {container}[{arguments}]) {{}}
     diagnostics = kova.diagnostics(source)
     assert any(d["code"] == code and "compiler domain storage" in d["message"]
                for d in diagnostics), diagnostics
+
+
+def test_domain_evacuation_rebuilds_nested_slots(kova):
+    source = kova.source("handoff.kova", """
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
+import std.mem.{ByteSize, ArenaMgr}
+
+struct Snapshot {
+    values: DomainMap[i64, DomainVec[i64]],
+    present: DomainSet[i64],
+}
+fn main() {
+    let scratch = ArenaMgr.create(ByteSize.b(1048576))
+    let snapshot = with (mem: scratch) {
+        let mut row = DomainVec[i64].new()
+        row.push(21)
+        let values = DomainMap[i64, DomainVec[i64]].new()
+        let _ = values.insert(7, row)
+        let present = DomainSet[i64].new()
+        let _ = present.insert(7)
+        let frozen = scratch.evacuate(Snapshot { values: values, present: present })
+        row[0] = 9
+        values.clear()
+        present.clear()
+        frozen
+    }
+    scratch.destroy()
+    assert(snapshot.present.contains(7))
+    let row = snapshot.values[7]
+    let mut sum = row[0]
+    for item in row { sum += item }
+    assert(sum == 42)
+    row.destroy()
+    snapshot.values.destroy()
+    snapshot.present.destroy()
+}
+""")
+    kova.run("run", source)
