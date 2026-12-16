@@ -118,6 +118,21 @@ class DomainSourceTests(unittest.TestCase):
             result = self.invoke(main(code), "check")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_active_manager_cannot_be_retired_by_a_direct_or_hidden_call(self):
+        declarations = """import std.text.{copy_string}
+fn retire(owner: ArenaMgr) -> String {
+    defer owner.destroy()
+    return copy_string("allocated before deferred retirement")
+}
+"""
+        for trigger in ("a.destroy()", "println(retire(a))",
+                        "with (mem: b) { a.destroy() }", "let close = || a.destroy(); close()"):
+            with self.subTest(trigger=trigger):
+                self.rejected(main("with (mem: a) { " + trigger + " }\n    return 42", declarations), trigger)
+        legal = main("with (mem: a) { println(retire(b)) }\n    a.destroy()\n    return 42", declarations)
+        result = self.invoke(legal, "run", "--sanitize=mem")
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+
     def test_returned_alias_observes_callee_defer(self):
         bad = "fn bad(a: ArenaMgr) -> ArenaMgr { defer a.destroy(); return a }"
         self.rejected(main("let v = bad(a)\n    return v.limit_bytes()", bad), "bad(a)")

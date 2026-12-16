@@ -57,7 +57,7 @@ fn domain_invoke_closure(frame_scope: FrameScope, target: i64, pos: i64) {
     let p = escape_summary_of(frame_scope).domains
     let Some(parent) = domain_active(frame_scope) else { return }
     if let Some(retired) = p.closures.get(-target) {
-        domain_access(parent, retired, pos, true)
+        domain_access(frame_scope, parent, retired, pos, true)
         domain_transfer(p.relations, retired, parent.destroyed, "", "", false, pos)
     }
 }
@@ -135,11 +135,26 @@ fn domain_arena_source(frame: i64) -> i64 {
     return if frame != 0 && ivec_len(frame) >= 3 { ivec_get(frame, 2) } else { -1 }
 }
 
+fn domain_active_owners(frame: i64) -> i64 {
+    return if frame != 0 && ivec_len(frame) >= 5 { ivec_get(frame, 4) } else { -1 }
+}
+
 fn domain_enter_arena(frame_scope: FrameScope, frame: i64, outer: i64, source: String, pos: i64) {
     let Some(body) = domain_active(frame_scope) else { return }
     let p = escape_summary_of(frame_scope).domains
-    let _owner = ivec_push(frame, domain_value(p, body, source, pos))
+    let owner = domain_value(p, body, source, pos)
+    let _owner = ivec_push(frame, owner)
     let _destination = ivec_push(frame, if outer == 0 { body.ambient } else { domain_arena_source(outer) })
+    // An inner binding shadows its parent for allocations, but must not
+    // allow the parent to be destroyed before its binding is restored.
+    let parent = domain_active_owners(outer)
+    let mut active = owner
+    if parent >= 0 {
+        active = domain_column(p.relations)
+        domain_transfer(p.relations, parent, active, "", "", false, pos)
+        if owner >= 0 { domain_transfer(p.relations, owner, active, "", "", false, pos) }
+    }
+    let _active = ivec_push(frame, active)
 }
 
 // Normal allocations may also retain inputs. A verified recursive evacuation
@@ -180,17 +195,18 @@ fn domain_scoped_result(frame_scope: FrameScope, expression: String, tail: Strin
     let _result = body.expressions.insert(expression, column)
 }
 
-fn domain_access(body: DomainBody, value: i64, pos: i64, destroy: bool) {
+fn domain_access(frame_scope: FrameScope, body: DomainBody, value: i64, pos: i64, destroy: bool) {
     if value < 0 || body.graph == 0 { return }
     let node = ivec_get(body.graph, 3)
     if node < 0 { return }
-    body.accesses.push(DomainEvent { value: value, pos: pos, node: node, destroy: destroy })
+    let active = if destroy { domain_active_owners(region_facts_of(frame_scope).arena_evacuation_frame) } else { -1 }
+    body.accesses.push(DomainEvent { value: value, pos: pos, node: node, destroy: destroy, active: active })
 }
 
 fn domain_read(frame_scope: FrameScope, binding: i64, pos: i64) {
     let Some(body) = domain_active(frame_scope) else { return }
     if let Some(value) = body.expressions.get(var_kir_value(frame_scope, binding)) {
-        domain_access(body, value, pos, false)
+        domain_access(frame_scope, body, value, pos, false)
     }
 }
 
@@ -361,7 +377,7 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
             target == method_name(input_scope, decl_scope, receiver, "destroy") {
             let source = actuals.index_get(0)
             if source >= 0 {
-                domain_access(body, source, pos, true)
+                domain_access(frame_scope, body, source, pos, true)
                 domain_transfer(p.relations, source, body.destroyed, "", "", false, pos)
             }
             actuals.drop()
@@ -375,7 +391,7 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     let opaque = retains && arena_storage_type(input_scope, decl_scope, ty) &&
         (declared < 0 || str_starts_with(package_name(input_scope, declared), "std."))
     if retains { let _expr = body.expressions.insert(rendered, result) }
-    domain_access(body, destroyed, pos, true)
+    domain_access(frame_scope, body, destroyed, pos, true)
     // A call can both retire and yield the same argument via a deferred
     // cleanup. The result exists after that cleanup, before the next let.
     if retains && type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
@@ -565,6 +581,11 @@ fn validate_domain_retirements(input_scope: InputScope, frame_scope: FrameScope,
         let kill = body.accesses.index_get(i)
         if !kill.destroy || domain_rows(p.relations, kill.value).is_empty() ||
             ivec_get(entry, kill.node) == 0 { continue }
+        if kill.active >= 0 && domain_overlaps(p, kill.value, kill.active) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, kill.pos, "E0707",
+                "destroyed ArenaMgr is still bound by with (mem: ...); destroy it after leaving the scope")
+            continue
+        }
         let nodes = ivec_get(body.graph, 0)
         for k in 0..body.cleanups.len() {
             let cleanup = body.cleanups.index_get(k)
