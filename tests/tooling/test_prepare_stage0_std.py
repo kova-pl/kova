@@ -113,9 +113,12 @@ def test_no_drop_downgrade_is_limited_to_portable_sdk_declarations(tmp_path):
     root = SCRIPT.parents[1]
     contracts = module["SEED_NODROP_TRAITS"]
     assert sum(map(len, contracts.values())) == 7
+    modern = tmp_path / "native"
+    subprocess.run([sys.executable, SCRIPT, root, modern, "mem.kova"], check=True)
     for path, names in contracts.items():
         source = root / path
         original = source.read_text()
+        assert (modern / path).read_text() == original
         dest = tmp_path / path
         dest.parent.mkdir(parents=True, exist_ok=True)
         stage(source, dest)
