@@ -509,7 +509,9 @@ class KovaQueryTests(unittest.TestCase):
     def test_external_recipes(self):
         with tempfile.TemporaryDirectory() as temp:
             project = Path(temp)
-            paths = sorted((ROOT / "std/recipes").glob("*.kova"))
+            paths = generator.recipe_sources(ROOT)
+            self.assertEqual({p.relative_to(ROOT).as_posix() for p in paths if ROOT / "x" in p.parents},
+                             {"x/config/recipes/x_config_toml.kova", "x/resilience/recipes/x_resilience.kova"})
             self.assertEqual(len(paths), 15)
 
             def run_recipe(path):
