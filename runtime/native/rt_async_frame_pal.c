@@ -167,6 +167,7 @@ KEEL_WASM_ABI void keel_sl_coro_destroy(void* handle) {
     keel_sl_destroy_fn_t destroy = (keel_sl_destroy_fn_t)words[1];
     if (!destroy) return;
 #if !defined(__wasm__)
+    if (words[0]) kova_sl_check_pending_destroy();
     if (frame_trace_enabled()) frame_trace("destroy", handle);
 #endif
     destroy(handle);

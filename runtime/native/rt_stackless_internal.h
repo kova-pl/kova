@@ -6,6 +6,11 @@
 #include "keel/runtime/rt_obs_stub.h"
 
 keel_async_frame_hdr_t** keel_async_frame_slot(void);
+void keel_sl_cleanup_claim(void);
+void keel_sl_cleanup_finish(void);
+void keel_sl_cleanup_enter(void);
+void keel_sl_cleanup_leave(void);
+void kova_sl_check_pending_destroy(void);
 
 static inline void keel_sl_heartbeat_flatten_sites(const keel_async_frame_hdr_t* frame, uint32_t sites[4]) {
     for (unsigned i = 0; i < 4 && frame; ++i, frame = frame->parent)

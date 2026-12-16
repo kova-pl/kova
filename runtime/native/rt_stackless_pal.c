@@ -38,6 +38,9 @@ typedef struct {
     keel_task_local_t* task_local;
     struct keel_cancel_owner* inherited_cancel;
     struct keel_cancel_state* saved_cancel;
+    keel_cancel_shield_state_t saved_shield;
+    uint32_t draining_frames;
+    uint32_t cleanup_depth;
     keel_async_slab_t slab;
     keel_wait_op_t wait;
     keel_carrier_wait_node_t node;
@@ -59,9 +62,62 @@ _Static_assert(sizeof(sl_sched_view_t) == 32, "Kova stackless scheduler view");
 _Static_assert(sizeof(sl_task_view_t) == 88 && offsetof(sl_task_view_t, platform) == 32,
                "Kova stackless task view");
 
+typedef struct {
+    sl_task_view_t* task;
+    int64_t status;
+} sl_tls_t;
+
 void* kova_sl_tls(void) {
-    static KEEL_THREAD_LOCAL struct { void* task; int64_t status; } slot;
+    static KEEL_THREAD_LOCAL sl_tls_t slot;
     return &slot;
+}
+
+// Only the running step owns the task. A parked task carries its own
+// cleanup state. Neither a carrier TLS slot nor a parent task owns it.
+static sl_task_platform_t* current_platform(void) {
+    sl_task_view_t* view = ((sl_tls_t*)kova_sl_tls())->task;
+    if (!view) keel_rt_fatal_trap("managed coroutine outside a task");
+    return view->platform;
+}
+
+void keel_sl_cleanup_claim(void) {
+    sl_task_platform_t* task = current_platform();
+    if (task->draining_frames == UINT32_MAX) keel_rt_fatal_trap("too many live cleanup frames");
+    ++task->draining_frames;
+}
+
+void keel_sl_cleanup_finish(void) {
+    sl_task_platform_t* task = current_platform();
+    if (!task->draining_frames) keel_rt_fatal_trap("cleanup frame already finished");
+    --task->draining_frames;
+}
+
+void kova_sl_check_pending_destroy(void) {
+    sl_task_view_t* view = ((sl_tls_t*)kova_sl_tls())->task;
+    if (view && view->platform->draining_frames)
+        keel_rt_fatal_trap("pending cleanup requires cooperative drain");
+}
+
+static void mask_cleanup(sl_task_platform_t* task) {
+    task->saved_shield = keel_task_shield_state();
+    keel_current_frame()->cancel_state = NULL;
+    (void)keel_cancel_shield_enter(UINT64_MAX);
+}
+
+void keel_sl_cleanup_enter(void) {
+    sl_task_platform_t* task = current_platform();
+    if (!task->draining_frames || task->cleanup_depth == UINT32_MAX)
+        keel_rt_fatal_trap("invalid deferred cleanup entry");
+    if (!task->cleanup_depth++) mask_cleanup(task);
+}
+
+void keel_sl_cleanup_leave(void) {
+    sl_task_platform_t* task = current_platform();
+    if (!task->cleanup_depth) keel_rt_fatal_trap("unbalanced deferred cleanup");
+    if (!--task->cleanup_depth) {
+        keel_task_restore_shield(task->saved_shield);
+        keel_current_frame()->cancel_state = (struct keel_cancel_state*)task->inherited_cancel;
+    }
 }
 
 void* kova_sl_stat_storage(void) {
@@ -121,6 +177,8 @@ void* kova_sl_task_alloc(size_t bytes) {
 }
 
 void kova_sl_task_free(sl_task_view_t* view) {
+    if (view->platform->draining_frames || view->platform->cleanup_depth)
+        keel_rt_fatal_trap("task retired with active deferred cleanup");
     keel_task_envelope_release(view->envelope);
     keel_task_local_release(*view->task_local);
     keel_cancel_owner_release(view->platform->inherited_cancel);
@@ -134,9 +192,11 @@ void kova_sl_bind_cancel(sl_task_view_t* view) {
     keel_context_frame_t* frame = keel_current_frame();
     view->platform->saved_cancel = frame->cancel_state;
     frame->cancel_state = (struct keel_cancel_state*)view->platform->inherited_cancel;
+    if (view->platform->cleanup_depth) mask_cleanup(view->platform);
 }
 
 void kova_sl_unbind_cancel(sl_task_view_t* view) {
+    if (view->platform->cleanup_depth) keel_task_restore_shield(view->platform->saved_shield);
     keel_current_frame()->cancel_state = view->platform->saved_cancel;
     view->platform->saved_cancel = NULL;
 }
