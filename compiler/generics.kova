@@ -824,22 +824,57 @@ fn note_generic_binding_call(input_scope: InputScope, decl_scope: DeclScope, fra
     }
 }
 
+// Select a complete expression before trusting a known callback. Parentheses
+// and move do not erase identity. A factory call erases everything except the
+// declared result contract. The enclosing definition walk visits its body
+// dependencies independently, as it does for inline closures.
+fn generic_callback_argument(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
+                             locals: DomainVec[GenericBodyBinding], first: i64) -> GenericCallable {
+    let tokens = token_buffer_of(input_scope)
+    let mut pos = first
+    let mut depth = 0
+    while ivec_get(tokens.tok_kinds, pos) == TOK_LPAREN {
+        depth += 1
+        pos += 1
+    }
+    if token_text(tokens, pos) == "move" { pos += 1 }
+    if ivec_get(tokens.tok_kinds, pos) != TOK_IDENT { return GenericCallable.Unknown }
+    let factory = ivec_get(tokens.tok_kinds, pos + 1) == TOK_LPAREN
+    let mut end = if factory { migration_after_pair(tokens, pos + 1, TOK_LPAREN, TOK_RPAREN) } else { pos + 1 }
+    if end < 0 { return GenericCallable.Unknown }
+    while depth > 0 {
+        if ivec_get(tokens.tok_kinds, end) != TOK_RPAREN { return GenericCallable.Unknown }
+        end += 1
+        depth -= 1
+    }
+    let next = ivec_get(tokens.tok_kinds, end)
+    if next != TOK_COMMA && next != TOK_RPAREN { return GenericCallable.Unknown }
+    let callable = generic_local_callable(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, locals, pos, pos + 1)
+    if !factory { return callable }
+    if let GenericCallable.Function(id) = callable {
+        let result = fn_ret(decl_table_of(decl_scope), id)
+        if aggregate_kind(decl_scope, result) == AGG_FN {
+            let effects = function_effects(decl_scope, result)
+            return GenericCallable.Contract(if has_decl_flag(effects, FN_ABI_EXTERN_C) { effects & ~BODY_EFFECT_IMPURE } else { effects })
+        }
+    }
+    return GenericCallable.Unknown
+}
+
 fn note_generic_effect_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, signature: i64, locals: DomainVec[GenericBodyBinding],
                                  arguments: i64, mask: i64) {
     if body_frame_of(frame_scope).effect_scope == 0 || mask == 0 { return }
     for index in 0..16 {
         if !effect_param_selected(mask, index) { continue }
         let pos = generic_definition_argument(token_buffer_of(input_scope), arguments, index)
-        if pos < 0 || ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_IDENT { continue }
-        let next = ivec_get(token_buffer_of(input_scope).tok_kinds, pos + 1)
-        if next != TOK_COMMA && next != TOK_RPAREN { continue }
-        let name = token_text(token_buffer_of(input_scope), pos)
-        let binding = generic_definition_binding_index(input_scope, locals, name)
-        if binding >= 0 {
-            note_generic_binding_call(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, signature, locals.index_get(binding).callable, pos)
-        } else {
-            let target = generic_definition_call_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
-            note_generic_definition_call(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, lookup_fn(decl_table_of(decl_scope), target), 0)
+        if pos < 0 { continue }
+        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, pos)
+        if kind == TOK_PIPE || kind == TOK_OROR { continue }
+        let callable = generic_callback_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, locals, pos)
+        note_generic_binding_call(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, signature, callable, pos)
+        if let GenericCallable.Function(id) = callable {
+            let guaranteed = erased_callback_guarantees(decl_scope, id)
+            note_generic_callback(frame_scope, report_scope, pos, "nested callback", guaranteed)
         }
     }
 }

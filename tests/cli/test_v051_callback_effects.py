@@ -1,6 +1,5 @@
 """M5. Exercise conditional effects at the SDK/application boundary."""
 
-
 import pytest
 
 from bundled_sdk import stage_sdk
@@ -15,12 +14,12 @@ def consumer(kova, monkeypatch):
     return Compiler(binary, kova.directory), std / "effect_probe.kova"
 
 
-def program(consumer, call, body, *, arity=2, preamble="", promise="", contract=""):
+def program(consumer, call, body, *, arity=2, preamble=""):
     compiler, module = consumer
     params = "".join(f"n{i}: i64, " for i in range(arity - 1))
     module.write_text(f"""package std.effect_probe
-{promise}@effects_of(action)
-pub fn apply({params}action: {contract}fn(i64) -> i64) -> i64 {{ return action(42) }}
+@effects_of(action)
+pub fn apply({params}action: fn(i64) -> i64) -> i64 {{ return action(42) }}
 """, encoding="utf-8")
     args = "1, " * (arity - 1)
     return compiler.source("main.kova", f"""package demo
@@ -133,3 +132,37 @@ fn main() -> i64 {{ return caller() }}
             assert [(e["code"], e["line"]) for e in errors] == [("E0238", 4)], errors
         else:
             compiler.run("check", source)
+
+
+@pytest.mark.parametrize("call", [
+    "return outer(apply)",
+    "let alias = apply; return outer(alias)",
+    "return apply(((target)))",
+    "return apply(get())",
+    "return apply(|n| { println(\"event\"); return n })",
+])
+def test_unused_generic_preserves_callback_io(consumer, call):
+    compiler, module = consumer
+    module.write_text("""package std.effect_probe
+@effects_of(action)
+pub fn apply(action: fn(i64) -> i64) -> i64 { return action(42) }
+@effects_of(run)
+pub fn outer(run: fn(fn(i64) -> i64) -> i64) -> i64 { return run(mark) }
+fn mark(n: i64) -> i64 { println("event"); return n }
+""", encoding="utf-8")
+    text = f"""package demo
+import std.effect_probe.{{apply, outer}}
+fn target(n: i64) -> i64 {{ println("event"); return n }}
+fn get() -> fn(i64) -> i64 {{ return target }}
+pub fn unused[T](x: T) -> i64 {{ {call} }}
+fn main() -> i64 {{ return 42 }}
+"""
+    errors = compiler.diagnostics(compiler.source("main.kova", text))
+    assert [(e["code"], e["line"]) for e in errors] == [("E0238", 5)], errors
+    for safe in ["return apply(|n| n)", "return apply(((identity)))", "return apply(pure_factory())"]:
+        positive = text.replace(call, safe) + """
+@pure
+fn identity(n: i64) -> i64 { return n }
+fn pure_factory() -> @pure fn(i64) -> i64 { return identity }
+"""
+        compiler.run("check", compiler.source("main.kova", positive))
