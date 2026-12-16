@@ -96,6 +96,21 @@ fn encoding_snapshot(buffer: i64) -> String {
     return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
+fn append_snapshot_hex(buffer: i64, bytes: []u8) {
+    for i in 0..bytes.len() {
+        let ch = builtin.to[i64](bytes[i])
+        unsafe {
+            keel_buf_push_byte(buffer, hex_digit(ch >> 4))
+            keel_buf_push_byte(buffer, hex_digit(ch & 15))
+        }
+    }
+}
+
+fn finish_snapshot_hex(buffer: i64, size: i64) -> ByteString {
+    let text = encoding_snapshot(buffer)
+    return ByteString { source: ByteSource.Hex, text: text, size: size, packed: 0, address: string_base(text) }
+}
+
 impl ByteString {
     pub fn new(bytes: Bytes) -> ByteString {
         return ByteString.from_slice(bytes.as_slice())
@@ -103,6 +118,20 @@ impl ByteString {
 
     pub fn from_str(s: String) -> ByteString {
         return ByteString { source: ByteSource.Text, text: s, size: s.len(), packed: 0, address: string_base(s) }
+    }
+
+    /// Snapshot the bytes and release the transferred buffer.
+    pub fn from_owned_bytes(move bytes: Bytes) -> ByteString {
+        let data = bytes.as_slice()
+        if data.len() <= 16 {
+            let mut builder = ByteBuilder.create()
+            for i in 0..data.len() { builder = builder.push(data[i]) }
+            return builder.finish()
+        }
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        append_snapshot_hex(buffer, data)
+        return finish_snapshot_hex(buffer, bytes.len())
     }
 
     pub fn from_bytes(bytes: Bytes) -> ByteString {
@@ -119,15 +148,8 @@ impl ByteString {
         // Use the existing NUL-safe representation for larger snapshots.
         let buffer = unsafe { keel_buf_new() }
         defer { unsafe { keel_buf_free(buffer) } }
-        for i in 0..bytes.len() {
-            let ch = builtin.to[i64](bytes[i])
-            unsafe {
-                keel_buf_push_byte(buffer, hex_digit(ch >> 4))
-                keel_buf_push_byte(buffer, hex_digit(ch & 15))
-            }
-        }
-        let text = encoding_snapshot(buffer)
-        return ByteString { source: ByteSource.Hex, text: text, size: bytes.len(), packed: 0, address: string_base(text) }
+        append_snapshot_hex(buffer, bytes)
+        return finish_snapshot_hex(buffer, bytes.len())
     }
 
     pub fn len(self) -> i64 {
