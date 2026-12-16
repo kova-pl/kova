@@ -3,7 +3,51 @@ package kova_stage1
 import stage1.llvm_ir_stackless
 import stage1.llvm_ir_lower
 import stage1.storage.map.{DomainMap}
-import std.text.{contains}
+import stage1.kir_verify_frame
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.text.{domain_split}
+import std.text.{contains, replace_all, find_byte_offset, byte_slice}
+
+fn assert_rejected(ir: String, pattern: String, replacement: String, abi: KirFrameAbi,
+                   points: DomainVec[LisFramePoint]) {
+    assert_msg(contains(ir, pattern), pattern)
+    let changed = domain_split(replace_all(ir, pattern, replacement), "\n")
+    defer changed.drop()
+    assert_msg(kir_verify_frame_abi(changed, abi, points).is_err(), pattern)
+}
+
+fn frame_abi() {
+    let options = LisOptions { word_bits: 64, wasm: false, legacy_spawn: true, wasm_entry: false,
+        compact_wasm: false, collect_frames: true }
+    let source = "declare void @keel_coro_yield()\n" +
+        "declare i64 @keel_io_reactor_sleep_ns(i64, i64)\n" +
+        "define void @timer() \"keel.may_suspend\"=\"timer\" {\nentry:\n" +
+        "  call void @keel_coro_yield()\n" +
+        "  %delay = call i64 @keel_io_reactor_sleep_ns(i64 1, i64 100)\n  ret void\n}\n"
+    let emitted = lis_lower_assembly(source, options, None) catch message { assert_msg(false, message); return }
+    let start = find_byte_offset(emitted, "define internal ptr @timer.sl(", 0) ?? { assert_msg(false, emitted); return }
+    let end = find_byte_offset(emitted, "\n}", start) ?? { assert(false); return }
+    let ir = byte_slice(emitted, start, end + 2)
+    let lines = domain_split(ir, "\n")
+    defer lines.drop()
+    let points = DomainVec[LisFramePoint].new()
+    defer points.drop()
+    points.push(LisFramePoint { key: "keel.sl.b0.i0", resume: "keel.sl.b0.i0.cont", cancel: "keel.sl.cleanup" })
+    points.push(LisFramePoint { key: "keel.sl.b0.i1", resume: "keel.sl.b0.i1.poll", cancel: "keel.sl.b0.i1.cancel", timer: true })
+    let abi = KirFrameAbi { prefix: "keel.sl.", clone_name: "timer.sl", name_global: "__keel_sl_name_0",
+        entry: "entry", word_bits: 64, slab: true, compact: false }
+    assert_msg(kir_verify_frame_abi(lines, abi, points).is_ok(), ir)
+    assert_rejected(ir, "@timer.sl(", "@other.sl(", abi, points)
+    assert_rejected(ir, "@__keel_sl_name_0", "@__keel_sl_name_1", abi, points)
+    assert_rejected(ir, "header = alloca { ptr, ptr, i32, i32 }", "header = alloca { ptr, i32, i32 }", abi, points)
+    assert_rejected(ir, "call i64 @llvm.coro.size.i64()", "call i32 @llvm.coro.size.i32()", abi, points)
+    assert_rejected(ir, "set_point(ptr %keel.sl.header, i32 2)", "set_point(ptr %keel.sl.header, i32 1)", abi, points)
+    assert_rejected(ir, "i8 1, label %keel.sl.b0.i1.cancel", "i8 1, label %keel.sl.cleanup", abi, points)
+    assert_rejected(ir, "i8 0, label %keel.sl.b0.i1.poll", "i8 0, label %keel.sl.b0.i0.cont", abi, points)
+    assert_rejected(ir, ".timer = alloca ptr", ".timer = alloca i32", abi, points)
+    assert_rejected(ir, "@keel_reactor_timer_release", "@ignored", abi, points)
+    assert_rejected(ir, "@keel_async_slab_free", "@other_free", abi, points)
+}
 
 fn main() -> i64 {
     let facts = DomainMap[String, bool].new()
@@ -25,5 +69,6 @@ fn main() -> i64 {
     }
     let _fixed = facts.insert("root", true)
     assert(lis_lower_assembly(source, options, None).is_ok())
+    frame_abi()
     return 42
 }

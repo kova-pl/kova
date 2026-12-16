@@ -1,10 +1,11 @@
 package kova_stage1
 
 import llvm_ir_stackless_types
-import llvm_ir_stackless_plan.{lis_call_args_text, lis_direct_text_call, lis_split_llvm_value}
+import std.fmt.{fmt_i64}
+import llvm_ir_stackless_plan.{LisFramePoint, lis_call_args_text, lis_direct_text_call, lis_split_llvm_value}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with, strip_prefix, trim_ascii}
+import std.text.{contains, byte_at, byte_len, byte_slice, find_byte_offset, starts_with, strip_prefix, trim_ascii}
 
 struct KirFrameBlock {
     label: String,
@@ -239,6 +240,124 @@ fn kir_verify_frame(lines: DomainVec[String], prefix: String, completed: DomainM
     }
     for slot in source_slots {
         if read_slots.contains(slot) { try kir_frame_verify_slot(blocks, ids, prefix, slot, "", false, true, aliases) }
+    }
+    return Ok(void)
+}
+
+// LLVM owns spill placement and CoroSplit padding. Check the actual size
+// intrinsic, target word, frame header and each typed continuation slot before
+// handing this ramp to LLVM. The existing CFG verifier checks initialization.
+struct KirFrameAbi {
+    prefix: String,
+    clone_name: String,
+    name_global: String,
+    entry: String,
+    word_bits: i64,
+    slab: bool,
+    compact: bool,
+}
+
+fn kir_frame_edge(lines: DomainVec[String], index: i64, key: String, prefix: String,
+                  resume: String, destroy: String, final: bool) -> bool {
+    if index < 0 || index + 4 >= lines.len() { return false }
+    let state = "%" + key + ".state"
+    return trim_ascii(lines.index_get(index)) == state + " = call i8 @llvm.coro.suspend(token none, i1 " +
+        (if final { "true" } else { "false" }) + ")" &&
+        trim_ascii(lines.index_get(index + 1)) == "switch i8 " + state + ", label %" + prefix + "suspend [" &&
+        trim_ascii(lines.index_get(index + 2)) == "i8 0, label %" + resume &&
+        trim_ascii(lines.index_get(index + 3)) == "i8 1, label %" + destroy &&
+        trim_ascii(lines.index_get(index + 4)) == "]"
+}
+
+fn kir_verify_frame_abi(lines: DomainVec[String], abi: KirFrameAbi, points: DomainVec[LisFramePoint]) -> Result[void, String] {
+    let p = abi.prefix
+    let v = "%" + p
+    if abi.word_bits != 32 && abi.word_bits != 64 { return Err("invalid coroutine target width") }
+    if lines.len() == 0 || !contains(lines.index_get(0), "ptr " + lis_global(abi.clone_name) + "(") {
+        return Err("coroutine frame owner mismatch")
+    }
+    let word = "i" + fmt_i64(abi.word_bits)
+    let rows = DomainMap[String, i64].new()
+    defer rows.drop()
+    let states = DomainVec[i64].new()
+    defer states.drop()
+    let mut pcs = 0
+    let mut pushes = 0
+    let mut pops = 0
+    let mut frees = 0
+    for i in 0..lines.len() {
+        let row = trim_ascii(lines.index_get(i))
+        if contains(row, " = call i8 @llvm.coro.suspend(") { states.push(i) }
+        if starts_with(row, "call void @keel_async_frame_set_point(") { pcs += 1 }
+        if starts_with(row, "call void @keel_async_frame_push(") { pushes += 1 }
+        if starts_with(row, "call void @keel_async_frame_pop(") { pops += 1 }
+        if starts_with(row, "call void @keel_async_frame_free(") || starts_with(row, "call void @keel_async_slab_free(") { frees += 1 }
+        if starts_with(row, v) || starts_with(row, p) || starts_with(row, "call void @keel_async_") {
+            let _stored = rows.insert(row, i)
+        }
+    }
+    let size = word + " " + v + "size"
+    let cleanup = p + "cleanup"
+    let slab = abi.slab && !abi.compact
+    let allocation = if slab { "current.mem" } else { "memory" }
+    if !rows.contains(v + "size = call " + word + " @llvm.coro.size." + word + "()") ||
+       !rows.contains(v + allocation + " = call ptr @keel_async_frame_alloc(" + size + ")") ||
+       !rows.contains(v + "handle = call ptr @llvm.coro.begin(token " + v + "id, ptr " + v + "memory)") ||
+       !rows.contains("call void @keel_async_frame_free(ptr " + v + "memory, " + size + ")") ||
+       frees != (if slab { 2 } else { 1 }) { return Err("coroutine frame allocation mismatch") }
+    if slab && (!rows.contains(v + "slab.mem = call ptr @keel_async_slab_alloc(ptr " + v + "slab, " + size + ")") ||
+        !rows.contains("call void @keel_async_slab_free(ptr " + v + "slab, ptr " + v + "memory, " + size + ")")) {
+        return Err("coroutine slab allocation mismatch")
+    }
+    if abi.compact {
+        if pcs != 0 || pushes != 0 || pops != 0 { return Err("unexpected compact coroutine header") }
+    } else {
+        let count = if abi.word_bits == 32 { v + "size" } else { v + "header.size" }
+        if pushes != 1 || pops != 1 || pcs != points.len() ||
+           !rows.contains(v + "header = alloca { ptr, ptr, i32, i32 }") ||
+           (abi.word_bits == 64 && !rows.contains(count + " = trunc " + size + " to i32")) ||
+           !rows.contains("call void @keel_async_frame_push(ptr " + v + "header, ptr " + lis_global(abi.name_global) + ", i32 " + count + ")") ||
+           !rows.contains("call void @keel_async_frame_pop(ptr " + v + "header)") {
+            return Err("coroutine frame header mismatch")
+        }
+    }
+    if states.len() != points.len() + 2 ||
+       !kir_frame_edge(lines, states.index_get(0), p + "initial", p, abi.entry, cleanup, false) ||
+       !kir_frame_edge(lines, states.index_get(states.len() - 1), p + "final", p, p + "final.dead", cleanup, true) {
+        return Err("coroutine initial or final state mismatch")
+    }
+    for i in 0..points.len() {
+        let point = points.index_get(i)
+        let key = point.key
+        let site = "%" + key
+        let state = states.index_get(i + 1)
+        if !kir_frame_edge(lines, state, key, p, point.resume, point.cancel, false) ||
+           (!abi.compact && (state < 1 || trim_ascii(lines.index_get(state - 1)) !=
+              "call void @keel_async_frame_set_point(ptr " + v + "header, i32 " + fmt_i64(i + 1) + ")")) {
+            return Err("coroutine suspension point mismatch at " + key)
+        }
+        if point.timer || point.child {
+            let cancel = rows.get(point.cancel + ":") ?? -1
+            let target = if point.timer { ".handle" } else { ".aborted" }
+            let slot = if point.timer { ".timer" } else { ".handle.slot" }
+            let drop = if point.timer { "keel_reactor_timer_release" } else { "keel_sl_coro_destroy" }
+            if cancel < 0 || cancel + 3 >= lines.len() ||
+               trim_ascii(lines.index_get(cancel + 1)) != site + target + " = load ptr, ptr " + site + slot ||
+               trim_ascii(lines.index_get(cancel + 2)) != "call void @" + drop + "(ptr " + site + target + ")" ||
+               trim_ascii(lines.index_get(cancel + 3)) != "br label %" + cleanup {
+                return Err("coroutine cancellation mismatch at " + key)
+            }
+            if !point.poll && !rows.contains(site + slot + " = alloca ptr") {
+                return Err("coroutine handle slot mismatch at " + key)
+            }
+            if point.child && (point.poll || point.result != "void") {
+                let layout = if !point.poll { point.result } else if point.result == "void" { "{ ptr }" }
+                    else { "{ ptr, " + point.result + " }" }
+                if !rows.contains(site + ".slot = alloca " + layout) {
+                    return Err("coroutine result layout mismatch at " + key)
+                }
+            }
+        }
     }
     return Ok(void)
 }

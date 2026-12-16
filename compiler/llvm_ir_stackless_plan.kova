@@ -3,7 +3,7 @@ package kova_stage1
 
 import llvm_ir_stackless_types
 import llvm_ir_analysis.{LiaSuspendFunction, lia_analyze_suspend_calls, lia_suspend_effects_destroy}
-import stage1.rt_suspend_contracts.{is_suspend_primitive, rt_has_stackless_suspend_lowering, LIS_CHUNK}
+import stage1.rt_suspend_contracts.{is_suspend_primitive, rt_has_stackless_suspend_lowering, LIS_CHUNK, LIS_SLEEP}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.fmt.{fmt_i64}
@@ -742,4 +742,49 @@ fn lis_destroy_assembly(functions: DomainVec[LisFunction]) {
         params.drop()
     }
     functions.drop()
+}
+
+// Freeze ownership, slot representation and both resume paths before emitting a
+// ramp. Do not infer this contract from a marker written by the emitter itself.
+struct LisFramePoint {
+    key: String,
+    resume: String,
+    cancel: String,
+    timer: bool = false,
+    child: bool = false,
+    poll: bool = false,
+    result: String = "",
+}
+
+fn lis_frame_points(plan: LisPlan, index: i64, prefix: String) -> DomainVec[LisFramePoint] {
+    let points = DomainVec[LisFramePoint].new()
+    let fnc = lis_function(plan, index)
+    for b in 0..fnc.blocks.len() {
+        let block = fnc.blocks.index_get(b)
+        for i in 0..block.instructions.len() {
+            let call = match block.instructions.index_get(i) {
+                LisInst.Call(row) => row,
+                _ => { continue },
+            }
+            let key = lis_site_key(prefix, b, i)
+            match lis_rewrite(plan, call) {
+                LisRewrite.Keep => {},
+                LisRewrite.Primitive => {
+                    let timer = call.callee == LIS_SLEEP
+                    let target = if timer { ".poll" } else if call.callee == LIS_CHUNK { ".retry" } else { ".cont" }
+                    points.push(LisFramePoint { key: key, resume: key + target, timer: timer,
+                        cancel: if timer { key + ".cancel" } else { prefix + "cleanup" } })
+                },
+                LisRewrite.Nested(child) => {
+                    points.push(LisFramePoint { key: key, resume: key + ".step", cancel: key + ".cancel",
+                        child: true, result: lis_function(plan, child).ret })
+                },
+                LisRewrite.Poll(child) => {
+                    points.push(LisFramePoint { key: key, resume: key + ".step", cancel: key + ".cancel",
+                        child: true, poll: true, result: lis_function(plan, child).ret })
+                },
+            }
+        }
+    }
+    return points
 }
