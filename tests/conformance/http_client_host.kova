@@ -3,13 +3,18 @@ package tests.conformance.http_client_host
 import std.bytes.bytesize.{ByteSize}
 import std.fmt.{fmt_i64}
 import std.http.{HttpClientConn, HttpErr, format_http_host}
-import std.net.{TcpStream, tcp_listen_loopback}
+import std.net.{TcpStream, dns_resolve_all, tcp_listen_loopback}
+import std.net.address.{IpAddr}
+import std.process.{Cmd}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.text.{byte_len, contains}
-import std.time.{Deadline}
-import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream}
+import std.time.{Deadline, Duration}
+import std.tls.{TlsClientConfig, TlsServerConfig, TlsStream, backend_available}
 
 extern "C" fn keel_env_get(name: String) -> String
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_remove_file(path: String) -> i64
+extern "C" fn keel_remove_dir(path: String) -> i64
 
 @test("Host omits only the default port for the active transport")
 fn test_host_ports() {
@@ -50,7 +55,7 @@ fn reject_host(host: String) {
     })
 }
 
-fn capture_host(peer: TcpStream, tls: Option[TlsStream], port: u16) -> Result[void, HttpErr] {
+fn capture_request(peer: TcpStream, tls: Option[TlsStream], expected_target: String, expected_host: String, port: u16) -> Result[void, HttpErr] {
     let mut head = ""
     while !contains(head, "\r\n\r\n0\r\n\r\n") {
         let bytes = match tls {
@@ -61,8 +66,13 @@ fn capture_host(peer: TcpStream, tls: Option[TlsStream], port: u16) -> Result[vo
         if bytes.is_empty() || byte_len(head) > 8192 { return Err(HttpErr.Incomplete) }
         head = head + (bytes.to_str() catch { return Err(HttpErr.Malformed) })
     }
-    assert(contains(head, "\r\nHost: api.example.com:" + fmt_i64(builtin.to[i64](port)) + "\r\n"))
+    assert(contains(head, "POST " + expected_target + " HTTP/1.1\r\n"))
+    assert(contains(head, "\r\nHost: " + expected_host + ":" + fmt_i64(builtin.to[i64](port)) + "\r\n"))
     return Ok(void)
+}
+
+fn capture_host(peer: TcpStream, tls: Option[TlsStream], port: u16) -> Result[void, HttpErr] {
+    return capture_request(peer, tls, "/", "api.example.com", port)
 }
 
 fn pinned_exchange(secure: bool, ca: String, cert: String, key: String) -> Result[void, HttpErr] {
@@ -105,11 +115,81 @@ fn test_pinned_http() {
     assert(pinned_exchange(false, "", "", "").is_ok())
 }
 
+fn connect_vetted_addr(resolve_target: String, host_header: String, port: u16, allow_loopback: bool) -> Result[HttpClientConn, HttpErr] {
+    let resolved = dns_resolve_all(resolve_target) catch error { return Err(HttpErr.Network(error)) }
+    let ip = IpAddr.parse(resolved) catch { return Err(HttpErr.Malformed) }
+    if !allow_loopback && ip.is_loopback() { return Err(HttpErr.Malformed) }
+    return HttpClientConn.connect_addr(resolved, host_header, port)
+}
+
+@test("caller IP policy rejects blocked address before dialing while allowing vetted address")
+fn test_preconnect_ip_rejection_and_allow() {
+    let mut listener = tcp_listen_loopback() catch { assert(false); return }
+    defer listener.close()
+    let port = listener.port
+    let deadline = monotonic_now_ns() + 5000000000
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.at_ns(deadline))
+    defer scope.destroy()
+    // Accept exactly once: if either rejected path dialed the listener, this single accept would
+    // observe the rejected connection instead of the subsequent allowed request.
+    scope.spawn(move || {
+        let mut peer = listener.accept() catch { assert(false); return }
+        defer peer.close()
+        assert(capture_request(peer, None, "/allowed", "allowed.example.com", port).is_ok())
+    }) catch { assert(false); return }
+
+    // 1. Caller SSRF filter rejects loopback IP prior to calling HttpClientConn.connect_addr.
+    assert(match connect_vetted_addr("127.0.0.1", "blocked.example.com", port, false) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+    // 2. HttpClientConn.connect_addr rejects malformed Host prior to dialing the live listener.
+    assert(match HttpClientConn.connect_addr("127.0.0.1", "bad\r\nhost", port) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    })
+    // 3. Allowed path connects to the same loopback listener and is the first connection accepted.
+    let client = connect_vetted_addr("127.0.0.1", "allowed.example.com", port, true) catch { assert(false); return }
+    defer client.close()
+    let mut writer = client.begin_chunked_request(.Post, "/allowed", "") catch { assert(false); return }
+    assert(writer.finish().is_ok())
+    assert(scope.join().is_ok())
+}
+
 @test("pinned TLS destination preserves Host and the configured peer identity")
 fn test_pinned_https() {
+    assert_msg(backend_available(), "TLS backend must be available for HTTPS Host verification")
     let ca = unsafe { keel_env_get("KEEL_HTTP_TLS_CA") }
     let cert = unsafe { keel_env_get("KEEL_HTTP_TLS_CERT") }
     let key = unsafe { keel_env_get("KEEL_HTTP_TLS_KEY") }
-    if ca == "" || cert == "" || key == "" { return }
-    assert(pinned_exchange(true, ca, cert, key).is_ok())
+    if ca != "" || cert != "" || key != "" {
+        assert_msg(ca != "" && cert != "" && key != "", "incomplete KEEL_HTTP_TLS_* fixture env")
+        assert(pinned_exchange(true, ca, cert, key).is_ok())
+        return
+    }
+    let dir = unsafe { keel_make_temp_dir("http-client-host-tls") }
+    assert_msg(dir != "", "failed to create temp directory for TLS fixture")
+    let cert_path = dir + "/cert.pem"
+    let key_path = dir + "/key.pem"
+    defer {
+        let _rc1 = unsafe { keel_remove_file(cert_path) }
+        let _rc2 = unsafe { keel_remove_file(key_path) }
+        let _rc3 = unsafe { keel_remove_dir(dir) }
+    }
+    let configured = unsafe { keel_env_get("OPENSSL") }
+    let mut command = Cmd.new(if configured == "" { "openssl" } else { configured }) catch {
+        assert_msg(false, "failed to locate openssl for TLS fixture")
+        return
+    }
+    for arg in ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=localhost", "-keyout", key_path, "-out", cert_path] {
+        command = command.arg(arg)
+    }
+    let status = command.timeout(Duration.from_ms(20000)).status() catch {
+        assert_msg(false, "failed to run openssl for TLS fixture")
+        return
+    }
+    assert_eq(status, 0)
+    assert(pinned_exchange(true, cert_path, cert_path, key_path).is_ok())
 }
