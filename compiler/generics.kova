@@ -1307,6 +1307,34 @@ fn check_generic_definitions(input_scope: InputScope, decl_scope: DeclScope, fra
         check_generic_definition(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(template, 1), signature, ivec_get(template, 4), ivec_get(template, 8))
         i += 1
     }
+    // Generic trait impls are stored separately from function templates.
+    // Reject known suspension even when no concrete owner is ever built.
+    // Specialization still checks calls that depend on the actual T.
+    let implementations = impl_index_of(decl_scope).trait_implementations
+    for index in 0..ivec_len(implementations) {
+        let entry = ivec_get(implementations, index)
+        let parameters = ivec_get(entry, 5)
+        if parameters == 0 || ivec_get(entry, 1) != builtin_drop_trait(helper_needs_of(emit_scope)) { continue }
+        let methods = ivec_get(entry, 6)
+        if ivec_len(methods) != 1 { continue }
+        let method = ivec_get(methods, 0)
+        let pos = ivec_get(method, 0)
+        if bundled_effect_declaration(input_scope, pos) || metadata_declaration(token_buffer_of(input_scope), pos) { continue }
+        let signature = ivec_get(method, 2)
+        let start = ivec_get(signature, 7)
+        if start < 0 { continue }
+        set_pos(frame_scope, start)
+        if !skip_braced_body(input_scope, frame_scope, report_scope, request_scope) { continue }
+        let end = cur_pos(frame_scope)
+        let node_id = add_effect_node(frame_scope, ivec_get(method, 1), pos, "drop")
+        let mut node = st_effect_nodes(frame_scope).index_get(node_id - 1)
+        node.generic_definition = true
+        node.drop_impl = true
+        let _stored = st_effect_nodes(frame_scope).set(node_id - 1, node)
+        state_set_effect_scope(frame_scope, node_id)
+        let owner = ivec_get(aggregate_entry(decl_scope, ivec_get(entry, 2)), 0)
+        check_generic_definition(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, signature, owner, end)
+    }
     state_set_effect_scope(frame_scope, saved_effect_scope)
     set_pos(frame_scope, saved)
 }

@@ -53,3 +53,17 @@ fn main() {}
 """)
     [error] = kova.diagnostics(bad)
     assert error["code"] == "E0220" and "helper" in error["message"], error
+
+
+@pytest.mark.parametrize("operation", ["pause()", "let n = select { tick_ns(0) => 0 }"])
+def test_unused_generic_destructor_cannot_suspend(kova, operation):
+    source = kova.source("generic.kova", """
+extern "C" fn keel_coro_yield()
+fn pause() { unsafe { keel_coro_yield() } }
+@unique
+struct Holder[T] { value: T }
+impl[T] Drop for Holder[T] { fn drop(move self) { OPERATION } }
+fn main() {}
+""".replace("OPERATION", operation))
+    [error] = kova.diagnostics(source)
+    assert error["code"] == "E0220" and "Drop must be synchronous" in error["message"], error
