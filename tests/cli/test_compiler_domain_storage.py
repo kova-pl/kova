@@ -79,3 +79,53 @@ fn main() {
 }
 """)
     kova.run("run", source)
+
+
+@pytest.mark.parametrize(("module", "ty"), [
+    ("bytes", "DomainBytes"),
+    ("vec", "DomainVec[i64]"),
+    ("map", "DomainMap[i64, i64]"),
+    ("map", "DomainSet[i64]"),
+])
+def test_local_domain_handles_cannot_escape(kova, module, ty):
+    source = kova.source("escape.kova", f"""
+import stage1.storage.{module}.{{{ty.split('[')[0]}}}
+import std.mem.{{ByteSize, ArenaMgr}}
+fn leak() -> {ty} {{
+    let scratch = ArenaMgr.create(ByteSize.b(1048576))
+    defer scratch.destroy()
+    return with (mem: scratch) {{ {ty}.new() }}
+}}
+""")
+    diagnostics = kova.diagnostics(source)
+    assert any(d["code"] == "E0707" for d in diagnostics), diagnostics
+
+
+def test_domain_bytes_survive_via_copy_or_detached_owner(kova):
+    source = kova.source("bytes_handoff.kova", """
+import stage1.storage.bytes.{DomainBytes}
+import std.mem.{ByteSize, ArenaMgr}
+
+fn main() -> i64 {
+    let scratch = ArenaMgr.create(ByteSize.b(1048576))
+    let result = with (mem: scratch) {
+        let source = DomainBytes.from_str("before") catch { return 1 }
+        assert(source.is_arena_backed())
+        let copied = scratch.evacuate(source)
+        let detached = source.slice_copy(0, source.len()) catch { return 2 }
+        source.clear()
+        (copied, detached)
+    }
+    scratch.destroy()
+    let (copies, owned) = result
+    assert(!copies.is_arena_backed())
+    assert(!owned.is_arena_backed())
+    let text = copies.to_str() catch { return 3 }
+    assert(text == "before")
+    assert(copies.eq(owned))
+    copies.destroy()
+    owned.destroy()
+    return 0
+}
+""")
+    kova.run("run", source)
