@@ -39,11 +39,30 @@ fn frame_abi() {
     defer points.drop()
     points.push(LisFramePoint { key: "keel.sl.b0.i0", resume: "keel.sl.b0.i0.cont", cancel: "keel.sl.cleanup" })
     points.push(LisFramePoint { key: "keel.sl.b0.i1", resume: "keel.sl.b0.i1.poll", cancel: "keel.sl.b0.i1.cancel", timer: true })
-    let abi = KirFrameAbi { prefix: "keel.sl.", clone_name: "timer.sl", name_global: "__keel_sl_name_0",
+    let abi = KirFrameAbi { managed: false, prefix: "keel.sl.", clone_name: "timer.sl", name_global: "__keel_sl_name_0",
         entry: "entry", word_bits: 64, slab: true, compact: false, pinned: true }
     assert_msg(kir_verify_frame_abi(lines, abi, points).is_ok(), ir)
     assert_rejected(ir, "call void @keel_sl_pin_current()", "", abi, points)
     assert_rejected(ir, "call void @keel_sl_pin_current()", "call void @keel_sl_pin_current()\n  call void @keel_sl_pin_current()", abi, points)
+    let mut managed = abi
+    managed.managed = true
+    assert(kir_verify_frame_abi(lines, managed, points).is_err())
+    let claimed = replace_all(ir, "call void @keel_sl_pin_current()\n", "call void @keel_sl_pin_current()\n  call void @keel_sl_cleanup_claim()\n  call void @keel_sl_cleanup_enter()\n")
+    let finished = replace_all(claimed, "keel.sl.final:\n", "keel.sl.final:\n  call void @keel_sl_cleanup_finish()\n")
+    let balanced = replace_all(finished, "  br label %keel.sl.final\n", "  call void @keel_sl_cleanup_leave()\n  br label %keel.sl.final\n")
+    let checked = domain_split(balanced, "\n")
+    defer checked.drop()
+    let completed = DomainMap[String, String].new()
+    defer completed.drop()
+    assert_msg(kir_verify_frame_abi(checked, managed, points).is_ok(), balanced)
+    assert_msg(kir_verify_frame(checked, managed.prefix, completed, false).is_ok(), balanced)
+    assert_rejected(balanced, "@keel_sl_cleanup_finish()", "@ignored()", managed, points)
+    assert_rejected(balanced, "@keel_sl_cleanup_claim()", "@ignored()", managed, points)
+    for marker in ["@keel_sl_cleanup_enter()", "@keel_sl_cleanup_leave()"] {
+        let broken = domain_split(replace_all(balanced, marker, "@ignored()"), "\n")
+        defer broken.drop()
+        assert_msg(kir_verify_frame(broken, managed.prefix, completed, false).is_err(), marker)
+    }
     assert_rejected(ir, "@timer.sl(", "@other.sl(", abi, points)
     assert_rejected(ir, "@__keel_sl_name_0", "@__keel_sl_name_1", abi, points)
     assert_rejected(ir, "header = alloca { ptr, ptr, i32, i32 }", "header = alloca { ptr, i32, i32 }", abi, points)

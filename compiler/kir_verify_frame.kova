@@ -128,6 +128,54 @@ fn kir_frame_verify_slot(blocks: DomainVec[KirFrameBlock], ids: DomainMap[String
 
 // The emitted switched-resume CFG includes the initial, resume, destroy and
 // final edges. Result slots are written by the child on its completed edge.
+// The mask survives pending/resume. Only the logical continuation (case 0)
+// participates in this dataflow. The ABI check independently verifies the
+// raw destruction edges, which must not run user cleanup.
+fn kir_frame_cleanup_flow(blocks: DomainVec[KirFrameBlock], ids: DomainMap[String, i64], prefix: String, start: i64) -> Result[void, String] {
+    let queue = DomainVec[i64].new()
+    let levels = DomainMap[i64, i64].new()
+    defer queue.drop()
+    defer levels.drop()
+    queue.push(start)
+    let _start = levels.insert(start, 0)
+    let mut cursor = 0
+    while cursor < queue.len() {
+        let index = queue.index_get(cursor)
+        cursor += 1
+        let block = blocks.index_get(index)
+        let mut depth = levels.get(index) ?? 0
+        if block.label == prefix + "final" {
+            if depth != 0 { return Err("coroutine exits during deferred cleanup") }
+            continue
+        }
+        for inst in block.lines {
+            if inst == "call void @keel_sl_cleanup_enter()" { depth += 1 }
+            if inst == "call void @keel_sl_cleanup_leave()" {
+                if depth == 0 { return Err("coroutine cleanup underflow") }
+                depth -= 1
+            }
+        }
+        for label in block.successors {
+            if label == prefix + "suspend" { continue }
+            if block.resume_edges.contains(label) {
+                let mut destroy = false
+                for inst in block.lines {
+                    if inst == "i8 1, label %" + label { destroy = true }
+                }
+                if destroy { continue }
+            }
+            let next = ids.get(label) ?? { return Err("unknown cleanup continuation " + label) }
+            if let Some(previous) = levels.get(next) {
+                if previous != depth || next == start { return Err("inconsistent cleanup state at " + label) }
+            } else {
+                let _record = levels.insert(next, depth)
+                queue.push(next)
+            }
+        }
+    }
+    return Ok(void)
+}
+
 fn kir_verify_frame(lines: DomainVec[String], prefix: String, completed: DomainMap[String, String],
                     has_result: bool) -> Result[void, String] {
     let blocks = DomainVec[KirFrameBlock].new()
@@ -158,6 +206,7 @@ fn kir_verify_frame(lines: DomainVec[String], prefix: String, completed: DomainM
         aliases.drop()
         read_slots.drop()
     }
+    let mut cleanup_start = -1
     let mut suspend_switch = false
     for line in lines {
         let size = byte_len(line)
@@ -172,6 +221,7 @@ fn kir_verify_frame(lines: DomainVec[String], prefix: String, completed: DomainM
         let block = blocks.index_get(blocks.len() - 1)
         let inst = trim_ascii(line)
         block.lines.push(inst)
+        if inst == "call void @keel_sl_cleanup_claim()" { cleanup_start = blocks.len() - 1 }
         if starts_with(inst, "%") {
             let name = lis_read_name(inst, 1)
             let assign = find_byte_offset(inst, " = ", name.end) ?? -1
@@ -212,6 +262,7 @@ fn kir_verify_frame(lines: DomainVec[String], prefix: String, completed: DomainM
         }
     }
     if blocks.len() == 0 { return Err("coroutine frame has no entry block") }
+    if cleanup_start >= 0 { try kir_frame_cleanup_flow(blocks, ids, prefix, cleanup_start) }
     if has_result { let _result = aliases.insert("%" + prefix + "out", "%" + prefix + "out") }
     for slot in slots { let _slot = aliases.insert(slot, slot) }
     for slot in source_slots { let _slot = aliases.insert(slot, slot) }
@@ -248,6 +299,7 @@ fn kir_verify_frame(lines: DomainVec[String], prefix: String, completed: DomainM
 // intrinsic, target word, frame header and each typed continuation slot before
 // handing this ramp to LLVM. The existing CFG verifier checks initialization.
 struct KirFrameAbi {
+    managed: bool,
     prefix: String,
     clone_name: String,
     name_global: String,
@@ -286,6 +338,8 @@ fn kir_verify_frame_abi(lines: DomainVec[String], abi: KirFrameAbi, points: Doma
     let mut pushes = 0
     let mut pins = 0
     let mut pops = 0
+    let mut claims = 0
+    let mut finishes = 0
     let mut frees = 0
     for i in 0..lines.len() {
         let row = trim_ascii(lines.index_get(i))
@@ -294,6 +348,15 @@ fn kir_verify_frame_abi(lines: DomainVec[String], abi: KirFrameAbi, points: Doma
                 return Err("carrier pin must precede the first user instruction")
             }
             pins += 1
+        }
+        if row == "call void @keel_sl_cleanup_claim()" {
+            let previous = if abi.pinned { "call void @keel_sl_pin_current()" } else { abi.entry + ":" }
+            if i == 0 || trim_ascii(lines.index_get(i - 1)) != previous { return Err("cleanup claim outside source entry") }
+            claims += 1
+        }
+        if row == "call void @keel_sl_cleanup_finish()" {
+            if i == 0 || trim_ascii(lines.index_get(i - 1)) != p + "final:" { return Err("cleanup finish outside final block") }
+            finishes += 1
         }
         if contains(row, " = call i8 @llvm.coro.suspend(") { states.push(i) }
         if starts_with(row, "call void @keel_async_frame_set_point(") { pcs += 1 }
@@ -305,6 +368,9 @@ fn kir_verify_frame_abi(lines: DomainVec[String], abi: KirFrameAbi, points: Doma
         }
     }
     if pins != (if abi.pinned { 1 } else { 0 }) { return Err("carrier pin obligation mismatch") }
+    if claims != finishes || claims != (if abi.managed { 1 } else { 0 }) {
+        return Err("coroutine cleanup ownership mismatch")
+    }
     let size = word + " " + v + "size"
     let marker = " \"keel.frame.owner\"=" + lis_quote(abi.clone_name)
     let cleanup = p + "cleanup"
