@@ -77,3 +77,57 @@ a8d028f01 通过正式固定点与 Stage-0 排除检查。17 组实验、7 个�
 - [载体矩阵](../../tests/v051_carriers/README.md)中的 timer 和 cancel 有无栈帧证据。三层满载、屏蔽取消后的最后读取及 defer 顺序允许有栈回退。尚无纯无栈 defer 路径的验收结论。
 - 直接 dyn 参数和返回值覆盖不同布局的提供者替换、槽位与关联输出变化、析构变化和缓存失效。任意嵌套容器的 ABI 未穷尽。客户端和提供者各自将同一 std.mem 编入独立对象时会发生重复符号。此组合只验证源码联合构建和独立元数据客户端发射。
 - Controller 使用可复制的快照。真实 UI 全工程、跨平台发布包、任意复杂泛型、所有并发交错与跨进程 Verified PIR 复用均不在本次通过记录内。M10 与 M11 仍需按计划单独验收。
+
+## 最终合流验收
+
+2026-12-16 在 macOS arm64 使用 ee59477c5 源码和匹配的标准库及运行库完成。基点 fbb141900，设计文档来自 813e4326b。对照源为 813560b77。最后两项变更检查 `match move item` 与 `(move x).read()` 中已移交的拥有型动态值，命名后借用、容器移除和容器析构分别实测。下表记录各脚本实际覆盖，有重复用例，不跨组求和。
+
+|入口|实测结果|
+|---|---|
+|accept-m1.sh 与捕获回归|依赖图单测 5 项，440 个模块、2,607 条本地导入、0 条禁止依赖。CLI 5 项、实验 17 组和捕获 7 项通过|
+|accept-m23.sh|97 项和 24 个子例通过，泛型定义 38 项、实例 3 项、trait 证据 11 项、标准库 9 项通过|
+|accept-m456.sh|123 项和 15 个子例通过。另有两个 HIR 可执行样本、29 项原生 conformance 和 16 个回调业务案例通过|
+|accept-m789.sh|96 项和 25 个子例通过。动态所有权 7 组，任务与泵 8 项，帧合同程序返回 42。业务 48/48，标量及重叠工具签名、控制器缓存检查通过|
+|Owner|7 个内存检查正例、2 个拒绝例、100 次 O2 工作线程运行通过。删除回调后版本核对会触发陈旧覆写，变异体按预期退出 9|
+|accept-runtime.sh|3 类自等待与 216 次许可关闭竞态，原生调度、C99 编译器协程矩阵、回退及嵌套清理检查通过|
+|Stage-2 补验|增量一致性 1 项通过。动态 ABI 与种子标准库准备合计 15 项、57 个子例通过|
+
+真实计时器每组 32 个任务各等待 8 次。下表为同一叶帧及 PC 在另一个系统线程恢复的次数。全部 10 组共恢复 2,560 次，跨线程 1,074 次。另有各 10 次独立取消和满载排空程序运行，不计入该分母。
+
+|优化|local|1|2|4|8|
+|---|---:|---:|---:|---:|---:|
+|O0|0|0|140|198|235|
+|O2|0|0|131|197|173|
+
+两代均为 4 CGU、0 对象缓存命中。逐字节比较与 Stage-0 链接排除检查通过。
+
+|产物|SHA-256|
+|---|---|
+|Stage-1|2fe7d9ea25173ab1520f776f714e831af614a5b96831734fc18adefee3df3e0f|
+|Stage-2/3 KIR|f26711d1ad2eb545dfc921df37101bdc2f895ee6c72ed407d4a15b33c3f24372|
+|Stage-2/3 归档|1b13eb10568ce7ad4dab88d3f99efd6427c0d2f79cd48b4a5b84b01bfecd1192|
+|Stage-2/3 可执行文件|4beca6bb0b57d2363b5bc06044ad797e86cf0ff9dbb839411f00b264a50ce646|
+
+本机原始日志在 build/final9，脚本首行或输出内列出独立报告目录。原始帧地址和线程号保留在本机。以下在仓库根目录用 Bash 复跑，要求本地含对照提交。重建使用独立工作树的 build 目录，回退时保留当前目录，以原工作树及其匹配工具链为准。
+
+```bash
+set -euo pipefail
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DLLVM_DIR=/opt/homebrew/opt/llvm/lib/cmake/llvm -DKOVA_BOOTSTRAP_CGU_COUNT=4
+cmake --build build --target kova --parallel 5
+bash scripts/verify_bootstrap.sh "$PWD/build"
+python3 scripts/verify_stage2_no_stage0.py --rsp build/keel_backend_libs.rsp \
+  --build-dir build build/kova-stage2 build/kova-stage3
+ref=$(mktemp -d "$PWD/build/reference.XXXXXXXX")
+git archive 813560b77 compiler | tar -x -C "$ref"
+export KOVA_REFERENCE="$ref/compiler" KOVA_BIN="$PWD/build/kova" PYTHONPATH="$PWD/tests/cli:$PWD"
+for group in m1 m23 m456 m789 runtime; do
+    uv run --no-project --with pytest bash "experiments/compiler-rewrite/accept-$group.sh"
+done
+uv run --no-project --with pytest python -m pytest -q tests/cli/test_v051_capture.py
+export KOVA_BIN="$PWD/build/kova-stage2" KOVA="$PWD/build/kova-stage2"
+uv run --no-project --with pytest python -m pytest -q tests/cli/test_hir_facts_7d_bmeta_kov1442.py -k clean_incremental
+uv run --no-project --with pytest python -m pytest -q tests/cli/test_v047_p0_dyn_abi_fixes.py tests/tooling/test_prepare_stage0_std.py
+```
+
+本记录只覆盖所列本机用例。Reactor 仍给出 W0113 实验接口警告。未执行发布包、全平台、远程 CI 或切换默认管线。上节所列回退和独立链接限制继续适用。
