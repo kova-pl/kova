@@ -1,0 +1,52 @@
+package kova_stage1
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.function_snapshot.{HirSourceBlock}
+import stage1.hir_facts.lifetime_flow.{HirLifetimeEvent, HirLoan, check_live_loans}
+
+fn main() {
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    let events = DomainVec[HirLifetimeEvent].new()
+    let loans = DomainVec[HirLoan].new()
+    defer blocks.drop()
+    defer edges.drop()
+    defer events.drop()
+    defer loans.drop()
+    // Def holder, then two mutually exclusive successors. A write in the
+    // first arm does not precede a read in the second arm.
+    blocks.push(HirSourceBlock { successor_end: 2 })
+    blocks.push(HirSourceBlock { successor_end: 3 })
+    blocks.push(HirSourceBlock { successor_end: 4 })
+    blocks.push(HirSourceBlock { successor_end: 4 })
+    edges.push(1)
+    edges.push(2)
+    edges.push(3)
+    edges.push(3)
+    events.push(HirLifetimeEvent { binding: 2, defines: true })
+    events.push(HirLifetimeEvent { binding: 1, invalidates: true })
+    events.push(HirLifetimeEvent { binding: 2, reads: true })
+    events.push(HirLifetimeEvent {})
+    loans.push(HirLoan { owner: 1, holder: 2, issued: 0 })
+    let disjoint = check_live_loans(blocks, edges, events, loans)
+    assert(disjoint.complete)
+    assert_eq(disjoint.checked, 1)
+    assert_eq(disjoint.conflict, -1)
+    let _backedge = edges.set(2, 2)
+    let conflict = check_live_loans(blocks, edges, events, loans)
+    assert(!conflict.complete)
+    assert_eq(conflict.conflict, 1)
+    assert_eq(conflict.witness, 2)
+    let _loop = edges.set(3, 1)
+    assert_eq(check_live_loans(blocks, edges, events, loans).conflict, 1)
+    let _reset = edges.set(2, 0)
+    assert(check_live_loans(blocks, edges, events, loans).complete)
+    let _bad = edges.set(2, 4)
+    assert(!check_live_loans(blocks, edges, events, loans).complete)
+    let _join = edges.set(2, 3)
+    let _post = events.set(3, HirLifetimeEvent { binding: 2, reads: true })
+    assert_eq(check_live_loans(blocks, edges, events, loans).witness, 3)
+    let _kill = events.set(3, HirLifetimeEvent { binding: 2, defines: true })
+    assert(check_live_loans(blocks, edges, events, loans).complete)
+    let _malformed = loans.set(0, HirLoan { owner: 1, holder: 2, issued: 1 })
+    assert(!check_live_loans(blocks, edges, events, loans).complete)
+}

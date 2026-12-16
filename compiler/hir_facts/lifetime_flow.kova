@@ -1,0 +1,140 @@
+//! Per-body loan dataflow. All IDs refer to declarations / blocks within
+//! this projection; they are never persisted as item or cache identities.
+package stage1.hir_facts
+
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.function_snapshot.{HirSourceBlock}
+
+pub struct HirLifetimeEvent {
+    pub binding: i64 = -1,
+    pub defines: bool = false,
+    pub reads: bool = false,
+    pub invalidates: bool = false,
+}
+
+pub struct HirLoan {
+    pub owner: i64,
+    pub holder: i64,
+    pub issued: i64,
+}
+
+pub struct HirLifetimeResult {
+    pub complete: bool = false,
+    pub checked: i64 = 0,
+    pub conflict: i64 = -1,
+    pub witness: i64 = -1,
+}
+
+// On each loan, intersect paths carrying that definition with backwards
+// may-liveness of the holder. A join takes the union in both directions.
+// The two searches stop at redefinitions, so a later version of the same
+// variable cannot keep an overwritten loan alive. Costs O((B+E) * loans)
+// time and O(B+E) scratch, with one allocation per table, not per loan.
+pub fn check_live_loans(blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64],
+                        events: DomainVec[HirLifetimeEvent], loans: DomainVec[HirLoan]) -> HirLifetimeResult {
+    let n = blocks.len()
+    if n == 0 || n != events.len() { return HirLifetimeResult {} }
+    let head = DomainVec[i64].with_capacity(n)
+    let previous = DomainVec[i64].with_capacity(edges.len())
+    let source = DomainVec[i64].with_capacity(edges.len())
+    let queue = DomainVec[i64].with_capacity(n)
+    let reachable = DomainVec[bool].with_capacity(n)
+    let active = DomainVec[i64].with_capacity(n)
+    let witness = DomainVec[i64].with_capacity(n)
+    defer head.drop()
+    defer previous.drop()
+    defer source.drop()
+    defer queue.drop()
+    defer reachable.drop()
+    defer active.drop()
+    defer witness.drop()
+    for i in 0..n {
+        head.push(-1)
+        reachable.push(false)
+        active.push(-1)
+        witness.push(-1)
+    }
+    let mut start = 0
+    for i in 0..n {
+        let end = blocks.index_get(i).successor_end
+        if end < start || end > edges.len() { return HirLifetimeResult {} }
+        for e in start..end {
+            let target = edges.index_get(e)
+            if target < 0 || target >= n { return HirLifetimeResult {} }
+            previous.push(head.index_get(target))
+            source.push(i)
+            let _linked = head.set(target, e)
+        }
+        start = end
+    }
+    if start != edges.len() { return HirLifetimeResult {} }
+    let _entry = reachable.set(0, true)
+    queue.push(0)
+    let mut cursor = 0
+    while cursor < queue.len() {
+        let i = queue.index_get(cursor)
+        cursor += 1
+        let begin = if i == 0 { 0 } else { blocks.index_get(i - 1).successor_end }
+        for e in begin..blocks.index_get(i).successor_end {
+            let target = edges.index_get(e)
+            if !reachable.index_get(target) {
+                let _marked = reachable.set(target, true)
+                queue.push(target)
+            }
+        }
+    }
+    let mut checked = 0
+    for k in 0..loans.len() {
+        let loan = loans.index_get(k)
+        if loan.owner < 0 || loan.holder < 0 || loan.owner == loan.holder ||
+            loan.issued < 0 || loan.issued >= n { return HirLifetimeResult {} }
+        let event = events.index_get(loan.issued)
+        if !event.defines || event.binding != loan.holder { return HirLifetimeResult {} }
+        if !reachable.index_get(loan.issued) { continue }
+        checked += 1
+        queue.clear()
+        queue.push(loan.issued)
+        let _issued = active.set(loan.issued, k)
+        cursor = 0
+        while cursor < queue.len() {
+            let i = queue.index_get(cursor)
+            cursor += 1
+            let begin = if i == 0 { 0 } else { blocks.index_get(i - 1).successor_end }
+            for e in begin..blocks.index_get(i).successor_end {
+                let target = edges.index_get(e)
+                if active.index_get(target) == k { continue }
+                let next = events.index_get(target)
+                if next.binding == loan.holder && next.defines { continue }
+                let _carry = active.set(target, k)
+                queue.push(target)
+            }
+        }
+        queue.clear()
+        for i in 0..n {
+            let access = events.index_get(i)
+            let use = if access.binding == loan.holder && access.reads && active.index_get(i) == k { i } else { -1 }
+            let _use = witness.set(i, use)
+            if use >= 0 { queue.push(i) }
+        }
+        cursor = 0
+        while cursor < queue.len() {
+            let i = queue.index_get(cursor)
+            cursor += 1
+            if i == loan.issued { continue }
+            let access = events.index_get(i)
+            if access.binding == loan.owner && access.invalidates {
+                return HirLifetimeResult { checked: checked, conflict: i, witness: witness.index_get(i) }
+            }
+            let mut edge = head.index_get(i)
+            while edge >= 0 {
+                let pred = source.index_get(edge)
+                if active.index_get(pred) == k && witness.index_get(pred) < 0 {
+                    let _live = witness.set(pred, witness.index_get(i))
+                    queue.push(pred)
+                }
+                edge = previous.index_get(edge)
+            }
+        }
+    }
+    return HirLifetimeResult { complete: true, checked: checked }
+}
