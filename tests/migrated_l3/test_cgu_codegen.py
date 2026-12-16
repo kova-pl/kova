@@ -16,6 +16,7 @@ from pathlib import Path
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -277,12 +278,38 @@ def transcript(result):
     )
 
 
-def musl_poll_toolchain(build_dir, backend_rsp):
+def resolve_cmake_build_dir(compiler, backend_rsp):
+    for directory in (backend_rsp.parent, compiler.parent, compiler.parent.parent):
+        if (directory / "CMakeCache.txt").is_file():
+            return directory
+    return backend_rsp.parent
+
+
+def elf_is_static(path):
+    """A static ELF64 executable has no PT_INTERP program header."""
+    with path.open("rb") as binary:
+        header = binary.read(64)
+        if len(header) != 64 or header[:5] != b"\x7fELF\x02" or header[5] not in (1, 2):
+            return False
+        endian = "<" if header[5] == 1 else ">"
+        offset, = struct.unpack_from(endian + "Q", header, 32)
+        stride, count = struct.unpack_from(endian + "HH", header, 54)
+        if offset < 64 or stride < 56 or not count or offset + stride * count > path.stat().st_size:
+            return False
+        for index in range(count):
+            binary.seek(offset + index * stride)
+            if struct.unpack(endian + "I", binary.read(4))[0] == 3:
+                return False
+        return True
+
+
+def musl_poll_toolchain(build_dir, backend_rsp, compiler=None):
     if not sys.platform.startswith("linux"):
         return None
     if "musl" in (sysconfig.get_config_var("HOST_GNU_TYPE") or ""):
         return None
-    cache = build_dir / "CMakeCache.txt"
+    cmake_dir = resolve_cmake_build_dir(compiler, backend_rsp) if compiler else build_dir
+    cache = cmake_dir / "CMakeCache.txt"
     settings = {}
     if cache.is_file():
         for line in cache.read_text(encoding="utf-8").splitlines():
@@ -294,9 +321,8 @@ def musl_poll_toolchain(build_dir, backend_rsp):
     enabled = ("ON", "YES", "TRUE", "1")
     is_musl = any(settings.get(key, "").upper() in enabled
                   for key in ("KOVA_STATIC_TOOLCHAIN", "KOVA_STATIC_DIST"))
-    if not is_musl and not settings.get("KOVA_STATIC_TOOLCHAIN"):
-        is_musl = "musl" in backend_rsp.read_text().lower()
-    if not is_musl:
+    if not (is_musl or "musl" in backend_rsp.read_text().lower() or
+            (compiler and elf_is_static(compiler))):
         return None
     # Never load musl pthread storage into glibc (40 vs 48 byte mutexes on ARM64).
     # Fail closed if a relocated static build lacks its native toolchain.
@@ -320,6 +346,47 @@ class MuslPollToolchainTests(unittest.TestCase):
                 sysconfig, "get_config_var", return_value="aarch64-linux-gnu"
             ):
                 self.assertEqual(musl_poll_toolchain(build, rsp), ("/bin/clang", Path("/sysroot")))
+
+    @patch.object(sys, "platform", "linux")
+    @patch.object(sysconfig, "get_config_var", return_value="aarch64-linux-gnu")
+    def test_self_hosted_compiler_uses_backend_cache(self, _host):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            compiler = build / "self-hosted-bin/kova"
+            compiler.parent.mkdir()
+            rsp = build / "keel_backend_libs.rsp"
+            sysroot = Path("/tmp/kova-toolchain-sdk-linux-aarch64/sysroot")
+            rsp.write_text(f"--sysroot={sysroot}")
+            (build / "CMakeCache.txt").write_text(
+                "KOVA_STATIC_TOOLCHAIN:BOOL=ON\nCMAKE_C_COMPILER:FILEPATH=/bin/clang\n"
+                f"KOVA_MUSL_SYSROOT:PATH={sysroot}\n"
+            )
+            self.assertEqual(resolve_cmake_build_dir(compiler, rsp), build)
+            self.assertEqual(musl_poll_toolchain(compiler.parent, rsp, compiler), ("/bin/clang", sysroot))
+
+    @patch.object(sys, "platform", "linux")
+    @patch.object(sysconfig, "get_config_var", return_value="aarch64-linux-gnu")
+    def test_static_indicators_require_native_toolchain_even_with_cached_off(self, _host):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            (build / "CMakeCache.txt").write_text("KOVA_STATIC_TOOLCHAIN:BOOL=OFF\n")
+            rsp = build / "keel_backend_libs.rsp"
+            rsp.write_text("-lm")
+            compiler = build / "kova"
+            elf = bytearray(64 + 2 * 56)
+            elf[:6] = b"\x7fELF\x02\x01"
+            struct.pack_into("<Q", elf, 32, 64)
+            struct.pack_into("<HH", elf, 54, 56, 2)
+            struct.pack_into("<I", elf, 64, 1)
+            compiler.write_bytes(elf)
+            with self.assertRaisesRegex(RuntimeError, "musl sysroot"):
+                musl_poll_toolchain(build, rsp, compiler)
+            struct.pack_into("<I", elf, 64 + 56, 3)
+            compiler.write_bytes(elf)
+            self.assertIsNone(musl_poll_toolchain(build, rsp, compiler))
+            rsp.write_text("--target=aarch64-linux-musl")
+            with self.assertRaisesRegex(RuntimeError, "musl sysroot"):
+                musl_poll_toolchain(build, rsp, compiler)
 
 
 def llvm_assembler(build_dir):
@@ -872,18 +939,19 @@ ENDFN
 
     @unittest.skipIf(sys.platform == "win32", "The native host poll fixture uses POSIX shared libraries")
     def test_native_sleep_poll(self):
-        build_dir = self.compiler.parent
+        cmake_dir = resolve_cmake_build_dir(self.compiler, self.backend_rsp)
         obj = self.work / "sleep-poll.o"
         image, _, _ = self.build(REACTOR_SLEEP_KIR, "sleep-poll.so", mode="shared", extra=obj)
-        toolchain = musl_poll_toolchain(build_dir, self.backend_rsp)
+        toolchain = musl_poll_toolchain(cmake_dir, self.backend_rsp, self.compiler)
         if toolchain:
             cc, sysroot = toolchain
             driver = self.write("sleep-poll.c", SLEEP_POLL_DRIVER)
             exe = self.work / "sleep-poll"
             self.command(cc, f"--target={platform.machine()}-unknown-linux-musl", f"--sysroot={sysroot}",
                          "-fuse-ld=lld", "--rtlib=compiler-rt", "--unwindlib=none", "-static",
-                         "-Wl,--gc-sections", driver, obj, build_dir / "libkova_rt_core.a",
-                         build_dir / "libkeel_rt.a", build_dir / "libkeel_crypto_rt.a",
+                         "-Wl,--gc-sections", driver, obj, "-Wl,--start-group",
+                         cmake_dir / "libkova_rt_core.a", cmake_dir / "libkeel_rt.a",
+                         cmake_dir / "libkeel_crypto_rt.a", "-Wl,--end-group",
                          sysroot / "lib/libunwind.a", "-lm", "-o", exe)
             self.run_binary(exe)
             return
