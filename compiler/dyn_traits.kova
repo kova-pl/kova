@@ -109,7 +109,9 @@ fn dyn_binding(decl_scope: DeclScope, dyn_ty: i64, slot: i64) -> i64 {
 fn dyn_contract_name(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, dyn_ty: i64) -> String {
     let trait_name = aggregate_name(decl_scope, type_component(decl_scope, dyn_ty, 0))
     let parts = member_types(decl_scope, dyn_ty)
-    if ivec_len(parts) <= 1 { return trait_name }
+    // Runtime contracts include a trailing cleanup slot, unlike the static
+    // trait declarations retained for direct calls.
+    if ivec_len(parts) <= 1 { return "$dyn." + trait_name + "$" }
     let name = buf_new()
     buf_push_str(name, f"$dyn.{trait_name}$")
     let mut i = 1
@@ -231,7 +233,7 @@ fn check_dyn_contract(input_scope: InputScope, decl_scope: DeclScope, frame_scop
         if issue != DYN_ISSUE_NONE { good = false }
         i += 1
     }
-    if good && ivec_len(member_types(decl_scope, dyn_ty)) > 1 && !contains_number(impl_index_of(decl_scope).dyn_contracts, dyn_ty) {
+    if good && !contains_number(impl_index_of(decl_scope).dyn_contracts, dyn_ty) {
         let _contract = ivec_push(impl_index_of(decl_scope).dyn_contracts, dyn_ty)
     }
     return good
@@ -302,7 +304,7 @@ fn dyn_signature_boundary(decl_scope: DeclScope, signature: i64) -> bool {
 fn dyn_entry_abi(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, entry: i64) -> String {
     let layouts = ivec_new()
     let out = buf_new()
-    buf_push_str(out, "kova.dyn.v1|" + package_name(input_scope, pos))
+    buf_push_str(out, "kova.dyn.v2.drop|" + package_name(input_scope, pos))
     let parameters = ivec_get(entry, 0)
     let count = ivec_len(parameters)
     let mut index = 0
@@ -404,7 +406,7 @@ fn dyn_wrapped_owner(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     return buf_as_str(out)
 }
 
-fn require_dyn_vtable(domain: FrontendImplIndex, dyn_ty: i64, owner: i64) {
+fn require_dyn_vtable(domain: FrontendImplIndex, dyn_ty: i64, owner: i64, cleanup: String) {
     let mut i = 0
     while i < ivec_len(domain.dyn_vtables) {
         let entry = ivec_get(domain.dyn_vtables, i)
@@ -414,6 +416,9 @@ fn require_dyn_vtable(domain: FrontendImplIndex, dyn_ty: i64, owner: i64) {
     let entry = ivec_new()
     let _type = ivec_push(entry, dyn_ty)
     let _owner = ivec_push(entry, owner)
+    let body = svec_new()
+    let _cleanup = svec_push(body, cleanup)
+    let _body = ivec_push(entry, body)
     let _entry = ivec_push(domain.dyn_vtables, entry)
 }
 
@@ -476,12 +481,22 @@ fn coerce_dyn(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
             receiver = f"(struct {name} inner={value})"
         }
     }
-    // Source impls emit ordinary struct tables during impl processing.
-    // Metadata impls have signatures only, so build their tables on demand.
-    if ivec_len(member_types(decl_scope, dyn_ty)) > 1 || !is_struct_type(decl_scope, owner) ||
-        metadata_declaration(token_buffer_of(input_scope), ivec_get(concrete, 0)) {
-        require_dyn_vtable(impl_index_of(decl_scope), dyn_ty, owner)
+    // Only owned erasure transfers the receiver's drop obligation. A ref to
+    // an affine owner must not install an owning table or outlive that owner.
+    let mut cleanup = ""
+    if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner) {
+        if actual != owner || requires_manual_consumption(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712", "dyn erasure requires an owned receiver with deterministic Drop")
+            return value
+        }
+        if operand_binding(frame_scope, value, true) >= 0 && !explicit_move(input_scope, pos) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "use an explicit move to transfer this owner into dyn")
+            return value
+        }
+        let place = if is_struct_type(decl_scope, owner) { "(var self)" } else { "(field (var self) inner 0)" }
+        cleanup = drop_in_place(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, place)
     }
+    require_dyn_vtable(impl_index_of(decl_scope), dyn_ty, owner, cleanup)
     set_last_ty(frame_scope, dyn_ty)
     return f"(make_dyn {dyn_contract_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, dyn_ty)} {name} {receiver})"
 }
@@ -514,7 +529,7 @@ fn emit_dyn_contracts(input_scope: InputScope, decl_scope: DeclScope, frame_scop
             i += 1
         }
         emit_cgu_owner(input_scope, emit_scope, report_scope, request_scope, "type", dyn_contract_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, dyn_ty), pos)
-        emit_line(emit_scope, report_scope, f"{buf_as_str(line)} ]")
+        emit_line(emit_scope, report_scope, f"{buf_as_str(line)} $cleanup()->void ]")
         entry += 1
     }
 }
@@ -586,6 +601,13 @@ fn emit_dyn_vtables(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
             }
             j += 1
         }
+        let cleanup = f"$dyn.cleanup.{contract}.{wrapper}"
+        let body = svec_get(ivec_get(entry, 2), 0)
+        if implementation != 0 { emit_cgu_owner(input_scope, emit_scope, report_scope, request_scope, "fn", cleanup, ivec_get(implementation, 0)) }
+        emit_line(emit_scope, report_scope, f"FN {cleanup} void self:struct:{wrapper}")
+        if body != "" { emit_line(emit_scope, report_scope, "EXPR " + body) }
+        emit_line(emit_scope, report_scope, "ENDFN")
+        table = table + " " + cleanup
         if (build_plan_of(request_scope).emit_cgu_sources != 0) {
             if implementation != 0 { emit_cgu_owner(input_scope, emit_scope, report_scope, request_scope, "vtable", table_name, ivec_get(implementation, 0)) }
         }
