@@ -12,7 +12,26 @@ extern "C" fn keel_io_reactor_destroy(reactor: i64)
 extern "C" fn keel_sl_stats_spawned() -> i64
 extern "C" fn kova_pal_debug_thread_id() -> u64
 
-fn timed(id: i64, reactor: i64) {
+// The scheduler need not run a short workload on every available worker.
+// Rendezvous once, before any timer, using the runtime's i64 atomic ABI.
+// This constrains initial occupancy only. All subsequent wakes are unforced.
+extern "C" fn calloc(count: i64, width: i64) -> i64
+extern "C" fn free(address: i64)
+extern "C" fn keel_atomic_i64_fetch_add(address: i64, delta: i64, order: i32) -> i64
+extern "C" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
+
+const ACQUIRE: i32 = 1
+const ACQ_REL: i32 = 3
+
+fn timed(id: i64, reactor: i64, ready: i64, workers: i64) {
+    if workers > 1 && id < workers {
+        let _ticket = unsafe { keel_atomic_i64_fetch_add(ready, 1, ACQ_REL) }
+        let mut remaining = 100000000
+        while unsafe { keel_atomic_i64_load(ready, ACQUIRE) } < workers {
+            remaining -= 1
+            assert(remaining > 0)
+        }
+    }
     let mut value = id
     for i in 0..4 {
         assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 1000000) }, 0)
@@ -38,9 +57,12 @@ fn main() -> i64 {
     let reactor = unsafe { keel_io_reactor_create() }
     assert(reactor != 0)
     defer { unsafe { keel_io_reactor_destroy(reactor) } }
+    let ready = unsafe { calloc(1, 8) }
+    assert(ready != 0)
+    defer { unsafe { free(ready) } }
     let start = monotonic_now_ns()
     for i in 0..32 {
-        assert(manager.spawn(move || { timed(i, reactor) }).is_ok())
+        assert(manager.spawn(move || { timed(i, reactor, ready, workers) }).is_ok())
     }
     assert(manager.join(Deadline.none()))
     assert(monotonic_now_ns() >= start + 12000000)
