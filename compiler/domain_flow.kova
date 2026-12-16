@@ -208,9 +208,9 @@ fn domain_project(frame_scope: FrameScope, base: String, field: String, rendered
     // Narrow only the immediately preceding read of this base. Another
     // projection on a later expression cannot discharge an earlier access.
     if let Some(last) = body.accesses.last() {
-        if !last.destroy && last.value == source && last.node == ivec_get(body.graph, 3) {
+        if !last.destroy && !last.creation && last.value == source && last.node == ivec_get(body.graph, 3) {
             let _narrowed = body.accesses.set(body.accesses.len() - 1,
-                DomainEvent { value: projected, node: last.node, pos: last.pos, destroy: false })
+                DomainEvent { value: projected, node: last.node, pos: last.pos, destroy: false, call_result: last.call_result })
         }
     }
 }
@@ -283,6 +283,18 @@ fn detached_bytes_result(input_scope: InputScope, decl_scope: DeclScope, payload
         target == method_name(input_scope, decl_scope, payload, "evacuate")
 }
 
+// Keep the allocation site separate from aliases. Its flow node marks a
+// new arena on each traversal, even when the same declaration runs in a loop.
+fn domain_new_instance(p: DomainProgram, body: DomainBody, rendered: String, pos: i64) {
+    let seed = domain_seed(p.relations, pos)
+    let _fresh = body.expressions.insert(rendered, seed)
+    if body.graph == 0 { return }
+    let node = ivec_get(body.graph, 3)
+    if node >= 0 {
+        body.accesses.push(DomainEvent { value: seed, pos: pos, node: node, destroy: false, creation: true })
+    }
+}
+
 fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
                emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
                id: i64, pos: i64, target: String, rendered: String, values: i64) {
@@ -296,7 +308,7 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
             (target == method_name(input_scope, decl_scope, payload, "try_create") ||
              target == method_name(input_scope, decl_scope, payload, "try_unbounded")) {
             let body = domain_start(frame_scope)
-            let _fresh = body.expressions.insert(rendered, domain_seed(p.relations, pos))
+            domain_new_instance(p, body, rendered, pos)
             return
         }
     }
@@ -304,7 +316,7 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
         target == method_name(input_scope, decl_scope, ty, "new") || target == method_name(input_scope, decl_scope, ty, "default") ||
         target == method_name(input_scope, decl_scope, ty, "unbounded")) {
         let body = domain_start(frame_scope)
-        let _fresh = body.expressions.insert(rendered, domain_seed(p.relations, pos))
+        domain_new_instance(p, body, rendered, pos)
         return
     }
     if manager { let _body = domain_start(frame_scope) }
@@ -368,7 +380,12 @@ fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     // cleanup. The result exists after that cleanup, before the next let.
     if retains && type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
                                 ty, REACH_EXPLICIT_DOMAIN, 0) {
-        domain_access(body, result, pos, false)
+        if body.graph != 0 {
+            let node = ivec_get(body.graph, 3)
+            if node >= 0 {
+                body.accesses.push(DomainEvent { value: result, pos: pos, node: node, destroy: false, call_result: true })
+            }
+        }
     }
     domain_transfer(p.relations, destroyed, body.destroyed, "", "", false, pos)
     p.calls.push(DomainCall { callee: id, ambient: ambient, pos: pos, actuals: actuals, result: result, destroyed: destroyed,
@@ -469,6 +486,10 @@ fn domain_follow(graph: i64, source: i64, queue: i64) {
 }
 
 fn domain_reachable(body: DomainBody, start: i64, stop_drop: i64, redefined: i64) -> i64 {
+    return domain_reachable_until(body, start, stop_drop, redefined, -1)
+}
+
+fn domain_reachable_until(body: DomainBody, start: i64, stop_drop: i64, redefined: i64, stop: i64) -> i64 {
     let nodes = ivec_get(body.graph, 0)
     let queue = ivec_new()
     let seen = ivec_new()
@@ -478,7 +499,7 @@ fn domain_reachable(body: DomainBody, start: i64, stop_drop: i64, redefined: i64
     while cursor < ivec_len(queue) {
         let current = ivec_get(queue, cursor)
         cursor += 1
-        if ivec_get(seen, current) != 0 { continue }
+        if current == stop || ivec_get(seen, current) != 0 { continue }
         ivec_set(seen, current, 1)
         let node = ivec_get(nodes, current)
         let op = ivec_get(node, 0)
@@ -518,6 +539,24 @@ fn domain_overlaps(p: DomainProgram, retired: i64, accessed: i64) -> bool {
     return false
 }
 
+// Only the synthetic call-result check may be discharged by a fresh
+// allocation on every path. Actual operands and old aliases still need
+// their own binding-version checks. Ambiguous and external owners stay live.
+fn domain_result_renewed(p: DomainProgram, body: DomainBody, kill: DomainEvent, read: DomainEvent) -> bool {
+    let killed = domain_rows(p.relations, kill.value)
+    if killed.len() != 1 || read.node == kill.node { return false }
+    let source = killed.index_get(0).input
+    if source <= 0 { return false }
+    for i in 0..body.accesses.len() {
+        let birth = body.accesses.index_get(i)
+        if birth.creation && birth.pos == source && birth.node != kill.node && birth.node != read.node {
+            let same = domain_reachable_until(body, kill.node, 0, -1, birth.node)
+            return ivec_get(same, read.node) == 0
+        }
+    }
+    return false
+}
+
 fn validate_domain_retirements(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope,
                                request_scope: RequestScope, p: DomainProgram, body: DomainBody) {
     if domain_rows(p.relations, body.destroyed).is_empty() { return }
@@ -544,8 +583,9 @@ fn validate_domain_retirements(input_scope: InputScope, frame_scope: FrameScope,
         let reached = domain_reachable(body, kill.node, 0, -1)
         for j in 0..body.accesses.len() {
             let read = body.accesses.index_get(j)
-            if read.destroy || ivec_get(reached, read.node) == 0 || (read.node == kill.node && j <= i) { continue }
+            if read.creation || read.destroy || ivec_get(reached, read.node) == 0 || (read.node == kill.node && j <= i) { continue }
             if domain_overlaps(p, kill.value, read.value) {
+                if read.call_result && domain_result_renewed(p, body, kill, read) { continue }
                 // A loop-local declaration or a complete reinitialization
                 // ends this binding version. Do not end other aliases.
                 let access = ivec_get(nodes, read.node)
