@@ -1,0 +1,60 @@
+"""Additional M3 definition-body probes, using the unchanged M0d oracle."""
+
+from cases import Case
+from run import CASES, main
+
+
+def pair(name, declarations, body, owner="T", argument="x", ty="T", constraint="Copy"):
+    prefix = declarations + """
+fn demand[U: """ + constraint + """](move value: U) -> U { return move value }
+"""
+    for valid in (False, True):
+        parameter = owner + (": " + constraint if valid else "")
+        source = prefix + f"fn unused[{parameter}]({argument}: {ty}) {{ {body} }}\n"
+        source += "fn main() -> i64 { return 42 }\n"
+        yield Case(name + ("_proved" if valid else "_missing"), source,
+                   None if valid else ("demand", "E0913.*" + constraint))
+
+
+def cases():
+    yield from pair("grouped", "", "let y = demand((move x))")
+    yield from pair("nested_record", """
+struct Inner[A, B] { skip: A, item: B }
+struct Outer[Value] { entry: Inner[i64, Value] }
+""", "let y = demand(x.entry.item)", ty="Outer[T]")
+    yield from pair("nested_call", "fn identity[A](move x: A) -> A { return move x }",
+                    "let y = demand(identity[T](move x))", constraint="Send")
+    yield from pair("alias", "", "let temp = move x; let y = demand(move temp)", constraint="Sync")
+    yield from pair("explicit", "", "let y = demand[T](move x)", constraint="Clone")
+    yield from pair("shadow", "", "let x = move x; let y = demand(move x)")
+    for valid in (False, True):
+        bound = ": Read" if valid else ""
+        yield Case("projection_" + ("proved" if valid else "missing"), """
+trait Read { fn read(self) -> i64 }
+trait Source {
+    type Item""" + bound + """
+    fn item(self) -> Self.Item
+}
+fn demand[T: Read](value: T) -> i64 { return value.read() }
+fn unused[S: Source](x: S) -> i64 { return demand(x.item()) }
+fn main() -> i64 { return 42 }
+""", None if valid else ("return demand", "E0913.*Read"))
+    yield Case("explicit_mismatch", """
+fn demand[T: Copy](value: T) -> T { return value }
+fn unused[T, U: Copy](x: T) -> U { return demand[U](x) }
+fn main() -> i64 { return 42 }
+""", ("return demand", "E0202.*conflicting"))
+    yield Case("generic_native", """
+struct Inner[T] { value: T }
+struct Outer[T] { item: Inner[T] }
+fn demand[T: Copy](value: T) -> T { return value }
+fn relay[T: Copy](x: Outer[T]) -> T { return demand(x.item.value) }
+fn main() -> i64 {
+    return relay(Outer[i64] { item: Inner[i64] { value: 42 } })
+}
+""")
+
+
+if __name__ == "__main__":
+    CASES[:] = list(cases())
+    main()
