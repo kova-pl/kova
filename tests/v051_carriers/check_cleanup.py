@@ -29,7 +29,7 @@ def main():
                 result = execute(binary, env, mode, args.report, trace=True)
                 match = re.fullmatch(
                     r"owner ([1-9][0-9]*)\ncancel requested\ncanceled\ncleaning\ncleaned\n"
-                    r"last read\nparent cleaned\ndrained\n", result.stdout)
+                    r"last read\nvoid canceled\nparent cleaned\ndrained\n", result.stdout)
                 require(match, (mode, result.stdout))
                 run = analyze(result.stderr, int(match[1]), mode, tasks=1, cancel=True, cleanup=True)
                 summary["runs"].append(dict(opt=opt, mode=mode, binary=digest(binary), **run))

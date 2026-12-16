@@ -85,9 +85,8 @@ fn cleanup_field(word: i64) -> String {
 
 fn cleanup_addressing_needed(input_scope: InputScope, frame_scope: FrameScope, start: i64) -> i64 {
     if ivec_get(token_buffer_of(input_scope).tok_kinds, start) != TOK_LBRACE { return 0 }
-    // An isolate can trap through callees. An errdefer alone only needs
-    // the unwind chain in its own body, including earlier ordinary defers.
-    let trap = move_graph_of(frame_scope).unwind_defers != 0
+    // Only nonlocal trap recovery needs a per-thread unwind chain.
+    if move_graph_of(frame_scope).unwind_defers == 0 { return 0 }
     let mut pos = start + 1
     let mut depth = 1
     while depth > 0 {
@@ -97,7 +96,7 @@ fn cleanup_addressing_needed(input_scope: InputScope, frame_scope: FrameScope, s
         if kind == TOK_RBRACE { depth -= 1 }
         if kind == TOK_IDENT {
             let word = token_text(token_buffer_of(input_scope), pos)
-            if (trap && str_eq(word, "defer")) || str_eq(word, "errdefer") { return 1 }
+            if str_eq(word, "defer") || str_eq(word, "errdefer") { return 1 }
         }
         pos += 1
     }
@@ -218,7 +217,8 @@ fn errdefer_statements(frame_scope: FrameScope, base: i64, condition: String) ->
     while i < flow_defer_count(frame_scope) {
         let cleanup = ivec_get(cleanups, i)
         if flow_defer_is_error_only(cleanup) {
-            buf_push_str(out, f" (set (var {cleanup_error_name(cleanup)}) {condition})")
+            let flag = cleanup_error_name(cleanup)
+            buf_push_str(out, f" (set (var {flag}) {condition}) (set (var {flag}.resolved) (bool 1))")
         }
         i += 1
     }
@@ -256,6 +256,9 @@ fn cleanup_exit_value(input_scope: InputScope, decl_scope: DeclScope, frame_scop
             let flag = cleanup_error_name(cleanup)
             let place = hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(var {flag})", TY_BOOL, HirFrontendValue.Binding(flag))
             hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "SET", "set", f" {place} {failed}", "", "", "", place, failed)
+            let resolved = hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(var {flag}.resolved)", TY_BOOL, HirFrontendValue.Binding(flag + ".resolved"))
+            let yes = hir_frontend_bool(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, true)
+            hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "SET", "set", f" {resolved} {yes}", "", "", "", resolved, yes)
         }
     }
     let buffer = form_builder_of(emit_scope).kir_buf
@@ -354,12 +357,25 @@ fn emit_defer_callback(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     return mark
 }
 
+fn emit_error_flags(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, flag: String) {
+    state_set_error_cleanup_used(emit_scope, 1)
+    let initial = hir_frontend_bool(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, false)
+    hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", f" {flag} bool {initial}", flag, "bool", "", "", initial)
+    hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", f" {flag}.resolved bool {initial}", flag + ".resolved", "bool", "", "", initial)
+}
+
+// A returned Result commits this scope's outcome, including a Result-valued
+// block inside a void function. Only an unresolved exit observes cancellation.
+fn cleanup_error_condition(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, flag: String) -> String {
+    let resolved = hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(var {flag}.resolved)", TY_BOOL, HirFrontendValue.Binding(flag + ".resolved"))
+    let failed = hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(var {flag})", TY_BOOL, HirFrontendValue.Binding(flag))
+    let canceled = hir_frontend_render_call(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, TY_BOOL, "keel_task_is_cancelled", 0)
+    return hir_frontend_if(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(ifexpr bool {resolved} {failed} {canceled})", TY_BOOL, resolved, failed, canceled)
+}
+
 fn emit_captured_defer(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, cleanup: i64, body: String, on_error: bool) {
     let flag = cleanup_error_name(cleanup)
-    if on_error {
-        let initial = hir_frontend_bool(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, false)
-        hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", f" {flag} bool {initial}", flag, "bool", "", "", initial)
-    }
+    if on_error { emit_error_flags(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, flag) }
     let captures = cleanup_capture_bindings(local_table_of(frame_scope), cleanup)
     let mark = emit_defer_callback(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, captures, body, on_error)
     hir_frontend_control(input_scope, frame_scope, emit_scope, report_scope, request_scope, "DEFER", "", " (defer (block", "", "", "", "")
@@ -369,9 +385,11 @@ fn emit_captured_defer(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         let place = hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(var {flag})", TY_BOOL, HirFrontendValue.Binding(flag))
         let error_exit = hir_frontend_integer(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 8, 1)
         let result = hir_frontend_if(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(ifexpr i32 {place} {error_exit} {normal_exit})", 8, place, error_exit, normal_exit)
+        let resolved = hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(var {flag}.resolved)", TY_BOOL, HirFrontendValue.Binding(flag + ".resolved"))
         let canceled = hir_frontend_render_call(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, TY_BOOL, "keel_task_is_cancelled", 0)
         let cancel_exit = hir_frontend_integer(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 8, 3)
-        hir_frontend_if(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(ifexpr i32 {canceled} {cancel_exit} {result})", 8, canceled, cancel_exit, result)
+        let ambient = hir_frontend_if(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(ifexpr i32 {canceled} {cancel_exit} {normal_exit})", 8, canceled, cancel_exit, normal_exit)
+        hir_frontend_if(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(ifexpr i32 {resolved} {result} {ambient})", 8, resolved, result, ambient)
     } else { normal_exit }
     let args = svec_new()
     let _mark = svec_push(args, hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, f"(var {mark})", 0, HirFrontendValue.Binding(mark)))

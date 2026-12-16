@@ -300,6 +300,8 @@ fn work(ok: bool) -> Result[i64, Fault] {
 }
 
 fn main() -> i64 {
+    let protected = isolate(|| -> void { assert(work(true).is_ok()) })
+    assert(protected.is_ok())
     let normal = work(true) catch { 0 }
     let failure = work(false) catch { 2 }
     return normal + failure - 42

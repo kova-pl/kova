@@ -1,5 +1,6 @@
 #include "carrier_heartbeat.h"
 #include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_perf_counters.h"
 #include "rt_causal_internal.h"
 #include "rt_sched_park.h"
@@ -41,6 +42,7 @@ typedef struct {
     keel_cancel_shield_state_t saved_shield;
     uint32_t draining_frames;
     uint32_t cleanup_depth;
+    bool cancelled_exit;
     keel_async_slab_t slab;
     keel_wait_op_t wait;
     keel_carrier_wait_node_t node;
@@ -108,7 +110,17 @@ void keel_sl_cleanup_enter(void) {
     sl_task_platform_t* task = current_platform();
     if (!task->draining_frames || task->cleanup_depth == UINT32_MAX)
         keel_rt_fatal_trap("invalid deferred cleanup entry");
-    if (!task->cleanup_depth++) mask_cleanup(task);
+    if (!task->cleanup_depth++) {
+        // Latch before shielding, for the whole LIFO sequence. A cancellation
+        // while parked in cleanup cannot change this scope's exit reason.
+        task->cancelled_exit = keel_task_is_cancelled();
+        mask_cleanup(task);
+    }
+}
+
+bool keel_sl_cleanup_cancelled(void) {
+    sl_task_platform_t* task = current_platform();
+    return task->cleanup_depth ? task->cancelled_exit : keel_task_is_cancelled();
 }
 
 void keel_sl_cleanup_leave(void) {

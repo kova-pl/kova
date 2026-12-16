@@ -6,6 +6,7 @@
 #include "keel/runtime/rt_obs_stub.h"
 
 keel_async_frame_hdr_t** keel_async_frame_slot(void);
+bool keel_sl_cleanup_cancelled(void);
 void keel_sl_cleanup_claim(void);
 void keel_sl_cleanup_finish(void);
 void keel_sl_cleanup_enter(void);

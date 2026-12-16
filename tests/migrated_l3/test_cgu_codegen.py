@@ -82,6 +82,7 @@ fn release(consume: bool) -> Result[void, i64] {
     return Ok(void)
 }
 fn normal() { errdefer print_i64(9) }
+fn trapped() { let _ = isolate(|| -> void { normal() }) }
 """
 
 CLEANUP_WORD = "EXT keel_cleanup_push void i64 i32 i64 i64\n"
