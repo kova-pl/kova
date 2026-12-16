@@ -43,3 +43,13 @@ def test_scope_rejection_and_cancellation_before_entry(mode):
 
 def test_pre_entry_cancellation_also_skips_nonconsuming_bodies():
     assert run_fixture("plain", "--sanitize=mem") == ["drained"]
+
+
+@pytest.mark.parametrize("mode", ["--opt=2", "--sanitize=mem"])
+def test_nested_scopes_wait_for_child_defer_and_drop(mode):
+    expected = []
+    for i in range(ROUNDS):
+        expected.extend(["child entered", "release", "child resumed", "child defer",
+                         f"drop {2 * i + 1}", "parent joined child", "parent defer",
+                         f"drop {2 * i}", "both joined"])
+    assert run_fixture("nested", mode) == expected

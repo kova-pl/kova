@@ -1,0 +1,79 @@
+// The child runs on a distinct worker. Neither task may be marked joined
+// while an armed defer or the unique ticket destructors are still pending.
+package tests.m117_races.nested
+
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.sync.{Completion}
+import std.time.{Deadline}
+
+@no_suspend
+extern "C" fn kova_core_os_thread_id() -> u64
+
+@unique
+struct Ticket {
+    id: i64,
+    sender: u64,
+}
+
+impl Drop for Ticket {
+    fn drop(move self) {
+        let here = unsafe { kova_core_os_thread_id() }
+        assert(here != self.sender)
+        println(f"drop {self.id}")
+    }
+}
+
+fn round(parents: TaskMgr, children: TaskMgr, i: i64) {
+    let started = Completion.new()
+    defer started.destroy()
+    let proceed = Completion.new()
+    defer proceed.destroy()
+    let owner = unsafe { kova_core_os_thread_id() }
+    let outer = Ticket { id: i, sender: owner }
+    let limit = Deadline.at_ns(monotonic_now_ns() + 5000000000)
+    let submitted = parents.spawn(move || {
+        let held = move outer
+        defer held.drop()
+        defer println("parent defer")
+        let worker = unsafe { kova_core_os_thread_id() }
+        assert(worker != owner)
+        let nested = TaskScope.new(children, Deadline.none())
+        defer nested.destroy()
+        let inner = Ticket { id: i + 1, sender: worker }
+        let child = nested.spawn(move || {
+            let owned = move inner
+            defer owned.drop()
+            defer println("child defer")
+            let thread = unsafe { kova_core_os_thread_id() }
+            assert(thread != worker && thread != owner)
+            println("child entered")
+            started.complete()
+            assert(proceed.wait_deadline(limit).is_ok())
+            println("child resumed")
+        })
+        assert(child.is_ok())
+        assert(nested.join().is_ok())
+        println("parent joined child")
+    })
+    assert(submitted.is_ok())
+    assert(started.wait_deadline(limit).is_ok())
+    assert_eq(parents.active(), 1)
+    assert_eq(children.active(), 1)
+    println("release")
+    proceed.complete()
+    assert(parents.join(limit))
+    assert(children.join(limit))
+    assert_eq(parents.active(), 0)
+    assert_eq(children.active(), 0)
+    println("both joined")
+}
+
+fn main() {
+    let parents = TaskMgr.isolated(2, 1)
+    defer parents.destroy()
+    let children = TaskMgr.isolated(2, 1)
+    defer children.destroy()
+    for i in 0..16 { round(parents, children, 2 * i) }
+    assert_eq(parents.completed(), 16)
+    assert_eq(children.completed(), 16)
+}
