@@ -39,3 +39,7 @@ def test_scope_rejection_and_cancellation_before_entry(mode):
         expected.extend([f"drop {base + 1}", "full", f"drop {base + 2}", "closed",
                          "canceled", f"drop {base}", "drained", f"drop {base + 3}", "refused"])
     assert run_fixture("scope", mode) == expected
+
+
+def test_pre_entry_cancellation_also_skips_nonconsuming_bodies():
+    assert run_fixture("plain", "--sanitize=mem") == ["drained"]
