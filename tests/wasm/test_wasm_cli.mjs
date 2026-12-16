@@ -128,6 +128,11 @@ async function standalone(compiler, work, stage1) {
   const backing = Number(german.getBigUint64(24, true))
   assert.equal(decoder.decode(memory.subarray(backing, backing + 24)), "abcdefghijklmnopqrstuvwx")
 
+  if (stage1) {
+    memory[address] = 0
+    assert.throws(() => exports.trap_through_helper(pointer), WebAssembly.RuntimeError)
+    assert.equal(memory[address], 43, "a callee trap drains its caller's ordinary defer")
+  }
   memory[address] = 0
   assert.throws(() => exports.trap_with_cleanup(pointer), WebAssembly.RuntimeError)
   assert.equal(memory[address], 42, "errdefer writes 41 before defer increments it")
