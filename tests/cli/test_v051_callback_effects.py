@@ -77,3 +77,59 @@ fn main() -> i64 { return caller() }
     compiler.run("check", source)
     expected = b"" if known_pure else b"event\n"
     assert compiler.run("run", source, status=42).stdout == expected
+
+
+@pytest.mark.parametrize("call", ["return apply", "let alias = apply; return alias"])
+def test_suspension_through_bridge(consumer, call):
+    compiler, module = consumer
+    for unsafe in (True, False):
+        contract = "" if unsafe else "@no_suspend\n"
+        module.write_text(f"""package std.effect_probe
+@no_suspend
+@effects_of(action)
+pub fn apply(action: {contract}fn(i64) -> i64) -> i64 {{ return action(42) }}
+""", encoding="utf-8")
+        body = "return select { tick_ns(0) => 42 }" if unsafe else "return n"
+        source = compiler.source("main.kova", f"""package demo
+import std.effect_probe.{{apply}}
+{contract}fn target(n: i64) -> i64 {{ {body} }}
+fn bridge() -> i64 {{ {call}(target) }}
+@no_suspend
+pub fn caller() -> i64 {{ return bridge() }}
+fn main() -> i64 {{ return caller() }}
+""")
+        if unsafe:
+            errors = compiler.diagnostics(source)
+            assert [(e["code"], e["line"]) for e in errors] == [("E0220", 6)], errors
+            assert "bridge -> " in errors[0]["message"]
+            if call == "return apply":
+                assert "target -> select" in errors[0]["message"]
+            compiler.run("build", source, "-o", "rejected", status=1)
+            assert not (compiler.directory / "rejected").exists()
+        else:
+            compiler.run("check", source)
+            compiler.run("run", source, status=42)
+
+
+def test_metadata_alias_io(consumer):
+    compiler, module = consumer
+    provider = module.with_name("provider.kova")
+    provider.write_text("""package provider
+@effects_of(action)
+pub fn apply(action: fn(i64) -> i64) -> i64 { return action(42) }
+""", encoding="utf-8")
+    raw = compiler.run("check", provider, "--emit-bmeta").stdout
+    (compiler.directory / "provider.bmeta").write_bytes(raw)
+    provider.unlink()
+    for body in ["return n", 'println("event"); return n']:
+        source = compiler.source("main.kova", f"""package demo
+import provider.{{apply}}
+fn target(n: i64) -> i64 {{ {body} }}
+pub fn caller() -> i64 {{ let alias = apply; return alias(target) }}
+fn main() -> i64 {{ return caller() }}
+""")
+        if "println" in body:
+            errors = compiler.diagnostics(source)
+            assert [(e["code"], e["line"]) for e in errors] == [("E0238", 4)], errors
+        else:
+            compiler.run("check", source)
