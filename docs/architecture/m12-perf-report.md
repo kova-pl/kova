@@ -1,0 +1,71 @@
+# M12 Bootstrap Compiler Performance & Architecture Convergence Report (KOV-1765)
+
+## Environment & Pinned Baselines
+- **Compiler baseline**: `kova-pl/kova` `rewrite/v051-m78` @ `adce4845c02443b8048be2f90d5755cef5c132ed`
+- **Optimization branch**: `perf/kov-1765`
+- **UI consumer baseline**: `kova-pl/ui` `rewrite/v051-m11-ui` @ `3e60940fa1f2a023e7bfbc8a2f1bee21118a87ac`
+- **Measurement host**: Colab High-RAM Linux x86_64 (8 vCPU, 50 GiB RAM, 24 GiB `tmpfs` bind-mount to avoid overlayfs `st_dev` mismatch; LLVM 23.1.6 static musl toolchain, Ninja Debug).
+
+## Same-Host A/A Baseline (`adce4845c`)
+
+### Synthetic Workloads A (4 libs, 1 entry, 200 fns) & C (12 libs x 32 generic types)
+| Workload | First (ms) | No-op (ms) | Private Edit (ms) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|
+| A_debug | 976.9 | 263.3 | 300.5 | 117.9 |
+| A_release | 1125.8 | 245.7 | 402.7 | 118.8 |
+| C_debug | 2846.3 | 1371.6 | 1479.6 | 136.0 |
+| C_release | 2876.3 | 1223.6 | 1348.0 | 127.0 |
+
+### `scripts/bench_v051.py --smoke` A/A Baseline
+- `check.cold`: 944.76 -> 968.20 ms | `check.warm`: 42.55 -> 43.94 ms
+- `debug.cold`: 1558.12 -> 1596.32 ms | `debug.warm`: 205.53 -> 219.98 ms | `debug.private`: 520.25 -> 528.06 ms
+- `release.cold`: 1929.57 -> 1952.30 ms | `release.warm`: 199.98 -> 178.15 ms | `release.private`: 881.83 -> 882.52 ms
+- `lsp`: 2.26 -> 2.20 ms
+
+### `scripts/bench_v051_events.py` Baseline
+- `dyn`: 1.55 ns (`heap_alloc_total=0`)
+- `controller`: 36.50 ns (`heap_alloc_total=0`)
+- `schedule`: 40405.5 ns (`heap_alloc_total=0`, `stackless_frame_bytes_peak=120`)
+
+### M12.1a Observability Verification (`KOVA_BMETA_STATS=1` & `KEEL_DEBUG_FRONTEND=1`)
+```json
+{
+  "A": {
+    "rc1": 0,
+    "obs1": [
+      "[frontend-cache] hashing compiler executable",
+      "[bmeta-stats] roots=0 candidate_scans=0 unique_deps=0 source_hashes=0 cache_hits=0 summary_items=0",
+      "[frontend-cache] link cache bypass: cannot fingerprint dynamic loader"
+    ],
+    "rc2": 0,
+    "obs2": [
+      "[frontend-cache] hashing compiler executable",
+      "[bmeta-stats] roots=0 candidate_scans=0 unique_deps=0 source_hashes=0 cache_hits=0 summary_items=0",
+      "[frontend-cache] link cache bypass: cannot fingerprint dynamic loader"
+    ]
+  },
+  "C": {
+    "rc1": 0,
+    "obs1": [
+      "[frontend-cache] hashing compiler executable",
+      "[bmeta-stats] roots=768 candidate_scans=384 unique_deps=384 source_hashes=1152 cache_hits=0 summary_items=1152",
+      "[frontend-cache] link cache bypass: cannot fingerprint dynamic loader"
+    ],
+    "rc2": 0,
+    "obs2": [
+      "[frontend-cache] hashing compiler executable",
+      "[bmeta-stats] roots=768 candidate_scans=384 unique_deps=384 source_hashes=1152 cache_hits=0 summary_items=1152",
+      "[frontend-cache] link cache bypass: cannot fingerprint dynamic loader"
+    ]
+  }
+}
+```
+
+### Key Root Causes Confirmed
+1. **M12.1 (Generic Digest Amplification)**: On Workload C, `KOVA_BMETA_STATS=1` reports `roots=768 candidate_scans=384 unique_deps=384 source_hashes=1152 cache_hits=0 summary_items=1152`. `bmeta_shared_body_digest_impl` (`compiler/bmeta_emit.kova`) rebuilds `seen`, rescans identifier candidates via `index.names`, recomputes `bmeta_fingerprint(source_tokens(...))`, and sorts summaries from scratch on every generic specialization.
+2. **M12.4 (No-Op Fastpath Bypass)**: Default Verified PIR builds (`compiler/kova_s1_codegen.kova:1199`) enter `stage1_compile_pir_target` before `host_frontend_begin`, leaving `project == 0` and `capture.dirs` empty so `hno_record_link` skips no-op publication; additionally, on static Linux musl toolchains, link cache logs `cannot fingerprint dynamic loader`.
+
+## Stage Ledger
+| Stage | Status | Commit | Summary |
+|---|---|---|---|
+| M12.1a | Done | (this commit) | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |

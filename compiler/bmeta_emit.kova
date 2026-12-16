@@ -1098,12 +1098,33 @@ struct BmetaBodyIndex {
     pending: i64,
     private_impls: i64,
     seen: i64,
+    stats: i64,
 }
 
 fn bmeta_body_index() -> BmetaBodyIndex {
+    let stats = ivec_new()
+    for _ in 0..6 { let _s = ivec_push(stats, 0) }
     return BmetaBodyIndex {
         names: sym_index_new(), bodies: DomainVec[BmetaSharedBody].new(),
         pending: ivec_new(), private_impls: svec_new(), seen: pair_index_new(),
+        stats: stats,
+    }
+}
+
+fn bmeta_stat_add(index: BmetaBodyIndex, slot: i64, delta: i64) {
+    ivec_set(index.stats, slot, ivec_get(index.stats, slot) + delta)
+}
+
+fn bmeta_emit_stats_if_enabled(index: BmetaBodyIndex) {
+    if unsafe { keel_env_get("KOVA_BMETA_STATS") } != "1" { return }
+    let roots = ivec_get(index.stats, 0)
+    let scans = ivec_get(index.stats, 1)
+    let unique_deps = ivec_get(index.stats, 2)
+    let hashes = ivec_get(index.stats, 3)
+    let hits = ivec_get(index.stats, 4)
+    let items = ivec_get(index.stats, 5)
+    unsafe {
+        keel_eprintln(f"[bmeta-stats] roots={roots} candidate_scans={scans} unique_deps={unique_deps} source_hashes={hashes} cache_hits={hits} summary_items={items}")
     }
 }
 
@@ -1249,6 +1270,8 @@ fn bmeta_shared_body_digest(input_scope: InputScope, index: BmetaBodyIndex, root
 }
 
 fn bmeta_shared_body_digest_impl(input_scope: InputScope, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
+    let track = unsafe { keel_env_get("KOVA_BMETA_STATS") } == "1"
+    if track { bmeta_stat_add(index, 0, 1) }
     let pending = DomainVec[BmetaSharedBody].new()
     let seen = DomainSet[i64].create()
     let summaries = DomainVec[String].new()
@@ -1261,15 +1284,18 @@ fn bmeta_shared_body_digest_impl(input_scope: InputScope, index: BmetaBodyIndex,
     while i < pending.len() {
         let body = pending.index_get(i)
         summaries.push(bmeta_body_digest_record(input_scope, body))
+        if track { bmeta_stat_add(index, 3, 1) }
         let mut pos = body.pos + 1
         while pos < body.end {
             if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) == TOK_IDENT {
                 let matches = sym_index_find(index.names, token_text(token_buffer_of(input_scope), pos))
                 let mut j = 0
                 while matches >= 0 && j < ivec_len(matches) {
+                    if track { bmeta_stat_add(index, 1, 1) }
                     let mut dependency = index.bodies.index_get(ivec_get(matches, j))
                     // Specializations at the same declaration share a source body.
                     if seen.insert(dependency.pos) {
+                        if track { bmeta_stat_add(index, 2, 1) }
                         dependency.symbol = token_text(token_buffer_of(input_scope), dependency.pos)
                         pending.push(dependency)
                     }
@@ -1281,6 +1307,7 @@ fn bmeta_shared_body_digest_impl(input_scope: InputScope, index: BmetaBodyIndex,
         i += 1
     }
     summaries.sort_by(name_before)
+    if track { bmeta_stat_add(index, 5, summaries.len()) }
     let out = buf_new()
     i = 0
     while i < summaries.len() {
