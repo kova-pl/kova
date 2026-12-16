@@ -1,0 +1,53 @@
+package carriers.timer
+
+import std.task.{TaskMgr, monotonic_now_ns}
+import std.time.{Deadline}
+import std.process.{env_get}
+
+// Two real timer suspension sites in the same generated frame. Calling
+// the primitive here keeps each PC in this function instead of a wrapper.
+extern "C" fn keel_io_reactor_create() -> i64
+extern "C" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
+extern "C" fn keel_io_reactor_destroy(reactor: i64)
+extern "C" fn keel_sl_stats_spawned() -> i64
+extern "C" fn kova_pal_debug_thread_id() -> u64
+
+fn timed(id: i64, reactor: i64) {
+    let mut value = id
+    for i in 0..4 {
+        assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 1000000) }, 0)
+        value += i
+        assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 2000000) }, 0)
+        value += i
+    }
+    assert_eq(value, id + 12)
+}
+
+fn main() -> i64 {
+    let mode = env_get("KOVA_TEST_CARRIERS") ?? ""
+    let workers = if mode == "local" { 0 } else if mode == "1" { 1 }
+        else if mode == "2" { 2 } else if mode == "4" { 4 }
+        else if mode == "8" { 8 } else { -1 }
+    if workers < 0 { return 1 }
+    let owner = unsafe { kova_pal_debug_thread_id() }
+    println(f"owner {owner}")
+    let manager = if workers == 0 { TaskMgr.local(32) } else { TaskMgr.isolated(workers, 32) }
+    defer manager.destroy()
+    // This test owns the reactor until all users have drained. The raw ABI
+    // probe does not establish a Send or Sync witness for user types.
+    let reactor = unsafe { keel_io_reactor_create() }
+    assert(reactor != 0)
+    defer { unsafe { keel_io_reactor_destroy(reactor) } }
+    let start = monotonic_now_ns()
+    for i in 0..32 {
+        assert(manager.spawn(move || { timed(i, reactor) }).is_ok())
+    }
+    assert(manager.join(Deadline.none()))
+    assert(monotonic_now_ns() >= start + 12000000)
+    assert_eq(manager.active(), 0)
+    assert_eq(manager.spawned(), 32)
+    assert_eq(manager.completed(), 32)
+    assert_eq(unsafe { keel_sl_stats_spawned() }, 32)
+    println("drained")
+    return 42
+}
