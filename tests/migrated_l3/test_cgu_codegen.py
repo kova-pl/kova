@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import unittest
@@ -55,6 +56,43 @@ FN explicit_token i64
 RET (call keel_io_reactor_sleep_ns (scalar i64 123) (scalar i64 456) (scalar i64 789))
 ENDFN
 ATTR fn explicit_token may_suspend
+"""
+
+
+# KIR cannot redeclare the generated keel_sl_fn_sleep poll entry point.
+SLEEP_POLL_DRIVER = """\
+#include <assert.h>
+#include <stdint.h>
+#include <unistd.h>
+
+typedef struct { void *handle; int64_t result; } Slot;
+extern int64_t test_make_reactor(void);
+extern void test_drop_reactor(int64_t);
+extern void test_destroy_sleep(void *);
+extern int32_t keel_sl_fn_sleep(void *, void *, int64_t, int64_t, int64_t, Slot *);
+
+int main(void) {
+    enum { ready = 0, pending = 1, io_closed = 2 };
+    const int64_t reactor = test_make_reactor();
+    assert(reactor != 0);
+    Slot closing = {0}, abandoned = {0}, expiring = {0};
+    const int64_t long_sleep = 10000000000LL;
+    assert(keel_sl_fn_sleep(NULL, NULL, reactor, long_sleep, 0, &closing) == pending);
+    assert(keel_sl_fn_sleep(NULL, NULL, reactor, long_sleep, 0, &closing) == pending);
+    assert(keel_sl_fn_sleep(NULL, NULL, reactor, long_sleep, 0, &abandoned) == pending);
+    test_destroy_sleep(abandoned.handle);
+    int status = keel_sl_fn_sleep(NULL, NULL, reactor, 1000000, 0, &expiring);
+    assert(status == pending);
+    for (int i = 0; i < 5000 && status == pending; ++i) {
+        usleep(1000);
+        status = keel_sl_fn_sleep(NULL, NULL, reactor, 1000000, 0, &expiring);
+    }
+    assert(status == ready && expiring.result == 0);
+    test_drop_reactor(reactor);
+    assert(keel_sl_fn_sleep(NULL, NULL, reactor, long_sleep, 0, &closing) == ready);
+    assert(closing.result == io_closed);
+    return 0;
+}
 """
 
 
@@ -236,6 +274,29 @@ def transcript(result):
         f"{result.stdout.decode(errors='replace')}"
         f"{(result.stderr or b'').decode(errors='replace')}"
     )
+
+
+def musl_poll_toolchain(build_dir, backend_rsp):
+    if not sys.platform.startswith("linux"):
+        return None
+    if "musl" in (sysconfig.get_config_var("HOST_GNU_TYPE") or ""):
+        return None
+    cache = build_dir / "CMakeCache.txt"
+    settings = {}
+    if cache.is_file():
+        for line in cache.read_text(encoding="utf-8").splitlines():
+            if line.startswith(("KOVA_STATIC_TOOLCHAIN:", "KOVA_MUSL_SYSROOT:", "CMAKE_C_COMPILER:")):
+                key, value = line.split("=", 1)
+                settings[key.split(":")[0]] = value
+    static = settings.get("KOVA_STATIC_TOOLCHAIN", "").upper()
+    is_musl = static in ("ON", "YES", "TRUE", "1") if static else "musl" in backend_rsp.read_text().lower()
+    if not is_musl:
+        return None
+    # Never load musl pthread storage into glibc (40 vs 48 byte mutexes on ARM64).
+    # Fail closed if a relocated static build lacks its native toolchain.
+    if not settings.get("KOVA_MUSL_SYSROOT") or not settings.get("CMAKE_C_COMPILER"):
+        raise RuntimeError("musl sleep poll requires the build's C compiler and musl sysroot")
+    return settings["CMAKE_C_COMPILER"], Path(settings["KOVA_MUSL_SYSROOT"])
 
 
 def llvm_assembler(build_dir):
@@ -788,7 +849,22 @@ ENDFN
 
     @unittest.skipIf(sys.platform == "win32", "The native host poll fixture uses POSIX shared libraries")
     def test_native_sleep_poll(self):
-        image, _, _ = self.build(REACTOR_SLEEP_KIR, "sleep-poll.so", mode="shared")
+        build_dir = self.compiler.parent
+        obj = self.work / "sleep-poll.o"
+        image, _, _ = self.build(REACTOR_SLEEP_KIR, "sleep-poll.so", mode="shared", extra=obj)
+        toolchain = musl_poll_toolchain(build_dir, self.backend_rsp)
+        if toolchain:
+            cc, sysroot = toolchain
+            driver = self.write("sleep-poll.c", SLEEP_POLL_DRIVER)
+            exe = self.work / "sleep-poll"
+            self.command(cc, f"--target={platform.machine()}-unknown-linux-musl", f"--sysroot={sysroot}",
+                         "-fuse-ld=lld", "--rtlib=compiler-rt", "--unwindlib=none", "-static",
+                         "-Wl,--gc-sections", driver, obj, build_dir / "libkova_rt_core.a",
+                         build_dir / "libkeel_rt.a", build_dir / "libkeel_crypto_rt.a",
+                         sysroot / "lib/libunwind.a", "-lm", "-o", exe)
+            self.run_binary(exe)
+            return
+
         library = ctypes.CDLL(str(image))
 
         class Slot(ctypes.Structure):
