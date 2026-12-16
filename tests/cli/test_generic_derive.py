@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+from bundled_sdk import stage_sdk
+
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests" / "conformance" / "generic_derive_eq_debug_json.kova"
@@ -16,7 +18,7 @@ MISSING_BOUND = ROOT / "tests" / "stage1_conformance" / "v02_neg_derive_generic_
 
 class GenericDeriveTests(unittest.TestCase):
     def invoke(self, command, source, *, env=None):
-        compiler = Path(os.environ["KOVA_BIN"]).resolve()
+        compiler = Path((env or os.environ)["KOVA_BIN"]).resolve()
         return subprocess.run(
             [compiler, *command, source], cwd=source.parent, env=env,
             capture_output=True, text=True, timeout=90,
@@ -123,20 +125,9 @@ fn main() {
     def test_distribution_generic_derive_keeps_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            distribution = root / "distribution"
-            std = distribution / "std"
-            for relative in ("fmt/fmt.kova", "internal/rt/rt.kova"):
-                target = std / relative
-                target.parent.mkdir(parents=True, exist_ok=True)
-                bundled = (ROOT / "std" / relative).read_text(encoding="utf-8")
-                # The lookup override exercises derive provenance with source
-                # that can pass the application annotation gate.
-                target.write_text("".join(
-                    line for line in bundled.splitlines(keepends=True)
-                    if line.strip() != "@doc(hidden)"
-                ), encoding="utf-8")
+            binary, std, overrides = stage_sdk(Path(os.environ["KOVA_BIN"]).resolve(), root)
             example = std / "example" / "example.kova"
-            example.parent.mkdir()
+            example.parent.mkdir(exist_ok=True)
             example.write_text(
                 "package std.example\n"
                 "@derive(Debug)\n"
@@ -147,10 +138,8 @@ fn main() {
             )
             env = {
                 **os.environ,
-                "KEEL_INSTALLED_ROOT": str(distribution),
-                "KEEL_SOURCE_ROOT": str(distribution),
-                "KOVA_STD_DIR": str(std),
-                "KEEL_STD_DIR": str(std),
+                **overrides,
+                "KOVA_BIN": str(binary),
                 "KEEL_NO_CACHE": "1",
                 "KEEL_GLOBAL_CACHE_DIR": str(root / "cache"),
             }
