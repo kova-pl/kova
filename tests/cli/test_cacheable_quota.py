@@ -6,8 +6,10 @@ def test_quota_cannot_be_duplicated(kova):
 fn main() -> i64 {
     let quota = CacheableQuota.create(10) catch { return 1 }
     let other = quota
+    defer other.destroy()
+    defer quota.destroy()
     return quota.remaining_bytes() + other.remaining_bytes()
 }
 """)
     errors = kova.diagnostics(source)
-    assert any(d["code"] == "E0713" and d["line"] == 4 for d in errors), errors
+    assert [(d["code"], d["line"]) for d in errors] == [("E0713", 4)]
