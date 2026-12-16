@@ -62,7 +62,7 @@ class IncrementalNative(unittest.TestCase):
             self.assertEqual(timings["cgu_hits"], 3 - misses, timings)
         binary = subprocess.run([output], cwd=path, text=True, capture_output=True, timeout=15)
         self.assertEqual(binary.returncode, result, binary.stdout + binary.stderr)
-        return run.stderr
+        return timings
 
     def rejected(self, path):
         binary = path / ("rejected.exe" if os.name == "nt" else "rejected")
@@ -80,6 +80,40 @@ class IncrementalNative(unittest.TestCase):
         warm = diagnostics(self.env)
         self.assertEqual(warm, diagnostics(dict(self.env, KEEL_NO_CACHE="1")))
         return warm
+
+    def test_new_spawn_does_not_renumber_other_functions(self):
+        helper = """fn check_spawn(manager: TaskMgr) -> Result[void, SpawnErr] {
+    let copy = 3
+    return manager.spawn(move || { let _observed = copy })
+}
+"""
+        provider = "package provider\nimport std.task.{TaskMgr, SpawnErr}\n" + helper + (
+            "pub fn value() -> i64 { return 41 }\n"
+        )
+        reader = """package reader
+import provider.{value}
+import std.task.{TaskMgr}
+import std.time.{Deadline}
+@io
+pub fn read_value() -> i64 {
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    let n = value()
+    assert(manager.spawn(move || { assert_eq(n, 41) }).is_ok())
+    assert(manager.join(Deadline.none()))
+    return n
+}
+"""
+        path = self.project("tasks", provider, reader)
+        cold = self.native(path, 41)
+        self.assertGreater(cold["cgu_total"], 3)
+        self.assertEqual(cold["cgu_misses"], cold["cgu_total"])
+        self.assertEqual(self.native(path, 41)["cgu_misses"], 0)
+        inserted = helper.replace("check_spawn", "first_spawn")
+        (path / "src/provider.kova").write_text(provider.replace(helper, inserted + helper))
+        update = self.native(path, 41)
+        self.assertEqual(update["cgu_total"], cold["cgu_total"])
+        self.assertEqual(update["cgu_misses"], 1)
 
     def test_generic_instance_stays_in_its_own_module(self):
         original = VALUE.replace("fn private_value", "fn identity[T](x: T) -> T { return x }\nfn private_value")
