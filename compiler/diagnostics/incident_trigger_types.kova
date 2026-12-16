@@ -2,6 +2,7 @@
 package stage1.diagnostics.incident_trigger_model
 
 import stage1.storage.vec.{DomainVec}
+import std.mem.{UnsafeCell}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, decode}
 
@@ -256,35 +257,36 @@ struct ClockCell {
     clock_domain: i64,
 }
 
-// Monotonic virtual clock; never sleeps or queries host wall/monotonic time.
+// The replay loop is single-threaded. Clock, meter, source and engine
+// share plain counters in the active domain, never across tasks. Copies of
+// the handles observe the same updates and expire with that domain.
+// The virtual clock never sleeps or queries host wall/monotonic time.
 pub struct VirtualClock {
-    cell: DomainVec[ClockCell],
+    cell: UnsafeCell[ClockCell],
 }
 
 impl VirtualClock {
     pub fn create(initial_ns: i64, clock_domain: i64) -> VirtualClock {
-        let cell = DomainVec[ClockCell].with_capacity(1)
         let start = if initial_ns >= 0 { initial_ns } else { 0 }
-        cell.push(ClockCell { now_ns: start, clock_domain: clock_domain })
+        let cell = UnsafeCell[ClockCell].new(ClockCell { now_ns: start, clock_domain: clock_domain })
         return VirtualClock { cell: cell }
     }
 
     pub fn now_ns(self) -> i64 {
-        return self.cell.index_get(0).now_ns
+        return self.cell.get().now_ns
     }
 
     pub fn clock_domain(self) -> i64 {
-        return self.cell.index_get(0).clock_domain
+        return self.cell.get().clock_domain
     }
 
     pub fn advance_to(self, target_ns: i64) -> bool {
-        let mut cur = self.cell.index_get(0)
+        let mut cur = self.cell.get()
         if target_ns < cur.now_ns {
             return false
         }
         cur.now_ns = target_ns
-        let mut cells = self.cell
-        cells.index_set(0, cur)
+        self.cell.set(cur)
         return true
     }
 
@@ -293,10 +295,6 @@ impl VirtualClock {
             return false
         }
         return self.advance_to(self.now_ns() + delta_ns)
-    }
-
-    pub fn destroy(self) -> void {
-        self.cell.drop()
     }
 }
 
@@ -312,13 +310,12 @@ struct MeterCell {
 
 // Abstract work-unit meter; deterministic unit accounting without hardware nanosecond claims.
 pub struct BudgetMeter {
-    cell: DomainVec[MeterCell],
+    cell: UnsafeCell[MeterCell],
 }
 
 impl BudgetMeter {
     pub fn create(max_units: i64) -> BudgetMeter {
-        let cell = DomainVec[MeterCell].with_capacity(1)
-        cell.push(MeterCell {
+        let cell = UnsafeCell[MeterCell].new(MeterCell {
             max_units: if max_units >= 0 { max_units } else { 0 },
             used_units: 0,
             eval_charges: 0,
@@ -331,25 +328,24 @@ impl BudgetMeter {
     }
 
     pub fn used_units(self) -> i64 {
-        return self.cell.index_get(0).used_units
+        return self.cell.get().used_units
     }
 
     pub fn remaining_units(self) -> i64 {
-        let c = self.cell.index_get(0)
+        let c = self.cell.get()
         return c.max_units - c.used_units
     }
 
     pub fn denied_charges(self) -> i64 {
-        return self.cell.index_get(0).denied_charges
+        return self.cell.get().denied_charges
     }
 
     fn charge_kind(self, units: i64, kind: i64) -> bool {
         let cost = if units > 0 { units } else { 0 }
-        let mut c = self.cell.index_get(0)
-        let mut cells = self.cell
+        let mut c = self.cell.get()
         if c.used_units + cost > c.max_units {
             c.denied_charges += 1
-            cells.index_set(0, c)
+            self.cell.set(c)
             return false
         }
         c.used_units += cost
@@ -362,7 +358,7 @@ impl BudgetMeter {
         } else {
             c.seal_charges += cost
         }
-        cells.index_set(0, c)
+        self.cell.set(c)
         return true
     }
 
@@ -380,10 +376,6 @@ impl BudgetMeter {
 
     pub fn charge_seal(self, units: i64) -> bool {
         return self.charge_kind(units, 3)
-    }
-
-    pub fn destroy(self) -> void {
-        self.cell.drop()
     }
 }
 
@@ -437,13 +429,12 @@ struct EventSourceMeta {
 pub struct FakeEventSource {
     events: DomainVec[LocalEventSample],
     gaps: DomainVec[DroppedSeqInterval],
-    meta: DomainVec[EventSourceMeta],
+    meta: UnsafeCell[EventSourceMeta],
 }
 
 impl FakeEventSource {
     pub fn create() -> FakeEventSource {
-        let metadata = DomainVec[EventSourceMeta].with_capacity(1)
-        metadata.push(EventSourceMeta { earliest_retained_ns: 0, has_retained_floor: false })
+        let metadata = UnsafeCell[EventSourceMeta].new(EventSourceMeta { earliest_retained_ns: 0, has_retained_floor: false })
         return FakeEventSource {
             events: DomainVec[LocalEventSample].create(),
             gaps: DomainVec[DroppedSeqInterval].create(),
@@ -452,11 +443,10 @@ impl FakeEventSource {
     }
 
     pub fn set_retained_floor_ns(self, floor_ns: i64) -> void {
-        let mut m = self.meta.index_get(0)
+        let mut m = self.meta.get()
         m.earliest_retained_ns = floor_ns
         m.has_retained_floor = true
-        let mut metadata = self.meta
-        metadata.index_set(0, m)
+        self.meta.set(m)
     }
 
     pub fn push_event(self, sample: LocalEventSample) -> void {
@@ -479,7 +469,7 @@ impl FakeEventSource {
         max_bytes: i64,
         drop_detail_above_bytes: i64,
     ) -> PreWindowSlice {
-        let m = self.meta.index_get(0)
+        let m = self.meta.get()
         let mut count = 0
         let mut refs = 0
         let mut base_sum = 0
@@ -588,10 +578,9 @@ impl FakeEventSource {
     }
 
     pub fn destroy(self) -> void {
-        let FakeEventSource { events, gaps, meta: metadata, .. } = move self
+        let FakeEventSource { events, gaps, .. } = move self
         events.drop()
         gaps.drop()
-        metadata.drop()
     }
 }
 
@@ -797,7 +786,7 @@ pub struct IncidentTriggerEngine {
     intents: DomainVec[TriggerIntent],
     dedup: DomainVec[DedupKey],
     producers: DomainVec[ProducerSeqTrack],
-    counters: DomainVec[EngineCounters],
+    counters: UnsafeCell[EngineCounters],
 }
 
 impl IncidentTriggerEngine {
@@ -807,8 +796,7 @@ impl IncidentTriggerEngine {
         meter: BudgetMeter,
         source: FakeEventSource,
     ) -> IncidentTriggerEngine {
-        let counters = DomainVec[EngineCounters].with_capacity(1)
-        counters.push(EngineCounters {
+        let counters = UnsafeCell[EngineCounters].new(EngineCounters {
             next_session_id: 1,
             next_session_epoch: 100,
             active_sessions: 0,
@@ -842,7 +830,7 @@ impl IncidentTriggerEngine {
 
     pub fn destroy(self) -> void {
         let IncidentTriggerEngine {
-            sessions, cooldowns, intents, dedup, producers, counters,
+            sessions, cooldowns, intents, dedup, producers,
             ..
         } = move self
         sessions.drop()
@@ -850,7 +838,6 @@ impl IncidentTriggerEngine {
         intents.drop()
         dedup.drop()
         producers.drop()
-        counters.drop()
     }
 
     pub fn session_count(self) -> i64 {
@@ -858,15 +845,15 @@ impl IncidentTriggerEngine {
     }
 
     pub fn active_session_count(self) -> i64 {
-        return self.counters.index_get(0).active_sessions
+        return self.counters.get().active_sessions
     }
 
     pub fn held_refs_total(self) -> i64 {
-        return self.counters.index_get(0).held_refs_total
+        return self.counters.get().held_refs_total
     }
 
     pub fn captured_bytes_total(self) -> i64 {
-        return self.counters.index_get(0).captured_bytes_total
+        return self.counters.get().captured_bytes_total
     }
 
     pub fn cooldown_count(self) -> i64 {
@@ -874,23 +861,23 @@ impl IncidentTriggerEngine {
     }
 
     pub fn cooldown_evictions(self) -> i64 {
-        return self.counters.index_get(0).cooldown_evictions
+        return self.counters.get().cooldown_evictions
     }
 
     pub fn late_events_ignored(self) -> i64 {
-        return self.counters.index_get(0).late_events_ignored
+        return self.counters.get().late_events_ignored
     }
 
     pub fn out_of_order_events(self) -> i64 {
-        return self.counters.index_get(0).out_of_order_events
+        return self.counters.get().out_of_order_events
     }
 
     pub fn rejected_triggers(self) -> i64 {
-        return self.counters.index_get(0).rejected_triggers
+        return self.counters.get().rejected_triggers
     }
 
     pub fn coalesced_triggers(self) -> i64 {
-        return self.counters.index_get(0).coalesced_triggers
+        return self.counters.get().coalesced_triggers
     }
 
     pub fn intent_count(self) -> i64 {
