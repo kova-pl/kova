@@ -33,3 +33,11 @@ KOVA_BIN="$PWD/build/kova" python3 -m pytest -q tests/cli/test_v051_capture.py
 bash experiments/compiler-rewrite/accept.sh
 python3 tests/v051_baseline/run.py build/kova --report build/m0d.json
 ```
+
+## M1 会话与事实
+
+fe2e31e16 的正式两代逐字节相同，Stage-0 链接排除检查通过。KIR 为 1180e6d8e74a86e37ac32c4e147d27f8dbec2a80430358102271363b6082325e，归档为 3aed3bae60346b7bc9320f787578183ab3e8989fb2cdcbce65b468a415976a4a，可执行文件为 e9a159957a5092601b8f244ea22053f03f40b2c18945bf4ec80152fe3f4b7eea。
+
+- 以 616bac5b7 的脚本执行 accept-m1.sh，5 个图单测、5 个 CLI 测试与 17 组验收通过。426 个模块、2,507 条本地导入、0 条禁止依赖。scalar 和 overlap 的核心及工具签名检查通过，PIR 原生 11 项通过。
+- 请求打开前冻结调用配置，函数结束时从移动图投影源码锚点、闭包及显式清理边。缺失、错误正文和不一致的清理掩码不作为已知事实。此证据仅说明显式 defer，无法单独证明完整异常与取消清理。ca85f4546 又为 V2 单入口增加了发布前的身份与控制流核对，需以后续构建验收。
+- 扩展回归首轮 49 项通过、3 项失败。KBM3 测试改用域字节和独立摘要后单测通过。另外两项涉及 ByteSize 与二、八进制预算，修复后复测单列。
