@@ -264,10 +264,10 @@ struct ReportScopeRecords {
     diags: *mut DiagnosticSubState,
 }
 
-struct RequestScope { records: *mut RequestScopeRecords, }
+struct RequestScope { records: *const RequestScopeRecords, materializing: bool = false, }
 
 struct RequestScopeRecords {
-    build_plan: *mut FrontendBuildPlan,
+    build_plan: FrontendBuildPlan,
     cache_transaction: *mut FrontendCacheTransaction,
     session: *mut SessionSubState,
 }
@@ -296,7 +296,10 @@ fn st_sub_session(request_scope: RequestScope) -> *mut SessionSubState {
     return unsafe { (*request_scope.records).session }
 }
 
+// Value snapshot, finalized before request allocation. Analysis may mutate
+// the session and output tables but cannot rewrite its invocation policy.
 struct FrontendBuildPlan {
+    ci_contracts: bool,
     trace_memory: i64,
     reject_todo: i64,
     structured_output: i64,
@@ -315,99 +318,9 @@ struct FrontendBuildPlan {
 }
 
 fn build_plan_of(request_scope: RequestScope) -> FrontendBuildPlan {
-    return unsafe { *(*request_scope.records).build_plan }
-}
-
-fn state_set_trace_memory(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.trace_memory = value
-    unsafe { *address = record }
-}
-
-fn state_set_reject_todo(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.reject_todo = value
-    unsafe { *address = record }
-}
-
-fn state_set_structured_output(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.structured_output = value
-    unsafe { *address = record }
-}
-
-fn state_set_check_only(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.check_only = value
-    unsafe { *address = record }
-}
-
-fn state_set_json_diagnostics(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.json_diagnostics = value
-    unsafe { *address = record }
-}
-
-fn state_set_syntax_dump(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.syntax_dump = value
-    unsafe { *address = record }
-}
-
-fn state_set_emit_kir_locs(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.emit_kir_locs = value
-    unsafe { *address = record }
-}
-
-fn state_set_emit_cgu_sources(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.emit_cgu_sources = value
-    unsafe { *address = record }
-}
-
-fn state_set_snapshot_schema(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.snapshot_schema = value
-    unsafe { *address = record }
-}
-
-fn state_set_emit_lints(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.emit_lints = value
-    unsafe { *address = record }
-}
-
-fn state_set_collect_bmeta_cleanup(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.collect_bmeta_cleanup = value
-    unsafe { *address = record }
-}
-
-fn state_set_omit_frontend_body_kir(request_scope: RequestScope, value: i64, managed: bool) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.omit_frontend_body_kir = value
-    record.managed_hir = managed
-    unsafe { *address = record }
-}
-
-fn state_set_agent_test(request_scope: RequestScope, value: i64) {
-    let address = unsafe { (*request_scope.records).build_plan }
-    let mut record = unsafe { *address }
-    record.agent_test = value
-    unsafe { *address = record }
+    let mut plan = unsafe { (*request_scope.records).build_plan }
+    if request_scope.materializing { plan.emit_kir_locs = 1 }
+    return plan
 }
 
 struct FrontendOutputJournal {
@@ -2201,15 +2114,15 @@ fn pair_index_find(index: i64, first: i64, second: i64) -> i64 {
 }
 
 fn st_new(running_tests: bool) -> FrontendOwners {
-    return st_new_with_todos(running_tests, None)
+    return st_open(frontend_plan(running_tests), None)
 }
 
-fn st_new_with_todos(running_tests: bool, todos: Option[DomainVec[TestTodoCase]]) -> FrontendOwners {
+fn frontend_plan(running_tests: bool) -> FrontendBuildPlan {
     let mode = unsafe { keel_env_get("KEEL_KIR_LOCS") }
     let kir_locs = if mode == "1" || mode == "3" { 1 } else { 0 }
-    let build_plan_raw = unsafe { calloc(1, sizeof[FrontendBuildPlan]()) }
-    let build_plan = unsafe { ptr.from_addr[*mut FrontendBuildPlan](builtin.lossy_to[usize](build_plan_raw)) }
-    unsafe { *build_plan = FrontendBuildPlan {
+    let ci = unsafe { keel_env_get("CI") }
+    return FrontendBuildPlan {
+        ci_contracts: ci != "" && ci != "false" && ci != "0",
         trace_memory: 0,
         reject_todo: 0,
         structured_output: 0,
@@ -2224,7 +2137,10 @@ fn st_new_with_todos(running_tests: bool, todos: Option[DomainVec[TestTodoCase]]
         omit_frontend_body_kir: 0,
         running_tests: if running_tests { 1 } else { 0 },
         agent_test: 0,
-    } }
+    }
+}
+
+fn st_open(build_plan: FrontendBuildPlan, todos: Option[DomainVec[TestTodoCase]]) -> FrontendOwners {
     let output_journal_raw = unsafe { calloc(1, sizeof[FrontendOutputJournal]()) }
     let output_journal = unsafe { ptr.from_addr[*mut FrontendOutputJournal](builtin.lossy_to[usize](output_journal_raw)) }
     unsafe { *output_journal = FrontendOutputJournal {
@@ -2808,7 +2724,6 @@ fn st_free(st: FrontendOwners) {
     unsafe { free(builtin.lossy_to[i64](builtin.addr(report_scope.diags))) }
     unsafe { free(builtin.lossy_to[i64](builtin.addr(st.report_scope.records))) }
     let request_scope = unsafe { *st.request_scope.records }
-    unsafe { free(builtin.lossy_to[i64](builtin.addr(request_scope.build_plan))) }
     unsafe { free(builtin.lossy_to[i64](builtin.addr(request_scope.cache_transaction))) }
     unsafe { free(builtin.lossy_to[i64](builtin.addr(request_scope.session))) }
     unsafe { free(builtin.lossy_to[i64](builtin.addr(st.request_scope.records))) }

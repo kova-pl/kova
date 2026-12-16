@@ -218,12 +218,13 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
             host_reset_loaded_sources(project)
             frontend_arena.destroy()
             let mut ok = compiled
-            let mut verifier = st_new(false)
+            let mut verify_plan = frontend_plan(false)
+            verify_plan.json_diagnostics = flag(opts.json_diagnostics)
+            if let Some(plan) = plans.get(0) { verify_plan.trace_memory = flag(plan.trace_memory) }
+            let mut verifier = st_open(verify_plan, None)
             defer st_free(verifier)
             st_set_check_diagnostics(verifier.report_scope, Some(diagnosed))
-            state_set_json_diagnostics(verifier.request_scope, flag(opts.json_diagnostics))
             if let Some(plan) = plans.get(0) {
-                state_set_trace_memory(verifier.request_scope, flag(plan.trace_memory))
                 stage_mem_mark(plan.trace_memory, "frontend_released")
                 let verified = stage1_verify_check_plan(verifier.input_scope, verifier.decl_scope, verifier.frame_scope, verifier.emit_scope, verifier.report_scope, verifier.request_scope, plan, input)
                 ok = ok && verified
@@ -260,52 +261,54 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions, timings: i
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
                  cache_open: i64, patch_diagnostics: i64, check_result_only: bool,
                  todos: Option[DomainVec[TestTodoCase]]) -> FrontCompileResult {
-    let mut st: FrontendOwners = st_new_with_todos(testing, todos)
-    defer st_free(st)
-    state_set_agent_test(st.request_scope, flag(testing && unsafe { keel_env_get(AGENT_TEST_DIAGNOSTICS_ENV) } != "" &&
-        unsafe { keel_env_get("KEEL_TEST_JSON") } != "1"))
-    if opts.check_without_kir || opts.emit_sema_json {
-        st_set_hir_frontend_bodies(st.request_scope, Some(DomainVec[HirFrontendBody].new()))
-    }
+    let mut plan = frontend_plan(testing)
+    let patching = cache_open != 0 && unsafe { host_frontend_mode(opts.frontend) } == 2
+    plan.agent_test = flag(testing && unsafe { keel_env_get(AGENT_TEST_DIAGNOSTICS_ENV) } != "" &&
+        unsafe { keel_env_get("KEEL_TEST_JSON") } != "1")
     if opts.check_without_kir && opts.analysis_path == "" {
         // The check verifier needs source anchors, while CGU body hashes are
         // consumed by the frontend cache and code generator.
-        if opts.capture_pir.is_none() { state_set_emit_cgu_sources(st.request_scope, flag(false)) }
+        if opts.capture_pir.is_none() { plan.emit_cgu_sources = 0 }
         // A strict Direct PIR object cannot fall back to the LLVM form
         // scanner. Covered bodies can use the same typed-only path as check.
         let typed_only = opts.capture_pir.is_none() || (opts.backend == "direct-strict" && opts.emit_obj)
-        state_set_omit_frontend_body_kir(st.request_scope, flag(typed_only && opts.header_path == "" && !opts.emit_sema_json), opts.typed_sink.is_some())
+        plan.omit_frontend_body_kir = flag(typed_only && opts.header_path == "" && !opts.emit_sema_json)
+        plan.managed_hir = opts.typed_sink.is_some()
+    }
+    plan.collect_bmeta_cleanup = flag(opts.emit_bmeta || opts.analysis_path != "" || cache_open != 0 ||
+        (plan.emit_cgu_sources != 0) || opts.wasm_chunks == "layered" || opts.wasm_trace)
+    plan.trace_memory = flag((unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1")
+    if opts.emit_sema_json {
+        plan.structured_output = 1
+        plan.json_diagnostics = 1
+    }
+    if opts.json_diagnostics || patching { plan.json_diagnostics = 1 }
+    if opts.dump_ast { plan.syntax_dump = 1 }
+    plan.reject_todo = flag(opts.reject_todo)
+    let mut st = st_open(plan, todos)
+    defer st_free(st)
+    if opts.check_without_kir || opts.emit_sema_json {
+        st_set_hir_frontend_bodies(st.request_scope, Some(DomainVec[HirFrontendBody].new()))
     }
     if opts.capture_pir.is_some() || opts.typed_sink.is_some() {
         st_set_kpir_read_capture(st.request_scope, Some(KpirReadCapture {
             rows: DomainVec[KpirDeclarationRead].new(), seen: DomainSet[String].create(), digests: DomainMap[String, PirDigest].create(),
         }))
     }
-    state_set_collect_bmeta_cleanup(st.request_scope, flag(opts.emit_bmeta || opts.analysis_path != "" || cache_open != 0 ||
-        (build_plan_of(st.request_scope).emit_cgu_sources != 0) || opts.wasm_chunks == "layered" || opts.wasm_trace))
-    state_set_trace_memory(st.request_scope, flag((unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"))
     stage_mem_mark((build_plan_of(st.request_scope).trace_memory != 0), "frontend_start")
     st_set_std_sdk(st.request_scope, host_std_sdk_open(opts.std_sdk))
     if st_std_sdk(st.request_scope).is_some() { st_set_std_sdk_entries(st.request_scope, Some(DomainVec[HpbStdSdkEntry].new())) }
     defer { if let Some(entries) = st_std_sdk_entries(st.request_scope) { entries.drop() } }
-    state_set_reject_todo(st.request_scope, flag(opts.reject_todo))
     if opts.warn_serial_suspend { st_set_serial_perf(st.request_scope, Some(serial_perf(false))) }
     st_set_check_diagnostics(st.report_scope, opts.check_diagnostics)
     st_set_frontend(st.request_scope, opts.frontend)
     let retain_locations = build_plan_of(st.request_scope).emit_kir_locs != 0
-    let patching = cache_open != 0 && unsafe { host_frontend_mode(opts.frontend) } == 2
     state_set_frontend_caching(st.request_scope, cache_open)
     configure_annotation_target_triple(st.decl_scope, st.frame_scope, opts.target)
     let starts: i64 = ivec_new()
     if !str_eq(opts.analysis_path, "") {
         state_set_analysis_site_index(st.report_scope, sym_index_new())
     }
-    if opts.emit_sema_json {
-        state_set_structured_output(st.request_scope, 1)
-        state_set_json_diagnostics(st.request_scope, 1)
-    }
-    if opts.json_diagnostics || patching { state_set_json_diagnostics(st.request_scope, 1) }
-    if opts.dump_ast { state_set_syntax_dump(st.request_scope, 1) }
     let mut kir: String = ""
     let mut check_succeeded: bool = false
     let loaded = load_program(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, in_path, starts, project)
@@ -1086,9 +1089,10 @@ fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, in
         })
     }
     return status catch message {
-        let diagnostics = st_new(false)
+        let mut diagnostics_plan = frontend_plan(false)
+        diagnostics_plan.json_diagnostics = flag(opts.json_diagnostics)
+        let diagnostics = st_open(diagnostics_plan, None)
         defer st_free(diagnostics)
-        state_set_json_diagnostics(diagnostics.request_scope, flag(opts.json_diagnostics))
         report_error(diagnostics.report_scope, diagnostics.request_scope, "E0916", input, 1, 1, message)
         if opts.json_diagnostics { stage1_write_diagnostics(opts, diagnostic_json(diagnostics.input_scope, diagnostics.decl_scope, diagnostics.frame_scope, diagnostics.report_scope, diagnostics.request_scope, input)) }
         return 1
@@ -1179,9 +1183,10 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
     if cache_mode != 0 || opts.wasm_chunks == "layered" || opts.wasm_trace {
         let verify_arena = ArenaMgr.create(ByteSize.b(9223372036854775807))
         let verified = with (mem: verify_arena) {
-            let verification = st_new(false)
+            let mut verification_plan = frontend_plan(false)
+            verification_plan.json_diagnostics = flag(opts.json_diagnostics)
+            let verification = st_open(verification_plan, None)
             defer st_free(verification)
-            state_set_json_diagnostics(verification.request_scope, flag(opts.json_diagnostics))
             // A patch can introduce suspension in a callee whose caller was reused.
             if !stage1_verify_emitted_kir(verification.report_scope, verification.request_scope, kir, input, stage1_verify_lowering(opts, testing)) ||
                 (cache_mode != 0 && !kir_verify_suspend_borrows(verification.input_scope, verification.decl_scope, verification.frame_scope, verification.emit_scope, verification.report_scope, verification.request_scope, kir, input)) {
@@ -1509,9 +1514,10 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
 fn stage1_check_analysis_with_sink(input: String, project: i64, target: String, filter: String,
     path: String, sink: Option[fn(String) -> i64]) -> String {
     let mut triple = target
-    let st = st_new(false)
+    let mut st_plan = frontend_plan(false)
+    st_plan.json_diagnostics = 1
+    let st = st_open(st_plan, None)
     defer st_free(st)
-    state_set_json_diagnostics(st.request_scope, 1)
     if !str_eq(triple, "") && !wasm_target(triple) {
         if unsafe { keel_llvm_bridge_is_host_target(triple) } == 0 {
             report_error(st.report_scope, st.request_scope, "E0917", input, 1, 1, "unsupported target '" + triple + "'")
@@ -1574,12 +1580,13 @@ fn stage1_verify_split_sources(request: HwsVerifyRequest) -> String {
         let _added = host_overlay_insert(overlay, file.path, file.text)
     }
 
-    let st: FrontendOwners = st_new(false)
+    let mut st_plan = frontend_plan(false)
+    st_plan.structured_output = 1
+    st_plan.json_diagnostics = 1
+    let st: FrontendOwners = st_open(st_plan, None)
     defer st_free(st)
     configure_annotation_target_triple(st.decl_scope, st.frame_scope, target)
     state_set_overlay_handle(st.input_scope, overlay)
-    state_set_structured_output(st.request_scope, 1)
-    state_set_json_diagnostics(st.request_scope, 1)
     let starts: i64 = ivec_new()
     let mut kir: String = ""
     if load_program(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, entry_path, starts, project) && error_count(st.report_scope) == 0 {

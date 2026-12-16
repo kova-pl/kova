@@ -253,16 +253,15 @@ fn compile_program_to_kir(input_scope: InputScope, decl_scope: DeclScope, frame_
     return result.kir
 }
 
-fn compile_program(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, starts: i64, timings: i64, check_result_only: bool,
+fn compile_program(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, incoming: RequestScope, starts: i64, timings: i64, check_result_only: bool,
                    build_timings: Option[HostBuildTimings], check: Option[KirCheckOutput]) -> FrontCompileResult {
+    let request_scope = RequestScope { records: incoming.records, materializing: true }
     defer stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "compile_program_to_kir")
     if let Some(output) = check {
         if output.retain { st_set_kir_check_lines(emit_scope, Some(output.body)) }
         state_set_kir_buf(emit_scope, 0)
         if timings != 0 { ivec_set(timings, 15, 1) }
     }
-    // Materialization keeps source anchors for verification and diagnostics.
-    state_set_emit_kir_locs(request_scope, 1)
     if build_plan_of(request_scope).structured_output != 0 && build_plan_of(request_scope).check_only == 0 {
         // The line sink has no buffer handle. Nested expression captures
         // still have handles and attach their facts with the enclosing form.
@@ -848,13 +847,15 @@ fn stage1_analyze_project(entry_path: String, project: i64, overlay_handle: i64,
                           include_kir_paths: bool, lint_output: Option[DriverLintAnalysisOutput]) -> String {
     let want_lints = include_lints % 2 != 0
     let is_check_only = (include_lints / 2) % 2 != 0
-    let mut st: FrontendOwners = st_new(false)
+    let mut st_plan = frontend_plan(false)
+    st_plan.check_only = flag(is_check_only)
+    st_plan.structured_output = flag(!is_check_only || want_lints)
+    st_plan.json_diagnostics = 1
+    st_plan.snapshot_schema = 2
+    st_plan.emit_kir_locs = flag(include_kir_paths || include_lints == 5 || include_lints == 13)
+    let mut st: FrontendOwners = st_open(st_plan, None)
     defer st_free(st)
-    state_set_check_only(st.request_scope, flag(is_check_only))
-    state_set_structured_output(st.request_scope, flag(!is_check_only || want_lints))
-    state_set_json_diagnostics(st.request_scope, 1)
     state_set_overlay_handle(st.input_scope, overlay_handle)
-    state_set_snapshot_schema(st.request_scope, 2)
     if want_lints { hir_lint_enable(st.report_scope, st.request_scope) }
     if include_lints == 5 || include_lints == 13 {
         state_set_lint_package_unit(st.report_scope, flag(true))
@@ -863,7 +864,6 @@ fn stage1_analyze_project(entry_path: String, project: i64, overlay_handle: i64,
     }
     if include_lints == 13 { state_set_perf_lint_sites(st.report_scope, ivec_new()) }
     // Backend snapshots use the same loader source identities as the compiled KIR.
-    state_set_emit_kir_locs(st.request_scope, flag(include_kir_paths || want_lints && (lint_state_of(st.report_scope).lint_package_unit != 0)))
     let starts: i64 = ivec_new()
     if load_program(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, entry_path, starts, project) {
         if let Some(output) = lint_output {
