@@ -1,0 +1,126 @@
+// Differential oracle for the five-string/eight-integer reference layout.
+// Run the native executable with --bench for alternating wall-clock samples.
+package kova_stage1
+import stage1.runtime_abi
+import stage1.lint.reference_usage
+
+fn ref_row(refs: i64, strings: i64, file: String, target: String, kind: String, offset: i64) {
+    for i in 0..8 { let _ = ivec_push(refs, if i == 4 { offset } else { -1 }) }
+    let _ = svec_push(strings, "ref")
+    let _ = svec_push(strings, file)
+    let _ = svec_push(strings, target)
+    let _ = svec_push(strings, "name")
+    let _ = svec_push(strings, kind)
+}
+
+fn scan_local(refs: i64, strings: i64, file: String, offset: i64) -> bool {
+    for row in 0..(ivec_len(refs) / 8) {
+        if ivec_get(refs, row * 8 + 4) == offset && str_eq(svec_get(strings, row * 5 + 2), file) &&
+            str_eq(svec_get(strings, row * 5 + 4), "local") { return true }
+    }
+    return false
+}
+
+fn scan_import(refs: i64, strings: i64, file: String, resolved: String) -> bool {
+    if str_eq(resolved, "") { return false }
+    for row in 0..(ivec_len(refs) / 8) {
+        let mut suffix = svec_get(strings, row * 5 + 2)
+        while str_starts_with(suffix, "../") { suffix = str_slice(suffix, 3, str_len(suffix)) }
+        if str_len(suffix) > 0 && str_eq(svec_get(strings, row * 5 + 1), file) &&
+            lint_import_path_matches(resolved, suffix) { return true }
+    }
+    return false
+}
+
+fn verify_usage() {
+    let refs = ivec_new()
+    let strings = svec_new()
+    let empty = lint_reference_usage(refs, strings)
+    defer lint_reference_release(empty)
+    ref_row(refs, strings, "a", "../../app/pkg/f.kova", "local", 42)
+    ref_row(refs, strings, "a", "app/pkg/f.kova", "fn", 42)
+    ref_row(refs, strings, "b", "app/pkg/f.kova", "variant", 43)
+    ref_row(refs, strings, "b", "../", "fn", 1)
+    ref_row(refs, strings, "a", "", "fn", 0)
+    ref_row(refs, strings, "c", "dir/中.kova", "local", 42)
+    ref_row(refs, strings, "c", "dir/中.kova", "local", 42)
+    let used = lint_reference_usage(refs, strings)
+    defer lint_reference_release(used)
+    assert(!lint_import_used(empty, "a", "app/pkg/f.kova"))
+    assert(!lint_local_used(empty, "dir/中.kova", 42))
+    assert(lint_import_used(used, "a", "/root/app/pkg/pkg.kova"))
+    assert(lint_import_used(used, "a", "pkg/pkg.kova"))
+    assert(lint_import_used(used, "a", "/root/app/pkg/f.kova"))
+    assert(!lint_import_used(used, "a", "/root/wrongapp/pkg/f.kova"))
+    assert(!lint_import_used(used, "a", "dir/中.kova"))
+    assert(!lint_import_used(used, "c", "app/pkg/pkg.kova"))
+    assert(!lint_local_used(used, "app/pkg/f.kova", 42))
+    assert(lint_local_used(used, "../../app/pkg/f.kova", 42))
+    assert(used.targets.index_get("a").len() == 1)
+    for file in ["a", "b", "c", "d", ""] {
+        for target in ["", "app/pkg/f.kova", "pkg/pkg.kova", "/app/pkg/f.kova",
+                       "../../app/pkg/f.kova", "app/other.kova", "dir/中.kova", "/dir/dir.kova"] {
+            assert(lint_import_used(used, file, target) == scan_import(refs, strings, file, target))
+            for offset in 0..45 {
+                assert(lint_local_used(used, target, offset) == scan_local(refs, strings, target, offset))
+            }
+        }
+    }
+}
+
+fn time_scans(refs: i64, strings: i64) -> i64 {
+    let start = unsafe { keel_monotonic_now_ns() }
+    let mut hits = 0
+    for i in 0..128 {
+        let file = f"source/{i}.kova"
+        if scan_import(refs, strings, file, "pkg/pkg.kova") { hits += 1 }
+        if scan_import(refs, strings, file, "missing") { hits += 1 }
+        if scan_local(refs, strings, file, 0) { hits += 1 }
+        if scan_local(refs, strings, file, -1) { hits += 1 }
+    }
+    assert_eq(hits, 256)
+    return unsafe { keel_monotonic_now_ns() } - start
+}
+
+fn time_index(refs: i64, strings: i64) -> i64 {
+    let start = unsafe { keel_monotonic_now_ns() }
+    let used = lint_reference_usage(refs, strings)
+    let mut hits = 0
+    for i in 0..128 {
+        let file = f"source/{i}.kova"
+        if lint_import_used(used, file, "pkg/pkg.kova") { hits += 1 }
+        if lint_import_used(used, file, "missing") { hits += 1 }
+        if lint_local_used(used, file, 0) { hits += 1 }
+        if lint_local_used(used, file, -1) { hits += 1 }
+    }
+    lint_reference_release(used)
+    assert_eq(hits, 256)
+    return unsafe { keel_monotonic_now_ns() } - start
+}
+
+fn main() {
+    verify_usage()
+    if unsafe { keel_argc() } < 2 { return }
+    if unsafe { keel_argv(1) } != "--bench" { return }
+    let refs = ivec_new()
+    let strings = svec_new()
+    for i in 0..128 {
+        let file = f"source/{i}.kova"
+        for j in 0..64 {
+            ref_row(refs, strings, file, file, "local", j)
+            ref_row(refs, strings, file, "pkg/child.kova", "fn", j)
+        }
+    }
+    for i in 0..11 {
+        let mut before = 0
+        let mut after = 0
+        if i % 2 == 0 {
+            before = time_scans(refs, strings)
+            after = time_index(refs, strings)
+        } else {
+            after = time_index(refs, strings)
+            before = time_scans(refs, strings)
+        }
+        println(f"{i} {before} {after}")
+    }
+}

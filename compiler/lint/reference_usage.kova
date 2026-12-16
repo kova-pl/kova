@@ -1,0 +1,96 @@
+package kova_stage1
+
+import stage1.runtime_abi
+import stage1.storage.map.{DomainMap, DomainSet}
+
+// Borrow the current snapshot's text only for this lint collection. Imports
+// match references originating in the file, while locals are looked up by
+// declaration file and byte offset. Dead-code counts include nonlocals too.
+struct LintReferenceUsage {
+    targets: DomainMap[String, DomainSet[String]],
+    locals: DomainMap[String, DomainSet[i64]],
+}
+
+fn lint_reference_usage(references: i64, strings: i64) -> LintReferenceUsage {
+    let usage = LintReferenceUsage {
+        targets: DomainMap[String, DomainSet[String]].new(),
+        locals: DomainMap[String, DomainSet[i64]].new(),
+    }
+    // record_reference writes eight integers and five strings per reference.
+    for row in 0..(ivec_len(references) / 8) {
+        let file = svec_get(strings, row * 5 + 1)
+        let target = svec_get(strings, row * 5 + 2)
+        if str_eq(svec_get(strings, row * 5 + 4), "local") {
+            let known = usage.locals.get(target)
+            let offsets = known ?? { DomainSet[i64].new() }
+            if known.is_none() { let _ = usage.locals.insert(target, offsets) }
+            let _ = offsets.insert(ivec_get(references, row * 8 + 4))
+        }
+        let mut suffix = target
+        while str_starts_with(suffix, "../") { suffix = str_slice(suffix, 3, str_len(suffix)) }
+        if str_len(suffix) > 0 {
+            let known = usage.targets.get(file)
+            let paths = known ?? { DomainSet[String].new() }
+            if known.is_none() { let _ = usage.targets.insert(file, paths) }
+            let _ = paths.insert(suffix)
+        }
+    }
+    return usage
+}
+
+fn lint_reference_release(usage: LintReferenceUsage) {
+    for item in usage.targets { item.value.drop() }
+    for item in usage.locals { item.value.drop() }
+    let targets = usage.targets
+    let locals = usage.locals
+    targets.drop()
+    locals.drop()
+}
+
+fn lint_local_used(usage: LintReferenceUsage, file: String, offset: i64) -> bool {
+    let Some(offsets) = usage.locals.get(file) else { return false }
+    return offsets.contains(offset)
+}
+
+fn lint_import_used(usage: LintReferenceUsage, file: String, resolved: String) -> bool {
+    if str_eq(resolved, "") { return false }
+    let Some(paths) = usage.targets.get(file) else { return false }
+    if paths.contains(resolved) { return true }
+    for suffix in paths {
+        if lint_import_path_matches(resolved, suffix) { return true }
+    }
+    return false
+}
+
+fn lint_import_path_matches(resolved: String, suffix: String) -> bool {
+    if str_eq(resolved, suffix) { return true }
+    if lint_package_root(resolved) && lint_same_directory(resolved, suffix) { return true }
+    if str_len(suffix) + 1 > str_len(resolved) { return false }
+    if !lint_ends_with(resolved, suffix) { return false }
+    return str_at(resolved, str_len(resolved) - str_len(suffix) - 1) == 47
+}
+
+fn lint_package_root(path: String) -> bool {
+    return str_eq(path_stem(path), host_path_basename(host_path_dirname(path)))
+}
+
+fn lint_same_directory(left: String, right: String) -> bool {
+    let mut left_dir: String = host_path_dirname(left)
+    let mut right_dir: String = host_path_dirname(right)
+    if str_starts_with(left_dir, "/") { left_dir = str_slice(left_dir, 1, str_len(left_dir)) }
+    if str_starts_with(right_dir, "/") { right_dir = str_slice(right_dir, 1, str_len(right_dir)) }
+    if str_eq(left_dir, right_dir) { return true }
+    return lint_directory_suffix(left_dir, right_dir) || lint_directory_suffix(right_dir, left_dir)
+}
+
+fn lint_directory_suffix(outer: String, inner: String) -> bool {
+    if str_len(inner) == 0 || str_len(outer) <= str_len(inner) { return false }
+    if !lint_ends_with(outer, inner) { return false }
+    let separator: i64 = str_at(outer, str_len(outer) - str_len(inner) - 1)
+    return separator == 47 || separator == 92
+}
+
+fn lint_ends_with(s: String, suffix: String) -> bool {
+    if str_len(suffix) > str_len(s) { return false }
+    return str_eq(str_slice(s, str_len(s) - str_len(suffix), str_len(s)), suffix)
+}

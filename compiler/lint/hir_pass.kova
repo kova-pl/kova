@@ -2,6 +2,7 @@ package kova_stage1
 
 import state
 import lint.registry
+import lint.reference_usage
 import runtime_abi
 import driver_tool_inputs
 import driver_diag_explain
@@ -134,72 +135,6 @@ fn lint_reference_target_count(input_scope: InputScope, report_scope: ReportScop
     return ivec_get(analysis_index_of(report_scope).snapshot_ref_target_hits, slot)
 }
 
-fn lint_local_used(input_scope: InputScope, report_scope: ReportScope, target: i64) -> bool {
-    if target < 0 { return false }
-    let target_file: String = svec_get(token_buffer_of(input_scope).tok_files, target)
-    let target_offset: i64 = token_offset(input_scope, report_scope, target)
-    let mut i: i64 = 0
-    while i < ivec_len(analysis_index_of(report_scope).snapshot_references) {
-        if ivec_get(analysis_index_of(report_scope).snapshot_references, i + 4) == target_offset &&
-            str_eq(svec_get(analysis_index_of(report_scope).snapshot_reference_strings, i / 8 * 5 + 2), target_file) &&
-            str_eq(svec_get(analysis_index_of(report_scope).snapshot_reference_strings, i / 8 * 5 + 4), "local") {
-            return true
-        }
-        i += 8
-    }
-    return false
-}
-
-fn lint_import_used(domain: FrontendAnalysisIndex, file: String, resolved: String) -> bool {
-    if str_eq(resolved, "") { return false }
-    let mut i: i64 = 0
-    while i < ivec_len(domain.snapshot_references) {
-        let strings: i64 = i / 8 * 5
-        let target_file: String = svec_get(domain.snapshot_reference_strings, strings + 2)
-        let mut suffix: String = target_file
-        while str_starts_with(suffix, "../") { suffix = str_slice(suffix, 3, str_len(suffix)) }
-        if str_len(suffix) > 0 && str_eq(svec_get(domain.snapshot_reference_strings, strings + 1), file) &&
-            lint_import_path_matches(resolved, suffix) {
-            return true
-        }
-        i += 8
-    }
-    return false
-}
-
-fn lint_import_path_matches(resolved: String, suffix: String) -> bool {
-    if str_eq(resolved, suffix) { return true }
-    if lint_package_root(resolved) && lint_same_directory(resolved, suffix) { return true }
-    if str_len(suffix) + 1 > str_len(resolved) { return false }
-    if !lint_ends_with(resolved, suffix) { return false }
-    return str_at(resolved, str_len(resolved) - str_len(suffix) - 1) == 47
-}
-
-fn lint_package_root(path: String) -> bool {
-    return str_eq(path_stem(path), host_path_basename(host_path_dirname(path)))
-}
-
-fn lint_same_directory(left: String, right: String) -> bool {
-    let mut left_dir: String = host_path_dirname(left)
-    let mut right_dir: String = host_path_dirname(right)
-    if str_starts_with(left_dir, "/") { left_dir = str_slice(left_dir, 1, str_len(left_dir)) }
-    if str_starts_with(right_dir, "/") { right_dir = str_slice(right_dir, 1, str_len(right_dir)) }
-    if str_eq(left_dir, right_dir) { return true }
-    return lint_directory_suffix(left_dir, right_dir) || lint_directory_suffix(right_dir, left_dir)
-}
-
-fn lint_directory_suffix(outer: String, inner: String) -> bool {
-    if str_len(inner) == 0 || str_len(outer) <= str_len(inner) { return false }
-    if !lint_ends_with(outer, inner) { return false }
-    let separator: i64 = str_at(outer, str_len(outer) - str_len(inner) - 1)
-    return separator == 47 || separator == 92
-}
-
-fn lint_ends_with(s: String, suffix: String) -> bool {
-    if str_len(suffix) > str_len(s) { return false }
-    return str_eq(str_slice(s, str_len(s) - str_len(suffix), str_len(s)), suffix)
-}
-
 fn lint_bundled_file(input_scope: InputScope, pos: i64, file: String) -> bool {
     let module = token_package(source_snapshot_of(input_scope), pos)
     let package = package_name(input_scope, pos)
@@ -238,7 +173,7 @@ fn lint_shadowed(domain: FrontendAnalysisIndex, index: i64) -> bool {
     return false
 }
 
-fn lint_unused_imports(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+fn lint_unused_imports(usage: LintReferenceUsage, input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
     let mut f: i64 = 0
     while f < svec_len(analysis_index_of(report_scope).snapshot_files) {
         let file: String = svec_get(analysis_index_of(report_scope).snapshot_files, f)
@@ -249,13 +184,12 @@ fn lint_unused_imports(input_scope: InputScope, decl_scope: DeclScope, frame_sco
             let positions: i64 = ivec_get(record, 3)
             let resolved: String = svec_get(ivec_get(record, 4), i)
             let start: i64 = ivec_get(positions, i * 2)
-            let used: bool = lint_import_used(analysis_index_of(report_scope), file, resolved)
             let path: String = svec_get(imports, i)
             if str_eq(resolved, "") || str_eq(path, "std.io") || str_eq(path, "std.build") {
                 i += 1
                 continue
             }
-            if !used {
+            if !lint_import_used(usage, file, resolved) {
                 let line: i64 = token_line(token_buffer_of(input_scope), start)
                 let col: i64 = ivec_get(token_buffer_of(input_scope).tok_cols, start)
                 let length: i64 = str_len(token_text(token_buffer_of(input_scope), start))
@@ -296,15 +230,14 @@ fn lint_name_in_file(input_scope: InputScope, file: String, name: String) -> boo
     return false
 }
 
-fn lint_unused_variables(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+fn lint_unused_variables(usage: LintReferenceUsage, input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
     let mut i: i64 = 0
     while i < ivec_len(analysis_index_of(report_scope).snapshot_locals) {
         let pos: i64 = ivec_get(analysis_index_of(report_scope).snapshot_locals, i)
         let name: String = svec_get(analysis_index_of(report_scope).snapshot_local_strings, i / 4 * 2)
         let offset: i64 = token_offset(input_scope, report_scope, pos)
-        if !str_eq(name, "_") && !str_starts_with(name, "_") && !lint_local_used(input_scope, report_scope, pos) {
-            let mut file: String = ""
-            if pos >= 0 { file = svec_get(token_buffer_of(input_scope).tok_files, pos) }
+        let file = if pos >= 0 { svec_get(token_buffer_of(input_scope).tok_files, pos) } else { "" }
+        if !str_eq(name, "_") && !str_starts_with(name, "_") && (pos < 0 || !lint_local_used(usage, file, offset)) {
             let line: i64 = token_line(token_buffer_of(input_scope), pos)
             let col: i64 = ivec_get(token_buffer_of(input_scope).tok_cols, pos)
             let length: i64 = str_len(name)
@@ -494,8 +427,11 @@ fn hir_lint_enable(report_scope: ReportScope, request_scope: RequestScope) {
 
 fn hir_lint_collect(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
     if build_plan_of(request_scope).emit_lints == 0 { return }
-    lint_unused_imports(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
-    lint_unused_variables(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output)
+    let domain = analysis_index_of(report_scope)
+    let usage = lint_reference_usage(domain.snapshot_references, domain.snapshot_reference_strings)
+    lint_unused_imports(usage, input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_unused_variables(usage, input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output)
+    lint_reference_release(usage)
     lint_dead_code(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
     if let Some(findings) = st_hir_lint_findings(report_scope) {
         for finding in findings { output.push(finding) }
