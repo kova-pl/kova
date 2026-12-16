@@ -23,6 +23,8 @@ import kir_verify_borrow.{stage1_open_pir_source}
 import stage1.pir.pir_verify_scc.{pir_effect_index}
 
 import snapshot_body
+import stage1.hir_facts.function_snapshot.{HirSourceAnchor, snapshot_function_facts}
+import stage1.hir_facts.fact_contract.{FnEffectCostFact}
 
 const AGENT_TRACE_ENV: String = "KOVA_INTERNAL_AGENT_TRACE"
 
@@ -87,8 +89,35 @@ fn snapshot_body_keys(body: SnapshotBody) {
     }
 }
 
+fn snapshot_cfg_anchor(site: HirSourceAnchor) -> String {
+    if site.line <= 0 { return "null" }
+    return "{\"file\":" + bmeta_quote(site.file) + ",\"line\":" + i64_text(site.line) +
+        ",\"column\":" + i64_text(site.column) + "}"
+}
+
+// Only complete body snapshots expose source flow. Missing masks are unknown,
+// independent of PIR effect resolution and the availability of other bodies.
+fn snapshot_function_cfg(frame_scope: FrameScope, report_scope: ReportScope) -> String {
+    let rows = svec_new()
+    for effect in st_effect_nodes(frame_scope) {
+        if let Some(body) = effect.source_body {
+            if snapshot_record(report_scope, body.declaration.file) == 0 { continue }
+            let facts = snapshot_function_facts(effect.source_body, FnEffectCostFact {})
+            let _row = svec_push(rows, "{\"package\":" + bmeta_quote(body.package_path) +
+                ",\"name\":" + bmeta_quote(body.name) + ",\"declaration\":" + snapshot_cfg_anchor(body.declaration) +
+                ",\"closure\":" + bmeta_bool(body.closure) + ",\"captures\":" + i64_text(body.captures) +
+                ",\"blocks\":" + i64_text(body.blocks) + ",\"edges\":" + i64_text(body.edges) +
+                ",\"reachable\":" + i64_text(body.reachable) + ",\"cleanup_sites\":" + i64_text(body.cleanup_sites) +
+                ",\"first_cleanup\":" + snapshot_cfg_anchor(body.first_cleanup) +
+                ",\"cleanup_gap\":" + bmeta_bool(body.gap) + ",\"first_gap\":" + snapshot_cfg_anchor(body.first_gap) +
+                ",\"explicit_cleanup_edges\":" + bmeta_fact_number(facts.cleanup.cleanup_edges) + "}")
+        }
+    }
+    return "[" + bmeta_join(rows, ",") + "]"
+}
+
 fn snapshot_body_facts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, syntax_only: bool) -> String {
-    let unavailable = ",\"body_facts_available\":false,\"call_graph\":[],\"context_uses\":[]," +
+    let unavailable = ",\"body_facts_available\":false,\"function_cfg\":[],\"call_graph\":[],\"context_uses\":[]," +
         "\"mgr_graph\":{\"nodes\":[],\"edges\":[]},\"inferred_effects\":[]"
     if error_count(report_scope) != 0 { return unavailable }
     if syntax_only { return unavailable + ",\"body_facts_unavailable_reason\":\"syntax-only\"" }
@@ -118,7 +147,7 @@ fn snapshot_body_facts(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     }
     defer effects.drop()
     if let Some(output) = st_hir_lint_findings(report_scope) { pir_lint_run(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pir, output) }
-    return ",\"body_facts_available\":true,\"call_graph\":[" + bmeta_join(body.calls, ",") +
+    return ",\"body_facts_available\":true,\"function_cfg\":" + snapshot_function_cfg(frame_scope, report_scope) + ",\"call_graph\":[" + bmeta_join(body.calls, ",") +
         "],\"context_uses\":[" + bmeta_join(body.context, ",") + "],\"mgr_graph\":{\"nodes\":[" +
         bmeta_join(body.nodes, ",") + "],\"edges\":[" + bmeta_join(body.edges, ",") +
         "]},\"inferred_effects\":" + body_effect_records(body, effects) +

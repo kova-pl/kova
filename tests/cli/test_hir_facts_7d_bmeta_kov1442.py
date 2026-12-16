@@ -226,6 +226,59 @@ pub fn dead_cleanup() -> Result[i64, i64] {
             "dead_cleanup": [0, None],
         })
 
+    def test_source_cfg_snapshot_tracks_closures_and_missing_coverage(self):
+        text = """\
+package snapshot_order
+pub fn render(bias: i64) -> i64 {
+    let adjust: fn(i64) -> i64 = |x: i64| {
+        defer { let _last = 2 }
+        return x + bias
+    }
+    let output = adjust(2)
+    defer { let _first = 1 }
+    return output
+}
+fn may_wait() {}
+pub fn partial() {
+    defer { let _last = 3 }
+    may_wait()
+}
+fn main() { assert_eq(render(4), 6) }
+"""
+        source = self.write("fixture.kova", text)
+        exported = {row[1]: row[4][5:7] for row in self.emit(source)["summary"]["semantic_facts"][3]}
+        self.assertEqual(exported, {"render": [1, None], "partial": [None, None]})
+
+        def snapshots():
+            document = json.loads(self.run_kova("check", source, "--emit-sema-json").stdout)
+            self.assertTrue(document["body_facts_available"])
+            return {row["name"].split(".")[-1]: row for row in document["function_cfg"]
+                    if row["package"] == "snapshot_order"}
+
+        rows = snapshots()
+        for name, line, cleanup, count in (("render", 2, 8, 0), ("render#closure1", 3, 4, 1)):
+            body = rows[name]
+            self.assertEqual(body["declaration"]["line"], line)
+            self.assertEqual(body["first_cleanup"]["line"], cleanup)
+            self.assertGreater(body["first_cleanup"]["column"], 0)
+            self.assertGreater(body["reachable"], 0)
+            self.assertLessEqual(body["reachable"], body["blocks"])
+            self.assertEqual(body["closure"], count > 0)
+            self.assertEqual(body["captures"], count)
+            self.assertEqual(body["explicit_cleanup_edges"], 1)
+            self.assertFalse(body["cleanup_gap"])
+        self.assertTrue(rows["partial"]["cleanup_gap"])
+        self.assertEqual(rows["partial"]["first_gap"]["line"], 14)
+        self.assertIsNone(rows["partial"]["explicit_cleanup_edges"])
+        source.write_text(text.replace("pub fn render", "fn unrelated() {}\npub fn render"))
+        moved = snapshots()
+        self.assertEqual(moved["render#closure1"]["name"], rows["render#closure1"]["name"])
+        self.assertEqual(moved["render#closure1"]["declaration"]["line"], 4)
+        source.write_text(text.replace("return output", "return missing_value"))
+        rejected = json.loads(self.run_kova("check", source, "--emit-sema-json", status=1).stdout)
+        self.assertFalse(rejected["body_facts_available"])
+        self.assertEqual(rejected["function_cfg"], [])
+
     def test_source_lowering_uses_storage_frame_and_partition_facts(self):
         self.compiler, std, env = stage_sdk(KOVA, self.root)
         self.env.update(env)
