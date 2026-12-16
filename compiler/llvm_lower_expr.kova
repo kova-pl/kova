@@ -820,6 +820,48 @@ fn lil_invoke(b: LilBody, at: i64) -> Result[LilValue, String] {
     return lil_load(b, slot)
 }
 
+// Descend the left spine without keeping a native lil_expr frame per
+// operator. Flat preorder KIR puts the left child immediately after the
+// form, head and operator atom. Validate the stride before walking back.
+// Never reassociate operands: each RHS still runs at its original step.
+fn lil_binary_spine(b: LilBody, root: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let mut at = root
+    let mut value = lil_void()
+    while true {
+        let op = try lil_word(m, at, 0)
+        if op == "|" && lil_head(m, at) == "bin" {
+            if let Some(rotated) = try lil_rotate_idiom(b, at) {
+                value = rotated
+                break
+            }
+        }
+        let left = try lil_required(m, at, 1)
+        if left != at + 3 { return Err("invalid binary operand layout") }
+        at = left
+        if !m.nodes.index_get(at).form { return Err("expected expression form") }
+        let head = lil_head(m, at)
+        if head != "bin" && head != "intop" {
+            value = try lil_expr(b, at)
+            break
+        }
+    }
+    while at > root {
+        if lil_dead(b) { return Ok(lil_void()) }
+        at -= 3
+        let op = try lil_word(m, at, 0)
+        if op == "&&" || op == "||" {
+            value = try lil_logic(b, at, op, value)
+        } else {
+            let right = try lil_operand(b, at, 2)
+            if lil_dead(b) { return Ok(lil_void()) }
+            if lil_head(m, at) == "intop" { value = try lil_intop(b, op, value, right) }
+            else { value = try lil_arithmetic(b, op, value, right) }
+        }
+    }
+    return Ok(value)
+}
+
 fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
     let m = b.module
     if at < 0 || at >= m.nodes.len() || !m.nodes.index_get(at).form { return Err("expected expression form") }
@@ -850,19 +892,7 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
     if head == "void" { return Ok(lil_void()) }
     if head == "var" { return lil_load(b, try lil_local(b, try lil_word(m, at, 0))) }
     if head == "un" { return lil_unary(b, at) }
-    if head == "bin" || head == "intop" {
-        let op = try lil_word(m, at, 0)
-        if head == "bin" && op == "|" {
-            if let Some(rotated) = try lil_rotate_idiom(b, at) { return Ok(rotated) }
-        }
-        let a = try lil_operand(b, at, 1)
-        if lil_dead(b) { return Ok(lil_void()) }
-        if op == "&&" || op == "||" { return lil_logic(b, at, op, a) }
-        let c = try lil_operand(b, at, 2)
-        if lil_dead(b) { return Ok(lil_void()) }
-        if head == "intop" { return lil_intop(b, op, a, c) }
-        return lil_arithmetic(b, op, a, c)
-    }
+    if head == "bin" || head == "intop" { return lil_binary_spine(b, at) }
     if head == "cast" { return lil_cast(b, try lil_operand(b, at, 1), try lil_type_arg(m, at, 0)) }
     if head == "bitcast" {
         let ty = try lil_type_arg(m, at, 0)

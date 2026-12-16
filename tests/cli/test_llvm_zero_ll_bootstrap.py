@@ -57,6 +57,37 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
         inputs = [line for line in log.splitlines() if line.startswith("kova llvm input: ")]
         self.assertCountEqual(inputs, [f"{PIR_MODULE} cgu={index}/{cgus}" for index in range(cgus)])
 
+    def test_debug_parallel_deep_left_operands(self):
+        # A Debug compiler used to recurse through lil_expr + lil_operand
+        # for every operator, exhausting an 8 MiB CGU worker stack.
+        source = self.directory / "left_spine.kova"
+        output = self.directory / ("spine.exe" if os.name == "nt" else "spine")
+        chain = "x" + " + x - 1" * 64
+        functions = "\n".join(f"fn deep{i}(x: i64) -> i64 {{ return {chain} }}" for i in range(8))
+        checks = "\n".join(f"    assert_eq(deep{i}(2), 66)" for i in range(8))
+        source.write_text(functions + """
+fn observe(n: i64) -> i64 { println(f"seen {n}"); return n }
+fn skipped() -> bool { println("unexpected"); return false }
+fn rotate(x: u64) -> u64 { return ((x << 8) | (x >> 56)) | 1 }
+fn main() -> i64 {
+""" + checks + """
+    assert_eq(observe(10) - observe(3) - observe(2), 5)
+    assert((true || skipped()) && true)
+    assert((false && skipped()) || true)
+    let n: i64 = 1
+    assert_eq(n.wrapping_add(3).wrapping_mul(2) - 1, 7)
+    assert(rotate(1) == 257)
+    return 0
+}
+""", encoding="utf-8")
+        env = dict(self.trace, KEEL_CGU_MODE="consistent-hash", KEEL_CGU_COUNT="4", KEEL_CGU_JOBS="3")
+        trace = self.command(self.compiler, "build", source, "--verify-llvm", "-O0", "-o", output,
+                             env=env, read=True)
+        self.assert_in_memory(trace, cgus=4)
+        self.assertEqual(self.command(output, read=True).splitlines(), ["seen 10", "seen 3", "seen 2"])
+        ir = self.command(self.compiler, "check", source, "--emit-llvm", "-O0", read=True)
+        self.assertIn("call i64 @llvm.fshl.i64", ir)
+
     def test_release_native_link_builds_a_module_in_memory(self):
         source = self.directory / "main.kova"
         source.write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
