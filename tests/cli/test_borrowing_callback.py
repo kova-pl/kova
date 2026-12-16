@@ -52,3 +52,14 @@ def test_callback_borrow_survives_indirect_call(kova):
     source = kova.source("reader.kova", SOURCE.replace("OPERATION", operation))
     run = kova.run("run", source, "--verify-llvm", "--sanitize=mem")
     assert run.stdout.decode().splitlines() == ["drop 2", "live 1", "drop 1"]
+
+
+@pytest.mark.parametrize("later", ["take(move item)", "take(item)"])
+def test_later_argument_cannot_invalidate_reader(kova, later):
+    operation = f"""let first = inspect
+    let n = first(item, {later})"""
+    source = kova.source("late.kova", SOURCE.replace("OPERATION", operation) + """
+fn inspect(value: Payload, _n: i64) -> i64 { return value.tag }
+""")
+    errors = kova.diagnostics(source)
+    assert "E0712" in {d["code"] for d in errors}, errors

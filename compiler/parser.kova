@@ -1968,18 +1968,37 @@ fn parse_runtime_stack_address(input_scope: InputScope, decl_scope: DeclScope, f
 // an existing owner but cannot take a unique argument or own a temporary.
 // Result parameters retain their existing observation obligation.
 const CALLBACK_PARAMETERS: i64 = -1
+const CALLBACK_ARGUMENT_LOAN: i64 = -3
+
+// Nested argument lists can introduce other loans. End only the callback
+// reads opened by this invocation. Preserve enclosing and returned views.
+fn finish_callback_arguments(frame_scope: FrameScope, base: i64) {
+    let mut loan = loan_facts_of(frame_scope).string_loans
+    while loan != base {
+        if ivec_get(loan, 2) == CALLBACK_ARGUMENT_LOAN { ivec_set(loan, 1, -2) }
+        loan = ivec_get(loan, 0)
+    }
+}
 
 fn callback_parameter_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64) -> i64 {
     if aggregate_kind(decl_scope, ty) == AGG_RESULT || !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) { return 8 }
     if explicit_move(input_scope, pos) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "fn(T) borrows this unique argument; remove move")
-    } else if operand_binding(frame_scope, value, true) < 0 && !projected_slice_slot(value) {
-        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "bind the unique argument before lending it to fn(T)")
+    } else {
+        let projected = projected_slice_slot(value)
+        let place = if projected { str_slice(value, operand_root_offset(value) + 12, str_len(value)) } else { value }
+        let owner = operand_binding(frame_scope, place, true)
+        if owner < 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "bind the unique argument before lending it to fn(T)")
+        } else {
+            record_slice_loan(input_scope, frame_scope, report_scope, request_scope, owner, pos, CALLBACK_ARGUMENT_LOAN)
+        }
     }
     return 1
 }
 
 fn parse_scoped_mut_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, operands: i64) -> String {
+    let previous_reads = loan_facts_of(frame_scope).string_loans
     let loans = loan_facts_of(frame_scope).receiver_loans
     let types = member_types(decl_scope, ty)
     let mask = scoped_mut_cb_mask(decl_scope, ty)
@@ -2024,6 +2043,7 @@ fn parse_scoped_mut_arguments(input_scope: InputScope, decl_scope: DeclScope, fr
         index += 1
         if !consume_kind(input_scope, frame_scope, 44) { break }
     }
+    finish_callback_arguments(frame_scope, previous_reads)
     state_set_receiver_loans(frame_scope, loans)
     let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, 41, "`)` after arguments")
     verify_callback_reads(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, reads, ivec_get(operands, 3))
@@ -3594,6 +3614,7 @@ fn capture_call_operand(input_scope: InputScope, decl_scope: DeclScope, frame_sc
 
 fn collect_effect_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, name: String, params: i64, moves: i64,
                             operands: i64, defer_numbers: bool, effect_param: i64, cold_field: bool, sent: i64) -> i64 {
+    let previous_reads = loan_facts_of(frame_scope).string_loans
     let loans = loan_facts_of(frame_scope).receiver_loans
     let arity: i64 = ivec_len(params)
     let mut argc: i64 = svec_len(ivec_get(operands, 0))
@@ -3638,6 +3659,7 @@ fn collect_effect_arguments(input_scope: InputScope, decl_scope: DeclScope, fram
             break
         }
     }
+    if moves == CALLBACK_PARAMETERS { finish_callback_arguments(frame_scope, previous_reads) }
     state_set_receiver_loans(frame_scope, loans)
     let _close: bool = expect_kind(input_scope, frame_scope, report_scope, request_scope, 41, "`)` after arguments")
     if cold_field { add_operand(operands, if opaque { "(bool 1)" } else { "(bool 0)" }, "", TY_BOOL) }
