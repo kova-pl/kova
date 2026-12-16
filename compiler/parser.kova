@@ -1964,6 +1964,21 @@ fn parse_runtime_stack_address(input_scope: InputScope, decl_scope: DeclScope, f
     return scoped_mut_address(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pointer, var_kir_value(frame_scope, binding))
 }
 
+// Ordinary fn(T) has no ownership-transfer bit. A callback may observe
+// an existing owner but cannot take a unique argument or own a temporary.
+// Result parameters retain their existing observation obligation.
+const CALLBACK_PARAMETERS: i64 = -1
+
+fn callback_parameter_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64) -> i64 {
+    if aggregate_kind(decl_scope, ty) == AGG_RESULT || !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) { return 8 }
+    if explicit_move(input_scope, pos) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "fn(T) borrows this unique argument; remove move")
+    } else if operand_binding(frame_scope, value, true) < 0 && !projected_slice_slot(value) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "bind the unique argument before lending it to fn(T)")
+    }
+    return 1
+}
+
 fn parse_scoped_mut_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, operands: i64) -> String {
     let loans = loan_facts_of(frame_scope).receiver_loans
     let types = member_types(decl_scope, ty)
@@ -2002,6 +2017,8 @@ fn parse_scoped_mut_arguments(input_scope: InputScope, decl_scope: DeclScope, fr
             let projection = loan_facts_of(frame_scope).projection_place
             if projection != 0 { let _read = ivec_push(reads, projection) }
             check_scoped_borrow_transfer(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, get_last_ty(body_frame_of(frame_scope)), svec_get(ivec_get(operands, 0), operand), false)
+            let use = callback_parameter_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, svec_get(ivec_get(operands, 0), operand), get_last_ty(body_frame_of(frame_scope)))
+            flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, operand, arg_pos, use, param)
             if param >= 0 { coerce_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, operand, arg_pos, param, "scoped mutable callback") }
         }
         index += 1
@@ -2056,7 +2073,7 @@ fn parse_indirect_call(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     let target = effect_callable(frame_scope, value)
     let selected = if target > 0 { effect_parameter_index(decl_table_of(decl_scope), target - 1) << 1 } else { 0 }
     let arguments = if scoped { parse_scoped_mut_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, operands) }
-        else { parse_effect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, "function value", params, 0, operands, selected, -1) }
+        else { parse_effect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, "function value", params, CALLBACK_PARAMETERS, operands, selected, -1) }
     if !scoped && has_mutable_arguments(operands) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0203", "`mut` argument requires a direct function call")
     }
@@ -2393,7 +2410,7 @@ fn parse_captured_call(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         let _param: i64 = ivec_push(params, ivec_get(sig_types, i))
         i += 1
     }
-    let arguments: String = parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, params, 0, args)
+    let arguments: String = parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, params, CALLBACK_PARAMETERS, args)
     set_last_ty(frame_scope, ivec_get(sig_types, 0))
     check_arena_collection(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, get_last_ty(body_frame_of(frame_scope)))
     perf_lint_call(input_scope, decl_scope, frame_scope, report_scope, pos, params, 0, get_last_ty(body_frame_of(frame_scope)), args, ivec_len(params) - (ivec_len(sig_types) - 2))
@@ -3590,7 +3607,9 @@ fn collect_effect_arguments(input_scope: InputScope, decl_scope: DeclScope, fram
             check_sent_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, arg_pos, actual, expected)
         }
         // Explicit mutable arguments lower to addresses, never value copies.
-        let use = if ivec_get(ivec_get(operands, 3), argc) != 0 { 1 } else { parameter_use(moves, argc) }
+        let use = if ivec_get(ivec_get(operands, 3), argc) != 0 { 1 }
+            else if moves == CALLBACK_PARAMETERS { callback_parameter_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, value, actual) }
+            else { parameter_use(moves, argc) }
         flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, argc, arg_pos, use, expected)
         if track {
             let secret = declaration_in_package(input_scope, decl_scope, actual, "x.config", "SecretString")
