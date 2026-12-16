@@ -5,6 +5,9 @@ import state
 import native_cleanup
 import hir_cfg
 import hir_facts.fact_query
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.fact_contract.{FACT_CLEANUP_NORMAL, FACT_CLEANUP_ERROR, FACT_CLEANUP_CANCEL}
+import stage1.hir_facts.function_snapshot.{HirSourceBlock, HirSourceAnchor, HirBodySnapshot, snapshot_source_cfg}
 
 fn move_flow_start(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope) {
     let graph: i64 = ivec_new()
@@ -573,7 +576,7 @@ fn flow_defer_reads(graph: i64, binding: i64) -> bool {
 
 // A defer body is a detached region of this function's graph. Exits invoke
 // these regions in reverse registration order, with their own incoming state.
-fn flow_defer_start(frame_scope: FrameScope) -> i64 {
+fn flow_defer_start(frame_scope: FrameScope, origin: i64) -> i64 {
     let graph: i64 = move_graph_of(frame_scope).move_flow
     if graph == 0 {
         return 0
@@ -589,13 +592,14 @@ fn flow_defer_start(frame_scope: FrameScope) -> i64 {
     let _current: i64 = ivec_push(cleanup, flow_current(move_graph_of(frame_scope)))
     let _loop: i64 = ivec_push(cleanup, ivec_get(graph, 4))
     let _on_error = ivec_push(cleanup, 0)
+    let _origin = ivec_push(cleanup, origin)
     ivec_set(graph, 7, cleanup)
     ivec_set(graph, 4, 0)
     flow_select(move_graph_of(frame_scope), entry)
     return cleanup
 }
 
-fn flow_defer_finish(frame_scope: FrameScope, request_scope: RequestScope, cleanup: i64) {
+fn flow_defer_finish(frame_scope: FrameScope, cleanup: i64) {
     if cleanup == 0 {
         return
     }
@@ -615,7 +619,7 @@ fn flow_defer_finish(frame_scope: FrameScope, request_scope: RequestScope, clean
         ivec_set(cleanups, count, cleanup)
     }
     ivec_set(graph, 6, count + 1)
-    if (build_plan_of(request_scope).collect_bmeta_cleanup != 0) { ivec_set(graph, 16, 1) }
+    ivec_set(graph, 16, 1)
 }
 
 fn flow_defer_is_error_only(cleanup: i64) -> bool {
@@ -633,7 +637,7 @@ fn flow_run_defers_for(frame_scope: FrameScope, request_scope: RequestScope, bas
     let graph = move_graph_of(frame_scope).move_flow
     let cleanups = ivec_get(graph, 5)
     if reason == HIR_EXIT_TRAP && ivec_get(graph, 7) != 0 {
-        flow_note_cleanup_gap(frame_scope, request_scope, -1)
+        flow_note_cleanup_gap(frame_scope, ivec_get(ivec_get(graph, 7), 9))
     }
     let mut i = flow_defer_count(frame_scope)
     while i > base {
@@ -642,10 +646,8 @@ fn flow_run_defers_for(frame_scope: FrameScope, request_scope: RequestScope, bas
         let on_error = flow_defer_is_error_only(cleanup)
         if !on_error || reason != HIR_EXIT_NORMAL {
             let op = if on_error && reason == FLOW_EXIT_UNKNOWN { 12 } else { 5 }
-            let node = flow_node(graph, op, cleanup, -1)
-            if (build_plan_of(request_scope).collect_bmeta_cleanup != 0) {
-                let _reason = ivec_push(ivec_get(ivec_get(graph, 0), node), reason)
-            }
+            let node = flow_node(graph, op, cleanup, ivec_get(cleanup, 9))
+            let _reason = ivec_push(ivec_get(ivec_get(graph, 0), node), reason)
             flow_step(frame_scope, node)
         }
     }
@@ -842,19 +844,17 @@ fn check_move_binding(input_scope: InputScope, decl_scope: DeclScope, frame_scop
 
 // The move graph records actual source exits. It does not model unwind from
 // a potentially suspending call, so a live cleanup there leaves a gap.
-fn flow_note_cleanup_gap(frame_scope: FrameScope, request_scope: RequestScope, pos: i64) {
+fn flow_note_cleanup_gap(frame_scope: FrameScope, pos: i64) {
     let graph = move_graph_of(frame_scope).move_flow
     if graph == 0 { return }
     let unwind = move_graph_of(frame_scope).unwind_defers != 0 && ivec_len(ivec_get(graph, 17)) > 0
-    if !unwind && (!(build_plan_of(request_scope).collect_bmeta_cleanup != 0) || (flow_defer_count(frame_scope) == 0 && ivec_get(graph, 7) == 0)) { return }
+    if !unwind && flow_defer_count(frame_scope) == 0 && ivec_get(graph, 7) == 0 { return }
     flow_step(frame_scope, flow_node(graph, FLOW_OP_CLEANUP_GAP, -1, pos))
 }
 
 // Project the source CFG into the common cleanup query before the frontend
 // discards it. Detached defer bodies are reachable through cleanup calls.
-fn flow_publish_cleanup_facts(frame_scope: FrameScope, report_scope: ReportScope, graph: i64) {
-    let scope = body_frame_of(frame_scope).effect_scope
-    if scope == 0 || ivec_get(graph, 16) == 0 || diagnostic_scope_of(report_scope).suppress_diagnostics != 0 { return }
+fn flow_legacy_cleanup_edges(graph: i64) -> Option[i64] {
     let nodes = ivec_get(graph, 0)
     let edges = ivec_get(graph, 1)
     let cfg = hir_cfg_new()
@@ -867,7 +867,7 @@ fn flow_publish_cleanup_facts(frame_scope: FrameScope, report_scope: ReportScope
         let id = HirBlockId { slot: i }
         if op == 5 || op == 12 {
             let reason = ivec_get(node, 4)
-            hir_cfg_op(cfg, id, HirCfgOp { kind: HIR_CFG_CLEANUP, pos: -1, reason: reason })
+            hir_cfg_op(cfg, id, HirCfgOp { kind: HIR_CFG_CLEANUP, pos: ivec_get(node, 2), reason: reason })
             let entry = ivec_get(ivec_get(node, 1), 0)
             hir_cfg_edge(cfg, id, HirBlockId { slot: entry })
         } else if op == FLOW_OP_CLEANUP_GAP {
@@ -879,10 +879,84 @@ fn flow_publish_cleanup_facts(frame_scope: FrameScope, report_scope: ReportScope
             edge = ivec_get(edges, edge)
         }
     }
+    defer hir_cfg_destroy(cfg)
+    return hir_query_cleanup_edges(cfg)
+}
+
+fn flow_source_anchor(input_scope: InputScope, pos: i64) -> HirSourceAnchor {
+    let tokens = token_buffer_of(input_scope)
+    if pos < 0 || pos >= ivec_len(tokens.tok_lines) { return HirSourceAnchor {} }
+    return HirSourceAnchor { file: svec_get(tokens.tok_files, pos), line: token_line(tokens, pos),
+        column: ivec_get(tokens.tok_cols, pos) }
+}
+
+fn flow_reason_mask(reason: i64) -> i64 {
+    if reason == HIR_EXIT_NORMAL { return FACT_CLEANUP_NORMAL }
+    if reason == HIR_EXIT_ERROR { return FACT_CLEANUP_ERROR }
+    if reason == HIR_EXIT_CANCEL { return FACT_CLEANUP_CANCEL }
+    if reason == HIR_EXIT_TRAP { return 0 }
+    return -1
+}
+
+// A flat adjacency projection avoids allocating an entire HirCfg per body.
+// Validate linked edge references before walking them, including cycles.
+fn flow_body_snapshot(input_scope: InputScope, frame_scope: FrameScope, effect: BodyEffectNode,
+                      graph: i64) -> Option[HirBodySnapshot] {
+    let declaration = flow_source_anchor(input_scope, effect.pos)
+    if declaration.line <= 0 { return None }
+    let nodes = ivec_get(graph, 0)
+    let links = ivec_get(graph, 1)
+    let blocks = DomainVec[HirSourceBlock].with_capacity(ivec_len(nodes))
+    let edges = DomainVec[i64].with_capacity(ivec_len(links) / 2)
+    defer blocks.drop()
+    defer edges.drop()
+    let mut consumed = 0
+    for i in 0..ivec_len(nodes) {
+        let node = ivec_get(nodes, i)
+        let op = ivec_get(node, 0)
+        let cleanup = op == 5 || op == 12
+        let lint_only = op >= LINT_FLOW_STMT && op <= LINT_FLOW_STRING_GROW
+        let gap = op == FLOW_OP_CLEANUP_GAP || op < 0 || (op > FLOW_OP_DROP_REPLACE && !lint_only)
+        let mut mask = -1
+        if cleanup {
+            if ivec_len(node) < 5 || ivec_get(node, 1) == 0 { return None }
+            mask = flow_reason_mask(ivec_get(node, 4))
+            edges.push(ivec_get(ivec_get(node, 1), 0))
+        }
+        let mut link = ivec_get(node, 3)
+        while link != 0 {
+            consumed += 2
+            if link <= 0 || link >= ivec_len(links) || link % 2 != 1 || consumed > ivec_len(links) { return None }
+            edges.push(ivec_get(links, link - 1))
+            link = ivec_get(links, link)
+        }
+        let anchor = if cleanup || gap { flow_source_anchor(input_scope, ivec_get(node, 2)) } else { HirSourceAnchor {} }
+        blocks.push(HirSourceBlock { successor_end: edges.len(), cleanup: cleanup, cleanup_mask: mask, gap: gap, anchor: anchor })
+    }
+    if consumed != ivec_len(links) { return None }
+    let captures = if effect.closure_body { ivec_len(closure_frame_of(frame_scope).closure_captures) } else { 0 }
+    return snapshot_source_cfg(package_name(input_scope, effect.pos), effect.body_name, declaration,
+        effect.closure_body, captures, ivec_get(graph, 16) != 0, blocks, edges)
+}
+
+fn flow_publish_body(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope,
+                     request_scope: RequestScope, graph: i64) {
+    let scope = body_frame_of(frame_scope).effect_scope
+    if scope == 0 || diagnostic_scope_of(report_scope).suppress_diagnostics != 0 { return }
     let mut effect = st_effect_nodes(frame_scope).index_get(scope - 1)
-    effect.cleanup_edges = hir_query_cleanup_edges(cfg)
+    effect.source_body = flow_body_snapshot(input_scope, frame_scope, effect, graph)
+    // During migration, require independent agreement before exporting a mask.
+    if build_plan_of(request_scope).collect_bmeta_cleanup != 0 {
+        if let Some(body) = effect.source_body {
+            if let Some(mask) = body.explicit_cleanup {
+                let legacy = flow_legacy_cleanup_edges(graph)
+                if let Some(expected) = legacy {
+                    if expected != mask { effect.source_body = None }
+                } else { effect.source_body = None }
+            }
+        }
+    }
     let _stored = st_effect_nodes(frame_scope).set(scope - 1, effect)
-    hir_cfg_destroy(cfg)
 }
 
 fn move_flow_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
@@ -898,7 +972,7 @@ fn move_flow_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         let drop = ivec_get(drops, index)
         check_move_binding(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, graph, ivec_get(drop, 0), 0, drop)
     }
-    flow_publish_cleanup_facts(frame_scope, report_scope, graph)
+    flow_publish_body(input_scope, frame_scope, report_scope, request_scope, graph)
     hir_lint_finish_flow(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, graph)
     state_set_move_flow(frame_scope, 0)
 }
