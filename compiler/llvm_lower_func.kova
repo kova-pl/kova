@@ -137,9 +137,10 @@ fn lil_expand_result(b: LilBody, value: LilValue, ty: String) -> Result[LilValue
 
 // Resolve the physical symbol from the exact ABI digest bound into PIR.
 // Keep the logical owner unchanged for source diagnostics and effect analysis.
-fn lil_dyn_abi_symbol(name: String, digest: String) -> String {
-    if digest == "" { return name }
-    return name + "$dynabi$" + digest
+fn lil_link_symbol(name: String, dyn_key: String, instance_key: String) -> String {
+    let symbol = if dyn_key == "" { name } else { name + "$dynabi$" + dyn_key }
+    if instance_key == "" { return symbol }
+    return symbol + "$instance$" + instance_key
 }
 
 fn lil_register_attribute(m: LilLowerer, at: i64) -> Result[void, String] {
@@ -150,9 +151,14 @@ fn lil_register_attribute(m: LilLowerer, at: i64) -> Result[void, String] {
         let mut info = m.symbols.get(name) ?? { return Err("attribute references unknown function " + name) }
         if attr == "export" { info.export_name = try lil_word(m, at, 3) }
         else if attr == "package_abi" { info.package_abi = true }
-        else if attr == "dyn_abi" {
+        else if attr == "dyn_abi" || attr == "instance_abi" {
+            // Neither attribute ordering nor the caller's use count may change
+            // the physical ABI of an independently compiled definition.
             info.package_abi = true
-            info.symbol = lil_dyn_abi_symbol(info.symbol, try lil_word(m, at, 3))
+            let digest = try lil_word(m, at, 3)
+            if attr == "dyn_abi" { info.dyn_key = digest } else { info.instance_key = digest }
+            let base = "keel_fn_" + name + if info.host_entry == "" { "" } else { ".value" }
+            info.symbol = lil_link_symbol(base, info.dyn_key, info.instance_key)
         }
         else if attr == "wasm_math_intrinsic" { info.wasm_math = true }
         else if attr == "borrow_mut_self" { info.borrowed = true }
@@ -454,6 +460,9 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
     let size_attrs = if m.options.size_level == 5 { " optsize minsize" }
         else if m.options.size_level == 4 { " optsize" } else { "" }
     let visibility = if m.options.export_only || m.options.freestanding_archive != "" { "internal " }
+        // Only content-addressed instances can coalesce. Never weaken
+        // ordinary package definitions, imports, exports or entry points.
+        else if f.instance_key != "" { "weak_odr hidden " }
         else if f.host_entry != "" || name == "keel_vthread_entry" || name == "stage1_analyzer_available" ||
         name == "stage1_format_available" { "" }
         else if m.options.coff_executable && name != "main" && f.export_name == "" { "internal " }
