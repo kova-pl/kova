@@ -64,7 +64,9 @@ def seed_domain_storage(text):
     # Preserve diagnostic strings, emitted source, and HIR name comparisons.
     if "Domain" not in text or "package compiler.storage" in text.splitlines():
         return text
-    text = text.replace("import stage1.storage.bytes.{DomainBytes}", "import std.bytes.{Bytes}")
+    text = re.sub(r"(?m)^import stage1\.storage\.bytes\.\{DomainBytes(?:, domain_byte_string)?\}$",
+                  "import std.bytes.{Bytes}", text)
+    text = text.replace("domain_byte_string(", "ByteString.from_bytes(")
     names = {"DomainVec": "Vec", "DomainMap": "HashMap", "DomainSet": "HashSet", "DomainBytes": "Bytes"}
     text = re.sub(r"(?m)^import stage1\.storage\.(?:vec|map)\.\{", "import std.collections.{", text)
     return re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*|\bDomain(?:Vec|Map|Set|Bytes)\b',
@@ -95,7 +97,7 @@ def seed_compiler_source(name, text):
     if name in ("host_cache_accel.kova", "host_frontend_cache_inputs.kova", "host_artifact_cache_link.kova"):
         text = text.replace(".as_slice()", "")
     if name == "host_platform_governance.kova":
-        text = text.replace('cmd.env("CI", "true").args(args)', "cmd.args(args)")
+        text = text.replace('cmd.env("CI", "true")', "cmd")
     # The seed cannot track evacuation of nested diagnostic snapshots.
     if name == "kova_s1_driver.kova":
         text = text.replace("let frontend = ArenaMgr.create(9223372036854775807)\n    ", "")
@@ -141,7 +143,10 @@ def seed_compiler_source(name, text):
         text = text.replace("rows[offset + i]", "rows.index_get(offset + i)")
         text = text.replace("events[i]", "events.index_get(i)")
         text = re.sub(r"(client\.(?:slices|captures))\[i\]", r"\1.index_get(i)", text)
+    if name == "selection.kova":
+        text = text.replace("names.slice_copy(", "names.slice_owned(")
     if name == "host_obs_cli.kova":
+        text = text.replace(".slice_copy(", ".slice_owned(")
         # Empty redaction paths remain a slice, built from a fixed array.
         text = text.replace('let paths = Vec[String].new(); defer paths.destroy()', 'let paths = [""]')
         text = text.replace("paths.as_slice()", "paths[0..0]")
