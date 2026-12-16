@@ -156,6 +156,15 @@ fn main() -> i64 {
 """
 
 
+def owned_provider(name, source):
+    owned = source.replace(f"struct {name} {{", f"@unique\nstruct {name} {{ ticket: i64,")
+    return owned.replace("pub fn make()", f"""impl Drop for {name} {{
+    fn drop(move self) {{ println(f"drop {{self.ticket}}") }}
+}}
+@io
+pub fn make(ticket: i64)""").replace(f"return {name} {{", f"return {name} {{ ticket: ticket,")
+
+
 class DynClients(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -310,6 +319,23 @@ pub fn make() -> dyn Source[Item = i64] {
                     self.assertTrue(any(operation in source.splitlines()[row["line"] - 1]
                                         for row in diagnostics), diagnostics)
                     self.assertFalse(self.exe.exists())
+
+    def test_cross_package_move_transfers_one_drop_obligation(self):
+        client = CLIENT.replace("evaluate(value:", "evaluate(move value:").replace(
+            "let value = make()", "let value = make(7)").replace("evaluate(value)", "evaluate(move value)")
+        for name, source, row in (("Compact", COMPACT, "1 40 2"), ("Wide", WIDE, "2 17 25")):
+            with self.subTest(name=name):
+                self.metadata.unlink(missing_ok=True)
+                self.provider.write_text(owned_provider(name, source))
+                obj = self.root / "provider.o"
+                self.invoke(KOVA, "build", self.provider, "--verify-llvm", "--emit-obj", "-o", obj)
+                self.metadata.write_text(self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout)
+                self.provider.unlink()
+                self.client.write_text(client)
+                self.native([row, "drop 7"], f"--link-lib={obj}")
+                self.client.write_text(client.replace("return evaluate(move value)",
+                                                      "let n = evaluate(move value)\n    return n + value.tag()"))
+                self.assertIn("E0208", self.invoke(KOVA, "check", self.client, expected=1).stderr)
 
     def test_incompatible_method_metadata_rejected_before_codegen(self):
         self.provider.write_text(COMPACT)
