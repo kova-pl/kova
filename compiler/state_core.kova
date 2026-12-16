@@ -83,6 +83,12 @@ struct BodyEffectNode {
     closure_body: bool = false,
     // Request-local immutable capture types. Never serialized as a proof.
     closure_transfer_shape: i64 = 0,
+    loan_symbol: String = "",
+    loan_binding: String = "",
+    loan_owner: i64 = -1,
+    loan_scope: i64 = -1,
+    loan_submission: i64 = -1,
+    loan_depth: i64 = 0,
     source_body: Option[HirBodySnapshot] = None,
     pure_closure: bool = false,
     trait_no_io: bool = false,
@@ -1343,6 +1349,7 @@ struct FrontendLocalTable {
     var_managers: i64,
     var_arena_depths: i64,
     var_bytes_evidence: i64,
+    var_slice_owner: i64,
     var_count: i64,
 }
 
@@ -1633,7 +1640,25 @@ fn state_set_alias_request(frame_scope: FrameScope, value: i64) {
     unsafe { *address = record }
 }
 
+// Scoped loans refer only to the active function's local table. No slots
+// leave the function and ordinary closures cannot inherit a submit right.
+struct TaskLoanFrame {
+    role: i64 = 0,
+    parameter: i64 = -1,
+    floor: i64 = 0,
+    scope_site: i64 = -1,
+    submit_site: i64 = -1,
+    reader: i64 = -1,
+    uses: i64 = 0,
+    indexes: i64 = 0,
+    pending_role: i64 = 0,
+    pending_site: i64 = -1,
+}
+
 struct FrontendClosureFrame {
+    loan: TaskLoanFrame = TaskLoanFrame {},
+    array_view: String = "",
+    array_owner: i64 = -1,
     closure_captures: i64,
     closure_base: i64,
     closure_sends: i64,
@@ -1642,6 +1667,19 @@ struct FrontendClosureFrame {
 
 fn closure_frame_of(frame_scope: FrameScope) -> FrontendClosureFrame {
     return unsafe { *(*frame_scope.records).closure_frame }
+}
+
+fn set_task_loan(frame_scope: FrameScope, loan: TaskLoanFrame) {
+    let address = unsafe { (*frame_scope.records).closure_frame }
+    unsafe { (*address).loan = loan }
+}
+
+fn set_array_view(frame_scope: FrameScope, value: String, owner: i64) {
+    let address = unsafe { (*frame_scope.records).closure_frame }
+    unsafe {
+        (*address).array_view = value
+        (*address).array_owner = owner
+    }
 }
 
 fn state_set_closure_captures(frame_scope: FrameScope, value: i64) {
@@ -2485,6 +2523,7 @@ fn st_open(build_plan: FrontendBuildPlan, todos: Option[DomainVec[TestTodoCase]]
         var_managers: ivec_new(),
         var_arena_depths: ivec_new(),
         var_bytes_evidence: ivec_new(),
+        var_slice_owner: ivec_new(),
         var_count: 0,
     } }
     let move_graph_raw = unsafe { calloc(1, sizeof[FrontendMoveGraph]()) }
