@@ -1,0 +1,35 @@
+package tests.conformance.pir_transform_witness
+
+import stage1.pir.pir_model.{
+    PirInst, PirModule, PirOperand, PirPod, PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_TYPE, PIR_VALUE, pir_empty_digest,
+}
+import stage1.pir.pir_bytes.{pir_append_word}
+import stage1.pir.pir_grammar.{PIR_CONST, PIR_RETURN}
+import stage1.pir.pir_publish.{pir_eval_closed_i64, pir_verify_and_publish_v2}
+
+@test
+fn valid_rewrite_with_changed_semantics_cannot_publish() {
+    let pir = PirModule.create() catch { assert(false); return }
+    defer pir.destroy()
+    let mut p = pir.pools()
+    p.content.append_str("i64fn()->i64main") catch { assert(false); return }
+    pir_append_word(mut p.content, 42, 8) catch { assert(false); return }
+    p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 0, hi: 3 })
+    p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 3, hi: 9 })
+    p.operands.push(PirOperand { kind: PIR_SYMBOL, type_id: 1, lo: 12, hi: 4 })
+    p.operands.push(PirOperand { kind: PIR_LITERAL, type_id: 0, lo: 16, hi: 8 })
+    p.operands.push(PirOperand { kind: PIR_VALUE, type_id: 0, lo: 0, hi: 0 })
+    p.insts.push(PirInst { opcode: PIR_CONST, flags: 0, result_id: 0, type_id: 0, op0: 3, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
+    p.insts.push(PirInst { opcode: PIR_RETURN, flags: 0, result_id: PIR_NONE, type_id: PIR_NONE, op0: 4, op1: 0, op2: 0, span_id: PIR_NONE, scope_id: PIR_NONE })
+    p.pods.push(PirPod { symbol_id: 2, signature_id: 1, insts_start: 0, insts_len: 2, spans_start: 0, spans_len: 0, edges_start: 0, edges_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: PIR_NONE, scope_id: PIR_NONE, effect_mask: 0, body_blake3: pir_empty_digest() })
+    pir.store_pools(p)
+    let expected = pir_eval_closed_i64(pir.read_pools()) catch { assert(false); return }
+    assert_eq(expected, 42)
+    p.content.set(16, 43) catch { assert(false); return }
+    assert_eq(pir_eval_closed_i64(pir.read_pools()) catch { -1 }, 43)
+    assert(pir_verify_and_publish_v2(pir, expected).is_err())
+    assert(!pir.is_publishable())
+    p.content.set(16, 42) catch { assert(false); return }
+    assert(pir_verify_and_publish_v2(pir, expected).is_ok())
+    assert(pir.is_publishable())
+}
