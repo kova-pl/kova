@@ -48,8 +48,8 @@ def codes(items):
 def test_inventory_and_spoof(consumer):
     _, run = consumer
     source = (Path(__file__).resolve().parents[2] / "compiler/annotations.kova").read_text()
-    inventory = source.split("const PUBLIC_ANNOTATIONS: [18]String = [")[1].split("]")[0]
-    assert inventory.count('"') == 36 and "experimental" not in inventory
+    inventory = source.split("const PUBLIC_ANNOTATIONS: [19]String = [")[1].split("]")[0]
+    assert inventory.count('"') == 38 and "experimental" not in inventory
     assert "E0920" in codes(run('package std.probe\n@experimental(reason: "fake")\nfn main() {}'))
 
 

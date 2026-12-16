@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PUBLIC = {
     "allow", "annotation", "cfg", "deny", "deprecated", "derive", "expect", "export",
     "hot", "io", "json", "must_use", "no_alloc", "no_suspend", "pure",
-    "repr", "test", "unique",
+    "repr", "test", "thread_bound", "unique",
 }
 
 

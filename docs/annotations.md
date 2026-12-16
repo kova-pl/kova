@@ -1,6 +1,6 @@
 # Public annotations
 
-Application source can use these 18 built-in annotations.
+Application source can use these 19 built-in annotations.
 
 | Annotation | Purpose |
 | --- | --- |
@@ -21,6 +21,7 @@ Application source can use these 18 built-in annotations.
 | `@pure` | Declare a function or callback free of observable side effects. |
 | `@repr` | Specify representation for a struct or enum. |
 | `@test` | Register a function for test discovery. |
+| `@thread_bound` | Deny Send and Sync on a struct or enum and on values that contain it. This restriction does not grant any ownership or scheduling rights. |
 | `@unique` | Mark a resource-owning type as move-only. |
 
 Use `key: value` for named arguments. For example, write
