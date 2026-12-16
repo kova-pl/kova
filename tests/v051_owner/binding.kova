@@ -1,0 +1,47 @@
+package v051.binding
+
+import x.ui.owner.{Controller, Subscription}
+import std.task.{TaskMgr}
+
+@no_suspend
+fn plus_one(n: i64) -> i64 { return n + 1 }
+@no_suspend
+fn plus_two(n: i64) -> i64 { return n + 2 }
+fn first() { println("first") }
+fn second() { println("second") }
+fn stale() { println("stale") }
+fn invalidated() { println("invalidated") }
+fn closing() { println("closing") }
+
+fn main() -> i64 {
+    let workers = TaskMgr.isolated(1, 0)
+    defer workers.destroy()
+    let mut ui = Controller[i64].new(7)
+    defer ui.drop()
+    let Some(id) = ui.mount(workers, 20) else { return 1 }
+    let Some(a) = ui.begin_rebind(id) else { return 2 }
+    assert(ui.finish_rebind(a, Some(Subscription[i64] { receive: plus_one, disconnect: first })))
+    let Some(failed) = ui.begin_rebind(id) else { return 3 }
+    assert(!ui.finish_rebind(failed, None))
+    assert(ui.notify(a, 40))
+    assert_eq(ui.snapshot(id) ?? -1, 41)
+
+    let Some(old) = ui.begin_rebind(id) else { return 4 }
+    let Some(live) = ui.begin_rebind(id) else { return 5 }
+    assert(!ui.finish_rebind(old, Some(Subscription[i64] { receive: plus_one, disconnect: stale })))
+    assert(ui.finish_rebind(live, Some(Subscription[i64] { receive: plus_two, disconnect: second })))
+    assert(!ui.notify(a, 40))
+    assert(ui.notify(live, 40))
+    assert_eq(ui.snapshot(id) ?? -1, 42)
+    let Some(behind) = ui.begin_rebind(id) else { return 6 }
+    assert(ui.notify(live, 41))
+    assert(!ui.finish_rebind(behind, Some(Subscription[i64] { receive: plus_one, disconnect: invalidated })))
+    assert(ui.notify(live, 40))
+    let Some(last) = ui.begin_rebind(id) else { return 7 }
+    assert(ui.close(id))
+    assert(!ui.notify(live, 50))
+    assert(!ui.finish_rebind(last, Some(Subscription[i64] { receive: plus_one, disconnect: closing })))
+    assert_eq(ui.pump(1, |n: i64| -> bool { return n == 42 }), 1)
+    assert_eq(ui.retained(), 0)
+    return 0
+}
