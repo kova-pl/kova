@@ -12,6 +12,8 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 MODES = ("local", "1", "2", "4", "8")
+DRAIN = ("overloaded", "cancel requested", "last read 42", "child defer", "child drained",
+         "parent defer", "parent drained", "root defer", "root drained")
 EVENT = re.compile(r"kova-frame event=(enter|pending|complete|destroy) "
                    r"handle=(0x[0-9a-f]+) header=(0x[0-9a-f]+) pc=(\d+) tid=(\d+)")
 
@@ -135,12 +137,18 @@ def main():
         env.pop("KOVA_PIR_PIPELINE", None)
         for opt in (0, 2):
             timer = compile_case(compiler, "timer", opt, folder, env)
+            drain = compile_case(compiler, "drain", opt, folder, env)
             for mode in MODES:
                 proc = execute(timer, env, mode, args.report, trace=True)
                 owner = re.fullmatch(r"owner ([1-9][0-9]*)\ndrained\n", proc.stdout)
                 require(owner, proc.stdout)
                 evidence = analyze(proc.stderr, int(owner[1]), mode)
-                run = dict(opt=opt, mode=mode, binary=digest(timer), **evidence)
+                # The cleanup sample may require stackful fallback. Its
+                # ordering evidence is independent of the timer trace.
+                ordered = execute(drain, env, mode, args.report)
+                require(tuple(ordered.stdout.splitlines()) == DRAIN, (mode, ordered.stdout))
+                run = dict(opt=opt, mode=mode, binary=digest(timer), drain_binary=digest(drain),
+                           drains=ordered.stdout.splitlines(), **evidence)
                 print(json.dumps(run), flush=True)
                 summary["runs"].append(run)
     if args.report:
