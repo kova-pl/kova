@@ -404,8 +404,13 @@ fn lkp_record_function(p: LkpParser, range: LkpBodyRange, retain_text: bool) {
     let _set = p.module.functions.set(range.function_id, f)
 }
 
-fn lkp_declarations(p: LkpParser, bodies: DomainVec[LkpBodyRange], package_name: DomainVec[String], global_text: DomainVec[String],
-                    retain_text: bool) -> Result[void, String] {
+struct LkpDeclarationText {
+    package_name: String,
+    global_text: String,
+}
+
+fn lkp_declarations(p: LkpParser, bodies: DomainVec[LkpBodyRange], retain_text: bool) -> Result[LkpDeclarationText, String] {
+    let mut package_name: Option[String] = None
     let starts = DomainMap[i64, i64].new()
     defer starts.drop()
     let mut i = 1
@@ -469,18 +474,17 @@ fn lkp_declarations(p: LkpParser, bodies: DomainVec[LkpBodyRange], package_name:
                 try lkp_end(c)
                 lkp_global(p, LkpGlobal { kind: key, name: fmt_u64(id), type_id: ty, context_id: id, symbols: DomainVec[String].new() })
             } else if !p.legacy && key == "PACKAGE" {
-                if !package_name.is_empty() { return Err(lkp_error(c, "duplicate package declaration")) }
+                if package_name.is_some() { return Err(lkp_error(c, "duplicate package declaration")) }
                 let name = try lkp_quoted(c, false)
                 if name == "" { return Err(lkp_error(c, "empty package name")) }
                 try lkp_end(c)
-                package_name.push(name)
+                package_name = Some(name)
             } else if p.legacy || key != "CTX_SLOT" {
                 return Err(lkp_error(c, "unexpected KIR directive " + key))
             }
         }
         i += 1
     }
-    global_text.push(lkp_buffer_text(buffer))
     i = 0
     while i < attrs.len() {
         let c = lkp_cursor(attrs.index_get(i))
@@ -506,7 +510,7 @@ fn lkp_declarations(p: LkpParser, bodies: DomainVec[LkpBodyRange], package_name:
         try lkp_vtable(p, c)
         i += 1
     }
-    return Ok(void)
+    return Ok(LkpDeclarationText { package_name: package_name ?? "stage1_kir", global_text: lkp_buffer_text(buffer) })
 }
 
 fn lkp_head(p: LkpParser, i: i64) -> Result[String, String] {
@@ -669,15 +673,11 @@ fn lkp_prepare_module(scanner: LkpParser, bodies: DomainVec[LkpBodyRange], text:
     let mut p = scanner
     p.legacy = version == "1"
     try lkp_initialize(p)
-    let package_name = DomainVec[String].new()
-    let globals = DomainVec[String].new()
-    defer package_name.drop()
-    defer globals.drop()
-    try lkp_declarations(p, bodies, package_name, globals, retain_text)
+    let declarations = try lkp_declarations(p, bodies, retain_text)
     p.module.version = if p.legacy { 1 } else { 2 }
     p.module.cleanup_push_compat = p.cleanup_compat.index_get(0)
-    p.module.package_name = package_name.get(0) ?? "stage1_kir"
-    p.module.global_text = globals.index_get(0)
+    p.module.package_name = declarations.package_name
+    p.module.global_text = declarations.global_text
     return Ok(p)
 }
 
