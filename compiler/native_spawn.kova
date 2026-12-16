@@ -279,7 +279,7 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         let trampoline: String = emit_spawn_trampoline(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, scoped, permitted || transfer)
         if permitted {
             flow_move_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, receiver)
-            call = emit_spawn_permit_commit(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, arg_pos, ty, value, receiver_handle, trampoline)
+            call = emit_spawn_permit_commit(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, arg_pos, ty, value, receiver_handle, trampoline, 0)
         } else if transfer {
             call = emit_owned_submission(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope,
                 request_scope, arg_pos, ty, value, receiver_handle, trampoline, fn_ret(decl_table_of(decl_scope), method))
@@ -370,7 +370,7 @@ fn spawn_capture_destructor(input_scope: InputScope, decl_scope: DeclScope, fram
     return id
 }
 
-fn emit_spawn_permit_commit(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, value: String, handle: String, run: String) -> String {
+fn emit_spawn_permit_commit(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, value: String, handle: String, run: String, rejection: i64) -> String {
     let drop = run + "_drop"
     let has_env = aggregate_kind(decl_scope, ty) == 17
     let mut body = "FN " + drop + " void $raw_env:i64\n" + cgu_helper_annotation(emit_scope) + spawn_permit_take_env(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, has_env)
@@ -384,7 +384,13 @@ fn emit_spawn_permit_commit(input_scope: InputScope, decl_scope: DeclScope, fram
                 let index = i64_text(i - 2)
                 let field = "(field (var $env) capture" + index + " " + index + ")"
                 let destructor = spawn_capture_destructor(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, captured)
-                if destructor >= 0 { body = body + "EXPR " + container_call(decl_scope, destructor, field, "") + "\n" }
+                if destructor >= 0 {
+                    body = body + "EXPR " + container_call(decl_scope, destructor, field, "") + "\n"
+                    if rejection != 0 {
+                        let _index = ivec_push(rejection, i - 2)
+                        let _method = ivec_push(rejection, destructor)
+                    }
+                }
             }
         }
     }
@@ -408,26 +414,22 @@ fn emit_owned_submission(input_scope: InputScope, decl_scope: DeclScope, frame_s
     let env = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value)
     let permit = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0,
         "(call keel_vthread_spawn_prepare " + manager + " (sizeof " + kir + ") (ALIGNOF " + kir + "))")
+    // Record validated (field index, destructor) pairs in cancellation order.
+    let rejection = ivec_new()
     let success = begin_capture(emit_scope)
     let commit = emit_spawn_permit_commit(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope,
-        request_scope, pos, ty, env, permit, run)
+        request_scope, pos, ty, env, permit, run, rejection)
     emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " " + commit)
     let accepted = kir_block(end_capture(emit_scope, success), "(call spawn_result (int 0))")
     let failure = begin_capture(emit_scope)
-    let fields = member_types(decl_scope, ty)
-    let mut i = ivec_len(fields)
-    while i > 2 {
-        i -= 1
-        let field_ty = ivec_get(fields, i)
-        if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty) {
-            let destructor = spawn_capture_destructor(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, field_ty)
-            if destructor >= 0 {
-                let index = i64_text(i - 2)
-                let field = "(field " + env + " capture" + index + " " + index + ")"
-                let drop = container_call(decl_scope, destructor, field, "")
-                emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " " + drop)
-            }
-        }
+    let mut i = 0
+    while i < ivec_len(rejection) {
+        let index = i64_text(ivec_get(rejection, i))
+        let destructor = ivec_get(rejection, i + 1)
+        let field = "(field " + env + " capture" + index + " " + index + ")"
+        let drop = container_call(decl_scope, destructor, field, "")
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " " + drop)
+        i += 2
     }
     let rejected = kir_block(end_capture(emit_scope, failure), "(call spawn_result (bin - (int 0) " + permit + "))")
     return "(ifexpr " + result + " (bin > " + permit + " (int 0)) (with_expr " + result + " none " +

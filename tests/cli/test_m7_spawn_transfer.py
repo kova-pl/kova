@@ -21,6 +21,7 @@ class SubmissionTests(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0, diagnostic)
             self.assertIn(error, diagnostic)
+            return diagnostic
         return result.stdout
 
     def test_permit_moves_once(self):
@@ -53,3 +54,7 @@ class SubmissionTests(unittest.TestCase):
                 self.assertIn(before, source)
                 invalid.write_text(source.replace(before, after, 1))
                 self.invoke("check", invalid, error=error)
+
+    def test_missing_drop_has_one_diagnostic(self):
+        diagnostic = self.invoke("check", FIXTURES / "missing_drop.kova", error="E0910")
+        self.assertEqual(diagnostic.count("E0910"), 1, diagnostic)
