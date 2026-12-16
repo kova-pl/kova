@@ -515,12 +515,17 @@ fn main() -> i64 {{
                 defer hex_bounded.destroy()
                 let decimal_bounded = ArenaMgr.new(ByteSize.b(9223372036854775806))
                 defer decimal_bounded.destroy()
+                let named = ArenaMgr.unbounded()
+                defer named.destroy()
+                if let Some(checked) = ArenaMgr.try_unbounded() {
+                    checked.destroy()
+                }
             }
         """)
         report = self.lint(path, "--preset=agent", "--no-baseline", status=1)
         self.assertEqual(report["errors"], [])
         warnings = [w for w in report["warnings"] if w["code"] == "W1210"]
-        self.assertEqual([w["line"] for w in warnings], [7, 9, 11, 14, 16, 18, 20])
+        self.assertEqual([w["line"] for w in warnings], [7, 9, 11, 14, 16, 18, 20, 26, 28])
         self.assertTrue(all(w["denied"] for w in warnings))
 
     def test_agent_rules_and_safe_widening_fix(self):
