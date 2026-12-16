@@ -532,14 +532,18 @@ struct LilShardJob {
 fn lil_run_shard_job(address: i64) {
     let mut job = unsafe { ptr_load[LilShardJob](address, 0) }
     let arena = ArenaMgr.unbounded()
-    with (mem: arena) {
+    let status = with (mem: arena) {
         let backend = lil_backend_create(LilRoots {}, LilHooks {})
         defer lil_backend_destroy(backend)
-        lil_compile_shard(backend, job.nodes, job.parsed, job.work, job.kind, job.target) catch message {
-            job.error = Some(DomainBytes.owned_from_str(message))
-        }
+        let compiled = lil_compile_shard(backend, job.nodes, job.parsed, job.work, job.kind, job.target)
         job.lower_us = lil_backend_last_timing_us(backend, 1)
         job.codegen_us = lil_backend_last_timing_us(backend, 2)
+        compiled
+    }
+    // The joining thread owns error storage. Detach while the source is
+    // live, so both real workers and the synchronous fallback agree.
+    if let Err(message) = status {
+        job.error = Some(DomainBytes.owned_from_str(message))
     }
     arena.destroy()
     unsafe { ptr_store[LilShardJob](address, 0, job) }
