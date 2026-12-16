@@ -5,7 +5,9 @@ import std.bytes.{Bytes}
 import std.encoding.{ByteString}
 import std.fs.{OsFs}
 import std.process.{env_get}
-import std.collections.{HashSet, Vec}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import std.text.{contains}
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
 import stage1.pir.lkp_to_pir.{lkp_pir_verify, lkp_pir_verify_with_input, lkp_to_pir_lowered, PirVerification}
@@ -62,7 +64,7 @@ fn publication_requires_matching_kir_bodies() -> Result[void, PirError] {
     defer { lkp_free_module(parsed); lkp_free_module(empty); lkp_free_module(changed) }
     let module = try lkp_to_pir_lowered(parsed, "")
     defer module.destroy()
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
     assert(lkp_pir_verify(empty, module, views, None).is_err())
     assert(!module.is_publishable())
@@ -88,7 +90,7 @@ fn publication_rejects_unverified_declaration_reads() -> Result[void, PirError] 
     defer lkp_free_module(parsed)
     let module = try lkp_to_pir_lowered(parsed, "")
     defer module.destroy()
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
     try require_published(try lkp_pir_verify(parsed, module, views, None))
     let pools = module.pools()
@@ -110,7 +112,7 @@ fn publication_requires_matching_kir_structure() -> Result[void, PirError] {
     let kir = "KIR 2\nCTX_KEY 1 i64\n" + body
     let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
     let module = try lkp_to_pir_lowered(parsed, "fallback.kova")
     defer module.destroy()
@@ -149,8 +151,8 @@ fn publication_requires_matching_kir_structure() -> Result[void, PirError] {
 fn published_fixture(kir: String) -> Result[PirModule, PirError] {
     let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
-    let views = HashSet[String].create()
-    let contracts = Vec[PirEffectContract].new()
+    let views = DomainSet[String].create()
+    let contracts = DomainVec[PirEffectContract].new()
     defer { views.drop(); contracts.drop() }
     contracts.push(PirEffectContract { symbol: "demo.entry", roots: EFFECTS })
     let module = try lkp_to_pir_lowered(parsed, "")
@@ -295,7 +297,7 @@ fn fixed_width_layout() -> Result[void, PirError] {
     assert_eq(alignof[PirPod](), 8)
 
     // Inspect the native record independently of codec field writes.
-    let raw = Bytes.with_capacity(88) catch { return Err(PirError.OutOfMemory) }
+    let mut raw = Bytes.try_with_capacity(88) catch { return Err(PirError.OutOfMemory) }
     defer raw.drop()
     raw.set_len(88)
     let marker = PirPod {
@@ -303,9 +305,9 @@ fn fixed_width_layout() -> Result[void, PirError] {
         edges_start: 7, edges_len: 8, scopes_start: 9, scopes_len: 10, decl_span_id: 11, scope_id: 12,
         effect_mask: 13, body_blake3: PirDigest { word0: 14, word1: 15, word2: 16, word3: 17 },
     }
-    let address = builtin.lossy_to[i64](builtin.addr(raw.as_mut_ptr()))
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(raw.as_mut_ptr())) }
     unsafe { ptr_store[PirPod](address, 0, marker) }
-    let data = ByteString.from_bytes(raw)
+    let data = ByteString.from_slice(raw.as_slice())
     for i in 0..12 {
         assert_eq(pir_read_word(data, i * 4, 4), builtin.bitcast[u64](i + 1))
     }
@@ -332,8 +334,8 @@ fn kpir_roundtrip_and_disassembly() -> Result[void, PirError] {
     assert(pir_print(loaded).is_err())
     let parsed = lkp_parse_kir(WIRE_KIR) catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
-    let views = HashSet[String].create()
-    let contracts = Vec[PirEffectContract].new()
+    let views = DomainSet[String].create()
+    let contracts = DomainVec[PirEffectContract].new()
     defer { views.destroy(); contracts.destroy() }
     contracts.push(PirEffectContract { symbol: "demo.entry", roots: EFFECTS })
     try require_published(try lkp_pir_verify(parsed, loaded, views, Some(contracts)))
@@ -430,8 +432,11 @@ fn empty_module_roundtrips() -> Result[void, PirError] {
 
 @io
 fn decode_fixture(fs: OsFs) -> i64 {
-    let data = fs.read_bytes("input.kpir", ByteSize.b(65536)) catch { return 7 }
+    let input = fs.read_bytes("input.kpir", ByteSize.b(65536)) catch { return 7 }
+    defer input.drop()
+    let data = DomainBytes.try_with_capacity(input.len()) catch { return 7 }
     defer data.drop()
+    for byte in input.as_slice() { data.push_byte(byte) catch { return 7 } }
     let module = kpir_decode(data) catch error {
         return match error {
             PirError.BadMagic => 10,
@@ -466,6 +471,8 @@ fn main() -> i64 {
     defer module.destroy()
     let data = kpir_encode(module) catch { return 5 }
     defer data.drop()
-    fs.write_bytes_atomic("fixture.kpir", data) catch { return 6 }
+    let mut output = domain_byte_string(data).to_bytes() catch { return 6 }
+    defer output.drop()
+    fs.write_bytes_atomic("fixture.kpir", mut output) catch { return 6 }
     return 0
 }
