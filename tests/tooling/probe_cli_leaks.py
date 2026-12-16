@@ -53,6 +53,8 @@ def probe(compiler, report, work, name, args, *, cache=False, output=None):
         ok = any(row.get("failed") == 1 and diag["code"] == "E0912"
                  for row in records for target in row.get("targets", [])
                  for diag in target["diagnostics"])
+    elif args[0] == "test":
+        ok = all(f"[PASS] test_case{i}" in text for i in (1, 2)) and "[FAIL]" not in text
     elif args[0] == "check":
         ok = any(row.get("command") == "check" and row.get("passed") == 1
                  and row.get("failed") == 0 for row in records)
@@ -107,6 +109,15 @@ def main():
                                     ("cache-repeat", "examples/hello.kova", True)):
             audit(name + "-check", ["check", source, "--format=json"], cache)
             audit(name + "-build", ["build", source, "--format=json", "--opt=0"], cache)
+        # Two input files exercise host_test_batch_sources, including the
+        # successful read path that used to leak a C allocation per file.
+        project = work / "batch"
+        (project / "tests").mkdir(parents=True)
+        (project / "mod.kova").write_text('Mod {name: "probe", version: "0.1.0"}\n')
+        for i in (1, 2):
+            (project / "tests" / f"c{i}_test.kova").write_text(
+                f"package probe{i}\n@test\nfn test_case{i}() {{ assert(true) }}\n")
+        audit("batch-test", ["test", project])
         if args.self_link:
             audit("self-link", ["build", "compiler/kova_s1.kova", "--format=json",
                                 "--opt=0", "--self-link", "--timings"])

@@ -1002,6 +1002,8 @@ int64_t keel_file_exists(const char* path) {
     return 1;
 }
 
+// Return nonempty data in the active scope, or caller-owned storage
+// outside a scope. Missing and empty files still use the empty sentinel.
 const char* keel_read_file(const char* path) {
     if (!path) return "";
     FILE* f = fopen(path, "rb");
@@ -1009,7 +1011,7 @@ const char* keel_read_file(const char* path) {
     if (fseek(f, 0, SEEK_END) == 0) {
         long sz = ftell(f);
         if (sz > 0 && fseek(f, 0, SEEK_SET) == 0) {
-            char* buf = (char*)malloc((size_t)sz + 1);
+            char* buf = keel_rt_alloc_cstr((size_t)sz);
             if (!buf) { fclose(f); return ""; }
             size_t n = fread(buf, 1, (size_t)sz, f);
             buf[n] = '\0';
@@ -1041,7 +1043,13 @@ const char* keel_read_file(const char* path) {
         return "";
     }
     buf[len] = '\0';
-    return buf;
+    /* realloc needs a heap buffer. Publish only the completed read into
+     * the scope, including when the file length could not be probed. */
+    if (!keel_mem_has_scoped_arena()) return buf;
+    char* result = keel_rt_alloc_cstr(len);
+    if (result) memcpy(result, buf, len + 1);
+    free(buf);
+    return result ? result : "";
 }
 
 int64_t keel_write_file(const char* path, const char* content) {
