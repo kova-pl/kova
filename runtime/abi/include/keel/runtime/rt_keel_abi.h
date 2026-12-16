@@ -55,11 +55,14 @@ void keel_vthread_spawn_permit_abort(int64_t permit);
  * manager's stackless scheduler. Returns a KEEL_SPAWN_* status. */
 int64_t keel_vthread_spawn_stackless(int64_t manager, keel_sl_entry_fn_t entry, void* arg);
 
+/* Pump never parks to await work. Return the number of deadline deliveries
+ * and task dispatches (at most limit), or -1 for an invalid budget, nonlocal
+ * manager, foreign thread or recursive drive. Tasks yield cooperatively. */
+int64_t keel_vthread_pump(int64_t manager, int64_t limit);
 /* Join waits for the manager to drain, returning 1 on success and 0 on
  * timeout or an invalid caller. The deadline is absolute monotonic time in
  * nanoseconds, or zero for an indefinite wait. The local manager's owner
  * drives its tasks by joining. Call join and destroy outside managed work. */
-int64_t keel_vthread_pump(int64_t manager, int64_t limit);
 int64_t keel_vthread_join(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_spawned(int64_t manager);
 int64_t keel_vthread_completed(int64_t manager);
