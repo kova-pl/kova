@@ -17,6 +17,8 @@ def main():
     compiler = args.compiler.resolve(strict=True)
     args.report.mkdir(exist_ok=True, parents=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("KOVA_", "KEEL_"))}
+    late_report = args.report / "late"
+    late_report.mkdir(exist_ok=True)
     summary = dict(compiler=digest(compiler), runs=[], complete=False)
     report = args.report / "cleanup.json"
     report.write_text(json.dumps(summary))
@@ -33,7 +35,13 @@ def main():
                 require(match, (mode, result.stdout))
                 run = analyze(result.stderr, int(match[1]), mode, tasks=1, cancel=True, cleanup=True)
                 summary["runs"].append(dict(opt=opt, mode=mode, binary=digest(binary), **run))
-                print("PASS", opt, mode, run["resumes"], flush=True)
+                late = execute(binary, dict(env, KOVA_TEST_LATE="1"), mode, late_report, trace=True)
+                match = re.fullmatch(
+                    r"owner ([1-9][0-9]*)\ncleaning\ncancel requested\ncleaned\ndrained\n", late.stdout)
+                require(match, (mode, late.stdout))
+                late_run = analyze(late.stderr, int(match[1]), mode, tasks=1, cancel=True)
+                summary["runs"][-1]["late"] = late_run
+                print("PASS", opt, mode, run["resumes"], late_run["resumes"], flush=True)
     summary["complete"] = True
     report.write_text(json.dumps(summary, indent=2) + "\n")
 
