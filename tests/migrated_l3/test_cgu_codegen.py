@@ -22,6 +22,7 @@ import sysconfig
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from backend_probe import build_probe
 
@@ -285,11 +286,16 @@ def musl_poll_toolchain(build_dir, backend_rsp):
     settings = {}
     if cache.is_file():
         for line in cache.read_text(encoding="utf-8").splitlines():
-            if line.startswith(("KOVA_STATIC_TOOLCHAIN:", "KOVA_MUSL_SYSROOT:", "CMAKE_C_COMPILER:")):
+            if line.startswith(("KOVA_STATIC_TOOLCHAIN:", "KOVA_STATIC_DIST:",
+                                "KOVA_MUSL_SYSROOT:", "CMAKE_C_COMPILER:")):
                 key, value = line.split("=", 1)
                 settings[key.split(":")[0]] = value
-    static = settings.get("KOVA_STATIC_TOOLCHAIN", "").upper()
-    is_musl = static in ("ON", "YES", "TRUE", "1") if static else "musl" in backend_rsp.read_text().lower()
+    # KOVA_STATIC_DIST enables the toolchain without updating its cached BOOL.
+    enabled = ("ON", "YES", "TRUE", "1")
+    is_musl = any(settings.get(key, "").upper() in enabled
+                  for key in ("KOVA_STATIC_TOOLCHAIN", "KOVA_STATIC_DIST"))
+    if not is_musl and not settings.get("KOVA_STATIC_TOOLCHAIN"):
+        is_musl = "musl" in backend_rsp.read_text().lower()
     if not is_musl:
         return None
     # Never load musl pthread storage into glibc (40 vs 48 byte mutexes on ARM64).
@@ -297,6 +303,23 @@ def musl_poll_toolchain(build_dir, backend_rsp):
     if not settings.get("KOVA_MUSL_SYSROOT") or not settings.get("CMAKE_C_COMPILER"):
         raise RuntimeError("musl sleep poll requires the build's C compiler and musl sysroot")
     return settings["CMAKE_C_COMPILER"], Path(settings["KOVA_MUSL_SYSROOT"])
+
+
+class MuslPollToolchainTests(unittest.TestCase):
+    def test_static_dist_overrides_cached_toolchain_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            (build / "CMakeCache.txt").write_text(
+                "KOVA_STATIC_DIST:BOOL=ON\nKOVA_STATIC_TOOLCHAIN:BOOL=OFF\n"
+                "KOVA_MUSL_SYSROOT:PATH=/sysroot\nCMAKE_C_COMPILER:FILEPATH=/bin/clang\n",
+                encoding="utf-8",
+            )
+            rsp = build / "keel_backend_libs.rsp"
+            rsp.write_text("-lm", encoding="utf-8")
+            with patch.object(sys, "platform", "linux"), patch.object(
+                sysconfig, "get_config_var", return_value="aarch64-linux-gnu"
+            ):
+                self.assertEqual(musl_poll_toolchain(build, rsp), ("/bin/clang", Path("/sysroot")))
 
 
 def llvm_assembler(build_dir):
@@ -928,6 +951,7 @@ def run_case(case):
 
 
 def run_cases(result, probe_harness=None):
+    unittest.defaultTestLoader.loadTestsFromTestCase(MuslPollToolchainTests).run(result)
     with tempfile.TemporaryDirectory(
         prefix="keel-cgu-", ignore_cleanup_errors=(os.name == "nt")
     ) as directory:
