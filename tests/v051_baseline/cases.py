@@ -56,7 +56,7 @@ fn main() -> i64 {
     let Some(first) = signals.get(0) else { return 2 }
     return first[0].value.id + signal.value.id
 }
-""", output=("drop 20", "drop 22")),
+""", output=("drop 22", "drop 20")),
     Case("vec_after_move", SIGNAL + """
 fn main() -> i64 {
     let mut signals = Vec[Signal[i64]].with_capacity(1)
@@ -215,4 +215,108 @@ fn main() -> i64 { return read(Slot { n: 42 }) }
 fn read(slot: dyn Source[Item = bool]) -> bool { return slot.read() }
 fn main() -> i64 { return if read(Slot { n: 42 }) { 42 } else { 1 } }
 """, ("read(Slot", "associated binding")),
+]
+
+TASK = """import std.task.{TaskMgr, scope, monotonic_now_ns}
+import std.io.{Reactor}
+import std.time.{Deadline, Duration}
+
+fn wait_for_timer() {
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let start = monotonic_now_ns()
+    assert(reactor.sleep(Duration.from_ms(10)).is_ok())
+    assert(monotonic_now_ns() >= start + 10000000)
+}
+"""
+
+SCOPED = TASK + """
+fn main() -> i64 {
+    let manager = TaskMgr.isolated(2, 0)
+    defer manager.destroy()
+    let items: [2]i64 = [20, 22]
+    let source = items[..]
+    let result = scope[i64](manager, Deadline.none(), |children| {
+        assert(children.spawn(move || {
+            defer { println("child released") }
+            wait_for_timer()
+            println(f"read {source[0] + source[1]}")
+        }).is_ok())
+        return 42
+    })
+    println("drained")
+    return result catch { return 1 }
+}
+"""
+
+CASES += [
+    Case("timer_owned", SCOPED.replace("let source = items[..]", "let source = items"),
+         output=("read 42", "child released", "drained")),
+    Case("timer_borrow", SCOPED, output=("read 42", "child released", "drained")),
+    Case("timer_escape", TASK + """
+fn launch(manager: TaskMgr) {
+    let items: [2]i64 = [20, 22]
+    let source = items[..]
+    assert(manager.spawn(move || {
+        wait_for_timer()
+        println(f"read {source[0] + source[1]}")
+    }).is_ok())
+}
+fn main() -> i64 {
+    let manager = TaskMgr.isolated(2, 0)
+    defer manager.destroy()
+    launch(manager)
+    assert(manager.join(Deadline.none()))
+    return 42
+}
+""", ("manager.spawn", "E0712")),
+]
+
+# A local executor must let the parent resume while the shielded child waits.
+# Cancellation takes effect before the final read, and drain must follow defer.
+CANCEL = """import std.task.{TaskMgr, scope, with_cancel_shield}
+import std.sync.{Completion}
+import std.io.{Reactor}
+import std.time.{Deadline, Duration}
+
+fn main() -> i64 {
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        let ready = Completion.create()
+        defer ready.destroy()
+        let canceled = Completion.create()
+        defer canceled.destroy()
+        let items: [2]i64 = [20, 22]
+        let source = items[..]
+        let result = scope[i64](manager, Deadline.none(), |children| {
+            assert(children.spawn(move || {
+                defer { println("child released") }
+                with_cancel_shield[void](Duration.from_ms(3000), || {
+                    ready.complete()
+                    assert(canceled.wait().is_ok())
+                    let reactor = Reactor.create()
+                    defer reactor.destroy()
+                    assert(reactor.sleep(Duration.from_ms(10)).is_ok())
+                    println(f"last read {source[0] + source[1]}")
+                })
+            }).is_ok())
+            assert(ready.wait().is_ok())
+            children.cancel()
+            println("cancel requested")
+            canceled.complete()
+            return 7
+        })
+        assert(result.is_err())
+        println("drained")
+    }).is_ok())
+    assert(manager.join(Deadline.none()))
+    return 42
+}
+"""
+EVENTS = ("cancel requested", "last read 42", "child released", "drained")
+CASES += [
+    Case("cancel_owned", CANCEL.replace("let source = items[..]", "let source = items"),
+         output=EVENTS),
+    Case("cancel_borrow", CANCEL, output=EVENTS),
 ]

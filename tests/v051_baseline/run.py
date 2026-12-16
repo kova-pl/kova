@@ -56,7 +56,7 @@ def verdict(case, rec):
             return phase + ":rejected"
     if not case.error:
         ran = rec["run"]
-        if ran["exit"] != 42 or sorted(ran["stdout"].splitlines()) != sorted(case.output):
+        if ran["exit"] != 42 or tuple(ran["stdout"].splitlines()) != case.output:
             return "run:mismatch"
     return "pass"
 
