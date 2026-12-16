@@ -150,10 +150,10 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     // Both managers and scopes reserve ownership before publishing a task.
     // A scope reservation also registers the child in its cancellation group.
     let scoped = declaration_in_package(input_scope, decl_scope, owner, "std.task", "TaskScope")
-    let next = peek_kind_at(input_scope, frame_scope, 1)
-    let direct_move = at_kw(input_scope, frame_scope, "move") && (next == 16 || next == 124) &&
-        task_spawn_owner(input_scope, decl_scope, owner)
-    let value: String = parse_spawn_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, signature, permitted || direct_move)
+    // parse_unary disarms a named environment on `move job`. A literal
+    // instead disarms each source binding while constructing that same value.
+    let moves_env = explicit_move(input_scope, arg_pos) && task_spawn_owner(input_scope, decl_scope, owner)
+    let value: String = parse_spawn_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, signature, permitted || moves_env)
     if scoped_child { task_pending(frame_scope, 0, -1) }
     let ty: i64 = get_last_ty(body_frame_of(frame_scope))
     check_scoped_borrow_transfer(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, ty, value, true)
@@ -232,7 +232,7 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0712", "a spawn closure cannot capture an escaping `@view`")
     } else if type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, 4, ivec_new()) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0707", "a spawn closure cannot capture a local memory manager")
-    } else if !permitted && !(direct_move && owns_unique) &&
+    } else if !permitted && !(moves_env && owns_unique) &&
         (owns_unique || type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0714", "a spawn closure cannot transfer an `@unique` resource across failed admission")
     }
@@ -263,7 +263,7 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         let receiver_handle: String = "(field " + manager + " handle " + i64_text(handle) + ")"
         // Even a thin callable needs the completion hook to return the
         // limiter slot if it is cancelled before user code can run.
-        let transfer = limited || (direct_move && owns_unique)
+        let transfer = limited || (moves_env && owns_unique)
         let trampoline: String = emit_spawn_trampoline(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, scoped && !transfer, permitted || transfer)
         if permitted {
             flow_move_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, receiver)
