@@ -97,9 +97,16 @@ pub fn signed_min() -> i64 { return -9223372036854775808 }
                     )
                     assembly = self.directory / f"{triple}.ll"
                     assembly.write_text(ir, encoding="utf-8")
+                    # Ask Clang to emit reproducible COFF instead of masking
+                    # timestamp bytes after compilation. Keep native Kova's
+                    # byte comparison independent of the foreign inspector.
+                    coff = triple == "x86_64-pc-windows-msvc"
+                    options = ("-Xclang", "-mno-incremental-linker-compatible") if coff else ()
                     for _ in range(2):
-                        self.command(clang, f"--target={triple}", "-x", "ir", "-c", assembly, "-o", output)
+                        self.command(clang, f"--target={triple}", *options, "-x", "ir", "-c", assembly, "-o", output)
                         artifacts.append(output.read_bytes())
+                        if coff:
+                            self.assertEqual(artifacts[-1][4:8], bytes(4), "COFF TimeDateStamp")
                 self.assertTrue(artifacts[0].startswith(magic))
                 self.assertEqual(*artifacts)
                 info = self.command(readobj, "--file-headers", "--symbols", output, read=True)
