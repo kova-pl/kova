@@ -1,0 +1,180 @@
+// Verify the structured producer profile without a frontend arena, KIR parser,
+// or a second lowering. The witness cursor advances in pod and local-site
+// order. Neither decoded records nor optimizer-created values mint witnesses.
+package stage1.pir.pir_model
+
+import pir_model
+import pir_grammar
+import pir_structured
+import pir_validate.{pir_validate_lowered}
+
+struct RelationCursor {
+    proof: PirRelations,
+    index: i64 = 0,
+    byte: i64 = 0,
+}
+
+fn relation_next(mut c: RelationCursor) -> Result[u32, PirError] {
+    let value = c.proof.words.get(c.index) ?? { return Err(PirError.InvalidRecord) }
+    c.index += 1
+    return Ok(value)
+}
+
+fn relation_expect(mut c: RelationCursor, actual: u32) -> Result[void, PirError] {
+    if (try relation_next(mut c)) != actual { return Err(PirError.InvalidRecord) }
+    return Ok(void)
+}
+
+fn relation_text(mut c: RelationCursor, pools: PirReadPools, op: PirOperand) -> Result[void, PirError] {
+    try relation_expect(mut c, op.hi)
+    let n = builtin.to[i64](op.hi)
+    if n > c.proof.names.len() - c.byte { return Err(PirError.InvalidRecord) }
+    for i in 0..n {
+        if pools.content.at(builtin.to[i64](op.lo) + i) != c.proof.names.at(c.byte + i) {
+            return Err(PirError.InvalidRecord)
+        }
+    }
+    c.byte += n
+    return Ok(void)
+}
+
+fn relation_extra(pools: PirReadPools, inst: PirInst, slot: i64) -> Result[PirOperand, PirError] {
+    if slot < 0 || slot >= builtin.to[i64](inst.op1) { return Err(PirError.InvalidRecord) }
+    let id = pools.extra_u32_pool.index_get(builtin.to[i64](inst.op0) + slot)
+    return Ok(pools.operands.index_get(builtin.to[i64](id)))
+}
+
+fn relation_ordinal(pools: PirReadPools, inst: PirInst, slot: i64) -> Result[u32, PirError] {
+    let op = try relation_extra(pools, inst, slot)
+    if op.kind != PIR_LITERAL || builtin.to[i64](op.type_id) != PIR_STRUCT_INDEX || op.hi != 8 {
+        return Err(PirError.InvalidRecord)
+    }
+    let value = pools.content.read_word(builtin.to[i64](op.lo), 8)
+    if value == 0xffffffffffffffff { return Ok(PIR_NONE) }
+    if value >= builtin.to[u64](PIR_NONE) { return Err(PirError.InvalidRecord) }
+    return Ok(builtin.truncate[u32](value))
+}
+
+fn relation_source(mut c: RelationCursor, pools: PirReadPools, op: PirOperand) -> Result[void, PirError] {
+    let expected = try relation_next(mut c)
+    if expected == PIR_NONE {
+        if op.kind != PIR_LITERAL || builtin.to[i64](op.type_id) == PIR_STRUCT_EXPR_REF { return Err(PirError.InvalidRecord) }
+    } else if expected == PIR_NONE - 1 {
+        if op.kind != PIR_LITERAL || builtin.to[i64](op.type_id) != PIR_STRUCT_WORD { return Err(PirError.InvalidRecord) }
+        try relation_text(mut c, pools, op)
+    } else if op.kind == PIR_VALUE {
+        if op.lo != expected { return Err(PirError.InvalidRecord) }
+        try relation_expect(mut c, op.type_id)
+    } else {
+        if op.kind != PIR_LITERAL || builtin.to[i64](op.type_id) != PIR_STRUCT_EXPR_REF || op.hi != 8 ||
+           pools.content.read_word(builtin.to[i64](op.lo), 8) != builtin.to[u64](expected) {
+            return Err(PirError.InvalidRecord)
+        }
+        try relation_expect(mut c, PIR_NONE)
+    }
+    return Ok(void)
+}
+
+fn relation_cleanups(mut c: RelationCursor, pools: PirReadPools, inst: PirInst,
+                     start: i64, end: i64) -> Result[void, PirError] {
+    if start > end { return Err(PirError.InvalidRecord) }
+    try relation_expect(mut c, builtin.truncate[u32](end - start))
+    for i in start..end { try relation_expect(mut c, try relation_ordinal(pools, inst, i)) }
+    return Ok(void)
+}
+
+fn relation_call(mut c: RelationCursor, pools: PirReadPools, pod: PirPod, inst: PirInst) -> Result[void, PirError] {
+    // Owner + pod-local point + source anchor. This is an identity check, not
+    // permission to move the frame between executors or task instances.
+    if inst.span_id == PIR_NONE { try relation_expect(mut c, PIR_NONE) }
+    else {
+        let loc = pools.spans.index_get(builtin.to[i64](pod.spans_start) + builtin.to[i64](inst.span_id))
+        try relation_expect(mut c, loc.line)
+        try relation_expect(mut c, builtin.to[u32](loc.column))
+    }
+    let callee = try relation_extra(pools, inst, 0)
+    let count = builtin.to[i64](inst.op1)
+    if inst.opcode == PIR_CALL_RESOLVED {
+        if callee.kind != PIR_VALUE { return Err(PirError.InvalidRecord) }
+        try relation_text(mut c, pools, pools.operands.index_get(builtin.to[i64](inst.op2)))
+    }
+    if callee.kind == PIR_VALUE {
+        try relation_expect(mut c, PIR_VALUE)
+        try relation_source(mut c, pools, callee)
+    } else {
+        let intrinsic = builtin.to[i64](callee.type_id) == PIR_STRUCT_INTRINSIC
+        try relation_expect(mut c, if intrinsic { PIR_NONE } else { PIR_SYMBOL })
+        try relation_text(mut c, pools, callee)
+        if intrinsic {
+            let args = try relation_ordinal(pools, inst, 1)
+            try relation_expect(mut c, args)
+            let next = 2 + builtin.to[i64](args)
+            if next >= count { return Err(PirError.InvalidRecord) }
+            for i in 2..next { try relation_source(mut c, pools, try relation_extra(pools, inst, i)) }
+            let pattern = try relation_extra(pools, inst, next)
+            if pattern.kind != PIR_LITERAL || builtin.to[i64](pattern.type_id) != PIR_STRUCT_WORD { return Err(PirError.InvalidRecord) }
+            try relation_text(mut c, pools, pattern)
+            return relation_cleanups(mut c, pools, inst, next + (if pattern.hi == 0 { 1 } else { 3 }), count)
+        }
+    }
+    try relation_expect(mut c, inst.op1 - 1)
+    for i in 1..count { try relation_source(mut c, pools, try relation_extra(pools, inst, i)) }
+    return Ok(void)
+}
+
+fn relation_block(mut c: RelationCursor, pools: PirReadPools, inst: PirInst, local: i64) -> Result[void, PirError] {
+    if inst.opcode != PIR_CALL || inst.result_id != PIR_NONE { return Err(PirError.InvalidRecord) }
+    let marker = try relation_extra(pools, inst, 0)
+    if marker.kind != PIR_SYMBOL || builtin.to[i64](marker.type_id) != PIR_STRUCT_INTRINSIC { return Err(PirError.InvalidRecord) }
+    try relation_text(mut c, pools, marker)
+    let statements = try relation_ordinal(pools, inst, 1)
+    try relation_expect(mut c, statements)
+    let first = builtin.to[i64](statements) + 3
+    let mut end = builtin.to[i64](inst.op1)
+    if first > end { return Err(PirError.InvalidRecord) }
+    for i in 2..first { try relation_expect(mut c, try relation_ordinal(pools, inst, i)) }
+    if local == 0 && end > first {
+        let last = try relation_extra(pools, inst, end - 1)
+        if last.kind == PIR_LITERAL && builtin.to[i64](last.type_id) == PIR_STRUCT_WORD && last.hi == 32 { end -= 1 }
+    }
+    return relation_cleanups(mut c, pools, inst, first, end)
+}
+
+fn relation_pod(mut c: RelationCursor, pools: PirReadPools, pod: PirPod) -> Result[void, PirError] {
+    try relation_text(mut c, pools, pools.operands.index_get(builtin.to[i64](pod.symbol_id)))
+    let nodes = builtin.to[i64](try relation_next(mut c))
+    let blocks = builtin.to[i64](try relation_next(mut c))
+    if nodes + 2 * blocks != builtin.to[i64](pod.insts_len) { return Err(PirError.InvalidRecord) }
+    let start = builtin.to[i64](pod.insts_start)
+    for i in 0..nodes {
+        let inst = pools.insts.index_get(start + i)
+        try relation_expect(mut c, builtin.to[u32](inst.opcode))
+        try relation_expect(mut c, inst.type_id)
+        if inst.result_id != PIR_NONE && builtin.to[i64](inst.result_id) != i { return Err(PirError.InvalidRecord) }
+        if inst.opcode == PIR_CALL || inst.opcode == PIR_CALL_RESOLVED {
+            try relation_call(mut c, pools, pod, inst)
+        } else if inst.opcode == PIR_AGGREGATE {
+            try relation_expect(mut c, inst.op1)
+            for j in 0..builtin.to[i64](inst.op1) { try relation_source(mut c, pools, try relation_extra(pools, inst, j)) }
+        } else if inst.opcode == PIR_RETURN {
+            if inst.op0 == PIR_NONE { try relation_expect(mut c, PIR_NONE) }
+            else { try relation_source(mut c, pools, pools.operands.index_get(builtin.to[i64](inst.op0))) }
+        }
+    }
+    for j in 0..blocks {
+        let at = start + nodes + 2 * j
+        let label = pools.insts.index_get(at)
+        if label.opcode != PIR_BLOCK || builtin.to[i64](label.op0) != j { return Err(PirError.InvalidRecord) }
+        try relation_block(mut c, pools, pools.insts.index_get(at + 1), j)
+    }
+    return Ok(void)
+}
+
+pub fn pir_verify_relations(pir: PirModule) -> Result[void, PirError] {
+    let pools = pir.read_pools()
+    try pir_validate_lowered(pools)
+    let mut c = RelationCursor { proof: try pir.relations() }
+    for pod in pools.pods { try relation_pod(mut c, pools, pod) }
+    if c.index != c.proof.words.len() || c.byte != c.proof.names.len() { return Err(PirError.InvalidRecord) }
+    return Ok(void)
+}

@@ -207,7 +207,16 @@ struct PirBorrowTable {
     digest: Xxh3Hash128,
 }
 
+// Non-serialized expectations derived from the typed instruction graph.
+// Operand ids and content offsets may change when lowering rebases the pools.
+// Function-local ordinals, names and source locations must not.
+pub struct PirRelations {
+    words: DomainVec[u32],
+    names: DomainBytes,
+}
+
 struct PirStorage {
+    relations: Option[PirRelations] = None,
     borrow_types: Option[PirBorrowTable] = None,
     pools: PirPools,
     ir_arena: Option[ArenaMgr],
@@ -269,6 +278,42 @@ impl PirModule {
         return Ok(PirRows[PirBorrowType] { rows: table.rows })
     }
 
+    fn start_relations(self) -> Result[PirRelations, PirError] {
+        self.mark_lowered()
+        let mut state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        if state.relations.is_some() { return Err(PirError.InvalidRecord) }
+        let words = DomainVec[u32].try_owned_with_capacity(16) ?? { return Err(PirError.OutOfMemory) }
+        let names = DomainBytes.owned_with_capacity(16) catch { words.drop(); return Err(PirError.OutOfMemory) }
+        let proof = PirRelations { words: words, names: names }
+        state.relations = Some(proof)
+        unsafe { ptr_store[PirStorage](self.storage, 0, state) }
+        return Ok(proof)
+    }
+
+    fn relations(self) -> Result[PirRelations, PirError] {
+        let state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        let proof = state.relations ?? { return Err(PirError.UnverifiedModule) }
+        return Ok(proof)
+    }
+
+    // A decoded module has no trusted witnesses. Install them only after
+    // authenticating the caller's source against the complete raw pools.
+    fn restore_relations(self, trusted: PirModule) -> Result[void, PirError] {
+        self.mark_lowered()
+        let source = try trusted.relations()
+        let mut state = unsafe { ptr_load[PirStorage](self.storage, 0) }
+        let words = source.words.try_clone_owned() ?? { return Err(PirError.OutOfMemory) }
+        let names = source.names.slice_owned(0, source.names.len()) catch {
+            words.drop()
+            return Err(PirError.OutOfMemory)
+        }
+        let old = state.relations
+        state.relations = Some(PirRelations { words: words, names: names })
+        unsafe { ptr_store[PirStorage](self.storage, 0, state) }
+        if let Some(previous) = old { previous.words.drop(); previous.names.drop() }
+        return Ok(void)
+    }
+
     pub fn fn_hir_high_watermark(self) -> i64 {
         return unsafe { ptr_load[PirStorage](self.storage, 0).fn_hir_high_watermark }
     }
@@ -312,6 +357,7 @@ impl PirModule {
         let pools = state.pools
         let owned_arena = state.ir_arena
         if let Some(table) = state.borrow_types { table.rows.drop() }
+        if let Some(proof) = state.relations { proof.words.drop(); proof.names.drop() }
         pools.destroy()
         if let Some(arena) = owned_arena { arena.destroy() }
         __free_state(self.storage)
