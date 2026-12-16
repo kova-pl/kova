@@ -523,9 +523,10 @@ for name, target in expected.items():
         raise ValueError(f"missing regular archive: {name}")
     if sha256(path) != records[name]:
         raise ValueError(f"SHA-256 mismatch for {name}")
-    if path.stat().st_size > 65 * 1024 * 1024:
-        raise ValueError(f"archive exceeds 65 MiB: {name}")
     extension, _ = targets[target]
+    max_mib = 80 if extension == "zip" else 65
+    if path.stat().st_size > max_mib * 1024 * 1024:
+        raise ValueError(f"archive exceeds {max_mib} MiB: {name}")
     validate_archive(path, target, extension)
 
 for name, target in optional_debug.items():

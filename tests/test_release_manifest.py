@@ -150,6 +150,32 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(artifact["url"], f"https://github.com/{REPOSITORY}/releases/"
                              f"download/release/{VERSION}/{filename}")
 
+    def test_sdk_archive_size_limits_by_format(self):
+        for target, limit in (("linux-aarch64", 65), ("windows-x86_64", 80)):
+            with self.subTest(target=target):
+                self.reset()
+                path = self.directory / archive_name(VERSION, target)
+                # ZIP permits a prefix and gzip permits trailing zero padding.
+                # Use sparse files to reach the exact limits without large fixtures.
+                size = limit * 1024 * 1024
+                if path.suffix == ".zip":
+                    payload = path.read_bytes()
+                    with path.open("wb") as archive:
+                        archive.seek(size - len(payload))
+                        archive.write(payload)
+                else:
+                    with path.open("r+b") as archive:
+                        archive.truncate(size)
+                refresh_checksums(self.directory)
+                result = self.publish()
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with path.open("ab") as archive:
+                    archive.write(b"\0")
+                refresh_checksums(self.directory)
+                result = self.publish()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f"archive exceeds {limit} MiB: {path.name}", result.stderr)
+
     def test_tag_forms_preview_rc_and_apple_double_sidecars(self):
         self.reset()
         result = self.publish(release_tag=VERSION)
