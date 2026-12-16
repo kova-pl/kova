@@ -1,0 +1,79 @@
+// TaskMgr owns an admitted closure even if its cancellation token was inherited.
+package tests.m117_races.manager
+
+import std.task.{TaskMgr, TaskScope, SpawnErr}
+import std.time.{Deadline}
+
+@no_suspend
+extern "C" fn kova_core_os_thread_id() -> u64
+
+@unique
+struct Ticket {
+    id: i64,
+    expected_thread: u64,
+}
+
+impl Drop for Ticket {
+    fn drop(move self) {
+        let here = unsafe { kova_core_os_thread_id() }
+        assert_eq(here, self.expected_thread)
+        println(f"drop {self.id}")
+    }
+}
+
+fn round(i: i64) {
+    let owner = unsafe { kova_core_os_thread_id() }
+    let manager = TaskMgr.local(1)
+    defer manager.destroy()
+    let producer = TaskMgr.isolated(1, 1)
+    defer producer.destroy()
+    let source = TaskScope.new(producer, Deadline.none())
+    defer source.destroy()
+    // The producer is on a different carrier. Only this thread can run
+    // manager, so we can cancel after successful admission but before entry.
+    let submitted = source.spawn(move || {
+        let here = unsafe { kova_core_os_thread_id() }
+        assert(here != owner)
+        let queued = Ticket { id: i, expected_thread: owner }
+        let accepted = manager.spawn(move || {
+            defer println("unexpected queued defer")
+            queued.drop()
+            assert(false)
+        })
+        assert(accepted.is_ok())
+    })
+    assert(submitted.is_ok())
+    assert(producer.join(Deadline.none()))
+    assert_eq(manager.active(), 1)
+    assert_eq(manager.completed(), 0)
+    source.cancel()
+    source.cancel()
+    assert(source.join() == Err(SpawnErr.Canceled))
+
+    let extra = Ticket { id: i + 1, expected_thread: owner }
+    let full = manager.spawn(move || {
+        defer println("unexpected full defer")
+        extra.drop()
+        assert(false)
+    })
+    assert(match full { Err(SpawnErr.Overloaded) => true, _ => false })
+    println("full")
+    manager.close()
+    let closed = Ticket { id: i + 2, expected_thread: owner }
+    let rejected = manager.spawn(move || {
+        defer println("unexpected closed defer")
+        closed.drop()
+        assert(false)
+    })
+    assert(match rejected { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    println("closed")
+    assert_eq(manager.spawned(), 1)
+    assert(manager.join(Deadline.none()))
+    assert_eq(manager.completed(), 1)
+    assert_eq(manager.active(), 0)
+    println("drained")
+}
+
+fn main() {
+    for i in 0..16 { round(i * 3) }
+}
