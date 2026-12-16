@@ -45,3 +45,29 @@ KEEL_INSTALLED_ROOT="$PWD" KEEL_SOURCE_ROOT="$PWD" KEEL_STD_DIR="$PWD/std" KOVA_
   build/kova build "$d/stage/compiler/closed_aliases.kova" --self-link --opt=0 -o "$d/case"
 "$d/case"
 ```
+
+## M11.5 字符串跨域保留
+
+`std.text.copy_string(text)` 在调用点的活动内存域内创建独立快照。它按字节长度复制，保留内嵌 NUL 和 UTF-8，时间与最坏额外空间都随字节数线性增长。短串可内联。调用不会挂起，可能分配，分配失败会触发陷阱。编译器拒绝在 `@no_alloc` 函数中调用它。
+
+```kova
+import std.mem.{ArenaMgr, ByteSize}
+import std.text.{copy_string}
+
+fn main() {
+    let old = ArenaMgr.new(ByteSize.b(4096))
+    let fresh = ArenaMgr.new(ByteSize.b(4096))
+    defer fresh.destroy()
+    let name = with (mem: old) { copy_string("file:///workspace/unsaved_document.kova") }
+    let saved = with (mem: fresh) { copy_string(name) }
+    old.destroy()
+    assert_eq(saved, "file:///workspace/unsaved_document.kova")
+}
+```
+
+复制时源数据必须仍然有效，使用快照期间目标域也要保持存活。目标域由调用方选择。LSP 轮换 Arena 时，将工作区、已打开文件的 URI 和正文、保留的别名以及尚未接收完整的帧一起复制进新域，完成后才回收旧域。复制字符串不会自动迁移包含它的整个结构。若要从嵌套 Arena 递归迁出受支持的值，可参照 [前端快照](../../compiler/kova_s1_driver.kova) 中的 `frontend.evacuate(rows)`，其目标由外层作用域提供。
+
+语言层的 `String.clone()` 在当前域内复制，锁定的引导种子尚不识别该方法。自举源码和普通应用都可直接调用 `copy_string`。请勿依赖空串拼接强制复制。生成器内部对 `String.clone()` 和隔离陷阱消息使用的 KIR 拼接仅涉及代码生成，用户无需模仿。
+
+- [公共接口验收](../../tests/cli/test_copy_string.py)覆盖目标域分配、销毁源域后的内容、空串、内嵌 NUL 以及禁分配反例。
+- [LSP 原生协议验收](../../tests/lsp/test_snapshot_lifecycle.py)在保留未保存文档时分块接收 512 KiB 通知，使不完整帧跨过 8 MiB 的协议临时内存阈值。后续语义查询核对文件内容和 URI。
