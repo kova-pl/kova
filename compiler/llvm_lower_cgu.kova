@@ -210,7 +210,25 @@ fn lil_stackless_options(parsed: LkpModule, options: LilLowerOptions) -> Result[
             if function.suspension == "may_suspend" { return Err("KIR may_suspend contracts require stackless lowering") }
         }
     }
+    let mut decisions: Option[DomainMap[String, bool]] = None
+    if parsed.requires_pir_decisions {
+        let table = DomainMap[String, bool].with_capacity(parsed.functions.len())
+        for f in parsed.functions {
+            if f.body < 0 { continue }
+            let Some(may) = f.pir_may_suspend else {
+                table.drop()
+                return Err("missing PIR suspension decision for " + f.signature.name)
+            }
+            if table.contains(f.signature.name) {
+                table.drop()
+                return Err("ambiguous PIR frame owner " + f.signature.name)
+            }
+            let _stored = table.insert(f.signature.name, may)
+        }
+        decisions = Some(table)
+    }
     return Ok(Some(LisOptions {
+        pir_decisions: decisions,
         word_bits: if options.target.kind == 2 { 32 } else { 64 },
         wasm: options.target.kind != 1, legacy_spawn: legacy_spawn, wasm_entry: false,
         compact_wasm: options.target.kind != 1 && options.size_level >= 4 && !options.line_tables, collect_frames: false,
@@ -236,6 +254,7 @@ fn lil_lower_records(parsed: LkpModule, options: LilLowerOptions, records: Domai
                      lower: fn() -> Result[void, String]) -> Result[void, String] {
     try lower()
     if let Some(stackless) = try lil_stackless_options(parsed, options) {
+        defer { if let Some(table) = stackless.pir_decisions { table.drop() } }
         let lowered = DomainVec[String].new()
         defer lowered.drop()
         let _text = try lis_lower_records(records, stackless, None, Some(lowered))

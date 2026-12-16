@@ -331,6 +331,23 @@ fn lis_close_plan(plan: LisPlan) {
 @allow(W1001, reason: "Optional spawn roots retain stackful execution when lowering fails")
 fn lis_plan_module(plan: LisPlan, options: LisOptions) -> Result[bool, String] {
     let functions = plan.functions
+    if let Some(decisions) = options.pir_decisions {
+        for i in 0..functions.len() {
+            let fnc = functions.index_get(i)
+            if fnc.blocks.is_empty() { continue }
+            // Host entry adapters and generated trampolines have no Kova body.
+            let Some(owner) = strip_prefix(fnc.name, "keel_fn_") else { continue }
+            let Some(may) = decisions.get(owner) else {
+                return Err("unknown PIR frame owner " + owner)
+            }
+            if !may && plan.effects.may.index_get(i) {
+                return Err("suspension absent from PIR decision for " + owner)
+            }
+            // The independently recovered graph is only a lower bound. A
+            // conservative PIR decision must survive an optimized-away edge.
+            let _set = plan.effects.may.set(i, may)
+        }
+    }
     let roots = DomainVec[i64].new()
     let seen = DomainMap[String, bool].new()
     defer roots.drop()
