@@ -40,7 +40,39 @@ fn check_event(event: RtSemanticEvent, operation: CollectionResourceOp, sequence
     assert_msg(event.privacy_code == 0, "metadata only")
 }
 
+// Ordinary growth must use the same capacity policy as the opt-in observer.
+fn compare_vec_growth() {
+    let disabled = CollectionObserver.disabled()
+    let mut plain = Vec[i64].new()
+    let mut observed = Vec[i64].new()
+    for index in 0..33 {
+        let value = index
+        plain.push(value)
+        assert_msg(observed.try_push_observed(index, disabled).is_ok(), "observed push")
+        assert_eq(plain.capacity(), observed.capacity())
+        assert_eq(plain.len(), observed.len())
+    }
+    assert_eq(plain.capacity(), 64)
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let no_op = plain.try_reserve_total(64).is_ok()
+    let observed_no_op = observed.reserve_total_observed(64, disabled).is_ok()
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_msg(no_op && observed_no_op, "no allocation at current capacity")
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_msg(plain.try_reserve_total(97).is_ok(), "ordinary reserve")
+    assert_msg(observed.reserve_total_observed(97, disabled).is_ok(), "observed reserve")
+    assert_eq(plain.capacity(), 128)
+    assert_eq(plain.capacity(), observed.capacity())
+    for index in 0..33 {
+        assert_eq(plain[index], index)
+        assert_eq(observed[index], index)
+    }
+    assert_msg(observed.reserve_total_observed(-1, disabled).is_err(), "negative capacity")
+    assert_eq(observed.capacity(), 128)
+}
+
 fn main() {
+    compare_vec_growth()
     let mut ledger: []mut OwnerResourceLedger = [account_retain_alloc(init_owner_ledger(10, 2, 20, 0), 768, 1024, 0)]
     let mut header: []mut ProducerRingHeader = [init_producer_ring_header(3, 32, 4096, 4096)]
     let empty = make_semantic_event(0, 0, 0, 0, SemanticEventFamily.ResourceOwnership,

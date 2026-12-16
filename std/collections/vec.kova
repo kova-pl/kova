@@ -31,7 +31,7 @@ impl[T] Vec[T] {
 
     pub fn with_capacity(capacity: i64) -> Vec[T] {
         let mut out = Vec[T].new()
-        out.reserve_total_observed(capacity, CollectionObserver.disabled()) catch {
+        out.reserve_total_plain(capacity) catch {
             assert_msg(false, "Vec capacity allocation failed")
         }
         return out
@@ -40,7 +40,7 @@ impl[T] Vec[T] {
     pub fn with_capacity_in[M: BufferManager](capacity: i64, mgr: M) -> Vec[T] {
         assert_msg(capacity >= 0 && capacity <= buffer_limit(contiguous_stride[T](), contiguous_align[T]()), "invalid capacity")
         let mut out = Vec[T].new_in(mgr)
-        out.reserve_total_observed(capacity, CollectionObserver.disabled()) catch {
+        out.reserve_total_plain(capacity) catch {
             assert_msg(false, "Vec capacity allocation failed")
         }
         return out
@@ -48,7 +48,7 @@ impl[T] Vec[T] {
 
     pub fn try_with_capacity(capacity: i64) -> Result[Vec[T], CollectionErrorKind] {
         let mut out = Vec[T].new()
-        out.reserve_total_observed(capacity, CollectionObserver.disabled()) catch kind { return Err(kind) }
+        out.reserve_total_plain(capacity) catch kind { return Err(kind) }
         return Ok(out)
     }
 
@@ -105,44 +105,70 @@ impl[T] Vec[T] {
     pub fn try_reserve(mut self, additional: usize) -> Result[void, CollectionErrorKind] {
         let delta = checked_usize_to_i64(additional) catch kind { return Err(kind) }
         if delta > CUSTOM_MEM_BIT - 1 - self.count { return Err(CollectionErrorKind.CapacityExceeded) }
-        return self.reserve_total_observed(self.count + delta, CollectionObserver.disabled())
+        return self.reserve_total_plain(self.count + delta)
     }
 
     /// At most one allocation. Move the prefix only after allocation succeeds.
     @no_suspend
     pub fn try_reserve_total(mut self, capacity: usize) -> Result[void, CollectionErrorKind] {
         let total = checked_usize_to_i64(capacity) catch kind { return Err(kind) }
-        return self.reserve_total_observed(total, CollectionObserver.disabled())
+        return self.reserve_total_plain(total)
     }
 
+    // Both paths use the same checked growth policy. Zero means no allocation.
+    @no_alloc
     @no_suspend
-    pub fn reserve_total_observed(mut self, capacity: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+    fn next_growth_capacity(self, capacity: i64) -> Result[i64, CollectionErrorKind] {
         if capacity < 0 { return Err(CollectionErrorKind.IndexOutOfRange) }
         let cap = self.capacity()
-        if capacity <= cap { return Ok(void) }
+        if capacity <= cap { return Ok(0) }
+        let limit = buffer_limit(contiguous_stride[T](), contiguous_align[T]())
+        if capacity > limit { return Err(CollectionErrorKind.CapacityExceeded) }
+        let next = if cap <= limit / 2 && capacity < cap * 2 { cap * 2 } else { capacity }
+        return Ok(next)
+    }
+
+    // Only move the initialized prefix after the new allocation succeeds.
+    @no_suspend
+    fn grow_to(mut self, next: i64) -> bool {
         let stride = contiguous_stride[T]()
         let alignment = contiguous_align[T]()
-        let limit = buffer_limit(stride, alignment)
-        if capacity > limit {
-            observer.reject(CollectionResourceOp.CapacityRejected)
-            return Err(CollectionErrorKind.CapacityExceeded)
-        }
-        let next = if cap <= limit / 2 && capacity < cap * 2 { cap * 2 } else { capacity }
-        if !observer.permits_backing(next, stride) {
-            observer.reject(CollectionResourceOp.BudgetRejected)
-            return Err(CollectionErrorKind.BudgetExceeded)
-        }
-        let started = observer.begin()
         let manager = buffer_manager(self.data, self.tagged)
         let data = buffer_alloc(manager, next * stride, alignment)
-        if data == 0 {
-            observer.reject(CollectionResourceOp.AllocationRejected)
-            return Err(CollectionErrorKind.AllocationFailed)
-        }
+        if data == 0 { return false }
         buffer_copy(data, self.data, self.count * stride)
         buffer_free(self.data, self.tagged, alignment)
         self.data = data
         self.tagged = (self.tagged & CUSTOM_MEM_BIT) | next
+        return true
+    }
+
+    // Keep clock and event effects out of unobserved callers' call graphs.
+    @no_suspend
+    fn reserve_total_plain(mut self, capacity: i64) -> Result[void, CollectionErrorKind] {
+        let next = self.next_growth_capacity(capacity) catch kind { return Err(kind) }
+        if next != 0 && !self.grow_to(next) { return Err(CollectionErrorKind.AllocationFailed) }
+        return Ok(void)
+    }
+
+    @no_suspend
+    pub fn reserve_total_observed(mut self, capacity: i64, observer: CollectionObserver) -> Result[void, CollectionErrorKind] {
+        let next = self.next_growth_capacity(capacity) catch kind {
+            if let CollectionErrorKind.CapacityExceeded = kind {
+                observer.reject(CollectionResourceOp.CapacityRejected)
+            }
+            return Err(kind)
+        }
+        if next == 0 { return Ok(void) }
+        if !observer.permits_elements[T](next) {
+            observer.reject(CollectionResourceOp.BudgetRejected)
+            return Err(CollectionErrorKind.BudgetExceeded)
+        }
+        let started = observer.begin()
+        if !self.grow_to(next) {
+            observer.reject(CollectionResourceOp.AllocationRejected)
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
         observer.complete(CollectionResourceOp.Grow, started)
         return Ok(void)
     }
