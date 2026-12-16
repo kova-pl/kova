@@ -1819,7 +1819,43 @@ fn bmeta_drop_template(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         ",\"io\":" + bmeta_bool(has_decl_flag(flags, DECL_IO)) + "}"
 }
 
-fn bmeta_collect_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, entry: i64, impls: i64) {
+// Evidence is part of the public contract, separate from the coherence key.
+// Number parameters in receiver traversal order to make alpha-renaming stable.
+fn bmeta_impl_evidence(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, variables: i64, key: String) -> String {
+    let parameters = ivec_get(entry, 5)
+    let bindings = ivec_get(entry, 4)
+    if parameters == 0 && ivec_len(bindings) == 0 { return "" }
+    let conditions = svec_new()
+    if ivec_len(parameters) != ivec_len(variables) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0724", "generic impl parameter is not fixed by its receiver")
+        return ""
+    }
+    for i in 0..ivec_len(variables) {
+        let position = type_component(decl_scope, ivec_get(variables, i), 0)
+        let bounds = generic_definition_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, position)
+        let names = svec_new()
+        for j in 0..ivec_len(bounds) {
+            let bound = ivec_get(bounds, j)
+            let name = if bound >= 0 { bmeta_impl_identity(input_scope, decl_scope, emit_scope, bound) } else { capability_name(bound) }
+            if name == "" {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, position, "E0210", "unknown implementation bound")
+                return ""
+            }
+            let _name = svec_push(names, bmeta_quote(name))
+        }
+        let _row = svec_push(conditions, "[" + bmeta_join(names, ",") + "]")
+    }
+    let names = trait_assoc_names(decl_scope, ivec_get(entry, 1))
+    let associated = svec_new()
+    for i in 0..ivec_len(bindings) {
+        let term = bmeta_receiver_term(input_scope, decl_scope, emit_scope, ivec_get(bindings, i), variables, true)
+        let _row = svec_push(associated, "[" + bmeta_quote(svec_get(names, i)) + "," + bmeta_quote(term) + "]")
+    }
+    let evidence = "[[" + bmeta_join(conditions, ",") + "],[" + bmeta_join(associated, ",") + "]]"
+    return ",\"impl_evidence\":" + evidence + ",\"evidence_hash\":" + bmeta_quote(bmeta_fingerprint(key + evidence))
+}
+
+fn bmeta_collect_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, entry: i64, impls: i64) {
     let pos = ivec_get(entry, 0)
     if ivec_get(entry, 8) != 0 || !same_package(source_snapshot_of(input_scope), owner, token_package(source_snapshot_of(input_scope), pos)) || !bmeta_public_impl(decl_scope, entry) { return }
     let tr = ivec_get(entry, 1)
@@ -1829,17 +1865,19 @@ fn bmeta_collect_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scop
     let head = "impl " + trait_name + " for " + receiver
     let trait_pkg = bmeta_type_owner(input_scope, decl_scope, tr)
     let symbol = package_symbol(trait_pkg, aggregate_base_name(input_scope, decl_scope, tr))
-    let key = "[" + bmeta_quote(symbol) + "," + bmeta_receiver_term(input_scope, decl_scope, emit_scope, ty, ivec_new(), false) + "]"
+    let variables = ivec_new()
+    let key = "[" + bmeta_quote(symbol) + "," + bmeta_receiver_term(input_scope, decl_scope, emit_scope, ty, variables, false) + "]"
+    let evidence = bmeta_impl_evidence(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, entry, variables, key)
     bmeta_insert(impls, "{\"name\":" + bmeta_quote(head) + ",\"trait\":" + bmeta_quote(trait_name) +
         ",\"type\":" + bmeta_quote(receiver) + ",\"trait_pkg\":" + bmeta_quote(trait_pkg) +
         ",\"type_pkg\":" + bmeta_quote(bmeta_type_owner(input_scope, decl_scope, ty)) + ",\"impl_pkg\":" + bmeta_quote(package_name(input_scope, pos)) +
-        ",\"canonical_key\":" + key + ",\"canonical_key_hash\":" + bmeta_quote(bmeta_fingerprint(key)) + bmeta_drop_template(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry) + "}")
+        ",\"canonical_key\":" + key + ",\"canonical_key_hash\":" + bmeta_quote(bmeta_fingerprint(key)) + evidence + bmeta_drop_template(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry) + "}")
 }
 
-fn bmeta_collect_impls(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, impls: i64) {
+fn bmeta_collect_impls(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, impls: i64) {
     let mut i = 0
     while i < ivec_len(impl_index_of(decl_scope).trait_implementations) {
-        bmeta_collect_impl(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, ivec_get(impl_index_of(decl_scope).trait_implementations, i), impls)
+        bmeta_collect_impl(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, owner, ivec_get(impl_index_of(decl_scope).trait_implementations, i), impls)
         i += 1
     }
 }

@@ -869,6 +869,47 @@ fn bmeta_read_drop_template(input_scope: InputScope, out: i64, node: i64) -> boo
     return true
 }
 
+// The decoded JSON is temporary. Keep only canonical string pairs in the
+// declaration index after its three original coherence fields.
+fn bmeta_read_evidence(input_scope: InputScope, node: i64, entry: i64) -> bool {
+    let evidence = bmeta_field(input_scope, node, "impl_evidence")
+    if evidence == 0 { return bmeta_field(input_scope, node, "evidence_hash") == 0 }
+    let key = bmeta_field(input_scope, node, "canonical_key")
+    let terms = bmeta_array(key)
+    let items = bmeta_array(evidence)
+    if ivec_len(terms) != 2 || ivec_len(items) != 2 || ivec_get(ivec_get(items, 0), 0) != TOK_LBRACKET ||
+        ivec_get(ivec_get(items, 1), 0) != TOK_LBRACKET { return false }
+    let variables = ivec_new()
+    let ty = bmeta_string(input_scope, bmeta_field(input_scope, node, "type_pkg"))
+    if bmeta_impl_term(input_scope, ivec_get(terms, 1), ty, variables) != svec_get(entry, 1) { return false }
+    let conditions = bmeta_array(ivec_get(items, 0))
+    if ivec_len(conditions) != ivec_len(variables) { return false }
+    let _version = svec_push(entry, "impl_evidence_v1")
+    for i in 0..ivec_len(conditions) {
+        let row = ivec_get(conditions, i)
+        if ivec_get(row, 0) != TOK_LBRACKET { return false }
+        let bounds = bmeta_array(row)
+        for j in 0..ivec_len(bounds) {
+            let name = bmeta_decoded(input_scope, ivec_get(bounds, j))
+            if name == "" { return false }
+            let _id = svec_push(entry, "$" + i64_text(i))
+            let _bound = svec_push(entry, name)
+        }
+    }
+    let associated = bmeta_array(ivec_get(items, 1))
+    for i in 0..ivec_len(associated) {
+        let pair = bmeta_array(ivec_get(associated, i))
+        if ivec_len(pair) != 2 { return false }
+        let name = bmeta_decoded(input_scope, ivec_get(pair, 0))
+        let term = bmeta_decoded(input_scope, ivec_get(pair, 1))
+        if !bmeta_identifier(name, false) || term == "" { return false }
+        let _name = svec_push(entry, name)
+        let _term = svec_push(entry, term)
+    }
+    let digest = bmeta_fingerprint(bmeta_key_json(input_scope, key) + bmeta_key_json(input_scope, evidence))
+    return digest == bmeta_string(input_scope, bmeta_field(input_scope, node, "evidence_hash"))
+}
+
 fn bmeta_read_impl(decl_scope: DeclScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, metadata_input: InputScope, node: i64, owner: String, file: String) {
     let mut trait_name = bmeta_string(metadata_input, bmeta_field(metadata_input, node, "trait"))
     let mut receiver = bmeta_decoded(metadata_input, bmeta_field(metadata_input, node, "type"))
@@ -896,7 +937,107 @@ fn bmeta_read_impl(decl_scope: DeclScope, eval_scope: EvalScope, report_scope: R
     let _trait = svec_push(entry, trait_name)
     let _receiver = svec_push(entry, receiver)
     let _owner = svec_push(entry, owner)
+    if !bmeta_read_evidence(metadata_input, node, entry) {
+        report_error(report_scope, request_scope, "E0891", file, 1, 1, "invalid conditional implementation evidence")
+        return
+    }
     let _entry = ivec_push(impl_index_of(decl_scope).imported_impls, entry)
+}
+
+// Metadata variables are numbered by first occurrence in the canonical
+// receiver, so use the same order when recovering the caller's type IDs.
+fn imported_arguments(decl_scope: DeclScope, pattern: i64, owner: i64, bindings: i64) -> bool {
+    let kind = aggregate_kind(decl_scope, pattern)
+    if kind == AGG_GENERIC_VAR { return match_impl_receiver(decl_scope, bindings, pattern, owner) }
+    if kind != 15 || !is_impl_pattern(decl_scope, pattern) { return true }
+    let parts = member_types(decl_scope, pattern)
+    let actual = aggregate_kind(decl_scope, owner)
+    if actual == AGG_REF || actual == AGG_OPTION {
+        return ivec_len(parts) == 2 && imported_arguments(decl_scope, ivec_get(parts, 1), type_component(decl_scope, owner, 0), bindings)
+    }
+    let arguments = pattern_parts(decl_scope, owner)
+    if ivec_len(parts) != ivec_len(arguments) + 1 { return false }
+    for i in 0..ivec_len(arguments) {
+        if !imported_arguments(decl_scope, ivec_get(parts, i + 1), ivec_get(arguments, i), bindings) { return false }
+    }
+    return true
+}
+
+fn imported_requirement(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, name: String) -> i64 {
+    let capability = capability_bound(name)
+    if capability != -1 { return capability }
+    let table = aggregate_table(type_store_of(decl_scope))
+    for i in 0..ivec_len(table) {
+        let ty = i + first_aggregate_type()
+        if aggregate_kind(decl_scope, ty) == AGG_TRAIT && bmeta_impl_identity(input_scope, decl_scope, emit_scope, ty) == name { return ty }
+    }
+    return -1
+}
+
+fn imported_witness(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pattern: i64, bindings: i64) -> i64 {
+    let kind = aggregate_kind(decl_scope, pattern)
+    if kind == AGG_GENERIC_VAR { return impl_argument(bindings, pattern) }
+    let head = if kind == 15 { type_component(decl_scope, pattern, 0) } else { pattern }
+    let name = svec_get(type_store_of(decl_scope).metadata_type_names, type_component(decl_scope, head, 0))
+    if kind == 15 {
+        let parts = member_types(decl_scope, pattern)
+        let args = ivec_new()
+        for i in 1..ivec_len(parts) {
+            let arg = imported_witness(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(parts, i), bindings)
+            if arg < 0 { return -1 }
+            let _arg = ivec_push(args, arg)
+        }
+        let templates = specialization_queue_of(decl_scope).aggregate_templates
+        for i in 0..ivec_len(templates) {
+            let template = ivec_get(templates, i)
+            let pos = ivec_get(template, 0)
+            if qualified_name(package_name(input_scope, pos), token_text(token_buffer_of(input_scope), pos)) == name {
+                return instantiate_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, package_declaration_name(input_scope, decl_scope, emit_scope, pos), args)
+            }
+        }
+        return -1
+    }
+    let count = ivec_len(aggregate_table(type_store_of(decl_scope))) + first_aggregate_type()
+    for ty in 0..count {
+        let tag = aggregate_kind(decl_scope, ty)
+        if (ty < first_aggregate_type() || (tag >= AGG_STRUCT && tag <= AGG_ENUM && aggregate_arguments(decl_scope, ty) == 0)) &&
+            bmeta_impl_identity(input_scope, decl_scope, emit_scope, ty) == name { return ty }
+    }
+    return -1
+}
+
+fn imported_evidence_holds(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, trait_ty: i64, owner: i64, receiver: String, path: i64) -> bool {
+    let requirements = trait_assoc_bounds(decl_scope, trait_ty)
+    // Legacy entries are still useful for coherence, but an erased generic
+    // receiver or a missing associated binding is never positive evidence.
+    if svec_len(entry) == 3 {
+        return svec_get(entry, 1) == receiver && !is_impl_pattern(decl_scope, owner) && ivec_len(requirements) == 0
+    }
+    let pattern = metadata_pattern(decl_scope, eval_scope, svec_get(entry, 1), -1, 0)
+    let actual = metadata_pattern(decl_scope, eval_scope, receiver, -2, 0)
+    let bindings = ivec_new()
+    if !match_impl_receiver(decl_scope, ivec_new(), pattern, actual) || !imported_arguments(decl_scope, pattern, owner, bindings) { return false }
+    let mut associated = 0
+    let mut i = 4
+    while i < svec_len(entry) {
+        let subject = svec_get(entry, i)
+        let predicate = svec_get(entry, i + 1)
+        if str_starts_with(subject, "$") {
+            let argument = impl_argument(bindings, metadata_pattern(decl_scope, eval_scope, subject, -1, 0))
+            let bound = imported_requirement(input_scope, decl_scope, emit_scope, predicate)
+            if !prove_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bound, argument, path) { return false }
+        } else {
+            if associated >= ivec_len(requirements) || svec_get(trait_assoc_names(decl_scope, trait_ty), associated) != subject { return false }
+            let bound = ivec_get(requirements, associated)
+            if bound != -1 {
+                let ty = imported_witness(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, metadata_pattern(decl_scope, eval_scope, predicate, -1, 0), bindings)
+                if !prove_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bound, ty, path) { return false }
+            }
+            associated += 1
+        }
+        i += 2
+    }
+    return associated == ivec_len(requirements)
 }
 
 fn bmeta_source_has_word(input_scope: InputScope, word: String) -> bool {
@@ -1451,7 +1592,7 @@ fn bmeta_valid_comptime_body(body: String) -> bool {
 fn bmeta_known_extension(feature: String) -> bool {
     return str_eq(feature, "annotations") || str_eq(feature, "comptime") || str_eq(feature, "target_layout") ||
         str_eq(feature, "const_generics") || str_eq(feature, "dyn_trait") || feature == "qualified_imports" ||
-        feature == "scoped_mut_callbacks_v2" || feature == "siv_trait_coherence_v1"
+        feature == "scoped_mut_callbacks_v2" || feature == "siv_trait_coherence_v1" || feature == "impl_evidence_v1"
 }
 
 fn bmeta_check_extensions(report_scope: ReportScope, request_scope: RequestScope, metadata_input: InputScope, requirements: i64, file: String) -> bool {
