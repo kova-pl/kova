@@ -87,3 +87,20 @@ fn main() {
 """)
     errors = kova.diagnostics(source)
     assert code in {error["code"] for error in errors}, errors
+
+
+def test_fallible_argument_keeps_receiver_armed(kova):
+    source = kova.source("argument.kova", HEADER + """
+fn fail() -> Result[i64, i64] { return Err(7) }
+fn run() -> Result[i64, i64] {
+    let ticket = Ticket { id: 12 }
+    let job = move |n: i64| { println(f"unexpected {n}"); ticket.drop() }
+    job(fail()?)
+    return Ok(0)
+}
+fn main() {
+    let _ = run() catch { println("caught"); 0 }
+}
+""")
+    result = kova.run("run", "--verify-llvm", "--sanitize=mem", source)
+    assert result.stdout.decode().splitlines() == ["drop 12", "caught"]
