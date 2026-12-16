@@ -244,16 +244,42 @@ jobs:
             ! readelf -W -V "$exe" | grep -E 'GLIBC_|GLIBCXX_'
           done
 
-      - name: Test the public Stage-1 compiler and native libraries
-        run: ctest --test-dir "$BUILD_DIR" --parallel 4 -LE release_bootstrap --output-on-failure
       - name: Full stage 2/3 bootstrap reproducibility
-        run: ctest --test-dir "$BUILD_DIR" -L release_bootstrap --no-tests=error --output-on-failure
+        run: |
+          set -euo pipefail
+          overlap_dir=$(mktemp -d "$RUNNER_TEMP/kova-ctest-overlap.XXXXXXXX")
+          trap 'rm -rf -- "$overlap_dir"' EXIT
+          mkdir -p "$overlap_dir/unit-tmp" "$overlap_dir/bootstrap-tmp"
+          (
+            export TMPDIR="$overlap_dir/unit-tmp"
+            ctest --test-dir "$BUILD_DIR" --parallel 2 -LE release_bootstrap --output-on-failure
+          ) >"$overlap_dir/unit.log" 2>&1 &
+          unit_pid=$!
+          (
+            export TMPDIR="$overlap_dir/bootstrap-tmp"
+            export KEEL_NO_CACHE=1 KEEL_CACHE_ACCEL=0 KEEL_FRONTEND_CACHE=0 KEEL_CGU_CACHE=0
+            ctest --test-dir "$BUILD_DIR" -L release_bootstrap --no-tests=error --output-on-failure
+          ) >"$overlap_dir/bootstrap.log" 2>&1 &
+          boot_pid=$!
+          unit_rc=0
+          boot_rc=0
+          wait "$unit_pid" || unit_rc=$?
+          wait "$boot_pid" || boot_rc=$?
+          echo "=== Isolated CTest (-LE release_bootstrap) exit=$unit_rc ==="
+          cat -- "$overlap_dir/unit.log"
+          echo "=== Stage 2/3 Bootstrap CTest (-L release_bootstrap) exit=$boot_rc ==="
+          cat -- "$overlap_dir/bootstrap.log"
+          if ((unit_rc != 0 || boot_rc != 0)); then
+            exit 1
+          fi
 
       - name: Verify public compiler bootstrap fixed point
         run: bash scripts/verify_bootstrap.sh "$BUILD_DIR"
 
       # --gate=all already runs verify_core, so the stage1-core gate is redundant here.
       - name: Verify public Stage-1 conformance
+        env:
+          PARITY_JOBS: '4'
         run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
 
       - name: Package and smoke test the relocated public compiler
@@ -271,6 +297,11 @@ jobs:
           tar -tzf "$archive" | grep -E '/include/.+$'
           tar -tzf "$archive" | grep -E '/LICENSE$'
           grep -E "^[a-f0-9]{64}  kova-v[^ ]+-${RELEASE_TARGET}\.tar\.gz$" \
+            "$KOVA_DIST_DIR/SHA256SUMS.txt"
+          debug_archive="$KOVA_DIST_DIR/kova-v${RELEASE_VERSION#v}-${RELEASE_TARGET}-debug.tar.gz"
+          test -f "$debug_archive"
+          tar -tzf "$debug_archive" | grep -E '/bin/.+$'
+          grep -E "^[a-f0-9]{64}  kova-v[^ ]+-${RELEASE_TARGET}-debug\.tar\.gz$" \
             "$KOVA_DIST_DIR/SHA256SUMS.txt"
 
       - name: Upload release archive and checksum
@@ -385,6 +416,11 @@ jobs:
           tar -tzf "$archive" | grep -E '/LICENSE$'
           grep -E "^[a-f0-9]{64}  kova-v[^ ]+-${RELEASE_TARGET}\.tar\.gz$" \
             "$KOVA_DIST_DIR/SHA256SUMS.txt"
+          debug_archive="$KOVA_DIST_DIR/kova-v${RELEASE_VERSION#v}-${RELEASE_TARGET}-debug.tar.gz"
+          test -f "$debug_archive"
+          tar -tzf "$debug_archive" | grep -E '/bin/.+$'
+          grep -E "^[a-f0-9]{64}  kova-v[^ ]+-${RELEASE_TARGET}-debug\.tar\.gz$" \
+            "$KOVA_DIST_DIR/SHA256SUMS.txt"
 
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@v4
@@ -468,10 +504,49 @@ jobs:
             }
           }
 
-      - name: Test the public Stage-1 compiler and native libraries
-        run: ctest --test-dir $env:BUILD_DIR --parallel 4 -LE release_bootstrap --output-on-failure
       - name: Full stage 2/3 bootstrap reproducibility
-        run: ctest --test-dir $env:BUILD_DIR -L release_bootstrap --no-tests=error --output-on-failure
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $overlapDir = Join-Path $env:RUNNER_TEMP ("kova-ctest-overlap-" + [System.Guid]::NewGuid().ToString('N'))
+          $unitTmp = Join-Path $overlapDir 'unit-tmp'
+          $bootTmp = Join-Path $overlapDir 'bootstrap-tmp'
+          New-Item -ItemType Directory -Path $unitTmp, $bootTmp -Force | Out-Null
+          $unitOut = Join-Path $overlapDir 'unit.out.log'
+          $unitErr = Join-Path $overlapDir 'unit.err.log'
+          $bootOut = Join-Path $overlapDir 'boot.out.log'
+          $bootErr = Join-Path $overlapDir 'boot.err.log'
+          try {
+            $unitJob = Start-Job -ScriptBlock {
+              param($dir, $tmp, $outLog, $errLog)
+              $env:TMP = $tmp; $env:TEMP = $tmp
+              & ctest --test-dir $dir --parallel 2 -LE release_bootstrap --output-on-failure 1>$outLog 2>$errLog
+              return $LASTEXITCODE
+            } -ArgumentList $env:BUILD_DIR, $unitTmp, $unitOut, $unitErr
+            $bootJob = Start-Job -ScriptBlock {
+              param($dir, $tmp, $outLog, $errLog)
+              $env:TMP = $tmp; $env:TEMP = $tmp
+              $env:KEEL_NO_CACHE = '1'; $env:KEEL_CACHE_ACCEL = '0'
+              $env:KEEL_FRONTEND_CACHE = '0'; $env:KEEL_CGU_CACHE = '0'
+              & ctest --test-dir $dir -L release_bootstrap --no-tests=error --output-on-failure 1>$outLog 2>$errLog
+              return $LASTEXITCODE
+            } -ArgumentList $env:BUILD_DIR, $bootTmp, $bootOut, $bootErr
+            Wait-Job -Job $unitJob, $bootJob | Out-Null
+            $unitRc = [int](Receive-Job -Job $unitJob | Select-Object -Last 1)
+            $bootRc = [int](Receive-Job -Job $bootJob | Select-Object -Last 1)
+            Remove-Job -Job $unitJob, $bootJob -Force
+            Write-Host "=== Isolated CTest (-LE release_bootstrap) exit=$unitRc ==="
+            if (Test-Path $unitOut) { Get-Content -LiteralPath $unitOut }
+            if (Test-Path $unitErr) { Get-Content -LiteralPath $unitErr }
+            Write-Host "=== Stage 2/3 Bootstrap CTest (-L release_bootstrap) exit=$bootRc ==="
+            if (Test-Path $bootOut) { Get-Content -LiteralPath $bootOut }
+            if (Test-Path $bootErr) { Get-Content -LiteralPath $bootErr }
+            if ($unitRc -ne 0 -or $bootRc -ne 0) {
+              throw "Overlapped CTest/bootstrap failed (unit=$unitRc, bootstrap=$bootRc)"
+            }
+          }
+          finally {
+            Remove-Item -Recurse -Force -LiteralPath $overlapDir -ErrorAction SilentlyContinue
+          }
 
       - name: Verify public compiler bootstrap fixed point
         run: pwsh -File scripts/verify_bootstrap.ps1 -BuildDir $env:BUILD_DIR
@@ -510,6 +585,24 @@ jobs:
           $expected = $records[0].Split(' ')[0]
           $actual = (Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($expected -ne $actual) { throw 'Windows checksum mismatch.' }
+          $debugArchive = Get-ChildItem -LiteralPath $env:KOVA_DIST_DIR -Filter 'kova-v*-windows-x86_64-debug.zip' |
+            Select-Object -First 1
+          if (-not $debugArchive) { throw 'Windows debug sidecar archive is missing.' }
+          $debugEntries = [System.IO.Compression.ZipFile]::OpenRead($debugArchive.FullName)
+          try {
+            $debugNames = $debugEntries.Entries | ForEach-Object { $_.FullName }
+            if (-not ($debugNames -match '/bin/.+$')) { throw 'Windows debug sidecar bin/ payload is missing.' }
+          }
+          finally {
+            $debugEntries.Dispose()
+          }
+          $debugPattern = '^[a-f0-9]{64}  ' + [regex]::Escape($debugArchive.Name) + '$'
+          $debugRecords = @(Get-Content -LiteralPath (Join-Path $env:KOVA_DIST_DIR 'SHA256SUMS.txt') |
+            Where-Object { $_ -cmatch $debugPattern })
+          if ($debugRecords.Count -ne 1) { throw 'Windows debug sidecar SHA256SUMS.txt record is malformed.' }
+          $debugExpected = $debugRecords[0].Split(' ')[0]
+          $debugActual = (Get-FileHash -LiteralPath $debugArchive.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($debugExpected -ne $debugActual) { throw 'Windows debug sidecar checksum mismatch.' }
 
       - name: Upload release archive and checksum
         uses: actions/upload-artifact@v4
@@ -571,19 +664,21 @@ jobs:
             cp -- "$directory/$archive" "release/$archive"
             printf '%s  %s\n' "$hash" "$archive" >> "release/SHA256SUMS.txt"
             debug_archive="kova-$RELEASE_VERSION-$target-debug.$extension"
-            if [[ -f "$directory/$debug_archive" ]]; then
-              debug_hash=$(awk -v archive="$debug_archive" '
-                length($1) != 64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^[A-Za-z0-9._+-]+$/ ||
-                  $0 != $1 "  " $2 || seen[$2]++ { exit 1 }
-                $2 == archive { count++; digest = $1 }
-                END { if (count != 1) exit 1; print digest }
-              ' "$directory/SHA256SUMS.txt") || {
-                echo "::error::Invalid checksum record for $debug_archive"
-                exit 1
-              }
-              cp -- "$directory/$debug_archive" "release/$debug_archive"
-              printf '%s  %s\n' "$debug_hash" "$debug_archive" >> "release/SHA256SUMS.txt"
+            if [[ ! -f "$directory/$debug_archive" ]]; then
+              echo "::error::Missing debug sidecar archive $debug_archive"
+              exit 1
             fi
+            debug_hash=$(awk -v archive="$debug_archive" '
+              length($1) != 64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^[A-Za-z0-9._+-]+$/ ||
+                $0 != $1 "  " $2 || seen[$2]++ { exit 1 }
+              $2 == archive { count++; digest = $1 }
+              END { if (count != 1) exit 1; print digest }
+            ' "$directory/SHA256SUMS.txt") || {
+              echo "::error::Invalid checksum record for $debug_archive"
+              exit 1
+            }
+            cp -- "$directory/$debug_archive" "release/$debug_archive"
+            printf '%s  %s\n' "$debug_hash" "$debug_archive" >> "release/SHA256SUMS.txt"
           done
           sort -k 2,2 -o "release/SHA256SUMS.txt" "release/SHA256SUMS.txt"
           export KOVA_SOURCE_ROOT="$GITHUB_WORKSPACE"
