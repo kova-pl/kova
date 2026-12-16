@@ -299,7 +299,11 @@ fn emit_defer_callback(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         buf_push_str(locals, f"LET {name} {kir} (field (var $env) {field} {i64_text(index)})\n")
         index += 1
         // Explicit deferred moves also update the original owner's flags.
-        let plan = ivec_get(move_graph_of(frame_scope).var_drop_plans, binding)
+        // A capture belongs to this invocation. A deferred move inside the
+        // callback must never capture addresses of the parent frame's flags.
+        let plan = if binding < closure_frame_of(frame_scope).closure_base { 0 } else {
+            ivec_get(move_graph_of(frame_scope).var_drop_plans, binding)
+        }
         let mut j = 0
         while plan != 0 && j < svec_len(plan) {
             let flag = svec_get(plan, j + 1)
@@ -618,7 +622,9 @@ fn emit_guarded_drop(input_scope: InputScope, frame_scope: FrameScope, emit_scop
 // Reinitialization evaluates the new value first. On a failing RHS the
 // original flags remain armed for the ordinary early-return cleanup.
 fn update_affine_drop(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, binding: i64, place: String, replace: bool) {
-    if binding < 0 { return }
+    // Captures have independent move obligations. Their caller disarms its
+    // own flags when ownership is transferred, never from the callback.
+    if binding < 0 || binding < closure_frame_of(frame_scope).closure_base { return }
     let plan = ivec_get(move_graph_of(frame_scope).var_drop_plans, binding)
     if plan == 0 { return }
     let mut i = svec_len(plan)
