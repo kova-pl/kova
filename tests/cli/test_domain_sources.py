@@ -171,6 +171,16 @@ fn two(x: ArenaMgr, y: ArenaMgr, c: bool) -> ArenaMgr {
         result = self.invoke(valid, "check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_captured_release_occurs_on_invocation(self):
+        self.rejected(main("let f = || { a.destroy(); return a.limit_bytes() }\n    return f()"),
+                      "return a.limit_bytes()")
+        code = "let close = || { a.destroy() }\n    close()\n    return a.limit_bytes()"
+        self.rejected(main(code), "return a.")
+        safe = main("let close = || { a.destroy() }\n    let copied = a.limit_bytes()\n"
+                    "    close()\n    return copied")
+        result = self.invoke(safe, "check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_armed_cleanup_counts_as_last_use(self):
         source = """import std.collections.{Vec}
 import std.mem.{ArenaMgr, ByteSize}
