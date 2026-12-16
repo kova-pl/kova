@@ -483,16 +483,21 @@ fn lil_emit_backend_object(backend: LilBackend, cgu: LilCgu, parsed: LkpModule, 
                            nodes: Option[DomainVec[LilKirNode]], lowering: LilLowerOptions, options: LilBackendOptions, shared: bool,
                            output: String, storage: DomainVec[DomainBytes]) -> Result[void, String] {
     return lil_emit_object(backend, cgu, options, output, storage, |records: DomainVec[String]| {
-        if let Some(input) = nodes {
-            let start = lil_now()
-            defer lil_tick(backend, 1, start)
-            return lil_lower_records(parsed, lowering, records, || {
-                let _result = try lil_run_lower(input, lowering, Some(parsed), None, shared, Some(records))
-                return Ok(void)
-            })
-        }
-        return lil_prepare_records(backend, parsed, kir, lowering, shared, records)
+        return lil_prepare_input_records(backend, parsed, kir, nodes, lowering, shared, records)
     })
+}
+
+fn lil_prepare_input_records(backend: LilBackend, parsed: LkpModule, kir: String, nodes: Option[DomainVec[LilKirNode]],
+                             lowering: LilLowerOptions, shared: bool, records: DomainVec[String]) -> Result[void, String] {
+    if let Some(input) = nodes {
+        let start = lil_now()
+        defer lil_tick(backend, 1, start)
+        return lil_lower_records(parsed, lowering, records, || {
+            let _result = try lil_run_lower(input, lowering, Some(parsed), None, shared, Some(records))
+            return Ok(void)
+        })
+    }
+    return lil_prepare_records(backend, parsed, kir, lowering, shared, records)
 }
 
 pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: String,
@@ -626,14 +631,26 @@ fn lil_inspect_analysis(parsed: LkpModule, request: LilInspectOptions) -> Result
 
 pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options: LilBackendOptions,
                                       request: LilInspectOptions) -> Result[LilInspectOutput, String] {
+    return lil_backend_inspect_input(backend, kir, options, request, None)
+}
+
+// Inspection and emission share the verified, borrowed module. Re-parsing KIR
+// would lose the cleanup proofs and produce a different coroutine strategy.
+pub fn lil_backend_inspect_input(mut backend: LilBackend, kir: String, options: LilBackendOptions,
+                                 request: LilInspectOptions, prepared: Option[LilPreparedInput]) -> Result[LilInspectOutput, String] {
     lil_reset(backend)
-    let start = lil_now()
-    let parsed = lkp_parse_kir(kir) catch message {
-        lil_tick(backend, 0, start)
-        return Err(message)
+    let parsed = if let Some(input) = prepared { input.module } else {
+        let parse_start = lil_now()
+        let module = lkp_parse_kir(kir) catch message {
+            lil_tick(backend, 0, parse_start)
+            return Err(message)
+        }
+        lil_tick(backend, 0, parse_start)
+        module
     }
-    defer lkp_free_module(parsed)
-    lil_tick(backend, 0, start)
+    defer { if prepared.is_none() { lkp_free_module(parsed) } }
+    let prepared_nodes: Option[DomainVec[LilKirNode]] = if let Some(input) = prepared { Some(input.nodes) } else { None }
+    if prepared.is_some() { backend.timings.index_set(7, 1) }
     let mut result = LilInspectOutput { ll: "", graph: "", header: "", ir: "" }
     if request.dump_ir || request.graph_format != "" || request.header_path != "" {
         if let Some(inspect) = backend.hooks.inspect { result = try inspect(parsed, request) }
@@ -650,7 +667,7 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
             let target = LilTarget { kind: 1, triple: options.target, data_layout: layout }
             let records = DomainVec[String].new()
             defer records.drop()
-            try lil_prepare_records(backend, parsed, kir, lil_lower_options(options, target, true), options.inspect_shared, records)
+            try lil_prepare_input_records(backend, parsed, kir, prepared_nodes, lil_lower_options(options, target, true), options.inspect_shared, records)
             let start = lil_now()
             defer lil_tick(backend, 2, start)
             result.ll = try lmr_inspect_target(target, records)
@@ -662,7 +679,7 @@ pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options:
         let lowering = lil_lower_options(options, cgu.target, true)
         let records = DomainVec[String].new()
         defer records.drop()
-        try lil_prepare_records(backend, parsed, kir, lowering, options.inspect_shared, records)
+        try lil_prepare_input_records(backend, parsed, kir, prepared_nodes, lowering, options.inspect_shared, records)
         let emit_start = lil_now()
         defer lil_tick(backend, 2, emit_start)
         try lil_construct_producer_module(cgu, records)
