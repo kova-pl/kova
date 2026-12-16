@@ -52,7 +52,7 @@ def test_stages_legacy_atomic_source_layout(tmp_path):
     for layout in ("stage1", "compiler"):
         assert (staged / layout / "kova_s1.kova").is_file()
         contracts = (staged / layout / "hir_contracts.kova").read_text(encoding="utf-8")
-        assert "let checked = hir_contract_parse(parsing, hir_contract_capture(), first, end, name)" in contracts
+        assert "let checked = hir_contract_parse(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, hir_contract_capture(), first, end, name)" in contracts
         assert "fn_hir_arena.evacuate(value)" not in contracts
     original = (root / "compiler/hir_contracts.kova").read_text(encoding="utf-8")
     assert "fn_hir_arena.evacuate(value)" in original
@@ -80,3 +80,17 @@ def test_link_source_copy_fallback(tmp_path, monkeypatch, is_directory):
     assert not destination.is_symlink()
     copied = destination / "arch.kova" if is_directory else destination
     assert copied.read_bytes() == contents
+
+
+def test_seed_domain_storage_preserves_runtime_type_names():
+    lower = runpy.run_path(str(SCRIPT))["seed_compiler_source"]
+    source = """import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap, DomainSet}
+let rows = DomainVec[DomainMap[String, DomainSet[i64]]].new()
+let name = "DomainVec" // DomainMap
+"""
+    assert lower("rows.kova", source) == """import std.collections.{Vec}
+import std.collections.{HashMap, HashSet}
+let rows = Vec[HashMap[String, HashSet[i64]]].new()
+let name = "DomainVec" // DomainMap
+"""

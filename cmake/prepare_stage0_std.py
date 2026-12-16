@@ -58,7 +58,20 @@ def stage_std_source(source, destination):
     destination.write_text(seed_std_source(text), encoding="utf-8")
 
 
+def seed_domain_storage(text):
+    # Only the pinned compiler recognizes the old collection names for
+    # evacuation. Its archived Vec and maps have the same header ABI.
+    # Preserve diagnostic strings, emitted source, and HIR name comparisons.
+    if "Domain" not in text or "package compiler.storage" in text.splitlines():
+        return text
+    names = {"DomainVec": "Vec", "DomainMap": "HashMap", "DomainSet": "HashSet"}
+    text = re.sub(r"(?m)^import stage1\.storage\.(?:vec|map)\.\{", "import std.collections.{", text)
+    return re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*|\bDomain(?:Vec|Map|Set)\b',
+                  lambda m: names.get(m[0], m[0]), text)
+
+
 def seed_compiler_source(name, text):
+    text = seed_domain_storage(text)
     # These lint policies postdate the portable seed. Stage-1 checks the
     # annotations in the original compiler sources.
     text = re.sub(r'(?m)^[ \t]*@allow\(W(?:1001|1210), reason: "[^"\n]*"\)\n', "", text)
