@@ -314,6 +314,16 @@ fn bmeta_record_invariant(input_scope: InputScope, node: i64) -> bool {
     return false
 }
 
+// An inferred affine wrapper does not introduce a new manual owner.
+// Reconstruct its ownership from the transmitted fields. For opaque records
+// and old manifests without this distinction keep the conservative obligation.
+fn bmeta_needs_unique_annotation(input_scope: InputScope, node: i64) -> bool {
+    if !bmeta_flag(input_scope, bmeta_field(input_scope, node, "unique")) { return false }
+    if !bmeta_flag(input_scope, bmeta_field(input_scope, node, "structural_unique")) { return true }
+    return bmeta_field(input_scope, node, "layout") == 0 &&
+        bmeta_flag(input_scope, bmeta_field(input_scope, node, "has_private_fields"))
+}
+
 fn bmeta_read_struct(input_scope: InputScope, domain: FrontendMetadataBuilder, out: i64, node: i64, owner: String) {
     let name = bmeta_string(input_scope, bmeta_field(input_scope, node, "name"))
     if !bmeta_identifier(name, false) { return }
@@ -325,7 +335,7 @@ fn bmeta_read_struct(input_scope: InputScope, domain: FrontendMetadataBuilder, o
         (bmeta_field(input_scope, node, "layout") == 0 && bmeta_flag(input_scope, bmeta_field(input_scope, node, "has_private_fields"))) {
         buf_push_str(out, "@thread_bound ")
     }
-    if bmeta_flag(input_scope, bmeta_field(input_scope, node, "unique")) { buf_push_str(out, "@unique ") }
+    if bmeta_needs_unique_annotation(input_scope, node) { buf_push_str(out, "@unique ") }
     if bmeta_flag(input_scope, bmeta_field(input_scope, node, "view")) { buf_push_str(out, "@view ") }
     bmeta_read_layout(input_scope, out, node, true)
     bmeta_read_new_policies(input_scope, out, node)
@@ -387,7 +397,7 @@ fn bmeta_read_enum(input_scope: InputScope, out: i64, node: i64) {
     let name = bmeta_string(input_scope, bmeta_field(input_scope, node, "name"))
     if !bmeta_identifier(name, false) { return }
     if bmeta_flag(input_scope, bmeta_field(input_scope, node, "thread_bound")) { buf_push_str(out, "@thread_bound ") }
-    if bmeta_flag(input_scope, bmeta_field(input_scope, node, "unique")) { buf_push_str(out, "@unique ") }
+    if bmeta_needs_unique_annotation(input_scope, node) { buf_push_str(out, "@unique ") }
     bmeta_read_layout(input_scope, out, node, false)
     bmeta_read_new_policies(input_scope, out, node)
     bmeta_read_wire_annotations(input_scope, out, node)
@@ -1858,6 +1868,7 @@ fn bmeta_compatible_record(input_scope: InputScope, node: i64, category: i64, v3
         if stability != (if repr_c { "c" } else { "kova" }) { return false }
         let unique = bmeta_flag(input_scope, bmeta_field(input_scope, node, "unique"))
         let generic = ivec_len(bmeta_array(bmeta_field(input_scope, node, "type_params"))) != 0
+        if bmeta_flag(input_scope, bmeta_field(input_scope, node, "structural_unique")) && (!unique || generic) { return false }
         let glue = if unique { "drop_in_place" } else if generic { "deferred" } else { "none" }
         if bmeta_string(input_scope, bmeta_field(input_scope, node, "drop_glue")) != glue { return false }
         if !bmeta_valid_alignment(input_scope, node) || bmeta_string(input_scope, bmeta_field(input_scope, node, "repr")) == "simd" { return false }

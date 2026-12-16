@@ -277,6 +277,8 @@ class DynClients(unittest.TestCase):
         for ty, wrap, use, decl in (
             (f"Option[{dyn}]", "Some(move value)", "match envelope { Some(x) => evaluate(x), None => 0 }", ""),
             (f"Result[{dyn}, i64]", "Ok(move value)", "match envelope { Ok(x) => evaluate(x), Err(_) => 0 }", ""),
+            ("Envelope", "Envelope { value: move value }", "evaluate(envelope.value)",
+             f"pub struct Envelope {{ pub value: {dyn} }}"),
         ):
             with self.subTest(ty=ty):
                 def nested(source):
@@ -290,6 +292,19 @@ class DynClients(unittest.TestCase):
                 if decl:
                     client = client.replace("Source, make", "Source, Envelope, make")
                 self.replace_nested(client, nested(COMPACT), nested(WIDE))
+
+    def test_explicit_wrapper_keeps_manual_ownership(self):
+        source = COMPACT.replace("pub fn make() -> dyn Source[Item = Pair] {",
+            "@unique\npub struct Envelope { pub value: dyn Source[Item = Pair] }\n"
+            "pub fn make() -> Envelope {").replace("return Compact { value: 40 }",
+            "let item: dyn Source[Item = Pair] = Compact { value: 40 }\n"
+            "    return Envelope { value: move item }")
+        self.provider.write_text(source)
+        self.metadata.write_text(self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout)
+        self.provider.unlink()
+        self.client.write_text(CLIENT.replace("Source, make", "Source, Envelope, make")
+                               .replace("return evaluate(value)", "return evaluate(value.value)"))
+        self.assertIn("E0709", self.invoke(KOVA, "check", self.client, expected=1).stderr)
 
     def replace_nested(self, client, compact, wide):
         fixed = self.root / "fixed.o"
