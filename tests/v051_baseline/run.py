@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 
 from cases import CASES
+from tooling import compare_interfaces
 
 
 def digest(path):
@@ -69,6 +70,9 @@ def measure(case, cli, directory, env):
         (directory / "lib.kova").write_text(case.library)
     binary = directory / "app"
     record = {"input": vars(case)}
+    tooling = case.name in ("scalar", "overlap")
+    if tooling:
+        env = dict(env, KOVA_STAGE_MEM_TRACE="1")
     for phase in ("check", "build"):
         args = [cli, phase, src, "--format=json", "--timings"]
         if phase == "build":
@@ -77,6 +81,8 @@ def measure(case, cli, directory, env):
     if not case.error and record["build"]["exit"] == 0:
         record["run"] = invoke([binary], directory, env)
     record["status"] = verdict(case, record)
+    if tooling:
+        record["tooling"] = compare_interfaces(cli, src, env, record, invoke, diagnostics)
     return record
 
 
@@ -106,9 +112,10 @@ def main():
                 continue
             rec = measure(case, cli, Path(tmp) / case.name, env)
             report["cases"][case.name] = rec
-            print(case.name, rec["status"], flush=True)
+            print(case.name, rec["status"], rec.get("tooling", {}).get("checks", ""), flush=True)
         args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-        if not args.observe and any(r["status"] != "pass" for r in report["cases"].values()):
+        if not args.observe and any(r["status"] != "pass" or r.get("tooling", {}).get("status") == "gap"
+                                    for r in report["cases"].values()):
             raise SystemExit(1)
 
 
