@@ -663,13 +663,11 @@ fn hcd_native_audit_command(move command: Cmd) -> Result[Cmd, String] {
     return Ok(compile)
 }
 
-fn hcd_bench_execute(opts: HcdBenchOptions, result: DomainVec[HcdBenchResult]) -> Result[void, String] {
+fn hcd_bench_execute(opts: HcdBenchOptions, mut report: HcdBenchResult) -> Result[void, String] {
     let fixture = hps_real(opts.input)
     if fixture == "" { return Err("benchmark fixture must be a source file or package") }
-    let mut report = result.index_get(0)
     report.digest = if hps_regular(fixture) { try hcd_file_digest(fixture) }
         else { try hpb_dependency_digest(fixture, false) }
-    let _stored = result.set(0, report)
 
     let scratch = hcd_scratch_dir("keel-bench-")
     if scratch == "" { return Err("cannot create benchmark temporary directory") }
@@ -714,7 +712,6 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: DomainVec[HcdBenchResult]) -
     if opts.pmu { try hcd_bench_env(saved, "KEEL_BENCH_PMU", Some("1")) }
     try hcd_bench_env(saved, "KEEL_BENCH_PROFILE", if measured_profile { Some(opts.metric) } else { None })
     report.start_ns = unsafe { keel_monotonic_now_ns() }
-    let _started = result.set(0, report)
     index = 0
     while index < opts.iterations {
         let _removed = unsafe { keel_remove_file(counters) }
@@ -727,7 +724,6 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: DomainVec[HcdBenchResult]) -
         if status != 0 { return Err("benchmark iteration exited with status " + i64_text(status)) }
         report.latency.push(elapsed)
         report = hcd_sample(report, counters, opts)
-        let _updated = result.set(0, report)
         index += 1
     }
     if report.build_id == "" {
@@ -735,7 +731,6 @@ fn hcd_bench_execute(opts: HcdBenchOptions, result: DomainVec[HcdBenchResult]) -
         if digest != "" { report.build_id = "blake3:" + digest }
     }
     if measured_profile { report.profile_data = hcd_resolve_profile(counters, program, fixture) }
-    let _finished = result.set(0, report)
     return Ok(void)
 }
 
@@ -784,27 +779,22 @@ fn hcd_compare_baseline(opts: HcdBenchOptions, report: HcdBenchResult) -> Result
 }
 
 fn hcd_collect_bench(opts: HcdBenchOptions) -> HcdBenchResult {
-    let result = DomainVec[HcdBenchResult].new()
-    defer result.drop()
     let selected = hcd_selected_coro_mode()
     let coro_mode = if selected == "auto" {
         if opts.opt == 0 { "stackful" } else { "stackless" }
     } else { selected }
-    result.push(HcdBenchResult {
+    let mut report = HcdBenchResult {
         build_id: "", digest: "", optimization: hcd_bench_opt(opts.opt), target: host_arch() + "-" + host_os(),
         coro_mode: coro_mode, latency: DomainVec[i64].new(), missing: DomainVec[String].new(), samples: 0,
         counters: DomainVec[HcdBenchCounter].new(), instructions: DomainVec[u64].new(), pmu_reason: "",
         baseline: "{\"status\":\"not_requested\"}", start_ns: unsafe { keel_monotonic_now_ns() }, end_ns: 0, status: 0,
         profile_data: HcdProfileData {},
-    })
-    hcd_bench_execute(opts, result) catch error {
-        let _reported = hcd_error(error)
-        let mut failed = result.index_get(0)
-        failed.missing.push("benchmark_execution")
-        failed.status = 1
-        let _stored = result.set(0, failed)
     }
-    let mut report = result.index_get(0)
+    hcd_bench_execute(opts, mut report) catch error {
+        let _reported = hcd_error(error)
+        report.missing.push("benchmark_execution")
+        report.status = 1
+    }
     report.end_ns = unsafe { keel_monotonic_now_ns() }
     report.latency.sort_by(|left: i64, right: i64| { return left < right })
     if report.samples != opts.iterations {
