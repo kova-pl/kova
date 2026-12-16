@@ -136,10 +136,24 @@ try {
     } else {
         @('t', $linkArchive)
     }
+    # Self-build both stages from the checkout, even when a different SDK is
+    # active in the shell. The Stage-2 executable lives outside the SDK tree.
+    $rtLib = Join-Path $BuildDir 'keel_rt.lib'
+    if (-not (Test-Path -LiteralPath $rtLib -PathType Leaf)) {
+        $rtLib = Join-Path $BuildDir 'libkeel_rt.a'
+    }
+    $rtLib = (Resolve-Path -LiteralPath $rtLib).ProviderPath
+    $backend = (Resolve-Path -LiteralPath (Join-Path $BuildDir 'keel_backend_libs.rsp')).ProviderPath
     $workDir = Join-Path $BuildDir ('bootstrap-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $workDir | Out-Null
     $linkOutput = Join-Path $workDir 'kova.exe'
     $settings = @{
+        KEEL_SOURCE_ROOT = $rootDir
+        KEEL_INSTALLED_ROOT = $rootDir
+        KOVA_STD_DIR = Join-Path $rootDir 'std'
+        KEEL_STD_DIR = Join-Path $rootDir 'std'
+        KEEL_RT_LIB = $rtLib
+        KEEL_BACKEND_RSP = $backend
         TMP = $workDir
         TEMP = $workDir
         KEEL_CGU_COUNT = $cguCount
@@ -192,7 +206,19 @@ try {
         foreach ($name in $priorSettings.Keys) {
             [Environment]::SetEnvironmentVariable($name, $priorSettings[$name])
         }
-        Remove-Item -LiteralPath $workDir -Recurse -Force
+        # A recently executed .exe may remain locked briefly. Never suppress
+        # a permanent cleanup error or retry an unrelated failure.
+        for ($retry = 0; ; $retry++) {
+            try {
+                Remove-Item -LiteralPath $workDir -Recurse -Force
+                break
+            }
+            catch [IO.IOException] {
+                if (-not $IsWindows -or $retry -ge 5 -or
+                    ($_.Exception.HResult -band 0xffff) -notin 32, 33) { throw }
+                Start-Sleep -Milliseconds 200
+            }
+        }
     }
 
     Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical'
