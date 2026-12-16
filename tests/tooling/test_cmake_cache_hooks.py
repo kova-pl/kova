@@ -529,11 +529,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
 
         # A build-tree response file names only the C runtime. Self-link
         # also loads the sibling pure-Kova archive containing the host shims.
-        runtime = self.work / "libkeel_rt.a"
-        shutil.copyfile(legacy, runtime)
         shutil.copyfile(current, self.work / "libkova_rt_core.a")
-        rsp.write_text(f'"{runtime.as_posix()}"\n', encoding="utf-8")
-        self.configure(self.work / "split", *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
+        for name in ("libkeel_rt.a", "keel_rt.lib"):
+            with self.subTest(runtime=name):
+                runtime = self.work / name
+                shutil.copyfile(legacy, runtime)
+                rsp.write_text(f'"{runtime.as_posix()}"\n', encoding="utf-8")
+                self.configure(self.work / f"split-{name}", *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}")
 
     def test_prebuilt_backend_shim_archive_formats(self):
         shims = (
