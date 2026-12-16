@@ -12,7 +12,7 @@ import std.bytes.{BytesErr}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.text.{contains, parse_i64}
+import std.text.{contains, copy_string, parse_i64}
 import compile_baseline.r1_llvm_cgu_lifecycle.{r1_with_llvm_cgu}
 
 fn lil_reset(mut backend: LilBackend) {
@@ -378,19 +378,16 @@ fn lil_emit_object(backend: LilBackend, cgu: LilCgu, options: LilBackendOptions,
                    object: String, storage: DomainVec[DomainBytes], lower: fn(DomainVec[String]) -> Result[void, String]) -> Result[void, String] {
     // Free lowering scratch before optimization and object emission.
     let scratch = ArenaMgr.unbounded()
-    let loaded: Result[bool, Result[DomainBytes, BytesErr]] = with (mem: scratch) {
-        match lil_build_object_module(backend, cgu, options.opt_level, lower) {
-            Ok(optimize) => Ok(optimize),
-            Err(message) => Err(DomainBytes.owned_from_str(message)),
-        }
+    let loaded = with (mem: scratch) {
+        lil_build_object_module(backend, cgu, options.opt_level, lower)
     }
-    scratch.destroy()
     let optimize = loaded catch error {
-        let copy = error catch { return Err("cannot retain CGU codegen error") }
-        defer copy.drop()
-        let message = copy.to_str() catch { return Err("cannot read CGU codegen error") }
+        // Retain the diagnostic in the caller before retiring the module.
+        let message = copy_string(error)
+        scratch.destroy()
         return Err(message)
     }
+    scratch.destroy()
     let start = lil_now()
     defer lil_tick(backend, 2, start)
     if optimize || options.sanitizer != 0 { try lil_cgu_optimize(cgu, options.opt_level, options.sanitizer) }
