@@ -1,0 +1,38 @@
+package tests.conformance.pir_exclusive
+
+import stage1.storage.vec.{DomainVec}
+import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
+import stage1.pir.lkp_to_pir.{lkp_to_pir}
+import stage1.pir.pir_model.{PirModule, PirError}
+import stage1.pir.pir_borrow_verify.{pir_verify_semantics}
+import stage1.pir.pir_verify_scc.{PirEffectContract}
+
+fn worker(body: String) -> Result[PirModule, PirError] {
+    let code = "KIR 2\nSTRUCT Pair left:i64 right:i64\nFN work void data:ptr_mut:struct:Pair\n" + body + "\nRET\nENDFN\n"
+    let parsed = lkp_parse_kir(code) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    return lkp_to_pir(parsed, "unit.kova")
+}
+
+fn check_write(body: String, binding: String, accepted: bool) -> Result[void, PirError] {
+    let pir = try worker(body)
+    defer pir.destroy()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer contracts.drop()
+    contracts.push(PirEffectContract { symbol: "work", write_binding: binding,
+        loan_owner: 1, loan_scope: 2, loan_submission: 3, write_start: 0, write_end: 1 })
+    let result = pir_verify_semantics(pir, contracts)
+    if accepted { assert((try result).is_none()) }
+    else { assert(result.is_err()) }
+    return Ok(void)
+}
+
+@test
+fn grant_binds_parameter_and_field() -> Result[void, PirError] {
+    let store = "SET (field (un * (var data)) left 0) (int 1)"
+    try check_write(store, "data.0", true)
+    try check_write(store, "data.1", false)
+    try check_write("SET (field (un * (var data)) right 1) (int 1)", "data.0", false)
+    try check_write("LET other ptr_mut:struct:Pair (var data)\n" + store, "data.0", false)
+    return Ok(void)
+}

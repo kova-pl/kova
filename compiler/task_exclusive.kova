@@ -9,6 +9,7 @@ import aggregates
 import capabilities
 import annotation_effects
 import scalar_literals
+import stage1.storage.vec.{DomainVec}
 
 // [first local, scope parameter, scope identity, write count, accesses...]
 // Access = [binding, source position, owner, start, end, submission].
@@ -205,4 +206,27 @@ fn exclusive_repeat(frame_scope: FrameScope, repeated: bool) -> bool {
         set_task_loan(frame_scope, task)
     }
     return previous
+}
+
+fn exclusive_grants(decl_scope: DeclScope, frame_scope: FrameScope, task: TaskLoanFrame,
+                    captures: i64, slots: i64) -> DomainVec[TaskWriteGrant] {
+    let rows = task.exclusive
+    let grants = DomainVec[TaskWriteGrant].new()
+    let locals = local_table_of(frame_scope)
+    for i in 0..ivec_len(slots) {
+        let slot = ivec_get(slots, i)
+        let binding = ivec_get(captures, slot)
+        let slice = aggregate_kind(decl_scope, var_type(locals, binding)) == AGG_SLICE
+        let local = var_kir_name(locals, binding)
+        let name = (if slice { local } else { exclusive_pointer_name(local) }) + "." + i64_text(slot)
+        let mut j = EXCLUSIVE_HEADER
+        while j < ivec_len(rows) {
+            if ivec_get(rows, j) == binding && ivec_get(rows, j + 5) == task.submit_site && ivec_get(rows, j + 3) >= 0 {
+                grants.push(TaskWriteGrant { binding: name, owner: ivec_get(locals.var_positions, ivec_get(rows, j + 2)),
+                    start: ivec_get(rows, j + 3), end: ivec_get(rows, j + 4), slice: slice })
+            }
+            j += EXCLUSIVE_STRIDE
+        }
+    }
+    return grants
 }
