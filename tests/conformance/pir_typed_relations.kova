@@ -221,3 +221,32 @@ fn resolved_call_contracts_match_with_and_without_semantic_bridge() {
         }
     }
 }
+
+// Mutate the producer *before* both encoding and relation witness generation.
+// A comparison with that witness alone cannot detect the misplaced cleanup.
+@test
+fn suspending_body_reconstructs_lexical_cleanup_order() -> Result[void, PirError] {
+    let kir = "KIR 2\nEXT close void\nEXT keel_coro_yield void\nFN run i64\n" +
+        "DEFER\nEXPR (call close)\nENDDEFER\nDEFER\nEXPR (call close)\nENDDEFER\n" +
+        "EXPR (call keel_coro_yield)\nRET (int 42)\nENDFN\n"
+    let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let good = try lkp_to_pir(parsed, "cleanup.kova")
+    defer good.destroy()
+    for row in parsed.instructions {
+        if row.opcode != "RET" { continue }
+        let mut route = row.cleanups
+        assert_eq(route.len(), 2)
+        let first = route.index_get(0)
+        let second = route.index_get(1)
+        route.index_set(0, second)
+        route.index_set(1, first)
+        assert(lkp_to_pir(parsed, "cleanup.kova").is_err())
+        route.index_set(0, first)
+        assert(lkp_to_pir(parsed, "cleanup.kova").is_err())
+        let _lost = route.pop()
+        assert(lkp_to_pir(parsed, "cleanup.kova").is_err())
+        return Ok(void)
+    }
+    return Err(PirError.InvalidRecord)
+}

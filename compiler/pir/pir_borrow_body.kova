@@ -296,6 +296,86 @@ fn pb_check_body(body: BorrowBody) -> Result[void, PirError] {
         pb_edges(body, degrees, ready, ready.index_get(cursor), -1)
         cursor += 1
     }
-    if cursor != total { return Err(PirError.InvalidRecord) }
+    if cursor != total || body.blocks.is_empty() { return Err(PirError.InvalidRecord) }
+    for row in body.instructions {
+        if row.opcode == "DEFER" || row.opcode == "defer" || !row.cleanups.is_empty() {
+            let active = DomainVec[i64].new()
+            defer active.drop()
+            return pb_cleanup_block(PirCleanupPlan { body: body, active: active }, 0)
+        }
+    }
+    return Ok(void)
+}
+
+// Rebuild activation from the detached lexical tree, independently of the
+// producer's exit ordinals and its relation witness. Drop flags, conditional
+// errdefer bodies and unconditional defers all register a DEFER block. The
+// expression operands of these blocks feed pb_cleanups for last-use checking.
+struct PirCleanupPlan {
+    body: BorrowBody,
+    active: DomainVec[i64],
+    loop_base: i64 = -1,
+    in_cleanup: bool = false,
+}
+
+fn pb_cleanup_route(plan: PirCleanupPlan, floor: i64, route: DomainVec[i64]) -> Result[void, PirError] {
+    let mut top = plan.active.len()
+    for id in route {
+        let op = plan.body.instructions.index_get(id).opcode
+        // Context restoration is a separate implicit edge. It cannot
+        // discharge a deferred action or a guarded field destruction.
+        if op == "mem_pop" || op == "ctx_pop" { continue }
+        if top <= floor || plan.active.index_get(top - 1) != id { return Err(PirError.InvalidRecord) }
+        top -= 1
+    }
+    if floor < 0 || top != floor { return Err(PirError.InvalidRecord) }
+    return Ok(void)
+}
+
+fn pb_cleanup_block(plan: PirCleanupPlan, id: i64) -> Result[void, PirError] {
+    let block = plan.body.blocks.index_get(id)
+    let floor = plan.active.len()
+    for row in block.instructions {
+        let node = plan.body.instructions.index_get(row)
+        if node.opcode == "DEFER" || node.opcode == "defer" {
+            if node.operands.len() != 1 || node.operands.index_get(0).kind != "block" || !node.cleanups.is_empty() {
+                return Err(PirError.InvalidRecord)
+            }
+            // A cleanup's nested scope cannot return or continue the outer
+            // loop. Its children execute before the next enclosing cleanup.
+            let local = DomainVec[i64].new()
+            defer local.drop()
+            try pb_cleanup_block(PirCleanupPlan { body: plan.body, active: local, in_cleanup: true },
+                node.operands.index_get(0).index)
+            plan.active.push(row)
+        } else {
+            try pb_cleanup_inst(plan, row)
+        }
+    }
+    if block.tail >= 0 { try pb_cleanup_inst(plan, block.tail) }
+    try pb_cleanup_route(plan, floor, block.cleanups)
+    while plan.active.len() > floor { let _done = plan.active.pop() }
+    return Ok(void)
+}
+
+fn pb_cleanup_inst(plan: PirCleanupPlan, id: i64) -> Result[void, PirError] {
+    let node = plan.body.instructions.index_get(id)
+    let op = node.opcode
+    if op == "RET" || op == "ret" || op == "try" {
+        if plan.in_cleanup { return Err(PirError.InvalidRecord) }
+        try pb_cleanup_route(plan, 0, node.cleanups)
+    } else if op == "BREAK" || op == "break" || op == "CONTINUE" || op == "continue" {
+        try pb_cleanup_route(plan, plan.loop_base, node.cleanups)
+    } else if !node.cleanups.is_empty() || op == "DEFER" || op == "defer" {
+        return Err(PirError.InvalidRecord)
+    }
+    let mut child = plan
+    if op == "WHILE" || op == "while" || op == "FOR" || op == "for" {
+        child.loop_base = plan.active.len()
+    }
+    for arg in node.operands {
+        if arg.kind == "block" { try pb_cleanup_block(child, arg.index) }
+        if arg.kind == "expr" { try pb_cleanup_inst(plan, arg.index) }
+    }
     return Ok(void)
 }
