@@ -80,6 +80,8 @@ pub struct PirOriginInput {
 }
 
 pub struct PirSemanticInputs {
+    // One ABI selection per frontend query. -1 represents an erased type.
+    pub type_slots: DomainVec[i64],
     pub capabilities: DomainVec[PirCapabilityInput],
     pub origins: DomainVec[PirOriginInput],
 }
@@ -191,8 +193,15 @@ pub fn pir_verify_semantic(pools: PirReadPools, facts: PirCheckSemantic, inputs:
         if proof.spelling == "" || proof.required == 0 || (proof.mask & ~allowed) != 0 ||
             (proof.required & ~proof.mask) != 0 { return Err(PirError.InvalidRecord) }
     }
-    for row in inputs.capabilities {
-        let proof = facts.capabilities.get(row.declaration) ?? { return Err(PirError.InvalidRecord) }
+    if inputs.type_slots.len() != facts.capability_count() { return Err(PirError.InvalidRecord) }
+    let mut cap = 0
+    for i in 0..inputs.type_slots.len() {
+        let slot = inputs.type_slots.index_get(i)
+        if slot == -1 { continue }
+        let row = inputs.capabilities.get(cap) ?? { return Err(PirError.InvalidRecord) }
+        if row.declaration != i || row.type_slot != slot { return Err(PirError.InvalidRecord) }
+        cap += 1
+        let proof = facts.capability(i)
         if proof.mask != row.known || proof.mask != row.flags || proof.required != row.required {
             return Err(PirError.InvalidRecord)
         }
@@ -206,7 +215,8 @@ pub fn pir_verify_semantic(pools: PirReadPools, facts: PirCheckSemantic, inputs:
             return Err(PirError.InvalidRecord)
         }
     }
-    if inputs.origins.is_empty() { return Ok(void) }
+    if cap != inputs.capabilities.len() { return Err(PirError.InvalidRecord) }
+    if facts.origin_count() == 0 && inputs.origins.is_empty() { return Ok(void) }
     let signatures = DomainMap[String, PirPod].with_capacity(pools.pods.len())
     defer signatures.drop()
     for pod in pools.pods {
@@ -214,15 +224,24 @@ pub fn pir_verify_semantic(pools: PirReadPools, facts: PirCheckSemantic, inputs:
         if signatures.contains(name) { return Err(PirError.InvalidRecord) }
         let _put = signatures.insert(name, pod)
     }
-    for row in inputs.origins {
-        let proof = facts.origins.get(row.declaration) ?? { return Err(PirError.InvalidRecord) }
-        if (row.symbol != proof.symbol && row.symbol != proof.symbol + ".$mut" && row.symbol != proof.symbol + ".$place") ||
-            proof.arity != row.arity || proof.input != row.input || proof.projection != row.projection ||
-            proof.result != row.result || proof.opaque != row.opaque {
-            return Err(PirError.InvalidRecord)
+    // Iterate expected live declarations, not the proposed list. An empty
+    // list, omitted row, duplicate or substitution must not remove an obligation.
+    let mut cursor = 0
+    for i in 0..facts.origin_count() {
+        let proof = facts.origin(i)
+        for variant in 0..3 {
+            let name = if variant == 0 { proof.symbol } else if variant == 1 { proof.symbol + ".$mut" } else { proof.symbol + ".$place" }
+            let Some(pod) = signatures.get(name) else { continue }
+            let row = inputs.origins.get(cursor) ?? { return Err(PirError.InvalidRecord) }
+            if row.declaration != i || row.symbol != name || proof.arity != row.arity ||
+                proof.input != row.input || proof.projection != row.projection ||
+                proof.result != row.result || proof.opaque != row.opaque {
+                return Err(PirError.InvalidRecord)
+            }
+            cursor += 1
+            try semantic_origin(pools, pod, row)
         }
-        let slot = signatures.get(row.symbol) ?? { return Err(PirError.InvalidRecord) }
-        try semantic_origin(pools, slot, row)
     }
+    if cursor != inputs.origins.len() { return Err(PirError.InvalidRecord) }
     return Ok(void)
 }

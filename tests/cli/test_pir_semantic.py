@@ -30,6 +30,8 @@ fn main() -> i64 {
         let mut echo = PirCheckOrigin { symbol: "echo", result_type: "i64", arg_type: "i64", mutable_arg: false, arity: 2, result: "", input: -1, projection: "", opaque: false }
         let mut field = PirCheckOrigin { symbol: "whole", result_type: "struct:Pair", arg_type: "struct:Pair", mutable_arg: false, arity: 1, result: "first.data.", input: -1, projection: "first.data.", opaque: false }
         rows.push(echo)
+        let echo_only = pir_freeze_semantic(grants, rows)
+        defer echo_only.destroy()
         rows.push(field)
         let facts = pir_freeze_semantic(grants, rows)
         defer facts.destroy()
@@ -40,46 +42,59 @@ fn main() -> i64 {
         let caps = DomainVec[PirCapabilityInput].new()
         let origins = DomainVec[PirOriginInput].new()
         defer { caps.drop(); origins.drop() }
-        let inputs = PirSemanticInputs { capabilities: caps, origins: origins }
+        let slots = DomainVec[i64].new()
+        defer slots.drop()
+        let inputs = PirSemanticInputs { type_slots: slots, capabilities: caps, origins: origins }
         let slot = source.declarations().functions.index_get(1).signature.result
+        slots.push(slot)
+        slots.push(-1)
         let mut cap = PirCapabilityInput { declaration: 0, type_slot: slot, kind: "i64", identity: "i64", known: PIR_CAP_COPY, flags: PIR_CAP_COPY, required: PIR_CAP_COPY }
         let mut origin = PirOriginInput { declaration: 0, symbol: "echo", result_type: "i64", arg_type: "i64", arity: 2, result: "", input: -1, projection: "", opaque: false }
         caps.push(cap)
         origins.push(origin)
         let pools = pir.read_pools()
-        pir_verify_semantic(pools, facts, inputs) catch { return Ok(1) }
+        pir_verify_semantic(pools, echo_only, inputs) catch { return Ok(1) }
+        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(17) }
+        caps.clear()
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(18) }
+        caps.push(cap)
+        let _retarget = slots.set(0, slot + 1)
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(19) }
+        let _recover = slots.set(0, slot)
         cap.required = PIR_CAP_SEND
         let _missing = caps.set(0, cap)
-        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(2) }
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(2) }
         cap.flags |= PIR_CAP_SEND
         let _unknown = caps.set(0, cap)
-        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(3) }
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(3) }
         cap.known |= PIR_CAP_SEND
         cap.required = cap.flags
         let _change = grants.set(0, PirCheckCapability { spelling: "i64", mask: cap.flags, required: cap.flags })
         let _forge = caps.set(0, cap)
-        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(13) }
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(13) }
         cap.known = PIR_CAP_COPY
         cap.flags = PIR_CAP_COPY
         cap.required = PIR_CAP_COPY
         cap.identity = "bool"
         let _wrong_type = caps.set(0, cap)
-        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(4) }
-        caps.clear()
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(4) }
+        cap.identity = "i64"
+        let _reset_type = caps.set(0, cap)
+        pir_verify_semantic(pools, echo_only, inputs) catch { return Ok(20) }
         origin.input = -2
         let _swap = origins.set(0, origin)
-        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(5) }
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(5) }
         origin.input = -3
         let _range = origins.set(0, origin)
-        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(6) }
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(6) }
         origin.input = -1
         origin.result = "first.."
         let _path = origins.set(0, origin)
-        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(7) }
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(7) }
         origin.result = ""
         origin.symbol = "absent"
         let _symbol = origins.set(0, origin)
-        if let Ok(_) = pir_verify_semantic(pools, facts, inputs) { return Ok(8) }
+        if let Ok(_) = pir_verify_semantic(pools, echo_only, inputs) { return Ok(8) }
         let _escalate = grants.set(0, PirCheckCapability { spelling: "i64", mask: PIR_CAP_COPY, required: PIR_CAP_SEND })
         let forged = pir_freeze_semantic(grants, rows)
         defer forged.destroy()
