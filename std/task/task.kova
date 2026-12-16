@@ -494,14 +494,41 @@ impl LimitMgr {
     }
 
     fn release_slot(self) -> void {
-        let gate = self.lock()
-        defer { unsafe { keel_sync_resource_unlock(gate) } }
-        let mut state = limit_state(self.state.raw())
-        state.inflight -= 1
-        limit_store(self.state.raw(), state)
+        limit_release_slot(self.state.raw())
     }
 }
 
+fn limit_release_slot(address: i64) -> void {
+    let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](address)) }
+    defer { unsafe { keel_sync_resource_unlock(gate) } }
+    let mut state = limit_state(address)
+    state.inflight -= 1
+    limit_store(address, state)
+}
+
+// limit_spawn_prepare owns one limiter slot until the runtime has either
+// executed the task or finished destroying its never-started environment.
+// A failed scheduler reservation never publishes a task and runs no callback.
+@no_suspend
+extern "C" fn keel_vthread_spawn_prepare_notified(manager: i64, size: i64, alignment: i64, done: extern "C" fn(i64) -> void, ctx: i64) -> i64
+
+fn limit_spawn_prepare(manager: LimitMgr, size: i64, alignment: i64) -> i64 {
+    if manager.reserve_slot().is_err() { return -1 }
+    let done: extern "C" fn(i64) -> void = |address: i64| {
+        limit_release_slot(address)
+    }
+    let permit = unsafe {
+        keel_vthread_spawn_prepare_notified(manager.inner.handle, size, alignment, done, manager.state.raw())
+    }
+    if permit <= 0 {
+        manager.release_slot()
+        return permit
+    }
+    manager.record_admission()
+    return permit
+}
+
+// Compatibility entry for compilers that still box plain closures.
 fn limit_spawn_closure(manager: LimitMgr, run: extern "C" fn(i64) -> void, env: i64) -> Result[void, SpawnErr] {
     try manager.reserve_slot()
     manager.inner.spawn(move || {
