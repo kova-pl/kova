@@ -9,8 +9,9 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainSet}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import std.text.{contains}
-import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
-import stage1.pir.lkp_to_pir.{lkp_pir_verify, lkp_pir_verify_with_input, lkp_to_pir_lowered, PirVerification}
+import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module, lkp_with_body_source}
+import stage1.pir.lkp_to_pir.{lkp_pir_verify, lkp_pir_verify_with_input, lkp_to_pir_lowered, PirVerification, PirBuildMode, lkp_pir_build_source_with_mode}
+import stage1.pir.pir_borrow_verify.{PirSemanticIssue, pir_verify_semantics}
 import stage1.pir.pir_borrow.{PirBorrowNode, pir_live_borrow_at_suspend}
 import stage1.pir.pir_verify_scc.{PirEffectContract}
 import stage1.pir.pir_model.{
@@ -107,6 +108,93 @@ fn borrow_report_points_at_the_suspending_instruction() -> Result[void, PirError
     assert_eq(issue.location.line, 20)
     assert_eq(issue.location.column, 3)
     assert_msg(issue.symbol == "inspect", "borrow report selected the wrong function")
+    assert(!module.is_publishable())
+    return Ok(void)
+}
+
+fn detached_module(text: String, mode: PirBuildMode) -> Result[PirModule, PirError] {
+    let views = DomainSet[String].create()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer { views.drop(); contracts.drop() }
+    let _marked = views.insert("Window")
+    let result = lkp_with_body_source[PirModule](text, None, |source| {
+        let (pir, verdict) = try lkp_pir_build_source_with_mode(source, "", views, contracts, None, mode)
+        if let PirVerification.Borrow(issue) = verdict {
+            assert_eq(issue.location.file_id, 0)
+            assert_eq(issue.location.line, 20)
+            assert_eq(issue.location.column, 3)
+        } else {
+            pir.destroy()
+            return Err("missing borrow violation")
+        }
+        return Ok(pir)
+    }) catch { return Err(PirError.InvalidRecord) }
+    return Ok(result)
+}
+
+const DETACHED_KIR: String = "KIR 2\nSTRUCT Window n:i64\nEXT keel_coro_yield void\n" +
+    "; @file 0 \"window.kova\"\n; @loc 0 5 1\nFN pause void\nEXPR (call keel_coro_yield)\nRET\nENDFN\n" +
+    "; @loc 0 10 1\nFN inspect struct:Window w:struct:Window\n" +
+    "; @loc 0 20 3\nEXPR (call pause)\n; @loc 0 21 5\nRET (var w)\nENDFN\n"
+
+@test
+fn detached_verifier_rebuilds_transitive_effects_after_source_destroy() -> Result[void, PirError] {
+    try check_detached_mode(PirBuildMode.VerifyOnly)
+    return check_detached_mode(PirBuildMode.Publishable)
+}
+
+fn check_detached_mode(mode: PirBuildMode) -> Result[void, PirError] {
+    let contracts = DomainVec[PirEffectContract].new()
+    defer contracts.drop()
+    let module = try detached_module(DETACHED_KIR, mode)
+    defer module.destroy()
+    let mut pools = module.pools()
+    for i in 0..pools.pods.len() {
+        let mut pod = pools.pods.index_get(i)
+        pod.effect_mask = 0
+        pools.pods.index_set(i, pod)
+    }
+    module.store_pools(pools)
+    let Some(issue) = try pir_verify_semantics(module, contracts) else { return Err(PirError.InvalidRecord) }
+    let PirSemanticIssue.Borrow(report) = issue else { return Err(PirError.InvalidRecord) }
+    let Some(span) = report.span else { return Err(PirError.InvalidRecord) }
+    assert_eq(span.line, 20)
+    assert_eq(span.column, 3)
+    assert_msg(report.symbol == "inspect", "transitive suspend must be diagnosed at its caller")
+    assert(!module.is_publishable())
+    return Ok(void)
+}
+
+@test
+fn detached_verifier_rejects_missing_facts_and_forged_body() -> Result[void, PirError] {
+    let contracts = DomainVec[PirEffectContract].new()
+    defer contracts.drop()
+    let parsed = lkp_parse_kir(DETACHED_KIR) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let raw = try lkp_to_pir_lowered(parsed, "")
+    defer raw.destroy()
+    assert(pir_verify_semantics(raw, contracts).is_err())
+    let module = try detached_module(DETACHED_KIR, PirBuildMode.Publishable)
+    defer module.destroy()
+    let mut pools = module.pools()
+    let caller = pools.pods.index_get(1)
+    let start = builtin.to[i64](caller.insts_start)
+    let end = start + builtin.to[i64](caller.insts_len)
+    let mut forged = false
+    for i in start..end {
+        let row = pools.insts.index_get(i)
+        if row.opcode != PIR_RETURN { continue }
+        let index = builtin.to[i64](row.op0)
+        let mut value = pools.operands.index_get(index)
+        // Still a legal value number syntactically, but a return statement
+        // cannot produce the value it is returning.
+        value.lo = builtin.truncate[u32](i - start)
+        pools.operands.index_set(index, value)
+        forged = true
+    }
+    assert(forged)
+    module.store_pools(pools)
+    assert(pir_verify_semantics(module, contracts).is_err())
     assert(!module.is_publishable())
     return Ok(void)
 }
