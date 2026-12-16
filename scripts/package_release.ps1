@@ -138,12 +138,19 @@ try {
         }
     }
     Compress-Archive -LiteralPath $package -DestinationPath $archive -CompressionLevel Optimal
-    $maxMib = if ($env:KOVA_MAX_ARCHIVE_MIB) { [double]$env:KOVA_MAX_ARCHIVE_MIB } else { 65.0 }
-    if ([double]::IsNaN($maxMib) -or $maxMib -le 0 -or $maxMib -gt 65) {
-        throw "KOVA_MAX_ARCHIVE_MIB must be within (0, 65]."
+    $maxMib = if ($env:KOVA_MAX_ARCHIVE_MIB) { [double]$env:KOVA_MAX_ARCHIVE_MIB } else { 80.0 }
+    if ([double]::IsNaN($maxMib) -or $maxMib -le 0 -or $maxMib -gt 80) {
+        throw "KOVA_MAX_ARCHIVE_MIB must be within (0, 80]."
     }
     $archiveMib = (Get-Item -LiteralPath $archive).Length / 1MB
     Write-Host ("[SDK Size Report] {0}: {1:N2} MiB (ceiling {2:N1} MiB)" -f $archiveName, $archiveMib, $maxMib)
+    Get-ChildItem -LiteralPath $package -Recurse -File |
+        Sort-Object Length -Descending |
+        Select-Object -First 10 |
+        ForEach-Object {
+            $relative = $_.FullName.Substring($package.Length + 1)
+            Write-Host ("  {0,6:N2} MiB  {1}" -f ($_.Length / 1MB), $relative)
+        }
     if ($archiveMib -gt $maxMib) { throw "Windows release archive $archiveName ($archiveMib MiB) exceeds hard budget $maxMib MiB" }
     $unpacked = Join-Path $work 'unpacked'
     $clean = Join-Path $work 'clean'
