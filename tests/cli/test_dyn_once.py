@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -48,7 +49,7 @@ fn main() -> i64 {
 """
 
 
-def build_consumer(kova, source, consumer):
+def build_consumer(kova, source, consumer, *flags):
     provider = kova.source("provider.kova", source)
     client = kova.source("client.kova", consumer)
     obj = kova.directory / "provider.o"
@@ -56,8 +57,13 @@ def build_consumer(kova, source, consumer):
     kova.run("build", provider, "--verify-llvm", "--emit-obj", "-o", obj)
     (kova.directory / "provider.bmeta").write_bytes(kova.run("check", provider, "--emit-bmeta").stdout)
     (kova.directory / provider).unlink()
-    link = ("build", client, "--verify-llvm", f"--link-lib={obj}", "-o", exe)
+    link = ("build", client, "--verify-llvm", *flags, f"--link-lib={obj}", "-o", exe)
     kova.run(*link)
+    return provider, obj, exe, link
+
+
+def check_cleanup(kova, source, consumer):
+    provider, obj, exe, link = build_consumer(kova, source, consumer)
     result = subprocess.run([exe], capture_output=True, text=True, timeout=30)
     assert result.returncode == 42, result
     assert result.stdout.splitlines() == ["run 42", "drop 42", "drop 1"]
@@ -65,7 +71,7 @@ def build_consumer(kova, source, consumer):
 
 
 def test_independent_provider_cleanup(kova):
-    build_consumer(kova, PROVIDER, CLIENT)
+    check_cleanup(kova, PROVIDER, CLIENT)
 
 
 @pytest.mark.parametrize("reuse", ["job.invoke()", "b.run()"])
@@ -144,7 +150,7 @@ def test_consume_receiver_is_part_of_binary_contract(kova):
         "fn invoke(", "pub fn invoke(")
     client = CLIENT.replace(CALLBACK, "").replace(
         "import provider.{Job, make}", "import provider.{Job, Callback, make}")
-    provider, obj, exe, link = build_consumer(kova, public, client)
+    provider, obj, exe, link = check_cleanup(kova, public, client)
     exe.unlink()
 
     # The same slot with a borrowing receiver would leave the object alive
@@ -155,3 +161,27 @@ def test_consume_receiver_is_part_of_binary_contract(kova):
     rejected = kova.run(*link, status=4)
     assert b"$dynabi$" in rejected.stderr
     assert not exe.exists()
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+def test_cancel_pending_dynamic_callback(kova, opt):
+    # Use the same cancellation lineage as the native carrier suite. The
+    # dynamic callback lives in the suspended child, past parent destruction
+    # on a local carrier. Only its provider's binary contract is available.
+    base = Path(__file__).resolve().parents[1] / "v051_carriers" / "cancel.kova"
+    client = base.read_text(encoding="utf-8").replace(
+        "package carriers.cancel", "package client\nimport provider.{Job, make}").replace(
+        "fn parked(reactor", CALLBACK.replace("    @io", "    @io\n    @no_suspend") + "\nfn parked(reactor").replace(
+        "    let result = unsafe", """    let erased = make(n)
+    let callback = Callback { job: move erased }
+    defer { let _ = callback.invoke() }
+    let result = unsafe""")
+    provider = PROVIDER.replace("@io\npub fn make", "@io\n@no_suspend\npub fn make")
+    _, _, exe, _ = build_consumer(kova, provider, client, "--coro-mode=stackless", f"--opt={opt}")
+    for mode in ("local", "4"):
+        env = dict(os.environ, KOVA_TEST_CARRIERS=mode, KOVA_FRAME_TRACE="1")
+        result = subprocess.run([exe], capture_output=True, text=True, env=env, timeout=15)
+        assert result.returncode == 42, result
+        assert result.stdout.splitlines()[1:] == ["cancel requested", "canceled", "run 41", "drop 41", "drained"]
+        for event in ("pending", "complete", "destroy"):
+            assert f"kova-frame event={event} " in result.stderr, result
