@@ -6,11 +6,11 @@ import runtime_abi
 import opt.input_discovery_index.{InputFileStamp, input_native_directory_stamp, input_native_file_stamp}
 import opt.sema_used_symbols_cutoff.{sema_exports_agree}
 import opt.std_kbm3_bundle.{StdKbm3Export, encode_std_kbm3}
-import std.bytes.{ByteString, Bytes}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
-import std.crypto.{blake3_hex_bytes_buf, sha256_hex_bytes}
-import std.encoding.{hex_encode_bytes}
+import std.crypto.{blake3_hex_bytes, sha256_hex_bytes}
+import std.encoding.{ByteString, hex_encode_bytes}
 import std.fmt.{Buf}
 
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
@@ -48,23 +48,20 @@ fn hca_hash_into(data: *const u8, size: u32, output: *mut u8) -> bool {
     return unsafe { builtin.addr(keel_host_sha256(data, size, output)) } != 0
 }
 
-fn hca_native_sha256(input: []u8) -> Option[String] {
+fn hca_native_sha256(input: DomainBytes) -> Option[String] {
     if input.len() > 4294967295 { return None }
-    let mut digest = Bytes.try_with_capacity(32) catch { return None }
+    let mut digest = DomainBytes.try_with_capacity(32) catch { return None }
     defer digest.drop()
-    let data = unsafe { input.as_ptr() }
+    // The synchronous hash call consumes the initialized prefix before any resize.
+    let data = unsafe { builtin.ptr_cast[*const u8](input.as_mut_ptr()) }
     if !hca_hash_into(data, builtin.lossy_to[u32](input.len()), digest.as_mut_ptr()) { return None }
     digest.set_len(32)
-    let snapshot = ByteString.from_slice(digest.as_slice())
-    // Detach the returned text from the digest buffer's borrow.
-    return Some(hex_encode_bytes(snapshot) + "")
+    return Some(hex_encode_bytes(domain_byte_string(digest)))
 }
 
-fn hca_sha256_slice(input: []u8) -> String {
-    return hca_native_sha256(input) ?? { sha256_hex_bytes(ByteString.from_slice(input)) + "" }
+fn hca_sha256(input: DomainBytes) -> String {
+    return hca_native_sha256(input) ?? { sha256_hex_bytes(domain_byte_string(input)) }
 }
-
-fn hca_sha256(bytes: Bytes) -> String { return hca_sha256_slice(bytes.as_slice()) }
 
 struct HcaInputSnapshot {
     enabled: bool,
@@ -170,7 +167,7 @@ struct LinuxAarch64Stat {
 
 @cfg(target_os: "linux", target_arch: "x86_64")
 fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
-    let mut storage = Bytes.try_with_capacity(144) catch { return Err("cannot allocate input metadata buffer") }
+    let mut storage = DomainBytes.try_with_capacity(144) catch { return Err("cannot allocate input metadata buffer") }
     defer storage.drop()
     let p = storage.as_mut_ptr()
     if unsafe { stat(path, p) } != 0 { return Err("cannot stamp frontend input " + path) }
@@ -186,7 +183,7 @@ fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
 
 @cfg(target_os: "linux", target_arch: "aarch64")
 fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
-    let mut storage = Bytes.try_with_capacity(128) catch { return Err("cannot allocate input metadata buffer") }
+    let mut storage = DomainBytes.try_with_capacity(128) catch { return Err("cannot allocate input metadata buffer") }
     defer storage.drop()
     let p = storage.as_mut_ptr()
     if unsafe { stat(path, p) } != 0 { return Err("cannot stamp frontend input " + path) }
@@ -216,7 +213,7 @@ fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
     if path == "" || path.len() >= 32767 { return Err("cannot stamp input " + path) }
     // UTF-16 uses at most one code unit per byte of UTF-8, plus the terminator.
     let capacity = path.len() + 1
-    let mut wide = Bytes.try_with_capacity(capacity * 2) catch { return Err("cannot allocate input path") }
+    let mut wide = DomainBytes.try_with_capacity(capacity * 2) catch { return Err("cannot allocate input path") }
     defer wide.drop()
     let name = builtin.lossy_to[i64](builtin.addr(wide.as_mut_ptr()))
     if unsafe { MultiByteToWideChar(65001, 8, path, -1, name, builtin.lossy_to[i32](capacity)) } == 0 {
@@ -227,7 +224,7 @@ fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
     if file == -1 { return Err("cannot open input metadata " + path) }
     defer { let _closed = unsafe { CloseHandle(file) } }
 
-    let mut info = Bytes.try_with_capacity(40) catch { return Err("cannot allocate input metadata") }
+    let mut info = DomainBytes.try_with_capacity(40) catch { return Err("cannot allocate input metadata") }
     defer info.drop()
     let address = builtin.lossy_to[i64](builtin.addr(info.as_mut_ptr()))
     // FILE_BASIC_INFO includes change time, which detects a restored mtime.
@@ -277,7 +274,7 @@ fn hca_std_lookup(fs: BuildCacheFs, stamp: String) -> String {
     if !build_digest_valid(digest) { return "" }
     let bytes = fs.read_bytes(hca_std_blob(digest), HCA_STD_LIMIT) catch { return "" }
     defer bytes.drop()
-    return if blake3_hex_bytes_buf(bytes) == digest { digest } else { "" }
+    return if blake3_hex_bytes(domain_byte_string(bytes)) == digest { digest } else { "" }
 }
 
 fn hca_std_store(fs: BuildCacheFs, stamp: String, inputs: DomainVec[StdKbm3Export]) -> Result[String, String] {
@@ -285,7 +282,7 @@ fn hca_std_store(fs: BuildCacheFs, stamp: String, inputs: DomainVec[StdKbm3Expor
         builtin.lossy_to[u32](inputs.len()), inputs) catch { return Err("cannot encode std input bundle") }
     defer bytes.drop()
     if bytes.len() > HCA_STD_LIMIT { return Err("std input bundle exceeds cache limit") }
-    let digest = blake3_hex_bytes_buf(bytes)
+    let digest = blake3_hex_bytes(domain_byte_string(bytes))
     try fs.mkdir_all("cas")
     try fs.mkdir_all("std-kbm3")
     try fs.write_bytes_atomic(hca_std_blob(digest), bytes)
