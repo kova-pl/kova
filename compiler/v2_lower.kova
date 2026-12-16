@@ -12,21 +12,38 @@ import stage1.pir.pir_verify_scc.{pir_verify_scc}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
+struct V2ExpressionPlan {
+    live: DomainVec[bool],
+    instructions: i64,
+    operands: i64,
+    bytes: i64,
+}
+
 // HIR operands must precede their parent. Walk backwards to select exactly
 // the nodes used by the return; then the lowerer emits them in table order.
-fn v2_expression_reachable(body: HirFrontendBody, root: i64) -> Result[DomainVec[bool], String] {
+fn v2_expression_reachable(body: HirFrontendBody, root: i64) -> Result[V2ExpressionPlan, String] {
     if root < 0 || root >= body.expressions.len() { return Err("unsupported: invalid expression root") }
-    let mut live = DomainVec[bool].with_capacity(body.expressions.len())
+    let mut live = DomainVec[bool].try_with_capacity(body.expressions.len()) catch { return Err("cannot allocate V2 liveness") }
+    // Reserve one RET, three signature operands and their 16 UTF-8 bytes.
+    // Charge only reachable expressions. PIR_NONE cannot be a value ID.
+    let mut instructions = 1
+    let mut operands = 3
+    let mut bytes = 16
     for _ in 0..body.expressions.len() { live.push(false) }
     live.index_set(root, true)
     let mut i = body.expressions.len()
     while i > 0 {
         i -= 1
         if !live.index_get(i) { continue }
+        instructions += 1
+        operands += 1
         let expr = body.expressions.index_get(i)
         if expr.type_name != "i64" { live.drop(); return Err("unsupported: expression type") }
         match expr.value {
-            HirFrontendValue.Integer(_) => {},
+            HirFrontendValue.Integer(_) => {
+                operands += 1
+                bytes += 8
+            },
             HirFrontendValue.Binary(op, left, right) => {
                 if (op != "+" && op != "-" && op != "*") || left < 0 || right < 0 || left >= i || right >= i {
                     live.drop(); return Err("unsupported: expression operator or dependency")
@@ -36,8 +53,12 @@ fn v2_expression_reachable(body: HirFrontendBody, root: i64) -> Result[DomainVec
             },
             _ => { live.drop(); return Err("unsupported: expression") },
         }
+        if instructions > 4294967295 || operands > 4294967295 || bytes > 4294967295 {
+            live.drop()
+            return Err("V2 expression exceeds PIR u32 encoding capacity")
+        }
     }
-    return Ok(live)
+    return Ok(V2ExpressionPlan { live: live, instructions: instructions, operands: operands, bytes: bytes })
 }
 
 // V2's initial producer profile is a single, zero-argument i64 main.
@@ -61,7 +82,7 @@ fn v2_lower(hir: V2TypedHir, config: V2CodegenConfig) -> Result[V2PirImage, Stri
     }
     let Some(body) = selected else { return Err("missing V2 main body") }
     let reachable = try v2_expression_reachable(body, root)
-    defer reachable.drop()
+    defer reachable.live.drop()
     let pir = PirModule.create_in_arena() catch { return Err("cannot allocate V2 PIR") }
     let built = v2_lower_main(pir, body, root, reachable, hir)
     built catch message { pir.destroy(); return Err(message) }
@@ -86,18 +107,25 @@ fn v2_lower(hir: V2TypedHir, config: V2CodegenConfig) -> Result[V2PirImage, Stri
     return Ok(V2PirImage { pir: pir, declarations: declarations, thread_local: hir.thread_local, digests: digests })
 }
 
-fn v2_lower_main(pir: PirModule, body: HirFrontendBody, root: i64, reachable: DomainVec[bool], hir: V2TypedHir) -> Result[void, String] {
+fn v2_lower_main(pir: PirModule, body: HirFrontendBody, root: i64, reachable: V2ExpressionPlan, hir: V2TypedHir) -> Result[void, String] {
     let mut p = pir.pools()
     defer pir.store_pools(p)
+    if !p.insts.is_empty() || !p.operands.is_empty() || p.content.len() != 0 || !p.pods.is_empty() {
+        return Err("V2 expression lowering requires empty pools")
+    }
+    if !p.insts.try_reserve(reachable.instructions) || !p.operands.try_reserve(reachable.operands) || !p.pods.try_reserve(1) {
+        return Err("cannot allocate V2 PIR rows")
+    }
+    p.content.reserve(reachable.bytes) catch { return Err("cannot allocate V2 PIR payload") }
     p.content.append_str("i64fn()->i64main") catch { return Err("cannot allocate V2 PIR content") }
     p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 0, hi: 3 })
     p.operands.push(PirOperand { kind: PIR_TYPE, type_id: PIR_NONE, lo: 3, hi: 9 })
     p.operands.push(PirOperand { kind: PIR_SYMBOL, type_id: 1, lo: 12, hi: 4 })
-    let mut values = DomainVec[u32].with_capacity(body.expressions.len())
+    let mut values = DomainVec[u32].try_with_capacity(body.expressions.len()) catch { return Err("cannot allocate V2 value IDs") }
     defer values.drop()
     for _ in 0..body.expressions.len() { values.push(PIR_NONE) }
     for i in 0..body.expressions.len() {
-        if !reachable.index_get(i) { continue }
+        if !reachable.live.index_get(i) { continue }
         let result = builtin.truncate[u32](p.insts.len())
         let expr = body.expressions.index_get(i)
         let mut opcode = PIR_CONST
