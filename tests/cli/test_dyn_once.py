@@ -48,18 +48,24 @@ fn main() -> i64 {
 """
 
 
-def test_independent_provider_cleanup(kova):
-    provider = kova.source("provider.kova", PROVIDER)
-    client = kova.source("client.kova", CLIENT)
+def build_consumer(kova, source, consumer):
+    provider = kova.source("provider.kova", source)
+    client = kova.source("client.kova", consumer)
     obj = kova.directory / "provider.o"
     exe = kova.directory / ("once.exe" if os.name == "nt" else "once")
     kova.run("build", provider, "--verify-llvm", "--emit-obj", "-o", obj)
     (kova.directory / "provider.bmeta").write_bytes(kova.run("check", provider, "--emit-bmeta").stdout)
     (kova.directory / provider).unlink()
-    kova.run("build", client, "--verify-llvm", f"--link-lib={obj}", "-o", exe)
+    link = ("build", client, "--verify-llvm", f"--link-lib={obj}", "-o", exe)
+    kova.run(*link)
     result = subprocess.run([exe], capture_output=True, text=True, timeout=30)
     assert result.returncode == 42, result
     assert result.stdout.splitlines() == ["run 42", "drop 42", "drop 1"]
+    return provider, obj, exe, link
+
+
+def test_independent_provider_cleanup(kova):
+    build_consumer(kova, PROVIDER, CLIENT)
 
 
 @pytest.mark.parametrize("reuse", ["job.invoke()", "b.run()"])
@@ -129,3 +135,23 @@ def test_erasure_cannot_invent_send(kova):
     workers.close()"""))
     errors = kova.diagnostics(client)
     assert any(e["code"] == "E0905" and "Send" in e["message"] for e in errors), errors
+
+
+def test_consume_receiver_is_part_of_binary_contract(kova):
+    # Expose the layout for this separate-compilation test. With an opaque
+    # record, clients cannot synthesize field cleanup from a private layout.
+    public = PROVIDER + CALLBACK.replace("struct Callback { job:", "pub struct Callback { pub job:").replace(
+        "fn invoke(", "pub fn invoke(")
+    client = CLIENT.replace(CALLBACK, "").replace(
+        "import provider.{Job, make}", "import provider.{Job, Callback, make}")
+    provider, obj, exe, link = build_consumer(kova, public, client)
+    exe.unlink()
+
+    # The same slot with a borrowing receiver would leave the object alive
+    # after a call. Stale consuming metadata must never link against it.
+    kova.source(provider, public.replace("invoke(move self)", "invoke(self)"))
+    kova.run("build", provider, "--verify-llvm", "--emit-obj", "-o", obj)
+    (kova.directory / provider).unlink()
+    rejected = kova.run(*link, status=4)
+    assert b"$dynabi$" in rejected.stderr
+    assert not exe.exists()
