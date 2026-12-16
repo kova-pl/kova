@@ -166,3 +166,32 @@ fn identity(n: i64) -> i64 { return n }
 fn pure_factory() -> @pure fn(i64) -> i64 { return identity }
 """
         compiler.run("check", compiler.source("main.kova", positive))
+
+
+@pytest.mark.parametrize("argument", [
+    "((target))",
+    "get()",
+    "|n| { return select { tick_ns(0) => n } }",
+    "|n| { return select biased { tick_ns(0) => n } }",
+])
+def test_unused_generic_suspension(consumer, argument):
+    compiler, module = consumer
+    module.write_text("""package std.effect_probe
+@no_suspend
+@effects_of(action)
+pub fn apply(action: fn(i64) -> i64) -> i64 { return action(42) }
+""", encoding="utf-8")
+    text = f"""package demo
+import std.effect_probe.{{apply}}
+fn target(n: i64) -> i64 {{ return select {{ tick_ns(0) => n }} }}
+fn get() -> fn(i64) -> i64 {{ return target }}
+@no_suspend
+fn unused[T](x: T) -> i64 {{ return apply({argument}) }}
+fn main() -> i64 {{ return 42 }}
+"""
+    errors = compiler.diagnostics(compiler.source("main.kova", text))
+    assert [(e["code"], e["line"]) for e in errors] == [("E0220", 6)], errors
+    assert "unused -> " in errors[0]["message"]
+    if argument != "get()":
+        assert "select" in errors[0]["message"]
+    compiler.run("check", compiler.source("main.kova", text.replace(f"apply({argument})", "apply(|n| n)")))
