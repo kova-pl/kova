@@ -53,3 +53,21 @@ def test_nested_scopes_wait_for_child_defer_and_drop(mode):
                          f"drop {2 * i + 1}", "parent joined child", "parent defer",
                          f"drop {2 * i}", "both joined"])
     assert run_fixture("nested", mode) == expected
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fixture counts file descriptors with fcntl")
+def test_canceled_http_peer_retires_registration_and_socket():
+    assert run_fixture("http_peer", "--sanitize=mem") == ["drained"]
+
+
+def test_http_handler_requires_transferable_state(tmp_path):
+    source = (FIXTURES / "http_peer.kova").read_text()
+    bound = tmp_path / "bound.kova"
+    bound.write_text(source.replace("struct Handler", "@thread_bound\nstruct Handler"))
+    result = subprocess.run(
+        [KOVA, "check", bound], cwd=ROOT, capture_output=True, text=True, timeout=180,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, output
+    assert "E0905" in output or "E0210" in output, output
+    assert "Handler" in output and "Send" in output, output

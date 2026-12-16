@@ -1,0 +1,82 @@
+// A queued HTTP peer is already registered with ServerShutdown, even though
+// the connection worker has not yet installed its own cleanup.
+package tests.m117_races.http_peer
+
+import std.http
+import std.net.{tcp_listen_loopback}
+import std.sync.{Channel}
+import std.task.{TaskMgr, TaskScope, SpawnErr, monotonic_now_ns}
+import std.time.{Deadline}
+
+extern "C" fn fcntl(fd: i32, command: i32) -> i32
+
+fn open_fds() -> i64 {
+    let mut fd: i32 = 0
+    let mut count = 0
+    while fd < 4096 {
+        if unsafe { fcntl(fd, 1) } >= 0 { count += 1 }
+        fd += 1
+    }
+    return count
+}
+
+struct Handler { tag: i64 }
+
+impl HttpPeerHandler for Handler {
+    fn handle(self, request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        assert(false)
+        return Err(HttpErr.Incomplete)
+    }
+}
+
+fn run() -> Result[void, HttpErr] {
+    let runner = TaskMgr.isolated(1, 1)
+    defer runner.destroy()
+    let workers = TaskMgr.isolated(1, 2)
+    defer workers.destroy()
+    let source = TaskScope.new(runner, Deadline.none())
+    defer source.destroy()
+    let shutdown = try ServerShutdown.create()
+    defer shutdown.close()
+    let started = Channel.create(1)
+    defer started.destroy()
+    let release = Channel.create(1)
+    defer release.destroy()
+    let mut warm = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    warm.close()
+    let initial = open_fds()
+    let until = monotonic_now_ns() + 10000000000
+    let limit = Deadline.at_ns(until)
+    // Keep the only carrier occupied. A blocking receive here could yield
+    // the carrier and allow it to enter the connection worker prematurely.
+    assert(workers.spawn(move || {
+        assert(started.send(1).is_ok())
+        while release.try_recv() == None { assert(monotonic_now_ns() < until) }
+    }).is_ok())
+    assert(started.recv().is_ok())
+    let server = try HttpServer.bind_loopback()
+    let port = server.port()
+    assert(source.spawn(move || {
+        let timeouts = HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 }
+        server.serve_with_shutdown(shutdown, workers, timeouts, Handler { tag: 1 }) catch {}
+    }).is_ok())
+    let client = try HttpClientConn.connect_loopback(port)
+    while workers.spawned() != 2 { assert(monotonic_now_ns() < until) }
+    assert_eq(workers.completed(), 0)
+    source.cancel()
+    shutdown.signal(limit)
+    assert(release.send(1).is_ok())
+    assert(workers.join(limit))
+    assert(runner.join(limit))
+    assert(source.join() == Err(SpawnErr.Canceled))
+    assert_msg(shutdown.wait_drained().is_ok(), "canceled peer remains registered")
+    assert_eq(workers.completed(), 2)
+    client.close()
+    assert_msg(open_fds() == initial, "canceled peer leaked a socket")
+    return Ok(void)
+}
+
+fn main() {
+    assert(run().is_ok())
+    println("drained")
+}
