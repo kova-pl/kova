@@ -83,3 +83,49 @@ fn classify_closure_capture(input_scope: InputScope, decl_scope: DeclScope, fram
     let scope: i64 = ivec_get(local_table_of(frame_scope).var_managers, binding)
     return ClosureCaptureFacts { stack_only: stack_only, origin: scope }
 }
+
+// A literal captures a whole binding even if its body reads a field. Keep
+// roots local to one call so nested argument evaluation cannot leak loans.
+const CALLBACK_READS_SLOT: i64 = 5
+
+fn callback_read_set(operands: i64) -> i64 {
+    if ivec_get(operands, CALLBACK_READS_SLOT) == 0 {
+        ivec_set(operands, CALLBACK_READS_SLOT, ivec_new())
+    }
+    return ivec_get(operands, CALLBACK_READS_SLOT)
+}
+
+fn check_capture_overlap(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, roots: i64, binding: i64) {
+    if roots == 0 || !contains_number(roots, binding) { return }
+    let name = token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding))
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0909",
+        "callback capture overlaps mutable access to `" + name + "`. Read through the mut callback parameter or copy the input before the call.")
+}
+
+fn record_scoped_callback_reads(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, captures: i64) {
+    let roots = loan_facts_of(frame_scope).callback_reads
+    if roots == 0 || ivec_len(captures) == 0 { return }
+    let mut active = loan_facts_of(frame_scope).receiver_loans
+    while active != 0 {
+        check_capture_overlap(input_scope, frame_scope, report_scope, request_scope, pos, captures, ivec_get(ivec_get(active, 1), 0))
+        active = ivec_get(active, 0)
+    }
+    for i in 0..ivec_len(captures) {
+        let binding = ivec_get(captures, i)
+        if !contains_number(roots, binding) { let _root = ivec_push(roots, binding) }
+    }
+}
+
+// An indirect call can mix value projections with mut arguments in either
+// order. Reuse the typed projection verifier, including disjoint-field rules.
+fn verify_callback_reads(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, reads: i64, borrows: i64) {
+    for i in 0..ivec_len(reads) {
+        let read = ivec_get(reads, i)
+        for j in 1..ivec_len(borrows) {
+            let place = ivec_get(borrows, j)
+            if place != 0 {
+                verify_receiver_projections(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, place, read, pos)
+            }
+        }
+    }
+}

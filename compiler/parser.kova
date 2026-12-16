@@ -1927,6 +1927,7 @@ fn parse_scoped_mut_arguments(input_scope: InputScope, decl_scope: DeclScope, fr
     let loans = loan_facts_of(frame_scope).receiver_loans
     let types = member_types(decl_scope, ty)
     let mask = scoped_mut_cb_mask(decl_scope, ty)
+    let reads = ivec_new()
     let mut index = 0
     while peek_kind(input_scope, frame_scope) != 41 && peek_kind(input_scope, frame_scope) != 0 {
         let arg_pos = cur_pos(frame_scope)
@@ -1957,6 +1958,8 @@ fn parse_scoped_mut_arguments(input_scope: InputScope, decl_scope: DeclScope, fr
             }
         } else {
             capture_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, param, false)
+            let projection = loan_facts_of(frame_scope).projection_place
+            if projection != 0 { let _read = ivec_push(reads, projection) }
             check_scoped_borrow_transfer(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, get_last_ty(body_frame_of(frame_scope)), svec_get(ivec_get(operands, 0), operand), false)
             if param >= 0 { coerce_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, operand, arg_pos, param, "scoped mutable callback") }
         }
@@ -1965,6 +1968,7 @@ fn parse_scoped_mut_arguments(input_scope: InputScope, decl_scope: DeclScope, fr
     }
     state_set_receiver_loans(frame_scope, loans)
     let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, 41, "`)` after arguments")
+    verify_callback_reads(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, reads, ivec_get(operands, 3))
     check_call_arity(input_scope, frame_scope, report_scope, request_scope, pos, "scoped mutable callback", ivec_len(types) - 2, index)
     return emit_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands)
 }
@@ -2193,6 +2197,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     state_set_move_flow(frame_scope, old_flow)
     state_set_island_return(frame_scope, old_activation_return)
     state_set_receiver_loans(frame_scope, old_loans)
+    if scoped != 0 { record_scoped_callback_reads(input_scope, frame_scope, report_scope, request_scope, pos, captures) }
     state_set_arena_context(frame_scope, old_arena)
     state_set_island_memory(frame_scope, old_island_memory)
     state_set_arena_evacuation_frame(frame_scope, old_evacuation)
@@ -3362,7 +3367,11 @@ fn collect_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_scope
 fn capture_borrowed_argument(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, operands: i64, expected: i64,
                              defer_numbers: bool, index: i64, effect_param: i64) {
     let borrowed = consume_kw(input_scope, frame_scope, "mut")
+    let scoped = scoped_mut_cb_mask(decl_scope, expected) != 0
+    let outer = loan_facts_of(frame_scope).callback_reads
+    if scoped { state_set_callback_reads(frame_scope, callback_read_set(operands)) }
     capture_call_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, expected, defer_numbers, index, effect_param)
+    if scoped { state_set_callback_reads(frame_scope, outer) }
     if !borrowed { return }
     if is_bind_local_kir(input_scope, svec_get(ivec_get(operands, 0), index)) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0930",
@@ -3377,6 +3386,7 @@ fn capture_borrowed_argument(input_scope: InputScope, decl_scope: DeclScope, fra
         return
     }
     let binding = ivec_get(place, 0)
+    check_capture_overlap(input_scope, frame_scope, report_scope, request_scope, pos, ivec_get(operands, CALLBACK_READS_SLOT), binding)
     lint_flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, LINT_FLOW_WRITE, binding, pos)
     let qualifier = managed_ref_kind(decl_scope, var_type(local_table_of(frame_scope), binding))
     if ivec_len(place) > 1 && qualifier != HIR_REF_NONE && qualifier != HIR_REF_MUT {
