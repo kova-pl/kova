@@ -18,9 +18,10 @@ import pir_structured
 import pir_bytes.{pir_append_digest, pir_append_word, pir_blake3}
 import pir_hash.{PIR_MAX_HASH_BYTES, pir_body_size, pir_hash_validated_body}
 import pir_validate.{pir_validate_lowered}
-import pir_verify_scc.{PirEffectContract, PirEffectViolation, PIR_EFFECT_SUSPEND, pir_symbol, pir_verify_scc}
+import pir_verify_scc.{PirEffectContract, PirEffectViolation, PIR_EFFECT_SUSPEND, pir_symbol, pir_text}
+import pir_borrow_verify.{PirBorrowIssue, PirSemanticIssue, pir_verify_semantics}
 import lkp_borrow.{
-    PirBorrowViolation, pir_borrow_body_names, pir_borrow_invoke_targets, pir_borrow_types, pir_verify_borrow_function,
+    PirBorrowViolation, pir_borrow_body_names, pir_borrow_invoke_targets, pir_borrow_types,
 }
 
 // Preserve the public producer names while sharing the format with independent readers.
@@ -1079,19 +1080,6 @@ fn lkpp_effect_contracts(module: LkpModule, additional: Option[DomainVec[PirEffe
     return contracts
 }
 
-fn lkpp_suspend_set(pir: PirModule, contracts: DomainVec[PirEffectContract], mut may_suspend: DomainSet[String]) -> Result[void, PirError] {
-    let pools = pir.read_pools()
-    for pod in pools.pods {
-        if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
-            let _added = may_suspend.insert(try pir_symbol(pools, pod.symbol_id))
-        }
-    }
-    for contract in contracts {
-        if (contract.roots & PIR_EFFECT_SUSPEND) != 0 { let _added = may_suspend.insert(contract.symbol) }
-    }
-    return Ok(void)
-}
-
 // Compare all canonical pool entries, including source metadata and unused
 // operands. SCC verification and publication recompute effects and digests.
 // The legacy LKP verifier has no declaration-read evidence: it must not
@@ -1165,29 +1153,43 @@ pub fn lkp_pir_verify_with_input(module: LkpModule, pir: PirModule, views: Domai
     let matches = lkpp_matching_pools(pir.pools(), expected.pools())
     expected.destroy()
     if !matches { return Err(PirError.InvalidRecord) }
-    return lkpp_verify_lowered(module, pir, views, additional)
+    return lkpp_verify_lowered(module, pir, views, additional, PirBuildMode.Publishable)
+}
+
+// Only diagnostics need the original file-numbering scheme.
+fn lkpp_issue(module: LkpModule, pir: PirModule, issue: PirBorrowIssue) -> Result[PirBorrowViolation, PirError] {
+    let mut location = LkpLocation { file_id: -1 }
+    if let Some(span) = issue.span {
+        let pools = pir.read_pools()
+        let file = pools.files.index_get(builtin.to[i64](span.file_id))
+        let path = try pir_text(pools, file.start, file.len)
+        for i in 0..module.files.len() {
+            if module.files.index_get(i) == path { location.file_id = i; break }
+        }
+        location.line = builtin.to[i64](span.line)
+        location.column = builtin.to[i64](span.column)
+    }
+    return Ok(PirBorrowViolation { location: location, symbol: issue.symbol })
 }
 
 fn lkpp_verify_lowered(module: LkpModule, pir: PirModule, views: DomainSet[String],
-                       additional: Option[DomainVec[PirEffectContract]]) -> Result[PirVerification, PirError] {
+                       additional: Option[DomainVec[PirEffectContract]], mode: PirBuildMode) -> Result[PirVerification, PirError] {
     let contracts = lkpp_effect_contracts(module, additional)
     defer contracts.drop()
-    if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(PirVerification.Effect(issue)) }
-    let mut may_suspend = DomainSet[String].create()
-    defer may_suspend.drop()
-    try lkpp_suspend_set(pir, contracts, mut may_suspend)
-    if !may_suspend.is_empty() {
-        let short = pir_borrow_types(module, views)
-        let bodies = pir_borrow_body_names(module)
-        defer { short.drop(); bodies.drop() }
-        for fnc in module.functions {
-            if fnc.body < 0 || !may_suspend.contains(fnc.signature.name) { continue }
-            if let Some(issue) = pir_verify_borrow_function(module, fnc, short, bodies, may_suspend) {
-                return Ok(PirVerification.Borrow(issue))
-            }
+    let types = pir_borrow_types(module, views)
+    defer types.drop()
+    try pir.store_borrow_types(types)
+    if let Some(issue) = try pir_verify_semantics(pir, contracts) {
+        return match issue {
+            PirSemanticIssue.Effect(effect) => Ok(PirVerification.Effect(effect)),
+            PirSemanticIssue.Borrow(borrow) => Ok(PirVerification.Borrow(try lkpp_issue(module, pir, borrow))),
         }
     }
     try lkpp_check_body_sizes(pir)
+    if let PirBuildMode.VerifyOnly = mode {
+        pir.mark_lowered()
+        return Ok(PirVerification.Verified)
+    }
     try lkp_pir_publish(pir)
     return Ok(PirVerification.Published)
 }
@@ -1336,46 +1338,6 @@ fn lkpp_declaration_reads_into(mut pools: PirPools, reads: DomainVec[KpirDeclara
     return Ok(void)
 }
 
-fn lkpp_verify_source(source: LkpBodySource, pir: PirModule, views: DomainSet[String],
-                      additional: DomainVec[PirEffectContract], mode: PirBuildMode) -> Result[PirVerification, String] {
-    let module = source.declarations()
-    let contracts = lkpp_effect_contracts(module, Some(additional))
-    defer contracts.drop()
-    let violation = pir_verify_scc(pir, contracts) catch { return Err("PIR effect verification failed") }
-    if let Some(issue) = violation { return Ok(PirVerification.Effect(issue)) }
-    let mut may_suspend = DomainSet[String].create()
-    defer may_suspend.drop()
-    lkpp_suspend_set(pir, contracts, mut may_suspend) catch { return Err("PIR suspension facts unavailable") }
-    if !may_suspend.is_empty() {
-        let short = pir_borrow_types(module, views)
-        let bodies = pir_borrow_body_names(module)
-        let mut failures = DomainVec[PirBorrowViolation].with_capacity(1)
-        defer { short.drop(); bodies.drop(); failures.drop() }
-        source.visit(Some(may_suspend), |body, fnc, arena| {
-            let issue = with (mem: arena) { pir_verify_borrow_function(body, fnc, short, bodies, may_suspend) }
-            pir.record_fn_hir_watermark(arena.used())
-            if let Some(failure) = issue {
-                failures.push(PirBorrowViolation {
-                    location: failure.location,
-                    symbol: byte_slice(failure.symbol, 0, byte_len(failure.symbol)),
-                })
-                return Err("PIR borrow verification failed")
-            }
-            return Ok(void)
-        }) catch error {
-            if let Some(issue) = failures.get(0) { return Ok(PirVerification.Borrow(issue)) }
-            return Err(error)
-        }
-    }
-    lkpp_check_body_sizes(pir) catch { return Err("PIR module publication failed") }
-    if let PirBuildMode.VerifyOnly = mode {
-        pir.mark_lowered()
-        return Ok(PirVerification.Verified)
-    }
-    lkp_pir_publish(pir) catch { return Err("PIR module publication failed") }
-    return Ok(PirVerification.Published)
-}
-
 pub fn lkp_pir_build_source(source: LkpBodySource, input: String, views: DomainSet[String],
                            additional: DomainVec[PirEffectContract], reads: Option[DomainVec[KpirDeclarationRead]]) -> Result[(PirModule, PirVerification), String] {
     return lkp_pir_build_source_with_mode(source, input, views, additional, reads, PirBuildMode.Publishable)
@@ -1395,9 +1357,9 @@ pub fn lkp_pir_build_source_with_mode(source: LkpBodySource, input: String, view
             return Err("PIR declaration read-set allocation failed")
         }
     }
-    let verification = lkpp_verify_source(source, pir, views, additional, mode) catch error {
+    let verification = lkpp_verify_lowered(source.declarations(), pir, views, Some(additional), mode) catch {
         pir.destroy()
-        return Err(error)
+        return Err("PIR verification or publication failed")
     }
     return Ok((pir, verification))
 }
@@ -1405,7 +1367,7 @@ pub fn lkp_pir_build_source_with_mode(source: LkpBodySource, input: String, view
 fn lkpp_verify_and_publish(module: LkpModule, pir: PirModule) -> Result[void, PirError] {
     let views = DomainSet[String].create()
     defer views.drop()
-    return match try lkpp_verify_lowered(module, pir, views, None) {
+    return match try lkpp_verify_lowered(module, pir, views, None, PirBuildMode.Publishable) {
         PirVerification.Published => Ok(void),
         PirVerification.Effect(_) => Err(PirError.EffectContract),
         PirVerification.Borrow(_) => Err(PirError.SuspendBorrow),

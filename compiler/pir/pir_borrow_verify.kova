@@ -1,0 +1,292 @@
+package stage1.pir.pir_borrow
+
+import pir_borrow_body
+import pir_model.{PirReadPools, PirModule, PirPod, PirBorrowType, PirRows, PirError, PIR_NONE, PirSpan8}
+import pir_validate.{pir_validate_lowered}
+import pir_verify_scc.{pir_symbol, pir_verify_scc, PirEffectContract, PirEffectViolation, PIR_EFFECT_SUSPEND}
+import std.mem.{ByteSize, ArenaMgr}
+import pir_borrow.{PirBorrowNode, pir_live_borrow_at_suspend}
+import stage1.rt_suspend_contracts.{is_suspend_primitive}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import std.fmt.{fmt_i64}
+
+struct BorrowFlow {
+    body: BorrowBody,
+    types: PirRows[PirBorrowType],
+    may_suspend: DomainSet[String],
+    nodes: DomainVec[PirBorrowNode],
+    scoped_values: DomainSet[i64],
+    scoped_bindings: DomainSet[String],
+    break_to: i64 = -1,
+    continue_to: i64 = -1,
+}
+
+fn pb_temp(flow: BorrowFlow, id: i64) -> String {
+    let ty = flow.body.instructions.index_get(id).type_id
+    return if (ty >= 0 && flow.types.index_get(ty).short) || flow.scoped_values.contains(id) { "%" + fmt_i64(id) } else { "" }
+}
+
+fn pb_arena_manager(flow: BorrowFlow, id: i64) -> bool {
+    let node = flow.body.instructions.index_get(id)
+    if node.type_id >= 0 && flow.types.index_get(node.type_id).manager { return true }
+    if node.opcode != "mem" && node.opcode != "field" { return false }
+    return node.operands.len() > 0 && node.operands.index_get(0).kind == "expr" &&
+        pb_arena_manager(flow, node.operands.index_get(0).index)
+}
+
+fn pb_scoped_seeds(flow: BorrowFlow, id: i64, in_arena: bool) {
+    let node = flow.body.instructions.index_get(id)
+    let explicit = node.opcode == "NEW_IN" || node.opcode == "new_in"
+    let implicit = node.opcode == "NEW" || node.opcode == "new" || node.opcode == "TYPED_ALLOC"
+    if node.opcode == "struct_view" || (in_arena && implicit) ||
+        (explicit && pb_arena_manager(flow, node.operands.index_get(0).index)) {
+        let _seed = flow.scoped_values.insert(id)
+    }
+    let mut active = in_arena
+    for operand in node.operands {
+        if operand.kind == "expr" {
+            if flow.body.instructions.index_get(operand.index).opcode == "mem" {
+                active = pb_arena_manager(flow, operand.index)
+            }
+            pb_scoped_seeds(flow, operand.index, active)
+        } else if operand.kind == "block" {
+            let block = flow.body.blocks.index_get(operand.index)
+            for statement in block.instructions { pb_scoped_seeds(flow, statement, active) }
+            if block.tail >= 0 { pb_scoped_seeds(flow, block.tail, active) }
+        }
+    }
+}
+
+fn pb_scoped_operand(flow: BorrowFlow, operand: BorrowArg) -> bool {
+    if operand.kind == "expr" { return flow.scoped_values.contains(operand.index) }
+    if operand.kind == "binding" { return flow.scoped_bindings.contains(operand.text) }
+    if operand.kind != "block" { return false }
+    let tail = flow.body.blocks.index_get(operand.index).tail
+    return tail >= 0 && flow.scoped_values.contains(tail)
+}
+
+fn pb_scoped_propagate(flow: BorrowFlow) {
+    let body = flow.body.blocks.index_get(0)
+    for id in body.instructions { pb_scoped_seeds(flow, id, false) }
+    if body.tail >= 0 { pb_scoped_seeds(flow, body.tail, false) }
+    if flow.scoped_values.len() == 0 { return }
+    let mut changed = true
+    while changed {
+        changed = false
+        for id in 0..flow.body.instructions.len() {
+            let node = flow.body.instructions.index_get(id)
+            let key = node.opcode
+            if key == "LET" || key == "let" {
+                if pb_scoped_operand(flow, node.operands.index_get(1)) &&
+                    flow.scoped_bindings.insert(node.operands.index_get(2).text) { changed = true }
+                continue
+            }
+            if key == "SET" || key == "set" {
+                let place = node.operands.index_get(0)
+                if place.kind == "expr" && pb_scoped_operand(flow, node.operands.index_get(1)) {
+                    let target = flow.body.instructions.index_get(place.index)
+                    if target.opcode == "var" && flow.scoped_bindings.insert(target.operands.index_get(0).text) { changed = true }
+                }
+                continue
+            }
+            if node.type_id < 0 { continue }
+            if !flow.types.index_get(node.type_id).retains { continue }
+            // Reading a scalar field copies its value. Aggregate and pointer
+            // results can retain a view or arena-owned address.
+            for arg in node.operands {
+                if pb_scoped_operand(flow, arg) && flow.scoped_values.insert(id) { changed = true }
+            }
+        }
+    }
+}
+
+fn pb_node(flow: BorrowFlow, next: i64, defines: String, suspend: bool, anchor: i64) -> i64 {
+    let id = flow.nodes.len()
+    let edges = DomainVec[i64].new()
+    if next >= 0 { edges.push(next) }
+    flow.nodes.push(PirBorrowNode { uses: DomainVec[String].new(), next: edges,
+        defines: defines, suspend: suspend, anchor: anchor })
+    return id
+}
+
+fn pb_cleanups(flow: BorrowFlow, cleanups: DomainVec[i64], next: i64) -> i64 {
+    let mut entry = next
+    let mut i = cleanups.len()
+    while i > 0 {
+        i -= 1
+        let id = cleanups.index_get(i)
+        entry = pb_inst(flow, id, entry, true)
+    }
+    return entry
+}
+
+fn pb_block_entry(flow: BorrowFlow, id: i64, next: i64) -> i64 {
+    let block = flow.body.blocks.index_get(id)
+    let mut entry = pb_cleanups(flow, block.cleanups, next)
+    if block.tail >= 0 { entry = pb_inst(flow, block.tail, entry, false) }
+    let mut i = block.instructions.len()
+    while i > 0 {
+        i -= 1
+        entry = pb_inst(flow, block.instructions.index_get(i), entry, false)
+    }
+    return entry
+}
+
+fn pb_operand(flow: BorrowFlow, operand: BorrowArg, next: i64) -> i64 {
+    if operand.kind == "block" { return pb_block_entry(flow, operand.index, next) }
+    if operand.kind == "expr" { return pb_inst(flow, operand.index, next, false) }
+    return next
+}
+
+fn pb_branch(flow: BorrowFlow, id: i64, node: BorrowInst, next: i64) -> i64 {
+    let key = node.opcode
+    let subject = if key == "ifexpr" || key == "match_expr" || key == "match" { 1 } else { 0 }
+    let branch = pb_node(flow, -1, "", false, id)
+    let edges = flow.nodes.index_get(branch).next
+    for i in subject + 1..node.operands.len() {
+        let operand = node.operands.index_get(i)
+        if operand.kind != "expr" && operand.kind != "block" { continue }
+        let choice = pb_operand(flow, operand, next)
+        if choice >= 0 { edges.push(choice) }
+    }
+    if next >= 0 && (key == "catch" || key == "orelse" ||
+        ((key == "if" || key == "IF") && node.operands.len() == 2)) {
+        edges.push(next)
+    }
+    return pb_operand(flow, node.operands.index_get(subject), branch)
+}
+
+fn pb_loop(flow: BorrowFlow, id: i64, node: BorrowInst, next: i64) -> i64 {
+    let loop = pb_node(flow, next, "", false, id)
+    let counted = node.opcode == "for" || node.opcode == "FOR"
+    let repeat = if counted { loop } else { pb_operand(flow, node.operands.index_get(0), loop) }
+    let mut body_flow = flow
+    body_flow.break_to = next
+    body_flow.continue_to = repeat
+    let body = pb_operand(body_flow, node.operands.index_get(node.operands.len() - 1), repeat)
+    flow.nodes.index_get(loop).next.push(body)
+    if !counted { return repeat }
+    let end = pb_operand(flow, node.operands.index_get(1), loop)
+    return pb_operand(flow, node.operands.index_get(0), end)
+}
+
+fn pb_unknown_suspend(opcode: String, callee: String) -> bool {
+    return (opcode == "INVOKE" && callee == "") || opcode == "dyn_call"
+}
+
+fn pb_inst(flow: BorrowFlow, id: i64, next: i64, cleanup: bool) -> i64 {
+    let node = flow.body.instructions.index_get(id)
+    let key = node.opcode
+    if (key == "DEFER" || key == "defer") && !cleanup { return next }
+    if key == "WHILE" || key == "while" || key == "FOR" || key == "for" {
+        return pb_loop(flow, id, node, next)
+    }
+    let assigning = key == "SET" || key == "set"
+    let callee = node.callee
+    let suspends = pb_unknown_suspend(key, callee) || is_suspend_primitive(callee) || key == "SELECT_WAIT_FAIR" || flow.may_suspend.contains(callee)
+    let mut after = next
+    if key == "RET" || key == "ret" || key == "MUST_TAIL_CALL" || key == "must_tail_call" ||
+        (key == "call" && callee == "keel_trap") { after = -1 }
+    if key == "BREAK" || key == "break" { after = flow.break_to }
+    if key == "CONTINUE" || key == "continue" { after = flow.continue_to }
+    after = pb_cleanups(flow, node.cleanups, after)
+    let mut defines = pb_temp(flow, id)
+    let mut first = 0
+    if assigning && node.operands.index_get(0).kind == "expr" {
+        let place = flow.body.instructions.index_get(node.operands.index_get(0).index)
+        if place.opcode == "var" {
+            defines = place.operands.index_get(0).text
+            first = 1
+        }
+    }
+    if key == "let" || key == "LET" {
+        defines = node.operands.index_get(node.operands.len() - 1).text
+    }
+    let step = pb_node(flow, after, defines, suspends, id)
+    if key == "IF" || key == "if" || key == "ifexpr" || key == "orelse" || key == "catch" ||
+        key == "MATCH" || key == "match" || key == "match_expr" {
+        return pb_branch(flow, id, node, step)
+    }
+    let uses = flow.nodes.index_get(step).uses
+    let mut entry = step
+    let mut i = node.operands.len()
+    while i > first {
+        i -= 1
+        let operand = node.operands.index_get(i)
+        if operand.kind == "binding" && key == "var" &&
+            ((operand.index >= 0 && flow.types.index_get(operand.index).short) || flow.scoped_bindings.contains(operand.text)) {
+            uses.push(operand.text)
+        }
+        if operand.kind == "expr" {
+            let value = pb_temp(flow, operand.index)
+            if value != "" { uses.push(value) }
+        }
+        entry = pb_operand(flow, operand, entry)
+    }
+    return entry
+}
+
+fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrowType],
+                      may_suspend: DomainSet[String]) -> Result[Option[i64], PirError] {
+    let body = try pb_read_body(pools, pod, types.len())
+    try pb_check_body(body)
+    let nodes = DomainVec[PirBorrowNode].new()
+    let scoped_values = DomainSet[i64].create()
+    let scoped_bindings = DomainSet[String].create()
+    let flow = BorrowFlow { body: body, types: types, may_suspend: may_suspend, nodes: nodes,
+        scoped_values: scoped_values, scoped_bindings: scoped_bindings }
+    pb_scoped_propagate(flow)
+    let entry = pb_block_entry(flow, 0, -1)
+    return Ok(pir_live_borrow_at_suspend(nodes, entry))
+}
+
+fn pb_suspend_set(pir: PirModule, contracts: DomainVec[PirEffectContract], mut may_suspend: DomainSet[String]) -> Result[void, PirError] {
+    let pools = pir.read_pools()
+    for pod in pools.pods {
+        if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
+            let _added = may_suspend.insert(try pir_symbol(pools, pod.symbol_id))
+        }
+    }
+    for contract in contracts {
+        if (contract.roots & PIR_EFFECT_SUSPEND) != 0 { let _added = may_suspend.insert(contract.symbol) }
+    }
+    return Ok(void)
+}
+
+pub struct PirBorrowIssue {
+    pub span: Option[PirSpan8],
+    pub symbol: String,
+}
+
+pub enum PirSemanticIssue {
+    Effect(PirEffectViolation),
+    Borrow(PirBorrowIssue),
+}
+
+// The caller supplies policy, never a precomputed SCC result. Recompute effects
+// before testing liveness so a forged effect mask cannot skip a function.
+pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContract]) -> Result[Option[PirSemanticIssue], PirError] {
+    pir.mark_lowered()
+    let pools = pir.read_pools()
+    try pir_validate_lowered(pools)
+    let types = try pir.borrow_type_facts()
+    if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(Some(PirSemanticIssue.Effect(issue))) }
+    let mut may_suspend = DomainSet[String].create()
+    defer may_suspend.drop()
+    try pb_suspend_set(pir, contracts, mut may_suspend)
+    for pod in pools.pods {
+        if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { continue }
+        let Some(arena) = ArenaMgr.try_create(ByteSize.b(9223372036854775807)) else { return Err(PirError.OutOfMemory) }
+        defer arena.destroy()
+        let checked = with (mem: arena) { pb_verify_function(pools, pod, types, may_suspend) }
+        pir.record_fn_hir_watermark(arena.used())
+        if let Some(anchor) = try checked {
+            let row = pools.insts.index_get(builtin.to[i64](pod.insts_start) + anchor)
+            let span: Option[PirSpan8] = if row.span_id == PIR_NONE { None }
+                else { pools.spans.get(builtin.to[i64](pod.spans_start) + builtin.to[i64](row.span_id)) }
+            return Ok(Some(PirSemanticIssue.Borrow(PirBorrowIssue { span: span, symbol: try pir_symbol(pools, pod.symbol_id) })))
+        }
+    }
+    return Ok(None)
+}
