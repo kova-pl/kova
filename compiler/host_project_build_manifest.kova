@@ -1,11 +1,9 @@
 package kova_stage1
 
-import std.sys.workspace.{ManifestDependency, BuildManifest, ManifestEntry, WorkspaceManifest, ModKovaManifest,
-    manifest_path_valid, manifest_dependency_destroy, manifest_new, build_manifest_destroy,
-    workspace_manifest_destroy, mod_kova_manifest_destroy, parse_mod_kova,
-    inherit_workspace_dependency, BuildOptionValue}
-import std.sys.workspace.governance.{workspace_relative_path, workspace_path_excluded, workspace_path_segments,
-    workspace_segment_matches, workspace_selects_package, workspace_host_build_allowed}
+import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
+import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
+import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_matches, workspace_selects_package}
+import stage1.storage.manifest.{domain_path_excluded, domain_path_segments, domain_host_allowed}
 import std.text.{split_vec, replace_all}
 import runtime_abi
 import host_platform
@@ -42,7 +40,7 @@ struct HpbProject {
     libc_mode: String = "",
     root: String, cwd: String, output: String, library_output: i64, x_dependency: bool,
     cache_dir: String, cache_owner: String, native_temp: String = "",
-    manifest: BuildManifest, dependencies: DomainVec[DependencySource], flags: DomainVec[ManifestEntry],
+    manifest: DomainBuildManifest, dependencies: DomainVec[DependencySource], flags: DomainVec[ManifestEntry],
     inputs: DomainVec[HpbEntry], loaded: DomainVec[String], overlays: DomainVec[HpbOverlay],
     dependency_aliases: DomainVec[ManifestEntry], dependency_entries: DomainVec[ManifestEntry],
     dependency_dirs: DomainSet[String],
@@ -51,7 +49,7 @@ struct HpbProject {
     compile: Option[fn(String, i64, String, i64) -> String],
 }
 
-struct HpbWorkspace { root: String, manifest: WorkspaceManifest, }
+struct HpbWorkspace { root: String, manifest: DomainWorkspace, }
 
 pub struct HpbWorkspaceScope {
     pub libc_mode: String = "",
@@ -144,10 +142,10 @@ fn hpb_read(path: String, limit: i64) -> Result[String, String] {
     return Ok(text)
 }
 
-fn hpb_read_mod_kova(root: String) -> Result[ModKovaManifest, String] {
+fn hpb_read_mod_kova(root: String) -> Result[DomainDocument, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open manifest directory " + root) }
     defer fs.destroy()
-    return parse_mod_kova(try fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT))
+    return domain_parse_document(try fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT))
 }
 
 fn hpb_mkdir(path: String) -> Result[void, String] {
@@ -269,16 +267,16 @@ fn hpb_workspace_at(root: String) -> Result[Option[HpbWorkspace], String] {
     let modern = host_path_join(root, "mod.kova")
     if hpb_is_file(modern) {
         let parsed = try hpb_read_mod_kova(root)
-        if let Some(m) = parsed.package { build_manifest_destroy(m) }
+        if let Some(m) = parsed.package { domain_manifest_release(m) }
         if let Some(w) = parsed.workspace { return Ok(Some(HpbWorkspace { root: root, manifest: w })) }
     }
     let separate = host_path_join(root, "kova.work")
     if hpb_is_file(separate) {
         let source = try hpb_read(separate, HPB_FILE_LIMIT)
-        let parsed = parse_mod_kova(source) catch original {
-            parse_mod_kova("Workspace " + source) catch { return Err("kova.work: " + original) }
+        let parsed = domain_parse_document(source) catch original {
+            domain_parse_document("Workspace " + source) catch { return Err("kova.work: " + original) }
         }
-        if let Some(m) = parsed.package { build_manifest_destroy(m) }
+        if let Some(m) = parsed.package { domain_manifest_release(m) }
         let Some(w) = parsed.workspace else { return Err("kova.work: missing Workspace declaration") }
         return Ok(Some(HpbWorkspace { root: root, manifest: w }))
     }
@@ -292,7 +290,7 @@ fn hpb_expand_members(workspace: HpbWorkspace, dir: String, pattern: DomainVec[S
     let Some(relative) = workspace_relative_path(workspace.root, canonical) else {
         return Err("workspace member escapes " + workspace.root + ": " + dir)
     }
-    if workspace_path_excluded(workspace.manifest.exclude, relative) { return Ok(void) }
+    if domain_path_excluded(workspace.manifest.exclude, relative) { return Ok(void) }
     if index == pattern.len() {
         if hpb_manifest_file(canonical) == "" {
             if expanded { return Ok(void) }
@@ -326,7 +324,7 @@ fn hpb_members(workspace: HpbWorkspace, members: DomainVec[String]) -> Result[vo
     let patterns = workspace.manifest.members
     let mut i = 0
     while i < patterns.len() {
-        let pattern = workspace_path_segments(patterns.index_get(i))
+        let pattern = domain_path_segments(patterns.index_get(i))
         defer pattern.drop()
         try hpb_expand_members(workspace, workspace.root, pattern, 0, false, 0, members)
         i += 1
@@ -342,9 +340,9 @@ fn hpb_find_workspace(root: String) -> Result[Option[HpbWorkspace], String] {
             let members = DomainVec[String].new()
             defer members.drop()
             let mut keep = false
-            defer { if !keep { workspace_manifest_destroy(workspace.manifest) } }
+            defer { if !keep { domain_workspace_release(workspace.manifest) } }
             let Some(relative) = workspace_relative_path(dir, root) else { return Ok(None) }
-            if workspace_path_excluded(workspace.manifest.exclude, relative) { return Ok(None) }
+            if domain_path_excluded(workspace.manifest.exclude, relative) { return Ok(None) }
             try hpb_members(workspace, members)
             if hpb_contains(members, root) { keep = true; return Ok(Some(workspace)) }
         }
@@ -355,7 +353,7 @@ fn hpb_find_workspace(root: String) -> Result[Option[HpbWorkspace], String] {
     return Ok(None)
 }
 
-fn hpb_dependency_group(manifest: BuildManifest, group: i64) -> DomainVec[ManifestDependency] {
+fn hpb_dependency_group(manifest: DomainBuildManifest, group: i64) -> DomainVec[DomainDependency] {
     if group == 0 { return manifest.deps }
     if group == 1 { return manifest.build_deps }
     return manifest.dev_deps
@@ -364,7 +362,7 @@ fn hpb_dependency_group(manifest: BuildManifest, group: i64) -> DomainVec[Manife
 fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> Result[FetchManifest, String] {
     if file != "mod.kova" { return Err("unsupported manifest file `" + file + "`") }
     let document = try hpb_read_mod_kova(root)
-    defer { if let Some(w) = document.workspace { workspace_manifest_destroy(w) } }
+    defer { if let Some(w) = document.workspace { domain_workspace_release(w) } }
     let Some(manifest) = document.package else {
         return Err("mod.kova: missing Mod declaration")
     }
@@ -386,8 +384,8 @@ fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> 
             if dep.workspace_alias.is_some() {
                 let Some(w) = workspace else { return Err("dependency `" + dep.alias + "` requires a workspace") }
                 let original = dep
-                dep = try inherit_workspace_dependency(original, w.manifest)
-                manifest_dependency_destroy(original)
+                dep = try domain_inherit(original, w.manifest)
+                domain_dependency_release(original)
                 deps.set(i, dep)
                 declaring = w.root
                 if dep.path != "" { dep.path = hpb_absolute(declaring, dep.path) }
@@ -504,7 +502,7 @@ fn hpb_mount_dependency(project: HpbProject, dep: DependencySource) -> Result[vo
     return Ok(void)
 }
 
-fn hpb_new_project(root: String, manifest: BuildManifest,
+fn hpb_new_project(root: String, manifest: DomainBuildManifest,
     compile: Option[fn(String, i64, String, i64) -> String]) -> HpbProject {
     let active = DomainVec[i64].new()
     active.push(0)
@@ -815,7 +813,7 @@ fn hpb_build_source(root: String) -> Result[Option[ManifestEntry], String] {
     let modern = host_path_join(root, "mod.kova")
     if hpb_is_file(modern) {
         let document = try hpb_read_mod_kova(root)
-        defer mod_kova_manifest_destroy(document)
+        defer domain_document_release(document)
         if document.build_fn_source != "" {
             return Ok(Some(ManifestEntry { name: modern, value: document.build_fn_source }))
         }
@@ -829,8 +827,8 @@ fn hpb_check_host_build(root: String, package: String, steps: DomainVec[ScriptSt
     for i in 0..steps.len() {
         if steps.index_get(i).kind == "system" {
             let Some(workspace) = try hpb_find_workspace(root) else { return Ok(void) }
-            defer workspace_manifest_destroy(workspace.manifest)
-            if !workspace_host_build_allowed(workspace.manifest.only_host_build_deps, package) {
+            defer domain_workspace_release(workspace.manifest)
+            if !domain_host_allowed(workspace.manifest.only_host_build_deps, package) {
                 return Err("package `" + package + "` invokes a host system command outside workspace.only_host_build_deps")
             }
             return Ok(void)

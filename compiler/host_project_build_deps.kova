@@ -1,11 +1,9 @@
 package kova_stage1
 
-import std.sys.workspace.{ManifestDependency, BuildManifest, ManifestEntry, WorkspaceManifest, ModKovaManifest,
-    manifest_path_valid, manifest_dependency_destroy, manifest_new, build_manifest_destroy,
-    workspace_manifest_destroy, mod_kova_manifest_destroy, parse_mod_kova,
-    inherit_workspace_dependency, BuildOptionValue}
-import std.sys.workspace.governance.{workspace_relative_path, workspace_path_excluded, workspace_path_segments,
-    workspace_segment_matches, workspace_selects_package, workspace_host_build_allowed}
+import std.sys.workspace.{ManifestEntry, manifest_path_valid, BuildOptionValue}
+import stage1.storage.manifest.{DomainDependency, DomainBuildManifest, DomainWorkspace, DomainDocument, domain_dependency_release, domain_manifest_new, domain_manifest_release, domain_workspace_release, domain_document_release, domain_parse_document, domain_inherit}
+import std.sys.workspace.governance.{workspace_relative_path, workspace_segment_matches, workspace_selects_package}
+import stage1.storage.manifest.{domain_path_excluded, domain_path_segments, domain_host_allowed}
 import std.text.{split_vec}
 import runtime_abi
 import host_platform
@@ -23,7 +21,7 @@ import std.internal.rt.{keel_buf_free}
 import host_project_build_manifest
 import host_project_native_ownership
 
-fn hpb_needs_sources(manifest: BuildManifest) -> bool {
+fn hpb_needs_sources(manifest: DomainBuildManifest) -> bool {
     let mut group = 0
     while group < 3 {
         let deps = hpb_dependency_group(manifest, group)
@@ -39,7 +37,7 @@ fn hpb_needs_sources(manifest: BuildManifest) -> bool {
 }
 
 fn hpb_walk_dependencies(state: HpbDependencyState, root: String, parsed: FetchManifest,
-    git_root: String, fetch: FetchState, domain: BuildManifest) -> Result[void, String] {
+    git_root: String, fetch: FetchState, domain: DomainBuildManifest) -> Result[void, String] {
     if state.visiting.len() >= 128 { return Err("dependency graph nesting limit") }
     state.visiting.push(root)
     defer { let _root = state.visiting.pop() }
@@ -109,7 +107,7 @@ fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
     return Ok("blake3-" + build_blake3_bytes(framed))
 }
 
-fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: BuildManifest, importer: BuildManifest, dep: ManifestDependency,
+fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: DomainBuildManifest, importer: DomainBuildManifest, dep: DomainDependency,
     group: String, git: DomainVec[FetchGitSource], git_root: String, fetch: FetchState) -> Result[void, String] {
     let requester = fetch_requester(importer, dep)
     let mut root = ""
@@ -154,7 +152,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Bu
     if file == "" { return Err("dependency has no mod.kova: " + root) }
     let workspace: Option[HpbWorkspace] = match state.workspace {
         Some(w) => match workspace_relative_path(w.root, root) {
-            Some(relative) => if workspace_path_excluded(w.manifest.exclude, relative) { None } else { Some(w) },
+            Some(relative) => if domain_path_excluded(w.manifest.exclude, relative) { None } else { Some(w) },
             None => None,
         },
         None => None,
@@ -162,7 +160,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Bu
     let parsed = try hpb_manifest(root, file, workspace)
     defer parsed.git_sources.drop()
     let mut retained = false
-    defer { if !retained { build_manifest_destroy(parsed.manifest) } }
+    defer { if !retained { domain_manifest_release(parsed.manifest) } }
     let m = parsed.manifest
     if m.name != dep.package || (dep.fingerprint != 0 && dep.fingerprint != m.fingerprint) {
         return Err("package identity or version mismatch for " + dep.alias)
@@ -229,7 +227,7 @@ pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, 
     let location = try hpb_discover(dir)
     if location.root == "" { return Err("no mod.kova found") }
     let workspace = try hpb_find_workspace(location.root)
-    defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
+    defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
     let roots = DomainVec[String].new()
     defer roots.drop()
     let owner = match workspace { Some(w) => w.root, None => location.root }
@@ -669,7 +667,7 @@ fn hpb_prepare_package(project: HpbProject, loaded: DomainVec[ManifestEntry], ta
     return Ok(compiled)
 }
 
-fn hpb_direct_dependency(manifest: BuildManifest, dependency: String) -> bool {
+fn hpb_direct_dependency(manifest: DomainBuildManifest, dependency: String) -> bool {
     let mut group = 0
     while group < 3 {
         let deps = hpb_dependency_group(manifest, group)
@@ -710,7 +708,7 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
         let file = hpb_manifest_file(root)
         let manifest = try hpb_native_manifest(project, root, file)
         let workspace = try hpb_find_workspace(root)
-        defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
+        defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
         let mut child = hpb_project_cache(hpb_new_project(root, manifest, project.compile), workspace)
         // Dependency projects close before linking. Keep their native outputs
         // under the calling project's temporary directory.
@@ -773,7 +771,7 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
     return Ok(void)
 }
 
-fn hpb_native_manifest(project: HpbProject, root: String, file: String) -> Result[BuildManifest, String] {
+fn hpb_native_manifest(project: HpbProject, root: String, file: String) -> Result[DomainBuildManifest, String] {
     let mut i = 0
     while i < project.dependencies.len() {
         let dep = project.dependencies.index_get(i)
@@ -781,20 +779,20 @@ fn hpb_native_manifest(project: HpbProject, root: String, file: String) -> Resul
         i += 1
     }
     if file == "" {
-        let mut manifest = manifest_new()
+        let mut manifest = domain_manifest_new()
         manifest.name = host_path_basename(root)
         return Ok(manifest)
     }
     let workspace = try hpb_find_workspace(root)
-    defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
+    defer { if let Some(w) = workspace { domain_workspace_release(w.manifest) } }
     let parsed = try hpb_manifest(root, file, workspace)
     let selections = parsed.git_sources
     selections.drop()
     return Ok(parsed.manifest)
 }
 
-fn hpb_clone_deps(deps: DomainVec[ManifestDependency]) -> DomainVec[ManifestDependency] {
-    let cloned = DomainVec[ManifestDependency].new()
+fn hpb_clone_deps(deps: DomainVec[DomainDependency]) -> DomainVec[DomainDependency] {
+    let cloned = DomainVec[DomainDependency].new()
     let mut i = 0
     while i < deps.len() {
         let mut dep = deps.index_get(i)
@@ -805,7 +803,7 @@ fn hpb_clone_deps(deps: DomainVec[ManifestDependency]) -> DomainVec[ManifestDepe
     return cloned
 }
 
-fn hpb_clone_manifest(value: BuildManifest) -> BuildManifest {
+fn hpb_clone_manifest(value: DomainBuildManifest) -> DomainBuildManifest {
     let mut manifest = value
     manifest.paths = value.paths.clone()
     manifest.allow_experimental = value.allow_experimental.clone()
