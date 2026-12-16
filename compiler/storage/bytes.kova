@@ -1,0 +1,211 @@
+//! Mutable bytes for serialized compiler passes. A handle aliases one stable
+//! runtime header. The domain owns scoped storage. A detached allocation needs
+//! exactly one explicit release after all handles have stopped using it.
+package compiler.storage
+
+import std.bytes.{BytesErr}
+import std.internal.rt
+import std.mem.buffer.{buffer_copy}
+
+extern "C" fn keel_bytes_create(capacity: i64) -> i64
+extern "C" fn keel_bytes_create_owned(capacity: i64) -> i64
+extern "C" fn keel_bytes_evacuate(handle: i64) -> i64
+extern "C" fn keel_bytes_destroy(handle: i64) -> void
+extern "C" fn keel_bytes_capacity(handle: i64) -> i64
+extern "C" fn keel_bytes_clear(handle: i64) -> void
+extern "C" fn keel_bytes_reserve(handle: i64, extra: i64) -> i32
+extern "C" fn keel_bytes_is_arena_backed(handle: i64) -> i32
+extern "C" fn keel_bytes_push(handle: i64, byte: i64) -> i32
+extern "C" fn keel_bytes_append(handle: i64, source: i64) -> i32
+extern "C" fn keel_bytes_set(handle: i64, index: i64, byte: i64) -> i32
+extern "C" fn keel_bytes_slice(handle: i64, start: i64, end: i64) -> i64
+extern "C" fn keel_bytes_slice_owned(handle: i64, start: i64, end: i64) -> i64
+extern "C" fn keel_bytes_eq(left: i64, right: i64) -> i32
+extern "C" fn keel_bytes_starts_with(handle: i64, prefix: i64) -> i32
+extern "C" fn keel_bytes_index_of_byte(handle: i64, byte: i64, start: i64) -> i64
+extern "C" fn keel_bytes_valid_text(handle: i64) -> i32
+
+// Same ABI as keel_str_snapshot_t. Validate before the copy so malformed
+// UTF-8 and embedded NULs cannot enter a compiler String.
+@repr(.c)
+struct DomainTextSnapshot {
+    words: [3]u64,
+    status: i64,
+}
+
+extern "C" fn keel_str_copy_snapshot(data: *const u8, size: usize, oom: i64) -> DomainTextSnapshot
+
+pub struct DomainBytes {
+    handle: i64,
+}
+
+impl DomainBytes {
+    pub fn new() -> DomainBytes {
+        let handle = unsafe { keel_bytes_create(0) }
+        assert_msg(handle != 0, "cannot allocate compiler byte buffer")
+        return DomainBytes { handle: handle }
+    }
+
+    // Existing callers use try_with_capacity to retain output across arenas.
+    pub fn try_with_capacity(capacity: i64) -> Result[DomainBytes, BytesErr] {
+        return DomainBytes.owned_with_capacity(capacity)
+    }
+
+    // Allocate a buffer the caller can release independently of the active memory scope.
+    pub fn owned_with_capacity(capacity: i64) -> Result[DomainBytes, BytesErr] {
+        if capacity < 0 { return Err(BytesErr.InvalidCapacity) }
+        return DomainBytes.from_runtime(unsafe { keel_bytes_create_owned(capacity) })
+    }
+
+    pub fn from_str(text: String) -> Result[DomainBytes, BytesErr] {
+        let bytes = text.as_bytes()
+        let out = try DomainBytes.from_runtime(unsafe { keel_bytes_create(bytes.len()) })
+        out.write_text(0, bytes)
+        return Ok(out)
+    }
+
+    // Copy text into a buffer the caller must destroy.
+    pub fn owned_from_str(text: String) -> Result[DomainBytes, BytesErr] {
+        let bytes = text.as_bytes()
+        let out = try DomainBytes.owned_with_capacity(bytes.len())
+        out.write_text(0, bytes)
+        return Ok(out)
+    }
+
+    fn from_runtime(handle: i64) -> Result[DomainBytes, BytesErr] {
+        if handle == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(DomainBytes { handle: handle })
+    }
+
+    // Borrow for a runtime call. The buffer must outlive the call.
+    pub fn runtime_handle(self) -> i64 {
+        return self.handle
+    }
+
+    // Borrow the backing storage for native I/O or typed loads and stores.
+    // Reserve capacity before taking the pointer. Growth or destruction may
+    // invalidate it, and all buffer access must remain serialized.
+    pub fn as_mut_ptr(self) -> *mut u8 {
+        return unsafe { keel_bytes_data(self.handle) }
+    }
+
+    // Publish a length within the existing capacity. Newly allocated capacity
+    // is zero-initialized, so set_len never exposes uninitialized memory:
+    // unwritten bytes read as zero, while bytes previously written remain visible.
+    pub fn set_len(self, length: i64) -> void {
+        unsafe { keel_bytes_commit(self.handle, length) }
+    }
+
+    pub fn len(self) -> i64 { return unsafe { keel_bytes_len(self.handle) } }
+    pub fn capacity(self) -> i64 { return unsafe { keel_bytes_capacity(self.handle) } }
+    pub fn is_empty(self) -> bool { return self.len() == 0 }
+    pub fn is_arena_backed(self) -> bool { return unsafe { keel_bytes_is_arena_backed(self.handle) } == 1 }
+
+    pub fn clear(self) -> void {
+        unsafe { keel_bytes_clear(self.handle) }
+    }
+
+    // Ensure room for extra bytes beyond the current length.
+    pub fn reserve(self, extra: i64) -> Result[void, BytesErr] {
+        if extra < 0 { return Err(BytesErr.InvalidCapacity) }
+        if unsafe { keel_bytes_reserve(self.handle, extra) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    pub fn push_byte(self, byte: u8) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_push(self.handle, builtin.to[i64](byte)) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    pub fn append_bytes(self, source: DomainBytes) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_append(self.handle, source.handle) } == 0 { return Err(BytesErr.OutOfMemory) }
+        return Ok(void)
+    }
+
+    // Copy by length. A C string conversion would truncate embedded NULs.
+    // Only fresh or reserved storage is written. Text never borrows this buffer.
+    fn write_text(self, start: i64, bytes: []u8) -> void {
+        if bytes.len() == 0 { return }
+        let dst = unsafe { builtin.lossy_to[i64](builtin.addr(self.as_mut_ptr())) }
+        let src = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())) }
+        buffer_copy(dst + start, src, bytes.len())
+        self.set_len(start + bytes.len())
+    }
+
+    pub fn append_str(self, text: String) -> Result[void, BytesErr] {
+        let bytes = text.as_bytes()
+        try self.reserve(bytes.len())
+        self.write_text(self.len(), bytes)
+        return Ok(void)
+    }
+
+    pub fn at(self, index: i64) -> Option[u8] {
+        let value = unsafe { keel_bytes_at(self.handle, index) }
+        if value < 0 { return None }
+        return Some(builtin.truncate[u8](value))
+    }
+
+    pub fn set(self, index: i64, byte: u8) -> Result[void, BytesErr] {
+        if unsafe { keel_bytes_set(self.handle, index, builtin.to[i64](byte)) } == 0 { return Err(BytesErr.OutOfBounds) }
+        return Ok(void)
+    }
+
+    // Half-open byte range. The returned buffer owns a copy.
+    pub fn slice(self, start: i64, end: i64) -> Result[DomainBytes, BytesErr] {
+        if start < 0 || end < start || end > self.len() { return Err(BytesErr.OutOfBounds) }
+        return DomainBytes.from_runtime(unsafe { keel_bytes_slice(self.handle, start, end) })
+    }
+
+    // Copy a half-open byte range into a heap buffer the caller must destroy.
+    pub fn slice_owned(self, start: i64, end: i64) -> Result[DomainBytes, BytesErr] {
+        if start < 0 || end < start || end > self.len() { return Err(BytesErr.OutOfBounds) }
+        return DomainBytes.from_runtime(unsafe { keel_bytes_slice_owned(self.handle, start, end) })
+    }
+
+    // Copy into the active destination scope, or into a heap buffer when unscoped.
+    // The source scope must still be alive when this runs.
+    pub fn evacuate(self) -> Result[DomainBytes, BytesErr] {
+        return DomainBytes.from_runtime(unsafe { keel_bytes_evacuate(self.handle) })
+    }
+
+    pub fn eq(self, other: DomainBytes) -> bool {
+        return unsafe { keel_bytes_eq(self.handle, other.handle) } == 1
+    }
+
+    pub fn starts_with(self, prefix: DomainBytes) -> bool {
+        return unsafe { keel_bytes_starts_with(self.handle, prefix.handle) } == 1
+    }
+
+    pub fn index_of_byte(self, byte: u8, start: i64) -> Option[i64] {
+        let index = unsafe { keel_bytes_index_of_byte(self.handle, builtin.to[i64](byte), start) }
+        if index < 0 { return None }
+        return Some(index)
+    }
+
+    pub fn slice_copy(self, start: i64, end: i64) -> Result[DomainBytes, BytesErr] {
+        return self.slice_owned(start, end)
+    }
+
+    pub fn try_reserve(self, extra: usize) -> Result[void, BytesErr] {
+        return self.reserve(builtin.lossy_to[i64](extra))
+    }
+
+    // Snapshot the initialized prefix, never a pointer into growable storage.
+    pub fn to_str(self) -> Result[String, BytesErr] {
+        let count = self.len()
+        if count == 0 { return Ok("") }
+        if unsafe { keel_bytes_valid_text(self.handle) } == 0 { return Err(BytesErr.InvalidText) }
+        let data = unsafe { builtin.ptr_cast[*const u8](self.as_mut_ptr()) }
+        let copy = unsafe { keel_str_copy_snapshot(data, builtin.lossy_to[usize](count), 1) }
+        if copy.status != 0 { return Err(BytesErr.OutOfMemory) }
+        let words = copy.words[0..3]
+        let address = unsafe { builtin.addr(words.as_ptr()) }
+        return Ok(unsafe { *ptr.from_addr[*const String](address) })
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_bytes_destroy(self.handle) }
+    }
+
+    pub fn drop(self) -> void { self.destroy() }
+}
