@@ -619,3 +619,43 @@ fn main() -> i64 {
     fs.write_bytes_atomic("fixture.kpir", mut output) catch { return 6 }
     return 0
 }
+
+fn check_slice_flow(body: String, live: bool) -> Result[void, PirError] {
+    let text = "KIR 2\nEXT keel_coro_yield void\nEXT touch void slice:u8\n" +
+        "FN sample void x:slice:u8 flag:bool\n" + body + "RET\nENDFN\n"
+    let views = DomainSet[String].create()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer { views.drop(); contracts.drop() }
+    let module = lkp_with_body_source[PirModule](text, None, |source| {
+        let (pir, verdict) = try lkp_pir_build_source_with_mode(source, "", views, contracts, None, PirBuildMode.VerifyOnly)
+        let matches = match verdict {
+            PirVerification.Verified => !live,
+            PirVerification.Borrow(issue) => live && issue.symbol == "sample",
+            _ => false,
+        }
+        if !matches { pir.destroy(); return Err("wrong streaming verdict") }
+        return Ok(pir)
+    }) catch { return Err(PirError.InvalidRecord) }
+    defer module.destroy()
+    let detached = try pir_verify_semantics(module, contracts)
+    if let Some(issue) = detached {
+        let PirSemanticIssue.Borrow(report) = issue else { return Err(PirError.InvalidRecord) }
+        assert_msg(report.symbol == "sample", "wrong detached symbol")
+    }
+    assert_eq(detached.is_some(), live)
+    assert(!module.is_publishable())
+    return Ok(void)
+}
+
+@test
+fn detached_slice_flow_respects_cleanup_and_backedges() -> Result[void, PirError] {
+    let read = "EXPR (call touch (var x))\n"
+    let wait = "EXPR (call keel_coro_yield)\n"
+    try check_slice_flow(read + wait, false)
+    try check_slice_flow(wait + read, true)
+    try check_slice_flow("DEFER\n" + read + "ENDDEFER\n" + wait, true)
+    try check_slice_flow("IF (var flag)\n" + wait + "ELSE\n" + read + "ENDIF\n", false)
+    try check_slice_flow("WHILE (var flag)\n" + read + wait + "ENDWHILE\n", true)
+    try check_slice_flow("WHILE (var flag)\n" + read + wait + "BREAK\nENDWHILE\n", false)
+    return Ok(void)
+}
