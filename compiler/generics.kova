@@ -557,6 +557,8 @@ fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame
 
 // Infer each operand independently. An explicit argument (or earlier
 // operand) must not mask a different rigid variable in a later operand.
+// In checking mode a zero row indicates an already diagnosed binding
+// failure. Do not try to prove obligations for that invalid substitution.
 fn generic_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, parameters: i64, variables: i64, locals: DomainVec[GenericBodyBinding], limit: i64,
                           callee: i64, pos: i64, open: i64, check: bool) -> i64 {
     let formals = ivec_get(callee, 1)
@@ -566,6 +568,7 @@ fn generic_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_
         let explicit = generic_explicit_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, pos + 1, formals)
         if check && ivec_len(explicit) != ivec_len(formals) {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "wrong number of explicit type arguments")
+            return 0
         }
         for i in 0..ivec_len(formals) {
             if i < ivec_len(explicit) { ivec_set(args, i, ivec_get(explicit, i)) }
@@ -580,7 +583,8 @@ fn generic_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_
         if check && source >= 0 {
             let formal = generic_definition_type(input_scope, formals, generic_definition_type_atom(input_scope, source))
             if actual < 0 && bounded_type_parameter(input_scope, formal) {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, argument, "E0913", "cannot prove the generic argument bound for this expression")
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, argument, "E0913", f"cannot prove the generic argument bound `{token_text(token_buffer_of(input_scope), formal + 2)}` for this expression")
+                return 0
             }
         }
         let inferred = empty_type_arguments(formals)
@@ -593,6 +597,7 @@ fn generic_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_
                 (is_impl_pattern(decl_scope, found) || is_impl_pattern(decl_scope, previous) ||
                  has_trait_projection(decl_scope, found) || has_trait_projection(decl_scope, previous)) {
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, argument, "E0202", "conflicting generic arguments for `" + token_text(token_buffer_of(input_scope), ivec_get(formals, i)) + "`")
+                return 0
             }
         }
         if ivec_get(token_buffer_of(input_scope).tok_kinds, end) != TOK_COMMA { break }
@@ -628,6 +633,7 @@ fn check_generic_definition_call(input_scope: InputScope, decl_scope: DeclScope,
         if args == 0 {
             let variables = impl_type_parameters(decl_scope, eval_scope, parameters)
             args = generic_call_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, locals.len(), callee, pos, open, true)
+            if args == 0 { return }
         }
         let actual = ivec_get(args, i)
         let required = generic_definition_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, formal)
