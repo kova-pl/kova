@@ -180,21 +180,21 @@ class PirVerifyOnlyFastpath(CompilerTest):
                 {
                     "code": "E0912",
                     "message": "short-lived borrow or Arena view is live across a suspension point in main",
-                    "offset": 4, "length": 1, "line": 17, "col": 5, "end_line": 17, "end_col": 6,
+                    "offset": 314, "length": 1, "line": 17, "col": 5, "end_line": 17, "end_col": 6,
                 },
             ),
             (
                 "effect.kova", PIR_ONLY_ALLOC_SOURCE,
                 {
                     "code": "E0219", "message": "effect contract violated in allocate",
-                    "offset": 3, "length": 1, "line": 8, "col": 4, "end_line": 8, "end_col": 5,
+                    "offset": 99, "length": 1, "line": 8, "col": 4, "end_line": 8, "end_col": 5,
                 },
             ),
             (
                 "scc.kova", PIR_SCC_ALLOC_SOURCE,
                 {
                     "code": "E0219", "message": "effect contract violated in first",
-                    "offset": 3, "length": 1, "line": 8, "col": 4, "end_line": 8, "end_col": 5,
+                    "offset": 103, "length": 1, "line": 8, "col": 4, "end_line": 8, "end_col": 5,
                 },
             ),
             (
@@ -219,9 +219,26 @@ class PirVerifyOnlyFastpath(CompilerTest):
                 status = int(diagnostic is not None)
                 actual = log.read_text(encoding="utf-8")
                 self.assertEqual(result.returncode, status, "\n".join(actual.splitlines()[-80:]))
+                # A report can contain both verification diagnostics and
+                # pre-verification lints after the frontend arena retires.
+                path = str(source)
+                diagnostics = [
+                    {"file": path, "severity": "error", "hint": "", **diagnostic}
+                ] if diagnostic else []
+                lints = [{
+                    "rule": "prefix_array_type", "code": "W0115", "severity": "warning",
+                    "message": "migrate prefix array type `[N]T` to `[T; N]`",
+                    "file": path, "offset": 263, "length": 1,
+                    "line": 15, "col": 17, "end_line": 15, "end_col": 18,
+                    "fix_title": "", "fix_start": 0, "fix_end": 0, "fix_replacement": "",
+                }] if name in ("borrow.kova", "valid.kova") else []
                 self.assertEqual(json.loads(actual), {
-                    "file": str(source), "error_count": status,
-                    "diagnostics": [{"file": name, "severity": "error", **diagnostic}] if diagnostic else [],
+                    "schema_version": 1, "command": "check", "checked": 1,
+                    "passed": 1 - status, "failed": status,
+                    "targets": [{
+                        "path": path, "status": "fail" if diagnostic else "pass",
+                        "diagnostics": diagnostics, "lints": lints,
+                    }],
                 })
 
     def test_verify_only_is_unhashed_and_published_bytes_match_baseline(self):
