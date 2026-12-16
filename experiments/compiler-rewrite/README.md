@@ -89,3 +89,23 @@ ranges and input decisions with the reference revision. imports.py exercises
 the extracted import table. declarations.py destroys the source arena before
 projecting the captured ABI. inventory.py writes a lexical report to its
 working directory and measures the number of distinct scopes per signature.
+
+## M1 analysis dependency gate
+
+Run `bash experiments/compiler-rewrite/accept-m1.sh` from the repository root.
+It runs the graph regression fixtures and the actual compiler dependency
+check before starting the M0 suite. Run `python3 experiments/compiler-rewrite/dependencies.py --json`
+to export module names, local import edges, source lines and shortest
+witness paths. An unresolved local import or any crossing fails the command.
+
+The root set in `dependencies.py` covers typed HIR facts, CFG, semantic
+analyses, verification and their shared checks. Add new analysis entry
+points to the root set when creating a module outside a recognized directory.
+The traversal follows every compiler-local intermediary, regardless of layer.
+A path stops at its first driver, host or backend import. Fix that edge and
+run the check again. Driver-side report adapters such as `analysis_export`
+consume analysis in the other direction. They are outside the analysis roots.
+
+This source check follows the compiler tree's import headers. It does not
+reconstruct same-package calls without imports, generated modules, runtime
+callbacks or external package internals. Those require semantic and native tests.
