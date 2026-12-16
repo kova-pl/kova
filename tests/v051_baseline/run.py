@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import tempfile
 
@@ -16,6 +17,26 @@ from tooling import compare_interfaces
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+def fingerprint(root):
+    cache = root / "build/CMakeCache.txt"
+    config = {}
+    if cache.exists():
+        for line in cache.read_text().splitlines():
+            key = line.split(":", 1)[0]
+            if key in {"CMAKE_BUILD_TYPE", "KOVA_BOOTSTRAP_CGU_COUNT", "LLVM_DIR"}:
+                config[key] = line.split("=", 1)[1]
+    std = hashlib.sha256()
+    for path in sorted((root / "std").rglob("*.kova")):
+        std.update(str(path.relative_to(root)).encode() + b"\0")
+        std.update(bytes.fromhex(digest(path)))
+    sdk = None
+    if platform.system() == "Darwin" and shutil.which("xcrun"):
+        sdk = subprocess.check_output(["xcrun", "--show-sdk-version"], text=True).strip()
+    return {"cmake": config, "macos_sdk": sdk, "std": std.hexdigest(),
+            "machine": platform.machine(), "source": digest(Path(__file__).with_name("cases.py")),
+            "backend": "llvm", "opt": 0, "frontend_cache": False, "cgu_cache": "controller only"}
 
 
 def invoke(args, cwd, env, data=None):
@@ -127,6 +148,7 @@ def main():
                    KOVA_STD_DIR=str(root / "std"), KEEL_STD_DIR=str(root / "std"),
                    KEEL_GLOBAL_CACHE_DIR=tmp + "/cache", KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0")
         report = {"platform": platform.platform(), "compiler": digest(cli),
+                  "configuration": fingerprint(root),
                   "version": invoke([cli, "--version"], root, env),
                   "hashes": {str(p.relative_to(root)): digest(p) for p in files},
                   "cases": {}}
