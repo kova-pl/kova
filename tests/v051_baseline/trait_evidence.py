@@ -51,6 +51,18 @@ impl[T] Source for Wrapper[T] { type Item = T }
 fn accept[T: Source](x: T) -> i64 { return 42 }
 """)
 
+    def test_capability_evidence(self):
+        for contract in [
+            "trait Marker {}\nimpl[T: Copy] Marker for Wrapper[T] {}",
+            "trait Marker { type Item: Copy }\nimpl[T] Marker for Wrapper[T] { type Item = T }",
+        ]:
+            source = "struct Wrapper[T] { item: T }\n" + contract + """
+fn accept[T: Marker](x: T) -> i64 { return 42 }
+fn main() -> i64 { return accept(Wrapper[i64] { item: 42 }) }
+"""
+            self.check(source)
+            self.check(source.replace("Wrapper[i64] { item: 42 }", 'Wrapper[String] { item: "x" }'), "E0210")
+
     def test_cycle_not_evidence(self):
         self.check(CONDITIONAL + """
 trait Cycle { type Item: Cycle }
