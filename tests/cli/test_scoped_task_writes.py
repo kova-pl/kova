@@ -162,3 +162,25 @@ def test_partition_root_pin_cannot_cross_another_suspend(tmp_path, anchor):
     diagnostics = compiler.diagnostics(source)
     assert any(d["code"] == "E0912" for d in diagnostics), diagnostics
     compiler.run("build", source, "-o", "reject", status=1)
+
+
+FORWARDED = FIELD.replace(
+    "fn main",
+    "@no_suspend\nfn assign(v: i64, mut x: i64) { x = v }\n"
+    "@no_suspend\nfn add(mut x: i64, v: i64) { x += v }\nfn main",
+).replace("pair.left = 19", "assign(19, mut pair.left)").replace("pair.right += 22", "add(mut pair.right, 22)")
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+def test_scoped_field_mut_argument(tmp_path, opt):
+    native(tmp_path, FORWARDED, opt)
+
+
+@pytest.mark.parametrize("old,new", [
+    ("mut pair.right", "mut pair.left"),
+    ("@no_suspend\n", ""),
+    ("add(mut pair.right, 22)", "add(mut pair.right, pair.left)"),
+    ("        return 0", "        add(mut pair.left, 1)\n        return 0"),
+])
+def test_no_unproven_mut_argument(tmp_path, old, new):
+    rejected(tmp_path, FORWARDED.replace(old, new))

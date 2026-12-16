@@ -12,11 +12,11 @@ import scalar_literals
 import stage1.storage.vec.{DomainVec}
 
 // [first local, scope parameter, scope identity, write count, accesses...]
-// Access = [binding, source position, owner, start, end, submission].
+// Access = [binding, source position, owner, start, end, submission, mut target, argument].
 // -1 start denotes an unproved use of the whole owner. Slots are resolved
 // local indices and field ordinals, not source names.
 const EXCLUSIVE_HEADER: i64 = 4
-const EXCLUSIVE_STRIDE: i64 = 6
+const EXCLUSIVE_STRIDE: i64 = 8
 
 fn exclusive_begin(task: TaskLoanFrame, first: i64) -> i64 {
     let rows = ivec_new()
@@ -38,6 +38,8 @@ fn exclusive_access(frame_scope: FrameScope, binding: i64, pos: i64) {
     let _start = ivec_push(rows, -1)
     let _end = ivec_push(rows, -1)
     let _site = ivec_push(rows, task.submit_site)
+    let _callee = ivec_push(rows, 0)
+    let _argument = ivec_push(rows, -1)
 }
 
 fn exclusive_claim(rows: i64, at: i64, owner: i64, start: i64, end: i64) {
@@ -85,6 +87,54 @@ fn exclusive_write(input_scope: InputScope, decl_scope: DeclScope, frame_scope: 
         !exclusive_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty) { return false }
     exclusive_claim(rows, at, binding, field, field + 1)
     return true
+}
+
+// Only a direct, non-suspending value call can receive a borrowed field.
+// Reject an unproved argument instead of silently updating a closure copy.
+fn exclusive_mut_argument(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope,
+                          emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64,
+                          id: i64, target: String, argument: i64, projection: i64, value: String) -> String {
+    let task = closure_frame_of(frame_scope).loan
+    let rows = task.exclusive
+    let binding = ivec_get(projection, 0)
+    if binding < ivec_get(rows, 0) || binding >= ivec_get(rows, 1) || task.submit_site < 0 { return value }
+    let locals = local_table_of(frame_scope)
+    let ty = var_type(locals, binding)
+    let funcs = decl_table_of(decl_scope)
+    let flags = ivec_get(funcs.fn_flags, id)
+    let mut proved = task.exclusive_child && ivec_len(projection) == 3 &&
+        var_mutable(locals, binding) && ivec_get(locals.var_managers, binding) == 0 &&
+        aggregate_kind(decl_scope, ty) == AGG_STRUCT && has_decl_flag(effect_mask(flags), 1) &&
+        fn_ret(funcs, id) == TY_VOID &&
+        exclusive_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
+    let types = fn_param_types(decl_scope, id)
+    for k in 0..ivec_len(types) {
+        if !proved { break }
+        proved = exclusive_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(types, k))
+    }
+    if proved {
+        let source = ivec_get(projection, 1)
+        let field = token_text(token_buffer_of(input_scope), source)
+        let ordinal = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, field)
+        let name = var_kir_name(locals, binding)
+        let suffix = " " + field + " " + i64_text(ordinal) + ")"
+        let mut at = ivec_len(rows) - EXCLUSIVE_STRIDE
+        while at >= EXCLUSIVE_HEADER && ordinal >= 0 && value == "(field (var " + name + ")" + suffix {
+            if ivec_get(rows, at) == binding && ivec_get(rows, at + 1) == source - 2 &&
+                ivec_get(rows, at + 5) == task.submit_site && ivec_get(rows, at + 3) == -1 {
+                exclusive_claim(rows, at, binding, ordinal, ordinal + 1)
+                let call = svec_new()
+                let _name = svec_push(call, target)
+                ivec_set(rows, at + 6, call)
+                ivec_set(rows, at + 7, argument)
+                return "(field (un * (var " + exclusive_pointer_name(name) + "))" + suffix
+            }
+            at -= EXCLUSIVE_STRIDE
+        }
+    }
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712",
+        "a scoped mut argument requires a disjoint Copy + Send field and a direct @no_suspend value function returning void")
+    return value
 }
 
 fn exclusive_active(task: TaskLoanFrame) -> bool {
@@ -222,8 +272,10 @@ fn exclusive_grants(decl_scope: DeclScope, frame_scope: FrameScope, task: TaskLo
         let mut j = EXCLUSIVE_HEADER
         while j < ivec_len(rows) {
             if ivec_get(rows, j) == binding && ivec_get(rows, j + 5) == task.submit_site && ivec_get(rows, j + 3) >= 0 {
+                let target = ivec_get(rows, j + 6)
                 grants.push(TaskWriteGrant { binding: name, owner: ivec_get(locals.var_positions, ivec_get(rows, j + 2)),
-                    start: ivec_get(rows, j + 3), end: ivec_get(rows, j + 4), slice: slice })
+                    start: ivec_get(rows, j + 3), end: ivec_get(rows, j + 4), slice: slice,
+                    target: if target == 0 { "" } else { svec_get(target, 0) }, argument: ivec_get(rows, j + 7) })
             }
             j += EXCLUSIVE_STRIDE
         }

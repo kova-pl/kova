@@ -36,3 +36,26 @@ fn grant_binds_parameter_and_field() -> Result[void, PirError] {
     try check_write("LET other ptr_mut:struct:Pair (var data)\n" + store, "data.0", false)
     return Ok(void)
 }
+
+@test
+fn grant_binds_mut_callee_and_slot() -> Result[void, PirError] {
+    let code = "KIR 2\nSTRUCT Pair left:i64 right:i64\nEXT $scoped_mut.address.i64$ ptr_mut:i64 i64\n" +
+        "FN write.$mut void value:i64 ref_arg:ptr_mut:i64\nRET\nENDFN\n" +
+        "FN work void data:ptr_mut:struct:Pair\nEXPR (call write.$mut (int 2) (call $scoped_mut.address.i64$ (field (un * (var data)) left 0)))\nRET\nENDFN\n"
+    let parsed = lkp_parse_kir(code) catch { return Err(PirError.InvalidRecord) }
+    defer lkp_free_module(parsed)
+    let pir = try lkp_to_pir(parsed, "unit.kova")
+    defer pir.destroy()
+    for i in 0..3 {
+        let contracts = DomainVec[PirEffectContract].new()
+        defer contracts.drop()
+        contracts.push(PirEffectContract { symbol: "work", write_binding: "data.0",
+            loan_owner: 1, loan_scope: 2, loan_submission: 3, write_start: 0, write_end: 1,
+            write_target: if i == 1 { "other.$mut" } else { "write.$mut" },
+            write_argument: if i == 2 { 0 } else { 1 } })
+        let result = pir_verify_semantics(pir, contracts)
+        if i == 0 { assert((try result).is_none()) }
+        else { assert(result.is_err()) }
+    }
+    return Ok(void)
+}
