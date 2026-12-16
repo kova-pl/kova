@@ -422,20 +422,22 @@ struct HandlerContext {
     upstream_port: u16,
 }
 
-fn serve_request(request: HttpRequest, ctx: HandlerContext, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
-    if request.path == "/hold" {
-        ctx.started.send(1) catch { return Err(HttpErr.Incomplete) }
-        ctx.release.recv() catch { return Err(HttpErr.Incomplete) }
-        return Ok(HttpResponse.ok("released"))
+impl HttpPeerHandler for HandlerContext {
+    fn handle(self, request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        if request.path == "/hold" {
+            self.started.send(1) catch { return Err(HttpErr.Incomplete) }
+            self.release.recv() catch { return Err(HttpErr.Incomplete) }
+            return Ok(HttpResponse.ok("released"))
+        }
+        let Some(trace) = scope.trace else { return Err(HttpErr.Malformed) }
+        assert(trace_id().get() == Some("0123456789abcdef0123456789abcdef"))
+        assert_eq(trace.parent.flags, 1)
+        assert(trace.state != None)
+        let upstream = try HttpClientConn.connect_loopback(self.upstream_port)
+        defer upstream.close()
+        upstream.set_timeouts(test_timeouts())
+        return upstream.get("/forwarded")
     }
-    let Some(trace) = scope.trace else { return Err(HttpErr.Malformed) }
-    assert(trace_id().get() == Some("0123456789abcdef0123456789abcdef"))
-    assert_eq(trace.parent.flags, 1)
-    assert(trace.state != None)
-    let upstream = try HttpClientConn.connect_loopback(ctx.upstream_port)
-    defer upstream.close()
-    upstream.set_timeouts(test_timeouts())
-    return upstream.get("/forwarded")
 }
 
 fn serve_upstream(mut server: HttpServer) -> Result[void, HttpErr] {
@@ -488,7 +490,7 @@ fn overload_exchange() -> Result[void, HttpErr] {
     let server = try HttpServer.bind_loopback()
     let port = server.port()
     assert(runner.spawn(move || {
-        assert_msg(server.serve_with_shutdown(shutdown, workers, test_timeouts(), serve_request, ctx).is_ok(), "drain listener")
+        assert_msg(server.serve_with_shutdown(shutdown, workers, test_timeouts(), ctx).is_ok(), "drain listener")
     }).is_ok())
     defer shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
     assert(runner.spawn(move || {

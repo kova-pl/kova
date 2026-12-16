@@ -1,5 +1,5 @@
 import std.bytes.{Bytes}
-import std.http.{HttpMethod, HttpClientConn, HttpErr, HttpKeepAliveConn, HttpRequest, HttpResponse, HttpStatus, RequestScope, HttpServer,
+import std.http.{HttpMethod, HttpClientConn, HttpErr, HttpKeepAliveConn, HttpRequest, HttpResponse, HttpStatus, RequestScope, HttpServer, HttpPeerHandler,
     HttpTimeouts, HttpsServer, ServerShutdown,
     HttpMiddleware, HttpRoute, HttpRouter, MiddlewareChain, MiddlewareContext, MiddlewareStep, RouteMatch,
     decode_http_chunks, encode_http_chunks, header_value, parse_cookie, parse_http_request, parse_query_param}
@@ -228,11 +228,15 @@ enum DemoListener {
     Secure(HttpsServer),
 }
 
-fn demo_drain_reply(request: HttpRequest, exchange: Channel, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
-    if request.path == "/warm" { return Ok(HttpResponse.ok("ready")) }
-    exchange.send(1) catch { return Err(HttpErr.Incomplete) }
-    exchange.recv() catch { return Err(HttpErr.Incomplete) }
-    return Ok(HttpResponse.ok("request completed during drain"))
+struct DemoHandler { exchange: Channel }
+
+impl HttpPeerHandler for DemoHandler {
+    fn handle(self, request: HttpRequest, scope: RequestScope) -> Result[HttpResponse, HttpErr] {
+        if request.path == "/warm" { return Ok(HttpResponse.ok("ready")) }
+        self.exchange.send(1) catch { return Err(HttpErr.Incomplete) }
+        self.exchange.recv() catch { return Err(HttpErr.Incomplete) }
+        return Ok(HttpResponse.ok("request completed during drain"))
+    }
 }
 
 fn demo_connect(port: u16, config: Option[TlsClientConfig]) -> Result[HttpClientConn, HttpErr] {
@@ -260,8 +264,8 @@ fn test_drain(listener: DemoListener, config: Option[TlsClientConfig]) -> Result
     let timeouts = HttpTimeouts { read_header_ns: 2000000000, idle_ns: 2000000000 }
     scope.spawn(move || {
         match listener {
-            DemoListener.Plain(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, exchange),
-            DemoListener.Secure(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, exchange),
+            DemoListener.Plain(server) => server.serve_with_shutdown(shutdown, manager, timeouts, DemoHandler { exchange: exchange }),
+            DemoListener.Secure(server) => server.serve_with_shutdown(shutdown, manager, timeouts, DemoHandler { exchange: exchange }),
         } catch { require(false, "serve and drain") }
     }) catch { return Err(HttpErr.Incomplete) }
 
