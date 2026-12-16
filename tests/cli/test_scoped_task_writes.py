@@ -178,6 +178,7 @@ def test_scoped_field_mut_argument(tmp_path, opt):
 
 @pytest.mark.parametrize("old,new", [
     ("mut pair.right", "mut pair.left"),
+    ("group.spawn", "pool.spawn"),
     ("@no_suspend\n", ""),
     ("add(mut pair.right, 22)", "add(mut pair.right, pair.left)"),
     ("        return 0", "        add(mut pair.left, 1)\n        return 0"),
