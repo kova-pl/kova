@@ -90,3 +90,14 @@ fn main() {
     _, _, logical = measure(kova.directory, binary)
     assert logical["evacuate_calls"] == 1
     assert logical["evacuate_bytes"] == 6
+
+
+def test_wire_inspection_releases_command_storage(kova):
+    source = kova.source("wire.kova", "package sample\npub struct Shape { pub weight: i64 }\n")
+    stdout, charges, _ = measure(kova.directory, kova.executable,
+                                 "inspect", "wire-shape", source, "--json")
+    report = json.loads(stdout)
+    assert report["kind"] == "wire-shape" and report["package"] == "sample"
+    assert [item["name"] for item in report["types"]] == ["Shape"]
+    # In addition to runtime root and per-shape scratch, retire command storage.
+    assert len(charges) >= 3
