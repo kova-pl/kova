@@ -1,5 +1,4 @@
 package kova_stage1
-import host_project_build_link.{host_loaded_sources}
 
 import build_cas
 import build_dag
@@ -562,42 +561,22 @@ pub fn host_frontend_begin_exact(frontend: Option[HfcScope], project: i64, optio
     return hfc_begin(frontend, project, options_key, true, "", true)
 }
 
-pub fn host_frontend_begin_noop(frontend: Option[HfcScope], project: i64, entry_path: String) {
-    let Some(scope) = frontend else { return }
-    if project == 0 || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" { return }
-    let project_root = scope.services.project_root(project)
-    let root = if project_root != "" { hfc_canonical(project_root) }
-        else if entry_path != "" {
-            let entry = hfc_canonical(entry_path)
-            if entry == "" { "" } else { hfc_dirname(entry) }
-        } else { "" }
-    if root == "" { return }
-    hno_begin_project(scope.capture, project, root)
-}
-
-pub fn host_frontend_record_noop_sources(frontend: Option[HfcScope], project: i64) {
+// Capture the search space *before* resolution, including negative lookups,
+// symlinks and metadata companions. Reuse the check-only input snapshot so
+// note_loaded can compare actual loader bytes without restoring legacy KIR.
+pub fn host_frontend_begin_noop(frontend: Option[HfcScope], project: i64) {
     let Some(scope) = frontend else { return }
     let Some(capture) = scope.capture else { return }
-    if capture.project.is_empty() || capture.project.index_get(0) == 0 { return }
-    let sources = host_loaded_sources(project)
-    defer sources.drop()
-    let seen_dirs = DomainSet[String].create()
-    defer seen_dirs.drop()
-    for raw_src in sources {
-        let src = copy_string(raw_src)
-        hno_discover_path(scope.capture, src)
-        let canon = hfc_canonical(src)
-        if canon != "" {
-            let dir = hfc_dirname(canon)
-            if dir != "" && seen_dirs.insert(dir) {
-                let entries = DomainVec[HfcDirEntry].new()
-                defer entries.drop()
-                let before = hca_directory_stamp(dir)
-                hfc_directory(dir, entries) catch error { hno_abort(capture, error); return }
-                entries.sort_by(|a: HfcDirEntry, b: HfcDirEntry| { return build_less(a.name, b.name) })
-                hno_track_directory(capture, dir, before, entries)
-            }
-        }
+    if project == 0 || capture.project.is_empty() { return }
+    let root = scope.services.project_root(project)
+    // Never recursively walk the parent of an arbitrary standalone source.
+    if root == "" { return }
+    let canonical = hfc_canonical(root)
+    if canonical == "" { return }
+    hno_begin_project(scope.capture, project, canonical)
+    if capture.project.is_empty() || capture.project.index_get(0) != project { return }
+    if hfc_begin(frontend, project, "verified-pir-inputs", false, "", true) == 0 {
+        hno_abort(capture, "cannot verify PIR inputs")
     }
 }
 

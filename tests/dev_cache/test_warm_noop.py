@@ -51,7 +51,7 @@ def checked_run(args: list[str | Path], **kwargs) -> subprocess.CompletedProcess
     return run
 
 
-def exercise(compiler: Path, root: Path) -> None:
+def exercise(compiler: Path, root: Path, *, verified_pir: bool = False) -> None:
     workspace = root / "workspace"
     sources = workspace / "src"
     leaf = sources / "leaf"
@@ -74,7 +74,7 @@ def exercise(compiler: Path, root: Path) -> None:
         KOVA_LOCAL_CACHE_DIR="",
         KEEL_SOURCE_ROOT=str(REPO),
         KEEL_CACHE_ACCEL="1",
-        KEEL_FRONTEND_CACHE="1",
+        KEEL_FRONTEND_CACHE="" if verified_pir else "1",
         KEEL_CGU_CACHE="1",
         KEEL_CGU_COUNT="",
         KEEL_NO_CACHE="0",
@@ -157,6 +157,15 @@ def exercise(compiler: Path, root: Path) -> None:
     assert not list(cache.rglob("entries/*/*.json")), "published KIR under stale source digest"
     source.write_bytes(original_source)
     os.utime(source, ns=(source.stat().st_atime_ns, future))
+
+    if verified_pir:
+        miss(build())
+        hit(build())
+        program("one")
+        source.write_bytes(original_source.replace(b'"one"', b'"two"'))
+        miss(build())
+        program("two")
+        return
 
     # mod.kova was captured before project resolution and isn't loader text.
     version_byte = manifest.read_bytes().index(b"0.1.0") + 4
@@ -368,6 +377,8 @@ def main() -> None:
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="keel-warm-noop-") as temp:
         exercise(args.compiler.resolve(strict=True), Path(temp).resolve())
+    with tempfile.TemporaryDirectory(prefix="keel-pir-noop-") as temp:
+        exercise(args.compiler.resolve(strict=True), Path(temp).resolve(), verified_pir=True)
     print("whole-build hit, CAS restore, timing schemas and invalidations verified")
 
 
