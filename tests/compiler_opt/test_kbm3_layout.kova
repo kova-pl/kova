@@ -4,18 +4,25 @@ import stage1.opt.kbm3_layout.{
     ImageReadMode, Kbm3Error, Kbm3Export, Kbm3View, encode_kbm3, image_put32,
     image_put64, kbm3_name_hash,
 }
-import std.bytes.{Bytes}
-import std.collections.{Vec}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.vec.{DomainVec}
 import std.fs.{OsFs}
 
 extern "C" fn keel_rt_host_os() -> String
 
-fn kbm3_fixture() -> Result[Bytes, Kbm3Error] {
-    let exports = Vec[Kbm3Export].new()
+fn kbm3_fixture() -> Result[DomainBytes, Kbm3Error] {
+    let exports = DomainVec[Kbm3Export].new()
     defer exports.drop()
     exports.push(Kbm3Export { name: "pkg00_sym_0000", type_handle: 0, abi_flags: 2056 })
     exports.push(Kbm3Export { name: "pkg00_sym_0001", type_handle: 1, abi_flags: 2056 })
     return encode_kbm3(exports)
+}
+
+fn publish_fixture(fs: OsFs, path: String, image: DomainBytes) -> Result[void, String] {
+    let mut owned = domain_byte_string(image).to_bytes() catch { return Err("snapshot fixture") }
+    defer owned.drop()
+    fs.write_bytes_atomic(path, mut owned) catch { return Err("write fixture") }
+    return Ok(void)
 }
 
 @test("KBM3 F-02 golden layout, buffered and mapped lookup")
@@ -34,7 +41,7 @@ fn kbm3_golden_and_lookup() {
     defer { fs.remove(dir) catch {} }
     let path = dir + "/module.kbm3"
     defer { fs.remove(path) catch {} }
-    fs.write_bytes_atomic(path, bytes) catch { assert_msg(false, "publish binary module"); return }
+    publish_fixture(fs, path, bytes) catch { assert_msg(false, "publish binary module"); return }
 
     let mapped = Kbm3View.open(path, ImageReadMode.Mapped) catch { assert_msg(false, "map golden module"); return }
     defer mapped.close()
@@ -55,7 +62,7 @@ fn kbm3_golden_and_lookup() {
 
     // Atomic replacement leaves the old snapshot readable.
     image_put32(bytes, 56, 9)
-    fs.write_bytes_atomic(path, bytes) catch { assert_msg(false, "replace module"); return }
+    publish_fixture(fs, path, bytes) catch { assert_msg(false, "replace module"); return }
     let newer = Kbm3View.open(path, ImageReadMode.Mapped) catch { assert_msg(false, "mount replacement"); return }
     defer newer.close()
     let Some(old) = mapped.lookup("pkg00_sym_0001") else { assert_msg(false, "old mapping"); return }
@@ -64,8 +71,8 @@ fn kbm3_golden_and_lookup() {
     assert_eq(replacement.type_handle, 9)
 }
 
-fn kbm3_must_reject(fs: OsFs, path: String, bytes: Bytes, expected: Kbm3Error) {
-    fs.write_bytes_atomic(path, bytes) catch { assert_msg(false, "publish corrupt binary"); return }
+fn kbm3_must_reject(fs: OsFs, path: String, bytes: DomainBytes, expected: Kbm3Error) {
+    publish_fixture(fs, path, bytes) catch { assert_msg(false, "publish corrupt binary"); return }
     let view = Kbm3View.open(path, ImageReadMode.Mapped) catch error {
         assert_eq(error, expected)
         return

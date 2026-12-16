@@ -4,15 +4,15 @@ import stage1.opt.kbm3_layout.{Kbm3Error, image_put32}
 import stage1.opt.std_kbm3_bundle.{
     StdKbm3Bundle, StdKbm3Error, StdKbm3Export, encode_std_kbm3, std_kbm3_hash,
 }
-import std.bytes.{Bytes}
-import std.collections.{Vec}
-import std.crypto.{sha256_hex_bytes_buf}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex_bytes}
 import std.fs.{OsFs}
 
 const SDK_TEST_TARGET: String = "aarch64-apple-darwin"
 
-fn sdk_test_image() -> Result[Bytes, Kbm3Error] {
-    let exports = Vec[StdKbm3Export].new()
+fn sdk_test_image() -> Result[DomainBytes, Kbm3Error] {
+    let exports = DomainVec[StdKbm3Export].new()
     defer exports.drop()
     exports.push(StdKbm3Export { qualified_name: "std.math.fn6", signature: "fn(i64)->i64" })
     exports.push(StdKbm3Export { qualified_name: "std.math.fn15", signature: "fn(f64)->f64" })
@@ -29,11 +29,18 @@ fn sdk_test_reject(path: String, epoch: u64, target: String, expected: StdKbm3Er
     assert_msg(false, "mounted incompatible or corrupt std.kbm3")
 }
 
+fn publish_fixture(fs: OsFs, path: String, image: DomainBytes) -> Result[void, String] {
+    let mut owned = domain_byte_string(image).to_bytes() catch { return Err("snapshot fixture") }
+    defer owned.drop()
+    fs.write_bytes_atomic(path, mut owned) catch { return Err("write fixture") }
+    return Ok(void)
+}
+
 @test("frozen std.kbm3 lookup probes through collisions and compares names")
 fn sdk_test_lookup() {
     let image = sdk_test_image() catch { assert_msg(false, "encode frozen SDK"); return }
     defer image.drop()
-    assert_eq(sha256_hex_bytes_buf(image), "5dd80f104ced7a239b915dc85ebf6d8ae1945c9acdfeb0af704b09637030c818")
+    assert_eq(sha256_hex_bytes(domain_byte_string(image)), "5dd80f104ced7a239b915dc85ebf6d8ae1945c9acdfeb0af704b09637030c818")
     assert_eq(std_kbm3_hash(SDK_TEST_TARGET), 0xccfa34d03cb672ca)
     assert_eq(std_kbm3_hash("std.math.fn6") & 15, 15)
     assert_eq(std_kbm3_hash("std.math.fn15") & 15, 15)
@@ -44,7 +51,7 @@ fn sdk_test_lookup() {
     defer { fs.remove(dir) catch {} }
     let path = dir + "/std.kbm3"
     defer { fs.remove(path) catch {} }
-    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish frozen SDK"); return }
+    publish_fixture(fs, path, image) catch { assert_msg(false, "publish frozen SDK"); return }
 
     let bundle = StdKbm3Bundle.mount(path, 7, SDK_TEST_TARGET) catch { assert_msg(false, "mount frozen SDK"); return }
     defer bundle.close()
@@ -75,22 +82,22 @@ fn sdk_test_guards() {
     defer { fs.remove(dir) catch {} }
     let path = dir + "/std.kbm3"
     defer { fs.remove(path) catch {} }
-    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish frozen SDK"); return }
+    publish_fixture(fs, path, image) catch { assert_msg(false, "publish frozen SDK"); return }
 
     sdk_test_reject(path, 8, SDK_TEST_TARGET, StdKbm3Error.AbiMismatch)
     sdk_test_reject(path, 7, "x86_64-unknown-linux-gnu", StdKbm3Error.TargetMismatch)
     image_put32(image, 48, 65)
-    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish misaligned SDK"); return }
+    publish_fixture(fs, path, image) catch { assert_msg(false, "publish misaligned SDK"); return }
     sdk_test_reject(path, 7, SDK_TEST_TARGET, StdKbm3Error.CorruptIndex)
     image_put32(image, 48, 64)
 
     // Symbol count is outside the payload checksum and must be checked separately.
     image_put32(image, 40, 2)
-    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish wrong symbol count"); return }
+    publish_fixture(fs, path, image) catch { assert_msg(false, "publish wrong symbol count"); return }
     sdk_test_reject(path, 7, SDK_TEST_TARGET, StdKbm3Error.CorruptIndex)
     image_put32(image, 40, 3)
 
     image.set(449, 0) catch { assert_msg(false, "damage the pool"); return }
-    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish damaged SDK"); return }
+    publish_fixture(fs, path, image) catch { assert_msg(false, "publish damaged SDK"); return }
     sdk_test_reject(path, 7, SDK_TEST_TARGET, StdKbm3Error.ChecksumMismatch)
 }
