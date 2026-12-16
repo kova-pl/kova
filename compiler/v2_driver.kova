@@ -34,8 +34,7 @@ fn v2_finish_image(hir: V2TypedHir, config: V2CodegenConfig) -> Result[Stage1Ver
     return v2_verify(image, config)
 }
 
-fn v2_collect(opts: CliOptions, project: i64, timings: i64, config: V2CodegenConfig,
-              target: ArenaMgr) -> Option[Stage1VerifiedProgram] {
+fn v2_collect(opts: CliOptions, project: i64, timings: i64, config: V2CodegenConfig) -> Option[Stage1VerifiedProgram] {
     let mut typed = opts
     typed.check_without_kir = true
     typed.typed_sink = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
@@ -46,7 +45,7 @@ fn v2_collect(opts: CliOptions, project: i64, timings: i64, config: V2CodegenCon
         }
         defer v2_drop_typed_hir(hir)
         stage_mem_mark(config.trace_memory, "v2_typed_hir")
-        let lowered = with (mem: target) { v2_finish_image(hir, config) }
+        let lowered = v2_finish_image(hir, config)
         let program = lowered catch message { cli_error(message); return None }
         stage_mem_mark(config.trace_memory, "v2_verified_pir")
         return Some(program)
@@ -129,7 +128,15 @@ fn v2_run_target(opts: CliOptions, project: i64, timings: i64, backend: LilBacke
 fn v2_run_target_in(opts: CliOptions, project: i64, timings: i64, backend: LilBackend,
                     config: V2CodegenConfig, output: String, arena: ArenaMgr, limit: ByteSize) -> i64 {
     let mut frontend = v2_open_frontend(limit) catch message { cli_error(message); return 1 }
-    let result = with (mem: frontend.arena) { v2_collect(opts, project, timings, config, arena) }
+    // PIR owns its pool. Transfer the full optional result, including ABI
+    // and digest storage, before retiring the parser and typed HIR.
+    let scratch = frontend.arena
+    let result = with (mem: arena) {
+        with (mem: scratch) {
+            let captured = v2_collect(opts, project, timings, config)
+            scratch.evacuate(captured)
+        }
+    }
     v2_close_frontend(mut frontend)
     stage_mem_mark(config.trace_memory, "v2_frontend_released")
     let Some(program) = result else { return 1 }
