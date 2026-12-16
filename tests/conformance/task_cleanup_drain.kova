@@ -1,0 +1,53 @@
+package tests.conformance.task_cleanup_drain
+
+import std.task.{TaskMgr, CleanupDrain, DrainErr, SpawnErr, cancel_current}
+import std.time.{Deadline, Duration}
+
+fn unexpected() { assert(false) }
+
+@test
+fn cleanup_stays_owned_after_timeout() {
+    let manager = TaskMgr.local(1)
+    assert(manager.spawn(move || {
+        defer {
+            assert(manager.report_cleanup_failure(42).is_ok())
+            assert(manager.report_cleanup_failure(43) == Err(43))
+        }
+        assert(manager.drain_until(Deadline.none()) == Err(DrainErr.Invalid))
+    }).is_ok())
+    let expired = Deadline.after(Duration.zero())
+    assert(manager.drain_until(expired) == Ok(CleanupDrain.Pending))
+    assert_eq(manager.active(), 1)
+    assert(manager.spawn(unexpected) == Err(SpawnErr.ShuttingDown))
+    assert(manager.drain_until(Deadline.none()) == Err(DrainErr.Failed(42)))
+    assert_eq(manager.completed(), 1)
+    assert(manager.drain_until(expired) == Err(DrainErr.Failed(42)))
+    assert(manager.destroy_checked() == Err(DrainErr.Failed(42)))
+    assert(manager.drain_until(Deadline.none()) == Err(DrainErr.Invalid))
+}
+
+@test
+fn destructor_waits_for_cleanup() {
+    let manager = TaskMgr.local(1)
+    assert(manager.spawn(move || {
+        defer { assert(manager.report_cleanup_failure(17).is_ok()) }
+    }).is_ok())
+    assert(manager.destroy_checked() == Err(DrainErr.Failed(17)))
+    assert(manager.destroy_checked() == Err(DrainErr.Invalid))
+}
+
+@test
+fn caller_cancel_does_not_claim_child_completion() {
+    let caller = TaskMgr.local(1)
+    defer caller.destroy()
+    let children = TaskMgr.local(1)
+    assert(children.spawn(|| {}).is_ok())
+    assert(caller.spawn(move || {
+        cancel_current()
+        assert(children.drain_until(Deadline.none()) == Err(DrainErr.Canceled))
+    }).is_ok())
+    assert(caller.join(Deadline.none()))
+    assert_eq(children.active(), 1)
+    assert(children.drain_until(Deadline.none()) == Ok(CleanupDrain.Drained))
+    assert(children.destroy_checked().is_ok())
+}

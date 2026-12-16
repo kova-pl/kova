@@ -31,6 +31,10 @@ extern "C" fn keel_vthread_spawned(manager: i64) -> i64
 extern "C" fn keel_vthread_completed(manager: i64) -> i64
 extern "C" fn keel_vthread_active(manager: i64) -> i64
 extern "C" fn keel_vthread_close(manager: i64) -> void
+@no_suspend
+extern "C" fn keel_vthread_report_cleanup_failure(manager: i64, code: i64) -> bool
+extern "C" fn keel_vthread_join_cleanup(manager: i64, deadline_ns: i64) -> i64
+extern "C" fn keel_vthread_destroy_checked(manager: i64) -> i64
 extern "C" fn keel_vthread_destroy(manager: i64) -> void
 extern "C" fn keel_vthread_offload_cpu(manager: i64, entry: extern "C" fn(i64) -> i64, arg: i64) -> i64
 @no_suspend
@@ -51,6 +55,19 @@ pub fn is_canceled() -> bool { return is_cancelled() }
 pub enum TaskErr {
     Timeout,
     Canceled,
+}
+
+/// Only Drained and DrainErr.Failed describe completion. Pending retains
+/// every live task on its manager until a later drain or destruction.
+pub enum CleanupDrain {
+    Drained,
+    Pending,
+}
+
+pub enum DrainErr {
+    Invalid,
+    Canceled,
+    Failed(i64),
 }
 
 pub enum SpawnErr {
@@ -219,9 +236,44 @@ impl TaskMgr {
         unsafe { keel_vthread_close(self.handle) }
     }
 
+    /// Report a positive application code from a cleanup handler. Only the
+    /// first report wins. On rejection the caller must handle the given code.
+    @no_suspend
+    pub fn report_cleanup_failure(self, code: i64) -> Result[void, i64] {
+        if unsafe { keel_vthread_report_cleanup_failure(self.handle, code) } { return Ok(void) }
+        return Err(code)
+    }
+
+    /// Close admission and observe accepted work, including its cleanup.
+    /// A timeout returns Pending. Caller cancellation returns Canceled.
+    /// Neither releases loans, cancels the children or retires the manager.
+    /// Retry on the same manager. The local owner must keep driving it.
+    /// A dispatch step is cooperative and can run past the time budget.
+    /// Structured scopes must still join even when this call returns.
+    pub fn drain_until(self, limit: Deadline) -> Result[CleanupDrain, DrainErr] {
+        let status = unsafe { keel_vthread_join_cleanup(self.handle, effective_deadline_ns(limit)) }
+        if status == 0 { return Ok(CleanupDrain.Drained) }
+        if status == -2 { return Ok(CleanupDrain.Pending) }
+        if status == -3 { return Err(DrainErr.Canceled) }
+        if status > 0 { return Err(DrainErr.Failed(status)) }
+        return Err(DrainErr.Invalid)
+    }
+
+    /// Unconditionally drain and retire. Failed carries the first cleanup
+    /// failure, including failures already observed via drain_until.
+    /// Invalid means the caller cannot destroy the manager.
+    pub fn destroy_checked(self) -> Result[void, DrainErr] {
+        let status = unsafe { keel_vthread_destroy_checked(self.handle) }
+        if status == 0 { return Ok(void) }
+        if status > 0 { return Err(DrainErr.Failed(status)) }
+        return Err(DrainErr.Invalid)
+    }
+
     // Call from outside this manager's workers. A self-join returns false,
     // and self-destruction leaves the handle live for an external owner.
     // A local manager can only be drained by its creating thread.
+    // With cleanup reporting, call destroy_checked or observe the terminal
+    // drain result first. Unobserved cleanup failures abort on destroy.
     pub fn destroy(self) -> void {
         unsafe { keel_vthread_destroy(self.handle) }
     }
