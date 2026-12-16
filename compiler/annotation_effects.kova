@@ -884,9 +884,27 @@ fn body_effect_dependency(frame_scope: FrameScope, report_scope: ReportScope, po
     }
 }
 
-fn modeled_non_io_foreign(input_scope: InputScope, decl_scope: DeclScope, id: i64, flags: i64) -> bool {
-    let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+fn modeled_non_io_foreign(input_scope: InputScope, decl_scope: DeclScope, id: i64, flags: i64, use_pos: i64) -> bool {
+    let table = decl_table_of(decl_scope)
+    let pos = ivec_get(table.fn_positions, id)
     if !bundled_effect_declaration(input_scope, pos) { return false }
+    // An ABI-compatible redeclaration shares a link symbol, not the SDK
+    // declaration's effect contract. Without a use site (erased function
+    // values), retain the conservative effect when the origins disagree.
+    let sites = table.fn_extern_redeclarations
+    let mut i = 0
+    while i < ivec_len(sites) {
+        if ivec_get(sites, i) == id {
+            let site = ivec_get(sites, i + 1)
+            if !bundled_effect_declaration(input_scope, site) {
+                let sources = source_snapshot_of(input_scope)
+                if use_pos < 0 || same_package(sources, token_package(sources, use_pos), token_package(sources, site)) {
+                    return false
+                }
+            }
+        }
+        i += 2
+    }
     let owner = package_name(input_scope, pos)
     let name = token_text(token_buffer_of(input_scope), pos)
     if (owner == "core.atomic" || owner == "rt.atomic") && is_rt_atomic_intrinsic_symbol(name) {
@@ -908,9 +926,13 @@ fn modeled_non_io_foreign(input_scope: InputScope, decl_scope: DeclScope, id: i6
     if owner == "std.mem.buffer" && name == "keel_mem_scoped_alloc" {
         return true
     }
-    if owner == "std.internal.allocation" && (name == "malloc" || name == "free") {
-        return true
-    }
+    // As for memcpy, equivalent allocator declarations can be interned in
+    // any import order. Only the bundled declarations above are trusted.
+    // None of these operations gain purity or allocation guarantees.
+    if (owner == "std.internal.allocation" || owner == "std.alloc") &&
+        (name == "malloc" || name == "free") { return true }
+    if owner == "std.text" && name == "free" { return true }
+    if owner == "std.bytes" && name == "memset" { return true }
     if owner == "std.mem" &&
         (name == "keel_mem_cell_alloc" || name == "keel_island_create_root" ||
          name == "keel_arena_create" || name == "keel_arena_alloc" || name == "keel_arena_destroy") {
@@ -1005,7 +1027,7 @@ fn check_resolved_call_effects(input_scope: InputScope, decl_scope: DeclScope, f
     let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
     let decl = ivec_get(decl_table_of(decl_scope).fn_positions, id)
     let explicit_io = has_decl_flag(flags, DECL_IO)
-    if explicit_io || decl < 0 || (is_extern_c(flags) && !modeled_non_io_foreign(input_scope, decl_scope, id, flags)) {
+    if explicit_io || decl < 0 || (is_extern_c(flags) && !modeled_non_io_foreign(input_scope, decl_scope, id, flags, pos)) {
         note_body_effect(frame_scope, report_scope, pos, name, BODY_EFFECT_IO | BODY_EFFECT_IMPURE)
     }
     if !lazy && body_frame_of(frame_scope).effect_scope != 0 && infer_local_body_effects(input_scope, decl_scope, frame_scope, pos, id) {
@@ -1135,7 +1157,7 @@ fn note_indirect_io(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
             note_body_effect(frame_scope, report_scope, pos, name + " (nested callback)", BODY_EFFECT_IO)
         }
         if has_decl_flag(flags, DECL_IO) || ivec_get(decl_table_of(decl_scope).fn_positions, id) < 0 ||
-            (is_extern_c(flags) && !modeled_non_io_foreign(input_scope, decl_scope, id, flags)) {
+            (is_extern_c(flags) && !modeled_non_io_foreign(input_scope, decl_scope, id, flags, pos)) {
             note_body_effect(frame_scope, report_scope, pos, name, BODY_EFFECT_IO)
         } else {
             note_resolved_io_body(input_scope, decl_scope, frame_scope, report_scope, pos, id, name)
