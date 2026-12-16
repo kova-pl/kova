@@ -7,7 +7,7 @@ import target_abi
 import std.crypto.{blake3_hex}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.text.{contains}
+import std.text.{contains, ends_with}
 import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reuse_native}
 import opt.compiler_pgo_layout.{compiler_layout_rank}
 import opt.mvs_llvm_attrs.{mvs_borrowed_mut_self_llvm_ty, mvs_ref_param_llvm_attrs}
@@ -368,6 +368,19 @@ fn lil_profile_function(m: LilLowerer, f: LilFunction, line: i64) -> bool {
     return true
 }
 
+// A standalone native object contains one complete compilation unit.
+// Generated projection and cleanup names include unit-local type numbers
+// and must never be resolved to similarly named code in another object.
+// Mutation adapters have the visibility of their original declaration.
+fn lil_object_export(m: LilLowerer, f: LilFunction, name: String) -> bool {
+    if f.package_abi || name == "main" || f.host_entry != "" || name == "keel_vthread_entry" { return true }
+    let bytes = if ends_with(name, ".$place") { 7 } else if ends_with(name, ".$mut") { 5 }
+        else if ends_with(name, ".$dyn_mut") { 9 } else { 0 }
+    if bytes == 0 { return false }
+    let parent = m.symbols.get(str_slice(name, 0, str_len(name) - bytes)) ?? { return false }
+    return parent.package_abi
+}
+
 fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, column: i64) -> Result[void, String] {
     let name = try lil_word(m, f.header, 0)
     if f.tls_destructor != "" { return lil_emit_thread_local(m, f) }
@@ -463,6 +476,7 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
         // Only content-addressed instances can coalesce. Never weaken
         // ordinary package definitions, imports, exports or entry points.
         else if f.instance_key != "" { "weak_odr hidden " }
+        else if m.options.package_object && !lil_object_export(m, f, name) { "internal " }
         else if f.host_entry != "" || name == "keel_vthread_entry" || name == "stage1_analyzer_available" ||
         name == "stage1_format_available" { "" }
         else if m.options.coff_executable && name != "main" && f.export_name == "" { "internal " }
