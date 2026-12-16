@@ -1,6 +1,6 @@
 """Additional M3 definition-body probes, using the unchanged M0d oracle."""
 
-from cases import Case
+from cases import Case, CONDITIONAL
 from run import CASES, main
 
 
@@ -27,6 +27,32 @@ struct Outer[Value] { entry: Inner[i64, Value] }
     yield from pair("alias", "", "let temp = move x; let y = demand(move temp)", constraint="Sync")
     yield from pair("explicit", "", "let y = demand[T](move x)", constraint="Clone")
     yield from pair("shadow", "", "let x = move x; let y = demand(move x)")
+    yield from pair("branch", "", "let y = demand(if true { move x } else { move x })")
+    yield Case("branch_conflict", """
+fn demand[T: Copy](value: T) -> T { return value }
+fn unused[A: Copy, B](left: A, right: B) { let v = demand[A](if true { left } else { right }) }
+fn main() -> i64 { return 42 }
+""", ("demand[A]", "E0913.*bound"))
+    yield Case("unbound_method", """
+fn unused[A](x: A) -> i64 { return x.read() }
+fn main() -> i64 { return 42 }
+""", ("return x.read()", "E0913.*read"))
+    yield Case("unbound_clone", """
+fn unused[A](x: A) -> A { return x.clone() }
+fn main() -> i64 { return 42 }
+""", ("return x.clone()", "E0913.*Clone"))
+    for proof in ("Copy", "Clone"):
+        yield Case("clone_" + proof, """
+fn unused[A: """ + proof + """](x: A) -> A { return x.clone() }
+fn main() -> i64 { return 42 }
+""")
+    for valid in (False, True):
+        bound = ": Read" if valid else ""
+        yield Case("conditional_receiver_" + ("proved" if valid else "missing"), CONDITIONAL + """
+struct Container[T] { inner: Wrapper[T] }
+fn unused[T""" + bound + """](x: Container[T]) -> i64 { return x.inner.read() }
+fn main() -> i64 { return 42 }
+""", None if valid else ("x.inner.read()", "E0913.*Read"))
     for valid in (False, True):
         bound = ": Read" if valid else ""
         yield Case("projection_" + ("proved" if valid else "missing"), """
