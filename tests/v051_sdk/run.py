@@ -7,8 +7,8 @@ from pathlib import Path
 import platform
 import re
 import shutil
-import sys
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -19,25 +19,32 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def fingerprint(root, compiler):
+    sdk = [(p.relative_to(root).as_posix(), digest(p))
+           for tree in ("std", "core") for p in sorted((root / tree).rglob("*.kova"))]
+    return dict(compiler_sha256=digest(compiler),
+                sdk_sha256=hashlib.sha256(json.dumps(sdk).encode()).hexdigest(),
+                inputs={p.name: digest(p) for p in HERE.iterdir() if p.is_file()},
+                runtime={p.name: digest(p) for p in sorted(compiler.parent.glob("libk*.a"))})
+
+
 class Gate:
-    def __init__(self, compiler, dest):
+    def __init__(self, compiler, dest, root=ROOT):
         self.compiler = compiler.resolve(strict=True)
         self.dest = dest
+        self.root = root
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("KOVA_", "KEEL_"))}
-        self.env.update(KEEL_SOURCE_ROOT=str(ROOT), KEEL_INSTALLED_ROOT=str(ROOT),
-                        KEEL_STD_DIR=str(ROOT / "std"), KOVA_STD_DIR=str(ROOT / "std"),
+        self.env.update(KEEL_SOURCE_ROOT=str(root), KEEL_INSTALLED_ROOT=str(root),
+                        KEEL_STD_DIR=str(root / "std"), KOVA_STD_DIR=str(root / "std"),
                         KEEL_NO_CACHE="1", KEEL_NOOP_FASTPATH="0", KEEL_CGU_JOBS="1",
                         KEEL_GLOBAL_CACHE_DIR=str(dest / "cache"))
-        sdk = [(p.relative_to(ROOT).as_posix(), digest(p))
-               for p in sorted((ROOT / "std").rglob("*.kova"))]
+        # A frozen source archive may live inside a newer Git checkout.
+        marker = root / "revision"
+        revision = (marker.read_text().strip() if marker.is_file() else
+                    subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip())
+        self.provenance = fingerprint(root, self.compiler)
         self.report = dict(complete=False, host=platform.platform(), compiler=str(self.compiler),
-                           compiler_sha256=digest(self.compiler),
-                           revision=subprocess.check_output(["git", "rev-parse", "HEAD"],
-                                                            cwd=ROOT, text=True).strip(),
-                           sdk_sha256=hashlib.sha256(json.dumps(sdk).encode()).hexdigest(),
-                           inputs={p.name: digest(p) for p in HERE.glob("*.kova")},
-                           runtime={p.name: digest(p) for p in sorted(self.compiler.parent.glob("libk*.a"))},
-                           commands={})
+                           source_root=str(root), revision=revision, **self.provenance, commands={})
         self.save()
 
     def save(self):
@@ -50,7 +57,7 @@ class Gate:
         self.save()
         out = self.dest / (key + ".stdout")
         with out.open("wb") as stdout, (self.dest / (key + ".stderr")).open("wb") as stderr:
-            result = subprocess.run(command, cwd=ROOT, env=self.env, stdout=stdout,
+            result = subprocess.run(command, cwd=self.root, env=self.env, stdout=stdout,
                                     stderr=stderr, timeout=240)
         record["actual"] = result.returncode
         self.save()
@@ -60,7 +67,7 @@ class Gate:
 
     def standard(self):
         # Discover only top-level public entry modules, not every leaf or API.
-        modules = sorted(p.stem for p in (ROOT / "std").glob("*/*.kova")
+        modules = sorted(p.stem for p in (self.root / "std").glob("*/*.kova")
                          if p.parent.name == p.stem and p.stem != "internal")
         if not {"bytes", "collections", "mem", "task", "time"} <= set(modules):
             raise ValueError("missing required standard library entry modules")
@@ -100,7 +107,7 @@ class Gate:
         if not llc or not reader:
             raise RuntimeError("llc and llvm-readobj required, supply --llvm-bin")
         self.run("llvm-version", llc, "--version")
-        self.run("abi", sys.executable, ROOT / "tests/test_target_abi_contract.py", self.compiler)
+        self.run("abi", sys.executable, self.root / "tests/test_target_abi_contract.py", self.compiler)
         targets = self.report["desktop_objects"] = {}
         for triple, fmt in (
             ("aarch64-apple-darwin", "Mach-O"),
@@ -143,24 +150,24 @@ class Gate:
             print(f"PASS {target} owner under Node O0/O2", flush=True)
 
 
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
     parser.add_argument("--out", type=Path, default=ROOT / "build/m11/sdk")
     parser.add_argument("--llvm-bin", type=Path, help="directory containing llc and llvm-readobj")
+    parser.add_argument("--source-root", type=Path, default=ROOT, help="checkout or frozen SDK source snapshot")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     dest = Path(tempfile.mkdtemp(prefix="gate-", dir=args.out.resolve()))
     print(f"M11 SDK evidence in {dest}", flush=True)
-    gate = Gate(args.compiler, dest)
+    gate = Gate(args.compiler, dest, args.source_root.resolve(strict=True))
     gate.run("version", gate.compiler, "--version")
     gate.standard()
     gate.native()
     gate.targets(args.llvm_bin)
     gate.wasm()
-    if digest(gate.compiler) != gate.report["compiler_sha256"]:
-        raise RuntimeError("compiler changed during verification")
+    if fingerprint(gate.root, gate.compiler) != gate.provenance:
+        raise RuntimeError("compiler, runtime, SDK or test input changed during verification")
     gate.report["complete"] = True
     gate.save()
 
