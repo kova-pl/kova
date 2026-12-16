@@ -37,3 +37,19 @@ impl Other { fn drop(self) { let n = select { tick_ns(0) => 0 } } }
 fn main() { let x = Resource { value: 42 } }
 """)
     assert kova.run("run", source).stdout == b"disposed\n"
+
+
+def test_check_public_helper_source_without_relaxing_public_contract(kova):
+    helper = 'pub fn helper() { let answer = 42 }'
+    source = kova.source("public.kova", HEADER + helper + """
+impl Drop for Resource { fn drop(move self) { helper() } }
+fn main() { let x = Resource { value: 42 } }
+""")
+    kova.run("check", source)
+    bad = kova.source("public_bad.kova", helper + """
+@no_suspend
+fn caller() { helper() }
+fn main() {}
+""")
+    [error] = kova.diagnostics(bad)
+    assert error["code"] == "E0220" and "helper" in error["message"], error
