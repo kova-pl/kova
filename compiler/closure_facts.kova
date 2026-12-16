@@ -1,0 +1,85 @@
+//! Closure facts are keyed by resolved local slots. Check the use in its
+//! lexical frame, then classify storage and transfer in the enclosing frame.
+//! No token lookahead, KIR construction or reverse parsing is needed here.
+package kova_stage1
+
+import state
+import aggregates
+import hir_frontend
+import native_spawn
+import move_flow
+import stage1.hir_facts.fact_contract.{fact_entity_bind_escape, fact_entity_lease}
+
+struct ClosureCaptureFacts {
+    stack_only: bool,
+    origin: i64,
+}
+
+fn record_closure_capture(domain: FrontendClosureFrame, id: i64) {
+    let captures: i64 = domain.closure_captures
+    if captures != 0 && id >= 0 && id < domain.closure_base && !contains_number(captures, id) {
+        let _capture: i64 = ivec_push(captures, id)
+    }
+}
+
+fn record_capture_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, binding: i64) {
+    let base = closure_frame_of(frame_scope).closure_base
+    if closure_frame_of(frame_scope).closure_captures == 0 || binding < 0 || binding >= base { return }
+    record_closure_capture(closure_frame_of(frame_scope), binding)
+    let escapes = scoped_mut_cb_mask(decl_scope, var_type(local_table_of(frame_scope), binding)) != 0 ||
+        str_starts_with(svec_get(move_graph_of(frame_scope).var_cleanup_places, binding), "$scoped_mut.") ||
+        (ivec_get(local_table_of(frame_scope).var_managers, binding) != 0 && type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding), 3, 0) &&
+            has_scoped_mut_binding(move_graph_of(frame_scope), base))
+    if closure_frame_of(frame_scope).closure_sends != 0 {
+        fact_entity_lease(Some(escapes), true, false) catch {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0943", "spawn captures a scoped mutable borrow. Copy an owned value before spawning.")
+        }
+        return
+    }
+    fact_entity_bind_escape(escapes) catch {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0943", "closure captures a scoped mutable borrow. Use the borrow inside its callback.")
+    }
+}
+
+fn has_scoped_mut_binding(domain: FrontendMoveGraph, limit: i64) -> bool {
+    let mut binding = 0
+    while binding < limit {
+        if str_starts_with(svec_get(domain.var_cleanup_places, binding), "$scoped_mut.") { return true }
+        binding += 1
+    }
+    return false
+}
+
+// All writes to the environment copy would be lost on return, including
+// writes via a mut argument or a mut self method rather than assignment.
+fn check_capture_write(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, binding: i64) {
+    let frame = closure_frame_of(frame_scope)
+    if binding < 0 || binding >= frame.closure_base || frame.closure_captures == 0 { return }
+    let name = token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding))
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0203", "cannot mutate `" + name +
+        "` inside a closure: captured variables are read-only snapshots. Pass the destination as a mut callback parameter.")
+}
+
+fn classify_closure_capture(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
+                            pos: i64, binding: i64, spawning: bool, isolating: bool, owned_captures: bool) -> ClosureCaptureFacts {
+    let ty = var_type(local_table_of(frame_scope), binding)
+    record_closure_capture(closure_frame_of(frame_scope), binding)
+    flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 1, pos)
+    if owned_captures && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+        flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 2, pos)
+    } else {
+        flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 8, pos)
+    }
+    let stack_only = type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    if spawning { check_spawn_buffer_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, binding, ty) }
+    if isolating && var_mutable(local_table_of(frame_scope), binding) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0911", "isolate cannot capture outer mutable binding `" +
+            token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding)) + "`")
+    }
+    if !spawning && !isolating && region_facts_of(frame_scope).island_frame != 0 &&
+        (frontend_hir_type_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) & (HIR_MODAL_RAW_REF | HIR_MODAL_WRITABLE)) != 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0905", "closure cannot capture a reference from an activation")
+    }
+    let scope: i64 = ivec_get(local_table_of(frame_scope).var_managers, binding)
+    return ClosureCaptureFacts { stack_only: stack_only, origin: scope }
+}

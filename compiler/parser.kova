@@ -4,6 +4,7 @@ import domain_flow
 
 import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import parser_atomic
+import closure_facts
 import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol}
 import opt.generic_gec.{GenericExactEntry, gec_exact_instance}
 
@@ -471,12 +472,11 @@ fn parse_named_primary(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         set_last_ty(frame_scope, -1)
         return "(int 0)"
     }
-    check_scoped_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, var_id)
+    record_capture_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, var_id)
     let scoped = scoped_mut_cb_mask(decl_scope, var_type(local_table_of(frame_scope), var_id))
     if scoped != 0 && scoped_mut_cb_mask(decl_scope, body_frame_of(frame_scope).expected_expr_ty) == 0 {
         scoped_mut_type_error(input_scope, frame_scope, report_scope, request_scope, pos)
     }
-    record_closure_capture(closure_frame_of(frame_scope), var_id)
     flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_id, 1, pos)
     domain_read(frame_scope, var_id, pos)
     let sensitivity = ivec_get(local_table_of(frame_scope).var_sensitive, var_id)
@@ -1567,8 +1567,7 @@ fn parse_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
     }
     let binding: i64 = lookup_var(decl_scope, frame_scope, name)
     if !compiler_builtin && !imported && binding >= 0 && type_args == 0 {
-        check_scoped_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, binding)
-        record_closure_capture(closure_frame_of(frame_scope), binding)
+        record_capture_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, binding)
         flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 1, pos)
         domain_read(frame_scope, binding, pos)
         record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(local_table_of(frame_scope).var_positions, binding), name, "local", var_type(local_table_of(frame_scope), binding))
@@ -1876,33 +1875,6 @@ fn check_scoped_suspend(input_scope: InputScope, frame_scope: FrameScope, report
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0943", "scoped mutable callback may suspend at `" + name +
             "`. Move the operation outside the callback or call a `@no_suspend` function.")
     }
-}
-
-fn check_scoped_capture(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, binding: i64) {
-    let base = closure_frame_of(frame_scope).closure_base
-    if closure_frame_of(frame_scope).closure_captures == 0 || binding >= base { return }
-    let escapes = scoped_mut_cb_mask(decl_scope, var_type(local_table_of(frame_scope), binding)) != 0 ||
-        str_starts_with(svec_get(move_graph_of(frame_scope).var_cleanup_places, binding), "$scoped_mut.") ||
-        (ivec_get(local_table_of(frame_scope).var_managers, binding) != 0 && type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding), 3, 0) &&
-            has_scoped_mut_binding(move_graph_of(frame_scope), base))
-    if closure_frame_of(frame_scope).closure_sends != 0 {
-        fact_entity_lease(Some(escapes), true, false) catch {
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0943", "spawn captures a scoped mutable borrow. Copy an owned value before spawning.")
-        }
-        return
-    }
-    fact_entity_bind_escape(escapes) catch {
-        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0943", "closure captures a scoped mutable borrow. Use the borrow inside its callback.")
-    }
-}
-
-fn has_scoped_mut_binding(domain: FrontendMoveGraph, limit: i64) -> bool {
-    let mut binding = 0
-    while binding < limit {
-        if str_starts_with(svec_get(domain.var_cleanup_places, binding), "$scoped_mut.") { return true }
-        binding += 1
-    }
-    return false
 }
 
 fn check_scoped_borrow_transfer(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, value: String, sends: bool) {
@@ -2257,26 +2229,11 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         let field: String = "capture" + i64_text(i)
         let kir_type: String = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
         let _type: i64 = ivec_push(shape, ty)
-        record_closure_capture(closure_frame_of(frame_scope), binding)
-        flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 1, pos)
         domain_read(frame_scope, binding, pos)
-        if owned_captures && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
-            flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 2, pos)
-        } else {
-            flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 8, pos)
-        }
-        if type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) { stack_only = true }
-        if spawning { check_spawn_buffer_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, binding, ty) }
-        if isolating && var_mutable(local_table_of(frame_scope), binding) {
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0911", "isolate cannot capture outer mutable binding `" +
-                token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding)) + "`")
-        }
-        if !spawning && !isolating && region_facts_of(frame_scope).island_frame != 0 &&
-            (frontend_hir_type_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) & (HIR_MODAL_RAW_REF | HIR_MODAL_WRITABLE)) != 0 {
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0905", "closure cannot capture a reference from an activation")
-        }
-        let scope: i64 = ivec_get(local_table_of(frame_scope).var_managers, binding)
-        managed_origin = merge_placement_origins(managed_origin, scope)
+        let capture = classify_closure_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
+            pos, binding, spawning, isolating, owned_captures)
+        if capture.stack_only { stack_only = true }
+        managed_origin = merge_placement_origins(managed_origin, capture.origin)
         buf_push_str(fields, " " + field + ":" + kir_type)
         buf_push_str(initializers, " " + field + "=" + var_kir_value(frame_scope, binding))
         buf_push_str(capture_parameters, " " + name + ":" + kir_type)
@@ -4500,16 +4457,13 @@ fn parse_assignment(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     advance(input_scope, frame_scope)
     let id: i64 = lookup_var(decl_scope, frame_scope, name)
     check_string_write(input_scope, frame_scope, report_scope, request_scope, id, pos)
+    record_capture_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, id)
     flow_capture_assignment(frame_scope, id)
     lint_flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, LINT_FLOW_WRITE, id, pos)
-    record_closure_capture(closure_frame_of(frame_scope), id)
     let whole_binding: bool = peek_kind(input_scope, frame_scope) != 46 && peek_kind(input_scope, frame_scope) != PARAMETER_VALUE_DOT && peek_kind(input_scope, frame_scope) != 91
     let modal_projection = id >= 0 && !whole_binding && modal_binding_downgraded(frame_scope, id) &&
         modal_contains_writable(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), id))
-    if id >= 0 && !modal_projection && closure_frame_of(frame_scope).closure_base != 0 && id < closure_frame_of(frame_scope).closure_base {
-        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0203", "cannot mutate `" + name +
-            "` inside a closure: captured variables are read-only snapshots unless owned or shared through an explicit cell or handle")
-    }
+    if !modal_projection { check_capture_write(input_scope, frame_scope, report_scope, request_scope, pos, id) }
     if !whole_binding || op != 61 {
         flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, 1, pos)
         domain_read(frame_scope, id, pos)
