@@ -1,0 +1,85 @@
+package tests.m117.limit
+import std.task.{LimitMgr, SpawnErr, TaskMgr, scope}
+import std.time.{Deadline}
+
+@unique
+struct Ticket {
+    id: i64,
+    owner: LimitMgr,
+    admitted: bool,
+}
+
+impl Drop for Ticket {
+    fn drop(move self) {
+        // A slot must remain held even while a queued cancellation is
+        // dropping its environment, before any user code has started.
+        if self.admitted { assert(self.owner.active_count() > 0) }
+        println(f"drop {self.id}")
+    }
+}
+
+fn main() {
+    let manager = LimitMgr.new(TaskMgr.local(1), 1)
+    let first = Ticket { id: 1, owner: manager, admitted: true }
+    assert(manager.spawn(move || {
+        defer println("body defer")
+        first.drop()
+    }).is_ok())
+    let over = Ticket { id: 2, owner: manager, admitted: false }
+    let refused = manager.spawn(move || {
+        defer println("unexpected defer")
+        over.drop()
+        assert(false)
+    })
+    assert(match refused { Err(SpawnErr.Overloaded) => true, _ => false })
+    assert_eq(manager.active_count(), 1)
+    assert_eq(manager.rejected_count(), 1)
+    assert(manager.join_all(Deadline.none()))
+    assert_eq(manager.active_count(), 0)
+
+    let inner = manager.inner()
+    assert(inner.spawn(|| {}).is_ok())
+    let full = Ticket { id: 3, owner: manager, admitted: false }
+    let busy = manager.spawn(move || { full.drop(); assert(false) })
+    assert(match busy { Err(SpawnErr.Overloaded) => true, _ => false })
+    assert_eq(manager.active_count(), 0)
+    assert(manager.join_all(Deadline.none()))
+    inner.close()
+    let closed = Ticket { id: 4, owner: manager, admitted: false }
+    let failed = manager.spawn(move || { closed.drop(); assert(false) })
+    assert(match failed { Err(SpawnErr.ShuttingDown) => true, _ => false })
+    assert_eq(manager.active_count(), 0)
+    assert_eq(manager.admitted_count(), 1)
+    manager.destroy()
+
+    // No polling until the source scope is gone. Neither callback may run.
+    let source = TaskMgr.isolated(1, 1)
+    let queue = LimitMgr.new(TaskMgr.local(2), 2)
+    assert(scope[void](source, Deadline.none(), |children| {
+        assert(children.spawn(move || {
+            let pending = Ticket { id: 5, owner: queue, admitted: true }
+            assert(queue.spawn(move || {
+                defer println("unexpected defer")
+                pending.drop()
+                assert(false)
+            }).is_ok())
+            assert(queue.spawn(|| { assert(false) }).is_ok())
+        }).is_ok())
+    }).is_ok())
+    assert_eq(queue.active_count(), 2)
+    assert(queue.join_all(Deadline.none()))
+    assert_eq(queue.active_count(), 0)
+    assert_eq(queue.admitted_count(), 2)
+    assert(queue.spawn(|| { println("reused") }).is_ok())
+    assert(queue.join_all(Deadline.none()))
+    assert_eq(queue.active_count(), 0)
+    source.destroy()
+    queue.destroy()
+
+    let remote = LimitMgr.new(TaskMgr.isolated(2, 4), 1)
+    let last = Ticket { id: 6, owner: remote, admitted: true }
+    assert(remote.spawn(move || { last.drop() }).is_ok())
+    assert(remote.join_all(Deadline.none()))
+    assert_eq(remote.active_count(), 0)
+    remote.destroy()
+}
