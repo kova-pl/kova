@@ -24,6 +24,7 @@ fn task_set_call_role(input_scope: InputScope, decl: i64, operands: i64) {
 
 fn task_pending(frame_scope: FrameScope, role: i64, pos: i64) {
     let mut frame = closure_frame_of(frame_scope).loan
+    frame.pending_node = 0
     frame.pending_role = role
     frame.pending_site = pos
     set_task_loan(frame_scope, frame)
@@ -52,7 +53,8 @@ fn task_enter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
 fn task_note_use(decl_scope: DeclScope, frame_scope: FrameScope, binding: i64, indexed: bool) {
     let mut task = closure_frame_of(frame_scope).loan
     if task.role < TASK_CHILD || binding < 0 || binding >= task.parameter { return }
-    if aggregate_kind(decl_scope, var_type(local_table_of(frame_scope), binding)) != AGG_SLICE { return }
+    let locals = local_table_of(frame_scope)
+    if aggregate_kind(decl_scope, var_type(locals, binding)) != AGG_SLICE || ivec_get(locals.var_managers, binding) == 0 { return }
     if task.reader == -1 { task.reader = binding }
     if task.reader != binding { task.reader = -2 }
     if indexed { task.indexes += 1 } else { task.uses += 1 }
@@ -67,6 +69,11 @@ fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
                captures: i64, node_id: i64, symbol: String, pos: i64) {
     let task = closure_frame_of(frame_scope).loan
     set_task_loan(frame_scope, outer)
+    if task.role == TASK_BODY && task.has_loan {
+        let mut parent = outer
+        parent.pending_node = node_id
+        set_task_loan(frame_scope, parent)
+    }
     if task.role < TASK_CHILD || task.reader == -1 { return }
     let locals = local_table_of(frame_scope)
     let view = task.reader
@@ -96,11 +103,13 @@ fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     node.loan_submission = task.submit_site
     node.loan_depth = placement_scope_depth(depth)
     let _stored = st_effect_nodes(frame_scope).set(node_id - 1, node)
+    let mut parent = outer
+    if task.role == TASK_CHILD { parent.has_loan = true }
     if task.role == TASK_SHIELD {
-        let mut parent = outer
+        parent.pending_node = node_id
         parent.reader = if outer.reader == -1 || outer.reader == view { view } else { -2 }
         parent.uses += task.uses
         parent.indexes += task.indexes
-        set_task_loan(frame_scope, parent)
     }
+    set_task_loan(frame_scope, parent)
 }
