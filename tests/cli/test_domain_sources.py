@@ -214,6 +214,30 @@ fn compile(target: ArenaMgr) -> Work[String] {
         self.rejected(program.replace("b.destroy()", "a.destroy()").replace(
             "a.destroy()\n    return", "b.destroy()\n    return"), "let Some(text)")
 
+    def test_explicit_owner_outlives_a_sibling_allocated_in_scratch(self):
+        declarations = """import std.collections.{Vec}
+struct Work[T] { scratch: String, product: Option[T] }
+fn compile(target: ArenaMgr) -> Work[Vec[i64]] {
+    let mut product = Vec[i64].new_in(target)
+    product.push(42)
+    return Work[Vec[i64]]{scratch: "ambient string allocation" + "!", product: Some(move product)}
+}
+"""
+        program = main("""
+    defer a.destroy()
+    let result = with (mem: b) {
+        let emitted = compile(a)
+        move emitted.product
+    }
+    b.destroy()
+    let Some(move xs) = move result else { return 1 }
+    return xs[0]
+""", declarations)
+        result = self.invoke(program, "run", "--sanitize=mem", "--verify-llvm")
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        self.rejected(program.replace("defer a.destroy()", "defer b.destroy()").replace(
+            "\n    b.destroy()", "\n    a.destroy()"), "let Some(move xs)")
+
     def test_fresh_string_snapshot_uses_the_destination_and_never_a_namesake(self):
         fixture = ROOT / "tests/conformance/text_copy_string.kova"
         text = fixture.read_text()
