@@ -288,6 +288,38 @@ fn receiver_place_mutable(frame_scope: FrameScope, value: String) -> bool {
     return false
 }
 
+// Resolve self.field chains against the unspecialized impl pattern. Two
+// distinct parameters may instantiate to the same concrete type, so never
+// infer the bound from the concrete receiver alone.
+fn impl_receiver_projection(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, value: String, pattern: i64) -> i64 {
+    if !str_starts_with(value, "(field ") {
+        return if operand_binding(frame_scope, value, false) == 0 { pattern } else { -1 }
+    }
+    let base = field_base_fragment(value)
+    if base == "" { return -1 }
+    let ty = impl_receiver_projection(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, base, pattern)
+    if ty < 0 { return -1 }
+    let start = 8 + str_len(base)
+    let mut end = start
+    while end < str_len(value) && str_at(value, end) != 32 { end += 1 }
+    return generic_pattern_field_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, str_slice(value, start, end))
+}
+
+fn method_receiver_parameter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, receiver: String, owner: i64) -> i64 {
+    let direct = receiver_type_parameter(frame_scope, receiver)
+    if direct >= 0 || !str_starts_with(receiver, "(field ") { return direct }
+    let instance = instantiation_frame_of(frame_scope).active_impl
+    if instance == 0 || ivec_get(instance, 8) == 0 { return -1 }
+    let id = body_frame_of(frame_scope).current_fn_id
+    if id < 0 || !has_receiver(decl_table_of(decl_scope), id) { return -1 }
+    let pattern = ivec_get(ivec_get(instance, 8), 2)
+    let ty = impl_receiver_projection(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, receiver, pattern)
+    if aggregate_kind(decl_scope, ty) != AGG_GENERIC_VAR { return -1 }
+    let index = type_component(decl_scope, ty, 1)
+    if active_type_argument(instantiation_frame_of(frame_scope), index) != owner { return -1 }
+    return type_component(decl_scope, ty, 0)
+}
+
 fn field_base_fragment(value: String) -> String {
     let mut i: i64 = 7
     let mut depth: i64 = 0
