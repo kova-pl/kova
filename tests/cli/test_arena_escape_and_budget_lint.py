@@ -339,7 +339,7 @@ fn main() -> i64 {
 struct VecPod { handle: i64 }
 fn child() -> Vec[i64] { let mut x = Vec[i64].new(); x.push(42); return x }
 fn pod() -> VecPod { return VecPod { handle: 42 } }
-fn summary(values: Vec[i64]) -> VecPod { return VecPod { handle: values.len() } }
+fn summary(move values: Vec[i64]) -> VecPod { return VecPod { handle: values.len() } }
 fn main() -> i64 {
     let scratch = ArenaMgr.create(ByteSize.b(65536))
     let count = with (mem: scratch) {
