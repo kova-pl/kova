@@ -63,6 +63,8 @@ fn scan_at(_src: String, word: i64, offset: i64) -> i64 {
 struct CliOptions {
     backend: String,
     output_ok: bool,
+    target: String = "",
+    emit_llvm: bool = false,
     emit_obj: bool = false,
     hotpatch_socket: String = "",
     kir_path: String,
@@ -80,7 +82,8 @@ fn stage1_backend_plan(opts: CliOptions, op: Stage1BackendOperation, inspect: bo
     assert_msg(false, "non-object input reached object planning")
     return Stage1BackendPlan { route: Stage1BackendRoute.DirectX86 }
 }
-fn frontend_cache_outputs_eligible(opts: CliOptions) -> bool { return opts.output_ok }
+fn wasm_target(target: String) -> bool { return target == "wasm32" }
+fn frontend_cache_outputs_eligible(opts: CliOptions) -> bool { return opts.output_ok && !opts.emit_llvm }
 """
 program += block(old_lex, 'fn is_newline') + block(old_lex, 'struct LexPosition')
 program += block(old_lex, 'fn lex_position_after').replace('lex_position_after','baseline_position')
@@ -104,6 +107,14 @@ fn check_input(command: String, backend: String) {
 }
 
 fn main() -> i64 {
+    // Native LLVM inspection now retains verified PIR decisions. Wasm
+    // inspection still follows the existing legacy output route.
+    let mut inspect = CliOptions { backend: "llvm", output_ok: true, emit_llvm: true,
+        kir_path: "", probe: "", hotpatch: false, cache: "0" }
+    assert(!baseline_input("build", inspect))
+    assert(candidate_input("build", inspect))
+    inspect.target = "wasm32"
+    assert(!candidate_input("build", inspect))
     let mut word: i64 = 0
     while word < 4096 {
         let mut start: i64 = 0
