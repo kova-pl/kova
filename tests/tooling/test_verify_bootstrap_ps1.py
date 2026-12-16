@@ -64,6 +64,14 @@ class VerifyBootstrapPowerShellTests(unittest.TestCase):
         self.assertIn("$env:KEEL_RT_LIB = $priorRtLib", cleanup)
         self.assertIn("Pop-Location", cleanup)
 
+    def test_single_object_coff_allows_explicit_cgu_count(self):
+        build = self.script.split("function Build-Stage {", 1)[1].split("\n}", 1)[0]
+        self.assertIn(
+            "if ($members -ne [Math]::Max(1, $total) -or $members -lt 1 -or $members -gt 64 -or "
+            "($total -gt 0 -and $cguCount -cne 'auto' -and $members -ne [int]$cguCount))",
+            " ".join(build.split()),
+        )
+
     @unittest.skipUnless(PWSH, "pwsh is unavailable")
     def test_powershell_syntax(self):
         result = subprocess.run(

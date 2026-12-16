@@ -68,10 +68,10 @@ function Build-Stage {
     }
     $total = $timings[0].cgu_total
     $members = @(Invoke-CheckedNative $archiver $archiveListArgs | Where-Object { $_ -cnotin @('__.SYMDEF', '__.SYMDEF SORTED', '__.SYMDEF_64', '__.SYMDEF_64 SORTED') }).Count
-    # Single-object codegen reports zero sharded CGUs and retains one member.
-    # Explicit counts require exactly that many members. Auto may choose 1..64.
+    # Windows COFF coroutine codegen can emit one object (cgu_total=0) even
+    # with an explicit CGU count. Only sharded builds must match that count.
     if ($members -ne [Math]::Max(1, $total) -or $members -lt 1 -or $members -gt 64 -or
-        ($cguCount -cne 'auto' -and $members -ne [int]$cguCount)) {
+        ($total -gt 0 -and $cguCount -cne 'auto' -and $members -ne [int]$cguCount)) {
         throw "Requested $cguCount CGUs, emitted $members archive members (cgu_total=$total)."
     }
     Write-Host "CGUs: $members, object cache hits: $($timings[0].cgu_hits)"
