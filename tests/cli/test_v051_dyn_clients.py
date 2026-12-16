@@ -191,9 +191,12 @@ class DynClients(unittest.TestCase):
         self.assertNotEqual(reordered, WIDE)
         changed_result = WIDE.replace("pub left: i64, pub right: i64", "pub right: i64, pub left: i64")
         self.assertNotEqual(changed_result, WIDE)
+        changed_receiver = WIDE.replace("fn tag(self)", "fn tag(mut self)")
+        changed_suspend = WIDE.replace("fn tag(self)", "@no_suspend\n    fn tag(self)")
         for index, (source, expected) in enumerate((
             (COMPACT, "1 40 2"), (WIDE, "2 17 25"), (reordered, None),
-            (changed_result, None), (COMPACT, "1 40 2"),
+            (changed_result, None), (changed_receiver, None), (changed_suspend, None),
+            (COMPACT, "1 40 2"),
         )):
             self.provider.write_text(source)
             provider_obj.unlink(missing_ok=True)
