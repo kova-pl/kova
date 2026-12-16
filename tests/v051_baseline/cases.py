@@ -320,3 +320,87 @@ CASES += [
          output=EVENTS),
     Case("cancel_borrow", CANCEL, output=EVENTS),
 ]
+
+SNAPSHOT = """package v051.lib
+pub struct Snapshot { pub view: []i64, pub total: i64 }
+pub fn summarize(items: []i64) -> Snapshot {
+    return Snapshot { view: items, total: items[0] + items[1] }
+}
+"""
+
+CASES += [
+    Case("controller", """package v051.main
+import lib
+
+struct Signal[T] { value: T }
+struct Store { input: Signal[i64], output: Signal[i64] }
+
+fn update(mut state: Store, callback: fn(i64, mut i64) -> i64) -> i64 {
+    return callback(state.input.value, mut state.output.value)
+}
+
+fn snapshot_total(left: i64, right: i64) -> i64 {
+    let values: [2]i64 = [left, right]
+    let result = summarize(values[..])
+    assert(result.view[0] == left && result.view[1] == right)
+    return result.total
+}
+
+fn main() -> i64 {
+    let mut state = Store { input: Signal[i64] { value: 20 }, output: Signal[i64] { value: 2 } }
+    let readback = update(mut state, |input, output| {
+        output += input
+        return output
+    })
+    if readback != 22 || state.output.value != 22 { return 1 }
+    return snapshot_total(state.input.value, state.output.value)
+}
+""", library=SNAPSHOT),
+    Case("controller_escape", """package v051.main
+import lib
+fn escape() -> Snapshot {
+    let values: [2]i64 = [20, 22]
+    return summarize(values[..])
+}
+fn main() -> i64 { return 42 }
+""", ("return summarize", "E0712"), library=SNAPSHOT),
+]
+
+# Real background delivery, with explicit generation checks supplied by the
+# caller until an Owner API exists. The worker cannot reply before remount.
+CASES.append(Case("controller_remount", """import std.task.{TaskMgr}
+import std.sync.{Channel, Completion}
+import std.time.{Deadline}
+
+struct Ticket { key: i64, generation: i64 }
+struct Component { ticket: Ticket, output: i64 }
+fn apply(mut state: Component, request: Ticket, value: i64) -> bool {
+    if request.key != state.ticket.key || request.generation != state.ticket.generation {
+        return false
+    }
+    state.output = value
+    return true
+}
+fn main() -> i64 {
+    let manager = TaskMgr.isolated(2, 0)
+    defer manager.destroy()
+    let remounted = Completion.create()
+    defer remounted.destroy()
+    let replies = Channel.create(1)
+    defer replies.destroy()
+    let old = Ticket { key: 7, generation: 1 }
+    let mut state = Component { ticket: old, output: 0 }
+    assert(manager.spawn(move || {
+        assert(remounted.wait().is_ok())
+        assert(replies.send(99).is_ok())
+    }).is_ok())
+    let current = Ticket { key: 7, generation: 2 }
+    state = Component { ticket: current, output: 20 }
+    remounted.complete()
+    let stale = replies.recv() catch { return 1 }
+    assert(manager.join(Deadline.none()))
+    if apply(mut state, old, stale) || state.output != 20 { return 2 }
+    assert(apply(mut state, current, 42))
+    return state.output
+}
+"""))

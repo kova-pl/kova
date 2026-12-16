@@ -62,6 +62,27 @@ def verdict(case, rec):
     return "pass"
 
 
+def cache_probe(cli, src, env):
+    env = dict(env, KEEL_CGU_CACHE="1", KEEL_CGU_MODE="per-module",
+               KEEL_GLOBAL_CACHE_DIR=str(src.parent / "cache"))
+    runs = []
+    for state in ("cold", "warm"):
+        exe = src.parent / state
+        build = invoke([cli, "build", src, "--opt=0", "--backend=llvm", "--format=json",
+                        "--timings", "-o", exe], src.parent, env)
+        if build["exit"]:
+            return {"status": "build-failed", "build": build}
+        [metrics] = [json.loads(line) for line in (build["stdout"] + "\n" + build["stderr"]).splitlines()
+                     if line.startswith("{") and '"cgu_hits"' in line]
+        run = invoke([exe], src.parent, env)
+        runs.append({"state": state, "build": build, "run": run,
+                     "hits": metrics["cgu_hits"], "total": metrics["cgu_total"]})
+    cold, warm = runs
+    ok = (cold["total"] == warm["total"] == warm["hits"] > 0 and cold["hits"] == 0
+          and all(r["run"]["exit"] == 42 for r in runs))
+    return {"status": "pass" if ok else "gap", "runs": runs}
+
+
 def measure(case, cli, directory, env):
     directory.mkdir()
     src = directory / "main.kova"
@@ -81,6 +102,8 @@ def measure(case, cli, directory, env):
     if not case.error and record["build"]["exit"] == 0:
         record["run"] = invoke([binary], directory, env)
     record["status"] = verdict(case, record)
+    if case.name == "controller":
+        record["cache"] = cache_probe(cli, src, env)
     if tooling:
         record["tooling"] = compare_interfaces(cli, src, env, record, invoke, diagnostics)
     return record
@@ -107,15 +130,20 @@ def main():
                   "version": invoke([cli, "--version"], root, env),
                   "hashes": {str(p.relative_to(root)): digest(p) for p in files},
                   "cases": {}}
+        failed = False
         for case in CASES:
             if args.case and case.name not in args.case:
                 continue
             rec = measure(case, cli, Path(tmp) / case.name, env)
             report["cases"][case.name] = rec
-            print(case.name, rec["status"], rec.get("tooling", {}).get("checks", ""), flush=True)
+            statuses = {"core": rec["status"]}
+            for key in ("cache", "tooling"):
+                if key in rec:
+                    statuses[key] = rec[key]["status"]
+            failed |= any(status != "pass" for status in statuses.values())
+            print(case.name, statuses, flush=True)
         args.report.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
-        if not args.observe and any(r["status"] != "pass" or r.get("tooling", {}).get("status") == "gap"
-                                    for r in report["cases"].values()):
+        if failed and not args.observe:
             raise SystemExit(1)
 
 
