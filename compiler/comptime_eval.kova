@@ -1007,24 +1007,23 @@ fn comptime_kir_value(input_scope: InputScope, decl_scope: DeclScope, frame_scop
 }
 
 fn comptime_constant_named_at(input_scope: InputScope, decl_scope: DeclScope, name: String, pos: i64) -> i64 {
-    if str_starts_with(name, "$pkg.") {
-        let entry = sym_index_find(const_table_of(decl_scope).comptime_constant_index, name)
-        return if entry < 0 { 0 } else { entry }
+    let index = const_table_of(decl_scope).comptime_constant_index
+    let first = sym_index_find(index, name)
+    if first < 0 { return 0 }
+    if str_starts_with(name, "$pkg.") { return first }
+
+    // Raw keys retain the first declaration in discovery order. Only a
+    // foreign hit needs a second lookup for a nearer declaration.
+    let source = source_snapshot_of(input_scope)
+    let owner = token_package(source, pos)
+    if owner < 0 { return first }
+    if same_package(source, token_package(source, ivec_get(first, 0)), owner) { return first }
+    let local = sym_index_find(index, package_symbol(package_name(input_scope, pos), name))
+    // For std/core, package spelling alone does not establish provenance.
+    if local >= 0 && same_package(source, token_package(source, ivec_get(local, 0)), owner) {
+        return local
     }
-    let owner: i64 = token_package(source_snapshot_of(input_scope), pos)
-    let mut fallback: i64 = 0
-    let mut i: i64 = 0
-    while i < ivec_len(const_table_of(decl_scope).comptime_constants) {
-        let constant: i64 = ivec_get(const_table_of(decl_scope).comptime_constants, i)
-        let declaration = ivec_get(constant, 0)
-        let raw = token_text(token_buffer_of(input_scope), declaration)
-        if raw == name {
-            if same_package(source_snapshot_of(input_scope), token_package(source_snapshot_of(input_scope), declaration), owner) { return constant }
-            if fallback == 0 { fallback = constant }
-        }
-        i += 1
-    }
-    return fallback
+    return first
 }
 
 fn comptime_constant_named(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, name: String) -> i64 {
@@ -1094,7 +1093,11 @@ fn discover_comptime_constant(input_scope: InputScope, decl_scope: DeclScope, fr
     let _value = ivec_push(entry, comptime_slot())
     let _flags = ivec_push(entry, flags)
     let _entry = ivec_push(const_table_of(decl_scope).comptime_constants, entry)
-    sym_index_insert(const_table_of(decl_scope).comptime_constant_index, key, entry)
+    let index = const_table_of(decl_scope).comptime_constant_index
+    sym_index_insert(index, key, entry)
+    // sym_index_insert preserves the first value. Reserve the mangled
+    // namespace exclusively for exact package lookups.
+    if !str_starts_with(name, "$pkg.") { sym_index_insert(index, name, entry) }
     return true
 }
 
