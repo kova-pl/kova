@@ -2831,15 +2831,20 @@ fn parse_method_call_with_type_parameter(input_scope: InputScope, decl_scope: De
     let kind: i64 = aggregate_kind(decl_scope, owner)
     let mut bound: i64 = -1
     let mut bound_error: bool = false
+    let mut clone_evidence = false
     if instance && derived_target < -1 {
         bound = -2 - derived_target
     } else if instance {
         let parameter = receiver_type_parameter(frame_scope, receiver)
         bound = param_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameter, owner, name)
+        if name == "clone" && bound == -1 && bounded_type_parameter(input_scope, parameter) {
+            let bounds = generic_definition_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameter)
+            clone_evidence = generic_bound_includes(decl_scope, bounds, CAP_BOUND_CLONE, ivec_new())
+        }
         if bound == -2 {
             bound = -1
             bound_error = true
-        } else if bound < 0 && bounded_type_parameter(input_scope, parameter) {
+        } else if bound < 0 && !clone_evidence && bounded_type_parameter(input_scope, parameter) {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0913", "method `" + name +
                 "` is absent from the declared bounds of `" + token_text(token_buffer_of(input_scope), parameter) + "`")
             bound_error = true
@@ -2913,6 +2918,24 @@ fn parse_method_call_with_type_parameter(input_scope: InputScope, decl_scope: De
     if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 40, "`(` before method arguments") {
         set_last_ty(frame_scope, -1)
         return "(void)"
+    }
+    // Copy is an identity operation on values. Explicit Clone on a
+    // non-Copy owner dispatches to its verified implementation below.
+    if clone_evidence && explicit == 0 && peek_kind(input_scope, frame_scope) == TOK_RPAREN && owner == receiver_ty {
+        if capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, owner, CAP_BOUND_COPY) {
+            advance(input_scope, frame_scope)
+            set_last_ty(frame_scope, owner)
+            return receiver
+        }
+        if owner == TY_STRING {
+            check_no_alloc(input_scope, frame_scope, report_scope, request_scope, pos, "clone a string")
+            let values = svec_new()
+            let _source = svec_push(values, temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, TY_STRING, receiver))
+            let _empty = svec_push(values, "(str \"\")")
+            advance(input_scope, frame_scope)
+            set_last_ty(frame_scope, owner)
+            return string_concat_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, values)
+        }
     }
     let mut_island = declaration_in_package(input_scope, decl_scope, owner, "std.mem", "MutIsland")
     let frozen_island = declaration_in_package(input_scope, decl_scope, owner, "std.mem", "FrozenIsland")
