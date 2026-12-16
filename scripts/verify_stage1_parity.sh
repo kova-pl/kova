@@ -27,6 +27,21 @@ for arg in "$@"; do
     esac
 done
 
+if [[ -z ${PARITY_JOBS:-} ]]; then
+    if [[ $(uname -s) == Linux ]]; then
+        parity_jobs=4
+    else
+        parity_jobs=1
+    fi
+else
+    parity_jobs=$PARITY_JOBS
+fi
+if [[ ! $parity_jobs =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Invalid PARITY_JOBS=%s (expected a positive integer)
+' "$parity_jobs" >&2
+    exit 2
+fi
+
 root_dir="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)"
 if ! build_dir="$(CDPATH= cd -- "$build_arg" && pwd -P)"; then
     exit 2
@@ -672,7 +687,7 @@ verify_runtime() {
     verify run external/context.kova 0
 }
 
-verify_stdlib_batteries() {
+verify_stdlib_batteries_core() {
     verify_stage1 check "$root_dir/std/alloc/alloc.kova" 0
     verify_stage1 check "$root_dir/std/bytes/bytes.kova" 0
     local civil_wire="$root_dir/tests/issues/085_civil_wire"
@@ -690,6 +705,9 @@ verify_stdlib_batteries() {
     verify_stage1 check "$root_dir/std/tls/tls.kova" 0
     verify_stage1 check "$root_dir/std/url/url.kova" 0
     verify_stage1 check "$root_dir/std/uuid/uuid.kova" 0
+}
+
+verify_stdlib_batteries_demos() {
     local demo fixture
     for demo in std_ergonomics_demo std_core_backend_demo std_services_demo std_net_demo; do
         fixture="$root_dir/tests/fixtures/$demo"
@@ -713,6 +731,11 @@ verify_stdlib_batteries() {
     verify_stage1 run "$root_dir/tests/fixtures/std_http_sse_test_demo.kova" 0
     verify_stage1 run "$root_dir/tests/fixtures/std_ux_core_demo.kova" 0
     verify_stage1 run "$root_dir/examples/sql_demo/std_ux_backend_demo.kova" 0
+}
+
+verify_stdlib_batteries() {
+    verify_stdlib_batteries_core
+    verify_stdlib_batteries_demos
 }
 
 verify_cross_wave() {
@@ -805,7 +828,7 @@ KEEL
     verify build "$project" 0
 }
 
-verify_core() {
+verify_core_issues() {
     verify_issue3
     verify_issue4
     verify_issue5
@@ -817,11 +840,19 @@ verify_core() {
     verify_issue40
     verify_issue41
     verify_select
+}
+
+verify_core_fmt_and_runtime() {
     verify_fmt
     verify_runtime
     verify_extension_imports
     verify_bundled_extension_imports
     verify_x_dependency
+}
+
+verify_core() {
+    verify_core_issues
+    verify_core_fmt_and_runtime
     verify_stdlib_batteries
 }
 
@@ -1244,24 +1275,204 @@ if [[ $gate != step12 && $gate != all ]]; then
     exit 0
 fi
 
-if [[ $gate == all ]]; then
-    positives=(
+verify_all_positives() {
+    local source
+    local positives=(
         "$fixtures"/pos_*.kova
         "$fixtures"/pos_*/main.kova
         "$examples"/*.kova
         "$examples/multifile_app/main.kova"
         "$root_dir"/tests/pass/*.kova
     )
-else
-    positives=(
-        "$fixtures/pos_import_diamond/main.kova"
-        "$fixtures/pos_structs.kova"
-        "$fixtures/pos_enum_match.kova"
-        "$examples/hello.kova"
-        "$examples/ffi_demo.kova"
-        "$examples/test_suite_demo.kova"
+    for source in "${positives[@]}"; do
+        case "$source" in
+            "$examples/test_suite_demo.kova") verify test "$source" 0 ;;
+            *) verify run "$source" 0 ;;
+        esac
+    done
+    verify_stage1 run "$examples/backend_service/main.kova" 0
+}
+
+verify_s1_and_waves() {
+    verify_s1_sound_ergo
+    verify_cross_wave
+    verify_we57
+    verify_wf
+    verify_mgr
+    verify_wfix_d
+}
+
+verify_negatives_and_spaces() {
+    local source
+    verify check "$fixtures/neg_import_cycle/a.kova" 1 E0150
+    for source in "$fixtures"/neg_*.kova; do
+        case "${source##*/}" in
+            neg_v1_gen.kova|neg_v1_yield.kova|neg_v1_yield_type.kova) verify check "$source" 1 E0860 ;;
+            neg_v1_unbound_generic.kova|neg_v1_unbound_none.kova) verify check "$source" 1 E0202 ;;
+            neg_v1_derive_copy_from.kova) verify check "$source" 1 E0827 ;;
+            neg_v1_derive_cli.kova) verify check "$source" 1 E0827 ;;
+            neg_v1_arg.kova|neg_v1_cli.kova|neg_v1_config.kova) verify check "$source" 1 E0800 ;;
+            neg_v1_unroll.kova|neg_v1_simd.kova|neg_v1_prefetch.kova|neg_v1_multiversion.kova)
+                verify check "$source" 1 E0800 '' "suspended in the v1.0 kernel" ;;
+            neg_v1_legacy_error_union.kova) verify check "$source" 1 E0121 ;;
+            neg_sema_immut.kova) verify check "$source" 1 E0203 ;;
+            neg_sema_undef.kova) verify check "$source" 1 E0201 ;;
+            neg_sema_type.kova) verify check "$source" 1 E0202 ;;
+            neg_match_arity.kova) verify check "$source" 1 E0844 ;;
+            neg_match_nonexhaustive.kova) verify check "$source" 1 E0846 ;;
+            neg_struct_bad_field.kova) verify check "$source" 1 E0201 ;;
+            neg_struct_immut_field.kova) verify check "$source" 1 E0203 ;;
+            *) verify check "$source" 1 ;;
+        esac
+    done
+
+    mkdir -- 'path with spaces'
+    cp -- "$examples/hello.kova" "$examples/test_suite_demo.kova" 'path with spaces/'
+    verify check 'path with spaces/hello.kova' 0
+    verify run 'path with spaces/hello.kova' 0
+    verify test 'path with spaces/test_suite_demo.kova' 0
+}
+
+verify_all_negatives_and_spaces() {
+    verify check "$fixtures/rfc2_pos_lazy_type.kova" 0
+    verify check "$fixtures/rfc2_neg_lazy_type.kova" 1 E0920
+    verify run "$fixtures/rfc2_context_identity.kova" 0
+    verify check "$root_dir/tests/fail/bad_syntax.kova" 1 E0120
+    verify check "$root_dir/tests/fail/move_and_pure.kova" 1 E0209
+    verify check "$root_dir/tests/fail/unhandled_result.kova" 1 E0203
+    verify_negatives_and_spaces
+}
+
+run_all_shard() {
+    local shard=$1 idx=$2 shard_work=$3 logs_dir=$4 shard_exit=0
+    trap '
+        shard_exit=$?
+        printf "%d %d %d %d %d\n" \
+            "$total" "$failures" "$passed_stage1" "$passed_fmt" "$passed_metadata" \
+            > "$logs_dir/$idx.counts"
+        exit "$shard_exit"
+    ' EXIT
+    trap - INT TERM
+    work_dir="$shard_work"
+    export TMPDIR="$shard_work"
+    cd -- "$shard_work"
+    total=0
+    failures=0
+    passed_stage1=0
+    passed_fmt=0
+    passed_metadata=0
+    "$shard"
+    ((failures == 0))
+}
+
+run_all_gate() {
+    local all_shards=(
+        verify_all_positives
+        verify_core_issues
+        verify_core_fmt_and_runtime
+        verify_stdlib_batteries_core
+        verify_stdlib_batteries_demos
+        verify_stage1_v02
+        verify_s1_and_waves
+        verify_struct_field_defaults
+        verify_v1
+        verify_v05_breaking_syntax
+        verify_all_negatives_and_spaces
     )
+
+    if ((parity_jobs <= 1)); then
+        local shard
+        for shard in "${all_shards[@]}"; do
+            "$shard"
+        done
+        return
+    fi
+
+    local logs_dir="$work_dir/.parallel-logs"
+    mkdir -p -- "$logs_dir"
+
+    local supports_wait_n=0
+    if ((BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3))); then
+        supports_wait_n=1
+    fi
+
+    local -a shard_pids=()
+    local -a active_pids=()
+    local idx=0 shard shard_work pid rc
+
+    for shard in "${all_shards[@]}"; do
+        while ((${#active_pids[@]} >= parity_jobs)); do
+            if ((supports_wait_n)); then
+                wait -n || true
+            else
+                sleep 0.1
+            fi
+            local -a remaining=()
+            for pid in "${active_pids[@]}"; do
+                if kill -0 "$pid" 2>/dev/null; then
+                    remaining+=("$pid")
+                fi
+            done
+            active_pids=("${remaining[@]}")
+        done
+
+        shard_work="$work_dir/shard-$idx-$shard"
+        mkdir -p -- "$shard_work"
+        (run_all_shard "$shard" "$idx" "$shard_work" "$logs_dir") \
+            >"$logs_dir/$idx.stdout" 2>"$logs_dir/$idx.stderr" &
+        pid=$!
+        shard_pids[idx]=$pid
+        active_pids+=("$pid")
+        idx=$((idx + 1))
+    done
+
+    local s_total s_failures s_stage1 s_fmt s_metadata
+    for idx in "${!all_shards[@]}"; do
+        shard=${all_shards[idx]}
+        rc=0
+        wait "${shard_pids[idx]}" || rc=$?
+
+        if [[ -s "$logs_dir/$idx.stdout" ]]; then
+            cat -- "$logs_dir/$idx.stdout"
+        fi
+        if [[ -s "$logs_dir/$idx.stderr" ]]; then
+            cat -- "$logs_dir/$idx.stderr" >&2
+        fi
+
+        s_total=0
+        s_failures=0
+        s_stage1=0
+        s_fmt=0
+        s_metadata=0
+        if [[ -f "$logs_dir/$idx.counts" ]]; then
+            read -r s_total s_failures s_stage1 s_fmt s_metadata < "$logs_dir/$idx.counts"
+        fi
+        total=$((total + s_total))
+        failures=$((failures + s_failures))
+        passed_stage1=$((passed_stage1 + s_stage1))
+        passed_fmt=$((passed_fmt + s_fmt))
+        passed_metadata=$((passed_metadata + s_metadata))
+        if ((rc != 0 && s_failures == 0)); then
+            printf 'FAIL parity shard %s (exit %d)\n' "$shard" "$rc" >&2
+            total=$((total + 1))
+            failures=$((failures + 1))
+        fi
+    done
+}
+if [[ $gate == all ]]; then
+    run_all_gate
+    report_summary
+    exit 0
 fi
+
+positives=(
+    "$fixtures/pos_import_diamond/main.kova"
+    "$fixtures/pos_structs.kova"
+    "$fixtures/pos_enum_match.kova"
+    "$examples/hello.kova"
+    "$examples/ffi_demo.kova"
+    "$examples/test_suite_demo.kova"
+)
 
 for source in "${positives[@]}"; do
     case "$source" in
@@ -1270,53 +1481,6 @@ for source in "${positives[@]}"; do
     esac
 done
 verify_stage1 run "$examples/backend_service/main.kova" 0
-
-if [[ $gate == all ]]; then
-    verify_core
-    verify_stage1_v02
-    verify_s1_sound_ergo
-    verify_cross_wave
-    verify_we57
-    verify_wf
-    verify_mgr
-    verify_struct_field_defaults
-    verify_wfix_d
-    verify_v1
-    verify_v05_breaking_syntax
-    verify check "$fixtures/rfc2_pos_lazy_type.kova" 0
-    verify check "$fixtures/rfc2_neg_lazy_type.kova" 1 E0920
-    verify run "$fixtures/rfc2_context_identity.kova" 0
-    verify check "$root_dir/tests/fail/bad_syntax.kova" 1 E0120
-    verify check "$root_dir/tests/fail/move_and_pure.kova" 1 E0209
-    verify check "$root_dir/tests/fail/unhandled_result.kova" 1 E0203
-fi
-
-verify check "$fixtures/neg_import_cycle/a.kova" 1 E0150
-for source in "$fixtures"/neg_*.kova; do
-    case "${source##*/}" in
-        neg_v1_gen.kova|neg_v1_yield.kova|neg_v1_yield_type.kova) verify check "$source" 1 E0860 ;;
-        neg_v1_unbound_generic.kova|neg_v1_unbound_none.kova) verify check "$source" 1 E0202 ;;
-        neg_v1_derive_copy_from.kova) verify check "$source" 1 E0827 ;;
-        neg_v1_derive_cli.kova) verify check "$source" 1 E0827 ;;
-        neg_v1_arg.kova|neg_v1_cli.kova|neg_v1_config.kova) verify check "$source" 1 E0800 ;;
-        neg_v1_unroll.kova|neg_v1_simd.kova|neg_v1_prefetch.kova|neg_v1_multiversion.kova)
-            verify check "$source" 1 E0800 '' "suspended in the v1.0 kernel" ;;
-        neg_v1_legacy_error_union.kova) verify check "$source" 1 E0121 ;;
-        neg_sema_immut.kova) verify check "$source" 1 E0203 ;;
-        neg_sema_undef.kova) verify check "$source" 1 E0201 ;;
-        neg_sema_type.kova) verify check "$source" 1 E0202 ;;
-        neg_match_arity.kova) verify check "$source" 1 E0844 ;;
-        neg_match_nonexhaustive.kova) verify check "$source" 1 E0846 ;;
-        neg_struct_bad_field.kova) verify check "$source" 1 E0201 ;;
-        neg_struct_immut_field.kova) verify check "$source" 1 E0203 ;;
-        *) verify check "$source" 1 ;;
-    esac
-done
-
-mkdir -- 'path with spaces'
-cp -- "$examples/hello.kova" "$examples/test_suite_demo.kova" 'path with spaces/'
-verify check 'path with spaces/hello.kova' 0
-verify run 'path with spaces/hello.kova' 0
-verify test 'path with spaces/test_suite_demo.kova' 0
+verify_negatives_and_spaces
 
 report_summary
