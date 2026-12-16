@@ -89,6 +89,20 @@ fn demand[T: Copy](value: T) -> T { return value }
 fn unused[T, U: Copy](x: T) -> U { return demand[U](x) }
 fn main() -> i64 { return 42 }
 """, ("return demand", "E0202.*conflicting"))
+    length = """
+comptime fn sum_first[const N: usize](values: [N]i64) -> i64 {
+    let n: i64 = values.len()
+    return n + values[0]
+}
+"""
+    yield Case("explicit_array_length", length + """
+const ANSWER = comptime sum_first[2]([40, 0])
+fn main() -> i64 { return ANSWER }
+""")
+    yield Case("invalid_array_length", length + """
+const ANSWER = comptime sum_first[3]([40, 0])
+fn main() -> i64 { return ANSWER }
+""", ("sum_first[3]", "E0811.*wrong number of elements"))
     yield Case("generic_native", """
 struct Inner[T] { value: T }
 struct Outer[T] { item: Inner[T] }
