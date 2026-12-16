@@ -160,6 +160,17 @@ fn two(x: ArenaMgr, y: ArenaMgr, c: bool) -> ArenaMgr {
         result = self.invoke(main(init + "return row.copied", row), "check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_pattern_bindings_preserve_explicit_domains(self):
+        optional = ("let Some(guard) = ArenaMgr.try_create(ByteSize.b(42)) else { return 0 }\n"
+                    "    guard.destroy()\n    return guard.limit_bytes()")
+        self.rejected(main(optional), "return guard.")
+        saved = ("let source = Some(a)\n    let Some(guard) = source else { return 0 }\n"
+                 "    a.destroy()\n    return guard.limit_bytes()")
+        self.rejected(main(saved), "return guard.")
+        valid = main(saved.replace("a.destroy()", "b.destroy()"))
+        result = self.invoke(valid, "check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_armed_cleanup_counts_as_last_use(self):
         source = """import std.collections.{Vec}
 import std.mem.{ArenaMgr, ByteSize}
