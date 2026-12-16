@@ -44,3 +44,20 @@ bash scripts/verify_manager_bootstrap.sh build
 ```
 
 入口核对构建目录和源码根，复用既有三阶段验证及链接审计，检查早期种子的公共单元分配，最后用 Stage-1 和 Stage-3 复验普通包与编译器路径。失败时以首次失败的构建、诊断或断言为准，不能替换成另一个版本的编译器来宣布这次验收通过。
+
+### 2026-12-16 原生验收结果
+
+从 `dacb4b1f3` 的源码快照，在 macOS arm64、Debug、4 CGU 下运行上述脚本，退出码为 0。该工作分支面向 0.5.1，Stage-1 仍报告 0.5.0。本次未更改版本或默认工具链。
+
+| 检查 | 结果 |
+|---|---|
+| 编译器依赖边界 | 445 个模块，2651 条导入边，审计通过 |
+| 种子与自举 | UnsafeCell 的作用域、别名与分配失败探针通过。Stage-2、Stage-3 的 KIR、对象归档、可执行文件分别逐字节相同。两份程序和链接响应文件通过 Stage-0 排除审计 |
+| Stage-1 | 116 项测试、82 个子用例通过，包括 KIR 解析器、所有权移交、跨域迁移及泛型来源 |
+| Stage-3 | 重跑目录一致性与循环存活期 10 项通过。该组与 Stage-1 有重叠 |
+| UI 消费者 | keel-ui 的 da37158 用同一 Stage-1 执行 run --sanitize=mem --verify-llvm，controller_entity_store、subscription_owner_rollback、drawn_component_lifecycle、async_badge 均退出 0。Reactor 仍有实验性警告 |
+| 原生进程 | tests/tooling/probe_cli_leaks.py 的 11 项退出扫描各为 0 泄漏、0 字节。未开启 --self-link，不涵盖常驻服务增长、工作子进程或可达缓存 |
+
+两份自举可执行文件的 SHA-256 均为 `2e8f607c4ec52a6c6c0f92f20a9b26c074c5103a951cbace6bff650085840466`。该值只标识本次产物。
+
+循环检查需区分每轮新建的 Arena 和写到外层变量的旧别名。直接赋值与 Some 包装后跨轮读取已退役对象均须报 E0707，读取前整体覆盖则允许。这里验证了整变量赋值的代表路径，未穷尽嵌套字段写入和任意控制流。目录对照覆盖借用和 Manager 来源。加载器仍按分发路径识别部分历史效果声明，不能据此推断所有效果语法已经统一。平台相关移植仍需各目标原生验证。
