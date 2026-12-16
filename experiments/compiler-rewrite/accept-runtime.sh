@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 dest=$(mktemp -d "$PWD/build/v051-runtime.XXXXXXXX")
 echo "Scheduler evidence in $dest"
-for src in runtime/coro/tests/stackless_affinity.c runtime/sched/tests/permit_close.c tests/rt_c99/test_stackless_coro.c; do
+for src in runtime/coro/tests/stackless_affinity.c runtime/sched/tests/permit_close.c runtime/sched/tests/cleanup_drain.c tests/rt_c99/test_stackless_coro.c; do
     "${CC:-cc}" -std=c11 -pthread -Wall -Wextra -Werror -Iruntime/abi/include \
         "$src" build/{libkeel_rt,libkova_rt_core,libkeel_rt,libkeel_crypto_rt}.a \
         -o "$dest/$(basename "$src" .c)"
@@ -17,6 +17,7 @@ import sys
 dest = Path(sys.argv[1])
 for test, args, timeout in (
     ("permit_close", [], 90),
+    ("cleanup_drain", [], 90),
     ("stackless_affinity", [], 90),
     ("test_stackless_coro", [], 90),
     ("test_stackless_coro", [Path("build/kova").resolve(),

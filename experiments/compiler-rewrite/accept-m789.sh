@@ -8,6 +8,7 @@ dest=$(mktemp -d "$PWD/build/v051-m789.XXXXXXXX")
 echo "M7 through M9 evidence in $dest"
 python3 tests/v051_carriers/test_trace.py
 python3 tests/v051_carriers/run.py "$KOVA_BIN" --report "$dest/carriers"
+python3 tests/v051_carriers/check_cleanup.py "$KOVA_BIN" --report "$dest/cleanup"
 python3 tests/v051_owner/run.py "$KOVA_BIN" --report "$dest/owner.json"
 python3 tests/v051_baseline/dyn_ownership.py "$KOVA_BIN"
 python3 -m pytest -q \
@@ -15,9 +16,14 @@ python3 -m pytest -q \
     tests/cli/test_v051_quota_transfer.py tests/cli/test_m7_spawn_transfer.py \
     tests/cli/test_v051_dyn_clients.py tests/cli/test_entity_incarnation.py \
     tests/cli/test_pattern_view_return.py tests/cli/test_entity_short_lease.py \
-    tests/cli/test_generic_callback_context.py
+    tests/cli/test_task_loan_sets.py tests/cli/test_scoped_task_writes.py \
+    tests/cli/test_cleanup_drain.py tests/cli/test_dyn_frame_cleanup.py \
+    tests/cli/test_v051_instance_linkage.py tests/cli/test_generic_callback_context.py
 "$KOVA_BIN" test tests/conformance/rt_task_scope_permit_p0.kova
 "$KOVA_BIN" test tests/conformance/task_local_pump.kova
+"$KOVA_BIN" test tests/conformance/task_cleanup_drain.kova
+"$KOVA_BIN" test tests/conformance/pir_scoped_reads.kova
+"$KOVA_BIN" test tests/conformance/pir_read_relay.kova
 "$KOVA_BIN" build tests/stage1_conformance/v051_frame_contract.kova --verify-llvm -o "$dest/frame"
 status=0
 "$dest/frame" || status=$?
