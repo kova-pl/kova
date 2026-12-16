@@ -91,14 +91,19 @@ class RewriteKovaDepfileTests(unittest.TestCase):
         staged = self.work / "sources"
         # Re-staging must remove stale copies from an earlier full distribution.
         (staged / "std").mkdir(parents=True)
+        # Exercise a dotted selective import independently of whichever
+        # modules the production harness currently uses.
+        probe = self.work / "nested_import.kova"
+        probe.write_text("package kova_stage1\nimport opt.input_discovery_index.{InputFileStamp}\n")
+        fixtures = (*FIXTURES, probe)
         subprocess.run(
-            [sys.executable, "-B", HARNESS, "--checkout-imports", staged, *FIXTURES],
+            [sys.executable, "-B", HARNESS, "--checkout-imports", staged, *fixtures],
             check=True, capture_output=True, text=True, timeout=300,
         )
         sources = staged / "compiler"
         self.assertEqual(list(staged.iterdir()), [sources])
         self.assertEqual({path.name for path in sources.iterdir()},
-                         {"kova_s1.kova", *(fixture.name for fixture in FIXTURES)})
+                         {"kova_s1.kova", *(fixture.name for fixture in fixtures)})
         compiler = (sources / "kova_s1.kova").read_text(encoding="utf-8")
         self.assertNotIn("\nfn main() -> i64 {", compiler)
         self.assertIn("import stage1.kova_s1_frontend\n", compiler)
@@ -107,7 +112,9 @@ class RewriteKovaDepfileTests(unittest.TestCase):
         harness = (sources / FIXTURES[0].name).read_text(encoding="utf-8")
         self.assertIn("import kova_s1\n", harness)
         self.assertIn("import cgu_codegen_probe\n", harness)
-        self.assertIn("import stage1.opt.input_discovery_index.{InputFileStamp}", harness)
+        self.assertIn("import stage1.opt.input_discovery_index.{InputFileStamp}",
+                      (sources / probe.name).read_text(encoding="utf-8"))
+        self.assertFalse(compiler.rstrip().splitlines()[-1].startswith("@"))
         self.assertIn("import std.collections.{HashMap, Vec}", harness)
         self.assertIn("\nfn main() -> i64 {", (ROOT / "compiler/kova_s1.kova").read_text(encoding="utf-8"))
 
