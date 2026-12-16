@@ -163,6 +163,7 @@ fn lis_plan_root(functions: DomainVec[LisFunction], plan: LisPlan, root: i64, re
                     None => { continue },
                 }
                 let name = call.callee
+                if name == "" && call.synchronous_dyn { continue }
                 if name == "" { return Err("indirect call in `" + fnc.name + "` has unknown suspension") }
                 if (suspended && name == "keel_cleanup_push") || lis_unsupported(name, wasm) {
                     return Err("blocking callee `" + name + "` requires stackful fallback")
@@ -713,7 +714,7 @@ fn lis_assembly_function(line: String, defined: bool, wasm_entry: bool,
         result_layout: if name.name == "keel_fn_main" { result_layout } else { None } })
 }
 
-fn lis_assembly_instruction(line: String, return_type: String) -> LisInst {
+fn lis_assembly_instruction(line: String, return_type: String, verified_records: bool) -> LisInst {
     let text = lis_strip_debug(line)
     let mut assign = -1
     if starts_with(text, "%") { assign = find_byte_offset(text, " = ", lis_read_name(text, 1).end) ?? -1 }
@@ -738,7 +739,12 @@ fn lis_assembly_instruction(line: String, return_type: String) -> LisInst {
             trampoline: trampoline, text: line })
     }
     if starts_with(rhs, "call ") || starts_with(rhs, "tail call ") {
-        return LisInst.Call(LisCall { callee: "", args: DomainVec[LisValue].new(), result: result,
+        // Only the internal verified PIR -> record pipeline can carry
+        // this proof. Raw assembly or a marker in a string is insufficient.
+        let suffix = ") \"keel.dyn_sync\""
+        let start = byte_len(rhs) - byte_len(suffix)
+        let known = verified_records && start > 0 && byte_slice(rhs, start, byte_len(rhs)) == suffix
+        return LisInst.Call(LisCall { callee: "", synchronous_dyn: known, args: DomainVec[LisValue].new(), result: result,
             trampoline: "", text: line })
     }
     return LisInst.Raw(line)
