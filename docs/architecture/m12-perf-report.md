@@ -69,7 +69,8 @@
 | Stage | Status | Commit | Summary |
 |---|---|---|---|
 | M12.1a | Done | `c966a10d7` |
-| M12.1b | Done | (this commit) | Memoized snapshot-scoped `BmetaBodyIndex` span/dep digests (-96.9% scans & source hashes, 0 parity drift). | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |
+| M12.1b | Done | `1daa8cc66` |
+| M12.2 | Done | (this commit) | Added typed in-memory query loop for constant & layout providers (`KpirReadCapture`), separate read-suppression stack, bounded eviction, `KOVA_QUERY_STATS=1`, `KOVA_QUERY_VERIFY_PARITY=1`, `KOVA_QUERY_CACHE=0`. | Memoized snapshot-scoped `BmetaBodyIndex` span/dep digests (-96.9% scans & source hashes, 0 parity drift). | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |
 
 
 ### M12.1b Results — Snapshot-Scoped `BmetaBodyIndex` Digest Memoization
@@ -81,3 +82,23 @@
 |---|---:|---:|---:|---:|
 | C_debug | 2862.4 -> 2624.1 | 1327.4 -> 1406.3 | 1473.2 -> 1537.3 | 0.0 -> 0.0 |
 | C_release | 2852.2 -> 2776.2 | 1210.0 -> 1231.1 | 1339.4 -> 1414.6 | 0.0 -> 0.0 |
+
+### M12.2 Results — Minimal Query Loop (`KpirReadCapture`)
+- **Dual-compute parity**: `KOVA_QUERY_VERIFY_PARITY=1` passed with 0 mismatches on Workloads A & C.
+- **Regression tests**: `tests/cli/test_kpir_replay.py` and `tests/cli/test_kpir_hotpatch_invalidation.py` all passed.
+```json
+{
+  "A": {
+    "rc": 0,
+    "lines": [
+      "[query-stats] queries=0 hits=0 misses=0 computes=0 edge_dedups=0 evictions=0 parity_checks=0"
+    ]
+  },
+  "C": {
+    "rc": 0,
+    "lines": [
+      "[query-stats] queries=6528 hits=1152 misses=768 computes=768 edge_dedups=4608 evictions=0 parity_checks=1152"
+    ]
+  }
+}
+```
