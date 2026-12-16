@@ -67,6 +67,24 @@ class ObjectOwnership(unittest.TestCase):
                         linked = t.invoke(self.nm, t.exe).stdout
                         self.assertEqual(sum(row.endswith(symbol) for row in linked.splitlines()), 1)
 
+    def test_unqualified_metadata_distinguishes_native_from_c_entries(self):
+        t = self.t
+        t.provider.write_text('package provider\npub fn answer() -> i64 { return 40 }\n'
+                              'pub extern "C" fn extra() -> i64\n')
+        t.client.write_text('package client\nimport provider.{answer, extra}\n'
+                            'fn main() -> i64 { return answer() + unsafe { extra() } }\n')
+        bridge = t.root / "bridge.kova"
+        bridge.write_text('@export("extra")\nfn exported_extra() -> i64 { return 2 }\n')
+        host, obj, kir = t.root / "host.o", t.root / "provider.o", t.root / "consumer.kir"
+        t.invoke(dyn.KOVA, "build", bridge, "--emit-obj", "-o", host)
+        t.invoke(dyn.KOVA, "build", t.provider, "--emit-obj", "-o", obj)
+        t.metadata.write_text(t.invoke(dyn.KOVA, "check", t.provider, "--emit-bmeta").stdout)
+        t.provider.unlink()
+        t.native([], f"--link-lib={obj}", f"--link-lib={host}", f"--emit-kir={kir}")
+        lines = kir.read_text().splitlines()
+        self.assertIn("IMPORT answer i64", lines)
+        self.assertIn("EXT extra i64", lines)
+
     def test_conflicting_public_definition_is_not_coalesced(self):
         t = self.t
         args = []
