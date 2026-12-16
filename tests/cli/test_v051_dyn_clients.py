@@ -403,6 +403,35 @@ class DynClients(unittest.TestCase):
         self.assertRegex(key, r"^[0-9a-f]{16}$")
         return key
 
+    def test_recursive_vec_metadata_terminates_with_matching_import_key(self):
+        # The Vec argument reaches Component again, without recursively
+        # expanding the physical element storage in the parent.
+        provider = """package provider
+import std.collections.{Vec}
+pub trait Renderer {
+    fn draw(self) -> i64
+}
+pub struct Component {
+    pub renderer: dyn Renderer,
+    pub children: Vec[Component],
+}
+pub fn draw(component: Component) -> i64 { return component.renderer.draw() }
+"""
+        self.client.write_text("""package client
+import std.collections.{Vec}
+import provider.{Component, Renderer, draw}
+pub fn relay() -> i64 { return 0 }
+""")
+        keys = []
+        for text in (provider, provider.replace("fn draw(self)", "@no_suspend\n    fn draw(self)")):
+            self.provider.write_text(text)
+            keys.append(self.entry_key(self.provider, "draw"))
+            self.metadata.write_text(self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout)
+            self.provider.unlink()
+            self.assertEqual(keys[-1], self.entry_key(self.client, "draw"))
+            self.metadata.unlink()
+        self.assertNotEqual(keys[0], keys[1])
+
     def test_associated_output_graph_includes_nested_slots(self):
         # No concrete implementation is visible while publishing the ABI.
         for ty in ("dyn Leaf", "Cell", "Option[dyn Leaf]"):
