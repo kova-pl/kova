@@ -124,3 +124,8 @@ def test_no_partition_authority(tmp_path, old, new):
     if "let from" in new:
         text = text.replace("[0..2]", "[from..2]")
     rejected(tmp_path, text)
+
+
+def test_while_condition_cannot_resubmit_same_loan(tmp_path):
+    text = FIELD.replace("assert(group.spawn", "while group.spawn").replace("}).is_ok())", "}).is_ok() { continue }")
+    rejected(tmp_path, text)

@@ -4790,6 +4790,8 @@ fn parse_defer_stmt(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     if depth > 0 && lint_state_of(report_scope).perf_lint_sites != 0 {
         state_set_perf_lint_condition(report_scope, current_suspend_scope(body_frame_of(frame_scope)))
     }
+    // A deferred callback registered in a loop can submit once per turn.
+    let repeated = exclusive_repeat(frame_scope, depth > 0 || closure_frame_of(frame_scope).loan.exclusive_repeated)
     state_set_loop_depth(frame_scope, 0)
     state_set_return_ty(frame_scope, -2)
     if native {
@@ -4825,6 +4827,7 @@ fn parse_defer_stmt(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     if lint_flow_active(frame_scope, report_scope) { let _site = lint_flow_event(frame_scope, LINT_FLOW_REGISTER, cleanup, origin) }
     state_set_return_ty(frame_scope, return_ty)
     state_set_loop_depth(frame_scope, depth)
+    let _restore_repeat = exclusive_repeat(frame_scope, repeated)
     state_set_perf_lint_condition(report_scope, perf_condition)
     if native {
         let buffer = form_builder_of(emit_scope).kir_buf
@@ -4921,7 +4924,11 @@ fn parse_annotated_stmt(input_scope: InputScope, decl_scope: DeclScope, frame_sc
         let perf = lint_state_of(report_scope).perf_lint_sites != 0
         let prior_condition = lint_state_of(report_scope).perf_lint_condition
         if perf { state_set_perf_lint_condition(report_scope, current_suspend_scope(body_frame_of(frame_scope))) }
+        // The condition can resubmit a child before any drain even though
+        // break/continue are not legal yet. Keep the ordinary loop depth.
+        let repeated = exclusive_repeat(frame_scope, true)
         let cond = parse_condition(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, cond_pos, "while condition")
+        let _restore = exclusive_repeat(frame_scope, repeated)
         if perf { state_set_perf_lint_condition(report_scope, prior_condition) }
         let prelude: String = end_capture(emit_scope, previous)
         let exit: i64 = flow_split(frame_scope, report_scope, cond)
