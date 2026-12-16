@@ -581,6 +581,59 @@ static void test_stackless_task_local_snapshot(void) {
     keel_sl_sched_destroy(sched);
 }
 
+typedef struct {
+    keel_sl_sched_t* target;
+    keel_cancel_state_t* inherited;
+    int visits;
+} cancel_snapshot;
+
+static void* check_snapshot(void* arg) {
+    cancel_snapshot* probe = arg;
+    require(keel_cancel_current() == probe->inherited, "lost inherited cancellation");
+    require(keel_task_is_cancelled(), "lost cancellation after parent destruction");
+    ++probe->visits;
+    return NULL;
+}
+
+static int submit_snapshot(keel_cancel_state_t* cancel, void* arg, int64_t* out) {
+    cancel_snapshot* probe = arg;
+    probe->inherited = cancel;
+    require(keel_sl_sched_spawn(probe->target, check_snapshot, probe) == KEEL_SPAWN_OK,
+            "submit snapshot");
+    *out = 0;
+    return 0;
+}
+
+static int drive_snapshot(keel_cancel_state_t* cancel, void* arg, int64_t* out) {
+    cancel_snapshot* probe = arg;
+    require(keel_cancel_current() == cancel && !keel_task_is_cancelled(), "bad driver scope");
+    require(keel_sl_sched_wait_idle(probe->target, 0), "drain snapshot task");
+    require(keel_cancel_current() == cancel && !keel_task_is_cancelled(), "polluted driver scope");
+    *out = 0;
+    return 0;
+}
+
+static void test_stackless_cancel_snapshot(void) {
+    keel_local_sched_t* scheduler = keel_local_sched_create(2);
+    cancel_snapshot probe = {.target = keel_sl_sched_create_local(1)};
+    require(scheduler && probe.target, "cancel snapshot setup");
+    keel_vscope_t* parent = keel_vscope_create_local(scheduler, NULL, 0);
+    require(parent && keel_vscope_spawn(parent, submit_snapshot, &probe) == KEEL_SPAWN_OK,
+            "submit snapshot parent");
+    require(keel_local_sched_wait_idle(scheduler, 0), "wait for snapshot submit");
+    keel_vscope_cancel(parent);
+    keel_vscope_destroy(parent);
+    // Run the pending task under a distinct, still live ambient scope.
+    keel_vscope_t* driver = keel_vscope_create_local(scheduler, NULL, 0);
+    require(driver && keel_vscope_spawn(driver, drive_snapshot, &probe) == KEEL_SPAWN_OK,
+            "submit snapshot driver");
+    require(keel_local_sched_wait_idle(scheduler, 0), "wait for snapshot driver");
+    require(probe.visits == 1 && !keel_vscope_join(driver), "snapshot drain");
+    keel_vscope_destroy(driver);
+    keel_sl_sched_destroy(probe.target);
+    keel_local_sched_destroy(scheduler);
+}
+
 static void test_negative_sleep_status(void) {
     require(keel_sl_sleep_try(-1) == KEEL_IO_OTHER,
             "negative sleep try must return KEEL_IO_OTHER");
@@ -1369,6 +1422,7 @@ int main(int argc, char** argv) {
     test_scheduler_destroy_drains_ready_and_timer_tasks();
     test_scheduler_destroy_cancels_channel_wait();
     test_stackless_task_local_snapshot();
+    test_stackless_cancel_snapshot();
     test_negative_sleep_status();
     test_manager_destroy_drains_native_tasks();
     test_scheduler_sleep_boundaries();
