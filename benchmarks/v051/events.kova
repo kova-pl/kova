@@ -1,0 +1,73 @@
+package v051.events
+
+import x.ui.owner.{Controller}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+extern "C" fn keel_perf_counters_reset()
+extern "C" fn keel_coro_yield()
+extern "C" fn keel_sl_stats_spawned() -> i64
+extern "C" fn bench_emit(kind: i64, elapsed_ns: i64, count: i64, checksum: i64)
+
+pub trait Step: NoDrop {
+    @no_suspend
+    fn apply(self, n: i64) -> i64
+}
+
+struct Increment { amount: i64 }
+impl Step for Increment {
+    @no_suspend
+    fn apply(self, n: i64) -> i64 { return n + self.amount }
+}
+
+fn dispatch(step: dyn Step) {
+    let mut sum = 0
+    unsafe { keel_perf_counters_reset() }
+    let start = monotonic_now_ns()
+    for _i in 0..20000 { sum = step.apply(sum) }
+    let elapsed = monotonic_now_ns() - start
+    assert_eq(sum, 20000)
+    unsafe { bench_emit(1, elapsed, 20000, sum) }
+}
+
+fn events(workers: TaskMgr) {
+    let mut ui = Controller[i64].new(1)
+    defer ui.drop()
+    let Some(id) = ui.mount(workers, 0) else { assert(false); return }
+    unsafe { keel_perf_counters_reset() }
+    let start = monotonic_now_ns()
+    for _i in 0..512 {
+        assert(ui.dispatch(id, |controller, n| { return n + 1 }))
+    }
+    let elapsed = monotonic_now_ns() - start
+    let value = ui.snapshot(id) ?? -1
+    assert_eq(value, 512)
+    unsafe { bench_emit(2, elapsed, 512, value) }
+    assert(ui.close(id))
+    assert_eq(ui.pump(1, |n: i64| -> bool { return true }), 1)
+}
+
+fn schedule(workers: TaskMgr) {
+    let before = unsafe { keel_sl_stats_spawned() }
+    let completed = workers.completed()
+    unsafe { keel_perf_counters_reset() }
+    let start = monotonic_now_ns()
+    for i in 0..128 {
+        assert(workers.spawn(move || { unsafe { keel_coro_yield() }; assert(i >= 0) }).is_ok())
+        assert_eq(workers.pump(2), 2)
+    }
+    let elapsed = monotonic_now_ns() - start
+    let count = workers.completed() - completed
+    assert_eq(count, 128)
+    assert_eq(unsafe { keel_sl_stats_spawned() } - before, 128)
+    unsafe { bench_emit(3, elapsed, 128, count) }
+}
+
+fn main() -> i64 {
+    let workers = TaskMgr.local(4)
+    defer workers.destroy()
+    let step: dyn Step = Increment { amount: 1 }
+    dispatch(step)
+    events(workers)
+    schedule(workers)
+    return 42
+}
