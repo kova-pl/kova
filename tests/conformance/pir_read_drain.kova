@@ -1,0 +1,50 @@
+package tests.conformance.pir_read_drain
+
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainSet}
+import stage1.llvm_kir_parse.{lkp_with_body_source}
+import stage1.pir.lkp_to_pir.{PirVerification, PirBuildMode, lkp_pir_build_source_with_mode}
+import stage1.pir.pir_borrow_verify.{pir_verify_semantics}
+import stage1.pir.pir_verify_scc.{PirEffectContract}
+import stage1.pir.pir_model.{PirModule, PirError}
+
+// Binding the symbol alone must not cover another use of the same callback.
+fn sample(extra: String) -> Result[PirModule, PirError] {
+    let callback = "(closure:((i64)):(i64))"
+    let code = "KIR 2\nEXT keel_coro_yield void\nSTRUCT Env view:slice:i64\n" +
+        "FN body i64 environment:ref:struct:Env child:i64\nRET (var child)\nENDFN\n" +
+        "FN drain i64 manager:i64 limit:i64 cb:" + callback + "\nRET (var manager)\nENDFN\n" +
+        "FN worker i64 a:slice:i64\nEXPR (call keel_coro_yield)\n" +
+        "LET f " + callback + " (CLOSURE " + callback + " body (new (struct Env view=(var a))))\n" +
+        extra + "RET (call drain (scalar i64 0) (scalar i64 1) (var f))\nENDFN\n"
+    let views = DomainSet[String].create()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer { views.drop(); contracts.drop() }
+    let result = lkp_with_body_source[PirModule](code, None, |source| {
+        let (pir, verdict) = try lkp_pir_build_source_with_mode(source, "", views, contracts, None, PirBuildMode.VerifyOnly)
+        if let PirVerification.Borrow(_) = verdict { return Ok(pir) }
+        pir.destroy()
+        return Err("unprotected slice survived suspension")
+    }) catch { return Err(PirError.InvalidRecord) }
+    return Ok(result)
+}
+
+@test
+fn require_a_unique_scope_callback_use() -> Result[void, PirError] {
+    let pir = try sample("")
+    defer pir.destroy()
+    let contracts = DomainVec[PirEffectContract].new()
+    defer contracts.drop()
+    contracts.push(PirEffectContract { symbol: "worker", loan_binding: "a.0", loan_owner: 1, loan_scope: 2, loan_submission: 3 })
+    assert((try pir_verify_semantics(pir, contracts)).is_some())
+    contracts.push(PirEffectContract { symbol: "worker", drain_entry: "body", drain_callee: "drain" })
+    assert((try pir_verify_semantics(pir, contracts)).is_none())
+    let alias = try sample("EXPR (call drain (scalar i64 0) (scalar i64 1) (var f))\n")
+    defer alias.destroy()
+    assert((try pir_verify_semantics(alias, contracts)).is_some())
+    let _entry = contracts.set(1, PirEffectContract { symbol: "worker", drain_entry: "other", drain_callee: "drain" })
+    assert((try pir_verify_semantics(pir, contracts)).is_some())
+    let _call = contracts.set(1, PirEffectContract { symbol: "worker", drain_entry: "body", drain_callee: "other" })
+    assert((try pir_verify_semantics(pir, contracts)).is_some())
+    return Ok(void)
+}
