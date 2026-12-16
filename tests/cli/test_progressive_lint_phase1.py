@@ -520,12 +520,17 @@ fn main() -> i64 {{
                 if let Some(checked) = ArenaMgr.try_unbounded() {
                     checked.destroy()
                 }
+                let shared_limit = ArenaMgr.unbounded_budget()
+                let another = ArenaMgr.new(shared_limit)
+                defer another.destroy()
+                let _finite = ArenaMgr.scoped(ByteSize.b(4096), || -> i64 { return 1 })
+                let _unbounded = ArenaMgr.scoped(ByteSize.b(9223372036854775807), || -> i64 { return 1 })
             }
         """)
         report = self.lint(path, "--preset=agent", "--no-baseline", status=1)
         self.assertEqual(report["errors"], [])
         warnings = [w for w in report["warnings"] if w["code"] == "W1210"]
-        self.assertEqual([w["line"] for w in warnings], [7, 9, 11, 14, 16, 18, 20, 26, 28])
+        self.assertEqual([w["line"] for w in warnings], [7, 9, 11, 14, 16, 18, 20, 26, 28, 31, 35])
         self.assertTrue(all(w["denied"] for w in warnings))
 
     def test_agent_rules_and_safe_widening_fix(self):
