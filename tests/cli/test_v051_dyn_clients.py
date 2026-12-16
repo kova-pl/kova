@@ -285,13 +285,19 @@ class DynClients(unittest.TestCase):
         for ty, wrap, use, decl in (
             (f"Option[{dyn}]", "Some(move value)", "match envelope { Some(x) => evaluate(x), None => 0 }", ""),
             (f"Result[{dyn}, i64]", "Ok(move value)", "match envelope { Ok(x) => evaluate(x), Err(_) => 0 }", ""),
+            (f"Option[Result[{dyn}, i64]]", "Some(Ok(move value))",
+             "match envelope { Some(row) => match row { Ok(x) => evaluate(x), Err(_) => 0 }, None => 1 }", ""),
+            (f"Envelope[{dyn}]", f"Envelope[{dyn}] {{ value: move value }}", "evaluate(envelope.value)",
+             "pub struct Envelope[T] { pub value: T }"),
+            ("Envelope", "Envelope { value: move value, next: None }", "evaluate(envelope.value)",
+             f"pub struct Envelope {{ pub value: {dyn}, pub next: Option[*const Envelope] }}"),
             ("Envelope", "Envelope { value: move value }", "evaluate(envelope.value)",
              f"pub struct Envelope {{ pub value: {dyn} }}"),
             ("Envelope", "Envelope.Wrapped(move value)",
              "match envelope { Envelope.Wrapped(x) => evaluate(x), Envelope.Missing => 0 }",
              f"pub enum Envelope {{ Wrapped({dyn}), Missing }}"),
         ):
-            with self.subTest(ty=ty):
+            with self.subTest(ty=ty, decl=decl):
                 def nested(source):
                     before, expression = source.split(f"pub fn make() -> {dyn} {{\n    return ")
                     return (before + decl + f"\npub fn make() -> {ty} {{\n    let value: {dyn} = "
@@ -349,6 +355,7 @@ class DynClients(unittest.TestCase):
             *((source, None) for source in incompatible),
             (wide.replace("pub left: i64, pub right: i64", "pub right: i64, pub left: i64"), None),
             (wide.replace("trait Source {", "trait Source: NoDrop {"), None),
+            (wide.replace("pub struct Pair {", "@thread_bound\npub struct Pair {"), None),
             (wide.replace("fn tag(self)", "@no_suspend\n    fn tag(self)"), None),
         ):
             self.provider.write_text(source)
@@ -362,6 +369,63 @@ class DynClients(unittest.TestCase):
             else:
                 self.invoke(*link)
                 self.assertEqual(self.invoke(self.exe, expected=42).stdout.splitlines(), [expected])
+
+    def entry_key(self, path, name="make"):
+        kir = self.root / "object.kir"
+        self.invoke(KOVA, "build", path, "--emit-obj", "--verify-llvm", f"--emit-kir={kir}",
+                    "-o", self.root / (path.stem + ".o"))
+        prefix = f"ATTR fn {name} dyn_abi "
+        [key] = [line.removeprefix(prefix) for line in kir.read_text().splitlines()
+                 if line.startswith(prefix)]
+        self.assertRegex(key, r"^[0-9a-f]{16}$")
+        return key
+
+    def test_associated_output_graph_includes_nested_slots(self):
+        # No concrete implementation is visible while publishing the ABI.
+        for ty in ("dyn Leaf", "Cell", "Option[dyn Leaf]"):
+            with self.subTest(ty=ty):
+                source = f"""package provider
+pub trait Leaf {{
+    fn get(self) -> i64
+}}
+pub struct Cell {{ pub inner: dyn Leaf }}
+pub trait Tree {{
+    type Item;
+    fn read(self) -> Self.Item
+}}
+pub fn enter(value: dyn Tree[Item = {ty}]) -> i64 {{ return 42 }}
+"""
+                self.provider.write_text(source)
+                before = self.entry_key(self.provider, "enter")
+                self.provider.write_text(source.replace("fn get", "@no_suspend\n    fn get"))
+                self.assertNotEqual(before, self.entry_key(self.provider, "enter"))
+
+    def test_vec_graph_reuses_private_layout_and_invalidates_slot_changes(self):
+        dyn = "dyn Source[Item = Pair]"
+        def provider(source):
+            before, expr = source.split(f"pub fn make() -> {dyn} {{\n    return ")
+            return (before.replace("package provider", "package provider\nimport std.collections.{Vec}") +
+                    f"@io\npub fn make() -> Vec[{dyn}] {{\n    let value: {dyn} = " + expr.split("\n")[0] +
+                    f"\n    let mut items = Vec[{dyn}].new()\n    items.push(move value)\n    return items\n}}\n")
+
+        client = CLIENT.replace("package client", "package client\nimport std.collections.{Vec}").replace(
+            "fn main()", "@io\nfn main()").replace("let value = make()",
+            "let mut values = make()\n    defer values.drop()\n    let value = values.remove(0)").replace(
+            "return evaluate(value)", "return match value { Some(x) => evaluate(x), None => 0 }")
+        self.client.write_text(client)
+        keys = []
+        for source, row in ((COMPACT, "1 40 2"), (WIDE, "2 17 25"),
+                            (WIDE.replace("fn tag(self)", "@no_suspend\n    fn tag(self)"), "2 17 25")):
+            self.provider.write_text(provider(source))
+            keys.append(self.entry_key(self.provider))
+            self.native([row])
+            self.assertEqual(self.client.read_text(), client)
+            self.metadata.write_text(self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout)
+            self.provider.unlink()
+            self.assertEqual(keys[-1], self.entry_key(self.client))
+            self.metadata.unlink()
+        self.assertEqual(keys[0], keys[1])
+        self.assertNotEqual(keys[1], keys[2])
 
     def test_changed_associated_type_invalidates_unchanged_client(self):
         self.provider.write_text(COMPACT)
