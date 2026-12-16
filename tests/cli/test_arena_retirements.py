@@ -93,11 +93,13 @@ fn main() {
 
 
 def test_wire_inspection_releases_command_storage(kova):
-    source = kova.source("wire.kova", "package sample\npub struct Shape { pub weight: i64 }\n")
+    padding = "x" * 131072
+    source = kova.source("wire.kova", f"package sample\n//{padding}\npub struct Shape {{ pub weight: i64 }}\n")
     stdout, charges, _ = measure(kova.directory, kova.executable,
                                  "inspect", "wire-shape", source, "--json")
     report = json.loads(stdout)
     assert report["kind"] == "wire-shape" and report["package"] == "sample"
     assert [item["name"] for item in report["types"]] == ["Shape"]
-    # In addition to runtime root and per-shape scratch, retire command storage.
-    assert len(charges) >= 3
+    # The source bytes must be charged to a retired domain. The number of
+    # helper domains varies with cache and host paths.
+    assert max(charges) >= len(padding)
