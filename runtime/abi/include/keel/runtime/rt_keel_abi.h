@@ -28,7 +28,12 @@ uint64_t keel_task_causal_take_admission(int64_t breaker_id);
 int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks);
 int64_t keel_vthread_local_create(int64_t max_tasks);
 /* Stop new admissions, without invalidating outstanding permits. The
- * owner must still resolve its permits before joining or destroying. */
+ * owner must still resolve its permits before joining or destroying.
+ * Manager IDs support concurrent close, admission and retirement. They
+ * cannot be cast to scheduler pointers. Scope, permit and other raw handles
+ * still require their original lifetimes and exclusive destruction.
+ * A self-join returns zero. Self-destroy is ignored and must be retried by
+ * an external owner. Local drains require the creating thread. */
 void keel_vthread_close(int64_t manager);
 void keel_vthread_destroy(int64_t manager);
 /* CPU callbacks use a separate bounded OS pool, borrow the caller's arena,

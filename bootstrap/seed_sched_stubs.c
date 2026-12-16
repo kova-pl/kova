@@ -156,6 +156,7 @@ int64_t keel_atomic_i64_fetch_add(keel_atomic_i64_t* cell, int64_t delta, keel_m
 
 /* The portable compiler uses stackful tasks. Resolve stackless references
  * from the native archives until Stage-1 produces the Kova scheduler. */
+bool kova_sl_runs_here(keel_sl_sched_t* sched) { (void)sched; return false; }
 keel_async_slab_t* kova_sl_current_slab(void) { return NULL; }
 keel_async_frame_hdr_t** keel_async_frame_slot(void) { return NULL; }
 keel_task_causal_slot_t* keel_stackless_causal_slot(void) { return NULL; }

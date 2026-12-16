@@ -60,6 +60,9 @@ extern "C" fn keel_local_sched_begin_drain(sched: usize)
 extern "C" fn kova_vthread_stackless_gate() -> usize
 extern "C" fn kova_vthread_stackful_stats(sched: usize, isolated: bool, out: usize)
 extern "C" fn kova_vthread_cpu_run(pool: usize, entry: usize, arg: i64) -> i32
+extern "C" fn kova_ws_runs_here(sched: usize) -> bool
+extern "C" fn kova_sl_runs_here(sched: usize) -> bool
+extern "C" fn kova_pal_active_offload() -> *mut usize
 extern "C" fn kova_sl_read_stats(sched: usize, out: usize, global: bool)
 extern "C" fn keel_os_mutex_lock(gate: usize)
 extern "C" fn keel_os_mutex_unlock(gate: usize)
@@ -299,9 +302,18 @@ fn manager_now() -> i64 {
 // not enter the other lane by joining its own manager. Only the owner can
 // reach the non-atomic draining flag.
 fn manager_can_drain(manager: usize) -> bool {
-    return manager_isolated(manager) ||
-        (manager_read[u64](manager, M_OWNER) == unsafe { kova_core_os_thread_id() } &&
-         !manager_read[bool](manager, M_DRAINING))
+    if !manager_isolated(manager) {
+        return manager_read[u64](manager, M_OWNER) == unsafe { kova_core_os_thread_id() } &&
+            !manager_read[bool](manager, M_DRAINING)
+    }
+    // Never ask a worker to join its own execution. Closing admission
+    // remains legal. An external owner can still drain and retire the ID.
+    let sl = manager_stackless(manager)
+    unsafe {
+        if kova_ws_runs_here(manager_sched(manager)) || (sl != 0 && kova_sl_runs_here(sl)) { return false }
+        let pool = *kova_pal_active_offload()
+        return pool == 0 || pool != atomic_load_usize(manager + M_CPU, .Acquire)
+    }
 }
 
 @export("keel_vthread_destroy")
@@ -328,7 +340,7 @@ fn manager_destroy(handle: i64) {
         }
         if manager_isolated(manager) { keel_ws_sched_destroy(manager_sched(manager)) }
         else { keel_local_sched_destroy(manager_sched(manager)) }
-        keel_offload_pool_destroy(manager_read[usize](manager, M_CPU))
+        keel_offload_pool_destroy(atomic_load_usize(manager + M_CPU, .Acquire))
         keel_os_mutex_destroy(manager_read[usize](manager, M_CPU_GATE))
         free(manager)
     }
@@ -396,12 +408,12 @@ fn manager_offload(handle: i64, entry: usize, arg: i64) -> i64 {
     unsafe {
         let gate = manager_read[usize](manager, M_CPU_GATE)
         keel_os_mutex_lock(gate)
-        let mut pool = manager_read[usize](manager, M_CPU)
+        let mut pool = atomic_load_usize(manager + M_CPU, .Acquire)
         if pool == 0 {
             let workers: usize = if manager_isolated(manager) { keel_ws_sched_num_workers(manager_sched(manager)) } else { 2 }
             let limit = manager_read[usize](manager, M_MAX_TASKS)
             pool = keel_offload_pool_create(workers, if limit == 0 { 64 } else { limit })
-            manager_write[usize](manager, M_CPU, pool)
+            atomic_store_usize(manager + M_CPU, pool, .Release)
         }
         keel_os_mutex_unlock(gate)
         if pool == 0 { return OVERLOADED }

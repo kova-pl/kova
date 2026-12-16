@@ -1468,6 +1468,10 @@ void keel_ws_sched_run_cleanup(keel_ws_sched_t* sched, uint8_t lane, keel_coro_f
         fn(arg);
 }
 
+bool kova_ws_runs_here(keel_ws_sched_t* sched) {
+    return sched && current_worker && current_worker->sched == &sched->ready;
+}
+
 bool keel_ws_sched_wait_idle(keel_ws_sched_t* sched, uint64_t deadline_ns) {
     if (!sched || (current_worker && current_worker->sched == &sched->ready)) return false;
     return kova_sched_admission_wait(&sched->ready.admission, deadline_ns) &&

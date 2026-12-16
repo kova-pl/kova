@@ -77,7 +77,40 @@ static void race(int workers, int mode) {
     keel_vthread_destroy(other);
 }
 
+// Reentrant join must not wait on the current worker. A rejected destroy
+// leaves the manager live so its external owner can finish the drain.
+static void reenter(void *arg) {
+    transfer *row = arg;
+    assert(!keel_vthread_join(row->manager, 0));
+    keel_vthread_destroy(row->manager);
+    atomic_fetch_add(&row->ran, 1);
+}
+
+static void *reenter_stackless(void *arg) {
+    reenter(arg);
+    return NULL;
+}
+
+static int64_t reenter_cpu(int64_t arg) {
+    reenter((void *)(intptr_t)arg);
+    return 0;
+}
+
+static void self_drain(void) {
+    transfer row = { .manager = keel_vthread_isolated_create(1, 2) };
+    assert(row.manager > 0);
+    assert(!keel_vthread_spawn_native(row.manager, reenter, &row));
+    assert(keel_vthread_join(row.manager, 0));
+    assert(!keel_vthread_spawn_stackless(row.manager, reenter_stackless, &row));
+    assert(keel_vthread_join(row.manager, 0));
+    assert(!keel_vthread_offload_cpu(row.manager, reenter_cpu, (int64_t)(intptr_t)&row));
+    assert(keel_vthread_join(row.manager, 0));
+    assert(atomic_load(&row.ran) == 3);
+    keel_vthread_destroy(row.manager);
+}
+
 int main(void) {
+    self_drain();
     for (int i = 0; i < 12; i++) {
         for (int mode = 0; mode < 6; mode++) {
             race(0, mode);
