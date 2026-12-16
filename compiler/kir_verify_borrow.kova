@@ -6,7 +6,8 @@ import stage1.pir.pir_semantic.{PirCheckSemantic}
 import pir_semantic_bridge
 import hir
 import thread_local_verify
-import stage1.pir.lkp_to_pir.{PirBuildMode, PirVerification, lkp_pir_build_source_checked}
+import stage1.pir.lkp_to_pir.{PirBuildMode, PirVerification, lkp_pir_build_source_checked, lkp_pir_build_source_replay}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.pir.pir_model.{PirModule}
 import stage1.pir.kpir_incremental.{KpirDeclarationRead}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_IO, PIR_EFFECT_SUSPEND, PirEffectContract}
@@ -117,11 +118,11 @@ fn stage1_pir_check_context(input_scope: InputScope, decl_scope: DeclScope, fram
 
 fn stage1_verify_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, source: LkpBodySource, fallback: String,
                              facts: Option[PirCheckContext]) -> Result[PirModule, String] {
-    return stage1_build_pir_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, source, fallback, facts, PirBuildMode.Publishable)
+    return stage1_build_pir_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, source, fallback, facts, PirBuildMode.Publishable, None)
 }
 
 fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, mut source: LkpBodySource, fallback: String,
-                            facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
+                            facts: Option[PirCheckContext], mode: PirBuildMode, replay: Option[DomainBytes]) -> Result[PirModule, String] {
     try verify_thread_local_addresses(report_scope, request_scope, source, fallback)
     let inputs = facts ?? stage1_pir_check_context(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
     defer {
@@ -147,7 +148,12 @@ fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame
         for name in inputs.disarmed_drop_flags { let _flag = disarmed.insert(name) }
         source.disarmed_drop_flags = Some(disarmed)
     }
-    let (pir, verification) = try lkp_pir_build_source_checked(source, fallback, views, inputs.contracts, reads, mode, inputs.semantic)
+    let built = if let Some(bytes) = replay {
+        lkp_pir_build_source_replay(source, fallback, views, inputs.contracts, reads, inputs.semantic, bytes)
+    } else {
+        lkp_pir_build_source_checked(source, fallback, views, inputs.contracts, reads, mode, inputs.semantic)
+    }
+    let (pir, verification) = try built
     if (build_plan_of(request_scope).trace_memory != 0) {
         if source.frontend_body_count(false) > 0 { stage_mem_mark(true, "frontend_typed_hir_to_pir") }
         if source.frontend_body_count(true) > 0 {
@@ -192,6 +198,6 @@ fn stage1_open_pir(input_scope: InputScope, decl_scope: DeclScope, frame_scope: 
                    facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
     let frontend = if let Some(check) = facts { check.frontend_bodies } else { st_hir_frontend_bodies(request_scope) }
     return lkp_with_frontend_body_source[PirModule](text, forms, frontend, |source: LkpBodySource| -> Result[PirModule, String] {
-        return stage1_build_pir_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, source, fallback, facts, mode)
+        return stage1_build_pir_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, source, fallback, facts, mode, None)
     })
 }
