@@ -19,7 +19,7 @@ import stage1.pir.pir_model.{
     PIR_NONE, PIR_SYMBOL, PIR_TYPE, PIR_LITERAL, PIR_VALUE, pir_empty_digest, pir_digest_eq,
 }
 import stage1.pir.pir_grammar.{
-    PIR_BLOCK, PIR_PARAM, PIR_CALL, PIR_SWITCH, PIR_AGGREGATE, PIR_JUMP, PIR_RETURN,
+    PIR_BLOCK, PIR_PARAM, PIR_CALL, PIR_ADD, PIR_LT, PIR_SWITCH, PIR_AGGREGATE, PIR_JUMP, PIR_RETURN,
 }
 import stage1.pir.pir_bytes.{pir_read_word}
 import stage1.pir.pir_hash.{pir_body_blake3}
@@ -657,5 +657,72 @@ fn detached_slice_flow_respects_cleanup_and_backedges() -> Result[void, PirError
     try check_slice_flow("IF (var flag)\n" + wait + "ELSE\n" + read + "ENDIF\n", false)
     try check_slice_flow("WHILE (var flag)\n" + read + wait + "ENDWHILE\n", true)
     try check_slice_flow("WHILE (var flag)\n" + read + wait + "BREAK\nENDWHILE\n", false)
+    return Ok(void)
+}
+
+// All replacements still satisfy the wire grammar. Only typed witnesses
+// distinguish the original order of same-typed values and valid block ids.
+fn reject_detached_mutation(pir: PirModule, contracts: DomainVec[PirEffectContract]) -> Result[void, PirError] {
+    try pir_validate(pir.read_pools())
+    assert(pir_verify_semantics(pir, contracts).is_err())
+    assert(!pir.is_publishable())
+    return Ok(void)
+}
+
+@test
+fn detached_binary_sources_preserve_operand_order() -> Result[void, PirError] {
+    let text = "KIR 2\nFN sample i64 x:i64 y:i64\n" +
+        "LET a i64 (bin + (var x) (var y))\nLET b i64 (bin - (var x) (var y))\n" +
+        "LET c i64 (bin * (var x) (var y))\nLET d i64 (bin / (var x) (var y))\n" +
+        "LET e bool (bin == (var x) (var y))\nLET f bool (bin < (var x) (var y))\nRET (var a)\nENDFN\n"
+    let module = try published_fixture(text)
+    let contracts = DomainVec[PirEffectContract].new()
+    defer { contracts.drop(); module.destroy() }
+    let mut pools = module.pools()
+    let mut tested = 0
+    for i in 0..pools.insts.len() {
+        let original = pools.insts.index_get(i)
+        if original.opcode < PIR_ADD || original.opcode > PIR_LT { continue }
+        let mut swapped = original
+        swapped.op0 = original.op1
+        swapped.op1 = original.op0
+        pools.insts.index_set(i, swapped)
+        try reject_detached_mutation(module, contracts)
+        pools.insts.index_set(i, original)
+        tested += 1
+    }
+    assert_eq(tested, 6)
+    assert((try pir_verify_semantics(module, contracts)).is_none())
+    return Ok(void)
+}
+
+@test
+fn detached_switch_binds_selector_patterns_destinations_and_edges() -> Result[void, PirError] {
+    let text = "KIR 2\nFN sample i64 x:i64 y:i64\n" +
+        "LET a i64 (bin + (var x) (var y))\nMATCH (var x)\n" +
+        "ARM int:0\nRET (var a)\nARM int:1\nRET (var y)\nDEFAULT\nRET (var x)\nENDMATCH\nENDFN\n"
+    let module = try published_fixture(text)
+    let contracts = DomainVec[PirEffectContract].new()
+    defer { contracts.drop(); module.destroy() }
+    let mut pools = module.pools()
+    let mut base = -1
+    let mut other: u32 = PIR_NONE
+    for row in pools.insts {
+        if row.opcode == PIR_SWITCH { base = builtin.to[i64](row.op0) }
+        if row.opcode == PIR_ADD { other = row.op1 }
+    }
+    if base < 0 || other == PIR_NONE { return Err(PirError.InvalidRecord) }
+    for i in 0..4 {
+        let keep = pools.extra_u32_pool.index_get(base + i)
+        let changed = if i == 0 { other } else { pools.extra_u32_pool.index_get(base + i + 2) }
+        pools.extra_u32_pool.index_set(base + i, changed)
+        try reject_detached_mutation(module, contracts)
+        pools.extra_u32_pool.index_set(base + i, keep)
+    }
+    let edge = pools.edges.index_get(0)
+    pools.edges.index_set(0, pools.edges.index_get(1))
+    try reject_detached_mutation(module, contracts)
+    pools.edges.index_set(0, edge)
+    assert((try pir_verify_semantics(module, contracts)).is_none())
     return Ok(void)
 }

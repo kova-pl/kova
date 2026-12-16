@@ -164,12 +164,42 @@ fn relation_block(mut c: RelationCursor, pools: PirReadPools, inst: PirInst, loc
     return relation_cleanups(mut c, pools, inst, first, end)
 }
 
+fn relation_edge(mut c: RelationCursor, pools: PirReadPools, pod: PirPod, index: i64,
+                 from: u32, target: u32) -> Result[void, PirError] {
+    if index >= builtin.to[i64](pod.edges_len) { return Err(PirError.InvalidRecord) }
+    let edge = pools.edges.index_get(builtin.to[i64](pod.edges_start) + index)
+    if edge.from_block != from || edge.to_block != target { return Err(PirError.InvalidRecord) }
+    return relation_expect(mut c, target)
+}
+
+fn relation_switch(mut c: RelationCursor, pools: PirReadPools, pod: PirPod,
+                   inst: PirInst, edge: i64) -> Result[i64, PirError] {
+    let from = try relation_next(mut c)
+    let selector = try relation_extra(pools, inst, 0)
+    try relation_source(mut c, pools, selector)
+    let arms = builtin.to[i64](try relation_next(mut c))
+    if 2 + 2 * arms != builtin.to[i64](inst.op1) { return Err(PirError.InvalidRecord) }
+    let base = builtin.to[i64](inst.op0)
+    for j in 0..arms {
+        let tag = try relation_extra(pools, inst, 2 + 2 * j)
+        if tag.kind != PIR_LITERAL || tag.hi != 8 || tag.type_id != selector.type_id { return Err(PirError.InvalidRecord) }
+        let bits = pools.content.read_word(builtin.to[i64](tag.lo), 8)
+        try relation_expect(mut c, builtin.truncate[u32](bits))
+        try relation_expect(mut c, builtin.truncate[u32](bits >> 32))
+        let target = pools.extra_u32_pool.index_get(base + 3 + 2 * j)
+        try relation_edge(mut c, pools, pod, edge + j, from, target)
+    }
+    try relation_edge(mut c, pools, pod, edge + arms, from, pools.extra_u32_pool.index_get(base + 1))
+    return Ok(edge + arms + 1)
+}
+
 fn relation_pod(mut c: RelationCursor, pools: PirReadPools, pod: PirPod) -> Result[void, PirError] {
     try relation_text(mut c, pools, pools.operands.index_get(builtin.to[i64](pod.symbol_id)))
     let nodes = builtin.to[i64](try relation_next(mut c))
     let blocks = builtin.to[i64](try relation_next(mut c))
     if nodes + 2 * blocks != builtin.to[i64](pod.insts_len) { return Err(PirError.InvalidRecord) }
     let start = builtin.to[i64](pod.insts_start)
+    let mut edge = 0
     for i in 0..nodes {
         let inst = pools.insts.index_get(start + i)
         try relation_expect(mut c, builtin.to[u32](inst.opcode))
@@ -181,15 +211,23 @@ fn relation_pod(mut c: RelationCursor, pools: PirReadPools, pod: PirPod) -> Resu
         } else if inst.opcode == PIR_AGGREGATE {
             try relation_expect(mut c, inst.op1)
             for j in 0..builtin.to[i64](inst.op1) { try relation_source(mut c, pools, try relation_extra(pools, inst, j)) }
-        } else if inst.opcode == PIR_BRANCH {
+        } else if inst.opcode >= PIR_ADD && inst.opcode <= PIR_LT {
             try relation_source(mut c, pools, pools.operands.index_get(builtin.to[i64](inst.op0)))
-            try relation_expect(mut c, inst.op1)
-            try relation_expect(mut c, inst.op2)
+            try relation_source(mut c, pools, pools.operands.index_get(builtin.to[i64](inst.op1)))
+        } else if inst.opcode == PIR_SWITCH {
+            edge = try relation_switch(mut c, pools, pod, inst, edge)
+        } else if inst.opcode == PIR_BRANCH {
+            let from = try relation_next(mut c)
+            try relation_source(mut c, pools, pools.operands.index_get(builtin.to[i64](inst.op0)))
+            try relation_edge(mut c, pools, pod, edge, from, inst.op1)
+            try relation_edge(mut c, pools, pod, edge + 1, from, inst.op2)
+            edge += 2
         } else if inst.opcode == PIR_RETURN {
             try relation_expect(mut c, if inst.op0 == PIR_NONE { 0 } else { 1 })
             if inst.op0 != PIR_NONE { try relation_source(mut c, pools, pools.operands.index_get(builtin.to[i64](inst.op0))) }
         }
     }
+    if edge != builtin.to[i64](pod.edges_len) { return Err(PirError.InvalidRecord) }
     for j in 0..blocks {
         let at = start + nodes + 2 * j
         let label = pools.insts.index_get(at)

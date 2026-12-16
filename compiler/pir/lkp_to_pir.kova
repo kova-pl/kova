@@ -874,7 +874,29 @@ fn lkpp_witness_cleanups(proof: PirRelations, body: LkpPirBody, cleanups: Domain
     return Ok(void)
 }
 
-fn lkpp_witness_node(proof: PirRelations, body: LkpPirBody, typed: HirLoweringNode,
+// Match witnesses follow source arm order. The wire format stores the
+// default target before the arms, while the CFG stores it last.
+fn lkpp_witness_switch(proof: PirRelations, body: LkpPirBody, form: HirMatchForm) -> Result[void, PirError] {
+    try lkpp_origin(proof, body, form.selector)
+    let last = form.operands.len() - 1
+    if last < form.arms_start { return Err(PirError.InvalidRecord) }
+    try lkpp_word(proof, try lkpp_id32(last - form.arms_start))
+    for i in form.arms_start..form.operands.len() {
+        let Some(arm) = lkpp_switch_target(body, form.operands.index_get(i).index) else { return Err(PirError.InvalidRecord) }
+        if i == last {
+            if arm.0.kind != "default" { return Err(PirError.InvalidRecord) }
+        } else {
+            if arm.0.kind == "default" { return Err(PirError.InvalidRecord) }
+            let bits = builtin.bitcast[u64](arm.0.tag)
+            try lkpp_word(proof, builtin.truncate[u32](bits))
+            try lkpp_word(proof, builtin.truncate[u32](bits >> 32))
+        }
+        try lkpp_word(proof, arm.1)
+    }
+    return Ok(void)
+}
+
+fn lkpp_witness_node(proof: PirRelations, body: LkpPirBody, id: i64, typed: HirLoweringNode,
                      opcode: u16, resolved: Option[String]) -> Result[void, PirError] {
     let node = typed.instruction
     let args = node.operands
@@ -883,6 +905,21 @@ fn lkpp_witness_node(proof: PirRelations, body: LkpPirBody, typed: HirLoweringNo
     try lkpp_word(proof, if node.type_id < 0 { PIR_NONE } else { try lkpp_type_id(node.type_id) })
     if opcode != PIR_CALL && opcode != PIR_CALL_RESOLVED {
         if !node.cleanups.is_empty() || op == "call" || op == "INVOKE" { return Err(PirError.InvalidRecord) }
+        if opcode >= PIR_ADD && opcode <= PIR_LT {
+            if op != "bin" || args.len() != 3 || lkp_pir_binary_name(opcode) != args.index_get(0).text {
+                return Err(PirError.InvalidRecord)
+            }
+            try lkpp_origin(proof, body, args.index_get(1).index)
+            return lkpp_origin(proof, body, args.index_get(2).index)
+        }
+        if opcode == PIR_SWITCH || opcode == PIR_BRANCH {
+            let from = body.statement_blocks.get(id) ?? { return Err(PirError.InvalidRecord) }
+            try lkpp_word(proof, from)
+        }
+        if opcode == PIR_SWITCH {
+            let HirLoweringKind.Match(form) = typed.kind else { return Err(PirError.InvalidRecord) }
+            return lkpp_witness_switch(proof, body, form)
+        }
         if opcode == PIR_BRANCH {
             try lkpp_origin(proof, body, args.index_get(0).index)
             for j in 1..3 {
@@ -1002,7 +1039,7 @@ fn lkpp_lower_function(mut builder: LkpPirBuilder, f: LkpFunc, pir: PirModule,
             row.opcode = PIR_CALL_RESOLVED
             row.op2 = try lkpp_callee(mut body.builder, name, false, builtin.truncate[u32](LKP_PIR_INDEX))
         }
-        try lkpp_witness_node(proof, body, typed, row.opcode, invokes.get(id))
+        try lkpp_witness_node(proof, body, id, typed, row.opcode, invokes.get(id))
         try lkpp_push(mut body.builder.pools.insts, row)
     }
     for b in 0..body.block_order.len() {
