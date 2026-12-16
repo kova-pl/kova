@@ -328,6 +328,7 @@ struct LspImport {
 }
 
 struct LspSemantic {
+    self_contained: bool,
     symbols: DomainVec[LspSymbol],
     references: DomainVec[LspReference],
     imports: DomainVec[LspImport],
@@ -429,7 +430,11 @@ fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scop
         lsp_snapshot_mount(mounts, mounted_files, project, symbol.file)
     }
     host_close_project(project)
-    return LspSemantic { symbols: symbols, references: references, imports: imports,
+    // A resolved-file list omits unsuccessful imports, alternative candidates,
+    // manifest changes and implicit modules. Only cache complete local analyses.
+    let local_only = project_root == "" && svec_len(files) == 1 && imports.is_empty() &&
+        error_count(report_scope) == 0
+    return LspSemantic { self_contained: local_only, symbols: symbols, references: references, imports: imports,
         tokens: tokens, diagnostics: diagnostics, lint_facts: lint_facts, mounts: mounts }
 }
 
@@ -1208,14 +1213,10 @@ fn lsp_first_line_length(source: String, offset: i64, width: i64) -> i64 {
 pub struct LspSemanticSlot {
     key: String,
     semantic: LspSemantic,
-    dep_paths: DomainVec[String],
-    dep_stamps: DomainVec[String],
 }
 
 pub fn lsp_semantic_slot_destroy(slot: LspSemanticSlot) {
     lsp_semantic_destroy(slot.semantic)
-    let paths = slot.dep_paths; paths.drop()
-    let stamps = slot.dep_stamps; stamps.drop()
 }
 
 fn lsp_semantic_cache_enabled() -> bool {
@@ -1236,46 +1237,6 @@ fn lsp_semantic_cache_key(path: String, documents: DomainVec[LspDocument]) -> St
             i64_text(byte_len(document.text)) + ":" + blake3_hex(document.text)
     }
     return blake3_hex(key)
-}
-
-fn lsp_file_stamp_key(path: String) -> Option[String] {
-    let stamp = hca_file_stamp(path) catch { return None }
-    return Some(i64_text(stamp.size) + ":" + i64_text(stamp.mtime_ns) + ":" + i64_text(stamp.ctime_ns))
-}
-
-fn lsp_semantic_deps_fresh(slot: LspSemanticSlot) -> bool {
-    for i in 0..slot.dep_paths.len() {
-        let Some(current) = lsp_file_stamp_key(slot.dep_paths.index_get(i)) else { return false }
-        if !str_eq(current, slot.dep_stamps.index_get(i)) { return false }
-    }
-    return true
-}
-
-fn lsp_semantic_collect_deps(path: String, semantic: LspSemantic, documents: DomainVec[LspDocument]) -> Option[(DomainVec[String], DomainVec[String])] {
-    let paths = DomainVec[String].new()
-    let stamps = DomainVec[String].new()
-    if !lsp_path_in_documents(path, documents) {
-        let Some(st) = lsp_file_stamp_key(path) else {
-            paths.drop(); stamps.drop(); return None
-        }
-        paths.push(copy_string(path))
-        stamps.push(st)
-    }
-    for imp in semantic.imports {
-        let target = imp.target
-        if target == "" || lsp_path_in_documents(target, documents) { continue }
-        let mut seen = false
-        for existing in paths {
-            if str_eq(existing, target) { seen = true; break }
-        }
-        if seen { continue }
-        let Some(st) = lsp_file_stamp_key(target) else {
-            paths.drop(); stamps.drop(); return None
-        }
-        paths.push(copy_string(target))
-        stamps.push(st)
-    }
-    return Some((paths, stamps))
 }
 
 fn lsp_semantic_result(method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
@@ -1375,11 +1336,15 @@ pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: 
     if path == "" || !lsp_source_exists(path, documents) {
         return Ok(lsp_empty_result(method))
     }
+    if !lsp_path_in_documents(path, documents) || driver_find_project_root(path) != "" {
+        lsp_server_clear_cache(mut server)
+        return lsp_semantic_query(method, params, documents)
+    }
     let key = lsp_semantic_cache_key(path, documents)
 
     let mut hit = false
     if let Some(slot) = server.semantic_cache {
-        if str_eq(slot.key, key) && lsp_semantic_deps_fresh(slot) {
+        if str_eq(slot.key, key) {
             hit = true
         } else {
             lsp_semantic_slot_destroy(slot)
@@ -1388,11 +1353,8 @@ pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: 
     }
     if !hit {
         let sem = lsp_semantic_open(path, documents)
-        if let Some(deps) = lsp_semantic_collect_deps(path, sem, documents) {
-            let (dep_paths, dep_stamps) = deps
-            server.semantic_cache = Some(LspSemanticSlot {
-                key: copy_string(key), semantic: sem, dep_paths: dep_paths, dep_stamps: dep_stamps,
-            })
+        if sem.self_contained {
+            server.semantic_cache = Some(LspSemanticSlot { key: copy_string(key), semantic: sem })
         } else {
             defer lsp_semantic_destroy(sem)
             let source = lsp_semantic_source(path, documents)
