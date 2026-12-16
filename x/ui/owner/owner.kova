@@ -1,0 +1,169 @@
+//! Single-writer UI controller for one application key. Mount identity is
+//! assigned by the store. Snapshots contain copyable values, never slot views.
+package x.ui.owner
+
+import std.collections.entity_store.{EntityId, EntityStore}
+import std.collections.{Deque}
+import std.task.{TaskMgr, TaskScope}
+import std.time.{Deadline}
+
+pub struct Ticket {
+    id: EntityId,
+    version: i64,
+}
+
+struct Mount[T: Copy] {
+    value: T,
+    version: i64,
+    pending: bool,
+    depth: i64,
+    closing: bool,
+    tasks: TaskScope,
+}
+
+@unique
+pub struct Controller[T: Copy] {
+    slots: EntityStore[Mount[T]],
+    current: Option[EntityId],
+    key: i64,
+    visits: Deque[EntityId],
+}
+
+impl[T: Copy] Controller[T] {
+    pub fn new(key: i64) -> Controller[T] {
+        return Controller[T] { slots: EntityStore[Mount[T]].new(), current: None, key: key, visits: Deque[EntityId].new() }
+    }
+
+    pub fn mount(mut self, workers: TaskMgr, initial: T) -> Option[EntityId] {
+        if self.current.is_some() { return None }
+        let id = self.slots.insert(Mount[T] { value: initial, version: 0, pending: false, depth: 0,
+            closing: false, tasks: TaskScope.new(workers, Deadline.none()) })
+        let queued = id
+        self.visits.push_back(queued)
+        self.current = Some(id)
+        return Some(id)
+    }
+
+    @no_suspend
+    pub fn snapshot(self, id: EntityId) -> Option[T] {
+        let Some(view) = self.slots.get(id) else { return None }
+        if view[0].closing { return None }
+        return Some(view[0].value)
+    }
+
+    @no_suspend
+    pub fn request(mut self, id: EntityId) -> Option[Ticket] {
+        let Some(mut slot) = self.slots.get_mut(id) else { return None }
+        if slot[0].closing || slot[0].version >= 9223372036854775806 { return None }
+        slot[0].version += 1
+        slot[0].pending = true
+        return Some(Ticket { id: id, version: slot[0].version })
+    }
+
+    @no_suspend
+    pub fn pending(self, id: EntityId) -> bool {
+        let Some(view) = self.slots.get(id) else { return false }
+        return !view[0].closing && view[0].pending
+    }
+
+    @no_suspend
+    pub fn finish(mut self, ticket: Ticket, value: Option[T]) -> bool {
+        let Some(mut slot) = self.slots.get_mut(ticket.id) else { return false }
+        if slot[0].closing || !slot[0].pending || slot[0].version != ticket.version { return false }
+        slot[0].pending = false
+        slot[0].version += 1
+        if let Some(next) = value { slot[0].value = next }
+        return true
+    }
+
+    @no_suspend
+    fn begin_close(mut self, id: EntityId) -> Option[TaskScope] {
+        let Some(mut slot) = self.slots.get_mut(id) else { return None }
+        if slot[0].closing { return None }
+        slot[0].closing = true
+        slot[0].pending = false
+        return Some(slot[0].tasks)
+    }
+
+    @no_suspend
+    pub fn close(mut self, id: EntityId) -> bool {
+        let Some(tasks) = self.begin_close(id) else { return false }
+        self.current = None
+        tasks.cancel()
+        return true
+    }
+
+    @no_suspend
+    fn enter(mut self, id: EntityId) -> Option[Ticket] {
+        let Some(mut slot) = self.slots.get_mut(id) else { return None }
+        if slot[0].closing || slot[0].depth == 9223372036854775807 { return None }
+        slot[0].depth += 1
+        return Some(Ticket { id: id, version: slot[0].version })
+    }
+
+    @no_suspend
+    fn leave(mut self, frame: Ticket) -> bool {
+        let Some(mut slot) = self.slots.get_mut(frame.id) else { return false }
+        assert(slot[0].depth > 0)
+        slot[0].depth -= 1
+        return !slot[0].closing && slot[0].version == frame.version && frame.version < 9223372036854775807
+    }
+
+    // The callback borrows the controller, never the object inside the store.
+    // Nested dispatch or unmount invalidates only this attempted publication.
+    @no_suspend
+    pub fn dispatch(mut self, id: EntityId, event: fn(mut Controller[T], T) -> T) -> bool {
+        let Some(input) = self.snapshot(id) else { return false }
+        let Some(frame) = self.enter(id) else { return false }
+        let next = event(mut self, input)
+        if !self.leave(frame) { return false }
+        let Some(mut slot) = self.slots.get_mut(id) else { return false }
+        slot[0].version += 1
+        slot[0].pending = false
+        slot[0].value = next
+        return true
+    }
+
+    pub fn key(self) -> i64 { return self.key }
+
+    pub fn retained(self) -> i64 { return self.slots.len() }
+
+    fn ready(self, id: EntityId) -> bool {
+        let Some(slot) = self.slots.get(id) else { return false }
+        return slot[0].closing && slot[0].depth == 0 && slot[0].tasks.poll()
+    }
+
+    fn retiring_value(self, id: EntityId) -> Option[T] {
+        let Some(view) = self.slots.get(id) else { return None }
+        return Some(view[0].value)
+    }
+
+    fn retire(mut self, id: EntityId, detach: fn(T) -> bool) -> bool {
+        if !self.ready(id) { return false }
+        let Some(value) = self.retiring_value(id) else { return false }
+        if !detach(value) { return false }
+        let Some(retired) = self.slots.remove(id) else { return false }
+        retired.tasks.destroy()
+        return true
+    }
+
+    // Each currently retained mount gets at most one attempt per host tick.
+    // A busy detach goes to the back, and does not block other generations.
+    pub fn pump(mut self, budget: i64, detach: fn(T) -> bool) -> i64 {
+        let count = self.visits.len()
+        let mut steps = 0
+        while steps < budget && steps < count {
+            let Some(id) = self.visits.pop_front() else { break }
+            if !self.retire(id, detach) { self.visits.push_back(id) }
+            steps += 1
+        }
+        return steps
+    }
+}
+
+impl[T: Copy] Drop for Controller[T] {
+    fn drop(move self) {
+        let Controller { slots: move slots, visits: move visits, .. } = move self
+        assert_msg(slots.is_empty() && visits.is_empty(), "close and pump all mounts before dropping Controller")
+    }
+}

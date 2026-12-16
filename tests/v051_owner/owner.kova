@@ -1,0 +1,57 @@
+package v051.owner
+
+import x.ui.owner.{Controller}
+import std.task.{TaskMgr}
+
+fn main() -> i64 {
+    let workers = TaskMgr.isolated(1, 0)
+    defer workers.destroy()
+    let mut ui = Controller[i64].new(7)
+    defer ui.drop()
+    assert_eq(ui.key(), 7)
+    let Some(id) = ui.mount(workers, 20) else { return 1 }
+    assert(ui.mount(workers, 22).is_none())
+    let Some(old) = ui.request(id) else { return 2 }
+    let Some(live) = ui.request(id) else { return 3 }
+    assert(!ui.finish(old, None))
+    assert(ui.pending(id))
+    assert(ui.finish(live, Some(42)))
+    assert(!ui.finish(live, Some(99)))
+    assert_eq(ui.snapshot(id) ?? -1, 42)
+
+    // The inner write must win even though the outer callback returns last.
+    let published = ui.dispatch(id, |host, before| {
+        assert(host.dispatch(id, |nested, n| { return n + 1 }))
+        return before + 100
+    })
+    assert(!published)
+    assert_eq(ui.snapshot(id) ?? -1, 43)
+    let Some(inflight) = ui.request(id) else { return 4 }
+    let stale = ui.dispatch(id, |host, before| {
+        assert(!host.dispatch(id, |nested, n| {
+            assert(nested.close(id))
+            assert(!nested.close(id))
+            assert(nested.snapshot(id).is_none())
+            return n + 20
+        }))
+        return before + 10
+    })
+    assert(!stale)
+    assert(!ui.finish(inflight, Some(100)))
+    assert(ui.request(id).is_none())
+
+    let Some(replacement) = ui.mount(workers, 42) else { return 5 }
+    assert_eq(ui.retained(), 2)
+    assert_eq(ui.pump(0, |value: i64| -> bool { assert_eq(value, -1); return true }), 0)
+    assert_eq(ui.pump(1, |value: i64| -> bool { assert_eq(value, 43); return false }), 1)
+    assert_eq(ui.retained(), 2)
+    assert_eq(ui.pump(10, |value: i64| -> bool { assert_eq(value, 43); return true }), 2)
+    assert_eq(ui.retained(), 1)
+    assert(!ui.finish(inflight, None))
+    assert_eq(ui.snapshot(replacement) ?? -1, 42)
+    assert(ui.close(replacement))
+    assert_eq(ui.pump(1, |value: i64| -> bool { assert_eq(value, 42); return true }), 1)
+    assert_eq(ui.retained(), 0)
+    assert_eq(ui.pump(5, |value: i64| -> bool { assert_eq(value, -1); return true }), 0)
+    return 0
+}
