@@ -62,6 +62,29 @@ fn relation_source(mut c: RelationCursor, pools: PirReadPools, op: PirOperand) -
     } else if expected == PIR_NONE - 1 {
         if op.kind != PIR_LITERAL || builtin.to[i64](op.type_id) != PIR_STRUCT_WORD { return Err(PirError.InvalidRecord) }
         try relation_text(mut c, pools, op)
+    } else if expected == PIR_NONE - 2 {
+        if op.kind != PIR_LITERAL { return Err(PirError.InvalidRecord) }
+        try relation_expect(mut c, op.type_id)
+        let mut text = op
+        if builtin.to[i64](op.type_id) == PIR_STRUCT_BINDING {
+            if op.hi < 8 || pools.content.read_word(builtin.to[i64](op.lo), 8) != 0xffffffffffffffff {
+                return Err(PirError.InvalidRecord)
+            }
+            text.lo += 8
+            text.hi -= 8
+        } else {
+            if op.hi == 0 || pools.content.at(builtin.to[i64](op.lo)) != Some(58) { return Err(PirError.InvalidRecord) }
+            text.lo += 1
+            text.hi -= 1
+        }
+        try relation_text(mut c, pools, text)
+    } else if expected == PIR_NONE - 3 {
+        let block = try relation_next(mut c)
+        if op.kind != PIR_LITERAL || builtin.to[i64](op.type_id) != PIR_STRUCT_BLOCK_REF || op.hi != 8 ||
+           pools.content.read_word(builtin.to[i64](op.lo), 8) != builtin.to[u64](block) { return Err(PirError.InvalidRecord) }
+    } else if expected == PIR_NONE - 4 {
+        if op.kind != PIR_LITERAL || op.hi != 0 { return Err(PirError.InvalidRecord) }
+        try relation_expect(mut c, op.type_id)
     } else if op.kind == PIR_VALUE {
         if op.lo != expected { return Err(PirError.InvalidRecord) }
         try relation_expect(mut c, op.type_id)
@@ -86,9 +109,10 @@ fn relation_cleanups(mut c: RelationCursor, pools: PirReadPools, inst: PirInst,
 fn relation_call(mut c: RelationCursor, pools: PirReadPools, pod: PirPod, inst: PirInst) -> Result[void, PirError] {
     // Owner + pod-local point + source anchor. This is an identity check, not
     // permission to move the frame between executors or task instances.
-    if inst.span_id == PIR_NONE { try relation_expect(mut c, PIR_NONE) }
-    else {
+    try relation_expect(mut c, inst.span_id)
+    if inst.span_id != PIR_NONE {
         let loc = pools.spans.index_get(builtin.to[i64](pod.spans_start) + builtin.to[i64](inst.span_id))
+        try relation_expect(mut c, builtin.to[u32](loc.file_id))
         try relation_expect(mut c, loc.line)
         try relation_expect(mut c, builtin.to[u32](loc.column))
     }
@@ -150,15 +174,20 @@ fn relation_pod(mut c: RelationCursor, pools: PirReadPools, pod: PirPod) -> Resu
         let inst = pools.insts.index_get(start + i)
         try relation_expect(mut c, builtin.to[u32](inst.opcode))
         try relation_expect(mut c, inst.type_id)
+        if inst.scope_id != 0 { return Err(PirError.InvalidRecord) }
         if inst.result_id != PIR_NONE && builtin.to[i64](inst.result_id) != i { return Err(PirError.InvalidRecord) }
         if inst.opcode == PIR_CALL || inst.opcode == PIR_CALL_RESOLVED {
             try relation_call(mut c, pools, pod, inst)
         } else if inst.opcode == PIR_AGGREGATE {
             try relation_expect(mut c, inst.op1)
             for j in 0..builtin.to[i64](inst.op1) { try relation_source(mut c, pools, try relation_extra(pools, inst, j)) }
+        } else if inst.opcode == PIR_BRANCH {
+            try relation_source(mut c, pools, pools.operands.index_get(builtin.to[i64](inst.op0)))
+            try relation_expect(mut c, inst.op1)
+            try relation_expect(mut c, inst.op2)
         } else if inst.opcode == PIR_RETURN {
-            if inst.op0 == PIR_NONE { try relation_expect(mut c, PIR_NONE) }
-            else { try relation_source(mut c, pools, pools.operands.index_get(builtin.to[i64](inst.op0))) }
+            try relation_expect(mut c, if inst.op0 == PIR_NONE { 0 } else { 1 })
+            if inst.op0 != PIR_NONE { try relation_source(mut c, pools, pools.operands.index_get(builtin.to[i64](inst.op0))) }
         }
     }
     for j in 0..blocks {
