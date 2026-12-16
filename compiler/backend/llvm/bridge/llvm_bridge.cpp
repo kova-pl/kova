@@ -6,6 +6,7 @@
 #include <llvm-c/Core.h>
 #include <llvm-c/DebugInfo.h>
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/AsmParser/Parser.h>
@@ -939,6 +940,47 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     pipeline.run(module, mam);
 }
 
+// CoroSplit decides the padded physical size. Inspect only marked calls, so
+// unrelated declarations and user calls with the same names stay untouched.
+// Call-site identity survives inlining multiple ramps into one function.
+std::string verify_split_frame_sizes(const llvm::Module& module) {
+    llvm::StringMap<uint64_t> sizes;
+    const auto bits = module.getDataLayout().getPointerSizeInBits();
+    for (const char* symbol : {"keel_async_frame_alloc", "keel_async_slab_alloc", "keel_async_frame_push"}) {
+        const auto* runtime = module.getFunction(symbol);
+        if (!runtime)
+            continue;
+        for (const auto* user : runtime->users()) {
+            const auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+            if (!call || call->getCalledFunction() != runtime)
+                continue;
+            const auto marker = call->getAttributes().getFnAttr("keel.frame.owner");
+            if (!marker.isValid())
+                continue;
+            const auto owner = marker.getValueAsString();
+            const bool header = runtime->getName() == "keel_async_frame_push";
+            const unsigned index = header ? 2 : runtime->getName() == "keel_async_slab_alloc" ? 1 : 0;
+            if (owner.empty() || call->arg_size() != index + 1 ||
+                !call->getArgOperand(index)->getType()->isIntegerTy(header ? 32 : bits))
+                return "invalid split coroutine size ABI for " + owner.str();
+            const auto* value = call->getArgOperand(index);
+            // The standalone CoroSplit pipeline need not fold the i64 -> i32
+            // header truncation. Validate its input before narrowing.
+            if (header)
+                if (const auto* trunc = llvm::dyn_cast<llvm::TruncInst>(value))
+                    value = trunc->getOperand(0);
+            const auto* bytes = llvm::dyn_cast<llvm::ConstantInt>(value);
+            if (!bytes || bytes->isZero() || bytes->getValue().getActiveBits() > 32)
+                return "unrepresentable split coroutine size for " + owner.str();
+            auto& expected = sizes[owner];
+            if (expected && expected != bytes->getZExtValue())
+                return "split coroutine allocation/header size mismatch for " + owner.str();
+            expected = bytes->getZExtValue();
+        }
+    }
+    return {};
+}
+
 void add_coroutine_passes(llvm::ModulePassManager& pipeline) {
     pipeline.addPass(llvm::CoroEarlyPass());
     pipeline.addPass(llvm::createModuleToPostOrderCGSCCPassAdaptor(llvm::CoroSplitPass()));
@@ -1275,6 +1317,8 @@ Status keel_llvm_bridge_cgu_optimize_sanitized(
         });
         if (!cgu->llvm_error.empty())
             return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu->llvm_error);
+        if (auto reason = verify_split_frame_sizes(*cgu->module); !reason.empty())
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, reason);
         std::string message;
         llvm::raw_string_ostream diagnostics(message);
         if (llvm::verifyModule(*cgu->module, &diagnostics))
@@ -1295,6 +1339,8 @@ Status keel_llvm_bridge_cgu_run_coroutine_passes(keel_llvm_bridge_cgu* cgu, Erro
         run_pipeline(*cgu->module, builder, pipeline);
         if (!cgu->llvm_error.empty())
             return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu->llvm_error);
+        if (auto reason = verify_split_frame_sizes(*cgu->module); !reason.empty())
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, reason);
         std::string message;
         llvm::raw_string_ostream diagnostics(message);
         if (llvm::verifyModule(*cgu->module, &diagnostics))

@@ -111,6 +111,47 @@ static void load_plain(keel_llvm_bridge_cgu *cgu)
     free(bytes);
 }
 
+static void check_frame_size(keel_llvm_bridge_cgu_options options, const char *word,
+                             const char *size, const char *marker, int valid)
+{
+    char ir[1024];
+    const int length = snprintf(ir, sizeof(ir),
+        "declare ptr @keel_async_frame_alloc(%s)\n"
+        "declare void @keel_async_frame_push(ptr, ptr, i32)\n"
+        "define ptr @test(%s %%n) {\n"
+        "  %%mem = call ptr @keel_async_frame_alloc(%s %s) %s\n"
+        "  call void @keel_async_frame_push(ptr %%mem, ptr null, i32 32) %s\n"
+        "  ret ptr %%mem\n}\n", word, word, word, size, marker, marker);
+    CHECK(length > 0 && (size_t)length < sizeof(ir));
+    for (int pass = 0; pass < 2; ++pass) {
+        keel_llvm_bridge_cgu *cgu = create(&options);
+        STATUS(keel_llvm_bridge_cgu_load_ir(cgu, ir, (size_t)length, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(pass ? keel_llvm_bridge_cgu_optimize(cgu, 2, &error)
+                    : keel_llvm_bridge_cgu_run_coroutine_passes(cgu, &error),
+               valid ? KEEL_LLVM_BRIDGE_OK : KEEL_LLVM_BRIDGE_INVALID_IR);
+        if (!valid)
+            CHECK(strstr(error.message, "frame.sl") != NULL);
+        keel_llvm_bridge_cgu_destroy(cgu);
+    }
+}
+
+static void test_frame_sizes(int has_wasm)
+{
+    const char *owner = "\"keel.frame.owner\"=\"frame.sl\"";
+    const char *word = sizeof(void *) == 8 ? "i64" : "i32";
+    check_frame_size(native_options(), word, "32", owner, 1);
+    check_frame_size(native_options(), word, "48", owner, 0);
+    check_frame_size(native_options(), word, "%n", owner, 0);
+    check_frame_size(native_options(), word, "%n", "", 1);
+    if (sizeof(void *) == 8)
+        check_frame_size(native_options(), word, "4294967328", owner, 0);
+    if (has_wasm) {
+        const keel_llvm_bridge_cgu_options wasm = {{KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 1, NULL};
+        check_frame_size(wasm, "i32", "32", owner, 1);
+        check_frame_size(wasm, "i64", "32", owner, 0);
+    }
+}
+
 static void test_module_builder(const char *directory)
 {
     const keel_llvm_bridge_cgu_options options = native_options();
@@ -908,6 +949,7 @@ int main(int argc, char **argv)
 #if defined(__x86_64__) || defined(_M_X64)
     test_x86_target();
 #endif
+    test_frame_sizes(has_wasm);
     test_lifecycle(directory, has_wasm);
     test_module_builder(directory);
     if (has_wasm) {
