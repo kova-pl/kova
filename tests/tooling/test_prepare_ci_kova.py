@@ -4,9 +4,10 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from scripts import prepare_ci_kova
 
@@ -48,8 +49,37 @@ class PrepareCiKovaTests(unittest.TestCase):
                     extracted, = root.glob("kova-sdk-*")
                     kova = extracted / sdk_name / compiler
                     self.assertTrue(kova.is_file())
-                    run.assert_called_once_with([kova, "--version"], check=True)
+                    version_call, build_call = run.call_args_list
+                    self.assertEqual(version_call, call([kova, "--version"], check=True))
+                    command, = build_call.args
+                    source = command[2]
+                    self.assertEqual(command, [kova, "build", source, "-o", source.with_suffix(suffix)])
+                    self.assertTrue(build_call.kwargs["check"])
+                    build_env = build_call.kwargs["env"]
+                    for key in ("KEEL_STD_DIR", "KOVA_STD_DIR"):
+                        self.assertEqual(build_env[key], str(extracted / sdk_name / "std"))
+                    self.assertEqual(build_env["KEEL_RT_LIB"], str(extracted / sdk_name / "lib/libkeel_rt.a"))
+                    self.assertEqual(build_env["KEEL_NO_CACHE"], "1")
+                    self.assertEqual(build_env["KEEL_CGU_CACHE"], "0")
+                    self.assertEqual(build_env["KEEL_FRONTEND_CACHE"], "0")
+                    self.assertFalse(source.exists())
                     self.assertEqual(output.read_text(encoding="utf-8"), f"kova={kova.as_posix()}\n")
+
+    def test_compile_abort_after_version_does_not_publish_compiler(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp)
+            for directory in ("bin", "lib", "std"):
+                (sdk / directory).mkdir()
+            kova = sdk / "bin/kova"
+            kova.touch()
+            (sdk / "lib/libkeel_rt.a").touch()
+            output = sdk / "github-output"
+            env = {"SETUP_KOVA_PATH": str(kova), "GITHUB_OUTPUT": str(output)}
+            failure = subprocess.CalledProcessError(-6, [kova, "build"])
+            with patch.dict(os.environ, env), patch.object(subprocess, "run", side_effect=[None, failure]):
+                with self.assertRaisesRegex(SystemExit, "cannot compile.*fall back to seed bootstrap"):
+                    prepare_ci_kova.main()
+            self.assertFalse(output.exists())
 
     def test_rejects_unsafe_or_malformed_versions(self):
         with tempfile.TemporaryDirectory() as tmp:

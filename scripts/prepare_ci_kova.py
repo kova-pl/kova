@@ -48,6 +48,21 @@ def main() -> None:
     if not kova.is_file() or not (prefix / "std").is_dir() or not (prefix / "lib/libkeel_rt.a").is_file():
         raise SystemExit(f"Incomplete Kova SDK at {prefix}")
     subprocess.run([kova, "--version"], check=True)
+    # --version skips LLVM initialization, which can abort on newer macOS hosts.
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "probe.kova"
+        source.write_text("package probe\n\npub fn main() -> i64 {\n    return 0\n}\n", encoding="utf-8")
+        executable = Path(tmp) / ("probe" + kova.suffix)
+        env = dict(os.environ, KEEL_STD_DIR=str(prefix / "std"), KOVA_STD_DIR=str(prefix / "std"),
+                   KEEL_RT_LIB=str(prefix / "lib/libkeel_rt.a"), KEEL_NO_CACHE="1",
+                   KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0")
+        try:
+            subprocess.run([kova, "build", source, "-o", executable], env=env, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
+            raise SystemExit(
+                f"Prebuilt Stage-0 compiler cannot compile on this host OS ({error}). "
+                "CI will fall back to seed bootstrap."
+            ) from error
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
         print(f"kova={kova.as_posix()}", file=output)
 
