@@ -55,7 +55,8 @@ class IncrementalNative(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         timings = json.loads(run.stdout.splitlines()[-1])
-        self.assertTrue(timings["kir_materialization_skipped"], timings)
+        if not timings.get("noop_fastpath"):
+            self.assertTrue(timings["kir_materialization_skipped"], timings)
         if misses is not None:
             self.assertEqual(timings["cgu_total"], 3, timings)
             self.assertEqual(timings["cgu_misses"], misses, timings)
@@ -80,6 +81,17 @@ class IncrementalNative(unittest.TestCase):
         warm = diagnostics(self.env)
         self.assertEqual(warm, diagnostics(dict(self.env, KEEL_NO_CACHE="1")))
         return warm
+
+    def test_verified_noop_with_in_tree_cache_roots(self):
+        path = self.project("nested")
+        # Use arbitrary non-reserved names, as in the M12 perf harness.
+        env = dict(KEEL_NOOP_FASTPATH="1", KEEL_LOCAL_CACHE_DIR=str(path / "local"),
+                   KEEL_GLOBAL_CACHE_DIR=str(path / "global"), KOVA_KPIR_TRACE="0")
+        self.native(path, 41, 3, **env)
+        warm = self.native(path, 41, **env)
+        self.assertTrue(warm.get("noop_fastpath"), warm)
+        (path / "src/provider.kova").write_text(VALUE.replace("41", "39"))
+        self.native(path, 39, 1, **env)
 
     def test_dynamic_workers_publish_only_completed_objects(self):
         path = self.project("workers")
