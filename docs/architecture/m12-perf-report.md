@@ -127,3 +127,15 @@
 ### M12.5 Results — Cross-Process Verified PIR Reuse
 - **Safety invariant preserved**: Wire KPIR candidates remain untrusted until full codec decode, cryptographic body digest, pod count, declaration read digests, effect masks, and payload equality all match independent verification.
 - **Regression tests**: `test_kpir_binary_protocol.py`, `test_kpir_replay.py`, and `test_kpir_hotpatch_invalidation.py` — **20 passed, 12 subtests passed**.
+
+### M12.6 · Bounded Dynamic CGU Work Queue (`compiler/llvm_lower_cgu.kova`)
+- **Change**: Replaced fixed static-batch join (`default 2`) in `lil_lower_cgu_plan_in` with a bounded dynamic work queue (`rt.atomic.atomic_fetch_add_u64`) over missed shards sorted descending by symbol count (LPT scheduling).
+  - Preserves deterministic lock ordering: all shards are claimed sequentially in partition order before spawning workers.
+  - Bounded worker pool defaults to `KEEL_CGU_JOBS=4` (capped `1..8`), with per-shard scratch arena destroyed immediately after each shard finishes to keep RSS flat.
+  - Publishes and appends objects/cache keys in original partition order; aborts cleanly after joining all workers on first failure (`atomic_store_u64`).
+  - Disable/rollback switch: `KOVA_CGU_STATIC_BATCH=1` restores static-batch scheduling.
+- **Verification & Same-Host Benchmark (Workload C cold-cache build, `build/m12/m12_6_cgu_bench_warm.json`)**:
+  - **C Debug**: `static_j2` 4948.6 ms (379.9 MiB) → `dyn_j4_default` **4602.7 ms (-7.0%)** (379.3 MiB, -0.6 MiB); `dyn_j1` 5403.0 ms; `dyn_j8` 4509.6 ms (379.8 MiB). All 4 modes produced byte-identical binary (`sha256: 0e3f4a47d92fe601`).
+  - **C Release**: `static_j2` 4758.7 ms (331.2 MiB) → `dyn_j4_default` **4206.4 ms (-11.6%)** (331.4 MiB, +0.2 MiB); `dyn_j1` 5070.7 ms; `dyn_j8` 4366.3 ms (331.5 MiB). All 4 modes produced byte-identical binary (`sha256: 93b872ce8ebb275e`).
+  - **Regression**: `tests/cli/test_llvm_zero_ll_bootstrap.py -k "cgu or debug_parallel_deep_left_operands"` (1 passed), `tests/cli/test_v051_incremental.py` (**11 passed**).
+- **Decision**: **KEEP**.
