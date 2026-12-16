@@ -92,6 +92,8 @@ fn lis_allowed_external(name: String, wasm: bool) -> bool {
     // Store a scalar failure under the manager registry gate. This operation
     // never waits for tasks, drives a scheduler, or calls a cleanup handler.
     if !wasm && name == "keel_vthread_report_cleanup_failure" { return true }
+    // Native f-string formatting is a synchronous vsnprintf wrapper.
+    if !wasm && name == "keel_format_snprintf" { return true }
     if name == "keel_task_is_cancelled" || rt_has_stackless_suspend_lowering(name) { return true }
     // Breadcrumbs write a task-local ring. Flight recording uses a try-lock.
     if !wasm && (name == "keel_obs_record_err_origin" || name == "keel_obs_record_err_propagation") {
@@ -489,8 +491,12 @@ fn lis_direct_text_call(line: String) -> Option[LisName] {
     let at = lis_find_sigil(tail, 64, 0)
     if at < 0 { return None }
     // An indirect call can contain a global in its argument list.
-    let open = lis_find_sigil(tail, 40, 0)
     let callee = lis_read_name(tail, at + 1)
+    // The compiler's vararg formatter spells its function type before
+    // the direct symbol. Keep rejecting indirect calls with global args.
+    let formatter = starts_with(tail, "i32 (ptr, i64, ptr, ...) @keel_format_snprintf(") ||
+                    starts_with(tail, "i32 (ptr, i32, ptr, ...) @keel_format_snprintf(")
+    let open = if formatter { callee.end } else { lis_find_sigil(tail, 40, 0) }
     if open < at || open != callee.end { return None }
     return Some(LisName { name: callee.name, end: byte_len(line) - byte_len(tail) + open })
 }
