@@ -186,6 +186,45 @@ fn placement_temporary(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     return temporary
 }
 
+fn pattern_save_subject(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, value: String) -> String {
+    let subject = placement_temporary(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value)
+    if ty == TY_STRING || aggregate_kind(decl_scope, ty) == AGG_SLICE {
+        let length = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0, slice_expression(helper_needs_of(emit_scope), ty, "SLICE_LEN", " " + subject))
+        let _subject = svec_push(loan_facts_of(frame_scope).slice_subject_lengths, subject)
+        let _length = svec_push(loan_facts_of(frame_scope).slice_subject_lengths, length)
+    }
+    return subject
+}
+
+fn activate_pattern_bindings(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, bindings: i64, base: i64, guard: bool, owned_subject: bool) {
+    let mut i = 0
+    while i < ivec_len(bindings) {
+        let binding = ivec_get(bindings, i)
+        // Each alternative projects the saved subject. The final entry is
+        // the destination name, not an additional source.
+        let ty = ivec_get(binding, 1)
+        if type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+            let sources = ivec_get(binding, 3)
+            let mut origin = 0
+            let mut index = 0
+            while index + 1 < svec_len(sources) {
+                let source = placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, svec_get(sources, index))
+                origin = merge_placement_origins(origin, source)
+                index += 1
+            }
+            ivec_set(local_table_of(frame_scope).var_managers, base + i, origin)
+        }
+        let mode = ivec_get(binding, 2)
+        if mode == PATTERN_BIND_MUT && !guard { ivec_set(local_table_of(frame_scope).var_is_mut, base + i, 1) }
+        let mut operation = 3
+        if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(binding, 1)) && mode != PATTERN_BIND_MOVE { operation = 10 }
+        let owns_value = operation == 3 && !guard && owned_subject
+        if owns_value { hir_lint_local(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, base + i, false, false) }
+        flow_binding_event_with_ownership(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, base + i, operation, ivec_get(binding, 0), owns_value, false)
+        i += 1
+    }
+}
+
 fn open_slice_receiver(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, base_ty: i64, operands: i64) -> String {
     let base: String = svec_get(ivec_get(operands, 0), 0)
     if aggregate_kind(decl_scope, base_ty) == 20 { return base }

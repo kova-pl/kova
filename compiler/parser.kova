@@ -2844,7 +2844,11 @@ fn check_buffer_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712", "a borrowed slice requires a named owner")
         } else {
             record_slice_loan(input_scope, frame_scope, report_scope, request_scope, binding, pos, 0)
-            if binding >= body_frame_of(frame_scope).parameter_count {
+            // A moved parameter is destroyed here just like a local owner.
+            let current = body_frame_of(frame_scope).current_fn_id
+            let local = binding >= body_frame_of(frame_scope).parameter_count
+            let moved = !local && current >= 0 && parameter_use(ivec_get(decl_table_of(decl_scope).fn_moves, current), binding) == 2
+            if local || moved {
                 remember_placement_origin(frame_scope, result, body_frame_of(frame_scope).scope_depth * 4 + PLACEMENT_STACK_SLICE)
             }
         }
@@ -5602,6 +5606,7 @@ fn parse_match(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     let arms: i64 = operand_list()
     let mut typed = st_hir_frontend_capture(request_scope).is_some()
     let patterns = DomainVec[HirFrontendMatchArm].new()
+    let mut result_origin = 0
     let match_flow: i64 = flow_match_start(frame_scope, scrutinee)
     let mut missing: String = pattern_missing(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, coverage, ty)
     let mut arms_exit: bool = true
@@ -5703,6 +5708,14 @@ fn parse_match(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
             lint_identical_match_arm(input_scope, decl_scope, frame_scope, report_scope, request_scope, arms, plans, arm_pos)
         }
         flow_exit_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, base, arm_pos)
+        // Inspect the arm result while its pattern bindings are still live.
+        let tails = ivec_get(arms, 0)
+        let tail = svec_get(tails, svec_len(tails) - 1)
+        let arm_ty = get_last_ty(body_frame_of(frame_scope))
+        if tail != "" && type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arm_ty) {
+            let origin = placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arm_ty, tail)
+            result_origin = merge_placement_origins(result_origin, origin)
+        }
         flow_match_arm_end(frame_scope, match_flow)
         restore_vars(frame_scope, base)
 
@@ -5766,6 +5779,7 @@ fn parse_match(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     let value = if typed && exhaustive { hir_frontend_match(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, rendered, result_ty, subject, arms, value_mode, patterns) }
         else { rendered }
     set_last_ty(frame_scope, result_ty)
+    if value_mode { remember_placement_origin(frame_scope, value, result_origin) }
     set_block_exit(frame_scope, exhaustive && arms_exit)
     if mode == 2 && block_exits(frame_scope) && !inferred {
         hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " " + value, "", "", "", "", value)
