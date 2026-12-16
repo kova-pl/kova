@@ -152,7 +152,7 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     let scoped = declaration_in_package(input_scope, decl_scope, owner, "std.task", "TaskScope")
     let next = peek_kind_at(input_scope, frame_scope, 1)
     let direct_move = at_kw(input_scope, frame_scope, "move") && (next == 16 || next == 124) &&
-        (scoped || declaration_in_package(input_scope, decl_scope, owner, "std.task", "TaskMgr"))
+        task_spawn_owner(input_scope, decl_scope, owner)
     let value: String = parse_spawn_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, signature, permitted || direct_move)
     if scoped_child { task_pending(frame_scope, 0, -1) }
     let ty: i64 = get_last_ty(body_frame_of(frame_scope))
@@ -261,16 +261,18 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         // spawn even though its body runs in a different task.
         note_indirect_io(input_scope, decl_scope, frame_scope, report_scope, pos, "spawn callback", value, function_effects(decl_scope, actual))
         let receiver_handle: String = "(field " + manager + " handle " + i64_text(handle) + ")"
-        let transfer = direct_move && owns_unique
+        // Even a thin callable needs the completion hook to return the
+        // limiter slot if it is cancelled before user code can run.
+        let transfer = limited || (direct_move && owns_unique)
         let trampoline: String = emit_spawn_trampoline(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, scoped && !transfer, permitted || transfer)
         if permitted {
             flow_move_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, receiver)
             call = emit_spawn_permit_commit(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, arg_pos, ty, value, receiver_handle, trampoline)
         } else if transfer {
+            let target = if limited { manager } else { receiver_handle }
+            let prepare = if limited { "limit_spawn_prepare" } else if scoped { "keel_vthread_scope_spawn_prepare" } else { "keel_vthread_spawn_prepare" }
             call = emit_owned_submission(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope,
-                request_scope, arg_pos, ty, value, receiver_handle, trampoline, fn_ret(decl_table_of(decl_scope), method), scoped)
-        } else if limited {
-            call = emit_limit_spawn(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, method, manager, trampoline, value)
+                request_scope, arg_pos, ty, value, target, trampoline, fn_ret(decl_table_of(decl_scope), method), prepare, owns_unique)
         } else {
             let env: String = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0, "(BOX_ALLOC " + value + ")")
             let op = if scoped { "SCOPE_SPAWN_CLOSURE" } else { "SPAWN_CLOSURE" }
@@ -285,20 +287,6 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     let ret: i64 = fn_ret(decl_table_of(decl_scope), method)
     set_last_ty(frame_scope, ret)
     return "(with_expr " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret) + " none " + kir_block(body, call) + ")"
-}
-
-fn emit_limit_spawn(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, method: i64, manager: String, trampoline: String, value: String) -> String {
-    let result_ty = fn_ret(decl_table_of(decl_scope), method)
-    let result_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result_ty)
-    let env = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0, "(BOX_ALLOC " + value + ")")
-    let callback = "(FN_ADDR (fnptr:((i64)):(void)) " + trampoline + ")"
-    let spawn = "(call limit_spawn_closure " + manager + " " + callback + " " + env + ")"
-    let result = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result_ty,
-        "(ifexpr " + result_kir + " (bin == " + env + " (int 0)) (call spawn_result (int 1)) " + spawn + ")")
-    let error_ty = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, result_ty, 1))
-    let rejected = "(match_expr bool " + result + " (arm ok:_:void (bool 0)) (arm err:_:" + error_ty + " (bool 1)))"
-    emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "IF", "if", " " + rejected + " (block (expr (BOX_FREE " + env + ")))")
-    return result
 }
 
 fn emit_spawn_trampoline(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, scoped: bool, permitted: bool) -> String {
@@ -387,11 +375,10 @@ fn emit_spawn_permit_commit(input_scope: InputScope, decl_scope: DeclScope, fram
 fn emit_owned_submission(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
                          eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope,
                          request_scope: RequestScope, pos: i64, ty: i64, value: String,
-                         manager: String, run: String, result_ty: i64, scoped: bool) -> String {
+                         manager: String, run: String, result_ty: i64, prepare: String, owns_unique: bool) -> String {
     let kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
     let result = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result_ty)
     let env = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value)
-    let prepare = if scoped { "keel_vthread_scope_spawn_prepare" } else { "keel_vthread_spawn_prepare" }
     let permit = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0,
         "(call " + prepare + " " + manager + " (sizeof " + kir + ") (ALIGNOF " + kir + "))")
     let success = begin_capture(emit_scope)
@@ -400,7 +387,9 @@ fn emit_owned_submission(input_scope: InputScope, decl_scope: DeclScope, frame_s
     emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " " + commit)
     let accepted = kir_block(end_capture(emit_scope, success), "(call spawn_result (int 0))")
     let failure = begin_capture(emit_scope)
-    emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " (call " + run + "_release " + env + ")")
+    if owns_unique {
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " (call " + run + "_release " + env + ")")
+    }
     let rejected = kir_block(end_capture(emit_scope, failure), "(call spawn_result (bin - (int 0) " + permit + "))")
     return "(ifexpr " + result + " (bin > " + permit + " (int 0)) (with_expr " + result + " none " +
         accepted + ") (with_expr " + result + " none " + rejected + "))"
