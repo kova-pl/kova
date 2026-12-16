@@ -59,6 +59,10 @@ int64_t keel_vthread_spawn_native(int64_t manager, keel_coro_fn_t fn, void* arg)
 typedef void (*keel_spawn_permit_callback_t)(int64_t permit);
 /* Returns a permit handle or a negated KEEL_SPAWN_* failure. */
 int64_t keel_vthread_spawn_prepare(int64_t manager, int64_t size, int64_t alignment);
+/* Call done(context) once after a committed run or cancellation drop. The
+ * caller retains context and must unwind its own rejection/abort paths. */
+int64_t keel_vthread_spawn_prepare_notified(int64_t manager, int64_t size, int64_t alignment,
+                                           keel_spawn_permit_callback_t done, int64_t context);
 /* A scope reservation also keeps the scope active until abort or child exit.
  * Commit after cancellation runs the drop callback on the target worker.
  * Resolve all permits before joining or destroying their owner. */

@@ -600,10 +600,28 @@ fn prepare_native(handle: i64, callback: VthreadEntry, arg: usize, reservation: 
 
 const PERMIT_CHILD: usize = 40
 
-fn prepare_permit(handle: i64, size: i64, alignment: i64, scoped: bool, explicit: bool) -> i64 {
+// Only notified manager reservations carry this trailer. The ordinary and
+// scoped headers stay unchanged. Both task continuations consume the header,
+// so capture the notification before either continuation can free it.
+@repr(.c)
+struct PermitNotification {
+    done: PermitEntry,
+    ctx: i64,
+}
+
+fn run_notified_permit(address: usize) -> void {
+    let offset = sizeof[SpawnPermit]() as usize
+    let notification = manager_read[PermitNotification](address, offset)
+    let done = notification.done
+    defer { unsafe { done(notification.ctx) } }
+    let _ = run_permit(address, 0)
+}
+
+fn prepare_permit(handle: i64, size: i64, alignment: i64, scoped: bool, explicit: bool, done: usize, ctx: i64) -> i64 {
     if handle == 0 { return -SHUTTING_DOWN }
     if size < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 { return -OVERLOADED }
-    let header = sizeof[SpawnPermit]() as usize
+    let header = (sizeof[SpawnPermit]() as usize) +
+        (if done == 0 { 0 } else { sizeof[PermitNotification]() as usize })
     let align = builtin.lossy_to[usize](alignment)
     let bytes = builtin.lossy_to[usize](size)
     if align > MAX_SIZE - header || bytes > MAX_SIZE - header - align { return -OVERLOADED }
@@ -615,6 +633,12 @@ fn prepare_permit(handle: i64, size: i64, alignment: i64, scoped: bool, explicit
     let status = if scoped {
         let child: ScopeEntry = |cancel: usize, address: usize, _result: usize| { return run_permit(address, cancel) }
         unsafe { kova_vscope_prepare_child(handle, child, permit, permit, permit + PERMIT_CHILD, explicit) }
+    } else if done != 0 {
+        let offset = sizeof[SpawnPermit]() as usize
+        manager_write[usize](permit, offset, done)
+        manager_write[i64](permit, offset + 8, ctx)
+        let callback: VthreadEntry = |opaque: usize| { run_notified_permit(opaque) }
+        prepare_native(handle, callback, permit, permit)
     } else {
         let callback: VthreadEntry = |opaque: usize| { let _ = run_permit(opaque, 0) }
         prepare_native(handle, callback, permit, permit)
@@ -628,19 +652,24 @@ fn prepare_permit(handle: i64, size: i64, alignment: i64, scoped: bool, explicit
 
 @export("keel_vthread_spawn_prepare")
 fn manager_spawn_prepare(handle: i64, size: i64, alignment: i64) -> i64 {
-    return prepare_permit(handle, size, alignment, false, false)
+    return prepare_permit(handle, size, alignment, false, false, 0, 0)
+}
+
+@export("keel_vthread_spawn_prepare_notified")
+fn manager_spawn_prepare_notified(handle: i64, size: i64, alignment: i64, done: usize, ctx: i64) -> i64 {
+    return prepare_permit(handle, size, alignment, false, false, done, ctx)
 }
 
 @export("keel_vthread_scope_spawn_prepare")
 fn scope_spawn_prepare(scope: i64, size: i64, alignment: i64) -> i64 {
-    return prepare_permit(scope, size, alignment, true, false)
+    return prepare_permit(scope, size, alignment, true, false, 0, 0)
 }
 
 // Unlike compiler-generated immediate submissions, explicit reservations
 // can outlive the next call to join. Detect that before blocking on them.
 @export("keel_vthread_scope_try_reserve")
 fn scope_try_reserve(scope: i64, size: i64, alignment: i64) -> i64 {
-    return prepare_permit(scope, size, alignment, true, true)
+    return prepare_permit(scope, size, alignment, true, true, 0, 0)
 }
 
 @export("keel_vthread_spawn_permit_storage")
