@@ -15,36 +15,34 @@ import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
 import llvm_kir_types
 
 fn lkp_cursor(line: LkpLine) -> LkpCursor {
-    let position = DomainVec[i64].with_capacity(1)
-    position.push(0)
-    return LkpCursor { line: line, position: position }
+    return LkpCursor { line: line, position: 0 }
 }
 
-fn lkp_peek(c: LkpCursor) -> i64 {
-    let mut at = c.position.index_get(0)
+fn lkp_peek(mut c: LkpCursor) -> i64 {
+    let mut at = c.position
     let mut b = byte_at(c.line.text, at)
     while lkp_space(b) {
         at += 1
         b = byte_at(c.line.text, at)
     }
-    let _set = c.position.set(0, at)
+    c.position = at
     return b
 }
 
-fn lkp_take(c: LkpCursor, ch: i64) -> bool {
-    if lkp_peek(c) != ch { return false }
-    let _set = c.position.set(0, c.position.index_get(0) + 1)
+fn lkp_take(mut c: LkpCursor, ch: i64) -> bool {
+    if lkp_peek(mut c) != ch { return false }
+    c.position += 1
     return true
 }
 
-fn lkp_expect(c: LkpCursor, ch: i64, spelling: String) -> Result[void, String] {
-    if !lkp_take(c, ch) { return Err(lkp_error(c, "expected '" + spelling + "'")) }
+fn lkp_expect(mut c: LkpCursor, ch: i64, spelling: String) -> Result[void, String] {
+    if !lkp_take(mut c, ch) { return Err(lkp_error(c, "expected '" + spelling + "'")) }
     return Ok(void)
 }
 
-fn lkp_word(c: LkpCursor, extra: String) -> Result[String, String] {
-    let _first = lkp_peek(c)
-    let start = c.position.index_get(0)
+fn lkp_word(mut c: LkpCursor, extra: String) -> Result[String, String] {
+    let _first = lkp_peek(mut c)
+    let start = c.position
     let mut at = start
     let mut b = byte_at(c.line.text, at)
     while b >= 0 && !lkp_space(b) && b != 40 && b != 41 && b != 91 && b != 93 && b != 34 {
@@ -55,20 +53,20 @@ fn lkp_word(c: LkpCursor, extra: String) -> Result[String, String] {
         b = byte_at(c.line.text, at)
     }
     if start == at { return Err(lkp_error(c, "expected an operand")) }
-    let _set = c.position.set(0, at)
+    c.position = at
     return Ok(unsafe { keel_str_slice_cstr(c.line.text, start, at) })
 }
 
-fn lkp_quoted(c: LkpCursor, comment: bool) -> Result[String, String] {
-    try lkp_expect(c, 34, "\"")
+fn lkp_quoted(mut c: LkpCursor, comment: bool) -> Result[String, String] {
+    try lkp_expect(mut c, 34, "\"")
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
-    let mut i = c.position.index_get(0)
+    let mut i = c.position
     while i < byte_len(c.line.text) {
         let mut b = byte_at(c.line.text, i)
         i += 1
         if b == 34 {
-            let _set = c.position.set(0, i)
+            c.position = i
             return Ok(lkp_buffer_text(buffer))
         }
         if b == 92 && i < byte_len(c.line.text) {
@@ -84,8 +82,8 @@ fn lkp_quoted(c: LkpCursor, comment: bool) -> Result[String, String] {
     return Err(lkp_error(c, "unterminated string literal"))
 }
 
-fn lkp_end(c: LkpCursor) -> Result[void, String] {
-    if lkp_peek(c) >= 0 { return Err(lkp_error(c, "unexpected trailing operands")) }
+fn lkp_end(mut c: LkpCursor) -> Result[void, String] {
+    if lkp_peek(mut c) >= 0 { return Err(lkp_error(c, "unexpected trailing operands")) }
     return Ok(void)
 }
 
@@ -231,48 +229,48 @@ fn lkp_named_type(p: LkpParser, c: LkpCursor, name: String, kind: String) -> Res
     return Ok(id)
 }
 
-fn lkp_type_list(p: LkpParser, c: LkpCursor, members: DomainVec[i64]) -> Result[void, String] {
-    try lkp_expect(c, 40, "(")
-    if lkp_take(c, 41) { return Ok(void) }
+fn lkp_type_list(p: LkpParser, mut c: LkpCursor, members: DomainVec[i64]) -> Result[void, String] {
+    try lkp_expect(mut c, 40, "(")
+    if lkp_take(mut c, 41) { return Ok(void) }
     while true {
-        let id = try lkp_read_type(p, c)
+        let id = try lkp_read_type(p, mut c)
         try lkp_value(p, c, id)
         members.push(id)
-        if !lkp_take(c, 44) { break }
+        if !lkp_take(mut c, 44) { break }
     }
-    return lkp_expect(c, 41, ")")
+    return lkp_expect(mut c, 41, ")")
 }
 
-fn lkp_error_member(p: LkpParser, c: LkpCursor) -> Result[i64, String] {
-    let mut name = try lkp_word(c, ":,")
+fn lkp_error_member(p: LkpParser, mut c: LkpCursor) -> Result[i64, String] {
+    let mut name = try lkp_word(mut c, ":,")
     if name == "enum" {
-        try lkp_expect(c, 58, ":")
-        name = try lkp_word(c, ":,")
+        try lkp_expect(mut c, 58, ":")
+        name = try lkp_word(mut c, ":,")
     }
     let id = p.named.get(name) ?? -1
     if id < 0 || lkp_type(p, id).kind != "enum" { return Err(lkp_error(c, "unknown error enum " + name)) }
     return Ok(id)
 }
 
-fn lkp_error_union(p: LkpParser, c: LkpCursor, first: i64) -> Result[i64, String] {
+fn lkp_error_union(p: LkpParser, mut c: LkpCursor, first: i64) -> Result[i64, String] {
     let members = DomainVec[i64].new()
     defer members.drop()
     members.push(first)
     while true {
-        let saved = c.position.index_get(0)
-        if !lkp_take(c, 44) || lkp_peek(c) == 40 || lkp_peek(c) == 41 {
-            let _reset = c.position.set(0, saved)
+        let saved = c.position
+        if !lkp_take(mut c, 44) || lkp_peek(mut c) == 40 || lkp_peek(mut c) == 41 {
+            c.position = saved
             break
         }
-        let next = c.position.index_get(0)
-        let name = try lkp_word(c, ":,")
+        let next = c.position
+        let name = try lkp_word(mut c, ":,")
         let id = p.named.get(name) ?? -1
-        if name != "enum" && (id < 0 || lkp_type(p, id).kind != "enum" || lkp_peek(c) == 58) {
-            let _reset = c.position.set(0, saved)
+        if name != "enum" && (id < 0 || lkp_type(p, id).kind != "enum" || lkp_peek(mut c) == 58) {
+            c.position = saved
             break
         }
-        let _reset = c.position.set(0, next)
-        let member = try lkp_error_member(p, c)
+        c.position = next
+        let member = try lkp_error_member(p, mut c)
         if !lkp_has_id(members, member) { members.push(member) }
     }
     if members.len() == 1 { return Ok(first) }
@@ -280,21 +278,21 @@ fn lkp_error_union(p: LkpParser, c: LkpCursor, first: i64) -> Result[i64, String
     return Ok(lkp_intern(p, "errunion", -1, -1, "", members.clone()))
 }
 
-fn lkp_read_type(p: LkpParser, c: LkpCursor) -> Result[i64, String] {
+fn lkp_read_type(p: LkpParser, mut c: LkpCursor) -> Result[i64, String] {
     if p.legacy {
-        let name = try lkp_word(c, "")
+        let name = try lkp_word(mut c, "")
         if name == "i64" || name == "str" || name == "String" || name == "bool" { return Ok(lkp_primitive(p, name)) }
         return Ok(lkp_primitive(p, "void"))
     }
-    if lkp_take(c, 40) {
-        let id = try lkp_read_type(p, c)
-        try lkp_expect(c, 41, ")")
+    if lkp_take(mut c, 40) {
+        let id = try lkp_read_type(p, mut c)
+        try lkp_expect(mut c, 41, ")")
         return Ok(id)
     }
-    let name = try lkp_word(c, ":,")
+    let name = try lkp_word(mut c, ":,")
     if name == "struct" || name == "enum" || name == "dyn" {
-        try lkp_expect(c, 58, ":")
-        let target = try lkp_word(c, ":,")
+        try lkp_expect(mut c, 58, ":")
+        let target = try lkp_word(mut c, ":,")
         if name == "dyn" {
             if !p.traits.contains(target) { return Err(lkp_error(c, "unknown trait " + target)) }
             return Ok(lkp_intern(p, "dyn", -1, -1, target, DomainVec[i64].new()))
@@ -302,33 +300,33 @@ fn lkp_read_type(p: LkpParser, c: LkpCursor) -> Result[i64, String] {
         return lkp_named_type(p, c, target, name)
     }
     if name == "fnptr" || name == "closure" {
-        try lkp_expect(c, 58, ":")
+        try lkp_expect(mut c, 58, ":")
         let members = DomainVec[i64].new()
         defer members.drop()
-        try lkp_type_list(p, c, members)
-        try lkp_expect(c, 58, ":")
-        let result = try lkp_read_type(p, c)
+        try lkp_type_list(p, mut c, members)
+        try lkp_expect(mut c, 58, ":")
+        let result = try lkp_read_type(p, mut c)
         return Ok(lkp_intern(p, name, result, -1, "", members.clone()))
     }
     if name == "ptr" || name == "ptr_mut" || name == "slice" || name == "slice_mut" ||
         name == "heap" || name == "ref" || name == "REF" || name == "opt_ref" || name == "OPT_REF" ||
         name == "opt" || name == "res" || name == "errunion" {
         if name == "ref" || name == "REF" || name == "opt_ref" || name == "OPT_REF" {
-            let _colon = lkp_take(c, 58)
-        } else { try lkp_expect(c, 58, ":") }
-        let inner = try lkp_read_type(p, c)
+            let _colon = lkp_take(mut c, 58)
+        } else { try lkp_expect(mut c, 58, ":") }
+        let inner = try lkp_read_type(p, mut c)
         if name == "errunion" {
-            if lkp_take(c, 58) {
-                let first = try lkp_error_member(p, c)
-                let err = try lkp_error_union(p, c, first)
+            if lkp_take(mut c, 58) {
+                let first = try lkp_error_member(p, mut c)
+                let err = try lkp_error_union(p, mut c, first)
                 return Ok(lkp_derived(p, "res", inner, err))
             }
             if lkp_type(p, inner).kind != "enum" { return Err(lkp_error(c, "expected error enum members")) }
-            return lkp_error_union(p, c, inner)
+            return lkp_error_union(p, mut c, inner)
         }
         if name == "res" {
-            try lkp_expect(c, 58, ":")
-            let err = try lkp_read_type(p, c)
+            try lkp_expect(mut c, 58, ":")
+            let err = try lkp_read_type(p, mut c)
             return Ok(lkp_derived(p, name, inner, err))
         }
         if name != "ptr" && name != "ptr_mut" { try lkp_value(p, c, inner) }
@@ -408,10 +406,9 @@ fn lkp_free_parser(p: LkpParser) {
 }
 
 fn lkp_initialize(p: LkpParser) -> Result[void, String] {
-    let prim = lkp_cursor(LkpLine { number: 0, text: "void bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize f32 f64 char String bytes mem internal_error unknown" })
-    defer prim.position.drop()
-    while lkp_peek(prim) >= 0 {
-        let name = try lkp_word(prim, "")
+    let mut prim = lkp_cursor(LkpLine { number: 0, text: "void bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 isize usize f32 f64 char String bytes mem internal_error unknown" })
+    while lkp_peek(mut prim) >= 0 {
+        let name = try lkp_word(mut prim, "")
         let id = lkp_add_type(p, lkp_new_type(name, name))
         if name != "bytes" && name != "internal_error" && name != "unknown" {
             let _old = p.primitives.insert(name, id)
@@ -447,13 +444,12 @@ fn lkp_initialize(p: LkpParser) -> Result[void, String] {
 }
 
 fn lkp_register_runtime(p: LkpParser, text: String, alias: bool) -> Result[void, String] {
-    let c = lkp_cursor(LkpLine { text: text, number: 0 })
-    defer c.position.drop()
-    let name = try lkp_word(c, "")
-    let result = lkp_primitive(p, try lkp_word(c, ""))
+    let mut c = lkp_cursor(LkpLine { text: text, number: 0 })
+    let name = try lkp_word(mut c, "")
+    let result = lkp_primitive(p, try lkp_word(mut c, ""))
     let params = DomainVec[LkpField].new()
-    while lkp_peek(c) >= 0 {
-        params.push(LkpField { name: "", type_id: lkp_primitive(p, try lkp_word(c, "")) })
+    while lkp_peek(mut c) >= 0 {
+        params.push(LkpField { name: "", type_id: lkp_primitive(p, try lkp_word(mut c, "")) })
     }
     let _old = p.runtime.insert(name, LkpSignature { name: name, result: result, params: params, runtime: true })
     if alias {
@@ -469,14 +465,14 @@ fn lkp_line(p: LkpParser, i: i64) -> LkpLine {
     return LkpLine { text: "", number: number }
 }
 
-fn lkp_comment_number(c: LkpCursor) -> Result[i64, String] {
-    let _peek = lkp_peek(c)
-    let start = c.position.index_get(0)
+fn lkp_comment_number(mut c: LkpCursor) -> Result[i64, String] {
+    let _peek = lkp_peek(mut c)
+    let start = c.position
     let mut at = start
     while byte_at(c.line.text, at) >= 48 && byte_at(c.line.text, at) <= 57 { at += 1 }
     let value = lkp_magnitude(byte_slice(c.line.text, start, at), 0, 10) ?? LKP_U32_LIMIT
     if value > LKP_U32_MAX { return Err("invalid source location") }
-    let _set = c.position.set(0, at)
+    c.position = at
     return Ok(builtin.bitcast[i64](value))
 }
 
@@ -484,38 +480,38 @@ fn lkp_global(p: LkpParser, item: LkpGlobal) {
     p.module.globals.push(item)
 }
 
-fn lkp_record_comment(p: LkpParser, c: LkpCursor) -> Result[void, String] {
-    let tag = try lkp_word(c, "")
+fn lkp_record_comment(p: LkpParser, mut c: LkpCursor) -> Result[void, String] {
+    let tag = try lkp_word(mut c, "")
     if tag == "cgu-source" {
-        let source = if lkp_peek(c) == 34 { try lkp_quoted(c, true) } else { try lkp_word(c, "") }
-        let package_name = if lkp_peek(c) == 34 { try lkp_quoted(c, true) } else { "" }
-        let shared_body = if lkp_peek(c) == 34 { try lkp_quoted(c, true) } else { "" }
+        let source = if lkp_peek(mut c) == 34 { try lkp_quoted(mut c, true) } else { try lkp_word(mut c, "") }
+        let package_name = if lkp_peek(mut c) == 34 { try lkp_quoted(mut c, true) } else { "" }
+        let shared_body = if lkp_peek(mut c) == 34 { try lkp_quoted(mut c, true) } else { "" }
         let _old = p.cgu_sources.insert(c.line.number - 1,
             LkpCguOrigin { path: source, package_name: package_name, shared_body: shared_body })
     } else if tag == "cgu-contract" {
-        let name = try lkp_quoted(c, true)
-        let _old = p.module.cgu_contracts.insert(name, try lkp_word(c, ""))
+        let name = try lkp_quoted(mut c, true)
+        let _old = p.module.cgu_contracts.insert(name, try lkp_word(mut c, ""))
     } else if tag == "cgu-owner" {
-        let kind = try lkp_word(c, "")
-        let name = try lkp_quoted(c, true)
-        let _old = p.module.cgu_owners.insert(kind + " " + name, try lkp_quoted(c, true))
+        let kind = try lkp_word(mut c, "")
+        let name = try lkp_quoted(mut c, true)
+        let _old = p.module.cgu_owners.insert(kind + " " + name, try lkp_quoted(mut c, true))
     } else if tag == "@file" {
-        let id = try lkp_comment_number(c)
-        let path = try lkp_quoted(c, true)
+        let id = try lkp_comment_number(mut c)
+        let path = try lkp_quoted(mut c, true)
         let _old = p.module.files.insert(id, path)
     } else if tag == "@loc" {
-        let file_id = try lkp_comment_number(c)
-        let line = try lkp_comment_number(c)
-        let column = try lkp_comment_number(c)
-        let _peek = lkp_peek(c)
-        let public = byte_slice(c.line.text, c.position.index_get(0), byte_len(c.line.text)) == "pub"
+        let file_id = try lkp_comment_number(mut c)
+        let line = try lkp_comment_number(mut c)
+        let column = try lkp_comment_number(mut c)
+        let _peek = lkp_peek(mut c)
+        let public = byte_slice(c.line.text, c.position, byte_len(c.line.text)) == "pub"
         p.comments.push(LkpLocation { file_id: file_id, line: line, column: column, kir_line: c.line.number, is_pub: public })
     } else if tag == "@specialization" || tag == "@wasm-package" {
-        let name = try lkp_word(c, "")
-        let value = if tag == "@specialization" { try lkp_quoted(c, true) } else { try lkp_word(c, "") }
+        let name = try lkp_word(mut c, "")
+        let value = if tag == "@specialization" { try lkp_quoted(mut c, true) } else { try lkp_word(mut c, "") }
         if value == "" { return Ok(void) }
         if tag == "@wasm-package" {
-            if byte_len(value) != 64 || lkp_peek(c) >= 0 { return Ok(void) }
+            if byte_len(value) != 64 || lkp_peek(mut c) >= 0 { return Ok(void) }
             let mut i = 0
             while i < 64 {
                 let b = byte_at(value, i)
@@ -551,9 +547,8 @@ fn lkp_scan_line(p: LkpParser, line: String, number: i64) {
     while first < stop && lkp_space(byte_at(line, first)) { first += 1 }
     if first == stop { return }
     if byte_at(line, first) == 59 {
-        let c = lkp_cursor(LkpLine { text: unsafe { keel_str_slice_cstr(line, first + 1, stop) }, number: number })
-        match lkp_record_comment(p, c) { Ok(_) => {}, Err(_) => {}, }
-        c.position.drop()
+        let mut c = lkp_cursor(LkpLine { text: unsafe { keel_str_slice_cstr(line, first + 1, stop) }, number: number })
+        match lkp_record_comment(p, mut c) { Ok(_) => {}, Err(_) => {}, }
     } else {
         p.lines.push(LkpLine { text: line, number: number })
     }
@@ -563,8 +558,8 @@ fn lkp_is_aggregate(key: String) -> bool {
     return key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" || key == "TRAIT"
 }
 
-fn lkp_declare_type(p: LkpParser, c: LkpCursor, key: String) -> Result[void, String] {
-    let name = try lkp_word(c, ":,")
+fn lkp_declare_type(p: LkpParser, mut c: LkpCursor, key: String) -> Result[void, String] {
+    let name = try lkp_word(mut c, ":,")
     let kind = if key == "ENUM" { "enum" } else if key == "TRAIT" { "trait" } else { "struct" }
     if kind == "trait" {
         if p.traits.contains(name) { return Err(lkp_error(c, "duplicate trait " + name)) }
@@ -594,21 +589,21 @@ fn lkp_find_field(fields: DomainVec[LkpField], name: String) -> i64 {
     return -1
 }
 
-fn lkp_define_type(p: LkpParser, c: LkpCursor, key: String) -> Result[void, String] {
-    let name = try lkp_word(c, ":,")
+fn lkp_define_type(p: LkpParser, mut c: LkpCursor, key: String) -> Result[void, String] {
+    let name = try lkp_word(mut c, ":,")
     let id = if key == "TRAIT" { p.traits.get(name) ?? -1 } else { p.named.get(name) ?? -1 }
     let ty = lkp_type(p, id)
-    let bracketed = lkp_take(c, 91)
-    while lkp_peek(c) >= 0 && (!bracketed || lkp_peek(c) != 93) {
+    let bracketed = lkp_take(mut c, 91)
+    while lkp_peek(mut c) >= 0 && (!bracketed || lkp_peek(mut c) != 93) {
         if key == "STRUCT" || key == "STRUCT_C" {
-            let field = try lkp_word(c, ":")
-            try lkp_expect(c, 58, ":")
+            let field = try lkp_word(mut c, ":")
+            try lkp_expect(mut c, 58, ":")
             if lkp_find_field(ty.fields, field) >= 0 { return Err(lkp_error(c, "duplicate field " + field)) }
-            let member = try lkp_read_type(p, c)
+            let member = try lkp_read_type(p, mut c)
             try lkp_value(p, c, member)
             ty.fields.push(LkpField { name: field, type_id: member })
         } else {
-            let case_name = try lkp_word(c, "")
+            let case_name = try lkp_word(mut c, "")
             let mut i = 0
             while i < ty.cases.len() {
                 if ty.cases.index_get(i).name == case_name {
@@ -619,12 +614,12 @@ fn lkp_define_type(p: LkpParser, c: LkpCursor, key: String) -> Result[void, Stri
             }
             let members = DomainVec[i64].new()
             defer members.drop()
-            if key == "TRAIT" || lkp_peek(c) == 40 { try lkp_type_list(p, c, members) }
+            if key == "TRAIT" || lkp_peek(mut c) == 40 { try lkp_type_list(p, mut c, members) }
             let mut result = -1
             if key == "TRAIT" {
-                try lkp_expect(c, 45, "-")
-                try lkp_expect(c, 62, ">")
-                result = try lkp_read_type(p, c)
+                try lkp_expect(mut c, 45, "-")
+                try lkp_expect(mut c, 62, ">")
+                result = try lkp_read_type(p, mut c)
             }
             let params = DomainVec[LkpField].new()
             i = 0
@@ -635,8 +630,8 @@ fn lkp_define_type(p: LkpParser, c: LkpCursor, key: String) -> Result[void, Stri
             ty.cases.push(LkpSignature { name: case_name, result: result, params: params })
         }
     }
-    if bracketed { try lkp_expect(c, 93, "]") }
-    return lkp_end(c)
+    if bracketed { try lkp_expect(mut c, 93, "]") }
+    return lkp_end(mut c)
 }
 
 fn lkp_signature_equal(a: LkpSignature, b: LkpSignature, skip: i64) -> bool {
@@ -660,21 +655,21 @@ fn lkp_lookup_function(p: LkpParser, c: LkpCursor, name: String) -> Result[LkpSi
     }
 }
 
-fn lkp_declare_function(p: LkpParser, c: LkpCursor, external: bool, imported: bool) -> Result[i64, String] {
-    let name = try lkp_word(c, "")
+fn lkp_declare_function(p: LkpParser, mut c: LkpCursor, external: bool, imported: bool) -> Result[i64, String] {
+    let name = try lkp_word(mut c, "")
     if starts_with(name, "$kir.") { return Err(lkp_error(c, "reserved KIR intrinsic name " + name)) }
-    let result = try lkp_read_type(p, c)
+    let result = try lkp_read_type(p, mut c)
     let params = DomainVec[LkpField].new()
     defer params.drop()
-    let bracketed = !p.legacy && lkp_take(c, 91)
-    while lkp_peek(c) >= 0 && (!bracketed || lkp_peek(c) != 93) {
+    let bracketed = !p.legacy && lkp_take(mut c, 91)
+    while lkp_peek(mut c) >= 0 && (!bracketed || lkp_peek(mut c) != 93) {
         let mut label = "p" + fmt_i64(params.len())
         let mut ty = lkp_primitive(p, "i64")
         if external {
-            ty = try lkp_read_type(p, c)
+            ty = try lkp_read_type(p, mut c)
         } else {
-            label = try lkp_word(c, ":")
-            if lkp_take(c, 58) { ty = try lkp_read_type(p, c) }
+            label = try lkp_word(mut c, ":")
+            if lkp_take(mut c, 58) { ty = try lkp_read_type(p, mut c) }
             else if !p.legacy { return Err(lkp_error(c, "expected a type for parameter " + label)) }
         }
         if !p.legacy {
@@ -683,8 +678,8 @@ fn lkp_declare_function(p: LkpParser, c: LkpCursor, external: bool, imported: bo
         }
         params.push(LkpField { name: label, type_id: ty })
     }
-    if bracketed { try lkp_expect(c, 93, "]") }
-    try lkp_end(c)
+    if bracketed { try lkp_expect(mut c, 93, "]") }
+    try lkp_end(mut c)
     let sig = LkpSignature { name: name, result: result, params: params }
     if !p.legacy {
         if name == "main" && (external || !params.is_empty()) { return Err(lkp_error(c, "main must be defined with no parameters")) }
@@ -741,8 +736,8 @@ fn lkp_cleanup_signature(p: LkpParser, sig: LkpSignature) -> bool {
         (sig.params.index_get(2).type_id == integer || lkp_cleanup_callback(p, sig.params.index_get(2).type_id))
 }
 
-fn lkp_context_id(p: LkpParser, c: LkpCursor) -> Result[u64, String] {
-    let token = try lkp_word(c, "")
+fn lkp_context_id(p: LkpParser, mut c: LkpCursor) -> Result[u64, String] {
+    let token = try lkp_word(mut c, "")
     return match p.aliases.get(token) {
         Some(id) => Ok(id),
         None => lkp_unsigned(c, token),
@@ -821,8 +816,8 @@ fn lkp_find_binding(scope: LkpScope, name: String) -> Option[LkpOperand] {
     return None
 }
 
-fn lkp_lookup_var(p: LkpParser, c: LkpCursor, scope: LkpScope) -> Result[LkpOperand, String] {
-    let name = try lkp_word(c, "")
+fn lkp_lookup_var(p: LkpParser, mut c: LkpCursor, scope: LkpScope) -> Result[LkpOperand, String] {
+    let name = try lkp_word(mut c, "")
     if let Some(binding) = lkp_find_binding(scope, name) { return Ok(binding) }
     if p.legacy { return Ok(LkpOperand { kind: "binding", text: name, index: lkp_primitive(p, "i64") }) }
     return Err(lkp_error(c, "unknown variable " + name))
@@ -876,20 +871,20 @@ fn lkp_exits(scope: LkpScope, base: i64, out: DomainVec[i64]) {
     }
 }
 
-fn lkp_word_arg(c: LkpCursor, operands: DomainVec[LkpOperand], delimiters: String) -> Result[String, String] {
-    let text = try lkp_word(c, delimiters)
+fn lkp_word_arg(mut c: LkpCursor, operands: DomainVec[LkpOperand], delimiters: String) -> Result[String, String] {
+    let text = try lkp_word(mut c, delimiters)
     operands.push(LkpOperand { kind: "word", text: text })
     return Ok(text)
 }
 
-fn lkp_string_arg(c: LkpCursor, operands: DomainVec[LkpOperand]) -> Result[String, String] {
-    let text = try lkp_quoted(c, false)
+fn lkp_string_arg(mut c: LkpCursor, operands: DomainVec[LkpOperand]) -> Result[String, String] {
+    let text = try lkp_quoted(mut c, false)
     operands.push(LkpOperand { kind: "string", text: text })
     return Ok(text)
 }
 
-fn lkp_type_arg(p: LkpParser, c: LkpCursor, operands: DomainVec[LkpOperand]) -> Result[i64, String] {
-    let id = try lkp_read_type(p, c)
+fn lkp_type_arg(p: LkpParser, mut c: LkpCursor, operands: DomainVec[LkpOperand]) -> Result[i64, String] {
+    let id = try lkp_read_type(p, mut c)
     operands.push(LkpOperand { kind: "type", index: id })
     return Ok(id)
 }
@@ -941,10 +936,10 @@ fn lkp_float_operand(out: DomainVec[LkpOperand], value: f64) {
     let _set = out.set(index, operand)
 }
 
-fn lkp_scalar(p: LkpParser, c: LkpCursor, out: DomainVec[LkpOperand]) -> Result[i64, String] {
-    let id = try lkp_type_arg(p, c, out)
+fn lkp_scalar(p: LkpParser, mut c: LkpCursor, out: DomainVec[LkpOperand]) -> Result[i64, String] {
+    let id = try lkp_type_arg(p, mut c, out)
     let kind = lkp_type(p, id).kind
-    let token = try lkp_word_arg(c, out, "")
+    let token = try lkp_word_arg(mut c, out, "")
     if kind == "bool" {
         try lkp_flag(c, token)
         lkp_int_operand(out, if token == "1" { 1 } else { 0 })
@@ -1163,8 +1158,8 @@ fn lkp_manager(p: LkpParser, operand: i64) -> bool {
     return name == "ArenaMgr" || name == "std.mem.ArenaMgr"
 }
 
-fn lkp_context_arg(p: LkpParser, c: LkpCursor, out: DomainVec[LkpOperand]) -> Result[u64, String] {
-    let id = try lkp_context_id(p, c)
+fn lkp_context_arg(p: LkpParser, mut c: LkpCursor, out: DomainVec[LkpOperand]) -> Result[u64, String] {
+    let id = try lkp_context_id(p, mut c)
     out.push(LkpOperand { kind: "word", text: fmt_u64(id), integer_bits: Some(id) })
     return Ok(id)
 }
