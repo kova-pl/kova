@@ -19,7 +19,8 @@ fn lil_trim_cleanups(b: LilBody, len: i64) {
 
 fn lil_cleanup_to(b: LilBody, base: i64) -> Result[void, String] {
     let mut i = b.cleanups.len()
-    let mut entered = false
+    let mut previous = ""
+    let mut cancelled = b.cleanup_cancelled
     while i > base && !lil_dead(b) {
         i -= 1
         let cleanup = b.cleanups.index_get(i)
@@ -31,23 +32,29 @@ fn lil_cleanup_to(b: LilBody, base: i64) -> Result[void, String] {
             defer cleanups.drop()
             let mut at = 0
             while at < cleanup.locals { locals.push(b.locals.index_get(at)); at += 1 }
-            let child = LilBody { module: b.module, out: b.out, allocas: b.allocas, locals: locals,
-                                 loops: b.loops, cleanups: cleanups, state: b.state, ty: b.ty, scope: b.scope }
-            // The marker survives only up to the coroutine transform. Ordinary
-            // LLVM code sees a no-op intrinsic, never a runtime cleanup stack.
-            if !entered && b.module.options.target.kind == 1 {
-                entered = true
-                try lil_declare(b.module, "llvm.donothing", "void", "", "")
-                lil_instruction(b, "call void @llvm.donothing() \"keel.cleanup.enter\"")
+            // Save the exit cause before masking cancellation. One shield
+            // covers the whole LIFO sequence and any nested lexical cleanup.
+            // It preserves an outer deadline and is a no-op outside a task.
+            // Managed polls replace this tagged pair with task-owned state.
+            if previous == "" && b.shield_cleanup {
+                if b.module.symbols.contains("keel_task_is_cancelled") {
+                    cancelled = lil_value(b, "bool", "call i1 @keel_task_is_cancelled()").ir
+                }
+                try lil_declare(b.module, "keel_cancel_shield_enter", "i64", "i64", "")
+                try lil_declare(b.module, "keel_cancel_shield_leave", "void", "i64", "")
+                previous = lil_value(b, "u64", "call i64 @keel_cancel_shield_enter(i64 -1) \"keel.cleanup.enter\"").ir
             }
+            let child = LilBody { module: b.module, out: b.out, allocas: b.allocas, locals: locals,
+                                 loops: b.loops, cleanups: cleanups, state: b.state, ty: b.ty, scope: b.scope,
+                                 cleanup_cancelled: cancelled }
             let _end = try lil_statements(child, cleanup.start, cleanup.end)
             if !lil_dead(child) {
                 if !cleanups.is_empty() { try lil_cleanup_to(child, 0) }
             }
         }
     }
-    if entered && !lil_dead(b) {
-        lil_instruction(b, "call void @llvm.donothing() \"keel.cleanup.leave\"")
+    if previous != "" && !lil_dead(b) {
+        lil_instruction(b, "call void @keel_cancel_shield_leave(i64 " + previous + ") \"keel.cleanup.leave\"")
     }
     return Ok(void)
 }

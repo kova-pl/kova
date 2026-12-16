@@ -1,4 +1,5 @@
 """Exercise live coroutine frames, not merely a stackless mode request."""
+from itertools import product
 import os
 from pathlib import Path
 import re
@@ -52,20 +53,20 @@ def test_owned_caller_and_callee_cleanup(tmp_path, level):
                             f"--opt={level}", "-o", exe], cwd=tmp_path,
                            env=env, capture_output=True, text=True, timeout=180)
     assert build.returncode == 0, build.stderr
-    for local in (True, False):
-        for mode in ("normal", "cancel", "early", "error"):
-            cancel = mode == "cancel"
-            settings = dict(env, KOVA_FRAME_TRACE="1", KOVA_TEST_LOCAL=str(int(local)),
-                            KOVA_TEST_CANCEL=str(int(cancel)), KOVA_TEST_ERROR=str(int(mode == "error")),
-                            KOVA_TEST_EARLY=str(int(mode == "early")))
-            run = subprocess.run([exe], env=settings, text=True, capture_output=True, timeout=20)
-            assert run.returncode == 42, (local, mode, run.stdout, run.stderr[-800:])
-            if mode == "early":
-                assert run.stdout.splitlines() == ["early", "drop 7", "drop 42", "drained"]
-                check_frames(run.stderr, 3)
-                continue
+    for local, capture, mode in product((True, False), (True, False), ("normal", "cancel", "early", "error")):
+        settings = dict(env, KOVA_FRAME_TRACE="1", KOVA_TEST_LOCAL=str(int(local)),
+                        KOVA_TEST_CAPTURE=str(int(capture)), KOVA_TEST_CANCEL=str(int(mode == "cancel")),
+                        KOVA_TEST_ERROR=str(int(mode == "error")), KOVA_TEST_EARLY=str(int(mode == "early")))
+        run = subprocess.run([exe], env=settings, text=True, capture_output=True, timeout=20)
+        assert run.returncode == 42, (local, capture, mode, run.stdout, run.stderr[-800:])
+        if mode == "early":
+            assert run.stdout.splitlines() == ["early", "drop 7", "drop 42", "drained"]
+        else:
             assert run.stdout.splitlines() == [
-                "leaving", "left", *(["rollback"] if cancel or mode == "error" else []),
-                "drop 42", "outer", "drop 7", "drained",
+                "leaving", "left", *(["rollback"] if mode in ("cancel", "error") else []),
+                "drop 42", "outer", *(["void canceled"] if mode == "cancel" else []), "drop 7", "drained",
             ]
-            check_frames(run.stderr, 4 if mode == "error" else 5)
+        if capture:
+            assert "kova-frame" not in run.stderr
+        else:
+            check_frames(run.stderr, {"early": 3, "error": 4}.get(mode, 5))

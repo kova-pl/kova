@@ -10,6 +10,11 @@ extern "C" fn keel_io_reactor_destroy(reactor: i64)
 extern "C" fn keel_sl_stats_spawned() -> i64
 extern "C" fn keel_sl_stats_suspends() -> i64
 
+extern "C" fn calloc(count: i64, width: i64) -> i64
+extern "C" fn free(address: i64)
+extern "C" fn keel_atomic_i64_fetch_add(address: i64, delta: i64, order: i32) -> i64
+extern "C" fn keel_atomic_i64_load(address: i64, order: i32) -> i64
+
 @unique
 struct Token { id: i64 }
 impl Drop for Token {
@@ -18,7 +23,7 @@ impl Drop for Token {
     }
 }
 
-fn leaf(reactor: i64, cancel: bool, failure: bool, move delivered: Token) -> Result[void, i64] {
+fn leaf(ready: i64, reactor: i64, cancel: bool, failure: bool, move delivered: Token) -> Result[void, i64] {
     defer delivered.drop()
     errdefer { println("rollback") }
     defer {
@@ -27,6 +32,7 @@ fn leaf(reactor: i64, cancel: bool, failure: bool, move delivered: Token) -> Res
         println("left")
     }
     if failure { return Err(17) }
+    let _signal = unsafe { keel_atomic_i64_fetch_add(ready, 1, 3) }
     let delay = if cancel { 10000000000 } else { 1000000 }
     let status = unsafe { keel_io_reactor_sleep_ns(reactor, delay) }
     assert_eq(delivered.id, 42)
@@ -35,8 +41,9 @@ fn leaf(reactor: i64, cancel: bool, failure: bool, move delivered: Token) -> Res
     return Ok(void)
 }
 
-fn outer(reactor: i64, cancel: bool, failure: bool, early: bool, move primary: Token) {
+fn outer(ready: i64, reactor: i64, cancel: bool, failure: bool, early: bool, move primary: Token) {
     let rest = Token { id: 7 }
+    errdefer println("void canceled")
     // Implicit cleanup remains armed in the caller across all nested polls.
     for i in 0..3 {
         assert_eq(unsafe { keel_io_reactor_sleep_ns(reactor, 1000000) }, 0)
@@ -46,7 +53,7 @@ fn outer(reactor: i64, cancel: bool, failure: bool, early: bool, move primary: T
         println("early")
         return
     }
-    let status = leaf(reactor, cancel, failure, move primary)
+    let status = leaf(ready, reactor, cancel, failure, move primary)
     assert_eq(status.is_err(), cancel || failure)
     assert_eq(rest.id, 7)
     println("outer")
@@ -56,6 +63,10 @@ fn main() -> i64 {
     let cancel = (env_get("KOVA_TEST_CANCEL") ?? "") == "1"
     let failure = (env_get("KOVA_TEST_ERROR") ?? "") == "1"
     let early = (env_get("KOVA_TEST_EARLY") ?? "") == "1"
+    let capture = (env_get("KOVA_TEST_CAPTURE") ?? "") == "1"
+    let ready = unsafe { calloc(1, 8) }
+    assert(ready != 0)
+    defer { unsafe { free(ready) } }
     let local = (env_get("KOVA_TEST_LOCAL") ?? "") == "1"
     let reactor = unsafe { keel_io_reactor_create() }
     assert(reactor != 0)
@@ -66,20 +77,29 @@ fn main() -> i64 {
     defer launcher.destroy()
     let parent = TaskScope.new(launcher, Deadline.none())
     assert(parent.spawn(move || {
-        assert(manager.spawn(move || {
+        if capture {
+            // Owned submission reserves its slot before moving the payload.
             let ticket = Token { id: 42 }
-            outer(reactor, cancel, failure, early, move ticket)
-        }).is_ok())
+            assert(manager.spawn(move || {
+                outer(ready, reactor, cancel, failure, early, move ticket)
+            }).is_ok())
+        } else {
+            assert(manager.spawn(move || {
+                let ticket = Token { id: 42 }
+                outer(ready, reactor, cancel, failure, early, move ticket)
+            }).is_ok())
+        }
     }).is_ok())
     assert(launcher.join(Deadline.none()))
     if cancel {
-        // Pump local work too. Cancel only when the fourth wait has parked,
-        // never during the three required successful resumptions.
+        // Both paths have resumed three times before signalling. The managed
+        // path additionally proves that the fourth wait really parked.
         let end = monotonic_now_ns() + 3000000000
-        while unsafe { keel_sl_stats_suspends() } < 4 {
+        while unsafe { keel_atomic_i64_load(ready, 1) } == 0 || (!capture && unsafe { keel_sl_stats_suspends() } < 4) {
             assert(monotonic_now_ns() < end)
             assert(!manager.join(Deadline.at_ns(monotonic_now_ns() + 10000000)))
         }
+        if capture { assert(!manager.join(Deadline.at_ns(monotonic_now_ns() + 10000000))) }
         assert_eq(manager.active(), 1)
         parent.cancel()
         parent.cancel()
@@ -93,8 +113,7 @@ fn main() -> i64 {
     }
     assert_eq(manager.active(), 0)
     assert_eq(manager.completed(), 1)
-    assert_eq(unsafe { keel_sl_stats_spawned() }, 1)
-
+    assert_eq(unsafe { keel_sl_stats_spawned() }, if capture { 0 } else { 1 })
     println("drained")
     return 42
 }
