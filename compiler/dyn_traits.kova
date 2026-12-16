@@ -8,6 +8,14 @@ fn trait_supertraits(decl_scope: DeclScope, trait_ty: i64) -> i64 {
     return ivec_get(aggregate_entry(decl_scope, trait_ty), 13)
 }
 
+// NoDrop is only a supertrait contract for non-owning dynamic handles.
+// It is not a general Copy, Send, Sync or lifetime proof.
+const DYN_SUPER_NO_DROP: i64 = -106
+
+fn dyn_no_drop(decl_scope: DeclScope, trait_ty: i64) -> bool {
+    return trait_ty >= 0 && contains_number(trait_supertraits(decl_scope, trait_ty), DYN_SUPER_NO_DROP)
+}
+
 fn read_supertraits(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, trait_ty: i64, store: bool) -> bool {
     if !consume_kind(input_scope, frame_scope, TOK_COLON) { return true }
     let mut more = true
@@ -15,6 +23,13 @@ fn read_supertraits(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         let pos = cur_pos(frame_scope)
         let name = peek_text(input_scope, frame_scope)
         if !expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_IDENT, "a supertrait name") { return false }
+        if name == "NoDrop" && peek_kind(input_scope, frame_scope) != TOK_DOT {
+            if store {
+                let _marker = ivec_push(trait_supertraits(decl_scope, trait_ty), DYN_SUPER_NO_DROP)
+            }
+            more = consume_kind(input_scope, frame_scope, TOK_PLUS)
+            continue
+        }
         let target = resolve_package_type_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
         if store {
             let bound = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, target)
@@ -217,6 +232,10 @@ fn check_dyn_contract(input_scope: InputScope, decl_scope: DeclScope, frame_scop
     let mut good = true
     while i < ivec_len(methods) {
         let signature = ivec_get(methods, i)
+        if dyn_no_drop(decl_scope, trait_ty) && mutable_dyn_method(signature) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0884", "NoDrop dyn handles cannot expose mut self")
+            return false
+        }
         if signature_effect_parameter(signature) != 0 {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0884", "dyn slots cannot encode conditional callback effects")
             return false
@@ -317,12 +336,14 @@ fn dyn_entry_abi(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fr
         }
         if aggregate_kind(decl_scope, ty) == AGG_DYN {
             let trait_ty = type_component(decl_scope, ty, 0)
+            if dyn_no_drop(decl_scope, trait_ty) { buf_push_str(out, "/NoDrop") }
             let methods = member_types(decl_scope, trait_ty)
             let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty)
             for i in 0..ivec_len(methods) {
                 let signature = ivec_get(methods, i)
                 if dyn_signature_issue(decl_scope, ty, signature, false) != DYN_ISSUE_NONE { continue }
                 let flags = trait_method_flags(decl_scope, trait_ty, i)
+                if has_decl_flag(flags, DECL_IO) { buf_push_str(out, "/io") }
                 let params = dyn_method_params(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, signature)
                 let ret = normalize_dyn_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, ivec_get(signature, 6))
                 let _ret = ivec_push(layouts, ret)
