@@ -36,6 +36,8 @@ typedef struct {
     keel_task_envelope_64b_t envelope;
     keel_task_causal_slot_t causal;
     keel_task_local_t* task_local;
+    struct keel_cancel_owner* inherited_cancel;
+    struct keel_cancel_state* saved_cancel;
     keel_async_slab_t slab;
     keel_wait_op_t wait;
     keel_carrier_wait_node_t node;
@@ -103,6 +105,8 @@ void* kova_sl_task_alloc(size_t bytes) {
     sl_task_platform_t* platform = (void*)((char*)view + offset);
     platform->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     platform->task_local = keel_task_local_retain(*keel_task_local_current());
+    // Only heap-owned lineage may outlive the spawning frame.
+    platform->inherited_cancel = keel_cancel_owner_retain(keel_task_ambient_cancel());
     platform->wake_target.task = view;
     atomic_init(&platform->wake_target.claimed, 0);
     keel_async_slab_init(&platform->slab, KEEL_ASYNC_FRAME_LIMIT);
@@ -119,8 +123,22 @@ void* kova_sl_task_alloc(size_t bytes) {
 void kova_sl_task_free(sl_task_view_t* view) {
     keel_task_envelope_release(view->envelope);
     keel_task_local_release(*view->task_local);
+    keel_cancel_owner_release(view->platform->inherited_cancel);
     keel_task_causal_clear_admissions(view->causal);
     keel_task_aligned_free(view);
+}
+
+// A local pump can run under a different scope on every resume. Bind only
+// during the step (including destruction) and restore before parking.
+void kova_sl_bind_cancel(sl_task_view_t* view) {
+    keel_context_frame_t* frame = keel_current_frame();
+    view->platform->saved_cancel = frame->cancel_state;
+    frame->cancel_state = (struct keel_cancel_state*)view->platform->inherited_cancel;
+}
+
+void kova_sl_unbind_cancel(sl_task_view_t* view) {
+    keel_current_frame()->cancel_state = view->platform->saved_cancel;
+    view->platform->saved_cancel = NULL;
 }
 
 extern void kova_sl_wait_wake(void* task, int32_t status);
