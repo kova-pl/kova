@@ -11,7 +11,7 @@ import llvm_ir_lower
 import llvm_ir_stackless
 import llvm_kir_parse
 import runtime_abi
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import std.fmt.{Buf, fmt_i64}
@@ -23,7 +23,7 @@ extern "C" fn keel_llvm_bridge_gzip_size(data: *const u8, length: i64) -> i64
 extern "C" fn keel_llvm_bridge_wasm_symbols(path: *mut u8, output: *mut u8, error: *mut u8) -> i32
 extern "C" fn keel_llvm_bridge_cgu_run_coroutine_passes(cgu: *mut void, error: *mut u8) -> i32
 
-pub fn lie_gzip_size(bytes: Bytes) -> Option[i64] {
+pub fn lie_gzip_size(bytes: DomainBytes) -> Option[i64] {
     let size = unsafe { keel_llvm_bridge_gzip_size(bytes.as_mut_ptr(), bytes.len()) }
     return if size < 0 { None } else { Some(size) }
 }
@@ -56,7 +56,7 @@ pub fn lie_wasm_runtime_dir() -> String {
 }
 
 fn lie_emit(cgu: LilCgu, ll: String, object: String, options: LilBackendOptions,
-            storage: DomainVec[Bytes]) -> Result[void, String] {
+            storage: DomainVec[DomainBytes]) -> Result[void, String] {
     try lil_cgu_load(cgu, ll, options)
     let path = try lil_cstring(object, storage, false)
     let dwo = try lil_cstring(options.split_dwarf_output, storage, true)
@@ -90,7 +90,7 @@ fn lie_intrinsics(kir: String) -> String {
 
 fn lie_split_coroutines(ll: String, options: LilBackendOptions, pic: bool) -> Result[String, String] {
     if !contains(ll, " presplitcoroutine") { return Ok(ll) }
-    let storage = DomainVec[Bytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, pic, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -282,7 +282,7 @@ pub fn lie_wasm_effects(kir: String, target: String, raw: String) -> Result[Stri
     defer lie_destroy_linkage(linkage)
     let parsed = try lkp_parse_kir(kir)
     defer lkp_free_module(parsed)
-    let storage = DomainVec[Bytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(LilBackendOptions { target: target, opt_level: 2 }, false, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -472,7 +472,7 @@ fn lie_wasm_symbols(path: String) -> Result[DomainVec[String], String] {
     if scratch == "" { return Err("cannot create WASM symbol scratch directory") }
     defer hpb_remove_scratch(scratch)
     let table = host_path_join(scratch, "symbols.json")
-    let storage = DomainVec[Bytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let input = try lil_cstring(path, storage, false)
     let output = try lil_cstring(table, storage, false)
@@ -510,7 +510,7 @@ pub fn lie_link_chunk(kir: String, target: String, opt: i64, debug: bool,
     let linkage = try lie_linkage(raw)
     defer lie_destroy_linkage(linkage)
     let options = LilBackendOptions { target: target, opt_level: opt, wasm_debug: debug }
-    let storage = DomainVec[Bytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, true, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -771,7 +771,7 @@ pub fn lie_link_trace(kir: String, target: String, opt: i64, debug: bool, object
     let parsed = try lkp_parse_kir(kir)
     defer lkp_free_module(parsed)
     let options = LilBackendOptions { target: target, opt_level: opt, wasm_debug: debug, libraries: libraries }
-    let storage = DomainVec[Bytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, false, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -863,7 +863,7 @@ fn lie_release_sidecar(executable: String) -> Result[void, String] {
 }
 
 fn lie_native_link(cgu: LilCgu, object: String, output: String, options: LilBackendOptions,
-                   storage: DomainVec[Bytes]) -> Result[void, String] {
+                   storage: DomainVec[DomainBytes]) -> Result[void, String] {
     let args = DomainVec[String].new()
     defer args.drop()
     let objects = DomainVec[String].new()
@@ -876,7 +876,7 @@ fn lie_native_link(cgu: LilCgu, object: String, output: String, options: LilBack
 }
 
 pub fn lie_link_object(object: String, output: String, options: LilBackendOptions) -> Result[void, String] {
-    let storage = DomainVec[Bytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, true, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -927,7 +927,7 @@ pub fn lie_link_observed(kir: String, output: String, object: String,
     if options.release_symbols && host_os() == "windows" {
         return Err("release line-table sidecars require a Mach-O or ELF executable")
     }
-    let storage = DomainVec[Bytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, true, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
@@ -1140,7 +1140,7 @@ pub fn lie_compile_probe(kir: String, object: String, raw: String) -> Result[voi
     let parsed = try lkp_parse_kir(kir)
     defer lkp_free_module(parsed)
     let options = lie_native_object_options(object, LilBackendOptions {})
-    let storage = DomainVec[Bytes].new()
+    let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, true, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }

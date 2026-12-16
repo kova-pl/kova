@@ -32,7 +32,7 @@ import host_project_build
 import host_driver_tools
 import host_platform_services
 import host_wasm_std_policy
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
@@ -254,7 +254,7 @@ fn hac_render_index(path: String, digests: DomainVec[String]) -> Result[String, 
     return Ok(blake3_hex(host_path_basename(path) + rows) + "\n" + rows)
 }
 fn hac_publish_index(fs: BuildCacheFs, path: String, digests: DomainVec[String]) -> Result[void, String] {
-    let bytes = Bytes.from_str(try hac_render_index(path, digests)) catch { return Err("cannot allocate cache index") }
+    let bytes = DomainBytes.from_str(try hac_render_index(path, digests)) catch { return Err("cannot allocate cache index") }
     defer bytes.drop()
     return fs.publish_cache_file(path, bytes)
 }
@@ -282,7 +282,7 @@ pub fn hac_cgu_lookup(layout: HacCacheLayout, key: String, split_dwarf: bool) ->
 // Use the complete object bytes as the equivalence test, including all
 // relocations and symbol identities. The action path is still per CGU.
 fn hac_publish_cgu_blob(layout: HacCacheLayout, fs: BuildCacheFs,
-                        name: String, digest: String, object: Bytes) -> Result[void, String] {
+                        name: String, digest: String, object: DomainBytes) -> Result[void, String] {
     let blob = hac_cas_path(layout, digest)
     if hac_file_digest(blob, false) != digest {
         try build_cache_publish_blob(fs, digest, object)
@@ -293,7 +293,7 @@ fn hac_publish_cgu_blob(layout: HacCacheLayout, fs: BuildCacheFs,
     return Ok(void)
 }
 // Callers hold the per-key writer lock until the index has been published.
-pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Option[Bytes],
+pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: DomainBytes, dwo: Option[DomainBytes],
                      share_blob: bool) -> Result[String, String] {
     if layout.root == "" || !build_digest_valid(key) || object.is_empty() {
         return Err("cannot verify newly compiled CGU artifacts")
@@ -355,9 +355,9 @@ pub struct HacWasmChunk {
     pub name: String, pub key: String,
 }
 pub struct HacWasmCached {
-    pub bytes: Bytes, pub hit: bool,
+    pub bytes: DomainBytes, pub hit: bool,
 }
-pub fn hac_wasm_lookup(layout: HacCacheLayout, key: String) -> Option[Bytes] {
+pub fn hac_wasm_lookup(layout: HacCacheLayout, key: String) -> Option[DomainBytes] {
     if layout.root == "" || !build_digest_valid(key) { return None }
     let cache = build_cas_open(layout.root) catch { return None }
     defer build_cas_close(cache)
@@ -387,7 +387,7 @@ pub fn hac_wasm_lookup(layout: HacCacheLayout, key: String) -> Option[Bytes] {
     }
     return value
 }
-pub fn hac_wasm_store(layout: HacCacheLayout, chunk: HacWasmChunk, bytes: Bytes) -> Result[void, String] {
+pub fn hac_wasm_store(layout: HacCacheLayout, chunk: HacWasmChunk, bytes: DomainBytes) -> Result[void, String] {
     if !build_digest_valid(chunk.key) { return Err("invalid WASM chunk key for `" + chunk.name + "`") }
     let magic: [8]u8 = [0, 97, 115, 109, 1, 0, 0, 0]
     let mut i = 0
@@ -415,7 +415,7 @@ fn hac_lock_file(path: String) -> Result[i64, String] {
 }
 fn hac_unlock_file(lock: i64) { unsafe { keel_rt_host_unlock_file(lock) } }
 pub fn hac_cached_wasm_chunk(layout: HacCacheLayout, chunk: HacWasmChunk, lock: HacCacheLock,
-    compile: fn(HacWasmChunk) -> Result[Bytes, String], queue: Option[HostCacheGcQueue]) -> Result[HacWasmCached, String] {
+    compile: fn(HacWasmChunk) -> Result[DomainBytes, String], queue: Option[HostCacheGcQueue]) -> Result[HacWasmCached, String] {
     if !build_digest_valid(chunk.key) { return Err("invalid WASM chunk key for `" + chunk.name + "`") }
     let pinned = build_cas_open_with_gc(layout.root, queue) catch {
         return Ok(HacWasmCached { bytes: try compile(chunk), hit: false })

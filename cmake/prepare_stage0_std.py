@@ -64,9 +64,10 @@ def seed_domain_storage(text):
     # Preserve diagnostic strings, emitted source, and HIR name comparisons.
     if "Domain" not in text or "package compiler.storage" in text.splitlines():
         return text
-    names = {"DomainVec": "Vec", "DomainMap": "HashMap", "DomainSet": "HashSet"}
+    text = text.replace("import stage1.storage.bytes.{DomainBytes}", "import std.bytes.{Bytes}")
+    names = {"DomainVec": "Vec", "DomainMap": "HashMap", "DomainSet": "HashSet", "DomainBytes": "Bytes"}
     text = re.sub(r"(?m)^import stage1\.storage\.(?:vec|map)\.\{", "import std.collections.{", text)
-    return re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*|\bDomain(?:Vec|Map|Set)\b',
+    return re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*|\bDomain(?:Vec|Map|Set|Bytes)\b',
                   lambda m: names.get(m[0], m[0]), text)
 
 

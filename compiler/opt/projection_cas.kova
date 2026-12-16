@@ -6,7 +6,7 @@ package kova_stage1
 import build_cas.{BuildCas, build_cas_open, build_cas_close, build_cas_get, build_cas_put,
     build_publish_cache_text, build_read_cache_text}
 import build_dag.{build_digest_valid}
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.collections.ring_buf.{RingBuf}
@@ -116,7 +116,7 @@ pub fn projection_cas_key(local_digest: u64, fields: DomainVec[ProjectedFieldAcc
 
 struct ProjectionRamRing {
     fifo: RingBuf[String],
-    blobs: DomainMap[String, Bytes],
+    blobs: DomainMap[String, DomainBytes],
     live_bytes: DomainVec[i64],
     byte_limit: i64,
 }
@@ -126,12 +126,12 @@ impl ProjectionRamRing {
         let live_bytes = DomainVec[i64].with_capacity(1)
         live_bytes.push(0)
         return ProjectionRamRing {
-            fifo: RingBuf[String].with_capacity(entries), blobs: DomainMap[String, Bytes].new(),
+            fifo: RingBuf[String].with_capacity(entries), blobs: DomainMap[String, DomainBytes].new(),
             live_bytes: live_bytes, byte_limit: byte_limit,
         }
     }
 
-    fn remember(self, digest: String, bytes: Bytes) {
+    fn remember(self, digest: String, bytes: DomainBytes) {
         let size = bytes.len()
         if self.fifo.capacity() == 0 || size > self.byte_limit || self.blobs.contains(digest) { return }
         let owned = bytes.slice_owned(0, size) catch { return }
@@ -147,7 +147,7 @@ impl ProjectionRamRing {
         self.live_bytes.set(0, used + size)
     }
 
-    fn lookup(self, digest: String) -> Option[Bytes] {
+    fn lookup(self, digest: String) -> Option[DomainBytes] {
         let Some(blob) = self.blobs.get(digest) else { return None }
         let copy = blob.slice_owned(0, blob.len()) catch { return None }
         return Some(copy)
@@ -177,7 +177,7 @@ pub enum ProjectionCacheTier {
 pub struct ProjectionArtifact {
     pub digest: String,
     // Caller owns this buffer.
-    pub bytes: Bytes,
+    pub bytes: DomainBytes,
     pub tier: ProjectionCacheTier,
 }
 
@@ -202,7 +202,7 @@ impl ProjectionCas {
         build_cas_close(disk)
     }
 
-    pub fn store(self, key: ProjectionCasKey, bytes: Bytes) -> Result[String, String] {
+    pub fn store(self, key: ProjectionCasKey, bytes: DomainBytes) -> Result[String, String] {
         let digest = try self.store_blob(bytes)
         let path = "projection-v1/" + key.hex()
         try build_publish_cache_text(self.disk, path, digest)
@@ -210,7 +210,7 @@ impl ProjectionCas {
     }
 
     // A consumer with an atomic manifest can publish the address there.
-    pub fn store_blob(self, bytes: Bytes) -> Result[String, String] {
+    pub fn store_blob(self, bytes: DomainBytes) -> Result[String, String] {
         let digest = try build_cas_put(self.disk, bytes)
         self.ring.remember(digest, bytes)
         return Ok(digest)

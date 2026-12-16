@@ -15,7 +15,7 @@ import opt.kbm3_layout.{FrozenImage, ImageReadMode}
 import llvm_kir_parse.{lkp_hash_shard}
 import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_frontend_pass_stamp}
 import dev_cache.shm_zero_copy_comptime.{SHM_COMPTIME_FILE_HEADER, shm_encode_comptime_file, shm_comptime_file_payload}
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
@@ -56,7 +56,7 @@ pub fn host_semantic_id_64(fingerprint: String, canonical: String) -> u64 {
 }
 
 pub fn host_float_bits(value: f64, width: i64) -> u64 {
-    let mut storage = Bytes.try_with_capacity(8) catch { assert_msg(false, "cannot allocate float bit storage"); return 0 }
+    let mut storage = DomainBytes.try_with_capacity(8) catch { assert_msg(false, "cannot allocate float bit storage"); return 0 }
     defer storage.drop()
     let address = hfc_bytes_address(storage)
     return unsafe {
@@ -118,7 +118,7 @@ extern "C" fn keel_eprintln(text: String)
 extern "C" fn keel_buf_push_text_slice(buffer: i64, text: String, start: i64, end: i64)
 extern "C" fn keel_rt_host_stdout_path() -> String
 
-fn hfc_bytes_address(bytes: Bytes) -> i64 {
+fn hfc_bytes_address(bytes: DomainBytes) -> i64 {
     return unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
 }
 
@@ -146,7 +146,7 @@ struct HfcInputs {
     memo: Option[BuildCacheFs],
 }
 
-fn hfc_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
+fn hfc_read_bytes(path: String, limit: i64) -> Result[DomainBytes, String] {
     let fs = try BuildCacheFs.open(hfc_dirname(path))
     defer fs.destroy()
     return fs.read_bytes(hfc_basename(path), limit)
@@ -154,13 +154,13 @@ fn hfc_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
 
 // Read a known-size input with one open and one allocation. The extra byte
 // detects growth even if the caller's subsequent metadata check misses it.
-fn hfc_read_stamped_bytes(path: String, size: i64, limit: i64) -> Result[Bytes, String] {
+fn hfc_read_stamped_bytes(path: String, size: i64, limit: i64) -> Result[DomainBytes, String] {
     if size < 0 || size > limit { return Err("input exceeds read limit") }
     let fs = try BuildCacheFs.open(hfc_dirname(path))
     defer fs.destroy()
     let name = hfc_basename(path)
-    let mut data = Bytes.try_with_capacity(size + 1) catch { return Err("cannot allocate input buffer") }
-    let mut count_storage = Bytes.try_with_capacity(sizeof[usize]()) catch {
+    let mut data = DomainBytes.try_with_capacity(size + 1) catch { return Err("cannot allocate input buffer") }
+    let mut count_storage = DomainBytes.try_with_capacity(sizeof[usize]()) catch {
         data.drop()
         return Err("cannot allocate input read count")
     }
@@ -194,7 +194,7 @@ fn hfc_is_directory(path: String) -> bool {
     return true
 }
 
-fn hfc_binary_digest(bytes: Bytes) -> String { return blake3_hex_bytes_buf(bytes) }
+fn hfc_binary_digest(bytes: DomainBytes) -> String { return blake3_hex_bytes_buf(bytes) }
 
 fn hfc_file_digest(path: String) -> Result[String, String] {
     let bytes = try hfc_read_bytes(path, HFC_INPUT_LIMIT)
@@ -243,7 +243,7 @@ extern "C" fn fstat(fd: i32, storage: *mut u8) -> i32
 
 @cfg(target_os: "linux", target_arch: "x86_64")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
-    let mut storage = Bytes.try_with_capacity(144) catch { return Err("cannot allocate compiler metadata") }
+    let mut storage = DomainBytes.try_with_capacity(144) catch { return Err("cannot allocate compiler metadata") }
     defer storage.drop()
     let p = storage.as_mut_ptr()
     if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
@@ -254,7 +254,7 @@ fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String
 
 @cfg(target_os: "linux", target_arch: "aarch64")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
-    let mut storage = Bytes.try_with_capacity(128) catch { return Err("cannot allocate compiler metadata") }
+    let mut storage = DomainBytes.try_with_capacity(128) catch { return Err("cannot allocate compiler metadata") }
     defer storage.drop()
     let p = storage.as_mut_ptr()
     if unsafe { fstat(fd, p) } != 0 { return Err("cannot stat open compiler") }
@@ -284,7 +284,7 @@ extern "C" fn proc_pidfdinfo(process: i32, fd: i32, flavor: i32, buffer: *mut u8
 @cfg(target_os: "macos")
 fn hfc_compiler_fd_stamp(fd: i32, path: String) -> Result[InputFileStamp, String] {
     // sys/proc_info.h: PROC_PIDFDVNODEINFO returns struct vnode_fdinfo.
-    let mut storage = Bytes.try_with_capacity(176) catch { return Err("cannot allocate compiler metadata") }
+    let mut storage = DomainBytes.try_with_capacity(176) catch { return Err("cannot allocate compiler metadata") }
     defer storage.drop()
     if unsafe { proc_pidfdinfo(getpid(), fd, 1, storage.as_mut_ptr(), 176) } != 176 {
         return Err("cannot stat open compiler")
@@ -319,7 +319,7 @@ fn hfc_verify_running_compiler(stamp: InputFileStamp) -> Result[void, String] {
         return Err("cannot locate main Mach-O image")
     }
     // sys/proc_info.h: PROC_PIDREGIONPATHINFO returns proc_regionwithpathinfo.
-    let mut storage = Bytes.try_with_capacity(1272) catch { return Err("cannot allocate running image metadata") }
+    let mut storage = DomainBytes.try_with_capacity(1272) catch { return Err("cannot allocate running image metadata") }
     defer storage.drop()
     if unsafe { proc_pidinfo(getpid(), 8, builtin.lossy_to[u64](header), storage.as_mut_ptr(), 1272) } != 1272 {
         return Err("cannot inspect running compiler image")
@@ -368,7 +368,7 @@ fn hfc_compiler_digest(fd: i32, stamp: InputFileStamp) -> Result[String, String]
     hfc_debug("hashing compiler executable")
     try hfc_verify_compiler_stamp(fd, stamp)
     let capacity = stamp.size + 1
-    let mut bytes = Bytes.try_with_capacity(capacity) catch { return Err("cannot allocate compiler buffer") }
+    let mut bytes = DomainBytes.try_with_capacity(capacity) catch { return Err("cannot allocate compiler buffer") }
     defer bytes.drop()
     let mut size: i64 = 0
     while size < capacity {
@@ -391,7 +391,7 @@ fn hfc_directory(path: String, entries: DomainVec[HfcDirEntry]) -> Result[void, 
     let directory = unsafe { keel_rt_host_dir_open(path) }
     if directory == 0 { return Err("cannot open frontend source directory " + path) }
     defer { unsafe { keel_rt_host_dir_close(directory) } }
-    let mut result = Bytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    let mut result = DomainBytes.try_with_capacity(8) catch { return Err("cannot allocate directory cursor") }
     defer result.drop()
     let kind_slot = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
     while true {

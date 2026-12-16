@@ -2,7 +2,7 @@ package kova_stage1
 import hir_facts.fact_wire
 import std.internal.rt
 import stage1.storage.vec.{DomainVec}
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 // The shared runtime operation is also declared privately by std.json and in
 // runtime_abi.kova. It transfers a length-bearing String from the buffer;
 // load the value before freeing the buffer storage (including embedded NULs).
@@ -156,13 +156,13 @@ fn build_kind_id(kind: String) -> i64 {
     while i < 8 { if build_str_eq(build_kind(i), kind) { return i }; i += 1 }
     return 255
 }
-fn build_bytes() -> Bytes { return Bytes.new() }
-fn build_put(out: Bytes, value: i64, width: i64) { let mut n = value; let mut i = 0
+fn build_bytes() -> DomainBytes { return DomainBytes.new() }
+fn build_put(out: DomainBytes, value: i64, width: i64) { let mut n = value; let mut i = 0
     while i < width { out.push_byte(builtin.truncate[u8](n & 255)) catch { assert_msg(false, "out of memory") }; n = n >> 8; i += 1
     }
 }
-fn build_frame(out: Bytes, text: String) { build_put(out, build_str_len(text), 4); build_append_text(out, text) }
-fn build_hash_frame(prefix: String) -> Bytes { let out = build_bytes(); out.append_str(prefix) catch { assert_msg(false, "out of memory") }
+fn build_frame(out: DomainBytes, text: String) { build_put(out, build_str_len(text), 4); build_append_text(out, text) }
+fn build_hash_frame(prefix: String) -> DomainBytes { let out = build_bytes(); out.append_str(prefix) catch { assert_msg(false, "out of memory") }
     return out
 }
 fn build_zero_digest(value: String) -> String {
@@ -480,26 +480,26 @@ fn build_hex_digit(ch: i64) -> i64 {
     if ch >= 48 && ch <= 57 { return ch - 48 }
     return ch - 87
 }
-fn build_put_digest(out: Bytes, digest: String) { let mut i = 0
+fn build_put_digest(out: DomainBytes, digest: String) { let mut i = 0
     while i < 64 { build_put(out, build_hex_digit(build_str_at(digest, i)) * 16 + build_hex_digit(build_str_at(digest, i + 1)), 1); i += 2 }
 }
-fn build_byte(bytes: Bytes, pos: i64) -> i64 { return builtin.to[i64](bytes.at(pos) ?? 0) }
-fn build_uint(bytes: Bytes, pos: i64, width: i64) -> i64 { let mut value = 0; let mut i = width
+fn build_byte(bytes: DomainBytes, pos: i64) -> i64 { return builtin.to[i64](bytes.at(pos) ?? 0) }
+fn build_uint(bytes: DomainBytes, pos: i64, width: i64) -> i64 { let mut value = 0; let mut i = width
     while i > 0 { i -= 1; value = value * 256 + build_byte(bytes, pos + i) }
     return value
 }
-fn build_digest(bytes: Bytes, pos: i64) -> String { let out = build_buf_new(); let alphabet = "0123456789abcdef"; let mut i = 0
+fn build_digest(bytes: DomainBytes, pos: i64) -> String { let out = build_buf_new(); let alphabet = "0123456789abcdef"; let mut i = 0
     while i < 32 { let byte = build_byte(bytes, pos + i); build_buf_push_byte(out, build_str_at(alphabet, byte / 16)); build_buf_push_byte(out, build_str_at(alphabet, byte & 15)); i += 1 }
     return build_buf_as_str(out)
 }
-fn build_text(bytes: Bytes, pos: i64, size: i64) -> Result[String, String] {
+fn build_text(bytes: DomainBytes, pos: i64, size: i64) -> Result[String, String] {
     let part = bytes.slice(pos, pos + size) catch { return Err("truncated bmeta binary") }; defer part.drop()
     let _validated = part.to_str() catch { return Err("invalid bmeta text") }; let buffer = build_buf_new(); let mut i = 0
     while i < part.len() { build_buf_push_byte(buffer, build_byte(part, i)); i += 1 }
     return Ok(build_buf_as_str(buffer))
 }
 
-pub fn build_bmeta_encode(metadata: BuildBmeta) -> Result[Bytes, String] { let symbols = try build_sort_symbols(metadata.symbols)
+pub fn build_bmeta_encode(metadata: BuildBmeta) -> Result[DomainBytes, String] { let symbols = try build_sort_symbols(metadata.symbols)
     defer symbols.drop()
     if build_str_len(metadata.pkg) > 65535 || !build_digest_valid(metadata.semantic) || !build_digest_valid(metadata.link) { return Err("invalid bmeta header") }
     let normalized = BuildBmeta { pkg: metadata.pkg, semantic: metadata.semantic, link: metadata.link,
@@ -525,7 +525,7 @@ pub fn build_bmeta_encode(metadata: BuildBmeta) -> Result[Bytes, String] { let s
     return Ok(out)
 }
 
-pub fn build_bmeta_decode(bytes: Bytes) -> Result[BuildBmeta, String] {
+pub fn build_bmeta_decode(bytes: DomainBytes) -> Result[BuildBmeta, String] {
     if bytes.len() < 4 || !(build_byte(bytes, 0) == 75 && build_byte(bytes, 1) == 66 &&
         build_byte(bytes, 2) == 77) { let text = bytes.to_str() catch { return Err("invalid bmeta JSON bytes") }
         return build_bmeta_parse_json(text)
@@ -593,7 +593,7 @@ fn build_i64_text(value: i64) -> String { let out = build_buf_new()
     unsafe { keel_buf_push_i64(out, value) }
     return build_buf_as_str(out)
 }
-fn build_append_text(out: Bytes, text: String) {
+fn build_append_text(out: DomainBytes, text: String) {
     // String values carry their length; the legacy append_str ABI uses strlen.
     // Frame all bytes explicitly so escaped NULs remain semantic input.
     let mut i = 0
@@ -785,7 +785,7 @@ fn build_blake_compress(node: BuildBlakeOutput, root: bool) -> DomainVec[u32] {
     while i < 8 { result.push(v.index_get(i) ^ v.index_get(i + 8)); i += 1 }
     return result
 }
-fn build_blake_tree(bytes: Bytes, start: i64, size: i64, chunk: u64) -> BuildBlakeOutput {
+fn build_blake_tree(bytes: DomainBytes, start: i64, size: i64, chunk: u64) -> BuildBlakeOutput {
     if size > 1024 { let mut left_size = 1024
         while left_size * 2 < size { left_size *= 2 }
         let left = build_blake_tree(bytes, start, left_size, chunk); let right = build_blake_tree(bytes, start + left_size, size - left_size, chunk + builtin.lossy_to[u64](left_size / 1024))
@@ -810,7 +810,7 @@ fn build_blake_tree(bytes: Bytes, start: i64, size: i64, chunk: u64) -> BuildBla
         let next = build_blake_compress(node, false); cv.drop(); block.drop(); cv = next; offset += 64
     }
 }
-fn build_blake3_bytes(bytes: Bytes) -> String {
+fn build_blake3_bytes(bytes: DomainBytes) -> String {
     let node = build_blake_tree(bytes, 0, bytes.len(), 0); let digest = build_blake_compress(node, true); build_blake_destroy(node); let out = build_buf_new(); let mut i = 0
     while i < 8 { let mut word = digest.index_get(i); let mut b = 0
         while b < 4 { let byte = builtin.to[i64](word & 255); build_buf_push_byte(out, build_str_at("0123456789abcdef", byte / 16))

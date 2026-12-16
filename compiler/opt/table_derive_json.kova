@@ -1,6 +1,7 @@
 package table_derive_json
 
-import std.bytes.{Bytes, BytesErr}
+import std.bytes.{BytesErr}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import std.encoding.{ByteString}
 
@@ -44,7 +45,7 @@ fn name_hash(bytes: ByteString) -> u64 {
     return hash
 }
 
-fn append_le(bytes: Bytes, word: u64, width: i64) -> Result[void, JsonTableError] {
+fn append_le(bytes: DomainBytes, word: u64, width: i64) -> Result[void, JsonTableError] {
     let mut value = word
     for _index in 0..width {
         bytes.push_byte(builtin.truncate[u8](value & 255)) catch error {
@@ -55,7 +56,7 @@ fn append_le(bytes: Bytes, word: u64, width: i64) -> Result[void, JsonTableError
     return Ok(void)
 }
 
-fn read_le(bytes: Bytes, start: i64, width: i64) -> u64 {
+fn read_le(bytes: DomainBytes, start: i64, width: i64) -> u64 {
     let mut value: u64 = 0
     for index in 0..width {
         let byte = builtin.to[u64](bytes.at(start + index) ?? 0)
@@ -64,7 +65,7 @@ fn read_le(bytes: Bytes, start: i64, width: i64) -> u64 {
     return value
 }
 
-fn intern_name(pool: Bytes, names: DomainMap[String, InternedName], text: String) -> Result[InternedName, JsonTableError] {
+fn intern_name(pool: DomainBytes, names: DomainMap[String, InternedName], text: String) -> Result[InternedName, JsonTableError] {
     if let Some(entry) = names.get(text) { return Ok(entry) }
     let offset = pool.len()
     if text.len() >= MAX_NAME_POOL - offset { return Err(JsonTableError.TableTooLarge) }
@@ -79,18 +80,18 @@ fn intern_name(pool: Bytes, names: DomainMap[String, InternedName], text: String
 // order (u32 name offset, u16 field offset, u8 tag, u8 flags, u64 FNV-1a).
 // The trailing UTF-8 name pool stores each distinct name once, terminated by
 // NUL. Offsets are relative to the start of the pool. The caller owns the blob.
-pub fn emit_json_table(fields: []JsonField) -> Result[Bytes, JsonTableError] {
+pub fn emit_json_table(fields: []JsonField) -> Result[DomainBytes, JsonTableError] {
     return emit_json_table_from(fields.len(), |index: i64| { return fields[index] })
 }
 
-pub fn emit_json_table_from(count: i64, field_at: fn(i64) -> JsonField) -> Result[Bytes, JsonTableError] {
+pub fn emit_json_table_from(count: i64, field_at: fn(i64) -> JsonField) -> Result[DomainBytes, JsonTableError] {
     if count < 0 || count > 4294967295 { return Err(JsonTableError.TableTooLarge) }
-    let mut rows = Bytes.try_with_capacity(HEADER_BYTES + count * JSON_FIELD_DESCRIPTOR_BYTES) catch error {
+    let mut rows = DomainBytes.try_with_capacity(HEADER_BYTES + count * JSON_FIELD_DESCRIPTOR_BYTES) catch error {
         return Err(JsonTableError.Storage(error))
     }
     let mut complete = false
     defer { if !complete { rows.drop() } }
-    let mut pool = Bytes.new()
+    let mut pool = DomainBytes.new()
     let names = DomainMap[String, InternedName].new()
     defer { names.drop(); pool.drop() }
 
@@ -115,13 +116,13 @@ pub fn emit_json_table_from(count: i64, field_at: fn(i64) -> JsonField) -> Resul
 // Borrowed view for a shared codec or a codegen consumer. The blob must stay
 // alive and immutable while the view is in use. Rows are validated on access.
 pub struct TableDeriveJson {
-    blob: Bytes,
+    blob: DomainBytes,
     count: i64,
     pool: i64,
 }
 
 impl TableDeriveJson {
-    pub fn open(blob: Bytes) -> Result[TableDeriveJson, JsonTableError] {
+    pub fn open(blob: DomainBytes) -> Result[TableDeriveJson, JsonTableError] {
         if blob.len() < HEADER_BYTES { return Err(JsonTableError.InvalidTable) }
         let count = builtin.lossy_to[i64](read_le(blob, 0, HEADER_BYTES))
         let pool = HEADER_BYTES + count * JSON_FIELD_DESCRIPTOR_BYTES

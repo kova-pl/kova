@@ -4,7 +4,7 @@ import build_dag
 import driver_stdio
 import runtime_abi
 import stage1.storage.vec.{DomainVec}
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 import std.text.{find_byte_offset, replace_all, split_vec, starts_with}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder}
@@ -13,8 +13,8 @@ extern "C" fn keel_env_get(name: String) -> String
 // No process-local index: independently opened caches share the global CAS.
 // Runtime filesystem capabilities supply confined, binary-safe atomic I/O.
 pub struct BuildCas { fs: BuildCacheFs, pin: i64 = 0 }
-pub struct BuildActionOutput { bytes: Bytes, used: DomainVec[BuildUsedSymbols], }
-pub struct BuildCachedOutput { bytes: Bytes, digest: String, hit: bool, cutoff: i64, }
+pub struct BuildActionOutput { bytes: DomainBytes, used: DomainVec[BuildUsedSymbols], }
+pub struct BuildCachedOutput { bytes: DomainBytes, digest: String, hit: bool, cutoff: i64, }
 fn build_cache_directory(path: String) -> Result[BuildCacheFs, String] {
     let opened = BuildCacheFs.open(path) catch { let mut end = build_str_len(path)
         while end > 1 && build_str_at(path, end - 1) == 47 { end -= 1 }
@@ -106,7 +106,7 @@ fn build_cas_normalize_path(path: String) -> String {
 }
 
 fn build_cache_validate_leaf(path: String) -> Result[String, String] {
-    let mut status = Bytes.try_with_capacity(4) catch { return Err("cannot allocate cache leaf status") }
+    let mut status = DomainBytes.try_with_capacity(4) catch { return Err("cannot allocate cache leaf status") }
     defer status.drop()
     let is_link = unsafe { builtin.ptr_cast[*mut i32](status.as_mut_ptr()) }
     let canonical = unsafe { keel_rt_host_resolve_leaf(path, is_link) }
@@ -227,7 +227,7 @@ fn build_cache_path(area: String, key: String) -> String { return area + "/" + b
 
 const BUILD_CACHE_BLOB_HEADERS: String = "cas/v2/integrity"
 
-fn build_cache_blob_header(bytes: Bytes, version: String) -> String {
+fn build_cache_blob_header(bytes: DomainBytes, version: String) -> String {
     let crc = unsafe { keel_fs_cache_crc32(bytes.runtime_handle()) }
     return f"keel.blob.{version}\t{bytes.len()}\t{crc}\n"
 }
@@ -239,20 +239,20 @@ fn build_cache_read_blob_header(fs: BuildCacheFs, path: String) -> String {
     return header.to_str() catch { return "" }
 }
 
-fn build_cache_publish_blob_header(fs: BuildCacheFs, digest: String, bytes: Bytes) -> Result[void, String] {
-    let header = Bytes.from_str(build_cache_blob_header(bytes, "v3")) catch { return Err("cannot allocate CAS integrity header") }
+fn build_cache_publish_blob_header(fs: BuildCacheFs, digest: String, bytes: DomainBytes) -> Result[void, String] {
+    let header = DomainBytes.from_str(build_cache_blob_header(bytes, "v3")) catch { return Err("cannot allocate CAS integrity header") }
     defer header.drop()
     return fs.publish_cache_file(build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest), header)
 }
 
-fn build_cache_publish_blob(fs: BuildCacheFs, digest: String, bytes: Bytes) -> Result[void, String] {
+fn build_cache_publish_blob(fs: BuildCacheFs, digest: String, bytes: DomainBytes) -> Result[void, String] {
     // Keep the integrity header detached so clonefile can deliver the raw
     // payload unchanged. The manifest is published after both files.
     try fs.publish_cache_file(build_cas_path(digest), bytes)
     return build_cache_publish_blob_header(fs, digest, bytes)
 }
 
-fn build_cache_blob_valid(fs: BuildCacheFs, digest: String, bytes: Bytes) -> bool {
+fn build_cache_blob_valid(fs: BuildCacheFs, digest: String, bytes: DomainBytes) -> bool {
     if build_blake3_bytes(bytes) != digest { return false }
     let path = build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest)
     // The address verifies pre-v2 blobs and complete blobs left by an
@@ -262,7 +262,7 @@ fn build_cache_blob_valid(fs: BuildCacheFs, digest: String, bytes: Bytes) -> boo
     return header == build_cache_blob_header(bytes, if starts_with(header, "keel.blob.v3\t") { "v3" } else { "v2" })
 }
 
-pub fn build_cas_put(cache: BuildCas, bytes: Bytes) -> Result[String, String] {
+pub fn build_cas_put(cache: BuildCas, bytes: DomainBytes) -> Result[String, String] {
     if bytes.len() > 268435456 { return Err("CAS blob exceeds read limit") }
     let digest = build_blake3_bytes(bytes)
     // A corrupt blob is repairable by publishing its actual content again.
@@ -291,7 +291,7 @@ pub fn build_cas_put(cache: BuildCas, bytes: Bytes) -> Result[String, String] {
 // and corrupt blobs are misses. Invalid caller digests remain errors.
 // The caller owns the returned Bytes, including zero-length blobs.
 
-pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[Bytes], String] {
+pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[DomainBytes], String] {
     if !build_digest_valid(digest) { return Err("invalid CAS digest") }
     let path = build_cas_path(digest)
     if !cache.fs.is_file(path) { return Ok(None) }
@@ -305,7 +305,7 @@ pub fn build_cas_get(cache: BuildCas, digest: String) -> Result[Option[Bytes], S
 // Each upstream input is BLAKE3(semantic_hex ++ link_hex), at the logical path
 // build_cache_upstream_path(pkg). Both fixed-width hashes participate.
 // Native pack() uses decimal byte lengths and ':', not bmeta's LE32 frames.
-fn build_cache_pack(out: Bytes, text: String) {
+fn build_cache_pack(out: DomainBytes, text: String) {
     build_append_text(out, build_i64_text(text.len()) + ":"); build_append_text(out, text)
 }
 fn build_cache_action_key(input: String, upstreams: DomainVec[BuildBmeta], early: bool) -> String {
@@ -573,7 +573,7 @@ fn build_publish_cache_text_limit(fs: BuildCacheFs, path: String, text: String, 
     if text.len() > limit { return Err("oversized cache record") }
     let checksum = sha256_hex(path + "\n" + text)
     let framed = BUILD_CACHE_RECORD_MAGIC + build_i64_text(text.len()) + "\t" + checksum + "\n" + text
-    let bytes = Bytes.from_str(framed) catch { return Err("cannot allocate cache record") }
+    let bytes = DomainBytes.from_str(framed) catch { return Err("cannot allocate cache record") }
     defer bytes.drop()
     return fs.publish_cache_file(path, bytes)
 }
@@ -630,7 +630,7 @@ pub fn build_cache_lookup(cache: BuildCas, input_key: String, dependencies: Doma
     let upstreams = try build_action_upstreams(dependencies); defer upstreams.drop()
     return build_lookup_action(cache, input_key, upstreams, false)
 }
-fn build_cache_record_blob(cache: BuildCas, record: BuildCacheRecord) -> Result[Option[Bytes], String] {
+fn build_cache_record_blob(cache: BuildCas, record: BuildCacheRecord) -> Result[Option[DomainBytes], String] {
     // Native size checks are additional integrity checks, never substitutes
     // for digest verification in this read-only Stage-1 API.
     if !build_str_eq(record.bmeta, "") { let metadata = try build_cas_get(cache, record.bmeta)
@@ -756,7 +756,7 @@ impl BuildCacheFs {
     fn touch_cache_hit(self, path: String) {
         unsafe { keel_fs_os_cache_touch(self.handle, path, 3600) }
     }
-    fn publish_cache_file(self, path: String, bytes: Bytes) -> Result[void, String] {
+    fn publish_cache_file(self, path: String, bytes: DomainBytes) -> Result[void, String] {
         try self.mkdir_all(host_path_dirname(path))
         let staging_key = sha256_hex(path)
         if unsafe { keel_fs_os_cache_publish(self.handle, path, staging_key, bytes.runtime_handle()) } != 0 {
@@ -769,7 +769,7 @@ impl BuildCacheFs {
         if unsafe { keel_fs_os_write_atomic(self.handle, path, text) } != 0 { return Err("cannot write cache record") }
         return Ok(void)
     }
-    fn write_bytes_atomic(self, path: String, bytes: Bytes) -> Result[void, String] {
+    fn write_bytes_atomic(self, path: String, bytes: DomainBytes) -> Result[void, String] {
         if unsafe { keel_fs_os_write_bytes_atomic(self.handle, path, bytes.runtime_handle()) } != 0 { return Err("cannot write CAS blob") }
         return Ok(void)
     }
@@ -777,12 +777,12 @@ impl BuildCacheFs {
         if unsafe { keel_fs_os_last_err() } != 0 { return Err("cannot read cache record") }
         return Ok(text)
     }
-    pub fn read_range(self, path: String, offset: u64, length: i64) -> Result[Bytes, String] {
+    pub fn read_range(self, path: String, offset: u64, length: i64) -> Result[DomainBytes, String] {
         if length < 0 || length > 268435456 { return Err("cache range exceeds read limit") }
-        let mut count_buffer = Bytes.try_with_capacity(8) catch { return Err("out of memory reading cache range") }
+        let mut count_buffer = DomainBytes.try_with_capacity(8) catch { return Err("out of memory reading cache range") }
         defer count_buffer.drop()
         let count = unsafe { builtin.ptr_cast[*mut usize](count_buffer.as_mut_ptr()) }
-        let mut data = Bytes.try_with_capacity(length) catch { return Err("out of memory reading cache range") }
+        let mut data = DomainBytes.try_with_capacity(length) catch { return Err("out of memory reading cache range") }
         let status = unsafe { keel_osfs_read_at_bytes(self.handle, path, builtin.lossy_to[usize](path.len()), offset,
             data.as_mut_ptr(), builtin.lossy_to[usize](length), count) }
         if status != 0 || unsafe { *count } != builtin.lossy_to[usize](length) {
@@ -792,11 +792,11 @@ impl BuildCacheFs {
         data.set_len(length)
         return Ok(data)
     }
-    pub fn read_bytes(self, path: String, limit: i64) -> Result[Bytes, String] {
+    pub fn read_bytes(self, path: String, limit: i64) -> Result[DomainBytes, String] {
         let path_len = builtin.lossy_to[usize](path.len())
-        let mut count_buffer = Bytes.try_with_capacity(8) catch { return Err("out of memory reading CAS") }; defer count_buffer.drop()
+        let mut count_buffer = DomainBytes.try_with_capacity(8) catch { return Err("out of memory reading CAS") }; defer count_buffer.drop()
         let count = unsafe { builtin.ptr_cast[*mut usize](keel_bytes_data(count_buffer.runtime_handle())) }; let mut capacity = if limit < 4096 { limit + 1 } else { 4096 }
-        while true { let mut data = Bytes.try_with_capacity(capacity) catch { return Err("out of memory reading CAS") }
+        while true { let mut data = DomainBytes.try_with_capacity(capacity) catch { return Err("out of memory reading CAS") }
             let status = unsafe { keel_osfs_read_at_bytes(self.handle, path, path_len, 0, data.as_mut_ptr(), builtin.lossy_to[usize](capacity), count) }
             if status != 0 { data.drop(); return Err("cannot read CAS bytes") }
             let size = builtin.lossy_to[i64](unsafe { *count })

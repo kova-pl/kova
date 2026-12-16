@@ -6,7 +6,7 @@ import host_debug_dwarf
 import runtime_abi
 import host_platform
 import build_cas
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len, byte_slice, ends_with, find_byte_offset, starts_with}
 
@@ -194,7 +194,7 @@ struct HddImageRecord {
 
 struct HddSymbolLookup { reason: String = "", object: Option[HddObject] = None, }
 
-fn hdd_read_image(wire: Bytes, index: i64) -> HddImageRecord {
+fn hdd_read_image(wire: DomainBytes, index: i64) -> HddImageRecord {
     let start = HDD_IMAGE_START + index * HDD_IMAGE_SIZE
     return HddImageRecord {
         id: hdd_load(wire, start, 4, false),
@@ -266,7 +266,7 @@ fn hdd_symbol_image(store: String, image: HddImageRecord) -> HddSymbolLookup {
     return HddSymbolLookup { reason: reason }
 }
 
-fn hdd_crc32(wire: Bytes, end: i64) -> u64 {
+fn hdd_crc32(wire: DomainBytes, end: i64) -> u64 {
     let mut crc: u64 = 0xffffffff
     for i in 0..end {
         crc ^= builtin.to[u64](wire.at(i) ?? 0)
@@ -278,16 +278,16 @@ fn hdd_crc32(wire: Bytes, end: i64) -> u64 {
     return crc ^ 0xffffffff
 }
 
-fn hdd_read_packet(path: String) -> Result[Bytes, String] {
+fn hdd_read_packet(path: String) -> Result[DomainBytes, String] {
     let real = hdd_regular_path(path)
     if real == "" { return Err("packet_unreadable") }
     let fs = BuildCacheFs.open(host_path_dirname(real)) catch { return Err("packet_unreadable") }
     defer fs.destroy()
     let filename = host_path_basename(real)
-    let mut count = Bytes.try_with_capacity(sizeof[usize]()) catch { return Err("packet_unreadable") }
+    let mut count = DomainBytes.try_with_capacity(sizeof[usize]()) catch { return Err("packet_unreadable") }
     defer count.drop()
     let length = unsafe { builtin.ptr_cast[*mut usize](count.as_mut_ptr()) }
-    let mut wire = Bytes.try_with_capacity(HDD_PACKET_LIMIT) catch { return Err("packet_unreadable") }
+    let mut wire = DomainBytes.try_with_capacity(HDD_PACKET_LIMIT) catch { return Err("packet_unreadable") }
     let status = unsafe { keel_osfs_read_at_bytes(fs.handle, filename, builtin.lossy_to[usize](filename.len()),
         0, wire.as_mut_ptr(), builtin.lossy_to[usize](HDD_PACKET_LIMIT), length) }
     if status != 0 {
@@ -335,7 +335,7 @@ fn hdd_resolve_frame(symbol: HddSymbolLookup, address: u64, chain: DomainVec[Hdd
     return "source_location_missing"
 }
 
-fn hdd_decode_frames(wire: Bytes, legacy: bool, images: DomainVec[HddImageRecord], store: String, kind: String,
+fn hdd_decode_frames(wire: DomainBytes, legacy: bool, images: DomainVec[HddImageRecord], store: String, kind: String,
     frames: i64, missing: i64) -> bool {
     let cache = DomainVec[HddSymbolLookup].new()
     defer {
@@ -402,7 +402,7 @@ fn hdd_decode_frames(wire: Bytes, legacy: bool, images: DomainVec[HddImageRecord
     return incomplete
 }
 
-fn hdd_trap_summary(out: i64, wire: Bytes, kind: String, message: String) {
+fn hdd_trap_summary(out: i64, wire: DomainBytes, kind: String, message: String) {
     let trap = hdd_load(wire, 4736, 4, false)
     let lock = if hdd_load(wire, 4740, 4, false) != 0 { "true" } else { "false" }
     let cleanup_depth = hdd_load(wire, 4744, 4, false)
@@ -417,7 +417,7 @@ fn hdd_trap_summary(out: i64, wire: Bytes, kind: String, message: String) {
     buf_push_str(out, f",\"trap_kind\":{trap}" + "}")
 }
 
-fn hdd_crash_report(wire: Bytes, packet_kind: String, legacy: bool, trap: bool, images: DomainVec[HddImageRecord], store: String) -> String {
+fn hdd_crash_report(wire: DomainBytes, packet_kind: String, legacy: bool, trap: bool, images: DomainVec[HddImageRecord], store: String) -> String {
     let frames = buf_new()
     let missing = buf_new()
     let kind = hdd_cstr(wire, 48, 111)
@@ -453,7 +453,7 @@ fn hdd_crash_report(wire: Bytes, packet_kind: String, legacy: bool, trap: bool, 
 
 // Borrows the packet bytes. The report is a complete JSON object without a
 // final newline, including when the packet is unavailable or incomplete.
-pub fn hdd_decode_crash_bytes(wire: Bytes, symbols: String) -> String {
+pub fn hdd_decode_crash_bytes(wire: DomainBytes, symbols: String) -> String {
     let size = wire.len()
     if size < 4 { return hdd_crash_error("unknown", "truncated_packet") }
     let magic = hdd_load(wire, 0, 4, false)

@@ -2,11 +2,11 @@
 package kova_stage1
 
 import host_debug_format
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.text.{byte_at, byte_len, byte_slice, starts_with}
 
-fn hdd_elf_note(bytes: Bytes, note: HddSection, big: bool, alignment: i64) -> String {
+fn hdd_elf_note(bytes: DomainBytes, note: HddSection, big: bool, alignment: i64) -> String {
     if alignment != 4 && alignment != 8 { return "" }
     let mut at = note.start
     while note.end - at >= 12 {
@@ -36,7 +36,7 @@ struct HddElfSection {
     stride: i64,
 }
 
-fn hdd_elf_section(bytes: Bytes, at: i64, wide: bool, big: bool) -> HddElfSection {
+fn hdd_elf_section(bytes: DomainBytes, at: i64, wide: bool, big: bool) -> HddElfSection {
     let word = if wide { 8 } else { 4 }
     let start_at = at + (if wide { 24 } else { 16 })
     let link_at = start_at + 2 * word
@@ -52,7 +52,7 @@ fn hdd_elf_section(bytes: Bytes, at: i64, wide: bool, big: bool) -> HddElfSectio
     }
 }
 
-fn hdd_elf_build_id_from_segments(bytes: Bytes, wide: bool, big: bool, count: i64) -> String {
+fn hdd_elf_build_id_from_segments(bytes: DomainBytes, wide: bool, big: bool, count: i64) -> String {
     let word = if wide { 8 } else { 4 }
     let offset = builtin.lossy_to[i64](hdd_load(bytes, if wide { 32 } else { 28 }, word, big))
     let stride = builtin.lossy_to[i64](hdd_load(bytes, if wide { 54 } else { 42 }, 2, big))
@@ -72,7 +72,7 @@ fn hdd_elf_build_id_from_segments(bytes: Bytes, wide: bool, big: bool, count: i6
     return ""
 }
 
-fn hdd_compressed_section(bytes: Bytes, mut section: HddSection, wide: bool, big: bool, compressed: bool) -> Result[HddSection, String] {
+fn hdd_compressed_section(bytes: DomainBytes, mut section: HddSection, wide: bool, big: bool, compressed: bool) -> Result[HddSection, String] {
     if starts_with(section.name, ".zdebug_") {
         if section.end - section.start < 12 || hdd_load(bytes, section.start, 4, true) != 0x5a4c4942 {
             return Err(HDD_INVALID_OBJECT)
@@ -94,7 +94,7 @@ fn hdd_compressed_section(bytes: Bytes, mut section: HddSection, wide: bool, big
     return Ok(section)
 }
 
-fn hdd_elf(bytes: Bytes, sections: DomainVec[HddSection], symbols: DomainVec[HddSymbolTable]) -> Result[HddObject, String] {
+fn hdd_elf(bytes: DomainBytes, sections: DomainVec[HddSection], symbols: DomainVec[HddSymbolTable]) -> Result[HddObject, String] {
     let class = hdd_byte(bytes, 4)
     let encoding = hdd_byte(bytes, 5)
     if (class != 1 && class != 2) || (encoding != 1 && encoding != 2) { return Err(HDD_INVALID_OBJECT) }
@@ -145,7 +145,7 @@ fn hdd_elf(bytes: Bytes, sections: DomainVec[HddSection], symbols: DomainVec[Hdd
         sections: sections, symbols: symbols, build_id: build_id })
 }
 
-fn hdd_macho_sections(bytes: Bytes, command: HddSection, wide: bool, big: bool, sections: DomainVec[HddSection]) -> Result[void, String] {
+fn hdd_macho_sections(bytes: DomainBytes, command: HddSection, wide: bool, big: bool, sections: DomainVec[HddSection]) -> Result[void, String] {
     let header = if wide { 72 } else { 56 }
     let stride = if wide { 80 } else { 68 }
     if command.end - command.start < header { return Err(HDD_INVALID_OBJECT) }
@@ -168,7 +168,7 @@ fn hdd_macho_sections(bytes: Bytes, command: HddSection, wide: bool, big: bool, 
     return Ok(void)
 }
 
-fn hdd_macho(bytes: Bytes, magic: u64, sections: DomainVec[HddSection], symbols: DomainVec[HddSymbolTable]) -> Result[HddObject, String] {
+fn hdd_macho(bytes: DomainBytes, magic: u64, sections: DomainVec[HddSection], symbols: DomainVec[HddSymbolTable]) -> Result[HddObject, String] {
     let big = magic == 0xcefaedfe || magic == 0xcffaedfe
     let wide = magic == 0xfeedfacf || magic == 0xcffaedfe
     let word = if wide { 8 } else { 4 }
@@ -207,7 +207,7 @@ fn hdd_macho(bytes: Bytes, magic: u64, sections: DomainVec[HddSection], symbols:
 // DWARF contributions have independent bounds and may use 32- or 64-bit
 // section offsets regardless of the target address size.
 struct HddReader {
-    bytes: Bytes,
+    bytes: DomainBytes,
     big_endian: bool,
     position: DomainVec[i64],
     end: i64,
@@ -862,7 +862,7 @@ fn hdd_die_name(image: HddObject, unit: HddUnit, dies: DomainVec[HddDie], mut in
     return Ok("")
 }
 
-fn hdd_inflate_zlib(bytes: Bytes, start: i64, end: i64, size: i64) -> Result[Bytes, String] {
+fn hdd_inflate_zlib(bytes: DomainBytes, start: i64, end: i64, size: i64) -> Result[DomainBytes, String] {
     if end - start < 6 { return Err(HDD_INVALID_DWARF) }
     let cmf = hdd_byte(bytes, start)
     let flags = hdd_byte(bytes, start + 1)
@@ -885,7 +885,7 @@ fn hdd_inflate_zlib(bytes: Bytes, start: i64, end: i64, size: i64) -> Result[Byt
 
 // RFC 1951 blocks used by compressed ELF and GNU DWARF sections. Keep the
 // reader bounded by both the compressed section and its declared output size.
-struct HddDeflateBits { bytes: Bytes, position: DomainVec[i64], end: i64, }
+struct HddDeflateBits { bytes: DomainBytes, position: DomainVec[i64], end: i64, }
 struct HddHuffman { counts: DomainVec[i64], symbols: DomainVec[i64], }
 
 fn hdd_deflate_bits(bits: HddDeflateBits, count: i64) -> Result[i64, String] {
@@ -984,7 +984,7 @@ fn hdd_deflate_tables(bits: HddDeflateBits, fixed: bool, alphabet: HddHuffman,
 }
 
 fn hdd_deflate_block(bits: HddDeflateBits, literal: HddHuffman, distance: HddHuffman,
-    output: Bytes, limit: i64) -> Result[void, String] {
+    output: DomainBytes, limit: i64) -> Result[void, String] {
     let bases = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
     while true {
         let code = try hdd_huffman_symbol(bits, literal)
@@ -1014,7 +1014,7 @@ fn hdd_deflate_block(bits: HddDeflateBits, literal: HddHuffman, distance: HddHuf
     return Err(HDD_INVALID_DWARF)
 }
 
-fn hdd_deflate_stream(bits: HddDeflateBits, output: Bytes, size: i64) -> Result[void, String] {
+fn hdd_deflate_stream(bits: HddDeflateBits, output: DomainBytes, size: i64) -> Result[void, String] {
     let alphabet = HddHuffman { counts: DomainVec[i64].new(), symbols: DomainVec[i64].new() }
     let literal = HddHuffman { counts: DomainVec[i64].new(), symbols: DomainVec[i64].new() }
     let distance = HddHuffman { counts: DomainVec[i64].new(), symbols: DomainVec[i64].new() }
@@ -1057,13 +1057,13 @@ fn hdd_deflate_stream(bits: HddDeflateBits, output: Bytes, size: i64) -> Result[
     return Ok(void)
 }
 
-fn hdd_inflate_raw(bytes: Bytes, start: i64, end: i64, size: i64) -> Result[Bytes, String] {
+fn hdd_inflate_raw(bytes: DomainBytes, start: i64, end: i64, size: i64) -> Result[DomainBytes, String] {
     if end > 1152921504606846975 { return Err(HDD_INVALID_DWARF) }
     let position = DomainVec[i64].new()
     defer position.drop()
     position.push(start * 8)
     let bits = HddDeflateBits { bytes: bytes, position: position, end: end * 8 }
-    let mut output = Bytes.try_with_capacity(if size < 4096 { size } else { 4096 }) catch { return Err(HDD_INVALID_DWARF) }
+    let mut output = DomainBytes.try_with_capacity(if size < 4096 { size } else { 4096 }) catch { return Err(HDD_INVALID_DWARF) }
     hdd_deflate_stream(bits, output, size) catch error {
         output.drop()
         return Err(error)

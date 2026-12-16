@@ -1,6 +1,6 @@
 package stage1.opt.kbir_flat_snapshot
 
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.text.scan.{byte_at, byte_len, byte_slice}
@@ -117,7 +117,7 @@ fn kbir_layout(counts: KbirCounts) -> KbirLayout {
 
 fn align8(value: i64) -> i64 { return (value + 7) & ~7 }
 
-fn word(data: Bytes, start: i64, width: i64) -> u64 {
+fn word(data: DomainBytes, start: i64, width: i64) -> u64 {
     let mut result: u64 = 0
     let mut i = 0
     while i < width {
@@ -128,10 +128,10 @@ fn word(data: Bytes, start: i64, width: i64) -> u64 {
     return result
 }
 
-fn word32(data: Bytes, at: i64) -> u32 { return builtin.truncate[u32](word(data, at, 4)) }
-fn slot(data: Bytes, at: i64) -> i64 { return builtin.to[i64](word32(data, at)) }
+fn word32(data: DomainBytes, at: i64) -> u32 { return builtin.truncate[u32](word(data, at, 4)) }
+fn slot(data: DomainBytes, at: i64) -> i64 { return builtin.to[i64](word32(data, at)) }
 
-fn put(data: Bytes, start: i64, width: i64, value: u64) -> Result[void, KbirError] {
+fn put(data: DomainBytes, start: i64, width: i64, value: u64) -> Result[void, KbirError] {
     let mut i = 0
     while i < width {
         let byte = builtin.truncate[u8](value >> builtin.bitcast[u64](i * 8))
@@ -141,13 +141,13 @@ fn put(data: Bytes, start: i64, width: i64, value: u64) -> Result[void, KbirErro
     return Ok(void)
 }
 
-fn put_slot(data: Bytes, at: i64, value: i64) -> Result[void, KbirError] {
+fn put_slot(data: DomainBytes, at: i64, value: i64) -> Result[void, KbirError] {
     return put(data, at, 4, builtin.bitcast[u64](value))
 }
 
 // KBIR v1 uses the reference bridge's word-mixing checksum over the padded
 // payload. The canonical layout always has a whole number of 8-byte words.
-fn payload_checksum(data: Bytes) -> u64 {
+fn payload_checksum(data: DomainBytes) -> u64 {
     let scramble: u64 = 0xbf58476d1ce4e5b9
     let mix: u64 = 0x94d049bb133111eb
     let length = builtin.bitcast[u64](data.len() - KBIR_HEADER_BYTES)
@@ -163,7 +163,7 @@ fn payload_checksum(data: Bytes) -> u64 {
 }
 
 struct KbirWriter {
-    bytes: Bytes,
+    bytes: DomainBytes,
     pool_start: i64,
     interned: DomainMap[String, i64],
 }
@@ -188,7 +188,7 @@ impl KbirWriter {
     }
 }
 
-fn write_snapshot(data: Bytes, module: KbirModule, layout: KbirLayout, counts: KbirCounts) -> Result[void, KbirError] {
+fn write_snapshot(data: DomainBytes, module: KbirModule, layout: KbirLayout, counts: KbirCounts) -> Result[void, KbirError] {
     let interned = DomainMap[String, i64].new()
     defer interned.drop()
     let writer = KbirWriter { bytes: data, pool_start: layout.pool, interned: interned }
@@ -260,7 +260,7 @@ fn write_snapshot(data: Bytes, module: KbirModule, layout: KbirLayout, counts: K
 }
 
 // The caller owns the returned bytes. Input rows remain owned by the module.
-pub fn encode_kbir_snapshot(module: KbirModule) -> Result[Bytes, KbirError] {
+pub fn encode_kbir_snapshot(module: KbirModule) -> Result[DomainBytes, KbirError] {
     let counts = KbirCounts {
         types: module.types.len(), functions: module.functions.len(), ops: module.ops.len(), symbols: module.symbols.len(),
     }
@@ -268,7 +268,7 @@ pub fn encode_kbir_snapshot(module: KbirModule) -> Result[Bytes, KbirError] {
        counts.ops > KBIR_MAX_BYTES || counts.symbols > KBIR_MAX_BYTES { return Err(KbirError.TooLarge) }
     let layout = kbir_layout(counts)
     if align8(layout.pool + 1) > KBIR_MAX_BYTES { return Err(KbirError.TooLarge) }
-    let mut data = Bytes.try_with_capacity(layout.pool + 1) catch { return Err(KbirError.OutOfMemory) }
+    let mut data = DomainBytes.try_with_capacity(layout.pool + 1) catch { return Err(KbirError.OutOfMemory) }
     data.set_len(layout.pool + 1)
     write_snapshot(data, module, layout, counts) catch error {
         data.drop()
@@ -280,7 +280,7 @@ pub fn encode_kbir_snapshot(module: KbirModule) -> Result[Bytes, KbirError] {
 // An indexed view borrows the original bytes. Keep the buffer alive and
 // immutable through every query. Strings are materialized only on access.
 pub struct KbirView {
-    data: Bytes,
+    data: DomainBytes,
     layout: KbirLayout,
     sizes: KbirCounts,
     pool_len: i64,
@@ -395,7 +395,7 @@ fn verify_records(view: KbirView) -> Result[void, KbirError] {
     return Ok(void)
 }
 
-pub fn open_kbir_snapshot(data: Bytes) -> Result[KbirView, KbirError] {
+pub fn open_kbir_snapshot(data: DomainBytes) -> Result[KbirView, KbirError] {
     if data.len() < KBIR_HEADER_BYTES { return Err(KbirError.TooSmall) }
     if word(data, 0, 8) != KBIR_MAGIC { return Err(KbirError.BadMagic) }
     if word(data, 8, 2) != KBIR_VERSION || word(data, 10, 2) != 0 { return Err(KbirError.UnsupportedVersion) }
@@ -428,11 +428,11 @@ pub fn open_kbir_snapshot(data: Bytes) -> Result[KbirView, KbirError] {
 // KBIR v2 transports the lossless compiler stream in a flat block. The
 // backend still consumes emitted KIR, including its ordering and source maps.
 // The cache verifies the content address before calling the decoder.
-pub fn encode_compiler_snapshot(kind: StateSnapshotKind, text: String, limit: i64) -> Result[Bytes, KbirError] {
+pub fn encode_compiler_snapshot(kind: StateSnapshotKind, text: String, limit: i64) -> Result[DomainBytes, KbirError] {
     if text.len() == 0 || text.len() > limit { return Err(KbirError.TooLarge) }
-    let input = Bytes.owned_from_str(text) catch { return Err(KbirError.OutOfMemory) }
+    let input = DomainBytes.owned_from_str(text) catch { return Err(KbirError.OutOfMemory) }
     defer input.drop()
-    let mut out = Bytes.try_with_capacity(STATE_SCHEMA_HEADER_BYTES + text.len() + text.len() / 255 + 16) catch {
+    let mut out = DomainBytes.try_with_capacity(STATE_SCHEMA_HEADER_BYTES + text.len() + text.len() / 255 + 16) catch {
         return Err(KbirError.OutOfMemory)
     }
     let mut success = false
@@ -446,9 +446,9 @@ pub fn encode_compiler_snapshot(kind: StateSnapshotKind, text: String, limit: i6
     return Ok(out)
 }
 
-pub fn open_compiler_snapshot(kind: StateSnapshotKind, data: Bytes, limit: i64) -> Result[String, KbirError] {
+pub fn open_compiler_snapshot(kind: StateSnapshotKind, data: DomainBytes, limit: i64) -> Result[String, KbirError] {
     let decoded = state_schema_open_header(data, kind, limit) catch { return Err(KbirError.InvalidLayout) }
-    let mut out = Bytes.try_with_capacity(decoded) catch { return Err(KbirError.OutOfMemory) }
+    let mut out = DomainBytes.try_with_capacity(decoded) catch { return Err(KbirError.OutOfMemory) }
     defer out.drop()
     let mut limits = DecompressLimits.default()
     limits.max_output_bytes = decoded
@@ -538,11 +538,11 @@ pub fn scan_kir_function_spans(kir: String) -> Result[DomainVec[KbirFnSpan], Kbi
     return Ok(spans)
 }
 
-pub fn encode_kbir_span_index(spans: DomainVec[KbirFnSpan]) -> Result[Bytes, KbirError] {
+pub fn encode_kbir_span_index(spans: DomainVec[KbirFnSpan]) -> Result[DomainBytes, KbirError] {
     let count = spans.len()
     let pool_start = KBIR_SPAN_HEADER_BYTES + count * KBIR_SPAN_ROW_BYTES
     if align8(pool_start + 1) > KBIR_MAX_BYTES { return Err(KbirError.TooLarge) }
-    let mut data = Bytes.try_with_capacity(pool_start + count * 24 + 8) catch {
+    let mut data = DomainBytes.try_with_capacity(pool_start + count * 24 + 8) catch {
         return Err(KbirError.OutOfMemory)
     }
     let mut ok = false
@@ -590,7 +590,7 @@ pub fn encode_kbir_span_index(spans: DomainVec[KbirFnSpan]) -> Result[Bytes, Kbi
     return Ok(data)
 }
 
-pub fn decode_kbir_span_index(data: Bytes) -> Result[DomainVec[KbirFnSpan], KbirError] {
+pub fn decode_kbir_span_index(data: DomainBytes) -> Result[DomainVec[KbirFnSpan], KbirError] {
     if data.len() < KBIR_SPAN_HEADER_BYTES { return Err(KbirError.TooSmall) }
     if word(data, 0, 8) != KBIR_SPAN_MAGIC { return Err(KbirError.BadMagic) }
     let total = slot(data, 8)
