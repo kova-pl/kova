@@ -1018,7 +1018,9 @@ def run_case(case):
 
 def run_cases(result, probe_harness=None):
     unittest.defaultTestLoader.loadTestsFromTestCase(MuslPollToolchainTests).run(result)
-    with tempfile.TemporaryDirectory(prefix="keel-cgu-") as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="keel-cgu-", ignore_cleanup_errors=(os.name == "nt")
+    ) as directory:
         CguCodegenTests.prepare(directory, probe_harness)
         cases = unittest.defaultTestLoader.loadTestsFromTestCase(CguCodegenTests)
         with ThreadPoolExecutor(max_workers=4) as pool:

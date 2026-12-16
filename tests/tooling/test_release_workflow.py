@@ -64,6 +64,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertNotIn("KEEL_CGU_CACHE", env)
             self.assertNotIn("KEEL_CGU_JOBS", env)
 
+    def test_linux_and_windows_job_timeouts(self):
+        for name in ("linux", "windows-x64"):
+            with self.subTest(job=name):
+                self.assertEqual(self.workflow["jobs"][name]["timeout-minutes"], 240)
+
     def test_macos_cache_is_scoped_away_from_bootstrap(self):
         job = self.workflow["jobs"]["macos-arm64"]
         self.assertEqual(job["timeout-minutes"], 240)
