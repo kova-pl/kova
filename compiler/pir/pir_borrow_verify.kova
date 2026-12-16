@@ -13,7 +13,7 @@ import std.fmt.{fmt_i64}
 
 struct BorrowFlow {
     body: BorrowBody,
-    loan_binding: String = "",
+    loan_reads: DomainSet[i64],
     types: PirRows[PirBorrowType],
     may_suspend: DomainSet[String],
     nodes: DomainVec[PirBorrowNode],
@@ -219,7 +219,7 @@ fn pb_inst(flow: BorrowFlow, id: i64, next: i64, cleanup: bool) -> i64 {
             ((operand.index >= 0 && flow.types.index_get(operand.index).short) || flow.scoped_bindings.contains(operand.text)) {
             // Keep unrelated borrows and all untyped/arena-derived
             // operands in the ordinary liveness check.
-            if flow.loan_binding == "" || operand.text != flow.loan_binding || operand.index < 0 ||
+            if !flow.loan_reads.contains(id) || operand.index < 0 ||
                 !flow.types.index_get(operand.index).readonly_slice || flow.scoped_bindings.contains(operand.text) {
                 uses.push(operand.text)
             }
@@ -248,10 +248,21 @@ fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrow
             contract.loan_scope >= contract.loan_submission { return Err(PirError.InvalidRecord) }
         loan = contract.loan_binding
     }
+    let loan_reads = DomainSet[i64].create()
     if loan != "" {
         // A mutable slot can never reuse a read-only declaration witness.
         for node in body.instructions {
+            if node.opcode == "SLICE_BYTE" && node.operands.len() == 2 {
+                let source = node.operands.index_get(0)
+                if source.kind == "expr" {
+                    let read = body.instructions.index_get(source.index)
+                    if read.opcode == "var" && read.operands.index_get(0).text == loan {
+                        let _read = loan_reads.insert(source.index)
+                    }
+                }
+            }
             if node.opcode == "SET" || node.opcode == "set" {
+                if node.operands.index_get(0).kind != "expr" { return Err(PirError.InvalidRecord) }
                 let target = body.instructions.index_get(node.operands.index_get(0).index)
                 if target.opcode == "var" && target.operands.index_get(0).text == loan {
                     return Err(PirError.InvalidRecord)
@@ -259,7 +270,7 @@ fn pb_verify_function(pools: PirReadPools, pod: PirPod, types: PirRows[PirBorrow
             }
         }
     }
-    let flow = BorrowFlow { body: body, loan_binding: loan, types: types, may_suspend: may_suspend, nodes: nodes,
+    let flow = BorrowFlow { body: body, loan_reads: loan_reads, types: types, may_suspend: may_suspend, nodes: nodes,
         scoped_values: scoped_values, scoped_bindings: scoped_bindings }
     pb_scoped_propagate(flow)
     let entry = pb_block_entry(flow, 0, -1)
