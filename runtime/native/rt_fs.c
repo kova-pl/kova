@@ -45,7 +45,8 @@ int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* conten
     if (!content) return KEEL_IO_OTHER;
     keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
     keel_fs_t view = keel_osfs_as_fs(handle);
-    keel_io_err_t result = view.write_atomic(view.ctx, view.read_only, cstr_path(path),
+    keel_path_view_t name = cstr_path(path);
+    keel_io_err_t result = view.write_atomic(view.ctx, view.read_only, name.ptr, name.len,
                                             (const uint8_t*)content, strlen(content));
     keel_osfs_release_handle(handle);
     return result;
@@ -60,7 +61,8 @@ int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t byte
     if (len < 0 || (!data && len > 0)) return KEEL_IO_OTHER;
     keel_osfs_t* handle = keel_osfs_acquire_handle(fs);
     keel_fs_t view = keel_osfs_as_fs(handle);
-    keel_io_err_t result = view.write_atomic(view.ctx, view.read_only, cstr_path(path), data, (size_t)len);
+    keel_path_view_t name = cstr_path(path);
+    keel_io_err_t result = view.write_atomic(view.ctx, view.read_only, name.ptr, name.len, data, (size_t)len);
     keel_osfs_release_handle(handle);
     return result;
 }
@@ -69,7 +71,7 @@ static const char* osfs_read_string(keel_osfs_t* fs, const char* path, size_t li
     keel_fs_t view = keel_osfs_as_fs(fs);
     keel_path_view_t name = cstr_path(path);
     size_t capacity;
-    fs_os_error = view.read_bounded(view.ctx, name, NULL, limit, &capacity);
+    fs_os_error = view.read_bounded(view.ctx, name.ptr, name.len, NULL, limit, &capacity);
     if (fs_os_error != KEEL_IO_OK) return "";
 
     /* A file can grow after the size probe. Retry within the caller's bound,
@@ -81,7 +83,7 @@ static const char* osfs_read_string(keel_osfs_t* fs, const char* path, size_t li
             return "";
         }
         size_t length;
-        fs_os_error = view.read_bounded(view.ctx, name, (uint8_t*)data, capacity, &length);
+        fs_os_error = view.read_bounded(view.ctx, name.ptr, name.len, (uint8_t*)data, capacity, &length);
         if (fs_os_error == KEEL_IO_OK) {
             /* Keel's native String representation ends at its first NUL. */
             if (memchr(data, '\0', length) || !keel_utf8_validate((const uint8_t*)data, length))

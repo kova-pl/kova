@@ -753,11 +753,11 @@ static void test_rt_std_fs_path_mem_embed_sim_mount(void) {
     keel_memfs_init(&mfs);
     keel_fs_t fs = keel_memfs_as_fs(&mfs);
     const uint8_t hello[] = "keel-fs";
-    CHECK(fs.write_atomic(fs.ctx, fs.read_only, (keel_path_view_t){"a.txt", 5}, hello, 7) == KEEL_IO_OK);
+    CHECK(fs.write_atomic(fs.ctx, fs.read_only, "a.txt", 5, hello, 7) == KEEL_IO_OK);
     keel_fs_t ro = keel_fs_read_only(fs);
-    CHECK(ro.write_atomic(ro.ctx, ro.read_only, (keel_path_view_t){"b.txt", 5}, hello, 7) == KEEL_IO_READ_ONLY);
+    CHECK(ro.write_atomic(ro.ctx, ro.read_only, "b.txt", 5, hello, 7) == KEEL_IO_READ_ONLY);
     uint8_t buf[32]; size_t n = 0;
-    CHECK(ro.read_bounded(ro.ctx, (keel_path_view_t){"a.txt", 5}, buf, sizeof(buf), &n) == KEEL_IO_OK && n == 7 && memcmp(buf, "keel-fs", 7) == 0);
+    CHECK(ro.read_bounded(ro.ctx, "a.txt", 5, buf, sizeof(buf), &n) == KEEL_IO_OK && n == 7 && memcmp(buf, "keel-fs", 7) == 0);
     static const uint8_t asset_bytes[] = "v0.1";
     keel_embed_entry_t e_entries[1] = {{"ver.txt", asset_bytes, 4}};
     keel_embedfs_t efs = {e_entries, 1};
@@ -766,16 +766,16 @@ static void test_rt_std_fs_path_mem_embed_sim_mount(void) {
     CHECK(keel_mountfs_mount(&mnt, "assets", keel_embedfs_as_fs(&efs)));
     CHECK(keel_mountfs_mount(&mnt, "tmp", fs));
     keel_fs_t vfs = keel_mountfs_as_fs(&mnt);
-    CHECK(vfs.read_bounded(vfs.ctx, (keel_path_view_t){"assets/ver.txt", 14}, buf, sizeof(buf), &n) == KEEL_IO_OK && n == 4);
-    CHECK(vfs.write_atomic(vfs.ctx, vfs.read_only, (keel_path_view_t){"assets/x", 8}, hello, 7) == KEEL_IO_READ_ONLY);
+    CHECK(vfs.read_bounded(vfs.ctx, "assets/ver.txt", 14, buf, sizeof(buf), &n) == KEEL_IO_OK && n == 4);
+    CHECK(vfs.write_atomic(vfs.ctx, vfs.read_only, "assets/x", 8, hello, 7) == KEEL_IO_READ_ONLY);
     keel_sim_storage_t* st = malloc(sizeof(*st));
     CHECK(st != NULL);
     keel_sim_storage_init(st);
     keel_simfs_t sfs = {st};
     keel_fs_t sf = keel_simfs_as_fs(&sfs);
-    CHECK(sf.write_atomic(sf.ctx, sf.read_only, (keel_path_view_t){"state.bin", 9}, hello, 7) == KEEL_IO_OK);
+    CHECK(sf.write_atomic(sf.ctx, sf.read_only, "state.bin", 9, hello, 7) == KEEL_IO_OK);
     keel_sim_storage_crash_and_reboot(st);
-    CHECK(sf.read_bounded(sf.ctx, (keel_path_view_t){"state.bin", 9}, buf, 7, &n) == KEEL_IO_OK && memcmp(buf, "keel-fs", 7) == 0);
+    CHECK(sf.read_bounded(sf.ctx, "state.bin", 9, buf, 7, &n) == KEEL_IO_OK && memcmp(buf, "keel-fs", 7) == 0);
     free(st);
     keel_memfs_destroy(&mfs);
 }
