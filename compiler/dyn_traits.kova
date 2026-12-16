@@ -323,7 +323,7 @@ fn dyn_signature_boundary(decl_scope: DeclScope, signature: i64) -> bool {
 fn dyn_entry_abi(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, entry: i64) -> String {
     let layouts = ivec_new()
     let out = buf_new()
-    buf_push_str(out, "kova.dyn.v2.drop|" + package_name(input_scope, pos))
+    buf_push_str(out, "kova.dyn.v3.sync-drop|" + package_name(input_scope, pos))
     let parameters = ivec_get(entry, 0)
     let count = ivec_len(parameters)
     let mut index = 0
@@ -519,7 +519,25 @@ fn coerce_dyn(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
             return value
         }
         let place = if is_struct_type(decl_scope, owner) { "(var self)" } else { "(field (var self) inner 0)" }
-        cleanup = drop_in_place(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, place)
+        let methods = ivec_new()
+        cleanup = affine_drop_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, place, methods)
+        for i in 0..ivec_len(methods) {
+            let id = ivec_get(methods, i)
+            check_drop_effect(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, id, current_suspend_scope(body_frame_of(frame_scope)), err_boundary_active(body_frame_of(frame_scope)))
+            let decl = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+            let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+            if has_decl_flag(declared_effect_mask(flags), 1) { continue }
+            if decl < 0 || metadata_declaration(token_buffer_of(input_scope), decl) || is_extern_c(flags) {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0220", "erased Drop requires a proven @no_suspend contract")
+                return value
+            }
+            if diagnostic_scope_of(report_scope).suppress_diagnostics == 0 {
+                let edge = BodyEffectEdge { target: function_effect_node(input_scope, decl_scope, frame_scope, id),
+                    mask: BODY_EFFECT_SUSPEND, pos: pos, name: "dyn Drop" }
+                st_effect_checks(frame_scope).push(BodyEffectCheck { edge: edge, required: BODY_EFFECT_SUSPEND,
+                    template: false, callback: false, scoped: false })
+            }
+        }
     }
     require_dyn_vtable(impl_index_of(decl_scope), dyn_ty, owner, cleanup)
     set_last_ty(frame_scope, dyn_ty)
@@ -632,6 +650,9 @@ fn emit_dyn_vtables(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         emit_line(emit_scope, report_scope, f"FN {cleanup} void self:struct:{wrapper}")
         if body != "" { emit_line(emit_scope, report_scope, "EXPR " + body) }
         emit_line(emit_scope, report_scope, "ENDFN")
+        // Every provider must prove synchronous destruction, including
+        // nested user-defined Drop calls, before publishing this vtable.
+        emit_line(emit_scope, report_scope, f"ATTR fn {cleanup} no_suspend")
         table = table + " " + cleanup
         if (build_plan_of(request_scope).emit_cgu_sources != 0) {
             if implementation != 0 { emit_cgu_owner(input_scope, emit_scope, report_scope, request_scope, "vtable", table_name, ivec_get(implementation, 0)) }
