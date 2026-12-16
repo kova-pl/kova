@@ -465,6 +465,12 @@ pub fn enter(value: dyn Tree[Item = {ty}]) -> i64 {{ return 42 }}
             "let mut values = make()\n    defer values.drop()\n    let value = values.remove(0)").replace(
             "return evaluate(value)", "return match value { Some(x) => evaluate(x), None => 0 }")
         self.client.write_text(client)
+        fixed = self.root / "fixed.o"
+        runner = self.root / "runner.kova"
+        runner.write_text('extern "C" fn read_pair() -> i64\n'
+                          'fn main() -> i64 { return unsafe { read_pair() } }\n')
+        link = (KOVA, "build", runner, "--verify-llvm", f"--link-lib={fixed}",
+                f"--link-lib={self.root / 'provider.o'}", "-o", self.exe)
         keys = []
         for source, row in ((COMPACT, "1 40 2"), (WIDE, "2 17 25"),
                             (WIDE.replace("fn tag(self)", "@no_suspend\n    fn tag(self)"), "2 17 25")):
@@ -475,7 +481,21 @@ pub fn enter(value: dyn Tree[Item = {ty}]) -> i64 {{ return 42 }}
             self.metadata.write_text(self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout)
             self.provider.unlink()
             self.assertEqual(keys[-1], self.entry_key(self.client))
+            if len(keys) == 1:
+                self.client.write_text(client.replace("fn main()", '@export("read_pair")\nfn read_pair()'))
+                self.invoke(KOVA, "build", self.client, "--verify-llvm", "--emit-obj", "-o", fixed)
+                original = fixed.read_bytes()
+            self.client.unlink()
             self.metadata.unlink()
+            self.assertEqual(fixed.read_bytes(), original)
+            self.exe.unlink(missing_ok=True)
+            if len(keys) == 3:
+                self.assertIn("$dynabi$", self.invoke(*link, expected=4).stderr)
+                self.assertFalse(self.exe.exists())
+            else:
+                self.invoke(*link)
+                self.assertEqual(self.invoke(self.exe, expected=42).stdout.splitlines(), [row])
+            self.client.write_text(client)
         self.assertEqual(keys[0], keys[1])
         self.assertNotEqual(keys[1], keys[2])
 
