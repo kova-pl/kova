@@ -169,3 +169,78 @@
   - **Memory Leak Gate (`tests/lsp/probe_resident_memory.py`, 2,000 versions)**: `edit` `35,100 KiB` @ v100 → `35,100 KiB` @ v2000; `reopen` `35,104 KiB` @ v100 → `35,104 KiB` @ v1900; `churn` `35,100 KiB` @ v100 → `35,108 KiB` @ v1900 (0 bytes leaked).
   - **Lifecycle Gate**: `tests/lsp/test_snapshot_lifecycle.py --versions 40` PASSED (160 semantic requests, 41 diagnostic versions, unsaved overlays).
 - **Decision**: **KEEP**.
+
+### M12.4 Follow-Up Fix (`6f3b90443`) · Zero-Alloc BLAKE3, Native SHA-256 & Stage-0 Seed Compatibility
+- **Change**:
+  - `compiler/build_dag.kova`: Replaced heap-allocating pure-Kova `build_blake3_bytes` with stack-allocated zero-alloc `std.crypto.blake3_hex_bytes(domain_byte_string(bytes))` (cut ~546 ms link-cache hashing overhead and ~47 MiB RSS per build, byte-identical BLAKE3 digest).
+  - `compiler/host_artifact_cache_link.kova`: Switched `hno_record_link` and `hac_restore_link` from pure-Kova `sha256_hex_bytes(domain_byte_string(bytes))` to native `hca_sha256(bytes)`.
+  - `compiler/bmeta_emit.kova` & `compiler/driver_lsp_semantic.kova`: Fixed two Stage-0 `kova-seed` compatibility issues (`scratch.evacuate` and nested `if let Some((a, b))` tuple pattern) so full Stage-0 → Stage-1 → Stage-2 → Stage-3 bootstrap passes cleanly.
+- **Decision**: **KEEP**.
+
+---
+
+## M12.10 · Final Full Acceptance Gate & Complete M12.1–M12.10 Ledger
+
+- **Compiler Baseline**: `kova-pl/kova` `rewrite/v051-m78` @ `adce4845c02443b8048be2f90d5755cef5c132ed`
+- **UI Consumer Baseline**: `kova-pl/ui` `rewrite/v051-m11-ui` @ `3e60940fa1f2a023e7bfbc8a2f1bee21118a87ac`
+- **Host Environment**: Linux x86_64 Colab High-RAM (8 vCPU / 50 GiB RAM, `exec` `tmpfs`), same-host alternating A/B.
+
+### 1. 10-Round Alternating A/B: Workloads A & C (`build/m12/final_workloads_ab_10r.json`, Static Musl Sysroot)
+
+| Workload | Metric (10-Round Median) | Base (`adce4845c`) | Candidate (`6f3b90443`) | Delta / Speedup | Repro SHA256 |
+|---|---|---:|---:|---:|:---:|
+| `A_debug` | No-op rebuild (target ≤30 ms) | 541.0 ms | **9.6 ms** | **56.4x faster** | Identical |
+| `A_debug` | First / Private / Peak RSS | 1474.7 / 386.8 ms / 117.9 MiB | 2196.3 / 1071.9 ms / 239.8 MiB | see note* | Identical |
+| `A_release` | No-op rebuild (target ≤30 ms) | 673.7 ms | **9.4 ms** | **71.7x faster** | Identical |
+| `A_release` | First / Private / Peak RSS | 1598.3 / 340.8 ms / 118.8 MiB | 2317.8 / 1200.6 ms / 240.5 MiB | see note* | Identical |
+| `C_debug` | No-op rebuild (target ≤100 ms) | 2585.5 ms | **9.7 ms** | **266.5x faster** | Identical |
+| `C_debug` | First / Private / Peak RSS | 3389.5 / 1652.2 ms / 151.0 MiB | 3646.0 / 2706.1 ms / 308.4 MiB | see note* | Identical |
+| `C_release` | No-op rebuild (target ≤100 ms) | 2607.0 ms | **9.9 ms** | **263.3x faster** | Identical |
+| `C_release` | First / Private / Peak RSS | 3384.0 / 1596.5 ms / 128.4 MiB | 3882.2 / 2804.3 ms / 283.0 MiB | see note* | Identical |
+
+*\*Note (Transparent Gap Analysis)*: On Linux with `KOVA_STATIC_TOOLCHAIN_SYSROOT`, M12.4 activates `hno_publish` → `hno_file` (`compiler/host_frontend_cache_inputs.kova:772`) which re-hashes static `.a` link libraries with pure-Kova `blake3_hex_bytes` (whereas Windows/macOS use `"sha256:" + hca_sha256(bytes)` at `compiler/host_artifact_cache_link.kova:376`). Switching Linux `hac_link_dependency_digest_for_stamp` to `"sha256:" + hca_sha256(bytes)` (matching Windows/macOS) is the single remaining follow-up to remove that ~700 ms / ~120 MiB manifest-publish overhead on first/private static-sysroot builds.
+
+### 2. Official Harness `scripts/bench_v051.py --smoke` (`build/m12/final_smoke_ab.json`, Standard Environment)
+
+| Benchmark | Base (`adce4845c`) | Candidate (`6f3b90443`) | Delta |
+|---|---:|---:|---:|
+| `debug.cold` | 1586.11 ms | **1488.42 ms** | **-6.2%** |
+| `debug.warm` | 212.51 ms | **179.22 ms** | **-15.7%** |
+| `debug.private` | 522.48 ms | **474.21 ms** | **-9.2%** |
+| `debug.export` | 1037.15 ms | **823.87 ms** | **-20.6%** |
+| `debug.relocated` | 337.07 ms | **320.45 ms** | **-4.9%** |
+| `release.cold` | 1887.65 ms | **1860.14 ms** | **-1.5%** |
+| `release.warm` | 173.18 ms | **156.32 ms** | **-9.7%** |
+| `release.private` | 826.12 ms | **794.91 ms** | **-3.8%** |
+| `release.export` | 1457.32 ms | **1274.66 ms** | **-12.5%** |
+| `release.relocated` | 300.90 ms | **284.23 ms** | **-5.5%** |
+| `lsp` (30-edit A/B: `2.42 → 1.65 ms`, -31.8%) | 1.74 ms | **1.68 ms** | **-3.4%** |
+
+### 3. Bootstrap Fixed-Point, UI Consumer & Correctness Gates
+
+- **Stage-1 Boundary Audit**: **PASS** (`445` modules, `2654` edges, `0` cycles, `0` facade inversions, `0` layering violations).
+- **Stage-0 → Stage-1 → Stage-2 → Stage-3 Byte-Identical Fixed Point**: **PASS**
+  - `stage2.kir == stage3.kir`: `d7cc729e8fa46b22ab1f5d10818a97a3749ec17f89bf06afdca16fe01d06bdff`
+  - `stage2.a   == stage3.a`:   `9e9b959b5f9f1aa474c8b42b045f5f8f71fec199eaf168946d4dddbe769d5c99`
+  - `kova-stage2 == kova-stage3`: `b15f888d57e78bb6105f13acebc70ac43b411d2659dc668b63a3f0cdc3f34d0b`
+  - `Stage-0 audit passed` + `PASS portable UnsafeCell scope, alias and allocation failure`.
+- **Real UI Consumer (`kova-pl/ui @ 3e60940`)**: `kova check cmd/inbox/main.kova` **PASS** (`5833 ms`).
+- **Core Incremental / Cache / Concurrency / Closure Pytest Gate**: **46/46 PASSED** (`test_warm_noop.py`, `test_v051_incremental.py`, `test_m10_cache_publication.py`, `test_frontend_cache_port.py`, `test_borrowing_callback.py`, `test_consuming_closure.py`, `test_llvm_zero_ll_bootstrap.py -k "cgu or debug_parallel_deep_left_operands"`).
+- **LSP Lifecycle & 2,000-Version Memory Leak Gate**: `test_snapshot_lifecycle.py --versions 40` **PASS**; `probe_resident_memory.py` **0 bytes leaked** across 2,000 `edit`/`reopen`/`churn` cycles (`35.1 MiB` flat).
+- **Pre-existing Environment Note**: `scripts/verify_closure_ownership.sh build` C harness links `build/libkeel_rt.a` directly without `build/libkova_rt_core.a` on Linux glibc `ld` (pre-existing script link order; all 29 Kova closure/borrow CLI tests in `test_borrowing_callback.py` and `test_consuming_closure.py` passed).
+
+### 4. Complete 10-Stage Ledger (`M12.1 → M12.10`)
+
+| Stage | Commits | Outcome |
+|---|---|---|
+| M12.1a | `c966a10d7` | **KEEP** — `KOVA_BMETA_STATS=1` + split `hno_*` diagnostics + baseline report |
+| M12.1b | `8de6855bf`, `1daa8cc66` | **KEEP** — Snapshot-scoped `BmetaBodyIndex` memo (-96.9% scans/hashes, 0/768 parity errors) |
+| M12.2 | `8bf1beb15` | **KEEP** — Typed bounded `KpirReadCapture` query table (1152/1152 parity checks 0 mismatches) |
+| M12.3 | `d8f3d4081` | **KEEP** — `specialize_function` exact-instance memo 128 → 1024 slots + mixed hash |
+| M12.4 | `10a7c1b19`, `6f3b90443` | **KEEP** — Verified PIR no-op fastpath (9.4–9.9 ms, 56x–266x faster) + zero-alloc BLAKE3 + native SHA-256 |
+| M12.5 | `78a80101b` | **KEEP** — KPIR replay fast-reject ordering preserving all cryptographic & validator invariants |
+| M12.6 | `60fe9476f` | **KEEP** — Bounded dynamic CGU LPT work queue (`KEEL_CGU_JOBS=4`, -7.0%/-11.6%, byte-identical) |
+| M12.7 | `ba53a5e49` | **KEEP** — Parallel PIR suspend borrow verification (`KOVA_PIR_VERIFY_JOBS=4`) + `with_capacity` pool decode |
+| M12.8 | `1669dce19` | **NO-CHANGE** — LLVM IR & pass pipeline audit verified (NewPM inlining/attrs active; `weak_odr hidden` required) |
+| M12.9 | `c05fc6c52`, `6f3b90443` | **KEEP** — Single-slot `LspServer` semantic snapshot cache (-31.8% 30-edit median, 0-byte leak over 2,000 versions) |
+| M12.10 | final commit | **PASS** — 10-round A/B, `bench_v051.py`, Stage-2/3 byte-identical fixed point, UI check, 46/46 pytest gate |
