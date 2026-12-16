@@ -149,3 +149,11 @@
   - **C Release**: `pir_jobs=1` 4375.6 ms (330.0 MiB) → `pir_jobs=4` **4353.8 ms (-0.5%)** (330.2 MiB, byte-identical `sha256: 93b872ce8ebb275e`).
   - **Regression**: `test_kpir_replay.py`, `test_kpir_hotpatch_invalidation.py` (**15 passed**); `test_borrowing_callback.py`, `test_consuming_closure.py` (**passed**).
 - **Decision**: **KEEP**.
+
+### M12.8 · LLVM IR & Optimization Pipeline Audit (`compiler/llvm_lower_func.kova`, `llvm_bridge.cpp`)
+- **Audit Scope**: Inspected `--release --emit-llvm` IR for Workload C (`794` definitions, `14` declarations, `18,535` lines) and `compiler/backend/llvm/bridge/llvm_bridge.cpp`.
+- **Verified Findings**:
+  - **Attributes & Inlining**: LLVM NewPM already runs full default optimization (`O2`/`O3`), marks pure leaves `mustprogress nofree norecurse nosync nounwind willreturn memory(none)`, marks `keel_trap_with_kind` as `cold noreturn`, and inlines generic wrappers (`gwrap_00$N8$Tag00_00`) into callers while preserving checked-overflow traps (`@llvm.sadd.with.overflow.i64`).
+  - **Coroutine Passes**: `CoroSplitPass` is already gated on `PresplitCoroutine` presence (`llvm_bridge.cpp:1006`).
+  - **Linkage & Visibility**: Multi-CGU builds (`m.shard.is_some()`, default for Workloads A & C) already emit `hidden` for cross-CGU package functions and `weak_odr hidden` for content-addressed generic instances. Weakening `weak_odr hidden` to `linkonce_odr hidden` is unsound under single-owner CGU partitioning (other CGUs emit `declare` only and rely on the owner CGU retaining the out-of-line symbol). Single-module `internal` linkage (`llvm_lower_func.kova:487`) only applies to `KEEL_CGU_COUNT=1` and does not affect default multi-CGU builds.
+- **Decision**: **NO-CHANGE (AUDIT VERIFIED)** — no unsound linkage relaxation or redundant attribute churn; all safety invariants (overflow traps, Drop, FFI, vtables, cross-CGU linkage) preserved.
