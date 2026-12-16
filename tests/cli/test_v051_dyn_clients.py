@@ -269,6 +269,62 @@ class DynClients(unittest.TestCase):
                 self.invoke(*link)
                 self.assertEqual(self.invoke(self.exe, expected=42).stdout.splitlines(), [expected])
 
+    def test_nested_object_replacement(self):
+        # Keep exactly the client's .o after importing the initial provider.
+        # Neither a source rebuild nor matching an updated .bmeta may hide
+        # a change to an erased value one or more projections down.
+        dyn = "dyn Source[Item = Pair]"
+        for ty, wrap, use, decl in (
+            (f"Option[{dyn}]", "Some(move value)", "match envelope { Some(x) => evaluate(x), None => 0 }", ""),
+            (f"Result[{dyn}, i64]", "Ok(move value)", "match envelope { Ok(x) => evaluate(x), Err(_) => 0 }", ""),
+        ):
+            with self.subTest(ty=ty):
+                def nested(source):
+                    before, expression = source.split(f"pub fn make() -> {dyn} {{\n    return ")
+                    return (before + decl + f"\npub fn make() -> {ty} {{\n    let value: {dyn} = "
+                            + expression.split("\n")[0] + "\n    return " + wrap + "\n}\n")
+
+                client = CLIENT.replace("let value = make()", "let envelope = make()").replace(
+                    "return evaluate(value)", "return " + use).replace(
+                    "fn main()", '@export("read_pair")\nfn read_pair()')
+                if decl:
+                    client = client.replace("Source, make", "Source, Envelope, make")
+                self.replace_nested(client, nested(COMPACT), nested(WIDE))
+
+    def replace_nested(self, client, compact, wide):
+        fixed = self.root / "fixed.o"
+        obj = self.root / "provider.o"
+        self.client.write_text(client)
+        self.provider.write_text(compact)
+        self.metadata.write_text(self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout)
+        self.provider.unlink()
+        self.invoke(KOVA, "build", self.client, "--verify-llvm", "--emit-obj", "-o", fixed)
+        self.metadata.unlink()
+        self.client.unlink()
+        original = fixed.read_bytes()
+        runner = self.root / "runner.kova"
+        runner.write_text('extern "C" fn read_pair() -> i64\n'
+                          'fn main() -> i64 { return unsafe { read_pair() } }\n')
+        link = (KOVA, "build", runner, "--verify-llvm", f"--link-lib={fixed}",
+                f"--link-lib={obj}", "-o", self.exe)
+        for source, expected in (
+            (compact, "1 40 2"), (wide, "2 17 25"),
+            (wide.replace("pub left: i64, pub right: i64", "pub right: i64, pub left: i64"), None),
+            (wide.replace("trait Source {", "trait Source: NoDrop {"), None),
+            (wide.replace("fn tag(self)", "@no_suspend\n    fn tag(self)"), None),
+        ):
+            self.provider.write_text(source)
+            self.invoke(KOVA, "build", self.provider, "--verify-llvm", "--emit-obj", "-o", obj)
+            self.provider.unlink()
+            self.assertEqual(fixed.read_bytes(), original)
+            self.exe.unlink(missing_ok=True)
+            if expected is None:
+                self.assertIn("$dynabi$", self.invoke(*link, expected=4).stderr)
+                self.assertFalse(self.exe.exists())
+            else:
+                self.invoke(*link)
+                self.assertEqual(self.invoke(self.exe, expected=42).stdout.splitlines(), [expected])
+
     def test_changed_associated_type_invalidates_unchanged_client(self):
         self.provider.write_text(COMPACT)
         self.native(["1 40 2"])

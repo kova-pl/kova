@@ -309,59 +309,85 @@ fn dyn_method_params(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     return params
 }
 
-fn dyn_signature_boundary(decl_scope: DeclScope, signature: i64) -> bool {
-    if aggregate_kind(decl_scope, ivec_get(signature, 6)) == AGG_DYN { return true }
-    let params = ivec_get(signature, 0)
-    for i in 0..ivec_len(params) {
-        if aggregate_kind(decl_scope, ivec_get(params, i)) == AGG_DYN { return true }
+// Walk signature types in declaration order. collect_layout_types already
+// distinguishes type edges from array lengths, qualifiers and effect masks.
+// Also traverse generic arguments even when an implementation uses erased
+// storage. Intern IDs only deduplicate work and never cross the package ABI.
+struct DynAbiGraph {
+    seen: i64,
+    types: i64,
+}
+
+fn dyn_signature_graph(decl_scope: DeclScope, signature: i64) -> Option[DynAbiGraph] {
+    let graph = DynAbiGraph { seen: sym_index_new(), types: ivec_new() }
+    collect_layout_members(decl_scope, graph.seen, graph.types, ivec_get(signature, 0), 0)
+    collect_layout_types(decl_scope, graph.seen, graph.types, ivec_get(signature, 6))
+    let mut at = 0
+    while at < ivec_len(graph.types) {
+        let ty = ivec_get(graph.types, at)
+        if aggregate_kind(decl_scope, ty) == AGG_DYN { return Some(graph) }
+        collect_layout_members(decl_scope, graph.seen, graph.types, aggregate_arguments(decl_scope, ty), 0)
+        at += 1
     }
-    return false
+    return None
 }
 
 // Only published types and their ordered dispatch slots enter the link key.
 // A replacement provider can change its erased receiver and its private body.
-fn dyn_entry_abi(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, entry: i64) -> String {
-    let layouts = ivec_new()
+fn dyn_entry_abi(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, entry: i64, graph: DynAbiGraph) -> String {
     let out = buf_new()
-    buf_push_str(out, "kova.dyn.v3.sync-drop|" + package_name(input_scope, pos))
+    buf_push_str(out, "kova.dyn.v4.graph|" + package_name(input_scope, pos))
     let parameters = ivec_get(entry, 0)
-    let count = ivec_len(parameters)
-    let mut index = 0
-    while index <= count {
-        let ty = if index == count { ivec_get(entry, 6) } else { ivec_get(parameters, index) }
-        let _layout = ivec_push(layouts, ty)
-        buf_push_str(out, "|" + bmeta_type(input_scope, decl_scope, emit_scope, ty))
-        if index < count {
-            buf_push_str(out, "/" + i64_text(ivec_get(ivec_get(entry, 2), index)) + "/" + i64_text(ivec_get(ivec_get(entry, 11), index)))
-        }
-        if aggregate_kind(decl_scope, ty) == AGG_DYN {
-            let trait_ty = type_component(decl_scope, ty, 0)
-            if dyn_no_drop(decl_scope, trait_ty) { buf_push_str(out, "/NoDrop") }
-            let methods = member_types(decl_scope, trait_ty)
-            let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty)
-            for i in 0..ivec_len(methods) {
-                let signature = ivec_get(methods, i)
-                if dyn_signature_issue(decl_scope, ty, signature, false) != DYN_ISSUE_NONE { continue }
-                let flags = trait_method_flags(decl_scope, trait_ty, i)
-                if has_decl_flag(flags, DECL_IO) { buf_push_str(out, "/io") }
-                let params = dyn_method_params(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, signature)
-                let ret = normalize_dyn_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, ivec_get(signature, 6))
-                let _ret = ivec_push(layouts, ret)
-                buf_push_str(out, "|" + svec_get(names, i) + "/" + i64_text(declared_effect_mask(flags)) + "(")
-                for j in 0..ivec_len(params) {
-                    if j > 0 {
-                        let param = ivec_get(params, j)
-                        let _param = ivec_push(layouts, param)
-                        buf_push_str(out, bmeta_type(input_scope, decl_scope, emit_scope, param))
-                    }
-                    buf_push_str(out, "/" + i64_text(ivec_get(ivec_get(signature, 2), j)) + "/" + i64_text(ivec_get(ivec_get(signature, 11), j)) + ",")
-                }
-                buf_push_str(out, ")->" + bmeta_type(input_scope, decl_scope, emit_scope, ret))
-            }
-        }
-        index += 1
+    for index in 0..ivec_len(parameters) {
+        buf_push_str(out, "|" + bmeta_type(input_scope, decl_scope, emit_scope, ivec_get(parameters, index)))
+        buf_push_str(out, "/" + i64_text(ivec_get(ivec_get(entry, 2), index)) + "/" + i64_text(ivec_get(ivec_get(entry, 11), index)))
     }
-    buf_push_str(out, "|" + bmeta_embedded_layout_digest(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts))
+    buf_push_str(out, "->" + bmeta_type(input_scope, decl_scope, emit_scope, ivec_get(entry, 6)))
+    // A slot or binding can itself introduce another dynamic contract.
+    // Appending to the same visited graph terminates recursive interfaces.
+    let mut at = 0
+    while at < ivec_len(graph.types) {
+        let ty = ivec_get(graph.types, at)
+        at += 1
+        let kind = aggregate_kind(decl_scope, ty)
+        if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+            let nominal = aggregate_entry(decl_scope, ty)
+            buf_push_str(out, "|type:" + package_name(input_scope, ivec_get(nominal, 0)) + ":" + bmeta_type(input_scope, decl_scope, emit_scope, ty))
+            let flags = ivec_get(nominal, 7)
+            if has_decl_flag(flags, DECL_THREAD_BOUND) { buf_push_str(out, "/thread_bound") }
+            if has_decl_flag(flags, 4) { buf_push_str(out, "/unique") }
+            if has_decl_flag(flags, 8) { buf_push_str(out, "/view") }
+            collect_layout_members(decl_scope, graph.seen, graph.types, aggregate_arguments(decl_scope, ty), 0)
+        }
+        if kind != AGG_DYN { continue }
+        collect_layout_members(decl_scope, graph.seen, graph.types, member_types(decl_scope, ty), 1)
+        let trait_ty = type_component(decl_scope, ty, 0)
+        let owner = package_name(input_scope, ivec_get(aggregate_entry(decl_scope, trait_ty), 0))
+        buf_push_str(out, "|table:" + owner + ":" + bmeta_type(input_scope, decl_scope, emit_scope, ty))
+        if dyn_no_drop(decl_scope, trait_ty) { buf_push_str(out, "/NoDrop") }
+        let methods = member_types(decl_scope, trait_ty)
+        let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty)
+        for i in 0..ivec_len(methods) {
+            let signature = ivec_get(methods, i)
+            if dyn_signature_issue(decl_scope, ty, signature, false) != DYN_ISSUE_NONE { continue }
+            let flags = trait_method_flags(decl_scope, trait_ty, i)
+            if has_decl_flag(flags, DECL_IO) { buf_push_str(out, "/io") }
+            let params = dyn_method_params(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, signature)
+            let ret = normalize_dyn_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, ivec_get(signature, 6))
+            collect_layout_types(decl_scope, graph.seen, graph.types, ret)
+            buf_push_str(out, "|" + svec_get(names, i) + "/" + i64_text(declared_effect_mask(flags)) + "(")
+            for j in 0..ivec_len(params) {
+                if j > 0 {
+                    let param = ivec_get(params, j)
+                    collect_layout_types(decl_scope, graph.seen, graph.types, param)
+                    buf_push_str(out, bmeta_type(input_scope, decl_scope, emit_scope, param))
+                }
+                buf_push_str(out, "/" + i64_text(ivec_get(ivec_get(signature, 2), j)) + "/" + i64_text(ivec_get(ivec_get(signature, 11), j)) + ",")
+            }
+            buf_push_str(out, ")->" + bmeta_type(input_scope, decl_scope, emit_scope, ret))
+        }
+    }
+    buf_push_str(out, "|" + bmeta_embedded_layout_digest(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, graph.types))
     return bmeta_fingerprint(buf_as_str(out))
 }
 
