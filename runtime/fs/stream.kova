@@ -170,6 +170,17 @@ fn transfer_job(address: usize) -> i64 {
 }
 
 pub fn stream_transfer(file: usize, offset: i64, size: i64, bytes: i64, write: bool) -> i64 {
+    return stream_transfer_impl(file, offset, size, bytes, write, false)
+}
+
+// Drop runs inline, even during cancellation. Share validation, capability
+// checks, append semantics, chunking and cursor updates with explicit I/O.
+pub fn stream_write_cleanup(file: usize, bytes: i64) -> i64 {
+    let size: i64 = if bytes == 0 { 0 } else { unsafe { keel_bytes_len(bytes) } }
+    return stream_transfer_impl(file, -1, size, bytes, true, true)
+}
+
+fn stream_transfer_impl(file: usize, offset: i64, size: i64, bytes: i64, write: bool, cleanup: bool) -> i64 {
     if file == 0 { return -builtin.to[i64](CLOSED) }
     let stream = load[Stream](file)
     if stream.directory { return -builtin.to[i64](NOT_FILE) }
@@ -189,6 +200,7 @@ pub fn stream_transfer(file: usize, offset: i64, size: i64, bytes: i64, write: b
     if job == 0 { return -builtin.to[i64](OTHER) }
     defer unsafe { free(job) }
     store[Transfer](job, Transfer { file: file, offset: offset, size: length, data: data, write: write })
+    if cleanup { return transfer_job(job) }
     let run: Blocking = |arg: usize| { transfer_job(arg) }
     return unsafe { keel_ffi_offload_blocking(run, job) }
 }
@@ -252,6 +264,17 @@ pub fn readdir(file: usize, limit: i64) -> i64 {
         return scan_names(job.fd, builtin.lossy_to[usize](job.value))
     }
     return offload_file(stream.fd, limit, run)
+}
+
+// The caller has consumed the only file owner. No scheduler operation is
+// legal here. As for explicit close, an OS close is attempted only once.
+pub fn stream_drop(file: usize) -> void {
+    if file == 0 { return }
+    let stream = load[Stream](file)
+    unsafe {
+        let _status = keel_pal_fs_close(stream.fd)
+        free(file)
+    }
 }
 
 pub fn stream_close(file: usize) -> i64 {

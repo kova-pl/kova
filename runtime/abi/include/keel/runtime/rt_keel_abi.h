@@ -252,6 +252,9 @@ const char* keel_fs_stream_dir_name(int64_t snapshot, int64_t index);
 int64_t keel_fs_stream_dir_kind(int64_t snapshot, int64_t index);
 void keel_fs_stream_dir_destroy(int64_t snapshot);
 int64_t keel_fs_stream_close(int64_t file);
+/* Synchronous cleanup only. These may block the calling OS thread. */
+int64_t keel_fs_stream_write_cleanup(int64_t file, int64_t bytes);
+void keel_fs_stream_drop(int64_t file);
 
 int64_t keel_os_args_count(void);
 const char* keel_os_arg(int64_t index);
