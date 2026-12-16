@@ -77,3 +77,13 @@ fn main()""").replace("= scope[i64]", "= Fake.scope[i64]").replace(
     diagnostics = compiler.diagnostics(compiler.source("fake.kova", text))
     assert any(d["code"] == "E0712" and "group.spawn" in text.splitlines()[d["line"] - 1]
                for d in diagnostics), diagnostics
+
+
+def test_nested_slice_needs_separate_owner_proof(tmp_path):
+    compiler = Compiler(Path(os.environ["KOVA_BIN"]).resolve(), tmp_path)
+    text = PROGRAM.replace("let window = numbers[..]", """let inner = numbers[..]
+    let wrapped: [1][]i64 = [inner]
+    let window = wrapped[..]""").replace("window[0] + window[1]", "window[0][0] + window[0][1]")
+    diagnostics = compiler.diagnostics(compiler.source("nested.kova", text))
+    assert any(d["code"] == "E0712" and "group.spawn" in text.splitlines()[d["line"] - 1]
+               for d in diagnostics), diagnostics
