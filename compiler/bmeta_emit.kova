@@ -1375,13 +1375,20 @@ fn bmeta_merge_root_digest(input_scope: InputScope, root: BmetaSharedBody, root_
     return bmeta_fingerprint(buf_as_str(out))
 }
 
+@allow(W1210, reason: "Only the final fingerprint escapes per-instance merge storage")
 fn bmeta_shared_body_digest_cached(input_scope: InputScope, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
     if index.track_stats != 0 { bmeta_stat_add(index, 0, 1) }
     let slot = bmeta_ensure_span_cache(input_scope, index, root)
     let root_digest = svec_get(index.span_src_digests, slot)
     let deps = ivec_get(index.span_dep_lists, slot)
     if index.track_stats != 0 { bmeta_stat_add(index, 5, svec_len(deps) + 1) }
-    return bmeta_merge_root_digest(input_scope, root, root_digest, deps)
+    // Keep shared dependency records in the snapshot but not the merged
+    // text, whose size scales with the full transitive closure per instance.
+    let scratch = ArenaMgr.unbounded()
+    defer scratch.destroy()
+    return with (mem: scratch) {
+        scratch.evacuate(bmeta_merge_root_digest(input_scope, root, root_digest, deps))
+    }
 }
 
 fn bmeta_shared_body_digest(input_scope: InputScope, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
