@@ -176,12 +176,12 @@ fn host_cache_gc_references(fs: BuildCacheFs, root: String, entry: HostCacheEntr
 struct HostCacheGcAction { file: HostCacheEntry, refs: DomainVec[String], forced: bool }
 
 fn host_cache_gc_enqueue(mut queue: PriorityQueue[i64], actions: DomainVec[HostCacheGcAction], slot: i64) {
-    let actions_view = actions.as_slice()
-    queue.push(if actions_view[slot].forced { slot - actions.len() } else { slot }, slot)
+    let action = actions.index_get(slot)
+    queue.push(if action.forced { slot - actions.len() } else { slot }, slot)
 }
 
 fn host_cache_gc_count(counts: DomainMap[String, i64], path: String, fallback: i64) -> i64 {
-    if let Some(count) = counts.get(path) { return count[0] }
+    if let Some(count) = counts.get(path) { return count }
     return fallback
 }
 
@@ -210,7 +210,7 @@ fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry, mut files:
         let header = build_cache_path(BUILD_CACHE_BLOB_HEADERS, host_path_basename(entry.path))
         if let Some(info) = files.get(header) {
             if fs.remove(header).is_ok() {
-                let size = info[0].size
+                let size = info.size
                 let _ = files.remove(header)
                 return entry.size + size
             }
@@ -278,24 +278,23 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
     }
     if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
     for slot in 0..actions.len() {
-        if host_cache_gc_count(counts, actions.as_slice()[slot].file.path, 0) == 0 { host_cache_gc_enqueue(queue, actions, slot) }
+        if host_cache_gc_count(counts, actions.index_get(slot).file.path, 0) == 0 { host_cache_gc_enqueue(mut queue, actions, slot) }
     }
     while let Some(item) = queue.pop() {
         let slot = item.value
-        let actions_view = actions.as_slice()
-        if !actions_view[slot].forced && !needs_free_space && (!pressure || total <= options.low) { break }
-        if fs.remove(actions_view[slot].file.path).is_err() { continue }
-        total -= actions_view[slot].file.size
+        let action = actions.index_get(slot)
+        if !action.forced && !needs_free_space && (!pressure || total <= options.low) { break }
+        if fs.remove(action.file.path).is_err() { continue }
+        total -= action.file.size
         // The last referencing manifest is now gone. Reclaim this action's
         // unreferenced payloads before measuring available filesystem blocks.
-        for path in actions_view[slot].refs {
+        for path in action.refs {
             let remaining = host_cache_gc_count(counts, path, 1) - 1
             let _ = counts.insert(path, remaining)
             if remaining != 0 { continue }
-            if let Some(next) = slots.get(path) { host_cache_gc_enqueue(queue, actions, next[0]) }
+            if let Some(next) = slots.get(path) { host_cache_gc_enqueue(mut queue, actions, next) }
             else if let Some(blob) = files.get(path) {
-                let entry = blob[0]
-                total -= host_cache_gc_remove_blob(fs, entry, files)
+                total -= host_cache_gc_remove_blob(fs, blob, files)
             }
         }
         if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
