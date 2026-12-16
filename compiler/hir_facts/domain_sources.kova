@@ -1,0 +1,173 @@
+//! Request-local domain dependencies, independent of lexical loans. A field
+//! path ends in '.' so "left." never matches "leftover.". Empty means the
+//! entire value. Parameters are -(index + 1), allocations are source sites.
+package stage1.hir_facts
+
+import stage1.storage.vec.{DomainVec}
+import std.text.{byte_len, byte_slice, starts_with}
+
+pub struct DomainOrigin {
+    pub result: String,
+    pub input: i64,
+    pub projection: String,
+    pub opaque: bool,
+}
+
+struct DomainColumn {
+    rows: DomainVec[DomainOrigin],
+    readers: DomainVec[i64],
+}
+
+struct DomainRule {
+    source: i64,
+    target: i64,
+    project: String,
+    wrap: String,
+    opaque: bool,
+    summary: i64,
+    argument: i64,
+    pos: i64,
+}
+
+pub struct DomainRelations {
+    columns: DomainVec[DomainColumn],
+    rules: DomainVec[DomainRule],
+}
+
+pub fn domain_relations() -> DomainRelations {
+    return DomainRelations { columns: DomainVec[DomainColumn].new(), rules: DomainVec[DomainRule].new() }
+}
+
+pub fn domain_column(g: DomainRelations) -> i64 {
+    let index = g.columns.len()
+    g.columns.push(DomainColumn { rows: DomainVec[DomainOrigin].new(), readers: DomainVec[i64].new() })
+    return index
+}
+
+pub fn domain_rows(g: DomainRelations, index: i64) -> DomainVec[DomainOrigin] {
+    return g.columns.index_get(index).rows
+}
+
+pub fn domain_seed(g: DomainRelations, source: i64) -> i64 {
+    let index = domain_column(g)
+    domain_rows(g, index).push(DomainOrigin { result: "", input: source, projection: "", opaque: false })
+    return index
+}
+
+fn domain_rule(g: DomainRelations, rule: DomainRule) {
+    let index = g.rules.len()
+    g.rules.push(rule)
+    g.columns.index_get(rule.source).readers.push(index)
+    if rule.summary >= 0 && rule.summary != rule.source {
+        g.columns.index_get(rule.summary).readers.push(index)
+    }
+}
+
+// One constraint per constructor field, branch exit, projection or assignment.
+pub fn domain_transfer(g: DomainRelations, source: i64, target: i64, project: String, wrap: String, opaque: bool, pos: i64) {
+    domain_rule(g, DomainRule { source: source, target: target, project: project, wrap: wrap,
+        opaque: opaque, summary: -1, argument: -1, pos: pos })
+}
+
+// One rule per actual argument. The additional argument -1 imports fresh
+// domains, rebasing them at the call site so two calls remain distinct.
+pub fn domain_substitute(g: DomainRelations, summary: i64, argument: i64, actual: i64, target: i64, pos: i64) {
+    domain_rule(g, DomainRule { source: actual, target: target, project: "", wrap: "",
+        opaque: false, summary: summary, argument: argument, pos: pos })
+}
+
+fn domain_insert(rows: DomainVec[DomainOrigin], row: DomainOrigin) -> i64 {
+    for i in 0..rows.len() {
+        let old = rows.index_get(i)
+        if old.input == row.input && old.result == row.result && old.projection == row.projection && old.opaque == row.opaque { return 0 }
+    }
+    // Recursive growth must not turn an exhausted analysis into independence.
+    if rows.len() >= 1024 || byte_len(row.projection) > 512 || byte_len(row.result) > 512 { return -1 }
+    rows.push(row)
+    return 1
+}
+
+fn domain_compose(rows: DomainVec[DomainOrigin], source: DomainVec[DomainOrigin],
+                  project: String, wrap: String, opaque: bool) -> i64 {
+    let mut changed = 0
+    for i in 0..source.len() {
+        let row = source.index_get(i)
+        let mut projection = row.projection
+        let mut suffix = ""
+        if starts_with(row.result, project) {
+            if !opaque { suffix = byte_slice(row.result, byte_len(project), byte_len(row.result)) }
+        } else if starts_with(project, row.result) {
+            if !row.opaque && row.input < 0 {
+                projection = projection + byte_slice(project, byte_len(row.result), byte_len(project))
+            }
+        } else { continue }
+        let added = domain_insert(rows, DomainOrigin { result: wrap + suffix, input: row.input,
+            projection: projection, opaque: opaque || row.opaque })
+        if added < 0 { return -1 }
+        changed += added
+    }
+    return changed
+}
+
+fn domain_apply(g: DomainRelations, rule: DomainRule) -> i64 {
+    let source = domain_rows(g, rule.source)
+    let target = domain_rows(g, rule.target)
+    if rule.summary < 0 { return domain_compose(target, source, rule.project, rule.wrap, rule.opaque) }
+    let summary = domain_rows(g, rule.summary)
+    let mut changed = 0
+    for i in 0..summary.len() {
+        let row = summary.index_get(i)
+        let mut added = 0
+        if rule.argument < 0 && row.input >= 0 {
+            added = domain_insert(target, DomainOrigin { result: row.result, input: rule.pos, projection: "", opaque: row.opaque })
+        } else if rule.argument >= 0 && row.input == -1 - rule.argument {
+            added = domain_compose(target, source, row.projection, row.result, row.opaque)
+        }
+        if added < 0 { return -1 }
+        changed += added
+    }
+    return changed
+}
+
+// A change wakes only readers of the growing column, including readers of a
+// recursive callee's summary. No summary may be consumed until quiescence.
+pub fn domain_solve(g: DomainRelations) -> Option[i64] {
+    let queue = DomainVec[i64].new()
+    let queued = DomainVec[bool].new()
+    defer { queue.drop(); queued.drop() }
+    for i in 0..g.rules.len() { queue.push(i); queued.push(true) }
+    let mut cursor = 0
+    while cursor < queue.len() {
+        let index = queue.index_get(cursor)
+        cursor += 1
+        let _off = queued.set(index, false)
+        let rule = g.rules.index_get(index)
+        let changed = domain_apply(g, rule)
+        if changed < 0 { return Some(rule.pos) }
+        if changed > 0 {
+            let readers = g.columns.index_get(rule.target).readers
+            for i in 0..readers.len() {
+                let reader = readers.index_get(i)
+                if !queued.index_get(reader) {
+                    let _on = queued.set(reader, true)
+                    queue.push(reader)
+                }
+            }
+        }
+    }
+    return None
+}
+
+pub fn domain_relations_drop(g: DomainRelations) {
+    for i in 0..g.columns.len() {
+        let column = g.columns.index_get(i)
+        let rows = column.rows
+        rows.drop()
+        let readers = column.readers
+        readers.drop()
+    }
+    let rules = g.rules
+    rules.drop()
+    let columns = g.columns
+    columns.drop()
+}
