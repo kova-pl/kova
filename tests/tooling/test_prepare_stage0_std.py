@@ -107,6 +107,33 @@ def test_seed_uses_bounded_lz4_handle_calls():
     assert "if out.len() != decoded" in adapted
 
 
+def test_no_drop_downgrade_is_limited_to_portable_sdk_declarations(tmp_path):
+    module = runpy.run_path(str(SCRIPT))
+    stage = module["stage_std_source"]
+    root = SCRIPT.parents[1]
+    contracts = module["SEED_NODROP_TRAITS"]
+    assert sum(map(len, contracts.values())) == 7
+    for path, names in contracts.items():
+        source = root / path
+        original = source.read_text()
+        dest = tmp_path / path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        stage(source, dest)
+        for name in names:
+            assert f"trait {name}: NoDrop {{" in original
+            assert f"trait {name} {{" in dest.read_text()
+        assert source.read_text() == original
+    other = tmp_path / "other.kova"
+    other.write_text("pub trait MemManager: NoDrop {\n}\n")
+    stage(other, tmp_path / "unchanged.kova")
+    assert (tmp_path / "unchanged.kova").read_text() == other.read_text()
+    sdk = tmp_path / "std/mem/mem.kova"
+    extra = "// trait MemManager: NoDrop {\ntrait Other: NoDrop {\n}\n"
+    sdk.write_text(extra + "pub trait MemManager: NoDrop {\n}\n")
+    stage(sdk, tmp_path / "mixed.kova")
+    assert (tmp_path / "mixed.kova").read_text() == extra + "pub trait MemManager {\n}\n"
+
+
 def test_portable_seed_reuses_storage_seals_without_exposing_buffer_addresses():
     helpers = runpy.run_path(str(SCRIPT))
     compiler = SCRIPT.parents[1] / "compiler"

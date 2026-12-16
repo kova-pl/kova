@@ -37,11 +37,27 @@ def seed_std_source(text):
     return lower_drop_calls(strip_visibility_annotations(text))
 
 
+# Only the portable compiler lacks the NoDrop bound. Match the declaration
+# and its SDK path so unrelated trait contracts and comments survive staging.
+SEED_NODROP_TRAITS = {
+    "std/mem/mem.kova": ("MemManager", "MemPolicy"),
+    "std/err/err.kova": ("IsolationBody",),
+    "std/collections/resource.kova": ("CollectionResourceSink",),
+    "std/obs/logging/output.kova": ("LogLayout", "LogSink"),
+    "std/obs/logging/logger.kova": ("LogContextSource",),
+}
+
+
 def stage_std_source(source, destination):
     if source.suffix != ".kova":
         shutil.copy2(source, destination)
         return
     text = source.read_text(encoding="utf-8")
+    for sdk_path, traits in SEED_NODROP_TRAITS.items():
+        if source.match(sdk_path):
+            for trait in traits:
+                text = re.sub(rf"(?m)^((?:pub )?trait {trait}): NoDrop \{{$", r"\1 {", text)
+            break
     if source.parts[-2:] == ("collections", "collections.kova"):
         text = text.replace("    fn hash(self) -> i64 { return unsafe { keel_collection_hash_string",
                             "    pub fn hash(self) -> i64 { return unsafe { keel_collection_hash_string")
