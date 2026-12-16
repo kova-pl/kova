@@ -174,6 +174,51 @@ class DynClients(unittest.TestCase):
                              f"drained {row}"], "--coro-mode=stackless", f"--opt={level}")
                 self.assertEqual(self.client.read_text(), CANCEL)
 
+    def test_same_client_object_can_replace_provider_but_not_its_abi(self):
+        # The small entry shim passes no dynamic object over C ABI. The
+        # client imports make() through Kova metadata, then dispatches both
+        # slots itself. Delete both source and metadata before linking.
+        fixed = self.root / "fixed.o"
+        provider_obj = self.root / "provider.o"
+        self.client.write_text(CLIENT.replace("fn main()", '@export("read_pair")\nfn read_pair()'))
+        runner = self.root / "runner.kova"
+        runner.write_text('extern "C" fn read_pair() -> i64\n'
+                          'fn main() -> i64 { return unsafe { read_pair() } }\n')
+        link = (KOVA, "build", runner, "--verify-llvm", f"--link-lib={fixed}",
+                f"--link-lib={provider_obj}", "-o", self.exe)
+        declarations = "    fn read(self, delta: i64) -> Self.Item\n    fn tag(self) -> i64"
+        reordered = WIDE.replace(declarations, "\n".join(reversed(declarations.splitlines())))
+        self.assertNotEqual(reordered, WIDE)
+        changed_result = WIDE.replace("pub left: i64, pub right: i64", "pub right: i64, pub left: i64")
+        self.assertNotEqual(changed_result, WIDE)
+        for index, (source, expected) in enumerate((
+            (COMPACT, "1 40 2"), (WIDE, "2 17 25"), (reordered, None),
+            (changed_result, None), (COMPACT, "1 40 2"),
+        )):
+            self.provider.write_text(source)
+            provider_obj.unlink(missing_ok=True)
+            self.invoke(KOVA, "build", self.provider, "--verify-llvm", "--emit-obj", "-o", provider_obj)
+            if index == 0:
+                self.metadata.write_text(self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout)
+                self.provider.unlink()
+                self.invoke(KOVA, "build", self.client, "--verify-llvm", "--emit-obj", "-o", fixed)
+                self.metadata.unlink()
+                self.client.unlink()
+                original = fixed.read_bytes()
+            else:
+                self.provider.unlink()
+            self.assertEqual(fixed.read_bytes(), original)
+            self.exe.unlink(missing_ok=True)
+            if expected is None:
+                # A stale object must fail at link time, before it can read
+                # the wrong return layout or dispatch a mismatched slot.
+                result = self.invoke(*link, expected=4)
+                self.assertIn("$dynabi$", result.stderr)
+                self.assertFalse(self.exe.exists())
+            else:
+                self.invoke(*link)
+                self.assertEqual(self.invoke(self.exe, expected=42).stdout.splitlines(), [expected])
+
     def test_incompatible_method_metadata_rejected_before_codegen(self):
         self.provider.write_text(COMPACT)
         baseline = self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout
