@@ -71,3 +71,26 @@ fn main() {
 
 - [公共接口验收](../../tests/cli/test_copy_string.py)覆盖目标域分配、销毁源域后的内容、空串、内嵌 NUL 以及禁分配反例。
 - [LSP 原生协议验收](../../tests/lsp/test_snapshot_lifecycle.py)在保留未保存文档时分块接收 512 KiB 通知，使不完整帧跨过 8 MiB 的协议临时内存阈值。后续语义查询核对文件内容和 URI。
+
+## M11.5 原生 Arena 与迁移计量
+
+普通程序和编译器使用同一套运行时计数器。以下命令将报告写到本地文件。每次运行使用独立路径，避免父子进程互相覆盖。优化构建需要在链接时用 `KEEL_BENCH_BUILD=1` 选择完整原生运行库。紧凑运行库与最小 Wasm 运行库都不自动导出此报告。
+
+```sh
+KEEL_BENCH_BUILD=1 build/kova build program.kova --opt=2 -o ./program
+KEEL_BENCH_COUNTERS_OUT="$PWD/program.json" ./program
+KEEL_BENCH_COUNTERS_OUT="$PWD/lint.json" build/kova lint program.kova --format=json
+KOVA_BIN="$PWD/build/kova" python3 -m pytest -q tests/cli/test_arena_retirements.py
+```
+
+|JSON 字段|单位与边界|
+|---|---|
+|`arena_retirements.count`|计量窗口内已回收的原生 bump Arena 次数，包括运行时根域和 Island 后端。复用同一地址时按不同生命周期分别计数|
+|`arena_retirements.used_bytes_total`|这些域回收时的 `used` 之和，单位为字节，包括域内计费的头部和对齐开销。已回收的内存可能再利用|
+|`arena_retirements.single_arena_peak_bytes`|最大单域高水位，单位为字节。域内计费用量单调增长，回收时采集即可。多个同时存活的域不会相加|
+|`logical_counters.evacuate_calls`|原生字符串及字节缓冲区 ABI 迁移调用次数，包括直接复用内联或静态字符串的调用|
+|`logical_counters.evacuate_bytes`|上述操作成功复制的有效载荷字节，不计容量、尾零、普通切片复制、容器本身和自定义搬迁逻辑。嵌套字符串逐次计数|
+
+正在使用的域可读取 `ArenaMgr.used()`。进程的峰值 RSS 可单独用编译器的 `KOVA_STAGE_MEM_TRACE=1` 查看。回收计数不包含尚未回收的域，不能据此推导同时存活总量、断言泄漏为零或替代退出扫描。重置时仍存活的域若在下个窗口退休，按其完整生命周期计入下个窗口。未修改原有 C 快照布局。
+
+macOS arm64 定向复验使用 `f123e22f4` 冻结的编译器对象及 SDK，重链 `e29f70dd6`、`a25e5ebdf` 的运行库。普通程序 O0 和 O2 的一次动态字符串迁移均计 40 字节。字节缓冲区 ABI 的两字汉字迁移从漏计修正为 6 字节。对相同字符串示例的独立 lint 进程记录 333 次回收，累计 65,347,296 字节，最大单域 51,705,712 字节，显式迁移 270 字节。前三项与 `KOVA_ARENA_WARN_BYTES=1` 输出的逐域记录逐项核对。路径、工具链和输入均会影响具体数值，回归测试检查同次运行的一致性。该定向重链未验证完整自举固定点。
