@@ -50,15 +50,41 @@ fn task_enter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
     return outer
 }
 
+fn task_add_reads(task: TaskLoanFrame, binding: i64, uses: i64, indexes: i64) -> TaskLoanFrame {
+    let mut next = task
+    if next.readers == 0 { next.readers = ivec_new() }
+    for i in 0..ivec_len(next.readers) {
+        let row = ivec_get(next.readers, i)
+        if ivec_get(row, 0) == binding {
+            ivec_set(row, 1, ivec_get(row, 1) + uses)
+            ivec_set(row, 2, ivec_get(row, 2) + indexes)
+            return next
+        }
+    }
+    let row = ivec_new()
+    let _binding = ivec_push(row, binding)
+    let _uses = ivec_push(row, uses)
+    let _indexes = ivec_push(row, indexes)
+    let _row = ivec_push(next.readers, row)
+    return next
+}
+
+fn task_merge_reads(parent: TaskLoanFrame, task: TaskLoanFrame) -> TaskLoanFrame {
+    let mut out = parent
+    if task.readers == 0 { return out }
+    for i in 0..ivec_len(task.readers) {
+        let row = ivec_get(task.readers, i)
+        out = task_add_reads(out, ivec_get(row, 0), ivec_get(row, 1), ivec_get(row, 2))
+    }
+    return out
+}
+
 fn task_note_use(decl_scope: DeclScope, frame_scope: FrameScope, binding: i64, indexed: bool) {
-    let mut task = closure_frame_of(frame_scope).loan
+    let task = closure_frame_of(frame_scope).loan
     if task.role < TASK_CHILD || binding < 0 || binding >= task.parameter { return }
     let locals = local_table_of(frame_scope)
     if aggregate_kind(decl_scope, var_type(locals, binding)) != AGG_SLICE || ivec_get(locals.var_managers, binding) == 0 { return }
-    if task.reader == -1 { task.reader = binding }
-    if task.reader != binding { task.reader = -2 }
-    if indexed { task.indexes += 1 } else { task.uses += 1 }
-    set_task_loan(frame_scope, task)
+    set_task_loan(frame_scope, task_add_reads(task, binding, if indexed { 0 } else { 1 }, if indexed { 1 } else { 0 }))
 }
 
 // Accept a single direct read-only slice. The named immutable array and
@@ -74,12 +100,13 @@ fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
         parent.pending_node = node_id
         set_task_loan(frame_scope, parent)
     }
-    if task.role < TASK_CHILD || task.reader == -1 { return }
+    if task.role < TASK_CHILD || task.readers == 0 { return }
     let locals = local_table_of(frame_scope)
-    let view = task.reader
+    let row = ivec_get(task.readers, 0)
+    let view = ivec_get(row, 0)
     let owner = if view >= task.floor && view < task.parameter { ivec_get(locals.var_slice_owner, view) } else { -1 }
-    if task.role == TASK_UNPROVED || owner < task.floor || owner >= view || task.uses == 0 ||
-        task.uses != task.indexes || node_id <= 0 || !contains_number(captures, view) ||
+    if task.role == TASK_UNPROVED || owner < task.floor || owner >= view || ivec_len(task.readers) != 1 ||
+        ivec_get(row, 1) == 0 || ivec_get(row, 1) != ivec_get(row, 2) || node_id <= 0 || !contains_number(captures, view) ||
         var_mutable(locals, owner) || var_mutable(locals, view) ||
         aggregate_kind(decl_scope, var_type(locals, owner)) != AGG_ARRAY ||
         // The array itself must own the elements. An embedded borrow
@@ -110,9 +137,7 @@ fn task_finish(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     if task.role == TASK_CHILD { parent.has_loan = true }
     if task.role == TASK_SHIELD {
         parent.pending_node = node_id
-        parent.reader = if outer.reader == -1 || outer.reader == view { view } else { -2 }
-        parent.uses += task.uses
-        parent.indexes += task.indexes
+        parent = task_merge_reads(parent, task)
     }
     set_task_loan(frame_scope, parent)
 }
