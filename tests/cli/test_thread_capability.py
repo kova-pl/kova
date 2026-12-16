@@ -152,17 +152,24 @@ fn main() -> i64 {
     return pair.0
 }
 """),
-    ("par_for_each_chunk", "Sync", """import std.iter.par.{ParOptions, par_for_each_chunk}
+    ("par_for_each_chunk", "Sync", """import std.iter.par.{ParOptions, par_for_each_chunk, par_map_into}
+import std.collections.{Vec}
 @thread_bound
 struct Owner { n: i64 }
 fn main() -> i64 {
-    let values: []mut i64 = [1, 2, 3, 4]
+    let mut values = Vec[i64].with_capacity(4)
+    for index in 0..4 { values.push(index) }
     let owner = Owner { n: 42 }
     let options = ParOptions { workers: 2, chunk_size: 2, scratch_bytes: 65536 }
-    par_for_each_chunk[i64](values, options, |chunk| {
+    par_for_each_chunk[i64](values.as_mut_slice(), options, |chunk| {
         for i in 0..chunk.len() { chunk[i] = owner.n }
-        assert_eq(chunk[0], 42)
     }) catch { return 1 }
+    for index in 0..4 { assert_eq(values.index_get(index), 42) }
+    let src: []i64 = [1, 2, 3, 4]
+    par_map_into[i64, i64](src, values.as_mut_slice(), options, |item| {
+        return item + owner.n
+    }) catch { return 2 }
+    for index in 0..4 { assert_eq(values.index_get(index), 43 + index) }
     return 42
 }
 """),
@@ -174,12 +181,29 @@ def test_parallel_callback_environment(tmp_path, name, bound, source):
     assert result.returncode == 1, result
     assert any(name in row and bound in row and "E0905" in row
                for row in result.stderr.splitlines()), result
-    # The old iterator implementation still hits E0912 in its internal
-    # chunk callback. Only the rejection at our public boundary is tested.
-    if name == "par_for_each_chunk":
-        return
     path.write_text(source.replace("@thread_bound\n", ""))
     exe = tmp_path / "out"
     ok = invoke(tmp_path, "build", path, "--verify-llvm", "--opt=0", "-o", exe)
     assert ok.returncode == 0, ok
     assert subprocess.run([exe], timeout=30).returncode == 42
+
+
+@pytest.mark.parametrize("call", [
+    "par_for_each_chunk[i64](output, options, |items| { items[0] = WAIT })",
+    "par_map_into[i64, i64](input, output, options, |item| { return item + WAIT })",
+])
+def test_parallel_slice_callback_cannot_suspend(tmp_path, call):
+    path = tmp_path / "main.kova"
+    path.write_text("""import std.iter.par.{ParOptions, par_for_each_chunk, par_map_into}
+fn main() -> i64 {
+    let input: []i64 = [1, 2]
+    let output: []mut i64 = [0, 0]
+    let options = ParOptions { workers: 2, chunk_size: 1, scratch_bytes: 65536 }
+    CALL catch { return 1 }
+    return 42
+}
+""".replace("CALL", call).replace("WAIT", "select biased { tick_ns(1000000) => 1, canceled => 2, }"))
+    result = invoke(tmp_path, "check", path)
+    assert result.returncode == 1, result
+    assert any("E0220" in row and "select" in row and "@no_suspend" in row
+               for row in result.stderr.splitlines()), result
