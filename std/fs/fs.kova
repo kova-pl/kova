@@ -7,7 +7,7 @@ import std.bytes.{Bytes}
 import std.fs.capability.{DirEntry, FileKind, FsErr, Metadata, OpenOptions, ReadDir, ReadDirBuilder}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.rt
-import std.io.{BufReader, BufWriter, IoErr, Reader, Writer, io_copy, read_append}
+import std.io.{BufReader, IoErr, Reader, Writer, io_buffered_flush, io_buffered_write, io_copy, read_append}
 
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -26,8 +26,10 @@ extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
 @cfg(target_family: "native")
+@no_suspend
 extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
 @cfg(target_family: "native")
+@no_suspend
 extern "C" fn keel_fs_os_destroy(fs: i64) -> void
 @cfg(target_family: "native")
 extern "C" fn keel_fs_os_last_err() -> i64
@@ -57,6 +59,12 @@ extern "C" fn keel_fs_stream_dir_kind(snapshot: i64, index: i64) -> i64
 extern "C" fn keel_fs_stream_dir_destroy(snapshot: i64) -> void
 @cfg(target_family: "native")
 extern "C" fn keel_fs_stream_close(file: i64) -> i64
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn keel_fs_stream_drop(file: i64) -> void
+@cfg(target_family: "native")
+@no_suspend
+extern "C" fn keel_fs_stream_write_cleanup(file: i64, bytes: i64) -> i64
 
 @cfg(target_family: "native")
 fn fs_error(status: i64) -> FsErr {
@@ -415,9 +423,11 @@ impl File {
 
 @cfg(target_family: "native")
 impl Drop for File {
-    /// Close the file, discarding any OS error.
+    /// Close inline, discarding any OS error. This may block the OS thread.
+    /// Use close() to offload the system call and receive errors.
     fn drop(move self) -> void {
-        (move self).close() catch {}
+        let File { handle: handle } = move self
+        unsafe { keel_fs_stream_drop(handle.raw()) }
     }
 }
 
@@ -548,35 +558,68 @@ impl Reader for BufFileReader {
     }
 }
 
-/// Owns a File and its BufWriter buffer. Drop flushes best-effort and closes
-/// the file; into_inner returns both the File and the explicit flush result.
+// Only used by Drop, which cannot offload a write to a different task.
+@cfg(target_family: "native")
+struct CleanupWriter {
+    handle: OpaqueHandle[FileTag],
+}
+
+@cfg(target_family: "native")
+impl Writer for CleanupWriter {
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        let n = builtin.lossy_to[usize](src.len())
+        // Borrow the same stack descriptor as file_transfer for this call.
+        let header: [5]usize = [builtin.addr(src.as_ptr()), n, n, 0, 0]
+        let words = header[..]
+        let buffer = builtin.lossy_to[i64](builtin.addr(words.as_ptr()))
+        let count = unsafe { keel_fs_stream_write_cleanup(self.handle.raw(), buffer) }
+        if count < 0 { return Err(file_io_error(fs_error(-count))) }
+        return Ok(builtin.lossy_to[usize](count))
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] { return Ok(void) }
+}
+
+/// Owns a file and its buffer. Drop flushes best-effort and closes inline,
+/// which may block the OS thread. Use into_inner() followed by close() for
+/// offloaded operations and explicit error handling.
 @cfg(target_family: "native")
 @unique
 pub struct BufFileWriter {
     file: File,
-    buffered: BufWriter[FileIoView],
+    buffer: Bytes,
+    capacity: i64,
 }
 
 @cfg(target_family: "native")
 impl BufFileWriter {
     pub fn new(move file: File, capacity: i64) -> BufFileWriter {
-        let buffered = BufWriter[FileIoView].create(FileIoView { handle: file.handle }, capacity)
-        return BufFileWriter { file: move file, buffered: move buffered }
+        let limit = if capacity <= 0 { 1 } else { capacity }
+        return BufFileWriter { file: move file, buffer: Bytes.with_capacity(limit), capacity: limit }
     }
 
     @doc(hidden)
     pub fn create(move file: File, capacity: i64) -> BufFileWriter { return BufFileWriter.new(move file, capacity) }
 
-    pub fn buffered(self) -> i64 { return self.buffered.buffered() }
-    pub fn write_str(mut self, text: String) -> Result[i64, IoErr] { return self.buffered.write_str(text) }
-    pub fn write_byte(mut self, byte: u8) -> Result[void, IoErr] { return self.buffered.write_byte(byte) }
+    pub fn buffered(self) -> i64 { return self.buffer.len() }
+
+    pub fn write_str(mut self, text: String) -> Result[i64, IoErr] {
+        return Ok(builtin.lossy_to[i64](try self.write(text.as_bytes())))
+    }
+
+    pub fn write_byte(mut self, byte: u8) -> Result[void, IoErr] {
+        if self.buffer.len() >= self.capacity { try self.flush() }
+        self.buffer.push_byte(byte) catch { return Err(IoErr.Other) }
+        return Ok(void)
+    }
 
     /// Flush and free the buffer on both success and failure, returning the file
     /// owner in either case. The caller must consume it even when flush failed.
     pub fn into_inner(move self) -> (File, Result[void, IoErr]) {
-        let BufFileWriter { file: move file, buffered: move buffered } = move self
-        let mut writer = move buffered
-        let result = writer.finish()
+        let mut writer = move self
+        let result = writer.flush()
+        let BufFileWriter { file: move file, buffer: move buffer, .. } = move writer
+        buffer.drop()
         return (move file, move result)
     }
 }
@@ -584,16 +627,26 @@ impl BufFileWriter {
 @cfg(target_family: "native")
 impl Drop for BufFileWriter {
     fn drop(move self) -> void {
-        let (move file, result) = (move self).into_inner()
-        result catch {}
+        let BufFileWriter { file: move file, buffer: move pending, .. } = move self
+        let mut sink = CleanupWriter { handle: file.handle }
+        let mut buffer = move pending
+        io_buffered_flush(mut sink, mut buffer) catch {}
+        buffer.drop()
         file.drop()
     }
 }
 
 @cfg(target_family: "native")
 impl Writer for BufFileWriter {
-    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] { return self.buffered.write(src) }
-    pub fn flush(mut self) -> Result[void, IoErr] { return self.buffered.flush() }
+    pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
+        let mut sink = FileIoView { handle: self.file.handle }
+        return io_buffered_write(mut sink, mut self.buffer, self.capacity, src)
+    }
+
+    pub fn flush(mut self) -> Result[void, IoErr] {
+        let mut sink = FileIoView { handle: self.file.handle }
+        return io_buffered_flush(mut sink, mut self.buffer)
+    }
 }
 
 /// Transfer both File owners, copy using the ordinary io_copy algorithm, then

@@ -603,52 +603,64 @@ fn write_scratch[W: Writer](mut writer: W, address: usize, length: i64) -> Resul
 
 impl[W: Writer] Writer for BufWriter[W] {
     pub fn write(mut self, src: []u8) -> Result[usize, IoErr] {
-        let count = src.len()
-        if count == 0 { return Ok(0) }
-        if count > self.capacity - self.buffer.len() && self.buffer.len() > 0 {
-            try self.flush()
-        }
-        if count >= self.capacity {
-            return self.inner.write(src)
-        }
-        // A full buffer is flushed on the next request or explicit flush.
-        // Once appended, the caller must see the accepted count.
-        try io_append(mut self.buffer, src)
-        return Ok(builtin.lossy_to[usize](count))
+        return io_buffered_write(mut self.inner, mut self.buffer, self.capacity, src)
     }
 
     pub fn flush(mut self) -> Result[void, IoErr] {
-        let total = self.buffer.len()
-        let base = builtin.addr(self.buffer.as_mut_ptr())
-        let mut offset = 0
-        let mut failure: Option[IoErr] = None
-        while offset < total {
-            let remaining = io_source(base + builtin.lossy_to[usize](offset), total - offset)
-            let written = self.inner.write(remaining) catch error {
-                failure = Some(error)
-                break
-            }
-            if written == 0 { failure = Some(IoErr.WriteZero); break }
-            offset += progress(written, total - offset) catch error {
-                failure = Some(error)
-                break
-            }
-        }
-        // Preserve just the unwritten suffix in place across a failed flush.
-        if offset > 0 {
-            if offset < total {
-                // The destination precedes the source, so forward copying is safe
-                // even when the retained suffix overlaps the original buffer.
-                let bytes = self.buffer.as_mut_slice()
-                for index in 0..(total - offset) {
-                    bytes[index] = bytes[index + offset]
-                }
-            }
-            self.buffer.set_len(total - offset)
-        }
-        if let Some(error) = failure { return Err(error) }
-        return self.inner.flush()
+        return io_buffered_flush(mut self.inner, mut self.buffer)
     }
+}
+
+// Buffered files use the same buffering algorithm with different writer
+// adapters for explicit operations and synchronous best-effort destruction.
+@internal
+pub fn io_buffered_write[W: Writer](mut writer: W, mut buffer: Bytes, capacity: i64, src: []u8) -> Result[usize, IoErr] {
+    let count = src.len()
+    if count == 0 { return Ok(0) }
+    if count > capacity - buffer.len() && buffer.len() > 0 {
+        try io_buffered_flush(mut writer, mut buffer)
+    }
+    if count >= capacity {
+        return writer.write(src)
+    }
+    // A full buffer is flushed on the next request or explicit flush.
+    // Once appended, the caller must see the accepted count.
+    try io_append(mut buffer, src)
+    return Ok(builtin.lossy_to[usize](count))
+}
+
+@internal
+pub fn io_buffered_flush[W: Writer](mut writer: W, mut buffer: Bytes) -> Result[void, IoErr] {
+    let total = buffer.len()
+    let base = builtin.addr(buffer.as_mut_ptr())
+    let mut offset = 0
+    let mut failure: Option[IoErr] = None
+    while offset < total {
+        let remaining = io_source(base + builtin.lossy_to[usize](offset), total - offset)
+        let written = writer.write(remaining) catch error {
+            failure = Some(error)
+            break
+        }
+        if written == 0 { failure = Some(IoErr.WriteZero); break }
+        offset += progress(written, total - offset) catch error {
+            failure = Some(error)
+            break
+        }
+    }
+    // Preserve just the unwritten suffix in place across a failed flush.
+    if offset > 0 {
+        if offset < total {
+            // The destination precedes the source, so forward copying is safe
+            // even when the retained suffix overlaps the original buffer.
+            let bytes = buffer.as_mut_slice()
+            for index in 0..(total - offset) {
+                bytes[index] = bytes[index + offset]
+            }
+        }
+        buffer.set_len(total - offset)
+    }
+    if let Some(error) = failure { return Err(error) }
+    return writer.flush()
 }
 
 /// Copy to EOF and flush, using bounded stack scratch. O(n) work plus
