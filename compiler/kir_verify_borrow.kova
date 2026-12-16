@@ -2,6 +2,8 @@ package kova_stage1
 
 import stage1.rt_suspend_contracts.{is_suspend_primitive, kir_mentions_suspend_primitive}
 import llvm_kir_module
+import pir_semantic_bridge
+import pir_semantic_lower
 import hir
 import thread_local_verify
 import stage1.pir.lkp_to_pir.{PirBuildMode, PirVerification, lkp_pir_build_source_with_mode}
@@ -72,6 +74,7 @@ struct PirCheckSource {
 }
 
 struct PirCheckContext {
+    semantic: PirCheckSemantic,
     views: DomainVec[String],
     sources: DomainVec[PirCheckSource],
     disarmed_drop_flags: DomainVec[String],
@@ -79,7 +82,7 @@ struct PirCheckContext {
     frontend_bodies: Option[DomainVec[HirFrontendBody]],
 }
 
-fn stage1_pir_check_context(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, request_scope: RequestScope) -> PirCheckContext {
+fn stage1_pir_check_context(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) -> PirCheckContext {
     let views = DomainVec[String].new()
     let begin = first_aggregate_type()
     for slot in 0..ivec_len(aggregate_table(type_store_of(decl_scope))) {
@@ -91,6 +94,7 @@ fn stage1_pir_check_context(input_scope: InputScope, decl_scope: DeclScope, fram
         sources.push(PirCheckSource { display: mapping.key, kir_path: mapping.value })
     }
     return PirCheckContext {
+        semantic: stage1_semantic_context(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope),
         disarmed_drop_flags: st_disarmed_drop_flags(emit_scope), views: views, sources: sources, contracts: stage1_pir_contracts(input_scope, decl_scope, frame_scope, request_scope), frontend_bodies: st_hir_frontend_bodies(request_scope),
     }
 }
@@ -103,7 +107,7 @@ fn stage1_verify_pir_source(input_scope: InputScope, decl_scope: DeclScope, fram
 fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, mut source: LkpBodySource, fallback: String,
                             facts: Option[PirCheckContext], mode: PirBuildMode) -> Result[PirModule, String] {
     try verify_thread_local_addresses(report_scope, request_scope, source, fallback)
-    let inputs = facts ?? stage1_pir_check_context(input_scope, decl_scope, frame_scope, emit_scope, request_scope)
+    let inputs = facts ?? stage1_pir_check_context(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
     defer {
         if facts.is_none() {
             let views = inputs.views
@@ -112,6 +116,8 @@ fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame
             views.drop()
             sources.drop()
             contracts.drop()
+            let caps = inputs.semantic.capabilities; caps.drop()
+            let origins = inputs.semantic.origins; origins.drop()
         }
     }
     stage_mem_mark((build_plan_of(request_scope).trace_memory != 0), "kir_verify_borrow_parse_scratch")
@@ -159,7 +165,13 @@ fn stage1_build_pir_source(input_scope: InputScope, decl_scope: DeclScope, frame
             pir.destroy()
             return Err("PIR borrow verification failed")
         },
-        PirVerification.Verified | PirVerification.Published => { return Ok(pir) },
+        PirVerification.Verified | PirVerification.Published => {
+            stage1_semantic_check(source, pir.read_pools(), inputs.semantic) catch error {
+                pir.destroy()
+                return Err(error)
+            }
+            return Ok(pir)
+        },
     }
 }
 
