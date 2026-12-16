@@ -311,7 +311,7 @@ fn main() -> i64 {
         )
         env = dict(self.env, KEEL_FRONTEND_CACHE="0", KOVA_STAGE_MEM_TRACE="1")
         trace = self.command(self.compiler, "check", source, env=env, read=True)
-        self.assertRegex(trace, rf"{TYPED_BODY}\$unwind\.cleanup\.\$tmp\.\d+\n")
+        self.assertRegex(trace, rf"{TYPED_BODY}\$unwind\.cleanup\.\$tmp\.\d+\.work\n")
         self.assertIn(f"{TYPED_BODY}work\n", trace)
         output = self.command(self.compiler, "run", source, "--sanitize=mem", read=True)
         self.assertEqual(output, "E")
