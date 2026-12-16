@@ -160,6 +160,52 @@ fn two(x: ArenaMgr, y: ArenaMgr, c: bool) -> ArenaMgr {
         result = self.invoke(main(init + "return row.copied", row), "check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_ambient_nested_record_projections_follow_the_selected_manager(self):
+        declarations = """struct Pair[T] { live: T, retired: T }
+struct Box[T] { inside: T }
+fn text() -> String { return "abcdefghijklmnopqrstuvwxyz-index=" + "1234567890" }
+fn relay[T](value: T) -> T { return value }
+"""
+        program = main("""
+    let l = with (mem: a) { text() }
+    let r = with (mem: b) { text() }
+    let pair = Pair[String]{live:l, retired:r}
+    let box = Box[Pair[String]]{inside:pair}
+    let forwarded = relay(box)
+    let copy = with (mem: b) { b.evacuate(box) }
+    b.destroy()
+    assert_eq(forwarded.inside.live, text())
+    a.destroy()
+    assert_eq(copy.inside.retired, text())
+    assert_eq(copy.inside.live, text())
+    return 42
+""", declarations)
+        for selected in ("r", "pair.retired", "box.inside.retired", "forwarded.inside.retired"):
+            with self.subTest(selected=selected):
+                self.rejected(program.replace("forwarded.inside.live", selected), "assert_eq(")
+        for option in ("--opt=0", "--opt=2", "--sanitize=mem"):
+            with self.subTest(option=option):
+                result = self.invoke(program, "run", option, "--verify-llvm")
+                self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+
+    def test_evacuation_destination_has_its_own_retirement(self):
+        program = main("""
+    let moved = with (mem: a) {
+        with (mem: b) {
+            let text = "0123456789-abcdefghijklmnopqrstuvwxyz" + "!"
+            b.evacuate(text)
+        }
+    }
+    b.destroy()
+    assert_eq(moved, "0123456789-abcdefghijklmnopqrstuvwxyz!")
+    a.destroy()
+    return 42
+""")
+        result = self.invoke(program, "run", "--sanitize=mem")
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        self.rejected(program.replace("b.destroy()", "a.destroy()").replace(
+            "a.destroy()\n    return", "b.destroy()\n    return"), "assert_eq(moved")
+
     def test_unbounded_factories_keep_distinct_retirement_origins(self):
         for create in ("let a = ArenaMgr.unbounded()",
                        "let Some(a) = ArenaMgr.try_unbounded() else { return 1 }"):

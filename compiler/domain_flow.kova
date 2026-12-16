@@ -66,10 +66,16 @@ fn domain_parameters(input_scope: InputScope, decl_scope: DeclScope, frame_scope
                       emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
                       params: i64) {
     if diagnostic_scope_of(report_scope).suppress_diagnostics != 0 { return }
+    // Strings can retain ambient storage without an explicit manager field.
+    // A scalar return cannot forward a String, so avoid building such summaries.
+    let forwards_text = type_contains_string(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
+        body_frame_of(frame_scope).return_ty)
     for i in 0..ivec_len(params) {
         let ty = ivec_get(params, i)
-        if ty < first_aggregate_type() ||
-            !type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, REACH_EXPLICIT_DOMAIN, 0) { continue }
+        let explicit = ty >= first_aggregate_type() &&
+            type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, REACH_EXPLICIT_DOMAIN, 0)
+        if !explicit && !(forwards_text && type_contains_string(input_scope, decl_scope, frame_scope,
+            emit_scope, report_scope, request_scope, ty)) { continue }
         let body = domain_start(frame_scope)
         let key = var_kir_value(frame_scope, i)
         let _source = body.expressions.insert(key, domain_seed(escape_summary_of(frame_scope).domains.relations, -1 - i))
@@ -117,6 +123,41 @@ fn domain_bind_at(frame_scope: FrameScope, name: String, value: String, pos: i64
     domain_transfer(p.relations, source, target, "", destination, false, pos)
     let _local = body.expressions.insert(name, target)
     body.locals.push(name)
+}
+
+// The lexical placement depth does not distinguish two managers created
+// in the same scope, nor a destroy followed by another use in that scope.
+// Freeze both domain versions at entry, before either name can be rebound.
+fn domain_arena_source(frame: i64) -> i64 {
+    return if frame != 0 && ivec_len(frame) >= 3 { ivec_get(frame, 2) } else { -1 }
+}
+
+fn domain_enter_arena(frame_scope: FrameScope, frame: i64, outer: i64, source: String, pos: i64) {
+    let Some(body) = domain_active(frame_scope) else { return }
+    let p = escape_summary_of(frame_scope).domains
+    let _owner = ivec_push(frame, domain_value(p, body, source, pos))
+    let _destination = ivec_push(frame, domain_arena_source(outer))
+}
+
+// Normal allocations may also retain inputs. A verified recursive evacuation
+// produces fresh storage and must not inherit the operand's input domains.
+fn domain_allocated(frame_scope: FrameScope, value: String, evacuated: bool) {
+    let frame = region_facts_of(frame_scope).arena_evacuation_frame
+    if frame == 0 || ivec_len(frame) < 4 { return }
+    let owner = ivec_get(frame, if evacuated { 3 } else { 2 })
+    let Some(body) = domain_active(frame_scope) else { return }
+    if evacuated {
+        let _fresh = body.expressions.insert(value, owner)
+        return
+    }
+    if owner < 0 { return }
+    let p = escape_summary_of(frame_scope).domains
+    let source = body.expressions.get(value) ?? -1
+    let column = domain_column(p.relations)
+    let pos = cur_pos(frame_scope) - 1
+    if source >= 0 { domain_transfer(p.relations, source, column, "", "", false, pos) }
+    domain_transfer(p.relations, owner, column, "", "", true, pos)
+    let _allocation = body.expressions.insert(value, column)
 }
 
 fn domain_scoped_result(frame_scope: FrameScope, expression: String, tail: String, pos: i64) {
