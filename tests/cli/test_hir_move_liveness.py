@@ -123,4 +123,5 @@ fn main() {
 }
 """
         self.invoke("run", source)
+        self.invoke("run", source.replace("child = other", "parent[0] = 9\n    child = other"))
         self.invoke("check", source.replace("parent[0] = 7", "other[0] = 7"), "E0712")
