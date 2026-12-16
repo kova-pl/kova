@@ -141,3 +141,25 @@ fn main() {
 """)
     errors = kova.diagnostics(source)
     assert [error["code"] for error in errors] == ["E0713"], errors
+
+
+def test_returned_field_outlives_other_captures(kova):
+    source = kova.source("project.kova", HEADER + """
+struct Pair[T] { first: T, second: T }
+fn take[J](move job: J) -> Ticket { return job() }
+fn main() {
+    let pair = Pair[Ticket] { first: Ticket { id: 1 }, second: Ticket { id: 2 } }
+    let extra = Ticket { id: 3 }
+    let job = move || {
+        defer println(f"defer {extra.id}")
+        return move pair.first
+    }
+    let first = take(move job)
+    println("returned")
+    first.drop()
+}
+""")
+    result = kova.run("run", "--verify-llvm", "--sanitize=mem", source)
+    assert result.stdout.decode().splitlines() == [
+        "defer 3", "drop 2", "drop 3", "returned", "drop 1",
+    ]
