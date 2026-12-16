@@ -63,3 +63,30 @@ def test_measured_compiler_lint(kova):
     assert json.loads(stdout)["error_count"] == 0
     assert len(charges) > 1
     assert logical["evacuate_bytes"] > 0
+
+
+def test_byte_buffer_evacuation_counts_payload_once(kova):
+    source = kova.source("buffer.kova", """import std.mem.{ByteSize, ArenaMgr}
+extern "C" fn keel_bytes_from_str_owned(text: String) -> i64
+extern "C" fn keel_bytes_evacuate(handle: i64) -> i64
+extern "C" fn keel_bytes_destroy(handle: i64)
+extern "C" fn keel_bytes_len(handle: i64) -> i64
+
+fn main() {
+    let data = unsafe { keel_bytes_from_str_owned("测试") }
+    assert(data != 0)
+    defer { unsafe { keel_bytes_destroy(data) } }
+    let dest = ArenaMgr.create(ByteSize.b(65536))
+    defer dest.destroy()
+    with (mem: dest) {
+        let copy = unsafe { keel_bytes_evacuate(data) }
+        assert(copy != 0)
+        assert_eq(unsafe { keel_bytes_len(copy) }, 6)
+    }
+}
+""")
+    binary = kova.directory / ("buffer.exe" if os.name == "nt" else "buffer")
+    kova.run("build", source, "--opt=0", "--verify-llvm", "-o", binary)
+    _, _, logical = measure(kova.directory, binary)
+    assert logical["evacuate_calls"] == 1
+    assert logical["evacuate_bytes"] == 6
