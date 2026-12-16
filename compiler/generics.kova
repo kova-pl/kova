@@ -810,6 +810,94 @@ fn note_std_todo(input_scope: InputScope, frame_scope: FrameScope, report_scope:
 }
 
 // Templates are inspected before specialization, including unused definitions.
+// Locate the receiver's suffix chain. Binding and substitution are done by
+// generic_expression_type over the whole interval, including call operands.
+fn generic_receiver_start(tokens: FrontendTokenBuffer, start: i64, dot: i64) -> i64 {
+    let mut at = dot - 1
+    while at >= start {
+        let kind = ivec_get(tokens.tok_kinds, at)
+        if kind == TOK_RPAREN {
+            at = generic_definition_left_paren(tokens, at)
+            if at <= start { return at }
+            let previous = ivec_get(tokens.tok_kinds, at - 1)
+            let word = token_text(tokens, at - 1)
+            if previous != TOK_RBRACKET && (previous != TOK_IDENT || word == "return" || word == "move" || word == "mut") { return at }
+            at -= 1
+            continue
+        }
+        if kind == TOK_RBRACKET {
+            let mut depth = 1
+            while depth > 0 && at > start {
+                at -= 1
+                let item = ivec_get(tokens.tok_kinds, at)
+                if item == TOK_RBRACKET { depth += 1 }
+                if item == TOK_LBRACKET { depth -= 1 }
+            }
+            at -= 1
+            continue
+        }
+        if kind != TOK_IDENT { return -1 }
+        if at == start { return at }
+        let previous = ivec_get(tokens.tok_kinds, at - 1)
+        if previous != TOK_DOT && previous != PARAMETER_VALUE_DOT { return at }
+        at -= 2
+    }
+    return -1
+}
+
+// Only impl heads matching the rigid receiver participate. The presence of
+// an impl declaration (or an already specialized copy) is not its evidence.
+fn generic_method_parameter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, parameters: i64, locals: DomainVec[GenericBodyBinding], start: i64, dot: i64, fallback: i64) -> i64 {
+    let tokens = token_buffer_of(input_scope)
+    let member = token_text(tokens, dot + 1)
+    let first = generic_receiver_start(tokens, start, dot)
+    if first < start { return fallback }
+    let head = token_text(tokens, first)
+    if ivec_get(tokens.tok_kinds, first) == TOK_IDENT && generic_definition_binding_index(input_scope, locals, head) < 0 &&
+        ivec_get(tokens.tok_kinds, first + 1) != TOK_LPAREN && ivec_get(tokens.tok_kinds, first + 1) != TOK_LBRACKET { return fallback }
+    let entries = impl_index_of(decl_scope).trait_implementations
+    let mut owner = -1
+    if member == "clone" || fallback >= 0 {
+        let variables = impl_type_parameters(decl_scope, eval_scope, parameters)
+        owner = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, locals.len(), first, dot)
+        if owner < 0 { return fallback }
+        if aggregate_kind(decl_scope, owner) == AGG_GENERIC_VAR { return type_component(decl_scope, owner, 0) }
+        if !is_impl_pattern(decl_scope, owner) { return -1 }
+    }
+    let mut missing = -1
+    let mut selected = -1
+    for index in 0..ivec_len(entries) {
+        let entry = ivec_get(entries, index)
+        if ivec_get(entry, 8) != 0 || ivec_get(entry, 5) == 0 { continue }
+        let contract = ivec_get(entry, 1)
+        if find_member_name(ivec_get(aggregate_entry(decl_scope, contract), 2), member) < 0 { continue }
+        if owner < 0 {
+            let variables = impl_type_parameters(decl_scope, eval_scope, parameters)
+            owner = generic_expression_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, variables, locals, locals.len(), first, dot)
+            if owner < 0 { return fallback }
+            if aggregate_kind(decl_scope, owner) == AGG_GENERIC_VAR { return type_component(decl_scope, owner, 0) }
+            if !is_impl_pattern(decl_scope, owner) { return fallback }
+            if aggregate_kind(decl_scope, owner) >= AGG_STRUCT && aggregate_kind(decl_scope, owner) <= AGG_ENUM {
+                let declaration = ivec_get(aggregate_entry(decl_scope, owner), 0)
+                let root = package_declaration_name(input_scope, decl_scope, emit_scope, declaration)
+                if lookup_function_template(specialization_queue_of(decl_scope), impl_template_name(root, member)) != 0 { return fallback }
+            }
+        }
+        if !match_impl_receiver(decl_scope, ivec_new(), ivec_get(entry, 2), owner) { continue }
+        if !implements_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, contract, owner) {
+            missing = contract
+        } else if selected >= 0 && selected != contract {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, dot + 1, "E0724", f"more than one implemented trait defines `{member}`")
+            return -1
+        } else { selected = contract }
+    }
+    if selected < 0 && missing >= 0 {
+        let name = aggregate_base_name(input_scope, decl_scope, missing)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, dot + 1, "E0913", f"method `{member}` requires proof of the conditional implementation of `{name}` for the receiver")
+    }
+    return fallback
+}
+
 fn check_generic_definition(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, parameters: i64, signature: i64, impl_type: i64, end: i64) {
     let locals = DomainVec[GenericBodyBinding].new()
     let pending_locals = DomainVec[GenericBodyBinding].new()
@@ -903,14 +991,18 @@ fn check_generic_definition(input_scope: InputScope, decl_scope: DeclScope, fram
                 ivec_get(token_buffer_of(input_scope).tok_kinds, i - 2) != TOK_DOT && ivec_get(token_buffer_of(input_scope).tok_kinds, i - 2) != PARAMETER_VALUE_DOT {
                 generic_definition_type(input_scope, parameters, i - 1)
             } else { -1 }
-            let parameter = if static_parameter >= 0 { static_parameter }
+            let mut parameter = if static_parameter >= 0 { static_parameter }
                 else { generic_definition_type(input_scope, parameters, receiver) }
+            if static_parameter < 0 && ivec_get(token_buffer_of(input_scope).tok_kinds, i + 2) == TOK_LPAREN {
+                parameter = generic_method_parameter(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameters, locals, start, i, parameter)
+            }
             if kind == TOK_DOT && static_parameter >= 0 && const_parameter_type(input_scope, static_parameter) < 0 {
                 let word = token_text(token_buffer_of(input_scope), static_parameter)
                 let code = if bounded_type_parameter(input_scope, static_parameter) { "E0913" } else { "E0201" }
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, i - 1, code, f"type parameter `{word}` requires `{word}.method(...)` through a trait bound")
             } else if bounded_type_parameter(input_scope, parameter) ||
-                (parameter >= 0 && token_text(token_buffer_of(input_scope), i + 1) == "clone") {
+                (parameter >= 0 && const_parameter_type(input_scope, parameter) < 0 &&
+                    ivec_get(token_buffer_of(input_scope).tok_kinds, i + 2) == TOK_LPAREN) {
                 let member = token_text(token_buffer_of(input_scope), i + 1)
                 let suffix = ivec_get(token_buffer_of(input_scope).tok_kinds, i + 2)
                 if suffix != TOK_LPAREN && suffix != TOK_LBRACKET {
