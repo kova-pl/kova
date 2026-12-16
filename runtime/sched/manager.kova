@@ -19,7 +19,10 @@ const M_ISOLATED: usize = 48
 const M_SHUTDOWN: usize = 49
 const M_DRAINING: usize = 50
 const M_OWNER: usize = 56
-const M_BYTES: usize = 64
+const M_ID: usize = 64
+const M_NEXT: usize = 72
+const M_USERS: usize = 80
+const M_BYTES: usize = 88
 
 @repr(.c)
 struct TaskStats {
@@ -49,6 +52,10 @@ type ScopeEntry = extern "C" fn(usize, usize, usize) -> i32
 extern "C" fn malloc(size: usize) -> usize
 extern "C" fn free(address: usize)
 extern "C" fn kova_vthread_alloc(bytes: usize) -> usize
+extern "C" fn kova_vthread_registry() -> usize
+extern "C" fn keel_carrier_spin_yield()
+extern "C" fn keel_ws_sched_begin_drain(sched: usize)
+extern "C" fn keel_local_sched_begin_drain(sched: usize)
 extern "C" fn kova_vthread_stackless_gate() -> usize
 extern "C" fn kova_vthread_stackful_stats(sched: usize, isolated: bool, out: usize)
 extern "C" fn kova_vthread_cpu_run(pool: usize, entry: usize, arg: i64) -> i32
@@ -83,8 +90,7 @@ extern "C" fn keel_offload_pool_destroy(pool: usize)
 extern "C" fn keel_sched_prepare_spawn(ws: usize, local: usize, entry: VthreadEntry, arg: usize, reservation: usize) -> i32
 extern "C" fn keel_sched_commit_spawn(reservation: usize)
 extern "C" fn keel_sched_abort_spawn(reservation: usize)
-extern "C" fn keel_vscope_create_ws(sched: usize, cancel: usize, deadline: i64) -> usize
-extern "C" fn keel_vscope_create_local(sched: usize, cancel: usize, deadline: i64) -> usize
+extern "C" fn kova_vscope_create_managed(manager: i64, deadline: i64) -> usize
 extern "C" fn keel_vscope_spawn(scope: i64, entry: ScopeEntry, arg: usize) -> i32
 extern "C" fn keel_vscope_cancel(scope: i64)
 extern "C" fn keel_vscope_join(scope: i64) -> i32
@@ -126,7 +132,15 @@ fn manager_create(workers: i64, max_tasks: i64, isolated: bool) -> i64 {
     manager_write[usize](manager, M_MAX_TASKS, limit)
     manager_write[bool](manager, M_ISOLATED, isolated)
     if !isolated { manager_write[u64](manager, M_OWNER, unsafe { kova_core_os_thread_id() }) }
-    return builtin.lossy_to[i64](manager)
+    let id = manager_register(manager)
+    if id == 0 {
+        unsafe {
+            if isolated { keel_ws_sched_destroy(sched) } else { keel_local_sched_destroy(sched) }
+            keel_os_mutex_destroy(manager_read[usize](manager, M_CPU_GATE))
+            free(manager)
+        }
+    }
+    return id
 }
 
 @export("keel_vthread_isolated_create")
@@ -141,6 +155,86 @@ fn manager_lock_stackless() -> usize {
     let gate = unsafe { kova_vthread_stackless_gate() }
     while atomic_exchange_u32(gate, 1) != 0 {}
     return gate
+}
+
+// IDs are never reused, even when the allocator reuses a manager address.
+// The process-wide admission gate protects the bucket links and API users.
+// Do not hold it over scheduler admission: consuming a task budget may yield.
+fn manager_bucket(id: i64) -> usize {
+    return unsafe { kova_vthread_registry() } + 8 + builtin.lossy_to[usize](id % 64) * 8
+}
+
+fn manager_register(manager: usize) -> i64 {
+    let gate = manager_lock_stackless()
+    defer atomic_store_u32(gate, 0, .Release)
+    let registry = unsafe { kova_vthread_registry() }
+    let last = manager_read[i64](registry, 0)
+    if last == 9223372036854775807 { return 0 }
+    let id = last + 1
+    manager_write[i64](registry, 0, id)
+    let bucket = manager_bucket(id)
+    manager_write[i64](manager, M_ID, id)
+    manager_write[usize](manager, M_NEXT, manager_read[usize](bucket, 0))
+    manager_write[usize](bucket, 0, manager)
+    return id
+}
+
+fn manager_find_link(handle: i64) -> usize {
+    if handle <= 0 { return 0 }
+    let mut link = manager_bucket(handle)
+    while true {
+        let manager = manager_read[usize](link, 0)
+        if manager == 0 { return 0 }
+        if manager_read[i64](manager, M_ID) == handle { return link }
+        link = manager + M_NEXT
+    }
+    return 0
+}
+
+fn manager_acquire(handle: i64) -> usize {
+    let gate = manager_lock_stackless()
+    defer atomic_store_u32(gate, 0, .Release)
+    let link = manager_find_link(handle)
+    if link == 0 { return 0 }
+    let manager = manager_read[usize](link, 0)
+    let users = manager_read[usize](manager, M_USERS)
+    if users == MAX_SIZE { return 0 }
+    manager_write[usize](manager, M_USERS, users + 1)
+    return manager
+}
+
+fn manager_release(manager: usize) {
+    if manager == 0 { return }
+    let gate = manager_lock_stackless()
+    manager_write[usize](manager, M_USERS, manager_read[usize](manager, M_USERS) - 1)
+    atomic_store_u32(gate, 0, .Release)
+}
+
+fn manager_quiet(manager: usize) -> bool {
+    let gate = manager_lock_stackless()
+    let quiet = manager_read[usize](manager, M_USERS) == 0
+    atomic_store_u32(gate, 0, .Release)
+    return quiet
+}
+
+fn manager_stop_admission(manager: usize) {
+    // Stackless publication holds this same gate. Stackful and permit
+    // publication serialize on the scheduler's own admission mutex.
+    let gate = manager_lock_stackless()
+    atomic_store_bool(manager + M_SHUTDOWN, true, .Release)
+    atomic_store_u32(gate, 0, .Release)
+    unsafe {
+        if manager_isolated(manager) { keel_ws_sched_begin_drain(manager_sched(manager)) }
+        else { keel_local_sched_begin_drain(manager_sched(manager)) }
+    }
+}
+
+@export("keel_vthread_close")
+fn manager_close(handle: i64) {
+    let manager = manager_acquire(handle)
+    if manager == 0 { return }
+    manager_stop_admission(manager)
+    manager_release(manager)
 }
 
 fn manager_enable_stackless_locked(manager: usize) -> usize {
@@ -202,14 +296,19 @@ fn manager_can_drain(manager: usize) -> bool {
 
 @export("keel_vthread_destroy")
 fn manager_destroy(handle: i64) {
-    let manager = builtin.lossy_to[usize](handle)
-    if manager == 0 { return }
-    if !manager_can_drain(manager) { return }
-    if !manager_isolated(manager) { manager_write[bool](manager, M_DRAINING, true) }
     let gate = manager_lock_stackless()
-    atomic_store_bool(manager + M_SHUTDOWN, true, .Release)
-    let sl = atomic_exchange_usize(manager + M_STACKLESS, 0)
+    let link = manager_find_link(handle)
+    if link == 0 { atomic_store_u32(gate, 0, .Release); return }
+    let manager = manager_read[usize](link, 0)
+    if !manager_can_drain(manager) { atomic_store_u32(gate, 0, .Release); return }
+    manager_write[usize](link, 0, manager_read[usize](manager, M_NEXT))
     atomic_store_u32(gate, 0, .Release)
+    manager_stop_admission(manager)
+    // Users which acquired this ID before removal can still be in a
+    // scheduler call. A prepared task itself holds a scheduler admission
+    // until commit or abort, so the subsequent drain covers it too.
+    while !manager_quiet(manager) { unsafe { keel_carrier_spin_yield() } }
+    let sl = atomic_exchange_usize(manager + M_STACKLESS, 0)
     unsafe {
         if sl != 0 {
             while !manager_drained(manager, sl, manager_now().wrapping_add(1000000)) {}
@@ -227,7 +326,8 @@ fn manager_destroy(handle: i64) {
 
 @export("keel_vthread_join")
 fn manager_join(handle: i64, deadline: i64) -> i64 {
-    let manager = builtin.lossy_to[usize](handle)
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
     if manager == 0 || deadline < 0 || !manager_can_drain(manager) { return 0 }
     let local = !manager_isolated(manager)
     if local { manager_write[bool](manager, M_DRAINING, true) }
@@ -246,7 +346,8 @@ fn manager_join(handle: i64, deadline: i64) -> i64 {
 
 @export("keel_vthread_offload_cpu")
 fn manager_offload(handle: i64, entry: usize, arg: i64) -> i64 {
-    let manager = builtin.lossy_to[usize](handle)
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
     if manager == 0 || entry == 0 ||
         unsafe { keel_task_is_canceled() || keel_cancel_is_canceled(keel_task_ambient_cancel()) } ||
         manager_closing(manager) {
@@ -274,7 +375,8 @@ fn manager_offload(handle: i64, entry: usize, arg: i64) -> i64 {
 
 @export("keel_vthread_spawn_native")
 fn manager_spawn_native(handle: i64, entry: usize, arg: usize) -> i64 {
-    let manager = builtin.lossy_to[usize](handle)
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
     if manager == 0 || entry == 0 || manager_closing(manager) { return SHUTTING_DOWN }
     unsafe {
         if manager_stackless(manager) != 0 { keel_sl_record_stackful_fallback() }
@@ -286,7 +388,8 @@ fn manager_spawn_native(handle: i64, entry: usize, arg: usize) -> i64 {
 
 @export("keel_vthread_spawn_stackless")
 fn manager_spawn_stackless(handle: i64, entry: usize, arg: usize) -> i64 {
-    let manager = builtin.lossy_to[usize](handle)
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
     if manager == 0 || entry == 0 { return SHUTTING_DOWN }
     // Keep the scheduler attached through admission. Destroy drains it after
     // closing this gate to further submissions and detaching the scheduler.
@@ -311,7 +414,8 @@ fn run_permit(address: usize) {
 
 @export("keel_vthread_spawn_prepare")
 fn manager_spawn_prepare(handle: i64, size: i64, alignment: i64) -> i64 {
-    let manager = builtin.lossy_to[usize](handle)
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
     if manager == 0 || unsafe { keel_task_is_cancelled() } || manager_closing(manager) { return -SHUTTING_DOWN }
     if size < 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 { return -OVERLOADED }
     let header = sizeof[SpawnPermit]() as usize
@@ -357,7 +461,8 @@ fn spawn_permit_abort(handle: i64) {
 }
 
 fn manager_stats(handle: i64) -> TaskStats {
-    let manager = builtin.lossy_to[usize](handle)
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
     if manager == 0 { return TaskStats { spawned: 0, completed: 0, active: 0, steals: 0 } }
     let mut stats = manager_stats_stackful(manager)
     let sl = manager_stackless(manager)
@@ -407,13 +512,10 @@ fn run_scoped(cancel: usize, call_address: usize) -> i32 {
 
 @export("keel_vthread_scope_create")
 fn scope_create(handle: i64, deadline: i64) -> i64 {
-    let manager = builtin.lossy_to[usize](handle)
-    if manager == 0 || deadline < 0 { return 0 }
-    let sched = manager_sched(manager)
-    return builtin.lossy_to[i64](unsafe {
-        if manager_isolated(manager) { keel_vscope_create_ws(sched, 0, deadline) }
-        else { keel_vscope_create_local(sched, 0, deadline) }
-    })
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
+    if manager == 0 || deadline < 0 || manager_closing(manager) { return 0 }
+    return builtin.lossy_to[i64](unsafe { kova_vscope_create_managed(handle, deadline) })
 }
 
 @export("keel_vthread_scope_spawn_dispatch")

@@ -97,6 +97,13 @@ void* kova_vthread_stackless_gate(void) {
     return &gate;
 }
 
+/* One monotonic ID counter and 64 intrusive bucket heads. Accessed only
+ * under kova_vthread_stackless_gate by rt.sync.vthread_manager. */
+void* kova_vthread_registry(void) {
+    static struct { int64_t last; uintptr_t bucket[64]; } registry;
+    return &registry;
+}
+
 void kova_vthread_stackful_stats(void* sched, bool isolated, keel_task_stats_t* out) {
     *out = isolated ? keel_ws_sched_stats(sched) : keel_local_sched_stats(sched);
 }

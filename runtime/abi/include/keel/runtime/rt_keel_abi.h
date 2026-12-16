@@ -27,6 +27,9 @@ uint64_t keel_task_causal_take_admission(int64_t breaker_id);
  * Zero selects the default worker count or an unlimited task count. */
 int64_t keel_vthread_isolated_create(int64_t workers, int64_t max_tasks);
 int64_t keel_vthread_local_create(int64_t max_tasks);
+/* Stop new admissions, without invalidating outstanding permits. The
+ * owner must still resolve its permits before joining or destroying. */
+void keel_vthread_close(int64_t manager);
 void keel_vthread_destroy(int64_t manager);
 /* CPU callbacks use a separate bounded OS pool, borrow the caller's arena,
  * and complete before return. */

@@ -22,7 +22,7 @@ struct TaskGroup {
     drain: WaitSource,
     ws: usize, local: usize, cancel: usize, active: usize, limit: usize,
     detached: bool, sticky: bool, closing: bool, canceled: bool, failed_fast: bool, has_failure: bool, failure_oom: bool,
-    first_status: i32, first_failure: i64, last_failure: i64,
+    first_status: i32, first_failure: i64, last_failure: i64, manager: i64,
 }
 
 @repr(.c)
@@ -48,6 +48,7 @@ const GROUP_FAILURE_OOM: usize = 86
 const GROUP_FIRST_STATUS: usize = 88
 const GROUP_FIRST_FAILURE: usize = 96
 const GROUP_LAST_FAILURE: usize = 104
+const GROUP_MANAGER: usize = 112
 
 const CHILD_SUBSCRIPTION: usize = 24
 const CANCEL_OWNER: usize = 152
@@ -69,6 +70,7 @@ const SWITCH_AFTER_RETURN: i32 = 1
 const CLEANUP_NORMAL: i32 = 0
 const CLEANUP_TASK_SCOPE: i32 = 3
 
+extern "C" fn keel_vthread_spawn_native(manager: i64, run: GroupEntry, arg: usize) -> i64
 extern "C" fn calloc(count: usize, bytes: usize) -> usize
 extern "C" fn free(address: usize)
 extern "C" fn abort()
@@ -89,8 +91,8 @@ extern "C" fn keel_cold_err_link_cause(error: i64, cause: i64)
 extern "C" fn keel_cold_err_group(head: i64) -> i64
 extern "C" fn keel_cold_err_free(error: i64)
 
-fn group_create(ws: usize, local: usize, parent: usize, deadline: i64, detached: bool, sticky: bool, limit: usize) -> usize {
-    if ws == 0 && local == 0 { return 0 }
+fn group_create(ws: usize, local: usize, parent: usize, deadline: i64, detached: bool, sticky: bool, limit: usize, manager: i64) -> usize {
+    if manager == 0 && ws == 0 && local == 0 { return 0 }
     let group = unsafe { calloc(1, sizeof[TaskGroup]() as usize) }
     if group == 0 { return 0 }
     let gate = unsafe { keel_os_mutex_create() }
@@ -104,6 +106,7 @@ fn group_create(ws: usize, local: usize, parent: usize, deadline: i64, detached:
         return 0
     }
     write[*mut void](group, gate)
+    write[i64](group + GROUP_MANAGER, manager)
     write[usize](group + GROUP_WS, ws)
     write[usize](group + GROUP_LOCAL, local)
     write[usize](group + GROUP_CANCEL, cancel)
@@ -210,7 +213,9 @@ fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
         write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7] })
         let run: GroupEntry = |address: usize| { run_group_child(address) }
         let ws = read[usize](group + GROUP_WS)
-        status = if ws != 0 { unsafe { keel_ws_sched_spawn(ws, run, child) } }
+        let manager = read[i64](group + GROUP_MANAGER)
+        status = if manager != 0 { builtin.lossy_to[i32](unsafe { keel_vthread_spawn_native(manager, run, child) }) }
+                 else if ws != 0 { unsafe { keel_ws_sched_spawn(ws, run, child) } }
                  else { unsafe { keel_local_sched_spawn(read[usize](group + GROUP_LOCAL), run, child) } }
         if status == SPAWN_OK { return status }
         unsafe { free(child) }
@@ -243,7 +248,13 @@ fn group_wait(group: usize) {
 
 fn create_scope(ws: usize, local: usize, parent: usize, deadline: i64) -> usize {
     let inherited = if parent == 0 { unsafe { keel_task_ambient_cancel() } } else { parent }
-    return group_create(ws, local, inherited, deadline, false, true, 0)
+    return group_create(ws, local, inherited, deadline, false, true, 0, 0)
+}
+
+// A managed scope stores an ID, never a borrowed scheduler pointer.
+@export("kova_vscope_create_managed")
+fn create_scope_managed(manager: i64, deadline: i64) -> usize {
+    return group_create(0, 0, unsafe { keel_task_ambient_cancel() }, deadline, false, true, 0, manager)
 }
 
 @export("keel_vscope_create_ws")
@@ -394,10 +405,10 @@ fn guard_leave(guard: usize, reason: i32) -> i32 {
 }
 
 @export("keel_vsupervisor_create_ws")
-fn create_supervisor_ws(sched: usize, limit: usize) -> usize { return group_create(sched, 0, 0, 0, true, false, limit) }
+fn create_supervisor_ws(sched: usize, limit: usize) -> usize { return group_create(sched, 0, 0, 0, true, false, limit, 0) }
 
 @export("keel_vsupervisor_create_local")
-fn create_supervisor_local(sched: usize, limit: usize) -> usize { return group_create(0, sched, 0, 0, true, false, limit) }
+fn create_supervisor_local(sched: usize, limit: usize) -> usize { return group_create(0, sched, 0, 0, true, false, limit, 0) }
 
 @export("keel_vsupervisor_adopt")
 fn supervisor_adopt(group: usize, entry: usize, arg: usize) -> i32 { return group_spawn(group, entry, arg) }
