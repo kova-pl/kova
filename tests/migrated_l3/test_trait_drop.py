@@ -353,7 +353,10 @@ fn main() { let trapped = isolate[i64](|| { crash() }); assert(trapped.is_err())
                 with self.subTest(contract=contract, call=call):
                     self.reject(fixture + contract + "fn use_it(move t: Ticket) { " + call + " }", code)
             transferred = fixture + contract + "fn pass(move t: Ticket) -> Ticket { return move t }"
-            self.ok(["check", self.source("transfer.kova", transferred)])
+            if code == "E0220":
+                self.reject(transferred, code, "Drop must be synchronous")
+            else:
+                self.ok(["check", self.source("transfer.kova", transferred)])
 
     def test_container_payloads(self):
         self.use_bundled_sources()
