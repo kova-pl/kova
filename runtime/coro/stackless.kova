@@ -33,7 +33,11 @@ const S_LIMIT: usize = 88
 const S_STARTED: usize = 96
 const S_LOCAL: usize = 104
 const S_SHUTDOWN: usize = 105
-const S_BYTES: usize = 112
+// Only the creating thread reads or writes DRAINING. A local scheduler may
+// be allocated lazily by a submitting worker on behalf of a local manager.
+const S_DRAINING: usize = 106
+const S_OWNER: usize = 112
+const S_BYTES: usize = 120
 
 // The intrusive timer node is first so the timer pop returns the task address.
 const T_SLAB: usize = 40
@@ -83,6 +87,7 @@ const G_ACTIVE: usize = 16
 const G_SUSPENDS: usize = 24
 const G_FALLBACKS: usize = 32
 
+extern "C" fn kova_core_os_thread_id() -> u64
 extern "C" fn kova_sl_stat_storage() -> usize
 @no_suspend
 extern "C" fn kova_sl_tls() -> usize
@@ -405,6 +410,10 @@ fn sl_destroy_idle(sched: usize, task: usize, armed: bool) {
 @export("keel_sl_sched_destroy")
 fn sl_destroy(sched: usize) {
     if sched == 0 { return }
+    if sl_read[bool](sched, S_LOCAL) {
+        if !sl_can_drive(sched) { return }
+        sl_write[bool](sched, S_DRAINING, true)
+    }
     sl_lock(sched)
     sl_write[bool](sched, S_SHUTDOWN, true)
     sl_signal(sched)
@@ -460,9 +469,15 @@ fn sl_create(num_workers: usize, max_tasks: usize) -> usize {
 
 @export("keel_sl_sched_create_local")
 fn sl_create_local(max_tasks: usize) -> usize {
+    return sl_create_for_owner(max_tasks, unsafe { kova_core_os_thread_id() })
+}
+
+@export("kova_sl_create_for_owner")
+fn sl_create_for_owner(max_tasks: usize, owner: u64) -> usize {
     let sched = unsafe { kova_sl_sched_alloc(S_BYTES, 0) }
     if sched != 0 {
         sl_write[bool](sched, S_LOCAL, true)
+        sl_write[u64](sched, S_OWNER, owner)
         sl_write[usize](sched, S_LIMIT, max_tasks)
     }
     return sched
@@ -496,16 +511,32 @@ fn sl_spawn(sched: usize, entry: usize, arg: usize) -> i32 {
     return 0
 }
 
+fn sl_can_drive(sched: usize) -> bool {
+    return sl_read[u64](sched, S_OWNER) == unsafe { kova_core_os_thread_id() } &&
+        !sl_read[bool](sched, S_DRAINING)
+}
+
 fn sl_local_wait(sched: usize, deadline: u64) -> i32 {
+    if !sl_can_drive(sched) { return 0 }
+    sl_write[bool](sched, S_DRAINING, true)
+    defer sl_write[bool](sched, S_DRAINING, false)
     unsafe {
         keel_heartbeat_attach()
         while true {
             sl_lock(sched)
-            sl_move_due(sched, keel_monotonic_now_ns())
+            let now = keel_monotonic_now_ns()
+            sl_move_due(sched, now)
             if sl_read[usize](sched, S_ACTIVE) == 0 {
                 sl_unlock(sched)
                 keel_heartbeat_detach()
                 return 1
+            }
+            // A yielding task may keep the ready queue nonempty indefinitely.
+            // Respect the budget before dispatch, not only after parking.
+            if deadline != 0 && now >= deadline {
+                sl_unlock(sched)
+                keel_heartbeat_detach()
+                return 0
             }
             let task = sl_ready_pop(sched)
             if task != 0 {

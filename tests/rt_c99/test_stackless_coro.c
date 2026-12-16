@@ -794,6 +794,69 @@ static void* destroy_wake_race_scheduler(void* arg) {
     return NULL;
 }
 
+typedef struct {
+    int64_t manager;
+    keel_sl_sched_t* direct;
+    pthread_t owner;
+    int callbacks;
+} local_owner_probe;
+
+static void* local_owner_entry(void* arg) {
+    local_owner_probe* probe = arg;
+    require(pthread_equal(pthread_self(), probe->owner), "local callback escaped to foreign thread");
+    const int64_t end = (int64_t)keel_monotonic_now_ns() + 10000000;
+    if (probe->direct) {
+        require(!keel_sl_sched_wait_idle(probe->direct, end), "reentrant local scheduler drive");
+    } else {
+        require(!keel_vthread_join(probe->manager, end), "reentrant local manager drive");
+    }
+    ++probe->callbacks;
+    return NULL;
+}
+
+static void* foreign_local_join(void* arg) {
+    local_owner_probe* probe = arg;
+    const int64_t end = (int64_t)keel_monotonic_now_ns() + 100000000;
+    if (probe->direct) {
+        require(!keel_sl_sched_wait_idle(probe->direct, end), "foreign thread drove local scheduler");
+    } else {
+        /* Lazy scheduler allocation must retain the creator as owner. */
+        require(keel_vthread_spawn_stackless(probe->manager, local_owner_entry, probe) ==
+                    KEEL_SPAWN_OK, "foreign submission to local manager failed");
+        require(!keel_vthread_join(probe->manager, end), "foreign thread drove local manager");
+    }
+    return NULL;
+}
+
+static void test_local_stackless_owner(void) {
+    for (int direct = 0; direct < 2; ++direct) {
+        local_owner_probe probe = {0};
+        probe.owner = pthread_self();
+        if (direct) {
+            probe.direct = keel_sl_sched_create_local(1);
+            require(probe.direct && keel_sl_sched_spawn(probe.direct, local_owner_entry, &probe) ==
+                        KEEL_SPAWN_OK, "local scheduler setup");
+        } else {
+            probe.manager = keel_vthread_local_create(1);
+            require(probe.manager != 0, "local manager setup");
+        }
+        pthread_t worker;
+        require(!pthread_create(&worker, NULL, foreign_local_join, &probe), "foreign worker start");
+        require(!pthread_join(worker, NULL), "foreign worker join");
+        require(probe.callbacks == 0, "worker executed local task");
+        if (direct) {
+            require(!keel_sl_sched_wait_idle(probe.direct, 1), "expired budget dispatched ready task");
+            require(keel_sl_sched_wait_idle(probe.direct, 0), "owner failed to drain local scheduler");
+            keel_sl_sched_destroy(probe.direct);
+        } else {
+            require(!keel_vthread_join(probe.manager, 1), "expired manager budget dispatched ready task");
+            require(keel_vthread_join(probe.manager, 0), "owner failed to drain local manager");
+            keel_vthread_destroy(probe.manager);
+        }
+        require(probe.callbacks == 1, "owner did not execute task exactly once");
+    }
+}
+
 static void test_scheduler_destroy_waits_for_claimed_channel_wake(void) {
     channel_wake_race race = {0};
     race.channel = keel_mpmc_chan_create(0);
@@ -1284,6 +1347,7 @@ int main(int argc, char** argv) {
     test_reactor_sleep_results();
     test_ten_thousand_sleeping_tasks();
 #if !defined(_WIN32)
+    test_local_stackless_owner();
     test_scheduler_destroy_waits_for_claimed_channel_wake();
     test_manager_destroy_races_first_stackless_spawn();
     test_reactor_sleep_concurrent_cancel();

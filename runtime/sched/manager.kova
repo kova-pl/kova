@@ -17,7 +17,9 @@ const M_WORKERS: usize = 32
 const M_MAX_TASKS: usize = 40
 const M_ISOLATED: usize = 48
 const M_SHUTDOWN: usize = 49
-const M_BYTES: usize = 56
+const M_DRAINING: usize = 50
+const M_OWNER: usize = 56
+const M_BYTES: usize = 64
 
 @repr(.c)
 struct TaskStats {
@@ -64,7 +66,8 @@ extern "C" fn keel_ws_sched_num_workers(sched: usize) -> usize
 extern "C" fn keel_ws_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
 extern "C" fn keel_local_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
 extern "C" fn keel_sl_sched_create(workers: usize, max_tasks: usize) -> usize
-extern "C" fn keel_sl_sched_create_local(max_tasks: usize) -> usize
+extern "C" fn kova_core_os_thread_id() -> u64
+extern "C" fn kova_sl_create_for_owner(max_tasks: usize, owner: u64) -> usize
 extern "C" fn keel_sl_sched_destroy(sched: usize)
 extern "C" fn keel_sl_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
 extern "C" fn keel_sl_sched_wait_idle(sched: usize, deadline: i64) -> i32
@@ -122,6 +125,7 @@ fn manager_create(workers: i64, max_tasks: i64, isolated: bool) -> i64 {
     manager_write[usize](manager, M_WORKERS, count)
     manager_write[usize](manager, M_MAX_TASKS, limit)
     manager_write[bool](manager, M_ISOLATED, isolated)
+    if !isolated { manager_write[u64](manager, M_OWNER, unsafe { kova_core_os_thread_id() }) }
     return builtin.lossy_to[i64](manager)
 }
 
@@ -145,7 +149,7 @@ fn manager_enable_stackless_locked(manager: usize) -> usize {
         let cap = manager_read[usize](manager, M_MAX_TASKS)
         sl = unsafe {
             if manager_isolated(manager) { keel_sl_sched_create(manager_read[usize](manager, M_WORKERS), cap) }
-            else { keel_sl_sched_create_local(cap) }
+            else { kova_sl_create_for_owner(cap, manager_read[u64](manager, M_OWNER)) }
         }
         if sl != 0 { atomic_store_usize(manager + M_STACKLESS, sl, .Release) }
     }
@@ -187,10 +191,21 @@ fn manager_now() -> i64 {
     return builtin.lossy_to[i64](unsafe { keel_monotonic_now_ns() } & MAX_DEADLINE)
 }
 
+// Both lanes share one local drive lease. A task running in one lane must
+// not enter the other lane by joining its own manager. Only the owner can
+// reach the non-atomic draining flag.
+fn manager_can_drain(manager: usize) -> bool {
+    return manager_isolated(manager) ||
+        (manager_read[u64](manager, M_OWNER) == unsafe { kova_core_os_thread_id() } &&
+         !manager_read[bool](manager, M_DRAINING))
+}
+
 @export("keel_vthread_destroy")
 fn manager_destroy(handle: i64) {
     let manager = builtin.lossy_to[usize](handle)
     if manager == 0 { return }
+    if !manager_can_drain(manager) { return }
+    if !manager_isolated(manager) { manager_write[bool](manager, M_DRAINING, true) }
     let gate = manager_lock_stackless()
     atomic_store_bool(manager + M_SHUTDOWN, true, .Release)
     let sl = atomic_exchange_usize(manager + M_STACKLESS, 0)
@@ -213,7 +228,10 @@ fn manager_destroy(handle: i64) {
 @export("keel_vthread_join")
 fn manager_join(handle: i64, deadline: i64) -> i64 {
     let manager = builtin.lossy_to[usize](handle)
-    if manager == 0 || deadline < 0 { return 0 }
+    if manager == 0 || deadline < 0 || !manager_can_drain(manager) { return 0 }
+    let local = !manager_isolated(manager)
+    if local { manager_write[bool](manager, M_DRAINING, true) }
+    defer { if local { manager_write[bool](manager, M_DRAINING, false) } }
     while true {
         let sl = manager_stackless(manager)
         let next = manager_now().wrapping_add(1000000)
