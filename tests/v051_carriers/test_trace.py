@@ -39,6 +39,16 @@ class TraceTests(unittest.TestCase):
                 trace[2] = resume
                 self.check_invalid(trace)
 
+    def test_cleanup_continuation_must_resume_once_before_destroy(self):
+        def inspect(trace):
+            return analyze("\n".join(trace), owner=7, mode="2", tasks=1, cancel=True, cleanup=True)
+        pair = timer_trace()[:5] + timer_trace()[-2:]
+        self.assertEqual(inspect(pair)["resumes"], 2)
+        for broken in (pair[:4] + pair[-1:], pair[:3] + [event("complete", 1, 2), event("destroy", 1, 2)],
+                       pair[:5] + pair[3:], pair[:-1]):
+            with self.subTest(trace=broken), self.assertRaises(AssertionError):
+                inspect(broken)
+
     def test_non_migrating_frames_cannot_prove_migration(self):
         trace = "\n".join(timer_trace())
         first = trace.replace("tid=2", "tid=1")
