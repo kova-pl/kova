@@ -314,14 +314,128 @@ fn lookup_trait_impl(decl_scope: DeclScope, trait_ty: i64, owner: i64) -> i64 {
     return 0
 }
 
-fn implements_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, trait_ty: i64, owner: i64) -> bool {
-    let witness = layout_witness_trait(input_scope, decl_scope, trait_ty)
-    if witness != "" { return implements_layout_witness(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, witness) }
-    if lookup_trait_impl(decl_scope, trait_ty, owner) != 0 {
+// Coherence and Drop conservatively ask whether two heads overlap.
+// A proof binds only variables declared by the candidate. The caller's
+// abstract arguments must remain rigid, even in repeated positions.
+fn match_impl_receiver(decl_scope: DeclScope, bindings: i64, pattern: i64, owner: i64) -> bool {
+    let kind = aggregate_kind(decl_scope, pattern)
+    if kind == AGG_GENERIC_VAR {
+        let existing = impl_argument(bindings, pattern)
+        if existing >= 0 { return existing == owner }
+        let _pattern = ivec_push(bindings, pattern)
+        let _owner = ivec_push(bindings, owner)
         return true
     }
-    return ivec_len(impl_index_of(decl_scope).imported_impls) != 0 &&
-        imported_impl(decl_scope, eval_scope, bmeta_impl_identity(input_scope, decl_scope, emit_scope, trait_ty), bmeta_impl_identity(input_scope, decl_scope, emit_scope, owner)) != 0
+    if kind != aggregate_kind(decl_scope, owner) { return false }
+    if kind == AGG_REF {
+        return managed_ref_kind(decl_scope, pattern) == managed_ref_kind(decl_scope, owner) &&
+            match_impl_receiver(decl_scope, bindings, pointee_type(decl_scope, pattern), pointee_type(decl_scope, owner))
+    }
+    let left = pattern_parts(decl_scope, pattern)
+    let right = pattern_parts(decl_scope, owner)
+    if ivec_len(left) == 0 { return pattern == owner }
+    if ivec_len(left) != ivec_len(right) { return false }
+    if kind >= AGG_STRUCT && kind <= AGG_ENUM && ivec_get(aggregate_entry(decl_scope, pattern), 0) != ivec_get(aggregate_entry(decl_scope, owner), 0) { return false }
+    for i in 0..ivec_len(left) {
+        if !match_impl_receiver(decl_scope, bindings, ivec_get(left, i), ivec_get(right, i)) { return false }
+    }
+    return true
+}
+
+// Do not chase transitive substitutions. The right-hand type belongs to
+// the caller's environment, which can be the very same generic declaration.
+fn impl_argument(bindings: i64, parameter: i64) -> i64 {
+    let mut i = 0
+    while i < ivec_len(bindings) {
+        if ivec_get(bindings, i) == parameter { return ivec_get(bindings, i + 1) }
+        i += 2
+    }
+    return -1
+}
+
+fn impl_witness_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, bindings: i64, ty: i64) -> i64 {
+    if ty < 0 || !is_impl_pattern(decl_scope, ty) { return ty }
+    if aggregate_kind(decl_scope, ty) == AGG_GENERIC_VAR { return impl_argument(bindings, ty) }
+    let arguments = aggregate_arguments(decl_scope, ty)
+    if ivec_len(arguments) == 0 { return -1 }
+    let resolved = ivec_new()
+    for i in 0..ivec_len(arguments) {
+        let argument = impl_witness_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bindings, ivec_get(arguments, i))
+        if argument < 0 { return -1 }
+        let _argument = ivec_push(resolved, argument)
+    }
+    let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    return instantiate_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, package_declaration_name(input_scope, decl_scope, emit_scope, pos), resolved)
+}
+
+fn impl_requirements_hold(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, owner: i64, path: i64) -> bool {
+    let parameters = ivec_get(entry, 5)
+    let bindings = ivec_new()
+    if parameters != 0 {
+        if !match_impl_receiver(decl_scope, bindings, ivec_get(entry, 2), owner) { return false }
+        let variables = impl_type_parameters(decl_scope, eval_scope, parameters)
+        for i in 0..ivec_len(parameters) {
+            let argument = impl_argument(bindings, ivec_get(variables, i))
+            if argument < 0 { return false }
+            let bounds = generic_definition_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(parameters, i))
+            for j in 0..ivec_len(bounds) {
+                if !prove_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(bounds, j), argument, path) { return false }
+            }
+        }
+    }
+    let requirements = trait_assoc_bounds(decl_scope, ivec_get(entry, 1))
+    let witnesses = ivec_get(entry, 4)
+    for i in 0..ivec_len(requirements) {
+        if i >= ivec_len(witnesses) || ivec_get(witnesses, i) < 0 { return false }
+        let bound = ivec_get(requirements, i)
+        if bound != -1 {
+            let witness = impl_witness_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bindings, ivec_get(witnesses, i))
+            if !prove_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bound, witness, path) { return false }
+        }
+    }
+    return true
+}
+
+fn prove_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, trait_ty: i64, owner: i64, parent: i64) -> bool {
+    if owner < 0 || trait_ty < 0 { return false }
+    if aggregate_kind(decl_scope, owner) == AGG_GENERIC_VAR {
+        let declared = generic_definition_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, owner, 0))
+        return generic_bound_includes(decl_scope, declared, trait_ty, ivec_new())
+    }
+    let witness = layout_witness_trait(input_scope, decl_scope, trait_ty)
+    if witness != "" { return implements_layout_witness(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner, witness) }
+
+    // Only ancestors count as cycles. Sibling constraints may share a proof.
+    // Also bound expanding associated-type recursion without an exact cycle.
+    let mut ancestor = parent
+    let mut depth = 0
+    while ancestor != 0 {
+        if depth >= 128 || (ivec_get(ancestor, 0) == trait_ty && ivec_get(ancestor, 1) == owner) { return false }
+        ancestor = ivec_get(ancestor, 2)
+        depth += 1
+    }
+    let path = ivec_new()
+    let _trait = ivec_push(path, trait_ty)
+    let _owner = ivec_push(path, owner)
+    let _parent = ivec_push(path, parent)
+    let supers = trait_supertraits(decl_scope, trait_ty)
+    for i in 0..ivec_len(supers) {
+        if !prove_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(supers, i), owner, path) { return false }
+    }
+    let entry = lookup_trait_impl(decl_scope, trait_ty, owner)
+    if entry != 0 {
+        // A previously requested specialization is not independent evidence.
+        let template = ivec_get(entry, 8)
+        return impl_requirements_hold(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, if template == 0 { entry } else { template }, owner, path)
+    }
+    if ivec_len(impl_index_of(decl_scope).imported_impls) == 0 || is_impl_pattern(decl_scope, owner) { return false }
+    let receiver = bmeta_impl_identity(input_scope, decl_scope, emit_scope, owner)
+    let imported = imported_impl(decl_scope, eval_scope, bmeta_impl_identity(input_scope, decl_scope, emit_scope, trait_ty), receiver)
+    return imported != 0 && svec_get(imported, 1) == receiver && ivec_len(trait_assoc_bounds(decl_scope, trait_ty)) == 0
+}
+
+fn implements_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, trait_ty: i64, owner: i64) -> bool {
+    return prove_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, owner, 0)
 }
 
 fn manager_target_type(decl_scope: DeclScope, ty: i64) -> i64 {
