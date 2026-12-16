@@ -52,8 +52,14 @@ def leak_summary(status, report):
     count = re.search(r"^Process \d+: ([\d,]+) leaks? for ([\d,]+) total leaked bytes", report, re.M)
     if not count or status not in (0, 1):
         raise RuntimeError(report[-1000:])
-    return dict(zip(("leaks", "leaked_bytes"),
-                    (int(v.replace(",", "")) for v in count.groups())))
+    summary = dict(zip(("leaks", "leaked_bytes"),
+                       (int(v.replace(",", "")) for v in count.groups())))
+    # The size of malloc nodes includes reachable allocations. Keep Apple's
+    # units as printed; this is neither RSS nor the size of leaked objects.
+    live = re.search(r"^Process \d+: ([\d,]+) nodes malloced for ([^\n]+)$", report, re.M)
+    if live:
+        summary.update(malloc_nodes=int(live[1].replace(",", "")), malloc_size=live[2])
+    return summary
 
 
 def measure(server, version, leaks):
@@ -99,8 +105,9 @@ def probe(compiler, mode, steps, interval, leaks, *, at_exit=False):
                     raise ValueError(f"stale response at {version}: {hover}")
                 if mode != "edit" or version == steps:
                     send(server, "textDocument/didClose", {"textDocument": document})
-                if not at_exit and (version % interval == 0 or version == steps):
-                    samples.append(measure(server, version, leaks and version == steps))
+                checkpoint = version in (steps // 2, steps)
+                if not at_exit and (version % interval == 0 or checkpoint):
+                    samples.append(measure(server, version, leaks and checkpoint))
             if send(server, "shutdown", request=steps + 2) is not None:
                 raise ValueError("shutdown should return null")
             send(server, "exit")
