@@ -963,13 +963,31 @@ fn imported_arguments(decl_scope: DeclScope, pattern: i64, owner: i64, bindings:
     return true
 }
 
-fn imported_requirement(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, name: String) -> i64 {
+fn imported_requirement(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, name: String) -> i64 {
     let capability = capability_bound(name)
     if capability != -1 { return capability }
+    let term = metadata_pattern(decl_scope, eval_scope, name, -1, 0)
+    let has_slots = aggregate_kind(decl_scope, term) == 15
+    let head = if has_slots { type_component(decl_scope, term, 0) } else { term }
+    if aggregate_kind(decl_scope, head) != 16 { return -1 }
+    let base = svec_get(type_store_of(decl_scope).metadata_type_names, type_component(decl_scope, head, 0))
     let table = aggregate_table(type_store_of(decl_scope))
     for i in 0..ivec_len(table) {
         let ty = i + first_aggregate_type()
-        if aggregate_kind(decl_scope, ty) == AGG_TRAIT && bmeta_impl_identity(input_scope, decl_scope, emit_scope, ty) == name { return ty }
+        if aggregate_kind(decl_scope, ty) != AGG_TRAIT || bmeta_impl_identity(input_scope, decl_scope, emit_scope, ty) != base { continue }
+        if !has_slots { return ty }
+        let parts = member_types(decl_scope, term)
+        if ivec_len(parts) != ivec_len(trait_assoc_bounds(decl_scope, ty)) + 1 { return -1 }
+        let args = ivec_new()
+        let _trait = ivec_push(args, ty)
+        let empty = metadata_type_name(decl_scope, eval_scope, "_")
+        for j in 1..ivec_len(parts) {
+            let part = ivec_get(parts, j)
+            let slot = if part == empty { -1 } else { imported_witness(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, part, 0) }
+            if slot < 0 && part != empty { return -1 }
+            let _slot = ivec_push(args, slot)
+        }
+        return intern_type(decl_scope, eval_scope, ivec_get(aggregate_entry(decl_scope, ty), 0), AGG_TRAIT_BOUND, args)
     }
     return -1
 }
@@ -1006,7 +1024,8 @@ fn imported_witness(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     return -1
 }
 
-fn imported_evidence_holds(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, trait_ty: i64, owner: i64, receiver: String, path: i64) -> bool {
+fn imported_evidence_holds(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, requirement: i64, owner: i64, receiver: String, path: i64) -> bool {
+    let trait_ty = trait_requirement_base(decl_scope, requirement)
     let requirements = trait_assoc_bounds(decl_scope, trait_ty)
     // Legacy entries are still useful for coherence, but an erased generic
     // receiver or a missing associated binding is never positive evidence.
@@ -1024,14 +1043,16 @@ fn imported_evidence_holds(input_scope: InputScope, decl_scope: DeclScope, frame
         let predicate = svec_get(entry, i + 1)
         if str_starts_with(subject, "$") {
             let argument = impl_argument(bindings, metadata_pattern(decl_scope, eval_scope, subject, -1, 0))
-            let bound = imported_requirement(input_scope, decl_scope, emit_scope, predicate)
+            let bound = imported_requirement(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, predicate)
             if !prove_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bound, argument, path) { return false }
         } else {
             if associated >= ivec_len(requirements) || svec_get(trait_assoc_names(decl_scope, trait_ty), associated) != subject { return false }
             let bound = ivec_get(requirements, associated)
-            if bound != -1 {
+            let expected = trait_requirement_binding(decl_scope, requirement, associated)
+            if bound != -1 || expected >= 0 {
                 let ty = imported_witness(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, metadata_pattern(decl_scope, eval_scope, predicate, -1, 0), bindings)
-                if !prove_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bound, ty, path) { return false }
+                if expected >= 0 && ty != expected { return false }
+                if bound != -1 && !prove_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bound, ty, path) { return false }
             }
             associated += 1
         }

@@ -123,6 +123,37 @@ fn main() -> i64 { return accept(Wrapper[Opaque] { item: Opaque { n: 42 } }) }
         self.assertEqual([item["canonical_key"] for item in first["impls"]],
                          [item["canonical_key"] for item in changed["impls"]])
 
+    def test_associated_equality(self):
+        prelude = """
+trait Source { type Item }
+struct Slot[T] { item: T }
+impl[T] Source for Slot[T] { type Item = T }
+fn accept[T: Source[Item = i64]](x: T) -> i64 { return 42 }
+"""
+        program = prelude + "fn main() -> i64 { return accept(Slot[i64] { item: 42 }) }\n"
+        self.check(program)
+        self.check(program.replace("Slot[i64] { item: 42 }", "Slot[bool] { item: true }"), "E0210")
+        self.check(program.replace("Item = i64", "Missing = i64"), "E0883")
+
+    def test_imported_equality(self):
+        self.emit_provider("""
+pub trait Source { type Item }
+impl[T] Source for Wrapper[T] { type Item = T }
+pub struct Outer[T] { pub value: T }
+impl[T: Source[Item = i64]] Read for Outer[T] {}
+""")
+        for bound, value in [
+            ("Source[Item = i64]", "Wrapper[i64] { item: 42 }"),
+            ("Read", "Outer[Wrapper[i64]] { value: Wrapper[i64] { item: 42 } }"),
+        ]:
+            program = """package downstream
+import upstream.{Read, Source, Wrapper, Outer}
+fn accept[T: REQUIRED](x: T) -> i64 { return 42 }
+fn main() -> i64 { return accept(VALUE) }
+""".replace("REQUIRED", bound)
+            self.check(program.replace("VALUE", value))
+            self.check(program.replace("VALUE", value.replace("i64", "bool").replace("42", "true")), "E0210")
+
     def test_cycle_not_evidence(self):
         self.check(CONDITIONAL + """
 trait Cycle { type Item: Cycle }

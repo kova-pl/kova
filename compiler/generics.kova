@@ -161,7 +161,7 @@ fn param_trait_bound(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     while more {
         let (_name, trait_ty) = parse_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true)
         if trait_ty == CAP_BOUND_COPY || trait_ty == CAP_BOUND_CLONE { can_clone = true }
-        let declaring: i64 = bound_declaring_trait(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty, method, ivec_new())
+        let declaring: i64 = bound_declaring_trait(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_requirement_base(decl_scope, trait_ty), method, ivec_new())
         if declaring == -2 {
             ambiguous = true
         } else if declaring >= 0 {
@@ -349,14 +349,37 @@ fn generic_definition_bounds(input_scope: InputScope, decl_scope: DeclScope, fra
     return bounds
 }
 
+fn trait_requirement_base(decl_scope: DeclScope, bound: i64) -> i64 {
+    if aggregate_kind(decl_scope, bound) == AGG_TRAIT_BOUND { return type_component(decl_scope, bound, 0) }
+    return bound
+}
+
+fn trait_requirement_binding(decl_scope: DeclScope, bound: i64, slot: i64) -> i64 {
+    if aggregate_kind(decl_scope, bound) != AGG_TRAIT_BOUND || slot < 0 || slot + 1 >= ivec_len(member_types(decl_scope, bound)) { return -1 }
+    return type_component(decl_scope, bound, slot + 1)
+}
+
+fn trait_requirement_implies(decl_scope: DeclScope, known: i64, required: i64) -> bool {
+    if known == -1 || required == -1 { return false }
+    if known == required || (known == CAP_BOUND_COPY && required == CAP_BOUND_CLONE) { return true }
+    let base = trait_requirement_base(decl_scope, known)
+    if base != trait_requirement_base(decl_scope, required) { return false }
+    if base == required { return true }
+    for i in 0..ivec_len(trait_assoc_bounds(decl_scope, base)) {
+        let expected = trait_requirement_binding(decl_scope, required, i)
+        if expected >= 0 && expected != trait_requirement_binding(decl_scope, known, i) { return false }
+    }
+    return true
+}
+
 fn generic_bound_includes(decl_scope: DeclScope, bounds: i64, required: i64, visited: i64) -> bool {
     let mut i = 0
     while i < ivec_len(bounds) {
         let bound = ivec_get(bounds, i)
-        if bound != -1 && (bound == required || (bound == CAP_BOUND_COPY && required == CAP_BOUND_CLONE)) { return true }
+        if trait_requirement_implies(decl_scope, bound, required) { return true }
         if bound >= 0 && !contains_number(visited, bound) {
             let _visit = ivec_push(visited, bound)
-            if generic_bound_includes(decl_scope, trait_supertraits(decl_scope, bound), required, visited) { return true }
+            if generic_bound_includes(decl_scope, trait_supertraits(decl_scope, trait_requirement_base(decl_scope, bound)), required, visited) { return true }
         }
         i += 1
     }
