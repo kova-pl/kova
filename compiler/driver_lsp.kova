@@ -248,6 +248,8 @@ pub fn lsp_path_uri(path: String) -> String {
 pub struct LspDocument { uri: String, version: i64, text: String, }
 pub struct LspServer {
     flags: DomainVec[bool], documents: DomainVec[LspDocument],
+    // Open spellings live in documents. The parallel vectors below hold
+    // recent closed aliases only, not a log of every past didOpen.
     paths: DomainVec[String], uris: DomainVec[String], workspace: DomainVec[String], revision: DomainVec[i64],
 }
 pub fn lsp_server_new() -> LspServer {
@@ -306,14 +308,32 @@ pub fn lsp_document_index(server: LspServer, uri: String) -> i64 {
 }
 pub fn lsp_uri_for(server: LspServer, path: String) -> String {
     let canonical = lsp_normalized(path)
+    for document in server.documents {
+        if lsp_path_for(document.uri) == canonical { return document.uri }
+    }
     for i in 0..server.paths.len() { if server.paths.index_get(i) == canonical { return server.uris.index_get(i) } }
     return lsp_path_uri(path)
 }
-fn lsp_remember_uri(server: LspServer, uri: String) {
-    let path = lsp_path_for(uri)
+// Keep the client's latest spelling available for locations after close.
+// Canonical URIs can be recreated. Limit retained alias payload to 512 KiB
+// per server, independent of session duration and arena rotation count.
+const LSP_CLOSED_ALIAS_LIMIT: i64 = 64
+const LSP_ALIAS_BYTES: i64 = 8192
+
+fn lsp_remove_alias(server: LspServer, index: i64) {
+    let _path = server.paths.remove(index)
+    let _uri = server.uris.remove(index)
+}
+
+fn lsp_remember_closed_alias(server: LspServer, path: String, uri: String) {
     for i in 0..server.paths.len() {
-        if server.paths.index_get(i) == path { server.uris.set(i, uri); return }
+        if server.paths.index_get(i) == path {
+            lsp_remove_alias(server, i)
+            break
+        }
     }
+    if byte_len(path) + byte_len(uri) > LSP_ALIAS_BYTES || uri == lsp_path_uri(path) { return }
+    if server.paths.len() >= LSP_CLOSED_ALIAS_LIMIT { lsp_remove_alias(server, 0) }
     server.paths.push(path); server.uris.push(uri)
 }
 fn lsp_publish(document: LspDocument, diagnostics: String) -> String {
@@ -435,6 +455,7 @@ fn lsp_dispatch_one(server: LspServer, body: String,
     if method == "textDocument/didClose" {
         if index < 0 { return "" }
         let Some(removed) = server.documents.remove(index) else { return "" }
+        lsp_remember_closed_alias(server, path, removed.uri)
         server.revision.set(0, server.revision.index_get(0) + 1)
         return lsp_publish(removed, "[]")
     }
@@ -443,7 +464,6 @@ fn lsp_dispatch_one(server: LspServer, body: String,
         let Some(text) = lsp_string(params, "textDocument.text") else { return "" }
         let document = LspDocument { uri: uri, version: version, text: text }
         if index >= 0 { server.documents.set(index, document) } else { server.documents.push(document) }
-        lsp_remember_uri(server, uri)
         if server.workspace.index_get(0) == "" {
             let mut end = byte_len(path) - 1
             while end > 0 && byte_at(path, end) != 47 { end -= 1 }
