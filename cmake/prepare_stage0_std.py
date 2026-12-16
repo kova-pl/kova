@@ -58,6 +58,45 @@ def stage_std_source(source, destination):
     destination.write_text(seed_std_source(text), encoding="utf-8")
 
 
+# The portable library already has handle-backed manifests. No conversion
+# to compiler tables is needed until Stage-1 reads the current std.
+SEED_MANIFEST_NAMES = {
+    "DomainBuildManifest": "BuildManifest",
+    "DomainWorkspace": "WorkspaceManifest",
+    "DomainDependency": "ManifestDependency",
+    "DomainDocument": "ModKovaManifest",
+    "DomainLint": "ManifestLint",
+    "domain_manifest_new": "manifest_new",
+    "domain_dependency_release": "manifest_dependency_destroy",
+    "domain_manifest_release": "build_manifest_destroy",
+    "domain_workspace_release": "workspace_manifest_destroy",
+    "domain_document_release": "mod_kova_manifest_destroy",
+    "domain_parse_manifest": "parse_manifest",
+    "domain_parse_document": "parse_mod_kova",
+    "domain_inherit": "inherit_workspace_dependency",
+    "domain_path_excluded": "workspace_path_excluded",
+    "domain_path_segments": "workspace_path_segments",
+    "domain_host_allowed": "workspace_host_build_allowed",
+}
+
+
+def seed_project_storage(text):
+    if "import stage1.storage.manifest." not in text:
+        return text
+
+    def original_import(match):
+        names = [n.strip() for n in match[1].split(",") if n.strip() != "freeze_manifest"]
+        prefix = "std.sys.workspace"
+        if all(n in ("domain_path_excluded", "domain_path_segments", "domain_host_allowed") for n in names):
+            prefix += ".governance"
+        return "import " + prefix + ".{" + ", ".join(SEED_MANIFEST_NAMES[n] for n in names) + "}"
+
+    text = re.sub(r"(?m)^import stage1\.storage\.manifest\.\{([^}]+)\}$", original_import, text)
+    text = text.replace("freeze_manifest(move raw)", "raw")
+    return re.sub(r'"(?:[^"\\]|\\.)*"|//[^\n]*|\b\w+\b',
+                  lambda m: SEED_MANIFEST_NAMES.get(m[0], m[0]), text)
+
+
 def seed_domain_storage(text):
     # Only the pinned compiler recognizes the old collection names for
     # evacuation. Its archived Vec and maps have the same header ABI.
@@ -74,7 +113,10 @@ def seed_domain_storage(text):
 
 
 def seed_compiler_source(name, text):
-    text = seed_domain_storage(text)
+    if name == "build_fetch.kova":
+        import runpy
+        text = runpy.run_path(str(Path(__file__).with_name("seed_fetch.py")))["seed_fetch_source"](text)
+    text = seed_domain_storage(seed_project_storage(text))
     # These lint policies postdate the portable seed. Stage-1 checks the
     # annotations in the original compiler sources.
     text = re.sub(r'(?m)^[ \t]*@allow\(W(?:1001|1210), reason: "[^"\n]*"\)\n', "", text)
@@ -110,12 +152,6 @@ def seed_compiler_source(name, text):
     if name == "persistent_test_host.kova":
         text = text.replace("let limit = ByteSize.b(builtin.bitcast[u64](TEST_HOST_MAX_FRAME))",
                             "let limit = TEST_HOST_MAX_FRAME")
-    # The pinned Bytes handle predates slice views and Cmd inherits its environment.
-    if name == "host_cache_accel.kova":
-        text = text.replace("input: []u8", "input: Bytes").replace("input.as_ptr()", "input.as_mut_ptr()")
-        text = text.replace("ByteString.from_slice(", "ByteString.from_bytes(")
-    if name in ("host_cache_accel.kova", "host_frontend_cache_inputs.kova", "host_artifact_cache_link.kova"):
-        text = text.replace(".as_slice()", "")
     if name == "host_platform_governance.kova":
         text = text.replace('cmd.env("CI", "true")', "cmd")
     # The seed cannot track evacuation of nested diagnostic snapshots.

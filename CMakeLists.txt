@@ -2065,7 +2065,7 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
                 "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}"
                 "${_keel_bootstrap_mem_name}" ${_keel_bootstrap_prepare_args}
         DEPENDS ${_keel_bootstrap_source_deps} ${_kova_rt_sources}
-                cmake/prepare_stage0_std.py cmake/stage0_std.zip bootstrap/stage0_atomic.kova
+                cmake/prepare_stage0_std.py cmake/seed_fetch.py cmake/stage0_std.zip bootstrap/stage0_atomic.kova
         VERBATIM
         COMMENT "Preparing the Stage-0 standard library")
     if(KOVA_BOOTSTRAP)
@@ -2456,6 +2456,7 @@ elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm
         set(_kova_rt_producer "${KEEL_BOOTSTRAP_SEED}" ${_keel_stage1_sources}
             ${_keel_tier0_sources} "${_keel_tier0_manifest}"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/seed_fetch.py"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/stage0_std.zip"
             "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage0_atomic.kova")
     endif()
