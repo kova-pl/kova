@@ -1,0 +1,103 @@
+package v051.worker
+
+import x.ui.owner.{Controller, Load}
+import std.task.{TaskMgr, monotonic_now_ns, with_cancel_shield, is_canceled}
+import std.sync.{Completion, Channel}
+import std.time.{Duration}
+
+struct Fetch {
+    events: Channel[i64],
+    gate: Completion,
+}
+impl Load for Fetch {
+    type Output = i64
+    fn run(self) -> Option[i64] {
+        let events = self.events
+        let gate = self.gate
+        defer { println("worker cleanup") }
+        with_cancel_shield[void](Duration.from_ms(5000), || {
+            assert(events.send(1).is_ok())
+            assert(gate.wait().is_ok())
+        })
+        assert(is_canceled())
+        return Some(999)
+    }
+}
+
+struct Late { n: i64 }
+impl Load for Late {
+    type Output = i64
+    fn run(self) -> Option[i64] { return Some(self.n) }
+}
+
+fn detach(value: i64) -> bool {
+    println(f"retired {value}")
+    return true
+}
+
+fn main() -> i64 {
+    let tasks = TaskMgr.isolated(2, 0)
+    defer tasks.destroy()
+    let gate = Completion.new()
+    defer gate.destroy()
+    let events = Channel[i64].new(1)
+    defer events.destroy()
+    let mut ui = Controller[i64].new(7)
+    defer ui.drop()
+    let Some(id) = ui.mount(tasks, 20) else { return 1 }
+    let Some(old) = ui.request(id) else { return 2 }
+    assert(ui.submit(old, Fetch { events: events, gate: gate }))
+    let deadline = monotonic_now_ns() + 10000000000
+    while events.try_recv().is_none() {
+        assert(monotonic_now_ns() < deadline)
+    }
+    // Consume only the header. The producer cannot complete before the UI
+    // releases gate, so an attempted synchronous join here would deadlock.
+    assert_eq(ui.pump(1, detach), 1)
+    assert(ui.pending(id))
+    assert_eq(ui.snapshot(id) ?? -1, 20)
+    assert(ui.close(id))
+    assert_eq(ui.pump(1, detach), 1)
+    assert_eq(ui.retained(), 1)
+    let Some(current) = ui.mount(tasks, 42) else { return 3 }
+    let Some(live) = ui.request(current) else { return 4 }
+    assert(!ui.finish(old, None))
+    assert(ui.pending(current))
+    println("remounted")
+    gate.complete()
+    while ui.retained() != 1 {
+        assert(monotonic_now_ns() < deadline)
+        assert_eq(ui.pump(1, detach), 1)
+    }
+    assert(ui.pending(current))
+    assert_eq(ui.snapshot(current) ?? -1, 42)
+    assert(ui.submit(live, Late { n: 99 }))
+    while tasks.completed() < 2 { assert(monotonic_now_ns() < deadline) }
+    // The entire old packet is now queued. Replacing the request must
+    // invalidate both frames, including any failed completion.
+    let Some(newer) = ui.request(current) else { return 5 }
+    let ignored = ui.discarded()
+    assert_eq(ui.pump(1, detach), 1)
+    assert_eq(ui.pump(1, detach), 1)
+    assert_eq(ui.discarded() - ignored, 2)
+    assert(ui.pending(current))
+    assert(!ui.finish(live, None))
+    assert(ui.finish(newer, Some(43)))
+    assert_eq(ui.snapshot(current) ?? -1, 43)
+    let Some(last) = ui.request(current) else { return 6 }
+    assert(ui.submit(last, Late { n: 999 }))
+    while tasks.completed() < 3 { assert(monotonic_now_ns() < deadline) }
+    assert_eq(ui.pump(1, detach), 1)
+    assert(ui.pending(current))
+    assert(ui.close(current))
+    let Some(third) = ui.mount(tasks, 44) else { return 7 }
+    let before = ui.discarded()
+    assert_eq(ui.pump(1, detach), 1)
+    assert_eq(ui.discarded() - before, 1)
+    assert_eq(ui.snapshot(third) ?? -1, 44)
+    assert(!ui.finish(last, Some(999)))
+    assert(ui.close(third))
+    assert_eq(ui.pump(2, detach), 2)
+    assert_eq(ui.retained(), 0)
+    return 0
+}

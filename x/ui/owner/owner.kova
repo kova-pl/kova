@@ -4,8 +4,27 @@ package x.ui.owner
 
 import std.collections.entity_store.{EntityId, EntityStore}
 import std.collections.{Deque}
+import std.sync.{Channel}
 import std.task.{TaskMgr, TaskScope}
 import std.time.{Deadline}
+
+// Only a Send job, a scalar request version and the reply channel cross
+// threads. The channel belongs to one mount. A local EntityId never crosses.
+pub trait Load {
+    type Output
+    fn run(self) -> Option[Self.Output]
+}
+
+struct Packet[T: Copy] {
+    version: i64,
+    header: bool,
+    result: Option[T],
+}
+
+struct Route[T: Copy] {
+    replies: Channel[Packet[T]],
+    tasks: TaskScope,
+}
 
 pub struct Ticket {
     id: EntityId,
@@ -45,6 +64,9 @@ struct Mount[T: Copy] {
     value: T,
     version: i64,
     pending: bool,
+    submitted: bool,
+    header: bool,
+    replies: Channel[Packet[T]],
     depth: i64,
     closing: bool,
     tasks: TaskScope,
@@ -59,17 +81,19 @@ pub struct Controller[T: Copy] {
     current: Option[EntityId],
     key: i64,
     visits: Deque[EntityId],
+    discarded: i64,
 }
 
 impl[T: Copy] Controller[T] {
     pub fn new(key: i64) -> Controller[T] {
         return Controller[T] { slots: EntityStore[Mount[T]].new(),
-            current: None, key: key, visits: Deque[EntityId].new() }
+            current: None, discarded: 0, key: key, visits: Deque[EntityId].new() }
     }
 
     pub fn mount(mut self, workers: TaskMgr, initial: T) -> Option[EntityId] {
         if self.current.is_some() { return None }
         let id = self.slots.insert(Mount[T] { value: initial, version: 0, pending: false, depth: 0,
+            submitted: false, header: false, replies: Channel[Packet[T]].new(2),
             closing: false, binding: None, attempt: 0, preparing: false, tasks: TaskScope.new(workers, Deadline.none()) })
         let queued = id
         self.visits.push_back(queued)
@@ -90,6 +114,8 @@ impl[T: Copy] Controller[T] {
         if slot[0].closing || slot[0].version >= 9223372036854775806 { return None }
         slot[0].version += 1
         slot[0].pending = true
+        slot[0].header = false
+        slot[0].submitted = false
         return Some(Ticket { id: id, version: slot[0].version })
     }
 
@@ -101,8 +127,13 @@ impl[T: Copy] Controller[T] {
 
     @no_suspend
     pub fn finish(mut self, ticket: Ticket, value: Option[T]) -> bool {
+        return self.settle(ticket, value, false)
+    }
+
+    @no_suspend
+    fn settle(mut self, ticket: Ticket, value: Option[T], submitted: bool) -> bool {
         let Some(mut slot) = self.slots.get_mut(ticket.id) else { return false }
-        if slot[0].closing || !slot[0].pending || slot[0].version != ticket.version { return false }
+        if slot[0].closing || !slot[0].pending || slot[0].submitted != submitted || slot[0].version != ticket.version { return false }
         slot[0].pending = false
         slot[0].version += 1
         if let Some(next) = value { slot[0].value = next }
@@ -222,6 +253,30 @@ impl[T: Copy] Controller[T] {
         return self.publish(frame, next)
     }
 
+    fn route(mut self, ticket: Ticket) -> Option[Route[T]] {
+        let Some(mut slot) = self.slots.get_mut(ticket.id) else { return None }
+        if slot[0].closing || !slot[0].pending || slot[0].submitted || slot[0].version != ticket.version { return None }
+        slot[0].submitted = true
+        return Some(Route[T] { replies: slot[0].replies, tasks: slot[0].tasks })
+    }
+
+    fn receive(mut self, id: EntityId, packet: Packet[T]) -> bool {
+        let Some(mut slot) = self.slots.get_mut(id) else { return false }
+        if slot[0].closing || !slot[0].pending || !slot[0].submitted || slot[0].version != packet.version { return false }
+        if packet.header {
+            if slot[0].header { return false }
+            slot[0].header = true
+            return true
+        }
+        if !slot[0].header { return false }
+        slot[0].pending = false
+        slot[0].version += 1
+        if let Some(next) = packet.result { slot[0].value = next }
+        return true
+    }
+
+    pub fn discarded(self) -> i64 { return self.discarded }
+
     pub fn key(self) -> i64 { return self.key }
 
     pub fn retained(self) -> i64 { return self.slots.len() }
@@ -236,12 +291,26 @@ impl[T: Copy] Controller[T] {
         return Some(view[0].value)
     }
 
-    fn retire(mut self, id: EntityId, detach: fn(T) -> bool) -> bool {
-        if !self.ready(id) { return false }
+    fn inbox(self, id: EntityId) -> Option[Channel[Packet[T]]] {
+        let Some(view) = self.slots.get(id) else { return None }
+        return Some(view[0].replies)
+    }
+
+    fn step(mut self, id: EntityId, detach: fn(T) -> bool) -> bool {
+        // Poll before sampling the queue. Only a drained producer and an
+        // empty inbox together prove that destroying the channel is safe.
+        let drained = self.ready(id)
+        let Some(inbox) = self.inbox(id) else { return false }
+        if let Some(packet) = inbox.try_recv() {
+            if !self.receive(id, packet) { self.discarded = self.discarded.saturating_add(1) }
+            return false
+        }
+        if !drained { return false }
         let Some(value) = self.retiring_value(id) else { return false }
         if !detach(value) { return false }
         let Some(retired) = self.slots.remove(id) else { return false }
         self.disconnect(retired.binding)
+        retired.replies.destroy()
         retired.tasks.destroy()
         return true
     }
@@ -253,10 +322,28 @@ impl[T: Copy] Controller[T] {
         let mut steps = 0
         while steps < budget && steps < count {
             let Some(id) = self.visits.pop_front() else { break }
-            if !self.retire(id, detach) { self.visits.push_back(id) }
+            if !self.step(id, detach) { self.visits.push_back(id) }
             steps += 1
         }
         return steps
+    }
+}
+
+impl[T: Copy + Send] Controller[T] {
+    pub fn submit[J: Load + Send](mut self, ticket: Ticket, move job: J) -> bool {
+        let Some(route) = self.route(ticket) else { return false }
+        let replies = route.replies
+        let version = ticket.version
+        let tasks = route.tasks
+        let started = tasks.spawn(move || {
+            if replies.send(Packet[T] { version: version, header: true, result: None }).is_ok() {
+                let result = job.run()
+                let _sent = replies.send(Packet[T] { version: version, header: false, result: result }).is_ok()
+            }
+        })
+        if started.is_ok() { return true }
+        let _cleared = self.settle(ticket, None, true)
+        return false
     }
 }
 
