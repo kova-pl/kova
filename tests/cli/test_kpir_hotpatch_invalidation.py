@@ -182,19 +182,20 @@ import stage1.pir.kpir_incremental.{KpirDeclarationRead, kpir_declaration_digest
 import stage1.pir.lkp_to_pir.{PirVerification, lkp_pir_build_source}
 import stage1.pir.pir_model.{PirDigest, PirModule}
 import stage1.pir.pir_verify_scc.{PirEffectContract}
-import std.collections.{HashMap, HashSet, Vec}
+import stage1.storage.map.{DomainMap, DomainSet}
+import stage1.storage.vec.{DomainVec}
 
 fn main() -> i64 {
     let source = "KIR 2\nFN first i64\nRET (int 1)\nENDFN\nFN second i64\nRET (int 2)\nENDFN\n"
     let digest = kpir_declaration_digest("old declaration") catch { return 1 }
-    let reads = Vec[KpirDeclarationRead].new()
+    let reads = DomainVec[KpirDeclarationRead].new()
     defer reads.drop()
     reads.push(KpirDeclarationRead { function: "first", declaration: "const example.VALUE", digest: digest })
     reads.push(KpirDeclarationRead { function: "second", declaration: "layout example.Pair", digest: digest })
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
-        let contracts = Vec[PirEffectContract].new()
+        let contracts = DomainVec[PirEffectContract].new()
         defer contracts.drop()
         let (pir, verification) = try lkp_pir_build_source(bodies, "read_set.kova", views, contracts, Some(reads))
         defer pir.destroy()
@@ -210,11 +211,11 @@ fn check_reads(pir: PirModule, digest: PirDigest) -> i64 {
     let decoded = kpir_decode(encoded) catch { return 10 }
     defer decoded.destroy()
     let changed = kpir_declaration_digest("new declaration") catch { return 11 }
-    let current = HashMap[String, PirDigest].create()
+    let current = DomainMap[String, PirDigest].create()
     defer current.drop()
     let _constant = current.insert("const example.VALUE", changed)
     let _layout = current.insert("layout example.Pair", digest)
-    let invalidated = HashSet[u32].create()
+    let invalidated = DomainSet[u32].create()
     defer invalidated.drop()
     kpir_invalidate(decoded.read_pools(), current, invalidated) catch { return 12 }
     if invalidated.len() != 1 || !invalidated.contains(0) { return 13 }

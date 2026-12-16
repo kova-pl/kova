@@ -122,7 +122,8 @@ import stage1.pir.pir_bytes.{pir_read_word}
 import stage1.pir.pir_grammar.{PIR_CALL}
 import stage1.pir.pir_model.{PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE, PirOperand, PirReadPools}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PIR_EFFECT_SUSPEND, PirEffectContract, pir_text}
-import std.collections.{HashSet, Vec}
+import stage1.storage.map.{DomainSet}
+import stage1.storage.vec.{DomainVec}
 import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
 import std.process.{env_get}
@@ -201,9 +202,9 @@ fn main() -> i64 {
     assert(!pir.is_publishable())
     assert(pir.fn_hir_high_watermark() > 0)
     assert(pir.fn_hir_high_watermark() < 2097152)
-    let contracts = Vec[PirEffectContract].new()
+    let contracts = DomainVec[PirEffectContract].new()
     defer contracts.drop()
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
     contracts.push(PirEffectContract { symbol: "first", forbidden: PIR_EFFECT_ALLOC })
     contracts.push(PirEffectContract { symbol: "heap", roots: PIR_EFFECT_ALLOC })
