@@ -152,12 +152,12 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     let scoped = declaration_in_package(input_scope, decl_scope, owner, "std.task", "TaskScope")
     // parse_unary disarms a named environment on `move job`. A literal
     // instead disarms each source binding while constructing that same value.
-    let moves_env = explicit_move(input_scope, arg_pos) && task_spawn_owner(input_scope, decl_scope, owner)
-    let value: String = parse_spawn_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, signature, permitted || moves_env)
+    let moves_env = explicit_move(input_scope, arg_pos)
+    let value: String = parse_spawn_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, signature, moves_env)
     if scoped_child { task_pending(frame_scope, 0, -1) }
     let ty: i64 = get_last_ty(body_frame_of(frame_scope))
     check_scoped_borrow_transfer(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, ty, value, true)
-    let has_env: bool = aggregate_kind(decl_scope, ty) == 17
+    let has_env: bool = aggregate_kind(decl_scope, ty) == AGG_CLOSURE
     let mut actual: i64 = ty
     if has_env { actual = type_component(decl_scope, ty, 0) }
     let output = type_component(decl_scope, actual, 0)
@@ -174,12 +174,11 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     // AGG_CLOSURE carries a signature, a closure id, then the captured
     // types in first-use order. Validate every field before emitting a
     // trampoline. Ordinary fn values have already erased the environment.
-    let mut owns_unique = false
+    let owns_unique = consuming_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
     if valid && has_env {
         let members = member_types(decl_scope, ty)
         for i in 2..ivec_len(members) {
             let captured = ivec_get(members, i)
-            if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, captured) { owns_unique = true }
             // A thin C entry contains no environment. Other function
             // parameters may forward only previously checked SDK slots.
             if c_function_pointer(decl_scope, captured) { continue }
@@ -225,16 +224,14 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     if has_env && island_value_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value) != 0 {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0908", "spawn closure contains an island-bound capture")
     }
-    if has_env && !explicit_move(input_scope, arg_pos) {
+    if has_env && !moves_env {
+        valid = false
         report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0202", "spawn closure with captures requires `move`")
     }
     if type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0712", "a spawn closure cannot capture an escaping `@view`")
     } else if type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, 4, ivec_new()) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0707", "a spawn closure cannot capture a local memory manager")
-    } else if !permitted && !(moves_env && owns_unique) &&
-        (owns_unique || type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) {
-        report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0714", "a spawn closure cannot transfer an `@unique` resource across failed admission")
     }
     let transfer_origin = placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value)
     let mut destination = 0
@@ -263,7 +260,7 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         let receiver_handle: String = "(field " + manager + " handle " + i64_text(handle) + ")"
         // Even a thin callable needs the completion hook to return the
         // limiter slot if it is cancelled before user code can run.
-        let transfer = limited || (moves_env && owns_unique)
+        let transfer = limited || owns_unique
         let trampoline: String = emit_spawn_trampoline(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, scoped && !transfer, permitted || transfer)
         if permitted {
             flow_move_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, receiver)
@@ -314,7 +311,7 @@ fn emit_spawn_trampoline(input_scope: InputScope, decl_scope: DeclScope, frame_s
         ret = "\nENDIF" + ret
     }
     body = body + "EXPR "
-    if aggregate_kind(decl_scope, ty) == 17 {
+    if aggregate_kind(decl_scope, ty) == AGG_CLOSURE {
         let params: i64 = buf_new()
         let mut i: i64 = 0
         while i + 2 < ivec_len(member_types(decl_scope, ty)) {
@@ -341,32 +338,21 @@ fn spawn_permit_take_env(input_scope: InputScope, decl_scope: DeclScope, frame_s
 
 fn emit_spawn_permit_commit(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64, value: String, handle: String, run: String) -> String {
     let drop = run + "_drop"
-    let has_env = aggregate_kind(decl_scope, ty) == 17
-    let mut body = "FN " + drop + " void $raw_env:i64\n" + cgu_helper_annotation(emit_scope) + spawn_permit_take_env(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, has_env)
+    let owned = consuming_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    let mut body = "FN " + drop + " void $raw_env:i64\n" + cgu_helper_annotation(emit_scope) + spawn_permit_take_env(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, owned)
     let kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
-    if has_env {
-        // Rejection and pre-start cancellation own the same environment. Build
-        // one ordinary reverse-order cleanup plan, including structural
-        // wrappers and private destructors, without synthesizing user calls.
-        let captures = member_types(decl_scope, ty)
+    if owned {
+        // Rejection and pre-start cancellation own the same environment.
+        // Emit the ordinary closure Drop plan once for both paths.
         let plan = svec_new()
-        for i in 2..ivec_len(captures) {
-            let captured = ivec_get(captures, i)
-            if !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, captured) { continue }
-            let index = i64_text(i - 2)
-            let field = "(field (var $env) capture" + index + " " + index + ")"
-            let before = svec_len(plan)
-            affine_drop_plan(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, captured, field, plan, false, 0)
-            if before == svec_len(plan) || requires_manual_consumption(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, captured) {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0910", "owned spawn capture requires Drop for every resource on rejection or cancellation")
-            }
+        affine_drop_plan(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, "(var $env)", plan, false, 0)
+        if svec_len(plan) == 0 || requires_manual_consumption(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0910", "owned spawn capture requires Drop for every resource on rejection or cancellation")
         }
-        if svec_len(plan) > 0 {
-            let release = "FN " + run + "_release void $env:" + kir + "\n" + cgu_helper_annotation(emit_scope) +
-                "EXPR (with_expr void none (block" + affine_drop_body(plan) + "))\nENDFN"
-            let _release = svec_push(closure_table_of(emit_scope).closure_functions, release)
-            body = body + "EXPR (call " + run + "_release (var $env))\n"
-        }
+        let release = "FN " + run + "_release void $env:" + kir + "\n" + cgu_helper_annotation(emit_scope) +
+            "EXPR (with_expr void none (block" + affine_drop_body(plan) + "))\nENDFN"
+        let _release = svec_push(closure_table_of(emit_scope).closure_functions, release)
+        body = body + "EXPR (call " + run + "_release (var $env))\n"
     }
     let _drop = svec_push(closure_table_of(emit_scope).closure_functions, body + "ENDFN")
     emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " (PTR_STORE " + kir + " (call keel_vthread_spawn_permit_storage " + handle + ") (int 0) " + value + ")")

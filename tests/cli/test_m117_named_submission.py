@@ -64,3 +64,39 @@ fn main() {}
 """)
     errors = kova.diagnostics(source)
     assert {error["code"] for error in errors} == {"E0905"}, errors
+
+
+def test_missing_move_reports_only_the_corrective_action(kova):
+    source = PROGRAM.replace("spawn(move admitted)", "spawn(admitted)")
+    errors = kova.diagnostics(kova.source("missing_move.kova", source))
+    assert [error["code"] for error in errors] == ["E0202"], errors
+    assert "move" in errors[0]["message"]
+
+
+def test_reserved_payload_matches_named_captures(kova):
+    source = PROGRAM.replace("try_spawn_permit[Ticket]", "try_spawn_permit[i64]")
+    errors = kova.diagnostics(kova.source("wrong_payload.kova", source))
+    assert [error["code"] for error in errors] == ["E0202"], errors
+    assert "payload" in errors[0]["message"]
+
+
+def test_one_droppable_field_cannot_hide_manual_cleanup(kova):
+    source = kova.source("manual.kova", """
+import std.task.{TaskMgr}
+@unique
+struct Manual { id: i64 }
+impl Manual { fn close(move self) {} }
+@unique
+struct Auto { id: i64 }
+impl Drop for Auto { fn drop(move self) {} }
+struct Pair { a: Auto, b: Manual }
+fn consume(move pair: Pair) { pair.b.close() }
+fn main() {
+    let mgr = TaskMgr.local(1)
+    defer mgr.destroy()
+    let pair = Pair { a: Auto { id: 1 }, b: Manual { id: 2 } }
+    assert(mgr.spawn(move || { consume(move pair) }).is_ok())
+}
+""")
+    errors = kova.diagnostics(source)
+    assert [error["code"] for error in errors] == ["E0910"], errors
