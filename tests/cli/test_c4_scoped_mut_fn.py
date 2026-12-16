@@ -145,10 +145,12 @@ def test_scoped_callback_rejection(kova, source, code):
 
 
 def test_agent_repair(kova):
-    source = kova.source("escape.kova", "struct Holder { callback: fn(mut i64) -> i64 }\n")
+    source = kova.source("escape.kova", "pub struct Holder { callback: fn(mut i64) -> i64 }\n")
     [record], summary = ndjson(kova.run("check", "--format=agent", source, status=1))
     assert record["code"] == "E0943"
-    assert record["loc"].startswith("escape.kova:1:")
+    path, line, col = record["loc"].rsplit(":", 2)
+    assert (kova.directory / path).resolve() == (kova.directory / source).resolve()
+    assert (line, col) == ("1", "31")
     assert "Pass it directly" in record["hint"]
     assert summary["total_errors"] == 1
 
