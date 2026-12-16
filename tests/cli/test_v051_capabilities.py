@@ -162,3 +162,22 @@ fn main() -> i64 {
 }
 """)
     kova.run("run", source, status=42)
+
+
+@pytest.mark.parametrize("parameter,tail,accepted", [
+    ("T: Copy", "T", True),
+    ("T", "T", False),
+    ("T: Copy", "String", False),
+])
+def test_uninstantiated_enum_payloads(kova, parameter, tail, accepted):
+    source = kova.source("payload.kova", f"""
+enum Payload[T] {{ Empty, Pair(i64, T), Other {{ first: i64, second: {tail} }} }}
+fn require[T: Copy](move x: T) -> T {{ return move x }}
+fn relay[{parameter}](move x: Payload[T]) -> Payload[T] {{ return require(move x) }}
+fn main() -> i64 {{ return 42 }}
+""")
+    if accepted:
+        kova.run("check", source)
+    else:
+        diagnostics = kova.diagnostics(source)
+        assert any(d["code"] == "E0913" and "Copy" in d["message"] for d in diagnostics), diagnostics
