@@ -543,7 +543,6 @@ fn record_trait_bounds(input_scope: InputScope, decl_scope: DeclScope, pos: i64,
             let _site = ivec_push(check, pos)
             let _bound = ivec_push(check, parameter + 2)
             let _argument = ivec_push(check, ivec_get(args, i))
-            let _arguments = ivec_push(check, args)
             let _check = ivec_push(impl_index_of(decl_scope).pending_trait_bounds, check)
         }
         i += 1
@@ -583,22 +582,43 @@ fn describe_bound(input_scope: InputScope, decl_scope: DeclScope, name: String, 
     return text + "]"
 }
 
+// When a method binds an associated type to its receiver parameter, check the
+// entire method contract before emitting its body. Otherwise a mismatch in a
+// private helper can mask the actionable diagnostic at the caller.
+fn has_dependent_method_bound(decl_scope: DeclScope, template: i64) -> bool {
+    if ivec_get(template, 5) <= 0 { return false }
+    let bounds = impl_index_of(decl_scope).dependent_method_bounds
+    let mut i = 0
+    while i < ivec_len(bounds) {
+        let pos = ivec_get(bounds, i)
+        if pos > ivec_get(template, 0) && pos < ivec_get(template, 2) { return true }
+        i += 2
+    }
+    return false
+}
+
+fn validate_type_requirement(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, site: i64, start: i64, owner: i64, args: i64) {
+    let saved = cur_pos(frame_scope)
+    set_pos(frame_scope, start)
+    let mut more = true
+    while more {
+        let (name, declared) = parse_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true)
+        let trait_ty = specialize_bound(decl_scope, eval_scope, declared, args)
+        if !satisfies_declared_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, owner) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, site, "E0210", "type " + type_name(input_scope, decl_scope, owner) + " does not implement trait `" + describe_bound(input_scope, decl_scope, name, trait_ty) + "`")
+        }
+        more = consume_kind(input_scope, frame_scope, TOK_PLUS)
+    }
+    set_pos(frame_scope, saved)
+}
+
 fn validate_trait_bounds(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
     let pending = impl_index_of(decl_scope).pending_trait_bounds
     let mut i = 0
     while i < ivec_len(pending) {
         let check = ivec_get(pending, i)
-        let owner = ivec_get(check, 2)
-        set_pos(frame_scope, ivec_get(check, 1))
-        let mut more = true
-        while more {
-            let (name, declared) = parse_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true)
-            let trait_ty = specialize_bound(decl_scope, eval_scope, declared, ivec_get(check, 3))
-            if !satisfies_declared_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, owner) {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(check, 0), "E0210", "type " + type_name(input_scope, decl_scope, owner) + " does not implement trait `" + describe_bound(input_scope, decl_scope, name, trait_ty) + "`")
-            }
-            more = consume_kind(input_scope, frame_scope, TOK_PLUS)
-        }
+        validate_type_requirement(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
+            ivec_get(check, 0), ivec_get(check, 1), ivec_get(check, 2), 0)
         i += 1
     }
 }

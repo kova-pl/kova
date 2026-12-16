@@ -57,3 +57,35 @@ def test_require_output_even_if_unused_by_method_body(kova):
 def test_undeclared_duplicate_or_unsupported_pattern_is_not_a_wildcard(kova, binding):
     path = kova.source("bad.kova", HEADER.replace("Output = B", "Output = " + binding))
     assert "E0883" in {e["code"] for e in kova.diagnostics(path)}
+
+
+def test_mismatch_is_reported_before_instantiating_the_method(kova):
+    program = HEADER + """fn main() -> i64 {
+    let numbers = Store[bool, i64] { tag: true, initial: 0 }
+    let _ = numbers.load(Flag { value: false })
+    return 0
+}
+"""
+    errors = kova.diagnostics(kova.source("bad.kova", program))
+    assert [e["code"] for e in errors] == ["E0210"], errors
+    assert "Job[Output = i64]" in errors[0]["message"]
+    assert "numbers.load" in program.splitlines()[errors[0]["line"] - 1]
+
+
+def test_matching_output_does_not_discharge_send(kova):
+    program = HEADER + """@thread_bound
+struct Local { value: i64 }
+impl Job for Local {
+    type Output = i64
+    fn run(self) -> i64 { return self.value }
+}
+fn main() -> i64 {
+    let numbers = Store[bool, i64] { tag: false, initial: 42 }
+    let _ = numbers.load(Local { value: 42 })
+    return 0
+}
+"""
+    errors = kova.diagnostics(kova.source("local.kova", program))
+    assert [e["code"] for e in errors] == ["E0210"], errors
+    assert "Send" in errors[0]["message"]
+    assert "numbers.load" in program.splitlines()[errors[0]["line"] - 1]
