@@ -81,6 +81,27 @@ class IncrementalNative(unittest.TestCase):
         self.assertEqual(warm, diagnostics(dict(self.env, KEEL_NO_CACHE="1")))
         return warm
 
+    def test_private_edit_can_resolve_language_import_against_cached_definition(self):
+        body = READER.replace("return value()", "return value() + 0")
+        path = self.project("patch", reader=body)
+        env = dict(self.env, KEEL_FRONTEND_CACHE="1", KEEL_CGU_COUNT="4", KEEL_CGU_MODE="per-module")
+
+        def build(expected):
+            output = path / "app"
+            output.unlink(missing_ok=True)
+            run = subprocess.run([KOVA, "build", ".", "--opt=0", "--timings", "--format=json",
+                                  "-o", output], cwd=path, env=env, capture_output=True,
+                                 text=True, timeout=120, check=True)
+            self.assertEqual(subprocess.run([output], cwd=path, env=env, timeout=15).returncode, expected)
+            return json.loads(run.stdout.splitlines()[-1])
+
+        build(41)
+        (path / "src/reader.kova").write_text(body.replace("+ 0", "+ 1"))
+        updated = build(42)
+        self.assertEqual(updated["frontend_patch_hits"], 1, updated)
+        self.assertEqual(updated["frontend_invalidations"], 0, updated)
+        self.assertEqual(updated["cgu_misses"], 1, updated)
+
     def test_generated_cleanup_and_isolate_symbols_are_module_unique(self):
         # Different owners can emit the same local temporary ordinal. Their
         # entry points, captured layouts and release functions remain global.
