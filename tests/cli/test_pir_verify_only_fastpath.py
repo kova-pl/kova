@@ -41,14 +41,16 @@ import stage1.pir.pir_model.{PirError, pir_digest_eq, pir_empty_digest}
 import stage1.pir.pir_printer.{pir_print}
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
 import stage1.pir.pir_verify_scc.{PIR_EFFECT_ALLOC, PirEffectContract}
-import std.collections.{HashSet, Vec}
+import stage1.storage.bytes.{domain_byte_string}
+import stage1.storage.map.{DomainSet}
+import stage1.storage.vec.{DomainVec}
 import std.fs.{OsFs}
 
 fn main() -> i64 {
     let source = "KIR 2\nFN caller i64\nRET (call callee)\nENDFN\nFN callee i64\nRET (int 42)\nENDFN\n"
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
-    let contracts = Vec[PirEffectContract].new()
+    let contracts = DomainVec[PirEffectContract].new()
     defer contracts.drop()
     contracts.push(PirEffectContract { symbol: "callee", roots: PIR_EFFECT_ALLOC })
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
@@ -100,7 +102,9 @@ fn main() -> i64 {
         }
         let fs = OsFs.open(".") catch { return Ok(13) }
         defer fs.destroy()
-        fs.write_bytes_atomic("published.kpir", encoded) catch { return Ok(14) }
+        let mut file_encoded = domain_byte_string(encoded).to_bytes() catch { return Ok(14) }
+        defer file_encoded.drop()
+        fs.write_bytes_atomic("published.kpir", mut file_encoded) catch { return Ok(14) }
         return Ok(0)
     }) catch message { println(message); 15 }
 }
@@ -115,11 +119,12 @@ import stage1.pir.lkp_to_pir.{PirBuildMode, lkp_pir_build_source_with_mode, lkp_
 import stage1.pir.pir_hash.{PIR_MAX_HASH_BYTES, pir_body_size}
 import stage1.pir.pir_model.{PirError}
 import stage1.pir.pir_verify_scc.{PirEffectContract}
-import std.collections.{HashSet, Vec}
+import stage1.storage.map.{DomainSet}
+import stage1.storage.vec.{DomainVec}
 import std.bytes.bytesize.{ByteSize}
 import std.fs.{OsFs}
 
-fn rejected(bodies: LkpBodySource, views: HashSet[String], contracts: Vec[PirEffectContract],
+fn rejected(bodies: LkpBodySource, views: DomainSet[String], contracts: DomainVec[PirEffectContract],
             mode: PirBuildMode) -> bool {
     match lkp_pir_build_source_with_mode(bodies, "oversized.kova", views, contracts, None, mode) {
         Err(message) => { return message == "PIR module publication failed" },
@@ -141,9 +146,9 @@ fn main() -> i64 {
         Err(PirError.TooLarge) => {},
         _ => { return 9 },
     }
-    let views = HashSet[String].create()
+    let views = DomainSet[String].create()
     defer views.drop()
-    let contracts = Vec[PirEffectContract].new()
+    let contracts = DomainVec[PirEffectContract].new()
     defer contracts.drop()
     return lkp_with_body_source[i64](source, None, |bodies: LkpBodySource| -> Result[i64, String] {
         if !rejected(bodies, views, contracts, PirBuildMode.VerifyOnly) { return Ok(3) }
@@ -225,6 +230,6 @@ class PirVerifyOnlyFastpath(CompilerTest):
         binary = self.directory / ("publish.exe" if os.name == "nt" else "publish")
         self.command(self.compiler, "build", source, "-o", binary)
         self.command(binary)
-        # Captured from the publishable path before KOV-1549.
+        # Captured independently from fbb141900, after dependency digests and removal of injected SQL types.
         digest = hashlib.sha256((self.directory / "published.kpir").read_bytes()).hexdigest()
-        self.assertEqual(digest, "9fab9268316416b0c9dfc85309521da48f89acfc6d251ae43ace16852fabfdb3")
+        self.assertEqual(digest, "4e0a8aae53b1db57a2d716b6abea10428d5a771ae8c762a551e1fb89139075ba")
