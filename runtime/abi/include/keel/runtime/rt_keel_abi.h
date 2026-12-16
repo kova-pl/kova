@@ -92,6 +92,8 @@ int64_t keel_vthread_scope_create(int64_t manager, int64_t deadline_ns);
 int64_t keel_vthread_scope_spawn_dispatch(int64_t scope, int64_t entry, int64_t arg);
 void keel_vthread_scope_cancel(int64_t scope);
 int64_t keel_vthread_scope_join(int64_t scope);
+/* Close admission and sample full drain without waiting or dispatching. */
+bool keel_vthread_scope_poll(int64_t scope);
 void keel_vthread_scope_record_error(int64_t scope, int64_t error, bool fail_fast);
 int64_t keel_vthread_scope_join_error(int64_t scope);
 void keel_vthread_scope_destroy(int64_t scope);
