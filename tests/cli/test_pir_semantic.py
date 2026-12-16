@@ -180,3 +180,43 @@ class PirSemanticEvidence(CompilerTest):
         binary = self.directory / ("semantic.exe" if os.name == "nt" else "semantic")
         self.command(self.compiler, "build", source, "-o", binary)
         self.command(binary)
+
+    def test_dyn_erasure_preserves_both_domains(self):
+        code = """import std.mem.{ArenaMgr, ByteSize}
+trait Counter {
+    fn total(self) -> i64
+}
+struct Worker { first: ArenaMgr, second: ArenaMgr }
+impl Counter for Worker {
+    fn total(self) -> i64 {
+        return self.first.limit_bytes() + self.second.limit_bytes()
+    }
+}
+fn bind(a: ArenaMgr, b: ArenaMgr) -> dyn Counter {
+    Worker { first: a, second: b }
+}
+fn main() -> i64 {
+    let a = ArenaMgr.create(ByteSize.b(25))
+    let b = ArenaMgr.create(ByteSize.b(17))
+    let task = bind(a, b)
+    let total = task.total()
+    a.destroy()
+    b.destroy()
+    return total
+}
+"""
+        binary = self.directory / ("dyn.exe" if os.name == "nt" else "dyn")
+        for form in ("tail", "return"):
+            program = code if form == "tail" else code.replace("    Worker {", "    return Worker {")
+            source = self.directory / f"{form}.kova"
+            source.write_text(program, encoding="utf-8")
+            self.command(self.compiler, "build", source, "--verify-llvm", "-o", binary)
+            self.command(binary, status=42)
+            for arena in ("a", "b"):
+                with self.subTest(form=form, retired=arena):
+                    close = f"    {arena}.destroy()\n"
+                    early = program.replace(close, "").replace("    let total", close + "    let total")
+                    source.write_text(early, encoding="utf-8")
+                    diagnostic = self.command(self.compiler, "check", source, read=True, status=1)
+                    self.assertIn("E0707", diagnostic)
+                    self.assertNotIn("E0916", diagnostic)
