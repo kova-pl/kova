@@ -437,6 +437,21 @@ class LayoutTests(unittest.TestCase):
                       "[StringComparer]::Ordinal", "Final archive checksum mismatch"):
             self.assertIn(token, powershell)
 
+    def test_windows_packager_archive_budget_and_size_report(self):
+        script = ROOT / "scripts/package_release.ps1"
+        source = script.read_text()
+        for token in ("else { 80.0 }", "$maxMib -le 0", "$maxMib -gt 80",
+                      "$archiveMib -gt $maxMib", "[SDK Size Report]",
+                      "Sort-Object Length -Descending", "Select-Object -First 10"):
+            self.assertIn(token, source)
+        if shutil.which("pwsh"):
+            result = subprocess.run(
+                ["pwsh", "-NoProfile", "-Command",
+                 "[scriptblock]::Create((Get-Content -LiteralPath ./scripts/package_release.ps1 -Raw)) | Out-Null"],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_workflows_enforce_concurrency_cancellation_and_publish_boundaries(self):
         for wf_name in ("ci.yml", "cpp-loc-guard.yml", "release-smoke.yml", "release.yml"):
             wf_text = (ROOT / ".github/workflows" / wf_name).read_text()
