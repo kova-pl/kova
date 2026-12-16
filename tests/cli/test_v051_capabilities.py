@@ -122,3 +122,43 @@ fn main() -> i64 { let x = "42"; let y = duplicate(x); return 1 }
 """)
     diagnostics = kova.diagnostics(source)
     assert any(d["code"] == "E0210" and "Copy" in d["message"] for d in diagnostics), diagnostics
+
+
+def test_concrete_clone_and_conditional_impl(kova):
+    source = kova.source("generic.kova", """
+struct Box[T] { data: T }
+impl[T: Clone] Box[T] {
+    pub fn clone(self) -> Box[T] { return Box[T] { data: self.data.clone() } }
+}
+fn duplicate[T: Clone](x: T) -> T { return x.clone() }
+fn main() -> i64 {
+    let x = duplicate(Box[String] { data: "ok" })
+    let n = 42
+    if x.data == "ok" { return n.clone() }
+    return 1
+}
+""")
+    kova.run("run", source, status=42)
+
+
+def test_clone_template_preconditions_are_checked(kova):
+    source = probe(kova, """
+struct Box[T] { data: T }
+impl[T: Copy] Box[T] {
+    pub fn clone(self) -> Box[T] { return Box[T] { data: self.data } }
+}
+""", "Box[String]", "Clone")
+    diagnostics = kova.diagnostics(source)
+    assert any(d["code"] == "E0210" and "Clone" in d["message"] for d in diagnostics), diagnostics
+
+
+def test_direct_clone_does_not_replace_declared_method(kova):
+    source = kova.source("concrete.kova", """
+struct A { number: i64 }
+impl A { fn clone(self) -> i64 { return self.number } }
+fn main() -> i64 {
+    let x = A { number: 42 }
+    return x.clone()
+}
+""")
+    kova.run("run", source, status=42)
