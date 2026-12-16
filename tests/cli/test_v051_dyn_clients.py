@@ -222,6 +222,35 @@ class DynClients(unittest.TestCase):
                 self.invoke(*link)
                 self.assertEqual(self.invoke(self.exe, expected=42).stdout.splitlines(), [expected])
 
+    def test_changed_associated_type_invalidates_unchanged_client(self):
+        self.provider.write_text(COMPACT)
+        self.native(["1 40 2"])
+        self.assertGreater(self.native(["1 40 2"])["cgu_hits"], 0)
+        # Keep public names and method order fixed but specialize Item
+        # differently. No cached caller may rely on its old Pair binding.
+        self.provider.write_text(INTERFACE + """
+struct Scalar { value: i64 }
+impl Source for Scalar {
+    type Item = i64;
+    fn read(self, delta: i64) -> Self.Item { return self.value + delta }
+    fn tag(self) -> i64 { return 3 }
+}
+pub fn make() -> dyn Source[Item = i64] {
+    return Scalar { value: 40 }
+}
+""")
+        self.invoke(KOVA, "check", self.provider)
+        self.exe.unlink()
+        for phase in ("check", "build"):
+            options = ("-o", self.exe) if phase == "build" else ()
+            result = self.invoke(KOVA, phase, self.client, *options, expected=1)
+            self.assertIn("E0883", result.stderr)
+            self.assertIn("client.kova", result.stderr)
+            self.assertFalse(self.exe.exists())
+        self.provider.write_text(WIDE)
+        self.native(["2 17 25"])
+        self.assertEqual(self.client.read_text(), CLIENT)
+
     def test_incompatible_method_metadata_rejected_before_codegen(self):
         self.provider.write_text(COMPACT)
         baseline = self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout
