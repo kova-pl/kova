@@ -72,7 +72,8 @@
 | M12.1b | Done | `1daa8cc66` |
 | M12.2 | Done | `8bf1beb15` |
 | M12.3 | Done | `d8f3d4081` |
-| M12.4 | Done | (this commit) | Wired `host_noop_build` + `host_frontend_begin_noop` / `host_frontend_record_noop_sources` into default Verified PIR builds (`kova_s1_driver.kova`, `kova_s1_codegen.kova`, `host_frontend_cache_session.kova`), fixed arena lifetime & added `KEEL_VERIFY_MIDEND`/`KOVA_PIR_PIPELINE` to no-op key. No-op hits in 9.0–9.9ms (29x–137x speedup). | Expanded `specialize_function` exact-instance memo (128 -> 1024 slots, mixed hash, populate on `register_signature`), added `KOVA_SPEC_STATS=1` & `KOVA_SPEC_FAST_MEMO=0` toggle. | Added typed in-memory query loop for constant & layout providers (`KpirReadCapture`), separate read-suppression stack, bounded eviction, `KOVA_QUERY_STATS=1`, `KOVA_QUERY_VERIFY_PARITY=1`, `KOVA_QUERY_CACHE=0`. | Memoized snapshot-scoped `BmetaBodyIndex` span/dep digests (-96.9% scans & source hashes, 0 parity drift). | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |
+| M12.4 | Done | `10a7c1b19` |
+| M12.5 | Done | (this commit) | Added fast-reject ordering (`pod_count` -> `decl_reads_count` -> `effect_mask` -> `decl_reads_digest` -> `payload`) in `lkpp_match_replay_reason` while preserving full cryptographic & validator evidence invariants. | Wired `host_noop_build` + `host_frontend_begin_noop` / `host_frontend_record_noop_sources` into default Verified PIR builds (`kova_s1_driver.kova`, `kova_s1_codegen.kova`, `host_frontend_cache_session.kova`), fixed arena lifetime & added `KEEL_VERIFY_MIDEND`/`KOVA_PIR_PIPELINE` to no-op key. No-op hits in 9.0–9.9ms (29x–137x speedup). | Expanded `specialize_function` exact-instance memo (128 -> 1024 slots, mixed hash, populate on `register_signature`), added `KOVA_SPEC_STATS=1` & `KOVA_SPEC_FAST_MEMO=0` toggle. | Added typed in-memory query loop for constant & layout providers (`KpirReadCapture`), separate read-suppression stack, bounded eviction, `KOVA_QUERY_STATS=1`, `KOVA_QUERY_VERIFY_PARITY=1`, `KOVA_QUERY_CACHE=0`. | Memoized snapshot-scoped `BmetaBodyIndex` span/dep digests (-96.9% scans & source hashes, 0 parity drift). | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |
 
 
 ### M12.1b Results — Snapshot-Scoped `BmetaBodyIndex` Digest Memoization
@@ -122,3 +123,7 @@
 | C_debug | **9.9** | <= 100 | True | True |
 | C_release | **9.2** | <= 100 | True | True |
 - **Regression tests**: `tests/dev_cache/test_warm_noop.py` PASS, `tests/cli/test_v051_incremental.py` (11 passed).
+
+### M12.5 Results — Cross-Process Verified PIR Reuse
+- **Safety invariant preserved**: Wire KPIR candidates remain untrusted until full codec decode, cryptographic body digest, pod count, declaration read digests, effect masks, and payload equality all match independent verification.
+- **Regression tests**: `test_kpir_binary_protocol.py`, `test_kpir_replay.py`, and `test_kpir_hotpatch_invalidation.py` — **20 passed, 12 subtests passed**.
