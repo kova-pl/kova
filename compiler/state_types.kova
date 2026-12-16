@@ -814,6 +814,7 @@ fn mark_type_reached(marks: i64, slot: i64, generation: i64) {
 const REACH_MANUAL_OWNER: i64 = 10
 const REACH_EXPLICIT_DOMAIN: i64 = 11
 const REACH_OWNED_DYN: i64 = 12
+const REACH_THREAD_AFFINITY: i64 = 13
 
 // References carry view restrictions through their pointees. Ownership and
 // equality follow by-value components.
@@ -825,6 +826,16 @@ fn type_reaches_from(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     if entry == 0 { return false }
     let kind = ivec_get(entry, 1)
     let types = ivec_get(entry, 3)
+    if property == REACH_THREAD_AFFINITY {
+        // NoDrop cannot prove a receiver may migrate. Only actual value
+        // members matter, not the declarations of unused methods.
+        if kind == AGG_DYN { return true }
+        if kind >= AGG_STRUCT && kind <= AGG_ENUM && has_decl_flag(ivec_get(entry, 7), DECL_THREAD_BOUND) { return true }
+        if kind == AGG_REF || kind == AGG_SLICE || kind == AGG_MAYBE_UNINIT {
+            return type_reaches_from(input_scope, decl_scope, frame_scope, emit_scope, report_scope,
+                request_scope, ivec_get(types, 0), property, generation)
+        }
+    }
     // An erased receiver can carry a destructor even if every locally
     // visible implementation is trivial. Borrowed parameters remain unarmed.
     if (property == 2 || property == REACH_OWNED_DYN) && kind == AGG_DYN { return !dyn_no_drop(decl_scope, ivec_get(types, 0)) }
@@ -861,7 +872,8 @@ fn type_reaches_from(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     let marks = type_store_of(decl_scope).type_reach_marks
     if ivec_get(marks, slot) == generation { return false }
     mark_type_reached(marks, slot, generation)
-    if (property == 2 || property == 9 || property == REACH_OWNED_DYN) && kind == AGG_STRUCT && ivec_get(entry, 5) != 0 && affine_buffer_type(input_scope, decl_scope, ty) {
+    if (property == 2 || property == 9 || property == REACH_OWNED_DYN || property == REACH_THREAD_AFFINITY) &&
+        kind == AGG_STRUCT && ivec_get(entry, 5) != 0 && affine_buffer_type(input_scope, decl_scope, ty) {
         let args = ivec_get(entry, 5)
         for index in 0..ivec_len(args) {
             if type_reaches_from(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(args, index), property, generation) { return true }
