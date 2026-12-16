@@ -415,6 +415,28 @@ fn generic_explicit_arguments(input_scope: InputScope, decl_scope: DeclScope, fr
     return args
 }
 
+// Resolve Self.Item in the receiver's environment. Without an equality the
+// projection remains rigid: S.Item and T.Item need not be the same type.
+fn generic_method_result(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, owner: i64, result: i64) -> i64 {
+    if aggregate_kind(decl_scope, result) != AGG_TRAIT_PROJECTION { return result }
+    let slot = type_component(decl_scope, result, 1)
+    if slot < 0 { return owner }
+    let contract = type_component(decl_scope, result, 0)
+    let parameter = type_component(decl_scope, owner, 0)
+    let available = generic_definition_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameter)
+    for i in 0..ivec_len(available) {
+        let bound = ivec_get(available, i)
+        if trait_requirement_base(decl_scope, bound) != contract { continue }
+        let concrete = trait_requirement_binding(decl_scope, bound, slot)
+        if concrete >= 0 { return concrete }
+    }
+    let projection = ivec_new()
+    let _contract = ivec_push(projection, contract)
+    let _slot = ivec_push(projection, slot)
+    let _owner = ivec_push(projection, owner)
+    return intern_type(decl_scope, eval_scope, parameter, AGG_TRAIT_PROJECTION, projection)
+}
+
 fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, parameters: i64, variables: i64, locals: DomainVec[GenericBodyBinding], limit: i64, start: i64, end: i64) -> i64 {
     let tokens = token_buffer_of(input_scope)
     let mut pos = start
@@ -521,7 +543,7 @@ fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame
                 let method = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, bound, member)
                 if method < 0 { return -1 }
                 let result = ivec_get(type_component(decl_scope, bound, method), 6)
-                if aggregate_kind(decl_scope, result) != AGG_TRAIT_PROJECTION || type_component(decl_scope, result, 1) >= 0 { ty = result }
+                ty = generic_method_result(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, result)
                 pos = migration_after_pair(tokens, pos, TOK_LPAREN, TOK_RPAREN)
                 if pos < 0 { return -1 }
             } else {
@@ -568,7 +590,8 @@ fn generic_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_
             let previous = ivec_get(args, i)
             if previous < 0 { ivec_set(args, i, found) }
             else if check && found >= 0 && found != previous &&
-                (is_impl_pattern(decl_scope, found) || is_impl_pattern(decl_scope, previous)) {
+                (is_impl_pattern(decl_scope, found) || is_impl_pattern(decl_scope, previous) ||
+                 has_trait_projection(decl_scope, found) || has_trait_projection(decl_scope, previous)) {
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, argument, "E0202", "conflicting generic arguments for `" + token_text(token_buffer_of(input_scope), ivec_get(formals, i)) + "`")
             }
         }
@@ -611,7 +634,7 @@ fn check_generic_definition_call(input_scope: InputScope, decl_scope: DeclScope,
         for index in 0..ivec_len(required) {
             let bound = ivec_get(required, index)
             if bound == -1 || generic_argument_satisfies(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, actual, bound) { continue }
-            let name = if bound < 0 { capability_name(bound) } else { aggregate_base_name(input_scope, decl_scope, bound) }
+            let name = if bound < 0 { capability_name(bound) } else { aggregate_base_name(input_scope, decl_scope, trait_requirement_base(decl_scope, bound)) }
             let owner = if aggregate_kind(decl_scope, actual) == AGG_GENERIC_VAR { token_text(token_buffer_of(input_scope), type_component(decl_scope, actual, 0)) }
                 else if actual < 0 { "unresolved argument" } else { type_name(input_scope, decl_scope, actual) }
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0913", f"generic argument requires bound `{name}` on `{owner}` in call to `{token_text(token_buffer_of(input_scope), pos)}`")

@@ -65,6 +65,25 @@ fn demand[T: Read](value: T) -> i64 { return value.read() }
 fn unused[S: Source](x: S) -> i64 { return demand(x.item()) }
 fn main() -> i64 { return 42 }
 """, None if valid else ("return demand", "E0913.*Read"))
+    for item in ("i64", "String"):
+        yield Case("bound_projection_" + item, """
+trait Source {
+    type Item
+    fn item(self) -> Self.Item
+}
+fn demand[T: Copy](value: T) -> T { return value }
+fn unused[S: Source[Item = """ + item + """]](x: S) { let y = demand(x.item()) }
+fn main() -> i64 { return 42 }
+""", None if item == "i64" else ("demand(x.item())", "E0913.*Copy"))
+    yield Case("projection_identity", """
+trait Source {
+    type Item: Copy
+    fn item(self) -> Self.Item
+}
+fn both[T: Copy](left: T, right: T) -> T { return left }
+fn unused[S: Source, U: Source](x: S, y: U) { let value = both(x.item(), y.item()) }
+fn main() -> i64 { return 42 }
+""", ("both(x.item()", "E0202.*conflicting"))
     yield Case("explicit_mismatch", """
 fn demand[T: Copy](value: T) -> T { return value }
 fn unused[T, U: Copy](x: T) -> U { return demand[U](x) }
