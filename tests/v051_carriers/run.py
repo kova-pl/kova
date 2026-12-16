@@ -33,8 +33,9 @@ class Frame:
     points: list[int] = field(default_factory=list)
 
 
-def analyze(trace, owner, mode, tasks=32):
+def analyze(trace, owner, mode, tasks=32, *, cancel=False):
     """Check every stepped handle, counting only the innermost timer frame once."""
+    points = [1] if cancel else [1, 2] * 4
     active, headers = {}, set()
     tids = set()
     migrations, timers, edges, completed = 0, 0, 0, 0
@@ -77,18 +78,21 @@ def analyze(trace, owner, mode, tasks=32):
             require((frame.state, frame.tid, frame.header, frame.pc) == ("complete", tid, header, pc),
                     ("destroy must follow completion exactly once", index, line, frame))
             if frame.points:
-                require(frame.points == [1, 2] * 4, (index, line, frame))
+                require(frame.points == points, (index, line, frame))
                 timers += 1
             completed += 1
             del active[handle]
             headers.remove(header)
         frame.state, frame.pc, frame.tid = event, pc, tid
-    require(not active and timers == tasks and edges == tasks * 8, (active, timers, edges))
+    require(not active and timers == tasks and edges == tasks * len(points), (active, timers, edges))
     if mode == "local":
         require(tids == {owner}, ("local work left the owner", owner, tids))
     else:
-        require(owner not in tids and len(tids) == int(mode), ("carrier coverage", owner, mode, tids))
-        if int(mode) > 1:
+        require(owner not in tids and len(tids) <= int(mode), ("invalid carrier", owner, mode, tids))
+        # A single canceled timer cannot occupy an entire worker pool.
+        if not cancel:
+            require(len(tids) == int(mode), ("carrier coverage", owner, mode, tids))
+        if not cancel and int(mode) > 1:
             require(migrations, ("no timer frame migrated", mode, tids))
     return dict(owner=owner, carriers=sorted(tids), destroyed_frames=completed,
                 timers=timers, resumes=edges, migrations=migrations, first_migration=first_move)
@@ -104,8 +108,9 @@ def compile_case(compiler, case, opt, folder, env):
                "--verify-llvm", "--emit-llvm", f"--opt={opt}", "-o", binary]
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=env, timeout=240)
     require(result.returncode == 0, (command, result.stderr[-4000:]))
-    if case == "timer":
-        require("@keel_fn_timed.sl.resume(" in result.stdout, "timer did not lower to a stackless frame")
+    frame = {"timer": "timed", "cancel": "parked"}.get(case)
+    if frame:
+        require(f"@keel_fn_{frame}.sl.resume(" in result.stdout, f"no stackless frame for {frame}")
     return binary
 
 
@@ -138,6 +143,7 @@ def main():
         for opt in (0, 2):
             timer = compile_case(compiler, "timer", opt, folder, env)
             drain = compile_case(compiler, "drain", opt, folder, env)
+            cancel = compile_case(compiler, "cancel", opt, folder, env)
             for mode in MODES:
                 proc = execute(timer, env, mode, args.report, trace=True)
                 owner = re.fullmatch(r"owner ([1-9][0-9]*)\ndrained\n", proc.stdout)
@@ -147,7 +153,13 @@ def main():
                 # ordering evidence is independent of the timer trace.
                 ordered = execute(drain, env, mode, args.report)
                 require(tuple(ordered.stdout.splitlines()) == DRAIN, (mode, ordered.stdout))
+                canceled = execute(cancel, env, mode, args.report, trace=True)
+                control = re.fullmatch(r"owner ([1-9][0-9]*)\ncancel requested\ncanceled\ndrained\n",
+                                       canceled.stdout)
+                require(control, (mode, canceled.stdout))
+                cancellation = analyze(canceled.stderr, int(control[1]), mode, tasks=1, cancel=True)
                 run = dict(opt=opt, mode=mode, binary=digest(timer), drain_binary=digest(drain),
+                           cancel_binary=digest(cancel), cancellation=cancellation,
                            drains=ordered.stdout.splitlines(), **evidence)
                 print(json.dumps(run), flush=True)
                 summary["runs"].append(run)
