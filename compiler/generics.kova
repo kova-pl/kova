@@ -3,6 +3,7 @@ package kova_stage1
 import runtime_abi
 import state
 import aggregates
+import capabilities
 import kinds
 import stage1.storage.vec.{DomainVec}
 
@@ -467,6 +468,11 @@ fn generic_expression_type(input_scope: InputScope, decl_scope: DeclScope, frame
             if pos < end && ivec_get(tokens.tok_kinds, pos) == TOK_LPAREN && shape == AGG_GENERIC_VAR {
                 let parameter = type_component(decl_scope, ty, 0)
                 let bound = param_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameter, -1, member)
+                if bound == CAP_BOUND_CLONE && member == "clone" {
+                    pos = migration_after_pair(tokens, pos, TOK_LPAREN, TOK_RPAREN)
+                    if pos < 0 { return -1 }
+                    continue
+                }
                 if bound < 0 { return -1 }
                 let method = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, bound, member)
                 if method < 0 { return -1 }
@@ -535,7 +541,7 @@ fn generic_argument_satisfies(input_scope: InputScope, decl_scope: DeclScope, fr
         let _bound = ivec_push(available, ivec_get(trait_assoc_bounds(decl_scope, type_component(decl_scope, actual, 0)), slot))
         return generic_bound_includes(decl_scope, available, required, ivec_new())
     }
-    return implements_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, required, actual)
+    return satisfies_declared_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, required, actual)
 }
 
 fn check_generic_definition_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, parameters: i64, locals: DomainVec[GenericBodyBinding], callee: i64, pos: i64, open: i64) {
@@ -553,8 +559,8 @@ fn check_generic_definition_call(input_scope: InputScope, decl_scope: DeclScope,
         let required = generic_definition_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, formal)
         for index in 0..ivec_len(required) {
             let bound = ivec_get(required, index)
-            if bound < 0 || generic_argument_satisfies(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, actual, bound) { continue }
-            let name = aggregate_base_name(input_scope, decl_scope, bound)
+            if bound == -1 || generic_argument_satisfies(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, actual, bound) { continue }
+            let name = if bound < 0 { capability_name(bound) } else { aggregate_base_name(input_scope, decl_scope, bound) }
             let owner = if aggregate_kind(decl_scope, actual) == AGG_GENERIC_VAR { token_text(token_buffer_of(input_scope), type_component(decl_scope, actual, 0)) }
                 else if actual < 0 { "unresolved argument" } else { type_name(input_scope, decl_scope, actual) }
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0913", f"generic argument requires bound `{name}` on `{owner}` in call to `{token_text(token_buffer_of(input_scope), pos)}`")
@@ -903,7 +909,8 @@ fn check_generic_definition(input_scope: InputScope, decl_scope: DeclScope, fram
                 let word = token_text(token_buffer_of(input_scope), static_parameter)
                 let code = if bounded_type_parameter(input_scope, static_parameter) { "E0913" } else { "E0201" }
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, i - 1, code, f"type parameter `{word}` requires `{word}.method(...)` through a trait bound")
-            } else if bounded_type_parameter(input_scope, parameter) {
+            } else if bounded_type_parameter(input_scope, parameter) ||
+                (parameter >= 0 && token_text(token_buffer_of(input_scope), i + 1) == "clone") {
                 let member = token_text(token_buffer_of(input_scope), i + 1)
                 let suffix = ivec_get(token_buffer_of(input_scope).tok_kinds, i + 2)
                 if suffix != TOK_LPAREN && suffix != TOK_LBRACKET {
@@ -911,7 +918,8 @@ fn check_generic_definition(input_scope: InputScope, decl_scope: DeclScope, fram
                 } else {
                     let bound = param_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameter, -1, member)
                     if bound == -1 {
-                        report_error_at(input_scope, frame_scope, report_scope, request_scope, i + 1, "E0913", f"method `{member}` is absent from the declared bounds of `{token_text(token_buffer_of(input_scope), parameter)}`")
+                        let detail = if member == "clone" { " (requires Clone or Copy)" } else { "" }
+                        report_error_at(input_scope, frame_scope, report_scope, request_scope, i + 1, "E0913", f"method `{member}` is absent from the declared bounds of `{token_text(token_buffer_of(input_scope), parameter)}`" + detail)
                     }
                     if bound >= 0 {
                         let flags = trait_method_flags(decl_scope, bound, lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, bound, member))
