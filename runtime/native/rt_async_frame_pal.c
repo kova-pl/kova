@@ -6,9 +6,38 @@
 #endif
 #if !defined(__wasm__)
 #include "carrier_heartbeat.h"
+#include "kova_pal_debug_os.h"
+#include <errno.h>
+#include <inttypes.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 
 extern keel_async_slab_t* kova_sl_current_slab(void);
+
+/* Read the process setting once. No scheduler locks or extra frame fields.
+ * The active leaf may belong to a nested child, so emit its header and
+ * suspension point separately from the LLVM handle that is being stepped.
+ * One stdio call keeps each record intact across concurrent carriers. */
+static inline bool frame_trace_enabled(void) {
+    static _Atomic int enabled;
+    int state = atomic_load_explicit(&enabled, memory_order_relaxed);
+    if (!state) {
+        const char* value = getenv("KOVA_FRAME_TRACE");
+        state = value && value[0] == '1' && value[1] == '\0' ? 1 : -1;
+        atomic_store_explicit(&enabled, state, memory_order_relaxed);
+    }
+    return state > 0;
+}
+
+static void frame_trace(const char* event, const void* handle) {
+    int saved = errno;
+    keel_async_frame_hdr_t** slot = keel_async_frame_slot();
+    const keel_async_frame_hdr_t* leaf = slot ? *slot : NULL;
+    fprintf(stderr, "kova-frame event=%s handle=0x%" PRIxPTR " header=0x%" PRIxPTR
+            " pc=%" PRIu32 " tid=%" PRIu64 "\n", event, (uintptr_t)handle, (uintptr_t)leaf,
+            leaf ? leaf->suspend_point : 0, kova_pal_debug_thread_id());
+    errno = saved;
+}
 #endif
 
 #if defined(__wasm__)
@@ -120,15 +149,27 @@ KEEL_WASM_ABI int32_t keel_sl_coro_step(void* handle) {
     void** words = (void**)handle;
     keel_sl_resume_fn_t resume = (keel_sl_resume_fn_t)words[0];
     if (!resume) return 0;
+#if !defined(__wasm__)
+    const bool trace = frame_trace_enabled();
+    if (trace) frame_trace("enter", handle);
+#endif
     resume(handle);
-    return words[0] != NULL;
+    const int32_t pending = words[0] != NULL;
+#if !defined(__wasm__)
+    if (trace) frame_trace(pending ? "pending" : "complete", handle);
+#endif
+    return pending;
 }
 
 KEEL_WASM_ABI void keel_sl_coro_destroy(void* handle) {
     if (!handle) return;
     void** words = (void**)handle;
     keel_sl_destroy_fn_t destroy = (keel_sl_destroy_fn_t)words[1];
-    if (destroy) destroy(handle);
+    if (!destroy) return;
+#if !defined(__wasm__)
+    if (frame_trace_enabled()) frame_trace("destroy", handle);
+#endif
+    destroy(handle);
 }
 
 #if defined(__wasm__) && !defined(KEEL_WASM_MINIMAL)
