@@ -521,6 +521,30 @@ fn sl_can_drive(sched: usize) -> bool {
         !sl_read[bool](sched, S_DRAINING)
 }
 
+// At most one timer delivery or one resume. Keep even a burst of
+// expired timers inside the caller's step budget.
+@export("kova_sl_local_step")
+fn sl_local_step(sched: usize) -> i32 {
+    if sched == 0 { return 0 }
+    if !sl_read[bool](sched, S_LOCAL) || !sl_can_drive(sched) { return -1 }
+    sl_write[bool](sched, S_DRAINING, true)
+    defer sl_write[bool](sched, S_DRAINING, false)
+    sl_lock(sched)
+    let due = unsafe { kova_timer_pop(sl_read[usize](sched, S_TIMERS), keel_monotonic_now_ns()) }
+    if due != 0 {
+        if sl_read[i32](due, T_STATE) == PARKED { sl_ready_push(sched, due) }
+        sl_unlock(sched)
+        return 1
+    }
+    let task = sl_ready_pop(sched)
+    sl_unlock(sched)
+    if task == 0 { return 0 }
+    unsafe { keel_heartbeat_attach() }
+    sl_run(task)
+    unsafe { keel_heartbeat_detach() }
+    return 1
+}
+
 fn sl_local_wait(sched: usize, deadline: u64) -> i32 {
     if !sl_can_drive(sched) { return 0 }
     sl_write[bool](sched, S_DRAINING, true)

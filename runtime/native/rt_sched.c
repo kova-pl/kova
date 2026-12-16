@@ -1596,12 +1596,15 @@ static ready_task_t* local_take(ready_sched_t* sched) {
     return task ? task : local_take_normal(sched);
 }
 
-bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_ns) {
-    if (!manager || !keel_os_thread_is_current(manager->owner) || manager->draining) return false;
+// Single-step mode delivers one deadline or dispatches one ready task.
+// It never parks to await a future event or an outstanding wake callback.
+static int32_t local_drive(keel_local_sched_t* manager, uint64_t deadline_ns, bool single) {
+    bool progressed = false;
+    if (!manager || !keel_os_thread_is_current(manager->owner) || manager->draining) return -1;
     ready_sched_t* sched = &manager->ready;
     keel_machine_ctx_t machine = {0};
     bool converted;
-    if (!keel_stack_enter_thread(&machine, &converted)) return false;
+    if (!keel_stack_enter_thread(&machine, &converted)) return -1;
     manager->draining = true;
     keel_heartbeat_attach();
     keel_os_mutex_lock(&sched->admission.gate);
@@ -1615,9 +1618,12 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
             keel_os_mutex_unlock(&sched->admission.gate);
             keel_deadline_deliver(expired);
             keel_os_mutex_lock(&sched->admission.gate);
+            progressed = true;
+            if (single) break;
             continue;
         }
         ready_task_t* task = local_take(sched);
+        if (!task && single) break;
         if (!task) {
             uint64_t next = keel_deadline_next(&sched->deadlines);
             if (deadline_ns && (!next || deadline_ns < next)) next = deadline_ns;
@@ -1630,15 +1636,25 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
             keel_os_mutex_unlock(&sched->admission.gate);
             dispatch_task(sched, NULL, task, &machine);
             keel_os_mutex_lock(&sched->admission.gate);
+            progressed = true;
+            if (single) break;
         }
     }
     bool idle = sched->admission.stats.active_tasks == 0;
     keel_os_mutex_unlock(&sched->admission.gate);
-    if (idle) idle = ready_sched_wait_wakes(sched, deadline_ns);
+    if (!single && idle) idle = ready_sched_wait_wakes(sched, deadline_ns);
     manager->draining = false;
     keel_heartbeat_detach();
     keel_stack_leave_thread(converted);
-    return idle;
+    return single ? progressed : idle;
+}
+
+bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_ns) {
+    return local_drive(manager, deadline_ns, false) == 1;
+}
+
+int32_t kova_local_sched_step(keel_local_sched_t* manager) {
+    return local_drive(manager, 0, true);
 }
 
 void keel_local_sched_destroy(keel_local_sched_t* sched) {
