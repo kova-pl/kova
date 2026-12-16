@@ -34,9 +34,9 @@ class Frame:
     points: list[int] = field(default_factory=list)
 
 
-def analyze(trace, owner, mode, tasks=32, *, cancel=False):
+def analyze(trace, owner, mode, tasks=32, *, cancel=False, cleanup=False):
     """Check every stepped handle, counting only the innermost timer frame once."""
-    points = [1] if cancel else [1, 2] * 4
+    points = [1, 2] if cleanup else [1] if cancel else [1, 2] * 4
     active, headers = {}, set()
     tids = set()
     migrations, timers, edges, completed = 0, 0, 0, 0
@@ -109,7 +109,7 @@ def compile_case(compiler, case, opt, folder, env):
                "--verify-llvm", "--emit-llvm", f"--opt={opt}", "-o", binary]
     result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, env=env, timeout=240)
     require(result.returncode == 0, (command, result.stderr[-4000:]))
-    frame = {"timer": "timed", "cancel": "parked"}.get(case)
+    frame = {"timer": "timed", "cancel": "parked", "cleanup": "parked"}.get(case)
     if frame:
         require(f"@keel_fn_{frame}.sl.resume(" in result.stdout, f"no stackless frame for {frame}")
     return binary

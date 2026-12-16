@@ -1,0 +1,68 @@
+package carriers.cleanup
+
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
+import std.time.{Deadline}
+import std.process.{env_get}
+
+extern "C" fn keel_io_reactor_create() -> i64
+extern "C" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
+extern "C" fn keel_io_reactor_destroy(reactor: i64)
+extern "C" fn keel_sl_stats_spawned() -> i64
+extern "C" fn kova_pal_debug_thread_id() -> u64
+
+fn parked(reactor: i64, n: i64) {
+    defer {
+        assert_eq(n + 1, 42)
+        println("last read")
+    }
+    defer {
+        println("cleaning")
+        let status = unsafe { keel_io_reactor_sleep_ns(reactor, 10000000) }
+        assert_eq(status, 0)
+        println("cleaned")
+    }
+    let result = unsafe { keel_io_reactor_sleep_ns(reactor, 10000000000) }
+    assert_eq(result, 4)
+    println("canceled")
+}
+
+fn nested(reactor: i64, n: i64) {
+    defer { println("parent cleaned") }
+    parked(reactor, n)
+}
+
+fn main() -> i64 {
+    let mode = env_get("KOVA_TEST_CARRIERS") ?? ""
+    let workers = if mode == "local" { 0 } else if mode == "1" { 1 }
+        else if mode == "2" { 2 } else if mode == "4" { 4 }
+        else if mode == "8" { 8 } else { -1 }
+    if workers < 0 { return 1 }
+    let owner = unsafe { kova_pal_debug_thread_id() }
+    println(f"owner {owner}")
+    let reactor = unsafe { keel_io_reactor_create() }
+    assert(reactor != 0)
+    defer { unsafe { keel_io_reactor_destroy(reactor) } }
+    let manager = if workers == 0 { TaskMgr.local(1) } else { TaskMgr.isolated(workers, 1) }
+    defer manager.destroy()
+    let launcher = TaskMgr.local(1)
+    defer launcher.destroy()
+    let parent = TaskScope.new(launcher, Deadline.none())
+    let n = 41
+    assert(parent.spawn(move || {
+        assert(manager.spawn(move || { nested(reactor, n) }).is_ok())
+    }).is_ok())
+    assert(launcher.join(Deadline.none()))
+    assert(!manager.join(Deadline.at_ns(monotonic_now_ns() + 50000000)))
+    assert_eq(manager.active(), 1)
+    println("cancel requested")
+    parent.cancel()
+    parent.cancel()
+    assert(parent.join().is_err())
+    parent.destroy()
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + 3000000000)))
+    assert_eq(manager.active(), 0)
+    assert_eq(manager.completed(), 1)
+    assert_eq(unsafe { keel_sl_stats_spawned() }, 1)
+    println("drained")
+    return 42
+}
