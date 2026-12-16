@@ -36,7 +36,7 @@ class SubmissionTests(unittest.TestCase):
     def test_ordinary_and_reserved_lifecycle(self):
         source = FIXTURES / "transfer.kova"
         self.assertEqual(self.invoke("run", source).splitlines(), [
-            "drop 1", "drop 2", "drop 3", "drop 4", "permitted defer",
+            "drop 1", "drop 2", "drop 3", "drop 12", "drop 11", "drop 4", "permitted defer",
             "drop 5", "drop 6", "drop 7", "body defer",
             "drop 9", "drop 8", "drop 10",
         ] + [f"race {i}" for i in range(24)])
@@ -58,3 +58,6 @@ class SubmissionTests(unittest.TestCase):
     def test_missing_drop_has_one_diagnostic(self):
         diagnostic = self.invoke("check", FIXTURES / "missing_drop.kova", error="E0910")
         self.assertEqual(diagnostic.count("E0910"), 1, diagnostic)
+
+    def test_direct_move_still_requires_send(self):
+        self.invoke("check", FIXTURES / "not_send.kova", error="E0905")
