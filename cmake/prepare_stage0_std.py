@@ -231,6 +231,7 @@ def seed_compiler_source(name, text):
                       text)
         text = text.replace(".as_slice()", "").replace(".slice_copy(", ".slice_owned(")
         text = text.replace("[]u8", "Bytes").replace("[]String", "Vec[String]").replace("[]ObsEvent", "Vec[ObsEvent]")
+        text = text.replace("(client.exchange)(request)", "(client.exchange)(move request)")
         text = text.replace("bytes[offset + i]", "(bytes.at(offset + i) ?? 0)")
         text = text.replace("bytes[i]", "(bytes.at(i) ?? 0)")
         text = text.replace("rows[offset + i]", "rows.index_get(offset + i)")
@@ -241,6 +242,17 @@ def seed_compiler_source(name, text):
         text = text.replace("    defer names.destroy()\n", "")
         text = text.replace("names.slice_copy(", "names.slice_owned(")
     if name == "host_obs_cli.kova":
+        # Preserve the portable seed's handle exchange. Only the native
+        # compiler borrows the request and its payload through slices.
+        text = text.replace("fn([]u8) -> Option[Bytes]", "fn(Bytes) -> Option[Bytes]")
+        text = text.replace("|wire: []u8| -> Option[Bytes] {",
+                            "|input: Bytes| -> Option[Bytes] {\n        let mut wire = move input")
+        text = text.replace("request: []u8", "mut request: Bytes")
+        text = text.replace("hoc_unix_exchange(unix_path, wire)", "hoc_unix_exchange(unix_path, mut wire)")
+        text = text.replace("request.as_ptr()", "request.as_mut_ptr()").replace("wire.as_ptr()", "wire.as_mut_ptr()")
+        text = text.replace("wire[OBS_WIRE_HEADER_SIZE..wire.len()]",
+                            "wire.slice_owned(OBS_WIRE_HEADER_SIZE, wire.len()) catch { return None }; defer body.destroy()")
+        text = text.replace("exchange(wire.as_slice())", "exchange(move wire)")
         text = text.replace(".slice_copy(", ".slice_owned(")
         # Empty redaction paths remain a slice, built from a fixed array.
         text = text.replace('let paths = Vec[String].new(); defer paths.destroy()', 'let paths = [""]')

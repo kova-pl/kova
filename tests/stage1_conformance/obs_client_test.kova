@@ -14,6 +14,26 @@ fn obs_test_bytes(size: i64) -> Bytes {
 fn obs_test_put(mut bytes: Bytes, at: i64, width: i64, value: u64) {
     assert_msg(obs_write_le(mut bytes, at, width, value), "fixture write")
 }
+fn obs_test_exchange() {
+    let mut auth = obs_test_bytes(64)
+    let exchange: fn([]u8) -> Option[Bytes] = |wire: []u8| -> Option[Bytes] {
+        // Reject the first request. Echo the second into an independent owner.
+        if obs_read_le(wire, 16, 8) == 1 { return None }
+        let mut reply = Bytes.try_with_capacity(wire.len()) catch { return None }
+        reply.append_bytes(wire) catch { return None }
+        return Some(move reply)
+    }
+    let Some(move owner) = obs_client(mut auth, exchange, || -> u64 { return 0 }, |_s: String| -> bool { return true }) else {
+        assert_msg(false, "create client"); return
+    }
+    let mut client = move owner
+    defer obs_client_destroy(move client)
+    let mut args = obs_test_bytes(3)
+    assert_msg(obs_client_call(mut client, 5, mut args).is_none(), "failed exchange")
+    let Some(move reply) = obs_client_call(mut client, 5, mut args) else { assert_msg(false, "echo reply"); return }
+    assert_eq(reply.request_id, 2)
+    assert_eq(reply.payload.len(), 3)
+}
 fn obs_test_wire() {
     let mut payload = Bytes.from_str("abc") catch { assert_msg(false, "payload"); return }
     let mut frame = ObsFrame { opcode: 5, flags: 0x80000400, request_id: 18446744073709551615, status: OBS_PARTIAL, payload: move payload }
@@ -157,6 +177,7 @@ fn obs_test_scope(test: fn() -> void) {
     with (mem: arena) { test() }
 }
 fn main() -> i64 {
+    obs_test_scope(obs_test_exchange)
     obs_test_scope(obs_test_wire); obs_test_scope(obs_test_agent); obs_test_scope(obs_test_pages); obs_test_scope(obs_test_backpressure)
     return 0
 }

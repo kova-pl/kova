@@ -9,6 +9,7 @@ import build_cas
 import build_dag
 import obs_agent_stream
 import obs_client
+import obs_protocol.{OBS_WIRE_HEADER_SIZE, decode_obs_stub_header}
 import obs_mtls
 import std.bytes.{Bytes}
 import std.collections.{Vec}
@@ -24,25 +25,30 @@ extern "C" fn keel_rt_host_unlink(path: String) -> i32
 
 // Keep the wire owner exclusively borrowed for this synchronous transfer.
 // The caller sets the initialized length before reading a reply.
-fn hoc_wire_transfer(fd: i32, mut wire: Bytes, start: i64, end: i64, writing: bool, deadline: u64) -> bool {
+fn hoc_wire_receive(fd: i32, mut wire: Bytes, start: i64, end: i64, deadline: u64) -> bool {
     if start < 0 || start > end || end > wire.len() { return false }
     if start == end { return true }
     let data = unsafe { ptr.from_addr[*mut u8](builtin.addr(wire.as_mut_ptr()) + builtin.lossy_to[usize](start)) }
-    return unsafe { keel_rt_host_unix_transfer(fd, data, end - start, if writing { 1 } else { 0 }, deadline) } == 0
+    return unsafe { keel_rt_host_unix_transfer(fd, data, end - start, 0, deadline) } == 0
 }
 
-fn hoc_unix_exchange(path: String, mut request: Bytes) -> Option[Bytes] {
+fn hoc_unix_exchange(path: String, request: []u8) -> Option[Bytes] {
     if !obs_mtls_c_text(path) { return None }
     let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 2000000000
     let fd = unsafe { keel_rt_host_unix_connect(path, deadline) }
     if fd < 0 { return None }
     defer { let _closed = unsafe { keel_rt_host_close(fd) } }
-    let length = request.len()
-    if !hoc_wire_transfer(fd, mut request, 0, length, true, deadline) { return None }
+    // The shared transfer ABI takes a mutable pointer. In write mode the
+    // host reads the borrowed request synchronously and never retains it.
+    let sent = unsafe {
+        let data = ptr.from_addr[*mut u8](builtin.addr(request.as_ptr()))
+        keel_rt_host_unix_transfer(fd, data, request.len(), 1, deadline)
+    }
+    if sent != 0 { return None }
     let mut reply = Bytes.try_with_capacity(32 + OBS_MAX_PAYLOAD) catch { return None }; reply.set_len(32)
-    if !hoc_wire_transfer(fd, mut reply, 0, 32, false, deadline) { reply.drop(); return None }
+    if !hoc_wire_receive(fd, mut reply, 0, 32, deadline) { reply.drop(); return None }
     let size = builtin.lossy_to[i64](obs_read_le(reply.as_slice(), 8, 4)); if size > OBS_MAX_PAYLOAD { reply.drop(); return None }; reply.set_len(32 + size)
-    if !hoc_wire_transfer(fd, mut reply, 32, 32 + size, false, deadline) { reply.drop(); return None }
+    if !hoc_wire_receive(fd, mut reply, 32, 32 + size, deadline) { reply.drop(); return None }
     let Some(move frame) = obs_decode_frame(mut reply) else { reply.drop(); return None }; frame.payload.drop()
     return Some(move reply)
 }
@@ -364,23 +370,25 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         if hoc_split(path, 58) >= 0 { return Err("unsupported observability target scheme") }
         unix_path = path; audit_default = path + ".audit"
     }
-    let exchange: fn(Bytes) -> Option[Bytes] = move |input: Bytes| -> Option[Bytes] {
-        let mut wire = move input
-        if !tls { return hoc_unix_exchange(unix_path, mut wire) }
-        let Some(move request) = obs_decode_frame(mut wire) else { return None }; defer request.payload.drop()
+    let exchange: fn([]u8) -> Option[Bytes] = move |wire: []u8| -> Option[Bytes] {
+        if !tls { return hoc_unix_exchange(unix_path, wire) }
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(wire.as_ptr())) }
+        let Some(request) = decode_obs_stub_header(address, wire.len()) else { return None }
+        let body = wire[OBS_WIRE_HEADER_SIZE..wire.len()]
+        // Finish reading the borrowed frame before the first suspension.
+        let mut payload = Bytes.try_with_capacity(body.len() + 256) catch { return None }
+        if instance != "" {
+            payload.push_byte(builtin.lossy_to[u8](str_len(instance))) catch { return None }
+            payload.append_str(instance) catch { return None }
+        }
+        payload.append_bytes(body) catch { return None }
+        let mut outbound = ObsFrame { opcode: request.opcode, flags: request.flags | (if instance == "" { 0 } else { 1 }), request_id: request.request_id, status: request.status, payload: move payload }
         let sent = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }); let deadline = sent + 3000000000
         let fd = hoc_connect(host, port, deadline)
         if fd < 0 { obs_mtls_debug_status("TCP connect", fd); return None }
         let mut session = obs_mtls_connect_fd(fd, host, config, deadline) catch {
             obs_mtls_debug("could not establish TLS session"); return None
         }; defer obs_mtls_session_destroy(mut session)
-        let mut payload = Bytes.try_with_capacity(request.payload.len() + 256) catch { return None }
-        if instance != "" {
-            payload.push_byte(builtin.lossy_to[u8](str_len(instance))) catch { return None }
-            payload.append_str(instance) catch { return None }
-        }
-        payload.append_bytes(request.payload.as_slice()) catch { return None }
-        let mut outbound = ObsFrame { opcode: request.opcode, flags: request.flags | (if instance == "" { 0 } else { 1 }), request_id: request.request_id, status: request.status, payload: move payload }
         obs_mtls_send(mut session, mut outbound, deadline) catch {
             obs_mtls_debug("could not send request frame"); return None
         }
@@ -405,7 +413,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         let _budget = obs_write_le(mut empty, 0, 8, builtin.lossy_to[u64](budget))
         let mut frame = ObsFrame { opcode: 2, flags: 2, request_id: 1, status: OBS_OK, payload: move empty }
         let Some(move wire) = obs_encode_frame(mut frame) else { return Err("cannot encode catalog request") }
-        let Some(move raw_owner) = exchange(move wire) else { return Err("cannot read observability catalog") }
+        let Some(move raw_owner) = exchange(wire.as_slice()) else { return Err("cannot read observability catalog") }
         let mut raw = move raw_owner; defer raw.drop()
         let Some(move reply) = obs_decode_frame(mut raw) else { return Err("invalid catalog reply") }; defer reply.payload.drop()
         if reply.flags != 0 { return Err("invalid catalog flags") }
@@ -422,7 +430,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         let mut empty = Bytes.try_with_capacity(0) catch { return Err("out of memory") }
         let mut frame = ObsFrame { opcode: 1, flags: 0, request_id: 1, status: OBS_OK, payload: move empty }
         let Some(move wire) = obs_encode_frame(mut frame) else { return Err("cannot encode manifest request") }
-        let Some(move raw_owner) = exchange(move wire) else { return Err("cannot read observability instance build ID") }
+        let Some(move raw_owner) = exchange(wire.as_slice()) else { return Err("cannot read observability instance build ID") }
         let mut raw = move raw_owner; defer raw.drop()
         let Some(move reply) = obs_decode_frame(mut raw) else { return Err("invalid manifest reply") }; defer reply.payload.drop()
         if reply.opcode != 1 || reply.request_id != 1 || reply.flags != 0 || reply.status != OBS_OK || reply.payload.len() != 256 { return Err("invalid manifest reply") }
