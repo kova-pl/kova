@@ -1,0 +1,316 @@
+//! Projection, construction and invocation facts come from the resolved
+//! frontend operations. Rendered labels are transient expression keys only.
+package kova_stage1
+
+import runtime_abi
+import state
+import domain_facts
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.hir_facts.domain_sources.{
+    DomainOrigin, domain_column, domain_rows, domain_seed, domain_transfer,
+    domain_substitute, domain_solve,
+}
+
+fn domain_active(frame_scope: FrameScope) -> Option[DomainBody] {
+    let p = escape_summary_of(frame_scope).domains
+    if p.bodies.is_empty() { return None }
+    let graph = move_graph_of(frame_scope).move_flow
+    let index = p.graphs.get(graph) ?? { return None }
+    return Some(p.bodies.index_get(index))
+}
+
+fn domain_start(frame_scope: FrameScope) -> DomainBody {
+    if let Some(body) = domain_active(frame_scope) { return body }
+    let p = escape_summary_of(frame_scope).domains
+    let graph = move_graph_of(frame_scope).move_flow
+    let body = DomainBody { graph: graph, returned: domain_column(p.relations), destroyed: domain_column(p.relations),
+        expressions: DomainMap[String, i64].new(), locals: DomainVec[String].new(),
+        accesses: DomainVec[DomainEvent].new() }
+    let slot = p.bodies.len()
+    let _graph = p.graphs.insert(graph, slot)
+    let owner = body_frame_of(frame_scope).suspend_scope
+    if owner >= 0 { let _function = p.functions.insert(owner, slot) }
+    p.bodies.push(body)
+    return body
+}
+
+fn domain_parameters(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
+                      emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
+                      params: i64) {
+    if diagnostic_scope_of(report_scope).suppress_diagnostics != 0 { return }
+    for i in 0..ivec_len(params) {
+        let ty = ivec_get(params, i)
+        if ty < first_aggregate_type() ||
+            !type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, REACH_EXPLICIT_DOMAIN, 0) { continue }
+        let body = domain_start(frame_scope)
+        let key = var_kir_value(frame_scope, i)
+        let _source = body.expressions.insert(key, domain_seed(escape_summary_of(frame_scope).domains.relations, -1 - i))
+        body.locals.push(key)
+    }
+}
+
+// Unmodelled wrappers (including erasure) must not imply independence.
+// Keep all retained locals, without claiming a particular field projection.
+fn domain_value(p: DomainProgram, body: DomainBody, value: String, pos: i64) -> i64 {
+    if let Some(id) = body.expressions.get(value) { return id }
+    let mut column = -1
+    for i in 0..body.locals.len() {
+        let key = body.locals.index_get(i)
+        if contains_expression(value, key) {
+            let actual = body.expressions.get(key) ?? { continue }
+            if column < 0 { column = domain_column(p.relations) }
+            domain_transfer(p.relations, actual, column, "", "", true, pos)
+        }
+    }
+    return column
+}
+
+fn domain_bind(frame_scope: FrameScope, name: String, value: String, pos: i64, ty: i64, assignment: bool) {
+    if ty < first_aggregate_type() && ty != TY_STRING { return }
+    let Some(body) = domain_active(frame_scope) else { return }
+    let p = escape_summary_of(frame_scope).domains
+    let source = domain_value(p, body, value, pos)
+    if source < 0 {
+        if !assignment { let _stale = body.expressions.remove_entry(name) }
+        return
+    }
+    let target = domain_column(p.relations)
+    if assignment {
+        if let Some(previous) = body.expressions.get(name) {
+            domain_transfer(p.relations, previous, target, "", "", false, pos)
+        }
+    }
+    domain_transfer(p.relations, source, target, "", "", false, pos)
+    let _local = body.expressions.insert(name, target)
+    body.locals.push(name)
+}
+
+fn domain_access(body: DomainBody, value: i64, pos: i64, destroy: bool) {
+    if value < 0 || body.graph == 0 { return }
+    let node = ivec_get(body.graph, 3)
+    if node < 0 { return }
+    body.accesses.push(DomainEvent { value: value, pos: pos, node: node, destroy: destroy })
+}
+
+fn domain_read(frame_scope: FrameScope, binding: i64, pos: i64) {
+    let Some(body) = domain_active(frame_scope) else { return }
+    if let Some(value) = body.expressions.get(var_kir_value(frame_scope, binding)) {
+        domain_access(body, value, pos, false)
+    }
+}
+
+fn domain_project(frame_scope: FrameScope, base: String, field: String, rendered: String) {
+    let Some(body) = domain_active(frame_scope) else { return }
+    let Some(source) = body.expressions.get(base) else { return }
+    let p = escape_summary_of(frame_scope).domains
+    let projected = domain_column(p.relations)
+    domain_transfer(p.relations, source, projected, field + ".", "", false, cur_pos(frame_scope) - 1)
+    let _expr = body.expressions.insert(rendered, projected)
+    // Narrow only the immediately preceding read of this base. Another
+    // projection on a later expression cannot discharge an earlier access.
+    if let Some(last) = body.accesses.last() {
+        if !last.destroy && last.value == source && last.node == ivec_get(body.graph, 3) {
+            let _narrowed = body.accesses.set(body.accesses.len() - 1,
+                DomainEvent { value: projected, node: last.node, pos: last.pos, destroy: false })
+        }
+    }
+}
+
+fn domain_construct(frame_scope: FrameScope, rendered: String, fields: i64, values: i64, first: i64, count: i64) {
+    let Some(body) = domain_active(frame_scope) else { return }
+    let p = escape_summary_of(frame_scope).domains
+    let target = domain_column(p.relations)
+    let pos = cur_pos(frame_scope) - 1
+    for i in 0..count {
+        let source = domain_value(p, body, svec_get(values, first + i), pos)
+        if source >= 0 {
+            let field = if fields == 0 { "" } else { svec_get(fields, i) + "." }
+            domain_transfer(p.relations, source, target, "", field, fields == 0, pos)
+        }
+    }
+    let _expr = body.expressions.insert(rendered, target)
+}
+
+fn domain_return(frame_scope: FrameScope, value: String, pos: i64, ty: i64) {
+    if ty < first_aggregate_type() && ty != TY_STRING { return }
+    let Some(body) = domain_active(frame_scope) else { return }
+    let p = escape_summary_of(frame_scope).domains
+    let source = domain_value(p, body, value, pos)
+    if source >= 0 { domain_transfer(p.relations, source, body.returned, "", "", false, pos) }
+}
+
+fn domain_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
+               emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
+               id: i64, pos: i64, target: String, rendered: String, values: i64) {
+    if move_graph_of(frame_scope).move_flow == 0 || diagnostic_scope_of(report_scope).suppress_diagnostics != 0 { return }
+    let ty = get_last_ty(body_frame_of(frame_scope))
+    let manager = is_arena_manager(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    let p = escape_summary_of(frame_scope).domains
+    if manager && (target == method_name(input_scope, decl_scope, ty, "create") ||
+        target == method_name(input_scope, decl_scope, ty, "new") || target == method_name(input_scope, decl_scope, ty, "default")) {
+        let body = domain_start(frame_scope)
+        let _fresh = body.expressions.insert(rendered, domain_seed(p.relations, pos))
+        return
+    }
+    if manager { let _body = domain_start(frame_scope) }
+    let Some(body) = domain_active(frame_scope) else { return }
+    let actuals = DomainVec[i64].new()
+    let mut found = false
+    for i in 0..svec_len(values) {
+        let value = domain_value(p, body, svec_get(values, i), pos)
+        actuals.push(value)
+        if value >= 0 { found = true }
+    }
+    if !found && !manager { actuals.drop(); return }
+    if id >= 0 && actuals.len() == 1 && ivec_len(fn_param_types(decl_scope, id)) == 1 {
+        let receiver = ivec_get(fn_param_types(decl_scope, id), 0)
+        if is_arena_manager(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, receiver) &&
+            target == method_name(input_scope, decl_scope, receiver, "destroy") {
+            let source = actuals.index_get(0)
+            if source >= 0 {
+                domain_access(body, source, pos, true)
+                domain_transfer(p.relations, source, body.destroyed, "", "", false, pos)
+            }
+            actuals.drop()
+            return
+        }
+    }
+    let result = domain_column(p.relations)
+    let destroyed = domain_column(p.relations)
+    let retains = ty >= first_aggregate_type() || ty == TY_STRING
+    let declared = if id < 0 { -1 } else { ivec_get(decl_table_of(decl_scope).fn_positions, id) }
+    let opaque = retains && arena_storage_type(input_scope, decl_scope, ty) &&
+        (declared < 0 || str_starts_with(package_name(input_scope, declared), "std."))
+    if retains { let _expr = body.expressions.insert(rendered, result) }
+    domain_access(body, destroyed, pos, true)
+    domain_transfer(p.relations, destroyed, body.destroyed, "", "", false, pos)
+    p.calls.push(DomainCall { callee: id, pos: pos, actuals: actuals, result: result, destroyed: destroyed,
+        retains: retains, opaque: opaque })
+}
+
+fn domain_link(p: DomainProgram) {
+    for i in 0..p.calls.len() {
+        let call = p.calls.index_get(i)
+        let callee = p.functions.get(call.callee) ?? -1
+        if callee >= 0 && call.retains && !call.opaque {
+            let summary = p.bodies.index_get(callee).returned
+            domain_substitute(p.relations, summary, -1, summary, call.result, call.pos)
+        }
+        for j in 0..call.actuals.len() {
+            let actual = call.actuals.index_get(j)
+            if actual < 0 { continue }
+            if callee >= 0 {
+                let callee_body = p.bodies.index_get(callee)
+                domain_substitute(p.relations, callee_body.destroyed, j, actual, call.destroyed, call.pos)
+                if call.retains && !call.opaque {
+                    domain_substitute(p.relations, callee_body.returned, j, actual, call.result, call.pos)
+                }
+            }
+            if call.retains && (callee < 0 || call.opaque) {
+                domain_transfer(p.relations, actual, call.result, "", "", true, call.pos)
+            }
+        }
+    }
+}
+
+fn domain_return_origins(frame_scope: FrameScope, id: i64) -> Option[DomainVec[DomainOrigin]] {
+    let p = escape_summary_of(frame_scope).domains
+    if p.verified.is_empty() { return None }
+    let index = p.functions.get(id) ?? { return None }
+    return Some(domain_rows(p.relations, p.bodies.index_get(index).returned))
+}
+
+fn validate_domain_sources(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
+    let p = escape_summary_of(frame_scope).domains
+    domain_link(p)
+    if let Some(pos) = domain_solve(p.relations) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0707",
+            "cannot prove field domain independence within the recursive projection budget")
+        return
+    }
+    for i in 0..p.bodies.len() {
+        validate_domain_retirements(input_scope, frame_scope, report_scope, request_scope, p, p.bodies.index_get(i))
+    }
+    if error_count(report_scope) == 0 { p.verified.push(true) }
+}
+
+// A defer body is detached from its invocations in the source CFG. Enter
+// each invocation, then resume through its continuation. Multiple callers
+// conservatively contribute all continuations at a shared cleanup exit.
+fn domain_follow(graph: i64, source: i64, queue: i64) {
+    let nodes = ivec_get(graph, 0)
+    let edges = ivec_get(graph, 1)
+    let node = ivec_get(nodes, source)
+    let mut edge = ivec_get(node, 3)
+    while edge != 0 {
+        let _next = ivec_push(queue, ivec_get(edges, edge - 1))
+        edge = ivec_get(edges, edge)
+    }
+}
+
+fn domain_reachable(body: DomainBody, start: i64) -> i64 {
+    let nodes = ivec_get(body.graph, 0)
+    let queue = ivec_new()
+    let seen = ivec_new()
+    for i in 0..ivec_len(nodes) { let _flag = ivec_push(seen, 0) }
+    let _start = ivec_push(queue, start)
+    let mut cursor = 0
+    while cursor < ivec_len(queue) {
+        let current = ivec_get(queue, cursor)
+        cursor += 1
+        if ivec_get(seen, current) != 0 { continue }
+        ivec_set(seen, current, 1)
+        let node = ivec_get(nodes, current)
+        let op = ivec_get(node, 0)
+        if op == 5 || op == 12 {
+            let _entry = ivec_push(queue, ivec_get(ivec_get(node, 1), 0))
+        }
+        if op != 5 { domain_follow(body.graph, current, queue) }
+        if ivec_get(node, 3) != 0 { continue }
+        for i in 0..ivec_len(nodes) {
+            let call = ivec_get(nodes, i)
+            let kind = ivec_get(call, 0)
+            if (kind == 5 || kind == 12) && ivec_get(ivec_get(call, 1), 1) == current {
+                domain_follow(body.graph, i, queue)
+            }
+        }
+    }
+    return seen
+}
+
+fn domain_overlaps(p: DomainProgram, retired: i64, accessed: i64) -> bool {
+    let kills = domain_rows(p.relations, retired)
+    let uses = domain_rows(p.relations, accessed)
+    for k in 0..kills.len() {
+        let left = kills.index_get(k)
+        for r in 0..uses.len() {
+            let right = uses.index_get(r)
+            if left.input == right.input && (str_starts_with(left.projection, right.projection) ||
+                str_starts_with(right.projection, left.projection)) { return true }
+        }
+    }
+    return false
+}
+
+fn validate_domain_retirements(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope,
+                               request_scope: RequestScope, p: DomainProgram, body: DomainBody) {
+    if domain_rows(p.relations, body.destroyed).is_empty() { return }
+    let entry = domain_reachable(body, 0)
+    for i in 0..body.accesses.len() {
+        let kill = body.accesses.index_get(i)
+        if !kill.destroy || domain_rows(p.relations, kill.value).is_empty() ||
+            ivec_get(entry, kill.node) == 0 { continue }
+        let reached = domain_reachable(body, kill.node)
+        for j in 0..body.accesses.len() {
+            let read = body.accesses.index_get(j)
+            if read.destroy || ivec_get(reached, read.node) == 0 || (read.node == kill.node && j <= i) { continue }
+            if domain_overlaps(p, kill.value, read.value) {
+                report_error_at_with_trace(input_scope, frame_scope, report_scope, request_scope, read.pos, "E0707",
+                    "value may still depend on a destroyed ArenaMgr; move its last use before destroy()",
+                    "arena retired at line " + i64_text(token_line(token_buffer_of(input_scope), kill.pos)))
+                break
+            }
+        }
+    }
+}

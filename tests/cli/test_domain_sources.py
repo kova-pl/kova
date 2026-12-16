@@ -1,0 +1,133 @@
+"""M4 explicit domain forwarding on the default frontend and generated code."""
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
+
+# kova-proto/examples/manager_forwarding.kova through synchronous release.
+SWAP = """import std.mem.{ArenaMgr, ByteSize}
+import std.collections.{Vec}
+
+struct Pair[T] { first: T, second: T }
+
+fn swap[T](move p: Pair[T]) -> Pair[T] {
+    return Pair[T]{first: move p.second, second: move p.first}
+}
+
+fn relay[T](move p: Pair[T], again: bool) -> Pair[T] {
+    if again { return relay(move p, false) }
+    return swap(move p)
+}
+
+fn main() -> i64 {
+    let left = ArenaMgr.create(ByteSize.b(4096))
+    let right = ArenaMgr.create(ByteSize.b(4096))
+    let mut a = Vec[i64].new_in(left)
+    let mut b = Vec[i64].new_in(right)
+    a.push(17)
+    b.push(42)
+    let values = Pair[Vec[i64]]{first: move a, second: move b}
+    let result = relay(move values, true)
+    let used = move result.second
+    assert_eq(used[0], 17)
+    used.drop()
+    left.destroy()
+    let kept = move result.first
+    let n = kept[0]
+    kept.drop()
+    right.destroy()
+    return n
+}
+"""
+
+HEADER = "import std.mem.{ArenaMgr, ByteSize}\n"
+
+
+def main(code, decl=""):
+    return HEADER + decl + """
+fn main() -> i64 {
+    let a = ArenaMgr.create(ByteSize.b(4096))
+    let b = ArenaMgr.create(ByteSize.b(4096))
+    """ + code + "\n}\n"
+
+
+class DomainSourceTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.source = Path(temp.name) / "main.kova"
+        self.binary = Path(temp.name) / "probe"
+
+    def invoke(self, text, mode, *options):
+        self.source.write_text(text)
+        return subprocess.run(
+            [KOVA, mode, self.source, *options], cwd=self.source.parent,
+            capture_output=True, text=True, timeout=180,
+            env=dict(os.environ, KEEL_SOURCE_ROOT=str(ROOT), KEEL_STD_DIR=str(ROOT / "std"),
+                     KOVA_STD_DIR=str(ROOT / "std"), KEEL_FRONTEND_CACHE="0"),
+        )
+
+    def rejected(self, text, use):
+        result = self.invoke(text, "check", "--format=json")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
+        self.assertTrue(diagnostics)
+        self.assertEqual({d["code"] for d in diagnostics}, {"E0707"}, diagnostics)
+        self.assertTrue(any(use in text.splitlines()[d["line"] - 1] for d in diagnostics), diagnostics)
+        self.assertIn("destroyed ArenaMgr", diagnostics[0]["message"])
+
+    def test_swap_and_recursive_relay(self):
+        for opt in (0, 2):
+            with self.subTest(opt=opt):
+                result = self.invoke(SWAP, "build", f"--opt={opt}", "-o", self.binary)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                run = subprocess.run([self.binary], timeout=15)
+                self.assertEqual(run.returncode, 42)
+        wrong = SWAP.replace("left.destroy()", "right.destroy()").replace(
+            "kept.drop()\n    right.destroy()", "kept.drop()\n    left.destroy()"
+        )
+        self.rejected(wrong, "let kept")
+        blocked = self.invoke(wrong, "build", "-o", self.source.parent / "blocked")
+        self.assertEqual(blocked.returncode, 1)
+        self.assertIn("E0707", blocked.stdout + blocked.stderr)
+        self.assertFalse((self.source.parent / "blocked").exists())
+
+    def test_branch_join_and_cross_function_release(self):
+        choose = """fn choose(a: ArenaMgr, b: ArenaMgr, flag: bool) -> ArenaMgr {
+    if flag { return a }
+    return b
+}
+"""
+        for arena in ("a", "b"):
+            with self.subTest(arena=arena):
+                self.rejected(main("let selected = choose(a, b, true)\n    " + arena +
+                                   ".destroy()\n    return selected.limit_bytes()", choose), "return selected")
+        self.rejected(main("retire(a)\n    return a.limit_bytes()",
+                           "fn retire(owner: ArenaMgr) { owner.destroy() }"), "return a.")
+
+    def test_defer_and_disjoint_control_flow(self):
+        self.rejected(main("defer { let _ = a.limit_bytes() }\n    a.destroy()\n    return 42"), "defer")
+        for code in ("defer a.destroy()\n    return a.limit_bytes()",
+                     "if a.limit_bytes() == 42 { a.destroy(); return 42 }\n    return a.limit_bytes()"):
+            result = self.invoke(main(code), "check")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_erasure_and_capture(self):
+        dyn = """trait Reader { fn read(self) -> i64 }
+struct Source { arena: ArenaMgr }
+impl Reader for Source { fn read(self) -> i64 { return self.arena.limit_bytes() } }
+"""
+        self.rejected(main("let f: dyn Reader = Source{arena: a}\n    a.destroy()\n    return f.read()", dyn),
+                      "return f.")
+        self.rejected(main("let f = || a.limit_bytes()\n    a.destroy()\n    return f()"), "return f()")
+        self.rejected(main("a.destroy()\n    let f = || a.limit_bytes()\n    return f()"), "let f")
+
+
+if __name__ == "__main__":
+    unittest.main()

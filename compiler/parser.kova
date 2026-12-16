@@ -1,5 +1,7 @@
 package kova_stage1
 
+import domain_flow
+
 import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import parser_atomic
 import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol}
@@ -476,6 +478,7 @@ fn parse_named_primary(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     }
     record_closure_capture(closure_frame_of(frame_scope), var_id)
     flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_id, 1, pos)
+    domain_read(frame_scope, var_id, pos)
     let sensitivity = ivec_get(local_table_of(frame_scope).var_sensitive, var_id)
     if sensitivity != 0 { mark_sensitive_expression(frame_scope) }
     if sensitivity > 0 { remember_sensitive_tuple(frame_scope, pos, sensitivity) }
@@ -1567,6 +1570,7 @@ fn parse_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
         check_scoped_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, binding)
         record_closure_capture(closure_frame_of(frame_scope), binding)
         flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 1, pos)
+        domain_read(frame_scope, binding, pos)
         record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(local_table_of(frame_scope).var_positions, binding), name, "local", var_type(local_table_of(frame_scope), binding))
         let ty = var_type(local_table_of(frame_scope), binding)
         return parse_indirect_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, hir_frontend_binding(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, ty))
@@ -2255,6 +2259,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         let _type: i64 = ivec_push(shape, ty)
         record_closure_capture(closure_frame_of(frame_scope), binding)
         flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 1, pos)
+        domain_read(frame_scope, binding, pos)
         if owned_captures && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
             flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 2, pos)
         } else {
@@ -4438,6 +4443,7 @@ fn parse_let(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameS
     hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", " " + name + " " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) + " " + init, name, ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty), "", "", init)
     emit_cleanup_place(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, binding)
     register_affine_drop(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, binding)
+    domain_bind(frame_scope, var_kir_value(frame_scope, binding), init, init_pos, ty, false)
 }
 
 fn parse_raw_assignment(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, op: i64) {
@@ -4506,6 +4512,7 @@ fn parse_assignment(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     }
     if !whole_binding || op != 61 {
         flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, 1, pos)
+        domain_read(frame_scope, id, pos)
     }
     let mut place: String = "(int 0)"
     set_last_ty(frame_scope, -1)
@@ -4681,6 +4688,7 @@ fn parse_assignment(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     if !indexed && id >= 0 && writable && !through_heap {
         let placement = placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, get_last_ty(body_frame_of(frame_scope)), rhs)
         assign_placement_origin(input_scope, frame_scope, report_scope, request_scope, rhs_pos, id, placement)
+        domain_bind(frame_scope, var_kir_value(frame_scope, id), rhs, rhs_pos, get_last_ty(body_frame_of(frame_scope)), true)
         if whole_binding {
             flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, 7, pos)
             flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, 3, pos)
@@ -4955,6 +4963,7 @@ fn parse_annotated_stmt(input_scope: InputScope, decl_scope: DeclScope, frame_sc
                 record_closure_return(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, actual)
             }
             record_bytes_return(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual, value)
+            domain_return(frame_scope, value, value_pos, actual)
             check_return_placement(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, value_pos, placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual, value), actual)
             flow_transfer_return(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, value_pos, value, actual)
             if must_tail == 0 {
@@ -5131,6 +5140,7 @@ fn parse_block_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         let origin: i64 = placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, get_last_ty(body_frame_of(frame_scope)), tail)
         if returning {
             record_bytes_return(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, get_last_ty(body_frame_of(frame_scope)), tail)
+            domain_return(frame_scope, tail, tail_pos, get_last_ty(body_frame_of(frame_scope)))
             check_return_placement(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, tail_pos, origin, get_last_ty(body_frame_of(frame_scope)))
         } else {
             check_placement_origin_escape(input_scope, frame_scope, report_scope, request_scope, cur_pos(frame_scope) - 1, origin, depth)
@@ -6032,6 +6042,7 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
                 register_affine_drop(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameter)
             }
         }
+        domain_parameters(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, param_types)
         if has_receiver(decl_table_of(decl_scope), id) { emit_buffer_drops(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ivec_get(param_types, 0), canonical_drop) }
         let mut_header = if has_mut_entry { mutable_entry_signature(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, kir_name, false) } else { "" }
         let direct_candidate = st_hir_frontend_bodies(request_scope).is_some() && !captured_body && !sdk_import
