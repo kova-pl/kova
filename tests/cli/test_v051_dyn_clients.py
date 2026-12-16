@@ -63,6 +63,62 @@ fn main() -> i64 {
 """
 
 
+CANCEL = """package client
+
+import provider.{Pair, Source, make}
+import std.task.{TaskMgr, scope, with_cancel_shield}
+import std.sync.{Completion}
+import std.io.{Reactor}
+import std.time.{Deadline, Duration}
+
+fn child(value: dyn Source[Item = Pair], ready: Completion, canceled: Completion) {
+    defer { println("child released") }
+    let tag = value.tag()
+    ready.complete()
+    assert(canceled.wait().is_ok())
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    assert(reactor.sleep(Duration.from_ms(10)).is_ok())
+    let row = value.read(2)
+    assert_eq(value.tag(), tag)
+    println(f"last read {tag} {row.left} {row.right}")
+    assert_eq(row.left + row.right, 42)
+}
+
+fn main() -> i64 {
+    let manager = TaskMgr.local(8)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        let ready = Completion.create()
+        defer ready.destroy()
+        let canceled = Completion.create()
+        defer canceled.destroy()
+        let parent = make()
+        let before = parent.tag()
+        let result = scope[i64](manager, Deadline.none(), |children| {
+            assert(children.spawn(move || {
+                with_cancel_shield[void](Duration.from_ms(3000), || {
+                    let value = make()
+                    child(value, ready, canceled)
+                })
+            }).is_ok())
+            assert(ready.wait().is_ok())
+            children.cancel()
+            println("cancel requested")
+            canceled.complete()
+            return 7
+        })
+        assert(result.is_err())
+        assert_eq(parent.tag(), before)
+        let row = parent.read(2)
+        println(f"drained {before} {row.left} {row.right}")
+    }).is_ok())
+    assert(manager.join(Deadline.none()))
+    return 42
+}
+"""
+
+
 class DynClients(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -106,6 +162,17 @@ class DynClients(unittest.TestCase):
                 self.assertGreater(warm["cgu_hits"], 0)
                 self.assertEqual(warm["cgu_hits"], warm["cgu_total"])
                 self.assertEqual(self.client.read_text(), CLIENT)
+
+    def test_dyn_parent_and_child_survive_cancel_until_drain(self):
+        # kova-proto/scripts/verify-ui-dyn-cancel. No erased object crosses
+        # a task boundary. An owned object is created in each task.
+        self.client.write_text(CANCEL)
+        for source, row, level in ((COMPACT, "1 40 2", 0), (WIDE, "2 17 25", 2)):
+            with self.subTest(row=row):
+                self.provider.write_text(source)
+                self.native(["cancel requested", f"last read {row}", "child released",
+                             f"drained {row}"], "--coro-mode=stackless", f"--opt={level}")
+                self.assertEqual(self.client.read_text(), CANCEL)
 
     def test_incompatible_method_metadata_rejected_before_codegen(self):
         self.provider.write_text(COMPACT)
