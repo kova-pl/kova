@@ -4,6 +4,7 @@ import rt.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64,
 import rt.mem.arena_layout.{store}
 
 extern "C" fn keel_perf_storage() -> usize
+extern "C" fn keel_perf_arena_storage() -> usize
 extern "C" fn keel_rt_audit_alloc_total() -> i64
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 extern "C" fn keel_rt_audit_live_handles() -> i64
@@ -15,6 +16,10 @@ const WORD: usize = 8
 const ENABLED: usize = EVENTS * WORD
 const FRAME_PEAK: usize = ENABLED + WORD
 const ALLOC_BASE: usize = FRAME_PEAK + WORD
+// Private telemetry block. Do not extend the public C snapshot in place.
+const ARENA_COUNT: usize = 0
+const ARENA_SUM: usize = ARENA_COUNT + WORD
+const ARENA_PEAK: usize = ARENA_SUM + WORD
 
 @export("keel_perf_count")
 fn count(event: u32, amount: u64) {
@@ -28,10 +33,26 @@ fn count(event: u32, amount: u64) {
 fn frame_peak(bytes: usize) {
     let storage = unsafe { keel_perf_storage() }
     if atomic_load_u64(storage + ENABLED, .Relaxed) == 0 { return }
-    let slot = storage + FRAME_PEAK
+    record_peak(storage + FRAME_PEAK, bytes as u64)
+}
+
+// Bump arenas grow monotonically. Their last charge is their high-water
+// mark, including padding and headers. Do no accounting on the bump path.
+@export("keel_perf_record_arena_retirement")
+fn arena_retired(used: i64) {
+    let storage = unsafe { keel_perf_storage() }
+    if atomic_load_u64(storage + ENABLED, .Relaxed) == 0 { return }
+    let arenas = unsafe { keel_perf_arena_storage() }
+    let bytes = builtin.lossy_to[u64](used)
+    let _ = atomic_fetch_add_u64(arenas + ARENA_COUNT, 1)
+    let _ = atomic_fetch_add_u64(arenas + ARENA_SUM, bytes)
+    record_peak(arenas + ARENA_PEAK, bytes)
+}
+
+fn record_peak(slot: usize, bytes: u64) {
     while true {
         let peak = atomic_load_u64(slot, .Relaxed)
-        if bytes as u64 <= peak || atomic_cmpxchg_u64_raw(slot, peak, bytes as u64, 0) { return }
+        if bytes <= peak || atomic_cmpxchg_u64_raw(slot, peak, bytes, 0) { return }
     }
 }
 
@@ -42,6 +63,10 @@ fn reset() {
         atomic_store_u64(storage + event as usize * WORD, 0, .Relaxed)
     }
     atomic_store_u64(storage + FRAME_PEAK, 0, .Relaxed)
+    let arenas = unsafe { keel_perf_arena_storage() }
+    atomic_store_u64(arenas + ARENA_COUNT, 0, .Relaxed)
+    atomic_store_u64(arenas + ARENA_SUM, 0, .Relaxed)
+    atomic_store_u64(arenas + ARENA_PEAK, 0, .Relaxed)
     atomic_store_u64(storage + ALLOC_BASE, builtin.lossy_to[u64](unsafe { keel_rt_audit_alloc_total() }), .Relaxed)
     atomic_store_u64(storage + ENABLED, 1, .Relaxed)
 }
