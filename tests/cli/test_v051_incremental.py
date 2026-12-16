@@ -81,6 +81,30 @@ class IncrementalNative(unittest.TestCase):
         self.assertEqual(warm, diagnostics(dict(self.env, KEEL_NO_CACHE="1")))
         return warm
 
+    def test_dynamic_workers_publish_only_completed_objects(self):
+        path = self.project("workers")
+        self.native(path, 41, 3, KEEL_CGU_JOBS="4")
+        self.native(path, 41, 0, KEEL_CGU_JOBS="1")
+        (path / "src/provider.kova").write_text(VALUE.replace("41", "40"))
+        self.native(path, 40, 1, KEEL_CGU_JOBS="4")
+
+    def test_parallel_borrow_check_reports_same_recursive_violation(self):
+        from test_pir_scc_e0912_and_sema_json import BORROW_SOURCE
+
+        source = self.root / "recursive.kova"
+        source.write_text(BORROW_SOURCE)
+        errors = []
+        for jobs in ("1", "4"):
+            run = subprocess.run(
+                [KOVA, "check", source, "--format=json"], cwd=self.root,
+                env=dict(self.env, KEEL_NO_CACHE="1", KOVA_PIR_VERIFY_JOBS=jobs),
+                text=True, capture_output=True, timeout=120,
+            )
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("E0912", run.stdout + run.stderr)
+            errors.append(run.stdout + run.stderr)
+        self.assertEqual(*errors)
+
     def test_private_edit_can_resolve_language_import_against_cached_definition(self):
         body = READER.replace("return value()", "return value() + 0")
         path = self.project("patch", reader=body)
