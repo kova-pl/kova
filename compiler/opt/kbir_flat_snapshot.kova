@@ -6,7 +6,8 @@ import stage1.storage.map.{DomainMap}
 import std.text.scan.{byte_at, byte_len, byte_slice}
 import state_schema_v1.{StateSnapshotKind, STATE_SCHEMA_HEADER_BYTES, state_schema_write_header, state_schema_open_header}
 import std.compress.types.{DecompressLimits}
-import std.compress.lz4.{lz4_block_compress_into, lz4_block_decompress_into}
+import std.compress.lz4.{lz4_block_compress_slice, lz4_block_decompress_slice}
+import std.mem.buffer.{buffer_slice}
 
 // KBIR and StateSnapshotKind keep their current cache wire formats.
 // stage1.pir.kpir_codec owns executable PIR records and their normalized
@@ -429,7 +430,7 @@ pub fn open_kbir_snapshot(data: DomainBytes) -> Result[KbirView, KbirError] {
 // backend still consumes emitted KIR, including its ordering and source maps.
 // The cache verifies the content address before calling the decoder.
 pub fn encode_compiler_snapshot(kind: StateSnapshotKind, text: String, limit: i64) -> Result[DomainBytes, KbirError] {
-    if text.len() == 0 || text.len() > limit { return Err(KbirError.TooLarge) }
+    if text.len() == 0 || text.len() > limit || text.len() > KBIR_MAX_BYTES { return Err(KbirError.TooLarge) }
     let input = DomainBytes.owned_from_str(text) catch { return Err(KbirError.OutOfMemory) }
     defer input.drop()
     let mut out = DomainBytes.try_with_capacity(STATE_SCHEMA_HEADER_BYTES + text.len() + text.len() / 255 + 16) catch {
@@ -437,8 +438,14 @@ pub fn encode_compiler_snapshot(kind: StateSnapshotKind, text: String, limit: i6
     }
     let mut success = false
     defer { if !success { out.drop() } }
-    out.set_len(STATE_SCHEMA_HEADER_BYTES)
-    lz4_block_compress_into(out, input, 0, input.len()) catch { return Err(KbirError.OutOfMemory) }
+    // The destination is fresh and sized for the worst case. Do not resize
+    // either buffer while the codec borrows its storage.
+    let src = unsafe { builtin.lossy_to[i64](builtin.addr(input.as_mut_ptr())) }
+    let dst = unsafe { builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr())) }
+    let [..source] = buffer_slice[u8](src, input.len())
+    let payload = buffer_slice[u8](dst + STATE_SCHEMA_HEADER_BYTES, out.capacity() - STATE_SCHEMA_HEADER_BYTES)
+    let written = lz4_block_compress_slice(source, payload) catch { return Err(KbirError.OutOfMemory) }
+    out.set_len(STATE_SCHEMA_HEADER_BYTES + written)
     state_schema_write_header(out, kind, text.len(), out.len() - STATE_SCHEMA_HEADER_BYTES) catch {
         return Err(KbirError.InvalidLayout)
     }
@@ -452,9 +459,15 @@ pub fn open_compiler_snapshot(kind: StateSnapshotKind, data: DomainBytes, limit:
     defer out.drop()
     let mut limits = DecompressLimits.default()
     limits.max_output_bytes = decoded
-    lz4_block_decompress_into(out, data, STATE_SCHEMA_HEADER_BYTES, data.len(), 0, 0, 0,
-        limits) catch { return Err(KbirError.InvalidLayout) }
-    if out.len() != decoded { return Err(KbirError.InvalidLayout) }
+    // Header validation established the source bounds. Restrict writes to
+    // the declared decoded length even when the allocator rounds up.
+    let src = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
+    let dst = unsafe { builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr())) }
+    let [..source] = buffer_slice[u8](src + STATE_SCHEMA_HEADER_BYTES, data.len() - STATE_SCHEMA_HEADER_BYTES)
+    let payload = buffer_slice[u8](dst, decoded)
+    let written = lz4_block_decompress_slice(source, payload, limits) catch { return Err(KbirError.InvalidLayout) }
+    if written != decoded { return Err(KbirError.InvalidLayout) }
+    out.set_len(written)
     let text = out.to_str() catch { return Err(KbirError.InvalidText) }
     return Ok(text)
 }

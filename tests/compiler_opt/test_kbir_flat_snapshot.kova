@@ -6,7 +6,7 @@ import stage1.opt.kbir_flat_snapshot.{
     KbirFnSpan, scan_kir_function_spans, encode_kbir_span_index, decode_kbir_span_index,
 }
 import stage1.opt.state_schema_v1.{StateSnapshotKind}
-import std.bytes.{Bytes}
+import stage1.storage.bytes.{DomainBytes}
 import std.encoding.{hex_decode}
 
 @test
@@ -19,6 +19,20 @@ fn compiler_snapshot_validates_header() -> Result[void, KbirError] {
     assert(open_compiler_snapshot(StateSnapshotKind.FrontendKir, data, kir.len() - 1).is_err())
     data.set(4, 127) catch { return Err(KbirError.InvalidLayout) }
     assert(open_compiler_snapshot(StateSnapshotKind.FrontendKir, data, 1024).is_err())
+    return Ok(void)
+}
+
+@test
+fn compiler_snapshot_limits_decoded_payload() -> Result[void, KbirError] {
+    for sample in ["A", "123456789012345", "1234567890123456", "XYXYXYXYXYXYXYXYXYXYXYXYXYXYXYXYXYXYXY"] {
+        let data = try encode_compiler_snapshot(StateSnapshotKind.CheckReport, sample, sample.len())
+        defer data.drop()
+        assert_eq(try open_compiler_snapshot(StateSnapshotKind.CheckReport, data, sample.len()), sample)
+        data.set(8, builtin.truncate[u8](sample.len() + 1)) catch { return Err(KbirError.InvalidLayout) }
+        assert(open_compiler_snapshot(StateSnapshotKind.CheckReport, data, sample.len() + 1).is_err())
+        data.set(8, builtin.truncate[u8](sample.len() - 1)) catch { return Err(KbirError.InvalidLayout) }
+        assert(open_compiler_snapshot(StateSnapshotKind.CheckReport, data, sample.len()).is_err())
+    }
     return Ok(void)
 }
 
@@ -35,9 +49,12 @@ const KBIR_BAD_REFERENCE: String =
     "60000000010000007000000000000000700000000c00000001000000050000000700000002000000" +
     "000000000100000002000000090000000700010003000000040000000200000000656e74727900282900760000000000"
 
-fn fixture(hex: String) -> Result[Bytes, KbirError] {
+fn fixture(hex: String) -> Result[DomainBytes, KbirError] {
     let binary = hex_decode(hex) catch { return Err(KbirError.InvalidLayout) }
-    let bytes = binary.to_bytes() catch { return Err(KbirError.OutOfMemory) }
+    let bytes = DomainBytes.try_with_capacity(binary.len()) catch { return Err(KbirError.OutOfMemory) }
+    for i in 0..binary.len() {
+        bytes.push_byte(binary.at(i) ?? 0) catch { bytes.drop(); return Err(KbirError.OutOfMemory) }
+    }
     return Ok(bytes)
 }
 
@@ -109,7 +126,7 @@ fn kbir_round_trips_semantics_and_contiguous_operation_spans() -> Result[void, K
     return Ok(void)
 }
 
-fn expect_open_error(bytes: Bytes, expected: KbirError) {
+fn expect_open_error(bytes: DomainBytes, expected: KbirError) {
     match open_kbir_snapshot(bytes) {
         Err(error) => { assert(error == expected) },
         Ok(_) => { assert(false) },
