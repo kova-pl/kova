@@ -341,6 +341,25 @@ fn lia_manager_active(flow: LiaManagerFlow, function: i64) -> bool {
     return false
 }
 
+// Keep typed analysis in step with both the legacy and method KIR names.
+// A call returning a borrowed manager is not a new local allocation site.
+fn lia_arena_constructor(module: LiaModule, node: LiaNode) -> bool {
+    let name = node.name
+    if lia_is_manager(module, node.ty) {
+        return name == "arena_create" || name == "ArenaMgr__create" || ends_with(name, ".ArenaMgr__create") ||
+            name == "ArenaMgr__new" || ends_with(name, ".ArenaMgr__new") ||
+            name == "ArenaMgr__default" || ends_with(name, ".ArenaMgr__default") ||
+            name == "ArenaMgr__unbounded" || ends_with(name, ".ArenaMgr__unbounded") ||
+            name == "$method.ArenaMgr.create" || name == "$method.ArenaMgr.new" ||
+            name == "$method.ArenaMgr.default" || name == "$method.ArenaMgr.unbounded"
+    }
+    if lia_type_kind(module, node.ty) != LiaTypeKind.Option ||
+        !lia_is_manager(module, module.types.index_get(node.ty).inner) { return false }
+    return name == "ArenaMgr__try_create" || ends_with(name, ".ArenaMgr__try_create") ||
+        name == "ArenaMgr__try_unbounded" || ends_with(name, ".ArenaMgr__try_unbounded") ||
+        name == "$method.ArenaMgr.try_create" || name == "$method.ArenaMgr.try_unbounded"
+}
+
 fn lia_manager_call(flow: LiaManagerFlow, run: LiaManagerRun, id: i64, node: LiaNode) -> LiaManagerValue {
     let args = DomainVec[LiaManagerValue].new()
     defer args.drop()
@@ -353,7 +372,7 @@ fn lia_manager_call(flow: LiaManagerFlow, run: LiaManagerRun, id: i64, node: Lia
         ref_argument = ref_argument || value.refs >= 0
     }
     let manager = lia_is_manager(flow.module, node.ty)
-    if manager && (node.name == "arena_create" || node.name == "ArenaMgr__create" || ends_with(node.name, ".ArenaMgr__create")) {
+    if lia_arena_constructor(flow.module, node) {
         let role = flow.policy.last() ?? { "Request" }
         return LiaManagerValue {
             managers: lia_origin_link(flow, LiaOrigin { role: role, site: id, arena_owner: run.function }, -1),

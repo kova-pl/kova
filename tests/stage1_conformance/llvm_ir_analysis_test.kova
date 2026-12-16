@@ -134,6 +134,25 @@ fn analysis_manager_flow() {
     assert_msg(lia_dump_ir(m) == "module <anon>\nfn allocate(owner: ArenaMgr) -> ref Node { /* 1 stmts */ }\nfn main() -> ref Node { /* 7 stmts */ }\n", "IR dump")
 }
 
+fn analysis_arena_result(name: String, optional: bool, local: bool) {
+    let m = lia_module_new()
+    defer lia_module_destroy(m)
+    m.types.push(LiaType { kind: .Manager, display: "ArenaMgr" })
+    m.types.push(LiaType { kind: .Option, inner: 0 })
+    m.types.push(LiaType { kind: .Ref, display: "ref Node" })
+    let call = analysis_node(m, LiaNode { kind: .Call, name: name, ty: if optional { 1 } else { 0 } })
+    let owner = if optional { analysis_node(m, LiaNode { kind: .Forward, a: call, ty: 0 }) } else { call }
+    let alloc = analysis_node(m, LiaNode { kind: .New, ty: 2, a: owner })
+    let ret = analysis_node(m, LiaNode { kind: .Return, a: alloc })
+    m.functions.push(LiaFunction { name: "caller", body: analysis_ids(m.ids, [ret]), return_type: 2 })
+    let policy = DomainVec[String].new()
+    defer policy.drop()
+    let report = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(report)
+    assert_msg(report.diagnostics.len() == (if local { 1 } else { 0 }), name)
+    if local { assert_eq(report.diagnostics.index_get(0).code, "E0240") }
+}
+
 fn analysis_ancestor_store() {
     let m = lia_module_new()
     defer lia_module_destroy(m)
@@ -346,6 +365,13 @@ fn analysis_backend_hints() {
 fn main() -> i32 {
     analysis_last_uses()
     analysis_manager_flow()
+    analysis_arena_result("$method.ArenaMgr.new", false, true)
+    analysis_arena_result("ArenaMgr__default", false, true)
+    analysis_arena_result("std.mem.ArenaMgr__unbounded", false, true)
+    analysis_arena_result("$method.ArenaMgr.try_unbounded", true, true)
+    analysis_arena_result("std.mem.ArenaMgr__try_create", true, true)
+    analysis_arena_result("$method.ArenaMgr.borrow", false, false)
+    analysis_arena_result("OtherArenaMgr__unbounded", false, false)
     analysis_ancestor_store()
     analysis_context()
     analysis_cfg()
