@@ -128,6 +128,21 @@ class Gate:
             self.save()
         print("PASS 8 ABI contracts and 6 desktop LLVM objects (not executed)", flush=True)
 
+    def wasm(self):
+        self.run("node-version", "node", "--version")
+        modules = self.report["wasm_core_modules"] = {}
+        for target in ("wasm32-unknown-unknown", "wasm64-unknown-unknown", "wasm32-wasip2"):
+            for opt in (0, 2):
+                case = f"{target}-O{opt}"
+                module = self.dest / (case + ".wasm")
+                self.run(case, self.compiler, "build", HERE / "owner.kova", "--verify-llvm",
+                         f"--target={target}", f"--opt={opt}", "--wasm-chunks=single", "-o", module)
+                out = self.run(case + "-node", "node", HERE / "run_owner.mjs", target, module)
+                modules[case] = dict(module_sha256=digest(module), **json.loads(out.read_bytes()))
+                self.save()
+            print(f"PASS {target} owner under Node O0/O2", flush=True)
+
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -143,6 +158,7 @@ def main():
     gate.standard()
     gate.native()
     gate.targets(args.llvm_bin)
+    gate.wasm()
     if digest(gate.compiler) != gate.report["compiler_sha256"]:
         raise RuntimeError("compiler changed during verification")
     gate.report["complete"] = True
