@@ -337,6 +337,17 @@ pub fn make() -> dyn Source[Item = i64] {
                                                       "let n = evaluate(move value)\n    return n + value.tag()"))
                 self.assertIn("E0208", self.invoke(KOVA, "check", self.client, expected=1).stderr)
 
+    def test_drop_once_after_last_child_read_and_after_parent_drain(self):
+        self.client.write_text(CANCEL.replace("let parent = make()", "let parent = make(2)")
+                                    .replace("let value = make()", "let value = make(1)"))
+        for name, source, row, level in (("Compact", COMPACT, "1 40 2", 0),
+                                         ("Wide", WIDE, "2 17 25", 2)):
+            with self.subTest(name=name):
+                self.provider.write_text(owned_provider(name, source))
+                self.native(["cancel requested", f"last read {row}", "child released",
+                             "drop 1", f"drained {row}", "drop 2"],
+                            "--coro-mode=stackless", f"--opt={level}")
+
     def test_incompatible_method_metadata_rejected_before_codegen(self):
         self.provider.write_text(COMPACT)
         baseline = self.invoke(KOVA, "check", self.provider, "--emit-bmeta").stdout
