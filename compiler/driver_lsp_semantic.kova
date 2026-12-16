@@ -259,6 +259,7 @@ struct LspSymbol {
     kind: String,
     owner: String,
     signature: String,
+    receiver: bool,
     ty: String,
     doc: String,
     public: bool,
@@ -272,7 +273,7 @@ fn lsp_read_symbol(cursor: JsonCursor) -> Result[LspSymbol, JsonDecodeErr] {
     try cursor.expect_object_start()
     let mut symbol = LspSymbol {
         file: "", offset: 0, length: 0, name: "", kind: "", owner: "",
-        signature: "", ty: "", doc: "", public: false, end_line: 0, end_col: 0,
+        signature: "", receiver: false, ty: "", doc: "", public: false, end_line: 0, end_col: 0,
     }
     while true {
         let Some(key) = (try cursor.next_object_field()) else { break }
@@ -283,6 +284,7 @@ fn lsp_read_symbol(cursor: JsonCursor) -> Result[LspSymbol, JsonDecodeErr] {
         else if key == "kind" { symbol.kind = try cursor.read_string() }
         else if key == "owner" { symbol.owner = try cursor.read_string() }
         else if key == "signature" { symbol.signature = try cursor.read_string() }
+        else if key == "has_receiver" { symbol.receiver = try cursor.read_bool() }
         else if key == "type" { symbol.ty = try cursor.read_string() }
         else if key == "doc" { symbol.doc = try cursor.read_string() }
         else if key == "is_pub" { symbol.public = try cursor.read_bool() }
@@ -952,7 +954,8 @@ fn lsp_signature_help(semantic: LspSemantic, path: String, source: String, curso
     let Some(hit) = lsp_occurrence(semantic, path, ivec_get(pieces.offsets, callee)) else { return "null" }
     let Some(symbol) = lsp_target_symbol(semantic, hit) else { return "null" }
     if symbol.kind != "fn" { return "null" }
-    let member = callee > 0 && ivec_get(pieces.kinds, callee - 1) == TOK_DOT
+    // A bound receiver occupies a declaration slot but no argument slot.
+    let mut skip_receiver = symbol.receiver && callee > 0 && ivec_get(pieces.kinds, callee - 1) == TOK_DOT
     let signature = fmt_scan(symbol.signature).pieces
     let parameters = svec_new()
     i = 0
@@ -966,7 +969,8 @@ fn lsp_signature_help(semantic: LspSemantic, path: String, source: String, curso
             let offset = ivec_get(signature.offsets, i)
             if depth == 0 && (kind == TOK_COMMA || kind == TOK_RPAREN) {
                 let label = trim_ascii(byte_slice(symbol.signature, start, offset))
-                if label != "" && !(member && starts_with(label, "self:")) {
+                if skip_receiver { skip_receiver = false }
+                else if label != "" {
                     let _parameter = svec_push(parameters, "{\"label\":" + lsp_quote(label) + "}")
                 }
                 if kind == TOK_RPAREN { break }

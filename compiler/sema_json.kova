@@ -443,12 +443,12 @@ fn snapshot_symbol(input_scope: InputScope, report_scope: ReportScope, output: i
                    signature: String, ty: String, is_pub: bool, has_doc: bool,
                    effects: String, deprecated: String) {
     snapshot_symbol_with_ownership(input_scope, report_scope, output, pos, kind, name, owner, signature, ty, is_pub, has_doc,
-        effects, deprecated, "")
+        effects, deprecated, "", false)
 }
 
 fn snapshot_symbol_with_ownership(input_scope: InputScope, report_scope: ReportScope, output: i64, pos: i64, kind: String, name: String, owner: String,
                                   signature: String, ty: String, is_pub: bool, has_doc: bool,
-                                  effects: String, deprecated: String, ownership: String) {
+                                  effects: String, deprecated: String, ownership: String, receiver: bool) {
     if pos < 0 { return }
     let file: String = svec_get(token_buffer_of(input_scope).tok_files, pos)
     let record: i64 = snapshot_record(report_scope, file)
@@ -463,6 +463,7 @@ fn snapshot_symbol_with_ownership(input_scope: InputScope, report_scope: ReportS
         ",\"signature\":" + bmeta_quote(signature) +
         ",\"type\":" + bmeta_quote(ty) + ",\"doc\":" + bmeta_quote(doc) + ",\"is_pub\":" + bmeta_bool(is_pub) +
         ",\"effects\":" + effects + ",\"deprecated\":" + bmeta_quote(deprecated) +
+        (if receiver { ",\"has_receiver\":true" } else { "" }) +
         (if ownership == "" { "" } else { ",\"ownership\":" + bmeta_quote(ownership) }) +
         snapshot_location(report_scope, file, line, col, str_len(token_text(token_buffer_of(input_scope), pos))) +
         snapshot_end(input_scope, pos, file, line, col, str_len(token_text(token_buffer_of(input_scope), pos))) + "}")
@@ -506,6 +507,7 @@ fn snapshot_fn(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     let types: i64 = svec_new()
     let declarations: i64 = svec_new()
     let ownership = if include_ownership { svec_new() } else { 0 }
+    let mutability = ivec_get(sig, 2)
     let moves = ivec_get(sig, 11)
     let mut i: i64 = 0
     while i < ivec_len(params) {
@@ -515,13 +517,19 @@ fn snapshot_fn(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
         let mut ty: String = snapshot_type(input_scope, decl_scope, emit_scope, param_type,
             ivec_get(ivec_get(sig, 4), i), ivec_get(ivec_get(sig, 8), i))
         if str_eq(ty, "") && str_eq(param_name, "self") { ty = "Self" }
-        let declaration: String = param_name + ": " + ty
+        // Parameter modes belong to the declaration, not its underlying type.
+        // Render once for semantic JSON, LSP and Agent context, even when the
+        // optional ownership summary was not requested.
+        let moved = ivec_get(moves, i) != 0
+        let writable = ivec_get(mutability, i) != 0
+        let modifier = if moved && writable { "move mut" } else if moved { "move" }
+            else if writable { "mut" } else { "" }
+        let declaration: String = (if modifier == "" { "" } else { modifier + " " }) + param_name + ": " + ty
         let _type: i64 = svec_push(types, ty)
         let _decl: i64 = svec_push(declarations, declaration)
         if include_ownership {
             let receiver = i == 0 && ivec_get(sig, 3) != 0
-            let mode = if ivec_get(moves, i) != 0 { "move" }
-                else if receiver && ivec_get(ivec_get(sig, 2), i) != 0 { "mut" }
+            let mode = if modifier != "" { modifier }
                 else if receiver { "read-only" }
                 else { snapshot_type_ownership(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, param_type) }
             if mode != "" { let _fact = svec_push(ownership, param_name + ": " + mode) }
@@ -543,7 +551,7 @@ fn snapshot_fn(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fram
     snapshot_symbol_with_ownership(input_scope, report_scope, output, pos, "fn", name, owner, signature,
         "fn(" + bmeta_join(types, ", ") + ") -> " + result, has_decl_flag(flags, 16), true,
         snapshot_effects(flags), snapshot_deprecated_function(input_scope, decl_scope, pos),
-        if include_ownership { bmeta_join(ownership, ", ") } else { "" })
+        if include_ownership { bmeta_join(ownership, ", ") } else { "" }, ivec_get(sig, 3) != 0)
 }
 
 fn snapshot_fields(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, report_scope: ReportScope, output: i64, owner: String, entry: i64) {

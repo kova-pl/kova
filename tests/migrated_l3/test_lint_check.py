@@ -682,7 +682,7 @@ fn current(xs: [i64; 2], v: Result[i64, String]) -> Result[i64, String] {
         self.assertEqual(method.returncode, 0, method.stderr)
         self.assertLessEqual(len(method.stdout.encode('utf-8')), 512)
         expected_method = dict(expected, symbol='consume',
-                               signature='fn consume(self: Counter, other: ref Counter) -> i64',
+                               signature='fn consume(move self: Counter, other: ref Counter) -> i64',
                                ownership='self: move, other: ref')
         self.assertEqual(json.loads(method.stdout), expected_method)
 
