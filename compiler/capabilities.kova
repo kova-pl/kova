@@ -54,6 +54,17 @@ fn capability_satisfied(input_scope: InputScope, decl_scope: DeclScope, frame_sc
     return granted
 }
 
+// Copying a generational key does not keep the target alive. The
+// collection validates the domain, index and generation at each use.
+// Only the bundled declarations carry this contract.
+fn capability_identity_handle(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
+    if aggregate_kind(decl_scope, ty) != AGG_STRUCT { return false }
+    let pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+    return bundled_effect_declaration(input_scope, pos) &&
+        (declaration_in_package(input_scope, decl_scope, ty, "std.collections", "EntityId") ||
+         declaration_in_package(input_scope, decl_scope, ty, "std.collections", "Handle"))
+}
+
 fn explicit_clone_method(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> bool {
     let table = decl_table_of(decl_scope)
     let id = lookup_fn(table, method_name(input_scope, decl_scope, ty, "clone"))
@@ -79,17 +90,21 @@ fn prove_capability(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), CAP_BOUND_SYNC, path)
     }
     if kind == AGG_ARRAY {
-        return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), bound, path)
+        let element_bound = if bound == CAP_BOUND_CLONE { CAP_BOUND_COPY } else { bound }
+        return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), element_bound, path)
     }
     let nominal = kind == AGG_STRUCT || kind == AGG_ENUM
     if !nominal && kind != AGG_TUPLE && kind != AGG_OPTION && kind != AGG_RESULT && kind != AGG_ERROR_UNION { return false }
     let entry = aggregate_entry(decl_scope, ty)
     let pos = ivec_get(entry, 0)
     let symbolic = nominal && is_impl_pattern(decl_scope, ty)
-    let key = if symbolic { -pos - 1 } else { ty }
+    let key = ty
+    let mut depth = 0
     let mut cursor = path
     while ivec_len(cursor) != 0 {
         if ivec_get(cursor, 0) == key && ivec_get(cursor, 1) == bound { return false }
+        depth += 1
+        if depth > 128 { return false }
         cursor = ivec_get(cursor, 2)
     }
     let next = ivec_new()
@@ -98,7 +113,10 @@ fn prove_capability(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     let _path = ivec_push(next, path)
     if nominal {
         if compiler_storage_declaration(input_scope, pos) { return false }
-        if declaration_in_package(input_scope, decl_scope, ty, "std.collections", "Vec") {
+        if capability_identity_handle(input_scope, decl_scope, ty) {
+            return bound == CAP_BOUND_COPY || bound == CAP_BOUND_CLONE
+        }
+        if bundled_effect_declaration(input_scope, pos) && declaration_in_package(input_scope, decl_scope, ty, "std.collections", "Vec") {
             if bound == CAP_BOUND_COPY { return false }
             let args = aggregate_arguments(decl_scope, ty)
             if ivec_len(args) != 1 { return false }
@@ -106,12 +124,12 @@ fn prove_capability(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
             let child = if bound == CAP_BOUND_CLONE { CAP_BOUND_COPY } else { bound }
             return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(args, 0), child, next)
         }
+        let pkg = package_name(input_scope, pos)
+        if pkg == "std.sync" || pkg == "std.mem" || pkg == "std.ffi" || pkg == "std.collections" { return false }
         if bound == CAP_BOUND_CLONE && !symbolic && explicit_clone_method(input_scope, decl_scope, ty) { return true }
         if bound == CAP_BOUND_COPY || bound == CAP_BOUND_CLONE {
             if has_decl_flag(ivec_get(entry, 7), 4) || lookup_trait_impl(decl_scope, builtin_drop_trait(helper_needs_of(emit_scope)), ty) != 0 { return false }
         }
-        let pkg = package_name(input_scope, pos)
-        if pkg == "std.sync" || pkg == "std.mem" || pkg == "std.ffi" || pkg == "std.collections" { return false }
     }
     // Without an explicit clone implementation only structural Copy
     // provides a Clone witness. Clone on individual fields is insufficient.
