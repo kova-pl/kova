@@ -23,41 +23,66 @@ pub struct HttpIncomingResponse {
     pub body: HttpBodyReader,
 }
 
+// Format the Host field value from a host without a port and the actual transport.
+pub fn format_http_host(host: String, port: u16, is_tls: bool) -> Result[String, HttpErr] {
+    if port == 0 { return Err(HttpErr.InvalidPort) }
+    if host == "" || !http_url_safe(host) { return Err(HttpErr.Malformed) }
+    let bracket = contains(host, ":") && !(starts_with(host, "[") && ends_with(host, "]"))
+    let default_port: u16 = if is_tls { 443 } else { 80 }
+    let suffix = if port == default_port { "" } else { ":" + fmt_i64(builtin.to[i64](port)) }
+    let brackets = if bracket { 2 } else { 0 }
+    if byte_len(host) > max_head_bytes() - byte_len("Host: ") - brackets - byte_len(suffix) {
+        return Err(HttpErr.MessageTooLarge)
+    }
+    let name = if bracket { "[" + host + "]" } else { host }
+    return Ok(name + suffix)
+}
+
 pub struct HttpClientConn {
     socket: HttpSocket,
-    port: u16,
 }
 
 impl HttpClientConn {
-    fn open(stream: TcpStream, tls: i64, host: String, port: u16) -> Result[HttpClientConn, HttpErr] {
-        let socket = try HttpSocket.try_open(stream, tls, host)
-        return Ok(HttpClientConn { socket: socket, port: port })
+    // The wire owns a copy of the formatted authority for all requests on this connection.
+    fn open(stream: TcpStream, tls: i64, authority: String) -> Result[HttpClientConn, HttpErr] {
+        let socket = try HttpSocket.try_open(stream, tls, authority)
+        return Ok(HttpClientConn { socket: socket })
     }
 
     pub fn connect(host: String, port: u16) -> Result[HttpClientConn, HttpErr] {
-        if port == 0 { return Err(HttpErr.InvalidPort) }
-        if !is_field_value(host) { return Err(HttpErr.Malformed) }
-        if byte_len(host) > max_head_bytes() - byte_len("Host: []:") - 1 { return Err(HttpErr.MessageTooLarge) }
-        let mut stream = TcpStream.connect(host, port) catch error { return Err(http_net_error(error)) }
-        return HttpClientConn.open(stream, 0, host, port)
+        return HttpClientConn.connect_addr(host, host, port)
+    }
+
+    // For IP pinning, pass a vetted numeric address from dns_resolve_all as connect_host.
+    // host_header is the original host without a port. Only connect_host is dialed.
+    pub fn connect_addr(connect_host: String, host_header: String, port: u16) -> Result[HttpClientConn, HttpErr] {
+        let authority = try format_http_host(host_header, port, false)
+        let mut stream = TcpStream.connect(connect_host, port) catch error { return Err(http_net_error(error)) }
+        return HttpClientConn.open(stream, 0, authority)
     }
 
     pub fn connect_loopback(port: u16) -> Result[HttpClientConn, HttpErr] {
-        return HttpClientConn.open(try http_connect_http_stream(port), 0, "127.0.0.1", port)
+        let authority = try format_http_host("127.0.0.1", port, false)
+        return HttpClientConn.open(try http_connect_http_stream(port), 0, authority)
     }
 
     // The config hostname is used for SNI and peer identity verification.
     // host is the TCP destination and the HTTP Host header.
     pub fn connect_tls(host: String, port: u16, config: TlsClientConfig) -> Result[HttpClientConn, HttpErr] {
-        if port == 0 { return Err(HttpErr.InvalidPort) }
-        if !is_field_value(host) { return Err(HttpErr.Malformed) }
-        if byte_len(host) > max_head_bytes() - byte_len("Host: []:") - 1 { return Err(HttpErr.MessageTooLarge) }
-        let mut stream = TcpStream.connect(host, port) catch error { return Err(http_net_error(error)) }
+        return HttpClientConn.connect_tls_addr(host, host, port, config)
+    }
+
+    // For IP pinning, pass a vetted numeric address from dns_resolve_all as connect_host.
+    // host_header is the original host without a port. Only connect_host is dialed.
+    // config.hostname still controls SNI and peer verification.
+    pub fn connect_tls_addr(connect_host: String, host_header: String, port: u16, config: TlsClientConfig) -> Result[HttpClientConn, HttpErr] {
+        let authority = try format_http_host(host_header, port, true)
+        let mut stream = TcpStream.connect(connect_host, port) catch error { return Err(http_net_error(error)) }
         let tls = TlsStream.connect(stream, config) catch error {
             stream.close()
             return Err(http_tls_error(error))
         }
-        return HttpClientConn.open(stream, tls.runtime_handle(), host, port)
+        return HttpClientConn.open(stream, tls.runtime_handle(), authority)
     }
 
     pub fn set_timeouts(self, timeouts: HttpTimeouts) -> void {
@@ -115,9 +140,8 @@ impl HttpClientConn {
 
     fn request_head(self, content_type: String) -> Result[String, HttpErr] {
         if !is_field_value(content_type) { return Err(HttpErr.Malformed) }
-        let host = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
-        let authority = if contains(host, ":") { "[" + host + "]" } else { host }
-        let headers = "Host: " + authority + ":" + fmt_i64(builtin.to[i64](self.port))
+        let authority = unsafe { keel_http_wire_host(self.socket.handle.raw()) }
+        let headers = "Host: " + authority
         return Ok(if content_type == "" { headers } else { headers + "\r\nContent-Type: " + content_type })
     }
 
