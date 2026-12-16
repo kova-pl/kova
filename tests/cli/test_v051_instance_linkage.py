@@ -89,6 +89,21 @@ class InstanceLinkage(unittest.TestCase):
         self.assertFalse(a & b)
         self.assertEqual(self.symbols(self.link(left, right)), a + b)
 
+    def test_imported_body_changes_are_transitive(self):
+        template = ("package shared\nimport helper.{offset}\n"
+                    "pub fn ident[T: Copy](x: T) -> i64 { return offset() }\n")
+        objects = []
+        for name, value in (("first", 20), ("second", 22)):
+            directory = self.root / name
+            directory.mkdir()
+            (directory / "helper.kova").write_text(
+                f"package helper\npub fn offset() -> i64 {{ return {value} }}\n")
+            objects.append(self.build_object(name, "return ident(0)", template=template))
+        combined = self.symbols(objects[0]) + self.symbols(objects[1])
+        self.assertEqual(len(combined), 2)
+        self.assertEqual(self.symbols(self.link(*objects)), combined)
+        self.assertEqual(self.symbols(self.link(*reversed(objects))), combined)
+
     def test_changing_body_cannot_replace_an_existing_instance(self):
         left = self.build_object("first", "return ident(20)")
         right = self.build_object("second", "return ident(20)")
