@@ -5,7 +5,7 @@ import stage1.storage.map.{DomainSet}
 import stage1.llvm_kir_parse.{lkp_parse_kir, lkp_free_module}
 import stage1.pir.lkp_to_pir.{lkp_to_pir, lkp_pir_verify_with_input, PirVerification}
 import stage1.pir.pir_model.{PirModule, PirPools, PirError, PIR_SYMBOL, PIR_NONE}
-import stage1.pir.pir_grammar.{PIR_AGGREGATE, PIR_CALL}
+import stage1.pir.pir_grammar.{PIR_AGGREGATE, PIR_CALL, PIR_CALL_RESOLVED}
 import stage1.pir.pir_validate.{pir_validate}
 import stage1.pir.pir_relations.{pir_verify_relations}
 import stage1.pir.pir_borrow_verify.{pir_verify_semantics}
@@ -147,4 +147,26 @@ fn reject_duplicate_callee_slot_with_identical_name_and_type() -> Result[void, P
     pools.operands.push(pools.operands.index_get(builtin.to[i64](id)))
     pools.extra_u32_pool.index_set(offset, alias)
     return rejected(pir)
+}
+
+@test
+fn reject_changed_resolved_nosuspend_target() -> Result[void, PirError] {
+    let pir = try detached("KIR 2\nFN one i64 x:i64\nRET (var x)\nENDFN\n" +
+        "FN two i64 x:i64\nRET (int 2)\nENDFN\nFN main i64\n" +
+        "LET cb (closure:((i64)):(i64)) (CLOSURE (closure:((i64)):(i64)) one)\n" +
+        "RET (INVOKE_NOSUSPEND (var cb) (int 42))\nENDFN\n")
+    defer pir.destroy()
+    let mut pools = pir.pools()
+    for i in 0..pools.insts.len() {
+        let mut row = pools.insts.index_get(i)
+        if row.opcode != PIR_CALL_RESOLVED { continue }
+        let intrinsic = pools.extra_u32_pool.index_get(builtin.to[i64](row.op0))
+        assert((try pir_symbol(pools.read(), intrinsic)) == "INVOKE_NOSUSPEND")
+        assert((try pir_symbol(pools.read(), row.op2)) == "one")
+        row.op2 = pools.pods.index_get(1).symbol_id
+        assert((try pir_symbol(pools.read(), row.op2)) == "two")
+        pools.insts.index_set(i, row)
+        return rejected(pir)
+    }
+    return Err(PirError.InvalidRecord)
 }
