@@ -7,6 +7,7 @@ import subprocess
 import pytest
 
 from test_diag_agent_format import Compiler
+from tests.v051_baseline.cases import CANCEL, EVENTS
 
 BASE = """import std.task.{TaskMgr, TaskScope, scope}
 import std.io.{Reactor}
@@ -87,7 +88,9 @@ def relay(helpers):
 
 @pytest.mark.parametrize("opt", [0, 2])
 def test_resolved_helper_and_both_generic_call_forms(tmp_path, opt):
-    native(tmp_path, relay(READ), opt)
+    # Keep the outer loan live through two *different* suspensions.
+    source = relay(READ).replace("let result = scope", "delay()\n            let result = scope")
+    native(tmp_path, source, opt)
 
 
 @pytest.mark.parametrize("helper", [
@@ -101,3 +104,12 @@ def test_reject_escape_at_any_parameter(tmp_path, helper):
     cli = compiler(tmp_path)
     errors = cli.diagnostics(cli.source("bad.kova", relay(helper)))
     assert any(row["code"] == "E0712" and "scoped read may escape" in row["message"] for row in errors), errors
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+def test_cancel_keeps_the_last_forwarded_read_live(tmp_path, opt):
+    cli = compiler(tmp_path)
+    source = CANCEL.replace("fn main()", READ + "\nfn main()").replace("source[0] + source[1]", "read(source)")
+    source = cli.source("cancel.kova", source)
+    run = cli.run("run", source, "--verify-llvm", f"--opt={opt}", status=42)
+    assert tuple(run.stdout.decode().splitlines()) == EVENTS
