@@ -269,6 +269,14 @@ class DynClients(unittest.TestCase):
                 self.invoke(*link)
                 self.assertEqual(self.invoke(self.exe, expected=42).stdout.splitlines(), [expected])
 
+    def test_provider_must_preserve_nosuspend_entry_contract(self):
+        def synchronous(source):
+            return source.replace("pub fn make()", "@no_suspend\npub fn make()")
+
+        client = CLIENT.replace("fn main()", '@export("read_pair")\nfn read_pair()')
+        self.replace_nested(client, synchronous(COMPACT), synchronous(WIDE),
+                            incompatible=(WIDE,))
+
     def test_nested_object_replacement(self):
         # Keep exactly the client's .o after importing the initial provider.
         # Neither a source rebuild nor matching an updated .bmeta may hide
@@ -306,7 +314,7 @@ class DynClients(unittest.TestCase):
                                .replace("return evaluate(value)", "return evaluate(value.value)"))
         self.assertIn("E0709", self.invoke(KOVA, "check", self.client, expected=1).stderr)
 
-    def replace_nested(self, client, compact, wide):
+    def replace_nested(self, client, compact, wide, incompatible=()):
         fixed = self.root / "fixed.o"
         obj = self.root / "provider.o"
         self.client.write_text(client)
@@ -324,6 +332,7 @@ class DynClients(unittest.TestCase):
                 f"--link-lib={obj}", "-o", self.exe)
         for source, expected in (
             (compact, "1 40 2"), (wide, "2 17 25"),
+            *((source, None) for source in incompatible),
             (wide.replace("pub left: i64, pub right: i64", "pub right: i64, pub left: i64"), None),
             (wide.replace("trait Source {", "trait Source: NoDrop {"), None),
             (wide.replace("fn tag(self)", "@no_suspend\n    fn tag(self)"), None),
