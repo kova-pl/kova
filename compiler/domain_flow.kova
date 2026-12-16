@@ -26,7 +26,7 @@ fn domain_start(frame_scope: FrameScope) -> DomainBody {
     let graph = move_graph_of(frame_scope).move_flow
     let body = DomainBody { graph: graph, returned: domain_column(p.relations), destroyed: domain_column(p.relations),
         expressions: DomainMap[String, i64].new(), locals: DomainVec[String].new(),
-        accesses: DomainVec[DomainEvent].new() }
+        accesses: DomainVec[DomainEvent].new(), cleanups: DomainVec[DomainCleanup].new() }
     let slot = p.bodies.len()
     let _graph = p.graphs.insert(graph, slot)
     let owner = body_frame_of(frame_scope).suspend_scope
@@ -100,13 +100,14 @@ fn domain_read(frame_scope: FrameScope, binding: i64, pos: i64) {
     }
 }
 
-fn domain_project(frame_scope: FrameScope, base: String, field: String, rendered: String) {
+fn domain_project(frame_scope: FrameScope, base: String, field: String, rendered: String, read: bool) {
     let Some(body) = domain_active(frame_scope) else { return }
     let Some(source) = body.expressions.get(base) else { return }
     let p = escape_summary_of(frame_scope).domains
     let projected = domain_column(p.relations)
     domain_transfer(p.relations, source, projected, field + ".", "", false, cur_pos(frame_scope) - 1)
     let _expr = body.expressions.insert(rendered, projected)
+    if !read { return }
     // Narrow only the immediately preceding read of this base. Another
     // projection on a later expression cannot discharge an earlier access.
     if let Some(last) = body.accesses.last() {
@@ -115,6 +116,15 @@ fn domain_project(frame_scope: FrameScope, base: String, field: String, rendered
                 DomainEvent { value: projected, node: last.node, pos: last.pos, destroy: false })
         }
     }
+}
+
+// The source CFG already distinguishes each armed flag of a composite.
+fn domain_arm_cleanup(frame_scope: FrameScope, place: String) {
+    let Some(body) = domain_active(frame_scope) else { return }
+    let Some(value) = body.expressions.get(place) else { return }
+    let node = ivec_get(body.graph, 3)
+    if node < 0 || ivec_get(ivec_get(ivec_get(body.graph, 0), node), 0) != FLOW_OP_DROP_ARM { return }
+    body.cleanups.push(DomainCleanup { value: value, armed: node })
 }
 
 fn domain_construct(frame_scope: FrameScope, rendered: String, fields: i64, values: i64, first: i64, count: i64) {
@@ -249,7 +259,7 @@ fn domain_follow(graph: i64, source: i64, queue: i64) {
     }
 }
 
-fn domain_reachable(body: DomainBody, start: i64) -> i64 {
+fn domain_reachable(body: DomainBody, start: i64, stop_drop: i64) -> i64 {
     let nodes = ivec_get(body.graph, 0)
     let queue = ivec_new()
     let seen = ivec_new()
@@ -263,6 +273,11 @@ fn domain_reachable(body: DomainBody, start: i64) -> i64 {
         ivec_set(seen, current, 1)
         let node = ivec_get(nodes, current)
         let op = ivec_get(node, 0)
+        if stop_drop != 0 {
+            let target = ivec_get(node, 1)
+            if (op == FLOW_OP_DROP_DISARM && target == stop_drop) ||
+                (op == 6 && target == ivec_get(stop_drop, 0)) { continue }
+        }
         if op == 5 || op == 12 {
             let _entry = ivec_push(queue, ivec_get(ivec_get(node, 1), 0))
         }
@@ -296,12 +311,27 @@ fn domain_overlaps(p: DomainProgram, retired: i64, accessed: i64) -> bool {
 fn validate_domain_retirements(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope,
                                request_scope: RequestScope, p: DomainProgram, body: DomainBody) {
     if domain_rows(p.relations, body.destroyed).is_empty() { return }
-    let entry = domain_reachable(body, 0)
+    let entry = domain_reachable(body, 0, 0)
     for i in 0..body.accesses.len() {
         let kill = body.accesses.index_get(i)
         if !kill.destroy || domain_rows(p.relations, kill.value).is_empty() ||
             ivec_get(entry, kill.node) == 0 { continue }
-        let reached = domain_reachable(body, kill.node)
+        let nodes = ivec_get(body.graph, 0)
+        for k in 0..body.cleanups.len() {
+            let cleanup = body.cleanups.index_get(k)
+            // Later registrations run before a previously registered defer.
+            if cleanup.armed > kill.node || ivec_get(entry, cleanup.armed) == 0 ||
+                !domain_overlaps(p, kill.value, cleanup.value) { continue }
+            let flag = ivec_get(ivec_get(nodes, cleanup.armed), 1)
+            let armed = domain_reachable(body, cleanup.armed, flag)
+            if ivec_get(armed, kill.node) != 0 {
+                report_error_at_with_trace(input_scope, frame_scope, report_scope, request_scope, kill.pos, "E0707",
+                    "implicit cleanup may access a destroyed ArenaMgr; release the dependent value before destroy()",
+                    "cleanup armed at line " + i64_text(token_line(token_buffer_of(input_scope), ivec_get(flag, 0))))
+                break
+            }
+        }
+        let reached = domain_reachable(body, kill.node, 0)
         for j in 0..body.accesses.len() {
             let read = body.accesses.index_get(j)
             if read.destroy || ivec_get(reached, read.node) == 0 || (read.node == kill.node && j <= i) { continue }

@@ -118,6 +118,23 @@ class DomainSourceTests(unittest.TestCase):
             result = self.invoke(main(code), "check")
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_armed_cleanup_counts_as_last_use(self):
+        source = """import std.collections.{Vec}
+import std.mem.{ArenaMgr, ByteSize}
+fn main() {
+    let a = ArenaMgr.create(ByteSize.b(4096))
+    let mut v = Vec[i64].new_in(a)
+    v.push(42)
+    a.destroy()
+}
+"""
+        self.rejected(source, "a.destroy()")
+        deferred = source.replace("    a.destroy()\n", "").replace(
+            "    let mut v", "    defer a.destroy()\n    let mut v"
+        )
+        result = self.invoke(deferred, "check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_erasure_and_capture(self):
         dyn = """trait Reader { fn read(self) -> i64 }
 struct Source { arena: ArenaMgr }
