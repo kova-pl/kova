@@ -982,6 +982,31 @@ fn member_discovery_hint(input_scope: InputScope, decl_scope: DeclScope, frame_s
     return hint
 }
 
+// An initialized field owns its value until the entire record is ready.
+// Register it before parsing the next field so propagation sees the same
+// live destructor in the move graph and in the emitted cleanup.
+fn add_field_operand(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, base: i64, values: i64, expr: String, prelude: String, ty: i64, pos: i64) {
+    let owned = ty >= 0 && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) &&
+        linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) != FLOW_LINEAR
+    if ty < 0 || (!owned && var_count(frame_scope) == base) {
+        add_operand(values, expr, prelude, ty)
+        return
+    }
+    // Force even a final non-owning initializer before disarming the prefix.
+    let previous = begin_capture(emit_scope)
+    let temporary = placement_temporary(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, expr)
+    if owned {
+        let name = str_slice(temporary, 5, str_len(temporary) - 1)
+        let _binding = reg_named_var(decl_scope, frame_scope, pos, name, ty, 0)
+        register_affine_drop(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, var_count(frame_scope) - 1)
+    }
+    let setup = end_capture(emit_scope, previous)
+    let index = svec_len(ivec_get(values, 0))
+    add_operand(values, temporary, prelude + setup, ty)
+    // Already materialized in the captured field prelude.
+    ivec_set(ivec_get(values, 3), index, 1)
+}
+
 fn parse_struct_literal(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ty: i64) -> String {
     check_arena_collection(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, ty)
     let declaration = ivec_get(aggregate_entry(decl_scope, ty), 0)
@@ -1010,6 +1035,7 @@ fn parse_struct_literal(input_scope: InputScope, decl_scope: DeclScope, frame_sc
     let values: i64 = operand_list()
     let seen: i64 = ivec_new()
     let mut spread: i64 = -1
+    let field_base = var_count(frame_scope)
     let before_fields: i64 = flow_current(move_graph_of(frame_scope))
     let field_entry: i64 = flow_label(move_graph_of(frame_scope))
     flow_select(move_graph_of(frame_scope), field_entry)
@@ -1069,7 +1095,7 @@ fn parse_struct_literal(input_scope: InputScope, decl_scope: DeclScope, frame_sc
             let _seen: i64 = ivec_push(seen, index)
             coerced = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, value_pos, field_ty, value, "field `" + field + "`")
         }
-        add_operand(values, coerced, prelude, get_last_ty(body_frame_of(frame_scope)))
+        add_field_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, field_base, values, coerced, prelude, get_last_ty(body_frame_of(frame_scope)), value_pos)
         let _field: i64 = svec_push(fields, field)
         if !consume_kind(input_scope, frame_scope, 44) {
             break
@@ -1090,7 +1116,7 @@ fn parse_struct_literal(input_scope: InputScope, decl_scope: DeclScope, frame_sc
                 } else {
                     let field_ty: i64 = ivec_get(types, i)
                     let default_value: String = struct_field_default_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, field_ty, default_start)
-                    add_operand(values, default_value, "", field_ty)
+                    add_field_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, field_base, values, default_value, "", field_ty, default_start)
                     let _field: i64 = svec_push(fields, svec_get(names, i))
                 }
                 let _seen: i64 = ivec_push(seen, i)
@@ -1099,6 +1125,10 @@ fn parse_struct_literal(input_scope: InputScope, decl_scope: DeclScope, frame_sc
         }
     }
     emit_operand_preludes(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, values, spread)
+    for binding in field_base..var_count(frame_scope) {
+        update_affine_drop(input_scope, frame_scope, emit_scope, report_scope, request_scope, binding, var_kir_value(frame_scope, binding), false)
+    }
+    restore_vars(frame_scope, field_base)
     let exprs: i64 = ivec_get(values, 0)
     let out: i64 = buf_new()
     if spread >= 0 {

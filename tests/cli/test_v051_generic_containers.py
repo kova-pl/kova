@@ -124,3 +124,98 @@ fn main() -> i64 {
     assert not binary.exists()
     for diagnostics in (kova.diagnostics(source), json.loads(build.stdout)["diagnostics"]):
         assert [(d["code"], d["line"]) for d in diagnostics] == [(code, line)]
+
+
+@pytest.mark.parametrize("opt", [0, 2])
+@pytest.mark.parametrize(("setup", "first"), [
+    ("", "ticket(2)?"),
+    ("let owned = ticket(2)?", "move owned"),
+])
+def test_partial_record_drops_only_initialized_fields(kova, opt, setup, first):
+    body = """
+fn ticket(n: i64) -> Result[Ticket, i64] {
+    println(f"init {n}")
+    if n == 3 { return Err(42) }
+    return Ok(Ticket { id: n })
+}
+fn fill() -> Result[Vec[Pair[Ticket]], i64] {
+    let mut rows = Vec[Pair[Ticket]].with_capacity(1)
+    rows.push(Pair[Ticket] { a: ticket(0)?, b: ticket(1)? })
+    SETUP
+    rows.push(Pair[Ticket] { a: FIRST, b: ticket(3)? })
+    return Ok(move rows)
+}
+fn main() -> i64 {
+    let out = fill() catch n { println("done"); return n }
+    return 1
+}
+"""
+    run_native(kova, opt, body.replace("SETUP", setup).replace("FIRST", first), [
+        "init 0", "init 1", "init 2", "init 3", "drop 2", "drop 1", "drop 0", "done",
+    ])
+
+
+@pytest.mark.parametrize(("attribute", "tail", "error"), [
+    ("", "1", None),
+    ("", "maybe()?", "E0238"),
+    ("@io", "maybe()?", None),
+])
+def test_partial_record_drop_effects(kova, attribute, tail, error):
+    program = HEADER + f"""
+struct Row[T] {{ item: T, index: i64 }}
+fn maybe() -> Result[i64, i64] {{ return Err(42) }}
+{attribute}
+pub fn pass(move input: Ticket) -> Result[Row[Ticket], i64] {{
+    return Ok(Row[Ticket] {{ item: move input, index: {tail} }})
+}}
+fn main() -> i64 {{ return 42 }}
+"""
+    source = kova.source("main.kova", program)
+    if error is None:
+        kova.run("check", source)
+    else:
+        diagnostics = kova.diagnostics(source)
+        line = program[:program.index("pub fn pass")].count("\n") + 1
+        assert [(d["code"], d["line"]) for d in diagnostics] == [(error, line)]
+        assert "pass -> drop -> println" in diagnostics[0]["message"]
+
+
+def test_partial_record_with_non_owning_tail(kova):
+    run_native(kova, 0, """
+struct Row[T] { item: T, index: i64 }
+fn maybe() -> Result[i64, i64] { return Err(42) }
+@io
+pub fn pass(move input: Ticket) -> Result[Row[Ticket], i64] {
+    return Ok(Row[Ticket] { item: move input, index: maybe()? })
+}
+fn main() -> i64 {
+    let out = pass(Ticket { id: 9 }) catch n { println("done"); return n }
+    return 1
+}
+""", ["drop 9", "done"])
+
+
+@pytest.mark.parametrize("fallible", [False, True])
+def test_partial_record_suspending_drop(kova, fallible):
+    tail = "maybe()?" if fallible else "1"
+    program = f"""
+@unique
+struct Ticket {{ id: i64 }}
+impl Drop for Ticket {{
+    fn drop(move self) -> void {{ let _n = select {{ tick_ns(0) => 0 }} }}
+}}
+struct Row[T] {{ item: T, index: i64 }}
+fn maybe() -> Result[i64, i64] {{ return Err(42) }}
+@no_suspend
+fn pass(move input: Ticket) -> Result[Row[Ticket], i64] {{
+    return Ok(Row[Ticket] {{ item: move input, index: {tail} }})
+}}
+"""
+    source = kova.source("main.kova", program)
+    if not fallible:
+        kova.run("check", source)
+    else:
+        diagnostics = kova.diagnostics(source)
+        line = program[:program.index("return Ok(Row")].count("\n") + 1
+        assert [(d["code"], d["line"]) for d in diagnostics] == [("E0220", line)]
+        assert "drop -> select" in diagnostics[0]["message"]
