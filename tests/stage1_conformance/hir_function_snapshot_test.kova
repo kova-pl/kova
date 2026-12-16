@@ -1,0 +1,50 @@
+package kova_stage1
+
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.fact_contract.{FnEffectCostFact}
+import stage1.hir_facts.function_snapshot.{HirSourceBlock, HirSourceAnchor, snapshot_source_cfg, snapshot_function_facts}
+
+fn require_fact[T](value: Option[T]) -> T {
+    return match value {
+        Some(row) => row,
+        None => { assert_msg(false, "missing fact"); require_fact(value) },
+    }
+}
+
+fn main() {
+    let site = HirSourceAnchor { file: "widget.kova", line: 9, column: 7 }
+    let blocks = DomainVec[HirSourceBlock].new()
+    let edges = DomainVec[i64].new()
+    defer blocks.drop()
+    defer edges.drop()
+    let effects = FnEffectCostFact { may_suspend: Some(true) }
+    assert(snapshot_source_cfg("ui", "render", site, false, 0, true, blocks, edges).is_none())
+    // Detached cleanup at block 1 invokes block 2. Block 3 is dead.
+    blocks.push(HirSourceBlock { successor_end: 1 })
+    blocks.push(HirSourceBlock { successor_end: 2, cleanup: true, cleanup_mask: 2, anchor: site })
+    blocks.push(HirSourceBlock { successor_end: 3, cleanup: true, cleanup_mask: 1, anchor: site })
+    blocks.push(HirSourceBlock { successor_end: 3, gap: true })
+    edges.push(1)
+    edges.push(2)
+    edges.push(0)
+    let body = snapshot_source_cfg("ui", "render", site, false, 0, true, blocks, edges)
+    let facts = snapshot_function_facts(body, effects)
+    assert_eq(require_fact(body).reachable, 3)
+    assert_eq(require_fact(body).first_cleanup.line, 9)
+    assert_eq(require_fact(facts.cleanup.cleanup_edges), 3)
+    assert(require_fact(facts.effects.may_suspend))
+    assert(facts.cleanup.cancel_quiescent.is_none())
+    let _gap = edges.set(2, 3)
+    let closure = snapshot_source_cfg("ui", "render#1", site, true, 1, true, blocks, edges)
+    assert(require_fact(closure).gap)
+    assert_eq(require_fact(closure).captures, 1)
+    assert(snapshot_function_facts(closure, effects).cleanup.cleanup_edges.is_none())
+    let _back = edges.set(2, 0)
+    let _unknown = blocks.set(1, HirSourceBlock { successor_end: 2, cleanup: true, cleanup_mask: -1, anchor: site })
+    assert(require_fact(snapshot_source_cfg("ui", "render", site, false, 0, true, blocks, edges)).explicit_cleanup.is_none())
+    let _missing = blocks.set(1, HirSourceBlock { successor_end: 2, cleanup: true, cleanup_mask: 2 })
+    assert(require_fact(snapshot_source_cfg("ui", "render", site, false, 0, true, blocks, edges)).explicit_cleanup.is_none())
+    let _bad = edges.set(1, 4)
+    assert(snapshot_source_cfg("ui", "render", site, false, 0, true, blocks, edges).is_none())
+    assert(snapshot_function_facts(None, effects).cleanup.cleanup_edges.is_none())
+}

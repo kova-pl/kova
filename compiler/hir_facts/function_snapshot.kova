@@ -1,0 +1,112 @@
+//! A source-flow projection, scoped to a single function. Block and edge
+//! slots die with the projection. Only source anchors and facts escape.
+//! Coverage here is for explicit defer edges, never proof of Drop, unwind,
+//! cancellation quiescence, alias freedom, or a verified PIR body.
+package stage1.hir_facts
+
+import stage1.storage.vec.{DomainVec}
+import stage1.hir_facts.fact_contract.{
+    FACT_CLEANUP_NORMAL, FACT_CLEANUP_ERROR, FACT_CLEANUP_CANCEL,
+    FnEffectCostFact, HirFunctionFacts, PrefixCleanupQuiescenceFact,
+}
+
+pub struct HirSourceAnchor {
+    pub file: String = "",
+    pub line: i64 = 0,
+    pub column: i64 = 0,
+}
+
+pub struct HirSourceBlock {
+    // Successors are contiguous, including detached cleanup invocations.
+    pub successor_end: i64,
+    pub cleanup: bool = false,
+    pub cleanup_mask: i64 = -1,
+    pub anchor: HirSourceAnchor = HirSourceAnchor {},
+    pub gap: bool = false,
+}
+
+pub struct HirBodySnapshot {
+    pub package_path: String,
+    pub name: String,
+    pub declaration: HirSourceAnchor,
+    pub closure: bool = false,
+    pub captures: i64 = 0,
+    pub blocks: i64 = 0,
+    pub edges: i64 = 0,
+    pub reachable: i64 = 0,
+    pub cleanup_sites: i64 = 0,
+    pub first_cleanup: HirSourceAnchor = HirSourceAnchor {},
+    pub gap: bool = false,
+    pub first_gap: HirSourceAnchor = HirSourceAnchor {},
+    pub explicit_cleanup: Option[i64] = None,
+}
+
+fn has_anchor(anchor: HirSourceAnchor) -> bool {
+    return anchor.file != "" && anchor.line > 0 && anchor.column > 0
+}
+
+// No cached facts are accepted as input. Invalid structure invalidates the
+// entire result. Unreachable instructions cannot grant or poison evidence.
+pub fn snapshot_source_cfg(pkg: String, name: String, declaration: HirSourceAnchor,
+                           closure: bool, captures: i64, has_defer: bool,
+                           blocks: DomainVec[HirSourceBlock], edges: DomainVec[i64]) -> Option[HirBodySnapshot] {
+    if blocks.len() == 0 || pkg == "" || name == "" || !has_anchor(declaration) || captures < 0 { return None }
+    let seen = DomainVec[bool].with_capacity(blocks.len())
+    defer seen.drop()
+    let queue = DomainVec[i64].with_capacity(blocks.len())
+    defer queue.drop()
+    let mut end = 0
+    for block in blocks {
+        if block.successor_end < end || block.successor_end > edges.len() { return None }
+        if block.cleanup && (!has_defer || block.successor_end == end) { return None }
+        end = block.successor_end
+        seen.push(false)
+    }
+    if end != edges.len() { return None }
+    for target in edges {
+        if target < 0 || target >= blocks.len() { return None }
+    }
+    let mut result = HirBodySnapshot { package_path: pkg, name: name, declaration: declaration,
+        closure: closure, captures: captures, blocks: blocks.len(), edges: edges.len() }
+    queue.push(0)
+    let _entry = seen.set(0, true)
+    let mut mask = 0
+    while result.reachable < queue.len() {
+        let index = queue.index_get(result.reachable)
+        result.reachable += 1
+        let block = blocks.index_get(index)
+        let bit = block.cleanup_mask
+        let known = bit == 0 || bit == FACT_CLEANUP_NORMAL || bit == FACT_CLEANUP_ERROR || bit == FACT_CLEANUP_CANCEL
+        if block.gap || (block.cleanup && (!known || !has_anchor(block.anchor))) {
+            if !result.gap { result.first_gap = block.anchor }
+            result.gap = true
+        }
+        if block.cleanup {
+            if result.cleanup_sites == 0 { result.first_cleanup = block.anchor }
+            result.cleanup_sites += 1
+            mask |= bit
+        }
+        let start = if index == 0 { 0 } else { blocks.index_get(index - 1).successor_end }
+        for edge in start..block.successor_end {
+            let target = edges.index_get(edge)
+            if !seen.index_get(target) {
+                let _marked = seen.set(target, true)
+                queue.push(target)
+            }
+        }
+    }
+    if has_defer && !result.gap { result.explicit_cleanup = Some(mask) }
+    return Some(result)
+}
+
+// The declaration's effect contract is supplied by the caller after body
+// effect resolution. Never upgrade missing evidence to a zero edge mask.
+pub fn snapshot_function_facts(body: Option[HirBodySnapshot], effects: FnEffectCostFact) -> HirFunctionFacts {
+    if let Some(snapshot) = body {
+        if !snapshot.gap && snapshot.reachable > 0 && snapshot.reachable <= snapshot.blocks {
+            return HirFunctionFacts { effects: effects,
+                cleanup: PrefixCleanupQuiescenceFact { cleanup_edges: snapshot.explicit_cleanup } }
+        }
+    }
+    return HirFunctionFacts { effects: effects }
+}
