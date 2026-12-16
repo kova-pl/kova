@@ -1,6 +1,7 @@
 package kova_stage1
 
 import aggregates_helpers
+import capabilities
 
 
 import runtime_abi
@@ -446,6 +447,15 @@ fn parse_trait_bound(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     let pos = cur_pos(frame_scope)
     let name = peek_text(input_scope, frame_scope)
     if !expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_IDENT, "a trait bound") { return (name, -1) }
+    let cap = capability_bound(name)
+    if cap != -1 && peek_kind(input_scope, frame_scope) != TOK_DOT {
+        if peek_kind(input_scope, frame_scope) == TOK_LBRACKET {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0210", "capability `" + name + "` does not take arguments")
+            skip_type_arguments(input_scope, frame_scope, report_scope, request_scope)
+            return (name, -1)
+        }
+        return (name, cap)
+    }
     let qualified = qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos))
     let mut resolved = if resolve { resolve_package_type_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name) } else { name }
     let mut spelling = token_text(token_buffer_of(input_scope), cur_pos(frame_scope) - 1)
@@ -487,7 +497,7 @@ fn parse_type_parameters(input_scope: InputScope, decl_scope: DeclScope, frame_s
             while more {
                 let bound_pos = cur_pos(frame_scope)
                 let (_name, trait_ty) = parse_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, validate_bounds)
-                if validate_bounds {
+                if validate_bounds && trait_ty >= 0 {
                     check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, bound_pos, trait_ty)
                 }
                 more = consume_kind(input_scope, frame_scope, TOK_PLUS)
@@ -529,7 +539,7 @@ fn validate_trait_bounds(input_scope: InputScope, decl_scope: DeclScope, frame_s
         let mut more = true
         while more {
             let (name, trait_ty) = parse_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true)
-            if trait_ty < 0 || !implements_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, owner) {
+            if !satisfies_declared_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, owner) {
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(check, 0), "E0210", "type " + type_name(input_scope, decl_scope, owner) + " does not implement trait `" + name + "`")
             }
             more = consume_kind(input_scope, frame_scope, TOK_PLUS)
