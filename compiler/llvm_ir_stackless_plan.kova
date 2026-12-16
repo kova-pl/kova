@@ -328,6 +328,23 @@ fn lis_close_plan(plan: LisPlan) {
     symbols.drop()
 }
 
+// lil_host_text_entry emits a C wrapper at the original symbol and a
+// native implementation at .value. Both must obey the same PIR decision.
+// Never strip suffixes from other symbols or accept a detached implementation.
+fn lis_pir_owner(plan: LisPlan, name: String) -> String {
+    if name != "stage1_analyze_snapshot.value" && name != "stage1_format_source.value" { return name }
+    let base = byte_slice(name, 0, byte_len(name) - byte_len(".value"))
+    let Some(wrapper) = plan.effects.ids.get("keel_fn_" + base) else { return name }
+    for block in plan.functions.index_get(wrapper).blocks {
+        for inst in block.instructions {
+            if let Some(call) = lis_is_call(inst) {
+                if call.callee == "keel_fn_" + name { return base }
+            }
+        }
+    }
+    return name
+}
+
 @allow(W1001, reason: "Optional spawn roots retain stackful execution when lowering fails")
 fn lis_plan_module(plan: LisPlan, options: LisOptions) -> Result[bool, String] {
     let functions = plan.functions
@@ -336,7 +353,8 @@ fn lis_plan_module(plan: LisPlan, options: LisOptions) -> Result[bool, String] {
             let fnc = functions.index_get(i)
             if fnc.blocks.is_empty() { continue }
             // Host entry adapters and generated trampolines have no Kova body.
-            let Some(owner) = strip_prefix(fnc.name, "keel_fn_") else { continue }
+            let Some(symbol) = strip_prefix(fnc.name, "keel_fn_") else { continue }
+            let owner = if decisions.contains(symbol) { symbol } else { lis_pir_owner(plan, symbol) }
             let Some(may) = decisions.get(owner) else {
                 return Err("unknown PIR frame owner " + owner)
             }
