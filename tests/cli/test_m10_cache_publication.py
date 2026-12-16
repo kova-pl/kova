@@ -1,4 +1,5 @@
 """Separate compiler processes must agree even when local records are torn."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -54,6 +55,40 @@ class Publication(unittest.TestCase):
         checksum = hashlib.sha256(rel + b"\n" + body).hexdigest().encode()
         self.assertEqual(header.split(b"\t"), [b"keel.cache.v2", str(len(body)).encode(), checksum])
         return json.loads(body)
+
+    def test_concurrent_publish_repair_and_relocate(self):
+        # Keep each local directory independent, sharing only the global CAS.
+        roots = [self.project(f"worktree{i}", 42) for i in range(3)]
+        cold = self.build(self.project("reference", 42), 42, disabled=True)
+        self.assertEqual((cold["frontend_whole_hits"], cold["cgu_hits"]), (0, 0))
+        with ThreadPoolExecutor(max_workers=len(roots)) as pool:
+            reports = list(pool.map(self.build, roots, [42] * len(roots)))
+            moved = self.project("mirror", 42)
+            warm = self.build(moved, 42)
+            total = warm["cgu_total"]
+            self.assertGreater(total, 1, warm)
+            self.assertEqual((warm["frontend_whole_hits"], warm["cgu_hits"]), (1, total))
+            self.assertTrue(all(row["cgu_total"] == total for row in reports))
+            [entry] = (self.cache / "frontend-v1/entries").glob("*/*.json")
+            digest = self.manifest(entry)["kir"]
+            snapshot = self.cache / "frontend-v1/kir" / digest[:2] / f"{digest}.kbir"
+            original = snapshot.read_bytes()
+            snapshot.chmod(0o600)
+            snapshot.write_bytes(original[:10])
+            # Corrupt just one payload but keep the index and object size.
+            objects = sorted((self.cache / "cas").glob("*/cgu-*.o"))
+            self.assertEqual(len(objects), total)
+            obj = objects[0]
+            data = obj.read_bytes()
+            obj.chmod(0o600)
+            obj.write_bytes(bytes([data[0] ^ 1]) + data[1:])
+            repaired = list(pool.map(self.build, roots, [42] * len(roots)))
+        self.assertTrue(any(r["frontend_invalidations"] for r in repaired), repaired)
+        self.assertTrue(any(r["cgu_misses"] for r in repaired), repaired)
+        self.assertEqual(snapshot.read_bytes(), original)
+        self.assertEqual(obj.read_bytes(), data)
+        final = self.build(moved, 42)
+        self.assertEqual((final["frontend_whole_hits"], final["cgu_hits"]), (1, total))
 
     def test_project_memo_binds_file_stamp_to_content(self):
         self.env["KEEL_CACHE_ACCEL"] = "1"
