@@ -183,8 +183,8 @@ class KpirBinaryProtocol(unittest.TestCase):
         pod_data, inst_data, operands, spans, edges, scopes, extra, files, content = (s[1] for s in sections)
         self.assertEqual(len(pod_data), 2 * POD.size)
         pods = tuple(POD.iter_unpack(pod_data))
-        self.assertEqual(pods[0][:-1], (76, 38, 0, 14, 0, 9, 0, 2, 0, 1, 0, 0, 0))
-        self.assertEqual(pods[1][:-1], (125, 39, 14, 15, 9, 14, 2, 0, 1, 1, 0, 0, 0x0102030405060709))
+        self.assertEqual(pods[0][:-1], (71, 33, 0, 14, 0, 9, 0, 2, 0, 1, 0, 0, 0))
+        self.assertEqual(pods[1][:-1], (121, 34, 14, 15, 9, 14, 2, 0, 1, 1, 0, 0, 0x0102030405060709))
         self.assertEqual(pod_data[44:48], b"\0" * 4)
         self.assertEqual(tuple(SPAN.iter_unpack(spans)), ((4, 1, 0),) + ((5, 3, 0),) * 8 + (
             (10, 1, 1), (11, 5, 1), (12, 5, 1), (13, 5, 1), (14, 5, 1),
@@ -196,31 +196,34 @@ class KpirBinaryProtocol(unittest.TestCase):
         self.assertEqual(edge_rows, ((0, 1), (0, 2)))
 
         operand_rows = tuple(OPERAND.iter_unpack(operands))
+        # The first pod now carries a 32-byte dependency digest before demo.entry.
+        self.assertEqual(operand_rows[120][:2], (3, 2))
+        self.assertEqual(operand_rows[120][3], 32)
         for operand_id, tag, type_id, payload in (
             (0, 2, NONE, b"lkp.intrinsic"),
-            (41, 3, 14, struct.pack("<Q", 0)),
-            (62, 3, 14, struct.pack("<Q", 1)),
-            (76, 1, 38, b"demo.helper"),
-            (125, 1, 39, b"demo.entry"),
+            (36, 3, 14, struct.pack("<Q", 0)),
+            (57, 3, 14, struct.pack("<Q", 1)),
+            (71, 1, 33, b"demo.helper"),
+            (121, 1, 34, b"demo.entry"),
         ):
             kind, ty, start, size = operand_rows[operand_id]
             self.assertEqual((kind, ty, content[start:start + size]), (tag, type_id, payload))
-        self.assertEqual(operand_rows[100], (4, 37, 9, 0))
+        self.assertEqual(operand_rows[95], (4, 32, 9, 0))
         self.assertEqual(tuple(content[start:start + size] for start, size in PAIR.iter_unpack(files)),
                          (b"helper.kova", b"entry.kova"))
 
         insts = tuple(INST.iter_unpack(inst_data))
         self.assertEqual(len(insts), 29)
         self.assertEqual(insts[0], (14, 0, NONE, NONE, 0, 4, 0, 1, 0))
-        self.assertEqual(insts[6], (3, 0, 6, 14, 62, 0, 0, 7, 0))
+        self.assertEqual(insts[6], (3, 0, 6, 14, 57, 0, 0, 7, 0))
         self.assertEqual(insts[18], (13, 0, 4, 14, 56, 2, 0, 5, 0))
         self.assertEqual(insts[20], (13, 0, 6, 14, 63, 2, 0, 7, 0))
         self.assertEqual(insts[21], (15, 0, 7, 31, 65, 2, 0, 8, 0))
         words = tuple(value for value, in U32.iter_unpack(extra))
-        self.assertEqual(words[:4], (40, 2, 41, 1))  # Switch selector, default, case and block.
-        self.assertEqual(words[56:58], (76, 94))     # Direct call.
-        self.assertEqual(words[63:65], (100, 101))   # Indirect call.
-        self.assertEqual(words[65:67], (102, 103))   # Aggregate fields.
+        self.assertEqual(words[:4], (35, 2, 36, 1))  # Switch selector, default, case and block.
+        self.assertEqual(words[56:58], (71, 89))     # Direct call.
+        self.assertEqual(words[63:65], (95, 96))   # Indirect call.
+        self.assertEqual(words[65:67], (97, 98))   # Aggregate fields.
         for pod in pods:
             self.assertEqual(pod[-1], body_digest(pod, insts, operand_rows, words, edge_rows, content))
 
