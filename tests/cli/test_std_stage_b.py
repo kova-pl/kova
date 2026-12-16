@@ -52,8 +52,8 @@ class StageBSdkTests(unittest.TestCase):
         layers = dict(abi="l3_abi_v3", l3_anchored_to_l1=True, l1_public_contract="a"*16,
                       l2_private_impl_summary="b"*16, l3_entry_abi="c"*16)
         target = "wasm32-unknown-unknown 4 little"
-        payload = "kova.semantic-facts.v3\nstd.sdk_generic\n" + target + "\n" + json.dumps(rows, separators=(",", ":"))
-        facts = [3, target, blake3_256(payload.encode()).hex(), rows]
+        payload = "kova.semantic-facts.v4\nstd.sdk_generic\n" + target + "\n" + json.dumps(rows, separators=(",", ":"))
+        facts = [4, target, blake3_256(payload.encode()).hex(), rows]
         return dict(version=3, fingerprint="e"*16, semantic_fingerprint="e"*16,
                     summary=dict(package="std.sdk_generic", bmeta_layers=layers,
                                  semantic_facts=facts, **declarations))
@@ -68,7 +68,7 @@ class StageBSdkTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid v3 metadata"):
             validate_metadata(header, "std.sdk_generic")
 
-        payload = f"kova.semantic-facts.v3\nstd.sdk_generic\n{target}\n[  ]"
+        payload = f"kova.semantic-facts.v4\nstd.sdk_generic\n{target}\n[  ]"
         corrected = header.replace(digest, blake3_256(payload.encode()).hex())
         self.assertEqual(validate_metadata(corrected, "std.sdk_generic")["semantic_facts"][3], [])
 
@@ -76,7 +76,7 @@ class StageBSdkTests(unittest.TestCase):
         doc = self.metadata([])
         facts = doc["summary"]["semantic_facts"]
         self.validate_document(doc, "std.sdk_generic")
-        for bad in ([], [2, *facts[1:]], [3.0, *facts[1:]], [3, "", *facts[2:]],
+        for bad in ([], [2, *facts[1:]], [3, *facts[1:]], [4.0, *facts[1:]], [4, "", *facts[2:]],
                     [*facts[:2], "bad", []], [*facts[:3], {}], [*facts[:3], [[]]]):
             with self.subTest(facts=bad), self.assertRaises(ValueError):
                 self.validate_document(dict(doc, summary=dict(doc["summary"], semantic_facts=bad)), "std.sdk_generic")
@@ -104,6 +104,10 @@ class StageBSdkTests(unittest.TestCase):
             self.validate_document(doc, "std.sdk_generic")
 
         check([row, nominal])
+        for flags in (128, 128 | 256 | 32, 1024, 2048):
+            value = [flags, flags, *param[2:]]
+            with self.subTest(flags=flags), self.assertRaises(ValueError):
+                check([[*row[:3], [result, value], effects]])
         for index, bad in ((0, 128), (0, 1), (1, 128), (2, 7), (3, 5), (4, 6), (5, 0),
                            (6, None), (7, None), (7, 0), (7, 3), (9, 16), (9, 7),
                            (10, False), (3, 1), (4, 3), (11, 7), (11, None)):

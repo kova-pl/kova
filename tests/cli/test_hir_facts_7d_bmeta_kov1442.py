@@ -166,13 +166,13 @@ class HirFacts7DBmetaTests(unittest.TestCase):
     def test_seven_dimensions(self):
         document = self.emit(self.write("provider.kova", SOURCE))
         version, target, fingerprint, rows = document["summary"]["semantic_facts"]
-        self.assertEqual(version, 3)
+        self.assertEqual(version, 4)
         self.assertTrue(target)
         self.assertRegex(fingerprint, r"^[0-9a-f]{64}$")
         items = {(row[0], row[1]): row for row in rows}
         self.assertEqual(items["fn", "inspect_bytes"][4][7:], [None, None])
         scalar, array, pair, boolean = items["fn", "inspect_bytes"][3]
-        self.assertEqual(scalar[:3], [127, 31, 1])  # D1 exact scalar, D2 value storage
+        self.assertEqual(scalar[:3], [1023, 927, 1])  # D1 exact scalar, D2 value storage
         self.assertFalse(boolean[1] & 2)  # bool is not any-bit-pattern
         self.assertEqual(items["fn", "unknown"][3][1][:6], [0, 0, 0, 0, 0, None])
         self.assertEqual(array[5], 4)  # D4 full fixed-array parameter [0, 4)
@@ -571,8 +571,13 @@ fn main() -> i64 {
         rows[0][3].append(rows[0][3][0])
         variants.append(rows)
 
+        for flags in (128, 128 | 256 | 32, 1024, 2048):
+            rows = copy.deepcopy(originals)
+            rows[0][3][0][:2] = [flags, flags]
+            variants.append(rows)
+
         hashes = self.write("hashes.kova", "import std.crypto.{blake3_hex}\nfn main() -> i64 {\n" + "".join(
-            "    println(blake3_hex(" + json.dumps("kova.semantic-facts.v3\nprovider\n" + section[1] + "\n" +
+            "    println(blake3_hex(" + json.dumps("kova.semantic-facts.v4\nprovider\n" + section[1] + "\n" +
                                                   json.dumps(rows, separators=(",", ":"))) + "))\n"
             for rows in variants) + "    return 0\n}\n")
         fingerprints = self.run_kova("run", hashes).stdout.splitlines()

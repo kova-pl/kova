@@ -3,6 +3,7 @@ package kova_stage1
 import stage1.hir_facts.fact_contract.{
     AccessKeepaliveFact, AccessModalityKind, CanonicalPlaceIntervalFact, FnEffectCostFact,
     HirFunctionFacts, HirValueFacts, KeepaliveKind, LayoutWitnessFact, PrefixCleanupQuiescenceFact,
+    FACT_IDENTITY_HANDLE, FACT_UNIQUE_LINEAR, FACT_VALUE_COPY, FACT_VALUE_CLONE,
     StableItemIdentity, StableLocalIdentity, StorageStrategyKind, TypeCapabilityFlagsV2,
 }
 import stage1.storage.vec.{DomainVec}
@@ -10,7 +11,7 @@ import stage1.storage.map.{DomainMap}
 import std.crypto.{blake3_hex}
 import std.json.{JsonCursor, JsonDecodeErr}
 
-const FACT_WIRE_VERSION: i64 = 3
+const FACT_WIRE_VERSION: i64 = 4
 const FACT_WIRE_MAX_INT: i64 = 9223372036854775807
 const FACT_WIRE_TARGET_ERROR: String = "semantic fact layout target differs from the active compilation"
 const FACT_WIRE_ID_ERROR: String = "KFCT0003: invalid or transient identity in semantic facts"
@@ -88,7 +89,7 @@ pub fn bmeta_query_function_facts(facts: BmetaSemanticFacts, identity: StableIte
 }
 
 fn bmeta_fact_digest(owner: String, target: String, rows: String) -> String {
-    return blake3_hex("kova.semantic-facts.v3\n" + owner + "\n" + target + "\n" + rows)
+    return blake3_hex("kova.semantic-facts.v4\n" + owner + "\n" + target + "\n" + rows)
 }
 
 fn bmeta_fact_before(left: String, right: String) -> bool {
@@ -215,9 +216,15 @@ fn bmeta_fact_valid_digest(digest: String) -> bool {
 
 fn bmeta_read_value_facts(cursor: JsonCursor, identity: StableItemIdentity, parameter: i64) -> Result[HirValueFacts, JsonDecodeErr] {
     try cursor.expect_array_start()
-    let known = try bmeta_fact_int(cursor, 127)
-    let flags = try bmeta_fact_int(cursor, 127)
+    let known = try bmeta_fact_int(cursor, 2047)
+    let flags = try bmeta_fact_int(cursor, 2047)
     if flags & known != flags { return Err(JsonDecodeErr.InvalidNumber) }
+    if flags & FACT_VALUE_COPY != 0 && (flags & FACT_VALUE_CLONE == 0 || flags & FACT_UNIQUE_LINEAR != 0) {
+        return Err(JsonDecodeErr.InvalidNumber)
+    }
+    if flags & FACT_IDENTITY_HANDLE != 0 && flags & FACT_VALUE_COPY == 0 {
+        return Err(JsonDecodeErr.InvalidNumber)
+    }
     let storage_kinds = [StorageStrategyKind.UnknownProvenance, StorageStrategyKind.StackOrValue,
         StorageStrategyKind.ArenaBulk, StorageStrategyKind.PoolGenerational, StorageStrategyKind.IndependentBlock,
         StorageStrategyKind.IslandHeap, StorageStrategyKind.MmapPinned]
@@ -300,7 +307,7 @@ fn bmeta_read_fact_item(cursor: JsonCursor, owner: String, mut values: DomainVec
         return Err(JsonDecodeErr.InvalidSyntax)
     }
     let identity = StableItemIdentity {
-        package_path: owner, item_kind: kind, canonical_name: name, signature_digest_hex: signature, ir_schema_version: 3,
+        package_path: owner, item_kind: kind, canonical_name: name, signature_digest_hex: signature, ir_schema_version: 4,
     }
     try bmeta_fact_next(cursor)
     try cursor.expect_array_start()

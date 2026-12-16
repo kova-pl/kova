@@ -10,7 +10,7 @@ import kinds
 import hir_frontend
 import hir_facts.fact_wire
 import target_layout
-import stage1.hir_facts.fact_contract.{HirFunctionFacts, HirValueFacts, StableLocalIdentity}
+import stage1.hir_facts.fact_contract.{FACT_IDENTITY_HANDLE, HirFunctionFacts, HirValueFacts, StableLocalIdentity}
 import stage1.hir_facts.function_snapshot.{HirBodySnapshot, snapshot_function_facts}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
@@ -76,12 +76,13 @@ fn bmeta_insert(items: i64, value: String) {
 }
 
 struct BmetaFactCache {
+    eval_scope: EvalScope,
     types: FrontendHirTypes,
     values: DomainMap[i64, HirValueFacts],
 }
 
-fn bmeta_fact_cache() -> BmetaFactCache {
-    return BmetaFactCache { types: frontend_hir_types(), values: DomainMap[i64, HirValueFacts].create() }
+fn bmeta_fact_cache(eval_scope: EvalScope) -> BmetaFactCache {
+    return BmetaFactCache { eval_scope: eval_scope, types: frontend_hir_types(), values: DomainMap[i64, HirValueFacts].create() }
 }
 
 fn bmeta_value_facts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, mut cache: BmetaFactCache, ty: i64) -> HirValueFacts {
@@ -89,6 +90,23 @@ fn bmeta_value_facts(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     if let Some(facts) = cache.values.get(ty) { return facts }
     let mut facts = frontend_query_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache.types, ty)
     let kind = aggregate_kind(decl_scope, ty)
+    // Only materialized evidence crosses package boundaries. Rigid
+    // parameters remain quantified, never exported as concrete grants.
+    if !is_impl_pattern(decl_scope, ty) {
+        let bounds = [CAP_BOUND_COPY, CAP_BOUND_CLONE, CAP_BOUND_SEND, CAP_BOUND_SYNC]
+        for index in 0..4 {
+            let bound = bounds[index]
+            if capability_satisfied(input_scope, decl_scope, frame_scope, cache.eval_scope, emit_scope, report_scope, request_scope, ty, bound) {
+                let bit = capability_bit(bound)
+                facts.capabilities.known |= bit
+                facts.capabilities.flags |= bit
+            }
+        }
+        if capability_identity_handle(input_scope, decl_scope, ty) {
+            facts.capabilities.known |= FACT_IDENTITY_HANDLE
+            facts.capabilities.flags |= FACT_IDENTITY_HANDLE
+        }
+    }
     // Reuse the compiler's target layout oracle. A generic, erased, or
     // unavailable representation keeps both metrics unknown.
     if ty != TY_VOID && (ty < first_aggregate_type() || kind == AGG_ARRAY ||
@@ -160,7 +178,7 @@ fn bmeta_fact_target(domain: FrontendTargetInfo) -> String {
 fn bmeta_fact_section(rows: i64, owner: String, target: String) -> String {
     let payload = "[" + bmeta_join(rows, ",") + "]"
     let digest = bmeta_fact_digest(owner, target, payload)
-    return ",\"semantic_facts\":[3," + bmeta_quote(target) + "," + bmeta_quote(digest) + "," + payload + "]"
+    return ",\"semantic_facts\":[4," + bmeta_quote(target) + "," + bmeta_quote(digest) + "," + payload + "]"
 }
 
 fn bmeta_nominal_type_name(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> String {
