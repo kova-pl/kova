@@ -1,6 +1,7 @@
 package kova_stage1
 
 import state
+import stage1.storage.map.{DomainSet}
 import kinds
 import runtime_abi
 import stage1.hir_facts.fact_contract.{
@@ -47,7 +48,9 @@ fn satisfies_declared_bound(input_scope: InputScope, decl_scope: DeclScope, fram
 fn capability_satisfied(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, bound: i64) -> bool {
     let bit = capability_bit(bound)
     if bit == 0 { return false }
-    let proved = prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, bound, ivec_new())
+    let completed = DomainSet[i64].create()
+    defer completed.drop()
+    let proved = prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, bound, ivec_new(), completed)
     let evidence = if proved { bit } else { 0 }
     let fact = TypeCapabilityFlagsV2 { known: evidence, flags: evidence }
     let granted = fact_capability_grant(fact, bit) catch { return false }
@@ -76,7 +79,18 @@ fn explicit_clone_method(input_scope: InputScope, decl_scope: DeclScope, ty: i64
 
 // Only completed proofs are reusable. A repeated in-progress obligation
 // (recursive nominal shape or expanding substitution) is not evidence.
-fn prove_capability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, bound: i64, path: i64) -> bool {
+fn prove_capability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, bound: i64, path: i64, completed: DomainSet[i64]) -> bool {
+    if ty < 0 { return false }
+    // A declaration DAG can reuse the same subrecord exponentially many
+    // times. This set lives for exactly one query and its rigid environment.
+    let key = ty * 8 + (CAP_BOUND_COPY - bound)
+    if completed.contains(key) { return true }
+    if !prove_capability_shape(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, bound, path, completed) { return false }
+    let _done = completed.insert(key)
+    return true
+}
+
+fn prove_capability_shape(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, bound: i64, path: i64, completed: DomainSet[i64]) -> bool {
     if ty < 0 || ty == TY_VOID { return false }
     if ty < first_aggregate_type() { return ty != TY_STRING || bound != CAP_BOUND_COPY }
     let kind = aggregate_kind(decl_scope, ty)
@@ -87,11 +101,11 @@ fn prove_capability(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     if kind == AGG_SLICE {
         if slice_is_mutable(decl_scope, ty) { return false }
         if bound == CAP_BOUND_COPY || bound == CAP_BOUND_CLONE { return true }
-        return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), CAP_BOUND_SYNC, path)
+        return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), CAP_BOUND_SYNC, path, completed)
     }
     if kind == AGG_ARRAY {
         let element_bound = if bound == CAP_BOUND_CLONE { CAP_BOUND_COPY } else { bound }
-        return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), element_bound, path)
+        return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0), element_bound, path, completed)
     }
     let nominal = kind == AGG_STRUCT || kind == AGG_ENUM
     if !nominal && kind != AGG_TUPLE && kind != AGG_OPTION && kind != AGG_RESULT && kind != AGG_ERROR_UNION { return false }
@@ -122,7 +136,7 @@ fn prove_capability(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
             if ivec_len(args) != 1 { return false }
             // The bundled Vec.clone copies initialized slots.
             let child = if bound == CAP_BOUND_CLONE { CAP_BOUND_COPY } else { bound }
-            return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(args, 0), child, next)
+            return prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(args, 0), child, next, completed)
         }
         let pkg = package_name(input_scope, pos)
         if pkg == "std.sync" || pkg == "std.mem" || pkg == "std.ffi" || pkg == "std.collections" { return false }
@@ -144,7 +158,7 @@ fn prove_capability(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         for i in 0..svec_len(ivec_get(body, 2)) {
             let source = ivec_get(ivec_get(body, 9), i * 2)
             let field = resolve_signature_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, source, ivec_get(template, 2), aggregate_arguments(decl_scope, ty))
-            if !prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, field, child, next) { return false }
+            if !prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, field, child, next, completed) { return false }
         }
         return true
     }
@@ -153,9 +167,9 @@ fn prove_capability(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         let part = ivec_get(types, i)
         if kind == AGG_ENUM {
             for j in 0..ivec_len(part) {
-                if !prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(part, j), child, next) { return false }
+                if !prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(part, j), child, next, completed) { return false }
             }
-        } else if !prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, part, child, next) { return false }
+        } else if !prove_capability(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, part, child, next, completed) { return false }
     }
     return true
 }
