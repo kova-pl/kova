@@ -55,6 +55,22 @@ class Publication(unittest.TestCase):
         self.assertEqual(header.split(b"\t"), [b"keel.cache.v2", str(len(body)).encode(), checksum])
         return json.loads(body)
 
+    def test_project_memo_binds_file_stamp_to_content(self):
+        self.env["KEEL_CACHE_ACCEL"] = "1"
+        root = self.project("memo", 41)
+        self.build(root, 41)
+        source = root / "src/main.kova"
+        old = hashlib.sha256(source.read_bytes()).hexdigest().encode()
+        self.project("memo", 42)
+        self.build(root, 42)
+        expected = hashlib.sha256(source.read_bytes()).hexdigest().encode()
+        [memo] = [row for row in (root / ".kova-cache/input-digests-v1").glob("*")
+                  if row.read_bytes().endswith(expected)]
+        original = memo.read_bytes()
+        memo.write_bytes(original[:-64] + old)
+        self.assertEqual(self.build(root, 42)["frontend_whole_hits"], 1)
+        self.assertEqual(memo.read_bytes(), original)
+
     def test_unframed_manifest_cannot_redirect_a_valid_snapshot(self):
         self.build(self.project("first", 41), 41)
         entries = self.cache / "frontend-v1/entries"

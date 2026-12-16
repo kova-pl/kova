@@ -441,18 +441,22 @@ fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
     let mut material = Buf.new()
     defer material.drop()
     hca_std_stamp(mut material, path, stamp)
-    let identity = host_frontend_digest(material.finish())
+    // Bind the digest to the observed file in the same atomic record.
+    // A stamp-only prefix permits a torn digest to select stale source.
+    let prefix = "kova.input-digest.v2\n" + material.finish() + "\n"
     let slot = host_frontend_digest(path)
     let saved = memo.read_to_string(slot, 128) catch { "" }
-    if saved.len() == 128 && starts_with(saved, identity) {
+    if saved.len() == 128 {
         let digest = build_str_slice(saved, 64, 128)
-        if build_digest_valid(digest) { return Ok(digest) }
+        if build_digest_valid(digest) && starts_with(saved, host_frontend_digest(prefix + digest)) {
+            return Ok(digest)
+        }
     }
     let digest = try inputs.snapshot.digest(path, hfc_file_digest)
     if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
         return Err("source changed while fingerprinting")
     }
-    memo.write_atomic(slot, identity + digest) catch { return Ok(digest) }
+    memo.write_atomic(slot, host_frontend_digest(prefix + digest) + digest) catch { return Ok(digest) }
     return Ok(digest)
 }
 
