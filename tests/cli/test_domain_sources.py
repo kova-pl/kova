@@ -188,6 +188,23 @@ fn relay[T](value: T) -> T { return value }
                 result = self.invoke(program, "run", option, "--verify-llvm")
                 self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
 
+    def test_fresh_string_snapshot_uses_the_destination_and_never_a_namesake(self):
+        fixture = ROOT / "tests/conformance/text_copy_string.kova"
+        text = fixture.read_text()
+        result = self.invoke(text, "run", "--sanitize=mem")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        wrong = text.replace("defer destination.destroy()", "defer source.destroy()").replace(
+            "\n    source.destroy()", "\n    destination.destroy()")
+        self.rejected(wrong, "assert_eq(copy,")
+        namesake = main("""
+    let original = with (mem: a) { "a long string with content" + "123456" }
+    let result = with (mem: b) { keel_str_slice_cstr(original, 0, 1) }
+    a.destroy()
+    assert_eq(result, "123")
+    return 42
+""", "fn keel_str_slice_cstr(s:String, _a:i64, _b:i64) -> String { return s }")
+        self.rejected(namesake, "assert_eq(result,")
+
     def test_evacuation_destination_has_its_own_retirement(self):
         program = main("""
     let moved = with (mem: a) {
