@@ -110,7 +110,7 @@ class V2Interfaces(unittest.TestCase):
         for text, name in ((contracts, "V2PirImage"), (program, "Stage1VerifiedProgram")):
             product = definition(text, "struct", name)
             for field in ("pir: PirModule", "declarations: PirAbiImage", "thread_local: bool",
-                          "digests: HashMap[String, PirDigest]"):
+                          "digests: DomainMap[String, PirDigest]"):
                 self.assertIn(field, product)
         self.assertIn("identity: String", definition(program, "struct", "Stage1VerifiedProgram"))
 
