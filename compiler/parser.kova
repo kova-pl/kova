@@ -476,7 +476,7 @@ fn parse_named_primary(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         set_last_ty(frame_scope, -1)
         return "(int 0)"
     }
-    record_capture_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, var_id)
+    record_capture_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, var_id)
     let scoped = scoped_mut_cb_mask(decl_scope, var_type(local_table_of(frame_scope), var_id))
     if scoped != 0 && scoped_mut_cb_mask(decl_scope, body_frame_of(frame_scope).expected_expr_ty) == 0 {
         scoped_mut_type_error(input_scope, frame_scope, report_scope, request_scope, pos)
@@ -1599,7 +1599,7 @@ fn parse_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
     }
     let binding: i64 = lookup_var(decl_scope, frame_scope, name)
     if !compiler_builtin && !imported && binding >= 0 && type_args == 0 {
-        record_capture_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, binding)
+        record_capture_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, binding)
         flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 1, pos)
         domain_read(frame_scope, binding, pos)
         record_reference(input_scope, report_scope, request_scope, pos, name, ivec_get(local_table_of(frame_scope).var_positions, binding), name, "local", var_type(local_table_of(frame_scope), binding))
@@ -2090,7 +2090,7 @@ fn parse_indirect_call(input_scope: InputScope, decl_scope: DeclScope, frame_sco
 }
 
 fn parse_closure(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) -> String {
-    return parse_closure_with_policy(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false, false, false)
+    return parse_closure_with_policy(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false, false, explicit_move(input_scope, cur_pos(frame_scope) - 1))
 }
 
 fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, spawning: bool, isolating: bool, owned_captures: bool) -> String {
@@ -2191,6 +2191,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     let old_suspend_scope: i64 = body_frame_of(frame_scope).suspend_scope
     state_set_suspend_scope(frame_scope, -2 - id)
     domain_closure(frame_scope, old_flow, effect_scope, base)
+    let owners = if owned_captures { begin_owned_captures(frame_scope) } else { 0 }
     let old_cleanup_addressing = move_graph_of(frame_scope).cleanup_addressing
     state_set_cleanup_addressing(frame_scope, cleanup_addressing_needed(input_scope, frame_scope, cur_pos(frame_scope)))
     let mut tail: String = ""
@@ -2222,6 +2223,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
             hir_frontend_statement(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " " + tail, "", "", "", "", tail)
         } else {
             if !block_body {
+                flow_transfer_return(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, body_pos, tail, actual)
                 check_return_placement(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, body_pos, placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual, tail), actual)
             }
             let value: String = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, tail_pos, ret, tail, "closure body")
@@ -2238,15 +2240,13 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         // Returns and `try` already emit exit events for enclosing bindings.
         // Check fallthrough as well and treat unique captures as owned inputs.
         flow_exit_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0, cur_pos(frame_scope) - 1)
-        let mut capture = 0
-        while capture < ivec_len(captures) {
-            own_spawn_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(captures, capture))
-            capture += 1
-        }
+        finish_owned_captures(frame_scope, owners)
     }
     move_flow_finish(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
     let closure_buffer = form_builder_of(emit_scope).kir_buf
-    let body: String = end_capture(emit_scope, previous)
+    let raw_body = end_capture(emit_scope, previous)
+    let consuming = owners != 0 && ivec_len(owners) > 3
+    let body = if consuming { buf_as_str(ivec_get(owners, 2)) + raw_body } else { raw_body }
     state_set_inline_mode(frame_scope, mode)
     if type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712", "a closure cannot return an `@view` value")
@@ -2296,7 +2296,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     let capture_parameters: i64 = buf_new()
     let loads: i64 = buf_new()
     let mut exclusive_slots = 0
-    let mut stack_only: bool = spawning || isolating
+    let mut stack_only: bool = spawning || isolating || consuming
     let mut managed_origin: i64 = if old_ambient > 0 { old_ambient * 4 + PLACEMENT_ARENA } else { 0 }
     i = 0
     while i < ivec_len(captures) {
@@ -2311,7 +2311,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         let kir_type: String = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
         let _type: i64 = ivec_push(shape, ty)
         domain_read(frame_scope, binding, pos)
-        let capture = classify_closure_capture(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope,
+        let capture = classify_closure_capture(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
             pos, binding, spawning, isolating, owned_captures)
         if capture.stack_only { stack_only = true }
         managed_origin = merge_placement_origins(managed_origin, capture.origin)
@@ -2411,6 +2411,12 @@ fn parse_captured_call(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         i += 1
     }
     let arguments: String = parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, params, CALLBACK_PARAMETERS, args)
+    if consuming_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+        if body_frame_of(frame_scope).guard_depth > 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845", "match guard cannot consume a closure")
+        }
+        flow_move_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, value)
+    }
     set_last_ty(frame_scope, ivec_get(sig_types, 0))
     check_arena_collection(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, get_last_ty(body_frame_of(frame_scope)))
     perf_lint_call(input_scope, decl_scope, frame_scope, report_scope, pos, params, 0, get_last_ty(body_frame_of(frame_scope)), args, ivec_len(params) - (ivec_len(sig_types) - 2))
@@ -4613,7 +4619,7 @@ fn parse_assignment(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     advance(input_scope, frame_scope)
     let id: i64 = lookup_var(decl_scope, frame_scope, name)
     check_string_write(input_scope, frame_scope, report_scope, request_scope, id, pos)
-    record_capture_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, id)
+    record_capture_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, id)
     flow_capture_assignment(frame_scope, id)
     lint_flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, LINT_FLOW_WRITE, id, pos)
     let whole_binding: bool = peek_kind(input_scope, frame_scope) != 46 && peek_kind(input_scope, frame_scope) != PARAMETER_VALUE_DOT && peek_kind(input_scope, frame_scope) != 91

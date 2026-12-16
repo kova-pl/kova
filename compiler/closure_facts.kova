@@ -15,24 +15,31 @@ import native_cleanup
 import move_flow
 import stage1.hir_facts.fact_contract.{fact_entity_bind_escape, fact_entity_lease}
 
-// The closure owns independent bindings. Its moves must not disarm the
-// caller's cleanup records. The caller's records are disarmed at commit.
-fn own_spawn_capture(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, binding: i64) {
-    if !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding)) { return }
-    let graph = move_graph_of(frame_scope).move_flow
-    let tracked = ivec_get(graph, 2)
-    let obligations = ivec_get(graph, 8)
-    let pos = ivec_get(local_table_of(frame_scope).var_positions, binding)
-    let mut i = 0
-    while i < ivec_len(tracked) {
-        if ivec_get(tracked, i) == pos {
-            ivec_set(obligations, i, FLOW_OWNED_CAPTURE)
-            return
-        }
-        i += 1
+// Captures are resolved lazily during body parsing, including in branches.
+// Put their initialization and defers at function entry, so all returns
+// (even those preceding the first lexically visible use) release them.
+// Slots 0..2 hold the entry tail, body label and KIR prologue. Remaining
+// pairs save the enclosing binding and its original destruction plan.
+fn begin_owned_captures(frame_scope: FrameScope) -> i64 {
+    let graph = move_graph_of(frame_scope)
+    let state = ivec_new()
+    let _tail = ivec_push(state, flow_current(graph))
+    let body = flow_label(graph)
+    let _body = ivec_push(state, body)
+    let _prefix = ivec_push(state, buf_new())
+    ivec_set(graph.move_flow, OWNED_CAPTURE_SLOT, state)
+    flow_select(graph, body)
+    return state
+}
+
+fn finish_owned_captures(frame_scope: FrameScope, state: i64) {
+    let graph = move_graph_of(frame_scope)
+    flow_link(graph, ivec_get(state, 0), ivec_get(state, 1))
+    let mut i = 3
+    while i < ivec_len(state) {
+        ivec_set(graph.var_drop_plans, ivec_get(state, i), ivec_get(state, i + 1))
+        i += 2
     }
-    let _binding = ivec_push(tracked, pos)
-    let _obligation = ivec_push(obligations, FLOW_OWNED_CAPTURE)
 }
 
 struct ClosureCaptureFacts {
@@ -40,19 +47,33 @@ struct ClosureCaptureFacts {
     origin: i64,
 }
 
-fn record_closure_capture(domain: FrontendClosureFrame, id: i64) {
-    let captures: i64 = domain.closure_captures
-    if captures != 0 && id >= 0 && id < domain.closure_base && !contains_number(captures, id) {
-        let _capture: i64 = ivec_push(captures, id)
-    }
+fn record_closure_capture(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, id: i64) {
+    let domain = closure_frame_of(frame_scope)
+    let captures = domain.closure_captures
+    if captures == 0 || id < 0 || id >= domain.closure_base || contains_number(captures, id) { return }
+    let _capture = ivec_push(captures, id)
+    let graph = move_graph_of(frame_scope)
+    let state = ivec_get(graph.move_flow, OWNED_CAPTURE_SLOT)
+    if state == 0 || !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), id)) { return }
+    let _binding = ivec_push(state, id)
+    let _plan = ivec_push(state, ivec_get(graph.var_drop_plans, id))
+    ivec_set(graph.var_drop_plans, id, 0)
+    let current = flow_current(graph)
+    flow_select(graph, ivec_get(state, 0))
+    flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, 3, ivec_get(local_table_of(frame_scope).var_positions, id))
+    let previous = begin_capture(emit_scope)
+    register_affine_drop(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, id)
+    buf_push_str(ivec_get(state, 2), end_capture(emit_scope, previous))
+    ivec_set(state, 0, flow_current(graph))
+    flow_select(graph, current)
 }
 
-fn record_capture_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, binding: i64) {
+fn record_capture_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, binding: i64) {
     if body_frame_of(frame_scope).read_slots != 0 { task_input_use(frame_scope, binding, false) }
     let base = closure_frame_of(frame_scope).closure_base
     if binding >= 0 { exclusive_note_partition_use(frame_scope, binding) }
     if closure_frame_of(frame_scope).closure_captures == 0 || binding < 0 || binding >= base { return }
-    record_closure_capture(closure_frame_of(frame_scope), binding)
+    record_closure_capture(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, binding)
     exclusive_access(frame_scope, binding, pos)
     task_note_use(decl_scope, frame_scope, binding, false)
     let escapes = scoped_mut_cb_mask(decl_scope, var_type(local_table_of(frame_scope), binding)) != 0 ||
@@ -89,10 +110,10 @@ fn check_capture_write(input_scope: InputScope, frame_scope: FrameScope, report_
         "` inside a closure: captured variables are read-only snapshots. Pass the destination as a mut callback parameter.")
 }
 
-fn classify_closure_capture(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
+fn classify_closure_capture(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
                             pos: i64, binding: i64, spawning: bool, isolating: bool, owned_captures: bool) -> ClosureCaptureFacts {
     let ty = var_type(local_table_of(frame_scope), binding)
-    record_closure_capture(closure_frame_of(frame_scope), binding)
+    record_closure_capture(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, binding)
     flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, 1, pos)
     if owned_captures && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
         check_string_write(input_scope, frame_scope, report_scope, request_scope, binding, pos)

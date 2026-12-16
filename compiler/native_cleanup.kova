@@ -6,6 +6,25 @@ import domain_flow
 import runtime_abi
 import state
 
+// A consuming closure uses the same resolved slots as the parent but
+// installs independent destruction plans for its owned parameters.
+const OWNED_CAPTURE_SLOT: i64 = 20
+
+fn active_drop_binding(frame_scope: FrameScope, binding: i64) -> bool {
+    if binding < 0 { return false }
+    if binding >= closure_frame_of(frame_scope).closure_base { return true }
+    let graph = move_graph_of(frame_scope).move_flow
+    if graph == 0 { return false }
+    let state = ivec_get(graph, OWNED_CAPTURE_SLOT)
+    if state == 0 { return false }
+    let mut i = 3
+    while i < ivec_len(state) {
+        if ivec_get(state, i) == binding { return true }
+        i += 2
+    }
+    return false
+}
+
 // Interpolation also works in the frozen bootstrap seed, before String + support.
 
 // Stage-1 reserves four i64 slots for the runtime cleanup header.
@@ -304,7 +323,7 @@ fn emit_defer_callback(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         // Explicit deferred moves also update the original owner's flags.
         // A capture belongs to this invocation. A deferred move inside the
         // callback must never capture addresses of the parent frame's flags.
-        let plan = if binding < closure_frame_of(frame_scope).closure_base { 0 } else {
+        let plan = if !active_drop_binding(frame_scope, binding) { 0 } else {
             ivec_get(move_graph_of(frame_scope).var_drop_plans, binding)
         }
         let mut j = 0
@@ -500,11 +519,12 @@ fn affine_drop_plan(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         }
         drop = container_call(decl_scope, method, place, "")
     }
-    if drop == "" && (is_struct_type(decl_scope, ty) || kind == AGG_TUPLE) {
+    if drop == "" && (is_struct_type(decl_scope, ty) || kind == AGG_TUPLE || kind == AGG_CLOSURE) {
         let fields = member_types(decl_scope, ty)
-        for i in 0..ivec_len(fields) {
-            let name = if kind == AGG_TUPLE { "_" + i64_text(i) } else { svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty), i) }
-            let projected = pattern_field(place, name, i)
+        let offset = if kind == AGG_CLOSURE { 2 } else { 0 }
+        for i in offset..ivec_len(fields) {
+            let name = if kind == AGG_CLOSURE { "capture" + i64_text(i - offset) } else if kind == AGG_TUPLE { "_" + i64_text(i) } else { svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty), i) }
+            let projected = pattern_field(place, name, i - offset)
             if tracked { domain_project(frame_scope, place, name, projected, false, false) }
             affine_drop_plan(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ivec_get(fields, i), projected, plan, tracked, pending)
         }
@@ -651,7 +671,7 @@ fn emit_guarded_drop(input_scope: InputScope, frame_scope: FrameScope, emit_scop
 fn update_affine_drop(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, binding: i64, place: String, replace: bool) {
     // Captures have independent move obligations. Their caller disarms its
     // own flags when ownership is transferred, never from the callback.
-    if binding < 0 || binding < closure_frame_of(frame_scope).closure_base { return }
+    if !active_drop_binding(frame_scope, binding) { return }
     let plan = ivec_get(move_graph_of(frame_scope).var_drop_plans, binding)
     if plan == 0 { return }
     let mut i = svec_len(plan)
