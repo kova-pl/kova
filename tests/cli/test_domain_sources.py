@@ -190,6 +190,16 @@ fn relay[T](value: T) -> T { return value }
                 result = self.invoke(program, "run", option, "--verify-llvm")
                 self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
 
+    def test_public_transfer_example(self):
+        doc = ROOT / "docs/architecture/compiler-v051-domain-transfer.md"
+        example = doc.read_text().split("```kova\n")[1].split("```")[0]
+        result = self.invoke(example, "run", "--verify-llvm", "--sanitize=mem")
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        self.rejected(example.replace("report.published", "report.scratch"), "report.scratch")
+        wrong = example.replace("    defer target.destroy()\n", "").replace(
+            "    scratch.destroy()", "    scratch.destroy()\n    target.destroy()")
+        self.rejected(wrong, "report.published")
+
     def test_callee_returns_independent_explicit_and_ambient_fields(self):
         declarations = """struct Work[T] { scratch: String, product: Option[T] }
 fn compile(target: ArenaMgr) -> Work[String] {
