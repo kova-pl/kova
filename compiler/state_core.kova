@@ -361,6 +361,7 @@ fn state_set_has_todo(report_scope: ReportScope, value: i64) {
 }
 
 struct FrontendBodyFrame {
+    read_slots: i64 = 0,
     effect_scope: i64,
     stack_address_used: i64,
     expression_sensitivity: i64,
@@ -389,6 +390,13 @@ struct FrontendBodyFrame {
 
 fn body_frame_of(frame_scope: FrameScope) -> FrontendBodyFrame {
     return unsafe { *(*frame_scope.records).body_frame }
+}
+
+fn state_set_read_slots(frame_scope: FrameScope, value: i64) {
+    let address = unsafe { (*frame_scope.records).body_frame }
+    let mut record = unsafe { *address }
+    record.read_slots = value
+    unsafe { *address = record }
 }
 
 fn state_set_effect_scope(frame_scope: FrameScope, value: i64) {
@@ -1536,7 +1544,25 @@ fn state_set_next_closure(emit_scope: EmitScope, value: i64) {
     unsafe { *address = record }
 }
 
+struct TaskReadEdge {
+    target: String,
+    pos: i64,
+}
+
+struct TaskReadInput {
+    symbol: String,
+    slot: i64,
+    binding: String,
+    edges: DomainVec[TaskReadEdge],
+    uses: i64 = 0,
+    consumed: i64 = 0,
+    reached: bool = false,
+}
+
 struct FrontendEscapeSummary {
+    read_inputs: DomainVec[TaskReadInput],
+    read_index: DomainMap[String, i64],
+    read_requests: DomainVec[TaskReadEdge],
     domains: DomainProgram,
     evacuate_roots: i64,
     bytes_return_evidence: i64,
@@ -2589,6 +2615,9 @@ fn st_open(build_plan: FrontendBuildPlan, todos: Option[DomainVec[TestTodoCase]]
     let escape_summary = unsafe { ptr.from_addr[*mut FrontendEscapeSummary](builtin.lossy_to[usize](escape_summary_raw)) }
     unsafe { *escape_summary = FrontendEscapeSummary {
         domains: domain_program(),
+        read_inputs: DomainVec[TaskReadInput].new(),
+        read_index: DomainMap[String, i64].new(),
+        read_requests: DomainVec[TaskReadEdge].new(),
         evacuate_roots: ivec_new(),
         bytes_return_evidence: ivec_new(),
         pending_arena_escapes: ivec_new(),
@@ -2773,7 +2802,12 @@ fn st_open(build_plan: FrontendBuildPlan, todos: Option[DomainVec[TestTodoCase]]
 }
 
 fn st_free(st: FrontendOwners) {
-    domain_program_drop(escape_summary_of(st.frame_scope).domains)
+    let graph = escape_summary_of(st.frame_scope)
+    for row in graph.read_inputs { row.edges.drop() }
+    graph.read_inputs.drop()
+    graph.read_index.drop()
+    graph.read_requests.drop()
+    domain_program_drop(graph.domains)
     let input_scope = unsafe { *st.input_scope.records }
     unsafe { free(builtin.lossy_to[i64](builtin.addr(input_scope.token_buffer))) }
     unsafe { free(builtin.lossy_to[i64](builtin.addr(input_scope.source_snapshot))) }

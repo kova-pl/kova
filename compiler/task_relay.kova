@@ -1,0 +1,112 @@
+// Source-side proof for passing a scoped stack view to a concrete read helper.
+// Each key is a resolved function instance and a parameter ordinal. Abstract
+// templates, imported declarations and indirect callables supply no body.
+package kova_stage1
+
+import state
+import task_loans
+import move_flow
+import kinds
+import stage1.storage.vec.{DomainVec}
+
+fn task_input_key(id: i64, slot: i64) -> String {
+    return i64_text(id) + ":" + i64_text(slot)
+}
+
+fn task_begin_inputs(decl_scope: DeclScope, frame_scope: FrameScope, id: i64, params: i64, symbol: String) {
+    let graph = escape_summary_of(frame_scope)
+    let mut slots = 0
+    for i in 0..ivec_len(params) {
+        let ty = ivec_get(params, i)
+        if aggregate_kind(decl_scope, ty) != AGG_SLICE || slice_is_mutable(decl_scope, ty) ||
+            var_mutable(local_table_of(frame_scope), i) { continue }
+        if slots == 0 {
+            slots = ivec_new()
+            for j in 0..ivec_len(params) { let _empty = ivec_push(slots, 0) }
+        }
+        let key = task_input_key(id, i)
+        let row = graph.read_inputs.len()
+        let _prior = graph.read_index.insert(key, row)
+        graph.read_inputs.push(TaskReadInput {
+            symbol: symbol, slot: i, binding: var_kir_name(local_table_of(frame_scope), i) + "." + i64_text(i),
+            edges: DomainVec[TaskReadEdge].new(),
+        })
+        ivec_set(slots, i, row + 1)
+    }
+    state_set_read_slots(frame_scope, slots)
+}
+
+fn task_input_slot(frame_scope: FrameScope, binding: i64) -> i64 {
+    let slots = body_frame_of(frame_scope).read_slots
+    if slots == 0 || binding < 0 || binding >= ivec_len(slots) { return -1 }
+    return ivec_get(slots, binding) - 1
+}
+
+fn task_input_use(frame_scope: FrameScope, binding: i64, indexed: bool) {
+    let slot = task_input_slot(frame_scope, binding)
+    if slot < 0 { return }
+    let rows = escape_summary_of(frame_scope).read_inputs
+    let mut row = rows.index_get(slot)
+    // A closure capture is an additional use, not a local index proof.
+    if !indexed { row.uses += 1 }
+    else if closure_frame_of(frame_scope).closure_captures == 0 { row.consumed += 1 }
+    let _saved = rows.set(slot, row)
+}
+
+fn task_relay_call(decl_scope: DeclScope, frame_scope: FrameScope, id: i64, pos: i64, operands: i64) {
+    if id < 0 { return }
+    let closure = closure_frame_of(frame_scope)
+    let task = closure.loan
+    let worker = task.role == TASK_CHILD || task.role == TASK_SHIELD
+    if !worker && (body_frame_of(frame_scope).read_slots == 0 || closure.closure_captures != 0) { return }
+    let params = fn_param_types(decl_scope, id)
+    let args = ivec_get(operands, 0)
+    let graph = escape_summary_of(frame_scope)
+    for i in 0..svec_len(args) {
+        if i >= ivec_len(params) { break }
+        let ty = ivec_get(params, i)
+        if aggregate_kind(decl_scope, ty) != AGG_SLICE || slice_is_mutable(decl_scope, ty) { continue }
+        let binding = operand_binding(frame_scope, svec_get(args, i), false)
+        if binding < 0 || var_type(local_table_of(frame_scope), binding) != ty { continue }
+        let edge = TaskReadEdge { target: task_input_key(id, i), pos: pos }
+        if worker {
+            if binding >= task.parameter || ivec_get(local_table_of(frame_scope).var_managers, binding) == 0 { continue }
+            // Provisional only. The queue below is drained before publication
+            // after all generic instances have supplied their concrete bodies.
+            graph.read_requests.push(edge)
+            task_note_use(decl_scope, frame_scope, binding, true)
+        } else {
+            let slot = task_input_slot(frame_scope, binding)
+            if slot < 0 { continue }
+            let mut row = graph.read_inputs.index_get(slot)
+            row.edges.push(edge)
+            row.consumed += 1
+            let _saved = graph.read_inputs.set(slot, row)
+        }
+    }
+}
+
+fn validate_task_relays(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
+    let graph = escape_summary_of(frame_scope)
+    let mut cursor = 0
+    while cursor < graph.read_requests.len() {
+        let edge = graph.read_requests.index_get(cursor)
+        cursor += 1
+        let Some(slot) = graph.read_index.get(edge.target) else {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, edge.pos, "E0712",
+                "a scoped read requires a concrete immutable parameter and a visible body")
+            continue
+        }
+        let mut row = graph.read_inputs.index_get(slot)
+        if row.reached { continue }
+        row.reached = true
+        let _saved = graph.read_inputs.set(slot, row)
+        if row.uses != row.consumed || row.uses == 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, edge.pos, "E0712",
+                "scoped read may escape through parameter " + i64_text(row.slot + 1) + " of " + row.symbol +
+                ". Read by index or forward to a verified read helper.")
+            continue
+        }
+        for child in row.edges { graph.read_requests.push(child) }
+    }
+}
