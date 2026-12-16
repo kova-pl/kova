@@ -304,12 +304,10 @@ fn lia_manager_branches(flow: LiaManagerFlow, run: LiaManagerRun, a: i64, b: i64
 fn lia_manager_run(flow: LiaManagerFlow, function: i64, arguments: DomainVec[LiaManagerValue], ambient: i64) -> LiaManagerValue {
     let locals = DomainVec[LiaLocal].new()
     defer locals.drop()
-    let returned = DomainVec[LiaManagerValue].new()
-    defer returned.drop()
-    returned.push(LiaManagerValue {})
-    flow.calls.push(function)
+    let frame = flow.calls.len()
+    flow.calls.push(LiaManagerFrame { function: function, returned: LiaManagerValue {} })
     defer { let _last = flow.calls.pop() }
-    let run = LiaManagerRun { function: function, locals: locals, returned: returned, ambient: ambient }
+    let run = LiaManagerRun { function: function, locals: locals, ambient: ambient }
     let fn_view = flow.module.functions.index_get(function)
     for i in fn_view.params.start..lia_end(fn_view.params) {
         let param = flow.module.params.index_get(i)
@@ -325,7 +323,7 @@ fn lia_manager_run(flow: LiaManagerFlow, function: i64, arguments: DomainVec[Lia
         lia_manager_bind(flow, run, param.name, value)
     }
     lia_manager_stmts(flow, run, fn_view.body)
-    return returned.index_get(0)
+    return flow.calls.index_get(frame).returned
 }
 
 fn lia_has_local_origin(flow: LiaManagerFlow, head: i64) -> bool {
@@ -335,6 +333,11 @@ fn lia_has_local_origin(flow: LiaManagerFlow, head: i64) -> bool {
         if link.origin.arena_owner >= 0 { return true }
         cursor = link.next
     }
+    return false
+}
+
+fn lia_manager_active(flow: LiaManagerFlow, function: i64) -> bool {
+    for frame in flow.calls { if frame.function == function { return true } }
     return false
 }
 
@@ -358,7 +361,7 @@ fn lia_manager_call(flow: LiaManagerFlow, run: LiaManagerRun, id: i64, node: Lia
     }
     if (local_context || !flow.policy.is_empty()) && (lia_may_contain_ref(flow.module, node.ty) || manager || ref_argument) {
         if let Some(callee) = flow.functions.get(node.name) {
-            if !flow.module.functions.index_get(callee).is_extern && !lia_contains(flow.calls, callee) {
+            if !flow.module.functions.index_get(callee).is_extern && !lia_manager_active(flow, callee) {
                 return lia_append_place(flow, lia_manager_run(flow, callee, args, run.ambient), node.name + "()")
             }
         }
@@ -664,7 +667,10 @@ fn lia_manager_stmt(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) {
         .Return => {
             let result = lia_manager_eval(flow, run, node.a)
             lia_return_escape(flow, run, lia_collect_refs(flow, result, -1))
-            let _set = run.returned.set(0, lia_merge_value(flow, run.returned.index_get(0), result))
+            let index = flow.calls.len() - 1
+            let mut frame = flow.calls.index_get(index)
+            frame.returned = lia_merge_value(flow, frame.returned, result)
+            let _set = flow.calls.set(index, frame)
         },
         .Block => { let _body = lia_manager_block(flow, run, id) },
         .While | .ForRange => {
