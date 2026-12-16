@@ -85,17 +85,20 @@ fn bmeta_fact_cache(eval_scope: EvalScope) -> BmetaFactCache {
     return BmetaFactCache { eval_scope: eval_scope, types: frontend_hir_types(), values: DomainMap[i64, HirValueFacts].create() }
 }
 
-fn bmeta_value_facts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, mut cache: BmetaFactCache, ty: i64) -> HirValueFacts {
+fn bmeta_value_facts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, cache: BmetaFactCache, ty: i64) -> HirValueFacts {
     if ty < 0 { return HirValueFacts {} }
     if let Some(facts) = cache.values.get(ty) { return facts }
-    let mut facts = frontend_query_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache.types, ty)
+    // The domain owns both tables. Borrow only the local projection
+    // while querying types, never the caller across proof resolution.
+    let mut types = cache.types
+    let mut facts = frontend_query_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, ty)
     let kind = aggregate_kind(decl_scope, ty)
     // Only materialized evidence crosses package boundaries. Rigid
     // parameters remain quantified, never exported as concrete grants.
     if !is_impl_pattern(decl_scope, ty) {
-        let bounds = [CAP_BOUND_COPY, CAP_BOUND_CLONE, CAP_BOUND_SEND, CAP_BOUND_SYNC]
         for index in 0..4 {
-            let bound = bounds[index]
+            let bound = if index == 0 { CAP_BOUND_COPY } else if index == 1 { CAP_BOUND_CLONE }
+                else if index == 2 { CAP_BOUND_SEND } else { CAP_BOUND_SYNC }
             if capability_satisfied(input_scope, decl_scope, frame_scope, cache.eval_scope, emit_scope, report_scope, request_scope, ty, bound) {
                 let bit = capability_bit(bound)
                 facts.capabilities.known |= bit
@@ -931,8 +934,8 @@ fn bmeta_collect_type(input_scope: InputScope, decl_scope: DeclScope, frame_scop
     } else {
         bmeta_insert(structs, record)
     }
-    if let Some(mut cache) = fact_cache {
-        let value = bmeta_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache, ty)
+    if let Some(cache) = fact_cache {
+        let value = bmeta_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, cache, ty)
         let key = bmeta_fact_decl_key(record, "type") catch { "" }
         bmeta_fact_insert(fact_rows, "type", key, bmeta_fact_value(value), HirFunctionFacts {})
     }
@@ -987,7 +990,7 @@ fn bmeta_collect_function(input_scope: InputScope, decl_scope: DeclScope, frame_
     if let Some(mut cache) = fact_cache {
         let key = bmeta_fact_decl_key(record, "fn") catch { "" }
         let values = svec_new()
-        let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache, ivec_get(signature, 6))))
+        let _result = svec_push(values, bmeta_fact_value(bmeta_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, cache, ivec_get(signature, 6))))
         let params = ivec_get(signature, 0)
         let mut scoped = 0
         for param in 0..ivec_len(params) {
@@ -997,7 +1000,7 @@ fn bmeta_collect_function(input_scope: InputScope, decl_scope: DeclScope, frame_
             if (scoped_mut_cb_mask(decl_scope, ty) | syntax) != 0 {
                 scoped = if param >= 63 || scoped < 0 { -1 } else { scoped | (1 << param) }
             }
-            let mut value = bmeta_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut cache, ty)
+            let mut value = bmeta_value_facts(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, cache, ty)
             if aggregate_kind(decl_scope, ty) == AGG_ARRAY && key != "" {
                 let local = StableLocalIdentity {
                     owner_item_key: package_name(input_scope, pos) + "/" + key, scope_ordinal: 0,
