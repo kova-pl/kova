@@ -17,6 +17,7 @@ import sys
 dest = Path(sys.argv[1])
 for test, args, timeout in (
     ("permit_close", [], 90),
+    ("permit_notify", [], 90),
     ("scope_permit", [], 90),
     ("cleanup_drain", [], 90),
     ("stackless_affinity", [], 90),
