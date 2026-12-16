@@ -288,6 +288,60 @@ fn dyn_method_params(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     return params
 }
 
+fn dyn_signature_boundary(decl_scope: DeclScope, signature: i64) -> bool {
+    if aggregate_kind(decl_scope, ivec_get(signature, 6)) == AGG_DYN { return true }
+    let params = ivec_get(signature, 0)
+    for i in 0..ivec_len(params) {
+        if aggregate_kind(decl_scope, ivec_get(params, i)) == AGG_DYN { return true }
+    }
+    return false
+}
+
+// Only published types and their ordered dispatch slots enter the link key.
+// A replacement provider can change its erased receiver and its private body.
+fn dyn_entry_abi(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, entry: i64) -> String {
+    let layouts = ivec_new()
+    let out = buf_new()
+    buf_push_str(out, "kova.dyn.v1|" + package_name(input_scope, pos))
+    let parameters = ivec_get(entry, 0)
+    let count = ivec_len(parameters)
+    let mut index = 0
+    while index <= count {
+        let ty = if index == count { ivec_get(entry, 6) } else { ivec_get(parameters, index) }
+        let _layout = ivec_push(layouts, ty)
+        buf_push_str(out, "|" + bmeta_type(input_scope, decl_scope, emit_scope, ty))
+        if index < count {
+            buf_push_str(out, "/" + i64_text(ivec_get(ivec_get(entry, 2), index)) + "/" + i64_text(ivec_get(ivec_get(entry, 11), index)))
+        }
+        if aggregate_kind(decl_scope, ty) == AGG_DYN {
+            let trait_ty = type_component(decl_scope, ty, 0)
+            let methods = member_types(decl_scope, trait_ty)
+            let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty)
+            for i in 0..ivec_len(methods) {
+                let signature = ivec_get(methods, i)
+                if dyn_signature_issue(decl_scope, ty, signature, false) != DYN_ISSUE_NONE { continue }
+                let flags = trait_method_flags(decl_scope, trait_ty, i)
+                let params = dyn_method_params(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, signature)
+                let ret = normalize_dyn_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, ivec_get(signature, 6))
+                let _ret = ivec_push(layouts, ret)
+                buf_push_str(out, "|" + svec_get(names, i) + "/" + i64_text(declared_effect_mask(flags)) + "(")
+                for j in 0..ivec_len(params) {
+                    if j > 0 {
+                        let param = ivec_get(params, j)
+                        let _param = ivec_push(layouts, param)
+                        buf_push_str(out, bmeta_type(input_scope, decl_scope, emit_scope, param))
+                    }
+                    buf_push_str(out, "/" + i64_text(ivec_get(ivec_get(signature, 2), j)) + "/" + i64_text(ivec_get(ivec_get(signature, 11), j)) + ",")
+                }
+                buf_push_str(out, ")->" + bmeta_type(input_scope, decl_scope, emit_scope, ret))
+            }
+        }
+        index += 1
+    }
+    buf_push_str(out, "|" + bmeta_embedded_layout_digest(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, layouts))
+    return bmeta_fingerprint(buf_as_str(out))
+}
+
 fn dyn_receiver_mutable(decl_scope: DeclScope, frame_scope: FrameScope, value: String) -> bool {
     let binding = operand_binding(frame_scope, value, true)
     return binding >= 0 && var_mutable(local_table_of(frame_scope), binding) && aggregate_kind(decl_scope, var_type(local_table_of(frame_scope), binding)) != 9
