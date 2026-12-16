@@ -89,6 +89,20 @@ class InstanceLinkage(unittest.TestCase):
         self.assertFalse(a & b)
         self.assertEqual(self.symbols(self.link(left, right)), a + b)
 
+    def test_synthesized_implementations_inherit_the_receiver_owner(self):
+        template = TEMPLATE + "@derive(Clone)\npub struct Row[T] { pub value: T }\n"
+        objects = []
+        for name in ("first", "second"):
+            objects.append(self.build_object(
+                name, "let x = Row[i64] { value: 21 }\nreturn x.clone().value",
+                template=template, decl="import shared.{Row}"))
+        symbols = [re.findall(r"keel_fn_\$method.Row\$i64\$.clone\$instance\$[0-9a-f]{64}",
+                              self.invoke(self.nm, obj)) for obj in objects]
+        self.assertEqual(len(symbols[0]), 1)
+        self.assertEqual(*symbols)
+        exe = self.link(*objects)
+        self.assertEqual(self.invoke(self.nm, exe).count(symbols[0][0]), 1)
+
     def test_imported_body_changes_are_transitive(self):
         template = ("package shared\nimport helper.{offset}\n"
                     "pub fn ident[T: Copy](x: T) -> i64 { return offset() }\n")
