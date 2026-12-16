@@ -52,6 +52,12 @@ def run(kova, versions=8):
                 "textDocument": {**document, "version": version},
                 "contentChanges": [{"text": source}],
             }))
+            if version == 2:
+                # Stdio reads at most 4 KiB at once. Assembling this one
+                # notification therefore crosses the 8 MiB scratch budget
+                # with an incomplete frame AND an unsaved overlay still live.
+                # Subsequent requests must see both the URI and document text.
+                messages.append(frame("$/scratch", {"padding": "x" * (512 * 1024)}))
             position = {"line": 1, "character": 20}
             for method in ("hover", "documentSymbol", "completion", "definition"):
                 request_id = 10 + len(expected)
