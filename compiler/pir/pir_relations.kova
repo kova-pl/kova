@@ -7,6 +7,8 @@ import pir_model
 import pir_grammar
 import pir_structured
 import pir_validate.{pir_validate_lowered}
+import pir_verify_scc.{pir_symbol}
+import stage1.storage.map.{DomainSet}
 
 struct RelationCursor {
     proof: PirRelations,
@@ -237,10 +239,36 @@ fn relation_pod(mut c: RelationCursor, pools: PirReadPools, pod: PirPod) -> Resu
     return Ok(void)
 }
 
+// SCC resolution uses canonical symbol ids. A same-spelling alias in a
+// different slot would evade a direct call edge even when bytes match.
+fn relation_symbols(pools: PirReadPools) -> Result[void, PirError] {
+    let names = DomainSet[String].with_capacity(pools.pods.len())
+    defer names.drop()
+    for i in 0..pools.operands.len() {
+        let operand = pools.operands.index_get(i)
+        if operand.kind != PIR_SYMBOL || builtin.to[i64](operand.type_id) == PIR_STRUCT_INTRINSIC { continue }
+        if !names.insert(try pir_symbol(pools, builtin.truncate[u32](i))) { return Err(PirError.InvalidRecord) }
+    }
+    for pod in pools.pods {
+        let symbol = pools.operands.index_get(builtin.to[i64](pod.symbol_id))
+        let signature = pools.operands.index_get(builtin.to[i64](pod.signature_id))
+        let start = builtin.to[i64](signature.lo)
+        if builtin.to[i64](signature.hi) < 8 + builtin.to[i64](symbol.hi) ||
+           pools.content.read_word(start, 8) != builtin.to[u64](symbol.hi) { return Err(PirError.InvalidRecord) }
+        for i in 0..builtin.to[i64](symbol.hi) {
+            if pools.content.at(start + 8 + i) != pools.content.at(builtin.to[i64](symbol.lo) + i) {
+                return Err(PirError.InvalidRecord)
+            }
+        }
+    }
+    return Ok(void)
+}
+
 pub fn pir_verify_relations(pir: PirModule) -> Result[void, PirError] {
     let pools = pir.read_pools()
     try pir_validate_lowered(pools)
     let mut c = RelationCursor { proof: try pir.relations() }
+    try relation_symbols(pools)
     for pod in pools.pods { try relation_pod(mut c, pools, pod) }
     if c.index != c.proof.words.len() || c.byte != c.proof.names.len() { return Err(PirError.InvalidRecord) }
     return Ok(void)
