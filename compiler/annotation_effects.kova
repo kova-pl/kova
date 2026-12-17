@@ -100,14 +100,26 @@ fn annotation_scope(decl_scope: DeclScope, subject: i64, parent: i64) -> i64 {
     let mut i = 0
     while i < ivec_len(entries) {
         let name = annotation_name(ivec_get(entries, i))
-        if name == "allow" || name == "expect" || name == "deny" || name == "forbid" { found = true; break }
+        if name == "allow" || name == "expect" || name == "deny" || name == "forbid" || name == "no_suspend" { found = true; break }
         i += 1
     }
     if !found { return parent }
     let scope = ivec_new()
     let _records = ivec_push(scope, entries)
     let _parent = ivec_push(scope, parent)
+    let _subject = ivec_push(scope, subject)
     return scope
+}
+
+fn impl_scope_effect_flags(input_scope: InputScope, frame_scope: FrameScope) -> i64 {
+    let mut scope = body_frame_of(frame_scope).policy_scope
+    while scope != 0 {
+        if ivec_len(scope) >= 3 && str_eq(token_text(token_buffer_of(input_scope), ivec_get(scope, 2)), "impl") {
+            return if find_annotation(ivec_get(scope, 0), "no_suspend") != 0 { 128 } else { 0 }
+        }
+        scope = ivec_get(scope, 1)
+    }
+    return 0
 }
 
 fn record_lint_policy_range(frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, first: i64, last: i64) {
@@ -328,7 +340,16 @@ fn declared_callable_parameter(input_scope: InputScope, decl_scope: DeclScope, s
     let end = ivec_get(ivec_get(signature, 8), index)
     while pos >= 0 && pos < end {
         let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, pos)
-        if kind == TOK_IDENT && str_eq(token_text(token_buffer_of(input_scope), pos), "fn") { return true }
+        if kind == TOK_IDENT {
+            let word = token_text(token_buffer_of(input_scope), pos)
+            if str_eq(word, "fn") { return true }
+            if str_eq(word, "once") { pos += 1; continue }
+            if str_eq(word, "extern") && pos + 1 < end && ivec_get(token_buffer_of(input_scope).tok_kinds, pos + 1) == TOK_STR {
+                pos += 2
+                continue
+            }
+            return false
+        }
         if kind != TOK_AT { return false }
         pos += 2
     }
@@ -488,12 +509,18 @@ fn declared_effect_parameter(input_scope: InputScope, decl_scope: DeclScope, fra
             let start = ivec_get(entry, 1)
             let end = ivec_get(entry, 2)
             let mut pos = start
+            let mut expect_name = true
             let mut found_any = false
             while pos < end {
                 let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, pos)
-                if kind == TOK_COMMA {
+                if !expect_name && kind == TOK_COMMA {
+                    expect_name = true
                     pos += 1
                     continue
+                }
+                if !expect_name {
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0914", "`@effects_of` requires a comma-separated list of distinct callable parameter names")
+                    break
                 }
                 let mut matched = -1
                 if kind == TOK_IDENT {
@@ -508,15 +535,21 @@ fn declared_effect_parameter(input_scope: InputScope, decl_scope: DeclScope, fra
                     }
                 }
                 if matched >= 0 && matched < 16 {
-                    mask = mask | effect_param_bit(matched)
-                    found_any = true
+                    if effect_param_selected(builtin.to[i64](mask), matched) {
+                        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0914", "duplicate parameter `" + token_text(token_buffer_of(input_scope), pos) + "` in `@effects_of`")
+                    } else {
+                        mask = mask | effect_param_bit(matched)
+                        found_any = true
+                    }
+                    expect_name = false
                 } else {
                     report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0914", "`@effects_of` requires the name of a callable parameter (index < 16)")
+                    expect_name = false
                 }
                 pos += 1
             }
-            if !found_any {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0914", "`@effects_of` requires at least one callable parameter name")
+            if !found_any || expect_name {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0914", "`@effects_of` requires a comma-separated list of distinct callable parameter names")
             }
         }
         r += 1
@@ -1135,7 +1168,6 @@ fn infer_local_body_effects(input_scope: InputScope, decl_scope: DeclScope, fram
     let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
     return decl >= 0 && !is_extern_c(flags) && !metadata_declaration(token_buffer_of(input_scope), decl) &&
         !requires_public_io_annotation(flags, token_text(token_buffer_of(input_scope), decl)) &&
-        !has_decl_flag(flags, DECL_EFFECTS_OF) &&
         same_package(source_snapshot_of(input_scope), token_package(source_snapshot_of(input_scope), pos), token_package(source_snapshot_of(input_scope), decl))
 }
 
@@ -1196,7 +1228,26 @@ fn check_resolved_call_effects(input_scope: InputScope, decl_scope: DeclScope, f
         // this compilation. resolve_cleanup_effects still requires its CFG.
         add_effect_edge(frame_scope, report_scope, BodyEffectEdge { target: 0, mask: BODY_GUARANTEES & ~effects,
             pos: pos, name: name, source_callee: id })
-        validate_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects)
+        let caller_id = body_frame_of(frame_scope).current_fn_id
+        let defer_suspend_diag = body_frame_of(frame_scope).effect_scope != 0 &&
+            has_decl_flag(declared_effect_mask(body_frame_of(frame_scope).current_fn_flags), 1) &&
+            body_frame_of(frame_scope).guard_depth == 0 && body_frame_of(frame_scope).template_depth == 0 &&
+            body_frame_of(frame_scope).checking_effect_argument == 0 &&
+            diagnostic_scope_of(report_scope).suppress_diagnostics == 0 &&
+            !metadata_declaration(token_buffer_of(input_scope), decl) &&
+            st_thread_local_pins(eval_scope).get(caller_id).is_none() &&
+            !(caller_id >= 0 && function_annotation(input_scope, decl_scope, caller_id, "no_sanitize") != 0) &&
+            !tls_is_destructor(eval_scope, caller_id)
+        if defer_suspend_diag {
+            check_live_sync_lock_guards(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, name)
+            st_effect_checks(frame_scope).push(BodyEffectCheck {
+                edge: BodyEffectEdge { target: 0, mask: BODY_EFFECT_SUSPEND, pos: pos, name: name, source_callee: id },
+                required: BODY_EFFECT_SUSPEND, template: false, callback: false, scoped: false,
+            })
+            validate_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects | BODY_EFFECT_SUSPEND)
+        } else {
+            validate_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects)
+        }
         return
     }
     check_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, name, effects)
@@ -1299,19 +1350,26 @@ fn note_indirect_io(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     }
 }
 
-fn effect_edge_mask(frame_scope: FrameScope, edge: BodyEffectEdge) -> i64 {
+fn effect_edge_mask_with_policy(frame_scope: FrameScope, edge: BodyEffectEdge, strict_drop: bool) -> i64 {
     if edge.target == 0 { return edge.mask }
-    return edge.mask & st_effect_nodes(frame_scope).index_get(edge.target - 1).mask
+    let node = st_effect_nodes(frame_scope).index_get(edge.target - 1)
+    let mut mask = edge.mask & node.mask
+    if strict_drop && node.drop_impl { mask = mask & ~BODY_EFFECT_SUSPEND }
+    return mask
 }
 
-fn infer_effect_component(frame_scope: FrameScope, members: DomainVec[i64]) {
+fn effect_edge_mask(frame_scope: FrameScope, edge: BodyEffectEdge) -> i64 {
+    return effect_edge_mask_with_policy(frame_scope, edge, false)
+}
+
+fn infer_effect_component(frame_scope: FrameScope, members: DomainVec[i64], strict_drop: bool) {
     let mut changed = true
     while changed {
         changed = false
         for member in members {
             let mut node = st_effect_nodes(frame_scope).index_get(member)
             let mut mask = node.mask
-            for edge in node.edges { mask = mask | effect_edge_mask(frame_scope, edge) }
+            for edge in node.edges { mask = mask | effect_edge_mask_with_policy(frame_scope, edge, strict_drop) }
             if mask != node.mask {
                 node.mask = mask
                 let _stored = st_effect_nodes(frame_scope).set(member, node)
@@ -1323,7 +1381,7 @@ fn infer_effect_component(frame_scope: FrameScope, members: DomainVec[i64]) {
 
 // Tarjan orders components after their dependencies. Masked edges can
 // carry different facts even inside one component, so solve each to a fixed point.
-fn infer_body_effects(frame_scope: FrameScope) {
+fn infer_body_effects_with_policy(frame_scope: FrameScope, strict_drop: bool) {
     let count = st_effect_nodes(frame_scope).len()
     let dependencies = DomainVec[DomainVec[i64]].with_capacity(count)
     let roots = DomainVec[i64].with_capacity(count)
@@ -1338,7 +1396,7 @@ fn infer_body_effects(frame_scope: FrameScope) {
     }
     match scc_dependency_batches(dependencies, roots) {
         Ok(batches) => {
-            for members in batches { infer_effect_component(frame_scope, members); members.drop() }
+            for members in batches { infer_effect_component(frame_scope, members, strict_drop); members.drop() }
             batches.drop()
         },
         Err(_) => {
@@ -1352,6 +1410,10 @@ fn infer_body_effects(frame_scope: FrameScope) {
         },
     }
     for targets in dependencies { targets.drop() }
+}
+
+fn infer_body_effects(frame_scope: FrameScope) {
+    infer_body_effects_with_policy(frame_scope, false)
 }
 
 fn effect_trace(frame_scope: FrameScope, start: i64, mask: i64) -> String {
@@ -1369,7 +1431,21 @@ fn effect_trace(frame_scope: FrameScope, start: i64, mask: i64) -> String {
         let prefix = paths.index_get(next)
         for edge in node.edges {
             if (effect_edge_mask(frame_scope, edge) & mask) == 0 { continue }
-            if edge.target == 0 { return prefix + edge.name }
+            if edge.target == 0 {
+                if mask == BODY_EFFECT_SUSPEND && edge.source_callee >= 0 {
+                    let callee = ivec_get(effect_graph_of(frame_scope).fn_effect_nodes, edge.source_callee)
+                    if callee > 0 && (st_effect_nodes(frame_scope).index_get(callee - 1).mask & BODY_EFFECT_SUSPEND) != 0 {
+                        if ivec_get(seen, callee - 1) == 0 {
+                            ivec_set(seen, callee - 1, 1)
+                            queue.push(callee)
+                            paths.push(prefix + edge.name + " -> ")
+                            continue
+                        }
+                    }
+                    return prefix + edge.name + " (missing @no_suspend)"
+                }
+                return prefix + edge.name
+            }
             if ivec_get(seen, edge.target - 1) == 0 {
                 ivec_set(seen, edge.target - 1, 1)
                 let target = st_effect_nodes(frame_scope).index_get(edge.target - 1)
@@ -1384,9 +1460,10 @@ fn effect_trace(frame_scope: FrameScope, start: i64, mask: i64) -> String {
 
 // Resolve public edges only when an actual checked source body was
 // published. An unavailable body is not evidence for synchronous cleanup.
-fn resolve_cleanup_effects(frame_scope: FrameScope) {
+fn resolve_cleanup_effects(frame_scope: FrameScope) -> bool {
     let nodes = st_effect_nodes(frame_scope)
     let functions = effect_graph_of(frame_scope).fn_effect_nodes
+    let mut resolved = false
     for node in nodes {
         let count = node.edges.len()
         for i in 0..count {
@@ -1397,45 +1474,62 @@ fn resolve_cleanup_effects(frame_scope: FrameScope) {
             edge.mask &= ~BODY_EFFECT_SUSPEND
             let _stored = node.edges.set(i, edge)
             node.edges.push(BodyEffectEdge { target: callee, mask: BODY_EFFECT_SUSPEND, pos: edge.pos, name: edge.name })
+            resolved = true
         }
     }
+    return resolved
+}
+
+fn report_effect_check_violation(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, check: BodyEffectCheck, strict_drop: bool) {
+    let missing = effect_edge_mask_with_policy(frame_scope, check.edge, strict_drop) & check.required
+    if missing == 0 { return }
+    if check.scoped {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, check.edge.pos, "E0943", "scoped mutable callback may suspend at `" + check.edge.name + "`")
+        return
+    }
+    if check.edge.target == 0 {
+        let callee = if check.edge.source_callee >= 0 { ivec_get(effect_graph_of(frame_scope).fn_effect_nodes, check.edge.source_callee) } else { 0 }
+        if callee > 0 && (st_effect_nodes(frame_scope).index_get(callee - 1).mask & BODY_EFFECT_SUSPEND) != 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, check.edge.pos, "E0220",
+                "`@no_suspend` function cannot call `" + check.edge.name + "` without `@no_suspend` (suspend chain: " +
+                check.edge.name + " -> " + effect_trace(frame_scope, callee, BODY_EFFECT_SUSPEND) + ")")
+        } else {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, check.edge.pos, "E0220",
+                "`@no_suspend` function cannot call `" + check.edge.name + "` without `@no_suspend` (Unknown != No)")
+        }
+        return
+    }
+    let effect = if (missing & BODY_EFFECT_SUSPEND) != 0 { BODY_EFFECT_SUSPEND }
+        else if (missing & BODY_EFFECT_ALLOC) != 0 { BODY_EFFECT_ALLOC } else { BODY_EFFECT_IMPURE }
+    let code = if check.callback { "E0914" }
+        else if check.template { "E0834" }
+        else if effect == BODY_EFFECT_SUSPEND { "E0220" }
+        else if effect == BODY_EFFECT_ALLOC { "E0219" } else { "E0209" }
+    let guarantee = if effect == BODY_EFFECT_SUSPEND { "@no_suspend" }
+        else if effect == BODY_EFFECT_ALLOC { "@no_alloc" } else { "@pure" }
+    let node = st_effect_nodes(frame_scope).index_get(check.edge.target - 1)
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, check.edge.pos, code, "`" + guarantee + "` violation: " +
+        node.name + " -> " + effect_trace(frame_scope, check.edge.target, effect))
 }
 
 fn validate_body_effects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
-    resolve_cleanup_effects(frame_scope)
-    infer_body_effects(frame_scope)
-    for check in st_effect_checks(frame_scope) {
-        let missing = effect_edge_mask(frame_scope, check.edge) & check.required
-        if missing == 0 { continue }
-        if check.scoped {
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, check.edge.pos, "E0943", "scoped mutable callback may suspend at `" + check.edge.name + "`")
-            continue
-        }
-        let effect = if (missing & BODY_EFFECT_SUSPEND) != 0 { BODY_EFFECT_SUSPEND }
-            else if (missing & BODY_EFFECT_ALLOC) != 0 { BODY_EFFECT_ALLOC } else { BODY_EFFECT_IMPURE }
-        let code = if check.callback { "E0914" }
-            else if check.template { "E0834" }
-            else if effect == BODY_EFFECT_SUSPEND { "E0220" }
-            else if effect == BODY_EFFECT_ALLOC { "E0219" } else { "E0209" }
-        let guarantee = if effect == BODY_EFFECT_SUSPEND { "@no_suspend" }
-            else if effect == BODY_EFFECT_ALLOC { "@no_alloc" } else { "@pure" }
-        let node = st_effect_nodes(frame_scope).index_get(check.edge.target - 1)
-        report_error_at(input_scope, frame_scope, report_scope, request_scope, check.edge.pos, code, "`" + guarantee + "` violation: " +
-            node.name + " -> " + effect_trace(frame_scope, check.edge.target, effect))
-    }
-    let rejected_drops = ivec_new()
-    for index in 0..st_effect_nodes(frame_scope).len() {
+    // Phase 1: infer and validate strict public contracts before relaxing
+    // public source callees for destructor synchronicity checks.
+    infer_body_effects_with_policy(frame_scope, true)
+    let count = st_effect_nodes(frame_scope).len()
+    let strict_masks = ivec_new()
+    let mut has_drop = false
+    for index in 0..count {
         let node = st_effect_nodes(frame_scope).index_get(index)
-        // Destructors also run from implicit exits and frame destruction.
-        // Their synchronous contract belongs to the implementation, even
-        // when every currently visible caller transfers the value away.
-        if node.drop_impl && (node.mask & BODY_EFFECT_SUSPEND) != 0 && !contains_number(rejected_drops, node.pos) {
-            // The same definition can also appear in concrete instantiations.
-            let _rejected = ivec_push(rejected_drops, node.pos)
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0220",
-                "Drop must be synchronous: " + node.name + " -> " +
-                effect_trace(frame_scope, index + 1, BODY_EFFECT_SUSPEND))
-        }
+        let _saved = ivec_push(strict_masks, node.mask)
+        if node.drop_impl { has_drop = true }
+    }
+    for check in st_effect_checks(frame_scope) {
+        if check.edge.target > 0 && st_effect_nodes(frame_scope).index_get(check.edge.target - 1).drop_impl { continue }
+        report_effect_check_violation(input_scope, frame_scope, report_scope, request_scope, check, true)
+    }
+    for index in 0..count {
+        let node = st_effect_nodes(frame_scope).index_get(index)
         if (node.mask & BODY_EFFECT_SUSPEND) != 0 && node.pos >= 0 &&
             annotation_named(decl_scope, function_subject(input_scope, node.pos), "no_sanitize") != 0 {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0922", "`@no_sanitize` function may suspend: " +
@@ -1458,6 +1552,46 @@ fn validate_body_effects(input_scope: InputScope, decl_scope: DeclScope, frame_s
             let io_trace = effect_trace(frame_scope, index + 1, BODY_EFFECT_IO)
             report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0238", "function `" + node.name +
                 "` requires `@io`: " + node.name + " -> " + io_trace)
+        }
+    }
+    // Phase 2: resolve same-compilation source callees for Drop synchronicity
+    // checks, then restore strict masks for downstream passes (e.g. TLS checks).
+    if has_drop {
+        let resolved = resolve_cleanup_effects(frame_scope)
+        if resolved {
+            for index in 0..count {
+                let mut node = st_effect_nodes(frame_scope).index_get(index)
+                node.mask = 0
+                let _reset = st_effect_nodes(frame_scope).set(index, node)
+            }
+            infer_body_effects_with_policy(frame_scope, false)
+        }
+        for check in st_effect_checks(frame_scope) {
+            if check.edge.target > 0 && st_effect_nodes(frame_scope).index_get(check.edge.target - 1).drop_impl {
+                report_effect_check_violation(input_scope, frame_scope, report_scope, request_scope, check, false)
+            }
+        }
+        let rejected_drops = ivec_new()
+        for index in 0..count {
+            let node = st_effect_nodes(frame_scope).index_get(index)
+            // Destructors also run from implicit exits and frame destruction.
+            // Their synchronous contract belongs to the implementation, even
+            // when every currently visible caller transfers the value away.
+            if node.drop_impl && (node.mask & BODY_EFFECT_SUSPEND) != 0 && !contains_number(rejected_drops, node.pos) {
+                // The same definition can also appear in concrete instantiations.
+                let _rejected = ivec_push(rejected_drops, node.pos)
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, node.pos, "E0220",
+                    "Drop must be synchronous: " + node.name + " -> " +
+                    effect_trace(frame_scope, index + 1, BODY_EFFECT_SUSPEND))
+            }
+        }
+        if resolved {
+            for index in 0..count {
+                let mut node = st_effect_nodes(frame_scope).index_get(index)
+                let drop_suspend = if node.drop_impl { node.mask & BODY_EFFECT_SUSPEND } else { 0 }
+                node.mask = ivec_get(strict_masks, index) | drop_suspend
+                let _restored = st_effect_nodes(frame_scope).set(index, node)
+            }
         }
     }
 }
