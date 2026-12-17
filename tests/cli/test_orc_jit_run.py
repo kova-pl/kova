@@ -358,6 +358,82 @@ class OrcJitRunTest(unittest.TestCase):
         self.assertIn("kova jit-run ok ", fb.stderr)
         self.assertTrue(list((self.cache / "jit-rt").glob("libkeel_jit_rt-*.dylib")))
 
+    def test_transitive_mod_c_sources_in_jit_run_and_test(self):
+        # Regression test for #223: transitive mod.kova C sources must be discovered
+        # after stage1_pir_frontend populates project.loaded before JIT execution.
+        leaf = self.tmp_path / "leaf_c"
+        (leaf / "src").mkdir(parents=True)
+        (leaf / "native").mkdir(parents=True)
+        (leaf / "mod.kova").write_text('Mod { name: "leaf_c", version: "0.1.0", }\n', encoding="utf-8")
+        (leaf / "native" / "helper.c").write_text(
+            "int kova_jit_transitive_c_add(int a, int b) { return a + b + 100; }\n",
+            encoding="utf-8",
+        )
+        (leaf / "src" / "lib.kova").write_text(
+            "package leaf_c\n"
+            'extern "C" fn kova_jit_transitive_c_add(a: i32, b: i32) -> i32\n'
+            "pub fn add_native(a: i32, b: i32) -> i64 {\n"
+            "    return builtin.to[i64](unsafe { kova_jit_transitive_c_add(a, b) })\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        mid = self.tmp_path / "mid_pkg"
+        (mid / "src").mkdir(parents=True)
+        (mid / "mod.kova").write_text(
+            'Mod {\n'
+            '    name: "mid_pkg",\n'
+            '    version: "0.1.0",\n'
+            '    deps: { leaf_c: { path: "../leaf_c" }, },\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (mid / "src" / "lib.kova").write_text(
+            "package mid_pkg\n"
+            "import leaf_c.{add_native}\n"
+            "pub fn compute() -> i64 { return add_native(17, 25) }\n",
+            encoding="utf-8",
+        )
+
+        app = self.tmp_path / "app_pkg"
+        (app / "src").mkdir(parents=True)
+        (app / "mod.kova").write_text(
+            'Mod {\n'
+            '    name: "app_pkg",\n'
+            '    version: "0.1.0",\n'
+            '    deps: { mid_pkg: { path: "../mid_pkg" }, },\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (app / "src" / "main.kova").write_text(
+            "package app_pkg\n"
+            "import mid_pkg.{compute}\n"
+            "@test(\"transitive native C source via JIT test\")\n"
+            "fn test_transitive_c() {\n"
+            "    assert_eq(compute(), 142)\n"
+            "}\n"
+            "fn main() -> i64 {\n"
+            '    println(f"val={compute()}")\n'
+            "    return 0\n"
+            "}\n",
+            encoding="utf-8",
+        )
+
+        run_res = self.run_kova(
+            ["run", str(app)],
+            extra_env={"KEEL_JIT_RUN": "1", "KEEL_JIT_RUN_TRACE": "1"},
+        )
+        self.assertEqual(run_res.returncode, 0, run_res.stdout + run_res.stderr)
+        self.assertEqual(run_res.stdout, "val=142\n")
+        self.assertIn("kova jit-run fallback reason=external-link-args", run_res.stderr)
+
+        test_res = self.run_kova(
+            ["test", str(app)],
+            extra_env={"KEEL_JIT_RUN": "1", "KEEL_JIT_RUN_TRACE": "1"},
+        )
+        self.assertEqual(test_res.returncode, 0, test_res.stdout + test_res.stderr)
+        self.assertIn("kova jit-run fallback reason=external-link-args", test_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

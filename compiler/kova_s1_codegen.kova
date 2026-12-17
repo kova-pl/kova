@@ -2293,13 +2293,6 @@ pub fn stage1_jit_run_target(command: String, opts: CliOptions, project: i64, in
     if library_output != 0 {
         return compile_target(command, opts, project, index, timings)
     }
-    let prepare_status = unsafe { host_prepare_native_link(project, index, opts.target,
-        flag(testing), buf_as_str(opts.libraries), opts.global_cache_dir, 0, false, false, "") }
-    if prepare_status != 0 { return prepare_status }
-    if unsafe { host_native_link_args(project) } != "" {
-        jit_run_trace("fallback reason=external-link-args")
-        return compile_target(command, opts, project, index, timings)
-    }
 
     unsafe { host_reset_loaded_sources(project) }
     let locs = unsafe { keel_env_get("KEEL_KIR_LOCS") }
@@ -2339,6 +2332,20 @@ pub fn stage1_jit_run_target(command: String, opts: CliOptions, project: i64, in
     }
     if program.thread_local {
         jit_run_trace("fallback reason=thread-local")
+        let fallback_status = stage1_with_pir_codegen(program, path, root, trace, replay, opts.kpir_journal, |prepared: LilPirInput| -> i64 {
+            return stage1_finish_target(command, opts, project, index, timings, backend,
+                input, testing, library_output, false, "", todos, Some(prepared))
+        })
+        return fallback_status catch message { cli_error(message); return 1 }
+    }
+    // Prepare native link inputs AFTER stage1_pir_frontend so project.loaded
+    // includes all transitive mod.kova dependencies and their native C sources
+    // before deciding between in-memory ORC JIT and external native linking.
+    let prepare_status = unsafe { host_prepare_native_link(project, index, opts.target,
+        flag(testing), buf_as_str(opts.libraries), opts.global_cache_dir, 0, false, false, "") }
+    if prepare_status != 0 { return prepare_status }
+    if unsafe { host_native_link_args(project) } != "" {
+        jit_run_trace("fallback reason=external-link-args")
         let fallback_status = stage1_with_pir_codegen(program, path, root, trace, replay, opts.kpir_journal, |prepared: LilPirInput| -> i64 {
             return stage1_finish_target(command, opts, project, index, timings, backend,
                 input, testing, library_output, false, "", todos, Some(prepared))
