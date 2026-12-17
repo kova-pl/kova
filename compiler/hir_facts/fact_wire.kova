@@ -24,6 +24,7 @@ struct BmetaFactItem {
     first_value: i64,
     value_count: i64,
     function: HirFunctionFacts,
+    effects_of_mask: i64 = 0,
 }
 
 pub struct BmetaSemanticFacts {
@@ -86,6 +87,12 @@ pub fn bmeta_query_function_facts(facts: BmetaSemanticFacts, identity: StableIte
     if identity.item_kind != "fn" { return None }
     let item = facts.find_item(identity) ?? { return None }
     return Some(item.function)
+}
+
+pub fn bmeta_query_effects_of_mask(facts: BmetaSemanticFacts, identity: StableItemIdentity) -> Option[i64] {
+    if identity.item_kind != "fn" { return None }
+    let item = facts.find_item(identity) ?? { return None }
+    return Some(item.effects_of_mask)
 }
 
 fn bmeta_fact_digest(owner: String, target: String, rows: String) -> String {
@@ -325,7 +332,8 @@ fn bmeta_read_fact_item(cursor: JsonCursor, owner: String, mut values: DomainVec
     return Ok(BmetaFactItem { identity: identity, first_value: first, value_count: count, function: function })
 }
 
-fn bmeta_read_facts(input: String, owner: String, mut exports: DomainMap[String, i64]) -> Result[BmetaSemanticFacts, JsonDecodeErr] {
+fn bmeta_read_facts(input: String, owner: String, mut exports: DomainMap[String, i64],
+                    mut effects_of_masks: DomainMap[String, i64]) -> Result[BmetaSemanticFacts, JsonDecodeErr] {
     let cursor = JsonCursor.create(input)
     try cursor.expect_array_start()
     if (try bmeta_fact_int(cursor, FACT_WIRE_VERSION)) != FACT_WIRE_VERSION || !bmeta_fact_name(owner) {
@@ -342,7 +350,7 @@ fn bmeta_read_facts(input: String, owner: String, mut exports: DomainMap[String,
     let mut facts = BmetaSemanticFacts {
         target: target, fingerprint: fingerprint, items: DomainVec[BmetaFactItem].new(), values: DomainVec[HirValueFacts].new(),
     }
-    bmeta_read_rows(rows, owner, mut exports, mut facts) catch error {
+    bmeta_read_rows(rows, owner, mut exports, mut effects_of_masks, mut facts) catch error {
         bmeta_close_facts(move facts)
         return Err(error)
     }
@@ -350,18 +358,25 @@ fn bmeta_read_facts(input: String, owner: String, mut exports: DomainMap[String,
 }
 
 fn bmeta_read_rows(rows: String, owner: String, mut exports: DomainMap[String, i64],
+                   mut effects_of_masks: DomainMap[String, i64],
                    mut facts: BmetaSemanticFacts) -> Result[void, JsonDecodeErr] {
     let list = JsonCursor.create(rows)
     try list.expect_array_start()
     let mut previous = ""
     while try list.next_array_elem() {
-        let item = try bmeta_read_fact_item(list, owner, mut facts.values)
+        let mut item = try bmeta_read_fact_item(list, owner, mut facts.values)
         let identity = item.identity
         let key = identity.item_kind + "\n" + identity.canonical_name + "\n" + identity.signature_digest_hex
         if !exports.contains(key) || exports.index_get(key) != item.value_count ||
             (previous != "" && !bmeta_fact_before(previous, key)) {
             return Err(JsonDecodeErr.InvalidSyntax)
         }
+        let dependent_mask = if effects_of_masks.contains(key) { effects_of_masks.index_get(key) } else { 0 }
+        if dependent_mask != 0 && (item.function.effects.may_suspend == Some(false) ||
+            item.function.effects.allocation_upper_bound == Some(0)) {
+            return Err(JsonDecodeErr.InvalidSyntax)
+        }
+        item.effects_of_mask = dependent_mask
         previous = key
         facts.items.push(item)
     }
@@ -413,6 +428,43 @@ fn bmeta_fact_decl_key(record: String, kind: String) -> Result[String, String] {
     return Ok(kind + "\n" + name + "\n" + blake3_hex(build_buf_as_str(fields)))
 }
 
+fn bmeta_fact_json_string(raw: String) -> String {
+    let cursor = BuildJsonCursor.create(raw)
+    defer cursor.close()
+    let text = cursor.read_string() catch { return "" }
+    cursor.expect_eof() catch { return "" }
+    return text
+}
+
+fn bmeta_fact_effects_of_mask(record: String, param_count: i64) -> Result[i64, String] {
+    let raw = build_json_raw(record, "effects_of")
+    if raw == "" { return Ok(0) }
+    let names_raw = build_json_raw(record, "param_names")
+    if names_raw == "" { return Err(FACT_WIRE_ID_ERROR) }
+    let selected = try build_json_array(raw)
+    defer selected.drop()
+    let param_names = try build_json_array(names_raw)
+    defer param_names.drop()
+    if selected.len() == 0 || param_names.len() != param_count { return Err(FACT_WIRE_ID_ERROR) }
+    let mut mask: i64 = 0
+    for i in 0..selected.len() {
+        let name = bmeta_fact_json_string(selected.index_get(i))
+        if name == "" { return Err(FACT_WIRE_ID_ERROR) }
+        let mut matched: i64 = -1
+        for p in 0..param_names.len() {
+            if bmeta_fact_json_string(param_names.index_get(p)) == name {
+                if matched >= 0 { return Err(FACT_WIRE_ID_ERROR) }
+                matched = p
+            }
+        }
+        if matched < 0 || matched >= 16 { return Err(FACT_WIRE_ID_ERROR) }
+        let bit: i64 = 1 << matched
+        if (mask & bit) != 0 { return Err(FACT_WIRE_ID_ERROR) }
+        mask = mask | bit
+    }
+    return Ok(mask)
+}
+
 fn bmeta_decode_fact_section(summary: String, owner: String, required: bool) -> Result[Option[BmetaSemanticFacts], String] {
     if required && build_json_text(build_json_raw(summary, "bmeta_layers"), "abi") != "l3_abi_v3" {
         return Err("incompatible bmeta ABI: expected l3_abi_v3; rebuild dependency")
@@ -425,6 +477,8 @@ fn bmeta_decode_fact_section(summary: String, owner: String, required: bool) -> 
     if build_json_text(summary, "package") != owner { return Err(FACT_WIRE_ID_ERROR) }
     let mut exports = DomainMap[String, i64].new()
     defer exports.drop()
+    let mut effects_of_masks = DomainMap[String, i64].new()
+    defer effects_of_masks.drop()
     for field in ["fns", "methods", "structs", "enums"] {
         let records = try build_json_array(build_json_raw(summary, field))
         defer records.drop()
@@ -437,9 +491,13 @@ fn bmeta_decode_fact_section(summary: String, owner: String, required: bool) -> 
             defer params.drop()
             if exports.contains(key) { return Err(FACT_WIRE_ID_ERROR) }
             exports.insert(key, 1 + (if kind == "fn" { params.len() } else { 0 }))
+            if kind == "fn" {
+                let mask = try bmeta_fact_effects_of_mask(record, params.len())
+                if mask != 0 { effects_of_masks.insert(key, mask) }
+            }
         }
     }
-    let facts = bmeta_read_facts(input, owner, mut exports) catch { return Err(FACT_WIRE_ID_ERROR) }
+    let facts = bmeta_read_facts(input, owner, mut exports, mut effects_of_masks) catch { return Err(FACT_WIRE_ID_ERROR) }
     return Ok(Some(move facts))
 }
 

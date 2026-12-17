@@ -475,11 +475,17 @@ fn bmeta_read_signature(input_scope: InputScope, out: i64, node: i64, name: Stri
     }
     bmeta_read_new_policies(input_scope, out, node)
     let forwarded = bmeta_array(bmeta_field(input_scope, node, "effects_of"))
-    let mut effect = 0
-    while effect < ivec_len(forwarded) {
-        let param = bmeta_string(input_scope, ivec_get(forwarded, effect))
-        if bmeta_identifier(param, false) { buf_push_str(out, "@effects_of(" + param + ") ") }
-        effect += 1
+    if ivec_len(forwarded) > 0 {
+        let valid_params = svec_new()
+        let mut effect = 0
+        while effect < ivec_len(forwarded) {
+            let param = bmeta_string(input_scope, ivec_get(forwarded, effect))
+            if bmeta_identifier(param, false) { let _p = svec_push(valid_params, param) }
+            effect += 1
+        }
+        if svec_len(valid_params) > 0 {
+            buf_push_str(out, "@effects_of(" + bmeta_join(valid_params, ", ") + ") ")
+        }
     }
     let comptime_fn = bmeta_flag(input_scope, bmeta_field(input_scope, node, "comptime"))
     let body = bmeta_decoded(input_scope, bmeta_field(input_scope, node, "comptime_body"))
@@ -1753,12 +1759,40 @@ fn bmeta_validate_callbacks(input_scope: InputScope, node: i64, count: i64) -> b
     return true
 }
 
+fn bmeta_validate_effects_of(input_scope: InputScope, node: i64, count: i64) -> bool {
+    let field = bmeta_field(input_scope, node, "effects_of")
+    if field == 0 { return true }
+    if ivec_get(field, 0) != TOK_LBRACKET { return false }
+    let forwarded = bmeta_array(field)
+    if ivec_len(forwarded) == 0 { return false }
+    let names = bmeta_array(bmeta_field(input_scope, node, "param_names"))
+    if ivec_len(names) != count { return false }
+    let mut seen_mask: i64 = 0
+    for i in 0..ivec_len(forwarded) {
+        let param = bmeta_string(input_scope, ivec_get(forwarded, i))
+        if !bmeta_identifier(param, false) { return false }
+        let mut matched: i64 = -1
+        for n in 0..count {
+            if param == bmeta_string(input_scope, ivec_get(names, n)) {
+                if matched >= 0 { return false }
+                matched = n
+            }
+        }
+        if matched < 0 || matched >= 16 { return false }
+        let bit: i64 = 1 << matched
+        if (seen_mask & bit) != 0 { return false }
+        seen_mask = seen_mask | bit
+    }
+    return true
+}
+
 fn bmeta_validate_signature(input_scope: InputScope, node: i64, v3: bool) -> bool {
     let params_node = bmeta_field(input_scope, node, "params")
     let params = bmeta_array(params_node)
     if params_node != 0 && ivec_get(params_node, 0) != 91 { return false }
     let count = ivec_len(params)
     if !bmeta_validate_callbacks(input_scope, node, count) { return false }
+    if !bmeta_validate_effects_of(input_scope, node, count) { return false }
     let scoped_node = bmeta_field(input_scope, node, "scoped_mut_cb_mask")
     let scoped = bmeta_array(scoped_node)
     if scoped_node != 0 && (ivec_get(scoped_node, 0) != TOK_LBRACKET || ivec_len(scoped) != count) { return false }
