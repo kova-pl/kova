@@ -101,3 +101,19 @@ def test_projected_view_freezes_parent_of_alias(kova, view):
     let _ = fields[0]""")
     errors = kova.diagnostics(kova.source("ancestor.kova", source))
     assert any(e["code"] == "E0712" and e["line"] == 6 for e in errors), errors
+
+
+@pytest.mark.parametrize("body", [
+    "return row.contents()",
+    "let view = row.contents()\n    return view",
+])
+def test_custom_receiver_cannot_launder_a_parameter_loan(kova, body):
+    source = """import std.collections.{Vec}
+struct Row { parts: Vec[i64] }
+impl Row {
+    fn contents(self) -> []i64 { return self.parts.as_slice() }
+}
+fn leak(row: Row) -> []i64 {
+    """ + body + "\n}\n"
+    errors = kova.diagnostics(kova.source("method.kova", source))
+    assert any(e["code"] == "E0712" and e["line"] >= 7 for e in errors), errors
