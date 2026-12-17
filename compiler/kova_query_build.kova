@@ -25,7 +25,10 @@ import runtime_abi
 import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, cbpir_destroy_cgu_shards, cbpir_partition_cgus,
 }
-import stage1.pir.cbpir_format.{CBPIR_NONE, cbpir_validate_blob}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
+    cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob,
+}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -158,6 +161,21 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, blob: DomainBytes, is_
     return lil_emit_loaded_object(cgu, backend_opts, out_obj_path, storage)
 }
 
+fn qbuild_defined_fn_count(blob: DomainBytes) -> i64 {
+    let fn_dir = cbpir_read_section_dir(blob, 6) catch { return 0 }
+    let fn_count = builtin.bitcast[i64](fn_dir.count)
+    let mut defined: i64 = 0
+    let mut i: i64 = 0
+    while i < fn_count {
+        let fd = cbpir_read_func(blob, qdb_u32(i)) catch { break }
+        let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
+        let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
+        if !is_extern && !is_imported && fd.pod_index != CBPIR_NONE { defined += 1 }
+        i += 1
+    }
+    return defined
+}
+
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
     let hdr = try cbpir_validate_blob(cbpir_bytes)
@@ -167,7 +185,14 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
     cgu_opts.mode = CBPIR_CGU_MODE_AUTO
     cgu_opts.optimize = cfg.opt_level > 0
     cgu_opts.shared_library = cfg.shared
-    let shards = try cbpir_partition_cgus(cbpir_bytes, cfg.max_cgus, cgu_opts)
+    let eff_max_cgus = if cfg.max_cgus > 0 {
+        cfg.max_cgus
+    } else if cfg.opt_level == 0 && qbuild_defined_fn_count(cbpir_bytes) < 128 {
+        1
+    } else {
+        0
+    }
+    let shards = try cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)
     defer cbpir_destroy_cgu_shards(shards)
 
     let handles = DomainVec[CguObjectHandle].with_capacity(shards.len())
@@ -553,6 +578,66 @@ fn qbuild_try_jit_run(objects: DomainVec[String], roots: LilRoots, entry_file: S
     return Some(builtin.to[i64](unsafe { ptr_load[i32](exit_addr, 0) }))
 }
 
+fn qbuild_canonical_output_path(output: String) -> String {
+    if str_eq(output, "") { return "" }
+    let dir = scan_path_dirname(output)
+    let base = scan_path_basename(output)
+    let real_dir = unsafe { keel_rt_host_realpath(if str_eq(dir, "") { "." } else { dir }) }
+    if !str_eq(real_dir, "") { return host_path_join(real_dir, base) }
+    return output
+}
+
+fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
+                           objects: DomainVec[String]) -> String {
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, "kova-m22-link-v1\n" + output_abs + "\nkind=" + i64_text(builtin.to[i64](link_kind)))
+    buf_push_str(b, "\ntarget=" + backend_opts.target + "\nopt=" + i64_text(backend_opts.opt_level))
+    buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](backend_opts.sanitizer)))
+    buf_push_str(b, "\nself=" + (if backend_opts.self_link { "1" } else { "0" }))
+    buf_push_str(b, "\nrsym=" + (if backend_opts.release_symbols { "1" } else { "0" }))
+    buf_push_str(b, "\nlibs=" + backend_opts.libraries + "\nlibc=" + backend_opts.libc_mode)
+    let mut i: i64 = 0
+    while i < objects.len() {
+        let obj = objects.index_get(i)
+        let st = query_stat_file(obj)
+        buf_push_str(b, "\nobj=" + obj + ":" + i64_text(st.size) + ":" + i64_text(st.mtime_ns))
+        i += 1
+    }
+    return blake3_hex(buf_as_str(b))
+}
+
+fn qbuild_link_cache_rel(output_abs: String) -> String {
+    return "m22-link/" + blake3_hex(output_abs) + ".fp"
+}
+
+fn qbuild_link_matches_cached(cas_root: String, output: String, output_abs: String, link_fp: String) -> bool {
+    if str_eq(cas_root, "") || str_eq(link_fp, "") { return false }
+    let out_st = query_stat_file(output)
+    if !out_st.exists || out_st.size <= 0 { return false }
+    let expected = link_fp + "|" + i64_text(out_st.size) + "|" + i64_text(out_st.mtime_ns)
+    let fs = BuildCacheFs.open(cas_root) catch { return false }
+    defer fs.destroy()
+    let data = fs.read_bytes(qbuild_link_cache_rel(output_abs), 512) catch { return false }
+    defer data.drop()
+    let stored = data.to_str() catch { return false }
+    return str_eq(stored, expected)
+}
+
+fn qbuild_write_link_cache(cas_root: String, output: String, output_abs: String, link_fp: String) -> void {
+    if str_eq(cas_root, "") || str_eq(link_fp, "") { return }
+    let out_st = query_stat_file(output)
+    if !out_st.exists || out_st.size <= 0 { return }
+    let link_dir = host_path_join(cas_root, "m22-link")
+    if !qbuild_ensure_dir(link_dir) { return }
+    let payload = link_fp + "|" + i64_text(out_st.size) + "|" + i64_text(out_st.mtime_ns)
+    let bytes = DomainBytes.from_str(payload) catch { return }
+    defer bytes.drop()
+    let fs = BuildCacheFs.open(cas_root) catch { return }
+    defer fs.destroy()
+    fs.write_bytes_atomic(qbuild_link_cache_rel(output_abs), bytes) catch {}
+}
+
 fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
                       backend_opts: LilBackendOptions, roots: LilRoots) -> Result[void, String] {
     let parent = scan_path_dirname(output)
@@ -732,8 +817,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         while di < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(di) + "\n"); di += 1 }
         return 1
     }
-    if need_artifacts && !str_eq(qdb_cache_dir, "") {
-        match flush_db_to_cache(qdb_cache_dir, db) { Ok(_) => {}, Err(_) => {} }
+    if need_artifacts && !str_eq(qdb_cache_dir, "") && rep.recomputed_pkgs > 0 {
+        let mut fi: i64 = 0
+        while fi < rep.pkgs.len() {
+            let pr = rep.pkgs.index_get(fi)
+            fi += 1
+            if !pr.was_green {
+                match flush_pkg_to_cache(qdb_cache_dir, db, pr.pkg_id) { Ok(_) => {}, Err(_) => {} }
+            }
+        }
     }
     if !str_eq(emit_cbpir_path, "") {
         let entry_art = db.pkg_artifacts.index_get(qdb_i64(graph.entry_pkg_id))
@@ -775,13 +867,24 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
 
     let output = if plan.output_specified { plan.output } else { "a.out" }
+    let link_kind: u32 = if emit_obj { 0 } else if shared { 2 } else { 1 }
+    let out_abs = qbuild_canonical_output_path(output)
+    let link_fp = if !no_cache && !str_eq(cas_root, "") {
+        qbuild_link_fingerprint(out_abs, link_kind, backend_opts, objects)
+    } else { "" }
+    if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
+       qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
+        qbuild_emit_trace("build", "", rep, total_hits, total_misses)
+        return 0
+    }
     if emit_obj && objects.len() == 1 {
         let obj_bytes = qbuild_read_file_bytes(objects.index_get(0)) catch rerr { return qbuild_err(rerr) }
         defer obj_bytes.drop()
         qbuild_write_file_bytes(output, obj_bytes) catch werr { return qbuild_err(werr) }
+        if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
     } else {
-        let link_kind: u32 = if emit_obj { 0 } else if shared { 2 } else { 1 }
         qbuild_link_native(objects, output, link_kind, backend_opts, roots) catch lerr { return qbuild_err(lerr) }
+        if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
     }
     qbuild_emit_trace("build", "", rep, total_hits, total_misses)
     return 0
