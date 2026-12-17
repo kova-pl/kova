@@ -20,8 +20,9 @@ import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_GLOBAL_CTX_KEY,
-    CBPIR_GLOBAL_CTX_SLOT, CBPIR_MOD_HAS_TLS, CBPIR_NONE, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_PARAM,
-    CBPIR_OP_PHI, CBPIR_OP_SWITCH, CBPIR_OP_VAR, CbpirPod,
+    CBPIR_GLOBAL_CTX_SLOT, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_TLS, CBPIR_NONE,
+    CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_PARAM,
+    CBPIR_OP_PHI, CBPIR_OP_SWITCH, CBPIR_OP_VAR, CbpirGlobal, CbpirPod,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -55,7 +56,7 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
     }
     for gi in 0..cur.global_count {
         let g = try cur.global_row(gi)
-        if g.kind != CBPIR_GLOBAL_CTX_SLOT && g.kind != CBPIR_GLOBAL_CTX_KEY {
+        if g.kind != CBPIR_GLOBAL_CTX_SLOT && g.kind != CBPIR_GLOBAL_CTX_KEY && g.kind != CBPIR_GLOBAL_VTABLE {
             return Err(DirectError.Fallback("unsupported global kind=" + fmt_i64(builtin.to[i64](g.kind))))
         }
     }
@@ -67,6 +68,10 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         return Err(DirectError.Encode("oom fn_sym_ids"))
     }
     defer fn_sym_ids.drop()
+    let vtable_sym_ids = DomainVec[u32].try_with_capacity(cur.global_count + 1) catch {
+        return Err(DirectError.Encode("oom vtable_sym_ids"))
+    }
+    defer vtable_sym_ids.drop()
 
     let mut has_raw_main_fn = false
     for fi in 0..cur.func_count {
@@ -86,6 +91,17 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         }
     }
 
+    // Emit CBPIR_GLOBAL_VTABLE pointer tables (with receiver-unboxing thunks & Abs64 relocs).
+    for gi in 0..cur.global_count {
+        let g = try cur.global_row(gi)
+        if g.kind == CBPIR_GLOBAL_VTABLE {
+            vtable_sym_ids.push(try emit_vtable_global(cur, unit, fn_sym_ids, gi, g))
+        } else {
+            vtable_sym_ids.push(CBPIR_NONE)
+        }
+    }
+
+    let is_macos = match opts.target { DirectTarget.MacOsArm64 => true, _ => false }
     for pi in 0..cur.pod_count {
         let pod = try cur.pod_row(pi)
         let fn_id = a64_u32_i64(pod.fn_id)
@@ -101,7 +117,7 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         if fd.export_sym != CBPIR_NONE {
             return Err(DirectError.Fallback("export C-ABI wrapper function"))
         }
-        try lower_pod(cur, unit, fn_sym_ids, fn_id, pod, opts.export_only)
+        try lower_pod(cur, unit, fn_sym_ids, vtable_sym_ids, is_macos, fn_id, pod, opts.export_only)
     }
 
     if opts.emit_entry && !has_raw_main_fn {
@@ -162,9 +178,74 @@ fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
 }
 
 // ---------------------------------------------------------------------------
+// VTable Global & Receiver-Unboxing Thunk Emission
+// ---------------------------------------------------------------------------
+fn emit_vtable_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
+                     gi: i64, mi: i64, mfid: u32) -> Result[u32, DirectError] {
+    let fi = a64_u32_i64(mfid)
+    if fi < 0 || fi >= cur.func_count { return Err(DirectError.InvalidCbpir("vtable method fn_id out of range")) }
+    let fd = try cur.func_row(fi)
+    if (fd.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
+        return Err(DirectError.Fallback("vtable thunk dps_sret/compact_result"))
+    }
+    let target_sym = fn_sym_ids.index_get(fi)
+    let borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
+    if fd.params_len == 0 || borrowed { return Ok(target_sym) }
+    let p0 = try cur.field_row(a64_u32_i64(fd.params_start))
+    if cur.is_ptr_like(p0.type_id) { return Ok(target_sym) }
+    let pl = try cur.type_layout(p0.type_id)
+    if pl.is_void { return Ok(target_sym) }
+    if pl.size > 16 || pl.is_float {
+        return Err(DirectError.Fallback("vtable thunk unsupported receiver layout"))
+    }
+    let mut code = try CodeBuf.with_capacity(64)
+    defer code.destroy()
+    code.base_offset = unit.text.len()
+    code.stp_pre(FP, LR, SP, -16)
+    code.mov_sp_reg(FP, SP)
+    if pl.size <= 8 {
+        let w = if pl.size <= 1 { 1 } else if pl.size <= 2 { 2 } else if pl.size <= 4 { 4 } else { 8 }
+        code.ldr_uoff(X0, X0, 0, w, pl.is_signed)
+    } else {
+        // 9..16B receiver occupies (x0, x1): shift x1..x6 -> x2..x7 first, then load [x0+8], [x0+0].
+        let mut r: i64 = 6
+        while r >= 1 {
+            code.mov_reg(gp_arg_reg(r + 1), gp_arg_reg(r), true)
+            r -= 1
+        }
+        code.ldr_uoff(X1, X0, 8, 8, false)
+        code.ldr_uoff(X0, X0, 0, 8, false)
+    }
+    code.bl_sym(target_sym)
+    code.mov_sp_reg(SP, FP)
+    code.ldp_post(FP, LR, SP, 16)
+    code.ret()
+    let start_off = unit.text.len()
+    unit.text.append_bytes(code.buf) catch { return Err(DirectError.Encode("oom vthunk text")) }
+    for i in 0..code.relocs.len() { unit.text_relocs.push(code.relocs.index_get(i)) }
+    let tname = "l_vthunk_" + fmt_i64(gi) + "_" + fmt_i64(mi)
+    return Ok(unit.define_func(tname, false, start_off, code.buf.len()))
+}
+
+fn emit_vtable_global(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
+                      gi: i64, g: CbpirGlobal) -> Result[u32, DirectError] {
+    let n = a64_u32_i64(g.extra_len)
+    let slot_syms = DomainVec[u32].try_with_capacity(n + 1) catch { return Err(DirectError.Encode("oom vt slots")) }
+    defer slot_syms.drop()
+    for mi in 0..n {
+        let mfid = try cur.extra_at(a64_u32_i64(g.extra_start) + mi)
+        if mfid == CBPIR_NONE { slot_syms.push(CBPIR_NONE) }
+        else { slot_syms.push(try emit_vtable_thunk(cur, unit, fn_sym_ids, gi, mi, mfid)) }
+    }
+    let vname = "l_vtbl_" + fmt_i64(gi)
+    return unit.define_ptr_table(vname, false, slot_syms)
+}
+
+// ---------------------------------------------------------------------------
 // Per-Pod Lowering
 // ---------------------------------------------------------------------------
 fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
+             vtable_sym_ids: DomainVec[u32], is_macos: bool,
              fn_id: i64, pod: CbpirPod, export_only: bool) -> Result[void, DirectError] {
     let fd = try cur.func_row(fn_id)
     let mut link = try cur.sym_str(fd.link_sym)
@@ -204,6 +285,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         pod: pod,
         ret_type: fd.ret_type,
         is_raw_ssa: is_raw_ssa,
+        is_macos: is_macos,
         code: code,
         ra: RegAlloc.new(),
         epilogue_lbl: 0,
@@ -218,6 +300,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         phi_edges: DomainVec[PhiIncoming].new(),
         fn_state: fn_state,
         fn_sym_ids: fn_sym_ids,
+        vtable_sym_ids: vtable_sym_ids,
     }
     defer fctx.destroy()
 

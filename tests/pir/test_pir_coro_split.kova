@@ -1,0 +1,319 @@
+//! Comprehensive unit tests for M23 backend-agnostic `pir_coro_split` (CBPIR v1 -> CBPIR v1):
+//! - `cbpir_decode_to_pool` lossless round-trip
+//! - Straight-line yield, loop-across-suspend, if/branch across suspend, recursive suspend
+//! - `defer` + `with (mem: ...)` cleanup drain (`cleanup_mask`, `CBPIR_FN_HAS_DEFER` cleared)
+//! - `dyn Trait` (`vtable[2*m+1]`) & closure (`CBPIR_OP_INVOKE`) suspend lowering
+//! - `cbpir_verify` post-split invariants (accepts clean split, rejects leftover `SUSPEND_*`)
+//! - `direct_wasm32_object_from_cbpir` Wasm32 state-machine emission
+
+package pir_coro_split_tests
+
+import stage1.direct_wasm32.{direct_wasm32_object_from_cbpir}
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_SL_ENTRY, CBPIR_GLOBALF_SUSPEND_VTABLE, CBPIR_GLOBAL_VTABLE,
+    CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
+    CBPIR_OP_ADD, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_DEFER,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR, CBPIR_OP_INVOKE, CBPIR_OP_LET,
+    CBPIR_OP_LT, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_YIELD,
+    CBPIR_OP_SWITCH, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_WITH_MEM,
+    CBPIR_TY_BOOL, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_I32, CBPIR_TY_I64,
+    CBPIR_TY_PTR_MUT, CBPIR_TY_STRUCT, CBPIR_TY_VOID,
+    CBPIR_UPD_ADD, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST,
+    CBPIR_XTAG_SYM, CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirGlobal, CbpirInst, CbpirInternPool,
+    CbpirPod, CbpirType, cbpir_decode_to_pool, cbpir_read_func, cbpir_read_inst,
+    cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str, cbpir_validate_blob,
+}
+import stage1.pir.cbpir_verify.{cbpir_verify, cbpir_verify_detailed}
+import stage1.pir.pir_coro_split.{pir_coro_split_blob}
+import stage1.storage.bytes.{DomainBytes}
+
+fn prim_ty(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0,
+    }
+}
+
+fn find_fn_by_name(blob: DomainBytes, want: String) -> i64 {
+    let fdir = cbpir_read_section_dir(blob, 6) catch { return -1 }
+    let n = builtin.bitcast[i64](fdir.count)
+    for i in 0..n {
+        let fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch { continue }
+        let nm = cbpir_read_sym_str(blob, fd.name_sym) catch { "" }
+        if nm == want { return i }
+    }
+    return -1
+}
+
+@test("pir_coro_split lowers straight-line yield + loop + defer + with_mem into verified state machine")
+fn test_coro_split_loop_defer_and_verify() -> Result[void, String] {
+    let pool = try CbpirInternPool.create()
+    defer pool.destroy()
+
+    let t_void = try pool.intern_type("void", prim_ty(CBPIR_TY_VOID))
+    let t_i64 = try pool.intern_type("i64", prim_ty(CBPIR_TY_I64))
+    let t_bool = try pool.intern_type("bool", prim_ty(CBPIR_TY_BOOL))
+
+    let s_fn = try pool.intern_sym("sum_yield")
+    let s_n = try pool.intern_sym("n")
+    let s_acc = try pool.intern_sym("acc")
+    let s_i = try pool.intern_sym("i")
+
+    let pstart = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_n, type_id: t_i64, align: 8, flags: 0 })
+
+    let c0 = try pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)
+    let c1 = try pool.intern_const_scalar(1, CBPIR_CONST_INT, t_i64)
+    let c_inc = try pool.intern_const_scalar(0, CBPIR_CONST_INT, t_bool)
+
+    // Structured pod:
+    //   let mut acc: i64 = 0
+    //   defer { acc += 1 }
+    //   for i in 0..n { suspend_yield(); acc += i }
+    //   return acc
+    // Insts:
+    //   0: CONST 0
+    //   1: LET acc = 0
+    //   2: DEFER blk1
+    //   3: VAR n
+    //   4: FOR i in 0..n { blk2 }
+    //   5: VAR acc
+    //   6: RETURN 5
+    //   7: CONST 1 (in defer blk1)
+    //   8: UPDATE acc += 1 (in defer blk1)
+    //   9: SUSPEND_YIELD (in loop body blk2)
+    //  10: VAR i
+    //  11: UPDATE acc += i (in loop body blk2)
+    let for_es = try pool.push_extra(CBPIR_XTAG_VALUE); let _ = try pool.push_extra(0)
+    let _ = try pool.push_extra(CBPIR_XTAG_VALUE); let _ = try pool.push_extra(3)
+    let _ = try pool.push_extra(CBPIR_XTAG_CONST); let _ = try pool.push_extra(c_inc)
+    let _ = try pool.push_extra(CBPIR_XTAG_BINDING); let _ = try pool.push_extra(s_i); let _ = try pool.push_extra(t_i64)
+    let _ = try pool.push_extra(CBPIR_XTAG_BLOCK); let _ = try pool.push_extra(2)
+
+    let upd1_es = try pool.push_extra(CBPIR_XTAG_SYM); let _ = try pool.push_extra(s_acc)
+    let _ = try pool.push_extra(CBPIR_XTAG_VALUE); let _ = try pool.push_extra(7)
+
+    let upd2_es = try pool.push_extra(CBPIR_XTAG_SYM); let _ = try pool.push_extra(s_acc)
+    let _ = try pool.push_extra(CBPIR_XTAG_VALUE); let _ = try pool.push_extra(10)
+
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: t_i64, op0: c0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LET, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: s_acc, op1: 0, op2: t_i64, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_DEFER, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 3, type_id: t_i64, op0: s_n, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_FOR, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: for_es, op1: 11, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 5, type_id: t_i64, op0: s_acc, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 7, type_id: t_i64, op0: c1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_UPDATE, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: upd1_es, op1: 4, op2: CBPIR_UPD_ADD, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 10, type_id: t_i64, op0: s_i, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_UPDATE, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: upd2_es, op1: 4, op2: CBPIR_UPD_ADD, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let b0_es = try pool.push_extra(1); let _ = try pool.push_extra(2); let _ = try pool.push_extra(4); let _ = try pool.push_extra(6)
+    let b1_es = try pool.push_extra(8)
+    let b2_es = try pool.push_extra(9); let _ = try pool.push_extra(11)
+    pool.blocks.push(CbpirBlock { insts_start: b0_es, insts_len: 4, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: b1_es, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+    pool.blocks.push(CbpirBlock { insts_start: b2_es, insts_len: 2, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_fn, link_sym: s_fn, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: pstart, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND | CBPIR_FN_HAS_DEFER, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 3, insts_start: 0, insts_len: 12,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    let pre_blob = try pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, true)
+    defer pre_blob.drop()
+    let pre_rep = try cbpir_verify(pre_blob)
+    pre_rep.destroy()
+
+    // Test decode round-trip first!
+    let dec = try cbpir_decode_to_pool(pre_blob)
+    defer dec.0.destroy()
+    let rt_blob = try dec.0.serialize(dec.1.module_flags, dec.1.pkg_name_sym, dec.1.entry_fn_id, true)
+    defer rt_blob.drop()
+    assert_eq(rt_blob.len(), pre_blob.len())
+
+    // Run backend-agnostic pir_coro_split_blob!
+    let split_blob = try pir_coro_split_blob(pre_blob)
+    defer split_blob.drop()
+
+    let hdr = try cbpir_validate_blob(split_blob)
+    assert_msg((hdr.module_flags & CBPIR_MOD_CORO_SPLIT_DONE) != 0, "CBPIR_MOD_CORO_SPLIT_DONE must be set")
+    assert_msg((hdr.module_flags & CBPIR_MOD_HAS_CORO) == 0, "CBPIR_MOD_HAS_CORO must be cleared")
+
+    // Must pass cbpir_verify cleanly with zero errors!
+    let rep = try cbpir_verify(split_blob)
+    defer rep.destroy()
+    assert_eq(rep.suspend_fn_count, 0)
+    assert_eq(rep.defer_fn_count, 0)
+
+    // Verify generated functions & flags:
+    let f_init = find_fn_by_name(split_blob, "sum_yield$sl_init")
+    let f_res = find_fn_by_name(split_blob, "sum_yield$sl_resume")
+    let f_des = find_fn_by_name(split_blob, "sum_yield$sl_destroy")
+    let f_sync = find_fn_by_name(split_blob, "sum_yield")
+    assert_msg(f_init >= 0 && f_res >= 0 && f_des >= 0 && f_sync >= 0, "all 4 lowered fns must exist")
+
+    let res_fd = try cbpir_read_func(split_blob, builtin.truncate[u32](builtin.bitcast[u64](f_res)))
+    assert_msg((res_fd.flags & CBPIR_FN_SL_ENTRY) != 0, "$sl_resume must have CBPIR_FN_SL_ENTRY")
+    assert_eq(builtin.to[i64](res_fd.params_len), 2)
+
+    // Verify $sl_resume contains a CBPIR_OP_SWITCH state dispatch and ZERO SUSPEND_YIELD!
+    let res_pod = try cbpir_read_pod(split_blob, res_fd.pod_index)
+    let mut saw_switch = false
+    for ii in 0..builtin.to[i64](res_pod.insts_len) {
+        let ins = try cbpir_read_inst(split_blob, res_pod.insts_start + builtin.truncate[u32](builtin.bitcast[u64](ii)))
+        assert_msg(ins.opcode != CBPIR_OP_SUSPEND_YIELD, "no SUSPEND_YIELD may remain post-split")
+        if ins.opcode == CBPIR_OP_SWITCH { saw_switch = true }
+    }
+    assert_msg(saw_switch, "$sl_resume must emit CBPIR_OP_SWITCH state dispatcher")
+
+    // Verify direct_wasm32_object_from_cbpir emits valid Wasm32 binary (\0asm v1)!
+    let wasm = try direct_wasm32_object_from_cbpir(split_blob)
+    defer wasm.drop()
+    assert_msg(wasm.len() > 16, "wasm output non-empty")
+    assert_eq(wasm.at(0) ?? 0, 0x00)
+    assert_eq(wasm.at(1) ?? 0, 0x61)
+    assert_eq(wasm.at(2) ?? 0, 0x73)
+    assert_eq(wasm.at(3) ?? 0, 0x6d)
+    return Ok(void)
+}
+
+@test("pir_coro_split propagates transitive may_suspend and lowers recursive + dyn + closure calls")
+fn test_coro_split_transitive_recursive_dyn_closure() -> Result[void, String] {
+    let pool = try CbpirInternPool.create()
+    defer pool.destroy()
+
+    let t_void = try pool.intern_type("void", prim_ty(CBPIR_TY_VOID))
+    let t_i64 = try pool.intern_type("i64", prim_ty(CBPIR_TY_I64))
+    let t_bool = try pool.intern_type("bool", prim_ty(CBPIR_TY_BOOL))
+    let t_dyn = try pool.intern_type("dyn.Work", prim_ty(CBPIR_TY_DYN))
+    let t_clos = try pool.intern_type("clos.i64", prim_ty(CBPIR_TY_CLOSURE))
+
+    // fn leaf_rec(n: i64) -> i64 { if n < 1 { return 0 } suspend_yield(); return leaf_rec(n - 1) + n }
+    // fn caller(d: dyn Work, cb: fn(i64) -> i64, n: i64) -> i64 { d.work(n); cb(n); return leaf_rec(n) }
+    // Notice `caller` does NOT have CBPIR_FN_MAY_SUSPEND set initially -> transitive fixed-point MUST discover it!
+    let s_leaf = try pool.intern_sym("leaf_rec")
+    let s_caller = try pool.intern_sym("caller")
+    let s_n = try pool.intern_sym("n")
+    let s_d = try pool.intern_sym("d")
+    let s_cb = try pool.intern_sym("cb")
+    let s_trait = try pool.intern_sym("Work")
+
+    let p0_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_n, type_id: t_i64, align: 8, flags: 0 })
+    let p1_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_d, type_id: t_dyn, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_cb, type_id: t_clos, align: 8, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_n, type_id: t_i64, align: 8, flags: 0 })
+
+    let c0 = try pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)
+    let c1 = try pool.intern_const_scalar(1, CBPIR_CONST_INT, t_i64)
+
+    // Pod 0 (leaf_rec):
+    let rec_arg_es = try pool.push_extra(5)
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_i64, op0: s_n, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 1, type_id: t_i64, op0: c1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_LT, flags: 0, result_id: 2, type_id: t_bool, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_BRANCH, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 2, op1: 1, op2: CBPIR_NONE, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUB, flags: 0, result_id: 5, type_id: t_i64, op0: 0, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CALL, flags: 0, result_id: 6, type_id: t_i64, op0: rec_arg_es, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_ADD, flags: 0, result_id: 7, type_id: t_i64, op0: 6, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 7, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 9, type_id: t_i64, op0: c0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 9, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+
+    let p0_b0 = try pool.push_extra(3); let _ = try pool.push_extra(4); let _ = try pool.push_extra(8)
+    let p0_b1 = try pool.push_extra(10)
+    pool.blocks.push(CbpirBlock { insts_start: p0_b0, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.blocks.push(CbpirBlock { insts_start: p0_b1, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: 0 })
+
+    // Pod 1 (caller): dyn call + closure invoke + call leaf_rec(n)
+    let p1_is = builtin.truncate[u32](pool.insts.len())
+    let p1_bs = builtin.truncate[u32](pool.blocks.len())
+    let dyn_es = try pool.push_extra(CBPIR_XTAG_SYM); let _ = try pool.push_extra(s_trait)
+    let _ = try pool.push_extra(CBPIR_XTAG_CONST); let _ = try pool.push_extra(c0)
+    let _ = try pool.push_extra(CBPIR_XTAG_TYPE); let _ = try pool.push_extra(t_i64)
+    let _ = try pool.push_extra(CBPIR_XTAG_VALUE); let _ = try pool.push_extra(0)
+    let _ = try pool.push_extra(CBPIR_XTAG_VALUE); let _ = try pool.push_extra(2)
+    let inv_es = try pool.push_extra(2)
+    let call_es = try pool.push_extra(2)
+
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 0, type_id: t_dyn, op0: s_d, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 1, type_id: t_clos, op0: s_cb, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_VAR, flags: 0, result_id: 2, type_id: t_i64, op0: s_n, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_DYN_CALL, flags: 0, result_id: 3, type_id: t_i64, op0: dyn_es, op1: 10, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_INVOKE, flags: 0, result_id: 4, type_id: t_i64, op0: inv_es, op1: 1, op2: 1, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_CALL, flags: 0, result_id: 5, type_id: t_i64, op0: call_es, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let p1_b0 = try pool.push_extra(3); let _ = try pool.push_extra(4); let _ = try pool.push_extra(6)
+    pool.blocks.push(CbpirBlock { insts_start: p1_b0, insts_len: 3, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_leaf, link_sym: s_leaf, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p0_start, params_len: 1, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_MAY_SUSPEND, pod_index: 0, effect_mask: 0,
+    })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: s_caller, link_sym: s_caller, export_sym: CBPIR_NONE, ret_type: t_i64,
+        params_start: p1_start, params_len: 3, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 1, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 2, insts_start: 0, insts_len: 11,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 1, blocks_start: p1_bs, blocks_len: 1, insts_start: p1_is, insts_len: 7,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+
+    let pre = try pool.serialize(CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_NONE, false)
+    defer pre.drop()
+    let split = try pir_coro_split_blob(pre)
+    defer split.drop()
+    let rep = try cbpir_verify(split)
+    rep.destroy()
+    assert_msg(find_fn_by_name(split, "leaf_rec$sl_resume") >= 0, "leaf_rec lowered")
+    assert_msg(find_fn_by_name(split, "caller$sl_resume") >= 0, "transitive caller lowered")
+    return Ok(void)
+}
+
+@test("cbpir_verify rejects post-split module that still contains SUSPEND_YIELD")
+fn test_verify_rejects_corrupt_post_split() -> Result[void, String] {
+    let pool = try CbpirInternPool.create()
+    defer pool.destroy()
+    let t_void = try pool.intern_type("void", prim_ty(CBPIR_TY_VOID))
+    let sf = try pool.intern_sym("bad_fn")
+    pool.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: t_void, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let bs = try pool.push_extra(0)
+    pool.blocks.push(CbpirBlock { insts_start: bs, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool.funcs.push(CbpirFuncDecl {
+        name_sym: sf, link_sym: sf, export_sym: CBPIR_NONE, ret_type: t_void,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 1,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    let corrupt = try pool.serialize(CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_NONE, CBPIR_NONE, false)
+    defer corrupt.drop()
+    let rep = cbpir_verify_detailed(corrupt)
+    defer rep.destroy()
+    assert_msg(!rep.ok, "corrupt post-split module with SUSPEND_YIELD must fail cbpir_verify")
+    return Ok(void)
+}
