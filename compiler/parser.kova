@@ -4146,7 +4146,25 @@ fn pattern_let_else(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     set_block_exit(frame_scope, false)
 }
 
-fn flow_tuple_binding_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64, moved: bool) {
+// General patterns omit wildcards from the binding plan. Only consume a
+// tuple implicitly when every affine projection has an owning destination
+// on every alternative. Explicit moves use the product pattern checker.
+fn tuple_owners_bound(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, subject: String, bindings: i64, arm: i64) -> bool {
+    if !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) { return true }
+    for index in 0..ivec_len(bindings) {
+        let binding = ivec_get(bindings, index)
+        let values = ivec_get(binding, 3)
+        if ivec_get(binding, 1) == ty && arm < svec_len(values) && svec_get(values, arm) == subject { return true }
+    }
+    if aggregate_kind(decl_scope, ty) != AGG_TUPLE { return false }
+    for i in 0..ivec_len(member_types(decl_scope, ty)) {
+        let field = pattern_field(subject, "_" + i64_text(i), i)
+        if !tuple_owners_bound(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, i), field, bindings, arm) { return false }
+    }
+    return true
+}
+
+fn flow_tuple_binding_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64, moved: bool, bindings: i64, base: i64) {
     let arity: i64 = ivec_len(member_types(decl_scope, ty))
     let mut consumes: bool = moved
     let mut i: i64 = 0
@@ -4155,6 +4173,16 @@ fn flow_tuple_binding_use(input_scope: InputScope, decl_scope: DeclScope, frame_
         i += 1
     }
     flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, value, ty, if consumes { 2 } else { 8 })
+    // Consuming the tuple disarms its owner. Each projected affine value
+    // therefore needs its own move state and cleanup, including implicit
+    // bindings and discards. Mutability is independent of that transfer.
+    if !consumes { return }
+    for index in 0..ivec_len(bindings) {
+        let binding = ivec_get(bindings, index)
+        if !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(binding, 1)) { continue }
+        if ivec_get(binding, 2) == PATTERN_BIND_MUT { ivec_set(local_table_of(frame_scope).var_is_mut, base + index, 1) }
+        ivec_set(binding, 2, PATTERN_BIND_MOVE)
+    }
 }
 
 fn parse_tuple_destructuring_let(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope) {
@@ -4202,7 +4230,7 @@ fn parse_tuple_destructuring_let(input_scope: InputScope, decl_scope: DeclScope,
     let bindings: i64 = tuple_binding_plan(decl_scope, ty, names, modes, subject, sensitivity)
     let base: i64 = var_count(frame_scope)
     let moved: bool = register_pattern_bindings(input_scope, decl_scope, frame_scope, bindings)
-    flow_tuple_binding_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, value_pos, value, ty, moved)
+    flow_tuple_binding_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, value_pos, value, ty, moved, bindings, base)
     activate_pattern_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, bindings, base, false, true)
     emit_pattern_bindings(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, bindings, "(int 0)")
 }
@@ -4254,10 +4282,18 @@ fn parse_destructuring_let(input_scope: InputScope, decl_scope: DeclScope, frame
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0844", "let pattern must be irrefutable; missing witness: " + missing)
         return
     }
+    if aggregate_kind(decl_scope, ty) == AGG_TUPLE && !pattern_moves(group.bindings) {
+        for arm in 0..svec_len(group.conditions) {
+            if !tuple_owners_bound(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, subject, group.bindings, arm) {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "tuple pattern must bind every owned payload; give each owned field a name")
+                return
+            }
+        }
+    }
     let base: i64 = var_count(frame_scope)
     let moved: bool = register_pattern_bindings(input_scope, decl_scope, frame_scope, group.bindings)
     if aggregate_kind(decl_scope, ty) == AGG_TUPLE {
-        flow_tuple_binding_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, subject_pos, value, ty, moved)
+        flow_tuple_binding_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, subject_pos, value, ty, moved, group.bindings, base)
     } else if moved {
         flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, subject_pos, value, ty, 2)
     }

@@ -858,7 +858,12 @@ fn register_pattern_bindings(input_scope: InputScope, decl_scope: DeclScope, fra
     let mut i = 0
     while i < ivec_len(bindings) {
         let binding = ivec_get(bindings, i)
-        let name = reg_var(input_scope, decl_scope, frame_scope, ivec_get(binding, 0), ivec_get(binding, 1), 0)
+        // KIR's literal "_" discards its initializer. A projected owner
+        // must instead survive until the drop registered after the let.
+        let pos = ivec_get(binding, 0)
+        let name = if token_text(token_buffer_of(input_scope), pos) == "_" {
+            reg_named_var(decl_scope, frame_scope, pos, "$discard." + i64_text(next_temporary_id(frame_scope)), ivec_get(binding, 1), 0)
+        } else { reg_var(input_scope, decl_scope, frame_scope, pos, ivec_get(binding, 1), 0) }
         ivec_set(local_table_of(frame_scope).var_sensitive, var_count(frame_scope) - 1, ivec_get(binding, 4))
         let _kir = svec_push(ivec_get(binding, 3), name)
         if ivec_get(binding, 2) == PATTERN_BIND_MOVE { moved = true }
@@ -868,12 +873,14 @@ fn register_pattern_bindings(input_scope: InputScope, decl_scope: DeclScope, fra
 }
 
 fn emit_pattern_bindings(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, bindings: i64, selector: String) {
+    // Repeated discards have the same source name but distinct local slots.
+    let base = var_count(frame_scope) - ivec_len(bindings)
     let mut i = 0
     while i < ivec_len(bindings) {
         let binding = ivec_get(bindings, i)
         let args = pattern_binding_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, selector)
         emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", args)
-        let local = lookup_var(decl_scope, frame_scope, token_text(token_buffer_of(input_scope), ivec_get(binding, 0)))
+        let local = base + i
         emit_cleanup_place(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, local)
         if ivec_get(binding, 2) == PATTERN_BIND_MOVE { register_affine_drop(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, local) }
         i += 1
