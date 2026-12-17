@@ -6,7 +6,10 @@ import v2_program
 import v2_driver
 import host_codegen_driver
 import host_codegen_backend
-import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
+import direct_aarch64.{
+    DIRECT_AARCH64_LINUX, DIRECT_AARCH64_MACOS, direct_aarch64_linux_target,
+    direct_aarch64_macos_target, direct_aarch64_object,
+}
 import direct_x86_64.dir_lower.{
     DIRECT_X86_64_LINUX, DIRECT_X86_64_WINDOWS, direct_x86_64_linux_target,
     direct_x86_64_windows_target, direct_x86_64_object_for_target, direct_x86_64_object_from_pir,
@@ -519,6 +522,29 @@ fn stage1_direct_x86_64_target(opts: CliOptions, inspect_ir: bool, emit_obj_only
     return ""
 }
 
+fn stage1_direct_aarch64_target(opts: CliOptions, inspect_ir: bool, emit_obj_only: bool) -> String {
+    if opts.verify_llvm || inspect_ir || opts.coro_mode == "stackless" || opts.sanitize_mem || opts.object_sanitizer != 0 {
+        return ""
+    }
+    if direct_aarch64_macos_target(opts.target) {
+        if emit_obj_only || (host_os() == "macos" && (host_arch() == "aarch64" || host_arch() == "arm64")) {
+            return DIRECT_AARCH64_MACOS
+        }
+        return ""
+    }
+    if direct_aarch64_linux_target(opts.target) {
+        if emit_obj_only || (host_os() == "linux" && (host_arch() == "aarch64" || host_arch() == "arm64")) {
+            return DIRECT_AARCH64_LINUX
+        }
+        return ""
+    }
+    if opts.target == "" && (host_arch() == "aarch64" || host_arch() == "arm64") {
+        if host_os() == "macos" { return DIRECT_AARCH64_MACOS }
+        if host_os() == "linux" { return DIRECT_AARCH64_LINUX }
+    }
+    return ""
+}
+
 // One capability decision is shared by object, build and run/test execution.
 // Direct emission errors retain the historical strict/fallback policy.
 enum Stage1BackendOperation { Preflight, Finish, Object, Build, Run }
@@ -553,10 +579,11 @@ fn stage1_backend_plan(opts: CliOptions, operation: Stage1BackendOperation, insp
         return Stage1BackendPlan { route: Stage1BackendRoute.Llvm, target: "", strict: false, reason: "" }
     }
     let target = stage1_direct_x86_64_target(opts, inspect_ir, operation == Stage1BackendOperation.Object)
+    let arm64_target = stage1_direct_aarch64_target(opts, inspect_ir, operation == Stage1BackendOperation.Object)
     if operation == Stage1BackendOperation.Object {
         if target != "" { return Stage1BackendPlan { route: Stage1BackendRoute.DirectX86, target: target, strict: strict, reason: "" } }
-        if opts.target == DIRECT_AARCH64_LINUX && !opts.verify_llvm && !inspect_ir && opts.coro_mode != "stackless" {
-            return Stage1BackendPlan { route: Stage1BackendRoute.DirectAarch64, target: opts.target, strict: strict, reason: "" }
+        if arm64_target != "" {
+            return Stage1BackendPlan { route: Stage1BackendRoute.DirectAarch64, target: arm64_target, strict: strict, reason: "" }
         }
         return Stage1BackendPlan { route: Stage1BackendRoute.Unsupported, target: "", strict: strict, reason: "target or object options require LLVM" }
     }
@@ -570,10 +597,17 @@ fn stage1_backend_plan(opts: CliOptions, operation: Stage1BackendOperation, insp
             !shared && !archive && opts.opt_level == 0 {
             return Stage1BackendPlan { route: Stage1BackendRoute.DirectX86, target: target, strict: strict, reason: "" }
         }
+        if arm64_target != "" && !opts.wasm_trace && !opts.verify_perf_lock && opts.obs_anchors == "" &&
+            !shared && !archive && opts.opt_level == 0 {
+            return Stage1BackendPlan { route: Stage1BackendRoute.DirectAarch64, target: arm64_target, strict: strict, reason: "" }
+        }
         return Stage1BackendPlan { route: Stage1BackendRoute.Unsupported, target: "", strict: strict, reason: "target or build options require LLVM" }
     }
     if target != "" && opts.opt_level == 0 {
         return Stage1BackendPlan { route: Stage1BackendRoute.DirectX86, target: target, strict: strict, reason: "" }
+    }
+    if arm64_target != "" && opts.opt_level == 0 {
+        return Stage1BackendPlan { route: Stage1BackendRoute.DirectAarch64, target: arm64_target, strict: strict, reason: "" }
     }
     return Stage1BackendPlan { route: Stage1BackendRoute.Unsupported, target: "", strict: strict, reason: "run and test options require LLVM" }
 }
@@ -776,9 +810,13 @@ fn stage1_pir_build_eligible(command: String, opts: CliOptions) -> bool {
     if opts.backend == "llvm" && !wasm_target(opts.target) { eligibility.emit_llvm = false }
     if !frontend_cache_outputs_eligible(eligibility) { return false }
     if opts.backend != "llvm" {
-        if command != "build" || !opts.emit_obj || opts.hotpatch_socket != "" { return false }
-        let plan = stage1_backend_plan(opts, Stage1BackendOperation.Object, false, "", "", false, false, false, false)
-        if plan.route != Stage1BackendRoute.DirectX86 { return false }
+        if opts.hotpatch_socket != "" { return false }
+        let arm64_ok = opts.opt_level == 0 && stage1_direct_aarch64_target(opts, false, opts.emit_obj) != ""
+        if !arm64_ok {
+            if command != "build" || !opts.emit_obj { return false }
+            let plan = stage1_backend_plan(opts, Stage1BackendOperation.Object, false, "", "", false, false, false, false)
+            if plan.route != Stage1BackendRoute.DirectX86 { return false }
+        }
     }
     return rewrite_select_input(RewriteInputRequest {
         analysis_only: false,
@@ -1594,7 +1632,7 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
             else if candidate.is_some() { "rejected" } else { "miss" }
         unsafe { keel_eprintln("kova kpir replay " + outcome + " pods=" + i64_text(program.pir.read_pools().pods.len())) }
     }
-    if opts.backend != "llvm" {
+    if opts.backend != "llvm" && stage1_direct_aarch64_target(opts, false, opts.emit_obj) == "" {
         let attempt = with (mem: arena) { stage1_direct_pir_object(program, opts, input, timings) }
         if let Some(status) = attempt {
             if status == 0 && path != "" && !program.pir.was_restored() && kpir_current_reads_complete(program.pir.read_pools(), program.digests) {
@@ -1796,6 +1834,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
                 libc_mode: opts.libc_mode, target: opts.target, opt_level: opts.opt_level, verify_llvm: opts.verify_llvm,
                 release_symbols: opts.release_symbols == "line-tables", export_only: opts.export_only, package_object: stage1_package_objects(opts),
                 sanitizer: opts.object_sanitizer, freestanding_archive: opts.freestanding_archive,
+                direct_backend: opts.backend,
             }))
             if timings != 0 {
                 backend_timing_span(opts.build_timings, timings, started)
@@ -1853,7 +1892,8 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
         let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
         let plan = stage1_backend_plan(opts, Stage1BackendOperation.Build, inspect_ir, object_path, libraries, archive, shared, false, false)
         let strict_build = plan.strict
-        if plan.route != Stage1BackendRoute.Llvm {
+        if plan.route != Stage1BackendRoute.Llvm &&
+            !(plan.route == Stage1BackendRoute.DirectAarch64 && prepared.is_some()) {
             if plan.route == Stage1BackendRoute.DirectWasm {
                 match direct_wasm32_object(kir) {
                     Ok(contents) => {
@@ -1923,6 +1963,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
             macho_hotpatch: opts.hotpatch && host_os() == "macos" && host_arch() == "aarch64" &&
                 !archive && !shared && !opts.self_link && opts.object_path == "" && !inspect_ir &&
                 !wasm_target(opts.target) && opts.release_symbols != "line-tables",
+            direct_backend: opts.backend,
         }
         let rc = if let Some(codegen) = prepared {
             let kind: u32 = if archive { 0 } else if shared { 2 } else if wasm_target(opts.target) { 3 } else { 1 }
@@ -2008,6 +2049,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
             opt_level: opts.opt_level, keep_object: opts.object_path, libraries: libraries,
             verify_llvm: opts.verify_llvm, require_materialization: inspect_ir || opts.sanitize_mem,
             global_cache_dir: opts.global_cache_dir,
+            direct_backend: opts.backend,
         }
         rc = if let Some(codegen) = prepared {
             host_kir_status(lil_backend_build_pir(backend, codegen, executable, options, 1))

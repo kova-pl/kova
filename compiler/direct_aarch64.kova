@@ -1,14 +1,103 @@
+//! Thin Public Facade for `direct_aarch64` Native Debug Backend on `CBPIR v1`.
+//! Zero `llvm_kir_parse` / `LkpModule` imports — consumes `CBPIR v1` bytes directly and emits
+//! Apple Silicon Mach-O 64-bit `.o` (`aarch64-apple-darwin`) and Linux AArch64 ELF64 `.o`
+//! (`aarch64-unknown-linux-gnu`) with clean `DirectError.Fallback` signaling.
+
 package kova_stage1
 
+import stage1.direct_aarch64.arm64_ir.{DirectError, DirectMode, DirectTarget}
+import stage1.direct_aarch64.arm64_lower.{LowerOptions, direct_aarch64_lower_raw}
 import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
 
 pub const DIRECT_AARCH64_LINUX: String = "aarch64-unknown-linux-gnu"
+pub const DIRECT_AARCH64_MACOS: String = "aarch64-apple-darwin"
+
+fn d64_starts_with(s: String, prefix: String) -> bool {
+    let sb = s.as_bytes()
+    let pb = prefix.as_bytes()
+    if sb.len() < pb.len() { return false }
+    for i in 0..pb.len() {
+        if sb[i] != pb[i] { return false }
+    }
+    return true
+}
 
 pub fn direct_aarch64_linux_target(target: String) -> bool {
     return target == DIRECT_AARCH64_LINUX || target == "aarch64" || target == "linux-aarch64" ||
-        target == "aarch64-linux" || target == "aarch64-linux-gnu"
+        target == "aarch64-linux" || target == "aarch64-linux-gnu" ||
+        d64_starts_with(target, "aarch64-unknown-linux") ||
+        d64_starts_with(target, "aarch64-linux")
 }
 
+pub fn direct_aarch64_macos_target(target: String) -> bool {
+    return target == DIRECT_AARCH64_MACOS || target == "arm64-apple-darwin" ||
+        target == "macos-arm64" || target == "aarch64-macos" || target == "arm64" ||
+        d64_starts_with(target, "arm64-apple-darwin") ||
+        d64_starts_with(target, "aarch64-apple-darwin")
+}
+
+pub fn direct_aarch64_supported_target(target: String) -> bool {
+    return direct_aarch64_macos_target(target) || direct_aarch64_linux_target(target)
+}
+
+pub fn direct_aarch64_resolve_target(target: String) -> Result[DirectTarget, String] {
+    if direct_aarch64_macos_target(target) { return Ok(DirectTarget.MacOsArm64) }
+    if direct_aarch64_linux_target(target) { return Ok(DirectTarget.LinuxAarch64) }
+    return Err("direct_aarch64_fallback: unsupported target '" + target + "'")
+}
+
+pub fn direct_aarch64_resolve_mode(cli_backend: String, env_backend: String) -> DirectMode {
+    if cli_backend == "direct-strict" || env_backend == "direct-strict" {
+        return DirectMode.DirectStrict
+    }
+    if cli_backend == "direct" || env_backend == "direct" {
+        return DirectMode.DirectFallback
+    }
+    return DirectMode.Off
+}
+
+// Compile an in-memory `CBPIR v1` blob directly to a Mach-O arm64 or ELF64 aarch64 `.o` buffer.
+pub fn direct_aarch64_object_from_cbpir(cbpir: DomainBytes, input: String,
+                                        target: String) -> Result[DomainBytes, String] {
+    let dt = try direct_aarch64_resolve_target(target)
+    let addr = unsafe { builtin.lossy_to[i64](builtin.addr(cbpir.as_mut_ptr())) }
+    let opts = LowerOptions {
+        target: dt,
+        source_name: if input == "" { "module.kova" } else { input },
+        emit_entry: true,
+        export_only: false,
+        shard_fns: None,
+    }
+    let obj = direct_aarch64_lower_raw(addr, cbpir.len(), opts) catch err {
+        return Err(err.message())
+    }
+    return Ok(obj)
+}
+
+// Zero-copy CGU fastpath called from `llvm_lower_cgu.kova:lil_emit_pir_object`.
+// Reads directly from `(blob_addr, blob_len)` and returns the emitted Mach-O/ELF64 `.o` bytes.
+pub fn direct_aarch64_emit_cgu_bytes(blob_addr: i64, blob_len: i64, target_triple: String,
+                                     emit_entry: bool, export_only: bool,
+                                     shard_fns: Option[DomainVec[u32]]) -> Result[DomainBytes, DirectError] {
+    let dt = if direct_aarch64_macos_target(target_triple) {
+        DirectTarget.MacOsArm64
+    } else if direct_aarch64_linux_target(target_triple) {
+        DirectTarget.LinuxAarch64
+    } else {
+        return Err(DirectError.Fallback("non-aarch64 target " + target_triple))
+    }
+    let opts = LowerOptions {
+        target: dt,
+        source_name: "cgu.kova",
+        emit_entry: emit_entry,
+        export_only: export_only,
+        shard_fns: shard_fns,
+    }
+    return direct_aarch64_lower_raw(blob_addr, blob_len, opts)
+}
+
+// Legacy KIR stub preserved temporarily until legacy callers are retired.
 pub fn direct_aarch64_object(_kir: String, _input: String) -> Result[DomainBytes, String] {
-    return Err("unsupported direct aarch64 backend after M18 CBPIR switch")
+    return Err("direct_aarch64_fallback: legacy KIR path retired; use direct_aarch64_object_from_cbpir")
 }
