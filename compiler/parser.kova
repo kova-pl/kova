@@ -2565,7 +2565,8 @@ fn parse_specialized_call(input_scope: InputScope, decl_scope: DeclScope, frame_
     if template == helper_needs_of(emit_scope).drop_template {
         return lower_prelude_drop(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, template, type_args, explicit, operands, positions)
     }
-    let id: i64 = specialize_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, template, type_args, owner)
+    let poly_id: i64 = try_specialize_debug_poly(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, template, type_args, owner, through_bound)
+    let mut id: i64 = if poly_id >= 0 { poly_id } else { specialize_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, template, type_args, owner) }
     if id < 0 {
         if explicit != 0 {
             let _args: String = parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, 0, 0, operands)
@@ -2573,9 +2574,8 @@ fn parse_specialized_call(input_scope: InputScope, decl_scope: DeclScope, frame_
         set_last_ty(frame_scope, -1)
         return "(void)"
     }
-    check_err_boundary_callee(frame_scope, pos, name, id)
     let mut target: String = svec_get(decl_table_of(decl_scope).fn_names, id)
-    let place_call = owner >= 0 && container_mut_receiver(decl_table_of(decl_scope), id) && is_struct_type(decl_scope, owner)
+    let place_call = poly_id < 0 && owner >= 0 && container_mut_receiver(decl_table_of(decl_scope), id) && is_struct_type(decl_scope, owner)
     if place_call {
         ivec_set(ivec_get(operands, 3), 0, 1)
         let receiver_expr: String = svec_get(ivec_get(operands, 0), 0)
@@ -2584,7 +2584,62 @@ fn parse_specialized_call(input_scope: InputScope, decl_scope: DeclScope, frame_
     }
     let params: i64 = fn_param_types(decl_scope, id)
     let mut args: String = ""
-    if explicit != 0 {
+    if poly_id >= 0 {
+        let concrete_params: i64 = debug_poly_concrete_params(input_scope, template, params, type_args)
+        let errors_before: i64 = error_count(report_scope)
+        if explicit != 0 {
+            let argc: i64 = collect_effect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name, concrete_params, ivec_get(decl_table_of(decl_scope).fn_moves, id), operands, false,
+                effect_parameter_index(decl_table_of(decl_scope), id), false, sent)
+            check_call_arity(input_scope, frame_scope, report_scope, request_scope, pos, name, ivec_len(concrete_params), argc)
+            if debug_poly_operands_incompatible(input_scope, operands, concrete_params, params, argc) {
+                id = specialize_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, template, type_args, owner)
+                if id < 0 {
+                    set_last_ty(frame_scope, -1)
+                    return "(void)"
+                }
+                target = svec_get(decl_table_of(decl_scope).fn_names, id)
+            } else if error_count(report_scope) == errors_before {
+                let mut pi: i64 = 0
+                while pi < ivec_len(params) && pi < argc {
+                    if ivec_get(concrete_params, pi) != ivec_get(params, pi) {
+                        coerce_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, pi, pos, ivec_get(params, pi), name)
+                    }
+                    pi += 1
+                }
+            }
+            args = emit_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands)
+        } else {
+            let types: i64 = ivec_get(operands, 2)
+            let arity: i64 = ivec_len(concrete_params)
+            let argc: i64 = ivec_len(types)
+            check_call_arity(input_scope, frame_scope, report_scope, request_scope, pos, name, arity, argc)
+            let first_arg: i64 = argc - ivec_len(positions)
+            let mut i: i64 = first_arg
+            while i < arity && i < argc {
+                let arg_pos: i64 = ivec_get(positions, i - first_arg)
+                coerce_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, i, arg_pos, ivec_get(concrete_params, i), name)
+                i += 1
+            }
+            if debug_poly_operands_incompatible(input_scope, operands, concrete_params, params, argc) {
+                id = specialize_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, template, type_args, owner)
+                if id < 0 {
+                    set_last_ty(frame_scope, -1)
+                    return "(void)"
+                }
+                target = svec_get(decl_table_of(decl_scope).fn_names, id)
+            } else if error_count(report_scope) == errors_before {
+                let mut pi: i64 = first_arg
+                while pi < arity && pi < argc {
+                    if ivec_get(concrete_params, pi) != ivec_get(params, pi) {
+                        let arg_pos: i64 = ivec_get(positions, pi - first_arg)
+                        coerce_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, pi, arg_pos, ivec_get(params, pi), name)
+                    }
+                    pi += 1
+                }
+            }
+            args = emit_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands)
+        }
+    } else if explicit != 0 {
         args = parse_effect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, params, ivec_get(decl_table_of(decl_scope).fn_moves, id), operands,
             effect_parameter_index(decl_table_of(decl_scope), id), sent)
     } else {
@@ -2604,6 +2659,7 @@ fn parse_specialized_call(input_scope: InputScope, decl_scope: DeclScope, frame_
         }
         args = emit_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands)
     }
+    check_err_boundary_callee(frame_scope, pos, name, id)
     if place_call { ivec_set(ivec_get(operands, 3), 0, 0) }
     check_callback_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
         pos, ivec_get(template, 0), operands)

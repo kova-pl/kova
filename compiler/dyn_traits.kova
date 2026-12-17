@@ -134,8 +134,24 @@ fn dyn_binding(decl_scope: DeclScope, dyn_ty: i64, slot: i64) -> i64 {
     return ivec_get(parts, slot + 1)
 }
 
+const DYN_POLY_WITNESS_TAG: i64 = -2
+
+fn dyn_poly_witness_type(decl_scope: DeclScope, eval_scope: EvalScope, pos: i64, trait_ty: i64) -> i64 {
+    let parts = ivec_new()
+    let _trait = ivec_push(parts, trait_ty)
+    let _tag = ivec_push(parts, DYN_POLY_WITNESS_TAG)
+    return intern_type(decl_scope, eval_scope, pos, AGG_DYN, parts)
+}
+
+fn dyn_is_poly_witness(decl_scope: DeclScope, dyn_ty: i64) -> bool {
+    if aggregate_kind(decl_scope, dyn_ty) != AGG_DYN { return false }
+    let parts = member_types(decl_scope, dyn_ty)
+    return ivec_len(parts) == 2 && ivec_get(parts, 1) == DYN_POLY_WITNESS_TAG
+}
+
 fn dyn_contract_name(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, dyn_ty: i64) -> String {
     let trait_name = aggregate_name(decl_scope, type_component(decl_scope, dyn_ty, 0))
+    if dyn_is_poly_witness(decl_scope, dyn_ty) { return "$poly." + trait_name + "$" }
     let parts = member_types(decl_scope, dyn_ty)
     // Runtime contracts include a trailing cleanup slot, unlike the static
     // trait declarations retained for direct calls.
@@ -232,6 +248,21 @@ fn dyn_contract_slot(decl_scope: DeclScope, dyn_ty: i64, index: i64) -> i64 {
         i += 1
     }
     return slot
+}
+
+fn dyn_contract_object_safe_silent(decl_scope: DeclScope, dyn_ty: i64) -> bool {
+    let trait_ty = type_component(decl_scope, dyn_ty, 0)
+    let methods = member_types(decl_scope, trait_ty)
+    if ivec_len(methods) == 0 { return false }
+    let mut i = 0
+    while i < ivec_len(methods) {
+        let signature = ivec_get(methods, i)
+        if dyn_no_drop(decl_scope, trait_ty) && mutable_dyn_method(signature) { return false }
+        if signature_effect_parameter(signature) != 0 { return false }
+        if dyn_signature_issue(decl_scope, dyn_ty, signature, false) != DYN_ISSUE_NONE { return false }
+        i += 1
+    }
+    return true
 }
 
 fn check_dyn_contract(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, dyn_ty: i64) -> bool {
@@ -469,6 +500,18 @@ fn record_trait_conflict(domain: FrontendImplIndex, pos: i64, trait_ty: i64, own
     let _entry = ivec_push(domain.trait_conflicts, entry)
 }
 
+fn dyn_impl_conflicts_readonly(decl_scope: DeclScope, trait_ty: i64, owner: i64) -> bool {
+    let mut i = 0
+    while i < ivec_len(impl_index_of(decl_scope).trait_conflicts) {
+        let entry = ivec_get(impl_index_of(decl_scope).trait_conflicts, i)
+        if ivec_get(entry, 1) == trait_ty && unify_impl_patterns(decl_scope, ivec_new(), ivec_get(entry, 2), owner) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
 fn dyn_impl_conflicts(decl_scope: DeclScope, trait_ty: i64, owner: i64) -> bool {
     let mut i = 0
     let mut found = false
@@ -647,7 +690,11 @@ fn emit_dyn_contracts(input_scope: InputScope, decl_scope: DeclScope, frame_scop
             i += 1
         }
         emit_cgu_owner(input_scope, emit_scope, report_scope, request_scope, "type", dyn_contract_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, dyn_ty), pos)
-        emit_line(emit_scope, report_scope, f"{buf_as_str(line)} $cleanup()->void ]")
+        if dyn_is_poly_witness(decl_scope, dyn_ty) {
+            emit_line(emit_scope, report_scope, f"{buf_as_str(line)} ]")
+        } else {
+            emit_line(emit_scope, report_scope, f"{buf_as_str(line)} $cleanup()->void ]")
+        }
         entry += 1
     }
 }
@@ -719,16 +766,18 @@ fn emit_dyn_vtables(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
             }
             j += 1
         }
-        let cleanup = f"$dyn.cleanup.{contract}.{wrapper}"
-        let body = svec_get(ivec_get(entry, 2), 0)
-        if implementation != 0 { emit_cgu_owner(input_scope, emit_scope, report_scope, request_scope, "fn", cleanup, ivec_get(implementation, 0)) }
-        emit_line(emit_scope, report_scope, f"FN {cleanup} void self:struct:{wrapper}")
-        if body != "" { emit_line(emit_scope, report_scope, "EXPR " + body) }
-        emit_line(emit_scope, report_scope, "ENDFN")
-        // Every provider must prove synchronous destruction, including
-        // nested user-defined Drop calls, before publishing this vtable.
-        emit_line(emit_scope, report_scope, f"ATTR fn {cleanup} no_suspend")
-        table = table + " " + cleanup
+        if !dyn_is_poly_witness(decl_scope, dyn_ty) {
+            let cleanup = f"$dyn.cleanup.{contract}.{wrapper}"
+            let body = svec_get(ivec_get(entry, 2), 0)
+            if implementation != 0 { emit_cgu_owner(input_scope, emit_scope, report_scope, request_scope, "fn", cleanup, ivec_get(implementation, 0)) }
+            emit_line(emit_scope, report_scope, f"FN {cleanup} void self:struct:{wrapper}")
+            if body != "" { emit_line(emit_scope, report_scope, "EXPR " + body) }
+            emit_line(emit_scope, report_scope, "ENDFN")
+            // Every provider must prove synchronous destruction, including
+            // nested user-defined Drop calls, before publishing this vtable.
+            emit_line(emit_scope, report_scope, f"ATTR fn {cleanup} no_suspend")
+            table = table + " " + cleanup
+        }
         if (build_plan_of(request_scope).emit_cgu_sources != 0) {
             if implementation != 0 { emit_cgu_owner(input_scope, emit_scope, report_scope, request_scope, "vtable", table_name, ivec_get(implementation, 0)) }
         }
