@@ -63,7 +63,15 @@ class ObservationLinkerArgumentsTests(unittest.TestCase):
     def test_darwin_keeps_plain_archive_order(self):
         stub = self.archive("libkeel_rt_obs_stub.a")
         core = self.archive("libkova_rt_core.a")
-        self.archive("libkeel_rt.a")
+        runtime = self.archive("libkeel_rt.a")
+
+        arguments = self.subject.observation_link_arguments(stub, platform="darwin")
+
+        self.assertEqual(arguments, [stub.resolve(), core.resolve(), runtime.resolve()])
+
+    def test_darwin_keeps_two_archives_without_native_runtime(self):
+        stub = self.archive("libkeel_rt_obs_stub.a")
+        core = self.archive("libkova_rt_core.a")
 
         arguments = self.subject.observation_link_arguments(stub, platform="darwin")
 

@@ -181,10 +181,12 @@ def observation_link_arguments(stub, platform=None):
 
     archives = [stub.resolve(), core.resolve()]
     platform = sys.platform if platform is None else platform
+    # Checked arithmetic in the Kova observation object can call
+    # keel_trap_with_kind, which lives in the native runtime on Darwin too.
+    runtime = stub.with_name("libkeel_rt.a")
+    if (platform.startswith("linux") or platform == "darwin") and stub.name != runtime.name and runtime.is_file():
+        archives.append(runtime.resolve())
     if platform.startswith("linux"):
-        runtime = stub.with_name("libkeel_rt.a")
-        if stub.name != runtime.name and runtime.is_file():
-            archives.append(runtime.resolve())
         return ["-Wl,--start-group", *archives, "-Wl,--end-group"]
     return archives
 
