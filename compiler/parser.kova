@@ -2949,6 +2949,17 @@ fn parse_string_method(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     return "(call " + helper + args + ")"
 }
 
+// Resolve a stable root for an immutable view of an indexed owner.
+// Deliberately separate from operand_binding: a slice grants no right
+// to move out of an element or to write through the projection.
+fn indexed_view_binding(frame_scope: FrameScope, value: String) -> i64 {
+    let start = operand_root_offset(value)
+    if str_slice(value, start, start + 12) != "(SLICE_BYTE " { return -1 }
+    // Require the indexed slice itself to be a named binding. Inline
+    // calls and intermediate projections need their own loan first.
+    return operand_binding(frame_scope, str_slice(value, start + 12, str_len(value)), false)
+}
+
 fn check_buffer_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, owner: i64, receiver: String, name: String, ret_ty: i64, result: String) {
     if name == "set" && declaration_in_package(input_scope, decl_scope, owner, "std.collections", "Vec") &&
         buffer_has_unique_elements(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner) {
@@ -2976,7 +2987,9 @@ fn check_buffer_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     let format_view = (name == "as_str" || name == "as_bytes") && declaration_in_package(input_scope, decl_scope, owner, "std.fmt", "Buf")
     if format_view || (view && (container_storage_type(input_scope, decl_scope, owner) ||
         declaration_in_package(input_scope, decl_scope, owner, "std.bytes", "Bytes") || compiler_domain_bytes(input_scope, decl_scope, owner)) && type_contains_slice_or_ref(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret_ty)) {
-        let binding = operand_binding(frame_scope, receiver, true)
+        let direct = operand_binding(frame_scope, receiver, true)
+        let projected = direct < 0 && name == "as_slice" && aggregate_kind(decl_scope, ret_ty) == AGG_SLICE && !slice_is_mutable(decl_scope, ret_ty)
+        let binding = if projected { indexed_view_binding(frame_scope, receiver) } else { direct }
         if binding < 0 {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712", "a borrowed slice requires a named owner")
         } else {
@@ -2985,7 +2998,10 @@ fn check_buffer_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope
             let current = body_frame_of(frame_scope).current_fn_id
             let local = binding >= body_frame_of(frame_scope).parameter_count
             let moved = !local && current >= 0 && parameter_use(ivec_get(decl_table_of(decl_scope).fn_moves, current), binding) == 2
-            if local || moved {
+            // Non-receiver owners are lent by their caller. Until a
+            // return can describe that source, the view stays local.
+            let receiver_param = binding == 0 && current >= 0 && has_receiver(decl_table_of(decl_scope), current)
+            if projected || local || moved || !receiver_param {
                 remember_placement_origin(frame_scope, result, body_frame_of(frame_scope).scope_depth * 4 + PLACEMENT_STACK_SLICE)
             }
         }
