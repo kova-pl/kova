@@ -237,6 +237,7 @@ fi
 package smoke
 import std.collections.resource.semantic
 import std.mem
+import std.iter.par
 import std.sync
 
 @io

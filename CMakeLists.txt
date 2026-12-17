@@ -2709,7 +2709,8 @@ if(KEEL_WASM_AR AND KEEL_WASM_CLANG AND _kova_std_targets)
         PATTERN ".*.lock" EXCLUDE)
 endif()
 install(DIRECTORY core/ DESTINATION core FILES_MATCHING PATTERN "*.kova")
-install(FILES runtime/atomic.kova DESTINATION core)
+# core.atomic resolves to runtime/atomic.kova. A second copy under core/
+# defines each atomic type twice when the same program also imports rt.atomic.
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.kova")
 install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.kova" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
