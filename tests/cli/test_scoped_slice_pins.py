@@ -62,3 +62,12 @@ def test_same_spelled_local_function_is_not_the_runtime_abi(kova, name):
     forged = forged.replace(f'unsafe {{ {name}() }}', f'{name}()')
     diagnostics = kova.diagnostics(kova.source("main.kova", forged))
     assert any(d["code"] == "E0912" for d in diagnostics), diagnostics
+
+
+@pytest.mark.parametrize("change", ["out = [41, 0]", "rebind(mut out, other)"])
+def test_pin_cannot_follow_a_rebound_descriptor(kova, change):
+    text = SOURCE.replace("let out:", "let mut out:")
+    text = text.replace("fn main()", "fn rebind(mut dst: []mut i64, src: []mut i64) { dst = src }\nfn main()")
+    text = text.replace(CALL, "let other: []mut i64 = [41, 0]\n    " + change + "\n    " + CALL)
+    diagnostics = kova.diagnostics(kova.source("main.kova", text))
+    assert any(d["code"] == "E0912" for d in diagnostics), diagnostics
