@@ -2059,8 +2059,10 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     # Stage the subset supported by their provider contracts and loader.
     set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources")
     set(_keel_bootstrap_prepare_args)
+    set(_keel_bootstrap_seed_outputs)
     if(KEEL_BOOTSTRAP_FROM_SEED)
         list(APPEND _keel_bootstrap_prepare_args --portable-seed)
+        list(APPEND _keel_bootstrap_seed_outputs "${_keel_bootstrap_inputs}/core/atomic.kova")
     else()
         # Keep outputs separate when reconfiguring between bootstrap modes.
         set(_keel_bootstrap_inputs "${CMAKE_CURRENT_BINARY_DIR}/stage0-sources-native")
@@ -2074,13 +2076,17 @@ if(NOT KOVA_BOOTSTRAP MATCHES "\\.py$")
     set(_keel_bootstrap_std_dep "${_keel_bootstrap_std_dir}/mem/${_keel_bootstrap_mem_name}")
     add_custom_command(
         OUTPUT "${_keel_bootstrap_std_dep}"
-        BYPRODUCTS "${_keel_bootstrap_inputs}/core/atomic.kova"
+        BYPRODUCTS ${_keel_bootstrap_seed_outputs}
                    "${_keel_bootstrap_inputs}/runtime/atomic.kova"
                    "${_keel_bootstrap_inputs}/rt/atomic.kova"
                    "${_keel_bootstrap_entry}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py"
                 "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_bootstrap_inputs}"
                 "${_keel_bootstrap_mem_name}" ${_keel_bootstrap_prepare_args}
+        # Native staging replaces the whole directory (including bin/kova)
+        # but copy2 preserves mem.kova's old mtime. Refresh the primary
+        # output so Ninja restat cannot prune re-staging and compilation.
+        COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${_keel_bootstrap_std_dep}"
         DEPENDS ${_keel_bootstrap_source_deps} ${_kova_rt_sources}
                 cmake/prepare_stage0_std.py cmake/seed_fetch.py cmake/stage0_std.zip bootstrap/stage0_atomic.kova
         VERBATIM
