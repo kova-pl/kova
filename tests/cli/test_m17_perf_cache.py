@@ -26,7 +26,10 @@ def _raise_stack_limit() -> None:
     stack = 32 * 1024 * 1024
     soft, hard = resource.getrlimit(resource.RLIMIT_STACK)
     if 0 < soft < stack and (hard == resource.RLIM_INFINITY or hard >= stack):
-        resource.setrlimit(resource.RLIMIT_STACK, (stack, hard))
+        try:
+            resource.setrlimit(resource.RLIMIT_STACK, (stack, hard))
+        except (ValueError, OSError):
+            pass
 
 
 def _nm_symbols(binary: Path) -> list[str]:
