@@ -405,6 +405,19 @@ fn main() -> i64 {
                                        "--format=json", status=1)
                 self.assertIn("E0943", {item["code"] for item in json.loads(result.stdout)["targets"][0]["diagnostics"]})
 
+    def test_repeatable_callback_cannot_consume_borrowed_permit(self):
+        path = self.write("borrowed_permit.kova", """\
+import std.sync.{SendPermit}
+fn visit(callback: fn(mut [4]i64, SendPermit[i64])) {}
+fn check_send() {
+    visit(|array, permit| { permit.send(array[0]) })
+}
+""")
+        result = self.run_kova("check", path, "--format=json", status=1)
+        diagnostics = json.loads(result.stdout)["targets"][0]["diagnostics"]
+        self.assertTrue(any(item["code"] == "E0713" and "cannot move borrowed" in item["message"]
+                            and "permit" in item["message"] for item in diagnostics), diagnostics)
+
     def test_scoped_lease_value_channel_and_task_transfers_in_source(self):
         local = """\
 @no_suspend
@@ -414,11 +427,16 @@ fn check_transfer() {
     visit(|array| { take(VALUE) })
 }
 """
+        # send(move self, value) needs a fresh owned permit on every call.
+        # Reserving one here could suspend while the mutable lease is live.
         channel = """\
 import std.sync.{SendPermit}
-fn visit(callback: fn(mut [4]i64, SendPermit[PAYLOAD])) {}
+fn visit(callback: fn(mut [4]i64, @no_suspend fn() -> SendPermit[PAYLOAD])) {}
 fn check_send() {
-    visit(|array, permit| { permit.send(VALUE) })
+    visit(|array, next_permit| {
+        let permit = next_permit()
+        permit.send(VALUE)
+    })
 }
 """
         spawn_owned = """\
