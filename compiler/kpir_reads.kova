@@ -67,12 +67,16 @@ fn kpir_query_pop_suppress(capture: KpirReadCapture, emit_scope: EmitScope) {
     }
 }
 
-fn kpir_query_lookup(capture: KpirReadCapture, symbol: String, declaration: String) -> Option[PirDigest] {
+// Deduplicate the edge with one insertion. A duplicate is already recorded,
+// whereas a provider miss still needs its declaration digest computed.
+fn kpir_first_read(capture: KpirReadCapture, symbol: String, declaration: String) -> bool {
     kpir_query_stat(capture, 0, 1)
-    if !capture.seen.insert(symbol + "\n" + declaration) {
-        kpir_query_stat(capture, 4, 1)
-        return None
-    }
+    if capture.seen.insert(symbol + "\n" + declaration) { return true }
+    kpir_query_stat(capture, 4, 1)
+    return false
+}
+
+fn kpir_query_lookup(capture: KpirReadCapture, symbol: String, declaration: String) -> Option[PirDigest] {
     if capture.cache_enabled != 0 {
         if let Some(digest) = capture.digests.get(declaration) {
             kpir_query_stat(capture, 1, 1)
@@ -114,11 +118,7 @@ fn kpir_capture_constant(input_scope: InputScope, decl_scope: DeclScope, frame_s
     let Some(capture) = st_kpir_read_capture(request_scope) else { return }
     let pos = ivec_get(entry, 0)
     let declaration = "const " + package_symbol(package_name(input_scope, pos), token_text(token_buffer_of(input_scope), pos))
-    if capture.seen.contains(symbol + "\n" + declaration) {
-        kpir_query_stat(capture, 0, 1)
-        kpir_query_stat(capture, 4, 1)
-        return
-    }
+    if !kpir_first_read(capture, symbol, declaration) { return }
     if let Some(cached) = kpir_query_lookup(capture, symbol, declaration) {
         if capture.verify_parity != 0 {
             kpir_query_push_suppress(capture, emit_scope)
@@ -142,11 +142,7 @@ fn kpir_capture_layout(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     let kind = aggregate_kind(decl_scope, root)
     if kind < AGG_STRUCT || kind > AGG_ENUM { return }
     let declaration = "layout " + aggregate_name(decl_scope, root)
-    if capture.seen.contains(symbol + "\n" + declaration) {
-        kpir_query_stat(capture, 0, 1)
-        kpir_query_stat(capture, 4, 1)
-        return
-    }
+    if !kpir_first_read(capture, symbol, declaration) { return }
     if let Some(cached) = kpir_query_lookup(capture, symbol, declaration) {
         if capture.verify_parity != 0 {
             kpir_query_push_suppress(capture, emit_scope)
