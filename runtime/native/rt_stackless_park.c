@@ -439,8 +439,13 @@ static int32_t sl_waitop_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) 
     bool canceled = keel_task_is_canceled();
     int32_t outcome = SL_WAIT_CLOSED;
     if (f->armed) {
-        f->armed = false;
         outcome = kova_sl_wait_finish_stackless(f->state, &ctx->wait_op, timed_out, canceled);
+        if (outcome == SL_WAIT_PENDING) {
+            h->state = 1;
+            h->async_hdr.suspend_point = 1;
+            return keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, f->deadline_ns, sl_waitop_cancel_hook, f);
+        }
+        f->armed = false;
     }
     if (f->kind == SL_WAITOP_RWLOCK_EXCL && outcome != SL_WAIT_READY && f->extra_ptr) {
         kova_sl_rwlock_republish_exclusive(f->extra_ptr);
@@ -730,9 +735,13 @@ static int32_t sl_select_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) 
     bool canceled = keel_task_is_canceled();
     int32_t outcome = SL_WAIT_CLOSED;
     if (f->select_state) {
-        void* st = f->select_state;
+        outcome = kova_select_finish_stackless(f->select_state, &ctx->wait_op, f->winner_out, timed_out, canceled);
+        if (outcome == SL_WAIT_PENDING) {
+            h->state = 1;
+            h->async_hdr.suspend_point = 1;
+            return keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, f->deadline_ns, sl_select_cancel_hook, f);
+        }
         f->select_state = NULL;
-        outcome = kova_select_finish_stackless(st, &ctx->wait_op, f->winner_out, timed_out, canceled);
     }
     if (f->out) *f->out = outcome;
     h->resume_fn = NULL;

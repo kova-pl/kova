@@ -1,0 +1,420 @@
+//! M24 Combined End-to-End Test:
+//! Exercises @derive(Error) + @from + postfix expr? single-hop From[T] +
+//! Auto-composite Drop (1B drop_flag) + @derive(Json) + @derive(SqlRow) +
+//! top-level std.collections.IndexMap together under --sanitize=mem (0 leaks).
+package m24_combined_e2e
+
+import std.collections.{IndexMap, MapEntryView, Vec}
+import std.err.{AnyError, ErrorDisplay}
+import std.ffi.{out_i64}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, decode}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+// ── 1. @derive(Json) + @derive(SqlRow) Domain Models ─────────────────────────
+
+@derive(Json, Eq, Debug)
+pub enum ItemPriority {
+    @json(rename: "low")
+    Low,
+    @json(rename: "high")
+    High,
+}
+
+@derive(Json, Eq, Debug)
+pub struct ItemMeta {
+    pub version: i32,
+    pub tag: Option[String],
+    pub priority: ItemPriority,
+}
+
+pub struct AuditInfo {
+    pub owner: String,
+}
+
+@derive(Error)
+pub enum ScanErr {
+    @error("sql_oob", "column index out of bounds")
+    IndexOutOfBounds,
+    @error("sql_missing", "missing column: {0}")
+    MissingColumn(String),
+    @error("sql_ambig", "ambiguous column: {0}")
+    AmbiguousColumn(String),
+    @error("sql_null", "unexpected null")
+    NullValue,
+    @error("sql_type", "sql type mismatch")
+    TypeMismatch,
+    @error("sql_invalid", "invalid sql value")
+    InvalidValue,
+}
+
+pub enum SqlValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+pub trait SqlScanner {
+    fn scan_value(value: SqlValue) -> Result[Self, ScanErr]
+}
+
+impl SqlScanner for i64 {
+    pub fn scan_value(value: SqlValue) -> Result[i64, ScanErr] {
+        return match value {
+            SqlValue.Int(n) => Ok(n),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl SqlScanner for f64 {
+    pub fn scan_value(value: SqlValue) -> Result[f64, ScanErr] {
+        return match value {
+            SqlValue.Float(f) => Ok(f),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl SqlScanner for bool {
+    pub fn scan_value(value: SqlValue) -> Result[bool, ScanErr] {
+        return match value {
+            SqlValue.Bool(b) => Ok(b),
+            SqlValue.Int(n) => if n == 0 || n == 1 { Ok(n == 1) } else { Err(ScanErr.TypeMismatch) },
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl SqlScanner for String {
+    pub fn scan_value(value: SqlValue) -> Result[String, ScanErr] {
+        return match value {
+            SqlValue.Text(s) => Ok(s),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+pub struct SqlRowField {
+    pub name: String,
+    pub nullable: bool,
+}
+
+pub trait SqlRow {
+    fn column_count(self) -> i64
+    @io
+    fn column_name(self, index: i64) -> Option[String]
+    @io
+    fn value_at(self, index: i64) -> Result[SqlValue, ScanErr]
+}
+
+pub trait SqlRowModel {
+    fn sql_fields(mut fields: Vec[SqlRowField]) -> void
+    @io
+    fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[Self, ScanErr]
+}
+
+struct MockRow {
+    names: [5]String,
+    values: [5]SqlValue,
+}
+
+impl SqlRow for MockRow {
+    pub fn column_count(self) -> i64 { return 5 }
+    @io
+    pub fn column_name(self, index: i64) -> Option[String] {
+        if index < 0 || index >= 5 { return None }
+        return Some(self.names[index])
+    }
+    @io
+    pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
+        if index < 0 || index >= 5 { return Err(ScanErr.IndexOutOfBounds) }
+        return Ok(self.values[index])
+    }
+}
+
+@derive(SqlRow)
+pub struct WorkItemRow {
+    pub id: i64,
+    @sql(column: "item_title")
+    pub title: String,
+    pub done: bool,
+    @sql(json: true)
+    pub meta: Option[ItemMeta],
+    @sql(flatten: true)
+    pub audit: AuditInfo,
+}
+
+@derive(Json)
+pub struct SummaryEntry {
+    pub key: String,
+    pub id: i64,
+    pub title: String,
+    pub owner: String,
+    pub meta: Option[ItemMeta],
+}
+
+@derive(Json)
+pub struct SummaryResponse {
+    pub count: i64,
+    pub entries: Vec[SummaryEntry],
+}
+
+// ── 2. @derive(Error) + @from + Postfix `?` Single-Hop From ──────────────────
+
+@derive(Error)
+pub enum StorageErr {
+    @error("storage_busy", "storage busy (code {0})")
+    Busy(i64),
+}
+
+@derive(Error)
+pub enum ServiceErr {
+    @from
+    @error("svc_storage", "{0}")
+    Storage(StorageErr),
+    @from
+    @error("svc_scan", "{0}")
+    Scan(ScanErr),
+    @from
+    @error("svc_json", "json decode failed")
+    Json(JsonDecodeErr),
+    @error("svc_invalid", "invalid request: {0}")
+    Invalid(String),
+}
+
+// ── 3. Auto-Composite Drop (1B drop_flag) + IndexMap + JsonBuilder ───────────
+
+@unique
+struct DropProbe {
+    tag: i64,
+    trace: *mut i64,
+}
+
+impl Drop for DropProbe {
+    fn drop(move self) -> void {
+        unsafe {
+            *self.trace = (*self.trace) * 10 + self.tag
+        }
+    }
+}
+
+// No explicit `@unique` or `impl Drop`: compiler synthesizes composite Drop!
+struct RequestScope {
+    open_probe: DropProbe,
+    close_probe: DropProbe,
+    index: IndexMap[String, i64],
+    scratch: JsonBuilder,
+}
+
+fn check_storage(fail: bool) -> Result[i64, StorageErr] {
+    if fail { return Err(StorageErr.Busy(503)) }
+    return Ok(1)
+}
+
+@io
+fn decode_mock_row(bad_type: bool) -> Result[WorkItemRow, ScanErr] {
+    let names: [5]String = ["owner", "item_title", "id", "done", "meta"]
+    let vals: [5]SqlValue = if bad_type {
+        [
+            SqlValue.Text("alice"),
+            SqlValue.Text("Broken"),
+            SqlValue.Text("not-an-i64"),
+            SqlValue.Bool(false),
+            SqlValue.Null,
+        ]
+    } else {
+        [
+            SqlValue.Text("alice"),
+            SqlValue.Text("Unified M24"),
+            SqlValue.Int(101),
+            SqlValue.Bool(true),
+            SqlValue.Text("{\"version\":2,\"tag\":\"ship\",\"priority\":\"high\"}"),
+        ]
+    }
+    let row = MockRow { names: names, values: vals }
+    return WorkItemRow.from_row[MockRow](row)
+}
+
+@io
+fn execute_pipeline(
+    fail_storage: bool,
+    fail_sql: bool,
+    bad_json: bool,
+    consume_early: bool,
+    trace: *mut i64,
+) -> Result[String, ServiceErr] {
+    let mut scope = RequestScope {
+        open_probe: DropProbe { tag: 1, trace: trace },
+        close_probe: DropProbe { tag: 2, trace: trace },
+        index: IndexMap[String, i64].new(),
+        scratch: JsonBuilder.create(),
+    }
+
+    // 1. Storage check using postfix `?` + @derive(Error) @from single-hop From[StorageErr]
+    let _ready = check_storage(fail_storage)?
+
+    // 2. SqlRow decode using postfix `?` + @derive(Error) @from single-hop From[ScanErr]
+    let item = decode_mock_row(fail_sql)?
+
+    // 3. Json decode using postfix `?` + @derive(Error) @from single-hop From[JsonDecodeErr]
+    let raw_meta = if bad_json { "{\"version\":\"bad\"}" } else { "{\"version\":3,\"tag\":null,\"priority\":\"low\"}" }
+    let parsed_meta = decode[ItemMeta](raw_meta, |c: JsonCursor| ItemMeta.decode_json(c))?
+
+    // 4. Populate IndexMap in deterministic insertion order, mutate, sort
+    let _ = scope.index.insert("beta", 20)
+    let _ = scope.index.insert("alpha", item.id)
+    let _ = scope.index.insert("gamma", 5)
+    if let Some(mut v) = scope.index.get_mut("beta") {
+        v[0] = 25
+    }
+    let _ = scope.index.shift_remove("gamma")
+    scope.index.sort_by(|a: MapEntryView[String, i64], b: MapEntryView[String, i64]| -> bool {
+        return a.value < b.value
+    })
+    assert_eq(scope.index.len(), 2)
+    let Some(first) = scope.index.get_index(0) else { return Err(ServiceErr.Invalid("missing first")) }
+    let Some(second) = scope.index.get_index(1) else { return Err(ServiceErr.Invalid("missing second")) }
+    assert_msg(first.key == "beta" && first.value == 25, "sorted index[0]")
+    assert_msg(second.key == "alpha" && second.value == 101, "sorted index[1]")
+
+    // 5. Build @derive(Json) response
+    let mut entries = Vec[SummaryEntry].new()
+    entries.push(SummaryEntry {
+        key: first.key,
+        id: first.value,
+        title: "Secondary",
+        owner: item.audit.owner,
+        meta: Some(parsed_meta),
+    })
+    entries.push(SummaryEntry {
+        key: second.key,
+        id: second.value,
+        title: item.title,
+        owner: item.audit.owner,
+        meta: item.meta,
+    })
+    let resp = SummaryResponse {
+        count: entries.len(),
+        entries: move entries,
+    }
+    resp.encode_json(mut scope.scratch)
+    let out_json = scope.scratch.finish()
+
+    // 6. Exercise conditional move (1B drop_flag) on composite struct
+    if consume_early {
+        drop(move scope)
+        unsafe { *trace = (*trace) * 10 + 9 }
+    }
+    return Ok(out_json)
+}
+
+@io
+fn run_all_checks() -> void {
+    let base_handles = unsafe { keel_rt_audit_live_handles() }
+    let base_any_err = AnyError.live_count()
+
+    // Case A: Happy path, normal scope exit triggers composite Drop (reverse field order: 2 then 1)
+    let mut trace_a = out_i64()
+    let ok_json = execute_pipeline(false, false, false, false, trace_a.as_mut_ptr()) catch err {
+        assert_msg(false, "expected Ok, got: " + err.error_message())
+        return
+    }
+    assert_eq(trace_a.get(), 21)
+    let roundtrip = SummaryResponse.from_json_typed(ok_json) catch {
+        assert_msg(false, "SummaryResponse roundtrip decode failed")
+        return
+    }
+    assert_eq(roundtrip.count, 2)
+    assert_eq(roundtrip.entries.len(), 2)
+    assert_eq(roundtrip.entries.index_get(0).key, "beta")
+    assert_eq(roundtrip.entries.index_get(1).title, "Unified M24")
+    assert_eq(roundtrip.entries.index_get(1).owner, "alice")
+    match roundtrip.entries.index_get(1).meta {
+        Some(m) => {
+            assert_eq(m.version, 2)
+            assert_eq(m.tag, Some("ship"))
+            assert(m.priority == ItemPriority.High)
+        },
+        None => { assert(false) },
+    }
+    drop(move roundtrip)
+
+    // Case B: Conditional early move (1B drop_flag prevents double-drop at scope exit!)
+    let mut trace_b = out_i64()
+    let _ok_json_b = execute_pipeline(false, false, false, true, trace_b.as_mut_ptr()) catch {
+        assert(false)
+        return
+    }
+    assert_eq(trace_b.get(), 219)
+
+    // Case C: Early return via `?` From[StorageErr] still drops RequestScope cleanly (0 leaks!)
+    let mut trace_c = out_i64()
+    match execute_pipeline(true, false, false, false, trace_c.as_mut_ptr()) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.error_code(), "svc_storage")
+            assert_eq(err.error_message(), "storage busy (code 503)")
+        },
+    }
+    assert_eq(trace_c.get(), 21)
+
+    // Case D: Early return via `?` From[ScanErr] drops RequestScope cleanly
+    let mut trace_d = out_i64()
+    match execute_pipeline(false, true, false, false, trace_d.as_mut_ptr()) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.error_code(), "svc_scan")
+            assert_eq(err.error_message(), "sql type mismatch")
+        },
+    }
+    assert_eq(trace_d.get(), 21)
+
+    // Case E: Early return via `?` From[JsonDecodeErr] drops RequestScope cleanly
+    let mut trace_e = out_i64()
+    match execute_pipeline(false, false, true, false, trace_e.as_mut_ptr()) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert_eq(err.error_code(), "svc_json")
+            assert_eq(err.error_message(), "json decode failed")
+        },
+    }
+    assert_eq(trace_e.get(), 21)
+
+    // Case F: AnyError integration with @derive(Error) + auto-drop
+    {
+        let any_res: Result[i64, AnyError] = (|| -> Result[i64, AnyError] {
+            let _ = check_storage(true)?
+            return Ok(0)
+        })()
+        match any_res {
+            Ok(_) => { assert(false) },
+            Err(move ae) => {
+                assert_eq(ae.code(), "storage_busy")
+                assert_eq(ae.message(), "storage busy (code 503)")
+            },
+        }
+    }
+
+    assert_eq(AnyError.live_count(), base_any_err)
+    let end_handles = unsafe { keel_rt_audit_live_handles() }
+    assert_eq(end_handles, base_handles)
+}
+
+@test("M24 combined E2E: @derive(Error/Json/SqlRow) + @from + ? + composite Drop + IndexMap")
+@io
+fn test_m24_combined_e2e() {
+    run_all_checks()
+}
+
+@io
+fn main() -> void {
+    run_all_checks()
+    println("m24 combined e2e ok")
+}

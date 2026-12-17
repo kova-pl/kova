@@ -372,6 +372,7 @@ class OrcJitRunTest(unittest.TestCase):
         (leaf / "src" / "lib.kova").write_text(
             "package leaf_c\n"
             'extern "C" fn kova_jit_transitive_c_add(a: i32, b: i32) -> i32\n'
+            "@io\n"
             "pub fn add_native(a: i32, b: i32) -> i64 {\n"
             "    return builtin.to[i64](unsafe { kova_jit_transitive_c_add(a, b) })\n"
             "}\n",
@@ -391,6 +392,7 @@ class OrcJitRunTest(unittest.TestCase):
         (mid / "src" / "lib.kova").write_text(
             "package mid_pkg\n"
             "import leaf_c.{add_native}\n"
+            "@io\n"
             "pub fn compute() -> i64 { return add_native(17, 25) }\n",
             encoding="utf-8",
         )
@@ -409,9 +411,11 @@ class OrcJitRunTest(unittest.TestCase):
             "package app_pkg\n"
             "import mid_pkg.{compute}\n"
             "@test(\"transitive native C source via JIT test\")\n"
+            "@io\n"
             "fn test_transitive_c() {\n"
             "    assert_eq(compute(), 142)\n"
             "}\n"
+            "@io\n"
             "fn main() -> i64 {\n"
             '    println(f"val={compute()}")\n'
             "    return 0\n"
