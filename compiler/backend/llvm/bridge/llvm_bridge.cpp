@@ -73,6 +73,7 @@
 #include <utility>
 #include <vector>
 
+#include <llvm/Config/llvm-config.h>
 #ifdef _WIN32
 #include <llvm/Support/ConvertUTF.h>
 #include <windows.h>
@@ -85,6 +86,24 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unordered_map>
+#if (defined(__APPLE__) && defined(LLVM_BUILD_LLVM_DYLIB)) || defined(KEEL_LLVM_BRIDGE_HAS_ORCJIT)
+#define KEEL_LLVM_BRIDGE_HAS_ORC_JIT_RUN 1
+#include <llvm/BinaryFormat/ELF.h>
+#include <llvm/BinaryFormat/MachO.h>
+#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
+#include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/Object/ELFObjectFile.h>
+#include <llvm/Object/MachO.h>
+#include <llvm/Object/ObjectFile.h>
+#include <climits>
+#include <cstdio>
+#include <dlfcn.h>
+#include <sys/wait.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach-o/nlist.h>
+#endif
+#endif
 #endif
 #include <pthread.h>
 #include <unistd.h>
@@ -1870,6 +1889,370 @@ extern "C" Status keel_llvm_bridge_jitlink_hotpatch(
         return KEEL_LLVM_BRIDGE_OK;
 #endif
     });
+}
+
+#if defined(KEEL_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
+namespace {
+
+struct OrcJitChildError {
+    Status status;
+    char message[sizeof(Error::message)];
+};
+
+#if defined(__APPLE__)
+void populate_macho_symtab(const std::string& dylib_path,
+                           llvm::DenseMap<llvm::StringRef, uint64_t>& out) {
+    char target_buf[PATH_MAX];
+    std::string target_real =
+        ::realpath(dylib_path.c_str(), target_buf) ? std::string(target_buf) : dylib_path;
+    const uint32_t count = ::_dyld_image_count();
+    for (uint32_t idx = count; idx > 0; --idx) {
+        const uint32_t i = idx - 1;
+        const char* img_name = ::_dyld_get_image_name(i);
+        if (!img_name) continue;
+        bool matched = (target_real == img_name);
+        if (!matched) {
+            char img_buf[PATH_MAX];
+            if (::realpath(img_name, img_buf) && target_real == img_buf)
+                matched = true;
+        }
+        if (!matched) continue;
+        const auto* hdr = reinterpret_cast<const struct mach_header_64*>(::_dyld_get_image_header(i));
+        if (!hdr || hdr->magic != MH_MAGIC_64) return;
+        const intptr_t slide = ::_dyld_get_image_vmaddr_slide(i);
+        const struct segment_command_64* linkedit_seg = nullptr;
+        const struct symtab_command* symtab_cmd = nullptr;
+        const uint8_t* cmd_ptr = reinterpret_cast<const uint8_t*>(hdr + 1);
+        for (uint32_t c = 0; c < hdr->ncmds; ++c) {
+            const auto* lc = reinterpret_cast<const struct load_command*>(cmd_ptr);
+            if (lc->cmd == LC_SEGMENT_64) {
+                const auto* seg = reinterpret_cast<const struct segment_command_64*>(cmd_ptr);
+                if (std::strcmp(seg->segname, SEG_LINKEDIT) == 0)
+                    linkedit_seg = seg;
+            } else if (lc->cmd == LC_SYMTAB) {
+                symtab_cmd = reinterpret_cast<const struct symtab_command*>(cmd_ptr);
+            }
+            cmd_ptr += lc->cmdsize;
+        }
+        if (!linkedit_seg || !symtab_cmd || symtab_cmd->nsyms == 0) return;
+        const uintptr_t linkedit_base = static_cast<uintptr_t>(
+            static_cast<intptr_t>(linkedit_seg->vmaddr) + slide -
+            static_cast<intptr_t>(linkedit_seg->fileoff));
+        const auto* syms = reinterpret_cast<const struct nlist_64*>(linkedit_base + symtab_cmd->symoff);
+        const char* strtab = reinterpret_cast<const char*>(linkedit_base + symtab_cmd->stroff);
+        out.reserve(symtab_cmd->nsyms / 2);
+        for (uint32_t s = 0; s < symtab_cmd->nsyms; ++s) {
+            const uint8_t ntype = syms[s].n_type;
+            if ((ntype & N_STAB) != 0) continue;
+            if ((ntype & N_TYPE) != N_SECT) continue;
+            if ((ntype & (N_EXT | N_PEXT)) == 0) continue;
+            if (syms[s].n_un.n_strx == 0 || syms[s].n_un.n_strx >= symtab_cmd->strsize) continue;
+            const char* name = strtab + syms[s].n_un.n_strx;
+            if (!*name) continue;
+            const uint64_t addr = static_cast<uint64_t>(static_cast<intptr_t>(syms[s].n_value) + slide);
+            out.try_emplace(llvm::StringRef(name), addr);
+        }
+        return;
+    }
+}
+#endif
+
+class OrcRuntimeDylibGenerator final : public llvm::orc::DefinitionGenerator {
+public:
+    OrcRuntimeDylibGenerator(void* dl_handle, char global_prefix,
+                             llvm::DenseMap<llvm::StringRef, uint64_t> symtab)
+        : dl_handle_(dl_handle), global_prefix_(global_prefix), symtab_(std::move(symtab)) {}
+
+    static llvm::Expected<std::unique_ptr<OrcRuntimeDylibGenerator>>
+    load(const std::string& dylib_path, char global_prefix) {
+        void* handle = ::dlopen(dylib_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+        if (!handle) {
+            const char* err = ::dlerror();
+            return llvm::make_error<llvm::StringError>(
+                std::string("dlopen failed: ") + (err ? err : "unknown error"),
+                llvm::inconvertibleErrorCode());
+        }
+        llvm::DenseMap<llvm::StringRef, uint64_t> symtab;
+#if defined(__APPLE__)
+        populate_macho_symtab(dylib_path, symtab);
+#endif
+        return std::make_unique<OrcRuntimeDylibGenerator>(handle, global_prefix, std::move(symtab));
+    }
+
+    llvm::Error tryToGenerate(llvm::orc::LookupState&, llvm::orc::LookupKind,
+                              llvm::orc::JITDylib& jd, llvm::orc::JITDylibLookupFlags,
+                              const llvm::orc::SymbolLookupSet& symbols) override {
+        llvm::orc::SymbolMap found;
+        for (const auto& kv : symbols) {
+            llvm::StringRef mangled = *kv.first;
+            llvm::StringRef unmangled = mangled;
+            if (global_prefix_ != '\0' &&
+                unmangled.starts_with(llvm::StringRef(&global_prefix_, 1)))
+                unmangled = unmangled.drop_front(1);
+            uint64_t addr = 0;
+            if (void* sym = ::dlsym(dl_handle_, unmangled.str().c_str())) {
+                addr = reinterpret_cast<uint64_t>(sym);
+            } else {
+                auto it = symtab_.find(mangled);
+                if (it != symtab_.end())
+                    addr = it->second;
+            }
+            if (addr != 0) {
+                found[kv.first] = llvm::orc::ExecutorSymbolDef(
+                    llvm::orc::ExecutorAddr(addr), llvm::JITSymbolFlags::Exported);
+            }
+        }
+        if (found.empty())
+            return llvm::Error::success();
+        return jd.define(llvm::orc::absoluteSymbols(std::move(found)));
+    }
+
+private:
+    void* dl_handle_;
+    char global_prefix_;
+    llvm::DenseMap<llvm::StringRef, uint64_t> symtab_;
+};
+
+bool orc_object_has_tls(llvm::MemoryBufferRef buf) {
+    auto obj_or_err = llvm::object::ObjectFile::createObjectFile(buf);
+    if (!obj_or_err) {
+        llvm::consumeError(obj_or_err.takeError());
+        return false;
+    }
+    const llvm::object::ObjectFile* obj = obj_or_err->get();
+    if (const auto* macho = llvm::dyn_cast<llvm::object::MachOObjectFile>(obj)) {
+        for (const auto& sec : macho->sections()) {
+            const unsigned sec_type = macho->getSectionType(sec);
+            // Mach-O thread-local section types: S_THREAD_LOCAL_REGULAR (0x11)
+            // through S_THREAD_LOCAL_INIT_FUNCTION_POINTERS (0x15).
+            if (sec_type >= 0x11u && sec_type <= 0x15u)
+                return true;
+        }
+        return false;
+    }
+    if (const auto* elf = llvm::dyn_cast<llvm::object::ELFObjectFileBase>(obj)) {
+        for (const auto& sec : elf->sections()) {
+            if ((llvm::object::ELFSectionRef(sec).getFlags() & llvm::ELF::SHF_TLS) != 0)
+                return true;
+        }
+    }
+    return false;
+}
+
+[[noreturn]] void orc_child_fail(int pipe_fd, Status status, llvm::StringRef message) noexcept {
+    OrcJitChildError payload{};
+    payload.status = status;
+    const auto prefix = message.take_front(sizeof(payload.message) - 1);
+    if (!prefix.empty())
+        std::memcpy(payload.message, prefix.data(), prefix.size());
+    payload.message[prefix.size()] = '\0';
+    const char* ptr = reinterpret_cast<const char*>(&payload);
+    size_t remaining = sizeof(payload);
+    while (remaining > 0) {
+        const ssize_t n = ::write(pipe_fd, ptr, remaining);
+        if (n > 0) {
+            ptr += n;
+            remaining -= static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    ::close(pipe_fd);
+    ::_exit(127);
+}
+
+Status run_orc_jit_objects(const char* const* object_paths, size_t object_count,
+                           const char* runtime_dylib_path, int argc,
+                           const char* const* argv, int* out_exit_code, Error* error) {
+    std::vector<std::unique_ptr<llvm::MemoryBuffer>> buffers;
+    buffers.reserve(object_count);
+    for (size_t i = 0; i < object_count; ++i) {
+        if (!nonempty(object_paths[i]))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "ORC JIT object path must be nonempty");
+        auto buf_or_err = llvm::MemoryBuffer::getFile(object_paths[i]);
+        if (!buf_or_err) {
+            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR,
+                        "cannot open object " + std::string(object_paths[i]) + ": " +
+                            buf_or_err.getError().message());
+        }
+        if (orc_object_has_tls((*buf_or_err)->getMemBufferRef())) {
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET,
+                        "ORC JIT does not support thread-local sections");
+        }
+        buffers.push_back(std::move(*buf_or_err));
+    }
+
+    std::vector<std::string> dylib_paths;
+    if (nonempty(runtime_dylib_path)) {
+        llvm::SmallVector<llvm::StringRef, 4> parts;
+        llvm::StringRef(runtime_dylib_path).split(parts, '\n', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+        for (llvm::StringRef part : parts) {
+            if (part.empty()) continue;
+            if (!llvm::sys::fs::exists(part))
+                return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR,
+                            "cannot open runtime dylib: " + part.str());
+            dylib_paths.push_back(part.str());
+        }
+    }
+
+    std::fflush(nullptr);
+    int err_pipe[2] = {-1, -1};
+    if (::pipe(err_pipe) != 0)
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "pipe() failed for ORC JIT child");
+
+    const pid_t pid = ::fork();
+    if (pid < 0) {
+        ::close(err_pipe[0]);
+        ::close(err_pipe[1]);
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "fork() failed for ORC JIT child");
+    }
+
+    if (pid == 0) {
+        ::close(err_pipe[0]);
+        try {
+            initialize_targets();
+            auto jit_or_err = llvm::orc::LLJITBuilder().create();
+            if (!jit_or_err)
+                orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_INTERNAL_ERROR,
+                               "LLJIT create failed: " + llvm::toString(jit_or_err.takeError()));
+            auto jit = std::move(*jit_or_err);
+            const char global_prefix = jit->getDataLayout().getGlobalPrefix();
+            llvm::orc::JITDylib& main_jd = jit->getMainJITDylib();
+
+            for (const std::string& dylib_path : dylib_paths) {
+                auto gen_or_err = OrcRuntimeDylibGenerator::load(dylib_path, global_prefix);
+                if (!gen_or_err)
+                    orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                                   "cannot load runtime dylib " + dylib_path + ": " +
+                                       llvm::toString(gen_or_err.takeError()));
+                main_jd.addGenerator(std::move(*gen_or_err));
+            }
+
+            if (!jit->getProcessSymbolsJITDylib()) {
+                auto proc_or_err =
+                    llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(global_prefix);
+                if (!proc_or_err)
+                    orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                                   "cannot attach process symbols: " +
+                                       llvm::toString(proc_or_err.takeError()));
+                main_jd.addGenerator(std::move(*proc_or_err));
+            }
+
+            for (auto& buf : buffers) {
+                if (auto err = jit->addObjectFile(std::move(buf)))
+                    orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                                   "addObjectFile failed: " + llvm::toString(std::move(err)));
+            }
+
+            auto sym_or_err = jit->getExecutionSession().lookup(
+                llvm::orc::makeJITDylibSearchOrder(
+                    &main_jd, llvm::orc::JITDylibLookupFlags::MatchAllSymbols),
+                jit->mangleAndIntern("main"));
+            if (!sym_or_err)
+                orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                               "lookup(main) failed: " + llvm::toString(sym_or_err.takeError()));
+
+            using MainFn = int (*)(int, char**);
+            MainFn main_fn = sym_or_err->getAddress().toPtr<MainFn>();
+            if (!main_fn)
+                orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_LINK_FAILED,
+                               "resolved main symbol is null");
+
+            // Closing the error pipe signals the parent that JIT linking succeeded.
+            ::close(err_pipe[1]);
+
+            std::vector<char*> c_argv;
+            char default_arg0[] = "program";
+            if (argc > 0 && argv != nullptr) {
+                c_argv.reserve(static_cast<size_t>(argc) + 1);
+                for (int i = 0; i < argc; ++i)
+                    c_argv.push_back(const_cast<char*>(argv[i] ? argv[i] : ""));
+                c_argv.push_back(nullptr);
+            } else {
+                c_argv.push_back(default_arg0);
+                c_argv.push_back(nullptr);
+            }
+            const int c_argc = static_cast<int>(c_argv.size()) - 1;
+            const int rc = main_fn(c_argc, c_argv.data());
+            std::fflush(nullptr);
+            ::_exit(rc & 0xff);
+        } catch (const std::exception& ex) {
+            orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_INTERNAL_ERROR, ex.what());
+        } catch (...) {
+            orc_child_fail(err_pipe[1], KEEL_LLVM_BRIDGE_INTERNAL_ERROR,
+                           "unexpected exception in ORC JIT child");
+        }
+    }
+
+    ::close(err_pipe[1]);
+    OrcJitChildError child_err{};
+    char* dst = reinterpret_cast<char*>(&child_err);
+    size_t received = 0;
+    while (received < sizeof(child_err)) {
+        const ssize_t n = ::read(err_pipe[0], dst + received, sizeof(child_err) - received);
+        if (n > 0) {
+            received += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
+    ::close(err_pipe[0]);
+
+    int wstatus = 0;
+    pid_t waited = -1;
+    do {
+        waited = ::waitpid(pid, &wstatus, 0);
+    } while (waited < 0 && errno == EINTR);
+
+    if (received == sizeof(child_err)) {
+        child_err.message[sizeof(child_err.message) - 1] = '\0';
+        return fail(error, child_err.status, child_err.message);
+    }
+    if (waited < 0)
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "waitpid() failed for ORC JIT child");
+
+    if (WIFEXITED(wstatus)) {
+        *out_exit_code = WEXITSTATUS(wstatus);
+    } else if (WIFSIGNALED(wstatus)) {
+        *out_exit_code = 128 + WTERMSIG(wstatus);
+    } else {
+        *out_exit_code = 1;
+    }
+    return KEEL_LLVM_BRIDGE_OK;
+}
+
+} // namespace
+#endif
+
+extern "C" Status keel_llvm_bridge_jit_run_objects(
+    const char* const* object_paths, size_t object_count,
+    const char* runtime_dylib_path, int argc, const char* const* argv,
+    int* out_exit_code, char* error_buf) {
+    Error error{};
+    const Status status = call_bridge(&error, [&]() -> Status {
+        if (out_exit_code) *out_exit_code = 0;
+        if (!object_paths || object_count == 0 || !out_exit_code || argc < 0 ||
+            (argc > 0 && !argv))
+            return fail(&error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT,
+                        "invalid ORC JIT run arguments");
+#if defined(KEEL_LLVM_BRIDGE_HAS_ORC_JIT_RUN)
+        return run_orc_jit_objects(object_paths, object_count, runtime_dylib_path,
+                                   argc, argv, out_exit_code, &error);
+#else
+        (void)runtime_dylib_path;
+        return fail(&error, KEEL_LLVM_BRIDGE_UNAVAILABLE,
+                    "ORC JIT execution path is unavailable on this host build");
+#endif
+    });
+    if (error_buf) {
+        const size_t len = std::strlen(error.message);
+        std::memcpy(error_buf, error.message, len + 1);
+    }
+    return status;
 }
 
 namespace {

@@ -232,6 +232,16 @@ keel_llvm_bridge_status keel_llvm_bridge_jitlink_hotpatch(
     const char *entry_symbol, uint32_t slot_index, uint64_t addr_hint,
     uint64_t *out_entry_addr, uint64_t *out_epoch,
     keel_llvm_bridge_error *error);
+/* Link and execute native relocatable objects in memory using LLVM ORC JITLink
+ * inside a forked child process, isolating exit/signals/stdio from the host. */
+keel_llvm_bridge_status keel_llvm_bridge_jit_run_objects(
+    const char *const *object_paths,
+    size_t object_count,
+    const char *runtime_dylib_path,
+    int argc,
+    const char *const *argv,
+    int *out_exit_code,
+    char *error_buf);
 #else
 /* Standalone compile/link smoke tests can opt in to these temporary stubs. */
 static inline keel_llvm_bridge_status keel_llvm_bridge_stub_error(keel_llvm_bridge_error *error)
@@ -447,6 +457,28 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_jitlink_hotpatch(
     if (out_entry_addr != NULL) *out_entry_addr = 0;
     if (out_epoch != NULL) *out_epoch = 0;
     return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_jit_run_objects(
+    const char *const *object_paths,
+    size_t object_count,
+    const char *runtime_dylib_path,
+    int argc,
+    const char *const *argv,
+    int *out_exit_code,
+    char *error_buf)
+{
+    (void)object_paths;
+    (void)object_count;
+    (void)runtime_dylib_path;
+    (void)argc;
+    (void)argv;
+    if (out_exit_code != NULL) *out_exit_code = 0;
+    if (error_buf != NULL) {
+        const char message[] = "LLVM bridge implementation unavailable";
+        memcpy(error_buf, message, sizeof(message));
+    }
+    return KEEL_LLVM_BRIDGE_UNAVAILABLE;
 }
 #endif
 

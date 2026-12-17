@@ -78,6 +78,7 @@ import stage1.storage.text.{domain_split}
 import std.text.{copy_string, find_byte_offset}
 import kova_s1_frontend
 import kova_s1_codegen
+import llvm_jit_run
 
 fn stage1_compiler_options(frontend: Option[HfcScope], plan: DriverCommandPlan) -> CliOptions {
     let mut opts = default_cli_options(plan.args_start)
@@ -329,8 +330,12 @@ fn stage1_compile_command_with_timings(command: String, options: CliOptions, rep
     }
     defer { if let Some(arena) = opts.depfile_arena { arena.destroy() } }
     let build_options = opts
+    let jit_eligible = stage1_jit_run_eligible(command, build_options)
     let mut result = build_engine_execute_project(count, opts.analysis_path != "",
-        |index: i64| { return compile_target(command, build_options, project, index, timings) }, stage1_stderr)
+        |index: i64| {
+            if jit_eligible { return stage1_jit_run_target(command, build_options, project, index, timings) }
+            return compile_target(command, build_options, project, index, timings)
+        }, stage1_stderr)
     let depfile_sources = if opts.depfile_path == "" { DomainVec[String].new() } else { host_loaded_sources(project) }
     defer depfile_sources.drop()
     if timings != 0 {
@@ -728,6 +733,9 @@ fn stage1_compile_target(frontend: Option[HfcScope], plan: DriverCommandPlan, pr
     let definitions = opts.definitions
     let libraries = opts.libraries
     defer { unsafe { keel_buf_free(definitions); keel_buf_free(libraries) } }
+    if stage1_jit_run_eligible(plan.command, opts) {
+        return stage1_jit_run_target(plan.command, opts, project, index, 0)
+    }
     return compile_target(plan.command, opts, project, index, 0)
 }
 
