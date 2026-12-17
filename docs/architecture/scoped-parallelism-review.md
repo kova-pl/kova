@@ -1,6 +1,31 @@
 # Kova 作用域并行接口与自举迁移提案
 
-基于 #418 合并版本 `4d9f064a6`。本文区分当前可执行行为和建议的契约。尚未增加新语法或迁移调度器。
+最初的提案基于 #418 合并版本 `4d9f064a6`。下文保留当时的复现和迁移计划。M13 的调用方式以本节和标准库声明为准。
+
+## M13 接口与迁移
+
+- `std.task.par`、`par3`、`par_settled` 删除了末尾的 discard 回调。旧代码改为 `par[A, B, E](manager, first, second)`。分支回调需要满足 `@scoped`、`@callback_send` 和 `@callback_sync`。父任务在 join 后释放未移交的结果，包含失败和取消路径。资源类型应实现确定性 Drop。原先依赖 discard 回调执行的业务操作要移到分支或父任务的显式错误处理里。
+- `std.task.scope_workers(manager, count, worker)` 启动可挂起的作用域任务。count 为 0 直接成功，负数返回 `SpawnErr.Other`。部分提交失败时取消已提交的任务，等全部退出后返回原始提交错误。取消可能先于回调入口。
+- `std.iter.par` 的切片回调必须同步完成。共享闭包需要 Sync，写入范围由不重复的队列编号划分。`par_for_each_chunk` 和 `par_map_into` 取消时可能保留部分写入。非空工作只接受有并发分配保证的原生 Arena。自定义管理器暂时返回 `ParErr.UnsharedManager`，不执行回调。
+
+```kova
+import std.iter.par.{ParOptions, parallel_map}
+fn main() -> i64 {
+    let source: []i64 = [1, 2, 3]
+    let opts = ParOptions { workers: 2, chunk_size: 1, scratch_bytes: 65536 }
+    let batch = parallel_map[i64, i64, i64](source, opts, |x| {
+        if x < 0 { return Err(x) }
+        return Ok(x * 2)
+    }) catch { return 1 }
+    let values = batch catch { return 2 }
+    assert_eq(values.index_get(2), 6)
+    return 0
+}
+```
+
+`parallel_map[T: Sync + Copy, U: Send, E: Send]` 的外层错误表示调度、选项、结果槽分配或管理器问题。内层返回有序的完整 Vec 或最小失败输入下标对应的错误。每个 worker 在自己的 scratch 中计算，把成功和错误载荷迁出后才写入专属槽位。借用视图和不可迁出的独占对象会在特化时被拒绝。遇到业务错误时停止领取新工作，等待已领取的任务结束。调度错误优先。已经执行的回调副作用不会回滚。
+
+`tests/cli/test_thread_capability.py` 会把完整实现复制到普通包，替换包名并移除仅发行包可用的 `@experimental` 提示，保留全部契约和执行语句。可结合 `tests/issues/082_sync_iter/parallel_drop.kova` 与 `tests/conformance/task_par_and_perf004_p0.kova` 核对自动释放与取消。
 
 ## 先确定资源边界
 
@@ -12,7 +37,7 @@
 - **不逃逸与挂起**。回调执行期间不能挂起。发起并行工作的父函数可以等待 join。父任务在此期间必须保持源数据和栈地址有效，禁止重分配、销毁和别名修改。成功、错误、取消及展开路径都要等到子任务及其 defer 完成，才能恢复父调用的访问权。
 - **跨域存活**。Send 不能证明值在 scratch 销毁后仍有效。先支持按值结果、独立拥有的资源以及已验证可迁出的结果。禁止返回指向 scratch 的视图和通过裸地址绕过检查。优先采用每个 worker 独立拥有的结果存储，join 后由调用者归并。不要假定调用者的 Arena 支持并发写入。
 
-## 已复现的问题
+## #418 基线问题
 
 将下列代码放在普通工程中运行 `kova run direct.kova`。
 
@@ -53,4 +78,4 @@ fn wrap[T](source: []T, output: []mut T, opts: ParOptions,
 5. 再迁移 CGU。保留独立 LLVM 上下文、按负载领取、缓存命中跳过和原顺序链接。错误或取消时停止继续派发，等待在途任务，清理临时文件及已初始化结果。整批成功后才允许发布完整链接结果。验证 1、2、4、8 worker 的产物一致性、修改后失效、失败后重试和真实自举。
 6. 最后公开可失败的有序 map。优先使用固定数量的独占槽，明确空、已写、已取走状态。Option 可以表示空槽，但不能证明并发写入互斥。只有全部成功才返回完整集合。任一错误均须销毁已写未取走的值且仅销毁一次。保留现有 map_into 作为调用者提供缓冲区的接口，明确其失败时可能已有部分写入。
 
-当前 `std/iter/par.kova` 每个 chunk 创建一个 scratch，`std/task/task.kova` 的 __scope_workers 建立新作用域。两者都没有直接提供上述原生工作组接口。PIR 和 CGU 现有代码分别位于 `compiler/pir/pir_borrow_verify.kova` 和 `compiler/llvm_lower_cgu.kova`。迁移前继续使用现有原生执行器，避免把 LLVM 阻塞调用放到普通协程的载体上。
+在 #418 基线上，`std/iter/par.kova` 每个 chunk 创建一个 scratch，`std/task/task.kova` 的 __scope_workers 建立新作用域。两者都没有直接提供上述原生工作组接口。PIR 和 CGU 现有代码分别位于 `compiler/pir/pir_borrow_verify.kova` 和 `compiler/llvm_lower_cgu.kova`。迁移前继续使用现有原生执行器，避免把 LLVM 阻塞调用放到普通协程的载体上。
