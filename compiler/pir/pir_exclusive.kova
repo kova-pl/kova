@@ -142,15 +142,76 @@ fn pir_verify_exclusive(pools: PirReadPools, types: i64, contracts: DomainVec[Pi
     return Ok(void)
 }
 
+// The two names below are runtime ABI operations. A local body with the
+// same symbol invalidates the proof. User-level wrappers get no trust by
+// name, and a callback annotation by itself never pins a frame.
+fn pb_pin_statement(body: BorrowBody, id: i64, abi: String) -> bool {
+    let statement = body.instructions.index_get(id)
+    let mut call = statement
+    if statement.opcode == "EXPR" || statement.opcode == "expr" {
+        if statement.operands.len() != 1 || statement.operands.index_get(0).kind != "expr" { return false }
+        call = body.instructions.index_get(statement.operands.index_get(0).index)
+    }
+    return call.opcode == "call" && call.callee == abi && call.operands.len() == 0
+}
+
+fn pb_balanced_pin(body: BorrowBody) -> Result[bool, PirError] {
+    // Rebuild all normal and exceptional cleanup edges before relying on
+    // a lexical defer. It must precede every suspend and every early exit.
+    try pb_check_body(body)
+    let entry = body.blocks.index_get(0).instructions
+    if entry.len() < 2 || !pb_pin_statement(body, entry.index_get(0), "keel_coro_pin_freeze") { return Ok(false) }
+    let guard = body.instructions.index_get(entry.index_get(1))
+    if guard.opcode != "DEFER" && guard.opcode != "defer" { return Ok(false) }
+    let cleanup = body.blocks.index_get(guard.operands.index_get(0).index)
+    if cleanup.tail >= 0 || cleanup.instructions.len() != 1 ||
+        !pb_pin_statement(body, cleanup.instructions.index_get(0), "keel_coro_unpin_freeze") { return Ok(false) }
+    let mut pins = 0
+    let mut releases = 0
+    for row in body.instructions {
+        if row.callee == "keel_coro_pin_freeze" { pins += 1 }
+        if row.callee == "keel_coro_unpin_freeze" { releases += 1 }
+        if row.opcode == "must_tail_call" || row.opcode == "MUST_TAIL_CALL" { return Ok(false) }
+    }
+    return Ok(pins == 1 && releases == 1)
+}
+
+fn pb_collect_pins(pools: PirReadPools, types: i64, contracts: DomainVec[PirEffectContract],
+                   pins: DomainVec[PirEffectContract]) -> Result[void, PirError] {
+    let candidates = DomainSet[String].create()
+    defer candidates.drop()
+    for grant in contracts {
+        if grant.pinned_root != "" { pins.push(grant) }
+        if grant.pinned_argument >= 0 { let _added = candidates.insert(grant.symbol) }
+    }
+    if candidates.len() == 0 { return Ok(void) }
+    let verified = DomainSet[String].create()
+    defer verified.drop()
+    for pod in pools.pods {
+        if pod.insts_len == 0 { continue }
+        let symbol = try pir_symbol(pools, pod.symbol_id)
+        if symbol == "keel_coro_pin_freeze" || symbol == "keel_coro_unpin_freeze" { return Ok(void) }
+        if !candidates.contains(symbol) { continue }
+        let Some(arena) = ArenaMgr.try_unbounded() else { return Err(PirError.OutOfMemory) }
+        defer arena.destroy()
+        let check = with (mem: arena) { pb_balanced_pin(try pb_read_body(pools, pod, types)) }
+        if try check { let _added = verified.insert(symbol) }
+    }
+    for grant in contracts {
+        if grant.pinned_argument >= 0 && verified.contains(grant.symbol) { pins.push(grant) }
+    }
+    return Ok(void)
+}
+
 // A parent-owned literal can stay live through its specific pinned scope.
 // No relief for variables reaching a different suspension, including the
 // computation of arguments to this very call. Liveness still flows through.
-fn pb_pinned_literal(body: BorrowBody, local: String) -> Result[String, PirError] {
+fn pb_pinned_literal(body: BorrowBody, local: String, exact: bool) -> Result[String, PirError] {
     let mut name = ""
     for node in body.instructions {
         if node.opcode != "LET" && node.opcode != "let" { continue }
         let binding = node.operands.index_get(2).text
-        if !starts_with(binding, local + ".") { continue }
+        if (exact && binding != local) || (!exact && !starts_with(binding, local + ".")) { continue }
         let value = node.operands.index_get(1)
         if name != "" || value.kind != "expr" || body.instructions.index_get(value.index).opcode != "SLICE_LITERAL" {
             return Err(PirError.InvalidRecord)
@@ -175,19 +236,38 @@ fn pb_apply_pins(body: BorrowBody, nodes: DomainVec[PirBorrowNode],
         let mut node = nodes.index_get(i)
         if !node.suspend || node.anchor < 0 { continue }
         let call = body.instructions.index_get(node.anchor)
-        if call.opcode != "call" || call.operands.len() != 3 || !starts_with(call.callee, "scope$") { continue }
-        let last = call.operands.index_get(2)
-        if last.kind != "expr" { continue }
-        let callback = body.instructions.index_get(last.index)
-        if callback.opcode != "CLOSURE" || callback.operands.len() != 3 { continue }
-        let target = callback.operands.index_get(1).text
-        let roots = DomainSet[String].create()
-        for grant in pins {
-            if target == grant.symbol {
-                let _added = roots.insert(try pb_pinned_literal(body, grant.pinned_root))
+        if call.opcode != "call" { continue }
+        let mut target = ""
+        if call.operands.len() == 3 && starts_with(call.callee, "scope$") {
+            let last = call.operands.index_get(2)
+            if last.kind == "expr" {
+                let callback = body.instructions.index_get(last.index)
+                if callback.opcode == "CLOSURE" && callback.operands.len() == 3 {
+                    target = callback.operands.index_get(1).text
+                }
             }
         }
-        node.pinned = Some(roots)
+        let mut roots: Option[DomainSet[String]] = None
+        for grant in pins {
+            let mut name = ""
+            if grant.pinned_argument >= 0 {
+                if grant.symbol != call.callee || grant.pinned_argument >= call.operands.len() { continue }
+                let arg = call.operands.index_get(grant.pinned_argument)
+                if arg.kind != "expr" { continue }
+                let value = body.instructions.index_get(arg.index)
+                if value.opcode != "var" || value.operands.len() != 1 { continue }
+                // The argument itself must be the literal binding. A view,
+                // copy, forwarded parameter or reassignment is not evidence.
+                name = pb_pinned_literal(body, value.operands.index_get(0).text, true) catch { continue }
+            } else if target != "" && target == grant.symbol {
+                name = try pb_pinned_literal(body, grant.pinned_root, false)
+            } else { continue }
+            let set = roots ?? DomainSet[String].create()
+            let _added = set.insert(name)
+            roots = Some(set)
+        }
+        if roots.is_none() { continue }
+        node.pinned = roots
         let _saved = nodes.set(i, node)
     }
     return Ok(void)
