@@ -30,6 +30,7 @@ struct BorrowState {
     local_len: u32,
     own_states: DomainVec[u8],
     decl_loop_depth: DomainVec[i64],
+    active_locals: DomainVec[LocalId],
     loop_depth: i64,
     // CFG + lifetime_flow tables
     cfg_blocks: DomainVec[HirSourceBlock],
@@ -64,6 +65,7 @@ impl BorrowState {
             local_len: body.local_len,
             own_states: states,
             decl_loop_depth: ldepths,
+            active_locals: DomainVec[LocalId].with_capacity(16),
             loop_depth: 0,
             cfg_blocks: blks,
             cfg_edges: edges,
@@ -76,6 +78,7 @@ impl BorrowState {
     fn destroy(self) -> void {
         self.own_states.destroy()
         self.decl_loop_depth.destroy()
+        self.active_locals.destroy()
         self.cfg_blocks.destroy()
         self.cfg_edges.destroy()
         self.cfg_events.destroy()
@@ -500,6 +503,50 @@ fn emit_block_drops(hir: TypedHir, bs: BorrowState, declared: DomainVec[LocalId]
     }
 }
 
+fn emit_scope_drops_from(hir: TypedHir, bs: BorrowState, start_idx: i64, span: AstSpan, is_err: bool) -> void {
+    let mut i = bs.active_locals.len()
+    while i > start_idx {
+        i -= 1
+        let lid = bs.active_locals.index_get(i)
+        let loc = hir.locals.index_get(hir_i64(lid))
+        let st = bs.get_own(lid)
+        if loc.is_unique && (st == OWN_ALIVE || st == OWN_MAYBE_MOVED) {
+            hir.drops.push(HirDropSite {
+                body_id: bs.body_id,
+                local_id: lid,
+                type_id: loc.type_id,
+                is_errdefer: is_err,
+                is_conditional: st == OWN_MAYBE_MOVED,
+                span: span,
+            })
+        }
+    }
+}
+
+fn emit_loop_drops(hir: TypedHir, bs: BorrowState, target_loop_depth: i64, span: AstSpan) -> void {
+    let mut i = bs.active_locals.len()
+    while i > 0 {
+        i -= 1
+        let lid = bs.active_locals.index_get(i)
+        let sl = bs.slot(lid)
+        if sl < 0 || bs.decl_loop_depth.index_get(sl) < target_loop_depth {
+            break
+        }
+        let loc = hir.locals.index_get(hir_i64(lid))
+        let st = bs.get_own(lid)
+        if loc.is_unique && (st == OWN_ALIVE || st == OWN_MAYBE_MOVED) {
+            hir.drops.push(HirDropSite {
+                body_id: bs.body_id,
+                local_id: lid,
+                type_id: loc.type_id,
+                is_errdefer: false,
+                is_conditional: st == OWN_MAYBE_MOVED,
+                span: span,
+            })
+        }
+    }
+}
+
 fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> BorrowState {
     if block_id == HIR_NONE { return bs }
     let blk = hir.blocks.index_get(hir_i64(block_id))
@@ -507,6 +554,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
     let s_len = hir_i64(blk.stmt_len)
     let declared = DomainVec[LocalId].with_capacity(8)
     defer declared.destroy()
+    let active_mark = bs.active_locals.len()
 
     let mut returned = false
     let mut i: i64 = 0
@@ -525,6 +573,7 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     let mut ld = bs.decl_loop_depth
                     ld.index_set(sl, bs.loop_depth)
                     declared.push(lid)
+                    bs.active_locals.push(lid)
                     let loc = hir.locals.index_get(hir_i64(lid))
                     let def_blk = bs.emit_cfg_event(HirLifetimeEvent {
                         binding: hir_i64(lid),
@@ -577,7 +626,12 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                 }
                 bs = borrow_check_expr(hir, bs, val_e, true)
             }
-            emit_block_drops(hir, bs, declared, st.span)
+            emit_scope_drops_from(hir, bs, 0, st.span, false)
+            returned = true
+        } else if st.kind == HIR_STMT_BREAK || st.kind == HIR_STMT_CONTINUE {
+            if bs.loop_depth > 0 {
+                emit_loop_drops(hir, bs, bs.loop_depth, st.span)
+            }
             returned = true
         } else if st.kind == HIR_STMT_WHILE || st.kind == HIR_STMT_FOR {
             bs = borrow_check_expr(hir, bs, st.data0, false)
@@ -599,6 +653,9 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             bs = borrow_check_expr(hir, bs, blk.tail_expr, true)
         }
         emit_block_drops(hir, bs, declared, blk.span)
+    }
+    while bs.active_locals.len() > active_mark {
+        let _ = bs.active_locals.pop()
     }
     return bs
 }

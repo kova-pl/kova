@@ -14,6 +14,67 @@ import stage1.storage.vec.{DomainVec}
 
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
+fn check_try_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
+                  ctx: HirResolveContext, mut st: FnCheckState, span: AstSpan, operand_id: u32) -> (ExprId, FnCheckState) {
+    let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, operand_id, HIR_NONE)
+    let ity = hir.exprs.index_get(hir_i64(inner)).type_id
+    let ir = hir.pool.type_row(ity)
+    let res_ty = if ir.kind == HIR_TY_RES || ir.kind == HIR_TY_OPT { ir.first } else { ity }
+    let mut conv_fid: u32 = HIR_NONE
+    let mut conv_ret_ty: u32 = 0
+    let mut conv_err_ty: u32 = 0
+    if ir.kind == HIR_TY_RES && st1.ret_type != HIR_NONE {
+        let ret_row = hir.pool.type_row(st1.ret_type)
+        if ret_row.kind == HIR_TY_RES {
+            let e_in = ir.second
+            let e_out = ret_row.second
+            if !hir.pool.types_compatible(e_in, e_out) {
+                // Strict Scheme A: statically resolve a unique single-hop `impl From[E_in] for E_out`.
+                let mut matches: i64 = 0
+                let mut imi: i64 = 0
+                while imi < hir.impls.len() {
+                    let im = hir.impls.index_get(imi)
+                    if im.trait_sym != HIR_NONE {
+                        let tname = hir.pool.sym_text(im.trait_sym)
+                        if (str_eq(tname, "From") || str_eq(tname, "std.prelude.From")) &&
+                            im.trait_arg_type_id != HIR_NONE &&
+                            hir.pool.types_compatible(im.trait_arg_type_id, e_in) &&
+                            hir.pool.types_compatible(im.target_type_id, e_out) {
+                            let mut mi: i64 = 0
+                            while mi < hir_i64(im.method_len) {
+                                let mfid = hir.extra_u32.index_get(hir_i64(im.method_start) + mi)
+                                let mf = hir.funcs.index_get(hir_i64(mfid))
+                                if str_eq(hir.pool.sym_text(mf.name_sym), "from") {
+                                    conv_fid = mfid
+                                    conv_ret_ty = st1.ret_type
+                                    conv_err_ty = e_out
+                                    matches += 1
+                                    break
+                                }
+                                mi += 1
+                            }
+                        }
+                    }
+                    imi += 1
+                }
+                if matches > 1 {
+                    hir.diags.error("E0202", span,
+                        "ambiguous `From` conversion in `try` propagation from `" +
+                        hir.pool.canonical_type_key(e_in) + "` to `" + hir.pool.canonical_type_key(e_out) + "`")
+                } else if matches == 0 {
+                    let in_name = hir.pool.canonical_type_key(e_in)
+                    let out_name = hir.pool.canonical_type_key(e_out)
+                    hir.diags.error("E0202", span,
+                        "`try` propagation expected `" + out_name + "`, found `" + in_name +
+                        "`; implement From[" + in_name + "] for " + out_name + " or handle with catch")
+                }
+            }
+        }
+    }
+    let eid = hir.alloc_expr(HIR_EXPR_TRY, HIR_EFLAG_NONE, res_ty, span, inner, conv_fid, conv_ret_ty, conv_err_ty)
+    return (eid, st1)
+}
+
 pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
               ctx: HirResolveContext, mut st: FnCheckState, node_id: u32, expected: TypeId) -> (ExprId, FnCheckState) {
     if node_id == AST_NONE {
@@ -157,6 +218,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     if node.kind == AST_EXPR_UNARY {
         let op = hir_i64(node.data0)
         let op_str = arena.str_at(node.data2)
+        if str_eq(op_str, "try") {
+            return check_try_expr(arena, stream_opt, hir, ctx, st, node.span, node.data1)
+        }
         let is_move_op = str_eq(op_str, "move")
         let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, node.data1, expected)
         let in_expr = hir.exprs.index_get(hir_i64(inner))
@@ -260,12 +324,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     }
 
     if node.kind == AST_EXPR_TRY {
-        let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, node.data0, HIR_NONE)
-        let ity = hir.exprs.index_get(hir_i64(inner)).type_id
-        let ir = hir.pool.type_row(ity)
-        let res_ty = if ir.kind == HIR_TY_RES || ir.kind == HIR_TY_OPT { ir.first } else { ity }
-        let eid = hir.alloc_expr(HIR_EXPR_TRY, HIR_EFLAG_NONE, res_ty, node.span, inner, 0, 0, 0)
-        return (eid, st1)
+        return check_try_expr(arena, stream_opt, hir, ctx, st, node.span, node.data0)
     }
 
     if node.kind == AST_EXPR_CAST {

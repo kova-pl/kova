@@ -655,6 +655,13 @@ fn cold_error_default_message(input_scope: InputScope, decl_scope: DeclScope, fr
 
 fn cold_error_conversion(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, target: i64, source: i64, binding: String) -> String {
     if !declaration_in_package(input_scope, decl_scope, target, "std.err", "AnyError") { return "" }
+    if source == TY_STRING {
+        let msg_id = cold_error_site_method(input_scope, decl_scope, target, "msg")
+        if msg_id >= 0 {
+            check_resolved_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, msg_id, "msg", declared_effect_mask(ivec_get(decl_table_of(decl_scope).fn_flags, msg_id)), false)
+            return "(call " + svec_get(decl_table_of(decl_scope).fn_names, msg_id) + " " + binding + cold_error_site(input_scope, pos) + ")"
+        }
+    }
     let kind = aggregate_kind(decl_scope, source)
     if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
     let id = cold_error_site_method(input_scope, decl_scope, target, "coded")
@@ -669,7 +676,31 @@ fn cold_error_conversion(input_scope: InputScope, decl_scope: DeclScope, frame_s
         cold_error_site(input_scope, pos) + ")"
 }
 
+fn try_from_trait_conversion(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, target: i64, source: i64, binding: String) -> String {
+    if target < 0 || source < 0 || target == source { return "" }
+    let from_name = package_symbol("std.prelude", "From")
+    if lookup_aggregate_template(input_scope, decl_scope, emit_scope, from_name) == 0 { return "" }
+    let args = ivec_new()
+    let _src = ivec_push(args, source)
+    let from_trait = instantiate_trait_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, from_name, args)
+    if from_trait < 0 { return "" }
+    let id = lookup_trait_method_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, "from", from_trait)
+    if id < 0 { return "" }
+    let params = fn_param_types(decl_scope, id)
+    let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+    if !has_receiver(decl_table_of(decl_scope), id) && fn_ret(decl_table_of(decl_scope), id) == target &&
+        ivec_len(params) == 1 && ivec_get(params, 0) == source {
+        check_resolved_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, id, "from", declared_effect_mask(flags), false)
+        check_err_boundary_callee(frame_scope, pos, "from", id)
+        return "(call " + svec_get(decl_table_of(decl_scope).fn_names, id) + " " + binding + ")"
+    }
+    return ""
+}
+
 fn try_error_conversion(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, target: i64, source: i64, binding: String) -> String {
+    // Scheme A: statically resolve a unique single-hop `impl From[E_in] for E_out` first.
+    let trait_conv = try_from_trait_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, source, binding)
+    if trait_conv != "" { return trait_conv }
     let kind: i64 = aggregate_kind(decl_scope, target)
     if kind < 1 || kind > 3 { return "" }
     let from: String = method_name(input_scope, decl_scope, target, "from")
@@ -723,7 +754,13 @@ fn convert_try_result(input_scope: InputScope, decl_scope: DeclScope, frame_scop
     let err_name = new_temporary(frame_scope)
     let conversion = try_error_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, err, "(var " + err_name + ")")
     if conversion == "" {
-        let _ok = require_type(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, target, err, "`try` propagation")
+        if target >= 0 && err >= 0 && !assignable(decl_scope, target, err) {
+            let expected_label = diagnostic_type_name(input_scope, decl_scope, target)
+            let found_label = diagnostic_type_name(input_scope, decl_scope, err)
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202",
+                "`try` propagation expected `" + expected_label + "`, found `" + found_label +
+                "`; implement From[" + found_label + "] for " + expected_label + " or handle with catch")
+        }
         set_last_ty(frame_scope, ty)
         return operand
     }
@@ -761,7 +798,10 @@ fn lower_try_result(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         let direct = !can_widen_error(decl_scope, target, err) && declaration_in_package(input_scope, decl_scope, target, "std.err", "AnyError")
         let error_name = if direct { new_temporary(frame_scope) } else { "" }
         let conversion = if !direct { "" } else {
-            cold_error_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, err, "(var " + error_name + ")")
+            let from_conv = try_from_trait_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, err, "(var " + error_name + ")")
+            if from_conv != "" { from_conv } else {
+                cold_error_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, err, "(var " + error_name + ")")
+            }
         }
         if conversion != "" {
             record_bare_anyerror_erasure(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, err)

@@ -3004,7 +3004,10 @@ fn parse_result_error_context(input_scope: InputScope, decl_scope: DeclScope, fr
     flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, receiver, ty, 9)
     let success = flow_split(frame_scope, report_scope, "")
     let converted = if source == target { original } else {
-        cold_error_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, source, original)
+        let from_conv = try_from_trait_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, source, original)
+        if from_conv != "" { from_conv } else {
+            cold_error_conversion(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, target, source, original)
+        }
     }
     if converted == "" {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0205", "cannot add AnyError context to " + type_name(input_scope, decl_scope, source))
@@ -3049,7 +3052,8 @@ fn parse_result_method(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     let ok: i64 = type_component(decl_scope, ty, 0)
     let err: i64 = type_component(decl_scope, ty, 1)
     if str_eq(name, "context") || str_eq(name, "context_coded") || str_eq(name, "with_field") {
-        let any_error = lookup_aggregate(decl_scope, "AnyError")
+        let mut any_error = lookup_aggregate(decl_scope, package_symbol("std.err", "AnyError"))
+        if any_error < 0 { any_error = lookup_aggregate(decl_scope, "AnyError") }
         if declaration_in_package(input_scope, decl_scope, any_error, "std.err", "AnyError") {
             return parse_result_error_context(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, receiver, any_error)
         }
@@ -3374,6 +3378,59 @@ fn parse_method_call_with_type_parameter(input_scope: InputScope, decl_scope: De
         if id >= 0 && (permitted || (str_eq(name, "spawn") && task_spawn_owner(input_scope, decl_scope, owner))) &&
             spawn_method_abi(input_scope, decl_scope, owner, id, permitted) {
             return parse_spawn_call(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, receiver_ty, receiver, id, permitted)
+        }
+    }
+    if !instance && !bound_error && id < 0 && !through_bound && str_eq(name, "from") && explicit == 0 && template == 0 {
+        let from_name = package_symbol("std.prelude", "From")
+        if lookup_aggregate_template(input_scope, decl_scope, emit_scope, from_name) != 0 {
+            let mut has_from = false
+            let impls = impl_index_of(decl_scope).trait_implementations
+            let mut ii = 0
+            while ii < ivec_len(impls) {
+                let entry = ivec_get(impls, ii)
+                if is_builtin_from_trait(input_scope, decl_scope, ivec_get(entry, 1)) &&
+                    (ivec_get(entry, 2) == owner || (ivec_get(entry, 5) != 0 && unify_impl_patterns(decl_scope, ivec_new(), ivec_get(entry, 2), owner))) {
+                    has_from = true
+                    break
+                }
+                ii += 1
+            }
+            if has_from {
+                let from_ops = operand_list()
+                let _arg_count = collect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, name, 0, 0, from_ops, false)
+                let argc = svec_len(ivec_get(from_ops, 0))
+                check_call_arity(input_scope, frame_scope, report_scope, request_scope, pos, name, 1, argc)
+                let arg_ty = if argc >= 1 { ivec_get(ivec_get(from_ops, 2), 0) } else { -1 }
+                let targs = ivec_new()
+                let _t = ivec_push(targs, arg_ty)
+                let from_trait = if arg_ty >= 0 {
+                    instantiate_trait_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, from_name, targs)
+                } else { -1 }
+                let trait_id = if from_trait >= 0 {
+                    lookup_trait_method_function(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner, "from", from_trait)
+                } else { -1 }
+                if trait_id >= 0 {
+                    let tflags = ivec_get(decl_table_of(decl_scope).fn_flags, trait_id)
+                    let ttarget = svec_get(decl_table_of(decl_scope).fn_names, trait_id)
+                    let tmoves = ivec_get(decl_table_of(decl_scope).fn_moves, trait_id)
+                    if argc >= 1 {
+                        flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, from_ops, 0, pos, parameter_use(tmoves, 0), -1)
+                    }
+                    check_resolved_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, trait_id, name, declared_effect_mask(tflags), false)
+                    check_err_boundary_callee(frame_scope, pos, name, trait_id)
+                    let rendered_args = emit_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, from_ops)
+                    set_last_ty(frame_scope, owner)
+                    return "(call " + ttarget + rendered_args + ")"
+                }
+                if arg_ty >= 0 {
+                    let owner_label = diagnostic_type_name(input_scope, decl_scope, owner)
+                    let arg_label = diagnostic_type_name(input_scope, decl_scope, arg_ty)
+                    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0201",
+                        "no `From[" + arg_label + "]` implementation for `" + owner_label + "`")
+                }
+                set_last_ty(frame_scope, -1)
+                return "(void)"
+            }
         }
     }
     if !bound_error && (id < 0 || through_bound) {
@@ -6537,9 +6594,12 @@ fn emit_declaration_body(input_scope: InputScope, decl_scope: DeclScope, frame_s
         domain_parameters(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, param_types)
         task_begin_inputs(decl_scope, frame_scope, id, param_types, kir_name)
         for parameter in 0..ivec_len(param_types) {
-            if ivec_get(ivec_get(declaration_signature, 11), parameter) != 0 &&
-                !(parameter == 0 && canonical_drop) {
-                register_affine_drop(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameter)
+            if ivec_get(ivec_get(declaration_signature, 11), parameter) != 0 {
+                if parameter == 0 && canonical_drop {
+                    register_affine_field_drops(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameter)
+                } else {
+                    register_affine_drop(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parameter)
+                }
             }
         }
         if has_receiver(decl_table_of(decl_scope), id) { emit_buffer_drops(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ivec_get(param_types, 0), canonical_drop) }

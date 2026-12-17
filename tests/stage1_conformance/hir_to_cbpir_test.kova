@@ -823,3 +823,45 @@ fn test_m22_a2_cbpir_gaps_a4_to_a9() {
 
     assert(domain.audit())
 }
+
+// ── 11. M24 Scheme A `From[T]` `try` & Composite `Drop` CBPIR Lowering ───────
+
+@test("11. M24 HIR->CBPIR lowering for try+From conversion and composite Drop defer")
+fn test_m24_try_from_and_composite_drop_cbpir() {
+    let src = "package demo.m24_cbpir\n" +
+        "trait From[T] { fn from(value: T) -> Self }\n" +
+        "struct DbErr { code: i64 }\n" +
+        "struct AppErr { code: i64 }\n" +
+        "impl From[DbErr] for AppErr {\n" +
+        "    fn from(value: DbErr) -> AppErr { return AppErr { code: value.code } }\n" +
+        "}\n" +
+        "fn fail_db() -> Result[i64, DbErr] { return Err(DbErr { code: 7 }) }\n" +
+        "pub fn load_app() -> Result[i64, AppErr] {\n" +
+        "    let v = try fail_db()\n" +
+        "    return Ok(v)\n" +
+        "}\n" +
+        "struct LeafRes { id: i64 }\n" +
+        "impl Drop for LeafRes { fn drop(move self) {} }\n" +
+        "struct OuterBox { leaf: LeafRes }\n" +
+        "pub fn run_box() -> i64 {\n" +
+        "    let b = OuterBox { leaf: LeafRes { id: 1 } }\n" +
+        "    return 0\n" +
+        "}\n"
+
+    let blob = compile_source_to_cbpir(src, "m24_cbpir.kova", 12, true)
+    defer blob.drop()
+
+    let _hdr = cbpir_validate_blob(blob) catch err {
+        assert_msg(false, "m24 validate failed: " + err)
+        return
+    }
+    let rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "m24 verify failed: " + err)
+        return
+    }
+    defer rep.destroy()
+    assert(rep.ok)
+    assert_msg(count_opcode(blob, CBPIR_OP_CATCH) >= 1, "expected CBPIR_OP_CATCH for try+From")
+    assert_msg(count_opcode(blob, CBPIR_OP_DEFER) >= 1, "expected CBPIR_OP_DEFER for composite Drop")
+}
+
