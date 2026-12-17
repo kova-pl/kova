@@ -3,8 +3,8 @@
 //! always requires an unsafe block, including through a forwarding function.
 package std.task.native
 
-import std.mem.{__alloc_state, __free_state}
-import rt.atomic.{MemoryOrder, atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64}
+import std.alloc.{Layout, SystemAllocator}
+import rt.atomic.{MemoryOrder, atomic_store_u64, atomic_fetch_add_u64}
 
 extern "C" fn keel_os_worker_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
 extern "C" fn keel_os_thread_join(thread: usize)
@@ -22,10 +22,15 @@ pub struct WorkerScope {
 // boundary and claim a new ticket. Claimed work must still be completed.
 pub fn work_queue(count: i64) -> i64 {
     if count < 0 { return 0 }
-    let queue = __alloc_state(16)
+    let mut allocator = SystemAllocator.new()
+    let layout = Layout { size: 16 + sizeof[SystemAllocator](), align: 8 }
+    let queue = allocator.alloc(layout) catch { return 0 }
     if queue != 0 {
         atomic_store_u64(builtin.lossy_to[usize](queue), 0, MemoryOrder.Release)
-        unsafe { ptr_store[i64](queue + 8, 0, count) }
+        unsafe {
+            ptr_store[i64](queue + 8, 0, count)
+            ptr_store[SystemAllocator](queue + 16, 0, allocator)
+        }
     }
     return queue
 }
@@ -49,7 +54,10 @@ pub fn work_cancel() -> extern "C" fn(i64) -> void {
 
 // Only the queue's creator may destroy it, after joining every borrower.
 pub fn work_destroy() -> extern "C" fn(i64) -> void {
-    let destroy: extern "C" fn(i64) -> void = |queue| { __free_state(queue) }
+    let destroy: extern "C" fn(i64) -> void = |queue| {
+        let mut allocator = unsafe { ptr_load[SystemAllocator](queue + 16, 0) }
+        allocator.free(queue, Layout { size: 16 + sizeof[SystemAllocator](), align: 8 })
+    }
     return destroy
 }
 
@@ -63,14 +71,16 @@ pub fn native_workers() -> extern "C" fn(i64, i64, i64, extern "C" fn(*mut void)
         if count < 0 || limit <= 0 { return false }
         if count == 0 { return true }
         let workers = if limit < count { limit } else { count }
-        let stride = sizeof[WorkerScope]() + sizeof[usize]()
+        let stride = sizeof[WorkerScope]() + 8
         if workers > 9223372036854775807 / stride { return false }
         let queue = work_queue(count)
         if queue == 0 { return false }
-        defer __free_state(queue)
-        let batch = __alloc_state(stride * workers)
-        if batch == 0 { return false }
-        defer __free_state(batch)
+        let destroy = work_destroy()
+        defer { unsafe { destroy(queue) } }
+        let mut allocator = SystemAllocator.new()
+        let layout = Layout { size: stride * workers, align: 8 }
+        let batch = allocator.alloc(layout) catch { return false }
+        defer allocator.free(batch, layout)
         for i in 0..workers {
             let address = batch + i * stride
             let handle = address + sizeof[WorkerScope]()
