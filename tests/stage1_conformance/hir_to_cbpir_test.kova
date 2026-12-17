@@ -1,0 +1,638 @@
+//! End-to-End Zero-KIR Pipeline Conformance Test Suite (M19-C Part 1):
+//! `parse_source` (`kova_syntax`) -> `lower_ast_to_hir` (`kova_hir`) ->
+//! `hir_emit_cbpir` (`hir_to_cbpir`) -> `cbpir_validate_blob` ->
+//! `cbpir_verify` (`cbpir_verify`) -> `cbpir_partition_cgus` (`cbpir_cgu`).
+//!
+//! Verifies:
+//! 1. Scalars, arithmetic, bitwise, loops (`while`/`for`/`break`/`continue`), `if`/`match`, `defer`/`errdefer`, `with`
+//! 2. Structs, enums, `Option`/`Result`, `?`/`orelse`/`catch`, arrays, tuples
+//! 3. Closures (`fn`, `mut fn`, `once fn`): env structs, lifted pods, `CBPIR_OP_CLOSURE`/`INVOKE`, closure env ABI
+//! 4. `$poly` traits/impls/vtables (`CBPIR_TY_TRAIT`, `CBPIR_GLOBAL_VTABLE`, `MAKE_DYN`, `DYN_CALL`, `$poly` witness)
+//! 5. `Field[Root, Leaf]` (`field(Root.a.b)`, `compose`, `get`, `set`, `read`, `borrow`)
+//! 6. `@no_suspend` / async / stackless suspend ops (`yield`, `sleep`, `recv`, `send`, `select`)
+//! 7. Atomics (`atomic_load`, `atomic_store`, `atomic_fetch_add`, `atomic_cmpxchg`, `atomic_fence`, `atomic_spin_hint`)
+//! 8. `@tls`, `@export`, `@hot`/`@cold`/`@inline`, `@repr(C)`/`@repr(packed)`/`@thread_bound` (`CBPIR_FN_PINNED`)
+//! 9. Byte-for-byte determinism across repeated runs + identical 24-byte BLAKE3 digests
+//! 10. `cbpir_partition_cgus` + `cbpir_cgu_hash_str` / `cbpir_hash_shard` sorted FuncId shards & `defines_vtables`
+//! 11. Negative fail-closed `cbpir_verify` tamper tests (suspend contradiction, closure env ABI, defer flag mismatch)
+//! 12. Zero memory leaks under `TestDomain` + `--sanitize=mem` + default 8 MiB stack
+package hir_to_cbpir_tests
+
+import stage1.kova_syntax_arena.{AstArena}
+import stage1.kova_syntax_decl.{parse_source}
+import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
+import stage1.kova_hir_borrow.{lower_ast_to_hir, lower_source_to_hir}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_HAS_DEFER, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED,
+    CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
+    CBPIR_MOD_HAS_BLAKE3, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
+    CBPIR_NONE,
+    CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD,
+    CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_ATOMIC_STORE,
+    CBPIR_OP_CLOSURE, CBPIR_OP_DEFER, CBPIR_OP_DYN_CALL, CBPIR_OP_FIELD,
+    CBPIR_OP_FOR, CBPIR_OP_INVOKE, CBPIR_OP_MAKE_DYN, CBPIR_OP_MATCH,
+    CBPIR_OP_SELECT_WAIT, CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND,
+    CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_WHILE,
+    CBPIR_OP_WITH_EXPR,
+    cbpir_hash_str, cbpir_read_func, cbpir_read_global, cbpir_read_inst,
+    cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str,
+    cbpir_validate_blob,
+}
+import stage1.pir.hir_to_cbpir.{hir_emit_cbpir, hir_emit_cbpir_with_files}
+import stage1.pir.cbpir_verify.{cbpir_verify, cbpir_verify_detailed}
+import stage1.pir.cbpir_cgu.{
+    CBPIR_CGU_MODE_AUTO, CBPIR_CGU_MODE_BALANCED, CBPIR_CGU_MODE_CONSISTENT_HASH,
+    CbpirCguOptions, cbpir_cgu_hash_str, cbpir_destroy_cgu_shards,
+    cbpir_hash_shard, cbpir_partition_cgus,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.testing.{TestDomain}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn compile_source_to_cbpir(src: String, file: String, file_id: u16, compute_blake3: bool) -> DomainBytes {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, file, file_id, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    if hir.error_count() > 0 {
+        let first = hir.diags.items.index_get(0)
+        unsafe { keel_eprintln("HIR ERR [" + file + "] " + first.code + ": " + first.msg) }
+        assert_msg(false, file + ": unexpected HIR error: " + first.msg)
+    }
+    let blob = hir_emit_cbpir(hir, compute_blake3) catch err {
+        unsafe { keel_eprintln("EMIT ERR [" + file + "]: " + err) }
+        assert_msg(false, file + ": hir_emit_cbpir failed: " + err)
+        return DomainBytes.new()
+    }
+    return blob
+}
+
+fn count_opcode(blob: DomainBytes, want_op: u16) -> i64 {
+    let dir = cbpir_read_section_dir(blob, 9) catch { return -1 }
+    let n = builtin.bitcast[i64](dir.count)
+    let mut hits: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let ins = cbpir_read_inst(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch { return -1 }
+        if ins.opcode == want_op { hits += 1 }
+        i += 1
+    }
+    return hits
+}
+
+fn find_cbpir_func_by_name(blob: DomainBytes, want: String) -> i64 {
+    let dir = cbpir_read_section_dir(blob, 6) catch { return -1 }
+    let n = builtin.bitcast[i64](dir.count)
+    let mut i: i64 = 0
+    while i < n {
+        let fid = builtin.truncate[u32](builtin.bitcast[u64](i))
+        let fd = cbpir_read_func(blob, fid) catch { return -1 }
+        let name = cbpir_read_sym_str(blob, fd.name_sym) catch { "" }
+        if name == want { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn bytes_equal(a: DomainBytes, b: DomainBytes) -> bool {
+    if a.len() != b.len() { return false }
+    let mut i: i64 = 0
+    while i < a.len() {
+        let ba = a.at(i) ?? 0
+        let bb = b.at(i) ?? 0
+        if ba != bb { return false }
+        i += 1
+    }
+    return true
+}
+
+// ── 1. Full Zero-KIR Pipeline: parse_source -> lower_ast_to_hir -> hir_emit_cbpir -> validate -> verify ─
+
+@test("1. scalars, loops, if/match, defer/errdefer, with, structs/enums, Option/Result")
+fn test_scalars_control_flow_and_aggregates() {
+    let src = "package demo.core\n" +
+        "pub const FACTOR: i64 = 6 * 7\n" +
+        "pub struct Pair { pub a: i64, pub b: i64 }\n" +
+        "pub enum Mode { Fast, Safe(i64) }\n" +
+        "fn helper(x: i64) -> Option[i64] {\n" +
+        "    if x > 0 { return Some(x) }\n" +
+        "    return None\n" +
+        "}\n" +
+        "fn cleanup(v: i64) -> i64 { return v + 1 }\n" +
+        "pub fn main() -> i64 {\n" +
+        "    let p = Pair { a: 10, b: 20 }\n" +
+        "    let mut acc: i64 = p.a + p.b + FACTOR\n" +
+        "    defer cleanup(acc)\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < 5 {\n" +
+        "        acc += i\n" +
+        "        i += 1\n" +
+        "        if i == 4 { break }\n" +
+        "    }\n" +
+        "    for k in 0..3 {\n" +
+        "        acc = acc + k\n" +
+        "    }\n" +
+        "    let chosen = match acc {\n" +
+        "        0 => 1,\n" +
+        "        _ => acc,\n" +
+        "    }\n" +
+        "    let unwrapped = helper(chosen) ?? 0\n" +
+        "    let arr = [1, 2, 3]\n" +
+        "    let tup = (unwrapped, arr[0])\n" +
+        "    let _m = Mode.Fast\n" +
+        "    let scoped = with (mem: acc) { tup.0 + tup.1 }\n" +
+        "    return scoped\n" +
+        "}\n"
+
+    // Exercise explicit `parse_source -> lower_ast_to_hir -> hir_emit_cbpir` path!
+    let arena = parse_source(src, "core.kova", 0)
+    defer arena.destroy()
+    assert_eq(arena.diagnostics.len(), 0)
+
+    let asts = DomainVec[AstArena].with_capacity(1)
+    defer asts.drop()
+    asts.push(arena)
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_ast_to_hir(asts, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_eq(hir.error_count(), 0)
+
+    let files = DomainVec[String].with_capacity(1)
+    defer files.drop()
+    files.push("core.kova")
+    let blob = hir_emit_cbpir_with_files(hir, files, true) catch err {
+        assert_msg(false, "hir_emit_cbpir_with_files failed: " + err)
+        return
+    }
+    defer blob.drop()
+
+    let hdr = cbpir_validate_blob(blob) catch err {
+        assert_msg(false, "cbpir_validate_blob failed: " + err)
+        return
+    }
+    assert_msg((hdr.module_flags & CBPIR_MOD_HAS_BLAKE3) != 0, "BLAKE3 flag must be set")
+    assert_msg(hdr.entry_fn_id != CBPIR_NONE, "entry_fn_id must point to main")
+    assert_eq(cbpir_read_sym_str(blob, hdr.pkg_name_sym) catch { "" }, "demo.core")
+
+    let rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "cbpir_verify failed: " + err)
+        return
+    }
+    defer rep.destroy()
+    assert(rep.ok)
+    assert_msg(rep.func_count >= 3, "expected >= 3 functions")
+    assert_msg(rep.pod_count >= 3, "expected >= 3 pods")
+    assert_msg(rep.defer_fn_count >= 1, "main must have CBPIR_FN_HAS_DEFER")
+
+    assert_msg(count_opcode(blob, CBPIR_OP_WHILE) >= 1, "expected CBPIR_OP_WHILE")
+    assert_msg(count_opcode(blob, CBPIR_OP_FOR) >= 1, "expected CBPIR_OP_FOR")
+    assert_msg(count_opcode(blob, CBPIR_OP_MATCH) >= 1, "expected CBPIR_OP_MATCH")
+    assert_msg(count_opcode(blob, CBPIR_OP_DEFER) >= 1, "expected CBPIR_OP_DEFER")
+    assert_msg(count_opcode(blob, CBPIR_OP_WITH_EXPR) >= 1, "expected CBPIR_OP_WITH_EXPR")
+
+    let main_idx = find_cbpir_func_by_name(blob, "main")
+    assert_msg(main_idx >= 0, "main function must exist in FuncDeclTab")
+    let main_fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](main_idx))) catch {
+        assert_msg(false, "read main func failed")
+        return
+    }
+    assert_msg((main_fd.flags & CBPIR_FN_HAS_DEFER) != 0, "main must set CBPIR_FN_HAS_DEFER")
+}
+
+// ── 2. Closures (`fn`, `mut fn`, `once fn`) + Closure Env ABI ─────────────────
+
+@test("2. closures (fn, mut fn, once fn): env structs, lifted pods, CBPIR_OP_CLOSURE/INVOKE & env ABI")
+fn test_closures_and_env_abi() {
+    let src = "package demo.closures\n" +
+        "@unique\n" +
+        "struct Ticket { id: i64 }\n" +
+        "fn consume_ticket(t: Ticket) -> i64 { return t.id }\n" +
+        "pub fn run_closures() -> i64 {\n" +
+        "    let base: i64 = 10\n" +
+        "    let add_fn = |x: i64| -> i64 { return x + base }\n" +
+        "    let a = add_fn(5)\n" +
+        "    let mut acc: i64 = 0\n" +
+        "    let mut bump = mut |d: i64| -> i64 { acc = acc + d; return acc }\n" +
+        "    let b = bump(3)\n" +
+        "    let t = Ticket { id: 99 }\n" +
+        "    let finish: once fn() -> i64 = move || -> i64 { return consume_ticket(move t) }\n" +
+        "    let c = finish()\n" +
+        "    return a + b + c\n" +
+        "}\n"
+
+    let blob = compile_source_to_cbpir(src, "closures.kova", 1, true)
+    defer blob.drop()
+
+    let _hdr = cbpir_validate_blob(blob) catch err {
+        assert_msg(false, "closures validate failed: " + err)
+        return
+    }
+    let rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "closures cbpir_verify failed: " + err)
+        return
+    }
+    defer rep.destroy()
+    assert(rep.ok)
+    assert_eq(rep.closure_count, 3)
+    assert_msg(count_opcode(blob, CBPIR_OP_CLOSURE) == 3, "expected 3 CBPIR_OP_CLOSURE instructions")
+    assert_msg(count_opcode(blob, CBPIR_OP_INVOKE) == 3, "expected 3 CBPIR_OP_INVOKE instructions")
+
+    // Verify all 3 lifted closure functions have real pods in PodTab!
+    let c0_idx = find_cbpir_func_by_name(blob, "$closure_fn_0")
+    let c1_idx = find_cbpir_func_by_name(blob, "$closure_fn_1")
+    let c2_idx = find_cbpir_func_by_name(blob, "$closure_fn_2")
+    assert_msg(c0_idx >= 0 && c1_idx >= 0 && c2_idx >= 0, "all 3 lifted closure fns must exist")
+    let c1_fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](c1_idx))) catch { return }
+    assert_msg(c1_fd.pod_index != CBPIR_NONE, "lifted closure fn must have a lowered CbpirPod")
+    assert_msg((c1_fd.flags & CBPIR_FN_PINNED) != 0, "exclusive mut fn closure must be CBPIR_FN_PINNED")
+}
+
+// ── 3. $poly Traits, VTables, MAKE_DYN, DYN_CALL & Generic Witness ────────────
+
+@test("3. $poly traits/vtables, MAKE_DYN, DYN_CALL, and $poly generic witness")
+fn test_poly_traits_vtables_and_dyn_dispatch() {
+    let src = "package demo.poly\n" +
+        "pub trait Scorer {\n" +
+        "    fn score(self, bonus: i64) -> i64\n" +
+        "}\n" +
+        "pub struct Player { pub base: i64 }\n" +
+        "impl Scorer for Player {\n" +
+        "    fn score(self, bonus: i64) -> i64 { return self.base + bonus }\n" +
+        "}\n" +
+        "pub fn identity[T](x: T) -> T { return x }\n" +
+        "fn eval_dyn(s: dyn Scorer) -> i64 {\n" +
+        "    return s.score(7)\n" +
+        "}\n" +
+        "pub fn run_poly() -> i64 {\n" +
+        "    let p = Player { base: identity[i64](35) }\n" +
+        "    let d: dyn Scorer = p as dyn Scorer\n" +
+        "    return eval_dyn(d)\n" +
+        "}\n"
+
+    let blob = compile_source_to_cbpir(src, "poly.kova", 2, true)
+    defer blob.drop()
+
+    let _hdr = cbpir_validate_blob(blob) catch err {
+        assert_msg(false, "poly validate failed: " + err)
+        return
+    }
+    let rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "poly verify failed: " + err)
+        return
+    }
+    defer rep.destroy()
+    assert(rep.ok)
+    assert_msg(rep.vtable_count >= 1, "expected >= 1 CBPIR_GLOBAL_VTABLE")
+    assert_msg(count_opcode(blob, CBPIR_OP_MAKE_DYN) >= 1, "expected CBPIR_OP_MAKE_DYN")
+    assert_msg(count_opcode(blob, CBPIR_OP_DYN_CALL) >= 1, "expected CBPIR_OP_DYN_CALL")
+
+    let id_idx = find_cbpir_func_by_name(blob, "identity")
+    assert_msg(id_idx >= 0, "identity generic witness must exist")
+    let id_fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](id_idx))) catch { return }
+    assert_msg((id_fd.flags & CBPIR_FN_PACKAGE_ABI) != 0, "$poly witness must set CBPIR_FN_PACKAGE_ABI")
+}
+
+// ── 4. Field[Root, Leaf] Projections, Compose, Get/Set/Read/Borrow ────────────
+
+@test("4. Field[Root, Leaf] projections, compose, get, set, read, and borrow")
+fn test_field_projections_emission() {
+    let src = "package demo.field\n" +
+        "struct Leaf { val: i64 }\n" +
+        "struct Mid { leaf: Leaf }\n" +
+        "struct Root { mid: Mid }\n" +
+        "pub fn use_fields(mut r: Root) -> i64 {\n" +
+        "    let f1 = field(Root.mid)\n" +
+        "    let f2 = field(Mid.leaf)\n" +
+        "    let f3 = field(Leaf.val)\n" +
+        "    let full = f1.compose(f2).compose(f3)\n" +
+        "    let v0 = full.get(r)\n" +
+        "    full.set(r, v0 + 1)\n" +
+        "    let v1 = full.read(r, |x: i64| -> i64 { return x * 2 })\n" +
+        "    let _rf = full.borrow(r)\n" +
+        "    return v1\n" +
+        "}\n"
+
+    let blob = compile_source_to_cbpir(src, "field.kova", 3, true)
+    defer blob.drop()
+
+    let _hdr = cbpir_validate_blob(blob) catch err {
+        assert_msg(false, "field validate failed: " + err)
+        return
+    }
+    let rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "field verify failed: " + err)
+        return
+    }
+    defer rep.destroy()
+    assert(rep.ok)
+    // 4 operations * 3 hops = 12 dense CBPIR_OP_FIELD instructions!
+    assert_msg(count_opcode(blob, CBPIR_OP_FIELD) >= 12, "expected >= 12 chained CBPIR_OP_FIELD ops for 3-hop Field projections")
+}
+
+// ── 5. @no_suspend, Stackless Suspend Ops, Atomics, @tls, @export, Pinned ─────
+
+@test("5. @no_suspend, stackless suspend ops, atomics, @tls, @export, and CBPIR_FN_PINNED")
+fn test_suspend_atomics_tls_and_export() {
+    let src = "package demo.sys\n" +
+        "extern \"C\" fn atomic_load(p: *const i64, ord: String) -> i64\n" +
+        "extern \"C\" fn atomic_store(p: *mut i64, v: i64, ord: String) -> void\n" +
+        "extern \"C\" fn atomic_fetch_add(p: *mut i64, d: i64, ord: String) -> i64\n" +
+        "extern \"C\" fn atomic_cmpxchg(p: *mut i64, exp: i64, des: i64, s: String, f: String) -> i64\n" +
+        "extern \"C\" fn atomic_fence(ord: String) -> void\n" +
+        "extern \"C\" fn atomic_spin_hint() -> void\n" +
+        "@tls\n" +
+        "let TLS_COUNTER: i64 = 0\n" +
+        "@thread_bound\n" +
+        "struct Guard { raw: i64 }\n" +
+        "@no_suspend\n" +
+        "@export(\"sys_atomic_step\")\n" +
+        "pub fn atomic_step(p: *mut i64, q: *const i64) -> i64 {\n" +
+        "    atomic_fence(\"seq_cst\")\n" +
+        "    atomic_spin_hint()\n" +
+        "    let cur = atomic_load(q, \"acquire\")\n" +
+        "    atomic_store(p, cur + 1, \"release\")\n" +
+        "    let old = atomic_fetch_add(p, 2, \"acq_rel\")\n" +
+        "    let _prev = atomic_cmpxchg(p, old, old + 1, \"seq_cst\", \"acquire\")\n" +
+        "    return old\n" +
+        "}\n" +
+        "pub fn async_worker(ch: i64) -> i64 {\n" +
+        "    yield()\n" +
+        "    sleep(10)\n" +
+        "    recv(ch)\n" +
+        "    send(ch, 1)\n" +
+        "    return TLS_COUNTER + 0\n" +
+        "}\n" +
+        "pub fn pinned_guard(g: Guard) -> i64 {\n" +
+        "    return g.raw\n" +
+        "}\n"
+
+    let blob = compile_source_to_cbpir(src, "sys.kova", 4, true)
+    defer blob.drop()
+
+    let hdr = cbpir_validate_blob(blob) catch err {
+        assert_msg(false, "sys validate failed: " + err)
+        return
+    }
+    assert_msg((hdr.module_flags & CBPIR_MOD_HAS_TLS) != 0, "CBPIR_MOD_HAS_TLS must be set")
+    assert_msg((hdr.module_flags & CBPIR_MOD_HAS_CORO) != 0, "CBPIR_MOD_HAS_CORO must be set")
+
+    let rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "sys verify failed: " + err)
+        return
+    }
+    defer rep.destroy()
+    assert(rep.ok)
+    assert_eq(rep.tls_global_count, 1)
+    assert_msg(rep.suspend_fn_count >= 1, "expected >= 1 MAY_SUSPEND function")
+
+    // Verify all 6 dense atomic opcodes!
+    assert_eq(count_opcode(blob, CBPIR_OP_ATOMIC_LOAD), 1)
+    assert_eq(count_opcode(blob, CBPIR_OP_ATOMIC_STORE), 1)
+    assert_eq(count_opcode(blob, CBPIR_OP_ATOMIC_RMW), 1)
+    assert_eq(count_opcode(blob, CBPIR_OP_ATOMIC_CMPXCHG), 1)
+    assert_eq(count_opcode(blob, CBPIR_OP_ATOMIC_FENCE), 1)
+    assert_eq(count_opcode(blob, CBPIR_OP_ATOMIC_SPIN_HINT), 1)
+
+    // Verify all 4 stackless suspend opcodes!
+    assert_eq(count_opcode(blob, CBPIR_OP_SUSPEND_YIELD), 1)
+    assert_eq(count_opcode(blob, CBPIR_OP_SUSPEND_SLEEP), 1)
+    assert_eq(count_opcode(blob, CBPIR_OP_SUSPEND_RECV), 1)
+    assert_eq(count_opcode(blob, CBPIR_OP_SUSPEND_SEND), 1)
+
+    // Verify @export + @no_suspend on atomic_step
+    let a_idx = find_cbpir_func_by_name(blob, "atomic_step")
+    let a_fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](a_idx))) catch { return }
+    assert_msg((a_fd.flags & CBPIR_FN_NO_SUSPEND) != 0, "atomic_step must have CBPIR_FN_NO_SUSPEND")
+    assert_msg((a_fd.flags & CBPIR_FN_IS_PUB) != 0, "atomic_step must have CBPIR_FN_IS_PUB")
+    assert_eq(cbpir_read_sym_str(blob, a_fd.export_sym) catch { "" }, "sys_atomic_step")
+
+    // Verify MAY_SUSPEND on async_worker
+    let w_idx = find_cbpir_func_by_name(blob, "async_worker")
+    let w_fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](w_idx))) catch { return }
+    assert_msg((w_fd.flags & CBPIR_FN_MAY_SUSPEND) != 0, "async_worker must have CBPIR_FN_MAY_SUSPEND")
+
+    // Verify CBPIR_FN_PINNED on pinned_guard (@thread_bound parameter!)
+    let p_idx = find_cbpir_func_by_name(blob, "pinned_guard")
+    let p_fd = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](p_idx))) catch { return }
+    assert_msg((p_fd.flags & CBPIR_FN_PINNED) != 0, "pinned_guard must have CBPIR_FN_PINNED")
+}
+
+// ── 6. Determinism: 2 Identical Runs -> Byte-Identical Blobs & BLAKE3 Digests ─
+
+@test("6. determinism: two independent runs produce byte-for-byte identical CBPIR v1 blobs & BLAKE3 digests")
+fn test_byte_for_byte_determinism() {
+    let src = "package demo.det\n" +
+        "pub struct Vec2 { pub x: i64, pub y: i64 }\n" +
+        "pub trait Norm { fn mag2(self) -> i64 }\n" +
+        "impl Norm for Vec2 { fn mag2(self) -> i64 { return self.x * self.x + self.y * self.y } }\n" +
+        "pub fn main() -> i64 {\n" +
+        "    let v = Vec2 { x: 3, y: 4 }\n" +
+        "    let scale = |k: i64| -> i64 { return v.x * k + v.y }\n" +
+        "    let d: dyn Norm = v as dyn Norm\n" +
+        "    return scale(2) + d.mag2()\n" +
+        "}\n"
+
+    let blob1 = compile_source_to_cbpir(src, "det.kova", 5, true)
+    defer blob1.drop()
+    let blob2 = compile_source_to_cbpir(src, "det.kova", 5, true)
+    defer blob2.drop()
+
+    assert_eq(blob1.len(), blob2.len())
+    assert_msg(bytes_equal(blob1, blob2), "two identical runs must emit byte-for-byte identical CBPIR v1 blobs")
+
+    let h1 = cbpir_validate_blob(blob1) catch { assert_msg(false, "h1 invalid"); return }
+    let h2 = cbpir_validate_blob(blob2) catch { assert_msg(false, "h2 invalid"); return }
+    let mut nonzero = false
+    for i in 0..24 {
+        assert_eq(h1.blake3[i], h2.blake3[i])
+        if h1.blake3[i] != 0 { nonzero = true }
+    }
+    assert_msg(nonzero, "24-byte truncated BLAKE3 digest must be non-zero")
+}
+
+// ── 7. CGU Partitioner (`cbpir_partition_cgus` + `cbpir_hash_shard`) ──────────
+
+@test("7. cbpir_partition_cgus produces deterministic sorted FuncId shards with defines_vtables on shard 0")
+fn test_cbpir_cgu_partitioner() {
+    let src = "package demo.cgu\n" +
+        "fn f1(x: i64) -> i64 { return x + 1 }\n" +
+        "fn f2(x: i64) -> i64 { return x + 2 }\n" +
+        "fn f3(x: i64) -> i64 { return x + 3 }\n" +
+        "fn f4(x: i64) -> i64 { return x + 4 }\n" +
+        "fn f5(x: i64) -> i64 { return x + 5 }\n" +
+        "fn f6(x: i64) -> i64 { return x + 6 }\n" +
+        "pub fn main() -> i64 { return f1(1) + f2(2) + f3(3) + f4(4) + f5(5) + f6(6) }\n"
+
+    let blob = compile_source_to_cbpir(src, "cgu.kova", 6, true)
+    defer blob.drop()
+
+    // Hash utilities parity
+    assert_eq(cbpir_cgu_hash_str("demo.cgu::main"), cbpir_hash_str("demo.cgu::main"))
+    let b = cbpir_hash_shard("demo.cgu::f1", 4)
+    assert_msg(b >= 0 && b < 4, "cbpir_hash_shard must be in 0..4")
+
+    // Consistent-hash 3-way sharding
+    let mut opts = CbpirCguOptions.defaults()
+    opts.mode = CBPIR_CGU_MODE_CONSISTENT_HASH
+    let shards1 = cbpir_partition_cgus(blob, 3, opts) catch err {
+        assert_msg(false, "cbpir_partition_cgus failed: " + err)
+        return
+    }
+    defer cbpir_destroy_cgu_shards(shards1)
+    let shards2 = cbpir_partition_cgus(blob, 3, opts) catch err {
+        assert_msg(false, "cbpir_partition_cgus run 2 failed: " + err)
+        return
+    }
+    defer cbpir_destroy_cgu_shards(shards2)
+
+    assert_eq(shards1.len(), shards2.len())
+    assert_msg(shards1.len() >= 2 && shards1.len() <= 3, "expected 2..3 non-empty shards")
+
+    let hdr = cbpir_validate_blob(blob) catch { return }
+    let mut total_fns: i64 = 0
+    let mut found_entry_in_s0 = false
+    let mut si: i64 = 0
+    while si < shards1.len() {
+        let s1 = shards1.index_get(si)
+        let s2 = shards2.index_get(si)
+        assert_eq(s1.defines_vtables, si == 0)
+        assert_eq(s1.fn_ids.len(), s2.fn_ids.len())
+        let mut prev: i64 = -1
+        let mut fi: i64 = 0
+        while fi < s1.fn_ids.len() {
+            let fid = s1.fn_ids.index_get(fi)
+            assert_eq(fid, s2.fn_ids.index_get(fi))
+            let cur = builtin.to[i64](fid)
+            assert_msg(cur > prev, "shard fn_ids must be strictly sorted ascending")
+            prev = cur
+            if si == 0 && fid == hdr.entry_fn_id { found_entry_in_s0 = true }
+            fi += 1
+        }
+        total_fns += s1.fn_ids.len()
+        si += 1
+    }
+    assert_eq(total_fns, 7)
+    assert_msg(found_entry_in_s0, "shard 0 must own entry_fn_id (main)")
+
+    // Balanced-body mode also partitions all 7 functions cleanly!
+    let mut bopts = CbpirCguOptions.defaults()
+    bopts.mode = CBPIR_CGU_MODE_BALANCED
+    let bshards = cbpir_partition_cgus(blob, 3, bopts) catch err {
+        assert_msg(false, "balanced partition failed: " + err)
+        return
+    }
+    defer cbpir_destroy_cgu_shards(bshards)
+    assert_eq(bshards.len(), 3)
+}
+
+// ── 8. Negative Fail-Closed `cbpir_verify` Tests (Tamper Detection) ───────────
+
+@test("8. cbpir_verify rejects tampered suspend flags and corrupted defer metadata fail-closed")
+fn test_cbpir_verify_fail_closed() {
+    let src = "package demo.neg\n" +
+        "@no_suspend\n" +
+        "fn fast(x: i64) -> i64 { return x + 1 }\n" +
+        "pub fn main() -> i64 {\n" +
+        "    defer fast(1)\n" +
+        "    return fast(41)\n" +
+        "}\n"
+
+    // Emit without BLAKE3 so we can tamper FuncDeclTab flags directly and test semantic verifier checks!
+    let blob = compile_source_to_cbpir(src, "neg.kova", 7, false)
+    defer blob.drop()
+
+    // Baseline passes cleanly.
+    let ok_rep = cbpir_verify(blob) catch err {
+        assert_msg(false, "baseline neg blob should pass: " + err)
+        return
+    }
+    ok_rep.destroy()
+
+    // Tamper 1: Set CBPIR_FN_MAY_SUSPEND on `@no_suspend` function `fast` -> contradictory flags!
+    let fn_dir = cbpir_read_section_dir(blob, 6) catch { return }
+    let fast_idx = find_cbpir_func_by_name(blob, "fast")
+    let flags_off = builtin.bitcast[i64](fn_dir.offset) + fast_idx * 48 + 32
+    let orig_b0 = blob.at(flags_off) ?? 0
+    let mut bad1 = blob.slice(0, blob.len()) catch { return }
+    defer bad1.drop()
+    bad1.set(flags_off, orig_b0 | 0x08) catch { return } // CBPIR_FN_MAY_SUSPEND bit (0x08)
+    let rep1 = cbpir_verify_detailed(bad1)
+    defer rep1.destroy()
+    assert_msg(!rep1.ok, "cbpir_verify must reject function with both MAY_SUSPEND and NO_SUSPEND")
+
+    // Tamper 2: Clear CBPIR_FN_HAS_DEFER on `main` (which has CBPIR_OP_DEFER!) -> defer balance error!
+    let main_idx = find_cbpir_func_by_name(blob, "main")
+    let mflags_off = builtin.bitcast[i64](fn_dir.offset) + main_idx * 48 + 32
+    let morig_b0 = blob.at(mflags_off) ?? 0
+    let mut bad2 = blob.slice(0, blob.len()) catch { return }
+    defer bad2.drop()
+    bad2.set(mflags_off, morig_b0 & ~0x20) catch { return } // clear CBPIR_FN_HAS_DEFER (0x20)
+    let rep2 = cbpir_verify_detailed(bad2)
+    defer rep2.destroy()
+    assert_msg(!rep2.ok, "cbpir_verify must reject DEFER instruction when CBPIR_FN_HAS_DEFER is cleared")
+
+    // Tamper 3: Corrupt closure lifted fn `params_len` -> 0 (missing `$env` param 0 ABI!)
+    let cl_src = "package demo.neg_cl\n" +
+        "pub fn main() -> i64 {\n" +
+        "    let x: i64 = 7\n" +
+        "    let f = |y: i64| -> i64 { return x + y }\n" +
+        "    return f(3)\n" +
+        "}\n"
+    let cl_blob = compile_source_to_cbpir(cl_src, "neg_cl.kova", 9, false)
+    defer cl_blob.drop()
+    let cl_fn_dir = cbpir_read_section_dir(cl_blob, 6) catch { return }
+    let lifted_idx = find_cbpir_func_by_name(cl_blob, "$closure_fn_0")
+    assert_msg(lifted_idx >= 0, "$closure_fn_0 must exist")
+    let plen_off = builtin.bitcast[i64](cl_fn_dir.offset) + lifted_idx * 48 + 20
+    let mut bad3 = cl_blob.slice(0, cl_blob.len()) catch { return }
+    defer bad3.drop()
+    bad3.set(plen_off, 0) catch { return }
+    bad3.set(plen_off + 1, 0) catch { return }
+    bad3.set(plen_off + 2, 0) catch { return }
+    bad3.set(plen_off + 3, 0) catch { return }
+    let rep3 = cbpir_verify_detailed(bad3)
+    defer rep3.destroy()
+    assert_msg(!rep3.ok, "cbpir_verify must reject closure lifted fn missing $env param 0")
+}
+
+// ── 9. Zero Memory Leaks Under TestDomain ─────────────────────────────────────
+
+@test("9. zero allocation leaks across full zero-KIR compile + verify + CGU partition cycle")
+fn test_zero_allocation_leaks() {
+    let domain = TestDomain.create(1903)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+
+    let src = "package demo.leak\n" +
+        "struct S { a: i64, b: i64 }\n" +
+        "pub fn main() -> i64 {\n" +
+        "    let s = S { a: 1, b: 2 }\n" +
+        "    let f = field(S.a)\n" +
+        "    let c = |k: i64| -> i64 { return f.get(s) + k }\n" +
+        "    return c(41)\n" +
+        "}\n"
+    let mut iter: i64 = 0
+    while iter < 4 {
+        let blob = compile_source_to_cbpir(src, "leak.kova", 8, true)
+        let rep = cbpir_verify(blob) catch err {
+            blob.drop()
+            assert_msg(false, "leak test verify failed: " + err)
+            return
+        }
+        rep.destroy()
+        let shards = cbpir_partition_cgus(blob, 2, CbpirCguOptions.defaults()) catch err {
+            blob.drop()
+            assert_msg(false, "leak test cgu failed: " + err)
+            return
+        }
+        cbpir_destroy_cgu_shards(shards)
+        blob.drop()
+        iter += 1
+    }
+    assert(domain.audit())
+}

@@ -1,0 +1,622 @@
+//! Fast, zero-copy binary verifier directly over CBPIR v1 tables.
+//! Standalone binary table verifier with zero legacy text-IR dependency.
+//! Verifies:
+//! 1. Header, section directory, alignment, and optional BLAKE3 digest (`cbpir_validate_blob`)
+//! 2. TypeTab / FieldTab / VariantTab / GlobalTab / ConstTab / FileTab / SpanScopeTab index validity
+//! 3. FuncDeclTab <-> PodTab <-> BlockTab <-> InstTab <-> ExtraU32Tab integrity
+//! 4. Closure env ABI (`CBPIR_OP_CLOSURE` -> lifted fn with `$env` pointer first param)
+//! 5. Cleanup / defer balance (`CBPIR_OP_DEFER`, block cleanups, `CBPIR_FN_HAS_DEFER`, no entry self-defer)
+//! 6. Suspend-effect consistency (`CBPIR_OP_SUSPEND_*`, `SELECT_WAIT`, `MAY_SUSPEND` vs `NO_SUSPEND`, direct call graph, `CBPIR_MOD_HAS_CORO`)
+package stage1.pir.cbpir_verify
+
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND,
+    CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
+    CBPIR_IF_AUX_A, CBPIR_IF_HAS_CLEANUPS,
+    CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
+    CBPIR_NONE,
+    CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
+    CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_FN_ADDR, CBPIR_OP_IF_EXPR,
+    CBPIR_OP_INVOKE, CBPIR_OP_MAKE_DYN, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
+    CBPIR_OP_SELECT_WAIT, CBPIR_OP_SIZEOF, CBPIR_OP_ALIGNOF,
+    CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND,
+    CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH,
+    CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM,
+    CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR, CBPIR_TY_OPT, CBPIR_TY_PTR,
+    CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_SLICE,
+    CBPIR_TY_SLICE_MUT, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
+    cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_file,
+    cbpir_read_func, cbpir_read_global, cbpir_read_inst, cbpir_read_pod,
+    cbpir_read_section_dir, cbpir_read_type, cbpir_validate_blob,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+pub struct CbpirVerifyReport {
+    pub ok: bool,
+    pub func_count: i64,
+    pub pod_count: i64,
+    pub block_count: i64,
+    pub inst_count: i64,
+    pub closure_count: i64,
+    pub vtable_count: i64,
+    pub tls_global_count: i64,
+    pub suspend_fn_count: i64,
+    pub defer_fn_count: i64,
+    pub errors: DomainVec[String],
+}
+
+impl CbpirVerifyReport {
+    pub fn empty() -> CbpirVerifyReport {
+        return CbpirVerifyReport {
+            ok: true,
+            func_count: 0,
+            pod_count: 0,
+            block_count: 0,
+            inst_count: 0,
+            closure_count: 0,
+            vtable_count: 0,
+            tls_global_count: 0,
+            suspend_fn_count: 0,
+            defer_fn_count: 0,
+            errors: DomainVec[String].with_capacity(4),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.errors.drop()
+    }
+}
+
+fn ver_u32(v: i64) -> u32 {
+    return builtin.truncate[u32](builtin.bitcast[u64](v))
+}
+
+fn ver_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+fn ver_u64_to_i64(v: u64) -> i64 {
+    return builtin.bitcast[i64](v)
+}
+
+fn ver_read_field_row(blob: DomainBytes, field_dir_off: i64, field_count: i64, idx: i64) -> Result[(u32, u32), String] {
+    if idx < 0 || idx >= field_count {
+        return Err("cbpir_verify: FieldTab index out of bounds")
+    }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    let at = field_dir_off + idx * 16
+    let mut name_sym: u64 = 0
+    let mut type_id: u64 = 0
+    let mut k: i64 = 0
+    while k < 4 {
+        let b0 = unsafe { ptr_load[u8](base, at + k) }
+        let b1 = unsafe { ptr_load[u8](base, at + 4 + k) }
+        name_sym = name_sym | (builtin.to[u64](b0) << builtin.bitcast[u64](k * 8))
+        type_id = type_id | (builtin.to[u64](b1) << builtin.bitcast[u64](k * 8))
+        k += 1
+    }
+    return Ok((builtin.truncate[u32](name_sym), builtin.truncate[u32](type_id)))
+}
+
+fn ver_read_variant_row(blob: DomainBytes, var_dir_off: i64, var_count: i64, idx: i64) -> Result[(u32, u32, u32), String] {
+    if idx < 0 || idx >= var_count {
+        return Err("cbpir_verify: VariantTab index out of bounds")
+    }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(blob.as_mut_ptr())) }
+    let at = var_dir_off + idx * 16
+    let mut name_sym: u64 = 0
+    let mut pstart: u64 = 0
+    let mut plen: u64 = 0
+    let mut k: i64 = 0
+    while k < 4 {
+        let b0 = unsafe { ptr_load[u8](base, at + k) }
+        let b1 = unsafe { ptr_load[u8](base, at + 4 + k) }
+        let b2 = unsafe { ptr_load[u8](base, at + 8 + k) }
+        name_sym = name_sym | (builtin.to[u64](b0) << builtin.bitcast[u64](k * 8))
+        pstart = pstart | (builtin.to[u64](b1) << builtin.bitcast[u64](k * 8))
+        plen = plen | (builtin.to[u64](b2) << builtin.bitcast[u64](k * 8))
+        k += 1
+    }
+    return Ok((builtin.truncate[u32](name_sym), builtin.truncate[u32](pstart), builtin.truncate[u32](plen)))
+}
+
+fn ver_add_err(mut rep: CbpirVerifyReport, msg: String) -> CbpirVerifyReport {
+    rep.ok = false
+    rep.errors.push(msg)
+    return rep
+}
+
+fn ver_is_suspend_op(op: u16) -> bool {
+    return op == CBPIR_OP_SUSPEND_YIELD || op == CBPIR_OP_SUSPEND_SLEEP ||
+        op == CBPIR_OP_SUSPEND_RECV || op == CBPIR_OP_SUSPEND_SEND ||
+        op == CBPIR_OP_SUSPEND_CHUNK || op == CBPIR_OP_SELECT_WAIT
+}
+
+pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
+    let mut rep = CbpirVerifyReport.empty()
+    let hdr = cbpir_validate_blob(blob) catch err {
+        return ver_add_err(rep, err)
+    }
+
+    // Read all 14 section directories once.
+    let sym_dir = cbpir_read_section_dir(blob, 1) catch err { return ver_add_err(rep, err) }
+    let ty_dir = cbpir_read_section_dir(blob, 2) catch err { return ver_add_err(rep, err) }
+    let fld_dir = cbpir_read_section_dir(blob, 3) catch err { return ver_add_err(rep, err) }
+    let var_dir = cbpir_read_section_dir(blob, 4) catch err { return ver_add_err(rep, err) }
+    let glb_dir = cbpir_read_section_dir(blob, 5) catch err { return ver_add_err(rep, err) }
+    let fn_dir = cbpir_read_section_dir(blob, 6) catch err { return ver_add_err(rep, err) }
+    let pod_dir = cbpir_read_section_dir(blob, 7) catch err { return ver_add_err(rep, err) }
+    let blk_dir = cbpir_read_section_dir(blob, 8) catch err { return ver_add_err(rep, err) }
+    let ins_dir = cbpir_read_section_dir(blob, 9) catch err { return ver_add_err(rep, err) }
+    let ext_dir = cbpir_read_section_dir(blob, 10) catch err { return ver_add_err(rep, err) }
+    let cst_dir = cbpir_read_section_dir(blob, 11) catch err { return ver_add_err(rep, err) }
+    let spn_dir = cbpir_read_section_dir(blob, 12) catch err { return ver_add_err(rep, err) }
+    let fil_dir = cbpir_read_section_dir(blob, 13) catch err { return ver_add_err(rep, err) }
+
+    let sym_count = ver_u64_to_i64(sym_dir.count)
+    let ty_count = ver_u64_to_i64(ty_dir.count)
+    let fld_count = ver_u64_to_i64(fld_dir.count)
+    let fld_off = ver_u64_to_i64(fld_dir.offset)
+    let var_count = ver_u64_to_i64(var_dir.count)
+    let var_off = ver_u64_to_i64(var_dir.offset)
+    let glb_count = ver_u64_to_i64(glb_dir.count)
+    let fn_count = ver_u64_to_i64(fn_dir.count)
+    let pod_count = ver_u64_to_i64(pod_dir.count)
+    let blk_count = ver_u64_to_i64(blk_dir.count)
+    let ins_count = ver_u64_to_i64(ins_dir.count)
+    let ext_count = ver_u64_to_i64(ext_dir.count)
+    let cst_count = ver_u64_to_i64(cst_dir.count)
+    let spn_count = ver_u64_to_i64(spn_dir.count)
+    let fil_count = ver_u64_to_i64(fil_dir.count)
+
+    rep.func_count = fn_count
+    rep.pod_count = pod_count
+    rep.block_count = blk_count
+    rep.inst_count = ins_count
+
+    // 1. Validate TypeTab internal references.
+    let mut i: i64 = 0
+    while i < ty_count {
+        let t = cbpir_read_type(blob, ver_u32(i)) catch err {
+            rep = ver_add_err(rep, err)
+            i += 1
+            continue
+        }
+        if t.name_sym != CBPIR_NONE && ver_i64(t.name_sym) >= sym_count {
+            rep = ver_add_err(rep, "cbpir_verify: type " + fmt_i64(i) + " name_sym out of range")
+        }
+        if t.pkg_fp_sym != CBPIR_NONE && ver_i64(t.pkg_fp_sym) >= sym_count {
+            rep = ver_add_err(rep, "cbpir_verify: type " + fmt_i64(i) + " pkg_fp_sym out of range")
+        }
+        if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_PTR || t.kind == CBPIR_TY_PTR_MUT ||
+           t.kind == CBPIR_TY_REF || t.kind == CBPIR_TY_SLICE || t.kind == CBPIR_TY_SLICE_MUT {
+            if t.first == CBPIR_NONE || ver_i64(t.first) >= ty_count {
+                rep = ver_add_err(rep, "cbpir_verify: unary type " + fmt_i64(i) + " first TypeId out of range")
+            }
+        } else if t.kind == CBPIR_TY_RES {
+            if t.first == CBPIR_NONE || ver_i64(t.first) >= ty_count ||
+               t.second == CBPIR_NONE || ver_i64(t.second) >= ty_count {
+                rep = ver_add_err(rep, "cbpir_verify: Result type " + fmt_i64(i) + " operand TypeId out of range")
+            }
+        } else if t.kind == CBPIR_TY_ARRAY {
+            if t.first == CBPIR_NONE || ver_i64(t.first) >= ty_count {
+                rep = ver_add_err(rep, "cbpir_verify: array type " + fmt_i64(i) + " element TypeId out of range")
+            }
+            if t.second != CBPIR_NONE && ver_i64(t.second) >= cst_count {
+                rep = ver_add_err(rep, "cbpir_verify: array type " + fmt_i64(i) + " length ConstId out of range")
+            }
+        } else if t.kind == CBPIR_TY_STRUCT {
+            let fs = ver_i64(t.extra_start)
+            let fl = ver_i64(t.extra_len)
+            if fs + fl > fld_count {
+                rep = ver_add_err(rep, "cbpir_verify: struct type " + fmt_i64(i) + " FieldTab slice out of range")
+            }
+        } else if t.kind == CBPIR_TY_ENUM || t.kind == CBPIR_TY_TRAIT {
+            let vs = ver_i64(t.extra_start)
+            let vl = ver_i64(t.extra_len)
+            if vs + vl > var_count {
+                rep = ver_add_err(rep, "cbpir_verify: enum/trait type " + fmt_i64(i) + " VariantTab slice out of range")
+            }
+        } else if t.kind == CBPIR_TY_ERRUNION || t.kind == CBPIR_TY_FNPTR || t.kind == CBPIR_TY_CLOSURE {
+            if (t.kind == CBPIR_TY_FNPTR || t.kind == CBPIR_TY_CLOSURE) &&
+               t.first != CBPIR_NONE && ver_i64(t.first) >= ty_count {
+                rep = ver_add_err(rep, "cbpir_verify: callable type " + fmt_i64(i) + " return TypeId out of range")
+            }
+            let es = ver_i64(t.extra_start)
+            let el = ver_i64(t.extra_len)
+            if es + el > ext_count {
+                rep = ver_add_err(rep, "cbpir_verify: composite type " + fmt_i64(i) + " ExtraU32Tab slice out of range")
+            } else {
+                let mut k: i64 = 0
+                while k < el {
+                    let mid = cbpir_read_extra_u32(blob, ver_u32(es + k)) catch { CBPIR_NONE }
+                    if mid != CBPIR_NONE && ver_i64(mid) >= ty_count {
+                        rep = ver_add_err(rep, "cbpir_verify: composite type " + fmt_i64(i) + " member TypeId out of range")
+                    }
+                    k += 1
+                }
+            }
+        } else if t.kind == CBPIR_TY_DYN {
+            if t.second != CBPIR_NONE && ver_i64(t.second) >= ty_count {
+                rep = ver_add_err(rep, "cbpir_verify: dyn type " + fmt_i64(i) + " trait TypeId out of range")
+            }
+        }
+        i += 1
+    }
+
+    // 2. Validate FieldTab & VariantTab entries.
+    i = 0
+    while i < fld_count {
+        let frow = ver_read_field_row(blob, fld_off, fld_count, i) catch err {
+            rep = ver_add_err(rep, err)
+            i += 1
+            continue
+        }
+        if frow.0 != CBPIR_NONE && ver_i64(frow.0) >= sym_count {
+            rep = ver_add_err(rep, "cbpir_verify: field " + fmt_i64(i) + " name_sym out of range")
+        }
+        if frow.1 != CBPIR_NONE && ver_i64(frow.1) >= ty_count {
+            rep = ver_add_err(rep, "cbpir_verify: field " + fmt_i64(i) + " type_id out of range")
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < var_count {
+        let vrow = ver_read_variant_row(blob, var_off, var_count, i) catch err {
+            rep = ver_add_err(rep, err)
+            i += 1
+            continue
+        }
+        if vrow.0 != CBPIR_NONE && ver_i64(vrow.0) >= sym_count {
+            rep = ver_add_err(rep, "cbpir_verify: variant " + fmt_i64(i) + " name_sym out of range")
+        }
+        if ver_i64(vrow.1) + ver_i64(vrow.2) > fld_count {
+            rep = ver_add_err(rep, "cbpir_verify: variant " + fmt_i64(i) + " params out of FieldTab bounds")
+        }
+        i += 1
+    }
+
+    // 3. Validate ConstTab & FileTab.
+    i = 0
+    while i < cst_count {
+        let c = cbpir_read_const(blob, ver_u32(i)) catch err {
+            rep = ver_add_err(rep, err)
+            i += 1
+            continue
+        }
+        if c.type_id != CBPIR_NONE && ver_i64(c.type_id) >= ty_count {
+            rep = ver_add_err(rep, "cbpir_verify: const " + fmt_i64(i) + " type_id out of range")
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < fil_count {
+        let fl = cbpir_read_file(blob, ver_u32(i)) catch err {
+            rep = ver_add_err(rep, err)
+            i += 1
+            continue
+        }
+        if fl.path_sym != CBPIR_NONE && ver_i64(fl.path_sym) >= sym_count {
+            rep = ver_add_err(rep, "cbpir_verify: file " + fmt_i64(i) + " path_sym out of range")
+        }
+        i += 1
+    }
+
+    // 4. Validate GlobalTab (VTables + TLS consistency).
+    let mut saw_tls = false
+    i = 0
+    while i < glb_count {
+        let g = cbpir_read_global(blob, ver_u32(i)) catch err {
+            rep = ver_add_err(rep, err)
+            i += 1
+            continue
+        }
+        if g.name_sym != CBPIR_NONE && ver_i64(g.name_sym) >= sym_count {
+            rep = ver_add_err(rep, "cbpir_verify: global " + fmt_i64(i) + " name_sym out of range")
+        }
+        if g.target_sym != CBPIR_NONE && ver_i64(g.target_sym) >= sym_count {
+            rep = ver_add_err(rep, "cbpir_verify: global " + fmt_i64(i) + " target_sym out of range")
+        }
+        if g.type_id != CBPIR_NONE && ver_i64(g.type_id) >= ty_count {
+            rep = ver_add_err(rep, "cbpir_verify: global " + fmt_i64(i) + " type_id out of range")
+        }
+        if ver_i64(g.extra_start) + ver_i64(g.extra_len) > ext_count {
+            rep = ver_add_err(rep, "cbpir_verify: global " + fmt_i64(i) + " ExtraU32Tab slice out of range")
+        } else if g.kind == CBPIR_GLOBAL_VTABLE {
+            rep.vtable_count += 1
+            let mut k: i64 = 0
+            while k < ver_i64(g.extra_len) {
+                let mfid = cbpir_read_extra_u32(blob, ver_u32(ver_i64(g.extra_start) + k)) catch { CBPIR_NONE }
+                if mfid != CBPIR_NONE && ver_i64(mfid) >= fn_count {
+                    rep = ver_add_err(rep, "cbpir_verify: vtable global " + fmt_i64(i) + " method FuncId out of range")
+                }
+                k += 1
+            }
+        } else if g.kind == CBPIR_GLOBAL_TLS {
+            saw_tls = true
+            rep.tls_global_count += 1
+        }
+        i += 1
+    }
+    if saw_tls && (hdr.module_flags & CBPIR_MOD_HAS_TLS) == 0 {
+        rep = ver_add_err(rep, "cbpir_verify: TLS global present but CBPIR_MOD_HAS_TLS is clear")
+    }
+
+    // 5. Validate FuncDeclTab (flags, suspend invariants, param/ret types, pod back-reference).
+    let fn_flags_cache = DomainVec[u32].with_capacity(fn_count + 1)
+    defer fn_flags_cache.drop()
+    let mut any_suspend_fn = false
+    i = 0
+    while i < fn_count {
+        let fd = cbpir_read_func(blob, ver_u32(i)) catch err {
+            rep = ver_add_err(rep, err)
+            fn_flags_cache.push(0)
+            i += 1
+            continue
+        }
+        fn_flags_cache.push(fd.flags)
+        if ver_i64(fd.name_sym) >= sym_count || ver_i64(fd.link_sym) >= sym_count {
+            rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " name/link sym out of range")
+        }
+        if fd.export_sym != CBPIR_NONE && ver_i64(fd.export_sym) >= sym_count {
+            rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " export_sym out of range")
+        }
+        if fd.ret_type != CBPIR_NONE && ver_i64(fd.ret_type) >= ty_count {
+            rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " ret_type out of range")
+        }
+        if fd.decl_span != CBPIR_NONE && ver_i64(fd.decl_span) >= spn_count {
+            rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " decl_span out of range")
+        }
+        if fd.tls_dtor_fn != CBPIR_NONE && ver_i64(fd.tls_dtor_fn) >= fn_count {
+            rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " tls_dtor_fn out of range")
+        }
+        let may_susp = (fd.flags & CBPIR_FN_MAY_SUSPEND) != 0
+        let no_susp = (fd.flags & CBPIR_FN_NO_SUSPEND) != 0
+        if may_susp && no_susp {
+            rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " has contradictory MAY_SUSPEND and NO_SUSPEND flags")
+        }
+        if may_susp {
+            any_suspend_fn = true
+            rep.suspend_fn_count += 1
+        }
+        if (fd.flags & CBPIR_FN_HAS_DEFER) != 0 {
+            rep.defer_fn_count += 1
+        }
+        if fd.pod_index != CBPIR_NONE {
+            let pod = cbpir_read_pod(blob, fd.pod_index) catch err {
+                rep = ver_add_err(rep, err)
+                i += 1
+                continue
+            }
+            if ver_i64(pod.fn_id) != i {
+                rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " pod_index back-reference mismatch")
+            }
+        }
+        i += 1
+    }
+    if any_suspend_fn && (hdr.module_flags & CBPIR_MOD_HAS_CORO) == 0 {
+        rep = ver_add_err(rep, "cbpir_verify: MAY_SUSPEND function present but CBPIR_MOD_HAS_CORO is clear")
+    }
+
+    // 6. Validate every Pod: blocks, instructions, closure env ABI, defer/cleanup balance, suspend consistency.
+    let mut pi: i64 = 0
+    while pi < pod_count {
+        let pod = cbpir_read_pod(blob, ver_u32(pi)) catch err {
+            rep = ver_add_err(rep, err)
+            pi += 1
+            continue
+        }
+        let owner_fn_id = ver_i64(pod.fn_id)
+        let owner_flags = if owner_fn_id >= 0 && owner_fn_id < fn_flags_cache.len() {
+            fn_flags_cache.index_get(owner_fn_id)
+        } else { 0 }
+        let owner_may_susp = (owner_flags & CBPIR_FN_MAY_SUSPEND) != 0
+        let owner_no_susp = (owner_flags & CBPIR_FN_NO_SUSPEND) != 0
+        let owner_has_defer = (owner_flags & CBPIR_FN_HAS_DEFER) != 0
+
+        let p_blocks_start = ver_i64(pod.blocks_start)
+        let p_blocks_len = ver_i64(pod.blocks_len)
+        let p_insts_start = ver_i64(pod.insts_start)
+        let p_insts_len = ver_i64(pod.insts_len)
+
+        if p_blocks_len > 0 && ver_i64(pod.entry_block) >= p_blocks_len {
+            rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " entry_block out of range")
+        }
+
+        // Validate every block in this pod.
+        let mut bi: i64 = 0
+        while bi < p_blocks_len {
+            let blk = cbpir_read_block(blob, ver_u32(p_blocks_start + bi)) catch err {
+                rep = ver_add_err(rep, err)
+                bi += 1
+                continue
+            }
+            if blk.tail_inst != CBPIR_NONE && ver_i64(blk.tail_inst) >= p_insts_len {
+                rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " block " + fmt_i64(bi) + " tail_inst out of pod inst range")
+            }
+            let mut k: i64 = 0
+            while k < ver_i64(blk.insts_len) {
+                let iid = cbpir_read_extra_u32(blob, ver_u32(ver_i64(blk.insts_start) + k)) catch { CBPIR_NONE }
+                if iid == CBPIR_NONE || ver_i64(iid) >= p_insts_len {
+                    rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " block " + fmt_i64(bi) + " inst ref out of pod range")
+                }
+                k += 1
+            }
+            if blk.cleanups_len > 0 {
+                if !owner_has_defer {
+                    rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " block has cleanups but owner lacks CBPIR_FN_HAS_DEFER")
+                }
+                k = 0
+                while k < ver_i64(blk.cleanups_len) {
+                    let cblk = cbpir_read_extra_u32(blob, ver_u32(ver_i64(blk.cleanups_start) + k)) catch { CBPIR_NONE }
+                    if cblk == CBPIR_NONE || ver_i64(cblk) >= p_blocks_len {
+                        rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " cleanup block ref out of range")
+                    }
+                    k += 1
+                }
+            }
+            bi += 1
+        }
+
+        // Validate every instruction in this pod.
+        let mut ii: i64 = 0
+        while ii < p_insts_len {
+            let ins = cbpir_read_inst(blob, ver_u32(p_insts_start + ii)) catch err {
+                rep = ver_add_err(rep, err)
+                ii += 1
+                continue
+            }
+            if ins.type_id != CBPIR_NONE && ver_i64(ins.type_id) >= ty_count {
+                rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " inst " + fmt_i64(ii) + " type_id out of range")
+            }
+            if ins.span_id != CBPIR_NONE && ver_i64(ins.span_id) >= ver_i64(pod.spans_len) && ver_i64(ins.span_id) >= spn_count {
+                rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " inst " + fmt_i64(ii) + " span_id out of range")
+            }
+            if (ins.flags & CBPIR_IF_HAS_CLEANUPS) != 0 && !owner_has_defer {
+                rep = ver_add_err(rep, "cbpir_verify: pod " + fmt_i64(pi) + " inst has CLEANUPS flag without CBPIR_FN_HAS_DEFER")
+            }
+
+            // Opcode-specific ABI & effect invariants:
+            if ins.opcode == CBPIR_OP_CONST {
+                if ver_i64(ins.op0) >= cst_count {
+                    rep = ver_add_err(rep, "cbpir_verify: CONST op0 out of ConstTab bounds")
+                }
+            } else if ins.opcode == CBPIR_OP_DEFER {
+                if !owner_has_defer {
+                    rep = ver_add_err(rep, "cbpir_verify: DEFER instruction in function without CBPIR_FN_HAS_DEFER")
+                }
+                if ver_i64(ins.op0) >= p_blocks_len {
+                    rep = ver_add_err(rep, "cbpir_verify: DEFER target block out of pod bounds")
+                } else if ins.op0 == pod.entry_block {
+                    rep = ver_add_err(rep, "cbpir_verify: DEFER target block cannot be pod entry_block")
+                }
+            } else if ins.opcode == CBPIR_OP_BRANCH || ins.opcode == CBPIR_OP_IF_EXPR {
+                if ins.op1 != CBPIR_NONE && ver_i64(ins.op1) >= p_blocks_len {
+                    rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR then-block out of pod bounds")
+                }
+                if ins.op2 != CBPIR_NONE && ver_i64(ins.op2) >= p_blocks_len {
+                    rep = ver_add_err(rep, "cbpir_verify: BRANCH/IF_EXPR else-block out of pod bounds")
+                }
+            } else if ins.opcode == CBPIR_OP_MATCH {
+                if ver_i64(ins.op1) + ver_i64(ins.op2) > ext_count {
+                    rep = ver_add_err(rep, "cbpir_verify: MATCH arms slice out of ExtraU32Tab bounds")
+                }
+            } else if ins.opcode == CBPIR_OP_MATCH_ARM {
+                if ver_i64(ins.op0) >= p_blocks_len {
+                    rep = ver_add_err(rep, "cbpir_verify: MATCH_ARM block out of pod bounds")
+                }
+            } else if ins.opcode == CBPIR_OP_SWITCH {
+                if ins.op1 < 1 || ver_i64(ins.op0) + ver_i64(ins.op1) > ext_count {
+                    rep = ver_add_err(rep, "cbpir_verify: SWITCH extra slice out of bounds")
+                }
+            } else if ins.opcode == CBPIR_OP_CLOSURE {
+                rep.closure_count += 1
+                // Verify closure env ABI: lifted fn exists and takes `$env` pointer as param 0!
+                if ins.op0 == CBPIR_NONE || ver_i64(ins.op0) >= fn_count {
+                    rep = ver_add_err(rep, "cbpir_verify: CLOSURE op0 lifted FuncId out of bounds")
+                } else {
+                    let lfn = cbpir_read_func(blob, ins.op0) catch err {
+                        rep = ver_add_err(rep, err)
+                        ii += 1
+                        continue
+                    }
+                    if lfn.params_len < 1 {
+                        rep = ver_add_err(rep, "cbpir_verify: closure lifted fn " + fmt_i64(ver_i64(ins.op0)) + " missing $env param 0")
+                    } else {
+                        let p0 = ver_read_field_row(blob, fld_off, fld_count, ver_i64(lfn.params_start)) catch { (CBPIR_NONE, CBPIR_NONE) }
+                        if p0.1 == CBPIR_NONE || ver_i64(p0.1) >= ty_count {
+                            rep = ver_add_err(rep, "cbpir_verify: closure lifted fn $env param has invalid type_id")
+                        } else {
+                            let p0_ty = cbpir_read_type(blob, p0.1) catch err {
+                                rep = ver_add_err(rep, err)
+                                ii += 1
+                                continue
+                            }
+                            if p0_ty.kind != CBPIR_TY_PTR && p0_ty.kind != CBPIR_TY_PTR_MUT && p0_ty.kind != CBPIR_TY_REF {
+                                rep = ver_add_err(rep, "cbpir_verify: closure lifted fn $env param 0 must be a pointer/ref type")
+                            }
+                        }
+                    }
+                }
+                if ins.op1 != CBPIR_NONE && ver_i64(ins.op1) >= p_insts_len {
+                    rep = ver_add_err(rep, "cbpir_verify: CLOSURE op1 env value out of pod inst range")
+                }
+            } else if ins.opcode == CBPIR_OP_MAKE_DYN {
+                if ins.op1 == CBPIR_NONE || ver_i64(ins.op1) >= glb_count {
+                    rep = ver_add_err(rep, "cbpir_verify: MAKE_DYN op1 vtable GlobalId out of range")
+                } else {
+                    let vg = cbpir_read_global(blob, ins.op1) catch err {
+                        rep = ver_add_err(rep, err)
+                        ii += 1
+                        continue
+                    }
+                    if vg.kind != CBPIR_GLOBAL_VTABLE {
+                        rep = ver_add_err(rep, "cbpir_verify: MAKE_DYN op1 does not reference a CBPIR_GLOBAL_VTABLE")
+                    }
+                }
+                if ins.op2 != CBPIR_NONE && ver_i64(ins.op2) >= ty_count {
+                    rep = ver_add_err(rep, "cbpir_verify: MAKE_DYN op2 concrete TypeId out of range")
+                }
+            } else if ins.opcode == CBPIR_OP_CALL || ins.opcode == CBPIR_OP_CALL_RESOLVED {
+                if ver_i64(ins.op0) + ver_i64(ins.op1) > ext_count {
+                    rep = ver_add_err(rep, "cbpir_verify: CALL args out of ExtraU32Tab bounds")
+                }
+                if (ins.flags & CBPIR_IF_AUX_A) == 0 {
+                    if ins.op2 != CBPIR_NONE && ver_i64(ins.op2) >= fn_count {
+                        rep = ver_add_err(rep, "cbpir_verify: CALL callee FuncId out of range")
+                    } else if ins.op2 != CBPIR_NONE && owner_no_susp {
+                        let callee_flags = fn_flags_cache.index_get(ver_i64(ins.op2))
+                        if (callee_flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                            rep = ver_add_err(rep, "cbpir_verify: @no_suspend func " + fmt_i64(owner_fn_id) +
+                                " directly calls MAY_SUSPEND func " + fmt_i64(ver_i64(ins.op2)))
+                        }
+                    }
+                } else if ins.op2 != CBPIR_NONE && ver_i64(ins.op2) >= sym_count {
+                    rep = ver_add_err(rep, "cbpir_verify: CALL external callee SymId out of range")
+                }
+            } else if ins.opcode == CBPIR_OP_INVOKE {
+                if ver_i64(ins.op0) + ver_i64(ins.op1) > ext_count {
+                    rep = ver_add_err(rep, "cbpir_verify: INVOKE args out of ExtraU32Tab bounds")
+                }
+            } else if ins.opcode == CBPIR_OP_FN_ADDR {
+                if ins.op0 != CBPIR_NONE && ver_i64(ins.op0) >= fn_count {
+                    rep = ver_add_err(rep, "cbpir_verify: FN_ADDR FuncId out of range")
+                }
+            } else if ins.opcode == CBPIR_OP_SIZEOF || ins.opcode == CBPIR_OP_ALIGNOF {
+                if ins.op0 != CBPIR_NONE && ver_i64(ins.op0) >= ty_count {
+                    rep = ver_add_err(rep, "cbpir_verify: SIZEOF/ALIGNOF TypeId out of range")
+                }
+            }
+
+            if ver_is_suspend_op(ins.opcode) {
+                if !owner_may_susp {
+                    rep = ver_add_err(rep, "cbpir_verify: suspend op in func " + fmt_i64(owner_fn_id) + " missing CBPIR_FN_MAY_SUSPEND")
+                }
+                if owner_no_susp {
+                    rep = ver_add_err(rep, "cbpir_verify: suspend op in @no_suspend func " + fmt_i64(owner_fn_id))
+                }
+                if (hdr.module_flags & CBPIR_MOD_HAS_CORO) == 0 {
+                    rep = ver_add_err(rep, "cbpir_verify: suspend op present but CBPIR_MOD_HAS_CORO is clear")
+                }
+            }
+            ii += 1
+        }
+        pi += 1
+    }
+
+    return rep
+}
+
+pub fn cbpir_verify(blob: DomainBytes) -> Result[CbpirVerifyReport, String] {
+    let rep = cbpir_verify_detailed(blob)
+    if !rep.ok {
+        let msg = if rep.errors.len() > 0 { rep.errors.index_get(0) } else { "cbpir_verify: unknown verification error" }
+        rep.destroy()
+        return Err(msg)
+    }
+    return Ok(rep)
+}

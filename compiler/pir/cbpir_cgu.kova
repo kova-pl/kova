@@ -1,0 +1,305 @@
+//! Deterministic CGU partitioner directly over CBPIR v1 binary blobs.
+//! Replaces legacy `lkp_partition_cgus` + `lkp_hash_shard` without any KIR dependency.
+//! Produces sorted `FuncId` shards ready for `keel_llvm_bridge_cgu_lower_pir`.
+package stage1.pir.cbpir_cgu
+
+import stage1.compile_baseline.cgu_partition.{r20_assign_hash_bucket}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
+    cbpir_hash_str, cbpir_read_func, cbpir_read_pod, cbpir_read_section_dir,
+    cbpir_read_span, cbpir_read_sym_str, cbpir_validate_blob,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+pub const CBPIR_CGU_MODE_AUTO: u8 = 0
+pub const CBPIR_CGU_MODE_PER_FILE: u8 = 1
+pub const CBPIR_CGU_MODE_CONSISTENT_HASH: u8 = 2
+pub const CBPIR_CGU_MODE_BALANCED: u8 = 3
+
+pub struct CbpirCguOptions {
+    pub mode: u8,
+    pub optimize: bool,
+    pub keep_object: bool,
+    pub stackless: bool,
+    pub shared_library: bool,
+    pub release_nonlto: bool,
+    pub balance_bodies: bool,
+}
+
+impl CbpirCguOptions {
+    pub fn defaults() -> CbpirCguOptions {
+        return CbpirCguOptions {
+            mode: CBPIR_CGU_MODE_AUTO,
+            optimize: false,
+            keep_object: false,
+            stackless: false,
+            shared_library: false,
+            release_nonlto: false,
+            balance_bodies: false,
+        }
+    }
+}
+
+pub struct CbpirCguShard {
+    pub shard_id: u32,
+    pub defines_vtables: bool,
+    pub fn_ids: DomainVec[u32],
+    pub inst_weight: i64,
+}
+
+impl CbpirCguShard {
+    pub fn destroy(self) -> void {
+        self.fn_ids.drop()
+    }
+}
+
+pub fn cbpir_destroy_cgu_shards(shards: DomainVec[CbpirCguShard]) -> void {
+    let mut i: i64 = 0
+    while i < shards.len() {
+        shards.index_get(i).destroy()
+        i += 1
+    }
+    shards.drop()
+}
+
+// Deterministic 64-bit FNV-1a symbol hash (delegates to `cbpir_format.cbpir_hash_str`
+// without duplicate symbol collision) + `cbpir_hash_shard` replacing `lkp_hash_shard`.
+pub fn cbpir_cgu_hash_str(text: String) -> u64 {
+    return cbpir_hash_str(text)
+}
+
+pub fn cbpir_hash_shard(name: String, shard_count: i64) -> i64 {
+    return r20_assign_hash_bucket(cbpir_hash_str(name), shard_count)
+}
+
+struct DefinedFnMeta {
+    fn_id: u32,
+    is_entry: bool,
+    file_id: u16,
+    name_hash: u64,
+    inst_weight: i64,
+}
+
+fn cgu_u32(v: i64) -> u32 {
+    return builtin.truncate[u32](builtin.bitcast[u64](v))
+}
+
+fn sort_u32_vec(mut xs: DomainVec[u32]) -> void {
+    // Insertion sort — deterministic, zero heap allocations, fast on CGU shard sizes.
+    let n = xs.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = xs.index_get(i)
+        let mut j = i - 1
+        while j >= 0 && xs.index_get(j) > key {
+            let _ = xs.set(j + 1, xs.index_get(j))
+            j -= 1
+        }
+        let _ = xs.set(j + 1, key)
+        i += 1
+    }
+}
+
+fn sort_u16_vec(mut xs: DomainVec[u16]) -> void {
+    let n = xs.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = xs.index_get(i)
+        let mut j = i - 1
+        while j >= 0 && xs.index_get(j) > key {
+            let _ = xs.set(j + 1, xs.index_get(j))
+            j -= 1
+        }
+        let _ = xs.set(j + 1, key)
+        i += 1
+    }
+}
+
+fn cgu_compute_shard_count(defined: i64, file_count: i64, max_cgus: i64, options: CbpirCguOptions) -> i64 {
+    if defined <= 1 { return 1 }
+    if options.mode == CBPIR_CGU_MODE_PER_FILE && file_count > 0 {
+        return if file_count < defined { file_count } else { defined }
+    }
+    if options.mode == CBPIR_CGU_MODE_CONSISTENT_HASH && max_cgus >= 2 {
+        return if max_cgus < defined { max_cgus } else { defined }
+    }
+    if max_cgus == 1 { return 1 }
+    if options.optimize || options.keep_object || options.stackless {
+        return 1
+    }
+    if options.shared_library && max_cgus < 2 {
+        return 1
+    }
+    if options.release_nonlto && defined < 16 {
+        return 1
+    }
+    let requested = if max_cgus >= 2 {
+        max_cgus
+    } else if defined >= 128 {
+        16
+    } else if defined >= 16 {
+        defined / 8
+    } else {
+        1
+    }
+    if requested <= 1 { return 1 }
+    return if requested < defined { requested } else { defined }
+}
+
+// Deterministic CGU partitioner directly over a validated CBPIR v1 binary blob.
+// - Shard 0 always owns `entry_fn_id` (if defined) and sets `defines_vtables = true`.
+// - Every other shard sets `defines_vtables = false` (matching M18-B `KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES`).
+// - Every shard's `fn_ids` vector is sorted ascending by `FuncId`, with zero duplicates.
+pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions) -> Result[DomainVec[CbpirCguShard], String] {
+    let hdr = try cbpir_validate_blob(blob)
+    let fn_dir = try cbpir_read_section_dir(blob, 6)
+    let fn_count = builtin.bitcast[i64](fn_dir.count)
+
+    let defined = DomainVec[DefinedFnMeta].with_capacity(fn_count + 1)
+    defer defined.drop()
+    let mut unique_files = DomainVec[u16].with_capacity(16)
+    defer unique_files.drop()
+    let seen_files = DomainMap[i64, bool].with_capacity(16)
+    defer seen_files.drop()
+
+    let mut entry_file_id: i64 = -1
+    let mut i: i64 = 0
+    while i < fn_count {
+        let fid = cgu_u32(i)
+        let fd = try cbpir_read_func(blob, fid)
+        let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
+        let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
+        if !is_extern && !is_imported && fd.pod_index != CBPIR_NONE {
+            let pod = try cbpir_read_pod(blob, fd.pod_index)
+            let name = try cbpir_read_sym_str(blob, fd.name_sym)
+            let is_entry = (hdr.entry_fn_id != CBPIR_NONE && fid == hdr.entry_fn_id) || name == "main"
+            let mut file_id: u16 = 0
+            if fd.decl_span != CBPIR_NONE {
+                if let Ok(sp) = cbpir_read_span(blob, fd.decl_span) {
+                    file_id = sp.file_id
+                }
+            }
+            let fid_key = builtin.to[i64](file_id)
+            if !seen_files.contains(fid_key) {
+                let _ = seen_files.insert(fid_key, true)
+                unique_files.push(file_id)
+            }
+            if is_entry {
+                entry_file_id = fid_key
+            }
+            let w = builtin.to[i64](pod.insts_len) + 1
+            defined.push(DefinedFnMeta {
+                fn_id: fid,
+                is_entry: is_entry,
+                file_id: file_id,
+                name_hash: cbpir_cgu_hash_str(name),
+                inst_weight: w,
+            })
+        }
+        i += 1
+    }
+
+    sort_u16_vec(mut unique_files)
+    let file_slot_map = DomainMap[i64, i64].with_capacity(unique_files.len() + 1)
+    defer file_slot_map.drop()
+    if entry_file_id >= 0 {
+        let _ = file_slot_map.insert(entry_file_id, 0)
+        let mut next_slot: i64 = 1
+        i = 0
+        while i < unique_files.len() {
+            let fk = builtin.to[i64](unique_files.index_get(i))
+            if fk != entry_file_id {
+                let _ = file_slot_map.insert(fk, next_slot)
+                next_slot += 1
+            }
+            i += 1
+        }
+    } else {
+        i = 0
+        while i < unique_files.len() {
+            let fk = builtin.to[i64](unique_files.index_get(i))
+            let _ = file_slot_map.insert(fk, i)
+            i += 1
+        }
+    }
+
+    let shard_count = cgu_compute_shard_count(defined.len(), unique_files.len(), max_cgus, options)
+    let shards = DomainVec[CbpirCguShard].with_capacity(shard_count)
+    i = 0
+    while i < shard_count {
+        shards.push(CbpirCguShard {
+            shard_id: cgu_u32(i),
+            defines_vtables: i == 0,
+            fn_ids: DomainVec[u32].with_capacity((defined.len() / shard_count) + 4),
+            inst_weight: 0,
+        })
+        i += 1
+    }
+
+    let use_balanced = options.balance_bodies || options.mode == CBPIR_CGU_MODE_BALANCED
+    let use_consistent = options.mode == CBPIR_CGU_MODE_CONSISTENT_HASH
+    let use_per_file = options.mode == CBPIR_CGU_MODE_PER_FILE
+
+    i = 0
+    while i < defined.len() {
+        let item = defined.index_get(i)
+        let mut target: i64 = 0
+        if shard_count <= 1 || item.is_entry {
+            target = 0
+        } else if use_balanced {
+            // Greedy lowest-weight bucket (deterministic tie-break by lowest shard_id).
+            let mut best: i64 = 0
+            let mut best_w = shards.index_get(0).inst_weight
+            let mut si: i64 = 1
+            while si < shard_count {
+                let sw = shards.index_get(si).inst_weight
+                if sw < best_w {
+                    best_w = sw
+                    best = si
+                }
+                si += 1
+            }
+            target = best
+        } else if use_consistent {
+            target = r20_assign_hash_bucket(item.name_hash, shard_count)
+        } else if use_per_file || unique_files.len() >= 2 {
+            let fslot = file_slot_map.get(builtin.to[i64](item.file_id)) ?? 0
+            if shard_count >= unique_files.len() {
+                target = fslot % shard_count
+            } else {
+                target = r20_assign_hash_bucket(item.name_hash ^ builtin.bitcast[u64](fslot).wrapping_mul(0x9e3779b97f4a7c15), shard_count)
+            }
+        } else {
+            target = r20_assign_hash_bucket(item.name_hash, shard_count)
+        }
+
+        let mut sh = shards.index_get(target)
+        sh.fn_ids.push(item.fn_id)
+        sh.inst_weight = sh.inst_weight + item.inst_weight
+        let _ = shards.set(target, sh)
+        i += 1
+    }
+
+    // Compact out empty non-zero shards (always preserve shard 0 for vtables/entry)
+    // and sort every shard's FuncId list ascending.
+    let result = DomainVec[CbpirCguShard].with_capacity(shard_count)
+    let mut next_id: i64 = 0
+    i = 0
+    while i < shards.len() {
+        let mut sh = shards.index_get(i)
+        if i == 0 || sh.fn_ids.len() > 0 {
+            sort_u32_vec(mut sh.fn_ids)
+            sh.shard_id = cgu_u32(next_id)
+            sh.defines_vtables = next_id == 0
+            result.push(sh)
+            next_id += 1
+        } else {
+            sh.destroy()
+        }
+        i += 1
+    }
+    shards.drop()
+    return Ok(result)
+}
