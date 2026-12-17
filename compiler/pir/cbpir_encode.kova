@@ -1,0 +1,1801 @@
+//! CBPIR v1 Encoder: Direct PirModule + PirAbiImage -> Compact Binary PIR (`DomainBytes`).
+//! Eliminates all string opcodes (`LKP_PIR_INTRINSIC`), deduplicates symbols/types/consts
+//! via `CbpirInternPool`, and precomputes `pinned`, `has_defer`, and canonical `link_sym`.
+package kova_stage1
+
+import stage1.pir_abi_image
+import stage1.llvm_kir_types.{pir_capture_declarations}
+import stage1.llvm_kir_parse.{LkpModule}
+import stage1.pir.cbpir_format.{
+    CbpirBlock, CbpirConst, CbpirField, CbpirFile, CbpirFuncDecl, CbpirGlobal,
+    CbpirHeader, CbpirInst, CbpirInternPool, CbpirPod, CbpirScope, CbpirSpan,
+    CbpirSym, CbpirType, CbpirVariant,
+    CBPIR_NONE,
+    CBPIR_MOD_CLEANUP_PUSH_COMPAT, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
+    CBPIR_TY_ARRAY, CBPIR_TY_BOOL, CBPIR_TY_CHAR, CBPIR_TY_CLOSURE, CBPIR_TY_DYN,
+    CBPIR_TY_ENUM, CBPIR_TY_ERRUNION, CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_FNPTR,
+    CBPIR_TY_I8, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I128,
+    CBPIR_TY_INVALID, CBPIR_TY_ISIZE, CBPIR_TY_OPT, CBPIR_TY_PTR, CBPIR_TY_PTR_MUT,
+    CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING,
+    CBPIR_TY_STRUCT, CBPIR_TY_TRAIT, CBPIR_TY_U8, CBPIR_TY_U16, CBPIR_TY_U32,
+    CBPIR_TY_U64, CBPIR_TY_U128, CBPIR_TY_USIZE, CBPIR_TY_VOID,
+    CBPIR_TYF_C_ARRAY, CBPIR_TYF_PACKED, CBPIR_TYF_PRIVATE_TRAIT,
+    CBPIR_TYF_STRUCT_C, CBPIR_TYF_THREAD_BOUND, CBPIR_TYF_TRANSPARENT,
+    CBPIR_FIELDF_BORROW_MUT_SELF, CBPIR_FIELDF_RUNTIME, CBPIR_FIELDF_SCOPED_MUT,
+    CBPIR_GLOBAL_CTX_KEY, CBPIR_GLOBAL_CTX_SLOT, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
+    CBPIR_GLOBALF_HAS_DTOR, CBPIR_GLOBALF_PRIVATE_TRAIT,
+    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COLD, CBPIR_FN_EXTERN,
+    CBPIR_FN_HAS_DEFER, CBPIR_FN_HOT, CBPIR_FN_IMPORTED, CBPIR_FN_INLINEHINT,
+    CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NOINLINE, CBPIR_FN_NO_SANITIZE,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED, CBPIR_FN_RUNTIME,
+    CBPIR_FN_TLS_CELL, CBPIR_FN_WASM_MATH, CBPIR_FN_WEAK_ODR,
+    CBPIR_BLKF_ENTRY,
+    CBPIR_OP_ADD, CBPIR_OP_ADDRESS_OF, CBPIR_OP_ADDR_LOCAL, CBPIR_OP_AGGREGATE,
+    CBPIR_OP_ALIGNOF, CBPIR_OP_ALLOCA, CBPIR_OP_ARRAY_GET, CBPIR_OP_ARRAY_LIT,
+    CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SET, CBPIR_OP_ARRAY_SUB, CBPIR_OP_ARRAY_WITH,
+    CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD,
+    CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_ATOMIC_STORE,
+    CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR,
+    CBPIR_OP_BLOCK, CBPIR_OP_BOX_OP, CBPIR_OP_BRANCH, CBPIR_OP_BRANCH_HINT, CBPIR_OP_BREAK,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CATCH,
+    CBPIR_OP_CHANNEL_OP, CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_CONTINUE, CBPIR_OP_COPY,
+    CBPIR_OP_CTX_GET, CBPIR_OP_CTX_ID, CBPIR_OP_DEFER, CBPIR_OP_DEREF, CBPIR_OP_DIV,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EQ, CBPIR_OP_EVIDENCE_GET,
+    CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_FMT_SPEC, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_FOR, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_INSERT,
+    CBPIR_OP_INTOP, CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LE, CBPIR_OP_LET,
+    CBPIR_OP_LOAD, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN,
+    CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM, CBPIR_OP_MEM_OP, CBPIR_OP_MUL, CBPIR_OP_MUST_TAIL_CALL,
+    CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NEW, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_ORELSE,
+    CBPIR_OP_PARAM, CBPIR_OP_PHI, CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM,
+    CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR,
+    CBPIR_OP_SIZEOF, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT,
+    CBPIR_OP_SLICE_SUB, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STORE, CBPIR_OP_STRING_SUB,
+    CBPIR_OP_STRUCT_SPREAD, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
+    CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD,
+    CBPIR_OP_SWITCH, CBPIR_OP_TRY, CBPIR_OP_TYPED_ALLOC, CBPIR_OP_UNREACHABLE,
+    CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WHILE, CBPIR_OP_WIDEN,
+    CBPIR_OP_WITH_CTX, CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM, CBPIR_OP_WRAP,
+    CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_IF_FAIR, CBPIR_IF_FP, CBPIR_IF_HAS_CLEANUPS,
+    CBPIR_IF_LIKELY, CBPIR_IF_SCOPED, CBPIR_IF_UNLIKELY, CBPIR_IF_UNSIGNED, CBPIR_IF_VERIFIED,
+    CBPIR_RMW_ADD, CBPIR_RMW_AND, CBPIR_RMW_MAX, CBPIR_RMW_MIN, CBPIR_RMW_OR, CBPIR_RMW_SUB,
+    CBPIR_RMW_XCHG, CBPIR_RMW_XOR,
+    CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_CHECKED_MUL, CBPIR_INTOP_CHECKED_SUB,
+    CBPIR_INTOP_OVERFLOWING_ADD, CBPIR_INTOP_OVERFLOWING_MUL, CBPIR_INTOP_OVERFLOWING_SUB,
+    CBPIR_INTOP_ROTL, CBPIR_INTOP_ROTR, CBPIR_INTOP_SATURATING_ADD, CBPIR_INTOP_SATURATING_MUL,
+    CBPIR_INTOP_SATURATING_SUB, CBPIR_INTOP_WRAPPING_ADD, CBPIR_INTOP_WRAPPING_MUL,
+    CBPIR_INTOP_WRAPPING_SUB,
+    CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR, CBPIR_UPD_REM,
+    CBPIR_UPD_SHL, CBPIR_UPD_SHR, CBPIR_UPD_SUB, CBPIR_UPD_XOR,
+    CBPIR_WRAP_ERR, CBPIR_WRAP_NONE, CBPIR_WRAP_OK, CBPIR_WRAP_SOME,
+    CBPIR_PAT_BOOL, CBPIR_PAT_DEFAULT, CBPIR_PAT_ERR, CBPIR_PAT_ERRUNION, CBPIR_PAT_INT,
+    CBPIR_PAT_NONE, CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK, CBPIR_PAT_SOME, CBPIR_PAT_VARIANT,
+    CBPIR_BOX_ALLOC, CBPIR_BOX_FREE, CBPIR_BOX_LOAD,
+    CBPIR_CHAN_DISCARD, CBPIR_CHAN_PACK, CBPIR_CHAN_UNPACK,
+    CBPIR_MEM_POP, CBPIR_MEM_PUSH,
+    CBPIR_CONST_BOOL, CBPIR_CONST_CHAR, CBPIR_CONST_F32, CBPIR_CONST_F64, CBPIR_CONST_INT,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM, CBPIR_XTAG_TYPE,
+    CBPIR_XTAG_VALUE,
+    cbpir_atomic_ord_from_str, cbpir_pack_atomic_ord, cbpir_type_kind_from_str,
+}
+import stage1.pir.lkp_to_pir.{
+    LKP_PIR_BINDING, LKP_PIR_BLOCK_BODY, LKP_PIR_BLOCK_REF, LKP_PIR_EXPR_REF,
+    LKP_PIR_INDEX, LKP_PIR_INTRINSIC, LKP_PIR_NUMERIC_WORD, LKP_PIR_SELECT,
+    LKP_PIR_SELECT_FAIR, LKP_PIR_STRING, LKP_PIR_TYPE_BASE, LKP_PIR_WORD,
+}
+import stage1.pir.pir_grammar.{
+    PIR_ADD, PIR_ADDRESS_OF, PIR_AGGREGATE, PIR_ALLOCA, PIR_BLOCK, PIR_BRANCH,
+    PIR_CALL, PIR_CALL_RESOLVED, PIR_CAST, PIR_CONST, PIR_COPY, PIR_DIV, PIR_EQ,
+    PIR_EXTRACT, PIR_INSERT, PIR_JUMP, PIR_LOAD, PIR_LT, PIR_MUL, PIR_NOP, PIR_PARAM,
+    PIR_PHI, PIR_RETURN, PIR_STORE, PIR_SUB, PIR_SWITCH, PIR_UNREACHABLE,
+}
+import stage1.pir.pir_model.{
+    PirInst, PirModule, PirOperand, PirPod, PirReadPools,
+    PIR_LITERAL, PIR_NONE, PIR_SYMBOL, PIR_VALUE,
+}
+import stage1.pir.pir_validate.{pir_validate_lowered}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND}
+import stage1.rt_suspend_contracts.{LIS_CHUNK, LIS_RECV, LIS_SLEEP, LIS_YIELD}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+import std.text.{starts_with}
+
+extern "C" fn keel_str_value_try_copy(out: *mut u8, data: *const u8, len: usize, require_backing: u32) -> bool
+
+struct CbpirEncCtx {
+    pool: CbpirInternPool,
+    pools: PirReadPools,
+    decls: PirAbiImage,
+    content_addr: i64,
+    content_len: i64,
+    str_slot: i64,
+    fn_by_name: DomainMap[String, u32],
+    trait_by_name: DomainMap[String, u32],
+    private_traits: DomainMap[String, bool],
+    global_by_name: DomainMap[String, u32],
+    affine_types: DomainVec[bool],
+    u64_type_id: u32,
+}
+
+fn cbenc_u32(v: i64) -> u32 {
+    if v < 0 { return CBPIR_NONE }
+    return builtin.truncate[u32](builtin.bitcast[u64](v))
+}
+
+fn cbenc_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+fn cbenc_link_symbol(f: PirAbiFunc) -> String {
+    if f.is_extern && !f.is_imported {
+        return f.signature.name
+    }
+    let mut sym = "keel_fn_" + f.signature.name
+    if f.dyn_abi != "" {
+        sym = sym + "$dynabi$" + f.dyn_abi
+    }
+    if f.instance_abi != "" {
+        sym = sym + "$instance$" + f.instance_abi
+    }
+    return sym
+}
+
+fn cbenc_content_text(ctx: CbpirEncCtx, start: i64, len: i64) -> Result[String, String] {
+    if start < 0 || len < 0 || start + len > ctx.content_len {
+        return Err("cbpir_encode: PIR content slice out of bounds")
+    }
+    if len == 0 { return Ok("") }
+    let out_ptr = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](ctx.str_slot)) }
+    let data = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](ctx.content_addr + start)) }
+    if !(unsafe { keel_str_value_try_copy(out_ptr, data, builtin.lossy_to[usize](len), 0) }) {
+        return Err("cbpir_encode: failed to copy PIR content text")
+    }
+    return Ok(unsafe { ptr_load[String](ctx.str_slot, 0) })
+}
+
+fn cbenc_op_text(ctx: CbpirEncCtx, op: PirOperand, skip: i64) -> Result[String, String] {
+    return cbenc_content_text(ctx, cbenc_i64(op.lo) + skip, cbenc_i64(op.hi) - skip)
+}
+
+fn cbenc_op_word(ctx: CbpirEncCtx, op: PirOperand, skip: i64, width: i64) -> u64 {
+    let base = ctx.content_addr + cbenc_i64(op.lo) + skip
+    let mut val: u64 = 0
+    let mut i = 0
+    while i < width {
+        let b = unsafe { ptr_load[u8](base, i) }
+        val = val | (builtin.to[u64](b) << builtin.bitcast[u64](i * 8))
+        i += 1
+    }
+    return val
+}
+
+fn cbenc_extra_id(ctx: CbpirEncCtx, row: PirInst, at: i64) -> Result[u32, String] {
+    if at < 0 || at >= cbenc_i64(row.op1) {
+        return Err("cbpir_encode: extra operand index out of range")
+    }
+    return Ok(ctx.pools.extra_u32_pool.index_get(cbenc_i64(row.op0) + at))
+}
+
+fn cbenc_extra_op(ctx: CbpirEncCtx, row: PirInst, at: i64) -> Result[PirOperand, String] {
+    return Ok(ctx.pools.operands.index_get(cbenc_i64(try cbenc_extra_id(ctx, row, at))))
+}
+
+fn cbenc_ordinal(ctx: CbpirEncCtx, row: PirInst, at: i64) -> Result[i64, String] {
+    let op = try cbenc_extra_op(ctx, row, at)
+    if op.kind != PIR_LITERAL || cbenc_i64(op.type_id) != LKP_PIR_INDEX || op.hi != 8 {
+        return Err("cbpir_encode: expected PIR ordinal operand")
+    }
+    return Ok(builtin.bitcast[i64](cbenc_op_word(ctx, op, 0, 8)))
+}
+
+fn cbenc_type_id(ctx: CbpirEncCtx, pir_ty: u32) -> Result[u32, String] {
+    if pir_ty == PIR_NONE { return Ok(CBPIR_NONE) }
+    let idx = cbenc_i64(pir_ty) - LKP_PIR_TYPE_BASE
+    if idx < 0 || idx >= ctx.decls.types.len() {
+        return Err("cbpir_encode: PIR type id out of range")
+    }
+    return Ok(cbenc_u32(idx))
+}
+
+fn cbenc_is_unsigned_type(ctx: CbpirEncCtx, tid: u32) -> bool {
+    if tid == CBPIR_NONE { return false }
+    let idx = cbenc_i64(tid)
+    if idx < 0 || idx >= ctx.pool.types.len() { return false }
+    let k = ctx.pool.types.index_get(idx).kind
+    return k == CBPIR_TY_U8 || k == CBPIR_TY_U16 || k == CBPIR_TY_U32 ||
+        k == CBPIR_TY_U64 || k == CBPIR_TY_U128 || k == CBPIR_TY_USIZE || k == CBPIR_TY_CHAR
+}
+
+fn cbenc_is_fp_type(ctx: CbpirEncCtx, tid: u32) -> bool {
+    if tid == CBPIR_NONE { return false }
+    let idx = cbenc_i64(tid)
+    if idx < 0 || idx >= ctx.pool.types.len() { return false }
+    let k = ctx.pool.types.index_get(idx).kind
+    return k == CBPIR_TY_F32 || k == CBPIR_TY_F64
+}
+
+fn cbenc_numeric_flags(ctx: CbpirEncCtx, tid: u32) -> u16 {
+    if cbenc_is_fp_type(ctx, tid) { return CBPIR_IF_FP }
+    if cbenc_is_unsigned_type(ctx, tid) { return CBPIR_IF_UNSIGNED }
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// Transitive Affine / Pinned Type Computation (mirrors llvm_lower_cgu.kova)
+// ---------------------------------------------------------------------------
+fn cbenc_affine_at(marks: DomainVec[bool], id: i64) -> bool {
+    return id >= 0 && id < marks.len() && marks.index_get(id)
+}
+
+fn cbenc_affine_payload(ty: PirAbiType, marks: DomainVec[bool]) -> bool {
+    if ty.kind == "trait" || ty.kind == "fnptr" || ty.kind == "closure" { return false }
+    if cbenc_affine_at(marks, ty.first) || cbenc_affine_at(marks, ty.second) ||
+       cbenc_affine_at(marks, ty.array_element) {
+        return true
+    }
+    for id in ty.members { if cbenc_affine_at(marks, id) { return true } }
+    for f in ty.fields { if cbenc_affine_at(marks, f.type_id) { return true } }
+    for v in ty.cases {
+        for p in v.params { if cbenc_affine_at(marks, p.type_id) { return true } }
+    }
+    return false
+}
+
+fn cbenc_compute_affine_types(decls: PirAbiImage) -> DomainVec[bool] {
+    let marks = DomainVec[bool].with_capacity(decls.types.len())
+    let mut changed = false
+    for ty in decls.types {
+        let bound = ty.thread_bound || ty.kind == "dyn"
+        marks.push(bound)
+        changed = changed || bound
+    }
+    while changed {
+        changed = false
+        for i in 0..decls.types.len() {
+            if !marks.index_get(i) && cbenc_affine_payload(decls.types.index_get(i), marks) {
+                let _ = marks.set(i, true)
+                changed = true
+            }
+        }
+    }
+    return marks
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: Encode Types, Fields, Variants, Globals, Function Declarations, Files
+// ---------------------------------------------------------------------------
+fn cbenc_encode_types(mut ctx: CbpirEncCtx) -> Result[void, String] {
+    let n = ctx.decls.types.len()
+    // Pass 1: Reserve all TypeIds in exact PirAbiImage index order and index traits & u64.
+    for i in 0..n {
+        let ty = ctx.decls.types.index_get(i)
+        let mut kind = cbpir_type_kind_from_str(ty.kind)
+        if ty.array_length.is_some() { kind = CBPIR_TY_ARRAY }
+        if kind == CBPIR_TY_INVALID {
+            return Err("cbpir_encode: unknown PirAbiType kind '" + ty.kind + "'")
+        }
+        if kind == CBPIR_TY_U64 && ctx.u64_type_id == CBPIR_NONE {
+            ctx.u64_type_id = cbenc_u32(i)
+        }
+        if kind == CBPIR_TY_TRAIT && ty.name != "" {
+            let _ = ctx.trait_by_name.insert(ty.name, cbenc_u32(i))
+            if ty.repr == "private" {
+                let _ = ctx.private_traits.insert(ty.name, true)
+            }
+        }
+        let placeholder = CbpirType {
+            kind: kind, flags: 0, tag_bits: 0, align: 0,
+            name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+            first: CBPIR_NONE, second: CBPIR_NONE,
+            extra_start: 0, extra_len: 0,
+        }
+        let _ = try ctx.pool.reserve_type("", placeholder)
+    }
+
+    // Pass 2: Populate full TypeTab rows, FieldTab, VariantTab, and ExtraU32Tab.
+    for i in 0..n {
+        let ty = ctx.decls.types.index_get(i)
+        let mut kind = cbpir_type_kind_from_str(ty.kind)
+        let mut flags: u8 = 0
+        if ty.repr == "packed" { flags = flags | CBPIR_TYF_PACKED }
+        if ty.repr == "c" || ty.kind == "STRUCT_C" { flags = flags | CBPIR_TYF_STRUCT_C }
+        if ty.repr == "transparent" { flags = flags | CBPIR_TYF_TRANSPARENT }
+        if ty.thread_bound { flags = flags | CBPIR_TYF_THREAD_BOUND }
+        if kind == CBPIR_TY_TRAIT && ty.repr == "private" { flags = flags | CBPIR_TYF_PRIVATE_TRAIT }
+
+        let mut first = cbenc_u32(ty.first)
+        let mut second = cbenc_u32(ty.second)
+        if let Some(arr_len) = ty.array_length {
+            if kind == CBPIR_TY_STRUCT { flags = flags | CBPIR_TYF_C_ARRAY }
+            kind = CBPIR_TY_ARRAY
+            first = cbenc_u32(ty.array_element)
+            let len_ty = if ctx.u64_type_id != CBPIR_NONE { ctx.u64_type_id } else { CBPIR_NONE }
+            second = try ctx.pool.intern_const_scalar(arr_len, CBPIR_CONST_INT, len_ty)
+        }
+        if kind == CBPIR_TY_DYN && ty.name != "" {
+            if let Some(tid) = ctx.trait_by_name.get(ty.name) {
+                second = tid
+            }
+            if ctx.private_traits.contains(ty.name) {
+                flags = flags | CBPIR_TYF_PRIVATE_TRAIT
+            }
+        }
+
+        let name_sym = try ctx.pool.intern_sym_opt(ty.name)
+        let pkg_fp_sym = try ctx.pool.intern_sym_opt(ty.package_fingerprint)
+        let mut extra_start: u32 = 0
+        let mut extra_len: u32 = 0
+
+        if kind == CBPIR_TY_STRUCT {
+            extra_start = cbenc_u32(ctx.pool.fields.len())
+            extra_len = cbenc_u32(ty.fields.len())
+            for fld in ty.fields {
+                let fsym = try ctx.pool.intern_sym_opt(fld.name)
+                let falign = if fld.alignment > 0 { cbenc_u32(fld.alignment) } else { 0 }
+                ctx.pool.fields.try_push(CbpirField {
+                    name_sym: fsym,
+                    type_id: cbenc_u32(fld.type_id),
+                    align: falign,
+                    flags: 0,
+                }) catch { return Err("cbpir_encode: oom struct fields") }
+            }
+        } else if kind == CBPIR_TY_ENUM || kind == CBPIR_TY_TRAIT {
+            extra_start = cbenc_u32(ctx.pool.variants.len())
+            extra_len = cbenc_u32(ty.cases.len())
+            for vidx in 0..ty.cases.len() {
+                let c = ty.cases.index_get(vidx)
+                let vsym = try ctx.pool.intern_sym_opt(c.name)
+                let pstart = cbenc_u32(ctx.pool.fields.len())
+                let plen = cbenc_u32(c.params.len())
+                for p in c.params {
+                    let psym = try ctx.pool.intern_sym_opt(p.name)
+                    let palign = if p.alignment > 0 { cbenc_u32(p.alignment) } else { 0 }
+                    ctx.pool.fields.try_push(CbpirField {
+                        name_sym: psym,
+                        type_id: cbenc_u32(p.type_id),
+                        align: palign,
+                        flags: 0,
+                    }) catch { return Err("cbpir_encode: oom variant fields") }
+                }
+                let tag_val = if kind == CBPIR_TY_TRAIT { cbenc_u32(c.result) } else { cbenc_u32(vidx) }
+                ctx.pool.variants.try_push(CbpirVariant {
+                    name_sym: vsym,
+                    params_start: pstart,
+                    params_len: plen,
+                    tag: tag_val,
+                }) catch { return Err("cbpir_encode: oom variants") }
+            }
+        } else if kind == CBPIR_TY_ERRUNION || kind == CBPIR_TY_FNPTR || kind == CBPIR_TY_CLOSURE {
+            extra_start = cbenc_u32(ctx.pool.extra_u32.len())
+            extra_len = cbenc_u32(ty.members.len())
+            for m in ty.members {
+                let _ = try ctx.pool.push_extra(cbenc_u32(m))
+            }
+        }
+
+        let tag_bits: u16 = if kind == CBPIR_TY_ENUM && ty.tag_bits > 0 {
+            builtin.truncate[u16](builtin.bitcast[u64](ty.tag_bits))
+        } else { 0 }
+        let align_val: u32 = if ty.alignment > 0 { cbenc_u32(ty.alignment) } else { 0 }
+
+        try ctx.pool.patch_type(cbenc_u32(i), CbpirType {
+            kind: kind,
+            flags: flags,
+            tag_bits: tag_bits,
+            align: align_val,
+            name_sym: name_sym,
+            pkg_fp_sym: pkg_fp_sym,
+            first: first,
+            second: second,
+            extra_start: extra_start,
+            extra_len: extra_len,
+        })
+    }
+    return Ok(void)
+}
+
+fn cbenc_encode_func_decls(mut ctx: CbpirEncCtx) -> Result[u32, String] {
+    let n = ctx.decls.functions.len()
+    // Pass 1: Index all function names -> FuncId.
+    for i in 0..n {
+        let f = ctx.decls.functions.index_get(i)
+        if !ctx.fn_by_name.contains(f.signature.name) {
+            let _ = ctx.fn_by_name.insert(f.signature.name, cbenc_u32(i))
+        }
+    }
+
+    let mut entry_fn_id: u32 = CBPIR_NONE
+    // Pass 2: Emit FuncDeclTab rows + parameter FieldTab entries.
+    for i in 0..n {
+        let f = ctx.decls.functions.index_get(i)
+        let name_sym = try ctx.pool.intern_sym(f.signature.name)
+        let link_sym = try ctx.pool.intern_sym(cbenc_link_symbol(f))
+        let export_sym = try ctx.pool.intern_sym_opt(f.export_symbol)
+        let ret_type = cbenc_u32(f.signature.result)
+
+        let pstart = cbenc_u32(ctx.pool.fields.len())
+        let plen = cbenc_u32(f.signature.params.len())
+        let mut pinned = cbenc_affine_at(ctx.affine_types, f.signature.result)
+        for pi in 0..f.signature.params.len() {
+            let p = f.signature.params.index_get(pi)
+            if cbenc_affine_at(ctx.affine_types, p.type_id) { pinned = true }
+            let mut pflags: u32 = 0
+            if starts_with(p.name, "$scoped_mut.") { pflags = pflags | CBPIR_FIELDF_SCOPED_MUT }
+            if pi == 0 && f.borrow_mut_self { pflags = pflags | CBPIR_FIELDF_BORROW_MUT_SELF }
+            if f.signature.runtime { pflags = pflags | CBPIR_FIELDF_RUNTIME }
+            let psym = try ctx.pool.intern_sym_opt(p.name)
+            let palign = if p.alignment > 0 { cbenc_u32(p.alignment) } else { 0 }
+            ctx.pool.fields.try_push(CbpirField {
+                name_sym: psym,
+                type_id: cbenc_u32(p.type_id),
+                align: palign,
+                flags: pflags,
+            }) catch { return Err("cbpir_encode: oom func params") }
+        }
+
+        let mut flags: u32 = 0
+        if f.is_extern { flags = flags | CBPIR_FN_EXTERN }
+        if f.is_imported { flags = flags | CBPIR_FN_IMPORTED }
+        if f.borrow_mut_self { flags = flags | CBPIR_FN_BORROW_MUT_SELF }
+        if f.suspension == "may_suspend" { flags = flags | CBPIR_FN_MAY_SUSPEND }
+        if f.suspension == "no_suspend" { flags = flags | CBPIR_FN_NO_SUSPEND }
+        if pinned { flags = flags | CBPIR_FN_PINNED }
+        if f.dyn_abi != "" || f.instance_abi != "" { flags = flags | CBPIR_FN_PACKAGE_ABI }
+        if f.wasm_math_intrinsic { flags = flags | CBPIR_FN_WASM_MATH }
+        if f.instance_abi != "" { flags = flags | CBPIR_FN_WEAK_ODR }
+        if f.temperature == "hot" { flags = flags | CBPIR_FN_HOT }
+        if f.temperature == "cold" { flags = flags | CBPIR_FN_COLD }
+        if f.inline_mode == "alwaysinline" { flags = flags | CBPIR_FN_ALWAYSINLINE }
+        if f.inline_mode == "noinline" { flags = flags | CBPIR_FN_NOINLINE }
+        if f.inline_mode == "inlinehint" { flags = flags | CBPIR_FN_INLINEHINT }
+        if f.signature.runtime { flags = flags | CBPIR_FN_RUNTIME }
+        if f.location.is_pub { flags = flags | CBPIR_FN_IS_PUB }
+        let is_tls = starts_with(f.signature.name, "$tls.")
+        if is_tls { flags = flags | CBPIR_FN_TLS_CELL }
+
+        let mut tls_dtor_fn: u32 = CBPIR_NONE
+        if f.tls_destructor != "" && f.tls_destructor != "-" {
+            tls_dtor_fn = ctx.fn_by_name.get(f.tls_destructor) ?? CBPIR_NONE
+        }
+
+        if f.signature.name == "main" && !f.is_extern {
+            entry_fn_id = cbenc_u32(i)
+        }
+
+        ctx.pool.funcs.try_push(CbpirFuncDecl {
+            name_sym: name_sym,
+            link_sym: link_sym,
+            export_sym: export_sym,
+            ret_type: ret_type,
+            params_start: pstart,
+            params_len: plen,
+            decl_span: CBPIR_NONE,
+            tls_dtor_fn: tls_dtor_fn,
+            flags: flags,
+            pod_index: CBPIR_NONE,
+            effect_mask: 0,
+        }) catch { return Err("cbpir_encode: oom funcs") }
+    }
+    return Ok(entry_fn_id)
+}
+
+fn cbenc_encode_globals(mut ctx: CbpirEncCtx) -> Result[u32, String] {
+    let mut mod_flags: u32 = 0
+    for g in ctx.decls.globals {
+        let gid = cbenc_u32(ctx.pool.globals.len())
+        let name_sym = try ctx.pool.intern_sym_opt(g.name)
+        let target_sym = try ctx.pool.intern_sym_opt(g.target)
+        let mut kind: u8 = CBPIR_GLOBAL_CTX_SLOT
+        let mut gflags: u8 = 0
+        let mut extra_start: u32 = 0
+        let mut extra_len: u32 = 0
+
+        if g.kind == "VTABLE" {
+            kind = CBPIR_GLOBAL_VTABLE
+            if ctx.private_traits.contains(g.target) {
+                gflags = gflags | CBPIR_GLOBALF_PRIVATE_TRAIT
+            }
+            extra_start = cbenc_u32(ctx.pool.extra_u32.len())
+            extra_len = cbenc_u32(g.symbols.len())
+            for sym in g.symbols {
+                let fid = ctx.fn_by_name.get(sym) ?? CBPIR_NONE
+                let _ = try ctx.pool.push_extra(fid)
+            }
+        } else if g.kind == "CTX_KEY" {
+            kind = CBPIR_GLOBAL_CTX_KEY
+        } else {
+            kind = CBPIR_GLOBAL_CTX_SLOT
+            if g.text != "" {
+                let fp_sym = try ctx.pool.intern_sym(g.text)
+                extra_start = try ctx.pool.push_extra(fp_sym)
+                extra_len = 1
+            }
+        }
+
+        if g.name != "" && !ctx.global_by_name.contains(g.name) {
+            let _ = ctx.global_by_name.insert(g.name, gid)
+        }
+        ctx.pool.globals.try_push(CbpirGlobal {
+            kind: kind,
+            flags: gflags,
+            pad: 0,
+            name_sym: name_sym,
+            target_sym: target_sym,
+            type_id: cbenc_u32(g.type_id),
+            extra_start: extra_start,
+            extra_len: extra_len,
+            context_id: g.context_id,
+        }) catch { return Err("cbpir_encode: oom globals") }
+    }
+
+    // Synthesize explicit GlobalTab entries for `$tls.*` thread-local cells.
+    for i in 0..ctx.decls.functions.len() {
+        let f = ctx.decls.functions.index_get(i)
+        if !starts_with(f.signature.name, "$tls.") { continue }
+        mod_flags = mod_flags | CBPIR_MOD_HAS_TLS
+        let gid = cbenc_u32(ctx.pool.globals.len())
+        let name_sym = try ctx.pool.intern_sym(f.signature.name)
+        let dtor_name = if f.tls_destructor == "-" { "" } else { f.tls_destructor }
+        let target_sym = try ctx.pool.intern_sym_opt(dtor_name)
+        let dtor_fn = if dtor_name != "" { ctx.fn_by_name.get(dtor_name) ?? CBPIR_NONE } else { CBPIR_NONE }
+        let mut gflags: u8 = 0
+        let mut extra_start: u32 = 0
+        let mut extra_len: u32 = 0
+        if dtor_fn != CBPIR_NONE {
+            gflags = gflags | CBPIR_GLOBALF_HAS_DTOR
+            extra_start = try ctx.pool.push_extra(dtor_fn)
+            extra_len = 1
+        }
+        // Extract inner slot type from ptr/ptr_mut return type if available.
+        let mut slot_ty = cbenc_u32(f.signature.result)
+        if f.signature.result >= 0 && f.signature.result < ctx.decls.types.len() {
+            let rt = ctx.decls.types.index_get(f.signature.result)
+            if (rt.kind == "ptr" || rt.kind == "ptr_mut") && rt.first >= 0 {
+                slot_ty = cbenc_u32(rt.first)
+            }
+        }
+        let _ = ctx.global_by_name.insert(f.signature.name, gid)
+        ctx.pool.globals.try_push(CbpirGlobal {
+            kind: CBPIR_GLOBAL_TLS,
+            flags: gflags,
+            pad: 0,
+            name_sym: name_sym,
+            target_sym: target_sym,
+            type_id: slot_ty,
+            extra_start: extra_start,
+            extra_len: extra_len,
+            context_id: 0,
+        }) catch { return Err("cbpir_encode: oom tls global") }
+    }
+
+    return Ok(mod_flags)
+}
+
+fn cbenc_encode_files(mut ctx: CbpirEncCtx) -> Result[void, String] {
+    if ctx.pools.files.len() > 0 {
+        for i in 0..ctx.pools.files.len() {
+            let pf = ctx.pools.files.index_get(i)
+            let path = try cbenc_content_text(ctx, cbenc_i64(pf.start), cbenc_i64(pf.len))
+            let sym = try ctx.pool.intern_sym(path)
+            ctx.pool.files.try_push(CbpirFile { path_sym: sym, flags: 0 }) catch {
+                return Err("cbpir_encode: oom files")
+            }
+        }
+    } else if ctx.decls.files.iter_len() > 0 {
+        let mut max_id: i64 = -1
+        for entry in ctx.decls.files {
+            if entry.key > max_id { max_id = entry.key }
+        }
+        for fid in 0..(max_id + 1) {
+            let path = ctx.decls.files.get(fid) ?? ""
+            let sym = try ctx.pool.intern_sym(path)
+            ctx.pool.files.try_push(CbpirFile { path_sym: sym, flags: 0 }) catch {
+                return Err("cbpir_encode: oom decl files")
+            }
+        }
+    }
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// Step 2: Structured Operand & Intrinsic Decoding -> Dense Numeric CBPIR_OP_*
+// ---------------------------------------------------------------------------
+fn cbenc_suspend_opcode(callee: String) -> u16 {
+    if callee == LIS_YIELD { return CBPIR_OP_SUSPEND_YIELD }
+    if callee == LIS_SLEEP { return CBPIR_OP_SUSPEND_SLEEP }
+    if callee == LIS_RECV { return CBPIR_OP_SUSPEND_RECV }
+    if callee == "keel_sync_chan_send" { return CBPIR_OP_SUSPEND_SEND }
+    if callee == LIS_CHUNK { return CBPIR_OP_SUSPEND_CHUNK }
+    return CBPIR_OP_NOP
+}
+
+fn cbenc_bin_opcode(op: String) -> u16 {
+    if op == "+" { return CBPIR_OP_ADD }
+    if op == "-" { return CBPIR_OP_SUB }
+    if op == "*" { return CBPIR_OP_MUL }
+    if op == "/" { return CBPIR_OP_DIV }
+    if op == "%" { return CBPIR_OP_REM }
+    if op == "==" { return CBPIR_OP_EQ }
+    if op == "!=" { return CBPIR_OP_NE }
+    if op == "<" { return CBPIR_OP_LT }
+    if op == "<=" { return CBPIR_OP_LE }
+    if op == ">" { return CBPIR_OP_GT }
+    if op == ">=" { return CBPIR_OP_GE }
+    if op == "&" { return CBPIR_OP_BIT_AND }
+    if op == "|" { return CBPIR_OP_BIT_OR }
+    if op == "^" { return CBPIR_OP_BIT_XOR }
+    if op == "<<" { return CBPIR_OP_SHL }
+    if op == ">>" { return CBPIR_OP_SHR }
+    if op == "&&" { return CBPIR_OP_LOG_AND }
+    if op == "||" { return CBPIR_OP_LOG_OR }
+    if op == "++" { return CBPIR_OP_STR_CONCAT }
+    return CBPIR_OP_NOP
+}
+
+fn cbenc_intop_kind(op: String) -> u32 {
+    if op == "checked_add" { return CBPIR_INTOP_CHECKED_ADD }
+    if op == "checked_sub" { return CBPIR_INTOP_CHECKED_SUB }
+    if op == "checked_mul" { return CBPIR_INTOP_CHECKED_MUL }
+    if op == "wrapping_add" { return CBPIR_INTOP_WRAPPING_ADD }
+    if op == "wrapping_sub" { return CBPIR_INTOP_WRAPPING_SUB }
+    if op == "wrapping_mul" { return CBPIR_INTOP_WRAPPING_MUL }
+    if op == "saturating_add" { return CBPIR_INTOP_SATURATING_ADD }
+    if op == "saturating_sub" { return CBPIR_INTOP_SATURATING_SUB }
+    if op == "saturating_mul" { return CBPIR_INTOP_SATURATING_MUL }
+    if op == "overflowing_add" { return CBPIR_INTOP_OVERFLOWING_ADD }
+    if op == "overflowing_sub" { return CBPIR_INTOP_OVERFLOWING_SUB }
+    if op == "overflowing_mul" { return CBPIR_INTOP_OVERFLOWING_MUL }
+    if op == "rotl" { return CBPIR_INTOP_ROTL }
+    if op == "rotr" { return CBPIR_INTOP_ROTR }
+    return 0
+}
+
+fn cbenc_update_op(op: String) -> u32 {
+    if op == "+=" || op == "+" { return CBPIR_UPD_ADD }
+    if op == "-=" || op == "-" { return CBPIR_UPD_SUB }
+    if op == "*=" || op == "*" { return CBPIR_UPD_MUL }
+    if op == "/=" || op == "/" { return CBPIR_UPD_DIV }
+    if op == "%=" || op == "%" { return CBPIR_UPD_REM }
+    if op == "&=" || op == "&" { return CBPIR_UPD_AND }
+    if op == "|=" || op == "|" { return CBPIR_UPD_OR }
+    if op == "^=" || op == "^" { return CBPIR_UPD_XOR }
+    if op == "<<=" || op == "<<" { return CBPIR_UPD_SHL }
+    if op == ">>=" || op == ">>" { return CBPIR_UPD_SHR }
+    return 0
+}
+
+fn cbenc_rmw_op(op: String) -> u32 {
+    if op == "exchange" || op == "xchg" { return CBPIR_RMW_XCHG }
+    if op == "fetch_add" || op == "add" { return CBPIR_RMW_ADD }
+    if op == "fetch_sub" || op == "sub" { return CBPIR_RMW_SUB }
+    if op == "fetch_and" || op == "and" { return CBPIR_RMW_AND }
+    if op == "fetch_or" || op == "or" { return CBPIR_RMW_OR }
+    if op == "fetch_xor" || op == "xor" { return CBPIR_RMW_XOR }
+    if op == "fetch_min" || op == "min" { return CBPIR_RMW_MIN }
+    if op == "fetch_max" || op == "max" { return CBPIR_RMW_MAX }
+    return 0
+}
+
+fn cbenc_pattern_kind(kind: String) -> u32 {
+    if kind == "default" { return CBPIR_PAT_DEFAULT }
+    if kind == "int" { return CBPIR_PAT_INT }
+    if kind == "bool" { return CBPIR_PAT_BOOL }
+    if kind == "some" { return CBPIR_PAT_SOME }
+    if kind == "none" { return CBPIR_PAT_NONE_OPT }
+    if kind == "ok" { return CBPIR_PAT_OK }
+    if kind == "err" { return CBPIR_PAT_ERR }
+    if kind == "variant" { return CBPIR_PAT_VARIANT }
+    if kind == "errunion" { return CBPIR_PAT_ERRUNION }
+    return CBPIR_PAT_NONE
+}
+
+fn cbenc_wrap_kind(tag: String) -> u32 {
+    if tag == "some" { return CBPIR_WRAP_SOME }
+    if tag == "none" { return CBPIR_WRAP_NONE }
+    if tag == "ok" { return CBPIR_WRAP_OK }
+    if tag == "err" { return CBPIR_WRAP_ERR }
+    return 0
+}
+
+fn cbenc_value_id(op: PirOperand) -> Result[u32, String] {
+    if op.kind == PIR_VALUE { return Ok(op.lo) }
+    if op.kind == PIR_LITERAL && cbenc_i64(op.type_id) == LKP_PIR_EXPR_REF && op.hi >= 8 {
+        return Err("cbpir_encode: use cbenc_arg_value for EXPR_REF")
+    }
+    return Err("cbpir_encode: expected PIR_VALUE operand")
+}
+
+fn cbenc_arg_value(ctx: CbpirEncCtx, op: PirOperand) -> Result[u32, String] {
+    if op.kind == PIR_VALUE { return Ok(op.lo) }
+    if op.kind == PIR_LITERAL && cbenc_i64(op.type_id) == LKP_PIR_EXPR_REF && op.hi >= 8 {
+        let idx = builtin.bitcast[i64](cbenc_op_word(ctx, op, 0, 8))
+        return Ok(cbenc_u32(idx))
+    }
+    return Err("cbpir_encode: expected value/expr operand")
+}
+
+fn cbenc_arg_block(ctx: CbpirEncCtx, op: PirOperand) -> Result[u32, String] {
+    if op.kind == PIR_LITERAL && cbenc_i64(op.type_id) == LKP_PIR_BLOCK_REF && op.hi >= 8 {
+        let idx = builtin.bitcast[i64](cbenc_op_word(ctx, op, 0, 8))
+        return Ok(cbenc_u32(idx))
+    }
+    return Err("cbpir_encode: expected block operand")
+}
+
+fn cbenc_arg_word(ctx: CbpirEncCtx, op: PirOperand) -> Result[String, String] {
+    if op.kind == PIR_LITERAL {
+        let ty = cbenc_i64(op.type_id)
+        if ty == LKP_PIR_WORD { return cbenc_op_text(ctx, op, 0) }
+        if ty == LKP_PIR_NUMERIC_WORD && op.hi >= 17 { return cbenc_op_text(ctx, op, 17) }
+        if ty == LKP_PIR_STRING { return cbenc_op_text(ctx, op, 0) }
+        if ty >= LKP_PIR_TYPE_BASE && op.hi > 0 { return cbenc_op_text(ctx, op, 1) }
+        if ty == LKP_PIR_BINDING && op.hi >= 8 { return cbenc_op_text(ctx, op, 8) }
+    }
+    if op.kind == PIR_SYMBOL { return cbenc_op_text(ctx, op, 0) }
+    return Err("cbpir_encode: expected word/text operand")
+}
+
+fn cbenc_push_tagged_arg(mut ctx: CbpirEncCtx, op: PirOperand, mut saw_affine: bool) -> Result[bool, String] {
+    if op.kind == PIR_VALUE {
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+        let _ = try ctx.pool.push_extra(op.lo)
+        return Ok(saw_affine)
+    }
+    if op.kind != PIR_LITERAL {
+        return Err("cbpir_encode: unexpected structured operand kind")
+    }
+    let ty = cbenc_i64(op.type_id)
+    if ty >= LKP_PIR_TYPE_BASE {
+        let tid = ty - LKP_PIR_TYPE_BASE
+        if cbenc_affine_at(ctx.affine_types, tid) { saw_affine = true }
+        if op.hi == 0 {
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_TYPE)
+            let _ = try ctx.pool.push_extra(cbenc_u32(tid))
+        } else {
+            let sym = try ctx.pool.intern_sym(try cbenc_op_text(ctx, op, 1))
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_BINDING)
+            let _ = try ctx.pool.push_extra(sym)
+            let _ = try ctx.pool.push_extra(cbenc_u32(tid))
+        }
+        return Ok(saw_affine)
+    }
+    if ty == LKP_PIR_WORD {
+        let sym = try ctx.pool.intern_sym(try cbenc_op_text(ctx, op, 0))
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_SYM)
+        let _ = try ctx.pool.push_extra(sym)
+        return Ok(saw_affine)
+    }
+    if ty == LKP_PIR_STRING {
+        let s = try cbenc_op_text(ctx, op, 0)
+        let cid = try ctx.pool.intern_const_str(s, CBPIR_NONE)
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_CONST)
+        let _ = try ctx.pool.push_extra(cid)
+        return Ok(saw_affine)
+    }
+    if ty == LKP_PIR_NUMERIC_WORD && op.hi >= 17 {
+        let nflags = cbenc_op_word(ctx, op, 0, 1)
+        let bits = if (nflags & 2) != 0 { cbenc_op_word(ctx, op, 9, 8) } else { cbenc_op_word(ctx, op, 1, 8) }
+        let sub = if (nflags & 2) != 0 { CBPIR_CONST_F64 } else { CBPIR_CONST_INT }
+        let cid = try ctx.pool.intern_const_scalar(bits, sub, CBPIR_NONE)
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_CONST)
+        let _ = try ctx.pool.push_extra(cid)
+        return Ok(saw_affine)
+    }
+    if op.hi >= 8 {
+        let ref_id = builtin.bitcast[i64](cbenc_op_word(ctx, op, 0, 8))
+        if ty == LKP_PIR_BINDING {
+            let sym = try ctx.pool.intern_sym(try cbenc_op_text(ctx, op, 8))
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_BINDING)
+            let _ = try ctx.pool.push_extra(sym)
+            let _ = try ctx.pool.push_extra(CBPIR_NONE)
+            return Ok(saw_affine)
+        }
+        if ty == LKP_PIR_BLOCK_REF {
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_BLOCK)
+            let _ = try ctx.pool.push_extra(cbenc_u32(ref_id))
+            return Ok(saw_affine)
+        }
+        if ty == LKP_PIR_EXPR_REF {
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+            let _ = try ctx.pool.push_extra(cbenc_u32(ref_id))
+            return Ok(saw_affine)
+        }
+    }
+    return Err("cbpir_encode: invalid structured operand payload")
+}
+
+struct CbpirPodFlags {
+    has_defer: bool,
+    pinned: bool,
+    has_coro: bool,
+}
+
+fn cbenc_lower_atomic(mut ctx: CbpirEncCtx, row: PirInst, count: i64, mut out: CbpirInst) -> Result[CbpirInst, String] {
+    if count < 4 { return Err("cbpir_encode: malformed ATOMIC intrinsic") }
+    let op = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 2))
+    let width = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 3))
+    let success = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 4))
+    let failure = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 5))
+    let succ_ord = cbpir_atomic_ord_from_str(success)
+    let fail_ord = cbpir_atomic_ord_from_str(failure)
+    out.flags = out.flags | cbpir_pack_atomic_ord(succ_ord)
+    if starts_with(width, "u") { out.flags = out.flags | CBPIR_IF_UNSIGNED }
+
+    if op == "spin_hint" {
+        out.opcode = CBPIR_OP_ATOMIC_SPIN_HINT
+        return Ok(out)
+    }
+    if op == "fence" || op == "compiler_fence" {
+        out.opcode = CBPIR_OP_ATOMIC_FENCE
+        if op == "compiler_fence" {
+            out.flags = out.flags | CBPIR_IF_SCOPED
+            out.op0 = 1
+        }
+        return Ok(out)
+    }
+    let width_sym = try ctx.pool.intern_sym(width)
+    let addr = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 6))
+    if op == "load" {
+        out.opcode = CBPIR_OP_ATOMIC_LOAD
+        out.op0 = addr
+        out.op1 = width_sym
+        return Ok(out)
+    }
+    if op == "store" {
+        out.opcode = CBPIR_OP_ATOMIC_STORE
+        out.op0 = addr
+        out.op1 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 7))
+        out.op2 = width_sym
+        return Ok(out)
+    }
+    if op == "cmpxchg" || op == "cmpxchg_weak" {
+        out.opcode = CBPIR_OP_ATOMIC_CMPXCHG
+        if op == "cmpxchg_weak" { out.flags = out.flags | CBPIR_IF_AUX_A }
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        let _ = try ctx.pool.push_extra(addr)
+        let _ = try ctx.pool.push_extra(try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 7)))
+        let _ = try ctx.pool.push_extra(try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 8)))
+        let _ = try ctx.pool.push_extra(try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 9)))
+        out.op0 = start
+        out.op1 = width_sym
+        out.op2 = builtin.to[u32](fail_ord)
+        return Ok(out)
+    }
+    let rmw = cbenc_rmw_op(op)
+    if rmw == 0 { return Err("cbpir_encode: unknown atomic op '" + op + "'") }
+    out.opcode = CBPIR_OP_ATOMIC_RMW
+    out.op0 = addr
+    out.op1 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 7))
+    out.op2 = rmw
+    return Ok(out)
+}
+
+fn cbenc_lower_intrinsic(mut ctx: CbpirEncCtx, row: PirInst, name: String, mut out: CbpirInst,
+                         mut pflags: CbpirPodFlags) -> Result[(CbpirInst, CbpirPodFlags), String] {
+    let count = try cbenc_ordinal(ctx, row, 1)
+    let total = cbenc_i64(row.op1)
+    if count < 0 || count > total - 3 {
+        return Err("cbpir_encode: malformed structured intrinsic '" + name + "'")
+    }
+
+    // Check trailing pattern & cleanups.
+    let mut next = count + 2
+    let pat_op = try cbenc_extra_op(ctx, row, next)
+    next += 1
+    let mut pat_kind: u32 = CBPIR_PAT_NONE
+    let mut pat_tag: i64 = 0
+    let mut pat_member: i64 = -1
+    if pat_op.kind == PIR_LITERAL && cbenc_i64(pat_op.type_id) == LKP_PIR_WORD && pat_op.hi > 0 {
+        pat_kind = cbenc_pattern_kind(try cbenc_op_text(ctx, pat_op, 0))
+        pat_tag = try cbenc_ordinal(ctx, row, next)
+        pat_member = try cbenc_ordinal(ctx, row, next + 1)
+        next += 2
+    }
+    let cleanup_count = if next < total { total - next } else { 0 }
+    let mut cleanups_start: u32 = 0
+    if cleanup_count > 0 {
+        pflags.has_defer = true
+        out.flags = out.flags | CBPIR_IF_HAS_CLEANUPS
+        cleanups_start = cbenc_u32(ctx.pool.extra_u32.len())
+        for ci in next..total {
+            let cid = try cbenc_ordinal(ctx, row, ci)
+            let _ = try ctx.pool.push_extra(cbenc_u32(cid))
+        }
+    }
+
+    // Scan operands for affine/pinned types.
+    for ai in 0..count {
+        let aop = try cbenc_extra_op(ctx, row, ai + 2)
+        if aop.kind == PIR_LITERAL && cbenc_i64(aop.type_id) >= LKP_PIR_TYPE_BASE {
+            let tid = cbenc_i64(aop.type_id) - LKP_PIR_TYPE_BASE
+            if cbenc_affine_at(ctx.affine_types, tid) { pflags.pinned = true }
+        }
+    }
+
+    // --- Dispatch EVERY structured intrinsic to a dense numeric CBPIR_OP_* ---
+    if name == "bin" && count >= 3 {
+        let op_str = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 2))
+        let bin_op = cbenc_bin_opcode(op_str)
+        if bin_op == CBPIR_OP_NOP { return Err("cbpir_encode: unknown bin op '" + op_str + "'") }
+        out.opcode = bin_op
+        out.op0 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 3))
+        out.op1 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 4))
+        let lhs_op = try cbenc_extra_op(ctx, row, 3)
+        let lhs_ty = if lhs_op.kind == PIR_VALUE { try cbenc_type_id(ctx, lhs_op.type_id) } else { out.type_id }
+        out.flags = out.flags | cbenc_numeric_flags(ctx, lhs_ty)
+        return Ok((out, pflags))
+    }
+
+    if name == "un" && count >= 2 {
+        let op_str = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 2))
+        let arg = try cbenc_extra_op(ctx, row, 3)
+        if op_str == "-" { out.opcode = CBPIR_OP_NEG; out.flags = out.flags | cbenc_numeric_flags(ctx, out.type_id) }
+        else if op_str == "!" { out.opcode = CBPIR_OP_NOT }
+        else if op_str == "~" { out.opcode = CBPIR_OP_BIT_NOT }
+        else if op_str == "*" { out.opcode = CBPIR_OP_DEREF }
+        else if op_str == "&" { out.opcode = CBPIR_OP_ADDR_LOCAL }
+        else if op_str == "&mut" { out.opcode = CBPIR_OP_ADDR_LOCAL; out.flags = out.flags | CBPIR_IF_AUX_A }
+        else { return Err("cbpir_encode: unknown unary op '" + op_str + "'") }
+        if arg.kind == PIR_VALUE || (arg.kind == PIR_LITERAL && cbenc_i64(arg.type_id) == LKP_PIR_EXPR_REF) {
+            out.op0 = try cbenc_arg_value(ctx, arg)
+        } else {
+            out.op0 = try ctx.pool.intern_sym(try cbenc_arg_word(ctx, arg))
+        }
+        return Ok((out, pflags))
+    }
+
+    if name == "intop" && count >= 3 {
+        let op_str = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 2))
+        let ik = cbenc_intop_kind(op_str)
+        if ik == 0 { return Err("cbpir_encode: unknown intop '" + op_str + "'") }
+        out.opcode = CBPIR_OP_INTOP
+        out.op0 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 3))
+        out.op1 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 4))
+        out.op2 = ik
+        out.flags = out.flags | cbenc_numeric_flags(ctx, out.type_id)
+        return Ok((out, pflags))
+    }
+
+    if name == "ATOMIC" {
+        out = try cbenc_lower_atomic(mut ctx, row, count, out)
+        return Ok((out, pflags))
+    }
+
+    if name == "var" && count >= 1 {
+        out.opcode = CBPIR_OP_VAR
+        out.op0 = try ctx.pool.intern_sym(try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 2)))
+        return Ok((out, pflags))
+    }
+
+    if (name == "LET" || name == "let") && count >= 3 {
+        // KIR LET operand order: [0: type, 1: init_expr, 2: binding(name, type)]
+        out.opcode = CBPIR_OP_LET
+        let ty_op = try cbenc_extra_op(ctx, row, 2)
+        let val_op = try cbenc_extra_op(ctx, row, 3)
+        let bind_op = try cbenc_extra_op(ctx, row, 4)
+        out.op0 = try ctx.pool.intern_sym(try cbenc_arg_word(ctx, bind_op))
+        out.op1 = try cbenc_arg_value(ctx, val_op)
+        out.op2 = if ty_op.kind == PIR_LITERAL && cbenc_i64(ty_op.type_id) >= LKP_PIR_TYPE_BASE {
+            cbenc_u32(cbenc_i64(ty_op.type_id) - LKP_PIR_TYPE_BASE)
+        } else if bind_op.kind == PIR_LITERAL && cbenc_i64(bind_op.type_id) >= LKP_PIR_TYPE_BASE {
+            cbenc_u32(cbenc_i64(bind_op.type_id) - LKP_PIR_TYPE_BASE)
+        } else { CBPIR_NONE }
+        return Ok((out, pflags))
+    }
+
+    if (name == "RET" || name == "ret") {
+        out.opcode = CBPIR_OP_RETURN
+        out.op0 = if count >= 1 { try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 2)) } else { CBPIR_NONE }
+        out.op1 = cleanups_start
+        out.op2 = cbenc_u32(cleanup_count)
+        return Ok((out, pflags))
+    }
+
+    if (name == "BREAK" || name == "break") {
+        out.opcode = CBPIR_OP_BREAK
+        out.op0 = if count >= 1 { try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 2)) } else { CBPIR_NONE }
+        out.op1 = cleanups_start
+        out.op2 = cbenc_u32(cleanup_count)
+        return Ok((out, pflags))
+    }
+
+    if (name == "CONTINUE" || name == "continue") {
+        out.opcode = CBPIR_OP_CONTINUE
+        out.op0 = CBPIR_NONE
+        out.op1 = cleanups_start
+        out.op2 = cbenc_u32(cleanup_count)
+        return Ok((out, pflags))
+    }
+
+    if (name == "DEFER" || name == "defer") && count >= 1 {
+        pflags.has_defer = true
+        out.opcode = CBPIR_OP_DEFER
+        out.op0 = try cbenc_arg_block(ctx, try cbenc_extra_op(ctx, row, 2))
+        return Ok((out, pflags))
+    }
+
+    if (name == "IF" || name == "if") && count >= 2 {
+        out.opcode = CBPIR_OP_BRANCH
+        out.op0 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 2))
+        out.op1 = try cbenc_arg_block(ctx, try cbenc_extra_op(ctx, row, 3))
+        out.op2 = if count >= 3 { try cbenc_arg_block(ctx, try cbenc_extra_op(ctx, row, 4)) } else { CBPIR_NONE }
+        return Ok((out, pflags))
+    }
+
+    if name == "ifexpr" && count >= 3 {
+        // ifexpr [type?] cond then else
+        let base_i = if count >= 4 { 3 } else { 2 }
+        out.opcode = CBPIR_OP_IF_EXPR
+        out.op0 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, base_i))
+        out.op1 = try cbenc_arg_block(ctx, try cbenc_extra_op(ctx, row, base_i + 1))
+        out.op2 = try cbenc_arg_block(ctx, try cbenc_extra_op(ctx, row, base_i + 2))
+        return Ok((out, pflags))
+    }
+
+    if (name == "ARM" || name == "arm" || name == "DEFAULT" || name == "default") && count >= 1 {
+        out.opcode = CBPIR_OP_MATCH_ARM
+        let last_op = try cbenc_extra_op(ctx, row, count + 1)
+        out.op0 = try cbenc_arg_block(ctx, last_op)
+        out.op1 = if pat_kind != CBPIR_PAT_NONE { pat_kind }
+            else if name == "DEFAULT" || name == "default" { CBPIR_PAT_DEFAULT }
+            else { CBPIR_PAT_NONE }
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        let tag_u64 = builtin.bitcast[u64](pat_tag)
+        let _ = try ctx.pool.push_extra(builtin.truncate[u32](tag_u64))
+        let _ = try ctx.pool.push_extra(builtin.truncate[u32](tag_u64 >> 32))
+        let _ = try ctx.pool.push_extra(builtin.truncate[u32](builtin.bitcast[u64](pat_member)))
+        let _ = try ctx.pool.push_extra(cbenc_u32(count - 1))
+        for bi in 0..(count - 1) {
+            pflags.pinned = try cbenc_push_tagged_arg(mut ctx, try cbenc_extra_op(ctx, row, bi + 2), pflags.pinned)
+        }
+        out.op2 = start
+        return Ok((out, pflags))
+    }
+
+    if name == "MATCH" || name == "match" || name == "match_expr" {
+        out.opcode = CBPIR_OP_MATCH
+        if name == "match_expr" { out.flags = out.flags | CBPIR_IF_AUX_A }
+        let mut idx = 0
+        if count >= 2 {
+            let op0 = try cbenc_extra_op(ctx, row, 2)
+            if op0.kind == PIR_LITERAL && cbenc_i64(op0.type_id) >= LKP_PIR_TYPE_BASE && op0.hi == 0 {
+                idx = 1
+            }
+        }
+        if idx < count {
+            out.op0 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, idx + 2))
+            idx += 1
+        }
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        for ai in idx..count {
+            let arm_val = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, ai + 2))
+            let _ = try ctx.pool.push_extra(arm_val)
+        }
+        out.op1 = start
+        out.op2 = cbenc_u32(count - idx)
+        return Ok((out, pflags))
+    }
+
+    if name == "CLOSURE" && count >= 2 {
+        out.opcode = CBPIR_OP_CLOSURE
+        let entry_name = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 3))
+        let entry_sym = try ctx.pool.intern_sym(entry_name)
+        out.op0 = ctx.fn_by_name.get(entry_name) ?? CBPIR_NONE
+        out.op1 = if count >= 3 { try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 4)) } else { CBPIR_NONE }
+        out.op2 = entry_sym
+        return Ok((out, pflags))
+    }
+
+    if name == "FN_ADDR" && count >= 2 {
+        out.opcode = CBPIR_OP_FN_ADDR
+        let fn_name = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 3))
+        out.op0 = ctx.fn_by_name.get(fn_name) ?? CBPIR_NONE
+        out.op1 = try ctx.pool.intern_sym(fn_name)
+        return Ok((out, pflags))
+    }
+
+    if name == "INVOKE" || name == "INVOKE_NOSUSPEND" {
+        out.opcode = CBPIR_OP_INVOKE
+        if name == "INVOKE_NOSUSPEND" { out.flags = out.flags | CBPIR_IF_DYN_SYNC }
+        out.op2 = if count >= 1 { try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 2)) } else { CBPIR_NONE }
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        for ai in 1..count {
+            let _ = try ctx.pool.push_extra(try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, ai + 2)))
+        }
+        out.op0 = start
+        out.op1 = if count > 1 { cbenc_u32(count - 1) } else { 0 }
+        return Ok((out, pflags))
+    }
+
+    if name == "SPAWN_CLOSURE" || name == "SCOPE_SPAWN_CLOSURE" {
+        pflags.has_coro = true
+        out.opcode = CBPIR_OP_SPAWN_CLOSURE
+        if name == "SCOPE_SPAWN_CLOSURE" { out.flags = out.flags | CBPIR_IF_SCOPED }
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        for ai in 0..count {
+            pflags.pinned = try cbenc_push_tagged_arg(mut ctx, try cbenc_extra_op(ctx, row, ai + 2), pflags.pinned)
+        }
+        out.op0 = start
+        out.op1 = cbenc_u32(ctx.pool.extra_u32.len() - cbenc_i64(start))
+        return Ok((out, pflags))
+    }
+
+    if name == "make_dyn" && count >= 3 {
+        out.opcode = CBPIR_OP_MAKE_DYN
+        let trait_name = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 2))
+        let concrete_name = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 3))
+        let val_op = try cbenc_extra_op(ctx, row, 4)
+        out.op0 = try cbenc_arg_value(ctx, val_op)
+        let mut vt_id: u32 = CBPIR_NONE
+        let mut concrete_tid: u32 = CBPIR_NONE
+        for gi in 0..ctx.decls.globals.len() {
+            let g = ctx.decls.globals.index_get(gi)
+            if g.kind == "VTABLE" && g.target == trait_name && g.type_id >= 0 && g.type_id < ctx.decls.types.len() {
+                if ctx.decls.types.index_get(g.type_id).name == concrete_name {
+                    vt_id = cbenc_u32(gi)
+                    concrete_tid = cbenc_u32(g.type_id)
+                    break
+                }
+            }
+        }
+        out.op1 = vt_id
+        out.op2 = concrete_tid
+        return Ok((out, pflags))
+    }
+
+    if name == "dyn_call" || name == "dyn_call_nosuspend" {
+        out.opcode = CBPIR_OP_DYN_CALL
+        if name == "dyn_call_nosuspend" { out.flags = out.flags | CBPIR_IF_DYN_SYNC }
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        for ai in 0..count {
+            pflags.pinned = try cbenc_push_tagged_arg(mut ctx, try cbenc_extra_op(ctx, row, ai + 2), pflags.pinned)
+        }
+        out.op0 = start
+        out.op1 = cbenc_u32(ctx.pool.extra_u32.len() - cbenc_i64(start))
+        return Ok((out, pflags))
+    }
+
+    if name == "field" && count >= 2 {
+        out.opcode = CBPIR_OP_FIELD
+        out.op0 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 2))
+        let fname = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 3))
+        out.op2 = try ctx.pool.intern_sym(fname)
+        // Resolve exact field index when base type is a known struct!
+        let base_op = try cbenc_extra_op(ctx, row, 2)
+        let mut fidx: u32 = CBPIR_NONE
+        if base_op.kind == PIR_VALUE && base_op.type_id != PIR_NONE {
+            let bti = cbenc_i64(base_op.type_id) - LKP_PIR_TYPE_BASE
+            if bti >= 0 && bti < ctx.decls.types.len() {
+                let mut sty = ctx.decls.types.index_get(bti)
+                if (sty.kind == "ref" || sty.kind == "ptr" || sty.kind == "ptr_mut") && sty.first >= 0 {
+                    sty = ctx.decls.types.index_get(sty.first)
+                }
+                for fi in 0..sty.fields.len() {
+                    if sty.fields.index_get(fi).name == fname {
+                        fidx = cbenc_u32(fi)
+                        break
+                    }
+                }
+            }
+        }
+        out.op1 = fidx
+        return Ok((out, pflags))
+    }
+
+    if name == "wrap" && count >= 1 {
+        out.opcode = CBPIR_OP_WRAP
+        let tag = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 2))
+        out.op1 = cbenc_wrap_kind(tag)
+        out.op0 = if count >= 2 {
+            let last = try cbenc_extra_op(ctx, row, count + 1)
+            if last.kind == PIR_VALUE || (last.kind == PIR_LITERAL && cbenc_i64(last.type_id) == LKP_PIR_EXPR_REF) {
+                try cbenc_arg_value(ctx, last)
+            } else { CBPIR_NONE }
+        } else { CBPIR_NONE }
+        return Ok((out, pflags))
+    }
+
+    if name == "cast" || name == "bitcast" || name == "widen" {
+        out.opcode = if name == "cast" { CBPIR_OP_CAST } else if name == "bitcast" { CBPIR_OP_BITCAST } else { CBPIR_OP_WIDEN }
+        // Operand layout is [type, expr] or [expr]
+        let expr_op = try cbenc_extra_op(ctx, row, count + 1)
+        out.op0 = try cbenc_arg_value(ctx, expr_op)
+        return Ok((out, pflags))
+    }
+
+    if name == "sizeof" || name == "ALIGNOF" || name == "alignof" {
+        out.opcode = if name == "sizeof" { CBPIR_OP_SIZEOF } else { CBPIR_OP_ALIGNOF }
+        if count >= 1 {
+            let top = try cbenc_extra_op(ctx, row, 2)
+            if top.kind == PIR_LITERAL && cbenc_i64(top.type_id) >= LKP_PIR_TYPE_BASE {
+                out.op0 = cbenc_u32(cbenc_i64(top.type_id) - LKP_PIR_TYPE_BASE)
+            }
+        }
+        return Ok((out, pflags))
+    }
+
+    if name == "likely" || name == "unlikely" {
+        out.opcode = CBPIR_OP_BRANCH_HINT
+        out.flags = out.flags | (if name == "likely" { CBPIR_IF_LIKELY } else { CBPIR_IF_UNLIKELY })
+        if count >= 1 { out.op0 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, 2)) }
+        return Ok((out, pflags))
+    }
+
+    if name == "PTR_LOAD" || name == "PTR_LOAD_VERIFIED" || name == "PTR_LOAD_VERIFIED_INVARIANT" {
+        out.opcode = CBPIR_OP_PTR_LOAD
+        if name == "PTR_LOAD_VERIFIED" || name == "PTR_LOAD_VERIFIED_INVARIANT" { out.flags = out.flags | CBPIR_IF_VERIFIED }
+        if name == "PTR_LOAD_VERIFIED_INVARIANT" { out.flags = out.flags | CBPIR_IF_AUX_A }
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        for ai in 0..count {
+            pflags.pinned = try cbenc_push_tagged_arg(mut ctx, try cbenc_extra_op(ctx, row, ai + 2), pflags.pinned)
+        }
+        out.op0 = start
+        out.op1 = cbenc_u32(ctx.pool.extra_u32.len() - cbenc_i64(start))
+        return Ok((out, pflags))
+    }
+
+    if name == "PTR_STORE" || name == "PTR_STORE_VERIFIED" {
+        out.opcode = CBPIR_OP_PTR_STORE
+        if name == "PTR_STORE_VERIFIED" { out.flags = out.flags | CBPIR_IF_VERIFIED }
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        for ai in 0..count {
+            pflags.pinned = try cbenc_push_tagged_arg(mut ctx, try cbenc_extra_op(ctx, row, ai + 2), pflags.pinned)
+        }
+        out.op0 = start
+        out.op1 = cbenc_u32(ctx.pool.extra_u32.len() - cbenc_i64(start))
+        return Ok((out, pflags))
+    }
+
+    if name == "void" {
+        out.opcode = CBPIR_OP_VOID_VAL
+        return Ok((out, pflags))
+    }
+
+    // Remaining structured ops: map name -> exact dense numeric opcode + tagged extra args!
+    let mut opcode: u16 = CBPIR_OP_NOP
+    if name == "SET" || name == "set" { opcode = CBPIR_OP_SET }
+    else if name == "UPDATE" || name == "update" {
+        opcode = CBPIR_OP_UPDATE
+        if count >= 2 {
+            let maybe_op = try cbenc_extra_op(ctx, row, 2)
+            if maybe_op.kind == PIR_LITERAL && cbenc_i64(maybe_op.type_id) == LKP_PIR_WORD {
+                out.op2 = cbenc_update_op(try cbenc_op_text(ctx, maybe_op, 0))
+            }
+        }
+    }
+    else if name == "WHILE" || name == "while" { opcode = CBPIR_OP_WHILE }
+    else if name == "FOR" || name == "for" { opcode = CBPIR_OP_FOR }
+    else if name == "EXPR" || name == "expr" { opcode = CBPIR_OP_EXPR_STMT }
+    else if name == "try" { opcode = CBPIR_OP_TRY }
+    else if name == "orelse" { opcode = CBPIR_OP_ORELSE }
+    else if name == "catch" { opcode = CBPIR_OP_CATCH }
+    else if name == "WITH_MEM" || name == "with_mem" { opcode = CBPIR_OP_WITH_MEM }
+    else if name == "WITH_CTX" || name == "with_ctx" { opcode = CBPIR_OP_WITH_CTX }
+    else if name == "with_expr" || name == LKP_PIR_SELECT || name == LKP_PIR_SELECT_FAIR {
+        opcode = CBPIR_OP_WITH_EXPR
+        if name == LKP_PIR_SELECT || name == LKP_PIR_SELECT_FAIR { pflags.has_coro = true }
+        if name == LKP_PIR_SELECT_FAIR { out.flags = out.flags | CBPIR_IF_FAIR }
+    }
+    else if name == "MUST_TAIL_CALL" || name == "must_tail_call" { opcode = CBPIR_OP_MUST_TAIL_CALL }
+    else if name == "enum" { opcode = CBPIR_OP_ENUM_CTOR }
+    else if name == "struct" { opcode = CBPIR_OP_AGGREGATE }
+    else if name == "struct_spread" { opcode = CBPIR_OP_STRUCT_SPREAD }
+    else if name == "struct_view" { opcode = CBPIR_OP_STRUCT_SPREAD; out.flags = out.flags | CBPIR_IF_AUX_A }
+    else if name == "ARRAY_LIT" { opcode = CBPIR_OP_ARRAY_LIT }
+    else if name == "ARRAY_REPEAT" { opcode = CBPIR_OP_ARRAY_REPEAT }
+    else if name == "ARRAY_GET" { opcode = CBPIR_OP_ARRAY_GET }
+    else if name == "ARRAY_SET" { opcode = CBPIR_OP_ARRAY_SET }
+    else if name == "ARRAY_WITH" { opcode = CBPIR_OP_ARRAY_WITH }
+    else if name == "ARRAY_SUB" { opcode = CBPIR_OP_ARRAY_SUB }
+    else if name == "SLICE_LITERAL" { opcode = CBPIR_OP_SLICE_LIT }
+    else if name == "SLICE_LEN" || name == "slice_len" { opcode = CBPIR_OP_SLICE_LEN }
+    else if name == "SLICE_INDEX" || name == "slice_index" { opcode = CBPIR_OP_SLICE_INDEX }
+    else if name == "SLICE_BYTE" || name == "slice_byte" { opcode = CBPIR_OP_SLICE_INDEX; out.flags = out.flags | CBPIR_IF_AUX_A }
+    else if name == "SLICE_SUB" || name == "slice_sub" { opcode = CBPIR_OP_SLICE_SUB }
+    else if name == "SLICE_RANGE" { opcode = CBPIR_OP_SLICE_SUB; out.flags = out.flags | CBPIR_IF_AUX_A }
+    else if name == "STRING_SUB" { opcode = CBPIR_OP_STRING_SUB }
+    else if name == "NEW" || name == "new" || name == "NEW_IN" || name == "new_in" {
+        opcode = CBPIR_OP_NEW
+        if name == "NEW_IN" || name == "new_in" { out.flags = out.flags | CBPIR_IF_AUX_A }
+    }
+    else if name == "TYPED_ALLOC" { opcode = CBPIR_OP_TYPED_ALLOC }
+    else if name == "BOX_ALLOC" { opcode = CBPIR_OP_BOX_OP; out.op2 = CBPIR_BOX_ALLOC }
+    else if name == "BOX_FREE" { opcode = CBPIR_OP_BOX_OP; out.op2 = CBPIR_BOX_FREE }
+    else if name == "BOX_LOAD" { opcode = CBPIR_OP_BOX_OP; out.op2 = CBPIR_BOX_LOAD }
+    else if name == "CHANNEL_PACK" { opcode = CBPIR_OP_CHANNEL_OP; out.op2 = CBPIR_CHAN_PACK }
+    else if name == "CHANNEL_UNPACK" { opcode = CBPIR_OP_CHANNEL_OP; out.op2 = CBPIR_CHAN_UNPACK }
+    else if name == "CHANNEL_DISCARD" { opcode = CBPIR_OP_CHANNEL_OP; out.op2 = CBPIR_CHAN_DISCARD }
+    else if name == "SELECT_WAIT_FAIR" { opcode = CBPIR_OP_SELECT_WAIT; out.flags = out.flags | CBPIR_IF_FAIR; pflags.has_coro = true }
+    else if name == "CTX_ID" { opcode = CBPIR_OP_CTX_ID }
+    else if name == "ctx_get" { opcode = CBPIR_OP_CTX_GET }
+    else if name == "evidence_get" { opcode = CBPIR_OP_EVIDENCE_GET }
+    else if name == "ASSERT" { opcode = CBPIR_OP_ASSERT }
+    else if name == "FMT_SPEC" || name == "fmt_spec" { opcode = CBPIR_OP_FMT_SPEC }
+    else if name == "mem" { opcode = CBPIR_OP_MEM_OP; out.op2 = CBPIR_MEM_PUSH }
+    else if name == "mem_pop" { opcode = CBPIR_OP_MEM_OP; out.op2 = CBPIR_MEM_POP }
+    else {
+        return Err("cbpir_encode: unmapped PIR intrinsic opcode '" + name + "'")
+    }
+
+    out.opcode = opcode
+    let start = cbenc_u32(ctx.pool.extra_u32.len())
+    for ai in 0..count {
+        pflags.pinned = try cbenc_push_tagged_arg(mut ctx, try cbenc_extra_op(ctx, row, ai + 2), pflags.pinned)
+    }
+    out.op0 = start
+    out.op1 = cbenc_u32(ctx.pool.extra_u32.len() - cbenc_i64(start))
+    if cleanup_count > 0 && out.op2 == 0 {
+        out.op2 = cleanups_start
+    }
+    return Ok((out, pflags))
+}
+
+fn cbenc_lower_const(mut ctx: CbpirEncCtx, row: PirInst, mut out: CbpirInst) -> Result[CbpirInst, String] {
+    let lit = ctx.pools.operands.index_get(cbenc_i64(row.op0))
+    if out.type_id == CBPIR_NONE { return Err("cbpir_encode: const missing type_id") }
+    let ty = ctx.pool.types.index_get(cbenc_i64(out.type_id))
+    out.opcode = CBPIR_OP_CONST
+    if ty.kind == CBPIR_TY_STRING {
+        let s = try cbenc_op_text(ctx, lit, 0)
+        out.op0 = try ctx.pool.intern_const_str(s, out.type_id)
+        return Ok(out)
+    }
+    if lit.hi == 0 || lit.hi > 8 { return Err("cbpir_encode: invalid scalar const byte width") }
+    let raw_bits = cbenc_op_word(ctx, lit, 0, cbenc_i64(lit.hi))
+    let mut bits = raw_bits
+    let mut sub = CBPIR_CONST_INT
+    if ty.kind == CBPIR_TY_F32 {
+        sub = CBPIR_CONST_F32
+    } else if ty.kind == CBPIR_TY_F64 {
+        sub = CBPIR_CONST_F64
+    } else if ty.kind == CBPIR_TY_BOOL {
+        sub = CBPIR_CONST_BOOL
+    } else if ty.kind == CBPIR_TY_CHAR {
+        sub = CBPIR_CONST_CHAR
+    } else if ty.kind == CBPIR_TY_I8 || ty.kind == CBPIR_TY_I16 || ty.kind == CBPIR_TY_I32 {
+        let shift = 64 - 8 * cbenc_i64(lit.hi)
+        bits = builtin.bitcast[u64](builtin.bitcast[i64](raw_bits << builtin.bitcast[u64](shift)) >> shift)
+    }
+    out.op0 = try ctx.pool.intern_const_scalar(bits, sub, out.type_id)
+    return Ok(out)
+}
+
+fn cbenc_lower_inst(mut ctx: CbpirEncCtx, row: PirInst, mut pflags: CbpirPodFlags) -> Result[(CbpirInst, CbpirPodFlags), String] {
+    let type_id = try cbenc_type_id(ctx, row.type_id)
+    if type_id != CBPIR_NONE && cbenc_affine_at(ctx.affine_types, cbenc_i64(type_id)) {
+        pflags.pinned = true
+    }
+    let mut out = CbpirInst {
+        opcode: CBPIR_OP_NOP,
+        flags: 0,
+        result_id: if row.result_id == PIR_NONE { CBPIR_NONE } else { row.result_id },
+        type_id: type_id,
+        op0: 0,
+        op1: 0,
+        op2: 0,
+        span_id: if row.span_id == PIR_NONE { CBPIR_NONE } else { row.span_id },
+        scope_id: if row.scope_id == PIR_NONE { CBPIR_NONE } else { row.scope_id },
+    }
+
+    if row.opcode == PIR_CALL || row.opcode == PIR_CALL_RESOLVED {
+        let target_id = try cbenc_extra_id(ctx, row, 0)
+        let target = ctx.pools.operands.index_get(cbenc_i64(target_id))
+        if target.kind == PIR_SYMBOL {
+            let name = try cbenc_op_text(ctx, target, 0)
+            if cbenc_i64(target.type_id) == LKP_PIR_INTRINSIC {
+                return cbenc_lower_intrinsic(mut ctx, row, name, out, pflags)
+            }
+            // Check for stackless suspend primitives first -> dense CBPIR_OP_SUSPEND_*!
+            let susp = cbenc_suspend_opcode(name)
+            let start = cbenc_u32(ctx.pool.extra_u32.len())
+            if susp != CBPIR_OP_NOP {
+                pflags.has_coro = true
+                out.opcode = susp
+                out.op2 = ctx.fn_by_name.get(name) ?? CBPIR_NONE
+                for ai in 1..cbenc_i64(row.op1) {
+                    let arg = try cbenc_extra_op(ctx, row, ai)
+                    let _ = try ctx.pool.push_extra(try cbenc_arg_value(ctx, arg))
+                }
+                out.op0 = start
+                out.op1 = cbenc_u32(cbenc_i64(row.op1) - 1)
+                return Ok((out, pflags))
+            }
+            out.opcode = if row.opcode == PIR_CALL_RESOLVED { CBPIR_OP_CALL_RESOLVED } else { CBPIR_OP_CALL }
+            let callee_fn = ctx.fn_by_name.get(name) ?? CBPIR_NONE
+            if callee_fn != CBPIR_NONE {
+                out.op2 = callee_fn
+            } else {
+                out.flags = out.flags | CBPIR_IF_AUX_A
+                out.op2 = try ctx.pool.intern_sym(name)
+            }
+            for ai in 1..cbenc_i64(row.op1) {
+                let arg = try cbenc_extra_op(ctx, row, ai)
+                let _ = try ctx.pool.push_extra(try cbenc_arg_value(ctx, arg))
+            }
+            out.op0 = start
+            out.op1 = cbenc_u32(cbenc_i64(row.op1) - 1)
+            return Ok((out, pflags))
+        }
+        // Indirect value call -> CBPIR_OP_INVOKE.
+        out.opcode = CBPIR_OP_INVOKE
+        out.op2 = try cbenc_arg_value(ctx, target)
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        for ai in 1..cbenc_i64(row.op1) {
+            let arg = try cbenc_extra_op(ctx, row, ai)
+            let _ = try ctx.pool.push_extra(try cbenc_arg_value(ctx, arg))
+        }
+        out.op0 = start
+        out.op1 = cbenc_u32(cbenc_i64(row.op1) - 1)
+        return Ok((out, pflags))
+    }
+
+    if row.opcode == PIR_CONST {
+        out = try cbenc_lower_const(mut ctx, row, out)
+        return Ok((out, pflags))
+    }
+
+    if row.opcode == PIR_RETURN {
+        out.opcode = CBPIR_OP_RETURN
+        out.op0 = if row.op0 == PIR_NONE { CBPIR_NONE }
+            else { try cbenc_arg_value(ctx, ctx.pools.operands.index_get(cbenc_i64(row.op0))) }
+        return Ok((out, pflags))
+    }
+
+    if row.opcode == PIR_BRANCH {
+        out.opcode = CBPIR_OP_BRANCH
+        out.op0 = try cbenc_arg_value(ctx, ctx.pools.operands.index_get(cbenc_i64(row.op0)))
+        out.op1 = row.op1
+        out.op2 = row.op2
+        return Ok((out, pflags))
+    }
+
+    if row.opcode == PIR_ADD || row.opcode == PIR_SUB || row.opcode == PIR_MUL ||
+       row.opcode == PIR_DIV || row.opcode == PIR_EQ || row.opcode == PIR_LT {
+        out.opcode = row.opcode
+        let lhs = ctx.pools.operands.index_get(cbenc_i64(row.op0))
+        let rhs = ctx.pools.operands.index_get(cbenc_i64(row.op1))
+        out.op0 = try cbenc_arg_value(ctx, lhs)
+        out.op1 = try cbenc_arg_value(ctx, rhs)
+        let lhs_ty = if lhs.kind == PIR_VALUE { try cbenc_type_id(ctx, lhs.type_id) } else { out.type_id }
+        out.flags = out.flags | cbenc_numeric_flags(ctx, lhs_ty)
+        return Ok((out, pflags))
+    }
+
+    if row.opcode == PIR_AGGREGATE {
+        out.opcode = CBPIR_OP_AGGREGATE
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        for ai in 0..cbenc_i64(row.op1) {
+            let arg = try cbenc_extra_op(ctx, row, ai)
+            let _ = try ctx.pool.push_extra(try cbenc_arg_value(ctx, arg))
+        }
+        out.op0 = start
+        out.op1 = row.op1
+        return Ok((out, pflags))
+    }
+
+    if row.opcode == PIR_SWITCH {
+        out.opcode = CBPIR_OP_SWITCH
+        let selector = try cbenc_extra_op(ctx, row, 0)
+        let sel_ty = try cbenc_type_id(ctx, selector.type_id)
+        out.op2 = try cbenc_arg_value(ctx, selector)
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        let def_blk = try cbenc_extra_id(ctx, row, 1)
+        let _ = try ctx.pool.push_extra(def_blk)
+        let mut i = 2
+        while i < cbenc_i64(row.op1) {
+            let lit = try cbenc_extra_op(ctx, row, i)
+            let blk = try cbenc_extra_id(ctx, row, i + 1)
+            let bits = cbenc_op_word(ctx, lit, 0, cbenc_i64(lit.hi))
+            let cid = try ctx.pool.intern_const_scalar(bits, CBPIR_CONST_INT, sel_ty)
+            let _ = try ctx.pool.push_extra(cid)
+            let _ = try ctx.pool.push_extra(blk)
+            i += 2
+        }
+        out.op0 = start
+        out.op1 = cbenc_u32(ctx.pool.extra_u32.len() - cbenc_i64(start))
+        return Ok((out, pflags))
+    }
+
+    // Direct 1:1 native PIR opcodes (0..26).
+    if row.opcode == PIR_NOP || row.opcode == PIR_BLOCK || row.opcode == PIR_PARAM ||
+       row.opcode == PIR_UNREACHABLE || row.opcode == PIR_JUMP {
+        out.opcode = row.opcode
+        out.op0 = row.op0
+        return Ok((out, pflags))
+    }
+    if row.opcode == PIR_COPY || row.opcode == PIR_LOAD || row.opcode == PIR_ALLOCA || row.opcode == PIR_CAST {
+        out.opcode = row.opcode
+        out.op0 = try cbenc_arg_value(ctx, ctx.pools.operands.index_get(cbenc_i64(row.op0)))
+        return Ok((out, pflags))
+    }
+    if row.opcode == PIR_STORE {
+        out.opcode = CBPIR_OP_STORE
+        out.op0 = try cbenc_arg_value(ctx, ctx.pools.operands.index_get(cbenc_i64(row.op0)))
+        out.op1 = try cbenc_arg_value(ctx, ctx.pools.operands.index_get(cbenc_i64(row.op1)))
+        return Ok((out, pflags))
+    }
+    if row.opcode == PIR_EXTRACT {
+        out.opcode = CBPIR_OP_EXTRACT
+        out.op0 = try cbenc_arg_value(ctx, ctx.pools.operands.index_get(cbenc_i64(row.op0)))
+        out.op1 = row.op1
+        return Ok((out, pflags))
+    }
+    if row.opcode == PIR_INSERT {
+        out.opcode = CBPIR_OP_INSERT
+        out.op0 = try cbenc_arg_value(ctx, ctx.pools.operands.index_get(cbenc_i64(row.op0)))
+        out.op1 = row.op1
+        out.op2 = try cbenc_arg_value(ctx, ctx.pools.operands.index_get(cbenc_i64(row.op2)))
+        return Ok((out, pflags))
+    }
+    if row.opcode == PIR_ADDRESS_OF {
+        out.opcode = CBPIR_OP_ADDRESS_OF
+        let sym_op = ctx.pools.operands.index_get(cbenc_i64(row.op0))
+        let sname = try cbenc_op_text(ctx, sym_op, 0)
+        out.op0 = ctx.fn_by_name.get(sname) ?? (try ctx.pool.intern_sym(sname))
+        return Ok((out, pflags))
+    }
+    if row.opcode == PIR_PHI {
+        out.opcode = CBPIR_OP_PHI
+        let start = cbenc_u32(ctx.pool.extra_u32.len())
+        let mut i = 0
+        while i < cbenc_i64(row.op1) {
+            let pred = try cbenc_extra_id(ctx, row, i)
+            let val = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, i + 1))
+            let _ = try ctx.pool.push_extra(pred)
+            let _ = try ctx.pool.push_extra(val)
+            i += 2
+        }
+        out.op0 = start
+        out.op1 = row.op1
+        return Ok((out, pflags))
+    }
+
+    return Err("cbpir_encode: unsupported PIR opcode " + fmt_i64(builtin.to[i64](row.opcode)))
+}
+
+fn cbenc_lower_block_desc(mut ctx: CbpirEncCtx, row: PirInst, is_entry: bool) -> Result[bool, String] {
+    if row.opcode != PIR_CALL || row.result_id != PIR_NONE {
+        return Err("cbpir_encode: invalid PIR block descriptor")
+    }
+    let count = try cbenc_ordinal(ctx, row, 1)
+    let mut end = cbenc_i64(row.op1)
+    if count < 0 || count > end - 3 { return Err("cbpir_encode: invalid PIR block descriptor count") }
+    let tail = try cbenc_ordinal(ctx, row, 2)
+    // Strip optional 32-byte entry-block dependency digest literal.
+    if is_entry && end > count + 3 {
+        let last = try cbenc_extra_op(ctx, row, end - 1)
+        if last.kind == PIR_LITERAL && cbenc_i64(last.type_id) == LKP_PIR_WORD && last.hi == 32 {
+            end -= 1
+        }
+    }
+    let insts_start = cbenc_u32(ctx.pool.extra_u32.len())
+    for i in 0..count {
+        let stmt_id = try cbenc_ordinal(ctx, row, i + 3)
+        let _ = try ctx.pool.push_extra(cbenc_u32(stmt_id))
+    }
+    let cleanup_count = if end > count + 3 { end - (count + 3) } else { 0 }
+    let cleanups_start = cbenc_u32(ctx.pool.extra_u32.len())
+    for i in (count + 3)..end {
+        let cid = try cbenc_ordinal(ctx, row, i)
+        let _ = try ctx.pool.push_extra(cbenc_u32(cid))
+    }
+    let bflags: u32 = if is_entry { CBPIR_BLKF_ENTRY } else { 0 }
+    ctx.pool.blocks.try_push(CbpirBlock {
+        insts_start: insts_start,
+        insts_len: cbenc_u32(count),
+        tail_inst: if tail < 0 { CBPIR_NONE } else { cbenc_u32(tail) },
+        cleanups_start: cleanups_start,
+        cleanups_len: cbenc_u32(cleanup_count),
+        flags: bflags,
+    }) catch { return Err("cbpir_encode: oom blocks") }
+    return Ok(cleanup_count > 0)
+}
+
+fn cbenc_encode_pod(mut ctx: CbpirEncCtx, pod: PirPod, fn_id: u32) -> Result[bool, String] {
+    let start = cbenc_i64(pod.insts_start)
+    let end = start + cbenc_i64(pod.insts_len)
+    let mut block_start = end
+    while block_start >= start + 2 && ctx.pools.insts.index_get(block_start - 2).opcode == PIR_BLOCK {
+        block_start -= 2
+    }
+
+    let inst_count = block_start - start
+    let block_count = (end - block_start) / 2
+    let cb_insts_start = cbenc_u32(ctx.pool.insts.len())
+    let cb_blocks_start = cbenc_u32(ctx.pool.blocks.len())
+    let cb_spans_start = cbenc_u32(ctx.pool.spans.len())
+    let cb_scopes_start = cbenc_u32(ctx.pool.scopes.len())
+
+    // Copy pod spans & scopes.
+    for i in 0..cbenc_i64(pod.spans_len) {
+        let sp = ctx.pools.spans.index_get(cbenc_i64(pod.spans_start) + i)
+        ctx.pool.spans.try_push(CbpirSpan {
+            line: sp.line,
+            col: sp.column,
+            file_id: sp.file_id,
+        }) catch { return Err("cbpir_encode: oom spans") }
+    }
+    for i in 0..cbenc_i64(pod.scopes_len) {
+        let sc = ctx.pools.scopes.index_get(cbenc_i64(pod.scopes_start) + i)
+        ctx.pool.scopes.try_push(CbpirScope {
+            parent_id: if sc.parent_id == PIR_NONE { CBPIR_NONE } else { sc.parent_id },
+            span_id: if sc.span_id == PIR_NONE { CBPIR_NONE } else { sc.span_id },
+        }) catch { return Err("cbpir_encode: oom scopes") }
+    }
+
+    let mut pflags = CbpirPodFlags { has_defer: false, pinned: false, has_coro: false }
+    if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
+        pflags.has_coro = true
+    }
+
+    // Lower every body instruction to dense numeric CBPIR_OP_*.
+    for i in 0..inst_count {
+        let row = ctx.pools.insts.index_get(start + i)
+        let lowered = try cbenc_lower_inst(mut ctx, row, pflags)
+        let inst = lowered.0
+        pflags = lowered.1
+        ctx.pool.insts.try_push(inst) catch { return Err("cbpir_encode: oom insts") }
+    }
+
+    // Lower structured block descriptors (or synthesize a single flat entry block for raw SSA pods).
+    if block_count > 0 {
+        for bi in 0..block_count {
+            let desc = ctx.pools.insts.index_get(block_start + 2 * bi + 1)
+            let had_cleanups = try cbenc_lower_block_desc(mut ctx, desc, bi == 0)
+            if had_cleanups { pflags.has_defer = true }
+        }
+    } else if inst_count > 0 {
+        // Pure raw SSA PIR pod without `/lkp/block` descriptors.
+        let bstart = cbenc_u32(ctx.pool.extra_u32.len())
+        for i in 0..inst_count {
+            let _ = try ctx.pool.push_extra(cbenc_u32(i))
+        }
+        ctx.pool.blocks.try_push(CbpirBlock {
+            insts_start: bstart,
+            insts_len: cbenc_u32(inst_count),
+            tail_inst: CBPIR_NONE,
+            cleanups_start: 0,
+            cleanups_len: 0,
+            flags: CBPIR_BLKF_ENTRY,
+        }) catch { return Err("cbpir_encode: oom raw block") }
+    }
+
+    let pod_idx = cbenc_u32(ctx.pool.pods.len())
+    let decl_span_local = if pod.decl_span_id == PIR_NONE { CBPIR_NONE } else { pod.decl_span_id }
+    ctx.pool.pods.try_push(CbpirPod {
+        fn_id: fn_id,
+        blocks_start: cb_blocks_start,
+        blocks_len: cbenc_u32(ctx.pool.blocks.len() - cbenc_i64(cb_blocks_start)),
+        insts_start: cb_insts_start,
+        insts_len: cbenc_u32(inst_count),
+        spans_start: cb_spans_start,
+        spans_len: pod.spans_len,
+        scopes_start: cb_scopes_start,
+        scopes_len: pod.scopes_len,
+        decl_span_id: decl_span_local,
+        entry_block: 0,
+        reserved: 0,
+    }) catch { return Err("cbpir_encode: oom pods") }
+
+    // Patch FuncDeclTab entry with pod_index, effect_mask, decl_span, and computed flags.
+    let fidx = cbenc_i64(fn_id)
+    let mut fd = ctx.pool.funcs.index_get(fidx)
+    fd.pod_index = pod_idx
+    fd.effect_mask = pod.effect_mask
+    if decl_span_local != CBPIR_NONE {
+        fd.decl_span = cbenc_u32(cbenc_i64(cb_spans_start) + cbenc_i64(decl_span_local))
+    }
+    if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
+        fd.flags = fd.flags | CBPIR_FN_MAY_SUSPEND
+    }
+    if pflags.has_defer { fd.flags = fd.flags | CBPIR_FN_HAS_DEFER }
+    if pflags.pinned { fd.flags = fd.flags | CBPIR_FN_PINNED }
+    ctx.pool.funcs.index_set(fidx, fd)
+
+    return Ok(pflags.has_coro)
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Points
+// ---------------------------------------------------------------------------
+pub fn cbpir_encode_with_options(pir: PirModule, decls: PirAbiImage, compute_blake3: bool) -> Result[DomainBytes, String] {
+    let pools = pir.read_pools()
+    pir_validate_lowered(pools) catch { return Err("cbpir_encode: invalid PIR pools") }
+
+    let content_len = pools.content.len()
+    let flat_content = DomainBytes.try_with_capacity(content_len) catch {
+        return Err("cbpir_encode: oom PIR content snapshot")
+    }
+    defer flat_content.drop()
+    pools.content.append_to(flat_content) catch { return Err("cbpir_encode: failed to snapshot PIR content") }
+    let content_addr = if content_len == 0 { 0 } else {
+        builtin.lossy_to[i64](unsafe { builtin.addr(flat_content.as_mut_ptr()) })
+    }
+    let str_scratch = DomainBytes.try_with_capacity(sizeof[String]()) catch {
+        return Err("cbpir_encode: oom string scratch slot")
+    }
+    defer str_scratch.drop()
+    let str_slot = builtin.lossy_to[i64](unsafe { builtin.addr(str_scratch.as_mut_ptr()) })
+
+    let pool = try CbpirInternPool.create()
+    let fn_by_name = DomainMap[String, u32].with_capacity(decls.functions.len() + 16)
+    let trait_by_name = DomainMap[String, u32].with_capacity(32)
+    let private_traits = DomainMap[String, bool].with_capacity(16)
+    let global_by_name = DomainMap[String, u32].with_capacity(decls.globals.len() + 16)
+    let affine_types = cbenc_compute_affine_types(decls)
+
+    let mut ctx = CbpirEncCtx {
+        pool: pool,
+        pools: pools,
+        decls: decls,
+        content_addr: content_addr,
+        content_len: content_len,
+        str_slot: str_slot,
+        fn_by_name: fn_by_name,
+        trait_by_name: trait_by_name,
+        private_traits: private_traits,
+        global_by_name: global_by_name,
+        affine_types: affine_types,
+        u64_type_id: CBPIR_NONE,
+    }
+    defer {
+        ctx.pool.destroy()
+        ctx.fn_by_name.drop()
+        ctx.trait_by_name.drop()
+        ctx.private_traits.drop()
+        ctx.global_by_name.drop()
+        ctx.affine_types.drop()
+    }
+
+    let pkg_name_sym = try ctx.pool.intern_sym_opt(decls.package_name)
+    try cbenc_encode_types(mut ctx)
+    let entry_fn_id = try cbenc_encode_func_decls(mut ctx)
+    let mut mod_flags = try cbenc_encode_globals(mut ctx)
+    if decls.cleanup_push_compat { mod_flags = mod_flags | CBPIR_MOD_CLEANUP_PUSH_COMPAT }
+    try cbenc_encode_files(mut ctx)
+
+    // Encode every PIR pod and bind it to its FuncDeclTab entry.
+    for pi in 0..pools.pods.len() {
+        let pod = pools.pods.index_get(pi)
+        let sym_op = pools.operands.index_get(cbenc_i64(pod.symbol_id))
+        if sym_op.kind != PIR_SYMBOL {
+            return Err("cbpir_encode: pod missing symbol operand")
+        }
+        let pod_name = try cbenc_op_text(ctx, sym_op, 0)
+        let fn_id = ctx.fn_by_name.get(pod_name) ?? {
+            return Err("cbpir_encode: pod owner '" + pod_name + "' missing from PirAbiImage")
+        }
+        let pod_coro = try cbenc_encode_pod(mut ctx, pod, fn_id)
+        if pod_coro { mod_flags = mod_flags | CBPIR_MOD_HAS_CORO }
+    }
+
+    // Offset every pod's scopes_start past the contiguous spans slice in section 13 (SpanScopeTab).
+    let span_total = cbenc_u32(ctx.pool.spans.len())
+    for pi in 0..ctx.pool.pods.len() {
+        let mut p = ctx.pool.pods.index_get(pi)
+        if p.scopes_len > 0 {
+            p.scopes_start = p.scopes_start + span_total
+            ctx.pool.pods.index_set(pi, p)
+        }
+    }
+
+    return ctx.pool.serialize(mod_flags, pkg_name_sym, entry_fn_id, compute_blake3)
+}
+
+pub fn cbpir_encode(pir: PirModule, decls: PirAbiImage) -> Result[DomainBytes, String] {
+    return cbpir_encode_with_options(pir, decls, false)
+}
+
+pub fn cbpir_encode_lkp(pir: PirModule, abi: LkpModule) -> Result[DomainBytes, String] {
+    let decls = pir_capture_declarations(abi)
+    defer pir_drop_abi(decls)
+    return cbpir_encode(pir, decls)
+}
+
+pub fn cbpir_encode_lkp_checked(pir: PirModule, abi: LkpModule) -> Result[DomainBytes, String] {
+    let decls = pir_capture_declarations(abi)
+    defer pir_drop_abi(decls)
+    return cbpir_encode_with_options(pir, decls, true)
+}
