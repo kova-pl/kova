@@ -85,7 +85,10 @@ uint32_t keel_rt_host_euid(void);
 int keel_rt_host_socket_error(void);
 int keel_rt_host_accept_retry(int error);
 int keel_rt_host_unix_connect(const char *path, uint64_t deadline);
+/* Bind and listen on an AF_UNIX stream socket (POSIX and Windows AF_UNIX). */
 int keel_rt_host_unix_listen(const char *path);
+/* Accept a client with peer-credential verification (getpeereid/SO_PEERCRED/SIO_AF_UNIX_GETPEERPID).
+ * Returns fd >= 0, -2 on timeout/transient/rejected peer, or -1 on fatal error. */
 int keel_rt_host_unix_accept(int listen_fd, int64_t timeout_ms);
 int keel_rt_host_unix_transfer(int fd, void *data, int64_t length, int writing, uint64_t deadline);
 int keel_rt_host_socket_pair(int32_t fds[2]);
@@ -94,12 +97,14 @@ int keel_rt_host_close(int fd);
 int64_t keel_rt_host_get_pid(void);
 int keel_rt_host_chdir(const char *path);
 void keel_rt_host_set_args(int32_t argc, uintptr_t argv);
+/* Spawn a detached daemon process with stdio redirected to the null device. */
 int64_t keel_rt_host_spawn_daemon(const char *path, uintptr_t argv, uintptr_t envp);
 void keel_rt_host_sleep_ms(int64_t ms);
 void keel_rt_host_daemon_install_signals(void);
 int keel_rt_host_daemon_stop_requested(void);
 void keel_rt_host_daemon_set_in_server(int active);
 int keel_rt_host_daemon_in_server(void);
+/* Redirect stdout/stderr into capture descriptors state[2..3] while saving originals in state[0..1]. */
 int keel_rt_host_stdio_capture_begin(int32_t state[4]);
 int keel_rt_host_stdio_capture_end(int32_t state[4], int64_t sizes[2]);
 

@@ -30,6 +30,11 @@
 #include <direct.h>
 #include <wchar.h>
 #include <ws2tcpip.h>
+#include <afunix.h>
+#ifndef SIO_AF_UNIX_GETPEERPID
+#define SIO_AF_UNIX_GETPEERPID _WSAIOR(IOC_VENDOR, 256)
+#endif
+#include <psapi.h>
 #include "kova_pal_windows_env.h"
 typedef SOCKET signal_fd_t;
 #define SIGNAL_INVALID INVALID_SOCKET
@@ -1801,6 +1806,29 @@ int keel_rt_host_unlink(const char *path) {
 #endif
 }
 
+#if defined(_WIN32)
+typedef BOOL (WINAPI *win_get_pmem_info_fn)(HANDLE, PPROCESS_MEMORY_COUNTERS, DWORD);
+static INIT_ONCE win_pmem_once = INIT_ONCE_STATIC_INIT;
+static win_get_pmem_info_fn win_get_pmem_info;
+
+static BOOL CALLBACK init_win_pmem(PINIT_ONCE once, PVOID arg, PVOID *context) {
+    (void)once;
+    (void)arg;
+    (void)context;
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    FARPROC symbol = kernel32 ? GetProcAddress(kernel32, "K32GetProcessMemoryInfo") : NULL;
+    if (!symbol) {
+        HMODULE psapi = LoadLibraryExW(L"psapi.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (psapi) {
+            symbol = GetProcAddress(psapi, "GetProcessMemoryInfo");
+            if (!symbol) FreeLibrary(psapi);
+        }
+    }
+    if (symbol) memcpy(&win_get_pmem_info, &symbol, sizeof(symbol));
+    return TRUE;
+}
+#endif
+
 uint64_t keel_rt_host_rss_bytes(void) {
 #if defined(__APPLE__)
     mach_task_basic_info_data_t info;
@@ -1820,6 +1848,14 @@ uint64_t keel_rt_host_rss_bytes(void) {
     const long page_size = sysconf(_SC_PAGESIZE);
     if (page_size <= 0) return 0;
     return (uint64_t)resident_pages * (uint64_t)page_size;
+#elif defined(_WIN32)
+    InitOnceExecuteOnce(&win_pmem_once, init_win_pmem, NULL, NULL);
+    if (!win_get_pmem_info) return 0;
+    PROCESS_MEMORY_COUNTERS pmc;
+    memset(&pmc, 0, sizeof(pmc));
+    pmc.cb = sizeof(pmc);
+    if (!win_get_pmem_info(GetCurrentProcess(), &pmc, sizeof(pmc))) return 0;
+    return (uint64_t)pmc.WorkingSetSize;
 #else
     return 0;
 #endif
@@ -1900,6 +1936,190 @@ int keel_rt_host_daemon_in_server(void) {
     return atomic_load_explicit(&g_daemon_in_server, memory_order_acquire);
 }
 
+#if defined(_WIN32)
+typedef BOOL (WINAPI *win_open_process_token_fn)(HANDLE, DWORD, PHANDLE);
+typedef BOOL (WINAPI *win_get_token_info_fn)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+typedef BOOL (WINAPI *win_equal_sid_fn)(PSID, PSID);
+
+static INIT_ONCE win_uds_once = INIT_ONCE_STATIC_INIT;
+static bool win_wsa_ready = false;
+static win_open_process_token_fn win_open_process_token;
+static win_get_token_info_fn win_get_token_info;
+static win_equal_sid_fn win_equal_sid;
+
+static BOOL CALLBACK init_win_uds(PINIT_ONCE once, PVOID arg, PVOID *context) {
+    (void)once;
+    (void)arg;
+    (void)context;
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) == 0) win_wsa_ready = true;
+    HMODULE advapi = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (advapi) {
+        FARPROC p1 = GetProcAddress(advapi, "OpenProcessToken");
+        FARPROC p2 = GetProcAddress(advapi, "GetTokenInformation");
+        FARPROC p3 = GetProcAddress(advapi, "EqualSid");
+        if (p1 && p2 && p3) {
+            memcpy(&win_open_process_token, &p1, sizeof(p1));
+            memcpy(&win_get_token_info, &p2, sizeof(p2));
+            memcpy(&win_equal_sid, &p3, sizeof(p3));
+        } else {
+            FreeLibrary(advapi);
+        }
+    }
+    return TRUE;
+}
+
+static bool win_ensure_uds_ready(void) {
+    InitOnceExecuteOnce(&win_uds_once, init_win_uds, NULL, NULL);
+    return win_wsa_ready;
+}
+
+static bool win_read_token_user(HANDLE token, PTOKEN_USER *user_out) {
+    *user_out = NULL;
+    DWORD needed = 0;
+    if (win_get_token_info(token, TokenUser, NULL, 0, &needed) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0) {
+        return false;
+    }
+    PTOKEN_USER info = (PTOKEN_USER)malloc(needed);
+    if (!info) return false;
+    if (!win_get_token_info(token, TokenUser, info, needed, &needed)) {
+        free(info);
+        return false;
+    }
+    *user_out = info;
+    return true;
+}
+
+static bool win_same_user_pid(DWORD peer_pid) {
+    if (!win_open_process_token || !win_get_token_info || !win_equal_sid) return false;
+    HANDLE self_tok = NULL;
+    HANDLE peer_proc = NULL;
+    HANDLE peer_tok = NULL;
+    PTOKEN_USER self_user = NULL;
+    PTOKEN_USER peer_user = NULL;
+    bool ok = false;
+
+    if (!win_open_process_token(GetCurrentProcess(), TOKEN_QUERY, &self_tok)) goto done;
+    if (!win_read_token_user(self_tok, &self_user)) goto done;
+    peer_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, peer_pid);
+    if (!peer_proc) goto done;
+    if (!win_open_process_token(peer_proc, TOKEN_QUERY, &peer_tok)) goto done;
+    if (!win_read_token_user(peer_tok, &peer_user)) goto done;
+    ok = win_equal_sid(self_user->User.Sid, peer_user->User.Sid) != 0;
+
+done:
+    free(peer_user);
+    free(self_user);
+    if (peer_tok) CloseHandle(peer_tok);
+    if (peer_proc) CloseHandle(peer_proc);
+    if (self_tok) CloseHandle(self_tok);
+    return ok;
+}
+
+static bool daemon_ensure_parent_dirs_win(const char *path) {
+    size_t len = strlen(path);
+    const char *last_sep = NULL;
+    for (size_t i = 0; i < len; ++i) {
+        if (path[i] == '/' || path[i] == '\\') last_sep = path + i;
+    }
+    if (!last_sep || last_sep == path) return true;
+    size_t parent_len = (size_t)(last_sep - path);
+    char *buf = malloc(parent_len + 1);
+    if (!buf) return false;
+    memcpy(buf, path, parent_len);
+    buf[parent_len] = '\0';
+
+    size_t start = 0;
+    if (parent_len >= 2 &&
+        ((buf[0] >= 'A' && buf[0] <= 'Z') || (buf[0] >= 'a' && buf[0] <= 'z')) &&
+        buf[1] == ':') {
+        start = (parent_len >= 3 && (buf[2] == '/' || buf[2] == '\\')) ? 3 : 2;
+    } else if (buf[0] == '/' || buf[0] == '\\') {
+        start = 1;
+    }
+
+    bool ok = true;
+    for (size_t i = start; i <= parent_len; ++i) {
+        if (buf[i] == '/' || buf[i] == '\\' || buf[i] == '\0') {
+            if (i == start && (buf[i] == '/' || buf[i] == '\\')) continue;
+            const char saved = buf[i];
+            buf[i] = '\0';
+            wchar_t *wide = host_wide(buf);
+            if (!wide) {
+                ok = false;
+                break;
+            }
+            if (!CreateDirectoryW(wide, NULL)) {
+                DWORD err = GetLastError();
+                if (err != ERROR_ALREADY_EXISTS) {
+                    DWORD attrs = GetFileAttributesW(wide);
+                    if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                        free(wide);
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            free(wide);
+            buf[i] = saved;
+        }
+    }
+    free(buf);
+    return ok;
+}
+
+static bool daemon_socket_is_active_win(const char *path) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    const size_t len = strlen(path);
+    if (!len || len >= sizeof(addr.sun_path)) return false;
+    const int size = (int)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, len + 1);
+    SOCKET probe = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    if (probe == INVALID_SOCKET) return false;
+    u_long nb = 1;
+    (void)ioctlsocket(probe, FIONBIO, &nb);
+    const int rc = connect(probe, (const struct sockaddr *)&addr, size);
+    const int err = (rc == 0) ? 0 : WSAGetLastError();
+    const bool active = (rc == 0) || (err == WSAEWOULDBLOCK) || (err == WSAEINPROGRESS);
+    closesocket(probe);
+    return active;
+}
+
+static wchar_t *daemon_windows_env_block(const char *const envp[]) {
+    size_t count = 0;
+    while (envp[count]) ++count;
+    wchar_t **wide_items = calloc(count ? count : 1, sizeof(*wide_items));
+    if (!wide_items) return NULL;
+    size_t total_chars = 1;
+    for (size_t i = 0; i < count; ++i) {
+        wide_items[i] = process_widen(envp[i]);
+        if (!wide_items[i]) goto fail;
+        size_t item_len = wcslen(wide_items[i]) + 1;
+        if (item_len > SIZE_MAX / sizeof(wchar_t) - total_chars) goto fail;
+        total_chars += item_len;
+    }
+    if (count == 0) total_chars = 2;
+    wchar_t *block = calloc(total_chars, sizeof(wchar_t));
+    if (!block) goto fail;
+    size_t used = 0;
+    for (size_t i = 0; i < count; ++i) {
+        size_t item_len = wcslen(wide_items[i]) + 1;
+        memcpy(block + used, wide_items[i], item_len * sizeof(wchar_t));
+        used += item_len;
+        free(wide_items[i]);
+    }
+    free(wide_items);
+    return block;
+fail:
+    for (size_t i = 0; i < count; ++i) free(wide_items[i]);
+    free(wide_items);
+    return NULL;
+}
+#endif
+
 #if !defined(_WIN32)
 static bool daemon_ensure_parent_dirs_0700(const char *path) {
     const char *slash = strrchr(path, '/');
@@ -1952,8 +2172,47 @@ static bool daemon_socket_is_active(const char *path) {
 
 int keel_rt_host_unix_listen(const char *path) {
 #if defined(_WIN32)
-    (void)path;
-    return -1;
+    if (!path || !*path || !win_ensure_uds_ready()) return -1;
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof(address));
+    const size_t length = strlen(path);
+    if (length >= sizeof(address.sun_path)) return -1;
+    if (!daemon_ensure_parent_dirs_win(path)) return -1;
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (host_attributes(path, &info)) {
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return -1;
+        if (daemon_socket_is_active_win(path)) return -1;
+        wchar_t *wide = host_wide(path);
+        if (!wide) return -1;
+        const BOOL deleted = DeleteFileW(wide);
+        const DWORD err = deleted ? ERROR_SUCCESS : GetLastError();
+        free(wide);
+        if (!deleted && err != ERROR_FILE_NOT_FOUND) return -1;
+    }
+    const int size = (int)(offsetof(struct sockaddr_un, sun_path) + length + 1);
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path, path, length + 1);
+    const SOCKET fd = WSASocketW(AF_UNIX, SOCK_STREAM, 0, NULL, 0, WSA_FLAG_NO_HANDLE_INHERIT);
+    if (fd == INVALID_SOCKET) return -1;
+    if (fd > (SOCKET)INT_MAX) {
+        closesocket(fd);
+        return -1;
+    }
+    u_long nb = 1;
+    if (ioctlsocket(fd, FIONBIO, &nb) != 0) {
+        closesocket(fd);
+        return -1;
+    }
+    if (bind(fd, (const struct sockaddr *)&address, size) != 0 || listen(fd, 16) != 0) {
+        closesocket(fd);
+        wchar_t *wide = host_wide(path);
+        if (wide) {
+            (void)DeleteFileW(wide);
+            free(wide);
+        }
+        return -1;
+    }
+    return (int)fd;
 #else
     if (!path || !*path) return -1;
     struct sockaddr_un address = {0};
@@ -2003,9 +2262,53 @@ int keel_rt_host_unix_listen(const char *path) {
 
 int keel_rt_host_unix_accept(int listen_fd, int64_t timeout_ms) {
 #if defined(_WIN32)
-    (void)listen_fd;
-    (void)timeout_ms;
-    return -1;
+    if (listen_fd < 0 || !win_ensure_uds_ready()) return -1;
+    const SOCKET ls = (SOCKET)(uintptr_t)listen_fd;
+    int poll_timeout = -1;
+    if (timeout_ms >= 0) {
+        poll_timeout = timeout_ms > INT_MAX ? INT_MAX : (int)timeout_ms;
+    }
+    WSAPOLLFD pfd;
+    pfd.fd = ls;
+    pfd.events = POLLRDNORM;
+    pfd.revents = 0;
+    const int ready = WSAPoll(&pfd, 1, poll_timeout);
+    if (ready == 0) return -2;
+    if (ready == SOCKET_ERROR) {
+        return WSAGetLastError() == WSAEINTR ? -2 : -1;
+    }
+    if (!(pfd.revents & POLLRDNORM)) {
+        return (pfd.revents & (POLLERR | POLLNVAL)) ? -1 : -2;
+    }
+    const SOCKET client = accept(ls, NULL, NULL);
+    if (client == INVALID_SOCKET) {
+        const int err = WSAGetLastError();
+        if (err == WSAEWOULDBLOCK || err == WSAEINTR ||
+            err == WSAECONNABORTED || err == WSAECONNRESET) {
+            return -2;
+        }
+        return -1;
+    }
+    if (client > (SOCKET)INT_MAX) {
+        closesocket(client);
+        return -2;
+    }
+    (void)SetHandleInformation((HANDLE)client, HANDLE_FLAG_INHERIT, 0);
+    u_long nb = 1;
+    if (ioctlsocket(client, FIONBIO, &nb) != 0) {
+        closesocket(client);
+        return -2;
+    }
+    ULONG peer_pid = 0;
+    DWORD bytes_ret = 0;
+    if (WSAIoctl(client, SIO_AF_UNIX_GETPEERPID, NULL, 0, &peer_pid, sizeof(peer_pid),
+                 &bytes_ret, NULL, NULL) != 0 ||
+        bytes_ret != sizeof(peer_pid) || peer_pid == 0 ||
+        !win_same_user_pid(peer_pid)) {
+        closesocket(client);
+        return -2;
+    }
+    return (int)client;
 #else
     if (listen_fd < 0) return -1;
     int poll_timeout = -1;
@@ -2063,10 +2366,71 @@ int keel_rt_host_unix_accept(int listen_fd, int64_t timeout_ms) {
 
 int64_t keel_rt_host_spawn_daemon(const char *path, uintptr_t argv, uintptr_t envp) {
 #if defined(_WIN32)
-    (void)path;
-    (void)argv;
-    (void)envp;
-    return -1;
+    if (!path || !*path || !argv) return -1;
+    const char *const *c_argv = (const char *const *)argv;
+    STARTUPINFOEXW startup;
+    memset(&startup, 0, sizeof(startup));
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    PROCESS_INFORMATION info;
+    SECURITY_ATTRIBUTES inherit = { sizeof(inherit), NULL, TRUE };
+    HANDLE nul_in = INVALID_HANDLE_VALUE;
+    HANDLE nul_out = INVALID_HANDLE_VALUE;
+    SIZE_T attr_size = 0;
+    bool attr_ready = false;
+    int64_t result_pid = -1;
+
+    wchar_t *program = host_wide(path);
+    wchar_t *line = malloc(32767 * sizeof(*line));
+    wchar_t *env_block = envp ? daemon_windows_env_block((const char *const *)envp) : NULL;
+    if (!program || !line || (envp && !env_block)) goto done;
+
+    line[0] = L'\0';
+    size_t used = 0;
+    for (size_t i = 0; c_argv[i]; ++i) {
+        wchar_t *arg = process_widen(c_argv[i]);
+        bool ok = arg && append_windows_arg(line, &used, arg);
+        free(arg);
+        if (!ok) goto done;
+    }
+
+    nul_in = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    nul_out = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                          &inherit, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (nul_in == INVALID_HANDLE_VALUE || nul_out == INVALID_HANDLE_VALUE) goto done;
+
+    HANDLE handle_list[2] = { nul_in, nul_out };
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_size);
+    startup.lpAttributeList = malloc(attr_size);
+    if (!startup.lpAttributeList ||
+        !InitializeProcThreadAttributeList(startup.lpAttributeList, 1, 0, &attr_size)) goto done;
+    attr_ready = true;
+    if (!UpdateProcThreadAttribute(startup.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                   handle_list, sizeof(handle_list), NULL, NULL)) goto done;
+
+    startup.StartupInfo.hStdInput = nul_in;
+    startup.StartupInfo.hStdOutput = nul_out;
+    startup.StartupInfo.hStdError = nul_out;
+
+    if (CreateProcessW(program, line, NULL, NULL, TRUE,
+                       DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP |
+                       CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                       env_block, NULL, &startup.StartupInfo, &info)) {
+        result_pid = (int64_t)info.dwProcessId;
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+    }
+
+done:
+    if (attr_ready) DeleteProcThreadAttributeList(startup.lpAttributeList);
+    free(startup.lpAttributeList);
+    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+    if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
+    free(env_block);
+    free(line);
+    free(program);
+    return result_pid;
 #else
     if (!path || !*path || !argv) return -1;
     posix_spawn_file_actions_t actions;
@@ -2117,9 +2481,36 @@ int64_t keel_rt_host_spawn_daemon(const char *path, uintptr_t argv, uintptr_t en
 #endif
 }
 
-#if !defined(_WIN32)
 static int g_daemon_capture_fds[2] = { -1, -1 };
 
+#if defined(_WIN32)
+static int daemon_open_win_capture_fd(void) {
+    wchar_t temp_dir[MAX_PATH + 1];
+    DWORD dlen = GetTempPathW(MAX_PATH, temp_dir);
+    if (dlen == 0 || dlen > MAX_PATH) {
+        memcpy(temp_dir, L".", sizeof(L"."));
+    }
+    wchar_t temp_path[MAX_PATH + 1];
+    if (GetTempFileNameW(temp_dir, L"kdc", 0, temp_path) == 0) return -1;
+    HANDLE handle = CreateFileW(temp_path, GENERIC_READ | GENERIC_WRITE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    if (handle == INVALID_HANDLE_VALUE) {
+        (void)DeleteFileW(temp_path);
+        return -1;
+    }
+#ifndef _O_NOINHERIT
+#define _O_NOINHERIT 0
+#endif
+    int fd = _open_osfhandle((intptr_t)handle, _O_RDWR | _O_BINARY | _O_NOINHERIT);
+    if (fd < 0) {
+        CloseHandle(handle);
+        return -1;
+    }
+    return fd;
+}
+#else
 static int daemon_open_unlinked_capture_fd(void) {
     const char *dir = getenv("TMPDIR");
     if (!dir || !*dir) dir = "/tmp";
@@ -2147,12 +2538,43 @@ static int daemon_open_unlinked_capture_fd(void) {
 #endif
 
 int keel_rt_host_stdio_capture_begin(int32_t state[4]) {
-#if defined(_WIN32)
-    (void)state;
-    return -1;
-#else
     if (!state) return -1;
     state[0] = state[1] = state[2] = state[3] = -1;
+#if defined(_WIN32)
+    for (int i = 0; i < 2; ++i) {
+        if (g_daemon_capture_fds[i] < 0) {
+            g_daemon_capture_fds[i] = daemon_open_win_capture_fd();
+            if (g_daemon_capture_fds[i] < 0) return -1;
+        }
+        if (_chsize_s(g_daemon_capture_fds[i], 0) != 0 ||
+            _lseeki64(g_daemon_capture_fds[i], 0, SEEK_SET) != 0) {
+            _close(g_daemon_capture_fds[i]);
+            g_daemon_capture_fds[i] = daemon_open_win_capture_fd();
+            if (g_daemon_capture_fds[i] < 0) return -1;
+        }
+    }
+    (void)fflush(NULL);
+    const int saved_out = _dup(1);
+    const int saved_err = _dup(2);
+    if (saved_out < 0 || saved_err < 0) {
+        if (saved_out >= 0) _close(saved_out);
+        if (saved_err >= 0) _close(saved_err);
+        return -1;
+    }
+    if (_dup2(g_daemon_capture_fds[0], 1) != 0 ||
+        _dup2(g_daemon_capture_fds[1], 2) != 0) {
+        (void)_dup2(saved_out, 1);
+        (void)_dup2(saved_err, 2);
+        _close(saved_out);
+        _close(saved_err);
+        return -1;
+    }
+    state[0] = saved_out;
+    state[1] = saved_err;
+    state[2] = g_daemon_capture_fds[0];
+    state[3] = g_daemon_capture_fds[1];
+    return 0;
+#else
     for (int i = 0; i < 2; ++i) {
         if (g_daemon_capture_fds[i] < 0) {
             g_daemon_capture_fds[i] = daemon_open_unlinked_capture_fd();
@@ -2190,13 +2612,31 @@ int keel_rt_host_stdio_capture_begin(int32_t state[4]) {
 }
 
 int keel_rt_host_stdio_capture_end(int32_t state[4], int64_t sizes[2]) {
-#if defined(_WIN32)
-    (void)state;
-    (void)sizes;
-    return -1;
-#else
     if (!state || !sizes) return -1;
     (void)fflush(NULL);
+#if defined(_WIN32)
+    if (state[0] >= 0) {
+        (void)_dup2(state[0], 1);
+        _close(state[0]);
+        state[0] = -1;
+    }
+    if (state[1] >= 0) {
+        (void)_dup2(state[1], 2);
+        _close(state[1]);
+        state[1] = -1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        const int fd = state[2 + i];
+        if (fd >= 0) {
+            const int64_t end_pos = (int64_t)_lseeki64(fd, 0, SEEK_END);
+            (void)_lseeki64(fd, 0, SEEK_SET);
+            sizes[i] = end_pos >= 0 ? end_pos : 0;
+        } else {
+            sizes[i] = 0;
+        }
+    }
+    return 0;
+#else
     if (state[0] >= 0) {
         (void)dup2(state[0], STDOUT_FILENO);
         close(state[0]);

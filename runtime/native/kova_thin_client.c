@@ -1,8 +1,8 @@
 /*
  * Ultra-thin zero-LLVM CLI client (`kova-thin`) for `kova daemon`.
  *
- * Links ONLY system libc/libSystem (zero LLVM/LLD libraries) so macOS dyld
- * startup stays < 1ms instead of paying ~21ms for libLLVM + liblldMachO.
+ * Links ONLY system libc/libSystem (or ws2_32 on Windows; zero LLVM/LLD)
+ * so startup stays < 1ms instead of paying ~21ms for libLLVM + liblldMachO.
  *
  * Protocol: 4-byte little-endian unsigned length prefix + UTF-8 JSON over
  * AF_UNIX stream socket (matching compiler/daemon_protocol.kova v1).
@@ -11,32 +11,94 @@
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
 #endif
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <afunix.h>
+#ifndef SIO_AF_UNIX_GETPEERPID
+#define SIO_AF_UNIX_GETPEERPID _WSAIOR(IOC_VENDOR, 256)
+#endif
+#include <windows.h>
+#include <direct.h>
+#include <fcntl.h>
+#include <io.h>
+#include <process.h>
+#include <sys/stat.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "ws2_32.lib")
+#endif
+#endif
 
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <poll.h>
-#include <signal.h>
-#include <spawn.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
-
 #if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
 #include <crt_externs.h>
 #include <mach-o/dyld.h>
 #else
 extern char **environ;
+#endif
+typedef int thin_sock_t;
+#define THIN_INVALID_SOCK (-1)
+#define thin_sock_valid(s) ((s) >= 0)
+#define thin_sock_close(s) close(s)
+typedef pid_t thin_proc_t;
+#define THIN_INVALID_PROC ((pid_t)-1)
+#define thin_proc_valid(p) ((p) > 0)
+#else
+#ifndef STDOUT_FILENO
+#define STDOUT_FILENO 1
+#endif
+#ifndef STDERR_FILENO
+#define STDERR_FILENO 2
+#endif
+#ifndef F_OK
+#define F_OK 0
+#endif
+#ifndef _O_NOINHERIT
+#define _O_NOINHERIT 0
+#endif
+typedef SOCKET thin_sock_t;
+#define THIN_INVALID_SOCK INVALID_SOCKET
+#define thin_sock_valid(s) ((s) != INVALID_SOCKET)
+#define thin_sock_close(s) closesocket(s)
+typedef HANDLE thin_proc_t;
+#define THIN_INVALID_PROC NULL
+#define thin_proc_valid(p) ((p) != NULL)
 #endif
 
 #define KOVA_DAEMON_PROTOCOL_VERSION 1
@@ -150,6 +212,9 @@ static bool buf_append_json_cstr(ThinBuf *b, const char *s) {
 /* -------------------------------------------------------------------------- */
 
 static int64_t now_ms(void) {
+#if defined(_WIN32)
+    return (int64_t)GetTickCount64();
+#else
     struct timespec ts;
 #if defined(CLOCK_MONOTONIC)
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -157,20 +222,31 @@ static int64_t now_ms(void) {
     clock_gettime(CLOCK_REALTIME, &ts);
 #endif
     return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
+#endif
 }
 
 static void sleep_ms(int64_t ms) {
     if (ms <= 0) return;
+#if defined(_WIN32)
+    Sleep((DWORD)(ms > 0x7fffffffLL ? 0x7fffffffLL : ms));
+#else
     struct timespec ts;
     ts.tv_sec = (time_t)(ms / 1000);
     ts.tv_nsec = (long)((ms % 1000) * 1000000L);
     while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {}
+#endif
 }
 
 static bool write_all_fd(int fd, const char *data, size_t len) {
     size_t off = 0;
     while (off < len) {
+#if defined(_WIN32)
+        size_t rem = len - off;
+        unsigned int chunk = rem > 0x40000000u ? 0x40000000u : (unsigned int)rem;
+        int n = _write(fd, data + off, chunk);
+#else
         ssize_t n = write(fd, data + off, len - off);
+#endif
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
@@ -298,11 +374,19 @@ static void sha256_bytes_hex(const void *data, size_t len, char out_hex[65]) {
 }
 
 static bool sha256_file_hex(const char *path, char out_hex[65]) {
+#if defined(_WIN32)
+    int fd = _open(path, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+#else
     int fd = open(path, O_RDONLY | O_CLOEXEC);
+#endif
     if (fd < 0) return false;
     uint8_t *buf = (uint8_t *)malloc(65536);
     if (!buf) {
+#if defined(_WIN32)
+        _close(fd);
+#else
         close(fd);
+#endif
         return false;
     }
 #if defined(__APPLE__)
@@ -314,7 +398,11 @@ static bool sha256_file_hex(const char *path, char out_hex[65]) {
 #endif
     bool ok = true;
     for (;;) {
+#if defined(_WIN32)
+        int n = _read(fd, buf, 65536u);
+#else
         ssize_t n = read(fd, buf, 65536);
+#endif
         if (n < 0) {
             if (errno == EINTR) continue;
             ok = false;
@@ -328,7 +416,11 @@ static bool sha256_file_hex(const char *path, char out_hex[65]) {
 #endif
     }
     free(buf);
+#if defined(_WIN32)
+    _close(fd);
+#else
     close(fd);
+#endif
     if (!ok) return false;
     uint8_t digest[32];
 #if defined(__APPLE__)
@@ -349,7 +441,115 @@ static bool sha256_file_hex(const char *path, char out_hex[65]) {
 /* Executable resolution, sidecar digest, and socket path calculation         */
 /* -------------------------------------------------------------------------- */
 
-static bool is_regular_executable(const char *path, struct stat *st_out) {
+static bool thin_is_sep(char c) {
+#if defined(_WIN32)
+    return c == '/' || c == '\\';
+#else
+    return c == '/';
+#endif
+}
+
+static bool thin_has_sep(const char *p) {
+    if (!p) return false;
+    for (; *p; ++p) {
+        if (thin_is_sep(*p)) return true;
+    }
+    return false;
+}
+
+static const char *thin_last_sep(const char *p) {
+    if (!p) return NULL;
+    const char *last = NULL;
+    for (; *p; ++p) {
+        if (thin_is_sep(*p)) last = p;
+    }
+    return last;
+}
+
+#if !defined(_WIN32)
+static bool thin_is_abs(const char *p) {
+    if (!p || !*p) return false;
+    return p[0] == '/';
+}
+#endif
+
+#if defined(_WIN32)
+typedef struct {
+    bool valid;
+    DWORD volume;
+    DWORD idx_hi;
+    DWORD idx_lo;
+} ThinFileId;
+
+static bool is_regular_executable(const char *path, ThinFileId *id_out) {
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fa)) return false;
+    if (fa.dwFileAttributes == INVALID_FILE_ATTRIBUTES ||
+        (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    if (id_out) {
+        id_out->valid = false;
+        HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE) {
+            BY_HANDLE_FILE_INFORMATION info;
+            if (GetFileInformationByHandle(h, &info)) {
+                id_out->valid = true;
+                id_out->volume = info.dwVolumeSerialNumber;
+                id_out->idx_hi = info.nFileIndexHigh;
+                id_out->idx_lo = info.nFileIndexLow;
+            }
+            CloseHandle(h);
+        }
+    }
+    return true;
+}
+
+static bool same_file_id(const ThinFileId *a, const ThinFileId *b) {
+    return a->valid && b->valid &&
+           a->volume == b->volume && a->idx_hi == b->idx_hi && a->idx_lo == b->idx_lo;
+}
+
+static bool win_resolve_path(const char *path, char *out, size_t cap) {
+    char resolved[PATH_MAX];
+    if (_fullpath(resolved, path, sizeof(resolved)) && strlen(resolved) < cap) {
+        snprintf(out, cap, "%s", resolved);
+        return true;
+    }
+    if (strlen(path) < cap) {
+        snprintf(out, cap, "%s", path);
+        return true;
+    }
+    return false;
+}
+
+static bool win_ends_with_exe(const char *name) {
+    size_t n = strlen(name);
+    if (n < 4) return false;
+    return _stricmp(name + n - 4, ".exe") == 0;
+}
+
+static bool win_check_exe_cand(const char *cand, const ThinFileId *self_id, bool have_self_id,
+                               char *out, size_t cap) {
+    ThinFileId id;
+    if (is_regular_executable(cand, &id) && (!have_self_id || !same_file_id(&id, self_id))) {
+        return win_resolve_path(cand, out, cap);
+    }
+    if (!win_ends_with_exe(cand)) {
+        char with_exe[PATH_MAX];
+        int n = snprintf(with_exe, sizeof(with_exe), "%s.exe", cand);
+        if (n > 0 && (size_t)n < sizeof(with_exe) &&
+            is_regular_executable(with_exe, &id) && (!have_self_id || !same_file_id(&id, self_id))) {
+            return win_resolve_path(with_exe, out, cap);
+        }
+    }
+    return false;
+}
+#else
+typedef struct stat ThinFileId;
+
+static bool is_regular_executable(const char *path, ThinFileId *st_out) {
     struct stat st;
     if (stat(path, &st) != 0) return false;
     if (!S_ISREG(st.st_mode)) return false;
@@ -358,13 +558,21 @@ static bool is_regular_executable(const char *path, struct stat *st_out) {
     return true;
 }
 
-static bool same_file_id(const struct stat *a, const struct stat *b) {
+static bool same_file_id(const ThinFileId *a, const ThinFileId *b) {
     return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
 }
+#endif
 
 static void get_self_exe(const char *argv0, char *out, size_t cap) {
     out[0] = '\0';
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    char raw[PATH_MAX];
+    DWORD n = GetModuleFileNameA(NULL, raw, (DWORD)sizeof(raw));
+    if (n > 0 && n < (DWORD)sizeof(raw)) {
+        if (win_resolve_path(raw, out, cap)) return;
+    }
+    if (argv0 && *argv0) (void)win_resolve_path(argv0, out, cap);
+#elif defined(__APPLE__)
     char raw[PATH_MAX];
     uint32_t sz = (uint32_t)sizeof(raw);
     if (_NSGetExecutablePath(raw, &sz) == 0) {
@@ -376,6 +584,14 @@ static void get_self_exe(const char *argv0, char *out, size_t cap) {
         if (strlen(raw) < cap) {
             snprintf(out, cap, "%s", raw);
             return;
+        }
+    }
+    if (argv0 && *argv0) {
+        char resolved[PATH_MAX];
+        if (realpath(argv0, resolved) && strlen(resolved) < cap) {
+            snprintf(out, cap, "%s", resolved);
+        } else {
+            snprintf(out, cap, "%s", argv0);
         }
     }
 #elif defined(__linux__)
@@ -393,7 +609,6 @@ static void get_self_exe(const char *argv0, char *out, size_t cap) {
             return;
         }
     }
-#endif
     if (argv0 && *argv0) {
         char resolved[PATH_MAX];
         if (realpath(argv0, resolved) && strlen(resolved) < cap) {
@@ -402,25 +617,45 @@ static void get_self_exe(const char *argv0, char *out, size_t cap) {
             snprintf(out, cap, "%s", argv0);
         }
     }
+#else
+    if (argv0 && *argv0) {
+        char resolved[PATH_MAX];
+        if (realpath(argv0, resolved) && strlen(resolved) < cap) {
+            snprintf(out, cap, "%s", resolved);
+        } else {
+            snprintf(out, cap, "%s", argv0);
+        }
+    }
+#endif
 }
 
-static bool search_path_for(const char *name, const struct stat *self_st, bool have_self_st,
+static bool search_path_for(const char *name, const ThinFileId *self_id, bool have_self_id,
                             char *out, size_t cap) {
     const char *path_env = getenv("PATH");
     if (!path_env || !*path_env) return false;
+#if defined(_WIN32)
+    const char sep = ';';
+    const char path_sep = '\\';
+#else
+    const char sep = ':';
+    const char path_sep = '/';
+#endif
     const char *p = path_env;
     while (*p) {
-        const char *colon = strchr(p, ':');
-        size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+        const char *delim = strchr(p, sep);
+        size_t dlen = delim ? (size_t)(delim - p) : strlen(p);
         char cand[PATH_MAX];
         if (dlen == 0) {
-            snprintf(cand, sizeof(cand), "./%s", name);
+            snprintf(cand, sizeof(cand), ".%c%s", path_sep, name);
         } else {
-            snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, p, name);
+            snprintf(cand, sizeof(cand), "%.*s%c%s", (int)dlen, p, path_sep, name);
         }
-        struct stat st;
+#if defined(_WIN32)
+        if (win_check_exe_cand(cand, self_id, have_self_id, out, cap)) return true;
+#else
+        ThinFileId st;
         if (is_regular_executable(cand, &st) &&
-            (!have_self_st || !same_file_id(&st, self_st))) {
+            (!have_self_id || !same_file_id(&st, self_id))) {
             char resolved[PATH_MAX];
             if (realpath(cand, resolved) && strlen(resolved) < cap) {
                 snprintf(out, cap, "%s", resolved);
@@ -429,17 +664,18 @@ static bool search_path_for(const char *name, const struct stat *self_st, bool h
             }
             return true;
         }
-        if (!colon) break;
-        p = colon + 1;
+#endif
+        if (!delim) break;
+        p = delim + 1;
     }
     return false;
 }
 
 static bool check_sibling_in_dir(const char *path_in_dir, const char *name,
-                                 const struct stat *self_st, bool have_self_st,
+                                 const ThinFileId *self_id, bool have_self_id,
                                  char *out, size_t cap) {
     if (!path_in_dir || !*path_in_dir) return false;
-    const char *slash = strrchr(path_in_dir, '/');
+    const char *slash = thin_last_sep(path_in_dir);
     if (!slash) return false;
     size_t dlen = (size_t)(slash - path_in_dir);
     char cand[PATH_MAX];
@@ -448,9 +684,12 @@ static bool check_sibling_in_dir(const char *path_in_dir, const char *name,
     } else {
         snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, path_in_dir, name);
     }
-    struct stat st;
+#if defined(_WIN32)
+    return win_check_exe_cand(cand, self_id, have_self_id, out, cap);
+#else
+    ThinFileId st;
     if (is_regular_executable(cand, &st) &&
-        (!have_self_st || !same_file_id(&st, self_st))) {
+        (!have_self_id || !same_file_id(&st, self_id))) {
         char resolved[PATH_MAX];
         if (realpath(cand, resolved) && strlen(resolved) < cap) {
             snprintf(out, cap, "%s", resolved);
@@ -460,20 +699,24 @@ static bool check_sibling_in_dir(const char *path_in_dir, const char *name,
         return true;
     }
     return false;
+#endif
 }
 
 static bool resolve_core_binary(const char *argv0, char *out, size_t cap) {
     char self_exe[PATH_MAX];
     get_self_exe(argv0, self_exe, sizeof(self_exe));
-    struct stat self_st;
-    bool have_self_st = (self_exe[0] != '\0' && stat(self_exe, &self_st) == 0);
+    ThinFileId self_id;
+    bool have_self_id = (self_exe[0] != '\0' && is_regular_executable(self_exe, &self_id));
 
     const char *env_bin = getenv("KOVA_CORE_BIN");
     if (env_bin && *env_bin) {
-        if (strchr(env_bin, '/')) {
-            struct stat st;
+        if (thin_has_sep(env_bin)) {
+#if defined(_WIN32)
+            return win_check_exe_cand(env_bin, &self_id, have_self_id, out, cap);
+#else
+            ThinFileId st;
             if (is_regular_executable(env_bin, &st) &&
-                (!have_self_st || !same_file_id(&st, &self_st))) {
+                (!have_self_id || !same_file_id(&st, &self_id))) {
                 char resolved[PATH_MAX];
                 if (realpath(env_bin, resolved) && strlen(resolved) < cap) {
                     snprintf(out, cap, "%s", resolved);
@@ -483,29 +726,53 @@ static bool resolve_core_binary(const char *argv0, char *out, size_t cap) {
                 return true;
             }
             return false;
+#endif
         }
-        if (search_path_for(env_bin, &self_st, have_self_st, out, cap)) return true;
+        if (search_path_for(env_bin, &self_id, have_self_id, out, cap)) return true;
         return false;
     }
 
+#if defined(_WIN32)
+    static const char *const names[2] = { "kova-core.exe", "kova.exe" };
+#else
     static const char *const names[2] = { "kova-core", "kova" };
+#endif
     for (int i = 0; i < 2; ++i) {
-        if (check_sibling_in_dir(self_exe, names[i], &self_st, have_self_st, out, cap)) return true;
-        if (argv0 && check_sibling_in_dir(argv0, names[i], &self_st, have_self_st, out, cap)) return true;
+        if (check_sibling_in_dir(self_exe, names[i], &self_id, have_self_id, out, cap)) return true;
+        if (argv0 && check_sibling_in_dir(argv0, names[i], &self_id, have_self_id, out, cap)) return true;
     }
     for (int i = 0; i < 2; ++i) {
-        if (search_path_for(names[i], &self_st, have_self_st, out, cap)) return true;
+        if (search_path_for(names[i], &self_id, have_self_id, out, cap)) return true;
     }
     return false;
 }
 
-static void stat_mtime_parts(const struct stat *st, int64_t *sec_out, int64_t *nsec_out) {
-#if defined(__APPLE__)
-    *sec_out = (int64_t)st->st_mtimespec.tv_sec;
-    *nsec_out = (int64_t)st->st_mtimespec.tv_nsec;
+static bool file_stamp_parts(const char *path, int64_t *size_out, int64_t *msec_out, int64_t *mnsec_out) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &fad)) return false;
+    if (fad.dwFileAttributes == INVALID_FILE_ATTRIBUTES ||
+        (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return false;
+    }
+    *size_out = (int64_t)(((uint64_t)fad.nFileSizeHigh << 32) | (uint64_t)fad.nFileSizeLow);
+    uint64_t ft = ((uint64_t)fad.ftLastWriteTime.dwHighDateTime << 32) |
+                  (uint64_t)fad.ftLastWriteTime.dwLowDateTime;
+    *msec_out = (int64_t)(ft / UINT64_C(10000000));
+    *mnsec_out = (int64_t)((ft % UINT64_C(10000000)) * UINT64_C(100));
+    return true;
 #else
-    *sec_out = (int64_t)st->st_mtim.tv_sec;
-    *nsec_out = (int64_t)st->st_mtim.tv_nsec;
+    struct stat st;
+    if (stat(path, &st) != 0) return false;
+    *size_out = (int64_t)st.st_size;
+#if defined(__APPLE__)
+    *msec_out = (int64_t)st.st_mtimespec.tv_sec;
+    *mnsec_out = (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    *msec_out = (int64_t)st.st_mtim.tv_sec;
+    *mnsec_out = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    return true;
 #endif
 }
 
@@ -520,11 +787,20 @@ static bool is_valid_hex64(const char *s) {
 
 static bool read_sidecar_digest(const char *sidecar_path, int64_t size, int64_t msec, int64_t mnsec,
                                 char out_hex[65]) {
+#if defined(_WIN32)
+    int fd = _open(sidecar_path, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+#else
     int fd = open(sidecar_path, O_RDONLY | O_CLOEXEC);
+#endif
     if (fd < 0) return false;
     char buf[256];
+#if defined(_WIN32)
+    int n = _read(fd, buf, (unsigned int)(sizeof(buf) - 1));
+    _close(fd);
+#else
     ssize_t n = read(fd, buf, sizeof(buf) - 1);
     close(fd);
+#endif
     if (n <= 0) return false;
     buf[n] = '\0';
 
@@ -540,20 +816,38 @@ static bool read_sidecar_digest(const char *sidecar_path, int64_t size, int64_t 
 static void write_sidecar_digest(const char *sidecar_path, int64_t size, int64_t msec, int64_t mnsec,
                                  const char hex[65]) {
     char tmp[PATH_MAX];
-    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", sidecar_path, (long)getpid());
+#if defined(_WIN32)
+    long pid_num = (long)_getpid();
+#else
+    long pid_num = (long)getpid();
+#endif
+    int n = snprintf(tmp, sizeof(tmp), "%s.tmp.%ld", sidecar_path, pid_num);
     if (n < 0 || (size_t)n >= sizeof(tmp)) return;
+#if defined(_WIN32)
+    int fd = _open(tmp, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+#else
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+#endif
     if (fd < 0) return;
     char line[256];
     int ln = snprintf(line, sizeof(line), "v1 %lld %lld %lld %s\n",
                       (long long)size, (long long)msec, (long long)mnsec, hex);
     bool ok = (ln > 0 && (size_t)ln < sizeof(line) && write_all_fd(fd, line, (size_t)ln));
+#if defined(_WIN32)
+    _close(fd);
+    if (ok) {
+        if (!MoveFileExA(tmp, sidecar_path, MOVEFILE_REPLACE_EXISTING)) (void)_unlink(tmp);
+    } else {
+        (void)_unlink(tmp);
+    }
+#else
     close(fd);
     if (ok) {
         if (rename(tmp, sidecar_path) != 0) (void)unlink(tmp);
     } else {
         (void)unlink(tmp);
     }
+#endif
 }
 
 /* Canonicalize cache root matching compiler/build_cas.kova:build_cache_root_path */
@@ -561,8 +855,22 @@ static void canonicalize_cache_root(const char *raw, char *out, size_t cap) {
     out[0] = '\0';
     if (!raw || !*raw) return;
 
+#if defined(_WIN32)
     char abs_buf[PATH_MAX];
-    if (raw[0] == '/') {
+    if (_fullpath(abs_buf, raw, sizeof(abs_buf))) {
+        for (char *p = abs_buf; *p; ++p) {
+            if (*p == '\\') *p = '/';
+        }
+        size_t len = strlen(abs_buf);
+        while (len > 3 && abs_buf[len - 1] == '/') len--;
+        abs_buf[len] = '\0';
+        snprintf(out, cap, "%s", abs_buf);
+    } else {
+        snprintf(out, cap, "%s", raw);
+    }
+#else
+    char abs_buf[PATH_MAX];
+    if (thin_is_abs(raw)) {
         snprintf(abs_buf, sizeof(abs_buf), "%s", raw);
     } else {
         char cwd[PATH_MAX];
@@ -615,6 +923,7 @@ static void canonicalize_cache_root(const char *raw, char *out, size_t cap) {
             snprintf(out, cap, "%s/%s", resolved_prefix, tail);
         }
     }
+#endif
 }
 
 static void resolve_cache_root(char *out, size_t cap) {
@@ -628,6 +937,9 @@ static void resolve_cache_root(char *out, size_t cap) {
         }
     }
     const char *home = getenv("HOME");
+#if defined(_WIN32)
+    if (!home || !*home) home = getenv("USERPROFILE");
+#endif
     if (home && *home) {
         char cand[PATH_MAX];
         snprintf(cand, sizeof(cand), "%s/.cache/kova", home);
@@ -635,18 +947,21 @@ static void resolve_cache_root(char *out, size_t cap) {
         return;
     }
     const char *tmp = getenv("TMPDIR");
+#if defined(_WIN32)
+    if (!tmp || !*tmp) tmp = getenv("TMP");
+    if (!tmp || !*tmp) tmp = getenv("TEMP");
+    const char *base = (tmp && *tmp) ? tmp : ".";
+#else
     const char *base = (tmp && *tmp) ? tmp : "/tmp";
+#endif
     char cand[PATH_MAX];
     snprintf(cand, sizeof(cand), "%s/kova-cache", base);
     canonicalize_cache_root(cand, out, cap);
 }
 
 static bool compute_compiler_digest(const char *core_bin, const char *cache_root, char out_hex[65]) {
-    struct stat st;
-    if (stat(core_bin, &st) != 0) return false;
-    int64_t msec = 0, mnsec = 0;
-    stat_mtime_parts(&st, &msec, &mnsec);
-    int64_t size = (int64_t)st.st_size;
+    int64_t size = 0, msec = 0, mnsec = 0;
+    if (!file_stamp_parts(core_bin, &size, &msec, &mnsec)) return false;
 
     char sidecar[PATH_MAX];
     bool have_sidecar = snprintf(sidecar, sizeof(sidecar), "%s.digest", core_bin) < (int)sizeof(sidecar);
@@ -678,8 +993,13 @@ static bool compute_compiler_digest(const char *core_bin, const char *cache_root
     if (have_fallback) {
         char dir[PATH_MAX];
         snprintf(dir, sizeof(dir), "%s/daemon", cache_root);
+#if defined(_WIN32)
+        (void)_mkdir(cache_root);
+        (void)_mkdir(dir);
+#else
         (void)mkdir(cache_root, 0700);
         (void)mkdir(dir, 0700);
+#endif
         write_sidecar_digest(fallback_sidecar, size, msec, mnsec, out_hex);
     }
     return true;
@@ -721,29 +1041,204 @@ static void resolve_socket_path(const char *explicit_sock, const char *cache_roo
         char hex[65];
         sha256_bytes_hex(material.data ? material.data : "", material.len, hex);
         buf_free(&material);
+#if defined(_WIN32)
+        char tmp_dir[MAX_PATH + 1];
+        DWORD tlen = GetTempPathA(MAX_PATH, tmp_dir);
+        if (tlen > 0 && tlen <= MAX_PATH) {
+            while (tlen > 0 && (tmp_dir[tlen - 1] == '\\' || tmp_dir[tlen - 1] == '/')) {
+                tmp_dir[--tlen] = '\0';
+            }
+            int tn = snprintf(out, cap, "%s/kova-d-%.12s.sock", tmp_dir, hex);
+            if (tn > 0 && tn < 100 && (size_t)tn < cap) return;
+        }
+        snprintf(out, cap, "kova-d-%.12s.sock", hex);
+#else
         snprintf(out, cap, "/tmp/kova-d-%lu-%.12s.sock", (unsigned long)geteuid(), hex);
+#endif
         return;
     }
+#if defined(_WIN32)
+    snprintf(out, cap, "kova-d-%s.sock", short_digest);
+#else
     snprintf(out, cap, "/tmp/kova-d-%lu-%s.sock", (unsigned long)geteuid(), short_digest);
+#endif
 }
 
 /* -------------------------------------------------------------------------- */
 /* AF_UNIX nonblocking framed IPC                                             */
 /* -------------------------------------------------------------------------- */
 
-static int uds_connect_timeout(const char *path, int timeout_ms) {
-    if (!path || !*path) return -1;
+#if defined(_WIN32)
+static bool ensure_winsock(void) {
+    static bool initialized = false;
+    static bool ok = false;
+    if (!initialized) {
+        WSADATA wsa;
+        ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        initialized = true;
+    }
+    return ok;
+}
+
+static bool win_read_token_user(HANDLE token,
+                                BOOL (WINAPI *get_tok_info)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD),
+                                PTOKEN_USER *user_out) {
+    *user_out = NULL;
+    DWORD needed = 0;
+    if (get_tok_info(token, TokenUser, NULL, 0, &needed) ||
+        GetLastError() != ERROR_INSUFFICIENT_BUFFER || needed == 0) {
+        return false;
+    }
+    PTOKEN_USER info = (PTOKEN_USER)malloc(needed);
+    if (!info) return false;
+    if (!get_tok_info(token, TokenUser, info, needed, &needed)) {
+        free(info);
+        return false;
+    }
+    *user_out = info;
+    return true;
+}
+
+static bool win_same_user_pid(DWORD peer_pid) {
+    typedef BOOL (WINAPI *open_tok_fn)(HANDLE, DWORD, PHANDLE);
+    typedef BOOL (WINAPI *get_tok_fn)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+    typedef BOOL (WINAPI *eq_sid_fn)(PSID, PSID);
+
+    static bool loaded = false;
+    static open_tok_fn p_open_tok = NULL;
+    static get_tok_fn p_get_tok = NULL;
+    static eq_sid_fn p_eq_sid = NULL;
+    if (!loaded) {
+        HMODULE advapi = LoadLibraryExW(L"advapi32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (advapi) {
+            FARPROC f1 = GetProcAddress(advapi, "OpenProcessToken");
+            FARPROC f2 = GetProcAddress(advapi, "GetTokenInformation");
+            FARPROC f3 = GetProcAddress(advapi, "EqualSid");
+            if (f1 && f2 && f3) {
+                memcpy(&p_open_tok, &f1, sizeof(f1));
+                memcpy(&p_get_tok, &f2, sizeof(f2));
+                memcpy(&p_eq_sid, &f3, sizeof(f3));
+            } else {
+                FreeLibrary(advapi);
+            }
+        }
+        loaded = true;
+    }
+    if (!p_open_tok || !p_get_tok || !p_eq_sid) return false;
+
+    HANDLE self_tok = NULL;
+    HANDLE peer_proc = NULL;
+    HANDLE peer_tok = NULL;
+    PTOKEN_USER self_user = NULL;
+    PTOKEN_USER peer_user = NULL;
+    bool ok = false;
+
+    if (!p_open_tok(GetCurrentProcess(), TOKEN_QUERY, &self_tok)) goto done;
+    if (!win_read_token_user(self_tok, p_get_tok, &self_user)) goto done;
+    peer_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, peer_pid);
+    if (!peer_proc) goto done;
+    if (!p_open_tok(peer_proc, TOKEN_QUERY, &peer_tok)) goto done;
+    if (!win_read_token_user(peer_tok, p_get_tok, &peer_user)) goto done;
+    ok = p_eq_sid(self_user->User.Sid, peer_user->User.Sid) != 0;
+
+done:
+    free(peer_user);
+    free(self_user);
+    if (peer_tok) CloseHandle(peer_tok);
+    if (peer_proc) CloseHandle(peer_proc);
+    if (self_tok) CloseHandle(self_tok);
+    return ok;
+}
+#endif
+
+static bool verify_peer_credentials(thin_sock_t fd) {
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    uid_t peer_uid = (uid_t)-1;
+    gid_t peer_gid = (gid_t)-1;
+    if (getpeereid(fd, &peer_uid, &peer_gid) != 0 || peer_uid != geteuid()) return false;
+    return true;
+#elif defined(__linux__)
+    struct ucred cred;
+    socklen_t cred_len = sizeof(cred);
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+        cred_len != sizeof(cred) || cred.uid != geteuid()) {
+        return false;
+    }
+    return true;
+#elif defined(_WIN32)
+    ULONG peer_pid = 0;
+    DWORD bytes_ret = 0;
+    if (WSAIoctl(fd, SIO_AF_UNIX_GETPEERPID, NULL, 0, &peer_pid, sizeof(peer_pid),
+                 &bytes_ret, NULL, NULL) != 0 ||
+        bytes_ret != sizeof(peer_pid) || peer_pid == 0) {
+        return false;
+    }
+    return win_same_user_pid(peer_pid);
+#else
+    (void)fd;
+    return true;
+#endif
+}
+
+static thin_sock_t uds_connect_timeout(const char *path, int timeout_ms) {
+    if (!path || !*path) return THIN_INVALID_SOCK;
+#if defined(_WIN32)
+    if (!ensure_winsock()) return THIN_INVALID_SOCK;
+#endif
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     size_t len = strlen(path);
-    if (len >= sizeof(addr.sun_path)) return -1;
-    socklen_t addr_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+    if (len >= sizeof(addr.sun_path)) return THIN_INVALID_SOCK;
+    size_t addr_len_sz = offsetof(struct sockaddr_un, sun_path) + len + 1;
     addr.sun_family = AF_UNIX;
 #if defined(__APPLE__)
-    addr.sun_len = (uint8_t)addr_len;
+    addr.sun_len = (uint8_t)addr_len_sz;
 #endif
     memcpy(addr.sun_path, path, len + 1);
 
+#if defined(_WIN32)
+    SOCKET fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd == INVALID_SOCKET) return THIN_INVALID_SOCK;
+    (void)SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0);
+    u_long nb = 1;
+    if (ioctlsocket(fd, FIONBIO, &nb) != 0) {
+        closesocket(fd);
+        return THIN_INVALID_SOCK;
+    }
+    int rc = connect(fd, (const struct sockaddr *)&addr, (int)addr_len_sz);
+    if (rc != 0) {
+        int werr = WSAGetLastError();
+        if (werr != WSAEWOULDBLOCK && werr != WSAEINPROGRESS && werr != WSAEALREADY && werr != WSAEINTR) {
+            closesocket(fd);
+            return THIN_INVALID_SOCK;
+        }
+        int64_t deadline = now_ms() + timeout_ms;
+        for (;;) {
+            int64_t rem = deadline - now_ms();
+            if (rem < 0) rem = 0;
+            WSAPOLLFD pfd = { .fd = fd, .events = POLLWRNORM, .revents = 0 };
+            int pr = WSAPoll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
+            if (pr == SOCKET_ERROR && WSAGetLastError() == WSAEINTR) continue;
+            if (pr <= 0) {
+                closesocket(fd);
+                return THIN_INVALID_SOCK;
+            }
+            int so_err = 0;
+            int so_len = (int)sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&so_err, &so_len) != 0 || so_err != 0) {
+                closesocket(fd);
+                return THIN_INVALID_SOCK;
+            }
+            break;
+        }
+    }
+    if (!verify_peer_credentials(fd)) {
+        closesocket(fd);
+        return THIN_INVALID_SOCK;
+    }
+    return fd;
+#else
+    socklen_t addr_len = (socklen_t)addr_len_sz;
 #if defined(__linux__)
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 #else
@@ -762,34 +1257,63 @@ static int uds_connect_timeout(const char *path, int timeout_ms) {
 #endif
 
     int rc = connect(fd, (const struct sockaddr *)&addr, addr_len);
-    if (rc == 0) return fd;
-    if (errno != EINPROGRESS && errno != EAGAIN && errno != EINTR) {
+    if (rc != 0) {
+        if (errno != EINPROGRESS && errno != EAGAIN && errno != EINTR) {
+            close(fd);
+            return -1;
+        }
+        int64_t deadline = now_ms() + timeout_ms;
+        for (;;) {
+            int64_t rem = deadline - now_ms();
+            if (rem < 0) rem = 0;
+            struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+            int pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
+            if (pr < 0 && errno == EINTR) continue;
+            if (pr <= 0) {
+                close(fd);
+                return -1;
+            }
+            int so_err = 0;
+            socklen_t so_len = sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+                close(fd);
+                return -1;
+            }
+            break;
+        }
+    }
+    if (!verify_peer_credentials(fd)) {
         close(fd);
         return -1;
     }
-
-    int64_t deadline = now_ms() + timeout_ms;
-    for (;;) {
-        int64_t rem = deadline - now_ms();
-        if (rem < 0) rem = 0;
-        struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
-        int pr = poll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
-        if (pr < 0 && errno == EINTR) continue;
-        if (pr <= 0) {
-            close(fd);
-            return -1;
-        }
-        int so_err = 0;
-        socklen_t so_len = sizeof(so_err);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-            close(fd);
-            return -1;
-        }
-        return fd;
-    }
+    return fd;
+#endif
 }
 
-static bool uds_transfer(int fd, uint8_t *buf, size_t len, bool writing, int64_t deadline_ms) {
+static bool uds_transfer(thin_sock_t fd, uint8_t *buf, size_t len, bool writing, int64_t deadline_ms) {
+#if defined(_WIN32)
+    size_t off = 0;
+    while (off < len) {
+        size_t rem_bytes = len - off;
+        int chunk = rem_bytes > (size_t)INT_MAX ? INT_MAX : (int)rem_bytes;
+        int n = writing ? send(fd, (const char *)(buf + off), chunk, 0)
+                        : recv(fd, (char *)(buf + off), chunk, 0);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n == 0) return false;
+        int werr = WSAGetLastError();
+        if (werr != WSAEINTR && werr != WSAEWOULDBLOCK) return false;
+        int64_t rem = deadline_ms - now_ms();
+        if (rem <= 0) return false;
+        WSAPOLLFD pfd = { .fd = fd, .events = writing ? POLLWRNORM : POLLRDNORM, .revents = 0 };
+        int pr = WSAPoll(&pfd, 1, rem > INT_MAX ? INT_MAX : (int)rem);
+        if (pr == SOCKET_ERROR && WSAGetLastError() == WSAEINTR) continue;
+        if (pr <= 0) return false;
+    }
+    return true;
+#else
 #ifdef MSG_NOSIGNAL
     const int send_flags = MSG_NOSIGNAL;
 #else
@@ -813,9 +1337,10 @@ static bool uds_transfer(int fd, uint8_t *buf, size_t len, bool writing, int64_t
         if (pr <= 0) return false;
     }
     return true;
+#endif
 }
 
-static bool uds_send_frame(int fd, const char *payload, size_t len, int timeout_ms) {
+static bool uds_send_frame(thin_sock_t fd, const char *payload, size_t len, int timeout_ms) {
     if (len > KOVA_DAEMON_MAX_FRAME_BYTES) return false;
     uint8_t hdr[4];
     uint32_t ulen = (uint32_t)len;
@@ -829,7 +1354,7 @@ static bool uds_send_frame(int fd, const char *payload, size_t len, int timeout_
     return uds_transfer(fd, (uint8_t *)(uintptr_t)payload, len, true, deadline);
 }
 
-static bool uds_recv_frame(int fd, ThinBuf *out, int timeout_ms) {
+static bool uds_recv_frame(thin_sock_t fd, ThinBuf *out, int timeout_ms) {
     int64_t deadline = now_ms() + timeout_ms;
     uint8_t hdr[4];
     if (!uds_transfer(fd, hdr, 4, false, deadline)) return false;
@@ -1167,7 +1692,9 @@ done:
 /* -------------------------------------------------------------------------- */
 
 static char **host_environ(void) {
-#if defined(__APPLE__)
+#if defined(_WIN32)
+    return _environ;
+#elif defined(__APPLE__)
     return *_NSGetEnviron();
 #else
     return environ;
@@ -1186,7 +1713,104 @@ static int64_t daemon_idle_secs_from_env(void) {
     return (int64_t)val;
 }
 
-static pid_t spawn_daemon_detached(const char *core_bin, const char *sock_path) {
+#if defined(_WIN32)
+static bool append_win_cmdline_arg(ThinBuf *cmd, const char *arg) {
+    if (cmd->len > 0 && !buf_append_char(cmd, ' ')) return false;
+    if (!buf_append_char(cmd, '"')) return false;
+    while (*arg) {
+        size_t slashes = 0;
+        while (*arg == '\\') {
+            ++slashes;
+            ++arg;
+        }
+        if (*arg == '"' || *arg == '\0') slashes *= 2;
+        if (*arg == '"') ++slashes;
+        for (size_t i = 0; i < slashes; ++i) {
+            if (!buf_append_char(cmd, '\\')) return false;
+        }
+        if (*arg) {
+            if (!buf_append_char(cmd, *arg)) return false;
+            ++arg;
+        }
+    }
+    return buf_append_char(cmd, '"');
+}
+
+static char *build_win_daemon_env_block(void) {
+    char **orig_env = host_environ();
+    ThinBuf env_buf;
+    buf_init(&env_buf);
+    for (size_t i = 0; orig_env && orig_env[i]; ++i) {
+        if (_strnicmp(orig_env[i], "KOVA_DAEMON=", 12) == 0) continue;
+        if (!buf_append_mem(&env_buf, orig_env[i], strlen(orig_env[i]) + 1)) {
+            buf_free(&env_buf);
+            return NULL;
+        }
+    }
+    if (!buf_append_mem(&env_buf, "KOVA_DAEMON=0", sizeof("KOVA_DAEMON=0")) ||
+        !buf_append_char(&env_buf, '\0')) {
+        buf_free(&env_buf);
+        return NULL;
+    }
+    return env_buf.data;
+}
+
+static thin_proc_t spawn_daemon_detached(const char *core_bin, const char *sock_path) {
+    char idle_str[32];
+    snprintf(idle_str, sizeof(idle_str), "%lld", (long long)daemon_idle_secs_from_env());
+
+    const char *spawn_argv[8] = {
+        core_bin, "daemon", "serve", "--socket", sock_path, "--idle-secs", idle_str, NULL
+    };
+
+    ThinBuf cmdline;
+    buf_init(&cmdline);
+    for (int i = 0; spawn_argv[i]; ++i) {
+        if (!append_win_cmdline_arg(&cmdline, spawn_argv[i])) {
+            buf_free(&cmdline);
+            return THIN_INVALID_PROC;
+        }
+    }
+    char *env_block = build_win_daemon_env_block();
+    if (!env_block) {
+        buf_free(&cmdline);
+        return THIN_INVALID_PROC;
+    }
+
+    SECURITY_ATTRIBUTES sa;
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    HANDLE nul_in = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE nul_out = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                 &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    HANDLE proc_handle = THIN_INVALID_PROC;
+    if (nul_in != INVALID_HANDLE_VALUE && nul_out != INVALID_HANDLE_VALUE) {
+        STARTUPINFOA si;
+        ZeroMemory(&si, sizeof(si));
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = nul_in;
+        si.hStdOutput = nul_out;
+        si.hStdError = nul_out;
+        PROCESS_INFORMATION pi;
+        ZeroMemory(&pi, sizeof(pi));
+        if (CreateProcessA(core_bin, cmdline.data, NULL, NULL, TRUE,
+                           DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                           env_block, NULL, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            proc_handle = pi.hProcess;
+        }
+    }
+    if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+    if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
+    free(env_block);
+    buf_free(&cmdline);
+    return proc_handle;
+}
+#else
+static thin_proc_t spawn_daemon_detached(const char *core_bin, const char *sock_path) {
     char idle_str[32];
     snprintf(idle_str, sizeof(idle_str), "%lld", (long long)daemon_idle_secs_from_env());
 
@@ -1257,6 +1881,7 @@ static pid_t spawn_daemon_detached(const char *core_bin, const char *sock_path) 
     free(child_env);
     return err == 0 ? child : -1;
 }
+#endif
 
 /* -------------------------------------------------------------------------- */
 /* Request builders & handlers                                                */
@@ -1305,13 +1930,22 @@ static bool build_exec_request(ThinBuf *req, const char *compiler_digest, const 
     return buf_append_cstr(req, "]}");
 }
 
+static int exec_core_replace(const char *core_bin, char **argv) {
+#if defined(_WIN32)
+    (void)_execv(core_bin, (const char *const *)argv);
+#else
+    execv(core_bin, argv);
+#endif
+    return 127;
+}
+
 static bool daemon_rpc(const char *sock_path, const char *req_json, size_t req_len,
                        int connect_ms, int io_ms, ThinBuf *resp_out) {
-    int fd = uds_connect_timeout(sock_path, connect_ms);
-    if (fd < 0) return false;
+    thin_sock_t fd = uds_connect_timeout(sock_path, connect_ms);
+    if (!thin_sock_valid(fd)) return false;
     bool ok = uds_send_frame(fd, req_json, req_len, io_ms) &&
               uds_recv_frame(fd, resp_out, io_ms);
-    close(fd);
+    thin_sock_close(fd);
     return ok;
 }
 
@@ -1329,8 +1963,7 @@ static int handle_daemon_status_or_stop(const char *core_bin, int argc, char **a
         }
         if (strcmp(arg, "--socket") == 0) {
             if (i + 1 >= argc) {
-                execv(core_bin, argv);
-                return 127;
+                return exec_core_replace(core_bin, argv);
             }
             sock_override = argv[++i];
             continue;
@@ -1340,8 +1973,7 @@ static int handle_daemon_status_or_stop(const char *core_bin, int argc, char **a
             continue;
         }
         /* --help, -h, unknown options -> delegate exact usage/error to full binary */
-        execv(core_bin, argv);
-        return 127;
+        return exec_core_replace(core_bin, argv);
     }
 
     char cache_root[PATH_MAX];
@@ -1370,7 +2002,12 @@ static int handle_daemon_status_or_stop(const char *core_bin, int argc, char **a
                 bool alive = daemon_rpc(sock_path, ping_req, strlen(ping_req), 100, 100, &pong) &&
                              parse_ok_response(pong.data ? pong.data : "", pong.len, &ok_val) && ok_val;
                 buf_free(&pong);
-                if (!alive && access(sock_path, F_OK) != 0) break;
+#if defined(_WIN32)
+                bool exists = (GetFileAttributesA(sock_path) != INVALID_FILE_ATTRIBUTES);
+#else
+                bool exists = (access(sock_path, F_OK) == 0);
+#endif
+                if (!alive && !exists) break;
                 sleep_ms(10);
             }
         }
@@ -1433,8 +2070,13 @@ static int handle_daemon_status_or_stop(const char *core_bin, int argc, char **a
 }
 
 static void fallback_execv_core(const char *core_bin, char **fallback_argv) {
+#if defined(_WIN32)
+    (void)_putenv_s("KOVA_DAEMON", "0");
+    (void)SetEnvironmentVariableA("KOVA_DAEMON", "0");
+#else
     (void)setenv("KOVA_DAEMON", "0", 1);
-    execv(core_bin, fallback_argv);
+#endif
+    (void)exec_core_replace(core_bin, fallback_argv);
     fprintf(stderr, "kova-thin: failed to exec %s: %s\n", core_bin, strerror(errno));
     _exit(127);
 }
@@ -1445,7 +2087,14 @@ static bool is_daemon_compile_cmd(const char *cmd) {
 }
 
 int main(int argc, char **argv) {
+#if defined(_WIN32)
+    (void)_setmode(STDOUT_FILENO, _O_BINARY);
+    (void)_setmode(STDERR_FILENO, _O_BINARY);
+    (void)ensure_winsock();
+#endif
+#ifdef SIGPIPE
     signal(SIGPIPE, SIG_IGN);
+#endif
 
     const char *argv0 = (argc > 0 && argv[0]) ? argv[0] : "kova";
     char core_bin[PATH_MAX];
@@ -1455,7 +2104,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc < 2) {
-        execv(core_bin, argv);
+        (void)exec_core_replace(core_bin, argv);
         fprintf(stderr, "kova-thin: failed to exec %s: %s\n", core_bin, strerror(errno));
         return 127;
     }
@@ -1465,13 +2114,13 @@ int main(int argc, char **argv) {
         if (argc >= 3 && (strcmp(argv[2], "status") == 0 || strcmp(argv[2], "stop") == 0)) {
             return handle_daemon_status_or_stop(core_bin, argc, argv);
         }
-        execv(core_bin, argv);
+        (void)exec_core_replace(core_bin, argv);
         fprintf(stderr, "kova-thin: failed to exec %s: %s\n", core_bin, strerror(errno));
         return 127;
     }
 
     if (!is_daemon_compile_cmd(cmd)) {
-        execv(core_bin, argv);
+        (void)exec_core_replace(core_bin, argv);
         fprintf(stderr, "kova-thin: failed to exec %s: %s\n", core_bin, strerror(errno));
         return 127;
     }
@@ -1482,8 +2131,7 @@ int main(int argc, char **argv) {
     if (!daemon_argv || !fallback_argv) {
         free(daemon_argv);
         free(fallback_argv);
-        execv(core_bin, argv);
-        return 127;
+        return exec_core_replace(core_bin, argv);
     }
 
     int d_argc = 0;
@@ -1544,17 +2192,24 @@ int main(int argc, char **argv) {
     char sock_path[PATH_MAX];
     resolve_socket_path(NULL, cache_root, compiler_digest, sock_path, sizeof(sock_path));
 
-    int fd = uds_connect_timeout(sock_path, KOVA_DAEMON_CONNECT_MS);
-    if (fd < 0) {
-        pid_t child = spawn_daemon_detached(core_bin, sock_path);
-        if (child > 0) {
+    thin_sock_t fd = uds_connect_timeout(sock_path, KOVA_DAEMON_CONNECT_MS);
+    if (!thin_sock_valid(fd)) {
+        thin_proc_t child = spawn_daemon_detached(core_bin, sock_path);
+        if (thin_proc_valid(child)) {
             int64_t deadline = now_ms() + KOVA_DAEMON_SPAWN_WAIT_MS;
             bool child_exited = false;
-            while (fd < 0 && now_ms() <= deadline) {
+            while (!thin_sock_valid(fd) && now_ms() <= deadline) {
                 sleep_ms(10);
                 fd = uds_connect_timeout(sock_path, KOVA_DAEMON_CONNECT_MS);
-                if (fd >= 0) break;
+                if (thin_sock_valid(fd)) break;
                 if (!child_exited) {
+#if defined(_WIN32)
+                    if (WaitForSingleObject(child, 0) == WAIT_OBJECT_0) {
+                        child_exited = true;
+                        fd = uds_connect_timeout(sock_path, 50);
+                        break;
+                    }
+#else
                     int st = 0;
                     pid_t wr = waitpid(child, &st, WNOHANG);
                     if (wr == child) {
@@ -1563,12 +2218,16 @@ int main(int argc, char **argv) {
                         fd = uds_connect_timeout(sock_path, 50);
                         break;
                     }
+#endif
                 }
             }
+#if defined(_WIN32)
+            CloseHandle(child);
+#endif
         }
     }
 
-    if (fd < 0) {
+    if (!thin_sock_valid(fd)) {
         free(daemon_argv);
         if (strict) {
             free(fallback_argv);
@@ -1580,13 +2239,21 @@ int main(int argc, char **argv) {
 
     char cwd_stack[PATH_MAX];
     char *cwd_heap = NULL;
+#if defined(_WIN32)
+    const char *cwd = _getcwd(cwd_stack, (int)sizeof(cwd_stack));
+#else
     const char *cwd = getcwd(cwd_stack, sizeof(cwd_stack));
+#endif
     if (!cwd && errno == ERANGE) {
         size_t sz = PATH_MAX * 2;
         while (sz <= 65536) {
             cwd_heap = (char *)malloc(sz);
             if (!cwd_heap) break;
+#if defined(_WIN32)
+            if (_getcwd(cwd_heap, (int)sz)) {
+#else
             if (getcwd(cwd_heap, sz)) {
+#endif
                 cwd = cwd_heap;
                 break;
             }
@@ -1609,7 +2276,7 @@ int main(int argc, char **argv) {
     bool io_ok = req_ok &&
                  uds_send_frame(fd, req.data, req.len, KOVA_DAEMON_IO_MS) &&
                  uds_recv_frame(fd, &raw_resp, KOVA_DAEMON_IO_MS);
-    close(fd);
+    thin_sock_close(fd);
     buf_free(&req);
 
     if (!io_ok) {
