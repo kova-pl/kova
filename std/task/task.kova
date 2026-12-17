@@ -746,34 +746,36 @@ fn par_output[T, E](storage: i64) -> Result[T, E] {
     };
 }
 
+@scoped(body)
 @callback_send(body)
-fn par_spawn[T: Send, E: Send](children: TaskScope, batch_address: i64, storage: i64, index: i64,
-                   body: fn() -> Result[T, E]) -> Result[void, SpawnErr] {
-    let start = unsafe { ptr_load[ParBatch](batch_address, 0) }.start
-    return children.spawn(move || {
-        // No branch executes until the entire batch has been admitted.
-        start.wait() catch { return }
-        let result = body()
-        let failed = result.is_err()
-        let cell = par_cell[T, E](storage)
-        unsafe { *cell = Some(move result) }
-        if failed && index != 0 {
-            // Publish the winning index before cancellation wakes its siblings.
-            let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](batch_address)) }
-            let mut batch = unsafe { ptr_load[ParBatch](batch_address, 0) }
-            let first = batch.winner == 0
-            if first {
-                batch.winner = index
-                unsafe { ptr_store[ParBatch](batch_address, 0, batch) }
-            }
-            unsafe { keel_sync_resource_unlock(gate) }
-            if first { children.cancel() }
+fn par_execute[T: Send, E: Send](children: TaskScope, start: Completion, batch_address: i64,
+                                  storage: i64, index: i64, body: fn() -> Result[T, E]) {
+    // No branch executes until the entire batch has been admitted.
+    start.wait() catch { return }
+    let result = body()
+    let failed = result.is_err()
+    let cell = par_cell[T, E](storage)
+    unsafe { *cell = Some(move result) }
+    if failed && index != 0 {
+        // Publish the winning index before cancellation wakes its siblings.
+        let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](batch_address)) }
+        let mut batch = unsafe { ptr_load[ParBatch](batch_address, 0) }
+        let first = batch.winner == 0
+        if first {
+            batch.winner = index
+            unsafe { ptr_store[ParBatch](batch_address, 0, batch) }
         }
-    })
+        unsafe { keel_sync_resource_unlock(gate) }
+        if first { children.cancel() }
+    }
+}
+
+fn par_start(address: i64) -> Completion {
+    return unsafe { ptr_load[ParBatch](address, 0) }.start
 }
 
 fn par_join(children: TaskScope, address: i64) -> Result[i64, SpawnErr] {
-    let start = unsafe { ptr_load[ParBatch](address, 0) }.start
+    let start = par_start(address)
     start.complete()
     let join_error: Option[SpawnErr] = match children.join() {
         Ok(_) => None,
@@ -800,15 +802,17 @@ fn par_failure[T, E](storage: i64) -> E {
     };
 }
 
+@scoped(first, second)
 @callback_send(first, second)
 fn par_pair[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
                      a: i64, b: i64, fail_fast: bool) -> Result[i64, SpawnErr] {
     let batch = par_batch()
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
+    let start = par_start(batch)
     return try with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
-        try par_spawn[A, E](children, batch, a, if fail_fast { 1 } else { 0 }, first)
-        try par_spawn[B, E](children, batch, b, if fail_fast { 2 } else { 0 }, second)
+        try children.spawn(move || { par_execute[A, E](children, start, batch, a, if fail_fast { 1 } else { 0 }, first) })
+        try children.spawn(move || { par_execute[B, E](children, start, batch, b, if fail_fast { 2 } else { 0 }, second) })
         return par_join(children, batch)
     })
 }
@@ -825,6 +829,7 @@ fn par_values3[A, B, C, E](a: i64, b: i64, c: i64) -> Result[(A, B, C), E] {
 // scope failure. The inner result preserves the first observed branch error.
 // Each discard callback owns its branch's unreturned result, whether Ok or Err.
 // Callbacks run after drain. The caller owns the values and errors it receives.
+@scoped(first, second)
 @callback_send(first, second)
 pub fn par[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
                     discard_first: fn(Result[A, E]) -> void,
@@ -842,6 +847,7 @@ pub fn par[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E],
 }
 
 // The discard callbacks follow the same ownership contract as par.
+@scoped(first, second, third)
 @callback_send(first, second, third)
 pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
                         third: fn() -> Result[C, E], discard_first: fn(Result[A, E]) -> void,
@@ -857,10 +863,11 @@ pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Res
     let batch = par_batch()
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
+    let start = par_start(batch)
     let winner = try (try with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
-        try par_spawn[A, E](children, batch, a, 1, first)
-        try par_spawn[B, E](children, batch, b, 2, second)
-        try par_spawn[C, E](children, batch, c, 3, third)
+        try children.spawn(move || { par_execute[A, E](children, start, batch, a, 1, first) })
+        try children.spawn(move || { par_execute[B, E](children, start, batch, b, 2, second) })
+        try children.spawn(move || { par_execute[C, E](children, start, batch, c, 3, third) })
         return par_join(children, batch)
     }))
     let result: Result[(A, B, C), E] = if winner == 1 { Err(par_failure[A, E](a)) }
@@ -872,6 +879,7 @@ pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Res
 
 // Business errors settle independently. Both results retain argument order.
 // On scope failure each discard callback owns its branch's published result.
+@scoped(first, second)
 @callback_send(first, second)
 pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E],
                             second: fn() -> Result[B, E], discard_first: fn(Result[A, E]) -> void,
