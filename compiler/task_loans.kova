@@ -191,34 +191,43 @@ fn task_shield(mut c: TaskGuardCursor, body: String) -> bool {
         task_abi(mut c, "keel_cancel_shield_leave") && task_take(mut c, [previous, ")", "}", "}", "return", body, "(", ")"]) && c.at == c.end
 }
 
-fn task_guarded_template(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, template: i64, relay: bool) -> i64 {
-    if template == 0 { return 0 }
-    let signature = ivec_get(template, 3)
-    let names = ivec_get(signature, 1)
-    let start = ivec_get(signature, 7)
-    if start < 0 || (ivec_len(names) != 3 && ivec_len(names) != 2) { return 0 }
-    let tokens = token_buffer_of(input_scope)
-    let param = ivec_get(names, ivec_len(names) - 1)
-    let body = token_text(tokens, param)
-    if ivec_len(names) == 3 && pair_index_find(annotation_table_of(decl_scope).callback_bounds, param, 0) == 0 { return 0 }
-    if ivec_len(names) == 2 && !declared_callable_parameter(input_scope, decl_scope, signature, 1) { return 0 }
-    let end = task_group(tokens, start, TOK_LBRACE, TOK_RBRACE)
-    if end < 0 { return 0 }
-    let mut c = TaskGuardCursor { input: input_scope, decl: decl_scope, emit: emit_scope, tokens: tokens, at: start + 1, end: end }
-    if ivec_len(names) == 2 { return if task_shield(mut c, body) { TASK_SHIELD } else { 0 } }
-    if !relay || !task_take(mut c, ["return", "try"]) {
-        return if task_scope_guard(mut c, body) { TASK_BODY } else { 0 }
+// Resolve named imports against their owning package. A coincidentally
+// matching global name cannot supply evidence for an imported forwarding edge.
+fn task_forward_target(c: TaskGuardCursor) -> i64 {
+    let module = token_package(source_snapshot_of(c.input), c.at)
+    let key = package_import_key(module, token_text(c.tokens, c.at))
+    let index = sym_index_find(import_table_of(c.input).package_import_index, key)
+    let queue = specialization_queue_of(c.decl)
+    if index < 0 {
+        return lookup_function_template(queue, package_declaration_name(c.input, c.decl, c.emit, c.at))
     }
-    // The adapter may change the result, but it must forward the exact scope
-    // once and call join directly. No aliases, rebinding or indirect calls.
+    let binding = package_import_at(c.input, index)
+    if binding.item == "" { return 0 }
+    let qualified = lookup_function_template(queue, package_symbol(binding.owner, binding.item))
+    if qualified != 0 { return qualified }
+    let target = lookup_function_template(queue, binding.item)
+    if target == 0 || package_name(c.input, ivec_get(target, 0)) != binding.owner { return 0 }
+    return target
+}
+
+fn task_adapter(mut c: TaskGuardCursor, names: i64, body: String) -> i64 {
+    // Forward either the callback itself, or an adapter that passes the exact
+    // incoming scope to the callback once and joins directly.
+    let tokens = c.tokens
+    let end = c.end
+    let unwrap = task_take(mut c, ["try"])
     if c.at >= end { return 0 }
-    let target = package_declaration_name(input_scope, decl_scope, emit_scope, c.at)
-    let inner = lookup_function_template(specialization_queue_of(decl_scope), target)
+    let inner = task_forward_target(c)
     if inner == 0 || task_ident(mut c) == "" { return 0 }
     let type_end = task_group(tokens, c.at, TOK_LBRACKET, TOK_RBRACKET)
     if type_end < 0 { return 0 }
     c.at = type_end + 1
-    if !task_take(mut c, ["(", token_text(tokens, ivec_get(names, 0)), ",", token_text(tokens, ivec_get(names, 1)), ",", "|"]) { return 0 }
+    if !task_take(mut c, ["(", token_text(tokens, ivec_get(names, 0)), ",", token_text(tokens, ivec_get(names, 1)), ","]) { return 0 }
+    if !unwrap {
+        if !task_take(mut c, [body, ")"]) || c.at != end { return 0 }
+        return inner
+    }
+    if !task_take(mut c, ["|"]) { return 0 }
     let child = task_ident(mut c)
     if child == "" || !task_take(mut c, ["|", "{", "let"]) || task_ident(mut c) == "" { return 0 }
     if task_take(mut c, [":"]) {
@@ -229,11 +238,41 @@ fn task_guarded_template(input_scope: InputScope, decl_scope: DeclScope, emit_sc
     }
     if !task_take(mut c, ["=", "Ok", "(", body, "(", child, ")", ")", child, ".", "join", "(", ")"]) { return 0 }
     for i in c.at..end { if token_text(tokens, i) == body { return 0 } }
-    return task_guarded_template(input_scope, decl_scope, emit_scope, inner, false)
+    return inner
+}
+
+fn task_guarded_template(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, root: i64) -> i64 {
+    let mut template = root
+    let mut visited = 0
+    while template != 0 {
+        let signature = ivec_get(template, 3)
+        let names = ivec_get(signature, 1)
+        let start = ivec_get(signature, 7)
+        if start < 0 || (ivec_len(names) != 3 && ivec_len(names) != 2) { return 0 }
+        let tokens = token_buffer_of(input_scope)
+        let param = ivec_get(names, ivec_len(names) - 1)
+        let body = token_text(tokens, param)
+        if ivec_len(names) == 3 && pair_index_find(annotation_table_of(decl_scope).callback_bounds, param, 0) == 0 { return 0 }
+        if ivec_len(names) == 2 && !declared_callable_parameter(input_scope, decl_scope, signature, 1) { return 0 }
+        let end = task_group(tokens, start, TOK_LBRACE, TOK_RBRACE)
+        if end < 0 { return 0 }
+        let mut c = TaskGuardCursor { input: input_scope, decl: decl_scope, emit: emit_scope, tokens: tokens, at: start + 1, end: end }
+        if ivec_len(names) == 2 { return if task_shield(mut c, body) { TASK_SHIELD } else { 0 } }
+        if !task_take(mut c, ["return"]) {
+            return if task_scope_guard(mut c, body) { TASK_BODY } else { 0 }
+        }
+        // Follow concrete templates iteratively. A forwarding cycle provides
+        // no evidence, irrespective of how many packages it passes through.
+        if visited == 0 { visited = ivec_new() }
+        if contains_number(visited, template) { return 0 }
+        let _record = ivec_push(visited, template)
+        template = task_adapter(mut c, names, body)
+    }
+    return 0
 }
 
 fn task_set_call_role(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, template: i64, operands: i64) {
-    let role = task_guarded_template(input_scope, decl_scope, emit_scope, template, true)
+    let role = task_guarded_template(input_scope, decl_scope, emit_scope, template)
     if role != 0 { ivec_set(operands, TASK_ROLE_SLOT, role) }
 }
 
