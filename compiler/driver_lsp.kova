@@ -2,6 +2,7 @@ package kova_stage1
 
 import driver_cli
 import stage1.diagnostics.repair
+import driver_lsp_query
 import driver_lsp_semantic
 import driver_stdio
 
@@ -254,21 +255,29 @@ pub struct LspServer {
     // recent closed aliases only, not a log of every past didOpen.
     paths: DomainVec[String], uris: DomainVec[String],
     use_semantic_cache: bool,
-    semantic_cache: Option[LspSemanticSlot],
+    query_engine: Option[LspQueryEngine],
 }
 pub fn lsp_server_new() -> LspServer {
     return LspServer { initialized: false, shutdown: false, exited: false, workspace: "", revision: 0,
         documents: DomainVec[LspDocument].new(), paths: DomainVec[String].new(), uris: DomainVec[String].new(),
-        use_semantic_cache: false, semantic_cache: None }
+        use_semantic_cache: false, query_engine: None }
+}
+pub fn lsp_server_ensure_engine(mut server: LspServer) -> LspQueryEngine {
+    if let Some(engine) = server.query_engine {
+        return engine
+    }
+    let fresh = LspQueryEngine.new()
+    server.query_engine = Some(fresh)
+    return fresh
 }
 fn lsp_server_clear_cache(mut server: LspServer) {
-    if let Some(slot) = server.semantic_cache {
-        lsp_semantic_slot_destroy(slot)
-        server.semantic_cache = None
+    if let Some(engine) = server.query_engine {
+        engine.destroy()
+        server.query_engine = None
     }
 }
 pub fn lsp_server_destroy(server: LspServer) {
-    if let Some(slot) = server.semantic_cache { lsp_semantic_slot_destroy(slot) }
+    if let Some(engine) = server.query_engine { engine.destroy() }
     let documents = server.documents
     let paths = server.paths
     let uris = server.uris
@@ -458,7 +467,8 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         let _valid = json_get_path(result, "$") catch { return lsp_error(id, -32603, "Invalid query result") }
         return lsp_reply(id, result)
     }
-    if method != "textDocument/didOpen" && method != "textDocument/didChange" && method != "textDocument/didClose" { return "" }
+    if method != "textDocument/didOpen" && method != "textDocument/didChange" &&
+        method != "textDocument/didSave" && method != "textDocument/didClose" { return "" }
     let Some(uri) = lsp_string(params, "textDocument.uri") else { return "" }
     let path = lsp_source_path(uri) catch error {
         if method != "textDocument/didOpen" { return "" }
@@ -472,15 +482,36 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
         if index < 0 { return "" }
         let Some(removed) = server.documents.remove(index) else { return "" }
         lsp_remember_closed_alias(server, path, removed.uri)
-        lsp_server_clear_cache(mut server)
+        if let Some(engine) = server.query_engine {
+            engine.did_close(path)
+        }
         server.revision += 1
         return lsp_publish(removed, "[]")
+    }
+    if method == "textDocument/didSave" {
+        let saved_text = lsp_string(params, "text")
+        if let Some(text) = saved_text {
+            if index >= 0 {
+                let prev = server.documents.index_get(index)
+                server.documents.set(index, LspDocument { uri: prev.uri, version: prev.version, text: text })
+            }
+        }
+        if let Some(engine) = server.query_engine {
+            engine.did_save(path, saved_text)
+        }
+        if index < 0 { return "" }
+        server.revision += 1
+        if !diagnose { return "" }
+        return lsp_diagnose(mut server, server.documents.index_get(index), method, params, query)
     }
     if method == "textDocument/didOpen" {
         let version = lsp_integer(params, "textDocument.version") ?? { 0 }
         let Some(text) = lsp_string(params, "textDocument.text") else { return "" }
         let document = LspDocument { uri: uri, version: version, text: text }
         if index >= 0 { server.documents.set(index, document) } else { server.documents.push(document) }
+        if let Some(engine) = server.query_engine {
+            engine.did_open(path, uri, version, text)
+        }
         if server.workspace == "" {
             let mut end = byte_len(path) - 1
             while end > 0 && byte_at(path, end) != 47 { end -= 1 }
@@ -504,6 +535,9 @@ fn lsp_dispatch_one(mut server: LspServer, body: String,
             text = changed_text
         }
         server.documents.set(index, LspDocument { uri: previous.uri, version: version, text: text })
+        if let Some(engine) = server.query_engine {
+            let _changed = engine.did_change(path, version, text)
+        }
     }
     server.revision += 1
     if !diagnose { return "" }
@@ -578,18 +612,31 @@ fn lsp_consume_frames(mut server: LspServer, tail: String, chunk: String, write:
     return Ok(pending)
 }
 
-// Production entry points bind the semantic provider. The callback variants
-// above remain available to transport embedders.
+// Production entry points bind the persistent QueryDb semantic provider. The
+// callback variants above remain available to transport embedders.
 pub fn lsp_dispatch_default(mut server: LspServer, body: String) -> String {
+    server.use_semantic_cache = true
     return lsp_dispatch(mut server, body, lsp_semantic_query)
 }
 
 pub fn lsp_dispatch_messages_default(mut server: LspServer, body: String) -> DomainVec[String] {
+    server.use_semantic_cache = true
     return lsp_dispatch_messages(mut server, body, lsp_semantic_query)
 }
 
 pub fn lsp_run_default(read: fn() -> Result[Option[String], String], write: fn(String) -> bool) -> Result[i64, String] {
-    return lsp_run(read, write, lsp_semantic_query)
+    let mut server = lsp_server_new(); defer lsp_server_destroy(server)
+    server.use_semantic_cache = true
+    let mut pending = ""
+    while true {
+        let Some(chunk) = (try read()) else {
+            if pending != "" { return Err("truncated LSP frame") }
+            return Ok(lsp_exit_status(server))
+        }
+        pending = try lsp_consume_frames(mut server, pending, chunk, write, lsp_semantic_query)
+        if lsp_exited(server) { return Ok(lsp_exit_status(server)) }
+    }
+    return Ok(1)
 }
 
 fn lsp_copy_server(server: LspServer) -> LspServer {

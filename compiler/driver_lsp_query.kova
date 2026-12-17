@@ -1,0 +1,2250 @@
+//! LSP Query Engine Bridge (`driver_lsp_query`):
+//! Owns a persistent `QueryDb` across `didOpen` / `didChange` / `didSave` / `didClose`
+//! and serves incremental diagnostics, hover, goto-definition, completions, and
+//! symbol/reference snapshots directly over `kova_syntax` (`AstArena` + `AST_ERROR_*`)
+//! and `kova_hir` (`TypedHir`), with zero legacy KIR or `state*` imports.
+package kova_stage1
+
+import runtime_abi
+import kinds
+import kova_syntax_arena
+import kova_syntax_decl
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_borrow
+import kova_query_graph
+import kova_query_dag
+import stage1.diagnostics.repair
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
+import std.fmt.{fmt_i64}
+
+// ── Public LSP Query Result Models ────────────────────────────────────────────
+
+pub struct LspQueryDiag {
+    pub file: String,
+    pub code: String,
+    pub severity: i64, // 1 = Error, 2 = Warning
+    pub message: String,
+    pub offset: i64,
+    pub length: i64,
+    pub is_syntax: bool,
+}
+
+pub struct LspQuerySymbol {
+    pub file: String,
+    pub offset: i64,
+    pub length: i64,
+    pub span_start: i64,
+    pub span_end: i64,
+    pub name: String,
+    pub kind: String, // "fn", "struct", "enum", "trait", "impl", "field", "variant", "const", "type", "local", "param"
+    pub owner: String,
+    pub signature: String,
+    pub receiver: bool,
+    pub ty: String,
+    pub doc: String,
+    pub is_pub: bool,
+}
+
+pub struct LspQueryRef {
+    pub file: String,
+    pub offset: i64,
+    pub length: i64,
+    pub name: String,
+    pub target_file: String,
+    pub target_offset: i64,
+    pub target_length: i64,
+    pub target_name: String,
+    pub target_kind: String,
+    pub ty: String,
+}
+
+pub struct LspQueryImportEdge {
+    pub source: String,
+    pub target: String,
+}
+
+pub struct LspQueryHover {
+    pub found: bool,
+    pub markdown: String,
+    pub offset: i64,
+    pub length: i64,
+}
+
+pub struct LspQueryLocation {
+    pub found: bool,
+    pub file: String,
+    pub offset: i64,
+    pub length: i64,
+    pub name: String,
+}
+
+pub struct LspQueryCompletionItem {
+    pub label: String,
+    pub kind: i64,
+    pub detail: String,
+    pub documentation: String,
+}
+
+pub struct LspQueryMetrics {
+    pub elapsed_ns: i64,
+    pub ast_recomputes: i64,
+    pub ast_green_hits: i64,
+    pub exports_green_cutoffs: i64,
+    pub exports_red_changes: i64,
+    pub hir_recomputes: i64,
+    pub hir_green_hits: i64,
+    pub syntax_errors: i64,
+    pub semantic_errors: i64,
+}
+
+impl LspQueryMetrics {
+    pub fn zero() -> LspQueryMetrics {
+        return LspQueryMetrics {
+            elapsed_ns: 0,
+            ast_recomputes: 0,
+            ast_green_hits: 0,
+            exports_green_cutoffs: 0,
+            exports_red_changes: 0,
+            hir_recomputes: 0,
+            hir_green_hits: 0,
+            syntax_errors: 0,
+            semantic_errors: 0,
+        }
+    }
+}
+
+pub struct LspQuerySnapshot {
+    pub symbols: DomainVec[LspQuerySymbol],
+    pub references: DomainVec[LspQueryRef],
+    pub imports: DomainVec[LspQueryImportEdge],
+    pub diagnostics: DomainVec[LspQueryDiag],
+}
+
+impl LspQuerySnapshot {
+    pub fn empty() -> LspQuerySnapshot {
+        return LspQuerySnapshot {
+            symbols: DomainVec[LspQuerySymbol].new(),
+            references: DomainVec[LspQueryRef].new(),
+            imports: DomainVec[LspQueryImportEdge].new(),
+            diagnostics: DomainVec[LspQueryDiag].new(),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.symbols.destroy()
+        self.references.destroy()
+        self.imports.destroy()
+        self.diagnostics.destroy()
+    }
+}
+
+// ── Internal Per-File Metadata & Token Stream Cache ───────────────────────────
+
+struct LspFileStreamSlot {
+    has_stream: bool,
+    content_hash: u64,
+    stream: SyntaxTokenStream,
+}
+
+struct LspFileMetaSlot {
+    active: bool,
+    is_open: bool,
+    uri: String,
+    version: i64,
+    pkg_name: String,
+    pkg_id: u32,
+    imports_sig: String,
+    imports: DomainVec[String],
+    resolved_import_paths: DomainVec[String],
+    unresolved_imports: DomainVec[String],
+}
+
+// ── Persistent LSP Query Engine (Owns QueryDb) ────────────────────────────────
+
+pub struct LspQueryEngine {
+    pub db: QueryDb,
+    file_streams: DomainVec[LspFileStreamSlot],
+    file_metas: DomainVec[LspFileMetaSlot],
+    graph_dirty: DomainVec[bool], // 1-element mutable flag box
+    last_metrics_box: DomainVec[LspQueryMetrics], // 1-element mutable box
+}
+
+impl LspQueryEngine {
+    pub fn new() -> LspQueryEngine {
+        let dirty = DomainVec[bool].with_capacity(1)
+        dirty.push(true)
+        let mbox = DomainVec[LspQueryMetrics].with_capacity(1)
+        mbox.push(LspQueryMetrics.zero())
+        return LspQueryEngine {
+            db: QueryDb.new(),
+            file_streams: DomainVec[LspFileStreamSlot].with_capacity(16),
+            file_metas: DomainVec[LspFileMetaSlot].with_capacity(16),
+            graph_dirty: dirty,
+            last_metrics_box: mbox,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.file_streams.len() {
+            let slot = self.file_streams.index_get(i)
+            if slot.has_stream { slot.stream.destroy() }
+            i += 1
+        }
+        i = 0
+        while i < self.file_metas.len() {
+            let fmeta = self.file_metas.index_get(i)
+            fmeta.imports.destroy()
+            fmeta.resolved_import_paths.destroy()
+            fmeta.unresolved_imports.destroy()
+            i += 1
+        }
+        self.file_streams.destroy()
+        self.file_metas.destroy()
+        self.graph_dirty.destroy()
+        self.last_metrics_box.destroy()
+        self.db.destroy()
+    }
+
+    pub fn stats(self) -> QueryStats {
+        return self.db.stats()
+    }
+
+    pub fn reset_stats(self) -> void {
+        self.db.reset_stats()
+    }
+
+    pub fn last_metrics(self) -> LspQueryMetrics {
+        return self.last_metrics_box.index_get(0)
+    }
+
+    fn set_last_metrics(self, m: LspQueryMetrics) -> void {
+        let mut mb = self.last_metrics_box
+        mb.index_set(0, m)
+    }
+
+    fn is_graph_dirty(self) -> bool {
+        return self.graph_dirty.index_get(0)
+    }
+
+    fn set_graph_dirty(self, dirty: bool) -> void {
+        let mut gd = self.graph_dirty
+        gd.index_set(0, dirty)
+    }
+
+    pub fn revision(self) -> u64 {
+        return self.db.revision()
+    }
+
+    pub fn file_text(self, path: String) -> String {
+        if let Some(fid) = self.db.file_by_path.get(path) {
+            let idx = qdb_i64(fid)
+            if idx >= 0 && idx < self.file_metas.len() && self.file_metas.index_get(idx).active {
+                return self.db.files.index_get(idx).content
+            }
+        }
+        return ""
+    }
+
+    pub fn uri_for_path(self, path: String) -> String {
+        if let Some(fid) = self.db.file_by_path.get(path) {
+            let idx = qdb_i64(fid)
+            if idx >= 0 && idx < self.file_metas.len() {
+                let u = self.file_metas.index_get(idx).uri
+                if !str_eq(u, "") { return u }
+            }
+        }
+        return ""
+    }
+
+    fn ensure_slot_capacity(self, fid: u32, path: String, uri: String, version: i64, is_open: bool) -> void {
+        let idx = qdb_i64(fid)
+        while self.file_streams.len() <= idx {
+            let dummy = SyntaxTokenStream.new("")
+            dummy.destroy()
+            self.file_streams.push(LspFileStreamSlot {
+                has_stream: false,
+                content_hash: 0,
+                stream: dummy,
+            })
+        }
+        while self.file_metas.len() <= idx {
+            self.file_metas.push(LspFileMetaSlot {
+                active: false,
+                is_open: false,
+                uri: "",
+                version: 0,
+                pkg_name: "",
+                pkg_id: QDB_NONE,
+                imports_sig: "",
+                imports: DomainVec[String].new(),
+                resolved_import_paths: DomainVec[String].new(),
+                unresolved_imports: DomainVec[String].new(),
+            })
+        }
+        let mut fmeta = self.file_metas.index_get(idx)
+        fmeta.active = true
+        if is_open {
+            fmeta.is_open = true
+            fmeta.uri = uri
+            fmeta.version = version
+        } else if str_eq(fmeta.uri, "") {
+            fmeta.uri = uri
+        }
+        let mut mm = self.file_metas
+        mm.index_set(idx, fmeta)
+    }
+
+    fn refresh_file_header(self, fid: u32, path: String, text: String) -> bool {
+        let idx = qdb_i64(fid)
+        let hdr = scan_package_imports(text)
+        let mut pname = hdr.pkg_name
+        if str_eq(pname, "") {
+            pname = lspq_stem_from_path(path)
+        }
+        let sig = lspq_header_signature(pname, hdr.imports)
+        let mut fmeta = self.file_metas.index_get(idx)
+        let changed = !str_eq(fmeta.imports_sig, sig) || !str_eq(fmeta.pkg_name, pname)
+        fmeta.pkg_name = pname
+        fmeta.imports_sig = sig
+        fmeta.imports.clear()
+        let mut i: i64 = 0
+        while i < hdr.imports.len() {
+            fmeta.imports.push(hdr.imports.index_get(i))
+            i += 1
+        }
+        hdr.destroy()
+        let mut mm = self.file_metas
+        mm.index_set(idx, fmeta)
+        return changed
+    }
+
+    pub fn did_open(self, path: String, uri: String, version: i64, text: String) -> void {
+        if str_eq(path, "") { return }
+        let had = self.db.file_by_path.contains(path)
+        let fid = self.db.register_file(path, text, 0, -1)
+        let idx = qdb_i64(fid)
+        let was_active = idx < self.file_metas.len() && self.file_metas.index_get(idx).active
+        self.ensure_slot_capacity(fid, path, uri, version, true)
+        let hdr_changed = self.refresh_file_header(fid, path, text)
+        if !had || !was_active || hdr_changed {
+            self.set_graph_dirty(true)
+        }
+    }
+
+    pub fn did_change(self, path: String, version: i64, text: String) -> bool {
+        if str_eq(path, "") { return false }
+        let Some(fid) = self.db.file_by_path.get(path) else {
+            self.did_open(path, "", version, text)
+            return true
+        }
+        let idx = qdb_i64(fid)
+        let text_changed = self.db.update_file_text(fid, text, 0, -1)
+        let mut fmeta = self.file_metas.index_get(idx)
+        let was_inactive = !fmeta.active
+        fmeta.active = true
+        fmeta.is_open = true
+        fmeta.version = version
+        let mut mm = self.file_metas
+        mm.index_set(idx, fmeta)
+        if text_changed || was_inactive {
+            let hdr_changed = self.refresh_file_header(fid, path, text)
+            if hdr_changed || was_inactive {
+                self.set_graph_dirty(true)
+            }
+        }
+        return text_changed || was_inactive
+    }
+
+    pub fn did_save(self, path: String, opt_text: Option[String]) -> void {
+        if str_eq(path, "") { return }
+        if let Some(text) = opt_text {
+            let _changed = self.did_change(path, 0, text)
+            return
+        }
+        if let Some(fid) = self.db.file_by_path.get(path) {
+            let idx = qdb_i64(fid)
+            if idx >= 0 && idx < self.file_metas.len() && !self.file_metas.index_get(idx).is_open {
+                let _refreshed = self.db.refresh_file_from_disk(fid) catch { false }
+            }
+        }
+    }
+
+    pub fn did_close(self, path: String) -> void {
+        if str_eq(path, "") { return }
+        let Some(fid) = self.db.file_by_path.get(path) else { return }
+        let idx = qdb_i64(fid)
+        if idx < 0 || idx >= self.file_metas.len() { return }
+        let mut fmeta = self.file_metas.index_get(idx)
+        fmeta.is_open = false
+        if lspq_disk_file_exists(path) {
+            let disk = unsafe { keel_read_file(path) }
+            let _changed = self.db.update_file_text(fid, disk, 0, -1)
+            fmeta.active = true
+            let mut mm = self.file_metas
+            mm.index_set(idx, fmeta)
+            let _hc = self.refresh_file_header(fid, path, disk)
+        } else {
+            // Unsaved overlay removed: clear text & mark inactive so importers get E0151
+            let _changed = self.db.update_file_text(fid, "", 0, 0)
+            fmeta.active = false
+            fmeta.pkg_name = ""
+            fmeta.imports_sig = ""
+            fmeta.imports.clear()
+            fmeta.resolved_import_paths.clear()
+            fmeta.unresolved_imports.clear()
+            let mut mm = self.file_metas
+            mm.index_set(idx, fmeta)
+        }
+        self.set_graph_dirty(true)
+    }
+
+    pub fn sync_overlays(self, paths: DomainVec[String], uris: DomainVec[String],
+                         versions: DomainVec[i64], texts: DomainVec[String]) -> void {
+        let present = DomainMap[String, bool].with_capacity(paths.len() + 4)
+        defer present.destroy()
+        let mut i: i64 = 0
+        while i < paths.len() {
+            let p = paths.index_get(i)
+            let u = uris.index_get(i)
+            let v = versions.index_get(i)
+            let t = texts.index_get(i)
+            let _old = present.insert(p, true)
+            if let Some(fid) = self.db.file_by_path.get(p) {
+                let idx = qdb_i64(fid)
+                let fmeta = self.file_metas.index_get(idx)
+                if !fmeta.active || !fmeta.is_open || !str_eq(fmeta.uri, u) {
+                    self.did_open(p, u, v, t)
+                } else {
+                    let _ch = self.did_change(p, v, t)
+                }
+            } else {
+                self.did_open(p, u, v, t)
+            }
+            i += 1
+        }
+        // Close any previously open documents no longer in overlays
+        i = 0
+        while i < self.file_metas.len() {
+            let fmeta = self.file_metas.index_get(i)
+            if fmeta.is_open {
+                let fpath = self.db.files.index_get(i).path
+                if !present.contains(fpath) {
+                    self.did_close(fpath)
+                }
+            }
+            i += 1
+        }
+    }
+
+    fn ensure_stream(self, file_id: u32) -> SyntaxTokenStream {
+        let idx = qdb_i64(file_id)
+        let ft = self.db.files.index_get(idx)
+        let mut slot = self.file_streams.index_get(idx)
+        if slot.has_stream && slot.content_hash == ft.content_hash {
+            return slot.stream
+        }
+        if slot.has_stream {
+            slot.stream.destroy()
+        }
+        let st = lex_syntax_source(ft.content, ft.path, builtin.truncate[u16](idx))
+        slot.has_stream = true
+        slot.content_hash = ft.content_hash
+        slot.stream = st
+        let mut sm = self.file_streams
+        sm.index_set(idx, slot)
+        return st
+    }
+
+    fn try_load_disk_import(self, from_path: String, imp_name: String) -> Option[u32] {
+        let dir = host_path_dirname(from_path)
+        let rel = lspq_dotted_to_relpath(imp_name)
+        let leaf = lspq_last_segment(imp_name)
+        let c0 = host_path_join(dir, rel + ".kova")
+        let c1 = host_path_join(dir, leaf + ".kova")
+        let c2 = host_path_join(host_path_join(dir, rel), leaf + ".kova")
+        let candidates: [3]String = [c0, c1, c2]
+        let mut i: i64 = 0
+        while i < 3 {
+            let cand = candidates[i]
+            if lspq_disk_file_exists(cand) {
+                let text = unsafe { keel_read_file(cand) }
+                let fid = self.db.register_file(cand, text, 0, -1)
+                self.ensure_slot_capacity(fid, cand, "", 0, false)
+                let _hc = self.refresh_file_header(fid, cand, text)
+                return Some(fid)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    fn ensure_package_graph(self) -> void {
+        if !self.is_graph_dirty() { return }
+
+        // Step 1: Collect active files and lazily discover any local disk imports
+        let mut fi: i64 = 0
+        while fi < self.file_metas.len() {
+            let fmeta = self.file_metas.index_get(fi)
+            if !fmeta.active { fi += 1; continue }
+            let fpath = self.db.files.index_get(fi).path
+            let mut ii: i64 = 0
+            while ii < fmeta.imports.len() {
+                let imp = fmeta.imports.index_get(ii)
+                if !lspq_is_external_or_stdlib_import(imp) && !self.has_active_pkg_or_stem(imp) {
+                    let _loaded = self.try_load_disk_import(fpath, imp)
+                }
+                ii += 1
+            }
+            fi += 1
+        }
+
+        // Step 2: Group active files by pkg_name (deterministic order)
+        let pkg_names = DomainVec[String].with_capacity(16)
+        defer pkg_names.destroy()
+        let pkg_idx_map = DomainMap[String, i64].with_capacity(16)
+        defer pkg_idx_map.destroy()
+        let pkg_files = DomainVec[DomainVec[u32]].with_capacity(16)
+        defer {
+            let mut k: i64 = 0
+            while k < pkg_files.len() { pkg_files.index_get(k).destroy(); k += 1 }
+            pkg_files.destroy()
+        }
+        // Also map file stem -> pkg_name for single-file sibling imports (`import helper`)
+        let stem_to_pkg = DomainMap[String, String].with_capacity(16)
+        defer stem_to_pkg.destroy()
+
+        fi = 0
+        while fi < self.file_metas.len() {
+            let fmeta = self.file_metas.index_get(fi)
+            if !fmeta.active { fi += 1; continue }
+            let fpath = self.db.files.index_get(fi).path
+            let stem = lspq_stem_from_path(fpath)
+            let pname = if str_eq(fmeta.pkg_name, "") { stem } else { fmeta.pkg_name }
+            if !str_eq(stem, "") {
+                let _old_s = stem_to_pkg.insert(stem, pname)
+            }
+            if let Some(gidx) = pkg_idx_map.get(pname) {
+                pkg_files.index_get(gidx).push(qdb_u32(fi))
+            } else {
+                let gidx = pkg_names.len()
+                pkg_names.push(pname)
+                let _old_p = pkg_idx_map.insert(pname, gidx)
+                let fv = DomainVec[u32].with_capacity(2)
+                fv.push(qdb_u32(fi))
+                pkg_files.push(fv)
+            }
+            fi += 1
+        }
+
+        // Step 3: Register active packages into QueryDb (preserving existing pkg_ids!)
+        let active_pkg_ids = DomainMap[String, u32].with_capacity(pkg_names.len() + 4)
+        defer active_pkg_ids.destroy()
+        let empty_deps = DomainVec[u32].new()
+        defer empty_deps.destroy()
+
+        let mut gi: i64 = 0
+        while gi < pkg_names.len() {
+            let pname = pkg_names.index_get(gi)
+            let fids = pkg_files.index_get(gi)
+            let pid = self.db.register_package(pname, fids, empty_deps)
+            let _old = active_pkg_ids.insert(pname, pid)
+            let mut k: i64 = 0
+            while k < fids.len() {
+                let fidx = qdb_i64(fids.index_get(k))
+                let mut m = self.file_metas.index_get(fidx)
+                m.pkg_id = pid
+                let mut mm = self.file_metas
+                mm.index_set(fidx, m)
+                k += 1
+            }
+            gi += 1
+        }
+
+        // Step 4: Resolve imports -> dep_pkg_ids + unresolved_imports per file
+        gi = 0
+        while gi < pkg_names.len() {
+            let pname = pkg_names.index_get(gi)
+            let Some(pid) = active_pkg_ids.get(pname) else { gi += 1; continue }
+            let fids = pkg_files.index_get(gi)
+            let dep_ids = DomainVec[u32].with_capacity(8)
+            let mut k: i64 = 0
+            while k < fids.len() {
+                let fidx = qdb_i64(fids.index_get(k))
+                let fmeta = self.file_metas.index_get(fidx)
+                fmeta.resolved_import_paths.clear()
+                fmeta.unresolved_imports.clear()
+                let mut ii: i64 = 0
+                while ii < fmeta.imports.len() {
+                    let imp = fmeta.imports.index_get(ii)
+                    if let Some(target_pid) = lspq_resolve_import_pkg(imp, active_pkg_ids, stem_to_pkg) {
+                        if target_pid != pid {
+                            if !lspq_vec_has_u32(dep_ids, target_pid) {
+                                dep_ids.push(target_pid)
+                            }
+                            let trec = self.db.pkgs.index_get(qdb_i64(target_pid))
+                            let mut tf: i64 = 0
+                            while tf < trec.file_ids.len() {
+                                let tp = self.db.files.index_get(qdb_i64(trec.file_ids.index_get(tf))).path
+                                if !lspq_vec_has_str(fmeta.resolved_import_paths, tp) {
+                                    fmeta.resolved_import_paths.push(tp)
+                                }
+                                tf += 1
+                            }
+                        }
+                    } else if !lspq_is_external_or_stdlib_import(imp) {
+                        fmeta.unresolved_imports.push(imp)
+                    }
+                    ii += 1
+                }
+                k += 1
+            }
+            self.db.set_package_deps(pid, dep_ids)
+            dep_ids.destroy()
+            gi += 1
+        }
+
+        // Clear inactive packages' file_ids/deps if any closed package became empty
+        let mut pidx: i64 = 0
+        while pidx < self.db.pkgs.len() {
+            let prec = self.db.pkgs.index_get(pidx)
+            if !active_pkg_ids.contains(prec.pkg_name) {
+                let empty_f = DomainVec[u32].new()
+                let _p = self.db.register_package(prec.pkg_name, empty_f, empty_deps)
+                empty_f.destroy()
+            }
+            pidx += 1
+        }
+
+        self.db.rebuild_reverse_deps()
+        // Bump revision when graph topology changed so importers re-verify deps
+        let _rev = self.db.bump_revision()
+        self.set_graph_dirty(false)
+    }
+
+    fn has_active_pkg_or_stem(self, imp: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.file_metas.len() {
+            let m = self.file_metas.index_get(i)
+            if m.active {
+                if str_eq(m.pkg_name, imp) { return true }
+                let stem = lspq_stem_from_path(self.db.files.index_get(i).path)
+                if str_eq(stem, imp) { return true }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    fn ensure_file_ready(self, path: String) -> Option[(u32, u32)] {
+        if str_eq(path, "") { return None }
+        if !self.db.file_by_path.contains(path) {
+            if !lspq_disk_file_exists(path) { return None }
+            let disk = unsafe { keel_read_file(path) }
+            let fid = self.db.register_file(path, disk, 0, -1)
+            self.ensure_slot_capacity(fid, path, "", 0, false)
+            let _hc = self.refresh_file_header(fid, path, disk)
+            self.set_graph_dirty(true)
+        }
+        self.ensure_package_graph()
+        let Some(fid) = self.db.file_by_path.get(path) else { return None }
+        let idx = qdb_i64(fid)
+        if idx < 0 || idx >= self.file_metas.len() { return None }
+        let fmeta = self.file_metas.index_get(idx)
+        if !fmeta.active || fmeta.pkg_id == QDB_NONE { return None }
+        let _ok = self.db.query_pkg_hir(fmeta.pkg_id)
+        return Some((fid, fmeta.pkg_id))
+    }
+
+    // Verify all active workspace packages incrementally via QueryDb Red-Green cutoff!
+    pub fn check_workspace_incremental(self) -> LspQueryMetrics {
+        let t0 = unsafe { keel_monotonic_now_ns() }
+        let before = self.db.stats()
+        self.ensure_package_graph()
+
+        let mut syn_errs: i64 = 0
+        let mut sem_errs: i64 = 0
+        let mut i: i64 = 0
+        while i < self.db.pkgs.len() {
+            let rec = self.db.pkgs.index_get(i)
+            if rec.file_ids.len() > 0 {
+                let _ok = self.db.query_pkg_hir(rec.pkg_id)
+                let he = self.db.pkg_hirs.index_get(i)
+                let mut f_syn: i64 = 0
+                let mut fi: i64 = 0
+                while fi < rec.file_ids.len() {
+                    let fid = rec.file_ids.index_get(fi)
+                    let ae = self.db.asts.index_get(qdb_i64(fid))
+                    if ae.has_arena { f_syn += ae.arena.diagnostics.len() }
+                    fi += 1
+                }
+                syn_errs += f_syn
+                if he.has_hir {
+                    let total_e = he.hir.error_count()
+                    if total_e > f_syn { sem_errs += total_e - f_syn }
+                }
+            }
+            i += 1
+        }
+        let after = self.db.stats()
+        let elapsed = unsafe { keel_monotonic_now_ns() } - t0
+        let m = LspQueryMetrics {
+            elapsed_ns: elapsed,
+            ast_recomputes: after.ast_recomputes - before.ast_recomputes,
+            ast_green_hits: after.ast_green_hits - before.ast_green_hits,
+            exports_green_cutoffs: after.exports_green_cutoffs - before.exports_green_cutoffs,
+            exports_red_changes: after.exports_red_changes - before.exports_red_changes,
+            hir_recomputes: after.hir_recomputes - before.hir_recomputes,
+            hir_green_hits: after.hir_green_hits - before.hir_green_hits,
+            syntax_errors: syn_errs,
+            semantic_errors: sem_errs,
+        }
+        self.set_last_metrics(m)
+        return m
+    }
+}
+
+// ── Path, String & Import Resolution Helpers ──────────────────────────────────
+
+fn lspq_disk_file_exists(path: String) -> bool {
+    if str_eq(path, "") { return false }
+    return unsafe { keel_file_exists(path) } != 0 &&
+        unsafe { keel_file_exists(host_path_join(path, ".")) } == 0
+}
+
+fn lspq_stem_from_path(path: String) -> String {
+    let base = host_path_basename(path)
+    let n = byte_len(base)
+    if n > 5 && ends_with(base, ".kova") {
+        return byte_slice(base, 0, n - 5)
+    }
+    if n > 6 && ends_with(base, ".bmeta") {
+        return byte_slice(base, 0, n - 6)
+    }
+    return base
+}
+
+fn lspq_last_segment(dotted: String) -> String {
+    let n = byte_len(dotted)
+    let mut last: i64 = -1
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(dotted, i) == 46 { last = i }
+        i += 1
+    }
+    if last >= 0 && last + 1 < n {
+        return byte_slice(dotted, last + 1, n)
+    }
+    return dotted
+}
+
+fn lspq_first_segment(dotted: String) -> String {
+    let n = byte_len(dotted)
+    let mut i: i64 = 0
+    while i < n {
+        if byte_at(dotted, i) == 46 { return byte_slice(dotted, 0, i) }
+        i += 1
+    }
+    return dotted
+}
+
+fn lspq_dotted_to_relpath(dotted: String) -> String {
+    let n = byte_len(dotted)
+    let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(dotted, i)
+        buf_push_byte(b, if ch == 46 { 47 } else { ch })
+        i += 1
+    }
+    return copy_string(buf_as_str(b))
+}
+
+fn lspq_is_external_or_stdlib_import(imp: String) -> bool {
+    let first = lspq_first_segment(imp)
+    return str_eq(first, "std") || str_eq(first, "core") || str_eq(first, "rt") ||
+        str_eq(first, "x") || str_eq(first, "stage1") || str_eq(first, "builtin")
+}
+
+fn lspq_header_signature(pkg_name: String, imports: DomainVec[String]) -> String {
+    let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, pkg_name)
+    buf_push_byte(b, 10)
+    let mut i: i64 = 0
+    while i < imports.len() {
+        buf_push_str(b, imports.index_get(i))
+        buf_push_byte(b, 59)
+        i += 1
+    }
+    return copy_string(buf_as_str(b))
+}
+
+fn lspq_vec_has_u32(v: DomainVec[u32], x: u32) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if v.index_get(i) == x { return true }
+        i += 1
+    }
+    return false
+}
+
+fn lspq_vec_has_str(v: DomainVec[String], s: String) -> bool {
+    let mut i: i64 = 0
+    while i < v.len() {
+        if str_eq(v.index_get(i), s) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn lspq_resolve_import_pkg(imp: String, active_pkgs: DomainMap[String, u32],
+                           stem_to_pkg: DomainMap[String, String]) -> Option[u32] {
+    if let Some(pid) = active_pkgs.get(imp) {
+        return Some(pid)
+    }
+    if let Some(pname) = stem_to_pkg.get(imp) {
+        if let Some(pid) = active_pkgs.get(pname) {
+            return Some(pid)
+        }
+    }
+    // Strip trailing `.symbol` segments (e.g. `acme.lib_00.compute` -> `acme.lib_00`)
+    let mut cur = imp
+    while true {
+        let n = byte_len(cur)
+        let mut last_dot: i64 = -1
+        let mut i: i64 = 0
+        while i < n {
+            if byte_at(cur, i) == 46 { last_dot = i }
+            i += 1
+        }
+        if last_dot <= 0 { break }
+        cur = byte_slice(cur, 0, last_dot)
+        if let Some(pid) = active_pkgs.get(cur) { return Some(pid) }
+        if let Some(pname) = stem_to_pkg.get(cur) {
+            if let Some(pid) = active_pkgs.get(pname) { return Some(pid) }
+        }
+    }
+    return None
+}
+
+fn lspq_is_ident_char(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 95
+}
+
+// ── Span-to-Byte Mapping & Doc Comment Extraction ─────────────────────────────
+
+fn lspq_span_bytes(stream: SyntaxTokenStream, span: AstSpan, src_len: i64) -> (i64, i64) {
+    let count = stream.len()
+    if count == 0 { return (0, 0) }
+    let mut ts = syn_to_i64(span.tok_start)
+    let mut te = syn_to_i64(span.tok_end)
+    if ts < 0 { ts = 0 }
+    if ts >= count { ts = count - 1 }
+    let start_off = stream.offsets.index_get(ts)
+    let mut end_off = start_off
+    if te <= ts {
+        let tw = byte_len(stream.texts.index_get(ts))
+        end_off = start_off + (if tw > 0 { tw } else { 0 })
+    } else {
+        let mut last = te - 1
+        if last >= count { last = count - 1 }
+        if last < ts { last = ts }
+        // Avoid stretching to EOF token if previous token exists
+        if last > ts && stream.kinds.index_get(last) == TOK_EOF {
+            last -= 1
+        }
+        end_off = stream.offsets.index_get(last) + byte_len(stream.texts.index_get(last))
+    }
+    let clamped_start = if start_off < 0 { 0 } else if start_off > src_len { src_len } else { start_off }
+    let clamped_end = if end_off < clamped_start { clamped_start } else if end_off > src_len { src_len } else { end_off }
+    return (clamped_start, clamped_end - clamped_start)
+}
+
+fn lspq_find_name_token(stream: SyntaxTokenStream, span: AstSpan, name: String, src_len: i64) -> (i64, i64) {
+    let count = stream.len()
+    if count == 0 || str_eq(name, "") {
+        return lspq_span_bytes(stream, span, src_len)
+    }
+    let mut ts = syn_to_i64(span.tok_start)
+    let mut te = syn_to_i64(span.tok_end)
+    if ts < 0 { ts = 0 }
+    if te > count { te = count }
+    if te <= ts { te = if ts + 1 <= count { ts + 1 } else { count } }
+    let mut i = ts
+    let mut paren_depth: i64 = 0
+    while i < te {
+        let k = stream.kinds.index_get(i)
+        if k == TOK_AT {
+            // Skip `@annotation` or `@annotation(...)` prefix
+            i += 1
+            if i < te && stream.kinds.index_get(i) == TOK_IDENT { i += 1 }
+            if i < te && stream.kinds.index_get(i) == TOK_LPAREN {
+                let mut d: i64 = 1
+                i += 1
+                while i < te && d > 0 {
+                    let ak = stream.kinds.index_get(i)
+                    if ak == TOK_LPAREN { d += 1 }
+                    else if ak == TOK_RPAREN { d -= 1 }
+                    i += 1
+                }
+            }
+            continue
+        }
+        if k == TOK_LPAREN { paren_depth += 1 }
+        else if k == TOK_RPAREN && paren_depth > 0 { paren_depth -= 1 }
+        else if paren_depth == 0 && k == TOK_IDENT && str_eq(stream.texts.index_get(i), name) {
+            let off = stream.offsets.index_get(i)
+            return (off, byte_len(name))
+        }
+        i += 1
+    }
+    // Fallback scan ignoring paren depth
+    i = ts
+    while i < te {
+        if stream.kinds.index_get(i) == TOK_IDENT && str_eq(stream.texts.index_get(i), name) {
+            let off = stream.offsets.index_get(i)
+            return (off, byte_len(name))
+        }
+        i += 1
+    }
+    return lspq_span_bytes(stream, span, src_len)
+}
+
+fn lspq_find_member_token(stream: SyntaxTokenStream, span: AstSpan, member_name: String, src_len: i64) -> (i64, i64) {
+    let count = stream.len()
+    if count == 0 || str_eq(member_name, "") {
+        return lspq_span_bytes(stream, span, src_len)
+    }
+    let mut ts = syn_to_i64(span.tok_start)
+    let mut te = syn_to_i64(span.tok_end)
+    if ts < 0 { ts = 0 }
+    if te > count { te = count }
+    // Walk backwards to pick the rightmost `.member_name` in chained accesses like `a.b.c`
+    let mut i = te - 1
+    while i >= ts {
+        if stream.kinds.index_get(i) == TOK_IDENT && str_eq(stream.texts.index_get(i), member_name) {
+            if i > ts && stream.kinds.index_get(i - 1) == TOK_DOT {
+                return (stream.offsets.index_get(i), byte_len(member_name))
+            }
+        }
+        i -= 1
+    }
+    return lspq_find_name_token(stream, span, member_name, src_len)
+}
+
+// Extract contiguous `///` doc comment lines immediately preceding `decl_offset`.
+fn lspq_extract_doc_comment(source: String, decl_offset: i64) -> String {
+    let n = byte_len(source)
+    if decl_offset <= 0 || decl_offset > n { return "" }
+    // Walk back to start of declaration's line
+    let mut line_start = decl_offset
+    while line_start > 0 && byte_at(source, line_start - 1) != 10 {
+        line_start -= 1
+    }
+    let lines = DomainVec[String].with_capacity(4)
+    defer lines.destroy()
+    let mut cur_end = line_start
+    while cur_end > 0 {
+        let mut prev_end = cur_end - 1 // skip '\n'
+        if prev_end > 0 && byte_at(source, prev_end - 1) == 13 { prev_end -= 1 }
+        let mut prev_start = prev_end
+        while prev_start > 0 && byte_at(source, prev_start - 1) != 10 {
+            prev_start -= 1
+        }
+        let line = trim_ascii(byte_slice(source, prev_start, prev_end))
+        if starts_with(line, "///") {
+            let mut body = byte_slice(line, 3, byte_len(line))
+            if byte_len(body) > 0 && byte_at(body, 0) == 32 {
+                body = byte_slice(body, 1, byte_len(body))
+            }
+            lines.push(body)
+            cur_end = prev_start
+            continue
+        }
+        // Allow intervening `@annotation` lines between doc comment and declaration
+        if starts_with(line, "@") {
+            cur_end = prev_start
+            continue
+        }
+        break
+    }
+    if lines.len() == 0 { return "" }
+    let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
+    let mut i = lines.len() - 1
+    while i >= 0 {
+        if i < lines.len() - 1 { buf_push_byte(b, 10) }
+        buf_push_str(b, lines.index_get(i))
+        i -= 1
+    }
+    return copy_string(buf_as_str(b))
+}
+
+// ── Human-Readable HIR Type & Signature Formatting ────────────────────────────
+
+pub fn lsp_format_hir_type(pool: HirInternPool, tid: TypeId, cur_pkg: String) -> String {
+    if tid == HIR_NONE { return "void" }
+    let r = pool.type_row(tid)
+    if r.kind <= HIR_TY_UNKNOWN && r.kind != HIR_TY_INVALID {
+        return pool.sym_text(r.name_sym)
+    }
+    if r.kind == HIR_TY_ERROR { return "<error>" }
+    if r.kind == HIR_TY_PARAM { return pool.sym_text(r.name_sym) }
+    if r.kind == HIR_TY_INFER { return "_" }
+    if r.kind == HIR_TY_PTR { return "*const " + lsp_format_hir_type(pool, r.first, cur_pkg) }
+    if r.kind == HIR_TY_PTR_MUT { return "*mut " + lsp_format_hir_type(pool, r.first, cur_pkg) }
+    if r.kind == HIR_TY_SLICE { return "[]" + lsp_format_hir_type(pool, r.first, cur_pkg) }
+    if r.kind == HIR_TY_SLICE_MUT { return "[]mut " + lsp_format_hir_type(pool, r.first, cur_pkg) }
+    if r.kind == HIR_TY_ARRAY {
+        return "[" + fmt_i64(hir_i64(r.second)) + "]" + lsp_format_hir_type(pool, r.first, cur_pkg)
+    }
+    if r.kind == HIR_TY_REF {
+        let pfx = if r.tag_bits == HIR_REF_MUT { "ref mut " }
+            else if r.tag_bits == HIR_REF_FROZEN { "ref frozen " }
+            else { "ref " }
+        return pfx + lsp_format_hir_type(pool, r.first, cur_pkg)
+    }
+    if r.kind == HIR_TY_OPT { return "Option[" + lsp_format_hir_type(pool, r.first, cur_pkg) + "]" }
+    if r.kind == HIR_TY_RES {
+        return "Result[" + lsp_format_hir_type(pool, r.first, cur_pkg) + ", " +
+            lsp_format_hir_type(pool, r.second, cur_pkg) + "]"
+    }
+    if r.kind == HIR_TY_FIELD_PROJ {
+        return "Field[" + lsp_format_hir_type(pool, r.first, cur_pkg) + ", " +
+            lsp_format_hir_type(pool, r.second, cur_pkg) + "]"
+    }
+    if r.kind == HIR_TY_DYN { return "dyn " + pool.sym_text(r.name_sym) }
+    if r.kind == HIR_TY_TUPLE {
+        let mut s = "("
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if i > 0 { s = s + ", " }
+            s = s + lsp_format_hir_type(pool, pool.extra_at(r.extra_start + hir_u32(i)), cur_pkg)
+            i += 1
+        }
+        return s + ")"
+    }
+    if r.kind == HIR_TY_FNPTR || r.kind == HIR_TY_CLOSURE {
+        let mut pfx = ""
+        if (r.tag_bits & HIR_FN_KIND_NO_SUSPEND) != 0 { pfx = pfx + "@no_suspend " }
+        if (r.tag_bits & HIR_FN_KIND_ONCE_FN) != 0 { pfx = pfx + "once " }
+        else if (r.tag_bits & HIR_FN_KIND_MUT_FN) != 0 { pfx = pfx + "mut " }
+        let mut s = pfx + "fn("
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if i > 0 { s = s + ", " }
+            s = s + lsp_format_hir_type(pool, pool.extra_at(r.extra_start + hir_u32(i)), cur_pkg)
+            i += 1
+        }
+        return s + ") -> " + lsp_format_hir_type(pool, r.first, cur_pkg)
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TRAIT {
+        let name = pool.sym_text(r.name_sym)
+        let mut base = name
+        if r.extra_len > 0 {
+            base = base + "["
+            let mut i: i64 = 0
+            while i < hir_i64(r.extra_len) {
+                if i > 0 { base = base + ", " }
+                base = base + lsp_format_hir_type(pool, pool.extra_at(r.extra_start + hir_u32(i)), cur_pkg)
+                i += 1
+            }
+            base = base + "]"
+        }
+        return base
+    }
+    return pool.canonical_type_key(tid)
+}
+
+fn lspq_format_func_signature(hir: TypedHir, f: HirFunc) -> String {
+    let fname = hir.pool.sym_text(f.name_sym)
+    let pkg = hir.module.pkg_name
+    let mut prefix = ""
+    if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 { prefix = prefix + "@no_suspend " }
+    if f.is_pub { prefix = prefix + "pub " }
+    if f.is_extern { prefix = prefix + "extern " }
+    if f.is_comptime { prefix = prefix + "comptime " }
+    let mut s = prefix + "fn " + fname + "("
+    let mut i: i64 = 0
+    while i < hir_i64(f.param_len) {
+        if i > 0 { s = s + ", " }
+        let pr = hir.params.index_get(hir_i64(f.param_start) + i)
+        let pname = hir.pool.sym_text(pr.name_sym)
+        if pr.is_move { s = s + "move " }
+        if pr.is_mut { s = s + "mut " }
+        if pr.is_self {
+            s = s + "self"
+        } else {
+            s = s + pname + ": " + lsp_format_hir_type(hir.pool, pr.type_id, pkg)
+        }
+        i += 1
+    }
+    s = s + ")"
+    if f.ret_type != HIR_NONE && f.ret_type != HIR_TID_VOID {
+        s = s + " -> " + lsp_format_hir_type(hir.pool, f.ret_type, pkg)
+    } else if f.ret_type == HIR_TID_VOID {
+        s = s + " -> void"
+    }
+    return s
+}
+
+fn lspq_format_type_signature(hir: TypedHir, td: HirTypeDef) -> String {
+    let name = hir.pool.sym_text(td.name_sym)
+    let mut pfx = ""
+    if (td.sema_flags & HIR_TSEMA_UNIQUE) != 0 { pfx = pfx + "@unique " }
+    if td.is_pub { pfx = pfx + "pub " }
+    if td.kind == HIR_TY_STRUCT { return pfx + "struct " + name }
+    if td.kind == HIR_TY_ENUM { return pfx + "enum " + name }
+    return pfx + "type " + name
+}
+
+// ── Cross-Package Target Resolution Over QueryDb ──────────────────────────────
+
+struct LspTargetInfo {
+    found: bool,
+    file: String,
+    offset: i64,
+    length: i64,
+    name: String,
+    kind: String,
+    signature: String,
+    doc: String,
+    ty: String,
+}
+
+fn lspq_empty_target() -> LspTargetInfo {
+    return LspTargetInfo {
+        found: false, file: "", offset: -1, length: 0,
+        name: "", kind: "", signature: "", doc: "", ty: "",
+    }
+}
+
+fn lspq_resolve_local_func_target(engine: LspQueryEngine, hir: TypedHir, f: HirFunc) -> LspTargetInfo {
+    let fid = builtin.to[u32](f.span.file_id)
+    let fidx = qdb_i64(fid)
+    if fidx < 0 || fidx >= engine.db.files.len() { return lspq_empty_target() }
+    let ft = engine.db.files.index_get(fidx)
+    let st = engine.ensure_stream(fid)
+    let fname = hir.pool.sym_text(f.name_sym)
+    let (off, len) = lspq_find_name_token(st, f.span, fname, byte_len(ft.content))
+    let (decl_start, _decl_len) = lspq_span_bytes(st, f.span, byte_len(ft.content))
+    let sig = lspq_format_func_signature(hir, f)
+    let doc = lspq_extract_doc_comment(ft.content, decl_start)
+    return LspTargetInfo {
+        found: true, file: ft.path, offset: off, length: len,
+        name: fname, kind: "fn", signature: sig, doc: doc,
+        ty: lsp_format_hir_type(hir.pool, f.ret_type, hir.module.pkg_name),
+    }
+}
+
+fn lspq_resolve_local_type_target(engine: LspQueryEngine, hir: TypedHir, td: HirTypeDef) -> LspTargetInfo {
+    let fid = builtin.to[u32](td.span.file_id)
+    let fidx = qdb_i64(fid)
+    if fidx < 0 || fidx >= engine.db.files.len() { return lspq_empty_target() }
+    let ft = engine.db.files.index_get(fidx)
+    let st = engine.ensure_stream(fid)
+    let tname = hir.pool.sym_text(td.name_sym)
+    let (off, len) = lspq_find_name_token(st, td.span, tname, byte_len(ft.content))
+    let (decl_start, _decl_len) = lspq_span_bytes(st, td.span, byte_len(ft.content))
+    let kind = if td.kind == HIR_TY_ENUM { "enum" } else if td.kind == HIR_TY_TRAIT { "trait" } else { "struct" }
+    return LspTargetInfo {
+        found: true, file: ft.path, offset: off, length: len,
+        name: tname, kind: kind, signature: lspq_format_type_signature(hir, td),
+        doc: lspq_extract_doc_comment(ft.content, decl_start), ty: tname,
+    }
+}
+
+fn lspq_resolve_local_global_target(engine: LspQueryEngine, hir: TypedHir, g: HirGlobal) -> LspTargetInfo {
+    let fid = builtin.to[u32](g.span.file_id)
+    let fidx = qdb_i64(fid)
+    if fidx < 0 || fidx >= engine.db.files.len() { return lspq_empty_target() }
+    let ft = engine.db.files.index_get(fidx)
+    let st = engine.ensure_stream(fid)
+    let gname = hir.pool.sym_text(g.name_sym)
+    let (off, len) = lspq_find_name_token(st, g.span, gname, byte_len(ft.content))
+    let (decl_start, _decl_len) = lspq_span_bytes(st, g.span, byte_len(ft.content))
+    let ty_str = lsp_format_hir_type(hir.pool, g.type_id, hir.module.pkg_name)
+    let kw = if g.is_const { "const " } else { "let " }
+    let pfx = if g.is_pub { "pub " } else { "" }
+    return LspTargetInfo {
+        found: true, file: ft.path, offset: off, length: len,
+        name: gname, kind: "const", signature: pfx + kw + gname + ": " + ty_str,
+        doc: lspq_extract_doc_comment(ft.content, decl_start), ty: ty_str,
+    }
+}
+
+fn lspq_resolve_local_field_target(engine: LspQueryEngine, hir: TypedHir, fd: HirFieldDef, owner_name: String) -> LspTargetInfo {
+    let fid = builtin.to[u32](fd.span.file_id)
+    let fidx = qdb_i64(fid)
+    if fidx < 0 || fidx >= engine.db.files.len() { return lspq_empty_target() }
+    let ft = engine.db.files.index_get(fidx)
+    let st = engine.ensure_stream(fid)
+    let fname = hir.pool.sym_text(fd.name_sym)
+    let (off, len) = lspq_find_name_token(st, fd.span, fname, byte_len(ft.content))
+    let (decl_start, _decl_len) = lspq_span_bytes(st, fd.span, byte_len(ft.content))
+    let ty_str = lsp_format_hir_type(hir.pool, fd.type_id, hir.module.pkg_name)
+    let pfx = if fd.is_pub { "pub " } else { "" }
+    return LspTargetInfo {
+        found: true, file: ft.path, offset: off, length: len,
+        name: fname, kind: "field", signature: pfx + fname + ": " + ty_str,
+        doc: lspq_extract_doc_comment(ft.content, decl_start), ty: ty_str,
+    }
+}
+
+fn lspq_resolve_dep_func_target(engine: LspQueryEngine, pkg_id: u32, fn_name: String, owner_name: String) -> LspTargetInfo {
+    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        let dep_id = rec.dep_pkg_ids.index_get(di)
+        let _ok = engine.db.query_pkg_hir(dep_id)
+        let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
+        if dhe.has_hir {
+            let dhir = dhe.hir
+            let mut fi: i64 = 0
+            while fi < dhir.funcs.len() {
+                let df = dhir.funcs.index_get(fi)
+                if !df.is_imported && str_eq(dhir.pool.sym_text(df.name_sym), fn_name) {
+                    let df_owner = if df.owner_type_id != HIR_NONE {
+                        dhir.pool.sym_text(dhir.pool.type_row(df.owner_type_id).name_sym)
+                    } else { "" }
+                    if str_eq(owner_name, "") || str_eq(df_owner, owner_name) {
+                        return lspq_resolve_local_func_target(engine, dhir, df)
+                    }
+                }
+                fi += 1
+            }
+        }
+        di += 1
+    }
+    return lspq_empty_target()
+}
+
+fn lspq_resolve_dep_type_target(engine: LspQueryEngine, pkg_id: u32, type_name: String) -> LspTargetInfo {
+    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        let dep_id = rec.dep_pkg_ids.index_get(di)
+        let _ok = engine.db.query_pkg_hir(dep_id)
+        let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
+        if dhe.has_hir {
+            let dhir = dhe.hir
+            let mut ti: i64 = 0
+            while ti < dhir.types.len() {
+                let dt = dhir.types.index_get(ti)
+                if !dt.is_imported && str_eq(dhir.pool.sym_text(dt.name_sym), type_name) {
+                    return lspq_resolve_local_type_target(engine, dhir, dt)
+                }
+                ti += 1
+            }
+        }
+        di += 1
+    }
+    return lspq_empty_target()
+}
+
+fn lspq_resolve_dep_field_target(engine: LspQueryEngine, pkg_id: u32, owner_name: String, field_name: String) -> LspTargetInfo {
+    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        let dep_id = rec.dep_pkg_ids.index_get(di)
+        let _ok = engine.db.query_pkg_hir(dep_id)
+        let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
+        if dhe.has_hir {
+            let dhir = dhe.hir
+            let mut ti: i64 = 0
+            while ti < dhir.types.len() {
+                let dt = dhir.types.index_get(ti)
+                if !dt.is_imported && str_eq(dhir.pool.sym_text(dt.name_sym), owner_name) {
+                    let mut fi: i64 = 0
+                    while fi < hir_i64(dt.field_len) {
+                        let fd = dhir.fields.index_get(hir_i64(dt.field_start) + fi)
+                        if str_eq(dhir.pool.sym_text(fd.name_sym), field_name) {
+                            return lspq_resolve_local_field_target(engine, dhir, fd, owner_name)
+                        }
+                        fi += 1
+                    }
+                }
+                ti += 1
+            }
+        }
+        di += 1
+    }
+    return lspq_empty_target()
+}
+
+fn lspq_resolve_dep_global_target(engine: LspQueryEngine, pkg_id: u32, global_name: String) -> LspTargetInfo {
+    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        let dep_id = rec.dep_pkg_ids.index_get(di)
+        let _ok = engine.db.query_pkg_hir(dep_id)
+        let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
+        if dhe.has_hir {
+            let dhir = dhe.hir
+            let mut gi: i64 = 0
+            while gi < dhir.globals.len() {
+                let dg = dhir.globals.index_get(gi)
+                if str_eq(dhir.pool.sym_text(dg.name_sym), global_name) {
+                    return lspq_resolve_local_global_target(engine, dhir, dg)
+                }
+                gi += 1
+            }
+        }
+        di += 1
+    }
+    return lspq_empty_target()
+}
+
+// ── Snapshot Extraction Over AstArena + TypedHir (Error-Resilient!) ───────────
+
+fn lspq_append_hir_symbols(engine: LspQueryEngine, hir: TypedHir, out: DomainVec[LspQuerySymbol]) -> void {
+    let pkg = hir.module.pkg_name
+    // 1. Structs, Enums, Fields, Variants
+    let mut ti: i64 = 0
+    while ti < hir.types.len() {
+        let td = hir.types.index_get(ti)
+        if td.is_imported { ti += 1; continue }
+        let fid = builtin.to[u32](td.span.file_id)
+        let fidx = qdb_i64(fid)
+        if fidx < 0 || fidx >= engine.db.files.len() { ti += 1; continue }
+        let ft = engine.db.files.index_get(fidx)
+        let st = engine.ensure_stream(fid)
+        let src_len = byte_len(ft.content)
+        let tname = hir.pool.sym_text(td.name_sym)
+        if str_eq(tname, "") { ti += 1; continue }
+        let (name_off, name_len) = lspq_find_name_token(st, td.span, tname, src_len)
+        let (sp_start, sp_len) = lspq_span_bytes(st, td.span, src_len)
+        let tkind = if td.kind == HIR_TY_ENUM { "enum" } else if td.kind == HIR_TY_TRAIT { "trait" } else { "struct" }
+        out.push(LspQuerySymbol {
+            file: ft.path,
+            offset: name_off,
+            length: name_len,
+            span_start: sp_start,
+            span_end: sp_start + sp_len,
+            name: tname,
+            kind: tkind,
+            owner: "",
+            signature: lspq_format_type_signature(hir, td),
+            receiver: false,
+            ty: tname,
+            doc: lspq_extract_doc_comment(ft.content, sp_start),
+            is_pub: td.is_pub,
+        })
+        let mut fi: i64 = 0
+        while fi < hir_i64(td.field_len) {
+            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+            let fname = hir.pool.sym_text(fd.name_sym)
+            if !str_eq(fname, "") {
+                let (foff, flen) = lspq_find_name_token(st, fd.span, fname, src_len)
+                let (fsp_s, fsp_l) = lspq_span_bytes(st, fd.span, src_len)
+                let fty = lsp_format_hir_type(hir.pool, fd.type_id, pkg)
+                let fpfx = if fd.is_pub { "pub " } else { "" }
+                out.push(LspQuerySymbol {
+                    file: ft.path,
+                    offset: foff,
+                    length: flen,
+                    span_start: fsp_s,
+                    span_end: fsp_s + fsp_l,
+                    name: fname,
+                    kind: "field",
+                    owner: tname,
+                    signature: fpfx + fname + ": " + fty,
+                    receiver: false,
+                    ty: fty,
+                    doc: lspq_extract_doc_comment(ft.content, fsp_s),
+                    is_pub: fd.is_pub,
+                })
+            }
+            fi += 1
+        }
+        let mut vi: i64 = 0
+        while vi < hir_i64(td.variant_len) {
+            let vd = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+            let vname = hir.pool.sym_text(vd.name_sym)
+            if !str_eq(vname, "") {
+                let (voff, vlen) = lspq_find_name_token(st, vd.span, vname, src_len)
+                let (vsp_s, vsp_l) = lspq_span_bytes(st, vd.span, src_len)
+                out.push(LspQuerySymbol {
+                    file: ft.path,
+                    offset: voff,
+                    length: vlen,
+                    span_start: vsp_s,
+                    span_end: vsp_s + vsp_l,
+                    name: vname,
+                    kind: "variant",
+                    owner: tname,
+                    signature: tname + "." + vname,
+                    receiver: false,
+                    ty: tname,
+                    doc: lspq_extract_doc_comment(ft.content, vsp_s),
+                    is_pub: td.is_pub,
+                })
+            }
+            vi += 1
+        }
+        ti += 1
+    }
+
+    // 2. Traits
+    let mut tri: i64 = 0
+    while tri < hir.traits.len() {
+        let tr = hir.traits.index_get(tri)
+        if tr.is_imported { tri += 1; continue }
+        let fid = builtin.to[u32](tr.span.file_id)
+        let fidx = qdb_i64(fid)
+        if fidx >= 0 && fidx < engine.db.files.len() {
+            let ft = engine.db.files.index_get(fidx)
+            let st = engine.ensure_stream(fid)
+            let src_len = byte_len(ft.content)
+            let trname = hir.pool.sym_text(tr.name_sym)
+            if !str_eq(trname, "") {
+                let (off, len) = lspq_find_name_token(st, tr.span, trname, src_len)
+                let (sp_s, sp_l) = lspq_span_bytes(st, tr.span, src_len)
+                let pfx = if tr.is_pub { "pub " } else { "" }
+                out.push(LspQuerySymbol {
+                    file: ft.path,
+                    offset: off,
+                    length: len,
+                    span_start: sp_s,
+                    span_end: sp_s + sp_l,
+                    name: trname,
+                    kind: "trait",
+                    owner: "",
+                    signature: pfx + "trait " + trname,
+                    receiver: false,
+                    ty: trname,
+                    doc: lspq_extract_doc_comment(ft.content, sp_s),
+                    is_pub: tr.is_pub,
+                })
+            }
+        }
+        tri += 1
+    }
+
+    // 3. Globals & Constants
+    let mut gi: i64 = 0
+    while gi < hir.globals.len() {
+        let g = hir.globals.index_get(gi)
+        let fid = builtin.to[u32](g.span.file_id)
+        let fidx = qdb_i64(fid)
+        if fidx >= 0 && fidx < engine.db.files.len() {
+            let ft = engine.db.files.index_get(fidx)
+            let st = engine.ensure_stream(fid)
+            let src_len = byte_len(ft.content)
+            let gname = hir.pool.sym_text(g.name_sym)
+            if !str_eq(gname, "") {
+                let (off, len) = lspq_find_name_token(st, g.span, gname, src_len)
+                let (sp_s, sp_l) = lspq_span_bytes(st, g.span, src_len)
+                let ty_str = lsp_format_hir_type(hir.pool, g.type_id, pkg)
+                let kw = if g.is_const { "const " } else { "let " }
+                let pfx = if g.is_pub { "pub " } else { "" }
+                out.push(LspQuerySymbol {
+                    file: ft.path,
+                    offset: off,
+                    length: len,
+                    span_start: sp_s,
+                    span_end: sp_s + sp_l,
+                    name: gname,
+                    kind: "const",
+                    owner: "",
+                    signature: pfx + kw + gname + ": " + ty_str,
+                    receiver: false,
+                    ty: ty_str,
+                    doc: lspq_extract_doc_comment(ft.content, sp_s),
+                    is_pub: g.is_pub,
+                })
+            }
+        }
+        gi += 1
+    }
+
+    // 4. Functions, Methods, Parameters, and Locals
+    let mut fni: i64 = 0
+    while fni < hir.funcs.len() {
+        let f = hir.funcs.index_get(fni)
+        if f.is_imported { fni += 1; continue }
+        let fname = hir.pool.sym_text(f.name_sym)
+        // Skip synthesized internal closure lift functions (`__closure_*`)
+        if str_eq(fname, "") || starts_with(fname, "__closure_") { fni += 1; continue }
+        let fid = builtin.to[u32](f.span.file_id)
+        let fidx = qdb_i64(fid)
+        if fidx < 0 || fidx >= engine.db.files.len() { fni += 1; continue }
+        let ft = engine.db.files.index_get(fidx)
+        let st = engine.ensure_stream(fid)
+        let src_len = byte_len(ft.content)
+        let (off, len) = lspq_find_name_token(st, f.span, fname, src_len)
+        let (sp_s, sp_l) = lspq_span_bytes(st, f.span, src_len)
+        let owner = if f.owner_type_id != HIR_NONE {
+            hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym)
+        } else { "" }
+        let has_recv = f.param_len > 0 && hir.params.index_get(hir_i64(f.param_start)).is_self
+        let sig = lspq_format_func_signature(hir, f)
+        out.push(LspQuerySymbol {
+            file: ft.path,
+            offset: off,
+            length: len,
+            span_start: sp_s,
+            span_end: sp_s + sp_l,
+            name: fname,
+            kind: "fn",
+            owner: owner,
+            signature: sig,
+            receiver: has_recv,
+            ty: lsp_format_hir_type(hir.pool, f.ret_type, pkg),
+            doc: lspq_extract_doc_comment(ft.content, sp_s),
+            is_pub: f.is_pub,
+        })
+
+        // Emit body parameters & locals
+        if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+            let body = hir.bodies.index_get(hir_i64(f.body_id))
+            let fn_owner_key = if str_eq(owner, "") { fname } else { owner + "." + fname }
+            let mut li: i64 = 0
+            while li < hir_i64(body.local_len) {
+                let loc = hir.locals.index_get(hir_i64(body.local_start) + li)
+                let lname = hir.pool.sym_text(loc.name_sym)
+                if !str_eq(lname, "") && !str_eq(lname, "_") {
+                    let lfid = builtin.to[u32](loc.span.file_id)
+                    let lfidx = qdb_i64(lfid)
+                    if lfidx >= 0 && lfidx < engine.db.files.len() {
+                        let lft = engine.db.files.index_get(lfidx)
+                        let lst = engine.ensure_stream(lfid)
+                        let lsrc_len = byte_len(lft.content)
+                        let (loff, llen) = lspq_find_name_token(lst, loc.span, lname, lsrc_len)
+                        let (lsp_s, lsp_l) = lspq_span_bytes(lst, loc.span, lsrc_len)
+                        let lty = lsp_format_hir_type(hir.pool, loc.type_id, pkg)
+                        let lkind = if loc.is_param { "param" } else { "local" }
+                        out.push(LspQuerySymbol {
+                            file: lft.path,
+                            offset: loff,
+                            length: llen,
+                            span_start: lsp_s,
+                            span_end: lsp_s + lsp_l,
+                            name: lname,
+                            kind: lkind,
+                            owner: fn_owner_key,
+                            signature: lname + ": " + lty,
+                            receiver: false,
+                            ty: lty,
+                            doc: "",
+                            is_pub: false,
+                        })
+                    }
+                }
+                li += 1
+            }
+        }
+        fni += 1
+    }
+}
+
+fn lspq_append_hir_refs(engine: LspQueryEngine, pkg_id: u32, file_id: u32, hir: TypedHir,
+                        arena: AstArena, out: DomainVec[LspQueryRef]) -> void {
+    let fidx = qdb_i64(file_id)
+    let ft = engine.db.files.index_get(fidx)
+    let st = engine.ensure_stream(file_id)
+    let src_len = byte_len(ft.content)
+    let target_fid16 = builtin.truncate[u16](fidx)
+    let pkg = hir.module.pkg_name
+
+    // 1. Walk TypedHir expressions (skipping HIR_EXPR_ERROR safely!)
+    let mut ei: i64 = 0
+    while ei < hir.exprs.len() {
+        let e = hir.exprs.index_get(ei)
+        if e.kind == HIR_EXPR_ERROR || e.span.file_id != target_fid16 { ei += 1; continue }
+
+        if e.kind == HIR_EXPR_LOCAL {
+            let lid = e.data0
+            if lid != HIR_NONE && hir_i64(lid) < hir.locals.len() {
+                let loc = hir.locals.index_get(hir_i64(lid))
+                let lname = hir.pool.sym_text(loc.name_sym)
+                if !str_eq(lname, "") {
+                    let (roff, rlen) = lspq_find_name_token(st, e.span, lname, src_len)
+                    let lfid = builtin.to[u32](loc.span.file_id)
+                    let lfidx = qdb_i64(lfid)
+                    if lfidx >= 0 && lfidx < engine.db.files.len() {
+                        let lft = engine.db.files.index_get(lfidx)
+                        let lst = engine.ensure_stream(lfid)
+                        let (toff, tlen) = lspq_find_name_token(lst, loc.span, lname, byte_len(lft.content))
+                        out.push(LspQueryRef {
+                            file: ft.path,
+                            offset: roff,
+                            length: rlen,
+                            name: lname,
+                            target_file: lft.path,
+                            target_offset: toff,
+                            target_length: tlen,
+                            target_name: lname,
+                            target_kind: if loc.is_param { "param" } else { "local" },
+                            ty: lsp_format_hir_type(hir.pool, e.type_id, pkg),
+                        })
+                    }
+                }
+            }
+        } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_FN_REF {
+            let fn_id = e.data0
+            if fn_id != HIR_NONE && hir_i64(fn_id) < hir.funcs.len() {
+                let f = hir.funcs.index_get(hir_i64(fn_id))
+                let fname = hir.pool.sym_text(f.name_sym)
+                if !str_eq(fname, "") && !starts_with(fname, "__closure_") {
+                    let (roff, rlen) = lspq_find_name_token(st, e.span, fname, src_len)
+                    let target = if f.is_imported {
+                        lspq_resolve_dep_func_target(engine, pkg_id, fname, "")
+                    } else {
+                        lspq_resolve_local_func_target(engine, hir, f)
+                    }
+                    if target.found {
+                        out.push(LspQueryRef {
+                            file: ft.path,
+                            offset: roff,
+                            length: rlen,
+                            name: fname,
+                            target_file: target.file,
+                            target_offset: target.offset,
+                            target_length: target.length,
+                            target_name: fname,
+                            target_kind: "fn",
+                            ty: target.signature,
+                        })
+                    }
+                }
+            }
+        } else if e.kind == HIR_EXPR_METHOD_CALL {
+            let fn_id = e.data0
+            if fn_id != HIR_NONE && hir_i64(fn_id) < hir.funcs.len() {
+                let f = hir.funcs.index_get(hir_i64(fn_id))
+                let mname = hir.pool.sym_text(f.name_sym)
+                let owner_name = if f.owner_type_id != HIR_NONE {
+                    hir.pool.sym_text(hir.pool.type_row(f.owner_type_id).name_sym)
+                } else { "" }
+                if !str_eq(mname, "") {
+                    let (roff, rlen) = lspq_find_member_token(st, e.span, mname, src_len)
+                    let target = if f.is_imported {
+                        lspq_resolve_dep_func_target(engine, pkg_id, mname, owner_name)
+                    } else {
+                        lspq_resolve_local_func_target(engine, hir, f)
+                    }
+                    if target.found {
+                        out.push(LspQueryRef {
+                            file: ft.path,
+                            offset: roff,
+                            length: rlen,
+                            name: mname,
+                            target_file: target.file,
+                            target_offset: target.offset,
+                            target_length: target.length,
+                            target_name: mname,
+                            target_kind: "fn",
+                            ty: target.signature,
+                        })
+                    }
+                }
+            }
+        } else if e.kind == HIR_EXPR_FIELD {
+            let recv_id = e.data0
+            let fname = hir.pool.sym_text(e.data1)
+            if !str_eq(fname, "") && recv_id != HIR_NONE && hir_i64(recv_id) < hir.exprs.len() {
+                let rty = hir.exprs.index_get(hir_i64(recv_id)).type_id
+                let rrow = hir.pool.type_row(rty)
+                let mut def_id = rrow.def_id
+                if def_id == HIR_NONE && (rrow.kind == HIR_TY_REF || rrow.kind == HIR_TY_PTR || rrow.kind == HIR_TY_PTR_MUT) {
+                    def_id = hir.pool.type_row(rrow.first).def_id
+                }
+                if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+                    let td = hir.types.index_get(hir_i64(def_id))
+                    let tname = hir.pool.sym_text(td.name_sym)
+                    let (roff, rlen) = lspq_find_member_token(st, e.span, fname, src_len)
+                    let mut target = lspq_empty_target()
+                    if td.is_imported {
+                        target = lspq_resolve_dep_field_target(engine, pkg_id, tname, fname)
+                    } else {
+                        let mut fi: i64 = 0
+                        while fi < hir_i64(td.field_len) {
+                            let fd = hir.fields.index_get(hir_i64(td.field_start) + fi)
+                            if str_eq(hir.pool.sym_text(fd.name_sym), fname) {
+                                target = lspq_resolve_local_field_target(engine, hir, fd, tname)
+                                break
+                            }
+                            fi += 1
+                        }
+                    }
+                    if target.found {
+                        out.push(LspQueryRef {
+                            file: ft.path,
+                            offset: roff,
+                            length: rlen,
+                            name: fname,
+                            target_file: target.file,
+                            target_offset: target.offset,
+                            target_length: target.length,
+                            target_name: fname,
+                            target_kind: "field",
+                            ty: lsp_format_hir_type(hir.pool, e.type_id, pkg),
+                        })
+                    }
+                }
+            }
+        } else if e.kind == HIR_EXPR_STRUCT_LIT {
+            let def_id = e.data0
+            if def_id != HIR_NONE && hir_i64(def_id) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(def_id))
+                let tname = hir.pool.sym_text(td.name_sym)
+                if !str_eq(tname, "") {
+                    let (roff, rlen) = lspq_find_name_token(st, e.span, tname, src_len)
+                    let target = if td.is_imported {
+                        lspq_resolve_dep_type_target(engine, pkg_id, tname)
+                    } else {
+                        lspq_resolve_local_type_target(engine, hir, td)
+                    }
+                    if target.found {
+                        out.push(LspQueryRef {
+                            file: ft.path,
+                            offset: roff,
+                            length: rlen,
+                            name: tname,
+                            target_file: target.file,
+                            target_offset: target.offset,
+                            target_length: target.length,
+                            target_name: tname,
+                            target_kind: target.kind,
+                            ty: tname,
+                        })
+                    }
+                }
+            }
+        } else if e.kind == HIR_EXPR_GLOBAL {
+            if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.globals.len() {
+                let g = hir.globals.index_get(hir_i64(e.data0))
+                let gname = hir.pool.sym_text(g.name_sym)
+                if !str_eq(gname, "") {
+                    let (roff, rlen) = lspq_find_name_token(st, e.span, gname, src_len)
+                    let mut target = lspq_resolve_local_global_target(engine, hir, g)
+                    if !target.found || target.file == "" {
+                        target = lspq_resolve_dep_global_target(engine, pkg_id, gname)
+                    }
+                    if target.found {
+                        out.push(LspQueryRef {
+                            file: ft.path,
+                            offset: roff,
+                            length: rlen,
+                            name: gname,
+                            target_file: target.file,
+                            target_offset: target.offset,
+                            target_length: target.length,
+                            target_name: gname,
+                            target_kind: "const",
+                            ty: lsp_format_hir_type(hir.pool, e.type_id, pkg),
+                        })
+                    }
+                }
+            } else if e.data1 != HIR_NONE && hir_i64(e.data1) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(e.data1))
+                let tname = hir.pool.sym_text(td.name_sym)
+                if !str_eq(tname, "") {
+                    let (roff, rlen) = lspq_find_name_token(st, e.span, tname, src_len)
+                    let target = if td.is_imported {
+                        lspq_resolve_dep_type_target(engine, pkg_id, tname)
+                    } else {
+                        lspq_resolve_local_type_target(engine, hir, td)
+                    }
+                    if target.found {
+                        out.push(LspQueryRef {
+                            file: ft.path,
+                            offset: roff,
+                            length: rlen,
+                            name: tname,
+                            target_file: target.file,
+                            target_offset: target.offset,
+                            target_length: target.length,
+                            target_name: tname,
+                            target_kind: target.kind,
+                            ty: tname,
+                        })
+                    }
+                }
+            }
+        }
+        ei += 1
+    }
+
+    // 2. Walk AstArena `AST_TYPE_NAMED` nodes for type-annotation hover & goto-def!
+    let mut ni: i64 = 0
+    while ni < arena.nodes.len() {
+        let nd = arena.nodes.index_get(ni)
+        if nd.kind == AST_TYPE_NAMED {
+            let raw = arena.str_at(nd.data0)
+            let short = lspq_last_segment(raw)
+            let tdid = hir.find_type_by_name(short)
+            if tdid != HIR_NONE && hir_i64(tdid) < hir.types.len() {
+                let td = hir.types.index_get(hir_i64(tdid))
+                let (roff, rlen) = lspq_find_name_token(st, nd.span, short, src_len)
+                let target = if td.is_imported {
+                    lspq_resolve_dep_type_target(engine, pkg_id, short)
+                } else {
+                    lspq_resolve_local_type_target(engine, hir, td)
+                }
+                if target.found {
+                    out.push(LspQueryRef {
+                        file: ft.path,
+                        offset: roff,
+                        length: rlen,
+                        name: short,
+                        target_file: target.file,
+                        target_offset: target.offset,
+                        target_length: target.length,
+                        target_name: short,
+                        target_kind: target.kind,
+                        ty: short,
+                    })
+                }
+            }
+        }
+        ni += 1
+    }
+}
+
+fn lspq_collect_file_diagnostics(engine: LspQueryEngine, file_id: u32, pkg_id: u32,
+                                 out: DomainVec[LspQueryDiag]) -> (i64, i64) {
+    let fidx = qdb_i64(file_id)
+    let ft = engine.db.files.index_get(fidx)
+    let st = engine.ensure_stream(file_id)
+    let src_len = byte_len(ft.content)
+    let fid16 = builtin.truncate[u16](fidx)
+
+    let seen = DomainMap[String, bool].with_capacity(16)
+    defer seen.destroy()
+
+    let mut syn_count: i64 = 0
+    let mut sem_count: i64 = 0
+
+    // 1. Unresolved local imports (E0151) from fast import graph
+    let fmeta = engine.file_metas.index_get(fidx)
+    if fmeta.unresolved_imports.len() > 0 {
+        let ae = engine.db.asts.index_get(fidx)
+        let mut ui: i64 = 0
+        while ui < fmeta.unresolved_imports.len() {
+            let missing = fmeta.unresolved_imports.index_get(ui)
+            let mut off: i64 = 0
+            let mut len: i64 = 0
+            if ae.has_arena {
+                let mut ni: i64 = 0
+                while ni < ae.arena.nodes.len() {
+                    let nd = ae.arena.nodes.index_get(ni)
+                    if nd.kind == AST_IMPORT_DECL && str_eq(ae.arena.str_at(nd.data0), missing) {
+                        let (so, sl) = lspq_span_bytes(st, nd.span, src_len)
+                        off = so
+                        len = sl
+                        break
+                    }
+                    ni += 1
+                }
+            }
+            let msg = "cannot resolve imported module `" + missing + "`"
+            let key = "E0151:" + fmt_i64(off) + ":" + msg
+            if !seen.contains(key) {
+                let _old = seen.insert(key, true)
+                out.push(LspQueryDiag {
+                    file: ft.path,
+                    code: "E0151",
+                    severity: 1,
+                    message: msg,
+                    offset: off,
+                    length: len,
+                    is_syntax: false,
+                })
+                sem_count += 1
+            }
+            ui += 1
+        }
+    }
+
+    // 2. Syntax diagnostics directly from `kova_syntax` (`AstArena`)
+    let ae = engine.db.asts.index_get(fidx)
+    if ae.has_arena {
+        let mut i: i64 = 0
+        while i < ae.arena.diagnostics.len() {
+            let sd = ae.arena.diagnostics.index_get(i)
+            let (off, len) = lspq_span_bytes(st, sd.span, src_len)
+            let hint = diagnostic_hint_suffix(d3_repair_hint(sd.code, ""))
+            let msg = sd.msg + hint
+            let key = sd.code + ":" + fmt_i64(off) + ":" + sd.msg
+            if !seen.contains(key) {
+                let _old = seen.insert(key, true)
+                out.push(LspQueryDiag {
+                    file: ft.path,
+                    code: sd.code,
+                    severity: 1,
+                    message: msg,
+                    offset: off,
+                    length: len,
+                    is_syntax: true,
+                })
+                syn_count += 1
+            }
+            i += 1
+        }
+    }
+
+    // 3. Semantic diagnostics from `kova_hir` (`TypedHir`) for this file
+    let he = engine.db.pkg_hirs.index_get(qdb_i64(pkg_id))
+    if he.has_hir {
+        let mut i: i64 = 0
+        while i < he.hir.diags.items.len() {
+            let hd = he.hir.diags.items.index_get(i)
+            if hd.span.file_id == fid16 {
+                let (off, len) = lspq_span_bytes(st, hd.span, src_len)
+                let key = hd.code + ":" + fmt_i64(off) + ":" + hd.msg
+                if !seen.contains(key) {
+                    let _old = seen.insert(key, true)
+                    let hint = diagnostic_hint_suffix(d3_repair_hint(hd.code, ""))
+                    let sev: i64 = if hd.severity == HIR_DIAG_WARNING { 2 } else { 1 }
+                    out.push(LspQueryDiag {
+                        file: ft.path,
+                        code: hd.code,
+                        severity: sev,
+                        message: hd.msg + hint,
+                        offset: off,
+                        length: len,
+                        is_syntax: false,
+                    })
+                    if sev == 1 { sem_count += 1 }
+                }
+            }
+            i += 1
+        }
+    }
+    return (syn_count, sem_count)
+}
+
+pub fn lsp_query_build_snapshot(engine: LspQueryEngine, path: String) -> LspQuerySnapshot {
+    let snap = LspQuerySnapshot.empty()
+    let t0 = unsafe { keel_monotonic_now_ns() }
+    let before = engine.db.stats()
+    let Some((fid, pkg_id)) = engine.ensure_file_ready(path) else { return snap }
+
+    let (syn_cnt, sem_cnt) = lspq_collect_file_diagnostics(engine, fid, pkg_id, snap.diagnostics)
+    let rec = engine.db.pkgs.index_get(qdb_i64(pkg_id))
+
+    // Emit direct import edges for `path`
+    let fmeta = engine.file_metas.index_get(qdb_i64(fid))
+    let mut ii: i64 = 0
+    while ii < fmeta.resolved_import_paths.len() {
+        snap.imports.push(LspQueryImportEdge {
+            source: path,
+            target: fmeta.resolved_import_paths.index_get(ii),
+        })
+        ii += 1
+    }
+
+    // Emit symbols from this package AND directly imported packages (for cross-file hover/completions)
+    let he = engine.db.pkg_hirs.index_get(qdb_i64(pkg_id))
+    if he.has_hir {
+        lspq_append_hir_symbols(engine, he.hir, snap.symbols)
+        let ae = engine.db.asts.index_get(qdb_i64(fid))
+        if ae.has_arena {
+            lspq_append_hir_refs(engine, pkg_id, fid, he.hir, ae.arena, snap.references)
+        }
+    }
+
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        let dep_id = rec.dep_pkg_ids.index_get(di)
+        let _ok = engine.db.query_pkg_hir(dep_id)
+        let dhe = engine.db.pkg_hirs.index_get(qdb_i64(dep_id))
+        if dhe.has_hir {
+            lspq_append_hir_symbols(engine, dhe.hir, snap.symbols)
+        }
+        di += 1
+    }
+
+    let after = engine.db.stats()
+    let elapsed = unsafe { keel_monotonic_now_ns() } - t0
+    engine.set_last_metrics(LspQueryMetrics {
+        elapsed_ns: elapsed,
+        ast_recomputes: after.ast_recomputes - before.ast_recomputes,
+        ast_green_hits: after.ast_green_hits - before.ast_green_hits,
+        exports_green_cutoffs: after.exports_green_cutoffs - before.exports_green_cutoffs,
+        exports_red_changes: after.exports_red_changes - before.exports_red_changes,
+        hir_recomputes: after.hir_recomputes - before.hir_recomputes,
+        hir_green_hits: after.hir_green_hits - before.hir_green_hits,
+        syntax_errors: syn_cnt,
+        semantic_errors: sem_cnt,
+    })
+    return snap
+}
+
+// ── Public Fast LSP Query Entrypoints ─────────────────────────────────────────
+
+pub fn lsp_query_diagnostics(engine: LspQueryEngine, path: String) -> DomainVec[LspQueryDiag] {
+    let out = DomainVec[LspQueryDiag].with_capacity(8)
+    let t0 = unsafe { keel_monotonic_now_ns() }
+    let before = engine.db.stats()
+    let Some((fid, pkg_id)) = engine.ensure_file_ready(path) else { return out }
+    let (syn_cnt, sem_cnt) = lspq_collect_file_diagnostics(engine, fid, pkg_id, out)
+    let after = engine.db.stats()
+    let elapsed = unsafe { keel_monotonic_now_ns() } - t0
+    engine.set_last_metrics(LspQueryMetrics {
+        elapsed_ns: elapsed,
+        ast_recomputes: after.ast_recomputes - before.ast_recomputes,
+        ast_green_hits: after.ast_green_hits - before.ast_green_hits,
+        exports_green_cutoffs: after.exports_green_cutoffs - before.exports_green_cutoffs,
+        exports_red_changes: after.exports_red_changes - before.exports_red_changes,
+        hir_recomputes: after.hir_recomputes - before.hir_recomputes,
+        hir_green_hits: after.hir_green_hits - before.hir_green_hits,
+        syntax_errors: syn_cnt,
+        semantic_errors: sem_cnt,
+    })
+    return out
+}
+
+fn lspq_find_occurrence(snap: LspQuerySnapshot, path: String, offset: i64) -> Option[LspQueryRef] {
+    let deltas: [2]i64 = [0, 1]
+    let mut di: i64 = 0
+    while di < 2 {
+        let at = offset - deltas[di]
+        if at >= 0 {
+            let mut i: i64 = 0
+            while i < snap.references.len() {
+                let r = snap.references.index_get(i)
+                if str_eq(r.file, path) && at >= r.offset && at < r.offset + r.length {
+                    return Some(r)
+                }
+                i += 1
+            }
+            i = 0
+            while i < snap.symbols.len() {
+                let s = snap.symbols.index_get(i)
+                if str_eq(s.file, path) && at >= s.offset && at < s.offset + s.length {
+                    return Some(LspQueryRef {
+                        file: s.file,
+                        offset: s.offset,
+                        length: s.length,
+                        name: s.name,
+                        target_file: s.file,
+                        target_offset: s.offset,
+                        target_length: s.length,
+                        target_name: s.name,
+                        target_kind: s.kind,
+                        ty: s.ty,
+                    })
+                }
+                i += 1
+            }
+        }
+        di += 1
+    }
+    return None
+}
+
+fn lspq_find_target_symbol(snap: LspQuerySnapshot, hit: LspQueryRef) -> Option[LspQuerySymbol] {
+    let mut i: i64 = 0
+    while i < snap.symbols.len() {
+        let s = snap.symbols.index_get(i)
+        if str_eq(s.file, hit.target_file) && s.offset == hit.target_offset && !str_eq(s.kind, "impl") {
+            return Some(s)
+        }
+        i += 1
+    }
+    return None
+}
+
+pub fn lsp_query_hover(engine: LspQueryEngine, path: String, offset: i64) -> LspQueryHover {
+    let snap = lsp_query_build_snapshot(engine, path)
+    defer snap.destroy()
+    let Some(hit) = lspq_find_occurrence(snap, path, offset) else {
+        return LspQueryHover { found: false, markdown: "", offset: 0, length: 0 }
+    }
+    let mut signature = if str_eq(hit.ty, "") { "" } else { hit.name + ": " + hit.ty }
+    let mut doc = ""
+    if let Some(sym) = lspq_find_target_symbol(snap, hit) {
+        if !str_eq(sym.signature, "") { signature = sym.signature }
+        doc = sym.doc
+    }
+    if str_eq(signature, "") {
+        return LspQueryHover { found: false, markdown: "", offset: 0, length: 0 }
+    }
+    let md = "```keel\n" + signature + "\n```" + (if !str_eq(doc, "") { "\n\n" + doc } else { "" })
+    return LspQueryHover { found: true, markdown: md, offset: hit.offset, length: hit.length }
+}
+
+pub fn lsp_query_definition(engine: LspQueryEngine, path: String, offset: i64) -> LspQueryLocation {
+    let snap = lsp_query_build_snapshot(engine, path)
+    defer snap.destroy()
+    let Some(hit) = lspq_find_occurrence(snap, path, offset) else {
+        return LspQueryLocation { found: false, file: "", offset: 0, length: 0, name: "" }
+    }
+    if str_eq(hit.target_file, "") || hit.target_offset < 0 {
+        return LspQueryLocation { found: false, file: "", offset: 0, length: 0, name: "" }
+    }
+    return LspQueryLocation {
+        found: true,
+        file: hit.target_file,
+        offset: hit.target_offset,
+        length: if hit.target_length > 0 { hit.target_length } else { byte_len(hit.target_name) },
+        name: hit.target_name,
+    }
+}
+
+fn lspq_member_base(name: String) -> String {
+    let mut at = byte_len(name)
+    let mut i: i64 = 0
+    while i < at {
+        if byte_at(name, i) == 91 { at = i; break } // '['
+        i += 1
+    }
+    let mut start = at
+    while start > 0 && lspq_is_ident_char(byte_at(name, start - 1)) { start -= 1 }
+    return byte_slice(name, start, at)
+}
+
+fn lspq_completion_kind(sym: LspQuerySymbol) -> i64 {
+    if str_eq(sym.kind, "fn") { return if str_eq(sym.owner, "") { 3 } else { 2 } }
+    if str_eq(sym.kind, "struct") { return 22 }
+    if str_eq(sym.kind, "enum") { return 13 }
+    if str_eq(sym.kind, "trait") { return 8 }
+    if str_eq(sym.kind, "field") { return 5 }
+    if str_eq(sym.kind, "variant") { return 20 }
+    if str_eq(sym.kind, "const") { return 21 }
+    return 6
+}
+
+fn lspq_add_completion(out: DomainVec[LspQueryCompletionItem], seen: DomainMap[String, bool],
+                       label: String, kind: i64, detail: String, doc: String) -> void {
+    if str_eq(label, "") || seen.contains(label) { return }
+    let _old = seen.insert(label, true)
+    out.push(LspQueryCompletionItem { label: label, kind: kind, detail: detail, documentation: doc })
+}
+
+fn lspq_direct_import_edge(snap: LspQuerySnapshot, source: String, target: String) -> bool {
+    let mut i: i64 = 0
+    while i < snap.imports.len() {
+        let e = snap.imports.index_get(i)
+        if str_eq(e.source, source) && str_eq(e.target, target) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn lspq_local_in_scope(snap: LspQuerySnapshot, sym: LspQuerySymbol, cursor: i64) -> bool {
+    if sym.offset >= cursor { return false }
+    // Check enclosing function span covers cursor (or unfinished block in half-typed file!)
+    let mut i: i64 = 0
+    while i < snap.symbols.len() {
+        let cand = snap.symbols.index_get(i)
+        if str_eq(cand.file, sym.file) && str_eq(cand.kind, "fn") {
+            let fn_key = if str_eq(cand.owner, "") { cand.name } else { cand.owner + "." + cand.name }
+            if str_eq(sym.owner, fn_key) {
+                return sym.offset >= cand.span_start && cursor <= cand.span_end + 1
+            }
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn lsp_query_completions(engine: LspQueryEngine, path: String, cursor: i64) -> DomainVec[LspQueryCompletionItem] {
+    let out = DomainVec[LspQueryCompletionItem].with_capacity(32)
+    if cursor < 0 { return out }
+    let snap = lsp_query_build_snapshot(engine, path)
+    defer snap.destroy()
+    let source = engine.file_text(path)
+    let src_len = byte_len(source)
+    let clamped = if cursor > src_len { src_len } else { cursor }
+
+    let seen = DomainMap[String, bool].with_capacity(64)
+    defer seen.destroy()
+
+    let mut at = clamped
+    while at > 0 && lspq_is_ident_char(byte_at(source, at - 1)) { at -= 1 }
+    while at > 0 && (byte_at(source, at - 1) == 32 || byte_at(source, at - 1) == 9) { at -= 1 }
+
+    // Member completion after `.` (works even when half-typed `p.` produced AST_ERROR_EXPR!)
+    if at > 0 && byte_at(source, at - 1) == 46 {
+        let mut base = ""
+        if let Some(recv) = lspq_find_occurrence(snap, path, at - 2) {
+            let ty = if str_eq(recv.ty, "") { recv.target_name } else { recv.ty }
+            base = lspq_member_base(ty)
+        }
+        // Error-recovery fallback: if `p.` became AST_ERROR_EXPR, extract identifier before `.` and look up its local/param/type symbol!
+        if str_eq(base, "") {
+            let mut r_end = at - 1
+            while r_end > 0 && (byte_at(source, r_end - 1) == 32 || byte_at(source, r_end - 1) == 9) { r_end -= 1 }
+            let mut r_start = r_end
+            while r_start > 0 && lspq_is_ident_char(byte_at(source, r_start - 1)) { r_start -= 1 }
+            if r_end > r_start {
+                let ident = byte_slice(source, r_start, r_end)
+                // Search locals/params in scope first (backwards for shadowing), then types
+                let mut i = snap.symbols.len()
+                while i > 0 {
+                    i -= 1
+                    let s = snap.symbols.index_get(i)
+                    if str_eq(s.file, path) && str_eq(s.name, ident) {
+                        if str_eq(s.kind, "local") || str_eq(s.kind, "param") {
+                            if lspq_local_in_scope(snap, s, clamped) && !str_eq(s.ty, "") {
+                                base = lspq_member_base(s.ty)
+                                break
+                            }
+                        } else if str_eq(s.kind, "struct") || str_eq(s.kind, "enum") {
+                            base = s.name
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if !str_eq(base, "") {
+            let mut i: i64 = 0
+            while i < snap.symbols.len() {
+                let s = snap.symbols.index_get(i)
+                if (str_eq(s.kind, "field") || str_eq(s.kind, "fn") || str_eq(s.kind, "variant")) &&
+                    str_eq(lspq_member_base(s.owner), base) && (str_eq(s.file, path) || s.is_pub) {
+                    lspq_add_completion(out, seen, s.name, lspq_completion_kind(s), s.signature, s.doc)
+                }
+                i += 1
+            }
+        }
+        return out
+    }
+
+    // 1. In-scope locals & params (reverse order so shadowing wins)
+    let mut i = snap.symbols.len()
+    while i > 0 {
+        i -= 1
+        let s = snap.symbols.index_get(i)
+        if str_eq(s.file, path) && (str_eq(s.kind, "local") || str_eq(s.kind, "param")) &&
+            lspq_local_in_scope(snap, s, clamped) {
+            lspq_add_completion(out, seen, s.name, lspq_completion_kind(s), s.ty, s.doc)
+        }
+    }
+
+    // 2. Top-level declarations in this file and directly imported files
+    i = 0
+    while i < snap.symbols.len() {
+        let s = snap.symbols.index_get(i)
+        if str_eq(s.owner, "") && !str_eq(s.kind, "local") && !str_eq(s.kind, "param") && !str_eq(s.kind, "impl") &&
+            (str_eq(s.file, path) || (s.is_pub && lspq_direct_import_edge(snap, path, s.file))) {
+            lspq_add_completion(out, seen, s.name, lspq_completion_kind(s), s.signature, s.doc)
+        }
+        i += 1
+    }
+
+    // 3. Language keywords & primitive types
+    let keywords: [54]String = [
+        "as", "assert", "assert_msg", "bench", "break", "catch", "comptime", "const", "context", "continue",
+        "defer", "dyn", "else", "enum", "extern", "false", "fn", "for", "fuzz", "if", "impl", "import", "in",
+        "let", "match", "move", "mut", "package", "pub", "ref", "return", "select", "struct", "test", "trait", "true",
+        "try", "type", "unsafe", "while", "with", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
+        "f32", "f64", "String", "void",
+    ]
+    let mut ki: i64 = 0
+    while ki < 54 {
+        lspq_add_completion(out, seen, keywords[ki], 14, "", "")
+        ki += 1
+    }
+    return out
+}

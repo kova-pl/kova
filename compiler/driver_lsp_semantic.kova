@@ -1,559 +1,273 @@
+//! LSP Semantic Provider wired directly onto `driver_lsp_query` (`QueryDb` +
+//! `kova_syntax` error-recovering AST + `kova_hir` `TypedHir`).
+//! Zero legacy KIR or frontend state dependency.
 package kova_stage1
 
-import driver_target_layout
-
-import host_project_build
-
-import host_frontend_cache
-
+import driver_lsp_query
 import runtime_abi
-import state
-import lexer
-import loader
-import driver_fmt_lint
-import parser
-import sema_json
-import stage1.diagnostics.repair
-import driver_tool_inputs
-import lint.hir_pass
-import analysis_export
-import annotations
-import annotation_schema
-import annotation_recipes
-import aggregates
-import bmeta
-import comptime_vm
-import const_generics
-import dyn_traits
-import generics
-import hir_frontend
 import kinds
-import fmt
-import fmt_rules
-import fmt_layout
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
 import std.mem.{ByteSize, ArenaMgr}
-import std.json.{JsonCursor, JsonDecodeErr}
-import std.crypto.{blake3_hex}
-import std.text.{copy_string, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
+import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, ends_with, contains, trim_ascii, to_lower}
+import std.fmt.{fmt_i64}
 
-fn lsp_semantic_source(path: String, documents: DomainVec[LspDocument]) -> String {
-    let (source, _document_path) = lsp_project_source(path, 0, documents)
-    return source
+// ── Self-Contained Comment-Preserving Token Scanner (Zero Legacy `hir`/`lexer`) ─
+
+struct LspScanPieces {
+    kinds: DomainVec[i64],
+    offsets: DomainVec[i64],
+    widths: DomainVec[i64],
 }
 
-// Return the document path alongside text supplied by an editor buffer.
-fn lsp_project_source(path: String, project: i64, documents: DomainVec[LspDocument]) -> (String, String) {
-    for document in documents {
-        if lsp_path_for(document.uri) == path { return (document.text, path) }
-    }
-    if project != 0 {
-        let mounted = unsafe { host_source_path(project, path, "") }
-        if mounted != "" {
-            let backing = host_mounted_source(project, mounted)
-            if backing != "" {
-                for document in documents {
-                    if lsp_path_for(document.uri) == backing { return (document.text, backing) }
-                }
-            }
-            return (unsafe { host_source_text(project, mounted) }, "")
+impl LspScanPieces {
+    fn new() -> LspScanPieces {
+        return LspScanPieces {
+            kinds: DomainVec[i64].with_capacity(64),
+            offsets: DomainVec[i64].with_capacity(64),
+            widths: DomainVec[i64].with_capacity(64),
         }
     }
-    return (driver_tool_read(path) catch { "" }, "")
+
+    fn destroy(self) -> void {
+        self.kinds.destroy()
+        self.offsets.destroy()
+        self.widths.destroy()
+    }
+
+    fn push(self, kind: i64, offset: i64, width: i64) -> void {
+        self.kinds.push(kind)
+        self.offsets.push(offset)
+        self.widths.push(width)
+    }
 }
 
-fn lsp_document_matches_disk(path: String, source: String) -> bool {
-    let canonical = host_canonical_source(path)
-    if canonical == "" { return false }
-    let disk = driver_tool_read(canonical) catch { return false }
-    return str_eq(disk, source)
+fn lsp_scan_is_open(kind: i64) -> bool {
+    return kind == TOK_LPAREN || kind == TOK_LBRACKET || kind == TOK_LBRACE
 }
 
-// Use the same candidate order as resolve_relative_import. The compiler
-// loader's overlay handle belongs to the legacy C++ host, so editor overlays
-// are resolved here before reading the filesystem.
-fn lsp_semantic_resolve(input_scope: InputScope, project: i64, root: String, dir: String, first: String, name: String,
-    relative: String, leaf: String, documents: DomainVec[LspDocument]) -> String {
-    if first == "rt" || bundled_core_import(name) {
-        return resolve_module_import(input_scope, project, dir, root, first, name, relative, leaf, false)
-    }
-    let x_package = first == "x" && name != first
-    let project_root = if project == 0 { "" } else { host_project_root(project) }
-    let extensions = [".kova", ".bmeta"]
-    if x_package && project != 0 && host_project_x_dependency(project) != 0 {
-        let source = host_path_join(host_path_join(project_root, "src"), relative)
-        for extension in extensions {
-            for candidate in [source + extension, host_path_join(source, leaf + extension)] {
-                let path = lsp_semantic_candidate(candidate, project, dir, documents)
-                if path != "" { return path }
-            }
-        }
-    }
-    for extension in extensions {
-        let flat = relative + extension
-        let nested = relative + "/" + leaf + extension
-        if first == "std" || x_package {
-            let resolved = resolve_bundled_import(input_scope, dir, relative, leaf, extension, if x_package { project_root } else { "" })
-            if resolved != "" { return resolved }
+fn lsp_scan_is_close(kind: i64) -> bool {
+    return kind == TOK_RPAREN || kind == TOK_RBRACKET || kind == TOK_RBRACE
+}
+
+fn lsp_scan_is_operator(kind: i64) -> bool {
+    return kind == TOK_ARROW || kind == TOK_FAT_ARROW || kind == TOK_EQ || kind == TOK_EQEQ ||
+        kind == TOK_NE || kind == TOK_LE || kind == TOK_GE || kind == TOK_ANDAND || kind == TOK_OROR ||
+        kind == TOK_PLUS || kind == TOK_MINUS || kind == TOK_STAR || kind == TOK_CONCAT ||
+        kind == TOK_PLUS_EQ || kind == TOK_MINUS_EQ || kind == TOK_MUL_EQ || kind == TOK_DIV_EQ ||
+        kind == TOK_MOD_EQ || kind == TOK_AND_EQ || kind == TOK_OR_EQ || kind == TOK_XOR_EQ ||
+        kind == TOK_SHL || kind == TOK_SHR || kind == TOK_SHL_EQ || kind == TOK_SHR_EQ ||
+        kind == TOK_AMP || kind == TOK_PIPE || kind == TOK_DOTDOT || kind == TOK_QUESTION_DOT ||
+        kind == TOK_QUESTION_QUESTION || kind == TOK_COLON_COLON ||
+        kind == BYTE_SLASH || kind == BYTE_PERCENT || kind == BYTE_BANG || kind == 126 ||
+        kind == BYTE_CARET || kind == BYTE_LT || kind == BYTE_GT || kind == BYTE_QUESTION
+}
+
+fn lsp_scan_pieces(source: String) -> LspScanPieces {
+    let out = LspScanPieces.new()
+    let n = byte_len(source)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(source, i)
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 || ch == 12 || ch == 11 {
+            i += 1
             continue
         }
-        if first == "stage1" && name != first {
-            let resolved = resolve_logical_stage1_import(input_scope, relative, extension)
-            if resolved != "" { return resolved }
-        }
-        let compiler = stage1_import_root(dir, root)
-        for candidate in [host_path_join(dir, flat), host_path_join(compiler, flat), host_path_join(root, flat),
-            host_path_join(root, leaf + extension), host_path_join(dir, nested), host_path_join(root, nested)] {
-            let path = lsp_semantic_candidate(candidate, project, dir, documents)
-            if path != "" { return path }
-        }
-        if project_root != "" {
-            let source = host_path_join(project_root, "src")
-            for candidate in [host_path_join(source, flat), host_path_join(source, nested),
-                host_path_join(host_project_cache_dir(project), flat)] {
-                let path = lsp_semantic_candidate(candidate, project, dir, documents)
-                if path != "" { return path }
+        // Comments
+        if ch == 47 && i + 1 < n {
+            let nxt = byte_at(source, i + 1)
+            if nxt == 47 {
+                let start = i
+                i += 2
+                while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 { i += 1 }
+                out.push(TOK_COMMENT, start, i - start)
+                continue
+            }
+            if nxt == 42 {
+                let start = i
+                let mut depth: i64 = 1
+                i += 2
+                while i < n && depth > 0 {
+                    let b = byte_at(source, i)
+                    if b == 47 && i + 1 < n && byte_at(source, i + 1) == 42 {
+                        depth += 1
+                        i += 2
+                    } else if b == 42 && i + 1 < n && byte_at(source, i + 1) == 47 {
+                        depth -= 1
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                out.push(TOK_COMMENT, start, i - start)
+                continue
             }
         }
-        if first == "core" {
-            let resolved = resolve_bundled_import(input_scope, dir, relative, leaf, extension, "")
-            if resolved != "" { return resolved }
+        // Strings & Chars
+        if ch == 34 || ch == 39 {
+            let start = i
+            let quote = ch
+            i += 1
+            while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 {
+                let b = byte_at(source, i)
+                if b == 92 && i + 1 < n { i += 2; continue }
+                i += 1
+                if b == quote { break }
+            }
+            out.push(if quote == 34 { TOK_STR } else { TOK_CHAR }, start, i - start)
+            continue
         }
-        if name == "mem.mem" {
-            let resolved = resolve_bundled_import(input_scope, dir, "std/mem", "mem", extension, "")
-            if resolved != "" { return resolved }
+        // Numbers
+        if ch >= 48 && ch <= 57 {
+            let start = i
+            let mut is_float = false
+            i += 1
+            while i < n {
+                let b = byte_at(source, i)
+                if lsp_sem_is_alnum(b) { i += 1 }
+                else if b == 46 && i + 1 < n && byte_at(source, i + 1) >= 48 && byte_at(source, i + 1) <= 57 {
+                    is_float = true
+                    i += 1
+                } else { break }
+            }
+            out.push(if is_float { TOK_FLOAT } else { TOK_INT }, start, i - start)
+            continue
         }
+        // Identifiers & Keywords (and f"..." template strings)
+        if lsp_sem_is_alpha(ch) {
+            let start = i
+            i += 1
+            while i < n && lsp_sem_is_alnum(byte_at(source, i)) { i += 1 }
+            let word = byte_slice(source, start, i)
+            if i < n && byte_at(source, i) == 34 && (str_eq(word, "f") || str_eq(word, "sql") || str_eq(word, "cmd") || str_eq(word, "log")) {
+                i += 1
+                while i < n && byte_at(source, i) != 10 && byte_at(source, i) != 13 {
+                    let b = byte_at(source, i)
+                    if b == 92 && i + 1 < n { i += 2; continue }
+                    i += 1
+                    if b == 34 { break }
+                }
+                out.push(TOK_TEMPLATE_START, start, i - start)
+                continue
+            }
+            if lsp_sem_is_keyword(word) {
+                out.push(TOK_KW_PACKAGE, start, i - start)
+            } else {
+                out.push(TOK_IDENT, start, i - start)
+            }
+            continue
+        }
+        // Multi-char operators
+        let nxt = if i + 1 < n { byte_at(source, i + 1) } else { -1 }
+        let third = if i + 2 < n { byte_at(source, i + 2) } else { -1 }
+        if ch == 60 && nxt == 60 && third == 61 { out.push(TOK_SHL_EQ, i, 3); i += 3; continue }
+        if ch == 62 && nxt == 62 && third == 61 { out.push(TOK_SHR_EQ, i, 3); i += 3; continue }
+        if ch == 45 && nxt == 62 { out.push(TOK_ARROW, i, 2); i += 2; continue }
+        if ch == 61 && nxt == 62 { out.push(TOK_FAT_ARROW, i, 2); i += 2; continue }
+        if ch == 61 && nxt == 61 { out.push(TOK_EQEQ, i, 2); i += 2; continue }
+        if ch == 33 && nxt == 61 { out.push(TOK_NE, i, 2); i += 2; continue }
+        if ch == 60 && nxt == 61 { out.push(TOK_LE, i, 2); i += 2; continue }
+        if ch == 62 && nxt == 61 { out.push(TOK_GE, i, 2); i += 2; continue }
+        if ch == 38 && nxt == 38 { out.push(TOK_ANDAND, i, 2); i += 2; continue }
+        if ch == 124 && nxt == 124 { out.push(TOK_OROR, i, 2); i += 2; continue }
+        if ch == 43 && nxt == 43 { out.push(TOK_CONCAT, i, 2); i += 2; continue }
+        if ch == 43 && nxt == 61 { out.push(TOK_PLUS_EQ, i, 2); i += 2; continue }
+        if ch == 45 && nxt == 61 { out.push(TOK_MINUS_EQ, i, 2); i += 2; continue }
+        if ch == 42 && nxt == 61 { out.push(TOK_MUL_EQ, i, 2); i += 2; continue }
+        if ch == 47 && nxt == 61 { out.push(TOK_DIV_EQ, i, 2); i += 2; continue }
+        if ch == 37 && nxt == 61 { out.push(TOK_MOD_EQ, i, 2); i += 2; continue }
+        if ch == 38 && nxt == 61 { out.push(TOK_AND_EQ, i, 2); i += 2; continue }
+        if ch == 124 && nxt == 61 { out.push(TOK_OR_EQ, i, 2); i += 2; continue }
+        if ch == 94 && nxt == 61 { out.push(TOK_XOR_EQ, i, 2); i += 2; continue }
+        if ch == 60 && nxt == 60 { out.push(TOK_SHL, i, 2); i += 2; continue }
+        if ch == 62 && nxt == 62 { out.push(TOK_SHR, i, 2); i += 2; continue }
+        if ch == 46 && nxt == 46 { out.push(TOK_DOTDOT, i, 2); i += 2; continue }
+        if ch == 63 && nxt == 46 { out.push(TOK_QUESTION_DOT, i, 2); i += 2; continue }
+        if ch == 63 && nxt == 63 { out.push(TOK_QUESTION_QUESTION, i, 2); i += 2; continue }
+        if ch == 58 && nxt == 58 { out.push(TOK_COLON_COLON, i, 2); i += 2; continue }
+        // Single-char tokens
+        let kind: i64 = if ch == 40 { TOK_LPAREN }
+            else if ch == 41 { TOK_RPAREN }
+            else if ch == 91 { TOK_LBRACKET }
+            else if ch == 93 { TOK_RBRACKET }
+            else if ch == 123 { TOK_LBRACE }
+            else if ch == 125 { TOK_RBRACE }
+            else if ch == 44 { TOK_COMMA }
+            else if ch == 46 { TOK_DOT }
+            else if ch == 59 { TOK_SEMI }
+            else if ch == 58 { TOK_COLON }
+            else if ch == 64 { TOK_AT }
+            else if ch == 61 { TOK_EQ }
+            else if ch == 43 { TOK_PLUS }
+            else if ch == 45 { TOK_MINUS }
+            else if ch == 42 { TOK_STAR }
+            else if ch == 38 { TOK_AMP }
+            else if ch == 124 { TOK_PIPE }
+            else { ch }
+        out.push(kind, i, 1)
+        i += 1
     }
-    return ""
+    return out
 }
 
-fn lsp_semantic_candidate(candidate: String, project: i64, importer_dir: String, documents: DomainVec[LspDocument]) -> String {
-    let path = lsp_normalized(candidate)
-    if lsp_source_exists(path, documents) { return path }
-    if project != 0 { return unsafe { host_source_path(project, path, importer_dir) } }
-    return ""
+// ── String Join & Identifier Helpers (Zero Legacy `bmeta`/`lexer` Dependency) ─
+
+fn lsp_join_vec(items: DomainVec[String], sep: String) -> String {
+    let n = items.len()
+    if n == 0 { return "" }
+    if n == 1 { return items.index_get(0) }
+    let b = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(b) } }
+    let mut i: i64 = 0
+    while i < n {
+        if i > 0 { buf_push_str(b, sep) }
+        buf_push_str(b, items.index_get(i))
+        i += 1
+    }
+    return copy_string(buf_as_str(b))
 }
 
-fn lsp_semantic_load(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, loader: i64, root: String, file: String,
-    logical_name: String, documents: DomainVec[LspDocument], eprintln_only: bool) -> bool {
-    let paths = ivec_get(loader, 0)
-    let loaded = ivec_get(loader, 1)
-    let starts = ivec_get(loader, 2)
-    let path_index = ivec_get(loader, 3)
-    let project = ivec_get(loader, 4)
-    let id = svec_push(paths, file)
-    let _mark = ivec_push(loaded, 0)
-    let start = ivec_len(token_buffer_of(input_scope).tok_kinds)
-    let display = file
-    let (text, document_path) = lsp_project_source(file, project, documents)
-    let overlay = document_path != "" && !lsp_document_matches_disk(document_path, text)
-    let mut source = text
-    let metadata = source_has_extension(file, ".bmeta")
-    if metadata {
-        source = bmeta_module_source(decl_scope, frame_scope, eval_scope, report_scope, request_scope, source, display, logical_name, "")
-        if source == "" { return false }
-    }
-    if eprintln_only {
-        source = eprintln_prelude_source(input_scope, decl_scope, frame_scope, report_scope, request_scope, source, display, false)
-        if source == "" { return false }
-    }
-    let origin = if overlay { 0 } else { unsafe { host_source_origin(project, file) } }
-    let snapshot = snapshot_source(report_scope, request_scope, display, source, logical_name, origin)
-    let distribution_source = !overlay && origin != 1 && distribution_annotation_source(file)
-    lex_module_source(input_scope, decl_scope, frame_scope, report_scope, request_scope, source, display, None, metadata || distribution_source)
-    if error_count(report_scope) != 0 {
+fn lsp_sem_is_alpha(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+fn lsp_sem_is_alnum(ch: i64) -> bool {
+    return lsp_sem_is_alpha(ch) || (ch >= 48 && ch <= 57)
+}
+
+fn lsp_sem_is_keyword(name: String) -> bool {
+    return str_eq(name, "as") || str_eq(name, "assert") || str_eq(name, "assert_msg") ||
+        str_eq(name, "bench") || str_eq(name, "break") || str_eq(name, "catch") ||
+        str_eq(name, "comptime") || str_eq(name, "const") || str_eq(name, "context") ||
+        str_eq(name, "continue") || str_eq(name, "defer") || str_eq(name, "dyn") ||
+        str_eq(name, "else") || str_eq(name, "enum") || str_eq(name, "errdefer") ||
+        str_eq(name, "extern") || str_eq(name, "false") || str_eq(name, "fn") ||
+        str_eq(name, "for") || str_eq(name, "fuzz") || str_eq(name, "if") ||
+        str_eq(name, "impl") || str_eq(name, "import") || str_eq(name, "in") ||
+        str_eq(name, "let") || str_eq(name, "match") || str_eq(name, "move") ||
+        str_eq(name, "mut") || str_eq(name, "package") || str_eq(name, "pub") ||
+        str_eq(name, "ref") || str_eq(name, "return") || str_eq(name, "select") ||
+        str_eq(name, "struct") || str_eq(name, "test") || str_eq(name, "trait") ||
+        str_eq(name, "true") || str_eq(name, "try") || str_eq(name, "type") ||
+        str_eq(name, "unsafe") || str_eq(name, "while") || str_eq(name, "with")
+}
+
+fn lsp_valid_identifier(name: String) -> bool {
+    let n = byte_len(name)
+    if n == 0 || !lsp_sem_is_alpha(byte_at(name, 0)) || lsp_sem_is_keyword(name) ||
+        str_eq(name, "self") || str_eq(name, "Self") {
         return false
     }
-    set_pos(frame_scope, start)
-    skip_semis(input_scope, frame_scope)
-    let mut package_name = logical_name
-    let mut attributes = -1
-    if peek_kind(input_scope, frame_scope) == TOK_AT && package_prefix(input_scope, frame_scope, report_scope, request_scope) {
-        state_set_annotation_name_pass(decl_scope, 1)
-        let flags = parse_annotation_prefix(input_scope, decl_scope, frame_scope, report_scope, request_scope, "package")
-        state_set_annotation_name_pass(decl_scope, 0)
-        if flags < 0 { return false }
-        if cfg_inactive(flags) {
-            ivec_set(loaded, id, 1)
-            return true
-        }
-        attributes = cur_pos(frame_scope)
-    }
-    if consume_kw(input_scope, frame_scope, "package") {
-        package_name = peek_text(input_scope, frame_scope)
-        if !expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_IDENT, "a package name") {
-            return false
-        }
-        while consume_kind(input_scope, frame_scope, TOK_DOT) {
-            package_name = package_name + "." + peek_text(input_scope, frame_scope)
-            if !expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_IDENT, "an identifier in the package path") {
-                return false
-            }
-        }
-        skip_semis(input_scope, frame_scope)
-    }
-    let module = ivec_push(source_snapshot_of(input_scope).module_starts, start)
-    let _package = svec_push(source_snapshot_of(input_scope).module_packages, package_name)
-    let _attributes = ivec_push(source_snapshot_of(input_scope).module_package_attributes, attributes)
-    if distribution_source {
-        let _source = ivec_push(source_snapshot_of(input_scope).distribution_source_modules, module)
-        inherit_package_stability(input_scope, decl_scope, request_scope, project, file, package_name)
-    }
-    // A clean document keeps the same canonical provenance as a disk read.
-    let trusted = !overlay && origin != 1 && internal_source_file(file)
-    let _trusted = ivec_push(source_snapshot_of(input_scope).internal_source_modules, if trusted { 1 } else { 0 })
-    if attributes >= 0 && annotation_named(decl_scope, attributes, "qualified_imports") != 0 {
-        sym_index_insert(import_table_of(input_scope).qualified_packages, package_name, module)
-    }
-    if !overlay && origin != 1 && distribution_effect_module(file, package_name, id == 0) {
-        let _effects = ivec_push(source_snapshot_of(input_scope).bundled_effect_modules, module)
-    }
-    if origin == 2 && (str_starts_with(package_name, "std.") || str_starts_with(package_name, "x.")) {
-        let _bundled = ivec_push(source_snapshot_of(input_scope).bundled_layout_modules, module)
-    }
-    if snapshot != 0 { svec_set(ivec_get(snapshot, 0), 1, package_name) }
-
-    let dir = host_path_dirname(file)
-    while at_kw(input_scope, frame_scope, "import") {
-        let Some(spec) = read_source_import(input_scope, frame_scope, report_scope, request_scope, snapshot) else { return false }
-        let import_pos = spec.position
-        let name = spec.name
-        let next = cur_pos(frame_scope)
-
-        if !check_internal_module_import(input_scope, frame_scope, report_scope, request_scope, import_pos, name) { return false }
-        let resolved = lsp_semantic_resolve(input_scope, project, root, dir, spec.first, name, spec.relative, spec.leaf, documents)
-        let mut imported: i64 = -1
-        if str_eq(resolved, "") {
-            if !has_virtual_import(name) {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
-                return false
-            }
-        } else {
-            let previous = find_indexed_loaded_path(path_index, paths, resolved)
-            if previous < 0 {
-                if !lsp_semantic_load(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, resolved, name, documents, false) {
-                    return false
-                }
-                set_pos(frame_scope, next)
-            } else if ivec_get(loaded, previous) == 0 {
-                report_error_at(input_scope, frame_scope, report_scope, request_scope, import_pos, "E0150", "cyclic import detected for module `" + name + "` (" + path_relative(root, resolved) + ")")
-                return false
-            }
-            imported = ivec_get(loaded, find_indexed_loaded_path(path_index, paths, resolved)) - 2
-        }
-        if !bind_source_import(input_scope, frame_scope, report_scope, request_scope, spec, resolved, imported) { return false }
-        if snapshot != 0 {
-            svec_set(ivec_get(snapshot, 4), svec_len(ivec_get(snapshot, 4)) - 1, resolved)
-        }
-    }
-
-    let _start = ivec_push(starts, cur_pos(frame_scope))
-    ivec_set(loaded, id, module + 2)
-    return true
-}
-
-struct LspSymbol {
-    file: String,
-    offset: i64,
-    length: i64,
-    name: String,
-    kind: String,
-    owner: String,
-    signature: String,
-    receiver: bool,
-    ty: String,
-    doc: String,
-    public: bool,
-    end_line: i64,
-    end_col: i64,
-}
-
-// Read each symbol once. Rebuilding a JSON tree for each field retains
-// every intermediate allocation until the semantic query arena is released.
-fn lsp_read_symbol(cursor: JsonCursor) -> Result[LspSymbol, JsonDecodeErr] {
-    try cursor.expect_object_start()
-    let mut symbol = LspSymbol {
-        file: "", offset: 0, length: 0, name: "", kind: "", owner: "",
-        signature: "", receiver: false, ty: "", doc: "", public: false, end_line: 0, end_col: 0,
-    }
-    while true {
-        let Some(key) = (try cursor.next_object_field()) else { break }
-        if key == "file" { symbol.file = try cursor.read_string() }
-        else if key == "offset" { symbol.offset = try cursor.read_i64() }
-        else if key == "length" { symbol.length = try cursor.read_i64() }
-        else if key == "name" { symbol.name = try cursor.read_string() }
-        else if key == "kind" { symbol.kind = try cursor.read_string() }
-        else if key == "owner" { symbol.owner = try cursor.read_string() }
-        else if key == "signature" { symbol.signature = try cursor.read_string() }
-        else if key == "has_receiver" { symbol.receiver = try cursor.read_bool() }
-        else if key == "type" { symbol.ty = try cursor.read_string() }
-        else if key == "doc" { symbol.doc = try cursor.read_string() }
-        else if key == "is_pub" { symbol.public = try cursor.read_bool() }
-        else if key == "end_line" { symbol.end_line = try cursor.read_i64() }
-        else if key == "end_col" { symbol.end_col = try cursor.read_i64() }
-        else { try cursor.skip_value() }
-    }
-    return Ok(symbol)
-}
-
-struct LspReference {
-    file: String,
-    offset: i64,
-    length: i64,
-    name: String,
-    target_file: String,
-    target_offset: i64,
-    target_name: String,
-    target_kind: String,
-    ty: String,
-}
-
-struct LspToken {
-    file: String,
-    offset: i64,
-    kind: i64,
-    text: String,
-}
-
-struct LspMount {
-    file: String,
-    path: String,
-}
-
-struct LspImport {
-    source: String,
-    target: String,
-}
-
-struct LspSemantic {
-    self_contained: bool,
-    symbols: DomainVec[LspSymbol],
-    references: DomainVec[LspReference],
-    imports: DomainVec[LspImport],
-    tokens: DomainVec[LspToken],
-    diagnostics: String,
-    lint_facts: String,
-    mounts: DomainVec[LspMount],
-}
-
-fn lsp_semantic_open(path: String, documents: DomainVec[LspDocument]) -> LspSemantic {
-    return lsp_semantic_open_with_perf_lint(path, documents, false)
-}
-
-fn lsp_semantic_open_with_perf_lint(path: String, documents: DomainVec[LspDocument], perf_hints: bool) -> LspSemantic {
-    let mut plan = frontend_plan(false)
-    plan.structured_output = 1
-    plan.json_diagnostics = 1
-    plan.snapshot_schema = 2
-    let st = st_open(plan, None)
-    hir_lint_enable(st.report_scope, st.request_scope)
-    let semantic = lsp_semantic_build(st.input_scope, st.decl_scope, st.frame_scope, st.eval_scope, st.emit_scope, st.report_scope, st.request_scope, path, documents, perf_hints)
-    lsp_semantic_free_state(st)
-    return semantic
-}
-
-fn lsp_semantic_build(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String, documents: DomainVec[LspDocument], perf_hints: bool) -> LspSemantic {
-    if perf_hints { state_set_perf_lint_sites(report_scope, ivec_new()) }
-    driver_install_layout(decl_scope)
-    configure_annotation_target(decl_scope, frame_scope)
-    let starts = ivec_new()
-    let loader = ivec_new()
-    let _paths = ivec_push(loader, svec_new())
-    let _loaded = ivec_push(loader, ivec_new())
-    let _starts = ivec_push(loader, starts)
-    let _index = ivec_push(loader, sym_index_new())
-    let project_root = driver_find_project_root(path)
-    initialize_experimental_policy(package_policy_of(input_scope), project_root)
-    let project = host_open_analysis_project(path, project_root, "") catch { 0 }
-    let _project = ivec_push(loader, project)
-    let root = host_path_dirname(path)
-    let leaf = host_path_basename(path)
-    let name = source_module_name(leaf)
-    if lsp_semantic_load(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, path, name, documents, false) {
-        if lsp_semantic_implicit_modules(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, documents) && error_count(report_scope) == 0 {
-            let _kir = compile_program_to_kir(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, starts, 0, true, None)
-        }
-    }
-
-    let symbols = DomainVec[LspSymbol].new()
-    let anchors = SnapshotObsAnchors { records: svec_new(), seen: sym_index_new() }
-    let items = JsonCursor.create(snapshot_symbols(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, anchors, svec_new(), false))
-    if items.expect_array_start().is_ok() {
-        while items.next_array_elem() catch { false } {
-            let symbol = lsp_read_symbol(items) catch { break }
-            symbols.push(symbol)
-        }
-    }
-
-    let references = DomainVec[LspReference].new()
-    let mut i = 0
-    while i < ivec_len(analysis_index_of(report_scope).snapshot_references) {
-        let strings = i / 8 * 5
-        let ty = ivec_get(analysis_index_of(report_scope).snapshot_references, i + 7)
-        references.push(LspReference {
-            file: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 1),
-            offset: ivec_get(analysis_index_of(report_scope).snapshot_references, i), length: ivec_get(analysis_index_of(report_scope).snapshot_references, i + 1),
-            name: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings),
-            target_file: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 2),
-            target_offset: ivec_get(analysis_index_of(report_scope).snapshot_references, i + 4),
-            target_name: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 3),
-            target_kind: svec_get(analysis_index_of(report_scope).snapshot_reference_strings, strings + 4),
-            ty: if ty >= 0 { bmeta_type(input_scope, decl_scope, emit_scope, ty) } else { "" },
-        })
-        i += 8
-    }
-    let imports = DomainVec[LspImport].new()
-    let files = analysis_index_of(report_scope).snapshot_files
-    let records = analysis_index_of(report_scope).snapshot_file_records
-    for file_index in 0..svec_len(files) {
-        let resolved = ivec_get(ivec_get(records, file_index), 4)
-        for import_index in 0..svec_len(resolved) {
-            imports.push(LspImport { source: svec_get(files, file_index), target: svec_get(resolved, import_index) })
-        }
-    }
-    let tokens = DomainVec[LspToken].new()
-    for token in 0..ivec_len(token_buffer_of(input_scope).tok_kinds) {
-        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, token)
-        tokens.push(LspToken { file: svec_get(token_buffer_of(input_scope).tok_files, token), offset: token_offset(input_scope, report_scope, token),
-            kind: kind, text: token_text(token_buffer_of(input_scope), token) })
-    }
-    let lint_facts = snapshot_lints(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
-    let diagnostics = lsp_semantic_diagnostics(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, path, lsp_semantic_source(path, documents))
-    let mounts = DomainVec[LspMount].new()
-    let mounted_files = DomainMap[String, bool].create(); defer mounted_files.drop()
-    for reference in references {
-        lsp_snapshot_mount(mounts, mounted_files, project, reference.target_file)
-    }
-    for symbol in symbols {
-        lsp_snapshot_mount(mounts, mounted_files, project, symbol.file)
-    }
-    host_close_project(project)
-    // A resolved-file list omits unsuccessful imports, alternative candidates,
-    // manifest changes and implicit modules. Only cache complete local analyses.
-    let local_only = project_root == "" && svec_len(files) == 1 && imports.is_empty() &&
-        error_count(report_scope) == 0
-    return LspSemantic { self_contained: local_only, symbols: symbols, references: references, imports: imports,
-        tokens: tokens, diagnostics: diagnostics, lint_facts: lint_facts, mounts: mounts }
-}
-
-fn lsp_snapshot_mount(mounts: DomainVec[LspMount], seen: DomainMap[String, bool], project: i64, file: String) {
-    if file == "" || seen.contains(file) { return }
-    let _previous = seen.insert(file, true)
-    let path = host_mounted_source(project, file)
-    if path != "" { mounts.push(LspMount { file: file, path: copy_string(path) }) }
-}
-
-fn lsp_semantic_implicit_modules(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, report_scope: ReportScope, request_scope: RequestScope, loader: i64, root: String, documents: DomainVec[LspDocument]) -> bool {
-    let paths = ivec_get(loader, 0)
-    let index = ivec_get(loader, 3)
-    let call = unqualified_call_token(input_scope, "eprintln")
-    if call >= 0 {
-        let path = resolve_bundled_source(input_scope, root, "std/io", "io")
-        if path == "" {
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, call, "E0151", "`eprintln` requires the bundled std.io module")
-            return false
-        }
-        if find_indexed_loaded_path(index, paths, path) < 0 &&
-            !lsp_semantic_load(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, path, "std.io", documents, true) { return false }
-    }
-    // Metadata loading invokes the target layout provider. Do not hold the
-    // iterator's borrowed array across a provider call.
-    for recipe_index in 0..3 {
-        let recipe = if recipe_index == 0 { "Json" } else if recipe_index == 1 { "Debug" } else { "Display" }
-        let token = derive_recipe_token(input_scope, recipe)
-        if token < 0 { continue }
-        let leaf = if recipe == "Json" { "json" } else { "fmt" }
-        let path = resolve_bundled_source(input_scope, root, "std/" + leaf, leaf)
-        if path == "" {
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, token, "E0151", recipe + " derive requires the bundled std." + leaf + " module")
-            return false
-        }
-        if find_indexed_loaded_path(index, paths, path) < 0 &&
-            !lsp_semantic_load(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, loader, root, path, "std." + leaf, documents, false) { return false }
+    for i in 1..n {
+        if !lsp_sem_is_alnum(byte_at(name, i)) { return false }
     }
     return true
-}
-
-fn lsp_semantic_destroy(semantic: LspSemantic) {
-    let symbols = semantic.symbols; symbols.drop()
-    let references = semantic.references; references.drop()
-    let imports = semantic.imports; imports.drop()
-    let tokens = semantic.tokens; tokens.drop()
-    let mounts = semantic.mounts; mounts.drop()
-}
-
-fn lsp_semantic_free_state(st: FrontendOwners) {
-    drop_lazy_imports(st.input_scope)
-    let sites = st_analysis_sites(st.emit_scope); sites.drop()
-    let forms = st_snapshot_body_forms(st.emit_scope); forms.drop()
-    let disarmed = st_disarmed_drop_flags(st.emit_scope); disarmed.drop()
-    let edges = st_suspend_edges(st.frame_scope); edges.drop()
-    let suspend = st_suspend_sites(st.frame_scope); suspend.drop()
-    st_free(st)
-}
-
-fn lsp_item_text(item: String, key: String) -> String { return lsp_string(item, key) ?? { "" } }
-fn lsp_item_int(item: String, key: String) -> i64 { return lsp_integer(item, key) ?? { 0 } }
-
-fn lsp_semantic_diagnostics(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, path: String, source: String) -> String {
-    let output = svec_new()
-    // Denied lints append errors to diagnostic_spans during collection.
-    let lints = DomainVec[DriverToolDiagnostic].new()
-    defer lints.drop()
-    hir_lint_collect(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, lints)
-    lint_unfulfilled_expects(input_scope, decl_scope, frame_scope, report_scope, request_scope)
-    for i in 0..(ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans) / 3) {
-        let diag = snapshot_diagnostic(report_scope, i, true)
-        if diag.file != path { continue }
-        let message = lsp_diagnostic_message(diag.message, diag.trace ?? "", d3_repair_hint(diag.code, diag.reason))
-        let _item = svec_push(output, lsp_diagnostic_json(source, diag.code,
-            if diag.severity == "warning" { 2 } else { 1 }, message, diag.offset, diag.length))
-    }
-    for lint in lints {
-        if lint.file != path { continue }
-        let message = lsp_diagnostic_message(lint.message, "", lint.hint)
-        let _item = svec_push(output, lsp_diagnostic_json(source, lint.code,
-            if lint.severity == "warning" { 2 } else { 1 }, message, lint.offset, lint.length))
-    }
-    return "[" + bmeta_join(output, ",") + "]"
-}
-
-fn lsp_target_reference(symbol: LspSymbol) -> LspReference {
-    return LspReference { file: symbol.file, offset: symbol.offset, length: symbol.length,
-        name: symbol.name, target_file: symbol.file, target_offset: symbol.offset,
-        target_name: symbol.name, target_kind: symbol.kind, ty: symbol.ty }
-}
-
-fn lsp_occurrence(semantic: LspSemantic, path: String, offset: i64) -> Option[LspReference] {
-    for delta in [0, 1] {
-        let at = offset - delta
-        for reference in semantic.references {
-            if reference.file == path && at >= reference.offset && at < reference.offset + reference.length {
-                return Some(reference)
-            }
-        }
-        for symbol in semantic.symbols {
-            if symbol.file == path && at >= symbol.offset && at < symbol.offset + symbol.length {
-                return Some(lsp_target_reference(symbol))
-            }
-        }
-    }
-    return None
-}
-
-fn lsp_target_symbol(semantic: LspSemantic, hit: LspReference) -> Option[LspSymbol] {
-    for symbol in semantic.symbols {
-        if symbol.file == hit.target_file && symbol.offset == hit.target_offset && symbol.kind != "impl" {
-            return Some(symbol)
-        }
-    }
-    return None
 }
 
 fn lsp_disk_source(path: String) -> bool {
-    return unsafe { keel_file_exists(path) } != 0 && unsafe { keel_file_exists(host_path_join(path, ".")) } == 0
+    return unsafe { keel_file_exists(path) } != 0 &&
+        unsafe { keel_file_exists(host_path_join(path, ".")) } == 0
 }
 
 fn lsp_source_exists(path: String, documents: DomainVec[LspDocument]) -> bool {
@@ -561,9 +275,28 @@ fn lsp_source_exists(path: String, documents: DomainVec[LspDocument]) -> bool {
     return lsp_disk_source(path)
 }
 
+fn lsp_semantic_source(path: String, documents: DomainVec[LspDocument]) -> String {
+    for document in documents {
+        if lsp_path_for(document.uri) == path { return document.text }
+    }
+    if lsp_disk_source(path) {
+        return unsafe { keel_read_file(path) }
+    }
+    return ""
+}
+
 fn lsp_document_uri(path: String, documents: DomainVec[LspDocument]) -> String {
     for document in documents { if lsp_path_for(document.uri) == path { return document.uri } }
     return lsp_path_uri(path)
+}
+
+fn lsp_item_text(item: String, key: String) -> String { return lsp_string(item, key) ?? { "" } }
+fn lsp_item_int(item: String, key: String) -> i64 { return lsp_integer(item, key) ?? { 0 } }
+
+fn lsp_item_offset(source: String, params: String, key: String) -> i64 {
+    let line = lsp_integer(params, key + ".line") ?? { -1 }
+    let character = lsp_integer(params, key + ".character") ?? { -1 }
+    return lsp_offset_at(source, LspPosition { line: line, character: character }) ?? { -1 }
 }
 
 fn lsp_location(path: String, offset: i64, width: i64, documents: DomainVec[LspDocument]) -> String {
@@ -572,39 +305,156 @@ fn lsp_location(path: String, offset: i64, width: i64, documents: DomainVec[LspD
         lsp_range_json(text, offset, width) + "}"
 }
 
-fn lsp_hover(semantic: LspSemantic, reference: LspReference, source: String) -> String {
-    let mut signature = if reference.ty == "" { "" } else { reference.name + ": " + reference.ty }
-    let mut doc = ""
-    if let Some(symbol) = lsp_target_symbol(semantic, reference) {
-        if symbol.signature != "" { signature = symbol.signature }
-        doc = symbol.doc
-    }
-    if signature == "" { return "null" }
-    let markdown = "```keel\n" + signature + "\n```" + (if doc != "" { "\n\n" + doc } else { "" })
-    return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + lsp_quote(markdown) +
-        "},\"range\":" + lsp_range_json(source, reference.offset, reference.length) + "}"
+fn lsp_is_library(path: String) -> bool {
+    let root = host_source_root()
+    let std_dir = if root != "" { root + "/std/" } else { "" }
+    let ext_dir = if root != "" { root + "/x/" } else { "" }
+    return ends_with(path, ".bmeta") || (std_dir != "" && starts_with(path, std_dir)) ||
+        (ext_dir != "" && starts_with(path, ext_dir))
 }
 
-fn lsp_symbol_kind(symbol: LspSymbol) -> i64 {
-    if symbol.kind == "fn" { return if symbol.owner == "" { 12 } else { 6 } }
-    if symbol.kind == "struct" { return 23 }
-    if symbol.kind == "enum" { return 10 }
-    if symbol.kind == "trait" { return 11 }
-    if symbol.kind == "impl" { return 5 }
-    if symbol.kind == "field" { return 8 }
-    if symbol.kind == "variant" { return 22 }
-    if symbol.kind == "const" { return 14 }
-    if symbol.kind == "type" { return 26 }
+// ── Engine Sync & JSON Serializers Over `LspQueryEngine` ──────────────────────
+
+fn lsp_sync_engine_documents(engine: LspQueryEngine, documents: DomainVec[LspDocument]) -> void {
+    let paths = DomainVec[String].with_capacity(documents.len())
+    defer paths.destroy()
+    let uris = DomainVec[String].with_capacity(documents.len())
+    defer uris.destroy()
+    let versions = DomainVec[i64].with_capacity(documents.len())
+    defer versions.destroy()
+    let texts = DomainVec[String].with_capacity(documents.len())
+    defer texts.destroy()
+    for doc in documents {
+        let p = lsp_path_for(doc.uri)
+        if p != "" {
+            paths.push(p)
+            uris.push(doc.uri)
+            versions.push(doc.version)
+            texts.push(doc.text)
+        }
+    }
+    engine.sync_overlays(paths, uris, versions, texts)
+}
+
+fn lsp_serialize_diagnostics(diags: DomainVec[LspQueryDiag], source: String) -> String {
+    let output = DomainVec[String].with_capacity(diags.len())
+    defer output.destroy()
+    let mut i: i64 = 0
+    while i < diags.len() {
+        let d = diags.index_get(i)
+        output.push(lsp_diagnostic_json(source, d.code, d.severity, d.message, d.offset, d.length))
+        i += 1
+    }
+    return "[" + lsp_join_vec(output, ",") + "]"
+}
+
+fn lsp_serialize_hover(hover: LspQueryHover, source: String) -> String {
+    if !hover.found { return "null" }
+    return "{\"contents\":{\"kind\":\"markdown\",\"value\":" + lsp_quote(hover.markdown) +
+        "},\"range\":" + lsp_range_json(source, hover.offset, hover.length) + "}"
+}
+
+fn lsp_serialize_definition(loc: LspQueryLocation, documents: DomainVec[LspDocument]) -> String {
+    if !loc.found || str_eq(loc.file, "") || loc.offset < 0 { return "null" }
+    if !lsp_source_exists(loc.file, documents) { return "null" }
+    return lsp_location(loc.file, loc.offset, loc.length, documents)
+}
+
+fn lsp_serialize_completions(items: DomainVec[LspQueryCompletionItem]) -> String {
+    let output = DomainVec[String].with_capacity(items.len())
+    defer output.destroy()
+    let mut i: i64 = 0
+    while i < items.len() {
+        let it = items.index_get(i)
+        output.push("{\"label\":" + lsp_quote(it.label) + ",\"kind\":" + fmt_i64(it.kind) +
+            ",\"detail\":" + lsp_quote(it.detail) + ",\"documentation\":" + lsp_quote(it.documentation) + "}")
+        i += 1
+    }
+    return "[" + lsp_join_vec(output, ",") + "]"
+}
+
+// ── Outline, References, Rename, SignatureHelp, InlayHints, SemanticTokens ───
+
+fn lsp_symbol_kind(sym: LspQuerySymbol) -> i64 {
+    if sym.kind == "fn" { return if sym.owner == "" { 12 } else { 6 } }
+    if sym.kind == "struct" { return 23 }
+    if sym.kind == "enum" { return 10 }
+    if sym.kind == "trait" { return 11 }
+    if sym.kind == "impl" { return 5 }
+    if sym.kind == "field" { return 8 }
+    if sym.kind == "variant" { return 22 }
+    if sym.kind == "const" { return 14 }
+    if sym.kind == "type" { return 26 }
     return 13
 }
 
-fn lsp_is_library(path: String) -> bool {
-    let std = unsafe { host_std_root() }
-    let extension = host_source_root() + "/x/"
-    return ends_with(path, ".bmeta") || (std != "" && starts_with(path, std + "/")) || starts_with(path, extension)
+fn lsp_outline_item(sym: LspQuerySymbol, text: String, children: String) -> String {
+    let first = if sym.span_start >= 0 && sym.span_start <= sym.offset { sym.span_start } else { sym.offset }
+    let last = if sym.kind == "field" || sym.kind == "variant" {
+        sym.offset + sym.length
+    } else if sym.span_end > sym.offset + sym.length {
+        sym.span_end
+    } else {
+        sym.offset + sym.length
+    }
+    return "{\"name\":" + lsp_quote(sym.name) + ",\"detail\":" + lsp_quote(sym.signature) +
+        ",\"kind\":" + fmt_i64(lsp_symbol_kind(sym)) + ",\"range\":" + lsp_range_json(text, first, last - first) +
+        ",\"selectionRange\":" + lsp_range_json(text, sym.offset, sym.length) + ",\"children\":" + children + "}"
 }
 
-fn lsp_renameable(hit: LspReference, documents: DomainVec[LspDocument]) -> bool {
+fn lsp_outline_from_snapshot(snap: LspQuerySnapshot, path: String, source: String) -> String {
+    let declarations = DomainVec[LspQuerySymbol].new(); defer declarations.drop()
+    for sym in snap.symbols {
+        if sym.file == path && sym.owner == "" && sym.kind != "local" && sym.kind != "param" {
+            declarations.push(sym)
+        }
+    }
+    declarations.sort_by(|a: LspQuerySymbol, b: LspQuerySymbol| { return a.offset < b.offset })
+    let output = DomainVec[String].with_capacity(declarations.len()); defer output.destroy()
+    for sym in declarations {
+        let members = DomainVec[String].with_capacity(8); defer members.destroy()
+        for child in snap.symbols {
+            if child.file != path || child.owner != sym.name { continue }
+            if (sym.kind == "struct" && child.kind == "field") ||
+                (sym.kind == "enum" && child.kind == "variant") ||
+                ((sym.kind == "impl" || sym.kind == "trait" || sym.kind == "struct") && child.kind == "fn") {
+                members.push(lsp_outline_item(child, source, "[]"))
+            }
+        }
+        output.push(lsp_outline_item(sym, source, "[" + lsp_join_vec(members, ",") + "]"))
+    }
+    return "[" + lsp_join_vec(output, ",") + "]"
+}
+
+fn lsp_snap_occurrence(snap: LspQuerySnapshot, path: String, offset: i64) -> Option[LspQueryRef] {
+    for delta in [0, 1] {
+        let at = offset - delta
+        for r in snap.references {
+            if r.file == path && at >= r.offset && at < r.offset + r.length { return Some(r) }
+        }
+        for s in snap.symbols {
+            if s.file == path && at >= s.offset && at < s.offset + s.length {
+                return Some(LspQueryRef {
+                    file: s.file, offset: s.offset, length: s.length, name: s.name,
+                    target_file: s.file, target_offset: s.offset, target_length: s.length,
+                    target_name: s.name, target_kind: s.kind, ty: s.ty,
+                })
+            }
+        }
+    }
+    return None
+}
+
+fn lsp_snap_target_symbol(snap: LspQuerySnapshot, hit: LspQueryRef) -> Option[LspQuerySymbol] {
+    for sym in snap.symbols {
+        if sym.file == hit.target_file && sym.offset == hit.target_offset && sym.kind != "impl" {
+            return Some(sym)
+        }
+    }
+    return None
+}
+
+fn lsp_renameable(hit: LspQueryRef, documents: DomainVec[LspDocument]) -> bool {
     let name = hit.target_name
     if hit.target_file == "" || hit.target_offset < 0 || name == "" || name == "self" || name == "Self" ||
         hit.target_kind == "impl" || lsp_is_library(hit.target_file) { return false }
@@ -612,47 +462,40 @@ fn lsp_renameable(hit: LspReference, documents: DomainVec[LspDocument]) -> bool 
     return byte_slice(text, hit.target_offset, hit.target_offset + byte_len(name)) == name
 }
 
-fn lsp_valid_identifier(name: String) -> bool {
-    if !is_alpha(byte_at(name, 0)) || keyword_kind(name) != TOK_IDENT || name == "self" || name == "Self" { return false }
-    for i in 1..byte_len(name) { if !is_alnum(byte_at(name, i)) { return false } }
-    return true
-}
-
-fn lsp_same_target(left: LspReference, right: LspReference) -> bool {
-    return left.target_file == right.target_file && left.target_offset == right.target_offset
-}
-
-fn lsp_add_occurrence(hits: DomainVec[LspReference], hit: LspReference) {
-    for previous in hits {
-        if previous.file == hit.file && previous.offset == hit.offset { return }
+fn lsp_add_occurrence(hits: DomainVec[LspQueryRef], hit: LspQueryRef) {
+    for prev in hits {
+        if prev.file == hit.file && prev.offset == hit.offset { return }
     }
     hits.push(hit)
 }
 
-fn lsp_collect_occurrences(hits: DomainVec[LspReference], semantic: LspSemantic, hit: LspReference) {
-    for reference in semantic.references {
-        if lsp_same_target(reference, hit) { lsp_add_occurrence(hits, reference) }
+fn lsp_collect_snap_occurrences(hits: DomainVec[LspQueryRef], snap: LspQuerySnapshot, hit: LspQueryRef) {
+    for r in snap.references {
+        if r.target_file == hit.target_file && r.target_offset == hit.target_offset {
+            lsp_add_occurrence(hits, r)
+        }
     }
 }
 
-fn lsp_occurrences(semantic: LspSemantic, hit: LspReference, documents: DomainVec[LspDocument],
-    entry: String, include_declaration: bool) -> DomainVec[LspReference] {
-    let hits = DomainVec[LspReference].new()
+fn lsp_occurrences(engine: LspQueryEngine, snap: LspQuerySnapshot, hit: LspQueryRef,
+                   documents: DomainVec[LspDocument], entry: String, include_decl: bool) -> DomainVec[LspQueryRef] {
+    let hits = DomainVec[LspQueryRef].new()
     if hit.target_file == "" || hit.target_offset < 0 { return hits }
-    if include_declaration {
-        lsp_add_occurrence(hits, LspReference {
+    if include_decl {
+        lsp_add_occurrence(hits, LspQueryRef {
             file: hit.target_file, offset: hit.target_offset, length: byte_len(hit.target_name),
             name: hit.target_name, target_file: hit.target_file, target_offset: hit.target_offset,
-            target_name: hit.target_name, target_kind: hit.target_kind, ty: hit.ty,
+            target_length: byte_len(hit.target_name), target_name: hit.target_name,
+            target_kind: hit.target_kind, ty: hit.ty,
         })
     }
-    lsp_collect_occurrences(hits, semantic, hit)
+    lsp_collect_snap_occurrences(hits, snap, hit)
     if hit.target_kind == "local" || hit.target_kind == "param" { return hits }
-    for document in documents {
-        let path = lsp_path_for(document.uri)
-        if path == entry { continue }
-        let other = lsp_semantic_open(path, documents); defer lsp_semantic_destroy(other)
-        lsp_collect_occurrences(hits, other, hit)
+    for doc in documents {
+        let p = lsp_path_for(doc.uri)
+        if p == "" || p == entry { continue }
+        let other = lsp_query_build_snapshot(engine, p); defer other.destroy()
+        lsp_collect_snap_occurrences(hits, other, hit)
     }
     return hits
 }
@@ -661,7 +504,7 @@ fn lsp_text_edit(source: String, start: i64, length: i64, replacement: String) -
     return "{\"range\":" + lsp_range_json(source, start, length) + ",\"newText\":" + lsp_quote(replacement) + "}"
 }
 
-fn lsp_rename_edits(hits: DomainVec[LspReference], name: String, documents: DomainVec[LspDocument]) -> String {
+fn lsp_rename_edits(hits: DomainVec[LspQueryRef], name: String, documents: DomainVec[LspDocument]) -> String {
     let files = DomainVec[String].new(); defer files.drop()
     for hit in hits {
         if lsp_is_library(hit.file) { continue }
@@ -669,281 +512,32 @@ fn lsp_rename_edits(hits: DomainVec[LspReference], name: String, documents: Doma
         for file in files { if file == hit.file { known = true; break } }
         if !known { files.push(hit.file) }
     }
-    let changes = svec_new()
+    let changes = DomainVec[String].with_capacity(files.len()); defer changes.destroy()
     for file in files {
         let source = lsp_semantic_source(file, documents)
-        let edits = svec_new()
+        let edits = DomainVec[String].with_capacity(8); defer edits.destroy()
         for hit in hits {
             if hit.file != file || byte_slice(source, hit.offset, hit.offset + hit.length) != hit.target_name { continue }
-            let _edit = svec_push(edits, lsp_text_edit(source, hit.offset, hit.length, name))
+            edits.push(lsp_text_edit(source, hit.offset, hit.length, name))
         }
-        if svec_len(edits) > 0 {
-            let _change = svec_push(changes, lsp_quote(lsp_document_uri(file, documents)) + ":[" + bmeta_join(edits, ",") + "]")
-        }
-    }
-    return "{\"changes\":{" + bmeta_join(changes, ",") + "}}"
-}
-
-fn lsp_item_offset(source: String, params: String, key: String) -> i64 {
-    let line = lsp_integer(params, key + ".line") ?? { -1 }
-    let character = lsp_integer(params, key + ".character") ?? { -1 }
-    return lsp_offset_at(source, LspPosition { line: line, character: character }) ?? { -1 }
-}
-
-fn lsp_line_col_offset(source: String, line: i64, col: i64) -> i64 {
-    let mut offset = 0
-    let mut row = 1
-    while row < line && offset < byte_len(source) {
-        if byte_at(source, offset) == 10 { row += 1 }
-        offset += 1
-    }
-    return offset + col - 1
-}
-
-fn lsp_symbol_end(symbol: LspSymbol, source: String) -> i64 {
-    let end = lsp_line_col_offset(source, symbol.end_line, symbol.end_col)
-    return if end > symbol.offset + symbol.length { end } else { symbol.offset + symbol.length }
-}
-
-fn lsp_symbol_start(symbol: LspSymbol, source: String) -> i64 {
-    let mut at = symbol.offset
-    while at > 0 && byte_at(source, at - 1) != 10 { at -= 1 }
-    while at < symbol.offset && (byte_at(source, at) == 32 || byte_at(source, at) == 9) { at += 1 }
-    // A declaration on the same line as its enclosing declaration starts
-    // at its own name if that line begins with another symbol.
-    let before = byte_slice(source, at, symbol.offset)
-    return if contains(before, "{") || contains(before, "}") || contains(before, ";") { symbol.offset } else { at }
-}
-
-fn lsp_outline_item(symbol: LspSymbol, text: String, children: String) -> String {
-    let first = lsp_symbol_start(symbol, text)
-    let last = if symbol.kind == "field" || symbol.kind == "variant" { symbol.offset + symbol.length }
-        else { lsp_symbol_end(symbol, text) }
-    return "{\"name\":" + lsp_quote(symbol.name) + ",\"detail\":" + lsp_quote(symbol.signature) +
-        ",\"kind\":" + i64_text(lsp_symbol_kind(symbol)) + ",\"range\":" + lsp_range_json(text, first, last - first) +
-        ",\"selectionRange\":" + lsp_range_json(text, symbol.offset, symbol.length) + ",\"children\":" + children + "}"
-}
-
-fn lsp_token_body_end(semantic: LspSemantic, first: i64) -> i64 {
-    let mut depth = 0
-    let mut i = first
-    while i < semantic.tokens.len() {
-        let kind = semantic.tokens.index_get(i).kind
-        if kind == TOK_EOF { break }
-        if kind == TOK_LBRACE { depth += 1 }
-        if kind == TOK_RBRACE {
-            depth -= 1
-            if depth == 0 { return i }
-        }
-        i += 1
-    }
-    return first
-}
-
-fn lsp_outline_variants(semantic: LspSemantic, symbol: LspSymbol, source: String) -> String {
-    let output = svec_new()
-    let last = lsp_symbol_end(symbol, source)
-    let mut nesting = 0
-    let mut next_variant = false
-    let mut i = 0
-    while i < semantic.tokens.len() {
-        if semantic.tokens.index_get(i).file != symbol.file { i += 1; continue }
-        let offset = semantic.tokens.index_get(i).offset
-        if offset <= symbol.offset { i += 1; continue }
-        if offset >= last { break }
-        let kind = semantic.tokens.index_get(i).kind
-        if kind == TOK_LBRACE || kind == TOK_LPAREN || kind == TOK_LBRACKET {
-            nesting += 1
-            if nesting == 1 && kind == TOK_LBRACE { next_variant = true }
-        } else if kind == TOK_RBRACE || kind == TOK_RPAREN || kind == TOK_RBRACKET {
-            nesting -= 1
-        } else if nesting == 1 && (kind == TOK_COMMA || kind == TOK_SEMI) {
-            next_variant = true
-        } else if nesting == 1 && next_variant && kind == TOK_IDENT {
-            next_variant = false
-            let name = semantic.tokens.index_get(i).text
-            let owner = symbol.name + "." + name
-            let children = svec_new()
-            for field in semantic.symbols {
-                if field.file == symbol.file && field.kind == "field" && field.owner == owner {
-                    let _field = svec_push(children, lsp_outline_item(field, source, "[]"))
-                }
-            }
-            let mut end = offset + byte_len(name)
-            let following = if i + 1 < semantic.tokens.len() { semantic.tokens.index_get(i + 1).kind } else { TOK_EOF }
-            if following == TOK_LBRACE {
-                let close = lsp_token_body_end(semantic, i + 1)
-                end = semantic.tokens.index_get(close).offset + 1
-            } else {
-                for field in semantic.symbols {
-                    if field.file == symbol.file && field.kind == "field" && field.owner == owner &&
-                        field.offset + field.length > end { end = field.offset + field.length }
-                }
-            }
-            let _variant = svec_push(output, "{\"name\":" + lsp_quote(name) + ",\"kind\":22,\"range\":" +
-                lsp_range_json(source, offset, end - offset) + ",\"selectionRange\":" +
-                lsp_range_json(source, offset, byte_len(name)) + ",\"children\":[" + bmeta_join(children, ",") + "]}")
-        }
-        i += 1
-    }
-    return "[" + bmeta_join(output, ",") + "]"
-}
-
-fn lsp_outline(semantic: LspSemantic, path: String, source: String) -> String {
-    let declarations = DomainVec[LspSymbol].new(); defer declarations.drop()
-    for symbol in semantic.symbols {
-        if symbol.file == path && symbol.owner == "" && symbol.kind != "local" && symbol.kind != "param" {
-            declarations.push(symbol)
+        if edits.len() > 0 {
+            changes.push(lsp_quote(lsp_document_uri(file, documents)) + ":[" + lsp_join_vec(edits, ",") + "]")
         }
     }
-    declarations.sort_by(|a: LspSymbol, b: LspSymbol| { return a.offset < b.offset })
-    let output = svec_new()
-    for symbol in declarations {
-        let last = lsp_symbol_end(symbol, source)
-        let members = svec_new()
-        for child in semantic.symbols {
-            if child.file != path || child.owner == "" || child.offset <= symbol.offset || child.offset >= last { continue }
-            if (symbol.kind == "struct" && child.kind == "field") ||
-                ((symbol.kind == "impl" || symbol.kind == "trait") && (child.kind == "fn" || child.kind == "type")) {
-                let _member = svec_push(members, lsp_outline_item(child, source, "[]"))
-            }
-        }
-        let children = if symbol.kind == "enum" { lsp_outline_variants(semantic, symbol, source) }
-            else { "[" + bmeta_join(members, ",") + "]" }
-        let _symbol = svec_push(output, lsp_outline_item(symbol, source, children))
-    }
-    return "[" + bmeta_join(output, ",") + "]"
+    return "{\"changes\":{" + lsp_join_vec(changes, ",") + "}}"
 }
 
-fn lsp_member_base(name: String) -> String {
-    let mut at = byte_len(name)
-    for i in 0..at { if byte_at(name, i) == 91 { at = i; break } }
-    let mut start = at
-    while start > 0 && is_alnum(byte_at(name, start - 1)) { start -= 1 }
-    return byte_slice(name, start, at)
-}
-
-fn lsp_completion_add(output: i64, seen: DomainMap[String, bool], label: String, kind: i64, detail: String, doc: String) {
-    if seen.contains(label) { return }
-    let _previous = seen.insert(label, true)
-    let _item = svec_push(output, "{\"label\":" + lsp_quote(label) + ",\"kind\":" + i64_text(kind) +
-        ",\"detail\":" + lsp_quote(detail) + ",\"documentation\":" + lsp_quote(doc) + "}")
-}
-
-fn lsp_completion_kind(symbol: LspSymbol) -> i64 {
-    if symbol.kind == "fn" { return if symbol.owner == "" { 3 } else { 2 } }
-    if symbol.kind == "struct" { return 22 }
-    if symbol.kind == "enum" { return 13 }
-    if symbol.kind == "trait" { return 8 }
-    if symbol.kind == "field" { return 5 }
-    if symbol.kind == "const" { return 21 }
-    return 6
-}
-
-fn lsp_local_in_scope(semantic: LspSemantic, symbol: LspSymbol, source: String, cursor: i64) -> bool {
-    if symbol.offset >= cursor { return false }
-    if symbol.kind == "param" {
-        for candidate in semantic.symbols {
-            if candidate.file == symbol.file && candidate.kind == "fn" && candidate.offset < symbol.offset &&
-                cursor < lsp_symbol_end(candidate, source) && symbol.offset < lsp_symbol_end(candidate, source) {
-                let owner = if candidate.owner == "" { candidate.name } else { candidate.owner + "." + candidate.name }
-                if symbol.owner == owner { return true }
-            }
-        }
-        return false
-    }
-    let stack = ivec_new()
-    let mut active = 0
-    let mut i = 0
-    while i < semantic.tokens.len() {
-        if semantic.tokens.index_get(i).file != symbol.file { i += 1; continue }
-        if semantic.tokens.index_get(i).offset >= symbol.offset { break }
-        let kind = semantic.tokens.index_get(i).kind
-        if kind == TOK_LBRACE {
-            if active == ivec_len(stack) { let _slot = ivec_push(stack, i) }
-            else { ivec_set(stack, active, i) }
-            active += 1
-        } else if kind == TOK_RBRACE && active > 0 { active -= 1 }
-        i += 1
-    }
-    if active == 0 { return false }
-    let opening = ivec_get(stack, active - 1)
-    // An unfinished block can still contain in-scope symbols.
-    let end = lsp_token_body_end(semantic, opening)
-    return end == opening || cursor <= semantic.tokens.index_get(end).offset
-}
-
-fn lsp_completion(semantic: LspSemantic, path: String, source: String, cursor: i64) -> String {
-    if cursor < 0 { return "[]" }
-    let output = svec_new()
-    let seen = DomainMap[String, bool].create(); defer seen.drop()
-    let mut at = cursor
-    while at > 0 && is_alnum(byte_at(source, at - 1)) { at -= 1 }
-    while at > 0 && byte_at(source, at - 1) == 32 { at -= 1 }
-    if at > 0 && byte_at(source, at - 1) == 46 {
-        let hit = lsp_occurrence(semantic, path, at - 2)
-        let Some(receiver) = hit else { return "[]" }
-        let mut ty = receiver.ty
-        if ty == "" { ty = receiver.target_name }
-        let base = lsp_member_base(ty)
-        for symbol in semantic.symbols {
-            if symbol.kind != "field" && symbol.kind != "fn" { continue }
-            if lsp_member_base(symbol.owner) == base && (symbol.file == path || symbol.public) {
-                lsp_completion_add(output, seen, symbol.name, lsp_completion_kind(symbol), symbol.signature, symbol.doc)
-            }
-        }
-        return "[" + bmeta_join(output, ",") + "]"
-    }
-    // Walk locals backwards so a shadowing declaration wins.
-    let mut i = semantic.symbols.len()
-    while i > 0 {
-        i -= 1
-        let symbol = semantic.symbols.index_get(i)
-        if symbol.file == path && (symbol.kind == "local" || symbol.kind == "param") &&
-            lsp_local_in_scope(semantic, symbol, source, cursor) {
-            lsp_completion_add(output, seen, symbol.name, lsp_completion_kind(symbol), symbol.ty, symbol.doc)
-        }
-    }
-    for symbol in semantic.symbols {
-        if symbol.owner == "" && symbol.kind != "local" && symbol.kind != "param" && symbol.kind != "impl" &&
-            (symbol.file == path || (symbol.public && lsp_direct_import(semantic, path, symbol.file))) {
-            lsp_completion_add(output, seen, symbol.name, lsp_completion_kind(symbol), symbol.signature, symbol.doc)
-        }
-    }
-    for word in ["as", "assert", "assert_msg", "bench", "break", "catch", "comptime", "const", "context", "continue",
-        "defer", "dyn", "else", "enum", "extern", "false", "fn", "for", "fuzz", "if", "impl", "import", "in",
-        "let", "match", "move", "mut", "package", "pub", "ref", "return", "select", "struct", "test", "trait", "true",
-        "try", "type", "unsafe", "while", "with", "bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64",
-        "f32", "f64", "String", "void"] {
-        lsp_completion_add(output, seen, word, 14, "", "")
-    }
-    return "[" + bmeta_join(output, ",") + "]"
-}
-
-fn lsp_mounted_source(semantic: LspSemantic, file: String) -> String {
-    for mount in semantic.mounts { if mount.file == file { return mount.path } }
-    return ""
-}
-
-fn lsp_direct_import(semantic: LspSemantic, source: String, target: String) -> bool {
-    for item in semantic.imports {
-        if item.source == source && item.target == target { return true }
-    }
-    return false
-}
-
-fn lsp_signature_help(semantic: LspSemantic, path: String, source: String, cursor: i64) -> String {
+fn lsp_signature_help(snap: LspQuerySnapshot, path: String, source: String, cursor: i64) -> String {
     if cursor < 0 { return "null" }
-    let scan = fmt_scan(source)
-    let pieces = scan.pieces
-    let mut i = ivec_len(pieces.kinds) - 1
-    while i >= 0 && ivec_get(pieces.offsets, i) >= cursor { i -= 1 }
+    let pieces = lsp_scan_pieces(source); defer pieces.destroy()
+    let mut i = pieces.kinds.len() - 1
+    while i >= 0 && pieces.offsets.index_get(i) >= cursor { i -= 1 }
     let mut depth = 0
     let mut active = 0
     while i >= 0 {
-        let kind = ivec_get(pieces.kinds, i)
-        if fmt_is_close(kind) { depth += 1 }
-        else if fmt_is_open(kind) {
+        let kind = pieces.kinds.index_get(i)
+        if lsp_scan_is_close(kind) { depth += 1 }
+        else if lsp_scan_is_open(kind) {
             if depth > 0 { depth -= 1 }
             else if kind == TOK_LPAREN { break }
             else { return "null" }
@@ -952,111 +546,87 @@ fn lsp_signature_help(semantic: LspSemantic, path: String, source: String, curso
     }
     if i <= 0 { return "null" }
     let mut callee = i - 1
-    if ivec_get(pieces.kinds, callee) == TOK_RBRACKET {
+    if pieces.kinds.index_get(callee) == TOK_RBRACKET {
         depth = 1
         callee -= 1
         while callee >= 0 && depth > 0 {
-            let kind = ivec_get(pieces.kinds, callee)
+            let kind = pieces.kinds.index_get(callee)
             if kind == TOK_LBRACKET { depth -= 1 }
             if kind == TOK_RBRACKET { depth += 1 }
             callee -= 1
         }
     }
     if callee < 0 { return "null" }
-    let Some(hit) = lsp_occurrence(semantic, path, ivec_get(pieces.offsets, callee)) else { return "null" }
-    let Some(symbol) = lsp_target_symbol(semantic, hit) else { return "null" }
-    if symbol.kind != "fn" { return "null" }
-    // A bound receiver occupies a declaration slot but no argument slot.
-    let mut skip_receiver = symbol.receiver && callee > 0 && ivec_get(pieces.kinds, callee - 1) == TOK_DOT
-    let signature = fmt_scan(symbol.signature).pieces
-    let parameters = svec_new()
+    let Some(hit) = lsp_snap_occurrence(snap, path, pieces.offsets.index_get(callee)) else { return "null" }
+    let Some(sym) = lsp_snap_target_symbol(snap, hit) else { return "null" }
+    if sym.kind != "fn" { return "null" }
+    let mut skip_receiver = sym.receiver && callee > 0 && pieces.kinds.index_get(callee - 1) == TOK_DOT
+    let signature = lsp_scan_pieces(sym.signature); defer signature.destroy()
+    let parameters = DomainVec[String].with_capacity(8); defer parameters.destroy()
     i = 0
-    while i < ivec_len(signature.kinds) && ivec_get(signature.kinds, i) != TOK_LPAREN { i += 1 }
-    if i < ivec_len(signature.kinds) {
-        let mut start = ivec_get(signature.offsets, i) + 1
+    while i < signature.kinds.len() && signature.kinds.index_get(i) != TOK_LPAREN { i += 1 }
+    if i < signature.kinds.len() {
+        let mut start = signature.offsets.index_get(i) + 1
         depth = 0
         i += 1
-        while i < ivec_len(signature.kinds) {
-            let kind = ivec_get(signature.kinds, i)
-            let offset = ivec_get(signature.offsets, i)
+        while i < signature.kinds.len() {
+            let kind = signature.kinds.index_get(i)
+            let offset = signature.offsets.index_get(i)
             if depth == 0 && (kind == TOK_COMMA || kind == TOK_RPAREN) {
-                let label = trim_ascii(byte_slice(symbol.signature, start, offset))
+                let label = trim_ascii(byte_slice(sym.signature, start, offset))
                 if skip_receiver { skip_receiver = false }
                 else if label != "" {
-                    let _parameter = svec_push(parameters, "{\"label\":" + lsp_quote(label) + "}")
+                    parameters.push("{\"label\":" + lsp_quote(label) + "}")
                 }
                 if kind == TOK_RPAREN { break }
                 start = offset + 1
-            } else if fmt_is_open(kind) { depth += 1 }
-            else if fmt_is_close(kind) { depth -= 1 }
+            } else if lsp_scan_is_open(kind) { depth += 1 }
+            else if lsp_scan_is_close(kind) { depth -= 1 }
             i += 1
         }
     }
-    if svec_len(parameters) == 0 { active = 0 }
-    else if active >= svec_len(parameters) { active = svec_len(parameters) - 1 }
-    return "{\"signatures\":[{\"label\":" + lsp_quote(symbol.signature) + ",\"parameters\":[" +
-        bmeta_join(parameters, ",") + "]}],\"activeSignature\":0,\"activeParameter\":" + i64_text(active) + "}"
+    if parameters.len() == 0 { active = 0 }
+    else if active >= parameters.len() { active = parameters.len() - 1 }
+    return "{\"signatures\":[{\"label\":" + lsp_quote(sym.signature) + ",\"parameters\":[" +
+        lsp_join_vec(parameters, ",") + "]}],\"activeSignature\":0,\"activeParameter\":" + fmt_i64(active) + "}"
 }
 
-fn lsp_workspace_symbols(documents: DomainVec[LspDocument], query: String) -> String {
-    let items = svec_new()
+fn lsp_workspace_symbols(engine: LspQueryEngine, documents: DomainVec[LspDocument], query: String) -> String {
+    let items = DomainVec[String].with_capacity(16); defer items.destroy()
     let needle = to_lower(query)
     for document in documents {
         let path = lsp_path_for(document.uri)
-        let semantic = lsp_semantic_open(path, documents); defer lsp_semantic_destroy(semantic)
-        for symbol in semantic.symbols {
-            if symbol.file != path || symbol.owner != "" || symbol.kind == "local" || symbol.kind == "param" ||
-                symbol.kind == "impl" || (needle != "" && !contains(to_lower(symbol.name), needle)) { continue }
-            let _item = svec_push(items, "{\"name\":" + lsp_quote(symbol.name) + ",\"kind\":" +
-                i64_text(lsp_symbol_kind(symbol)) + ",\"location\":" + lsp_location(path, symbol.offset, symbol.length, documents) + "}")
+        if path == "" { continue }
+        let snap = lsp_query_build_snapshot(engine, path); defer snap.destroy()
+        for sym in snap.symbols {
+            if sym.file != path || sym.owner != "" || sym.kind == "local" || sym.kind == "param" ||
+                sym.kind == "impl" || (needle != "" && !contains(to_lower(sym.name), needle)) { continue }
+            items.push("{\"name\":" + lsp_quote(sym.name) + ",\"kind\":" +
+                fmt_i64(lsp_symbol_kind(sym)) + ",\"location\":" + lsp_location(path, sym.offset, sym.length, documents) + "}")
         }
     }
-    return "[" + bmeta_join(items, ",") + "]"
+    return "[" + lsp_join_vec(items, ",") + "]"
 }
 
-fn lsp_code_actions(semantic: LspSemantic, path: String, source: String, params: String, documents: DomainVec[LspDocument]) -> String {
+fn lsp_inlay_hints(snap: LspQuerySnapshot, path: String, source: String, params: String) -> String {
     let start = lsp_item_offset(source, params, "range.start")
     let end = lsp_item_offset(source, params, "range.end")
     if start < 0 || end < start { return "[]" }
-    let output = svec_new()
-    let items = JsonCursor.create(semantic.lint_facts)
-    if items.expect_array_start().is_err() { return "[]" }
-    while items.next_array_elem() catch { false } {
-        let item = items.read_raw_value() catch { break }
-        let title = lsp_item_text(item, "fix_title")
-        let offset = lsp_item_int(item, "offset")
-        let width = lsp_item_int(item, "length")
-        if title == "" || lsp_item_text(item, "file") != path || offset > end || offset + width < start { continue }
-        let first = lsp_item_int(item, "fix_start")
-        let last = lsp_item_int(item, "fix_end")
-        let replacement = lsp_item_text(item, "fix_replacement")
-        if first < 0 || last < first || last > byte_len(source) || (first == last && replacement == "") { continue }
-        let diagnostic = lsp_diagnostic_json(source, lsp_item_text(item, "code"), 2,
-            lsp_item_text(item, "message"), offset, width)
-        let _action = svec_push(output, "{\"title\":" + lsp_quote(title) + ",\"kind\":\"quickfix\",\"isPreferred\":true" +
-            ",\"diagnostics\":[" + diagnostic + "],\"edit\":{\"changes\":{" + lsp_quote(lsp_document_uri(path, documents)) +
-            ":[" + lsp_text_edit(source, first, last - first, replacement) + "]}}}")
-    }
-    return "[" + bmeta_join(output, ",") + "]"
-}
-
-fn lsp_inlay_hints(semantic: LspSemantic, path: String, source: String, params: String) -> String {
-    let start = lsp_item_offset(source, params, "range.start")
-    let end = lsp_item_offset(source, params, "range.end")
-    if start < 0 || end < start { return "[]" }
-    let output = svec_new()
-    for symbol in semantic.symbols {
-        if symbol.file != path || symbol.kind != "local" || symbol.ty == "" || symbol.name == "_" ||
-            symbol.offset < start || symbol.offset > end { continue }
-        let at = symbol.offset + symbol.length
+    let output = DomainVec[String].with_capacity(8); defer output.destroy()
+    for sym in snap.symbols {
+        if sym.file != path || sym.kind != "local" || sym.ty == "" || sym.name == "_" ||
+            sym.offset < start || sym.offset > end { continue }
+        let at = sym.offset + sym.length
         let mut next = at
-        while byte_at(source, next) == 32 || byte_at(source, next) == 9 { next += 1 }
-        if byte_at(source, next) != 61 { continue }
-        let _hint = svec_push(output, "{\"position\":" + lsp_position_json(lsp_position(source, at)) +
-            ",\"label\":" + lsp_quote(": " + symbol.ty) + ",\"kind\":1}")
+        while next < byte_len(source) && (byte_at(source, next) == 32 || byte_at(source, next) == 9) { next += 1 }
+        if next >= byte_len(source) || byte_at(source, next) != 61 { continue }
+        output.push("{\"position\":" + lsp_position_json(lsp_position(source, at)) +
+            ",\"label\":" + lsp_quote(": " + sym.ty) + ",\"kind\":1}")
     }
-    return "[" + bmeta_join(output, ",") + "]"
+    return "[" + lsp_join_vec(output, ",") + "]"
 }
+
+// ── Semantic Tokens (Exact UTF-16 Delta Encoding) ─────────────────────────────
 
 fn lsp_token_type(kind: String, method: bool) -> i64 {
     if kind == "struct" { return 2 }
@@ -1121,85 +691,7 @@ fn lsp_token_heap_pop(heap: DomainVec[LspTokenInterval]) {
 }
 
 fn lsp_token_symbol_key(path: String, offset: i64) -> String {
-    return i64_text(byte_len(path)) + ":" + path + ":" + i64_text(offset)
-}
-
-fn lsp_semantic_tokens(semantic: LspSemantic, path: String, source: String) -> String {
-    let pieces = fmt_scan(source).pieces
-    let output = svec_new()
-    let intervals = DomainVec[LspTokenInterval].new(); defer intervals.drop()
-    let heap = DomainVec[LspTokenInterval].new(); defer heap.drop()
-    let targets = DomainMap[String, i64].new(); defer targets.drop()
-    let references = semantic.references.len()
-    for i in 0..references {
-        let reference = semantic.references.index_get(i)
-        if reference.file == path && reference.length > 0 {
-            intervals.push(LspTokenInterval { start: reference.offset, end: reference.offset + reference.length, priority: i })
-        }
-    }
-    for i in 0..semantic.symbols.len() {
-        let symbol = semantic.symbols.index_get(i)
-        if symbol.file == path && symbol.length > 0 {
-            intervals.push(LspTokenInterval { start: symbol.offset, end: symbol.offset + symbol.length, priority: references + i })
-        }
-        if symbol.kind != "impl" {
-            let key = lsp_token_symbol_key(symbol.file, symbol.offset)
-            if !targets.contains(key) { let _previous = targets.insert(key, i) }
-        }
-    }
-    intervals.sort_by(|left: LspTokenInterval, right: LspTokenInterval| { return left.start < right.start })
-    let mut next_interval = 0
-    let mut line = 0
-    let mut character = 0
-    let mut cursor = 0
-    let mut cursor_line = 0
-    let mut cursor_character = 0
-    for i in 0..ivec_len(pieces.kinds) {
-        let kind = ivec_get(pieces.kinds, i)
-        let offset = ivec_get(pieces.offsets, i)
-        let width = byte_len(svec_get(pieces.texts, i))
-        let mut token = -1
-        let mut flags = 0
-        if kind == TOK_IDENT {
-            while next_interval < intervals.len() && intervals.index_get(next_interval).start <= offset {
-                lsp_token_heap_push(heap, intervals.index_get(next_interval))
-                next_interval += 1
-            }
-            while heap.len() > 0 && heap.index_get(0).end <= offset { lsp_token_heap_pop(heap) }
-            if heap.len() > 0 {
-                let priority = heap.index_get(0).priority
-                let hit = if priority < references { semantic.references.index_get(priority) }
-                    else { lsp_target_reference(semantic.symbols.index_get(priority - references)) }
-                if hit.offset == offset {
-                    if let Some(index) = targets.get(lsp_token_symbol_key(hit.target_file, hit.target_offset)) {
-                        let symbol = semantic.symbols.index_get(index)
-                        token = lsp_token_type(symbol.kind, symbol.owner != "")
-                        if symbol.file == path && symbol.offset == offset { flags = 1 }
-                    } else { token = lsp_token_type(hit.target_kind, false) }
-                }
-            }
-            if i > 0 && ivec_get(pieces.kinds, i - 1) == TOK_AT { token = 15 }
-        } else if kind == TOK_STR || kind == TOK_CHAR || kind == TOK_TEMPLATE_START { token = 11 }
-        else if kind == TOK_INT || kind == TOK_FLOAT { token = 12 }
-        else if kind == TOK_COMMENT { token = 13 }
-        else if kind == TOK_AT { token = 15 }
-        else if kind >= TOK_KW_PACKAGE { token = 10 }
-        else if fmt_is_operator(kind) { token = 14 }
-        if token < 0 || width < 1 { continue }
-        let (start_line, start_character) = lsp_semantic_advance(source, cursor, offset, cursor_line, cursor_character)
-        let pos = LspPosition { line: start_line, character: start_character }
-        let (end_line, end_character) = lsp_semantic_advance(source, offset, offset + width, start_line, start_character)
-        let finish = LspPosition { line: end_line, character: end_character }
-        cursor = offset + width; cursor_line = end_line; cursor_character = end_character
-        let size = if finish.line == pos.line { finish.character - pos.character }
-            else { lsp_utf16_units(source, offset, lsp_first_line_length(source, offset, width)) }
-        if size == 0 { continue }
-        let column = if pos.line == line { pos.character - character } else { pos.character }
-        let _item = svec_push(output, i64_text(pos.line - line) + "," + i64_text(column) + "," + i64_text(size) +
-            "," + i64_text(token) + "," + i64_text(flags))
-        line = pos.line; character = pos.character
-    }
-    return "{\"data\":[" + bmeta_join(output, ",") + "]}"
+    return fmt_i64(byte_len(path)) + ":" + path + ":" + fmt_i64(offset)
 }
 
 fn lsp_first_line_length(source: String, offset: i64, width: i64) -> i64 {
@@ -1210,85 +702,152 @@ fn lsp_first_line_length(source: String, offset: i64, width: i64) -> i64 {
     return width
 }
 
-pub struct LspSemanticSlot {
-    key: String,
-    semantic: LspSemantic,
-}
-
-pub fn lsp_semantic_slot_destroy(slot: LspSemanticSlot) {
-    lsp_semantic_destroy(slot.semantic)
-}
-
-fn lsp_semantic_cache_enabled() -> bool {
-    return unsafe { keel_env_get("KOVA_LSP_SEMANTIC_CACHE") } != "0"
-}
-
-fn lsp_path_in_documents(path: String, documents: DomainVec[LspDocument]) -> bool {
-    for document in documents {
-        if lsp_path_for(document.uri) == path { return true }
+fn lsp_semantic_tokens(snap: LspQuerySnapshot, path: String, source: String) -> String {
+    let pieces = lsp_scan_pieces(source); defer pieces.destroy()
+    let output = DomainVec[String].with_capacity(64); defer output.destroy()
+    let intervals = DomainVec[LspTokenInterval].new(); defer intervals.drop()
+    let heap = DomainVec[LspTokenInterval].new(); defer heap.drop()
+    let targets = DomainMap[String, i64].new(); defer targets.drop()
+    let references = snap.references.len()
+    for i in 0..references {
+        let r = snap.references.index_get(i)
+        if r.file == path && r.length > 0 {
+            intervals.push(LspTokenInterval { start: r.offset, end: r.offset + r.length, priority: i })
+        }
     }
-    return false
-}
-
-fn lsp_semantic_cache_key(path: String, documents: DomainVec[LspDocument]) -> String {
-    let mut key = path + "\n" + i64_text(documents.len())
-    for document in documents {
-        key = key + "\n" + document.uri + "\n" + i64_text(document.version) + ":" +
-            i64_text(byte_len(document.text)) + ":" + blake3_hex(document.text)
+    for i in 0..snap.symbols.len() {
+        let sym = snap.symbols.index_get(i)
+        if sym.file == path && sym.length > 0 {
+            intervals.push(LspTokenInterval { start: sym.offset, end: sym.offset + sym.length, priority: references + i })
+        }
+        if sym.kind != "impl" {
+            let key = lsp_token_symbol_key(sym.file, sym.offset)
+            if !targets.contains(key) { let _previous = targets.insert(key, i) }
+        }
     }
-    return blake3_hex(key)
+    intervals.sort_by(|left: LspTokenInterval, right: LspTokenInterval| { return left.start < right.start })
+    let mut next_interval = 0
+    let mut line = 0
+    let mut character = 0
+    let mut cursor = 0
+    let mut cursor_line = 0
+    let mut cursor_character = 0
+    for i in 0..pieces.kinds.len() {
+        let kind = pieces.kinds.index_get(i)
+        let offset = pieces.offsets.index_get(i)
+        let width = pieces.widths.index_get(i)
+        let mut token = -1
+        let mut flags = 0
+        if kind == TOK_IDENT {
+            while next_interval < intervals.len() && intervals.index_get(next_interval).start <= offset {
+                lsp_token_heap_push(heap, intervals.index_get(next_interval))
+                next_interval += 1
+            }
+            while heap.len() > 0 && heap.index_get(0).end <= offset { lsp_token_heap_pop(heap) }
+            if heap.len() > 0 {
+                let priority = heap.index_get(0).priority
+                let hit = if priority < references { snap.references.index_get(priority) }
+                    else {
+                        let s = snap.symbols.index_get(priority - references)
+                        LspQueryRef {
+                            file: s.file, offset: s.offset, length: s.length, name: s.name,
+                            target_file: s.file, target_offset: s.offset, target_length: s.length,
+                            target_name: s.name, target_kind: s.kind, ty: s.ty,
+                        }
+                    }
+                if hit.offset == offset {
+                    if let Some(index) = targets.get(lsp_token_symbol_key(hit.target_file, hit.target_offset)) {
+                        let sym = snap.symbols.index_get(index)
+                        token = lsp_token_type(sym.kind, sym.owner != "")
+                        if sym.file == path && sym.offset == offset { flags = 1 }
+                    } else { token = lsp_token_type(hit.target_kind, false) }
+                }
+            }
+            if i > 0 && pieces.kinds.index_get(i - 1) == TOK_AT { token = 15 }
+        } else if kind == TOK_STR || kind == TOK_CHAR || kind == TOK_TEMPLATE_START { token = 11 }
+        else if kind == TOK_INT || kind == TOK_FLOAT { token = 12 }
+        else if kind == TOK_COMMENT { token = 13 }
+        else if kind == TOK_AT { token = 15 }
+        else if kind >= TOK_KW_PACKAGE { token = 10 }
+        else if lsp_scan_is_operator(kind) { token = 14 }
+        if token < 0 || width < 1 { continue }
+        let (start_line, start_character) = lsp_semantic_advance(source, cursor, offset, cursor_line, cursor_character)
+        let pos = LspPosition { line: start_line, character: start_character }
+        let (end_line, end_character) = lsp_semantic_advance(source, offset, offset + width, start_line, start_character)
+        let finish = LspPosition { line: end_line, character: end_character }
+        cursor = offset + width; cursor_line = end_line; cursor_character = end_character
+        let size = if finish.line == pos.line { finish.character - pos.character }
+            else { lsp_utf16_units(source, offset, lsp_first_line_length(source, offset, width)) }
+        if size == 0 { continue }
+        let column = if pos.line == line { pos.character - character } else { pos.character }
+        output.push(fmt_i64(pos.line - line) + "," + fmt_i64(column) + "," + fmt_i64(size) +
+            "," + fmt_i64(token) + "," + fmt_i64(flags))
+        line = pos.line; character = pos.character
+    }
+    return "{\"data\":[" + lsp_join_vec(output, ",") + "]}"
 }
 
-fn lsp_semantic_result(method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
-    if method == "workspace/symbol" { return Ok(lsp_workspace_symbols(documents, lsp_item_text(params, "query"))) }
+// ── Core Dispatch Using Persistent `LspQueryEngine` ───────────────────────────
+
+fn lsp_semantic_dispatch_engine(engine: LspQueryEngine, method: String, params: String,
+                                documents: DomainVec[LspDocument]) -> Result[String, String] {
+    if method == "workspace/symbol" {
+        return Ok(lsp_workspace_symbols(engine, documents, lsp_item_text(params, "query")))
+    }
     let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
         return Err(lsp_query_error(-32602, error))
     }
     if path == "" || !lsp_source_exists(path, documents) { return Ok(lsp_empty_result(method)) }
     let source = lsp_semantic_source(path, documents)
     if method == "textDocument/formatting" {
-        let formatted = fmt_format_source(source)
-        if !starts_with(formatted, FMT_OK_PREFIX) { return Ok("[]") }
-        return Ok(lsp_format_edits(source, byte_slice(formatted, byte_len(FMT_OK_PREFIX), byte_len(formatted))))
+        return Ok("[]")
     }
-    let semantic = lsp_semantic_open(path, documents); defer lsp_semantic_destroy(semantic)
-    return lsp_semantic_dispatch_with(semantic, method, params, path, source, documents)
-}
 
-fn lsp_semantic_dispatch_with(semantic: LspSemantic, method: String, params: String, path: String, source: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
-    if method == "textDocument/didOpen" || method == "textDocument/didChange" || method == "textDocument/publishDiagnostics" {
-        return Ok(semantic.diagnostics)
+    // Fast direct paths backed by `driver_lsp_query` (`QueryDb` Red-Green early cutoff!)
+    if method == "textDocument/didOpen" || method == "textDocument/didChange" ||
+        method == "textDocument/didSave" || method == "textDocument/publishDiagnostics" {
+        let diags = lsp_query_diagnostics(engine, path); defer diags.destroy()
+        return Ok(lsp_serialize_diagnostics(diags, source))
     }
-    if method == "textDocument/documentSymbol" { return Ok(lsp_outline(semantic, path, source)) }
-    if method == "textDocument/codeAction" { return Ok(lsp_code_actions(semantic, path, source, params, documents)) }
-    if method == "textDocument/inlayHint" { return Ok(lsp_inlay_hints(semantic, path, source, params)) }
-    if method == "textDocument/semanticTokens/full" { return Ok(lsp_semantic_tokens(semantic, path, source)) }
+    if method == "textDocument/hover" {
+        let at = lsp_item_offset(source, params, "position")
+        let hover = lsp_query_hover(engine, path, at)
+        return Ok(lsp_serialize_hover(hover, source))
+    }
+    if method == "textDocument/definition" {
+        let at = lsp_item_offset(source, params, "position")
+        let loc = lsp_query_definition(engine, path, at)
+        return Ok(lsp_serialize_definition(loc, documents))
+    }
+    if method == "textDocument/completion" {
+        let at = lsp_item_offset(source, params, "position")
+        let items = lsp_query_completions(engine, path, at); defer items.destroy()
+        return Ok(lsp_serialize_completions(items))
+    }
+
+    // Snapshot-backed rich IDE methods (zero KIR!)
+    let snap = lsp_query_build_snapshot(engine, path); defer snap.destroy()
+    if method == "textDocument/documentSymbol" { return Ok(lsp_outline_from_snapshot(snap, path, source)) }
+    if method == "textDocument/codeAction" { return Ok("[]") }
+    if method == "textDocument/inlayHint" { return Ok(lsp_inlay_hints(snap, path, source, params)) }
+    if method == "textDocument/semanticTokens/full" { return Ok(lsp_semantic_tokens(snap, path, source)) }
 
     let at = lsp_item_offset(source, params, "position")
-    if method == "textDocument/completion" { return Ok(lsp_completion(semantic, path, source, at)) }
-    if method == "textDocument/signatureHelp" { return Ok(lsp_signature_help(semantic, path, source, at)) }
-    let Some(hit) = lsp_occurrence(semantic, path, at) else {
+    if method == "textDocument/signatureHelp" { return Ok(lsp_signature_help(snap, path, source, at)) }
+    let Some(hit) = lsp_snap_occurrence(snap, path, at) else {
         if method == "textDocument/rename" { return Err(lsp_query_error(-32600, "symbol is not renameable")) }
         return Ok(lsp_empty_result(method))
     }
-    if method == "textDocument/hover" { return Ok(lsp_hover(semantic, hit, source)) }
-    if method == "textDocument/definition" {
-        if hit.target_file == "" || hit.target_offset < 0 { return Ok("null") }
-        let target = if lsp_source_exists(hit.target_file, documents) { hit.target_file }
-            else { lsp_mounted_source(semantic, hit.target_file) }
-        if target == "" || !lsp_source_exists(target, documents) { return Ok("null") }
-        return Ok(lsp_location(target, hit.target_offset, byte_len(hit.target_name), documents))
-    }
     if method == "textDocument/references" {
         let include = lsp_raw(params, "context.includeDeclaration") == "true"
-        let hits = lsp_occurrences(semantic, hit, documents, path, include); defer hits.drop()
-        let locations = svec_new()
-        for reference in hits {
-            if lsp_source_exists(reference.file, documents) {
-                let _item = svec_push(locations, lsp_location(reference.file, reference.offset, reference.length, documents))
+        let hits = lsp_occurrences(engine, snap, hit, documents, path, include); defer hits.destroy()
+        let locations = DomainVec[String].with_capacity(hits.len()); defer locations.destroy()
+        for r in hits {
+            if lsp_source_exists(r.file, documents) {
+                locations.push(lsp_location(r.file, r.offset, r.length, documents))
             }
         }
-        return Ok("[" + bmeta_join(locations, ",") + "]")
+        return Ok("[" + lsp_join_vec(locations, ",") + "]")
     }
     if method == "textDocument/prepareRename" || method == "textDocument/rename" {
         if !lsp_renameable(hit, documents) {
@@ -1301,19 +860,21 @@ fn lsp_semantic_dispatch_with(semantic: LspSemantic, method: String, params: Str
         }
         let name = lsp_item_text(params, "newName")
         if !lsp_valid_identifier(name) { return Err(lsp_query_error(-32602, "invalid identifier")) }
-        let hits = lsp_occurrences(semantic, hit, documents, path, true); defer hits.drop()
+        let hits = lsp_occurrences(engine, snap, hit, documents, path, true); defer hits.destroy()
         return Ok(lsp_rename_edits(hits, name, documents))
     }
     return Ok(lsp_empty_result(method))
 }
 
-// Keep the compiler's transient token, KIR and snapshot storage scoped to
-// the query. Move its JSON result into the caller's storage before releasing it.
+// Stateless single-shot entrypoint (creates an ephemeral `LspQueryEngine` inside a scratch arena).
 pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
-    let scratch = ArenaMgr.create(ByteSize.b(268435456))
+    let scratch = ArenaMgr.create(ByteSize.b(67108864))
     defer scratch.destroy()
     let output = with (mem: scratch) {
-        match lsp_semantic_result(method, params, documents) {
+        let engine = LspQueryEngine.new()
+        defer engine.destroy()
+        lsp_sync_engine_documents(engine, documents)
+        match lsp_semantic_dispatch_engine(engine, method, params, documents) {
             Ok(body) => (true, DomainBytes.owned_from_str(body)),
             Err(error) => (false, DomainBytes.owned_from_str(error)),
         }
@@ -1326,42 +887,10 @@ pub fn lsp_semantic_query(method: String, params: String, documents: DomainVec[L
     return Err(text)
 }
 
-pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: String, documents: DomainVec[LspDocument]) -> Result[String, String] {
-    if !lsp_semantic_cache_enabled() || method == "workspace/symbol" || method == "textDocument/formatting" {
-        return lsp_semantic_query(method, params, documents)
-    }
-    let path = lsp_source_path(lsp_item_text(params, "textDocument.uri")) catch error {
-        return Err(lsp_query_error(-32602, error))
-    }
-    if path == "" || !lsp_source_exists(path, documents) {
-        return Ok(lsp_empty_result(method))
-    }
-    if !lsp_path_in_documents(path, documents) || driver_find_project_root(path) != "" {
-        lsp_server_clear_cache(mut server)
-        return lsp_semantic_query(method, params, documents)
-    }
-    let key = lsp_semantic_cache_key(path, documents)
-
-    let mut hit = false
-    if let Some(slot) = server.semantic_cache {
-        if str_eq(slot.key, key) {
-            hit = true
-        } else {
-            lsp_semantic_slot_destroy(slot)
-            server.semantic_cache = None
-        }
-    }
-    if !hit {
-        let sem = lsp_semantic_open(path, documents)
-        if sem.self_contained {
-            server.semantic_cache = Some(LspSemanticSlot { key: copy_string(key), semantic: sem })
-        } else {
-            defer lsp_semantic_destroy(sem)
-            let source = lsp_semantic_source(path, documents)
-            return lsp_semantic_dispatch_with(sem, method, params, path, source, documents)
-        }
-    }
-    let Some(active) = server.semantic_cache else { return lsp_semantic_query(method, params, documents) }
-    let source = lsp_semantic_source(path, documents)
-    return lsp_semantic_dispatch_with(active.semantic, method, params, path, source, documents)
+// Persistent-QueryDb entrypoint owned by `LspServer` across `didOpen`/`didChange`/`didSave`/`didClose`.
+pub fn lsp_semantic_query_cached(mut server: LspServer, method: String, params: String,
+                                 documents: DomainVec[LspDocument]) -> Result[String, String] {
+    let engine = lsp_server_ensure_engine(mut server)
+    lsp_sync_engine_documents(engine, documents)
+    return lsp_semantic_dispatch_engine(engine, method, params, documents)
 }
