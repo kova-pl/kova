@@ -19,6 +19,7 @@ option(KOVA_STATIC_TOOLCHAIN
     OFF)
 option(KOVA_STATIC_DIST "Build with the static distribution toolchain" OFF)
 option(KOVA_RT_PURE_TYPES "Use Kova implementations of native runtime data structures" OFF)
+option(KOVA_BUILD_THIN_CLIENT "Build the zero-LLVM kova-thin daemon client executable" ON)
 if(KOVA_STATIC_DIST)
     set(KOVA_STATIC_TOOLCHAIN ON)
 endif()
@@ -2676,6 +2677,26 @@ if(UNIX OR WIN32)
         add_dependencies(kova-obsd kova)
     endif()
     install(PROGRAMS "${_keel_obsd_exe}" DESTINATION bin)
+endif()
+
+if(KOVA_BUILD_THIN_CLIENT AND CMAKE_C_COMPILER_LOADED)
+    add_executable(kova_thin runtime/native/kova_thin_client.c)
+    set_target_properties(kova_thin PROPERTIES
+        OUTPUT_NAME kova-thin
+        C_STANDARD 11
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF
+    )
+    if(MSVC)
+        target_compile_options(kova_thin PRIVATE /W3 /utf-8)
+    else()
+        target_compile_options(kova_thin PRIVATE -Wall -Wextra -Werror -Wpedantic)
+    endif()
+    if(WIN32)
+        target_compile_definitions(kova_thin PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
+        target_link_libraries(kova_thin PRIVATE ws2_32)
+    endif()
+    install(TARGETS kova_thin RUNTIME DESTINATION bin)
 endif()
 
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
