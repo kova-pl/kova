@@ -3,7 +3,7 @@
 package kova_stage1
 
 import stage1.runtime_abi
-import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND, pir_symbol}
+import stage1.pir.pir_verify_scc.{PIR_EFFECT_SUSPEND}
 
 import stage1.llvm_kir_parse.{LkpBlock, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern}
 import stage1.pir.lkp_to_pir.{
@@ -22,12 +22,18 @@ import stage1.pir.pir_validate.{pir_validate_lowered}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
-import std.internal.rt.{keel_buf_free}
+
+extern "C" fn keel_str_value_try_copy(out: *mut u8, data: *const u8, len: usize, require_backing: u32) -> bool
 
 struct LkpPirReader {
     pools: PirReadPools,
+    content_addr: i64,
+    content_len: i64,
+    str_slot: i64,
+    symbol_cache: DomainMap[u32, String],
     pod: PirPod,
     module: LkpModule,
+    synthetic_arms: DomainVec[LkpInst],
     inst_base: i64,
     inst_count: i64,
     block_base: i64,
@@ -38,28 +44,83 @@ fn lkpf_index(id: u32) -> i64 { return builtin.to[i64](id) }
 
 fn lkpf_invalid() -> String { return "invalid PIR body" }
 
-fn lkpf_content_text(pools: PirReadPools, start: i64, len: i64) -> Result[String, String] {
-    let bytes = pools.content.slice(start, start + len) catch { return Err(lkpf_invalid()) }
-    defer bytes.drop()
-    return Ok(bytes.to_str() catch { return Err(lkpf_invalid()) })
+fn lkpf_valid_utf8_no_nul(addr: i64, len: i64) -> bool {
+    let mut i = 0
+    while i < len {
+        let b0 = unsafe { ptr_load[u8](addr, i) }
+        if b0 < 128 {
+            if b0 == 0 { return false }
+            i += 1
+            continue
+        }
+        if b0 >= 0xc2 && b0 <= 0xdf {
+            if i + 1 >= len { return false }
+            let b1 = unsafe { ptr_load[u8](addr, i + 1) }
+            if (b1 & 0xc0) != 0x80 { return false }
+            i += 2
+        } else if b0 >= 0xe0 && b0 <= 0xef {
+            if i + 2 >= len { return false }
+            let b1 = unsafe { ptr_load[u8](addr, i + 1) }
+            let b2 = unsafe { ptr_load[u8](addr, i + 2) }
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 { return false }
+            if (b0 == 0xe0 && b1 < 0xa0) || (b0 == 0xed && b1 >= 0xa0) { return false }
+            i += 3
+        } else if b0 >= 0xf0 && b0 <= 0xf4 {
+            if i + 3 >= len { return false }
+            let b1 = unsafe { ptr_load[u8](addr, i + 1) }
+            let b2 = unsafe { ptr_load[u8](addr, i + 2) }
+            let b3 = unsafe { ptr_load[u8](addr, i + 3) }
+            if (b1 & 0xc0) != 0x80 || (b2 & 0xc0) != 0x80 || (b3 & 0xc0) != 0x80 { return false }
+            if (b0 == 0xf0 && b1 < 0x90) || (b0 == 0xf4 && b1 >= 0x90) { return false }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+fn lkpf_content_text_ptr(content_addr: i64, content_len: i64, str_slot: i64, start: i64, len: i64) -> Result[String, String] {
+    if start < 0 || len < 0 || start + len > content_len { return Err(lkpf_invalid()) }
+    if len == 0 { return Ok("") }
+    let base = content_addr + start
+    if !lkpf_valid_utf8_no_nul(base, len) { return Err(lkpf_invalid()) }
+    let out_ptr = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](str_slot)) }
+    let data = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](base)) }
+    if !(unsafe { keel_str_value_try_copy(out_ptr, data, builtin.lossy_to[usize](len), 0) }) {
+        return Err(lkpf_invalid())
+    }
+    return Ok(unsafe { ptr_load[String](str_slot, 0) })
+}
+
+fn lkpf_content_eq(content_addr: i64, content_len: i64, start: i64, len: i64, expected: String) -> bool {
+    let bytes = expected.as_bytes()
+    if len != bytes.len() || start < 0 || start + len > content_len { return false }
+    let a = content_addr + start
+    let b = builtin.lossy_to[i64](unsafe { builtin.addr(bytes.as_ptr()) })
+    let mut i = 0
+    while i < len {
+        if unsafe { ptr_load[u8](a, i) } != unsafe { ptr_load[u8](b, i) } { return false }
+        i += 1
+    }
+    return true
 }
 
 fn lkpf_text(reader: LkpPirReader, op: PirOperand, skip: i64) -> Result[String, String] {
-    return lkpf_content_text(reader.pools, lkpf_index(op.lo) + skip, lkpf_index(op.hi) - skip)
+    return lkpf_content_text_ptr(reader.content_addr, reader.content_len, reader.str_slot, lkpf_index(op.lo) + skip, lkpf_index(op.hi) - skip)
 }
 
 fn lkpf_string_literal(reader: LkpPirReader, literal: PirOperand) -> Result[String, String] {
-    let buffer = buf_new()
-    if buffer == 0 { return Err("cannot allocate PIR string literal") }
-    defer { unsafe { keel_buf_free(buffer) } }
     let start = lkpf_index(literal.lo)
-    for i in 0..lkpf_index(literal.hi) {
-        let byte = reader.pools.content.at(start + i) ?? 0
-        if unsafe { keel_buf_push_byte_r(buffer, builtin.to[i64](byte)) } < 0 {
-            return Err("cannot allocate PIR string literal")
-        }
+    let len = lkpf_index(literal.hi)
+    if start < 0 || len < 0 || start + len > reader.content_len { return Err(lkpf_invalid()) }
+    if len == 0 { return Ok("") }
+    let out_ptr = unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](reader.str_slot)) }
+    let data = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](reader.content_addr + start)) }
+    if !(unsafe { keel_str_value_try_copy(out_ptr, data, builtin.lossy_to[usize](len), 0) }) {
+        return Err("cannot allocate PIR string literal")
     }
-    return Ok(unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) })
+    return Ok(unsafe { ptr_load[String](reader.str_slot, 0) })
 }
 
 fn lkpf_type_index(reader: LkpPirReader, id: u32) -> Result[i64, String] {
@@ -98,7 +159,14 @@ fn lkpf_float(bits: u64, narrow: bool) -> Result[f64, String] {
 }
 
 fn lkpf_word(reader: LkpPirReader, op: PirOperand, skip: i64, width: i64) -> u64 {
-    return reader.pools.content.read_word(lkpf_index(op.lo) + skip, width)
+    let base = reader.content_addr + lkpf_index(op.lo) + skip
+    let mut value: u64 = 0
+    let mut i = 0
+    while i < width {
+        value = value | (builtin.to[u64](unsafe { ptr_load[u8](base, i) }) << builtin.bitcast[u64](i * 8))
+        i += 1
+    }
+    return value
 }
 
 fn lkpf_extra_id(reader: LkpPirReader, row: PirInst, at: i64) -> Result[u32, String] {
@@ -175,7 +243,8 @@ fn lkpf_structured_operand(reader: LkpPirReader, op: PirOperand) -> Result[LkpOp
 
 fn lkpf_read_structured_call(reader: LkpPirReader, row: PirInst, mut node: LkpInst) -> Result[LkpInst, String] {
     let count = try lkpf_ordinal(reader, row, 1)
-    if count < 0 || count > lkpf_index(row.op1) - 3 { return Err(lkpf_invalid()) }
+    let total = lkpf_index(row.op1)
+    if count < 0 || count > total - 3 { return Err(lkpf_invalid()) }
     for i in 0..count {
         node.operands.push(try lkpf_structured_operand(reader, try lkpf_extra_operand(reader, row, i + 2)))
     }
@@ -190,16 +259,25 @@ fn lkpf_read_structured_call(reader: LkpPirReader, row: PirInst, mut node: LkpIn
         })
         next += 2
     }
-    for i in next..lkpf_index(row.op1) {
+    if next < total { node.cleanups.reserve(total - next) }
+    for i in next..total {
         node.cleanups.push(try lkpf_inst_ref(reader, try lkpf_ordinal(reader, row, i)))
     }
     return Ok(node)
 }
 
+fn lkpf_symbol_text(reader: LkpPirReader, id: u32, op: PirOperand) -> Result[String, String] {
+    if let Some(cached) = reader.symbol_cache.get(id) { return Ok(cached) }
+    let text = try lkpf_text(reader, op, 0)
+    let _stored = reader.symbol_cache.insert(id, text)
+    return Ok(text)
+}
+
 fn lkpf_read_call(reader: LkpPirReader, row: PirInst, mut node: LkpInst) -> Result[LkpInst, String] {
-    let target = try lkpf_extra_operand(reader, row, 0)
+    let target_id = try lkpf_extra_id(reader, row, 0)
+    let target = lkpf_row_operand(reader, target_id)
     if target.kind == PIR_SYMBOL {
-        let name = try lkpf_text(reader, target, 0)
+        let name = try lkpf_symbol_text(reader, target_id, target)
         if lkpf_index(target.type_id) == LKP_PIR_INTRINSIC {
             node.opcode = name
             node = try lkpf_read_structured_call(reader, row, node)
@@ -253,10 +331,10 @@ fn lkpf_read_const(reader: LkpPirReader, row: PirInst, mut node: LkpInst) -> Res
 }
 
 fn lkpf_switch_arm(reader: LkpPirReader, block: LkpOperand, pattern: LkpPattern) -> LkpOperand {
-    let operands = DomainVec[LkpOperand].new()
+    let operands = DomainVec[LkpOperand].with_capacity(1)
     operands.push(block)
-    let id = reader.module.instructions.len()
-    reader.module.instructions.push(LkpInst {
+    let id = reader.inst_base + reader.inst_count + reader.synthetic_arms.len()
+    reader.synthetic_arms.push(LkpInst {
         opcode: "ARM", operands: operands, cleanups: DomainVec[i64].new(), location: LkpLocation {}, pattern: Some(pattern),
     })
     return LkpOperand { kind: "expr", index: id }
@@ -296,57 +374,99 @@ fn lkpf_read_aggregate(reader: LkpPirReader, row: PirInst, mut node: LkpInst) ->
     return Ok(node)
 }
 
-fn lkpf_read_inst(reader: LkpPirReader, row: PirInst, mut node: LkpInst) -> Result[LkpInst, String] {
-    node.type_id = try lkpf_type_index(reader, row.type_id)
-    node.location = lkpf_location(reader, row.span_id)
+fn lkpf_read_inst(reader: LkpPirReader, row: PirInst) -> Result[LkpInst, String] {
+    let type_id = try lkpf_type_index(reader, row.type_id)
+    let op_cap = if row.opcode == PIR_CALL || row.opcode == PIR_CALL_RESOLVED {
+        let n = lkpf_index(row.op1)
+        if n > 0 { n } else { 1 }
+    } else if row.opcode == PIR_CONST { 1 }
+    else if row.opcode == PIR_RETURN { if row.op0 == PIR_NONE { 0 } else { 1 } }
+    else if row.opcode == PIR_BRANCH { 3 }
+    else if row.opcode == PIR_AGGREGATE { 1 + 2 * lkpf_index(row.op1) }
+    else { 3 }
+    let operands = DomainVec[LkpOperand].with_capacity(op_cap)
+    let cleanups = DomainVec[i64].new()
+    let mut transferred = false
+    defer { if !transferred { operands.drop(); cleanups.drop() } }
+    let mut node = LkpInst {
+        opcode: "",
+        type_id: type_id,
+        location: lkpf_location(reader, row.span_id),
+        operands: operands,
+        cleanups: cleanups,
+    }
+    if row.opcode == PIR_CALL || row.opcode == PIR_CALL_RESOLVED {
+        let res = try lkpf_read_call(reader, row, node)
+        transferred = true
+        return Ok(res)
+    }
+    if row.opcode == PIR_CONST {
+        let res = try lkpf_read_const(reader, row, node)
+        transferred = true
+        return Ok(res)
+    }
+    if row.opcode == PIR_RETURN {
+        node.opcode = "RET"
+        if row.op0 != PIR_NONE { node.operands.push(try lkpf_expr_ref(reader, lkpf_row_operand(reader, row.op0))) }
+        transferred = true
+        return Ok(node)
+    }
     let binary = lkp_pir_binary_name(row.opcode)
     if binary != "" {
         node.opcode = "bin"
         node.operands.push(LkpOperand { kind: "word", text: binary })
         node.operands.push(try lkpf_expr_ref(reader, lkpf_row_operand(reader, row.op0)))
         node.operands.push(try lkpf_expr_ref(reader, lkpf_row_operand(reader, row.op1)))
-    } else if row.opcode == PIR_RETURN {
-        node.opcode = "RET"
-        if row.op0 != PIR_NONE { node.operands.push(try lkpf_expr_ref(reader, lkpf_row_operand(reader, row.op0))) }
-    } else if row.opcode == PIR_BRANCH {
+        transferred = true
+        return Ok(node)
+    }
+    if row.opcode == PIR_BRANCH {
         node.opcode = "IF"
         node.operands.push(try lkpf_expr_ref(reader, lkpf_row_operand(reader, row.op0)))
         node.operands.push(try lkpf_block_ref(reader, lkpf_index(row.op1)))
         node.operands.push(try lkpf_block_ref(reader, lkpf_index(row.op2)))
-    } else {
-        if row.opcode == PIR_CONST { return lkpf_read_const(reader, row, node) }
-        if row.opcode == PIR_CALL || row.opcode == PIR_CALL_RESOLVED { return lkpf_read_call(reader, row, node) }
-        if row.opcode == PIR_SWITCH { return lkpf_read_switch(reader, row, node) }
-        if row.opcode == PIR_AGGREGATE { return lkpf_read_aggregate(reader, row, node) }
-        return Err(lkpf_invalid())
+        transferred = true
+        return Ok(node)
     }
-    return Ok(node)
+    if row.opcode == PIR_AGGREGATE {
+        let res = try lkpf_read_aggregate(reader, row, node)
+        transferred = true
+        return Ok(res)
+    }
+    if row.opcode == PIR_SWITCH {
+        let res = try lkpf_read_switch(reader, row, node)
+        transferred = true
+        return Ok(res)
+    }
+    return Err(lkpf_invalid())
 }
 
 fn lkpf_read_block(reader: LkpPirReader, row: PirInst) -> Result[void, String] {
     if row.opcode != PIR_CALL || row.result_id != PIR_NONE { return Err(lkpf_invalid()) }
     let marker = try lkpf_extra_operand(reader, row, 0)
     if marker.kind != PIR_SYMBOL || lkpf_index(marker.type_id) != LKP_PIR_INTRINSIC ||
-        (try lkpf_text(reader, marker, 0)) != LKP_PIR_BLOCK_BODY {
+        !lkpf_content_eq(reader.content_addr, reader.content_len, lkpf_index(marker.lo), lkpf_index(marker.hi), LKP_PIR_BLOCK_BODY) {
         return Err(lkpf_invalid())
     }
     let count = try lkpf_ordinal(reader, row, 1)
-    if count < 0 || count > lkpf_index(row.op1) - 3 { return Err(lkpf_invalid()) }
-    let tail = try lkpf_ordinal(reader, row, 2)
-    let block = LkpBlock {
-        tail: if tail == -1 { -1 } else { try lkpf_inst_ref(reader, tail) },
-        instructions: DomainVec[i64].new(), cleanups: DomainVec[i64].new(),
-    }
-    reader.module.blocks.push(block)
-    for i in 0..count {
-        block.instructions.push(try lkpf_inst_ref(reader, try lkpf_ordinal(reader, row, i + 3)))
-    }
     let mut end = lkpf_index(row.op1)
-    if reader.module.blocks.len() == reader.block_base + 1 && end > count + 3 {
+    if count < 0 || count > end - 3 { return Err(lkpf_invalid()) }
+    let tail = try lkpf_ordinal(reader, row, 2)
+    if reader.module.blocks.len() == reader.block_base && end > count + 3 {
         let last = try lkpf_extra_operand(reader, row, end - 1)
         if last.kind == PIR_LITERAL && lkpf_index(last.type_id) == LKP_PIR_WORD && last.hi == 32 {
             end -= 1
         }
+    }
+    let cleanup_count = if end > count + 3 { end - (count + 3) } else { 0 }
+    let block = LkpBlock {
+        tail: if tail == -1 { -1 } else { try lkpf_inst_ref(reader, tail) },
+        instructions: DomainVec[i64].with_capacity(count),
+        cleanups: DomainVec[i64].with_capacity(cleanup_count),
+    }
+    reader.module.blocks.push(block)
+    for i in 0..count {
+        block.instructions.push(try lkpf_inst_ref(reader, try lkpf_ordinal(reader, row, i + 3)))
     }
     for i in (count + 3)..end {
         block.cleanups.push(try lkpf_inst_ref(reader, try lkpf_ordinal(reader, row, i)))
@@ -354,38 +474,52 @@ fn lkpf_read_block(reader: LkpPirReader, row: PirInst) -> Result[void, String] {
     return Ok(void)
 }
 
-fn lkpf_read_pod(mut module: LkpModule, pools: PirReadPools, pod: PirPod, function_id: i64) -> Result[void, String] {
+fn lkpf_read_pod(mut module: LkpModule, pools: PirReadPools, content_addr: i64, content_len: i64, str_slot: i64,
+                 symbol_cache: DomainMap[u32, String], pod: PirPod, function_id: i64) -> Result[void, String] {
     let start = lkpf_index(pod.insts_start)
     let end = start + lkpf_index(pod.insts_len)
-    let mut block_start = start
-    while block_start < end && pools.insts.index_get(block_start).opcode != PIR_BLOCK { block_start += 1 }
+    let mut block_start = end
+    while block_start >= start + 2 && pools.insts.index_get(block_start - 2).opcode == PIR_BLOCK {
+        block_start -= 2
+    }
     if block_start == end || (end - block_start) % 2 != 0 { return Err(lkpf_invalid()) }
+    let synthetic_arms = DomainVec[LkpInst].new()
+    let mut arms_transferred = false
+    defer {
+        if !arms_transferred {
+            for arm in synthetic_arms {
+                arm.operands.drop()
+                arm.cleanups.drop()
+            }
+        }
+        synthetic_arms.drop()
+    }
     let reader = LkpPirReader {
-        pools: pools, pod: pod, module: module,
+        pools: pools, content_addr: content_addr, content_len: content_len, str_slot: str_slot,
+        symbol_cache: symbol_cache, pod: pod, module: module,
+        synthetic_arms: synthetic_arms,
         inst_base: module.instructions.len(), inst_count: block_start - start,
         block_base: module.blocks.len(), block_count: (end - block_start) / 2,
     }
     let mut f = module.functions.index_get(function_id)
-    let owner = pir_symbol(pools, pod.symbol_id) catch { return Err("invalid PIR frame owner") }
-    if owner != f.signature.name { return Err("PIR frame owner mismatch") }
+    let Some(sym_op) = pools.operands.get(lkpf_index(pod.symbol_id)) else { return Err("invalid PIR frame owner") }
+    if sym_op.kind != PIR_SYMBOL { return Err("invalid PIR frame owner") }
+    if !lkpf_content_eq(content_addr, content_len, lkpf_index(sym_op.lo), lkpf_index(sym_op.hi), f.signature.name) {
+        return Err("PIR frame owner mismatch")
+    }
     f.pir_may_suspend = Some((pod.effect_mask & PIR_EFFECT_SUSPEND) != 0)
 
-    // Allocate the slots before reading forward references and synthetic arms.
-    for _ in 0..reader.inst_count {
-        module.instructions.push(LkpInst {
-            opcode: "", location: LkpLocation {}, operands: DomainVec[LkpOperand].new(), cleanups: DomainVec[i64].new(),
-        })
-    }
     for i in 0..reader.inst_count {
         let row = pools.insts.index_get(start + i)
         if row.result_id != PIR_NONE && lkpf_index(row.result_id) != i { return Err(lkpf_invalid()) }
-        let id = reader.inst_base + i
-        let node = lkpf_read_inst(reader, row, module.instructions.index_get(id)) catch error {
+        let node = lkpf_read_inst(reader, row) catch error {
             return Err(error + " in " + f.signature.name + " at instruction " + i64_text(i) +
                 " (opcode " + i64_text(builtin.to[i64](row.opcode)) + ")")
         }
-        module.instructions.index_set(id, node)
+        module.instructions.push(node)
     }
+    for arm in synthetic_arms { module.instructions.push(arm) }
+    arms_transferred = true
     for i in 0..reader.block_count {
         let row = pools.insts.index_get(block_start + 2 * i)
         if row.opcode != PIR_BLOCK || lkpf_index(row.op0) != i { return Err(lkpf_invalid()) }
@@ -425,14 +559,37 @@ pub fn lkp_from_pir_destroy(module: LkpModule) {
 }
 
 pub fn lkp_from_pir(abi_module: LkpModule, pir: PirModule) -> Result[LkpModule, String] {
+    let prof = unsafe { keel_env_get("KOVA_PIR_TIMINGS") } == "1"
+    let mut t = if prof { unsafe { keel_monotonic_now_ns() } } else { 0 }
     if !pir.is_publishable() { return Err("backend requires verified PIR") }
     let pools = pir.read_pools()
     // A verified producer can exceed the untrusted wire format's global word budget.
     pir_validate_lowered(pools) catch { return Err("invalid verified PIR pools") }
+    if prof {
+        let now = unsafe { keel_monotonic_now_ns() }
+        unsafe { keel_eprintln("kova pir timing sub_proj_validate us=" + i64_text((now - t) / 1000)) }
+        t = unsafe { keel_monotonic_now_ns() }
+    }
     lkp_pir_check_abi(abi_module, pools) catch { return Err("PIR ABI identity mismatch") }
+    if prof {
+        let now = unsafe { keel_monotonic_now_ns() }
+        unsafe { keel_eprintln("kova pir timing sub_proj_check_abi us=" + i64_text((now - t) / 1000)) }
+        t = unsafe { keel_monotonic_now_ns() }
+    }
+    let content_len = pools.content.len()
+    let flat_content = DomainBytes.try_with_capacity(content_len) catch { return Err("cannot allocate PIR content snapshot") }
+    defer flat_content.drop()
+    pools.content.append_to(flat_content) catch { return Err("cannot snapshot PIR content") }
+    let content_addr = if content_len == 0 { 0 } else { builtin.lossy_to[i64](unsafe { builtin.addr(flat_content.as_mut_ptr()) }) }
+    let str_scratch = DomainBytes.try_with_capacity(sizeof[String]()) catch { return Err("cannot allocate PIR string slot") }
+    defer str_scratch.drop()
+    let str_slot = builtin.lossy_to[i64](unsafe { builtin.addr(str_scratch.as_mut_ptr()) })
+    let symbol_cache = DomainMap[u32, String].with_capacity(pools.pods.len() + 64)
+    defer symbol_cache.drop()
+
     let mut module = abi_module
     module.instructions = DomainVec[LkpInst].with_capacity(pools.insts.len())
-    module.blocks = DomainVec[LkpBlock].with_capacity(pools.pods.len())
+    module.blocks = DomainVec[LkpBlock].with_capacity(pools.pods.len() * 2)
     module.functions = abi_module.functions.clone()
     module.files = DomainMap[i64, String].with_capacity(pools.files.len())
     let mut transferred = false
@@ -440,14 +597,18 @@ pub fn lkp_from_pir(abi_module: LkpModule, pir: PirModule) -> Result[LkpModule, 
 
     for i in 0..pools.files.len() {
         let file = pools.files.index_get(i)
-        let _stored = module.files.insert(i, try lkpf_content_text(pools, lkpf_index(file.start), lkpf_index(file.len)))
+        let _stored = module.files.insert(i, try lkpf_content_text_ptr(content_addr, content_len, str_slot, lkpf_index(file.start), lkpf_index(file.len)))
     }
     let mut next = 0
     for i in 0..module.functions.len() {
         if module.functions.index_get(i).body >= 0 {
-            try lkpf_read_pod(module, pools, pools.pods.index_get(next), i)
+            try lkpf_read_pod(module, pools, content_addr, content_len, str_slot, symbol_cache, pools.pods.index_get(next), i)
             next += 1
         }
+    }
+    if prof {
+        let now = unsafe { keel_monotonic_now_ns() }
+        unsafe { keel_eprintln("kova pir timing sub_proj_read_pods us=" + i64_text((now - t) / 1000)) }
     }
     module.requires_pir_decisions = true
     transferred = true
