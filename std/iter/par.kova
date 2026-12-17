@@ -2,10 +2,12 @@
 
 package std.iter.par
 
-import std.mem.{ByteSize, ArenaMgr, __alloc_state, __current_arena, __free_state}
+import std.mem.{ByteSize, ArenaMgr, __current_arena}
 import std.task.{SpawnErr, TaskMgr, __scope_workers, is_canceled}
+import std.task.native.{work_queue, work_destroy, work_next, work_cancel}
 
-extern "C" fn keel_atomic_i64_fetch_add(address: i64, delta: i64, order: i32) -> i64
+extern "C" fn keel_coro_pin_freeze() -> void
+extern "C" fn keel_coro_unpin_freeze() -> void
 
 @experimental(reason: "Parallel iteration interfaces may change")
 pub struct ParOptions {
@@ -22,7 +24,7 @@ pub enum ParErr {
     Spawn(SpawnErr),
 }
 
-fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) -> void) -> Result[void, ParErr] {
+fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) -> bool) -> Result[void, ParErr] {
     if options.chunk_size <= 0 || options.workers <= 0 || options.scratch_bytes <= 0 {
         return Err(ParErr.InvalidOptions)
     }
@@ -32,24 +34,31 @@ fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) ->
     let scratch_bytes = options.scratch_bytes
     let count = 1 + (length - 1) / chunk_size
     let workers = if options.workers < count { options.workers } else { count }
-    let next = __alloc_state(sizeof[i64]())
-    if next == 0 { return Err(ParErr.Spawn(SpawnErr.Overloaded)) }
-    defer __free_state(next)
-    unsafe { ptr_store[i64](next, 0, 0) }
+    let queue = work_queue(count)
+    if queue == 0 { return Err(ParErr.Spawn(SpawnErr.Overloaded)) }
+    let destroy = work_destroy()
+    defer { unsafe { destroy(queue) } }
 
     let manager = TaskMgr.isolated(workers, 0)
     defer manager.destroy()
     __scope_workers(manager, workers, |children| {
+        let next = work_next()
         while !is_canceled() {
             // The atomic ticket gives one worker exclusive access to each chunk.
-            let index = unsafe { keel_atomic_i64_fetch_add(next, 1, 0) }
-            if index < 0 || index >= count { return }
+            let index = unsafe { next(queue) }
+            if index < 0 { return }
             let start = index * chunk_size
             let remaining = length - start
             let end = start + (if chunk_size < remaining { chunk_size } else { remaining })
             let scratch = ArenaMgr.create(ByteSize.b(builtin.lossy_to[u64](scratch_bytes)))
             defer scratch.destroy()
-            visit(start, end, scratch)
+            if !visit(start, end, scratch) {
+                // A transform returned a business error. Drain claimed work
+                // before the caller inspects the ordered result slots.
+                let stop = work_cancel()
+                unsafe { stop(queue) }
+                return
+            }
         }
         children.cancel()
     }) catch error { return Err(ParErr.Spawn(error)) }
@@ -61,18 +70,22 @@ fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) ->
 // Elements must be evacuable. Shared state captured by the callback requires
 // synchronization and must have a lifetime independent of its scratch.
 @experimental(reason: "Parallel iteration interfaces may change")
-pub fn par_for_each_chunk[T](items: []mut T, options: ParOptions, visit: @no_suspend fn([]mut T) -> void) -> Result[void, ParErr] {
+pub fn par_for_each_chunk[T: Send](items: []mut T, options: ParOptions, visit: @no_suspend fn([]mut T) -> void) -> Result[void, ParErr] {
+    unsafe { keel_coro_pin_freeze() }
+    defer { unsafe { keel_coro_unpin_freeze() } }
     let destination = __current_arena()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(items.as_ptr())) }
     return run_chunks(items.len(), options, |start, end, scratch| {
         with (mem: destination) {
             with (mem: scratch) {
-                let chunk = items[start..end]
+                let chunk = exclusive_chunk[T](address, start, end)
                 visit(chunk)
                 for index in 0..chunk.len() {
                     write_element[T](chunk, index, scratch.evacuate(chunk[index]))
                 }
             }
         }
+        return true
     })
 }
 
@@ -80,18 +93,20 @@ fn overlap[T, U](source: []T, output: []mut U) -> Result[bool, ParErr] {
     let source_bytes = builtin.lossy_to[usize](source.len()) * builtin.lossy_to[usize](sizeof[T]())
     let output_bytes = builtin.lossy_to[usize](output.len()) * builtin.lossy_to[usize](sizeof[U]())
     if source_bytes == 0 || output_bytes == 0 { return Ok(false) }
-    let slot = __alloc_state(sizeof[[]T]())
-    if slot == 0 { return Err(ParErr.Spawn(SpawnErr.Overloaded)) }
-    defer __free_state(slot)
-    // A native slice starts with its data pointer, followed by its length.
-    let (source_start, output_start) = unsafe {
-        ptr_store[[]T](slot, 0, source)
-        let src = ptr_load[usize](slot, 0)
-        ptr_store[[]mut U](slot, 0, output)
-        (src, ptr_load[usize](slot, 0))
-    }
+    let source_start = unsafe { builtin.addr(source.as_ptr()) }
+    let output_start = unsafe { builtin.addr(output.as_ptr()) }
     if source_start <= output_start { return Ok(output_start - source_start < source_bytes) }
     return Ok(source_start - output_start < output_bytes)
+}
+
+// Only call with a unique ticket from run_chunks. The owner pins the
+// initialized slice until join. Construct only that ticket's disjoint view
+// so no worker gets a handle to the entire mutable output.
+fn exclusive_chunk[T](address: i64, start: i64, end: i64) -> []mut T {
+    let words: [2]usize = [builtin.lossy_to[usize](address + start * sizeof[T]()), builtin.lossy_to[usize](end - start)]
+    let header = words[0..2]
+    let storage = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
+    return unsafe { ptr_load[[]mut T](storage, 0) }
 }
 
 // The destination arena belongs to the caller and survives the lexical join.
@@ -103,17 +118,22 @@ fn write_element[U](output: []mut U, index: i64, value: U) {
 // The worker borrows both slices across each non-suspending transform.
 // Each result must be evacuable into the caller's active arena.
 @experimental(reason: "Parallel iteration interfaces may change")
-pub fn par_map_into[T, U](source: []T, output: []mut U, options: ParOptions,
+pub fn par_map_into[T: Sync, U: Send](source: []T, output: []mut U, options: ParOptions,
     transform: @no_suspend fn(T) -> U) -> Result[void, ParErr] {
+    unsafe { keel_coro_pin_freeze() }
+    defer { unsafe { keel_coro_unpin_freeze() } }
     if source.len() != output.len() { return Err(ParErr.LengthMismatch) }
     if try overlap[T, U](source, output) { return Err(ParErr.Overlap) }
     let destination = __current_arena()
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(output.as_ptr())) }
     return run_chunks(source.len(), options, |start, end, scratch| {
         with (mem: destination) {
+            let chunk = exclusive_chunk[U](address, start, end)
             for index in start..end {
                 let value = with (mem: scratch) { scratch.evacuate(transform(source[index])) }
-                write_element[U](output, index, value)
+                write_element[U](chunk, index - start, value)
             }
         }
+        return true
     })
 }
