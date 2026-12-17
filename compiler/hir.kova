@@ -136,6 +136,7 @@ const HIR_TY_I128: i64 = 33
 const HIR_TY_U128: i64 = 34
 const HIR_TY_ARRAY: i64 = 35
 const HIR_TY_FN_PTR: i64 = 36
+const HIR_TY_FIELD_PROJECTION: i64 = 37
 
 const HIR_REF_NONE: i64 = 0
 const HIR_REF_MUT: i64 = 1
@@ -227,6 +228,7 @@ const HIR_EXPR_EVACUATE: i64 = 19
 const HIR_EXPR_CLOSURE: i64 = 20
 const HIR_EXPR_TRY: i64 = 21
 const HIR_EXPR_CAST: i64 = 22
+const HIR_EXPR_FIELD_PROJECTION: i64 = 23
 
 // Resolved intrinsics and effects are supplied by the frontend, including
 // effects of an indirect call. Ordinary methods named destroy/collect do
@@ -507,11 +509,66 @@ fn hir_place_root(hir: HirModule, id: HirExprId) -> HirBindingId {
         if expr.kind == HIR_EXPR_VAR {
             return expr.binding
         }
-        if expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX {
+        if expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX || expr.kind == HIR_EXPR_FIELD_PROJECTION {
             return hir_place_root(hir, expr.operand)
         }
     }
     return HirBindingId { slot: -1 }
+}
+
+// M14.8–M14.9: Typed field projection provenance metadata in HIR.
+struct HirFieldProjection {
+    root_type: HirTypeId,
+    leaf_type: HirTypeId,
+    path_id: u64,
+    path: String,
+    depth: i64,
+    is_pub: bool,
+    is_mut: bool,
+    is_unique: bool,
+    ref_mode: i64 = HIR_REF_NONE,
+}
+
+fn hir_field_projection_compose_ref(outer_mode: i64, inner_mode: i64) -> i64 {
+    if outer_mode == HIR_REF_NONE { return inner_mode }
+    if inner_mode == HIR_REF_NONE { return outer_mode }
+    if outer_mode == HIR_REF_TEMP_RO || inner_mode == HIR_REF_TEMP_RO { return HIR_REF_TEMP_RO }
+    if outer_mode == HIR_REF_ANY || inner_mode == HIR_REF_ANY { return HIR_REF_ANY }
+    if outer_mode == HIR_REF_FROZEN && inner_mode == HIR_REF_MUT { return HIR_REF_FROZEN }
+    return inner_mode
+}
+
+fn hir_field_projection_compose(outer: HirFieldProjection, inner: HirFieldProjection,
+                                combined_path_id: u64) -> Option[HirFieldProjection] {
+    if outer.leaf_type.slot != inner.root_type.slot {
+        return None
+    }
+    let mode = hir_field_projection_compose_ref(outer.ref_mode, inner.ref_mode)
+    let writable = outer.is_mut && inner.is_mut &&
+        mode != HIR_REF_FROZEN && mode != HIR_REF_ANY && mode != HIR_REF_TEMP_RO
+    return Some(HirFieldProjection {
+        root_type: outer.root_type,
+        leaf_type: inner.leaf_type,
+        path_id: combined_path_id,
+        path: outer.path + "." + inner.path,
+        depth: outer.depth + inner.depth,
+        is_pub: outer.is_pub && inner.is_pub,
+        is_mut: writable,
+        is_unique: inner.is_unique,
+        ref_mode: mode,
+    })
+}
+
+fn hir_place_projection_depth(hir: HirModule, id: HirExprId) -> i64 {
+    if id.slot < 0 { return 0 }
+    let expr = hir.exprs.index_get(id.slot)
+    if expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_FIELD_PROJECTION {
+        return 1 + hir_place_projection_depth(hir, expr.operand)
+    }
+    if expr.kind == HIR_EXPR_INDEX {
+        return hir_place_projection_depth(hir, expr.operand)
+    }
+    return 0
 }
 
 fn hir_is_linear(ty: HirType) -> bool {

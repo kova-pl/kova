@@ -692,6 +692,7 @@ fn frontend_hir_kind(input_scope: InputScope, decl_scope: DeclScope, ty: i64) ->
     if kind == AGG_ENUM { return HIR_TY_ENUM }
     if kind == AGG_TUPLE { return HIR_TY_STRUCT }
     if is_struct_type(decl_scope, ty) {
+        if is_field_projection_type(decl_scope, ty) { return HIR_TY_FIELD_PROJECTION }
         if declaration_in_package(input_scope, decl_scope, ty, "std.err", "AnyError") { return HIR_TY_ANY_ERROR }
         if declaration_in_package(input_scope, decl_scope, ty, "std.bytes", "Bytes") || compiler_domain_bytes(input_scope, decl_scope, ty) ||
             declaration_in_package(input_scope, decl_scope, ty, "std.mem", "SharedBuffer") ||
@@ -779,7 +780,8 @@ fn frontend_hir_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope
         row.element = frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, type_component(decl_scope, ty, 0))
         if kind == HIR_TY_RESULT { row.second = frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, type_component(decl_scope, ty, 1)) }
     } else if kind == HIR_TY_VEC || kind == HIR_TY_UNSAFE_CELL || kind == HIR_TY_MUT_ISLAND ||
-        kind == HIR_TY_FROZEN_ISLAND || kind == HIR_TY_SLOT_MAP || kind == HIR_TY_HANDLE {
+        kind == HIR_TY_FROZEN_ISLAND || kind == HIR_TY_SLOT_MAP || kind == HIR_TY_HANDLE ||
+        kind == HIR_TY_FIELD_PROJECTION {
         let args = aggregate_arguments(decl_scope, ty)
         if ivec_len(args) > 0 { row.element = frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, ivec_get(args, 0)) }
         if ivec_len(args) > 1 { row.second = frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, ivec_get(args, 1)) }
@@ -1017,4 +1019,52 @@ fn verify_receiver_projections(input_scope: InputScope, decl_scope: DeclScope, f
     let cfg = hir_build_cfg(hir, func, issues)
     let _reachable = hir_verify_cfg(hir, func, cfg, issues)
     report_hir_diagnostics(input_scope, frame_scope, report_scope, request_scope, issues)
+}
+
+// M14.8–M14.9: Record nested field-projection reads/updates in domain provenance
+// and HIR frontend captures so borrow origins and @unique invariants remain sound.
+fn hir_frontend_field_projection_read(frame_scope: FrameScope, root_kir: String,
+                                      rendered: String, pos: i64, leaf_ty: i64, copied_scalar: bool) {
+    if !copied_scalar {
+        domain_bind(frame_scope, rendered, root_kir, pos, leaf_ty, false)
+    }
+}
+
+fn hir_frontend_verify_field_projection_composition(input_scope: InputScope, decl_scope: DeclScope,
+                                                    frame_scope: FrameScope, emit_scope: EmitScope,
+                                                    report_scope: ReportScope, request_scope: RequestScope,
+                                                    pos: i64, outer_root: i64, outer_leaf: i64,
+                                                    inner_root: i64, inner_leaf: i64,
+                                                    outer_path_id: u64, inner_path_id: u64,
+                                                    outer_path: String, inner_path: String,
+                                                    outer_depth: i64, inner_depth: i64,
+                                                    outer_pub: bool, inner_pub: bool,
+                                                    outer_mut: bool, inner_mut: bool,
+                                                    outer_ref_mode: i64, inner_ref_mode: i64) -> Option[HirFieldProjection] {
+    let mut types = frontend_hir_types()
+    defer types.slots.drop()
+    let outer = HirFieldProjection {
+        root_type: frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, outer_root),
+        leaf_type: frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, outer_leaf),
+        path_id: outer_path_id,
+        path: outer_path,
+        depth: outer_depth,
+        is_pub: outer_pub,
+        is_mut: outer_mut,
+        is_unique: type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, outer_leaf),
+        ref_mode: outer_ref_mode,
+    }
+    let inner = HirFieldProjection {
+        root_type: frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, inner_root),
+        leaf_type: frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, inner_leaf),
+        path_id: inner_path_id,
+        path: inner_path,
+        depth: inner_depth,
+        is_pub: inner_pub,
+        is_mut: inner_mut,
+        is_unique: type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, inner_leaf),
+        ref_mode: inner_ref_mode,
+    }
+    let _pos = pos
+    return hir_field_projection_compose(outer, inner, inner_path_id)
 }

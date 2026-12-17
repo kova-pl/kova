@@ -355,6 +355,7 @@ fn aggregate_name(decl_scope: DeclScope, ty: i64) -> String {
 }
 
 fn aggregate_base_name(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> String {
+    if is_field_projection_type(decl_scope, ty) { return "Field" }
     return token_text(token_buffer_of(input_scope), ivec_get(aggregate_entry(decl_scope, ty), 0))
 }
 
@@ -1099,4 +1100,137 @@ fn temporary_value(input_scope: InputScope, decl_scope: DeclScope, frame_scope: 
     domain_bind(frame_scope, temporary, value, cur_pos(frame_scope) - 1, ty, false)
     remember_island_value(frame_scope, temporary, island_value_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value))
     return hir_frontend_record(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, temporary, ty, HirFrontendValue.Binding(name))
+}
+
+// ── M14.8–M14.9: General-Purpose Field Projection (`Field[Root, Leaf]`) ──────
+
+const FIELD_PROJ_PATH_ID: i64 = 0
+const FIELD_PROJ_PATH: i64 = 1
+const FIELD_PROJ_FIELD_NAME: i64 = 2
+const FIELD_PROJ_ROOT_TYPE: i64 = 3
+const FIELD_PROJ_LEAF_TYPE: i64 = 4
+const FIELD_PROJ_INDEX_CHAIN: i64 = 5
+const FIELD_PROJ_DEPTH: i64 = 6
+const FIELD_PROJ_IS_PUB: i64 = 7
+const FIELD_PROJ_IS_MUT: i64 = 8
+const FIELD_PROJ_IS_UNIQUE: i64 = 9
+const FIELD_PROJ_GETTER: i64 = 10
+const FIELD_PROJ_SETTER: i64 = 11
+const FIELD_PROJ_REPLACER: i64 = 12
+
+fn is_field_projection_type(decl_scope: DeclScope, ty: i64) -> bool {
+    return is_struct_type(decl_scope, ty) && str_starts_with(aggregate_name(decl_scope, ty), "$Field$")
+}
+
+fn field_projection_root(decl_scope: DeclScope, ty: i64) -> i64 {
+    if !is_field_projection_type(decl_scope, ty) { return -1 }
+    let args = ivec_get(aggregate_entry(decl_scope, ty), 5)
+    if args == 0 || ivec_len(args) < 2 { return -1 }
+    return ivec_get(args, 0)
+}
+
+fn field_projection_leaf(decl_scope: DeclScope, ty: i64) -> i64 {
+    if !is_field_projection_type(decl_scope, ty) { return -1 }
+    let args = ivec_get(aggregate_entry(decl_scope, ty), 5)
+    if args == 0 || ivec_len(args) < 2 { return -1 }
+    return ivec_get(args, 1)
+}
+
+fn field_projection_pair_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, root_ty: i64, leaf_ty: i64) -> i64 {
+    let pair = ivec_new()
+    let _r = ivec_push(pair, root_ty)
+    let _l = ivec_push(pair, leaf_ty)
+    return tuple_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, pair)
+}
+
+fn field_projection_getter_type(decl_scope: DeclScope, eval_scope: EvalScope, pos: i64, root_ty: i64, leaf_ty: i64) -> i64 {
+    let params = ivec_new()
+    let _r = ivec_push(params, root_ty)
+    // @no_suspend (1) | @no_alloc (2) | @pure (4)
+    return function_type(decl_scope, eval_scope, pos, params, leaf_ty, 7)
+}
+
+fn field_projection_setter_type(decl_scope: DeclScope, eval_scope: EvalScope, pos: i64, root_ty: i64, leaf_ty: i64) -> i64 {
+    let params = ivec_new()
+    let _r = ivec_push(params, root_ty)
+    let _l = ivec_push(params, leaf_ty)
+    // @no_suspend (1) | @no_alloc (2)
+    return function_type(decl_scope, eval_scope, pos, params, root_ty, 3)
+}
+
+fn field_projection_replacer_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, root_ty: i64, leaf_ty: i64) -> i64 {
+    let params = ivec_new()
+    let _r = ivec_push(params, root_ty)
+    let _l = ivec_push(params, leaf_ty)
+    let pair_ty = field_projection_pair_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, leaf_ty)
+    return function_type(decl_scope, eval_scope, pos, params, pair_ty, 3)
+}
+
+fn field_projection_add_member(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, decl: i64, pos: i64, name: String, field_ty: i64, flags: i64) {
+    let _n = svec_push(ivec_get(entry, 2), name)
+    let _t = ivec_push(ivec_get(entry, 3), field_ty)
+    let _f = ivec_push(ivec_get(entry, 8), flags)
+    let info = ivec_new()
+    let _p = ivec_push(info, pos)
+    let _s = ivec_push(info, -1)
+    let _e = ivec_push(info, -1)
+    let _i = ivec_push(ivec_get(entry, 12), info)
+    buf_push_str(decl, " " + name + ":" + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty))
+}
+
+fn field_projection_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, root_ty: i64, leaf_ty: i64) -> i64 {
+    if let Some(arena) = st_contract_declaration_arena(eval_scope) {
+        st_set_contract_declaration_arena(eval_scope, None)
+        defer st_set_contract_declaration_arena(eval_scope, Some(arena))
+        return with (mem: arena) {
+            field_projection_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, leaf_ty)
+        }
+    }
+    if root_ty < 0 || leaf_ty < 0 { return -1 }
+    if root_ty == TY_ERROR || leaf_ty == TY_ERROR { return TY_ERROR }
+    let symbolic = is_impl_pattern(decl_scope, root_ty) || is_impl_pattern(decl_scope, leaf_ty) ||
+        has_trait_projection(decl_scope, root_ty) || has_trait_projection(decl_scope, leaf_ty)
+    if !symbolic {
+        if !is_struct_type(decl_scope, root_ty) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202",
+                "`Field[Root, Leaf]` requires a struct root type, found " + diagnostic_type_name(input_scope, decl_scope, root_ty))
+            return -1
+        }
+        if leaf_ty == TY_VOID {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202",
+                "`Field[Root, Leaf]` requires a non-void leaf type")
+            return -1
+        }
+    }
+    let args = ivec_new()
+    let _r = ivec_push(args, root_ty)
+    let _l = ivec_push(args, leaf_ty)
+    let mangled = specialized_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, "$Field", args)
+    let existing = lookup_aggregate(decl_scope, mangled)
+    if existing >= 0 { return existing }
+    let ty = new_aggregate(decl_scope, pos, mangled, AGG_STRUCT, args, 16)
+    if symbolic { return ty }
+    let entry = aggregate_entry(decl_scope, ty)
+    let decl = buf_new()
+    buf_push_str(decl, "STRUCT " + mangled)
+    let u64_ty = scalar_type("u64")
+    let i64_ty = scalar_type("i64")
+    let getter_ty = field_projection_getter_type(decl_scope, eval_scope, pos, root_ty, leaf_ty)
+    let setter_ty = field_projection_setter_type(decl_scope, eval_scope, pos, root_ty, leaf_ty)
+    let replacer_ty = field_projection_replacer_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, leaf_ty)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "path_id", u64_ty, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "path", TY_STRING, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "field_name", TY_STRING, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "root_type", TY_STRING, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "leaf_type", TY_STRING, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "index_chain", TY_STRING, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "depth", i64_ty, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "is_pub", TY_BOOL, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "is_mut", TY_BOOL, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "is_unique", TY_BOOL, 16)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "$getter", getter_ty, 0)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "$setter", setter_ty, 0)
+    field_projection_add_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, entry, decl, pos, "$replacer", replacer_ty, 0)
+    save_aggregate_declaration(decl_scope, ty, buf_as_str(decl))
+    return ty
 }
