@@ -21,7 +21,8 @@ import stage1.kova_hir_model.{
     TypedHir,
     HIR_CAP_MOVE, HIR_CAP_BORROW_MUT,
     HIR_INVOKE_SHARED, HIR_INVOKE_EXCLUSIVE, HIR_INVOKE_ONCE,
-    HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EFLAG_POLY_WITNESS, HIR_EFLAG_TRAIT_METHOD,
+    HIR_EXPR_CALL, HIR_EXPR_INDIRECT_CALL, HIR_EXPR_METHOD_CALL,
+    HIR_EFLAG_DYN_SYNC, HIR_EFLAG_POLY_WITNESS, HIR_EFLAG_TRAIT_METHOD,
     HIR_STMT_FOR,
     HIR_EFF_NO_SUSPEND, HIR_EFF_MAY_SUSPEND, HIR_EFF_EFFECTS_OF,
 }
@@ -39,6 +40,7 @@ import std.testing.{TestDomain}
 import std.text.{contains}
 
 extern "C" fn keel_eprintln(s: String)
+extern "C" fn keel_read_file(path: String) -> String
 
 fn assert_no_hir_errors(hir: TypedHir, label: String) {
     if hir.error_count() > 0 {
@@ -788,5 +790,98 @@ fn test_m22_a2_hir_gaps_a4_to_a9() {
     }
     assert_msg(found_unb_call, "ArenaMgr.unbounded() call must have 0 args")
     assert_msg(found_box_new, "Boxed[i64].new(42) must monomorphize to Boxed.new$m$i64 with 1 arg")
+}
+
+// ── 11. M23 Track 3: Pillar 4 FFI Guard (E0976/E0977/E0973), `@effects_of` Mono, `dyn Trait` `@no_suspend` ─
+
+@test("11. M23 Track 3: Pillar 4 extern C FFI E0976/E0977, @effects_of sync/susp mono & dyn Trait @no_suspend")
+fn test_m23_pillar3_and_pillar4_hir() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // A. Pillar 4 negative conformance file: all 3 cases must emit E0976
+    let neg_ffi_src = unsafe { keel_read_file("tests/stage1_conformance/m23_neg_extern_c_suspend_cb.kova") }
+    assert_msg(neg_ffi_src != "", "must load m23_neg_extern_c_suspend_cb.kova")
+    let hir_ffi = lower_source_to_hir(neg_ffi_src, "m23_neg_extern_c_suspend_cb.kova", 40, empty_exp, HirTargetLayout.host_default())
+    defer hir_ffi.destroy()
+    assert_eq(hir_ffi.diags.count_code("E0976"), 3)
+
+    // B. Pillar 4 capturing closure -> E0977, escaping @effects_of to extern "C" -> E0973,
+    //    @export raw suspending callback signature -> E0976, AND @no_suspend extern "C" callback -> OK!
+    let ffi_edge_src = "package m23.ffi_edges\n" +
+        "extern \"C\" fn c_hook(cb: extern \"C\" fn(i64) -> i64) -> void\n" +
+        "@no_suspend\n" +
+        "fn ok_cb(x: i64) -> i64 { return x + 1 }\n" +
+        "fn capture_bad(k: i64) -> void {\n" +
+        "    c_hook(|x: i64| -> i64 { return x + k })\n" +
+        "}\n" +
+        "@effects_of(cb)\n" +
+        "fn escape_bad(cb: fn(i64) -> i64) -> void {\n" +
+        "    c_hook(cb)\n" +
+        "}\n" +
+        "@export(\"bad_c_api\")\n" +
+        "fn bad_export(cb: fn(i64) -> i64) -> i64 { return cb(1) }\n" +
+        "@no_suspend\n" +
+        "fn good_ffi() -> void {\n" +
+        "    c_hook(ok_cb)\n" +
+        "    c_hook(|x: i64| -> i64 { return x * 3 })\n" +
+        "}\n"
+    let hir_edge = lower_source_to_hir(ffi_edge_src, "ffi_edges.kova", 41, empty_exp, HirTargetLayout.host_default())
+    defer hir_edge.destroy()
+    assert_msg(hir_edge.diags.has_code("E0977"), "capturing closure to extern C must emit E0977")
+    assert_msg(hir_edge.diags.has_code("E0973"), "escaping @effects_of callback to extern C must emit E0973")
+    assert_msg(hir_edge.diags.has_code("E0976"), "@export raw suspending callback param must emit E0976")
+
+    // C. `@effects_of` sync-vs-suspend monomorphization (`m23_pos_effects_of_mono.kova`)
+    let eff_src = unsafe { keel_read_file("tests/stage1_conformance/m23_pos_effects_of_mono.kova") }
+    assert_msg(eff_src != "", "must load m23_pos_effects_of_mono.kova")
+    let hir_eff = lower_source_to_hir(eff_src, "m23_pos_effects_of_mono.kova", 42, empty_exp, HirTargetLayout.host_default())
+    defer hir_eff.destroy()
+    assert_no_hir_errors(hir_eff, "m23_pos_effects_of_mono")
+    let sync_spec_id = hir_eff.find_func_by_name("apply_twice$eff_sync")
+    let susp_spec_id = hir_eff.find_func_by_name("apply_twice$eff_susp_1")
+    assert_msg(sync_spec_id != HIR_NONE, "expected apply_twice$eff_sync specialization")
+    assert_msg(susp_spec_id != HIR_NONE, "expected apply_twice$eff_susp_1 specialization")
+    let sync_spec = hir_eff.funcs.index_get(hir_i64(sync_spec_id))
+    let susp_spec = hir_eff.funcs.index_get(hir_i64(susp_spec_id))
+    assert_msg((sync_spec.effect_flags & HIR_EFF_NO_SUSPEND) != 0 && (sync_spec.effect_flags & HIR_EFF_MAY_SUSPEND) == 0,
+        "apply_twice$eff_sync must be @no_suspend")
+    assert_msg((susp_spec.effect_flags & HIR_EFF_MAY_SUSPEND) != 0,
+        "apply_twice$eff_susp_1 must be may_suspend")
+    let sync_caller_f = hir_eff.funcs.index_get(hir_i64(hir_eff.find_func_by_name("sync_caller")))
+    let coro_caller_f = hir_eff.funcs.index_get(hir_i64(hir_eff.find_func_by_name("coro_caller")))
+    assert_msg((sync_caller_f.effect_flags & HIR_EFF_MAY_SUSPEND) == 0, "sync_caller must NOT inherit may_suspend")
+    assert_msg((coro_caller_f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0, "coro_caller must inherit may_suspend")
+    let mut found_dyn_sync_invoke = false
+    let mut ei2: i64 = 0
+    while ei2 < hir_eff.exprs.len() {
+        let ex = hir_eff.exprs.index_get(ei2)
+        if ex.kind == HIR_EXPR_INDIRECT_CALL && (ex.flags & HIR_EFLAG_DYN_SYNC) != 0 {
+            found_dyn_sync_invoke = true
+        }
+        ei2 += 1
+    }
+    assert_msg(found_dyn_sync_invoke, "apply_twice$eff_sync must stamp HIR_EFLAG_DYN_SYNC on sync callback invoke")
+
+    // D. `dyn Trait` `@no_suspend` enforcement (`core_i40_neg_dyn_no_suspend.kova` & `core_i6_neg_no_suspend.kova`)
+    let i40_src = unsafe { keel_read_file("tests/stage1_conformance/core_i40_neg_dyn_no_suspend.kova") }
+    let hir_i40 = lower_source_to_hir(i40_src, "core_i40_neg_dyn_no_suspend.kova", 43, empty_exp, HirTargetLayout.host_default())
+    defer hir_i40.destroy()
+    assert_msg(hir_i40.diags.has_code("E0971"), "core_i40_neg_dyn_no_suspend must emit E0971")
+
+    let i6_src = unsafe { keel_read_file("tests/stage1_conformance/core_i6_neg_no_suspend.kova") }
+    let hir_i6 = lower_source_to_hir(i6_src, "core_i6_neg_no_suspend.kova", 44, empty_exp, HirTargetLayout.host_default())
+    defer hir_i6.destroy()
+    assert_msg(hir_i6.diags.has_code("E0971"), "core_i6_neg_no_suspend must emit E0971")
+
+    // E. Positive `dyn Trait` + `@no_suspend` trait method (`m23_pos_dyn_trait_suspend.kova`)
+    let dyn_src = unsafe { keel_read_file("tests/stage1_conformance/m23_pos_dyn_trait_suspend.kova") }
+    let hir_dyn = lower_source_to_hir(dyn_src, "m23_pos_dyn_trait_suspend.kova", 45, empty_exp, HirTargetLayout.host_default())
+    defer hir_dyn.destroy()
+    assert_no_hir_errors(hir_dyn, "m23_pos_dyn_trait_suspend")
+    let tag_fn = hir_dyn.funcs.index_get(hir_i64(hir_dyn.find_func_by_name("read_tag_sync")))
+    let run_fn = hir_dyn.funcs.index_get(hir_i64(hir_dyn.find_func_by_name("run_worker")))
+    assert_msg((tag_fn.effect_flags & HIR_EFF_MAY_SUSPEND) == 0, "read_tag_sync calling @no_suspend trait method stays sync")
+    assert_msg((run_fn.effect_flags & HIR_EFF_MAY_SUSPEND) != 0, "run_worker calling suspending dyn method must be may_suspend")
 }
 

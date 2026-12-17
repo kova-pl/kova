@@ -322,6 +322,59 @@ fn build_suspend_call_chain(hir: TypedHir, start_fn: DefId, direct_susp: DomainV
     return chain
 }
 
+fn prepropagate_suspend_for_mono(mut hir: TypedHir, direct_susp: DomainVec[bool]) -> TypedHir {
+    let n = hir.funcs.len()
+    let may_susp = DomainVec[bool].with_capacity(n)
+    defer may_susp.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        let f = hir.funcs.index_get(i)
+        let init_s = (i < direct_susp.len() && direct_susp.index_get(i)) ||
+            (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0
+        may_susp.push(init_s)
+        i += 1
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut ei: i64 = 0
+        while ei < hir.call_edges.len() {
+            let edge = hir.call_edges.index_get(ei)
+            let u = hir_i64(edge.caller_fn_id)
+            let v = hir_i64(edge.callee_fn_id)
+            if u >= 0 && u < n && v >= 0 && v < n && may_susp.index_get(v) && !may_susp.index_get(u) {
+                let mut ms = may_susp
+                ms.index_set(u, true)
+                changed = true
+            }
+            ei += 1
+        }
+    }
+    i = 0
+    while i < n {
+        if may_susp.index_get(i) {
+            let mut f = hir.funcs.index_get(i)
+            f.effect_flags = f.effect_flags | HIR_EFF_MAY_SUSPEND
+            f.cbpir_flags = f.cbpir_flags | CBPIR_FN_MAY_SUSPEND
+            let mut fs = hir.funcs
+            fs.index_set(i, f)
+        }
+        i += 1
+    }
+    let mut ci: i64 = 0
+    while ci < hir.closures.len() {
+        let mut cl = hir.closures.index_get(ci)
+        if !cl.may_suspend && hir_i64(cl.lifted_fn_id) < n && may_susp.index_get(hir_i64(cl.lifted_fn_id)) {
+            cl.may_suspend = true
+            cl.suspend_mode = HIR_SUSP_MAY
+            let mut cls = hir.closures
+            cls.index_set(ci, cl)
+        }
+        ci += 1
+    }
+    return hir
+}
+
 fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String]) -> TypedHir {
     let n = hir.funcs.len()
     let may_susp = DomainVec[bool].with_capacity(n)
@@ -385,6 +438,33 @@ fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], di
     }
     if any_coro {
         hir.module.module_flags = hir.module.module_flags | CBPIR_MOD_HAS_CORO
+    }
+    // Sync transitive `may_suspend` back onto HirClosureInfo rows
+    let mut ci: i64 = 0
+    while ci < hir.closures.len() {
+        let mut cl = hir.closures.index_get(ci)
+        if !cl.may_suspend && hir_i64(cl.lifted_fn_id) < n && may_susp.index_get(hir_i64(cl.lifted_fn_id)) {
+            cl.may_suspend = true
+            cl.suspend_mode = HIR_SUSP_MAY
+            let mut cls = hir.closures
+            cls.index_set(ci, cl)
+        }
+        ci += 1
+    }
+    // Pillar 4 post-SCC audit: reject any directly or transitively suspending fn passed to `extern "C"` (`E0976`)!
+    let mut ri: i64 = 0
+    while ri < hir.extern_cb_refs.len() {
+        let r = hir.extern_cb_refs.index_get(ri)
+        let fidx = hir_i64(r.fn_id)
+        if fidx >= 0 && fidx < n && may_susp.index_get(fidx) {
+            let tf = hir.funcs.index_get(fidx)
+            let chain = build_suspend_call_chain(hir, r.fn_id, direct_susp, direct_reasons)
+            hir.diags.error("E0976", r.span,
+                "suspending function `" + hir.pool.sym_text(tf.name_sym) +
+                "` cannot cross extern \"C\" FFI boundary (call chain: " + chain +
+                "); mark callback @no_suspend or spawn a task")
+        }
+        ri += 1
     }
     return hir
 }
@@ -490,20 +570,27 @@ pub fn hir_run_check_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTo
         if st_done.has_defer || st_done.has_errdefer {
             f_upd.cbpir_flags = f_upd.cbpir_flags | CBPIR_FN_HAS_DEFER
         }
+        if st_done.direct_suspends {
+            f_upd.effect_flags = f_upd.effect_flags | HIR_EFF_MAY_SUSPEND
+            f_upd.cbpir_flags = f_upd.cbpir_flags | CBPIR_FN_MAY_SUSPEND
+        }
         let mut fs = hir.funcs
         fs.index_set(hir_i64(pb.fn_def_id), f_upd)
         st_done.destroy()
         pi += 1
     }
 
-    // Run generic monomorphization worklist (specializing generic fns/methods & resolving trait calls!)
+    // Pre-propagate known suspend edges (non-`@effects_of`) so `@effects_of` mono sees transitive suspending callbacks!
+    hir = prepropagate_suspend_for_mono(hir, direct_susp)
+
+    // Run generic + `@effects_of` monomorphization worklist BEFORE final SCC suspend propagation!
     hir = hir_run_monomorphize(hir)
     while direct_susp.len() < hir.funcs.len() {
         let idx = direct_susp.len()
         let f_mono = hir.funcs.index_get(idx)
         let mono_s = (f_mono.effect_flags & HIR_EFF_MAY_SUSPEND) != 0
         direct_susp.push(mono_s)
-        direct_reasons.push("")
+        direct_reasons.push(if mono_s { hir.pool.sym_text(f_mono.name_sym) + "(suspending callback)" } else { "" })
     }
 
     // Propagate BODY_EFFECT_SUSPEND across SCCs & enforce @no_suspend / @no_suspend impl

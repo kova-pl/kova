@@ -26,6 +26,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR,
     CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
+    CBPIR_IF_DYN_SYNC,
     CBPIR_MOD_HAS_BLAKE3, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
     CBPIR_NONE,
     CBPIR_OP_ALIGNOF, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE,
@@ -36,7 +37,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SIZEOF, CBPIR_OP_SUSPEND_RECV,
     CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD,
     CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR,
-    cbpir_hash_str, cbpir_read_func, cbpir_read_global, cbpir_read_inst,
+    cbpir_hash_str, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_global, cbpir_read_inst,
     cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str,
     cbpir_validate_blob,
 }
@@ -53,6 +54,7 @@ import std.testing.{TestDomain}
 import std.text.{contains}
 
 extern "C" fn keel_eprintln(s: String)
+extern "C" fn keel_read_file(path: String) -> String
 
 fn compile_source_to_cbpir(src: String, file: String, file_id: u16, compute_blake3: bool) -> DomainBytes {
     let empty_exp = PkgExports.empty()
@@ -820,6 +822,138 @@ fn test_m22_a2_cbpir_gaps_a4_to_a9() {
     assert_msg(count_opcode(main_blob, CBPIR_OP_PTR_LOAD) >= 1, "expected CBPIR_OP_PTR_LOAD")
     assert_msg(count_opcode(main_blob, CBPIR_OP_PTR_STORE) >= 1, "expected CBPIR_OP_PTR_STORE")
     assert_msg(count_opcode(main_blob, CBPIR_OP_FOR) >= 1, "expected CBPIR_OP_FOR")
+
+    assert(domain.audit())
+}
+
+// ── 11. M23 Track 3: Dual-Slot VTables, `$sl_sync_thunk`, `@effects_of` Mono & Closure Suspend ABI ─
+
+@test("11. M23 Track 3: dual-slot suspend vtables, $sl_sync_thunk pods, @effects_of mono & 2-word closure ABI")
+fn test_m23_colorless_cbpir_abi() {
+    let domain = TestDomain.new(11)
+    defer domain.destroy()
+
+    // 1. `@effects_of` sync-vs-suspend monomorphization CBPIR verification
+    let eff_src = unsafe { keel_read_file("tests/stage1_conformance/m23_pos_effects_of_mono.kova") }
+    let eff_blob = compile_source_to_cbpir(eff_src, "m23_pos_effects_of_mono.kova", 20, true)
+    defer eff_blob.drop()
+    let eff_rep = cbpir_verify(eff_blob) catch err { assert_msg(false, "effects_of verify: " + err); return }
+    defer eff_rep.destroy()
+    assert(eff_rep.ok)
+    let sync_idx = find_cbpir_func_by_name(eff_blob, "apply_twice$eff_sync")
+    let susp_idx = find_cbpir_func_by_name(eff_blob, "apply_twice$eff_susp_1")
+    assert_msg(sync_idx >= 0 && susp_idx >= 0, "both $eff_sync and $eff_susp_1 must exist in FuncDeclTab")
+    let sync_fd = cbpir_read_func(eff_blob, builtin.truncate[u32](builtin.bitcast[u64](sync_idx))) catch { return }
+    let susp_fd = cbpir_read_func(eff_blob, builtin.truncate[u32](builtin.bitcast[u64](susp_idx))) catch { return }
+    assert_msg((sync_fd.flags & CBPIR_FN_NO_SUSPEND) != 0 && (sync_fd.flags & CBPIR_FN_MAY_SUSPEND) == 0,
+        "apply_twice$eff_sync must carry CBPIR_FN_NO_SUSPEND")
+    assert_msg((susp_fd.flags & CBPIR_FN_MAY_SUSPEND) != 0,
+        "apply_twice$eff_susp_1 must carry CBPIR_FN_MAY_SUSPEND")
+
+    // 2. Dual-slot `dyn Trait` vtables (`CBPIR_GLOBALF_SUSPEND_VTABLE = 0x04`) & `$sl_sync_thunk` / `$sl_vinit`
+    let dyn_src = unsafe { keel_read_file("tests/stage1_conformance/m23_pos_dyn_trait_suspend.kova") }
+    let dyn_blob = compile_source_to_cbpir(dyn_src, "m23_pos_dyn_trait_suspend.kova", 21, true)
+    defer dyn_blob.drop()
+    let dyn_rep = cbpir_verify(dyn_blob) catch err { assert_msg(false, "dyn_trait verify: " + err); return }
+    defer dyn_rep.destroy()
+    assert(dyn_rep.ok)
+    assert_eq(dyn_rep.vtable_count, 2)
+
+    let glb_dir = cbpir_read_section_dir(dyn_blob, 5) catch { return }
+    let mut gi: i64 = 0
+    let mut found_fast_vt = false
+    let mut found_async_vt = false
+    while gi < builtin.bitcast[i64](glb_dir.count) {
+        let g = cbpir_read_global(dyn_blob, builtin.truncate[u32](builtin.bitcast[u64](gi))) catch { return }
+        if g.kind == CBPIR_GLOBAL_VTABLE {
+            assert_msg((g.flags & 0x04) != 0, "vtable must set CBPIR_GLOBALF_SUSPEND_VTABLE (0x04)")
+            assert_eq(builtin.to[i64](g.extra_len), 4) // 2 methods * 2 slots
+            let gname = cbpir_read_sym_str(dyn_blob, g.name_sym) catch { "" }
+            let slot1_fid = cbpir_read_extra_u32(dyn_blob, g.extra_start + 1) catch { CBPIR_NONE }
+            let slot3_fid = cbpir_read_extra_u32(dyn_blob, g.extra_start + 3) catch { CBPIR_NONE }
+            let s1_fd = cbpir_read_func(dyn_blob, slot1_fid) catch { return }
+            let s3_fd = cbpir_read_func(dyn_blob, slot3_fid) catch { return }
+            let s1_name = cbpir_read_sym_str(dyn_blob, s1_fd.name_sym) catch { "" }
+            let s3_name = cbpir_read_sym_str(dyn_blob, s3_fd.name_sym) catch { "" }
+            assert_msg((s1_fd.flags & 0x00200000) != 0, "vtable slot 2*m+1 must set CBPIR_FN_SL_ENTRY")
+            assert_msg((s3_fd.flags & 0x00200000) != 0, "vtable slot 2*m+1 must set CBPIR_FN_SL_ENTRY")
+            assert_msg(contains(s3_name, "$sl_sync_thunk") && s3_fd.pod_index != CBPIR_NONE,
+                "non-suspending tag() must emit $sl_sync_thunk pod")
+            if contains(gname, "FastWorker") {
+                found_fast_vt = true
+                assert_msg(contains(s1_name, "$sl_sync_thunk") && s1_fd.pod_index != CBPIR_NONE,
+                    "FastWorker.work (@no_suspend) must emit $sl_sync_thunk pod")
+            } else if contains(gname, "AsyncWorker") {
+                found_async_vt = true
+                assert_msg(contains(s1_name, "$sl_vinit"),
+                    "AsyncWorker.work (may_suspend) must bind $sl_vinit decl")
+            }
+        }
+        gi += 1
+    }
+    assert_msg(found_fast_vt && found_async_vt, "expected both FastWorker and AsyncWorker dual-slot vtables")
+
+    // Verify CBPIR_OP_DYN_CALL emits even slots (`2*m`) and stamps CBPIR_IF_DYN_SYNC on @no_suspend tag() only
+    let ins_dir = cbpir_read_section_dir(dyn_blob, 9) catch { return }
+    let mut sync_dyn_calls: i64 = 0
+    let mut susp_dyn_calls: i64 = 0
+    let mut ii: i64 = 0
+    while ii < builtin.bitcast[i64](ins_dir.count) {
+        let ins = cbpir_read_inst(dyn_blob, builtin.truncate[u32](builtin.bitcast[u64](ii))) catch { return }
+        if ins.opcode == CBPIR_OP_DYN_CALL {
+            let slot_cid = cbpir_read_extra_u32(dyn_blob, ins.op0 + 3) catch { CBPIR_NONE }
+            let slot_c = cbpir_read_const(dyn_blob, slot_cid) catch { return }
+            assert_msg((slot_c.bits_or_off & 1) == 0, "CBPIR_OP_DYN_CALL slot must be even (2*m)")
+            if (ins.flags & CBPIR_IF_DYN_SYNC) != 0 {
+                assert_eq(slot_c.bits_or_off, 2) // tag() is method 1 -> slot 2
+                sync_dyn_calls += 1
+            } else {
+                assert_eq(slot_c.bits_or_off, 0) // work() is method 0 -> slot 0
+                susp_dyn_calls += 1
+            }
+        }
+        ii += 1
+    }
+    assert_msg(sync_dyn_calls >= 1 && susp_dyn_calls >= 1, "expected both sync and suspend CBPIR_OP_DYN_CALL sites")
+
+    // 3. 2-word Suspend ABI Closures (`m23_pos_closure_suspend.kova`)
+    let cl_src = unsafe { keel_read_file("tests/stage1_conformance/m23_pos_closure_suspend.kova") }
+    let cl_blob = compile_source_to_cbpir(cl_src, "m23_pos_closure_suspend.kova", 22, true)
+    defer cl_blob.drop()
+    let cl_rep = cbpir_verify(cl_blob) catch err { assert_msg(false, "closure_suspend verify: " + err); return }
+    defer cl_rep.destroy()
+    assert(cl_rep.ok)
+
+    let cl_ins_dir = cbpir_read_section_dir(cl_blob, 9) catch { return }
+    let mut saw_sl_init_cl = false
+    let mut saw_sl_sync_thunk_cl = false
+    let mut saw_direct_sync_cl = false
+    let mut saw_sync_invoke = false
+    let mut saw_susp_invoke = false
+    ii = 0
+    while ii < builtin.bitcast[i64](cl_ins_dir.count) {
+        let ins = cbpir_read_inst(cl_blob, builtin.truncate[u32](builtin.bitcast[u64](ii))) catch { return }
+        if ins.opcode == CBPIR_OP_CLOSURE {
+            let cfd = cbpir_read_func(cl_blob, ins.op0) catch { return }
+            let cname = cbpir_read_sym_str(cl_blob, cfd.name_sym) catch { "" }
+            if contains(cname, "$sl_init") { saw_sl_init_cl = true }
+            else if contains(cname, "$sl_sync_thunk") {
+                assert_msg(cfd.pod_index != CBPIR_NONE && (cfd.flags & CBPIR_FN_NO_SUSPEND) != 0,
+                    "coerced closure $sl_sync_thunk must have @no_suspend pod")
+                saw_sl_sync_thunk_cl = true
+            } else {
+                saw_direct_sync_cl = true
+            }
+        } else if ins.opcode == CBPIR_OP_INVOKE {
+            if (ins.flags & CBPIR_IF_DYN_SYNC) != 0 { saw_sync_invoke = true }
+            else { saw_susp_invoke = true }
+        }
+        ii += 1
+    }
+    assert_msg(saw_sl_init_cl, "suspending closure must bind $sl_init")
+    assert_msg(saw_sl_sync_thunk_cl, "coerced @no_suspend closure must bind $sl_sync_thunk")
+    assert_msg(saw_direct_sync_cl, "direct @no_suspend closure must bind sync lifted fn")
+    assert_msg(saw_sync_invoke && saw_susp_invoke, "expected both sync and suspend CBPIR_OP_INVOKE sites")
 
     assert(domain.audit())
 }
