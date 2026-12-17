@@ -1,0 +1,570 @@
+//! Fast Single-Pass Register-First Allocator, Imm12 Folding, and Frame Layout for AArch64.
+//! Keeps live SSA temporaries in caller-saved `x9..x15` / `v2..v7`, folds immediates directly
+//! into 4-byte instructions, caches the most recently stored stack slot to skip store->load
+//! roundtrips, and spills to `[sp, #off]` only on pressure or across calls.
+
+package stage1.direct_aarch64.arm64_regalloc
+
+import stage1.direct_aarch64.arm64_ir.{DirectError, align_up, a64_i64_u32, a64_u32_i64}
+import stage1.direct_aarch64.arm64_isa.{
+    CodeBuf, Cond, FReg, Reg, SP, V0, V1, X0, X9, X10, X11, X12, X13, X14, X15, X16, X17, XZR,
+}
+import stage1.storage.vec.{DomainVec}
+
+// Strongly-typed value location during single-pass lowering.
+pub enum Operand {
+    Void,
+    Reg(Reg, u32, bool),             // GP register, byte width (1/2/4/8), is_signed
+    FReg(FReg, bool),                // FP register, is64 (true=f64, false=f32)
+    Imm(i64, u32, bool),             // Lazy integer immediate (materialized or folded on use)
+    FImm(u64, bool),                 // Lazy IEEE-754 float immediate bits, is64
+    Slot(i32, u32, bool, bool),      // Stack slot [sp, #off], byte size, is_signed, is_float
+    StackAddr(i32),                  // Lazy address (sp + off)
+    GlobalSym(u32),                  // Lazy symbol address (adrp + add)
+}
+
+// State slot indices inside handle-backed `RegAlloc.st` so mutations persist across value copies.
+const RA_GP_USED: i64 = 0
+const RA_FP_USED: i64 = 1
+const RA_FRAME_USED: i64 = 2
+const RA_CACHE_VALID: i64 = 3
+const RA_CACHE_SLOT: i64 = 4
+const RA_CACHE_REG: i64 = 5
+const RA_CACHE_WIDTH: i64 = 6
+const RA_CACHE_SIGNED: i64 = 7
+
+pub struct RegAlloc {
+    st: DomainVec[i64],
+}
+
+pub fn is_pool_gp(r: Reg) -> bool {
+    return r.raw >= 9 && r.raw <= 15
+}
+
+pub fn is_pool_fp(r: FReg) -> bool {
+    return r.raw >= 2 && r.raw <= 7
+}
+
+pub fn exact_pow2_shift(v: i64) -> Option[u32] {
+    if v <= 0 { return None }
+    let u = builtin.bitcast[u64](v)
+    if (u & (u - 1)) != 0 { return None }
+    let mut shift: u32 = 0
+    let mut cur = u
+    while cur > 1 {
+        cur >>= 1
+        shift += 1
+    }
+    return Some(shift)
+}
+
+impl RegAlloc {
+    pub fn new() -> RegAlloc {
+        let st = DomainVec[i64].new()
+        for _ in 0..8 { st.push(0) }
+        return RegAlloc { st: st }
+    }
+
+    pub fn destroy(self) {
+        self.st.drop()
+    }
+
+    fn gp_used(self) -> u32 { return a64_i64_u32(self.st.index_get(RA_GP_USED)) }
+    fn set_gp_used(self, v: u32) { let mut s = self.st; s.index_set(RA_GP_USED, a64_u32_i64(v)) }
+    fn fp_used(self) -> u32 { return a64_i64_u32(self.st.index_get(RA_FP_USED)) }
+    fn set_fp_used(self, v: u32) { let mut s = self.st; s.index_set(RA_FP_USED, a64_u32_i64(v)) }
+
+    pub fn alloc_slot(self, size: i64, align: i64) -> i32 {
+        let eff_size = if size <= 0 { 8 } else { size }
+        let eff_align = if align <= 1 { 1 } else if align > 16 { 16 } else { align }
+        let cur = self.st.index_get(RA_FRAME_USED)
+        let off = align_up(cur, eff_align)
+        let mut s = self.st
+        s.index_set(RA_FRAME_USED, off + eff_size)
+        return builtin.truncate[i32](off)
+    }
+
+    pub fn aligned_frame_size(self) -> i64 {
+        return align_up(self.st.index_get(RA_FRAME_USED), 16)
+    }
+
+    pub fn invalidate_cache(self) {
+        let mut s = self.st
+        s.index_set(RA_CACHE_VALID, 0)
+    }
+
+    pub fn clobber_gp(self, r: Reg) {
+        if self.st.index_get(RA_CACHE_VALID) != 0 && self.st.index_get(RA_CACHE_REG) == builtin.to[i64](r.raw) {
+            let mut s = self.st
+            s.index_set(RA_CACHE_VALID, 0)
+        }
+    }
+
+    pub fn record_slot_cache(self, slot_off: i32, r: Reg, width: u32, is_signed: bool) {
+        let mut s = self.st
+        if is_pool_gp(r) || r.raw <= 7 {
+            s.index_set(RA_CACHE_VALID, 1)
+            s.index_set(RA_CACHE_SLOT, builtin.to[i64](slot_off))
+            s.index_set(RA_CACHE_REG, builtin.to[i64](r.raw))
+            s.index_set(RA_CACHE_WIDTH, a64_u32_i64(width))
+            s.index_set(RA_CACHE_SIGNED, if is_signed { 1 } else { 0 })
+        } else {
+            s.index_set(RA_CACHE_VALID, 0)
+        }
+    }
+
+    pub fn alloc_gp(self) -> Option[Reg] {
+        let used = self.gp_used()
+        let cvalid = self.st.index_get(RA_CACHE_VALID) != 0
+        let creg = self.st.index_get(RA_CACHE_REG)
+        for r in 9..16 {
+            let bit: u32 = 1 << a64_i64_u32(r)
+            if (used & bit) == 0 {
+                if cvalid && creg == r { continue }
+                self.set_gp_used(used | bit)
+                return Some(Reg { raw: builtin.truncate[u8](r) })
+            }
+        }
+        for r in 9..16 {
+            let bit: u32 = 1 << a64_i64_u32(r)
+            if (used & bit) == 0 {
+                let reg = Reg { raw: builtin.truncate[u8](r) }
+                self.set_gp_used(used | bit)
+                self.clobber_gp(reg)
+                return Some(reg)
+            }
+        }
+        return None
+    }
+
+    pub fn free_gp(self, r: Reg) {
+        if is_pool_gp(r) {
+            let bit: u32 = 1 << r.code()
+            self.set_gp_used(self.gp_used() & ~bit)
+        }
+    }
+
+    pub fn alloc_fp(self) -> Option[FReg] {
+        let used = self.fp_used()
+        for r in 2..8 {
+            let bit: u32 = 1 << a64_i64_u32(r)
+            if (used & bit) == 0 {
+                self.set_fp_used(used | bit)
+                return Some(FReg { raw: builtin.truncate[u8](r) })
+            }
+        }
+        return None
+    }
+
+    pub fn free_fp(self, r: FReg) {
+        if is_pool_fp(r) {
+            let bit: u32 = 1 << r.code()
+            self.set_fp_used(self.fp_used() & ~bit)
+        }
+    }
+
+    pub fn release_op(self, op: Operand) {
+        match op {
+            Operand.Reg(r, _, _) => self.free_gp(r),
+            Operand.FReg(f, _) => self.free_fp(f),
+            _ => {},
+        }
+    }
+
+    pub fn reset_temps(self) {
+        self.set_gp_used(0)
+        self.set_fp_used(0)
+        self.invalidate_cache()
+    }
+
+    // Materialize a scalar integer/pointer operand into a GP register.
+    pub fn materialize_gp(self, code: CodeBuf, op: Operand, scratch: Reg) -> Reg {
+        return match op {
+            Operand.Reg(r, _, _) => r,
+            Operand.Imm(v, _, _) => {
+                self.clobber_gp(scratch)
+                code.mov_imm64(scratch, v)
+                scratch
+            },
+            Operand.Slot(off, size, is_signed, is_float) => {
+                if !is_float && self.st.index_get(RA_CACHE_VALID) != 0 {
+                    let c_off = self.st.index_get(RA_CACHE_SLOT)
+                    let c_w = self.st.index_get(RA_CACHE_WIDTH)
+                    let c_s = self.st.index_get(RA_CACHE_SIGNED) != 0
+                    if c_off == builtin.to[i64](off) && c_w == a64_u32_i64(size) && c_s == is_signed {
+                        return Reg { raw: builtin.truncate[u8](self.st.index_get(RA_CACHE_REG)) }
+                    }
+                }
+                self.clobber_gp(scratch)
+                let w = if size <= 1 { 1 } else if size <= 2 { 2 } else if size <= 4 { 4 } else { 8 }
+                code.ldr_uoff(scratch, SP, builtin.to[i64](off), w, is_signed)
+                scratch
+            },
+            Operand.StackAddr(off) => {
+                self.clobber_gp(scratch)
+                code.compute_addr(scratch, SP, builtin.to[i64](off))
+                scratch
+            },
+            Operand.GlobalSym(sym_id) => {
+                self.clobber_gp(scratch)
+                code.adrp_add_sym(scratch, sym_id, 0)
+                scratch
+            },
+            Operand.FReg(fr, is64) => {
+                self.clobber_gp(scratch)
+                code.fmov_fp_to_gp(scratch, fr, is64)
+                scratch
+            },
+            Operand.FImm(bits, _) => {
+                self.clobber_gp(scratch)
+                code.mov_imm64(scratch, builtin.bitcast[i64](bits))
+                scratch
+            },
+            Operand.Void => {
+                self.clobber_gp(scratch)
+                code.movz(scratch, 0, 0, true)
+                scratch
+            },
+        }
+    }
+
+    // Materialize an operand into a specific target register `dst`.
+    pub fn load_into_gp(mut self, code: CodeBuf, op: Operand, dst: Reg) {
+        let r = self.materialize_gp(code, op, dst)
+        if !r.eq(dst) {
+            self.clobber_gp(dst)
+            code.mov_reg(dst, r, true)
+        }
+    }
+
+    pub fn materialize_fp(mut self, code: CodeBuf, op: Operand, scratch: FReg, is64: bool) -> FReg {
+        return match op {
+            Operand.FReg(fr, _) => fr,
+            Operand.FImm(bits, f64_flag) => {
+                self.clobber_gp(X16)
+                code.mov_imm64(X16, builtin.bitcast[i64](bits))
+                code.fmov_gp_to_fp(scratch, X16, f64_flag)
+                scratch
+            },
+            Operand.Slot(off, _, _, _) => {
+                code.ldr_fp_uoff(scratch, SP, builtin.to[i64](off), is64)
+                scratch
+            },
+            Operand.Reg(r, _, _) => {
+                code.fmov_gp_to_fp(scratch, r, is64)
+                scratch
+            },
+            Operand.Imm(v, _, _) => {
+                self.clobber_gp(X16)
+                code.mov_imm64(X16, v)
+                code.fmov_gp_to_fp(scratch, X16, is64)
+                scratch
+            },
+            _ => {
+                self.clobber_gp(X16)
+                code.movz(X16, 0, 0, true)
+                code.fmov_gp_to_fp(scratch, X16, is64)
+                scratch
+            },
+        }
+    }
+
+    pub fn load_into_fp(mut self, code: CodeBuf, op: Operand, dst: FReg, is64: bool) {
+        let r = self.materialize_fp(code, op, dst, is64)
+        if !r.eq(dst) {
+            code.fmov_reg(dst, r, is64)
+        }
+    }
+
+    // Allocate a GP result destination: pool register if free, otherwise spill into a fresh slot.
+    pub fn finish_gp_result(mut self, code: CodeBuf, src_reg: Reg, width: u32, is_signed: bool) -> Operand {
+        if is_pool_gp(src_reg) {
+            return Operand.Reg(src_reg, width, is_signed)
+        }
+        if let Some(dst) = self.alloc_gp() {
+            code.mov_reg(dst, src_reg, true)
+            return Operand.Reg(dst, width, is_signed)
+        }
+        let w = if width <= 1 { 1 } else if width <= 2 { 2 } else if width <= 4 { 4 } else { 8 }
+        let slot = self.alloc_slot(w, w)
+        code.str_uoff(src_reg, SP, builtin.to[i64](slot), w)
+        self.record_slot_cache(slot, src_reg, width, is_signed)
+        return Operand.Slot(slot, width, is_signed, false)
+    }
+
+    pub fn finish_fp_result(mut self, code: CodeBuf, src_reg: FReg, is64: bool) -> Operand {
+        if is_pool_fp(src_reg) {
+            return Operand.FReg(src_reg, is64)
+        }
+        if let Some(dst) = self.alloc_fp() {
+            code.fmov_reg(dst, src_reg, is64)
+            return Operand.FReg(dst, is64)
+        }
+        let w: i64 = if is64 { 8 } else { 4 }
+        let slot = self.alloc_slot(w, w)
+        code.str_fp_uoff(src_reg, SP, builtin.to[i64](slot), is64)
+        return Operand.Slot(slot, a64_i64_u32(w), true, true)
+    }
+
+    // Store any operand (scalar, float, pointer, or aggregate slot) into `[sp, #dst_off]`.
+    pub fn store_op_to_slot(mut self, code: CodeBuf, op: Operand, dst_off: i32, size: i64, is_float: bool) {
+        if size <= 0 { return }
+        if is_float && (size == 4 || size == 8) {
+            let is64 = size == 8
+            let fr = self.materialize_fp(code, op, V0, is64)
+            code.str_fp_uoff(fr, SP, builtin.to[i64](dst_off), is64)
+            self.invalidate_cache()
+            return
+        }
+        match op {
+            Operand.Slot(src_off, _, _, _) => {
+                if src_off == dst_off { return }
+                if size == 1 || size == 2 || size == 4 || size == 8 {
+                    let r = self.materialize_gp(code, op, X16)
+                    code.str_uoff(r, SP, builtin.to[i64](dst_off), size)
+                    self.record_slot_cache(dst_off, r, a64_i64_u32(size), false)
+                } else {
+                    self.emit_memcpy_sp(code, dst_off, src_off, size)
+                }
+            },
+            Operand.Reg(r, _, is_signed) => {
+                let w = if size <= 1 { 1 } else if size <= 2 { 2 } else if size <= 4 { 4 } else { 8 }
+                code.str_uoff(r, SP, builtin.to[i64](dst_off), w)
+                self.record_slot_cache(dst_off, r, a64_i64_u32(w), is_signed)
+            },
+            Operand.Imm(v, _, is_signed) => {
+                let w = if size <= 1 { 1 } else if size <= 2 { 2 } else if size <= 4 { 4 } else { 8 }
+                if v == 0 {
+                    code.str_uoff(XZR, SP, builtin.to[i64](dst_off), w)
+                    self.invalidate_cache()
+                } else {
+                    self.clobber_gp(X16)
+                    code.mov_imm64(X16, v)
+                    code.str_uoff(X16, SP, builtin.to[i64](dst_off), w)
+                    self.invalidate_cache()
+                }
+                let _ = is_signed
+            },
+            _ => {
+                let w = if size <= 1 { 1 } else if size <= 2 { 2 } else if size <= 4 { 4 } else { 8 }
+                let r = self.materialize_gp(code, op, X16)
+                code.str_uoff(r, SP, builtin.to[i64](dst_off), w)
+                self.invalidate_cache()
+            },
+        }
+    }
+
+    // Fast inline copy between stack slots `[sp, #src_off]` -> `[sp, #dst_off]`.
+    pub fn emit_memcpy_sp(mut self, code: CodeBuf, dst_off: i32, src_off: i32, size: i64) {
+        if dst_off == src_off || size <= 0 { return }
+        self.invalidate_cache()
+        let mut off: i64 = 0
+        let d0 = builtin.to[i64](dst_off)
+        let s0 = builtin.to[i64](src_off)
+        if size <= 64 {
+            while off + 8 <= size {
+                code.ldr_uoff(X16, SP, s0 + off, 8, false)
+                code.str_uoff(X16, SP, d0 + off, 8)
+                off += 8
+            }
+            while off + 4 <= size {
+                code.ldr_uoff(X16, SP, s0 + off, 4, false)
+                code.str_uoff(X16, SP, d0 + off, 4)
+                off += 4
+            }
+            while off + 2 <= size {
+                code.ldr_uoff(X16, SP, s0 + off, 2, false)
+                code.str_uoff(X16, SP, d0 + off, 2)
+                off += 2
+            }
+            while off < size {
+                code.ldr_uoff(X16, SP, s0 + off, 1, false)
+                code.str_uoff(X16, SP, d0 + off, 1)
+                off += 1
+            }
+            return
+        }
+        code.compute_addr(X16, SP, d0)
+        code.compute_addr(X17, SP, s0)
+        self.emit_memcpy_regs(code, X16, X17, size)
+    }
+
+    // Fast copy between arbitrary pointer registers (clobbers X14, X15, X16, X17).
+    pub fn emit_memcpy_regs(mut self, code: CodeBuf, dst: Reg, src: Reg, size: i64) {
+        if size <= 0 { return }
+        self.invalidate_cache()
+        if !dst.eq(X16) { code.mov_reg(X16, dst, true) }
+        if !src.eq(X17) { code.mov_reg(X17, src, true) }
+        if size <= 64 {
+            let mut off: i64 = 0
+            while off + 8 <= size {
+                code.ldr_uoff(X14, X17, off, 8, false)
+                code.str_uoff(X14, X16, off, 8)
+                off += 8
+            }
+            while off + 4 <= size {
+                code.ldr_uoff(X14, X17, off, 4, false)
+                code.str_uoff(X14, X16, off, 4)
+                off += 4
+            }
+            while off + 2 <= size {
+                code.ldr_uoff(X14, X17, off, 2, false)
+                code.str_uoff(X14, X16, off, 2)
+                off += 2
+            }
+            while off < size {
+                code.ldr_uoff(X14, X17, off, 1, false)
+                code.str_uoff(X14, X16, off, 1)
+                off += 1
+            }
+            return
+        }
+        // Compact word-copy loop for larger structs/arrays (> 64B).
+        let words = size / 8
+        let tail = size % 8
+        let loop_lbl = code.new_label()
+        code.mov_imm64(X15, words)
+        code.bind_label(loop_lbl)
+        code.ldr_uoff(X14, X17, 0, 8, false)
+        code.str_uoff(X14, X16, 0, 8)
+        code.add_imm(X17, X17, 8, false, true)
+        code.add_imm(X16, X16, 8, false, true)
+        code.sub_imm(X15, X15, 1, false, true)
+        code.cbnz_label(X15, loop_lbl, true)
+        let mut off: i64 = 0
+        while off < tail {
+            code.ldr_uoff(X14, X17, off, 1, false)
+            code.str_uoff(X14, X16, off, 1)
+            off += 1
+        }
+    }
+
+    // --- Immediate-Folding ALU Operations ---
+    pub fn emit_add_fold(mut self, code: CodeBuf, rd: Reg, rn: Reg, rhs: Operand, is64: bool) {
+        self.clobber_gp(rd)
+        match rhs {
+            Operand.Imm(v, _, _) => {
+                if v == 0 {
+                    code.mov_reg(rd, rn, is64)
+                    return
+                }
+                if v > 0 && v <= 4095 {
+                    code.add_imm(rd, rn, a64_i64_u32(v), false, is64)
+                    return
+                }
+                if v < 0 && v >= -4095 {
+                    code.sub_imm(rd, rn, a64_i64_u32(-v), false, is64)
+                    return
+                }
+                code.mov_imm64(X17, v)
+                code.add_reg(rd, rn, X17, is64)
+            },
+            _ => {
+                let rm = self.materialize_gp(code, rhs, X17)
+                code.add_reg(rd, rn, rm, is64)
+            },
+        }
+    }
+
+    pub fn emit_sub_fold(mut self, code: CodeBuf, rd: Reg, rn: Reg, rhs: Operand, is64: bool) {
+        self.clobber_gp(rd)
+        match rhs {
+            Operand.Imm(v, _, _) => {
+                if v == 0 {
+                    code.mov_reg(rd, rn, is64)
+                    return
+                }
+                if v > 0 && v <= 4095 {
+                    code.sub_imm(rd, rn, a64_i64_u32(v), false, is64)
+                    return
+                }
+                if v < 0 && v >= -4095 {
+                    code.add_imm(rd, rn, a64_i64_u32(-v), false, is64)
+                    return
+                }
+                code.mov_imm64(X17, v)
+                code.sub_reg(rd, rn, X17, is64)
+            },
+            _ => {
+                let rm = self.materialize_gp(code, rhs, X17)
+                code.sub_reg(rd, rn, rm, is64)
+            },
+        }
+    }
+
+    pub fn emit_mul_fold(mut self, code: CodeBuf, rd: Reg, rn: Reg, rhs: Operand, is64: bool) {
+        self.clobber_gp(rd)
+        match rhs {
+            Operand.Imm(v, _, _) => {
+                if v == 0 {
+                    code.movz(rd, 0, 0, is64)
+                    return
+                }
+                if v == 1 {
+                    code.mov_reg(rd, rn, is64)
+                    return
+                }
+                if let Some(sh) = exact_pow2_shift(v) {
+                    let limit: u32 = if is64 { 63 } else { 31 }
+                    if sh <= limit {
+                        code.lsl_imm(rd, rn, sh, is64)
+                        return
+                    }
+                }
+                code.mov_imm64(X17, v)
+                code.mul_reg(rd, rn, X17, is64)
+            },
+            _ => {
+                let rm = self.materialize_gp(code, rhs, X17)
+                code.mul_reg(rd, rn, rm, is64)
+            },
+        }
+    }
+
+    pub fn emit_cmp_fold(mut self, code: CodeBuf, rn: Reg, rhs: Operand, is64: bool) {
+        match rhs {
+            Operand.Imm(v, _, _) => {
+                if v >= 0 && v <= 4095 {
+                    code.cmp_imm(rn, a64_i64_u32(v), is64)
+                    return
+                }
+                if v < 0 && v >= -4095 {
+                    code.cmn_imm(rn, a64_i64_u32(-v), is64)
+                    return
+                }
+                code.mov_imm64(X17, v)
+                code.cmp_reg(rn, X17, is64)
+            },
+            _ => {
+                let rm = self.materialize_gp(code, rhs, X17)
+                code.cmp_reg(rn, rm, is64)
+            },
+        }
+    }
+
+    // Zero-compare-and-branch fold: jumps to `zero_lbl` if `cond == 0` (else falls through).
+    pub fn emit_branch_if_zero(mut self, code: CodeBuf, cond: Operand, zero_lbl: u32) {
+        match cond {
+            Operand.Imm(v, _, _) => {
+                if v == 0 { code.b_label(zero_lbl) }
+            },
+            _ => {
+                let r = self.materialize_gp(code, cond, X16)
+                code.cbz_label(r, zero_lbl, false)
+            },
+        }
+    }
+
+    // Non-zero-compare-and-branch fold: jumps to `nz_lbl` if `cond != 0` (else falls through).
+    pub fn emit_branch_if_nonzero(mut self, code: CodeBuf, cond: Operand, nz_lbl: u32) {
+        match cond {
+            Operand.Imm(v, _, _) => {
+                if v != 0 { code.b_label(nz_lbl) }
+            },
+            _ => {
+                let r = self.materialize_gp(code, cond, X16)
+                code.cbnz_label(r, nz_lbl, false)
+            },
+        }
+    }
+}

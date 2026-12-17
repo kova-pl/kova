@@ -6,6 +6,11 @@
 //! Debug ORC JITLink!
 package kova_stage1
 
+import direct_aarch64.{
+    DIRECT_AARCH64_LINUX, DIRECT_AARCH64_MACOS,
+    direct_aarch64_emit_cgu_bytes, direct_aarch64_resolve_mode, direct_aarch64_supported_target,
+}
+import stage1.direct_aarch64.arm64_ir.{DirectMode}
 import build_cas
 import driver_cli
 import driver_stdio
@@ -51,7 +56,7 @@ extern "C" fn keel_llvm_bridge_jit_run_objects(
 struct QbuildBackendConfig {
     cache_root: String, target_triple: String, opt_level: i64, sanitizer: u32,
     shared: bool, self_link: bool, release_symbols: bool, max_cgus: i64,
-    coro_mode: String, no_cache: bool, fallback_obj_dir: String,
+    coro_mode: String, direct_backend: String, no_cache: bool, fallback_obj_dir: String,
 }
 
 struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports: DomainVec[String], }
@@ -121,6 +126,28 @@ fn qbuild_write_file_bytes(path: String, data: DomainBytes) -> Result[void, Stri
 
 // ── Per-Package Parallel LLVM Lowering & BuildCas `.o` Cache ──────────────────
 
+fn qbuild_direct_mode(cfg: QbuildBackendConfig) -> DirectMode {
+    return direct_aarch64_resolve_mode(cfg.direct_backend, unsafe { keel_env_get("KOVA_DEBUG_BACKEND") })
+}
+
+fn qbuild_direct_tag(cfg: QbuildBackendConfig) -> String {
+    let mode = qbuild_direct_mode(cfg)
+    if mode == DirectMode.DirectStrict { return "direct-strict" }
+    if mode == DirectMode.DirectFallback { return "direct" }
+    return "llvm"
+}
+
+fn qbuild_resolve_direct_triple(target_triple: String) -> String {
+    if !str_eq(target_triple, "") { return target_triple }
+    let os = host_os()
+    let arch = host_arch()
+    if arch == "aarch64" || arch == "arm64" {
+        if os == "macos" || os == "darwin" { return DIRECT_AARCH64_MACOS }
+        if os == "linux" { return DIRECT_AARCH64_LINUX }
+    }
+    return ""
+}
+
 fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
                           shard_id: u32, shard_count: i64, is_entry: bool) -> String {
     return blake3_hex(
@@ -131,7 +158,8 @@ fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dige
         "\ntarget=" + cfg.target_triple +
         "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)) +
         "\nshared=" + (if cfg.shared { "1" } else { "0" }) +
-        "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" })
+        "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }) +
+        "\nbackend=" + qbuild_direct_tag(cfg)
     )
 }
 
@@ -139,26 +167,65 @@ fn qbuild_cas_rel_obj(key: String) -> String {
     return "m22-obj/" + str_slice(key, 0, 2) + "/" + key + ".o"
 }
 
-fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, blob: DomainBytes, is_entry: bool,
+fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
                                 defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
                                 out_obj_path: String) -> Result[void, String] {
+    let direct_mode = qbuild_direct_mode(cfg)
+    let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
+    let direct_trace = unsafe { keel_env_get("KOVA_DIRECT_TRACE") } == "1" || unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
+    if direct_mode != DirectMode.Off {
+        let eff_triple = qbuild_resolve_direct_triple(cfg.target_triple)
+        let coro_env = unsafe { keel_env_get("KEEL_CORO_MODE") }
+        if cfg.opt_level != 0 || cfg.sanitizer != 0 || legacy_spawn || coro_env == "stackless" ||
+            cfg.shared || !direct_aarch64_supported_target(eff_triple) {
+            if direct_mode == DirectMode.DirectStrict {
+                return Err("direct-strict aarch64 requires Debug (-O0), non-shared, non-stackless-coro, aarch64 target")
+            }
+        } else {
+            let emitted = direct_aarch64_emit_cgu_bytes(
+                lil_bytes_addr(blob), blob.len(), eff_triple, is_entry && defines_vtables, false, shard_fns,
+            )
+            match emitted {
+                Ok(obj) => {
+                    defer obj.drop()
+                    try qbuild_write_file_bytes(out_obj_path, obj)
+                    if direct_trace {
+                        let _ = stage1_stderr("kova cgu emit pkg=" + pkg_name + " backend=direct-aarch64\n")
+                    }
+                    return Ok(void)
+                },
+                Err(derr) => {
+                    if direct_mode == DirectMode.DirectStrict || !derr.is_fallback() {
+                        return Err(derr.message())
+                    }
+                    if direct_trace {
+                        let _ = stage1_stderr("kova direct-aarch64 fallback pkg=" + pkg_name + ": " + derr.message() + "\n")
+                    }
+                },
+            }
+        }
+    }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let backend_opts = LilBackendOptions {
         target: cfg.target_triple, opt_level: cfg.opt_level, sanitizer: cfg.sanitizer,
         package_object: !is_entry, self_link: cfg.self_link, release_symbols: cfg.release_symbols,
+        direct_backend: cfg.direct_backend,
     }
     let cgu = try lil_cgu_open(backend_opts, true, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
     lowering.package_object = !is_entry
-    let legacy_spawn = str_eq(cfg.coro_mode, "stackless")
     let need_opt = try lil_cgu_lower_pir_raw(
         cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
         cfg.shared, legacy_spawn, defines_vtables, shard_fns,
     )
     if need_opt { try lil_cgu_optimize(cgu, backend_opts.opt_level, backend_opts.sanitizer) }
-    return lil_emit_loaded_object(cgu, backend_opts, out_obj_path, storage)
+    let res = lil_emit_loaded_object(cgu, backend_opts, out_obj_path, storage)
+    if res.is_ok() && direct_trace {
+        let _ = stage1_stderr("kova cgu emit pkg=" + pkg_name + " backend=llvm\n")
+    }
+    return res
 }
 
 fn qbuild_defined_fn_count(blob: DomainBytes) -> i64 {
@@ -221,7 +288,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
                     let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
                     if str_eq(scratch, "") { handles.destroy(); return Err("cannot create temp dir for object") }
                     let tmp_obj = host_path_join(scratch, "cgu.o")
-                    let emitted = qbuild_emit_one_shard_object(cfg, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj)
+                    let emitted = qbuild_emit_one_shard_object(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj)
                     if let Err(emsg) = emitted {
                         unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
                         handles.destroy()
@@ -248,7 +315,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
         if str_eq(stored_path, "") {
             cas_misses += 1
             let fallback_path = host_path_join(cfg.fallback_obj_dir, key + ".o")
-            let emitted = qbuild_emit_one_shard_object(cfg, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path)
+            let emitted = qbuild_emit_one_shard_object(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path)
             if let Err(emsg) = emitted { handles.destroy(); return Err(emsg) }
             stored_path = fallback_path
         }
@@ -588,7 +655,7 @@ fn qbuild_canonical_output_path(output: String) -> String {
 }
 
 fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: LilBackendOptions,
-                           objects: DomainVec[String]) -> String {
+                           direct_tag: String, objects: DomainVec[String]) -> String {
     let b = buf_new()
     defer { unsafe { keel_buf_free(b) } }
     buf_push_str(b, "kova-m22-link-v1\n" + output_abs + "\nkind=" + i64_text(builtin.to[i64](link_kind)))
@@ -596,6 +663,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
     buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](backend_opts.sanitizer)))
     buf_push_str(b, "\nself=" + (if backend_opts.self_link { "1" } else { "0" }))
     buf_push_str(b, "\nrsym=" + (if backend_opts.release_symbols { "1" } else { "0" }))
+    buf_push_str(b, "\nbackend=" + direct_tag)
     buf_push_str(b, "\nlibs=" + backend_opts.libraries + "\nlibc=" + backend_opts.libc_mode)
     let mut i: i64 = 0
     while i < objects.len() {
@@ -746,6 +814,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let emit_obj = driver_has_option(plan, "--emit-obj")
     let release_symbols = (driver_option(plan, "--release-symbols") ?? { "" }) == "line-tables"
     let coro_mode = driver_option(plan, "--coro-mode") ?? { "auto" }
+    let direct_backend = driver_option(plan, "--backend") ?? { "" }
     let opt_level = if plan.opt_level < 0 { 0 } else { plan.opt_level }
     let no_cache = unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" || unsafe { keel_env_get("KOVA_NO_CACHE") } == "1"
 
@@ -792,7 +861,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let cfg = QbuildBackendConfig {
         cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
         shared: shared, self_link: self_link, release_symbols: release_symbols, max_cgus: 0,
-        coro_mode: coro_mode, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
+        coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: fallback_obj_dir,
     }
     let mut cfg_alloc = SystemAllocator.create()
     let cfg_lay = Layout { size: sizeof[QbuildBackendConfig](), align: alignof[QbuildBackendConfig]() }
@@ -847,7 +916,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let backend_opts = LilBackendOptions {
         target: target_triple, opt_level: opt_level, sanitizer: sanitizer, self_link: self_link,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
-        libc_mode: driver_option(plan, "--libc") ?? { "" },
+        libc_mode: driver_option(plan, "--libc") ?? { "" }, direct_backend: direct_backend,
     }
 
     if plan.command == "run" {
@@ -870,7 +939,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let link_kind: u32 = if emit_obj { 0 } else if shared { 2 } else { 1 }
     let out_abs = qbuild_canonical_output_path(output)
     let link_fp = if !no_cache && !str_eq(cas_root, "") {
-        qbuild_link_fingerprint(out_abs, link_kind, backend_opts, objects)
+        qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), objects)
     } else { "" }
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {

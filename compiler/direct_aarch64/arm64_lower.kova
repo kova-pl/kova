@@ -1,0 +1,528 @@
+//! Single-Pass `CBPIR v1` -> AArch64 Native Debug Lowering Driver.
+//! Orchestrates module validation, CGU shard filtering, function lowering (Structured PIR + Raw
+//! SSA CFG with swap-safe PHI edge copies), C `main` entry wrapper emission, and object writing.
+
+package stage1.direct_aarch64.arm64_lower
+
+import stage1.direct_aarch64.arm64_ir.{
+    CbpirCursor, DirectError, DirectTarget, a64_i64_u32, a64_u32_i64,
+}
+import stage1.direct_aarch64.arm64_isa.{
+    CodeBuf, Cond, FP, LR, SP, V0, X0, X1, X16, X17, XZR,
+}
+import stage1.direct_aarch64.arm64_lower_body.{eval_val, lower_inst, lower_structured_block}
+import stage1.direct_aarch64.arm64_lower_ops.{
+    EvalVal, FnLowerCtx, LocalSlot, LoopLabels, PhiIncoming, fp_arg_reg, gp_arg_reg,
+    str_starts_with_ascii,
+}
+import stage1.direct_aarch64.arm64_obj.{ObjUnit, serialize_arm64_object}
+import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc}
+import stage1.pir.cbpir_format.{
+    CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
+    CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_GLOBAL_CTX_KEY,
+    CBPIR_GLOBAL_CTX_SLOT, CBPIR_MOD_HAS_TLS, CBPIR_NONE, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_PARAM,
+    CBPIR_OP_PHI, CBPIR_OP_SWITCH, CBPIR_OP_VAR, CbpirPod,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64}
+
+pub struct LowerOptions {
+    pub target: DirectTarget,
+    pub source_name: String,
+    pub emit_entry: bool,
+    pub export_only: bool,
+    pub shard_fns: Option[DomainVec[u32]],
+}
+
+fn shard_contains(shard_fns: Option[DomainVec[u32]], fn_id: i64) -> bool {
+    let Some(ids) = shard_fns else { return true }
+    let want = a64_i64_u32(fn_id)
+    for i in 0..ids.len() {
+        if ids.index_get(i) == want { return true }
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Module-Level Entry Point
+// ---------------------------------------------------------------------------
+pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
+                                opts: LowerOptions) -> Result[DomainBytes, DirectError] {
+    let cur = try CbpirCursor.open_raw(blob_addr, blob_len)
+    if (cur.module_flags & CBPIR_MOD_HAS_TLS) != 0 {
+        return Err(DirectError.Fallback("module contains thread-local storage"))
+    }
+    for gi in 0..cur.global_count {
+        let g = try cur.global_row(gi)
+        if g.kind != CBPIR_GLOBAL_CTX_SLOT && g.kind != CBPIR_GLOBAL_CTX_KEY {
+            return Err(DirectError.Fallback("unsupported global kind=" + fmt_i64(builtin.to[i64](g.kind))))
+        }
+    }
+
+    let mut unit = try ObjUnit.create()
+    defer unit.destroy()
+
+    let fn_sym_ids = DomainVec[u32].try_with_capacity(cur.func_count) catch {
+        return Err(DirectError.Encode("oom fn_sym_ids"))
+    }
+    defer fn_sym_ids.drop()
+
+    let mut has_raw_main_fn = false
+    for fi in 0..cur.func_count {
+        let fd = try cur.func_row(fi)
+        let lname = try cur.sym_str(fd.name_sym)
+        let mut link = try cur.sym_str(fd.link_sym)
+        if link == "" { link = lname }
+        if (fd.flags & CBPIR_FN_TLS_CELL) != 0 || str_starts_with_ascii(lname, "$tls.") {
+            return Err(DirectError.Fallback("tls cell " + lname))
+        }
+        let sid = unit.intern_sym(link)
+        fn_sym_ids.push(sid)
+        let is_ext = (fd.flags & CBPIR_FN_EXTERN) != 0
+        let is_imp = (fd.flags & CBPIR_FN_IMPORTED) != 0
+        if !is_ext && !is_imp && fd.pod_index != CBPIR_NONE && shard_contains(opts.shard_fns, fi) {
+            if link == "main" { has_raw_main_fn = true }
+        }
+    }
+
+    for pi in 0..cur.pod_count {
+        let pod = try cur.pod_row(pi)
+        let fn_id = a64_u32_i64(pod.fn_id)
+        if !shard_contains(opts.shard_fns, fn_id) { continue }
+        let fd = try cur.func_row(fn_id)
+        if (fd.flags & CBPIR_FN_EXTERN) != 0 || (fd.flags & CBPIR_FN_IMPORTED) != 0 { continue }
+        if (fd.flags & CBPIR_FN_HAS_DEFER) != 0 {
+            return Err(DirectError.Fallback("function has defer/errdefer cleanups"))
+        }
+        if (fd.flags & CBPIR_FN_DPS_SRET) != 0 || (fd.flags & CBPIR_FN_COMPACT_RESULT) != 0 {
+            return Err(DirectError.Fallback("function uses dps_sret or compact_result ABI"))
+        }
+        if fd.export_sym != CBPIR_NONE {
+            return Err(DirectError.Fallback("export C-ABI wrapper function"))
+        }
+        try lower_pod(cur, unit, fn_sym_ids, fn_id, pod, opts.export_only)
+    }
+
+    if opts.emit_entry && !has_raw_main_fn {
+        let mut entry_id = cur.entry_fn_id
+        if entry_id == CBPIR_NONE {
+            for fi in 0..cur.func_count {
+                let fd = try cur.func_row(fi)
+                if (try cur.sym_str(fd.name_sym)) == "main" && (fd.flags & CBPIR_FN_EXTERN) == 0 {
+                    entry_id = a64_i64_u32(fi)
+                    break
+                }
+            }
+        }
+        if entry_id != CBPIR_NONE && a64_u32_i64(entry_id) < cur.func_count {
+            let ef = try cur.func_row(a64_u32_i64(entry_id))
+            let mut elink = try cur.sym_str(ef.link_sym)
+            if elink == "" { elink = try cur.sym_str(ef.name_sym) }
+            if elink != "main" {
+                try emit_entry_wrapper(cur, unit, ef.ret_type, elink)
+            }
+        }
+    }
+
+    return serialize_arm64_object(opts.target, unit, opts.source_name)
+}
+
+fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
+                      ret_type: u32, entry_link: String) -> Result[void, DirectError] {
+    let mut code = try CodeBuf.with_capacity(96)
+    defer code.destroy()
+    code.base_offset = unit.text.len()
+
+    let ret_l = try cur.type_layout(ret_type)
+    let has_int_ret = !ret_l.is_void && !ret_l.is_float && ret_l.is_scalar
+
+    code.stp_pre(FP, LR, SP, -16)
+    code.mov_sp_reg(FP, SP)
+    if has_int_ret { code.sub_imm(SP, SP, 16, false, true) }
+    code.bl_sym(unit.intern_sym("keel_rt_set_args"))
+    code.bl_sym(unit.intern_sym("keel_rt_domain_boot"))
+    code.bl_sym(unit.intern_sym(entry_link))
+    if has_int_ret { code.str_uoff(X0, SP, 0, 8) }
+    code.bl_sym(unit.intern_sym("keel_rt_domain_shutdown"))
+    if has_int_ret {
+        code.ldr_uoff(X0, SP, 0, 4, true)
+    } else {
+        code.movz(X0, 0, 0, false)
+    }
+    code.mov_sp_reg(SP, FP)
+    code.ldp_post(FP, LR, SP, 16)
+    code.ret()
+
+    let start_off = unit.text.len()
+    unit.text.append_bytes(code.buf) catch { return Err(DirectError.Encode("oom entry text")) }
+    for i in 0..code.relocs.len() { unit.text_relocs.push(code.relocs.index_get(i)) }
+    let _ = unit.define_func("main", true, start_off, code.buf.len())
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// Per-Pod Lowering
+// ---------------------------------------------------------------------------
+fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
+             fn_id: i64, pod: CbpirPod, export_only: bool) -> Result[void, DirectError] {
+    let fd = try cur.func_row(fn_id)
+    let mut link = try cur.sym_str(fd.link_sym)
+    if link == "" { link = try cur.sym_str(fd.name_sym) }
+
+    let ret_l = try cur.type_layout(fd.ret_type)
+    if !ret_l.is_void && ret_l.size > 16 {
+        return Err(DirectError.Fallback("return type >16B in " + link))
+    }
+
+    let insts_len = a64_u32_i64(pod.insts_len)
+    let insts_start = a64_u32_i64(pod.insts_start)
+    let mut max_res = insts_len
+    let mut has_cfg_ops = false
+    let mut has_param_op = false
+    let mut has_struct_ops = false
+    for i in 0..insts_len {
+        let ins = try cur.inst_row(insts_start + i)
+        if ins.result_id != CBPIR_NONE && a64_u32_i64(ins.result_id) >= max_res {
+            max_res = a64_u32_i64(ins.result_id) + 1
+        }
+        if ins.opcode == CBPIR_OP_PHI || ins.opcode == CBPIR_OP_JUMP || ins.opcode == CBPIR_OP_BLOCK {
+            has_cfg_ops = true
+        } else if ins.opcode == CBPIR_OP_PARAM {
+            has_param_op = true
+        } else if ins.opcode == CBPIR_OP_VAR || ins.opcode == CBPIR_OP_LET {
+            has_struct_ops = true
+        }
+    }
+    let is_raw_ssa = has_cfg_ops || (has_param_op && !has_struct_ops)
+
+    let code = try CodeBuf.with_capacity(insts_len * 12 + 96)
+    let fn_state = DomainVec[i64].new()
+    fn_state.push(0)
+    let mut fctx = FnLowerCtx {
+        fn_id: fn_id,
+        pod: pod,
+        ret_type: fd.ret_type,
+        is_raw_ssa: is_raw_ssa,
+        code: code,
+        ra: RegAlloc.new(),
+        epilogue_lbl: 0,
+        ret_slot: None,
+        locals: DomainVec[LocalSlot].new(),
+        loops: DomainVec[LoopLabels].new(),
+        param_slots: DomainVec[i32].new(),
+        param_types: DomainVec[u32].new(),
+        ssa_ops: DomainVec[Option[EvalVal]].new(),
+        result_to_inst: DomainVec[u32].new(),
+        cfg_labels: DomainVec[u32].new(),
+        phi_edges: DomainVec[PhiIncoming].new(),
+        fn_state: fn_state,
+        fn_sym_ids: fn_sym_ids,
+    }
+    defer fctx.destroy()
+
+    fctx.code.base_offset = unit.text.len()
+    fctx.epilogue_lbl = fctx.code.new_label()
+
+    for _ in 0..insts_len { fctx.ssa_ops.push(None) }
+    for _ in 0..max_res { fctx.result_to_inst.push(CBPIR_NONE) }
+    for i in 0..insts_len {
+        let ins = try cur.inst_row(insts_start + i)
+        if ins.result_id != CBPIR_NONE {
+            let mut r2i = fctx.result_to_inst
+            r2i.index_set(a64_u32_i64(ins.result_id), a64_i64_u32(i))
+        }
+    }
+
+    // Prologue: save FP/LR, set FP, reserve 8-byte (2-inst) `sub sp, sp, #frame` slot.
+    fctx.code.stp_pre(FP, LR, SP, -16)
+    fctx.code.mov_sp_reg(FP, SP)
+    let sub_sp_at = fctx.code.pos()
+    fctx.code.nop()
+    fctx.code.nop()
+
+    // Bind incoming AAPCS64 parameters into local stack slots.
+    let borrowed = (fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
+    let mut gp_idx: i64 = 0
+    let mut fp_idx: i64 = 0
+    let pstart = a64_u32_i64(fd.params_start)
+    let plen = a64_u32_i64(fd.params_len)
+    for pi in 0..plen {
+        let pm = try cur.field_row(pstart + pi)
+        let is_mut_self = pi == 0 && borrowed
+        let pl = try cur.type_layout(pm.type_id)
+        if is_mut_self {
+            if gp_idx >= 8 { return Err(DirectError.Fallback(">8 GP params")) }
+            let slot = fctx.ra.alloc_slot(8, 8)
+            fctx.code.str_uoff(gp_arg_reg(gp_idx), SP, builtin.to[i64](slot), 8)
+            gp_idx += 1
+            fctx.param_slots.push(slot)
+            fctx.param_types.push(pm.type_id)
+            if pm.name_sym != CBPIR_NONE {
+                fctx.locals.push(LocalSlot {
+                    name_sym: pm.name_sym, slot_off: slot, type_id: pm.type_id,
+                    size: pl.size, is_float: false, is_signed: false, is_ptr_indirect: true,
+                })
+            }
+            continue
+        }
+        if pl.is_void {
+            fctx.param_slots.push(0)
+            fctx.param_types.push(pm.type_id)
+            continue
+        }
+        if pl.size > 16 {
+            return Err(DirectError.Fallback(">16B by-value parameter in " + link))
+        }
+        if pl.is_float {
+            if fp_idx >= 8 { return Err(DirectError.Fallback(">8 FP params")) }
+            let slot = fctx.ra.alloc_slot(pl.size, pl.align)
+            fctx.code.str_fp_uoff(fp_arg_reg(fp_idx), SP, builtin.to[i64](slot), pl.size == 8)
+            fp_idx += 1
+            fctx.param_slots.push(slot)
+            fctx.param_types.push(pm.type_id)
+            if pm.name_sym != CBPIR_NONE {
+                fctx.locals.push(LocalSlot {
+                    name_sym: pm.name_sym, slot_off: slot, type_id: pm.type_id,
+                    size: pl.size, is_float: true, is_signed: true, is_ptr_indirect: false,
+                })
+            }
+        } else if pl.size <= 8 {
+            if gp_idx >= 8 { return Err(DirectError.Fallback(">8 GP params")) }
+            let w = if pl.size <= 1 { 1 } else if pl.size <= 2 { 2 } else if pl.size <= 4 { 4 } else { 8 }
+            let slot = fctx.ra.alloc_slot(w, pl.align)
+            fctx.code.str_uoff(gp_arg_reg(gp_idx), SP, builtin.to[i64](slot), w)
+            gp_idx += 1
+            fctx.param_slots.push(slot)
+            fctx.param_types.push(pm.type_id)
+            if pm.name_sym != CBPIR_NONE {
+                fctx.locals.push(LocalSlot {
+                    name_sym: pm.name_sym, slot_off: slot, type_id: pm.type_id,
+                    size: pl.size, is_float: false, is_signed: pl.is_signed, is_ptr_indirect: false,
+                })
+            }
+        } else {
+            if gp_idx + 2 > 8 { return Err(DirectError.Fallback(">8 GP params (composite)")) }
+            let slot = fctx.ra.alloc_slot(16, pl.align)
+            fctx.code.str_uoff(gp_arg_reg(gp_idx), SP, builtin.to[i64](slot), 8)
+            fctx.code.str_uoff(gp_arg_reg(gp_idx + 1), SP, builtin.to[i64](slot) + 8, 8)
+            gp_idx += 2
+            fctx.param_slots.push(slot)
+            fctx.param_types.push(pm.type_id)
+            if pm.name_sym != CBPIR_NONE {
+                fctx.locals.push(LocalSlot {
+                    name_sym: pm.name_sym, slot_off: slot, type_id: pm.type_id,
+                    size: pl.size, is_float: false, is_signed: false, is_ptr_indirect: false,
+                })
+            }
+        }
+    }
+
+    if !ret_l.is_void {
+        let rsz = if ret_l.size <= 8 { 8 } else { 16 }
+        fctx.ret_slot = Some(fctx.ra.alloc_slot(rsz, 8))
+    }
+
+    let blocks_len = a64_u32_i64(pod.blocks_len)
+    if blocks_len == 0 {
+        fctx.code.b_label(fctx.epilogue_lbl)
+    } else if is_raw_ssa {
+        try lower_raw_ssa_pod(cur, unit, fctx)
+    } else {
+        let _ = try lower_structured_block(cur, unit, fctx, pod.entry_block, false)
+        if !fctx.is_terminated() {
+            if let Some(rs) = fctx.ret_slot {
+                fctx.code.str_uoff(XZR, SP, builtin.to[i64](rs), 8)
+                if ret_l.size > 8 { fctx.code.str_uoff(XZR, SP, builtin.to[i64](rs) + 8, 8) }
+            }
+        }
+    }
+
+    // Epilogue
+    fctx.code.bind_label(fctx.epilogue_lbl)
+    if let Some(rs) = fctx.ret_slot {
+        let roff = builtin.to[i64](rs)
+        if ret_l.is_float {
+            fctx.code.ldr_fp_uoff(V0, SP, roff, ret_l.size == 8)
+        } else if ret_l.is_scalar {
+            let w = if ret_l.size <= 1 { 1 } else if ret_l.size <= 2 { 2 } else if ret_l.size <= 4 { 4 } else { 8 }
+            fctx.code.ldr_uoff(X0, SP, roff, w, ret_l.is_signed)
+        } else if ret_l.size <= 8 {
+            fctx.code.ldr_uoff(X0, SP, roff, 8, false)
+        } else {
+            fctx.code.ldr_uoff(X0, SP, roff, 8, false)
+            fctx.code.ldr_uoff(X1, SP, roff + 8, 8, false)
+        }
+    }
+    fctx.code.mov_sp_reg(SP, FP)
+    fctx.code.ldp_post(FP, LR, SP, 16)
+    fctx.code.ret()
+
+    try fctx.code.patch_sub_sp_pair(sub_sp_at, fctx.ra.aligned_frame_size())
+    try fctx.code.patch_branches()
+
+    let fn_off = unit.text.len()
+    unit.text.append_bytes(fctx.code.buf) catch { return Err(DirectError.Encode("oom append fn text")) }
+    for i in 0..fctx.code.relocs.len() { unit.text_relocs.push(fctx.code.relocs.index_get(i)) }
+    let _ = unit.define_func(link, !export_only, fn_off, fctx.code.buf.len())
+    return Ok(void)
+}
+
+// ---------------------------------------------------------------------------
+// Raw SSA CFG Pod Lowering (with swap-safe PHI edge copies!)
+// ---------------------------------------------------------------------------
+fn lower_raw_ssa_pod(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx) -> Result[void, DirectError] {
+    let blocks_len = a64_u32_i64(fctx.pod.blocks_len)
+    let blocks_start = a64_u32_i64(fctx.pod.blocks_start)
+    let insts_start = a64_u32_i64(fctx.pod.insts_start)
+
+    for _ in 0..blocks_len { fctx.cfg_labels.push(fctx.code.new_label()) }
+
+    for bi in 0..blocks_len {
+        let blk = try cur.block_row(blocks_start + bi)
+        let is_start = a64_u32_i64(blk.insts_start)
+        let is_len = a64_u32_i64(blk.insts_len)
+        for ii in 0..is_len {
+            let inst_local = try cur.extra_at(is_start + ii)
+            let ins = try cur.inst_row(insts_start + a64_u32_i64(inst_local))
+            if ins.opcode == CBPIR_OP_PHI {
+                let pl = try cur.type_layout(ins.type_id)
+                let slot = fctx.ra.alloc_slot(if pl.size < 8 { 8 } else { pl.size }, pl.align)
+                let mut ops = fctx.ssa_ops
+                ops.index_set(a64_u32_i64(inst_local), Some(EvalVal {
+                    op: Operand.Slot(slot, a64_i64_u32(pl.size), pl.is_signed, pl.is_float),
+                    type_id: ins.type_id,
+                }))
+                let es = a64_u32_i64(ins.op0)
+                let elen = a64_u32_i64(ins.op1)
+                let mut k: i64 = 0
+                while k + 1 < elen {
+                    let pred = try cur.extra_at(es + k)
+                    let vid = try cur.extra_at(es + k + 1)
+                    fctx.phi_edges.push(PhiIncoming {
+                        pred_blk: pred, succ_blk: a64_i64_u32(bi),
+                        phi_slot: slot, val_id: vid, size: pl.size, is_float: pl.is_float,
+                    })
+                    k += 2
+                }
+            }
+        }
+    }
+
+    if fctx.pod.entry_block != 0 {
+        fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(fctx.pod.entry_block)))
+    }
+
+    for bi in 0..blocks_len {
+        fctx.ra.invalidate_cache()
+        fctx.set_terminated(false)
+        fctx.code.bind_label(fctx.cfg_labels.index_get(bi))
+        let blk = try cur.block_row(blocks_start + bi)
+        let is_start = a64_u32_i64(blk.insts_start)
+        let is_len = a64_u32_i64(blk.insts_len)
+        for ii in 0..is_len {
+            if fctx.is_terminated() { break }
+            let inst_local = try cur.extra_at(is_start + ii)
+            let ins = try cur.inst_row(insts_start + a64_u32_i64(inst_local))
+            if ins.opcode == CBPIR_OP_PHI { continue }
+            if ins.opcode == CBPIR_OP_JUMP {
+                try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op0)
+                fctx.spill_ssa_temps()
+                fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op0)))
+                fctx.set_terminated(true)
+                continue
+            }
+            if ins.opcode == CBPIR_OP_BRANCH {
+                let cond = try eval_val(cur, unit, fctx, ins.op0)
+                let t_has = has_phi_edge(fctx, a64_i64_u32(bi), ins.op1)
+                let f_has = has_phi_edge(fctx, a64_i64_u32(bi), ins.op2)
+                let cr = fctx.ra.materialize_gp(fctx.code, cond.op, X16)
+                let tmp_s = fctx.ra.alloc_slot(8, 8)
+                fctx.code.str_uoff(cr, SP, builtin.to[i64](tmp_s), 8)
+                fctx.spill_ssa_temps()
+                fctx.code.ldr_uoff(X16, SP, builtin.to[i64](tmp_s), 8, false)
+                if !t_has && !f_has {
+                    fctx.code.cbnz_label(X16, fctx.cfg_labels.index_get(a64_u32_i64(ins.op1)), false)
+                    fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op2)))
+                } else {
+                    let t_tramp = fctx.code.new_label()
+                    fctx.code.cbnz_label(X16, t_tramp, false)
+                    try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op2)
+                    fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op2)))
+                    fctx.code.bind_label(t_tramp)
+                    fctx.ra.invalidate_cache()
+                    try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), ins.op1)
+                    fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(ins.op1)))
+                }
+                fctx.set_terminated(true)
+                continue
+            }
+            if ins.opcode == CBPIR_OP_SWITCH {
+                let sel = try eval_val(cur, unit, fctx, ins.op2)
+                let sl = try cur.type_layout(sel.type_id)
+                let sr = fctx.ra.materialize_gp(fctx.code, sel.op, X16)
+                let sel_slot = fctx.ra.alloc_slot(8, 8)
+                fctx.code.str_uoff(sr, SP, builtin.to[i64](sel_slot), 8)
+                fctx.spill_ssa_temps()
+                let def_blk = try cur.extra_at(a64_u32_i64(ins.op0))
+                let num_cases = (a64_u32_i64(ins.op1) - 1) / 2
+                let case_tramps = DomainVec[u32].new()
+                defer case_tramps.drop()
+                for ci in 0..num_cases {
+                    let cid = try cur.extra_at(a64_u32_i64(ins.op0) + 1 + ci * 2)
+                    let cval = builtin.bitcast[i64]((try cur.const_row(cid)).bits_or_off)
+                    let tlbl = fctx.code.new_label()
+                    case_tramps.push(tlbl)
+                    fctx.code.ldr_uoff(X16, SP, builtin.to[i64](sel_slot), 8, sl.is_signed)
+                    fctx.ra.emit_cmp_fold(fctx.code, X16, Operand.Imm(cval, 8, sl.is_signed), sl.size > 4)
+                    fctx.code.b_cond_label(Cond.Eq, tlbl)
+                }
+                try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), def_blk)
+                fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(def_blk)))
+                for ci in 0..num_cases {
+                    let target_blk = try cur.extra_at(a64_u32_i64(ins.op0) + 2 + ci * 2)
+                    fctx.code.bind_label(case_tramps.index_get(ci))
+                    fctx.ra.invalidate_cache()
+                    try emit_phi_edge_copies(cur, unit, fctx, a64_i64_u32(bi), target_blk)
+                    fctx.code.b_label(fctx.cfg_labels.index_get(a64_u32_i64(target_blk)))
+                }
+                fctx.set_terminated(true)
+                continue
+            }
+            let _ = try lower_inst(cur, unit, fctx, inst_local, true)
+        }
+    }
+    return Ok(void)
+}
+
+fn has_phi_edge(fctx: FnLowerCtx, pred: u32, succ: u32) -> bool {
+    for i in 0..fctx.phi_edges.len() {
+        let e = fctx.phi_edges.index_get(i)
+        if e.pred_blk == pred && e.succ_blk == succ { return true }
+    }
+    return false
+}
+
+fn emit_phi_edge_copies(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
+                        pred: u32, succ: u32) -> Result[void, DirectError] {
+    let tmps = DomainVec[i32].new()
+    defer tmps.drop()
+    let idxs = DomainVec[i64].new()
+    defer idxs.drop()
+    for i in 0..fctx.phi_edges.len() {
+        let e = fctx.phi_edges.index_get(i)
+        if e.pred_blk == pred && e.succ_blk == succ {
+            let v = try eval_val(cur, unit, fctx, e.val_id)
+            let tmp = fctx.ra.alloc_slot(if e.size < 8 { 8 } else { e.size }, 8)
+            fctx.ra.store_op_to_slot(fctx.code, v.op, tmp, e.size, e.is_float)
+            tmps.push(tmp)
+            idxs.push(i)
+        }
+    }
+    for k in 0..idxs.len() {
+        let e = fctx.phi_edges.index_get(idxs.index_get(k))
+        let tmp = tmps.index_get(k)
+        fctx.ra.emit_memcpy_sp(fctx.code, e.phi_slot, tmp, e.size)
+    }
+    return Ok(void)
+}
