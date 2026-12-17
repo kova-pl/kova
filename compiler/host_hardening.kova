@@ -9,9 +9,8 @@ import host_debug_decode
 import host_directory
 import host_platform
 import runtime_abi
-import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
-import std.crypto.{sha256_hex_bytes}
 import std.text.{contains, ends_with, starts_with, to_lower}
 
 extern "C" fn keel_rt_host_rss_bytes() -> u64
@@ -192,30 +191,30 @@ pub fn host_inspect_macho_dylib(path: String) -> Result[HostDylibAbi, String] {
     let base = host_path_basename(path)
     let fs = try BuildCacheFs.open(if parent == "" { "." } else { parent })
     defer fs.destroy()
-    let bytes = try fs.read_bytes(base, 67108864)
-    defer bytes.drop()
-    if bytes.len() < 32 { return Err("truncated Mach-O dylib") }
-    if hdd_load(bytes, 0, 4, false) != 0xfeedfacf { return Err("not a 64-bit Mach-O binary") }
-    if hdd_load(bytes, 12, 4, false) != 6 { return Err("not a Mach-O MH_DYLIB") }
-    let ncmds = builtin.lossy_to[i64](hdd_load(bytes, 16, 4, false))
-    let sizeofcmds = builtin.lossy_to[i64](hdd_load(bytes, 20, 4, false))
-    let limit = 32 + sizeofcmds
-    if sizeofcmds < 0 || limit > bytes.len() { return Err("invalid Mach-O load command size") }
-    let mut at: i64 = 32
+    let header = fs.read_range(base, 0, 32) catch { return Err("truncated Mach-O dylib") }
+    defer header.drop()
+    if hdd_load(header, 0, 4, false) != 0xfeedfacf { return Err("not a 64-bit Mach-O binary") }
+    if hdd_load(header, 12, 4, false) != 6 { return Err("not a Mach-O MH_DYLIB") }
+    let ncmds = builtin.lossy_to[i64](hdd_load(header, 16, 4, false))
+    let sizeofcmds = builtin.lossy_to[i64](hdd_load(header, 20, 4, false))
+    if sizeofcmds < 0 || sizeofcmds > 1048576 { return Err("invalid Mach-O load command size") }
+    let cmds = fs.read_range(base, 32, sizeofcmds) catch { return Err("invalid Mach-O load command size") }
+    defer cmds.drop()
+    let mut at: i64 = 0
     let mut install_name = ""
     let mut uuid = ""
     for _ in 0..ncmds {
-        if at > limit - 8 { break }
-        let cmd = hdd_load(bytes, at, 4, false)
-        let cmdsize = builtin.lossy_to[i64](hdd_load(bytes, at + 4, 4, false))
-        if cmdsize < 8 || cmdsize > limit - at { break }
+        if at > sizeofcmds - 8 { break }
+        let cmd = hdd_load(cmds, at, 4, false)
+        let cmdsize = builtin.lossy_to[i64](hdd_load(cmds, at + 4, 4, false))
+        if cmdsize < 8 || cmdsize > sizeofcmds - at { break }
         if cmd == 0x0d && cmdsize >= 24 { // LC_ID_DYLIB
-            let name_offset = builtin.lossy_to[i64](hdd_load(bytes, at + 8, 4, false))
+            let name_offset = builtin.lossy_to[i64](hdd_load(cmds, at + 8, 4, false))
             if name_offset >= 24 && name_offset < cmdsize {
-                install_name = hdd_cstr(bytes, at + name_offset, at + cmdsize)
+                install_name = hdd_cstr(cmds, at + name_offset, at + cmdsize)
             }
         } else if cmd == 0x1b && cmdsize >= 24 { // LC_UUID
-            uuid = hdd_hex(bytes, at + 8, at + 24)
+            uuid = hdd_hex(cmds, at + 8, at + 24)
         }
         at += cmdsize
     }
@@ -226,8 +225,7 @@ pub fn host_inspect_macho_dylib(path: String) -> Result[HostDylibAbi, String] {
     if str_len(uuid) != 32 {
         return Err("libkeel_rt.dylib is missing LC_UUID")
     }
-    let digest = sha256_hex_bytes(domain_byte_string(bytes))
-    return Ok(HostDylibAbi { install_name: install_name, uuid: uuid, digest: digest })
+    return Ok(HostDylibAbi { install_name: install_name, uuid: uuid, digest: uuid })
 }
 
 pub fn host_debug_dylib_abi_fingerprint(path: String) -> String {
