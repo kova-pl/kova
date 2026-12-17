@@ -80,3 +80,28 @@ def test_relay_preserves_exact_boundary_through_direct_and_wrapped_calls(kova, e
     for invalid in (code.replace("sync(f)", "sync(g)"), code.replace("sync(f)", "send(f)")):
         errors = kova.diagnostics(kova.source("bad.kova", invalid))
         assert any(e["code"] == "E0905" and "requires Sync" in e["message"] for e in errors), errors
+
+
+@pytest.mark.parametrize("generic", [False, True])
+def test_method_reports_the_unproved_capture_type(kova, generic):
+    code = f"""
+@thread_bound
+struct Owner {{ value: i64 }}
+struct Receiver {{ value: i64 }}
+impl Receiver {{
+    @callback_sync(work)
+    @io
+    fn invoke{"[T]" if generic else ""}(self, {"arg: T, " if generic else ""}work: fn() -> i64) -> i64 {{
+        return self.value + work()
+    }}
+}}
+@io
+fn main() -> i64 {{
+    let dst = Owner {{ value: 1 }}
+    let r = Receiver {{ value: 2 }}
+    return r.invoke{"[i64](1, " if generic else "("}|| {{ return dst.value }})
+}}
+"""
+    errors = kova.diagnostics(kova.source("method.kova", code))
+    assert any(e["code"] == "E0905" and "Owner" in e["message"] for e in errors), errors
+    kova.run("check", kova.source("positive.kova", code.replace("@thread_bound", "")))

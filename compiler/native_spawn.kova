@@ -87,23 +87,29 @@ fn captured_callback_proved(decl_scope: DeclScope, node: BodyEffectNode, slot: i
     return false
 }
 
-fn callback_proved(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, value: String, bound: i64) -> bool {
+fn callback_evidence_failure(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, value: String, bound: i64) -> String {
     let target = effect_callable(frame_scope, value)
-    if target > 0 { return true }
-    if target == 0 { return callback_parameter_proved(decl_scope, frame_scope, value, bound) }
-    if -target > st_effect_nodes(frame_scope).len() { return false }
+    if target > 0 { return "" }
+    if target == 0 {
+        if callback_parameter_proved(decl_scope, frame_scope, value, bound) { return "" }
+        let annotation = if bound == CAP_BOUND_SEND { "@callback_send" } else { "@callback_sync" }
+        return "pass a known closure or declare " + annotation + " on the forwarding parameter"
+    }
+    if -target > st_effect_nodes(frame_scope).len() { return "unknown closure environment" }
     let node = st_effect_nodes(frame_scope).index_get(-target - 1)
-    let Some(body) = node.source_body else { return false }
-    if !body.closure { return false }
-    if body.captures == 0 { return node.closure_transfer_shape == 0 }
+    let Some(body) = node.source_body else { return "unknown closure environment" }
+    if !body.closure { return "unknown closure environment" }
+    if body.captures == 0 { return if node.closure_transfer_shape == 0 { "" } else { "inconsistent closure environment" } }
     let shape = node.closure_transfer_shape
-    if shape == 0 || ivec_len(shape) != body.captures + 2 { return false }
+    if shape == 0 || ivec_len(shape) != body.captures + 2 { return "unknown closure environment" }
     for i in 2..ivec_len(shape) {
         let ty = ivec_get(shape, i)
         if aggregate_kind(decl_scope, ty) == AGG_FN && captured_callback_proved(decl_scope, node, i, bound, false) { continue }
-        if !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, bound) { return false }
+        if !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, bound) {
+            return "capture " + i64_text(i - 1) + " has type `" + type_name(input_scope, decl_scope, ty) + "`"
+        }
     }
-    return true
+    return ""
 }
 
 fn check_callback_bounds(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, declaration: i64, operands: i64) {
@@ -119,10 +125,12 @@ fn check_callback_bounds(input_scope: InputScope, decl_scope: DeclScope, frame_s
         let value = svec_get(values, index)
         if bound == 0 {
             scoped_callback_forward(frame_scope, pos, value)
-        } else if !callback_proved(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, value, bound) {
+        } else {
+            let failure = callback_evidence_failure(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, value, bound)
+            if failure == "" { continue }
             let name = token_text(token_buffer_of(input_scope), declaration)
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0905",
-                name + " callback " + i64_text(index) + " requires " + capability_name(bound) + " evidence for its environment")
+                name + " callback " + i64_text(index) + " requires " + capability_name(bound) + " evidence for its environment. " + failure)
         }
     }
 }
