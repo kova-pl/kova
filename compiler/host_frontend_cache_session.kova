@@ -26,6 +26,9 @@ import frontend_sources
 import frontend_cache_port
 import stage1.storage.text.{domain_split}
 import std.text.{contains, ends_with, find_byte_offset, starts_with}
+import pir_abi_image
+import stage1.pir.pir_model.{PirDigest}
+import stage1.pir.pir_verify_scc.{PirEffectContract}
 import host_frontend_cache_inputs
 import host_frontend_cache_entry
 
@@ -164,11 +167,15 @@ struct HfcSession {
     interface_cas: Option[ProjectionCas],
     cache_root: String,
     comptime_frame: bool,
+    pir_mode: bool = false,
     local: String,
     state_key: String,
     key: String,
     inputs: HfcInputs,
     base: Option[HfcEntry],
+    pir_base: Option[HfcPirEntry] = None,
+    pir_bmetas: DomainMap[String, String],
+    pir_loaded_ext: DomainMap[String, HfcFile],
     pending: DomainVec[HfcPackage],
     loaded: DomainVec[String],
     source_digests: DomainMap[String, String],
@@ -199,6 +206,9 @@ fn hfc_destroy_session(session: HfcSession) {
     let paths = inputs.paths
     let deferred_sources = inputs.deferred_sources
     let base = session.base
+    let pir_base = session.pir_base
+    let pir_bmetas = session.pir_bmetas
+    let pir_loaded_ext = session.pir_loaded_ext
     let pending = session.pending
     let loaded = session.loaded
     let patches = session.patches
@@ -218,6 +228,9 @@ fn hfc_destroy_session(session: HfcSession) {
     inputs.snapshot.destroy()
     if let Some(directory) = memo { directory.destroy() }
     if let Some(entry) = base { hfc_destroy_entry(entry) }
+    if let Some(entry) = pir_base { hfc_destroy_pir_entry(entry) }
+    pir_bmetas.drop()
+    pir_loaded_ext.drop()
     hfc_destroy_packages(pending)
     loaded.drop()
     session.source_digests.drop()
@@ -482,9 +495,11 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut session = HfcSession {
         project: project, services: services, fs: fs, interface_cas: interface_cas, local: local,
-        cache_root: cache_root, comptime_frame: comptime_frame,
+        cache_root: cache_root, comptime_frame: comptime_frame, pir_mode: false,
         state_key: "", key: "", inputs: inputs, source_digests: DomainMap[String, String].new(),
-        base: None, pending: DomainVec[HfcPackage].new(), loaded: DomainVec[String].new(), patches: DomainVec[HfcPatch].new(),
+        base: None, pir_base: None, pir_bmetas: DomainMap[String, String].new(),
+        pir_loaded_ext: DomainMap[String, HfcFile].new(),
+        pending: DomainVec[HfcPackage].new(), loaded: DomainVec[String].new(), patches: DomainVec[HfcPatch].new(),
         imports: DomainMap[String, String].new(), surfaces: DomainMap[String, String].new(),
         import_graph: DomainMap[String, DomainVec[String]].new(),
         projections: DomainMap[String, String].new(),
@@ -729,6 +744,10 @@ pub fn host_frontend_kir(frontend: Option[HfcScope]) -> String {
 pub fn host_frontend_changed_package(frontend: Option[HfcScope]) -> String {
     let Some(session) = hfc_session(frontend) else { return "" }
     if session.mode != 2 { return "" }
+    if session.pir_mode {
+        let Some(entry) = session.pir_base else { return "" }
+        return entry.packages.index_get(session.patches.index_get(session.next_patch).package_index).name
+    }
     let Some(entry) = session.base else { return "" }
     return entry.packages.index_get(session.patches.index_get(session.next_patch).package_index).name
 }
@@ -776,17 +795,27 @@ pub fn host_frontend_note_loaded(frontend: Option[HfcScope], project: i64, path:
     // Never keep a path or digest allocated in the parser's scratch arena.
     // Both key and stamp come from the outer, pre-resolution observation.
     if let Some(file) = session.inputs.deferred_sources.get(path) {
-        let Some(capture) = session.inputs.capture else { return }
-        let prior = capture.files.get_or_insert(file.path, file)
-        let expected = if prior.sha256 != "" { prior.sha256 } else {
+        let expected = if let Some(capture) = session.inputs.capture {
+            let prior = capture.files.get_or_insert(file.path, file)
+            if prior.sha256 != "" { prior.sha256 } else {
+                hfc_file_digest(path) catch error {
+                    hfc_reject_source(frontend, session, error)
+                    return
+                }
+            }
+        } else {
             hfc_file_digest(path) catch error {
                 hfc_reject_source(frontend, session, error)
                 return
             }
         }
-        if projected || host_content_sha256(source) != expected {
+        let actual = host_content_sha256(source)
+        if projected || actual != expected {
             hfc_reject_source(frontend, session, "source differs from frontend fingerprint " + path)
             return
+        }
+        if session.pir_mode && session.mode == 0 {
+            let _ = session.pir_loaded_ext.insert(id, HfcFile { id: id, path: file.path, digest: actual })
         }
         session.loaded.push(id)
         return
@@ -794,6 +823,10 @@ pub fn host_frontend_note_loaded(frontend: Option[HfcScope], project: i64, path:
     if !projected && !hfc_check_source_matches(session.source_digests, id, path, source, bmeta) {
         hfc_reject_source(frontend, session, "source differs from frontend fingerprint " + path)
         return
+    }
+    if session.pir_mode && session.mode == 0 && !projected && !starts_with(id, "@project/") {
+        let canonical = session.inputs.paths.get(id) ?? path
+        let _ = session.pir_loaded_ext.insert(id, HfcFile { id: id, path: canonical, digest: host_content_sha256(source) })
     }
     session.loaded.push(id)
 }
@@ -806,6 +839,21 @@ fn hfc_package_at(session: HfcSession, entry: HfcEntry, path: String) -> i64 {
 pub fn host_frontend_bmeta(frontend: Option[HfcScope], path: String) -> String {
     let Some(mut session) = hfc_session(frontend) else { return "" }
     if session.mode != 2 { return "" }
+    if session.pir_mode {
+        let Some(entry) = session.pir_base else { return "" }
+        let Some(id) = session.inputs.ids.get(path) else { return "" }
+        let index = hfc_pir_package_index(entry.packages, id)
+        if index < 0 || index == session.patches.index_get(session.next_patch).package_index { return "" }
+        let pkg = entry.packages.index_get(index)
+        if pkg.has_main || pkg.files.len() != 1 { return "" }
+        if pkg.bmeta_payload == "" {
+            session.projection_failed = true
+            hfc_set_session(frontend, session)
+            return ""
+        }
+        hfc_debug("PIR package metadata hit for " + pkg.name)
+        return pkg.bmeta_payload
+    }
     let Some(entry) = session.base else { return "" }
     let index = hfc_package_at(session, entry, path)
     if index < 0 || index == session.patches.index_get(session.next_patch).package_index { return "" }
@@ -825,6 +873,12 @@ pub fn host_frontend_bmeta(frontend: Option[HfcScope], path: String) -> String {
 pub fn host_frontend_imports(frontend: Option[HfcScope], path: String) -> String {
     let Some(session) = hfc_session(frontend) else { return "" }
     if session.mode != 2 { return "" }
+    if session.pir_mode {
+        let Some(entry) = session.pir_base else { return "" }
+        let Some(id) = session.inputs.ids.get(path) else { return "" }
+        let index = hfc_pir_package_index(entry.packages, id)
+        return if index < 0 { "" } else { entry.packages.index_get(index).imports }
+    }
     let Some(entry) = session.base else { return "" }
     let index = hfc_package_at(session, entry, path)
     return if index < 0 { "" } else { entry.packages.index_get(index).imports }
@@ -878,8 +932,12 @@ pub fn host_frontend_record_surface(frontend: Option[HfcScope], file: String, so
 pub fn host_frontend_builtin_fallback(frontend: Option[HfcScope], name: String) {
     let Some(mut session) = hfc_session(frontend) else { return }
     if session.mode != 2 { return }
-    let Some(entry) = session.base else { return }
-    if hfc_strings_have(entry.shadowed, name) {
+    let shadowed_hit = if session.pir_mode {
+        if let Some(entry) = session.pir_base { hfc_strings_have(entry.shadowed, name) } else { false }
+    } else if let Some(entry) = session.base {
+        hfc_strings_have(entry.shadowed, name)
+    } else { false }
+    if shadowed_hit {
         session.shadowed_use = true
         hfc_set_session(frontend, session)
         hfc_debug("patch: program-wide declaration shadows builtin " + name)
@@ -944,10 +1002,17 @@ fn hfc_store_package(session: HfcSession, name: String, files_json: String, func
                      has_main: bool, body: String) -> Result[void, String] {
     let displays = try hfc_json_strings(files_json)
     defer displays.drop()
-    let metadata = try build_bmeta_parse_json(bmeta_envelope(body, 1))
+    let enveloped = bmeta_envelope(body, 1)
+    let metadata = try build_bmeta_parse_json(enveloped)
     defer metadata.symbols.drop()
     if metadata.pkg != name { return Err("frontend package metadata name mismatch") }
-    let digest = try hfc_store_bmeta(session, metadata)
+    let digest = if session.pir_mode {
+        let payload = if metadata.payload != "" { metadata.payload } else { enveloped }
+        let _saved = session.pir_bmetas.insert(name, payload)
+        host_frontend_digest(payload)
+    } else {
+        try hfc_store_bmeta(session, metadata)
+    }
 
     let functions = try hfc_json_strings(functions_json)
     let files = DomainVec[String].new()
@@ -1181,7 +1246,377 @@ pub fn host_frontend_disable_patch(frontend: Option[HfcScope]) {
     session.projection_failed = false
     if let Some(entry) = session.base { hfc_destroy_entry(entry) }
     session.base = None
+    if let Some(entry) = session.pir_base { hfc_destroy_pir_entry(entry) }
+    session.pir_base = None
+    session.pir_bmetas.clear()
+    session.pir_loaded_ext.clear()
+    hfc_destroy_packages(session.pending)
+    session.pending = DomainVec[HfcPackage].new()
     hfc_set_session(frontend, session)
+}
+
+// ── PIR Package-Level Incremental Frontend Cache Session Operations ──────────
+
+fn hfc_pir_slot_name(state_key: String) -> String {
+    return "pir-frontend-v1-" + build_str_slice(state_key, 0, 16) + ".kprf"
+}
+
+fn hfc_pir_read_entry_bytes(session: HfcSession) -> Result[Option[DomainBytes], String] {
+    let name = hfc_pir_slot_name(session.state_key)
+    if session.local != "" {
+        let dir = BuildCacheFs.open(session.local) catch { return Ok(None) }
+        defer dir.destroy()
+        if !dir.is_file(name) { return Ok(None) }
+        let data = try dir.read_bytes(name, HFC_INPUT_LIMIT)
+        return Ok(Some(data))
+    }
+    let rel = hfc_blob("pir-entries", session.state_key, ".kprf")
+    if !session.fs.is_file(rel) { return Ok(None) }
+    let data = try session.fs.read_bytes(rel, HFC_INPUT_LIMIT)
+    return Ok(Some(data))
+}
+
+fn hfc_pir_write_entry_bytes(session: HfcSession, data: DomainBytes) -> Result[void, String] {
+    if data.len() > HFC_INPUT_LIMIT { return Err("PIR frontend cache entry exceeds limit") }
+    let name = hfc_pir_slot_name(session.state_key)
+    if session.local != "" {
+        let dir = try build_cache_directory(session.local)
+        defer dir.destroy()
+        return dir.write_bytes_atomic(name, data)
+    }
+    let rel = hfc_blob("pir-entries", session.state_key, ".kprf")
+    try session.fs.mkdir_all(hfc_dirname(rel))
+    return session.fs.write_bytes_atomic(rel, data)
+}
+
+fn hfc_pir_validate_ext_deps(session: HfcSession, entry: HfcPirEntry) -> bool {
+    for id in entry.loaded {
+        if !session.inputs.paths.contains(id) { return false }
+    }
+    for dep in entry.ext_deps {
+        let Some(current_path) = session.inputs.paths.get(dep.id) else { return false }
+        if current_path != dep.path { return false }
+        let digest = hfc_input_digest(session.inputs, current_path) catch { return false }
+        if digest != dep.digest { return false }
+    }
+    return true
+}
+
+fn hfc_pir_restore_loaded(session: HfcSession, entry: HfcPirEntry) {
+    let services = session.services
+    services.reset_loaded(session.project)
+    for id in entry.loaded {
+        if let Some(path) = session.inputs.paths.get(id) {
+            services.record_loaded(session.project, path)
+        }
+    }
+    if let Some(capture) = session.inputs.capture {
+        for dep in entry.ext_deps {
+            if let Some(file) = session.inputs.deferred_sources.get(dep.path) {
+                let _ = capture.files.get_or_insert(file.path, file)
+            }
+        }
+    }
+}
+
+fn hfc_pir_schedule_patches(session: HfcSession, entry: HfcPirEntry) -> Result[void, String] {
+    let owners = DomainMap[String, i64].new()
+    let pending = DomainMap[i64, HfcPatch].new()
+    let roots = DomainVec[i64].new()
+    let graph = DomainVec[DomainVec[i64]].new()
+    defer { owners.drop(); pending.drop(); roots.drop(); graph.drop() }
+    defer { for edges in graph { edges.drop() } }
+    for i in 0..entry.packages.len() {
+        for file in entry.packages.index_get(i).files {
+            if owners.contains(file) { return Err("ambiguous PIR package ownership") }
+            let _owner = owners.insert(file, i)
+        }
+    }
+    for pkg in entry.packages {
+        let edges = DomainVec[i64].new()
+        for path in pkg.dependencies {
+            if let Some(owner) = owners.get(path) { edges.push(owner) }
+        }
+        graph.push(edges)
+    }
+    for patch in session.patches {
+        roots.push(patch.package_index)
+        let _pending = pending.insert(patch.package_index, patch)
+    }
+    let batches = scc_dependency_batches(graph, roots) catch { return Err("invalid PIR dependency graph") }
+    defer { for batch in batches { batch.drop() }; batches.drop() }
+    session.patches.clear()
+    for batch in batches {
+        for node in batch {
+            let Some(patch) = pending.get(node) else { continue }
+            if batch.len() != 1 { return Err("edited PIR dependency SCC requires joint frontend pass") }
+            session.patches.push(patch)
+        }
+    }
+    hfc_debug("scheduled PIR SCC patches: " + build_i64_text(session.patches.len()))
+    return Ok(void)
+}
+
+fn hfc_pir_prepare_patches(session: HfcSession, entry: HfcPirEntry) -> Result[bool, String] {
+    if entry.files.len() != session.inputs.files.len() { return Ok(false) }
+    for i in 0..entry.files.len() {
+        if session.inputs.files.index_get(i).id != entry.files.index_get(i).id { return Ok(false) }
+    }
+    for i in 0..entry.files.len() {
+        let file = session.inputs.files.index_get(i)
+        if file.digest == entry.files.index_get(i).digest { continue }
+        let index = hfc_pir_package_index(entry.packages, file.id)
+        if !entry.patchable || entry.thread_local || index < 0 { return Err(file.id) }
+        let pkg = entry.packages.index_get(index)
+        if pkg.surface == "" || pkg.files.len() != 1 || pkg.bmeta_payload == "" || pkg.domain_unsafe {
+            return Err(file.id)
+        }
+        session.patches.push(HfcPatch { file: file, package_index: index })
+    }
+    if session.patches.len() == 0 { return Ok(false) }
+    try hfc_pir_schedule_patches(session, entry)
+    return Ok(true)
+}
+
+pub fn host_frontend_begin_pir(frontend: Option[HfcScope], project: i64, options_key: String) -> i64 {
+    host_frontend_end(frontend)
+    let Some(scope) = frontend else { return 0 }
+    if project == 0 { return 0 }
+    let enabled = unsafe { keel_env_get("KEEL_FRONTEND_CACHE") }
+    if enabled == "0" || enabled == "false" || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" { return 0 }
+    let project_root = scope.services.project_root(project)
+    if project_root == "" { return 0 }
+    let root = hfc_canonical(project_root)
+    if root == "" { return 0 }
+    hno_begin_project(scope.capture, project, root)
+    let mut session = hfc_open_session(project, root, options_key, scope, false, true) catch error {
+        if let Some(capture) = scope.capture { hno_abort(capture, error) }
+        hfc_debug("PIR frontend cache open failed: " + error)
+        return 0
+    }
+    session.pir_mode = true
+    let compiler = hfc_cached_compiler_digest(Some(scope)) catch {
+        hfc_set_session(frontend, session)
+        return 1
+    }
+    let material = build_buf_new()
+    build_buf_push_str(material, "keel.frontend.pir-deps.v1\n")
+    hfc_hash_files(material, session.inputs.dependencies)
+    let deps_digest = host_frontend_digest(build_buf_as_str(material))
+    session.state_key = cacheable_environment_fingerprint("frontend-pir-v1", [compiler, options_key, deps_digest])
+    session.key = hfc_entry_key(session.state_key, session.inputs.files)
+
+    let raw = hfc_pir_read_entry_bytes(session) catch {
+        session.invalidations += 1
+        hfc_debug("corrupt PIR frontend cache read; rebuilding")
+        hfc_set_session(frontend, session)
+        return 1
+    }
+    if let Some(data) = raw {
+        let decoded = hfc_pir_decode_entry(data, session.state_key)
+        data.drop()
+        match decoded {
+            Ok(entry) => {
+                if !hfc_pir_validate_ext_deps(session, entry) {
+                    hfc_destroy_pir_entry(entry)
+                    session.invalidations += 1
+                    hfc_debug("PIR frontend cache external dependency changed; rebuilding")
+                } else if entry.key == session.key && entry.files.len() == session.inputs.files.len() {
+                    let mut all_match = true
+                    for i in 0..entry.files.len() {
+                        let a = entry.files.index_get(i)
+                        let b = session.inputs.files.index_get(i)
+                        if a.id != b.id || a.digest != b.digest { all_match = false; break }
+                    }
+                    if all_match {
+                        session.whole_hits = 1
+                        session.package_hits = entry.packages.len()
+                        session.mode = 1
+                        hfc_pir_restore_loaded(session, entry)
+                        session.pir_base = Some(entry)
+                        hfc_debug("PIR whole-program frontend cache hit")
+                    } else {
+                        hfc_destroy_pir_entry(entry)
+                        session.invalidations += 1
+                    }
+                } else {
+                    let patchable = hfc_pir_prepare_patches(session, entry) catch file {
+                        hfc_debug("PIR previous entry cannot patch " + file)
+                        session.invalidations += 1
+                        false
+                    }
+                    if patchable {
+                        session.pir_base = Some(entry)
+                        session.mode = 2
+                        session.package_misses = session.patches.len()
+                        for patch in session.patches {
+                            hfc_debug("PIR package patch candidate: " + entry.packages.index_get(patch.package_index).name)
+                        }
+                    } else {
+                        hfc_destroy_pir_entry(entry)
+                        session.patches.clear()
+                    }
+                }
+            },
+            Err(reason) => {
+                hfc_debug("PIR frontend cache rejected: " + reason)
+                session.invalidations += 1
+            },
+        }
+    }
+    hfc_set_session(frontend, session)
+    return 1
+}
+
+pub fn host_frontend_pir_base(frontend: Option[HfcScope]) -> Option[HfcPirEntry] {
+    let Some(session) = hfc_session(frontend) else { return None }
+    if !session.pir_mode { return None }
+    return session.pir_base
+}
+
+pub fn host_frontend_pir_has_more_patches(frontend: Option[HfcScope]) -> bool {
+    let Some(session) = hfc_session(frontend) else { return false }
+    return session.pir_mode && session.mode == 2 && (session.next_patch + 1 < session.patches.len())
+}
+
+pub fn host_frontend_pir_check_patch(frontend: Option[HfcScope], changed_meta: String,
+                                     effect_digest: String, domain_unsafe: bool) -> Result[(HfcPackage, String), String] {
+    let Some(session) = hfc_session(frontend) else { return Err("no frontend session") }
+    if !session.pir_mode || session.mode != 2 { return Err("not in PIR patch mode") }
+    let Some(entry) = session.pir_base else { return Err("missing PIR base entry") }
+    if !session.cacheable || session.shadowed_use || session.projection_failed || domain_unsafe {
+        return Err("PIR patch disallowed by session or domain check")
+    }
+    let services = session.services
+    for id in entry.loaded {
+        if let Some(p) = session.inputs.paths.get(id) {
+            if services.native_source(session.project, p) { return Err("native source present") }
+        }
+    }
+    for id in session.loaded {
+        if !hfc_strings_have(entry.loaded, id) { return Err("patch loaded new source " + id) }
+    }
+    let patch = session.patches.index_get(session.next_patch)
+    let pkg = entry.packages.index_get(patch.package_index)
+    if pkg.domain_unsafe { return Err("package marked domain-unsafe") }
+    let imports = session.imports.get(patch.file.id)
+    if imports != Some(pkg.imports) { return Err("changed package imports changed") }
+    let surface = session.surfaces.get(patch.file.id) ?? { return Err("missing changed package surface") }
+    if surface != pkg.surface { return Err("changed package declarations changed") }
+    if effect_digest != pkg.effect_digest { return Err("changed package inferred effects changed") }
+    let updated = build_bmeta_parse_json(changed_meta) catch { return Err("invalid changed package bmeta") }
+    defer updated.symbols.drop()
+    if updated.pkg != pkg.name { return Err("changed package name mismatch") }
+    if updated.semantic != pkg.semantic { return Err("changed package semantic fingerprint changed") }
+    let payload = if updated.payload != "" { updated.payload } else { changed_meta }
+    if payload != pkg.bmeta_payload { return Err("changed package contract payload changed") }
+    let layers = build_json_raw(build_json_raw(payload, "summary"), "bmeta_layers")
+    let contract = build_json_text(layers, "l1_public_contract")
+    return Ok((pkg, contract))
+}
+
+pub fn host_frontend_pir_encode_patched(frontend: Option[HfcScope], updated_abi: PirAbiImage,
+                                        updated_forms: String,
+                                        updated_pir_bytes: DomainBytes,
+                                        updated_contracts: DomainVec[PirEffectContract],
+                                        updated_digests: DomainMap[String, PirDigest],
+                                        is_final: bool) -> Result[DomainBytes, String] {
+    let Some(session) = hfc_session(frontend) else { return Err("no frontend session") }
+    let Some(entry) = session.pir_base else { return Err("missing PIR base entry") }
+    let files = if is_final { session.inputs.files } else { entry.files }
+    let key = if is_final { session.key } else { entry.key }
+    let temp = HfcPirEntry {
+        state_key: entry.state_key, key: key, files: files, loaded: entry.loaded,
+        ext_deps: entry.ext_deps, packages: entry.packages, shadowed: entry.shadowed,
+        patchable: entry.patchable, thread_local: entry.thread_local, abi: updated_abi,
+        pir_bytes: updated_pir_bytes, forms: updated_forms, views: entry.views,
+        contracts: updated_contracts, digests: updated_digests,
+    }
+    return hfc_pir_encode_entry(temp)
+}
+
+pub fn host_frontend_pir_commit_patch(frontend: Option[HfcScope], encoded: DomainBytes, is_final: bool) -> Result[void, String] {
+    let Some(mut session) = hfc_session(frontend) else { return Err("no frontend session") }
+    let Some(old_entry) = session.pir_base else { return Err("missing PIR base entry") }
+    if !is_final {
+        let next_entry = try hfc_pir_decode_entry(encoded, session.state_key)
+        hfc_destroy_pir_entry(old_entry)
+        session.pir_base = Some(next_entry)
+        session.next_patch += 1
+        session.loaded.clear()
+        session.services.reset_loaded(session.project)
+        session.imports.clear()
+        session.surfaces.clear()
+        session.projections.clear()
+        session.displays.clear()
+        hfc_set_session(frontend, session)
+        return Ok(void)
+    }
+    try hfc_pir_write_entry_bytes(session, encoded)
+    session.patch_hits = session.patches.len()
+    session.package_hits = old_entry.packages.len() - session.patch_hits
+    session.mode = 1
+    hfc_pir_restore_loaded(session, old_entry)
+    hfc_set_session(frontend, session)
+    return Ok(void)
+}
+
+pub fn host_frontend_store_pir(frontend: Option[HfcScope], abi: PirAbiImage, pir_bytes: DomainBytes,
+                               forms: String, views: DomainVec[String],
+                               contracts: DomainVec[PirEffectContract],
+                               digests: DomainMap[String, PirDigest],
+                               patchable: bool, thread_local: bool, shadowed_json: String,
+                               pkg_effects: DomainMap[String, String],
+                               pkg_domain_unsafe: DomainMap[String, bool]) -> i64 {
+    let Some(mut session) = hfc_session(frontend) else { return 0 }
+    if !session.pir_mode || !session.cacheable || session.mode != 0 { return 0 }
+    if session.loaded.len() == 0 || session.pending.len() == 0 { return 0 }
+    let defined_set = DomainMap[String, i64].with_capacity(abi.functions.len() + 1)
+    defer defined_set.drop()
+    for f in abi.functions {
+        if !f.is_extern { let _added = defined_set.insert(f.signature.name, 1) }
+    }
+    let shadowed = hfc_json_strings(shadowed_json) catch { return 0 }
+    defer shadowed.drop()
+    let ext_deps = DomainVec[HfcFile].new()
+    defer ext_deps.drop()
+    for pair in session.pir_loaded_ext { ext_deps.push(pair.value) }
+    ext_deps.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
+    let packages = DomainVec[HfcPackage].new()
+    defer hfc_destroy_packages(packages)
+    for i in 0..session.pending.len() {
+        let mut pkg = session.pending.index_get(i)
+        let declared = pkg.functions
+        let defined = DomainVec[String].new()
+        for name in declared { if defined_set.contains(name) { defined.push(name) } }
+        pkg.functions = defined
+        declared.drop()
+        pkg.bmeta_payload = session.pir_bmetas.get(pkg.name) ?? ""
+        pkg.effect_digest = pkg_effects.get(pkg.name) ?? ""
+        pkg.domain_unsafe = pkg_domain_unsafe.get(pkg.name) ?? true
+        packages.push(pkg)
+    }
+    session.pending.clear()
+    let temp = HfcPirEntry {
+        state_key: session.state_key, key: session.key, files: session.inputs.files,
+        loaded: session.loaded, ext_deps: ext_deps, packages: packages, shadowed: shadowed,
+        patchable: patchable && !thread_local,
+        thread_local: thread_local, abi: abi, pir_bytes: pir_bytes, forms: forms,
+        views: views, contracts: contracts, digests: digests,
+    }
+    let encoded = hfc_pir_encode_entry(temp) catch error {
+        hfc_debug("PIR frontend cache encode failed: " + error)
+        return 0
+    }
+    defer encoded.drop()
+    hfc_pir_write_entry_bytes(session, encoded) catch error {
+        hfc_debug("PIR frontend cache write failed: " + error)
+        return 0
+    }
+    session.pir_bmetas.clear()
+    session.pir_loaded_ext.clear()
+    hfc_set_session(frontend, session)
+    return 1
 }
 
 pub fn host_frontend_stat(frontend: Option[HfcScope], name: String) -> String {

@@ -4,7 +4,7 @@ import stage1.hir_to_pir.{HirLoweringKind, HirLoweringNode, HirMatchForm, hir_lo
 import std.mem.{ArenaMgr}
 
 import stage1.llvm_kir_parse.{
-    LkpBodySource, LkpField, LkpFunc, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature,
+    LkpBodySource, LkpField, LkpFunc, LkpGlobal, LkpInst, LkpLocation, LkpModule, LkpOperand, LkpPattern, LkpSignature,
     lkp_cgu_reference, lkp_identity_type, lkp_string_less,
 }
 import stage1.storage.bytes.{DomainBytes}
@@ -61,6 +61,8 @@ struct LkpPirBuilder {
     vtable_globals: DomainMap[String, DomainVec[i64]],
     global_scan_len: DomainVec[i64],
     block_body_sym: DomainVec[u32],
+    contract_abi: Option[LkpModule] = None,
+    contract_functions: Option[DomainMap[String, i64]] = None,
     mode: PirBuildMode,
     fallback_file: String,
 }
@@ -489,7 +491,18 @@ fn lkpp_contract(builder: LkpPirBuilder, mut local: LkpLocalAbi, name: String, i
         try lkpp_identity_text(mut local.out, "contract")
         let empty_cache = DomainVec[String].new()
         defer empty_cache.drop()
-        try lkpp_signature_bytes_cached(builder.module, empty_cache, mut local.out, f)
+        let mut wrote_override = false
+        if let Some(c_abi) = builder.contract_abi {
+            if let Some(c_fns) = builder.contract_functions {
+                if let Some(c_idx) = c_fns.get(name) {
+                    try lkpp_signature_bytes_cached(c_abi, empty_cache, mut local.out, c_abi.functions.index_get(c_idx))
+                    wrote_override = true
+                }
+            }
+        }
+        if !wrote_override {
+            try lkpp_signature_bytes_cached(builder.module, empty_cache, mut local.out, f)
+        }
     }
     try lkpp_root(builder.module, mut local, f.signature.result)
     for param in f.signature.params { try lkpp_root(builder.module, mut local, param.type_id) }
@@ -1925,13 +1938,34 @@ fn lkpp_finish_source(builder: LkpPirBuilder, pir: PirModule) -> Result[void, Pi
 
 fn lkpp_lower_source(source: LkpBodySource, pir: PirModule, input: String, mode: PirBuildMode,
                      reads: Option[DomainVec[KpirDeclarationRead]]) -> Result[void, String] {
+    return lkpp_lower_source_with_contract(source, pir, input, mode, reads, None)
+}
+
+fn lkpp_lower_source_with_contract(source: LkpBodySource, pir: PirModule, input: String, mode: PirBuildMode,
+                                   reads: Option[DomainVec[KpirDeclarationRead]],
+                                   contract_abi: Option[LkpModule]) -> Result[void, String] {
     let proof = pir.start_relations() catch { return Err("PIR typed relations allocation failed") }
     let declarations = source.declarations()
     if declarations.version != 2 { return Err("PIR requires KIR version 2") }
     // Body-local types are interned during lowering. Finalize their IDs in
     // lkpp_finish_source after the lowering visit has measured arena usage.
     let mut builder = lkpp_builder(pir, declarations, input, mode)
-    defer lkpp_free_builder(builder)
+    let mut c_fns_map: Option[DomainMap[String, i64]] = None
+    if let Some(c_abi) = contract_abi {
+        builder.body_names.drop()
+        builder.body_names = pir_borrow_body_names(c_abi)
+        let fns = DomainMap[String, i64].with_capacity(if c_abi.functions.len() > 1 { c_abi.functions.len() } else { 1 })
+        for i in 0..c_abi.functions.len() {
+            let _stored = fns.insert(c_abi.functions.index_get(i).signature.name, i)
+        }
+        builder.contract_abi = Some(c_abi)
+        builder.contract_functions = Some(fns)
+        c_fns_map = Some(fns)
+    }
+    defer {
+        if let Some(fns) = c_fns_map { fns.drop() }
+        lkpp_free_builder(builder)
+    }
     lkpp_prepare(mut builder) catch { return Err("PIR declaration lowering failed") }
     if let Some(recorded) = reads {
         for read in recorded {
@@ -2114,4 +2148,1014 @@ pub fn lkp_to_pir(module: LkpModule, input: String) -> Result[PirModule, PirErro
         return Err(error)
     }
     return Ok(pir)
+}
+
+// ── Incremental Package PIR Cache Snapshot & Pod Splicing ────────────────────
+
+const KPRC_MAGIC: u64 = 0x4352504b // "KPRC"
+const KPRC_VERSION: u64 = 1
+const KPRC_HEADER_BYTES: i64 = 96 // 4 magic + 2 ver + 2 res + 32 checksum + 14*4 counts
+
+@repr(.c)
+pub struct PirPodRelationSpan {
+    pub words_start: u32,
+    pub words_len: u32,
+    pub names_start: u32,
+    pub names_len: u32,
+}
+
+pub struct PirCachedSnapshot {
+    pub pools: PirPools,
+    pub rel_words: DomainVec[u32],
+    pub rel_names: DomainBytes,
+    pub pod_rel_spans: DomainVec[PirPodRelationSpan],
+}
+
+impl PirCachedSnapshot {
+    pub fn destroy(self) -> void {
+        self.pools.destroy()
+        self.rel_words.drop()
+        self.rel_names.drop()
+        self.pod_rel_spans.drop()
+    }
+}
+
+struct LkppRelWalker {
+    src_words: DomainVec[u32],
+    src_names: DomainBytes,
+    words_len: i64,
+    names_len: i64,
+    word_idx: i64,
+    name_idx: i64,
+    dst: Option[PirRelations],
+    type_map: Option[DomainVec[i64]],
+    file_map: Option[DomainVec[u16]],
+}
+
+fn lkpp_remap_type_u32(ty: u32, type_map: Option[DomainVec[i64]]) -> Result[u32, PirError] {
+    if ty == PIR_NONE { return Ok(PIR_NONE) }
+    let Some(map) = type_map else { return Ok(ty) }
+    let id = builtin.to[i64](ty)
+    if id < LKP_PIR_TYPE_BASE { return Ok(ty) }
+    let raw = id - LKP_PIR_TYPE_BASE
+    if raw < 0 || raw >= map.len() { return Err(PirError.InvalidRecord) }
+    return lkpp_type_id(map.index_get(raw))
+}
+
+fn lkpp_remap_file_u16(file: u16, file_map: Option[DomainVec[u16]]) -> Result[u16, PirError] {
+    let Some(map) = file_map else { return Ok(file) }
+    let id = builtin.to[i64](file)
+    if id < 0 || id >= map.len() { return Err(PirError.InvalidRecord) }
+    return Ok(map.index_get(id))
+}
+
+fn lkpp_rel_next(mut w: LkppRelWalker) -> Result[u32, PirError] {
+    if w.word_idx >= w.words_len { return Err(PirError.InvalidRecord) }
+    let val = w.src_words.index_get(w.word_idx)
+    w.word_idx += 1
+    return Ok(val)
+}
+
+fn lkpp_rel_emit(w: LkppRelWalker, val: u32) -> Result[void, PirError] {
+    if let Some(dst) = w.dst {
+        dst.words.try_push(val) catch { return Err(PirError.OutOfMemory) }
+    }
+    return Ok(void)
+}
+
+fn lkpp_rel_pass(mut w: LkppRelWalker) -> Result[u32, PirError] {
+    let val = try lkpp_rel_next(mut w)
+    try lkpp_rel_emit(w, val)
+    return Ok(val)
+}
+
+fn lkpp_rel_pass_type(mut w: LkppRelWalker) -> Result[void, PirError] {
+    let val = try lkpp_rel_next(mut w)
+    let mapped = try lkpp_remap_type_u32(val, w.type_map)
+    return lkpp_rel_emit(w, mapped)
+}
+
+fn lkpp_rel_pass_file(mut w: LkppRelWalker) -> Result[void, PirError] {
+    let val = try lkpp_rel_next(mut w)
+    if builtin.to[i64](val) >= 65536 { return Err(PirError.InvalidRecord) }
+    let mapped = try lkpp_remap_file_u16(builtin.truncate[u16](val), w.file_map)
+    return lkpp_rel_emit(w, builtin.to[u32](mapped))
+}
+
+fn lkpp_rel_pass_text(mut w: LkppRelWalker) -> Result[void, PirError] {
+    let n_u32 = try lkpp_rel_pass(mut w)
+    let n = builtin.to[i64](n_u32)
+    if n > w.names_len - w.name_idx { return Err(PirError.InvalidRecord) }
+    if let Some(dst) = w.dst {
+        if n > 0 {
+            dst.names.append_range(w.src_names, w.name_idx, w.name_idx + n) catch { return Err(PirError.OutOfMemory) }
+        }
+    }
+    w.name_idx += n
+    return Ok(void)
+}
+
+fn lkpp_rel_pass_source(mut w: LkppRelWalker) -> Result[void, PirError] {
+    let expected = try lkpp_rel_pass(mut w)
+    if expected == PIR_NONE {
+        return Ok(void)
+    } else if expected == PIR_NONE - 1 {
+        return lkpp_rel_pass_text(mut w)
+    } else if expected == PIR_NONE - 2 {
+        try lkpp_rel_pass_type(mut w)
+        return lkpp_rel_pass_text(mut w)
+    } else if expected == PIR_NONE - 3 {
+        let _blk = try lkpp_rel_pass(mut w)
+        return Ok(void)
+    } else if expected == PIR_NONE - 4 {
+        return lkpp_rel_pass_type(mut w)
+    }
+    return lkpp_rel_pass_type(mut w)
+}
+
+fn lkpp_rel_pass_cleanups(mut w: LkppRelWalker) -> Result[void, PirError] {
+    let count = builtin.to[i64](try lkpp_rel_pass(mut w))
+    for _ in 0..count { let _c = try lkpp_rel_pass(mut w) }
+    return Ok(void)
+}
+
+fn lkpp_rel_walk_pod(mut w: LkppRelWalker, pools: PirReadPools, pod: PirPod) -> Result[void, PirError] {
+    try lkpp_rel_pass_text(mut w)
+    let nodes = builtin.to[i64](try lkpp_rel_pass(mut w))
+    let blocks = builtin.to[i64](try lkpp_rel_pass(mut w))
+    if nodes + 2 * blocks != builtin.to[i64](pod.insts_len) { return Err(PirError.InvalidRecord) }
+    let start = builtin.to[i64](pod.insts_start)
+    for i in 0..nodes {
+        let inst = pools.insts.index_get(start + i)
+        let _op = try lkpp_rel_pass(mut w)
+        try lkpp_rel_pass_type(mut w)
+        if inst.opcode == PIR_CALL || inst.opcode == PIR_CALL_RESOLVED {
+            let span_id = try lkpp_rel_pass(mut w)
+            if span_id != PIR_NONE {
+                try lkpp_rel_pass_file(mut w)
+                let _line = try lkpp_rel_pass(mut w)
+                let _col = try lkpp_rel_pass(mut w)
+            }
+            if inst.opcode == PIR_CALL_RESOLVED {
+                try lkpp_rel_pass_text(mut w)
+            }
+            let callee_id = pools.extra_u32_pool.index_get(builtin.to[i64](inst.op0))
+            let callee = pools.operands.index_get(builtin.to[i64](callee_id))
+            if callee.kind == PIR_VALUE {
+                let _kind = try lkpp_rel_pass(mut w)
+                try lkpp_rel_pass_source(mut w)
+                let argc = builtin.to[i64](try lkpp_rel_pass(mut w))
+                for _ in 0..argc { try lkpp_rel_pass_source(mut w) }
+            } else {
+                let intrinsic = builtin.to[i64](callee.type_id) == LKP_PIR_INTRINSIC
+                let _kind = try lkpp_rel_pass(mut w)
+                try lkpp_rel_pass_text(mut w)
+                if intrinsic {
+                    let args = builtin.to[i64](try lkpp_rel_pass(mut w))
+                    for _ in 0..args { try lkpp_rel_pass_source(mut w) }
+                    try lkpp_rel_pass_text(mut w)
+                    try lkpp_rel_pass_cleanups(mut w)
+                } else {
+                    let argc = builtin.to[i64](try lkpp_rel_pass(mut w))
+                    for _ in 0..argc { try lkpp_rel_pass_source(mut w) }
+                }
+            }
+        } else if inst.opcode == PIR_AGGREGATE {
+            let count = builtin.to[i64](try lkpp_rel_pass(mut w))
+            for _ in 0..count { try lkpp_rel_pass_source(mut w) }
+        } else if inst.opcode >= PIR_ADD && inst.opcode <= PIR_LT {
+            try lkpp_rel_pass_source(mut w)
+            try lkpp_rel_pass_source(mut w)
+        } else if inst.opcode == PIR_SWITCH {
+            let _from = try lkpp_rel_pass(mut w)
+            try lkpp_rel_pass_source(mut w)
+            let arms = builtin.to[i64](try lkpp_rel_pass(mut w))
+            for _ in 0..arms {
+                let _lo = try lkpp_rel_pass(mut w)
+                let _hi = try lkpp_rel_pass(mut w)
+                let _tgt = try lkpp_rel_pass(mut w)
+            }
+            let _other = try lkpp_rel_pass(mut w)
+        } else if inst.opcode == PIR_BRANCH {
+            let _from = try lkpp_rel_pass(mut w)
+            try lkpp_rel_pass_source(mut w)
+            let _t = try lkpp_rel_pass(mut w)
+            let _f = try lkpp_rel_pass(mut w)
+        } else if inst.opcode == PIR_RETURN {
+            let has_val = try lkpp_rel_pass(mut w)
+            if has_val != 0 { try lkpp_rel_pass_source(mut w) }
+        }
+    }
+    for _ in 0..blocks {
+        try lkpp_rel_pass_text(mut w)
+        let stmts = builtin.to[i64](try lkpp_rel_pass(mut w))
+        let _tail = try lkpp_rel_pass(mut w)
+        for _ in 0..stmts { let _s = try lkpp_rel_pass(mut w) }
+        try lkpp_rel_pass_cleanups(mut w)
+    }
+    return Ok(void)
+}
+
+fn lkpp_scan_pod_relations(pools: PirReadPools, proof: PirRelations) -> Result[DomainVec[PirPodRelationSpan], PirError] {
+    let spans = DomainVec[PirPodRelationSpan].try_with_capacity(pools.pods.len()) catch { return Err(PirError.OutOfMemory) }
+    let mut w = LkppRelWalker {
+        src_words: proof.words, src_names: proof.names,
+        words_len: proof.words.len(), names_len: proof.names.len(),
+        word_idx: 0, name_idx: 0, dst: None, type_map: None, file_map: None,
+    }
+    for pod in pools.pods {
+        let ws = w.word_idx
+        let ns = w.name_idx
+        lkpp_rel_walk_pod(mut w, pools, pod) catch err {
+            spans.drop()
+            return Err(err)
+        }
+        spans.try_push(PirPodRelationSpan {
+            words_start: try lkpp_id32(ws), words_len: try lkpp_id32(w.word_idx - ws),
+            names_start: try lkpp_id32(ns), names_len: try lkpp_id32(w.name_idx - ns),
+        }) catch { spans.drop(); return Err(PirError.OutOfMemory) }
+    }
+    if w.word_idx != w.words_len || w.name_idx != w.names_len {
+        spans.drop()
+        return Err(PirError.InvalidRecord)
+    }
+    return Ok(spans)
+}
+
+fn kprc_append_rows[T](mut out: DomainBytes, rows: DomainVec[T], stride: i64) -> Result[void, PirError] {
+    let count = rows.len()
+    if count == 0 { return Ok(void) }
+    let total = count * stride
+    out.reserve(total) catch { return Err(PirError.OutOfMemory) }
+    let offset = out.len()
+    let base = builtin.lossy_to[i64](unsafe { builtin.addr(out.as_mut_ptr()) }) + offset
+    for i in 0..count {
+        unsafe { ptr_store[T](base + i * stride, 0, rows.index_get(i)) }
+    }
+    out.set_len(offset + total)
+    return Ok(void)
+}
+
+fn kprc_read_rows[T](base: i64, mut cursor: i64, end: i64, count: i64, stride: i64,
+                     out: DomainVec[T]) -> Result[i64, PirError] {
+    if count < 0 || count > (end - cursor) / stride { return Err(PirError.InvalidLayout) }
+    if count == 0 { return Ok(cursor) }
+    if !out.try_reserve(count) { return Err(PirError.OutOfMemory) }
+    for i in 0..count {
+        out.push(unsafe { ptr_load[T](base + cursor + i * stride, 0) })
+    }
+    return Ok(cursor + count * stride)
+}
+
+fn kprc_read_u32(base: i64, at: i64) -> u32 {
+    return unsafe { ptr_load[u32](base + at, 0) }
+}
+
+fn kprc_read_u16(base: i64, at: i64) -> u16 {
+    return unsafe { ptr_load[u16](base + at, 0) }
+}
+
+fn kprc_read_u64(base: i64, at: i64) -> u64 {
+    return unsafe { ptr_load[u64](base + at, 0) }
+}
+
+fn kprc_encode_body(mut out: DomainBytes, pir: PirModule, pools: PirReadPools, proof: PirRelations,
+                    spans: DomainVec[PirPodRelationSpan]) -> Result[void, PirError] {
+    try lkpp_append_word(mut out, KPRC_MAGIC, 4)
+    try lkpp_append_word(mut out, KPRC_VERSION, 2)
+    try lkpp_append_word(mut out, 0, 2)
+    try lkpp_append_digest(mut out, pir_empty_digest())
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.pods.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.insts.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.operands.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.spans.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.edges.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.scopes.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.extra_u32_pool.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.files.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.content.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(pools.decl_reads.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(proof.words.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(proof.names.len())), 4)
+    try lkpp_append_word(mut out, builtin.to[u64](try lkpp_id32(spans.len())), 4)
+    try lkpp_append_word(mut out, 0, 4)
+    let raw_pools = pir.pools()
+    try kprc_append_rows[PirPod](mut out, raw_pools.pods, 88)
+    try kprc_append_rows[PirInst](mut out, raw_pools.insts, 32)
+    try kprc_append_rows[PirOperand](mut out, raw_pools.operands, 16)
+    try kprc_append_rows[PirSpan8](mut out, raw_pools.spans, 8)
+    try kprc_append_rows[PirEdge](mut out, raw_pools.edges, 8)
+    try kprc_append_rows[PirScope](mut out, raw_pools.scopes, 8)
+    try kprc_append_rows[u32](mut out, raw_pools.extra_u32_pool, 4)
+    try kprc_append_rows[PirFile](mut out, raw_pools.files, 8)
+    out.append_bytes(raw_pools.content) catch { return Err(PirError.OutOfMemory) }
+    try kprc_append_rows[PirDeclRead](mut out, raw_pools.decl_reads, 48)
+    try kprc_append_rows[u32](mut out, proof.words, 4)
+    out.append_bytes(proof.names) catch { return Err(PirError.OutOfMemory) }
+    try kprc_append_rows[PirPodRelationSpan](mut out, spans, 16)
+    // Re-seal pir_module because pir.pools() cleared its publication mark.
+    try pir.mark_publishable()
+    return Ok(void)
+}
+
+pub fn lkp_pir_cache_encode(pir: PirModule) -> Result[DomainBytes, String] {
+    if !pir.is_publishable() { return Err("PIR cache encode requires publishable PIR") }
+    let proof = pir.relations() catch { return Err("missing PIR relations for cache") }
+    let pools = pir.read_pools()
+    let spans = lkpp_scan_pod_relations(pools, proof) catch { return Err("invalid PIR relations layout") }
+    defer spans.drop()
+    let total = KPRC_HEADER_BYTES +
+        pools.pods.len() * 88 +
+        pools.insts.len() * 32 +
+        pools.operands.len() * 16 +
+        pools.spans.len() * 8 +
+        pools.edges.len() * 8 +
+        pools.scopes.len() * 8 +
+        pools.extra_u32_pool.len() * 4 +
+        pools.files.len() * 8 +
+        pools.content.len() +
+        pools.decl_reads.len() * 48 +
+        proof.words.len() * 4 +
+        proof.names.len() +
+        spans.len() * 16
+    let mut out = DomainBytes.owned_with_capacity(total) catch { return Err("cannot allocate PIR cache buffer") }
+    kprc_encode_body(mut out, pir, pools, proof, spans) catch {
+        out.drop()
+        return Err("failed to encode PIR cache snapshot")
+    }
+    let payload = out.slice(40, out.len()) catch { out.drop(); return Err("cannot slice PIR cache payload") }
+    let digest = pir_blake3_fast(payload)
+    payload.drop()
+    let base = builtin.lossy_to[i64](unsafe { builtin.addr(out.as_mut_ptr()) })
+    unsafe {
+        ptr_store[u64](base + 8, 0, digest.word0)
+        ptr_store[u64](base + 16, 0, digest.word1)
+        ptr_store[u64](base + 24, 0, digest.word2)
+        ptr_store[u64](base + 32, 0, digest.word3)
+    }
+    return Ok(move out)
+}
+
+pub fn lkp_pir_cache_decode(data: DomainBytes) -> Result[PirCachedSnapshot, String] {
+    let size = data.len()
+    if size < KPRC_HEADER_BYTES { return Err("truncated PIR cache snapshot") }
+    let base = builtin.lossy_to[i64](unsafe { builtin.addr(data.as_mut_ptr()) })
+    if builtin.to[u64](kprc_read_u32(base, 0)) != KPRC_MAGIC { return Err("invalid PIR cache magic") }
+    if builtin.to[u64](kprc_read_u16(base, 4)) != KPRC_VERSION || kprc_read_u16(base, 6) != 0 {
+        return Err("unsupported PIR cache version")
+    }
+    let expected = PirDigest {
+        word0: kprc_read_u64(base, 8), word1: kprc_read_u64(base, 16),
+        word2: kprc_read_u64(base, 24), word3: kprc_read_u64(base, 32),
+    }
+    let payload = data.slice(40, size) catch { return Err("cannot verify PIR cache payload") }
+    let actual = pir_blake3_fast(payload)
+    payload.drop()
+    if !pir_digest_eq(expected, actual) { return Err("PIR cache checksum mismatch") }
+
+    let n_pods = builtin.to[i64](kprc_read_u32(base, 40))
+    let n_insts = builtin.to[i64](kprc_read_u32(base, 44))
+    let n_operands = builtin.to[i64](kprc_read_u32(base, 48))
+    let n_spans = builtin.to[i64](kprc_read_u32(base, 52))
+    let n_edges = builtin.to[i64](kprc_read_u32(base, 56))
+    let n_scopes = builtin.to[i64](kprc_read_u32(base, 60))
+    let n_extra = builtin.to[i64](kprc_read_u32(base, 64))
+    let n_files = builtin.to[i64](kprc_read_u32(base, 68))
+    let n_content = builtin.to[i64](kprc_read_u32(base, 72))
+    let n_reads = builtin.to[i64](kprc_read_u32(base, 76))
+    let n_rel_words = builtin.to[i64](kprc_read_u32(base, 80))
+    let n_rel_names = builtin.to[i64](kprc_read_u32(base, 84))
+    let n_pod_spans = builtin.to[i64](kprc_read_u32(base, 88))
+    if n_pod_spans != n_pods { return Err("PIR cache pod span count mismatch") }
+
+    let pools = PirPools {
+        pods: DomainVec[PirPod].try_owned_with_capacity(n_pods) ?? { return Err("oom") },
+        insts: DomainVec[PirInst].try_owned_with_capacity(n_insts) ?? { return Err("oom") },
+        operands: DomainVec[PirOperand].try_owned_with_capacity(n_operands) ?? { return Err("oom") },
+        spans: DomainVec[PirSpan8].try_owned_with_capacity(n_spans) ?? { return Err("oom") },
+        edges: DomainVec[PirEdge].try_owned_with_capacity(n_edges) ?? { return Err("oom") },
+        scopes: DomainVec[PirScope].try_owned_with_capacity(n_scopes) ?? { return Err("oom") },
+        extra_u32_pool: DomainVec[u32].try_owned_with_capacity(n_extra) ?? { return Err("oom") },
+        files: DomainVec[PirFile].try_owned_with_capacity(n_files) ?? { return Err("oom") },
+        content: DomainBytes.owned_with_capacity(n_content) catch { return Err("oom") },
+        decl_reads: DomainVec[PirDeclRead].try_owned_with_capacity(n_reads) ?? { return Err("oom") },
+    }
+    let rel_words = DomainVec[u32].try_owned_with_capacity(n_rel_words) ?? { pools.destroy(); return Err("oom") }
+    let rel_names = DomainBytes.owned_with_capacity(n_rel_names) catch { pools.destroy(); rel_words.drop(); return Err("oom") }
+    let pod_rel_spans = DomainVec[PirPodRelationSpan].try_owned_with_capacity(n_pod_spans) ?? {
+        pools.destroy(); rel_words.drop(); rel_names.drop(); return Err("oom")
+    }
+    let snap = PirCachedSnapshot {
+        pools: pools, rel_words: rel_words, rel_names: rel_names, pod_rel_spans: pod_rel_spans,
+    }
+    kprc_decode_body(data, base, size, snap, n_pods, n_insts, n_operands, n_spans, n_edges,
+        n_scopes, n_extra, n_files, n_content, n_reads, n_rel_words, n_rel_names, n_pod_spans) catch {
+        snap.destroy()
+        return Err("invalid PIR cache snapshot payload")
+    }
+    return Ok(snap)
+}
+
+fn kprc_decode_body(data: DomainBytes, base: i64, size: i64, snap: PirCachedSnapshot,
+                    n_pods: i64, n_insts: i64, n_operands: i64, n_spans: i64, n_edges: i64,
+                    n_scopes: i64, n_extra: i64, n_files: i64, n_content: i64, n_reads: i64,
+                    n_rel_words: i64, n_rel_names: i64, n_pod_spans: i64) -> Result[void, PirError] {
+    let mut cursor = KPRC_HEADER_BYTES
+    cursor = try kprc_read_rows[PirPod](base, cursor, size, n_pods, 88, snap.pools.pods)
+    cursor = try kprc_read_rows[PirInst](base, cursor, size, n_insts, 32, snap.pools.insts)
+    cursor = try kprc_read_rows[PirOperand](base, cursor, size, n_operands, 16, snap.pools.operands)
+    cursor = try kprc_read_rows[PirSpan8](base, cursor, size, n_spans, 8, snap.pools.spans)
+    cursor = try kprc_read_rows[PirEdge](base, cursor, size, n_edges, 8, snap.pools.edges)
+    cursor = try kprc_read_rows[PirScope](base, cursor, size, n_scopes, 8, snap.pools.scopes)
+    cursor = try kprc_read_rows[u32](base, cursor, size, n_extra, 4, snap.pools.extra_u32_pool)
+    cursor = try kprc_read_rows[PirFile](base, cursor, size, n_files, 8, snap.pools.files)
+    if n_content < 0 || n_content > size - cursor { return Err(PirError.InvalidLayout) }
+    if n_content > 0 {
+        snap.pools.content.append_range(data, cursor, cursor + n_content) catch { return Err(PirError.OutOfMemory) }
+    }
+    cursor += n_content
+    cursor = try kprc_read_rows[PirDeclRead](base, cursor, size, n_reads, 48, snap.pools.decl_reads)
+    cursor = try kprc_read_rows[u32](base, cursor, size, n_rel_words, 4, snap.rel_words)
+    if n_rel_names < 0 || n_rel_names > size - cursor { return Err(PirError.InvalidLayout) }
+    if n_rel_names > 0 {
+        snap.rel_names.append_range(data, cursor, cursor + n_rel_names) catch { return Err(PirError.OutOfMemory) }
+    }
+    cursor += n_rel_names
+    cursor = try kprc_read_rows[PirPodRelationSpan](base, cursor, size, n_pod_spans, 16, snap.pod_rel_spans)
+    if cursor != size { return Err(PirError.InvalidLayout) }
+    try pir_validate_lowered(snap.pools.read())
+    for sp in snap.pod_rel_spans {
+        if !pir_range(sp.words_start, sp.words_len, snap.rel_words.len()) ||
+            !pir_range(sp.names_start, sp.names_len, snap.rel_names.len()) {
+            return Err(PirError.InvalidLayout)
+        }
+    }
+    return Ok(void)
+}
+
+fn lkpp_restore_copy_pools(snapshot: PirCachedSnapshot, mut pools: PirPools, proof: PirRelations) -> Result[void, PirError] {
+    let src = snapshot.pools
+    for p in src.pods { try lkpp_push(mut pools.pods, p) }
+    for ins in src.insts { try lkpp_push(mut pools.insts, ins) }
+    for op in src.operands { try lkpp_push(mut pools.operands, op) }
+    for sp in src.spans { try lkpp_push(mut pools.spans, sp) }
+    for ed in src.edges { try lkpp_push(mut pools.edges, ed) }
+    for sc in src.scopes { try lkpp_push(mut pools.scopes, sc) }
+    for ex in src.extra_u32_pool { try lkpp_push(mut pools.extra_u32_pool, ex) }
+    for fl in src.files { try lkpp_push(mut pools.files, fl) }
+    pools.content.append_bytes(src.content) catch { return Err(PirError.OutOfMemory) }
+    for rd in src.decl_reads { try lkpp_push(mut pools.decl_reads, rd) }
+    for w in snapshot.rel_words {
+        proof.words.try_push(w) catch { return Err(PirError.OutOfMemory) }
+    }
+    proof.names.append_bytes(snapshot.rel_names) catch { return Err(PirError.OutOfMemory) }
+    return Ok(void)
+}
+
+pub fn lkp_pir_restore_cached(snapshot: PirCachedSnapshot, base_abi: LkpModule, views: DomainSet[String],
+                              contracts: DomainVec[PirEffectContract]) -> Result[(PirModule, PirVerification), String] {
+    let pir = PirModule.create_in_arena() catch { return Err("PIR restore allocation failed") }
+    let proof = pir.start_relations() catch { pir.destroy(); return Err("PIR relations allocation failed") }
+    let mut pools = pir.pools()
+    let copied = lkpp_restore_copy_pools(snapshot, mut pools, proof)
+    pir.store_pools(pools)
+    copied catch {
+        pir.destroy()
+        return Err("cannot restore cached PIR pools")
+    }
+    lkp_pir_check_abi(base_abi, pir.read_pools()) catch {
+        pir.destroy()
+        return Err("cached PIR ABI identity mismatch")
+    }
+    let verification = lkpp_verify_lowered(base_abi, pir, views, Some(contracts), PirBuildMode.Publishable) catch {
+        pir.destroy()
+        return Err("cached PIR verification failed")
+    }
+    return Ok((pir, verification))
+}
+
+struct LkppSpliceState {
+    pools: PirPools,
+    fn_symbols: DomainMap[String, u32],
+    intrinsic_symbols: DomainMap[String, u32],
+    base_signatures: DomainMap[String, u32],
+    files: DomainMap[String, u16],
+}
+
+fn lkpp_splice_intern_symbol(mut st: LkppSpliceState, name: String, intrinsic: bool, fallback_ty: u32) -> Result[u32, PirError] {
+    let table = if intrinsic { st.intrinsic_symbols } else { st.fn_symbols }
+    if let Some(existing) = table.get(name) { return Ok(existing) }
+    let sig = if intrinsic { builtin.truncate[u32](LKP_PIR_INTRINSIC) }
+        else { st.base_signatures.get(name) ?? fallback_ty }
+    let id = try lkpp_text_operand(mut st.pools, PIR_SYMBOL, sig, name)
+    let owned = try lkpp_copy_key(name)
+    let _stored = table.insert(owned, id)
+    return Ok(id)
+}
+
+fn lkpp_splice_intern_file(mut st: LkppSpliceState, path: String) -> Result[u16, PirError] {
+    if let Some(id) = st.files.get(path) { return Ok(id) }
+    if st.pools.files.len() >= 65536 { return Err(PirError.TooLarge) }
+    let next = builtin.truncate[u16](st.pools.files.len())
+    let start = try lkpp_id32(st.pools.content.len())
+    try lkpp_append_text(mut st.pools.content, path)
+    try lkpp_push(mut st.pools.files, PirFile {
+        start: start, len: try lkpp_id32(st.pools.content.len() - builtin.to[i64](start)),
+    })
+    let owned = try lkpp_copy_key(path)
+    let _stored = st.files.insert(owned, next)
+    return Ok(next)
+}
+
+fn lkpp_splice_copy_operand(mut st: LkppSpliceState, src: PirReadPools, op_id: u32,
+                            type_map: Option[DomainVec[i64]], src_sig_base: i64) -> Result[u32, PirError] {
+    let op = src.operands.index_get(builtin.to[i64](op_id))
+    if op.kind == PIR_SYMBOL {
+        let name = try pir_text(src, op.lo, op.hi)
+        let intrinsic = builtin.to[i64](op.type_id) == LKP_PIR_INTRINSIC
+        if intrinsic {
+            return lkpp_splice_intern_symbol(mut st, name, true, op.type_id)
+        }
+        if builtin.to[i64](op.type_id) >= src_sig_base {
+            return lkpp_splice_intern_symbol(mut st, name, false, builtin.truncate[u32](LKP_PIR_INDEX))
+        }
+        let ty = try lkpp_remap_type_u32(op.type_id, type_map)
+        return lkpp_text_operand(mut st.pools, PIR_SYMBOL, ty, name)
+    }
+    if op.kind == PIR_VALUE {
+        let ty = try lkpp_remap_type_u32(op.type_id, type_map)
+        let id = try lkpp_id32(st.pools.operands.len())
+        try lkpp_push(mut st.pools.operands, PirOperand { kind: PIR_VALUE, type_id: ty, lo: op.lo, hi: op.hi })
+        return Ok(id)
+    }
+    if op.kind == PIR_LITERAL {
+        let ty = try lkpp_remap_type_u32(op.type_id, type_map)
+        let start = st.pools.content.len()
+        let len = builtin.to[i64](op.hi)
+        if len > 0 {
+            let lo = builtin.to[i64](op.lo)
+            src.content.append_range_to(st.pools.content, lo, lo + len) catch { return Err(PirError.OutOfMemory) }
+        }
+        let id = try lkpp_id32(st.pools.operands.len())
+        try lkpp_push(mut st.pools.operands, PirOperand {
+            kind: PIR_LITERAL, type_id: ty, lo: try lkpp_id32(start), hi: op.hi,
+        })
+        return Ok(id)
+    }
+    if op.kind == PIR_TYPE {
+        return lkpp_remap_type_u32(op_id, type_map)
+    }
+    return Err(PirError.InvalidRecord)
+}
+
+fn lkpp_splice_slot(mut st: LkppSpliceState, src: PirReadPools, id: u32, slot: PirSlot,
+                    type_map: Option[DomainVec[i64]], src_sig_base: i64) -> Result[u32, PirError] {
+    if id == PIR_NONE { return Ok(PIR_NONE) }
+    return match slot {
+        PirSlot.Zero | PirSlot.Ordinal | PirSlot.Block => Ok(id),
+        _ => lkpp_splice_copy_operand(mut st, src, id, type_map, src_sig_base),
+    }
+}
+
+fn lkpp_splice_copy_pod(mut st: LkppSpliceState, src: PirReadPools, pod: PirPod,
+                        pod_name: String, base_sig_id: u32,
+                        type_map: Option[DomainVec[i64]], file_map: Option[DomainVec[u16]],
+                        src_sig_base: i64) -> Result[void, PirError] {
+    let insts_start = try lkpp_id32(st.pools.insts.len())
+    let spans_start = try lkpp_id32(st.pools.spans.len())
+    let edges_start = try lkpp_id32(st.pools.edges.len())
+    let scopes_start = try lkpp_id32(st.pools.scopes.len())
+
+    let s_begin = builtin.to[i64](pod.spans_start)
+    for i in 0..builtin.to[i64](pod.spans_len) {
+        let mut sp = src.spans.index_get(s_begin + i)
+        sp.file_id = try lkpp_remap_file_u16(sp.file_id, file_map)
+        try lkpp_push(mut st.pools.spans, sp)
+    }
+    let e_begin = builtin.to[i64](pod.edges_start)
+    for i in 0..builtin.to[i64](pod.edges_len) {
+        try lkpp_push(mut st.pools.edges, src.edges.index_get(e_begin + i))
+    }
+    let sc_begin = builtin.to[i64](pod.scopes_start)
+    for i in 0..builtin.to[i64](pod.scopes_len) {
+        try lkpp_push(mut st.pools.scopes, src.scopes.index_get(sc_begin + i))
+    }
+
+    let i_begin = builtin.to[i64](pod.insts_start)
+    for i in 0..builtin.to[i64](pod.insts_len) {
+        let mut row = src.insts.index_get(i_begin + i)
+        row.type_id = try lkpp_remap_type_u32(row.type_id, type_map)
+        if row.opcode != PIR_BLOCK && row.opcode != PIR_NOP {
+            let grammar = try pir_grammar(row.opcode)
+            row.op2 = try lkpp_splice_slot(mut st, src, row.op2, grammar.op2, type_map, src_sig_base)
+            if grammar.extra == PirExtra.None {
+                row.op0 = try lkpp_splice_slot(mut st, src, row.op0, grammar.op0, type_map, src_sig_base)
+                row.op1 = try lkpp_splice_slot(mut st, src, row.op1, grammar.op1, type_map, src_sig_base)
+            } else {
+                let extra_start = builtin.to[i64](row.op0)
+                let extra_count = builtin.to[i64](row.op1)
+                let new_start = try lkpp_id32(st.pools.extra_u32_pool.len())
+                for j in 0..extra_count {
+                    let old_id = src.extra_u32_pool.index_get(extra_start + j)
+                    let new_id = try lkpp_splice_slot(mut st, src, old_id, pir_extra_slot(grammar.extra, j), type_map, src_sig_base)
+                    try lkpp_push(mut st.pools.extra_u32_pool, new_id)
+                }
+                row.op0 = new_start
+            }
+        }
+        try lkpp_push(mut st.pools.insts, row)
+    }
+
+    let sym_id = try lkpp_splice_intern_symbol(mut st, pod_name, false, base_sig_id)
+    return lkpp_push(mut st.pools.pods, PirPod {
+        symbol_id: sym_id, signature_id: base_sig_id,
+        insts_start: insts_start, insts_len: pod.insts_len,
+        spans_start: spans_start, spans_len: pod.spans_len,
+        edges_start: edges_start, edges_len: pod.edges_len,
+        scopes_start: scopes_start, scopes_len: pod.scopes_len,
+        decl_span_id: pod.decl_span_id, scope_id: pod.scope_id,
+        effect_mask: 0, body_blake3: pir_empty_digest(),
+    })
+}
+
+fn lkpp_match_fields(base_fields: DomainVec[LkpField], patch_fields: DomainVec[LkpField], type_map: DomainVec[i64]) -> bool {
+    if base_fields.len() != patch_fields.len() { return false }
+    for i in 0..base_fields.len() {
+        let a = base_fields.index_get(i)
+        let b = patch_fields.index_get(i)
+        if a.name != b.name || a.alignment != b.alignment { return false }
+        let mapped = if b.type_id < 0 { -1 } else if b.type_id < type_map.len() { type_map.index_get(b.type_id) } else { -2 }
+        if a.type_id != mapped { return false }
+    }
+    return true
+}
+
+fn lkpp_match_func_abi(base_f: LkpFunc, patch_f: LkpFunc, type_map: DomainVec[i64]) -> bool {
+    if base_f.signature.name != patch_f.signature.name || base_f.signature.runtime != patch_f.signature.runtime { return false }
+    let res = if patch_f.signature.result < 0 { -1 }
+        else if patch_f.signature.result < type_map.len() { type_map.index_get(patch_f.signature.result) }
+        else { -2 }
+    if base_f.signature.result != res { return false }
+    if !lkpp_match_fields(base_f.signature.params, patch_f.signature.params, type_map) { return false }
+    return base_f.is_extern == patch_f.is_extern &&
+        base_f.is_imported == patch_f.is_imported &&
+        base_f.location.is_pub == patch_f.location.is_pub &&
+        base_f.inline_mode == patch_f.inline_mode &&
+        base_f.temperature == patch_f.temperature &&
+        base_f.suspension == patch_f.suspension &&
+        base_f.export_symbol == patch_f.export_symbol &&
+        base_f.instance_abi == patch_f.instance_abi &&
+        base_f.dyn_abi == patch_f.dyn_abi &&
+        base_f.borrow_mut_self == patch_f.borrow_mut_self &&
+        base_f.wasm_math_intrinsic == patch_f.wasm_math_intrinsic &&
+        base_f.tls_destructor == patch_f.tls_destructor &&
+        base_f.cgu_origin.path == patch_f.cgu_origin.path &&
+        base_f.cgu_origin.package_name == patch_f.cgu_origin.package_name &&
+        (base_f.cgu_origin.shared_body != "") == (patch_f.cgu_origin.shared_body != "")
+}
+
+fn lkpp_match_global(base_abi: LkpModule, patch_g: LkpGlobal, type_map: DomainVec[i64]) -> bool {
+    let mapped_ty = if patch_g.type_id < 0 { -1 }
+        else if patch_g.type_id < type_map.len() { type_map.index_get(patch_g.type_id) }
+        else { return false }
+    for bg in base_abi.globals {
+        if bg.kind != patch_g.kind || bg.name != patch_g.name || bg.target != patch_g.target ||
+            bg.text != patch_g.text || bg.type_id != mapped_ty || bg.context_id != patch_g.context_id ||
+            bg.symbols.len() != patch_g.symbols.len() { continue }
+        let mut syms_ok = true
+        for i in 0..bg.symbols.len() {
+            if bg.symbols.index_get(i) != patch_g.symbols.index_get(i) { syms_ok = false; break }
+        }
+        if syms_ok { return true }
+    }
+    return false
+}
+
+pub fn lkp_pir_splice_patch(snapshot: PirCachedSnapshot, base_abi: LkpModule, patch_source: LkpBodySource,
+                            patched_functions: DomainSet[String],
+                            patch_reads: Option[DomainVec[KpirDeclarationRead]],
+                            patch_facts: PirCheckSemantic, views: DomainSet[String],
+                            combined_contracts: DomainVec[PirEffectContract], input: String,
+                            verify_final: bool) -> Result[(PirModule, PirVerification), String] {
+    if base_abi.version != 2 { return Err("PIR splice requires KIR version 2") }
+    let patch_pir = PirModule.create_in_arena() catch { return Err("patch PIR allocation failed") }
+    defer patch_pir.destroy()
+    try lkpp_lower_source_with_contract(patch_source, patch_pir, input, PirBuildMode.Publishable, patch_reads, Some(base_abi))
+    if let Some(recorded) = patch_reads {
+        lkpp_declaration_reads(patch_pir, recorded) catch { return Err("patch PIR read-set failed") }
+    }
+    try stage1_semantic_check(patch_source, patch_pir.read_pools(), patch_facts)
+
+    let patch_abi = patch_source.declarations()
+    let base_type_index = DomainMap[String, i64].with_capacity(base_abi.types.len() + 1)
+    defer base_type_index.drop()
+    for i in 0..base_abi.types.len() {
+        let ty = base_abi.types.index_get(i)
+        let key = ty.kind + "\0" + lkp_identity_type(base_abi, i)
+        let _stored = base_type_index.insert(key, i)
+    }
+    let type_map = DomainVec[i64].with_capacity(patch_abi.types.len())
+    defer type_map.drop()
+    for i in 0..patch_abi.types.len() {
+        let ty = patch_abi.types.index_get(i)
+        let key = ty.kind + "\0" + lkp_identity_type(patch_abi, i)
+        let Some(base_id) = base_type_index.get(key) else {
+            return Err("patch introduced unmapped type " + key)
+        }
+        let bty = base_abi.types.index_get(base_id)
+        if bty.thread_bound != ty.thread_bound || bty.repr != ty.repr || bty.alignment != ty.alignment ||
+            bty.tag_bits != ty.tag_bits || bty.package_fingerprint != ty.package_fingerprint {
+            return Err("patch altered type layout or capability for " + ty.name)
+        }
+        type_map.push(base_id)
+    }
+    for pg in patch_abi.globals {
+        if !lkpp_match_global(base_abi, pg, type_map) {
+            return Err("patch introduced or altered global " + pg.name)
+        }
+    }
+
+    let base_fn_index = DomainMap[String, i64].with_capacity(base_abi.functions.len() + 1)
+    let base_signatures = DomainMap[String, u32].with_capacity(base_abi.functions.len() + 1)
+    defer { base_fn_index.drop(); base_signatures.drop() }
+    let base_sig_base = lkpp_signature_base(base_abi)
+    for i in 0..base_abi.functions.len() {
+        let name = base_abi.functions.index_get(i).signature.name
+        let _idx = base_fn_index.insert(name, i)
+        let sig_u32 = lkpp_id32(base_sig_base + i) catch { return Err("too many functions") }
+        let _sig = base_signatures.insert(name, sig_u32)
+    }
+
+    let base_abi_file_ids = DomainMap[String, i64].with_capacity(base_abi.files.len() + 1)
+    defer base_abi_file_ids.drop()
+    for pair in base_abi.files {
+        let _ = base_abi_file_ids.insert(pair.value, pair.key)
+    }
+
+    let patch_pools = patch_pir.read_pools()
+    let patch_pod_by_name = DomainMap[String, i64].with_capacity(patch_pools.pods.len() + 1)
+    defer patch_pod_by_name.drop()
+    let mut patch_pod_idx = 0
+    for f in patch_abi.functions {
+        if f.is_extern { continue }
+        if !patched_functions.contains(f.signature.name) {
+            return Err("patch defined unexpected function " + f.signature.name)
+        }
+        if patch_pod_idx >= patch_pools.pods.len() {
+            return Err("patch pod count underflow for " + f.signature.name)
+        }
+        let pod_name = pir_symbol(patch_pools, patch_pools.pods.index_get(patch_pod_idx).symbol_id) catch {
+            return Err("invalid patch pod symbol")
+        }
+        if pod_name != f.signature.name {
+            return Err("patch pod order mismatch: " + pod_name + " vs " + f.signature.name)
+        }
+        let Some(b_idx) = base_fn_index.get(f.signature.name) else {
+            return Err("patch introduced new function " + f.signature.name)
+        }
+        let mut base_f = base_abi.functions.index_get(b_idx)
+        if base_f.is_extern || !lkpp_match_func_abi(base_f, f, type_map) {
+            return Err("patch altered function ABI for " + f.signature.name)
+        }
+        // Refresh debug/source locations for patched functions, remapping file_id to base_abi.files.
+        if f.location.line > 0 {
+            let mut loc = f.location
+            if let Some(p_path) = patch_abi.files.get(loc.file_id) {
+                let Some(b_fid) = base_abi_file_ids.get(p_path) else {
+                    return Err("patch introduced unmapped ABI file " + p_path)
+                }
+                loc.file_id = b_fid
+            }
+            base_f.location = loc
+        }
+        if f.locations.len() > 0 {
+            base_f.locations.clear()
+            for raw_loc in f.locations {
+                let mut loc = raw_loc
+                if loc.line > 0 {
+                    if let Some(p_path) = patch_abi.files.get(loc.file_id) {
+                        let Some(b_fid) = base_abi_file_ids.get(p_path) else {
+                            return Err("patch introduced unmapped ABI file " + p_path)
+                        }
+                        loc.file_id = b_fid
+                    }
+                }
+                base_f.locations.push(loc)
+            }
+        }
+        let _updated_f = base_abi.functions.set(b_idx, base_f)
+        let _p = patch_pod_by_name.insert(f.signature.name, patch_pod_idx)
+        patch_pod_idx += 1
+    }
+    if patch_pod_idx != patch_pools.pods.len() || patch_pod_by_name.len() != patched_functions.len() {
+        return Err("patch function set mismatch")
+    }
+
+    let patch_proof = patch_pir.relations() catch { return Err("missing patch PIR relations") }
+    let patch_rel_spans = lkpp_scan_pod_relations(patch_pools, patch_proof) catch { return Err("invalid patch PIR relations") }
+    defer patch_rel_spans.drop()
+
+    let merged = PirModule.create_in_arena() catch { return Err("merged PIR allocation failed") }
+    let merged_proof = merged.start_relations() catch { merged.destroy(); return Err("merged relations allocation failed") }
+    let mut st = LkppSpliceState {
+        pools: merged.pools(),
+        fn_symbols: DomainMap[String, u32].with_capacity(base_abi.functions.len() + 16),
+        intrinsic_symbols: DomainMap[String, u32].with_capacity(64),
+        base_signatures: base_signatures,
+        files: DomainMap[String, u16].with_capacity(snapshot.pools.files.len() + 4),
+    }
+    defer {
+        st.fn_symbols.drop()
+        st.intrinsic_symbols.drop()
+        st.files.drop()
+    }
+    let patch_file_map = DomainVec[u16].with_capacity(patch_pools.files.len())
+    defer patch_file_map.drop()
+    let patch_pod_to_merged = DomainMap[u32, u32].with_capacity(patch_pools.pods.len() + 1)
+    defer patch_pod_to_merged.drop()
+    let patched_pod_ids = DomainSet[u32].with_capacity(patch_pools.pods.len() + 1)
+    defer patched_pod_ids.drop()
+
+    let snap_pools = snapshot.pools.read()
+    let patch_sig_base = lkpp_signature_base(patch_abi)
+    let spliced = lkpp_splice_merge_body(mut st, merged_proof, base_abi, snapshot, snap_pools,
+        patch_pools, patch_proof, patch_rel_spans, patch_pod_by_name, type_map, patch_file_map,
+        patch_pod_to_merged, patched_pod_ids, base_sig_base, patch_sig_base)
+    merged.store_pools(st.pools)
+    spliced catch {
+        merged.destroy()
+        return Err("PIR pod splice failed")
+    }
+    lkp_pir_check_abi(base_abi, merged.read_pools()) catch {
+        merged.destroy()
+        return Err("spliced PIR ABI identity mismatch")
+    }
+    if !verify_final {
+        pir_validate_lowered(merged.read_pools()) catch {
+            merged.destroy()
+            return Err("intermediate spliced PIR validation failed")
+        }
+        return Ok((merged, PirVerification.Verified))
+    }
+    let verification = lkpp_verify_lowered(base_abi, merged, views, Some(combined_contracts), PirBuildMode.Publishable) catch {
+        merged.destroy()
+        return Err("spliced PIR verification or publication failed")
+    }
+    return Ok((merged, verification))
+}
+
+fn lkpp_splice_merge_body(mut st: LkppSpliceState, merged_proof: PirRelations, base_abi: LkpModule,
+                          snapshot: PirCachedSnapshot, snap_pools: PirReadPools,
+                          patch_pools: PirReadPools, patch_proof: PirRelations,
+                          patch_rel_spans: DomainVec[PirPodRelationSpan],
+                          patch_pod_by_name: DomainMap[String, i64],
+                          type_map: DomainVec[i64], patch_file_map: DomainVec[u16],
+                          patch_pod_to_merged: DomainMap[u32, u32], patched_pod_ids: DomainSet[u32],
+                          base_sig_base: i64, patch_sig_base: i64) -> Result[void, PirError] {
+    let mut live_insts: i64 = 0
+    for p in snap_pools.pods { live_insts += builtin.to[i64](p.insts_len) }
+    let fast_preserve = snap_pools.insts.len() <= live_insts * 3 / 2 + 4096 &&
+        snap_pools.operands.len() <= live_insts * 3 + 8192
+
+    let _ = st.pools.pods.try_reserve(snap_pools.pods.len())
+    let _ = st.pools.insts.try_reserve(snap_pools.insts.len() + patch_pools.insts.len())
+    let _ = st.pools.operands.try_reserve(snap_pools.operands.len() + patch_pools.operands.len())
+    let _ = st.pools.spans.try_reserve(snap_pools.spans.len() + patch_pools.spans.len())
+    let _ = st.pools.edges.try_reserve(snap_pools.edges.len() + patch_pools.edges.len())
+    let _ = st.pools.scopes.try_reserve(snap_pools.scopes.len() + patch_pools.scopes.len())
+    let _ = st.pools.extra_u32_pool.try_reserve(snap_pools.extra_u32_pool.len() + patch_pools.extra_u32_pool.len())
+    st.pools.content.reserve(snap_pools.content.len() + patch_pools.content.len()) catch {}
+    let _ = merged_proof.words.try_reserve(snapshot.rel_words.len() + patch_proof.words.len())
+    merged_proof.names.reserve(snapshot.rel_names.len() + patch_proof.names.len()) catch {}
+
+    if fast_preserve {
+        // Bulk-copy base operands/extra/files/content verbatim so untouched pods copy
+        // contiguous insts/spans/edges/scopes blindly with zero per-operand remapping.
+        st.pools.operands.extend(snapshot.pools.operands)
+        st.pools.extra_u32_pool.extend(snapshot.pools.extra_u32_pool)
+        st.pools.files.extend(snapshot.pools.files)
+        st.pools.content.append_bytes(snapshot.pools.content) catch { return Err(PirError.OutOfMemory) }
+        for i in 0..snap_pools.files.len() {
+            let f = snap_pools.files.index_get(i)
+            let path = try pir_text(snap_pools, f.start, f.len)
+            let owned = try lkpp_copy_key(path)
+            let _stored = st.files.insert(owned, builtin.truncate[u16](i))
+        }
+        for i in 0..snap_pools.operands.len() {
+            let op = snap_pools.operands.index_get(i)
+            if op.kind != PIR_SYMBOL { continue }
+            let name = try pir_text(snap_pools, op.lo, op.hi)
+            let id = try lkpp_id32(i)
+            if builtin.to[i64](op.type_id) == LKP_PIR_INTRINSIC {
+                let owned = try lkpp_copy_key(name)
+                let _stored = st.intrinsic_symbols.insert(owned, id)
+            } else if let Some(sig) = st.base_signatures.get(name) {
+                if op.type_id == sig {
+                    let owned = try lkpp_copy_key(name)
+                    let _stored = st.fn_symbols.insert(owned, id)
+                }
+            }
+        }
+    } else {
+        try lkpp_identity_prefix(base_abi, mut st.pools, PirBuildMode.Publishable)
+        // Preserve exact base file table indices so untouched spans and relations keep identical file_ids.
+        for i in 0..snap_pools.files.len() {
+            let f = snap_pools.files.index_get(i)
+            let path = try pir_text(snap_pools, f.start, f.len)
+            let _id = try lkpp_splice_intern_file(mut st, path)
+        }
+    }
+    for i in 0..patch_pools.files.len() {
+        let f = patch_pools.files.index_get(i)
+        let path = try pir_text(patch_pools, f.start, f.len)
+        patch_file_map.push(try lkpp_splice_intern_file(mut st, path))
+    }
+
+    for i in 0..snap_pools.pods.len() {
+        let old_pod = snap_pools.pods.index_get(i)
+        let pod_name = try pir_symbol(snap_pools, old_pod.symbol_id)
+        let base_sig = st.base_signatures.get(pod_name) ?? { return Err(PirError.InvalidRecord) }
+        if let Some(p_idx) = patch_pod_by_name.get(pod_name) {
+            let new_pod = patch_pools.pods.index_get(p_idx)
+            try lkpp_splice_copy_pod(mut st, patch_pools, new_pod, pod_name, base_sig,
+                Some(type_map), Some(patch_file_map), patch_sig_base)
+            let p_span = patch_rel_spans.index_get(p_idx)
+            let mut w = LkppRelWalker {
+                src_words: patch_proof.words, src_names: patch_proof.names,
+                words_len: builtin.to[i64](p_span.words_start) + builtin.to[i64](p_span.words_len),
+                names_len: builtin.to[i64](p_span.names_start) + builtin.to[i64](p_span.names_len),
+                word_idx: builtin.to[i64](p_span.words_start),
+                name_idx: builtin.to[i64](p_span.names_start),
+                dst: Some(merged_proof), type_map: Some(type_map), file_map: Some(patch_file_map),
+            }
+            try lkpp_rel_walk_pod(mut w, patch_pools, new_pod)
+            let m_u32 = try lkpp_id32(i)
+            let _pm = patch_pod_to_merged.insert(try lkpp_id32(p_idx), m_u32)
+            let _ps = patched_pod_ids.insert(m_u32)
+        } else {
+            if fast_preserve {
+                let insts_start = try lkpp_id32(st.pools.insts.len())
+                let spans_start = try lkpp_id32(st.pools.spans.len())
+                let edges_start = try lkpp_id32(st.pools.edges.len())
+                let scopes_start = try lkpp_id32(st.pools.scopes.len())
+                let is_b = builtin.to[i64](old_pod.insts_start)
+                for k in 0..builtin.to[i64](old_pod.insts_len) {
+                    try lkpp_push(mut st.pools.insts, snap_pools.insts.index_get(is_b + k))
+                }
+                let sp_b = builtin.to[i64](old_pod.spans_start)
+                for k in 0..builtin.to[i64](old_pod.spans_len) {
+                    try lkpp_push(mut st.pools.spans, snap_pools.spans.index_get(sp_b + k))
+                }
+                let ed_b = builtin.to[i64](old_pod.edges_start)
+                for k in 0..builtin.to[i64](old_pod.edges_len) {
+                    try lkpp_push(mut st.pools.edges, snap_pools.edges.index_get(ed_b + k))
+                }
+                let sc_b = builtin.to[i64](old_pod.scopes_start)
+                for k in 0..builtin.to[i64](old_pod.scopes_len) {
+                    try lkpp_push(mut st.pools.scopes, snap_pools.scopes.index_get(sc_b + k))
+                }
+                try lkpp_push(mut st.pools.pods, PirPod {
+                    symbol_id: old_pod.symbol_id, signature_id: base_sig,
+                    insts_start: insts_start, insts_len: old_pod.insts_len,
+                    spans_start: spans_start, spans_len: old_pod.spans_len,
+                    edges_start: edges_start, edges_len: old_pod.edges_len,
+                    scopes_start: scopes_start, scopes_len: old_pod.scopes_len,
+                    decl_span_id: old_pod.decl_span_id, scope_id: old_pod.scope_id,
+                    effect_mask: 0, body_blake3: pir_empty_digest(),
+                })
+            } else {
+                try lkpp_splice_copy_pod(mut st, snap_pools, old_pod, pod_name, base_sig,
+                    None, None, base_sig_base)
+            }
+            let r_span = snapshot.pod_rel_spans.index_get(i)
+            let ws = builtin.to[i64](r_span.words_start)
+            let wl = builtin.to[i64](r_span.words_len)
+            for k in 0..wl {
+                merged_proof.words.try_push(snapshot.rel_words.index_get(ws + k)) catch { return Err(PirError.OutOfMemory) }
+            }
+            let ns = builtin.to[i64](r_span.names_start)
+            let nl = builtin.to[i64](r_span.names_len)
+            if nl > 0 {
+                merged_proof.names.append_range(snapshot.rel_names, ns, ns + nl) catch { return Err(PirError.OutOfMemory) }
+            }
+        }
+    }
+
+    // Copy declaration reads for untouched pods, then patched pods.
+    for rd in snap_pools.decl_reads {
+        if patched_pod_ids.contains(rd.pod) { continue }
+        if fast_preserve {
+            try lkpp_push(mut st.pools.decl_reads, rd)
+        } else {
+            let decl = try pir_text(snap_pools, rd.start, rd.len)
+            try kpir_record_read(mut st.pools, builtin.to[i64](rd.pod), decl, rd.digest)
+        }
+    }
+    for rd in patch_pools.decl_reads {
+        if let Some(m_pod) = patch_pod_to_merged.get(rd.pod) {
+            let decl = try pir_text(patch_pools, rd.start, rd.len)
+            try kpir_record_read(mut st.pools, builtin.to[i64](m_pod), decl, rd.digest)
+        }
+    }
+    return Ok(void)
 }
