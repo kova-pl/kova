@@ -109,3 +109,22 @@ fn main() {
 """ + body + "\n}\n")
     errors = kova.diagnostics(source)
     assert any(error["code"] == expected for error in errors), errors
+
+
+def test_arena_ref_liveness_in_synchronous_callbacks(kova):
+    source = kova.source("live.kova", """import std.mem.{ArenaMgr, ByteSize, ArenaRef}
+
+@io
+@no_suspend
+fn live(value: ArenaRef[i64]) -> bool {
+    return value.is_valid()
+}
+
+fn main() {
+    let arena = ArenaMgr.new(ByteSize.b(65536))
+    defer arena.destroy()
+    let Some(value) = ArenaRef[i64].new(arena) else { assert(false); return }
+    assert(live(value))
+}
+""")
+    kova.run("run", source, "--verify-llvm", "--sanitize=mem")
