@@ -121,21 +121,25 @@ fn kqc_read_str(mut r: KqcReader) -> Result[(String, KqcReader), String] {
     return Ok((txt, r))
 }
 
-fn kqc_hash_prefix(bytes: DomainBytes, prefix_len: i64) -> u64 {
+fn kqc_hash_range(bytes: DomainBytes, start: i64, count: i64) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325
-    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](prefix_len))
-    if prefix_len > 0 {
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](count))
+    if count > 0 {
         let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
         let prime: u64 = 0x00000100000001b3
         let mut i: i64 = 0
-        while i < prefix_len {
-            let b = builtin.to[u64](unsafe { ptr_load[u8](base, i) })
+        while i < count {
+            let b = builtin.to[u64](unsafe { ptr_load[u8](base, start + i) })
             h = (h ^ b).wrapping_mul(prime)
             i += 1
         }
     }
     if h == 0 { return 1 }
     return h
+}
+
+fn kqc_hash_prefix(bytes: DomainBytes, prefix_len: i64) -> u64 {
+    return kqc_hash_range(bytes, 0, prefix_len)
 }
 
 // ── Sidecar `.exports` Binary Codec ───────────────────────────────────────────
@@ -307,14 +311,19 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
 }
 
 pub fn decode_pkg_exports_sidecar(bytes: DomainBytes) -> Result[HydratedPkgSidecar, String] {
-    let total = bytes.len()
-    if total < 48 { return Err("cache: sidecar too short") }
+    return decode_pkg_exports_sidecar_range(bytes, 0, bytes.len())
+}
+
+pub fn decode_pkg_exports_sidecar_range(bytes: DomainBytes, start: i64, total: i64) -> Result[HydratedPkgSidecar, String] {
+    if start < 0 || total < 48 || start + total > bytes.len() { return Err("cache: sidecar too short") }
+    let end = start + total
+    let payload_end = end - 8
     let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
-    let mut r = KqcReader { bytes: bytes, base: base, len: total - 8, pos: 0 }
+    let mut r = KqcReader { bytes: bytes, base: base, len: payload_end, pos: start }
 
     // Verify trailer checksum before trusting payload
-    let expected_csum = kqc_hash_prefix(bytes, total - 8)
-    let mut tail_r = KqcReader { bytes: bytes, base: base, len: total, pos: total - 8 }
+    let expected_csum = kqc_hash_range(bytes, start, total - 8)
+    let mut tail_r = KqcReader { bytes: bytes, base: base, len: end, pos: payload_end }
     let (stored_csum, _) = try kqc_read_u64(tail_r)
     if stored_csum != expected_csum {
         return Err("cache: sidecar checksum mismatch")
@@ -337,7 +346,7 @@ pub fn decode_pkg_exports_sidecar(bytes: DomainBytes) -> Result[HydratedPkgSidec
     let parsed = decode_pkg_exports_tables(r, exports, cgus)
     match parsed {
         Ok(end_r) => {
-            if end_r.pos != total - 8 {
+            if end_r.pos != payload_end {
                 exports.destroy()
                 cgus.destroy()
                 return Err("cache: trailing bytes in sidecar")
