@@ -18,8 +18,10 @@ import host_test_runner.{TEST_IMAGE_ROOT_ENV, TEST_BATCH_AGGREGATE_ENV}
 import kova_s1_frontend
 import kova_s1_codegen
 import llvm_ir_lower
-import llvm_ir_stackless
-import llvm_kir_parse
+import stage1.pir.pir_cgu_partition.{
+    PirCguOptions, pir_auto_cgus, pir_coro_groups, pir_coro_mode_enables_stackless,
+    pir_free_shards, pir_needs_coro_module, pir_partition_cgus,
+}
 import llvm_lower_cgu
 import llvm_lower_link
 import test_manifest.{TestTodoCase}
@@ -332,7 +334,7 @@ fn jit_run_execute_objects(mut backend: LilBackend, cgu: LilCgu, options: LilBac
     return jit_run_fallback_link_and_exec(backend, cgu, options, objects, storage, opts, project, testing, todos, timings)
 }
 
-fn jit_run_prepared_target(mut backend: LilBackend, prepared: LilPreparedInput,
+fn jit_run_prepared_target(mut backend: LilBackend, prepared: LilPirInput,
                            opts: CliOptions, project: i64, input: String, testing: bool,
                            todos: DomainVec[TestTodoCase], timings: i64) -> i64 {
     lil_reset(backend)
@@ -352,7 +354,7 @@ fn jit_run_prepared_target(mut backend: LilBackend, prepared: LilPreparedInput,
 
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let requested = lil_requested_cgus(options, 1, coro, cgu.target, configured)
-    let shardable = requested >= 0 && !prepared.thread_local && backend.hooks.transform.is_none()
+    let shardable = requested >= 0 && !prepared.thread_local
     let services: Option[LilCacheServices] = if shardable { backend.cache_services } else { None }
     let mut cache = if let Some(access) = services { access.configure(options, cgu.target, 1) } else { LilCacheConfig {} }
     let pinned: Option[BuildCas] = if cache.root == "" { None }
@@ -363,27 +365,28 @@ fn jit_run_prepared_target(mut backend: LilBackend, prepared: LilPreparedInput,
     let dwarf = cache.root != "" && unsafe { keel_rt_host_os() } == "linux" &&
         lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
 
-    let parsed = prepared.module
-    let nodes = prepared.nodes
+    let blob_addr = lil_bytes_addr(prepared.blob)
+    let blob_len = prepared.blob.len()
     backend.timings.index_set(7, 1)
     let count = if requested < 0 || mode == "per-module" { requested }
         else if mode == "consistent-hash" && requested == 0 { 8 }
-        else if requested == 0 { lil_auto_cgus(parsed, false) } else { requested }
-    let legacy_spawn = lis_coro_mode_enables_stackless(coro, 0, false)
-    let needs_coroutines = lil_needs_coro_module(parsed, legacy_spawn, false)
+        else if requested == 0 { pir_auto_cgus(prepared.decls, false) } else { requested }
+    let legacy_spawn = pir_coro_mode_enables_stackless(coro, 0, false)
+    let needs_coroutines = pir_needs_coro_module(prepared.decls, prepared.pir, legacy_spawn, false)
     let groups: Option[DomainVec[i64]] = if shardable && count != 1 && needs_coroutines {
-        lkp_coro_groups(parsed, legacy_spawn)
+        pir_coro_groups(prepared.decls, prepared.pir, legacy_spawn)
     } else { None }
     defer { if let Some(affinity) = groups { affinity.drop() } }
 
     if shardable && (count != 1 || mode == "per-module") && (!needs_coroutines || groups.is_some()) {
-        let fallback_count = if count == 0 { lil_auto_cgus(parsed, false) } else { count }
-        let shards = lkp_partition_cgus(parsed, fallback_count, LkpCguOptions {
-            definitions_only: true, shared_library: false, fingerprint: cache.fingerprint,
-            line_tables: lil_lower_options(options, cgu.target, true).line_tables,
-            balance_bodies: false, release_nonlto: false, coro_groups: groups, mode: mode,
-        })
-        defer lkp_free_shards(shards)
+        let fallback_count = if count == 0 { pir_auto_cgus(prepared.decls, false) } else { count }
+        let shards = pir_partition_cgus(prepared.decls, prepared.pir, prepared.fn_cache_keys, prepared.fn_invalidated,
+            fallback_count, PirCguOptions {
+                definitions_only: true, shared_library: false, fingerprint: cache.fingerprint,
+                line_tables: lil_lower_options(options, cgu.target, true).line_tables,
+                balance_bodies: false, release_nonlto: false, coro_groups: groups, mode: mode,
+            })
+        defer pir_free_shards(shards)
         if shards.len() > 1 || (mode == "per-module" && shards.index_get(0).module_partition) {
             let scratch = lil_object_scratch("keel-cgu-", options)
             if scratch == "" { cli_error("cannot create CGU scratch directory"); return 3 }
@@ -401,9 +404,9 @@ fn jit_run_prepared_target(mut backend: LilBackend, prepared: LilPreparedInput,
             backend.timings.index_set(4, shards.len())
             let ops: Option[LilCacheServices] = if cache.root != "" { services } else { None }
             let jobs = lil_shard_jobs()
-            let first_miss = lil_link_shards_dynamic(backend, nodes, parsed, shards, jobs, options, 1, cgu.target,
-                scratch, cache, ops, dwarf, objects, keys) catch message {
-                cli_error("kir CGU codegen error: " + message)
+            let first_miss = lil_link_shards_dynamic(backend, blob_addr, blob_len, prepared.decls, shards, jobs,
+                options, 1, cgu.target, legacy_spawn, scratch, cache, ops, dwarf, objects, keys) catch message {
+                cli_error("CBPIR CGU codegen error: " + message)
                 return 3
             }
             if ops.is_some() && build_cas_trace_enabled() {
@@ -420,7 +423,7 @@ fn jit_run_prepared_target(mut backend: LilBackend, prepared: LilPreparedInput,
     let object = host_path_join(scratch, "module.o")
     defer { unsafe { keel_remove_file(object); keel_remove_dir(scratch) } }
     lil_one_cgu(backend)
-    lil_emit_backend_object(backend, cgu, parsed, "", Some(nodes), lowering, options, false, object, storage) catch message {
+    lil_emit_pir_object(backend, cgu, blob_addr, blob_len, lowering, options, false, legacy_spawn, true, None, object, storage) catch message {
         cli_error(message)
         return 3
     }
@@ -463,8 +466,6 @@ pub fn stage1_jit_run_target(command: String, opts: CliOptions, project: i64, in
     let mut clock = pir_profile_start()
     let todos = DomainVec[TestTodoCase].new()
     defer todos.drop()
-    let llvm_forms = DomainVec[String].new()
-    defer llvm_forms.drop()
     let replay = unsafe { keel_env_get("KOVA_KPIR_REPLAY") } == "1"
     let path = kpir_cache_path(opts, command, input, replay)
     let root = if path == "" { "" } else { hac_global_cache_root(opts.global_cache_dir) }
@@ -473,7 +474,7 @@ pub fn stage1_jit_run_target(command: String, opts: CliOptions, project: i64, in
     defer { if let Some(bytes) = candidate { bytes.drop() } }
     clock = pir_profile_span(clock, "lookup")
     let captured = with (mem: arena) {
-        stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, Some(llvm_forms), candidate)
+        stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, None, candidate)
     }
     let _ = pir_profile_span(clock, "frontend")
     let Some(program) = captured else { return 1 }
@@ -486,13 +487,13 @@ pub fn stage1_jit_run_target(command: String, opts: CliOptions, project: i64, in
     }
     if program.thread_local {
         jit_run_trace("fallback reason=thread-local")
-        let fallback_status = stage1_with_pir_codegen(program, llvm_forms, path, root, trace, replay, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
+        let fallback_status = stage1_with_pir_codegen(program, path, root, trace, replay, opts.kpir_journal, |prepared: LilPirInput| -> i64 {
             return stage1_finish_target(command, opts, project, index, timings, backend,
                 input, testing, library_output, false, "", todos, Some(prepared))
         })
         return fallback_status catch message { cli_error(message); return 1 }
     }
-    let status = stage1_with_pir_codegen(program, llvm_forms, path, root, trace, replay, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
+    let status = stage1_with_pir_codegen(program, path, root, trace, replay, opts.kpir_journal, |prepared: LilPirInput| -> i64 {
         return jit_run_prepared_target(backend, prepared, opts, project, input, testing, todos, timings)
     })
     return status catch message {

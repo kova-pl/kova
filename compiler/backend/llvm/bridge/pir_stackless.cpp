@@ -30,6 +30,112 @@ bool is_suspend_primitive_name(llvm::StringRef name) noexcept {
            name == "keel_wasm_require_chunk";
 }
 
+bool is_stackful_suspend_primitive(llvm::StringRef name) noexcept {
+    if (!name.starts_with("keel_")) return false;
+    static const std::unordered_set<std::string_view> kStackful = {
+        "keel_coro_park_with_waker",
+        "keel_io_reactor_wait_fd", "keel_io_reactor_destroy",
+        "keel_reactor_wait_fd", "keel_reactor_sleep_ns", "keel_reactor_destroy",
+        "keel_tcp_accept", "keel_tcp_connect_loopback", "keel_tcp_connect_addr",
+        "keel_tcp_listen_addr", "keel_tcp_send_bytes", "keel_tcp_send_str",
+        "keel_tcp_recv_bytes", "keel_tcp_recv_str",
+        "keel_sync_chan_reserve", "keel_sync_mutex_lock", "keel_sync_sem_acquire",
+        "keel_sync_completion_wait", "keel_mutex_lock", "keel_rwlock_read_lock",
+        "keel_rwlock_write_lock", "keel_completion_wait", "keel_shutdown_wait",
+        "keel_comutex_lock", "keel_semaphore_acquire_wait",
+        "keel_upgradable_rwlock_read_wait", "keel_upgradable_rwlock_write_wait",
+        "keel_upgradable_rwlock_upgradable_wait", "keel_upgradable_rwlock_upgrade_wait",
+        "keel_once_call", "keel_once_map_get_wait",
+        "keel_singleflight_do", "keel_singleflight_do_wait",
+        "keel_oneshot_i64_recv_wait", "keel_watch_i64_changed_wait",
+        "keel_broadcast_i64_recv_wait", "keel_mpmc_chan_reserve_wait",
+        "keel_mpmc_chan_send_wait", "keel_mpmc_chan_recv_wait",
+        "keel_select_wait", "keel_abi_select_wait", "keel_abi_select_wait_fair",
+        "keel_abi_select_wait_inline", "keel_abi_select_wait_inline_ex",
+        "keel_vthread_chan_recv", "keel_vthread_chan_send", "keel_vthread_select",
+        "keel_vthread_join", "keel_vthread_join_cleanup",
+        "keel_vthread_destroy", "keel_vthread_destroy_checked",
+        "keel_vthread_scope_join", "keel_vthread_scope_join_error",
+        "keel_vthread_scope_destroy", "keel_vscope_join", "keel_vscope_destroy",
+        "keel_vsupervisor_drain", "keel_vsupervisor_destroy",
+        "keel_task_scope_join_all", "keel_task_scope_race",
+        "keel_task_scope_guard_leave", "keel_supervisor_shutdown_and_drain",
+        "keel_ffi_offload_blocking", "keel_vthread_offload_cpu",
+    };
+    return kStackful.count(std::string_view(name.data(), name.size())) > 0u;
+}
+
+bool is_cleanup_shield_name(llvm::StringRef name) noexcept {
+    return name == "keel_task_is_cancelled" ||
+           name == "keel_cancel_shield_enter" ||
+           name == "keel_cancel_shield_leave";
+}
+
+bool has_any_prefix(llvm::StringRef s, std::initializer_list<llvm::StringRef> prefixes) noexcept {
+    for (auto p : prefixes) {
+        if (s.starts_with(p)) return true;
+    }
+    return false;
+}
+
+bool is_unsupported_stackless_callee(llvm::StringRef name, bool wasm) noexcept {
+    if (is_suspend_primitive_name(name)) return false;
+    if (is_stackful_suspend_primitive(name)) return true;
+    if (wasm && (name.starts_with("keel_cleanup_") || name.starts_with("keel_evidence_mem_") ||
+                 name == "keel_mem_push" || name == "keel_mem_pop")) {
+        return false;
+    }
+    return has_any_prefix(name, {
+        "keel_rt_trap_try_call", "keel_rt_isolate_call", "keel_cleanup_", "keel_evidence_",
+        "keel_vthread_scope_", "keel_mpmc_chan_wait_op_", "keel_reactor_", "keel_comutex_",
+        "keel_semaphore_", "keel_completion_", "keel_once_", "keel_singleflight_",
+        "keel_select_", "keel_abi_select_", "keel_mem_push", "keel_mem_pop",
+        "keel_err_mgr_push", "keel_err_mgr_pop", "keel_arena_push", "keel_arena_pop",
+        "keel_tcp_", "keel_net_", "keel_http_", "keel_ws_sched_", "keel_local_sched_",
+        "keel_os_sched_", "keel_io_offload_", "setjmp", "longjmp", "_setjmp", "sigsetjmp",
+    });
+}
+
+bool is_allowed_stackless_external(llvm::StringRef name, bool wasm) noexcept {
+    if (!wasm && name == "keel_vthread_report_cleanup_failure") return true;
+    if (!wasm && name == "keel_format_snprintf") return true;
+    if (name == "keel_task_is_cancelled" || is_suspend_primitive_name(name)) return true;
+    if (!wasm && (name == "keel_obs_record_err_origin" || name == "keel_obs_record_err_propagation")) {
+        return true;
+    }
+    if (wasm && has_any_prefix(name, {
+            "keel_arena_", "keel_cleanup_", "keel_evidence_mem_", "keel_json_",
+            "keel_island_", "keel_cold_err_", "keel_rt_audit_",
+        })) {
+        return true;
+    }
+    if (has_any_prefix(name, {
+            "llvm.", "keel_async_", "keel_sl_", "keel_alloc_", "keel_rt_alloc", "keel_rt_free",
+            "keel_mem_scoped_alloc", "keel_chunk_mgr_", "keel_str_", "keel_string_", "keel_bytes_",
+            "keel_buf_", "keel_collection_", "keel_typed_buf_", "keel_array_", "keel_vec_",
+            "keel_math_", "keel_atomic_", "keel_print", "keel_fmt_", "keel_panic", "keel_trap",
+            "keel_vthread_slot_", "keel_vthread_chan_try_",
+        })) {
+        return true;
+    }
+    static const std::unordered_set<std::string_view> kWasmExtra = {
+        "keel_mem_push", "keel_mem_pop", "keel_mem_cell_alloc",
+        "keel_wasm_alloc_bytes", "keel_wasm_free_bytes", "keel_assert_eq",
+    };
+    if (wasm && kWasmExtra.count(std::string_view(name.data(), name.size())) > 0u) return true;
+    static const std::unordered_set<std::string_view> kLibcSafe = {
+        "abort", "calloc", "free", "malloc", "realloc",
+        "memchr", "memcmp", "memcpy", "memmove", "memset",
+        "strlen", "strnlen", "strcmp", "strncmp", "strcpy", "strncpy",
+        "strchr", "strrchr", "strcat", "strncat",
+        "fabs", "fabsf", "floor", "floorf", "ceil", "ceilf", "round", "roundf",
+        "trunc", "truncf", "sqrt", "sqrtf", "pow", "powf", "fmod", "fmodf",
+        "sin", "sinf", "cos", "cosf", "tan", "tanf", "exp", "expf",
+        "log", "logf", "log10", "log10f",
+    };
+    return kLibcSafe.count(std::string_view(name.data(), name.size())) > 0u;
+}
+
 class PirStacklessPass {
 public:
     PirStacklessPass(const cbpir::CbpirView& view, const PirLowerConfig& config,
@@ -50,6 +156,36 @@ public:
     bool run(std::string& err);
 
 private:
+    llvm::Value* coerce_val(llvm::IRBuilder<>& b, llvm::Value* v, llvm::Type* dst) {
+        if (!v || !dst || v->getType() == dst) return v;
+        if (v->getType()->isPointerTy() && dst->isIntegerTy()) {
+            return b.CreatePtrToInt(v, dst);
+        }
+        if (v->getType()->isIntegerTy() && dst->isPointerTy()) {
+            return b.CreateIntToPtr(v, dst);
+        }
+        if (v->getType()->isIntegerTy() && dst->isIntegerTy()) {
+            return b.CreateZExtOrTrunc(v, dst);
+        }
+        return v;
+    }
+
+    llvm::CallInst* create_call(llvm::IRBuilder<>& b, llvm::Function* fn,
+                                llvm::ArrayRef<llvm::Value*> args,
+                                const llvm::Twine& name = "") {
+        llvm::FunctionType* ft = fn->getFunctionType();
+        llvm::SmallVector<llvm::Value*, 8> coerced;
+        coerced.reserve(args.size());
+        for (size_t i = 0; i < args.size(); ++i) {
+            llvm::Value* a = args[i];
+            if (i < ft->getNumParams()) {
+                a = coerce_val(b, a, ft->getParamType(static_cast<unsigned>(i)));
+            }
+            coerced.push_back(a);
+        }
+        return b.CreateCall(ft, fn, coerced, name);
+    }
+
     llvm::Function* get_decl(llvm::StringRef name, llvm::Type* ret,
                              llvm::ArrayRef<llvm::Type*> params) {
         if (auto* f = mod_.getFunction(name)) return f;
@@ -167,10 +303,10 @@ bool PirStacklessPass::rewrite_suspend_call(CoroRampState& st, llvm::CallInst* c
         llvm::IRBuilder<> eb(&st.entry_bb->front());
         auto* timer_slot = eb.CreateAlloca(ptr_ty_, nullptr, "sl.timer");
 
-        auto* arm_bb = llvm::BasicBlock::Create(ctx_, "sl.sleep.arm", st.clone);
-        auto* wait_bb = llvm::BasicBlock::Create(ctx_, "sl.sleep.wait", st.clone);
-        auto* poll_bb = llvm::BasicBlock::Create(ctx_, "sl.sleep.poll", st.clone);
-        auto* cancel_bb = llvm::BasicBlock::Create(ctx_, "sl.sleep.cancel", st.clone);
+        auto* arm_bb = llvm::BasicBlock::Create(ctx_, "sl.sleep.arm", st.clone, st.cleanup_bb);
+        auto* wait_bb = llvm::BasicBlock::Create(ctx_, "sl.sleep.wait", st.clone, st.cleanup_bb);
+        auto* poll_bb = llvm::BasicBlock::Create(ctx_, "sl.sleep.poll", st.clone, st.cleanup_bb);
+        auto* cancel_bb = llvm::BasicBlock::Create(ctx_, "sl.sleep.cancel", st.clone, st.cleanup_bb);
 
         b.CreateBr(arm_bb);
         b.SetInsertPoint(arm_bb);
@@ -179,12 +315,12 @@ bool PirStacklessPass::rewrite_suspend_call(CoroRampState& st, llvm::CallInst* c
             cancel_tok = call->getArgOperand(2);
         } else {
             auto* cur_cancel = get_decl("keel_cancel_current", ptr_ty_, {});
-            cancel_tok = b.CreatePtrToInt(b.CreateCall(cur_cancel, {}), i64_ty_);
+            cancel_tok = coerce_val(b, create_call(b, cur_cancel, {}), i64_ty_);
         }
         auto* sleep_arm = get_decl("keel_sl_reactor_sleep_arm", i32_ty_,
                                    {i64_ty_, i64_ty_, i64_ty_, ptr_ty_});
-        auto* status = b.CreateCall(sleep_arm, {call->getArgOperand(0), call->getArgOperand(1),
-                                                cancel_tok, timer_slot});
+        auto* status = coerce_val(b, create_call(b, sleep_arm, {call->getArgOperand(0), call->getArgOperand(1),
+                                                                cancel_tok, timer_slot}), i32_ty_);
         b.CreateCondBr(b.CreateICmpEQ(status, llvm::ConstantInt::get(i32_ty_, 1)), wait_bb, cont_bb);
 
         b.SetInsertPoint(wait_bb);
@@ -192,13 +328,13 @@ bool PirStacklessPass::rewrite_suspend_call(CoroRampState& st, llvm::CallInst* c
 
         b.SetInsertPoint(poll_bb);
         auto* sleep_poll = get_decl("keel_sl_reactor_sleep_poll", i32_ty_, {ptr_ty_});
-        auto* polled = b.CreateCall(sleep_poll, {timer_slot});
+        auto* polled = coerce_val(b, create_call(b, sleep_poll, {timer_slot}), i32_ty_);
         b.CreateCondBr(b.CreateICmpEQ(polled, llvm::ConstantInt::get(i32_ty_, 1)), wait_bb, cont_bb);
 
         b.SetInsertPoint(cancel_bb);
         auto* rel = get_decl("keel_reactor_timer_release", void_ty_, {ptr_ty_});
         auto* handle = b.CreateLoad(ptr_ty_, timer_slot);
-        b.CreateCall(rel, {handle});
+        create_call(b, rel, {handle});
         b.CreateBr(st.cleanup_bb);
 
         if (!call->use_empty()) {
@@ -225,21 +361,21 @@ bool PirStacklessPass::rewrite_suspend_call(CoroRampState& st, llvm::CallInst* c
                                 i32_ty_, {i64_ty_, i64_ty_});
         auto* last_fn = get_decl("keel_sl_last_status", i64_ty_, {});
 
-        auto* arm_bb = llvm::BasicBlock::Create(ctx_, "sl.chan.arm", st.clone);
-        auto* wait_bb = llvm::BasicBlock::Create(ctx_, "sl.chan.wait", st.clone);
+        auto* arm_bb = llvm::BasicBlock::Create(ctx_, "sl.chan.arm", st.clone, st.cleanup_bb);
+        auto* wait_bb = llvm::BasicBlock::Create(ctx_, "sl.chan.wait", st.clone, st.cleanup_bb);
 
-        auto* st_try = b.CreateCall(try_fn, {a0, a1});
+        auto* st_try = coerce_val(b, create_call(b, try_fn, {a0, a1}), i32_ty_);
         b.CreateCondBr(b.CreateICmpEQ(st_try, llvm::ConstantInt::get(i32_ty_, 1)), arm_bb, cont_bb);
 
         b.SetInsertPoint(arm_bb);
-        auto* st_arm = b.CreateCall(arm_fn, {a0, a1});
+        auto* st_arm = coerce_val(b, create_call(b, arm_fn, {a0, a1}), i32_ty_);
         b.CreateCondBr(b.CreateICmpEQ(st_arm, llvm::ConstantInt::get(i32_ty_, 1)), wait_bb, cont_bb);
 
         b.SetInsertPoint(wait_bb);
         emit_suspend_switch(b, st, point, cont_bb, st.cleanup_bb, false);
 
         b.SetInsertPoint(&cont_bb->front());
-        auto* res = b.CreateCall(last_fn, {});
+        auto* res = coerce_val(b, create_call(b, last_fn, {}), call->getType());
         if (!call->use_empty()) {
             call->replaceAllUsesWith(res);
         }
@@ -251,8 +387,8 @@ bool PirStacklessPass::rewrite_suspend_call(CoroRampState& st, llvm::CallInst* c
         auto* req_fn = get_decl("keel_wasm_request_chunk", i32_ty_, {ptr_ty_});
         llvm::Value* arg0 = call->arg_size() > 0u ? call->getArgOperand(0)
                                                   : llvm::ConstantPointerNull::get(ptr_ty_);
-        auto* retry_bb = llvm::BasicBlock::Create(ctx_, "sl.chunk.retry", st.clone);
-        auto* wait_bb = llvm::BasicBlock::Create(ctx_, "sl.chunk.wait", st.clone);
+        auto* retry_bb = llvm::BasicBlock::Create(ctx_, "sl.chunk.retry", st.clone, st.cleanup_bb);
+        auto* wait_bb = llvm::BasicBlock::Create(ctx_, "sl.chunk.wait", st.clone, st.cleanup_bb);
         b.CreateBr(retry_bb);
         b.SetInsertPoint(retry_bb);
         auto* pending = b.CreateCall(req_fn, {arg0});
@@ -288,16 +424,16 @@ bool PirStacklessPass::rewrite_suspend_call(CoroRampState& st, llvm::CallInst* c
         auto* child_h = b.CreateCall(child_clone, call_args);
         b.CreateStore(child_h, handle_slot);
 
-        auto* step_bb = llvm::BasicBlock::Create(ctx_, "sl.await.step", st.clone);
-        auto* pend_bb = llvm::BasicBlock::Create(ctx_, "sl.await.pend", st.clone);
-        auto* cancel_bb = llvm::BasicBlock::Create(ctx_, "sl.await.cancel", st.clone);
+        auto* step_bb = llvm::BasicBlock::Create(ctx_, "sl.await.step", st.clone, st.cleanup_bb);
+        auto* pend_bb = llvm::BasicBlock::Create(ctx_, "sl.await.pend", st.clone, st.cleanup_bb);
+        auto* cancel_bb = llvm::BasicBlock::Create(ctx_, "sl.await.cancel", st.clone, st.cleanup_bb);
         b.CreateBr(step_bb);
 
         b.SetInsertPoint(step_bb);
         auto* step_fn = get_decl("keel_sl_coro_step", i32_ty_, {ptr_ty_});
         auto* destroy_fn = get_decl("keel_sl_coro_destroy", void_ty_, {ptr_ty_});
         auto* cur_h = b.CreateLoad(ptr_ty_, handle_slot);
-        auto* status = b.CreateCall(step_fn, {cur_h});
+        auto* status = coerce_val(b, create_call(b, step_fn, {cur_h}), i32_ty_);
         b.CreateCondBr(b.CreateICmpEQ(status, llvm::ConstantInt::get(i32_ty_, 0)), cont_bb, pend_bb);
 
         b.SetInsertPoint(pend_bb);
@@ -305,12 +441,12 @@ bool PirStacklessPass::rewrite_suspend_call(CoroRampState& st, llvm::CallInst* c
 
         b.SetInsertPoint(cancel_bb);
         auto* ab_h = b.CreateLoad(ptr_ty_, handle_slot);
-        b.CreateCall(destroy_fn, {ab_h});
+        create_call(b, destroy_fn, {ab_h});
         b.CreateBr(st.cleanup_bb);
 
         b.SetInsertPoint(&cont_bb->front());
         auto* fin_h = b.CreateLoad(ptr_ty_, handle_slot);
-        b.CreateCall(destroy_fn, {fin_h});
+        create_call(b, destroy_fn, {fin_h});
         if (result_slot && !call->use_empty()) {
             auto* loaded = b.CreateLoad(child_ret, result_slot);
             call->replaceAllUsesWith(loaded);
@@ -326,8 +462,17 @@ bool PirStacklessPass::build_coro_clone(llvm::Function* orig, llvm::Function* cl
                                         bool explicit_slab, std::string& err) {
     llvm::ValueToValueMapTy vmap;
     unsigned arg_offset = explicit_slab ? 2u : 0u;
+    llvm::Instruction* env_p2i = nullptr;
     for (unsigned i = 0; i < orig->arg_size(); ++i) {
-        vmap[orig->getArg(i)] = clone->getArg(arg_offset + i);
+        llvm::Argument* orig_arg = orig->getArg(i);
+        llvm::Argument* clone_arg = clone->getArg(arg_offset + i);
+        if (!explicit_slab && i == 0u && clone_arg->getType()->isPointerTy() &&
+            orig_arg->getType()->isIntegerTy()) {
+            env_p2i = new llvm::PtrToIntInst(clone_arg, orig_arg->getType(), "keel.sl.env.addr");
+            vmap[orig_arg] = env_p2i;
+        } else {
+            vmap[orig_arg] = clone_arg;
+        }
     }
 
     llvm::SmallVector<llvm::ReturnInst*, 4> returns;
@@ -375,6 +520,9 @@ bool PirStacklessPass::build_coro_clone(llvm::Function* orig, llvm::Function* cl
     for (auto* ai : allocas) {
         ai->moveBefore(st.entry_bb->end());
     }
+    if (env_p2i) {
+        env_p2i->insertInto(st.entry_bb, st.entry_bb->end());
+    }
 
     // Build coroutine prologue
     const llvm::StringRef owner_name = clone->getName();
@@ -407,13 +555,15 @@ bool PirStacklessPass::build_coro_clone(llvm::Function* orig, llvm::Function* cl
         b.CreateCondBr(st.is_current_slab, alloc_cur, alloc_slab);
 
         b.SetInsertPoint(alloc_cur);
-        auto* cur_mem = b.CreateCall(frame_alloc, {st.coro_size}, "keel.sl.current.mem");
-        cur_mem->addFnAttr(llvm::Attribute::get(ctx_, "keel.frame.owner", owner_name));
+        auto* cur_mem_call = create_call(b, frame_alloc, {st.coro_size}, "keel.sl.current.mem");
+        cur_mem_call->addFnAttr(llvm::Attribute::get(ctx_, "keel.frame.owner", owner_name));
+        auto* cur_mem = coerce_val(b, cur_mem_call, ptr_ty_);
         b.CreateBr(alloc_done);
 
         b.SetInsertPoint(alloc_slab);
-        auto* sl_mem = b.CreateCall(slab_alloc, {st.slab_arg, st.coro_size}, "keel.sl.slab.mem");
-        sl_mem->addFnAttr(llvm::Attribute::get(ctx_, "keel.frame.owner", owner_name));
+        auto* sl_mem_call = create_call(b, slab_alloc, {st.slab_arg, st.coro_size}, "keel.sl.slab.mem");
+        sl_mem_call->addFnAttr(llvm::Attribute::get(ctx_, "keel.frame.owner", owner_name));
+        auto* sl_mem = coerce_val(b, sl_mem_call, ptr_ty_);
         b.CreateBr(alloc_done);
 
         b.SetInsertPoint(alloc_done);
@@ -422,9 +572,9 @@ bool PirStacklessPass::build_coro_clone(llvm::Function* orig, llvm::Function* cl
         mem_phi->addIncoming(sl_mem, alloc_slab);
         st.coro_mem = mem_phi;
     } else {
-        auto* mem = b.CreateCall(frame_alloc, {st.coro_size}, "keel.sl.memory");
-        mem->addFnAttr(llvm::Attribute::get(ctx_, "keel.frame.owner", owner_name));
-        st.coro_mem = mem;
+        auto* mem_call = create_call(b, frame_alloc, {st.coro_size}, "keel.sl.memory");
+        mem_call->addFnAttr(llvm::Attribute::get(ctx_, "keel.frame.owner", owner_name));
+        st.coro_mem = coerce_val(b, mem_call, ptr_ty_);
     }
 
     st.coro_handle = b.CreateCall(coro_begin_fn, {id, st.coro_mem}, "keel.sl.handle");
@@ -433,7 +583,7 @@ bool PirStacklessPass::build_coro_clone(llvm::Function* orig, llvm::Function* cl
                                   ? st.coro_size
                                   : b.CreateTrunc(st.coro_size, i32_ty_, "keel.sl.header.size");
         auto* name_gv = make_name_global(orig->getName());
-        auto* push_call = b.CreateCall(frame_push, {st.header_slot, name_gv, hdr_sz});
+        auto* push_call = create_call(b, frame_push, {st.header_slot, name_gv, hdr_sz});
         push_call->addFnAttr(llvm::Attribute::get(ctx_, "keel.frame.owner", owner_name));
     }
 
@@ -519,20 +669,20 @@ bool PirStacklessPass::build_coro_clone(llvm::Function* orig, llvm::Function* cl
     // Build epilogue: cleanup_bb, suspend_bb, final_bb, final_dead
     b.SetInsertPoint(st.cleanup_bb);
     if (!st.compact) {
-        b.CreateCall(frame_pop, {st.header_slot});
+        create_call(b, frame_pop, {st.header_slot});
     }
     if (st.explicit_slab && !st.compact) {
         auto* free_cur = llvm::BasicBlock::Create(ctx_, "keel.sl.free.current", clone, st.suspend_bb);
         auto* free_sl = llvm::BasicBlock::Create(ctx_, "keel.sl.free.slab", clone, st.suspend_bb);
         b.CreateCondBr(st.is_current_slab, free_cur, free_sl);
         b.SetInsertPoint(free_cur);
-        b.CreateCall(frame_free, {st.coro_mem, st.coro_size});
+        create_call(b, frame_free, {st.coro_mem, st.coro_size});
         b.CreateBr(st.suspend_bb);
         b.SetInsertPoint(free_sl);
-        b.CreateCall(slab_free, {st.slab_arg, st.coro_mem, st.coro_size});
+        create_call(b, slab_free, {st.slab_arg, st.coro_mem, st.coro_size});
         b.CreateBr(st.suspend_bb);
     } else {
-        b.CreateCall(frame_free, {st.coro_mem, st.coro_size});
+        create_call(b, frame_free, {st.coro_mem, st.coro_size});
         b.CreateBr(st.suspend_bb);
     }
 
@@ -563,9 +713,14 @@ void PirStacklessPass::build_poll_wrapper(llvm::Function* orig, llvm::Function* 
     for (auto& a : orig->args()) params.push_back(a.getType());
     params.push_back(ptr_ty_); // slot
     auto* ft = llvm::FunctionType::get(i32_ty_, params, false);
-    auto* poll_fn = llvm::Function::Create(ft, llvm::GlobalValue::ExternalLinkage, poll_name, mod_);
+    auto linkage = (clone && config_.export_only())
+                       ? llvm::GlobalValue::InternalLinkage
+                       : llvm::GlobalValue::ExternalLinkage;
+    auto* poll_fn = llvm::Function::Create(ft, linkage, poll_name, mod_);
     poll_fn->addFnAttr(llvm::Attribute::NoUnwind);
-    if (config_.has_shard || config_.shared()) {
+    if (linkage == llvm::GlobalValue::InternalLinkage) {
+        poll_fn->setDSOLocal(true);
+    } else if (config_.has_shard || config_.shared()) {
         poll_fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
         poll_fn->setDSOLocal(true);
     }
@@ -612,12 +767,12 @@ void PirStacklessPass::build_poll_wrapper(llvm::Function* orig, llvm::Function* 
     cur->addIncoming(existing, unfinished);
     cur->addIncoming(fresh, start);
     auto* step_fn = get_decl("keel_sl_coro_step", i32_ty_, {ptr_ty_});
-    auto* status = b.CreateCall(step_fn, {cur});
+    auto* status = coerce_val(b, create_call(b, step_fn, {cur}), i32_ty_);
     b.CreateCondBr(b.CreateICmpEQ(status, llvm::ConstantInt::get(i32_ty_, 0)), ready, pending);
 
     b.SetInsertPoint(ready);
     auto* destroy_fn = get_decl("keel_sl_coro_destroy", void_ty_, {ptr_ty_});
-    b.CreateCall(destroy_fn, {cur});
+    create_call(b, destroy_fn, {cur});
     b.CreateStore(sentinel, state_ptr);
     b.CreateRet(llvm::ConstantInt::get(i32_ty_, 0));
 
@@ -627,9 +782,51 @@ void PirStacklessPass::build_poll_wrapper(llvm::Function* orig, llvm::Function* 
 
 bool PirStacklessPass::run(std::string& err) {
     (void)view_;
-    // Pass 1: identify all may_suspend functions and functions calling suspend primitives.
+    // Pass 0: build call graph & compute transitive may_suspend fixed-point across mod_.
+    std::unordered_set<llvm::Function*> may_suspend;
+    std::unordered_map<llvm::Function*, std::vector<llvm::Function*>> defined_callees;
+    for (auto& fn : mod_) {
+        if (fn.hasFnAttribute("keel.may_suspend")) {
+            may_suspend.insert(&fn);
+        }
+        if (fn.isDeclaration()) continue;
+        auto& edges = defined_callees[&fn];
+        for (auto& bb : fn) {
+            for (auto& inst : bb) {
+                auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst);
+                if (!ci) continue;
+                llvm::Function* cf = ci->getCalledFunction();
+                if (!cf) continue;
+                llvm::StringRef cn = cf->getName();
+                if (is_suspend_primitive_name(cn) || is_stackful_suspend_primitive(cn) ||
+                    cf->hasFnAttribute("keel.may_suspend")) {
+                    may_suspend.insert(&fn);
+                }
+                if (!cf->isDeclaration()) {
+                    edges.push_back(cf);
+                }
+            }
+        }
+    }
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& [caller, callees] : defined_callees) {
+            if (may_suspend.count(caller) > 0u) continue;
+            for (auto* callee : callees) {
+                if (may_suspend.count(callee) > 0u) {
+                    may_suspend.insert(caller);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Pass 1: plan stackless roots (required may_suspend + eligible legacy spawn targets).
     std::vector<llvm::Function*> roots;
     std::unordered_set<llvm::Function*> root_set;
+    std::unordered_set<llvm::Function*> lowered_spawn_roots;
 
     auto mark_root = [&](llvm::Function* f, bool explicit_slab) {
         if (!f || f->isDeclaration()) return;
@@ -641,13 +838,82 @@ bool PirStacklessPass::run(std::string& err) {
         }
     };
 
+    auto plan_root = [&](llvm::Function* root, bool required, std::string& reason) -> bool {
+        if (!root || root->isDeclaration()) {
+            reason = "spawn trampoline is not a defined function";
+            return false;
+        }
+        std::unordered_set<llvm::Function*> seen;
+        std::vector<llvm::Function*> queue;
+        seen.insert(root);
+        queue.push_back(root);
+        size_t at = 0u;
+        while (at < queue.size()) {
+            llvm::Function* fnc = queue[at++];
+            const bool suspended = (fnc == root) || (may_suspend.count(fnc) > 0u);
+            const bool managed = !config_.is_wasm && fnc->getName().starts_with("keel_fn_");
+            if (suspended && fnc->hasFnAttribute("keel.has_defer") && !managed) {
+                reason = "deferred cleanup in `" + fnc->getName().str() + "` requires stackful fallback";
+                return false;
+            }
+            if (fnc->isVarArg() && suspended) {
+                reason = "vararg function `" + fnc->getName().str() + "` cannot be lowered";
+                return false;
+            }
+            for (auto& bb : *fnc) {
+                for (auto& inst : bb) {
+                    auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst);
+                    if (!ci) continue;
+                    llvm::Function* cf = ci->getCalledFunction();
+                    if (!cf) {
+                        if (ci->hasFnAttr("keel.dyn_sync")) continue;
+                        reason = "indirect call in `" + fnc->getName().str() + "` has unknown suspension";
+                        return false;
+                    }
+                    llvm::StringRef cname = cf->getName();
+                    if (managed && fnc->hasFnAttribute("keel.has_defer") && is_cleanup_shield_name(cname)) {
+                        continue;
+                    }
+                    if ((suspended && cname == "keel_cleanup_push") ||
+                        is_unsupported_stackless_callee(cname, config_.is_wasm)) {
+                        reason = "blocking callee `" + cname.str() + "` requires stackful fallback";
+                        return false;
+                    }
+                    if (!cf->isDeclaration()) {
+                        if (seen.insert(cf).second) {
+                            queue.push_back(cf);
+                        }
+                        continue;
+                    }
+                    if (cf->hasFnAttribute("keel.may_suspend") || cf->hasFnAttribute("keel.no_suspend")) {
+                        continue;
+                    }
+                    if (!is_allowed_stackless_external(cname, config_.is_wasm)) {
+                        reason = "external callee `" + cname.str() + "` has no proven non-blocking contract";
+                        return false;
+                    }
+                }
+            }
+        }
+        for (llvm::Function* f : queue) {
+            if (f == root || may_suspend.count(f) > 0u) {
+                mark_root(f, /*explicit_slab=*/required);
+            }
+        }
+        return true;
+    };
+
     for (auto& fn : mod_) {
         if (fn.hasFnAttribute("keel.may_suspend")) {
             auto attr = fn.getFnAttribute("keel.may_suspend").getValueAsString();
             std::string logical = attr.empty() ? fn.getName().str() : attr.str();
             orig_to_poll_name_[&fn] = "keel_sl_fn_" + logical;
             if (!fn.isDeclaration()) {
-                mark_root(&fn, /*explicit_slab=*/true);
+                std::string reason;
+                if (!plan_root(&fn, /*required=*/true, reason)) {
+                    err = "stackless: " + reason;
+                    return false;
+                }
             }
         }
     }
@@ -663,9 +929,13 @@ bool PirStacklessPass::run(std::string& err) {
                     if (ci->arg_size() != 3u) continue;
                     if (auto* target = llvm::dyn_cast<llvm::Function>(ci->getArgOperand(1)->stripPointerCasts())) {
                         if (!target->isDeclaration() && target->arg_size() == 1u &&
-                            target->getArg(0)->getType()->isPointerTy() &&
-                            target->getReturnType()->isVoidTy()) {
-                            mark_root(target, /*explicit_slab=*/false);
+                            target->getReturnType()->isVoidTy() &&
+                            (target->getArg(0)->getType()->isPointerTy() ||
+                             target->getArg(0)->getType()->isIntegerTy(config_.pointer_bits))) {
+                            std::string reason;
+                            if (plan_root(target, /*required=*/false, reason)) {
+                                lowered_spawn_roots.insert(target);
+                            }
                         }
                     }
                 }
@@ -678,12 +948,21 @@ bool PirStacklessPass::run(std::string& err) {
     // Pass 2: pre-create `.sl` clone function prototypes so nested calls resolve cleanly.
     for (auto* orig : roots) {
         const bool explicit_slab = orig_explicit_slab_[orig];
+        const bool is_spawn_root = !explicit_slab && lowered_spawn_roots.count(orig) > 0u;
         llvm::SmallVector<llvm::Type*, 8> clone_params;
         if (explicit_slab) {
             clone_params.push_back(ptr_ty_);
             clone_params.push_back(ptr_ty_);
         }
-        for (auto& a : orig->args()) clone_params.push_back(a.getType());
+        unsigned idx = 0u;
+        for (auto& a : orig->args()) {
+            if (is_spawn_root && idx == 0u && a.getType()->isIntegerTy(config_.pointer_bits)) {
+                clone_params.push_back(ptr_ty_);
+            } else {
+                clone_params.push_back(a.getType());
+            }
+            ++idx;
+        }
         if (!orig->getReturnType()->isVoidTy()) clone_params.push_back(ptr_ty_);
 
         std::string clone_name = orig->getName().str() + ".sl";
@@ -723,6 +1002,7 @@ bool PirStacklessPass::run(std::string& err) {
                     if (ci->getCalledFunction()->getName() != "keel_vthread_spawn_native") continue;
                     if (ci->arg_size() != 3u) continue;
                     if (auto* target = llvm::dyn_cast<llvm::Function>(ci->getArgOperand(1)->stripPointerCasts())) {
+                        if (lowered_spawn_roots.count(target) == 0u) continue;
                         auto it = orig_to_clone_.find(target);
                         if (it != orig_to_clone_.end() && !orig_explicit_slab_[target]) {
                             ci->setCalledFunction(sl_spawn);

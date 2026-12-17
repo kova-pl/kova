@@ -1,0 +1,218 @@
+//! Compatibility bridge from legacy textual KIR strings into the CBPIR v1 -> C++ IRBuilder pipeline.
+//! Keeps `llvm_ir_lower.kova` and `llvm_lower_cgu.kova` completely free of `llvm_kir_*` imports.
+package kova_stage1
+
+import runtime_abi
+import llvm_kir_parse
+import llvm_ir_analysis
+import llvm_ir_lower
+import llvm_lower_cgu
+import pir_abi_image
+import stage1.pir.lkp_to_pir.{lkp_to_pir_lowered}
+import stage1.pir.cbpir_encode.{cbpir_encode}
+import stage1.pir.pir_hash.{pir_hash_validated_body}
+import stage1.pir.pir_verify_scc.{pir_symbol}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_hex_lower}
+import std.text.{contains}
+
+fn kcb_fill_fn_keys(decls: PirAbiImage, pir: PirModule, fn_keys: DomainVec[String], fn_inv: DomainVec[bool]) {
+    let fn_by_name = DomainMap[String, i64].with_capacity(decls.functions.len() + 16)
+    defer fn_by_name.drop()
+    for i in 0..decls.functions.len() {
+        let f = decls.functions.index_get(i)
+        if !fn_by_name.contains(f.signature.name) {
+            let _ = fn_by_name.insert(f.signature.name, i)
+        }
+        fn_keys.push("")
+        fn_inv.push(false)
+    }
+    let pools = pir.read_pools()
+    for pod_idx in 0..pools.pods.len() {
+        let pod = pools.pods.index_get(pod_idx)
+        let name = pir_symbol(pools, pod.symbol_id) catch { continue }
+        let Some(fid) = fn_by_name.get(name) else { continue }
+        let digest = pir_hash_validated_body(pools, pod) catch { continue }
+        let key = fmt_hex_lower(builtin.bitcast[i64](digest.word0)) + ":" +
+            fmt_hex_lower(builtin.bitcast[i64](digest.word1)) + ":" +
+            fmt_hex_lower(builtin.bitcast[i64](digest.word2)) + ":" +
+            fmt_hex_lower(builtin.bitcast[i64](digest.word3))
+        let _ = fn_keys.set(fid, key)
+    }
+}
+
+fn kcb_with_kir_pir[T](kir: String, run: fn(LilPirInput) -> Result[T, String]) -> Result[T, String] {
+    let parsed = lkp_parse_kir(kir) catch message {
+        return Err("kir deserialize error: " + message)
+    }
+    defer lkp_free_module(parsed)
+    let pir = lkp_to_pir_lowered(parsed, "<kir>") catch {
+        return Err("cannot lower KIR to PIR")
+    }
+    defer pir.destroy()
+    let decls = pir_capture_declarations(parsed)
+    defer pir_drop_abi(decls)
+    let blob = try cbpir_encode(pir, decls)
+    defer blob.drop()
+    let fn_keys = DomainVec[String].with_capacity(decls.functions.len())
+    let fn_inv = DomainVec[bool].with_capacity(decls.functions.len())
+    defer fn_keys.drop()
+    defer fn_inv.drop()
+    kcb_fill_fn_keys(decls, pir, fn_keys, fn_inv)
+    let tls = contains(kir, "\nATTR fn $tls.")
+    return run(LilPirInput {
+        blob: blob,
+        decls: decls,
+        pir: pir,
+        fn_cache_keys: fn_keys,
+        fn_invalidated: fn_inv,
+        thread_local: tls,
+    })
+}
+
+pub fn lil_lower_lkp_module_to_ll(parsed: LkpModule, _kir: String, options: LilLowerOptions) -> LilLowerResult {
+    let pir = lkp_to_pir_lowered(parsed, "<kir>") catch {
+        return LilLowerResult { ll: "", diagnostic: "cannot lower KIR to PIR" }
+    }
+    defer pir.destroy()
+    let decls = pir_capture_declarations(parsed)
+    defer pir_drop_abi(decls)
+    let blob = cbpir_encode(pir, decls) catch message {
+        return LilLowerResult { ll: "", diagnostic: message }
+    }
+    defer blob.drop()
+    return lil_lower_pir_blob_to_ll(blob, options)
+}
+
+pub fn lil_lower_module_to_ll(kir: String, options: LilLowerOptions) -> LilLowerResult {
+    let parsed = lkp_parse_kir(kir) catch message {
+        return LilLowerResult { ll: "", diagnostic: message }
+    }
+    defer lkp_free_module(parsed)
+    return lil_lower_lkp_module_to_ll(parsed, kir, options)
+}
+
+fn kcb_build_kir(backend: LilBackend, kir: String, output: String,
+                 options: LilBackendOptions, kind: u32) -> LilBackendResult {
+    let res = kcb_with_kir_pir[LilBackendResult](kir, |input: LilPirInput| -> Result[LilBackendResult, String] {
+        return Ok(lil_backend_build_pir(backend, input, output, options, kind))
+    })
+    return res catch message { LilBackendResult { status: 2, diagnostic: message } }
+}
+
+pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: String,
+                                      options: LilBackendOptions) -> LilBackendResult {
+    let res = kcb_with_kir_pir[LilBackendResult](kir, |input: LilPirInput| -> Result[LilBackendResult, String] {
+        return Ok(lil_backend_emit_native_pir(backend, input, output, options))
+    })
+    return res catch message { LilBackendResult { status: 2, diagnostic: message } }
+}
+
+pub fn lil_backend_compile_kir(backend: LilBackend, kir: String, output: String,
+                               keep_object: String, release: bool, self_link: bool) -> LilBackendResult {
+    return kcb_build_kir(backend, kir, output, LilBackendOptions {
+        opt_level: if release { 3 } else { 0 }, keep_object: keep_object, self_link: self_link }, 1)
+}
+
+pub fn lil_backend_archive_kir(backend: LilBackend, kir: String, output: String,
+                               options: LilBackendOptions) -> LilBackendResult {
+    return kcb_build_kir(backend, kir, output, options, 0)
+}
+
+pub fn lil_backend_link_kir_ex(backend: LilBackend, kir: String, output: String,
+                               mut options: LilBackendOptions) -> LilBackendResult {
+    options.release_symbols = false
+    return kcb_build_kir(backend, kir, output, options, 1)
+}
+
+pub fn lil_backend_link_kir_with_symbols(backend: LilBackend, kir: String, output: String,
+                                         options: LilBackendOptions) -> LilBackendResult {
+    return kcb_build_kir(backend, kir, output, options, 1)
+}
+
+pub fn lil_backend_link_wasm_kir_ex(backend: LilBackend, kir: String, output: String,
+                                    options: LilBackendOptions, layered: bool) -> LilBackendResult {
+    return kcb_build_kir(backend, kir, output, options, if layered { 4 } else { 3 })
+}
+
+pub fn lil_backend_link_wasm_archive(backend: LilBackend, kir: String, output: String,
+                                     options: LilBackendOptions) -> LilBackendResult {
+    return kcb_build_kir(backend, kir, output, options, 0)
+}
+
+pub fn lil_backend_link_shared_kir_ex(backend: LilBackend, kir: String, output: String,
+                                      options: LilBackendOptions) -> LilBackendResult {
+    return kcb_build_kir(backend, kir, output, options, 2)
+}
+
+fn kcb_inspect_analysis(parsed: LkpModule, request: LilInspectOptions) -> Result[LilInspectOutput, String] {
+    if request.header_path != "" { return Err("C header emission uses kova emit-header") }
+    let module = lia_module_from_kir(parsed)
+    defer lia_module_destroy(module)
+    let mut result = LilInspectOutput { ll: "", graph: "", header: "",
+        ir: if request.dump_ir { lia_dump_ir(module) } else { "" } }
+    if request.graph_format != "" {
+        let policy = DomainVec[String].new()
+        defer policy.drop()
+        let report = lia_analyze_manager_flow(module, policy)
+        defer lia_manager_report_destroy(report)
+        result.graph = if request.graph_format == "json" { lia_mgr_graph_json(report.edges) }
+            else if request.graph_format == "dot" { lia_mgr_graph_dot(report.edges) }
+            else { lia_mgr_graph_mermaid(report.edges) }
+        let diagnostics = DomainVec[String].new()
+        defer diagnostics.drop()
+        for row in report.diagnostics { diagnostics.push("<kir>: error[" + row.code + "]: " + row.message) }
+        result.diagnostic = lil_join(diagnostics, "\n")
+    }
+    return Ok(result)
+}
+
+pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options: LilBackendOptions,
+                                      request: LilInspectOptions) -> Result[LilInspectOutput, String] {
+    let parsed = try lkp_parse_kir(kir)
+    defer lkp_free_module(parsed)
+    let mut result = LilInspectOutput { ll: "", graph: "", header: "", ir: "" }
+    if request.dump_ir || request.graph_format != "" || request.header_path != "" {
+        result = try kcb_inspect_analysis(parsed, request)
+        if result.diagnostic != "" { return Ok(result) }
+    }
+    if request.emit_llvm {
+        let pir = lkp_to_pir_lowered(parsed, "<kir>") catch { return Err("cannot lower KIR to PIR") }
+        defer pir.destroy()
+        let decls = pir_capture_declarations(parsed)
+        defer pir_drop_abi(decls)
+        let blob = try cbpir_encode(pir, decls)
+        defer blob.drop()
+        let fn_keys = DomainVec[String].new()
+        let fn_inv = DomainVec[bool].new()
+        defer fn_keys.drop()
+        defer fn_inv.drop()
+        let inspected = try lil_backend_inspect_pir(backend, LilPirInput {
+            blob: blob, decls: decls, pir: pir, fn_cache_keys: fn_keys, fn_invalidated: fn_inv,
+            thread_local: contains(kir, "\nATTR fn $tls."),
+        }, options, LilInspectOptions { emit_llvm: true })
+        result.ll = inspected.ll
+    }
+    if request.header_path != "" {
+        if result.header == "" { return Err("KIR inspection adapter returned no C header") }
+        if unsafe { keel_write_file(request.header_path, result.header) } != 0 { return Err("cannot write C header") }
+    }
+    return Ok(result)
+}
+
+pub fn host_llvm_link(backend: LilBackend, kir: String, output: String, options: LilBackendOptions,
+                      shared: bool, archive: bool) -> i64 {
+    let result = if archive { lil_backend_archive_kir(backend, kir, output, options) }
+        else if shared { lil_backend_link_shared_kir_ex(backend, kir, output, options) }
+        else if options.release_symbols { lil_backend_link_kir_with_symbols(backend, kir, output, options) }
+        else { lil_backend_link_kir_ex(backend, kir, output, options) }
+    return host_kir_status(result)
+}
+
+pub fn host_link_kir(kir: String, output: String, options: LilBackendOptions, shared: bool, archive: bool) -> i64 {
+    let backend = host_create_llvm_backend()
+    defer lil_backend_destroy(backend)
+    return host_llvm_link(backend, kir, output, options, shared, archive)
+}

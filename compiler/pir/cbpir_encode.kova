@@ -72,7 +72,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_PAT_NONE, CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK, CBPIR_PAT_SOME, CBPIR_PAT_VARIANT,
     CBPIR_BOX_ALLOC, CBPIR_BOX_FREE, CBPIR_BOX_LOAD,
     CBPIR_CHAN_DISCARD, CBPIR_CHAN_PACK, CBPIR_CHAN_UNPACK,
-    CBPIR_MEM_POP, CBPIR_MEM_PUSH,
+    CBPIR_MEM_CTX_POP, CBPIR_MEM_CTX_PUSH, CBPIR_MEM_POP, CBPIR_MEM_PUSH,
     CBPIR_CONST_BOOL, CBPIR_CONST_CHAR, CBPIR_CONST_F32, CBPIR_CONST_F64, CBPIR_CONST_INT,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM, CBPIR_XTAG_TYPE,
     CBPIR_XTAG_VALUE,
@@ -716,8 +716,12 @@ fn cbenc_arg_value(ctx: CbpirEncCtx, op: PirOperand) -> Result[u32, String] {
     return Err("cbpir_encode: expected value/expr operand")
 }
 
+fn cbenc_is_block_op(op: PirOperand) -> bool {
+    return op.kind == PIR_LITERAL && cbenc_i64(op.type_id) == LKP_PIR_BLOCK_REF && op.hi >= 8
+}
+
 fn cbenc_arg_block(ctx: CbpirEncCtx, op: PirOperand) -> Result[u32, String] {
-    if op.kind == PIR_LITERAL && cbenc_i64(op.type_id) == LKP_PIR_BLOCK_REF && op.hi >= 8 {
+    if cbenc_is_block_op(op) {
         let idx = builtin.bitcast[i64](cbenc_op_word(ctx, op, 0, 8))
         return Ok(cbenc_u32(idx))
     }
@@ -1025,19 +1029,36 @@ fn cbenc_lower_intrinsic(mut ctx: CbpirEncCtx, row: PirInst, name: String, mut o
     }
 
     if name == "ifexpr" && count >= 3 {
-        // ifexpr [type?] cond then else
+        // ifexpr [type?] cond then else (then/else may be block OR value expr!)
         let base_i = if count >= 4 { 3 } else { 2 }
         out.opcode = CBPIR_OP_IF_EXPR
         out.op0 = try cbenc_arg_value(ctx, try cbenc_extra_op(ctx, row, base_i))
-        out.op1 = try cbenc_arg_block(ctx, try cbenc_extra_op(ctx, row, base_i + 1))
-        out.op2 = try cbenc_arg_block(ctx, try cbenc_extra_op(ctx, row, base_i + 2))
+        let then_op = try cbenc_extra_op(ctx, row, base_i + 1)
+        if cbenc_is_block_op(then_op) {
+            out.op1 = try cbenc_arg_block(ctx, then_op)
+        } else {
+            out.op1 = try cbenc_arg_value(ctx, then_op)
+            out.flags = out.flags | CBPIR_IF_AUX_A
+        }
+        let else_op = try cbenc_extra_op(ctx, row, base_i + 2)
+        if cbenc_is_block_op(else_op) {
+            out.op2 = try cbenc_arg_block(ctx, else_op)
+        } else {
+            out.op2 = try cbenc_arg_value(ctx, else_op)
+            out.flags = out.flags | CBPIR_IF_SCOPED
+        }
         return Ok((out, pflags))
     }
 
     if (name == "ARM" || name == "arm" || name == "DEFAULT" || name == "default") && count >= 1 {
         out.opcode = CBPIR_OP_MATCH_ARM
         let last_op = try cbenc_extra_op(ctx, row, count + 1)
-        out.op0 = try cbenc_arg_block(ctx, last_op)
+        if cbenc_is_block_op(last_op) {
+            out.op0 = try cbenc_arg_block(ctx, last_op)
+        } else {
+            out.op0 = try cbenc_arg_value(ctx, last_op)
+            out.flags = out.flags | CBPIR_IF_AUX_A
+        }
         out.op1 = if pat_kind != CBPIR_PAT_NONE { pat_kind }
             else if name == "DEFAULT" || name == "default" { CBPIR_PAT_DEFAULT }
             else { CBPIR_PAT_NONE }
@@ -1188,18 +1209,35 @@ fn cbenc_lower_intrinsic(mut ctx: CbpirEncCtx, row: PirInst, name: String, mut o
         out.opcode = CBPIR_OP_WRAP
         let tag = try cbenc_arg_word(ctx, try cbenc_extra_op(ctx, row, 2))
         out.op1 = cbenc_wrap_kind(tag)
-        out.op0 = if count >= 2 {
-            let last = try cbenc_extra_op(ctx, row, count + 1)
-            if last.kind == PIR_VALUE || (last.kind == PIR_LITERAL && cbenc_i64(last.type_id) == LKP_PIR_EXPR_REF) {
-                try cbenc_arg_value(ctx, last)
-            } else { CBPIR_NONE }
-        } else { CBPIR_NONE }
+        out.op0 = CBPIR_NONE
+        out.op2 = CBPIR_NONE
+        if count >= 3 {
+            let payload_op = try cbenc_extra_op(ctx, row, 4)
+            if payload_op.kind == PIR_VALUE || (payload_op.kind == PIR_LITERAL && cbenc_i64(payload_op.type_id) == LKP_PIR_EXPR_REF) {
+                out.op0 = try cbenc_arg_value(ctx, payload_op)
+            }
+        }
+        if count >= 4 {
+            let hook_op = try cbenc_extra_op(ctx, row, 5)
+            if hook_op.kind == PIR_VALUE || (hook_op.kind == PIR_LITERAL && cbenc_i64(hook_op.type_id) == LKP_PIR_EXPR_REF) {
+                out.op2 = try cbenc_arg_value(ctx, hook_op)
+            }
+        }
         return Ok((out, pflags))
     }
 
     if name == "cast" || name == "bitcast" || name == "widen" {
         out.opcode = if name == "cast" { CBPIR_OP_CAST } else if name == "bitcast" { CBPIR_OP_BITCAST } else { CBPIR_OP_WIDEN }
-        // Operand layout is [type, expr] or [expr]
+        // Operand layout is [type, expr], [type, member_idx, expr], or [expr]
+        if name == "widen" && count >= 3 {
+            let mem_op = try cbenc_extra_op(ctx, row, 3)
+            if mem_op.kind == PIR_LITERAL && cbenc_i64(mem_op.type_id) == LKP_PIR_NUMERIC_WORD && mem_op.hi >= 17 {
+                out.op1 = builtin.truncate[u32](cbenc_op_word(ctx, mem_op, 1, 8))
+            } else {
+                let w = try cbenc_arg_word(ctx, mem_op)
+                out.op1 = cbenc_u32(parse_i64(w) ?? 0)
+            }
+        }
         let expr_op = try cbenc_extra_op(ctx, row, count + 1)
         out.op0 = try cbenc_arg_value(ctx, expr_op)
         return Ok((out, pflags))
@@ -1280,7 +1318,7 @@ fn cbenc_lower_intrinsic(mut ctx: CbpirEncCtx, row: PirInst, name: String, mut o
     }
     else if name == "MUST_TAIL_CALL" || name == "must_tail_call" { opcode = CBPIR_OP_MUST_TAIL_CALL }
     else if name == "enum" { opcode = CBPIR_OP_ENUM_CTOR }
-    else if name == "struct" { opcode = CBPIR_OP_AGGREGATE }
+    else if name == "struct" { opcode = CBPIR_OP_AGGREGATE; out.flags = out.flags | CBPIR_IF_AUX_A }
     else if name == "struct_spread" { opcode = CBPIR_OP_STRUCT_SPREAD }
     else if name == "struct_view" { opcode = CBPIR_OP_STRUCT_SPREAD; out.flags = out.flags | CBPIR_IF_AUX_A }
     else if name == "ARRAY_LIT" { opcode = CBPIR_OP_ARRAY_LIT }
@@ -1315,6 +1353,8 @@ fn cbenc_lower_intrinsic(mut ctx: CbpirEncCtx, row: PirInst, name: String, mut o
     else if name == "FMT_SPEC" || name == "fmt_spec" { opcode = CBPIR_OP_FMT_SPEC }
     else if name == "mem" { opcode = CBPIR_OP_MEM_OP; out.op2 = CBPIR_MEM_PUSH }
     else if name == "mem_pop" { opcode = CBPIR_OP_MEM_OP; out.op2 = CBPIR_MEM_POP }
+    else if name == "ctx" { opcode = CBPIR_OP_MEM_OP; out.op2 = CBPIR_MEM_CTX_PUSH }
+    else if name == "ctx_pop" { opcode = CBPIR_OP_MEM_OP; out.op2 = CBPIR_MEM_CTX_POP }
     else {
         return Err("cbpir_encode: unmapped PIR intrinsic opcode '" + name + "'")
     }
@@ -1626,9 +1666,6 @@ fn cbenc_encode_pod(mut ctx: CbpirEncCtx, pod: PirPod, fn_id: u32) -> Result[boo
     }
 
     let mut pflags = CbpirPodFlags { has_defer: false, pinned: false, has_coro: false }
-    if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
-        pflags.has_coro = true
-    }
 
     // Lower every body instruction to dense numeric CBPIR_OP_*.
     for i in 0..inst_count {
@@ -1687,8 +1724,8 @@ fn cbenc_encode_pod(mut ctx: CbpirEncCtx, pod: PirPod, fn_id: u32) -> Result[boo
     if decl_span_local != CBPIR_NONE {
         fd.decl_span = cbenc_u32(cbenc_i64(cb_spans_start) + cbenc_i64(decl_span_local))
     }
-    if (pod.effect_mask & PIR_EFFECT_SUSPEND) != 0 {
-        fd.flags = fd.flags | CBPIR_FN_MAY_SUSPEND
+    if (fd.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+        pflags.has_coro = true
     }
     if pflags.has_defer { fd.flags = fd.flags | CBPIR_FN_HAS_DEFER }
     if pflags.pinned { fd.flags = fd.flags | CBPIR_FN_PINNED }

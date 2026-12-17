@@ -2382,6 +2382,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     let loads: i64 = buf_new()
     let writebacks: i64 = buf_new()
     let mut exclusive_slots = 0
+    let mut has_address_capture: bool = false
     let mut stack_only_view: bool = false
     let mut stack_only: bool = spawning || isolating || (has_owned_unique && !explicit_once)
     let mut managed_origin: i64 = if old_ambient > 0 { old_ambient * 4 + PLACEMENT_ARENA } else { 0 }
@@ -2392,6 +2393,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         let original = var_type(local_table_of(frame_scope), binding)
         let writes = exclusive_capture(task_access, binding)
         let by_address = writes && aggregate_kind(decl_scope, original) == AGG_STRUCT
+        if by_address || (writes && task_access.exclusive_child) { has_address_capture = true }
         let ty = if by_address { raw_pointer_type(decl_scope, eval_scope, pos, original, true) } else { original }
         let source_name = var_kir_name(local_table_of(frame_scope), binding)
         let name = if by_address { exclusive_pointer_name(source_name) } else { source_name }
@@ -2500,12 +2502,17 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         save_closure_body(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, target, ret, " $environment:ref:struct:" + environment + buf_as_str(param_kir),
             exclusive_guard_prefix + body, false)
     } else {
-        let omitted = hir_frontend_lift(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, target, ret, kir_block(body, ""), environment, captures)
+        let omitted = if has_address_capture { false } else {
+            hir_frontend_lift(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, target, ret, kir_block(body, ""), environment, captures)
+        }
         save_closure_body(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, target, ret, " $environment:ref:struct:" + environment + buf_as_str(param_kir),
             buf_as_str(loads) + body, omitted)
     }
     let handle = "(CLOSURE " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, signature) + " " + target + " (new " + captured + "))"
-    let value = remember_effect_callable(decl_scope, frame_scope, hir_frontend_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, handle, signature, target, environment, captures), -effect_scope)
+    let recorded_handle = if has_address_capture { handle } else {
+        hir_frontend_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, handle, signature, target, environment, captures)
+    }
+    let value = remember_effect_callable(decl_scope, frame_scope, recorded_handle, -effect_scope)
     if managed_origin != 0 {
         let placed: String = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, signature, value)
         remember_placement_origin(frame_scope, placed, managed_origin)

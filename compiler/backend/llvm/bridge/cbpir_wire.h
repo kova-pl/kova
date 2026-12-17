@@ -401,8 +401,10 @@ enum CbpirChanOp : uint32_t {
 };
 
 enum CbpirMemOp : uint32_t {
-    CBPIR_MEM_PUSH = 1u,
-    CBPIR_MEM_POP  = 2u,
+    CBPIR_MEM_PUSH     = 1u,
+    CBPIR_MEM_POP      = 2u,
+    CBPIR_MEM_CTX_PUSH = 3u,
+    CBPIR_MEM_CTX_POP  = 4u,
 };
 
 enum CbpirConstSubKind : uint32_t {

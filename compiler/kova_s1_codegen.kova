@@ -15,7 +15,8 @@ import direct_x86_64.dir_lower.{
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
 import host_artifact_cache
-import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_input, lil_backend_last_timing_us, lil_backend_link_native_object, lil_backend_link_wasm_kir_ex}
+import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, LilPirInput, lil_backend_build_pir, lil_backend_destroy, lil_backend_emit_native_pir, lil_backend_inspect_pir, lil_backend_last_timing_us, lil_backend_link_native_object}
+import stage1.pir.kir_cbpir_bridge.{host_llvm_link, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_link_wasm_archive, lil_backend_link_wasm_kir_ex}
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
 import host_obs_cli
@@ -67,8 +68,7 @@ import kir_verify_borrow
 import kpir_reads
 import stage1.pir.kpir_incremental.{KpirDeclarationRead}
 import llvm_kir_module
-import llvm_lower_types
-import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
+import stage1.pir.cbpir_encode.{cbpir_encode}
 import stage1.pir.pir_model.{PirDigest, PirError, PirModule, PirReadPools, pir_digest_eq}
 import stage1.pir.lkp_to_pir.{
     PirBuildMode, PirVerification, lkp_pir_cache_encode, lkp_pir_cache_encode_with_snapshot,
@@ -943,8 +943,9 @@ fn kpir_current_reads_complete(pools: PirReadPools, current: DomainMap[String, P
     return true
 }
 
-fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: DomainSet[String],
-                         prior_valid: bool, complete: bool, trace: bool) -> Result[void, String] {
+fn stage1_key_pir_bodies(decls: PirAbiImage, pools: PirReadPools, invalidated: DomainSet[String],
+                         prior_valid: bool, complete: bool, trace: bool,
+                         fn_keys: DomainVec[String], fn_invalidated: DomainVec[bool]) -> Result[void, String] {
     let reads = DomainMap[u32, String].create()
     defer reads.drop()
     for read in pools.decl_reads {
@@ -952,29 +953,32 @@ fn stage1_key_pir_bodies(module: LkpModule, pools: PirReadPools, invalidated: Do
         let prefix = reads.get(read.pod) ?? ""
         let _row = reads.insert(read.pod, prefix + "\n" + name + "=" + stage1_pir_digest(read.digest))
     }
-    let mut pod = 0
-    for i in 0..module.functions.len() {
-        let mut f = module.functions.index_get(i)
-        if f.body < 0 { continue }
-        if pod >= pools.pods.len() { return Err("PIR function and pod counts differ") }
-        let dependencies = reads.get(builtin.truncate[u32](pod)) ?? ""
-        f.pir_cache_key = stage1_pir_digest(pools.pods.index_get(pod).body_blake3) + dependencies
-        // Reverse reads are path-local history, never a publication proof.
-        // A fresh worktree has none. It still rebuilt and verified these pods
-        // and checked their current declaration reads before this lookup.
-        // Block object reuse for incomplete evidence or a changed reader;
-        // otherwise the complete content key can locate a matching object.
-        f.pir_invalidated = !complete || invalidated.contains(f.signature.name)
-        if trace && (!prior_valid || f.pir_invalidated) {
-            unsafe { keel_eprintln("kova kpir invalidated " + f.signature.name) }
+    let fn_by_name = DomainMap[String, i64].with_capacity(decls.functions.len() + 16)
+    defer fn_by_name.drop()
+    for i in 0..decls.functions.len() {
+        let f = decls.functions.index_get(i)
+        if !fn_by_name.contains(f.signature.name) {
+            let _ = fn_by_name.insert(f.signature.name, i)
+        }
+        fn_keys.push("")
+        fn_invalidated.push(false)
+    }
+    for pod_idx in 0..pools.pods.len() {
+        let pod = pools.pods.index_get(pod_idx)
+        let name = pir_symbol(pools, pod.symbol_id) catch { return Err("invalid PIR pod symbol") }
+        let Some(fid) = fn_by_name.get(name) else { return Err("PIR pod owner missing from PirAbiImage: " + name) }
+        let dependencies = reads.get(builtin.truncate[u32](builtin.bitcast[u64](pod_idx))) ?? ""
+        let key = stage1_pir_digest(pod.body_blake3) + dependencies
+        let inv = !complete || invalidated.contains(name)
+        let _ = fn_keys.set(fid, key)
+        let _ = fn_invalidated.set(fid, inv)
+        if trace && (!prior_valid || inv) {
+            unsafe { keel_eprintln("kova kpir invalidated " + name) }
         }
         if trace && dependencies != "" {
-            unsafe { keel_eprintln("kova kpir reads " + f.signature.name + dependencies) }
+            unsafe { keel_eprintln("kova kpir reads " + name + dependencies) }
         }
-        let _stored = module.functions.set(i, f)
-        pod += 1
     }
-    if pod != pools.pods.len() { return Err("PIR function and pod counts differ") }
     return Ok(void)
 }
 
@@ -1165,22 +1169,20 @@ fn pir_profile_span(start: i64, phase: String) -> i64 {
     return unsafe { keel_monotonic_now_ns() }
 }
 
-fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec[String], cache_path: String, cache_root: String, trace: bool,
+fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, cache_path: String, cache_root: String, trace: bool,
                            replay: bool, journal: Option[KpirPendingJournal],
-                           run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
-    return stage1_with_pir_codegen_in(None, program, llvm_forms, cache_path, cache_root, trace, replay, journal, run)
+                           run: fn(LilPirInput) -> i64) -> Result[i64, String] {
+    return stage1_with_pir_codegen_in(None, program, cache_path, cache_root, trace, replay, journal, run)
 }
 
-fn stage1_with_pir_codegen_in(frontend: Option[HfcScope], program: Stage1VerifiedProgram, llvm_forms: DomainVec[String], cache_path: String, cache_root: String, trace: bool,
+fn stage1_with_pir_codegen_in(frontend: Option[HfcScope], program: Stage1VerifiedProgram, cache_path: String, cache_root: String, trace: bool,
                               replay: bool, journal: Option[KpirPendingJournal],
-                              run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
+                              run: fn(LilPirInput) -> i64) -> Result[i64, String] {
     let mut clock = pir_profile_start()
     let pir = program.pir
-    let abi = lkp_project_declarations(program.declarations)
-    defer lkp_free_module(abi)
-    let module = try lkp_from_pir(abi, pir)
-    defer lkp_from_pir_destroy(module)
-    clock = pir_profile_span(clock, "projection")
+    let blob = try cbpir_encode(pir, program.declarations)
+    defer blob.drop()
+    clock = pir_profile_span(clock, "cbpir_encode")
     if trace && pir.was_restored() {
         unsafe { keel_eprintln("kova kpir backend restored pods=" + i64_text(pir.read_pools().pods.len())) }
     }
@@ -1198,13 +1200,21 @@ fn stage1_with_pir_codegen_in(frontend: Option[HfcScope], program: Stage1Verifie
         }
     }
     clock = pir_profile_span(clock, "readers")
-    try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, prior_valid, complete, trace)
+    let fn_keys = DomainVec[String].with_capacity(program.declarations.functions.len())
+    let fn_inv = DomainVec[bool].with_capacity(program.declarations.functions.len())
+    defer fn_keys.drop()
+    defer fn_inv.drop()
+    try stage1_key_pir_bodies(program.declarations, pir.read_pools(), invalidated, prior_valid, complete, trace, fn_keys, fn_inv)
     clock = pir_profile_span(clock, "body_keys")
     stage_mem_mark(program.trace_memory, "pir_default_codegen")
-    let nodes = try lil_project_compat_forms(llvm_forms)
-    defer nodes.drop()
-    clock = pir_profile_span(clock, "compatibility")
-    let status = run(LilPreparedInput { module: module, nodes: nodes, thread_local: program.thread_local })
+    let status = run(LilPirInput {
+        blob: blob,
+        decls: program.declarations,
+        pir: pir,
+        fn_cache_keys: fn_keys,
+        fn_invalidated: fn_inv,
+        thread_local: program.thread_local,
+    })
     clock = pir_profile_span(clock, "target")
     stage_mem_mark(program.trace_memory, "pir_default_codegen_finished")
     if status == 0 && complete && !pir.was_restored() {
@@ -1541,16 +1551,13 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
     let testing = command == "test"
     let todos = DomainVec[TestTodoCase].new()
     defer todos.drop()
-    let llvm_forms = DomainVec[String].new()
-    defer llvm_forms.drop()
-    let compatibility: Option[DomainVec[String]] = if opts.backend == "direct-strict" { None } else { Some(llvm_forms) }
     let replay = unsafe { keel_env_get("KOVA_KPIR_REPLAY") } == "1"
     let path = kpir_cache_path(opts, command, input, replay)
     let root = if path == "" { "" } else { hac_global_cache_root(opts.global_cache_dir) }
     let trace = unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1"
     let noop_eligible = command == "build" && opts.std_sdk == "" && !standard_input_path(input) &&
         opts.depfile_path == "" && frontend_cache_eligible(command, opts)
-    let pir_cache_eligible = noop_eligible && opts.backend == "llvm" && !replay && compatibility.is_some()
+    let pir_cache_eligible = noop_eligible && opts.backend == "llvm" && !replay
     let mut pir_cache_open: i64 = 0
     if pir_cache_eligible {
         let runtime_abi = hcc_scoped_runtime_header_abi(opts.frontend) catch { "" }
@@ -1571,7 +1578,7 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
     let candidate: Option[DomainBytes] = if replay && path != "" { kpir_load_candidate(root, path) } else { None }
     defer { if let Some(bytes) = candidate { bytes.drop() } }
     clock = pir_profile_span(clock, "lookup")
-    let captured = with (mem: arena) { stage1_pir_frontend_with_cache(opts, project, input, testing, timings, arena, todos, compatibility, candidate, pir_cache_open) }
+    let captured = with (mem: arena) { stage1_pir_frontend_with_cache(opts, project, input, testing, timings, arena, todos, None, candidate, pir_cache_open) }
     if pir_cache_open != 0 {
         capture_frontend_timings(opts.frontend, timings)
         host_frontend_end(opts.frontend)
@@ -1598,7 +1605,7 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
             return status
         }
     }
-    let status = stage1_with_pir_codegen_in(opts.frontend, program, llvm_forms, path, root, trace, replay, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
+    let status = stage1_with_pir_codegen_in(opts.frontend, program, path, root, trace, replay, opts.kpir_journal, |prepared: LilPirInput| -> i64 {
         return stage1_finish_target(command, opts, project, index, timings, backend,
             input, testing, library_output, release_cgus, "", todos, Some(prepared))
     })
@@ -1720,7 +1727,7 @@ fn compile_target_with_backend(command: String, mut opts: CliOptions, project: i
 fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
                         backend: LilBackend, input: String, testing: bool, library_output: i64,
                         release_cgus: bool, kir: String, todos: DomainVec[TestTodoCase],
-                        prepared: Option[LilPreparedInput]) -> i64 {
+                        prepared: Option[LilPirInput]) -> i64 {
     let uses_codegen_project = opts.wasm_chunks == "layered" || opts.wasm_trace ||
         opts.obs_anchors != "" || opts.verify_perf_lock || opts.probe != ""
     let split_project = opts.wasm_split_project
@@ -1758,11 +1765,17 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
     }
     let inspect_ir: bool = opts.emit_llvm || opts.dump_ir || !str_eq(opts.graph, "")
     if inspect_ir {
-        let inspected = lil_backend_inspect_input(backend, kir, LilBackendOptions {
+        let inspect_opts = LilBackendOptions {
             libc_mode: opts.libc_mode,
             opt_level: opts.opt_level, target: opts.target, wasm_debug: opts.wasm_debug, sanitizer: opts.object_sanitizer,
             freestanding_archive: opts.freestanding_archive, inspect_shared: opts.shared || library_output == 2,
-        }, LilInspectOptions { emit_llvm: opts.emit_llvm, dump_ir: opts.dump_ir, graph_format: opts.graph }, prepared) catch message {
+        }
+        let inspect_req = LilInspectOptions { emit_llvm: opts.emit_llvm, dump_ir: opts.dump_ir, graph_format: opts.graph }
+        let inspected = (if let Some(codegen) = prepared {
+            lil_backend_inspect_pir(backend, codegen, inspect_opts, inspect_req)
+        } else {
+            lil_backend_inspect_kir_target(backend, kir, inspect_opts, inspect_req)
+        }) catch message {
             cli_error(message)
             return 1
         }
@@ -1779,7 +1792,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
         let status = if let Some(codegen) = prepared {
             let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
             if unsafe { host_create_output_directory(output) } != 0 { return 1 }
-            let rc = host_kir_status(lil_backend_emit_native_input(backend, "", Some(codegen), output, LilBackendOptions {
+            let rc = host_kir_status(lil_backend_emit_native_pir(backend, codegen, output, LilBackendOptions {
                 libc_mode: opts.libc_mode, target: opts.target, opt_level: opts.opt_level, verify_llvm: opts.verify_llvm,
                 release_symbols: opts.release_symbols == "line-tables", export_only: opts.export_only, package_object: stage1_package_objects(opts),
                 sanitizer: opts.object_sanitizer, freestanding_archive: opts.freestanding_archive,
@@ -1913,7 +1926,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
         }
         let rc = if let Some(codegen) = prepared {
             let kind: u32 = if archive { 0 } else if shared { 2 } else if wasm_target(opts.target) { 3 } else { 1 }
-            host_kir_status(lil_backend_build_input(backend, "", Some(codegen), output, options, kind))
+            host_kir_status(lil_backend_build_pir(backend, codegen, output, options, kind))
         } else if opts.wasm_trace {
             unsafe { hcd_wasm_trace(hcb_hooks(opts.frontend), codegen_project, input, opts.target, opts.opt_level,
                 output, object_path, flag(opts.wasm_debug), libraries, kir, snapshot) }
@@ -1997,7 +2010,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
             global_cache_dir: opts.global_cache_dir,
         }
         rc = if let Some(codegen) = prepared {
-            host_kir_status(lil_backend_build_input(backend, "", Some(codegen), executable, options, 1))
+            host_kir_status(lil_backend_build_pir(backend, codegen, executable, options, 1))
         } else { host_llvm_link(backend, kir, executable, options, false, false) }
     }
     if timings != 0 { capture_backend_timings(timings, backend) }

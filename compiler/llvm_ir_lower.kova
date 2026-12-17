@@ -1,32 +1,21 @@
-//! LLVM backend API and lowering pipeline coordination.
+//! LLVM backend API and zero-copy CBPIR v1 -> C++ IRBuilder lowering pipeline.
 package kova_stage1
 
-// The lowering files share this package and its public API.
 import runtime_abi
 import host_directory
 import build_dag
 import build_cas
-import llvm_kir_parse
-import llvm_ir_analysis
-import llvm_ir_stackless
-import target_abi
-import llvm_lower_types
-import llvm_lower_emit
-import llvm_lower_expr
-import llvm_lower_aggregate
-import llvm_lower_stmt
-import llvm_lower_func
+import pir_abi_image
+import stage1.pir.pir_model.{PirModule}
+import stage1.pir.pir_cgu_partition.{
+    PirCguOptions, PirShard, pir_auto_cgus, pir_coro_groups, pir_coro_mode_enables_stackless,
+    pir_free_shards, pir_needs_coro_module, pir_partition_cgus,
+}
 import llvm_lower_link
 import llvm_lower_cgu
-import llvm_lower_pir
-import llvm_module_records
-import std.fmt.{fmt_u64}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
-import stage1.storage.map.{DomainMap}
 import std.text.{contains}
-import std.internal.rt.{keel_buf_free}
-import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native}
 import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
 
 pub struct LilTarget {
@@ -55,172 +44,6 @@ pub struct LilLowerResult {
     pub diagnostic: String,
 }
 
-// Flat preorder view of the KIR input. A record or form owns the following
-// entries up to end (exclusive). Leaf entries have end == index + 1.
-// Quoted atom text excludes the surrounding quotes and retains KIR escapes.
-pub struct LilKirNode {
-    pub text: String,
-    pub end: i64,
-    pub form: bool,
-    pub quoted: bool,
-    pub line: i64,
-}
-
-fn lil_run_lower(nodes: DomainVec[LilKirNode], options: LilLowerOptions, parsed: Option[LkpModule],
-                 shard: Option[LilShardSelection], shared: bool, records: Option[DomainVec[String]]) -> Result[String, String] {
-    return lil_run_lower_indexed(nodes, options, parsed, shard, shared, records, None)
-}
-
-fn lil_run_lower_indexed(nodes: DomainVec[LilKirNode], options: LilLowerOptions, parsed: Option[LkpModule],
-                         shard: Option[LilShardSelection], shared: bool, records: Option[DomainVec[String]],
-                         shared_index: Option[LilModuleIndex]) -> Result[String, String] {
-    if options.target.kind != lil_target_kind(options.target.triple) ||
-       options.target.triple == "" || options.target.data_layout == "" {
-        return Err("LLVM lowering requires a resolved target triple and data layout")
-    }
-    let sequence = DomainVec[i64].new()
-    let declarations = DomainMap[String, String].new()
-    let literals = DomainMap[String, String].new()
-    let files = DomainMap[String, i64].new()
-    let source_files = DomainMap[String, i64].new()
-    let stack_slots = DomainMap[String, bool].new()
-    let emitted_types = DomainMap[String, bool].new()
-    let layout_cache = DomainMap[String, LilLayout].new()
-    let memory_metadata = DomainVec[i64].new()
-    let owned_tables = shared_index.is_none()
-    let symbols = if let Some(idx) = shared_index { idx.symbols } else { DomainMap[String, LilFunction].new() }
-    let types = if let Some(idx) = shared_index { idx.types } else { DomainMap[String, LilType].new() }
-    let field_alignments = if let Some(idx) = shared_index { idx.field_alignments } else { DomainMap[String, i64].new() }
-    let private_traits = if let Some(idx) = shared_index { idx.private_traits } else { DomainMap[String, bool].new() }
-    let trait_tables = if let Some(idx) = shared_index { idx.trait_tables } else { DomainMap[String, i64].new() }
-    let vtables = if let Some(idx) = shared_index { idx.vtables } else { DomainMap[String, String].new() }
-    let context_ids = if let Some(idx) = shared_index { idx.context_ids } else { DomainMap[String, String].new() }
-    let scalar_aligns = if let Some(idx) = shared_index { idx.scalar_aligns } else { lil_build_scalar_aligns(options.target.data_layout) }
-    let globals = buf_new()
-    let functions = buf_new()
-    let metadata = buf_new()
-    let emit_scratch = DomainVec[i64].new()
-    emit_scratch.push(buf_new())
-    emit_scratch.push(buf_new())
-    emit_scratch.push(buf_new())
-    let fn_state = DomainVec[i64].new()
-    let fn_locals = DomainVec[LilBinding].new()
-    let fn_loops = DomainVec[LilLoop].new()
-    let fn_cleanups = DomainVec[LilCleanup].new()
-    let fn_arrays = DomainVec[LilArraySlot].new()
-    let fn_scratch = DomainVec[String].new()
-    defer {
-        for buffer in emit_scratch { unsafe { keel_buf_free(buffer) } }
-        emit_scratch.drop()
-        fn_state.drop()
-        fn_locals.drop()
-        fn_loops.drop()
-        fn_cleanups.drop()
-        fn_arrays.drop()
-        fn_scratch.drop()
-    }
-    defer {
-        if owned_tables {
-            symbols.drop()
-            types.drop()
-            field_alignments.drop()
-            private_traits.drop()
-            trait_tables.drop()
-            vtables.drop()
-            context_ids.drop()
-            scalar_aligns.drop()
-        }
-    }
-    defer declarations.drop()
-    defer literals.drop()
-    defer sequence.drop()
-    defer files.drop()
-    defer source_files.drop()
-    defer stack_slots.drop()
-    defer emitted_types.drop()
-    defer layout_cache.drop()
-    defer memory_metadata.drop()
-    defer { unsafe { keel_buf_free(globals); keel_buf_free(functions); keel_buf_free(metadata) } }
-    let coro_abi_required = if let Some(module) = parsed {
-        if options.optimized && shard.is_none() {
-            let mode = unsafe { keel_env_get("KEEL_CORO_MODE") }
-            let legacy_spawn = lis_coro_mode_enables_stackless(mode, 2, false)
-            lil_needs_coro_module(module, legacy_spawn, false)
-        } else { false }
-    } else { false }
-    let m = LilLowerer { options: options, nodes: nodes, symbols: symbols, types: types,
-        declarations: declarations, literals: literals, globals: globals, functions: functions, metadata: metadata,
-        emit_scratch: emit_scratch,
-        sequence: sequence, files: files, field_alignments: field_alignments, source_files: source_files,
-        vtables: vtables, context_ids: context_ids, stack_slots: stack_slots, memory_metadata: memory_metadata,
-        shard: shard, shared: shared, coro_abi_required: coro_abi_required,
-        cleanup_push_compat: if let Some(module) = parsed { module.cleanup_push_compat } else { false },
-        package_name: if let Some(module) = parsed { host_path_basename(module.package_name) } else { "keel_module" },
-        private_traits: private_traits, trait_tables: trait_tables,
-        scalar_aligns: scalar_aligns, emitted_types: emitted_types, layout_cache: layout_cache,
-        fn_state: fn_state, fn_locals: fn_locals, fn_loops: fn_loops,
-        fn_cleanups: fn_cleanups, fn_arrays: fn_arrays, fn_scratch: fn_scratch,
-        shared_index: shared_index }
-    sequence.push(0)
-    if owned_tables {
-        match parsed {
-            Some(module) => {
-                for global in module.globals {
-                    if global.kind == "CTX_SLOT" { context_ids.insert(global.name, fmt_u64(global.context_id)) }
-                }
-            },
-            None => {},
-        }
-    }
-    try lil_emit_module(m)
-    if let Some(module) = parsed { try lil_type_metadata(m, module) }
-    if let Some(output) = records {
-        lmr_read_buffer(globals, output)
-        lmr_read_buffer(functions, output)
-        lmr_read_buffer(metadata, output)
-        return Ok("")
-    }
-    buf_push_byte(globals, 10)
-    s1_emit_append_native(globals, functions)
-    buf_push_byte(globals, 10)
-    s1_emit_append_native(globals, metadata)
-    let address = unsafe { keel_buf_take_text_value(globals) }
-    return Ok(unsafe { ptr_load[String](address, 0) })
-}
-
-// The adapter owns nodes and may reuse them across targets.
-pub fn lil_lower_parsed_to_ll(nodes: DomainVec[LilKirNode], options: LilLowerOptions) -> LilLowerResult {
-    let ll = lil_run_lower(nodes, options, None, None, false, None) catch message { return LilLowerResult { ll: "", diagnostic: message } }
-    return LilLowerResult { ll: ll, diagnostic: "" }
-}
-
-// The original source is borrowed along with the B1 module to preserve
-// token spellings and source-location comments through textual lowering.
-pub fn lil_lower_lkp_module_to_ll(parsed: LkpModule, kir: String, options: LilLowerOptions) -> LilLowerResult {
-    let ll = lil_lower_source(parsed, kir, options, false) catch message {
-        return LilLowerResult { ll: "", diagnostic: message }
-    }
-    return LilLowerResult { ll: ll, diagnostic: "" }
-}
-
-fn lil_lower_source(parsed: LkpModule, kir: String, options: LilLowerOptions, shared: bool) -> Result[String, String] {
-    return lil_lower_input(parsed, kir, options, shared, None)
-}
-
-fn lil_lower_input(parsed: LkpModule, kir: String, options: LilLowerOptions,
-                   shared: bool, records: Option[DomainVec[String]]) -> Result[String, String] {
-    let nodes = DomainVec[LilKirNode].new()
-    defer nodes.drop()
-    try lil_scan(kir, nodes)
-    return lil_run_lower(nodes, options, Some(parsed), None, shared, records)
-}
-
-pub fn lil_lower_module_to_ll(kir: String, options: LilLowerOptions) -> LilLowerResult {
-    let parsed = lkp_parse_kir(kir) catch message { return LilLowerResult { ll: "", diagnostic: message } }
-    defer lkp_free_module(parsed)
-    return lil_lower_lkp_module_to_ll(parsed, kir, options)
-}
-
 pub struct LilInspectOptions {
     pub emit_llvm: bool = false,
     pub graph_format: String = "",
@@ -236,12 +59,7 @@ pub struct LilInspectOutput {
     pub diagnostic: String = "",
 }
 
-// The analyzer and coroutine adapter borrow the parsed B1 module for the
-// duration of the callback. The coroutine adapter returns a complete module
-// using the supplied triple and data layout, including any modified metadata.
 pub struct LilHooks {
-    pub transform: Option[fn(LkpModule, LilLowerOptions, String) -> Result[String, String]] = None,
-    pub inspect: Option[fn(LkpModule, LilInspectOptions) -> Result[LilInspectOutput, String]] = None,
     pub release_sidecar: Option[fn(String) -> Result[void, String]] = None,
 }
 
@@ -275,8 +93,6 @@ pub struct LilCacheConfig {
     gc_queue: Option[HostCacheGcQueue] = None,
 }
 
-// The adapter receives the final LLD argument vector. The callback consumes
-// any extra dependency-report arguments within the lifetime of this request.
 pub struct LilLinkAction {
     pub target: String,
     pub opt_level: i64,
@@ -315,6 +131,15 @@ pub struct LilBackend {
     timings: DomainVec[i64],
 }
 
+pub struct LilPirInput {
+    pub blob: DomainBytes,
+    pub decls: PirAbiImage,
+    pub pir: PirModule,
+    pub fn_cache_keys: DomainVec[String],
+    pub fn_invalidated: DomainVec[bool],
+    pub thread_local: bool,
+}
+
 pub fn lil_backend_create(roots: LilRoots, hooks: LilHooks) -> LilBackend {
     let timings = DomainVec[i64].new()
     for i in 0..8 { timings.push(0) }
@@ -348,20 +173,54 @@ fn lil_backend_status(status: i64, diagnostic: String) -> LilBackendResult {
     return LilBackendResult { status: status, diagnostic: diagnostic }
 }
 
+fn lil_check_coro_mode(decls: PirAbiImage, coro: String) -> Result[void, String] {
+    if coro == "stackful" {
+        for function in decls.functions {
+            if function.suspension == "may_suspend" {
+                return Err("KIR may_suspend contracts require stackless lowering")
+            }
+        }
+    }
+    return Ok(void)
+}
+
+pub fn lil_lower_pir_blob_to_ll(blob: DomainBytes, options: LilLowerOptions) -> LilLowerResult {
+    let storage = DomainVec[DomainBytes].new()
+    defer lil_free_storage(storage)
+    let backend_opts = LilBackendOptions {
+        target: options.target.triple,
+        opt_level: if options.optimized { if options.size_level >= 2 { options.size_level } else { 2 } } else { 0 },
+        split_dwarf_name: options.split_dwarf_name,
+        export_only: options.export_only,
+        package_object: options.package_object,
+        freestanding_archive: options.freestanding_archive,
+        wasm_debug: options.target.kind != 1 && options.line_tables,
+    }
+    let cgu = lil_cgu_open(backend_opts, false, storage) catch message {
+        return LilLowerResult { ll: "", diagnostic: message }
+    }
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    let legacy_spawn = pir_coro_mode_enables_stackless(coro, backend_opts.opt_level, false)
+    let blob_addr = lil_bytes_addr(blob)
+    let need_opt = lil_cgu_lower_pir_raw(cgu, blob_addr, blob.len(), options, backend_opts,
+        false, legacy_spawn, true, None) catch message {
+        return LilLowerResult { ll: "", diagnostic: message }
+    }
+    if need_opt && options.optimized {
+        lil_cgu_optimize(cgu, backend_opts.opt_level, 0) catch message {
+            return LilLowerResult { ll: "", diagnostic: message }
+        }
+    }
+    let ll = lil_cgu_render_ir(cgu) catch message {
+        return LilLowerResult { ll: "", diagnostic: message }
+    }
+    return LilLowerResult { ll: ll, diagnostic: "" }
+}
+
 // Kind 0 is archive, followed by the four bridge link kinds.
-struct LilPreparedInput {
-    module: LkpModule,
-    nodes: DomainVec[LilKirNode],
-    thread_local: bool,
-}
-
-fn lil_backend_build(backend: LilBackend, kir: String, output: String,
-                     options: LilBackendOptions, kind: u32) -> LilBackendResult {
-    return lil_backend_build_input(backend, kir, None, output, options, kind)
-}
-
-fn lil_backend_build_input(mut backend: LilBackend, kir: String, prepared: Option[LilPreparedInput], output: String,
-                           options: LilBackendOptions, kind: u32) -> LilBackendResult {
+pub fn lil_backend_build_pir(mut backend: LilBackend, input: LilPirInput, output: String,
+                             options: LilBackendOptions, kind: u32) -> LilBackendResult {
     lil_reset(backend)
     let configured = lil_configured_cgus() catch message { return lil_backend_status(1, message) }
     let target_kind = lil_target_kind(options.target)
@@ -388,6 +247,8 @@ fn lil_backend_build_input(mut backend: LilBackend, kir: String, prepared: Optio
     if sidecar && backend.hooks.release_sidecar.is_none() {
         return lil_backend_status(1, "release line tables require a release sidecar adapter")
     }
+    let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    lil_check_coro_mode(input.decls, coro) catch message { return lil_backend_status(3, message) }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let pic = if options.freestanding_archive != "" { options.freestanding_archive == "layered" }
@@ -397,12 +258,9 @@ fn lil_backend_build_input(mut backend: LilBackend, kir: String, prepared: Optio
     }
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
 
-    let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let release = lil_can_shard_release(options, kind, cgu.target)
     let requested = lil_requested_cgus(options, kind, coro, cgu.target, configured)
-    // TLS globals have internal linkage and must have one definition.
-    let tls = if let Some(input) = prepared { input.thread_local } else { contains(kir, "\nATTR fn $tls.") }
-    let shardable = requested >= 0 && options.freestanding_archive == "" && !tls && backend.hooks.transform.is_none()
+    let shardable = requested >= 0 && options.freestanding_archive == "" && !input.thread_local
     let services: Option[LilCacheServices] = if shardable && (options.opt_level == 0 || release) {
         backend.cache_services
     } else { None }
@@ -418,61 +276,34 @@ fn lil_backend_build_input(mut backend: LilBackend, kir: String, prepared: Optio
     if cache.fingerprint != "" && mode != "" { cache.fingerprint = cache.fingerprint + "\ncgu-mode=" + mode }
     let dwarf = !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux" &&
         lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
-    let mut manifest = ""
-    if prepared.is_none() && cache.root != "" && !options.require_materialization {
-        if let Some(access) = services {
-            manifest = access.manifest_key(cache.fingerprint, requested, options.retain_debug_object, kir)
-            let limit = if mode == "per-module" { 16384 }
-                else if requested >= 2 { requested } else { 16 }
-            if let Some(objects) = access.manifest_lookup(cache.root, manifest, limit, dwarf) {
-                defer objects.drop()
-                if let Ok(_) = lil_link_objects(backend, cgu, kind, output, options, objects, storage) {
-                    lil_cached_timings(backend, objects.len())
-                    build_cas_trace("cgu", cache.root, objects.len(), 0, manifest, "KIR manifest")
-                    return lil_backend_status(0, "")
-                }
-                lil_reset(backend)
-            }
-        }
-    }
-    let parsed = if let Some(input) = prepared { input.module } else {
-        let parse_start = lil_now()
-        let module = lkp_parse_kir(kir) catch message {
-            lil_tick(backend, 0, parse_start)
-            return lil_backend_status(2, "kir deserialize error: " + message)
-        }
-        lil_tick(backend, 0, parse_start)
-        module
-    }
-    defer { if prepared.is_none() { lkp_free_module(parsed) } }
-    let prepared_nodes: Option[DomainVec[LilKirNode]] = if let Some(input) = prepared { Some(input.nodes) } else { None }
-    if prepared.is_some() { backend.timings.index_set(7, 1) }
+
+    backend.timings.index_set(7, 1)
+    let blob_addr = lil_bytes_addr(input.blob)
+    let blob_len = input.blob.len()
     let count = if requested < 0 || mode == "per-module" { requested }
         else if mode == "consistent-hash" && requested == 0 { 8 }
-        else if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed, release) } else { requested }
+        else if requested == 0 && target_kind == 1 { pir_auto_cgus(input.decls, release) } else { requested }
     let coff_executable = (kind == 1 || kind == 2) && contains(cgu.target.triple, "-windows-")
-    let legacy_spawn = lis_coro_mode_enables_stackless(coro, options.opt_level, false)
-    let needs_coroutines = lil_needs_coro_module(parsed, legacy_spawn, options.opt_level != 0)
+    let legacy_spawn = pir_coro_mode_enables_stackless(coro, options.opt_level, false)
+    let needs_coroutines = pir_needs_coro_module(input.decls, input.pir, legacy_spawn, options.opt_level != 0)
     let groups: Option[DomainVec[i64]] = if shardable && count != 1 && kind == 1 && target_kind == 1 &&
         needs_coroutines && !contains(cgu.target.triple, "-windows-") {
-        lkp_coro_groups(parsed, legacy_spawn)
+        pir_coro_groups(input.decls, input.pir, legacy_spawn)
     } else { None }
     defer { if let Some(affinity) = groups { affinity.drop() } }
+
     if shardable && (count != 1 || mode == "per-module") && (!needs_coroutines || groups.is_some()) {
-        // Self-links can afford repartitioning after a body edit in exchange
-        // for balanced large functions. Other builds retain cache affinity.
-        let fallback_count = if count == 0 && target_kind == 1 { lil_auto_cgus(parsed, release) } else { count }
-        let shards = lkp_partition_cgus(parsed, fallback_count, LkpCguOptions {
-            definitions_only: true, shared_library: kind == 2, fingerprint: cache.fingerprint,
-            line_tables: lil_lower_options(options, cgu.target, kind == 1 || kind == 3).line_tables,
-            balance_bodies: options.self_link && mode == "", release_nonlto: release, coro_groups: groups, mode: mode,
-        })
-        defer lkp_free_shards(shards)
+        let fallback_count = if count == 0 && target_kind == 1 { pir_auto_cgus(input.decls, release) } else { count }
+        let shards = pir_partition_cgus(input.decls, input.pir, input.fn_cache_keys, input.fn_invalidated,
+            fallback_count, PirCguOptions {
+                definitions_only: true, shared_library: kind == 2, fingerprint: cache.fingerprint,
+                line_tables: lil_lower_options(options, cgu.target, kind == 1 || kind == 3).line_tables,
+                balance_bodies: options.self_link && mode == "", release_nonlto: release, coro_groups: groups, mode: mode,
+            })
+        defer pir_free_shards(shards)
         if shards.len() > 1 || (mode == "per-module" && shards.index_get(0).module_partition) {
-            let result = lil_link_shards(backend, cgu, kind, output, options, parsed, kir, prepared_nodes, shards, storage,
-                services, cache, manifest, dwarf)
-            // COFF resolves references before discarding dead sections. A
-            // single module lets LLVM eliminate dead private functions first.
+            let result = lil_link_shards(backend, cgu, kind, output, options, blob_addr, blob_len,
+                input.decls, shards, legacy_spawn, storage, services, cache, "", dwarf)
             if !coff_executable || requested != 0 || result.status != 4 ||
                !contains(result.diagnostic, "undefined symbol") { return result }
             for i in 4..7 { backend.timings.set(i, 0) }
@@ -480,7 +311,6 @@ fn lil_backend_build_input(mut backend: LilBackend, kir: String, prepared: Optio
     }
 
     let mut lowering = lil_lower_options(options, cgu.target, kind == 1 || kind == 3)
-    // A single COFF executable object can discard unused private definitions.
     lowering.coff_executable = coff_executable
     let retain_archive = lil_retain_cgu_archive(options)
     let keep_single = options.keep_object != "" && !retain_archive
@@ -498,7 +328,9 @@ fn lil_backend_build_input(mut backend: LilBackend, kir: String, prepared: Optio
     }
     if object == options.split_dwarf_output { return lil_backend_status(1, "object and split DWARF outputs must be distinct") }
 
-    lil_emit_backend_object(backend, cgu, parsed, kir, prepared_nodes, lowering, options, kind == 2, object, storage) catch message {
+    lil_one_cgu(backend)
+    lil_emit_pir_object(backend, cgu, blob_addr, blob_len, lowering, options, kind == 2,
+        legacy_spawn, true, None, object, storage) catch message {
         return lil_backend_status(3, message)
     }
 
@@ -515,101 +347,61 @@ fn lil_backend_build_input(mut backend: LilBackend, kir: String, prepared: Optio
     return lil_backend_status(0, "")
 }
 
-fn lil_emit_backend_object(backend: LilBackend, cgu: LilCgu, parsed: LkpModule, kir: String,
-                           nodes: Option[DomainVec[LilKirNode]], lowering: LilLowerOptions, options: LilBackendOptions, shared: bool,
-                           output: String, storage: DomainVec[DomainBytes]) -> Result[void, String] {
-    return lil_emit_object(backend, cgu, options, output, storage, |records: DomainVec[String]| {
-        return lil_prepare_input_records(backend, parsed, kir, nodes, lowering, shared, records)
-    })
-}
-
-fn lil_prepare_input_records(backend: LilBackend, parsed: LkpModule, kir: String, nodes: Option[DomainVec[LilKirNode]],
-                             lowering: LilLowerOptions, shared: bool, records: DomainVec[String]) -> Result[void, String] {
-    if let Some(input) = nodes {
-        let start = lil_now()
-        defer lil_tick(backend, 1, start)
-        return lil_lower_records(parsed, lowering, records, || {
-            let _result = try lil_run_lower(input, lowering, Some(parsed), None, shared, Some(records))
-            return Ok(void)
-        })
-    }
-    return lil_prepare_records(backend, parsed, kir, lowering, shared, records)
-}
-
-pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: String,
-    options: LilBackendOptions) -> LilBackendResult {
-    return lil_backend_emit_native_input(backend, kir, None, output, options)
-}
-
-fn lil_backend_emit_native_input(mut backend: LilBackend, kir: String, prepared: Option[LilPreparedInput],
-                                 output: String, options: LilBackendOptions) -> LilBackendResult {
+pub fn lil_backend_emit_native_pir(mut backend: LilBackend, input: LilPirInput,
+                                   output: String, options: LilBackendOptions) -> LilBackendResult {
     lil_reset(backend)
     if output == "" || (lil_target_kind(options.target) != 1 && options.freestanding_archive == "") {
         return lil_backend_status(1, "native object emission requires a native target and output path")
     }
+    let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    lil_check_coro_mode(input.decls, coro) catch message { return lil_backend_status(3, message) }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     let cgu = lil_cgu_open(options, options.freestanding_archive != "standalone", storage) catch message {
         return lil_backend_status(3, message)
     }
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-    let parsed = if let Some(input) = prepared { input.module } else {
-        let parse_start = lil_now()
-        let module = lkp_parse_kir(kir) catch message {
-            lil_tick(backend, 0, parse_start)
-            return lil_backend_status(2, "kir deserialize error: " + message)
-        }
-        lil_tick(backend, 0, parse_start)
-        module
-    }
-    defer { if prepared.is_none() { lkp_free_module(parsed) } }
-    let prepared_nodes: Option[DomainVec[LilKirNode]] = if let Some(input) = prepared { Some(input.nodes) } else { None }
-    if prepared.is_some() { backend.timings.index_set(7, 1) }
+    backend.timings.index_set(7, 1)
     lil_one_cgu(backend)
     let mut lowering = lil_lower_options(options, cgu.target, false)
     lowering.tls_pic = cgu.target.kind == 1
     lowering.package_object = options.package_object
-    lil_emit_backend_object(backend, cgu, parsed, kir, prepared_nodes, lowering, options, false, output, storage) catch message {
+    let legacy_spawn = pir_coro_mode_enables_stackless(coro, options.opt_level, false)
+    lil_emit_pir_object(backend, cgu, lil_bytes_addr(input.blob), input.blob.len(), lowering, options,
+        false, legacy_spawn, true, None, output, storage) catch message {
         return lil_backend_status(3, message)
     }
     return lil_backend_status(0, "")
 }
 
-pub fn lil_backend_compile_kir(backend: LilBackend, kir: String, output: String,
-                               keep_object: String, release: bool, self_link: bool) -> LilBackendResult {
-    return lil_backend_build(backend, kir, output, LilBackendOptions {
-        opt_level: if release { 3 } else { 0 }, keep_object: keep_object, self_link: self_link }, 1)
-}
-
-pub fn lil_backend_archive_kir(backend: LilBackend, kir: String, output: String,
-                               options: LilBackendOptions) -> LilBackendResult {
-    return lil_backend_build(backend, kir, output, options, 0)
-}
-
-pub fn lil_backend_link_kir_ex(backend: LilBackend, kir: String, output: String,
-                               mut options: LilBackendOptions) -> LilBackendResult {
-    options.release_symbols = false
-    return lil_backend_build(backend, kir, output, options, 1)
-}
-
-pub fn lil_backend_link_kir_with_symbols(backend: LilBackend, kir: String, output: String,
-                                         options: LilBackendOptions) -> LilBackendResult {
-    return lil_backend_build(backend, kir, output, options, 1)
-}
-
-pub fn lil_backend_link_wasm_kir_ex(backend: LilBackend, kir: String, output: String,
-                                    options: LilBackendOptions, layered: bool) -> LilBackendResult {
-    return lil_backend_build(backend, kir, output, options, if layered { 4 } else { 3 })
-}
-
-pub fn lil_backend_link_wasm_archive(backend: LilBackend, kir: String, output: String,
-                                     options: LilBackendOptions) -> LilBackendResult {
-    return lil_backend_build(backend, kir, output, options, 0)
-}
-
-pub fn lil_backend_link_shared_kir_ex(backend: LilBackend, kir: String, output: String,
-                                      options: LilBackendOptions) -> LilBackendResult {
-    return lil_backend_build(backend, kir, output, options, 2)
+pub fn lil_backend_inspect_pir(mut backend: LilBackend, input: LilPirInput, options: LilBackendOptions,
+                               request: LilInspectOptions) -> Result[LilInspectOutput, String] {
+    lil_reset(backend)
+    backend.timings.index_set(7, 1)
+    let mut result = LilInspectOutput { ll: "", graph: "", header: "", ir: "" }
+    if request.header_path != "" { return Err("C header emission uses kova emit-header") }
+    if request.emit_llvm {
+        let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
+        try lil_check_coro_mode(input.decls, coro)
+        let storage = DomainVec[DomainBytes].new()
+        defer lil_free_storage(storage)
+        let cgu = try lil_cgu_open(options, options.freestanding_archive == "layered" || options.inspect_shared, storage)
+        defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+        let lowering = lil_lower_options(options, cgu.target, true)
+        let legacy_spawn = pir_coro_mode_enables_stackless(coro, options.opt_level, false)
+        let lower_start = lil_now()
+        let need_opt = try lil_cgu_lower_pir_raw(cgu, lil_bytes_addr(input.blob), input.blob.len(),
+            lowering, options, options.inspect_shared, legacy_spawn, true, None)
+        lil_tick(backend, 1, lower_start)
+        let emit_start = lil_now()
+        defer lil_tick(backend, 2, emit_start)
+        if need_opt {
+            try lil_cgu_optimize(cgu, options.opt_level, options.sanitizer)
+        }
+        result.ll = try lil_cgu_render_ir(cgu)
+        lil_one_cgu(backend)
+    }
+    return Ok(result)
 }
 
 pub fn lil_backend_link_native_object(backend: LilBackend, object_path: String, output: String,
@@ -643,95 +435,6 @@ pub fn lil_backend_link_native_object(backend: LilBackend, object_path: String, 
     return lil_backend_status(0, "")
 }
 
-fn lil_inspect_analysis(parsed: LkpModule, request: LilInspectOptions) -> Result[LilInspectOutput, String] {
-    if request.header_path != "" { return Err("C header emission uses kova emit-header") }
-    let module = lia_module_from_kir(parsed)
-    defer lia_module_destroy(module)
-    let mut result = LilInspectOutput { ll: "", graph: "", header: "",
-        ir: if request.dump_ir { lia_dump_ir(module) } else { "" } }
-    if request.graph_format != "" {
-        let policy = DomainVec[String].new()
-        defer policy.drop()
-        let report = lia_analyze_manager_flow(module, policy)
-        defer lia_manager_report_destroy(report)
-        result.graph = if request.graph_format == "json" { lia_mgr_graph_json(report.edges) }
-            else if request.graph_format == "dot" { lia_mgr_graph_dot(report.edges) }
-            else { lia_mgr_graph_mermaid(report.edges) }
-        let diagnostics = DomainVec[String].new()
-        defer diagnostics.drop()
-        for row in report.diagnostics { diagnostics.push("<kir>: error[" + row.code + "]: " + row.message) }
-        result.diagnostic = lil_join(diagnostics, "\n")
-    }
-    return Ok(result)
-}
-
-pub fn lil_backend_inspect_kir_target(backend: LilBackend, kir: String, options: LilBackendOptions,
-                                      request: LilInspectOptions) -> Result[LilInspectOutput, String] {
-    return lil_backend_inspect_input(backend, kir, options, request, None)
-}
-
-// Inspection and emission share the verified, borrowed module. Re-parsing KIR
-// would lose the cleanup proofs and produce a different coroutine strategy.
-pub fn lil_backend_inspect_input(mut backend: LilBackend, kir: String, options: LilBackendOptions,
-                                 request: LilInspectOptions, prepared: Option[LilPreparedInput]) -> Result[LilInspectOutput, String] {
-    lil_reset(backend)
-    let parsed = if let Some(input) = prepared { input.module } else {
-        let parse_start = lil_now()
-        let module = lkp_parse_kir(kir) catch message {
-            lil_tick(backend, 0, parse_start)
-            return Err(message)
-        }
-        lil_tick(backend, 0, parse_start)
-        module
-    }
-    defer { if prepared.is_none() { lkp_free_module(parsed) } }
-    let prepared_nodes: Option[DomainVec[LilKirNode]] = if let Some(input) = prepared { Some(input.nodes) } else { None }
-    if prepared.is_some() { backend.timings.index_set(7, 1) }
-    let mut result = LilInspectOutput { ll: "", graph: "", header: "", ir: "" }
-    if request.dump_ir || request.graph_format != "" || request.header_path != "" {
-        if let Some(inspect) = backend.hooks.inspect { result = try inspect(parsed, request) }
-        else { result = try lil_inspect_analysis(parsed, request) }
-        if result.diagnostic != "" { return Ok(result) }
-    }
-    if request.emit_llvm {
-        let storage = DomainVec[DomainBytes].new()
-        defer lil_free_storage(storage)
-        let cgu = lil_cgu_open(options, options.freestanding_archive == "layered" || options.inspect_shared, storage) catch message {
-            // Release builds may lack the foreign target machine.
-            let layout = lil_c_native_data_layout(options.target)
-            if options.opt_level != 0 || options.sanitizer != 0 || layout == "" { return Err(message) }
-            let target = LilTarget { kind: 1, triple: options.target, data_layout: layout }
-            let records = DomainVec[String].new()
-            defer records.drop()
-            try lil_prepare_input_records(backend, parsed, kir, prepared_nodes, lil_lower_options(options, target, true), options.inspect_shared, records)
-            let start = lil_now()
-            defer lil_tick(backend, 2, start)
-            result.ll = try lmr_inspect_target(target, records)
-            lil_trace_input("0/1", "pir-module")
-            lil_one_cgu(backend)
-            return Ok(result)
-        }
-        defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-        let lowering = lil_lower_options(options, cgu.target, true)
-        let records = DomainVec[String].new()
-        defer records.drop()
-        try lil_prepare_input_records(backend, parsed, kir, prepared_nodes, lowering, options.inspect_shared, records)
-        let emit_start = lil_now()
-        defer lil_tick(backend, 2, emit_start)
-        try lil_construct_producer_module(cgu, records)
-        if options.sanitizer != 0 || options.opt_level > 0 || lil_records_presplit(records) {
-            try lil_cgu_optimize(cgu, options.opt_level, options.sanitizer)
-        }
-        result.ll = try lil_cgu_render_ir(cgu)
-        lil_one_cgu(backend)
-    }
-    if request.header_path != "" {
-        if result.header == "" { return Err("KIR inspection adapter returned no C header") }
-        if unsafe { keel_write_file(request.header_path, result.header) } != 0 { return Err("cannot write C header") }
-    }
-    return Ok(result)
-}
-
 pub fn host_create_llvm_backend() -> LilBackend {
     return lil_backend_create(host_llvm_default_roots(), LilHooks { release_sidecar: Some(lil_write_release_sidecar) })
 }
@@ -739,19 +442,4 @@ pub fn host_create_llvm_backend() -> LilBackend {
 pub fn host_kir_status(result: LilBackendResult) -> i64 {
     if result.diagnostic != "" { unsafe { keel_eprintln(result.diagnostic) } }
     return result.status
-}
-
-pub fn host_llvm_link(backend: LilBackend, kir: String, output: String, options: LilBackendOptions,
-                     shared: bool, archive: bool) -> i64 {
-    let result = if archive { lil_backend_archive_kir(backend, kir, output, options) }
-        else if shared { lil_backend_link_shared_kir_ex(backend, kir, output, options) }
-        else if options.release_symbols { lil_backend_link_kir_with_symbols(backend, kir, output, options) }
-        else { lil_backend_link_kir_ex(backend, kir, output, options) }
-    return host_kir_status(result)
-}
-
-pub fn host_link_kir(kir: String, output: String, options: LilBackendOptions, shared: bool, archive: bool) -> i64 {
-    let backend = host_create_llvm_backend()
-    defer lil_backend_destroy(backend)
-    return host_llvm_link(backend, kir, output, options, shared, archive)
 }
