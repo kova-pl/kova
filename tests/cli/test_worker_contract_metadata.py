@@ -120,3 +120,33 @@ fn main() -> i64 {
         else:
             errors = kova.diagnostics(source)
             assert any(e["code"] == "E0905" and "Send" in e["message"] for e in errors), errors
+
+
+def test_incremental_build_rechecks_unchanged_consumer_on_contract_change(kova, monkeypatch):
+    for name in ("KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("KOVA_CACHE_DIR", str(kova.directory / "cache"))
+    monkeypatch.setenv("KOVA_CACHE_GC_INTERVAL_SECONDS", "disabled")
+    monkeypatch.setenv("KEEL_NOOP_FASTPATH", "0")
+    monkeypatch.setenv("KEEL_NO_CACHE", "0")
+    monkeypatch.setenv("KEEL_FRONTEND_CACHE", "1")
+    monkeypatch.setenv("KEEL_CGU_CACHE", "1")
+    monkeypatch.setenv("KEEL_CGU_MODE", "per-module")
+    (kova.directory / "project/src").mkdir(parents=True)
+    kova.source("project/mod.kova", 'Mod { name: "callbacks", paths: ["src"] }\n')
+    kova.source("project/src/main.kova", CONSUMER)
+    library = kova.source("project/src/callback_api.kova", PROVIDER)
+    command = ("build", "project", "--opt=0", "-o", "program", "--timings", "--format=json")
+    kova.run(*command)
+    warm = strict_json(kova.run(*command).stdout.splitlines()[-1])
+    assert warm["frontend_whole_hits"] > 0
+    assert warm["cgu_hits"] >= 2
+
+    # Only the provider annotation changes. Existing caller code captures
+    # thread-bound state and must no longer be reusable without rechecking.
+    kova.source(library, PROVIDER.replace("@io", "@callback_sync(transform)\n@io"))
+    rejected = kova.run(*command, status=1)
+    errors = strict_json(rejected.stdout.splitlines()[0])["diagnostics"]
+    assert any(e["code"] == "E0905" and e["file"] == "main.kova" for e in errors), errors
+    kova.source(library, PROVIDER)
+    kova.run(*command)
