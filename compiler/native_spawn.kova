@@ -11,6 +11,7 @@ import kinds
 import native_cleanup
 import capabilities
 import annotation_effects
+import annotations.{has_callback_contract}
 
 fn task_spawn_owner(input_scope: InputScope, decl_scope: DeclScope, owner: i64) -> bool {
     if aggregate_kind(decl_scope, owner) != 1 || !str_eq(package_name(input_scope, ivec_get(aggregate_entry(decl_scope, owner), 0)), "std.task") {
@@ -18,6 +19,50 @@ fn task_spawn_owner(input_scope: InputScope, decl_scope: DeclScope, owner: i64) 
     }
     let name: String = aggregate_base_name(input_scope, decl_scope, owner)
     return name == "TaskMgr" || name == "TaskScope" || name == "LimitMgr"
+}
+
+// Receiver names identify candidates only. Match the actual task entry,
+// return ABI and dispatch symbol before replacing a method call. In
+// particular, do not intercept ordinary methods carrying callback bounds.
+fn spawn_method_abi(input_scope: InputScope, decl_scope: DeclScope, owner: i64, method: i64, permitted: bool) -> bool {
+    let table = decl_table_of(decl_scope)
+    let args = fn_param_types(decl_scope, method)
+    if !has_receiver(table, method) || ivec_len(args) != 2 || ivec_get(args, 0) != owner ||
+        has_callback_contract(decl_scope, ivec_get(table.fn_positions, method)) { return false }
+    let entry = ivec_get(args, 1)
+    if aggregate_kind(decl_scope, entry) != AGG_FN || c_function_pointer(decl_scope, entry) ||
+        ivec_len(member_types(decl_scope, entry)) != 2 || type_component(decl_scope, entry, 0) != TY_VOID { return false }
+    let result = fn_ret(table, method)
+    let name = aggregate_base_name(input_scope, decl_scope, owner)
+    let word = scalar_type("i64")
+    if name != "LimitMgr" {
+        let record = aggregate_entry(decl_scope, owner)
+        if svec_len(ivec_get(record, 2)) == 0 || svec_get(ivec_get(record, 2), 0) != "handle" ||
+            ivec_get(member_types(decl_scope, owner), 0) != word { return false }
+    }
+    if permitted {
+        if result != TY_VOID || ivec_get(ivec_get(table.fn_moves, method), 0) == 0 { return false }
+        let commit = lookup_fn(table, "keel_vthread_spawn_permit_commit")
+        if commit < 0 || !is_extern_c(ivec_get(table.fn_flags, commit)) || fn_ret(table, commit) != TY_VOID { return false }
+        let signature = fn_param_types(decl_scope, commit)
+        if ivec_len(signature) != 3 || ivec_get(signature, 0) != word { return false }
+        for i in 1..3 {
+            let hook = ivec_get(signature, i)
+            if !c_function_pointer(decl_scope, hook) || ivec_len(member_types(decl_scope, hook)) != 3 ||
+                type_component(decl_scope, hook, 0) != TY_VOID || type_component(decl_scope, hook, 2) != word { return false }
+        }
+        return true
+    }
+    if aggregate_kind(decl_scope, result) != AGG_RESULT || type_component(decl_scope, result, 0) != TY_VOID ||
+        !declaration_in_package(input_scope, decl_scope, type_component(decl_scope, result, 1), "std.task", "SpawnErr") { return false }
+    let limited = name == "LimitMgr"
+    let dispatch = lookup_fn(table, if limited { "limit_spawn_prepare" } else if name == "TaskScope" {
+        "keel_vthread_scope_spawn_dispatch"
+    } else { "keel_vthread_spawn_dispatch" })
+    if dispatch < 0 || (!limited && !is_extern_c(ivec_get(table.fn_flags, dispatch))) || fn_ret(table, dispatch) != word { return false }
+    let signature = fn_param_types(decl_scope, dispatch)
+    return ivec_len(signature) == 3 && ivec_get(signature, 0) == (if limited { owner } else { word }) &&
+        ivec_get(signature, 1) == word && ivec_get(signature, 2) == word
 }
 
 fn parse_spawn_operand(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, signature: i64, owns_captures: bool) -> String {

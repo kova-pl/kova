@@ -152,3 +152,19 @@ fn main() {}
     kova.run("check", kova.source("sync.kova", code))
     errors = kova.diagnostics(kova.source("send.kova", code.replace("callback_sync", "callback_send")))
     assert any(e["code"] == "E0905" and "Sync" in e["message"] for e in errors), errors
+
+
+@pytest.mark.parametrize("owner", ["TaskMgr", "TaskScope", "LimitMgr", "SpawnPermit"])
+def test_same_named_methods_do_not_select_the_task_abi(kova, owner):
+    method = "spawn_with_permit" if owner == "SpawnPermit" else "spawn"
+    code = f"""package std.task
+struct {owner} {{ value: i64 }}
+impl {owner} {{
+    fn {method}(self, n: i64) -> i64 {{ return self.value + n }}
+}}
+fn main() -> i64 {{
+    let manager = {owner} {{ value: 40 }}
+    return manager.{method}(2)
+}}
+"""
+    kova.run("check", kova.source("same_name.kova", code))
