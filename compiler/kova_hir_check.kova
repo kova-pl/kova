@@ -10,6 +10,7 @@ import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_resolve
 import kova_hir_check_closures
+import kova_hir_mono
 import kova_hir_check_expr
 import stage1.pir.cbpir_format.{
     CBPIR_MOD_HAS_CORO,
@@ -141,15 +142,21 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let end_ast = arena.extra_at(hir_u32(hdr + 2))
         let body_ast = arena.extra_at(hir_u32(hdr + 3))
         let (iter_e, mut cur_st) = check_expr(arena, stream_opt, hir, ctx, st, iter_ast, HIR_NONE)
+        let iter_ty = hir.exprs.index_get(hir_i64(iter_e)).type_id
+        let mut bind_ty: TypeId = HIR_TID_I64
+        let mut end_e: ExprId = HIR_NONE
         if end_ast != AST_NONE {
-            let (_ee, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, end_ast, HIR_TID_I64)
+            if hir.pool.is_int(iter_ty) { bind_ty = iter_ty }
+            let (ee, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, end_ast, bind_ty)
+            end_e = ee
             cur_st = st2
         }
         cur_st.scope_depth += 1
-        let (_p, st3) = check_pattern(arena, hir, cur_st, pat_ast, HIR_TID_I64)
+        let (pat_id, st3) = check_pattern(arena, hir, cur_st, pat_ast, bind_ty)
+        let bind_local = hir.pats.index_get(hir_i64(pat_id)).local_id
         let (body_blk, _bt, mut st4) = check_block(arena, stream_opt, hir, ctx, st3, body_ast, HIR_TID_VOID)
         st4.pop_scope()
-        let sid = hir.alloc_stmt(HIR_STMT_FOR, sn.flags, HIR_TID_VOID, sn.span, iter_e, body_blk, 0, 0)
+        let sid = hir.alloc_stmt(HIR_STMT_FOR, sn.flags, bind_ty, sn.span, iter_e, body_blk, end_e, bind_local)
         return (sid, HIR_TID_VOID, st4)
     }
 
@@ -487,6 +494,16 @@ pub fn hir_run_check_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTo
         fs.index_set(hir_i64(pb.fn_def_id), f_upd)
         st_done.destroy()
         pi += 1
+    }
+
+    // Run generic monomorphization worklist (specializing generic fns/methods & resolving trait calls!)
+    hir = hir_run_monomorphize(hir)
+    while direct_susp.len() < hir.funcs.len() {
+        let idx = direct_susp.len()
+        let f_mono = hir.funcs.index_get(idx)
+        let mono_s = (f_mono.effect_flags & HIR_EFF_MAY_SUSPEND) != 0
+        direct_susp.push(mono_s)
+        direct_reasons.push("")
     }
 
     // Propagate BODY_EFFECT_SUSPEND across SCCs & enforce @no_suspend / @no_suspend impl

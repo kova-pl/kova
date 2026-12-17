@@ -21,15 +21,18 @@ import stage1.kova_hir_model.{
     TypedHir,
     HIR_CAP_MOVE, HIR_CAP_BORROW_MUT,
     HIR_INVOKE_SHARED, HIR_INVOKE_EXCLUSIVE, HIR_INVOKE_ONCE,
-    HIR_EXPR_CALL, HIR_EFLAG_POLY_WITNESS,
+    HIR_EXPR_CALL, HIR_EXPR_METHOD_CALL, HIR_EFLAG_POLY_WITNESS, HIR_EFLAG_TRAIT_METHOD,
+    HIR_STMT_FOR,
     HIR_EFF_NO_SUSPEND, HIR_EFF_MAY_SUSPEND, HIR_EFF_EFFECTS_OF,
 }
+import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE}
 import stage1.kova_hir_borrow.{lower_ast_to_hir, lower_source_to_hir}
 import stage1.pir.cbpir_format.{
     CBPIR_MOD_HAS_TLS, CBPIR_MOD_HAS_CORO,
     CBPIR_TYF_STRUCT_C, CBPIR_TYF_PACKED, CBPIR_TYF_THREAD_BOUND,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_HOT, CBPIR_FN_COLD,
-    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_IS_PUB, CBPIR_FN_HAS_DEFER,
+    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_IS_PUB, CBPIR_FN_HAS_DEFER, CBPIR_FN_PACKAGE_ABI,
+    CBPIR_FN_IMPORTED,
 }
 import stage1.storage.vec.{DomainVec}
 import std.testing.{TestDomain}
@@ -631,5 +634,159 @@ fn test_scc_cycles_intern_pool_and_branch_drops() {
     let fp2 = pool.intern_field_proj(HIR_TID_I64, HIR_TID_BOOL)
     assert_eq(fp1, fp2)
     assert_eq(pool.intern_sym("hello"), pool.intern_sym("hello"))
+}
+
+// ── 10. M22-A2: Gaps A4-A9 (Mangling, Builtins, Templates, Range For, Trait Mono, Static Generic Calls) ─
+
+@test("10. M22-A2: pkg-qualified mangling, builtins, templates, range for, trait mono & static generic calls")
+fn test_m22_a2_hir_gaps_a4_to_a9() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // A4 + A7 + A8: Benchmark C-like library package with trait bounds, range for, private helper & extern C
+    let pkg0_src = "package bench.pkg0\n" +
+        "extern \"C\" fn c_ext(x: i64) -> i64\n" +
+        "trait Step0 { fn step(self, x: i64) -> i64 }\n" +
+        "fn fold0[T: Step0](op: T, start: i64) -> i64 {\n" +
+        "    let mut x = start\n" +
+        "    for i in 0..12 { x = op.step(x) + i }\n" +
+        "    return x\n" +
+        "}\n" +
+        "fn helper() -> i64 { return 3 }\n" +
+        "struct Op0N0 { delta: i64 }\n" +
+        "impl Step0 for Op0N0 { fn step(self, x: i64) -> i64 { return (x * 17 + self.delta) % 1000003 } }\n" +
+        "struct Op0N1 { delta: i64 }\n" +
+        "impl Step0 for Op0N1 { fn step(self, x: i64) -> i64 { return (x * 17 + self.delta) % 1000003 } }\n" +
+        "struct Op0N2 { delta: i64 }\n" +
+        "impl Step0 for Op0N2 { fn step(self, x: i64) -> i64 { return (x * 17 + self.delta) % 1000003 } }\n" +
+        "pub fn run0(v: i64) -> i64 {\n" +
+        "    let mut x = v\n" +
+        "    x = fold0[Op0N0](Op0N0 { delta: 0 }, x)\n" +
+        "    x = fold0[Op0N1](Op0N1 { delta: 1 }, x)\n" +
+        "    x = fold0[Op0N2](Op0N2 { delta: 2 }, x)\n" +
+        "    return x + helper()\n" +
+        "}\n"
+    let hir0 = lower_source_to_hir(pkg0_src, "pkg0.kova", 30, empty_exp, HirTargetLayout.host_default())
+    defer hir0.destroy()
+    assert_no_hir_errors(hir0, "bench.pkg0")
+
+    // Verify A4 mangling & flags in pkg0
+    let helper0 = hir0.funcs.index_get(hir_i64(hir0.find_func_by_name("helper")))
+    assert_eq(hir0.pool.sym_text(helper0.link_sym), "keel_fn_bench_pkg0__helper")
+    let run0_f = hir0.funcs.index_get(hir_i64(hir0.find_func_by_name("run0")))
+    assert_eq(hir0.pool.sym_text(run0_f.link_sym), "keel_fn_bench_pkg0__run0")
+    assert_msg((run0_f.cbpir_flags & CBPIR_FN_PACKAGE_ABI) != 0, "pub fn run0 must set CBPIR_FN_PACKAGE_ABI")
+    let cext0 = hir0.funcs.index_get(hir_i64(hir0.find_func_by_name("c_ext")))
+    assert_eq(hir0.pool.sym_text(cext0.link_sym), "c_ext")
+
+    // Verify second package `bench.pkg1` private `helper()` gets distinct mangled link_sym
+    let pkg1_src = "package bench.pkg1\nfn helper() -> i64 { return 5 }\npub fn run1(v: i64) -> i64 { return v + helper() }\n"
+    let hir1 = lower_source_to_hir(pkg1_src, "pkg1.kova", 31, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_no_hir_errors(hir1, "bench.pkg1")
+    let helper1 = hir1.funcs.index_get(hir_i64(hir1.find_func_by_name("helper")))
+    assert_eq(hir1.pool.sym_text(helper1.link_sym), "keel_fn_bench_pkg1__helper")
+
+    // Verify A8 trait method collection, type param bounds, and 3 concrete monomorphizations of fold0
+    assert_msg(hir0.trait_methods.len() >= 1, "Step0.step trait method must be collected")
+    assert_msg(hir0.type_param_bounds.len() >= 1, "T: Step0 bound must be collected")
+    let mut mono_fold_count: i64 = 0
+    let mut fi: i64 = 0
+    while fi < hir0.funcs.len() {
+        let f = hir0.funcs.index_get(fi)
+        let fname = hir0.pool.sym_text(f.name_sym)
+        if contains(fname, "fold0$m$") {
+            assert(!f.is_generic)
+            assert_msg(f.body_id != HIR_NONE, "monomorphized fold0 must have concrete body")
+            mono_fold_count += 1
+        }
+        fi += 1
+    }
+    assert_eq(mono_fold_count, 3)
+
+    // A4 cross-package import + A5 builtins + A6 template + A7 inclusive range + A9 static/generic calls
+    let main_src = "package bench.main\n" +
+        "import pkg0\n" +
+        "struct ArenaMgr { cap: i64 }\n" +
+        "impl ArenaMgr {\n" +
+        "    pub fn unbounded() -> ArenaMgr { return ArenaMgr { cap: -1 } }\n" +
+        "}\n" +
+        "struct Boxed[T] { pub value: T }\n" +
+        "impl[T] Boxed[T] {\n" +
+        "    pub fn new(v: T) -> Boxed[T] { return Boxed[T] { value: v } }\n" +
+        "    pub fn get(self) -> T { return self.value }\n" +
+        "}\n" +
+        "pub fn main() -> i64 {\n" +
+        "    let mut acc: i64 = run0(0)\n" +
+        "    acc = pkg0.run0(acc)\n" +
+        "    let mgr = ArenaMgr.unbounded()\n" +
+        "    let bx = Boxed[i64].new(42)\n" +
+        "    acc = acc + bx.get() + mgr.cap\n" +
+        "    for j in 1..=4 { acc = acc + j }\n" +
+        "    let sz: i64 = sizeof[ArenaMgr]() + alignof[ArenaMgr]()\n" +
+        "    let bits: u64 = builtin.bitcast[u64](acc)\n" +
+        "    let tr: u32 = builtin.truncate[u32](bits)\n" +
+        "    let wide: i64 = builtin.to[i64](tr)\n" +
+        "    let lf: f64 = builtin.lossy_to[f64](wide)\n" +
+        "    let np = ptr.null[*const u8]()\n" +
+        "    let a = builtin.addr(np)\n" +
+        "    let mp = ptr.from_addr[*mut u8](a)\n" +
+        "    let _a2 = builtin.addr(mp)\n" +
+        "    let _ld = ptr_load[i64](a, 0)\n" +
+        "    ptr_store[i64](a, 0, sz)\n" +
+        "    assert(sz > 0)\n" +
+        "    println(f\"acc={acc} lf={lf:.2f}\")\n" +
+        "    print(\"ok\")\n" +
+        "    eprintln(\"diag\")\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir_m = lower_source_to_hir(main_src, "main.kova", 32, hir0.exports, HirTargetLayout.host_default())
+    defer hir_m.destroy()
+    assert_no_hir_errors(hir_m, "bench.main")
+
+    // Verify A4 imported run0 link_sym & CBPIR_FN_PACKAGE_ABI, and main keeps keel_fn_main
+    let imp_run0 = hir_m.funcs.index_get(hir_i64(hir_m.find_func_by_name("run0")))
+    assert_eq(hir_m.pool.sym_text(imp_run0.link_sym), "keel_fn_bench_pkg0__run0")
+    assert_msg((imp_run0.cbpir_flags & CBPIR_FN_IMPORTED) != 0, "imported run0 must set CBPIR_FN_IMPORTED")
+    assert_msg((imp_run0.cbpir_flags & CBPIR_FN_PACKAGE_ABI) != 0, "imported run0 must set CBPIR_FN_PACKAGE_ABI")
+    let main_f = hir_m.funcs.index_get(hir_i64(hir_m.find_func_by_name("main")))
+    assert_eq(hir_m.pool.sym_text(main_f.link_sym), "keel_fn_main")
+
+    // Verify A7 inclusive range `for` preserved end_e, bind_local, and AST_FLAG_INCLUSIVE
+    let mut found_incl_for = false
+    let mut si: i64 = 0
+    while si < hir_m.stmts.len() {
+        let st = hir_m.stmts.index_get(si)
+        if st.kind == HIR_STMT_FOR && (st.flags & AST_FLAG_INCLUSIVE) != 0 {
+            assert_msg(st.data2 != HIR_NONE, "range for must preserve end_e in data2")
+            assert_msg(st.data3 != HIR_NONE, "range for must preserve bind_local in data3")
+            found_incl_for = true
+        }
+        si += 1
+    }
+    assert_msg(found_incl_for, "expected inclusive range for statement in HIR")
+
+    // Verify A9: ArenaMgr.unbounded() has 0 args (no bogus recv_e) & Boxed[i64].new(42) has 1 arg
+    let unb_fid = hir_m.find_method_on_type(hir_m.types.index_get(hir_i64(hir_m.find_type_by_name("ArenaMgr"))).type_id, "unbounded")
+    let mut found_unb_call = false
+    let mut found_box_new = false
+    let mut ei: i64 = 0
+    while ei < hir_m.exprs.len() {
+        let ex = hir_m.exprs.index_get(ei)
+        if ex.kind == HIR_EXPR_CALL && ex.data0 == unb_fid {
+            assert_eq(hir_i64(ex.data2), 0)
+            found_unb_call = true
+        }
+        if ex.kind == HIR_EXPR_CALL && ex.data0 != HIR_NONE && hir_i64(ex.data0) < hir_m.funcs.len() {
+            let fnm = hir_m.pool.sym_text(hir_m.funcs.index_get(hir_i64(ex.data0)).name_sym)
+            if contains(fnm, "Boxed.new$m$i64") {
+                assert_eq(hir_i64(ex.data2), 1)
+                found_box_new = true
+            }
+        }
+        ei += 1
+    }
+    assert_msg(found_unb_call, "ArenaMgr.unbounded() call must have 0 args")
+    assert_msg(found_box_new, "Boxed[i64].new(42) must monomorphize to Boxed.new$m$i64 with 1 arg")
 }
 

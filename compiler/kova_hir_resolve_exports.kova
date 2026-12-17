@@ -10,7 +10,7 @@ import kova_hir_pool
 import kova_hir_model
 import stage1.pir.cbpir_format.{
     CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_THREAD_BOUND,
-    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED,
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_PACKAGE_ABI,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_NO_SANITIZE, CBPIR_FN_HOT, CBPIR_FN_COLD,
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_NOINLINE, CBPIR_FN_INLINEHINT,
     CBPIR_FN_IS_PUB, CBPIR_FN_TLS_CELL,
@@ -660,27 +660,79 @@ pub fn hir_resolve_ast_type(arena: AstArena, stream_opt: Option[SyntaxTokenStrea
     return HIR_TID_UNKNOWN
 }
 
-pub fn collect_type_params_into_map(arena: AstArena, hir: TypedHir, tparams_node: u32, map: DomainMap[String, u32]) -> (u32, u32) {
-    if tparams_node == AST_NONE { return (0, 0) }
+pub fn hir_record_type_param_bounds(arena: AstArena, hir: TypedHir, ctx: HirResolveContext,
+                                    tparams_node: u32, owner_fn_id: DefId, index_offset: u32) -> void {
+    if tparams_node == AST_NONE || owner_fn_id == HIR_NONE { return }
     let list_node = arena.node(tparams_node)
-    if list_node.kind != AST_LIST { return (0, 0) }
+    if list_node.kind != AST_LIST { return }
     let start = hir_i64(list_node.data0)
     let count = hir_i64(list_node.data1)
-    let ids = DomainVec[u32].with_capacity(count)
-    defer ids.destroy()
+    let mut i: i64 = 0
+    let mut tp_idx: u32 = index_offset
+    while i < count {
+        let tp_node = arena.node(arena.extra_at(hir_u32(start + i)))
+        if tp_node.kind == AST_TYPE_PARAM {
+            if (tp_node.flags & AST_FLAG_CONST) == 0 {
+                let b_start = hir_i64(tp_node.data1)
+                let b_len = hir_i64(tp_node.data2)
+                let mut bi: i64 = 0
+                while bi < b_len {
+                    let bnode = arena.node(arena.extra_at(hir_u32(b_start + bi)))
+                    if bnode.kind == AST_TYPE_NAMED {
+                        let raw_b = arena.str_at(bnode.data0)
+                        let mut lookup = raw_b
+                        if let Some(mapped) = ctx.import_aliases.get(raw_b) { lookup = mapped }
+                        let mut tr_id = ctx.trait_by_name.get(lookup) ?? HIR_NONE
+                        if tr_id == HIR_NONE {
+                            tr_id = ctx.trait_by_name.get(hir_last_dot_segment(lookup)) ?? HIR_NONE
+                        }
+                        hir.type_param_bounds.push(HirTypeParamBound {
+                            owner_fn_id: owner_fn_id,
+                            param_idx: tp_idx,
+                            trait_id: tr_id,
+                            trait_sym: hir.pool.intern_sym(raw_b),
+                        })
+                    }
+                    bi += 1
+                }
+            }
+            tp_idx += 1
+        }
+        i += 1
+    }
+}
+
+pub fn collect_type_params_into_map_with_offset(arena: AstArena, hir: TypedHir, tparams_node: u32,
+                                                index_offset: u32, map: DomainMap[String, u32],
+                                                out_ids: DomainVec[u32]) -> u32 {
+    if tparams_node == AST_NONE { return 0 }
+    let list_node = arena.node(tparams_node)
+    if list_node.kind != AST_LIST { return 0 }
+    let start = hir_i64(list_node.data0)
+    let count = hir_i64(list_node.data1)
+    let mut added: u32 = 0
     let mut i: i64 = 0
     while i < count {
         let tp_node = arena.node(arena.extra_at(hir_u32(start + i)))
         if tp_node.kind == AST_TYPE_PARAM {
             let name = arena.str_at(tp_node.data0)
-            let tid = hir.pool.intern_type_param(name, hir_u32(i))
+            let tid = hir.pool.intern_type_param(name, index_offset + added)
             let _old = map.insert(name, tid)
-            ids.push(tid)
+            out_ids.push(tid)
+            added += 1
         }
         i += 1
     }
+    return added
+}
+
+pub fn collect_type_params_into_map(arena: AstArena, hir: TypedHir, tparams_node: u32, map: DomainMap[String, u32]) -> (u32, u32) {
+    let ids = DomainVec[u32].with_capacity(4)
+    defer ids.destroy()
+    let added = collect_type_params_into_map_with_offset(arena, hir, tparams_node, 0, map, ids)
+    if added == 0 { return (0, 0) }
     let e_start = hir.push_extra_vec(ids)
-    return (e_start, hir_u32(ids.len()))
+    return (e_start, added)
 }
 
 // ── Hydrate Cross-Package `PkgExports` ────────────────────────────────────────
@@ -714,6 +766,10 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         let _old1 = ctx.type_by_name.insert(et.name, def_id)
         if !str_eq(et.pkg_name, "") {
             let _old2 = ctx.type_by_name.insert(et.pkg_name + "." + et.name, def_id)
+            let short_pkg = hir_last_dot_segment(et.pkg_name)
+            if !str_eq(short_pkg, et.pkg_name) {
+                let _old3 = ctx.type_by_name.insert(short_pkg + "." + et.name, def_id)
+            }
         }
         i += 1
     }
@@ -787,6 +843,13 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
         })
         let _old = ctx.trait_by_name.insert(etr.name, def_id)
+        if !str_eq(etr.pkg_name, "") {
+            let _old2 = ctx.trait_by_name.insert(etr.pkg_name + "." + etr.name, def_id)
+            let short_pkg = hir_last_dot_segment(etr.pkg_name)
+            if !str_eq(short_pkg, etr.pkg_name) {
+                let _old3 = ctx.trait_by_name.insert(short_pkg + "." + etr.name, def_id)
+            }
+        }
         i += 1
     }
 
@@ -839,17 +902,22 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         let owner_tid = if str_eq(ef.owner_type, "") { HIR_NONE } else { hir_resolve_type_key_str(hir, ctx, ef.owner_type) }
         let ret_tid = hir_resolve_type_key_str(hir, ctx, ef.ret_key)
         let name_sym = hir.pool.intern_sym(ef.name)
+        let is_ext = (ef.cbpir_flags & CBPIR_FN_EXTERN) != 0
+        let is_meth = !str_eq(ef.owner_type, "")
+        let full_name = if is_meth { hir_last_dot_segment(ef.owner_type) + "." + ef.name } else { ef.name }
+        let link_str = hir_mangle_fn_link(ef.pkg_name, full_name, is_ext, is_meth, ef.type_param_count > 0)
+        let pkg_abi_bit: u32 = if !is_ext { CBPIR_FN_PACKAGE_ABI } else { 0 }
         hir.funcs.push(HirFunc {
             def_id: def_id,
             name_sym: name_sym,
-            link_sym: name_sym,
+            link_sym: hir.pool.intern_sym(link_str),
             export_sym: HIR_NONE,
             owner_type_id: owner_tid,
             impl_id: HIR_NONE,
             is_pub: true,
             is_imported: true,
-            is_method: !str_eq(ef.owner_type, ""),
-            is_extern: (ef.cbpir_flags & CBPIR_FN_EXTERN) != 0,
+            is_method: is_meth,
+            is_extern: is_ext,
             is_comptime: false,
             is_generic: ef.type_param_count > 0,
             is_poly_witness: ef.type_param_count > 0,
@@ -858,7 +926,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             param_start: p_start,
             param_len: ef.param_len,
             ret_type: ret_tid,
-            cbpir_flags: ef.cbpir_flags | CBPIR_FN_IMPORTED,
+            cbpir_flags: ef.cbpir_flags | CBPIR_FN_IMPORTED | pkg_abi_bit,
             effect_flags: ef.effect_flags,
             effects_of_param_mask: ef.effects_of_mask,
             body_id: HIR_NONE,
@@ -868,6 +936,10 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             let _old = ctx.func_by_name.insert(ef.name, def_id)
             if !str_eq(ef.pkg_name, "") {
                 let _old2 = ctx.func_by_name.insert(ef.pkg_name + "." + ef.name, def_id)
+                let short_pkg = hir_last_dot_segment(ef.pkg_name)
+                if !str_eq(short_pkg, ef.pkg_name) {
+                    let _old3 = ctx.func_by_name.insert(short_pkg + "." + ef.name, def_id)
+                }
             }
         }
         i += 1
