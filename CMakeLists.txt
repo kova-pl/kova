@@ -2598,6 +2598,53 @@ if(TARGET keel_bootstrap_wait_core)
 endif()
 add_dependencies(kova kova_rt_core)
 
+if(APPLE AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KEEL_PREBUILT_RUNTIME_DIR
+   AND TARGET keel_rt_core_objects AND TARGET keel_rt_sys_objects)
+    # Build a shared runtime library alongside libkeel_rt.a so Debug builds
+    # can link dynamically without scanning static runtime archives.
+    # Recompile the C runtime objects without -fvisibility=hidden so the dylib
+    # exports the runtime ABI, while static archives stay hidden for user dylibs.
+    add_library(keel_rt_shared SHARED)
+    foreach(objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects)
+        get_target_property(sources ${objects} SOURCES)
+        target_sources(keel_rt_shared PRIVATE ${sources})
+    endforeach()
+    if(_keel_rt_arch_object)
+        target_sources(keel_rt_shared PRIVATE "${_keel_rt_arch_object}")
+    endif()
+    target_include_directories(keel_rt_shared PRIVATE runtime/abi/include)
+    target_compile_options(keel_rt_shared PRIVATE
+        -ffunction-sections -fdata-sections -fexceptions ${_keel_rt_atomic_flags})
+    if(NOT CMAKE_OSX_DEPLOYMENT_TARGET AND _keel_macos_program_min_version)
+        target_compile_options(keel_rt_shared PRIVATE
+            "-mmacosx-version-min=${_keel_macos_program_min_version}")
+        target_link_options(keel_rt_shared PRIVATE
+            "-mmacosx-version-min=${_keel_macos_program_min_version}")
+    endif()
+    set_target_properties(keel_rt_shared PROPERTIES
+        OUTPUT_NAME keel_rt
+        LINKER_LANGUAGE C
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+        INSTALL_NAME_DIR "@rpath"
+        BUILD_WITH_INSTALL_RPATH ON
+        POSITION_INDEPENDENT_CODE ON
+    )
+    target_link_options(keel_rt_shared PRIVATE
+        "-Wl,-exported_symbol,_keel_*"
+        "-Wl,-exported_symbol,_kova_*"
+        "-Wl,-exported_symbol,_kovar_*"
+        "-Wl,-dead_strip"
+    )
+    target_link_libraries(keel_rt_shared PRIVATE
+        "-Wl,-force_load,$<TARGET_FILE:kova_rt_core>"
+        ${_keel_rt_system_libraries}
+        keel_crypto_rt
+    )
+    add_dependencies(keel_rt_shared kova_rt_core)
+    add_dependencies(kova keel_rt_shared)
+    install(FILES "$<TARGET_FILE:keel_rt_shared>" DESTINATION lib)
+endif()
+
 # Build the native daemon on all supported compiler hosts. Its trusted UDS
 # deployment mode is available where the POSIX obs transport is present.
 if(UNIX OR WIN32)
