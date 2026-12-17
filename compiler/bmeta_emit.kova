@@ -1102,6 +1102,7 @@ struct BmetaBodyIndex {
     span_cache: i64,
     span_src_digests: i64,
     span_dep_lists: i64,
+    span_prefix_hashes: i64,
     dep_rec_cache: i64,
     dep_rec_strs: i64,
     legacy_mode: i64,
@@ -1122,6 +1123,7 @@ fn bmeta_body_index() -> BmetaBodyIndex {
         span_cache: pair_index_new(),
         span_src_digests: svec_new(),
         span_dep_lists: ivec_new(),
+        span_prefix_hashes: ivec_new(),
         dep_rec_cache: pair_index_new(),
         dep_rec_strs: svec_new(),
         legacy_mode: legacy,
@@ -1336,43 +1338,51 @@ fn bmeta_ensure_span_cache(input_scope: InputScope, index: BmetaBodyIndex, root:
     }
     deps.sort_by(name_before)
     let dep_list = svec_new()
+    let prefixes = ivec_new()
+    // Entry k is the FNV state after the first k records, including
+    // their trailing commas, ready to insert an instance at rank k.
+    let mut prefix: i64 = -3750763034362895579
+    let _initial = ivec_push(prefixes, prefix)
     i = 0
     while i < deps.len() {
-        let _d = svec_push(dep_list, deps.index_get(i))
+        let record = deps.index_get(i)
+        let _d = svec_push(dep_list, record)
+        prefix = (bmeta_hash_append(prefix, record) ^ BYTE_COMMA).wrapping_mul(1099511628211)
+        let _prefix = ivec_push(prefixes, prefix)
         i += 1
     }
     let slot = svec_push(index.span_src_digests, root_digest)
     let _l = ivec_push(index.span_dep_lists, dep_list)
+    let _p = ivec_push(index.span_prefix_hashes, prefixes)
     pair_index_insert(index.span_cache, root.pos, root.end, slot + 1)
     return slot
 }
 
-fn bmeta_merge_root_digest(input_scope: InputScope, root: BmetaSharedBody, root_digest: String, deps: i64) -> String {
+struct BmetaDigestDeps {
+    records: i64,
+    prefixes: i64,
+}
+
+fn bmeta_merge_root_digest(input_scope: InputScope, root: BmetaSharedBody, root_digest: String, deps: BmetaDigestDeps) -> String {
     let identity = package_name(input_scope, root.pos) + ":" + root.symbol
     let root_record = bmeta_quote(identity + ":" + root_digest)
-    let dep_count = svec_len(deps)
-    let out = buf_new()
-    let mut emitted_root = false
-    let mut emitted_any = false
-    let mut i = 0
-    while i < dep_count {
-        let dep = svec_get(deps, i)
-        if !emitted_root && name_before(root_record, dep) {
-            if emitted_any { buf_push_byte(out, BYTE_COMMA) }
-            buf_push_str(out, root_record)
-            emitted_root = true
-            emitted_any = true
-        }
-        if emitted_any { buf_push_byte(out, BYTE_COMMA) }
-        buf_push_str(out, dep)
-        emitted_any = true
-        i += 1
+    let count = svec_len(deps.records)
+    // Use the same strict ordering as the legacy merge, including ties.
+    let mut lo = 0
+    let mut hi = count
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if name_before(root_record, svec_get(deps.records, mid)) { hi = mid }
+        else { lo = mid + 1 }
     }
-    if !emitted_root {
-        if emitted_any { buf_push_byte(out, BYTE_COMMA) }
-        buf_push_str(out, root_record)
+    let mut hash = bmeta_hash_append(ivec_get(deps.prefixes, lo), root_record)
+    // FNV is order dependent. Stream the suffix after the per-instance
+    // root rather than combining independent digests or building a buffer.
+    for i in lo..count {
+        hash = (hash ^ BYTE_COMMA).wrapping_mul(1099511628211)
+        hash = bmeta_hash_append(hash, svec_get(deps.records, i))
     }
-    return bmeta_fingerprint(buf_as_str(out))
+    return bmeta_hash_hex(hash)
 }
 
 @allow(W1210, reason: "Only the final fingerprint escapes per-instance merge storage")
@@ -1380,10 +1390,12 @@ fn bmeta_shared_body_digest_cached(input_scope: InputScope, index: BmetaBodyInde
     if index.track_stats != 0 { bmeta_stat_add(index, 0, 1) }
     let slot = bmeta_ensure_span_cache(input_scope, index, root)
     let root_digest = svec_get(index.span_src_digests, slot)
-    let deps = ivec_get(index.span_dep_lists, slot)
-    if index.track_stats != 0 { bmeta_stat_add(index, 5, svec_len(deps) + 1) }
-    // Keep shared dependency records in the snapshot but not the merged
-    // text, whose size scales with the full transitive closure per instance.
+    let deps = BmetaDigestDeps {
+        records: ivec_get(index.span_dep_lists, slot),
+        prefixes: ivec_get(index.span_prefix_hashes, slot),
+    }
+    if index.track_stats != 0 { bmeta_stat_add(index, 5, svec_len(deps.records) + 1) }
+    // Per-instance quoted symbols stay in scratch storage.
     let scratch = ArenaMgr.unbounded()
     defer scratch.destroy()
     return with (mem: scratch) {
@@ -1662,11 +1674,19 @@ fn bmeta_collect_private_entries(input_scope: InputScope, decl_scope: DeclScope,
 // FNV-1a over the exact metadata bytes. str_at yields an unsigned byte,
 // so the full-word XOR leaves the upper 56 bits untouched.
 fn bmeta_fingerprint(body: String) -> String {
-    let mut hash: i64 = -3750763034362895579
+    return bmeta_hash_hex(bmeta_hash_append(-3750763034362895579, body))
+}
+
+fn bmeta_hash_append(seed: i64, body: String) -> i64 {
+    let mut hash: i64 = seed
     let size = str_len(body)
     for i in 0..size {
         hash = (hash ^ str_at(body, i)).wrapping_mul(1099511628211)
     }
+    return hash
+}
+
+fn bmeta_hash_hex(hash: i64) -> String {
     let out = buf_new()
     for i in 0..16 {
         buf_push_byte(out, bmeta_hex_digit((hash >> (60 - i * 4)) & 15))
