@@ -5,6 +5,7 @@ import runtime_abi
 import state
 import lexer
 import move_flow
+import capabilities
 import kinds
 import lint.registry
 import rt_atomic_intrinsics.{is_rt_atomic_intrinsic_symbol}
@@ -346,6 +347,56 @@ fn effect_param_selected(mask: i64, index: i64) -> bool {
     return (mask & builtin.to[i64](effect_param_bit(index))) != 0
 }
 
+// A declaration token indexes (argument ordinal, capability) pairs. The
+// parameter token separately indexes evidence inside the body. A same-name
+// local cannot inherit the contract. Generic specializations reuse both keys.
+fn register_callback_bounds(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, declaration: i64, signature: i64, entry: i64) {
+    let table = annotation_table_of(decl_scope).callback_bounds
+    let mut bounds = pair_index_find(table, declaration, 0)
+    if bounds == 0 {
+        bounds = ivec_new()
+        pair_index_insert(table, declaration, 0, bounds)
+    }
+    let annotation = annotation_name(entry)
+
+    let bound = if annotation == "scoped" { 0 } else if annotation == "callback_sync" { CAP_BOUND_SYNC } else { CAP_BOUND_SEND }
+    let names = ivec_get(signature, 1)
+    let tokens = token_buffer_of(input_scope)
+    let mut expect_name = true
+    let mut valid = true
+    for pos in ivec_get(entry, 1)..ivec_get(entry, 2) {
+        let kind = ivec_get(tokens.tok_kinds, pos)
+        if !expect_name && kind == TOK_COMMA {
+            expect_name = true
+            continue
+        }
+        if !expect_name || kind != TOK_IDENT {
+            valid = false
+            break
+        }
+        for i in 0..ivec_len(names) {
+            let param = ivec_get(names, i)
+            if token_text(tokens, param) != token_text(tokens, pos) { continue }
+            if !declared_callable_parameter(input_scope, decl_scope, signature, i) || ivec_get(ivec_get(signature, 2), i) != 0 { break }
+            let previous = pair_index_find(table, param, bound)
+            if previous == 0 {
+                pair_index_insert(table, param, bound, pos + 1)
+                let _slot = ivec_push(bounds, i)
+                let _bound = ivec_push(bounds, bound)
+            } else if previous != pos + 1 {
+                break
+            }
+            expect_name = false
+            break
+        }
+        if expect_name { break }
+    }
+    if !valid || expect_name {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0905",
+            "`@" + annotation + "` requires a comma-separated list of distinct immutable callable parameters")
+    }
+}
+
 fn declared_effect_parameter(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, name_pos: i64, signature: i64) -> i64 {
     let subject = function_subject(input_scope, name_pos)
     let records = annotations_at(annotation_table_of(decl_scope), subject)
@@ -354,7 +405,11 @@ fn declared_effect_parameter(input_scope: InputScope, decl_scope: DeclScope, fra
     let mut r = 0
     while r < ivec_len(records) {
         let entry = ivec_get(records, r)
-        if str_eq(annotation_name(entry), "effects_of") {
+        let annotation = annotation_name(entry)
+        if annotation == "callback_send" || annotation == "callback_sync" || annotation == "scoped" {
+            register_callback_bounds(input_scope, decl_scope, frame_scope, report_scope, request_scope, name_pos, signature, entry)
+        }
+        if str_eq(annotation, "effects_of") {
             let start = ivec_get(entry, 1)
             let end = ivec_get(entry, 2)
             let mut pos = start
