@@ -59,3 +59,54 @@ fn cpa_own_allow_read_or_move(mask: i64) -> bool {
 fn cpa_own_allow_skip_drop(mask: i64) -> bool {
     return mask != CPA_OWN_BOT && (mask & (CPA_OWN_LIVE | CPA_OWN_UNINIT)) == 0
 }
+
+// M14.9: Nested field-projection ownership verification.
+const CPA_OP_FIELD_GET: i64 = 6
+const CPA_OP_FIELD_REPLACE: i64 = 7
+
+// Non-consuming projected reads (`Field.get`) require a definitely-LIVE root
+// and a non-@unique leaf so unique ownership can never be implicitly copied.
+fn cpa_own_allow_projected_get(root_mask: i64, leaf_is_unique: bool) -> bool {
+    return cpa_own_allow_read_or_move(root_mask) && !leaf_is_unique
+}
+
+// Scoped read-only borrows (`Field.read`/`Field.borrow`) do not copy ownership,
+// so they are sound on definitely-LIVE roots even when the leaf is @unique.
+fn cpa_own_allow_projected_borrow(root_mask: i64) -> bool {
+    return cpa_own_allow_read_or_move(root_mask)
+}
+
+// Atomic projected replacement (`Field.replace`) transfers ownership of the new
+// value in and returns the previous leaf out, preserving LIVE root ownership.
+fn cpa_own_allow_projected_replace(root_mask: i64, replacement_mask: i64) -> bool {
+    return cpa_own_allow_read_or_move(root_mask) && cpa_own_allow_read_or_move(replacement_mask)
+}
+
+fn cpa_own_transfer_projected_read(root_mask: i64, leaf_is_unique: bool) -> i64 {
+    if root_mask == CPA_OWN_BOT {
+        return CPA_OWN_BOT
+    }
+    if leaf_is_unique || !cpa_own_allow_read_or_move(root_mask) {
+        return CPA_OWN_TOP
+    }
+    return root_mask
+}
+
+fn cpa_own_transfer_projected_replace(root_mask: i64, replacement_mask: i64) -> i64 {
+    if root_mask == CPA_OWN_BOT || replacement_mask == CPA_OWN_BOT {
+        return CPA_OWN_BOT
+    }
+    if !cpa_own_allow_projected_replace(root_mask, replacement_mask) {
+        return CPA_OWN_TOP
+    }
+    return CPA_OWN_LIVE
+}
+
+fn cpa_own_compose_unique(outer_unique: bool, inner_unique: bool) -> bool {
+    let _outer = outer_unique
+    return inner_unique
+}
+
+fn cpa_own_path_touches_unique(outer_unique: bool, inner_unique: bool) -> bool {
+    return outer_unique || inner_unique
+}

@@ -2,6 +2,10 @@ package kova_stage1
 
 import task_relay
 
+import cpa_ownership_domain
+import cpa_permissions
+import opt.projection_cas.{projection_field_path_id, projection_field_path_extend}
+
 import domain_flow
 
 import stage1.rt_suspend_contracts.{is_suspend_primitive}
@@ -338,6 +342,14 @@ fn parse_named_primary(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         name = std_io_eprintln_name()
     }
     if consume_kind(input_scope, frame_scope, 40) {
+        if !compiler_builtin && !has_import && var_id < 0 && type_args == 0 &&
+            str_eq(token_text(token_buffer_of(input_scope), root_pos), "field") &&
+            lookup_fn(decl_table_of(decl_scope), name) < 0 &&
+            lookup_fn(decl_table_of(decl_scope), "field") < 0 &&
+            lookup_function_template(specialization_queue_of(decl_scope), name) == 0 &&
+            lookup_function_template(specialization_queue_of(decl_scope), "field") == 0 {
+            return parse_field_projection(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos)
+        }
         if type_args == 0 && is_wrapper_constructor(name) && (compiler_builtin ||
             (!has_import && var_id < 0 && lookup_fn(decl_table_of(decl_scope), name) < 0 && lookup_function_template(specialization_queue_of(decl_scope), name) == 0)) {
             return parse_constructor(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
@@ -2920,6 +2932,10 @@ fn parse_builtin_assert_eq(input_scope: InputScope, decl_scope: DeclScope, frame
 
 fn parse_builtin_method(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, receiver_ty: i64, receiver: String, name: String, explicit: i64) -> String {
     if explicit != 0 { return "" }
+    let owner_ty: i64 = pointee_type(decl_scope, receiver_ty)
+    if is_field_projection_type(decl_scope, owner_ty) {
+        return parse_field_projection_method(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, owner_ty, receiver, name)
+    }
     let kind: i64 = aggregate_kind(decl_scope, receiver_ty)
     if receiver_ty == 5 || kind == 4 { return parse_option_method(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, receiver_ty, receiver, name) }
     if kind == 5 { return parse_result_method(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, receiver_ty, receiver, name) }
@@ -4777,6 +4793,9 @@ fn parse_let(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameS
             ivec_set(local_table_of(frame_scope).var_slice_owner, binding, frame.array_owner)
             ivec_set(local_table_of(frame_scope).var_slice_path, binding, frame.array_path)
         }
+    }
+    if is_field_projection_type(decl_scope, ty) && is_mut == 0 {
+        field_projection_bind_provenance(decl_scope, frame_scope, binding, init)
     }
     serial_observe_value(frame_scope, request_scope, init, binding)
     if !var_mutable(local_table_of(frame_scope), binding) { ivec_set(effect_graph_of(frame_scope).var_effect_nodes, binding, target) }
@@ -7419,4 +7438,738 @@ fn parse_island_transfer(input_scope: InputScope, decl_scope: DeclScope, frame_s
         hir_kir_island_handle(source_value, lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, source, "handle")))
     set_last_ty(frame_scope, result)
     return stack_reinterpret(input_scope, decl_scope, frame_scope, pos, "island_transfer", call, ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, result))
+}
+
+// ── M14.8–M14.9: Field Projection Parsing, Codegen & Provenance Verification ─
+
+fn field_projection_skip_to_rparen(input_scope: InputScope, frame_scope: FrameScope) {
+    let mut depth: i64 = 1
+    while peek_kind(input_scope, frame_scope) != TOK_EOF && depth > 0 {
+        let k = peek_kind(input_scope, frame_scope)
+        if k == TOK_LPAREN { depth += 1 }
+        else if k == TOK_RPAREN { depth -= 1 }
+        advance(input_scope, frame_scope)
+    }
+}
+
+fn field_projection_emit_helper_once(emit_scope: EmitScope, header: String, code: String) {
+    let fns = closure_table_of(emit_scope).closure_functions
+    let mut i: i64 = 0
+    while i < svec_len(fns) {
+        if str_starts_with(svec_get(fns, i), header) { return }
+        i += 1
+    }
+    let _added = svec_push(fns, code)
+}
+
+fn field_projection_emit_struct_once(emit_scope: EmitScope, header: String, code: String) {
+    let structs = closure_table_of(emit_scope).closure_structs
+    let mut i: i64 = 0
+    while i < svec_len(structs) {
+        if str_starts_with(svec_get(structs, i), header) { return }
+        i += 1
+    }
+    let _added = svec_push(structs, code)
+}
+
+fn field_projection_ensure_path_extend_helper(emit_scope: EmitScope) {
+    let header = "FN $field_path_extend "
+    let code = "FN $field_path_extend u64 $base:u64 $suffix:str\n" +
+        "LET $h u64 (intop wrapping_mul (bin ^ (var $base) (scalar u64 46)) (scalar u64 1099511628211))\n" +
+        "LET $len i64 (SLICE_LEN (var $suffix))\n" +
+        "LET $i i64 (int 0)\n" +
+        "WHILE (bin < (var $i) (var $len))\n" +
+        "LET $b u64 (cast u64 (SLICE_BYTE (var $suffix) (var $i)))\n" +
+        "SET (var $h) (intop wrapping_mul (bin ^ (var $h) (var $b)) (scalar u64 1099511628211))\n" +
+        "SET (var $i) (bin + (var $i) (int 1))\n" +
+        "ENDWHILE\n" +
+        "RET (var $h)\n" +
+        "ENDFN"
+    field_projection_emit_helper_once(emit_scope, header, code)
+}
+
+fn field_projection_kir_chain(base: String, hop_names: i64, hop_indices: i64) -> String {
+    let mut expr = base
+    let mut i: i64 = 0
+    while i < svec_len(hop_names) {
+        expr = "(field " + expr + " " + svec_get(hop_names, i) + " " + i64_text(ivec_get(hop_indices, i)) + ")"
+        i += 1
+    }
+    return expr
+}
+
+fn field_projection_static_provenance_from_expr(decl_scope: DeclScope, frame_scope: FrameScope, expr: String) -> i64 {
+    let binding = operand_binding(frame_scope, expr, false)
+    if binding >= 0 && is_field_projection_type(decl_scope, var_type(local_table_of(frame_scope), binding)) &&
+        !var_mutable(local_table_of(frame_scope), binding) {
+        let saved = ivec_get(local_table_of(frame_scope).var_slice_path, binding)
+        if saved != 0 && ivec_len(saved) >= 4 { return saved }
+    }
+    if contains(expr, "is_mut=(bool 0)") {
+        let info = ivec_new()
+        let _m = ivec_push(info, HIR_REF_FROZEN)
+        let _w = ivec_push(info, 0)
+        let _u = ivec_push(info, if contains(expr, "is_unique=(bool 1)") { 1 } else { 0 })
+        let _d = ivec_push(info, 1)
+        return info
+    }
+    if contains(expr, "is_mut=(bool 1)") {
+        let info = ivec_new()
+        let _m = ivec_push(info, HIR_REF_NONE)
+        let _w = ivec_push(info, 1)
+        let _u = ivec_push(info, if contains(expr, "is_unique=(bool 1)") { 1 } else { 0 })
+        let _d = ivec_push(info, 1)
+        return info
+    }
+    return 0
+}
+
+fn field_projection_bind_provenance(decl_scope: DeclScope, frame_scope: FrameScope, binding: i64, init: String) {
+    let info = field_projection_static_provenance_from_expr(decl_scope, frame_scope, init)
+    if info != 0 {
+        ivec_set(local_table_of(frame_scope).var_slice_path, binding, info)
+    }
+}
+
+fn field_projection_static_is_mut(decl_scope: DeclScope, frame_scope: FrameScope, expr: String) -> bool {
+    let info = field_projection_static_provenance_from_expr(decl_scope, frame_scope, expr)
+    if info == 0 { return true }
+    return ivec_get(info, 1) != 0
+}
+
+fn field_projection_static_ref_mode(decl_scope: DeclScope, frame_scope: FrameScope, expr: String) -> i64 {
+    let info = field_projection_static_provenance_from_expr(decl_scope, frame_scope, expr)
+    if info == 0 { return HIR_REF_NONE }
+    return ivec_get(info, 0)
+}
+
+fn parse_field_projection(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) -> String {
+    if peek_kind(input_scope, frame_scope) == TOK_RPAREN {
+        advance(input_scope, frame_scope)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202",
+            "`field(...)` requires a `Root.field` projection path")
+        set_last_ty(frame_scope, -1)
+        return "(void)"
+    }
+    let root_pos = cur_pos(frame_scope)
+    let root_ty = parse_primary_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+    if root_ty < 0 {
+        field_projection_skip_to_rparen(input_scope, frame_scope)
+        set_last_ty(frame_scope, -1)
+        return "(void)"
+    }
+    if !is_struct_type(decl_scope, root_ty) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, root_pos, "E0202",
+            "`field(...)` projection requires a struct root type, found " + diagnostic_type_name(input_scope, decl_scope, root_ty))
+        field_projection_skip_to_rparen(input_scope, frame_scope)
+        set_last_ty(frame_scope, -1)
+        return "(void)"
+    }
+    if peek_kind(input_scope, frame_scope) != TOK_DOT {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, cur_pos(frame_scope), "E0202",
+            "`field(...)` requires at least one `.field` segment after `" + diagnostic_type_name(input_scope, decl_scope, root_ty) + "`")
+        field_projection_skip_to_rparen(input_scope, frame_scope)
+        set_last_ty(frame_scope, -1)
+        return "(void)"
+    }
+    let hop_names = svec_new()
+    let hop_indices = ivec_new()
+    let path_buf = buf_new()
+    let idx_buf = buf_new()
+    let mut cur_ty: i64 = root_ty
+    let mut depth: i64 = 0
+    let mut all_pub: bool = true
+    let mut is_mut: bool = true
+    let mut proj_ref_mode: i64 = HIR_REF_NONE
+    let mut last_seg: String = ""
+    let mut had_error: bool = false
+    while consume_kind(input_scope, frame_scope, TOK_DOT) {
+        let seg_pos = cur_pos(frame_scope)
+        if !expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_IDENT, "a field name in `field(...)` projection") {
+            had_error = true
+            break
+        }
+        let seg = token_text(token_buffer_of(input_scope), seg_pos)
+        let step_ref = managed_ref_kind(decl_scope, cur_ty)
+        if step_ref != HIR_REF_NONE {
+            proj_ref_mode = cpa_spec_project_path_permission(proj_ref_mode, step_ref)
+            if cpa_spec_mode_is_readonly(proj_ref_mode) { is_mut = false }
+        }
+        let owner_ty = pointee_type(decl_scope, cur_ty)
+        if !is_struct_type(decl_scope, owner_ty) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, seg_pos, "E0202",
+                "cannot project field `" + seg + "` through non-struct type " + diagnostic_type_name(input_scope, decl_scope, cur_ty))
+            had_error = true
+            break
+        }
+        check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, seg_pos, owner_ty)
+        let idx = lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, owner_ty, seg)
+        if idx < 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, seg_pos, "E0201",
+                "unknown field `" + seg + "` on `" + aggregate_name(decl_scope, owner_ty) + "` in `field(...)` projection")
+            had_error = true
+            break
+        }
+        let entry = aggregate_entry(decl_scope, owner_ty)
+        let owner_decl_pos = ivec_get(entry, 0)
+        let owner_pkg = token_package(source_snapshot_of(input_scope), owner_decl_pos)
+        let use_pkg = token_package(source_snapshot_of(input_scope), seg_pos)
+        let field_pub = has_decl_flag(ivec_get(ivec_get(entry, 8), idx), 16)
+        if !same_package(source_snapshot_of(input_scope), use_pkg, owner_pkg) && !field_pub {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, seg_pos, "E0212",
+                "cannot project private field `" + seg + "` on `" + aggregate_name(decl_scope, owner_ty) + "` from package `" + svec_get(source_snapshot_of(input_scope).module_packages, owner_pkg) + "`")
+            had_error = true
+        }
+        if !same_package(source_snapshot_of(input_scope), use_pkg, owner_pkg) &&
+            struct_has_invariant(input_scope, decl_scope, owner_decl_pos) {
+            is_mut = false
+        }
+        let field_info = ivec_get(ivec_get(entry, 12), idx)
+        let member_ty = ivec_get(member_types(decl_scope, owner_ty), idx)
+        record_reference(input_scope, report_scope, request_scope, seg_pos, seg, ivec_get(field_info, 0), seg, "field", member_ty)
+        if !field_pub { all_pub = false }
+        if depth > 0 {
+            buf_push_str(path_buf, ".")
+            buf_push_str(idx_buf, ".")
+        }
+        buf_push_str(path_buf, seg)
+        buf_push_str(idx_buf, i64_text(idx))
+        let _sn = svec_push(hop_names, seg)
+        let _si = ivec_push(hop_indices, idx)
+        last_seg = seg
+        cur_ty = member_ty
+        depth += 1
+    }
+    if had_error {
+        if peek_kind(input_scope, frame_scope) != TOK_RPAREN {
+            field_projection_skip_to_rparen(input_scope, frame_scope)
+        } else {
+            advance(input_scope, frame_scope)
+        }
+        set_last_ty(frame_scope, -1)
+        return "(void)"
+    }
+    if !expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after `field(...)` projection path") {
+        set_last_ty(frame_scope, -1)
+        return "(void)"
+    }
+    let leaf_ty = cur_ty
+    let field_ty = field_projection_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, leaf_ty)
+    if field_ty < 0 {
+        set_last_ty(frame_scope, -1)
+        return "(void)"
+    }
+    let path_str = buf_as_str(path_buf)
+    let idx_str = buf_as_str(idx_buf)
+    let root_canonical = aggregate_name(decl_scope, root_ty)
+    let path_id = projection_field_path_id(root_canonical, path_str)
+    let leaf_is_unique = type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty)
+    let root_display = diagnostic_type_name(input_scope, decl_scope, root_ty)
+    let leaf_display = diagnostic_type_name(input_scope, decl_scope, leaf_ty)
+    let root_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, root_ty)
+    let leaf_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty)
+    let pair_ty = field_projection_pair_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, leaf_ty)
+    let pair_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pair_ty)
+    let pair_struct = tuple_name(decl_scope, pair_ty)
+    let getter_ty = field_projection_getter_type(decl_scope, eval_scope, pos, root_ty, leaf_ty)
+    let setter_ty = field_projection_setter_type(decl_scope, eval_scope, pos, root_ty, leaf_ty)
+    let replacer_ty = field_projection_replacer_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, leaf_ty)
+    let getter_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, getter_ty)
+    let setter_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, setter_ty)
+    let replacer_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, replacer_ty)
+    let helper_id = i64_text(root_ty) + "_" + unsigned_text(path_id)
+    let getter_fn = "$field_get." + helper_id
+    let setter_fn = "$field_set." + helper_id
+    let replacer_fn = "$field_rep." + helper_id
+    let read_chain = field_projection_kir_chain("(var $root)", hop_names, hop_indices)
+    let cur_chain = field_projection_kir_chain("(var $cur)", hop_names, hop_indices)
+    field_projection_emit_helper_once(emit_scope, "FN " + getter_fn + " ",
+        "FN " + getter_fn + " " + leaf_kir + " $root:" + root_kir + "\nRET " + read_chain + "\nENDFN")
+    let set_body = if is_mut {
+        "LET $cur " + root_kir + " (var $root)\nSET " + cur_chain + " (var $val)\nRET (var $cur)\nENDFN"
+    } else {
+        "RET (var $root)\nENDFN"
+    }
+    field_projection_emit_helper_once(emit_scope, "FN " + setter_fn + " ",
+        "FN " + setter_fn + " " + root_kir + " $root:" + root_kir + " $val:" + leaf_kir + "\n" + set_body)
+    let rep_body = if is_mut {
+        "LET $cur " + root_kir + " (var $root)\nLET $old " + leaf_kir + " " + cur_chain + "\nSET " + cur_chain + " (var $val)\nRET (struct " + pair_struct + " _0=(var $cur) _1=(var $old))\nENDFN"
+    } else {
+        "LET $old " + leaf_kir + " " + read_chain + "\nRET (struct " + pair_struct + " _0=(var $root) _1=(var $old))\nENDFN"
+    }
+    field_projection_emit_helper_once(emit_scope, "FN " + replacer_fn + " ",
+        "FN " + replacer_fn + " " + pair_kir + " $root:" + root_kir + " $val:" + leaf_kir + "\n" + rep_body)
+    let struct_name = aggregate_name(decl_scope, field_ty)
+    let rendered = "(struct " + struct_name +
+        " path_id=(scalar u64 " + unsigned_text(path_id) + ")" +
+        " path=" + kir_string(path_str) +
+        " field_name=" + kir_string(last_seg) +
+        " root_type=" + kir_string(root_display) +
+        " leaf_type=" + kir_string(leaf_display) +
+        " index_chain=" + kir_string(idx_str) +
+        " depth=(int " + i64_text(depth) + ")" +
+        " is_pub=(bool " + (if all_pub { "1" } else { "0" }) + ")" +
+        " is_mut=(bool " + (if is_mut { "1" } else { "0" }) + ")" +
+        " is_unique=(bool " + (if leaf_is_unique { "1" } else { "0" }) + ")" +
+        " $getter=(CLOSURE " + getter_kir + " " + getter_fn + ")" +
+        " $setter=(CLOSURE " + setter_kir + " " + setter_fn + ")" +
+        " $replacer=(CLOSURE " + replacer_kir + " " + replacer_fn + "))"
+    set_last_ty(frame_scope, field_ty)
+    return rendered
+}
+
+struct FieldProjMutTarget {
+    place: String,
+    binding: i64,
+    root_mode: i64,
+    writable: bool,
+    ok: bool,
+}
+
+fn field_projection_parse_mut_root(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, root_ty: i64, method: String) -> FieldProjMutTarget {
+    if body_frame_of(frame_scope).guard_depth > 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845",
+            "match guard cannot mutate a binding via `Field." + method + "`")
+    }
+    let has_mut = consume_kw(input_scope, frame_scope, "mut")
+    let root_pos = cur_pos(frame_scope)
+    if !has_mut {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, root_pos, "E0203",
+            "`Field." + method + "` requires a mutable root argument (`mut root`)")
+        let _ignored = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_ty)
+        return FieldProjMutTarget { place: "(void)", binding: -1, root_mode: HIR_REF_NONE, writable: false, ok: false }
+    }
+    if peek_kind(input_scope, frame_scope) != TOK_IDENT {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, root_pos, "E0203",
+            "`Field." + method + "` requires a mutable variable or field place")
+        let _ignored = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_ty)
+        return FieldProjMutTarget { place: "(void)", binding: -1, root_mode: HIR_REF_NONE, writable: false, ok: false }
+    }
+    let name = peek_text(input_scope, frame_scope)
+    advance(input_scope, frame_scope)
+    let id = lookup_var(decl_scope, frame_scope, name)
+    if id < 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, root_pos, "E0201", "undefined variable `" + name + "`")
+        return FieldProjMutTarget { place: "(void)", binding: -1, root_mode: HIR_REF_NONE, writable: false, ok: false }
+    }
+    check_string_write(input_scope, frame_scope, report_scope, request_scope, id, root_pos)
+    check_capture_write(input_scope, frame_scope, report_scope, request_scope, root_pos, id)
+    flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, 1, root_pos)
+    domain_read(frame_scope, id, root_pos)
+    let mut place = var_kir_value(frame_scope, id)
+    set_modal_binding_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_pos, id)
+    let mut writable = var_mutable(local_table_of(frame_scope), id)
+    let mut read_only_ref = HIR_REF_NONE
+    let mut root_mode = projection_capability(decl_scope, frame_scope, get_last_ty(body_frame_of(frame_scope)))
+    if cpa_spec_mode_is_readonly(root_mode) { read_only_ref = root_mode }
+    else if root_mode == HIR_REF_MUT { writable = true }
+    while consume_kind(input_scope, frame_scope, TOK_DOT) {
+        let base_ty = get_last_ty(body_frame_of(frame_scope))
+        let qualifier = projection_capability(decl_scope, frame_scope, base_ty)
+        if qualifier != HIR_REF_NONE {
+            root_mode = cpa_spec_project_path_permission(root_mode, qualifier)
+            if qualifier == HIR_REF_MUT && read_only_ref == HIR_REF_NONE { writable = true }
+            if cpa_spec_mode_is_readonly(qualifier) && read_only_ref != HIR_REF_TEMP_RO { read_only_ref = qualifier }
+        }
+        place = parse_field(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, place)
+    }
+    let place_ty = get_last_ty(body_frame_of(frame_scope))
+    if read_only_ref == HIR_REF_TEMP_RO {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0903", "cannot mutate through a temporarily downgraded reference")
+        return FieldProjMutTarget { place: place, binding: id, root_mode: read_only_ref, writable: false, ok: false }
+    }
+    if read_only_ref == HIR_REF_FROZEN {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0902", "cannot mutate through `ref frozen`")
+        return FieldProjMutTarget { place: place, binding: id, root_mode: read_only_ref, writable: false, ok: false }
+    }
+    if read_only_ref == HIR_REF_ANY {
+        let code = if modal_package(input_scope, pos) { "E0902" } else { "E0706" }
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, code, "cannot mutate through a shared-read `ref`")
+        return FieldProjMutTarget { place: place, binding: id, root_mode: read_only_ref, writable: false, ok: false }
+    }
+    if !writable {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, root_pos, "E0203",
+            "cannot mutate immutable binding `" + name + "` via `Field." + method + "` — declare `let mut " + name + "` or mark the parameter `mut " + name + "`")
+        return FieldProjMutTarget { place: place, binding: id, root_mode: root_mode, writable: false, ok: false }
+    }
+    let ok = require_type(input_scope, decl_scope, frame_scope, report_scope, request_scope, root_pos, root_ty, place_ty, "`Field." + method + "` root")
+    return FieldProjMutTarget { place: place, binding: id, root_mode: root_mode, writable: writable, ok: ok }
+}
+
+fn parse_field_projection_method(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, field_ty: i64, receiver: String, name: String) -> String {
+    let root_ty = field_projection_root(decl_scope, field_ty)
+    let leaf_ty = field_projection_leaf(decl_scope, field_ty)
+    if root_ty < 0 || leaf_ty < 0 { return "" }
+    if contract_table_of(decl_scope).contract_context != 0 {
+        let _allowed = hir_contract_check_field_projection(input_scope, frame_scope, report_scope, request_scope, pos, name)
+    }
+    if str_eq(name, "get") {
+        let root_pos = cur_pos(frame_scope)
+        let raw_root = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_ty)
+        let actual_root_ty = get_last_ty(body_frame_of(frame_scope))
+        let root_view = projection_capability(decl_scope, frame_scope, actual_root_ty)
+        let root_val = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_pos, root_ty, raw_root, "`Field.get` root")
+        let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after `Field.get` argument")
+        flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_pos, root_val, root_ty, 1)
+        let leaf_is_unique = type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty)
+        if !cpa_own_allow_projected_get(CPA_OWN_LIVE, leaf_is_unique) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713",
+                "cannot copy `@unique` leaf field `" + diagnostic_type_name(input_scope, decl_scope, leaf_ty) + "` via `Field.get`; use `Field.read` to borrow or `Field.replace` to transfer ownership")
+            set_last_ty(frame_scope, leaf_ty)
+            return "(void)"
+        }
+        let proj_mode = field_projection_static_ref_mode(decl_scope, frame_scope, receiver)
+        let combined_view = cpa_spec_project_path_permission(root_view, proj_mode)
+        let f_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty, receiver)
+        let call = "(INVOKE_NOSUSPEND (field " + f_tmp + " $getter " + i64_text(FIELD_PROJ_GETTER) + ") " + root_val + ")"
+        set_modal_projection(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, leaf_ty, combined_view, continues_projection(input_scope, frame_scope))
+        let copied_scalar = leaf_ty >= 0 && leaf_ty < first_aggregate_type() && leaf_ty != TY_STRING
+        hir_frontend_field_projection_read(frame_scope, root_val, call, pos, leaf_ty, copied_scalar)
+        let origin = placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, root_ty, root_val)
+        if origin != 0 { remember_placement_origin(frame_scope, call, origin) }
+        remember_island_value(frame_scope, call, island_value_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, root_ty, root_val))
+        return call
+    }
+    if str_eq(name, "set") {
+        let target = field_projection_parse_mut_root(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, "set")
+        let _comma = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_COMMA, "`,` after `Field.set` root")
+        let val_pos = cur_pos(frame_scope)
+        let raw_val = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, leaf_ty)
+        let val = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, val_pos, leaf_ty, raw_val, "`Field.set` value")
+        let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after `Field.set` value")
+        flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, val_pos, val, leaf_ty, 8)
+        let proj_is_mut = field_projection_static_is_mut(decl_scope, frame_scope, receiver)
+        let proj_mode = field_projection_static_ref_mode(decl_scope, frame_scope, receiver)
+        if !cpa_spec_allow_projected_write(target.root_mode, target.writable, proj_mode, proj_is_mut) {
+            if target.ok {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0902",
+                    "cannot mutate through read-only `Field` projection")
+            }
+            set_last_ty(frame_scope, TY_VOID)
+            return "(void)"
+        }
+        let obligation = linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty)
+        if obligation == FLOW_LINEAR || (obligation == FLOW_AFFINE && requires_manual_consumption(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty)) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0709",
+                "cannot overwrite a live manual `@unique` resource via `Field.set`; use `Field.replace` to recover the previous owner")
+            set_last_ty(frame_scope, TY_VOID)
+            return "(void)"
+        }
+        if !target.ok {
+            set_last_ty(frame_scope, TY_VOID)
+            return "(void)"
+        }
+        let f_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty, receiver)
+        let val_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty, val)
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr",
+            " (ASSERT (field " + f_tmp + " is_mut " + i64_text(FIELD_PROJ_IS_MUT) + ") (str \"cannot mutate through read-only Field projection\"))")
+        if obligation == FLOW_AFFINE || obligation == FLOW_UNIQUE_RESULT {
+            let pair_ty = field_projection_pair_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, leaf_ty)
+            let pair_call = "(INVOKE_NOSUSPEND (field " + f_tmp + " $replacer " + i64_text(FIELD_PROJ_REPLACER) + ") " + target.place + " " + val_tmp + ")"
+            let pair_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pair_ty, pair_call)
+            emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "SET", "set",
+                " " + target.place + " (field " + pair_tmp + " _0 0)")
+            emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr",
+                " " + drop_in_place(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, leaf_ty, "(field " + pair_tmp + " _1 1)"))
+        } else {
+            let updated = "(INVOKE_NOSUSPEND (field " + f_tmp + " $setter " + i64_text(FIELD_PROJ_SETTER) + ") " + target.place + " " + val_tmp + ")"
+            emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "SET", "set",
+                " " + target.place + " " + updated)
+        }
+        if target.binding >= 0 {
+            let placement = placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty, val)
+            assign_placement_origin(input_scope, frame_scope, report_scope, request_scope, val_pos, target.binding, placement)
+        }
+        set_last_ty(frame_scope, TY_VOID)
+        return "(void)"
+    }
+    if str_eq(name, "with") {
+        let root_pos = cur_pos(frame_scope)
+        let raw_root = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_ty)
+        let root_val = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_pos, root_ty, raw_root, "`Field.with` root")
+        let _comma = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_COMMA, "`,` after `Field.with` root")
+        let val_pos = cur_pos(frame_scope)
+        let raw_val = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, leaf_ty)
+        let val = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, val_pos, leaf_ty, raw_val, "`Field.with` value")
+        let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after `Field.with` value")
+        flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_pos, root_val, root_ty, 8)
+        flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, val_pos, val, leaf_ty, 8)
+        let proj_is_mut = field_projection_static_is_mut(decl_scope, frame_scope, receiver)
+        let proj_mode = field_projection_static_ref_mode(decl_scope, frame_scope, receiver)
+        if !proj_is_mut || cpa_spec_mode_is_readonly(proj_mode) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0902",
+                "cannot update through read-only `Field` projection")
+            set_last_ty(frame_scope, root_ty)
+            return root_val
+        }
+        let obligation = linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty)
+        if obligation == FLOW_LINEAR || (obligation == FLOW_AFFINE && requires_manual_consumption(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty)) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0709",
+                "cannot overwrite a live manual `@unique` resource via `Field.with`; use `Field.replace` to recover the previous owner")
+            set_last_ty(frame_scope, root_ty)
+            return root_val
+        }
+        let f_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty, receiver)
+        let root_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, root_ty, root_val)
+        let val_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty, val)
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr",
+            " (ASSERT (field " + f_tmp + " is_mut " + i64_text(FIELD_PROJ_IS_MUT) + ") (str \"cannot update through read-only Field projection\"))")
+        if obligation == FLOW_AFFINE || obligation == FLOW_UNIQUE_RESULT {
+            let pair_ty = field_projection_pair_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, leaf_ty)
+            let pair_call = "(INVOKE_NOSUSPEND (field " + f_tmp + " $replacer " + i64_text(FIELD_PROJ_REPLACER) + ") " + root_tmp + " " + val_tmp + ")"
+            let pair_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pair_ty, pair_call)
+            emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr",
+                " " + drop_in_place(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, leaf_ty, "(field " + pair_tmp + " _1 1)"))
+            set_last_ty(frame_scope, root_ty)
+            return "(field " + pair_tmp + " _0 0)"
+        }
+        set_last_ty(frame_scope, root_ty)
+        return "(INVOKE_NOSUSPEND (field " + f_tmp + " $setter " + i64_text(FIELD_PROJ_SETTER) + ") " + root_tmp + " " + val_tmp + ")"
+    }
+    if str_eq(name, "replace") {
+        let target = field_projection_parse_mut_root(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, "replace")
+        let _comma = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_COMMA, "`,` after `Field.replace` root")
+        let val_pos = cur_pos(frame_scope)
+        let raw_val = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, leaf_ty)
+        let val = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, val_pos, leaf_ty, raw_val, "`Field.replace` value")
+        let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after `Field.replace` value")
+        flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, val_pos, val, leaf_ty, 8)
+        let proj_is_mut = field_projection_static_is_mut(decl_scope, frame_scope, receiver)
+        let proj_mode = field_projection_static_ref_mode(decl_scope, frame_scope, receiver)
+        if !cpa_spec_allow_projected_write(target.root_mode, target.writable, proj_mode, proj_is_mut) {
+            if target.ok {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0902",
+                    "cannot replace through read-only `Field` projection")
+            }
+            set_last_ty(frame_scope, leaf_ty)
+            return "(void)"
+        }
+        if !target.ok {
+            set_last_ty(frame_scope, leaf_ty)
+            return "(void)"
+        }
+        let f_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty, receiver)
+        let val_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty, val)
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr",
+            " (ASSERT (field " + f_tmp + " is_mut " + i64_text(FIELD_PROJ_IS_MUT) + ") (str \"cannot replace through read-only Field projection\"))")
+        let pair_ty = field_projection_pair_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, leaf_ty)
+        let pair_call = "(INVOKE_NOSUSPEND (field " + f_tmp + " $replacer " + i64_text(FIELD_PROJ_REPLACER) + ") " + target.place + " " + val_tmp + ")"
+        let pair_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pair_ty, pair_call)
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "SET", "set",
+            " " + target.place + " (field " + pair_tmp + " _0 0)")
+        if target.binding >= 0 {
+            let placement = placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty, val)
+            assign_placement_origin(input_scope, frame_scope, report_scope, request_scope, val_pos, target.binding, placement)
+        }
+        set_last_ty(frame_scope, leaf_ty)
+        return "(field " + pair_tmp + " _1 1)"
+    }
+    if str_eq(name, "read") || str_eq(name, "borrow") {
+        let root_pos = cur_pos(frame_scope)
+        let raw_root = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_ty)
+        let root_val = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_pos, root_ty, raw_root, "`Field." + name + "` root")
+        let _comma = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_COMMA, "`,` after `Field." + name + "` root")
+        let previous_reads = loan_facts_of(frame_scope).string_loans
+        let root_use = callback_parameter_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, root_pos, root_val, root_ty)
+        if root_use != 1 {
+            let root_owner = operand_binding(frame_scope, root_val, true)
+            if root_owner >= 0 {
+                record_slice_loan(input_scope, frame_scope, report_scope, request_scope, root_owner, root_pos, CALLBACK_ARGUMENT_LOAN)
+            }
+        }
+        flow_value_use(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, root_pos, root_val, root_ty, 1)
+        let cb_params = ivec_new()
+        let _p0 = ivec_push(cb_params, leaf_ty)
+        let expected_cb = function_type(decl_scope, eval_scope, pos, cb_params, TY_VOID, SCOPED_MUT_INFER_RETURN)
+        let cb_pos = cur_pos(frame_scope)
+        let cb_expr = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, expected_cb)
+        let cb_ty = get_last_ty(body_frame_of(frame_scope))
+        finish_callback_arguments(frame_scope, previous_reads)
+        let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after `Field." + name + "` callback")
+        let cb_kind = aggregate_kind(decl_scope, cb_ty)
+        if cb_kind != AGG_FN && cb_kind != AGG_CLOSURE {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, cb_pos, "E0202",
+                "`Field." + name + "` requires a callback function taking `" + diagnostic_type_name(input_scope, decl_scope, leaf_ty) + "`")
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        let sig_ty = if cb_kind == AGG_CLOSURE { type_component(decl_scope, cb_ty, 0) } else { cb_ty }
+        let sig_parts = member_types(decl_scope, sig_ty)
+        if ivec_len(sig_parts) != 3 || !assignable(decl_scope, ivec_get(sig_parts, 2), leaf_ty) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, cb_pos, "E0202",
+                "`Field." + name + "` callback must take one parameter of type `" + diagnostic_type_name(input_scope, decl_scope, leaf_ty) + "`")
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        let target_fn = effect_callable(frame_scope, cb_expr)
+        if target_fn > 0 {
+            let fn_id = target_fn - 1
+            if ivec_get(ivec_get(decl_table_of(decl_scope).fn_moves, fn_id), 0) != 0 {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, cb_pos, "E0713",
+                    "`Field." + name + "` borrows the leaf and cannot pass it to a consuming `move` callback")
+            }
+            if ivec_get(ivec_get(decl_table_of(decl_scope).fn_param_mut, fn_id), 0) != 0 {
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, cb_pos, "E0203",
+                    "`Field." + name + "` provides read-only borrow access and cannot pass the leaf to a `mut` callback")
+            }
+        }
+        let ret_ty = ivec_get(sig_parts, 0)
+        if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty) &&
+            ret_ty == leaf_ty && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret_ty) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, cb_pos, "E0713",
+                "`Field." + name + "` callback cannot move or alias a borrowed `@unique` leaf out of its owner")
+        }
+        let effects = function_effects(decl_scope, sig_ty)
+        check_dispatch_suspend(input_scope, frame_scope, report_scope, request_scope, pos, "Field." + name, effects, false)
+        check_indirect_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, "Field." + name, cb_expr, effects)
+        let f_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty, receiver)
+        let leaf_call = "(INVOKE_NOSUSPEND (field " + f_tmp + " $getter " + i64_text(FIELD_PROJ_GETTER) + ") " + root_val + ")"
+        let leaf_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty, leaf_call)
+        set_last_ty(frame_scope, ret_ty)
+        if cb_kind == AGG_CLOSURE {
+            let env_tmp = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, cb_ty, cb_expr)
+            let closure_types = member_types(decl_scope, cb_ty)
+            let fn_name = closure_function_name(type_component(decl_scope, cb_ty, 1))
+            let call_buf = buf_new()
+            buf_push_str(call_buf, "(call " + fn_name)
+            let mut ci: i64 = 2
+            while ci < ivec_len(closure_types) {
+                let idx_text = i64_text(ci - 2)
+                buf_push_str(call_buf, " (field " + env_tmp + " capture" + idx_text + " " + idx_text + ")")
+                ci += 1
+            }
+            buf_push_str(call_buf, " " + leaf_tmp + ")")
+            return buf_as_str(call_buf)
+        }
+        let op = if has_decl_flag(effects, 1) { "INVOKE_NOSUSPEND" } else { "INVOKE" }
+        return "(" + op + " " + cb_expr + " " + leaf_tmp + ")"
+    }
+    if str_eq(name, "compose") {
+        let other_pos = cur_pos(frame_scope)
+        let other_expr = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, -1)
+        let other_ty = get_last_ty(body_frame_of(frame_scope))
+        let _close = expect_kind(input_scope, frame_scope, report_scope, request_scope, TOK_RPAREN, "`)` after `Field.compose` argument")
+        if !is_field_projection_type(decl_scope, other_ty) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, other_pos, "E0202",
+                "`Field.compose` requires another `Field` projection, found " + diagnostic_type_name(input_scope, decl_scope, other_ty))
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        let mid_ty = field_projection_root(decl_scope, other_ty)
+        let subleaf_ty = field_projection_leaf(decl_scope, other_ty)
+        if mid_ty != leaf_ty {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, other_pos, "E0202",
+                "`Field.compose` type mismatch: outer leaf is `" + diagnostic_type_name(input_scope, decl_scope, leaf_ty) +
+                "`, but inner root is `" + diagnostic_type_name(input_scope, decl_scope, mid_ty) + "`")
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        let composed_ty = field_projection_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, subleaf_ty)
+        if composed_ty < 0 {
+            set_last_ty(frame_scope, -1)
+            return "(void)"
+        }
+        let outer_mode = field_projection_static_ref_mode(decl_scope, frame_scope, receiver)
+        let inner_mode = field_projection_static_ref_mode(decl_scope, frame_scope, other_expr)
+        let outer_mut = field_projection_static_is_mut(decl_scope, frame_scope, receiver)
+        let inner_mut = field_projection_static_is_mut(decl_scope, frame_scope, other_expr)
+        let composed_mode = cpa_spec_compose_projection_mode(outer_mode, inner_mode)
+        let static_composed_mut = outer_mut && inner_mut && !cpa_spec_mode_is_readonly(composed_mode)
+        let _verified = hir_frontend_verify_field_projection_composition(
+            input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos,
+            root_ty, leaf_ty, mid_ty, subleaf_ty, 0, 0, "outer", "inner", 1, 1, true, true,
+            outer_mut, inner_mut, outer_mode, inner_mode)
+        check_no_alloc(input_scope, frame_scope, report_scope, request_scope, pos, "compose Field projections")
+        field_projection_ensure_path_extend_helper(emit_scope)
+        let f1 = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty, receiver)
+        let f2 = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, other_ty, other_expr)
+        let root_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, root_ty)
+        let mid_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, leaf_ty)
+        let sub_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, subleaf_ty)
+        let g1_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_projection_getter_type(decl_scope, eval_scope, pos, root_ty, leaf_ty))
+        let s1_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_projection_setter_type(decl_scope, eval_scope, pos, root_ty, leaf_ty))
+        let g2_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_projection_getter_type(decl_scope, eval_scope, pos, leaf_ty, subleaf_ty))
+        let s2_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_projection_setter_type(decl_scope, eval_scope, pos, leaf_ty, subleaf_ty))
+        let r2_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_projection_replacer_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, leaf_ty, subleaf_ty))
+        let bc_pair_ty = field_projection_pair_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, leaf_ty, subleaf_ty)
+        let bc_pair_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, bc_pair_ty)
+        let ac_pair_ty = field_projection_pair_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, subleaf_ty)
+        let ac_pair_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ac_pair_ty)
+        let ac_pair_struct = tuple_name(decl_scope, ac_pair_ty)
+        let gc_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_projection_getter_type(decl_scope, eval_scope, pos, root_ty, subleaf_ty))
+        let sc_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_projection_setter_type(decl_scope, eval_scope, pos, root_ty, subleaf_ty))
+        let rc_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_projection_replacer_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, root_ty, subleaf_ty))
+        let comp_id = i64_text(root_ty) + "_" + i64_text(leaf_ty) + "_" + i64_text(subleaf_ty)
+        let get_env = "$field_comp_get_env." + comp_id
+        let set_env = "$field_comp_set_env." + comp_id
+        let rep_env = "$field_comp_rep_env." + comp_id
+        let get_fn = "$field_comp_get." + comp_id
+        let set_fn = "$field_comp_set." + comp_id
+        let rep_fn = "$field_comp_rep." + comp_id
+        field_projection_emit_struct_once(emit_scope, "STRUCT " + get_env + " ",
+            "STRUCT " + get_env + " capture0:" + g1_kir + " capture1:" + g2_kir)
+        field_projection_emit_struct_once(emit_scope, "STRUCT " + set_env + " ",
+            "STRUCT " + set_env + " capture0:" + g1_kir + " capture1:" + s1_kir + " capture2:" + s2_kir)
+        field_projection_emit_struct_once(emit_scope, "STRUCT " + rep_env + " ",
+            "STRUCT " + rep_env + " capture0:" + g1_kir + " capture1:" + s1_kir + " capture2:" + r2_kir)
+        field_projection_emit_helper_once(emit_scope, "FN " + get_fn + " ",
+            "FN " + get_fn + " " + sub_kir + " $environment:ref:struct:" + get_env + " $root:" + root_kir + "\n" +
+            "LET $g1 " + g1_kir + " (field (var $environment) capture0 0)\n" +
+            "LET $g2 " + g2_kir + " (field (var $environment) capture1 1)\n" +
+            "LET $mid " + mid_kir + " (INVOKE_NOSUSPEND (var $g1) (var $root))\n" +
+            "RET (INVOKE_NOSUSPEND (var $g2) (var $mid))\nENDFN")
+        field_projection_emit_helper_once(emit_scope, "FN " + set_fn + " ",
+            "FN " + set_fn + " " + root_kir + " $environment:ref:struct:" + set_env + " $root:" + root_kir + " $val:" + sub_kir + "\n" +
+            "LET $g1 " + g1_kir + " (field (var $environment) capture0 0)\n" +
+            "LET $s1 " + s1_kir + " (field (var $environment) capture1 1)\n" +
+            "LET $s2 " + s2_kir + " (field (var $environment) capture2 2)\n" +
+            "LET $mid " + mid_kir + " (INVOKE_NOSUSPEND (var $g1) (var $root))\n" +
+            "LET $mid2 " + mid_kir + " (INVOKE_NOSUSPEND (var $s2) (var $mid) (var $val))\n" +
+            "RET (INVOKE_NOSUSPEND (var $s1) (var $root) (var $mid2))\nENDFN")
+        field_projection_emit_helper_once(emit_scope, "FN " + rep_fn + " ",
+            "FN " + rep_fn + " " + ac_pair_kir + " $environment:ref:struct:" + rep_env + " $root:" + root_kir + " $val:" + sub_kir + "\n" +
+            "LET $g1 " + g1_kir + " (field (var $environment) capture0 0)\n" +
+            "LET $s1 " + s1_kir + " (field (var $environment) capture1 1)\n" +
+            "LET $r2 " + r2_kir + " (field (var $environment) capture2 2)\n" +
+            "LET $mid " + mid_kir + " (INVOKE_NOSUSPEND (var $g1) (var $root))\n" +
+            "LET $res " + bc_pair_kir + " (INVOKE_NOSUSPEND (var $r2) (var $mid) (var $val))\n" +
+            "LET $mid2 " + mid_kir + " (field (var $res) _0 0)\n" +
+            "LET $old " + sub_kir + " (field (var $res) _1 1)\n" +
+            "LET $root2 " + root_kir + " (INVOKE_NOSUSPEND (var $s1) (var $root) (var $mid2))\n" +
+            "RET (struct " + ac_pair_struct + " _0=(var $root2) _1=(var $old))\nENDFN")
+        let path_parts = svec_new()
+        let _pp0 = svec_push(path_parts, "(field " + f1 + " path " + i64_text(FIELD_PROJ_PATH) + ")")
+        let _pp1 = svec_push(path_parts, "(str \".\")")
+        let _pp2 = svec_push(path_parts, "(field " + f2 + " path " + i64_text(FIELD_PROJ_PATH) + ")")
+        let composed_path = string_concat_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, path_parts)
+        let idx_parts = svec_new()
+        let _ip0 = svec_push(idx_parts, "(field " + f1 + " index_chain " + i64_text(FIELD_PROJ_INDEX_CHAIN) + ")")
+        let _ip1 = svec_push(idx_parts, "(str \".\")")
+        let _ip2 = svec_push(idx_parts, "(field " + f2 + " index_chain " + i64_text(FIELD_PROJ_INDEX_CHAIN) + ")")
+        let composed_idx = string_concat_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, idx_parts)
+        let composed_mut_expr = if !static_composed_mut {
+            "(bool 0)"
+        } else {
+            "(bin && (field " + f1 + " is_mut " + i64_text(FIELD_PROJ_IS_MUT) + ") (field " + f2 + " is_mut " + i64_text(FIELD_PROJ_IS_MUT) + "))"
+        }
+        let sub_is_unique = type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, subleaf_ty)
+        let struct_name = aggregate_name(decl_scope, composed_ty)
+        let rendered = "(struct " + struct_name +
+            " path_id=(call $field_path_extend (field " + f1 + " path_id " + i64_text(FIELD_PROJ_PATH_ID) + ") (field " + f2 + " path " + i64_text(FIELD_PROJ_PATH) + "))" +
+            " path=" + composed_path +
+            " field_name=(field " + f2 + " field_name " + i64_text(FIELD_PROJ_FIELD_NAME) + ")" +
+            " root_type=(field " + f1 + " root_type " + i64_text(FIELD_PROJ_ROOT_TYPE) + ")" +
+            " leaf_type=(field " + f2 + " leaf_type " + i64_text(FIELD_PROJ_LEAF_TYPE) + ")" +
+            " index_chain=" + composed_idx +
+            " depth=(bin + (field " + f1 + " depth " + i64_text(FIELD_PROJ_DEPTH) + ") (field " + f2 + " depth " + i64_text(FIELD_PROJ_DEPTH) + "))" +
+            " is_pub=(bin && (field " + f1 + " is_pub " + i64_text(FIELD_PROJ_IS_PUB) + ") (field " + f2 + " is_pub " + i64_text(FIELD_PROJ_IS_PUB) + "))" +
+            " is_mut=" + composed_mut_expr +
+            " is_unique=(bool " + (if sub_is_unique { "1" } else { "0" }) + ")" +
+            " $getter=(CLOSURE " + gc_kir + " " + get_fn + " (new (struct " + get_env + " capture0=(field " + f1 + " $getter " + i64_text(FIELD_PROJ_GETTER) + ") capture1=(field " + f2 + " $getter " + i64_text(FIELD_PROJ_GETTER) + "))))" +
+            " $setter=(CLOSURE " + sc_kir + " " + set_fn + " (new (struct " + set_env + " capture0=(field " + f1 + " $getter " + i64_text(FIELD_PROJ_GETTER) + ") capture1=(field " + f1 + " $setter " + i64_text(FIELD_PROJ_SETTER) + ") capture2=(field " + f2 + " $setter " + i64_text(FIELD_PROJ_SETTER) + "))))" +
+            " $replacer=(CLOSURE " + rc_kir + " " + rep_fn + " (new (struct " + rep_env + " capture0=(field " + f1 + " $getter " + i64_text(FIELD_PROJ_GETTER) + ") capture1=(field " + f1 + " $setter " + i64_text(FIELD_PROJ_SETTER) + ") capture2=(field " + f2 + " $replacer " + i64_text(FIELD_PROJ_REPLACER) + ")))))"
+        set_last_ty(frame_scope, composed_ty)
+        return rendered
+    }
+    return ""
 }
