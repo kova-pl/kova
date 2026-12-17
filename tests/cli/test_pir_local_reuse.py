@@ -85,7 +85,45 @@ fn check_bindings() -> Result[void, String] {
     return Ok(void)
 }
 
+fn check_cgu_members() -> Result[void, String] {
+    let module = try lkp_parse_kir("KIR 2\nEXT ignored void\n" +
+        "FN helper i64\nRET (int 1)\nENDFN\nFN main i64\nRET (call helper)\nENDFN\n")
+    defer lkp_free_module(module)
+    let mut helper = module.functions.index_get(1)
+    helper.pir_invalidated = true
+    let _stored = module.functions.set(1, helper)
+    let mut config = LkpCguOptions { mode: "consistent-hash", fingerprint: "target", line_tables: true }
+    let full = lkp_partition_cgus(module, 8, config)
+    defer lkp_free_shards(full)
+    config.definitions_only = true
+    let native = lkp_partition_cgus(module, 8, config)
+    defer lkp_free_shards(native)
+    if full.len() != 8 || native.len() != 8 { return Err("bucket count") }
+    let mut total = 0
+    let mut invalidated = 0
+    for i in 0..8 {
+        let expected = full.index_get(i)
+        let actual = native.index_get(i)
+        if expected.key_source != actual.key_source || expected.key != actual.key ||
+            expected.invalidated != actual.invalidated { return Err("shard key changed") }
+        if actual.invalidated { invalidated += 1 }
+        let mut position = 0
+        for entry in expected.symbols {
+            if entry.declaration { continue }
+            let symbol = actual.symbols.index_get(position)
+            if symbol.declaration || entry.function_id != symbol.function_id ||
+                entry.symbol != symbol.symbol { return Err("definition order changed") }
+            position += 1
+        }
+        if position != actual.symbols.len() { return Err("extra shard symbol") }
+        total += position
+    }
+    if total != 2 || invalidated != 1 { return Err("shard membership") }
+    return Ok(void)
+}
+
 fn check() -> Result[i64, String] {
+    try check_cgu_members()
     try check_bindings()
     // Two valid bodies already occupy more than one hash budget.
     let start = 2 * (PIR_MAX_HASH_BYTES - 1)

@@ -550,6 +550,9 @@ pub struct LkpPattern {
 }
 
 pub struct LkpCguOptions {
+    // Native lowering selects definitions only. Keep full cross-shard symbol
+    // metadata available to partition inspectors and standalone consumers.
+    pub definitions_only: bool = false,
     pub shared_library: bool = false,
     pub optimize: bool = false,
     pub keep_object: bool = false,
@@ -794,7 +797,7 @@ fn lkp_cgu_add_owner(module: LkpModule, contracts: DomainSet[String], kind: Stri
     }
 }
 
-fn lkp_cgu_projected_declarations(module: LkpModule, assigned: DomainVec[i64], index: i64,
+fn lkp_cgu_projected_declarations(module: LkpModule, assigned: DomainVec[i64], index: i64, members: DomainVec[i64],
                                   names: DomainMap[String, i64], globals: DomainVec[LkpCguDeclaration]) -> String {
     let referenced = DomainSet[String].create()
     let contracts = DomainSet[String].create()
@@ -806,8 +809,7 @@ fn lkp_cgu_projected_declarations(module: LkpModule, assigned: DomainVec[i64], i
     defer visited_types.drop()
     defer type_names.drop()
     defer declarations.drop()
-    for i in 0..module.functions.len() {
-        if assigned.index_get(i) != index { continue }
+    for i in members {
         let f = module.functions.index_get(i)
         let _defined = referenced.insert(f.signature.name)
         for j in f.instruction_start..f.instruction_end {
@@ -898,10 +900,12 @@ fn lkp_cgu_globals(text: String, names: DomainMap[String, i64]) -> DomainVec[Lkp
     return rows
 }
 
-fn lkp_cgu_symbols(module: LkpModule, assigned: DomainVec[i64], index: i64, count: i64, options: LkpCguOptions) -> DomainVec[LkpShardSymbol] {
-    let symbols = DomainVec[LkpShardSymbol].new()
-    let mut i = 0
-    while i < module.functions.len() {
+fn lkp_cgu_symbols(module: LkpModule, assigned: DomainVec[i64], index: i64, count: i64,
+                   members: DomainVec[i64], options: LkpCguOptions) -> DomainVec[LkpShardSymbol] {
+    let size = if options.definitions_only { members.len() } else { module.functions.len() }
+    let symbols = DomainVec[LkpShardSymbol].with_capacity(size)
+    for position in 0..size {
+        let i = if options.definitions_only { members.index_get(position) } else { position }
         let f = module.functions.index_get(i)
         let name = f.signature.name
         let defined = assigned.index_get(i) == index
@@ -919,12 +923,11 @@ fn lkp_cgu_symbols(module: LkpModule, assigned: DomainVec[i64], index: i64, coun
                 export_symbol: export, visibility: visibility,
             })
         }
-        i += 1
     }
     return symbols
 }
 
-fn lkp_cgu_key_source(module: LkpModule, assigned: DomainVec[i64], index: i64, identity: String,
+fn lkp_cgu_key_source(module: LkpModule, members: DomainVec[i64], identity: String,
                       declarations: String, options: LkpCguOptions, projected: bool) -> String {
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
@@ -933,39 +936,35 @@ fn lkp_cgu_key_source(module: LkpModule, assigned: DomainVec[i64], index: i64, i
         keel_buf_push_str(buffer, "package=" + module.package_name + "\n")
         keel_buf_push_str(buffer, declarations)
     }
-    let mut i = 0
-    while i < module.functions.len() {
-        if assigned.index_get(i) == index {
-            let f = module.functions.index_get(i)
-            if f.pir_cache_key != "" {
-                unsafe { keel_buf_push_str(buffer, "pir " + f.signature.name + " " + f.pir_cache_key + "\n") }
-            } else if f.source != "" {
-                unsafe { keel_buf_push_str(buffer, "function " + f.signature.name + "\n") }
-                let source = if projected { lkp_cgu_local_temporaries(f.source) } else { f.source }
-                if options.release_nonlto { unsafe { keel_buf_push_str(buffer, source) } }
-                else { lkp_normalize(source, buffer) }
-                unsafe { keel_buf_push_byte(buffer, 10) }
+    for i in members {
+        let f = module.functions.index_get(i)
+        if f.pir_cache_key != "" {
+            unsafe { keel_buf_push_str(buffer, "pir " + f.signature.name + " " + f.pir_cache_key + "\n") }
+        } else if f.source != "" {
+            unsafe { keel_buf_push_str(buffer, "function " + f.signature.name + "\n") }
+            let source = if projected { lkp_cgu_local_temporaries(f.source) } else { f.source }
+            if options.release_nonlto { unsafe { keel_buf_push_str(buffer, source) } }
+            else { lkp_normalize(source, buffer) }
+            unsafe { keel_buf_push_byte(buffer, 10) }
+        }
+        if options.line_tables && (f.location.line != 0 || !f.locations.is_empty()) {
+            unsafe { keel_buf_push_str(buffer, "decl-loc " + lkp_cgu_location(module, f.location, f.source_file)) }
+            let mut j = 0
+            while j < f.locations.len() {
+                unsafe { keel_buf_push_str(buffer, "stmt-loc " + lkp_cgu_location(module, f.locations.index_get(j), "")) }
+                j += 1
             }
-            if options.line_tables && (f.location.line != 0 || !f.locations.is_empty()) {
-                unsafe { keel_buf_push_str(buffer, "decl-loc " + lkp_cgu_location(module, f.location, f.source_file)) }
-                let mut j = 0
-                while j < f.locations.len() {
-                    unsafe { keel_buf_push_str(buffer, "stmt-loc " + lkp_cgu_location(module, f.locations.index_get(j), "")) }
-                    j += 1
-                }
-            }
-            if options.line_tables {
-                for j in f.instruction_start..f.instruction_end {
-                    let loc = module.instructions.index_get(j).location
-                    if loc.line <= 0 { continue }
-                    unsafe {
-                        keel_buf_push_str(buffer, "inst-loc " + fmt_i64(j - f.instruction_start) + " " +
-                            lkp_cgu_location(module, loc, ""))
-                    }
+        }
+        if options.line_tables {
+            for j in f.instruction_start..f.instruction_end {
+                let loc = module.instructions.index_get(j).location
+                if loc.line <= 0 { continue }
+                unsafe {
+                    keel_buf_push_str(buffer, "inst-loc " + fmt_i64(j - f.instruction_start) + " " +
+                        lkp_cgu_location(module, loc, ""))
                 }
             }
         }
-        i += 1
     }
     return lkp_buffer_text(buffer)
 }
@@ -1120,6 +1119,18 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         }
         i += 1
     }
+    // Index definitions once in module order. All key material must retain
+    // that order, including for empty buckets and coroutine affinity groups.
+    let buckets = DomainVec[DomainVec[i64]].with_capacity(count)
+    defer {
+        for members in buckets { members.drop() }
+        buckets.drop()
+    }
+    for _slot in 0..count { buckets.push(DomainVec[i64].new()) }
+    for id in 0..assigned.len() {
+        let slot = assigned.index_get(id)
+        if slot >= 0 { buckets.index_get(slot).push(id) }
+    }
     // PIR bodies are target independent. The final object key below also
     // includes the backend target and codegen options via options.fingerprint.
     let projected = module.cgu_contracts.len() > 0 || per_module || consistent ||
@@ -1141,19 +1152,20 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         let identity = if per_module {
             (if i == 0 { "entry:" } else { "module:" }) + modules.index_get(i)
         } else { fmt_i64(i) + "/" + fmt_i64(count) }
-        let inputs = if projected { lkp_cgu_projected_declarations(module, assigned, i, names, globals) }
+        let members = buckets.index_get(i)
+        let inputs = if projected { lkp_cgu_projected_declarations(module, assigned, i, members, names, globals) }
             else { declarations }
-        let key_source = lkp_cgu_key_source(module, assigned, i, identity, inputs, options, projected)
+        let key_source = lkp_cgu_key_source(module, members, identity, inputs, options, projected)
         let mut key = ""
         if options.fingerprint != "" {
             let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }
             key = if options.release_nonlto { r2_persistent_object_key(options.fingerprint, key_source) }
                   else { blake3_hex(options.fingerprint + locs + key_source) }
         }
-        let symbols = lkp_cgu_symbols(module, assigned, i, count, options)
+        let symbols = lkp_cgu_symbols(module, assigned, i, count, members, options)
         let mut invalidated = false
-        for symbol in symbols {
-            if !symbol.declaration && module.functions.index_get(symbol.function_id).pir_invalidated {
+        for id in members {
+            if module.functions.index_get(id).pir_invalidated {
                 invalidated = true
                 break
             }
