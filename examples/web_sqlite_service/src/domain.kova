@@ -1,0 +1,271 @@
+//! Domain models, state transitions, structured errors, and input validation.
+
+package domain
+
+import std.collections.{Vec}
+import std.http.{parse_query_param}
+import std.text.{byte_len, parse_i64, trim}
+
+pub const TITLE_MIN_BYTES: i64 = 1
+pub const TITLE_MAX_BYTES: i64 = 120
+pub const DESCRIPTION_MAX_BYTES: i64 = 4096
+pub const PRIORITY_MIN: i64 = 1
+pub const PRIORITY_MAX: i64 = 5
+pub const DEFAULT_PRIORITY: i64 = 3
+pub const DEFAULT_LIMIT: i64 = 20
+pub const MIN_LIMIT: i64 = 1
+pub const MAX_LIMIT: i64 = 100
+
+pub enum TaskStatus {
+    Todo,
+    Doing,
+    Done,
+}
+
+impl TaskStatus {
+    pub fn parse(raw: String) -> Option[TaskStatus] {
+        if raw == "todo" { return Some(TaskStatus.Todo) }
+        if raw == "doing" { return Some(TaskStatus.Doing) }
+        if raw == "done" { return Some(TaskStatus.Done) }
+        return None
+    }
+
+    pub fn as_str(self) -> String {
+        return match self {
+            TaskStatus.Todo => "todo",
+            TaskStatus.Doing => "doing",
+            TaskStatus.Done => "done",
+        }
+    }
+
+    // Legal workflow transitions:
+    //   todo  -> todo | doing | done
+    //   doing -> todo | doing | done
+    //   done  -> done | doing (reopen into active work)
+    pub fn can_transition_to(self, next: TaskStatus) -> bool {
+        return match self {
+            TaskStatus.Todo | TaskStatus.Doing => true,
+            TaskStatus.Done => match next {
+                TaskStatus.Done | TaskStatus.Doing => true,
+                TaskStatus.Todo => false,
+            },
+        }
+    }
+}
+
+pub struct Task {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatus,
+    pub priority: i64,
+    pub version: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub struct CreateTaskReq {
+    pub title: String,
+    pub description: String,
+    pub status: TaskStatus,
+    pub priority: i64,
+}
+
+pub struct UpdateTaskReq {
+    pub version: i64,
+    pub title: Option[String],
+    pub description: Option[String],
+    pub status: Option[TaskStatus],
+    pub priority: Option[i64],
+}
+
+pub struct TaskListFilter {
+    pub status: Option[TaskStatus],
+    pub limit: i64,
+    pub offset: i64,
+}
+
+@unique
+pub struct TaskPage {
+    pub items: Vec[Task],
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+impl Drop for TaskPage {
+    fn drop(move self) -> void {
+        let TaskPage { items: move items, total: _, limit: _, offset: _ } = move self
+        items.drop()
+    }
+}
+
+pub struct TaskStats {
+    pub total: i64,
+    pub todo: i64,
+    pub doing: i64,
+    pub done: i64,
+}
+
+pub enum AppError {
+    Validation(String),
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    PayloadTooLarge(String),
+    Internal(String),
+    Unavailable(String),
+}
+
+impl AppError {
+    pub fn http_status(self) -> i64 {
+        return match self {
+            AppError.Validation(_) | AppError.BadRequest(_) => 400,
+            AppError.NotFound(_) => 404,
+            AppError.Conflict(_) => 409,
+            AppError.PayloadTooLarge(_) => 413,
+            AppError.Internal(_) => 500,
+            AppError.Unavailable(_) => 503,
+        }
+    }
+
+    pub fn code(self) -> String {
+        return match self {
+            AppError.Validation(_) => "validation_error",
+            AppError.BadRequest(_) => "bad_request",
+            AppError.NotFound(_) => "not_found",
+            AppError.Conflict(_) => "conflict",
+            AppError.PayloadTooLarge(_) => "payload_too_large",
+            AppError.Internal(_) => "internal_error",
+            AppError.Unavailable(_) => "service_unavailable",
+        }
+    }
+
+    pub fn message(self) -> String {
+        return match self {
+            AppError.Validation(msg) => msg,
+            AppError.BadRequest(msg) => msg,
+            AppError.NotFound(msg) => msg,
+            AppError.Conflict(msg) => msg,
+            AppError.PayloadTooLarge(msg) => msg,
+            AppError.Internal(msg) => msg,
+            AppError.Unavailable(msg) => msg,
+        }
+    }
+}
+
+pub fn validate_title(raw: String) -> Result[String, AppError] {
+    let cleaned = trim(raw)
+    let len = byte_len(cleaned)
+    if len < TITLE_MIN_BYTES {
+        return Err(AppError.Validation("title must not be empty"))
+    }
+    if len > TITLE_MAX_BYTES {
+        return Err(AppError.Validation("title must be at most 120 bytes"))
+    }
+    return Ok(cleaned)
+}
+
+pub fn validate_description(raw: String) -> Result[String, AppError] {
+    if byte_len(raw) > DESCRIPTION_MAX_BYTES {
+        return Err(AppError.Validation("description must be at most 4096 bytes"))
+    }
+    return Ok(raw)
+}
+
+pub fn validate_priority(priority: i64) -> Result[i64, AppError] {
+    if priority < PRIORITY_MIN || priority > PRIORITY_MAX {
+        return Err(AppError.Validation("priority must be between 1 and 5"))
+    }
+    return Ok(priority)
+}
+
+pub fn validate_create(move req: CreateTaskReq) -> Result[CreateTaskReq, AppError] {
+    let title = try validate_title(req.title)
+    let description = try validate_description(req.description)
+    let priority = try validate_priority(req.priority)
+    return Ok(CreateTaskReq {
+        title: title,
+        description: description,
+        status: req.status,
+        priority: priority,
+    })
+}
+
+pub fn validate_update(move req: UpdateTaskReq) -> Result[UpdateTaskReq, AppError] {
+    if req.version < 1 {
+        return Err(AppError.Validation("version must be a positive integer"))
+    }
+    let title: Option[String] = match req.title {
+        Some(raw) => Some(try validate_title(raw)),
+        None => None,
+    }
+    let description: Option[String] = match req.description {
+        Some(raw) => Some(try validate_description(raw)),
+        None => None,
+    }
+    let priority: Option[i64] = match req.priority {
+        Some(p) => Some(try validate_priority(p)),
+        None => None,
+    }
+    return Ok(UpdateTaskReq {
+        version: req.version,
+        title: title,
+        description: description,
+        status: req.status,
+        priority: priority,
+    })
+}
+
+pub fn clamp_limit(raw: i64) -> i64 {
+    if raw < MIN_LIMIT { return MIN_LIMIT }
+    if raw > MAX_LIMIT { return MAX_LIMIT }
+    return raw
+}
+
+pub fn parse_positive_id(raw: String) -> Result[i64, AppError] {
+    let Some(id) = parse_i64(raw) else {
+        return Err(AppError.BadRequest("task id must be a positive integer"))
+    }
+    if id <= 0 {
+        return Err(AppError.BadRequest("task id must be a positive integer"))
+    }
+    return Ok(id)
+}
+
+pub fn parse_list_filter(query: String) -> Result[TaskListFilter, AppError] {
+    let mut status: Option[TaskStatus] = None
+    if let Some(raw_status) = parse_query_param(query, "status") {
+        if raw_status != "" {
+            let Some(parsed) = TaskStatus.parse(raw_status) else {
+                return Err(AppError.Validation("unknown status; expected todo, doing, or done"))
+            }
+            status = Some(parsed)
+        }
+    }
+
+    let mut limit = DEFAULT_LIMIT
+    if let Some(raw_limit) = parse_query_param(query, "limit") {
+        if raw_limit != "" {
+            let Some(parsed_limit) = parse_i64(raw_limit) else {
+                return Err(AppError.Validation("limit must be an integer"))
+            }
+            limit = clamp_limit(parsed_limit)
+        }
+    }
+
+    let mut offset = 0
+    if let Some(raw_offset) = parse_query_param(query, "offset") {
+        if raw_offset != "" {
+            let Some(parsed_offset) = parse_i64(raw_offset) else {
+                return Err(AppError.Validation("offset must be a non-negative integer"))
+            }
+            if parsed_offset < 0 {
+                return Err(AppError.Validation("offset must be >= 0"))
+            }
+            offset = parsed_offset
+        }
+    }
+
+    return Ok(TaskListFilter { status: status, limit: limit, offset: offset })
+}
