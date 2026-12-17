@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import platform
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -273,6 +274,67 @@ class OrcJitRunTest(unittest.TestCase):
         self.assertEqual(tls_res.returncode, 0, tls_res.stderr)
         self.assertEqual(tls_res.stdout, "tls=16\n")
         self.assertIn("kova jit-run fallback reason=thread-local", tls_res.stderr)
+
+    @unittest.skipUnless(_jit_supported(), "prebuilt libkeel_rt.dylib reuse is macOS-only")
+    def test_reuses_prebuilt_dylib_and_falls_back_when_absent(self):
+        hello = str(ROOT / "examples" / "hello.kova")
+        sibling_dylib = self.compiler.parent / "libkeel_rt.dylib"
+        if not sibling_dylib.is_file():
+            # Respect KEEL_BACKEND_RSP when compiler is in an iterative build dir.
+            rsp = os.environ.get("KEEL_BACKEND_RSP", "")
+            if rsp:
+                candidate = Path(rsp).resolve().parent / "libkeel_rt.dylib"
+                if candidate.is_file():
+                    sibling_dylib = candidate
+        if not sibling_dylib.is_file():
+            self.skipTest("prebuilt libkeel_rt.dylib not found")
+
+        # Cold-cache run must reuse prebuilt libkeel_rt.dylib without creating cache/jit-rt/.
+        res = self.run_kova(
+            ["run", hello],
+            extra_env={"KEEL_JIT_RUN": "1", "KEEL_JIT_RUN_TRACE": "1", "KEEL_RT_DYLIB": str(sibling_dylib)},
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, "Hello, World!\n")
+        self.assertIn("kova jit-run runtime=prebuilt:", res.stderr)
+        self.assertIn("kova jit-run ok ", res.stderr)
+        self.assertFalse((self.cache / "jit-rt").exists())
+
+        # When prebuilt libkeel_rt.dylib is absent in an isolated toolchain dir, fall back to building jit-rt.
+        isolated_bin = self.tmp_path / "isolated-bin"
+        isolated_lib = self.tmp_path / "isolated-rt"
+        isolated_bin.mkdir()
+        isolated_lib.mkdir()
+        isolated_kova = isolated_bin / "kova"
+        shutil.copy2(self.compiler, isolated_kova)
+        rt_dir = sibling_dylib.parent
+        for name in ("libkeel_rt.a", "libkova_rt_core.a", "libkeel_crypto_rt.a"):
+            src = rt_dir / name
+            if src.is_file():
+                shutil.copy2(src, isolated_lib / name)
+        fb_env = os.environ.copy()
+        fb_env["KEEL_SOURCE_ROOT"] = str(ROOT)
+        fb_env["KOVA_STD_DIR"] = str(ROOT / "std")
+        fb_env["KEEL_STD_DIR"] = str(ROOT / "std")
+        fb_env["KEEL_GLOBAL_CACHE_DIR"] = str(self.cache)
+        fb_env["KEEL_JIT_RUN"] = "1"
+        fb_env["KEEL_JIT_RUN_TRACE"] = "1"
+        fb_env["KEEL_RT_LIB"] = str(isolated_lib / "libkeel_rt.a")
+        fb_env.pop("KEEL_RT_DYLIB", None)
+        fb_env.pop("KEEL_BACKEND_RSP", None)
+        fb = subprocess.run(
+            [str(isolated_kova), "run", hello],
+            cwd=str(self.tmp_path),
+            env=fb_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(fb.returncode, 0, fb.stderr)
+        self.assertEqual(fb.stdout, "Hello, World!\n")
+        self.assertNotIn("kova jit-run runtime=prebuilt:", fb.stderr)
+        self.assertIn("kova jit-run ok ", fb.stderr)
+        self.assertTrue(list((self.cache / "jit-rt").glob("libkeel_jit_rt-*.dylib")))
 
 
 if __name__ == "__main__":

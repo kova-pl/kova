@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import resource
@@ -218,6 +219,71 @@ class DebugDylibLinkTest(unittest.TestCase):
         self._run([self.compiler, "build", src, "--opt=0", "-o", exe], env=env)
         self.assertIn("@rpath/libkeel_rt.dylib", self._otool_libs(exe))
         self.assertEqual(self._run([exe], env=env).strip(), "v2")
+
+    def test_debug_dylib_noop_skips_cas_copy_and_invalidates_on_dylib_change(self):
+        proj = self.work / "proj"
+        (proj / "src").mkdir(parents=True)
+        (proj / "mod.kova").write_text('Mod { name: "fastpath", version: "0.1.0", paths: ["src", "mod.kova"] }\n', encoding="utf-8")
+        src = proj / "src" / "main.kova"
+        src.write_text("package fastpath\n" + SAMPLE_SOURCE.replace("package main\n", ""), encoding="utf-8")
+        exe = proj / "app-fastpath"
+        rt_dir = self.work / "rt"
+        rt_dir.mkdir()
+        dylib_copy = rt_dir / "libkeel_rt.dylib"
+        shutil.copy2(self.dylib, dylib_copy)
+        env = self._base_env(KEEL_RT_DYLIB=str(dylib_copy))
+
+        first = json.loads(
+            self._run([self.compiler, "build", proj, "--opt=0", "-o", exe, "--timings", "--format=json"], env=env)
+            .splitlines()[-1]
+        )
+        self.assertFalse(first.get("noop_fastpath"))
+        self.assertEqual(self._run([exe], env=env).strip(), EXPECTED_OUT)
+
+        global_cache = Path(env["KEEL_GLOBAL_CACHE_DIR"])
+        self.assertEqual(list((global_cache / "link-actions-v2").glob("*/*")), [])
+        exe_bytes = exe.read_bytes()
+        self.assertFalse(
+            any(p.is_file() and p.read_bytes() == exe_bytes for p in (global_cache / "cas").glob("??/*"))
+        )
+
+        # Unchanged rebuild must hit noop fastpath.
+        noop = json.loads(
+            self._run([self.compiler, "build", proj, "--opt=0", "-o", exe, "--timings", "--format=json"], env=env)
+            .splitlines()[-1]
+        )
+        self.assertTrue(noop.get("noop_fastpath"))
+        self.assertFalse(noop.get("noop_restored"))
+
+        # Replacing libkeel_rt.dylib (even preserving size & mtime) must invalidate noop.
+        stat = dylib_copy.stat()
+        replacement = rt_dir / "libkeel_rt_replacement.dylib"
+        shutil.copy2(dylib_copy, replacement)
+        data = bytearray(replacement.read_bytes())
+        data[-1] ^= 0x01
+        replacement.write_bytes(data)
+        replacement.replace(dylib_copy)
+        os.utime(dylib_copy, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+        invalidated = json.loads(
+            self._run([self.compiler, "build", proj, "--opt=0", "-o", exe, "--timings", "--format=json"], env=env)
+            .splitlines()[-1]
+        )
+        self.assertFalse(invalidated.get("noop_fastpath"))
+
+        # Deleting output cleanly misses noop & relinks dynamically.
+        exe.unlink()
+        rebuilt = json.loads(
+            self._run([self.compiler, "build", proj, "--opt=0", "-o", exe, "--timings", "--format=json"], env=env)
+            .splitlines()[-1]
+        )
+        self.assertFalse(rebuilt.get("noop_fastpath"))
+        self.assertIn("@rpath/libkeel_rt.dylib", self._otool_libs(exe))
+
+        # Static RT and Release continue publishing executable blobs to CAS.
+        exe_static = proj / "app-static-cas"
+        self._run([self.compiler, "build", proj, "--opt=0", "-o", exe_static], env=self._base_env(KEEL_DEBUG_STATIC_RT="1"))
+        self.assertTrue(list((global_cache / "link-actions-v2").glob("*/*")))
 
 
 if __name__ == "__main__":

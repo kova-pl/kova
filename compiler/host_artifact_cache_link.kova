@@ -213,8 +213,46 @@ fn hac_gnu_library_probes(recording: Option[HnoCapture], flags: DomainVec[String
     }
 }
 
+struct HacSeedStamp { path: String, stamp: InputFileStamp, }
+struct HacSeedCheck {
+    stamps: DomainVec[HacSeedStamp],
+    missing: DomainVec[String],
+    non_stampable: DomainVec[String],
+}
+fn hac_seed_check_new() -> HacSeedCheck {
+    return HacSeedCheck {
+        stamps: DomainVec[HacSeedStamp].new(),
+        missing: DomainVec[String].new(),
+        non_stampable: DomainVec[String].new(),
+    }
+}
+fn hac_seed_check_drop(check: HacSeedCheck) {
+    check.stamps.drop()
+    check.missing.drop()
+    check.non_stampable.drop()
+}
+fn hac_seed_record_stamp(check: Option[HacSeedCheck], path: String, stamp: InputFileStamp) {
+    let Some(c) = check else { return }
+    if stamp.ctime_ns > 0 { c.stamps.push(HacSeedStamp { path: path, stamp: stamp }) }
+    else { c.non_stampable.push(path) }
+}
+fn hac_verify_seed_unchanged(check: HacSeedCheck) -> bool {
+    if !check.non_stampable.is_empty() { return false }
+    for item in check.stamps {
+        let current = hca_file_stamp(item.path) catch { return false }
+        if !input_stamp_equal(item.stamp, current) { return false }
+    }
+    for path in check.missing {
+        if hfc_canonical(path) != "" { return false }
+    }
+    return true
+}
 fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: String, compiler: String, objects: DomainVec[String],
                  flags: DomainVec[String], content_key: bool) -> Result[String, String] {
+    return hac_link_seed_checked(recording, action, os, compiler, objects, flags, content_key, None)
+}
+fn hac_link_seed_checked(recording: Option[HnoCapture], action: LilLinkAction, os: String, compiler: String, objects: DomainVec[String],
+                         flags: DomainVec[String], content_key: bool, seed_check: Option[HacSeedCheck]) -> Result[String, String] {
     let cwd = hfc_canonical(".")
     flags.push(host_path_basename(action.output))
     flags.push(os)
@@ -236,6 +274,7 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
             }
             let after = hca_file_stamp(file) catch error { return Err(error) }
             if !input_stamp_equal(stamp, after) { return Err("link object changed while fingerprinting") }
+            hac_seed_record_stamp(seed_check, file, stamp)
             // Capture retained debug objects while their seed bytes are known.
             if let Some(capture) = recording {
                 if !capture.project.is_empty() &&
@@ -274,6 +313,7 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
             flags.push(arg)
             let resolved = hfc_canonical(arg)
             let stamp = hca_file_stamp(resolved) catch error { return Err(error) }
+            hac_seed_record_stamp(seed_check, resolved, stamp)
             flags.push(mhp_stamp(stamp))
             if stamp.ctime_ns <= 0 {
                 let digest = hac_link_dependency_digest(resolved, stamp.size, os) catch error { return Err(error) }
@@ -294,8 +334,10 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
             flags.push(value)
             if arg == "-syslibroot" { sdk = value }
             if arg == "-dynamic-linker" {
-                let digest = hac_file_digest(hfc_canonical(value), false)
+                let resolved = hfc_canonical(value)
+                let digest = hac_file_digest(resolved, false)
                 if digest == "" { return Err("cannot fingerprint dynamic loader") }
+                if let Some(c) = seed_check { c.non_stampable.push(resolved) }
                 flags.push(digest)
                 hno_discover_path(recording, value)
             }
@@ -303,6 +345,7 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
             let directory = str_slice(arg, 2, arg.len())
             let stamp = hca_directory_stamp(directory)
             if stamp <= 0 { return Err("cannot fingerprint library search directory") }
+            if let Some(c) = seed_check { c.non_stampable.push(directory) }
             flags.push(arg)
             flags.push(f"{stamp}")
             hno_discover_search(recording, directory)
@@ -339,11 +382,14 @@ fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: Strin
                 let path = dir + "/libSystem" + ext
                 hno_discover_path(recording, path)
                 let resolved = hfc_canonical(path)
-                if resolved == "" { flags.push("") }
-                else {
+                if resolved == "" {
+                    if let Some(c) = seed_check { c.missing.push(path) }
+                    flags.push("")
+                } else {
                     // The selected library is also verified in the closed key.
                     // Probe alternate candidates without rereading the SDK.
                     let stamp = hca_file_stamp(resolved) catch error { return Err(error) }
+                    hac_seed_record_stamp(seed_check, resolved, stamp)
                     if content_key && stamp.ctime_ns <= 0 {
                         let digest = hac_link_dependency_digest(resolved, stamp.size, os) catch error { return Err(error) }
                         flags.push(digest)
@@ -428,6 +474,11 @@ fn hno_bind_link_input(capture: HnoCapture, path: String, resolved: String, stam
     return Ok(void)
 }
 
+fn hac_is_macos_sdk_sub_tbd(resolved: String, os: String, stamp: InputFileStamp) -> bool {
+    if os != "macos" || stamp.ctime_ns <= 0 || !ends_with(resolved, ".tbd") { return false }
+    if host_path_basename(resolved) == "libSystem.tbd" { return false }
+    return starts_with(resolved, "/Library/Developer/") || starts_with(resolved, "/Applications/Xcode.app/")
+}
 fn hac_closed_link_key(recording: Option[HnoCapture], cache: BuildCas, action: LilLinkAction, compiler: String,
                        objects: DomainVec[String], flags: DomainVec[String], deps: HacLinkDependencies, started: i64) -> Result[String, String] {
     if deps.files.len() == 0 { return Err("empty linker dependency report") }
@@ -444,13 +495,16 @@ fn hac_closed_link_key(recording: Option[HnoCapture], cache: BuildCas, action: L
             if let Some(capture) = recording { hno_abort(capture, "late racy input " + path) }
             return Err("link input changed while linking")
         }
-        let digest = try hac_link_dependency_digest_for_stamp(cache.fs, resolved, before, os)
+        let sdk_stamp_only = hac_is_macos_sdk_sub_tbd(resolved, os, before)
+        let digest = if sdk_stamp_only { "stamp:" + mhp_stamp(before) }
+            else { try hac_link_dependency_digest_for_stamp(cache.fs, resolved, before, os) }
         if digest == "" || !input_stamp_equal(before, try hca_file_stamp(resolved)) {
             return Err("cannot verify link dependency " + path)
         }
         if let Some(capture) = recording {
             if !capture.project.is_empty() {
-                hno_bind_link_input(capture, path, resolved, before, digest, started > 0) catch error {
+                let noop_digest = if sdk_stamp_only { "" } else { digest }
+                hno_bind_link_input(capture, path, resolved, before, noop_digest, started > 0) catch error {
                     hno_abort(capture, error)
                 }
             }
@@ -578,6 +632,11 @@ fn hac_restore_missing(fs: BuildCacheFs, file: String, output: String) -> Result
     return Ok(void)
 }
 fn hno_record_link(recording: Option[HnoCapture], action: LilLinkAction, deps: HacLinkDependencies, blob: String) -> Result[void, String] {
+    return hno_record_link_with_bytes(recording, action, deps, blob, None, None)
+}
+fn hno_record_link_with_bytes(recording: Option[HnoCapture], action: LilLinkAction, deps: HacLinkDependencies,
+                              blob: String, pre_stamp: Option[InputFileStamp],
+                              pre_bytes: Option[DomainBytes]) -> Result[void, String] {
     let Some(capture) = recording else { return Ok(void) }
     let project = capture.project.get(0) ?? { return Ok(void) }
     if project == 0 {
@@ -609,15 +668,32 @@ fn hno_record_link(recording: Option[HnoCapture], action: LilLinkAction, deps: H
     if hfc_canonical(action.output) != path || unsafe { keel_rt_host_executable_access(path) } != 0 {
         return Err("linked output is not the selected executable")
     }
+    if let Some(known_stamp) = pre_stamp {
+        if let Some(known_bytes) = pre_bytes {
+            if !input_stamp_equal(known_stamp, try hca_file_stamp(path)) {
+                return Err("output changed after linking")
+            }
+            let sha256 = hca_sha256(known_bytes)
+            let link_blob = if blob != "" { blob } else { sha256 }
+            capture.link.push(HnoLink {
+                output: HnoFile { path: path, stamp: known_stamp, sha256: sha256 }, blob: link_blob,
+            })
+            return Ok(void)
+        }
+    }
     let stamp = try hca_file_stamp(path)
-    let bytes = try hfc_read_bytes(path, HAC_ARTIFACT_LIMIT)
+    let bytes = try hfc_read_stamped_bytes(path, stamp.size, HAC_ARTIFACT_LIMIT)
     defer bytes.drop()
-    if bytes.len() != stamp.size || build_blake3_bytes(bytes) != blob ||
-        !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
         return Err("output changed after linking")
     }
+    if blob != "" && build_blake3_bytes(bytes) != blob {
+        return Err("output changed after linking")
+    }
+    let sha256 = hca_sha256(bytes)
+    let link_blob = if blob != "" { blob } else { sha256 }
     capture.link.push(HnoLink {
-        output: HnoFile { path: path, stamp: stamp, sha256: hca_sha256(bytes) }, blob: blob,
+        output: HnoFile { path: path, stamp: stamp, sha256: sha256 }, blob: link_blob,
     })
     return Ok(void)
 }
@@ -639,7 +715,8 @@ fn hac_try_link_hit(recording: Option[HnoCapture], cache: BuildCas, record: Stri
 }
 fn hac_store_link(recording: Option[HnoCapture], cache: BuildCas, slot: String, key: String, action: LilLinkAction, elapsed_ms: i64,
                   deps: HacLinkDependencies) -> Result[void, String] {
-    let bytes = try hfc_read_bytes(action.output, HAC_ARTIFACT_LIMIT)
+    let stamp = try hca_file_stamp(action.output)
+    let bytes = try hfc_read_stamped_bytes(action.output, stamp.size, HAC_ARTIFACT_LIMIT)
     defer bytes.drop()
     if bytes.is_empty() { return Err("empty link output") }
     let digest = try build_cas_put(cache, bytes)
@@ -654,10 +731,51 @@ fn hac_store_link(recording: Option[HnoCapture], cache: BuildCas, slot: String, 
     hfc_json_write_strings(writer, "missing", deps.missing)
     writer.end_object()
     try build_publish_cache_text(cache, slot, writer.finish())
-    hno_record_link(recording, action, deps, digest) catch error {
+    hno_record_link_with_bytes(recording, action, deps, digest, Some(stamp), Some(bytes)) catch error {
         if let Some(capture) = recording { hno_abort(capture, error) }
     }
     return Ok(void)
+}
+fn hac_debug_dylib_link(action: LilLinkAction, os: String) -> (String, bool) {
+    if os != "macos" || action.opt_level != 0 || action.macho_hotpatch {
+        return ("", false)
+    }
+    let mut dylib = ""
+    let mut extra_native = false
+    for arg in action.args {
+        if starts_with(arg, "-") || starts_with(arg, "@") { continue }
+        if hfc_strings_have(action.objects, arg) { continue }
+        if ends_with(arg, "/libkeel_rt.dylib") || arg == "libkeel_rt.dylib" {
+            dylib = arg
+        } else if (ends_with(arg, ".o") || ends_with(arg, ".a") || ends_with(arg, ".dylib")) && hfc_is_file(arg) {
+            extra_native = true
+        }
+    }
+    return (dylib, extra_native)
+}
+fn hac_record_debug_dylib_noop(recording: Option[HnoCapture], action: LilLinkAction,
+                               deps: HacLinkDependencies, started: i64) {
+    let Some(capture) = recording else { return }
+    if capture.project.is_empty() || deps.files.len() == 0 { return }
+    for path in deps.missing {
+        if hfc_canonical(path) != "" { return }
+    }
+    for path in deps.files {
+        let resolved = hfc_canonical(path)
+        let before = hca_file_stamp(resolved) catch { return }
+        if started > 0 && (before.mtime_ns >= started || before.ctime_ns >= started) {
+            hno_abort(capture, "late racy input " + path)
+            return
+        }
+        if !capture.project.is_empty() {
+            hno_bind_link_input(capture, path, resolved, before, "", started > 0) catch error {
+                hno_abort(capture, error)
+            }
+        }
+    }
+    hno_record_link_with_bytes(recording, action, deps, "", None, None) catch error {
+        hno_abort(capture, error)
+    }
 }
 @cfg(target_os: "macos", target_arch: "aarch64")
 fn hac_hotpatch_dependencies(deps: HacLinkDependencies, started: i64) -> Result[String, String] {
@@ -833,9 +951,11 @@ pub fn hac_cached_link(frontend: Option[HfcScope], request: LilLinkAction, link:
     let compiler = hfc_cached_compiler_digest(frontend) catch { return link(action.args) }
     let objects = DomainVec[String].new()
     let flags = DomainVec[String].new()
+    let seed_check = hac_seed_check_new()
     defer objects.drop()
     defer flags.drop()
-    let seed = hac_link_seed(recording, action, os, compiler, objects, flags, true) catch error {
+    defer hac_seed_check_drop(seed_check)
+    let seed = hac_link_seed_checked(recording, action, os, compiler, objects, flags, true, Some(seed_check)) catch error {
         hfc_debug("link cache bypass: " + error)
         return link(request.args)
     }
@@ -872,7 +992,8 @@ pub fn hac_cached_link(frontend: Option[HfcScope], request: LilLinkAction, link:
     if started <= 0 { return link(action.args) }
     let linked_at = unsafe { keel_monotonic_now_ns() }
     link(args) catch { return link(action.args) }
-    let link_wall_ms = ((unsafe { keel_monotonic_now_ns() }) - linked_at) / 1000000 + 1
+    let link_ended = unsafe { keel_monotonic_now_ns() }
+    let link_wall_ms = (link_ended - linked_at) / 1000000 + 1
 
     let reported = DomainVec[String].new()
     let files = DomainVec[String].new()
@@ -907,10 +1028,19 @@ pub fn hac_cached_link(frontend: Option[HfcScope], request: LilLinkAction, link:
         files.push(path)
     }
     let deps = HacLinkDependencies { files: files, missing: missing }
-    objects.clear()
-    flags.clear()
-    let current = hac_link_seed(None, action, os, compiler, objects, flags, true) catch { return Ok(void) }
-    if current != seed { return Ok(void) }
+    if !hac_verify_seed_unchanged(seed_check) {
+        if seed_check.non_stampable.is_empty() { return Ok(void) }
+        objects.clear()
+        flags.clear()
+        let current = hac_link_seed(None, action, os, compiler, objects, flags, true) catch { return Ok(void) }
+        if current != seed { return Ok(void) }
+    }
+    let (debug_dylib, extra_native) = hac_debug_dylib_link(action, os)
+    let recording_active = if let Some(capture) = recording { (capture.project.get(0) ?? 0) != 0 } else { false }
+    if debug_dylib != "" && !extra_native && recording_active && unsafe { keel_env_get("KOVA_CAS_MIRROR") } == "" {
+        hac_record_debug_dylib_noop(recording, action, deps, started)
+        return Ok(void)
+    }
     let key = hac_closed_link_key(recording, cache, action, compiler, objects, flags, deps, started) catch error {
         hfc_debug("link cache bypass: " + error)
         return Ok(void)
