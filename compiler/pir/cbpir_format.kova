@@ -1,0 +1,1511 @@
+//! CBPIR v1 — Compact Binary PIR Wire Format, Dense Opcodes, InternPool & Zero-Copy Validator.
+//! Byte-identical to the C++20 POD contract header (`cbpir_wire_contract.h` / `cbpir_wire.h`).
+package stage1.pir.cbpir_format
+
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{blake3_hex_bytes}
+import std.encoding.{ByteString, hex_decode}
+import std.fmt.{fmt_i64, fmt_u64}
+
+// ---------------------------------------------------------------------------
+// Wire Constants
+// ---------------------------------------------------------------------------
+pub const CBPIR_MAGIC: u32 = 0x52504243 // "CBPR" little-endian
+pub const CBPIR_VERSION: u16 = 1
+pub const CBPIR_HEADER_SIZE: u16 = 64
+pub const CBPIR_SECTION_COUNT: u32 = 14
+pub const CBPIR_DIR_ENTRY_SIZE: u32 = 24
+pub const CBPIR_PAYLOAD_OFFSET: i64 = 400 // 64 + 14 * 24
+pub const CBPIR_NONE: u32 = 0xffffffff
+pub const CBPIR_MAX_BYTES: i64 = 4294967295
+
+// Section Directory Kinds (1..14)
+pub const CBPIR_SEC_STRTAB: u32 = 1
+pub const CBPIR_SEC_SYMTAB: u32 = 2
+pub const CBPIR_SEC_TYPETAB: u32 = 3
+pub const CBPIR_SEC_FIELDTAB: u32 = 4
+pub const CBPIR_SEC_VARIANTTAB: u32 = 5
+pub const CBPIR_SEC_GLOBALTAB: u32 = 6
+pub const CBPIR_SEC_FUNCDECLTAB: u32 = 7
+pub const CBPIR_SEC_PODTAB: u32 = 8
+pub const CBPIR_SEC_BLOCKTAB: u32 = 9
+pub const CBPIR_SEC_INSTTAB: u32 = 10
+pub const CBPIR_SEC_EXTRAU32TAB: u32 = 11
+pub const CBPIR_SEC_CONSTTAB: u32 = 12
+pub const CBPIR_SEC_SPAN_SCOPE: u32 = 13
+pub const CBPIR_SEC_FILETAB: u32 = 14
+
+pub const CBPIR_SECTION_STRIDES: [14]i64 = [1, 16, 32, 16, 16, 32, 48, 48, 24, 32, 4, 16, 8, 8]
+
+// Module Flags (CbpirHeader.module_flags)
+pub const CBPIR_MOD_CLEANUP_PUSH_COMPAT: u32 = 0x00000001
+pub const CBPIR_MOD_HAS_TLS: u32 = 0x00000002
+pub const CBPIR_MOD_HAS_CORO: u32 = 0x00000004
+pub const CBPIR_MOD_HAS_BLAKE3: u32 = 0x00000008
+
+// Type Kinds (CbpirType.kind — u8)
+pub const CBPIR_TY_INVALID: u8 = 0
+pub const CBPIR_TY_VOID: u8 = 1
+pub const CBPIR_TY_BOOL: u8 = 2
+pub const CBPIR_TY_I8: u8 = 3
+pub const CBPIR_TY_I16: u8 = 4
+pub const CBPIR_TY_I32: u8 = 5
+pub const CBPIR_TY_I64: u8 = 6
+pub const CBPIR_TY_I128: u8 = 7
+pub const CBPIR_TY_U8: u8 = 8
+pub const CBPIR_TY_U16: u8 = 9
+pub const CBPIR_TY_U32: u8 = 10
+pub const CBPIR_TY_U64: u8 = 11
+pub const CBPIR_TY_U128: u8 = 12
+pub const CBPIR_TY_ISIZE: u8 = 13
+pub const CBPIR_TY_USIZE: u8 = 14
+pub const CBPIR_TY_F32: u8 = 15
+pub const CBPIR_TY_F64: u8 = 16
+pub const CBPIR_TY_CHAR: u8 = 17
+pub const CBPIR_TY_STRING: u8 = 18
+pub const CBPIR_TY_BYTES: u8 = 19
+pub const CBPIR_TY_MEM: u8 = 20
+pub const CBPIR_TY_INTERNAL_ERROR: u8 = 21
+pub const CBPIR_TY_UNKNOWN: u8 = 22
+pub const CBPIR_TY_STRUCT: u8 = 23
+pub const CBPIR_TY_ENUM: u8 = 24
+pub const CBPIR_TY_OPT: u8 = 25
+pub const CBPIR_TY_RES: u8 = 26
+pub const CBPIR_TY_ERRUNION: u8 = 27
+pub const CBPIR_TY_ARRAY: u8 = 28
+pub const CBPIR_TY_SLICE: u8 = 29
+pub const CBPIR_TY_SLICE_MUT: u8 = 30
+pub const CBPIR_TY_PTR: u8 = 31
+pub const CBPIR_TY_PTR_MUT: u8 = 32
+pub const CBPIR_TY_REF: u8 = 33
+pub const CBPIR_TY_FNPTR: u8 = 34
+pub const CBPIR_TY_CLOSURE: u8 = 35
+pub const CBPIR_TY_DYN: u8 = 36
+pub const CBPIR_TY_TRAIT: u8 = 37
+pub const CBPIR_TY_COUNT: u8 = 38
+
+// Type Flags (CbpirType.flags — u8)
+pub const CBPIR_TYF_PACKED: u8 = 0x01
+pub const CBPIR_TYF_STRUCT_C: u8 = 0x02
+pub const CBPIR_TYF_TRANSPARENT: u8 = 0x04
+pub const CBPIR_TYF_THREAD_BOUND: u8 = 0x08
+pub const CBPIR_TYF_PRIVATE_TRAIT: u8 = 0x10
+pub const CBPIR_TYF_C_ARRAY: u8 = 0x20
+
+// Field Flags (CbpirField.flags)
+pub const CBPIR_FIELDF_SCOPED_MUT: u32 = 0x00000001
+pub const CBPIR_FIELDF_BORROW_MUT_SELF: u32 = 0x00000002
+pub const CBPIR_FIELDF_RUNTIME: u32 = 0x00000004
+
+// Global Kinds & Flags
+pub const CBPIR_GLOBAL_VTABLE: u8 = 1
+pub const CBPIR_GLOBAL_CTX_SLOT: u8 = 2
+pub const CBPIR_GLOBAL_TLS: u8 = 3
+pub const CBPIR_GLOBAL_CTX_KEY: u8 = 4
+
+pub const CBPIR_GLOBALF_PRIVATE_TRAIT: u8 = 0x01
+pub const CBPIR_GLOBALF_HAS_DTOR: u8 = 0x02
+
+// Function Declaration Flags (CbpirFuncDecl.flags)
+pub const CBPIR_FN_EXTERN: u32 = 0x00000001
+pub const CBPIR_FN_IMPORTED: u32 = 0x00000002
+pub const CBPIR_FN_BORROW_MUT_SELF: u32 = 0x00000004
+pub const CBPIR_FN_MAY_SUSPEND: u32 = 0x00000008
+pub const CBPIR_FN_NO_SUSPEND: u32 = 0x00000010
+pub const CBPIR_FN_HAS_DEFER: u32 = 0x00000020
+pub const CBPIR_FN_PINNED: u32 = 0x00000040
+pub const CBPIR_FN_PACKAGE_ABI: u32 = 0x00000080
+pub const CBPIR_FN_WASM_MATH: u32 = 0x00000100
+pub const CBPIR_FN_NO_SANITIZE: u32 = 0x00000200
+pub const CBPIR_FN_WEAK_ODR: u32 = 0x00000400
+pub const CBPIR_FN_HOT: u32 = 0x00000800
+pub const CBPIR_FN_COLD: u32 = 0x00001000
+pub const CBPIR_FN_ALWAYSINLINE: u32 = 0x00002000
+pub const CBPIR_FN_NOINLINE: u32 = 0x00004000
+pub const CBPIR_FN_INLINEHINT: u32 = 0x00008000
+pub const CBPIR_FN_RUNTIME: u32 = 0x00010000
+pub const CBPIR_FN_IS_PUB: u32 = 0x00020000
+pub const CBPIR_FN_TLS_CELL: u32 = 0x00040000
+pub const CBPIR_FN_DPS_SRET: u32 = 0x00080000
+pub const CBPIR_FN_COMPACT_RESULT: u32 = 0x00100000
+
+// Block Flags (CbpirBlock.flags)
+pub const CBPIR_BLKF_ENTRY: u32 = 0x00000001
+pub const CBPIR_BLKF_DEFERRED: u32 = 0x00000002
+pub const CBPIR_BLKF_LOOP: u32 = 0x00000004
+
+// ---------------------------------------------------------------------------
+// Dense Numeric Opcodes (0..116 — ZERO string opcodes!)
+// ---------------------------------------------------------------------------
+// Group A: Core SSA / Control / Memory (0..26, aligned with PIR core)
+pub const CBPIR_OP_NOP: u16 = 0
+pub const CBPIR_OP_BLOCK: u16 = 1
+pub const CBPIR_OP_PARAM: u16 = 2
+pub const CBPIR_OP_CONST: u16 = 3
+pub const CBPIR_OP_COPY: u16 = 4
+pub const CBPIR_OP_LOAD: u16 = 5
+pub const CBPIR_OP_STORE: u16 = 6
+pub const CBPIR_OP_ADD: u16 = 7
+pub const CBPIR_OP_SUB: u16 = 8
+pub const CBPIR_OP_MUL: u16 = 9
+pub const CBPIR_OP_DIV: u16 = 10
+pub const CBPIR_OP_EQ: u16 = 11
+pub const CBPIR_OP_LT: u16 = 12
+pub const CBPIR_OP_CALL: u16 = 13
+pub const CBPIR_OP_SWITCH: u16 = 14
+pub const CBPIR_OP_AGGREGATE: u16 = 15
+pub const CBPIR_OP_EXTRACT: u16 = 16
+pub const CBPIR_OP_INSERT: u16 = 17
+pub const CBPIR_OP_JUMP: u16 = 18
+pub const CBPIR_OP_BRANCH: u16 = 19
+pub const CBPIR_OP_RETURN: u16 = 20
+pub const CBPIR_OP_UNREACHABLE: u16 = 21
+pub const CBPIR_OP_PHI: u16 = 22
+pub const CBPIR_OP_ALLOCA: u16 = 23
+pub const CBPIR_OP_CAST: u16 = 24
+pub const CBPIR_OP_ADDRESS_OF: u16 = 25
+pub const CBPIR_OP_CALL_RESOLVED: u16 = 26
+
+// Group B: Remaining Binary, Unary, IntOps & Queries (27..49)
+pub const CBPIR_OP_REM: u16 = 27
+pub const CBPIR_OP_NE: u16 = 28
+pub const CBPIR_OP_LE: u16 = 29
+pub const CBPIR_OP_GT: u16 = 30
+pub const CBPIR_OP_GE: u16 = 31
+pub const CBPIR_OP_BIT_AND: u16 = 32
+pub const CBPIR_OP_BIT_OR: u16 = 33
+pub const CBPIR_OP_BIT_XOR: u16 = 34
+pub const CBPIR_OP_SHL: u16 = 35
+pub const CBPIR_OP_SHR: u16 = 36
+pub const CBPIR_OP_LOG_AND: u16 = 37
+pub const CBPIR_OP_LOG_OR: u16 = 38
+pub const CBPIR_OP_STR_CONCAT: u16 = 39
+pub const CBPIR_OP_NEG: u16 = 40
+pub const CBPIR_OP_NOT: u16 = 41
+pub const CBPIR_OP_BIT_NOT: u16 = 42
+pub const CBPIR_OP_DEREF: u16 = 43
+pub const CBPIR_OP_ADDR_LOCAL: u16 = 44
+pub const CBPIR_OP_INTOP: u16 = 45
+pub const CBPIR_OP_BITCAST: u16 = 46
+pub const CBPIR_OP_WIDEN: u16 = 47
+pub const CBPIR_OP_SIZEOF: u16 = 48
+pub const CBPIR_OP_ALIGNOF: u16 = 49
+
+// Group C: Bindings, Structured Control, Errors & Regions (50..72)
+pub const CBPIR_OP_VAR: u16 = 50
+pub const CBPIR_OP_LET: u16 = 51
+pub const CBPIR_OP_SET: u16 = 52
+pub const CBPIR_OP_UPDATE: u16 = 53
+pub const CBPIR_OP_WHILE: u16 = 54
+pub const CBPIR_OP_FOR: u16 = 55
+pub const CBPIR_OP_BREAK: u16 = 56
+pub const CBPIR_OP_CONTINUE: u16 = 57
+pub const CBPIR_OP_IF_EXPR: u16 = 58
+pub const CBPIR_OP_MATCH: u16 = 59
+pub const CBPIR_OP_MATCH_ARM: u16 = 60
+pub const CBPIR_OP_TRY: u16 = 61
+pub const CBPIR_OP_ORELSE: u16 = 62
+pub const CBPIR_OP_CATCH: u16 = 63
+pub const CBPIR_OP_DEFER: u16 = 64
+pub const CBPIR_OP_WITH_MEM: u16 = 65
+pub const CBPIR_OP_WITH_CTX: u16 = 66
+pub const CBPIR_OP_WITH_EXPR: u16 = 67
+pub const CBPIR_OP_MUST_TAIL_CALL: u16 = 68
+pub const CBPIR_OP_WRAP: u16 = 69
+pub const CBPIR_OP_ENUM_CTOR: u16 = 70
+pub const CBPIR_OP_FIELD: u16 = 71
+pub const CBPIR_OP_STRUCT_SPREAD: u16 = 72
+
+// Group D: Arrays, Slices, Strings, Pointers, Boxes & Channels (73..90)
+pub const CBPIR_OP_ARRAY_LIT: u16 = 73
+pub const CBPIR_OP_ARRAY_REPEAT: u16 = 74
+pub const CBPIR_OP_ARRAY_GET: u16 = 75
+pub const CBPIR_OP_ARRAY_SET: u16 = 76
+pub const CBPIR_OP_ARRAY_WITH: u16 = 77
+pub const CBPIR_OP_ARRAY_SUB: u16 = 78
+pub const CBPIR_OP_SLICE_LIT: u16 = 79
+pub const CBPIR_OP_SLICE_LEN: u16 = 80
+pub const CBPIR_OP_SLICE_INDEX: u16 = 81
+pub const CBPIR_OP_SLICE_SUB: u16 = 82
+pub const CBPIR_OP_STRING_SUB: u16 = 83
+pub const CBPIR_OP_PTR_LOAD: u16 = 84
+pub const CBPIR_OP_PTR_STORE: u16 = 85
+pub const CBPIR_OP_NEW: u16 = 86
+pub const CBPIR_OP_TYPED_ALLOC: u16 = 87
+pub const CBPIR_OP_BOX_OP: u16 = 88
+pub const CBPIR_OP_CHANNEL_OP: u16 = 89
+pub const CBPIR_OP_SELECT_WAIT: u16 = 90
+
+// Group E: Closures, $poly VTables, Context, Hints & Formatting (91..103)
+pub const CBPIR_OP_CLOSURE: u16 = 91
+pub const CBPIR_OP_FN_ADDR: u16 = 92
+pub const CBPIR_OP_INVOKE: u16 = 93
+pub const CBPIR_OP_SPAWN_CLOSURE: u16 = 94
+pub const CBPIR_OP_MAKE_DYN: u16 = 95
+pub const CBPIR_OP_DYN_CALL: u16 = 96
+pub const CBPIR_OP_CTX_ID: u16 = 97
+pub const CBPIR_OP_CTX_GET: u16 = 98
+pub const CBPIR_OP_EVIDENCE_GET: u16 = 99
+pub const CBPIR_OP_ASSERT: u16 = 100
+pub const CBPIR_OP_BRANCH_HINT: u16 = 101
+pub const CBPIR_OP_FMT_SPEC: u16 = 102
+pub const CBPIR_OP_MEM_OP: u16 = 103
+
+// Group F: Atomics (104..109)
+pub const CBPIR_OP_ATOMIC_LOAD: u16 = 104
+pub const CBPIR_OP_ATOMIC_STORE: u16 = 105
+pub const CBPIR_OP_ATOMIC_RMW: u16 = 106
+pub const CBPIR_OP_ATOMIC_CMPXCHG: u16 = 107
+pub const CBPIR_OP_ATOMIC_FENCE: u16 = 108
+pub const CBPIR_OP_ATOMIC_SPIN_HINT: u16 = 109
+
+// Group G: Stackless Coroutine Suspend Primitives (110..114)
+pub const CBPIR_OP_SUSPEND_YIELD: u16 = 110
+pub const CBPIR_OP_SUSPEND_SLEEP: u16 = 111
+pub const CBPIR_OP_SUSPEND_RECV: u16 = 112
+pub const CBPIR_OP_SUSPEND_SEND: u16 = 113
+pub const CBPIR_OP_SUSPEND_CHUNK: u16 = 114
+
+// Group H: Statement Wrapper & Void Value (115..116)
+pub const CBPIR_OP_EXPR_STMT: u16 = 115
+pub const CBPIR_OP_VOID_VAL: u16 = 116
+
+pub const CBPIR_OP_COUNT: u16 = 117
+
+// Instruction Flags (CbpirInst.flags — u16)
+pub const CBPIR_IF_NUW: u16 = 0x0001
+pub const CBPIR_IF_NSW: u16 = 0x0002
+pub const CBPIR_IF_VOLATILE: u16 = 0x0004
+pub const CBPIR_IF_ATOMIC_ORD_SHIFT: u16 = 3
+pub const CBPIR_IF_ATOMIC_ORD_MASK: u16 = 0x0038
+pub const CBPIR_IF_DYN_SYNC: u16 = 0x0040
+pub const CBPIR_IF_LIKELY: u16 = 0x0080
+pub const CBPIR_IF_UNLIKELY: u16 = 0x0100
+pub const CBPIR_IF_VERIFIED: u16 = 0x0200
+pub const CBPIR_IF_FAIR: u16 = 0x0400
+pub const CBPIR_IF_SCOPED: u16 = 0x0800
+pub const CBPIR_IF_UNSIGNED: u16 = 0x1000
+pub const CBPIR_IF_FP: u16 = 0x2000
+pub const CBPIR_IF_AUX_A: u16 = 0x4000
+pub const CBPIR_IF_HAS_CLEANUPS: u16 = 0x8000
+
+// Sub-opcode / Modifier Constants
+pub const CBPIR_ORD_NONE: u16 = 0
+pub const CBPIR_ORD_MONOTONIC: u16 = 1
+pub const CBPIR_ORD_ACQUIRE: u16 = 2
+pub const CBPIR_ORD_RELEASE: u16 = 3
+pub const CBPIR_ORD_ACQ_REL: u16 = 4
+pub const CBPIR_ORD_SEQ_CST: u16 = 5
+
+pub const CBPIR_RMW_XCHG: u32 = 1
+pub const CBPIR_RMW_ADD: u32 = 2
+pub const CBPIR_RMW_SUB: u32 = 3
+pub const CBPIR_RMW_AND: u32 = 4
+pub const CBPIR_RMW_OR: u32 = 5
+pub const CBPIR_RMW_XOR: u32 = 6
+pub const CBPIR_RMW_MIN: u32 = 7
+pub const CBPIR_RMW_MAX: u32 = 8
+
+pub const CBPIR_INTOP_CHECKED_ADD: u32 = 1
+pub const CBPIR_INTOP_CHECKED_SUB: u32 = 2
+pub const CBPIR_INTOP_CHECKED_MUL: u32 = 3
+pub const CBPIR_INTOP_WRAPPING_ADD: u32 = 4
+pub const CBPIR_INTOP_WRAPPING_SUB: u32 = 5
+pub const CBPIR_INTOP_WRAPPING_MUL: u32 = 6
+pub const CBPIR_INTOP_SATURATING_ADD: u32 = 7
+pub const CBPIR_INTOP_SATURATING_SUB: u32 = 8
+pub const CBPIR_INTOP_SATURATING_MUL: u32 = 9
+pub const CBPIR_INTOP_OVERFLOWING_ADD: u32 = 10
+pub const CBPIR_INTOP_OVERFLOWING_SUB: u32 = 11
+pub const CBPIR_INTOP_OVERFLOWING_MUL: u32 = 12
+pub const CBPIR_INTOP_ROTL: u32 = 13
+pub const CBPIR_INTOP_ROTR: u32 = 14
+
+pub const CBPIR_UPD_ADD: u32 = 1
+pub const CBPIR_UPD_SUB: u32 = 2
+pub const CBPIR_UPD_MUL: u32 = 3
+pub const CBPIR_UPD_DIV: u32 = 4
+pub const CBPIR_UPD_REM: u32 = 5
+pub const CBPIR_UPD_AND: u32 = 6
+pub const CBPIR_UPD_OR: u32 = 7
+pub const CBPIR_UPD_XOR: u32 = 8
+pub const CBPIR_UPD_SHL: u32 = 9
+pub const CBPIR_UPD_SHR: u32 = 10
+
+pub const CBPIR_WRAP_SOME: u32 = 1
+pub const CBPIR_WRAP_NONE: u32 = 2
+pub const CBPIR_WRAP_OK: u32 = 3
+pub const CBPIR_WRAP_ERR: u32 = 4
+
+pub const CBPIR_PAT_NONE: u32 = 0
+pub const CBPIR_PAT_DEFAULT: u32 = 1
+pub const CBPIR_PAT_INT: u32 = 2
+pub const CBPIR_PAT_BOOL: u32 = 3
+pub const CBPIR_PAT_SOME: u32 = 4
+pub const CBPIR_PAT_NONE_OPT: u32 = 5
+pub const CBPIR_PAT_OK: u32 = 6
+pub const CBPIR_PAT_ERR: u32 = 7
+pub const CBPIR_PAT_VARIANT: u32 = 8
+pub const CBPIR_PAT_ERRUNION: u32 = 9
+
+pub const CBPIR_BOX_ALLOC: u32 = 1
+pub const CBPIR_BOX_FREE: u32 = 2
+pub const CBPIR_BOX_LOAD: u32 = 3
+
+pub const CBPIR_CHAN_PACK: u32 = 1
+pub const CBPIR_CHAN_UNPACK: u32 = 2
+pub const CBPIR_CHAN_DISCARD: u32 = 3
+
+pub const CBPIR_MEM_PUSH: u32 = 1
+pub const CBPIR_MEM_POP: u32 = 2
+
+pub const CBPIR_CONST_INT: u32 = 0
+pub const CBPIR_CONST_F32: u32 = 1
+pub const CBPIR_CONST_F64: u32 = 2
+pub const CBPIR_CONST_STR: u32 = 3
+pub const CBPIR_CONST_BOOL: u32 = 4
+pub const CBPIR_CONST_CHAR: u32 = 5
+
+pub const CBPIR_XTAG_VALUE: u32 = 1
+pub const CBPIR_XTAG_TYPE: u32 = 2
+pub const CBPIR_XTAG_BLOCK: u32 = 3
+pub const CBPIR_XTAG_SYM: u32 = 4
+pub const CBPIR_XTAG_CONST: u32 = 5
+pub const CBPIR_XTAG_BINDING: u32 = 6
+
+// ---------------------------------------------------------------------------
+// Fixed-Stride @repr(.c) Wire Records (Byte-Identical to cbpir_wire_contract.h)
+// ---------------------------------------------------------------------------
+@repr(.c)
+pub struct CbpirHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub header_size: u16,
+    pub total_size: u64,
+    pub dir_offset: u64,
+    pub section_count: u32,
+    pub module_flags: u32,
+    pub pkg_name_sym: u32,
+    pub entry_fn_id: u32,
+    pub blake3: [24]u8,
+}
+
+@repr(.c)
+pub struct CbpirSectionDir {
+    pub kind: u32,
+    pub stride: u32,
+    pub offset: u64,
+    pub count: u64,
+}
+
+@repr(.c)
+pub struct CbpirSym {
+    pub str_off: u32,
+    pub str_len: u32,
+    pub hash: u64,
+}
+
+@repr(.c)
+pub struct CbpirType {
+    pub kind: u8,
+    pub flags: u8,
+    pub tag_bits: u16,
+    pub align: u32,
+    pub name_sym: u32,
+    pub pkg_fp_sym: u32,
+    pub first: u32,
+    pub second: u32,
+    pub extra_start: u32,
+    pub extra_len: u32,
+}
+
+@repr(.c)
+pub struct CbpirField {
+    pub name_sym: u32,
+    pub type_id: u32,
+    pub align: u32,
+    pub flags: u32,
+}
+
+@repr(.c)
+pub struct CbpirVariant {
+    pub name_sym: u32,
+    pub params_start: u32,
+    pub params_len: u32,
+    pub tag: u32,
+}
+
+@repr(.c)
+pub struct CbpirGlobal {
+    pub kind: u8,
+    pub flags: u8,
+    pub pad: u16,
+    pub name_sym: u32,
+    pub target_sym: u32,
+    pub type_id: u32,
+    pub extra_start: u32,
+    pub extra_len: u32,
+    pub context_id: u64,
+}
+
+@repr(.c)
+pub struct CbpirFuncDecl {
+    pub name_sym: u32,
+    pub link_sym: u32,
+    pub export_sym: u32,
+    pub ret_type: u32,
+    pub params_start: u32,
+    pub params_len: u32,
+    pub decl_span: u32,
+    pub tls_dtor_fn: u32,
+    pub flags: u32,
+    pub pod_index: u32,
+    pub effect_mask: u64,
+}
+
+@repr(.c)
+pub struct CbpirPod {
+    pub fn_id: u32,
+    pub blocks_start: u32,
+    pub blocks_len: u32,
+    pub insts_start: u32,
+    pub insts_len: u32,
+    pub spans_start: u32,
+    pub spans_len: u32,
+    pub scopes_start: u32,
+    pub scopes_len: u32,
+    pub decl_span_id: u32,
+    pub entry_block: u32,
+    pub reserved: u32,
+}
+
+@repr(.c)
+pub struct CbpirBlock {
+    pub insts_start: u32,
+    pub insts_len: u32,
+    pub tail_inst: u32,
+    pub cleanups_start: u32,
+    pub cleanups_len: u32,
+    pub flags: u32,
+}
+
+@repr(.c)
+pub struct CbpirInst {
+    pub opcode: u16,
+    pub flags: u16,
+    pub result_id: u32,
+    pub type_id: u32,
+    pub op0: u32,
+    pub op1: u32,
+    pub op2: u32,
+    pub span_id: u32,
+    pub scope_id: u32,
+}
+
+@repr(.c)
+pub struct CbpirConst {
+    pub bits_or_off: u64,
+    pub len_or_hi: u32,
+    pub type_id: u32,
+}
+
+@repr(.c)
+pub struct CbpirSpan {
+    pub line: u32,
+    pub col: u16,
+    pub file_id: u16,
+}
+
+@repr(.c)
+pub struct CbpirScope {
+    pub parent_id: u32,
+    pub span_id: u32,
+}
+
+@repr(.c)
+pub struct CbpirFile {
+    pub path_sym: u32,
+    pub flags: u32,
+}
+
+// ---------------------------------------------------------------------------
+// Utility Helpers
+// ---------------------------------------------------------------------------
+pub fn cbpir_align8(v: i64) -> i64 {
+    return (v + 7) & ~7
+}
+
+// FNV-1a 64-bit deterministic hash over raw UTF-8 bytes.
+pub fn cbpir_hash_str(text: String) -> u64 {
+    let bytes = text.as_bytes()
+    let mut h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x00000100000001b3
+    for i in 0..bytes.len() {
+        h = (h ^ builtin.to[u64](bytes[i])).wrapping_mul(prime)
+    }
+    return h
+}
+
+pub fn cbpir_type_kind_from_str(kind: String) -> u8 {
+    if kind == "void" { return CBPIR_TY_VOID }
+    if kind == "bool" { return CBPIR_TY_BOOL }
+    if kind == "i8" { return CBPIR_TY_I8 }
+    if kind == "i16" { return CBPIR_TY_I16 }
+    if kind == "i32" { return CBPIR_TY_I32 }
+    if kind == "i64" { return CBPIR_TY_I64 }
+    if kind == "i128" { return CBPIR_TY_I128 }
+    if kind == "u8" { return CBPIR_TY_U8 }
+    if kind == "u16" { return CBPIR_TY_U16 }
+    if kind == "u32" { return CBPIR_TY_U32 }
+    if kind == "u64" { return CBPIR_TY_U64 }
+    if kind == "u128" { return CBPIR_TY_U128 }
+    if kind == "isize" { return CBPIR_TY_ISIZE }
+    if kind == "usize" { return CBPIR_TY_USIZE }
+    if kind == "f32" { return CBPIR_TY_F32 }
+    if kind == "f64" { return CBPIR_TY_F64 }
+    if kind == "char" { return CBPIR_TY_CHAR }
+    if kind == "String" || kind == "str" { return CBPIR_TY_STRING }
+    if kind == "bytes" { return CBPIR_TY_BYTES }
+    if kind == "mem" { return CBPIR_TY_MEM }
+    if kind == "internal_error" { return CBPIR_TY_INTERNAL_ERROR }
+    if kind == "unknown" { return CBPIR_TY_UNKNOWN }
+    if kind == "struct" || kind == "STRUCT_C" { return CBPIR_TY_STRUCT }
+    if kind == "enum" || kind == "ENUM" { return CBPIR_TY_ENUM }
+    if kind == "opt" { return CBPIR_TY_OPT }
+    if kind == "res" { return CBPIR_TY_RES }
+    if kind == "errunion" { return CBPIR_TY_ERRUNION }
+    if kind == "array" || kind == "arr" { return CBPIR_TY_ARRAY }
+    if kind == "slice" { return CBPIR_TY_SLICE }
+    if kind == "slice_mut" { return CBPIR_TY_SLICE_MUT }
+    if kind == "ptr" { return CBPIR_TY_PTR }
+    if kind == "ptr_mut" { return CBPIR_TY_PTR_MUT }
+    if kind == "ref" || kind == "REF" || kind == "heap" { return CBPIR_TY_REF }
+    if kind == "fnptr" { return CBPIR_TY_FNPTR }
+    if kind == "closure" { return CBPIR_TY_CLOSURE }
+    if kind == "dyn" { return CBPIR_TY_DYN }
+    if kind == "trait" { return CBPIR_TY_TRAIT }
+    return CBPIR_TY_INVALID
+}
+
+pub fn cbpir_atomic_ord_from_str(ord: String) -> u16 {
+    if ord == "monotonic" || ord == "Relaxed" { return CBPIR_ORD_MONOTONIC }
+    if ord == "acquire" || ord == "Acquire" { return CBPIR_ORD_ACQUIRE }
+    if ord == "release" || ord == "Release" { return CBPIR_ORD_RELEASE }
+    if ord == "acq_rel" || ord == "AcqRel" { return CBPIR_ORD_ACQ_REL }
+    if ord == "seq_cst" || ord == "SeqCst" { return CBPIR_ORD_SEQ_CST }
+    return CBPIR_ORD_NONE
+}
+
+pub fn cbpir_pack_atomic_ord(ord: u16) -> u16 {
+    return (ord & 0x7) << CBPIR_IF_ATOMIC_ORD_SHIFT
+}
+
+pub fn cbpir_unpack_atomic_ord(flags: u16) -> u16 {
+    return (flags & CBPIR_IF_ATOMIC_ORD_MASK) >> CBPIR_IF_ATOMIC_ORD_SHIFT
+}
+
+// ---------------------------------------------------------------------------
+// InternPool & Flat Binary Builder
+// ---------------------------------------------------------------------------
+pub struct CbpirInternPool {
+    pub strtab: DomainBytes,
+    pub syms: DomainVec[CbpirSym],
+    sym_index: DomainMap[String, u32],
+    pub types: DomainVec[CbpirType],
+    type_index: DomainMap[String, u32],
+    pub fields: DomainVec[CbpirField],
+    pub variants: DomainVec[CbpirVariant],
+    pub globals: DomainVec[CbpirGlobal],
+    pub funcs: DomainVec[CbpirFuncDecl],
+    pub pods: DomainVec[CbpirPod],
+    pub blocks: DomainVec[CbpirBlock],
+    pub insts: DomainVec[CbpirInst],
+    pub extra_u32: DomainVec[u32],
+    pub consts: DomainVec[CbpirConst],
+    const_index: DomainMap[String, u32],
+    pub spans: DomainVec[CbpirSpan],
+    pub scopes: DomainVec[CbpirScope],
+    pub files: DomainVec[CbpirFile],
+}
+
+fn cbpir_u32_id(v: i64) -> Result[u32, String] {
+    if v < 0 || v >= CBPIR_MAX_BYTES { return Err("cbpir: table index exceeds u32 capacity") }
+    return Ok(builtin.truncate[u32](builtin.bitcast[u64](v)))
+}
+
+fn cbpir_append_u16(mut out: DomainBytes, v: u16) -> Result[void, String] {
+    let u = builtin.to[u64](v)
+    out.push_byte(builtin.truncate[u8](u)) catch { return Err("cbpir: oom") }
+    out.push_byte(builtin.truncate[u8](u >> 8)) catch { return Err("cbpir: oom") }
+    return Ok(void)
+}
+
+fn cbpir_append_u32(mut out: DomainBytes, v: u32) -> Result[void, String] {
+    let u = builtin.to[u64](v)
+    out.push_byte(builtin.truncate[u8](u)) catch { return Err("cbpir: oom") }
+    out.push_byte(builtin.truncate[u8](u >> 8)) catch { return Err("cbpir: oom") }
+    out.push_byte(builtin.truncate[u8](u >> 16)) catch { return Err("cbpir: oom") }
+    out.push_byte(builtin.truncate[u8](u >> 24)) catch { return Err("cbpir: oom") }
+    return Ok(void)
+}
+
+fn cbpir_append_u64(mut out: DomainBytes, v: u64) -> Result[void, String] {
+    let mut i = 0
+    while i < 8 {
+        out.push_byte(builtin.truncate[u8](v >> builtin.bitcast[u64](i * 8))) catch { return Err("cbpir: oom") }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn cbpir_pad8(mut out: DomainBytes) -> Result[void, String] {
+    let target = cbpir_align8(out.len())
+    while out.len() < target {
+        out.push_byte(0) catch { return Err("cbpir: oom") }
+    }
+    return Ok(void)
+}
+
+impl CbpirInternPool {
+    pub fn create() -> Result[CbpirInternPool, String] {
+        let strtab = DomainBytes.try_with_capacity(256) catch { return Err("cbpir: oom strtab") }
+        let syms = DomainVec[CbpirSym].try_with_capacity(64) catch { strtab.drop(); return Err("cbpir: oom syms") }
+        let types = DomainVec[CbpirType].try_with_capacity(64) catch {
+            syms.drop(); strtab.drop(); return Err("cbpir: oom types")
+        }
+        let fields = DomainVec[CbpirField].try_with_capacity(64) catch {
+            types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom fields")
+        }
+        let variants = DomainVec[CbpirVariant].try_with_capacity(32) catch {
+            fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom variants")
+        }
+        let globals = DomainVec[CbpirGlobal].try_with_capacity(16) catch {
+            variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom globals")
+        }
+        let funcs = DomainVec[CbpirFuncDecl].try_with_capacity(32) catch {
+            globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom funcs")
+        }
+        let pods = DomainVec[CbpirPod].try_with_capacity(16) catch {
+            funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom pods")
+        }
+        let blocks = DomainVec[CbpirBlock].try_with_capacity(32) catch {
+            pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom blocks")
+        }
+        let insts = DomainVec[CbpirInst].try_with_capacity(128) catch {
+            blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom insts")
+        }
+        let extra_u32 = DomainVec[u32].try_with_capacity(256) catch {
+            insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom extra_u32")
+        }
+        let consts = DomainVec[CbpirConst].try_with_capacity(64) catch {
+            extra_u32.drop(); insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom consts")
+        }
+        let spans = DomainVec[CbpirSpan].try_with_capacity(64) catch {
+            consts.drop(); extra_u32.drop(); insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom spans")
+        }
+        let scopes = DomainVec[CbpirScope].try_with_capacity(32) catch {
+            spans.drop(); consts.drop(); extra_u32.drop(); insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom scopes")
+        }
+        let files = DomainVec[CbpirFile].try_with_capacity(8) catch {
+            scopes.drop(); spans.drop(); consts.drop(); extra_u32.drop(); insts.drop(); blocks.drop(); pods.drop(); funcs.drop(); globals.drop(); variants.drop(); fields.drop(); types.drop(); syms.drop(); strtab.drop(); return Err("cbpir: oom files")
+        }
+        return Ok(CbpirInternPool {
+            strtab: strtab,
+            syms: syms,
+            sym_index: DomainMap[String, u32].with_capacity(128),
+            types: types,
+            type_index: DomainMap[String, u32].with_capacity(128),
+            fields: fields,
+            variants: variants,
+            globals: globals,
+            funcs: funcs,
+            pods: pods,
+            blocks: blocks,
+            insts: insts,
+            extra_u32: extra_u32,
+            consts: consts,
+            const_index: DomainMap[String, u32].with_capacity(128),
+            spans: spans,
+            scopes: scopes,
+            files: files,
+        })
+    }
+
+    pub fn destroy(self) {
+        self.strtab.drop()
+        self.syms.drop()
+        self.sym_index.drop()
+        self.types.drop()
+        self.type_index.drop()
+        self.fields.drop()
+        self.variants.drop()
+        self.globals.drop()
+        self.funcs.drop()
+        self.pods.drop()
+        self.blocks.drop()
+        self.insts.drop()
+        self.extra_u32.drop()
+        self.consts.drop()
+        self.const_index.drop()
+        self.spans.drop()
+        self.scopes.drop()
+        self.files.drop()
+    }
+
+    // O(1) string interning -> SymId (u32). Stored NUL-terminated in StrTab.
+    pub fn intern_sym(self, text: String) -> Result[u32, String] {
+        if let Some(existing) = self.sym_index.get(text) {
+            return Ok(existing)
+        }
+        let off = try cbpir_u32_id(self.strtab.len())
+        let bytes = text.as_bytes()
+        let len = try cbpir_u32_id(bytes.len())
+        self.strtab.append_str(text) catch { return Err("cbpir: oom strtab append") }
+        self.strtab.push_byte(0) catch { return Err("cbpir: oom strtab nul") }
+        let sym_id = try cbpir_u32_id(self.syms.len())
+        self.syms.try_push(CbpirSym {
+            str_off: off,
+            str_len: len,
+            hash: cbpir_hash_str(text),
+        }) catch { return Err("cbpir: oom syms push") }
+        let _old = self.sym_index.insert(text, sym_id)
+        return Ok(sym_id)
+    }
+
+    pub fn intern_sym_opt(self, text: String) -> Result[u32, String] {
+        if text == "" { return Ok(CBPIR_NONE) }
+        return self.intern_sym(text)
+    }
+
+    // O(1) structural type interning -> TypeId (u32).
+    pub fn intern_type(self, key: String, row: CbpirType) -> Result[u32, String] {
+        if key != "" {
+            if let Some(existing) = self.type_index.get(key) {
+                return Ok(existing)
+            }
+        }
+        let type_id = try cbpir_u32_id(self.types.len())
+        self.types.try_push(row) catch { return Err("cbpir: oom types push") }
+        if key != "" {
+            let _old = self.type_index.insert(key, type_id)
+        }
+        return Ok(type_id)
+    }
+
+    // Reserve a type slot (e.g. for cyclic/named struct/enum) and patch later.
+    pub fn reserve_type(self, key: String, placeholder: CbpirType) -> Result[u32, String] {
+        let type_id = try cbpir_u32_id(self.types.len())
+        self.types.try_push(placeholder) catch { return Err("cbpir: oom types reserve") }
+        if key != "" && !self.type_index.contains(key) {
+            let _old = self.type_index.insert(key, type_id)
+        }
+        return Ok(type_id)
+    }
+
+    pub fn patch_type(self, type_id: u32, row: CbpirType) -> Result[void, String] {
+        let idx = builtin.to[i64](type_id)
+        if idx < 0 || idx >= self.types.len() { return Err("cbpir: type_id out of range") }
+        let mut ts = self.types
+        ts.index_set(idx, row)
+        return Ok(void)
+    }
+
+    // O(1) scalar constant interning -> ConstId (u32).
+    pub fn intern_const_scalar(self, bits: u64, sub_kind: u32, type_id: u32) -> Result[u32, String] {
+        let key = "S:" + fmt_u64(builtin.to[u64](sub_kind)) + ":" + fmt_u64(builtin.to[u64](type_id)) + ":" + fmt_u64(bits)
+        if let Some(existing) = self.const_index.get(key) {
+            return Ok(existing)
+        }
+        let cid = try cbpir_u32_id(self.consts.len())
+        self.consts.try_push(CbpirConst {
+            bits_or_off: bits,
+            len_or_hi: sub_kind,
+            type_id: type_id,
+        }) catch { return Err("cbpir: oom consts push") }
+        let _old = self.const_index.insert(key, cid)
+        return Ok(cid)
+    }
+
+    // O(1) string constant interning -> ConstId (u32), backed by NUL-terminated StrTab bytes.
+    pub fn intern_const_str(self, text: String, type_id: u32) -> Result[u32, String] {
+        let sym_id = try self.intern_sym(text)
+        let sym = self.syms.index_get(builtin.to[i64](sym_id))
+        let key = "T:" + fmt_u64(builtin.to[u64](type_id)) + ":" + fmt_u64(builtin.to[u64](sym_id))
+        if let Some(existing) = self.const_index.get(key) {
+            return Ok(existing)
+        }
+        let cid = try cbpir_u32_id(self.consts.len())
+        self.consts.try_push(CbpirConst {
+            bits_or_off: builtin.to[u64](sym.str_off),
+            len_or_hi: sym.str_len,
+            type_id: type_id,
+        }) catch { return Err("cbpir: oom consts str push") }
+        let _old = self.const_index.insert(key, cid)
+        return Ok(cid)
+    }
+
+    pub fn push_extra(self, word: u32) -> Result[u32, String] {
+        let idx = try cbpir_u32_id(self.extra_u32.len())
+        self.extra_u32.try_push(word) catch { return Err("cbpir: oom extra_u32") }
+        return Ok(idx)
+    }
+
+    // Serialize all 14 tables into an immutable, 8-byte-aligned CBPIR v1 blob.
+    pub fn serialize(self, module_flags: u32, pkg_name_sym: u32, entry_fn_id: u32, compute_blake3: bool) -> Result[DomainBytes, String] {
+        let span_scope_count = self.spans.len() + self.scopes.len()
+        let counts: [14]i64 = [
+            self.strtab.len(),
+            self.syms.len(),
+            self.types.len(),
+            self.fields.len(),
+            self.variants.len(),
+            self.globals.len(),
+            self.funcs.len(),
+            self.pods.len(),
+            self.blocks.len(),
+            self.insts.len(),
+            self.extra_u32.len(),
+            self.consts.len(),
+            span_scope_count,
+            self.files.len(),
+        ]
+        let mut total_size = CBPIR_PAYLOAD_OFFSET
+        for i in 0..14 {
+            let stride = CBPIR_SECTION_STRIDES[i]
+            if counts[i] < 0 || counts[i] > (CBPIR_MAX_BYTES - total_size) / stride {
+                return Err("cbpir: section size exceeds 4GiB limit")
+            }
+            total_size = cbpir_align8(total_size + counts[i] * stride)
+            if total_size > CBPIR_MAX_BYTES {
+                return Err("cbpir: total blob size exceeds 4GiB limit")
+            }
+        }
+        let mut flags = module_flags
+        if compute_blake3 { flags = flags | CBPIR_MOD_HAS_BLAKE3 }
+
+        let mut out = DomainBytes.try_with_capacity(total_size) catch { return Err("cbpir: oom output blob") }
+        self.write_blob(mut out, counts, total_size, flags, pkg_name_sym, entry_fn_id, compute_blake3) catch err {
+            out.drop()
+            return Err(err)
+        }
+        return Ok(move out)
+    }
+
+    fn write_blob(self, mut out: DomainBytes, counts: [14]i64, total_size: i64, flags: u32,
+                  pkg_name_sym: u32, entry_fn_id: u32, compute_blake3: bool) -> Result[void, String] {
+
+        // 1. Header (64 bytes)
+        try cbpir_append_u32(mut out, CBPIR_MAGIC)
+        try cbpir_append_u16(mut out, CBPIR_VERSION)
+        try cbpir_append_u16(mut out, CBPIR_HEADER_SIZE)
+        try cbpir_append_u64(mut out, builtin.bitcast[u64](total_size))
+        try cbpir_append_u64(mut out, builtin.to[u64](CBPIR_HEADER_SIZE))
+        try cbpir_append_u32(mut out, CBPIR_SECTION_COUNT)
+        try cbpir_append_u32(mut out, flags)
+        try cbpir_append_u32(mut out, pkg_name_sym)
+        try cbpir_append_u32(mut out, entry_fn_id)
+        for _ in 0..24 {
+            out.push_byte(0) catch { return Err("cbpir: oom header hash") }
+        }
+
+        // 2. Section Directory (14 * 24 = 336 bytes)
+        let mut offset = CBPIR_PAYLOAD_OFFSET
+        for i in 0..14 {
+            let stride = CBPIR_SECTION_STRIDES[i]
+            let count = counts[i]
+            try cbpir_append_u32(mut out, builtin.truncate[u32](builtin.bitcast[u64](i + 1)))
+            try cbpir_append_u32(mut out, builtin.truncate[u32](builtin.bitcast[u64](stride)))
+            try cbpir_append_u64(mut out, builtin.bitcast[u64](offset))
+            try cbpir_append_u64(mut out, builtin.bitcast[u64](count))
+            offset = cbpir_align8(offset + count * stride)
+        }
+
+        // 3. Section 1: StrTab (stride 1)
+        out.append_bytes(self.strtab) catch { return Err("cbpir: oom strtab write") }
+        try cbpir_pad8(mut out)
+
+        // 4. Section 2: SymTab (stride 16)
+        for s in self.syms {
+            try cbpir_append_u32(mut out, s.str_off)
+            try cbpir_append_u32(mut out, s.str_len)
+            try cbpir_append_u64(mut out, s.hash)
+        }
+        try cbpir_pad8(mut out)
+
+        // 5. Section 3: TypeTab (stride 32)
+        for t in self.types {
+            out.push_byte(t.kind) catch { return Err("cbpir: oom") }
+            out.push_byte(t.flags) catch { return Err("cbpir: oom") }
+            try cbpir_append_u16(mut out, t.tag_bits)
+            try cbpir_append_u32(mut out, t.align)
+            try cbpir_append_u32(mut out, t.name_sym)
+            try cbpir_append_u32(mut out, t.pkg_fp_sym)
+            try cbpir_append_u32(mut out, t.first)
+            try cbpir_append_u32(mut out, t.second)
+            try cbpir_append_u32(mut out, t.extra_start)
+            try cbpir_append_u32(mut out, t.extra_len)
+        }
+        try cbpir_pad8(mut out)
+
+        // 6. Section 4: FieldTab (stride 16)
+        for f in self.fields {
+            try cbpir_append_u32(mut out, f.name_sym)
+            try cbpir_append_u32(mut out, f.type_id)
+            try cbpir_append_u32(mut out, f.align)
+            try cbpir_append_u32(mut out, f.flags)
+        }
+        try cbpir_pad8(mut out)
+
+        // 7. Section 5: VariantTab (stride 16)
+        for v in self.variants {
+            try cbpir_append_u32(mut out, v.name_sym)
+            try cbpir_append_u32(mut out, v.params_start)
+            try cbpir_append_u32(mut out, v.params_len)
+            try cbpir_append_u32(mut out, v.tag)
+        }
+        try cbpir_pad8(mut out)
+
+        // 8. Section 6: GlobalTab (stride 32)
+        for g in self.globals {
+            out.push_byte(g.kind) catch { return Err("cbpir: oom") }
+            out.push_byte(g.flags) catch { return Err("cbpir: oom") }
+            try cbpir_append_u16(mut out, g.pad)
+            try cbpir_append_u32(mut out, g.name_sym)
+            try cbpir_append_u32(mut out, g.target_sym)
+            try cbpir_append_u32(mut out, g.type_id)
+            try cbpir_append_u32(mut out, g.extra_start)
+            try cbpir_append_u32(mut out, g.extra_len)
+            try cbpir_append_u64(mut out, g.context_id)
+        }
+        try cbpir_pad8(mut out)
+
+        // 9. Section 7: FuncDeclTab (stride 48)
+        for fd in self.funcs {
+            try cbpir_append_u32(mut out, fd.name_sym)
+            try cbpir_append_u32(mut out, fd.link_sym)
+            try cbpir_append_u32(mut out, fd.export_sym)
+            try cbpir_append_u32(mut out, fd.ret_type)
+            try cbpir_append_u32(mut out, fd.params_start)
+            try cbpir_append_u32(mut out, fd.params_len)
+            try cbpir_append_u32(mut out, fd.decl_span)
+            try cbpir_append_u32(mut out, fd.tls_dtor_fn)
+            try cbpir_append_u32(mut out, fd.flags)
+            try cbpir_append_u32(mut out, fd.pod_index)
+            try cbpir_append_u64(mut out, fd.effect_mask)
+        }
+        try cbpir_pad8(mut out)
+
+        // 10. Section 8: PodTab (stride 48)
+        for p in self.pods {
+            try cbpir_append_u32(mut out, p.fn_id)
+            try cbpir_append_u32(mut out, p.blocks_start)
+            try cbpir_append_u32(mut out, p.blocks_len)
+            try cbpir_append_u32(mut out, p.insts_start)
+            try cbpir_append_u32(mut out, p.insts_len)
+            try cbpir_append_u32(mut out, p.spans_start)
+            try cbpir_append_u32(mut out, p.spans_len)
+            try cbpir_append_u32(mut out, p.scopes_start)
+            try cbpir_append_u32(mut out, p.scopes_len)
+            try cbpir_append_u32(mut out, p.decl_span_id)
+            try cbpir_append_u32(mut out, p.entry_block)
+            try cbpir_append_u32(mut out, p.reserved)
+        }
+        try cbpir_pad8(mut out)
+
+        // 11. Section 9: BlockTab (stride 24)
+        for b in self.blocks {
+            try cbpir_append_u32(mut out, b.insts_start)
+            try cbpir_append_u32(mut out, b.insts_len)
+            try cbpir_append_u32(mut out, b.tail_inst)
+            try cbpir_append_u32(mut out, b.cleanups_start)
+            try cbpir_append_u32(mut out, b.cleanups_len)
+            try cbpir_append_u32(mut out, b.flags)
+        }
+        try cbpir_pad8(mut out)
+
+        // 12. Section 10: InstTab (stride 32)
+        for ins in self.insts {
+            try cbpir_append_u16(mut out, ins.opcode)
+            try cbpir_append_u16(mut out, ins.flags)
+            try cbpir_append_u32(mut out, ins.result_id)
+            try cbpir_append_u32(mut out, ins.type_id)
+            try cbpir_append_u32(mut out, ins.op0)
+            try cbpir_append_u32(mut out, ins.op1)
+            try cbpir_append_u32(mut out, ins.op2)
+            try cbpir_append_u32(mut out, ins.span_id)
+            try cbpir_append_u32(mut out, ins.scope_id)
+        }
+        try cbpir_pad8(mut out)
+
+        // 13. Section 11: ExtraU32Tab (stride 4)
+        for w in self.extra_u32 {
+            try cbpir_append_u32(mut out, w)
+        }
+        try cbpir_pad8(mut out)
+
+        // 14. Section 12: ConstTab (stride 16)
+        for c in self.consts {
+            try cbpir_append_u64(mut out, c.bits_or_off)
+            try cbpir_append_u32(mut out, c.len_or_hi)
+            try cbpir_append_u32(mut out, c.type_id)
+        }
+        try cbpir_pad8(mut out)
+
+        // 15. Section 13: SpanScopeTab (stride 8 — spans followed by scopes)
+        for sp in self.spans {
+            try cbpir_append_u32(mut out, sp.line)
+            try cbpir_append_u16(mut out, sp.col)
+            try cbpir_append_u16(mut out, sp.file_id)
+        }
+        for sc in self.scopes {
+            try cbpir_append_u32(mut out, sc.parent_id)
+            try cbpir_append_u32(mut out, sc.span_id)
+        }
+        try cbpir_pad8(mut out)
+
+        // 16. Section 14: FileTab (stride 8)
+        for fl in self.files {
+            try cbpir_append_u32(mut out, fl.path_sym)
+            try cbpir_append_u32(mut out, fl.flags)
+        }
+        try cbpir_pad8(mut out)
+
+        if out.len() != total_size {
+            return Err("cbpir: serialized size mismatch (" + fmt_i64(out.len()) + " != " + fmt_i64(total_size) + ")")
+        }
+
+        if compute_blake3 {
+            let covered = out.slice(64, total_size) catch { return Err("cbpir: oom blake3 slice") }
+            defer covered.drop()
+            let hex = blake3_hex_bytes(domain_byte_string(covered))
+            let digest = hex_decode(hex) catch { return Err("cbpir: blake3 decode failed") }
+            for i in 0..24 {
+                out.set(40 + i, digest.at(i) ?? 0) catch { return Err("cbpir: header checksum write failed") }
+            }
+        }
+
+        return Ok(void)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy Binary Readers & Validator
+// ---------------------------------------------------------------------------
+fn cbpir_read_word(base: i64, at: i64, width: i64) -> u64 {
+    let mut val: u64 = 0
+    let mut i = 0
+    while i < width {
+        let b = unsafe { ptr_load[u8](base, at + i) }
+        val = val | (builtin.to[u64](b) << builtin.bitcast[u64](i * 8))
+        i += 1
+    }
+    return val
+}
+
+fn cbpir_read_u8(base: i64, at: i64) -> u8 {
+    return unsafe { ptr_load[u8](base, at) }
+}
+
+fn cbpir_read_u16(base: i64, at: i64) -> u16 {
+    return builtin.truncate[u16](cbpir_read_word(base, at, 2))
+}
+
+fn cbpir_read_u32(base: i64, at: i64) -> u32 {
+    return builtin.truncate[u32](cbpir_read_word(base, at, 4))
+}
+
+fn cbpir_read_u64(base: i64, at: i64) -> u64 {
+    return cbpir_read_word(base, at, 8)
+}
+
+fn cbpir_base_ptr(bytes: DomainBytes) -> Result[i64, String] {
+    if bytes.len() < CBPIR_PAYLOAD_OFFSET { return Err("cbpir: blob too small") }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
+    if base == 0 { return Err("cbpir: null blob pointer") }
+    return Ok(base)
+}
+
+pub fn cbpir_read_section_dir(bytes: DomainBytes, index: i64) -> Result[CbpirSectionDir, String] {
+    if index < 0 || index >= 14 { return Err("cbpir: section index out of range") }
+    let base = try cbpir_base_ptr(bytes)
+    let at = 64 + index * 24
+    return Ok(CbpirSectionDir {
+        kind: cbpir_read_u32(base, at),
+        stride: cbpir_read_u32(base, at + 4),
+        offset: cbpir_read_u64(base, at + 8),
+        count: cbpir_read_u64(base, at + 16),
+    })
+}
+
+pub fn cbpir_validate_blob(bytes: DomainBytes) -> Result[CbpirHeader, String] {
+    let size = bytes.len()
+    if size < CBPIR_PAYLOAD_OFFSET || size > CBPIR_MAX_BYTES {
+        return Err("cbpir: invalid blob size")
+    }
+    if (size & 7) != 0 {
+        return Err("cbpir: blob size is not 8-byte aligned")
+    }
+    let base = try cbpir_base_ptr(bytes)
+    let magic = cbpir_read_u32(base, 0)
+    if magic != CBPIR_MAGIC { return Err("cbpir: bad magic") }
+    let version = cbpir_read_u16(base, 4)
+    if version != CBPIR_VERSION { return Err("cbpir: unsupported version") }
+    let header_size = cbpir_read_u16(base, 6)
+    let total_size = cbpir_read_u64(base, 8)
+    let dir_offset = cbpir_read_u64(base, 16)
+    let section_count = cbpir_read_u32(base, 24)
+    let module_flags = cbpir_read_u32(base, 28)
+    let pkg_name_sym = cbpir_read_u32(base, 32)
+    let entry_fn_id = cbpir_read_u32(base, 36)
+
+    if header_size != CBPIR_HEADER_SIZE || total_size != builtin.bitcast[u64](size) ||
+       dir_offset != 64 || section_count != CBPIR_SECTION_COUNT {
+        return Err("cbpir: invalid header fields")
+    }
+
+    let mut offsets: [14]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut counts: [14]i64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut expected_off = CBPIR_PAYLOAD_OFFSET
+    for i in 0..14 {
+        let at = 64 + i * 24
+        let kind = cbpir_read_u32(base, at)
+        let stride = cbpir_read_u32(base, at + 4)
+        let off_u64 = cbpir_read_u64(base, at + 8)
+        let cnt_u64 = cbpir_read_u64(base, at + 16)
+        let want_stride = CBPIR_SECTION_STRIDES[i]
+        if builtin.to[i64](kind) != i + 1 || builtin.to[i64](stride) != want_stride ||
+           off_u64 != builtin.bitcast[u64](expected_off) {
+            return Err("cbpir: invalid section directory entry " + fmt_i64(i + 1))
+        }
+        if (expected_off & 7) != 0 {
+            return Err("cbpir: unaligned section offset")
+        }
+        if cnt_u64 > builtin.bitcast[u64]((size - expected_off) / want_stride) {
+            return Err("cbpir: section overflows blob")
+        }
+        let cnt = builtin.bitcast[i64](cnt_u64)
+        offsets[i] = expected_off
+        counts[i] = cnt
+        let end = expected_off + cnt * want_stride
+        let next = cbpir_align8(end)
+        if next > size { return Err("cbpir: section alignment overflows blob") }
+        for pad in end..next {
+            if cbpir_read_u8(base, pad) != 0 {
+                return Err("cbpir: non-zero alignment padding byte")
+            }
+        }
+        expected_off = next
+    }
+    if expected_off != size {
+        return Err("cbpir: trailing bytes after final section")
+    }
+
+    // Optional BLAKE3 check (truncated 24 bytes at header offset 40..63).
+    let mut blake3_bytes: [24]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..24 {
+        blake3_bytes[i] = cbpir_read_u8(base, 40 + i)
+    }
+    if (module_flags & CBPIR_MOD_HAS_BLAKE3) != 0 {
+        let covered = bytes.slice(64, size) catch { return Err("cbpir: oom blake3 verify slice") }
+        defer covered.drop()
+        let hex = blake3_hex_bytes(domain_byte_string(covered))
+        let digest = hex_decode(hex) catch { return Err("cbpir: blake3 hex decode failed") }
+        for i in 0..24 {
+            if blake3_bytes[i] != (digest.at(i) ?? 0) {
+                return Err("cbpir: blake3 checksum mismatch")
+            }
+        }
+    }
+
+    // Validate header symbol/entry references.
+    if pkg_name_sym != CBPIR_NONE && builtin.to[i64](pkg_name_sym) >= counts[1] {
+        return Err("cbpir: pkg_name_sym out of range")
+    }
+    if entry_fn_id != CBPIR_NONE && builtin.to[i64](entry_fn_id) >= counts[6] {
+        return Err("cbpir: entry_fn_id out of range")
+    }
+
+    // Validate SymTab ranges against StrTab (including NUL terminator).
+    let strtab_len = counts[0]
+    for i in 0..counts[1] {
+        let at = offsets[1] + i * 16
+        let str_off = builtin.to[i64](cbpir_read_u32(base, at))
+        let str_len = builtin.to[i64](cbpir_read_u32(base, at + 4))
+        if str_off > strtab_len || str_len > strtab_len - str_off {
+            return Err("cbpir: sym string out of bounds")
+        }
+        if str_off + str_len < strtab_len && cbpir_read_u8(base, offsets[0] + str_off + str_len) != 0 {
+            return Err("cbpir: sym string missing NUL terminator")
+        }
+    }
+
+    // Validate TypeTab kinds.
+    for i in 0..counts[2] {
+        let at = offsets[2] + i * 32
+        let kind = cbpir_read_u8(base, at)
+        if kind == CBPIR_TY_INVALID || kind >= CBPIR_TY_COUNT {
+            return Err("cbpir: invalid type kind")
+        }
+    }
+
+    // Validate FuncDeclTab bounds.
+    for i in 0..counts[6] {
+        let at = offsets[6] + i * 48
+        let params_start = builtin.to[i64](cbpir_read_u32(base, at + 16))
+        let params_len = builtin.to[i64](cbpir_read_u32(base, at + 20))
+        let pod_index = cbpir_read_u32(base, at + 36)
+        if params_start + params_len > counts[3] {
+            return Err("cbpir: func params out of FieldTab bounds")
+        }
+        if pod_index != CBPIR_NONE && builtin.to[i64](pod_index) >= counts[7] {
+            return Err("cbpir: func pod_index out of PodTab bounds")
+        }
+    }
+
+    // Validate PodTab bounds.
+    for i in 0..counts[7] {
+        let at = offsets[7] + i * 48
+        let fn_id = builtin.to[i64](cbpir_read_u32(base, at))
+        let blocks_start = builtin.to[i64](cbpir_read_u32(base, at + 4))
+        let blocks_len = builtin.to[i64](cbpir_read_u32(base, at + 8))
+        let insts_start = builtin.to[i64](cbpir_read_u32(base, at + 12))
+        let insts_len = builtin.to[i64](cbpir_read_u32(base, at + 16))
+        let spans_start = builtin.to[i64](cbpir_read_u32(base, at + 20))
+        let spans_len = builtin.to[i64](cbpir_read_u32(base, at + 24))
+        let scopes_start = builtin.to[i64](cbpir_read_u32(base, at + 28))
+        let scopes_len = builtin.to[i64](cbpir_read_u32(base, at + 32))
+        if fn_id >= counts[6] || blocks_start + blocks_len > counts[8] ||
+           insts_start + insts_len > counts[9] || spans_start + spans_len > counts[12] ||
+           scopes_start + scopes_len > counts[12] {
+            return Err("cbpir: pod slice out of bounds")
+        }
+    }
+
+    // Validate BlockTab bounds.
+    for i in 0..counts[8] {
+        let at = offsets[8] + i * 24
+        let is_start = builtin.to[i64](cbpir_read_u32(base, at))
+        let is_len = builtin.to[i64](cbpir_read_u32(base, at + 4))
+        let cl_start = builtin.to[i64](cbpir_read_u32(base, at + 12))
+        let cl_len = builtin.to[i64](cbpir_read_u32(base, at + 16))
+        if is_start + is_len > counts[10] || cl_start + cl_len > counts[10] {
+            return Err("cbpir: block extra_u32 slice out of bounds")
+        }
+    }
+
+    // Validate InstTab dense opcodes (ZERO unknown/string opcodes).
+    for i in 0..counts[9] {
+        let at = offsets[9] + i * 32
+        let op = cbpir_read_u16(base, at)
+        if op >= CBPIR_OP_COUNT {
+            return Err("cbpir: invalid opcode " + fmt_u64(builtin.to[u64](op)))
+        }
+    }
+
+    return Ok(CbpirHeader {
+        magic: magic,
+        version: version,
+        header_size: header_size,
+        total_size: total_size,
+        dir_offset: dir_offset,
+        section_count: section_count,
+        module_flags: module_flags,
+        pkg_name_sym: pkg_name_sym,
+        entry_fn_id: entry_fn_id,
+        blake3: blake3_bytes,
+    })
+}
+
+pub fn cbpir_read_sym_str(bytes: DomainBytes, sym_id: u32) -> Result[String, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let str_dir = try cbpir_read_section_dir(bytes, 0)
+    let sym_dir = try cbpir_read_section_dir(bytes, 1)
+    let idx = builtin.to[u64](sym_id)
+    if idx >= sym_dir.count { return Err("cbpir: sym_id out of range") }
+    let at = builtin.bitcast[i64](sym_dir.offset) + builtin.bitcast[i64](idx) * 16
+    let str_off = builtin.to[i64](cbpir_read_u32(base, at))
+    let str_len = builtin.to[i64](cbpir_read_u32(base, at + 4))
+    let start = builtin.bitcast[i64](str_dir.offset) + str_off
+    let slice = bytes.slice(start, start + str_len) catch { return Err("cbpir: oom sym slice") }
+    defer slice.drop()
+    let text = slice.to_str() catch { return Err("cbpir: invalid utf8 sym") }
+    return Ok(text)
+}
+
+pub fn cbpir_read_type(bytes: DomainBytes, type_id: u32) -> Result[CbpirType, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 2)
+    let idx = builtin.to[u64](type_id)
+    if idx >= dir.count { return Err("cbpir: type_id out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 32
+    return Ok(CbpirType {
+        kind: cbpir_read_u8(base, at),
+        flags: cbpir_read_u8(base, at + 1),
+        tag_bits: cbpir_read_u16(base, at + 2),
+        align: cbpir_read_u32(base, at + 4),
+        name_sym: cbpir_read_u32(base, at + 8),
+        pkg_fp_sym: cbpir_read_u32(base, at + 12),
+        first: cbpir_read_u32(base, at + 16),
+        second: cbpir_read_u32(base, at + 20),
+        extra_start: cbpir_read_u32(base, at + 24),
+        extra_len: cbpir_read_u32(base, at + 28),
+    })
+}
+
+pub fn cbpir_read_global(bytes: DomainBytes, global_id: u32) -> Result[CbpirGlobal, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 5)
+    let idx = builtin.to[u64](global_id)
+    if idx >= dir.count { return Err("cbpir: global_id out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 32
+    return Ok(CbpirGlobal {
+        kind: cbpir_read_u8(base, at),
+        flags: cbpir_read_u8(base, at + 1),
+        pad: cbpir_read_u16(base, at + 2),
+        name_sym: cbpir_read_u32(base, at + 4),
+        target_sym: cbpir_read_u32(base, at + 8),
+        type_id: cbpir_read_u32(base, at + 12),
+        extra_start: cbpir_read_u32(base, at + 16),
+        extra_len: cbpir_read_u32(base, at + 20),
+        context_id: cbpir_read_u64(base, at + 24),
+    })
+}
+
+pub fn cbpir_read_func(bytes: DomainBytes, fn_id: u32) -> Result[CbpirFuncDecl, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 6)
+    let idx = builtin.to[u64](fn_id)
+    if idx >= dir.count { return Err("cbpir: fn_id out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 48
+    return Ok(CbpirFuncDecl {
+        name_sym: cbpir_read_u32(base, at),
+        link_sym: cbpir_read_u32(base, at + 4),
+        export_sym: cbpir_read_u32(base, at + 8),
+        ret_type: cbpir_read_u32(base, at + 12),
+        params_start: cbpir_read_u32(base, at + 16),
+        params_len: cbpir_read_u32(base, at + 20),
+        decl_span: cbpir_read_u32(base, at + 24),
+        tls_dtor_fn: cbpir_read_u32(base, at + 28),
+        flags: cbpir_read_u32(base, at + 32),
+        pod_index: cbpir_read_u32(base, at + 36),
+        effect_mask: cbpir_read_u64(base, at + 40),
+    })
+}
+
+pub fn cbpir_read_pod(bytes: DomainBytes, pod_id: u32) -> Result[CbpirPod, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 7)
+    let idx = builtin.to[u64](pod_id)
+    if idx >= dir.count { return Err("cbpir: pod_id out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 48
+    return Ok(CbpirPod {
+        fn_id: cbpir_read_u32(base, at),
+        blocks_start: cbpir_read_u32(base, at + 4),
+        blocks_len: cbpir_read_u32(base, at + 8),
+        insts_start: cbpir_read_u32(base, at + 12),
+        insts_len: cbpir_read_u32(base, at + 16),
+        spans_start: cbpir_read_u32(base, at + 20),
+        spans_len: cbpir_read_u32(base, at + 24),
+        scopes_start: cbpir_read_u32(base, at + 28),
+        scopes_len: cbpir_read_u32(base, at + 32),
+        decl_span_id: cbpir_read_u32(base, at + 36),
+        entry_block: cbpir_read_u32(base, at + 40),
+        reserved: cbpir_read_u32(base, at + 44),
+    })
+}
+
+pub fn cbpir_read_block(bytes: DomainBytes, block_id: u32) -> Result[CbpirBlock, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 8)
+    let idx = builtin.to[u64](block_id)
+    if idx >= dir.count { return Err("cbpir: block_id out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 24
+    return Ok(CbpirBlock {
+        insts_start: cbpir_read_u32(base, at),
+        insts_len: cbpir_read_u32(base, at + 4),
+        tail_inst: cbpir_read_u32(base, at + 8),
+        cleanups_start: cbpir_read_u32(base, at + 12),
+        cleanups_len: cbpir_read_u32(base, at + 16),
+        flags: cbpir_read_u32(base, at + 20),
+    })
+}
+
+pub fn cbpir_read_inst(bytes: DomainBytes, inst_id: u32) -> Result[CbpirInst, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 9)
+    let idx = builtin.to[u64](inst_id)
+    if idx >= dir.count { return Err("cbpir: inst_id out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](idx) * 32
+    return Ok(CbpirInst {
+        opcode: cbpir_read_u16(base, at),
+        flags: cbpir_read_u16(base, at + 2),
+        result_id: cbpir_read_u32(base, at + 4),
+        type_id: cbpir_read_u32(base, at + 8),
+        op0: cbpir_read_u32(base, at + 12),
+        op1: cbpir_read_u32(base, at + 16),
+        op2: cbpir_read_u32(base, at + 20),
+        span_id: cbpir_read_u32(base, at + 24),
+        scope_id: cbpir_read_u32(base, at + 28),
+    })
+}
+
+pub fn cbpir_read_extra_u32(bytes: DomainBytes, idx: u32) -> Result[u32, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 10)
+    let i = builtin.to[u64](idx)
+    if i >= dir.count { return Err("cbpir: extra_u32 index out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 4
+    return Ok(cbpir_read_u32(base, at))
+}
+
+pub fn cbpir_read_const(bytes: DomainBytes, cid: u32) -> Result[CbpirConst, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 11)
+    let i = builtin.to[u64](cid)
+    if i >= dir.count { return Err("cbpir: const_id out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 16
+    return Ok(CbpirConst {
+        bits_or_off: cbpir_read_u64(base, at),
+        len_or_hi: cbpir_read_u32(base, at + 8),
+        type_id: cbpir_read_u32(base, at + 12),
+    })
+}
+
+pub fn cbpir_read_span(bytes: DomainBytes, idx: u32) -> Result[CbpirSpan, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 12)
+    let i = builtin.to[u64](idx)
+    if i >= dir.count { return Err("cbpir: span index out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 8
+    return Ok(CbpirSpan {
+        line: cbpir_read_u32(base, at),
+        col: cbpir_read_u16(base, at + 4),
+        file_id: cbpir_read_u16(base, at + 6),
+    })
+}
+
+pub fn cbpir_read_scope(bytes: DomainBytes, idx: u32) -> Result[CbpirScope, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 12)
+    let i = builtin.to[u64](idx)
+    if i >= dir.count { return Err("cbpir: scope index out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 8
+    return Ok(CbpirScope {
+        parent_id: cbpir_read_u32(base, at),
+        span_id: cbpir_read_u32(base, at + 4),
+    })
+}
+
+pub fn cbpir_read_file(bytes: DomainBytes, idx: u32) -> Result[CbpirFile, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 13)
+    let i = builtin.to[u64](idx)
+    if i >= dir.count { return Err("cbpir: file index out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 8
+    return Ok(CbpirFile {
+        path_sym: cbpir_read_u32(base, at),
+        flags: cbpir_read_u32(base, at + 4),
+    })
+}
