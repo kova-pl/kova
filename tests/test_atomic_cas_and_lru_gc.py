@@ -132,7 +132,8 @@ class AtomicCacheTest(unittest.TestCase):
             with self.subTest(fault=fault):
                 result = subprocess.run([self.harness, "seed", self.cache, fault, data],
                                         env={**self.env, "DYLD_INSERT_LIBRARIES": str(shim),
-                                             "KOVA_TEST_PUBLISH_FAULT": fault},
+                                             "KOVA_TEST_PUBLISH_FAULT": fault,
+                                             "KEEL_CAS_DURABLE_FSYNC": "1"},
                                         text=True, capture_output=True, timeout=120)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("cannot publish cache file cas/", result.stdout)
@@ -145,11 +146,21 @@ class AtomicCacheTest(unittest.TestCase):
             with self.subTest(blocked_parent=parent):
                 result = subprocess.run([self.harness, "seed", self.cache, "reuse", data],
                                         env={**self.env, "DYLD_INSERT_LIBRARIES": str(shim),
-                                             "KOVA_TEST_BLOCKED_PARENT": str(parent.resolve())},
+                                             "KOVA_TEST_BLOCKED_PARENT": str(parent.resolve()),
+                                             "KEEL_CAS_DURABLE_FSYNC": "1"},
                                         text=True, capture_output=True, timeout=120)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("cannot sync cache file parent cas/", result.stdout)
                 self.assertEqual(self.run_harness("hit", "reuse"), "miss")
+        # Default zero-fsync fastpath skips fsync barriers on local regenerable CAS.
+        fresh_data = self.work / "fastpath-payload"
+        fresh_data.write_bytes(b"fastpath-fresh-payload")
+        for key, payload_path in (("fastpath-no-fsync-fresh", fresh_data), ("fastpath-no-fsync-reuse", data)):
+            self.run_harness("seed", key, payload_path,
+                             env={**self.env, "DYLD_INSERT_LIBRARIES": str(shim),
+                                  "KOVA_TEST_PUBLISH_FAULT": "staged",
+                                  "KOVA_TEST_BLOCKED_PARENT": str(blob.parent.resolve())})
+            self.assertEqual(self.run_harness("hit", key), "hit")
         action, blob = self.seed("recovered", data.read_bytes())
         self.assertTrue(action.is_file() and blob.is_file())
         self.assertEqual(self.run_harness("hit", "recovered"), "hit")
