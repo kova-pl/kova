@@ -1,4 +1,5 @@
 #include "llvm_bridge.h"
+#include "pir_lower_internal.h"
 #include <hotpatch_reloc_core.h>
 
 #include <lld/Common/Driver.h>
@@ -1239,6 +1240,67 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
                                           });
         if (!module)
             return invalid_assembly(diagnostic, error);
+        const auto status = verify_loaded_module(*cgu, *module, error);
+        if (status != KEEL_LLVM_BRIDGE_OK)
+            return status;
+        cgu->module = std::move(module);
+        cgu->state = State::Loaded;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_lower_pir(keel_llvm_bridge_cgu* cgu, const uint8_t* pir_blob, size_t pir_size,
+                                      const keel_llvm_bridge_pir_options* options, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CGU");
+        if (std::exchange(cgu->state, State::Finished) != State::Created)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "lower_pir requires an unloaded CGU");
+        if (!pir_blob || pir_size == 0 || !options)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "lower_pir requires a CBPIR blob and options");
+        if (options->opt_level > 5 || options->opt_level == 1 ||
+            options->sanitizer > KEEL_LLVM_BRIDGE_SANITIZER_THREAD ||
+            (options->shard_fn_count > 0 && !options->shard_fn_ids))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "invalid PIR lowering options");
+
+        keel::cbpir::CbpirView view{};
+        const char* parse_err = nullptr;
+        if (!keel::cbpir::CbpirView::parse(pir_blob, pir_size, view, &parse_err))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, parse_err ? parse_err : "invalid CBPIR v1 blob");
+
+        keel::pir::PirLowerConfig cfg;
+        cfg.opt_level = options->opt_level;
+        cfg.flags = options->flags;
+        cfg.sanitizer = options->sanitizer;
+        cfg.optimized = options->opt_level >= 2;
+        const auto triple = cgu->machine->getTargetTriple();
+        const auto dl = cgu->machine->createDataLayout();
+        cfg.is_wasm = triple.isWasm();
+        cfg.is_wasm32 = triple.getArch() == llvm::Triple::wasm32;
+        cfg.is_windows = triple.isOSWindows();
+        cfg.is_linux = triple.isOSLinux();
+        cfg.is_macos = triple.isMacOSX();
+        cfg.pointer_bits = dl.getPointerSizeInBits();
+        cfg.triple = cgu->triple;
+        cfg.data_layout = cgu->data_layout;
+        cfg.split_dwarf_name = cgu->split_dwarf_name;
+        cfg.module_name = nonempty(options->module_name) ? options->module_name : "<pir>";
+        if (options->shard_fn_count > 0) {
+            cfg.has_shard = true;
+            cfg.shard_fns.reserve(options->shard_fn_count);
+            for (uint32_t i = 0; i < options->shard_fn_count; ++i)
+                cfg.shard_fns.insert(options->shard_fn_ids[i]);
+        }
+
+        auto module = std::make_unique<llvm::Module>(cfg.module_name, cgu->context);
+        module->setTargetTriple(triple);
+        module->setDataLayout(dl);
+
+        std::string lower_err;
+        if (!keel::pir::lower_cbpir_to_module(view, cfg, cgu->context, *module, lower_err))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR,
+                        lower_err.empty() ? "CBPIR lowering failed" : lower_err);
+
         const auto status = verify_loaded_module(*cgu, *module, error);
         if (status != KEEL_LLVM_BRIDGE_OK)
             return status;

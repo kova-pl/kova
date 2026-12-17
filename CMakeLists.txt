@@ -1278,6 +1278,12 @@ else()
     else()
         add_library(keel_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge.cpp)
     endif()
+    target_sources(keel_llvm_bridge PRIVATE
+        compiler/backend/llvm/bridge/pir_types.cpp
+        compiler/backend/llvm/bridge/pir_lower.cpp
+        compiler/backend/llvm/bridge/pir_stackless.cpp
+        compiler/backend/llvm/bridge/pir_dwarf.cpp
+    )
     if(APPLE)
         target_sources(keel_llvm_bridge PRIVATE compiler/backend/llvm/bridge/macho_stack.c)
     endif()
