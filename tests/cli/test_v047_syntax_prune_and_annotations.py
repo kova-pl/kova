@@ -12,7 +12,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PUBLIC = {
-    "allow", "annotation", "callback_send", "callback_sync", "cfg", "deny", "deprecated", "derive", "expect", "export",
+    "allow", "annotation", "callback_send", "callback_sync", "cfg", "deny", "deprecated", "derive", "effects_of", "expect", "export",
     "hot", "io", "json", "must_use", "no_alloc", "no_suspend", "pure",
     "repr", "scoped", "test", "thread_bound", "unique",
 }
