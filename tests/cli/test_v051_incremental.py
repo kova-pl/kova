@@ -162,6 +162,34 @@ os.execv({str(KOVA)!r}, [{str(KOVA)!r}, *sys.argv[1:]])
         self.native(path, 41, 3, KEEL_CGU_JOBS="4")
         self.native(path, 41, 0, KEEL_CGU_JOBS="1")
 
+    def test_worker_counts_preserve_cold_native_output(self):
+        from scripts.bench_m13_workload import generate, expected_output
+
+        path = self.root / "generic"
+        path.mkdir()
+        generate(path, "C", "kova")
+        output = path / ("app.exe" if os.name == "nt" else "app")
+        baseline = None
+        for jobs in ("1", "2", "4", "8"):
+            with self.subTest(jobs=jobs):
+                env = dict(self.env, KEEL_CGU_JOBS=jobs, KOVA_PIR_VERIFY_JOBS=jobs,
+                           KEEL_GLOBAL_CACHE_DIR=str(self.root / jobs),
+                           KEEL_LOCAL_CACHE_DIR=str(self.root / (jobs + "-local")))
+                run = subprocess.run(
+                    [KOVA, "build", ".", "--release", "--timings", "--format=json", "-o", output],
+                    cwd=path, env=env, text=True, capture_output=True, timeout=120)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                timings = json.loads(run.stdout.splitlines()[-1])
+                self.assertEqual(timings["cgu_hits"], 0)
+                self.assertGreaterEqual(timings["cgu_misses"], 2)
+                self.assertEqual(subprocess.check_output([output], cwd=path, timeout=15).strip(),
+                                 str(expected_output("C")).encode())
+                artifact = output.read_bytes()
+                if baseline is None:
+                    baseline = artifact
+                self.assertTrue(artifact == baseline, f"different executable with {jobs} workers")
+                output.unlink()
+
     def test_dynamic_workers_publish_only_completed_objects(self):
         path = self.project("workers")
         self.native(path, 41, 3, KEEL_CGU_JOBS="")
