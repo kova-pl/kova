@@ -8,6 +8,8 @@ import move_flow
 import annotation_effects
 import capabilities
 import hir_frontend
+import parser_imports
+import generics
 
 const TASK_BODY: i64 = 1
 const TASK_CHILD: i64 = 2
@@ -16,13 +18,223 @@ const TASK_UNPROVED: i64 = 4
 const TASK_ROLE_SLOT: i64 = 6
 const TASK_DRAIN_SLOT: i64 = 7
 
-// Only the SDK entry installs a drain guard and pins the caller before
-// invoking its body. A same-named function or a naked TaskScope cannot.
-fn task_set_call_role(input_scope: InputScope, decl: i64, operands: i64) {
-    if !bundled_effect_declaration(input_scope, decl) || package_name(input_scope, decl) != "std.task" { return }
-    let name = token_text(token_buffer_of(input_scope), decl)
-    if name == "scope" { ivec_set(operands, TASK_ROLE_SLOT, TASK_BODY) }
-    if name == "with_cancel_shield" { ivec_set(operands, TASK_ROLE_SLOT, TASK_SHIELD) }
+// @scoped proves that the callback does not escape. Child loans additionally
+// need a drain on normal return and unwind. Only accept a linear protocol in
+// a concrete body. Bind each operand once and reuse it at every proof edge.
+// Other shapes remain valid ordinary calls without lending authority.
+struct TaskGuardCursor {
+    input: InputScope,
+    decl: DeclScope,
+    emit: EmitScope,
+    tokens: FrontendTokenBuffer,
+    at: i64,
+    end: i64,
+}
+
+fn task_group(tokens: FrontendTokenBuffer, start: i64, open: i64, close: i64) -> i64 {
+    if start < 0 || start >= ivec_len(tokens.tok_kinds) || ivec_get(tokens.tok_kinds, start) != open { return -1 }
+    let mut depth = 0
+    for i in start..ivec_len(tokens.tok_kinds) {
+        let kind = ivec_get(tokens.tok_kinds, i)
+        if kind == TOK_EOF { break }
+        if kind == open { depth += 1 }
+        if kind == close {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    return -1
+}
+
+fn task_take(mut c: TaskGuardCursor, words: []String) -> bool {
+    if c.at < 0 || c.at + words.len() > c.end { return false }
+    for i in 0..words.len() {
+        let kind = ivec_get(c.tokens.tok_kinds, c.at + i)
+        if kind == TOK_STR || kind == TOK_CHAR || token_text(c.tokens, c.at + i) != words[i] { return false }
+    }
+    c.at += words.len()
+    return true
+}
+
+fn task_ident(mut c: TaskGuardCursor) -> String {
+    if c.at < 0 || c.at >= c.end || ivec_get(c.tokens.tok_kinds, c.at) != TOK_IDENT { return "" }
+    c.at += 1
+    return token_text(c.tokens, c.at - 1)
+}
+
+fn task_binding(mut c: TaskGuardCursor) -> String {
+    if !task_take(mut c, ["let"]) { return "" }
+    let name = task_ident(mut c)
+    if !task_take(mut c, ["="]) { return "" }
+    return name
+}
+
+// A runtime ABI call is resolved as extern C even in a qualified package.
+fn task_abi(mut c: TaskGuardCursor, symbol: String) -> bool {
+    if !task_take(mut c, [symbol, "("]) { return false }
+    let table = decl_table_of(c.decl)
+    let id = lookup_fn(table, symbol)
+    return id >= 0 && is_extern_c(ivec_get(table.fn_flags, id))
+}
+
+// Local helpers must have an immutable, unaliased address parameter and a
+// visible body. Compare their declaration identities, not their names.
+fn task_helper(c: TaskGuardCursor, pos: i64) -> i64 {
+    if pos < 0 || pos >= c.end { return -1 }
+    return lookup_fn(decl_table_of(c.decl), package_declaration_name(c.input, c.decl, c.emit, pos))
+}
+
+fn task_cleanup_param(mut c: TaskGuardCursor, id: i64) -> String {
+    if id < 0 { return "" }
+    let table = decl_table_of(c.decl)
+    if is_extern_c(ivec_get(table.fn_flags, id)) { return "" }
+    let pos = ivec_get(table.fn_positions, id)
+    if pos < 0 { return "" }
+    c.at = pos + 1
+    c.end = ivec_len(c.tokens.tok_kinds)
+    if !task_take(mut c, ["("]) { return "" }
+    let arg = task_ident(mut c)
+    if !task_take(mut c, [":", "i64", ")", "->", "void", "{"]) { return "" }
+    c.end = task_group(c.tokens, c.at - 1, TOK_LBRACE, TOK_RBRACE)
+    return arg
+}
+
+fn task_drain(cursor: TaskGuardCursor, drain: i64, layout: String) -> bool {
+    let mut c = cursor
+    let address = task_cleanup_param(mut c, drain)
+    let node = task_binding(mut c)
+    return address != "" && node != "" &&
+        task_take(mut c, ["unsafe", "{", "ptr_load", "[", layout, "]", "(", address, ",", "0", ")", "}", "unsafe", "{"]) &&
+        task_abi(mut c, "keel_vthread_scope_destroy") && task_take(mut c, [node, ".", "scope", ")"]) &&
+        task_abi(mut c, "keel_coro_unpin_freeze") && task_take(mut c, [")", "}"])
+}
+
+fn task_cleanup(cursor: TaskGuardCursor, install: i64, drain: i64) -> bool {
+    let mut c = cursor
+    let arg = task_cleanup_param(mut c, install)
+    if arg == "" || !task_take(mut c, ["let"]) { return false }
+    let entry = task_ident(mut c)
+    if entry == "" || !task_take(mut c, [":", "extern"]) || c.at >= c.end || ivec_get(c.tokens.tok_kinds, c.at) != TOK_STR ||
+        token_text(c.tokens, c.at) != "C" { return false }
+    c.at += 1
+    if !task_take(mut c, ["fn", "(", "i64", ",", "i32", ")", "->", "void", "=", "|"]) { return false }
+    let context_arg = task_ident(mut c)
+    if context_arg == "" || !task_take(mut c, [":", "i64", ","]) || task_ident(mut c) == "" ||
+        !task_take(mut c, [":", "i32", "|", "{"]) || task_helper(c, c.at) != drain || task_ident(mut c) == "" ||
+        !task_take(mut c, ["(", context_arg, ")", "}", "unsafe", "{", "ptr_store"]) { return false }
+    let type_end = task_group(c.tokens, c.at, TOK_LBRACKET, TOK_RBRACKET)
+    if type_end < 0 { return false }
+    c.at = type_end + 1
+    if !task_take(mut c, ["(", arg, ",", "0", ",", entry, ")", "}"]) { return false }
+    let code = task_binding(mut c)
+    return code != "" && task_take(mut c, ["unsafe", "{", "ptr_load", "[", "i64", "]", "(", arg, ",", "0", ")", "}", "unsafe", "{"]) &&
+        task_abi(mut c, "keel_cleanup_push") && task_take(mut c, [arg, ",", "3", ",", code, ",", arg, ")", "}"]) && c.at == c.end
+}
+
+// Nothing in the prefix may have observed the callback. In particular a
+// second invocation or capture before installing the guard is not a proof.
+fn task_guard_prefix(mut c: TaskGuardCursor, callback: String, primitive: String) -> bool {
+    let mut depth = 0
+    let mut found = -1
+    let mut uses = 0
+    for i in c.at..c.end {
+        let kind = ivec_get(c.tokens.tok_kinds, i)
+        if kind == TOK_LBRACE { depth += 1 }
+        if kind == TOK_RBRACE { depth -= 1 }
+        if kind != TOK_IDENT { continue }
+        let word = token_text(c.tokens, i)
+        if word == callback { uses += 1 }
+        if word == "let" && depth == 0 { c.at = i }
+        if word == primitive && depth == 1 { found = c.at }
+    }
+    c.at = found
+    return found >= 0 && uses == 1
+}
+
+fn task_scope_guard(mut c: TaskGuardCursor, body: String) -> bool {
+    if !task_guard_prefix(mut c, body, "keel_vthread_scope_create") { return false }
+    let handle = task_binding(mut c)
+    if handle == "" || !task_take(mut c, ["unsafe", "{"]) || !task_abi(mut c, "keel_vthread_scope_create") { return false }
+    let args_end = task_group(c.tokens, c.at - 1, TOK_LPAREN, TOK_RPAREN)
+    if args_end < 0 { return false }
+    c.at = args_end + 1
+    if !task_take(mut c, ["}", "if", handle, "==", "0"]) { return false }
+    let failure_end = task_group(c.tokens, c.at, TOK_LBRACE, TOK_RBRACE)
+    if failure_end < 0 { return false }
+    c.at = failure_end + 1
+    let children = task_binding(mut c)
+    if children == "" || !task_take(mut c, ["TaskScope", "{", "handle", ":", handle, ",", "guarded", ":", "true", "}",
+        "unsafe", "{", "ptr_store", "["]) { return false }
+    let layout = task_ident(mut c)
+    if layout == "" || !task_take(mut c, ["]", "("]) { return false }
+    let guard = task_ident(mut c)
+    if guard == "" || !task_take(mut c, [",", "0", ",", layout, "{"]) { return false }
+    while !task_take(mut c, ["scope", ":", handle, ","]) {
+        if task_ident(mut c) == "" || !task_take(mut c, [":", "0", ","]) { return false }
+    }
+    if !task_take(mut c, ["}", ")", "}", "unsafe", "{"]) || !task_abi(mut c, "keel_coro_pin_freeze") ||
+        !task_take(mut c, [")", "}"]) { return false }
+    let install = task_helper(c, c.at)
+    if task_ident(mut c) == "" || !task_take(mut c, ["(", guard, ")"]) || task_binding(mut c) == "" ||
+        !task_take(mut c, [body, "(", children, ")", "unsafe", "{"]) || !task_abi(mut c, "keel_cleanup_pop") ||
+        !task_take(mut c, [guard, ")", "}"]) { return false }
+    let drain = task_helper(c, c.at)
+    return task_ident(mut c) != "" && task_take(mut c, ["(", guard, ")"]) &&
+        task_drain(c, drain, layout) && task_cleanup(c, install, drain)
+}
+
+fn task_shield(mut c: TaskGuardCursor, body: String) -> bool {
+    if !task_guard_prefix(mut c, body, "keel_cancel_shield_enter") { return false }
+    let previous = task_binding(mut c)
+    return previous != "" && task_take(mut c, ["unsafe", "{"]) && task_abi(mut c, "keel_cancel_shield_enter") &&
+        task_ident(mut c) != "" && task_take(mut c, [")", "}", "defer", "{", "unsafe", "{"]) &&
+        task_abi(mut c, "keel_cancel_shield_leave") && task_take(mut c, [previous, ")", "}", "}", "return", body, "(", ")"]) && c.at == c.end
+}
+
+fn task_guarded_template(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, template: i64, relay: bool) -> i64 {
+    if template == 0 { return 0 }
+    let signature = ivec_get(template, 3)
+    let names = ivec_get(signature, 1)
+    let start = ivec_get(signature, 7)
+    if start < 0 || (ivec_len(names) != 3 && ivec_len(names) != 2) { return 0 }
+    let tokens = token_buffer_of(input_scope)
+    let param = ivec_get(names, ivec_len(names) - 1)
+    let body = token_text(tokens, param)
+    if ivec_len(names) == 3 && pair_index_find(annotation_table_of(decl_scope).callback_bounds, param, 0) == 0 { return 0 }
+    if ivec_len(names) == 2 && !declared_callable_parameter(input_scope, decl_scope, signature, 1) { return 0 }
+    let end = task_group(tokens, start, TOK_LBRACE, TOK_RBRACE)
+    if end < 0 { return 0 }
+    let mut c = TaskGuardCursor { input: input_scope, decl: decl_scope, emit: emit_scope, tokens: tokens, at: start + 1, end: end }
+    if ivec_len(names) == 2 { return if task_shield(mut c, body) { TASK_SHIELD } else { 0 } }
+    if !relay || !task_take(mut c, ["return", "try"]) {
+        return if task_scope_guard(mut c, body) { TASK_BODY } else { 0 }
+    }
+    // The adapter may change the result, but it must forward the exact scope
+    // once and call join directly. No aliases, rebinding or indirect calls.
+    if c.at >= end { return 0 }
+    let target = package_declaration_name(input_scope, decl_scope, emit_scope, c.at)
+    let inner = lookup_function_template(specialization_queue_of(decl_scope), target)
+    if inner == 0 || task_ident(mut c) == "" { return 0 }
+    let type_end = task_group(tokens, c.at, TOK_LBRACKET, TOK_RBRACKET)
+    if type_end < 0 { return 0 }
+    c.at = type_end + 1
+    if !task_take(mut c, ["(", token_text(tokens, ivec_get(names, 0)), ",", token_text(tokens, ivec_get(names, 1)), ",", "|"]) { return 0 }
+    let child = task_ident(mut c)
+    if child == "" || !task_take(mut c, ["|", "{", "let"]) || task_ident(mut c) == "" { return 0 }
+    if task_take(mut c, [":"]) {
+        if task_ident(mut c) == "" { return 0 }
+        let result_end = task_group(tokens, c.at, TOK_LBRACKET, TOK_RBRACKET)
+        if result_end < 0 { return 0 }
+        c.at = result_end + 1
+    }
+    if !task_take(mut c, ["=", "Ok", "(", body, "(", child, ")", ")", child, ".", "join", "(", ")"]) { return 0 }
+    for i in c.at..end { if token_text(tokens, i) == body { return 0 } }
+    return task_guarded_template(input_scope, decl_scope, emit_scope, inner, false)
+}
+
+fn task_set_call_role(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, template: i64, operands: i64) {
+    let role = task_guarded_template(input_scope, decl_scope, emit_scope, template, true)
+    if role != 0 { ivec_set(operands, TASK_ROLE_SLOT, role) }
 }
 
 fn task_pending(frame_scope: FrameScope, role: i64, pos: i64) {
