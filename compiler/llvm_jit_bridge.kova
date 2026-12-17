@@ -1,0 +1,116 @@
+//! Pure LLVM 23 ORC JITLink C FFI bridge (`kova_llvm` package layer).
+//! Contains ZERO `driver_*`, `host_*`, `kova_s1_*`, or legacy KIR imports.
+package kova_stage1
+
+import runtime_abi
+import llvm_ir_lower
+import llvm_lower_cgu
+import llvm_lower_link
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+
+extern "C" fn keel_llvm_bridge_jit_run_objects(
+    object_paths: *mut usize,
+    object_count: usize,
+    runtime_dylib_path: *mut u8,
+    argc: i32,
+    argv: *mut usize,
+    out_exit_code: *mut i32,
+    error_buf: *mut u8,
+) -> i32
+extern "C" fn chdir(path: String) -> i32
+
+pub fn jit_bridge_cstr_table(items: DomainVec[String], allow_empty: bool,
+                             storage: DomainVec[DomainBytes]) -> Result[DomainBytes, String] {
+    let count = if items.len() == 0 { 1 } else { items.len() }
+    let table = try lil_bytes(count * sizeof[usize]())
+    storage.push(table)
+    let address = lil_bytes_addr(table)
+    let mut i = 0
+    for item in items {
+        if !allow_empty && item == "" { return Err("empty JIT bridge argument") }
+        let pointer = try lil_cstring(item, storage, false)
+        unsafe { ptr_store[usize](address, i, builtin.addr(pointer)) }
+        i += 1
+    }
+    return Ok(table)
+}
+
+pub fn jit_bridge_link_runtime_dylib(cgu: LilCgu, roots: LilRoots, libs: LilNativeRuntimeLibs,
+                                     output: String, storage: DomainVec[DomainBytes]) -> Result[void, String] {
+    let args = DomainVec[String].new()
+    defer args.drop()
+    let os = unsafe { keel_rt_host_os() }
+    if os == "macos" || os == "darwin" {
+        let sdk = lil_sdk_root(roots)
+        if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
+        args.push("-install_name")
+        args.push("@rpath/" + host_path_basename(output))
+        args.push("-force_load")
+        args.push(libs.full)
+        if libs.kova_core != "" {
+            args.push("-force_load")
+            args.push(libs.kova_core)
+        }
+        args.push(libs.crypto)
+        args.push("-lSystem")
+    } else if os == "linux" {
+        args.push("--whole-archive")
+        args.push(libs.full)
+        if libs.kova_core != "" { args.push(libs.kova_core) }
+        args.push("--no-whole-archive")
+        args.push(libs.crypto)
+        args.push("-lpthread")
+        args.push("-ldl")
+        args.push("-lm")
+        args.push("-lc")
+    } else {
+        return Err("unsupported JIT runtime host " + os)
+    }
+    return lil_bridge_link(cgu, 2, output, args, storage)
+}
+
+pub fn jit_bridge_invoke(objects: DomainVec[String], runtime_dylib: String,
+                         program_args: DomainVec[String], cwd: String,
+                         storage: DomainVec[DomainBytes]) -> (i32, i32, String) {
+    let obj_table = jit_bridge_cstr_table(objects, false, storage) catch message {
+        return (1, 0, message)
+    }
+    let arg_table = jit_bridge_cstr_table(program_args, true, storage) catch message {
+        return (1, 0, message)
+    }
+    let dylib_ptr = lil_cstring(runtime_dylib, storage, true) catch message {
+        return (1, 0, message)
+    }
+    let exit_slot = lil_bytes(sizeof[i32]()) catch message {
+        return (1, 0, message)
+    }
+    defer exit_slot.drop()
+    let err_buf = lil_bytes(512) catch message {
+        return (1, 0, message)
+    }
+    defer err_buf.drop()
+    let prev_cwd = if cwd != "" { unsafe { keel_rt_host_realpath(".") } } else { "" }
+    if cwd != "" && unsafe { chdir(cwd) } != 0 {
+        return (5, 0, "cannot chdir to project working directory")
+    }
+    defer {
+        if prev_cwd != "" { let _restored = unsafe { chdir(prev_cwd) } }
+    }
+    let exit_addr = lil_bytes_addr(exit_slot)
+    let status = unsafe {
+        ptr_store[i32](exit_addr, 0, 0)
+        keel_llvm_bridge_jit_run_objects(
+            ptr.from_addr[*mut usize](builtin.addr(obj_table.as_mut_ptr())),
+            builtin.lossy_to[usize](objects.len()),
+            dylib_ptr,
+            builtin.lossy_to[i32](program_args.len()),
+            ptr.from_addr[*mut usize](builtin.addr(arg_table.as_mut_ptr())),
+            ptr.from_addr[*mut i32](builtin.lossy_to[usize](exit_addr)),
+            err_buf.as_mut_ptr(),
+        )
+    }
+    let exit_code = unsafe { ptr_load[i32](exit_addr, 0) }
+    let diagnostic = lil_read_cstr(builtin.addr(err_buf.as_mut_ptr()), 512)
+    return (status, exit_code, diagnostic)
+}

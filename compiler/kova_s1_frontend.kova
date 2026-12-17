@@ -92,8 +92,10 @@ import std.mem.{ArenaMgr}
 import std.text.{split_vec}
 import llvm_kir_module.{LkpBodySource, lkp_with_body_source}
 import llvm_kir_types.{LkpModule}
+import llvm_kir_layout.{lkp_query_type_layout, lkp_free_type_layout}
 import kir_verify_borrow.{stage1_verify_pir_source}
 import stage1.pir.pir_model.{PirModule}
+import stage1.pir.pir_verify_scc.{pir_effect_index}
 
 extern "C" fn keel_buf_free(handle: i64)
 
@@ -685,6 +687,36 @@ fn stage1_c_type(input_scope: InputScope, decl_scope: DeclScope, ty: i64) -> Str
         return prefix + (if c_layout_type(input_scope, decl_scope, element, true, false, 0) { stage1_c_type(input_scope, decl_scope, element) } else { "void" })
     }
     return type_name(input_scope, decl_scope, ty)
+}
+
+fn driver_pir_c_exports(module: PirModule, declarations: LkpModule) -> Result[DomainSet[String], String] {
+    let bodies = pir_effect_index(module) catch { return Err("C header requires verified PIR") }
+    defer bodies.drop()
+    let exports = DomainSet[String].create()
+    for declaration in declarations.functions {
+        if declaration.export_symbol != "" && bodies.get(declaration.signature.name).is_some() {
+            let _added = exports.insert(declaration.export_symbol)
+        }
+    }
+    return Ok(exports)
+}
+
+fn driver_install_layout(decl_scope: DeclScope) {
+    state_install_layout(decl_scope, FrontendLayoutProvider {
+        describe: driver_layout_description, measure: driver_measure_layout,
+    })
+}
+
+fn driver_measure_layout(declarations: String, triple: String, expression: String, result: i64) {
+    let metrics = lkp_query_type_layout(declarations, triple, "", expression) catch { return }
+    defer lkp_free_type_layout(metrics)
+    let _size = ivec_push(result, builtin.lossy_to[i64](metrics.size))
+    let _align = ivec_push(result, builtin.lossy_to[i64](metrics.alignment))
+    for field in metrics.fields {
+        let _offset = ivec_push(result, builtin.lossy_to[i64](field.offset))
+        let _field_size = ivec_push(result, builtin.lossy_to[i64](field.size))
+        let _field_align = ivec_push(result, builtin.lossy_to[i64](field.alignment))
+    }
 }
 
 fn stage1_c_alignment(input_scope: InputScope, decl_scope: DeclScope, subject: i64) -> i64 {

@@ -5,7 +5,7 @@ import runtime_abi
 import build_dag
 import build_cas
 import pir_abi_image
-import stage1.pir.pir_cgu_partition.{PirShard, pir_coro_mode_enables_stackless}
+import stage1.pir.cbpir_cgu.{CbpirBackendShard, cbpir_coro_mode_enables_stackless}
 import std.mem.{ArenaMgr}
 import std.alloc.{SystemAllocator, Layout}
 import std.bytes.{BytesErr}
@@ -53,13 +53,13 @@ fn lil_join(parts: DomainVec[String], separator: String) -> String {
     return lil_take(out)
 }
 
-fn lil_reset(mut backend: LilBackend) {
+pub fn lil_reset(mut backend: LilBackend) {
     for i in 0..8 { backend.timings.index_set(i, 0) }
 }
 
-fn lil_now() -> i64 { return unsafe { keel_monotonic_now_ns() } }
+pub fn lil_now() -> i64 { return unsafe { keel_monotonic_now_ns() } }
 
-fn lil_tick(mut backend: LilBackend, index: i64, start: i64) {
+pub fn lil_tick(mut backend: LilBackend, index: i64, start: i64) {
     let elapsed = (lil_max(0, lil_now() - start) + 500) / 1000
     backend.timings.index_set(index, backend.timings.index_get(index) + elapsed)
 }
@@ -70,7 +70,7 @@ fn lil_cached_timings(mut backend: LilBackend, count: i64) {
     backend.timings.index_set(7, 1)
 }
 
-fn lil_one_cgu(mut backend: LilBackend) {
+pub fn lil_one_cgu(mut backend: LilBackend) {
     backend.timings.index_set(4, 1)
     backend.timings.index_set(6, 1)
 }
@@ -129,7 +129,7 @@ fn lil_cstring(text: String, storage: DomainVec[DomainBytes], nullable: bool) ->
     return Ok(bytes.as_mut_ptr())
 }
 
-fn lil_bytes_addr(bytes: DomainBytes) -> i64 {
+pub fn lil_bytes_addr(bytes: DomainBytes) -> i64 {
     return builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr()))
 }
 
@@ -154,17 +154,17 @@ fn lil_bridge_check(status: i32, error: DomainBytes, operation: String) -> Resul
                if message == "" { "" } else { ": " + message })
 }
 
-fn lil_target_kind(triple: String) -> u32 {
+pub fn lil_target_kind(triple: String) -> u32 {
     if str_starts_with(triple, "wasm32") { return 2 }
     if str_starts_with(triple, "wasm64") { return 3 }
     return 1
 }
 
-struct LilCgu { handle: *mut void, target: LilTarget, error: DomainBytes, input_id: String = "0/1" }
+pub struct LilCgu { pub handle: *mut void, pub target: LilTarget, pub error: DomainBytes, pub input_id: String = "0/1" }
 
-fn lil_backend_opt_supported(level: i64) -> bool { return level == 0 || (level >= 2 && level <= 5) }
+pub fn lil_backend_opt_supported(level: i64) -> bool { return level == 0 || (level >= 2 && level <= 5) }
 
-fn lil_cgu_open(options: LilBackendOptions, pic: bool, storage: DomainVec[DomainBytes]) -> Result[LilCgu, String] {
+pub fn lil_cgu_open(options: LilBackendOptions, pic: bool, storage: DomainVec[DomainBytes]) -> Result[LilCgu, String] {
     if !lil_backend_opt_supported(options.opt_level) { return Err("LLVM optimization level must be 0, 2, 3, s or z") }
     let target = LilBridgeTarget { kind: lil_target_kind(options.target), triple: try lil_cstring(options.target, storage, true) }
     let split = try lil_cstring(options.split_dwarf_name, storage, true)
@@ -219,7 +219,7 @@ fn lil_cgu_parse(cgu: LilCgu, ll: String) -> Result[void, String] {
     return lil_bridge_check(status, cgu.error, "load LLVM IR")
 }
 
-fn lil_cgu_optimize(cgu: LilCgu, opt: i64, sanitizer: u32) -> Result[void, String] {
+pub fn lil_cgu_optimize(cgu: LilCgu, opt: i64, sanitizer: u32) -> Result[void, String] {
     let level = if opt >= 4 { 2 } else { opt }
     let status = unsafe { keel_llvm_bridge_cgu_optimize_sanitized(cgu.handle, builtin.lossy_to[u32](level), sanitizer,
                                                                 cgu.error.as_mut_ptr()) }
@@ -234,7 +234,7 @@ fn lil_cgu_load(cgu: LilCgu, ll: String, options: LilBackendOptions) -> Result[v
     return Ok(void)
 }
 
-fn lil_cgu_render_ir(cgu: LilCgu) -> Result[String, String] {
+pub fn lil_cgu_render_ir(cgu: LilCgu) -> Result[String, String] {
     let scratch = unsafe { keel_make_temp_dir("keel-ir-") }
     if scratch == "" { return Err("cannot create LLVM IR scratch directory") }
     let path = host_path_join(scratch, "module.ll")
@@ -247,7 +247,7 @@ fn lil_cgu_render_ir(cgu: LilCgu) -> Result[String, String] {
     return Ok(unsafe { keel_read_file(path) })
 }
 
-fn lil_free_storage(storage: DomainVec[DomainBytes]) {
+pub fn lil_free_storage(storage: DomainVec[DomainBytes]) {
     for bytes in storage { bytes.drop() }
     storage.drop()
 }
@@ -276,7 +276,7 @@ fn lil_pir_flags(lowering: LilLowerOptions, shared: bool, legacy_spawn: bool, de
     return flags
 }
 
-fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
+pub fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
                          lowering: LilLowerOptions, options: LilBackendOptions,
                          shared: bool, legacy_spawn: bool, defines_vtables: bool,
                          shard_fns: Option[DomainVec[u32]]) -> Result[bool, String] {
@@ -329,11 +329,11 @@ fn lil_cgu_lower_pir_raw(cgu: LilCgu, blob_addr: i64, blob_len: i64,
     return Ok(options.opt_level > 0 || options.sanitizer != 0 || has_coro)
 }
 
-fn lil_bench_profile(options: LilBackendOptions) -> bool {
+pub fn lil_bench_profile(options: LilBackendOptions) -> bool {
     return options.release_symbols && unsafe { keel_env_get("KEEL_BENCH_PROFILE_BUILD") } == "1"
 }
 
-fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool) -> LilLowerOptions {
+pub fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool) -> LilLowerOptions {
     return LilLowerOptions { target: target, entry: entry && options.freestanding_archive == "", optimized: options.opt_level > 0,
         export_only: options.export_only, freestanding_archive: options.freestanding_archive,
         bench_profile: lil_bench_profile(options),
@@ -352,7 +352,7 @@ fn lil_emit_loaded_object(cgu: LilCgu, options: LilBackendOptions,
     return lil_bridge_check(status, cgu.error, "emit LLVM object")
 }
 
-fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blob_len: i64,
+pub fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blob_len: i64,
                        lowering: LilLowerOptions, options: LilBackendOptions,
                        shared: bool, legacy_spawn: bool, defines_vtables: bool,
                        shard_fns: Option[DomainVec[u32]], object: String,
@@ -378,7 +378,7 @@ fn lil_emit_pir_object(backend: LilBackend, cgu: LilCgu, blob_addr: i64, blob_le
     return emitted
 }
 
-fn lil_configured_cgus() -> Result[i64, String] {
+pub fn lil_configured_cgus() -> Result[i64, String] {
     let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
     if configured == "" || configured == "auto" { return Ok(0) }
     let error = "KEEL_CGU_COUNT must be an integer from 1 to 64 or auto"
@@ -387,7 +387,7 @@ fn lil_configured_cgus() -> Result[i64, String] {
     return Ok(if requested == 1 { -1 } else { requested })
 }
 
-fn lil_cgu_mode(options: LilBackendOptions, target_kind: u32, configured: i64) -> Result[String, String] {
+pub fn lil_cgu_mode(options: LilBackendOptions, target_kind: u32, configured: i64) -> Result[String, String] {
     let mode = unsafe { keel_env_get("KEEL_CGU_MODE") }
     let native_debug = options.opt_level == 0 && target_kind == 1
     if mode == "per-module" { return Ok(if native_debug { mode } else { "" }) }
@@ -398,21 +398,21 @@ fn lil_cgu_mode(options: LilBackendOptions, target_kind: u32, configured: i64) -
     } else { "" })
 }
 
-fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget, configured: i64) -> i64 {
+pub fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget, configured: i64) -> i64 {
     if options.macho_hotpatch || (options.keep_object != "" && !lil_retain_cgu_archive(options)) ||
        options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
        (target.kind != 1 && (options.opt_level != 0 || coro == "stackless")) { return -1 }
     return configured
 }
 
-fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarget) -> bool {
+pub fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarget) -> bool {
     return options.release_cgus && kind == 1 && (options.opt_level == 2 || options.opt_level == 3) &&
         !options.self_link && !options.release_symbols && !options.require_materialization &&
         options.keep_object == "" && options.split_dwarf_name == "" && !contains(target.triple, "-windows-")
 }
 
 struct LilShardWork {
-    shard: PirShard,
+    shard: CbpirBackendShard,
     options: LilBackendOptions,
     object: String,
     work_index: i64 = 0,
@@ -472,7 +472,7 @@ fn lil_shard_jobs() -> i64 {
 }
 
 struct LilLookupJob {
-    shards: DomainVec[PirShard],
+    shards: DomainVec[CbpirBackendShard],
     cache_root: String,
     lookup: fn(String, String, bool) -> Option[String],
     dwarf: bool,
@@ -503,7 +503,7 @@ fn lil_run_lookups(arg: *mut void) {
     }
 }
 
-fn lil_precheck_lookups(shards: DomainVec[PirShard], cache_root: String,
+fn lil_precheck_lookups(shards: DomainVec[CbpirBackendShard], cache_root: String,
                         access: LilCacheServices, dwarf: bool, jobs: i64,
                         out_paths: DomainVec[String]) -> bool {
     let count = shards.len()
@@ -794,7 +794,7 @@ fn lil_publish_misses(missed: DomainVec[LilShardWork], jobs: i64, cache_root: St
 }
 
 fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i64,
-                           decls: PirAbiImage, shards: DomainVec[PirShard], jobs: i64,
+                           vtable_count: i64, shards: DomainVec[CbpirBackendShard], jobs: i64,
                            options: LilBackendOptions, kind: u32, target: LilTarget,
                            legacy_spawn: bool, scratch: String, cache: LilCacheConfig,
                            ops: Option[LilCacheServices], dwarf: bool,
@@ -813,11 +813,8 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i6
     let prechecked = if let Some(access) = ops {
         lil_precheck_lookups(shards, cache.root, access, dwarf, jobs, prechecked_paths)
     } else { false }
-    let mut vtable_weight = 0
     let vt_per_entry = if options.opt_level == 0 { 4 } else { 1 }
-    for global in decls.globals {
-        if global.kind == "VTABLE" { vtable_weight += vt_per_entry }
-    }
+    let vtable_weight = vtable_count * vt_per_entry
     for i in 0..shards.len() {
         let shard = shards.index_get(i)
         let object = host_path_join(scratch, "module-" + i64_text(shard.index) + ".o")
@@ -873,8 +870,8 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, blob_addr: i64, blob_len: i6
 }
 
 @allow(W1001, reason: "A missing cache manifest only prevents reuse of the linked shards")
-fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
-                   blob_addr: i64, blob_len: i64, decls: PirAbiImage, shards: DomainVec[PirShard],
+pub fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
+                   blob_addr: i64, blob_len: i64, vtable_count: i64, shards: DomainVec[CbpirBackendShard],
                    legacy_spawn: bool, storage: DomainVec[DomainBytes],
                    services: Option[LilCacheServices], cache: LilCacheConfig, manifest: String,
                    dwarf: bool) -> LilBackendResult {
@@ -897,7 +894,7 @@ fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: Stri
     backend.timings.index_set(4, shards.len())
     let ops: Option[LilCacheServices] = if cache.root != "" { services } else { None }
     let jobs = lil_shard_jobs()
-    let first_miss = lil_link_shards_dynamic(backend, blob_addr, blob_len, decls, shards, jobs,
+    let first_miss = lil_link_shards_dynamic(backend, blob_addr, blob_len, vtable_count, shards, jobs,
         options, kind, cgu.target, legacy_spawn, scratch, cache, ops, dwarf, objects, keys) catch message {
         return lil_backend_status(3, "CBPIR CGU codegen error: " + message)
     }

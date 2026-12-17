@@ -5,13 +5,15 @@ package stage1.pir.cbpir_cgu
 
 import stage1.compile_baseline.cgu_partition.{r20_assign_hash_bucket}
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
-    cbpir_hash_str, cbpir_read_func, cbpir_read_pod, cbpir_read_section_dir,
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
+    cbpir_hash_str, cbpir_read_func, cbpir_read_global, cbpir_read_pod, cbpir_read_section_dir,
     cbpir_read_span, cbpir_read_sym_str, cbpir_validate_blob,
 }
 import stage1.storage.bytes.{DomainBytes}
-import stage1.storage.map.{DomainMap}
+import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
+import std.crypto.{blake3_hex}
+import std.fmt.{fmt_i64, fmt_u64}
 
 pub const CBPIR_CGU_MODE_AUTO: u8 = 0
 pub const CBPIR_CGU_MODE_PER_FILE: u8 = 1
@@ -86,7 +88,7 @@ fn cgu_u32(v: i64) -> u32 {
     return builtin.truncate[u32](builtin.bitcast[u64](v))
 }
 
-fn sort_u32_vec(mut xs: DomainVec[u32]) -> void {
+fn cbpir_cgu_sort_u32_vec(mut xs: DomainVec[u32]) -> void {
     // Insertion sort — deterministic, zero heap allocations, fast on CGU shard sizes.
     let n = xs.len()
     let mut i: i64 = 1
@@ -102,7 +104,7 @@ fn sort_u32_vec(mut xs: DomainVec[u32]) -> void {
     }
 }
 
-fn sort_u16_vec(mut xs: DomainVec[u16]) -> void {
+fn cbpir_cgu_sort_u16_vec(mut xs: DomainVec[u16]) -> void {
     let n = xs.len()
     let mut i: i64 = 1
     while i < n {
@@ -201,7 +203,7 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
         i += 1
     }
 
-    sort_u16_vec(mut unique_files)
+    cbpir_cgu_sort_u16_vec(mut unique_files)
     let file_slot_map = DomainMap[i64, i64].with_capacity(unique_files.len() + 1)
     defer file_slot_map.drop()
     if entry_file_id >= 0 {
@@ -290,7 +292,7 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
     while i < shards.len() {
         let mut sh = shards.index_get(i)
         if i == 0 || sh.fn_ids.len() > 0 {
-            sort_u32_vec(mut sh.fn_ids)
+            cbpir_cgu_sort_u32_vec(mut sh.fn_ids)
             sh.shard_id = cgu_u32(next_id)
             sh.defines_vtables = next_id == 0
             result.push(sh)
@@ -302,4 +304,137 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
     }
     shards.drop()
     return Ok(result)
+}
+
+pub struct CbpirBackendShard {
+    pub index: i64,
+    pub count: i64,
+    pub defines_vtables: bool,
+    pub key: String,
+    pub fn_ids: DomainVec[u32],
+    pub weight: i64,
+    pub invalidated: bool,
+    pub lower_coroutines: bool,
+    pub module_partition: bool,
+}
+
+pub fn cbpir_free_backend_shards(shards: DomainVec[CbpirBackendShard]) -> void {
+    let mut i: i64 = 0
+    while i < shards.len() {
+        shards.index_get(i).fn_ids.drop()
+        i += 1
+    }
+    shards.drop()
+}
+
+pub fn cbpir_coro_mode_enables_stackless(mode: String, opt_level: i64, release_opt: bool) -> bool {
+    if mode == "stackless" { return true }
+    if mode == "stackful" { return false }
+    if opt_level < 0 { return release_opt }
+    return opt_level >= 2
+}
+
+pub fn cbpir_blob_has_coro(blob: DomainBytes) -> bool {
+    let hdr = cbpir_validate_blob(blob) catch { return false }
+    return (hdr.module_flags & CBPIR_MOD_HAS_CORO) != 0
+}
+
+pub fn cbpir_blob_vtable_count(blob: DomainBytes) -> i64 {
+    let g_dir = cbpir_read_section_dir(blob, 5) catch { return 0 }
+    let g_count = builtin.bitcast[i64](g_dir.count)
+    let mut total: i64 = 0
+    let mut i: i64 = 0
+    while i < g_count {
+        let g = cbpir_read_global(blob, cgu_u32(i)) catch { break }
+        if g.kind == CBPIR_GLOBAL_VTABLE { total += 1 }
+        i += 1
+    }
+    return total
+}
+
+pub fn cbpir_auto_cgus_blob(blob: DomainBytes, release: bool) -> i64 {
+    let fn_dir = cbpir_read_section_dir(blob, 6) catch { return 1 }
+    let fn_count = builtin.bitcast[i64](fn_dir.count)
+    let mut definitions: i64 = 0
+    let files = DomainSet[i64].create()
+    defer files.drop()
+    let mut i: i64 = 0
+    while i < fn_count {
+        let fd = cbpir_read_func(blob, cgu_u32(i)) catch { break }
+        let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
+        let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
+        if !is_extern && !is_imported && fd.pod_index != CBPIR_NONE {
+            definitions += 1
+            if fd.decl_span != CBPIR_NONE {
+                if let Ok(sp) = cbpir_read_span(blob, fd.decl_span) {
+                    let _ = files.insert(builtin.to[i64](sp.file_id))
+                }
+            }
+        }
+        i += 1
+    }
+    if release {
+        if definitions < 16 { return 1 }
+        if definitions < 64 { return 4 }
+        let by_defs = definitions / 32
+        let mut target = if files.len() >= 2 {
+            if files.len() <= by_defs {
+                let per_file = definitions / files.len()
+                if per_file > 128 { definitions / 64 } else { files.len() }
+            } else { by_defs }
+        } else { by_defs }
+        if target < 4 { target = 4 }
+        return if target > 16 { 16 } else { target }
+    }
+    if definitions >= 256 {
+        let by_defs = if definitions >= 512 { 16 } else { 8 }
+        return if files.len() >= 2 && files.len() > by_defs {
+            if files.len() > 16 { 16 } else { files.len() }
+        } else { by_defs }
+    }
+    if definitions >= 64 { return 4 }
+    return 1
+}
+
+pub fn cbpir_partition_backend_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions,
+                                      fingerprint: String, fn_cache_keys: DomainVec[String],
+                                      fn_invalidated: DomainVec[bool]) -> Result[DomainVec[CbpirBackendShard], String] {
+    let raw = try cbpir_partition_cgus(blob, max_cgus, options)
+    let count = raw.len()
+    let has_coro = cbpir_blob_has_coro(blob)
+    let out = DomainVec[CbpirBackendShard].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        let sh = raw.index_get(i)
+        let mut mat = fingerprint + "\ncgu=" + fmt_i64(i) + "/" + fmt_i64(count) +
+            "\nvt=" + (if sh.defines_vtables { "1" } else { "0" })
+        let mut inv = false
+        let mut j: i64 = 0
+        while j < sh.fn_ids.len() {
+            let fid = builtin.to[i64](sh.fn_ids.index_get(j))
+            mat = mat + "\nfn=" + fmt_i64(fid)
+            if fid < fn_cache_keys.len() {
+                let fk = fn_cache_keys.index_get(fid)
+                if fk != "" { mat = mat + ":" + fk }
+            }
+            if fid < fn_invalidated.len() && fn_invalidated.index_get(fid) {
+                inv = true
+            }
+            j += 1
+        }
+        out.push(CbpirBackendShard {
+            index: i,
+            count: count,
+            defines_vtables: sh.defines_vtables,
+            key: if fingerprint == "" { "" } else { blake3_hex(mat) },
+            fn_ids: sh.fn_ids,
+            weight: sh.inst_weight,
+            invalidated: inv,
+            lower_coroutines: has_coro,
+            module_partition: options.mode == CBPIR_CGU_MODE_PER_FILE,
+        })
+        i += 1
+    }
+    raw.drop()
+    return Ok(out)
 }
