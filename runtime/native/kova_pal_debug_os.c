@@ -38,10 +38,14 @@ typedef SOCKET signal_fd_t;
 #include <pthread.h>
 #include <sched.h>
 #include <spawn.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__linux__)
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach-o/getsect.h>
+#elif defined(__linux__)
 #include <sys/random.h>
 #endif
 typedef int signal_fd_t;
@@ -824,8 +828,110 @@ void kova_pal_debug_discover_images(void) {
 #endif
 }
 
+#if defined(__APPLE__)
+static bool macho_extract_uuid(const struct mach_header* header, char out[33]) {
+    if (!header) return false;
+    const bool is64 = header->magic == MH_MAGIC_64;
+    if (!is64 && header->magic != MH_MAGIC) return false;
+    const size_t command_bytes = is64 ? sizeof(struct mach_header_64) : sizeof(struct mach_header);
+    const uint8_t* cursor = (const uint8_t*)header + command_bytes;
+    const uint8_t* end = cursor + header->sizeofcmds;
+    for (uint32_t index = 0; index < header->ncmds; ++index) {
+        if (cursor + sizeof(struct load_command) > end) break;
+        const struct load_command* command = (const struct load_command*)cursor;
+        if (command->cmdsize < sizeof(struct load_command) || command->cmdsize > (size_t)(end - cursor)) break;
+        if (command->cmd == LC_UUID && command->cmdsize >= sizeof(struct uuid_command)) {
+            const struct uuid_command* uuid = (const struct uuid_command*)command;
+            hex_bytes(out, 33, uuid->uuid, sizeof(uuid->uuid));
+            return true;
+        }
+        cursor += command->cmdsize;
+    }
+    return false;
+}
+
+static char g_keel_rt_abi_fp[64] = {0};
+static pthread_once_t g_keel_rt_abi_once = PTHREAD_ONCE_INIT;
+
+const char* keel_rt_abi_fingerprint(void);
+
+static void init_keel_rt_abi_fingerprint(void) {
+    Dl_info info;
+    if (dladdr((const void*)&keel_rt_abi_fingerprint, &info) && info.dli_fbase) {
+        char uuid[33] = {0};
+        if (macho_extract_uuid((const struct mach_header*)info.dli_fbase, uuid)) {
+            memcpy(g_keel_rt_abi_fp, uuid, 33);
+            return;
+        }
+    }
+    memcpy(g_keel_rt_abi_fp, "unknown", 8);
+}
+
+const char* keel_rt_abi_fingerprint(void) {
+    (void)pthread_once(&g_keel_rt_abi_once, init_keel_rt_abi_fingerprint);
+    return g_keel_rt_abi_fp;
+}
+
+static void keel_hardening_verify_dylib_abi(void) {
+    Dl_info info;
+    if (!dladdr((const void*)&keel_rt_abi_fingerprint, &info) || !info.dli_fbase) return;
+    const struct mach_header* main_hdr = _dyld_get_image_header(0);
+    if (!main_hdr || info.dli_fbase == (const void*)main_hdr || main_hdr->magic != MH_MAGIC_64) return;
+    unsigned long sect_size = 0;
+    const uint8_t* sect = getsectiondata((const struct mach_header_64*)main_hdr, "__DATA", "__keel_rt_abi", &sect_size);
+    if (!sect || sect_size < 32) return;
+    const char* actual = keel_rt_abi_fingerprint();
+    if (strlen(actual) < 32) return;
+    if (memcmp(sect, actual, 32) != 0) {
+        char expected[33];
+        memcpy(expected, sect, 32);
+        expected[32] = '\0';
+        char msg[512];
+        int n = snprintf(msg, sizeof(msg),
+                         "kova: fatal runtime ABI mismatch: executable expects libkeel_rt.dylib ABI %.32s, "
+                         "but loaded %.32s (%s)\nRebuild the Debug target or check DYLD_LIBRARY_PATH / RPATH.\n",
+                         expected, actual, info.dli_fname ? info.dli_fname : "libkeel_rt.dylib");
+        if (n > 0) {
+            size_t len = (size_t)n < sizeof(msg) ? (size_t)n : sizeof(msg) - 1;
+            (void)write(STDERR_FILENO, msg, len);
+        }
+        _exit(126);
+    }
+}
+#else
+const char* keel_rt_abi_fingerprint(void) {
+#ifdef KEEL_RT_ABI_HASH
+    return KEEL_RT_ABI_HASH;
+#else
+    return "keel-rt-abi-v1";
+#endif
+}
+#endif
+
+#if !defined(_WIN32)
+static void keel_hardening_raise_stack_rlimit(void) {
+    const rlim_t target = (rlim_t)(32u * 1024u * 1024u);
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_STACK, &rl) != 0) return;
+    rlim_t desired = target;
+    if (rl.rlim_max != RLIM_INFINITY && desired > rl.rlim_max) {
+        desired = rl.rlim_max;
+    }
+    if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_cur < desired) {
+        rl.rlim_cur = desired;
+        (void)setrlimit(RLIMIT_STACK, &rl);
+    }
+}
+#endif
+
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
-__attribute__((constructor)) static void keel_debug_discover_images_at_init(void) { kova_pal_debug_discover_images(); }
+__attribute__((constructor)) static void keel_debug_discover_images_at_init(void) {
+    keel_hardening_raise_stack_rlimit();
+#if defined(__APPLE__)
+    keel_hardening_verify_dylib_abi();
+#endif
+    kova_pal_debug_discover_images();
+}
 #endif
 
 
@@ -1692,6 +1798,30 @@ int keel_rt_host_unlink(const char *path) {
     return status;
 #else
     return unlink(path);
+#endif
+}
+
+uint64_t keel_rt_host_rss_bytes(void) {
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) == KERN_SUCCESS) {
+        return (uint64_t)info.resident_size;
+    }
+    return 0;
+#elif defined(__linux__)
+    FILE *file = fopen("/proc/self/statm", "r");
+    if (!file) return 0;
+    unsigned long long total_pages = 0;
+    unsigned long long resident_pages = 0;
+    const int matched = fscanf(file, "%llu %llu", &total_pages, &resident_pages);
+    fclose(file);
+    if (matched != 2) return 0;
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) return 0;
+    return (uint64_t)resident_pages * (uint64_t)page_size;
+#else
+    return 0;
 #endif
 }
 

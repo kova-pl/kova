@@ -14,6 +14,7 @@ import driver_stdio
 import host_platform
 import host_frontend_cache
 import host_cache_accel
+import host_hardening
 import host_macho_hotpatch
 import std.fmt.{Buf}
 import llvm_ir_lower.{LilLinkAction}
@@ -315,7 +316,11 @@ fn hac_link_seed_checked(recording: Option[HnoCapture], action: LilLinkAction, o
             let stamp = hca_file_stamp(resolved) catch error { return Err(error) }
             hac_seed_record_stamp(seed_check, resolved, stamp)
             flags.push(mhp_stamp(stamp))
-            if stamp.ctime_ns <= 0 {
+            if ends_with(arg, ".dylib") {
+                let dylib_abi = host_debug_dylib_abi_fingerprint(resolved)
+                if dylib_abi != "" { flags.push(dylib_abi) }
+            }
+            if stamp.ctime_ns <= 0 || ends_with(arg, ".dylib") {
                 let digest = hac_link_dependency_digest(resolved, stamp.size, os) catch error { return Err(error) }
                 flags.push(digest)
             }
@@ -697,8 +702,25 @@ fn hno_record_link_with_bytes(recording: Option[HnoCapture], action: LilLinkActi
     })
     return Ok(void)
 }
+fn hac_args_debug_dylib(args: DomainVec[String]) -> String {
+    for arg in args {
+        if starts_with(arg, "-") || starts_with(arg, "@") { continue }
+        if ends_with(arg, "/libkeel_rt.dylib") || arg == "libkeel_rt.dylib" { return arg }
+    }
+    return ""
+}
 fn hac_try_link_hit(recording: Option[HnoCapture], cache: BuildCas, record: String, action: LilLinkAction, compiler: String,
                     objects: DomainVec[String], flags: DomainVec[String]) -> Result[void, String] {
+    let active_dylib = hac_args_debug_dylib(action.args)
+    let saved_dylib_abi = build_json_text(record, "dylib_abi")
+    if active_dylib != "" {
+        if saved_dylib_abi == "" || host_inspect_macho_dylib(active_dylib).is_err() ||
+            saved_dylib_abi != host_debug_dylib_abi_fingerprint(active_dylib) {
+            return Err("debug runtime dylib ABI mismatch")
+        }
+    } else if saved_dylib_abi != "" {
+        return Err("debug runtime dylib ABI mismatch")
+    }
     let files = try hfc_json_strings(build_json_raw(record, "files"))
     defer files.drop()
     let missing = try hfc_json_strings(build_json_raw(record, "missing"))
@@ -729,6 +751,11 @@ fn hac_store_link(recording: Option[HnoCapture], cache: BuildCas, slot: String, 
     writer.field_str("binary", digest)
     writer.field_i64("binary_size", bytes.len())
     writer.field_i64("link_wall_ms", elapsed_ms)
+    let active_dylib = hac_args_debug_dylib(action.args)
+    if active_dylib != "" {
+        let dylib_abi = host_debug_dylib_abi_fingerprint(active_dylib)
+        if dylib_abi != "" { writer.field_str("dylib_abi", dylib_abi) }
+    }
     hfc_json_write_strings(writer, "files", deps.files)
     hfc_json_write_strings(writer, "missing", deps.missing)
     writer.end_object()
@@ -900,6 +927,8 @@ fn hac_hotpatch_relink(cache: BuildCas, slot: String, plan: String, output: Stri
         // ld64 reports the parent archive and its object member label.
         if resolved == "" && ends_with(path, ".o") && host_path_basename(path) == path &&
             !hfc_strings_have(action.args, path) { continue }
+        if (starts_with(path, "keel-rt-abi-") || contains(path, "/keel-rt-abi-")) &&
+            host_path_basename(path) == "abi.txt" { continue }
         files.push(path)
     }
     let deps = HacLinkDependencies { files: files, missing: missing }
@@ -921,6 +950,103 @@ fn hac_macho_hotpatch(action: LilLinkAction, link: fn(DomainVec[String]) -> Resu
 fn hac_macho_hotpatch(action: LilLinkAction, link: fn(DomainVec[String]) -> Result[void, String],
     _queue: Option[HostCacheGcQueue]) -> Result[void, String] {
     return link(action.args)
+}
+fn hac_cached_link_with_cache(recording: Option[HnoCapture], queue: Option[HostCacheGcQueue], cache_root: String,
+    os: String, action: LilLinkAction, link: fn(DomainVec[String]) -> Result[void, String], compiler: String,
+    objects: DomainVec[String], flags: DomainVec[String], seed_check: HacSeedCheck, seed: String,
+    roots: DomainVec[String]) -> Result[bool, String] {
+    let cache = try build_cas_open_with_gc(cache_root, queue)
+    defer build_cas_close(cache)
+    let slot = build_cache_path("link-actions-v2", seed)
+    let old = build_read_cache_text(cache, slot)
+    if old != "" {
+        if let Ok(_) = hac_try_link_hit(recording, cache, old, action, compiler, objects, flags) {
+            cache.fs.touch_cache_hit(slot)
+            if unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") } == "1" {
+                unsafe { keel_eprintln("[link-cache] closed link action hit") }
+            }
+            return Ok(false)
+        }
+    }
+
+    let scratch = unsafe { keel_make_temp_dir("keel-link-deps-") }
+    if scratch == "" { return Err("cannot create link dependency temp dir") }
+    let report = host_path_join(scratch, "deps")
+    defer {
+        let _file = unsafe { keel_remove_file(report) }
+        let _dir = unsafe { keel_remove_dir(scratch) }
+    }
+    let Some(args) = action.args.try_clone_owned() else { return Err("cannot clone linker args") }
+    defer args.drop()
+    if os == "macos" { args.push("-dependency_info"); args.push(report) }
+    else if os == "windows" { args.push("/linkreprofullpathrsp:" + report) }
+    else { args.push("--dependency-file=" + report) }
+    let now = unsafe { keel_wall_now_ns() }
+    // Windows file stamps are FILETIME ticks since 1601.
+    let started = if os == "windows" && now > 0 { now / 100 + 116444736000000000 } else { now }
+    if started <= 0 { return Err("invalid wall clock timestamp") }
+    let linked_at = unsafe { keel_monotonic_now_ns() }
+    try link(args)
+    let link_ended = unsafe { keel_monotonic_now_ns() }
+    let link_wall_ms = (link_ended - linked_at) / 1000000 + 1
+
+    let reported = DomainVec[String].new()
+    let files = DomainVec[String].new()
+    let missing = DomainVec[String].new()
+    defer reported.drop()
+    defer files.drop()
+    defer missing.drop()
+    hac_link_report(report, os, HacLinkDependencies { files: reported, missing: missing }) catch error {
+        hfc_debug("link cache bypass: " + error)
+        return Ok(false)
+    }
+    if reported.len() == 0 { return Ok(false) }
+    let windows_objects = DomainSet[String].create()
+    defer windows_objects.drop()
+    if os == "windows" {
+        for object in action.objects {
+            let resolved = hfc_canonical(object)
+            if resolved == "" { return Ok(false) }
+            let _ = windows_objects.insert(hac_windows_link_path(resolved))
+        }
+    }
+    for path in reported {
+        if hfc_strings_have(action.objects, path) { continue }
+        if os == "windows" {
+            if windows_objects.contains(hac_windows_link_path(hfc_canonical(path))) { continue }
+            hac_windows_link_candidates(path, action.args, roots, missing) catch { return Ok(false) }
+        }
+        // Mach-O lists bare member labels for regular archives as well
+        // as the archive itself. A directly supplied object is an argument.
+        if os == "macos" && ends_with(path, ".o") && host_path_basename(path) == path &&
+            !hfc_strings_have(action.args, path) && hfc_canonical(path) == "" { continue }
+        if os == "macos" && (starts_with(path, "keel-rt-abi-") || contains(path, "/keel-rt-abi-")) &&
+            host_path_basename(path) == "abi.txt" { continue }
+        files.push(path)
+    }
+    let deps = HacLinkDependencies { files: files, missing: missing }
+    if !hac_verify_seed_unchanged(seed_check) {
+        if seed_check.non_stampable.is_empty() { return Ok(false) }
+        objects.clear()
+        flags.clear()
+        let current = hac_link_seed(None, action, os, compiler, objects, flags, true) catch { return Ok(false) }
+        if current != seed { return Ok(false) }
+    }
+    let (debug_dylib, extra_native) = hac_debug_dylib_link(action, os)
+    let recording_active = if let Some(capture) = recording { (capture.project.get(0) ?? 0) != 0 } else { false }
+    if debug_dylib != "" && !extra_native && recording_active && unsafe { keel_env_get("KOVA_CAS_MIRROR") } == "" {
+        hac_record_debug_dylib_noop(recording, action, deps, started)
+        return Ok(true)
+    }
+    let key = hac_closed_link_key(recording, cache, action, compiler, objects, flags, deps, started) catch error {
+        hfc_debug("link cache bypass: " + error)
+        return Ok(false)
+    }
+    hac_store_link(recording, cache, slot, key, action, link_wall_ms, deps) catch error {
+        hfc_debug("link cache bypass: " + error)
+        return Ok(false)
+    }
+    return Ok(true)
 }
 pub fn hac_cached_link(frontend: Option[HfcScope], request: LilLinkAction, link: fn(DomainVec[String]) -> Result[void, String]) -> Result[void, String] {
     if request.macho_hotpatch { return hac_macho_hotpatch(request, link, hfc_gc_queue(frontend)) }
@@ -961,94 +1087,11 @@ pub fn hac_cached_link(frontend: Option[HfcScope], request: LilLinkAction, link:
         hfc_debug("link cache bypass: " + error)
         return link(request.args)
     }
-    let override = action.global_cache_dir
-    let cache = build_cas_open_with_gc(hac_global_cache_root(override), scope.gc_queue) catch { return link(action.args) }
-    defer build_cas_close(cache)
-    let slot = build_cache_path("link-actions-v2", seed)
-    let old = build_read_cache_text(cache, slot)
-    if old != "" {
-        if let Ok(_) = hac_try_link_hit(recording, cache, old, action, compiler, objects, flags) {
-            cache.fs.touch_cache_hit(slot)
-            if unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") } == "1" {
-                unsafe { keel_eprintln("[link-cache] closed link action hit") }
-            }
-            return Ok(void)
-        }
+    let cache_root = hac_global_cache_root(action.global_cache_dir)
+    let wrote = hac_cached_link_with_cache(recording, scope.gc_queue, cache_root, os, action, link, compiler,
+        objects, flags, seed_check, seed, roots) catch {
+        return link(request.args)
     }
-
-    let scratch = unsafe { keel_make_temp_dir("keel-link-deps-") }
-    if scratch == "" { return link(action.args) }
-    let report = host_path_join(scratch, "deps")
-    defer {
-        let _file = unsafe { keel_remove_file(report) }
-        let _dir = unsafe { keel_remove_dir(scratch) }
-    }
-    let Some(args) = action.args.try_clone_owned() else { return link(action.args) }
-    defer args.drop()
-    if os == "macos" { args.push("-dependency_info"); args.push(report) }
-    else if os == "windows" { args.push("/linkreprofullpathrsp:" + report) }
-    else { args.push("--dependency-file=" + report) }
-    let now = unsafe { keel_wall_now_ns() }
-    // Windows file stamps are FILETIME ticks since 1601.
-    let started = if os == "windows" && now > 0 { now / 100 + 116444736000000000 } else { now }
-    if started <= 0 { return link(action.args) }
-    let linked_at = unsafe { keel_monotonic_now_ns() }
-    link(args) catch { return link(action.args) }
-    let link_ended = unsafe { keel_monotonic_now_ns() }
-    let link_wall_ms = (link_ended - linked_at) / 1000000 + 1
-
-    let reported = DomainVec[String].new()
-    let files = DomainVec[String].new()
-    let missing = DomainVec[String].new()
-    defer reported.drop()
-    defer files.drop()
-    defer missing.drop()
-    hac_link_report(report, os, HacLinkDependencies { files: reported, missing: missing }) catch error {
-        hfc_debug("link cache bypass: " + error)
-        return Ok(void)
-    }
-    if reported.len() == 0 { return Ok(void) }
-    let windows_objects = DomainSet[String].create()
-    defer windows_objects.drop()
-    if os == "windows" {
-        for object in action.objects {
-            let resolved = hfc_canonical(object)
-            if resolved == "" { return Ok(void) }
-            let _ = windows_objects.insert(hac_windows_link_path(resolved))
-        }
-    }
-    for path in reported {
-        if hfc_strings_have(action.objects, path) { continue }
-        if os == "windows" {
-            if windows_objects.contains(hac_windows_link_path(hfc_canonical(path))) { continue }
-            hac_windows_link_candidates(path, action.args, roots, missing) catch { return Ok(void) }
-        }
-        // Mach-O lists bare member labels for regular archives as well
-        // as the archive itself. A directly supplied object is an argument.
-        if os == "macos" && ends_with(path, ".o") && host_path_basename(path) == path &&
-            !hfc_strings_have(action.args, path) && hfc_canonical(path) == "" { continue }
-        files.push(path)
-    }
-    let deps = HacLinkDependencies { files: files, missing: missing }
-    if !hac_verify_seed_unchanged(seed_check) {
-        if seed_check.non_stampable.is_empty() { return Ok(void) }
-        objects.clear()
-        flags.clear()
-        let current = hac_link_seed(None, action, os, compiler, objects, flags, true) catch { return Ok(void) }
-        if current != seed { return Ok(void) }
-    }
-    let (debug_dylib, extra_native) = hac_debug_dylib_link(action, os)
-    let recording_active = if let Some(capture) = recording { (capture.project.get(0) ?? 0) != 0 } else { false }
-    if debug_dylib != "" && !extra_native && recording_active && unsafe { keel_env_get("KOVA_CAS_MIRROR") } == "" {
-        hac_record_debug_dylib_noop(recording, action, deps, started)
-        return Ok(void)
-    }
-    let key = hac_closed_link_key(recording, cache, action, compiler, objects, flags, deps, started) catch error {
-        hfc_debug("link cache bypass: " + error)
-        return Ok(void)
-    }
-    hac_store_link(recording, cache, slot, key, action, link_wall_ms, deps) catch error {
-        hfc_debug("link cache bypass: " + error)
-    }
+    if wrote { host_cache_prune_lru(cache_root) }
     return Ok(void)
 }
