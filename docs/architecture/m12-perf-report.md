@@ -1,5 +1,23 @@
 # M12 Bootstrap Compiler Performance & Architecture Convergence Report (KOV-1765)
 
+## Throughput follow-up after #418
+
+Each cell reports **merged #418 → merged #418 with KEEL_CGU_JOBS=8 → revised defaults**.
+A and C use the same workloads and sampling procedure as the review below. These are new, interleaved measurements on the same M2 Max. The compiler binaries were Release Stage 3 from `4d9f064a6` and `f6cc634ce`. All 396 builds including the warm-up produced the expected results. Small timing differences are sensitive to other processes on the host.
+
+| Program | First (ms) | No-op (ms) | Private edit (ms) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|
+| A debug | 352.0 → 301.8 → 299.6 | 44.9 → 45.1 → 39.4 | 235.1 → 235.4 → 228.9 | 122.9 → 194.6 → 193.7 |
+| A release | 363.2 → 324.6 → 321.2 | 33.2 → 35.7 → 31.3 | 235.6 → 234.5 → 230.3 | 124.8 → 185.2 → 184.6 |
+| C debug | 1006.3 → 795.7 → 770.6 | 44.1 → 42.1 → 43.3 | 677.5 → 670.9 → 628.0 | 233.7 → 472.7 → 474.0 |
+| C release | 1298.0 → 909.6 → 880.0 | 29.7 → 30.1 → 33.0 | 765.9 → 767.7 → 716.2 | 266.6 → 484.9 → 458.9 |
+
+The generic Release first build took 32.2% less time. Raising concurrency alone accounted for most of that change. The private edit had seven CGU hits out of eight in a separate timing trace. Changing the worker count alone had little effect on that case. The full revision reduced its median time by 6.5%, still above the 550 ms target. A separate alternating Release no-op run with timing output confirmed 60 fast-path hits per version after warm-up. The medians were 26.71 and 26.79 ms, so the 3.3 ms difference in the mixed run did not reproduce consistently.
+
+The default worker limit follows the reported host CPU count up to eight, with two as the fallback when the count is unavailable. The dynamic queue also caps workers at the number of cache misses. Use `KEEL_CGU_JOBS` to set a lower limit on constrained hosts. Peak RSS increased substantially. This policy does not account for container CPU quotas or memory pressure.
+
+The compiler also reuses ordered dependency hash prefixes, indexes shard members once, avoids a second declaration-edge lookup and bulk-copies checked PIR content ranges. Digest parity passed on 384 generic roots. With caches disabled the same Release program produced identical bytes with one and eight workers. Stage 2 and Stage 3 matched for KIR, archives and executables. See the [scoped parallelism proposal](scoped-parallelism-review.md) for the separate callback and lifetime work.
+
 ## Review of PR #418
 
 The comparison below supersedes the earlier Linux experiment for the revised code. The historical numbers describe a different build, OS and linker configuration.
