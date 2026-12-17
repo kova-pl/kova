@@ -116,3 +116,16 @@ fn run(action: fn(i64) -> i64) -> i64 {
 fn main() -> i64 { return run(|x| { return x + 2 }) - 42 }
 """)
     kova.run("check", source)
+
+
+def test_scoped_generic_implementation_checked_on_specialization(kova):
+    source = kova.source("main.kova", """
+@scoped(action)
+pub fn escape[T](action: fn(T) -> T) -> fn(T) -> T { return action }
+fn identity(n: i64) -> i64 { return n }
+fn main() -> i64 {
+    let cb = escape[i64](identity)
+    return cb(0)
+}
+""")
+    assert_scoped_error(kova, source)
