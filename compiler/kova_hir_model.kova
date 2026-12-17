@@ -1,0 +1,717 @@
+//! Compact dense-ID `TypedHir` data model and annotation stripping helpers.
+//! Frontend-only annotations (`@allow`, `@expect`, `@deprecated`, `@must_use`,
+//! `@doc`, `@schema`, `@derive`, `@invariant`, etc.) are consumed in HIR and
+//! STRIPPED from `TypedHir`; ONLY ABI/codegen flags survive as bitmasks aligned
+//! 1:1 with `CBPIR_FN_*` and `CBPIR_TYF_*`.
+package kova_stage1
+
+import runtime_abi
+import kova_syntax_arena
+import kova_hir_pool
+import stage1.pir.cbpir_format.{
+    CBPIR_MOD_HAS_TLS, CBPIR_MOD_HAS_CORO,
+    CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_THREAD_BOUND,
+    CBPIR_GLOBAL_TLS,
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_BORROW_MUT_SELF,
+    CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_HAS_DEFER,
+    CBPIR_FN_NO_SANITIZE, CBPIR_FN_HOT, CBPIR_FN_COLD,
+    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_NOINLINE, CBPIR_FN_INLINEHINT,
+    CBPIR_FN_IS_PUB, CBPIR_FN_TLS_CELL,
+}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+
+// ── Effect & Semantic Bitmasks ────────────────────────────────────────────────
+
+pub const HIR_EFF_NONE: u64 = 0
+pub const HIR_EFF_MAY_SUSPEND: u64 = 1
+pub const HIR_EFF_NO_SUSPEND: u64 = 2
+pub const HIR_EFF_EFFECTS_OF: u64 = 4
+pub const HIR_EFF_PURE: u64 = 8
+pub const HIR_EFF_NO_ALLOC: u64 = 16
+pub const HIR_EFF_IO: u64 = 32
+pub const HIR_EFF_INFERRED_SUSPEND: u64 = 64
+
+// Closure orthogonal classification (Capture x Invocation x Suspension x Transfer)
+pub const HIR_CAP_BORROW: u8 = 0
+pub const HIR_CAP_BORROW_MUT: u8 = 1
+pub const HIR_CAP_MOVE: u8 = 2
+
+pub const HIR_INVOKE_SHARED: u8 = 0
+pub const HIR_INVOKE_EXCLUSIVE: u8 = 1
+pub const HIR_INVOKE_ONCE: u8 = 2
+
+pub const HIR_SUSP_NEVER: u8 = 0
+pub const HIR_SUSP_CONDITIONAL: u8 = 1
+pub const HIR_SUSP_MAY: u8 = 2
+
+pub const HIR_XFER_SEND: u8 = 0
+pub const HIR_XFER_THREAD_BOUND: u8 = 1
+
+// ── HIR Statement Kinds ───────────────────────────────────────────────────────
+
+pub const HIR_STMT_EMPTY: u16 = 0
+pub const HIR_STMT_LET: u16 = 1
+pub const HIR_STMT_ASSIGN: u16 = 2
+pub const HIR_STMT_EXPR: u16 = 3
+pub const HIR_STMT_RETURN: u16 = 4
+pub const HIR_STMT_BREAK: u16 = 5
+pub const HIR_STMT_CONTINUE: u16 = 6
+pub const HIR_STMT_WHILE: u16 = 7
+pub const HIR_STMT_FOR: u16 = 8
+pub const HIR_STMT_DEFER: u16 = 9
+pub const HIR_STMT_ERRDEFER: u16 = 10
+pub const HIR_STMT_DROP: u16 = 11
+pub const HIR_STMT_ERROR: u16 = 12
+
+// ── HIR Expression Kinds ──────────────────────────────────────────────────────
+
+pub const HIR_EXPR_ERROR: u16 = 0
+pub const HIR_EXPR_INT: u16 = 1
+pub const HIR_EXPR_FLOAT: u16 = 2
+pub const HIR_EXPR_STR: u16 = 3
+pub const HIR_EXPR_CHAR: u16 = 4
+pub const HIR_EXPR_BOOL: u16 = 5
+pub const HIR_EXPR_VOID: u16 = 6
+pub const HIR_EXPR_LOCAL: u16 = 7
+pub const HIR_EXPR_GLOBAL: u16 = 8
+pub const HIR_EXPR_FN_REF: u16 = 9
+pub const HIR_EXPR_UNARY: u16 = 10
+pub const HIR_EXPR_BINARY: u16 = 11
+pub const HIR_EXPR_CALL: u16 = 12
+pub const HIR_EXPR_METHOD_CALL: u16 = 13
+pub const HIR_EXPR_INDIRECT_CALL: u16 = 14
+pub const HIR_EXPR_FIELD: u16 = 15
+pub const HIR_EXPR_INDEX: u16 = 16
+pub const HIR_EXPR_CAST: u16 = 17
+pub const HIR_EXPR_STRUCT_LIT: u16 = 18
+pub const HIR_EXPR_ENUM_CTOR: u16 = 19
+pub const HIR_EXPR_ARRAY_LIT: u16 = 20
+pub const HIR_EXPR_TUPLE_LIT: u16 = 21
+pub const HIR_EXPR_IF: u16 = 22
+pub const HIR_EXPR_MATCH: u16 = 23
+pub const HIR_EXPR_SELECT: u16 = 24
+pub const HIR_EXPR_WITH: u16 = 25
+pub const HIR_EXPR_BLOCK: u16 = 26
+pub const HIR_EXPR_CLOSURE: u16 = 27
+pub const HIR_EXPR_TRY: u16 = 28
+pub const HIR_EXPR_ORELSE: u16 = 29
+pub const HIR_EXPR_CATCH: u16 = 30
+pub const HIR_EXPR_NEW: u16 = 31
+pub const HIR_EXPR_UNSAFE: u16 = 32
+pub const HIR_EXPR_FIELD_PROJ: u16 = 33
+pub const HIR_EXPR_FIELD_COMPOSE: u16 = 34
+pub const HIR_EXPR_FIELD_OP: u16 = 35
+pub const HIR_EXPR_SUSPEND: u16 = 36
+pub const HIR_EXPR_TEMPLATE: u16 = 37
+
+// HIR Expression Flag Bits
+pub const HIR_EFLAG_NONE: u16 = 0
+pub const HIR_EFLAG_MOVE: u16 = 1
+pub const HIR_EFLAG_MUT_ARG: u16 = 2
+pub const HIR_EFLAG_POLY_WITNESS: u16 = 4
+pub const HIR_EFLAG_LIKELY: u16 = 8
+pub const HIR_EFLAG_UNLIKELY: u16 = 16
+pub const HIR_EFLAG_BORROW_LOAN: u16 = 32
+pub const HIR_EFLAG_CALLBACK_LOAN: u16 = 64
+pub const HIR_EFLAG_TLS_ADDR: u16 = 128
+
+// Field[Root, Leaf] runtime op subcodes (stored in data3 of HIR_EXPR_FIELD_OP)
+pub const HIR_FOP_GET: u32 = 1
+pub const HIR_FOP_SET: u32 = 2
+pub const HIR_FOP_READ: u32 = 3
+pub const HIR_FOP_WRITE: u32 = 4
+pub const HIR_FOP_BORROW: u32 = 5
+pub const HIR_FOP_BORROW_MUT: u32 = 6
+
+// ── HIR Pattern Kinds ─────────────────────────────────────────────────────────
+
+pub const HIR_PAT_WILDCARD: u16 = 0
+pub const HIR_PAT_BIND: u16 = 1
+pub const HIR_PAT_LIT: u16 = 2
+pub const HIR_PAT_VARIANT: u16 = 3
+pub const HIR_PAT_TUPLE: u16 = 4
+pub const HIR_PAT_SLICE: u16 = 5
+pub const HIR_PAT_OR: u16 = 6
+pub const HIR_PAT_ERROR: u16 = 7
+
+// ── Diagnostic Severity ───────────────────────────────────────────────────────
+
+pub const HIR_DIAG_ERROR: u8 = 1
+pub const HIR_DIAG_WARNING: u8 = 2
+
+// ── Core TypedHir Records ─────────────────────────────────────────────────────
+
+pub struct HirModule {
+    pub pkg_name: String,
+    pub pkg_sym: SymId,
+    pub file_count: u32,
+    pub exports_digest: u64,
+    pub module_flags: u32,
+}
+
+pub struct HirTypeDef {
+    pub def_id: DefId,
+    pub name_sym: SymId,
+    pub pkg_sym: SymId,
+    pub type_id: TypeId,
+    pub kind: u8,
+    pub is_pub: bool,
+    pub is_imported: bool,
+    pub cbpir_flags: u8,
+    pub align: u32,
+    pub sema_flags: u32,
+    pub type_param_start: u32,
+    pub type_param_len: u32,
+    pub field_start: u32,
+    pub field_len: u32,
+    pub variant_start: u32,
+    pub variant_len: u32,
+    pub span: AstSpan,
+}
+
+pub struct HirFieldDef {
+    pub name_sym: SymId,
+    pub type_id: TypeId,
+    pub is_pub: bool,
+    pub align: u32,
+    pub cbpir_flags: u32,
+    pub has_default: bool,
+    pub span: AstSpan,
+}
+
+pub struct HirVariantDef {
+    pub name_sym: SymId,
+    pub tag: u32,
+    pub payload_start: u32,
+    pub payload_len: u32,
+    pub is_struct_payload: bool,
+    pub span: AstSpan,
+}
+
+pub struct HirTraitDef {
+    pub def_id: DefId,
+    pub name_sym: SymId,
+    pub is_pub: bool,
+    pub is_imported: bool,
+    pub method_start: u32,
+    pub method_len: u32,
+    pub span: AstSpan,
+}
+
+pub struct HirImplDef {
+    pub def_id: DefId,
+    pub trait_sym: SymId,
+    pub target_type_id: TypeId,
+    pub is_no_suspend: bool,
+    pub method_start: u32,
+    pub method_len: u32,
+    pub span: AstSpan,
+}
+
+pub struct HirGlobal {
+    pub def_id: DefId,
+    pub name_sym: SymId,
+    pub type_id: TypeId,
+    pub kind: u8,
+    pub is_pub: bool,
+    pub is_const: bool,
+    pub is_tls: bool,
+    pub has_const_int: bool,
+    pub const_int: i64,
+    pub const_str_sym: SymId,
+    pub init_expr: ExprId,
+    pub span: AstSpan,
+}
+
+pub struct HirParam {
+    pub name_sym: SymId,
+    pub type_id: TypeId,
+    pub is_mut: bool,
+    pub is_move: bool,
+    pub is_self: bool,
+    pub is_callback: bool,
+    pub local_id: LocalId,
+}
+
+pub struct HirFunc {
+    pub def_id: DefId,
+    pub name_sym: SymId,
+    pub link_sym: SymId,
+    pub export_sym: SymId,
+    pub owner_type_id: TypeId,
+    pub impl_id: DefId,
+    pub is_pub: bool,
+    pub is_imported: bool,
+    pub is_method: bool,
+    pub is_extern: bool,
+    pub is_comptime: bool,
+    pub is_generic: bool,
+    pub is_poly_witness: bool,
+    pub type_param_start: u32,
+    pub type_param_len: u32,
+    pub param_start: u32,
+    pub param_len: u32,
+    pub ret_type: TypeId,
+    pub cbpir_flags: u32,
+    pub effect_flags: u64,
+    pub effects_of_param_mask: u64,
+    pub body_id: BodyId,
+    pub span: AstSpan,
+}
+
+pub struct HirLocal {
+    pub local_id: LocalId,
+    pub name_sym: SymId,
+    pub type_id: TypeId,
+    pub is_mut: bool,
+    pub is_param: bool,
+    pub is_unique: bool,
+    pub is_tls_ref: bool,
+    pub is_effects_of_cb: bool,
+    pub closure_id: u32,
+    pub field_proj_id: u32,
+    pub loan_owner_local: LocalId,
+    pub span: AstSpan,
+}
+
+pub struct HirBody {
+    pub body_id: BodyId,
+    pub fn_id: DefId,
+    pub root_block: u32,
+    pub local_start: u32,
+    pub local_len: u32,
+    pub drop_start: u32,
+    pub drop_len: u32,
+    pub cfg_block_count: u32,
+    pub has_defer: bool,
+    pub has_errdefer: bool,
+    pub may_suspend: bool,
+    pub is_poly_witness: bool,
+}
+
+pub struct HirBlock {
+    pub block_id: u32,
+    pub stmt_start: u32,
+    pub stmt_len: u32,
+    pub tail_expr: ExprId,
+    pub scope_depth: u32,
+    pub span: AstSpan,
+}
+
+pub struct HirStmt {
+    pub kind: u16,
+    pub flags: u16,
+    pub type_id: TypeId,
+    pub span: AstSpan,
+    pub data0: u32,
+    pub data1: u32,
+    pub data2: u32,
+    pub data3: u32,
+}
+
+pub struct HirExpr {
+    pub kind: u16,
+    pub flags: u16,
+    pub type_id: TypeId,
+    pub span: AstSpan,
+    pub data0: u32,
+    pub data1: u32,
+    pub data2: u32,
+    pub data3: u32,
+}
+
+pub struct HirPattern {
+    pub kind: u16,
+    pub flags: u16,
+    pub type_id: TypeId,
+    pub local_id: LocalId,
+    pub span: AstSpan,
+    pub data0: u32,
+    pub data1: u32,
+}
+
+pub struct HirCapture {
+    pub local_id: LocalId,
+    pub name_sym: SymId,
+    pub type_id: TypeId,
+    pub by_move: bool,
+    pub by_mut: bool,
+    pub is_unique: bool,
+    pub is_consumed: bool,
+}
+
+pub struct HirClosureInfo {
+    pub closure_id: u32,
+    pub owner_fn_id: DefId,
+    pub lifted_fn_id: DefId,
+    pub env_struct_type_id: TypeId,
+    pub closure_type_id: TypeId,
+    pub capture_mode: u8,
+    pub invoke_mode: u8,
+    pub suspend_mode: u8,
+    pub transfer_mode: u8,
+    pub consumes_unique_capture: bool,
+    pub is_send: bool,
+    pub is_sync: bool,
+    pub may_suspend: bool,
+    pub capture_start: u32,
+    pub capture_len: u32,
+    pub span: AstSpan,
+}
+
+pub struct HirFieldProjInfo {
+    pub proj_id: u32,
+    pub root_type_id: TypeId,
+    pub leaf_type_id: TypeId,
+    pub hop_start: u32,
+    pub hop_len: u32,
+    pub has_invariant_root: bool,
+    pub has_unique_leaf: bool,
+    pub all_hops_visible: bool,
+    pub is_cross_pkg_root: bool,
+    pub span: AstSpan,
+}
+
+pub struct HirDropSite {
+    pub body_id: BodyId,
+    pub local_id: LocalId,
+    pub type_id: TypeId,
+    pub is_errdefer: bool,
+    pub is_conditional: bool,
+    pub span: AstSpan,
+}
+
+pub struct HirCallEdge {
+    pub caller_fn_id: DefId,
+    pub callee_fn_id: DefId,
+    pub span: AstSpan,
+}
+
+// ── Diagnostics ───────────────────────────────────────────────────────────────
+
+pub struct HirDiag {
+    pub code: String,
+    pub severity: u8,
+    pub span: AstSpan,
+    pub msg: String,
+}
+
+pub struct HirDiagnostics {
+    pub items: DomainVec[HirDiag],
+}
+
+impl HirDiagnostics {
+    pub fn new() -> HirDiagnostics {
+        return HirDiagnostics { items: DomainVec[HirDiag].with_capacity(8) }
+    }
+
+    pub fn destroy(self) -> void {
+        self.items.destroy()
+    }
+
+    pub fn error(self, code: String, span: AstSpan, msg: String) -> void {
+        self.items.push(HirDiag { code: code, severity: HIR_DIAG_ERROR, span: span, msg: msg })
+    }
+
+    pub fn warn(self, code: String, span: AstSpan, msg: String) -> void {
+        self.items.push(HirDiag { code: code, severity: HIR_DIAG_WARNING, span: span, msg: msg })
+    }
+
+    pub fn error_count(self) -> i64 {
+        let mut n: i64 = 0
+        let mut i: i64 = 0
+        while i < self.items.len() {
+            if self.items.index_get(i).severity == HIR_DIAG_ERROR { n += 1 }
+            i += 1
+        }
+        return n
+    }
+
+    pub fn warning_count(self) -> i64 {
+        let mut n: i64 = 0
+        let mut i: i64 = 0
+        while i < self.items.len() {
+            if self.items.index_get(i).severity == HIR_DIAG_WARNING { n += 1 }
+            i += 1
+        }
+        return n
+    }
+
+    pub fn has_code(self, code: String) -> bool {
+        let mut i: i64 = 0
+        while i < self.items.len() {
+            if str_eq(self.items.index_get(i).code, code) { return true }
+            i += 1
+        }
+        return false
+    }
+
+    pub fn count_code(self, code: String) -> i64 {
+        let mut n: i64 = 0
+        let mut i: i64 = 0
+        while i < self.items.len() {
+            if str_eq(self.items.index_get(i).code, code) { n += 1 }
+            i += 1
+        }
+        return n
+    }
+
+    pub fn first_msg_for_code(self, code: String) -> String {
+        let mut i: i64 = 0
+        while i < self.items.len() {
+            let d = self.items.index_get(i)
+            if str_eq(d.code, code) { return d.msg }
+            i += 1
+        }
+        return ""
+    }
+}
+
+// ── Annotation Classification (Consumed & Stripped vs ABI-Preserved) ──────────
+
+pub fn hir_is_frontend_only_annotation(name: String) -> bool {
+    return str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") ||
+        str_eq(name, "forbid") || str_eq(name, "deprecated") || str_eq(name, "must_use") ||
+        str_eq(name, "doc") || str_eq(name, "schema") || str_eq(name, "derive") ||
+        str_eq(name, "invariant") || str_eq(name, "json") || str_eq(name, "sensitive") ||
+        str_eq(name, "validate") || str_eq(name, "qualified_imports") || str_eq(name, "test") ||
+        str_eq(name, "cfg") || str_eq(name, "preview") || str_eq(name, "requires") ||
+        str_eq(name, "ensures") || str_eq(name, "loop_invariant") || str_eq(name, "annotation") ||
+        str_eq(name, "experimental") || str_eq(name, "internal")
+}
+
+pub fn hir_is_abi_annotation(name: String) -> bool {
+    return str_eq(name, "repr") || str_eq(name, "align") || str_eq(name, "export") ||
+        str_eq(name, "inline") || str_eq(name, "hot") || str_eq(name, "cold") ||
+        str_eq(name, "no_suspend") || str_eq(name, "effects_of") || str_eq(name, "tls") ||
+        str_eq(name, "thread_local") || str_eq(name, "no_sanitize") ||
+        str_eq(name, "thread_bound") || str_eq(name, "unique") ||
+        str_eq(name, "pure") || str_eq(name, "no_alloc") || str_eq(name, "io") ||
+        str_eq(name, "callback_send") || str_eq(name, "callback_sync") ||
+        str_eq(name, "sync_lock_guard") || str_eq(name, "scoped")
+}
+
+// Transient frontend-only annotation facts used during Pass 2/3, then dropped
+// (NEVER stored as raw annotations on `TypedHir`!).
+pub struct HirFrontendDeclMeta {
+    pub def_id: DefId,
+    pub is_deprecated: bool,
+    pub deprecated_msg: String,
+    pub is_must_use: bool,
+    pub allow_must_use: bool,
+    pub allow_deprecated: bool,
+    pub is_callback_send: bool,
+    pub is_callback_sync: bool,
+}
+
+// ── Top-Level TypedHir Container ──────────────────────────────────────────────
+
+pub struct TypedHir {
+    pub pool: HirInternPool,
+    pub module: HirModule,
+    pub exports: PkgExports,
+    pub types: DomainVec[HirTypeDef],
+    pub fields: DomainVec[HirFieldDef],
+    pub variants: DomainVec[HirVariantDef],
+    pub traits: DomainVec[HirTraitDef],
+    pub impls: DomainVec[HirImplDef],
+    pub globals: DomainVec[HirGlobal],
+    pub funcs: DomainVec[HirFunc],
+    pub params: DomainVec[HirParam],
+    pub bodies: DomainVec[HirBody],
+    pub blocks: DomainVec[HirBlock],
+    pub stmts: DomainVec[HirStmt],
+    pub exprs: DomainVec[HirExpr],
+    pub pats: DomainVec[HirPattern],
+    pub locals: DomainVec[HirLocal],
+    pub closures: DomainVec[HirClosureInfo],
+    pub captures: DomainVec[HirCapture],
+    pub field_projs: DomainVec[HirFieldProjInfo],
+    pub drops: DomainVec[HirDropSite],
+    pub call_edges: DomainVec[HirCallEdge],
+    pub extra_u32: DomainVec[u32],
+    pub diags: HirDiagnostics,
+    // Annotation stripping audit counters (zero raw frontend annotations retained!)
+    pub stripped_frontend_annotations: u32,
+    pub preserved_abi_flags_count: u32,
+}
+
+impl TypedHir {
+    pub fn new(pkg_name: String) -> TypedHir {
+        let pool = HirInternPool.new()
+        let pkg_sym = pool.intern_sym_opt(pkg_name)
+        return TypedHir {
+            pool: pool,
+            module: HirModule {
+                pkg_name: pkg_name,
+                pkg_sym: pkg_sym,
+                file_count: 0,
+                exports_digest: 0,
+                module_flags: 0,
+            },
+            exports: PkgExports.new(pkg_name),
+            types: DomainVec[HirTypeDef].with_capacity(16),
+            fields: DomainVec[HirFieldDef].with_capacity(32),
+            variants: DomainVec[HirVariantDef].with_capacity(16),
+            traits: DomainVec[HirTraitDef].with_capacity(8),
+            impls: DomainVec[HirImplDef].with_capacity(8),
+            globals: DomainVec[HirGlobal].with_capacity(8),
+            funcs: DomainVec[HirFunc].with_capacity(32),
+            params: DomainVec[HirParam].with_capacity(64),
+            bodies: DomainVec[HirBody].with_capacity(32),
+            blocks: DomainVec[HirBlock].with_capacity(64),
+            stmts: DomainVec[HirStmt].with_capacity(128),
+            exprs: DomainVec[HirExpr].with_capacity(256),
+            pats: DomainVec[HirPattern].with_capacity(64),
+            locals: DomainVec[HirLocal].with_capacity(64),
+            closures: DomainVec[HirClosureInfo].with_capacity(16),
+            captures: DomainVec[HirCapture].with_capacity(32),
+            field_projs: DomainVec[HirFieldProjInfo].with_capacity(16),
+            drops: DomainVec[HirDropSite].with_capacity(32),
+            call_edges: DomainVec[HirCallEdge].with_capacity(32),
+            extra_u32: DomainVec[u32].with_capacity(128),
+            diags: HirDiagnostics.new(),
+            stripped_frontend_annotations: 0,
+            preserved_abi_flags_count: 0,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.pool.destroy()
+        self.exports.destroy()
+        self.types.destroy()
+        self.fields.destroy()
+        self.variants.destroy()
+        self.traits.destroy()
+        self.impls.destroy()
+        self.globals.destroy()
+        self.funcs.destroy()
+        self.params.destroy()
+        self.bodies.destroy()
+        self.blocks.destroy()
+        self.stmts.destroy()
+        self.exprs.destroy()
+        self.pats.destroy()
+        self.locals.destroy()
+        self.closures.destroy()
+        self.captures.destroy()
+        self.field_projs.destroy()
+        self.drops.destroy()
+        self.call_edges.destroy()
+        self.extra_u32.destroy()
+        self.diags.destroy()
+    }
+
+    pub fn push_extra_vec(self, items: DomainVec[u32]) -> u32 {
+        let start = hir_u32(self.extra_u32.len())
+        let mut i: i64 = 0
+        while i < items.len() {
+            self.extra_u32.push(items.index_get(i))
+            i += 1
+        }
+        return start
+    }
+
+    pub fn alloc_expr(self, kind: u16, flags: u16, type_id: TypeId, span: AstSpan, d0: u32, d1: u32, d2: u32, d3: u32) -> ExprId {
+        let id = hir_u32(self.exprs.len())
+        self.exprs.push(HirExpr {
+            kind: kind,
+            flags: flags,
+            type_id: type_id,
+            span: span,
+            data0: d0,
+            data1: d1,
+            data2: d2,
+            data3: d3,
+        })
+        return id
+    }
+
+    pub fn alloc_stmt(self, kind: u16, flags: u16, type_id: TypeId, span: AstSpan, d0: u32, d1: u32, d2: u32, d3: u32) -> StmtId {
+        let id = hir_u32(self.stmts.len())
+        self.stmts.push(HirStmt {
+            kind: kind,
+            flags: flags,
+            type_id: type_id,
+            span: span,
+            data0: d0,
+            data1: d1,
+            data2: d2,
+            data3: d3,
+        })
+        return id
+    }
+
+    pub fn alloc_pat(self, kind: u16, flags: u16, type_id: TypeId, local_id: LocalId, span: AstSpan, d0: u32, d1: u32) -> PatId {
+        let id = hir_u32(self.pats.len())
+        self.pats.push(HirPattern {
+            kind: kind,
+            flags: flags,
+            type_id: type_id,
+            local_id: local_id,
+            span: span,
+            data0: d0,
+            data1: d1,
+        })
+        return id
+    }
+
+    pub fn find_func_by_name(self, name: String) -> DefId {
+        let mut i: i64 = 0
+        while i < self.funcs.len() {
+            let f = self.funcs.index_get(i)
+            if str_eq(self.pool.sym_text(f.name_sym), name) {
+                return f.def_id
+            }
+            i += 1
+        }
+        return HIR_NONE
+    }
+
+    pub fn find_method_on_type(self, type_id: TypeId, method_name: String) -> DefId {
+        let mut i: i64 = 0
+        while i < self.funcs.len() {
+            let f = self.funcs.index_get(i)
+            if f.is_method && f.owner_type_id == type_id && str_eq(self.pool.sym_text(f.name_sym), method_name) {
+                return f.def_id
+            }
+            i += 1
+        }
+        return HIR_NONE
+    }
+
+    pub fn find_type_def(self, def_id: DefId) -> Option[HirTypeDef] {
+        let idx = hir_i64(def_id)
+        if def_id == HIR_NONE || idx < 0 || idx >= self.types.len() { return None }
+        return Some(self.types.index_get(idx))
+    }
+
+    pub fn find_type_by_name(self, name: String) -> DefId {
+        let mut i: i64 = 0
+        while i < self.types.len() {
+            let t = self.types.index_get(i)
+            if str_eq(self.pool.sym_text(t.name_sym), name) {
+                return t.def_id
+            }
+            i += 1
+        }
+        return HIR_NONE
+    }
+
+    pub fn find_global_by_name(self, name: String) -> DefId {
+        let mut i: i64 = 0
+        while i < self.globals.len() {
+            let g = self.globals.index_get(i)
+            if str_eq(self.pool.sym_text(g.name_sym), name) {
+                return g.def_id
+            }
+            i += 1
+        }
+        return HIR_NONE
+    }
+
+    pub fn error_count(self) -> i64 {
+        return self.diags.error_count()
+    }
+}

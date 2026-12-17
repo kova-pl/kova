@@ -1,0 +1,496 @@
+//! Pass 3 orchestrator for `kova_hir`: statement/block checking, C2 SCC
+//! `BODY_EFFECT_SUSPEND` propagation + call-chain diagnostics, and `hir_run_check_pass`.
+package kova_stage1
+
+import runtime_abi
+import kinds
+import kova_syntax_arena
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve_exports
+import kova_hir_resolve
+import kova_hir_check_closures
+import kova_hir_check_expr
+import stage1.pir.cbpir_format.{
+    CBPIR_MOD_HAS_CORO,
+    CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_HAS_DEFER,
+}
+import stage1.storage.vec.{DomainVec}
+
+fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
+              ctx: HirResolveContext, mut st: FnCheckState, stmt_id: u32) -> (StmtId, TypeId, FnCheckState) {
+    let sn = arena.node(stmt_id)
+
+    if sn.kind == AST_STMT_EMPTY || sn.kind == AST_ERROR_STMT {
+        let kind: u16 = if sn.kind == AST_ERROR_STMT { HIR_STMT_ERROR } else { HIR_STMT_EMPTY }
+        return (hir.alloc_stmt(kind, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+
+    if sn.kind == AST_STMT_LET {
+        let mut declared_ty: TypeId = HIR_NONE
+        if sn.data1 != AST_NONE {
+            declared_ty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, sn.data1)
+        }
+        let (init_e, mut st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data2, declared_ty)
+        let init_row = hir.exprs.index_get(hir_i64(init_e))
+        let init_ty = init_row.type_id
+        if declared_ty != HIR_NONE && !hir.pool.types_compatible(declared_ty, init_ty) {
+            hir.diags.error("E0202", sn.span,
+                "`let` initializer type mismatch: expected `" + hir.pool.canonical_type_key(declared_ty) +
+                "`, got `" + hir.pool.canonical_type_key(init_ty) + "`")
+        }
+        let bind_ty = if declared_ty != HIR_NONE { declared_ty } else { init_ty }
+        let (pat_id, st2) = check_pattern(arena, hir, st1, sn.data0, bind_ty)
+        let pat_row = hir.pats.index_get(hir_i64(pat_id))
+        if pat_row.kind == HIR_PAT_BIND && pat_row.local_id != HIR_NONE {
+            let mut loc = hir.locals.index_get(hir_i64(pat_row.local_id))
+            loc.closure_id = find_closure_id_for_expr(hir, init_e)
+            loc.field_proj_id = find_proj_id_for_expr(hir, init_e)
+            if (init_row.flags & HIR_EFLAG_TLS_ADDR) != 0 { loc.is_tls_ref = true }
+            if (init_row.flags & HIR_EFLAG_BORROW_LOAN) != 0 && init_row.kind == HIR_EXPR_FIELD_OP {
+                let root_e = hir.exprs.index_get(hir_i64(init_row.data1))
+                if root_e.kind == HIR_EXPR_LOCAL { loc.loan_owner_local = root_e.data0 }
+            }
+            if init_row.kind == HIR_EXPR_LOCAL {
+                let src_loc = hir.locals.index_get(hir_i64(init_row.data0))
+                if src_loc.is_effects_of_cb { loc.is_effects_of_cb = true }
+            }
+            let mut ls = hir.locals
+            ls.index_set(hir_i64(pat_row.local_id), loc)
+        }
+        let mut st3 = st2
+        if sn.data3 != AST_NONE {
+            let (_eb, _et, st_e) = check_block(arena, stream_opt, hir, ctx, st2, sn.data3, HIR_TID_VOID)
+            st3 = st_e
+        }
+        let sid = hir.alloc_stmt(HIR_STMT_LET, 0, bind_ty, sn.span, pat_id, init_e, pat_row.local_id, 0)
+        return (sid, HIR_TID_VOID, st3)
+    }
+
+    if sn.kind == AST_STMT_ASSIGN {
+        let (lhs_e, st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data1, HIR_NONE)
+        let lhs_row = hir.exprs.index_get(hir_i64(lhs_e))
+        // Record mutable capture if assigning to an outer variable from inside a closure!
+        if lhs_row.kind == HIR_EXPR_LOCAL {
+            let loc = hir.locals.index_get(hir_i64(lhs_row.data0))
+            if let Some(ent) = st1.lookup_local(hir.pool.sym_text(loc.name_sym)) {
+                if ent.closure_level < st1.closure_level {
+                    st1.record_capture(hir, ent, true, false)
+                }
+            }
+        }
+        let (rhs_e, st2) = check_expr(arena, stream_opt, hir, ctx, st1, sn.data2, lhs_row.type_id)
+        let rhs_ty = hir.exprs.index_get(hir_i64(rhs_e)).type_id
+        if !hir.pool.types_compatible(lhs_row.type_id, rhs_ty) {
+            hir.diags.error("E0202", sn.span,
+                "assignment type mismatch: `" + hir.pool.canonical_type_key(lhs_row.type_id) +
+                "` vs `" + hir.pool.canonical_type_key(rhs_ty) + "`")
+        }
+        if lhs_row.kind == HIR_EXPR_FIELD || lhs_row.kind == HIR_EXPR_GLOBAL {
+            hir_check_effects_of_escape(hir, rhs_e, sn.span, "stored via assignment")
+        }
+        let sid = hir.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_VOID, sn.span, sn.data0, lhs_e, rhs_e, 0)
+        return (sid, HIR_TID_VOID, st2)
+    }
+
+    if sn.kind == AST_STMT_RETURN {
+        let mut val_e: ExprId = HIR_NONE
+        let mut st1 = st
+        if sn.data0 != AST_NONE {
+            let (ve, next_st) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, st.ret_type)
+            val_e = ve
+            st1 = next_st
+            let vty = hir.exprs.index_get(hir_i64(val_e)).type_id
+            if st1.ret_type != HIR_NONE && !hir.pool.types_compatible(st1.ret_type, vty) {
+                hir.diags.error("E0202", sn.span,
+                    "return type mismatch: expected `" + hir.pool.canonical_type_key(st1.ret_type) +
+                    "`, got `" + hir.pool.canonical_type_key(vty) + "`")
+            }
+            hir_check_effects_of_escape(hir, val_e, sn.span, "returned from function")
+        }
+        let sid = hir.alloc_stmt(HIR_STMT_RETURN, 0, st1.ret_type, sn.span, val_e, 0, 0, 0)
+        return (sid, HIR_TID_VOID, st1)
+    }
+
+    if sn.kind == AST_STMT_WHILE {
+        let is_let = (sn.flags & AST_FLAG_LET_FORM) != 0
+        let mut cur_st = st
+        cur_st.scope_depth += 1
+        let mut cond_e: ExprId = HIR_NONE
+        if is_let {
+            let (scrut, st1) = check_expr(arena, stream_opt, hir, ctx, cur_st, sn.data1, HIR_NONE)
+            cur_st = st1
+            cond_e = scrut
+            let (_p, st2) = check_pattern(arena, hir, cur_st, sn.data0, hir.exprs.index_get(hir_i64(scrut)).type_id)
+            cur_st = st2
+        } else {
+            let (ce, st1) = check_expr(arena, stream_opt, hir, ctx, cur_st, sn.data0, HIR_TID_BOOL)
+            cur_st = st1
+            cond_e = ce
+        }
+        let (body_blk, _bt, mut st_b) = check_block(arena, stream_opt, hir, ctx, cur_st, sn.data2, HIR_TID_VOID)
+        st_b.pop_scope()
+        let sid = hir.alloc_stmt(HIR_STMT_WHILE, sn.flags, HIR_TID_VOID, sn.span, cond_e, body_blk, 0, 0)
+        return (sid, HIR_TID_VOID, st_b)
+    }
+
+    if sn.kind == AST_STMT_FOR {
+        let hdr = hir_i64(sn.data0)
+        let pat_ast = arena.extra_at(hir_u32(hdr))
+        let iter_ast = arena.extra_at(hir_u32(hdr + 1))
+        let end_ast = arena.extra_at(hir_u32(hdr + 2))
+        let body_ast = arena.extra_at(hir_u32(hdr + 3))
+        let (iter_e, mut cur_st) = check_expr(arena, stream_opt, hir, ctx, st, iter_ast, HIR_NONE)
+        if end_ast != AST_NONE {
+            let (_ee, st2) = check_expr(arena, stream_opt, hir, ctx, cur_st, end_ast, HIR_TID_I64)
+            cur_st = st2
+        }
+        cur_st.scope_depth += 1
+        let (_p, st3) = check_pattern(arena, hir, cur_st, pat_ast, HIR_TID_I64)
+        let (body_blk, _bt, mut st4) = check_block(arena, stream_opt, hir, ctx, st3, body_ast, HIR_TID_VOID)
+        st4.pop_scope()
+        let sid = hir.alloc_stmt(HIR_STMT_FOR, sn.flags, HIR_TID_VOID, sn.span, iter_e, body_blk, 0, 0)
+        return (sid, HIR_TID_VOID, st4)
+    }
+
+    if sn.kind == AST_STMT_DEFER {
+        let is_err = (sn.flags & AST_FLAG_ERRDEFER) != 0
+        let (de, mut st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, HIR_TID_VOID)
+        if is_err { st1.has_errdefer = true } else { st1.has_defer = true }
+        let kind: u16 = if is_err { HIR_STMT_ERRDEFER } else { HIR_STMT_DEFER }
+        let sid = hir.alloc_stmt(kind, 0, HIR_TID_VOID, sn.span, de, 0, 0, 0)
+        return (sid, HIR_TID_VOID, st1)
+    }
+
+    if sn.kind == AST_STMT_BREAK {
+        return (hir.alloc_stmt(HIR_STMT_BREAK, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+
+    if sn.kind == AST_STMT_CONTINUE {
+        return (hir.alloc_stmt(HIR_STMT_CONTINUE, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+    }
+
+    if sn.kind == AST_STMT_COMPTIME {
+        return check_stmt(arena, stream_opt, hir, ctx, st, sn.data0)
+    }
+
+    if sn.kind == AST_STMT_EXPR {
+        let (e, st1) = check_expr(arena, stream_opt, hir, ctx, st, sn.data0, HIR_NONE)
+        let erow = hir.exprs.index_get(hir_i64(e))
+        // Consume frontend-only `@must_use` check!
+        if erow.kind == HIR_EXPR_CALL && erow.data0 != HIR_NONE && !st1.allow_must_use {
+            let fmeta = ctx.meta_for_fn(erow.data0)
+            if fmeta.is_must_use {
+                hir.diags.warn("W0910", sn.span,
+                    "unused return value of `@must_use` function `" +
+                    hir.pool.sym_text(hir.funcs.index_get(hir_i64(erow.data0)).name_sym) + "`")
+            }
+        }
+        let sid = hir.alloc_stmt(HIR_STMT_EXPR, 0, erow.type_id, sn.span, e, 0, 0, 0)
+        return (sid, erow.type_id, st1)
+    }
+
+    return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
+}
+
+fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
+               ctx: HirResolveContext, mut st: FnCheckState, block_ast_id: u32, expected: TypeId) -> (u32, TypeId, FnCheckState) {
+    let bn = arena.node(block_ast_id)
+    if bn.kind != AST_BLOCK {
+        let (e, st1) = check_expr(arena, stream_opt, hir, ctx, st, block_ast_id, expected)
+        let b_id = hir_u32(hir.blocks.len())
+        hir.blocks.push(HirBlock { block_id: b_id, stmt_start: 0, stmt_len: 0, tail_expr: e, scope_depth: hir_u32(st1.scope_depth), span: bn.span })
+        return (b_id, hir.exprs.index_get(hir_i64(e)).type_id, st1)
+    }
+    let s_start_ast = hir_i64(bn.data0)
+    let s_len_ast = hir_i64(bn.data1)
+    st.scope_depth += 1
+    let cur_depth = hir_u32(st.scope_depth)
+    let mut cur_st = st
+    let stmt_ids = DomainVec[u32].with_capacity(s_len_ast)
+    defer stmt_ids.destroy()
+    let mut tail_expr: ExprId = HIR_NONE
+    let mut block_ty: TypeId = HIR_TID_VOID
+    let mut i: i64 = 0
+    while i < s_len_ast {
+        let s_ast_id = arena.extra_at(hir_u32(s_start_ast + i))
+        let is_last = i + 1 == s_len_ast
+        let s_ast = arena.node(s_ast_id)
+        if is_last && s_ast.kind == AST_STMT_EXPR && expected != HIR_NONE && expected != HIR_TID_VOID {
+            let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, s_ast.data0, expected)
+            cur_st = next_st
+            tail_expr = e
+            block_ty = hir.exprs.index_get(hir_i64(e)).type_id
+        } else {
+            let (sid, sty, next_st) = check_stmt(arena, stream_opt, hir, ctx, cur_st, s_ast_id)
+            cur_st = next_st
+            stmt_ids.push(sid)
+            if is_last && s_ast.kind == AST_STMT_EXPR {
+                tail_expr = hir.stmts.index_get(hir_i64(sid)).data0
+                block_ty = sty
+            }
+        }
+        i += 1
+    }
+    cur_st.pop_scope()
+    let st_start = hir.push_extra_vec(stmt_ids)
+    let b_id = hir_u32(hir.blocks.len())
+    hir.blocks.push(HirBlock {
+        block_id: b_id,
+        stmt_start: st_start,
+        stmt_len: hir_u32(stmt_ids.len()),
+        tail_expr: tail_expr,
+        scope_depth: cur_depth,
+        span: bn.span,
+    })
+    return (b_id, block_ty, cur_st)
+}
+
+// ── C2 SCC Effect Propagation & Call-Chain Diagnostics ────────────────────────
+
+fn build_suspend_call_chain(hir: TypedHir, start_fn: DefId, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String]) -> String {
+    let n = hir.funcs.len()
+    let visited = DomainVec[bool].with_capacity(n)
+    let parent = DomainVec[i64].with_capacity(n)
+    let queue = DomainVec[i64].with_capacity(n)
+    defer visited.destroy()
+    defer parent.destroy()
+    defer queue.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        visited.push(false)
+        parent.push(-1)
+        i += 1
+    }
+    let start_i = hir_i64(start_fn)
+    let mut vs = visited
+    vs.index_set(start_i, true)
+    queue.push(start_i)
+    let mut found: i64 = -1
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let u = queue.index_get(head)
+        head += 1
+        if direct_susp.index_get(u) {
+            found = u
+            break
+        }
+        let mut ei: i64 = 0
+        while ei < hir.call_edges.len() {
+            let edge = hir.call_edges.index_get(ei)
+            if hir_i64(edge.caller_fn_id) == u {
+                let v = hir_i64(edge.callee_fn_id)
+                if v >= 0 && v < n && !visited.index_get(v) {
+                    vs.index_set(v, true)
+                    let mut ps = parent
+                    ps.index_set(v, u)
+                    queue.push(v)
+                }
+            }
+            ei += 1
+        }
+    }
+    if found < 0 {
+        return hir.pool.sym_text(hir.funcs.index_get(start_i).name_sym)
+    }
+    let path = DomainVec[i64].with_capacity(8)
+    defer path.destroy()
+    let mut cur = found
+    while cur >= 0 {
+        path.push(cur)
+        cur = parent.index_get(cur)
+    }
+    let mut chain = ""
+    let mut pi = path.len()
+    while pi > 0 {
+        pi -= 1
+        let fid = path.index_get(pi)
+        if !str_eq(chain, "") { chain = chain + " -> " }
+        chain = chain + hir.pool.sym_text(hir.funcs.index_get(fid).name_sym)
+    }
+    let reason = direct_reasons.index_get(found)
+    if !str_eq(reason, "") {
+        chain = chain + " -> " + reason
+    }
+    return chain
+}
+
+fn propagate_suspend_effects(mut hir: TypedHir, direct_susp: DomainVec[bool], direct_reasons: DomainVec[String]) -> TypedHir {
+    let n = hir.funcs.len()
+    let may_susp = DomainVec[bool].with_capacity(n)
+    defer may_susp.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        let f = hir.funcs.index_get(i)
+        let init_s = direct_susp.index_get(i) || (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0
+        may_susp.push(init_s)
+        i += 1
+    }
+
+    // Fixed-point backward propagation over call graph (handles arbitrary SCC cycles!)
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut ei: i64 = 0
+        while ei < hir.call_edges.len() {
+            let edge = hir.call_edges.index_get(ei)
+            let u = hir_i64(edge.caller_fn_id)
+            let v = hir_i64(edge.callee_fn_id)
+            if u >= 0 && u < n && v >= 0 && v < n {
+                if may_susp.index_get(v) && !may_susp.index_get(u) {
+                    let mut ms = may_susp
+                    ms.index_set(u, true)
+                    changed = true
+                }
+            }
+            ei += 1
+        }
+    }
+
+    // Apply propagated `BODY_EFFECT_SUSPEND` and enforce `@no_suspend` / `@no_suspend impl`!
+    let mut any_coro = false
+    i = 0
+    while i < n {
+        if may_susp.index_get(i) {
+            any_coro = true
+            let mut f = hir.funcs.index_get(i)
+            f.cbpir_flags = f.cbpir_flags | CBPIR_FN_MAY_SUSPEND
+            f.effect_flags = f.effect_flags | HIR_EFF_MAY_SUSPEND
+            if !direct_susp.index_get(i) {
+                f.effect_flags = f.effect_flags | HIR_EFF_INFERRED_SUSPEND
+            }
+            let mut fs = hir.funcs
+            fs.index_set(i, f)
+            if f.body_id != HIR_NONE {
+                let mut b = hir.bodies.index_get(hir_i64(f.body_id))
+                b.may_suspend = true
+                let mut bs = hir.bodies
+                bs.index_set(hir_i64(f.body_id), b)
+            }
+            if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0 {
+                let chain = build_suspend_call_chain(hir, f.def_id, direct_susp, direct_reasons)
+                hir.diags.error("E0971", f.span,
+                    "`@no_suspend` function `" + hir.pool.sym_text(f.name_sym) +
+                    "` may suspend (call chain: " + chain + ")")
+            }
+        }
+        i += 1
+    }
+    if any_coro {
+        hir.module.module_flags = hir.module.module_flags | CBPIR_MOD_HAS_CORO
+    }
+    return hir
+}
+
+// ── Pass 3 Public Entrypoint ──────────────────────────────────────────────────
+
+pub fn hir_run_check_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
+                          mut hir: TypedHir, ctx: HirResolveContext) -> TypedHir {
+    let fn_count_before = hir.funcs.len()
+    let direct_susp = DomainVec[bool].with_capacity(fn_count_before + 16)
+    let direct_reasons = DomainVec[String].with_capacity(fn_count_before + 16)
+    defer direct_susp.destroy()
+    defer direct_reasons.destroy()
+    let mut k: i64 = 0
+    while k < fn_count_before {
+        direct_susp.push(false)
+        direct_reasons.push("")
+        k += 1
+    }
+
+    let mut pi: i64 = 0
+    while pi < ctx.pending_bodies.len() {
+        let pb = ctx.pending_bodies.index_get(pi)
+        let arena = asts.index_get(pb.file_idx)
+        let stream_opt: Option[SyntaxTokenStream] = if pb.file_idx < streams.len() { Some(streams.index_get(pb.file_idx)) } else { None }
+        let f = hir.funcs.index_get(hir_i64(pb.fn_def_id))
+        let fmeta = ctx.meta_for_fn(pb.fn_def_id)
+        let body_id = hir_u32(hir.bodies.len())
+        let local_start = hir_u32(hir.locals.len())
+
+        let mut st = FnCheckState.new(pb.fn_def_id, body_id, f, fmeta, local_start)
+        st.check_expr_hook = Some(check_expr)
+        st.check_block_hook = Some(check_block)
+        // Populate generic type params in scope
+        let mut tpi: i64 = 0
+        while tpi < hir_i64(f.type_param_len) {
+            let tid = hir.extra_u32.index_get(hir_i64(f.type_param_start) + tpi)
+            let tp_name = hir.pool.sym_text(hir.pool.type_row(tid).name_sym)
+            let _old = st.tparams.insert(tp_name, tid)
+            tpi += 1
+        }
+        // Create HirLocal slots for parameters and bind them in scope
+        let mut p_idx: i64 = 0
+        while p_idx < hir_i64(f.param_len) {
+            let mut pm = hir.params.index_get(hir_i64(f.param_start) + p_idx)
+            let lid = hir_u32(hir.locals.len())
+            let is_eff_cb = p_idx < 64 && (f.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0
+            hir.locals.push(HirLocal {
+                local_id: lid,
+                name_sym: pm.name_sym,
+                type_id: pm.type_id,
+                is_mut: pm.is_mut,
+                is_param: true,
+                is_unique: hir.pool.is_unique(pm.type_id),
+                is_tls_ref: false,
+                is_effects_of_cb: is_eff_cb,
+                closure_id: HIR_NONE,
+                field_proj_id: HIR_NONE,
+                loan_owner_local: HIR_NONE,
+                span: f.span,
+            })
+            pm.local_id = lid
+            let mut pms = hir.params
+            pms.index_set(hir_i64(f.param_start) + p_idx, pm)
+            st.bind_local(hir.pool.sym_text(pm.name_sym), lid)
+            p_idx += 1
+        }
+
+        let fn_ast = arena.node(pb.ast_fn_node)
+        let hdr = hir_i64(fn_ast.data1)
+        let body_ast_id = arena.extra_at(hir_u32(hdr + 5))
+        let (root_blk, _bty, st_done) = check_block(arena, stream_opt, hir, ctx, st, body_ast_id, f.ret_type)
+
+        // Ensure `direct_susp` vectors cover any lifted closure functions added during body check
+        while direct_susp.len() < hir.funcs.len() {
+            direct_susp.push(false)
+            direct_reasons.push("")
+        }
+        if st_done.direct_suspends {
+            let mut ds = direct_susp
+            let mut dr = direct_reasons
+            ds.index_set(hir_i64(pb.fn_def_id), true)
+            dr.index_set(hir_i64(pb.fn_def_id), st_done.direct_suspend_reason)
+        }
+
+        let local_len = hir_u32(hir.locals.len()) - local_start
+        hir.bodies.push(HirBody {
+            body_id: body_id,
+            fn_id: pb.fn_def_id,
+            root_block: root_blk,
+            local_start: local_start,
+            local_len: local_len,
+            drop_start: 0,
+            drop_len: 0,
+            cfg_block_count: 0,
+            has_defer: st_done.has_defer,
+            has_errdefer: st_done.has_errdefer,
+            may_suspend: st_done.direct_suspends,
+            is_poly_witness: f.is_poly_witness,
+        })
+        let mut f_upd = hir.funcs.index_get(hir_i64(pb.fn_def_id))
+        f_upd.body_id = body_id
+        if st_done.has_defer || st_done.has_errdefer {
+            f_upd.cbpir_flags = f_upd.cbpir_flags | CBPIR_FN_HAS_DEFER
+        }
+        let mut fs = hir.funcs
+        fs.index_set(hir_i64(pb.fn_def_id), f_upd)
+        st_done.destroy()
+        pi += 1
+    }
+
+    // Propagate BODY_EFFECT_SUSPEND across SCCs & enforce @no_suspend / @no_suspend impl
+    hir = propagate_suspend_effects(hir, direct_susp, direct_reasons)
+    // Refresh PkgExports so final inferred `CBPIR_FN_MAY_SUSPEND` is reflected in `exports_digest`
+    return hir_refresh_pkg_exports(hir)
+}
