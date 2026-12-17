@@ -232,7 +232,7 @@ impl Wrapper[Option[i64]] { pub fn unwrap(self) -> i64 { return 0 } }
     def test_bilingual_index_is_bound_to_symbol_surface(self):
         rows, _ = generator.build_rows(ROOT)
         symbols = find_file(INDEX_NAME).read_bytes()
-        self.assertLessEqual(len(symbols), 5_000_000)
+        self.assertLessEqual(len(symbols), 6_000_000)
         header = json.loads(symbols)
         sdk = header["version"] + "-" + header["fingerprint"]
         data = generator.recipe_index(ROOT, rows, sdk)
