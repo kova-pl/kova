@@ -1,0 +1,93 @@
+package test_pages
+import std.mem.page_pool.{PagePool, PageId, PageError, PageReadGuard, PageWriteGuard}
+
+@repr(.c)
+@derive(BitwiseCopy, AnyBitPattern, NoPadding)
+struct Header { tag: u32, flags: u32 }
+
+fn fail_write(move guard: PageWriteGuard) -> Result[void, PageError] {
+    guard.write_u64_le(28, 1)?
+    return Ok(void)
+}
+
+fn survivor() -> Result[PageReadGuard, PageError] {
+    let pool = PagePool.with_capacity(1)?
+    let (id, writer) = pool.alloc_page()?
+    writer.write_u32_le(4092, 123)?
+    drop(move writer)
+    return pool.pin_read(id)
+}
+
+fn exercise() -> Result[void, PageError] {
+    let pool = PagePool.new(32, 2)?
+    assert(pool.evict_one().is_none())
+    let (id, writer) = pool.alloc_page()?
+    assert_eq(pool.resident_count(), 1)
+    assert_eq(pool.pinned_count(), 1)
+    assert(match pool.pin_read(id) { Err(PageError.WriteLocked) => true, _ => false })
+    assert(match pool.pin_write(id) { Err(PageError.WriteLocked) => true, _ => false })
+    assert(!writer.is_dirty())
+    writer.write_u32_le(1, 16909060)?
+    assert(writer.is_dirty())
+    writer.write_u64_le(5, 4294967297)?
+    writer.write_pod[Header](16, Header { tag: 12, flags: 7 })?
+    let data: [3]u8 = [11, 22, 33]
+    writer.write_bytes(29, data[..])?
+    assert(writer.write_bytes(30, data[..]).is_err())
+    assert(writer.write_u32_le(-1, 0).is_err())
+    assert(writer.write_pod[Header](1, Header { tag: 0, flags: 0 }).is_err())
+    assert(match fail_write(move writer) { Err(PageError.OutOfBounds) => true, _ => false })
+    assert_eq(pool.pinned_count(), 0)
+    {
+        let a = pool.pin_read(id)?
+        let b = pool.pin_read(id)?
+        assert_eq(pool.pinned_count(), 1)
+        assert(a.is_dirty())
+        assert_eq(a.read_u32_le(1)?, 16909060)
+        assert_eq(b.read_u64_le(5)?, 4294967297)
+        let header = a.read_pod[Header](16)?
+        assert_eq(header.flags, 7)
+        let bytes: []mut u8 = [0, 0, 0]
+        a.read_bytes(1, bytes)?
+        assert_eq(bytes[0], 4)
+        b.read_bytes(29, bytes)?
+        assert_eq(bytes[2], 33)
+        assert(b.read_bytes(30, bytes).is_err())
+        assert(a.read_u32_le(9223372036854775807).is_err())
+        assert(b.read_u64_le(25).is_err())
+        assert(match pool.pin_write(id) { Err(PageError.WriteLocked) => true, _ => false })
+        drop(move b)
+        assert(pool.pin_write(id).is_err())
+        let (second, w) = pool.alloc_page()?
+        assert_eq(pool.pinned_count(), 2)
+        assert_eq(pool.resident_count(), 2)
+        assert(match pool.alloc_page() { Err(PageError.PoolExhausted) => true, _ => false })
+        assert(pool.evict_one().is_none())
+        w.mark_dirty()
+        assert(w.is_dirty())
+        drop(move w)
+        assert_eq(match pool.evict_one() { Some(v) => v, None => builtin.lossy_to[u64](0) }, second)
+        assert(match pool.pin_read(second) { Err(PageError.PageNotFound) => true, _ => false })
+        assert(match pool.pin_write(second) { Err(PageError.PageNotFound) => true, _ => false })
+        let (third, fresh) = pool.alloc_page()?
+        assert(third != second)
+        assert(!fresh.is_dirty())
+        assert(pool.pin_read(second).is_err())
+    }
+    assert_eq(pool.pinned_count(), 0)
+    {
+        let w = pool.pin_write(id)?
+        assert(w.is_dirty())
+    }
+    assert(pool.evict_one().is_some())
+    assert(pool.evict_one().is_some())
+    assert_eq(pool.resident_count(), 0)
+    let view = survivor()?
+    assert_eq(view.read_u32_le(4092)?, 123)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    assert(exercise().is_ok())
+    return 0
+}

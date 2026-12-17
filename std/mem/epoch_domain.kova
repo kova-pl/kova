@@ -1,0 +1,184 @@
+//! One publisher and any number of independent, lock-free readers.
+//! The budget covers version allocations, excluding transitive payloads.
+package std.mem
+
+import core.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64, kova_atomic_fetch_add_u64_seq_cst}
+import std.mem.{BitwiseCopy, __alloc_state, __free_state}
+import std.bytes.bytesize.{ByteSize}
+
+pub enum EpochErr { BudgetExceeded, OutOfMemory, VersionOverflow }
+
+@unique
+pub struct EpochDomain[T] {
+    pub name: String,
+    control: i64,
+    pending: i64,
+    limit: i64,
+}
+
+@unique
+pub struct EpochReader[T] { control: i64 }
+
+@unique
+pub struct EpochLease[T] { node: i64 }
+
+// Control words: current node, acquisitions in progress, owner + readers,
+// retired list. Only the publisher mutates the list.
+fn epoch_address(p: i64) -> usize { return builtin.lossy_to[usize](p) }
+
+fn epoch_current(control: i64) -> i64 {
+    return builtin.lossy_to[i64](atomic_load_u64(epoch_address(control), .SeqCst))
+}
+
+// Node words: pins (including list/current ownership), version, next.
+// Payload follows at its natural alignment.
+fn epoch_size[T]() -> i64 { return 24 + alignof[T]() - 1 + sizeof[T]() }
+
+fn epoch_slot[T](node: i64) -> *mut T {
+    let p = (node + 24 + alignof[T]() - 1) & (0 - alignof[T]())
+    return unsafe { ptr.from_addr[*mut T](epoch_address(p)) }
+}
+
+fn epoch_node[T](version: u64, move value: T) -> Result[i64, EpochErr] {
+    let p = __alloc_state(epoch_size[T]())
+    if p == 0 { return Err(EpochErr.OutOfMemory) }
+    let slot = epoch_slot[T](p)
+    unsafe {
+        ptr_store[u64](p, 0, 1)
+        ptr_store[u64](p, 1, version)
+        ptr_store[i64](p, 2, 0)
+        *slot = move value
+    }
+    return Ok(p)
+}
+
+fn epoch_release[T](node: i64) -> void {
+    if atomic_fetch_add_u64(epoch_address(node), 18446744073709551615) == 1 {
+        let slot = epoch_slot[T](node)
+        builtin.drop_in_place[T](unsafe { *slot })
+        __free_state(node)
+    }
+}
+
+fn epoch_detach[T](control: i64) -> void {
+    if atomic_fetch_add_u64(epoch_address(control + 16), 18446744073709551615) != 1 { return }
+    let mut node = unsafe { ptr_load[i64](control, 3) }
+    while node != 0 {
+        let next = unsafe { ptr_load[i64](node, 2) }
+        epoch_release[T](node)
+        node = next
+    }
+    epoch_release[T](epoch_current(control))
+    __free_state(control)
+}
+
+// A pin alone cannot protect the gap between loading current and incrementing
+// its count. In SC order a reader of the old pointer entered before the swap,
+// so a subsequent zero acquisition count implies its pin is already visible.
+fn epoch_pin[T](control: i64) -> EpochLease[T] {
+    let gate = epoch_address(control + 8)
+    let _ = kova_atomic_fetch_add_u64_seq_cst(gate, 1)
+    let node = epoch_current(control)
+    let _ = atomic_fetch_add_u64(epoch_address(node), 1)
+    let _ = kova_atomic_fetch_add_u64_seq_cst(gate, 18446744073709551615)
+    return EpochLease[T] { node: node }
+}
+
+impl[T] EpochDomain[T] {
+    pub fn new(move initial: T) -> Result[EpochDomain[T], EpochErr] {
+        return EpochDomain[T].with_budget("epoch", ByteSize.b(67108864), move initial)
+    }
+
+    pub fn with_budget(name: String, budget: ByteSize, move initial: T) -> Result[EpochDomain[T], EpochErr] {
+        let limit = builtin.lossy_to[i64](budget.as_bytes()) / epoch_size[T]()
+        if limit < 1 { return Err(EpochErr.BudgetExceeded) }
+        let node = epoch_node[T](1, move initial)?
+        let ctrl = __alloc_state(32)
+        if ctrl == 0 {
+            epoch_release[T](node)
+            return Err(EpochErr.OutOfMemory)
+        }
+        unsafe {
+            ptr_store[i64](ctrl, 0, node)
+            ptr_store[i64](ctrl, 1, 0)
+            ptr_store[i64](ctrl, 2, 1)
+            ptr_store[i64](ctrl, 3, 0)
+        }
+        return Ok(EpochDomain[T] { name: name, control: ctrl, pending: 0, limit: limit })
+    }
+
+    pub fn reader(self) -> EpochReader[T] {
+        let _ = atomic_fetch_add_u64(epoch_address(self.control + 16), 1)
+        return EpochReader[T] { control: self.control }
+    }
+
+    pub fn read(self) -> EpochLease[T] { return epoch_pin[T](self.control) }
+    pub fn epoch(self) -> u64 { return unsafe { ptr_load[u64](epoch_current(self.control), 1) } }
+    pub fn pending_reclaim(self) -> i64 { return self.pending }
+
+    pub fn publish(mut self, move next: T) -> Result[u64, EpochErr] {
+        if self.pending + 1 >= self.limit {
+            let _ = self.try_reclaim()
+            if self.pending + 1 >= self.limit { return Err(EpochErr.BudgetExceeded) }
+        }
+        let old = epoch_current(self.control)
+        let version = self.epoch()
+        if version == 18446744073709551615 { return Err(EpochErr.VersionOverflow) }
+        let node = epoch_node[T](version + 1, move next)?
+        atomic_store_u64(epoch_address(self.control), builtin.lossy_to[u64](node), .SeqCst)
+        unsafe {
+            ptr_store[i64](old, 2, ptr_load[i64](self.control, 3))
+            ptr_store[i64](self.control, 3, old)
+        }
+        self.pending += 1
+        return Ok(version + 1)
+    }
+
+    pub fn try_reclaim(mut self) -> i64 {
+        if atomic_load_u64(epoch_address(self.control + 8), .SeqCst) != 0 { return 0 }
+        let mut link = self.control + 24
+        let mut count = 0
+        let mut node = unsafe { ptr_load[i64](link, 0) }
+        while node != 0 {
+            let next = unsafe { ptr_load[i64](node, 2) }
+            if atomic_load_u64(epoch_address(node), .Acquire) == 1 {
+                unsafe { ptr_store[i64](link, 0, next) }
+                self.pending -= 1
+                count += 1
+                epoch_release[T](node)
+            } else {
+                link = node + 16
+            }
+            node = next
+        }
+        return count
+    }
+}
+
+impl[T] EpochReader[T] {
+    pub fn load(self) -> EpochLease[T] { return epoch_pin[T](self.control) }
+}
+
+impl[T] EpochLease[T] {
+    pub fn epoch(self) -> u64 { return unsafe { ptr_load[u64](self.node, 1) } }
+    pub fn read[R](self, f: fn(T) -> R) -> R {
+        let slot = epoch_slot[T](self.node)
+        return unsafe { f(*slot) }
+    }
+}
+
+impl[T: BitwiseCopy] EpochLease[T] {
+    pub fn get(self) -> T { return unsafe { *epoch_slot[T](self.node) } }
+}
+
+impl[T] Drop for EpochLease[T] {
+    fn drop(move self) -> void { epoch_release[T](self.node) }
+}
+
+impl[T] Drop for EpochReader[T] {
+    fn drop(move self) -> void { epoch_detach[T](self.control) }
+}
+
+impl[T] Drop for EpochDomain[T] {
+    fn drop(move self) -> void { epoch_detach[T](self.control) }
+}

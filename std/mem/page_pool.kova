@@ -1,0 +1,290 @@
+//! Fixed-size in-memory pages. Eviction discards contents, including dirty
+//! data. Persist changes before eviction if the application needs durability.
+package std.mem
+
+import std.mem.{__alloc_state, __free_state, Le32, Le64, BitwiseCopy, AnyBitPattern, NoPadding}
+import core.atomic.{atomic_cmpxchg_u64_raw, atomic_store_u64}
+import std.internal.rt.{keel_resource_next_incarnation}
+
+pub type PageId = u64
+pub enum PageError { PoolExhausted, PageNotFound, WriteLocked, OutOfBounds, Misaligned, InvalidSize, OutOfMemory }
+
+// One allocation contains the control words, frame directory and aligned
+// page data. The directory lock never spans client access to page bytes.
+// Control words: lock, references, resident frames, pinned frames, clock hand.
+// Frame words: id (zero when vacant), readers (-1 for writer), hot, dirty.
+const PAGE_HEADER: i64 = 40
+const FRAME_SIZE: i64 = 32
+
+@unique
+pub struct PagePool {
+    pub name: String,
+    ctrl: i64,
+    data: i64,
+    size: i64,
+    capacity: i64,
+}
+
+struct PagePin {
+    ctrl: i64,
+    frame: i64,
+    data: i64,
+    size: i64,
+}
+
+@unique
+pub struct PageReadGuard { pin: PagePin }
+@unique
+pub struct PageWriteGuard { pin: PagePin }
+
+fn page_lock(ctrl: i64) -> void {
+    while !atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](ctrl), 0, 1, 0) {}
+}
+
+fn page_unlock(ctrl: i64) -> void {
+    atomic_store_u64(builtin.lossy_to[usize](ctrl), 0, .Release)
+}
+
+fn page_word(p: i64, index: i64) -> i64 {
+    return unsafe { ptr_load[i64](p, index) }
+}
+
+fn page_store(p: i64, index: i64, value: i64) -> void {
+    unsafe { ptr_store[i64](p, index, value) }
+}
+
+fn page_adjust(p: i64, index: i64, delta: i64) -> void {
+    page_store(p, index, page_word(p, index) + delta)
+}
+
+// Called with the directory locked. Last reference owns the whole slab.
+fn page_detach(ctrl: i64) -> void {
+    page_adjust(ctrl, 1, -1)
+    if page_word(ctrl, 1) == 0 {
+        __free_state(ctrl)
+    } else {
+        page_unlock(ctrl)
+    }
+}
+
+fn page_unpin(pin: PagePin) -> void {
+    page_lock(pin.ctrl)
+    let n = page_word(pin.frame, 1)
+    if n > 1 {
+        page_adjust(pin.frame, 1, -1)
+    } else {
+        page_store(pin.frame, 1, 0)
+        page_adjust(pin.ctrl, 3, -1)
+    }
+    page_detach(pin.ctrl)
+}
+
+impl PagePool {
+    pub fn with_capacity(capacity_pages: i64) -> Result[PagePool, PageError] {
+        return PagePool.new(4096, capacity_pages)
+    }
+
+    pub fn new(page_size: i64, capacity_pages: i64) -> Result[PagePool, PageError] {
+        return PagePool.named("pages", page_size, capacity_pages)
+    }
+
+    pub fn named(name: String, page_size: i64, capacity_pages: i64) -> Result[PagePool, PageError] {
+        if page_size <= 0 || capacity_pages <= 0 || page_size > 9223372036854775807 - FRAME_SIZE {
+            return Err(PageError.InvalidSize)
+        }
+        let stride = page_size + FRAME_SIZE
+        if capacity_pages > (9223372036854775807 - PAGE_HEADER - 4095) / stride {
+            return Err(PageError.InvalidSize)
+        }
+        let ctrl = __alloc_state(PAGE_HEADER + 4095 + capacity_pages * stride)
+        if ctrl == 0 { return Err(PageError.OutOfMemory) }
+        let end = ctrl + PAGE_HEADER + capacity_pages * FRAME_SIZE
+        let data = (end + 4095) & (0 - 4096)
+        for i in 0..5 { page_store(ctrl, i, 0) }
+        page_store(ctrl, 1, 1)
+        for i in 0..capacity_pages {
+            page_store(ctrl + PAGE_HEADER + i * FRAME_SIZE, 0, 0)
+        }
+        return Ok(PagePool { name: name, ctrl: ctrl, data: data, size: page_size, capacity: capacity_pages })
+    }
+
+    fn counter(self, index: i64) -> i64 {
+        page_lock(self.ctrl)
+        let value = page_word(self.ctrl, index)
+        page_unlock(self.ctrl)
+        return value
+    }
+
+    pub fn resident_count(self) -> i64 { return self.counter(2) }
+    /// Counts distinct pinned pages, even when several readers share one.
+    pub fn pinned_count(self) -> i64 { return self.counter(3) }
+
+    fn frame(self, i: i64) -> i64 { return self.ctrl + PAGE_HEADER + i * FRAME_SIZE }
+
+    // Caller holds the directory lock and has checked compatibility.
+    fn attach(self, i: i64, writer: bool) -> PagePin {
+        let frame = self.frame(i)
+        let n = page_word(frame, 1)
+        if n == 0 { page_adjust(self.ctrl, 3, 1) }
+        page_adjust(self.ctrl, 1, 1)
+        page_store(frame, 1, if writer { -1 } else { n + 1 })
+        page_store(frame, 2, 1)
+        return PagePin { ctrl: self.ctrl, frame: frame, data: self.data + i * self.size, size: self.size }
+    }
+
+    pub fn alloc_page(self) -> Result[(PageId, PageWriteGuard), PageError] {
+        page_lock(self.ctrl)
+        for i in 0..self.capacity {
+            let frame = self.frame(i)
+            if page_word(frame, 0) == 0 {
+                let id = unsafe { keel_resource_next_incarnation() }
+                unsafe { ptr_store[u64](frame, 0, id) }
+                page_store(frame, 1, 0)
+                page_store(frame, 3, 0)
+                page_adjust(self.ctrl, 2, 1)
+                let pin = self.attach(i, true)
+                page_unlock(self.ctrl)
+                for j in 0..self.size { unsafe { ptr_store[u8](pin.data, j, 0) } }
+                return Ok((id, PageWriteGuard { pin: pin }))
+            }
+        }
+        page_unlock(self.ctrl)
+        return Err(PageError.PoolExhausted)
+    }
+
+    fn pin_page(self, id: PageId, writer: bool) -> Result[PagePin, PageError] {
+        if id == 0 { return Err(PageError.PageNotFound) }
+        page_lock(self.ctrl)
+        for i in 0..self.capacity {
+            let frame = self.frame(i)
+            if unsafe { ptr_load[u64](frame, 0) } == id {
+                let n = page_word(frame, 1)
+                if n < 0 || (writer && n != 0) {
+                    page_unlock(self.ctrl)
+                    return Err(PageError.WriteLocked)
+                }
+                let pin = self.attach(i, writer)
+                page_unlock(self.ctrl)
+                return Ok(pin)
+            }
+        }
+        page_unlock(self.ctrl)
+        return Err(PageError.PageNotFound)
+    }
+
+    pub fn pin_read(self, id: PageId) -> Result[PageReadGuard, PageError] {
+        let pin = self.pin_page(id, false)?
+        return Ok(PageReadGuard { pin: pin })
+    }
+
+    pub fn pin_write(self, id: PageId) -> Result[PageWriteGuard, PageError] {
+        let pin = self.pin_page(id, true)?
+        return Ok(PageWriteGuard { pin: pin })
+    }
+
+    pub fn evict_one(self) -> Option[PageId] {
+        page_lock(self.ctrl)
+        // Two revolutions suffice to clear and revisit every hot candidate.
+        for scan in 0..(self.capacity * 2) {
+            let i = page_word(self.ctrl, 4)
+            page_store(self.ctrl, 4, (i + 1) % self.capacity)
+            let frame = self.frame(i)
+            let id = unsafe { ptr_load[u64](frame, 0) }
+            if id == 0 || page_word(frame, 1) != 0 { continue }
+            if page_word(frame, 2) != 0 {
+                page_store(frame, 2, 0)
+                continue
+            }
+            page_store(frame, 0, 0)
+            page_adjust(self.ctrl, 2, -1)
+            page_unlock(self.ctrl)
+            return Some(id)
+        }
+        page_unlock(self.ctrl)
+        return None
+    }
+}
+
+impl PagePin {
+    fn address(self, offset: i64, width: i64, alignment: i64) -> Result[i64, PageError] {
+        if offset < 0 || offset > self.size || width > self.size - offset { return Err(PageError.OutOfBounds) }
+        let p = self.data + offset
+        if p % alignment != 0 { return Err(PageError.Misaligned) }
+        return Ok(p)
+    }
+
+    fn read[T: BitwiseCopy + AnyBitPattern + NoPadding](self, offset: i64) -> Result[T, PageError] {
+        let p = self.address(offset, sizeof[T](), alignof[T]())?
+        return Ok(unsafe { ptr_load[T](p, 0) })
+    }
+
+    fn copy_to(self, offset: i64, dst: []mut u8) -> Result[void, PageError] {
+        let p = self.address(offset, dst.len(), 1)?
+        for i in 0..dst.len() { dst[i] = unsafe { ptr_load[u8](p, i) } }
+        return Ok(void)
+    }
+}
+
+impl PageReadGuard {
+    pub fn is_dirty(self) -> bool { return page_word(self.pin.frame, 3) != 0 }
+
+    pub fn read_pod[T: BitwiseCopy + AnyBitPattern + NoPadding](self, offset: i64) -> Result[T, PageError] {
+        return self.pin.read[T](offset)
+    }
+
+    pub fn read_u32_le(self, offset: i64) -> Result[u32, PageError] {
+        let v = self.pin.read[Le32](offset)?
+        return Ok(v.get())
+    }
+
+    pub fn read_u64_le(self, offset: i64) -> Result[u64, PageError] {
+        let v = self.pin.read[Le64](offset)?
+        return Ok(v.get())
+    }
+
+    pub fn read_bytes(self, offset: i64, dst: []mut u8) -> Result[void, PageError] {
+        return self.pin.copy_to(offset, dst)
+    }
+}
+
+impl PageWriteGuard {
+    pub fn is_dirty(self) -> bool { return page_word(self.pin.frame, 3) != 0 }
+    pub fn mark_dirty(self) -> void { page_store(self.pin.frame, 3, 1) }
+
+    pub fn write_pod[T: BitwiseCopy + AnyBitPattern + NoPadding](self, offset: i64, value: T) -> Result[void, PageError] {
+        let p = self.pin.address(offset, sizeof[T](), alignof[T]())?
+        unsafe { ptr_store[T](p, 0, value) }
+        self.mark_dirty()
+        return Ok(void)
+    }
+
+    pub fn write_u32_le(self, offset: i64, value: u32) -> Result[void, PageError] {
+        return self.write_pod[Le32](offset, Le32.new(value))
+    }
+
+    pub fn write_u64_le(self, offset: i64, value: u64) -> Result[void, PageError] {
+        return self.write_pod[Le64](offset, Le64.new(value))
+    }
+
+    pub fn write_bytes(self, offset: i64, src: []u8) -> Result[void, PageError] {
+        let p = self.pin.address(offset, src.len(), 1)?
+        for i in 0..src.len() { unsafe { ptr_store[u8](p, i, src[i]) } }
+        self.mark_dirty()
+        return Ok(void)
+    }
+}
+
+impl Drop for PageReadGuard {
+    fn drop(move self) -> void { page_unpin(self.pin) }
+}
+
+impl Drop for PageWriteGuard {
+    fn drop(move self) -> void { page_unpin(self.pin) }
+}
+
+impl Drop for PagePool {
+    fn drop(move self) -> void {
+        page_lock(self.ctrl)
+        page_detach(self.ctrl)
+    }
+}

@@ -1,0 +1,73 @@
+package test_epochs
+import std.mem.epoch_domain.{EpochDomain, EpochErr, EpochLease}
+import std.mem.{ByteSize}
+import std.ffi.{out_i64}
+
+@unique
+struct Snapshot { value: i64, drops: *mut i64 }
+impl Drop for Snapshot {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+fn value(s: Snapshot) -> i64 { return s.value }
+
+fn epochs(log: *mut i64) -> Result[EpochLease[Snapshot], EpochErr] {
+    let mut d = EpochDomain[Snapshot].new(Snapshot { value: 10, drops: log })?
+    let reader = d.reader()
+    assert_eq(d.epoch(), 1)
+    {
+        let first = d.read()
+        {
+            let other = reader.load()
+            assert_eq(d.publish(Snapshot { value: 20, drops: log })?, 2)
+            let second = reader.load()
+            assert_eq(d.publish(Snapshot { value: 30, drops: log })?, 3)
+            assert_eq(other.read[i64](value), 10)
+            assert_eq(second.read[i64](value), 20)
+            assert_eq(second.epoch(), 2)
+            assert_eq(d.pending_reclaim(), 2)
+            assert_eq(d.try_reclaim(), 0)
+            assert_eq(unsafe { *log }, 0)
+        }
+        assert_eq(d.try_reclaim(), 1)
+        assert_eq(unsafe { *log }, 1)
+        assert_eq(first.read[i64](value), 10)
+    }
+    assert_eq(d.pending_reclaim(), 1)
+    assert_eq(d.try_reclaim(), 1)
+    assert_eq(d.pending_reclaim(), 0)
+    assert_eq(unsafe { *log }, 2)
+    let latest = d.read()
+    assert_eq(latest.read[i64](value), 30)
+    let _ = d.publish(Snapshot { value: 40, drops: log })?
+    return Ok(move latest)
+}
+
+fn budget() -> Result[void, EpochErr] {
+    let mut d = EpochDomain[i64].with_budget("small", ByteSize.b(80), 1)?
+    {
+        let lease = d.read()
+        let _ = d.publish(2)?
+        assert(d.publish(3).is_err())
+        assert_eq(lease.get(), 1)
+    }
+    assert_eq(d.publish(3)?, 3)
+    return Ok(void)
+}
+
+fn escaped(log: *mut i64) -> Result[void, EpochErr] {
+    let lease = epochs(log)?
+    assert_eq(unsafe { *log }, 3)
+    assert_eq(lease.read[i64](value), 30)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let mut log = out_i64()
+    assert(escaped(log.as_mut_ptr()).is_ok())
+    assert_eq(log.get(), 4)
+    assert(budget().is_ok())
+    return 0
+}

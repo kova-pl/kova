@@ -1,0 +1,69 @@
+package test_io_pool
+import std.io.io_buffer_pool.{IoBufferPool, IoPoolErr, IoSlice}
+
+fn surviving_slice() -> Result[IoSlice, IoPoolErr] {
+    let src = "abc"
+    let pool = IoBufferPool.named("flight", 8, 2)?
+    let mut buf = pool.acquire()?
+    buf.write_bytes(src.as_bytes())?
+    let idle = pool.acquire()?
+    idle.release()
+    let frozen = buf.freeze(3)?
+    return frozen.slice(1, 3)
+}
+
+fn exercise() -> Result[void, IoPoolErr] {
+    let src = "abc"
+    let extra = "de"
+    let pool = IoBufferPool.new(4, 1)?
+    let mut addr: usize = 0
+    {
+        let mut buf = pool.acquire()?
+        addr = builtin.addr(buf.as_mut_bytes().as_ptr())
+        assert_eq(buf.capacity(), 4)
+        buf.write_bytes(src.as_bytes())?
+        assert_eq(buf.len(), 3)
+        assert_eq(buf.remaining(), 1)
+        assert(buf.write_bytes(extra.as_bytes()).is_err())
+        {
+            let mut raw = buf.as_mut_bytes()
+            raw[3] = 100
+        }
+        let s = buf.freeze(4)?
+        assert_eq(s.len(), 4)
+        assert(s.slice(-1, 1).is_err())
+        assert(s.slice(2, 1).is_err())
+        assert(s.slice(1, 5).is_err())
+        let part = s.slice(1, 4)?
+        assert_eq(builtin.addr(part.as_bytes().as_ptr()), addr + 1)
+        let flight = part.clone_slice()
+        assert_eq(flight.pin_count(), 3)
+        drop(move s)
+        drop(move part)
+        assert_eq(flight.pin_count(), 1)
+        assert_eq(flight.as_bytes()[2], 100)
+        assert(pool.acquire().is_err())
+        assert_eq(pool.in_use_count(), 1)
+        assert_eq(pool.pooled_count(), 0)
+    }
+    assert_eq(pool.pooled_count(), 1)
+    {
+        let mut canceled = pool.acquire()?
+        assert_eq(builtin.addr(canceled.as_mut_bytes().as_ptr()), addr)
+        assert_eq(canceled.as_mut_bytes()[0], 0)
+    }
+    assert_eq(pool.in_use_count(), 0)
+    let buf = pool.acquire()?
+    buf.release()
+    let invalid = pool.acquire()?
+    assert(invalid.freeze(5).is_err())
+    assert_eq(pool.pooled_count(), 1)
+    let view = surviving_slice()?
+    assert_eq(view.as_bytes()[0], 98)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    assert(exercise().is_ok())
+    return 0
+}

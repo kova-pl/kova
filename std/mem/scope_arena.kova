@@ -1,0 +1,211 @@
+//! Single-owner scratch storage. Access requires the live owner so even a
+//! handle that outlives its arena never has to dereference a freed header.
+package std.mem
+
+import std.mem.{BitwiseCopy, __alloc_state, __free_state}
+import std.bytes.bytesize.{ByteSize}
+import std.internal.rt.{keel_resource_next_incarnation}
+
+pub enum ArenaErr { BudgetExceeded, OutOfMemory, InvalidLayout, StaleHandle, OutOfBounds }
+
+struct ScopeDrop {
+    previous: i64,
+    value: i64,
+    destroy: @no_suspend fn(i64) -> void,
+}
+
+pub struct ScopeRef[T] {
+    address: i64,
+    generation: u64,
+}
+
+pub struct ScopeSlice[T] {
+    first: ScopeRef[T],
+    count: i64,
+}
+
+impl[T] ScopeSlice[T] {
+    pub fn len(self) -> i64 { return self.count }
+}
+
+pub type ScopeStr = ScopeSlice[u8]
+
+@unique
+pub struct ScopeArena {
+    pub name: String,
+    generation: u64,
+    head: i64,
+    capacity: i64,
+    cursor: i64,
+    initial: i64,
+    reserved: i64,
+    limit: i64,
+    used: i64,
+    peak: i64,
+    chunks: i64,
+    drops: i64,
+}
+
+// Each allocation starts with the previous chunk address. The budget
+// counts reserved payload (including alignment and destructor records).
+fn scope_clear(head: i64, drops: i64, keep_first: bool) -> i64 {
+    let mut node = drops
+    while node != 0 {
+        let record = unsafe { ptr_load[ScopeDrop](node, 0) }
+        let destroy = record.destroy
+        destroy(record.value)
+        node = record.previous
+    }
+    let mut chunk = head
+    while chunk != 0 {
+        let prev = unsafe { ptr_load[i64](chunk, 0) }
+        if prev == 0 && keep_first { return chunk }
+        __free_state(chunk)
+        chunk = prev
+    }
+    return 0
+}
+
+fn scope_align(address: i64, alignment: i64) -> i64 {
+    return (address + alignment - 1) & (0 - alignment)
+}
+
+impl ScopeArena {
+    pub fn new(name: String, budget: ByteSize) -> Result[ScopeArena, ArenaErr] {
+        let first = if budget.as_bytes() < 65536 { budget } else { ByteSize.b(65536) }
+        return ScopeArena.with_initial(name, first, budget)
+    }
+
+    pub fn with_initial(name: String, initial: ByteSize, budget: ByteSize) -> Result[ScopeArena, ArenaErr] {
+        let size = builtin.lossy_to[i64](initial.as_bytes())
+        let limit = builtin.lossy_to[i64](budget.as_bytes())
+        if size <= 0 || limit < size || limit > 9223372036854775799 { return Err(ArenaErr.InvalidLayout) }
+        let head = __alloc_state(size + 8)
+        if head == 0 { return Err(ArenaErr.OutOfMemory) }
+        unsafe { ptr_store[i64](head, 0, 0) }
+        return Ok(ScopeArena {
+            name: name, generation: unsafe { keel_resource_next_incarnation() },
+            head: head, capacity: size, cursor: 0, initial: size, reserved: size,
+            limit: limit, used: 0, peak: 0, chunks: 1, drops: 0,
+        })
+    }
+
+    fn bump(mut self, bytes: i64, alignment: i64) -> Result[i64, ArenaErr] {
+        let base = self.head + 8 + self.cursor
+        let mut address = scope_align(base, alignment)
+        let mut pad = address - base
+        if bytes > self.capacity - self.cursor - pad {
+            let remaining = self.limit - self.reserved
+            if bytes > remaining { return Err(ArenaErr.BudgetExceeded) }
+            let mut size = remaining
+            if self.capacity <= remaining / 2 { size = self.capacity * 2 }
+            if size < bytes || size - bytes < alignment - 1 {
+                size = if remaining - bytes < alignment - 1 { remaining } else { bytes + alignment - 1 }
+            }
+            let next = __alloc_state(size + 8)
+            if next == 0 { return Err(ArenaErr.OutOfMemory) }
+            address = scope_align(next + 8, alignment)
+            pad = address - (next + 8)
+            if bytes > size - pad {
+                __free_state(next)
+                return Err(ArenaErr.BudgetExceeded)
+            }
+            unsafe { ptr_store[i64](next, 0, self.head) }
+            self.head = next
+            self.capacity = size
+            self.reserved += size
+            self.cursor = 0
+            self.chunks += 1
+        }
+        self.cursor += pad + bytes
+        self.used += pad + bytes
+        if self.used > self.peak { self.peak = self.used }
+        return Ok(address)
+    }
+
+    /// General path reserves the drop record together with the value.
+    pub fn alloc[T](mut self, move value: T) -> Result[ScopeRef[T], ArenaErr] {
+        let alignment = if alignof[T]() > 8 { alignof[T]() } else { 8 }
+        let offset = scope_align(sizeof[ScopeDrop](), alignment)
+        let node = self.bump(offset + sizeof[T](), alignment)?
+        let address = node + offset
+        let record = ScopeDrop {
+            previous: self.drops, value: address,
+            destroy: |p: i64| -> void {
+                let slot = unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](p)) }
+                builtin.drop_in_place[T](unsafe { *slot })
+            },
+        }
+        unsafe {
+            let slot = ptr.from_addr[*mut T](builtin.lossy_to[usize](address))
+            *slot = move value
+            ptr_store[ScopeDrop](node, 0, record)
+        }
+        self.drops = node
+        return Ok(ScopeRef[T] { address: address, generation: self.generation })
+    }
+
+    pub fn alloc_pod[T: BitwiseCopy](mut self, value: T) -> Result[ScopeRef[T], ArenaErr] {
+        let address = self.bump(sizeof[T](), alignof[T]())?
+        unsafe { ptr_store[T](address, 0, value) }
+        return Ok(ScopeRef[T] { address: address, generation: self.generation })
+    }
+
+    pub fn alloc_slice_copy[T: BitwiseCopy](mut self, src: []T) -> Result[ScopeSlice[T], ArenaErr] {
+        let count = builtin.lossy_to[i64](src.len())
+        if sizeof[T]() > 0 && count > self.limit / sizeof[T]() { return Err(ArenaErr.BudgetExceeded) }
+        let address = self.bump(count * sizeof[T](), alignof[T]())?
+        for i in 0..count { unsafe { ptr_store[T](address, i, src[i]) } }
+        let first = ScopeRef[T] { address: address, generation: self.generation }
+        return Ok(ScopeSlice[T] { first: first, count: count })
+    }
+
+    pub fn alloc_str(mut self, text: String) -> Result[ScopeStr, ArenaErr] {
+        return self.alloc_slice_copy[u8](text.as_bytes())
+    }
+
+    pub fn reset(mut self) -> void {
+        self.generation = unsafe { keel_resource_next_incarnation() }
+        self.head = scope_clear(self.head, self.drops, true)
+        self.capacity = self.initial
+        self.reserved = self.initial
+        self.cursor = 0
+        self.used = 0
+        self.chunks = 1
+        self.drops = 0
+    }
+
+    pub fn bytes_used(self) -> i64 { return self.used }
+    pub fn peak_bytes(self) -> i64 { return self.peak }
+    pub fn budget_bytes(self) -> i64 { return self.limit }
+    pub fn chunk_count(self) -> i64 { return self.chunks }
+}
+
+impl Drop for ScopeArena {
+    fn drop(move self) -> void { let _ = scope_clear(self.head, self.drops, false) }
+}
+
+impl ScopeArena {
+    pub fn get[T: BitwiseCopy](self, item: ScopeRef[T]) -> Result[T, ArenaErr] {
+        if self.generation != item.generation { return Err(ArenaErr.StaleHandle) }
+        return Ok(unsafe { ptr_load[T](item.address, 0) })
+    }
+
+    pub fn set[T: BitwiseCopy](mut self, item: ScopeRef[T], value: T) -> Result[void, ArenaErr] {
+        if self.generation != item.generation { return Err(ArenaErr.StaleHandle) }
+        unsafe { ptr_store[T](item.address, 0, value) }
+        return Ok(void)
+    }
+
+    pub fn read[T, R](self, item: ScopeRef[T], f: fn(T) -> R) -> Result[R, ArenaErr] {
+        if self.generation != item.generation { return Err(ArenaErr.StaleHandle) }
+        let slot = unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](item.address)) }
+        return unsafe { Ok(f(*slot)) }
+    }
+
+    pub fn get_at[T: BitwiseCopy](self, item: ScopeSlice[T], index: i64) -> Result[T, ArenaErr] {
+        if self.generation != item.first.generation { return Err(ArenaErr.StaleHandle) }
+        if index < 0 || index >= item.count { return Err(ArenaErr.OutOfBounds) }
+        return Ok(unsafe { ptr_load[T](item.first.address, index) })
+    }
+}

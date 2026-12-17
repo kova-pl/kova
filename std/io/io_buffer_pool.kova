@@ -1,0 +1,213 @@
+//! Bounded slabs for completion-based I/O. Keep a clone of the frozen
+//! slice with each outstanding operation until completion, even on cancel.
+package std.io
+
+import core.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64, atomic_cmpxchg_u64_raw}
+import std.mem.{__alloc_state, __free_state}
+import std.io.{io_destination, io_source}
+
+pub enum IoPoolErr { InvalidSize, PoolExhausted, OutOfMemory, SliceOutOfRange }
+
+@unique
+pub struct IoBufferPool {
+    pub name: String,
+    control: i64,
+    size: i64,
+    limit: i64,
+}
+
+@unique
+pub struct IoBufMut {
+    control: i64,
+    slab: i64,
+    size: i64,
+    written: i64,
+}
+
+@unique
+pub struct IoSlice {
+    control: i64,
+    slab: i64,
+    offset: i64,
+    count: i64,
+}
+
+// Control: owners (pool + checked-out slabs), free-list lock, head,
+// in-use count, cached count (-1 after close). A slab's first word doubles as the next
+// pointer when cached. Only the final pin may transition it to cached.
+fn io_word(p: i64) -> usize { return builtin.lossy_to[usize](p) }
+
+fn io_lock(ctrl: i64) -> void {
+    while !atomic_cmpxchg_u64_raw(io_word(ctrl + 8), 0, 1, 0) {}
+}
+
+fn io_unlock(ctrl: i64) -> void {
+    atomic_store_u64(io_word(ctrl + 8), 0, .Release)
+}
+
+fn io_detach(ctrl: i64) -> void {
+    if atomic_fetch_add_u64(io_word(ctrl), 18446744073709551615) == 1 {
+        __free_state(ctrl)
+    }
+}
+
+// Detach the entire free list under the lock, then drain outside it.
+// Outstanding completions now free their own slabs independently.
+fn io_close(ctrl: i64) -> void {
+    io_lock(ctrl)
+    let mut p = unsafe { ptr_load[i64](ctrl, 2) }
+    unsafe {
+        ptr_store[i64](ctrl, 2, 0)
+        ptr_store[i64](ctrl, 4, -1)
+    }
+    io_unlock(ctrl)
+    while p != 0 {
+        let next = unsafe { ptr_load[i64](p, 0) }
+        __free_state(p)
+        p = next
+    }
+    io_detach(ctrl)
+}
+
+fn io_unpin(ctrl: i64, slab: i64) -> void {
+    if atomic_fetch_add_u64(io_word(slab), 18446744073709551615) != 1 { return }
+    io_lock(ctrl)
+    let cached = unsafe { ptr_load[i64](ctrl, 4) }
+    if cached < 0 {
+        io_unlock(ctrl)
+        __free_state(slab)
+        io_detach(ctrl)
+        return
+    }
+    unsafe {
+        ptr_store[i64](slab, 0, ptr_load[i64](ctrl, 2))
+        ptr_store[i64](ctrl, 2, slab)
+        ptr_store[i64](ctrl, 3, ptr_load[i64](ctrl, 3) - 1)
+        ptr_store[i64](ctrl, 4, cached + 1)
+    }
+    io_unlock(ctrl)
+    io_detach(ctrl)
+}
+
+impl IoBufferPool {
+    pub fn new(buf_size: i64, max_pooled: i64) -> Result[IoBufferPool, IoPoolErr] {
+        return IoBufferPool.named("io", buf_size, max_pooled)
+    }
+
+    pub fn named(name: String, buf_size: i64, max_pooled: i64) -> Result[IoBufferPool, IoPoolErr] {
+        if buf_size <= 0 || buf_size > 9223372036854775799 || max_pooled <= 0 {
+            return Err(IoPoolErr.InvalidSize)
+        }
+        let ctrl = __alloc_state(40)
+        if ctrl == 0 { return Err(IoPoolErr.OutOfMemory) }
+        unsafe { ptr_store[i64](ctrl, 0, 1) }
+        for i in 1..5 { unsafe { ptr_store[i64](ctrl, i, 0) } }
+        return Ok(IoBufferPool { name: name, control: ctrl, size: buf_size, limit: max_pooled })
+    }
+
+    pub fn acquire(self) -> Result[IoBufMut, IoPoolErr] {
+        let ctrl = self.control
+        io_lock(ctrl)
+        let active = unsafe { ptr_load[i64](ctrl, 3) }
+        if active >= self.limit {
+            io_unlock(ctrl)
+            return Err(IoPoolErr.PoolExhausted)
+        }
+        let mut slab = unsafe { ptr_load[i64](ctrl, 2) }
+        if slab == 0 {
+            slab = __alloc_state(self.size + 8)
+            if slab == 0 {
+                io_unlock(ctrl)
+                return Err(IoPoolErr.OutOfMemory)
+            }
+        } else {
+            unsafe {
+                ptr_store[i64](ctrl, 2, ptr_load[i64](slab, 0))
+                ptr_store[i64](ctrl, 4, ptr_load[i64](ctrl, 4) - 1)
+            }
+        }
+        unsafe {
+            ptr_store[i64](ctrl, 3, active + 1)
+            ptr_store[i64](slab, 0, 1)
+        }
+        let _ = atomic_fetch_add_u64(io_word(ctrl), 1)
+        io_unlock(ctrl)
+        // Direct writes through as_mut_bytes may initialize any prefix.
+        // Never expose a previous request's data through freeze(len).
+        for i in 0..self.size { unsafe { ptr_store[u8](slab + 8, i, 0) } }
+        return Ok(IoBufMut { control: ctrl, slab: slab, size: self.size, written: 0 })
+    }
+
+    fn counter(self, index: i64) -> i64 {
+        io_lock(self.control)
+        let n = unsafe { ptr_load[i64](self.control, index) }
+        io_unlock(self.control)
+        return n
+    }
+
+    pub fn in_use_count(self) -> i64 { return self.counter(3) }
+    pub fn pooled_count(self) -> i64 { return self.counter(4) }
+}
+
+impl IoBufMut {
+    pub fn len(self) -> i64 { return self.written }
+    pub fn capacity(self) -> i64 { return self.size }
+    pub fn remaining(self) -> i64 { return self.size - self.written }
+
+    pub fn as_mut_bytes(mut self) -> []mut u8 {
+        return io_destination(io_word(self.slab + 8), self.size)
+    }
+
+    pub fn write_bytes(mut self, bytes: []u8) -> Result[void, IoPoolErr] {
+        if bytes.len() > self.remaining() { return Err(IoPoolErr.SliceOutOfRange) }
+        for i in 0..bytes.len() { unsafe { ptr_store[u8](self.slab + 8 + self.written, i, bytes[i]) } }
+        self.written += bytes.len()
+        return Ok(void)
+    }
+
+    pub fn freeze(move self, len: i64) -> Result[IoSlice, IoPoolErr] {
+        let IoBufMut { control, slab, size, written: _ } = move self
+        if len < 0 || len > size {
+            io_unpin(control, slab)
+            return Err(IoPoolErr.SliceOutOfRange)
+        }
+        return Ok(IoSlice { control: control, slab: slab, offset: 0, count: len })
+    }
+
+    pub fn release(move self) -> void { drop(move self) }
+}
+
+impl IoSlice {
+    pub fn len(self) -> i64 { return self.count }
+
+    pub fn as_bytes(self) -> []u8 {
+        return io_source(io_word(self.slab + 8 + self.offset), self.count)
+    }
+
+    pub fn pin_count(self) -> u64 { return atomic_load_u64(io_word(self.slab), .Acquire) }
+
+    pub fn clone_slice(self) -> IoSlice {
+        let _ = atomic_fetch_add_u64(io_word(self.slab), 1)
+        return IoSlice { control: self.control, slab: self.slab, offset: self.offset, count: self.count }
+    }
+
+    pub fn slice(self, start: i64, end: i64) -> Result[IoSlice, IoPoolErr] {
+        if start < 0 || end < start || end > self.count { return Err(IoPoolErr.SliceOutOfRange) }
+        let mut view = self.clone_slice()
+        view.offset += start
+        view.count = end - start
+        return Ok(move view)
+    }
+}
+
+impl Drop for IoBufMut {
+    fn drop(move self) -> void { io_unpin(self.control, self.slab) }
+}
+
+impl Drop for IoSlice {
+    fn drop(move self) -> void { io_unpin(self.control, self.slab) }
+}
+
+impl Drop for IoBufferPool {
+    fn drop(move self) -> void { io_close(self.control) }
+}
