@@ -621,6 +621,65 @@ fn main() {
                 }""",
                 "E0845",
             ),
+            (
+                "read_callback_mutates_root_field",
+                """@unique
+                struct Res { pub id: i64 }
+                impl Drop for Res { pub fn drop(move self) -> void {} }
+                struct Boxed { pub res: Res }
+                fn main() -> i64 {
+                    let mut b = Boxed { res: Res { id: 1 } }
+                    let f = field(Boxed.res)
+                    return f.read(b, |r| {
+                        b.res = Res { id: 2 }
+                        return r.id
+                    })
+                }""",
+                "E0712",
+            ),
+            (
+                "read_callback_mutates_root_via_field_set",
+                """@unique
+                struct Res { pub id: i64 }
+                impl Drop for Res { pub fn drop(move self) -> void {} }
+                struct Boxed { pub res: Res }
+                fn main() -> i64 {
+                    let mut b = Boxed { res: Res { id: 1 } }
+                    let f = field(Boxed.res)
+                    return f.read(b, |r| {
+                        f.set(mut b, Res { id: 2 })
+                        return r.id
+                    })
+                }""",
+                "E0712",
+            ),
+            (
+                "read_callback_moves_root",
+                """fn drop_outer(move o: Outer) -> i64 {
+                    let Outer { vault: Vault { tok: move t } } = move o
+                    return consume_token(move t)
+                }
+                fn main() -> i64 {
+                    let o = Outer { vault: Vault { tok: Token { id: 1 } } }
+                    let f = field(Outer.vault.tok)
+                    return f.read(o, |t| {
+                        let _ = drop_outer(move o)
+                        return t.id
+                    })
+                }""",
+                "E0712",
+            ),
+            (
+                "read_unbound_temporary_unique_root",
+                """fn make_outer() -> Outer {
+                    return Outer { vault: Vault { tok: Token { id: 9 } } }
+                }
+                fn main() -> i64 {
+                    let f = field(Outer.vault.tok)
+                    return f.read(make_outer(), |t| t.id)
+                }""",
+                "E0713",
+            ),
         ]
         compiler = Compiler(self.exe, self.dir)
         for label, body, expected_code in cases:
