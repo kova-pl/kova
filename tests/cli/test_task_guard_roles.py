@@ -3,7 +3,7 @@
 import pytest
 
 from bundled_sdk import stage_sdk
-from tests.v051_baseline.cases import SCOPED
+from tests.v051_baseline.cases import CANCEL, SCOPED
 
 
 def client(name, implementation):
@@ -49,6 +49,7 @@ def test_scoped_annotation_and_name_cannot_forge_a_guard(kova, implementation):
     ("drain_and_destroy_scope(context_address)", "drain_and_destroy_scope(0)"),
     ("keel_vthread_scope_destroy(guard.scope)", "keel_vthread_scope_cancel(guard.scope)"),
     ("keel_cleanup_pop(guard)", "keel_cleanup_pop(handle)"),
+    ("register_scope_cleanup(guard)", "register_scope_cleanup(guard)\n    unsafe { keel_coro_unpin_freeze() }"),
 ])
 def test_even_bundled_code_requires_a_drain(kova, monkeypatch, old, new):
     binary, std, env = stage_sdk(kova.executable, kova.directory)
@@ -74,8 +75,36 @@ def test_private_protocol_renames_do_not_change_lending(kova, monkeypatch):
         ("with_task_scope", "run_guarded"),
         ("register_scope_cleanup", "install_guard"),
         ("drain_and_destroy_scope", "finish_group"),
+        ("with_cancel_shield", "shielded"),
     ):
         assert old in source
         source = source.replace(old, new)
     task.write_text(source)
-    kova.run("check", kova.source("renamed.kova", SCOPED))
+    kova.run("check", kova.source("renamed.kova", CANCEL.replace("with_cancel_shield", "shielded")))
+
+
+def test_cyclic_forwarders_cannot_certify_each_other(kova):
+    text = client("first", "return second[T](pool, until, callback)")
+    second = """
+@scoped(callback)
+fn second[T](pool: TaskMgr, until: Deadline, callback: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
+    return first[T](pool, until, callback)
+}
+"""
+    source = kova.source("cycle.kova", text.replace("fn main()", second + "\nfn main()"))
+    errors = kova.diagnostics(source)
+    assert any(error["code"] == "E0712" and error["file"].endswith("cycle.kova") for error in errors), errors
+
+
+def test_lending_follows_long_forwarding_chains(kova):
+    text = client("link0", "return scope[T](pool, until, callback)")
+    for index in range(1, 12):
+        text = text.replace("fn main()", f"""
+@scoped(callback)
+fn link{index}[T](pool: TaskMgr, until: Deadline, callback: fn(TaskScope) -> T) -> Result[T, SpawnErr] {{
+    return link{index - 1}[T](pool, until, callback)
+}}
+
+fn main()""")
+    source = kova.source("chain.kova", text.replace("link0[i64]", "link11[i64]"))
+    kova.run("check", source)
