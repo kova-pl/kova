@@ -1981,6 +1981,21 @@ fn finish_callback_arguments(frame_scope: FrameScope, base: i64) {
     }
 }
 
+// flow_reg_parameter registers ordinary unique formals as reads. Lend
+// their named owners through the final argument just like an indirect
+// fn(T) call. Result observation, dyn conversion and consuming closures
+// have independent rules. An explicit move or temporary still reaches
+// flow_argument's ownership diagnostics.
+fn direct_parameter_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64, expected: i64, moves: i64, index: i64) -> i64 {
+    let use = parameter_use(moves, index)
+    if use != 8 || moves == 0 || ty < first_aggregate_type() { return use }
+    let kind = aggregate_kind(decl_scope, ty)
+    if kind == AGG_CLOSURE || kind == AGG_FN || kind == AGG_DYN || aggregate_kind(decl_scope, expected) == AGG_DYN ||
+        explicit_move(input_scope, pos) || !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) { return use }
+    if operand_binding(frame_scope, value, true) < 0 && !projected_slice_slot(value) { return use }
+    return callback_parameter_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, value, ty)
+}
+
 fn callback_parameter_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String, ty: i64) -> i64 {
     if aggregate_kind(decl_scope, ty) == AGG_RESULT || !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) { return 8 }
     if explicit_move(input_scope, pos) {
@@ -2640,6 +2655,7 @@ fn parse_specialized_call(input_scope: InputScope, decl_scope: DeclScope, frame_
 }
 
 fn infer_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, template: i64, args: i64, operands: i64, positions: i64, sent: i64) {
+    let previous_reads = loan_facts_of(frame_scope).string_loans
     let loans = loan_facts_of(frame_scope).receiver_loans
     let parameters: i64 = ivec_get(template, 1)
     let signature: i64 = ivec_get(template, 3)
@@ -2670,7 +2686,7 @@ fn infer_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_sc
         }
         let use = if ivec_get(ivec_get(operands, 3), i) != 0 { 1 }
             else if i == sent && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, get_last_ty(body_frame_of(frame_scope))) { 2 }
-            else { parameter_use(ivec_get(signature, 11), i) }
+            else { direct_parameter_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, value, get_last_ty(body_frame_of(frame_scope)), expected, ivec_get(signature, 11), i) }
         flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, i, arg_pos, use, expected)
         let saved_deduction: i64 = body_frame_of(frame_scope).const_deduction_pos
         state_set_const_deduction_pos(frame_scope, arg_pos)
@@ -2692,6 +2708,7 @@ fn infer_call_arguments(input_scope: InputScope, decl_scope: DeclScope, frame_sc
             break
         }
     }
+    finish_callback_arguments(frame_scope, previous_reads)
     state_set_receiver_loans(frame_scope, loans)
     let _close: bool = expect_kind(input_scope, frame_scope, report_scope, request_scope, 41, "`)` after arguments")
     let next: i64 = peek_kind(input_scope, frame_scope)
@@ -3676,7 +3693,7 @@ fn collect_effect_arguments(input_scope: InputScope, decl_scope: DeclScope, fram
         let use = if ivec_get(ivec_get(operands, 3), argc) != 0 { 1 }
             else if argc == sent && type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual) { 2 }
             else if moves == CALLBACK_PARAMETERS { callback_parameter_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, value, actual) }
-            else { parameter_use(moves, argc) }
+            else { direct_parameter_use(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, arg_pos, value, actual, expected, moves, argc) }
         flow_argument(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, operands, argc, arg_pos, use, expected)
         if track {
             let secret = declaration_in_package(input_scope, decl_scope, actual, "x.config", "SecretString")
@@ -3697,7 +3714,7 @@ fn collect_effect_arguments(input_scope: InputScope, decl_scope: DeclScope, fram
             break
         }
     }
-    if moves == CALLBACK_PARAMETERS { finish_callback_arguments(frame_scope, previous_reads) }
+    finish_callback_arguments(frame_scope, previous_reads)
     state_set_receiver_loans(frame_scope, loans)
     let _close: bool = expect_kind(input_scope, frame_scope, report_scope, request_scope, 41, "`)` after arguments")
     if cold_field { add_operand(operands, if opaque { "(bool 1)" } else { "(bool 0)" }, "", TY_BOOL) }
