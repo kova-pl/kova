@@ -34,18 +34,12 @@ typedef struct {
 } sl_sched_view_t;
 
 typedef struct {
-    keel_task_envelope_64b_t envelope;
-    keel_task_causal_slot_t causal;
-    keel_task_local_t* task_local;
+    keel_task_ctx_t ctx;
     struct keel_cancel_owner* inherited_cancel;
     struct keel_cancel_state* saved_cancel;
     keel_cancel_shield_state_t saved_shield;
-    uint32_t draining_frames;
-    uint32_t cleanup_depth;
-    bool cancelled_exit;
-    keel_async_slab_t slab;
-    keel_wait_op_t wait;
-    keel_carrier_wait_node_t node;
+    keel_task_envelope_64b_t* saved_envelope;
+    keel_exec_rec_t* bound_carrier;
     sl_wait_target_t wake_target;
 } sl_task_platform_t;
 
@@ -69,66 +63,186 @@ typedef struct {
     int64_t status;
 } sl_tls_t;
 
+static KEEL_THREAD_LOCAL keel_task_ctx_t* g_current_task_ctx;
+
+keel_task_ctx_t* keel_sl_current_ctx(void) {
+    return g_current_task_ctx;
+}
+
+keel_task_ctx_t* keel_sl_swap_ctx(keel_task_ctx_t* next) {
+    keel_task_ctx_t* previous = g_current_task_ctx;
+    g_current_task_ctx = next;
+    return previous;
+}
+
+keel_scope_stacks_t* keel_task_ctx_scopes(keel_task_ctx_t* ctx) {
+    if (!ctx) return NULL;
+    if (!ctx->scopes) {
+        keel_scope_stacks_t* scopes = malloc(sizeof(*scopes));
+        if (!scopes) keel_rt_fatal_trap("out of memory allocating task evidence stacks");
+        memset(scopes, 0, offsetof(keel_scope_stacks_t, legacy_mem));
+        ctx->scopes = scopes;
+    }
+    return ctx->scopes;
+}
+
+void keel_task_ctx_init(keel_task_ctx_t* ctx, size_t frame_limit) {
+    if (!ctx) return;
+    memset(ctx, 0, sizeof(*ctx));
+    const keel_context_frame_t* parent = keel_current_frame();
+    if (parent) ctx->ctx_frame = *parent;
+    ctx->ctx_frame.shared_write_lock_depth = 0;
+    ctx->ctx_frame_ptr = &ctx->ctx_frame;
+    ctx->shield_cancel.shielded = true;
+    atomic_init(&ctx->canceled, 0);
+    ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
+    ctx->task_local = keel_task_local_retain(*keel_task_local_current());
+    keel_async_slab_init(&ctx->arena, frame_limit ? frame_limit : KEEL_ASYNC_FRAME_LIMIT);
+}
+
+void keel_task_ctx_destroy(keel_task_ctx_t* ctx) {
+    if (!ctx) return;
+    if (ctx->park_cancel_fn) {
+        void (*cancel_fn)(void*) = ctx->park_cancel_fn;
+        void* cancel_arg = ctx->park_cancel_arg;
+        ctx->park_cancel_fn = NULL;
+        ctx->park_cancel_arg = NULL;
+        cancel_fn(cancel_arg);
+    }
+    keel_async_slab_destroy(&ctx->arena);
+    free(ctx->scopes);
+    ctx->scopes = NULL;
+    keel_task_envelope_release(&ctx->envelope);
+    keel_task_local_release(ctx->task_local);
+    ctx->task_local = NULL;
+    keel_task_causal_clear_admissions(&ctx->causal);
+}
+
+keel_task_ctx_t* keel_task_ctx_create(size_t frame_limit) {
+    keel_task_ctx_t* ctx = keel_task_aligned_alloc(sizeof(*ctx));
+    if (!ctx) return NULL;
+    keel_task_ctx_init(ctx, frame_limit);
+    return ctx;
+}
+
+void keel_task_ctx_free(keel_task_ctx_t* ctx) {
+    if (!ctx) return;
+    keel_task_ctx_destroy(ctx);
+    keel_task_aligned_free(ctx);
+}
+
 void* kova_sl_tls(void) {
     static KEEL_THREAD_LOCAL sl_tls_t slot;
     return &slot;
 }
 
-// Only the running step owns the task. A parked task carries its own
-// cleanup state. Neither a carrier TLS slot nor a parent task owns it.
-static sl_task_platform_t* current_platform(void) {
-    sl_task_view_t* view = ((sl_tls_t*)kova_sl_tls())->task;
-    if (!view) keel_rt_fatal_trap("managed coroutine outside a task");
-    return view->platform;
+static keel_task_ctx_t* current_bound_ctx(void) {
+    keel_task_ctx_t* ctx = g_current_task_ctx;
+    if (!ctx) return NULL;
+    if (ctx->sched_task_view) {
+        sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
+        if (view->platform->bound_carrier != keel_task_current_exec()) return NULL;
+    }
+    return ctx;
+}
+
+keel_async_slab_t* kova_sl_current_slab(void) {
+    keel_task_ctx_t* ctx = g_current_task_ctx;
+    return ctx ? &ctx->arena : NULL;
+}
+
+keel_async_frame_hdr_t** keel_async_frame_slot(void) {
+    keel_task_ctx_t* ctx = g_current_task_ctx;
+    return ctx ? &ctx->frame_head : NULL;
+}
+
+uint64_t* keel_stackless_owner_id_slot(void) {
+    keel_task_ctx_t* ctx = g_current_task_ctx;
+    return ctx ? &ctx->envelope.task_id_gen : NULL;
+}
+
+keel_task_causal_slot_t* keel_stackless_causal_slot(void) {
+    keel_task_ctx_t* ctx = current_bound_ctx();
+    return ctx ? &ctx->causal : NULL;
+}
+
+keel_task_local_t** keel_stackless_task_local_slot(void) {
+    keel_task_ctx_t* ctx = current_bound_ctx();
+    return ctx ? &ctx->task_local : NULL;
+}
+
+/* Only the running step owns the task. A parked task carries its own
+ * cleanup state. Neither a carrier TLS slot nor a parent task owns it. */
+static keel_task_ctx_t* current_ctx(void) {
+    keel_task_ctx_t* ctx = g_current_task_ctx;
+    if (!ctx) {
+        sl_task_view_t* view = ((sl_tls_t*)kova_sl_tls())->task;
+        if (view) ctx = &view->platform->ctx;
+    }
+    if (!ctx) keel_rt_fatal_trap("managed coroutine outside a task");
+    return ctx;
 }
 
 void keel_sl_cleanup_claim(void) {
-    sl_task_platform_t* task = current_platform();
-    if (task->draining_frames == UINT32_MAX) keel_rt_fatal_trap("too many live cleanup frames");
-    ++task->draining_frames;
+    keel_task_ctx_t* ctx = current_ctx();
+    if (ctx->draining_frames == UINT32_MAX) keel_rt_fatal_trap("too many live cleanup frames");
+    ++ctx->draining_frames;
 }
 
 void keel_sl_cleanup_finish(void) {
-    sl_task_platform_t* task = current_platform();
-    if (!task->draining_frames) keel_rt_fatal_trap("cleanup frame already finished");
-    --task->draining_frames;
+    keel_task_ctx_t* ctx = current_ctx();
+    if (!ctx->draining_frames) keel_rt_fatal_trap("cleanup frame already finished");
+    --ctx->draining_frames;
 }
 
 void kova_sl_check_pending_destroy(void) {
-    sl_task_view_t* view = ((sl_tls_t*)kova_sl_tls())->task;
-    if (view && view->platform->draining_frames)
+    keel_task_ctx_t* ctx = g_current_task_ctx;
+    if (!ctx) {
+        sl_task_view_t* view = ((sl_tls_t*)kova_sl_tls())->task;
+        if (view) ctx = &view->platform->ctx;
+    }
+    if (ctx && ctx->draining_frames)
         keel_rt_fatal_trap("pending cleanup requires cooperative drain");
 }
 
-static void mask_cleanup(sl_task_platform_t* task) {
-    task->saved_shield = keel_task_shield_state();
-    keel_current_frame()->cancel_state = NULL;
+static void mask_cleanup_ctx(keel_task_ctx_t* ctx) {
+    sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
+    keel_cancel_shield_state_t prev = keel_task_shield_state();
+    if (view) {
+        view->platform->saved_shield = prev;
+    }
+    ctx->ctx_frame.cancel_state = NULL;
     (void)keel_cancel_shield_enter(UINT64_MAX);
 }
 
 void keel_sl_cleanup_enter(void) {
-    sl_task_platform_t* task = current_platform();
-    if (!task->draining_frames || task->cleanup_depth == UINT32_MAX)
+    keel_task_ctx_t* ctx = current_ctx();
+    if (!ctx->draining_frames || ctx->cleanup_depth == UINT32_MAX)
         keel_rt_fatal_trap("invalid deferred cleanup entry");
-    if (!task->cleanup_depth++) {
-        // Latch before shielding, for the whole LIFO sequence. A cancellation
-        // while parked in cleanup cannot change this scope's exit reason.
-        task->cancelled_exit = keel_task_is_cancelled();
-        mask_cleanup(task);
+    if (!ctx->cleanup_depth++) {
+        /* Latch before shielding, for the whole LIFO sequence. A cancellation
+         * while parked in cleanup cannot change this scope's exit reason. */
+        ctx->cancelled_exit = keel_task_is_cancelled() ? 1 : 0;
+        mask_cleanup_ctx(ctx);
     }
 }
 
 bool keel_sl_cleanup_cancelled(void) {
-    sl_task_platform_t* task = current_platform();
-    return task->cleanup_depth ? task->cancelled_exit : keel_task_is_cancelled();
+    keel_task_ctx_t* ctx = current_ctx();
+    return ctx->cleanup_depth ? (ctx->cancelled_exit != 0) : keel_task_is_cancelled();
 }
 
 void keel_sl_cleanup_leave(void) {
-    sl_task_platform_t* task = current_platform();
-    if (!task->cleanup_depth) keel_rt_fatal_trap("unbalanced deferred cleanup");
-    if (!--task->cleanup_depth) {
-        keel_task_restore_shield(task->saved_shield);
-        keel_current_frame()->cancel_state = (struct keel_cancel_state*)task->inherited_cancel;
+    keel_task_ctx_t* ctx = current_ctx();
+    if (!ctx->cleanup_depth) keel_rt_fatal_trap("unbalanced deferred cleanup");
+    if (!--ctx->cleanup_depth) {
+        sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
+        if (view) {
+            keel_task_restore_shield(view->platform->saved_shield);
+            ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)view->platform->inherited_cancel;
+        } else {
+            keel_cancel_shield_leave(0);
+        }
     }
 }
 
@@ -171,46 +285,152 @@ void* kova_sl_task_alloc(size_t bytes) {
     if (!view) return NULL;
     memset(view, 0, allocation);
     sl_task_platform_t* platform = (void*)((char*)view + offset);
-    platform->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
-    platform->task_local = keel_task_local_retain(*keel_task_local_current());
-    // Only heap-owned lineage may outlive the spawning frame.
+    keel_task_ctx_t* ctx = &platform->ctx;
+    ctx->sched_task_view = view;
+    const keel_context_frame_t* parent = keel_current_frame();
+    if (parent) ctx->ctx_frame = *parent;
+    /* A spawned task may outlive the spawning frame's scoped arena. */
+    ctx->ctx_frame.mem_mgr = NULL;
+    ctx->ctx_frame.shared_write_lock_depth = 0;
+    ctx->ctx_frame_ptr = &ctx->ctx_frame;
+    ctx->shield_cancel.shielded = true;
+    atomic_init(&ctx->canceled, 0);
+    ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
+    ctx->task_local = keel_task_local_retain(*keel_task_local_current());
+    /* Only heap-owned lineage may outlive the spawning frame. */
     platform->inherited_cancel = keel_cancel_owner_retain(keel_task_ambient_cancel());
+    ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)platform->inherited_cancel;
     platform->wake_target.task = view;
     atomic_init(&platform->wake_target.claimed, 0);
-    keel_async_slab_init(&platform->slab, KEEL_ASYNC_FRAME_LIMIT);
+    keel_async_slab_init(&ctx->arena, KEEL_ASYNC_FRAME_LIMIT);
     view->platform = platform;
-    view->slab = &platform->slab;
-    view->envelope = &platform->envelope;
-    view->causal = &platform->causal;
-    view->task_local = &platform->task_local;
-    view->wait = &platform->wait;
-    view->node = &platform->node;
+    view->slab = &ctx->arena;
+    view->envelope = &ctx->envelope;
+    view->causal = &ctx->causal;
+    view->task_local = &ctx->task_local;
+    view->wait = &ctx->wait_op;
+    view->node = &ctx->wait_node;
     return view;
 }
 
 void kova_sl_task_free(sl_task_view_t* view) {
-    if (view->platform->draining_frames || view->platform->cleanup_depth)
+    sl_task_platform_t* platform = view->platform;
+    keel_task_ctx_t* ctx = &platform->ctx;
+    if (ctx->draining_frames || ctx->cleanup_depth)
         keel_rt_fatal_trap("task retired with active deferred cleanup");
-    keel_task_envelope_release(view->envelope);
-    keel_task_local_release(*view->task_local);
-    keel_cancel_owner_release(view->platform->inherited_cancel);
-    keel_task_causal_clear_admissions(view->causal);
+    if (ctx->park_cancel_fn) {
+        void (*cancel_fn)(void*) = ctx->park_cancel_fn;
+        void* cancel_arg = ctx->park_cancel_arg;
+        ctx->park_cancel_fn = NULL;
+        ctx->park_cancel_arg = NULL;
+        cancel_fn(cancel_arg);
+    }
+    keel_async_slab_destroy(&ctx->arena);
+    free(ctx->scopes);
+    ctx->scopes = NULL;
+    keel_task_envelope_release(&ctx->envelope);
+    keel_task_local_release(ctx->task_local);
+    ctx->task_local = NULL;
+    keel_cancel_owner_release(platform->inherited_cancel);
+    platform->inherited_cancel = NULL;
+    keel_task_causal_clear_admissions(&ctx->causal);
     keel_task_aligned_free(view);
 }
 
-// A local pump can run under a different scope on every resume. Bind only
-// during the step (including destruction) and restore before parking.
-void kova_sl_bind_cancel(sl_task_view_t* view) {
-    keel_context_frame_t* frame = keel_current_frame();
-    view->platform->saved_cancel = frame->cancel_state;
-    frame->cancel_state = (struct keel_cancel_state*)view->platform->inherited_cancel;
-    if (view->platform->cleanup_depth) mask_cleanup(view->platform);
+/* Bind TaskLocalCtx into the carrier's TLS slot for the duration of one step
+ * (including cooperative destruction) and restore before parking or exit. */
+void kova_sl_bind_ctx(sl_task_view_t* view) {
+    sl_task_platform_t* platform = view->platform;
+    keel_task_ctx_t* ctx = &platform->ctx;
+    platform->bound_carrier = keel_task_current_exec();
+    ctx->saved_ctx = keel_sl_swap_ctx(ctx);
+    platform->saved_envelope = keel_task_envelope_swap(&ctx->envelope);
+    ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)platform->inherited_cancel;
+    if (ctx->cleanup_depth) mask_cleanup_ctx(ctx);
 }
 
-void kova_sl_unbind_cancel(sl_task_view_t* view) {
-    if (view->platform->cleanup_depth) keel_task_restore_shield(view->platform->saved_shield);
-    keel_current_frame()->cancel_state = view->platform->saved_cancel;
-    view->platform->saved_cancel = NULL;
+void kova_sl_unbind_ctx(sl_task_view_t* view) {
+    sl_task_platform_t* platform = view->platform;
+    keel_task_ctx_t* ctx = &platform->ctx;
+    if (ctx->cleanup_depth) keel_task_restore_shield(platform->saved_shield);
+    keel_task_envelope_swap(platform->saved_envelope);
+    platform->saved_envelope = NULL;
+    keel_sl_swap_ctx(ctx->saved_ctx);
+    ctx->saved_ctx = NULL;
+    platform->bound_carrier = NULL;
+}
+
+/* Legacy aliases retained while stackless.kova transitions cleanly. */
+void kova_sl_bind_cancel(sl_task_view_t* view) { kova_sl_bind_ctx(view); }
+void kova_sl_unbind_cancel(sl_task_view_t* view) { kova_sl_unbind_ctx(view); }
+
+void kova_sl_task_set_m23(sl_task_view_t* view, keel_sl_init_fn_t init_fn, void* arg, void* out) {
+    if (!view) return;
+    keel_task_ctx_t* ctx = &view->platform->ctx;
+    ctx->is_m23_frame = 1;
+    ctx->m23_started = 0;
+    ctx->init_fn = init_fn;
+    ctx->init_arg = arg;
+    ctx->init_out = out;
+}
+
+bool kova_sl_task_is_m23(sl_task_view_t* view) {
+    return view && view->platform->ctx.is_m23_frame != 0;
+}
+
+int32_t kova_sl_task_step_m23(sl_task_view_t* view) {
+    keel_task_ctx_t* ctx = &view->platform->ctx;
+    if (!ctx->m23_started) {
+        ctx->m23_started = 1;
+        if (ctx->init_fn) {
+            keel_coro_frame_hdr_t* root = ctx->init_fn(ctx, ctx->init_arg, ctx->init_out);
+            if (root) {
+                ctx->active_frame = root;
+                ctx->frame_head = &root->async_hdr;
+            }
+        }
+    }
+    return keel_sl_trampoline_run(ctx);
+}
+
+void kova_sl_task_cancel_m23(sl_task_view_t* view) {
+    if (!view) return;
+    keel_task_ctx_t* ctx = &view->platform->ctx;
+    if (ctx->park_cancel_fn) {
+        void (*cancel_fn)(void*) = ctx->park_cancel_fn;
+        void* cancel_arg = ctx->park_cancel_arg;
+        ctx->park_cancel_fn = NULL;
+        ctx->park_cancel_arg = NULL;
+        cancel_fn(cancel_arg);
+    }
+    if (ctx->is_m23_frame) {
+        (void)keel_sl_trampoline_cancel(ctx);
+    }
+}
+
+uint32_t kova_sl_task_park_kind(sl_task_view_t* view) {
+    return view ? view->platform->ctx.park_kind : KEEL_SL_PARK_NONE;
+}
+
+uint64_t kova_sl_task_park_deadline(sl_task_view_t* view) {
+    return view ? view->platform->ctx.park_deadline_ns : 0;
+}
+
+void kova_sl_task_clear_park(sl_task_view_t* view) {
+    if (!view) return;
+    view->platform->ctx.park_kind = KEEL_SL_PARK_NONE;
+    view->platform->ctx.park_deadline_ns = 0;
+}
+
+const keel_async_frame_hdr_t* kova_sl_task_frame_head(sl_task_view_t* view) {
+    return view ? view->platform->ctx.frame_head : NULL;
+}
+
+void kova_sl_task_set_pin_tls(sl_task_view_t* view, uintptr_t tls_addr) {
+    if (!view) return;
+    keel_task_ctx_t* ctx = &view->platform->ctx;
+    ctx->pin_worker_tls = tls_addr;
+    if (ctx->active_frame) ctx->active_frame->flags |= KEEL_CORO_HDR_PINNED;
 }
 
 extern void kova_sl_wait_wake(void* task, int32_t status);
@@ -231,14 +451,57 @@ static void sl_wait_wake(keel_wake_target_t* target) {
     keel_wait_gate_lock(&view->wait->gate);
     keel_wait_outcome_t outcome = keel_wait_op_outcome(view->wait);
     keel_wait_gate_unlock(&view->wait->gate);
+    view->platform->ctx.wait_status = (int64_t)outcome;
     kova_sl_wait_wake(view, outcome);
 }
 
+static const keel_wake_ops_t g_sl_wait_ops = {sl_wait_retain, sl_wait_release, sl_wait_wake};
+
+static void sync_wait_retain(keel_wake_target_t* target) {
+    keel_sl_sync_wait_t* sw = (keel_sl_sync_wait_t*)(void*)target;
+    atomic_fetch_add_explicit(&sw->refs, 1, memory_order_relaxed);
+}
+
+static void sync_wait_release(keel_wake_target_t* target) {
+    keel_sl_sync_wait_t* sw = (keel_sl_sync_wait_t*)(void*)target;
+    if (atomic_fetch_sub_explicit(&sw->refs, 1, memory_order_acq_rel) == 1) {
+        keel_os_cond_destroy(&sw->cond);
+        keel_os_mutex_destroy(&sw->gate);
+        free(sw);
+    }
+}
+
+static void sync_wait_wake(keel_wake_target_t* target) {
+    keel_sl_sync_wait_t* sw = (keel_sl_sync_wait_t*)(void*)target;
+    keel_os_mutex_lock(&sw->gate);
+    sw->notified = true;
+    keel_os_cond_signal(&sw->cond);
+    keel_os_mutex_unlock(&sw->gate);
+}
+
+static const keel_wake_ops_t g_sync_wait_ops = {sync_wait_retain, sync_wait_release, sync_wait_wake};
+
+keel_carrier_waker_t kova_sl_ctx_waker(keel_task_ctx_t* ctx) {
+    if (!ctx) return (keel_carrier_waker_t){NULL, NULL};
+    if (ctx->sched_task_view) {
+        sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
+        return (keel_carrier_waker_t){(keel_wake_target_t*)&view->platform->wake_target, &g_sl_wait_ops};
+    }
+    if (ctx->sync_wait) {
+        return (keel_carrier_waker_t){(keel_wake_target_t*)ctx->sync_wait, &g_sync_wait_ops};
+    }
+    return (keel_carrier_waker_t){NULL, NULL};
+}
+
+void kova_sl_ctx_wait_reset(keel_task_ctx_t* ctx) {
+    if (!ctx) return;
+    keel_wait_op_reset(&ctx->wait_op);
+    ctx->wait_op.waker = kova_sl_ctx_waker(ctx);
+    ctx->wait_node = (keel_carrier_wait_node_t){0};
+}
+
 void kova_sl_wait_reset(sl_task_view_t* view) {
-    static const keel_wake_ops_t ops = {sl_wait_retain, sl_wait_release, sl_wait_wake};
-    keel_wait_op_reset(view->wait);
-    view->wait->waker = (keel_carrier_waker_t){(keel_wake_target_t*)&view->platform->wake_target, &ops};
-    *view->node = (keel_carrier_wait_node_t){0};
+    kova_sl_ctx_wait_reset(&view->platform->ctx);
 }
 
 void kova_sl_wait_drain(sl_task_view_t* view) {

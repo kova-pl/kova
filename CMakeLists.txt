@@ -869,6 +869,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_core_pal.c
     runtime/native/rt_coro_pal.c
     runtime/native/rt_stackless_pal.c
+    runtime/native/rt_stackless_park.c
     runtime/native/rt_heartbeat.c
     runtime/native/rt_carrier.c
     runtime/native/rt_obs_log_pal.c
@@ -4261,6 +4262,14 @@ if(UNIX)
     add_test(NAME kova_rt_stack_guard_tests COMMAND kova_rt_stack_guard_tests)
     set_tests_properties(kova_rt_stack_guard_tests PROPERTIES TIMEOUT 15)
 endif()
+
+add_executable(kova_m23_task_arena_tests tests/rt_c99/test_m23_task_arena.c)
+set_target_properties(kova_m23_task_arena_tests PROPERTIES C_STANDARD 11 C_EXTENSIONS OFF)
+keel_link_test_runtime(kova_m23_task_arena_tests)
+keel_apply_rpath(kova_m23_task_arena_tests)
+keel_enable_warnings(kova_m23_task_arena_tests)
+add_test(NAME kova_m23_task_arena_tests COMMAND kova_m23_task_arena_tests)
+set_tests_properties(kova_m23_task_arena_tests PROPERTIES TIMEOUT 60)
 
 add_executable(kova_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(kova_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)

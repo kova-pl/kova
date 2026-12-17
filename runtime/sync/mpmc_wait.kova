@@ -3,7 +3,8 @@ package rt.sync.mpmc_wait
 
 import rt.sync.carrier_queue.{queue_push, WaitNodeLinks, registration}
 import rt.sync.blocking.{Transfer, Waiter, WaitApply, WaitRetire, WaitRegister, WAITER_KIND,
-                         empty_waiter, initialize_waiter, bind_node, wait_blocking, wait_limits,
+                         SL_STATE_TRANSFER, empty_waiter, initialize_waiter, bind_node,
+                         wait_blocking, wait_arm_stackless, wait_limits,
                          keel_task_is_canceled, keel_wait_op_try_complete}
 import rt.sync.waiters.{Wake, deliver_wakes, retire, claim_waiter, waiter_limits, register_ready,
                         sync_interrupted, try_commit, op_lock, op_unlock, op_limits, has_cancel,
@@ -367,12 +368,12 @@ fn set_arm_status(status: usize, value: i32) {
     if status != 0 { write[i32](status, value) }
 }
 
-pub fn arm_channel(ch: usize, value: i64, out: usize, send: bool, op: usize, node: usize, status: usize) -> bool {
+pub fn arm_channel_ex(ch: usize, value: i64, out: usize, send: bool, reserve: bool, op: usize, node: usize, status: usize) -> bool {
     if ch == 0 || op == 0 || node == 0 {
         set_arm_status(status, WAIT_CLOSED)
         return true
     }
-    let mut data = channel_transfer(value, out, send, false)
+    let mut data = channel_transfer(value, out, send, reserve)
     let mut storage = empty_waiter()
     let probe = unsafe { builtin.addr(builtin.stack_addr(storage)) }
     setup_channel_waiter(probe, ch, unsafe { builtin.addr(builtin.stack_addr(data)) }, NO_ARM)
@@ -403,6 +404,29 @@ pub fn arm_channel(ch: usize, value: i64, out: usize, send: bool, op: usize, nod
     set_arm_status(status, PENDING)
     register_channel(waiter)
     return false
+}
+
+pub fn arm_channel(ch: usize, value: i64, out: usize, send: bool, op: usize, node: usize, status: usize) -> bool {
+    return arm_channel_ex(ch, value, out, send, false, op, node, status)
+}
+
+@export("kova_sl_arm_mpmc_chan")
+pub fn sl_arm_mpmc_chan(ch: usize, value: i64, out: usize, send: bool, reserve: bool,
+                        cancel: usize, deadline: i64, op: usize, ctx: usize,
+                        state: usize, out_deadline: usize) -> i32 {
+    if ch == 0 { return WAIT_CLOSED }
+    if reserve && !mpmc_ring(ch).permits { return 6 }
+    if unsafe { keel_task_is_canceled() } { return WAIT_CANCELED }
+    let data_addr = state + SL_STATE_TRANSFER
+    write[Transfer](data_addr, channel_transfer(value, out, send, reserve))
+    setup_channel_waiter(state, ch, data_addr, NO_ARM)
+    let mut limits = wait_limits(cancel, deadline)
+    let mut arm = NO_ARM
+    let outcome = probe_channel(state, unsafe { builtin.addr(builtin.stack_addr(limits)) },
+        unsafe { builtin.addr(builtin.stack_addr(arm)) }, 0)
+    if outcome != PENDING { return outcome }
+    let register: WaitRegister = |arg: usize| { register_channel(arg) }
+    return wait_arm_stackless(state, limits, op, ctx, register, out_deadline)
 }
 
 @export("keel_mpmc_chan_wait_op_cancel_recv")

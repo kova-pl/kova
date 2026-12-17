@@ -13,12 +13,12 @@ import rt.sync.legacy_wait_queue.{KovaLegacyWaitQueue, kova_wait_queue_empty, ko
 import rt.sync.once.{once_init_abi}
 import rt.sync.select.{select_wait}
 import rt.sync.mpmc_wait.{mpmc_notify, mpmc_finish_permit, mpmc_close, try_channel, wait_channel,
-                          arm_channel, cancel_channel}
+                          arm_channel, arm_channel_ex, cancel_channel}
 import rt.sync.mpmc.{mpmc_ring, mpmc_create, mpmc_pop}
 
 import rt.sync.resources.{Predicate, resource_lock, resource_publish, resource_publish_one,
                            resource_preceded, wait_native, wait_comutex, comutex_observe,
-                           completion_init, completion_signal, completion_wait}
+                           arm_predicate_stackless, completion_init, completion_signal, completion_wait}
 import rt.sync.waiters.{source_unlock}
 
 extern "C" fn kova_sched_consume_op()
@@ -559,6 +559,79 @@ fn channel_arm_recv(ch: *mut void, op: *mut void, node: *mut void, out: *mut i64
 @export("keel_mpmc_chan_wait_op_arm_send")
 fn channel_arm_send(ch: *mut void, value: i64, op: *mut void, node: *mut void, status: *mut i32) -> bool {
     return unsafe { arm_channel(builtin.addr(ch), value, 0, true, builtin.addr(op), builtin.addr(node), builtin.addr(status)) }
+}
+
+@export("keel_mpmc_chan_wait_op_arm_reserve")
+fn channel_arm_reserve(ch: *mut void, op: *mut void, node: *mut void, status: *mut i32) -> bool {
+    return unsafe { arm_channel_ex(builtin.addr(ch), 0, 0, true, true, builtin.addr(op), builtin.addr(node), builtin.addr(status)) }
+}
+
+@export("kova_sl_arm_comutex")
+fn sl_arm_comutex(mutex: usize, cancel: usize, deadline: i64, op: usize, ctx: usize,
+                  state: usize, out_deadline: usize) -> i32 {
+    let apply: Predicate = |owner: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
+        return comutex_take(owner)
+    }
+    return arm_predicate_stackless(mutex, apply, 0, 0, 0, cancel, deadline, true, true, true, op, ctx, state, out_deadline)
+}
+
+@export("kova_sl_arm_semaphore")
+fn sl_arm_semaphore(sem: usize, cancel: usize, deadline: i64, op: usize, ctx: usize,
+                    state: usize, out_deadline: usize) -> i32 {
+    let apply: Predicate = |owner: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
+        return semaphore_take(owner)
+    }
+    return arm_predicate_stackless(sem, apply, 0, 0, 0, cancel, deadline, true, false, false, op, ctx, state, out_deadline)
+}
+
+@export("kova_sl_arm_rwlock")
+fn sl_arm_rwlock(rw: usize, mode: usize, cancel: usize, deadline: i64, op: usize, ctx: usize,
+                 state: usize, out_deadline: usize) -> i32 {
+    if unsafe { keel_task_is_canceled() } { return CANCELED }
+    let apply: Predicate = |resource: usize, requested: usize, _b: usize, _c: usize, node: usize| {
+        return rw_take(resource, requested, node)
+    }
+    let status = arm_predicate_stackless(rw, apply, mode, 0, 0, cancel, deadline, false, true, false, op, ctx, state, out_deadline)
+    if status != PENDING && status != READY && (mode == RW_WRITE || mode == RW_UPGRADE) {
+        unsafe { resource_publish(resource_lock(rw), rw, 0) }
+    }
+    return status
+}
+
+@export("kova_sl_rwlock_republish_exclusive")
+fn sl_rwlock_republish_exclusive(rw: usize) {
+    unsafe { resource_publish(resource_lock(rw), rw, 0) }
+}
+
+@export("kova_sl_arm_oneshot")
+fn sl_arm_oneshot(ch: usize, out_slot: usize, cancel: usize, deadline: i64, op: usize, ctx: usize,
+                  state: usize, out_deadline: usize) -> i32 {
+    let apply: Predicate = |owner: usize, slot: usize, _b: usize, _c: usize, _node: usize| {
+        return oneshot_take(unsafe { ptr.from_addr[*mut Oneshot](owner) }, slot)
+    }
+    return arm_predicate_stackless(ch, apply, out_slot, 0, 0, cancel, deadline, false, false, false, op, ctx, state, out_deadline)
+}
+
+@export("kova_sl_arm_watch")
+fn sl_arm_watch(ch: usize, cursor: usize, out_slot: usize, cancel: usize, deadline: i64,
+                op: usize, ctx: usize, state: usize, out_deadline: usize) -> i32 {
+    if cursor == 0 { return CLOSED }
+    let apply: Predicate = |owner: usize, version: usize, slot: usize, _c: usize, _node: usize| {
+        return if unsafe { watch_take(ptr.from_addr[*const Watch](owner), ptr.from_addr[*mut u64](version), slot) } {
+            READY
+        } else { PENDING }
+    }
+    return arm_predicate_stackless(ch, apply, cursor, out_slot, 0, cancel, deadline, false, false, false, op, ctx, state, out_deadline)
+}
+
+@export("kova_sl_arm_broadcast")
+fn sl_arm_broadcast(ch: usize, cursor: usize, out_slot: usize, skipped: usize, cancel: usize, deadline: i64,
+                    op: usize, ctx: usize, state: usize, out_deadline: usize) -> i32 {
+    if cursor == 0 { return CLOSED }
+    let apply: Predicate = |owner: usize, version: usize, slot: usize, lost: usize, _node: usize| {
+        return unsafe { broadcast_take(ptr.from_addr[*const Broadcast](owner), ptr.from_addr[*mut u64](version), slot, lost) }
+    }
+    return arm_predicate_stackless(ch, apply, cursor, out_slot, skipped, cancel, deadline, false, false, false, op, ctx, state, out_deadline)
 }
 
 @export("keel_mpmc_chan_wait_op_cancel_send")

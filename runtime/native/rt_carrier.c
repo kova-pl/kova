@@ -438,7 +438,10 @@ keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next
 }
 
 static keel_task_envelope_64b_t* current_task_envelope(void) {
-    return active_envelope ? active_envelope : &thread_envelope;
+    if (active_envelope) return active_envelope;
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) return &sl_ctx->envelope;
+    return &thread_envelope;
 }
 
 const keel_task_envelope_64b_t* keel_obs_task_envelope_current(void) { return current_task_envelope(); }
@@ -642,7 +645,14 @@ bool keel_task_exec_canceled(const keel_exec_rec_t* rec) {
     return rec && atomic_load_explicit(&rec->canceled, memory_order_acquire) != 0;
 }
 
-bool keel_task_is_canceled(void) { return keel_task_exec_canceled(keel_task_interruptible_exec()); }
+bool keel_task_is_canceled(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) {
+        return !sl_ctx->cancel_shield_depth &&
+               atomic_load_explicit(&sl_ctx->canceled, memory_order_acquire) != 0;
+    }
+    return keel_task_exec_canceled(keel_task_interruptible_exec());
+}
 
 void keel_task_cancel_exec(keel_exec_rec_t* rec) {
     if (!rec) return;
@@ -669,15 +679,35 @@ void keel_task_cancel_exec(keel_exec_rec_t* rec) {
     keel_exec_release(rec);
 }
 
-void keel_task_cancel_current(void) { keel_task_cancel_exec(bound_rec); }
+void keel_task_cancel_current(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) {
+        if (!atomic_exchange_explicit(&sl_ctx->canceled, 1, memory_order_acq_rel)) {
+            keel_cancel_notify_task(NULL, &sl_ctx->task_cancel);
+        }
+        return;
+    }
+    keel_task_cancel_exec(bound_rec);
+}
 
 keel_cancel_shield_state_t keel_task_shield_state(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) {
+        return (keel_cancel_shield_state_t){sl_ctx->cancel_shield_deadline, sl_ctx->cancel_shield_depth};
+    }
     keel_exec_rec_t* rec = bound_rec;
     return rec ? (keel_cancel_shield_state_t){rec->cancel_shield_deadline, rec->cancel_shield_depth}
                : (keel_cancel_shield_state_t){0};
 }
 
 void keel_task_restore_shield(keel_cancel_shield_state_t state) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) {
+        sl_ctx->cancel_shield_depth = state.depth;
+        sl_ctx->cancel_shield_deadline = state.deadline_ns;
+        sl_ctx->shield_cancel.deadline_ns = state.deadline_ns > INT64_MAX ? INT64_MAX : (int64_t)state.deadline_ns;
+        return;
+    }
     keel_exec_rec_t* rec = bound_rec;
     if (!rec) return;
     rec->cancel_shield_depth = state.depth;
@@ -686,8 +716,9 @@ void keel_task_restore_shield(keel_cancel_shield_state_t state) {
 }
 
 uint64_t keel_cancel_shield_enter(uint64_t timeout_ns) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (!sl_ctx && !bound_rec) return 0;
     keel_cancel_shield_state_t state = keel_task_shield_state();
-    if (!bound_rec) return 0;
     if (state.depth == UINT32_MAX) keel_rt_fatal_trap("cancel shield nesting overflow");
     uint64_t previous = state.deadline_ns;
     uint64_t now = keel_monotonic_now_ns();
@@ -699,13 +730,16 @@ uint64_t keel_cancel_shield_enter(uint64_t timeout_ns) {
 }
 
 void keel_cancel_shield_leave(uint64_t prev_deadline_ns) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (!sl_ctx && !bound_rec) return;
     keel_cancel_shield_state_t state = keel_task_shield_state();
-    if (!bound_rec) return;
     if (!state.depth) keel_rt_fatal_trap("cancel shield leave without enter");
     keel_task_restore_shield((keel_cancel_shield_state_t){prev_deadline_ns, state.depth - 1});
 }
 
 keel_cancel_state_t* keel_task_ambient_cancel(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) return sl_ctx->cancel_shield_depth ? NULL : keel_current_frame()->cancel_state;
     return bound_rec && bound_rec->cancel_shield_depth ? NULL : keel_current_frame()->cancel_state;
 }
 
@@ -715,6 +749,12 @@ uint64_t keel_task_deadline_ns(void) {
 }
 
 keel_cancel_state_t* keel_task_io_cancel(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) {
+        if (sl_ctx->cancel_shield_depth) return &sl_ctx->shield_cancel;
+        keel_cancel_state_t* inherited = keel_current_frame()->cancel_state;
+        return inherited ? inherited : &sl_ctx->task_cancel;
+    }
     keel_exec_rec_t* rec = bound_rec;
     if (rec && rec->cancel_shield_depth) return &rec->shield_cancel;
     keel_cancel_state_t* inherited = keel_current_frame()->cancel_state;
@@ -931,7 +971,14 @@ keel_current_carrier_t keel_current_carrier(void) {
     return (keel_current_carrier_t){rec, rec->coroutine ? &coro_hooks : &thread_hooks};
 }
 
-keel_context_frame_t** keel_current_frame_slot(void) { return carrier_frame_slot(bound_rec); }
+keel_context_frame_t** keel_current_frame_slot(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) {
+        if (!sl_ctx->ctx_frame_ptr) sl_ctx->ctx_frame_ptr = &sl_ctx->ctx_frame;
+        return &sl_ctx->ctx_frame_ptr;
+    }
+    return carrier_frame_slot(bound_rec);
+}
 keel_context_frame_t* keel_current_frame(void) { return *keel_current_frame_slot(); }
 
 int64_t kova_sched_select_cancel_deadline(const keel_cancel_state_t* cancel) {
@@ -1324,7 +1371,11 @@ void keel_carrier_set_switch_observer(keel_switch_observer_t observer, void* arg
     rec->observer_arg = arg;
 }
 
-bool keel_carrier_is_coroutine(void) { return bound_rec && bound_rec->coroutine; }
+bool keel_carrier_is_coroutine(void) {
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx && !sl_ctx->is_sync_block_on) return true;
+    return bound_rec && bound_rec->coroutine;
+}
 
 bool keel_carrier_may_freeze(void) {
     keel_exec_rec_t* rec = bound_rec;
