@@ -1,0 +1,394 @@
+import std.collections.{Vec}
+import std.err.{ErrorDisplay}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, decode}
+
+// ── 1. Native @derive(Json) on Real Web DTOs ──────────────────────────────────
+
+@derive(Json, Eq, Debug)
+pub enum TaskStatus {
+    @json(rename: "open")
+    Open,
+    @json(rename: "in_progress")
+    InProgress,
+    @json(rename: "done")
+    Done,
+}
+
+@derive(Json, Eq, Debug)
+pub struct PageMeta {
+    pub total: u64,
+    pub page: i32,
+    pub next_cursor: Option[String],
+}
+
+@derive(Json, Eq, Debug)
+pub struct CreateTaskReq {
+    pub title: String,
+    pub notes: Option[String],
+    pub priority: i32,
+    pub done: bool,
+    pub status: TaskStatus,
+}
+
+@derive(Json, Debug)
+pub struct TaskDto {
+    pub id: i64,
+    pub title: String,
+    pub priority: i32,
+    pub weight: f64,
+    pub done: bool,
+    pub notes: Option[String],
+    pub status: TaskStatus,
+}
+
+@derive(Json)
+pub struct TaskPage {
+    pub items: Vec[TaskDto],
+    pub meta: PageMeta,
+}
+
+fn test_derive_json() -> void {
+    // Unit/string-mapped enum encoding & decoding (both string & legacy array)
+    assert_eq(TaskStatus.Open.to_json(), "\"open\"")
+    assert_eq(TaskStatus.InProgress.to_json(), "\"in_progress\"")
+    assert_eq(TaskStatus.Done.to_json(), "\"done\"")
+    let st1 = TaskStatus.from_json_typed("\"in_progress\"") catch { assert(false); return }
+    assert(st1 == TaskStatus.InProgress)
+    let st2 = TaskStatus.from_json_typed("[\"done\"]") catch { assert(false); return }
+    assert(st2 == TaskStatus.Done)
+
+    // CreateTaskReq roundtrip + encode_json directly into JsonBuilder
+    let req = CreateTaskReq {
+        title: "Ship M24",
+        notes: None,
+        priority: 3,
+        done: false,
+        status: TaskStatus.Open,
+    }
+    let mut b = JsonBuilder.create()
+    defer b.close()
+    req.encode_json(b)
+    let req_json = b.finish()
+    assert_eq(req_json, req.to_json())
+    let req2 = CreateTaskReq.from_json_typed(req_json) catch { assert(false); return }
+    assert(req2.eq(req))
+
+    // Nested structs + Vec[T] + Option[T] + std.json.decode[T](..., T.decode_json)
+    let mut items = Vec[TaskDto].new()
+    items.push(TaskDto {
+        id: 1, title: "Alpha", priority: 1, weight: 1.5, done: false,
+        notes: Some("first"), status: TaskStatus.Open,
+    })
+    items.push(TaskDto {
+        id: 2, title: "Beta", priority: 5, weight: 2.25, done: true,
+        notes: None, status: TaskStatus.InProgress,
+    })
+    let page = TaskPage {
+        items: move items,
+        meta: PageMeta { total: 42, page: 1, next_cursor: Some("tok_2") },
+    }
+    let page_json = page.to_json()
+    let decoded = decode[TaskPage](page_json, |c: JsonCursor| TaskPage.decode_json(c)) catch { assert(false); return }
+    assert_eq(decoded.items.len(), 2)
+    assert_eq(decoded.items.index_get(0).id, 1)
+    assert_eq(decoded.items.index_get(0).notes, Some("first"))
+    assert(decoded.items.index_get(1).status == TaskStatus.InProgress)
+    assert(decoded.items.index_get(1).notes == None)
+    assert_eq(decoded.meta.total, 42)
+    assert_eq(decoded.meta.page, 1)
+    assert_eq(decoded.meta.next_cursor, Some("tok_2"))
+
+    // Structured JsonDecodeErr checks
+    match CreateTaskReq.from_json_typed("{bad json") {
+        Ok(_) => { assert(false) },
+        Err(e) => { assert(e == JsonDecodeErr.InvalidSyntax) },
+    }
+    match CreateTaskReq.from_json_typed("{\"title\":\"x\"}") {
+        Ok(_) => { assert(false) },
+        Err(e) => { assert(e == JsonDecodeErr.MissingField) },
+    }
+    match CreateTaskReq.from_json_typed("{\"title\":123,\"priority\":1,\"done\":false,\"status\":\"open\"}") {
+        Ok(_) => { assert(false) },
+        Err(e) => { assert(e == JsonDecodeErr.TypeMismatch) },
+    }
+    match TaskStatus.from_json_typed("\"unknown_status\"") {
+        Ok(_) => { assert(false) },
+        Err(e) => { assert(e == JsonDecodeErr.TypeMismatch) },
+    }
+    match PageMeta.from_json_typed("{\"total\":1,\"page\":1} extra") {
+        Ok(_) => { assert(false) },
+        Err(e) => { assert(e == JsonDecodeErr.TrailingGarbage) },
+    }
+}
+
+// ── 2. Native @derive(Error) (Zero-Macro thiserror) ───────────────────────────
+
+@derive(Error)
+pub enum DbError {
+    @error("db_conn", "connection failed ({0}): {1}")
+    Connect(i64, String),
+    @error("db_not_found", "record not found")
+    NotFound,
+}
+
+@derive(Error)
+pub enum AppError {
+    @error("validation_error", "invalid input: {0}")
+    Validation(String),
+    @from
+    @error("db_error", "{0}")
+    Db(DbError),
+    @from
+    @error("http_status", "upstream status {0}")
+    Upstream(i64),
+    @error("not_found", "missing {entity} #{id}")
+    Missing { entity: String, id: i64 },
+}
+
+fn format_err[E: ErrorDisplay](err: E) -> String {
+    return err.error_code() + ":" + err.error_message()
+}
+
+fn test_derive_error() -> void {
+    let v = AppError.Validation("empty title")
+    assert_eq(v.error_code(), "validation_error")
+    assert_eq(v.error_message(), "invalid input: empty title")
+    assert_eq(format_err(v), "validation_error:invalid input: empty title")
+
+    let inner = DbError.Connect(503, "timeout")
+    assert_eq(inner.error_code(), "db_conn")
+    assert_eq(inner.error_message(), "connection failed (503): timeout")
+
+    let wrapped = AppError.from(inner)
+    assert_eq(wrapped.error_code(), "db_error")
+    assert_eq(wrapped.error_message(), "connection failed (503): timeout")
+    assert_eq(format_err(wrapped), "db_error:connection failed (503): timeout")
+
+    let up = AppError.from(502)
+    assert_eq(up.error_code(), "http_status")
+    assert_eq(up.error_message(), "upstream status 502")
+
+    let miss = AppError.Missing { entity: "task", id: 99 }
+    assert_eq(miss.error_code(), "not_found")
+    assert_eq(miss.error_message(), "missing task #99")
+}
+
+// ── 3. Native @derive(SqlRow) Matching x.sql Contract ─────────────────────────
+
+pub enum ScanErr {
+    IndexOutOfBounds,
+    MissingColumn(String),
+    AmbiguousColumn(String),
+    NullValue,
+    TypeMismatch,
+    InvalidValue,
+}
+
+pub enum SqlValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+}
+
+pub trait SqlScanner {
+    fn scan_value(value: SqlValue) -> Result[Self, ScanErr]
+}
+
+impl SqlScanner for i64 {
+    pub fn scan_value(value: SqlValue) -> Result[i64, ScanErr] {
+        return match value {
+            SqlValue.Int(n) => Ok(n),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl SqlScanner for f64 {
+    pub fn scan_value(value: SqlValue) -> Result[f64, ScanErr] {
+        return match value {
+            SqlValue.Float(f) => Ok(f),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl SqlScanner for bool {
+    pub fn scan_value(value: SqlValue) -> Result[bool, ScanErr] {
+        return match value {
+            SqlValue.Bool(b) => Ok(b),
+            SqlValue.Int(n) => if n == 0 || n == 1 { Ok(n == 1) } else { Err(ScanErr.TypeMismatch) },
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+impl SqlScanner for String {
+    pub fn scan_value(value: SqlValue) -> Result[String, ScanErr] {
+        return match value {
+            SqlValue.Text(s) => Ok(s),
+            SqlValue.Null => Err(ScanErr.NullValue),
+            _ => Err(ScanErr.TypeMismatch),
+        }
+    }
+}
+
+pub struct SqlRowField {
+    pub name: String,
+    pub nullable: bool,
+}
+
+pub trait SqlRow {
+    fn column_count(self) -> i64
+    @io
+    fn column_name(self, index: i64) -> Option[String]
+    @io
+    fn value_at(self, index: i64) -> Result[SqlValue, ScanErr]
+}
+
+pub trait SqlRowModel {
+    fn sql_fields(mut fields: Vec[SqlRowField]) -> void
+    @io
+    fn sql_decode(columns: []i64, read: fn(i64) -> Result[SqlValue, ScanErr]) -> Result[Self, ScanErr]
+}
+
+struct MockRow {
+    names: []String,
+    values: []SqlValue,
+}
+
+impl SqlRow for MockRow {
+    pub fn column_count(self) -> i64 { return self.names.len() }
+    @io
+    pub fn column_name(self, index: i64) -> Option[String] {
+        if index < 0 || index >= self.names.len() { return None }
+        return Some(self.names[index])
+    }
+    @io
+    pub fn value_at(self, index: i64) -> Result[SqlValue, ScanErr] {
+        if index < 0 || index >= self.values.len() { return Err(ScanErr.IndexOutOfBounds) }
+        return Ok(self.values[index])
+    }
+}
+
+pub struct AuditMeta {
+    pub created_by: String,
+}
+
+@derive(SqlRow)
+pub struct TaskRow {
+    pub id: i64,
+    @sql(column: "task_title")
+    pub title: String,
+    pub priority: i32,
+    pub score: f64,
+    pub done: bool,
+    @sql(name: "notes_text")
+    pub notes: Option[String],
+    @sql(json: true)
+    pub meta: Option[PageMeta],
+    @sql(flatten: true)
+    pub audit: AuditMeta,
+}
+
+@io
+fn test_derive_sql_row() -> void {
+    // Check generated SqlRowModel.sql_fields metadata
+    let mut fields = Vec[SqlRowField].new()
+    defer fields.drop()
+    TaskRow.sql_fields(mut fields)
+    assert_eq(fields.len(), 8)
+    assert_eq(fields.index_get(0).name, "id")
+    assert_eq(fields.index_get(0).nullable, false)
+    assert_eq(fields.index_get(1).name, "task_title")
+    assert_eq(fields.index_get(5).name, "notes_text")
+    assert_eq(fields.index_get(5).nullable, true)
+    assert_eq(fields.index_get(6).name, "meta")
+    assert_eq(fields.index_get(6).nullable, true)
+    assert_eq(fields.index_get(7).name, "created_by")
+    assert_eq(fields.index_get(7).nullable, false)
+
+    // Full populated row (columns out of declaration order to verify name binding!)
+    let names: [8]String = ["created_by", "task_title", "id", "priority", "score", "done", "notes_text", "meta"]
+    let vals: [8]SqlValue = [
+        SqlValue.Text("alice"),
+        SqlValue.Text("Build SQL derive"),
+        SqlValue.Int(77),
+        SqlValue.Int(2),
+        SqlValue.Float(9.5),
+        SqlValue.Bool(true),
+        SqlValue.Text("hello"),
+        SqlValue.Text("{\"total\":10,\"page\":1,\"next_cursor\":null}"),
+    ]
+    let row = MockRow { names: names[0..8], values: vals[0..8] }
+    let task = TaskRow.from_row[MockRow](row) catch { assert(false); return }
+    assert_eq(task.id, 77)
+    assert_eq(task.title, "Build SQL derive")
+    assert_eq(task.priority, 2)
+    assert_eq(task.score, 9.5)
+    assert_eq(task.done, true)
+    assert_eq(task.notes, Some("hello"))
+    assert_eq(task.audit.created_by, "alice")
+    match task.meta {
+        Some(m) => { assert_eq(m.total, 10); assert_eq(m.page, 1); assert(m.next_cursor == None) },
+        None => { assert(false) },
+    }
+
+    // NULL handling for Option[T] + Option[Json]
+    let names2: [8]String = ["id", "task_title", "priority", "score", "done", "notes_text", "meta", "created_by"]
+    let vals2: [8]SqlValue = [
+        SqlValue.Int(78),
+        SqlValue.Text("Nullable"),
+        SqlValue.Int(1),
+        SqlValue.Float(0.5),
+        SqlValue.Int(0),
+        SqlValue.Null,
+        SqlValue.Null,
+        SqlValue.Text("bob"),
+    ]
+    let row2 = MockRow { names: names2[0..8], values: vals2[0..8] }
+    let task2 = TaskRow.from_row[MockRow](row2) catch { assert(false); return }
+    assert_eq(task2.done, false)
+    assert(task2.notes == None)
+    assert(task2.meta == None)
+
+    // Type mismatch error
+    let bad_vals: [8]SqlValue = [
+        SqlValue.Text("not-an-int"),
+        SqlValue.Text("Nullable"),
+        SqlValue.Int(1),
+        SqlValue.Float(0.5),
+        SqlValue.Bool(false),
+        SqlValue.Null,
+        SqlValue.Null,
+        SqlValue.Text("bob"),
+    ]
+    let bad_row = MockRow { names: names2[0..8], values: bad_vals[0..8] }
+    match TaskRow.from_row[MockRow](bad_row) {
+        Ok(_) => { assert(false) },
+        Err(ScanErr.TypeMismatch) => {},
+        Err(_) => { assert(false) },
+    }
+
+    // Missing column error
+    let short_names: [1]String = ["id"]
+    let short_vals: [1]SqlValue = [SqlValue.Int(1)]
+    let short_row = MockRow { names: short_names[0..1], values: short_vals[0..1] }
+    match TaskRow.from_row[MockRow](short_row) {
+        Ok(_) => { assert(false) },
+        Err(ScanErr.MissingColumn(col)) => { assert_eq(col, "task_title") },
+        Err(_) => { assert(false) },
+    }
+}
+
+@io
+fn main() -> void {
+    test_derive_json()
+    test_derive_error()
+    test_derive_sql_row()
+    println("m24 derives ok")
+}
