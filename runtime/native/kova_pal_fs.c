@@ -73,8 +73,19 @@ int64_t keel_pal_fs_open_root(const char *path) {
 }
 int64_t keel_pal_fs_open_child(int64_t parent, const char *name, uint32_t mode) {
     int fd;
-    do { fd = openat((int)parent, name, flags(mode), 0600); } while (fd < 0 && errno == EINTR);
-    return fd < 0 ? -keel_pal_fs_errno() : fd;
+    int oflags = flags(mode);
+    /* macOS APFS/VFS can transiently return ENOENT when threads race on non-exclusive O_CREAT. */
+    int create_retries = ((mode & PAL_FS_CREATE) && !(mode & PAL_FS_EXCLUSIVE)) ? 2 : 0;
+    for (;;) {
+        fd = openat((int)parent, name, oflags, 0600);
+        if (fd >= 0) return fd;
+        if (errno == EINTR) continue;
+        if (errno == ENOENT && create_retries > 0) {
+            create_retries--;
+            continue;
+        }
+        return -keel_pal_fs_errno();
+    }
 }
 #if defined(__linux__)
 int64_t keel_pal_fs_open_beneath(int64_t root, const char *relative, uint32_t mode) {
