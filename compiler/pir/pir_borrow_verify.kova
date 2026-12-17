@@ -9,7 +9,7 @@ import pir_relations.{pir_verify_relations}
 import pir_verify_scc.{pir_symbol, pir_verify_scc, PirEffectContract, PirEffectViolation, PIR_EFFECT_SUSPEND}
 import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.text.{parse_i64}
-import rt.atomic.{MemoryOrder, atomic_fetch_add_u64, atomic_store_u64}
+import std.task.native.{WorkerScope, native_workers, work_next}
 import pir_borrow.{PirBorrowNode, pir_live_borrow_at_suspend}
 import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import stage1.storage.vec.{DomainVec}
@@ -406,8 +406,6 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
     return pb_verify_suspend_pods_parallel(pir, pools, suspend_indices, types, may_suspend, loans, relays, contracts, pins, jobs)
 }
 
-extern "C" fn keel_os_worker_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
-extern "C" fn keel_os_thread_join(thread: usize) -> void
 extern "C" fn keel_env_get(name: String) -> String
 
 struct PbTaskResult {
@@ -417,7 +415,6 @@ struct PbTaskResult {
 }
 
 struct PbVerifyJob {
-    cursor_addr: i64,
     results_addr: i64,
     pools: PirReadPools,
     suspend_indices: DomainVec[i64],
@@ -429,11 +426,6 @@ struct PbVerifyJob {
     pins: DomainVec[PirEffectContract],
 }
 
-struct PbVerifyWorker {
-    address: i64,
-    thread: usize,
-}
-
 fn pb_verify_job_count() -> i64 {
     let raw = unsafe { keel_env_get("KOVA_PIR_VERIFY_JOBS") }
     let requested = parse_i64(raw) ?? 4
@@ -443,14 +435,14 @@ fn pb_verify_job_count() -> i64 {
 }
 
 @allow(W1210, reason: "Per-function borrow verification arena retires after each pod")
-fn pb_run_verify_worker(address: i64) {
-    let job = unsafe { ptr_load[PbVerifyJob](address, 0) }
-    let count = job.suspend_indices.len()
-    let cursor_addr = builtin.lossy_to[usize](job.cursor_addr)
+fn pb_run_verify_worker(arg: *mut void) {
+    let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+    let job = unsafe { ptr_load[PbVerifyJob](scope.context, 0) }
+    let next = work_next()
     let stride = sizeof[PbTaskResult]()
     while true {
-        let idx = builtin.lossy_to[i64](atomic_fetch_add_u64(cursor_addr, 1))
-        if idx >= count { break }
+        let idx = unsafe { next(scope.queue) }
+        if idx < 0 { break }
         let pod = job.pools.pods.index_get(job.suspend_indices.index_get(idx))
         let mut res = PbTaskResult {}
         if let Some(arena) = ArenaMgr.try_unbounded() {
@@ -458,35 +450,18 @@ fn pb_run_verify_worker(address: i64) {
                 pb_verify_function(job.pools, pod, job.types, job.may_suspend, job.loans, job.relays, job.contracts, job.pins)
             }
             res.watermark = arena.used()
-            arena.destroy()
             match checked {
                 Ok(Some(anchor)) => { res.status = 3; res.anchor = anchor },
                 Ok(None) => { res.status = 0 },
                 Err(PirError.OutOfMemory) => { res.status = 1 },
                 Err(_) => { res.status = 2 },
             }
+            arena.destroy()
         } else {
             res.status = 1
         }
         unsafe { ptr_store[PbTaskResult](job.results_addr + idx * stride, 0, res) }
     }
-}
-
-fn pb_start_verify_worker(job: PbVerifyJob) -> Option[PbVerifyWorker] {
-    let handle_offset = sizeof[PbVerifyJob]()
-    let address = __alloc_state(handle_offset + sizeof[usize]())
-    if address == 0 { return None }
-    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| {
-        pb_run_verify_worker(builtin.lossy_to[i64](builtin.addr(arg)))
-    }
-    unsafe { ptr_store[PbVerifyJob](address, 0, job) }
-    let started = unsafe {
-        keel_os_worker_start(ptr.from_addr[*mut usize](builtin.lossy_to[usize](address + handle_offset)),
-            entry, ptr.from_addr[*mut void](builtin.lossy_to[usize](address)))
-    }
-    if !started { pb_run_verify_worker(address) }
-    let thread = if started { unsafe { ptr_load[usize](address + handle_offset, 0) } } else { 0 }
-    return Some(PbVerifyWorker { address: address, thread: thread })
 }
 
 fn pb_verify_suspend_pods_parallel(pir: PirModule, pools: PirReadPools, suspend_indices: DomainVec[i64],
@@ -497,35 +472,29 @@ fn pb_verify_suspend_pods_parallel(pir: PirModule, pools: PirReadPools, suspend_
                                    pins: DomainVec[PirEffectContract],
                                    jobs: i64) -> Result[Option[PirSemanticIssue], PirError] {
     let count = suspend_indices.len()
-    let cursor_addr = __alloc_state(8)
-    if cursor_addr == 0 { return Err(PirError.OutOfMemory) }
-    defer __free_state(cursor_addr)
-    atomic_store_u64(builtin.lossy_to[usize](cursor_addr), 0, MemoryOrder.Release)
-
     let stride = sizeof[PbTaskResult]()
     let results_addr = __alloc_state(count * stride)
     if results_addr == 0 { return Err(PirError.OutOfMemory) }
     defer __free_state(results_addr)
 
-    let worker_count = if jobs < count { jobs } else { count }
-    let workers = DomainVec[PbVerifyWorker].with_capacity(worker_count)
-    defer workers.drop()
-    for _w in 0..worker_count {
-        if let Some(worker) = pb_start_verify_worker(PbVerifyJob {
-            cursor_addr: cursor_addr, results_addr: results_addr, pools: pools,
-            suspend_indices: suspend_indices, types: types, may_suspend: may_suspend,
-            loans: loans, relays: relays, contracts: contracts, pins: pins,
-        }) {
-            workers.push(worker)
-        }
+    // The read-only tables and job live until every worker has joined.
+    // Only the owner of an index writes its scalar result, never an arena view.
+    let address = __alloc_state(sizeof[PbVerifyJob]())
+    if address == 0 { return Err(PirError.OutOfMemory) }
+    defer __free_state(address)
+    let job = PbVerifyJob {
+        results_addr: results_addr, pools: pools, suspend_indices: suspend_indices,
+        types: types, may_suspend: may_suspend, loans: loans, relays: relays,
+        contracts: contracts, pins: pins,
     }
-    // No worker record means no worker consumed the queue. Never read
-    // unwritten result slots as a successful borrow check.
-    if workers.is_empty() { return Err(PirError.OutOfMemory) }
-    for worker in workers {
-        if worker.thread != 0 { unsafe { keel_os_thread_join(worker.thread) } }
-        __free_state(worker.address)
-    }
+    unsafe { ptr_store[PbVerifyJob](address, 0, job) }
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| { pb_run_verify_worker(arg) }
+    let run = native_workers()
+    let complete = unsafe { run(count, jobs, address, entry) }
+    if !complete { return Err(PirError.OutOfMemory) }
+
+    // Never cancel on a borrow violation. Workers may finish out of order,
+    // but the first failing pod in declaration order owns the diagnostic.
     for idx in 0..count {
         let res = unsafe { ptr_load[PbTaskResult](results_addr + idx * stride, 0) }
         if res.watermark > 0 { pir.record_fn_hir_watermark(res.watermark) }

@@ -235,7 +235,13 @@ class StreamingPasses(unittest.TestCase):
                       "suspend_indices.push(i) }", " ".join(walk.split()))
         self.assertLess(walk.index("suspend_indices.push(i)"), walk.index("for idx in suspend_indices"))
         self.assertIn("pb_verify_suspend_pods_parallel(pir, pools, suspend_indices,", walk)
-        worker = walk.split("fn pb_run_verify_worker(", 1)[1].split("fn pb_start_verify_worker(", 1)[0]
+        worker, dispatch = walk.split("fn pb_run_verify_worker(", 1)[1].split(
+            "fn pb_verify_suspend_pods_parallel(", 1)
+        self.assertIn("next(scope.queue)", worker)
+        self.assertIn("native_workers()", dispatch)
+        self.assertIn("run(count, jobs, address, entry)", dispatch)
+        self.assertLess(dispatch.index("if !complete"), dispatch.index("ptr_load[PbTaskResult]"))
+        self.assertNotIn("keel_os_worker_start", verifier)
         self.assertIn("job.pools.pods.index_get(job.suspend_indices.index_get(idx))", worker)
         self.assertIn("pb_verify_function(job.pools, pod,", worker)
 
