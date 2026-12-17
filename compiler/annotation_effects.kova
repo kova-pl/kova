@@ -359,6 +359,10 @@ fn register_callback_bounds(input_scope: InputScope, decl_scope: DeclScope, fram
     }
     let annotation = annotation_name(entry)
 
+    if annotation == "scoped" && ivec_get(signature, 7) < 0 && !metadata_declaration(token_buffer_of(input_scope), declaration) {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, declaration, "E0943",
+            "`@scoped` requires a verifiable function body")
+    }
     let bound = if annotation == "scoped" { 0 } else if annotation == "callback_sync" { CAP_BOUND_SYNC } else { CAP_BOUND_SEND }
     let names = ivec_get(signature, 1)
     let tokens = token_buffer_of(input_scope)
@@ -394,6 +398,77 @@ fn register_callback_bounds(input_scope: InputScope, decl_scope: DeclScope, fram
     if !valid || expect_name {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(entry, 0), "E0905",
             "`@" + annotation + "` requires a comma-separated list of distinct immutable callable parameters")
+    }
+}
+
+// Restricted callback uses are obligations until the resolved callee and
+// argument ordinal are known. A direct invocation never creates an obligation.
+// Slot zero indexes parameter bindings. Remaining pairs hold a binding + 1
+// or -(closure node + 1) and its use site. Zero denotes a discharged use.
+fn begin_scoped_callbacks(decl_scope: DeclScope, declaration: i64) -> i64 {
+    let bounds = pair_index_find(annotation_table_of(decl_scope).callback_bounds, declaration, 0)
+    if bounds == 0 { return 0 }
+    let slots = ivec_new()
+    let mut i = 0
+    while i < ivec_len(bounds) {
+        if ivec_get(bounds, i + 1) == 0 {
+            let _slot = ivec_push(slots, ivec_get(bounds, i))
+        }
+        i += 2
+    }
+    if ivec_len(slots) == 0 { return 0 }
+    let pending = ivec_new()
+    let _slots = ivec_push(pending, slots)
+    return pending
+}
+
+fn scoped_callback_reference(frame_scope: FrameScope, pos: i64, binding: i64) {
+    let pending = body_frame_of(frame_scope).scoped_callbacks
+    if pending == 0 || !contains_number(ivec_get(pending, 0), binding) { return }
+    let _key = ivec_push(pending, binding + 1)
+    let _pos = ivec_push(pending, pos)
+}
+
+// classify_closure_capture also propagates nested captures into the enclosing
+// closure. Each environment needs its own proof, including a task's parent.
+fn scoped_callback_capture(frame_scope: FrameScope, pos: i64, captures: i64, node: i64, joined: bool) {
+    let pending = body_frame_of(frame_scope).scoped_callbacks
+    if pending == 0 || joined { return }
+    for i in 0..ivec_len(captures) {
+        if contains_number(ivec_get(pending, 0), ivec_get(captures, i)) {
+            let _key = ivec_push(pending, -(node + 1))
+            let _pos = ivec_push(pending, pos)
+            return
+        }
+    }
+}
+
+fn scoped_callback_forward(frame_scope: FrameScope, pos: i64, value: String) {
+    let pending = body_frame_of(frame_scope).scoped_callbacks
+    if pending == 0 { return }
+    let binding = operand_binding(frame_scope, value, false)
+    let key = if binding >= 0 { binding + 1 } else { effect_callable(frame_scope, value) - 1 }
+    if binding < 0 && key >= -1 { return }
+    let mut i = ivec_len(pending) - 2
+    while i > 0 {
+        if ivec_get(pending, i) == key && ivec_get(pending, i + 1) >= pos {
+            ivec_set(pending, i, 0)
+            return
+        }
+        i -= 2
+    }
+}
+
+fn finish_scoped_callbacks(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, previous: i64) {
+    let pending = body_frame_of(frame_scope).scoped_callbacks
+    state_set_scoped_callbacks(frame_scope, previous)
+    let mut i = 1
+    while i < ivec_len(pending) {
+        if ivec_get(pending, i) != 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, ivec_get(pending, i + 1), "E0943",
+                "`@scoped` callback may escape. Invoke it directly or forward it to a verified `@scoped` parameter.")
+        }
+        i += 2
     }
 }
 
