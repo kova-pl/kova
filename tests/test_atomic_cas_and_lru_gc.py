@@ -138,20 +138,18 @@ class AtomicCacheTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn("cannot publish cache file cas/", result.stdout)
                 self.assertEqual(self.run_harness("hit", fault), "miss")
-        # The header was visible when its directory sync failed. A subsequent
-        # publisher must commit both bindings before it can use the payload.
+        # The blob was visible when its directory sync failed. A subsequent
+        # publisher must sync the parent directory before it can use the payload.
         blob, = (path for path in self.cache.glob("cas/??/*") if path.is_file())
-        header_parent = self.cache / "cas/v2/integrity" / blob.parent.name
-        for parent in (blob.parent, header_parent):
-            with self.subTest(blocked_parent=parent):
-                result = subprocess.run([self.harness, "seed", self.cache, "reuse", data],
-                                        env={**self.env, "DYLD_INSERT_LIBRARIES": str(shim),
-                                             "KOVA_TEST_BLOCKED_PARENT": str(parent.resolve()),
-                                             "KEEL_CAS_DURABLE_FSYNC": "1"},
-                                        text=True, capture_output=True, timeout=120)
-                self.assertNotEqual(result.returncode, 0, result.stdout)
-                self.assertIn("cannot sync cache file parent cas/", result.stdout)
-                self.assertEqual(self.run_harness("hit", "reuse"), "miss")
+        with self.subTest(blocked_parent=blob.parent):
+            result = subprocess.run([self.harness, "seed", self.cache, "reuse", data],
+                                    env={**self.env, "DYLD_INSERT_LIBRARIES": str(shim),
+                                         "KOVA_TEST_BLOCKED_PARENT": str(blob.parent.resolve()),
+                                         "KEEL_CAS_DURABLE_FSYNC": "1"},
+                                    text=True, capture_output=True, timeout=120)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("cannot sync cache file parent cas/", result.stdout)
+            self.assertEqual(self.run_harness("hit", "reuse"), "miss")
         # Default zero-fsync fastpath skips fsync barriers on local regenerable CAS.
         fresh_data = self.work / "fastpath-payload"
         fresh_data.write_bytes(b"fastpath-fresh-payload")
@@ -166,7 +164,7 @@ class AtomicCacheTest(unittest.TestCase):
         self.assertEqual(self.run_harness("hit", "recovered"), "hit")
 
     def test_corrupt_or_truncated_records_and_missing_blobs_are_misses(self):
-        for failure in ("record", "same-size", "truncated", "missing", "metadata", "integrity"):
+        for failure in ("record", "same-size", "truncated", "missing", "metadata"):
             data = ("payload-" + failure).encode()
             action, blob = self.seed(failure, data)
             self.assertEqual(self.run_harness("hit", failure), "hit")
@@ -179,8 +177,6 @@ class AtomicCacheTest(unittest.TestCase):
                 blob.unlink()
             else:
                 corrupt = action if failure == "record" else blob
-                if failure == "integrity":
-                    corrupt = self.cache / "cas/v2/integrity" / blob.parent.name / blob.name
                 original = corrupt.read_bytes()
                 corrupt.chmod(0o600)
                 corrupt.write_bytes(original[:-1] if failure in ("record", "truncated")

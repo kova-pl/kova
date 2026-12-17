@@ -204,18 +204,8 @@ fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: DomainVec[HostCacheE
     return removed
 }
 
-fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry, mut files: DomainMap[String, HostCacheEntry]) -> i64 {
+fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry) -> i64 {
     if fs.remove(entry.path).is_err() { return 0 }
-    if host_cache_shard(entry.path, "cas") {
-        let header = build_cache_path(BUILD_CACHE_BLOB_HEADERS, host_path_basename(entry.path))
-        if let Some(info) = files.get(header) {
-            if fs.remove(header).is_ok() {
-                let size = info.size
-                let _ = files.remove(header)
-                return entry.size + size
-            }
-        }
-    }
     return entry.size
 }
 
@@ -245,8 +235,7 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
         let stage = host_path_dirname(entry.path) == CACHE_GC_TMP
         if stage && now - host_cache_gc_seconds(entry.stamp) > options.stale && fs.remove(entry.path).is_ok() { continue }
         if !stage && host_path_dirname(entry.path) != CACHE_GC_GENERATIONS &&
-            !host_cache_gc_blob(entry.path) && !host_cache_gc_manifest(entry.path) &&
-            !host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) { continue }
+            !host_cache_gc_blob(entry.path) && !host_cache_gc_manifest(entry.path) { continue }
         total += entry.size
         let _ = files.insert(entry.path, entry)
     }
@@ -269,11 +258,7 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
     }
     for entry in entries {
         if host_cache_gc_blob(entry.path) && host_cache_gc_count(counts, entry.path, 0) == 0 {
-            total -= host_cache_gc_remove_blob(fs, entry, files)
-        }
-        if host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) && files.get(entry.path).is_some() &&
-            files.get(build_cas_path(host_path_basename(entry.path))).is_none() && fs.remove(entry.path).is_ok() {
-            total -= entry.size
+            total -= host_cache_gc_remove_blob(fs, entry)
         }
     }
     if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
@@ -294,7 +279,7 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, mut entries: DomainVec[Ho
             if remaining != 0 { continue }
             if let Some(next) = slots.get(path) { host_cache_gc_enqueue(mut queue, actions, next) }
             else if let Some(blob) = files.get(path) {
-                total -= host_cache_gc_remove_blob(fs, blob, files)
+                total -= host_cache_gc_remove_blob(fs, blob)
             }
         }
         if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
