@@ -66,7 +66,7 @@ def rust_library(types: int) -> str:
     if not types:
         return (
             "fn bias() -> i64 { return 3 }\n"
-            + "".join(f"fn f{i}(x:i64)->i64 {{ return x + {i} }}\n" for i in range(50))
+            + "".join(f"fn f{i}(x:i64)->i64 {{ x + {i} }}\n" for i in range(50))
             + "pub fn run(v:i64)->i64 {\n let mut x=v+bias();\n"
             + "".join(f"x=f{i}(x);\n" for i in range(50))
             + " x\n}\n"
