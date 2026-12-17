@@ -3,11 +3,14 @@ package kova_stage1
 import runtime_abi
 import pir_abi_image
 import std.mem.{ArenaMgr, UnsafeCell}
+import std.alloc.{SystemAllocator, Layout}
+import std.bytes.{BytesErr}
 import std.path.components.{PathView}
+import std.task.native.{native_workers, WorkerScope, work_next}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.bytes.{DomainBytes}
-import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, find_byte_offset, to_lower, contains, replace_all}
+import std.text.{copy_string, byte_at, byte_len, byte_slice, starts_with, find_byte_offset, to_lower, contains, replace_all, parse_i64}
 import std.fmt.{fmt_i64, fmt_u64}
 import std.crypto.{blake3_hex}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str}
@@ -748,10 +751,17 @@ fn lil_debug_path(raw: String) -> String {
     return if normalized == "" || normalized == "." { "module.kova" } else { normalized }
 }
 
-fn lkp_cgu_location(module: LkpModule, loc: LkpLocation, override_file: String) -> String {
-    let path = if override_file == "" { module.files.get(loc.file_id) ?? "" } else { override_file }
-    let file = if path == "" { fmt_i64(loc.file_id) } else { lil_debug_path(path) }
-    return file + " " + fmt_i64(loc.line) + " " + fmt_i64(loc.column) + "\n"
+fn lkp_cgu_push_location(buffer: i64, debug_files: DomainMap[i64, String], loc: LkpLocation, override_file: String) {
+    let file = if override_file != "" { lil_debug_path(override_file) }
+        else { debug_files.get(loc.file_id) ?? fmt_i64(loc.file_id) }
+    unsafe {
+        keel_buf_push_str(buffer, file)
+        keel_buf_push_byte(buffer, 32)
+        keel_buf_push_str(buffer, fmt_i64(loc.line))
+        keel_buf_push_byte(buffer, 32)
+        keel_buf_push_str(buffer, fmt_i64(loc.column))
+        keel_buf_push_byte(buffer, 10)
+    }
 }
 
 pub fn lkp_cgu_reference(inst: LkpInst) -> String {
@@ -764,24 +774,28 @@ pub fn lkp_cgu_reference(inst: LkpInst) -> String {
 }
 
 struct LkpCguDeclaration {
-    name: String,
+    owner_id: i64,
     row: String,
 }
 
-fn lkp_cgu_type_dependencies(module: LkpModule, id: i64, visited: DomainSet[i64], names: DomainSet[String]) {
-    if id < 0 || !visited.insert(id) { return }
+fn lkp_cgu_type_dependencies(module: LkpModule, id: i64, stamp: i64, visited: DomainVec[i64],
+                             type_owner_ids: DomainVec[i64], owner_seen: DomainVec[i64], names: DomainSet[String]) {
+    if id < 0 || visited.index_get(id) == stamp { return }
+    let _ = visited.set(id, stamp)
     let ty = module.types.index_get(id)
     if ty.kind == "struct" || ty.kind == "enum" || ty.kind == "trait" || ty.kind == "dyn" {
+        let oid = type_owner_ids.index_get(id)
+        if oid >= 0 { let _ = owner_seen.set(oid, stamp) }
         let _name = names.insert(ty.name)
     }
-    lkp_cgu_type_dependencies(module, ty.first, visited, names)
-    lkp_cgu_type_dependencies(module, ty.second, visited, names)
-    lkp_cgu_type_dependencies(module, ty.array_element, visited, names)
-    for member in ty.members { lkp_cgu_type_dependencies(module, member, visited, names) }
-    for field in ty.fields { lkp_cgu_type_dependencies(module, field.type_id, visited, names) }
+    lkp_cgu_type_dependencies(module, ty.first, stamp, visited, type_owner_ids, owner_seen, names)
+    lkp_cgu_type_dependencies(module, ty.second, stamp, visited, type_owner_ids, owner_seen, names)
+    lkp_cgu_type_dependencies(module, ty.array_element, stamp, visited, type_owner_ids, owner_seen, names)
+    for member in ty.members { lkp_cgu_type_dependencies(module, member, stamp, visited, type_owner_ids, owner_seen, names) }
+    for field in ty.fields { lkp_cgu_type_dependencies(module, field.type_id, stamp, visited, type_owner_ids, owner_seen, names) }
     for signature in ty.cases {
-        lkp_cgu_type_dependencies(module, signature.result, visited, names)
-        for field in signature.params { lkp_cgu_type_dependencies(module, field.type_id, visited, names) }
+        lkp_cgu_type_dependencies(module, signature.result, stamp, visited, type_owner_ids, owner_seen, names)
+        for field in signature.params { lkp_cgu_type_dependencies(module, field.type_id, stamp, visited, type_owner_ids, owner_seen, names) }
     }
 }
 
@@ -798,17 +812,20 @@ fn lkp_cgu_add_owner(module: LkpModule, contracts: DomainSet[String], kind: Stri
 }
 
 fn lkp_cgu_projected_declarations(module: LkpModule, assigned: DomainVec[i64], index: i64, members: DomainVec[i64],
-                                  names: DomainMap[String, i64], globals: DomainVec[LkpCguDeclaration]) -> String {
+                                  names: DomainMap[String, i64], globals: DomainVec[LkpCguDeclaration],
+                                  owner_ids: DomainMap[String, i64], type_owner_ids: DomainVec[i64],
+                                  visited_types: DomainVec[i64], owner_seen: DomainVec[i64],
+                                  sig_cache: DomainVec[String]) -> String {
+    let stamp = index + 1
     let referenced = DomainSet[String].create()
     let contracts = DomainSet[String].create()
-    let visited_types = DomainSet[i64].create()
     let type_names = DomainSet[String].create()
     let declarations = DomainVec[String].new()
     defer referenced.drop()
     defer contracts.drop()
-    defer visited_types.drop()
     defer type_names.drop()
     defer declarations.drop()
+    let has_owners = module.cgu_owners.len() > 0
     for i in members {
         let f = module.functions.index_get(i)
         let _defined = referenced.insert(f.signature.name)
@@ -817,15 +834,19 @@ fn lkp_cgu_projected_declarations(module: LkpModule, assigned: DomainVec[i64], i
             let name = lkp_cgu_reference(inst)
             if name != "" { let _reference = referenced.insert(name) }
             if inst.opcode == "make_dyn" {
-                let table = "$vtable." + inst.operands.index_get(0).text + "." + inst.operands.index_get(1).text
-                lkp_cgu_add_owner(module, contracts, "vtable", table)
+                if has_owners {
+                    let table = "$vtable." + inst.operands.index_get(0).text + "." + inst.operands.index_get(1).text
+                    lkp_cgu_add_owner(module, contracts, "vtable", table)
+                }
             } else if inst.opcode == "dyn_call" || inst.opcode == "dyn_call_nosuspend" {
-                let _trait = type_names.insert(inst.operands.index_get(0).text)
+                let trait_name = inst.operands.index_get(0).text
+                let _trait = type_names.insert(trait_name)
+                if let Some(oid) = owner_ids.get(trait_name) { let _ = owner_seen.set(oid, stamp) }
             }
-            lkp_cgu_type_dependencies(module, inst.type_id, visited_types, type_names)
+            lkp_cgu_type_dependencies(module, inst.type_id, stamp, visited_types, type_owner_ids, owner_seen, type_names)
             for operand in inst.operands {
                 if operand.kind == "type" || operand.kind == "binding" {
-                    lkp_cgu_type_dependencies(module, operand.index, visited_types, type_names)
+                    lkp_cgu_type_dependencies(module, operand.index, stamp, visited_types, type_owner_ids, owner_seen, type_names)
                 }
             }
         }
@@ -833,48 +854,64 @@ fn lkp_cgu_projected_declarations(module: LkpModule, assigned: DomainVec[i64], i
     if index == 0 {
         for global in module.globals {
             if global.kind != "VTABLE" { continue }
-            lkp_cgu_add_owner(module, contracts, "vtable", global.name)
+            if has_owners { lkp_cgu_add_owner(module, contracts, "vtable", global.name) }
             let _trait = type_names.insert(global.target)
+            if let Some(oid) = owner_ids.get(global.target) { let _ = owner_seen.set(oid, stamp) }
             for name in global.symbols { let _reference = referenced.insert(name) }
-            lkp_cgu_type_dependencies(module, global.type_id, visited_types, type_names)
+            lkp_cgu_type_dependencies(module, global.type_id, stamp, visited_types, type_owner_ids, owner_seen, type_names)
         }
     }
     for name in referenced {
-        lkp_cgu_add_owner(module, contracts, "function", name)
+        if has_owners { lkp_cgu_add_owner(module, contracts, "function", name) }
         let Some(id) = names.get(name) else { continue }
         let f = module.functions.index_get(id)
-        lkp_cgu_type_dependencies(module, f.signature.result, visited_types, type_names)
+        lkp_cgu_type_dependencies(module, f.signature.result, stamp, visited_types, type_owner_ids, owner_seen, type_names)
         for field in f.signature.params {
-            lkp_cgu_type_dependencies(module, field.type_id, visited_types, type_names)
+            lkp_cgu_type_dependencies(module, field.type_id, stamp, visited_types, type_owner_ids, owner_seen, type_names)
         }
-        let origin = f.cgu_origin
-        let signature = lkp_signature_text(module, f) + " " + f.inline_mode + " " +
-            f.temperature + " " + f.suspension + " " + f.export_symbol +
-            (if f.instance_abi == "" { "" } else { " instance_abi " + f.instance_abi }) +
-            (if f.dyn_abi == "" { "" } else { " dyn_abi " + f.dyn_abi }) +
-            (if f.is_extern { " extern" } else { "" }) + (if f.wasm_math_intrinsic { " wasm-math" } else { "" })
+        let mut signature = sig_cache.index_get(id)
+        if signature == "" {
+            signature = lkp_signature_text(module, f) + " " + f.inline_mode + " " +
+                f.temperature + " " + f.suspension + " " + f.export_symbol +
+                (if f.instance_abi == "" { "" } else { " instance_abi " + f.instance_abi }) +
+                (if f.dyn_abi == "" { "" } else { " dyn_abi " + f.dyn_abi }) +
+                (if f.is_extern { " extern" } else { "" }) + (if f.wasm_math_intrinsic { " wasm-math" } else { "" })
+            let _ = sig_cache.set(id, signature)
+        }
         declarations.push(signature)
+        let origin = f.cgu_origin
         lkp_cgu_add_contract(module, contracts, origin.package_name)
         if assigned.index_get(id) != index && origin.shared_body != "" {
             declarations.push("L2 " + name + " " + origin.shared_body)
         }
     }
-    for name in type_names { lkp_cgu_add_owner(module, contracts, "type", name) }
+    if has_owners {
+        for name in type_names { lkp_cgu_add_owner(module, contracts, "type", name) }
+    }
     for contract in contracts { declarations.push(contract) }
     declarations.sort_by(lkp_string_less)
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
     for global in globals {
-        if global.name == "" || type_names.contains(global.name) {
-            unsafe { keel_buf_push_str(buffer, global.row + "\n") }
+        if global.owner_id < 0 || owner_seen.index_get(global.owner_id) == stamp {
+            unsafe { keel_buf_push_str(buffer, global.row) }
         }
     }
-    for declaration in declarations { unsafe { keel_buf_push_str(buffer, declaration + "\n") } }
+    for declaration in declarations {
+        unsafe {
+            keel_buf_push_str(buffer, declaration)
+            keel_buf_push_byte(buffer, 10)
+        }
+    }
     return lkp_buffer_text(buffer)
 }
 
-fn lkp_cgu_globals(text: String, names: DomainMap[String, i64]) -> DomainVec[LkpCguDeclaration] {
+fn lkp_cgu_globals(text: String, names: DomainMap[String, i64],
+                   owner_ids: DomainMap[String, i64]) -> DomainVec[LkpCguDeclaration] {
     let rows = DomainVec[LkpCguDeclaration].new()
+    let unconditional = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(unconditional) } }
+    let mut has_unconditional = false
     let mut start = 0
     while start < byte_len(text) {
         let end = find_byte_offset(text, "\n", start) ?? byte_len(text)
@@ -893,9 +930,29 @@ fn lkp_cgu_globals(text: String, names: DomainMap[String, i64]) -> DomainVec[Lkp
             }
         }
         if directive != "EXT" || !names.contains(lkp_word(mut c, "") catch { "" }) {
-            rows.push(LkpCguDeclaration { name: owner, row: row })
+            if owner == "" {
+                unsafe {
+                    keel_buf_push_str(unconditional, row)
+                    keel_buf_push_byte(unconditional, 10)
+                }
+                has_unconditional = true
+            } else {
+                if has_unconditional {
+                    rows.push(LkpCguDeclaration { owner_id: -1, row: lkp_buffer_text(unconditional) })
+                    has_unconditional = false
+                }
+                let oid = owner_ids.get(owner) ?? {
+                    let next_id = owner_ids.len()
+                    let _ = owner_ids.insert(owner, next_id)
+                    next_id
+                }
+                rows.push(LkpCguDeclaration { owner_id: oid, row: row + "\n" })
+            }
         }
         start = end + 1
+    }
+    if has_unconditional {
+        rows.push(LkpCguDeclaration { owner_id: -1, row: lkp_buffer_text(unconditional) })
     }
     return rows
 }
@@ -928,30 +985,46 @@ fn lkp_cgu_symbols(module: LkpModule, assigned: DomainVec[i64], index: i64, coun
 }
 
 fn lkp_cgu_key_source(module: LkpModule, members: DomainVec[i64], identity: String,
-                      declarations: String, options: LkpCguOptions, projected: bool) -> String {
+                      declarations: String, options: LkpCguOptions, projected: bool,
+                      debug_files: DomainMap[i64, String]) -> String {
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
     unsafe {
-        keel_buf_push_str(buffer, "shard=" + identity + "\n")
-        keel_buf_push_str(buffer, "package=" + module.package_name + "\n")
+        keel_buf_push_str(buffer, "shard=")
+        keel_buf_push_str(buffer, identity)
+        keel_buf_push_str(buffer, "\npackage=")
+        keel_buf_push_str(buffer, module.package_name)
+        keel_buf_push_byte(buffer, 10)
         keel_buf_push_str(buffer, declarations)
     }
     for i in members {
         let f = module.functions.index_get(i)
         if f.pir_cache_key != "" {
-            unsafe { keel_buf_push_str(buffer, "pir " + f.signature.name + " " + f.pir_cache_key + "\n") }
+            unsafe {
+                keel_buf_push_str(buffer, "pir ")
+                keel_buf_push_str(buffer, f.signature.name)
+                keel_buf_push_byte(buffer, 32)
+                keel_buf_push_str(buffer, f.pir_cache_key)
+                keel_buf_push_byte(buffer, 10)
+            }
         } else if f.source != "" {
-            unsafe { keel_buf_push_str(buffer, "function " + f.signature.name + "\n") }
+            unsafe {
+                keel_buf_push_str(buffer, "function ")
+                keel_buf_push_str(buffer, f.signature.name)
+                keel_buf_push_byte(buffer, 10)
+            }
             let source = if projected { lkp_cgu_local_temporaries(f.source) } else { f.source }
             if options.release_nonlto { unsafe { keel_buf_push_str(buffer, source) } }
             else { lkp_normalize(source, buffer) }
             unsafe { keel_buf_push_byte(buffer, 10) }
         }
         if options.line_tables && (f.location.line != 0 || !f.locations.is_empty()) {
-            unsafe { keel_buf_push_str(buffer, "decl-loc " + lkp_cgu_location(module, f.location, f.source_file)) }
+            unsafe { keel_buf_push_str(buffer, "decl-loc ") }
+            lkp_cgu_push_location(buffer, debug_files, f.location, f.source_file)
             let mut j = 0
             while j < f.locations.len() {
-                unsafe { keel_buf_push_str(buffer, "stmt-loc " + lkp_cgu_location(module, f.locations.index_get(j), "")) }
+                unsafe { keel_buf_push_str(buffer, "stmt-loc ") }
+                lkp_cgu_push_location(buffer, debug_files, f.locations.index_get(j), "")
                 j += 1
             }
         }
@@ -960,9 +1033,11 @@ fn lkp_cgu_key_source(module: LkpModule, members: DomainVec[i64], identity: Stri
                 let loc = module.instructions.index_get(j).location
                 if loc.line <= 0 { continue }
                 unsafe {
-                    keel_buf_push_str(buffer, "inst-loc " + fmt_i64(j - f.instruction_start) + " " +
-                        lkp_cgu_location(module, loc, ""))
+                    keel_buf_push_str(buffer, "inst-loc ")
+                    keel_buf_push_str(buffer, fmt_i64(j - f.instruction_start))
+                    keel_buf_push_byte(buffer, 32)
                 }
+                lkp_cgu_push_location(buffer, debug_files, loc, "")
             }
         }
     }
@@ -1015,9 +1090,100 @@ fn lkp_cgu_all_declarations(module: LkpModule, options: LkpCguOptions, count: i6
     return if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
 }
 
+struct LkpHashJob {
+    sources: DomainVec[String],
+    fingerprint: String,
+    locs: String,
+    release_nonlto: bool,
+    results: i64,
+}
+
+fn lkp_hash_jobs() -> i64 {
+    let configured = unsafe { keel_env_get("KEEL_CGU_JOBS") }
+    let requested = if configured == "" || configured == "auto" {
+        let cpus = unsafe { keel_rt_host_cpu_count() }
+        if cpus > 0 { cpus } else { 2 }
+    } else { parse_i64(configured) ?? 2 }
+    return if requested < 1 { 1 } else if requested > 16 { 16 } else { requested }
+}
+
+fn lkp_run_hashes(arg: *mut void) {
+    let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+    let job = unsafe { ptr_load[LkpHashJob](scope.context, 0) }
+    let next = work_next()
+    let slot_stride = sizeof[Option[Result[DomainBytes, BytesErr]]]()
+    while true {
+        let ticket = unsafe { next(scope.queue) }
+        if ticket < 0 { break }
+        let key_source = job.sources.index_get(ticket)
+        let Some(arena) = ArenaMgr.try_unbounded() else { continue }
+        let hashed: Option[Result[DomainBytes, BytesErr]] = with (mem: arena) {
+            let digest = if job.release_nonlto { r2_persistent_object_key(job.fingerprint, key_source) }
+                else { blake3_hex(job.fingerprint + job.locs + key_source) }
+            Some(DomainBytes.owned_from_str(digest))
+        }
+        if hashed.is_some() {
+            unsafe { ptr_store[Option[Result[DomainBytes, BytesErr]]](job.results + ticket * slot_stride, 0, hashed) }
+        }
+        arena.destroy()
+    }
+}
+
+fn lkp_hash_keys_parallel(sources: DomainVec[String], fingerprint: String, locs: String,
+                          release_nonlto: bool, jobs: i64, out_keys: DomainVec[String]) -> bool {
+    let count = sources.len()
+    if count < 4 || jobs <= 1 { return false }
+    let workers = if count < jobs { count } else { jobs }
+    let slot_stride = sizeof[Option[Result[DomainBytes, BytesErr]]]()
+    let mut allocator = SystemAllocator.create()
+    let results_layout = Layout { size: slot_stride * count, align: alignof[Option[Result[DomainBytes, BytesErr]]]() }
+    let results = allocator.alloc(results_layout) catch { return false }
+    let none_slot: Option[Result[DomainBytes, BytesErr]] = None
+    for i in 0..count { unsafe { ptr_store[Option[Result[DomainBytes, BytesErr]]](results + i * slot_stride, 0, none_slot) } }
+    defer {
+        for i in 0..count {
+            let slot = unsafe { ptr_load[Option[Result[DomainBytes, BytesErr]]](results + i * slot_stride, 0) }
+            if let Some(entry) = slot {
+                match entry { Ok(bytes) => { bytes.drop() }, Err(_) => {}, }
+            }
+        }
+        allocator.free(results, results_layout)
+    }
+    let job_layout = Layout { size: sizeof[LkpHashJob](), align: alignof[LkpHashJob]() }
+    let job_mem = allocator.alloc(job_layout) catch { return false }
+    defer allocator.free(job_mem, job_layout)
+    let job = LkpHashJob {
+        sources: sources, fingerprint: fingerprint, locs: locs,
+        release_nonlto: release_nonlto, results: results,
+    }
+    unsafe { ptr_store[LkpHashJob](job_mem, 0, job) }
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| { lkp_run_hashes(arg) }
+    let run = native_workers()
+    if !unsafe { run(count, workers, job_mem, entry) } { return false }
+    for i in 0..count {
+        let slot = unsafe { ptr_load[Option[Result[DomainBytes, BytesErr]]](results + i * slot_stride, 0) }
+        let mut key = ""
+        if let Some(entry) = slot {
+            match entry {
+                Ok(bytes) => { key = bytes.to_str() catch { "" } },
+                Err(_) => {},
+            }
+        }
+        if key == "" {
+            let key_source = sources.index_get(i)
+            key = if release_nonlto { r2_persistent_object_key(fingerprint, key_source) }
+                else { blake3_hex(fingerprint + locs + key_source) }
+        }
+        out_keys.push(key)
+    }
+    return true
+}
+
 // max_cgus is the requested count. Zero selects backend heuristics, and one
 // disables sharding. A single returned shard also represents an unsharded build.
 pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptions) -> DomainVec[LkpShard] {
+    let cgu_trace = unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1"
+    let t_start = if cgu_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let files = DomainSet[String].create()
     let assigned = DomainVec[i64].new()
     defer files.drop()
@@ -1027,6 +1193,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     let mut total_weight = 0
     let mut main_weight = 0
     let mut main_source = ""
+    let mut has_main = false
     let mut has_pir = false
     while i < module.functions.len() {
         let f = module.functions.index_get(i)
@@ -1034,6 +1201,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         if !f.is_extern {
             has_pir = has_pir || f.pir_cache_key != ""
             defined += 1
+            if name == "main" { has_main = true }
             if options.balance_bodies {
                 let weight = if f.pir_cache_key == "" { byte_len(f.source) } else { f.instruction_end - f.instruction_start }
                 total_weight += weight
@@ -1048,8 +1216,8 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     }
     let module_ids = DomainMap[String, i64].new()
     defer module_ids.drop()
-    let affinity = files.len() >= 2
     if main_source != "" { let _added = files.insert(main_source) }
+    let affinity = files.len() >= 2
     let modules = lkp_cgu_module_ids(files, main_source, module_ids)
     defer modules.drop()
     let per_module = options.mode == "per-module" && files.len() > 0
@@ -1061,6 +1229,57 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         (!options.shared_library || max_cgus >= 2) && (!options.release_nonlto || defined >= 16) {
         let requested = if max_cgus >= 2 { max_cgus } else if defined >= 128 { 16 } else if defined >= 16 { defined / 8 } else { 1 }
         if defined > 1 { count = if requested < defined { requested } else { defined } }
+    }
+    // Precompute deterministic, collision-free per-file bucket ranges for multi-file builds.
+    // Slot 0 owns `main` and `defines_vtables`; sibling files never collide with each other
+    // when count >= active_slots, and distribute round-robin with shard 0 receiving fewest extras
+    // when count < active_slots. Layout depends only on sorted file names and count, preserving
+    // full incremental cache stability across private edits in any single file.
+    let use_file_slots = affinity && count >= 2 && !per_module && !consistent && !options.balance_bodies
+    let has_entry_slot = main_source != "" || has_main
+    let active_slots = if has_entry_slot { modules.len() } else { modules.len() - 1 }
+    let slot_starts = DomainVec[i64].new()
+    let slot_widths = DomainVec[i64].new()
+    defer slot_starts.drop()
+    defer slot_widths.drop()
+    if use_file_slots && active_slots > 0 && count >= active_slots {
+        let slot_fn_counts = DomainVec[i64].with_capacity(active_slots)
+        defer slot_fn_counts.drop()
+        for _s in 0..active_slots { slot_fn_counts.push(0); slot_widths.push(1) }
+        for f in module.functions {
+            if f.is_extern { continue }
+            let src = lkp_cgu_source(f)
+            let slot = if f.signature.name == "main" || (main_source != "" && src == main_source) {
+                0
+            } else if src != "" {
+                let raw = module_ids.get(src) ?? 0
+                if has_entry_slot { raw } else if raw > 0 { raw - 1 } else { 0 }
+            } else { -1 }
+            if slot >= 0 && slot < active_slots {
+                let _ = slot_fn_counts.set(slot, slot_fn_counts.index_get(slot) + 1)
+            }
+        }
+        let mut extra = count - active_slots
+        if extra > 0 {
+            let mut any_multi = false
+            for s in 0..active_slots {
+                if slot_fn_counts.index_get(s) > 1 { any_multi = true; break }
+            }
+            let first = if has_entry_slot && active_slots > 1 { 1 } else { 0 }
+            let mut cursor = 0
+            while extra > 0 {
+                let s = (first + cursor) % active_slots
+                cursor += 1
+                if any_multi && slot_fn_counts.index_get(s) <= 1 { continue }
+                let _ = slot_widths.set(s, slot_widths.index_get(s) + 1)
+                extra -= 1
+            }
+        }
+        let mut offset = 0
+        for s in 0..active_slots {
+            slot_starts.push(offset)
+            offset += slot_widths.index_get(s)
+        }
     }
     let result = DomainVec[LkpShard].new()
     let groups = options.coro_groups
@@ -1107,6 +1326,31 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
             remaining -= 1
             occupied = true
         }
+        else if use_file_slots {
+            let source = lkp_cgu_source(f)
+            if source == "" {
+                let hash = lkp_hash_shard(name)
+                let partition_hash = if options.release_nonlto { hash ^ (hash >> 32) } else { hash }
+                assigned.push(r20_assign_hash_bucket(partition_hash, count))
+            } else {
+                let raw = if main_source != "" && source == main_source { 0 } else { module_ids.get(source) ?? 0 }
+                let slot = if has_entry_slot { raw } else if raw > 0 { raw - 1 } else { 0 }
+                if !slot_starts.is_empty() {
+                    let start = slot_starts.index_get(slot)
+                    let width = slot_widths.index_get(slot)
+                    if width <= 1 {
+                        assigned.push(start)
+                    } else {
+                        let hash = lkp_hash_shard(source + "::" + name)
+                        let partition_hash = if options.release_nonlto { hash ^ (hash >> 32) } else { hash }
+                        assigned.push(start + r20_assign_hash_bucket(partition_hash, width))
+                    }
+                } else {
+                    // Fewer buckets than files: deterministic round-robin with shard 0 receiving fewest extras.
+                    assigned.push(slot % count)
+                }
+            }
+        }
         else {
             let mut seed = name
             let source = lkp_cgu_source(f)
@@ -1131,6 +1375,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         let slot = assigned.index_get(id)
         if slot >= 0 { buckets.index_get(slot).push(id) }
     }
+    let t_assign = if cgu_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
     // PIR bodies are target independent. The final object key below also
     // includes the backend target and codegen options via options.fingerprint.
     let projected = module.cgu_contracts.len() > 0 || per_module || consistent ||
@@ -1145,24 +1390,95 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
             let _id = names.insert(module.functions.index_get(id).signature.name, id)
         }
     }
-    let globals = if projected { lkp_cgu_globals(module.global_text, names) } else { DomainVec[LkpCguDeclaration].new() }
+    let owner_ids = DomainMap[String, i64].new()
+    defer owner_ids.drop()
+    let globals = if projected { lkp_cgu_globals(module.global_text, names, owner_ids) } else { DomainVec[LkpCguDeclaration].new() }
     defer globals.drop()
+    let type_owner_ids = DomainVec[i64].with_capacity(if projected { module.types.len() } else { 0 })
+    let visited_types = DomainVec[i64].with_capacity(if projected { module.types.len() } else { 0 })
+    let owner_seen = DomainVec[i64].with_capacity(if projected { owner_ids.len() } else { 0 })
+    let sig_cache = DomainVec[String].with_capacity(if projected { module.functions.len() } else { 0 })
+    defer type_owner_ids.drop()
+    defer visited_types.drop()
+    defer owner_seen.drop()
+    defer sig_cache.drop()
+    if projected {
+        for ty in module.types {
+            visited_types.push(0)
+            if ty.kind == "struct" || ty.kind == "enum" || ty.kind == "trait" || ty.kind == "dyn" {
+                type_owner_ids.push(owner_ids.get(ty.name) ?? -1)
+            } else {
+                type_owner_ids.push(-1)
+            }
+        }
+        for _o in 0..owner_ids.len() { owner_seen.push(0) }
+        for _f in 0..module.functions.len() { sig_cache.push("") }
+    }
+    let debug_files = DomainMap[i64, String].new()
+    defer debug_files.drop()
+    if options.line_tables {
+        for entry in module.files {
+            let path = entry.value
+            let normalized = if path == "" { fmt_i64(entry.key) } else { lil_debug_path(path) }
+            let _ = debug_files.insert(entry.key, normalized)
+        }
+    }
+    let t_globals = if cgu_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
+    let mut sum_proj_ns = 0
+    let mut sum_key_ns = 0
+    let mut sum_hash_ns = 0
+    let mut sum_sym_ns = 0
+    let key_sources = DomainVec[String].with_capacity(count)
+    defer key_sources.drop()
+    let mut total_key_bytes = 0
     i = 0
     while i < count {
         let identity = if per_module {
             (if i == 0 { "entry:" } else { "module:" }) + modules.index_get(i)
         } else { fmt_i64(i) + "/" + fmt_i64(count) }
         let members = buckets.index_get(i)
-        let inputs = if projected { lkp_cgu_projected_declarations(module, assigned, i, members, names, globals) }
-            else { declarations }
-        let key_source = lkp_cgu_key_source(module, members, identity, inputs, options, projected)
-        let mut key = ""
-        if options.fingerprint != "" {
-            let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }
-            key = if options.release_nonlto { r2_persistent_object_key(options.fingerprint, key_source) }
-                  else { blake3_hex(options.fingerprint + locs + key_source) }
+        let tp0 = if cgu_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
+        let inputs = if projected {
+            lkp_cgu_projected_declarations(module, assigned, i, members, names, globals,
+                owner_ids, type_owner_ids, visited_types, owner_seen, sig_cache)
+        } else { declarations }
+        let tp1 = if cgu_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
+        let key_source = lkp_cgu_key_source(module, members, identity, inputs, options, projected, debug_files)
+        let tp2 = if cgu_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
+        key_sources.push(key_source)
+        total_key_bytes += byte_len(key_source)
+        if cgu_trace {
+            sum_proj_ns += tp1 - tp0
+            sum_key_ns += tp2 - tp1
         }
+        i += 1
+    }
+    let shard_keys = DomainVec[String].with_capacity(count)
+    defer shard_keys.drop()
+    let th0 = if cgu_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
+    if options.fingerprint != "" {
+        let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }
+        let parallel_ok = if total_key_bytes >= 65536 {
+            lkp_hash_keys_parallel(key_sources, options.fingerprint, locs, options.release_nonlto, lkp_hash_jobs(), shard_keys)
+        } else { false }
+        if !parallel_ok {
+            for idx in 0..count {
+                let key_source = key_sources.index_get(idx)
+                let key = if options.release_nonlto { r2_persistent_object_key(options.fingerprint, key_source) }
+                    else { blake3_hex(options.fingerprint + locs + key_source) }
+                shard_keys.push(key)
+            }
+        }
+    } else {
+        for _idx in 0..count { shard_keys.push("") }
+    }
+    if cgu_trace { sum_hash_ns = unsafe { keel_monotonic_now_ns() } - th0 }
+    i = 0
+    while i < count {
+        let members = buckets.index_get(i)
+        let ts0 = if cgu_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
         let symbols = lkp_cgu_symbols(module, assigned, i, count, members, options)
+        let ts1 = if cgu_trace { unsafe { keel_monotonic_now_ns() } } else { 0 }
         let mut invalidated = false
         for id in members {
             if module.functions.index_get(id).pir_invalidated {
@@ -1170,13 +1486,39 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
                 break
             }
         }
+        if cgu_trace {
+            sum_sym_ns += ts1 - ts0
+            let mut insts = 0
+            let shard_files = DomainSet[String].create()
+            defer shard_files.drop()
+            for id in members {
+                let f = module.functions.index_get(id)
+                insts += f.instruction_end - f.instruction_start
+                let s = lkp_cgu_source(f)
+                if s != "" { let _ = shard_files.insert(s) }
+            }
+            let mut file_list = ""
+            for s in shard_files {
+                if file_list != "" { file_list = file_list + "," }
+                file_list = file_list + s
+            }
+            unsafe {
+                keel_eprintln(f"kova cgu shard idx={i}/{count} fns={members.len()} insts={insts} vtables={if i == 0 { 1 } else { 0 }} inv={if invalidated { 1 } else { 0 }} files={file_list}")
+            }
+        }
         result.push(LkpShard {
-            index: i, count: count, defines_vtables: i == 0, key_source: key_source, key: key,
+            index: i, count: count, defines_vtables: i == 0, key_source: key_sources.index_get(i), key: shard_keys.index_get(i),
             symbols: symbols, invalidated: invalidated,
             lower_coroutines: groups.is_some(),
             module_partition: per_module,
         })
         i += 1
+    }
+    if cgu_trace {
+        let t_end = unsafe { keel_monotonic_now_ns() }
+        unsafe {
+            keel_eprintln(f"kova cgu partition count={count} defined={defined} files={files.len()} proj={if projected { 1 } else { 0 }} total_us={(t_end - t_start) / 1000} assign_us={(t_assign - t_start) / 1000} globals_us={(t_globals - t_assign) / 1000} proj_us={sum_proj_ns / 1000} key_us={sum_key_ns / 1000} hash_us={sum_hash_ns / 1000} sym_us={sum_sym_ns / 1000}")
+        }
     }
     return result
 }
