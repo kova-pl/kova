@@ -89,3 +89,34 @@ fn main() -> i64 {
     assert "E0943" in {item["code"] for item in kova.diagnostics(consumer)}
     metadata.write_bytes(scoped)
     kova.run("check", consumer)
+
+
+def test_multiple_imported_callbacks_are_selected_by_name_not_position(kova):
+    (kova.directory / "producer").mkdir()
+    library = kova.source("producer/callback_api.kova", """package callback_api
+@callback_send(left, right)
+@io
+pub fn par(left: fn() -> i64, local: fn() -> i64, right: fn() -> i64) -> i64 {
+    return left() + local() + right()
+}
+""")
+    raw = kova.run("check", library, "--emit-bmeta").stdout
+    (kova.directory / library).unlink()
+    (kova.directory / "callback_api.bmeta").write_bytes(raw)
+    for slot in range(3):
+        args = ["|| { return 1 }"] * 3
+        args[slot] = "|| { return owner.value }"
+        source = kova.source("main.kova", """import callback_api.{par}
+@thread_bound
+struct Owner { value: i64 }
+@io
+fn main() -> i64 {
+    let owner = Owner { value: 40 }
+    return par(ARGS)
+}
+""".replace("ARGS", ", ".join(args)))
+        if slot == 1:
+            kova.run("check", source)
+        else:
+            errors = kova.diagnostics(source)
+            assert any(e["code"] == "E0905" and "Send" in e["message"] for e in errors), errors
