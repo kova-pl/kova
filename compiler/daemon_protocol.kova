@@ -1,0 +1,411 @@
+//! Framed IPC protocol for `kova daemon` (and future `kova dev` / LSP sessions).
+//! Wire format: 4-byte little-endian unsigned length prefix + UTF-8 JSON payload over AF_UNIX.
+package kova_stage1
+
+import host_uds
+import runtime_abi
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder, JsonCursor}
+
+pub const DAEMON_PROTOCOL_VERSION: i64 = 1
+pub const DAEMON_MAX_FRAME_BYTES: i64 = 67108864
+pub const DAEMON_DEFAULT_IDLE_SECS: i64 = 600
+
+pub struct DaemonEnvPair {
+    pub key: String,
+    pub value: String,
+}
+
+pub struct DaemonDevSession {
+    pub session_id: String,
+    pub workspace_root: String,
+    pub target: String,
+    pub hotpatch_sock: String,
+    pub watch_paths: DomainVec[String],
+}
+
+pub struct DaemonRequest {
+    pub op: String,
+    pub protocol_version: i64,
+    pub compiler_digest: String,
+    pub cwd: String,
+    pub argv: DomainVec[String],
+    pub env: DomainVec[DaemonEnvPair],
+    pub session_id: String,
+    pub workspace_root: String,
+    pub target: String,
+    pub hotpatch_sock: String,
+    pub watch_paths: DomainVec[String],
+}
+
+pub struct DaemonExecResponse {
+    pub ok: bool,
+    pub error: String,
+    pub exit_code: i64,
+    pub stdout: String,
+    pub stderr: String,
+    pub elapsed_us: i64,
+}
+
+pub struct DaemonPingResponse {
+    pub ok: bool,
+    pub pid: i64,
+    pub protocol_version: i64,
+    pub compiler_digest: String,
+    pub error: String,
+}
+
+pub fn daemon_request_destroy(req: DaemonRequest) {
+    let argv = req.argv
+    let env = req.env
+    let watch = req.watch_paths
+    argv.drop()
+    env.drop()
+    watch.drop()
+}
+
+pub fn daemon_dev_session_destroy(session: DaemonDevSession) {
+    let watch = session.watch_paths
+    watch.drop()
+}
+
+pub fn daemon_send_frame(fd: i32, payload: String, deadline: u64) -> bool {
+    let length = str_len(payload)
+    if length < 0 || length > DAEMON_MAX_FRAME_BYTES { return false }
+    let mut frame = DomainBytes.try_with_capacity(4 + length) catch { return false }
+    defer frame.drop()
+    frame.set_len(4)
+    let len_u = builtin.lossy_to[u64](length)
+    frame.set(0, builtin.lossy_to[u8](len_u & 255)) catch { return false }
+    frame.set(1, builtin.lossy_to[u8]((len_u >> 8) & 255)) catch { return false }
+    frame.set(2, builtin.lossy_to[u8]((len_u >> 16) & 255)) catch { return false }
+    frame.set(3, builtin.lossy_to[u8]((len_u >> 24) & 255)) catch { return false }
+    if length > 0 {
+        frame.append_str(payload) catch { return false }
+    }
+    return host_uds_transfer(fd, frame, 0, frame.len(), true, deadline)
+}
+
+pub fn daemon_recv_frame(fd: i32, deadline: u64) -> Result[String, String] {
+    let mut header = DomainBytes.try_with_capacity(4) catch { return Err("cannot allocate daemon header") }
+    defer header.drop()
+    header.set_len(4)
+    if !host_uds_transfer(fd, header, 0, 4, false, deadline) {
+        return Err("cannot read daemon frame header")
+    }
+    let b0 = builtin.to[i64](header.at(0) ?? { 0 })
+    let b1 = builtin.to[i64](header.at(1) ?? { 0 })
+    let b2 = builtin.to[i64](header.at(2) ?? { 0 })
+    let b3 = builtin.to[i64](header.at(3) ?? { 0 })
+    let length = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+    if length < 0 || length > DAEMON_MAX_FRAME_BYTES {
+        return Err("invalid daemon frame length")
+    }
+    if length == 0 { return Ok("") }
+    let mut payload = DomainBytes.try_with_capacity(length) catch { return Err("cannot allocate daemon payload") }
+    defer payload.drop()
+    payload.set_len(length)
+    if !host_uds_transfer(fd, payload, 0, length, false, deadline) {
+        return Err("cannot read daemon frame payload")
+    }
+    let text = payload.to_str() catch { return Err("invalid UTF-8 daemon frame") }
+    return Ok(text)
+}
+
+pub fn daemon_encode_simple_request(op: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("op", op)
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_exec_request(compiler_digest: String, cwd: String,
+                                  argv: DomainVec[String], env: DomainVec[DaemonEnvPair]) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("op", "exec")
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_str("compiler_digest", compiler_digest)
+    json.field_str("cwd", cwd)
+    json.begin_field_array("argv")
+    for arg in argv { json.elem_str(arg) }
+    json.end_array()
+    json.begin_field_array("env")
+    for pair in env {
+        json.begin_object()
+        json.field_str("k", pair.key)
+        json.field_str("v", pair.value)
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_dev_register_request(session_id: String, workspace_root: String, target: String,
+                                          hotpatch_sock: String, watch_paths: DomainVec[String]) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("op", "dev_register")
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_str("session_id", session_id)
+    json.field_str("workspace_root", workspace_root)
+    json.field_str("target", target)
+    json.field_str("hotpatch_sock", hotpatch_sock)
+    json.begin_field_array("watch_paths")
+    for path in watch_paths { json.elem_str(path) }
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_dev_unregister_request(session_id: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("op", "dev_unregister")
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_str("session_id", session_id)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_error_response(message: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("ok", false)
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_str("error", message)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_pong_response(pid: i64, compiler_digest: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("ok", true)
+    json.field_str("op", "pong")
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_i64("pid", pid)
+    json.field_str("compiler_digest", compiler_digest)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_stop_response(pid: i64) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("ok", true)
+    json.field_str("op", "stop")
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_i64("pid", pid)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_status_response(pid: i64, socket: String, compiler_digest: String,
+                                     uptime_ms: i64, requests_served: i64, idle_ttl_ms: i64,
+                                     sessions: DomainVec[DaemonDevSession]) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("ok", true)
+    json.field_bool("running", true)
+    json.field_i64("pid", pid)
+    json.field_str("socket", socket)
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_str("compiler_digest", compiler_digest)
+    json.field_i64("uptime_ms", uptime_ms)
+    json.field_i64("requests_served", requests_served)
+    json.field_i64("idle_ttl_ms", idle_ttl_ms)
+    json.begin_field_array("sessions")
+    for session in sessions {
+        json.begin_object()
+        json.field_str("session_id", session.session_id)
+        json.field_str("workspace_root", session.workspace_root)
+        json.field_str("target", session.target)
+        json.field_str("hotpatch_sock", session.hotpatch_sock)
+        json.begin_field_array("watch_paths")
+        for path in session.watch_paths { json.elem_str(path) }
+        json.end_array()
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_exec_response(exit_code: i64, stdout: String, stderr: String, elapsed_us: i64) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("ok", true)
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_i64("exit_code", exit_code)
+    json.field_str("stdout", stdout)
+    json.field_str("stderr", stderr)
+    json.field_i64("elapsed_us", elapsed_us)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_dev_session_response(session_id: String, removed: bool, active_sessions: i64) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("ok", true)
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_str("session_id", session_id)
+    json.field_bool("removed", removed)
+    json.field_i64("active_sessions", active_sessions)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_decode_request(payload: String) -> Result[DaemonRequest, String] {
+    let cursor = JsonCursor.create(payload)
+    cursor.expect_object_start() catch { return Err("expected JSON object request") }
+    let mut req = DaemonRequest {
+        op: "",
+        protocol_version: 0,
+        compiler_digest: "",
+        cwd: "",
+        argv: DomainVec[String].new(),
+        env: DomainVec[DaemonEnvPair].new(),
+        session_id: "",
+        workspace_root: "",
+        target: "",
+        hotpatch_sock: "",
+        watch_paths: DomainVec[String].new(),
+    }
+    let mut ok = false
+    defer { if !ok { daemon_request_destroy(req) } }
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err("invalid daemon request JSON") }
+        let Some(field) = field_opt else { break }
+        if field == "op" {
+            req.op = cursor.read_string() catch { return Err("invalid op field") }
+        } else if field == "protocol_version" {
+            req.protocol_version = cursor.read_i64() catch { return Err("invalid protocol_version") }
+        } else if field == "compiler_digest" {
+            req.compiler_digest = cursor.read_string() catch { return Err("invalid compiler_digest") }
+        } else if field == "cwd" {
+            req.cwd = cursor.read_string() catch { return Err("invalid cwd") }
+        } else if field == "argv" {
+            cursor.expect_array_start() catch { return Err("invalid argv array") }
+            while true {
+                let more = cursor.next_array_elem() catch { return Err("invalid argv element") }
+                if !more { break }
+                let item = cursor.read_string() catch { return Err("invalid argv string") }
+                req.argv.push(item)
+            }
+        } else if field == "env" || field == "env_pairs" {
+            cursor.expect_array_start() catch { return Err("invalid env array") }
+            while true {
+                let more = cursor.next_array_elem() catch { return Err("invalid env element") }
+                if !more { break }
+                cursor.expect_object_start() catch { return Err("invalid env object") }
+                let mut k = ""
+                let mut v = ""
+                while true {
+                    let ef_opt = cursor.next_object_field() catch { return Err("invalid env object field") }
+                    let Some(ef) = ef_opt else { break }
+                    if ef == "k" || ef == "key" {
+                        k = cursor.read_string() catch { return Err("invalid env key") }
+                    } else if ef == "v" || ef == "value" {
+                        v = cursor.read_string() catch { return Err("invalid env value") }
+                    } else {
+                        cursor.skip_value() catch { return Err("invalid env extra field") }
+                    }
+                }
+                if k != "" { req.env.push(DaemonEnvPair { key: k, value: v }) }
+            }
+        } else if field == "session_id" {
+            req.session_id = cursor.read_string() catch { return Err("invalid session_id") }
+        } else if field == "workspace_root" {
+            req.workspace_root = cursor.read_string() catch { return Err("invalid workspace_root") }
+        } else if field == "target" {
+            req.target = cursor.read_string() catch { return Err("invalid target") }
+        } else if field == "hotpatch_sock" {
+            req.hotpatch_sock = cursor.read_string() catch { return Err("invalid hotpatch_sock") }
+        } else if field == "watch_paths" {
+            cursor.expect_array_start() catch { return Err("invalid watch_paths array") }
+            while true {
+                let more = cursor.next_array_elem() catch { return Err("invalid watch_paths element") }
+                if !more { break }
+                let item = cursor.read_string() catch { return Err("invalid watch_paths string") }
+                req.watch_paths.push(item)
+            }
+        } else {
+            cursor.skip_value() catch { return Err("invalid daemon request field") }
+        }
+    }
+    cursor.expect_eof() catch { return Err("trailing bytes in daemon request") }
+    ok = true
+    return Ok(req)
+}
+
+pub fn daemon_decode_ping_response(payload: String) -> Result[DaemonPingResponse, String] {
+    let cursor = JsonCursor.create(payload)
+    cursor.expect_object_start() catch { return Err("invalid ping response") }
+    let mut resp = DaemonPingResponse {
+        ok: false, pid: 0, protocol_version: 0, compiler_digest: "", error: "",
+    }
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err("invalid ping response JSON") }
+        let Some(field) = field_opt else { break }
+        if field == "ok" {
+            resp.ok = cursor.read_bool() catch { return Err("invalid ping ok") }
+        } else if field == "pid" {
+            resp.pid = cursor.read_i64() catch { return Err("invalid ping pid") }
+        } else if field == "protocol_version" {
+            resp.protocol_version = cursor.read_i64() catch { return Err("invalid ping protocol_version") }
+        } else if field == "compiler_digest" {
+            resp.compiler_digest = cursor.read_string() catch { return Err("invalid ping compiler_digest") }
+        } else if field == "error" {
+            resp.error = cursor.read_string() catch { return Err("invalid ping error") }
+        } else {
+            cursor.skip_value() catch { return Err("invalid ping extra field") }
+        }
+    }
+    cursor.expect_eof() catch { return Err("trailing bytes in ping response") }
+    return Ok(resp)
+}
+
+pub fn daemon_decode_exec_response(payload: String) -> Result[DaemonExecResponse, String] {
+    let cursor = JsonCursor.create(payload)
+    cursor.expect_object_start() catch { return Err("invalid exec response") }
+    let mut resp = DaemonExecResponse {
+        ok: false, error: "", exit_code: 1, stdout: "", stderr: "", elapsed_us: 0,
+    }
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err("invalid exec response JSON") }
+        let Some(field) = field_opt else { break }
+        if field == "ok" {
+            resp.ok = cursor.read_bool() catch { return Err("invalid exec ok") }
+        } else if field == "error" {
+            resp.error = cursor.read_string() catch { return Err("invalid exec error") }
+        } else if field == "exit_code" {
+            resp.exit_code = cursor.read_i64() catch { return Err("invalid exec exit_code") }
+        } else if field == "stdout" {
+            resp.stdout = cursor.read_string() catch { return Err("invalid exec stdout") }
+        } else if field == "stderr" {
+            resp.stderr = cursor.read_string() catch { return Err("invalid exec stderr") }
+        } else if field == "elapsed_us" {
+            resp.elapsed_us = cursor.read_i64() catch { return Err("invalid exec elapsed_us") }
+        } else {
+            cursor.skip_value() catch { return Err("invalid exec extra field") }
+        }
+    }
+    cursor.expect_eof() catch { return Err("trailing bytes in exec response") }
+    return Ok(resp)
+}

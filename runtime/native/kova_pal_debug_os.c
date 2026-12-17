@@ -27,6 +27,7 @@
 #include <string.h>
 
 #if defined(_WIN32)
+#include <direct.h>
 #include <wchar.h>
 #include <ws2tcpip.h>
 #include "kova_pal_windows_env.h"
@@ -38,6 +39,7 @@ typedef SOCKET signal_fd_t;
 #include <sched.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
 #include <sys/random.h>
@@ -1690,5 +1692,401 @@ int keel_rt_host_unlink(const char *path) {
     return status;
 #else
     return unlink(path);
+#endif
+}
+
+int64_t keel_rt_host_get_pid(void) {
+#if defined(_WIN32)
+    return (int64_t)GetCurrentProcessId();
+#else
+    return (int64_t)getpid();
+#endif
+}
+
+int keel_rt_host_chdir(const char *path) {
+    if (!path || !*path) return -1;
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    const int status = _wchdir(wide);
+    free(wide);
+    return status;
+#else
+    return chdir(path);
+#endif
+}
+
+extern void keel_rt_set_args(int argc, char **argv);
+
+void keel_rt_host_set_args(int32_t argc, uintptr_t argv) {
+    keel_rt_set_args((int)argc, (char **)argv);
+}
+
+void keel_rt_host_sleep_ms(int64_t ms) {
+    if (ms <= 0) return;
+#if defined(_WIN32)
+    Sleep((DWORD)(ms > 0x7fffffff ? 0x7fffffff : ms));
+#else
+    struct timespec ts;
+    ts.tv_sec = (time_t)(ms / 1000);
+    ts.tv_nsec = (long)((ms % 1000) * 1000000L);
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR) {}
+#endif
+}
+
+static volatile sig_atomic_t g_daemon_stop_requested = 0;
+static atomic_int g_daemon_in_server = 0;
+
+#if !defined(_WIN32)
+static void daemon_signal_handler(int sig) {
+    (void)sig;
+    g_daemon_stop_requested = 1;
+}
+#endif
+
+void keel_rt_host_daemon_install_signals(void) {
+    g_daemon_stop_requested = 0;
+#if !defined(_WIN32)
+    signal(SIGPIPE, SIG_IGN);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = daemon_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+#endif
+}
+
+int keel_rt_host_daemon_stop_requested(void) {
+    return g_daemon_stop_requested != 0 ? 1 : 0;
+}
+
+void keel_rt_host_daemon_set_in_server(int active) {
+    atomic_store_explicit(&g_daemon_in_server, active ? 1 : 0, memory_order_release);
+}
+
+int keel_rt_host_daemon_in_server(void) {
+    return atomic_load_explicit(&g_daemon_in_server, memory_order_acquire);
+}
+
+#if !defined(_WIN32)
+static bool daemon_ensure_parent_dirs_0700(const char *path) {
+    const char *slash = strrchr(path, '/');
+    if (!slash || slash == path) return true;
+    const size_t parent_len = (size_t)(slash - path);
+    char *buf = malloc(parent_len + 1);
+    if (!buf) return false;
+    memcpy(buf, path, parent_len);
+    buf[parent_len] = '\0';
+    bool ok = true;
+    for (size_t i = 1; i <= parent_len; ++i) {
+        if (buf[i] == '/' || buf[i] == '\0') {
+            const char saved = buf[i];
+            buf[i] = '\0';
+            if (mkdir(buf, 0700) != 0 && errno != EEXIST) {
+                struct stat st;
+                if (stat(buf, &st) != 0 || !S_ISDIR(st.st_mode)) {
+                    ok = false;
+                    break;
+                }
+            }
+            buf[i] = saved;
+        }
+    }
+    if (ok) (void)chmod(buf, 0700);
+    free(buf);
+    return ok;
+}
+
+static bool daemon_socket_is_active(const char *path) {
+    struct sockaddr_un addr = {0};
+    const size_t len = strlen(path);
+    if (!len || len >= sizeof(addr.sun_path)) return false;
+    const socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+    addr.sun_family = AF_UNIX;
+#if defined(__APPLE__)
+    addr.sun_len = (uint8_t)size;
+#endif
+    memcpy(addr.sun_path, path, len + 1);
+    int probe = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (probe < 0) return false;
+    (void)fcntl(probe, F_SETFD, FD_CLOEXEC);
+    (void)fcntl(probe, F_SETFL, O_NONBLOCK);
+    const int rc = connect(probe, (const struct sockaddr *)&addr, size);
+    const bool active = (rc == 0) || (errno == EINPROGRESS) || (errno == EAGAIN);
+    close(probe);
+    return active;
+}
+#endif
+
+int keel_rt_host_unix_listen(const char *path) {
+#if defined(_WIN32)
+    (void)path;
+    return -1;
+#else
+    if (!path || !*path) return -1;
+    struct sockaddr_un address = {0};
+    const size_t length = strlen(path);
+    if (length >= sizeof(address.sun_path)) return -1;
+    if (!daemon_ensure_parent_dirs_0700(path)) return -1;
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+        if (!S_ISSOCK(st.st_mode)) return -1;
+        if (daemon_socket_is_active(path)) return -1;
+        if (unlink(path) != 0 && errno != ENOENT) return -1;
+    }
+    const socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + length + 1);
+    address.sun_family = AF_UNIX;
+#if defined(__APPLE__)
+    address.sun_len = (uint8_t)size;
+#endif
+    memcpy(address.sun_path, path, length + 1);
+#if defined(__linux__)
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#else
+    const int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
+    if (fd < 0) return -1;
+#if !defined(__linux__)
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
+        close(fd);
+        return -1;
+    }
+#endif
+#ifdef SO_NOSIGPIPE
+    const int enabled = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
+    if (bind(fd, (const struct sockaddr *)&address, size) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (chmod(path, 0600) != 0 || listen(fd, 16) != 0) {
+        close(fd);
+        (void)unlink(path);
+        return -1;
+    }
+    return fd;
+#endif
+}
+
+int keel_rt_host_unix_accept(int listen_fd, int64_t timeout_ms) {
+#if defined(_WIN32)
+    (void)listen_fd;
+    (void)timeout_ms;
+    return -1;
+#else
+    if (listen_fd < 0) return -1;
+    int poll_timeout = -1;
+    if (timeout_ms >= 0) {
+        poll_timeout = timeout_ms > INT_MAX ? INT_MAX : (int)timeout_ms;
+    }
+    struct pollfd pfd = { .fd = listen_fd, .events = POLLIN };
+    const int ready = poll(&pfd, 1, poll_timeout);
+    if (ready == 0) return -2;
+    if (ready < 0) return errno == EINTR ? -2 : -1;
+    if (!(pfd.revents & POLLIN)) {
+        return (pfd.revents & (POLLERR | POLLNVAL)) ? -1 : -2;
+    }
+#if defined(__linux__)
+    const int client = accept4(listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+#else
+    const int client = accept(listen_fd, NULL, NULL);
+#endif
+    if (client < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ||
+            errno == ECONNABORTED || errno == ECONNRESET) {
+            return -2;
+        }
+        return -1;
+    }
+#if !defined(__linux__)
+    if (fcntl(client, F_SETFD, FD_CLOEXEC) < 0 || fcntl(client, F_SETFL, O_NONBLOCK) < 0) {
+        close(client);
+        return -2;
+    }
+#endif
+#ifdef SO_NOSIGPIPE
+    const int enabled = 1;
+    (void)setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled));
+#endif
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
+    uid_t peer_uid = (uid_t)-1;
+    gid_t peer_gid = (gid_t)-1;
+    if (getpeereid(client, &peer_uid, &peer_gid) != 0 || peer_uid != geteuid()) {
+        close(client);
+        return -2;
+    }
+#elif defined(__linux__)
+    struct ucred cred;
+    socklen_t cred_len = sizeof(cred);
+    if (getsockopt(client, SOL_SOCKET, SO_PEERCRED, &cred, &cred_len) != 0 ||
+        cred_len != sizeof(cred) || cred.uid != geteuid()) {
+        close(client);
+        return -2;
+    }
+#endif
+    return client;
+#endif
+}
+
+int64_t keel_rt_host_spawn_daemon(const char *path, uintptr_t argv, uintptr_t envp) {
+#if defined(_WIN32)
+    (void)path;
+    (void)argv;
+    (void)envp;
+    return -1;
+#else
+    if (!path || !*path || !argv) return -1;
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attrs;
+    bool actions_ready = false;
+    bool attrs_ready = false;
+    int err = posix_spawn_file_actions_init(&actions);
+    if (err != 0) return -1;
+    actions_ready = true;
+    err = posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0);
+    if (!err) err = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    if (!err) err = posix_spawn_file_actions_adddup2(&actions, STDOUT_FILENO, STDERR_FILENO);
+    if (!err) {
+        err = posix_spawnattr_init(&attrs);
+        if (!err) attrs_ready = true;
+    }
+    if (!err) {
+        sigset_t unblocked, defaults;
+        sigemptyset(&unblocked);
+        sigemptyset(&defaults);
+        sigaddset(&defaults, SIGINT);
+        sigaddset(&defaults, SIGTERM);
+        sigaddset(&defaults, SIGPIPE);
+        short flags = POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF;
+#ifdef POSIX_SPAWN_SETSID
+        flags |= POSIX_SPAWN_SETSID;
+#endif
+#if defined(__APPLE__)
+        flags |= POSIX_SPAWN_CLOEXEC_DEFAULT;
+#endif
+        err = posix_spawnattr_setsigmask(&attrs, &unblocked);
+        if (!err) err = posix_spawnattr_setsigdefault(&attrs, &defaults);
+        if (!err) err = posix_spawnattr_setflags(&attrs, flags);
+    }
+    char *const *use_env = envp ? (char *const *)envp :
+#if defined(__APPLE__)
+        *_NSGetEnviron();
+#else
+        environ;
+#endif
+    pid_t child = -1;
+    if (!err) {
+        err = posix_spawn(&child, path, &actions, &attrs, (char *const *)argv, use_env);
+    }
+    if (attrs_ready) posix_spawnattr_destroy(&attrs);
+    if (actions_ready) posix_spawn_file_actions_destroy(&actions);
+    return err == 0 ? (int64_t)child : -1;
+#endif
+}
+
+#if !defined(_WIN32)
+static int g_daemon_capture_fds[2] = { -1, -1 };
+
+static int daemon_open_unlinked_capture_fd(void) {
+    const char *dir = getenv("TMPDIR");
+    if (!dir || !*dir) dir = "/tmp";
+    size_t dlen = strlen(dir);
+    while (dlen > 1 && dir[dlen - 1] == '/') --dlen;
+    char tmpl[PATH_MAX];
+    if (dlen + 24 >= sizeof(tmpl)) return -1;
+    memcpy(tmpl, dir, dlen);
+    memcpy(tmpl + dlen, "/kova-daemon-cap-XXXXXX", 24);
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return -1;
+    (void)unlink(tmpl);
+    if (fd < 3) {
+        int moved = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        close(fd);
+        if (moved < 0) return -1;
+        return moved;
+    }
+    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+#endif
+
+int keel_rt_host_stdio_capture_begin(int32_t state[4]) {
+#if defined(_WIN32)
+    (void)state;
+    return -1;
+#else
+    if (!state) return -1;
+    state[0] = state[1] = state[2] = state[3] = -1;
+    for (int i = 0; i < 2; ++i) {
+        if (g_daemon_capture_fds[i] < 0) {
+            g_daemon_capture_fds[i] = daemon_open_unlinked_capture_fd();
+            if (g_daemon_capture_fds[i] < 0) return -1;
+        }
+        if (ftruncate(g_daemon_capture_fds[i], 0) != 0 ||
+            lseek(g_daemon_capture_fds[i], 0, SEEK_SET) != 0) {
+            close(g_daemon_capture_fds[i]);
+            g_daemon_capture_fds[i] = daemon_open_unlinked_capture_fd();
+            if (g_daemon_capture_fds[i] < 0) return -1;
+        }
+    }
+    (void)fflush(NULL);
+    const int saved_out = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3);
+    const int saved_err = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (saved_out < 0 || saved_err < 0) {
+        if (saved_out >= 0) close(saved_out);
+        if (saved_err >= 0) close(saved_err);
+        return -1;
+    }
+    if (dup2(g_daemon_capture_fds[0], STDOUT_FILENO) < 0 ||
+        dup2(g_daemon_capture_fds[1], STDERR_FILENO) < 0) {
+        (void)dup2(saved_out, STDOUT_FILENO);
+        (void)dup2(saved_err, STDERR_FILENO);
+        close(saved_out);
+        close(saved_err);
+        return -1;
+    }
+    state[0] = saved_out;
+    state[1] = saved_err;
+    state[2] = g_daemon_capture_fds[0];
+    state[3] = g_daemon_capture_fds[1];
+    return 0;
+#endif
+}
+
+int keel_rt_host_stdio_capture_end(int32_t state[4], int64_t sizes[2]) {
+#if defined(_WIN32)
+    (void)state;
+    (void)sizes;
+    return -1;
+#else
+    if (!state || !sizes) return -1;
+    (void)fflush(NULL);
+    if (state[0] >= 0) {
+        (void)dup2(state[0], STDOUT_FILENO);
+        close(state[0]);
+        state[0] = -1;
+    }
+    if (state[1] >= 0) {
+        (void)dup2(state[1], STDERR_FILENO);
+        close(state[1]);
+        state[1] = -1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        const int fd = state[2 + i];
+        if (fd >= 0) {
+            const off_t end_pos = lseek(fd, 0, SEEK_END);
+            (void)lseek(fd, 0, SEEK_SET);
+            sizes[i] = end_pos >= 0 ? (int64_t)end_pos : 0;
+        } else {
+            sizes[i] = 0;
+        }
+    }
+    return 0;
 #endif
 }

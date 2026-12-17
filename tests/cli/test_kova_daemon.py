@@ -1,0 +1,553 @@
+"""End-to-end tests and latency checks for `kova daemon` foundation."""
+
+import json
+import os
+from pathlib import Path
+import socket
+import stat
+import statistics
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+KOVA = Path(os.environ.get("KOVA_BIN", ROOT / "build" / "kova")).resolve()
+
+
+def _clean_env(cache_dir: Path, **extra: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("KEEL_", "KOVA_"))}
+    env.update(
+        KEEL_GLOBAL_CACHE_DIR=str(cache_dir),
+        KEEL_SOURCE_ROOT=str(ROOT),
+        KEEL_INSTALLED_ROOT=str(ROOT),
+        KEEL_STD_DIR=str(ROOT / "std"),
+        KOVA_STD_DIR=str(ROOT / "std"),
+        KOVA_CACHE_GC_INTERVAL_SECONDS="disabled",
+    )
+    env.update(extra)
+    return env
+
+
+def _uds_rpc(sock_path: Path, payload: dict) -> dict:
+    raw = json.dumps(payload).encode("utf-8")
+    frame = struct.pack("<I", len(raw)) + raw
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(30.0)
+        conn.connect(str(sock_path))
+        conn.sendall(frame)
+        hdr = bytearray()
+        while len(hdr) < 4:
+            chunk = conn.recv(4 - len(hdr))
+            if not chunk:
+                raise RuntimeError("EOF reading daemon response header")
+            hdr.extend(chunk)
+        (length,) = struct.unpack("<I", bytes(hdr))
+        body = bytearray()
+        while len(body) < length:
+            chunk = conn.recv(length - len(body))
+            if not chunk:
+                raise RuntimeError("EOF reading daemon response body")
+            body.extend(chunk)
+        return json.loads(body.decode("utf-8"))
+
+
+@unittest.skipIf(os.name == "nt", "AF_UNIX daemon requires POSIX host")
+class KovaDaemonTests(unittest.TestCase):
+    def setUp(self):
+        # Keep temp dir under /tmp so AF_UNIX sun_path stays well under macOS 104-byte limit.
+        self._tmp = tempfile.TemporaryDirectory(prefix="kd-", dir="/tmp")
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.cache = self.root / "cache"
+        self.cache.mkdir()
+        self._sockets: list[Path] = []
+        self.addCleanup(self._stop_all_daemons)
+
+    def _stop_all_daemons(self):
+        for sock in self._sockets:
+            if sock.exists():
+                try:
+                    subprocess.run(
+                        [KOVA, "daemon", "stop", "--socket", str(sock)],
+                        cwd=self.root,
+                        env=_clean_env(self.cache),
+                        capture_output=True,
+                        timeout=10,
+                    )
+                except Exception:
+                    pass
+
+    def _sock(self, name: str = "d.sock") -> Path:
+        path = self.root / name
+        self._sockets.append(path)
+        return path
+
+    def _make_project(self, name: str, main_body: str, extra_mod: str = "") -> Path:
+        proj = self.root / name
+        src = proj / "src"
+        src.mkdir(parents=True)
+        (proj / "mod.kova").write_text(f'Mod {{ name: "{name}", paths: ["src"] }}\n')
+        (src / "main.kova").write_text(main_body)
+        if extra_mod:
+            (src / "helper.kova").write_text(extra_mod)
+        return proj
+
+    def test_lifecycle_start_status_stop_and_socket_cleanup(self):
+        sock = self._sock("life.sock")
+        env = _clean_env(self.cache)
+
+        started = subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "30", "--json"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        info = json.loads(started.stdout)
+        self.assertTrue(info["ok"])
+        self.assertTrue(info["running"])
+        self.assertEqual(info["protocol_version"], 1)
+        self.assertEqual(info["socket"], str(sock))
+        self.assertGreater(info["pid"], 0)
+        self.assertTrue(info["compiler_digest"])
+        self.assertEqual(info["sessions"], [])
+        self.assertTrue(sock.exists())
+        self.assertEqual(stat.S_IMODE(sock.stat().st_mode), 0o600)
+
+        # Idempotent start returns the same daemon PID.
+        started2 = subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--json"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(started2.returncode, 0, started2.stdout + started2.stderr)
+        self.assertEqual(json.loads(started2.stdout)["pid"], info["pid"])
+
+        # Status reflects live daemon.
+        status = subprocess.run(
+            [KOVA, "daemon", "status", "--socket", str(sock), "--json"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
+        status_obj = json.loads(status.stdout)
+        self.assertTrue(status_obj["running"])
+        self.assertEqual(status_obj["pid"], info["pid"])
+        self.assertEqual(status_obj["requests_served"], 0)
+
+        # Stop shuts down cleanly and unlinks socket.
+        stopped = subprocess.run(
+            [KOVA, "daemon", "stop", "--socket", str(sock), "--json"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertTrue(json.loads(stopped.stdout)["stopped"])
+        self.assertFalse(sock.exists())
+
+        status_after = subprocess.run(
+            [KOVA, "daemon", "status", "--socket", str(sock), "--json"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=15,
+        )
+        self.assertEqual(status_after.returncode, 0)
+        self.assertFalse(json.loads(status_after.stdout)["running"])
+
+    def test_exec_check_build_run_test_success_and_errors(self):
+        sock = self._sock("exec.sock")
+        base_env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+        daemon_env = dict(base_env, KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1")
+
+        start = subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "60"],
+            cwd=self.root, env=base_env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(start.returncode, 0, start.stdout + start.stderr)
+
+        proj = self._make_project(
+            "app_ok",
+            'fn main() -> i64 {\n    println("hello from daemon run")\n    return 7\n}\n',
+        )
+
+        # 1. check (success)
+        cold_check = subprocess.run(
+            [KOVA, "check", str(proj)], cwd=self.root, env=base_env, text=True, capture_output=True, timeout=60
+        )
+        warm_check = subprocess.run(
+            [KOVA, "check", str(proj)], cwd=self.root, env=daemon_env, text=True, capture_output=True, timeout=60
+        )
+        self.assertEqual(warm_check.returncode, 0, warm_check.stdout + warm_check.stderr)
+        self.assertEqual(warm_check.returncode, cold_check.returncode)
+        self.assertEqual(warm_check.stdout, cold_check.stdout)
+        self.assertEqual(warm_check.stderr, cold_check.stderr)
+
+        # 2. check (compile error: exact stdout/stderr/exit_code match)
+        bad_file = self.root / "bad.kova"
+        bad_file.write_text('fn main() -> i64 { return "not_an_int" }\n')
+        cold_err = subprocess.run(
+            [KOVA, "check", str(bad_file)], cwd=self.root, env=base_env, text=True, capture_output=True, timeout=60
+        )
+        warm_err = subprocess.run(
+            [KOVA, "check", str(bad_file)], cwd=self.root, env=daemon_env, text=True, capture_output=True, timeout=60
+        )
+        self.assertNotEqual(cold_err.returncode, 0)
+        self.assertEqual(warm_err.returncode, cold_err.returncode)
+        self.assertEqual(warm_err.stdout, cold_err.stdout)
+        self.assertEqual(warm_err.stderr, cold_err.stderr)
+
+        # 3. build + run built executable
+        out_bin = self.root / "app_ok_bin"
+        warm_build = subprocess.run(
+            [KOVA, "build", str(proj), "-o", str(out_bin)],
+            cwd=self.root, env=daemon_env, text=True, capture_output=True, timeout=120,
+        )
+        self.assertEqual(warm_build.returncode, 0, warm_build.stdout + warm_build.stderr)
+        self.assertTrue(out_bin.exists())
+        run_built = subprocess.run([str(out_bin)], cwd=self.root, text=True, capture_output=True, timeout=15)
+        self.assertEqual(run_built.returncode, 7)
+        self.assertEqual(run_built.stdout, "hello from daemon run\n")
+
+        # 4. kova run through daemon (captures stdout, program args after --, and non-zero exit code)
+        args_proj = self._make_project(
+            "app_args",
+            'import std.os.{args}\n'
+            'fn main() -> i64 {\n'
+            '    let av = args()\n'
+            '    defer av.drop()\n'
+            '    let mut i: i64 = 1\n'
+            '    while i < av.len() {\n'
+            '        println("arg:" + av.index_get(i))\n'
+            '        i += 1\n'
+            '    }\n'
+            '    return 7\n'
+            '}\n',
+        )
+        warm_run = subprocess.run(
+            [KOVA, "run", str(args_proj), "--", "hello", "--daemon"],
+            cwd=self.root, env=daemon_env, text=True, capture_output=True, timeout=120,
+        )
+        self.assertEqual(warm_run.returncode, 7, warm_run.stdout + warm_run.stderr)
+        self.assertEqual(warm_run.stdout, "arg:hello\narg:--daemon\n")
+
+        # 5. kova test through daemon
+        test_file = self.root / "sample_test.kova"
+        test_file.write_text("@test\nfn test_daemon_math() {\n    assert(2 + 2 == 4)\n}\n")
+        warm_test = subprocess.run(
+            [KOVA, "test", str(test_file)], cwd=self.root, env=daemon_env, text=True, capture_output=True, timeout=120
+        )
+        self.assertEqual(warm_test.returncode, 0, warm_test.stdout + warm_test.stderr)
+
+        # 6. --daemon flag without KOVA_DAEMON=1 env
+        flag_check = subprocess.run(
+            [KOVA, "check", "--daemon", str(proj)], cwd=self.root, env=base_env, text=True, capture_output=True, timeout=60
+        )
+        self.assertEqual(flag_check.returncode, 0, flag_check.stdout + flag_check.stderr)
+
+        # Verify daemon served all 6 requests.
+        status = json.loads(
+            subprocess.run(
+                [KOVA, "daemon", "status", "--socket", str(sock), "--json"],
+                cwd=self.root, env=base_env, text=True, capture_output=True, timeout=15,
+            ).stdout
+        )
+        self.assertGreaterEqual(status["requests_served"], 6)
+
+    def test_cwd_and_env_isolation_across_projects(self):
+        sock = self._sock("iso.sock")
+        base_env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+
+        subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "60"],
+            cwd=self.root, env=base_env, check=True, capture_output=True, timeout=30,
+        )
+
+        proj_a = self._make_project(
+            "proj_a",
+            'import std.process.{env_get}\n'
+            'fn main() -> i64 {\n'
+            '    let v = env_get("KOVA_TEST_TAG") ?? { "unset" }\n'
+            '    println("A:" + v)\n'
+            '    return 11\n'
+            '}\n',
+        )
+        proj_b = self._make_project(
+            "proj_b",
+            'import std.process.{env_get}\n'
+            'fn main() -> i64 {\n'
+            '    let v = env_get("KOVA_TEST_TAG") ?? { "unset" }\n'
+            '    println("B:" + v)\n'
+            '    return 22\n'
+            '}\n',
+        )
+
+        env_a = dict(base_env, KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1", KOVA_TEST_TAG="alpha")
+        env_b = dict(base_env, KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1")
+
+        # Run relative "." in proj_a with KOVA_TEST_TAG=alpha
+        res_a = subprocess.run(
+            [KOVA, "run", "."], cwd=proj_a, env=env_a, text=True, capture_output=True, timeout=120
+        )
+        self.assertEqual(res_a.returncode, 11, res_a.stdout + res_a.stderr)
+        self.assertEqual(res_a.stdout, "A:alpha\n")
+
+        # Run relative "." in proj_b WITHOUT KOVA_TEST_TAG -> must see "unset", not "alpha"!
+        res_b = subprocess.run(
+            [KOVA, "run", "."], cwd=proj_b, env=env_b, text=True, capture_output=True, timeout=120
+        )
+        self.assertEqual(res_b.returncode, 22, res_b.stdout + res_b.stderr)
+        self.assertEqual(res_b.stdout, "B:unset\n")
+
+        # Relative build outputs stay inside their respective project CWDs.
+        b_a = subprocess.run(
+            [KOVA, "build", ".", "-o", "rel_out"], cwd=proj_a, env=env_a, text=True, capture_output=True, timeout=120
+        )
+        b_b = subprocess.run(
+            [KOVA, "build", ".", "-o", "rel_out"], cwd=proj_b, env=env_b, text=True, capture_output=True, timeout=120
+        )
+        self.assertEqual(b_a.returncode, 0, b_a.stdout + b_a.stderr)
+        self.assertEqual(b_b.returncode, 0, b_b.stdout + b_b.stderr)
+        self.assertTrue((proj_a / "rel_out").exists())
+        self.assertTrue((proj_b / "rel_out").exists())
+        self.assertEqual(subprocess.run([str(proj_a / "rel_out")], capture_output=True).returncode, 11)
+        self.assertEqual(subprocess.run([str(proj_b / "rel_out")], capture_output=True).returncode, 22)
+
+    def test_autospawn_and_fail_open_fallback(self):
+        sock = self._sock("auto.sock")
+        proj = self._make_project("auto_p", "fn main() -> i64 { return 0 }\n")
+        env = _clean_env(self.cache, KOVA_DAEMON="1", KOVA_DAEMON_SOCK=str(sock), KOVA_DAEMON_IDLE_SECS="30")
+
+        self.assertFalse(sock.exists())
+        res = subprocess.run(
+            [KOVA, "check", str(proj)], cwd=self.root, env=env, text=True, capture_output=True, timeout=60
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(sock.exists())
+
+        status = json.loads(
+            subprocess.run(
+                [KOVA, "daemon", "status", "--socket", str(sock), "--json"],
+                cwd=self.root, env=_clean_env(self.cache), text=True, capture_output=True, timeout=15,
+            ).stdout
+        )
+        self.assertTrue(status["running"])
+        self.assertGreaterEqual(status["requests_served"], 1)
+
+        # Uncreatable socket path: parent is a regular file.
+        blocker = self.root / "not_a_dir"
+        blocker.write_text("x")
+        bad_sock = blocker / "d.sock"
+        fail_open = subprocess.run(
+            [KOVA, "check", str(proj)],
+            cwd=self.root,
+            env=_clean_env(self.cache, KOVA_DAEMON="1", KOVA_DAEMON_SOCK=str(bad_sock)),
+            text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(fail_open.returncode, 0, fail_open.stdout + fail_open.stderr)
+
+        strict_fail = subprocess.run(
+            [KOVA, "check", str(proj)],
+            cwd=self.root,
+            env=_clean_env(self.cache, KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1", KOVA_DAEMON_SOCK=str(bad_sock)),
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(strict_fail.returncode, 0)
+        self.assertIn("daemon unavailable", strict_fail.stderr)
+
+    def test_idle_ttl_auto_exit(self):
+        sock = self._sock("idle.sock")
+        env = _clean_env(self.cache)
+        start = subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "2", "--json"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(start.returncode, 0, start.stdout + start.stderr)
+        info = json.loads(start.stdout)
+        self.assertTrue(info["running"])
+        self.assertEqual(info["idle_ttl_ms"], 2000)
+
+        # Wait past idle TTL; daemon should auto-exit and unlink its socket.
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and sock.exists():
+            time.sleep(0.2)
+        self.assertFalse(sock.exists(), "daemon socket should be unlinked after idle TTL")
+        status = json.loads(
+            subprocess.run(
+                [KOVA, "daemon", "status", "--socket", str(sock), "--json"],
+                cwd=self.root, env=env, text=True, capture_output=True, timeout=15,
+            ).stdout
+        )
+        self.assertFalse(status["running"])
+
+    def test_dev_session_registry_and_keepalive(self):
+        sock = self._sock("dev.sock")
+        env = _clean_env(self.cache)
+        subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "2"],
+            cwd=self.root, env=env, check=True, capture_output=True, timeout=30,
+        )
+
+        # Register via framed UDS protocol directly (as future `kova dev` will).
+        reg = _uds_rpc(
+            sock,
+            {
+                "op": "dev_register",
+                "protocol_version": 1,
+                "session_id": "dev-hot-1",
+                "workspace_root": str(self.root / "ws"),
+                "target": "ui_app",
+                "hotpatch_sock": str(self.root / "hp.sock"),
+                "watch_paths": ["src", "assets/theme.kova"],
+            },
+        )
+        self.assertTrue(reg["ok"], reg)
+        self.assertEqual(reg["session_id"], "dev-hot-1")
+        self.assertEqual(reg["active_sessions"], 1)
+
+        # Active dev session prevents idle auto-exit past 2s TTL.
+        time.sleep(2.4)
+        status = _uds_rpc(sock, {"op": "status", "protocol_version": 1})
+        self.assertTrue(status["running"])
+        self.assertEqual(len(status["sessions"]), 1)
+        sess = status["sessions"][0]
+        self.assertEqual(sess["session_id"], "dev-hot-1")
+        self.assertEqual(sess["workspace_root"], str(self.root / "ws"))
+        self.assertEqual(sess["target"], "ui_app")
+        self.assertEqual(sess["hotpatch_sock"], str(self.root / "hp.sock"))
+        self.assertEqual(sess["watch_paths"], ["src", "assets/theme.kova"])
+
+        # Unregister session cleanly.
+        unreg = _uds_rpc(
+            sock,
+            {"op": "dev_unregister", "protocol_version": 1, "session_id": "dev-hot-1"},
+        )
+        self.assertTrue(unreg["ok"])
+        self.assertTrue(unreg["removed"])
+        self.assertEqual(unreg["active_sessions"], 0)
+
+        status2 = _uds_rpc(sock, {"op": "status", "protocol_version": 1})
+        self.assertEqual(status2["sessions"], [])
+
+    def test_warm_daemon_latency_vs_cold(self):
+        sock = self._sock("bench.sock")
+        proj = self._make_project(
+            "bench_proj",
+            'import helper.{val}\nfn main() -> i64 { return val() }\n',
+            extra_mod='package helper\npub fn val() -> i64 { return 42 }\n',
+        )
+        out_bin = proj / "bench_bin"
+        cold_env = _clean_env(self.cache, KEEL_NOOP_FASTPATH="1", KEEL_CGU_CACHE="1")
+        daemon_env = dict(cold_env, KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1", KOVA_DAEMON_SOCK=str(sock))
+
+        subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "60"],
+            cwd=self.root, env=cold_env, check=True, capture_output=True, timeout=30,
+        )
+
+        # Warm up caches once before timing.
+        subprocess.run([KOVA, "check", str(proj)], cwd=self.root, env=cold_env, check=True, capture_output=True)
+        subprocess.run(
+            [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=cold_env, check=True, capture_output=True
+        )
+        subprocess.run(
+            [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=daemon_env, check=True, capture_output=True
+        )
+
+        def measure(fn, runs=5):
+            samples = []
+            for _ in range(runs):
+                t0 = time.perf_counter()
+                fn()
+                samples.append((time.perf_counter() - t0) * 1000.0)
+            return statistics.median(samples)
+
+        def uds_exec(argv):
+            env_pairs = [{"k": k, "v": v} for k, v in cold_env.items()]
+            resp = _uds_rpc(
+                sock,
+                {
+                    "op": "exec",
+                    "protocol_version": 1,
+                    "cwd": str(self.root),
+                    "argv": argv,
+                    "env": env_pairs,
+                },
+            )
+            self.assertTrue(resp["ok"], resp)
+            self.assertEqual(resp["exit_code"], 0, resp)
+            return resp
+
+        cold_check_ms = measure(
+            lambda: subprocess.run([KOVA, "check", str(proj)], cwd=self.root, env=cold_env, check=True, capture_output=True)
+        )
+        daemon_cli_check_ms = measure(
+            lambda: subprocess.run([KOVA, "check", str(proj)], cwd=self.root, env=daemon_env, check=True, capture_output=True)
+        )
+        daemon_uds_check_ms = measure(lambda: uds_exec(["kova", "check", str(proj)]))
+
+        cold_noop_ms = measure(
+            lambda: subprocess.run(
+                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=cold_env, check=True, capture_output=True
+            )
+        )
+        daemon_cli_noop_ms = measure(
+            lambda: subprocess.run(
+                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=daemon_env, check=True, capture_output=True
+            )
+        )
+        daemon_uds_noop_ms = measure(lambda: uds_exec(["kova", "build", str(proj), "-o", str(out_bin)]))
+
+        helper = proj / "src" / "helper.kova"
+        edit_counter = [100]
+
+        def bump_helper():
+            edit_counter[0] += 1
+            helper.write_text(f"package helper\npub fn val() -> i64 {{ return {edit_counter[0]} }}\n")
+
+        def run_cold_edit():
+            bump_helper()
+            subprocess.run(
+                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=cold_env, check=True, capture_output=True
+            )
+
+        def run_daemon_cli_edit():
+            bump_helper()
+            subprocess.run(
+                [KOVA, "build", str(proj), "-o", str(out_bin)], cwd=self.root, env=daemon_env, check=True, capture_output=True
+            )
+
+        def run_daemon_uds_edit():
+            bump_helper()
+            uds_exec(["kova", "build", str(proj), "-o", str(out_bin)])
+
+        cold_edit_ms = measure(run_cold_edit, runs=5)
+        daemon_cli_edit_ms = measure(run_daemon_cli_edit, runs=5)
+        daemon_uds_edit_ms = measure(run_daemon_uds_edit, runs=5)
+
+        print(
+            f"\n[bench] check:      cold={cold_check_ms:.1f}ms | KOVA_DAEMON=1={daemon_cli_check_ms:.1f}ms | UDS-RPC={daemon_uds_check_ms:.1f}ms"
+            f"\n[bench] build noop: cold={cold_noop_ms:.1f}ms | KOVA_DAEMON=1={daemon_cli_noop_ms:.1f}ms | UDS-RPC={daemon_uds_noop_ms:.1f}ms"
+            f"\n[bench] build edit: cold={cold_edit_ms:.1f}ms | KOVA_DAEMON=1={daemon_cli_edit_ms:.1f}ms | UDS-RPC={daemon_uds_edit_ms:.1f}ms"
+        )
+        # Direct UDS RPC must avoid dyld/startup overhead and beat cold CLI cleanly.
+        self.assertLess(daemon_uds_check_ms, cold_check_ms)
+        self.assertLess(daemon_uds_noop_ms, cold_noop_ms)
+        self.assertLess(daemon_uds_edit_ms, cold_edit_ms)
+
+    def test_default_socket_path_scoped_by_compiler_digest(self):
+        env = _clean_env(self.cache)
+        started = subprocess.run(
+            [KOVA, "daemon", "start", "--idle-secs", "30", "--json"],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        info = json.loads(started.stdout)
+        sock_path = Path(info["socket"])
+        self._sockets.append(sock_path)
+        short_digest = info["compiler_digest"][:16]
+        self.assertEqual(sock_path.resolve(), (self.cache / "daemon" / f"kova-{short_digest}.sock").resolve())
+        self.assertTrue(sock_path.exists())
+        stopped = subprocess.run(
+            [KOVA, "daemon", "stop", "--json"], cwd=self.root, env=env, text=True, capture_output=True, timeout=15
+        )
+        self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+        self.assertFalse(sock_path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
