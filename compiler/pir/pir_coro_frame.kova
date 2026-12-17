@@ -1,0 +1,912 @@
+//! Backend-agnostic M23 Coroutine Frame Layout, ABI Constants, and Suspend Analysis.
+//! Builds `@repr(.c)` coroutine frame structs starting with the frozen 48-byte
+//! `KeelCoroFrameHeader` (`+0: resume_fn`, `+8: destroy_fn`, `+16: async_hdr{parent, fn_name,
+//! suspend_point, frame_size}`, `+40: state`, `+44: flags`), followed by `out_ptr`,
+//! `cleanup_mask`, parameters, promoted locals, live-across-suspend SSA spills, and child
+//! result scratch slots.
+
+package stage1.pir.pir_coro_frame
+
+import stage1.pir.cbpir_format.{
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_EXTERN, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_NO_SUSPEND, CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_NONE,
+    CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ALLOCA, CBPIR_OP_BRANCH, CBPIR_OP_CALL,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CATCH, CBPIR_OP_CONST, CBPIR_OP_DEFER,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_FIELD, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR,
+    CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_MATCH, CBPIR_OP_NOP,
+    CBPIR_OP_ORELSE, CBPIR_OP_PARAM, CBPIR_OP_PHI, CBPIR_OP_RETURN,
+    CBPIR_OP_SELECT_WAIT, CBPIR_OP_STORE, CBPIR_OP_SUSPEND_CHUNK,
+    CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_TRY, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
+    CBPIR_OP_WITH_CTX, CBPIR_OP_WITH_EXPR, CBPIR_OP_WITH_MEM,
+    CBPIR_TYF_STRUCT_C, CBPIR_TY_BOOL, CBPIR_TY_I32, CBPIR_TY_I64,
+    CBPIR_TY_PTR, CBPIR_TY_PTR_MUT, CBPIR_TY_STRUCT, CBPIR_TY_U32, CBPIR_TY_U64,
+    CBPIR_TY_U8, CBPIR_TY_VOID, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_VALUE,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod, CbpirType,
+}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.fmt.{fmt_i64, fmt_u64}
+
+// ---------------------------------------------------------------------------
+// Frozen M23 Stackless ABI Constants (Blueprint §1.1–1.4)
+// ---------------------------------------------------------------------------
+pub const KEEL_POLL_READY: i64 = 0
+pub const KEEL_POLL_PENDING: i64 = 1
+pub const KEEL_POLL_TAILCALL: i64 = 2
+
+pub const KEEL_CORO_HDR_HEAP_FALLBACK: u64 = 1
+pub const KEEL_CORO_HDR_HAS_DEFER: u64 = 2
+pub const KEEL_CORO_HDR_PINNED: u64 = 4
+pub const KEEL_CORO_HDR_CANCELLING: u64 = 8
+pub const KEEL_CORO_HDR_COMPLETED: u64 = 16
+
+pub const KEEL_CORO_STATE_DONE: u64 = 0xffffffff
+
+// Exact @repr(.c) field indices in every lowered coroutine frame struct:
+//   0: resume_fn    (*mut void, +0)
+//   1: destroy_fn   (*mut void, +8)
+//   2: parent       (*mut void, +16 == &async_hdr)
+//   3: fn_name      (*const u8, +24)
+//   4: suspend_pt   (u32,       +32)
+//   5: frame_size   (u32,       +36)
+//   6: state        (u32,       +40)
+//   7: flags        (u32,       +44)
+//   8: out_ptr      (*mut void, +48)
+//   9: cleanup_mask (u64,       +56)
+pub const CORO_HDR_RESUME_FN: u32 = 0
+pub const CORO_HDR_DESTROY_FN: u32 = 1
+pub const CORO_HDR_PARENT: u32 = 2
+pub const CORO_HDR_FN_NAME: u32 = 3
+pub const CORO_HDR_SUSPEND_PT: u32 = 4
+pub const CORO_HDR_FRAME_SIZE: u32 = 5
+pub const CORO_HDR_STATE: u32 = 6
+pub const CORO_HDR_FLAGS: u32 = 7
+pub const CORO_FLD_OUT_PTR: u32 = 8
+pub const CORO_FLD_CLEANUP_MASK: u32 = 9
+pub const CORO_FLD_FIRST_PAYLOAD: u32 = 10
+
+// Exact @repr(.c) field indices in KeelTaskCtxHead (prefix of keel_task_ctx_t):
+//   0: active_frame (*mut void, +0)
+//   1: frame_head   (*mut void, +8)
+pub const CTX_FLD_ACTIVE_FRAME: u32 = 0
+pub const CTX_FLD_FRAME_HEAD: u32 = 1
+
+pub const CORO_CLEANUP_DEFER: u32 = 0
+pub const CORO_CLEANUP_MEM_POP: u32 = 1
+pub const CORO_CLEANUP_CTX_POP: u32 = 2
+
+pub const CORO_SLOT_PARAM: u32 = 1
+pub const CORO_SLOT_LOCAL: u32 = 2
+pub const CORO_SLOT_SPILL: u32 = 3
+pub const CORO_SLOT_CHILD_OUT: u32 = 4
+pub const CORO_SLOT_LOOP_END: u32 = 5
+pub const CORO_SLOT_TEMP: u32 = 6
+
+pub fn cf_u32(v: i64) -> u32 {
+    return builtin.truncate[u32](builtin.bitcast[u64](v))
+}
+
+pub fn cf_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+pub fn cf_starts_with(text: String, prefix: String) -> bool {
+    let tb = text.as_bytes()
+    let pb = prefix.as_bytes()
+    if tb.len() < pb.len() { return false }
+    for i in 0..pb.len() {
+        if tb[i] != pb[i] { return false }
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Interned M23 ABI Types in CbpirInternPool
+// ---------------------------------------------------------------------------
+pub struct CoroAbiTypes {
+    pub t_void: u32,
+    pub t_bool: u32,
+    pub t_u8: u32,
+    pub t_u32: u32,
+    pub t_i32: u32,
+    pub t_u64: u32,
+    pub t_i64: u32,
+    pub t_ptr_void: u32,
+    pub t_ptr_u8: u32,
+    pub t_ptr_u32: u32,
+    pub t_ptr_u64: u32,
+    pub t_ptr_ptr_void: u32,
+    pub t_ctx_head: u32,
+    pub t_ptr_ctx_head: u32,
+}
+
+fn coro_prim_row(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+pub fn coro_intern_ptr_mut(pool: CbpirInternPool, elem_tid: u32) -> Result[u32, String] {
+    let key = "$coro.ptr_mut." + fmt_u64(builtin.to[u64](elem_tid))
+    return pool.intern_type(key, CbpirType {
+        kind: CBPIR_TY_PTR_MUT, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: elem_tid, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    })
+}
+
+pub fn coro_intern_ptr_const(pool: CbpirInternPool, elem_tid: u32) -> Result[u32, String] {
+    let key = "$coro.ptr_const." + fmt_u64(builtin.to[u64](elem_tid))
+    return pool.intern_type(key, CbpirType {
+        kind: CBPIR_TY_PTR, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: elem_tid, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    })
+}
+
+pub fn coro_intern_abi_types(pool: CbpirInternPool) -> Result[CoroAbiTypes, String] {
+    let t_void = try pool.intern_type("$coro.void", coro_prim_row(CBPIR_TY_VOID))
+    let t_bool = try pool.intern_type("$coro.bool", coro_prim_row(CBPIR_TY_BOOL))
+    let t_u8 = try pool.intern_type("$coro.u8", coro_prim_row(CBPIR_TY_U8))
+    let t_u32 = try pool.intern_type("$coro.u32", coro_prim_row(CBPIR_TY_U32))
+    let t_i32 = try pool.intern_type("$coro.i32", coro_prim_row(CBPIR_TY_I32))
+    let t_u64 = try pool.intern_type("$coro.u64", coro_prim_row(CBPIR_TY_U64))
+    let t_i64 = try pool.intern_type("$coro.i64", coro_prim_row(CBPIR_TY_I64))
+    let t_ptr_void = try coro_intern_ptr_mut(pool, t_void)
+    let t_ptr_u8 = try coro_intern_ptr_const(pool, t_u8)
+    let t_ptr_u32 = try coro_intern_ptr_mut(pool, t_u32)
+    let t_ptr_u64 = try coro_intern_ptr_mut(pool, t_u64)
+    let t_ptr_ptr_void = try coro_intern_ptr_mut(pool, t_ptr_void)
+
+    // @repr(.c) struct KeelTaskCtxHead { active_frame: *mut void, frame_head: *mut void }
+    let ctx_name = try pool.intern_sym("$KeelTaskCtxHead")
+    let f_active = try pool.intern_sym("active_frame")
+    let f_head = try pool.intern_sym("frame_head")
+    let fstart = cf_u32(pool.fields.len())
+    pool.fields.try_push(CbpirField { name_sym: f_active, type_id: t_ptr_void, align: 8, flags: 0 }) catch {
+        return Err("pir_coro_frame: oom ctx fields")
+    }
+    pool.fields.try_push(CbpirField { name_sym: f_head, type_id: t_ptr_void, align: 8, flags: 0 }) catch {
+        return Err("pir_coro_frame: oom ctx fields")
+    }
+    let t_ctx_head = try pool.intern_type("$coro.KeelTaskCtxHead", CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: CBPIR_TYF_STRUCT_C, tag_bits: 0, align: 8,
+        name_sym: ctx_name, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: fstart, extra_len: 2,
+    })
+    let t_ptr_ctx_head = try coro_intern_ptr_mut(pool, t_ctx_head)
+
+    return Ok(CoroAbiTypes {
+        t_void: t_void, t_bool: t_bool, t_u8: t_u8, t_u32: t_u32, t_i32: t_i32,
+        t_u64: t_u64, t_i64: t_i64, t_ptr_void: t_ptr_void, t_ptr_u8: t_ptr_u8,
+        t_ptr_u32: t_ptr_u32, t_ptr_u64: t_ptr_u64, t_ptr_ptr_void: t_ptr_ptr_void,
+        t_ctx_head: t_ctx_head, t_ptr_ctx_head: t_ptr_ctx_head,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Runtime Suspend-Primitive Map (Blueprint §2 Track 2)
+// ---------------------------------------------------------------------------
+pub fn coro_runtime_sl_init_name(name: String) -> String {
+    if !cf_starts_with(name, "keel_") { return "" }
+    if name == "keel_coro_yield" { return "keel_sl_yield_init" }
+    if name == "keel_io_reactor_sleep_ns" || name == "keel_reactor_sleep_ns" { return "keel_sl_reactor_sleep_init" }
+    if name == "keel_io_reactor_wait_fd" || name == "keel_reactor_wait_fd" { return "keel_sl_reactor_wait_fd_init" }
+    if name == "keel_sync_chan_recv" || name == "keel_vthread_chan_recv" { return "keel_sl_chan_recv_init" }
+    if name == "keel_sync_chan_send" || name == "keel_vthread_chan_send" { return "keel_sl_chan_send_init" }
+    if name == "keel_sync_chan_reserve" { return "keel_sl_chan_reserve_init" }
+    if name == "keel_wasm_require_chunk" { return "keel_sl_wasm_chunk_init" }
+    if name == "keel_tcp_accept" { return "keel_sl_tcp_accept_init" }
+    if name == "keel_tcp_connect_loopback" { return "keel_sl_tcp_connect_loopback_init" }
+    if name == "keel_tcp_connect_addr" { return "keel_sl_tcp_connect_addr_init" }
+    if name == "keel_tcp_send_bytes" { return "keel_sl_tcp_send_bytes_init" }
+    if name == "keel_tcp_send_str" { return "keel_sl_tcp_send_str_init" }
+    if name == "keel_tcp_recv_bytes" { return "keel_sl_tcp_recv_bytes_init" }
+    if name == "keel_tcp_recv_str" { return "keel_sl_tcp_recv_str_init" }
+    if name == "keel_comutex_lock" { return "keel_sl_comutex_lock_init" }
+    if name == "keel_semaphore_acquire_wait" || name == "keel_sync_sem_acquire" { return "keel_sl_semaphore_acquire_init" }
+    if name == "keel_mutex_lock" || name == "keel_sync_mutex_lock" { return "keel_sl_mutex_lock_init" }
+    if name == "keel_rwlock_read_lock" { return "keel_sl_rwlock_read_lock_init" }
+    if name == "keel_rwlock_write_lock" { return "keel_sl_rwlock_write_lock_init" }
+    if name == "keel_upgradable_rwlock_read_wait" { return "keel_sl_upgradable_rwlock_read_init" }
+    if name == "keel_upgradable_rwlock_write_wait" { return "keel_sl_upgradable_rwlock_write_init" }
+    if name == "keel_upgradable_rwlock_upgradable_wait" { return "keel_sl_upgradable_rwlock_upgradable_init" }
+    if name == "keel_upgradable_rwlock_upgrade_wait" { return "keel_sl_upgradable_rwlock_upgrade_init" }
+    if name == "keel_completion_wait" || name == "keel_sync_completion_wait" { return "keel_sl_completion_wait_init" }
+    if name == "keel_shutdown_wait" { return "keel_sl_shutdown_wait_init" }
+    if name == "keel_once_call" { return "keel_sl_once_call_init" }
+    if name == "keel_once_map_get_wait" { return "keel_sl_once_map_get_init" }
+    if name == "keel_singleflight_do" || name == "keel_singleflight_do_wait" { return "keel_sl_singleflight_do_init" }
+    if name == "keel_oneshot_i64_recv_wait" { return "keel_sl_oneshot_recv_init" }
+    if name == "keel_watch_i64_changed_wait" { return "keel_sl_watch_changed_init" }
+    if name == "keel_broadcast_i64_recv_wait" { return "keel_sl_broadcast_recv_init" }
+    if name == "keel_mpmc_chan_reserve_wait" { return "keel_sl_mpmc_chan_reserve_init" }
+    if name == "keel_mpmc_chan_send_wait" { return "keel_sl_mpmc_chan_send_init" }
+    if name == "keel_mpmc_chan_recv_wait" { return "keel_sl_mpmc_chan_recv_init" }
+    if name == "keel_select_wait" || name == "keel_abi_select_wait" || name == "keel_abi_select_wait_fair" ||
+       name == "keel_abi_select_wait_inline" || name == "keel_abi_select_wait_inline_ex" ||
+       name == "keel_vthread_select" {
+        return "keel_sl_select_wait_init"
+    }
+    if name == "keel_vthread_join" || name == "keel_vthread_join_cleanup" { return "keel_sl_vthread_join_init" }
+    if name == "keel_vscope_join" || name == "keel_vthread_scope_join" || name == "keel_task_scope_join_all" {
+        return "keel_sl_vscope_join_init"
+    }
+    if name == "keel_vsupervisor_drain" || name == "keel_supervisor_shutdown_and_drain" {
+        return "keel_sl_vsupervisor_drain_init"
+    }
+    if name == "keel_ffi_offload_blocking" || name == "keel_vthread_offload_cpu" {
+        return "keel_sl_io_offload_init"
+    }
+    if cf_starts_with(name, "keel_http_") && (name == "keel_http_read_request" || name == "keel_http_write_response") {
+        return "keel_sl_" + name + "_init"
+    }
+    return ""
+}
+
+pub fn coro_suspend_opcode_init_name(op: u16) -> String {
+    if op == CBPIR_OP_SUSPEND_YIELD { return "keel_sl_yield_init" }
+    if op == CBPIR_OP_SUSPEND_SLEEP { return "keel_sl_reactor_sleep_init" }
+    if op == CBPIR_OP_SUSPEND_RECV { return "keel_sl_chan_recv_init" }
+    if op == CBPIR_OP_SUSPEND_SEND { return "keel_sl_chan_send_init" }
+    if op == CBPIR_OP_SUSPEND_CHUNK { return "keel_sl_wasm_chunk_init" }
+    if op == CBPIR_OP_SELECT_WAIT { return "keel_sl_select_wait_init" }
+    return ""
+}
+
+pub fn coro_inst_is_suspend_point(pool: CbpirInternPool, ins: CbpirInst, may_suspend_set: DomainVec[bool]) -> bool {
+    let op = ins.opcode
+    if op == CBPIR_OP_SUSPEND_YIELD || op == CBPIR_OP_SUSPEND_SLEEP ||
+       op == CBPIR_OP_SUSPEND_RECV || op == CBPIR_OP_SUSPEND_SEND ||
+       op == CBPIR_OP_SUSPEND_CHUNK || op == CBPIR_OP_SELECT_WAIT {
+        return true
+    }
+    if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED {
+        if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+            let sname = pool.sym_str(ins.op2)
+            return coro_runtime_sl_init_name(sname) != ""
+        }
+        let cid = cf_i64(ins.op2)
+        if cid >= 0 && cid < may_suspend_set.len() && may_suspend_set.index_get(cid) {
+            return true
+        }
+        if cid >= 0 && cid < pool.funcs.len() {
+            let cf = pool.funcs.index_get(cid)
+            if (cf.flags & CBPIR_FN_MAY_SUSPEND) != 0 { return true }
+            let cname = pool.sym_str(cf.name_sym)
+            if coro_runtime_sl_init_name(cname) != "" { return true }
+            let lname = pool.sym_str(cf.link_sym)
+            if coro_runtime_sl_init_name(lname) != "" { return true }
+        }
+        return false
+    }
+    if op == CBPIR_OP_DYN_CALL || op == CBPIR_OP_INVOKE {
+        return (ins.flags & CBPIR_IF_DYN_SYNC) == 0
+    }
+    return false
+}
+
+// ---------------------------------------------------------------------------
+// Frame Layout & Cleanup Plan for a Single `may_suspend` Pod
+// ---------------------------------------------------------------------------
+pub struct CoroFrameSlot {
+    pub field_idx: u32,
+    pub name_sym: u32,
+    pub type_id: u32,
+    pub ptr_type_id: u32,
+    pub kind: u32,
+    pub orig_inst: u32,
+}
+
+pub struct CoroCleanupSite {
+    pub bit_idx: u32,
+    pub kind: u32,
+    pub blk_local: u32,
+    pub orig_inst: u32,
+}
+
+pub struct PirCoroPlan {
+    pub fn_id: u32,
+    pub pod_idx: u32,
+    pub is_raw_ssa: bool,
+    pub frame_type_id: u32,
+    pub frame_ptr_type_id: u32,
+    pub ret_type_id: u32,
+    pub ret_ptr_type_id: u32,
+    pub slots: DomainVec[CoroFrameSlot],
+    pub param_field_ids: DomainVec[u32],
+    pub local_slot_by_sym: DomainMap[u32, u32],
+    pub inst_slot_by_local: DomainVec[u32],
+    pub inst_child_slot: DomainVec[u32],
+    pub inst_loop_end_slot: DomainVec[u32],
+    pub cleanups: DomainVec[CoroCleanupSite],
+    pub inst_cleanup_idx: DomainVec[u32],
+}
+
+impl PirCoroPlan {
+    pub fn destroy(self) {
+        self.slots.drop()
+        self.param_field_ids.drop()
+        self.local_slot_by_sym.drop()
+        self.inst_slot_by_local.drop()
+        self.inst_child_slot.drop()
+        self.inst_loop_end_slot.drop()
+        self.cleanups.drop()
+        self.inst_cleanup_idx.drop()
+    }
+
+    pub fn slot_at(self, field_idx: u32) -> CoroFrameSlot {
+        let idx = cf_i64(field_idx) - cf_i64(CORO_FLD_FIRST_PAYLOAD)
+        return self.slots.index_get(idx)
+    }
+}
+
+fn is_void_type(pool: CbpirInternPool, tid: u32) -> bool {
+    if tid == CBPIR_NONE { return true }
+    let i = cf_i64(tid)
+    if i < 0 || i >= pool.types.len() { return true }
+    return pool.types.index_get(i).kind == CBPIR_TY_VOID
+}
+
+fn non_void_type(pool: CbpirInternPool, abi: CoroAbiTypes, tid: u32) -> u32 {
+    if is_void_type(pool, tid) { return abi.t_i64 }
+    return tid
+}
+
+fn add_payload_slot(pool: CbpirInternPool, slots: DomainVec[CoroFrameSlot],
+                    field_rows: DomainVec[CbpirField], name: String,
+                    name_sym: u32, type_id: u32, kind: u32, orig_inst: u32) -> Result[u32, String] {
+    let fidx = cf_u32(cf_i64(CORO_FLD_FIRST_PAYLOAD) + slots.len())
+    let fsym = try pool.intern_sym(name)
+    let pty = try coro_intern_ptr_mut(pool, type_id)
+    field_rows.try_push(CbpirField { name_sym: fsym, type_id: type_id, align: 0, flags: 0 }) catch {
+        return Err("pir_coro_frame: oom payload field")
+    }
+    slots.try_push(CoroFrameSlot {
+        field_idx: fidx,
+        name_sym: name_sym,
+        type_id: type_id,
+        ptr_type_id: pty,
+        kind: kind,
+        orig_inst: orig_inst,
+    }) catch {
+        return Err("pir_coro_frame: oom payload slot")
+    }
+    return Ok(fidx)
+}
+
+// Analyze a pod and materialize its `@repr(.c)` `F$Frame` struct in `pool`.
+// Promotes all parameters, locals (including address-taken locals), control-flow temp
+// results, loop bounds, child-call output slots, and cross-suspend SSA values into
+// fixed-offset fields inside `F$Frame`.
+pub fn coro_build_plan(pool: CbpirInternPool, abi: CoroAbiTypes,
+                       fn_id: u32, pod_idx: u32,
+                       may_suspend_set: DomainVec[bool]) -> Result[PirCoroPlan, String] {
+    let fd = pool.funcs.index_get(cf_i64(fn_id))
+    let pod = pool.pods.index_get(cf_i64(pod_idx))
+    let fn_name = pool.sym_str(fd.name_sym)
+    let insts_start = cf_i64(pod.insts_start)
+    let insts_len = cf_i64(pod.insts_len)
+
+    let mut has_cfg_ops = false
+    let mut has_param_op = false
+    let mut has_struct_ops = false
+    for i in 0..insts_len {
+        let ins = pool.insts.index_get(insts_start + i)
+        if ins.opcode == CBPIR_OP_PHI || ins.opcode == CBPIR_OP_JUMP { has_cfg_ops = true }
+        else if ins.opcode == CBPIR_OP_PARAM { has_param_op = true }
+        else if ins.opcode == CBPIR_OP_LET { has_struct_ops = true }
+    }
+    let is_raw_ssa = has_cfg_ops || (has_param_op && !has_struct_ops)
+
+    let slots = DomainVec[CoroFrameSlot].with_capacity(16)
+    let field_rows = DomainVec[CbpirField].with_capacity(26)
+    defer field_rows.drop()
+    let param_field_ids = DomainVec[u32].with_capacity(cf_i64(fd.params_len) + 1)
+    let local_slot_by_sym = DomainMap[u32, u32].with_capacity(16)
+    let mut inst_slot_by_local = DomainVec[u32].with_capacity(insts_len + 1)
+    let mut inst_child_slot = DomainVec[u32].with_capacity(insts_len + 1)
+    let mut inst_loop_end_slot = DomainVec[u32].with_capacity(insts_len + 1)
+    let cleanups = DomainVec[CoroCleanupSite].with_capacity(4)
+    let mut inst_cleanup_idx = DomainVec[u32].with_capacity(insts_len + 1)
+
+    for _ in 0..insts_len {
+        inst_slot_by_local.push(CBPIR_NONE)
+        inst_child_slot.push(CBPIR_NONE)
+        inst_loop_end_slot.push(CBPIR_NONE)
+        inst_cleanup_idx.push(CBPIR_NONE)
+    }
+
+    // 1. Frozen 48-byte KeelCoroFrameHeader (fields 0..7) + out_ptr (8) + cleanup_mask (9).
+    let hdr_names: [10]String = [
+        "resume_fn", "destroy_fn", "parent", "fn_name",
+        "suspend_pt", "frame_size", "state", "flags",
+        "out_ptr", "cleanup_mask",
+    ]
+    let hdr_types: [10]u32 = [
+        abi.t_ptr_void, abi.t_ptr_void, abi.t_ptr_void, abi.t_ptr_u8,
+        abi.t_u32, abi.t_u32, abi.t_u32, abi.t_u32,
+        abi.t_ptr_void, abi.t_u64,
+    ]
+    let hdr_aligns: [10]u32 = [8, 8, 8, 8, 4, 4, 4, 4, 8, 8]
+    for hi in 0..10 {
+        let hsym = try pool.intern_sym(hdr_names[hi])
+        field_rows.try_push(CbpirField {
+            name_sym: hsym, type_id: hdr_types[hi], align: hdr_aligns[hi], flags: 0,
+        }) catch { return Err("pir_coro_frame: oom header fields") }
+    }
+
+    // 2. Parameters -> frame payload slots (so params survive across every suspension point).
+    let pstart = cf_i64(fd.params_start)
+    let plen = cf_i64(fd.params_len)
+    for pi in 0..plen {
+        let pm = pool.fields.index_get(pstart + pi)
+        if is_void_type(pool, pm.type_id) {
+            param_field_ids.push(CBPIR_NONE)
+            continue
+        }
+        let fidx = try add_payload_slot(
+            pool, slots, field_rows, "$p" + fmt_i64(pi),
+            pm.name_sym, pm.type_id, CORO_SLOT_PARAM, CBPIR_NONE,
+        )
+        param_field_ids.push(fidx)
+        if pm.name_sym != CBPIR_NONE {
+            let _ = local_slot_by_sym.insert(pm.name_sym, fidx)
+        }
+    }
+
+    // 3. Scan pod instructions for promoted locals, loop vars, control-flow results,
+    //    suspend child-out slots, SSA spills, and cleanup scopes.
+    let mut next_slot_seq: i64 = 0
+    for i in 0..insts_len {
+        let ins = pool.insts.index_get(insts_start + i)
+        let op = ins.opcode
+        let i_u32 = cf_u32(i)
+
+        if op == CBPIR_OP_LET {
+            let lname = pool.sym_str(ins.op0)
+            if lname != "_" {
+                let mut ltid = ins.op2
+                if ltid == CBPIR_NONE && ins.op1 != CBPIR_NONE && cf_i64(ins.op1) < insts_len {
+                    ltid = pool.insts.index_get(insts_start + cf_i64(ins.op1)).type_id
+                }
+                if !is_void_type(pool, ltid) {
+                    let existing = local_slot_by_sym.get(ins.op0)
+                    if let Some(ef) = existing {
+                        inst_slot_by_local.index_set(i, ef)
+                    } else {
+                        let fidx = try add_payload_slot(
+                            pool, slots, field_rows, "$loc_" + fmt_i64(next_slot_seq),
+                            ins.op0, ltid, CORO_SLOT_LOCAL, i_u32,
+                        )
+                        next_slot_seq += 1
+                        let _ = local_slot_by_sym.insert(ins.op0, fidx)
+                        inst_slot_by_local.index_set(i, fidx)
+                    }
+                }
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_FOR {
+            // Allocate slots for induction variable & loop end bound in frame so loop survives suspend!
+            let es = cf_i64(ins.op0)
+            let elen = cf_i64(ins.op1)
+            let mut k: i64 = 0
+            let mut bind_sym: u32 = CBPIR_NONE
+            let mut bind_tid: u32 = abi.t_i64
+            while k + 1 < elen {
+                let tag = pool.extra_u32.index_get(es + k)
+                let pay = pool.extra_u32.index_get(es + k + 1)
+                if tag == CBPIR_XTAG_BINDING && k + 2 < elen {
+                    bind_sym = pay
+                    let bt = pool.extra_u32.index_get(es + k + 2)
+                    if !is_void_type(pool, bt) { bind_tid = bt }
+                    k += 3
+                } else {
+                    k += 2
+                }
+            }
+            let idx_f = try add_payload_slot(
+                pool, slots, field_rows, "$for_i_" + fmt_i64(next_slot_seq),
+                bind_sym, bind_tid, CORO_SLOT_LOCAL, i_u32,
+            )
+            next_slot_seq += 1
+            let end_f = try add_payload_slot(
+                pool, slots, field_rows, "$for_e_" + fmt_i64(next_slot_seq),
+                CBPIR_NONE, bind_tid, CORO_SLOT_LOOP_END, i_u32,
+            )
+            next_slot_seq += 1
+            inst_slot_by_local.index_set(i, idx_f)
+            inst_loop_end_slot.index_set(i, end_f)
+            if bind_sym != CBPIR_NONE {
+                let _ = local_slot_by_sym.insert(bind_sym, idx_f)
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_DEFER {
+            if cleanups.len() < 64 {
+                let bit = cf_u32(cleanups.len())
+                cleanups.push(CoroCleanupSite {
+                    bit_idx: bit, kind: CORO_CLEANUP_DEFER, blk_local: ins.op0, orig_inst: i_u32,
+                })
+                inst_cleanup_idx.index_set(i, bit)
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_WITH_MEM || op == CBPIR_OP_WITH_CTX {
+            if cleanups.len() < 64 {
+                let bit = cf_u32(cleanups.len())
+                let ckind = if op == CBPIR_OP_WITH_MEM { CORO_CLEANUP_MEM_POP } else { CORO_CLEANUP_CTX_POP }
+                cleanups.push(CoroCleanupSite {
+                    bit_idx: bit, kind: ckind, blk_local: CBPIR_NONE, orig_inst: i_u32,
+                })
+                inst_cleanup_idx.index_set(i, bit)
+            }
+        }
+
+        if coro_inst_is_suspend_point(pool, ins, may_suspend_set) {
+            if !is_void_type(pool, ins.type_id) {
+                let cf = try add_payload_slot(
+                    pool, slots, field_rows, "$cout_" + fmt_i64(next_slot_seq),
+                    CBPIR_NONE, ins.type_id, CORO_SLOT_CHILD_OUT, i_u32,
+                )
+                next_slot_seq += 1
+                inst_child_slot.index_set(i, cf)
+                inst_slot_by_local.index_set(i, cf)
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_IF_EXPR || op == CBPIR_OP_MATCH || op == CBPIR_OP_TRY ||
+           op == CBPIR_OP_ORELSE || op == CBPIR_OP_CATCH || op == CBPIR_OP_WITH_EXPR {
+            if !is_void_type(pool, ins.type_id) {
+                let tf = try add_payload_slot(
+                    pool, slots, field_rows, "$tmp_" + fmt_i64(next_slot_seq),
+                    CBPIR_NONE, ins.type_id, CORO_SLOT_TEMP, i_u32,
+                )
+                next_slot_seq += 1
+                inst_slot_by_local.index_set(i, tf)
+            }
+            continue
+        }
+
+        if op == CBPIR_OP_ALLOCA {
+            let mut etid = ins.type_id
+            if etid != CBPIR_NONE && cf_i64(etid) < pool.types.len() {
+                let pt = pool.types.index_get(cf_i64(etid))
+                if (pt.kind == CBPIR_TY_PTR || pt.kind == CBPIR_TY_PTR_MUT) && pt.first != CBPIR_NONE {
+                    etid = pt.first
+                }
+            }
+            let sf = try add_payload_slot(
+                pool, slots, field_rows, "$alloca_" + fmt_i64(next_slot_seq),
+                CBPIR_NONE, non_void_type(pool, abi, etid), CORO_SLOT_LOCAL, i_u32,
+            )
+            next_slot_seq += 1
+            inst_slot_by_local.index_set(i, sf)
+            continue
+        }
+
+        // Allocate a frame spill slot for value-producing SSA instructions (except trivial
+        // constants/local reads) so any value live across a suspension point survives resume
+        // in both raw SSA CFG pods and structured pods.
+        if ins.result_id != CBPIR_NONE && !is_void_type(pool, ins.type_id) &&
+           op != CBPIR_OP_CONST && op != CBPIR_OP_VAR && op != CBPIR_OP_VOID_VAL &&
+           op != CBPIR_OP_NOP && op != CBPIR_OP_PARAM {
+            let sf = try add_payload_slot(
+                pool, slots, field_rows, "$ssa_" + fmt_i64(next_slot_seq),
+                CBPIR_NONE, ins.type_id, CORO_SLOT_SPILL, i_u32,
+            )
+            next_slot_seq += 1
+            inst_slot_by_local.index_set(i, sf)
+        }
+    }
+
+    // 4. Materialize `@repr(.c)` `F$Frame` struct type in pool.fields & pool.types.
+    let fstart = cf_u32(pool.fields.len())
+    for fi in 0..field_rows.len() {
+        pool.fields.try_push(field_rows.index_get(fi)) catch {
+            return Err("pir_coro_frame: oom commit frame fields")
+        }
+    }
+    let frame_name = fn_name + "$Frame"
+    let frame_name_sym = try pool.intern_sym(frame_name)
+    let frame_tid = try pool.intern_type("$coro.frame." + fmt_u64(builtin.to[u64](fn_id)) + "." + frame_name, CbpirType {
+        kind: CBPIR_TY_STRUCT,
+        flags: CBPIR_TYF_STRUCT_C,
+        tag_bits: 0,
+        align: 16,
+        name_sym: frame_name_sym,
+        pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE,
+        second: CBPIR_NONE,
+        extra_start: fstart,
+        extra_len: cf_u32(field_rows.len()),
+    })
+    let frame_ptr_tid = try coro_intern_ptr_mut(pool, frame_tid)
+    let ret_ptr_tid = if is_void_type(pool, fd.ret_type) {
+        abi.t_ptr_void
+    } else {
+        try coro_intern_ptr_mut(pool, fd.ret_type)
+    }
+
+    return Ok(PirCoroPlan {
+        fn_id: fn_id,
+        pod_idx: pod_idx,
+        is_raw_ssa: is_raw_ssa,
+        frame_type_id: frame_tid,
+        frame_ptr_type_id: frame_ptr_tid,
+        ret_type_id: fd.ret_type,
+        ret_ptr_type_id: ret_ptr_tid,
+        slots: slots,
+        param_field_ids: param_field_ids,
+        local_slot_by_sym: local_slot_by_sym,
+        inst_slot_by_local: inst_slot_by_local,
+        inst_child_slot: inst_child_slot,
+        inst_loop_end_slot: inst_loop_end_slot,
+        cleanups: cleanups,
+        inst_cleanup_idx: inst_cleanup_idx,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shared Runtime Extern Declarations & Flat Raw-SSA CFG Pod Builder
+// ---------------------------------------------------------------------------
+pub struct CoroRtFns {
+    pub fn_frame_alloc: u32,
+    pub fn_frame_free: u32,
+    pub fn_ctx_create: u32,
+    pub fn_ctx_free: u32,
+    pub fn_block_on: u32,
+    pub fn_cleanup_claim: u32,
+    pub fn_cleanup_finish: u32,
+    pub fn_cleanup_enter: u32,
+    pub fn_cleanup_leave: u32,
+    pub fn_mem_pop: u32,
+    pub fn_ctx_pop: u32,
+    pub fn_coro_step: u32,
+    pub fn_coro_destroy: u32,
+    pub fn_spawn_sl: u32,
+    pub fn_vscope_spawn_sl: u32,
+    pub rt_init_by_name: DomainMap[String, u32],
+}
+
+impl CoroRtFns {
+    pub fn destroy(self) { self.rt_init_by_name.drop() }
+}
+
+pub fn coro_declare_extern(pool: CbpirInternPool, name: String,
+                           param_types: DomainVec[u32], ret_type: u32) -> Result[u32, String] {
+    for i in 0..pool.funcs.len() {
+        let f = pool.funcs.index_get(i)
+        if pool.sym_str(f.link_sym) == name || pool.sym_str(f.name_sym) == name { return Ok(cf_u32(i)) }
+    }
+    let sym = try pool.intern_sym(name)
+    let pstart = cf_u32(pool.fields.len())
+    for i in 0..param_types.len() {
+        pool.fields.try_push(CbpirField { name_sym: CBPIR_NONE, type_id: param_types.index_get(i), align: 0, flags: 0 }) catch {
+            return Err("pir_coro_frame: oom extern params")
+        }
+    }
+    let fid = cf_u32(pool.funcs.len())
+    pool.funcs.try_push(CbpirFuncDecl {
+        name_sym: sym, link_sym: sym, export_sym: CBPIR_NONE, ret_type: ret_type,
+        params_start: pstart, params_len: cf_u32(param_types.len()),
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: CBPIR_FN_EXTERN | CBPIR_FN_NO_SUSPEND, pod_index: CBPIR_NONE, effect_mask: 0,
+    }) catch { return Err("pir_coro_frame: oom extern decl") }
+    return Ok(fid)
+}
+
+pub fn coro_declare_rt_fns(pool: CbpirInternPool, abi: CoroAbiTypes) -> Result[CoroRtFns, String] {
+    let p3 = DomainVec[u32].with_capacity(4)
+    defer p3.drop()
+    p3.push(abi.t_ptr_void); p3.push(abi.t_u64); p3.push(abi.t_ptr_u32)
+    let fn_frame_alloc = try coro_declare_extern(pool, "keel_task_frame_alloc", p3, abi.t_ptr_void)
+    let p4 = DomainVec[u32].with_capacity(4)
+    defer p4.drop()
+    p4.push(abi.t_ptr_void); p4.push(abi.t_ptr_void); p4.push(abi.t_u64); p4.push(abi.t_u32)
+    let fn_frame_free = try coro_declare_extern(pool, "keel_task_frame_free", p4, abi.t_void)
+    let p1 = DomainVec[u32].with_capacity(2)
+    defer p1.drop()
+    p1.push(abi.t_ptr_void)
+    let fn_ctx_free = try coro_declare_extern(pool, "keel_task_ctx_free", p1, abi.t_void)
+    let fn_coro_step = try coro_declare_extern(pool, "keel_sl_coro_step", p1, abi.t_i32)
+    let fn_coro_destroy = try coro_declare_extern(pool, "keel_sl_coro_destroy", p1, abi.t_void)
+    let p1_u64 = DomainVec[u32].with_capacity(2)
+    defer p1_u64.drop()
+    p1_u64.push(abi.t_u64)
+    let fn_ctx_create = try coro_declare_extern(pool, "keel_task_ctx_create", p1_u64, abi.t_ptr_void)
+    let p0 = DomainVec[u32].with_capacity(1)
+    defer p0.drop()
+    let fn_cleanup_claim = try coro_declare_extern(pool, "keel_sl_cleanup_claim", p0, abi.t_void)
+    let fn_cleanup_finish = try coro_declare_extern(pool, "keel_sl_cleanup_finish", p0, abi.t_void)
+    let fn_cleanup_enter = try coro_declare_extern(pool, "keel_sl_cleanup_enter", p0, abi.t_void)
+    let fn_cleanup_leave = try coro_declare_extern(pool, "keel_sl_cleanup_leave", p0, abi.t_void)
+    let fn_mem_pop = try coro_declare_extern(pool, "keel_mem_pop", p0, abi.t_void)
+    let fn_ctx_pop = try coro_declare_extern(pool, "keel_ctx_pop", p0, abi.t_void)
+    let p2 = DomainVec[u32].with_capacity(3)
+    defer p2.drop()
+    p2.push(abi.t_ptr_void); p2.push(abi.t_ptr_void)
+    let fn_block_on = try coro_declare_extern(pool, "keel_sl_block_on_frame", p2, abi.t_void)
+    let fn_spawn_sl = try coro_declare_extern(pool, "keel_vthread_spawn_stackless", p2, abi.t_i64)
+    p2.push(abi.t_ptr_void)
+    let fn_vscope_spawn_sl = try coro_declare_extern(pool, "keel_vscope_spawn_stackless", p2, abi.t_i64)
+    return Ok(CoroRtFns {
+        fn_frame_alloc: fn_frame_alloc, fn_frame_free: fn_frame_free,
+        fn_ctx_create: fn_ctx_create, fn_ctx_free: fn_ctx_free, fn_block_on: fn_block_on,
+        fn_cleanup_claim: fn_cleanup_claim, fn_cleanup_finish: fn_cleanup_finish,
+        fn_cleanup_enter: fn_cleanup_enter, fn_cleanup_leave: fn_cleanup_leave,
+        fn_mem_pop: fn_mem_pop, fn_ctx_pop: fn_ctx_pop, fn_coro_step: fn_coro_step,
+        fn_coro_destroy: fn_coro_destroy, fn_spawn_sl: fn_spawn_sl,
+        fn_vscope_spawn_sl: fn_vscope_spawn_sl,
+        rt_init_by_name: DomainMap[String, u32].with_capacity(16),
+    })
+}
+
+pub fn coro_get_or_declare_rt_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
+                                   init_name: String, arg_types: DomainVec[u32]) -> Result[u32, String] {
+    if let Some(existing) = rt.rt_init_by_name.get(init_name) { return Ok(existing) }
+    let ptys = DomainVec[u32].with_capacity(arg_types.len() + 2)
+    defer ptys.drop()
+    ptys.push(abi.t_ptr_void)
+    for i in 0..arg_types.len() { ptys.push(arg_types.index_get(i)) }
+    ptys.push(abi.t_ptr_void)
+    let fid = try coro_declare_extern(pool, init_name, ptys, abi.t_ptr_void)
+    let _ = rt.rt_init_by_name.insert(init_name, fid)
+    return Ok(fid)
+}
+
+pub struct RawPodBuilder {
+    pub insts: DomainVec[CbpirInst],
+    pub blk_insts: DomainVec[u32],
+    pub blk_owners: DomainVec[u32],
+    pub terminated: DomainVec[bool],
+    pub num_blocks: i64,
+    pub cur_blk: u32,
+}
+
+impl RawPodBuilder {
+    pub fn create() -> RawPodBuilder {
+        let mut b = RawPodBuilder {
+            insts: DomainVec[CbpirInst].with_capacity(64),
+            blk_insts: DomainVec[u32].with_capacity(64),
+            blk_owners: DomainVec[u32].with_capacity(64),
+            terminated: DomainVec[bool].with_capacity(16),
+            num_blocks: 0, cur_blk: 0,
+        }
+        let _ = b.new_block()
+        return b
+    }
+    pub fn destroy(self) {
+        self.insts.drop(); self.blk_insts.drop(); self.blk_owners.drop(); self.terminated.drop()
+    }
+    pub fn new_block(mut self) -> u32 {
+        let id = cf_u32(self.num_blocks)
+        self.num_blocks += 1
+        self.terminated.push(false)
+        return id
+    }
+    pub fn set_block(mut self, b: u32) { self.cur_blk = b }
+    pub fn is_term(self) -> bool { return self.terminated.index_get(cf_i64(self.cur_blk)) }
+    pub fn mark_term(self) { let mut t = self.terminated; t.index_set(cf_i64(self.cur_blk), true) }
+    pub fn emit_expr(self, op: u16, flags: u16, tid: u32, op0: u32, op1: u32, op2: u32) -> u32 {
+        let id = cf_u32(self.insts.len())
+        self.insts.push(CbpirInst {
+            opcode: op, flags: flags, result_id: id, type_id: tid,
+            op0: op0, op1: op1, op2: op2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+        })
+        return id
+    }
+    pub fn emit(self, op: u16, flags: u16, tid: u32, op0: u32, op1: u32, op2: u32) -> u32 {
+        let id = self.emit_expr(op, flags, tid, op0, op1, op2)
+        self.blk_insts.push(id); self.blk_owners.push(self.cur_blk)
+        return id
+    }
+    pub fn emit_void(self, op: u16, flags: u16, tid: u32, op0: u32, op1: u32, op2: u32) -> u32 {
+        let id = cf_u32(self.insts.len())
+        self.insts.push(CbpirInst {
+            opcode: op, flags: flags, result_id: CBPIR_NONE, type_id: tid,
+            op0: op0, op1: op1, op2: op2, span_id: CBPIR_NONE, scope_id: CBPIR_NONE,
+        })
+        self.blk_insts.push(id); self.blk_owners.push(self.cur_blk)
+        return id
+    }
+    pub fn c_scalar(self, pool: CbpirInternPool, bits: u64, tid: u32) -> Result[u32, String] {
+        let cid = try pool.intern_const_scalar(bits, CBPIR_CONST_INT, tid)
+        return Ok(self.emit(CBPIR_OP_CONST, 0, tid, cid, 0, 0))
+    }
+    pub fn c_cstr(self, pool: CbpirInternPool, text: String, ptr_u8_tid: u32) -> Result[u32, String] {
+        let cid = try pool.intern_const_str(text, ptr_u8_tid)
+        return Ok(self.emit(CBPIR_OP_CONST, 0, ptr_u8_tid, cid, 0, 0))
+    }
+    pub fn field_ptr(self, base_ptr: u32, fidx: u32, fty: u32, fptr_ty: u32) -> u32 {
+        let f_expr = self.emit_expr(CBPIR_OP_FIELD, 0, fty, base_ptr, fidx, CBPIR_NONE)
+        return self.emit(CBPIR_OP_ADDR_LOCAL, 0, fptr_ty, f_expr, 0, 0)
+    }
+    pub fn load_field(self, base_ptr: u32, fidx: u32, fty: u32) -> u32 {
+        return self.emit(CBPIR_OP_FIELD, 0, fty, base_ptr, fidx, CBPIR_NONE)
+    }
+    pub fn store_field(self, base_ptr: u32, fidx: u32, fty: u32, fptr_ty: u32, val: u32, void_ty: u32) {
+        let addr = self.field_ptr(base_ptr, fidx, fty, fptr_ty)
+        let _ = self.emit_void(CBPIR_OP_STORE, 0, void_ty, addr, val, 0)
+    }
+    pub fn call_fn(self, pool: CbpirInternPool, fn_id: u32, args: DomainVec[u32], ret_ty: u32, is_void: bool) -> Result[u32, String] {
+        let es = cf_u32(pool.extra_u32.len())
+        for i in 0..args.len() { let _ = try pool.push_extra(args.index_get(i)) }
+        if is_void { return Ok(self.emit_void(CBPIR_OP_CALL, 0, ret_ty, es, cf_u32(args.len()), fn_id)) }
+        return Ok(self.emit(CBPIR_OP_CALL, 0, ret_ty, es, cf_u32(args.len()), fn_id))
+    }
+    pub fn jump(self, target: u32, void_ty: u32) {
+        if self.is_term() { return }
+        let _ = self.emit_void(CBPIR_OP_JUMP, 0, void_ty, target, 0, 0)
+        self.mark_term()
+    }
+    pub fn branch(self, cond: u32, t_blk: u32, f_blk: u32, void_ty: u32) {
+        if self.is_term() { return }
+        let _ = self.emit_void(CBPIR_OP_BRANCH, 0, void_ty, cond, t_blk, f_blk)
+        self.mark_term()
+    }
+    pub fn ret(self, val: u32, void_ty: u32) {
+        if self.is_term() { return }
+        let _ = self.emit_void(CBPIR_OP_RETURN, 0, void_ty, val, 0, 0)
+        self.mark_term()
+    }
+    pub fn finalize(self, pool: CbpirInternPool, fn_id: u32, replace_pod_idx: u32) -> Result[u32, String] {
+        let insts_start = cf_u32(pool.insts.len())
+        for i in 0..self.insts.len() {
+            pool.insts.try_push(self.insts.index_get(i)) catch { return Err("pir_coro_frame: oom insts") }
+        }
+        let blocks_start = cf_u32(pool.blocks.len())
+        for bi in 0..self.num_blocks {
+            let bi_u = cf_u32(bi)
+            let es = cf_u32(pool.extra_u32.len())
+            let mut cnt: i64 = 0
+            for k in 0..self.blk_insts.len() {
+                if self.blk_owners.index_get(k) == bi_u {
+                    let _ = try pool.push_extra(self.blk_insts.index_get(k))
+                    cnt += 1
+                }
+            }
+            pool.blocks.try_push(CbpirBlock {
+                insts_start: es, insts_len: cf_u32(cnt), tail_inst: CBPIR_NONE,
+                cleanups_start: 0, cleanups_len: 0,
+                flags: if bi == 0 { CBPIR_BLKF_ENTRY } else { 0 },
+            }) catch { return Err("pir_coro_frame: oom blocks") }
+        }
+        let pod_row = CbpirPod {
+            fn_id: fn_id, blocks_start: blocks_start, blocks_len: cf_u32(self.num_blocks),
+            insts_start: insts_start, insts_len: cf_u32(self.insts.len()),
+            spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0,
+            decl_span_id: CBPIR_NONE, entry_block: 0, reserved: 0,
+        }
+        let pod_idx = if replace_pod_idx != CBPIR_NONE {
+            let mut pods_mut = pool.pods
+            pods_mut.index_set(cf_i64(replace_pod_idx), pod_row)
+            replace_pod_idx
+        } else {
+            let idx = cf_u32(pool.pods.len())
+            pool.pods.try_push(pod_row) catch { return Err("pir_coro_frame: oom pods") }
+            idx
+        }
+        let mut fd = pool.funcs.index_get(cf_i64(fn_id))
+        fd.pod_index = pod_idx
+        let mut funcs_mut = pool.funcs
+        funcs_mut.index_set(cf_i64(fn_id), fd)
+        return Ok(pod_idx)
+    }
+}
+
+pub fn coro_is_void_ty(pool: CbpirInternPool, tid: u32) -> bool {
+    return is_void_type(pool, tid)
+}

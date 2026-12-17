@@ -45,6 +45,7 @@ pub const CBPIR_MOD_CLEANUP_PUSH_COMPAT: u32 = 0x00000001
 pub const CBPIR_MOD_HAS_TLS: u32 = 0x00000002
 pub const CBPIR_MOD_HAS_CORO: u32 = 0x00000004
 pub const CBPIR_MOD_HAS_BLAKE3: u32 = 0x00000008
+pub const CBPIR_MOD_CORO_SPLIT_DONE: u32 = 0x00000010
 
 // Type Kinds (CbpirType.kind — u8)
 pub const CBPIR_TY_INVALID: u8 = 0
@@ -108,6 +109,7 @@ pub const CBPIR_GLOBAL_CTX_KEY: u8 = 4
 
 pub const CBPIR_GLOBALF_PRIVATE_TRAIT: u8 = 0x01
 pub const CBPIR_GLOBALF_HAS_DTOR: u8 = 0x02
+pub const CBPIR_GLOBALF_SUSPEND_VTABLE: u8 = 0x04
 
 // Function Declaration Flags (CbpirFuncDecl.flags)
 pub const CBPIR_FN_EXTERN: u32 = 0x00000001
@@ -131,6 +133,7 @@ pub const CBPIR_FN_IS_PUB: u32 = 0x00020000
 pub const CBPIR_FN_TLS_CELL: u32 = 0x00040000
 pub const CBPIR_FN_DPS_SRET: u32 = 0x00080000
 pub const CBPIR_FN_COMPACT_RESULT: u32 = 0x00100000
+pub const CBPIR_FN_SL_ENTRY: u32 = 0x00200000
 
 // Block Flags (CbpirBlock.flags)
 pub const CBPIR_BLKF_ENTRY: u32 = 0x00000001
@@ -849,6 +852,19 @@ impl CbpirInternPool {
         return Ok(idx)
     }
 
+    pub fn sym_str(self, sym_id: u32) -> String {
+        if sym_id == CBPIR_NONE { return "" }
+        let idx = builtin.to[i64](sym_id)
+        if idx < 0 || idx >= self.syms.len() { return "" }
+        let s = self.syms.index_get(idx)
+        let off = builtin.to[i64](s.str_off)
+        let slen = builtin.to[i64](s.str_len)
+        if slen == 0 || off < 0 || off + slen > self.strtab.len() { return "" }
+        let slice = self.strtab.slice(off, off + slen) catch { return "" }
+        defer slice.drop()
+        return slice.to_str() catch { "" }
+    }
+
     // Serialize all 14 tables into an immutable, 8-byte-aligned CBPIR v1 blob.
     pub fn serialize(self, module_flags: u32, pkg_name_sym: u32, entry_fn_id: u32, compute_blake3: bool) -> Result[DomainBytes, String] {
         let span_scope_count = self.spans.len() + self.scopes.len()
@@ -1505,4 +1521,194 @@ pub fn cbpir_read_file(bytes: DomainBytes, idx: u32) -> Result[CbpirFile, String
         path_sym: cbpir_read_u32(base, at),
         flags: cbpir_read_u32(base, at + 4),
     })
+}
+
+pub fn cbpir_read_field(bytes: DomainBytes, idx: u32) -> Result[CbpirField, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 3)
+    let i = builtin.to[u64](idx)
+    if i >= dir.count { return Err("cbpir: field index out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 16
+    return Ok(CbpirField {
+        name_sym: cbpir_read_u32(base, at),
+        type_id: cbpir_read_u32(base, at + 4),
+        align: cbpir_read_u32(base, at + 8),
+        flags: cbpir_read_u32(base, at + 12),
+    })
+}
+
+pub fn cbpir_read_variant(bytes: DomainBytes, idx: u32) -> Result[CbpirVariant, String] {
+    let base = try cbpir_base_ptr(bytes)
+    let dir = try cbpir_read_section_dir(bytes, 4)
+    let i = builtin.to[u64](idx)
+    if i >= dir.count { return Err("cbpir: variant index out of range") }
+    let at = builtin.bitcast[i64](dir.offset) + builtin.bitcast[i64](i) * 16
+    return Ok(CbpirVariant {
+        name_sym: cbpir_read_u32(base, at),
+        params_start: cbpir_read_u32(base, at + 4),
+        params_len: cbpir_read_u32(base, at + 8),
+        tag: cbpir_read_u32(base, at + 12),
+    })
+}
+
+pub fn cbpir_decode_to_pool(blob: DomainBytes) -> Result[(CbpirInternPool, CbpirHeader), String] {
+    let hdr = try cbpir_validate_blob(blob)
+    let pool = try CbpirInternPool.create()
+    let base = cbpir_base_ptr(blob) catch err { pool.destroy(); return Err(err) }
+
+    let d_str = cbpir_read_section_dir(blob, 0) catch err { pool.destroy(); return Err(err) }
+    let d_sym = cbpir_read_section_dir(blob, 1) catch err { pool.destroy(); return Err(err) }
+    let d_ty = cbpir_read_section_dir(blob, 2) catch err { pool.destroy(); return Err(err) }
+    let d_fld = cbpir_read_section_dir(blob, 3) catch err { pool.destroy(); return Err(err) }
+    let d_var = cbpir_read_section_dir(blob, 4) catch err { pool.destroy(); return Err(err) }
+    let d_glb = cbpir_read_section_dir(blob, 5) catch err { pool.destroy(); return Err(err) }
+    let d_fn = cbpir_read_section_dir(blob, 6) catch err { pool.destroy(); return Err(err) }
+    let d_pod = cbpir_read_section_dir(blob, 7) catch err { pool.destroy(); return Err(err) }
+    let d_blk = cbpir_read_section_dir(blob, 8) catch err { pool.destroy(); return Err(err) }
+    let d_ins = cbpir_read_section_dir(blob, 9) catch err { pool.destroy(); return Err(err) }
+    let d_ext = cbpir_read_section_dir(blob, 10) catch err { pool.destroy(); return Err(err) }
+    let d_cst = cbpir_read_section_dir(blob, 11) catch err { pool.destroy(); return Err(err) }
+    let d_spn = cbpir_read_section_dir(blob, 12) catch err { pool.destroy(); return Err(err) }
+    let d_fil = cbpir_read_section_dir(blob, 13) catch err { pool.destroy(); return Err(err) }
+
+    // 1. StrTab
+    let str_off = builtin.bitcast[i64](d_str.offset)
+    let str_len = builtin.bitcast[i64](d_str.count)
+    if str_len > 0 {
+        let sslice = blob.slice(str_off, str_off + str_len) catch {
+            pool.destroy(); return Err("cbpir_decode: oom strtab slice")
+        }
+        defer sslice.drop()
+        pool.strtab.append_bytes(sslice) catch {
+            pool.destroy(); return Err("cbpir_decode: oom strtab copy")
+        }
+    }
+
+    // 2. SymTab + sym_index
+    let sym_cnt = builtin.bitcast[i64](d_sym.count)
+    for i in 0..sym_cnt {
+        let at = builtin.bitcast[i64](d_sym.offset) + i * 16
+        let row = CbpirSym {
+            str_off: cbpir_read_u32(base, at),
+            str_len: cbpir_read_u32(base, at + 4),
+            hash: cbpir_read_u64(base, at + 8),
+        }
+        pool.syms.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom syms") }
+        let sid = builtin.truncate[u32](builtin.bitcast[u64](i))
+        let txt = pool.sym_str(sid)
+        if !pool.sym_index.contains(txt) {
+            let _ = pool.sym_index.insert(txt, sid)
+        }
+    }
+
+    // 3. TypeTab
+    let ty_cnt = builtin.bitcast[i64](d_ty.count)
+    for i in 0..ty_cnt {
+        let row = cbpir_read_type(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.types.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom types") }
+    }
+
+    // 4. FieldTab & 5. VariantTab
+    let fld_cnt = builtin.bitcast[i64](d_fld.count)
+    for i in 0..fld_cnt {
+        let row = cbpir_read_field(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.fields.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom fields") }
+    }
+    let var_cnt = builtin.bitcast[i64](d_var.count)
+    for i in 0..var_cnt {
+        let row = cbpir_read_variant(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.variants.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom variants") }
+    }
+
+    // 6. GlobalTab & 7. FuncDeclTab
+    let glb_cnt = builtin.bitcast[i64](d_glb.count)
+    for i in 0..glb_cnt {
+        let row = cbpir_read_global(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.globals.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom globals") }
+    }
+    let fn_cnt = builtin.bitcast[i64](d_fn.count)
+    for i in 0..fn_cnt {
+        let row = cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.funcs.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom funcs") }
+    }
+
+    // 8. PodTab (also discover Span/Scope split point in section 13)
+    let spn_total = builtin.bitcast[i64](d_spn.count)
+    let mut span_split: i64 = spn_total
+    let pod_cnt = builtin.bitcast[i64](d_pod.count)
+    for i in 0..pod_cnt {
+        let row = cbpir_read_pod(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        if row.scopes_len > 0 {
+            let ss = builtin.to[i64](row.scopes_start)
+            if ss < span_split { span_split = ss }
+        }
+        pool.pods.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom pods") }
+    }
+
+    // 9. BlockTab, 10. InstTab, 11. ExtraU32Tab, 12. ConstTab
+    let blk_cnt = builtin.bitcast[i64](d_blk.count)
+    for i in 0..blk_cnt {
+        let row = cbpir_read_block(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.blocks.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom blocks") }
+    }
+    let ins_cnt = builtin.bitcast[i64](d_ins.count)
+    for i in 0..ins_cnt {
+        let row = cbpir_read_inst(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.insts.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom insts") }
+    }
+    let ext_cnt = builtin.bitcast[i64](d_ext.count)
+    for i in 0..ext_cnt {
+        let w = cbpir_read_extra_u32(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.extra_u32.try_push(w) catch { pool.destroy(); return Err("cbpir_decode: oom extra_u32") }
+    }
+    let cst_cnt = builtin.bitcast[i64](d_cst.count)
+    for i in 0..cst_cnt {
+        let row = cbpir_read_const(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.consts.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom consts") }
+    }
+
+    // 13. SpanScopeTab (spans 0..span_split, scopes span_split..spn_total)
+    for i in 0..span_split {
+        let row = cbpir_read_span(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.spans.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom spans") }
+    }
+    for i in span_split..spn_total {
+        let row = cbpir_read_scope(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.scopes.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom scopes") }
+    }
+
+    // 14. FileTab
+    let fil_cnt = builtin.bitcast[i64](d_fil.count)
+    for i in 0..fil_cnt {
+        let row = cbpir_read_file(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch err {
+            pool.destroy(); return Err(err)
+        }
+        pool.files.try_push(row) catch { pool.destroy(); return Err("cbpir_decode: oom files") }
+    }
+
+    return Ok((pool, hdr))
 }

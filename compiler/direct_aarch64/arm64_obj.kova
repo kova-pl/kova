@@ -7,6 +7,7 @@ package stage1.direct_aarch64.arm64_obj
 
 import stage1.direct_aarch64.arm64_ir.{DirectError, DirectTarget, align_up, a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{RelocEntry, RelocKind}
+import stage1.pir.cbpir_format.{CBPIR_NONE}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -180,6 +181,46 @@ impl ObjUnit {
         let id = a64_i64_u32(self.syms.len())
         self.syms.push(ObjSymDef {
             name: name, kind: kind, section: sec, offset: off, size: bytes.len(),
+        })
+        let _ = self.sym_by_name.insert(name, id)
+        return Ok(id)
+    }
+
+    // Define an 8-byte-aligned pointer array (e.g. CBPIR_GLOBAL_VTABLE) in `.data`
+    // (`__DATA,__data` on Mach-O arm64, `.data` on Linux ELF64) with `Abs64`
+    // (`ARM64_RELOC_UNSIGNED` / `R_AARCH64_ABS64`) relocations per non-null entry.
+    pub fn define_ptr_table(self, name: String, is_global: bool,
+                            target_syms: DomainVec[u32]) -> Result[u32, DirectError] {
+        let aligned = align_up(self.data.len(), 8)
+        while self.data.len() < aligned {
+            self.data.push_byte(0) catch { return Err(DirectError.Encode("oom ptr table align")) }
+        }
+        let base_off = self.data.len()
+        let n = target_syms.len()
+        for i in 0..n {
+            let sid = target_syms.index_get(i)
+            let slot_off = self.data.len()
+            for _ in 0..8 {
+                self.data.push_byte(0) catch { return Err(DirectError.Encode("oom ptr table entry")) }
+            }
+            if sid != CBPIR_NONE {
+                self.data_relocs.push(RelocEntry {
+                    offset: slot_off, sym_id: sid, kind: RelocKind.Abs64, addend: 0,
+                })
+            }
+        }
+        let kind = if is_global { ObjSymKind.GlobalData } else { ObjSymKind.LocalData }
+        let size = self.data.len() - base_off
+        if let Some(existing) = self.sym_by_name.get(name) {
+            let mut s = self.syms
+            s.index_set(a64_u32_i64(existing), ObjSymDef {
+                name: name, kind: kind, section: ObjSection.Data, offset: base_off, size: size,
+            })
+            return Ok(existing)
+        }
+        let id = a64_i64_u32(self.syms.len())
+        self.syms.push(ObjSymDef {
+            name: name, kind: kind, section: ObjSection.Data, offset: base_off, size: size,
         })
         let _ = self.sym_by_name.insert(name, id)
         return Ok(id)

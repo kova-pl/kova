@@ -10,10 +10,11 @@
 package stage1.pir.cbpir_verify
 
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND,
-    CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
+    CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY,
+    CBPIR_GLOBALF_SUSPEND_VTABLE, CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
     CBPIR_IF_AUX_A, CBPIR_IF_HAS_CLEANUPS,
-    CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
+    CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
     CBPIR_NONE,
     CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
     CBPIR_OP_CONST, CBPIR_OP_DEFER, CBPIR_OP_FN_ADDR, CBPIR_OP_IF_EXPR,
@@ -22,12 +23,13 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND,
     CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_SWITCH,
     CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_DYN, CBPIR_TY_ENUM,
-    CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR, CBPIR_TY_OPT, CBPIR_TY_PTR,
+    CBPIR_TY_ERRUNION, CBPIR_TY_FNPTR, CBPIR_TY_I32, CBPIR_TY_OPT, CBPIR_TY_PTR,
     CBPIR_TY_PTR_MUT, CBPIR_TY_REF, CBPIR_TY_RES, CBPIR_TY_SLICE,
     CBPIR_TY_SLICE_MUT, CBPIR_TY_STRUCT, CBPIR_TY_TRAIT,
     cbpir_read_block, cbpir_read_const, cbpir_read_extra_u32, cbpir_read_file,
     cbpir_read_func, cbpir_read_global, cbpir_read_inst, cbpir_read_pod,
-    cbpir_read_section_dir, cbpir_read_type, cbpir_validate_blob,
+    cbpir_read_section_dir, cbpir_read_sym_str, cbpir_read_type, cbpir_validate_blob,
+    CbpirType,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
@@ -126,6 +128,21 @@ fn ver_add_err(mut rep: CbpirVerifyReport, msg: String) -> CbpirVerifyReport {
     rep.ok = false
     rep.errors.push(msg)
     return rep
+}
+
+fn ver_ends_with(text: String, suffix: String) -> bool {
+    let tb = text.as_bytes()
+    let sb = suffix.as_bytes()
+    if tb.len() < sb.len() { return false }
+    let off = tb.len() - sb.len()
+    for i in 0..sb.len() {
+        if tb[off + i] != sb[i] { return false }
+    }
+    return true
+}
+
+fn ver_is_ptr_kind(kind: u8) -> bool {
+    return kind == CBPIR_TY_PTR || kind == CBPIR_TY_PTR_MUT || kind == CBPIR_TY_REF
 }
 
 fn ver_is_suspend_op(op: u16) -> bool {
@@ -328,6 +345,9 @@ pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
             rep = ver_add_err(rep, "cbpir_verify: global " + fmt_i64(i) + " ExtraU32Tab slice out of range")
         } else if g.kind == CBPIR_GLOBAL_VTABLE {
             rep.vtable_count += 1
+            if (g.flags & CBPIR_GLOBALF_SUSPEND_VTABLE) != 0 && (ver_i64(g.extra_len) % 2) != 0 {
+                rep = ver_add_err(rep, "cbpir_verify: suspend vtable global " + fmt_i64(i) + " must have even slot count")
+            }
             let mut k: i64 = 0
             while k < ver_i64(g.extra_len) {
                 let mfid = cbpir_read_extra_u32(blob, ver_u32(ver_i64(g.extra_start) + k)) catch { CBPIR_NONE }
@@ -347,6 +367,10 @@ pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
     }
 
     // 5. Validate FuncDeclTab (flags, suspend invariants, param/ret types, pod back-reference).
+    let split_done = (hdr.module_flags & CBPIR_MOD_CORO_SPLIT_DONE) != 0
+    if split_done && (hdr.module_flags & CBPIR_MOD_HAS_CORO) != 0 {
+        rep = ver_add_err(rep, "cbpir_verify: CBPIR_MOD_CORO_SPLIT_DONE set while CBPIR_MOD_HAS_CORO is still set")
+    }
     let fn_flags_cache = DomainVec[u32].with_capacity(fn_count + 1)
     defer fn_flags_cache.drop()
     let mut any_suspend_fn = false
@@ -380,8 +404,36 @@ pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
             rep = ver_add_err(rep, "cbpir_verify: func " + fmt_i64(i) + " has contradictory MAY_SUSPEND and NO_SUSPEND flags")
         }
         if may_susp {
+            if split_done && fd.pod_index != CBPIR_NONE {
+                rep = ver_add_err(rep, "cbpir_verify: post-split pod func " + fmt_i64(i) + " still has CBPIR_FN_MAY_SUSPEND")
+            }
             any_suspend_fn = true
             rep.suspend_fn_count += 1
+        }
+        if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 {
+            if (fd.flags & (CBPIR_FN_DPS_SRET | CBPIR_FN_COMPACT_RESULT)) != 0 {
+                rep = ver_add_err(rep, "cbpir_verify: SL_ENTRY func " + fmt_i64(i) + " must not set DPS_SRET/COMPACT_RESULT")
+            }
+            let fname = cbpir_read_sym_str(blob, fd.name_sym) catch { "" }
+            if ver_ends_with(fname, "$sl_resume") || ver_ends_with(fname, "$sl_destroy") {
+                if fd.params_len != 2 {
+                    rep = ver_add_err(rep, "cbpir_verify: " + fname + " must take 2 params (frame, ctx)")
+                } else {
+                    let p0 = ver_read_field_row(blob, fld_off, fld_count, ver_i64(fd.params_start)) catch { (CBPIR_NONE, CBPIR_NONE) }
+                    let p1 = ver_read_field_row(blob, fld_off, fld_count, ver_i64(fd.params_start) + 1) catch { (CBPIR_NONE, CBPIR_NONE) }
+                    let t0 = cbpir_read_type(blob, p0.1) catch { CbpirType { kind: 0, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0 } }
+                    let t1 = cbpir_read_type(blob, p1.1) catch { CbpirType { kind: 0, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0 } }
+                    if !ver_is_ptr_kind(t0.kind) || !ver_is_ptr_kind(t1.kind) {
+                        rep = ver_add_err(rep, "cbpir_verify: " + fname + " params must be pointer types")
+                    }
+                }
+                if fd.ret_type != CBPIR_NONE && ver_i64(fd.ret_type) < ty_count {
+                    let rt = cbpir_read_type(blob, fd.ret_type) catch { CbpirType { kind: 0, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE, extra_start: 0, extra_len: 0 } }
+                    if rt.kind != CBPIR_TY_I32 {
+                        rep = ver_add_err(rep, "cbpir_verify: " + fname + " must return i32 poll status")
+                    }
+                }
+            }
         }
         if (fd.flags & CBPIR_FN_HAS_DEFER) != 0 {
             rep.defer_fn_count += 1
@@ -398,7 +450,7 @@ pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
         }
         i += 1
     }
-    if any_suspend_fn && (hdr.module_flags & CBPIR_MOD_HAS_CORO) == 0 {
+    if any_suspend_fn && !split_done && (hdr.module_flags & CBPIR_MOD_HAS_CORO) == 0 {
         rep = ver_add_err(rep, "cbpir_verify: MAY_SUSPEND function present but CBPIR_MOD_HAS_CORO is clear")
     }
 
@@ -593,13 +645,16 @@ pub fn cbpir_verify_detailed(blob: DomainBytes) -> CbpirVerifyReport {
             }
 
             if ver_is_suspend_op(ins.opcode) {
+                if split_done {
+                    rep = ver_add_err(rep, "cbpir_verify: post-split module still contains suspend op in func " + fmt_i64(owner_fn_id))
+                }
                 if !owner_may_susp {
                     rep = ver_add_err(rep, "cbpir_verify: suspend op in func " + fmt_i64(owner_fn_id) + " missing CBPIR_FN_MAY_SUSPEND")
                 }
                 if owner_no_susp {
                     rep = ver_add_err(rep, "cbpir_verify: suspend op in @no_suspend func " + fmt_i64(owner_fn_id))
                 }
-                if (hdr.module_flags & CBPIR_MOD_HAS_CORO) == 0 {
+                if !split_done && (hdr.module_flags & CBPIR_MOD_HAS_CORO) == 0 {
                     rep = ver_add_err(rep, "cbpir_verify: suspend op present but CBPIR_MOD_HAS_CORO is clear")
                 }
             }
