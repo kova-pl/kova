@@ -23,18 +23,19 @@ import stage1.kova_syntax_decl.{parse_source}
 import stage1.kova_hir_pool.{HirTargetLayout, PkgExports}
 import stage1.kova_hir_borrow.{lower_ast_to_hir, lower_source_to_hir}
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_HAS_DEFER, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
-    CBPIR_FN_NO_SUSPEND, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED,
+    CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR,
     CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE,
     CBPIR_MOD_HAS_BLAKE3, CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS,
     CBPIR_NONE,
-    CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD,
-    CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_ATOMIC_STORE,
-    CBPIR_OP_CLOSURE, CBPIR_OP_DEFER, CBPIR_OP_DYN_CALL, CBPIR_OP_FIELD,
-    CBPIR_OP_FOR, CBPIR_OP_INVOKE, CBPIR_OP_MAKE_DYN, CBPIR_OP_MATCH,
-    CBPIR_OP_SELECT_WAIT, CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND,
-    CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_WHILE,
-    CBPIR_OP_WITH_EXPR,
+    CBPIR_OP_ALIGNOF, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE,
+    CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_SPIN_HINT,
+    CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BITCAST, CBPIR_OP_CLOSURE, CBPIR_OP_DEFER,
+    CBPIR_OP_DYN_CALL, CBPIR_OP_FIELD, CBPIR_OP_FMT_SPEC, CBPIR_OP_FOR,
+    CBPIR_OP_INVOKE, CBPIR_OP_MAKE_DYN, CBPIR_OP_MATCH, CBPIR_OP_PARAM,
+    CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SIZEOF, CBPIR_OP_SUSPEND_RECV,
+    CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD,
+    CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR,
     cbpir_hash_str, cbpir_read_func, cbpir_read_global, cbpir_read_inst,
     cbpir_read_pod, cbpir_read_section_dir, cbpir_read_sym_str,
     cbpir_validate_blob,
@@ -49,6 +50,7 @@ import stage1.pir.cbpir_cgu.{
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.testing.{TestDomain}
+import std.text.{contains}
 
 extern "C" fn keel_eprintln(s: String)
 
@@ -634,5 +636,190 @@ fn test_zero_allocation_leaks() {
         blob.drop()
         iter += 1
     }
+    assert(domain.audit())
+}
+
+// ── 10. M22-A2: End-to-End CBPIR Lowering for Gaps A4-A9 ──────────────────────
+
+fn has_sym(blob: DomainBytes, want: String) -> bool {
+    let dir = cbpir_read_section_dir(blob, 1) catch { return false }
+    let n = builtin.bitcast[i64](dir.count)
+    let mut i: i64 = 0
+    while i < n {
+        let s = cbpir_read_sym_str(blob, builtin.truncate[u32](builtin.bitcast[u64](i))) catch { "" }
+        if s == want { return true }
+        i += 1
+    }
+    return false
+}
+
+@test("10. M22-A2: A4-A9 CBPIR lowering (mangling, builtins, FMT_SPEC, 5-arg FOR, trait mono, static generic calls)")
+fn test_m22_a2_cbpir_gaps_a4_to_a9() {
+    let domain = TestDomain.create(2202)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let lib_src = "package bench.pkg0\n" +
+        "extern \"C\" fn c_helper(x: i64) -> i64\n" +
+        "trait Step0 { fn step(self, x: i64) -> i64 }\n" +
+        "fn fold0[T: Step0](op: T, start: i64) -> i64 {\n" +
+        "    let mut x = start\n" +
+        "    for i in 0..12 { x = op.step(x) + i }\n" +
+        "    return x\n" +
+        "}\n" +
+        "fn bias0() -> i64 { return 3 }\n" +
+        "struct Op0N0 { delta: i64 }\n" +
+        "impl Step0 for Op0N0 { fn step(self, x: i64) -> i64 { return (x * 17 + self.delta) % 1000003 } }\n" +
+        "struct Op0N1 { delta: i64 }\n" +
+        "impl Step0 for Op0N1 { fn step(self, x: i64) -> i64 { return (x * 17 + self.delta) % 1000003 } }\n" +
+        "pub fn run0(v: i64) -> i64 {\n" +
+        "    let mut x = v\n" +
+        "    x = fold0[Op0N0](Op0N0 { delta: 0 }, x)\n" +
+        "    x = fold0[Op0N1](Op0N1 { delta: 1 }, x)\n" +
+        "    return x + bias0()\n" +
+        "}\n"
+
+    let lib_hir = lower_source_to_hir(lib_src, "pkg0.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer lib_hir.destroy()
+    assert_eq(lib_hir.error_count(), 0)
+
+    let lib_blob = hir_emit_cbpir(lib_hir, true) catch err {
+        assert_msg(false, "lib hir_emit_cbpir failed: " + err)
+        return
+    }
+    defer lib_blob.drop()
+
+    let _lhdr = cbpir_validate_blob(lib_blob) catch err {
+        assert_msg(false, "lib validate failed: " + err)
+        return
+    }
+    let lrep = cbpir_verify(lib_blob) catch err {
+        assert_msg(false, "lib verify failed: " + err)
+        return
+    }
+    defer lrep.destroy()
+    assert(lrep.ok)
+    assert_msg(!has_sym(lib_blob, "$unresolved_call"), "lib CBPIR must have zero $unresolved_call")
+    assert_eq(count_opcode(lib_blob, CBPIR_OP_PARAM), 0)
+
+    // Verify A4 mangling & flags in lib_blob
+    let run0_idx = find_cbpir_func_by_name(lib_blob, "run0")
+    assert_msg(run0_idx >= 0, "run0 must exist in lib FuncDeclTab")
+    let run0_fd = cbpir_read_func(lib_blob, builtin.truncate[u32](builtin.bitcast[u64](run0_idx))) catch { return }
+    assert_eq(cbpir_read_sym_str(lib_blob, run0_fd.link_sym) catch { "" }, "keel_fn_bench_pkg0__run0")
+    assert_msg((run0_fd.flags & CBPIR_FN_PACKAGE_ABI) != 0, "pub run0 must have CBPIR_FN_PACKAGE_ABI")
+
+    let bias_idx = find_cbpir_func_by_name(lib_blob, "bias0")
+    assert_msg(bias_idx >= 0, "bias0 must exist")
+    let bias_fd = cbpir_read_func(lib_blob, builtin.truncate[u32](builtin.bitcast[u64](bias_idx))) catch { return }
+    assert_eq(cbpir_read_sym_str(lib_blob, bias_fd.link_sym) catch { "" }, "keel_fn_bench_pkg0__bias0")
+    assert_msg((bias_fd.flags & CBPIR_FN_IS_PUB) == 0, "private bias0 must not set CBPIR_FN_IS_PUB")
+    assert_msg((bias_fd.flags & CBPIR_FN_WEAK_ODR) != 0, "private bias0 must set internal/weak_odr linkage")
+
+    let c_idx = find_cbpir_func_by_name(lib_blob, "c_helper")
+    assert_msg(c_idx >= 0, "c_helper must exist")
+    let c_fd = cbpir_read_func(lib_blob, builtin.truncate[u32](builtin.bitcast[u64](c_idx))) catch { return }
+    assert_eq(cbpir_read_sym_str(lib_blob, c_fd.link_sym) catch { "" }, "c_helper")
+
+    // Verify A8: concrete monomorphized fold0 pods exist, and unspecialized trait-bounded fold0 has no pod
+    let fn_dir = cbpir_read_section_dir(lib_blob, 6) catch { return }
+    let fn_n = builtin.bitcast[i64](fn_dir.count)
+    let mut mono_pods: i64 = 0
+    let mut fi: i64 = 0
+    while fi < fn_n {
+        let fd = cbpir_read_func(lib_blob, builtin.truncate[u32](builtin.bitcast[u64](fi))) catch { return }
+        let fname = cbpir_read_sym_str(lib_blob, fd.name_sym) catch { "" }
+        if contains(fname, "fold0$m$") && fd.pod_index != CBPIR_NONE {
+            mono_pods += 1
+        }
+        fi += 1
+    }
+    assert_eq(mono_pods, 2)
+
+    // Verify A7: 5-arg CBPIR_OP_FOR (op1 == 11 words) inside monomorphized fold0 pods
+    let ins_dir = cbpir_read_section_dir(lib_blob, 9) catch { return }
+    let ins_n = builtin.bitcast[i64](ins_dir.count)
+    let mut five_arg_for: i64 = 0
+    let mut ii: i64 = 0
+    while ii < ins_n {
+        let ins = cbpir_read_inst(lib_blob, builtin.truncate[u32](builtin.bitcast[u64](ii))) catch { return }
+        if ins.opcode == CBPIR_OP_FOR && ins.op1 == 11 { five_arg_for += 1 }
+        ii += 1
+    }
+    assert_msg(five_arg_for >= 2, "expected 5-arg (11-word) CBPIR_OP_FOR in monomorphized fold0 pods")
+
+    // Now compile entry package `bench.main` importing `bench.pkg0` + builtins + FMT_SPEC + Type[T].new()
+    let main_src = "package bench.main\n" +
+        "import pkg0\n" +
+        "struct Boxed[T] { pub value: T }\n" +
+        "impl[T] Boxed[T] {\n" +
+        "    pub fn new(v: T) -> Boxed[T] { return Boxed[T] { value: v } }\n" +
+        "    pub fn get(self) -> T { return self.value }\n" +
+        "}\n" +
+        "pub fn main() -> i64 {\n" +
+        "    let mut acc: i64 = run0(0)\n" +
+        "    let bx = Boxed[i64].new(42)\n" +
+        "    acc = acc + bx.get()\n" +
+        "    for k in 0..=3 { acc = acc + k }\n" +
+        "    let sz = sizeof[Boxed[i64]]() + alignof[Boxed[i64]]()\n" +
+        "    let bits = builtin.bitcast[u64](acc)\n" +
+        "    let np = ptr.null[*const u8]()\n" +
+        "    let addr = builtin.addr(np)\n" +
+        "    let _ld = ptr_load[i64](addr, 0)\n" +
+        "    ptr_store[i64](addr, 0, sz)\n" +
+        "    assert(sz > 0)\n" +
+        "    println(f\"{acc}\")\n" +
+        "    return 0\n" +
+        "}\n"
+    let main_hir = lower_source_to_hir(main_src, "main.kova", 11, lib_hir.exports, HirTargetLayout.host_default())
+    defer main_hir.destroy()
+    assert_eq(main_hir.error_count(), 0)
+
+    let main_blob = hir_emit_cbpir(main_hir, true) catch err {
+        assert_msg(false, "main hir_emit_cbpir failed: " + err)
+        return
+    }
+    defer main_blob.drop()
+
+    let mhdr = cbpir_validate_blob(main_blob) catch err {
+        assert_msg(false, "main validate failed: " + err)
+        return
+    }
+    assert_msg(mhdr.entry_fn_id != CBPIR_NONE, "entry_fn_id must point to main")
+    let mrep = cbpir_verify(main_blob) catch err {
+        assert_msg(false, "main verify failed: " + err)
+        return
+    }
+    defer mrep.destroy()
+    assert(mrep.ok)
+    assert_msg(!has_sym(main_blob, "$unresolved_call"), "main CBPIR must have zero $unresolved_call")
+    assert_msg(has_sym(main_blob, "keel_println"), "println must lower to keel_println runtime symbol")
+
+    // Verify A4 imported run0 + main entry link_sym
+    let m_run0 = find_cbpir_func_by_name(main_blob, "run0")
+    assert_msg(m_run0 >= 0, "imported run0 must exist in main FuncDeclTab")
+    let m_run0_fd = cbpir_read_func(main_blob, builtin.truncate[u32](builtin.bitcast[u64](m_run0))) catch { return }
+    assert_eq(cbpir_read_sym_str(main_blob, m_run0_fd.link_sym) catch { "" }, "keel_fn_bench_pkg0__run0")
+    assert_msg((m_run0_fd.flags & CBPIR_FN_IMPORTED) != 0, "imported run0 must set CBPIR_FN_IMPORTED")
+    assert_msg((m_run0_fd.flags & CBPIR_FN_PACKAGE_ABI) != 0, "imported run0 must set CBPIR_FN_PACKAGE_ABI")
+
+    let m_main = find_cbpir_func_by_name(main_blob, "main")
+    let m_main_fd = cbpir_read_func(main_blob, builtin.truncate[u32](builtin.bitcast[u64](m_main))) catch { return }
+    assert_eq(cbpir_read_sym_str(main_blob, m_main_fd.link_sym) catch { "" }, "keel_fn_main")
+
+    // Verify A5 + A6 + A7 opcodes
+    assert_msg(count_opcode(main_blob, CBPIR_OP_FMT_SPEC) >= 1, "expected CBPIR_OP_FMT_SPEC for f\"{acc}\"")
+    assert_msg(count_opcode(main_blob, CBPIR_OP_SIZEOF) >= 1, "expected CBPIR_OP_SIZEOF")
+    assert_msg(count_opcode(main_blob, CBPIR_OP_ALIGNOF) >= 1, "expected CBPIR_OP_ALIGNOF")
+    assert_msg(count_opcode(main_blob, CBPIR_OP_BITCAST) >= 1, "expected CBPIR_OP_BITCAST")
+    assert_msg(count_opcode(main_blob, CBPIR_OP_ASSERT) >= 1, "expected CBPIR_OP_ASSERT")
+    assert_msg(count_opcode(main_blob, CBPIR_OP_PTR_LOAD) >= 1, "expected CBPIR_OP_PTR_LOAD")
+    assert_msg(count_opcode(main_blob, CBPIR_OP_PTR_STORE) >= 1, "expected CBPIR_OP_PTR_STORE")
+    assert_msg(count_opcode(main_blob, CBPIR_OP_FOR) >= 1, "expected CBPIR_OP_FOR")
+
     assert(domain.audit())
 }

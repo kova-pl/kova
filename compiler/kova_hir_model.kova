@@ -115,6 +115,9 @@ pub const HIR_EFLAG_UNLIKELY: u16 = 16
 pub const HIR_EFLAG_BORROW_LOAN: u16 = 32
 pub const HIR_EFLAG_CALLBACK_LOAN: u16 = 64
 pub const HIR_EFLAG_TLS_ADDR: u16 = 128
+pub const HIR_EFLAG_BUILTIN: u16 = 256
+pub const HIR_EFLAG_BUILTIN_HAS_TARG: u16 = 512
+pub const HIR_EFLAG_TRAIT_METHOD: u16 = 1024
 
 // Field[Root, Leaf] runtime op subcodes (stored in data3 of HIR_EXPR_FIELD_OP)
 pub const HIR_FOP_GET: u32 = 1
@@ -197,6 +200,31 @@ pub struct HirTraitDef {
     pub method_start: u32,
     pub method_len: u32,
     pub span: AstSpan,
+}
+
+pub struct HirTraitMethodDef {
+    pub trait_id: DefId,
+    pub name_sym: SymId,
+    pub param_start: u32,
+    pub param_len: u32,
+    pub ret_type: TypeId,
+    pub has_self: bool,
+    pub is_mut_self: bool,
+    pub span: AstSpan,
+}
+
+pub struct HirTypeParamBound {
+    pub owner_fn_id: DefId,
+    pub param_idx: u32,
+    pub trait_id: DefId,
+    pub trait_sym: SymId,
+}
+
+pub struct HirMonoCallSite {
+    pub expr_id: ExprId,
+    pub generic_fn_id: DefId,
+    pub targ_start: u32,
+    pub targ_len: u32,
 }
 
 pub struct HirImplDef {
@@ -515,6 +543,9 @@ pub struct TypedHir {
     pub fields: DomainVec[HirFieldDef],
     pub variants: DomainVec[HirVariantDef],
     pub traits: DomainVec[HirTraitDef],
+    pub trait_methods: DomainVec[HirTraitMethodDef],
+    pub type_param_bounds: DomainVec[HirTypeParamBound],
+    pub mono_sites: DomainVec[HirMonoCallSite],
     pub impls: DomainVec[HirImplDef],
     pub globals: DomainVec[HirGlobal],
     pub funcs: DomainVec[HirFunc],
@@ -555,6 +586,9 @@ impl TypedHir {
             fields: DomainVec[HirFieldDef].with_capacity(32),
             variants: DomainVec[HirVariantDef].with_capacity(16),
             traits: DomainVec[HirTraitDef].with_capacity(8),
+            trait_methods: DomainVec[HirTraitMethodDef].with_capacity(16),
+            type_param_bounds: DomainVec[HirTypeParamBound].with_capacity(16),
+            mono_sites: DomainVec[HirMonoCallSite].with_capacity(16),
             impls: DomainVec[HirImplDef].with_capacity(8),
             globals: DomainVec[HirGlobal].with_capacity(8),
             funcs: DomainVec[HirFunc].with_capacity(32),
@@ -584,6 +618,9 @@ impl TypedHir {
         self.fields.destroy()
         self.variants.destroy()
         self.traits.destroy()
+        self.trait_methods.destroy()
+        self.type_param_bounds.destroy()
+        self.mono_sites.destroy()
         self.impls.destroy()
         self.globals.destroy()
         self.funcs.destroy()
@@ -711,7 +748,70 @@ impl TypedHir {
         return HIR_NONE
     }
 
+    pub fn find_trait_method_for_param(self, owner_fn_id: DefId, param_idx: u32, method_name: String) -> u32 {
+        let mut bi: i64 = 0
+        while bi < self.type_param_bounds.len() {
+            let b = self.type_param_bounds.index_get(bi)
+            if b.owner_fn_id == owner_fn_id && b.param_idx == param_idx && b.trait_id != HIR_NONE {
+                let tidx = hir_i64(b.trait_id)
+                if tidx >= 0 && tidx < self.traits.len() {
+                    let tr = self.traits.index_get(tidx)
+                    let mut mi: i64 = 0
+                    while mi < hir_i64(tr.method_len) {
+                        let tm_idx = tr.method_start + hir_u32(mi)
+                        let tm = self.trait_methods.index_get(hir_i64(tm_idx))
+                        if str_eq(self.pool.sym_text(tm.name_sym), method_name) {
+                            return tm_idx
+                        }
+                        mi += 1
+                    }
+                }
+            }
+            bi += 1
+        }
+        return HIR_NONE
+    }
+
+    pub fn fn_has_trait_bounds(self, fn_id: DefId) -> bool {
+        let mut bi: i64 = 0
+        while bi < self.type_param_bounds.len() {
+            if self.type_param_bounds.index_get(bi).owner_fn_id == fn_id {
+                return true
+            }
+            bi += 1
+        }
+        return false
+    }
+
     pub fn error_count(self) -> i64 {
         return self.diags.error_count()
     }
+}
+
+pub fn hir_mangle_pkg_name(pkg: String) -> String {
+    let n = str_len(pkg)
+    if n == 0 { return "" }
+    let mut out = ""
+    let mut seg_start: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(pkg, i)
+        if ch == 46 || ch == 45 || ch == 47 || ch == 58 {
+            if i > seg_start { out = out + str_slice(pkg, seg_start, i) }
+            out = out + "_"
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    if seg_start < n { out = out + str_slice(pkg, seg_start, n) }
+    return out
+}
+
+pub fn hir_mangle_fn_link(pkg_name: String, full_name: String, is_extern: bool, is_method: bool, is_poly: bool) -> String {
+    if is_extern { return full_name }
+    if !is_method && str_eq(full_name, "main") { return "keel_fn_main" }
+    let pm = hir_mangle_pkg_name(pkg_name)
+    let base = if !str_eq(pm, "") { "keel_fn_" + pm + "__" + full_name } else { "keel_fn_" + full_name }
+    if is_poly { return base + "$poly" }
+    return base
 }

@@ -9,6 +9,7 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_check_closures
+import kova_hir_mono
 import stage1.storage.vec.{DomainVec}
 
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
@@ -310,11 +311,18 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                         "field `" + fname + "` of imported struct `" + hir.pool.sym_text(td.name_sym) + "` is private")
                 }
                 let mut fty = fd.type_id
-                if rrow.extra_len > 0 && hir.pool.type_row(fty).kind == HIR_TY_PARAM {
-                    let pidx = hir.pool.type_row(fty).first
-                    if hir_i64(pidx) < hir_i64(rrow.extra_len) {
-                        fty = hir.pool.extra_at(rrow.extra_start + pidx)
+                let base_rrow = if rrow.kind == HIR_TY_REF || rrow.kind == HIR_TY_PTR || rrow.kind == HIR_TY_PTR_MUT {
+                    hir.pool.type_row(rrow.first)
+                } else { rrow }
+                if base_rrow.extra_len > 0 {
+                    let ftargs = DomainVec[u32].with_capacity(hir_i64(base_rrow.extra_len))
+                    let mut fi_t: i64 = 0
+                    while fi_t < hir_i64(base_rrow.extra_len) {
+                        ftargs.push(hir.pool.extra_at(base_rrow.extra_start + hir_u32(fi_t)))
+                        fi_t += 1
                     }
+                    fty = hir_subst_type_list(hir, fty, ftargs)
+                    ftargs.destroy()
                 }
                 let eid = hir.alloc_expr(HIR_EXPR_FIELD, HIR_EFLAG_NONE, fty, node.span, recv, fd.name_sym, 0, 0)
                 return (eid, st1)
@@ -346,29 +354,11 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         } else if !str_eq(sname, "") {
             hir.diags.error("E0201", node.span, "unknown struct `" + sname + "`")
         }
+        let st_targs = DomainVec[u32].with_capacity(4)
+        defer st_targs.destroy()
         if targs_node_id != AST_NONE && stid != HIR_TID_ERROR {
-            let tn = arena.node(targs_node_id)
-            let as_ = hir_i64(tn.data1)
-            let al_ = hir_i64(tn.data2)
-            let targs = DomainVec[u32].with_capacity(al_)
-            let mut ti: i64 = 0
-            while ti < al_ {
-                let ta = arena.extra_at(hir_u32(as_ + ti))
-                let tan = arena.node(ta)
-                if tan.kind == AST_EXPR_IDENT {
-                    let tstr = arena.str_at(tan.data0)
-                    let p = hir.pool.lookup_primitive(tstr)
-                    if p != HIR_NONE { targs.push(p) }
-                    else if let Some(tp) = st.tparams.get(tstr) { targs.push(tp) }
-                    else if let Some(d) = ctx.type_by_name.get(tstr) { targs.push(hir.types.index_get(hir_i64(d)).type_id) }
-                    else { targs.push(HIR_TID_UNKNOWN) }
-                } else {
-                    targs.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, ta))
-                }
-                ti += 1
-            }
-            stid = hir.pool.intern_generic_inst(stid, targs)
-            targs.destroy()
+            hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, targs_node_id, st_targs)
+            stid = hir.pool.intern_generic_inst(stid, st_targs)
         }
         let mut cur_st = st
         let field_vals = DomainVec[u32].with_capacity(f_len)
@@ -381,7 +371,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 let mut fexp = HIR_NONE
                 if def_id != HIR_NONE && sf.flags == 0 {
                     if let Some(fd) = hir_find_field_on_def(hir, def_id, fname) {
-                        fexp = fd.type_id
+                        fexp = hir_subst_type_list(hir, fd.type_id, st_targs)
                     } else {
                         hir.diags.error("E0204", sf.span, "unknown field `" + fname + "` in struct `" + sname + "`")
                     }
@@ -483,19 +473,37 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let len = hir_i64(node.data2)
         let mut cur_st = st
         let parts = DomainVec[u32].with_capacity(len)
+        let specs = DomainVec[u32].with_capacity(len)
         defer parts.destroy()
+        defer specs.destroy()
         let mut i: i64 = 0
         while i < len {
             let pid = arena.extra_at(hir_u32(start + i))
             let pn = arena.node(pid)
-            let expr_node = if pn.kind == AST_EXPR_TEMPLATE_HOLE { pn.data0 } else { pid }
-            let (pe, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, expr_node, HIR_NONE)
-            cur_st = next_st
-            parts.push(pe)
+            if pn.kind == AST_EXPR_TEMPLATE_HOLE {
+                let (pe, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, pn.data0, HIR_NONE)
+                cur_st = next_st
+                parts.push(pe)
+                let raw_spec = if pn.data1 != AST_NONE { arena.str_at(pn.data1) } else { "" }
+                let spec_str = if str_eq(raw_spec, "") { "-" } else { raw_spec }
+                specs.push(hir.pool.intern_sym(spec_str))
+            } else if pn.kind == AST_EXPR_STR {
+                // Template text chunks from `parse_template_expr` are already unquoted.
+                let sym = hir.pool.intern_sym(arena.str_at(pn.data0))
+                let pe = hir.alloc_expr(HIR_EXPR_STR, HIR_EFLAG_NONE, HIR_TID_STRING, pn.span, sym, 0, 0, 0)
+                parts.push(pe)
+                specs.push(HIR_NONE)
+            } else {
+                let (pe, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, pid, HIR_NONE)
+                cur_st = next_st
+                parts.push(pe)
+                specs.push(HIR_NONE)
+            }
             i += 1
         }
         let ps = hir.push_extra_vec(parts)
-        let eid = hir.alloc_expr(HIR_EXPR_TEMPLATE, HIR_EFLAG_NONE, HIR_TID_STRING, node.span, ps, hir_u32(parts.len()), 0, 0)
+        let ss = hir.push_extra_vec(specs)
+        let eid = hir.alloc_expr(HIR_EXPR_TEMPLATE, HIR_EFLAG_NONE, HIR_TID_STRING, node.span, ps, hir_u32(parts.len()), ss, hir_u32(specs.len()))
         return (eid, cur_st)
     }
 
@@ -640,7 +648,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
 }
 
 
-// ── Call & Method Call Checking (C1 + C2 + C3 + $poly) ────────────────────────
+// ── Call & Method Call Checking (C1 + C2 + C3 + A5/A8/A9 + $poly) ─────────────
 
 pub fn unwrap_call_arg(arena: AstArena, arg_node_id: u32) -> (u32, bool) {
     let an = arena.node(arg_node_id)
@@ -650,6 +658,80 @@ pub fn unwrap_call_arg(arena: AstArena, arg_node_id: u32) -> (u32, bool) {
     return (arg_node_id, false)
 }
 
+fn check_builtin_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
+                      ctx: HirResolveContext, mut st: FnCheckState, node: AstNode,
+                      bname: String, explicit_targs_ast: u32, a_start: i64, a_len: i64) -> Option[(ExprId, FnCheckState)] {
+    let is_io_or_ctrl = str_eq(bname, "println") || str_eq(bname, "print") || str_eq(bname, "print_str") ||
+        str_eq(bname, "eprintln") || str_eq(bname, "trap") || str_eq(bname, "assert") ||
+        str_eq(bname, "assert_msg") || str_eq(bname, "assert_eq")
+    let is_size = str_eq(bname, "sizeof") || str_eq(bname, "alignof")
+    let is_ptr_mem = str_eq(bname, "ptr_load") || str_eq(bname, "ptr_store")
+    let is_builtin_ns = str_eq(bname, "builtin.to") || str_eq(bname, "builtin.lossy_to") ||
+        str_eq(bname, "builtin.bitcast") || str_eq(bname, "builtin.truncate") || str_eq(bname, "builtin.addr")
+    let is_ptr_ns = str_eq(bname, "ptr.from_addr") || str_eq(bname, "ptr.null")
+    if !is_io_or_ctrl && !is_size && !is_ptr_mem && !is_builtin_ns && !is_ptr_ns {
+        return None
+    }
+
+    let targs = DomainVec[u32].with_capacity(2)
+    defer targs.destroy()
+    if explicit_targs_ast != AST_NONE {
+        hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, explicit_targs_ast, targs)
+    }
+    let has_targ = targs.len() > 0
+    let targ0: TypeId = if has_targ { targs.index_get(0) } else { HIR_TID_UNKNOWN }
+
+    let args_out = DomainVec[u32].with_capacity(a_len + 1)
+    defer args_out.destroy()
+    let mut cur_st = st
+    let mut ai: i64 = 0
+    while ai < a_len {
+        let (arg_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
+        let mut aexp: TypeId = HIR_NONE
+        if (str_eq(bname, "assert") || str_eq(bname, "assert_msg")) && ai == 0 { aexp = HIR_TID_BOOL }
+        else if str_eq(bname, "ptr_store") && ai == 2 && has_targ { aexp = targ0 }
+        let (ae, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arg_ast, aexp)
+        cur_st = next_st
+        args_out.push(ae)
+        ai += 1
+    }
+
+    let mut ret_ty: TypeId = HIR_TID_VOID
+    let mut flags: u16 = HIR_EFLAG_BUILTIN
+    if is_size {
+        ret_ty = HIR_TID_I64
+        flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
+    } else if str_eq(bname, "ptr_load") {
+        ret_ty = targ0
+        flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
+    } else if str_eq(bname, "ptr_store") {
+        ret_ty = HIR_TID_VOID
+        flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
+    } else if str_eq(bname, "builtin.addr") {
+        ret_ty = HIR_TID_USIZE
+    } else if is_builtin_ns {
+        ret_ty = targ0
+        flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
+    } else if str_eq(bname, "ptr.from_addr") {
+        let r = hir.pool.type_row(targ0)
+        ret_ty = if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT { targ0 } else { hir.pool.intern_ptr(targ0, true) }
+        flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
+    } else if str_eq(bname, "ptr.null") {
+        let r = hir.pool.type_row(targ0)
+        ret_ty = if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT { targ0 } else { hir.pool.intern_ptr(targ0, false) }
+        flags = flags | HIR_EFLAG_BUILTIN_HAS_TARG
+    }
+
+    let n_args = hir_u32(args_out.len())
+    if (flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0 {
+        args_out.push(if str_eq(bname, "ptr.from_addr") || str_eq(bname, "ptr.null") { ret_ty } else { targ0 })
+    }
+    let as_ = hir.push_extra_vec(args_out)
+    let bsym = hir.pool.intern_sym(bname)
+    let eid = hir.alloc_expr(HIR_EXPR_CALL, flags, ret_ty, node.span, HIR_NONE, as_, n_args, bsym)
+    return Some((eid, cur_st))
+}
+
 pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                    ctx: HirResolveContext, mut st: FnCheckState, node: AstNode, expected: TypeId) -> (ExprId, FnCheckState) {
     let callee_ast_id = node.data0
@@ -657,10 +739,137 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     let a_len = hir_i64(node.data2)
     let callee_ast = arena.node(callee_ast_id)
 
-    // 1. Method calls (`recv.method(args...)`) including C3 `Field` methods!
-    if callee_ast.kind == AST_EXPR_FIELD {
-        let mname = arena.str_at(callee_ast.data1)
-        let (recv_e, mut cur_st) = check_expr(arena, stream_opt, hir, ctx, st, callee_ast.data0, HIR_NONE)
+    // 0. Check namespace builtins (`builtin.to[T](x)`, `builtin.addr(p)`, `ptr.from_addr[T](a)`, `ptr.null[T]()`)
+    if callee_ast.kind == AST_EXPR_INDEX && arena.node(callee_ast.data0).kind == AST_EXPR_FIELD {
+        let fn_field = arena.node(callee_ast.data0)
+        if arena.node(fn_field.data0).kind == AST_EXPR_IDENT {
+            let ns = arena.str_at(arena.node(fn_field.data0).data0)
+            if str_eq(ns, "builtin") || str_eq(ns, "ptr") {
+                let q = ns + "." + arena.str_at(fn_field.data1)
+                if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, q, callee_ast_id, a_start, a_len) {
+                    return res
+                }
+            }
+        }
+    }
+    if callee_ast.kind == AST_EXPR_FIELD && arena.node(callee_ast.data0).kind == AST_EXPR_IDENT {
+        let ns = arena.str_at(arena.node(callee_ast.data0).data0)
+        if str_eq(ns, "builtin") || str_eq(ns, "ptr") {
+            let q = ns + "." + arena.str_at(callee_ast.data1)
+            if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, q, AST_NONE, a_start, a_len) {
+                return res
+            }
+        }
+    }
+
+    // 1. Method calls (`recv.method(args...)`, `Type[T].new(...)`, `recv.method[U](...)`, `pkg.fn(...)`)
+    let mut is_field_call = callee_ast.kind == AST_EXPR_FIELD
+    let mut field_node = callee_ast
+    let mut meth_targs_ast: u32 = AST_NONE
+    if !is_field_call && callee_ast.kind == AST_EXPR_INDEX && arena.node(callee_ast.data0).kind == AST_EXPR_FIELD {
+        is_field_call = true
+        field_node = arena.node(callee_ast.data0)
+        meth_targs_ast = callee_ast_id
+    }
+    if is_field_call {
+        let mname = arena.str_at(field_node.data1)
+        // 1a. Qualified package function call (`pkg.foo(args...)`)
+        let recv_n = arena.node(field_node.data0)
+        if recv_n.kind == AST_EXPR_IDENT {
+            let rname = arena.str_at(recv_n.data0)
+            if let Some(_loc) = st.lookup_local(rname) {
+                // local variable; fall through to instance method
+            } else if !ctx.global_by_name.contains(rname) && !ctx.type_by_name.contains(rname) {
+                let mut qbase = rname
+                if let Some(mapped) = ctx.import_aliases.get(rname) { qbase = mapped }
+                let qfn = qbase + "." + mname
+                if let Some(fid) = ctx.func_by_name.get(qfn) {
+                    return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, qfn, fid, meth_targs_ast, a_start, a_len)
+                }
+            }
+        }
+
+        // 1b. Static / Generic type associated call (`Type[T].new(...)`, `ArenaMgr.unbounded()`, `Enum.Variant(x)`)
+        let recv_targs = DomainVec[u32].with_capacity(4)
+        defer recv_targs.destroy()
+        let (is_static_type, static_owner_tid, static_inst_tid) = hir_try_resolve_static_type_recv(arena, stream_opt, hir, ctx, st, field_node.data0, recv_targs)
+        if is_static_type {
+            let method_fid = hir.find_method_on_type(static_owner_tid, mname)
+            // Check enum variant constructor with payload (`Mode.Safe(42)`)
+            let owner_def_id = hir_base_type_def_id(hir, static_owner_tid)
+            if method_fid == HIR_NONE && owner_def_id != HIR_NONE && hir.types.index_get(hir_i64(owner_def_id)).kind == HIR_TY_ENUM {
+                let mut cur_st = st
+                let mut pay_e: ExprId = HIR_NONE
+                if a_len >= 1 {
+                    let (a0, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
+                    let (e0, st1) = check_expr(arena, stream_opt, hir, ctx, cur_st, a0, HIR_NONE)
+                    pay_e = e0
+                    cur_st = st1
+                }
+                let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, static_inst_tid, node.span, hir.pool.intern_sym(mname), pay_e, owner_def_id, 0)
+                return (eid, cur_st)
+            }
+            if meth_targs_ast != AST_NONE {
+                hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, meth_targs_ast, recv_targs)
+            }
+            let args_out = DomainVec[u32].with_capacity(a_len)
+            defer args_out.destroy()
+            let mut cur_st = st
+            let mut ret_ty: TypeId = static_inst_tid
+            let mut cflags: u16 = HIR_EFLAG_NONE
+            if method_fid != HIR_NONE {
+                let mf = hir.funcs.index_get(hir_i64(method_fid))
+                ret_ty = hir_subst_type_list(hir, mf.ret_type, recv_targs)
+                if mf.is_generic { cflags = cflags | HIR_EFLAG_POLY_WITNESS }
+                let mut ai: i64 = 0
+                let mut any_eff_cb_susp = false
+                while ai < a_len {
+                    let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
+                    let p_exp = if ai < hir_i64(mf.param_len) {
+                        hir_subst_type_list(hir, hir.params.index_get(hir_i64(mf.param_start) + ai).type_id, recv_targs)
+                    } else { HIR_NONE }
+                    let (ae, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arg_ast, p_exp)
+                    cur_st = next_st
+                    if is_mut_arg {
+                        let mut ex = hir.exprs.index_get(hir_i64(ae))
+                        ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
+                        let mut es = hir.exprs
+                        es.index_set(hir_i64(ae), ex)
+                    }
+                    if ai < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](ai))) != 0 {
+                        if expr_may_suspend_as_callback(hir, cur_st, ae) { any_eff_cb_susp = true }
+                    }
+                    args_out.push(ae)
+                    ai += 1
+                }
+                if mf.effects_of_param_mask != 0 {
+                    if any_eff_cb_susp {
+                        cur_st.direct_suspends = true
+                        if str_eq(cur_st.direct_suspend_reason, "") { cur_st.direct_suspend_reason = mname + "(suspending callback)" }
+                    }
+                } else {
+                    hir.call_edges.push(HirCallEdge { caller_fn_id: cur_st.fn_def_id, callee_fn_id: method_fid, span: node.span })
+                }
+            } else {
+                let mut ai: i64 = 0
+                while ai < a_len {
+                    let (arg_ast, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
+                    let (ae, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arg_ast, HIR_NONE)
+                    cur_st = next_st
+                    args_out.push(ae)
+                    ai += 1
+                }
+            }
+            let as_ = hir.push_extra_vec(args_out)
+            let eid = hir.alloc_expr(HIR_EXPR_CALL, cflags, ret_ty, node.span, method_fid, as_, hir_u32(args_out.len()), 0)
+            if method_fid != HIR_NONE && recv_targs.len() > 0 {
+                hir_record_mono_call(hir, eid, method_fid, recv_targs)
+            }
+            return (eid, cur_st)
+        }
+
+        // 1c. Instance method call (`recv.method(args...)`)
+        let (recv_e, mut cur_st) = check_expr(arena, stream_opt, hir, ctx, st, field_node.data0, HIR_NONE)
         let rty = hir.exprs.index_get(hir_i64(recv_e)).type_id
         let rrow = hir.pool.type_row(rty)
 
@@ -671,27 +880,98 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
         }
 
+        // Trait method call on generic `HIR_TY_PARAM` (e.g. `op.step(x)` for `T: Step0`) or `dyn Trait`!
+        if rrow.kind == HIR_TY_PARAM || rrow.kind == HIR_TY_DYN {
+            let mut tm_idx: u32 = HIR_NONE
+            if rrow.kind == HIR_TY_PARAM {
+                tm_idx = hir.find_trait_method_for_param(cur_st.fn_def_id, rrow.first, mname)
+            } else {
+                let tr_name = hir.pool.sym_text(rrow.name_sym)
+                let tr_id = if rrow.def_id != HIR_NONE { rrow.def_id } else { ctx.trait_by_name.get(tr_name) ?? HIR_NONE }
+                if tr_id != HIR_NONE && hir_i64(tr_id) < hir.traits.len() {
+                    let tr = hir.traits.index_get(hir_i64(tr_id))
+                    let mut mi: i64 = 0
+                    while mi < hir_i64(tr.method_len) {
+                        let cand = tr.method_start + hir_u32(mi)
+                        if str_eq(hir.pool.sym_text(hir.trait_methods.index_get(hir_i64(cand)).name_sym), mname) {
+                            tm_idx = cand
+                            break
+                        }
+                        mi += 1
+                    }
+                }
+            }
+            if tm_idx != HIR_NONE {
+                let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
+                let args_out = DomainVec[u32].with_capacity(a_len + 1)
+                defer args_out.destroy()
+                if tm.has_self { args_out.push(recv_e) }
+                let p_off: i64 = if tm.has_self { 1 } else { 0 }
+                let mut ai: i64 = 0
+                while ai < a_len {
+                    let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
+                    let p_idx = p_off + ai
+                    let p_exp = if p_idx < hir_i64(tm.param_len) {
+                        hir.params.index_get(hir_i64(tm.param_start) + p_idx).type_id
+                    } else { HIR_NONE }
+                    let (ae, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arg_ast, p_exp)
+                    cur_st = next_st
+                    if is_mut_arg {
+                        let mut ex = hir.exprs.index_get(hir_i64(ae))
+                        ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
+                        let mut es = hir.exprs
+                        es.index_set(hir_i64(ae), ex)
+                    }
+                    args_out.push(ae)
+                    ai += 1
+                }
+                let as_ = hir.push_extra_vec(args_out)
+                let eid = hir.alloc_expr(HIR_EXPR_METHOD_CALL, HIR_EFLAG_TRAIT_METHOD, tm.ret_type, node.span, HIR_NONE, as_, hir_u32(args_out.len()), tm_idx)
+                return (eid, cur_st)
+            }
+        }
+
         // Standard struct/enum method call
         let def_id = hir_base_type_def_id(hir, rty)
         let owner_tid = if def_id != HIR_NONE { hir.types.index_get(hir_i64(def_id)).type_id } else { rty }
         let method_fid = hir.find_method_on_type(owner_tid, mname)
+        // Collect receiver generic type args + explicit method type args if any
+        let m_targs = DomainVec[u32].with_capacity(4)
+        defer m_targs.destroy()
+        let base_rrow = if rrow.kind == HIR_TY_REF || rrow.kind == HIR_TY_PTR || rrow.kind == HIR_TY_PTR_MUT {
+            hir.pool.type_row(rrow.first)
+        } else { rrow }
+        if base_rrow.kind == HIR_TY_STRUCT && base_rrow.extra_len > 0 {
+            let mut rti: i64 = 0
+            while rti < hir_i64(base_rrow.extra_len) {
+                m_targs.push(hir.pool.extra_at(base_rrow.extra_start + hir_u32(rti)))
+                rti += 1
+            }
+        }
+        if meth_targs_ast != AST_NONE {
+            hir_collect_expr_type_args(arena, stream_opt, hir, ctx, cur_st, meth_targs_ast, m_targs)
+        }
+
         let args_out = DomainVec[u32].with_capacity(a_len + 1)
         defer args_out.destroy()
-        args_out.push(recv_e)
         let mut ret_ty: TypeId = HIR_TID_UNKNOWN
         let mut poly_flag: u16 = HIR_EFLAG_NONE
+        let mut has_self = true
         if method_fid != HIR_NONE {
             let mf = hir.funcs.index_get(hir_i64(method_fid))
-            ret_ty = mf.ret_type
+            ret_ty = hir_subst_type_list(hir, mf.ret_type, m_targs)
             if mf.is_generic { poly_flag = HIR_EFLAG_POLY_WITNESS }
-            let has_self = mf.param_len > 0 && hir.params.index_get(hir_i64(mf.param_start)).is_self
+            has_self = mf.param_len > 0 && hir.params.index_get(hir_i64(mf.param_start)).is_self
+            if has_self { args_out.push(recv_e) }
             let p_offset: i64 = if has_self { 1 } else { 0 }
             let mut ai: i64 = 0
             let mut any_eff_cb_susp = false
             while ai < a_len {
                 let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
                 let p_idx = p_offset + ai
-                let p_exp = if p_idx < hir_i64(mf.param_len) { hir.params.index_get(hir_i64(mf.param_start) + p_idx).type_id } else { HIR_NONE }
+                let p_exp = if p_idx < hir_i64(mf.param_len) {
+                    hir_subst_type_list(hir, hir.params.index_get(hir_i64(mf.param_start) + p_idx).type_id, m_targs)
+                } else { HIR_NONE }
                 let (ae, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arg_ast, p_exp)
                 cur_st = next_st
                 if is_mut_arg {
@@ -700,7 +980,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     let mut es = hir.exprs
                     es.index_set(hir_i64(ae), ex)
                 }
-                if (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
+                if p_idx < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
                     if expr_may_suspend_as_callback(hir, cur_st, ae) { any_eff_cb_susp = true }
                 }
                 args_out.push(ae)
@@ -717,6 +997,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                 hir.call_edges.push(HirCallEdge { caller_fn_id: cur_st.fn_def_id, callee_fn_id: method_fid, span: node.span })
             }
         } else {
+            args_out.push(recv_e)
             let mut ai: i64 = 0
             while ai < a_len {
                 let (arg_ast, _is_mut) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
@@ -727,11 +1008,15 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
         }
         let as_ = hir.push_extra_vec(args_out)
-        let eid = hir.alloc_expr(HIR_EXPR_METHOD_CALL, poly_flag, ret_ty, node.span, method_fid, as_, hir_u32(args_out.len()), 0)
+        let call_kind: u16 = if method_fid != HIR_NONE && !has_self { HIR_EXPR_CALL } else { HIR_EXPR_METHOD_CALL }
+        let eid = hir.alloc_expr(call_kind, poly_flag, ret_ty, node.span, method_fid, as_, hir_u32(args_out.len()), 0)
+        if method_fid != HIR_NONE && m_targs.len() > 0 {
+            hir_record_mono_call(hir, eid, method_fid, m_targs)
+        }
         return (eid, cur_st)
     }
 
-    // 2. Direct named calls (`foo(args...)` or `foo[T](args...)` or builtins `Some`/`Ok`/`Err`/`yield`/`spawn`)
+    // 2. Direct named calls (`foo(args...)` or `foo[T](args...)` or builtins)
     let mut direct_name = ""
     let mut explicit_targs_ast: u32 = AST_NONE
     if callee_ast.kind == AST_EXPR_IDENT {
@@ -739,6 +1024,14 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     } else if callee_ast.kind == AST_EXPR_INDEX && arena.node(callee_ast.data0).kind == AST_EXPR_IDENT {
         direct_name = arena.str_at(arena.node(callee_ast.data0).data0)
         explicit_targs_ast = callee_ast_id
+    }
+
+    // Compiler intrinsics with type args (`sizeof[T]`, `alignof[T]`, `ptr_load[T]`, `ptr_store[T]`)
+    if str_eq(direct_name, "sizeof") || str_eq(direct_name, "alignof") ||
+       str_eq(direct_name, "ptr_load") || str_eq(direct_name, "ptr_store") {
+        if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, direct_name, explicit_targs_ast, a_start, a_len) {
+            return res
+        }
     }
 
     // Option / Result constructors
@@ -909,117 +1202,11 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     }
     if !str_eq(lookup_fn, "") {
         if let Some(fid) = ctx.func_by_name.get(lookup_fn) {
-            let f = hir.funcs.index_get(hir_i64(fid))
-            let fmeta = ctx.meta_for_fn(fid)
-            if fmeta.is_deprecated && !st.allow_deprecated {
-                hir.diags.warn("W0911", node.span,
-                    "call to deprecated function `" + direct_name + "`" +
-                    (if str_eq(fmeta.deprecated_msg, "") { "" } else { ": " + fmeta.deprecated_msg }))
-            }
-
-            // Resolve explicit generic type arguments if any
-            let expl_targs = DomainVec[u32].with_capacity(4)
-            defer expl_targs.destroy()
-            if explicit_targs_ast != AST_NONE {
-                let tn = arena.node(explicit_targs_ast)
-                let ts = hir_i64(tn.data1)
-                let tl = hir_i64(tn.data2)
-                let mut ti: i64 = 0
-                while ti < tl {
-                    let ta = arena.extra_at(hir_u32(ts + ti))
-                    let tan = arena.node(ta)
-                    if tan.kind == AST_EXPR_IDENT {
-                        let tstr = arena.str_at(tan.data0)
-                        let pr = hir.pool.lookup_primitive(tstr)
-                        if pr != HIR_NONE { expl_targs.push(pr) }
-                        else if let Some(tp) = st.tparams.get(tstr) { expl_targs.push(tp) }
-                        else if let Some(d) = ctx.type_by_name.get(tstr) { expl_targs.push(hir.types.index_get(hir_i64(d)).type_id) }
-                        else { expl_targs.push(HIR_TID_UNKNOWN) }
-                    } else {
-                        expl_targs.push(hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, ta))
-                    }
-                    ti += 1
-                }
-            }
-
-            let mut cur_st = st
-            let mut ret_ty = f.ret_type
-            // Substitute explicit type args into return type
-            let mut ti: i64 = 0
-            while ti < expl_targs.len() {
-                ret_ty = hir_subst_type_param(hir, ret_ty, hir_u32(ti), expl_targs.index_get(ti))
-                ti += 1
-            }
-
-            let args_out = DomainVec[u32].with_capacity(a_len)
-            defer args_out.destroy()
-            let mut any_eff_cb_susp = false
-            let mut any_callback_loan = false
-            let mut ai: i64 = 0
-            while ai < a_len {
-                let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
-                let mut p_exp = if ai < hir_i64(f.param_len) {
-                    hir.params.index_get(hir_i64(f.param_start) + ai).type_id
-                } else { HIR_NONE }
-                let mut sti: i64 = 0
-                while sti < expl_targs.len() {
-                    p_exp = hir_subst_type_param(hir, p_exp, hir_u32(sti), expl_targs.index_get(sti))
-                    sti += 1
-                }
-                let (ae, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arg_ast, p_exp)
-                cur_st = next_st
-                let aty = hir.exprs.index_get(hir_i64(ae)).type_id
-                if is_mut_arg {
-                    let mut ex = hir.exprs.index_get(hir_i64(ae))
-                    ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
-                    let mut es = hir.exprs
-                    es.index_set(hir_i64(ae), ex)
-                    any_callback_loan = true
-                }
-                // Simple single-param generic return inference (`fn id[T](x: T) -> T`)
-                if f.is_generic && p_exp != HIR_NONE && hir.pool.type_row(p_exp).kind == HIR_TY_PARAM {
-                    ret_ty = hir_subst_type_param(hir, ret_ty, hir.pool.type_row(p_exp).first, aty)
-                }
-                if p_exp != HIR_NONE && !hir.pool.types_compatible(p_exp, aty) {
-                    hir.diags.error("E0202", node.span,
-                        "argument " + hir_fmt_i64(ai + 1) + " of `" + direct_name + "` expects `" +
-                        hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
-                }
-                // `@callback_send` check on callback arguments
-                if fmeta.is_callback_send && hir.pool.is_callable(aty) {
-                    let cid = find_closure_id_for_expr(hir, ae)
-                    if cid != HIR_NONE && !hir.closures.index_get(hir_i64(cid)).is_send {
-                        hir.diags.error("E0945", node.span,
-                            "callback passed to `@callback_send` function `" + direct_name + "` is not `Send`")
-                    }
-                }
-                // `@effects_of` propagation: check listed callback argument's suspension effect!
-                if ai < 64 && (f.effects_of_param_mask & (1 << builtin.bitcast[u64](ai))) != 0 {
-                    if expr_may_suspend_as_callback(hir, cur_st, ae) {
-                        any_eff_cb_susp = true
-                    }
-                }
-                args_out.push(ae)
-                ai += 1
-            }
-
-            if f.effects_of_param_mask != 0 {
-                if any_eff_cb_susp {
-                    cur_st.direct_suspends = true
-                    if str_eq(cur_st.direct_suspend_reason, "") {
-                        cur_st.direct_suspend_reason = direct_name + "(suspending callback)"
-                    }
-                }
-            } else {
-                hir.call_edges.push(HirCallEdge { caller_fn_id: cur_st.fn_def_id, callee_fn_id: fid, span: node.span })
-            }
-
-            let mut cflags: u16 = HIR_EFLAG_NONE
-            if f.is_generic { cflags = cflags | HIR_EFLAG_POLY_WITNESS }
-            if any_callback_loan { cflags = cflags | HIR_EFLAG_CALLBACK_LOAN }
-            let as_ = hir.push_extra_vec(args_out)
-            let eid = hir.alloc_expr(HIR_EXPR_CALL, cflags, ret_ty, node.span, fid, as_, hir_u32(args_out.len()), 0)
-            return (eid, cur_st)
+            return check_resolved_direct_call(arena, stream_opt, hir, ctx, st, node, direct_name, fid, explicit_targs_ast, a_start, a_len)
+        }
+        // Fallback runtime/builtin calls (`println`, `print`, `eprintln`, `trap`, `assert`, `assert_eq`, `assert_msg`)
+        if let Some(res) = check_builtin_call(arena, stream_opt, hir, ctx, st, node, direct_name, explicit_targs_ast, a_start, a_len) {
+            return res
         }
     }
 
@@ -1040,6 +1227,110 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
     let ret_ty = if hir.pool.is_callable(cty) { crow.first } else { HIR_TID_UNKNOWN }
     let as_ = hir.push_extra_vec(args_out)
     let eid = hir.alloc_expr(HIR_EXPR_INDIRECT_CALL, HIR_EFLAG_NONE, ret_ty, node.span, callee_e, as_, hir_u32(args_out.len()), HIR_NONE)
+    return (eid, cur_st)
+}
+
+fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
+                              ctx: HirResolveContext, st: FnCheckState, node: AstNode,
+                              direct_name: String, fid: DefId, explicit_targs_ast: u32,
+                              a_start: i64, a_len: i64) -> (ExprId, FnCheckState) {
+    let f = hir.funcs.index_get(hir_i64(fid))
+    let fmeta = ctx.meta_for_fn(fid)
+    if fmeta.is_deprecated && !st.allow_deprecated {
+        hir.diags.warn("W0911", node.span,
+            "call to deprecated function `" + direct_name + "`" +
+            (if str_eq(fmeta.deprecated_msg, "") { "" } else { ": " + fmeta.deprecated_msg }))
+    }
+
+    let expl_targs = DomainVec[u32].with_capacity(4)
+    defer expl_targs.destroy()
+    if explicit_targs_ast != AST_NONE {
+        hir_collect_expr_type_args(arena, stream_opt, hir, ctx, st, explicit_targs_ast, expl_targs)
+    }
+
+    let mut cur_st = st
+    let mut ret_ty = hir_subst_type_list(hir, f.ret_type, expl_targs)
+    let inferred_targs = DomainVec[u32].with_capacity(hir_i64(f.type_param_len) + 1)
+    defer inferred_targs.destroy()
+    let mut it_i: i64 = 0
+    while it_i < hir_i64(f.type_param_len) {
+        inferred_targs.push(if it_i < expl_targs.len() { expl_targs.index_get(it_i) } else { HIR_NONE })
+        it_i += 1
+    }
+
+    let args_out = DomainVec[u32].with_capacity(a_len)
+    defer args_out.destroy()
+    let mut any_eff_cb_susp = false
+    let mut any_callback_loan = false
+    let mut ai: i64 = 0
+    while ai < a_len {
+        let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
+        let mut p_exp = if ai < hir_i64(f.param_len) {
+            hir.params.index_get(hir_i64(f.param_start) + ai).type_id
+        } else { HIR_NONE }
+        p_exp = hir_subst_type_list(hir, p_exp, expl_targs)
+        let (ae, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, arg_ast, p_exp)
+        cur_st = next_st
+        let aty = hir.exprs.index_get(hir_i64(ae)).type_id
+        if is_mut_arg {
+            let mut ex = hir.exprs.index_get(hir_i64(ae))
+            ex.flags = ex.flags | HIR_EFLAG_MUT_ARG
+            let mut es = hir.exprs
+            es.index_set(hir_i64(ae), ex)
+            any_callback_loan = true
+        }
+        if f.is_generic && p_exp != HIR_NONE && hir.pool.type_row(p_exp).kind == HIR_TY_PARAM {
+            let tp_idx = hir.pool.type_row(p_exp).first
+            ret_ty = hir_subst_type_param(hir, ret_ty, tp_idx, aty)
+            if hir_i64(tp_idx) < inferred_targs.len() && inferred_targs.index_get(hir_i64(tp_idx)) == HIR_NONE {
+                let mut inf_ref = inferred_targs
+                inf_ref.index_set(hir_i64(tp_idx), aty)
+            }
+        }
+        if p_exp != HIR_NONE && !hir.pool.types_compatible(p_exp, aty) {
+            hir.diags.error("E0202", node.span,
+                "argument " + hir_fmt_i64(ai + 1) + " of `" + direct_name + "` expects `" +
+                hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
+        }
+        if fmeta.is_callback_send && hir.pool.is_callable(aty) {
+            let cid = find_closure_id_for_expr(hir, ae)
+            if cid != HIR_NONE && !hir.closures.index_get(hir_i64(cid)).is_send {
+                hir.diags.error("E0945", node.span,
+                    "callback passed to `@callback_send` function `" + direct_name + "` is not `Send`")
+            }
+        }
+        if ai < 64 && (f.effects_of_param_mask & (1 << builtin.bitcast[u64](ai))) != 0 {
+            if expr_may_suspend_as_callback(hir, cur_st, ae) { any_eff_cb_susp = true }
+        }
+        args_out.push(ae)
+        ai += 1
+    }
+
+    if f.effects_of_param_mask != 0 {
+        if any_eff_cb_susp {
+            cur_st.direct_suspends = true
+            if str_eq(cur_st.direct_suspend_reason, "") {
+                cur_st.direct_suspend_reason = direct_name + "(suspending callback)"
+            }
+        }
+    } else {
+        hir.call_edges.push(HirCallEdge { caller_fn_id: cur_st.fn_def_id, callee_fn_id: fid, span: node.span })
+    }
+
+    let mut cflags: u16 = HIR_EFLAG_NONE
+    if f.is_generic { cflags = cflags | HIR_EFLAG_POLY_WITNESS }
+    if any_callback_loan { cflags = cflags | HIR_EFLAG_CALLBACK_LOAN }
+    let as_ = hir.push_extra_vec(args_out)
+    let eid = hir.alloc_expr(HIR_EXPR_CALL, cflags, ret_ty, node.span, fid, as_, hir_u32(args_out.len()), 0)
+    if f.is_generic && inferred_targs.len() > 0 {
+        let mut all_resolved = true
+        let mut ci: i64 = 0
+        while ci < inferred_targs.len() {
+            if inferred_targs.index_get(ci) == HIR_NONE { all_resolved = false; break }
+            ci += 1
+        }
+        if all_resolved { hir_record_mono_call(hir, eid, fid, inferred_targs) }
+    }
     return (eid, cur_st)
 }
 

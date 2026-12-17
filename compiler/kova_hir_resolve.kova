@@ -13,7 +13,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_MOD_HAS_TLS,
     CBPIR_GLOBAL_TLS,
     CBPIR_FN_EXTERN, CBPIR_FN_BORROW_MUT_SELF,
-    CBPIR_FN_NO_SUSPEND, CBPIR_FN_IS_PUB,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_IS_PUB, CBPIR_FN_PACKAGE_ABI,
 }
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -21,8 +21,8 @@ import stage1.storage.map.{DomainMap}
 // ── Pass 1 & 2: Collect Top-Level Declarations ────────────────────────────────
 
 pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
-                    file_idx: i64, fn_node_id: u32, owner_type_id: TypeId, impl_id: DefId,
-                    impl_is_no_suspend: bool, parent_tparams: DomainMap[String, u32]) -> DefId {
+                    file_idx: i64, fn_node_id: u32, owner_type_id: TypeId, self_type_id: TypeId, impl_id: DefId,
+                    impl_is_no_suspend: bool, parent_tparams_node: u32) -> DefId {
     let fn_node = arena.node(fn_node_id)
     let name = arena.str_at(fn_node.data0)
     let hdr = hir_i64(fn_node.data1)
@@ -39,25 +39,27 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
 
     let tmap = DomainMap[String, u32].with_capacity(8)
     defer tmap.destroy()
-    // Inherit enclosing impl type parameters
-    let pkeys = parent_tparams.keys()
-    defer pkeys.destroy()
-    let mut ki: i64 = 0
-    while ki < pkeys.len() {
-        let k = pkeys.index_get(ki)
-        if let Some(v) = parent_tparams.get(k) {
-            let _old = tmap.insert(k, v)
-        }
-        ki += 1
-    }
-    let (tp_start, tp_len) = collect_type_params_into_map(arena, hir, tparams_node, tmap)
+    let all_tp_ids = DomainVec[u32].with_capacity(8)
+    defer all_tp_ids.destroy()
+    // Inherit enclosing impl type parameters in index order, then add fn's own type params
+    let parent_tp_count = collect_type_params_into_map_with_offset(arena, hir, parent_tparams_node, 0, tmap, all_tp_ids)
+    let own_tp_count = collect_type_params_into_map_with_offset(arena, hir, tparams_node, parent_tp_count, tmap, all_tp_ids)
+    let tp_len: u32 = parent_tp_count + own_tp_count
+    let tp_start: u32 = if tp_len > 0 { hir.push_extra_vec(all_tp_ids) } else { 0 }
 
     let mut cbpir_flags = ann.cbpir_fn_flags
     let mut eff_flags = ann.effect_flags
     let is_pub = (fn_node.flags & AST_FLAG_PUB) != 0
     let is_extern = (fn_node.flags & AST_FLAG_EXTERN) != 0
     let is_comptime = (fn_node.flags & AST_FLAG_COMPTIME) != 0
-    if is_pub { cbpir_flags = cbpir_flags | CBPIR_FN_IS_PUB }
+    let is_method = owner_type_id != HIR_NONE
+    let eff_self_ty = if self_type_id != HIR_NONE { self_type_id } else { owner_type_id }
+    if is_pub {
+        cbpir_flags = cbpir_flags | CBPIR_FN_IS_PUB
+        if !is_extern && !(owner_type_id == HIR_NONE && str_eq(name, "main")) {
+            cbpir_flags = cbpir_flags | CBPIR_FN_PACKAGE_ABI
+        }
+    }
     if is_extern { cbpir_flags = cbpir_flags | CBPIR_FN_EXTERN }
     if impl_is_no_suspend {
         cbpir_flags = cbpir_flags | CBPIR_FN_NO_SUSPEND
@@ -74,10 +76,10 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
         let is_move = (pn.flags & AST_FLAG_MOVE) != 0
         let is_self = str_eq(pname, "self")
         if is_self && is_mut { has_mut_self = true }
-        let pty = if is_self && pn.data1 == AST_NONE && owner_type_id != HIR_NONE {
-            owner_type_id
+        let pty = if is_self && pn.data1 == AST_NONE && eff_self_ty != HIR_NONE {
+            eff_self_ty
         } else {
-            hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, owner_type_id, pn.data1)
+            hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, eff_self_ty, pn.data1)
         }
         hir.params.push(HirParam {
             name_sym: hir.pool.intern_sym(pname),
@@ -135,7 +137,7 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
         }
     }
 
-    let ret_ty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, owner_type_id, ret_node)
+    let ret_ty = hir_resolve_ast_type(arena, stream_opt, hir, ctx, tmap, eff_self_ty, ret_node)
     let def_id = hir_u32(hir.funcs.len())
     let name_sym = hir.pool.intern_sym(name)
     let export_sym = if !str_eq(ann.export_name, "") {
@@ -145,18 +147,28 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
     } else {
         HIR_NONE
     }
-    let is_generic = tp_len > 0 || pkeys.len() > 0
+    let is_generic = tp_len > 0
+    let full_name = if is_method {
+        let oname = hir.pool.sym_text(hir.pool.type_row(owner_type_id).name_sym)
+        if !str_eq(oname, "") { oname + "." + name } else { name }
+    } else { name }
+    let link_str = hir_mangle_fn_link(hir.module.pkg_name, full_name, is_extern, is_method, is_generic)
+    let link_sym = hir.pool.intern_sym(link_str)
+
+    // Record trait bounds from enclosing impl and function type parameters
+    hir_record_type_param_bounds(arena, hir, ctx, parent_tparams_node, def_id, 0)
+    hir_record_type_param_bounds(arena, hir, ctx, tparams_node, def_id, parent_tp_count)
 
     hir.funcs.push(HirFunc {
         def_id: def_id,
         name_sym: name_sym,
-        link_sym: name_sym,
+        link_sym: link_sym,
         export_sym: export_sym,
         owner_type_id: owner_type_id,
         impl_id: impl_id,
         is_pub: is_pub,
         is_imported: false,
-        is_method: owner_type_id != HIR_NONE,
+        is_method: is_method,
         is_extern: is_extern,
         is_comptime: is_comptime,
         is_generic: is_generic,
@@ -573,11 +585,95 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 td.variant_len = v_count
                 let mut ts = hir.types
                 ts.index_set(hir_i64(def_id), td)
+            } else if decl.kind == AST_TRAIT_DECL {
+                let tname = arena.str_at(decl.data0)
+                let Some(tr_def_id) = ctx.trait_by_name.get(tname) else { i += 1; continue }
+                let hdr = hir_i64(decl.data1)
+                let tparams_node = arena.extra_at(hir_u32(hdr + 1))
+                let m_start_ast = hir_i64(arena.extra_at(hir_u32(hdr + 4)))
+                let m_len_ast = hir_i64(arena.extra_at(hir_u32(hdr + 5)))
+                let ttmap = DomainMap[String, u32].with_capacity(4)
+                let _ttp = collect_type_params_into_map(arena, hir, tparams_node, ttmap)
+                let tm_start = hir_u32(hir.trait_methods.len())
+                let mut tm_count: u32 = 0
+                let mut j: i64 = 0
+                while j < m_len_ast {
+                    let mid = arena.extra_at(hir_u32(m_start_ast + j))
+                    let mn = arena.node(mid)
+                    if mn.kind == AST_FN_DECL {
+                        let mname = arena.str_at(mn.data0)
+                        let mhdr = hir_i64(mn.data1)
+                        let mtparams_node = arena.extra_at(hir_u32(mhdr + 1))
+                        let mp_start_ast = hir_i64(arena.extra_at(hir_u32(mhdr + 2)))
+                        let mp_len_ast = hir_i64(arena.extra_at(hir_u32(mhdr + 3)))
+                        let mret_node = arena.extra_at(hir_u32(mhdr + 4))
+                        let mtmap = DomainMap[String, u32].with_capacity(4)
+                        let tkeys = ttmap.keys()
+                        let mut ki: i64 = 0
+                        while ki < tkeys.len() {
+                            let k = tkeys.index_get(ki)
+                            if let Some(v) = ttmap.get(k) { let _o = mtmap.insert(k, v) }
+                            ki += 1
+                        }
+                        tkeys.destroy()
+                        let _mtp = collect_type_params_into_map(arena, hir, mtparams_node, mtmap)
+                        let mp_start = hir_u32(hir.params.len())
+                        let mut has_self = false
+                        let mut is_mut_self = false
+                        let mut pi: i64 = 0
+                        while pi < mp_len_ast {
+                            let pn = arena.node(arena.extra_at(hir_u32(mp_start_ast + pi)))
+                            let pname = arena.str_at(pn.data0)
+                            let is_mut = (pn.flags & AST_FLAG_MUT) != 0
+                            let is_move = (pn.flags & AST_FLAG_MOVE) != 0
+                            let is_self = str_eq(pname, "self")
+                            if is_self {
+                                has_self = true
+                                if is_mut { is_mut_self = true }
+                            }
+                            let pty = if is_self && pn.data1 == AST_NONE {
+                                HIR_TID_UNKNOWN
+                            } else {
+                                hir_resolve_ast_type(arena, stream_opt, hir, ctx, mtmap, HIR_TID_UNKNOWN, pn.data1)
+                            }
+                            hir.params.push(HirParam {
+                                name_sym: hir.pool.intern_sym(pname),
+                                type_id: pty,
+                                is_mut: is_mut,
+                                is_move: is_move,
+                                is_self: is_self,
+                                is_callback: hir.pool.is_callable(pty),
+                                local_id: HIR_NONE,
+                            })
+                            pi += 1
+                        }
+                        let mret = hir_resolve_ast_type(arena, stream_opt, hir, ctx, mtmap, HIR_TID_UNKNOWN, mret_node)
+                        mtmap.destroy()
+                        hir.trait_methods.push(HirTraitMethodDef {
+                            trait_id: tr_def_id,
+                            name_sym: hir.pool.intern_sym(mname),
+                            param_start: mp_start,
+                            param_len: hir_u32(mp_len_ast),
+                            ret_type: mret,
+                            has_self: has_self,
+                            is_mut_self: is_mut_self,
+                            span: mn.span,
+                        })
+                        tm_count += 1
+                    }
+                    j += 1
+                }
+                ttmap.destroy()
+                let mut tr_upd = hir.traits.index_get(hir_i64(tr_def_id))
+                tr_upd.method_start = tm_start
+                tr_upd.method_len = tm_count
+                let mut trs = hir.traits
+                trs.index_set(hir_i64(tr_def_id), tr_upd)
             }
             i += 1
         }
 
-        // Pass 2c: Functions, Impl blocks, Trait methods
+        // Pass 2c: Functions, Impl blocks
         i = 0
         while i < d_len {
             let decl_id = arena.extra_at(hir_u32(d_start + i))
@@ -589,7 +685,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 total_stripped += ann_count_check.stripped_count
                 total_abi += ann_count_check.abi_count
                 ann_count_check.destroy()
-                let _fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, decl_id, HIR_NONE, HIR_NONE, false, empty_tparams)
+                let _fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, decl_id, HIR_NONE, HIR_NONE, HIR_NONE, false, AST_NONE)
             } else if decl.kind == AST_IMPL_DECL {
                 let hdr = hir_i64(decl.data0)
                 let ann_list = arena.extra_at(hir_u32(hdr))
@@ -630,7 +726,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         total_stripped += mann.stripped_count
                         total_abi += mann.abi_count
                         mann.destroy()
-                        let fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, m_id, owner_tid, impl_id, impl_no_susp, itmap)
+                        let fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, m_id, owner_tid, target_tid, impl_id, impl_no_susp, tparams_node)
                         method_ids.push(fid)
                     }
                     j += 1
@@ -751,11 +847,26 @@ pub fn hir_refresh_pkg_exports(mut hir: TypedHir) -> TypedHir {
     while i < hir.traits.len() {
         let tr = hir.traits.index_get(i)
         if tr.is_pub && !tr.is_imported {
+            let m_start = hir_u32(exp.str_pool.len())
+            let mut j: i64 = 0
+            while j < hir_i64(tr.method_len) {
+                let tm = hir.trait_methods.index_get(hir_i64(tr.method_start) + j)
+                let mut sig = hir.pool.sym_text(tm.name_sym) + "("
+                let mut pk: i64 = 0
+                while pk < hir_i64(tm.param_len) {
+                    if pk > 0 { sig = sig + "," }
+                    sig = sig + hir.pool.canonical_type_key(hir.params.index_get(hir_i64(tm.param_start) + pk).type_id)
+                    pk += 1
+                }
+                sig = sig + ")->" + hir.pool.canonical_type_key(tm.ret_type)
+                exp.str_pool.push(sig)
+                j += 1
+            }
             exp.traits.push(ExportedTrait {
                 pkg_name: hir.module.pkg_name,
                 name: hir.pool.sym_text(tr.name_sym),
-                method_start: 0,
-                method_len: 0,
+                method_start: m_start,
+                method_len: tr.method_len,
             })
         }
         i += 1

@@ -4,7 +4,8 @@ package stage1.pir.hir_to_cbpir_expr
 
 import stage1.kova_hir_model.{
     HirBlock, HirExpr, HirStmt, TypedHir,
-    HIR_EFLAG_LIKELY, HIR_EFLAG_UNLIKELY,
+    HIR_EFLAG_BUILTIN, HIR_EFLAG_BUILTIN_HAS_TARG, HIR_EFLAG_LIKELY,
+    HIR_EFLAG_TRAIT_METHOD, HIR_EFLAG_UNLIKELY,
     HIR_EXPR_ARRAY_LIT, HIR_EXPR_BINARY, HIR_EXPR_BLOCK, HIR_EXPR_BOOL,
     HIR_EXPR_CALL, HIR_EXPR_CAST, HIR_EXPR_CATCH, HIR_EXPR_CHAR, HIR_EXPR_CLOSURE,
     HIR_EXPR_ENUM_CTOR, HIR_EXPR_ERROR, HIR_EXPR_FIELD, HIR_EXPR_FIELD_COMPOSE,
@@ -22,11 +23,11 @@ import stage1.kova_hir_model.{
     HIR_STMT_EXPR, HIR_STMT_FOR, HIR_STMT_LET, HIR_STMT_RETURN, HIR_STMT_WHILE,
 }
 import stage1.kova_hir_pool.{
-    HIR_FN_KIND_NO_SUSPEND, HIR_NONE,
+    HIR_FN_KIND_NO_SUSPEND, HIR_NONE, HIR_TID_I64, HIR_TID_VOID,
     HIR_TY_DYN, HIR_TY_TUPLE,
     hir_i64,
 }
-import stage1.kova_syntax_arena.{AstSpan}
+import stage1.kova_syntax_arena.{AST_FLAG_INCLUSIVE, AstSpan}
 import stage1.pir.cbpir_format.{
     CbpirBlock,
     CBPIR_BLKF_DEFERRED, CBPIR_BLKF_ENTRY, CBPIR_BLKF_LOOP,
@@ -40,26 +41,26 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CATCH,
     CBPIR_OP_CLOSURE, CBPIR_OP_CONST, CBPIR_OP_CONTINUE, CBPIR_OP_DEFER,
     CBPIR_OP_DEREF, CBPIR_OP_DYN_CALL, CBPIR_OP_ENUM_CTOR, CBPIR_OP_EXPR_STMT,
-    CBPIR_OP_FIELD, CBPIR_OP_FN_ADDR, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR,
+    CBPIR_OP_FIELD, CBPIR_OP_FMT_SPEC, CBPIR_OP_FN_ADDR, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR,
     CBPIR_OP_INVOKE, CBPIR_OP_LET, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
     CBPIR_OP_NEG, CBPIR_OP_NEW, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_ORELSE,
-    CBPIR_OP_PARAM, CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET,
+    CBPIR_OP_RETURN, CBPIR_OP_SELECT_WAIT, CBPIR_OP_SET,
     CBPIR_OP_SLICE_INDEX, CBPIR_OP_SPAWN_CLOSURE, CBPIR_OP_STR_CONCAT,
     CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP,
     CBPIR_PAT_DEFAULT, CBPIR_PAT_INT,
     CBPIR_TY_ARRAY, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_F32,
     CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_CONST, CBPIR_XTAG_SYM,
-    CBPIR_XTAG_VALUE,
+    CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
 }
 import stage1.pir.hir_to_cbpir_agg.{
     H2C_TOK_AMP, H2C_TOK_BANG, H2C_TOK_EQ, H2C_TOK_MINUS, H2C_TOK_STAR, H2C_TOK_TILDE,
     H2cCtx, PodBuilder,
     h2c_bin_opcode, h2c_canonical_fn_name, h2c_find_proj_id, h2c_i64,
-    h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_map_ty, h2c_maybe_coerce_dyn,
-    h2c_numeric_flags, h2c_parse_char_code, h2c_parse_f64_bits, h2c_parse_int_u64,
-    h2c_resolve_struct_field_idx, h2c_suspend_opcode, h2c_try_lower_atomic_call,
-    h2c_u32, h2c_update_op,
+    h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_lower_builtin_call, h2c_map_ty,
+    h2c_maybe_coerce_dyn, h2c_numeric_flags, h2c_parse_char_code, h2c_parse_f64_bits,
+    h2c_parse_int_u64, h2c_resolve_struct_field_idx, h2c_suspend_opcode,
+    h2c_try_lower_atomic_call, h2c_u32, h2c_update_op,
 }
 import stage1.storage.vec.{DomainVec}
 import std.text.{starts_with}
@@ -326,21 +327,64 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
     } else if e.kind == HIR_EXPR_TEMPLATE {
         let pstart = hir_i64(e.data0)
         let plen = hir_i64(e.data1)
+        let sstart = hir_i64(e.data2)
+        let slen = hir_i64(e.data3)
         if plen == 0 {
             let cid = try ctx.pool.intern_const_str("", ctx.str_tid)
             out_id = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, cid, 0, 0, e.span)
         } else {
-            let r0 = try h2c_lower_expr(mut ctx, pb, ctx.hir.extra_u32.index_get(pstart))
-            let mut acc = r0.0
-            pb = r0.1
-            let mut pi: i64 = 1
+            // Collect alternating [lit_0, (spec_0, hole_0), lit_1, ...] BEFORE pushing to extra_u32
+            let lits = DomainVec[String].with_capacity(plen + 2)
+            let hole_specs = DomainVec[u32].with_capacity(plen + 1)
+            let hole_vals = DomainVec[u32].with_capacity(plen + 1)
+            defer lits.drop()
+            defer hole_specs.drop()
+            defer hole_vals.drop()
+            let mut cur_lit = ""
+            let mut pi: i64 = 0
             while pi < plen {
-                let rn = try h2c_lower_expr(mut ctx, pb, ctx.hir.extra_u32.index_get(pstart + pi))
-                pb = rn.1
-                acc = pb.emit_val(CBPIR_OP_STR_CONCAT, 0, ctx.str_tid, acc, rn.0, 0, e.span)
+                let peid = ctx.hir.extra_u32.index_get(pstart + pi)
+                let pe = ctx.hir.exprs.index_get(hir_i64(peid))
+                let spec_hir = if pi < slen { ctx.hir.extra_u32.index_get(sstart + pi) } else { HIR_NONE }
+                if spec_hir == HIR_NONE && pe.kind == HIR_EXPR_STR {
+                    cur_lit = cur_lit + ctx.hir.pool.sym_text(pe.data0)
+                } else {
+                    lits.push(cur_lit)
+                    cur_lit = ""
+                    let sp_str = if spec_hir != HIR_NONE { ctx.hir.pool.sym_text(spec_hir) } else { "-" }
+                    let sp_sym = try ctx.pool.intern_sym(if sp_str == "" { "-" } else { sp_str })
+                    let rh = try h2c_lower_expr(mut ctx, pb, peid)
+                    pb = rh.1
+                    hole_specs.push(sp_sym)
+                    hole_vals.push(rh.0)
+                }
                 pi += 1
             }
-            out_id = acc
+            lits.push(cur_lit)
+            if hole_vals.len() == 0 {
+                let cid = try ctx.pool.intern_const_str(lits.index_get(0), ctx.str_tid)
+                out_id = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, cid, 0, 0, e.span)
+            } else {
+                let estart = h2c_u32(ctx.pool.extra_u32.len())
+                let mut words: i64 = 0
+                let mut hi: i64 = 0
+                while hi < hole_vals.len() {
+                    let lcid = try ctx.pool.intern_const_str(lits.index_get(hi), ctx.str_tid)
+                    let _ = try ctx.pool.push_extra(CBPIR_XTAG_CONST)
+                    let _ = try ctx.pool.push_extra(lcid)
+                    let _ = try ctx.pool.push_extra(CBPIR_XTAG_SYM)
+                    let _ = try ctx.pool.push_extra(hole_specs.index_get(hi))
+                    let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+                    let _ = try ctx.pool.push_extra(hole_vals.index_get(hi))
+                    words += 6
+                    hi += 1
+                }
+                let trail_cid = try ctx.pool.intern_const_str(lits.index_get(hole_vals.len()), ctx.str_tid)
+                let _ = try ctx.pool.push_extra(CBPIR_XTAG_CONST)
+                let _ = try ctx.pool.push_extra(trail_cid)
+                words += 2
+                out_id = pb.emit_val(CBPIR_OP_FMT_SPEC, 0, ctx.str_tid, estart, h2c_u32(words), 0, e.span)
+            }
         }
     } else if e.kind == HIR_EXPR_IF {
         let rc = try h2c_lower_expr(mut ctx, pb, e.data0)
@@ -495,8 +539,15 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
     } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let astart = hir_i64(e.data1)
         let alen = hir_i64(e.data2)
-        // Check `spawn(closure)` (HIR_EXPR_CALL with data0 == HIR_NONE).
-        if e.kind == HIR_EXPR_CALL && e.data0 == HIR_NONE {
+        // Check compiler builtins (`println`, `print`, `eprintln`, `trap`, `assert`, `sizeof`, `alignof`, `builtin.*`, `ptr*`)
+        if e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            let bname = ctx.hir.pool.sym_text(e.data3)
+            let has_targ = (e.flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0
+            let br = try h2c_lower_builtin_call(mut ctx, pb, bname, astart, alen, has_targ, cb_ty, e.span)
+            out_id = br.0
+            pb = br.1
+        } else if e.kind == HIR_EXPR_CALL && e.data0 == HIR_NONE {
+            // `spawn(closure)` (HIR_EXPR_CALL with data0 == HIR_NONE and !HIR_EFLAG_BUILTIN).
             ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
             pb.has_coro = true
             let arg_vals = DomainVec[u32].with_capacity(alen + 1)
@@ -523,10 +574,17 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             let recv_row = ctx.hir.pool.type_row(ctx.hir.exprs.index_get(hir_i64(recv_e)).type_id)
             let trait_name = ctx.hir.pool.sym_text(recv_row.name_sym)
             let trait_sym = try ctx.pool.intern_sym(trait_name)
-            let method_name = if e.data0 != HIR_NONE && hir_i64(e.data0) < ctx.hir.funcs.len() {
-                ctx.hir.pool.sym_text(ctx.hir.funcs.index_get(hir_i64(e.data0)).name_sym)
-            } else { "call" }
-            let method_sym = try ctx.pool.intern_sym(method_name)
+            let mut method_slot: u64 = 0
+            if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 && hir_i64(e.data3) < ctx.hir.trait_methods.len() {
+                let tm = ctx.hir.trait_methods.index_get(hir_i64(e.data3))
+                if hir_i64(tm.trait_id) < ctx.hir.traits.len() {
+                    let tr_def = ctx.hir.traits.index_get(hir_i64(tm.trait_id))
+                    if e.data3 >= tr_def.method_start {
+                        method_slot = builtin.to[u64](e.data3 - tr_def.method_start)
+                    }
+                }
+            }
+            let slot_cid = try ctx.pool.intern_const_scalar(method_slot, CBPIR_CONST_INT, ctx.u64_tid)
             let arg_vals = DomainVec[u32].with_capacity(alen + 1)
             defer arg_vals.drop()
             let mut ai: i64 = 0
@@ -539,15 +597,17 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
             let estart = h2c_u32(ctx.pool.extra_u32.len())
             let _ = try ctx.pool.push_extra(CBPIR_XTAG_SYM)
             let _ = try ctx.pool.push_extra(trait_sym)
-            let _ = try ctx.pool.push_extra(CBPIR_XTAG_SYM)
-            let _ = try ctx.pool.push_extra(method_sym)
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_CONST)
+            let _ = try ctx.pool.push_extra(slot_cid)
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_TYPE)
+            let _ = try ctx.pool.push_extra(cb_ty)
             ai = 0
             while ai < arg_vals.len() {
                 let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
                 let _ = try ctx.pool.push_extra(arg_vals.index_get(ai))
                 ai += 1
             }
-            out_id = pb.emit_val(CBPIR_OP_DYN_CALL, 0, cb_ty, estart, h2c_u32(4 + arg_vals.len() * 2), 0, e.span)
+            out_id = pb.emit_val(CBPIR_OP_DYN_CALL, 0, cb_ty, estart, h2c_u32(6 + arg_vals.len() * 2), 0, e.span)
         } else {
             // Check atomic intrinsics by callee name before generic call lowering.
             let mut handled_atomic = false
@@ -823,22 +883,54 @@ pub fn h2c_lower_stmt(mut ctx: H2cCtx, mut pb: PodBuilder, stmt_id: u32,
 
     if st.kind == HIR_STMT_FOR {
         let ri = try h2c_lower_expr(mut ctx, pb, st.data0)
-        let iter_id = ri.0
+        let start_id = ri.0
         pb = ri.1
+        let mut end_id = CBPIR_NONE
+        if st.data2 != HIR_NONE && hir_i64(st.data2) < ctx.hir.exprs.len() {
+            let re = try h2c_lower_expr(mut ctx, pb, st.data2)
+            end_id = re.0
+            pb = re.1
+        }
         let rb = try h2c_lower_block(mut ctx, pb, st.data1, CBPIR_BLKF_LOOP)
         let body_blk = rb.0
         pb = rb.1
-        let bsym = try ctx.pool.intern_sym("$for_i")
-        let estart = h2c_u32(ctx.pool.extra_u32.len())
-        let _ = try ctx.pool.push_extra(CBPIR_XTAG_BINDING)
-        let _ = try ctx.pool.push_extra(bsym)
-        let _ = try ctx.pool.push_extra(ctx.i64_tid)
-        let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
-        let _ = try ctx.pool.push_extra(iter_id)
-        let _ = try ctx.pool.push_extra(CBPIR_XTAG_BLOCK)
-        let _ = try ctx.pool.push_extra(body_blk)
-        let sid = pb.emit_stmt(CBPIR_OP_FOR, 0, ctx.void_tid, estart, 7, 0, st.span)
-        stmt_insts.push(sid)
+        let bsym = if st.data3 != HIR_NONE && hir_i64(st.data3) < ctx.hir.locals.len() {
+            let sr = try h2c_local_sym(mut ctx, pb, st.data3)
+            pb = sr.1
+            sr.0
+        } else {
+            try ctx.pool.intern_sym("$for_i")
+        }
+        let btid = h2c_map_ty(ctx, if st.type_id != HIR_NONE && st.type_id != HIR_TID_VOID { st.type_id } else { HIR_TID_I64 })
+        if end_id != CBPIR_NONE {
+            let incl_u64: u64 = if (st.flags & AST_FLAG_INCLUSIVE) != 0 { 1 } else { 0 }
+            let incl_cid = try ctx.pool.intern_const_scalar(incl_u64, CBPIR_CONST_BOOL, ctx.bool_tid)
+            let estart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+            let _ = try ctx.pool.push_extra(start_id)
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+            let _ = try ctx.pool.push_extra(end_id)
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_CONST)
+            let _ = try ctx.pool.push_extra(incl_cid)
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_BINDING)
+            let _ = try ctx.pool.push_extra(bsym)
+            let _ = try ctx.pool.push_extra(btid)
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_BLOCK)
+            let _ = try ctx.pool.push_extra(body_blk)
+            let sid = pb.emit_stmt(CBPIR_OP_FOR, 0, ctx.void_tid, estart, 11, 0, st.span)
+            stmt_insts.push(sid)
+        } else {
+            let estart = h2c_u32(ctx.pool.extra_u32.len())
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_BINDING)
+            let _ = try ctx.pool.push_extra(bsym)
+            let _ = try ctx.pool.push_extra(btid)
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+            let _ = try ctx.pool.push_extra(start_id)
+            let _ = try ctx.pool.push_extra(CBPIR_XTAG_BLOCK)
+            let _ = try ctx.pool.push_extra(body_blk)
+            let sid = pb.emit_stmt(CBPIR_OP_FOR, 0, ctx.void_tid, estart, 7, 0, st.span)
+            stmt_insts.push(sid)
+        }
         return Ok(pb)
     }
 
@@ -875,17 +967,8 @@ pub fn h2c_lower_block(mut ctx: H2cCtx, mut pb: PodBuilder, hir_blk_id: u32, bfl
     defer stmt_insts.drop()
     defer block_cleanups.drop()
 
-    // If this is the entry block, emit CBPIR_OP_PARAM instructions for every parameter.
-    if (bflags & CBPIR_BLKF_ENTRY) != 0 {
-        let fdecl = ctx.pool.funcs.index_get(h2c_i64(pb.fn_id))
-        let mut pi: i64 = 0
-        while pi < h2c_i64(fdecl.params_len) {
-            let pf = ctx.pool.fields.index_get(h2c_i64(fdecl.params_start) + pi)
-            let pinst = pb.emit_val(CBPIR_OP_PARAM, 0, pf.type_id, h2c_u32(pi), 0, 0, blk.span)
-            stmt_insts.push(pinst)
-            pi += 1
-        }
-    }
+    // Note: Do NOT emit CBPIR_OP_PARAM in structured entry blocks; pir_lower.cpp binds
+    // parameters automatically by `pf.name_sym` when `is_raw_ssa == false`!
 
     let mut i: i64 = 0
     while i < hir_i64(blk.stmt_len) {

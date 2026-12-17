@@ -22,13 +22,15 @@ import stage1.pir.cbpir_format.{
     CbpirType, CbpirVariant,
     CBPIR_CONST_INT, CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_SCOPED, CBPIR_IF_UNSIGNED,
     CBPIR_NONE,
-    CBPIR_OP_ADD, CBPIR_OP_ATOMIC_CMPXCHG, CBPIR_OP_ATOMIC_FENCE,
-    CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW, CBPIR_OP_ATOMIC_SPIN_HINT,
-    CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR,
-    CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_LE,
-    CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN,
-    CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_REM, CBPIR_OP_SHL, CBPIR_OP_SHR,
-    CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
+    CBPIR_OP_ADD, CBPIR_OP_ALIGNOF, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG,
+    CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW,
+    CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BITCAST,
+    CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_CALL,
+    CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_GE,
+    CBPIR_OP_GT, CBPIR_OP_LE, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT,
+    CBPIR_OP_MAKE_DYN, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_PTR_LOAD,
+    CBPIR_OP_PTR_STORE, CBPIR_OP_REM, CBPIR_OP_SHL, CBPIR_OP_SHR,
+    CBPIR_OP_SIZEOF, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VOID_VAL,
     CBPIR_ORD_ACQUIRE, CBPIR_ORD_ACQ_REL, CBPIR_ORD_MONOTONIC,
@@ -42,6 +44,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_TY_UNKNOWN, CBPIR_TY_USIZE, CBPIR_TYF_THREAD_BOUND,
     CBPIR_UPD_ADD, CBPIR_UPD_AND, CBPIR_UPD_DIV, CBPIR_UPD_MUL, CBPIR_UPD_OR,
     CBPIR_UPD_REM, CBPIR_UPD_SHL, CBPIR_UPD_SHR, CBPIR_UPD_SUB, CBPIR_UPD_XOR,
+    CBPIR_XTAG_TYPE, CBPIR_XTAG_VALUE,
     cbpir_atomic_ord_from_str, cbpir_pack_atomic_ord,
 }
 import stage1.storage.map.{DomainMap}
@@ -497,16 +500,40 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
                 while fi < hir_i64(td.field_len) {
                     let fd = ctx.hir.fields.index_get(hir_i64(td.field_start) + fi)
                     let mut fty_hir = fd.type_id
-                    if row.extra_len > 0 && ctx.hir.pool.type_row(fty_hir).kind == HIR_TY_PARAM {
-                        let pidx = ctx.hir.pool.type_row(fty_hir).first
-                        if hir_i64(pidx) < hir_i64(row.extra_len) {
-                            fty_hir = ctx.hir.pool.extra_at(row.extra_start + pidx)
+                    let mut fty_cb = CBPIR_NONE
+                    if row.extra_len > 0 {
+                        let frow = ctx.hir.pool.type_row(fty_hir)
+                        if frow.kind == HIR_TY_PARAM && hir_i64(frow.first) < hir_i64(row.extra_len) {
+                            fty_hir = ctx.hir.pool.extra_at(row.extra_start + frow.first)
+                        } else if (frow.kind == HIR_TY_PTR || frow.kind == HIR_TY_PTR_MUT ||
+                                   frow.kind == HIR_TY_OPT || frow.kind == HIR_TY_SLICE ||
+                                   frow.kind == HIR_TY_SLICE_MUT || frow.kind == HIR_TY_REF) &&
+                                  ctx.hir.pool.type_row(frow.first).kind == HIR_TY_PARAM {
+                            let pidx = ctx.hir.pool.type_row(frow.first).first
+                            if hir_i64(pidx) < hir_i64(row.extra_len) {
+                                let sub_inner = h2c_map_ty(ctx, ctx.hir.pool.extra_at(row.extra_start + pidx))
+                                let syn_tid = try ctx.pool.reserve_type("", CbpirType {
+                                    kind: frow.kind,
+                                    flags: frow.cbpir_flags,
+                                    tag_bits: frow.tag_bits,
+                                    align: frow.align,
+                                    name_sym: CBPIR_NONE,
+                                    pkg_fp_sym: CBPIR_NONE,
+                                    first: sub_inner,
+                                    second: CBPIR_NONE,
+                                    extra_start: 0,
+                                    extra_len: 0,
+                                })
+                                ctx.type_is_affine.push(h2c_is_affine_cbpir_ty(ctx, sub_inner))
+                                fty_cb = syn_tid
+                            }
                         }
                     }
+                    if fty_cb == CBPIR_NONE { fty_cb = h2c_map_ty(ctx, fty_hir) }
                     let fsym = try ctx.pool.intern_sym_opt(ctx.hir.pool.sym_text(fd.name_sym))
                     ctx.pool.fields.try_push(CbpirField {
                         name_sym: fsym,
-                        type_id: h2c_map_ty(ctx, fty_hir),
+                        type_id: fty_cb,
                         align: fd.align,
                         flags: fd.cbpir_flags,
                     }) catch { return Err("hir_to_cbpir: oom struct fields") }
@@ -616,6 +643,16 @@ pub fn h2c_emit_types_and_traits(mut ctx: H2cCtx) -> Result[void, String] {
 
         let final_name_sym = if row.kind == HIR_TY_TUPLE && name_sym == CBPIR_NONE {
             try ctx.pool.intern_sym("$tuple_" + hir_fmt_i64(i))
+        } else if row.kind == HIR_TY_STRUCT && row.extra_len > 0 && name_str != "" {
+            let mut iname = name_str + "$"
+            let mut ai: i64 = 0
+            while ai < hir_i64(row.extra_len) {
+                if ai > 0 { iname = iname + "_" }
+                let atid = ctx.hir.pool.extra_at(row.extra_start + h2c_u32(ai))
+                iname = iname + ctx.hir.pool.sym_text(ctx.hir.pool.type_row(atid).name_sym)
+                ai += 1
+            }
+            try ctx.pool.intern_sym(iname)
         } else {
             name_sym
         }
@@ -910,4 +947,130 @@ pub fn h2c_find_proj_id(hir: TypedHir, expr_id: u32) -> u32 {
         return hir.locals.index_get(hir_i64(e.data0)).field_proj_id
     }
     return HIR_NONE
+}
+
+pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String,
+                              args_start: i64, args_len: i64, has_targ: bool,
+                              ret_cb_ty: u32, span: AstSpan) -> Result[(u32, PodBuilder), String] {
+    let targ_hir: u32 = if has_targ { ctx.hir.extra_u32.index_get(args_start + args_len) } else { HIR_NONE }
+    let targ_cb: u32 = if has_targ { h2c_map_ty(ctx, targ_hir) } else { ret_cb_ty }
+
+    if bname == "sizeof" {
+        return Ok((pb.emit_val(CBPIR_OP_SIZEOF, 0, ctx.i64_tid, targ_cb, 0, 0, span), pb))
+    }
+    if bname == "alignof" {
+        return Ok((pb.emit_val(CBPIR_OP_ALIGNOF, 0, ctx.i64_tid, targ_cb, 0, 0, span), pb))
+    }
+    if bname == "builtin.bitcast" && args_len >= 1 {
+        let r0 = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))
+        pb = r0.1
+        return Ok((pb.emit_val(CBPIR_OP_BITCAST, 0, ret_cb_ty, r0.0, 0, 0, span), pb))
+    }
+    if (bname == "builtin.to" || bname == "builtin.lossy_to" || bname == "builtin.truncate" ||
+        bname == "builtin.addr" || bname == "ptr.from_addr") && args_len >= 1 {
+        let r0 = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))
+        pb = r0.1
+        let fl = h2c_numeric_flags(ctx, ret_cb_ty)
+        return Ok((pb.emit_val(CBPIR_OP_CAST, fl, ret_cb_ty, r0.0, 0, 0, span), pb))
+    }
+    if bname == "ptr.null" {
+        let zcid = try ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.u64_tid)
+        let zv = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, zcid, 0, 0, span)
+        return Ok((pb.emit_val(CBPIR_OP_CAST, 0, ret_cb_ty, zv, 0, 0, span), pb))
+    }
+    if bname == "ptr_load" && args_len >= 2 {
+        let r0 = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))
+        let addr_v = r0.0
+        pb = r0.1
+        let r1 = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))
+        let idx_v = r1.0
+        pb = r1.1
+        let estart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_TYPE)
+        let _ = try ctx.pool.push_extra(targ_cb)
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+        let _ = try ctx.pool.push_extra(addr_v)
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+        let _ = try ctx.pool.push_extra(idx_v)
+        return Ok((pb.emit_val(CBPIR_OP_PTR_LOAD, 0, targ_cb, estart, 6, 0, span), pb))
+    }
+    if bname == "ptr_store" && args_len >= 3 {
+        let r0 = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))
+        let addr_v = r0.0
+        pb = r0.1
+        let r1 = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))
+        let idx_v = r1.0
+        pb = r1.1
+        let r2 = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 2))
+        let val_v = r2.0
+        pb = r2.1
+        let estart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_TYPE)
+        let _ = try ctx.pool.push_extra(targ_cb)
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+        let _ = try ctx.pool.push_extra(addr_v)
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+        let _ = try ctx.pool.push_extra(idx_v)
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+        let _ = try ctx.pool.push_extra(val_v)
+        return Ok((pb.emit_stmt(CBPIR_OP_PTR_STORE, 0, ctx.void_tid, estart, 8, 0, span), pb))
+    }
+    if (bname == "assert" || bname == "assert_msg") && args_len >= 1 {
+        let r0 = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start))
+        let cond_v = r0.0
+        pb = r0.1
+        let mut msg_v = CBPIR_NONE
+        if args_len >= 2 {
+            let r1 = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + 1))
+            msg_v = r1.0
+            pb = r1.1
+        } else {
+            let mcid = try ctx.pool.intern_const_str("assertion failed", ctx.str_tid)
+            msg_v = pb.emit_val(CBPIR_OP_CONST, 0, ctx.str_tid, mcid, 0, 0, span)
+        }
+        let estart = h2c_u32(ctx.pool.extra_u32.len())
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+        let _ = try ctx.pool.push_extra(cond_v)
+        let _ = try ctx.pool.push_extra(CBPIR_XTAG_VALUE)
+        let _ = try ctx.pool.push_extra(msg_v)
+        return Ok((pb.emit_stmt(CBPIR_OP_ASSERT, 0, ctx.void_tid, estart, 4, 0, span), pb))
+    }
+
+    // Runtime symbol calls (`println`, `print`, `print_str`, `eprintln`, `trap`, `assert_eq`)
+    let arg_vals = DomainVec[u32].with_capacity(args_len + 1)
+    defer arg_vals.drop()
+    let mut ai: i64 = 0
+    while ai < args_len {
+        let ra = try pb.invoke_lower_expr(mut ctx, ctx.hir.extra_u32.index_get(args_start + ai))
+        arg_vals.push(ra.0)
+        pb = ra.1
+        ai += 1
+    }
+    let mut rt_sym = bname
+    if bname == "println" {
+        rt_sym = "keel_println"
+        if args_len >= 1 {
+            let a0_ty = h2c_map_ty(ctx, ctx.hir.exprs.index_get(hir_i64(ctx.hir.extra_u32.index_get(args_start))).type_id)
+            if a0_ty == ctx.bool_tid { rt_sym = "keel_print_bool" }
+            else if h2c_is_fp_cbpir_ty(ctx, a0_ty) { rt_sym = "keel_print_f64" }
+            else if a0_ty != ctx.str_tid { rt_sym = "keel_print_i64" }
+        }
+    } else if bname == "print" || bname == "print_str" {
+        rt_sym = "keel_print_str"
+    } else if bname == "eprintln" {
+        rt_sym = "keel_eprintln"
+    } else if bname == "trap" {
+        rt_sym = "keel_trap"
+    } else if bname == "assert_eq" {
+        rt_sym = "keel_assert_eq"
+    }
+    let estart = h2c_u32(ctx.pool.extra_u32.len())
+    ai = 0
+    while ai < arg_vals.len() {
+        let _ = try ctx.pool.push_extra(arg_vals.index_get(ai))
+        ai += 1
+    }
+    let rsym_id = try ctx.pool.intern_sym(rt_sym)
+    let id = pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ret_cb_ty, estart, h2c_u32(arg_vals.len()), rsym_id, span)
+    return Ok((id, pb))
 }

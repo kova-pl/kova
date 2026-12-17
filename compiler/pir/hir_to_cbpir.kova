@@ -5,7 +5,7 @@ package stage1.pir.hir_to_cbpir
 import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
     HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EXPR_CLOSURE, HIR_INVOKE_EXCLUSIVE,
-    HIR_INVOKE_ONCE,
+    HIR_INVOKE_ONCE, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{HIR_NONE, hir_fmt_u32, hir_i64}
 import stage1.kova_syntax_arena.{AstSpan}
@@ -18,7 +18,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR, CBPIR_FIELDF_BORROW_MUT_SELF,
     CBPIR_GLOBAL_TLS, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_CORO,
     CBPIR_MOD_HAS_TLS, CBPIR_NONE, CBPIR_OP_FIELD, CBPIR_OP_LET,
-    CBPIR_OP_PARAM,
+    CBPIR_OP_VAR,
 }
 import stage1.pir.hir_to_cbpir_agg.{
     H2cCtx, PodBuilder,
@@ -30,6 +30,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
+import std.text.{starts_with}
 
 fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
     let mut entry_fn_id: u32 = CBPIR_NONE
@@ -38,12 +39,16 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
         let f = ctx.hir.funcs.index_get(i)
         let full_name = h2c_canonical_fn_name(ctx.hir, f)
         let name_sym = try ctx.pool.intern_sym(full_name)
-        let link_str = if f.is_extern && !f.is_imported {
+        let hir_link = ctx.hir.pool.sym_text(f.link_sym)
+        let is_entry_main = !f.is_extern && !f.is_method && full_name == "main"
+        let link_str = if f.is_extern {
             full_name
-        } else if f.is_poly_witness {
-            "keel_fn_" + full_name + "$poly"
+        } else if is_entry_main {
+            "keel_fn_main"
+        } else if starts_with(hir_link, "keel_fn_") {
+            hir_link
         } else {
-            "keel_fn_" + full_name
+            hir_mangle_fn_link(ctx.hir.module.pkg_name, full_name, false, f.is_method, f.is_poly_witness)
         }
         let link_sym = try ctx.pool.intern_sym(link_str)
         let exp_str = ctx.hir.pool.sym_text(f.export_sym)
@@ -72,8 +77,17 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
 
         let mut flags = f.cbpir_flags
         if f.is_extern { flags = flags | CBPIR_FN_EXTERN }
-        if f.is_imported { flags = flags | CBPIR_FN_IMPORTED }
-        if f.is_pub { flags = flags | CBPIR_FN_IS_PUB }
+        if f.is_imported {
+            flags = flags | CBPIR_FN_IMPORTED
+            if !f.is_extern { flags = flags | CBPIR_FN_PACKAGE_ABI }
+        }
+        if f.is_pub {
+            flags = flags | CBPIR_FN_IS_PUB
+            if !f.is_extern && !is_entry_main { flags = flags | CBPIR_FN_PACKAGE_ABI }
+        } else if !f.is_extern && !f.is_imported && !is_entry_main && exp_str == "" {
+            // Private package-local function: hidden/internal linkage, never collides across packages
+            flags = flags | CBPIR_FN_WEAK_ODR
+        }
         if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 {
             flags = flags | CBPIR_FN_MAY_SUSPEND
             ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
@@ -165,6 +179,53 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
             ctx.global_map.push(gid)
         } else {
             ctx.global_map.push(CBPIR_NONE)
+        }
+        i += 1
+    }
+
+    // 1b. Populate CBPIR_TY_TRAIT VariantTab method signatures directly from HirTraitDef.trait_methods!
+    i = 0
+    while i < ctx.hir.traits.len() {
+        let tr = ctx.hir.traits.index_get(i)
+        if tr.method_len > 0 {
+            let tname = ctx.hir.pool.sym_text(tr.name_sym)
+            if let Some(tr_tid) = ctx.trait_type_map.get(tname) {
+                let tr_row = ctx.pool.types.index_get(h2c_i64(tr_tid))
+                if tr_row.extra_len == 0 {
+                    let vstart = h2c_u32(ctx.pool.variants.len())
+                    let mut mi: i64 = 0
+                    while mi < hir_i64(tr.method_len) {
+                        let tm = ctx.hir.trait_methods.index_get(hir_i64(tr.method_start) + mi)
+                        let pstart = h2c_u32(ctx.pool.fields.len())
+                        let mut pi: i64 = 0
+                        while pi < hir_i64(tm.param_len) {
+                            let pm = ctx.hir.params.index_get(hir_i64(tm.param_start) + pi)
+                            let psym = try ctx.pool.intern_sym_opt(ctx.hir.pool.sym_text(pm.name_sym))
+                            let mut pflags: u32 = 0
+                            if pm.is_self && pm.is_mut { pflags = pflags | CBPIR_FIELDF_BORROW_MUT_SELF }
+                            ctx.pool.fields.try_push(CbpirField {
+                                name_sym: psym,
+                                type_id: h2c_map_ty(ctx, pm.type_id),
+                                align: 0,
+                                flags: pflags,
+                            }) catch { return Err("hir_to_cbpir: oom trait method params") }
+                            pi += 1
+                        }
+                        let mname_sym = try ctx.pool.intern_sym(ctx.hir.pool.sym_text(tm.name_sym))
+                        ctx.pool.variants.try_push(CbpirVariant {
+                            name_sym: mname_sym,
+                            params_start: pstart,
+                            params_len: tm.param_len,
+                            tag: h2c_map_ty(ctx, tm.ret_type),
+                        }) catch { return Err("hir_to_cbpir: oom trait method variant") }
+                        mi += 1
+                    }
+                    let mut upd = tr_row
+                    upd.extra_start = vstart
+                    upd.extra_len = tr.method_len
+                    try ctx.pool.patch_type(tr_tid, upd)
+                }
+            }
         }
         i += 1
     }
@@ -356,6 +417,11 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
     while bi < ctx.hir.bodies.len() {
         let body = ctx.hir.bodies.index_get(bi)
         let f = ctx.hir.funcs.index_get(hir_i64(body.fn_id))
+        // Skip unspecialized trait-bounded generic templates (their concrete specializations emit full pods!)
+        if f.is_generic && f.is_poly_witness && ctx.hir.fn_has_trait_bounds(f.def_id) {
+            bi += 1
+            continue
+        }
         let cb_fn_id = ctx.fn_map.index_get(hir_i64(body.fn_id))
         let mut pb = PodBuilder.create(cb_fn_id)
         pb.lower_expr_hook = Some(h2c_lower_expr)
@@ -387,16 +453,14 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
         let stmt_insts = DomainVec[u32].with_capacity(8)
         defer stmt_insts.drop()
 
-        // Emit CBPIR_OP_PARAM for `$env` (param 0) + explicit closure params.
+        // Read `$env` (param 0) via CBPIR_OP_VAR so pir_lower keeps structured mode (is_raw_ssa == false)
+        // and binds all closure params automatically by name_sym.
         let fdecl = ctx.pool.funcs.index_get(h2c_i64(cb_fn_id))
-        let mut pi: i64 = 0
         let mut env_param_val = CBPIR_NONE
-        while pi < h2c_i64(fdecl.params_len) {
-            let pf = ctx.pool.fields.index_get(h2c_i64(fdecl.params_start) + pi)
-            let pinst = pb.emit_val(CBPIR_OP_PARAM, 0, pf.type_id, h2c_u32(pi), 0, 0, cl.span)
-            if pi == 0 { env_param_val = pinst }
-            stmt_insts.push(pinst)
-            pi += 1
+        if fdecl.params_len > 0 {
+            let pf0 = ctx.pool.fields.index_get(h2c_i64(fdecl.params_start))
+            env_param_val = pb.emit_val(CBPIR_OP_VAR, 0, pf0.type_id, pf0.name_sym, 0, 0, cl.span)
+            stmt_insts.push(env_param_val)
         }
 
         // Unpack captured fields from `$env` param 0 via `CBPIR_OP_FIELD` + `CBPIR_OP_LET`.
