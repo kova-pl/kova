@@ -62,6 +62,7 @@ Trait methods cannot carry them.
 `@scoped` checks the receiving body independently. Invoke the callback
 directly, pass it to a verified scoped parameter, or use it within joined
 children. Capturing an erased callback in a child requires a verified
-join and a scoped parameter with Send or Sync evidence. Neither capability
-alone authorizes a detached transfer. The annotations neither schedule
+join and a scoped parameter with Sync evidence. Copying a function handle
+can share its environment, so Send alone is insufficient. Independent values
+moved into a task still require Send. The annotations neither schedule
 work nor change ownership or suspension rules.

@@ -131,3 +131,24 @@ fn main() {{}}
     errors = kova.diagnostics(kova.source("detached.kova", code))
     assert any(e["code"] == "E0905" and "spawn" in e["message"] and "Send" in e["message"]
                for e in errors), errors
+
+
+def test_repeatable_submission_requires_sync_even_when_joined(kova):
+    code = """
+import std.time.{Deadline}
+import std.task.{TaskMgr, scope}
+@scoped(job)
+@callback_sync(job)
+@io
+pub fn dispatch(manager: TaskMgr, job: fn() -> void) {
+    scope[void](manager, Deadline.none(), |children| {
+        for _ in 0..2 {
+            children.spawn(move || { job() }) catch { return }
+        }
+    }) catch { return }
+}
+fn main() {}
+"""
+    kova.run("check", kova.source("sync.kova", code))
+    errors = kova.diagnostics(kova.source("send.kova", code.replace("callback_sync", "callback_send")))
+    assert any(e["code"] == "E0905" and "Sync" in e["message"] for e in errors), errors
