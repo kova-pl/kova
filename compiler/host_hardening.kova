@@ -1,0 +1,236 @@
+//! Toolchain production hardening: daemon RSS watermark, default CAS/cache LRU
+//! byte-quota pruning, and Debug libkeel_rt.dylib Mach-O ABI verification.
+package kova_stage1
+
+import build_cas
+import build_dag
+import build_fetch
+import host_debug_decode
+import host_directory
+import host_platform
+import runtime_abi
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex_bytes}
+import std.text.{contains, ends_with, starts_with, to_lower}
+
+extern "C" fn keel_rt_host_rss_bytes() -> u64
+extern "C" fn keel_rt_host_file_size(path: String) -> i64
+extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_is_file(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64
+
+const HOST_DAEMON_DEFAULT_MAX_RSS_MB: u64 = 1536
+const HOST_CACHE_DEFAULT_MAX_MB: i64 = 4096
+const HOST_CACHE_PRUNE_INTERVAL_SECS: i64 = 300
+const HOST_CACHE_PRUNE_STAMP: String = "cas/v2/lru.prune.stamp"
+const HOST_CACHE_PRUNE_LOCK: String = "lru.prune.lock"
+
+/// Return true if the current process RSS exceeds KOVA_DAEMON_MAX_RSS_MB (default 1536 MiB; 0 disables).
+pub fn host_daemon_rss_exceeded() -> bool {
+    let raw = unsafe { keel_env_get("KOVA_DAEMON_MAX_RSS_MB") }
+    let limit_mb: u64 = if raw == "" {
+        HOST_DAEMON_DEFAULT_MAX_RSS_MB
+    } else if let Some(parsed) = hps_unsigned(raw) {
+        parsed
+    } else {
+        HOST_DAEMON_DEFAULT_MAX_RSS_MB
+    }
+    if limit_mb == 0 { return false }
+    // Guard against u64 overflow when scaling MiB -> bytes.
+    if limit_mb > 17592186044415 { return false }
+    let limit_bytes = limit_mb * 1048576
+    let rss = unsafe { keel_rt_host_rss_bytes() }
+    return rss > limit_bytes
+}
+
+fn host_hardening_parse_size_bytes(text: String) -> i64 {
+    let mut end = 0
+    while end < str_len(text) && str_at(text, end) >= 48 && str_at(text, end) <= 57 { end += 1 }
+    if end == 0 { return -1 }
+    let number = hps_unsigned(str_slice(text, 0, end)) ?? { return -1 }
+    let suffix = to_lower(str_slice(text, end, str_len(text)))
+    let factor: u64 = if suffix == "" || suffix == "b" { 1 }
+        else if suffix == "k" || suffix == "kb" || suffix == "kib" { 1024 }
+        else if suffix == "m" || suffix == "mb" || suffix == "mib" { 1048576 }
+        else if suffix == "g" || suffix == "gb" || suffix == "gib" { 1073741824 }
+        else if suffix == "t" || suffix == "tb" || suffix == "tib" { 1099511627776 }
+        else { 0 }
+    if factor == 0 { return -1 }
+    if number > 9223372036854775807 / factor { return -1 }
+    return builtin.lossy_to[i64](number * factor)
+}
+
+pub fn host_cache_prune_quota_bytes() -> i64 {
+    let max_bytes = unsafe { keel_env_get("KOVA_CACHE_MAX_BYTES") }
+    if max_bytes != "" {
+        if max_bytes == "0" { return 0 }
+        let parsed = host_hardening_parse_size_bytes(max_bytes)
+        if parsed >= 0 { return parsed }
+    }
+    let max_mb = unsafe { keel_env_get("KOVA_CACHE_MAX_MB") }
+    if max_mb == "" { return HOST_CACHE_DEFAULT_MAX_MB * 1048576 }
+    if max_mb == "0" { return 0 }
+    let parsed_mb = hps_unsigned(max_mb) ?? { return HOST_CACHE_DEFAULT_MAX_MB * 1048576 }
+    if parsed_mb == 0 { return 0 }
+    if parsed_mb > 8796093022207 { return HOST_CACHE_DEFAULT_MAX_MB * 1048576 }
+    return builtin.lossy_to[i64](parsed_mb) * 1048576
+}
+
+struct HostHardeningCacheItem {
+    path: String,
+    size: i64,
+    stamp: i64,
+}
+
+fn host_hardening_now_seconds() -> i64 {
+    return (unsafe { keel_wall_now_ns() }) / 1000000000
+}
+
+fn host_hardening_stamp_seconds(stamp: i64) -> i64 {
+    return if host_os() == "windows" { stamp / 10000000 - 11644473600 } else { stamp / 1000000000 }
+}
+
+fn host_hardening_protected_path(relative: String) -> bool {
+    if relative == "" || contains("/" + relative + "/", "/../") { return true }
+    if starts_with(relative, "daemon/") || starts_with(relative, "locks/") || starts_with(relative, "cas/v2/") {
+        return true
+    }
+    return ends_with(relative, ".sock") || ends_with(relative, ".lock") || ends_with(relative, ".pid")
+}
+
+fn host_hardening_collect_area(fs: i64, root: String, folder: String, mut items: DomainVec[HostHardeningCacheItem]) {
+    if host_hardening_protected_path(folder + "/") { return }
+    let full = host_path_join(root, folder)
+    let names = DomainVec[String].new()
+    defer names.drop()
+    hps_list_names(full, names) catch { return }
+    for name in names {
+        if name == "" { continue }
+        let relative = host_path_join(folder, name)
+        if host_hardening_protected_path(relative) { continue }
+        if unsafe { keel_fs_os_is_dir(fs, relative) } != 0 {
+            host_hardening_collect_area(fs, root, relative, items)
+        } else if unsafe { keel_fs_os_is_file(fs, relative) } != 0 {
+            let abs = host_path_join(root, relative)
+            let size = unsafe { keel_rt_host_file_size(abs) }
+            let stamp = host_file_stamp(abs)
+            items.push(HostHardeningCacheItem { path: relative, size: size, stamp: stamp })
+        }
+    }
+}
+
+/// Enforce a rate-limited LRU byte quota on cache_root, deleting oldest-mtime
+/// cache artifacts safely without touching active sockets, locks, or daemon state.
+pub fn host_cache_prune_lru(cache_root: String) {
+    if cache_root == "" { return }
+    let quota = host_cache_prune_quota_bytes()
+    if quota <= 0 { return }
+    let prune_now = unsafe { keel_env_get("KOVA_CACHE_PRUNE_NOW") } == "1"
+    let marker_abs = host_path_join(cache_root, HOST_CACHE_PRUNE_STAMP)
+    if !prune_now {
+        let gc_interval = unsafe { keel_env_get("KOVA_CACHE_GC_INTERVAL_SECONDS") }
+        let explicit_quota = unsafe { keel_env_get("KOVA_CACHE_MAX_BYTES") } != "" ||
+                             unsafe { keel_env_get("KOVA_CACHE_MAX_MB") } != ""
+        if gc_interval == "disabled" && !explicit_quota { return }
+        let stamp = host_file_stamp(marker_abs)
+        if stamp != 0 && host_hardening_now_seconds() - host_hardening_stamp_seconds(stamp) < HOST_CACHE_PRUNE_INTERVAL_SECS {
+            return
+        }
+    }
+    let fs = BuildCacheFs.open(cache_root) catch { return }
+    defer fs.destroy()
+    let lock = unsafe { keel_fs_os_cache_lock(fs.handle, HOST_CACHE_PRUNE_LOCK, 1) }
+    if lock == 0 { return }
+    defer { unsafe { keel_rt_host_unlock_file(lock) } }
+    if !prune_now {
+        let stamp = host_file_stamp(marker_abs)
+        if stamp != 0 && host_hardening_now_seconds() - host_hardening_stamp_seconds(stamp) < HOST_CACHE_PRUNE_INTERVAL_SECS {
+            return
+        }
+    }
+    let mut items = DomainVec[HostHardeningCacheItem].new()
+    defer items.drop()
+    let areas: [8]String = ["cas", "ac", "early", "link-actions-v2", "macho-hotpatch-v1", "projection-v1", "frontend-v1", "kpir"]
+    for i in 0..areas.len() {
+        host_hardening_collect_area(fs.handle, cache_root, areas[i], items)
+    }
+    let mut total: i64 = 0
+    for item in items { total += item.size }
+    if total > quota {
+        items.sort_by(|a: HostHardeningCacheItem, b: HostHardeningCacheItem| {
+            return a.stamp < b.stamp || (a.stamp == b.stamp && build_less(a.path, b.path))
+        })
+        for item in items {
+            if total <= quota { break }
+            if host_hardening_protected_path(item.path) { continue }
+            if fs.remove(item.path).is_ok() {
+                total -= item.size
+                if starts_with(item.path, "cas/") {
+                    let base = host_path_basename(item.path)
+                    if build_digest_valid(base) && item.path == build_cas_path(base) {
+                        fs.remove(build_cache_path(BUILD_CACHE_BLOB_HEADERS, base)) catch {}
+                    }
+                }
+            }
+        }
+    }
+    if fs.mkdir_all("cas/v2").is_ok() { fs.write_atomic(HOST_CACHE_PRUNE_STAMP, "") catch {} }
+}
+
+pub struct HostDylibAbi {
+    pub install_name: String,
+    pub uuid: String,
+    pub digest: String,
+}
+
+/// Inspect a Mach-O dynamic runtime library (libkeel_rt.dylib), verifying its
+/// MH_DYLIB header, LC_ID_DYLIB install_name, and LC_UUID ABI fingerprint.
+pub fn host_inspect_macho_dylib(path: String) -> Result[HostDylibAbi, String] {
+    if path == "" { return Err("empty dylib path") }
+    let parent = host_path_dirname(path)
+    let base = host_path_basename(path)
+    let fs = try BuildCacheFs.open(if parent == "" { "." } else { parent })
+    defer fs.destroy()
+    let bytes = try fs.read_bytes(base, 67108864)
+    defer bytes.drop()
+    if bytes.len() < 32 { return Err("truncated Mach-O dylib") }
+    if hdd_load(bytes, 0, 4, false) != 0xfeedfacf { return Err("not a 64-bit Mach-O binary") }
+    if hdd_load(bytes, 12, 4, false) != 6 { return Err("not a Mach-O MH_DYLIB") }
+    let ncmds = builtin.lossy_to[i64](hdd_load(bytes, 16, 4, false))
+    let sizeofcmds = builtin.lossy_to[i64](hdd_load(bytes, 20, 4, false))
+    let limit = 32 + sizeofcmds
+    if sizeofcmds < 0 || limit > bytes.len() { return Err("invalid Mach-O load command size") }
+    let mut at: i64 = 32
+    let mut install_name = ""
+    let mut uuid = ""
+    for _ in 0..ncmds {
+        if at > limit - 8 { break }
+        let cmd = hdd_load(bytes, at, 4, false)
+        let cmdsize = builtin.lossy_to[i64](hdd_load(bytes, at + 4, 4, false))
+        if cmdsize < 8 || cmdsize > limit - at { break }
+        if cmd == 0x0d && cmdsize >= 24 { // LC_ID_DYLIB
+            let name_offset = builtin.lossy_to[i64](hdd_load(bytes, at + 8, 4, false))
+            if name_offset >= 24 && name_offset < cmdsize {
+                install_name = hdd_cstr(bytes, at + name_offset, at + cmdsize)
+            }
+        } else if cmd == 0x1b && cmdsize >= 24 { // LC_UUID
+            uuid = hdd_hex(bytes, at + 8, at + 24)
+        }
+        at += cmdsize
+    }
+    if install_name != "@rpath/libkeel_rt.dylib" && !ends_with(install_name, "/libkeel_rt.dylib") &&
+        install_name != "libkeel_rt.dylib" {
+        return Err("unexpected libkeel_rt.dylib install_name: " + install_name)
+    }
+    if str_len(uuid) != 32 {
+        return Err("libkeel_rt.dylib is missing LC_UUID")
+    }
+    let digest = sha256_hex_bytes(domain_byte_string(bytes))
+    return Ok(HostDylibAbi { install_name: install_name, uuid: uuid, digest: digest })
+}
+
+pub fn host_debug_dylib_abi_fingerprint(path: String) -> String {
+    let info = host_inspect_macho_dylib(path) catch { return "" }
+    return info.uuid
+}

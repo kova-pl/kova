@@ -3,13 +3,14 @@ package kova_stage1
 
 import runtime_abi
 import host_directory
+import host_hardening
 import host_platform
 import build_dag
 import std.process.{Cmd}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.text.{domain_split}
-import std.text.{replace_all, contains, parse_i64}
+import std.text.{replace_all, contains, ends_with, parse_i64}
 import opt.scratch_arena.{ScratchArena}
 
 // Build-time paths are injected by the stage1 integration. The executable
@@ -256,15 +257,53 @@ fn lil_arguments(args: DomainVec[String], storage: DomainVec[DomainBytes], mut s
     return Ok(table)
 }
 
+fn lil_find_link_debug_dylib_arg(args: DomainVec[String]) -> String {
+    for arg in args {
+        if starts_with(arg, "-") || starts_with(arg, "@") { continue }
+        if ends_with(arg, "/libkeel_rt.dylib") || arg == "libkeel_rt.dylib" { return arg }
+    }
+    return ""
+}
+
 fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: DomainVec[String], storage: DomainVec[DomainBytes]) -> Result[void, String] {
     let out = try lil_cstring(output, storage, false)
     let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate linker argument storage") }
     defer scratch.destroy()
-    let table = try lil_arguments(args, storage, scratch)
+    let mut abi_dir = ""
+    let mut abi_file = ""
+    let effective_args = DomainVec[String].new()
+    defer {
+        effective_args.drop()
+        if abi_file != "" { let _ = unsafe { keel_remove_file(abi_file) } }
+        if abi_dir != "" { let _ = unsafe { keel_remove_dir(abi_dir) } }
+    }
+    let mut use_args = args
+    if kind == 1 && unsafe { keel_rt_host_os() } == "macos" {
+        let dylib_arg = lil_find_link_debug_dylib_arg(args)
+        if dylib_arg != "" {
+            let abi_fp = host_debug_dylib_abi_fingerprint(dylib_arg)
+            if abi_fp != "" {
+                abi_dir = unsafe { keel_make_temp_dir("keel-rt-abi-") }
+                if abi_dir != "" {
+                    let candidate = host_path_join(abi_dir, "abi.txt")
+                    if unsafe { keel_write_file(candidate, abi_fp) } == 0 {
+                        abi_file = candidate
+                        for a in args { effective_args.push(a) }
+                        effective_args.push("-sectcreate")
+                        effective_args.push("__DATA")
+                        effective_args.push("__keel_rt_abi")
+                        effective_args.push(abi_file)
+                        use_args = effective_args
+                    }
+                }
+            }
+        }
+    }
+    let table = try lil_arguments(use_args, storage, scratch)
     let target = LilBridgeTarget { kind: cgu.target.kind, triple: try lil_cstring(cgu.target.triple, storage, false) }
     let options = LilBridgeLinkOptions { target: target, kind: kind, output: out,
         arguments: unsafe { ptr.from_addr[*mut usize](builtin.addr(table.as_mut_ptr())) },
-        count: builtin.lossy_to[usize](args.len()) }
+        count: builtin.lossy_to[usize](use_args.len()) }
     let payload = try lil_bytes(sizeof[LilBridgeLinkOptions]())
     defer payload.drop()
     let status = unsafe {
@@ -466,10 +505,19 @@ fn lil_canonical_path(path: String) -> String {
 
 pub fn lil_find_debug_runtime_dylib(libs: LilNativeRuntimeLibs) -> String {
     let configured = lil_normal_path(unsafe { keel_env_get("KEEL_RT_DYLIB") })
-    if configured != "" && lil_file_exists(configured) { return lil_canonical_path(configured) }
+    if configured != "" {
+        if lil_file_exists(configured) {
+            let canonical = lil_canonical_path(configured)
+            if host_inspect_macho_dylib(canonical).is_ok() { return canonical }
+        }
+        return ""
+    }
     if host_path_basename(libs.full) == "libkeel_rt.a" {
         let sibling = host_path_join(host_path_dirname(libs.full), "libkeel_rt.dylib")
-        if lil_file_exists(sibling) { return lil_canonical_path(sibling) }
+        if lil_file_exists(sibling) {
+            let canonical = lil_canonical_path(sibling)
+            if host_inspect_macho_dylib(canonical).is_ok() { return canonical }
+        }
     }
     return ""
 }
@@ -540,6 +588,10 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
             if !shared {
                 args.push("-pie")
                 args.push("--eh-frame-hdr")
+                if options.self_link {
+                    args.push("-z")
+                    args.push("stack-size=33554432")
+                }
                 args.push("-dynamic-linker")
                 args.push(lil_linux_loader(target))
                 let crt = lil_linux_library(target, roots, "Scrt1.o")

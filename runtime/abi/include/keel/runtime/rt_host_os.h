@@ -134,6 +134,8 @@ double keel_rt_host_scalbn(double value, int exponent);
 int64_t keel_rt_host_cpu_count(void);
 int64_t keel_rt_host_total_memory_bytes(void);
 int64_t keel_rt_host_avail_memory_bytes(void);
+uint64_t keel_rt_host_rss_bytes(void);
+const char *keel_rt_abi_fingerprint(void);
 
 #ifdef __cplusplus
 }

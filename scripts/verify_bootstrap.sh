@@ -183,11 +183,8 @@ fi
 BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
 source "$ROOT_DIR/scripts/extract_bootstrap_seed.sh"
 
-# Mach-O LLD leaves the executable stack size unset. The cold Debug parser
-# needs more than the macOS default, so raise the inherited soft limit.
-if [[ "$(uname -s)" == "Darwin" ]]; then
-    raise_stack_headroom
-fi
+# Self-hosted compiler binaries embed a 32 MiB Mach-O stack (-stack_size 0x2000000)
+# and raise RLIMIT_STACK at startup, so no manual ulimit -Ss wrapper is needed.
 
 # Bash holds this lock across CMake and both self-builds.
 exec 9>> "$BUILD_DIR/.verify-bootstrap.lock"

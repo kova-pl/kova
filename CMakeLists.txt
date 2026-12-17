@@ -1659,11 +1659,6 @@ set(_kova_native_debug_os_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/os/c_abi_exports.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/host/os_c_abi_exports.kova")
 set(_kova_native_debug_os_launch)
-if(CMAKE_HOST_APPLE)
-    # The compiler's recursive parser needs more than the default
-    # main-thread stack when loading these native runtime roots.
-    set(_kova_native_debug_os_launch /bin/sh -c "ulimit -s 32768 && exec \"$@\"" kova)
-endif()
 
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     # The old bitcode seed predates the Kova wait exports. Its private link
