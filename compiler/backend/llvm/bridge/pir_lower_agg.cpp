@@ -1,0 +1,1040 @@
+#include "pir_lower_internal.h"
+
+#include <llvm/IR/Attributes.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/GlobalVariable.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/MDBuilder.h>
+#include <llvm/IR/Metadata.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace keel::pir {
+
+using namespace keel::cbpir;
+
+llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint32_t fn_id,
+                                              std::string& err) {
+    if (fn_id >= view_.func_count || !funcs_[fn_id]) {
+        err = "cbpir: vtable method fn_id invalid";
+        return nullptr;
+    }
+    const auto& f = view_.funcs[fn_id];
+    llvm::Function* target = funcs_[fn_id];
+    std::string thunk_name = "keel_vthunk_";
+    thunk_name.append(vtable_name.data(), vtable_name.size());
+    thunk_name.push_back('_');
+    thunk_name.append(target->getName().data(), target->getName().size());
+    if (auto* existing = mod_.getFunction(thunk_name)) return existing;
+
+    llvm::SmallVector<llvm::Type*, 8> thunk_params;
+    thunk_params.push_back(types_.ptr_type()); // ptr %self
+    const bool borrowed = (f.flags & CBPIR_FN_BORROW_MUT_SELF) != 0u;
+    llvm::Type* receiver_ty = nullptr;
+    if (f.params_len > 0u) {
+        const auto& p0 = view_.fields[f.params_start];
+        receiver_ty = types_.get_type(p0.type_id, err);
+        if (!receiver_ty) return nullptr;
+    }
+    for (uint32_t pi = 1u; pi < f.params_len; ++pi) {
+        llvm::Type* pty = types_.get_type(view_.fields[f.params_start + pi].type_id, err);
+        if (!pty) return nullptr;
+        if (pty->isVoidTy()) pty = llvm::Type::getInt8Ty(ctx_);
+        thunk_params.push_back(pty);
+    }
+
+    const bool dps_sret = fn_is_dps_sret_[fn_id];
+    llvm::Type* ret_ty = dps_sret ? types_.get_type(f.ret_type, err) : target->getReturnType();
+    if (!ret_ty) return nullptr;
+    auto* thunk_ft = llvm::FunctionType::get(ret_ty, thunk_params, false);
+    auto* thunk = llvm::Function::Create(thunk_ft, llvm::GlobalValue::InternalLinkage,
+                                         thunk_name, mod_);
+    thunk->addFnAttr(llvm::Attribute::NoUnwind);
+    if ((f.flags & CBPIR_FN_NO_SUSPEND) != 0u) {
+        thunk->addFnAttr("keel.no_suspend");
+    }
+
+    auto* bb = llvm::BasicBlock::Create(ctx_, "entry", thunk);
+    llvm::IRBuilder<> tb(bb);
+    llvm::SmallVector<llvm::Value*, 8> call_args;
+    llvm::AllocaInst* dps_slot = nullptr;
+    uint64_t dps_align = 8u;
+    if (dps_sret) {
+        PirTypeLayout rl{};
+        if (!types_.get_layout(f.ret_type, rl, err)) return nullptr;
+        dps_align = std::max<uint64_t>(1u, rl.align);
+        dps_slot = tb.CreateAlloca(ret_ty, nullptr, "vthunk.sret");
+        dps_slot->setAlignment(llvm::Align(dps_align));
+        call_args.push_back(dps_slot);
+    }
+    llvm::Value* self_arg = thunk->getArg(0);
+    self_arg->setName("self");
+    if (f.params_len > 0u) {
+        if (!borrowed && receiver_ty && !receiver_ty->isPointerTy()) {
+            auto* loaded = tb.CreateAlignedLoad(receiver_ty, self_arg, llvm::Align(1), "receiver");
+            call_args.push_back(loaded);
+        } else {
+            call_args.push_back(self_arg);
+        }
+    }
+    for (unsigned ai = 1u; ai < thunk->arg_size(); ++ai) {
+        auto* a = thunk->getArg(ai);
+        a->setName("arg" + std::to_string(ai));
+        call_args.push_back(a);
+    }
+    auto* call = tb.CreateCall(target, call_args);
+    if (dps_sret) {
+        call->addParamAttr(0, llvm::Attribute::NoAlias);
+        call->addParamAttr(0, llvm::Attribute::WriteOnly);
+        call->addParamAttr(0, llvm::Attribute::NonNull);
+        call->addParamAttr(0, llvm::Attribute::NoUndef);
+        call->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, ret_ty));
+        if (dps_align > 1u) {
+            call->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(dps_align)));
+        }
+        auto* loaded = tb.CreateAlignedLoad(ret_ty, dps_slot, llvm::Align(dps_align));
+        tb.CreateRet(loaded);
+    } else if (ret_ty->isVoidTy()) {
+        tb.CreateRetVoid();
+    } else {
+        tb.CreateRet(call);
+    }
+    return thunk;
+}
+
+bool PirLowerer::emit_slice_len(FnCtx& fctx, const PirVal& val, PirVal& out, std::string& err) {
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    if (types_.is_text(val.type_id)) {
+        const unsigned meta_idx = config_.is_wasm32 ? 5u : 3u;
+        const unsigned len_idx = config_.is_wasm32 ? 4u : 2u;
+        auto* tag = builder_.CreateExtractValue(val.v, {meta_idx, 3u});
+        auto* short_len = builder_.CreateZExt(tag, llvm::Type::getInt32Ty(ctx_));
+        auto* long_len = builder_.CreateExtractValue(val.v, {len_idx});
+        auto* is_inline = builder_.CreateICmpULT(tag, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 64u));
+        auto* sel = builder_.CreateSelect(is_inline, short_len, long_len);
+        out = {builder_.CreateZExt(sel, i64_ty), CBPIR_NONE, 0};
+        return true;
+    }
+    (void)fctx;
+    (void)err;
+    if (val.v->getType()->isStructTy() && val.v->getType()->getStructNumElements() >= 2u) {
+        auto* len = builder_.CreateExtractValue(val.v, {1u});
+        if (len->getType() != i64_ty) len = builder_.CreateZExt(len, i64_ty);
+        out = {len, CBPIR_NONE, 0};
+        return true;
+    }
+    out = {llvm::ConstantInt::get(i64_ty, 0), CBPIR_NONE, 0};
+    return true;
+}
+
+bool PirLowerer::emit_dyn_call(FnCtx& fctx, const CbpirInst& ins, PirVal& out, std::string& err) {
+    std::vector<TaggedArg> targs;
+    if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+    if (targs.size() < 4u) {
+        err = "cbpir: dyn_call requires at least 4 tagged operands";
+        return false;
+    }
+    std::string trait_name;
+    if (targs[0].tag == CBPIR_XTAG_SYM) {
+        trait_name = std::string(view_.sym_str(targs[0].payload));
+    }
+    uint64_t method_idx = 0u;
+    if (targs[1].tag == CBPIR_XTAG_CONST && targs[1].payload < view_.const_count) {
+        method_idx = view_.consts[targs[1].payload].bits_or_off;
+    } else if (targs[1].tag == CBPIR_XTAG_SYM) {
+        std::string_view s = view_.sym_str(targs[1].payload);
+        for (char c : s) {
+            if (c >= '0' && c <= '9') method_idx = method_idx * 10u + static_cast<uint64_t>(c - '0');
+        }
+    }
+    uint32_t ret_tid = (targs[2].tag == CBPIR_XTAG_TYPE) ? targs[2].payload : ins.type_id;
+    PirVal receiver{};
+    if (!eval_val(fctx, targs[3].payload, receiver, err)) return false;
+
+    auto* data_ptr = builder_.CreateExtractValue(receiver.v, {0u});
+    llvm::SmallVector<llvm::Value*, 8> call_args;
+    llvm::SmallVector<llvm::Type*, 8> call_tys;
+    call_args.push_back(data_ptr);
+    call_tys.push_back(types_.ptr_type());
+    for (size_t i = 4u; i < targs.size(); ++i) {
+        PirVal av{};
+        if (!eval_val(fctx, targs[i].payload, av, err)) return false;
+        call_args.push_back(av.v);
+        call_tys.push_back(av.v->getType());
+    }
+
+    llvm::Type* ret_ty = types_.get_type(ret_tid, err);
+    if (!ret_ty) return false;
+    auto* ft = llvm::FunctionType::get(ret_ty, call_tys, false);
+
+    // Private trait single-vtable devirtualization when optimized & defines_vtables
+    llvm::Function* direct_thunk = nullptr;
+    if (config_.optimized && config_.defines_vtables()) {
+        auto pit = private_trait_vtable_.find(trait_name);
+        if (pit != private_trait_vtable_.end()) {
+            auto tit = vtable_thunks_.find(pit->second);
+            if (tit != vtable_thunks_.end() && method_idx < tit->second.size()) {
+                direct_thunk = tit->second[static_cast<size_t>(method_idx)];
+            }
+        }
+    }
+
+    llvm::CallInst* call = nullptr;
+    if (direct_thunk) {
+        call = builder_.CreateCall(direct_thunk, call_args);
+    } else {
+        auto* vt_ptr = builder_.CreateExtractValue(receiver.v, {1u});
+        auto* slot_ptr = builder_.CreateInBoundsGEP(
+            types_.ptr_type(), vt_ptr,
+            {llvm::ConstantInt::get(types_.word_type(), method_idx)});
+        auto* fn_ptr = builder_.CreateAlignedLoad(
+            types_.ptr_type(), slot_ptr, llvm::Align(config_.pointer_bits / 8u));
+        attach_vtable_load_md(fn_ptr);
+        call = builder_.CreateCall(ft, fn_ptr, call_args);
+        if ((ins.flags & CBPIR_IF_DYN_SYNC) != 0u) {
+            call->addFnAttr(llvm::Attribute::get(ctx_, "keel.dyn_sync"));
+        }
+    }
+
+    out = {ret_ty->isVoidTy() ? nullptr : static_cast<llvm::Value*>(call), ret_tid, 0};
+    return true;
+}
+
+bool PirLowerer::emit_wrap(FnCtx& fctx, uint32_t wrap_kind, uint32_t res_tid,
+                           const PirVal& payload, PirVal& out, std::string& err) {
+    llvm::Type* res_ty = types_.get_type(res_tid, err);
+    if (!res_ty) return false;
+    llvm::Value* zero = llvm::Constant::getNullValue(res_ty);
+
+    if (wrap_kind == CBPIR_WRAP_NONE) {
+        out = {zero, res_tid, 0};
+        return true;
+    }
+    if (wrap_kind == CBPIR_WRAP_SOME) {
+        if (types_.is_nullable_opt(res_tid)) {
+            out = {payload.v ? payload.v : zero, res_tid, 0};
+            return true;
+        }
+        llvm::Value* v = builder_.CreateInsertValue(zero, llvm::ConstantInt::getTrue(ctx_), {0u});
+        if (payload.v) {
+            v = builder_.CreateInsertValue(v, payload.v, {1u});
+        }
+        out = {v, res_tid, 0};
+        return true;
+    }
+    if (wrap_kind == CBPIR_WRAP_OK) {
+        llvm::Value* v = builder_.CreateInsertValue(zero, llvm::ConstantInt::getTrue(ctx_), {0u});
+        if (payload.v) {
+            v = builder_.CreateInsertValue(v, payload.v, {1u});
+        }
+        out = {v, res_tid, 0};
+        return true;
+    }
+    if (wrap_kind == CBPIR_WRAP_ERR) {
+        const auto* rt = types_.raw_type(res_tid);
+        PirVal coerced = payload;
+        if (rt && rt->kind == CBPIR_TY_RES && payload.v) {
+            if (!coerce_val(fctx, payload, rt->second, coerced, err)) return false;
+        }
+        llvm::Value* v = zero;
+        if (coerced.v) {
+            v = builder_.CreateInsertValue(v, coerced.v, {2u});
+        }
+        out = {v, res_tid, 0};
+        return true;
+    }
+    err = "cbpir: unknown wrap kind " + std::to_string(wrap_kind);
+    return false;
+}
+
+bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std::string& err) {
+    if (inst_local < fctx.result_to_inst.size() && fctx.result_to_inst[inst_local] != CBPIR_NONE) {
+        inst_local = fctx.result_to_inst[inst_local];
+    }
+    if (inst_local >= fctx.pod->insts_len) {
+        err = "cbpir: place inst index " + std::to_string(inst_local) + " out of bounds (insts_len=" +
+              std::to_string(fctx.pod->insts_len) + ", cur_op=" + std::to_string(fctx.cur_opcode) +
+              ") in fn " + std::string(fctx.fn ? fctx.fn->getName() : "<null>");
+        return false;
+    }
+    const auto& ins = view_.insts[fctx.pod->insts_start + inst_local];
+    if (ins.opcode == CBPIR_OP_VAR) {
+        if (find_local(fctx, ins.op0, out)) return true;
+        err = "cbpir: unknown local variable";
+        return false;
+    }
+    if (ins.opcode == CBPIR_OP_DEREF) {
+        PirVal addr{};
+        if (!eval_val(fctx, ins.op0, addr, err)) return false;
+        uint32_t elem_tid = ins.type_id;
+        if (const auto* pt = types_.raw_type(addr.type_id);
+            pt && (pt->kind == CBPIR_TY_PTR || pt->kind == CBPIR_TY_PTR_MUT || pt->kind == CBPIR_TY_REF) &&
+            pt->first != CBPIR_NONE) {
+            elem_tid = pt->first;
+        }
+        out = {addr.v, elem_tid, 1u};
+        return true;
+    }
+    if (ins.opcode == CBPIR_OP_FIELD) {
+        PirPlace base{};
+        if (!eval_place(fctx, ins.op0, base, err)) {
+            err.clear();
+            PirVal bv{};
+            if (!eval_val(fctx, ins.op0, bv, err)) return false;
+            const auto* bt = types_.raw_type(bv.type_id);
+            if (bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
+                base = {bv.v, bt->first, 1u};
+            } else {
+                base = alloc_local(fctx, bv.type_id, err, "fld.tmp");
+                if (!base.ptr) return false;
+                builder_.CreateAlignedStore(bv.v, base.ptr, llvm::Align(base.align));
+            }
+        } else if (const auto* bt = types_.raw_type(base.type_id);
+                   bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
+            auto* ptr_val = builder_.CreateAlignedLoad(types_.ptr_type(), base.ptr, llvm::Align(base.align));
+            base = {ptr_val, bt->first, 1u};
+        }
+        const auto* sinfo = types_.get_struct_fields(base.type_id, err);
+        if (!sinfo) return false;
+        const PirStructFieldInfo* fld = nullptr;
+        if (ins.op1 != CBPIR_NONE && ins.op1 < sinfo->fields.size()) {
+            fld = &sinfo->fields[ins.op1];
+        } else {
+            std::string_view fname = view_.sym_str(ins.op2);
+            for (const auto& f : sinfo->fields) {
+                if (f.name == fname) { fld = &f; break; }
+            }
+        }
+        if (!fld) {
+            err = "cbpir: unknown struct field";
+            return false;
+        }
+        llvm::Type* struct_ty = types_.get_type(base.type_id, err);
+        if (!struct_ty) return false;
+        llvm::SmallVector<llvm::Value*, 3> gep_idx;
+        auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
+        gep_idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
+        if (fld->custom_layout) gep_idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
+        gep_idx.push_back(llvm::ConstantInt::get(i32_ty, fld->phys_index));
+        auto* fptr = builder_.CreateInBoundsGEP(struct_ty, base.ptr, gep_idx);
+        out = {fptr, fld->type_id, fld->field_align};
+        return true;
+    }
+    if (ins.opcode == CBPIR_OP_SLICE_INDEX) {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if (targs.size() < 2u) { err = "cbpir: SLICE_INDEX place requires slice and index"; return false; }
+        PirVal sv{}, idx{};
+        if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
+        if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        PirVal len{};
+        if (!emit_slice_len(fctx, sv, len, err)) return false;
+        llvm::Value* idx_i64 = (idx.v->getType() == len.v->getType())
+                                   ? idx.v
+                                   : builder_.CreateIntCast(idx.v, len.v->getType(), true);
+        auto* oob = builder_.CreateICmpUGE(idx_i64, len.v);
+        emit_trap_if(fctx, oob, 2, "slice index out of bounds");
+        llvm::Value* base_ptr = nullptr;
+        uint32_t elem_tid = ins.type_id;
+        if (const auto* st = types_.raw_type(sv.type_id);
+            st && (st->kind == CBPIR_TY_SLICE || st->kind == CBPIR_TY_SLICE_MUT) && st->first != CBPIR_NONE) {
+            elem_tid = st->first;
+        }
+        llvm::Type* elem_ty = types_.get_type(elem_tid, err);
+        if (types_.is_text(sv.type_id)) {
+            if (!emit_string_view(fctx, sv, base_ptr, err)) return false;
+            elem_ty = llvm::Type::getInt8Ty(ctx_);
+        } else {
+            if (!elem_ty) return false;
+            base_ptr = builder_.CreateExtractValue(sv.v, {0u});
+        }
+        auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr,
+                                               {builder_.CreateIntCast(idx_i64, types_.word_type(), false)});
+        PirTypeLayout el{};
+        uint64_t ealign = 1u;
+        if (types_.get_layout(elem_tid, el, err)) ealign = std::max<uint64_t>(1u, el.align);
+        else err.clear();
+        out = {gep, elem_tid, ealign};
+        return true;
+    }
+    if (ins.opcode == CBPIR_OP_ARRAY_GET) {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if (targs.size() < 2u) { err = "cbpir: ARRAY_GET place requires base and index"; return false; }
+        PirPlace base{};
+        if (!eval_place(fctx, targs[0].payload, base, err)) return false;
+        PirVal idx{};
+        if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        llvm::Type* arr_ty = types_.get_type(base.type_id, err);
+        if (!arr_ty) return false;
+        uint32_t elem_tid = ins.type_id;
+        uint64_t arr_len = 0u;
+        if (const auto* at = types_.raw_type(base.type_id)) {
+            if (at->first != CBPIR_NONE) elem_tid = at->first;
+            if (at->second < view_.const_count) arr_len = view_.consts[at->second].bits_or_off;
+        }
+        if (auto* aty = llvm::dyn_cast<llvm::ArrayType>(arr_ty)) arr_len = aty->getNumElements();
+        auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+        llvm::Value* idx_i64 = (idx.v->getType() == i64_ty) ? idx.v : builder_.CreateIntCast(idx.v, i64_ty, true);
+        auto* oob = builder_.CreateICmpUGE(idx_i64, llvm::ConstantInt::get(i64_ty, arr_len));
+        emit_trap_if(fctx, oob, 2, "fixed array index is out of bounds");
+        auto* gep = builder_.CreateInBoundsGEP(
+            arr_ty, base.ptr, {llvm::ConstantInt::get(i64_ty, 0), idx_i64});
+        PirTypeLayout el{};
+        uint64_t ealign = 1u;
+        if (types_.get_layout(elem_tid, el, err)) ealign = std::max<uint64_t>(1u, el.align);
+        else err.clear();
+        out = {gep, elem_tid, ealign};
+        return true;
+    }
+    if (ins.opcode == CBPIR_OP_ALLOCA) {
+        if (inst_local < fctx.ssa_vals.size() && fctx.ssa_vals[inst_local]) {
+            out = {fctx.ssa_vals[inst_local], ins.type_id, 1u};
+            return true;
+        }
+    }
+    err = "cbpir: expression (opcode " + std::to_string(ins.opcode) + ") is not an addressable place in fn " +
+          std::string(fctx.fn ? fctx.fn->getName() : "<null>");
+    return false;
+}
+
+bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_local,
+                               bool as_stmt, PirVal& out, bool& handled, std::string& err) {
+    handled = true;
+    auto record_ssa = [&](const PirVal& v) {
+        record_ssa_val(fctx, inst_local, as_stmt, v, out);
+    };
+    (void)record_ssa;
+    switch (ins.opcode) {
+    case CBPIR_OP_AGGREGATE: {
+        llvm::Type* agg_ty = types_.get_type(ins.type_id, err);
+        if (!agg_ty) return false;
+        if (static_cast<size_t>(ins.op0) + static_cast<size_t>(ins.op1) > view_.extra_u32_count) {
+            err = "cbpir: AGGREGATE extra args out of bounds";
+            return false;
+        }
+        const auto* sinfo = types_.get_struct_fields(ins.type_id, err);
+        if (!sinfo) {
+            err.clear();
+            // Generic non-struct aggregate
+            llvm::Value* acc = llvm::Constant::getNullValue(agg_ty);
+            for (uint32_t i = 0; i < ins.op1; ++i) {
+                PirVal fv{};
+                if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], fv, err)) return false;
+                if (fv.v) acc = builder_.CreateInsertValue(acc, fv.v, {i});
+            }
+            record_ssa({acc, ins.type_id, 0});
+            return true;
+        }
+
+        llvm::Value* acc = llvm::Constant::getNullValue(agg_ty);
+        // Explicit tagged flag (set by cbpir_encode for `struct` intrinsic) with
+        // fallback check for hand-constructed tagged blobs.
+        const auto* st = types_.raw_type(ins.type_id);
+        const bool is_tagged = ((ins.flags & CBPIR_IF_AUX_A) != 0u) ||
+                               (ins.op1 >= 2u && st &&
+                                view_.extra_u32[ins.op0] == CBPIR_XTAG_SYM &&
+                                view_.extra_u32[ins.op0 + 1u] == st->name_sym &&
+                                ins.op1 != sinfo->fields.size());
+        if (is_tagged) {
+            std::vector<TaggedArg> targs;
+            if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+            for (size_t i = 1u; i + 1u < targs.size(); i += 2u) {
+                std::string_view key = view_.sym_str(targs[i].payload);
+                if (!key.empty() && key.back() == '=') key.remove_suffix(1);
+                PirVal fv{};
+                if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
+                for (const auto& f : sinfo->fields) {
+                    if (f.name == key) {
+                        PirVal coerced{};
+                        if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
+                        llvm::SmallVector<unsigned, 2> path;
+                        if (f.custom_layout) path.push_back(0u);
+                        path.push_back(f.phys_index);
+                        if (coerced.v) acc = builder_.CreateInsertValue(acc, coerced.v, path);
+                        break;
+                    }
+                }
+            }
+        } else {
+            for (uint32_t i = 0; i < ins.op1 && i < sinfo->fields.size(); ++i) {
+                const auto& f = sinfo->fields[i];
+                PirVal fv{};
+                if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], fv, err)) return false;
+                PirVal coerced{};
+                if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
+                llvm::SmallVector<unsigned, 2> path;
+                if (f.custom_layout) path.push_back(0u);
+                path.push_back(f.phys_index);
+                if (coerced.v) acc = builder_.CreateInsertValue(acc, coerced.v, path);
+            }
+        }
+        record_ssa({acc, ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_STRUCT_SPREAD: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        const auto* sinfo = types_.get_struct_fields(ins.type_id, err);
+        if (!sinfo) return false;
+        llvm::Type* sty = types_.get_type(ins.type_id, err);
+        llvm::Value* acc = llvm::Constant::getNullValue(sty);
+        size_t i = 1u;
+        if ((ins.flags & CBPIR_IF_AUX_A) == 0u && i < targs.size() && targs[i].tag == CBPIR_XTAG_VALUE) {
+            PirVal base{};
+            if (!eval_val(fctx, targs[i].payload, base, err)) return false;
+            acc = base.v;
+            ++i;
+        }
+        while (i + 1u < targs.size()) {
+            std::string_view key = view_.sym_str(targs[i].payload);
+            if (!key.empty() && key.back() == '=') key.remove_suffix(1);
+            PirVal fv{};
+            if (!eval_val(fctx, targs[i + 1u].payload, fv, err)) return false;
+            for (const auto& f : sinfo->fields) {
+                if (f.name == key) {
+                    PirVal coerced{};
+                    if (!coerce_val(fctx, fv, f.type_id, coerced, err)) return false;
+                    llvm::SmallVector<unsigned, 2> path;
+                    if (f.custom_layout) path.push_back(0u);
+                    path.push_back(f.phys_index);
+                    if (coerced.v) acc = builder_.CreateInsertValue(acc, coerced.v, path);
+                    break;
+                }
+            }
+            i += 2u;
+        }
+        record_ssa({acc, ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_EXTRACT: {
+        PirVal agg{};
+        if (!eval_val(fctx, ins.op0, agg, err)) return false;
+        record_ssa({builder_.CreateExtractValue(agg.v, {ins.op1}), ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_INSERT: {
+        PirVal agg{}, val{};
+        if (!eval_val(fctx, ins.op0, agg, err)) return false;
+        if (!eval_val(fctx, ins.op2, val, err)) return false;
+        record_ssa({builder_.CreateInsertValue(agg.v, val.v, {ins.op1}), ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_FIELD: {
+        llvm::Value* base_ptr = nullptr;
+        PirVal base{};
+        uint32_t struct_tid = CBPIR_NONE;
+
+        // Prefer in-place GEP+load when base is an addressable place so large structs
+        // (e.g., 8 KiB entities behind $scoped_mut.*) are never loaded by value.
+        PirPlace base_pl{};
+        if (eval_place(fctx, ins.op0, base_pl, err)) {
+            const auto* bt = types_.raw_type(base_pl.type_id);
+            if (bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT)) {
+                base_ptr = builder_.CreateAlignedLoad(types_.ptr_type(), base_pl.ptr,
+                                                      llvm::Align(std::max<uint64_t>(1u, base_pl.align)));
+                struct_tid = bt->first;
+            } else {
+                base_ptr = base_pl.ptr;
+                struct_tid = base_pl.type_id;
+            }
+        } else {
+            err.clear();
+            if (!eval_val(fctx, ins.op0, base, err)) return false;
+            const auto* bt = types_.raw_type(base.type_id);
+            const bool is_ref = bt && (bt->kind == CBPIR_TY_REF || bt->kind == CBPIR_TY_PTR || bt->kind == CBPIR_TY_PTR_MUT);
+            if (is_ref) {
+                base_ptr = base.v;
+                struct_tid = bt->first;
+            } else {
+                struct_tid = base.type_id;
+            }
+        }
+
+        const auto* sinfo = types_.get_struct_fields(struct_tid, err);
+        if (!sinfo) return false;
+        const PirStructFieldInfo* fld = nullptr;
+        if (ins.op1 != CBPIR_NONE && ins.op1 < sinfo->fields.size()) {
+            fld = &sinfo->fields[ins.op1];
+        } else {
+            std::string_view fname = view_.sym_str(ins.op2);
+            for (const auto& f : sinfo->fields) {
+                if (f.name == fname) { fld = &f; break; }
+            }
+        }
+        if (!fld) {
+            err = "cbpir: FIELD not found on struct";
+            return false;
+        }
+        llvm::Value* res = nullptr;
+        if (base_ptr) {
+            llvm::Type* struct_ty = types_.get_type(struct_tid, err);
+            llvm::Type* field_ty = types_.get_type(fld->type_id, err);
+            if (auto* sty = llvm::dyn_cast<llvm::StructType>(struct_ty)) {
+                llvm::StructType* container = sty;
+                if (fld->custom_layout && container->getNumElements() > 0u) {
+                    container = llvm::dyn_cast<llvm::StructType>(container->getElementType(0u));
+                }
+                if (container && fld->phys_index < container->getNumElements()) {
+                    field_ty = container->getElementType(fld->phys_index);
+                }
+            }
+            auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
+            llvm::SmallVector<llvm::Value*, 3> idx{llvm::ConstantInt::get(i32_ty, 0)};
+            if (fld->custom_layout) idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
+            idx.push_back(llvm::ConstantInt::get(i32_ty, fld->phys_index));
+            auto* gep = builder_.CreateInBoundsGEP(struct_ty, base_ptr, idx);
+            res = builder_.CreateAlignedLoad(field_ty, gep, llvm::Align(fld->field_align));
+        } else {
+            llvm::SmallVector<unsigned, 2> idx;
+            if (fld->custom_layout) idx.push_back(0u);
+            idx.push_back(fld->phys_index);
+            res = builder_.CreateExtractValue(base.v, idx);
+        }
+        uint32_t out_tid = ins.type_id != CBPIR_NONE ? ins.type_id : fld->type_id;
+        if (res && res->getType()->isPointerTy() && types_.is_text(out_tid)) {
+            PirPlace slot = alloc_local(fctx, out_tid, err, "cstr.field");
+            if (!slot.ptr) return false;
+            auto* borrow_fn = get_runtime_fn("keel_str_value_borrow_cstr", llvm::Type::getVoidTy(ctx_),
+                                             {types_.ptr_type(), types_.ptr_type()});
+            create_coerced_call(borrow_fn, {slot.ptr, res});
+            res = builder_.CreateAlignedLoad(types_.text_type(), slot.ptr, llvm::Align(slot.align));
+        }
+        record_ssa({res, out_tid, 0});
+        return true;
+    }
+
+    case CBPIR_OP_WRAP: {
+        PirVal payload{};
+        if (ins.op0 != CBPIR_NONE) {
+            if (!eval_val(fctx, ins.op0, payload, err)) return false;
+            if (is_block_terminated()) { out = {}; return true; }
+        }
+        if (ins.op2 != CBPIR_NONE) {
+            PirVal hook{};
+            if (!eval_val(fctx, ins.op2, hook, err)) return false;
+            if (is_block_terminated()) { out = {}; return true; }
+        }
+        PirVal res{};
+        if (!emit_wrap(fctx, ins.op1, ins.type_id, payload, res, err)) return false;
+        record_ssa(res);
+        return true;
+    }
+
+    case CBPIR_OP_ENUM_CTOR: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        const auto* et = types_.raw_type(ins.type_id);
+        llvm::Type* enum_ty = types_.get_type(ins.type_id, err);
+        if (!et || !enum_ty) return false;
+        uint64_t ordinal = 0u;
+        if (targs.size() >= 3u) {
+            if (targs[2].tag == CBPIR_XTAG_CONST && targs[2].payload < view_.const_count) {
+                ordinal = view_.consts[targs[2].payload].bits_or_off;
+            } else if (targs[2].tag == CBPIR_XTAG_SYM) {
+                std::string_view s = view_.sym_str(targs[2].payload);
+                for (char c : s) if (c >= '0' && c <= '9') ordinal = ordinal * 10u + static_cast<uint64_t>(c - '0');
+            }
+        }
+        llvm::Type* tag_ty = types_.get_enum_tag_type(*et);
+        llvm::Value* init = builder_.CreateInsertValue(
+            llvm::Constant::getNullValue(enum_ty), llvm::ConstantInt::get(tag_ty, ordinal), {0u});
+        if (targs.size() <= 3u) {
+            record_ssa({init, ins.type_id, 0});
+            return true;
+        }
+        PirPlace slot = alloc_local(fctx, ins.type_id, err, "enum.tmp");
+        if (!slot.ptr) return false;
+        builder_.CreateAlignedStore(init, slot.ptr, llvm::Align(slot.align));
+        auto* payload_base = builder_.CreateStructGEP(enum_ty, slot.ptr, 1u);
+        uint64_t offset = 0u;
+        for (size_t i = 3u; i < targs.size(); ++i) {
+            PirVal pv{};
+            if (!eval_val(fctx, targs[i].payload, pv, err)) return false;
+            auto* dst = builder_.CreateGEP(llvm::Type::getInt8Ty(ctx_), payload_base,
+                                           {llvm::ConstantInt::get(types_.word_type(), offset)});
+            builder_.CreateAlignedStore(pv.v, dst, llvm::Align(1));
+            PirTypeLayout pl{};
+            if (!types_.get_layout(pv.type_id, pl, err)) return false;
+            uint64_t step = std::max<uint64_t>(8u, pl.size);
+            offset += ((step + 7u) / 8u) * 8u;
+        }
+        auto* loaded = builder_.CreateAlignedLoad(enum_ty, slot.ptr, llvm::Align(slot.align));
+        record_ssa({loaded, ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_CLOSURE: {
+        llvm::Type* cl_ty = types_.get_type(ins.type_id, err);
+        if (!cl_ty) return false;
+        llvm::Value* fn_ptr = nullptr;
+        if (ins.op0 != CBPIR_NONE && ins.op0 < funcs_.size() && funcs_[ins.op0]) {
+            fn_ptr = funcs_[ins.op0];
+        } else {
+            std::string_view ename = view_.sym_str(ins.op2);
+            fn_ptr = mod_.getFunction(llvm::StringRef(ename.data(), ename.size()));
+            if (!fn_ptr) {
+                std::string kname = "keel_fn_" + std::string(ename);
+                fn_ptr = mod_.getFunction(kname);
+            }
+            if (!fn_ptr) {
+                fn_ptr = llvm::ConstantPointerNull::get(types_.ptr_type());
+            }
+        }
+        llvm::Value* cl = llvm::Constant::getNullValue(cl_ty);
+        cl = builder_.CreateInsertValue(cl, fn_ptr, {0u});
+        if (ins.op1 != CBPIR_NONE) {
+            PirVal env{};
+            if (!eval_val(fctx, ins.op1, env, err)) return false;
+            llvm::Value* ep = env.v->getType()->isPointerTy()
+                ? env.v
+                : builder_.CreateIntToPtr(env.v, types_.ptr_type());
+            cl = builder_.CreateInsertValue(cl, ep, {1u});
+        }
+        record_ssa({cl, ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_MAKE_DYN: {
+        PirVal val{};
+        if (!eval_val(fctx, ins.op0, val, err)) return false;
+        llvm::Value* data_ptr = nullptr;
+        const auto* vt = types_.raw_type(val.type_id);
+        if (vt && vt->kind == CBPIR_TY_REF) {
+            data_ptr = val.v;
+        } else {
+            PirTypeLayout vl{};
+            if (!types_.get_layout(val.type_id, vl, err)) return false;
+            auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+            if (!emit_arena_alloc(fctx, llvm::ConstantPointerNull::get(types_.ptr_type()),
+                                  llvm::ConstantInt::get(i64_ty, std::max<uint64_t>(1u, vl.size)),
+                                  vl.align, data_ptr)) {
+                return false;
+            }
+            builder_.CreateAlignedStore(val.v, data_ptr, llvm::Align(std::max<uint64_t>(1u, vl.align)));
+        }
+        auto vtit = vtable_globals_.find(ins.op1);
+        if (vtit == vtable_globals_.end()) {
+            err = "cbpir: MAKE_DYN references unknown vtable global";
+            return false;
+        }
+        llvm::Value* dyn = llvm::Constant::getNullValue(types_.dyn_trait_type());
+        dyn = builder_.CreateInsertValue(dyn, data_ptr, {0u});
+        dyn = builder_.CreateInsertValue(dyn, vtit->second, {1u});
+        record_ssa({dyn, ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_DYN_CALL: {
+        PirVal res{};
+        if (!emit_dyn_call(fctx, ins, res, err)) return false;
+        record_ssa(res);
+        return true;
+    }
+
+    case CBPIR_OP_ARRAY_LIT:
+    case CBPIR_OP_ARRAY_REPEAT: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        llvm::Type* arr_ty = types_.get_type(ins.type_id, err);
+        if (!arr_ty || !arr_ty->isArrayTy()) { err = "cbpir: expected array type"; return false; }
+        auto* aty = llvm::cast<llvm::ArrayType>(arr_ty);
+        if (ins.opcode == CBPIR_OP_ARRAY_REPEAT) {
+            PirVal val{};
+            if (targs.size() >= 2u && !eval_val(fctx, targs[1].payload, val, err)) return false;
+            PirPlace slot = alloc_local(fctx, ins.type_id, err, "arr.rep");
+            if (!slot.ptr) return false;
+            auto* wty = types_.word_type();
+            auto* idx_slot = create_entry_alloca(fctx, wty, config_.pointer_bits / 8u, "arr.i");
+            builder_.CreateAlignedStore(llvm::ConstantInt::get(wty, 0), idx_slot, llvm::Align(config_.pointer_bits / 8u));
+            auto* hbb = llvm::BasicBlock::Create(ctx_, "arrep.h." + std::to_string(fctx.tmp_counter++), fctx.fn);
+            auto* bbb = llvm::BasicBlock::Create(ctx_, "arrep.b." + std::to_string(fctx.tmp_counter++), fctx.fn);
+            auto* ebb = llvm::BasicBlock::Create(ctx_, "arrep.e." + std::to_string(fctx.tmp_counter++), fctx.fn);
+            builder_.CreateBr(hbb);
+            builder_.SetInsertPoint(hbb);
+            auto* ci = builder_.CreateAlignedLoad(wty, idx_slot, llvm::Align(config_.pointer_bits / 8u));
+            builder_.CreateCondBr(builder_.CreateICmpULT(ci, llvm::ConstantInt::get(wty, aty->getNumElements())), bbb, ebb);
+            builder_.SetInsertPoint(bbb);
+            auto* ep = builder_.CreateInBoundsGEP(aty, slot.ptr, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0), ci});
+            builder_.CreateAlignedStore(val.v, ep, llvm::Align(1));
+            builder_.CreateAlignedStore(builder_.CreateAdd(ci, llvm::ConstantInt::get(wty, 1), "", true, false),
+                                        idx_slot, llvm::Align(config_.pointer_bits / 8u));
+            builder_.CreateBr(hbb);
+            builder_.SetInsertPoint(ebb);
+            record_ssa({builder_.CreateAlignedLoad(aty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
+            return true;
+        }
+        llvm::Value* acc = llvm::Constant::getNullValue(aty);
+        unsigned idx = 0u;
+        for (size_t i = 1u; i < targs.size() && idx < aty->getNumElements(); ++i, ++idx) {
+            PirVal ev{};
+            if (!eval_val(fctx, targs[i].payload, ev, err)) return false;
+            acc = builder_.CreateInsertValue(acc, ev.v, {idx});
+        }
+        record_ssa({acc, ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_ARRAY_GET:
+    case CBPIR_OP_ARRAY_SET:
+    case CBPIR_OP_ARRAY_WITH: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if (targs.size() < 2u) { err = "cbpir: ARRAY op requires base and index"; return false; }
+        PirPlace slot{};
+        if (ins.opcode == CBPIR_OP_ARRAY_WITH || !eval_place(fctx, targs[0].payload, slot, err)) {
+            err.clear();
+            PirVal bv{};
+            if (!eval_val(fctx, targs[0].payload, bv, err)) return false;
+            slot = alloc_local(fctx, bv.type_id, err, "arr.tmp");
+            if (!slot.ptr) return false;
+            builder_.CreateAlignedStore(bv.v, slot.ptr, llvm::Align(slot.align));
+        }
+        PirVal idx{};
+        if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        llvm::Type* aty = types_.get_type(slot.type_id, err);
+        auto* arr_ty = llvm::cast<llvm::ArrayType>(aty);
+        auto* oob = builder_.CreateICmpUGE(idx.v, llvm::ConstantInt::get(idx.v->getType(), arr_ty->getNumElements()));
+        emit_trap_if(fctx, oob, 2, "fixed array index is out of bounds");
+        llvm::Value* widx = builder_.CreateIntCast(idx.v, types_.word_type(), false);
+        auto* ep = builder_.CreateInBoundsGEP(arr_ty, slot.ptr,
+                                              {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0), widx});
+        if (ins.opcode == CBPIR_OP_ARRAY_GET) {
+            record_ssa({builder_.CreateAlignedLoad(arr_ty->getElementType(), ep, llvm::Align(1)),
+                        ins.type_id, 0});
+            return true;
+        }
+        PirVal nv{};
+        if (targs.size() >= 3u && !eval_val(fctx, targs[2].payload, nv, err)) return false;
+        if (nv.v) builder_.CreateAlignedStore(nv.v, ep, llvm::Align(1));
+        if (ins.opcode == CBPIR_OP_ARRAY_WITH) {
+            record_ssa({builder_.CreateAlignedLoad(arr_ty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
+        } else {
+            out = {};
+        }
+        return true;
+    }
+
+    case CBPIR_OP_SLICE_LIT: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        llvm::Type* sl_ty = types_.get_type(ins.type_id, err);
+        const auto* st = types_.raw_type(ins.type_id);
+        const uint32_t elem_tid = st ? st->first : CBPIR_NONE;
+        const size_t count = targs.size() > 1u ? targs.size() - 1u : 0u;
+        if (count == 0u) {
+            record_ssa({llvm::Constant::getNullValue(sl_ty), ins.type_id, 0});
+            return true;
+        }
+        PirTypeLayout el{};
+        if (!types_.get_layout(elem_tid, el, err)) return false;
+        llvm::Type* elem_ty = types_.get_type(elem_tid, err);
+        llvm::Value* storage = nullptr;
+        if (!emit_arena_alloc(fctx, llvm::ConstantPointerNull::get(types_.ptr_type()),
+                              llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), std::max<uint64_t>(1u, count * el.size)),
+                              el.align, storage)) return false;
+        for (size_t i = 0; i < count; ++i) {
+            PirVal ev{};
+            if (!eval_val(fctx, targs[i + 1u].payload, ev, err)) return false;
+            auto* gep = builder_.CreateInBoundsGEP(elem_ty, storage,
+                                                   {llvm::ConstantInt::get(types_.word_type(), i)});
+            builder_.CreateAlignedStore(ev.v, gep, llvm::Align(std::max<uint64_t>(1u, el.align)));
+        }
+        llvm::Value* res = llvm::Constant::getNullValue(sl_ty);
+        res = builder_.CreateInsertValue(res, storage, {0u});
+        res = builder_.CreateInsertValue(res, llvm::ConstantInt::get(types_.word_type(), count), {1u});
+        record_ssa({res, ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_SLICE_LEN: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        PirVal sv{};
+        if (!targs.empty() && !eval_val(fctx, targs[0].payload, sv, err)) return false;
+        PirVal res{};
+        if (!emit_slice_len(fctx, sv, res, err)) return false;
+        res.type_id = ins.type_id;
+        record_ssa(res);
+        return true;
+    }
+
+    case CBPIR_OP_SLICE_INDEX: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if (targs.size() < 2u) { err = "cbpir: SLICE_INDEX requires slice and index"; return false; }
+        PirVal sv{}, idx{};
+        if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
+        if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
+        PirVal len{};
+        if (!emit_slice_len(fctx, sv, len, err)) return false;
+        auto* oob = builder_.CreateICmpUGE(idx.v, len.v);
+        emit_trap_if(fctx, oob, 2, "slice index out of bounds");
+        llvm::Value* base_ptr = nullptr;
+        llvm::Type* elem_ty = types_.get_type(ins.type_id, err);
+        if (types_.is_text(sv.type_id)) {
+            PirPlace tmp = alloc_local(fctx, sv.type_id, err, "str.idx");
+            builder_.CreateAlignedStore(sv.v, tmp.ptr, llvm::Align(tmp.align));
+            auto* fn = get_runtime_fn("keel_str_value_address", types_.ptr_type(), {types_.ptr_type()});
+            base_ptr = builder_.CreateCall(fn, {tmp.ptr});
+            elem_ty = llvm::Type::getInt8Ty(ctx_);
+        } else {
+            base_ptr = builder_.CreateExtractValue(sv.v, {0u});
+        }
+        auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr,
+                                               {builder_.CreateIntCast(idx.v, types_.word_type(), false)});
+        record_ssa({builder_.CreateAlignedLoad(elem_ty, gep, llvm::Align(1)), ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_SLICE_SUB:
+    case CBPIR_OP_ARRAY_SUB:
+    case CBPIR_OP_STRING_SUB: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if (targs.size() < 3u) { err = "cbpir: subrange op requires base, start, end"; return false; }
+        llvm::Value* base_ptr = nullptr;
+        llvm::Value* total_len = nullptr;
+        llvm::Type* elem_ty = llvm::Type::getInt8Ty(ctx_);
+        if (ins.opcode == CBPIR_OP_ARRAY_SUB) {
+            PirPlace pl{};
+            if (eval_place(fctx, targs[0].payload, pl, err)) {
+                llvm::Type* pty = types_.get_type(pl.type_id, err);
+                if (!pty) return false;
+                auto* aty = llvm::cast<llvm::ArrayType>(pty);
+                base_ptr = pl.ptr;
+                total_len = llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), aty->getNumElements());
+                elem_ty = aty->getElementType();
+            } else {
+                err.clear();
+                PirVal sv{};
+                if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
+                PirPlace tmp = alloc_local(fctx, sv.type_id, err, "arr.sub");
+                builder_.CreateAlignedStore(sv.v, tmp.ptr, llvm::Align(tmp.align));
+                auto* aty = llvm::cast<llvm::ArrayType>(sv.v->getType());
+                base_ptr = tmp.ptr;
+                total_len = llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), aty->getNumElements());
+                elem_ty = aty->getElementType();
+            }
+        } else {
+            PirVal sv{};
+            if (!eval_val(fctx, targs[0].payload, sv, err)) return false;
+            if (types_.is_text(sv.type_id)) {
+                PirPlace tmp = alloc_local(fctx, sv.type_id, err, "str.sub");
+                builder_.CreateAlignedStore(sv.v, tmp.ptr, llvm::Align(tmp.align));
+                auto* fn = get_runtime_fn("keel_str_value_address", types_.ptr_type(), {types_.ptr_type()});
+                base_ptr = builder_.CreateCall(fn, {tmp.ptr});
+                PirVal l{};
+                if (!emit_slice_len(fctx, sv, l, err)) return false;
+                total_len = l.v;
+                elem_ty = llvm::Type::getInt8Ty(ctx_);
+            } else {
+                base_ptr = builder_.CreateExtractValue(sv.v, {0u});
+                PirVal l{};
+                if (!emit_slice_len(fctx, sv, l, err)) return false;
+                total_len = l.v;
+                const auto* st = types_.raw_type(sv.type_id);
+                if (st && st->first != CBPIR_NONE) elem_ty = types_.get_type(st->first, err);
+            }
+        }
+        PirVal start_v{}, end_v{};
+        if (!eval_val(fctx, targs[1].payload, start_v, err)) return false;
+        if (!eval_val(fctx, targs[2].payload, end_v, err)) return false;
+        auto* bad = builder_.CreateOr(builder_.CreateICmpUGT(end_v.v, total_len),
+                                      builder_.CreateICmpUGT(start_v.v, end_v.v));
+        emit_trap_if(fctx, bad, 2, "slice range out of bounds");
+        auto* count = builder_.CreateSub(end_v.v, start_v.v, "", true, false);
+        auto* ptr = builder_.CreateGEP(elem_ty, base_ptr,
+                                       {builder_.CreateIntCast(start_v.v, types_.word_type(), false)});
+        if (ins.opcode == CBPIR_OP_STRING_SUB) {
+            PirPlace out_slot = alloc_local(fctx, ins.type_id, err, "str.sub.out");
+            auto* fn = get_runtime_fn("keel_str_value_copy", llvm::Type::getVoidTy(ctx_),
+                                      {types_.ptr_type(), types_.ptr_type(), types_.word_type(), llvm::Type::getInt32Ty(ctx_)});
+            builder_.CreateCall(fn, {out_slot.ptr, ptr, builder_.CreateIntCast(count, types_.word_type(), false),
+                                     llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0)});
+            record_ssa({builder_.CreateAlignedLoad(types_.text_type(), out_slot.ptr, llvm::Align(out_slot.align)),
+                        ins.type_id, 0});
+            return true;
+        }
+        llvm::Type* out_ty = types_.get_type(ins.type_id, err);
+        llvm::Value* res = llvm::Constant::getNullValue(out_ty);
+        res = builder_.CreateInsertValue(res, ptr, {0u});
+        res = builder_.CreateInsertValue(res, builder_.CreateIntCast(count, types_.word_type(), false), {1u});
+        record_ssa({res, ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_NEW: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        const bool has_mgr = (ins.flags & CBPIR_IF_AUX_A) != 0u;
+        llvm::Value* mgr_ptr = llvm::ConstantPointerNull::get(types_.ptr_type());
+        size_t val_idx = 0u;
+        if (has_mgr && targs.size() >= 2u) {
+            PirVal mv{};
+            if (!eval_val(fctx, targs[0].payload, mv, err)) return false;
+            mgr_ptr = mv.v->getType()->isPointerTy()
+                ? mv.v : builder_.CreateIntToPtr(mv.v, types_.ptr_type());
+            val_idx = 1u;
+        }
+        PirVal val{};
+        if (val_idx < targs.size() && !eval_val(fctx, targs[val_idx].payload, val, err)) return false;
+        PirTypeLayout vl{};
+        if (!types_.get_layout(val.type_id, vl, err)) return false;
+        llvm::Value* ptr = nullptr;
+        if (!emit_arena_alloc(fctx, mgr_ptr,
+                              llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), std::max<uint64_t>(1u, vl.size)),
+                              vl.align, ptr)) return false;
+        if (val.v) builder_.CreateAlignedStore(val.v, ptr, llvm::Align(std::max<uint64_t>(1u, vl.align)));
+        record_ssa({ptr, ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_TYPED_ALLOC: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if (targs.size() < 2u) { err = "cbpir: TYPED_ALLOC requires type and count"; return false; }
+        uint32_t elem_tid = (targs[0].tag == CBPIR_XTAG_TYPE) ? targs[0].payload : CBPIR_NONE;
+        PirTypeLayout el{};
+        if (!types_.get_layout(elem_tid, el, err)) return false;
+        PirVal count{};
+        if (!eval_val(fctx, targs[1].payload, count, err)) return false;
+        uint64_t width = std::max<uint64_t>(1u, el.size);
+        auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+        auto* size = builder_.CreateMul(count.v, llvm::ConstantInt::get(i64_ty, width), "", true, true);
+        llvm::Value* ptr = nullptr;
+        if (!emit_arena_alloc(fctx, llvm::ConstantPointerNull::get(types_.ptr_type()), size, el.align, ptr)) {
+            return false;
+        }
+        record_ssa({builder_.CreatePtrToInt(ptr, i64_ty), ins.type_id, 0});
+        return true;
+    }
+
+
+    default:
+        handled = false;
+        return true;
+    }
+}
+
+} // namespace keel::pir

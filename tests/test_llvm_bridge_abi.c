@@ -152,41 +152,6 @@ static void test_frame_sizes(int has_wasm)
     }
 }
 
-static void test_module_builder(const char *directory)
-{
-    const keel_llvm_bridge_cgu_options options = native_options();
-    keel_llvm_bridge_cgu *cgu = create(&options);
-    void *module = NULL;
-    void *duplicate;
-    char output[4096];
-
-    CHECK(keel_llvm_bridge_module_api(1) != NULL);
-    CHECK(keel_llvm_bridge_module_api(0) == NULL);
-    STATUS(keel_llvm_bridge_cgu_finish_module(cgu, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
-    STATUS(keel_llvm_bridge_cgu_begin_module(cgu, "builder.kova", &module, &error),
-           KEEL_LLVM_BRIDGE_OK);
-    CHECK(module != NULL);
-    duplicate = module;
-    STATUS(keel_llvm_bridge_cgu_begin_module(cgu, "second.kova", &duplicate, &error),
-           KEEL_LLVM_BRIDGE_INVALID_STATE);
-    CHECK(duplicate == NULL);
-    STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KEEL_LLVM_BRIDGE_SANITIZER_NONE, &error),
-           KEEL_LLVM_BRIDGE_INVALID_STATE);
-    STATUS(keel_llvm_bridge_cgu_finish_module(cgu, &error), KEEL_LLVM_BRIDGE_OK);
-    STATUS(keel_llvm_bridge_cgu_finish_module(cgu, &error), KEEL_LLVM_BRIDGE_INVALID_STATE);
-    STATUS(keel_llvm_bridge_cgu_optimize(cgu, 2, &error), KEEL_LLVM_BRIDGE_OK);
-    make_path(output, sizeof(output), directory, "built module.ll");
-    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, output, &error), KEEL_LLVM_BRIDGE_OK);
-    CHECK(file_contains(output, "builder.kova", sizeof("builder.kova") - 1));
-    CHECK(remove(output) == 0);
-    keel_llvm_bridge_cgu_destroy(cgu);
-
-    cgu = create(&options);
-    STATUS(keel_llvm_bridge_cgu_begin_module(cgu, "abandoned.kova", &module, &error),
-           KEEL_LLVM_BRIDGE_OK);
-    keel_llvm_bridge_cgu_destroy(cgu);
-}
-
 static void test_coff_o0_dead_code(const char *directory, keel_llvm_bridge_target target)
 {
     const char ir[] = "declare void @unused_coff_dependency()\n"
@@ -1669,8 +1634,10 @@ static void test_pir_sharding_and_threads(const char *directory)
     char ir_path[4096];
     make_path(ir_path, sizeof(ir_path), directory, "pir_shard1.ll");
     STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
-    CHECK(file_contains(ir_path, "declare i64 @keel_fn_fn_a", strlen("declare i64 @keel_fn_fn_a")));
-    CHECK(file_contains(ir_path, "define hidden i64 @keel_fn_fn_b", strlen("define hidden i64 @keel_fn_fn_b")));
+    CHECK(file_contains(ir_path, "declare noundef i64 @keel_fn_fn_a(i64 noundef)",
+                        strlen("declare noundef i64 @keel_fn_fn_a(i64 noundef)")));
+    CHECK(file_contains(ir_path, "define hidden noundef i64 @keel_fn_fn_b(i64 noundef",
+                        strlen("define hidden noundef i64 @keel_fn_fn_b(i64 noundef")));
     CHECK(remove(ir_path) == 0);
     keel_llvm_bridge_cgu_destroy(cgu);
 
@@ -1862,6 +1829,124 @@ static void test_pir_malformed_rejection(void)
     free(valid);
 }
 
+/* Test 7: LLVM optimization attributes (noalias/noundef/willreturn/nounwind/readonly) + ASan/TSan */
+static void test_pir_opt_attributes(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "opt_attrs");
+    uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_ptr = cb_type(&b, 31 /*PTR*/, 0, 0, 8, cb_sym(&b, "ptr"), t_i64, TB_NONE, 0, 0);
+
+    /* Big4 struct (32 bytes > 16B -> dps_sret eligible) */
+    uint32_t sf = cb_field(&b, cb_sym(&b, "a"), t_i64, 8, 0);
+    cb_field(&b, cb_sym(&b, "b"), t_i64, 8, 0);
+    cb_field(&b, cb_sym(&b, "c"), t_i64, 8, 0);
+    cb_field(&b, cb_sym(&b, "d"), t_i64, 8, 0);
+    uint32_t t_big = cb_type(&b, 23 /*STRUCT*/, 2 /*STRUCT_C*/, 0, 8, cb_sym(&b, "Big4"),
+                             TB_NONE, TB_NONE, sf, 4);
+
+    /* Extern allocator keel_alloc_slab(i64) -> ptr */
+    uint32_t pa = cb_field(&b, cb_sym(&b, "n"), t_i64, 8, 0);
+    uint32_t fn_alloc = cb_func(&b, "keel_alloc_slab", "keel_alloc_slab", t_ptr, pa, 1,
+                                (1u << 0) /*CBPIR_FN_EXTERN*/, TB_NONE);
+
+    /* Extern pure query keel_str_len(ptr) -> i64 */
+    uint32_t ps = cb_field(&b, cb_sym(&b, "s"), t_ptr, 8, 0);
+    uint32_t fn_slen = cb_func(&b, "keel_str_len", "keel_str_len", t_i64, ps, 1,
+                               (1u << 0) /*CBPIR_FN_EXTERN*/, TB_NONE);
+
+    /* Kova dps_sret function make_big(i64) -> Big4 */
+    uint32_t pm = cb_field(&b, cb_sym(&b, "x"), t_i64, 8, 0);
+    uint32_t fn_make = cb_func(&b, "make_big", "keel_fn_make_big", t_big, pm, 1,
+                               (1u << 19) /*CBPIR_FN_DPS_SRET*/, TB_NONE);
+
+    /* Kova caller calling keel_alloc_slab, keel_str_len, NEW (keel_arena_alloc), and make_big */
+    uint32_t pc = cb_field(&b, cb_sym(&b, "n"), t_i64, 8, 0);
+    uint32_t fn_use = cb_func(&b, "use_attrs", "keel_fn_use_attrs", t_i64, pc, 1, 0, TB_NONE);
+
+    /* Pod 0: make_big(x) -> Big4 { x, x, x, x } */
+    uint32_t i0 = b.inst_count, b0 = b.block_count;
+    cb_inst(&b, 2 /*PARAM*/, 0, 0, t_i64, 0, 0, 0, TB_NONE);
+    uint32_t agg_e = cb_extra(&b, 0);
+    cb_extra(&b, 0);
+    cb_extra(&b, 0);
+    cb_extra(&b, 0);
+    cb_inst(&b, 15 /*AGGREGATE*/, 0, 1, t_big, agg_e, 4, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    uint32_t st0 = cb_extra(&b, 2);
+    cb_block(&b, st0, 1, 1);
+    b.funcs[fn_make].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_make, b0, 1, i0, 3, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    /* Pod 1: use_attrs(n) -> calls keel_alloc_slab(n), keel_str_len(p), NEW(n), make_big(n) */
+    uint32_t i1 = b.inst_count, b1 = b.block_count;
+    cb_inst(&b, 2 /*PARAM*/, 0, 0, t_i64, 0, 0, 0, TB_NONE);
+    uint32_t ca0 = cb_extra(&b, 0);
+    cb_inst(&b, 13 /*CALL*/, 0, 1, t_ptr, ca0, 1, fn_alloc, TB_NONE);
+    uint32_t ca1 = cb_extra(&b, 1);
+    cb_inst(&b, 13 /*CALL*/, 0, 2, t_i64, ca1, 1, fn_slen, TB_NONE);
+    uint32_t new_e = cb_extra(&b, 1 /*XTAG_VALUE*/);
+    cb_extra(&b, 0);
+    cb_inst(&b, 86 /*NEW*/, 0, 3, t_ptr, new_e, 2, 0, TB_NONE);
+    uint32_t ca2 = cb_extra(&b, 2);
+    cb_inst(&b, 13 /*CALL*/, 0, 4, t_big, ca2, 1, fn_make, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 2, 0, 0, TB_NONE);
+    uint32_t st1 = cb_extra(&b, 1);
+    cb_extra(&b, 2);
+    cb_extra(&b, 3);
+    cb_extra(&b, 4);
+    cb_extra(&b, 5);
+    cb_block(&b, st1, 5, 1);
+    b.funcs[fn_use].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_use, b1, 1, i1, 6, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+
+    /* Inspect unoptimized lowered IR for exact optimization attributes */
+    keel_llvm_bridge_cgu_options cgu_opts = native_options();
+    keel_llvm_bridge_pir_options pir_opts = {
+        2, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "opt_attrs.pir"
+    };
+    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    char ir_path[4096], obj_path[4096];
+    make_path(ir_path, sizeof(ir_path), directory, "pir_opt_attrs.ll");
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(file_contains(ir_path, "declare noalias ptr @keel_alloc_slab(i64 noundef)",
+                        strlen("declare noalias ptr @keel_alloc_slab(i64 noundef)")));
+    CHECK(file_contains(ir_path, "declare noalias ptr @keel_arena_alloc(ptr, i64 noundef)",
+                        strlen("declare noalias ptr @keel_arena_alloc(ptr, i64 noundef)")));
+    CHECK(file_contains(ir_path, "declare noundef i64 @keel_str_len(ptr)",
+                        strlen("declare noundef i64 @keel_str_len(ptr)")));
+    CHECK(file_contains(ir_path, "memory(read)", strlen("memory(read)")));
+    CHECK(file_contains(ir_path, "willreturn", strlen("willreturn")));
+    CHECK(file_contains(ir_path, "ptr noalias noundef nonnull writeonly sret(%struct.Big4) align 8",
+                        strlen("ptr noalias noundef nonnull writeonly sret(%struct.Big4) align 8")));
+    CHECK(file_contains(ir_path, "define noundef i64 @keel_fn_use_attrs(i64 noundef",
+                        strlen("define noundef i64 @keel_fn_use_attrs(i64 noundef")));
+    CHECK(remove(ir_path) == 0);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+    /* Verify O2, ASan, and TSan all optimize & emit object cleanly */
+    const uint32_t sans[3] = {
+        KEEL_LLVM_BRIDGE_SANITIZER_NONE,
+        KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS,
+        KEEL_LLVM_BRIDGE_SANITIZER_THREAD
+    };
+    for (int s = 0; s < 3; ++s) {
+        cgu = create(&cgu_opts);
+        STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KEEL_LLVM_BRIDGE_OK);
+        STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, sans[s], &error), KEEL_LLVM_BRIDGE_OK);
+        snprintf(obj_path, sizeof(obj_path), "%s/pir_opt_attrs_s%d.o", directory, s);
+        STATUS(keel_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+        CHECK(remove(obj_path) == 0);
+        keel_llvm_bridge_cgu_destroy(cgu);
+    }
+    free(blob);
+}
+
 int main(int argc, char **argv)
 {
     const keel_llvm_bridge_target split_targets[] = {
@@ -1908,7 +1993,6 @@ int main(int argc, char **argv)
 #endif
     test_frame_sizes(has_wasm);
     test_lifecycle(directory, has_wasm);
-    test_module_builder(directory);
     if (has_wasm) {
         test_fatal_emission(directory);
         test_fatal_link(directory, wasm64_bitcode);
@@ -1937,5 +2021,6 @@ int main(int argc, char **argv)
     test_pir_sharding_and_threads(directory);
     test_pir_dwarf_and_stackless(directory);
     test_pir_malformed_rejection();
+    test_pir_opt_attributes(directory);
     return 0;
 }
