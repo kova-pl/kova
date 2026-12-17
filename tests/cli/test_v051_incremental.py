@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -110,6 +111,56 @@ class IncrementalNative(unittest.TestCase):
         leaf.write_text(leaf.read_text().replace("42", "43"))
         self.assertFalse(self.native(path, 43, **env).get("noop_fastpath"))
         self.assertTrue(self.native(path, 43, **env).get("noop_fastpath"))
+
+    @unittest.skipIf(os.name == "nt", "requires an executable POSIX LLVM bridge wrapper")
+    def test_worker_scope_drains_before_failure_and_retry(self):
+        path = self.project("worker_retry")
+        output = path / "app"
+        worker = self.root / "worker"
+        worker.write_text(f"""#!{sys.executable}
+import os
+import sys
+import time
+from pathlib import Path
+
+args = Path(sys.argv[-1]).read_bytes().split(b"\\0")
+if args[0] == b"emit-v1":
+    shard = Path(os.fsdecode(args[6])).name
+    marker = Path(__file__).with_name(shard)
+    marker.touch(exist_ok=False)
+    if shard != os.environ.get("PASS_SHARD"):
+        if shard == os.environ.get("DELAY_SHARD"):
+            time.sleep(0.2)
+        print("injected failure " + shard, file=sys.stderr)
+        sys.exit(1)
+os.execv({str(KOVA)!r}, [{str(KOVA)!r}, *sys.argv[1:]])
+""")
+        worker.chmod(0o755)
+
+        def reject(jobs, **options):
+            for marker in self.root.glob("module-*.o"):
+                marker.unlink()
+            env = dict(self.env, KEEL_CGU_JOBS=str(jobs), KOVA_LLVM_BRIDGE_WORKER_EXE=str(worker),
+                       KEEL_BRIDGE_WORKER_NO_CACHE="1", **options)
+            run = subprocess.run([KOVA, "build", path, "--opt=0", "-o", output], cwd=self.root,
+                                 env=env, text=True, capture_output=True, timeout=120)
+            log = run.stdout + run.stderr
+            self.assertNotEqual(run.returncode, 0, log)
+            self.assertIn("injected failure ", log)
+            self.assertFalse(output.exists())
+            self.assertFalse(list(self.cache.rglob("cgu-*.o")))
+            return log.split("injected failure ", 1)[1].split()[0]
+
+        first = reject(1)
+        self.assertEqual([p.name for p in self.root.glob("module-*.o")], [first])
+        # Force a later ticket to fail sooner. The diagnostic is still the
+        # earliest ticket, and no successfully emitted sibling can be published.
+        self.assertEqual(reject(3, DELAY_SHARD=first), first)
+        second = reject(1, PASS_SHARD=first)
+        self.assertNotEqual(first, second)
+        self.assertEqual(reject(3, PASS_SHARD=first, DELAY_SHARD=second), second)
+        self.native(path, 41, 3, KEEL_CGU_JOBS="4")
+        self.native(path, 41, 0, KEEL_CGU_JOBS="1")
 
     def test_dynamic_workers_publish_only_completed_objects(self):
         path = self.project("workers")
