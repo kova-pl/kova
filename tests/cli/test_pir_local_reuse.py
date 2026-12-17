@@ -1,5 +1,6 @@
 """KOV-1556 checks for the streaming producer and the local reuse boundary."""
 
+import json
 import os
 import unittest
 
@@ -240,6 +241,36 @@ class StreamingPasses(unittest.TestCase):
 
 
 class LocalReuse(CompilerTest):
+    def test_worker_results_follow_pod_order(self):
+        source = self.directory / "ordered.kova"
+        # There are more pods than workers. A later failing pod may finish
+        # first, but the diagnostic must have the serial symbol and span.
+        for invalid in ((2, 7), (7,), ()):
+            bodies = []
+            for i in range(10):
+                before = "let data: [i64; 4] = [1, 2, 3, 4]\n    let part = data[1..3]" if i in invalid else ""
+                result = "part[0]" if i in invalid else str(i)
+                bodies.append(f"fn pod{i}() -> i64 {{\n    {before}\n    unsafe {{ keel_coro_yield() }}\n"
+                              f"    return {result}\n}}")
+            calls = " + ".join(f"pod{i}()" for i in range(10))
+            source.write_text('package ordered\nextern "C" fn keel_coro_yield()\n'
+                              + "\n".join(bodies) + f"\nfn main() -> i64 {{ return {calls} }}\n")
+            reference = None
+            for jobs in (1, 2, 4, 8):
+                with self.subTest(invalid=invalid, jobs=jobs):
+                    report = self.command(self.compiler, "check", source, "--format=json", read=True,
+                                          env=dict(self.env, KEEL_NO_CACHE="1", KOVA_PIR_VERIFY_JOBS=str(jobs)),
+                                          status=1 if invalid else 0)
+                    diagnostics = json.loads(report)["targets"][0]["diagnostics"]
+                    if invalid:
+                        self.assertEqual([d["code"] for d in diagnostics], ["E0912"])
+                        self.assertIn(f"pod{invalid[0]}", diagnostics[0]["message"])
+                    else:
+                        self.assertEqual(diagnostics, [])
+                    if jobs == 1:
+                        reference = diagnostics
+                    self.assertEqual(diagnostics, reference)
+
     def test_reuse_abi_projection_and_streamed_bytes(self):
         source = self.directory / "reuse.kova"
         source.write_text(DRIVER, encoding="utf-8")
