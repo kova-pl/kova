@@ -59,30 +59,39 @@ fn spawn_payload_matches(decl_scope: DeclScope, owner: i64, ty: i64, has_env: bo
     return true
 }
 
-// The SDK forwards a callback through a private worker trampoline.
-// Its public entry, including calls through imports, must check the actual
-// closure before that forwarding step erases its environment type.
-fn worker_callback_contract(input_scope: InputScope, declaration: i64) -> String {
-    if !bundled_effect_declaration(input_scope, declaration) { return "" }
-    let pkg = package_name(input_scope, declaration)
-    let name = token_text(token_buffer_of(input_scope), declaration)
-    if pkg == "std.task" && (name == "__scope_workers" || name == "par" || name == "par3" || name == "par_settled") { return name }
-    if pkg == "std.iter.par" && (name == "par_for_each_chunk" || name == "par_map_into") { return name }
-    return ""
+// The declaration table is keyed by source token identity. Resolve a direct
+// binding while it is live, and use the original token recorded at closure
+// construction after it has been captured. Unknown erased values fail closed.
+fn callback_parameter_proved(decl_scope: DeclScope, frame_scope: FrameScope, value: String, bound: i64) -> bool {
+    let binding = operand_binding(frame_scope, value, false)
+    if binding < 0 || var_mutable(local_table_of(frame_scope), binding) { return false }
+    let param = ivec_get(local_table_of(frame_scope).var_positions, binding)
+    return pair_index_find(annotation_table_of(decl_scope).callback_bounds, param, bound) != 0
 }
 
-fn worker_forwarder(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, name: String, pkg: String) -> bool {
-    let current = body_frame_of(frame_scope).current_fn_id
-    if current < 0 { return false }
-    let decl = ivec_get(decl_table_of(decl_scope).fn_positions, current)
-    return bundled_effect_declaration(input_scope, decl) && package_name(input_scope, decl) == pkg &&
-        token_text(token_buffer_of(input_scope), decl) == name
+fn captured_callback_proved(decl_scope: DeclScope, node: BodyEffectNode, slot: i64, bound: i64, scoped_child: bool) -> bool {
+    let params = node.closure_callback_params
+    let mut i = 0
+    while i < ivec_len(params) {
+        if ivec_get(params, i) == slot {
+            let param = ivec_get(params, i + 1)
+            let table = annotation_table_of(decl_scope).callback_bounds
+            if pair_index_find(table, param, bound) != 0 { return true }
+            // A joined child may borrow a shared callable. This does not
+            // grant ownership of a Sync-only environment to a detached task.
+            return scoped_child && pair_index_find(table, param, 0) != 0 &&
+                pair_index_find(table, param, CAP_BOUND_SYNC) != 0
+        }
+        i += 2
+    }
+    return false
 }
 
-fn worker_callback_proved(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, value: String, bound: i64) -> bool {
+fn callback_proved(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, value: String, bound: i64) -> bool {
     let target = effect_callable(frame_scope, value)
     if target > 0 { return true }
-    if target == 0 || -target > st_effect_nodes(frame_scope).len() { return false }
+    if target == 0 { return callback_parameter_proved(decl_scope, frame_scope, value, bound) }
+    if -target > st_effect_nodes(frame_scope).len() { return false }
     let node = st_effect_nodes(frame_scope).index_get(-target - 1)
     let Some(body) = node.source_body else { return false }
     if !body.closure { return false }
@@ -91,36 +100,29 @@ fn worker_callback_proved(input_scope: InputScope, decl_scope: DeclScope, frame_
     if shape == 0 || ivec_len(shape) != body.captures + 2 { return false }
     for i in 2..ivec_len(shape) {
         let ty = ivec_get(shape, i)
-        if aggregate_kind(decl_scope, ty) == AGG_FN && worker_forwarder(input_scope, decl_scope, frame_scope, "run_chunks", "std.iter.par") {
-            // run_chunks wraps the Sync callback checked at the iterator entry.
-            continue
-        }
+        if aggregate_kind(decl_scope, ty) == AGG_FN && captured_callback_proved(decl_scope, node, i, bound, false) { continue }
         if !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, bound) { return false }
     }
     return true
 }
 
-fn check_worker_callbacks(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, declaration: i64, operands: i64, type_args: i64) {
-    let name = worker_callback_contract(input_scope, declaration)
-    if name == "" { return }
-    let parallel = name == "par" || name == "par3" || name == "par_settled"
-    let bound = if parallel { CAP_BOUND_SEND } else { CAP_BOUND_SYNC }
-    let start = if parallel { 1 } else if name == "par_map_into" { 3 } else { 2 }
-    let count = if name == "par3" { 3 } else if parallel { 2 } else { 1 }
+fn check_callback_bounds(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, declaration: i64, operands: i64) {
+    let bounds = pair_index_find(annotation_table_of(decl_scope).callback_bounds, declaration, 0)
+    if bounds == 0 { return }
     let values = ivec_get(operands, 0)
-    for i in start..(start + count) {
-        if i >= svec_len(values) { return }
-        if !worker_callback_proved(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, svec_get(values, i), bound) {
+    let mut cursor = 0
+    while cursor < ivec_len(bounds) {
+        let index = ivec_get(bounds, cursor)
+        let bound = ivec_get(bounds, cursor + 1)
+        cursor += 2
+        if index >= svec_len(values) { continue }
+        let value = svec_get(values, index)
+        if bound == 0 {
+            scoped_callback_forward(frame_scope, pos, value)
+        } else if !callback_proved(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, value, bound) {
+            let name = token_text(token_buffer_of(input_scope), declaration)
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0905",
-                name + " callback " + i64_text(i) + " requires " + capability_name(bound) + " evidence for its environment")
-        }
-    }
-    if type_args == 0 { return }
-    for i in 0..ivec_len(type_args) {
-        let needed = if name == "par_map_into" && i == 0 { CAP_BOUND_SYNC } else { CAP_BOUND_SEND }
-        if !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(type_args, i), needed) {
-            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0905",
-                name + " requires " + capability_name(needed) + " for type argument " + i64_text(i + 1))
+                name + " callback " + i64_text(index) + " requires " + capability_name(bound) + " evidence for its environment")
         }
     }
 }
@@ -180,12 +182,14 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         for i in 2..ivec_len(members) {
             let captured = ivec_get(members, i)
             // A thin C entry contains no environment. Other function
-            // parameters may forward only previously checked SDK slots.
+            // parameters must retain evidence for this particular capture.
             if c_function_pointer(decl_scope, captured) { continue }
             if scoped_child && exclusive_slot(decl_scope, frame_scope, value, task, ty, arg_pos + 1, i - 2) { continue }
-            if aggregate_kind(decl_scope, captured) == AGG_FN &&
-                (worker_forwarder(input_scope, decl_scope, frame_scope, "__scope_workers", "std.task") ||
-                 worker_forwarder(input_scope, decl_scope, frame_scope, "par_spawn", "std.task")) { continue }
+            if aggregate_kind(decl_scope, captured) == AGG_FN {
+                let target = effect_callable(frame_scope, value)
+                if target < 0 && -target <= st_effect_nodes(frame_scope).len() &&
+                    captured_callback_proved(decl_scope, st_effect_nodes(frame_scope).index_get(-target - 1), i, CAP_BOUND_SEND, scoped_child) { continue }
+            }
             if !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, captured, CAP_BOUND_SEND) {
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0905",
                     "spawn capture " + i64_text(i - 1) + " of type `" + type_name(input_scope, decl_scope, captured) +
@@ -196,7 +200,7 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         }
     } else if valid {
         let target = effect_callable(frame_scope, value)
-        let mut closed = target > 0
+        let mut closed = target > 0 || (target == 0 && callback_parameter_proved(decl_scope, frame_scope, value, CAP_BOUND_SEND))
         if target < 0 && -target <= st_effect_nodes(frame_scope).len() {
             let node = st_effect_nodes(frame_scope).index_get(-target - 1)
             if let Some(body) = node.source_body {
