@@ -67,3 +67,33 @@ fn leak() -> String {
 def test_views_and_arena_storage_still_cannot_escape(kova, source, code):
     diagnostics = kova.diagnostics(kova.source("escape.kova", source))
     assert any(d["code"] == code for d in diagnostics), diagnostics
+
+
+def test_later_projection_starts_a_new_loan(kova):
+    source = kova.source("repeat.kova", """import std.collections.{Vec}
+struct Entry { nodes: Vec[i64] }
+fn revisit(mut items: []mut Entry) {
+    if items.len() > 0 {
+        if items.len() == 1 {
+            let mut data = items[0].nodes.as_mut_slice()
+            data[0] = 5
+        }
+    }
+    if items.len() == 1 {
+        let mut data = items[0].nodes.as_mut_slice()
+        assert_eq(data[0], 5)
+        data[0] = 6
+    }
+}
+fn main() {
+    let mut children = Vec[i64].new()
+    children.push(1)
+    let mut entries = Vec[Entry].new()
+    entries.push(Entry { nodes: move children })
+    let mut items = entries.as_mut_slice()
+    revisit(mut items)
+    let result = items[0].nodes.as_slice()
+    assert_eq(result[0], 6)
+}
+""")
+    kova.run("run", source, "--verify-llvm", "--sanitize=mem")
