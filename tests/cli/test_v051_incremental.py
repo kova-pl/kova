@@ -113,7 +113,8 @@ class IncrementalNative(unittest.TestCase):
 
     def test_dynamic_workers_publish_only_completed_objects(self):
         path = self.project("workers")
-        self.native(path, 41, 3, KEEL_CGU_JOBS="4")
+        self.native(path, 41, 3, KEEL_CGU_JOBS="")
+        self.native(path, 41, 0, KEEL_CGU_JOBS="auto")
         self.native(path, 41, 0, KEEL_CGU_JOBS="1")
         (path / "src/provider.kova").write_text(VALUE.replace("41", "40"))
         self.native(path, 40, 1, KEEL_CGU_JOBS="4")
