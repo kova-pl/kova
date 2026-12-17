@@ -1,0 +1,702 @@
+//! End-to-end conformance test suite for `kova_query` (Wave 3 Track M20-A):
+//! 1. 12-library C-like project DAG: parallel cold build (`workers=1` vs `workers=8` bit-identical determinism)
+//! 2. Red-Green Early Cutoff: private edit in `lib_11` -> `recomputed_pkgs == 1`, `green_cutoffs >= 11` + latency measurement
+//! 3. Red Propagation: `pub fn` signature edit in `lib_11` -> `recomputed_pkgs == 2` (`lib_11` + `root`), `lib_00..lib_10` GREEN
+//! 4. Pipelined Front+Back Overlap: fast leaf fires backend `on_pkg_ready` BEFORE slow sibling finishes frontend HIR
+//! 5. Cold-start persistence roundtrip: `.bpir` + `.exports` flush -> cold `QueryDb` hydrates with 0 re-parse + tamper fail-closed
+//! 6. Deterministic cycle detection: cyclic imports produce `E0152` with canonical cycle path
+//! 7. Bounded LRU / RSS-friendly eviction & zero-leak audit under `TestDomain` + `--sanitize=mem`
+package kova_query_tests
+
+import stage1.kova_query_graph.{
+    QueryDb, QueryDbConfig, QueryStats, CguObjectHandle,
+    qdb_u32, qdb_i64, query_u64_hex,
+}
+import stage1.kova_query_dag.{
+    PkgFileSpec, PkgSourceSpec, PkgDagPlan, DagError,
+    PkgReadyEvent, DagExecOptions, DagExecReport,
+    scan_package_imports, build_package_dag, execute_dag_incremental,
+}
+import stage1.kova_query_cache.{
+    flush_db_to_cache, hydrate_db_from_cache,
+    encode_pkg_exports_sidecar, decode_pkg_exports_sidecar,
+}
+import stage1.pir.cbpir_format.{cbpir_validate_blob}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.bytes.{DomainBytes}
+import std.alloc.{Layout, SystemAllocator}
+import rt.atomic.{MemoryOrder, atomic_load_u64, atomic_fetch_add_u64}
+import std.testing.{TestDomain}
+import std.text.{contains}
+import std.fmt.{fmt_i64, fmt_u64}
+
+extern "C" fn keel_eprintln(s: String)
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_write_file(path: String, content: String) -> i64
+extern "C" fn keel_monotonic_now_ns() -> i64
+
+// ── Synthetic 12-Library C-Like Project Generator ─────────────────────────────
+
+fn fmt_two_digit(n: i64) -> String {
+    if n < 10 { return "0" + fmt_i64(n) }
+    return fmt_i64(n)
+}
+
+fn make_lib_source(idx: i64, priv_const: i64, extra_pub_param: bool) -> String {
+    let tag = fmt_two_digit(idx)
+    let sig = if extra_pub_param {
+        "pub fn compute_" + tag + "(x: i64, scale: i64) -> i64 {\n" +
+        "    return helper_" + tag + "(x) * scale + BIAS_" + tag + "\n" +
+        "}\n"
+    } else {
+        "pub fn compute_" + tag + "(x: i64) -> i64 {\n" +
+        "    return helper_" + tag + "(x) + BIAS_" + tag + "\n" +
+        "}\n"
+    }
+    return "package acme.lib_" + tag + "\n" +
+        "pub const BIAS_" + tag + ": i64 = " + fmt_i64(idx + 10) + "\n" +
+        "pub struct Payload_" + tag + " { pub val: i64, pub tag: i64 }\n" +
+        "fn helper_" + tag + "(v: i64) -> i64 {\n" +
+        "    let c: i64 = " + fmt_i64(priv_const) + "\n" +
+        "    return v * 2 + c\n" +
+        "}\n" +
+        sig
+}
+
+fn make_root_source(lib_count: i64, call_lib11_two_args: bool) -> String {
+    let mut s = "package acme.root\n"
+    let mut i: i64 = 0
+    while i < lib_count {
+        s = s + "import acme.lib_" + fmt_two_digit(i) + "\n"
+        i += 1
+    }
+    s = s + "pub fn app_entry(seed: i64) -> i64 {\n"
+    s = s + "    let mut acc: i64 = 0\n"
+    i = 0
+    while i < lib_count {
+        let tag = fmt_two_digit(i)
+        if i == 11 && call_lib11_two_args {
+            s = s + "    acc = acc + compute_" + tag + "(seed, 3)\n"
+        } else {
+            s = s + "    acc = acc + compute_" + tag + "(seed)\n"
+        }
+        i += 1
+    }
+    s = s + "    return acc\n"
+    s = s + "}\n"
+    return s
+}
+
+fn build_12_lib_specs() -> DomainVec[PkgSourceSpec] {
+    let specs = DomainVec[PkgSourceSpec].with_capacity(13)
+    // Intentionally insert root FIRST and libs in mixed order to verify canonical sorting!
+    specs.push(PkgSourceSpec.single_file("acme.root", "src/root.kova", make_root_source(12, false)))
+    let mut i: i64 = 11
+    while i >= 0 {
+        let tag = fmt_two_digit(i)
+        specs.push(PkgSourceSpec.single_file(
+            "acme.lib_" + tag,
+            "src/lib_" + tag + ".kova",
+            make_lib_source(i, i * 3 + 1, false),
+        ))
+        i -= 1
+    }
+    return specs
+}
+
+fn destroy_specs(specs: DomainVec[PkgSourceSpec]) -> void {
+    let mut i: i64 = 0
+    while i < specs.len() {
+        specs.index_get(i).destroy()
+        i += 1
+    }
+    specs.destroy()
+}
+
+// ── Test 1: 12-Library DAG Parallel Cold Build & Determinism (w=1 vs w=8) ────
+
+@test("1. 12-library project DAG: parallel cold build determinism across workers=1 vs workers=8")
+fn test_12_lib_dag_parallel_determinism() {
+    let specs1 = build_12_lib_specs()
+    defer destroy_specs(specs1)
+    let db1 = QueryDb.new()
+    defer db1.destroy()
+    let plan1 = build_package_dag(db1, specs1) catch err {
+        err.destroy()
+        assert_msg(false, "build_package_dag failed on valid 12-lib DAG")
+        return
+    }
+    defer plan1.destroy()
+
+    // Wave 0 = 12 leaf libs, Wave 1 = acme.root
+    assert_eq(plan1.pkg_count(), 13)
+    assert_eq(plan1.wave_count(), 2)
+    assert_eq(plan1.waves.index_get(0).pkg_ids.len(), 12)
+    assert_eq(plan1.waves.index_get(1).pkg_ids.len(), 1)
+
+    let rep1 = execute_dag_incremental(db1, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "execute_dag_incremental workers=1 failed")
+        return
+    }
+    defer rep1.destroy()
+    assert_eq(rep1.total_pkgs, 13)
+    assert_eq(rep1.recomputed_pkgs, 13)
+    assert_eq(rep1.green_skipped_pkgs, 0)
+    assert_eq(rep1.total_errors, 0)
+
+    // Now run identical cold build with workers=8
+    let specs8 = build_12_lib_specs()
+    defer destroy_specs(specs8)
+    let db8 = QueryDb.new()
+    defer db8.destroy()
+    let plan8 = build_package_dag(db8, specs8) catch err {
+        err.destroy()
+        assert_msg(false, "build_package_dag (w=8) failed")
+        return
+    }
+    defer plan8.destroy()
+
+    let rep8 = execute_dag_incremental(db8, DagExecOptions.parallel(8)) catch {
+        assert_msg(false, "execute_dag_incremental workers=8 failed")
+        return
+    }
+    defer rep8.destroy()
+    assert_eq(rep8.total_pkgs, 13)
+    assert_eq(rep8.recomputed_pkgs, 13)
+    assert_eq(rep8.green_skipped_pkgs, 0)
+    assert_eq(rep8.total_errors, 0)
+
+    // Bit-for-bit identical digests, diagnostics, and valid CBPIR v1 blobs across workers=1 vs workers=8!
+    assert_eq(rep1.diagnostics.len(), rep8.diagnostics.len())
+    let mut i: i64 = 0
+    while i < 13 {
+        let p1 = rep1.pkgs.index_get(i)
+        let p8 = rep8.pkgs.index_get(i)
+        assert_eq(p1.pkg_name, p8.pkg_name)
+        assert_eq(p1.exports_digest, p8.exports_digest)
+        assert_eq(p1.hir_digest, p8.hir_digest)
+        assert_eq(p1.cbpir_digest, p8.cbpir_digest)
+        assert_msg(p8.exports_digest != 0, "exports_digest must be non-zero")
+        assert_msg(p8.cbpir_digest != 0, "cbpir_digest must be non-zero")
+
+        let art = db8.pkg_artifacts.index_get(i)
+        assert(art.has_artifact)
+        let _hdr = cbpir_validate_blob(art.cbpir_bytes) catch {
+            assert_msg(false, "per-package CBPIR blob failed cbpir_validate_blob")
+            return
+        }
+        assert_msg(art.cgu_handles.len() >= 1, "expected >= 1 per-package CGU handle")
+        i += 1
+    }
+}
+
+// ── Test 2 & 3: Red-Green Early Cutoff AND Red Propagation ────────────────────
+
+@test("2. Red-Green Early Cutoff (private edit in lib_11) and 3. Red Propagation (pub fn sig edit)")
+fn test_red_green_early_cutoff_and_red_propagation() {
+    let specs = build_12_lib_specs()
+    defer destroy_specs(specs)
+    let db = QueryDb.new()
+    defer db.destroy()
+    let plan = build_package_dag(db, specs) catch err {
+        err.destroy()
+        assert_msg(false, "DAG build failed")
+        return
+    }
+    defer plan.destroy()
+
+    let cold = execute_dag_incremental(db, DagExecOptions.parallel(8)) catch {
+        assert_msg(false, "cold build failed")
+        return
+    }
+    defer cold.destroy()
+    assert_eq(cold.recomputed_pkgs, 13)
+    assert_eq(cold.total_errors, 0)
+
+    let Some(lib11_pid) = db.pkg_by_name.get("acme.lib_11") else {
+        assert_msg(false, "acme.lib_11 missing")
+        return
+    }
+    let Some(root_pid) = db.pkg_by_name.get("acme.root") else {
+        assert_msg(false, "acme.root missing")
+        return
+    }
+    let lib11_fid = db.pkgs.index_get(qdb_i64(lib11_pid)).file_ids.index_get(0)
+    let old_lib11_exp = db.pkg_exports.index_get(qdb_i64(lib11_pid)).meta.value_digest
+    let old_root_cbpir = db.pkg_artifacts.index_get(qdb_i64(root_pid)).cbpir_digest
+
+    // ── Scenario A: Private constant edit in lib_11 -> GREEN EARLY CUTOFF! ────
+    db.reset_stats()
+    let changed_priv = db.update_file_text(lib11_fid, make_lib_source(11, 99999, false), 200, -1)
+    assert(changed_priv)
+    assert_eq(db.revision(), 2)
+
+    let t_inc0 = unsafe { keel_monotonic_now_ns() }
+    let inc_green = execute_dag_incremental(db, DagExecOptions.parallel(8)) catch {
+        assert_msg(false, "incremental GREEN build failed")
+        return
+    }
+    let t_inc_ns = unsafe { keel_monotonic_now_ns() } - t_inc0
+    defer inc_green.destroy()
+
+    assert_eq(inc_green.total_errors, 0)
+    assert_eq(inc_green.recomputed_pkgs, 1)       // ONLY lib_11 re-ran!
+    assert_eq(inc_green.green_skipped_pkgs, 12)   // 11 sibling libs + root ALL GREEN!
+    assert_eq(inc_green.exports_green_cutoffs, 1) // lib_11 triggered early cutoff!
+    assert_eq(inc_green.exports_red_changes, 0)
+
+    let st_green = db.stats()
+    assert_msg(st_green.exports_green_cutoffs >= 12, "expected >= 12 green cutoffs across 11 libs + lib_11 + root")
+    assert_eq(st_green.ast_recomputes, 1)         // ONLY lib_11 re-parsed!
+    assert_eq(st_green.hir_recomputes, 1)         // ONLY lib_11 re-typechecked!
+
+    let lib11_exp_entry = db.pkg_exports.index_get(qdb_i64(lib11_pid))
+    assert_eq(lib11_exp_entry.meta.value_digest, old_lib11_exp)
+    assert_eq(lib11_exp_entry.meta.revision, 1)   // changed_at stayed at revision 1!
+    assert_eq(lib11_exp_entry.meta.verified_at, 2)
+
+    let root_rep = inc_green.pkgs.index_get(qdb_i64(root_pid))
+    assert(root_rep.was_green)
+    assert_eq(root_rep.parsed_files, 0)
+    assert_eq(db.pkg_artifacts.index_get(qdb_i64(root_pid)).cbpir_digest, old_root_cbpir)
+
+    // Measure pure O(deps) downstream verification latency of `root` on unchanged rev!
+    let t_verify0 = unsafe { keel_monotonic_now_ns() }
+    let root_deps_ok = db.verify_deps_green(db.pkg_exports.index_get(qdb_i64(root_pid)).meta.deps)
+    let t_verify_ns = unsafe { keel_monotonic_now_ns() } - t_verify0
+    assert(root_deps_ok)
+    unsafe {
+        keel_eprintln("[M20-A BENCH] 12-lib Red-Green cutoff: full_inc_us=" + fmt_i64(t_inc_ns / 1000) +
+            " downstream_verify_ns=" + fmt_i64(t_verify_ns) +
+            " recomputed=" + fmt_i64(inc_green.recomputed_pkgs) +
+            " green_skipped=" + fmt_i64(inc_green.green_skipped_pkgs))
+    }
+
+    // ── Scenario B: `pub fn` signature edit in lib_11 -> RED PROPAGATION! ─────
+    db.reset_stats()
+    let changed_pub = db.update_file_text(lib11_fid, make_lib_source(11, 99999, true), 300, -1)
+    assert(changed_pub)
+    assert_eq(db.revision(), 3)
+
+    // Transitive dependents of lib_11 must be exactly `[root]`!
+    let rdeps = db.collect_transitive_dependents(lib11_pid)
+    defer rdeps.destroy()
+    assert_eq(rdeps.len(), 1)
+    assert_eq(rdeps.index_get(0), root_pid)
+
+    let inc_red = execute_dag_incremental(db, DagExecOptions.parallel(8)) catch {
+        assert_msg(false, "incremental RED build failed")
+        return
+    }
+    defer inc_red.destroy()
+
+    // lib_11 + root re-run (`recomputed_pkgs == 2`), unrelated lib_00..lib_10 stay GREEN (`green_skipped_pkgs == 11`)!
+    assert_eq(inc_red.recomputed_pkgs, 2)
+    assert_eq(inc_red.green_skipped_pkgs, 11)
+    assert_msg(inc_red.exports_red_changes >= 1, "lib_11 exports must turn RED")
+
+    let new_lib11_exp = db.pkg_exports.index_get(qdb_i64(lib11_pid)).meta.value_digest
+    assert_msg(new_lib11_exp != old_lib11_exp, "pub fn signature change MUST alter lib_11 exports_digest")
+    assert_eq(db.pkg_exports.index_get(qdb_i64(lib11_pid)).meta.revision, 3)
+
+    // Even though root re-ran HIR, root's own unchanged FileAst was reused (0 re-parse for root!)
+    let root_red_rep = inc_red.pkgs.index_get(qdb_i64(root_pid))
+    assert(!root_red_rep.was_green)
+    assert_eq(root_red_rep.parsed_files, 0)
+    assert_eq(root_red_rep.reused_ast_files, 1)
+    // Verify all 11 unrelated libs stayed GREEN
+    let mut i: i64 = 0
+    while i < 13 {
+        let pr = inc_red.pkgs.index_get(i)
+        if pr.pkg_id != lib11_pid && pr.pkg_id != root_pid {
+            assert(pr.was_green)
+        }
+        i += 1
+    }
+}
+
+// ── Test 4: Pipelined Front+Back Overlap Callback ─────────────────────────────
+
+struct OverlapTelemetry {
+    callback_count: u64,
+    overlap_callbacks: u64,
+    first_ready_ts_ns: i64,
+    slow_pkg_id: u32,
+    fast_fired_before_slow: u64,
+}
+
+fn on_pkg_ready_probe(ctx: i64, ev_ptr: *const PkgReadyEvent) -> void {
+    let ev = unsafe { *ev_ptr }
+    let count_addr = builtin.lossy_to[usize](ctx)
+    let ov_addr = builtin.lossy_to[usize](ctx + 8)
+    let _ = atomic_fetch_add_u64(count_addr, 1)
+    if ev.active_frontends > 0 {
+        let _ = atomic_fetch_add_u64(ov_addr, 1)
+    }
+}
+
+@test("4. Pipelined Front+Back Overlap: leaf backend callback fires BEFORE slow sibling finishes frontend HIR")
+fn test_pipelined_front_back_overlap() {
+    let specs = DomainVec[PkgSourceSpec].with_capacity(7)
+    defer destroy_specs(specs)
+    let mut i: i64 = 0
+    while i < 6 {
+        let tag = fmt_two_digit(i)
+        specs.push(PkgSourceSpec.single_file(
+            "pipe.leaf_" + tag,
+            "pipe/leaf_" + tag + ".kova",
+            make_lib_source(i, i + 7, false),
+        ))
+        i += 1
+    }
+    let root_src = "package pipe.root\n" +
+        "import pipe.leaf_00\nimport pipe.leaf_01\nimport pipe.leaf_02\n" +
+        "import pipe.leaf_03\nimport pipe.leaf_04\nimport pipe.leaf_05\n" +
+        "pub fn main_pipe(x: i64) -> i64 {\n" +
+        "    return compute_00(x) + compute_01(x) + compute_02(x) + compute_03(x) + compute_04(x) + compute_05(x)\n" +
+        "}\n"
+    specs.push(PkgSourceSpec.single_file("pipe.root", "pipe/root.kova", root_src))
+
+    let db = QueryDb.new()
+    defer db.destroy()
+    let plan = build_package_dag(db, specs) catch err {
+        err.destroy()
+        assert_msg(false, "pipe DAG build failed")
+        return
+    }
+    defer plan.destroy()
+
+    let Some(slow_pid) = db.pkg_by_name.get("pipe.leaf_05") else {
+        assert_msg(false, "pipe.leaf_05 missing")
+        return
+    }
+
+    let mut alloc = SystemAllocator.create()
+    let tel_layout = Layout { size: sizeof[OverlapTelemetry](), align: alignof[OverlapTelemetry]() }
+    let tel_addr = alloc.alloc(tel_layout) catch { assert_msg(false, "oom telemetry"); return }
+    defer alloc.free(tel_addr, tel_layout)
+    unsafe {
+        ptr_store[OverlapTelemetry](tel_addr, 0, OverlapTelemetry {
+            callback_count: 0,
+            overlap_callbacks: 0,
+            first_ready_ts_ns: 0,
+            slow_pkg_id: slow_pid,
+            fast_fired_before_slow: 0,
+        })
+    }
+
+    let mut opts = DagExecOptions.parallel(6)
+    opts.has_ready_cb = true
+    opts.ready_cb = on_pkg_ready_probe
+    opts.ready_ctx = tel_addr
+    opts.frontend_delay_pkg_id = qdb_i64(slow_pid)
+    opts.frontend_delay_iters = 5000000 // ~10ms deterministic busy work on leaf_05 only
+
+    let rep = execute_dag_incremental(db, opts) catch {
+        assert_msg(false, "pipelined DAG execution failed")
+        return
+    }
+    defer rep.destroy()
+    assert_eq(rep.total_errors, 0)
+    assert_eq(rep.recomputed_pkgs, 7)
+
+    let cb_count = builtin.bitcast[i64](atomic_load_u64(builtin.lossy_to[usize](tel_addr), MemoryOrder.Acquire))
+    let ov_count = builtin.bitcast[i64](atomic_load_u64(builtin.lossy_to[usize](tel_addr + 8), MemoryOrder.Acquire))
+    assert_eq(cb_count, 7)
+
+    // Verify at least one fast leaf started & completed its backend callback BEFORE slow leaf_05 finished frontend HIR!
+    let slow_rep = rep.pkgs.index_get(qdb_i64(slow_pid))
+    let mut fast_overlapped: i64 = 0
+    i = 0
+    while i < rep.pkgs.len() {
+        let pr = rep.pkgs.index_get(i)
+        assert(pr.ready_cb_invoked)
+        if pr.pkg_id != slow_pid && pr.backend_start_ns < slow_rep.frontend_done_ns {
+            fast_overlapped += 1
+        }
+        i += 1
+    }
+    assert_msg(fast_overlapped >= 1, "expected >= 1 fast leaf backend job to fire BEFORE slow sibling finished HIR")
+    assert_msg(rep.overlap_events >= 1 && ov_count >= 1, "expected live front+back overlap telemetry >= 1")
+}
+
+// ── Test 5: Per-Package Cold-Start Persistence Roundtrip ──────────────────────
+
+@test("5. Cold-start persistence roundtrip: .bpir + .exports flush -> cold QueryDb hydrates with 0 re-parse")
+fn test_cold_start_cache_persistence_roundtrip() {
+    let cache_dir = unsafe { keel_make_temp_dir("kova-m20a-cache-") }
+    assert_msg(cache_dir != "", "temp cache dir creation failed")
+
+    // 1. Warm build & flush per-package .bpir + .exports to temp dir
+    let specs1 = build_12_lib_specs()
+    defer destroy_specs(specs1)
+    let warm_db = QueryDb.new()
+    defer warm_db.destroy()
+    let plan1 = build_package_dag(warm_db, specs1) catch err {
+        err.destroy()
+        assert_msg(false, "warm DAG build failed")
+        return
+    }
+    defer plan1.destroy()
+    let warm_rep = execute_dag_incremental(warm_db, DagExecOptions.parallel(8)) catch {
+        assert_msg(false, "warm execute failed")
+        return
+    }
+    defer warm_rep.destroy()
+    assert_eq(warm_rep.total_errors, 0)
+
+    let flushed = flush_db_to_cache(cache_dir, warm_db) catch {
+        assert_msg(false, "flush_db_to_cache failed")
+        return
+    }
+    assert_eq(flushed, 13)
+
+    // 2. Cold QueryDb startup: register same 13 packages -> hydrate from disk with 0 re-parses!
+    let specs2 = build_12_lib_specs()
+    defer destroy_specs(specs2)
+    let cold_db = QueryDb.new()
+    defer cold_db.destroy()
+    let plan2 = build_package_dag(cold_db, specs2) catch err {
+        err.destroy()
+        assert_msg(false, "cold DAG build failed")
+        return
+    }
+    defer plan2.destroy()
+
+    let hydrated = hydrate_db_from_cache(cache_dir, cold_db, plan2.topo_order) catch {
+        assert_msg(false, "hydrate_db_from_cache failed")
+        return
+    }
+    assert_eq(hydrated, 13)
+    assert_eq(cold_db.stats().ast_recomputes, 0)
+    assert_eq(cold_db.stats().cache_hydrations, 13)
+
+    // Incremental execute after cold hydration must skip ALL 13 packages with ZERO re-parses!
+    let cold_rep = execute_dag_incremental(cold_db, DagExecOptions.parallel(8)) catch {
+        assert_msg(false, "cold incremental execute failed")
+        return
+    }
+    defer cold_rep.destroy()
+    assert_eq(cold_rep.recomputed_pkgs, 0)
+    assert_eq(cold_rep.green_skipped_pkgs, 13)
+    assert_eq(cold_db.stats().ast_recomputes, 0)
+
+    // Every hydrated digest & CBPIR artifact matches warm build bit-for-bit!
+    let mut i: i64 = 0
+    while i < 13 {
+        assert_eq(
+            cold_db.pkg_exports.index_get(i).meta.value_digest,
+            warm_db.pkg_exports.index_get(i).meta.value_digest
+        )
+        assert_eq(
+            cold_db.pkg_artifacts.index_get(i).cbpir_digest,
+            warm_db.pkg_artifacts.index_get(i).cbpir_digest
+        )
+        i += 1
+    }
+
+    // 3. Edit private body of lib_11 on the cold-hydrated DB -> ONLY lib_11 parses; root stays hydrated & GREEN!
+    let Some(lib11_pid) = cold_db.pkg_by_name.get("acme.lib_11") else {
+        assert_msg(false, "cold acme.lib_11 missing")
+        return
+    }
+    let lib11_fid = cold_db.pkgs.index_get(qdb_i64(lib11_pid)).file_ids.index_get(0)
+    assert(cold_db.update_file_text(lib11_fid, make_lib_source(11, 77777, false), 400, -1))
+    let post_edit = execute_dag_incremental(cold_db, DagExecOptions.parallel(8)) catch {
+        assert_msg(false, "post-hydration edit failed")
+        return
+    }
+    defer post_edit.destroy()
+    assert_eq(post_edit.recomputed_pkgs, 1)
+    assert_eq(post_edit.green_skipped_pkgs, 12)
+    assert_eq(cold_db.stats().ast_recomputes, 1) // ONLY lib_11 parsed; root never parsed!
+
+    // 4. Tamper integrity check: corrupting 1 byte in `.exports` sidecar fails closed!
+    let sample_exp = warm_db.pkg_exports.index_get(0).exports
+    let sample_art = warm_db.pkg_artifacts.index_get(0)
+    let encoded = encode_pkg_exports_sidecar(sample_exp, 12345, 67890, sample_art.cbpir_digest, sample_art.cgu_handles) catch {
+        assert_msg(false, "encode_pkg_exports_sidecar failed")
+        return
+    }
+    defer encoded.drop()
+    let prev_b = encoded.at(20) ?? 0
+    let set_res = encoded.set(20, prev_b ^ 0xff)
+    match set_res { Ok(_) => {}, Err(_) => { assert_msg(false, "set failed") } }
+    let bad_decode = decode_pkg_exports_sidecar(encoded)
+    match bad_decode {
+        Ok(ok_sc) => {
+            ok_sc.destroy()
+            assert_msg(false, "tampered sidecar MUST be rejected")
+        },
+        Err(_) => {},
+    }
+}
+
+// ── Test 6: Deterministic Cycle Detection ─────────────────────────────────────
+
+@test("6. Cycle detection: cyclic package imports produce deterministic E0152 diagnostic")
+fn test_cyclic_package_detection() {
+    let specs = DomainVec[PkgSourceSpec].with_capacity(4)
+    defer destroy_specs(specs)
+    specs.push(PkgSourceSpec.single_file(
+        "cyc.gamma", "cyc/gamma.kova",
+        "package cyc.gamma\nimport cyc.alpha\npub fn g() -> i64 { return 3 }\n",
+    ))
+    specs.push(PkgSourceSpec.single_file(
+        "cyc.leaf", "cyc/leaf.kova",
+        "package cyc.leaf\npub fn l() -> i64 { return 0 }\n",
+    ))
+    specs.push(PkgSourceSpec.single_file(
+        "cyc.alpha", "cyc/alpha.kova",
+        "package cyc.alpha\nimport cyc.beta\npub fn a() -> i64 { return 1 }\n",
+    ))
+    specs.push(PkgSourceSpec.single_file(
+        "cyc.beta", "cyc/beta.kova",
+        "package cyc.beta\nimport cyc.gamma\npub fn b() -> i64 { return 2 }\n",
+    ))
+
+    let db = QueryDb.new()
+    defer db.destroy()
+    let res = build_package_dag(db, specs)
+    match res {
+        Ok(plan) => {
+            plan.destroy()
+            assert_msg(false, "cyclic imports MUST return Err(DagError)")
+        },
+        Err(err) => {
+            defer err.destroy()
+            assert_eq(err.code, "E0152")
+            assert_msg(contains(err.message, "cyclic package import detected"), "expected cycle message")
+            assert_msg(contains(err.message, "cyc.alpha -> cyc.beta -> cyc.gamma -> cyc.alpha"),
+                "expected canonical sorted cycle path, got: " + err.message)
+            assert_eq(err.cycle_pkgs.len(), 4)
+        },
+    }
+}
+
+// ── Test 7: Bounded LRU Eviction & Zero-Leak TestDomain Audit ─────────────────
+
+@test("7. Bounded LRU eviction & zero allocation leaks under TestDomain")
+fn test_lru_eviction_and_zero_leaks() {
+    let domain = TestDomain.create(2001)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+
+    let mut cfg = QueryDbConfig.default_config()
+    cfg.max_ast_entries = 4
+    cfg.max_hir_entries = 4
+    cfg.max_artifact_entries = 4
+    cfg.max_memory_bytes = 65536
+
+    let specs = build_12_lib_specs()
+    let db = QueryDb.with_config(cfg)
+    let plan = build_package_dag(db, specs) catch err {
+        err.destroy()
+        db.destroy()
+        destroy_specs(specs)
+        assert_msg(false, "DAG build failed in LRU test")
+        return
+    }
+    // Single-threaded run inside TestDomain tracks 100% of allocations cleanly
+    let rep = execute_dag_incremental(db, DagExecOptions.parallel(1)) catch {
+        plan.destroy()
+        db.destroy()
+        destroy_specs(specs)
+        assert_msg(false, "LRU execute failed")
+        return
+    }
+    assert_eq(rep.total_errors, 0)
+    assert_eq(rep.recomputed_pkgs, 13)
+    assert_msg(db.stats().lru_evictions > 0, "bounded LRU must evict entries beyond max_entries=4")
+    assert_msg(db.live_ast_count() <= 4, "live AST count must respect max_ast_entries=4")
+    assert_msg(db.live_hir_count() <= 4, "live HIR count must respect max_hir_entries=4")
+    assert_msg(db.live_artifact_count() <= 4, "live artifact count must respect max_artifact_entries=4")
+
+    rep.destroy()
+    plan.destroy()
+    db.destroy()
+    destroy_specs(specs)
+    assert(domain.audit())
+}
+
+// ── Test 8: On-Demand QueryDb API + Disk mtime/size Fast-Check ────────────────
+
+@test("8. On-demand QueryDb queries, disk mtime/size fast-check, and transitive invalidation")
+fn test_on_demand_queries_and_disk_fast_check() {
+    let tmp = unsafe { keel_make_temp_dir("kova-m20a-disk-") }
+    assert_msg(tmp != "", "temp dir creation failed")
+    let leaf_path = tmp + "/leaf.kova"
+    let app_path = tmp + "/app.kova"
+
+    let leaf_v1 = "package disk.leaf\nfn priv() -> i64 { return 10 }\npub fn get_val() -> i64 { return priv() }\n"
+    let app_v1 = "package disk.app\nimport disk.leaf\npub fn run() -> i64 { return get_val() + 1 }\n"
+    assert_eq(unsafe { keel_write_file(leaf_path, leaf_v1) }, 0)
+    assert_eq(unsafe { keel_write_file(app_path, app_v1) }, 0)
+
+    let db = QueryDb.new()
+    defer db.destroy()
+
+    let leaf_fid = db.register_file(leaf_path, leaf_v1, 0, -1)
+    let app_fid = db.register_file(app_path, app_v1, 0, -1)
+
+    // Disk refresh populates mtime/size; immediate second refresh hits mtime+size fast-check (returns false)!
+    let r1 = db.refresh_file_from_disk(leaf_fid) catch { assert_msg(false, "disk refresh 1 failed"); return }
+    assert(!r1) // identical content to registered v1, now mtime/size populated
+    let r2 = db.refresh_file_from_disk(leaf_fid) catch { assert_msg(false, "disk refresh 2 failed"); return }
+    assert(!r2) // fast-check hit without re-reading disk!
+
+    let leaf_fids = DomainVec[u32].with_capacity(1)
+    defer leaf_fids.destroy()
+    leaf_fids.push(leaf_fid)
+    let empty_deps = DomainVec[u32].new()
+    defer empty_deps.destroy()
+    let leaf_pid = db.register_package("disk.leaf", leaf_fids, empty_deps)
+
+    let app_fids = DomainVec[u32].with_capacity(1)
+    defer app_fids.destroy()
+    app_fids.push(app_fid)
+    let app_deps = DomainVec[u32].with_capacity(1)
+    defer app_deps.destroy()
+    app_deps.push(leaf_pid)
+    let app_pid = db.register_package("disk.app", app_fids, app_deps)
+    db.rebuild_reverse_deps()
+
+    // Cold on-demand artifact query automatically pulls PkgExports + PkgHir + FileAst
+    let art1 = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "query_pkg_artifact(app) failed")
+        return
+    }
+    assert_msg(art1 != 0, "artifact digest must be non-zero")
+    assert_eq(db.stats().ast_recomputes, 2)
+    assert_eq(db.stats().hir_recomputes, 2)
+
+    // Repeat query on unchanged revision hits GREEN immediately
+    db.reset_stats()
+    let art2 = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "repeat query_pkg_artifact failed")
+        return
+    }
+    assert_eq(art1, art2)
+    assert_eq(db.stats().ast_recomputes, 0)
+    assert_eq(db.stats().hir_recomputes, 0)
+    assert_eq(db.stats().artifact_green_hits, 1)
+
+    // Private edit in leaf -> on-demand query_pkg_artifact(app) cuts off at PkgExports!
+    db.reset_stats()
+    let leaf_v2 = "package disk.leaf\nfn priv() -> i64 { return 42 }\npub fn get_val() -> i64 { return priv() }\n"
+    assert(db.update_file_text(leaf_fid, leaf_v2, 0, -1))
+    let art3 = db.query_pkg_artifact(app_pid) catch {
+        assert_msg(false, "post-edit query_pkg_artifact failed")
+        return
+    }
+    assert_eq(art3, art1)
+    assert_eq(db.stats().ast_recomputes, 1) // ONLY leaf re-parsed
+    assert_eq(db.stats().hir_recomputes, 1) // ONLY leaf re-lowered
+    assert_eq(db.stats().artifact_recomputes, 0) // app artifact stayed GREEN!
+    assert_eq(db.stats().artifact_green_hits, 1)
+
+    // Transitive invalidation count
+    let inv_n = db.invalidate_transitive_dependents(leaf_pid)
+    assert_eq(inv_n, 1)
+}

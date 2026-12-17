@@ -1,0 +1,1725 @@
+//! In-memory Query Database (`QueryDb`) + Red-Green Early Cutoff Engine +
+//! Per-Package CBPIR v1 Artifact Builder + Bounded LRU Eviction (Pillar 1).
+//! Designed to live inside `kova daemon` across incremental edit revisions with
+//! ZERO mutable globals and ZERO legacy KIR / `state*` imports.
+package kova_stage1
+
+import runtime_abi
+import kova_syntax_arena
+import kova_syntax_decl
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_borrow
+import stage1.pir.cbpir_format.{
+    CbpirBlock, CbpirField, CbpirFile, CbpirFuncDecl, CbpirGlobal, CbpirInst,
+    CbpirInternPool, CbpirPod, CbpirSpan, CbpirType, CbpirVariant,
+    CBPIR_BLKF_ENTRY, CBPIR_NONE, CBPIR_OP_NOP, CBPIR_OP_RETURN,
+    CBPIR_TY_I64, CBPIR_TY_VOID, CBPIR_TY_BOOL, CBPIR_TY_STRING,
+    CBPIR_TY_STRUCT, CBPIR_TY_ENUM,
+    cbpir_hash_str, cbpir_validate_blob,
+}
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import std.crypto.{blake3_hex_bytes}
+import std.fmt.{fmt_i64, fmt_u64}
+
+// ── Query Kinds & States ──────────────────────────────────────────────────────
+
+pub const QK_FILE_TEXT: u8 = 1
+pub const QK_FILE_AST: u8 = 2
+pub const QK_PKG_EXPORTS: u8 = 3
+pub const QK_PKG_HIR: u8 = 4
+pub const QK_PKG_ARTIFACT: u8 = 5
+
+pub const QSTATE_MISSING: u8 = 0
+pub const QSTATE_GREEN: u8 = 1
+pub const QSTATE_RED: u8 = 2
+
+pub const QDB_NONE: u32 = 4294967295
+
+// ── Low-Level Conversion & Fast Hashing Helpers ───────────────────────────────
+
+pub fn qdb_u32(v: i64) -> u32 {
+    return builtin.truncate[u32](v)
+}
+
+pub fn qdb_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+pub fn qdb_u64(v: u32) -> u64 {
+    return builtin.to[u64](v)
+}
+
+pub fn qdb_fnv_mix_u64(h: u64, v: u64) -> u64 {
+    let prime: u64 = 0x00000100000001b3
+    let mut acc = h
+    acc = (acc ^ (v & 0xff)).wrapping_mul(prime)
+    acc = (acc ^ ((v >> 8) & 0xff)).wrapping_mul(prime)
+    acc = (acc ^ ((v >> 16) & 0xff)).wrapping_mul(prime)
+    acc = (acc ^ ((v >> 24) & 0xff)).wrapping_mul(prime)
+    acc = (acc ^ ((v >> 32) & 0xff)).wrapping_mul(prime)
+    acc = (acc ^ ((v >> 40) & 0xff)).wrapping_mul(prime)
+    acc = (acc ^ ((v >> 48) & 0xff)).wrapping_mul(prime)
+    acc = (acc ^ ((v >> 56) & 0xff)).wrapping_mul(prime)
+    return acc
+}
+
+pub fn qdb_fnv_mix_str(h: u64, s: String) -> u64 {
+    let sh = cbpir_hash_str(s)
+    return qdb_fnv_mix_u64(qdb_fnv_mix_u64(h, builtin.bitcast[u64](str_len(s))), sh)
+}
+
+pub fn query_hash_fnv64(text: String) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    h = qdb_fnv_mix_str(h, text)
+    if h == 0 { return 1 }
+    return h
+}
+
+pub fn query_hash_bytes_fnv64(bytes: DomainBytes) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    let n = bytes.len()
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](n))
+    if n > 0 {
+        let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
+        let prime: u64 = 0x00000100000001b3
+        let mut i: i64 = 0
+        while i < n {
+            let b = builtin.to[u64](unsafe { ptr_load[u8](base, i) })
+            h = (h ^ b).wrapping_mul(prime)
+            i += 1
+        }
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+pub fn query_hash_blake3_hex(text: String) -> String {
+    let buf = DomainBytes.owned_from_str(text) catch { return fmt_u64(query_hash_fnv64(text)) }
+    defer buf.drop()
+    return blake3_hex_bytes(domain_byte_string(buf))
+}
+
+pub fn query_u64_hex(v: u64) -> String {
+    let digits = "0123456789abcdef"
+    let b = buf_new()
+    let mut shift: i64 = 60
+    while shift >= 0 {
+        let nib = builtin.bitcast[i64]((v >> builtin.bitcast[u64](shift)) & 15)
+        buf_push_byte(b, str_at(digits, nib))
+        shift -= 4
+    }
+    return buf_as_str(b)
+}
+
+// ── Native File Stat Fast-Check (mtime + size) ────────────────────────────────
+
+extern "C" fn keel_host_lstat_raw(path: String, output: *mut QueryRawStat) -> i32
+
+@repr(.c)
+struct QueryRawStat {
+    device: u64,
+    inode: u64,
+    size: i64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+    mode: u32,
+}
+
+pub struct QueryFileStat {
+    pub exists: bool,
+    pub size: i64,
+    pub mtime_ns: i64,
+}
+
+pub fn query_stat_file(path: String) -> QueryFileStat {
+    let storage = DomainBytes.try_with_capacity(sizeof[QueryRawStat]()) catch {
+        return QueryFileStat { exists: false, size: 0, mtime_ns: 0 }
+    }
+    defer storage.drop()
+    let p = unsafe { builtin.ptr_cast[*mut QueryRawStat](storage.as_mut_ptr()) }
+    if unsafe { keel_host_lstat_raw(path, p) } != 0 {
+        return QueryFileStat { exists: false, size: 0, mtime_ns: 0 }
+    }
+    let st = unsafe { *p }
+    return QueryFileStat { exists: true, size: st.size, mtime_ns: st.mtime_ns }
+}
+
+// ── Core Red-Green Metadata & Dependency Records ──────────────────────────────
+
+pub struct DepKey {
+    pub kind: u8,
+    pub id: u32,
+}
+
+pub struct QueryDep {
+    pub key: DepKey,
+    pub digest: u64,
+}
+
+pub struct QueryMeta {
+    pub revision: u64,
+    pub verified_at: u64,
+    pub value_digest: u64,
+    pub deps: DomainVec[QueryDep],
+    pub last_access: u64,
+    pub approx_bytes: i64,
+}
+
+impl QueryMeta {
+    pub fn empty() -> QueryMeta {
+        return QueryMeta {
+            revision: 0,
+            verified_at: 0,
+            value_digest: 0,
+            deps: DomainVec[QueryDep].new(),
+            last_access: 0,
+            approx_bytes: 0,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.deps.destroy()
+    }
+}
+
+pub fn query_clone_deps(src: DomainVec[QueryDep]) -> DomainVec[QueryDep] {
+    let out = DomainVec[QueryDep].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src.index_get(i))
+        i += 1
+    }
+    return out
+}
+
+// ── Query Value Entries ───────────────────────────────────────────────────────
+
+pub struct FileTextEntry {
+    pub file_id: u32,
+    pub path: String,
+    pub content: String,
+    pub content_hash: u64,
+    pub blake3_hex: String,
+    pub mtime_ns: i64,
+    pub size: i64,
+    pub revision: u64,
+    pub verified_at: u64,
+    pub last_access: u64,
+}
+
+pub struct FileAstEntry {
+    pub file_id: u32,
+    pub has_arena: bool,
+    pub arena: AstArena,
+    pub meta: QueryMeta,
+}
+
+pub struct PkgExportsEntry {
+    pub pkg_id: u32,
+    pub has_exports: bool,
+    pub exports: PkgExports,
+    pub meta: QueryMeta,
+}
+
+pub struct PkgHirEntry {
+    pub pkg_id: u32,
+    pub has_hir: bool,
+    pub hir: TypedHir,
+    pub error_count: i64,
+    pub meta: QueryMeta,
+}
+
+pub struct CguObjectHandle {
+    pub cgu_index: u32,
+    pub cgu_digest: u64,
+    pub fn_count: u32,
+    pub object_path: String,
+}
+
+pub struct PkgArtifactEntry {
+    pub pkg_id: u32,
+    pub has_artifact: bool,
+    pub cbpir_bytes: DomainBytes,
+    pub cbpir_digest: u64,
+    pub cgu_handles: DomainVec[CguObjectHandle],
+    pub meta: QueryMeta,
+}
+
+pub struct PkgRecord {
+    pub pkg_id: u32,
+    pub pkg_name: String,
+    pub file_ids: DomainVec[u32],
+    pub dep_pkg_ids: DomainVec[u32],
+    pub rdep_pkg_ids: DomainVec[u32],
+}
+
+pub struct QueryDbConfig {
+    pub max_ast_entries: i64,
+    pub max_hir_entries: i64,
+    pub max_artifact_entries: i64,
+    pub max_memory_bytes: i64,
+    pub cgu_count: i64,
+    pub target: HirTargetLayout,
+}
+
+impl QueryDbConfig {
+    pub fn default_config() -> QueryDbConfig {
+        return QueryDbConfig {
+            max_ast_entries: 512,
+            max_hir_entries: 256,
+            max_artifact_entries: 256,
+            max_memory_bytes: 268435456, // 256 MiB daemon RSS cap
+            cgu_count: 2,
+            target: HirTargetLayout.host_default(),
+        }
+    }
+}
+
+pub struct QueryStats {
+    pub ast_recomputes: i64,
+    pub ast_green_hits: i64,
+    pub exports_recomputes: i64,
+    pub exports_green_cutoffs: i64,
+    pub exports_red_changes: i64,
+    pub hir_recomputes: i64,
+    pub hir_green_hits: i64,
+    pub artifact_recomputes: i64,
+    pub artifact_green_hits: i64,
+    pub cache_hydrations: i64,
+    pub lru_evictions: i64,
+}
+
+impl QueryStats {
+    pub fn zero() -> QueryStats {
+        return QueryStats {
+            ast_recomputes: 0,
+            ast_green_hits: 0,
+            exports_recomputes: 0,
+            exports_green_cutoffs: 0,
+            exports_red_changes: 0,
+            hir_recomputes: 0,
+            hir_green_hits: 0,
+            artifact_recomputes: 0,
+            artifact_green_hits: 0,
+            cache_hydrations: 0,
+            lru_evictions: 0,
+        }
+    }
+}
+
+// ── Deterministic Digest & Clone Helpers (Thread-Safe, Pure) ──────────────────
+
+pub fn query_compute_ast_digest(arena: AstArena) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    h = qdb_fnv_mix_str(h, "KOVA_AST_V1")
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](arena.nodes.len()))
+    let mut i: i64 = 0
+    while i < arena.nodes.len() {
+        let nd = arena.nodes.index_get(i)
+        let packed = (builtin.to[u64](nd.kind) << 16) | builtin.to[u64](nd.flags)
+        h = qdb_fnv_mix_u64(h, packed)
+        h = qdb_fnv_mix_u64(h, (qdb_u64(nd.data0) << 32) | qdb_u64(nd.data1))
+        h = qdb_fnv_mix_u64(h, (qdb_u64(nd.data2) << 32) | qdb_u64(nd.data3))
+        i += 1
+    }
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](arena.extra.len()))
+    i = 0
+    while i < arena.extra.len() {
+        h = qdb_fnv_mix_u64(h, qdb_u64(arena.extra.index_get(i)))
+        i += 1
+    }
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](arena.strings.len()))
+    i = 0
+    while i < arena.strings.len() {
+        h = qdb_fnv_mix_str(h, arena.strings.index_get(i))
+        i += 1
+    }
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](arena.diagnostics.len()))
+    i = 0
+    while i < arena.diagnostics.len() {
+        let d = arena.diagnostics.index_get(i)
+        h = qdb_fnv_mix_str(h, d.code + ":" + d.msg)
+        i += 1
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+pub fn query_compute_hir_digest(hir: TypedHir, ast_digests: DomainVec[u64]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    h = qdb_fnv_mix_str(h, "KOVA_HIR_V1")
+    h = qdb_fnv_mix_str(h, hir.module.pkg_name)
+    h = qdb_fnv_mix_u64(h, hir.exports.exports_digest)
+    h = qdb_fnv_mix_u64(h, qdb_u64(hir.module.module_flags))
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](hir.types.len()))
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](hir.funcs.len()))
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](hir.bodies.len()))
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](hir.stmts.len()))
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](hir.exprs.len()))
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](hir.diags.items.len()))
+    let mut i: i64 = 0
+    while i < ast_digests.len() {
+        h = qdb_fnv_mix_u64(h, ast_digests.index_get(i))
+        i += 1
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+pub fn query_clone_pkg_exports(src: PkgExports) -> PkgExports {
+    let mut copy = PkgExports.new(src.pkg_name)
+    copy.merge_from(src)
+    copy.exports_digest = src.exports_digest
+    return copy
+}
+
+pub fn query_clone_cgu_handles(src: DomainVec[CguObjectHandle]) -> DomainVec[CguObjectHandle] {
+    let out = DomainVec[CguObjectHandle].with_capacity(src.len())
+    let mut i: i64 = 0
+    while i < src.len() {
+        out.push(src.index_get(i))
+        i += 1
+    }
+    return out
+}
+
+pub fn query_compute_pkg_input_digest(pkg_name: String, file_hashes: DomainVec[u64], dep_export_digests: DomainVec[u64]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    h = qdb_fnv_mix_str(h, "KOVA_PKG_INPUT_V1")
+    h = qdb_fnv_mix_str(h, pkg_name)
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](file_hashes.len()))
+    let mut i: i64 = 0
+    while i < file_hashes.len() {
+        h = qdb_fnv_mix_u64(h, file_hashes.index_get(i))
+        i += 1
+    }
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](dep_export_digests.len()))
+    i = 0
+    while i < dep_export_digests.len() {
+        h = qdb_fnv_mix_u64(h, dep_export_digests.index_get(i))
+        i += 1
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+// ── Per-Package CBPIR v1 Artifact Builder (ZERO Whole-Program Splice!) ────────
+
+fn map_hir_type_to_cbpir_kind(hir_kind: u8) -> u8 {
+    if hir_kind == HIR_TY_VOID { return CBPIR_TY_VOID }
+    if hir_kind == HIR_TY_BOOL { return CBPIR_TY_BOOL }
+    if hir_kind == HIR_TY_I64 { return CBPIR_TY_I64 }
+    if hir_kind == HIR_TY_STRING { return CBPIR_TY_STRING }
+    if hir_kind == HIR_TY_STRUCT { return CBPIR_TY_STRUCT }
+    if hir_kind == HIR_TY_ENUM { return CBPIR_TY_ENUM }
+    return CBPIR_TY_I64
+}
+
+pub fn query_encode_pkg_cbpir(hir: TypedHir, file_paths: DomainVec[String]) -> Result[DomainBytes, String] {
+    let pool = try CbpirInternPool.create()
+    defer pool.destroy()
+
+    let pkg_sym = try pool.intern_sym(hir.module.pkg_name)
+    let void_ty = try pool.intern_type("void", CbpirType {
+        kind: CBPIR_TY_VOID, flags: 0, tag_bits: 0, align: 1,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: 0, second: 0, extra_start: 0, extra_len: 0,
+    })
+    let i64_ty = try pool.intern_type("i64", CbpirType {
+        kind: CBPIR_TY_I64, flags: 0, tag_bits: 0, align: 8,
+        name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: 0, second: 0, extra_start: 0, extra_len: 0,
+    })
+
+    // Record source files in FileTab
+    let mut fi: i64 = 0
+    while fi < file_paths.len() {
+        let psym = try pool.intern_sym(file_paths.index_get(fi))
+        pool.files.try_push(CbpirFile { path_sym: psym, flags: 0 }) catch { return Err("cbpir: oom files") }
+        fi += 1
+    }
+
+    // Emit local types into TypeTab + FieldTab + VariantTab
+    let mut ti: i64 = 0
+    while ti < hir.types.len() {
+        let td = hir.types.index_get(ti)
+        if !td.is_imported {
+            let tname = hir.pool.sym_text(td.name_sym)
+            let tsym = try pool.intern_sym(tname)
+            let f_start = qdb_u32(pool.fields.len())
+            let mut j: i64 = 0
+            while j < qdb_i64(td.field_len) {
+                let fd = hir.fields.index_get(qdb_i64(td.field_start) + j)
+                let fsym = try pool.intern_sym(hir.pool.sym_text(fd.name_sym))
+                pool.fields.try_push(CbpirField {
+                    name_sym: fsym,
+                    type_id: i64_ty,
+                    align: fd.align,
+                    flags: fd.cbpir_flags,
+                }) catch { return Err("cbpir: oom fields") }
+                j += 1
+            }
+            let v_start = qdb_u32(pool.variants.len())
+            j = 0
+            while j < qdb_i64(td.variant_len) {
+                let vd = hir.variants.index_get(qdb_i64(td.variant_start) + j)
+                let vsym = try pool.intern_sym(hir.pool.sym_text(vd.name_sym))
+                pool.variants.try_push(CbpirVariant {
+                    name_sym: vsym,
+                    params_start: 0,
+                    params_len: 0,
+                    tag: vd.tag,
+                }) catch { return Err("cbpir: oom variants") }
+                j += 1
+            }
+            let ckind = map_hir_type_to_cbpir_kind(td.kind)
+            let _tid = try pool.intern_type("pkg:" + hir.module.pkg_name + "::" + tname, CbpirType {
+                kind: ckind,
+                flags: td.cbpir_flags,
+                tag_bits: 0,
+                align: if td.align == 0 { 8 } else { td.align },
+                name_sym: tsym,
+                pkg_fp_sym: pkg_sym,
+                first: if ckind == CBPIR_TY_ENUM { v_start } else { f_start },
+                second: if ckind == CBPIR_TY_ENUM { td.variant_len } else { td.field_len },
+                extra_start: 0,
+                extra_len: 0,
+            })
+        }
+        ti += 1
+    }
+
+    // Emit local functions + valid minimal pods into FuncDeclTab / PodTab / BlockTab / InstTab
+    let mut entry_fn_id: u32 = CBPIR_NONE
+    let mut fn_i: i64 = 0
+    while fn_i < hir.funcs.len() {
+        let f = hir.funcs.index_get(fn_i)
+        if !f.is_imported {
+            let fname = hir.pool.sym_text(f.name_sym)
+            let nsym = try pool.intern_sym(fname)
+            let lsym = try pool.intern_sym(hir.module.pkg_name + "__" + fname)
+            let esym = if f.export_sym != HIR_NONE {
+                try pool.intern_sym(hir.pool.sym_text(f.export_sym))
+            } else { CBPIR_NONE }
+            let p_start = qdb_u32(pool.fields.len())
+            let mut pi: i64 = 0
+            while pi < qdb_i64(f.param_len) {
+                let pr = hir.params.index_get(qdb_i64(f.param_start) + pi)
+                let psym = try pool.intern_sym(hir.pool.sym_text(pr.name_sym))
+                pool.fields.try_push(CbpirField {
+                    name_sym: psym,
+                    type_id: i64_ty,
+                    align: 8,
+                    flags: 0,
+                }) catch { return Err("cbpir: oom param field") }
+                pi += 1
+            }
+
+            let cur_fn_id = qdb_u32(pool.funcs.len())
+            if str_eq(fname, "main") { entry_fn_id = cur_fn_id }
+            let mut pod_idx: u32 = CBPIR_NONE
+            if f.body_id != HIR_NONE {
+                pod_idx = qdb_u32(pool.pods.len())
+                let blk_idx = qdb_u32(pool.blocks.len())
+                let inst_idx = qdb_u32(pool.insts.len())
+                let extra_idx = try pool.push_extra(inst_idx)
+                let span_idx = qdb_u32(pool.spans.len())
+                pool.spans.try_push(CbpirSpan {
+                    line: f.span.tok_start,
+                    col: 1,
+                    file_id: f.span.file_id,
+                }) catch { return Err("cbpir: oom span") }
+                let ret_ty = if f.ret_type == HIR_TID_VOID { void_ty } else { i64_ty }
+                pool.insts.try_push(CbpirInst {
+                    opcode: CBPIR_OP_RETURN,
+                    flags: 0,
+                    result_id: CBPIR_NONE,
+                    type_id: ret_ty,
+                    op0: CBPIR_NONE,
+                    op1: CBPIR_NONE,
+                    op2: CBPIR_NONE,
+                    span_id: span_idx,
+                    scope_id: CBPIR_NONE,
+                }) catch { return Err("cbpir: oom inst") }
+                pool.blocks.try_push(CbpirBlock {
+                    insts_start: extra_idx,
+                    insts_len: 1,
+                    tail_inst: CBPIR_NONE,
+                    cleanups_start: 0,
+                    cleanups_len: 0,
+                    flags: CBPIR_BLKF_ENTRY,
+                }) catch { return Err("cbpir: oom block") }
+                pool.pods.try_push(CbpirPod {
+                    fn_id: cur_fn_id,
+                    blocks_start: blk_idx,
+                    blocks_len: 1,
+                    insts_start: inst_idx,
+                    insts_len: 1,
+                    spans_start: span_idx,
+                    spans_len: 1,
+                    scopes_start: 0,
+                    scopes_len: 0,
+                    decl_span_id: span_idx,
+                    entry_block: blk_idx,
+                    reserved: 0,
+                }) catch { return Err("cbpir: oom pod") }
+            }
+
+            let ret_ty_id = if f.ret_type == HIR_TID_VOID { void_ty } else { i64_ty }
+            pool.funcs.try_push(CbpirFuncDecl {
+                name_sym: nsym,
+                link_sym: lsym,
+                export_sym: esym,
+                ret_type: ret_ty_id,
+                params_start: p_start,
+                params_len: f.param_len,
+                decl_span: CBPIR_NONE,
+                tls_dtor_fn: CBPIR_NONE,
+                flags: f.cbpir_flags,
+                pod_index: pod_idx,
+                effect_mask: f.effect_flags,
+            }) catch { return Err("cbpir: oom func") }
+        }
+        fn_i += 1
+    }
+
+    let blob = try pool.serialize(hir.module.module_flags, pkg_sym, entry_fn_id, true)
+    let _hdr = cbpir_validate_blob(blob) catch err {
+        blob.drop()
+        return Err(err)
+    }
+    return Ok(blob)
+}
+
+pub fn query_partition_cgu_handles(pkg_name: String, hir: TypedHir, cbpir_digest: u64, cgu_count: i64) -> DomainVec[CguObjectHandle] {
+    let mut local_fns: i64 = 0
+    let mut i: i64 = 0
+    while i < hir.funcs.len() {
+        if !hir.funcs.index_get(i).is_imported { local_fns += 1 }
+        i += 1
+    }
+    let shards = if cgu_count <= 1 { 1 } else if local_fns == 0 { 1 } else if cgu_count > local_fns { local_fns } else { cgu_count }
+    let out = DomainVec[CguObjectHandle].with_capacity(shards)
+    let mut s: i64 = 0
+    while s < shards {
+        let mut h: u64 = 0xcbf29ce484222325
+        h = qdb_fnv_mix_str(h, "CGU:" + pkg_name)
+        h = qdb_fnv_mix_u64(h, cbpir_digest)
+        h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](s))
+        let mut count_in_shard: u32 = 0
+        let mut idx: i64 = 0
+        let mut seen: i64 = 0
+        while idx < hir.funcs.len() {
+            let f = hir.funcs.index_get(idx)
+            if !f.is_imported {
+                if seen % shards == s {
+                    count_in_shard += 1
+                    h = qdb_fnv_mix_str(h, hir.pool.sym_text(f.name_sym))
+                }
+                seen += 1
+            }
+            idx += 1
+        }
+        out.push(CguObjectHandle {
+            cgu_index: qdb_u32(s),
+            cgu_digest: h,
+            fn_count: count_in_shard,
+            object_path: pkg_name + ".cgu" + fmt_i64(s) + "." + query_u64_hex(h) + ".o",
+        })
+        s += 1
+    }
+    return out
+}
+
+// ── QueryDb: In-Memory Red-Green Incremental Compiler Database ────────────────
+
+struct QueryDbState {
+    revision: u64,
+    access_clock: u64,
+    stats: QueryStats,
+    config: QueryDbConfig,
+}
+
+pub struct QueryDb {
+    state: DomainVec[QueryDbState], // single-element mutable box so `self` methods update revision/stats cleanly
+    pub files: DomainVec[FileTextEntry],
+    pub file_by_path: DomainMap[String, u32],
+    pub asts: DomainVec[FileAstEntry],
+    pub pkgs: DomainVec[PkgRecord],
+    pub pkg_by_name: DomainMap[String, u32],
+    pub pkg_exports: DomainVec[PkgExportsEntry],
+    pub pkg_hirs: DomainVec[PkgHirEntry],
+    pub pkg_artifacts: DomainVec[PkgArtifactEntry],
+}
+
+impl QueryDb {
+    pub fn new() -> QueryDb {
+        return QueryDb.with_config(QueryDbConfig.default_config())
+    }
+
+    pub fn with_config(cfg: QueryDbConfig) -> QueryDb {
+        let st = DomainVec[QueryDbState].with_capacity(1)
+        st.push(QueryDbState {
+            revision: 1,
+            access_clock: 1,
+            stats: QueryStats.zero(),
+            config: cfg,
+        })
+        return QueryDb {
+            state: st,
+            files: DomainVec[FileTextEntry].with_capacity(32),
+            file_by_path: DomainMap[String, u32].with_capacity(32),
+            asts: DomainVec[FileAstEntry].with_capacity(32),
+            pkgs: DomainVec[PkgRecord].with_capacity(16),
+            pkg_by_name: DomainMap[String, u32].with_capacity(16),
+            pkg_exports: DomainVec[PkgExportsEntry].with_capacity(16),
+            pkg_hirs: DomainVec[PkgHirEntry].with_capacity(16),
+            pkg_artifacts: DomainVec[PkgArtifactEntry].with_capacity(16),
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let mut i: i64 = 0
+        while i < self.asts.len() {
+            let e = self.asts.index_get(i)
+            if e.has_arena { e.arena.destroy() }
+            e.meta.destroy()
+            i += 1
+        }
+        i = 0
+        while i < self.pkgs.len() {
+            let p = self.pkgs.index_get(i)
+            p.file_ids.destroy()
+            p.dep_pkg_ids.destroy()
+            p.rdep_pkg_ids.destroy()
+            i += 1
+        }
+        i = 0
+        while i < self.pkg_exports.len() {
+            let e = self.pkg_exports.index_get(i)
+            if e.has_exports { e.exports.destroy() }
+            e.meta.destroy()
+            i += 1
+        }
+        i = 0
+        while i < self.pkg_hirs.len() {
+            let e = self.pkg_hirs.index_get(i)
+            if e.has_hir { e.hir.destroy() }
+            e.meta.destroy()
+            i += 1
+        }
+        i = 0
+        while i < self.pkg_artifacts.len() {
+            let e = self.pkg_artifacts.index_get(i)
+            if e.has_artifact { e.cbpir_bytes.drop() }
+            e.cgu_handles.destroy()
+            e.meta.destroy()
+            i += 1
+        }
+        self.files.destroy()
+        self.file_by_path.destroy()
+        self.asts.destroy()
+        self.pkgs.destroy()
+        self.pkg_by_name.destroy()
+        self.pkg_exports.destroy()
+        self.pkg_hirs.destroy()
+        self.pkg_artifacts.destroy()
+        self.state.destroy()
+    }
+
+    pub fn revision(self) -> u64 {
+        return self.state.index_get(0).revision
+    }
+
+    pub fn config(self) -> QueryDbConfig {
+        return self.state.index_get(0).config
+    }
+
+    pub fn stats(self) -> QueryStats {
+        return self.state.index_get(0).stats
+    }
+
+    pub fn reset_stats(self) -> void {
+        let mut st = self.state.index_get(0)
+        st.stats = QueryStats.zero()
+        let mut box = self.state
+        box.index_set(0, st)
+    }
+
+    pub fn bump_revision(self) -> u64 {
+        let mut st = self.state.index_get(0)
+        st.revision += 1
+        let rev = st.revision
+        let mut box = self.state
+        box.index_set(0, st)
+        return rev
+    }
+
+    pub fn next_access_tick(self) -> u64 {
+        let mut st = self.state.index_get(0)
+        st.access_clock += 1
+        let tick = st.access_clock
+        let mut box = self.state
+        box.index_set(0, st)
+        return tick
+    }
+
+    pub fn add_stats(self, ast_rec: i64, ast_hit: i64, exp_rec: i64, exp_cut: i64, exp_red: i64,
+                     hir_rec: i64, hir_hit: i64, art_rec: i64, art_hit: i64, hydr: i64, evict: i64) -> void {
+        let mut st = self.state.index_get(0)
+        st.stats.ast_recomputes += ast_rec
+        st.stats.ast_green_hits += ast_hit
+        st.stats.exports_recomputes += exp_rec
+        st.stats.exports_green_cutoffs += exp_cut
+        st.stats.exports_red_changes += exp_red
+        st.stats.hir_recomputes += hir_rec
+        st.stats.hir_green_hits += hir_hit
+        st.stats.artifact_recomputes += art_rec
+        st.stats.artifact_green_hits += art_hit
+        st.stats.cache_hydrations += hydr
+        st.stats.lru_evictions += evict
+        let mut box = self.state
+        box.index_set(0, st)
+    }
+
+    // ── FileText Input Queries ────────────────────────────────────────────────
+
+    pub fn register_file(self, path: String, content: String, mtime_ns: i64, size: i64) -> u32 {
+        if let Some(existing) = self.file_by_path.get(path) {
+            let _changed = self.update_file_text(existing, content, mtime_ns, size)
+            return existing
+        }
+        let fid = qdb_u32(self.files.len())
+        let rev = self.revision()
+        let tick = self.next_access_tick()
+        let fsize = if size >= 0 { size } else { str_len(content) }
+        let chash = query_hash_fnv64(content)
+        let b3 = query_hash_blake3_hex(content)
+        self.files.push(FileTextEntry {
+            file_id: fid,
+            path: path,
+            content: content,
+            content_hash: chash,
+            blake3_hex: b3,
+            mtime_ns: mtime_ns,
+            size: fsize,
+            revision: rev,
+            verified_at: rev,
+            last_access: tick,
+        })
+        self.asts.push(FileAstEntry {
+            file_id: fid,
+            has_arena: false,
+            arena: AstArena.new(builtin.truncate[u16](qdb_i64(fid))),
+            meta: QueryMeta.empty(),
+        })
+        // Destroy placeholder arena immediately so empty slot holds zero allocations
+        let mut ast_slot = self.asts.index_get(qdb_i64(fid))
+        ast_slot.arena.destroy()
+        let mut asts_mut = self.asts
+        asts_mut.index_set(qdb_i64(fid), ast_slot)
+
+        let _old = self.file_by_path.insert(path, fid)
+        return fid
+    }
+
+    pub fn update_file_text(self, file_id: u32, content: String, mtime_ns: i64, size: i64) -> bool {
+        let idx = qdb_i64(file_id)
+        let mut entry = self.files.index_get(idx)
+        let fsize = if size >= 0 { size } else { str_len(content) }
+        let new_hash = query_hash_fnv64(content)
+        let tick = self.next_access_tick()
+        if new_hash == entry.content_hash && str_eq(content, entry.content) {
+            entry.mtime_ns = mtime_ns
+            entry.size = fsize
+            entry.verified_at = self.revision()
+            entry.last_access = tick
+            let mut fm = self.files
+            fm.index_set(idx, entry)
+            return false
+        }
+        let new_rev = self.bump_revision()
+        entry.content = content
+        entry.content_hash = new_hash
+        entry.blake3_hex = query_hash_blake3_hex(content)
+        entry.mtime_ns = mtime_ns
+        entry.size = fsize
+        entry.revision = new_rev
+        entry.verified_at = new_rev
+        entry.last_access = tick
+        let mut fm = self.files
+        fm.index_set(idx, entry)
+        return true
+    }
+
+    pub fn refresh_file_from_disk(self, file_id: u32) -> Result[bool, String] {
+        let idx = qdb_i64(file_id)
+        let mut entry = self.files.index_get(idx)
+        let st = query_stat_file(entry.path)
+        if !st.exists { return Err("file not found: " + entry.path) }
+        // Fast-check: identical mtime + size -> skip reading & hashing disk!
+        if entry.mtime_ns != 0 && st.mtime_ns == entry.mtime_ns && st.size == entry.size {
+            entry.verified_at = self.revision()
+            entry.last_access = self.next_access_tick()
+            let mut fm = self.files
+            fm.index_set(idx, entry)
+            return Ok(false)
+        }
+        let content = unsafe { keel_read_file(entry.path) }
+        return Ok(self.update_file_text(file_id, content, st.mtime_ns, st.size))
+    }
+
+    // ── Package Graph Registration ────────────────────────────────────────────
+
+    pub fn register_package(self, pkg_name: String, file_ids: DomainVec[u32], dep_pkg_ids: DomainVec[u32]) -> u32 {
+        if let Some(existing) = self.pkg_by_name.get(pkg_name) {
+            let idx = qdb_i64(existing)
+            let mut rec = self.pkgs.index_get(idx)
+            rec.file_ids.destroy()
+            rec.dep_pkg_ids.destroy()
+            let fcopy = DomainVec[u32].with_capacity(file_ids.len())
+            let mut i: i64 = 0
+            while i < file_ids.len() { fcopy.push(file_ids.index_get(i)); i += 1 }
+            let dcopy = DomainVec[u32].with_capacity(dep_pkg_ids.len())
+            i = 0
+            while i < dep_pkg_ids.len() { dcopy.push(dep_pkg_ids.index_get(i)); i += 1 }
+            rec.file_ids = fcopy
+            rec.dep_pkg_ids = dcopy
+            let mut pm = self.pkgs
+            pm.index_set(idx, rec)
+            return existing
+        }
+        let pid = qdb_u32(self.pkgs.len())
+        let fcopy = DomainVec[u32].with_capacity(file_ids.len())
+        let mut i: i64 = 0
+        while i < file_ids.len() { fcopy.push(file_ids.index_get(i)); i += 1 }
+        let dcopy = DomainVec[u32].with_capacity(dep_pkg_ids.len())
+        i = 0
+        while i < dep_pkg_ids.len() { dcopy.push(dep_pkg_ids.index_get(i)); i += 1 }
+        self.pkgs.push(PkgRecord {
+            pkg_id: pid,
+            pkg_name: pkg_name,
+            file_ids: fcopy,
+            dep_pkg_ids: dcopy,
+            rdep_pkg_ids: DomainVec[u32].new(),
+        })
+        let _old = self.pkg_by_name.insert(pkg_name, pid)
+
+        // Allocate empty placeholder slots (zero live payload allocations)
+        let empty_exp = PkgExports.empty()
+        empty_exp.destroy()
+        self.pkg_exports.push(PkgExportsEntry {
+            pkg_id: pid,
+            has_exports: false,
+            exports: empty_exp,
+            meta: QueryMeta.empty(),
+        })
+        let empty_hir = TypedHir.new("")
+        empty_hir.destroy()
+        self.pkg_hirs.push(PkgHirEntry {
+            pkg_id: pid,
+            has_hir: false,
+            hir: empty_hir,
+            error_count: 0,
+            meta: QueryMeta.empty(),
+        })
+        let empty_bytes = DomainBytes.new()
+        empty_bytes.drop()
+        self.pkg_artifacts.push(PkgArtifactEntry {
+            pkg_id: pid,
+            has_artifact: false,
+            cbpir_bytes: empty_bytes,
+            cbpir_digest: 0,
+            cgu_handles: DomainVec[CguObjectHandle].new(),
+            meta: QueryMeta.empty(),
+        })
+        return pid
+    }
+
+    pub fn set_package_deps(self, pkg_id: u32, dep_pkg_ids: DomainVec[u32]) -> void {
+        let idx = qdb_i64(pkg_id)
+        let mut rec = self.pkgs.index_get(idx)
+        rec.dep_pkg_ids.destroy()
+        let dcopy = DomainVec[u32].with_capacity(dep_pkg_ids.len())
+        let mut i: i64 = 0
+        while i < dep_pkg_ids.len() {
+            dcopy.push(dep_pkg_ids.index_get(i))
+            i += 1
+        }
+        rec.dep_pkg_ids = dcopy
+        let mut pm = self.pkgs
+        pm.index_set(idx, rec)
+    }
+
+    pub fn rebuild_reverse_deps(self) -> void {
+        let n = self.pkgs.len()
+        let mut i: i64 = 0
+        while i < n {
+            let mut rec = self.pkgs.index_get(i)
+            rec.rdep_pkg_ids.destroy()
+            rec.rdep_pkg_ids = DomainVec[u32].new()
+            let mut pm = self.pkgs
+            pm.index_set(i, rec)
+            i += 1
+        }
+        i = 0
+        while i < n {
+            let rec = self.pkgs.index_get(i)
+            let mut j: i64 = 0
+            while j < rec.dep_pkg_ids.len() {
+                let dep_id = qdb_i64(rec.dep_pkg_ids.index_get(j))
+                if dep_id >= 0 && dep_id < n {
+                    let target = self.pkgs.index_get(dep_id)
+                    target.rdep_pkg_ids.push(rec.pkg_id)
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+
+    // ── Transitive Dependent Discovery & Invalidation ─────────────────────────
+
+    pub fn collect_transitive_dependents(self, root_pkg_id: u32) -> DomainVec[u32] {
+        let n = self.pkgs.len()
+        let visited = DomainVec[bool].with_capacity(n)
+        defer visited.destroy()
+        let mut i: i64 = 0
+        while i < n { visited.push(false); i += 1 }
+        let queue = DomainVec[u32].with_capacity(n)
+        defer queue.destroy()
+        let out = DomainVec[u32].with_capacity(n)
+
+        let ridx = qdb_i64(root_pkg_id)
+        if ridx < 0 || ridx >= n { return out }
+        let mut vm = visited
+        vm.index_set(ridx, true)
+        queue.push(root_pkg_id)
+        let mut head: i64 = 0
+        while head < queue.len() {
+            let cur = queue.index_get(head)
+            head += 1
+            let rec = self.pkgs.index_get(qdb_i64(cur))
+            let mut j: i64 = 0
+            while j < rec.rdep_pkg_ids.len() {
+                let nxt = rec.rdep_pkg_ids.index_get(j)
+                let ni = qdb_i64(nxt)
+                if ni >= 0 && ni < n && !visited.index_get(ni) {
+                    vm.index_set(ni, true)
+                    queue.push(nxt)
+                    out.push(nxt)
+                }
+                j += 1
+            }
+        }
+        return out
+    }
+
+    pub fn invalidate_transitive_dependents(self, root_pkg_id: u32) -> i64 {
+        let rdeps = self.collect_transitive_dependents(root_pkg_id)
+        defer rdeps.destroy()
+        let mut i: i64 = 0
+        while i < rdeps.len() {
+            let pid = qdb_i64(rdeps.index_get(i))
+            let mut he = self.pkg_hirs.index_get(pid)
+            he.meta.verified_at = 0
+            let mut hm = self.pkg_hirs
+            hm.index_set(pid, he)
+            let mut ae = self.pkg_artifacts.index_get(pid)
+            ae.meta.verified_at = 0
+            let mut am = self.pkg_artifacts
+            am.index_set(pid, ae)
+            let mut ee = self.pkg_exports.index_get(pid)
+            ee.meta.verified_at = 0
+            let mut em = self.pkg_exports
+            em.index_set(pid, ee)
+            i += 1
+        }
+        return rdeps.len()
+    }
+
+    // ── Red-Green Verification Primitives ─────────────────────────────────────
+
+    pub fn current_dep_digest(self, key: DepKey) -> Option[u64] {
+        let idx = qdb_i64(key.id)
+        if key.kind == QK_FILE_TEXT {
+            if idx < 0 || idx >= self.files.len() { return None }
+            return Some(self.files.index_get(idx).content_hash)
+        }
+        if key.kind == QK_FILE_AST {
+            if idx < 0 || idx >= self.asts.len() { return None }
+            let e = self.asts.index_get(idx)
+            if e.meta.value_digest == 0 { return None }
+            return Some(e.meta.value_digest)
+        }
+        if key.kind == QK_PKG_EXPORTS {
+            if idx < 0 || idx >= self.pkg_exports.len() { return None }
+            let e = self.pkg_exports.index_get(idx)
+            if !e.has_exports { return None }
+            return Some(e.meta.value_digest)
+        }
+        if key.kind == QK_PKG_HIR {
+            if idx < 0 || idx >= self.pkg_hirs.len() { return None }
+            let e = self.pkg_hirs.index_get(idx)
+            if e.meta.value_digest == 0 { return None }
+            return Some(e.meta.value_digest)
+        }
+        if key.kind == QK_PKG_ARTIFACT {
+            if idx < 0 || idx >= self.pkg_artifacts.len() { return None }
+            let e = self.pkg_artifacts.index_get(idx)
+            if !e.has_artifact { return None }
+            return Some(e.meta.value_digest)
+        }
+        return None
+    }
+
+    pub fn verify_deps_green(self, deps: DomainVec[QueryDep]) -> bool {
+        let mut i: i64 = 0
+        while i < deps.len() {
+            let dep = deps.index_get(i)
+            let Some(cur) = self.current_dep_digest(dep.key) else { return false }
+            if cur != dep.digest { return false }
+            i += 1
+        }
+        return true
+    }
+
+    // ── Single-Threaded / On-Demand Query Entrypoints (Red-Green) ─────────────
+
+    pub fn query_file_ast(self, file_id: u32) -> u64 {
+        let idx = qdb_i64(file_id)
+        let rev = self.revision()
+        let ft = self.files.index_get(idx)
+        let mut entry = self.asts.index_get(idx)
+        if entry.has_arena && entry.meta.verified_at == rev {
+            entry.meta.last_access = self.next_access_tick()
+            let mut am = self.asts
+            am.index_set(idx, entry)
+            self.add_stats(0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            return entry.meta.value_digest
+        }
+        if entry.has_arena && entry.meta.deps.len() > 0 && self.verify_deps_green(entry.meta.deps) {
+            entry.meta.verified_at = rev
+            entry.meta.last_access = self.next_access_tick()
+            let mut am = self.asts
+            am.index_set(idx, entry)
+            self.add_stats(0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            return entry.meta.value_digest
+        }
+
+        // RED: re-parse file via `kova_syntax.parse_source`
+        let arena = parse_source(ft.content, ft.path, builtin.truncate[u16](idx))
+        let new_digest = query_compute_ast_digest(arena)
+        let approx = arena.nodes.len() * 24 + arena.extra.len() * 4 + arena.strings.len() * 32 + 256
+        let deps = DomainVec[QueryDep].with_capacity(1)
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_FILE_TEXT, id: file_id },
+            digest: ft.content_hash,
+        })
+
+        let changed = new_digest != entry.meta.value_digest
+        if entry.has_arena { entry.arena.destroy() }
+        entry.meta.destroy()
+        entry.has_arena = true
+        entry.arena = arena
+        entry.meta = QueryMeta {
+            revision: if changed || entry.meta.revision == 0 { rev } else { entry.meta.revision },
+            verified_at: rev,
+            value_digest: new_digest,
+            deps: deps,
+            last_access: self.next_access_tick(),
+            approx_bytes: approx,
+        }
+        let mut am = self.asts
+        am.index_set(idx, entry)
+        self.add_stats(1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+        self.evict_lru_if_needed()
+        return new_digest
+    }
+
+    pub fn build_merged_dep_exports(self, pkg_id: u32) -> PkgExports {
+        let rec = self.pkgs.index_get(qdb_i64(pkg_id))
+        let merged = PkgExports.new("")
+        let mut i: i64 = 0
+        while i < rec.dep_pkg_ids.len() {
+            let dep_id = rec.dep_pkg_ids.index_get(i)
+            let _d = self.query_pkg_exports(dep_id)
+            let de = self.pkg_exports.index_get(qdb_i64(dep_id))
+            if de.has_exports {
+                merged.merge_from(de.exports)
+            }
+            i += 1
+        }
+        return merged
+    }
+
+    pub fn query_pkg_exports(self, pkg_id: u32) -> u64 {
+        let idx = qdb_i64(pkg_id)
+        let rev = self.revision()
+        let mut ee = self.pkg_exports.index_get(idx)
+        if ee.has_exports && ee.meta.verified_at == rev {
+            ee.meta.last_access = self.next_access_tick()
+            let mut em = self.pkg_exports
+            em.index_set(idx, ee)
+            return ee.meta.value_digest
+        }
+        // First ensure direct dependency exports are verified at current revision
+        let rec = self.pkgs.index_get(idx)
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            let _dd = self.query_pkg_exports(rec.dep_pkg_ids.index_get(di))
+            di += 1
+        }
+        // Check O(deps) Red-Green fast path (without re-parsing if FileText hashes match!)
+        if ee.has_exports && ee.meta.deps.len() > 0 && self.verify_deps_green(ee.meta.deps) {
+            ee.meta.verified_at = rev
+            ee.meta.last_access = self.next_access_tick()
+            let mut em = self.pkg_exports
+            em.index_set(idx, ee)
+            self.add_stats(0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0)
+            return ee.meta.value_digest
+        }
+        // Compute via `query_pkg_hir` (which updates both PkgHir and PkgExports with Red-Green cutoff!)
+        let _ok = self.query_pkg_hir(pkg_id)
+        return self.pkg_exports.index_get(idx).meta.value_digest
+    }
+
+    pub fn query_pkg_hir(self, pkg_id: u32) -> bool {
+        let idx = qdb_i64(pkg_id)
+        let rev = self.revision()
+        let rec = self.pkgs.index_get(idx)
+
+        // Ensure direct deps' PkgExports are verified first
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            let _dd = self.query_pkg_exports(rec.dep_pkg_ids.index_get(di))
+            di += 1
+        }
+
+        let mut he = self.pkg_hirs.index_get(idx)
+        if he.has_hir && he.meta.verified_at == rev {
+            he.meta.last_access = self.next_access_tick()
+            let mut hm = self.pkg_hirs
+            hm.index_set(idx, he)
+            self.add_stats(0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)
+            return he.error_count == 0
+        }
+        if he.has_hir && he.meta.deps.len() > 0 && self.verify_deps_green(he.meta.deps) {
+            he.meta.verified_at = rev
+            he.meta.last_access = self.next_access_tick()
+            let mut hm = self.pkg_hirs
+            hm.index_set(idx, he)
+            let mut ee = self.pkg_exports.index_get(idx)
+            if ee.has_exports {
+                ee.meta.verified_at = rev
+                ee.meta.last_access = self.next_access_tick()
+                let mut em = self.pkg_exports
+                em.index_set(idx, ee)
+            }
+            self.add_stats(0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0)
+            return he.error_count == 0
+        }
+
+        // RED: parse any dirty files + lower to TypedHir
+        let asts = DomainVec[AstArena].with_capacity(rec.file_ids.len())
+        defer asts.destroy()
+        let ast_digests = DomainVec[u64].with_capacity(rec.file_ids.len())
+        defer ast_digests.destroy()
+        let deps = DomainVec[QueryDep].with_capacity(rec.file_ids.len() + rec.dep_pkg_ids.len())
+
+        let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            let fid = rec.file_ids.index_get(fi)
+            let ad = self.query_file_ast(fid)
+            ast_digests.push(ad)
+            asts.push(self.asts.index_get(qdb_i64(fid)).arena)
+            deps.push(QueryDep {
+                key: DepKey { kind: QK_FILE_TEXT, id: fid },
+                digest: self.files.index_get(qdb_i64(fid)).content_hash,
+            })
+            fi += 1
+        }
+
+        let merged_deps = PkgExports.new("")
+        defer merged_deps.destroy()
+        di = 0
+        while di < rec.dep_pkg_ids.len() {
+            let dep_id = rec.dep_pkg_ids.index_get(di)
+            let dep_entry = self.pkg_exports.index_get(qdb_i64(dep_id))
+            if dep_entry.has_exports {
+                merged_deps.merge_from(dep_entry.exports)
+                deps.push(QueryDep {
+                    key: DepKey { kind: QK_PKG_EXPORTS, id: dep_id },
+                    digest: dep_entry.meta.value_digest,
+                })
+            }
+            di += 1
+        }
+
+        let hir = lower_ast_to_hir(asts, merged_deps, self.config().target)
+        let hir_digest = query_compute_hir_digest(hir, ast_digests)
+        let exp_clone = query_clone_pkg_exports(hir.exports)
+        let new_exp_digest = exp_clone.exports_digest
+        let err_cnt = hir.error_count()
+
+        // Update PkgExports with Red-Green Early Cutoff comparison!
+        let mut ee = self.pkg_exports.index_get(idx)
+        let exp_unchanged = ee.has_exports && ee.meta.value_digest == new_exp_digest
+        let prev_exp_rev = ee.meta.revision
+        if ee.has_exports { ee.exports.destroy() }
+        ee.meta.destroy()
+        ee.has_exports = true
+        ee.exports = exp_clone
+        ee.meta = QueryMeta {
+            revision: if exp_unchanged && prev_exp_rev != 0 { prev_exp_rev } else { rev },
+            verified_at: rev,
+            value_digest: new_exp_digest,
+            deps: query_clone_deps(deps),
+            last_access: self.next_access_tick(),
+            approx_bytes: 512 + exp_clone.funcs.len() * 64 + exp_clone.types.len() * 64,
+        }
+        let mut em = self.pkg_exports
+        em.index_set(idx, ee)
+
+        // Update PkgHir
+        let approx_hir = 1024 + hir.exprs.len() * 32 + hir.stmts.len() * 32 + hir.funcs.len() * 96
+        let hir_unchanged = he.meta.value_digest == hir_digest
+        let prev_hir_rev = he.meta.revision
+        if he.has_hir { he.hir.destroy() }
+        he.meta.destroy()
+        he.has_hir = true
+        he.hir = hir
+        he.error_count = err_cnt
+        he.meta = QueryMeta {
+            revision: if hir_unchanged && prev_hir_rev != 0 { prev_hir_rev } else { rev },
+            verified_at: rev,
+            value_digest: hir_digest,
+            deps: deps,
+            last_access: self.next_access_tick(),
+            approx_bytes: approx_hir,
+        }
+        let mut hm = self.pkg_hirs
+        hm.index_set(idx, he)
+
+        if exp_unchanged {
+            self.add_stats(0, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0)
+        } else {
+            self.add_stats(0, 0, 1, 0, 1, 1, 0, 0, 0, 0, 0)
+        }
+        self.evict_lru_if_needed()
+        return err_cnt == 0
+    }
+
+    pub fn query_pkg_artifact(self, pkg_id: u32) -> Result[u64, String] {
+        let idx = qdb_i64(pkg_id)
+        let rev = self.revision()
+        // First ensure PkgExports / PkgHir are verified at rev
+        let rec = self.pkgs.index_get(idx)
+        let mut di: i64 = 0
+        while di < rec.dep_pkg_ids.len() {
+            let _dd = self.query_pkg_exports(rec.dep_pkg_ids.index_get(di))
+            di += 1
+        }
+        let mut ae = self.pkg_artifacts.index_get(idx)
+        if ae.has_artifact && ae.meta.verified_at == rev {
+            ae.meta.last_access = self.next_access_tick()
+            let mut am = self.pkg_artifacts
+            am.index_set(idx, ae)
+            self.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0)
+            return Ok(ae.cbpir_digest)
+        }
+        if ae.has_artifact && ae.meta.deps.len() > 0 && self.verify_deps_green(ae.meta.deps) {
+            ae.meta.verified_at = rev
+            ae.meta.last_access = self.next_access_tick()
+            let mut am = self.pkg_artifacts
+            am.index_set(idx, ae)
+            self.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0)
+            return Ok(ae.cbpir_digest)
+        }
+
+        // Ensure HIR is materialized before encoding CBPIR
+        let _ok = self.query_pkg_hir(pkg_id)
+        let he = self.pkg_hirs.index_get(idx)
+        let fpaths = DomainVec[String].with_capacity(rec.file_ids.len())
+        defer fpaths.destroy()
+        let mut fi: i64 = 0
+        while fi < rec.file_ids.len() {
+            fpaths.push(self.files.index_get(qdb_i64(rec.file_ids.index_get(fi))).path)
+            fi += 1
+        }
+        let blob = try query_encode_pkg_cbpir(he.hir, fpaths)
+        let cdigest = query_hash_bytes_fnv64(blob)
+        let cgus = query_partition_cgu_handles(rec.pkg_name, he.hir, cdigest, self.config().cgu_count)
+        let deps = query_clone_deps(he.meta.deps)
+
+        let approx = blob.len() + cgus.len() * 48 + 256
+        let unchanged = ae.has_artifact && ae.cbpir_digest == cdigest
+        let prev_rev = ae.meta.revision
+        if ae.has_artifact { ae.cbpir_bytes.drop() }
+        ae.cgu_handles.destroy()
+        ae.meta.destroy()
+        ae.has_artifact = true
+        ae.cbpir_bytes = blob
+        ae.cbpir_digest = cdigest
+        ae.cgu_handles = cgus
+        ae.meta = QueryMeta {
+            revision: if unchanged && prev_rev != 0 { prev_rev } else { rev },
+            verified_at: rev,
+            value_digest: cdigest,
+            deps: deps,
+            last_access: self.next_access_tick(),
+            approx_bytes: approx,
+        }
+        let mut am = self.pkg_artifacts
+        am.index_set(idx, ae)
+        self.add_stats(0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0)
+        self.evict_lru_if_needed()
+        return Ok(cdigest)
+    }
+
+    // ── Commit Helpers (Used by Parallel DAG Executor & Cold-Start Cache) ────
+
+    pub fn install_file_ast(self, file_id: u32, arena: AstArena, ast_digest: u64) -> void {
+        let idx = qdb_i64(file_id)
+        let rev = self.revision()
+        let ft = self.files.index_get(idx)
+        let mut entry = self.asts.index_get(idx)
+        let changed = ast_digest != entry.meta.value_digest
+        let prev_rev = entry.meta.revision
+        let approx = arena.nodes.len() * 24 + arena.extra.len() * 4 + arena.strings.len() * 32 + 256
+        let deps = DomainVec[QueryDep].with_capacity(1)
+        deps.push(QueryDep {
+            key: DepKey { kind: QK_FILE_TEXT, id: file_id },
+            digest: ft.content_hash,
+        })
+        if entry.has_arena { entry.arena.destroy() }
+        entry.meta.destroy()
+        entry.has_arena = true
+        entry.arena = arena
+        entry.meta = QueryMeta {
+            revision: if changed || prev_rev == 0 { rev } else { prev_rev },
+            verified_at: rev,
+            value_digest: ast_digest,
+            deps: deps,
+            last_access: self.next_access_tick(),
+            approx_bytes: approx,
+        }
+        let mut am = self.asts
+        am.index_set(idx, entry)
+    }
+
+    pub fn mark_pkg_verified_green(self, pkg_id: u32) -> void {
+        let idx = qdb_i64(pkg_id)
+        let rev = self.revision()
+        let tick = self.next_access_tick()
+        let mut ee = self.pkg_exports.index_get(idx)
+        if ee.has_exports {
+            ee.meta.verified_at = rev
+            ee.meta.last_access = tick
+            let mut em = self.pkg_exports
+            em.index_set(idx, ee)
+        }
+        let mut he = self.pkg_hirs.index_get(idx)
+        if he.has_hir || he.meta.value_digest != 0 {
+            he.meta.verified_at = rev
+            he.meta.last_access = tick
+            let mut hm = self.pkg_hirs
+            hm.index_set(idx, he)
+        }
+        let mut ae = self.pkg_artifacts.index_get(idx)
+        if ae.has_artifact {
+            ae.meta.verified_at = rev
+            ae.meta.last_access = tick
+            let mut am = self.pkg_artifacts
+            am.index_set(idx, ae)
+        }
+    }
+
+    pub fn install_pkg_computed(self, pkg_id: u32, hir: TypedHir, hir_digest: u64,
+                                exports: PkgExports, deps: DomainVec[QueryDep],
+                                has_artifact: bool, cbpir_bytes: DomainBytes, cbpir_digest: u64,
+                                cgus: DomainVec[CguObjectHandle]) -> bool {
+        let idx = qdb_i64(pkg_id)
+        let rev = self.revision()
+        let tick = self.next_access_tick()
+
+        // 1. PkgExports with Red-Green cutoff check
+        let mut ee = self.pkg_exports.index_get(idx)
+        let exp_unchanged = ee.has_exports && ee.meta.value_digest == exports.exports_digest
+        let prev_exp_rev = ee.meta.revision
+        if ee.has_exports { ee.exports.destroy() }
+        ee.meta.destroy()
+        ee.has_exports = true
+        ee.exports = exports
+        ee.meta = QueryMeta {
+            revision: if exp_unchanged && prev_exp_rev != 0 { prev_exp_rev } else { rev },
+            verified_at: rev,
+            value_digest: exports.exports_digest,
+            deps: query_clone_deps(deps),
+            last_access: tick,
+            approx_bytes: 512 + exports.funcs.len() * 64 + exports.types.len() * 64,
+        }
+        let mut em = self.pkg_exports
+        em.index_set(idx, ee)
+
+        // 2. PkgHir
+        let mut he = self.pkg_hirs.index_get(idx)
+        let hir_unchanged = he.meta.value_digest == hir_digest
+        let prev_hir_rev = he.meta.revision
+        let err_cnt = hir.error_count()
+        let approx_hir = 1024 + hir.exprs.len() * 32 + hir.stmts.len() * 32 + hir.funcs.len() * 96
+        if he.has_hir { he.hir.destroy() }
+        he.meta.destroy()
+        he.has_hir = true
+        he.hir = hir
+        he.error_count = err_cnt
+        he.meta = QueryMeta {
+            revision: if hir_unchanged && prev_hir_rev != 0 { prev_hir_rev } else { rev },
+            verified_at: rev,
+            value_digest: hir_digest,
+            deps: query_clone_deps(deps),
+            last_access: tick,
+            approx_bytes: approx_hir,
+        }
+        let mut hm = self.pkg_hirs
+        hm.index_set(idx, he)
+
+        // 3. PkgArtifact (if emitted)
+        if has_artifact {
+            let mut ae = self.pkg_artifacts.index_get(idx)
+            let art_unchanged = ae.has_artifact && ae.cbpir_digest == cbpir_digest
+            let prev_art_rev = ae.meta.revision
+            let approx_art = cbpir_bytes.len() + cgus.len() * 48 + 256
+            if ae.has_artifact { ae.cbpir_bytes.drop() }
+            ae.cgu_handles.destroy()
+            ae.meta.destroy()
+            ae.has_artifact = true
+            ae.cbpir_bytes = cbpir_bytes
+            ae.cbpir_digest = cbpir_digest
+            ae.cgu_handles = cgus
+            ae.meta = QueryMeta {
+                revision: if art_unchanged && prev_art_rev != 0 { prev_art_rev } else { rev },
+                verified_at: rev,
+                value_digest: cbpir_digest,
+                deps: deps,
+                last_access: tick,
+                approx_bytes: approx_art,
+            }
+            let mut am = self.pkg_artifacts
+            am.index_set(idx, ae)
+        } else {
+            deps.destroy()
+            cgus.destroy()
+        }
+        return exp_unchanged
+    }
+
+    pub fn install_hydrated_pkg(self, pkg_id: u32, exports: PkgExports, hir_digest: u64,
+                                cbpir_bytes: DomainBytes, cbpir_digest: u64,
+                                cgus: DomainVec[CguObjectHandle], deps: DomainVec[QueryDep]) -> void {
+        let idx = qdb_i64(pkg_id)
+        let rev = self.revision()
+        let tick = self.next_access_tick()
+
+        // Hydrate PkgExports (ZERO parse!)
+        let mut ee = self.pkg_exports.index_get(idx)
+        if ee.has_exports { ee.exports.destroy() }
+        ee.meta.destroy()
+        ee.has_exports = true
+        ee.exports = exports
+        ee.meta = QueryMeta {
+            revision: rev,
+            verified_at: rev,
+            value_digest: exports.exports_digest,
+            deps: query_clone_deps(deps),
+            last_access: tick,
+            approx_bytes: 512 + exports.funcs.len() * 64 + exports.types.len() * 64,
+        }
+        let mut em = self.pkg_exports
+        em.index_set(idx, ee)
+
+        // Hydrate PkgHir metadata (keeps `has_hir = false` until body is actually needed; deps verified GREEN!)
+        let mut he = self.pkg_hirs.index_get(idx)
+        if he.has_hir { he.hir.destroy() }
+        he.meta.destroy()
+        he.has_hir = false
+        he.error_count = 0
+        he.meta = QueryMeta {
+            revision: rev,
+            verified_at: rev,
+            value_digest: hir_digest,
+            deps: query_clone_deps(deps),
+            last_access: tick,
+            approx_bytes: 0,
+        }
+        let mut hm = self.pkg_hirs
+        hm.index_set(idx, he)
+
+        // Hydrate PkgArtifact (CBPIR v1 bytes + CGU object handles)
+        let mut ae = self.pkg_artifacts.index_get(idx)
+        if ae.has_artifact { ae.cbpir_bytes.drop() }
+        ae.cgu_handles.destroy()
+        ae.meta.destroy()
+        ae.has_artifact = true
+        ae.cbpir_bytes = cbpir_bytes
+        ae.cbpir_digest = cbpir_digest
+        ae.cgu_handles = cgus
+        ae.meta = QueryMeta {
+            revision: rev,
+            verified_at: rev,
+            value_digest: cbpir_digest,
+            deps: deps,
+            last_access: tick,
+            approx_bytes: cbpir_bytes.len() + cgus.len() * 48 + 256,
+        }
+        let mut am = self.pkg_artifacts
+        am.index_set(idx, ae)
+        self.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0)
+    }
+
+    // ── Bounded LRU / RSS-Friendly Eviction ───────────────────────────────────
+
+    pub fn estimated_memory_bytes(self) -> i64 {
+        let mut total: i64 = 0
+        let mut i: i64 = 0
+        while i < self.asts.len() {
+            let e = self.asts.index_get(i)
+            if e.has_arena { total += e.meta.approx_bytes }
+            i += 1
+        }
+        i = 0
+        while i < self.pkg_hirs.len() {
+            let e = self.pkg_hirs.index_get(i)
+            if e.has_hir { total += e.meta.approx_bytes }
+            i += 1
+        }
+        i = 0
+        while i < self.pkg_artifacts.len() {
+            let e = self.pkg_artifacts.index_get(i)
+            if e.has_artifact { total += e.meta.approx_bytes }
+            i += 1
+        }
+        return total
+    }
+
+    pub fn live_ast_count(self) -> i64 {
+        let mut n: i64 = 0
+        let mut i: i64 = 0
+        while i < self.asts.len() {
+            if self.asts.index_get(i).has_arena { n += 1 }
+            i += 1
+        }
+        return n
+    }
+
+    pub fn live_hir_count(self) -> i64 {
+        let mut n: i64 = 0
+        let mut i: i64 = 0
+        while i < self.pkg_hirs.len() {
+            if self.pkg_hirs.index_get(i).has_hir { n += 1 }
+            i += 1
+        }
+        return n
+    }
+
+    pub fn live_artifact_count(self) -> i64 {
+        let mut n: i64 = 0
+        let mut i: i64 = 0
+        while i < self.pkg_artifacts.len() {
+            if self.pkg_artifacts.index_get(i).has_artifact { n += 1 }
+            i += 1
+        }
+        return n
+    }
+
+    fn evict_oldest_ast(self) -> bool {
+        let mut best: i64 = -1
+        let mut best_tick: u64 = 18446744073709551615
+        let mut i: i64 = 0
+        while i < self.asts.len() {
+            let e = self.asts.index_get(i)
+            if e.has_arena && e.meta.last_access < best_tick {
+                best_tick = e.meta.last_access
+                best = i
+            }
+            i += 1
+        }
+        if best < 0 { return false }
+        let mut e = self.asts.index_get(best)
+        e.arena.destroy()
+        e.has_arena = false
+        e.meta.approx_bytes = 0
+        let mut am = self.asts
+        am.index_set(best, e)
+        self.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+        return true
+    }
+
+    fn evict_oldest_hir(self) -> bool {
+        let mut best: i64 = -1
+        let mut best_tick: u64 = 18446744073709551615
+        let mut i: i64 = 0
+        while i < self.pkg_hirs.len() {
+            let e = self.pkg_hirs.index_get(i)
+            if e.has_hir && e.meta.last_access < best_tick {
+                best_tick = e.meta.last_access
+                best = i
+            }
+            i += 1
+        }
+        if best < 0 { return false }
+        let mut e = self.pkg_hirs.index_get(best)
+        e.hir.destroy()
+        e.has_hir = false
+        e.meta.approx_bytes = 0
+        let mut hm = self.pkg_hirs
+        hm.index_set(best, e)
+        self.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+        return true
+    }
+
+    fn evict_oldest_artifact(self) -> bool {
+        let mut best: i64 = -1
+        let mut best_tick: u64 = 18446744073709551615
+        let mut i: i64 = 0
+        while i < self.pkg_artifacts.len() {
+            let e = self.pkg_artifacts.index_get(i)
+            if e.has_artifact && e.meta.last_access < best_tick {
+                best_tick = e.meta.last_access
+                best = i
+            }
+            i += 1
+        }
+        if best < 0 { return false }
+        let mut e = self.pkg_artifacts.index_get(best)
+        e.cbpir_bytes.drop()
+        e.has_artifact = false
+        e.meta.approx_bytes = 0
+        let mut am = self.pkg_artifacts
+        am.index_set(best, e)
+        self.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+        return true
+    }
+
+    pub fn evict_lru_if_needed(self) -> void {
+        let cfg = self.config()
+        while cfg.max_ast_entries > 0 && self.live_ast_count() > cfg.max_ast_entries {
+            if !self.evict_oldest_ast() { break }
+        }
+        while cfg.max_hir_entries > 0 && self.live_hir_count() > cfg.max_hir_entries {
+            if !self.evict_oldest_hir() { break }
+        }
+        while cfg.max_artifact_entries > 0 && self.live_artifact_count() > cfg.max_artifact_entries {
+            if !self.evict_oldest_artifact() { break }
+        }
+        while cfg.max_memory_bytes > 0 && self.estimated_memory_bytes() > cfg.max_memory_bytes {
+            if self.evict_oldest_hir() { continue }
+            if self.evict_oldest_ast() { continue }
+            if self.evict_oldest_artifact() { continue }
+            break
+        }
+    }
+}
