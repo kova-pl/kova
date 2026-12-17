@@ -4,12 +4,13 @@
 package stage1.pir.pir_borrow
 
 import pir_borrow_body
-import pir_model.{PirReadPools, PirError}
+import pir_model.{PirReadPools, PirError, PirPod}
+import pir_semantic.{pir_relay_parameters}
 import pir_verify_scc.{PirEffectContract, pir_symbol}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
 import std.text.{starts_with}
-import stage1.storage.map.{DomainSet}
+import stage1.storage.map.{DomainSet, DomainMap}
 import pir_borrow.{PirBorrowNode}
 import std.mem.{ArenaMgr, ByteSize}
 
@@ -176,17 +177,53 @@ fn pb_balanced_pin(body: BorrowBody) -> Result[bool, PirError] {
     return Ok(pins == 1 && releases == 1)
 }
 
+// An adapter can inherit the exact same argument slots only for a
+// single, direct call with each formal in order. Extra work, including
+// argument evaluation, cleanup or an indirect call, is not transparent.
+fn pb_pin_target(pools: PirReadPools, pod: PirPod, body: BorrowBody,
+                 candidates: DomainMap[String, String], symbol: String) -> Result[String, PirError] {
+    if try pb_balanced_pin(body) { return Ok(symbol) }
+    let block = body.blocks.index_get(0)
+    if block.tail >= 0 || block.instructions.len() != 1 || !block.cleanups.is_empty() { return Ok("") }
+    let stmt = body.instructions.index_get(block.instructions.index_get(0))
+    if (stmt.opcode != "RET" && stmt.opcode != "ret" && stmt.opcode != "EXPR" && stmt.opcode != "expr") ||
+        !stmt.cleanups.is_empty() || stmt.operands.len() != 1 || stmt.operands.index_get(0).kind != "expr" { return Ok("") }
+    let call = body.instructions.index_get(stmt.operands.index_get(0).index)
+    if call.opcode != "call" || call.callee == symbol || !call.cleanups.is_empty() { return Ok("") }
+    // Retain the outer map's canonical symbol, never this scratch body's.
+    let Some(target) = candidates.get(call.callee) else { return Ok("") }
+    let names = try pir_relay_parameters(pools, pod)
+    defer names.drop()
+    if names.len() != call.operands.len() { return Ok("") }
+    for i in 0..names.len() {
+        let arg = call.operands.index_get(i)
+        if arg.kind != "expr" { return Ok("") }
+        let value = body.instructions.index_get(arg.index)
+        if value.opcode != "var" || value.operands.len() != 1 || !value.cleanups.is_empty() { return Ok("") }
+        let binding = value.operands.index_get(0)
+        if binding.kind != "binding" || binding.text != names.index_get(i) { return Ok("") }
+    }
+    return Ok(target)
+}
+
 fn pb_collect_pins(pools: PirReadPools, types: i64, contracts: DomainVec[PirEffectContract],
                    pins: DomainVec[PirEffectContract]) -> Result[void, PirError] {
-    let candidates = DomainSet[String].create()
+    let candidates = DomainMap[String, String].new()
     defer candidates.drop()
     for grant in contracts {
         if grant.pinned_root != "" { pins.push(grant) }
-        if grant.pinned_argument >= 0 { let _added = candidates.insert(grant.symbol) }
+        if grant.pinned_argument >= 0 { let _added = candidates.insert(grant.symbol, grant.symbol) }
     }
     if candidates.len() == 0 { return Ok(void) }
     let verified = DomainSet[String].create()
-    defer verified.drop()
+    let callers = DomainMap[String, DomainVec[String]].new()
+    let work = DomainVec[String].new()
+    defer {
+        for pair in callers { pair.value.drop() }
+        callers.drop()
+        work.drop()
+        verified.drop()
+    }
     for pod in pools.pods {
         if pod.insts_len == 0 { continue }
         let symbol = try pir_symbol(pools, pod.symbol_id)
@@ -194,8 +231,23 @@ fn pb_collect_pins(pools: PirReadPools, types: i64, contracts: DomainVec[PirEffe
         if !candidates.contains(symbol) { continue }
         let Some(arena) = ArenaMgr.try_unbounded() else { return Err(PirError.OutOfMemory) }
         defer arena.destroy()
-        let check = with (mem: arena) { pb_balanced_pin(try pb_read_body(pools, pod, types)) }
-        if try check { let _added = verified.insert(symbol) }
+        let check = with (mem: arena) { pb_pin_target(pools, pod, try pb_read_body(pools, pod, types), candidates, symbol) }
+        let target = try check
+        if target == symbol {
+            work.push(symbol)
+        } else if target != "" {
+            let edges = callers.get(target) ?? DomainVec[String].new()
+            edges.push(symbol)
+            let _stored = callers.insert(target, edges)
+        }
+    }
+    // Start only at proven guards. Cyclic forwarding and imported bodies
+    // without a local guard never enter this worklist.
+    while let Some(symbol) = work.pop() {
+        if !verified.insert(symbol) { continue }
+        if let Some(edges) = callers.get(symbol) {
+            for caller in edges { work.push(caller) }
+        }
     }
     for grant in contracts {
         if grant.pinned_argument >= 0 && verified.contains(grant.symbol) { pins.push(grant) }
