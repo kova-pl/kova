@@ -347,15 +347,20 @@ pub enum PirSemanticIssue {
 // The caller supplies policy, never a precomputed SCC result. Recompute effects
 // before testing liveness so a forged effect mask cannot skip a function.
 pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContract]) -> Result[Option[PirSemanticIssue], PirError] {
+    let mut t = if unsafe { keel_env_get("KOVA_PIR_TIMINGS") } == "1" { unsafe { keel_monotonic_now_ns() } } else { 0 }
     pir.mark_lowered()
     let pools = pir.read_pools()
     try pir_verify_relations(pir)
+    t = pb_prof_span(t, "sub_sem_relations")
     let types = try pir.borrow_type_facts()
     try pir_verify_exclusive(pools, types.len(), contracts)
+    t = pb_prof_span(t, "sub_sem_exclusive")
     let pins = DomainVec[PirEffectContract].new()
     defer pins.drop()
     try pb_collect_pins(pools, types.len(), contracts, pins)
+    t = pb_prof_span(t, "sub_sem_pins")
     if let Some(issue) = try pir_verify_scc(pir, contracts) { return Ok(Some(PirSemanticIssue.Effect(issue))) }
+    t = pb_prof_span(t, "sub_sem_scc")
     let mut may_suspend = DomainSet[String].create()
     defer may_suspend.drop()
     try pb_suspend_set(pir, contracts, mut may_suspend)
@@ -383,10 +388,12 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
             suspend_indices.push(i)
         }
     }
+    t = pb_prof_span(t, "sub_sem_relays_loans")
     let task_count = suspend_indices.len()
     if task_count == 0 { return Ok(None) }
     let jobs = pb_verify_job_count()
-    if jobs <= 1 || task_count == 1 {
+    let res: Result[Option[PirSemanticIssue], PirError] = if jobs <= 1 || task_count == 1 {
+        let mut found: Option[PirSemanticIssue] = None
         for idx in suspend_indices {
             let pod = pools.pods.index_get(idx)
             let Some(arena) = ArenaMgr.try_unbounded() else { return Err(PirError.OutOfMemory) }
@@ -397,15 +404,28 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
                 let row = pools.insts.index_get(builtin.to[i64](pod.insts_start) + anchor)
                 let span: Option[PirSpan8] = if row.span_id == PIR_NONE { None }
                     else { pools.spans.get(builtin.to[i64](pod.spans_start) + builtin.to[i64](row.span_id)) }
-                return Ok(Some(PirSemanticIssue.Borrow(PirBorrowIssue { span: span, symbol: try pir_symbol(pools, pod.symbol_id) })))
+                found = Some(PirSemanticIssue.Borrow(PirBorrowIssue { span: span, symbol: try pir_symbol(pools, pod.symbol_id) }))
+                break
             }
         }
-        return Ok(None)
+        Ok(found)
+    } else {
+        pb_verify_suspend_pods_parallel(pir, pools, suspend_indices, types, may_suspend, loans, relays, contracts, pins, jobs)
     }
-    return pb_verify_suspend_pods_parallel(pir, pools, suspend_indices, types, may_suspend, loans, relays, contracts, pins, jobs)
+    let _ = pb_prof_span(t, "sub_sem_borrow_pods")
+    return res
 }
 
 extern "C" fn keel_env_get(name: String) -> String
+extern "C" fn keel_monotonic_now_ns() -> i64
+extern "C" fn keel_eprintln(text: String)
+
+fn pb_prof_span(start: i64, label: String) -> i64 {
+    if start == 0 { return 0 }
+    let stop = unsafe { keel_monotonic_now_ns() }
+    unsafe { keel_eprintln("kova pir timing " + label + " us=" + fmt_i64((stop - start) / 1000)) }
+    return unsafe { keel_monotonic_now_ns() }
+}
 
 struct PbTaskResult {
     status: i64 = 0, // 0=ok, 1=oom, 2=invalid, 3=borrow_issue

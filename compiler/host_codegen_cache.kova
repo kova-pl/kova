@@ -10,7 +10,11 @@ import llvm_ir_lower
 import runtime_abi
 import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
 import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_backend_pass_stamp}
+import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+import std.fmt.{Buf}
 import std.process.{env_get}
 import std.text.{ends_with}
 
@@ -23,7 +27,45 @@ pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: Str
     return hac_cgu_store(layout, key, bytes, Some(debug), false)
 }
 
+fn hcc_runtime_header_stamps(directory: String, names: DomainVec[String], stamps: DomainVec[InputFileStamp]) -> Option[String] {
+    let mut material = Buf.new()
+    defer material.drop()
+    material.append("kova.runtime-header-abi.v1\n")
+    hca_frame(mut material, directory)
+    for name in names {
+        let stamp = hca_file_stamp(host_path_join(directory, name)) catch { return None }
+        stamps.push(stamp)
+        hca_std_stamp(mut material, name, stamp)
+    }
+    return Some(host_frontend_digest(material.finish()))
+}
+
+fn hcc_runtime_header_stamps_match(directory: String, names: DomainVec[String], stamps: DomainVec[InputFileStamp]) -> bool {
+    if names.len() != stamps.len() { return false }
+    for i in 0..names.len() {
+        let current = hca_file_stamp(host_path_join(directory, names.index_get(i))) catch { return false }
+        if !input_stamp_equal(stamps.index_get(i), current) { return false }
+    }
+    return true
+}
+
+fn hcc_runtime_header_hash_dir(directory: String, names: DomainVec[String]) -> Result[String, String] {
+    let fs = try BuildCacheFs.open(directory)
+    defer fs.destroy()
+    let material = DomainBytes.try_with_capacity(names.len() * 96) catch { return Err("cannot allocate runtime ABI buffer") }
+    defer material.drop()
+    for name in names {
+        let bytes = try fs.read_bytes(name, HFC_INPUT_LIMIT)
+        let digest = hca_sha256(bytes)
+        bytes.drop()
+        material.append_str(digest + "  " + name + "\n") catch { return Err("cannot build runtime ABI material") }
+    }
+    if material.is_empty() { return Err("cannot fingerprint empty runtime ABI header tree") }
+    return Ok(hca_sha256(material))
+}
+
 pub fn hcc_runtime_header_abi() -> Result[String, String] {
+    let t0 = if unsafe { keel_env_get("KOVA_PIR_TIMINGS") } == "1" { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let configured = unsafe { keel_env_get("RUNTIME_HEADER_ABI_SHA256") }
     if configured != "" {
         if !build_digest_valid(configured) { return Err("invalid RUNTIME_HEADER_ABI_SHA256") }
@@ -37,17 +79,63 @@ pub fn hcc_runtime_header_abi() -> Result[String, String] {
     defer entries.drop()
     try hfc_directory(directory, entries)
     entries.sort_by(|a: HfcDirEntry, b: HfcDirEntry| { return build_less(a.name, b.name) })
-    let material = buf_new()
-    defer { unsafe { keel_buf_free(material) } }
+    let names = DomainVec[String].with_capacity(entries.len())
+    defer names.drop()
     for entry in entries {
-        if ends_with(entry.name, ".h") {
-            let digest = try hfc_file_digest(host_path_join(directory, entry.name))
-            buf_push_str(material, digest + "  " + entry.name + "\n")
+        if ends_with(entry.name, ".h") { names.push(entry.name) }
+    }
+    if names.is_empty() { return Err("cannot fingerprint empty runtime ABI header tree") }
+
+    let mut out = ""
+    let accel = unsafe { keel_env_get("KEEL_NO_CACHE") } != "1" && hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })
+    if accel {
+        let cas_root = build_cas_resolve_root("", hfc_os())
+        if cas_root.path != "" && cas_root.source != "fallback" {
+            let stamps = DomainVec[InputFileStamp].with_capacity(names.len())
+            defer stamps.drop()
+            if let Some(key) = hcc_runtime_header_stamps(directory, names, stamps) {
+                if let Ok(cache_fs) = build_cache_directory(cas_root.path) {
+                    defer cache_fs.destroy()
+                    let slot = build_cache_path("runtime-abi-digests", key) + ".ref"
+                    let saved = cache_fs.read_to_string(slot, 64) catch { "" }
+                    let check = cache_fs.read_to_string(slot + ".check", 64) catch { "" }
+                    if build_digest_valid(saved) && check == sha256_hex(key + saved) {
+                        out = saved
+                    } else {
+                        out = try hcc_runtime_header_hash_dir(directory, names)
+                        if hcc_runtime_header_stamps_match(directory, names, stamps) {
+                            cache_fs.mkdir_all(hfc_dirname(slot)) catch {}
+                            cache_fs.write_atomic(slot + ".check", sha256_hex(key + out)) catch {}
+                            cache_fs.write_atomic(slot, out) catch {}
+                        }
+                    }
+                }
+            }
         }
     }
-    let headers = buf_as_str(material)
-    if headers == "" { return Err("cannot fingerprint empty runtime ABI header tree") }
-    return Ok(host_content_sha256(headers))
+    if out == "" {
+        out = try hcc_runtime_header_hash_dir(directory, names)
+    }
+    if t0 != 0 {
+        let dt = (unsafe { keel_monotonic_now_ns() } - t0) / 1000
+        unsafe { keel_eprintln("kova pir timing sub_hcc_runtime_abi us=" + i64_text(dt)) }
+    }
+    return Ok(out)
+}
+
+fn hcc_scoped_runtime_header_abi(frontend: Option[HfcScope]) -> Result[String, String] {
+    if unsafe { keel_env_get("RUNTIME_HEADER_ABI_SHA256") } != "" {
+        return hcc_runtime_header_abi()
+    }
+    let Some(scope) = frontend else { return hcc_runtime_header_abi() }
+    let digests = scope.runtime_abi
+    if let Some(digest) = digests.get(0) {
+        return Ok(digest.to_str() catch { return Err("cannot read retained runtime ABI digest") })
+    }
+    let digest = try hcc_runtime_header_abi()
+    let retained = DomainBytes.owned_from_str(digest) catch { return Err("cannot retain runtime ABI digest") }
+    digests.push(retained)
+    return Ok(digest)
 }
 
 fn hcc_configure(frontend: Option[HfcScope], options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
@@ -57,7 +145,7 @@ fn hcc_configure(frontend: Option[HfcScope], options: LilBackendOptions, target:
     }
     let override = options.global_cache_dir
     let compiler = hfc_scoped_compiler_digest(frontend, override) catch { return LilCacheConfig {} }
-    let runtime_abi = hcc_runtime_header_abi() catch { return LilCacheConfig {} }
+    let runtime_abi = hcc_scoped_runtime_header_abi(frontend) catch { return LilCacheConfig {} }
     let root = hac_cgu_cache_root(true, compiler, override)
     let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
     let debug = if options.opt_level == 0 && target.kind == 1 && unsafe { keel_rt_host_os() } == "linux" {

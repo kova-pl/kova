@@ -36,6 +36,7 @@ struct HfcScope {
     services: HostFrontendServices,
     session: DomainVec[HfcSession],
     compiler_digest: DomainVec[DomainBytes],
+    runtime_abi: DomainVec[DomainBytes],
 }
 
 // Bind only the operations needed by this request. Captures belong to the
@@ -66,12 +67,19 @@ fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
 pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn(HfcScope) -> T) -> T {
     let sessions = DomainVec[HfcSession].new()
     let compiler_digest = DomainVec[DomainBytes].new()
+    let runtime_abi = DomainVec[DomainBytes].new()
     defer sessions.drop()
     defer {
         for digest in compiler_digest { digest.drop() }
         compiler_digest.drop()
     }
-    let scope = HfcScope { services: services, session: sessions, compiler_digest: compiler_digest }
+    defer {
+        for digest in runtime_abi { digest.drop() }
+        runtime_abi.drop()
+    }
+    let scope = HfcScope {
+        services: services, session: sessions, compiler_digest: compiler_digest, runtime_abi: runtime_abi,
+    }
     defer host_frontend_end(Some(scope))
     return body(scope)
 }
@@ -124,8 +132,16 @@ fn hfc_cached_compiler_digest(frontend: Option[HfcScope]) -> Result[String, Stri
 }
 
 fn hfc_scoped_compiler_digest(frontend: Option[HfcScope], override: String) -> Result[String, String] {
+    let t0 = if unsafe { keel_env_get("KOVA_PIR_TIMINGS") } == "1" { unsafe { keel_monotonic_now_ns() } } else { 0 }
     if unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" { return Err("compiler cache disabled") }
-    let Some(scope) = frontend else { return hfc_shared_compiler_digest(override) }
+    let Some(scope) = frontend else {
+        let res = hfc_shared_compiler_digest(override)
+        if t0 != 0 {
+            let dt = (unsafe { keel_monotonic_now_ns() } - t0) / 1000
+            unsafe { keel_eprintln("kova pir timing sub_hfc_compiler_digest_unscoped us=" + i64_text(dt)) }
+        }
+        return res
+    }
     let digests = scope.compiler_digest
     if let Some(digest) = digests.get(0) {
         return Ok(digest.to_str() catch { return Err("cannot read retained compiler digest") })
@@ -134,6 +150,10 @@ fn hfc_scoped_compiler_digest(frontend: Option[HfcScope], override: String) -> R
     // A later target may run under a different temporary compiler arena.
     let retained = DomainBytes.owned_from_str(digest) catch { return Err("cannot retain compiler digest") }
     digests.push(retained)
+    if t0 != 0 {
+        let dt = (unsafe { keel_monotonic_now_ns() } - t0) / 1000
+        unsafe { keel_eprintln("kova pir timing sub_hfc_compiler_digest us=" + i64_text(dt)) }
+    }
     return Ok(digest)
 }
 
@@ -425,13 +445,23 @@ fn hfc_restore_loaded(session: HfcSession, entry: HfcEntry) {
 
 fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcScope,
                     restore_build: bool, exact_sources: bool) -> Result[HfcSession, String] {
+    let prof = unsafe { keel_env_get("KOVA_PIR_TIMINGS") } == "1"
+    let t_open = if prof { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let services = scope.services
     let cache_root = build_cas_global_root(scope.cache_override, hfc_os())
     let fs = try build_cache_directory(cache_root)
-    let interface_cas = ProjectionCas.open(cache_root, 0, 0) catch error {
-        fs.destroy()
-        return Err(error)
+    let pir_snapshot = !restore_build && exact_sources
+    let interface_cas: Option[ProjectionCas] = if pir_snapshot {
+        None
+    } else {
+        let cas = ProjectionCas.open(cache_root, 0, 0) catch error {
+            fs.destroy()
+            return Err(error)
+        }
+        Some(cas)
     }
+    let t_cas = if prof { unsafe { keel_monotonic_now_ns() } } else { 0 }
+    if prof { unsafe { keel_eprintln("kova pir timing sub_hfc_open_cas us=" + i64_text((t_cas - t_open) / 1000)) } }
     host_cache_gc_queue(scope.gc_queue, cache_root)
     let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
     let comptime_frame = dev_mode == "lean-disk" || dev_mode == "canary"
@@ -441,7 +471,6 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         if let Ok(directory) = build_cache_directory(hfc_join(local, "input-digests-v1")) { Some(directory) }
         else { None }
     } else { None }
-    let pir_snapshot = !restore_build && exact_sources
     let inputs = HfcInputs {
         pir_snapshot: pir_snapshot, deferred_sources: DomainMap[String, HnoFile].new(),
         local_artifacts: if pir_snapshot && local != "" { hfc_canonical(local) } else { "" },
@@ -452,7 +481,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         snapshot: HcaInputSnapshot.create(accelerated), memo: memo,
     }
     let mut session = HfcSession {
-        project: project, services: services, fs: fs, interface_cas: Some(interface_cas), local: local,
+        project: project, services: services, fs: fs, interface_cas: interface_cas, local: local,
         cache_root: cache_root, comptime_frame: comptime_frame,
         state_key: "", key: "", inputs: inputs, source_digests: DomainMap[String, String].new(),
         base: None, pending: DomainVec[HfcPackage].new(), loaded: DomainVec[String].new(), patches: DomainVec[HfcPatch].new(),
@@ -466,22 +495,33 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
     let compiler = try hfc_cached_compiler_digest(Some(scope))
+    let t_in0 = if prof { unsafe { keel_monotonic_now_ns() } } else { 0 }
     let dependencies = try hfc_inputs_read(inputs, fs, root, cache_root, services, project)
-    let mut cache_options = options_key
-    if comptime_frame { cache_options = cache_options + "\ncomptime_frame=v1" }
-    if pipeline_dev_pass_keys(dev_mode) {
-        let option_id = builtin.bitcast[i64](lkp_hash_shard(options_key))
-        let deps_id = builtin.bitcast[i64](lkp_hash_shard(dependencies))
-        cache_options = cache_options + f"\npass_stamp={pipeline_frontend_pass_stamp(option_id, deps_id)}"
-        hfc_debug("frontend pass fingerprint active")
+    if prof {
+        let t_in1 = unsafe { keel_monotonic_now_ns() }
+        unsafe { keel_eprintln("kova pir timing sub_hfc_inputs_read us=" + i64_text((t_in1 - t_in0) / 1000)) }
     }
-    // Reuse only entries produced by a full load when a caller needs the
-    // exact source closure. Patch entries carry the previous loaded IDs.
-    if exact_sources { cache_options = cache_options + "\nexact_sources=1" }
-    session.state_key = cacheable_environment_fingerprint("frontend", [compiler, cache_options, dependencies])
-    session.key = hfc_entry_key(session.state_key, inputs.files)
-    for file in inputs.files { let _ = session.source_digests.insert(file.id, file.digest) }
-    for file in inputs.dependencies { let _ = session.source_digests.insert(file.id, file.digest) }
+    if !pir_snapshot {
+        let mut cache_options = options_key
+        if comptime_frame { cache_options = cache_options + "\ncomptime_frame=v1" }
+        if pipeline_dev_pass_keys(dev_mode) {
+            let option_id = builtin.bitcast[i64](lkp_hash_shard(options_key))
+            let deps_id = builtin.bitcast[i64](lkp_hash_shard(dependencies))
+            cache_options = cache_options + f"\npass_stamp={pipeline_frontend_pass_stamp(option_id, deps_id)}"
+            hfc_debug("frontend pass fingerprint active")
+        }
+        // Reuse only entries produced by a full load when a caller needs the
+        // exact source closure. Patch entries carry the previous loaded IDs.
+        if exact_sources { cache_options = cache_options + "\nexact_sources=1" }
+        session.state_key = cacheable_environment_fingerprint("frontend", [compiler, cache_options, dependencies])
+        session.key = hfc_entry_key(session.state_key, inputs.files)
+    }
+    for file in inputs.files {
+        if !pir_snapshot || file.digest != "" { let _ = session.source_digests.insert(file.id, file.digest) }
+    }
+    for file in inputs.dependencies {
+        if !pir_snapshot || file.digest != "" { let _ = session.source_digests.insert(file.id, file.digest) }
+    }
 
     if !restore_build {
         success = true

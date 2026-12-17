@@ -12,7 +12,9 @@ import std.fmt.{fmt_i64}
 import std.text.{starts_with}
 import stage1.storage.map.{DomainSet, DomainMap}
 import pir_borrow.{PirBorrowNode}
+import std.alloc.{Layout, SystemAllocator}
 import std.mem.{ArenaMgr, ByteSize}
+import std.task.native.{WorkerScope, native_workers, work_next}
 
 fn exclusive_parent(body: BorrowBody, id: i64, position: i64) -> Result[i64, PirError] {
     let mut parent = -1
@@ -111,6 +113,46 @@ fn exclusive_body(body: BorrowBody, rows: DomainVec[PirEffectContract]) -> Resul
     return Ok(void)
 }
 
+struct ExVerifyJob {
+    results_addr: i64,
+    pools: PirReadPools,
+    types: i64,
+    pod_indices: DomainVec[i64],
+    pod_rows: DomainVec[DomainVec[PirEffectContract]],
+}
+
+@allow(W1210, reason: "Per-pod exclusive verification arena retires after each pod")
+fn ex_run_worker(arg: *mut void) {
+    let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+    let job = unsafe { ptr_load[ExVerifyJob](scope.context, 0) }
+    let next = work_next()
+    let stride = sizeof[i64]()
+    while true {
+        let idx = unsafe { next(scope.queue) }
+        if idx < 0 { break }
+        let pod = job.pools.pods.index_get(job.pod_indices.index_get(idx))
+        let rows = job.pod_rows.index_get(idx)
+        let mut status: i64 = 0
+        if let Some(arena) = ArenaMgr.try_unbounded() {
+            let verified: Result[void, PirError] = with (mem: arena) {
+                match pb_read_body(job.pools, pod, job.types) {
+                    Ok(body) => exclusive_body(body, rows),
+                    Err(err) => Err(err),
+                }
+            }
+            match verified {
+                Ok(_) => { status = 0 },
+                Err(PirError.OutOfMemory) => { status = 1 },
+                Err(_) => { status = 2 },
+            }
+            arena.destroy()
+        } else {
+            status = 1
+        }
+        unsafe { ptr_store[i64](job.results_addr + idx * stride, 0, status) }
+    }
+}
+
 fn pir_verify_exclusive(pools: PirReadPools, types: i64, contracts: DomainVec[PirEffectContract]) -> Result[void, PirError] {
     let writes = DomainVec[PirEffectContract].new()
     defer writes.drop()
@@ -129,16 +171,71 @@ fn pir_verify_exclusive(pools: PirReadPools, types: i64, contracts: DomainVec[Pi
         writes.push(grant)
     }
     if writes.len() == 0 { return Ok(void) }
-    for pod in pools.pods {
+
+    let by_symbol = DomainMap[String, DomainVec[PirEffectContract]].new()
+    defer {
+        for pair in by_symbol { pair.value.drop() }
+        by_symbol.drop()
+    }
+    for grant in writes {
+        if let Some(rows) = by_symbol.get(grant.symbol) {
+            rows.push(grant)
+        } else {
+            let rows = DomainVec[PirEffectContract].new()
+            rows.push(grant)
+            let _stored = by_symbol.insert(grant.symbol, rows)
+        }
+    }
+
+    let pod_indices = DomainVec[i64].new()
+    let pod_rows = DomainVec[DomainVec[PirEffectContract]].new()
+    defer { pod_indices.drop(); pod_rows.drop() }
+    for i in 0..pools.pods.len() {
+        let pod = pools.pods.index_get(i)
         let name = try pir_symbol(pools, pod.symbol_id)
-        let rows = DomainVec[PirEffectContract].new()
-        defer rows.drop()
-        for grant in writes { if grant.symbol == name { rows.push(grant) } }
-        if rows.len() == 0 { continue }
-        let Some(arena) = ArenaMgr.try_unbounded() else { return Err(PirError.OutOfMemory) }
-        defer arena.destroy()
-        let verified = with (mem: arena) { exclusive_body(try pb_read_body(pools, pod, types), rows) }
-        try verified
+        if let Some(rows) = by_symbol.get(name) {
+            pod_indices.push(i)
+            pod_rows.push(rows)
+        }
+    }
+    let count = pod_indices.len()
+    if count == 0 { return Ok(void) }
+    let jobs = pb_verify_job_count()
+    if jobs <= 1 || count == 1 {
+        for idx in 0..count {
+            let pod = pools.pods.index_get(pod_indices.index_get(idx))
+            let rows = pod_rows.index_get(idx)
+            let Some(arena) = ArenaMgr.try_unbounded() else { return Err(PirError.OutOfMemory) }
+            defer arena.destroy()
+            let verified = with (mem: arena) { exclusive_body(try pb_read_body(pools, pod, types), rows) }
+            try verified
+        }
+        return Ok(void)
+    }
+
+    let stride = sizeof[i64]()
+    let Some(bytes) = count.checked_mul(stride) else { return Err(PirError.OutOfMemory) }
+    let mut allocator = SystemAllocator.create()
+    let results_layout = Layout { size: bytes, align: alignof[i64]() }
+    let results_addr = allocator.alloc(results_layout) catch { return Err(PirError.OutOfMemory) }
+    defer allocator.free(results_addr, results_layout)
+
+    let job_layout = Layout { size: sizeof[ExVerifyJob](), align: alignof[ExVerifyJob]() }
+    let job_addr = allocator.alloc(job_layout) catch { return Err(PirError.OutOfMemory) }
+    defer allocator.free(job_addr, job_layout)
+    let job = ExVerifyJob {
+        results_addr: results_addr, pools: pools, types: types,
+        pod_indices: pod_indices, pod_rows: pod_rows,
+    }
+    unsafe { ptr_store[ExVerifyJob](job_addr, 0, job) }
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| { ex_run_worker(arg) }
+    let run = native_workers()
+    if !(unsafe { run(count, jobs, job_addr, entry) }) { return Err(PirError.OutOfMemory) }
+
+    for idx in 0..count {
+        let status = unsafe { ptr_load[i64](results_addr + idx * stride, 0) }
+        if status == 1 { return Err(PirError.OutOfMemory) }
+        if status == 2 { return Err(PirError.InvalidRecord) }
     }
     return Ok(void)
 }
