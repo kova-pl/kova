@@ -70,10 +70,15 @@ import llvm_kir_module
 import llvm_lower_types
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
 import stage1.pir.pir_model.{PirDigest, PirError, PirModule, PirReadPools, pir_digest_eq}
-import stage1.pir.lkp_to_pir.{PirBuildMode}
+import stage1.pir.lkp_to_pir.{
+    PirBuildMode, PirVerification, lkp_pir_cache_encode, lkp_pir_cache_decode,
+    lkp_pir_restore_cached, lkp_pir_splice_patch,
+}
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode_readers, kpir_encode_reader_index}
-import stage1.pir.pir_verify_scc.{pir_symbol}
+import stage1.pir.pir_verify_scc.{PirEffectContract, pir_symbol}
 import stage1.pir.kpir_incremental.{kpir_declaration_name, kpir_invalidate, kpir_invalidate_reader_index}
+import opt.cacheable_env_key.{cacheable_environment_fingerprint}
+import stage1.storage.text.{domain_split}
 import std.fmt.{fmt_hex_lower}
 import std.crypto.{blake3_hex}
 import kir_lines
@@ -365,6 +370,11 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         }
     }
     if patching && (error_count(st.report_scope) != 0 || (!check_succeeded && str_eq(kir, ""))) {
+        // In PIR capture mode, let the PIR frontend driver retire the scratch
+        // arena and fall back cleanly to a full build.
+        if opts.capture_pir.is_some() {
+            return FrontCompileResult { success: false, kir: "" }
+        }
         // Patch-mode metadata can omit imports that the full program needs.
         // Discard the patch attempt (including its diagnostics), disable patch
         // mode, and retry from the original entry before reporting anything.
@@ -969,17 +979,148 @@ fn stage1_detach_program(request_scope: RequestScope, pir: PirModule, declaratio
     })
 }
 
+fn stage1_pir_package_soundness(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
+                                eval_scope: EvalScope,
+                                pkg_effects: DomainMap[String, String],
+                                pkg_domain_unsafe: DomainMap[String, bool]) {
+    let rows_by_pkg = DomainMap[String, DomainVec[String]].new()
+    defer {
+        for pair in rows_by_pkg { pair.value.drop() }
+        rows_by_pkg.drop()
+    }
+    let has_relay_activity = !escape_summary_of(frame_scope).read_inputs.is_empty() ||
+        !escape_summary_of(frame_scope).read_drains.is_empty() ||
+        !escape_summary_of(frame_scope).read_requests.is_empty()
+    let has_pending_arena = ivec_len(escape_summary_of(frame_scope).pending_arena_escapes) != 0
+    for m in 0..svec_len(source_snapshot_of(input_scope).module_packages) {
+        let pkg = svec_get(source_snapshot_of(input_scope).module_packages, m)
+        if !pkg_domain_unsafe.contains(pkg) {
+            let _ = pkg_domain_unsafe.insert(pkg, has_relay_activity || has_pending_arena)
+        }
+    }
+    let fn_count = svec_len(decl_table_of(decl_scope).fn_names)
+    let bytes_evidence = escape_summary_of(frame_scope).bytes_return_evidence
+    for id in 0..fn_count {
+        let pos = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        if pos < 0 { continue }
+        let owner = token_package(source_snapshot_of(input_scope), pos)
+        if owner < 0 { continue }
+        let pkg = svec_get(source_snapshot_of(input_scope).module_packages, owner)
+        let name = svec_get(decl_table_of(decl_scope).fn_names, id)
+        if str_starts_with(name, "$closure.") { continue }
+        let flags = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+        let node = ivec_get(effect_graph_of(frame_scope).fn_effect_nodes, id)
+        let mask = if node > 0 { st_effect_nodes(frame_scope).index_get(node - 1).mask } else { 0 }
+        let row = name + ":" + i64_text(flags) + ":" + i64_text(mask)
+        if let Some(list) = rows_by_pkg.get(pkg) {
+            list.push(row)
+        } else {
+            let list = DomainVec[String].new()
+            list.push(row)
+            let _ = rows_by_pkg.insert(pkg, list)
+        }
+        let mut unsafe_pkg = pkg_domain_unsafe.get(pkg) ?? false
+        if !unsafe_pkg {
+            if escape_summary_of(frame_scope).domains.functions.contains(id) { unsafe_pkg = true }
+            else if id < ivec_len(bytes_evidence) && ivec_get(bytes_evidence, id) > 0 { unsafe_pkg = true }
+            else if st_thread_local_pins(eval_scope).contains(id) { unsafe_pkg = true }
+            else if node > 0 {
+                let en = st_effect_nodes(frame_scope).index_get(node - 1)
+                if en.exclusive_roots.is_some() || en.exclusive_writes.is_some() || en.loan_depth > 0 {
+                    unsafe_pkg = true
+                }
+            }
+            if unsafe_pkg { let _ = pkg_domain_unsafe.insert(pkg, true) }
+        }
+    }
+    for pair in rows_by_pkg {
+        let list = pair.value
+        list.sort_by(|a: String, b: String| { return build_less(a, b) })
+        let material = buf_new()
+        defer { unsafe { keel_buf_free(material) } }
+        for item in list {
+            buf_push_str(material, item)
+            buf_push_byte(material, 10)
+        }
+        let _ = pkg_effects.insert(pair.key, host_frontend_digest(buf_as_str(material)))
+    }
+}
+
+fn stage1_pir_forms_text(forms: DomainVec[String]) -> String {
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    for line in forms {
+        buf_push_str(out, line)
+        buf_push_byte(out, 10)
+    }
+    return buf_as_str(out)
+}
+
+fn stage1_pir_push_lines(text: String, out: DomainVec[String]) {
+    let lines = domain_split(text, "\n")
+    defer lines.drop()
+    let mut n = lines.len()
+    if n > 0 && lines.index_get(n - 1) == "" { n -= 1 }
+    for i in 0..n { out.push(copy_string(lines.index_get(i))) }
+}
+
+fn stage1_pir_views(decl_scope: DeclScope) -> DomainVec[String] {
+    let views = DomainVec[String].new()
+    let begin = first_aggregate_type()
+    for slot in 0..ivec_len(aggregate_table(type_store_of(decl_scope))) {
+        let ty = begin + slot
+        if is_view_struct(decl_scope, ty) { views.push(aggregate_name(decl_scope, ty)) }
+    }
+    return views
+}
+
+fn stage1_pir_is_patchable(input_scope: InputScope, decl_scope: DeclScope) -> bool {
+    let mut ti: i64 = 0
+    while ti < ivec_len(impl_index_of(decl_scope).trait_implementations) {
+        let impl_entry = ivec_get(impl_index_of(decl_scope).trait_implementations, ti)
+        if ivec_get(impl_entry, 5) != 0 { return false }
+        ti += 1
+    }
+    return ivec_len(impl_index_of(decl_scope).imported_impls) == 0 &&
+        lazy_import_count(input_scope) == 0 &&
+        ivec_get(import_table_of(input_scope).qualified_packages, 1) == 0
+}
+
 fn stage1_capture_program(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String], input: String,
-                          replay: Option[DomainBytes]) -> Result[Stage1VerifiedProgram, String] {
+                          replay: Option[DomainBytes], store_frontend: Option[HfcScope]) -> Result[Stage1VerifiedProgram, String] {
     return lkp_with_frontend_body_source[Stage1VerifiedProgram]("", Some(forms), st_hir_frontend_bodies(request_scope),
         |source: LkpBodySource| -> Result[Stage1VerifiedProgram, String] {
             let pir = try stage1_build_pir_source(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, source, input, None, PirBuildMode.Publishable, replay)
             let declarations = source.declarations()
-            if (build_plan_of(request_scope).emit_cgu_sources != 0) {
-                let _manifest = bmeta_cache_manifest(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, 0, false, Some(declarations.cgu_contracts))
+            let want_store = store_frontend.is_some()
+            let mut manifest_ok: i64 = 0
+            if (build_plan_of(request_scope).emit_cgu_sources != 0) || want_store {
+                manifest_ok = bmeta_cache_manifest(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, 0, want_store, Some(declarations.cgu_contracts))
             }
             let snapshot = stage1_detach_program(request_scope, pir, declarations, forms)
             let owned = snapshot catch message { pir.destroy(); return Err(message) }
+            if want_store && manifest_ok != 0 && error_count(report_scope) == 0 &&
+                svec_len(diagnostic_bag_of(report_scope).diagnostic_strings) == 0 {
+                let mut store_clk = pir_profile_start()
+                if let Ok(pir_bytes) = lkp_pir_cache_encode(owned.pir) {
+                    defer pir_bytes.drop()
+                    store_clk = pir_profile_span(store_clk, "sub_store_kprc")
+                    let views = stage1_pir_views(decl_scope)
+                    let contracts = stage1_pir_contracts(input_scope, decl_scope, frame_scope, request_scope)
+                    let pkg_effects = DomainMap[String, String].new()
+                    let pkg_domain_unsafe = DomainMap[String, bool].new()
+                    defer { views.drop(); contracts.drop(); pkg_effects.drop(); pkg_domain_unsafe.drop() }
+                    stage1_pir_package_soundness(input_scope, decl_scope, frame_scope, eval_scope, pkg_effects, pkg_domain_unsafe)
+                    store_clk = pir_profile_span(store_clk, "sub_store_soundness")
+                    let patchable = stage1_pir_is_patchable(input_scope, decl_scope)
+                    let shadowed = frontend_shadowed_builtins(decl_scope)
+                    let forms_text = stage1_pir_forms_text(forms)
+                    let _stored = host_frontend_store_pir(store_frontend, owned.declarations, pir_bytes, forms_text,
+                        views, contracts, owned.digests, patchable, owned.thread_local, shadowed,
+                        pkg_effects, pkg_domain_unsafe)
+                    let _ = pir_profile_span(store_clk, "sub_store_kprf")
+                }
+            }
             return Ok(owned)
         })
 }
@@ -1047,13 +1188,224 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec
 fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: bool, timings: i64,
                        target: ArenaMgr, todos: DomainVec[TestTodoCase], llvm_forms: Option[DomainVec[String]],
                        replay: Option[DomainBytes]) -> Option[Stage1VerifiedProgram] {
+    return stage1_pir_frontend_with_cache(opts, project, input, testing, timings, target, todos, llvm_forms, replay, 0)
+}
+
+fn stage1_pir_restore_whole_hit(opts: CliOptions, input: String, timings: i64, target: ArenaMgr,
+                                llvm_forms: Option[DomainVec[String]]) -> Option[Stage1VerifiedProgram] {
+    let Some(entry) = host_frontend_pir_base(opts.frontend) else { return None }
+    let snap = lkp_pir_cache_decode(entry.pir_bytes) catch { return None }
+    defer snap.destroy()
+    let base_abi = lkp_project_declarations(entry.abi)
+    defer lkp_free_module(base_abi)
+    let views = DomainSet[String].create()
+    defer views.drop()
+    for v in entry.views { let _ = views.insert(v) }
+    let (pir, verification) = lkp_pir_restore_cached(snap, base_abi, views, entry.contracts) catch { return None }
+    match verification {
+        PirVerification.Published => {},
+        _ => { pir.destroy(); return None },
+    }
+    let trace_memory = (unsafe { keel_env_get("KOVA_STAGE_MEM_TRACE") }) == "1"
+    let program = with (mem: target) {
+        let digests = DomainMap[String, PirDigest].create()
+        for pair in entry.digests { let _ = digests.insert(copy_string(pair.key), pair.value) }
+        if let Some(lines) = llvm_forms { stage1_pir_push_lines(entry.forms, lines) }
+        Stage1VerifiedProgram {
+            pir: pir, declarations: pir_capture_declarations(base_abi),
+            thread_local: entry.thread_local, digests: digests, trace_memory: trace_memory,
+        }
+    }
+    if timings != 0 { ivec_set(timings, 15, 1) }
+    let emit_success_json = opts.json_diagnostics && str_eq(opts.probe, "") && !(opts.timings && opts.timings_json)
+    if emit_success_json {
+        stage1_write_diagnostics(opts, diagnostic_envelope(input, 0, "[]"))
+    }
+    stage_mem_mark(trace_memory, "pir_frontend_released")
+    return Some(program)
+}
+
+fn stage1_pir_splice_step(opts: CliOptions, input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope,
+                          eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope,
+                          request_scope: RequestScope, forms: DomainVec[String], input: String,
+                          target: ArenaMgr, llvm_forms: Option[DomainVec[String]],
+                          encoded_out: DomainVec[DomainBytes], is_final: bool) -> Result[Stage1VerifiedProgram, String] {
+    if error_count(report_scope) != 0 || svec_len(diagnostic_bag_of(report_scope).diagnostic_strings) != 0 {
+        return Err("patch produced diagnostics; falling back to full build")
+    }
+    let Some(entry) = host_frontend_pir_base(opts.frontend) else { return Err("missing PIR base entry") }
+    let changed = host_frontend_changed_package(opts.frontend)
+    if changed == "" { return Err("missing changed package name") }
+    let changed_meta = canonical_bmeta_for(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, changed)
+    let pkg_effects = DomainMap[String, String].new()
+    let pkg_domain_unsafe = DomainMap[String, bool].new()
+    defer { pkg_effects.drop(); pkg_domain_unsafe.drop() }
+    stage1_pir_package_soundness(input_scope, decl_scope, frame_scope, eval_scope, pkg_effects, pkg_domain_unsafe)
+    let effect_digest = pkg_effects.get(changed) ?? ""
+    let domain_unsafe = pkg_domain_unsafe.get(changed) ?? true
+    let (pkg, contract) = try host_frontend_pir_check_patch(opts.frontend, changed_meta, effect_digest, domain_unsafe)
+    let mut sp_clk = pir_profile_start()
+    let fresh_kir = stage1_pir_forms_text(forms)
+    let patched_fns = DomainSet[String].create()
+    defer patched_fns.drop()
+    let spliced_forms = try hfc_pir_splice_forms(entry.packages, entry.forms, pkg, fresh_kir, contract, patched_fns)
+    sp_clk = pir_profile_span(sp_clk, "sub_splice_forms")
+
+    let snap = try lkp_pir_cache_decode(entry.pir_bytes)
+    defer snap.destroy()
+    let base_abi = lkp_project_declarations(entry.abi)
+    defer lkp_free_module(base_abi)
+    sp_clk = pir_profile_span(sp_clk, "sub_splice_decode")
+
+    let combined_contracts = DomainVec[PirEffectContract].new()
+    defer combined_contracts.drop()
+    let seen_ext_roots = DomainSet[String].create()
+    defer seen_ext_roots.drop()
+    for c in entry.contracts {
+        if !patched_fns.contains(c.symbol) {
+            combined_contracts.push(c)
+            if c.roots != 0 && c.forbidden == 0 && c.pinned_argument < 0 && c.pinned_root == "" && c.loan_binding == "" {
+                let _ = seen_ext_roots.insert(c.symbol)
+            }
+        }
+    }
+    let patch_contracts = stage1_pir_contracts(input_scope, decl_scope, frame_scope, request_scope)
+    defer patch_contracts.drop()
+    for c in patch_contracts {
+        if patched_fns.contains(c.symbol) || !seen_ext_roots.contains(c.symbol) {
+            combined_contracts.push(c)
+        }
+    }
+
+    let views = DomainSet[String].create()
+    defer views.drop()
+    for v in entry.views { let _ = views.insert(v) }
+    let patch_reads: Option[DomainVec[KpirDeclarationRead]] = if let Some(capture) = st_kpir_read_capture(request_scope) {
+        Some(capture.rows)
+    } else { None }
+    let patch_semantic = stage1_semantic_context(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope)
+    defer patch_semantic.destroy()
+
+    let (pir, verification) = try lkp_with_frontend_body_source[(PirModule, PirVerification)]("", Some(forms), st_hir_frontend_bodies(request_scope),
+        |patch_source: LkpBodySource| -> Result[(PirModule, PirVerification), String] {
+            return lkp_pir_splice_patch(snap, base_abi, patch_source, patched_fns, patch_reads,
+                patch_semantic, views, combined_contracts, input, true)
+        })
+    sp_clk = pir_profile_span(sp_clk, "sub_splice_patch")
+    match verification {
+        PirVerification.Published => {},
+        _ => { pir.destroy(); return Err("spliced PIR failed verification") },
+    }
+    let merged_digests = DomainMap[String, PirDigest].create()
+    for pair in entry.digests { let _ = merged_digests.insert(copy_string(pair.key), pair.value) }
+    if let Some(capture) = st_kpir_read_capture(request_scope) {
+        for row in capture.rows {
+            let _ = merged_digests.insert(copy_string(row.declaration), row.digest)
+        }
+    }
+    let pir_bytes = lkp_pir_cache_encode(pir) catch err {
+        pir.destroy()
+        merged_digests.drop()
+        return Err(err)
+    }
+    defer pir_bytes.drop()
+    let captured_abi = pir_capture_declarations(base_abi)
+    let encoded = host_frontend_pir_encode_patched(opts.frontend, captured_abi, spliced_forms, pir_bytes,
+        combined_contracts, merged_digests, is_final) catch err {
+        pir.destroy()
+        pir_drop_abi(captured_abi)
+        merged_digests.drop()
+        return Err(err)
+    }
+    let _ = pir_profile_span(sp_clk, "sub_splice_encode")
+    encoded_out.push(encoded)
+    if is_final {
+        if let Some(lines) = llvm_forms {
+            with (mem: target) { stage1_pir_push_lines(spliced_forms, lines) }
+        }
+    }
+    return Ok(Stage1VerifiedProgram {
+        pir: pir, declarations: captured_abi,
+        thread_local: entry.thread_local, digests: merged_digests,
+        trace_memory: (build_plan_of(request_scope).trace_memory != 0),
+    })
+}
+
+@allow(W1210, reason: "Parser storage retires before projection into the native backend")
+fn stage1_pir_frontend_with_cache(opts: CliOptions, project: i64, input: String, testing: bool, timings: i64,
+                                  target: ArenaMgr, todos: DomainVec[TestTodoCase], llvm_forms: Option[DomainVec[String]],
+                                  replay: Option[DomainBytes], pir_cache_open: i64) -> Option[Stage1VerifiedProgram] {
+    if pir_cache_open != 0 && host_frontend_mode(opts.frontend) == 1 {
+        if let Some(restored) = stage1_pir_restore_whole_hit(opts, input, timings, target, llvm_forms) {
+            return Some(restored)
+        }
+        if let Some(lines) = llvm_forms { lines.clear() }
+        host_frontend_disable_patch(opts.frontend)
+    }
+    while pir_cache_open != 0 && host_frontend_mode(opts.frontend) == 2 {
+        let is_final = !host_frontend_pir_has_more_patches(opts.frontend)
+        let encoded_out = DomainVec[DomainBytes].new()
+        let mut typed_patch = opts
+        typed_patch.check_without_kir = true
+        typed_patch.capture_pir = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String]| -> Option[Stage1VerifiedProgram] {
+            let mut clock = pir_profile_start()
+            let spliced = stage1_pir_splice_step(opts, input_scope, decl_scope, frame_scope, eval_scope, emit_scope,
+                report_scope, request_scope, forms, input, target, llvm_forms, encoded_out, is_final) catch message {
+                hfc_debug("PIR patch fallback: " + message)
+                return None
+            }
+            let _ = pir_profile_span(clock, "capture")
+            return Some(spliced)
+        })
+        let scratch = ArenaMgr.unbounded()
+        let pending = with (mem: scratch) { DomainVec[TestTodoCase].new() }
+        let (ok, result) = with (mem: scratch) {
+            let emitted = compile_input(input, project, testing, typed_patch, timings, pir_cache_open, 0, false, Some(pending))
+            scratch.evacuate((emitted.success, emitted.program))
+        }
+        scratch.destroy()
+        if ok && encoded_out.len() == 1 {
+            if let Some(program) = result {
+                let encoded = encoded_out.index_get(0)
+                let committed = host_frontend_pir_commit_patch(opts.frontend, encoded, is_final)
+                encoded.drop()
+                encoded_out.drop()
+                if committed.is_ok() {
+                    if is_final {
+                        let emit_success_json = opts.json_diagnostics && str_eq(opts.probe, "") &&
+                            !(opts.timings && opts.timings_json)
+                        if emit_success_json {
+                            stage1_write_diagnostics(opts, diagnostic_envelope(input, 0, "[]"))
+                        }
+                        stage_mem_mark(program.trace_memory, "pir_frontend_released")
+                        return Some(program)
+                    }
+                    stage1_destroy_program(program)
+                    continue
+                }
+                stage1_destroy_program(program)
+            } else {
+                for b in encoded_out { b.drop() }
+                encoded_out.drop()
+            }
+        } else {
+            if let Some(program) = result { stage1_destroy_program(program) }
+            for b in encoded_out { b.drop() }
+            encoded_out.drop()
+        }
+        if let Some(lines) = llvm_forms { lines.clear() }
+        host_frontend_disable_patch(opts.frontend)
+        break
+    }
+
     let loaded = DomainBytes.try_with_capacity(0) catch { return None }
     defer loaded.drop()
+    let store_scope: Option[HfcScope] = if pir_cache_open != 0 { opts.frontend } else { None }
     let mut typed = opts
     typed.check_without_kir = true
     typed.capture_pir = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String]| -> Option[Stage1VerifiedProgram] {
         let mut clock = pir_profile_start()
-        let product = stage1_capture_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, forms, input, replay) catch message {
+        let product = stage1_capture_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, forms, input, replay, store_scope) catch message {
             if error_count(report_scope) == 0 { report_error(report_scope, request_scope, "E0916", input, 1, 1, message) }
             return None
         }
@@ -1071,7 +1423,7 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
     let scratch = ArenaMgr.unbounded()
     let pending = with (mem: scratch) { DomainVec[TestTodoCase].new() }
     let (ok, result) = with (mem: scratch) {
-        let emitted = compile_input(input, project, testing, typed, timings, 0, 0, false, Some(pending))
+        let emitted = compile_input(input, project, testing, typed, timings, pir_cache_open, 0, false, Some(pending))
         // The verified module owns a separate pool. Copy its ABI and
         // digest rows into the parent domain before parser storage retires.
         let ready = emitted.success && host_snapshot_loaded_sources_into(project, loaded)
@@ -1149,14 +1501,34 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
     let trace = unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1"
     let noop_eligible = command == "build" && opts.std_sdk == "" && !standard_input_path(input) &&
         opts.depfile_path == "" && frontend_cache_eligible(command, opts)
-    if noop_eligible {
+    let pir_cache_eligible = noop_eligible && opts.backend == "llvm" && !replay && compatibility.is_some()
+    let mut pir_cache_open: i64 = 0
+    if pir_cache_eligible {
+        let runtime_abi = hcc_runtime_header_abi() catch { "" }
+        let pir_options_key = cacheable_environment_fingerprint("pir-frontend-options-v1", [
+            frontend_cache_options_key(command, opts, project, input),
+            runtime_abi, opts.backend, opts.libc_mode, opts.release_symbols, opts.std_sdk,
+            i64_text(flag(opts.verify_llvm)), i64_text(flag(opts.sanitize_mem)),
+            i64_text(flag(opts.sanitize_quarantine)), i64_text(builtin.to[i64](opts.object_sanitizer)),
+            i64_text(flag(opts.emit_obj)), i64_text(flag(stage1_verify_lowering(opts, testing))),
+            unsafe { keel_env_get("KOVA_COMPILER_DEV") },
+            unsafe { keel_env_get("KEEL_VERIFY_MIDEND") },
+        ])
+        pir_cache_open = host_frontend_begin_pir(opts.frontend, project, pir_options_key)
+    }
+    if noop_eligible && pir_cache_open == 0 {
         host_frontend_begin_noop(opts.frontend, project)
     }
     let candidate: Option[DomainBytes] = if replay && path != "" { kpir_load_candidate(root, path) } else { None }
     defer { if let Some(bytes) = candidate { bytes.drop() } }
     clock = pir_profile_span(clock, "lookup")
-    let captured = with (mem: arena) { stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, compatibility, candidate) }
-    if noop_eligible { host_frontend_end(opts.frontend) }
+    let captured = with (mem: arena) { stage1_pir_frontend_with_cache(opts, project, input, testing, timings, arena, todos, compatibility, candidate, pir_cache_open) }
+    if pir_cache_open != 0 {
+        capture_frontend_timings(opts.frontend, timings)
+        host_frontend_end(opts.frontend)
+    } else if noop_eligible {
+        host_frontend_end(opts.frontend)
+    }
     let _ = pir_profile_span(clock, "frontend")
     let Some(program) = captured else { return 1 }
     defer stage1_destroy_program(program)
