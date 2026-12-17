@@ -1,0 +1,384 @@
+//! M25-A Conformance Tests: `LocalHandle[T]` / `LocalWeak[T]` and `SharedHandle[T]` / `WeakHandle[T]`.
+
+package m25_a_shared_handle_test
+
+import std.collections.{Vec}
+import std.ffi.{out_i64}
+import std.io.{println}
+import std.mem.shared_handle.{HandleError, LocalHandle, LocalWeak, SharedHandle, WeakHandle}
+
+@unique
+struct TrackedValue {
+    value: i64,
+    drops: *mut i64,
+}
+
+impl Drop for TrackedValue {
+    fn drop(move self) -> void {
+        unsafe { *self.drops = *self.drops + 1 }
+    }
+}
+
+@unique
+struct LocalCycleNode {
+    id: i64,
+    peers: Vec[LocalHandle[LocalCycleNode]],
+    drops: *mut i64,
+}
+
+impl Drop for LocalCycleNode {
+    fn drop(move self) -> void {
+        let LocalCycleNode { id: _id, peers: move _peers, drops: drops } = move self
+        unsafe { *drops = *drops + 1 }
+    }
+}
+
+@unique
+struct LocalWeakSelfNode {
+    id: i64,
+    weaks: Vec[LocalWeak[LocalWeakSelfNode]],
+    drops: *mut i64,
+}
+
+impl Drop for LocalWeakSelfNode {
+    fn drop(move self) -> void {
+        let LocalWeakSelfNode { id: _id, weaks: move _weaks, drops: drops } = move self
+        unsafe { *drops = *drops + 1 }
+    }
+}
+
+@unique
+struct SharedCycleNode {
+    id: i64,
+    peers: Vec[SharedHandle[SharedCycleNode]],
+    drops: *mut i64,
+}
+
+impl Drop for SharedCycleNode {
+    fn drop(move self) -> void {
+        let SharedCycleNode { id: _id, peers: move _peers, drops: drops } = move self
+        unsafe { *drops = *drops + 1 }
+    }
+}
+
+@unique
+struct SharedWeakSelfNode {
+    id: i64,
+    weaks: Vec[WeakHandle[SharedWeakSelfNode]],
+    drops: *mut i64,
+}
+
+impl Drop for SharedWeakSelfNode {
+    fn drop(move self) -> void {
+        let SharedWeakSelfNode { id: _id, weaks: move _weaks, drops: drops } = move self
+        unsafe { *drops = *drops + 1 }
+    }
+}
+
+fn load_counter(p: *mut i64) -> i64 {
+    return unsafe { *p }
+}
+
+fn read_local_doubled(mut h: LocalHandle[TrackedValue]) -> Result[i64, HandleError] {
+    let v = h.with_ref[i64](|x: TrackedValue| { x.value })?
+    return Ok(v * 2)
+}
+
+fn read_shared_doubled(mut h: SharedHandle[TrackedValue]) -> Result[i64, HandleError] {
+    let v = h.with[i64](|x: TrackedValue| { x.value })?
+    return Ok(v * 2)
+}
+
+fn test_local_handle_reentrancy_and_weak() -> void {
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+
+    let mut kept_weak: Option[LocalWeak[TrackedValue]] = None
+    {
+        let h1 = LocalHandle[TrackedValue].new(TrackedValue { value: 10, drops: dptr })
+        assert_eq(h1.strong_count(), 1)
+        assert_eq(h1.weak_count(), 0)
+        assert(!h1.is_closed())
+
+        let mut h2 = h1.clone_handle()
+        assert_eq(h1.strong_count(), 2)
+        assert_eq(h2.strong_count(), 2)
+
+        // Normal mutation & read
+        h1.with_mut[void](|mut s: TrackedValue| { s.value = 21 }) catch { assert(false) }
+        assert_eq(read_local_doubled(mut h2) catch { -1 }, 42)
+
+        // Reentrancy guard: mut inside mut -> BorrowConflict!
+        let mut_inside_mut = h1.with_mut_arg[LocalHandle[TrackedValue], i64](
+            mut h2,
+            |mut s: TrackedValue, alias: LocalHandle[TrackedValue]| {
+                s.value += 1
+                let nested = alias.try_with_mut[void](|mut inner: TrackedValue| { inner.value += 100 })
+                match nested {
+                    Err(HandleError.BorrowConflict) => 1,
+                    _ => 0,
+                }
+            },
+        ) catch { 0 }
+        assert_eq(mut_inside_mut, 1)
+
+        // Reentrancy guard: ref inside mut -> BorrowConflict!
+        let ref_inside_mut = h1.with_mut_arg[LocalHandle[TrackedValue], i64](
+            mut h2,
+            |_s: TrackedValue, alias: LocalHandle[TrackedValue]| {
+                let nested = alias.with_ref[i64](|inner: TrackedValue| { inner.value })
+                match nested {
+                    Err(HandleError.BorrowConflict) => 1,
+                    _ => 0,
+                }
+            },
+        ) catch { 0 }
+        assert_eq(ref_inside_mut, 1)
+
+        // Reentrancy guard: mut inside ref -> BorrowConflict!
+        let mut_inside_ref = h1.with_ref_arg[LocalHandle[TrackedValue], i64](
+            mut h2,
+            |_s: TrackedValue, alias: LocalHandle[TrackedValue]| {
+                let nested = alias.try_with_mut[void](|mut inner: TrackedValue| { inner.value += 1 })
+                match nested {
+                    Err(HandleError.BorrowConflict) => 1,
+                    _ => 0,
+                }
+            },
+        ) catch { 0 }
+        assert_eq(mut_inside_ref, 1)
+
+        // Multiple nested with_ref are allowed!
+        let nested_ref = h1.with_ref_arg[LocalHandle[TrackedValue], i64](
+            mut h2,
+            |a: TrackedValue, alias: LocalHandle[TrackedValue]| {
+                let b = alias.with_ref[i64](|x: TrackedValue| { x.value }) catch { -1 }
+                a.value + b
+            },
+        ) catch { -1 }
+        assert_eq(nested_ref, 44)
+
+        // Reentrancy guard: close() inside active borrow -> BorrowConflict!
+        let close_in_borrow = h1.with_ref_arg[LocalHandle[TrackedValue], i64](
+            mut h2,
+            |_s: TrackedValue, alias: LocalHandle[TrackedValue]| {
+                match alias.close() {
+                    Err(HandleError.BorrowConflict) => 1,
+                    _ => 0,
+                }
+            },
+        ) catch { 0 }
+        assert_eq(close_in_borrow, 1)
+        assert(!h1.is_closed())
+
+        // Downgrade & upgrade while alive
+        let w1 = h1.downgrade()
+        assert_eq(h1.weak_count(), 1)
+        assert(w1.is_alive())
+        {
+            let Some(move upgraded) = w1.upgrade() else { assert(false); return }
+            assert_eq(h1.strong_count(), 3)
+            assert_eq(upgraded.with_ref[i64](|s: TrackedValue| { s.value }) catch { -1 }, 22)
+        }
+        assert_eq(h1.strong_count(), 2)
+        kept_weak = Some(move w1)
+    }
+    // All strong handles dropped -> inner TrackedValue dropped ONCE, even though kept_weak is alive!
+    assert_eq(load_counter(dptr), 1)
+    match move kept_weak {
+        Some(move w) => {
+            assert_eq(w.strong_count(), 0)
+            assert(!w.is_alive())
+            assert(w.upgrade().is_none())
+            drop(move w)
+        },
+        None => assert(false),
+    }
+    assert_eq(load_counter(dptr), 1)
+}
+
+fn test_local_cycle_teardown_via_close_and_weak_cycle() -> void {
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+
+    // Strong cycle A <-> B broken cleanly by explicit a.close()
+    {
+        let mut a = LocalHandle[LocalCycleNode].new(LocalCycleNode {
+            id: 1,
+            peers: Vec[LocalHandle[LocalCycleNode]].new(),
+            drops: dptr,
+        })
+        let mut b = LocalHandle[LocalCycleNode].new(LocalCycleNode {
+            id: 2,
+            peers: Vec[LocalHandle[LocalCycleNode]].new(),
+            drops: dptr,
+        })
+        a.with_mut_arg[LocalHandle[LocalCycleNode], void](
+            mut b,
+            |mut n: LocalCycleNode, peer: LocalHandle[LocalCycleNode]| { n.peers.push(peer.clone_handle()) },
+        ) catch { assert(false) }
+        b.with_mut_arg[LocalHandle[LocalCycleNode], void](
+            mut a,
+            |mut n: LocalCycleNode, peer: LocalHandle[LocalCycleNode]| { n.peers.push(peer.clone_handle()) },
+        ) catch { assert(false) }
+        assert_eq(a.strong_count(), 2)
+        assert_eq(b.strong_count(), 2)
+
+        assert(a.close().is_ok())
+        assert(a.is_closed())
+        assert_eq(load_counter(dptr), 1)
+        assert_eq(b.strong_count(), 1)
+        // Double close returns AlreadyClosed; post-close access returns Closed
+        let dbl = match a.close() {
+            Err(HandleError.AlreadyClosed) => true,
+            _ => false,
+        }
+        assert(dbl)
+        let after = match a.with_ref[i64](|n: LocalCycleNode| { n.id }) {
+            Err(HandleError.Closed) => true,
+            _ => false,
+        }
+        assert(after)
+    }
+    assert_eq(load_counter(dptr), 2)
+
+    // Self-referential weak cycle drops cleanly with 0 leaks!
+    let mut weak_drops = out_i64()
+    let wdptr = weak_drops.as_mut_ptr()
+    {
+        let node = LocalHandle[LocalWeakSelfNode].new(LocalWeakSelfNode {
+            id: 7,
+            weaks: Vec[LocalWeak[LocalWeakSelfNode]].new(),
+            drops: wdptr,
+        })
+        let mut node_alias = node.clone_handle()
+        node.with_mut_arg[LocalHandle[LocalWeakSelfNode], void](
+            mut node_alias,
+            |mut n: LocalWeakSelfNode, me: LocalHandle[LocalWeakSelfNode]| { n.weaks.push(me.downgrade()) },
+        ) catch { assert(false) }
+        drop(move node_alias)
+        assert_eq(node.weak_count(), 1)
+    }
+    assert_eq(load_counter(wdptr), 1)
+}
+
+fn test_shared_handle_multi_ref_weak_and_cycles() -> void {
+    let mut drops = out_i64()
+    let dptr = drops.as_mut_ptr()
+
+    let mut held_weak: Option[WeakHandle[TrackedValue]] = None
+    {
+        let s1 = SharedHandle[TrackedValue].new(TrackedValue { value: 50, drops: dptr })
+        let mut s2 = s1.clone_handle()
+        assert_eq(s1.strong_count(), 2)
+        assert_eq(s2.strong_count(), 2)
+        assert(!s1.is_closed())
+
+        s1.with_lock[void](|mut v: TrackedValue| { v.value += 15 }) catch { assert(false) }
+        assert_eq(read_shared_doubled(mut s2) catch { -1 }, 130)
+
+        // try_with_lock succeeds when uncontended and returns WouldBlock when already locked
+        s2.try_with_lock[void](|mut v: TrackedValue| { v.value += 5 }) catch { assert(false) }
+        assert_eq(s1.with[i64](|v: TrackedValue| { v.value }) catch { -1 }, 70)
+        let contended = s1.with_arg[SharedHandle[TrackedValue], i64](
+            mut s2,
+            |_v: TrackedValue, alias: SharedHandle[TrackedValue]| {
+                match alias.try_with_lock[void](|mut inner: TrackedValue| { inner.value += 1 }) {
+                    Err(HandleError.WouldBlock) => 1,
+                    _ => 0,
+                }
+            },
+        ) catch { 0 }
+        assert_eq(contended, 1)
+
+        // Weak downgrade, clone_weak, upgrade
+        let w1 = s1.downgrade()
+        {
+            let w2 = w1.clone_weak()
+            assert_eq(s1.weak_count(), 2)
+            {
+                let Some(move up) = w1.upgrade() else { assert(false); return }
+                assert_eq(s1.strong_count(), 3)
+                assert_eq(up.with[i64](|v: TrackedValue| { v.value }) catch { -1 }, 70)
+            }
+            assert_eq(w2.strong_count(), 2)
+        }
+        assert_eq(s1.strong_count(), 2)
+        assert_eq(s1.weak_count(), 1)
+        held_weak = Some(move w1)
+    }
+    // Inner T dropped immediately on last strong drop even while WeakHandle lives!
+    assert_eq(load_counter(dptr), 1)
+    match move held_weak {
+        Some(move w) => {
+            assert_eq(w.strong_count(), 0)
+            assert(!w.is_alive())
+            assert(w.upgrade().is_none())
+            drop(move w)
+        },
+        None => assert(false),
+    }
+
+    // SharedHandle strong cycle A <-> B broken cleanly by a.close() (deadlock-free!)
+    let mut cyc_drops = out_i64()
+    let cdptr = cyc_drops.as_mut_ptr()
+    {
+        let mut a = SharedHandle[SharedCycleNode].new(SharedCycleNode {
+            id: 1,
+            peers: Vec[SharedHandle[SharedCycleNode]].new(),
+            drops: cdptr,
+        })
+        let mut b = SharedHandle[SharedCycleNode].new(SharedCycleNode {
+            id: 2,
+            peers: Vec[SharedHandle[SharedCycleNode]].new(),
+            drops: cdptr,
+        })
+        let wa = a.downgrade()
+        a.with_lock_arg[SharedHandle[SharedCycleNode], void](
+            mut b,
+            |mut n: SharedCycleNode, peer: SharedHandle[SharedCycleNode]| { n.peers.push(peer.clone_handle()) },
+        ) catch { assert(false) }
+        b.with_lock_arg[SharedHandle[SharedCycleNode], void](
+            mut a,
+            |mut n: SharedCycleNode, peer: SharedHandle[SharedCycleNode]| { n.peers.push(peer.clone_handle()) },
+        ) catch { assert(false) }
+        assert(a.close().is_ok())
+        assert(a.is_closed())
+        assert_eq(load_counter(cdptr), 1)
+        // Weak upgrade after close returns None
+        assert(wa.upgrade().is_none())
+        let closed_err = match a.with_lock[i64](|n: SharedCycleNode| { n.id }) {
+            Err(HandleError.Closed) => true,
+            _ => false,
+        }
+        assert(closed_err)
+    }
+    assert_eq(load_counter(cdptr), 2)
+
+    // SharedHandle self-weak cycle drops cleanly with 0 leaks!
+    let mut sw_drops = out_i64()
+    let swdptr = sw_drops.as_mut_ptr()
+    {
+        let s = SharedHandle[SharedWeakSelfNode].new(SharedWeakSelfNode {
+            id: 9,
+            weaks: Vec[WeakHandle[SharedWeakSelfNode]].new(),
+            drops: swdptr,
+        })
+        let mut s_alias = s.clone_handle()
+        s.with_lock_arg[SharedHandle[SharedWeakSelfNode], void](
+            mut s_alias,
+            |mut n: SharedWeakSelfNode, me: SharedHandle[SharedWeakSelfNode]| { n.weaks.push(me.downgrade()) },
+        ) catch { assert(false) }
+        drop(move s_alias)
+        assert_eq(s.weak_count(), 1)
+    }
+    assert_eq(load_counter(swdptr), 1)
+}
+
+fn main() -> i64 {
+    test_local_handle_reentrancy_and_weak()
+    test_local_cycle_teardown_via_close_and_weak_cycle()
+    test_shared_handle_multi_ref_weak_and_cycles()
+    println("m25_a_shared_handle_test PASS")
+    return 0
+}
