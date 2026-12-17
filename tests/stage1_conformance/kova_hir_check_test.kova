@@ -1,0 +1,635 @@
+//! Comprehensive end-to-end conformance test suite for `kova_hir` (M19-B):
+//! 1. Primitives, structs, enums, generics, `$poly` witness tagging & const folding
+//! 2. C1 closures (`move` repeatable `@unique`, `mut fn` reentrancy, `once fn` double-call/uncalled-drop, `Send` proof, env struct synthesis)
+//! 3. C2 effects (`@no_suspend` transitive call-chain, `@effects_of(a, b)` stored vs immediate, `@no_suspend impl`)
+//! 4. C3 `Field[Root, Leaf]` (`field(Root.a.b)`, associative `compose`, cross-pkg private field, `@unique` `get` rejection, `@invariant`, borrow loan & `CALLBACK_ARGUMENT_LOAN`)
+//! 5. `@unique` move-after-use, double-move, drop-insertion & TLS address-escape
+//! 6. Annotation stripping audit (frontend-only stripped; ABI bitmasks match `CBPIR_TYF_*`/`CBPIR_FN_*`)
+//! 7. `PkgExports` Red-Green digest stability (private body change preserves digest; `pub fn` signature change invalidates digest)
+//! 8. Zero allocation leaks across lower + destroy cycles under `TestDomain` & `--sanitize=mem`
+package kova_hir_tests
+
+import stage1.kova_syntax_arena.{AstArena}
+import stage1.kova_syntax_decl.{parse_source}
+import stage1.kova_hir_pool.{
+    HirInternPool, HirTargetLayout, PkgExports,
+    HIR_NONE, HIR_TID_I64, HIR_TID_BOOL, HIR_TID_STRING, HIR_TID_VOID,
+    HIR_TY_STRUCT, HIR_TY_ENUM, HIR_TY_FIELD_PROJ,
+    hir_i64,
+}
+import stage1.kova_hir_model.{
+    TypedHir,
+    HIR_CAP_MOVE, HIR_CAP_BORROW_MUT,
+    HIR_INVOKE_SHARED, HIR_INVOKE_EXCLUSIVE, HIR_INVOKE_ONCE,
+    HIR_EXPR_CALL, HIR_EFLAG_POLY_WITNESS,
+    HIR_EFF_NO_SUSPEND, HIR_EFF_MAY_SUSPEND, HIR_EFF_EFFECTS_OF,
+}
+import stage1.kova_hir_borrow.{lower_ast_to_hir, lower_source_to_hir}
+import stage1.pir.cbpir_format.{
+    CBPIR_MOD_HAS_TLS, CBPIR_MOD_HAS_CORO,
+    CBPIR_TYF_STRUCT_C, CBPIR_TYF_PACKED, CBPIR_TYF_THREAD_BOUND,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_HOT, CBPIR_FN_COLD,
+    CBPIR_FN_ALWAYSINLINE, CBPIR_FN_IS_PUB, CBPIR_FN_HAS_DEFER,
+}
+import stage1.storage.vec.{DomainVec}
+import std.testing.{TestDomain}
+import std.text.{contains}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_hir_errors(hir: TypedHir, label: String) {
+    if hir.error_count() > 0 {
+        let mut i: i64 = 0
+        while i < hir.diags.items.len() {
+            let d = hir.diags.items.index_get(i)
+            unsafe { keel_eprintln("HIR ERR [" + label + "] " + d.code + ": " + d.msg) }
+            i += 1
+        }
+        let first = hir.diags.items.index_get(0)
+        assert_msg(false, label + ": unexpected HIR error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn count_poly_witness_calls(hir: TypedHir) -> i64 {
+    let mut n: i64 = 0
+    let mut i: i64 = 0
+    while i < hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if e.kind == HIR_EXPR_CALL && (e.flags & HIR_EFLAG_POLY_WITNESS) != 0 {
+            n += 1
+        }
+        i += 1
+    }
+    return n
+}
+
+// ── 1. Primitives, Structs, Enums, Generics, $poly Witness & Const Folding ────
+
+@test("1. primitives, structs, enums, generics, $poly witness tagging, and const folding")
+fn test_primitives_generics_and_poly_witness() {
+    let src = "package demo.core\n" +
+        "pub const SCALE: i64 = 2 + 3 * 4\n" +
+        "pub struct Point { pub x: i64, pub y: i64 }\n" +
+        "pub struct Boxed[T] { pub value: T }\n" +
+        "pub enum Status { Idle, Running(i64) }\n" +
+        "pub fn identity[T](v: T) -> T { return v }\n" +
+        "pub fn compute(p: Point) -> i64 {\n" +
+        "    let a: i64 = identity[i64](p.x)\n" +
+        "    let b: i64 = identity(p.y)\n" +
+        "    let bx = Boxed[i64] { value: a + b }\n" +
+        "    let st: Status = Status.Idle\n" +
+        "    return bx.value + SCALE\n" +
+        "}\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, "core.kova", 1, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    assert_no_hir_errors(hir, "core_generics")
+    assert_eq(hir.module.pkg_name, "demo.core")
+
+    // Comptime const folding: 2 + 3 * 4 == 14
+    let scale_id = hir.find_global_by_name("SCALE")
+    assert_msg(scale_id != HIR_NONE, "SCALE global must exist")
+    let scale_g = hir.globals.index_get(hir_i64(scale_id))
+    assert(scale_g.has_const_int)
+    assert_eq(scale_g.const_int, 14)
+
+    // Generic function is tagged as `$poly` opt=0 witness
+    let id_fn = hir.find_func_by_name("identity")
+    assert_msg(id_fn != HIR_NONE, "identity fn must exist")
+    let id_row = hir.funcs.index_get(hir_i64(id_fn))
+    assert(id_row.is_generic)
+    assert(id_row.is_poly_witness)
+
+    // Both generic calls (`identity[i64]` and inferred `identity`) tagged with HIR_EFLAG_POLY_WITNESS
+    assert_eq(count_poly_witness_calls(hir), 2)
+
+    // Type mismatch is caught cleanly with E0202
+    let bad_src = "package demo.bad\n" +
+        "fn wrong() -> i64 {\n" +
+        "    let x: i64 = \"hello\"\n" +
+        "    return x\n" +
+        "}\n"
+    let bad_hir = lower_source_to_hir(bad_src, "bad.kova", 2, empty_exp, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+    assert_msg(bad_hir.diags.has_code("E0202"), "expected E0202 type mismatch")
+}
+
+// ── 2. C1 Closures: Repeatable move @unique, mut fn reentrancy, once fn, Send ─
+
+@test("2a. C1 closures: repeatable move @unique + env struct synthesis + Send proof")
+fn test_c1_closures_repeatable_and_send() {
+    let src = "package demo.c1\n" +
+        "@unique\n" +
+        "struct Token { id: i64 }\n" +
+        "@thread_bound\n" +
+        "struct LocalOnly { raw: i64 }\n" +
+        "fn repeatable_read() -> i64 {\n" +
+        "    let tok = Token { id: 7 }\n" +
+        "    let reader = move || -> i64 { return tok.id }\n" +
+        "    let a = reader()\n" +
+        "    let b = reader()\n" +
+        "    return a + b\n" +
+        "}\n" +
+        "fn bad_spawn() {\n" +
+        "    let loc = LocalOnly { raw: 1 }\n" +
+        "    let c = move || -> i64 { return loc.raw }\n" +
+        "    spawn(c)\n" +
+        "}\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, "c1_rep.kova", 3, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+
+    // `repeatable_read` must produce ZERO E0941 / E0208 errors (read-only move @unique is repeatable!)
+    assert_msg(!hir.diags.has_code("E0941"), "repeatable move @unique closure must not fail with E0941")
+    assert_msg(!hir.diags.has_code("E0208"), "repeatable move @unique closure must not fail with E0208")
+    // `bad_spawn` must fail with E0945 (non-Send `@thread_bound` capture)
+    assert_msg(hir.diags.has_code("E0945"), "expected E0945 for spawning closure with @thread_bound capture")
+
+    assert_msg(hir.closures.len() >= 2, "expected 2 synthesized closures")
+    let c0 = hir.closures.index_get(0)
+    assert_eq(c0.capture_mode, HIR_CAP_MOVE)
+    assert_eq(c0.invoke_mode, HIR_INVOKE_SHARED)
+    assert(!c0.consumes_unique_capture)
+    assert(c0.is_send)
+    assert_msg(c0.env_struct_type_id != HIR_NONE, "closure env struct must be synthesized")
+    assert_msg(c0.lifted_fn_id != HIR_NONE, "closure lifted fn must be synthesized")
+
+    let c1 = hir.closures.index_get(1)
+    assert(!c1.is_send)
+}
+
+@test("2b. C1 closures: mut fn static reentrancy (E0943) and once fn double-call (E0941) / uncalled-drop (E0942)")
+fn test_c1_mut_reentrancy_and_once_linearity() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case 1: `mut fn` static reentrancy (`f(f(1))`)
+    let reentrant_src = "package demo.c1_reent\n" +
+        "fn test_reent() -> i64 {\n" +
+        "    let mut acc: i64 = 0\n" +
+        "    let mut f = mut |x: i64| -> i64 { acc = acc + x; return acc }\n" +
+        "    return f(f(1))\n" +
+        "}\n"
+    let hir1 = lower_source_to_hir(reentrant_src, "c1_reent.kova", 4, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_msg(hir1.diags.has_code("E0943"), "expected E0943 for reentrant exclusive mut fn invocation")
+    assert_eq(hir1.closures.index_get(0).invoke_mode, HIR_INVOKE_EXCLUSIVE)
+
+    // Case 2: `once fn` double-call (E0941)
+    let double_once_src = "package demo.c1_once_dbl\n" +
+        "@unique\n" +
+        "struct Handle { fd: i64 }\n" +
+        "fn consume(h: Handle) -> i64 { return h.fd }\n" +
+        "fn bad_double() -> i64 {\n" +
+        "    let h = Handle { fd: 9 }\n" +
+        "    let f: once fn() -> i64 = move || -> i64 { return consume(move h) }\n" +
+        "    let a = f()\n" +
+        "    let b = f()\n" +
+        "    return a + b\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(double_once_src, "c1_once_dbl.kova", 5, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_msg(hir2.diags.has_code("E0941"), "expected E0941 for calling once fn twice")
+    assert_eq(hir2.closures.index_get(0).invoke_mode, HIR_INVOKE_ONCE)
+    assert(hir2.closures.index_get(0).consumes_unique_capture)
+
+    // Case 3: `once fn` uncalled drop (E0942)
+    let uncalled_once_src = "package demo.c1_once_drop\n" +
+        "fn bad_drop(f: once fn() -> i64) -> i64 {\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(uncalled_once_src, "c1_once_drop.kova", 6, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_msg(hir3.diags.has_code("E0942"), "expected E0942 for dropping once fn without calling it")
+}
+
+// ── 3. C2 Effects: @no_suspend call-chain, @effects_of(a, b), @no_suspend impl ─
+
+@test("3. C2 effects: @no_suspend transitive call-chain, @effects_of stored vs immediate, @no_suspend impl")
+fn test_c2_effects_and_scc_propagation() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Case A: Transitive call-chain `@no_suspend` violation (`top -> mid -> leaf -> yield()`)
+    let chain_src = "package demo.c2_chain\n" +
+        "fn leaf() { yield() }\n" +
+        "fn mid() { leaf() }\n" +
+        "@no_suspend\n" +
+        "fn top() { mid() }\n"
+    let hir1 = lower_source_to_hir(chain_src, "c2_chain.kova", 7, empty_exp, HirTargetLayout.host_default())
+    defer hir1.destroy()
+    assert_msg(hir1.diags.has_code("E0971"), "expected E0971 for @no_suspend transitive call chain")
+    let msg1 = hir1.diags.first_msg_for_code("E0971")
+    assert_msg(contains(msg1, "top -> mid -> leaf"), "E0971 must include full call chain `top -> mid -> leaf`, got: " + msg1)
+    assert_msg((hir1.module.module_flags & CBPIR_MOD_HAS_CORO) != 0, "module_flags must set CBPIR_MOD_HAS_CORO")
+
+    // Case B: `@effects_of(a, b)` immediate (allowed under @no_suspend when args are non-suspending; rejected when arg suspends)
+    let eff_ok_src = "package demo.c2_eff_ok\n" +
+        "@effects_of(a, b)\n" +
+        "fn combine(a: fn(i64) -> i64, b: fn(i64) -> i64, x: i64) -> i64 {\n" +
+        "    return a(x) + b(x)\n" +
+        "}\n" +
+        "@no_suspend\n" +
+        "fn fast_caller() -> i64 {\n" +
+        "    return combine(|v: i64| -> i64 { return v + 1 }, |v: i64| -> i64 { return v * 2 }, 5)\n" +
+        "}\n"
+    let hir2 = lower_source_to_hir(eff_ok_src, "c2_eff_ok.kova", 8, empty_exp, HirTargetLayout.host_default())
+    defer hir2.destroy()
+    assert_no_hir_errors(hir2, "c2_eff_ok")
+    let comb_id = hir2.find_func_by_name("combine")
+    let comb_f = hir2.funcs.index_get(hir_i64(comb_id))
+    assert_eq(comb_f.effects_of_param_mask, 3) // bits 0 and 1 for (a, b)
+
+    // Case C: `@effects_of(a, b)` rejecting stored/escaping callback (E0973) + suspending arg under @no_suspend (E0971)
+    let eff_bad_src = "package demo.c2_eff_bad\n" +
+        "struct Holder { cb: fn(i64) -> i64 }\n" +
+        "@effects_of(a)\n" +
+        "fn bad_store(a: fn(i64) -> i64) -> Holder {\n" +
+        "    return Holder { cb: a }\n" +
+        "}\n" +
+        "@effects_of(a)\n" +
+        "fn run_cb(a: fn() -> void) { a() }\n" +
+        "@no_suspend\n" +
+        "fn bad_caller() {\n" +
+        "    run_cb(|| { yield() })\n" +
+        "}\n"
+    let hir3 = lower_source_to_hir(eff_bad_src, "c2_eff_bad.kova", 9, empty_exp, HirTargetLayout.host_default())
+    defer hir3.destroy()
+    assert_msg(hir3.diags.has_code("E0973"), "expected E0973 for storing @effects_of callback in struct")
+    assert_msg(hir3.diags.has_code("E0971"), "expected E0971 for passing suspending closure to @effects_of under @no_suspend")
+
+    // Case D: `@no_suspend impl` propagates `@no_suspend` to all methods in the impl block!
+    let impl_src = "package demo.c2_impl\n" +
+        "struct Worker { id: i64 }\n" +
+        "@no_suspend\n" +
+        "impl Worker {\n" +
+        "    fn bad_step(self) { sleep(10) }\n" +
+        "}\n"
+    let hir4 = lower_source_to_hir(impl_src, "c2_impl.kova", 10, empty_exp, HirTargetLayout.host_default())
+    defer hir4.destroy()
+    assert_msg(hir4.diags.has_code("E0971"), "expected E0971 for suspending method inside @no_suspend impl")
+}
+
+// ── 4. C3 `Field[Root, Leaf]`: projections, compose, cross-pkg visibility, @unique, loan ─
+
+@test("4. C3 Field[Root, Leaf]: field(Root.a.b), associative compose, cross-pkg privacy, @unique get & borrow loan")
+fn test_c3_field_projections() {
+    // First compile an upstream package `upstream.model` exporting a struct with a private field!
+    let upstream_src = "package upstream.model\n" +
+        "pub struct SecretBox {\n" +
+        "    pub open_val: i64,\n" +
+        "    secret_val: i64,\n" +
+        "}\n"
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let up_hir = lower_source_to_hir(upstream_src, "upstream.kova", 11, empty_exp, HirTargetLayout.host_default())
+    defer up_hir.destroy()
+    assert_no_hir_errors(up_hir, "upstream")
+
+    // Downstream package testing valid projections, associative compose, cross-pkg private field error,
+    // `@unique` `get` rejection, `@invariant` mutation rejection, and `Field.borrow` live-loan conflict!
+    let ok_src = "package downstream.c3\n" +
+        "struct Leaf { val: i64 }\n" +
+        "struct Mid { leaf: Leaf }\n" +
+        "struct Root { mid: Mid }\n" +
+        "fn test_compose(r: Root) -> i64 {\n" +
+        "    let p_rm = field(Root.mid)\n" +
+        "    let p_ml = field(Mid.leaf)\n" +
+        "    let p_lv = field(Leaf.val)\n" +
+        "    let left = p_rm.compose(p_ml).compose(p_lv)\n" +
+        "    let right = p_rm.compose(p_ml.compose(p_lv))\n" +
+        "    let direct = field(Root.mid.leaf.val)\n" +
+        "    let pub_proj = field(SecretBox.open_val)\n" +
+        "    return left.get(r) + right.get(r) + direct.get(r)\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_src, "c3_ok.kova", 12, up_hir.exports, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "c3_ok")
+
+    // Verify associative compose yields the EXACT same interned `TypeId` (`Field[Root, i64]`)!
+    let mut left_tid: u32 = HIR_NONE
+    let mut right_tid: u32 = HIR_NONE
+    let mut direct_tid: u32 = HIR_NONE
+    let mut li: i64 = 0
+    while li < ok_hir.locals.len() {
+        let loc = ok_hir.locals.index_get(li)
+        let nm = ok_hir.pool.sym_text(loc.name_sym)
+        if nm == "left" { left_tid = loc.type_id }
+        if nm == "right" { right_tid = loc.type_id }
+        if nm == "direct" { direct_tid = loc.type_id }
+        li += 1
+    }
+    assert_msg(left_tid != HIR_NONE, "left local must exist")
+    assert_eq(left_tid, right_tid)
+    assert_eq(left_tid, direct_tid)
+    assert_eq(ok_hir.pool.type_row(left_tid).kind, HIR_TY_FIELD_PROJ)
+
+    // Negative C3 checks:
+    //  - E0961: cross-package private field (`SecretBox.secret_val`)
+    //  - E0963: `Field.get` on `@unique` leaf
+    //  - E0964: `Field.set` on `@invariant` struct
+    //  - E0946: mutating owner while `Field.borrow` loan is still live
+    //  - E0944: `CALLBACK_ARGUMENT_LOAN` during `Field.read`
+    let bad_c3_src = "package downstream.c3_bad\n" +
+        "@unique\n" +
+        "struct Key { id: i64 }\n" +
+        "struct Vault { key: Key }\n" +
+        "@invariant(x > 0)\n" +
+        "struct Positive { x: i64 }\n" +
+        "fn bad_all(mut v: Vault, mut p: Positive) -> i64 {\n" +
+        "    let priv_f = field(SecretBox.secret_val)\n" +
+        "    let k_proj = field(Vault.key)\n" +
+        "    let k_bad = k_proj.get(v)\n" +
+        "    let p_proj = field(Positive.x)\n" +
+        "    p_proj.set(mut p, -5)\n" +
+        "    let borrowed = k_proj.borrow(v)\n" +
+        "    v = Vault { key: Key { id: 2 } }\n" +
+        "    let _use = borrowed\n" +
+        "    let _r = k_proj.read(v, |k: Key| -> i64 { v = Vault { key: Key { id: 3 } }; return k.id })\n" +
+        "    return 0\n" +
+        "}\n"
+    let bad_hir = lower_source_to_hir(bad_c3_src, "c3_bad.kova", 13, up_hir.exports, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+    assert_msg(bad_hir.diags.has_code("E0961"), "expected E0961 for cross-pkg private field projection")
+    assert_msg(bad_hir.diags.has_code("E0963"), "expected E0963 for Field.get on @unique leaf")
+    assert_msg(bad_hir.diags.has_code("E0964"), "expected E0964 for Field.set on @invariant struct")
+    assert_msg(bad_hir.diags.has_code("E0946"), "expected E0946 for mutating owner while Field.borrow is live")
+    assert_msg(bad_hir.diags.has_code("E0944"), "expected E0944 for CALLBACK_ARGUMENT_LOAN during Field.read")
+}
+
+// ── 5. @unique Move-After-Use / Double-Move / Drop-Insertion & TLS Escape ─────
+
+@test("5. @unique move-after-use, double-move, drop-insertion, and TLS address-escape")
+fn test_unique_move_flow_drops_and_tls() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // Valid ownership + drop insertion for unmoved `@unique` local (and NO drop for moved local!)
+    let ok_src = "package demo.own_ok\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take(r: Res) -> i64 { return r.id }\n" +
+        "fn clean() -> i64 {\n" +
+        "    let r1 = Res { id: 1 }\n" +
+        "    let r2 = Res { id: 2 }\n" +
+        "    defer { let _d = 0 }\n" +
+        "    let x = take(r1)\n" +
+        "    return x + r2.id\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_src, "own_ok.kova", 14, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "own_ok")
+    let clean_fid = ok_hir.find_func_by_name("clean")
+    let clean_f = ok_hir.funcs.index_get(hir_i64(clean_fid))
+    assert_msg((clean_f.cbpir_flags & CBPIR_FN_HAS_DEFER) != 0, "CBPIR_FN_HAS_DEFER must be set")
+    let clean_body = ok_hir.bodies.index_get(hir_i64(clean_f.body_id))
+    // `r1` was moved into `take`, so ONLY `r2` gets a drop site in `clean`!
+    assert_eq(hir_i64(clean_body.drop_len), 1)
+    let drop0 = ok_hir.drops.index_get(hir_i64(clean_body.drop_start))
+    assert_eq(ok_hir.pool.sym_text(ok_hir.locals.index_get(hir_i64(drop0.local_id)).name_sym), "r2")
+
+    // Double-move + use-after-move (E0208) + TLS address escape (E0981)
+    let bad_src = "package demo.own_bad\n" +
+        "@tls\n" +
+        "let TLS_COUNTER: i64 = 0\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take(r: Res) -> i64 { return r.id }\n" +
+        "fn double_move() -> i64 {\n" +
+        "    let r = Res { id: 1 }\n" +
+        "    let a = take(r)\n" +
+        "    let b = take(r)\n" +
+        "    return a + b\n" +
+        "}\n" +
+        "fn escape_tls() -> *const i64 {\n" +
+        "    return &TLS_COUNTER\n" +
+        "}\n"
+    let bad_hir = lower_source_to_hir(bad_src, "own_bad.kova", 15, empty_exp, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+    assert_msg(bad_hir.diags.has_code("E0208"), "expected E0208 for double-move of @unique value")
+    assert_msg(bad_hir.diags.has_code("E0981"), "expected E0981 for escaping TLS address")
+    assert_msg((bad_hir.module.module_flags & CBPIR_MOD_HAS_TLS) != 0, "module_flags must set CBPIR_MOD_HAS_TLS")
+}
+
+// ── 6. Annotation Stripping Audit ─────────────────────────────────────────────
+
+@test("6. annotation stripping audit: frontend-only stripped, ABI bitmasks preserved")
+fn test_annotation_stripping_audit() {
+    let src = "package demo.ann\n" +
+        "@doc(\"C-layout header\")\n" +
+        "@schema(\"v1\")\n" +
+        "@derive(Clone, Eq)\n" +
+        "@repr(C, packed, align: 16)\n" +
+        "pub struct WireHeader {\n" +
+        "    pub magic: u32,\n" +
+        "    pub flags: u32,\n" +
+        "}\n" +
+        "@deprecated(\"use fast_v2\")\n" +
+        "@must_use\n" +
+        "@allow(unused_must_use)\n" +
+        "@expect(lint_ok)\n" +
+        "@export(\"wire_fast_entry\")\n" +
+        "@inline(always)\n" +
+        "@hot\n" +
+        "@no_suspend\n" +
+        "pub fn fast_entry(x: i64) -> i64 {\n" +
+        "    return x + 1\n" +
+        "}\n" +
+        "@cold\n" +
+        "fn cold_caller() {\n" +
+        "    fast_entry(42)\n" +
+        "}\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+    let hir = lower_source_to_hir(src, "ann.kova", 16, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "ann_audit")
+
+    // Frontend-only annotations (@doc, @schema, @derive, @deprecated, @must_use, @allow, @expect)
+    // were consumed (triggering W0910/W0911 on `cold_caller`) and STRIPPED from TypedHir!
+    assert_msg(hir.stripped_frontend_annotations >= 7, "expected >= 7 frontend annotations stripped")
+    assert_msg(hir.preserved_abi_flags_count >= 5, "expected >= 5 ABI annotations preserved as bitmasks")
+    assert_msg(hir.diags.has_code("W0910"), "expected @must_use warning W0910 consumed in HIR")
+    assert_msg(hir.diags.has_code("W0911"), "expected @deprecated warning W0911 consumed in HIR")
+
+    // Verify exact CBPIR_TYF_* ABI bitmasks & alignment on WireHeader
+    let wh_id = hir.find_type_by_name("WireHeader")
+    assert_msg(wh_id != HIR_NONE, "WireHeader must exist")
+    let wh = hir.types.index_get(hir_i64(wh_id))
+    assert_msg((wh.cbpir_flags & CBPIR_TYF_STRUCT_C) != 0, "CBPIR_TYF_STRUCT_C preserved")
+    assert_msg((wh.cbpir_flags & CBPIR_TYF_PACKED) != 0, "CBPIR_TYF_PACKED preserved")
+    assert_eq(wh.align, 16)
+
+    // Verify exact CBPIR_FN_* ABI bitmasks & export_sym on fast_entry
+    let fe_id = hir.find_func_by_name("fast_entry")
+    let fe = hir.funcs.index_get(hir_i64(fe_id))
+    assert_msg((fe.cbpir_flags & CBPIR_FN_ALWAYSINLINE) != 0, "CBPIR_FN_ALWAYSINLINE preserved")
+    assert_msg((fe.cbpir_flags & CBPIR_FN_HOT) != 0, "CBPIR_FN_HOT preserved")
+    assert_msg((fe.cbpir_flags & CBPIR_FN_NO_SUSPEND) != 0, "CBPIR_FN_NO_SUSPEND preserved")
+    assert_msg((fe.cbpir_flags & CBPIR_FN_IS_PUB) != 0, "CBPIR_FN_IS_PUB preserved")
+    assert_eq(hir.pool.sym_text(fe.export_sym), "wire_fast_entry")
+
+    // Verify CBPIR_FN_COLD on cold_caller
+    let cc_id = hir.find_func_by_name("cold_caller")
+    let cc = hir.funcs.index_get(hir_i64(cc_id))
+    assert_msg((cc.cbpir_flags & CBPIR_FN_COLD) != 0, "CBPIR_FN_COLD preserved")
+}
+
+// ── 7. PkgExports Red-Green Digest Stability ──────────────────────────────────
+
+@test("7. PkgExports Red-Green digest: private body change preserves digest, pub signature change alters it")
+fn test_pkg_exports_red_green_digest() {
+    let v1 = "package acme.math\n" +
+        "pub struct Vec2 { pub x: i64, pub y: i64 }\n" +
+        "fn private_helper(n: i64) -> i64 {\n" +
+        "    return n * 2 + 1\n" +
+        "}\n" +
+        "pub fn add_scaled(a: i64, b: i64) -> i64 {\n" +
+        "    return private_helper(a) + b\n" +
+        "}\n"
+
+    // Version 2: ONLY changes private_helper's body AND adds another private helper -> SAME exports_digest!
+    let v2_priv_body_change = "package acme.math\n" +
+        "pub struct Vec2 { pub x: i64, pub y: i64 }\n" +
+        "fn private_helper(n: i64) -> i64 {\n" +
+        "    let tmp = n + n\n" +
+        "    return tmp + 99\n" +
+        "}\n" +
+        "fn extra_private(z: i64) -> i64 { return z - 1 }\n" +
+        "pub fn add_scaled(a: i64, b: i64) -> i64 {\n" +
+        "    return private_helper(a) + extra_private(b)\n" +
+        "}\n"
+
+    // Version 3: changes `pub fn add_scaled` return type `i64 -> u64` -> DIFFERENT exports_digest!
+    let v3_pub_sig_change = "package acme.math\n" +
+        "pub struct Vec2 { pub x: i64, pub y: i64 }\n" +
+        "fn private_helper(n: i64) -> i64 {\n" +
+        "    return n * 2 + 1\n" +
+        "}\n" +
+        "pub fn add_scaled(a: i64, b: i64) -> u64 {\n" +
+        "    return (private_helper(a) + b) as u64\n" +
+        "}\n"
+
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let h1 = lower_source_to_hir(v1, "math_v1.kova", 17, empty_exp, HirTargetLayout.host_default())
+    defer h1.destroy()
+    let h2 = lower_source_to_hir(v2_priv_body_change, "math_v2.kova", 18, empty_exp, HirTargetLayout.host_default())
+    defer h2.destroy()
+    let h3 = lower_source_to_hir(v3_pub_sig_change, "math_v3.kova", 19, empty_exp, HirTargetLayout.host_default())
+    defer h3.destroy()
+
+    assert_no_hir_errors(h1, "math_v1")
+    assert_no_hir_errors(h2, "math_v2")
+    assert_no_hir_errors(h3, "math_v3")
+
+    assert_msg(h1.exports.exports_digest != 0, "exports_digest must be non-zero")
+    assert_eq(h1.exports.exports_digest, h2.exports.exports_digest)
+    assert_eq(h1.module.exports_digest, h2.module.exports_digest)
+    assert_msg(h1.exports.exports_digest != h3.exports.exports_digest,
+        "changing pub fn signature MUST change exports_digest")
+}
+
+// ── 8. End-to-End `parse_source -> lower_ast_to_hir` & Zero-Leak Audit ────────
+
+@test("8. parse_source -> lower_ast_to_hir direct entrypoint and zero allocation leaks")
+fn test_lower_ast_to_hir_and_zero_leaks() {
+    let domain = TestDomain.create(1902)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+
+    let mut iter: i64 = 0
+    while iter < 8 {
+        let arena = parse_source(
+            "package leak.check\npub struct Pair { pub a: i64, pub b: i64 }\npub fn sum(p: Pair) -> i64 { return p.a + p.b }\n",
+            "leak_hir.kova",
+            20,
+        )
+        let asts = DomainVec[AstArena].with_capacity(1)
+        asts.push(arena)
+        let empty_exp = PkgExports.empty()
+        let hir = lower_ast_to_hir(asts, empty_exp, HirTargetLayout.host_default())
+        assert_eq(hir.error_count(), 0)
+        assert_msg(hir.exports.exports_digest != 0, "digest non-zero")
+        hir.destroy()
+        empty_exp.destroy()
+        asts.destroy()
+        arena.destroy()
+        iter += 1
+    }
+    assert(domain.audit())
+}
+
+// ── 9. SCC Mutual Recursion, InternPool 1:1 CBPIR Alignment, Branch Drops & Callback Loan ─
+
+@test("9. SCC mutual recursion suspend cycle, InternPool 1:1 dedup, branch conditional drop, and mut-arg callback loan")
+fn test_scc_cycles_intern_pool_and_branch_drops() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // A. Mutual recursion SCC cycle (`ping <-> pong`, `pong` yields) + `@no_suspend` caller
+    let scc_src = "package demo.scc\n" +
+        "fn ping(n: i64) -> i64 {\n" +
+        "    if n <= 0 { return 0 }\n" +
+        "    return pong(n - 1)\n" +
+        "}\n" +
+        "fn pong(n: i64) -> i64 {\n" +
+        "    yield()\n" +
+        "    return ping(n - 1)\n" +
+        "}\n" +
+        "@no_suspend\n" +
+        "fn entry() -> i64 { return ping(3) }\n"
+    let scc_hir = lower_source_to_hir(scc_src, "scc.kova", 21, empty_exp, HirTargetLayout.host_default())
+    defer scc_hir.destroy()
+    assert_msg(scc_hir.diags.has_code("E0971"), "expected E0971 across mutually recursive SCC")
+    let ping_f = scc_hir.funcs.index_get(hir_i64(scc_hir.find_func_by_name("ping")))
+    assert_msg((ping_f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0, "ping must inherit CBPIR_FN_MAY_SUSPEND via SCC")
+
+    // B. Conditional branch move -> conditional drop + use-after-branch-move E0208 + mut-arg CALLBACK_ARGUMENT_LOAN E0944
+    let branch_src = "package demo.branch\n" +
+        "@unique\n" +
+        "struct Res { v: i64 }\n" +
+        "fn consume(r: Res) -> i64 { return r.v }\n" +
+        "fn maybe_drop(cond: bool) -> i64 {\n" +
+        "    let r = Res { v: 10 }\n" +
+        "    if cond {\n" +
+        "        let _x = consume(r)\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n" +
+        "fn apply_mut(mut x: i64, cb: fn() -> i64) -> i64 { return x + cb() }\n" +
+        "fn bad_loan() -> i64 {\n" +
+        "    let mut n: i64 = 5\n" +
+        "    return apply_mut(mut n, || -> i64 { return n })\n" +
+        "}\n"
+    let br_hir = lower_source_to_hir(branch_src, "branch.kova", 22, empty_exp, HirTargetLayout.host_default())
+    defer br_hir.destroy()
+    assert_msg(br_hir.diags.has_code("E0944"), "expected E0944 for CALLBACK_ARGUMENT_LOAN on mut arg + capturing closure")
+    let md_f = br_hir.funcs.index_get(hir_i64(br_hir.find_func_by_name("maybe_drop")))
+    let md_b = br_hir.bodies.index_get(hir_i64(md_f.body_id))
+    assert_eq(hir_i64(md_b.drop_len), 1)
+    assert(br_hir.drops.index_get(hir_i64(md_b.drop_start)).is_conditional)
+
+    // C. HirInternPool structural type deduplication
+    let pool = HirInternPool.new()
+    defer pool.destroy()
+    let o1 = pool.intern_opt(HIR_TID_I64)
+    let o2 = pool.intern_opt(HIR_TID_I64)
+    assert_eq(o1, o2)
+    let r1 = pool.intern_res(HIR_TID_I64, HIR_TID_STRING)
+    let r2 = pool.intern_res(HIR_TID_I64, HIR_TID_STRING)
+    assert_eq(r1, r2)
+    let fp1 = pool.intern_field_proj(HIR_TID_I64, HIR_TID_BOOL)
+    let fp2 = pool.intern_field_proj(HIR_TID_I64, HIR_TID_BOOL)
+    assert_eq(fp1, fp2)
+    assert_eq(pool.intern_sym("hello"), pool.intern_sym("hello"))
+}
+
