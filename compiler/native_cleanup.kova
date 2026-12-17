@@ -530,7 +530,9 @@ fn affine_drop_plan(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         }
         return
     }
-    let flag = if tracked { new_temporary(frame_scope) } else { "" }
+    let flag = if tracked {
+        if kind == AGG_ARRAY { "$af." + new_temporary(frame_scope) } else { new_temporary(frame_scope) }
+    } else { "" }
     if kind == AGG_ARRAY {
         let cursor = new_temporary(frame_scope)
         let index = f"(var {cursor})"
@@ -633,6 +635,53 @@ fn register_unwind_drop(input_scope: InputScope, decl_scope: DeclScope, frame_sc
     emit_control(input_scope, frame_scope, emit_scope, report_scope, request_scope, "ENDDEFER", "))")
 }
 
+fn drop_flag_is_byte(domain: FrontendMoveGraph, flag: String) -> bool {
+    return domain.unwind_defers == 0 && !str_starts_with(flag, "$af.")
+}
+
+fn drop_flag_literal(domain: FrontendMoveGraph, flag: String, value: i64) -> String {
+    if drop_flag_is_byte(domain, flag) {
+        return f"(scalar u8 {i64_text(value)})"
+    }
+    return f"(int {i64_text(value)})"
+}
+
+fn register_affine_field_drops(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, binding: i64) {
+    if binding < 0 { return }
+    let ty = var_type(local_table_of(frame_scope), binding)
+    if !is_struct_type(decl_scope, ty) { return }
+    let fields = member_types(decl_scope, ty)
+    let place = var_kir_value(frame_scope, binding)
+    let pos = ivec_get(local_table_of(frame_scope).var_positions, binding)
+    let plan = svec_new()
+    for i in 0..ivec_len(fields) {
+        let field_ty = ivec_get(fields, i)
+        if !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty) { continue }
+        if linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, field_ty) == 1 { continue }
+        let name = svec_get(member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty), i)
+        let projected = pattern_field(place, name, i)
+        domain_project(frame_scope, place, name, projected, false, false)
+        affine_drop_plan(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, field_ty, projected, plan, true, 0)
+    }
+    if svec_len(plan) == 0 { return }
+    ivec_set(move_graph_of(frame_scope).var_drop_plans, binding, plan)
+    if move_graph_of(frame_scope).unwind_defers != 0 {
+        register_unwind_drop(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, plan)
+        return
+    }
+    let mut i = 0
+    while i < svec_len(plan) {
+        let flag = svec_get(plan, i + 1)
+        let flag_ty = if drop_flag_is_byte(move_graph_of(frame_scope), flag) { "u8" } else { "i64" }
+        let init_val = drop_flag_literal(move_graph_of(frame_scope), flag, 1)
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", f" {flag} {flag_ty} {init_val}")
+        emit_control(input_scope, frame_scope, emit_scope, report_scope, request_scope, "DEFER", " (defer (block")
+        emit_guarded_drop(input_scope, frame_scope, emit_scope, report_scope, request_scope, flag, svec_get(plan, i + 2))
+        emit_control(input_scope, frame_scope, emit_scope, report_scope, request_scope, "ENDDEFER", "))")
+        i += 3
+    }
+}
+
 fn register_affine_drop(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, binding: i64) {
     if binding < 0 || !type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding)) { return }
     if linear_obligation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding)) == 1 { return }
@@ -652,7 +701,9 @@ fn register_affine_drop(input_scope: InputScope, decl_scope: DeclScope, frame_sc
     let mut i = 0
     while i < svec_len(plan) {
         let flag = svec_get(plan, i + 1)
-        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", f" {flag} i64 (int 1)")
+        let flag_ty = if drop_flag_is_byte(move_graph_of(frame_scope), flag) { "u8" } else { "i64" }
+        let init_val = drop_flag_literal(move_graph_of(frame_scope), flag, 1)
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "LET", "let", f" {flag} {flag_ty} {init_val}")
         emit_control(input_scope, frame_scope, emit_scope, report_scope, request_scope, "DEFER", " (defer (block")
         emit_guarded_drop(input_scope, frame_scope, emit_scope, report_scope, request_scope, flag, svec_get(plan, i + 2))
         emit_control(input_scope, frame_scope, emit_scope, report_scope, request_scope, "ENDDEFER", "))")
@@ -661,7 +712,8 @@ fn register_affine_drop(input_scope: InputScope, decl_scope: DeclScope, frame_sc
 }
 
 fn emit_guarded_drop(input_scope: InputScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, flag: String, drop: String) {
-    emit_control(input_scope, frame_scope, emit_scope, report_scope, request_scope, f"IF (bin != {affine_flag(move_graph_of(frame_scope), flag)} (int 0))", f" (if (bin != {affine_flag(move_graph_of(frame_scope), flag)} (int 0)) (block")
+    let zero = drop_flag_literal(move_graph_of(frame_scope), flag, 0)
+    emit_control(input_scope, frame_scope, emit_scope, report_scope, request_scope, f"IF (bin != {affine_flag(move_graph_of(frame_scope), flag)} {zero})", f" (if (bin != {affine_flag(move_graph_of(frame_scope), flag)} {zero}) (block")
     emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "EXPR", "expr", " " + drop)
     emit_control(input_scope, frame_scope, emit_scope, report_scope, request_scope, "ENDIF", "))")
 }
@@ -688,7 +740,8 @@ fn update_affine_drop(input_scope: InputScope, frame_scope: FrameScope, emit_sco
         let flag = svec_get(plan, i + 1)
         flow_update_drop(frame_scope, plan, i, replace)
         if replace { emit_guarded_drop(input_scope, frame_scope, emit_scope, report_scope, request_scope, flag, svec_get(plan, i + 2)) }
-        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "SET", "set", " " + affine_flag(move_graph_of(frame_scope), flag) + " " + (if replace { "(int 1)" } else { "(int 0)" }))
+        let next_flag = drop_flag_literal(move_graph_of(frame_scope), flag, if replace { 1 } else { 0 })
+        emit_stmt(input_scope, frame_scope, emit_scope, report_scope, request_scope, "SET", "set", " " + affine_flag(move_graph_of(frame_scope), flag) + " " + next_flag)
     }
 }
 

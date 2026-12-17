@@ -885,3 +885,74 @@ fn test_m23_pillar3_and_pillar4_hir() {
     assert_msg((run_fn.effect_flags & HIR_EFF_MAY_SUSPEND) != 0, "run_worker calling suspending dyn method must be may_suspend")
 }
 
+// ── 12. M24 Scheme A `From[T]` + `try` & Automatic Composite `Drop` ───────────
+
+@test("12. M24 HIR Scheme A single-hop From[T] in try, 2-hop rejection, and composite Drop propagation")
+fn test_m24_hir_try_from_and_composite_drop() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let ok_src = "package demo.m24_ok\n" +
+        "trait From[T] { fn from(value: T) -> Self }\n" +
+        "struct DbErr { code: i64 }\n" +
+        "struct AppErr { code: i64 }\n" +
+        "impl From[DbErr] for AppErr {\n" +
+        "    fn from(value: DbErr) -> AppErr { return AppErr { code: value.code } }\n" +
+        "}\n" +
+        "fn fail_db() -> Result[i64, DbErr] { return Err(DbErr { code: 7 }) }\n" +
+        "fn load_app() -> Result[i64, AppErr] {\n" +
+        "    let v = try fail_db()\n" +
+        "    return Ok(v)\n" +
+        "}\n" +
+        "struct LeafRes { id: i64 }\n" +
+        "impl Drop for LeafRes { fn drop(move self) {} }\n" +
+        "struct OuterBox { leaf: LeafRes }\n" +
+        "fn use_box(early: bool) -> i64 {\n" +
+        "    let b = OuterBox { leaf: LeafRes { id: 1 } }\n" +
+        "    if early { return 1 }\n" +
+        "    return 0\n" +
+        "}\n"
+    let ok_hir = lower_source_to_hir(ok_src, "m24_ok.kova", 40, empty_exp, HirTargetLayout.host_default())
+    defer ok_hir.destroy()
+    assert_no_hir_errors(ok_hir, "m24_ok")
+
+    // Verify `try fail_db()` resolved single-hop From conv_fid in data1
+    let mut found_try_conv = false
+    let mut ei: i64 = 0
+    while ei < ok_hir.exprs.len() {
+        let ex = ok_hir.exprs.index_get(ei)
+        if ex.kind == HIR_EXPR_TRY && ex.data1 != HIR_NONE {
+            found_try_conv = true
+        }
+        ei += 1
+    }
+    assert_msg(found_try_conv, "expected HIR_EXPR_TRY to resolve single-hop From conv_fid")
+
+    // Verify `OuterBox` inherited HIR_TSEMA_UNIQUE from `LeafRes` (impl Drop) and got drop sites
+    let outer_def = ok_hir.types.index_get(hir_i64(ok_hir.find_type_by_name("OuterBox")))
+    assert_msg((outer_def.sema_flags & HIR_TSEMA_UNIQUE) != 0, "OuterBox must transitively inherit HIR_TSEMA_UNIQUE")
+    let use_box_f = ok_hir.funcs.index_get(hir_i64(ok_hir.find_func_by_name("use_box")))
+    let use_box_body = ok_hir.bodies.index_get(hir_i64(use_box_f.body_id))
+    assert_msg(hir_i64(use_box_body.drop_len) >= 2, "expected drop sites for both early return and normal exit")
+
+    // Negative: 2-hop ErrA -> ErrB -> ErrC must be rejected with E0202
+    let bad_src = "package demo.m24_bad\n" +
+        "trait From[T] { fn from(value: T) -> Self }\n" +
+        "struct ErrA { code: i64 }\n" +
+        "struct ErrB { code: i64 }\n" +
+        "struct ErrC { code: i64 }\n" +
+        "impl From[ErrA] for ErrB {\n" +
+        "    fn from(value: ErrA) -> ErrB { return ErrB { code: value.code } }\n" +
+        "}\n" +
+        "impl From[ErrB] for ErrC {\n" +
+        "    fn from(value: ErrB) -> ErrC { return ErrC { code: value.code } }\n" +
+        "}\n" +
+        "fn fail_a() -> Result[i64, ErrA] { return Err(ErrA { code: 1 }) }\n" +
+        "fn load_c() -> Result[i64, ErrC] {\n" +
+        "    let v = try fail_a()\n" +
+        "    return Ok(v)\n" +
+        "}\n"
+    let bad_hir = lower_source_to_hir(bad_src, "m24_bad.kova", 41, empty_exp, HirTargetLayout.host_default())
+    defer bad_hir.destroy()
+    assert_msg(bad_hir.diags.has_code("E0202"), "expected E0202 rejecting 2-hop From conversion in HIR try")
+}

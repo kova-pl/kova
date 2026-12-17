@@ -74,10 +74,66 @@ fn collect_trait_associated_types(input_scope: InputScope, decl_scope: DeclScope
     return true
 }
 
+fn is_builtin_from_trait(input_scope: InputScope, decl_scope: DeclScope, trait_ty: i64) -> bool {
+    if trait_ty < first_aggregate_type() || aggregate_kind(decl_scope, trait_ty) != AGG_TRAIT { return false }
+    let pos = ivec_get(aggregate_entry(decl_scope, trait_ty), 0)
+    return package_name(input_scope, pos) == "std.prelude" && aggregate_base_name(input_scope, decl_scope, trait_ty) == "From"
+}
+
+fn populate_generic_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, trait_ty: i64) -> i64 {
+    if trait_ty < first_aggregate_type() || aggregate_kind(decl_scope, trait_ty) != AGG_TRAIT { return trait_ty }
+    let args = aggregate_arguments(decl_scope, trait_ty)
+    if args == 0 || ivec_len(member_types(decl_scope, trait_ty)) > 0 { return trait_ty }
+    let entry = aggregate_entry(decl_scope, trait_ty)
+    let decl_pos = ivec_get(entry, 0)
+    let base_name = package_declaration_name(input_scope, decl_scope, emit_scope, decl_pos)
+    let template = lookup_aggregate_template(input_scope, decl_scope, emit_scope, base_name)
+    if template == 0 || ivec_get(template, 1) != AGG_TRAIT { return trait_ty }
+    let parameters = ivec_get(template, 2)
+    let saved = cur_pos(frame_scope)
+    let old_params = instantiation_frame_of(frame_scope).active_type_params
+    let old_args = instantiation_frame_of(frame_scope).active_type_args
+    let old_trait = instantiation_frame_of(frame_scope).active_trait
+    state_set_active_type_params(frame_scope, parameters)
+    state_set_active_type_args(frame_scope, args)
+    state_set_active_trait(frame_scope, trait_ty)
+    set_pos(frame_scope, ivec_get(template, 3))
+    if read_supertraits(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, true) {
+        let body = cur_pos(frame_scope)
+        if expect_kind(input_scope, frame_scope, report_scope, request_scope, 123, "`{` before trait methods") {
+            let _assoc = collect_trait_associated_types(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty)
+            set_pos(frame_scope, body + 1)
+            let dyn_ty: i64 = unary_type(decl_scope, eval_scope, decl_pos, 8, trait_ty)
+            let _ok = collect_trait_methods(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, dyn_ty)
+            if !is_impl_pattern(decl_scope, trait_ty) && !has_trait_projection(decl_scope, trait_ty) {
+                emit_trait_declaration(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty)
+            }
+        }
+    }
+    state_set_active_trait(frame_scope, old_trait)
+    state_set_active_type_params(frame_scope, old_params)
+    state_set_active_type_args(frame_scope, old_args)
+    set_pos(frame_scope, saved)
+    return trait_ty
+}
+
+fn instantiate_trait_aggregate(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, args: i64) -> i64 {
+    let ty = instantiate_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, args)
+    if ty < 0 { return -1 }
+    return populate_generic_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
+}
+
 fn collect_trait(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, associated_pass: bool) -> bool {
     let pos: i64 = cur_pos(frame_scope)
     let name = package_declaration_name(input_scope, decl_scope, emit_scope, pos)
     if !expect_kind(input_scope, frame_scope, report_scope, request_scope, 1, "a trait name") { return false }
+    if peek_kind(input_scope, frame_scope) == TOK_LBRACKET {
+        skip_type_arguments(input_scope, frame_scope, report_scope, request_scope)
+        while peek_kind(input_scope, frame_scope) != 123 && peek_kind(input_scope, frame_scope) != 0 {
+            advance(input_scope, frame_scope)
+        }
+        return skip_braced_body(input_scope, frame_scope, report_scope, request_scope)
+    }
     let trait_ty: i64 = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, name)
     if !read_supertraits(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, associated_pass) { return false }
     let body: i64 = cur_pos(frame_scope)
@@ -127,8 +183,26 @@ fn collect_trait_methods(input_scope: InputScope, decl_scope: DeclScope, frame_s
         let parameters: i64 = parse_type_parameters(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true)
         let saved_params: i64 = instantiation_frame_of(frame_scope).active_type_params
         let saved_args: i64 = instantiation_frame_of(frame_scope).active_type_args
-        state_set_active_type_params(frame_scope, parameters)
-        state_set_active_type_args(frame_scope, empty_type_arguments(parameters))
+        if ivec_len(parameters) > 0 {
+            if saved_params != 0 && ivec_len(saved_params) > 0 {
+                let merged_params = ivec_new()
+                let merged_args = ivec_new()
+                let empty_args = empty_type_arguments(parameters)
+                for pi in 0..ivec_len(saved_params) {
+                    let _p = ivec_push(merged_params, ivec_get(saved_params, pi))
+                    let _a = ivec_push(merged_args, ivec_get(saved_args, pi))
+                }
+                for pi in 0..ivec_len(parameters) {
+                    let _p = ivec_push(merged_params, ivec_get(parameters, pi))
+                    let _a = ivec_push(merged_args, ivec_get(empty_args, pi))
+                }
+                state_set_active_type_params(frame_scope, merged_params)
+                state_set_active_type_args(frame_scope, merged_args)
+            } else {
+                state_set_active_type_params(frame_scope, parameters)
+                state_set_active_type_args(frame_scope, empty_type_arguments(parameters))
+            }
+        }
         let signature: i64 = read_signature(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true, dyn_ty)
         state_set_active_type_params(frame_scope, saved_params)
         state_set_active_type_args(frame_scope, saved_args)
@@ -317,9 +391,17 @@ fn register_trait_impl(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     let mut i: i64 = 0
     while i < ivec_len(impl_index_of(decl_scope).trait_implementations) {
         let entry: i64 = ivec_get(impl_index_of(decl_scope).trait_implementations, i)
-        if ivec_get(entry, 1) == trait_ty && unify_impl_patterns(decl_scope, ivec_new(), owner, ivec_get(entry, 2)) {
-            record_trait_conflict(impl_index_of(decl_scope), pos, trait_ty, owner)
-            return -1
+        let entry_trait = ivec_get(entry, 1)
+        let trait_match = if entry_trait == trait_ty { true } else {
+            (ivec_get(entry, 5) != 0 || parameters != 0) && unify_impl_patterns(decl_scope, ivec_new(), entry_trait, trait_ty)
+        }
+        if trait_match {
+            let bindings = ivec_new()
+            if (entry_trait == trait_ty || unify_impl_patterns(decl_scope, bindings, entry_trait, trait_ty)) &&
+                unify_impl_patterns(decl_scope, bindings, owner, ivec_get(entry, 2)) {
+                record_trait_conflict(impl_index_of(decl_scope), pos, trait_ty, owner)
+                return -1
+            }
         }
         i += 1
     }
@@ -356,10 +438,20 @@ fn collect_impl_associated_types(input_scope: InputScope, decl_scope: DeclScope,
 }
 
 fn trait_impl_head(input_scope: InputScope, pos: i64) -> bool {
-    if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_IDENT && ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_DERIVE_TYPE { return false }
+    let kinds = token_buffer_of(input_scope).tok_kinds
+    if ivec_get(kinds, pos) != TOK_IDENT && ivec_get(kinds, pos) != TOK_DERIVE_TYPE { return false }
     let mut next = pos + 1
-    while ivec_get(token_buffer_of(input_scope).tok_kinds, next) == TOK_DOT && ivec_get(token_buffer_of(input_scope).tok_kinds, next + 1) == TOK_IDENT {
+    while ivec_get(kinds, next) == TOK_DOT && ivec_get(kinds, next + 1) == TOK_IDENT {
         next += 2
+    }
+    if ivec_get(kinds, next) == TOK_LBRACKET {
+        let mut depth = 1
+        next += 1
+        while depth > 0 && ivec_get(kinds, next) != TOK_EOF {
+            if ivec_get(kinds, next) == TOK_LBRACKET { depth += 1 }
+            else if ivec_get(kinds, next) == TOK_RBRACKET { depth -= 1 }
+            next += 1
+        }
     }
     return token_text(token_buffer_of(input_scope), next) == "for"
 }
@@ -391,7 +483,13 @@ fn collect_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fra
             trait_ty = parse_derived_type(input_scope, frame_scope)
         } else {
             advance(input_scope, frame_scope)
-            trait_ty = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, resolve_package_type_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name))
+            let resolved_trait = resolve_package_type_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
+            if peek_kind(input_scope, frame_scope) == TOK_LBRACKET {
+                let trait_args = parse_type_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+                trait_ty = instantiate_trait_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, resolved_trait, trait_args)
+            } else {
+                trait_ty = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, resolved_trait)
+            }
         }
         if trait_ty < 0 {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "unknown trait `" + name + "`")
@@ -412,7 +510,7 @@ fn collect_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fra
     let mut implementation: i64 = 0
     if trait_ty >= 0 {
         implementation = if metadata_declaration(token_buffer_of(input_scope), pos) &&
-            (trait_ty == builtin_drop_trait(helper_needs_of(emit_scope)) || qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos))) {
+            (trait_ty == builtin_drop_trait(helper_needs_of(emit_scope)) || is_builtin_from_trait(input_scope, decl_scope, trait_ty) || qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos))) {
             collect_metadata_trait_impl(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, trait_ty, owner, 0)
         } else { register_trait_impl(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, trait_ty, owner, 0) }
         if implementation < 0 {
@@ -514,17 +612,25 @@ fn collect_generic_trait_impl(input_scope: InputScope, decl_scope: DeclScope, fr
     let pos: i64 = cur_pos(frame_scope)
     let name = peek_text(input_scope, frame_scope)
     advance(input_scope, frame_scope)
-    let trait_ty = lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, resolve_package_type_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name))
-    advance(input_scope, frame_scope)
-    if trait_ty < 0 {
-        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "unknown trait in generic impl")
-        return false
-    }
-    check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, trait_ty)
+    let resolved_trait = resolve_package_type_name(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name)
     let old_params: i64 = instantiation_frame_of(frame_scope).active_type_params
     let old_args: i64 = instantiation_frame_of(frame_scope).active_type_args
     state_set_active_type_params(frame_scope, parameters)
     state_set_active_type_args(frame_scope, impl_type_parameters(decl_scope, eval_scope, parameters))
+    let trait_ty = if peek_kind(input_scope, frame_scope) == TOK_LBRACKET {
+        let trait_args = parse_type_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
+        instantiate_trait_aggregate(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, resolved_trait, trait_args)
+    } else {
+        lookup_trait(input_scope, decl_scope, frame_scope, emit_scope, resolved_trait)
+    }
+    advance(input_scope, frame_scope)
+    if trait_ty < 0 {
+        state_set_active_type_params(frame_scope, old_params)
+        state_set_active_type_args(frame_scope, old_args)
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "unknown trait in generic impl")
+        return false
+    }
+    check_named_type_access(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, trait_ty)
     let owner: i64 = parse_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
     let valid: bool = collect_symbolic_trait_impl(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, trait_ty, owner, parameters)
     state_set_active_type_params(frame_scope, old_params)

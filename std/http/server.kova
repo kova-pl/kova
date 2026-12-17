@@ -37,6 +37,7 @@ impl HttpConn {
     }
 }
 
+@unique
 pub struct HttpServer {
     listener: TcpListener,
     limits: HttpLimits,
@@ -57,9 +58,9 @@ impl HttpServer {
         return HttpsServer.bind(host, port, config)
     }
 
-    pub fn with_limits(mut self, limits: HttpLimits) -> HttpServer {
-        self.limits = limits
-        return self
+    pub fn with_limits(move self, limits: HttpLimits) -> HttpServer {
+        let HttpServer { listener, limits: _ } = move self
+        return HttpServer { listener: listener, limits: limits }
     }
 
     pub fn port(self) -> u16 {
@@ -74,7 +75,7 @@ impl HttpServer {
     pub fn accept_conn(self) -> Result[HttpKeepAliveConn, HttpErr] {
         let conn = HttpKeepAliveConn.from_stream(try self.accept_stream()).with_limits(self.limits)
         try conn.socket.check()
-        return Ok(conn)
+        return Ok(move conn)
     }
 
     // Use one accept loop on this listener while shutdown controls admission.
@@ -88,7 +89,7 @@ impl HttpServer {
     // handler state must live until the connection workers have returned.
     pub fn serve_with_shutdown[H: HttpPeerHandler + Send + Sync](self, shutdown: ServerShutdown, manager: TaskMgr,
         timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
-        return http_serve_listener(self, None, shutdown, manager, timeouts, handler)
+        return http_serve_listener_fd(self.listener.fd, self.limits, None, shutdown, manager, timeouts, handler)
     }
 
     pub fn accept_request(self) -> Result[HttpConn, HttpErr] {
@@ -101,11 +102,19 @@ impl HttpServer {
             conn.close()
             return Err(HttpErr.Incomplete)
         }
-        return Ok(HttpConn { request: move request, conn: conn })
+        return Ok(HttpConn { request: move request, conn: move conn })
     }
 
     pub fn close(mut self) -> void {
         self.listener.close()
+    }
+}
+
+impl Drop for HttpServer {
+    fn drop(move self) -> void {
+        let HttpServer { listener: l, limits: _ } = move self
+        let mut closing = l
+        closing.close()
     }
 }
 
@@ -117,12 +126,12 @@ pub struct HttpsServer {
 impl HttpsServer {
     pub fn bind(host: String, port: u16, config: TlsServerConfig) -> Result[HttpsServer, HttpErr] {
         let server = try HttpServer.bind(host, port)
-        return Ok(HttpsServer { server: server, config: config })
+        return Ok(HttpsServer { server: move server, config: config })
     }
 
-    pub fn with_limits(mut self, limits: HttpLimits) -> HttpsServer {
-        self.server = self.server.with_limits(limits)
-        return self
+    pub fn with_limits(move self, limits: HttpLimits) -> HttpsServer {
+        let HttpsServer { server: move server, config } = move self
+        return HttpsServer { server: server.with_limits(limits), config: config }
     }
 
     pub fn port(self) -> u16 {
@@ -149,7 +158,7 @@ impl HttpsServer {
     // Keep the TLS config and handler state alive through worker completion.
     pub fn serve_with_shutdown[H: HttpPeerHandler + Send + Sync](self, shutdown: ServerShutdown, manager: TaskMgr,
         timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
-        return http_serve_listener(self.server, Some(self.config), shutdown, manager, timeouts, handler)
+        return http_serve_listener_fd(self.server.listener.fd, self.server.limits, Some(self.config), shutdown, manager, timeouts, handler)
     }
 
     pub fn close(mut self) -> void {
@@ -257,7 +266,7 @@ fn http_dispatch[H: HttpPeerHandler + Send + Sync](manager: TaskMgr, move reques
     })
 }
 
-fn http_serve_exchange[H: HttpPeerHandler + Send + Sync](conn: HttpKeepAliveConn, manager: TaskMgr, handler: H) -> bool {
+fn http_serve_exchange[H: HttpPeerHandler + Send + Sync](mut conn: HttpKeepAliveConn, manager: TaskMgr, handler: H) -> bool {
     let readable = conn.wait_readable() catch { return false }
     if !readable { return false }
     let limit = conn.socket.limits.body_bytes
@@ -295,10 +304,10 @@ fn http_serve_peer[H: HttpPeerHandler + Send + Sync](move pending: PendingHttpPe
         Some(config) => http_accept_tls_peer(peer, http_handshake_config(config, timeouts.read_header_ns)),
         None => HttpSocket.open_peer(peer, 0),
     } catch { return }
-    let conn = accepted.with_limits(limits)
+    let mut conn = accepted.with_limits(limits)
     defer conn.close()
     conn.set_timeouts(timeouts)
-    while http_serve_exchange(conn, manager, handler) {}
+    while http_serve_exchange(mut conn, manager, handler) {}
 }
 
 fn http_spawn_error(error: SpawnErr) -> HttpErr {
@@ -309,11 +318,10 @@ fn http_spawn_error(error: SpawnErr) -> HttpErr {
     }
 }
 
-fn http_admit_peers[H: HttpPeerHandler + Send + Sync](server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
+fn http_admit_peers_fd[H: HttpPeerHandler + Send + Sync](listener_fd: i64, limits: HttpLimits, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
     peers: TaskScope, timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
-    let limits = server.limits
     while true {
-        let peer = try shutdown.accept_peer(server.listener.fd)
+        let peer = try shutdown.accept_peer(listener_fd)
         if peer == 0 { return Ok(void) }
         let pending = PendingHttpPeer { raw: peer }
         peers.spawn(move || { http_serve_peer(move pending, tls, limits, manager, timeouts, handler) }) catch error {
@@ -323,12 +331,15 @@ fn http_admit_peers[H: HttpPeerHandler + Send + Sync](server: HttpServer, tls: O
     return Ok(void)
 }
 
-fn http_serve_listener[H: HttpPeerHandler + Send + Sync](mut server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
+fn http_admit_peers[H: HttpPeerHandler + Send + Sync](mut server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
+    peers: TaskScope, timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
+    return http_admit_peers_fd(server.listener.fd, server.limits, tls, shutdown, manager, peers, timeouts, handler)
+}
+
+fn http_serve_listener_fd[H: HttpPeerHandler + Send + Sync](listener_fd: i64, limits: HttpLimits, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
     timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
-    defer server.close()
-    let accepting = server
     let result = scope[Result[void, HttpErr]](manager, Deadline.none(), |peers: TaskScope| {
-        let admission = http_admit_peers(accepting, tls, shutdown, manager, peers, timeouts, handler)
+        let admission = http_admit_peers_fd(listener_fd, limits, tls, shutdown, manager, peers, timeouts, handler)
         admission catch error {
             shutdown.signal(Deadline.at_ns(monotonic_now_ns()))
             shutdown.wait_drained() catch {}
@@ -339,6 +350,11 @@ fn http_serve_listener[H: HttpPeerHandler + Send + Sync](mut server: HttpServer,
         return Err(http_spawn_error(error))
     }
     return result
+}
+
+fn http_serve_listener[H: HttpPeerHandler + Send + Sync](mut server: HttpServer, tls: Option[TlsServerConfig], shutdown: ServerShutdown, manager: TaskMgr,
+    timeouts: HttpTimeouts, handler: H) -> Result[void, HttpErr] {
+    return http_serve_listener_fd(server.listener.fd, server.limits, tls, shutdown, manager, timeouts, handler)
 }
 
 fn http_request_trace(headers: String) -> Option[HttpTraceContext] {

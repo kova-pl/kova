@@ -338,6 +338,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     hir.impls.push(HirImplDef {
                         def_id: impl_id,
                         trait_sym: hir.pool.intern_sym(tr_name),
+                        trait_arg_type_id: HIR_NONE,
                         target_type_id: tid,
                         is_no_suspend: false,
                         method_start: 0,
@@ -742,6 +743,14 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let trait_name = if trait_ty_node != AST_NONE && arena.node(trait_ty_node).kind == AST_TYPE_NAMED {
                     arena.str_at(arena.node(trait_ty_node).data0)
                 } else { "" }
+                let mut trait_arg_tid: TypeId = HIR_NONE
+                if trait_ty_node != AST_NONE && arena.node(trait_ty_node).kind == AST_TYPE_NAMED {
+                    let tn = arena.node(trait_ty_node)
+                    if hir_i64(tn.data2) >= 1 {
+                        let first_arg = arena.extra_at(tn.data1)
+                        trait_arg_tid = hir_resolve_ast_type(arena, stream_opt, hir, ctx, itmap, target_tid, first_arg)
+                    }
+                }
 
                 let impl_id = hir_u32(hir.impls.len())
                 let impl_trait_id = if !str_eq(trait_name, "") { ctx.trait_by_name.get(trait_name) ?? HIR_NONE } else { HIR_NONE }
@@ -783,18 +792,80 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 hir.impls.push(HirImplDef {
                     def_id: impl_id,
                     trait_sym: hir.pool.intern_sym_opt(trait_name),
+                    trait_arg_type_id: trait_arg_tid,
                     target_type_id: owner_tid,
                     is_no_suspend: impl_no_susp,
                     method_start: ms,
                     method_len: hir_u32(method_ids.len()),
                     span: decl.span,
                 })
+                if str_eq(trait_name, "Drop") && target_row.def_id != HIR_NONE {
+                    let mut dtd = hir.types.index_get(hir_i64(target_row.def_id))
+                    dtd.sema_flags = (dtd.sema_flags & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
+                    let mut ts = hir.types
+                    ts.index_set(hir_i64(target_row.def_id), dtd)
+                    let mut drow = hir.pool.type_row(dtd.type_id)
+                    drow.sema_flags = dtd.sema_flags
+                    hir.pool.update_type_row(dtd.type_id, drow)
+                }
                 method_ids.destroy()
                 itmap.destroy()
             }
             i += 1
         }
         fi += 1
+    }
+
+    // Fixed-point propagation of composite needs_drop / HIR_TSEMA_UNIQUE across struct fields and enum variants.
+    let mut changed = true
+    let mut iter_cap: i64 = 0
+    while changed && iter_cap < 32 {
+        changed = false
+        iter_cap += 1
+        let mut ti: i64 = 0
+        while ti < hir.types.len() {
+            let mut td = hir.types.index_get(ti)
+            if (td.sema_flags & HIR_TSEMA_UNIQUE) == 0 {
+                let mut found_unique = false
+                if td.kind == HIR_TY_STRUCT {
+                    let mut fk: i64 = 0
+                    while fk < hir_i64(td.field_len) {
+                        let fd = hir.fields.index_get(hir_i64(td.field_start) + fk)
+                        if hir.pool.is_unique(fd.type_id) {
+                            found_unique = true
+                            break
+                        }
+                        fk += 1
+                    }
+                } else if td.kind == HIR_TY_ENUM {
+                    let mut vk: i64 = 0
+                    while vk < hir_i64(td.variant_len) {
+                        let vd = hir.variants.index_get(hir_i64(td.variant_start) + vk)
+                        let mut pk: i64 = 0
+                        while pk < hir_i64(vd.payload_len) {
+                            let pty = hir.extra_u32.index_get(hir_i64(vd.payload_start) + pk)
+                            if hir.pool.is_unique(pty) {
+                                found_unique = true
+                                break
+                            }
+                            pk += 1
+                        }
+                        if found_unique { break }
+                        vk += 1
+                    }
+                }
+                if found_unique {
+                    td.sema_flags = (td.sema_flags & ~HIR_TSEMA_COPY) | HIR_TSEMA_UNIQUE
+                    let mut ts = hir.types
+                    ts.index_set(ti, td)
+                    let mut trow = hir.pool.type_row(td.type_id)
+                    trow.sema_flags = td.sema_flags
+                    hir.pool.update_type_row(td.type_id, trow)
+                    changed = true
+                }
+            }
+            ti += 1
+        }
     }
 
     hir.stripped_frontend_annotations = total_stripped

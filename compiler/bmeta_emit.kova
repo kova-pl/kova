@@ -238,6 +238,22 @@ fn bmeta_type(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitSc
     if kind == AGG_TRAIT {
         // The compiler recreates this identity without loading a package.
         if ty == builtin_drop_trait(helper_needs_of(emit_scope)) { return "std.prelude.Drop" }
+        let args = aggregate_arguments(decl_scope, ty)
+        if args != 0 && ivec_len(args) > 0 {
+            let base_pos = ivec_get(aggregate_entry(decl_scope, ty), 0)
+            let base = if package_name(input_scope, base_pos) == "std.prelude" {
+                "std.prelude." + aggregate_base_name(input_scope, decl_scope, ty)
+            } else if metadata_builder_of(decl_scope).bmeta_dependencies == 0 {
+                aggregate_base_name(input_scope, decl_scope, ty)
+            } else {
+                bmeta_nominal_type_name(input_scope, decl_scope, ty)
+            }
+            let rendered = svec_new()
+            for ai in 0..ivec_len(args) {
+                let _arg = svec_push(rendered, bmeta_type(input_scope, decl_scope, emit_scope, ivec_get(args, ai)))
+            }
+            return base + "[" + bmeta_join(rendered, ",") + "]"
+        }
         return if metadata_builder_of(decl_scope).bmeta_dependencies == 0 { aggregate_name(decl_scope, ty) }
             else { bmeta_nominal_type_name(input_scope, decl_scope, ty) }
     }
@@ -977,7 +993,7 @@ fn bmeta_collect_function(input_scope: InputScope, decl_scope: DeclScope, frame_
     }
     let mut record = bmeta_signature(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, name, signature, flags, parameters, pos, implementation)
     let trait_ty = if trait_impl == 0 { -1 } else { ivec_get(trait_impl, 1) }
-    if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) || (trait_ty >= 0 && trait_ty == builtin_drop_trait(helper_needs_of(emit_scope))) {
+    if qualified_package(input_scope, emit_scope, token_package(source_snapshot_of(input_scope), pos)) || (trait_ty >= 0 && (trait_ty == builtin_drop_trait(helper_needs_of(emit_scope)) || is_builtin_from_trait(input_scope, decl_scope, trait_ty))) {
         let trait_field = if trait_ty < 0 { "" } else { ",\"trait\":" + bmeta_quote(bmeta_type(input_scope, decl_scope, emit_scope, trait_ty)) }
         // Keep declared guarantees and the entry ABI anchored to the provider.
         // Body effects are a separate input to the consumer's inference graph.
@@ -2052,7 +2068,16 @@ fn bmeta_collect_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scop
     let trait_pkg = bmeta_type_owner(input_scope, decl_scope, tr)
     let symbol = package_symbol(trait_pkg, aggregate_base_name(input_scope, decl_scope, tr))
     let variables = ivec_new()
-    let key = "[" + bmeta_quote(symbol) + "," + bmeta_receiver_term(input_scope, decl_scope, emit_scope, ty, variables, false) + "]"
+    let tr_args = aggregate_arguments(decl_scope, tr)
+    let mut trait_key = bmeta_quote(symbol)
+    if tr_args != 0 && ivec_len(tr_args) > 0 {
+        let arg_terms = svec_new()
+        for ai in 0..ivec_len(tr_args) {
+            let _t = svec_push(arg_terms, bmeta_receiver_term(input_scope, decl_scope, emit_scope, ivec_get(tr_args, ai), variables, false))
+        }
+        trait_key = "[" + bmeta_quote(symbol) + "," + bmeta_join(arg_terms, ",") + "]"
+    }
+    let key = "[" + trait_key + "," + bmeta_receiver_term(input_scope, decl_scope, emit_scope, ty, variables, false) + "]"
     let evidence = bmeta_impl_evidence(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, entry, variables, key)
     bmeta_insert(impls, "{\"name\":" + bmeta_quote(head) + ",\"trait\":" + bmeta_quote(trait_name) +
         ",\"type\":" + bmeta_quote(receiver) + ",\"trait_pkg\":" + bmeta_quote(trait_pkg) +

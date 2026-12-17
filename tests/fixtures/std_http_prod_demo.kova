@@ -159,7 +159,7 @@ fn test_router() -> Result[void, HttpErr] {
     return Ok(void)
 }
 
-fn http_demo_serve_pair(conn: HttpKeepAliveConn) -> Result[void, HttpErr] {
+fn http_demo_serve_pair(move conn: HttpKeepAliveConn) -> Result[void, HttpErr] {
     defer conn.close()
     conn.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
     let Some(request) = (try conn.next_request()) else { return Err(HttpErr.Incomplete) }
@@ -185,17 +185,17 @@ fn http_demo_client_pair(client: HttpClientConn) -> Result[void, HttpErr] {
 }
 
 fn test_http_exchange() -> Result[void, HttpErr] {
-    let mut server = try HttpServer.bind_loopback()
-    defer server.close()
+    let server = try HttpServer.bind_loopback()
+    let port = server.port()
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
     let scope = TaskScope.new(manager, Deadline.at_ns(monotonic_now_ns() + 5000000000))
     defer scope.destroy()
     scope.spawn(move || {
         let conn = server.accept_conn() catch { require(false, "accept HTTP"); return }
-        http_demo_serve_pair(conn) catch { require(false, "HTTP server exchange") }
+        http_demo_serve_pair(move conn) catch { require(false, "HTTP server exchange") }
     }) catch { return Err(HttpErr.Incomplete) }
-    try http_demo_client_pair(try HttpClientConn.connect_loopback(server.port()))
+    try http_demo_client_pair(try HttpClientConn.connect_loopback(port))
     assert(scope.join().is_ok())
     return Ok(void)
 }
@@ -208,18 +208,18 @@ fn test_https_exchange() -> Result[void, HttpErr] {
     if !backend_available() { return Err(HttpErr.Tls(TlsErr.BackendUnavailable)) }
     let deadline = monotonic_now_ns() + 5000000000
     let config = TlsServerConfig { cert_file: cert, key_file: key, deadline_ns: deadline }
-    let mut server = try HttpsServer.bind("127.0.0.1", 0, config)
-    defer server.close()
+    let server = try HttpsServer.bind("127.0.0.1", 0, config)
+    let port = server.port()
     let manager = TaskMgr.isolated(1, 4)
     defer manager.destroy()
     let scope = TaskScope.new(manager, Deadline.at_ns(deadline))
     defer scope.destroy()
     scope.spawn(move || {
         let conn = server.accept_conn() catch { require(false, "accept HTTPS"); return }
-        http_demo_serve_pair(conn) catch { require(false, "HTTPS server exchange") }
+        http_demo_serve_pair(move conn) catch { require(false, "HTTPS server exchange") }
     }) catch { return Err(HttpErr.Incomplete) }
     let client = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline }
-    try http_demo_client_pair(try HttpClientConn.connect_tls("127.0.0.1", server.port(), client))
+    try http_demo_client_pair(try HttpClientConn.connect_tls("127.0.0.1", port, client))
     assert(scope.join().is_ok())
     return Ok(void)
 }
@@ -249,7 +249,7 @@ fn demo_connect(port: u16, config: Option[TlsClientConfig]) -> Result[HttpClient
     return Ok(client)
 }
 
-fn test_drain(listener: DemoListener, config: Option[TlsClientConfig]) -> Result[void, HttpErr] {
+fn test_drain(move listener: DemoListener, config: Option[TlsClientConfig]) -> Result[void, HttpErr] {
     let port = match listener {
         DemoListener.Plain(server) => server.port(),
         DemoListener.Secure(server) => server.port(),
@@ -306,7 +306,7 @@ fn check_draining() -> Result[void, HttpErr] {
     if ca == "" || cert == "" || key == "" { return Ok(void) }
     let server = try HttpsServer.bind("127.0.0.1", 0, TlsServerConfig.create(cert, key))
     let client = TlsClientConfig.create("localhost").with_ca(ca)
-    return test_drain(DemoListener.Secure(server), Some(client))
+    return test_drain(DemoListener.Secure(move server), Some(client))
 }
 
 fn check_read_timeout() -> Result[void, HttpErr] {

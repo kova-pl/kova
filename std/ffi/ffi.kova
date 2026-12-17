@@ -1,0 +1,153 @@
+//! Safe C FFI interop helpers: C string decoding, raw byte copying, null pointers, and stack out-parameters.
+
+package std.ffi
+
+import std.bytes.{Bytes}
+
+@no_suspend
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, size: usize) -> *mut u8
+@no_suspend
+extern "C" fn strlen(s: *const u8) -> usize
+
+/// Return a null C pointer represented as a raw integer address (`0`).
+@no_alloc
+@no_suspend
+pub fn c_null() -> i64 {
+    return 0
+}
+
+/// Copy an exact-length UTF-8 byte range from a raw C address into an owned Kova `String`.
+/// Returns `""` when `raw == 0` or `len <= 0`.
+pub fn from_raw_bytes(raw: i64, len: i64) -> String {
+    if raw == 0 || len <= 0 {
+        return ""
+    }
+    let mut buf = Bytes.try_with_capacity(len) catch { return "" }
+    unsafe {
+        let src = ptr.from_addr[*const u8](builtin.lossy_to[usize](raw))
+        let _ = memcpy(buf.as_mut_ptr(), src, builtin.lossy_to[usize](len))
+    }
+    buf.set_len(len)
+    return buf.to_str() catch { "" }
+}
+
+/// Copy a NUL-terminated C string address into an owned Kova `String`.
+/// Returns `""` when `raw == 0` or empty.
+pub fn from_cstr_ptr(raw: i64) -> String {
+    if raw == 0 {
+        return ""
+    }
+    let size = unsafe {
+        let p = ptr.from_addr[*const u8](builtin.lossy_to[usize](raw))
+        builtin.lossy_to[i64](strlen(p))
+    }
+    if size <= 0 {
+        return ""
+    }
+    return from_raw_bytes(raw, size)
+}
+
+/// Non-owning view over a NUL-terminated C string pointer.
+pub struct CStr {
+    raw: i64,
+}
+
+impl CStr {
+    @no_alloc
+    @no_suspend
+    pub fn from_ptr(raw: i64) -> CStr {
+        return CStr { raw: raw }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn from_raw(raw: i64) -> CStr {
+        return CStr { raw: raw }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn is_null(self) -> bool {
+        return self.raw == 0
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_ptr(self) -> i64 {
+        return self.raw
+    }
+
+    @no_suspend
+    pub fn byte_len(self) -> i64 {
+        if self.raw == 0 {
+            return 0
+        }
+        return unsafe {
+            let p = ptr.from_addr[*const u8](builtin.lossy_to[usize](self.raw))
+            builtin.lossy_to[i64](strlen(p))
+        }
+    }
+
+    pub fn to_string(self) -> String {
+        return from_cstr_ptr(self.raw)
+    }
+
+    pub fn to_string_or(self, fallback: String) -> String {
+        if self.raw == 0 {
+            return fallback
+        }
+        return from_cstr_ptr(self.raw)
+    }
+}
+
+@no_alloc
+@no_suspend
+fn out_ptr_address[T](mut slot: [1]T) -> i64 {
+    let view = slot[0..1]
+    return unsafe { builtin.lossy_to[i64](builtin.addr(view.as_ptr())) }
+}
+
+/// Stack-allocated C FFI out-parameter slot (`*mut T`) requiring zero heap allocations.
+pub struct OutPtr[T] {
+    slot: [1]T,
+}
+
+impl[T] OutPtr[T] {
+    @no_alloc
+    @no_suspend
+    pub fn new(initial: T) -> OutPtr[T] {
+        return OutPtr[T] { slot: [initial] }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_mut_ptr(mut self) -> *mut T {
+        let address = out_ptr_address[T](mut self.slot)
+        return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](address)) }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn as_addr(mut self) -> i64 {
+        return out_ptr_address[T](mut self.slot)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn get(self) -> T {
+        return self.slot[0]
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn set(mut self, value: T) -> void {
+        self.slot[0] = value
+    }
+}
+
+/// Convenience constructor for a zero-initialized `OutPtr[i64]` (e.g. C handle out-parameters).
+@no_alloc
+@no_suspend
+pub fn out_i64() -> OutPtr[i64] {
+    return OutPtr[i64].new(0)
+}

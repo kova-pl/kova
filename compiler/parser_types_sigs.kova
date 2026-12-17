@@ -177,14 +177,16 @@ fn matches_trait_signature(input_scope: InputScope, decl_scope: DeclScope, emit_
     }
     let actual: i64 = ivec_get(signature, 0)
     let params: i64 = ivec_get(contract, 0)
+    let is_from_trait = is_builtin_from_trait(input_scope, decl_scope, ivec_get(implementation, 1))
     if ivec_len(actual) != ivec_len(params) || ivec_get(signature, 3) != ivec_get(contract, 3) ||
         !same_trait_type(decl_scope, ivec_get(contract, 6), ivec_get(signature, 6), implementation) ||
         !effect_superset(declared_effect_mask(flags), declared_effect_mask(guarantees)) ||
         (has_decl_flag(flags, DECL_IO) && !has_decl_flag(guarantees, DECL_IO) &&
          ivec_get(implementation, 1) != builtin_drop_trait(helper_needs_of(emit_scope)) &&
+         !is_from_trait &&
          !bundled_effect_declaration(input_scope, ivec_get(contract, 13))) ||
         !same_numbers(ivec_get(signature, 2), ivec_get(contract, 2)) ||
-        !same_numbers(ivec_get(signature, 11), ivec_get(contract, 11)) {
+        (!is_from_trait && !same_numbers(ivec_get(signature, 11), ivec_get(contract, 11))) {
         return false
     }
     let mut i: i64 = ivec_get(contract, 3)
@@ -197,28 +199,37 @@ fn matches_trait_signature(input_scope: InputScope, decl_scope: DeclScope, emit_
     return true
 }
 
-fn concrete_trait_method(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, owner: i64, method: String) -> i64 {
+fn concrete_trait_method_for(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, target_trait: i64, owner: i64, method: String) -> i64 {
     if entry == 0 {
         return -1
     }
-    let trait_ty: i64 = ivec_get(entry, 1)
+    let trait_ty: i64 = if target_trait >= 0 { target_trait } else { ivec_get(entry, 1) }
+    let _pop = populate_generic_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty)
     if lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty, method) < 0 {
         return -1
     }
     if !implements_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, owner) { return -1 }
-    let _implementation: i64 = instantiate_trait_impl(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, entry, owner)
+    let _implementation: i64 = instantiate_trait_impl_for(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, entry, trait_ty, owner)
     return lookup_fn(decl_table_of(decl_scope), trait_impl_method_name(input_scope, decl_scope, trait_ty, owner, method))
+}
+
+fn concrete_trait_method(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, entry: i64, owner: i64, method: String) -> i64 {
+    return concrete_trait_method_for(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, entry, -1, owner, method)
 }
 
 fn lookup_trait_method_function(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, owner: i64, method: String, bound: i64) -> i64 {
     if bound >= 0 {
-        return concrete_trait_method(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, lookup_trait_impl(decl_scope, bound, owner), owner, method)
+        return concrete_trait_method_for(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, lookup_trait_impl(decl_scope, bound, owner), bound, owner, method)
     }
     let mut found: i64 = -1
     let count: i64 = ivec_len(impl_index_of(decl_scope).trait_implementations)
     let mut i: i64 = 0
     while i < count {
         let entry: i64 = ivec_get(impl_index_of(decl_scope).trait_implementations, i)
+        if is_impl_pattern(decl_scope, ivec_get(entry, 1)) {
+            i += 1
+            continue
+        }
         let exact: bool = ivec_get(entry, 2) == owner && ivec_get(entry, 5) == 0
         let generic: bool = ivec_get(entry, 5) != 0 && unify_impl_patterns(decl_scope, ivec_new(), ivec_get(entry, 2), owner)
         if exact || generic {
@@ -248,6 +259,10 @@ fn lookup_trait_method_template_name(input_scope: InputScope, decl_scope: DeclSc
     let mut i: i64 = 0
     while i < count {
         let entry: i64 = ivec_get(impl_index_of(decl_scope).trait_implementations, i)
+        if is_impl_pattern(decl_scope, ivec_get(entry, 1)) {
+            i += 1
+            continue
+        }
         let exact: bool = ivec_get(entry, 2) == owner && ivec_get(entry, 5) == 0
         let generic: bool = ivec_get(entry, 5) != 0 && unify_impl_patterns(decl_scope, ivec_new(), ivec_get(entry, 2), owner)
         if (exact || generic) && lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(entry, 1), method) >= 0 {
@@ -370,25 +385,32 @@ fn process_trait_impls(input_scope: InputScope, decl_scope: DeclScope, frame_sco
 }
 
 fn instantiate_trait_impl(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, template: i64, owner: i64) -> i64 {
+    return instantiate_trait_impl_for(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, template, ivec_get(template, 1), owner)
+}
+
+fn instantiate_trait_impl_for(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, template: i64, target_trait: i64, owner: i64) -> i64 {
     if let Some(arena) = st_contract_declaration_arena(eval_scope) {
         st_set_contract_declaration_arena(eval_scope, None)
         defer st_set_contract_declaration_arena(eval_scope, Some(arena))
-        return with (mem: arena) { instantiate_trait_impl(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, template, owner) }
+        return with (mem: arena) { instantiate_trait_impl_for(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, template, target_trait, owner) }
     }
     let parameters: i64 = ivec_get(template, 5)
     if parameters == 0 {
         return template
     }
-    let trait_ty: i64 = ivec_get(template, 1)
+    let trait_ty: i64 = if target_trait >= 0 { target_trait } else { ivec_get(template, 1) }
     let mut i: i64 = 0
     while i < ivec_len(impl_index_of(decl_scope).trait_implementations) {
         let entry: i64 = ivec_get(impl_index_of(decl_scope).trait_implementations, i)
-        if ivec_get(entry, 8) == template && ivec_get(entry, 2) == owner {
+        if ivec_get(entry, 8) == template && ivec_get(entry, 1) == trait_ty && ivec_get(entry, 2) == owner {
             return entry
         }
         i += 1
     }
     let substitutions: i64 = ivec_new()
+    if ivec_get(template, 1) != trait_ty && !unify_impl_patterns(decl_scope, substitutions, ivec_get(template, 1), trait_ty) {
+        return 0
+    }
     if !unify_impl_patterns(decl_scope, substitutions, ivec_get(template, 2), owner) {
         return 0
     }

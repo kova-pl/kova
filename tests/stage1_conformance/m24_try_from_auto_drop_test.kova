@@ -1,0 +1,330 @@
+//! M24 Track E1 Conformance Test:
+//! - Scheme A `trait From[T]` + `try` single-hop error conversion (and multiple `From` impls)
+//! - Automatic composite `Drop` on normal exit, `try` early return, `break`/`continue`,
+//!   conditional `if` move (1-byte drop flag), and consuming `tx.commit(move self)`
+//! - `std.err.AnyError` automatic `From` conversion + `.context(...)` + zero manual `defer error.drop()`
+//! - `std.io.flush_stdout()`, `std.ffi`, `std.json.JsonBuilder`, `std.http` RAII
+
+package m24_conformance
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.err.{AnyError, ErrorDisplay}
+import std.ffi.{CStr, OutPtr, c_null, from_cstr_ptr, from_raw_bytes, out_i64}
+import std.http.{HttpRequest, HttpResponse, HttpStatus, RoutedResponse}
+import std.io.{flush_stderr, flush_stdout}
+import std.json.{JsonBuilder}
+
+extern "C" fn keel_str_address(s: String) -> i64
+
+// ── 1. Scheme A: Single-Hop From[T] + try ───────────────────────────────────
+
+pub enum DbError {
+    NotFound(String),
+    Busy,
+}
+
+impl ErrorDisplay for DbError {
+    pub fn error_code(self) -> String {
+        return match self {
+            DbError.NotFound(_) => "DB_NOT_FOUND",
+            DbError.Busy => "DB_BUSY",
+        }
+    }
+
+    pub fn error_message(self) -> String {
+        return match self {
+            DbError.NotFound(k) => "missing row: " + k,
+            DbError.Busy => "database busy",
+        }
+    }
+}
+
+pub enum ParseError {
+    BadInt(String),
+}
+
+pub enum AppError {
+    Db(String),
+    Parse(String),
+}
+
+impl From[DbError] for AppError {
+    pub fn from(value: DbError) -> AppError {
+        return AppError.Db(value.error_message())
+    }
+}
+
+impl From[ParseError] for AppError {
+    pub fn from(value: ParseError) -> AppError {
+        return match value {
+            ParseError.BadInt(raw) => AppError.Parse("bad int: " + raw),
+        }
+    }
+}
+
+fn query_db(fail: bool) -> Result[i64, DbError] {
+    if fail { return Err(DbError.NotFound("task#42")) }
+    return Ok(42)
+}
+
+fn parse_num(fail: bool) -> Result[i64, ParseError] {
+    if fail { return Err(ParseError.BadInt("xyz")) }
+    return Ok(7)
+}
+
+fn load_app_value(fail_db: bool, fail_parse: bool) -> Result[i64, AppError] {
+    let a = try query_db(fail_db)
+    let b = try parse_num(fail_parse)
+    return Ok(a + b)
+}
+
+// ── 2. Automatic Composite Drop + Move Tracking + Consuming Commit ──────────
+
+@unique
+struct TraceToken {
+    id: i64,
+    log: *mut i64,
+}
+
+impl Drop for TraceToken {
+    fn drop(move self) -> void {
+        unsafe {
+            let prev = *self.log
+            *self.log = prev * 10 + self.id
+        }
+    }
+}
+
+// Composite struct WITHOUT explicit `@unique` or `impl Drop`!
+struct CompositeBundle {
+    first: TraceToken,
+    second: TraceToken,
+    payload: Bytes,
+}
+
+// Transaction guard: `commit(move self)` consumes it so `Drop` rollback is skipped!
+@unique
+struct TxGuard {
+    rolled_back: *mut i64,
+    committed: *mut i64,
+}
+
+impl TxGuard {
+    fn commit(move self) -> void {
+        let TxGuard { rolled_back: _, committed } = move self
+        unsafe { *committed = *committed + 1 }
+    }
+}
+
+impl Drop for TxGuard {
+    fn drop(move self) -> void {
+        unsafe { *self.rolled_back = *self.rolled_back + 1 }
+    }
+}
+
+fn run_tx(fail_mid: bool, rolled_back: *mut i64, committed: *mut i64) -> Result[i64, AppError] {
+    let tx = TxGuard { rolled_back: rolled_back, committed: committed }
+    let v = try query_db(fail_mid)
+    tx.commit()
+    return Ok(v)
+}
+
+fn run_conditional_move(take_branch: bool, log: *mut i64) -> void {
+    let tok = TraceToken { id: 5, log: log }
+    if take_branch {
+        drop(move tok)
+        unsafe {
+            let prev = *log
+            *log = prev * 10 + 9
+        }
+    }
+}
+
+fn run_loop_drops(log: *mut i64) -> void {
+    let mut i = 1
+    while i <= 4 {
+        let tok = TraceToken { id: i, log: log }
+        if i == 2 {
+            i += 1
+            continue
+        }
+        if i == 3 {
+            break
+        }
+        i += 1
+    }
+}
+
+// ── 3. AnyError Automatic From + .context(...) + Zero Manual defer drop ─────
+
+fn boot_with_context(fail_db: bool) -> Result[i64, AnyError] {
+    let v = try query_db(fail_db).context("booting server")
+    return Ok(v)
+}
+
+fn boot_direct_from(fail_db: bool) -> Result[i64, AnyError] {
+    let v = try query_db(fail_db)
+    return Ok(v)
+}
+
+fn string_err_source(fail: bool) -> Result[i64, String] {
+    if fail { return Err("plain string failure") }
+    return Ok(99)
+}
+
+fn boot_from_string(fail: bool) -> Result[i64, AnyError] {
+    let v = try string_err_source(fail).context("loading config")
+    return Ok(v)
+}
+
+fn main() -> i64 {
+    // Test 1: Scheme A single-hop From + try + explicit AppError.from
+    assert_eq(load_app_value(false, false) catch { -1 }, 49)
+    let db_msg = match load_app_value(true, false) {
+        Ok(_) => "",
+        Err(AppError.Db(m)) => m,
+        Err(AppError.Parse(_)) => "wrong",
+    }
+    assert_eq(db_msg, "missing row: task#42")
+    let parse_msg = match load_app_value(false, true) {
+        Ok(_) => "",
+        Err(AppError.Parse(m)) => m,
+        Err(AppError.Db(_)) => "wrong",
+    }
+    assert_eq(parse_msg, "bad int: xyz")
+    let direct_app = AppError.from(DbError.Busy)
+    assert_eq(match direct_app { AppError.Db(m) => m, _ => "" }, "database busy")
+
+    // Test 2a: Composite Drop in reverse field order (second=2 before first=1) + Bytes auto-drop
+    let mut drop_log = out_i64()
+    {
+        let mut b = Bytes.try_with_capacity(16) catch { Bytes.new() }
+        b.append_str("composite-payload") catch {}
+        let _bundle = CompositeBundle {
+            first: TraceToken { id: 1, log: drop_log.as_mut_ptr() },
+            second: TraceToken { id: 2, log: drop_log.as_mut_ptr() },
+            payload: move b,
+        }
+    }
+    assert_eq(drop_log.get(), 21)
+
+    // Test 2b: Consuming tx.commit(move self) skips Drop; try early return triggers Drop rollback
+    let mut rolled = out_i64()
+    let mut committed = out_i64()
+    assert_eq(run_tx(false, rolled.as_mut_ptr(), committed.as_mut_ptr()) catch { -1 }, 42)
+    assert_eq(committed.get(), 1)
+    assert_eq(rolled.get(), 0)
+    assert(run_tx(true, rolled.as_mut_ptr(), committed.as_mut_ptr()).is_err())
+    assert_eq(committed.get(), 1)
+    assert_eq(rolled.get(), 1)
+
+    // Test 2c: Conditional if-branch move (1-byte drop_flag)
+    let mut cond_a = out_i64()
+    run_conditional_move(true, cond_a.as_mut_ptr())
+    assert_eq(cond_a.get(), 59)
+    let mut cond_b = out_i64()
+    run_conditional_move(false, cond_b.as_mut_ptr())
+    assert_eq(cond_b.get(), 5)
+
+    // Test 2d: Loop break & continue auto-drops
+    let mut loop_log = out_i64()
+    run_loop_drops(loop_log.as_mut_ptr())
+    assert_eq(loop_log.get(), 123)
+
+    // Test 3: AnyError automatic From + .context(...) + zero manual defer error.drop()
+    let baseline = AnyError.live_count()
+    assert_eq(boot_with_context(false) catch { -1 }, 42)
+    {
+        match boot_with_context(true) {
+            Ok(_) => assert(false),
+            Err(move err) => {
+                assert_eq(err.message(), "booting server")
+                assert_eq(err.root_code(), "DB_NOT_FOUND")
+                assert_eq(err.root_message(), "missing row: task#42")
+            },
+        }
+        match boot_direct_from(true) {
+            Ok(_) => assert(false),
+            Err(move err) => {
+                assert_eq(err.code(), "DB_NOT_FOUND")
+                assert_eq(err.message(), "missing row: task#42")
+            },
+        }
+        match boot_from_string(true) {
+            Ok(_) => assert(false),
+            Err(move err) => {
+                assert_eq(err.message(), "loading config")
+                assert_eq(err.root_message(), "plain string failure")
+            },
+        }
+    }
+    assert_eq(AnyError.live_count(), baseline)
+
+    // Test 4: std.io.flush_stdout / flush_stderr + std.ffi + JsonBuilder/Http auto-drop
+    assert_eq(c_null(), 0)
+    assert_eq(from_cstr_ptr(c_null()), "")
+    assert_eq(from_raw_bytes(c_null(), 4), "")
+    let sample = "hello-kova-ffi"
+    let raw_addr = unsafe { keel_str_address(sample) }
+    assert_eq(from_cstr_ptr(raw_addr), "hello-kova-ffi")
+    assert_eq(from_raw_bytes(raw_addr, 5), "hello")
+    let cstr = CStr.from_ptr(raw_addr)
+    assert(!cstr.is_null())
+    assert_eq(cstr.byte_len(), 14)
+    assert_eq(cstr.to_string(), "hello-kova-ffi")
+    assert_eq(CStr.from_ptr(c_null()).to_string_or("fallback"), "fallback")
+
+    let mut out_val = OutPtr[i64].new(11)
+    let out_p = out_val.as_mut_ptr()
+    unsafe { *out_p = 77 }
+    assert_eq(out_val.get(), 77)
+
+    // JsonBuilder auto-drop (no close()) AND idempotent close() (no double-free)
+    {
+        let mut j1 = JsonBuilder.new()
+        j1.begin_object()
+        j1.field_str("status", "ok")
+        j1.end_object()
+        assert_eq(j1.finish(), "{\"status\":\"ok\"}")
+    }
+    {
+        let mut j2 = JsonBuilder.new()
+        defer j2.close()
+        j2.begin_object()
+        j2.field_i64("n", 1)
+        j2.end_object()
+        assert_eq(j2.finish(), "{\"n\":1}")
+    }
+
+    // HttpRequest / HttpResponse / RoutedResponse auto-drop without manual defer body.drop()
+    {
+        let mut req_body = Bytes.try_with_capacity(8) catch { Bytes.new() }
+        req_body.append_str("req-data") catch {}
+        let req = HttpRequest {
+            method: "POST",
+            path: "/tasks",
+            query: "",
+            headers: "",
+            body: move req_body,
+        }
+        assert_eq(req.body_text() catch { "" }, "req-data")
+        let resp = HttpResponse.text(HttpStatus.ok(), "resp-data")
+        let routed = RoutedResponse { response: move resp, allow: "GET, POST" }
+        assert_eq(routed.response.status, 200)
+    }
+
+    // Vec[Bytes] composite auto-drop
+    {
+        let mut vec = Vec[Bytes].new()
+        let mut item = Bytes.try_with_capacity(8) catch { Bytes.new() }
+        item.append_str("item0") catch {}
+        vec.push(move item)
+        assert_eq(vec.len(), 1)
+    }
+
+    println("m24_try_from_auto_drop PASS")
+    flush_stdout()
+    flush_stderr()
+    return 0
+}
