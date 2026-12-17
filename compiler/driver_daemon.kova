@@ -6,6 +6,7 @@ package kova_stage1
 import build_cas
 import daemon_protocol
 import driver_cli
+import driver_daemon_query
 import driver_stdio
 import host_frontend_cache
 import host_hardening.{host_daemon_rss_exceeded}
@@ -19,7 +20,7 @@ import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder, JsonCursor}
 import std.mem.{ArenaMgr}
 import std.process.{env_get}
-import std.text.{copy_string, starts_with}
+import std.text.{copy_string, ends_with, starts_with}
 
 extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
 extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
@@ -86,12 +87,17 @@ pub fn driver_daemon_usage() -> String {
         "  dev-register --workspace <dir> [--target <t>] [--hotpatch-sock <path>] [--watch <path>] [--session <id>] [--socket <path>] [--json]\n" +
         "                                Register a dev hot-reload session\n" +
         "  dev-unregister --session <id> [--socket <path>] [--json]\n" +
-        "                                Unregister a dev hot-reload session\n\n" +
+        "                                Unregister a dev hot-reload session\n" +
+        "  query-check <entry.kova> [--socket <path>] [--sysroot <path>] [--json]\n" +
+        "                                Run incremental QueryDb check against the warm daemon\n\n" +
         "Environment:\n" +
         "  KOVA_DAEMON=1                 Route check/build/run/test through the warm daemon\n" +
         "  KOVA_DAEMON_SOCK=<path>       Override daemon Unix domain socket path\n" +
         "  KOVA_DAEMON_IDLE_SECS=<N>     Idle auto-exit timeout in seconds (default 600, 0 disables)\n" +
-        "  KOVA_DAEMON_STRICT=1          Fail instead of falling back locally if daemon is unavailable\n"
+        "  KOVA_DAEMON_MAX_RSS_MB=<N>    Daemon RSS watermark & QueryDb eviction budget (default 1536)\n" +
+        "  KOVA_DAEMON_STRICT=1          Fail instead of falling back locally if daemon is unavailable\n" +
+        "  KOVA_QUERY_CHECK=1            Route simple `kova check <file.kova>` onto QueryDb fastpath\n" +
+        "  KOVA_STD_SYSROOT=<path>       Pre-hydrate daemon QueryDb from KSYS1 std.sysroot bundle\n"
 }
 
 fn daemon_now_ns() -> u64 {
@@ -462,6 +468,7 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
                             start_ms: i64, idle_ttl_ms: i64,
                             orig_argc: i32, orig_c_argv: i64,
                             sessions: DomainVec[DaemonDevSession],
+                            query_state: DaemonQueryState,
                             mut requests_served: i64, mut next_session_num: i64, mut last_activity_ms: i64,
                             exec_fn: fn(DomainVec[String], String) -> i64,
                             reset_fn: fn() -> void) -> DaemonConnOutcome {
@@ -488,7 +495,8 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
     }
     if req.op == "status" {
         let uptime = daemon_now_ms() - start_ms
-        let resp = daemon_encode_status_response(pid, sock_path, compiler_digest, uptime, requests_served, idle_ttl_ms, sessions)
+        let qstatus = daemon_query_status(query_state)
+        let resp = daemon_encode_status_response_with_query(pid, sock_path, compiler_digest, uptime, requests_served, idle_ttl_ms, sessions, qstatus)
         let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
@@ -510,6 +518,20 @@ fn daemon_handle_connection(client_fd: i32, server_arena: ArenaMgr,
         last_activity_ms = daemon_now_ms()
         let resp = daemon_encode_dev_session_response(req.session_id, removed, sessions.len())
         let _ = daemon_send_frame(client_fd, resp, daemon_deadline_ms(5000))
+        return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
+    }
+    if req.op == "query_check" {
+        if req.compiler_digest != "" && req.compiler_digest != compiler_digest {
+            let _ = daemon_send_frame(client_fd, daemon_encode_error_response("compiler_digest mismatch"), daemon_deadline_ms(5000))
+            return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
+        }
+        requests_served += 1
+        last_activity_ms = daemon_now_ms()
+        let qresp = daemon_query_check_entry(server_arena, query_state, req.cwd, req.entry_path, req.sysroot_path)
+        defer daemon_query_check_response_destroy(qresp)
+        let encoded = daemon_encode_query_check_response(qresp)
+        last_activity_ms = daemon_now_ms()
+        let _ = daemon_send_frame(client_fd, encoded, daemon_deadline_ms(300000))
         return DaemonConnOutcome { stop_after: false, requests_served: requests_served, next_session_num: next_session_num, last_activity_ms: last_activity_ms }
     }
     if req.op == "exec" {
@@ -552,6 +574,10 @@ fn driver_daemon_serve(argv: DomainVec[String], sock_override: String, idle_secs
         // Pre-warm compiler digest and runtime ABI header hash in the persistent HfcScope.
         prewarm_fn()
 
+        // Hold persistent QueryDb pre-hydrated with std.sysroot (if available) and bounded LRU.
+        let query_state = daemon_query_state_new(compiler_exe)
+        defer daemon_query_state_destroy(query_state)
+
         let orig_argv_storage = DomainVec[i64].new()
         let orig_c_argv = daemon_build_c_argv(argv, orig_argv_storage)
         defer daemon_free_c_argv(orig_c_argv, orig_argv_storage)
@@ -585,7 +611,7 @@ fn driver_daemon_serve(argv: DomainVec[String], sock_override: String, idle_secs
             let conn_arena = ArenaMgr.unbounded()
             let outcome = with (mem: conn_arena) {
                 daemon_handle_connection(client_fd, server_arena, pid, sock_path, compiler_exe, compiler_digest,
-                    start_ms, idle_ttl_ms, orig_argc, orig_c_argv, sessions,
+                    start_ms, idle_ttl_ms, orig_argc, orig_c_argv, sessions, query_state,
                     requests_served, next_session_num, last_activity_ms, exec_fn, reset_fn)
             }
             conn_arena.destroy()
@@ -652,6 +678,8 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
     let mut workspace_root = ""
     let mut target = ""
     let mut hotpatch_sock = ""
+    let mut entry_path = ""
+    let mut sysroot_override = ""
     let watch_paths = DomainVec[String].new()
     defer watch_paths.drop()
 
@@ -677,7 +705,8 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
             p += 1
         }
         if name == "--socket" || name == "--idle-secs" || name == "--session" ||
-           name == "--workspace" || name == "--target" || name == "--hotpatch-sock" || name == "--watch" {
+           name == "--workspace" || name == "--target" || name == "--hotpatch-sock" ||
+           name == "--watch" || name == "--sysroot" {
             if !has_eq {
                 if i >= argv.len() {
                     return driver_write("kova daemon: missing value for " + name + "\n", err, DRIVER_USAGE)
@@ -696,6 +725,11 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
             else if name == "--target" { target = value }
             else if name == "--hotpatch-sock" { hotpatch_sock = value }
             else if name == "--watch" { watch_paths.push(value) }
+            else if name == "--sysroot" { sysroot_override = value }
+            continue
+        }
+        if sub == "query-check" && !starts_with(arg, "-") && entry_path == "" {
+            entry_path = arg
             continue
         }
         return driver_write("kova daemon: unknown option `" + arg + "`\n", err, DRIVER_USAGE)
@@ -778,6 +812,35 @@ pub fn driver_daemon_cli(argv: DomainVec[String], compiler: String,
             return driver_write("kova daemon: " + error + "\n", err, DRIVER_FAILURE)
         }
         return driver_write(resp + "\n", out, DRIVER_SUCCESS)
+    }
+
+    if sub == "query-check" {
+        if entry_path == "" {
+            return driver_write("kova daemon query-check requires <entry.kova>\n", err, DRIVER_USAGE)
+        }
+        if daemon_ping(sock_path, 200).is_err() {
+            let child = daemon_spawn_detached(compiler_exe, sock_path, idle_secs)
+            if child < 0 {
+                return driver_write("kova daemon: failed to spawn background server\n", err, DRIVER_FAILURE)
+            }
+            let Some(_pong) = daemon_wait_for_ping(sock_path, 5000) else {
+                return driver_write("kova daemon: timed out waiting for server at " + sock_path + "\n", err, DRIVER_FAILURE)
+            }
+        }
+        let cwd = unsafe { keel_os_cwd() }
+        let sysroot = if sysroot_override != "" { sysroot_override } else { daemon_env_get("KOVA_STD_SYSROOT") ?? { "" } }
+        let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot)
+        let raw = daemon_rpc(sock_path, req, 500, 300000) catch error {
+            return driver_write("kova daemon: " + error + "\n", err, DRIVER_FAILURE)
+        }
+        let qresp = daemon_decode_query_check_response(raw) catch error {
+            return driver_write("kova daemon: " + error + "\n", err, DRIVER_FAILURE)
+        }
+        defer daemon_query_check_response_destroy(qresp)
+        if json_mode {
+            return driver_write(raw + "\n", out, qresp.exit_code)
+        }
+        return daemon_query_render_check_output(qresp, false, out, err)
     }
 
     return driver_write("kova daemon: unknown subcommand `" + sub + "`\n" + driver_daemon_usage(), err, DRIVER_USAGE)
@@ -942,4 +1005,51 @@ pub fn driver_daemon_exec_capture(compiler: String, sock_path: String,
     let resp = daemon_decode_exec_response(raw) catch { return None }
     if !resp.ok { return None }
     return Some(resp)
+}
+
+pub fn driver_daemon_try_query_check(argv: DomainVec[String], compiler: String,
+                                     out: fn(String) -> bool, err: fn(String) -> bool) -> Option[i64] {
+    if (daemon_env_get("KOVA_QUERY_CHECK") ?? { "" }) != "1" { return None }
+    if argv.len() < 3 || argv.index_get(1) != "check" { return None }
+    let mut entry_path = ""
+    let mut json_mode = false
+    let mut use_daemon = (daemon_env_get("KOVA_DAEMON") ?? { "" }) == "1"
+    let mut i: i64 = 2
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        i += 1
+        if arg == "--json" || arg == "--format=json" { json_mode = true; continue }
+        if arg == "--daemon" { use_daemon = true; continue }
+        if starts_with(arg, "-") { return None }
+        if entry_path != "" { return None }
+        entry_path = arg
+    }
+    if entry_path == "" || !ends_with(entry_path, ".kova") { return None }
+    let cwd = unsafe { keel_os_cwd() }
+    let compiler_exe = daemon_compiler_executable(compiler)
+    if !driver_daemon_in_server() {
+        let compiler_digest = daemon_compiler_digest(compiler_exe)
+        let sock_path = daemon_resolve_socket("", compiler_digest)
+        let alive = daemon_ping(sock_path, 150).is_ok()
+        if use_daemon || alive {
+            if !alive {
+                let child = daemon_spawn_detached(compiler_exe, sock_path, daemon_default_idle_secs())
+                if child >= 0 {
+                    let _ = daemon_wait_for_ping(sock_path, 2000)
+                }
+            }
+            let sysroot = daemon_env_get("KOVA_STD_SYSROOT") ?? { "" }
+            let req = daemon_encode_query_check_request(compiler_digest, cwd, entry_path, sysroot)
+            if let Ok(raw) = daemon_rpc(sock_path, req, 300, 300000) {
+                if let Ok(qresp) = daemon_decode_query_check_response(raw) {
+                    defer daemon_query_check_response_destroy(qresp)
+                    if json_mode {
+                        return Some(driver_write(raw + "\n", out, qresp.exit_code))
+                    }
+                    return Some(daemon_query_render_check_output(qresp, false, out, err))
+                }
+            }
+        }
+    }
+    return Some(daemon_query_check_standalone(compiler_exe, cwd, entry_path, json_mode, out, err))
 }

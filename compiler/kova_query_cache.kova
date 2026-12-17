@@ -4,6 +4,7 @@
 //! `QueryDb` on daemon startup with 0 re-parses for unchanged packages.
 package kova_stage1
 
+import build_cas.{BuildCacheFs}
 import runtime_abi
 import kova_hir_pool
 import kova_query_model
@@ -11,11 +12,6 @@ import kova_query_graph
 import stage1.pir.cbpir_format.{cbpir_validate_blob}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.bytes.{DomainBytes}
-import std.fs.{OsFs}
-import std.bytes.{Bytes}
-import std.bytes.bytesize.{ByteSize}
-import std.mem.buffer.{buffer_copy}
-import std.internal.rt.{keel_bytes_data}
 import std.fmt.{fmt_i64, fmt_u64}
 
 pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
@@ -529,32 +525,14 @@ pub fn cache_pkg_stem(pkg_name: String, input_digest: u64) -> String {
     return buf_as_str(b)
 }
 
-fn cache_write_domain_bytes(fs: OsFs, rel_path: String, data: DomainBytes) -> Result[void, String] {
-    let n = data.len()
-    let mut out = Bytes.try_with_capacity(if n <= 0 { 1 } else { n }) catch { return Err("cache: oom write buf") }
-    defer out.drop()
-    if n > 0 {
-        let dst = unsafe { builtin.lossy_to[i64](builtin.addr(keel_bytes_data(out.runtime_handle()))) }
-        let src = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
-        buffer_copy(dst, src, n)
-        out.set_len(n)
-    }
-    fs.write_bytes_atomic(rel_path, mut out) catch { return Err("cache: write_bytes_atomic failed for " + rel_path) }
+fn cache_write_domain_bytes(fs: BuildCacheFs, rel_path: String, data: DomainBytes) -> Result[void, String] {
+    fs.write_bytes_atomic(rel_path, data) catch { return Err("cache: write_bytes_atomic failed for " + rel_path) }
     return Ok(void)
 }
 
-fn cache_read_domain_bytes(fs: OsFs, rel_path: String) -> Result[DomainBytes, String] {
-    let raw = fs.read_bytes(rel_path, ByteSize.b(KQ_CACHE_MAX_FILE_BYTES)) catch {
+fn cache_read_domain_bytes(fs: BuildCacheFs, rel_path: String) -> Result[DomainBytes, String] {
+    let out = fs.read_bytes(rel_path, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) catch {
         return Err("cache: read_bytes failed for " + rel_path)
-    }
-    defer raw.drop()
-    let n = raw.len()
-    let out = DomainBytes.owned_with_capacity(if n <= 0 { 1 } else { n }) catch { return Err("cache: oom read buf") }
-    if n > 0 {
-        let dst = unsafe { builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr())) }
-        let src = unsafe { builtin.lossy_to[i64](builtin.addr(keel_bytes_data(raw.runtime_handle()))) }
-        buffer_copy(dst, src, n)
-        out.set_len(n)
     }
     return Ok(out)
 }
@@ -600,7 +578,7 @@ pub fn flush_pkg_to_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Result
     )
     defer sidecar_bytes.drop()
 
-    let fs = OsFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
+    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
     defer fs.destroy()
     try cache_write_domain_bytes(fs, stem + ".bpir", ae.cbpir_bytes)
     try cache_write_domain_bytes(fs, stem + ".exports", sidecar_bytes)
@@ -632,7 +610,7 @@ pub fn hydrate_pkg_from_cache(cache_dir: String, db: QueryDb, pkg_id: u32) -> Re
     let bpir_rel = stem + ".bpir"
     let exp_rel = stem + ".exports"
 
-    let fs = OsFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
+    let fs = BuildCacheFs.open(cache_dir) catch { return Err("cache: cannot open cache dir " + cache_dir) }
     defer fs.destroy()
     if !fs.is_file(bpir_rel) || !fs.is_file(exp_rel) {
         return Ok(false)

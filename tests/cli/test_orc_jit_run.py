@@ -54,6 +54,28 @@ class OrcJitRunTest(unittest.TestCase):
         )
 
     def test_hello_and_fallback_parity(self):
+        # Default Debug `kova run` & `kova test` (with KEEL_JIT_RUN unset) use ORC JITLink.
+        env_default = os.environ.copy()
+        env_default.pop("KEEL_JIT_RUN", None)
+        env_default.pop("KOVA_JIT_RUN", None)
+        env_default["KEEL_SOURCE_ROOT"] = str(ROOT)
+        env_default["KOVA_STD_DIR"] = str(ROOT / "std")
+        env_default["KEEL_STD_DIR"] = str(ROOT / "std")
+        env_default["KEEL_GLOBAL_CACHE_DIR"] = str(self.cache)
+        env_default["KEEL_JIT_RUN_TRACE"] = "1"
+        default_run = subprocess.run(
+            [str(self.compiler), "run", str(ROOT / "examples" / "hello.kova")],
+            cwd=str(self.tmp_path),
+            env=env_default,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(default_run.returncode, 0, default_run.stderr)
+        self.assertEqual(default_run.stdout, "Hello, World!\n")
+        if _jit_supported():
+            self.assertIn("kova jit-run ok ", default_run.stderr)
+
         jit = self.run_kova(
             ["run", str(ROOT / "examples" / "hello.kova")],
             extra_env={"KEEL_JIT_RUN": "1", "KEEL_JIT_RUN_TRACE": "1"},

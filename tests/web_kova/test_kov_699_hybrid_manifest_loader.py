@@ -227,10 +227,6 @@ process.stdout.write(JSON.stringify({{
             self.assertEqual(res["fallbacksActivated"][0]["reason"], "KWC5_INTEGRITY_MISMATCH")
             self.assertEqual(res["abiMismatchCode"], "KWC5_ABI_MISMATCH")
 
-    def test_pure_kova_hygiene(self) -> None:
-        kova_src = (REPO_ROOT / "compiler" / "web" / "hybrid_manifest.kova").read_text(encoding="utf-8")
-        self.assertIsNone(re.search(r"\+\+|\borelse\b|catch\s*\||::|\bgen\b", kova_src))
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -548,6 +548,137 @@ class KovaDaemonTests(unittest.TestCase):
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(sock_path.exists())
 
+    def test_sysroot_build_and_daemon_persistent_query_check(self):
+        std_dir = self.root / "mini_std"
+        std_dir.mkdir()
+        (std_dir / "fast_math.kova").write_text(
+            "package std.fast_math\n"
+            "pub const FAST_SCALE: i64 = 100\n"
+            "pub fn scale_val(x: i64) -> i64 { return x * FAST_SCALE }\n",
+            encoding="utf-8",
+        )
+        bundle = self.root / "std.sysroot"
+        base_env = _clean_env(self.cache)
+
+        built = subprocess.run(
+            [KOVA, "sysroot", "build", "--std-dir", str(std_dir), "-o", str(bundle), "--strict", "--json"],
+            cwd=self.root, env=base_env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+        binfo = json.loads(built.stdout)
+        self.assertTrue(binfo["ok"])
+        self.assertEqual(binfo["module_count"], 1)
+        self.assertEqual(binfo["skipped_modules"], 0)
+        self.assertTrue(bundle.is_file())
+
+        verified = subprocess.run(
+            [KOVA, "sysroot", "verify", str(bundle), "--json"],
+            cwd=self.root, env=base_env, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        vinfo = json.loads(verified.stdout)
+        self.assertTrue(vinfo["ok"])
+        self.assertEqual(vinfo["module_count"], 1)
+
+        sock = self._sock("qdb.sock")
+        denv = _clean_env(self.cache, KOVA_STD_SYSROOT=str(bundle), KOVA_DAEMON_SOCK=str(sock))
+        started = subprocess.run(
+            [KOVA, "daemon", "start", "--socket", str(sock), "--idle-secs", "30", "--json"],
+            cwd=self.root, env=denv, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+        st = json.loads(started.stdout)
+        self.assertIn("query_db", st)
+        self.assertTrue(st["query_db"]["sysroot_loaded"])
+        self.assertEqual(st["query_db"]["sysroot_modules"], 1)
+
+        ws = self.root / "ws"
+        ws.mkdir()
+        lib_file = ws / "lib_a.kova"
+        app_file = ws / "app.kova"
+        lib_file.write_text(
+            "package demo.lib_a\n"
+            "import std.fast_math\n"
+            "fn priv_bias() -> i64 { return 1 }\n"
+            "pub fn compute(x: i64) -> i64 { return scale_val(x) + priv_bias() }\n",
+            encoding="utf-8",
+        )
+        app_file.write_text(
+            "package demo.app\n"
+            "import demo.lib_a\n"
+            "pub fn run_calc(v: i64) -> i64 { return compute(v) }\n",
+            encoding="utf-8",
+        )
+
+        # 1. Cold query-check: user pkgs computed, pre-hydrated std.fast_math GREEN skipped.
+        q1_proc = subprocess.run(
+            [KOVA, "daemon", "query-check", str(app_file), "--socket", str(sock), "--json"],
+            cwd=ws, env=denv, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(q1_proc.returncode, 0, q1_proc.stdout + q1_proc.stderr)
+        q1 = json.loads(q1_proc.stdout)
+        self.assertTrue(q1["ok"])
+        self.assertTrue(q1["sysroot_loaded"])
+        self.assertEqual(q1["total_errors"], 0)
+        self.assertEqual(q1["recomputed_pkgs"], 2)
+        self.assertEqual(q1["green_skipped_pkgs"], 1)
+
+        # 2. Warm unchanged query-check: 0 recomputed, all 3 GREEN skipped.
+        q2_proc = subprocess.run(
+            [KOVA, "daemon", "query-check", str(app_file), "--socket", str(sock), "--json"],
+            cwd=ws, env=denv, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(q2_proc.returncode, 0, q2_proc.stdout + q2_proc.stderr)
+        q2 = json.loads(q2_proc.stdout)
+        self.assertEqual(q2["recomputed_pkgs"], 0)
+        self.assertEqual(q2["green_skipped_pkgs"], 3)
+
+        # 3. Private body edit in lib_a triggers Red-Green early cutoff (app stays GREEN!).
+        time.sleep(0.02)
+        lib_file.write_text(
+            "package demo.lib_a\n"
+            "import std.fast_math\n"
+            "fn priv_bias() -> i64 { return 42 }\n"
+            "pub fn compute(x: i64) -> i64 { return scale_val(x) + priv_bias() }\n",
+            encoding="utf-8",
+        )
+        q3_proc = subprocess.run(
+            [KOVA, "daemon", "query-check", str(app_file), "--socket", str(sock), "--json"],
+            cwd=ws, env=denv, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(q3_proc.returncode, 0, q3_proc.stdout + q3_proc.stderr)
+        q3 = json.loads(q3_proc.stdout)
+        self.assertEqual(q3["recomputed_pkgs"], 1)
+        self.assertEqual(q3["green_skipped_pkgs"], 2)
+        self.assertGreaterEqual(q3["exports_green_cutoffs"], 1)
+
+        # 4. KOVA_QUERY_CHECK=1 fastpath via `kova check` hits the warm daemon QueryDb.
+        qenv = _clean_env(self.cache, KOVA_STD_SYSROOT=str(bundle), KOVA_DAEMON_SOCK=str(sock), KOVA_QUERY_CHECK="1")
+        q4_proc = subprocess.run(
+            [KOVA, "check", str(app_file), "--json"],
+            cwd=ws, env=qenv, text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(q4_proc.returncode, 0, q4_proc.stdout + q4_proc.stderr)
+        q4 = json.loads(q4_proc.stdout)
+        self.assertEqual(q4["recomputed_pkgs"], 0)
+        self.assertEqual(q4["green_skipped_pkgs"], 3)
+
+        # 5. Type error reports non-zero exit code and diagnostic cleanly.
+        bad_file = ws / "bad.kova"
+        bad_file.write_text(
+            "package demo.bad\n"
+            "pub fn oops() -> i64 { return true }\n",
+            encoding="utf-8",
+        )
+        q5_proc = subprocess.run(
+            [KOVA, "daemon", "query-check", str(bad_file), "--socket", str(sock), "--json"],
+            cwd=ws, env=denv, text=True, capture_output=True, timeout=30,
+        )
+        self.assertNotEqual(q5_proc.returncode, 0)
+        q5 = json.loads(q5_proc.stdout)
+        self.assertGreater(q5["total_errors"], 0)
+        self.assertTrue(q5["diagnostics"])
+
 
 if __name__ == "__main__":
     unittest.main()

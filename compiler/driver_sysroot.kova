@@ -1,0 +1,504 @@
+//! CLI subcommand (`kova sysroot build|verify|path`) and bundle discovery for
+//! precompiled `std.sysroot` (`KSYS1`) bundles.
+package kova_stage1
+
+import build_cas
+import driver_cli
+import host_directory
+import host_platform
+import kova_hir_borrow
+import kova_hir_model
+import kova_hir_pool
+import kova_query_graph
+import kova_query_scan
+import kova_std_sysroot
+import kova_syntax_arena
+import kova_syntax_decl
+import runtime_abi
+import stage1.pir.cbpir_format.{cbpir_validate_blob}
+import stage1.pir.hir_to_cbpir.{hir_emit_cbpir_with_files}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.json.{JsonBuilder}
+import std.process.{env_get}
+import std.text.{copy_string, ends_with, starts_with}
+
+pub fn driver_sysroot_usage() -> String {
+    return "Usage: kova sysroot <subcommand> [options]\n\n" +
+        "  build [--std-dir <dir>] [-o <path> | --out <path>] [--strict] [--json] [<file.kova>...]\n" +
+        "                                Compile std sources into a verified KSYS1 std.sysroot bundle\n" +
+        "  verify [<path>] [--json]\n" +
+        "                                Validate a KSYS1 std.sysroot bundle (header, BLAKE3, FNV64)\n" +
+        "  path [--json]\n" +
+        "                                Show the resolved std.sysroot path and availability\n\n" +
+        "Environment:\n" +
+        "  KOVA_STD_SYSROOT=<path>       Override precompiled std.sysroot bundle path\n" +
+        "  KOVA_STD_DIR=<dir>            Override std source directory\n"
+}
+
+fn sysroot_is_dir(path: String) -> bool {
+    if path == "" { return false }
+    let d = unsafe { keel_rt_host_dir_open(path) }
+    if d == 0 { return false }
+    unsafe { keel_rt_host_dir_close(d) }
+    return true
+}
+
+fn sysroot_compiler_exe(compiler: String) -> String {
+    let exe = unsafe { keel_rt_host_executable() }
+    if exe != "" { return exe }
+    return hps_compiler_path(compiler)
+}
+
+pub fn sysroot_default_bundle_path(compiler: String) -> String {
+    let env_path = env_get("KOVA_STD_SYSROOT") ?? { "" }
+    if env_path != "" { return env_path }
+    let cas_root = build_cas_resolve_root("", host_os())
+    if cas_root.path != "" {
+        return host_path_join(host_path_join(cas_root.path, "sysroot"), "std.sysroot")
+    }
+    let exe = sysroot_compiler_exe(compiler)
+    if exe != "" {
+        let dir = host_path_dirname(exe)
+        if dir != "" { return host_path_join(dir, "std.sysroot") }
+    }
+    return "std.sysroot"
+}
+
+pub fn sysroot_find_existing_bundle(compiler: String) -> String {
+    let env_path = env_get("KOVA_STD_SYSROOT") ?? { "" }
+    if env_path != "" {
+        return if unsafe { keel_file_exists(env_path) } != 0 { env_path } else { "" }
+    }
+    let exe = sysroot_compiler_exe(compiler)
+    if exe != "" {
+        let exe_dir = host_path_dirname(exe)
+        if exe_dir != "" {
+            let beside = host_path_join(exe_dir, "std.sysroot")
+            if unsafe { keel_file_exists(beside) } != 0 { return beside }
+            let parent = host_path_dirname(exe_dir)
+            if parent != "" {
+                let sdk_lib = host_path_join(host_path_join(parent, "lib"), "std.sysroot")
+                if unsafe { keel_file_exists(sdk_lib) } != 0 { return sdk_lib }
+            }
+        }
+    }
+    let cas_root = build_cas_resolve_root("", host_os())
+    if cas_root.path != "" {
+        let cached = host_path_join(host_path_join(cas_root.path, "sysroot"), "std.sysroot")
+        if unsafe { keel_file_exists(cached) } != 0 { return cached }
+    }
+    return ""
+}
+
+pub fn sysroot_discover_std_dir(explicit: String, compiler: String) -> String {
+    if explicit != "" { return explicit }
+    let kova_std = env_get("KOVA_STD_DIR") ?? { "" }
+    if kova_std != "" && sysroot_is_dir(kova_std) { return kova_std }
+    let keel_std = env_get("KEEL_STD_DIR") ?? { "" }
+    if keel_std != "" && sysroot_is_dir(keel_std) { return keel_std }
+    let src_root = env_get("KEEL_SOURCE_ROOT") ?? { "" }
+    if src_root != "" {
+        let candidate = host_path_join(src_root, "std")
+        if sysroot_is_dir(candidate) { return candidate }
+    }
+    let exe = sysroot_compiler_exe(compiler)
+    if exe != "" {
+        let exe_dir = host_path_dirname(exe)
+        if exe_dir != "" {
+            let sibling = host_path_join(exe_dir, "std")
+            if sysroot_is_dir(sibling) { return sibling }
+            let parent = host_path_dirname(exe_dir)
+            if parent != "" {
+                let up = host_path_join(parent, "std")
+                if sysroot_is_dir(up) { return up }
+            }
+        }
+    }
+    if sysroot_is_dir("std") { return "std" }
+    return ""
+}
+
+fn sysroot_collect_dir_files(dir_path: String, rel_prefix: String, out: DomainVec[(String, String)]) {
+    let names = DomainVec[String].new()
+    defer names.drop()
+    hps_list_names(dir_path, names) catch { return }
+    let mut i: i64 = 0
+    while i < names.len() {
+        let name = names.index_get(i)
+        i += 1
+        if name == "" || starts_with(name, ".") { continue }
+        let full = host_path_join(dir_path, name)
+        let rel = if rel_prefix == "" { name } else { rel_prefix + "/" + name }
+        if sysroot_is_dir(full) {
+            sysroot_collect_dir_files(full, rel, out)
+        } else if ends_with(name, ".kova") && !ends_with(name, "_test.kova") {
+            let content = unsafe { keel_read_file(full) }
+            out.push((rel, content))
+        }
+    }
+}
+
+struct SysrootFilterGroup {
+    pkg_name: String,
+    file_indices: DomainVec[i64],
+    imports: DomainVec[String],
+}
+
+fn sysroot_destroy_filter_groups(groups: DomainVec[SysrootFilterGroup]) {
+    let mut i: i64 = 0
+    while i < groups.len() {
+        let g = groups.index_get(i)
+        g.file_indices.destroy()
+        g.imports.destroy()
+        i += 1
+    }
+    groups.destroy()
+}
+
+fn sysroot_filter_eligible_sources(std_files: DomainVec[(String, String)]) -> (DomainVec[(String, String)], i64) {
+    let groups = DomainVec[SysrootFilterGroup].with_capacity(32)
+    defer sysroot_destroy_filter_groups(groups)
+    let by_name = DomainMap[String, i64].with_capacity(32)
+    defer by_name.destroy()
+
+    let mut i: i64 = 0
+    while i < std_files.len() {
+        let pair = std_files.index_get(i)
+        let hdr = scan_package_imports(pair.1)
+        let pname = if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { pair.0 }
+        let gidx = if let Some(ex) = by_name.get(pname) {
+            ex
+        } else {
+            let idx = groups.len()
+            groups.push(SysrootFilterGroup {
+                pkg_name: pname,
+                file_indices: DomainVec[i64].with_capacity(2),
+                imports: DomainVec[String].with_capacity(4),
+            })
+            let _ = by_name.insert(pname, idx)
+            idx
+        }
+        let g = groups.index_get(gidx)
+        g.file_indices.push(i)
+        let mut k: i64 = 0
+        while k < hdr.imports.len() {
+            g.imports.push(hdr.imports.index_get(k))
+            k += 1
+        }
+        hdr.destroy()
+        i += 1
+    }
+
+    let gcount = groups.len()
+    let target = HirTargetLayout.host_default()
+    let passed = DomainMap[String, PkgExports].with_capacity(gcount)
+    let failed = DomainMap[String, bool].with_capacity(gcount)
+    defer {
+        for entry in passed { entry.value.destroy() }
+        passed.destroy()
+        failed.destroy()
+    }
+
+    let mut skipped: i64 = 0
+    let mut progress = true
+    let mut rounds: i64 = 0
+    while progress && rounds <= gcount {
+        progress = false
+        rounds += 1
+        let mut gi: i64 = 0
+        while gi < gcount {
+            let g = groups.index_get(gi)
+            gi += 1
+            if passed.contains(g.pkg_name) || failed.contains(g.pkg_name) { continue }
+
+            // Check if all in-set dependencies have resolved
+            let mut dep_failed = false
+            let mut dep_pending = false
+            let mut k: i64 = 0
+            while k < g.imports.len() {
+                let imp = g.imports.index_get(k)
+                k += 1
+                if imp == g.pkg_name { continue }
+                if by_name.contains(imp) {
+                    if failed.contains(imp) { dep_failed = true; break }
+                    if !passed.contains(imp) { dep_pending = true }
+                }
+            }
+            if dep_failed {
+                let _ = failed.insert(g.pkg_name, true)
+                skipped += 1
+                progress = true
+                continue
+            }
+            if dep_pending { continue }
+
+            progress = true
+            let asts = DomainVec[AstArena].with_capacity(g.file_indices.len())
+            let paths = DomainVec[String].with_capacity(g.file_indices.len())
+            let mut fi: i64 = 0
+            while fi < g.file_indices.len() {
+                let pair = std_files.index_get(g.file_indices.index_get(fi))
+                paths.push(pair.0)
+                asts.push(parse_source(pair.1, pair.0, builtin.truncate[u16](fi)))
+                fi += 1
+            }
+            let merged = PkgExports.new("")
+            k = 0
+            while k < g.imports.len() {
+                let imp = g.imports.index_get(k)
+                k += 1
+                if let Some(dep_exp) = passed.get(imp) {
+                    merged.merge_from(dep_exp)
+                }
+            }
+            let hir = lower_ast_to_hir(asts, merged, target)
+            merged.destroy()
+            fi = 0
+            while fi < asts.len() { asts.index_get(fi).destroy(); fi += 1 }
+            asts.destroy()
+
+            let mut ok = hir.error_count() == 0
+            if ok {
+                let cbpir_res = hir_emit_cbpir_with_files(hir, paths, false)
+                if let Ok(blob) = cbpir_res {
+                    let val = cbpir_validate_blob(blob)
+                    blob.drop()
+                    if val.is_err() { ok = false }
+                } else {
+                    ok = false
+                }
+            }
+            paths.destroy()
+            if ok {
+                let exp = query_clone_pkg_exports(hir.exports)
+                let _ = passed.insert(g.pkg_name, exp)
+            } else {
+                let _ = failed.insert(g.pkg_name, true)
+                skipped += 1
+            }
+            hir.destroy()
+        }
+    }
+
+    let kept = DomainVec[(String, String)].with_capacity(std_files.len())
+    let mut gi: i64 = 0
+    while gi < gcount {
+        let g = groups.index_get(gi)
+        if passed.contains(g.pkg_name) {
+            let mut fi: i64 = 0
+            while fi < g.file_indices.len() {
+                kept.push(std_files.index_get(g.file_indices.index_get(fi)))
+                fi += 1
+            }
+        } else if !failed.contains(g.pkg_name) {
+            skipped += 1
+        }
+        gi += 1
+    }
+    return (kept, skipped)
+}
+
+fn sysroot_build_with_fallback(std_files: DomainVec[(String, String)], out_path: String,
+                               strict: bool) -> Result[(SysrootStats, i64), String] {
+    let parent = host_path_dirname(out_path)
+    if parent != "" && parent != "." {
+        let _ = hps_create_directory(parent)
+    }
+    let direct = sysroot_build_from_sources(std_files, out_path)
+    if let Ok(stats) = direct {
+        return Ok((stats, 0))
+    }
+    if strict {
+        return match direct {
+            Ok(stats) => Ok((stats, 0)),
+            Err(e) => Err(e),
+        }
+    }
+    let (filtered, skipped) = sysroot_filter_eligible_sources(std_files)
+    defer filtered.destroy()
+    if filtered.is_empty() {
+        return match direct {
+            Ok(stats) => Ok((stats, 0)),
+            Err(e) => Err(e),
+        }
+    }
+    let stats = try sysroot_build_from_sources(filtered, out_path)
+    return Ok((stats, skipped))
+}
+
+fn sysroot_encode_build_json(out_path: String, std_dir: String, stats: SysrootStats, skipped_modules: i64) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("ok", true)
+    json.field_str("path", out_path)
+    json.field_str("std_dir", std_dir)
+    json.field_i64("module_count", stats.module_count)
+    json.field_i64("file_count", stats.file_count)
+    json.field_i64("skipped_modules", skipped_modules)
+    json.field_i64("total_bytes", stats.total_bytes)
+    json.field_i64("exports_bytes", stats.exports_bytes)
+    json.field_i64("cbpir_bytes", stats.cbpir_bytes)
+    json.field_str("manifest_blake3", stats.manifest_blake3_hex)
+    json.field_i64("build_time_us", stats.build_time_ns / 1000)
+    json.end_object()
+    return json.finish()
+}
+
+fn sysroot_verify_bundle_file(path: String, json_mode: bool,
+                              out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    if path == "" || unsafe { keel_file_exists(path) } == 0 {
+        return driver_write("kova sysroot: bundle not found: " + path + "\n", err, DRIVER_FAILURE)
+    }
+    let db = QueryDb.new()
+    defer db.destroy()
+    let stats = sysroot_hydrate_query_db(db, path) catch msg {
+        return driver_write("kova sysroot: " + msg + "\n", err, DRIVER_FAILURE)
+    }
+    if json_mode {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        json.begin_object()
+        json.field_bool("ok", true)
+        json.field_str("path", path)
+        json.field_i64("module_count", stats.module_count)
+        json.field_i64("total_bytes", stats.total_bytes)
+        json.field_str("manifest_blake3", stats.manifest_blake3_hex)
+        json.field_i64("load_time_us", stats.load_time_ns / 1000)
+        json.field_i64("validate_time_us", stats.validate_time_ns / 1000)
+        json.field_i64("hydrate_time_us", stats.hydrate_time_ns / 1000)
+        json.end_object()
+        return driver_write(json.finish() + "\n", out, DRIVER_SUCCESS)
+    }
+    return driver_write(
+        "sysroot ok: " + path + " (" + i64_text(stats.module_count) + " modules, " +
+        i64_text(stats.total_bytes) + " bytes, hydrate=" + i64_text(stats.hydrate_time_ns / 1000) + " us)\n",
+        out, DRIVER_SUCCESS)
+}
+
+pub fn driver_sysroot_cli(argv: DomainVec[String], compiler: String,
+                          out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    if argv.len() < 3 {
+        return driver_write(driver_sysroot_usage(), err, DRIVER_USAGE)
+    }
+    let sub = argv.index_get(2)
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        return driver_write(driver_sysroot_usage(), out, DRIVER_SUCCESS)
+    }
+
+    let mut std_dir_opt = ""
+    let mut out_opt = ""
+    let mut strict = false
+    let mut json_mode = false
+    let explicit_files = DomainVec[String].new()
+    defer explicit_files.drop()
+
+    let mut i: i64 = 3
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        i += 1
+        if arg == "--help" || arg == "-h" {
+            return driver_write(driver_sysroot_usage(), out, DRIVER_SUCCESS)
+        }
+        if arg == "--json" { json_mode = true; continue }
+        if arg == "--strict" { strict = true; continue }
+        let mut name = arg
+        let mut value = ""
+        let mut has_eq = false
+        let mut p: i64 = 0
+        while p < str_len(arg) {
+            if str_at(arg, p) == 61 {
+                name = str_slice(arg, 0, p)
+                value = str_slice(arg, p + 1, str_len(arg))
+                has_eq = true
+                break
+            }
+            p += 1
+        }
+        if name == "--std-dir" || name == "-o" || name == "--out" {
+            if !has_eq {
+                if i >= argv.len() {
+                    return driver_write("kova sysroot: missing value for " + name + "\n", err, DRIVER_USAGE)
+                }
+                value = argv.index_get(i)
+                i += 1
+            }
+            if name == "--std-dir" { std_dir_opt = value }
+            else { out_opt = value }
+            continue
+        }
+        if starts_with(arg, "-") {
+            return driver_write("kova sysroot: unknown option `" + arg + "`\n", err, DRIVER_USAGE)
+        }
+        explicit_files.push(arg)
+    }
+
+    if sub == "path" {
+        let existing = sysroot_find_existing_bundle(compiler)
+        let resolved = if existing != "" { existing } else { sysroot_default_bundle_path(compiler) }
+        let exists = existing != ""
+        if json_mode {
+            let mut json = JsonBuilder.create()
+            defer json.close()
+            json.begin_object()
+            json.field_bool("ok", true)
+            json.field_str("path", resolved)
+            json.field_bool("exists", exists)
+            json.end_object()
+            return driver_write(json.finish() + "\n", out, DRIVER_SUCCESS)
+        }
+        return driver_write(resolved + "\n", out, DRIVER_SUCCESS)
+    }
+
+    if sub == "verify" {
+        let target = if !explicit_files.is_empty() {
+            explicit_files.index_get(0)
+        } else {
+            let existing = sysroot_find_existing_bundle(compiler)
+            if existing != "" { existing } else { sysroot_default_bundle_path(compiler) }
+        }
+        return sysroot_verify_bundle_file(target, json_mode, out, err)
+    }
+
+    if sub == "build" {
+        let out_path = if out_opt != "" { out_opt } else { sysroot_default_bundle_path(compiler) }
+        let std_files = DomainVec[(String, String)].with_capacity(64)
+        defer std_files.destroy()
+        let mut std_dir = ""
+        if !explicit_files.is_empty() {
+            let mut fi: i64 = 0
+            while fi < explicit_files.len() {
+                let p = explicit_files.index_get(fi)
+                fi += 1
+                if unsafe { keel_file_exists(p) } == 0 {
+                    return driver_write("kova sysroot: source file not found: " + p + "\n", err, DRIVER_FAILURE)
+                }
+                std_files.push((p, unsafe { keel_read_file(p) }))
+            }
+        } else {
+            std_dir = sysroot_discover_std_dir(std_dir_opt, compiler)
+            if std_dir == "" || !sysroot_is_dir(std_dir) {
+                return driver_write("kova sysroot: cannot locate std directory (pass --std-dir <dir> or set KOVA_STD_DIR)\n", err, DRIVER_FAILURE)
+            }
+            sysroot_collect_dir_files(std_dir, "std", std_files)
+            if std_files.is_empty() {
+                return driver_write("kova sysroot: no .kova sources found in " + std_dir + "\n", err, DRIVER_FAILURE)
+            }
+        }
+        let (stats, skipped) = sysroot_build_with_fallback(std_files, out_path, strict) catch msg {
+            return driver_write("kova sysroot: " + msg + "\n", err, DRIVER_FAILURE)
+        }
+        if json_mode {
+            return driver_write(sysroot_encode_build_json(out_path, std_dir, stats, skipped) + "\n", out, DRIVER_SUCCESS)
+        }
+        return driver_write(
+            "built std.sysroot: " + out_path + " (" + i64_text(stats.module_count) + " modules, " +
+            i64_text(stats.file_count) + " files, " + i64_text(stats.total_bytes) + " bytes, " +
+            i64_text(stats.build_time_ns / 1000) + " us)\n",
+            out, DRIVER_SUCCESS)
+    }
+
+    return driver_write("kova sysroot: unknown subcommand `" + sub + "`\n" + driver_sysroot_usage(), err, DRIVER_USAGE)
+}

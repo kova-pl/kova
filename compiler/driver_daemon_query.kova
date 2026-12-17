@@ -1,0 +1,523 @@
+//! Persistent `QueryDb` + `std.sysroot` engine inside `kova daemon` and
+//! `KOVA_QUERY_CHECK=1` fastpath.
+package kova_stage1
+
+import daemon_protocol
+import driver_check.{driver_find_project_root}
+import driver_cli
+import driver_sysroot
+import host_directory
+import host_hardening.{host_daemon_rss_exceeded}
+import host_platform
+import kova_query_dag
+import kova_query_graph
+import kova_query_model
+import kova_query_scan
+import kova_std_sysroot
+import runtime_abi
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+import std.mem.{ArenaMgr}
+import std.process.{env_get}
+import std.text.{copy_string, ends_with, replace_all, starts_with}
+
+struct DaemonQueryMeta {
+    sysroot_loaded: bool,
+    sysroot_path: String,
+    sysroot_modules: i64,
+    sysroot_hydrate_ns: i64,
+    query_checks_served: i64,
+}
+
+pub struct DaemonQueryState {
+    pub db: QueryDb,
+    qmeta: DomainVec[DaemonQueryMeta],
+}
+
+fn daemon_query_config_from_env() -> QueryDbConfig {
+    let mut cfg = QueryDbConfig.default_config()
+    // Bound QueryDb memory budget relative to KOVA_DAEMON_MAX_RSS_MB (default 1536 MiB -> 256 MiB cap).
+    let rss_raw = env_get("KOVA_DAEMON_MAX_RSS_MB") ?? { "" }
+    if rss_raw != "" {
+        if let Some(rss_mb) = hps_unsigned(rss_raw) {
+            if rss_mb > 0 && rss_mb < 1048576 {
+                let quarter_mb = if rss_mb / 4 < 16 { 16 } else if rss_mb / 4 > 256 { 256 } else { rss_mb / 4 }
+                cfg.max_memory_bytes = builtin.lossy_to[i64](quarter_mb) * 1048576
+            }
+        }
+    }
+    let max_mb_raw = env_get("KOVA_QUERY_MAX_MEM_MB") ?? { "" }
+    if max_mb_raw != "" {
+        if let Some(mb) = hps_unsigned(max_mb_raw) {
+            if mb > 0 && mb < 65536 {
+                cfg.max_memory_bytes = builtin.lossy_to[i64](mb) * 1048576
+            }
+        }
+    }
+    if cfg.max_memory_bytes <= 33554432 {
+        cfg.max_ast_entries = 128
+        cfg.max_hir_entries = 64
+        cfg.max_artifact_entries = 64
+    }
+    return cfg
+}
+
+pub fn daemon_query_state_new(compiler_exe: String) -> DaemonQueryState {
+    let db = QueryDb.with_config(daemon_query_config_from_env())
+    let qmeta = DomainVec[DaemonQueryMeta].with_capacity(1)
+    qmeta.push(DaemonQueryMeta {
+        sysroot_loaded: false,
+        sysroot_path: "",
+        sysroot_modules: 0,
+        sysroot_hydrate_ns: 0,
+        query_checks_served: 0,
+    })
+    let state = DaemonQueryState { db: db, qmeta: qmeta }
+    let bundle = sysroot_find_existing_bundle(compiler_exe)
+    if bundle != "" {
+        let _ = daemon_query_hydrate_sysroot(state, bundle)
+    }
+    return state
+}
+
+pub fn daemon_query_state_destroy(state: DaemonQueryState) {
+    state.db.destroy()
+    state.qmeta.destroy()
+}
+
+pub fn daemon_query_hydrate_sysroot(state: DaemonQueryState, bundle_path: String) -> bool {
+    if bundle_path == "" || unsafe { keel_file_exists(bundle_path) } == 0 { return false }
+    let cur = state.qmeta.index_get(0)
+    if cur.sysroot_loaded && cur.sysroot_path == bundle_path { return true }
+    let stats = sysroot_hydrate_query_db(state.db, bundle_path) catch { return false }
+    let mut updated = cur
+    updated.sysroot_loaded = true
+    updated.sysroot_path = copy_string(bundle_path)
+    updated.sysroot_modules = stats.module_count
+    updated.sysroot_hydrate_ns = stats.hydrate_time_ns
+    let mut box = state.qmeta
+    box.index_set(0, updated)
+    return true
+}
+
+pub fn daemon_query_status(state: DaemonQueryState) -> DaemonQueryStatus {
+    let m = state.qmeta.index_get(0)
+    let st = state.db.stats()
+    let cfg = state.db.config()
+    return DaemonQueryStatus {
+        revision: builtin.bitcast[i64](state.db.revision()),
+        pkgs: state.db.pkgs.len(),
+        files: state.db.files.len(),
+        live_asts: state.db.live_ast_count(),
+        live_hirs: state.db.live_hir_count(),
+        live_artifacts: state.db.live_artifact_count(),
+        estimated_bytes: state.db.estimated_memory_bytes(),
+        max_memory_bytes: cfg.max_memory_bytes,
+        sysroot_loaded: m.sysroot_loaded,
+        sysroot_path: m.sysroot_path,
+        sysroot_modules: m.sysroot_modules,
+        sysroot_hydrate_us: m.sysroot_hydrate_ns / 1000,
+        query_checks_served: m.query_checks_served,
+        lru_evictions: st.lru_evictions,
+    }
+}
+
+fn daemon_query_resolve_entry(cwd: String, entry_path: String) -> String {
+    if entry_path == "" { return "" }
+    if starts_with(entry_path, "/") { return entry_path }
+    if str_len(entry_path) >= 3 && str_at(entry_path, 1) == 58 { return entry_path }
+    if cwd != "" { return host_path_join(cwd, entry_path) }
+    let abs = hps_absolute(entry_path)
+    return if abs != "" { abs } else { entry_path }
+}
+
+fn daemon_query_try_resolve_import_file(imp: String, entry_dir: String, project_root: String) -> String {
+    let rel_path = replace_all(imp, ".", "/")
+    let mut leaf = imp
+    let n = str_len(imp)
+    let mut i = n - 1
+    while i >= 0 {
+        if str_at(imp, i) == 46 {
+            leaf = str_slice(imp, i + 1, n)
+            break
+        }
+        i -= 1
+    }
+    let bases = DomainVec[String].with_capacity(4)
+    defer bases.drop()
+    if entry_dir != "" { bases.push(entry_dir) }
+    if project_root != "" {
+        let src_dir = host_path_join(project_root, "src")
+        if src_dir != entry_dir { bases.push(src_dir) }
+        if project_root != entry_dir { bases.push(project_root) }
+    }
+    let mut bi: i64 = 0
+    while bi < bases.len() {
+        let base = bases.index_get(bi)
+        bi += 1
+        let c1 = host_path_join(base, rel_path + ".kova")
+        if unsafe { keel_file_exists(c1) } != 0 { return c1 }
+        let c2 = host_path_join(host_path_join(base, rel_path), leaf + ".kova")
+        if unsafe { keel_file_exists(c2) } != 0 { return c2 }
+        let c3 = host_path_join(base, leaf + ".kova")
+        if unsafe { keel_file_exists(c3) } != 0 { return c3 }
+    }
+    return ""
+}
+
+fn daemon_query_detect_cycle(db: QueryDb) -> Option[String] {
+    let n = db.pkgs.len()
+    if n <= 1 { return None }
+    let in_deg = DomainVec[i64].with_capacity(n)
+    defer in_deg.destroy()
+    let ready = DomainVec[i64].with_capacity(n)
+    defer ready.destroy()
+    let mut i: i64 = 0
+    while i < n {
+        let deg = db.pkgs.index_get(i).dep_pkg_ids.len()
+        in_deg.push(deg)
+        if deg == 0 { ready.push(i) }
+        i += 1
+    }
+    let mut idm = in_deg
+    let mut visited: i64 = 0
+    let mut head: i64 = 0
+    while head < ready.len() {
+        let u = ready.index_get(head)
+        head += 1
+        visited += 1
+        let rec = db.pkgs.index_get(u)
+        let mut rj: i64 = 0
+        while rj < rec.rdep_pkg_ids.len() {
+            let v = qdb_i64(rec.rdep_pkg_ids.index_get(rj))
+            rj += 1
+            let nd = in_deg.index_get(v) - 1
+            idm.index_set(v, nd)
+            if nd == 0 { ready.push(v) }
+        }
+    }
+    if visited == n { return None }
+    let active = DomainVec[bool].with_capacity(n)
+    defer active.destroy()
+    i = 0
+    while i < n { active.push(in_deg.index_get(i) > 0); i += 1 }
+    let cycle_ids = find_deterministic_cycle(n, db, active)
+    defer cycle_ids.destroy()
+    let mut msg = "[E0152] cyclic package import:"
+    i = 0
+    while i < cycle_ids.len() {
+        let pname = db.pkgs.index_get(qdb_i64(cycle_ids.index_get(i))).pkg_name
+        msg = msg + (if i == 0 { " " } else { " -> " }) + pname
+        i += 1
+    }
+    return Some(msg)
+}
+
+struct DiscoveredPkg {
+    pkg_name: String,
+    file_ids: DomainVec[u32],
+    imports: DomainVec[String],
+}
+
+fn daemon_query_destroy_discovered(pkgs: DomainVec[DiscoveredPkg]) {
+    let mut i: i64 = 0
+    while i < pkgs.len() {
+        let p = pkgs.index_get(i)
+        p.file_ids.destroy()
+        p.imports.destroy()
+        i += 1
+    }
+    pkgs.destroy()
+}
+
+fn daemon_query_register_or_refresh_file(db: QueryDb, path: String) -> Result[(u32, String), String] {
+    if let Some(existing_fid) = db.file_by_path.get(path) {
+        let _changed = try db.refresh_file_from_disk(existing_fid)
+        let content = db.files.index_get(qdb_i64(existing_fid)).content
+        return Ok((existing_fid, content))
+    }
+    let st = query_stat_file(path)
+    if !st.exists { return Err("file not found: " + path) }
+    let content = copy_string(unsafe { keel_read_file(path) })
+    let fid = db.register_file(copy_string(path), content, st.mtime_ns, st.size)
+    return Ok((fid, content))
+}
+
+fn daemon_query_make_error_resp(entry: String, msg: String, state: DaemonQueryState,
+                                started_ns: i64) -> DaemonQueryCheckResponse {
+    let m = state.qmeta.index_get(0)
+    let diags = DomainVec[String].new()
+    diags.push(msg)
+    let elapsed_us = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
+    return DaemonQueryCheckResponse {
+        ok: true, error: "", exit_code: 1, entry: entry,
+        revision: builtin.bitcast[i64](state.db.revision()),
+        total_pkgs: state.db.pkgs.len(), recomputed_pkgs: 0, green_skipped_pkgs: 0,
+        exports_green_cutoffs: 0, exports_red_changes: 0, total_errors: 1,
+        sysroot_loaded: m.sysroot_loaded, sysroot_modules: m.sysroot_modules,
+        elapsed_us: if elapsed_us < 0 { 0 } else { elapsed_us },
+        diagnostics: diags,
+    }
+}
+
+pub fn daemon_query_check_entry(server_arena: ArenaMgr, state: DaemonQueryState,
+                                cwd: String, entry_path: String,
+                                sysroot_override: String) -> DaemonQueryCheckResponse {
+    let started_ns = unsafe { keel_monotonic_now_ns() }
+    return with (mem: server_arena) {
+        if sysroot_override != "" {
+            let _ = daemon_query_hydrate_sysroot(state, sysroot_override)
+        }
+        let entry_abs = copy_string(daemon_query_resolve_entry(cwd, entry_path))
+        if entry_abs == "" {
+            return daemon_query_make_error_resp(entry_path, "missing entry file path", state, started_ns)
+        }
+        let st = query_stat_file(entry_abs)
+        if !st.exists {
+            return daemon_query_make_error_resp(entry_abs, "file not found: " + entry_abs, state, started_ns)
+        }
+
+        let entry_dir = host_path_dirname(entry_abs)
+        let project_root = driver_find_project_root(entry_abs)
+        let include_tests = ends_with(entry_abs, "_test.kova")
+
+        let queue = DomainVec[String].with_capacity(16)
+        defer queue.drop()
+        let visited = DomainMap[String, bool].with_capacity(16)
+        defer visited.destroy()
+        queue.push(entry_abs)
+        let _ = visited.insert(entry_abs, true)
+
+        let discovered = DomainVec[DiscoveredPkg].with_capacity(8)
+        defer daemon_query_destroy_discovered(discovered)
+        let disc_by_name = DomainMap[String, i64].with_capacity(8)
+        defer disc_by_name.destroy()
+
+        let mut entry_pkg_name = ""
+        let mut q_head: i64 = 0
+        while q_head < queue.len() {
+            let cur_path = queue.index_get(q_head)
+            q_head += 1
+            let (fid, content) = daemon_query_register_or_refresh_file(state.db, cur_path) catch err_msg {
+                return daemon_query_make_error_resp(entry_abs, err_msg, state, started_ns)
+            }
+            let hdr = scan_package_imports(content)
+            let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { cur_path })
+            if q_head == 1 {
+                entry_pkg_name = pname
+                // Also pull sibling files in the same directory declaring the same package name.
+                if entry_dir != "" && !str_eq(hdr.pkg_name, "") {
+                    let sibs = DomainVec[String].new()
+                    defer sibs.drop()
+                    if hps_list_names(entry_dir, sibs).is_ok() {
+                        let mut si: i64 = 0
+                        while si < sibs.len() {
+                            let sname = sibs.index_get(si)
+                            si += 1
+                            if !ends_with(sname, ".kova") { continue }
+                            if !include_tests && ends_with(sname, "_test.kova") { continue }
+                            let spath = copy_string(host_path_join(entry_dir, sname))
+                            if visited.contains(spath) { continue }
+                            let scontent = unsafe { keel_read_file(spath) }
+                            let shdr = scan_package_imports(scontent)
+                            let same_pkg = str_eq(shdr.pkg_name, entry_pkg_name)
+                            shdr.destroy()
+                            if same_pkg {
+                                let _ = visited.insert(spath, true)
+                                queue.push(spath)
+                            }
+                        }
+                    }
+                }
+            }
+
+            let d_idx = if let Some(ex) = disc_by_name.get(pname) {
+                ex
+            } else {
+                let idx = discovered.len()
+                discovered.push(DiscoveredPkg {
+                    pkg_name: pname,
+                    file_ids: DomainVec[u32].with_capacity(4),
+                    imports: DomainVec[String].with_capacity(8),
+                })
+                let _ = disc_by_name.insert(pname, idx)
+                idx
+            }
+            let drec = discovered.index_get(d_idx)
+            if !vec_contains_u32(drec.file_ids, fid) { drec.file_ids.push(fid) }
+
+            let mut ii: i64 = 0
+            while ii < hdr.imports.len() {
+                let imp = copy_string(hdr.imports.index_get(ii))
+                ii += 1
+                drec.imports.push(imp)
+                if let Some(existing_pid) = resolve_import_to_pkg(imp, state.db.pkg_by_name) {
+                    // Refresh on-disk files of already-known user packages (skipping <sysroot>:* virtual sentinels).
+                    let existing_pkg = state.db.pkgs.index_get(qdb_i64(existing_pid))
+                    let mut efi: i64 = 0
+                    while efi < existing_pkg.file_ids.len() {
+                        let efid = existing_pkg.file_ids.index_get(efi)
+                        efi += 1
+                        let epath = state.db.files.index_get(qdb_i64(efid)).path
+                        if starts_with(epath, "<sysroot>:") { continue }
+                        if !visited.contains(epath) {
+                            let _ = visited.insert(epath, true)
+                            queue.push(epath)
+                        }
+                    }
+                } else if !disc_by_name.contains(imp) {
+                    let resolved = daemon_query_try_resolve_import_file(imp, entry_dir, project_root)
+                    if resolved != "" {
+                        let rcopy = copy_string(resolved)
+                        if !visited.contains(rcopy) {
+                            let _ = visited.insert(rcopy, true)
+                            queue.push(rcopy)
+                        }
+                    }
+                }
+            }
+            hdr.destroy()
+        }
+
+        // Phase 1: Ensure every discovered package exists in QueryDb so pkg_by_name has all IDs.
+        let empty_deps = DomainVec[u32].new()
+        defer empty_deps.destroy()
+        let mut pi: i64 = 0
+        while pi < discovered.len() {
+            let dp = discovered.index_get(pi)
+            sort_u32_vec(dp.file_ids)
+            if !state.db.pkg_by_name.contains(dp.pkg_name) {
+                let _ = state.db.register_package(dp.pkg_name, dp.file_ids, empty_deps)
+            }
+            pi += 1
+        }
+
+        // Phase 2: Wire dependency edges (including pre-hydrated std.sysroot packages!) and rebuild rdeps.
+        pi = 0
+        while pi < discovered.len() {
+            let dp = discovered.index_get(pi)
+            let my_pid = state.db.pkg_by_name.get(dp.pkg_name) ?? { 0 }
+            let dep_pids = DomainVec[u32].with_capacity(dp.imports.len())
+            let mut k: i64 = 0
+            while k < dp.imports.len() {
+                let imp = dp.imports.index_get(k)
+                k += 1
+                if let Some(dep_pid) = resolve_import_to_pkg(imp, state.db.pkg_by_name) {
+                    if dep_pid != my_pid && !vec_contains_u32(dep_pids, dep_pid) {
+                        dep_pids.push(dep_pid)
+                    }
+                }
+            }
+            sort_u32_vec(dep_pids)
+            let _ = state.db.register_package(dp.pkg_name, dp.file_ids, dep_pids)
+            dep_pids.destroy()
+            pi += 1
+        }
+        state.db.rebuild_reverse_deps()
+
+        if let Some(cycle_msg) = daemon_query_detect_cycle(state.db) {
+            return daemon_query_make_error_resp(entry_abs, cycle_msg, state, started_ns)
+        }
+
+        let mut exec_opts = DagExecOptions.parallel(if discovered.len() > 1 { 4 } else { 1 })
+        exec_opts.emit_artifacts = false
+        let rep = execute_dag_incremental(state.db, exec_opts) catch err_msg {
+            return daemon_query_make_error_resp(entry_abs, err_msg, state, started_ns)
+        }
+        defer rep.destroy()
+
+        // Enforce bounded LRU eviction; if process RSS exceeds KOVA_DAEMON_MAX_RSS_MB,
+        // shed cached AST/HIR payloads proactively while keeping lightweight exports intact.
+        state.db.evict_lru_if_needed()
+        if host_daemon_rss_exceeded() {
+            let mut ai: i64 = 0
+            while ai < state.db.asts.len() {
+                let mut ae = state.db.asts.index_get(ai)
+                if ae.has_arena {
+                    ae.arena.destroy()
+                    ae.has_arena = false
+                    ae.meta.approx_bytes = 0
+                    let mut am = state.db.asts
+                    am.index_set(ai, ae)
+                    state.db.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+                }
+                ai += 1
+            }
+            let mut hi: i64 = 0
+            while hi < state.db.pkg_hirs.len() {
+                let mut he = state.db.pkg_hirs.index_get(hi)
+                if he.has_hir {
+                    he.hir.destroy()
+                    he.has_hir = false
+                    he.meta.approx_bytes = 0
+                    let mut hm = state.db.pkg_hirs
+                    hm.index_set(hi, he)
+                    state.db.add_stats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+                }
+                hi += 1
+            }
+        }
+
+        let mut m = state.qmeta.index_get(0)
+        m.query_checks_served += 1
+        let mut box = state.qmeta
+        box.index_set(0, m)
+
+        let diags = DomainVec[String].with_capacity(rep.diagnostics.len())
+        let mut di: i64 = 0
+        while di < rep.diagnostics.len() {
+            diags.push(copy_string(rep.diagnostics.index_get(di)))
+            di += 1
+        }
+        let elapsed_us = (unsafe { keel_monotonic_now_ns() } - started_ns) / 1000
+        DaemonQueryCheckResponse {
+            ok: true,
+            error: "",
+            exit_code: if rep.total_errors == 0 { 0 } else { 1 },
+            entry: entry_abs,
+            revision: builtin.bitcast[i64](state.db.revision()),
+            total_pkgs: rep.total_pkgs,
+            recomputed_pkgs: rep.recomputed_pkgs,
+            green_skipped_pkgs: rep.green_skipped_pkgs,
+            exports_green_cutoffs: rep.exports_green_cutoffs,
+            exports_red_changes: rep.exports_red_changes,
+            total_errors: rep.total_errors,
+            sysroot_loaded: m.sysroot_loaded,
+            sysroot_modules: m.sysroot_modules,
+            elapsed_us: if elapsed_us < 0 { 0 } else { elapsed_us },
+            diagnostics: diags,
+        }
+    }
+}
+
+pub fn daemon_query_render_check_output(resp: DaemonQueryCheckResponse, json_mode: bool,
+                                        out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    if json_mode {
+        return driver_write(daemon_encode_query_check_response(resp) + "\n", out, resp.exit_code)
+    }
+    if !resp.ok {
+        return driver_write("kova: query-check error: " + resp.error + "\n", err, DRIVER_FAILURE)
+    }
+    let mut i: i64 = 0
+    while i < resp.diagnostics.len() {
+        if !err(resp.diagnostics.index_get(i) + "\n") { return DRIVER_USAGE }
+        i += 1
+    }
+    return resp.exit_code
+}
+
+@allow(W1210, reason: "Standalone query-check arena retires immediately after returning")
+pub fn daemon_query_check_standalone(compiler_exe: String, cwd: String, entry_path: String,
+                                     json_mode: bool,
+                                     out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
+    let arena = ArenaMgr.unbounded()
+    defer arena.destroy()
+    return with (mem: arena) {
+        let state = daemon_query_state_new(compiler_exe)
+        defer daemon_query_state_destroy(state)
+        let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
+        let resp = daemon_query_check_entry(arena, state, cwd, entry_path, sysroot_override)
+        defer daemon_query_check_response_destroy(resp)
+        daemon_query_render_check_output(resp, json_mode, out, err)
+    }
+}

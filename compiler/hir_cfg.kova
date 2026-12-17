@@ -116,7 +116,7 @@ struct HirCfgContext {
 }
 
 struct HirCfgBuilder {
-    hir: HirModule,
+    hir: LhirModule,
     func: HirFn,
     cfg: HirCfg,
     cleanups: DomainVec[HirCfgCleanup],
@@ -158,7 +158,7 @@ fn hir_cfg_goto(cfg: HirCfg, from: HirBlockId, to: HirBlockId, reason: i64) {
 fn hir_cfg_branch(b: HirCfgBuilder, from: HirBlockId, value: HirExprId, check_kind: i64, yes: HirBlockId, no: HirBlockId) {
     if check_kind == HIR_CFG_TEST_BOOL {
         let expr = b.hir.exprs.index_get(value.slot)
-        if expr.kind == HIR_EXPR_BOOL {
+        if expr.kind == LHIR_EXPR_BOOL {
             let target = if expr.number != 0 { yes } else { no }
             hir_cfg_goto(b.cfg, from, target, HIR_EXIT_NORMAL)
             return
@@ -175,7 +175,7 @@ fn hir_cfg_op(cfg: HirCfg, block: HirBlockId, op: HirCfgOp) {
 
 fn hir_cfg_register(b: HirCfgBuilder, ctx: HirCfgContext, stmt: HirStmtId, binding: HirBindingId, kind: i64) -> i64 {
     let id = b.cleanups.len()
-    if kind == HIR_STMT_ERRDEFER {
+    if kind == LHIR_STMT_ERRDEFER {
         let result = hir_get_type(b.hir.types, b.func.return_type)
         if result.kind == HIR_TY_OPTION && result.ref_kind == HIR_REF_NONE {
             hir_diagnose(b.diagnostics, "E0205", b.hir.stmts.index_get(stmt.slot).span_pos,
@@ -219,13 +219,13 @@ fn hir_cfg_unwind(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, floor
     while current.slot >= 0 && next != floor {
         let action = b.cleanups.index_get(next)
         next = action.parent
-        if action.kind == HIR_STMT_ERRDEFER && reason == HIR_EXIT_NORMAL {
+        if action.kind == LHIR_STMT_ERRDEFER && reason == HIR_EXIT_NORMAL {
             continue
         }
         let block = hir_cfg_block(b.cfg, action.scope)
         hir_cfg_goto(b.cfg, current, block, reason)
         current = block
-        if action.kind == HIR_STMT_DEFER || action.kind == HIR_STMT_ERRDEFER {
+        if action.kind == LHIR_STMT_DEFER || action.kind == LHIR_STMT_ERRDEFER {
             let mut cleanup_ctx = ctx
             cleanup_ctx.scope = action.scope
             cleanup_ctx.cleanup = next
@@ -299,7 +299,7 @@ fn hir_cfg_failure(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id
     return resume
 }
 
-fn hir_cfg_argument_use(hir: HirModule, expr: HirExpr, index: i64) -> i64 {
+fn hir_cfg_argument_use(hir: LhirModule, expr: LhirExpr, index: i64) -> i64 {
     if expr.callee.slot >= 0 {
         let callee = hir.functions.index_get(expr.callee.slot)
         let id = hir_parameter_at(callee, index)
@@ -318,19 +318,19 @@ fn hir_cfg_expr(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, id: Hir
     let mut operand_use = HIR_USE_READ
     if expr.kind == HIR_EXPR_MOVE || hir_consumes_receiver(b.hir, expr) {
         operand_use = HIR_USE_MOVE
-    } else if expr.kind == HIR_EXPR_TRY {
+    } else if expr.kind == LHIR_EXPR_TRY {
         operand_use = HIR_USE_OBSERVE
-    } else if expr.kind == HIR_EXPR_CAST {
+    } else if expr.kind == LHIR_EXPR_CAST {
         operand_use = use_kind
-    } else if (expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX) && use_kind == HIR_USE_PLACE {
+    } else if (expr.kind == LHIR_EXPR_FIELD || expr.kind == LHIR_EXPR_INDEX) && use_kind == HIR_USE_PLACE {
         operand_use = HIR_USE_READ
-    } else if expr.kind == HIR_EXPR_FREEZE || expr.kind == HIR_EXPR_NEW {
+    } else if expr.kind == HIR_EXPR_FREEZE || expr.kind == LHIR_EXPR_NEW {
         operand_use = HIR_USE_VALUE
-    } else if expr.kind == HIR_EXPR_METHOD_CALL && expr.callee.slot >= 0 {
+    } else if expr.kind == LHIR_EXPR_METHOD_CALL && expr.callee.slot >= 0 {
         operand_use = hir_cfg_argument_use(b.hir, expr, 0)
     }
     let mut current = hir_cfg_expr(b, ctx, first, expr.operand, operand_use)
-    if expr.kind == HIR_EXPR_BINARY && (expr.text == "&&" || expr.text == "||") {
+    if expr.kind == LHIR_EXPR_BINARY && (expr.text == "&&" || expr.text == "||") {
         let rhs = hir_cfg_block(b.cfg, ctx.scope)
         let join = hir_cfg_block(b.cfg, ctx.scope)
         if expr.text == "&&" {
@@ -345,7 +345,7 @@ fn hir_cfg_expr(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, id: Hir
         let right_use = if expr.kind == HIR_EXPR_ADOPT || expr.kind == HIR_EXPR_EVACUATE { HIR_USE_VALUE } else { HIR_USE_READ }
         current = hir_cfg_expr(b, ctx, current, expr.right, right_use)
     }
-    let receiver_count = if expr.kind == HIR_EXPR_METHOD_CALL && expr.operand.slot >= 0 { 1 } else { 0 }
+    let receiver_count = if expr.kind == LHIR_EXPR_METHOD_CALL && expr.operand.slot >= 0 { 1 } else { 0 }
     let mut i = 0
     while i < expr.args.len() {
         let arg_use = hir_cfg_argument_use(b.hir, expr, i + receiver_count)
@@ -359,7 +359,7 @@ fn hir_cfg_expr(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, id: Hir
     if expr.may_cancel {
         current = hir_cfg_failure(b, ctx, current, id, HIR_EXIT_CANCEL, expr.span_pos)
     }
-    if expr.kind == HIR_EXPR_TRY {
+    if expr.kind == LHIR_EXPR_TRY {
         let operand = b.hir.exprs.index_get(expr.operand.slot)
         let ty = hir_get_type(b.hir.types, operand.type_id)
         let reason = if ty.kind == HIR_TY_OPTION { HIR_EXIT_NORMAL } else { HIR_EXIT_ERROR }
@@ -395,12 +395,12 @@ fn hir_cfg_contains(values: i64, value: i64) -> bool {
     return false
 }
 
-fn hir_cfg_match(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: HirStmt) -> HirBlockId {
+fn hir_cfg_match(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: LhirStmt) -> HirBlockId {
     let start = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_OBSERVE)
     let join = hir_cfg_block(b.cfg, ctx.scope)
     let tags = ivec_new()
     let subject = b.hir.exprs.index_get(stmt.value.slot)
-    let constant = subject.kind == HIR_EXPR_INT || subject.kind == HIR_EXPR_BOOL || subject.kind == HIR_EXPR_ENUM
+    let constant = subject.kind == LHIR_EXPR_INT || subject.kind == LHIR_EXPR_BOOL || subject.kind == HIR_EXPR_ENUM
     let mut otherwise = true
     let mut has_default = false
     let mut i = 0
@@ -420,7 +420,7 @@ fn hir_cfg_match(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: 
         }
         if arm.payload.slot >= 0 {
             hir_cfg_init(b, entry, arm.payload, id, HirExprId { slot: -1 }, stmt.span_pos)
-            child.cleanup = hir_cfg_register(b, child, id, arm.payload, HIR_STMT_LET)
+            child.cleanup = hir_cfg_register(b, child, id, arm.payload, LHIR_STMT_LET)
         }
         let end = hir_cfg_body_to(b, child, entry, arm.body, ctx.cleanup)
         hir_cfg_goto(b.cfg, end, join, HIR_EXIT_NORMAL)
@@ -428,10 +428,10 @@ fn hir_cfg_match(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: 
     }
     let subject_ty = hir_get_type(b.hir.types, subject.type_id)
     let mut case_count = -1
-    if subject_ty.kind == HIR_TY_ENUM {
+    if subject_ty.kind == LHIR_TY_ENUM {
         let enum_ty = if subject_ty.ref_kind == HIR_REF_NONE { subject_ty } else { hir_get_type(b.hir.types, subject_ty.element) }
         case_count = enum_ty.variants.len()
-    } else if subject_ty.kind == HIR_TY_BOOL || subject_ty.kind == HIR_TY_OPTION || subject_ty.kind == HIR_TY_RESULT {
+    } else if subject_ty.kind == LHIR_TY_BOOL || subject_ty.kind == HIR_TY_OPTION || subject_ty.kind == HIR_TY_RESULT {
         case_count = 2
     }
     if otherwise && ivec_len(tags) != case_count {
@@ -445,7 +445,7 @@ fn hir_cfg_match(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: 
     return join
 }
 
-fn hir_cfg_scope(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: HirStmt) -> HirBlockId {
+fn hir_cfg_scope(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: LhirStmt) -> HirBlockId {
     let start = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_READ)
     let join = hir_cfg_block(b.cfg, ctx.scope)
     let mut child = hir_cfg_open(b, ctx, id)
@@ -461,7 +461,7 @@ fn hir_cfg_scope(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: 
     }
     if stmt.binding.slot >= 0 {
         hir_cfg_init(b, entry, stmt.binding, id, HirExprId { slot: -1 }, stmt.span_pos)
-        child.cleanup = hir_cfg_register(b, child, id, stmt.binding, HIR_STMT_LET)
+        child.cleanup = hir_cfg_register(b, child, id, stmt.binding, LHIR_STMT_LET)
     }
     let end = hir_cfg_body_to(b, child, entry, stmt.body, ctx.cleanup)
     hir_cfg_goto(b.cfg, end, join, HIR_EXIT_NORMAL)
@@ -471,8 +471,8 @@ fn hir_cfg_scope(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: 
     return join
 }
 
-fn hir_cfg_control(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: HirStmt) -> HirBlockId {
-    if stmt.kind == HIR_STMT_IF || stmt.kind == HIR_STMT_WHILE {
+fn hir_cfg_control(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id: HirStmtId, stmt: LhirStmt) -> HirBlockId {
+    if stmt.kind == HIR_STMT_IF || stmt.kind == LHIR_STMT_WHILE {
         let yes = hir_cfg_block(b.cfg, ctx.scope)
         let no = hir_cfg_block(b.cfg, ctx.scope)
         if stmt.kind == HIR_STMT_IF {
@@ -499,8 +499,8 @@ fn hir_cfg_control(b: HirCfgBuilder, ctx: HirCfgContext, current: HirBlockId, id
     if stmt.kind == HIR_STMT_WITH_SCOPE || hir_is_activation(stmt.kind) {
         return hir_cfg_scope(b, ctx, current, id, stmt)
     }
-    if stmt.kind == HIR_STMT_BREAK || stmt.kind == HIR_STMT_CONTINUE {
-        let target = if stmt.kind == HIR_STMT_BREAK { ctx.on_break } else { ctx.on_continue }
+    if stmt.kind == LHIR_STMT_BREAK || stmt.kind == LHIR_STMT_CONTINUE {
+        let target = if stmt.kind == LHIR_STMT_BREAK { ctx.on_break } else { ctx.on_continue }
         if target.block.slot < 0 {
             hir_diagnose(b.diagnostics, "E0914", stmt.span_pos, "loop jump outside a loop", "")
         } else {
@@ -550,9 +550,9 @@ fn hir_cfg_body_to(b: HirCfgBuilder, outer: HirCfgContext, first: HirBlockId, bo
                 current = next
             }
             b.cfg.blocks.index_get(current.slot).stmts.push(id)
-            if stmt.kind == HIR_STMT_DEFER || stmt.kind == HIR_STMT_ERRDEFER {
+            if stmt.kind == LHIR_STMT_DEFER || stmt.kind == LHIR_STMT_ERRDEFER {
                 ctx.cleanup = hir_cfg_register(b, ctx, id, stmt.binding, stmt.kind)
-            } else if stmt.kind == HIR_STMT_LET || stmt.kind == HIR_STMT_USING {
+            } else if stmt.kind == LHIR_STMT_LET || stmt.kind == HIR_STMT_USING {
                 current = hir_cfg_expr(b, ctx, current, stmt.value, HIR_USE_VALUE)
                 if stmt.value.slot >= 0 {
                     hir_cfg_init(b, current, stmt.binding, id, stmt.value, last_pos)
@@ -562,12 +562,12 @@ fn hir_cfg_body_to(b: HirCfgBuilder, outer: HirCfgContext, first: HirBlockId, bo
                     })
                 }
                 ctx.cleanup = hir_cfg_register(b, ctx, id, stmt.binding, stmt.kind)
-            } else if stmt.kind == HIR_STMT_ASSIGN || stmt.kind == HIR_STMT_FIELD_ASSIGN || stmt.kind == HIR_STMT_EXPR {
+            } else if stmt.kind == LHIR_STMT_ASSIGN || stmt.kind == HIR_STMT_FIELD_ASSIGN || stmt.kind == LHIR_STMT_EXPR {
                 current = hir_cfg_expr(b, ctx, current, stmt.target, HIR_USE_PLACE)
-                let use_kind = if stmt.kind == HIR_STMT_EXPR { HIR_USE_READ } else { HIR_USE_VALUE }
+                let use_kind = if stmt.kind == LHIR_STMT_EXPR { HIR_USE_READ } else { HIR_USE_VALUE }
                 current = hir_cfg_expr(b, ctx, current, stmt.value, use_kind)
                 hir_cfg_op(b.cfg, current, HirCfgOp { kind: HIR_CFG_STATEMENT, pos: last_pos, stmt: id })
-                if stmt.kind == HIR_STMT_ASSIGN {
+                if stmt.kind == LHIR_STMT_ASSIGN {
                     let target = b.hir.exprs.index_get(stmt.target.slot)
                     if target.kind == HIR_EXPR_VAR {
                         hir_cfg_init(b, current, target.binding, id, stmt.value, last_pos)
@@ -576,7 +576,7 @@ fn hir_cfg_body_to(b: HirCfgBuilder, outer: HirCfgContext, first: HirBlockId, bo
             } else {
                 current = hir_cfg_control(b, ctx, current, id, stmt)
                 if stmt.result_binding.slot >= 0 {
-                    ctx.cleanup = hir_cfg_register(b, ctx, id, stmt.result_binding, HIR_STMT_LET)
+                    ctx.cleanup = hir_cfg_register(b, ctx, id, stmt.result_binding, LHIR_STMT_LET)
                 }
             }
             i += 1
@@ -616,7 +616,7 @@ fn hir_cfg_destroy(cfg: HirCfg) {
     using_stmts.drop()
 }
 
-fn hir_build_cfg(hir: HirModule, func: HirFn, diagnostics: DomainVec[HirDiagnostic]) -> HirCfg {
+fn hir_build_cfg(hir: LhirModule, func: HirFn, diagnostics: DomainVec[HirDiagnostic]) -> HirCfg {
     let cfg = hir_cfg_new()
     let entry = hir_cfg_block(cfg, 0)
     let b = HirCfgBuilder { hir: hir, func: func, cfg: cfg, cleanups: DomainVec[HirCfgCleanup].new(), diagnostics: diagnostics }
@@ -628,7 +628,7 @@ fn hir_build_cfg(hir: HirModule, func: HirFn, diagnostics: DomainVec[HirDiagnost
         cfg.using_stmts.push(HirStmtId { slot: -1 })
         if local.is_param {
             hir_cfg_init(b, entry, binding, HirStmtId { slot: -1 }, HirExprId { slot: -1 }, local.span_pos)
-            ctx.cleanup = hir_cfg_register(b, ctx, HirStmtId { slot: -1 }, binding, HIR_STMT_LET)
+            ctx.cleanup = hir_cfg_register(b, ctx, HirStmtId { slot: -1 }, binding, LHIR_STMT_LET)
         }
         i += 1
     }
@@ -655,7 +655,7 @@ const HIR_OBLIGATION_RESULT: i64 = 2
 const HIR_OBLIGATION_BORROWED: i64 = 3
 
 struct HirCfgAnalysis {
-    hir: HirModule,
+    hir: LhirModule,
     func: HirFn,
     cfg: HirCfg,
     diagnostics: DomainVec[HirDiagnostic],
@@ -669,15 +669,15 @@ fn hir_cfg_projection(b: HirCfgBuilder, id: HirExprId) -> bool {
         b.func.bindings.index_get(root.slot).is_mut_self
 }
 
-fn hir_cfg_place_path(hir: HirModule, id: HirExprId, path: DomainVec[HirExprId]) {
+fn hir_cfg_place_path(hir: LhirModule, id: HirExprId, path: DomainVec[HirExprId]) {
     let expr = hir.exprs.index_get(id.slot)
-    if expr.kind == HIR_EXPR_FIELD || expr.kind == HIR_EXPR_INDEX {
+    if expr.kind == LHIR_EXPR_FIELD || expr.kind == LHIR_EXPR_INDEX {
         hir_cfg_place_path(hir, expr.operand, path)
         path.push(id)
     }
 }
 
-fn hir_cfg_places_overlap(hir: HirModule, a: HirExprId, b: HirExprId) -> bool {
+fn hir_cfg_places_overlap(hir: LhirModule, a: HirExprId, b: HirExprId) -> bool {
     let first = hir_place_root(hir, a)
     let second = hir_place_root(hir, b)
     if first.slot < 0 || first.slot != second.slot {
@@ -692,7 +692,7 @@ fn hir_cfg_places_overlap(hir: HirModule, a: HirExprId, b: HirExprId) -> bool {
     while i < left.len() && i < right.len() {
         let l = hir.exprs.index_get(left.index_get(i).slot)
         let r = hir.exprs.index_get(right.index_get(i).slot)
-        if l.kind != HIR_EXPR_FIELD || r.kind != HIR_EXPR_FIELD {
+        if l.kind != LHIR_EXPR_FIELD || r.kind != LHIR_EXPR_FIELD {
             break
         }
         if l.text != r.text {
@@ -733,7 +733,7 @@ fn hir_cfg_check_projection(a: HirCfgAnalysis, state: i64, id: HirExprId, mode: 
     }
 }
 
-fn hir_cfg_check_call_projections(a: HirCfgAnalysis, expr: HirExpr) {
+fn hir_cfg_check_call_projections(a: HirCfgAnalysis, expr: LhirExpr) {
     let mut i = 0
     while i < expr.args.len() {
         let arg_id = expr.args.index_get(i)
@@ -771,11 +771,11 @@ fn hir_cfg_eval_transfer(a: HirCfgAnalysis, state: i64, op: HirCfgOp, report: bo
         if expr.projection != HIR_PROJECTION_NONE {
             hir_cfg_check_projection(a, state, op.expr, expr.projection, op.pos)
         }
-        if expr.kind == HIR_EXPR_CALL || expr.kind == HIR_EXPR_METHOD_CALL {
+        if expr.kind == LHIR_EXPR_CALL || expr.kind == LHIR_EXPR_METHOD_CALL {
             hir_cfg_check_call_projections(a, expr)
         }
     }
-    if report && expr.kind == HIR_EXPR_FIELD && op.use_kind == HIR_USE_MOVE &&
+    if report && expr.kind == LHIR_EXPR_FIELD && op.use_kind == HIR_USE_MOVE &&
         hir_is_linear(hir_get_type(a.hir.types, expr.type_id)) {
         hir_diagnose(a.diagnostics, "E0713", op.pos, "cannot partially move a unique resource", "")
     }
@@ -851,7 +851,7 @@ fn hir_cfg_transfer(a: HirCfgAnalysis, block: HirCfgBlock, state: i64, report: b
             }
         } else if op.kind == HIR_CFG_STATEMENT && report {
             let stmt = a.hir.stmts.index_get(op.stmt.slot)
-            if stmt.kind == HIR_STMT_EXPR && stmt.value.slot >= 0 {
+            if stmt.kind == LHIR_STMT_EXPR && stmt.value.slot >= 0 {
                 let expr = a.hir.exprs.index_get(stmt.value.slot)
                 let ty = hir_get_type(a.hir.types, expr.type_id)
                 if ty.kind == HIR_TY_RESULT && ty.ref_kind == HIR_REF_NONE {
@@ -860,7 +860,7 @@ fn hir_cfg_transfer(a: HirCfgAnalysis, block: HirCfgBlock, state: i64, report: b
                     hir_diagnose(a.diagnostics, "E0709", op.pos, "discarded live unique resource", "")
                 }
             }
-            if stmt.kind == HIR_STMT_ASSIGN || stmt.kind == HIR_STMT_FIELD_ASSIGN {
+            if stmt.kind == LHIR_STMT_ASSIGN || stmt.kind == HIR_STMT_FIELD_ASSIGN {
                 hir_cfg_check_projection(a, state, stmt.target, HIR_PROJECTION_MUT, op.pos)
             }
         }
@@ -878,7 +878,7 @@ fn hir_cfg_vector(count: i64, value: i64) -> i64 {
     return vec
 }
 
-fn hir_cfg_obligations(hir: HirModule, func: HirFn) -> i64 {
+fn hir_cfg_obligations(hir: LhirModule, func: HirFn) -> i64 {
     let obligations = ivec_new()
     let mut i = 0
     while i < func.bindings.len() {
@@ -921,7 +921,7 @@ fn hir_cfg_copy_state(target: i64, source: i64) {
 
 // Each reachable block has a joined input. Revisit successors only when
 // they gain a possible state, and diagnose once the fixed point is stable.
-fn hir_verify_cfg(hir: HirModule, func: HirFn, cfg: HirCfg, out: DomainVec[HirDiagnostic]) -> i64 {
+fn hir_verify_cfg(hir: LhirModule, func: HirFn, cfg: HirCfg, out: DomainVec[HirDiagnostic]) -> i64 {
     let a = HirCfgAnalysis { hir: hir, func: func, cfg: cfg, diagnostics: out, obligations: hir_cfg_obligations(hir, func) }
     let width = func.bindings.len() + cfg.loans.len()
     let inputs = hir_cfg_vector(cfg.blocks.len(), 0)

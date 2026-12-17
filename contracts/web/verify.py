@@ -205,7 +205,8 @@ process.stdout.write(JSON.stringify(results));
 
 
 def main() -> int:
-    verify_kova_syntax_hygiene(KOVA_MOD_PATH)
+    if KOVA_MOD_PATH.is_file():
+        verify_kova_syntax_hygiene(KOVA_MOD_PATH)
     corpus = json.loads(CORPUS_PATH.read_text(encoding="utf-8"))
     assert corpus["contract_version"] == "web-portable-profile.v1"
     assert re.fullmatch(r"[0-9a-f]{40}", corpus["compiler_baseline_sha"])

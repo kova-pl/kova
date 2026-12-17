@@ -42,8 +42,8 @@ fn query_hir_type_capability(table: HirTypeTable, id: HirTypeId) -> HirFactTypeS
     return HirFactTypeSummary {
         type_name: ty.name,
         owner_mode: mode,
-        is_view: ty.is_view || ty.kind == HIR_TY_SLICE,
-        needs_cleanup: linear || ty.kind == HIR_TY_VEC || ty.kind == HIR_TY_STRING,
+        is_view: ty.is_view || ty.kind == LHIR_TY_SLICE,
+        needs_cleanup: linear || ty.kind == HIR_TY_VEC || ty.kind == LHIR_TY_STRING,
         coverage_tag: FACT_COV_EXACT,
     }
 }
@@ -66,27 +66,27 @@ fn query_cfg_cleanup_op_count(cfg: HirCfg) -> i64 {
 }
 
 fn hir_fact_scalar(kind: i64) -> bool {
-    return (kind >= HIR_TY_I64 && kind <= HIR_TY_BOOL) ||
-        (kind >= HIR_TY_I8 && kind <= HIR_TY_U128)
+    return (kind >= LHIR_TY_I64 && kind <= LHIR_TY_BOOL) ||
+        (kind >= LHIR_TY_I8 && kind <= LHIR_TY_U128)
 }
 
 fn hir_query_value_facts(ty: HirType) -> HirValueFacts {
     let mut out = HirValueFacts {}
     if ty.ref_kind != HIR_REF_NONE {
-        if ty.ref_kind == HIR_REF_MUT {
+        if ty.ref_kind == LHIR_REF_MUT {
             out.storage = StorageStrategyKind.IslandHeap
             out.modality = AccessKeepaliveFact {
                 access: AccessModalityKind.IslandScoped, keepalive: KeepaliveKind.IslandActivation,
             }
-        } else if ty.ref_kind == HIR_REF_FROZEN {
+        } else if ty.ref_kind == LHIR_REF_FROZEN {
             out.modality = AccessKeepaliveFact { access: AccessModalityKind.FrozenImmutable }
         }
         out.capabilities.known = FACT_EVACUABLE | FACT_SEND_ACROSS_TASK
         return out
     }
     if hir_fact_scalar(ty.kind) {
-        let any_bits = ty.kind != HIR_TY_BOOL && ty.kind != HIR_TY_CHAR
-        let padding = if ty.kind == HIR_TY_BOOL { 0 } else { FACT_NO_UNINIT_PADDING }
+        let any_bits = ty.kind != LHIR_TY_BOOL && ty.kind != LHIR_TY_CHAR
+        let padding = if ty.kind == LHIR_TY_BOOL { 0 } else { FACT_NO_UNINIT_PADDING }
         let bit_flags = padding | (if any_bits { FACT_ANY_BIT_PATTERN } else { 0 })
         out.capabilities = TypeCapabilityFlagsV2 {
             known: (127 - FACT_NO_UNINIT_PADDING) | padding,
@@ -107,12 +107,12 @@ fn hir_query_value_facts(ty: HirType) -> HirValueFacts {
         out.capabilities.flags |= FACT_HAS_INVARIANT_SEAL
     }
     if ty.is_arena_allocated { out.storage = StorageStrategyKind.ArenaBulk }
-    if ty.kind == HIR_TY_ARRAY {
+    if ty.kind == LHIR_TY_ARRAY {
         out.storage = StorageStrategyKind.StackOrValue
         if ty.array_len >= 0 { out.lifecycle.initialized_prefix = Some(ty.array_len) }
     }
     if ty.has_frozen_backing {
-        if ty.kind == HIR_TY_BYTES { out.storage = StorageStrategyKind.IndependentBlock }
+        if ty.kind == LHIR_TY_BYTES { out.storage = StorageStrategyKind.IndependentBlock }
         out.modality = AccessKeepaliveFact {
             access: AccessModalityKind.FrozenImmutable, keepalive: KeepaliveKind.SharedFrozenBlock,
         }
@@ -125,7 +125,7 @@ fn hir_query_value_facts(ty: HirType) -> HirValueFacts {
 
 // Use the existing CFG projection walk. A dynamic index, an unknown extent
 // or a different root cannot be upgraded to a constant interval.
-fn hir_query_place_interval(hir: HirModule, expr: HirExprId, binding: HirBindingId,
+fn hir_query_place_interval(hir: LhirModule, expr: HirExprId, binding: HirBindingId,
                             root: StableLocalIdentity) -> Option[CanonicalPlaceIntervalFact] {
     if expr.slot < 0 || expr.slot >= hir.exprs.len() || root.owner_item_key == "" { return None }
     if binding.slot < 0 || hir_place_root(hir, expr).slot != binding.slot { return None }
@@ -138,12 +138,12 @@ fn hir_query_place_interval(hir: HirModule, expr: HirExprId, binding: HirBinding
     for i in 0..path.len() {
         base = path.index_get(i)
         let node = hir.exprs.index_get(base.slot)
-        if node.kind == HIR_EXPR_FIELD {
+        if node.kind == LHIR_EXPR_FIELD {
             field_path = field_path + "." + node.text
         } else {
             if i != path.len() - 1 || node.right.slot < 0 { return None }
             let index = hir.exprs.index_get(node.right.slot)
-            if index.kind != HIR_EXPR_INT { return None }
+            if index.kind != LHIR_EXPR_INT { return None }
             lo = index.number
             base = node.operand
         }
@@ -154,7 +154,7 @@ fn hir_query_place_interval(hir: HirModule, expr: HirExprId, binding: HirBinding
 
 fn hir_array_interval(root: StableLocalIdentity, field_path: String, kind: i64, ref_kind: i64,
                       length: i64, lo: i64, whole: bool) -> Option[CanonicalPlaceIntervalFact] {
-    if kind != HIR_TY_ARRAY || ref_kind != HIR_REF_NONE || lo < 0 || lo >= length { return None }
+    if kind != LHIR_TY_ARRAY || ref_kind != HIR_REF_NONE || lo < 0 || lo >= length { return None }
     let hi = if whole { length } else { lo + 1 }
     return Some(CanonicalPlaceIntervalFact { root: root, field_path: field_path, lo: lo, hi: hi })
 }
@@ -180,7 +180,7 @@ fn hir_query_decl_effect_cost(guarantees: i64, scoped_mut_mask: i64) -> FnEffect
 
 // The projected indices are constant, in-bounds reads of a by-value array.
 // Their HIR has no calls, writes, allocation or unchecked subexpressions.
-fn hir_query_index_pair_effects(hir: HirModule, left: HirExprId, right: HirExprId,
+fn hir_query_index_pair_effects(hir: LhirModule, left: HirExprId, right: HirExprId,
                                 lhs: CanonicalPlaceIntervalFact, rhs: CanonicalPlaceIntervalFact) -> FnEffectCostFact {
     if !hir_proven_array_read(hir, left, lhs) || !hir_proven_array_read(hir, right, rhs) {
         return FnEffectCostFact {}
@@ -188,12 +188,12 @@ fn hir_query_index_pair_effects(hir: HirModule, left: HirExprId, right: HirExprI
     return FnEffectCostFact { allocation_upper_bound: Some(0), may_suspend: Some(false), trap_free: true }
 }
 
-fn hir_proven_array_read(hir: HirModule, id: HirExprId, interval: CanonicalPlaceIntervalFact) -> bool {
+fn hir_proven_array_read(hir: LhirModule, id: HirExprId, interval: CanonicalPlaceIntervalFact) -> bool {
     let read = hir.exprs.index_get(id.slot)
-    if read.kind != HIR_EXPR_INDEX || read.operand.slot < 0 || read.right.slot < 0 { return false }
+    if read.kind != LHIR_EXPR_INDEX || read.operand.slot < 0 || read.right.slot < 0 { return false }
     let base = hir.exprs.index_get(read.operand.slot)
     let index = hir.exprs.index_get(read.right.slot)
-    return base.kind == HIR_EXPR_VAR && index.kind == HIR_EXPR_INT &&
+    return base.kind == HIR_EXPR_VAR && index.kind == LHIR_EXPR_INT &&
         interval.lo == index.number && interval.hi == interval.lo + 1
 }
 

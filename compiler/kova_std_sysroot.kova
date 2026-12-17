@@ -4,6 +4,7 @@
 //! `QueryDb` hydration (0 `std/` source scans, parses, or HIR checks!).
 package kova_stage1
 
+import build_cas.{BuildCacheFs}
 import runtime_abi
 import kova_syntax_arena
 import kova_syntax_decl
@@ -18,14 +19,10 @@ import stage1.pir.hir_to_cbpir.{hir_emit_cbpir_with_files}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.bytes.{DomainBytes}
-import std.bytes.{Bytes}
-import std.bytes.bytesize.{ByteSize}
 import std.crypto.{blake3_hex_bytes}
 import std.encoding.{ByteString, hex_decode}
 import std.fmt.{fmt_i64, fmt_u64}
-import std.fs.{OsFs}
-import std.internal.rt.{keel_bytes_data}
-import std.mem.buffer.{buffer_copy, buffer_slice}
+import std.mem.buffer.{buffer_slice}
 
 extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
 
@@ -240,41 +237,21 @@ fn ksys_split_path(full_path: String) -> Result[(String, String), String] {
 
 fn ksys_write_file_bytes(full_path: String, data: DomainBytes) -> Result[void, String] {
     let (dir, name) = try ksys_split_path(full_path)
-    let fs = OsFs.open(dir) catch { return Err("sysroot: cannot open output dir " + dir) }
+    let fs = BuildCacheFs.open(dir) catch { return Err("sysroot: cannot open output dir " + dir) }
     defer fs.destroy()
-    let n = data.len()
-    let mut out = Bytes.try_with_capacity(if n <= 0 { 1 } else { n }) catch { return Err("sysroot: oom write buf") }
-    defer out.drop()
-    if n > 0 {
-        let dst = unsafe { builtin.lossy_to[i64](builtin.addr(keel_bytes_data(out.runtime_handle()))) }
-        let src = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
-        buffer_copy(dst, src, n)
-        out.set_len(n)
-    }
-    fs.write_bytes_atomic(name, mut out) catch { return Err("sysroot: write_bytes_atomic failed for " + full_path) }
+    fs.write_bytes_atomic(name, data) catch { return Err("sysroot: write_bytes_atomic failed for " + full_path) }
     return Ok(void)
 }
 
 fn ksys_read_file_bytes(full_path: String) -> Result[DomainBytes, String] {
     let (dir, name) = try ksys_split_path(full_path)
-    let fs = OsFs.open(dir) catch { return Err("sysroot: cannot open dir " + dir) }
+    let fs = BuildCacheFs.open(dir) catch { return Err("sysroot: cannot open dir " + dir) }
     defer fs.destroy()
     if !fs.is_file(name) {
         return Err("sysroot: bundle file not found: " + full_path)
     }
-    let raw = fs.read_bytes(name, ByteSize.b(KSYS_MAX_BUNDLE_BYTES)) catch {
+    let out = fs.read_bytes(name, builtin.bitcast[i64](KSYS_MAX_BUNDLE_BYTES)) catch {
         return Err("sysroot: read_bytes failed for " + full_path)
-    }
-    defer raw.drop()
-    let n = raw.len()
-    let out = DomainBytes.owned_with_capacity(if n <= 0 { 1 } else { n }) catch {
-        return Err("sysroot: oom read buf")
-    }
-    if n > 0 {
-        let dst = unsafe { builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr())) }
-        let src = unsafe { builtin.lossy_to[i64](builtin.addr(keel_bytes_data(raw.runtime_handle()))) }
-        buffer_copy(dst, src, n)
-        out.set_len(n)
     }
     return Ok(out)
 }

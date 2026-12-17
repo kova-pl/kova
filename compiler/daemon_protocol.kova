@@ -37,6 +37,48 @@ pub struct DaemonRequest {
     pub target: String,
     pub hotpatch_sock: String,
     pub watch_paths: DomainVec[String],
+    pub entry_path: String,
+    pub sysroot_path: String,
+}
+
+pub struct DaemonQueryStatus {
+    pub revision: i64,
+    pub pkgs: i64,
+    pub files: i64,
+    pub live_asts: i64,
+    pub live_hirs: i64,
+    pub live_artifacts: i64,
+    pub estimated_bytes: i64,
+    pub max_memory_bytes: i64,
+    pub sysroot_loaded: bool,
+    pub sysroot_path: String,
+    pub sysroot_modules: i64,
+    pub sysroot_hydrate_us: i64,
+    pub query_checks_served: i64,
+    pub lru_evictions: i64,
+}
+
+pub struct DaemonQueryCheckResponse {
+    pub ok: bool,
+    pub error: String,
+    pub exit_code: i64,
+    pub entry: String,
+    pub revision: i64,
+    pub total_pkgs: i64,
+    pub recomputed_pkgs: i64,
+    pub green_skipped_pkgs: i64,
+    pub exports_green_cutoffs: i64,
+    pub exports_red_changes: i64,
+    pub total_errors: i64,
+    pub sysroot_loaded: bool,
+    pub sysroot_modules: i64,
+    pub elapsed_us: i64,
+    pub diagnostics: DomainVec[String],
+}
+
+pub fn daemon_query_check_response_destroy(resp: DaemonQueryCheckResponse) {
+    let diags = resp.diagnostics
+    diags.drop()
 }
 
 pub struct DaemonExecResponse {
@@ -176,6 +218,23 @@ pub fn daemon_encode_dev_unregister_request(session_id: String) -> String {
     return json.finish()
 }
 
+pub fn daemon_encode_query_check_request(compiler_digest: String, cwd: String,
+                                         entry_path: String, sysroot_path: String) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("op", "query_check")
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_str("compiler_digest", compiler_digest)
+    json.field_str("cwd", cwd)
+    json.field_str("entry", entry_path)
+    if sysroot_path != "" {
+        json.field_str("sysroot_path", sysroot_path)
+    }
+    json.end_object()
+    return json.finish()
+}
+
 pub fn daemon_encode_error_response(message: String) -> String {
     let mut json = JsonBuilder.create()
     defer json.close()
@@ -208,6 +267,81 @@ pub fn daemon_encode_stop_response(pid: i64) -> String {
     json.field_str("op", "stop")
     json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
     json.field_i64("pid", pid)
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_status_response_with_query(pid: i64, socket: String, compiler_digest: String,
+                                                uptime_ms: i64, requests_served: i64, idle_ttl_ms: i64,
+                                                sessions: DomainVec[DaemonDevSession],
+                                                qstatus: DaemonQueryStatus) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("ok", true)
+    json.field_bool("running", true)
+    json.field_i64("pid", pid)
+    json.field_str("socket", socket)
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    json.field_str("compiler_digest", compiler_digest)
+    json.field_i64("uptime_ms", uptime_ms)
+    json.field_i64("requests_served", requests_served)
+    json.field_i64("idle_ttl_ms", idle_ttl_ms)
+    json.begin_field_array("sessions")
+    for session in sessions {
+        json.begin_object()
+        json.field_str("session_id", session.session_id)
+        json.field_str("workspace_root", session.workspace_root)
+        json.field_str("target", session.target)
+        json.field_str("hotpatch_sock", session.hotpatch_sock)
+        json.begin_field_array("watch_paths")
+        for path in session.watch_paths { json.elem_str(path) }
+        json.end_array()
+        json.end_object()
+    }
+    json.end_array()
+    json.begin_field_object("query_db")
+    json.field_i64("revision", qstatus.revision)
+    json.field_i64("pkgs", qstatus.pkgs)
+    json.field_i64("files", qstatus.files)
+    json.field_i64("live_asts", qstatus.live_asts)
+    json.field_i64("live_hirs", qstatus.live_hirs)
+    json.field_i64("live_artifacts", qstatus.live_artifacts)
+    json.field_i64("estimated_bytes", qstatus.estimated_bytes)
+    json.field_i64("max_memory_bytes", qstatus.max_memory_bytes)
+    json.field_bool("sysroot_loaded", qstatus.sysroot_loaded)
+    json.field_str("sysroot_path", qstatus.sysroot_path)
+    json.field_i64("sysroot_modules", qstatus.sysroot_modules)
+    json.field_i64("sysroot_hydrate_us", qstatus.sysroot_hydrate_us)
+    json.field_i64("query_checks_served", qstatus.query_checks_served)
+    json.field_i64("lru_evictions", qstatus.lru_evictions)
+    json.end_object()
+    json.end_object()
+    return json.finish()
+}
+
+pub fn daemon_encode_query_check_response(resp: DaemonQueryCheckResponse) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_bool("ok", resp.ok)
+    json.field_i64("protocol_version", DAEMON_PROTOCOL_VERSION)
+    if resp.error != "" { json.field_str("error", resp.error) }
+    json.field_i64("exit_code", resp.exit_code)
+    json.field_str("entry", resp.entry)
+    json.field_i64("revision", resp.revision)
+    json.field_i64("total_pkgs", resp.total_pkgs)
+    json.field_i64("recomputed_pkgs", resp.recomputed_pkgs)
+    json.field_i64("green_skipped_pkgs", resp.green_skipped_pkgs)
+    json.field_i64("exports_green_cutoffs", resp.exports_green_cutoffs)
+    json.field_i64("exports_red_changes", resp.exports_red_changes)
+    json.field_i64("total_errors", resp.total_errors)
+    json.field_bool("sysroot_loaded", resp.sysroot_loaded)
+    json.field_i64("sysroot_modules", resp.sysroot_modules)
+    json.field_i64("elapsed_us", resp.elapsed_us)
+    json.begin_field_array("diagnostics")
+    for diag in resp.diagnostics { json.elem_str(diag) }
+    json.end_array()
     json.end_object()
     return json.finish()
 }
@@ -286,6 +420,8 @@ pub fn daemon_decode_request(payload: String) -> Result[DaemonRequest, String] {
         target: "",
         hotpatch_sock: "",
         watch_paths: DomainVec[String].new(),
+        entry_path: "",
+        sysroot_path: "",
     }
     let mut ok = false
     defer { if !ok { daemon_request_destroy(req) } }
@@ -345,6 +481,10 @@ pub fn daemon_decode_request(payload: String) -> Result[DaemonRequest, String] {
                 let item = cursor.read_string() catch { return Err("invalid watch_paths string") }
                 req.watch_paths.push(item)
             }
+        } else if field == "entry" || field == "entry_path" {
+            req.entry_path = cursor.read_string() catch { return Err("invalid entry") }
+        } else if field == "sysroot_path" {
+            req.sysroot_path = cursor.read_string() catch { return Err("invalid sysroot_path") }
         } else {
             cursor.skip_value() catch { return Err("invalid daemon request field") }
         }
@@ -407,5 +547,65 @@ pub fn daemon_decode_exec_response(payload: String) -> Result[DaemonExecResponse
         }
     }
     cursor.expect_eof() catch { return Err("trailing bytes in exec response") }
+    return Ok(resp)
+}
+
+pub fn daemon_decode_query_check_response(payload: String) -> Result[DaemonQueryCheckResponse, String] {
+    let cursor = JsonCursor.create(payload)
+    cursor.expect_object_start() catch { return Err("invalid query_check response") }
+    let mut resp = DaemonQueryCheckResponse {
+        ok: false, error: "", exit_code: 1, entry: "", revision: 0,
+        total_pkgs: 0, recomputed_pkgs: 0, green_skipped_pkgs: 0,
+        exports_green_cutoffs: 0, exports_red_changes: 0, total_errors: 0,
+        sysroot_loaded: false, sysroot_modules: 0, elapsed_us: 0,
+        diagnostics: DomainVec[String].new(),
+    }
+    let mut ok = false
+    defer { if !ok { daemon_query_check_response_destroy(resp) } }
+    while true {
+        let field_opt = cursor.next_object_field() catch { return Err("invalid query_check response JSON") }
+        let Some(field) = field_opt else { break }
+        if field == "ok" {
+            resp.ok = cursor.read_bool() catch { return Err("invalid query_check ok") }
+        } else if field == "error" {
+            resp.error = cursor.read_string() catch { return Err("invalid query_check error") }
+        } else if field == "exit_code" {
+            resp.exit_code = cursor.read_i64() catch { return Err("invalid query_check exit_code") }
+        } else if field == "entry" {
+            resp.entry = cursor.read_string() catch { return Err("invalid query_check entry") }
+        } else if field == "revision" {
+            resp.revision = cursor.read_i64() catch { return Err("invalid query_check revision") }
+        } else if field == "total_pkgs" {
+            resp.total_pkgs = cursor.read_i64() catch { return Err("invalid query_check total_pkgs") }
+        } else if field == "recomputed_pkgs" {
+            resp.recomputed_pkgs = cursor.read_i64() catch { return Err("invalid query_check recomputed_pkgs") }
+        } else if field == "green_skipped_pkgs" {
+            resp.green_skipped_pkgs = cursor.read_i64() catch { return Err("invalid query_check green_skipped_pkgs") }
+        } else if field == "exports_green_cutoffs" {
+            resp.exports_green_cutoffs = cursor.read_i64() catch { return Err("invalid query_check exports_green_cutoffs") }
+        } else if field == "exports_red_changes" {
+            resp.exports_red_changes = cursor.read_i64() catch { return Err("invalid query_check exports_red_changes") }
+        } else if field == "total_errors" {
+            resp.total_errors = cursor.read_i64() catch { return Err("invalid query_check total_errors") }
+        } else if field == "sysroot_loaded" {
+            resp.sysroot_loaded = cursor.read_bool() catch { return Err("invalid query_check sysroot_loaded") }
+        } else if field == "sysroot_modules" {
+            resp.sysroot_modules = cursor.read_i64() catch { return Err("invalid query_check sysroot_modules") }
+        } else if field == "elapsed_us" {
+            resp.elapsed_us = cursor.read_i64() catch { return Err("invalid query_check elapsed_us") }
+        } else if field == "diagnostics" {
+            cursor.expect_array_start() catch { return Err("invalid query_check diagnostics") }
+            while true {
+                let more = cursor.next_array_elem() catch { return Err("invalid query_check diagnostic elem") }
+                if !more { break }
+                let item = cursor.read_string() catch { return Err("invalid query_check diagnostic string") }
+                resp.diagnostics.push(item)
+            }
+        } else {
+            cursor.skip_value() catch { return Err("invalid query_check extra field") }
+        }
+    }
+    cursor.expect_eof() catch { return Err("trailing bytes in query_check response") }
+    ok = true
     return Ok(resp)
 }
