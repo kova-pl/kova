@@ -459,6 +459,21 @@ fn lil_append_windows_link_flags(args: DomainVec[String]) {
     }
 }
 
+fn lil_canonical_path(path: String) -> String {
+    let real = lil_normal_path(unsafe { keel_rt_host_realpath(path) })
+    return if real != "" { real } else { path }
+}
+
+fn lil_find_debug_runtime_dylib(libs: LilNativeRuntimeLibs) -> String {
+    let configured = lil_normal_path(unsafe { keel_env_get("KEEL_RT_DYLIB") })
+    if configured != "" && lil_file_exists(configured) { return lil_canonical_path(configured) }
+    if host_path_basename(libs.full) == "libkeel_rt.a" {
+        let sibling = host_path_join(host_path_dirname(libs.full), "libkeel_rt.dylib")
+        if lil_file_exists(sibling) { return lil_canonical_path(sibling) }
+    }
+    return ""
+}
+
 pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
     let format = unsafe { keel_rt_host_os() }
@@ -469,18 +484,29 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
     let static_sysroot = if format == "linux" && !shared {
         lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false, options.libc_mode)
     } else { "" }
+    let is_macos = format == "macos" || format == "darwin"
+    let debug_fast_link = options.opt_level == 0 && !shared && !options.self_link &&
+                          options.freestanding_archive == "" && options.sanitizer == 0 &&
+                          static_sysroot == "" &&
+                          unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN") } != "1" &&
+                          unsafe { keel_env_get("KEEL_DEBUG_STATIC_RT") } != "1"
+    let debug_dylib = if is_macos && debug_fast_link { lil_find_debug_runtime_dylib(libs) } else { "" }
     let gcc = if format == "linux" && static_sysroot == "" { lil_linux_gcc_dir(target, shared) } else { "" }
     let mut crtend = ""
     if format == "linux" && !shared && options.libc_mode == "musl" && static_sysroot == "" {
         return Err("musl link requested but no musl sysroot was found")
     }
-    if format == "macos" || format == "darwin" {
+    if is_macos {
         let sdk = lil_sdk_root(roots)
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
-        args.push("-dead_strip")
+        if !debug_fast_link { args.push("-dead_strip") }
         if options.macho_hotpatch { args.push("-no_deduplicate") }
         if options.self_link && !shared { args.push("-stack_size"); args.push("0x2000000") }
         if shared { args.push("-install_name"); args.push("@rpath/" + host_path_basename(output)) }
+        if debug_dylib != "" {
+            args.push("-rpath")
+            args.push(host_path_dirname(debug_dylib))
+        }
     } else if format == "windows" {
         if !shared {
             args.push("/subsystem:console")
@@ -543,17 +569,21 @@ pub fn lil_native_inputs(args: DomainVec[String], objects: DomainVec[String], op
         if rsp == "" { return Err("self-link requires keel_backend_libs.rsp") }
         args.push("@" + rsp)
     }
-    // The static runtime serves this image's exports without adding its own
-    // entry points to the shared library's public ABI.
-    for library in [libs.full, libs.kova_core, libs.crypto] {
-        if library == "" { continue }
-        if shared {
-            if format == "macos" || format == "darwin" { args.push("-load_hidden") }
-            else if format == "linux" { args.push("--exclude-libs=" + host_path_basename(library)) }
+    if debug_dylib != "" {
+        args.push(debug_dylib)
+    } else {
+        // The static runtime serves this image's exports without adding its own
+        // entry points to the shared library's public ABI.
+        for library in [libs.full, libs.kova_core, libs.crypto] {
+            if library == "" { continue }
+            if shared {
+                if is_macos { args.push("-load_hidden") }
+                else if format == "linux" { args.push("--exclude-libs=" + host_path_basename(library)) }
+            }
+            args.push(library)
         }
-        args.push(library)
     }
-    if format == "macos" || format == "darwin" { args.push("-lSystem") }
+    if is_macos { args.push("-lSystem") }
     else if format == "windows" {
         lil_append_windows_libraries(args)
     } else {
