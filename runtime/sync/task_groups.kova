@@ -498,6 +498,7 @@ fn supervisor_destroy(group: usize) {
 
 extern "C" fn keel_vthread_spawn_stackless_frame(manager: i64, init_fn: usize, arg: usize, out: usize) -> i32
 extern "C" fn kova_sl_scope_child_init_addr() -> usize
+extern "C" fn kova_sl_scope_trampoline_init_addr() -> usize
 
 @repr(.c)
 struct SlScopeChild {
@@ -507,9 +508,63 @@ struct SlScopeChild {
     out: usize,
 }
 
+@export("kova_vscope_child_context")
+fn vscope_child_context(group: usize, out_cancel: usize, out_deadline: usize, out_detached: usize) {
+    if group == 0 { return }
+    let cancel = read[usize](group + GROUP_CANCEL)
+    let deadline = kova_cancel_deadline(cancel)
+    let detached = read[bool](group + GROUP_DETACHED)
+    if out_cancel != 0 { write[usize](out_cancel, cancel) }
+    if out_deadline != 0 { write[u64](out_deadline, if deadline > 0 { deadline as u64 } else { 0 }) }
+    if out_detached != 0 { write[bool](out_detached, detached) }
+}
+
 @export("kova_vscope_release_stackless_child")
 fn vscope_release_sl_child(group: usize) {
     if group != 0 { group_release(group) }
+}
+
+@export("kova_vscope_finish_stackless_child")
+fn vscope_finish_sl_child(group: usize, status: i32) {
+    if group == 0 { return }
+    let detached = read[bool](group + GROUP_DETACHED)
+    if status != 0 && !detached {
+        let cancel = read[usize](group + GROUP_CANCEL)
+        source_lock(group)
+        let fail_fast = status > 0 && read[i32](group + GROUP_FIRST_STATUS) == 0
+        if fail_fast {
+            write[i32](group + GROUP_FIRST_STATUS, status)
+            write[bool](group + GROUP_CLOSING, true)
+        }
+        if status < 0 { write[bool](group + GROUP_CANCELED, true) }
+        source_unlock(group)
+        if fail_fast { kova_cancel_trigger(cancel, 0) }
+    }
+    group_release(group)
+}
+
+@export("keel_vscope_spawn_stackless_trampoline")
+fn vscope_spawn_stackless_trampoline(scope: i64, init_fn: usize, arg: usize) -> i32 {
+    let group = builtin.lossy_to[usize](scope)
+    let admitted = admit_group_child(group, false)
+    if admitted != SPAWN_OK { return admitted }
+    let manager = read[i64](group + GROUP_MANAGER)
+    if init_fn == 0 || manager == 0 {
+        group_release(group)
+        return SPAWN_SHUTTING_DOWN
+    }
+    let child = unsafe { calloc(1, sizeof[SlScopeChild]() as usize) }
+    if child == 0 {
+        group_release(group)
+        return SPAWN_OVERLOADED
+    }
+    write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: 0 })
+    let status = unsafe { keel_vthread_spawn_stackless_frame(manager, kova_sl_scope_trampoline_init_addr(), child, 0) }
+    if status != SPAWN_OK {
+        unsafe { free(child) }
+        group_release(group)
+    }
+    return status
 }
 
 @export("keel_vscope_spawn_stackless")

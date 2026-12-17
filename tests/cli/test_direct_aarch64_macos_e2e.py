@@ -507,15 +507,20 @@ fn main() -> void {
             self.assertEqual(run_sharded.returncode, 0, run_sharded.stderr)
             self.assertEqual(run_sharded.stdout, "210\n210\n910\n")
 
+            b_sl = p / "b1"
             r_strict = subprocess.run(
                 [str(self.kova), "build", "--backend=direct-strict", "--coro-mode=stackless",
-                 "--global-cache-dir", str(p / "c1"), str(src), "-o", str(p / "b1")],
+                 "--global-cache-dir", str(p / "c1"), str(src), "-o", str(b_sl)],
                 env=self.base_env(p / "c1"),
                 capture_output=True,
                 text=True,
                 timeout=60,
             )
-            self.assertNotEqual(r_strict.returncode, 0, "stackless coro must be rejected in direct-strict")
+            self.assertEqual(r_strict.returncode, 0, r_strict.stderr)
+            self.assertIn("backend=direct-aarch64", r_strict.stderr)
+            run_sl = subprocess.run([str(b_sl)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run_sl.returncode, 0, run_sl.stderr)
+            self.assertEqual(run_sl.stdout, "210\n210\n910\n")
 
 
 if __name__ == "__main__":

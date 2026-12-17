@@ -992,7 +992,9 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
         auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+        auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
         llvm::SmallVector<llvm::Value*, 4> vals;
+        llvm::Function* sl_init_fn = nullptr;
         for (const auto& a : targs) {
             if (a.tag == CBPIR_XTAG_VALUE) {
                 PirVal v{};
@@ -1000,21 +1002,42 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                 vals.push_back(v.v);
             } else if (a.tag == CBPIR_XTAG_SYM) {
                 std::string_view s = view_.sym_str(a.payload);
-                llvm::Function* f = mod_.getFunction(llvm::StringRef(s.data(), s.size()));
-                if (!f) f = mod_.getFunction("keel_fn_" + std::string(s));
+                std::string s_str(s);
+                sl_init_fn = mod_.getFunction(s_str + "$sl_init");
+                if (!sl_init_fn) sl_init_fn = mod_.getFunction("keel_fn_" + s_str + "$sl_init");
+                llvm::Function* f = sl_init_fn;
+                if (!f) f = mod_.getFunction(s_str);
+                if (!f) f = mod_.getFunction("keel_fn_" + s_str);
                 vals.push_back(f ? static_cast<llvm::Value*>(f)
                                  : llvm::ConstantPointerNull::get(types_.ptr_type()));
             }
         }
         const bool scoped = (ins.flags & CBPIR_IF_SCOPED) != 0u;
-        const char* sym = scoped ? "keel_vscope_spawn" : "keel_vthread_spawn_native";
-        auto* fn = get_runtime_fn(sym, i64_ty, {i64_ty, types_.ptr_type(), types_.ptr_type()});
         llvm::Value* a0 = vals.size() > 0u ? vals[0] : llvm::ConstantInt::get(i64_ty, 0);
         llvm::Value* a1 = vals.size() > 1u ? vals[1] : llvm::ConstantPointerNull::get(types_.ptr_type());
         llvm::Value* a2 = vals.size() > 2u ? vals[2] : llvm::ConstantPointerNull::get(types_.ptr_type());
         if (!a0->getType()->isIntegerTy(64)) a0 = builder_.CreatePtrToInt(a0, i64_ty);
         if (!a1->getType()->isPointerTy()) a1 = builder_.CreateIntToPtr(a1, types_.ptr_type());
         if (!a2->getType()->isPointerTy()) a2 = builder_.CreateIntToPtr(a2, types_.ptr_type());
+        if (sl_init_fn != nullptr) {
+            if (scoped) {
+                auto* fn = get_runtime_fn("keel_vscope_spawn_stackless_trampoline", i32_ty,
+                    {i64_ty, types_.ptr_type(), types_.ptr_type()});
+                llvm::Value* rc32 = create_coerced_call(fn, {a0, a1, a2});
+                llvm::Value* rc64 = builder_.CreateSExt(rc32, i64_ty);
+                record_ssa({rc64, ins.type_id, 0});
+                return true;
+            }
+            auto* fn = get_runtime_fn("keel_vthread_spawn_stackless_frame", i32_ty,
+                {i64_ty, types_.ptr_type(), types_.ptr_type(), types_.ptr_type()});
+            llvm::Value* null_out = llvm::ConstantPointerNull::get(types_.ptr_type());
+            llvm::Value* rc32 = create_coerced_call(fn, {a0, a1, a2, null_out});
+            llvm::Value* rc64 = builder_.CreateSExt(rc32, i64_ty);
+            record_ssa({rc64, ins.type_id, 0});
+            return true;
+        }
+        const char* sym = scoped ? "keel_vscope_spawn" : "keel_vthread_spawn_native";
+        auto* fn = get_runtime_fn(sym, i64_ty, {i64_ty, types_.ptr_type(), types_.ptr_type()});
         record_ssa({create_coerced_call(fn, {a0, a1, a2}), ins.type_id, 0});
         return true;
     }

@@ -19,7 +19,7 @@ import stage1.direct_aarch64.arm64_obj.{ObjUnit, serialize_arm64_object}
 import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
-    CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_GLOBAL_CTX_KEY,
+    CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED, CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL, CBPIR_GLOBAL_CTX_KEY,
     CBPIR_GLOBAL_CTX_SLOT, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_TLS, CBPIR_NONE,
     CBPIR_OP_BLOCK, CBPIR_OP_BRANCH, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_PARAM,
     CBPIR_OP_PHI, CBPIR_OP_SWITCH, CBPIR_OP_VAR, CbpirGlobal, CbpirPod,
@@ -27,6 +27,7 @@ import stage1.pir.cbpir_format.{
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import std.fmt.{fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice}
 
 pub struct LowerOptions {
     pub target: DirectTarget,
@@ -43,6 +44,53 @@ fn shard_contains(shard_fns: Option[DomainVec[u32]], fn_id: i64) -> bool {
         if ids.index_get(i) == want { return true }
     }
     return false
+}
+
+fn str_ends_with_ascii(s: String, suf: String) -> bool {
+    let sl = byte_len(s)
+    let sufl = byte_len(suf)
+    if sl <= sufl { return false }
+    let base = sl - sufl
+    for i in 0..sufl {
+        if byte_at(s, base + i) != byte_at(suf, i) { return false }
+    }
+    return true
+}
+
+fn strip_sl_suffix_a64(s: String) -> String {
+    if str_ends_with_ascii(s, "$sl_raw_init") { return byte_slice(s, 0, byte_len(s) - 12) }
+    if str_ends_with_ascii(s, "$sl_sync_thunk") { return byte_slice(s, 0, byte_len(s) - 14) }
+    if str_ends_with_ascii(s, "$sl_destroy") { return byte_slice(s, 0, byte_len(s) - 11) }
+    if str_ends_with_ascii(s, "$sl_resume") { return byte_slice(s, 0, byte_len(s) - 10) }
+    if str_ends_with_ascii(s, "$sl_vinit") { return byte_slice(s, 0, byte_len(s) - 9) }
+    if str_ends_with_ascii(s, "$sl_init") { return byte_slice(s, 0, byte_len(s) - 8) }
+    return ""
+}
+
+fn expand_coro_shard(cur: CbpirCursor, shard_fns: Option[DomainVec[u32]]) -> Result[Option[DomainVec[u32]], DirectError] {
+    let Some(orig_ids) = shard_fns else { return Ok(None) }
+    let out = DomainVec[u32].try_with_capacity(orig_ids.len() + 16) catch {
+        return Err(DirectError.Encode("oom expand_coro_shard"))
+    }
+    for i in 0..orig_ids.len() { out.push(orig_ids.index_get(i)) }
+    for fi in 0..cur.func_count {
+        let fd = try cur.func_row(fi)
+        if (fd.flags & CBPIR_FN_SL_ENTRY) == 0 { continue }
+        if shard_contains(Some(out), fi) { continue }
+        let lname = try cur.sym_str(fd.name_sym)
+        let base = strip_sl_suffix_a64(lname)
+        if base == "" { continue }
+        for bi in 0..orig_ids.len() {
+            let bfid = a64_u32_i64(orig_ids.index_get(bi))
+            if bfid < 0 || bfid >= cur.func_count { continue }
+            let bfd = try cur.func_row(bfid)
+            if (try cur.sym_str(bfd.name_sym)) == base {
+                out.push(a64_i64_u32(fi))
+                break
+            }
+        }
+    }
+    return Ok(Some(out))
 }
 
 // ---------------------------------------------------------------------------
@@ -73,6 +121,9 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
     }
     defer vtable_sym_ids.drop()
 
+    let eff_shard = try expand_coro_shard(cur, opts.shard_fns)
+    defer { if let Some(sv) = eff_shard { sv.drop() } }
+
     let mut has_raw_main_fn = false
     for fi in 0..cur.func_count {
         let fd = try cur.func_row(fi)
@@ -86,7 +137,7 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         fn_sym_ids.push(sid)
         let is_ext = (fd.flags & CBPIR_FN_EXTERN) != 0
         let is_imp = (fd.flags & CBPIR_FN_IMPORTED) != 0
-        if !is_ext && !is_imp && fd.pod_index != CBPIR_NONE && shard_contains(opts.shard_fns, fi) {
+        if !is_ext && !is_imp && fd.pod_index != CBPIR_NONE && shard_contains(eff_shard, fi) {
             if link == "main" { has_raw_main_fn = true }
         }
     }
@@ -105,7 +156,7 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
     for pi in 0..cur.pod_count {
         let pod = try cur.pod_row(pi)
         let fn_id = a64_u32_i64(pod.fn_id)
-        if !shard_contains(opts.shard_fns, fn_id) { continue }
+        if !shard_contains(eff_shard, fn_id) { continue }
         let fd = try cur.func_row(fn_id)
         if (fd.flags & CBPIR_FN_EXTERN) != 0 || (fd.flags & CBPIR_FN_IMPORTED) != 0 { continue }
         if (fd.flags & CBPIR_FN_HAS_DEFER) != 0 {

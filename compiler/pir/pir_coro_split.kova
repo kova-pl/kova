@@ -8,8 +8,9 @@
 package stage1.pir.pir_coro_split
 
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_EXTERN, CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED, CBPIR_FN_MAY_SUSPEND,
-    CBPIR_FN_NO_SUSPEND, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY, CBPIR_IF_AUX_A,
+    CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED,
+    CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY,
+    CBPIR_IF_AUX_A,
     CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_BLAKE3, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_ALLOCA, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
     CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_FN_ADDR,
@@ -29,21 +30,57 @@ import stage1.pir.pir_coro_lower.{coro_emit_sl_destroy, coro_emit_sl_resume}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 
-fn declare_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, orig_fd: CbpirFuncDecl,
-                   is_extern: bool) -> Result[u32, String] {
+fn find_existing_decl(pool: CbpirInternPool, orig_fn_count: i64, name: String) -> u32 {
+    for i in 0..orig_fn_count {
+        let fd = pool.funcs.index_get(i)
+        if fd.pod_index == CBPIR_NONE && (pool.sym_str(fd.name_sym) == name || pool.sym_str(fd.link_sym) == name) {
+            return cf_u32(i)
+        }
+    }
+    return CBPIR_NONE
+}
+
+fn emit_sl_vinit_forwarder(pool: CbpirInternPool, abi: CoroAbiTypes,
+                           vinit_fn: u32, sl_init_fn: u32) -> Result[void, String] {
+    let vfd = pool.funcs.index_get(cf_i64(vinit_fn))
+    let plen = cf_i64(vfd.params_len)
+    if plen < 3 { return Ok(void) }
+    let mut b = RawPodBuilder.create(); defer b.destroy()
+    // vinit signature: (p0=self/env, p1=ctx, p2..p_{plen-2}=args, p_{plen-1}=out)
+    // sl_init signature: (ctx, self/env, args..., out)
+    let p0_self = b.emit(CBPIR_OP_PARAM, 0, pool.fields.index_get(cf_i64(vfd.params_start)).type_id, 0, 0, 0)
+    let p1_ctx = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 1, 0, 0)
+    let cargs = DomainVec[u32].with_capacity(plen)
+    defer cargs.drop()
+    cargs.push(p1_ctx)
+    cargs.push(p0_self)
+    for pi in 2..plen {
+        let pm = pool.fields.index_get(cf_i64(vfd.params_start) + pi)
+        cargs.push(b.emit(CBPIR_OP_PARAM, 0, pm.type_id, cf_u32(pi), 0, 0))
+    }
+    let res = try b.call_fn(pool, sl_init_fn, cargs, abi.t_ptr_void, false)
+    b.ret(res, abi.t_void)
+    let _ = try b.finalize(pool, vinit_fn, CBPIR_NONE)
+    return Ok(void)
+}
+
+fn declare_sl_init_with_suffix(pool: CbpirInternPool, abi: CoroAbiTypes, orig_fd: CbpirFuncDecl,
+                               is_extern: bool, suffix: String) -> Result[u32, String] {
     let orig_name = pool.sym_str(orig_fd.name_sym)
     let mut orig_link = pool.sym_str(orig_fd.link_sym)
     if orig_link == "" { orig_link = orig_name }
-    let name_sym = try pool.intern_sym(orig_name + "$sl_init")
-    let link_sym = try pool.intern_sym(orig_link + "$sl_init")
+    let name_sym = try pool.intern_sym(orig_name + suffix)
+    let link_sym = try pool.intern_sym(orig_link + suffix)
     let pstart = cf_u32(pool.fields.len())
     pool.fields.try_push(CbpirField { name_sym: try pool.intern_sym("$ctx"), type_id: abi.t_ptr_void, align: 8, flags: 0 }) catch {
         return Err("pir_coro_split: oom sl_init ctx param")
     }
     let orig_ps = cf_i64(orig_fd.params_start); let orig_pl = cf_i64(orig_fd.params_len)
+    let is_bms = (orig_fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     for pi in 0..orig_pl {
         let pm = pool.fields.index_get(orig_ps + pi)
-        pool.fields.try_push(CbpirField { name_sym: pm.name_sym, type_id: pm.type_id, align: pm.align, flags: 0 }) catch {
+        let ptid = if pi == 0 && is_bms { try coro_intern_ptr_mut(pool, pm.type_id) } else { pm.type_id }
+        pool.fields.try_push(CbpirField { name_sym: pm.name_sym, type_id: ptid, align: if pi == 0 && is_bms { 8 } else { pm.align }, flags: 0 }) catch {
             return Err("pir_coro_split: oom sl_init params")
         }
     }
@@ -106,7 +143,11 @@ fn emit_sl_init(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let _ = b.emit_void(CBPIR_OP_STORE, 0, abi.t_void, flags_alloca, c0_u32, 0)
     let alloc_args = DomainVec[u32].with_capacity(3); defer alloc_args.drop()
     alloc_args.push(p_ctx); alloc_args.push(sz_aligned); alloc_args.push(flags_alloca)
-    let raw = try b.call_fn(pool, rt.fn_frame_alloc, alloc_args, abi.t_ptr_void, false)
+    let alloc_ret_tid = pool.funcs.index_get(cf_i64(rt.fn_frame_alloc)).ret_type
+    let raw_call = try b.call_fn(pool, rt.fn_frame_alloc, alloc_args, alloc_ret_tid, false)
+    let raw = if alloc_ret_tid != abi.t_ptr_void {
+        b.emit(CBPIR_OP_CAST, 0, abi.t_ptr_void, raw_call, 0, 0)
+    } else { raw_call }
     let fp = b.emit(CBPIR_OP_BITCAST, 0, plan.frame_ptr_type_id, raw, 0, 0)
 
     b.store_field(fp, CORO_HDR_RESUME_FN, abi.t_ptr_void, abi.t_ptr_ptr_void, b.emit(CBPIR_OP_FN_ADDR, 0, abi.t_ptr_void, sl_resume_fn, CBPIR_NONE, 0), abi.t_void)
@@ -168,14 +209,20 @@ fn emit_sync_wrapper(pool: CbpirInternPool, abi: CoroAbiTypes, rt: CoroRtFns,
     let c0_u64 = try b.c_scalar(pool, 0, abi.t_u64)
     let cargs = DomainVec[u32].with_capacity(1); defer cargs.drop()
     cargs.push(c0_u64)
-    let ctx_ptr = try b.call_fn(pool, rt.fn_ctx_create, cargs, abi.t_ptr_void, false)
+    let ctx_ret_tid = pool.funcs.index_get(cf_i64(rt.fn_ctx_create)).ret_type
+    let ctx_call = try b.call_fn(pool, rt.fn_ctx_create, cargs, ctx_ret_tid, false)
+    let ctx_ptr = if ctx_ret_tid != abi.t_ptr_void {
+        b.emit(CBPIR_OP_CAST, 0, abi.t_ptr_void, ctx_call, 0, 0)
+    } else { ctx_call }
     let out_slot = if ret_void { CBPIR_NONE } else { b.emit(CBPIR_OP_ALLOCA, 0, plan.ret_ptr_type_id, 0, 0, 0) }
     let out_void = if ret_void { c_null } else { b.emit(CBPIR_OP_BITCAST, 0, abi.t_ptr_void, out_slot, 0, 0) }
     let init_args = DomainVec[u32].with_capacity(plen + 2); defer init_args.drop()
     init_args.push(ctx_ptr)
+    let is_bms = (orig_fd.flags & CBPIR_FN_BORROW_MUT_SELF) != 0
     for pi in 0..plen {
         let pm = pool.fields.index_get(cf_i64(orig_fd.params_start) + pi)
-        init_args.push(b.emit(CBPIR_OP_PARAM, 0, pm.type_id, cf_u32(pi), 0, 0))
+        let ptid = if pi == 0 && is_bms { try coro_intern_ptr_mut(pool, pm.type_id) } else { pm.type_id }
+        init_args.push(b.emit(CBPIR_OP_PARAM, 0, ptid, cf_u32(pi), 0, 0))
     }
     init_args.push(out_void)
     let frame = try b.call_fn(pool, sl_init_fn, init_args, abi.t_ptr_void, false)
@@ -262,22 +309,31 @@ pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32,
     let abi = try coro_intern_abi_types(pool)
     let rt = try coro_declare_rt_fns(pool, abi); defer rt.destroy()
     let sl_init_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_init_map.drop()
+    let sl_vinit_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_vinit_map.drop()
+    let sl_cinit_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_cinit_map.drop()
     let sl_resume_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_resume_map.drop()
     let sl_destroy_map = DomainVec[u32].with_capacity(orig_fn_count + 1); defer sl_destroy_map.drop()
 
     for fi in 0..orig_fn_count {
         if !may_susp.index_get(fi) {
-            sl_init_map.push(CBPIR_NONE); sl_resume_map.push(CBPIR_NONE); sl_destroy_map.push(CBPIR_NONE)
+            sl_init_map.push(CBPIR_NONE); sl_vinit_map.push(CBPIR_NONE); sl_cinit_map.push(CBPIR_NONE)
+            sl_resume_map.push(CBPIR_NONE); sl_destroy_map.push(CBPIR_NONE)
             continue
         }
         let fd = pool.funcs.index_get(fi)
+        let orig_name = pool.sym_str(fd.name_sym)
+        let vinit_existing = find_existing_decl(pool, orig_fn_count, orig_name + "$sl_vinit")
+        let cinit_existing = find_existing_decl(pool, orig_fn_count, orig_name + "$sl_init")
+        sl_vinit_map.push(vinit_existing)
+        sl_cinit_map.push(cinit_existing)
         let is_def = fd.pod_index != CBPIR_NONE && (fd.flags & CBPIR_FN_EXTERN) == 0 && (fd.flags & CBPIR_FN_IMPORTED) == 0
+        let init_sfx = if cinit_existing != CBPIR_NONE { "$sl_raw_init" } else { "$sl_init" }
         if is_def {
-            sl_init_map.push(try declare_sl_init(pool, abi, fd, false))
+            sl_init_map.push(try declare_sl_init_with_suffix(pool, abi, fd, false, init_sfx))
             sl_resume_map.push(try declare_sl_step(pool, abi, fd, "$sl_resume"))
             sl_destroy_map.push(try declare_sl_step(pool, abi, fd, "$sl_destroy"))
         } else {
-            sl_init_map.push(try declare_sl_init(pool, abi, fd, true))
+            sl_init_map.push(try declare_sl_init_with_suffix(pool, abi, fd, true, init_sfx))
             sl_resume_map.push(CBPIR_NONE); sl_destroy_map.push(CBPIR_NONE)
         }
     }
@@ -287,10 +343,15 @@ pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32,
         if sl_res == CBPIR_NONE { continue }
         let fd = pool.funcs.index_get(fi)
         let plan = try coro_build_plan(pool, abi, cf_u32(fi), fd.pod_index, may_susp); defer plan.destroy()
-        try emit_sl_init(pool, abi, rt, plan, sl_init_map.index_get(fi), sl_res, sl_destroy_map.index_get(fi))
+        let sl_init_fn = sl_init_map.index_get(fi)
+        try emit_sl_init(pool, abi, rt, plan, sl_init_fn, sl_res, sl_destroy_map.index_get(fi))
+        let vinit_fn = sl_vinit_map.index_get(fi)
+        if vinit_fn != CBPIR_NONE { try emit_sl_vinit_forwarder(pool, abi, vinit_fn, sl_init_fn) }
+        let cinit_fn = sl_cinit_map.index_get(fi)
+        if cinit_fn != CBPIR_NONE { try emit_sl_vinit_forwarder(pool, abi, cinit_fn, sl_init_fn) }
         try coro_emit_sl_resume(pool, abi, rt, plan, sl_res, may_susp, sl_init_map)
         try coro_emit_sl_destroy(pool, abi, rt, plan, sl_destroy_map.index_get(fi), may_susp, sl_init_map)
-        try emit_sync_wrapper(pool, abi, rt, plan, sl_init_map.index_get(fi))
+        try emit_sync_wrapper(pool, abi, rt, plan, sl_init_fn)
     }
 
     let mut funcs_mut = pool.funcs

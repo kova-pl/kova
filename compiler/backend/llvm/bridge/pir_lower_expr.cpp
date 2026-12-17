@@ -1166,7 +1166,7 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
 
     case CBPIR_OP_ADDR_LOCAL: {
         PirPlace pl{};
-        if (find_local(fctx, ins.op0, pl)) {
+        if (ins.op1 == 0u && find_local(fctx, ins.op0, pl)) {
             record_ssa({pl.ptr, ins.type_id, 0});
             return true;
         }

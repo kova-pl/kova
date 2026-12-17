@@ -542,3 +542,50 @@ keel_sl_stats_t keel_sl_global_stats(void) {
     kova_sl_read_stats(NULL, &stats, true);
     return stats;
 }
+
+typedef struct {
+    int64_t entry;
+    int64_t arg;
+} kova_dispatch_call_t;
+
+extern void keel_fn_keel_vthread_entry(int64_t entry, int64_t arg);
+
+#if defined(__APPLE__)
+#define KOVA_WEAK_VTHREAD_SL_INIT_ASM "_keel_fn_keel_vthread_entry$sl_init"
+#elif !defined(_MSC_VER)
+#define KOVA_WEAK_VTHREAD_SL_INIT_ASM "keel_fn_keel_vthread_entry$sl_init"
+#endif
+
+#if !defined(_MSC_VER)
+__attribute__((weak, noinline))
+keel_coro_frame_hdr_t* kova_vthread_entry_sl_init_fallback(
+    keel_task_ctx_t* ctx, int64_t entry, int64_t arg, void* out)
+    __asm__(KOVA_WEAK_VTHREAD_SL_INIT_ASM);
+keel_coro_frame_hdr_t* kova_vthread_entry_sl_init_fallback(
+    keel_task_ctx_t* ctx, int64_t entry, int64_t arg, void* out) {
+    (void)ctx;
+    (void)out;
+    keel_fn_keel_vthread_entry(entry, arg);
+    return NULL;
+}
+#endif
+
+static keel_coro_frame_hdr_t* kova_vthread_dispatch_sl_init(
+    keel_task_ctx_t* ctx, void* arg, void* out) {
+    kova_dispatch_call_t* call = (kova_dispatch_call_t*)arg;
+    int64_t entry = call->entry;
+    int64_t carg = call->arg;
+    free(call);
+#if !defined(_MSC_VER)
+    return kova_vthread_entry_sl_init_fallback(ctx, entry, carg, out);
+#else
+    (void)ctx;
+    (void)out;
+    keel_fn_keel_vthread_entry(entry, carg);
+    return NULL;
+#endif
+}
+
+uintptr_t kova_vthread_dispatch_sl_init_addr(void) {
+    return (uintptr_t)&kova_vthread_dispatch_sl_init;
+}

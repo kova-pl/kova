@@ -6,8 +6,9 @@ import runtime_abi
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
-import stage1.pir.cbpir_format.{cbpir_hash_str, cbpir_validate_blob}
+import stage1.pir.cbpir_format.{CBPIR_MOD_HAS_CORO, cbpir_hash_str, cbpir_validate_blob}
 import stage1.pir.hir_to_cbpir.{hir_emit_cbpir_with_files}
+import stage1.pir.pir_coro_split.{pir_coro_split_blob}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
 import std.crypto.{blake3_hex_bytes}
@@ -398,12 +399,24 @@ pub fn query_compute_pkg_input_digest(pkg_name: String, file_hashes: DomainVec[u
 // ── Per-Package CBPIR v1 Artifact Builder (Real Zero-KIR Emitter!) ────────────
 
 pub fn query_encode_pkg_cbpir(hir: TypedHir, file_paths: DomainVec[String]) -> Result[DomainBytes, String] {
-    let blob = try hir_emit_cbpir_with_files(hir, file_paths, true)
-    let _hdr = cbpir_validate_blob(blob) catch err {
-        blob.drop()
+    let raw_blob = try hir_emit_cbpir_with_files(hir, file_paths, true)
+    let hdr = cbpir_validate_blob(raw_blob) catch err {
+        raw_blob.drop()
         return Err(err)
     }
-    return Ok(blob)
+    if (hdr.module_flags & CBPIR_MOD_HAS_CORO) != 0 {
+        let split_blob = pir_coro_split_blob(raw_blob) catch err {
+            raw_blob.drop()
+            return Err(err)
+        }
+        raw_blob.drop()
+        let _shdr = cbpir_validate_blob(split_blob) catch err {
+            split_blob.drop()
+            return Err(err)
+        }
+        return Ok(split_blob)
+    }
+    return Ok(raw_blob)
 }
 
 pub fn query_partition_cgu_handles(pkg_name: String, hir: TypedHir, cbpir_digest: u64, cgu_count: i64) -> DomainVec[CguObjectHandle] {

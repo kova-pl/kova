@@ -115,226 +115,12 @@ enum {
     SL_IO_WRITE = 2,
 };
 
-/* ============================================================
- * 1. Callee-Allocated TaskFrameArena & Frame Header Helpers
- * ============================================================ */
-
-void* keel_task_frame_alloc(keel_task_ctx_t* ctx, size_t bytes, uint32_t* out_flags) {
-    const size_t minimum = bytes ? bytes : 1;
-    const bool want_heap = !ctx || (out_flags && (*out_flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0);
-    if (want_heap) {
-        if (out_flags) *out_flags |= KEEL_CORO_HDR_HEAP_FALLBACK;
-        void* ptr = malloc(minimum);
-        if (ptr) keel_perf_record_frame_size(minimum);
-        return ptr;
-    }
-    if (out_flags) *out_flags &= ~KEEL_CORO_HDR_HEAP_FALLBACK;
-    if (ctx->arena.limit == 0 && ctx->arena.current == NULL) {
-        ctx->arena.limit = KEEL_ASYNC_FRAME_LIMIT;
-    }
-    void* ptr = keel_async_slab_alloc(&ctx->arena, bytes);
-    if (ptr) keel_perf_record_frame_size(minimum);
-    return ptr;
-}
-
-void keel_task_frame_free(keel_task_ctx_t* ctx, void* frame, size_t bytes, uint32_t flags) {
-    if (!frame) return;
-    if (!ctx || (flags & KEEL_CORO_HDR_HEAP_FALLBACK) != 0) {
-        free(frame);
-        return;
-    }
-    keel_async_slab_free(&ctx->arena, frame, bytes);
-}
-
-void keel_coro_frame_link(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* frame,
-                          keel_coro_resume_fn_t resume_fn, keel_coro_destroy_fn_t destroy_fn,
-                          const char* fn_name, uint32_t frame_size, uint32_t flags) {
-    if (!frame) return;
-    frame->resume_fn = resume_fn;
-    frame->destroy_fn = destroy_fn;
-    frame->async_hdr.parent = ctx ? ctx->frame_head : NULL;
-    frame->async_hdr.fn_name = fn_name ? fn_name : "?";
-    frame->async_hdr.suspend_point = 0;
-    frame->async_hdr.frame_size = frame_size;
-    frame->state = 0;
-    frame->flags = flags;
-    if (ctx) {
-        ctx->active_frame = frame;
-        ctx->frame_head = &frame->async_hdr;
-    }
-}
-
+/* Core arena/trampoline/block_on definitions live in rt_stackless_core.c. */
 static inline keel_coro_frame_hdr_t* frame_parent(const keel_coro_frame_hdr_t* f) {
     keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
     return parent_hdr
         ? (keel_coro_frame_hdr_t*)((char*)parent_hdr - offsetof(keel_coro_frame_hdr_t, async_hdr))
         : NULL;
-}
-
-/* ============================================================
- * 2. O(1) Iterative Trampoline & Sync Dual-Entry Driver
- * ============================================================ */
-
-int32_t keel_sl_trampoline_run(keel_task_ctx_t* ctx) {
-    if (!ctx) return KEEL_POLL_READY;
-    while (ctx->active_frame != NULL) {
-        keel_coro_frame_hdr_t* f = ctx->active_frame;
-        ctx->frame_head = &f->async_hdr;
-        int32_t st = (f->flags & KEEL_CORO_HDR_CANCELLING)
-            ? (f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY)
-            : (f->resume_fn ? f->resume_fn(f, ctx) : KEEL_POLL_READY);
-        if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-        if (st == KEEL_POLL_TAILCALL) continue;
-        /* KEEL_POLL_READY: capture parent BEFORE destroy_fn frees f. */
-        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
-        keel_coro_frame_hdr_t* parent = frame_parent(f);
-        if ((f->flags & KEEL_CORO_HDR_CANCELLING) == 0u && f->destroy_fn) {
-            int32_t dst = f->destroy_fn(f, ctx);
-            if (dst == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-            if (dst == KEEL_POLL_TAILCALL) continue;
-        }
-        ctx->active_frame = parent;
-        ctx->frame_head = parent_hdr;
-    }
-    return KEEL_POLL_READY;
-}
-
-int32_t keel_sl_trampoline_cancel(keel_task_ctx_t* ctx) {
-    if (!ctx) return KEEL_POLL_READY;
-    while (ctx->active_frame != NULL) {
-        keel_coro_frame_hdr_t* f = ctx->active_frame;
-        ctx->frame_head = &f->async_hdr;
-        f->flags |= KEEL_CORO_HDR_CANCELLING;
-        keel_async_frame_hdr_t* parent_hdr = f->async_hdr.parent;
-        keel_coro_frame_hdr_t* parent = frame_parent(f);
-        int32_t st = f->destroy_fn ? f->destroy_fn(f, ctx) : KEEL_POLL_READY;
-        if (st == KEEL_POLL_PENDING) return KEEL_POLL_PENDING;
-        if (st == KEEL_POLL_TAILCALL) continue;
-        ctx->active_frame = parent;
-        ctx->frame_head = parent_hdr;
-    }
-    return KEEL_POLL_READY;
-}
-
-void keel_sl_block_on_frame(keel_task_ctx_t* ctx, keel_coro_frame_hdr_t* root_frame) {
-    if (!ctx) return;
-    keel_sl_sync_wait_t* sw = calloc(1, sizeof(*sw));
-    if (!sw) keel_rt_fatal_trap("out of memory allocating sync block_on wait");
-    if (!keel_os_mutex_init(&sw->gate)) {
-        free(sw);
-        keel_rt_fatal_trap("failed to initialize sync block_on mutex");
-    }
-    if (!keel_os_cond_init(&sw->cond)) {
-        keel_os_mutex_destroy(&sw->gate);
-        free(sw);
-        keel_rt_fatal_trap("failed to initialize sync block_on cond");
-    }
-    atomic_init(&sw->refs, 1);
-
-    keel_sl_sync_wait_t* prev_sw = ctx->sync_wait;
-    uint8_t prev_is_sync = ctx->is_sync_block_on;
-    ctx->sync_wait = sw;
-    ctx->is_sync_block_on = 1;
-    if (root_frame) {
-        ctx->active_frame = root_frame;
-        ctx->frame_head = &root_frame->async_hdr;
-    }
-
-    keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(ctx);
-    keel_task_envelope_64b_t* prev_env = keel_task_envelope_swap(&ctx->envelope);
-
-    for (;;) {
-        int32_t st = keel_sl_trampoline_run(ctx);
-        if (st == KEEL_POLL_READY) break;
-        uint32_t pk = ctx->park_kind;
-        uint64_t dl = ctx->park_deadline_ns;
-        ctx->park_kind = KEEL_SL_PARK_NONE;
-        ctx->park_deadline_ns = 0;
-        if (pk == KEEL_SL_PARK_YIELD) {
-            keel_wait_spin_yield();
-            continue;
-        }
-        keel_os_mutex_lock(&sw->gate);
-        if (pk == KEEL_SL_PARK_TIMER) {
-            while (!sw->notified && dl != 0 && keel_monotonic_now_ns() < dl) {
-                (void)keel_os_cond_wait(&sw->cond, &sw->gate, dl);
-            }
-        } else {
-            while (!sw->notified) {
-                if (dl != 0 && keel_monotonic_now_ns() >= dl) break;
-                if (!keel_os_cond_wait(&sw->cond, &sw->gate, dl) && dl != 0) break;
-            }
-        }
-        sw->notified = false;
-        keel_os_mutex_unlock(&sw->gate);
-    }
-
-    keel_task_envelope_swap(prev_env);
-    keel_sl_swap_ctx(prev_ctx);
-    ctx->sync_wait = prev_sw;
-    ctx->is_sync_block_on = prev_is_sync;
-
-    if (atomic_fetch_sub_explicit(&sw->refs, 1, memory_order_acq_rel) == 1) {
-        keel_os_cond_destroy(&sw->cond);
-        keel_os_mutex_destroy(&sw->gate);
-        free(sw);
-    }
-}
-
-int32_t keel_sl_block_on_init(keel_sl_init_fn_t init_fn, void* arg, void* out) {
-    if (!init_fn) return 0;
-    keel_task_ctx_t local_ctx;
-    keel_task_ctx_init(&local_ctx, KEEL_ASYNC_FRAME_LIMIT);
-    keel_sl_sync_wait_t* sw = calloc(1, sizeof(*sw));
-    if (!sw || !keel_os_mutex_init(&sw->gate) || !keel_os_cond_init(&sw->cond)) {
-        keel_rt_fatal_trap("failed to initialize sync block_on context");
-    }
-    atomic_init(&sw->refs, 1);
-    local_ctx.sync_wait = sw;
-    local_ctx.is_sync_block_on = 1;
-
-    keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(&local_ctx);
-    keel_task_envelope_64b_t* prev_env = keel_task_envelope_swap(&local_ctx.envelope);
-    keel_coro_frame_hdr_t* root = init_fn(&local_ctx, arg, out);
-    if (root) {
-        local_ctx.active_frame = root;
-        local_ctx.frame_head = &root->async_hdr;
-        for (;;) {
-            int32_t st = keel_sl_trampoline_run(&local_ctx);
-            if (st == KEEL_POLL_READY) break;
-            uint32_t pk = local_ctx.park_kind;
-            uint64_t dl = local_ctx.park_deadline_ns;
-            local_ctx.park_kind = KEEL_SL_PARK_NONE;
-            local_ctx.park_deadline_ns = 0;
-            if (pk == KEEL_SL_PARK_YIELD) {
-                keel_wait_spin_yield();
-                continue;
-            }
-            keel_os_mutex_lock(&sw->gate);
-            if (pk == KEEL_SL_PARK_TIMER) {
-                while (!sw->notified && dl != 0 && keel_monotonic_now_ns() < dl) {
-                    (void)keel_os_cond_wait(&sw->cond, &sw->gate, dl);
-                }
-            } else {
-                while (!sw->notified) {
-                    if (dl != 0 && keel_monotonic_now_ns() >= dl) break;
-                    if (!keel_os_cond_wait(&sw->cond, &sw->gate, dl) && dl != 0) break;
-                }
-            }
-            sw->notified = false;
-            keel_os_mutex_unlock(&sw->gate);
-        }
-    }
-    keel_task_envelope_swap(prev_env);
-    keel_sl_swap_ctx(prev_ctx);
-    local_ctx.sync_wait = NULL;
-    if (atomic_fetch_sub_explicit(&sw->refs, 1, memory_order_acq_rel) == 1) {
-        keel_os_cond_destroy(&sw->cond);
-        keel_os_mutex_destroy(&sw->gate);
-        free(sw);
-    }
-    keel_task_ctx_destroy(&local_ctx);
-    return 0;
 }
 
 /* ============================================================
@@ -1278,7 +1064,10 @@ static int32_t sl_io_step_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
         }
         case SL_IO_HTTP_SEND_PARTS: {
             if (ready_status != SL_IO_OK) {
-                if (f->out_ptr) *(int64_t*)f->out_ptr = -5;
+                extern void keel_http_wire_scan_fail(int64_t handle, int32_t error);
+                int32_t err = (ready_status == 9) ? -4 : (ready_status == 4 ? -10 : -5);
+                keel_http_wire_scan_fail(f->handle, err);
+                if (f->out_ptr) *(int64_t*)f->out_ptr = (int64_t)err;
                 goto complete;
             }
             int64_t wfd = -1;
@@ -1303,19 +1092,29 @@ static int32_t sl_io_step_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx)
         }
         case SL_IO_HTTP_SCAN_BEGIN:
         case SL_IO_HTTP_SCAN_NEXT: {
+            extern void* kova_http_step_wire_cancel(int64_t handle);
+            extern bool kova_http_step_wire_stopping(int64_t handle);
+            extern void keel_http_wire_scan_fail(int64_t handle, int32_t error);
             if (ready_status != SL_IO_OK) {
-                if (f->out_ptr) *(int64_t*)f->out_ptr = -5;
+                if (f->op == SL_IO_HTTP_SCAN_BEGIN && kova_http_step_wire_stopping(f->handle)) {
+                    if (f->out_ptr) *(int64_t*)f->out_ptr = 0;
+                    goto complete;
+                }
+                int32_t err = (ready_status == 9) ? -4 : (ready_status == 4 ? -10 : -5);
+                keel_http_wire_scan_fail(f->handle, err);
+                if (f->out_ptr) *(int64_t*)f->out_ptr = (int64_t)err;
                 goto complete;
             }
             int64_t wfd = -1;
             uint32_t wev = 0;
             uint64_t wdl = 0;
             int64_t r = (f->op == SL_IO_HTTP_SCAN_BEGIN)
-                ? kova_http_step_scan_begin(f->handle, f->flag_a, f->len_a, &wfd, &wev, &wdl)
+                ? kova_http_step_scan_begin(f->handle, (f->flag_a & 1) | 2, f->len_a, &wfd, &wev, &wdl)
                 : kova_http_step_scan_next(f->handle, f->flag_a, f->len_a, &wfd, &wev, &wdl);
             if (r == -8 || r == -9) {
                 int32_t imm = 0;
-                if (sl_io_park_fd(f, ctx, wfd, wev, NULL, wdl, &imm) == KEEL_POLL_PENDING)
+                void* cancel = (f->op == SL_IO_HTTP_SCAN_BEGIN) ? kova_http_step_wire_cancel(f->handle) : NULL;
+                if (sl_io_park_fd(f, ctx, wfd, wev, cancel, wdl, &imm) == KEEL_POLL_PENDING)
                     return KEEL_POLL_PENDING;
                 ready_status = imm;
                 continue;
@@ -1554,12 +1353,12 @@ keel_coro_frame_hdr_t* keel_sl_http_wire_scan_begin_init(keel_task_ctx_t* ctx, i
     int64_t wfd = -1;
     uint32_t wev = 0;
     uint64_t wdl = 0;
-    int64_t r = kova_http_step_scan_begin(handle, track_progress, limit, &wfd, &wev, &wdl);
+    int64_t r = kova_http_step_scan_begin(handle, track_progress & 1, limit, &wfd, &wev, &wdl);
     if (r != -8 && r != -9) { if (out) *out = r; return NULL; }
     sl_io_step_frame_t* f = io_frame_new(ctx, SL_IO_HTTP_SCAN_BEGIN, "keel.sl.http_scan_begin");
     if (!f) { if (out) *out = -5; return NULL; }
     f->handle = handle;
-    f->flag_a = track_progress;
+    f->flag_a = track_progress & 1;
     f->len_a = limit;
     f->out_ptr = out;
     return &f->hdr;
@@ -1767,6 +1566,12 @@ typedef struct {
     void* out;
 } sl_scope_child_desc_t;
 
+typedef keel_coro_frame_hdr_t* (*sl_scope_tramp_init_fn_t)(
+    keel_task_ctx_t* ctx, int64_t cancel, void* arg, int64_t* out_err, int32_t* out_status);
+
+extern void kova_vscope_child_context(void* group, uintptr_t* out_cancel, uint64_t* out_deadline, bool* out_detached);
+extern void kova_vscope_finish_stackless_child(void* group, int32_t status);
+
 typedef struct {
     keel_coro_frame_hdr_t hdr;
     void* group;
@@ -1774,6 +1579,14 @@ typedef struct {
     void* arg;
     void* out;
     struct keel_vscope* prev_scope;
+    struct keel_cancel_state* prev_cancel;
+    uint64_t prev_deadline;
+    void* prev_mem;
+    void* prev_domain;
+    int64_t err_out;
+    int32_t status_out;
+    bool is_trampoline;
+    bool detached;
     bool released;
 } sl_scope_child_frame_t;
 
@@ -1783,12 +1596,39 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
         h->state = 1;
         f->prev_scope = ctx->vthread_scope;
         ctx->vthread_scope = (struct keel_vscope*)f->group;
-        keel_coro_frame_hdr_t* child = f->init_fn ? f->init_fn(ctx, f->arg, f->out) : NULL;
+        keel_coro_frame_hdr_t* child = NULL;
+        if (f->is_trampoline) {
+            uintptr_t cancel = 0;
+            uint64_t deadline = 0;
+            bool detached = false;
+            kova_vscope_child_context(f->group, &cancel, &deadline, &detached);
+            f->detached = detached;
+            f->prev_cancel = ctx->ctx_frame.cancel_state;
+            f->prev_deadline = ctx->ctx_frame.deadline_ns;
+            f->prev_mem = ctx->ctx_frame.mem_mgr;
+            f->prev_domain = ctx->ctx_frame.domain;
+            ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)cancel;
+            ctx->ctx_frame.deadline_ns = deadline;
+            if (detached) {
+                ctx->ctx_frame.mem_mgr = NULL;
+                ctx->ctx_frame.domain = NULL;
+            }
+            sl_scope_tramp_init_fn_t tfn = (sl_scope_tramp_init_fn_t)(void*)f->init_fn;
+            child = tfn ? tfn(ctx, (int64_t)cancel, f->arg, &f->err_out, &f->status_out) : NULL;
+        } else {
+            child = f->init_fn ? f->init_fn(ctx, f->arg, f->out) : NULL;
+        }
         if (child) {
             ctx->active_frame = child;
             ctx->frame_head = &child->async_hdr;
             return KEEL_POLL_TAILCALL;
         }
+    }
+    if (f->is_trampoline) {
+        ctx->ctx_frame.cancel_state = f->prev_cancel;
+        ctx->ctx_frame.deadline_ns = f->prev_deadline;
+        ctx->ctx_frame.mem_mgr = f->prev_mem;
+        ctx->ctx_frame.domain = f->prev_domain;
     }
     ctx->vthread_scope = f->prev_scope;
     h->resume_fn = NULL;
@@ -1799,16 +1639,29 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
 
 static int32_t sl_scope_child_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_scope_child_frame_t* f = (sl_scope_child_frame_t*)h;
-    if (ctx && f->hdr.state != 0) ctx->vthread_scope = f->prev_scope;
+    if (ctx && f->hdr.state != 0) {
+        if (f->is_trampoline) {
+            ctx->ctx_frame.cancel_state = f->prev_cancel;
+            ctx->ctx_frame.deadline_ns = f->prev_deadline;
+            ctx->ctx_frame.mem_mgr = f->prev_mem;
+            ctx->ctx_frame.domain = f->prev_domain;
+        }
+        ctx->vthread_scope = f->prev_scope;
+    }
     if (!f->released) {
         f->released = true;
-        kova_vscope_release_stackless_child(f->group);
+        if (f->is_trampoline) {
+            kova_vscope_finish_stackless_child(f->group, f->status_out);
+        } else {
+            kova_vscope_release_stackless_child(f->group);
+        }
     }
     keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
     return KEEL_POLL_READY;
 }
 
-static keel_coro_frame_hdr_t* kova_sl_scope_child_init(keel_task_ctx_t* ctx, void* raw_desc, void* out) {
+static keel_coro_frame_hdr_t* kova_sl_scope_child_init_common(
+    keel_task_ctx_t* ctx, void* raw_desc, void* out, bool is_trampoline) {
     sl_scope_child_desc_t desc = *(sl_scope_child_desc_t*)raw_desc;
     free(raw_desc);
     uint32_t flags = 0;
@@ -1822,11 +1675,148 @@ static keel_coro_frame_hdr_t* kova_sl_scope_child_init(keel_task_ctx_t* ctx, voi
     f->init_fn = desc.init_fn;
     f->arg = desc.arg;
     f->out = out ? out : desc.out;
+    f->is_trampoline = is_trampoline;
     keel_coro_frame_link(ctx, &f->hdr, sl_scope_child_resume, sl_scope_child_destroy,
-                         "keel.sl.vscope_child", sizeof(*f), flags);
+                         is_trampoline ? "keel.sl.vscope_trampoline" : "keel.sl.vscope_child",
+                         sizeof(*f), flags);
     return &f->hdr;
+}
+
+static keel_coro_frame_hdr_t* kova_sl_scope_child_init(keel_task_ctx_t* ctx, void* raw_desc, void* out) {
+    return kova_sl_scope_child_init_common(ctx, raw_desc, out, false);
+}
+
+static keel_coro_frame_hdr_t* kova_sl_scope_trampoline_init(keel_task_ctx_t* ctx, void* raw_desc, void* out) {
+    return kova_sl_scope_child_init_common(ctx, raw_desc, out, true);
 }
 
 uintptr_t kova_sl_scope_child_init_addr(void) {
     return (uintptr_t)&kova_sl_scope_child_init;
+}
+
+uintptr_t kova_sl_scope_trampoline_init_addr(void) {
+    return (uintptr_t)&kova_sl_scope_trampoline_init;
+}
+
+/* ============================================================
+ * 9. Stdlib i64-Handle Stackless Adapters
+ * ============================================================ */
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int32_t tmp_out;
+    int64_t* out;
+} sl_widen_i32_frame_t;
+
+static int32_t sl_widen_i32_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)ctx;
+    sl_widen_i32_frame_t* f = (sl_widen_i32_frame_t*)h;
+    if (f->out) *f->out = (int64_t)f->tmp_out;
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_widen_i32_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_widen_finish(keel_task_ctx_t* ctx, sl_widen_i32_frame_t* wf,
+                                              keel_coro_frame_hdr_t* child) {
+    if (!child) {
+        int32_t val = wf->tmp_out;
+        int64_t* out = wf->out;
+        keel_async_frame_hdr_t* parent_hdr = wf->hdr.async_hdr.parent;
+        keel_coro_frame_hdr_t* parent = frame_parent(&wf->hdr);
+        if (ctx) {
+            ctx->active_frame = parent;
+            ctx->frame_head = parent_hdr;
+        }
+        keel_task_frame_free(ctx, wf, wf->hdr.async_hdr.frame_size, wf->hdr.flags);
+        if (out) *out = (int64_t)val;
+        return NULL;
+    }
+    return child;
+}
+
+static sl_widen_i32_frame_t* sl_widen_alloc(keel_task_ctx_t* ctx, const char* name, int64_t* out) {
+    uint32_t flags = 0;
+    sl_widen_i32_frame_t* wf = keel_task_frame_alloc(ctx, sizeof(*wf), &flags);
+    if (!wf) return NULL;
+    wf->tmp_out = 0;
+    wf->out = out;
+    keel_coro_frame_link(ctx, &wf->hdr, sl_widen_i32_resume, sl_widen_i32_destroy, name, sizeof(*wf), flags);
+    return wf;
+}
+
+keel_coro_frame_hdr_t* keel_sl_io_reactor_sleep_init(keel_task_ctx_t* ctx, int64_t reactor,
+                                                     int64_t ns, int64_t* out) {
+    if (ns <= 0) { if (out) *out = 0; return NULL; }
+    sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.io_reactor_sleep", out);
+    if (!wf) { if (out) *out = -1; return NULL; }
+    void* r = reactor ? (void*)(uintptr_t)reactor : keel_default_reactor();
+    keel_coro_frame_hdr_t* child = keel_sl_reactor_sleep_init(ctx, r, (uint64_t)ns, keel_task_ambient_cancel(), &wf->tmp_out);
+    return sl_widen_finish(ctx, wf, child);
+}
+
+keel_coro_frame_hdr_t* keel_sl_chan_send_init(keel_task_ctx_t* ctx, int64_t channel,
+                                              int64_t value, int64_t* out) {
+    if (!channel) { if (out) *out = -1; return NULL; }
+    sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.chan_send", out);
+    if (!wf) { if (out) *out = -1; return NULL; }
+    keel_coro_frame_hdr_t* child = keel_sl_mpmc_chan_send_wait_init(
+        ctx, (void*)(uintptr_t)channel, value, keel_task_ambient_cancel(), 0, &wf->tmp_out);
+    return sl_widen_finish(ctx, wf, child);
+}
+
+keel_coro_frame_hdr_t* keel_sl_chan_recv_init(keel_task_ctx_t* ctx, int64_t channel,
+                                              int64_t slot, int64_t* out) {
+    if (!channel || !slot) { if (out) *out = -1; return NULL; }
+    sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.chan_recv", out);
+    if (!wf) { if (out) *out = -1; return NULL; }
+    keel_coro_frame_hdr_t* child = keel_sl_mpmc_chan_recv_wait_init(
+        ctx, (void*)(uintptr_t)channel, (int64_t*)(uintptr_t)slot, keel_task_ambient_cancel(), 0, &wf->tmp_out);
+    return sl_widen_finish(ctx, wf, child);
+}
+
+keel_coro_frame_hdr_t* keel_sl_sync_mutex_lock_init(keel_task_ctx_t* ctx, int64_t mutex, int64_t* out) {
+    if (!mutex) { if (out) *out = -1; return NULL; }
+    sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.sync_mutex_lock", out);
+    if (!wf) { if (out) *out = -1; return NULL; }
+    keel_coro_frame_hdr_t* child = keel_sl_comutex_lock_init(ctx, (void*)(uintptr_t)mutex, NULL, 0, &wf->tmp_out);
+    return sl_widen_finish(ctx, wf, child);
+}
+
+keel_coro_frame_hdr_t* keel_sl_sync_sem_acquire_init(keel_task_ctx_t* ctx, int64_t sem, int64_t* out) {
+    if (!sem) { if (out) *out = -1; return NULL; }
+    sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.sync_sem_acquire", out);
+    if (!wf) { if (out) *out = -1; return NULL; }
+    keel_coro_frame_hdr_t* child = keel_sl_semaphore_acquire_wait_init(ctx, (void*)(uintptr_t)sem, NULL, 0, &wf->tmp_out);
+    return sl_widen_finish(ctx, wf, child);
+}
+
+keel_coro_frame_hdr_t* keel_sl_sync_completion_wait_init(keel_task_ctx_t* ctx, int64_t comp, int64_t* out) {
+    if (!comp) { if (out) *out = -1; return NULL; }
+    sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.sync_completion_wait", out);
+    if (!wf) { if (out) *out = -1; return NULL; }
+    keel_coro_frame_hdr_t* child = keel_sl_completion_wait_init(
+        ctx, (void*)(uintptr_t)comp, keel_task_ambient_cancel(), 0, &wf->tmp_out);
+    return sl_widen_finish(ctx, wf, child);
+}
+
+keel_coro_frame_hdr_t* keel_sl_vthread_join_i64_init(keel_task_ctx_t* ctx, int64_t manager,
+                                                     int64_t deadline_ns, int64_t* out) {
+    sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.vthread_join_i64", out);
+    if (!wf) { if (out) *out = -1; return NULL; }
+    keel_coro_frame_hdr_t* child = keel_sl_vthread_join_init(ctx, manager, deadline_ns, &wf->tmp_out);
+    return sl_widen_finish(ctx, wf, child);
+}
+
+keel_coro_frame_hdr_t* keel_sl_vscope_join_i64_init(keel_task_ctx_t* ctx, int64_t scope, int64_t* out) {
+    sl_widen_i32_frame_t* wf = sl_widen_alloc(ctx, "keel.sl.vscope_join_i64", out);
+    if (!wf) { if (out) *out = -1; return NULL; }
+    keel_coro_frame_hdr_t* child = keel_sl_vscope_join_init(ctx, scope, &wf->tmp_out);
+    return sl_widen_finish(ctx, wf, child);
 }

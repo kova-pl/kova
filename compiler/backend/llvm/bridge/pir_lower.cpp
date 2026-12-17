@@ -263,6 +263,44 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
     }
 
+    // When sharding was computed on pre-split FuncIds, include every synthesized
+    // `$sl_*` entry (`CBPIR_FN_SL_ENTRY`) in the shard that owns its parent function.
+    std::unordered_set<uint32_t> expanded_shard_fns;
+    if (config_.has_shard) {
+        expanded_shard_fns = config_.shard_fns;
+        auto strip_sl_suffix = [](std::string_view s) -> std::string_view {
+            static constexpr std::string_view kSuffixes[] = {
+                "$sl_raw_init", "$sl_sync_thunk", "$sl_destroy",
+                "$sl_resume", "$sl_vinit", "$sl_init",
+            };
+            for (std::string_view suf : kSuffixes) {
+                if (s.size() > suf.size() &&
+                    s.substr(s.size() - suf.size()) == suf) {
+                    return s.substr(0, s.size() - suf.size());
+                }
+            }
+            return {};
+        };
+        for (uint32_t i = 0; i < view_.func_count; ++i) {
+            if ((view_.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u) continue;
+            if (expanded_shard_fns.count(i) > 0u) continue;
+            std::string_view lname = view_.sym_str(view_.funcs[i].name_sym);
+            std::string_view base = strip_sl_suffix(lname);
+            if (!base.empty()) {
+                auto it = sym_to_fn.find(base);
+                if (it != sym_to_fn.end() && config_.shard_fns.count(it->second) > 0u) {
+                    expanded_shard_fns.insert(i);
+                    continue;
+                }
+            }
+            if (lname.size() > 14u &&
+                lname.substr(lname.size() - 14u) == "$sl_sync_thunk" &&
+                config_.defines_vtables()) {
+                expanded_shard_fns.insert(i);
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < view_.func_count; ++i) {
         const auto& f = view_.funcs[i];
         std::string_view logical_name = view_.sym_str(f.name_sym);
@@ -287,13 +325,14 @@ bool PirLowerer::predeclare_functions(std::string& err) {
 
         const bool is_extern = (f.flags & CBPIR_FN_EXTERN) != 0u;
         const bool is_imported = (f.flags & CBPIR_FN_IMPORTED) != 0u;
-        const bool in_shard = !config_.has_shard || config_.shard_fns.count(i) > 0u;
+        const bool in_shard = !config_.has_shard || expanded_shard_fns.count(i) > 0u;
         const bool defined = !is_extern && !is_imported && f.pod_index != CBPIR_NONE && in_shard;
         fn_is_defined_[i] = defined;
 
-        const bool compact_res = !fn_addr_taken[i] && types_.is_compact_result_eligible(i, err);
+        const bool is_sl_entry = (f.flags & CBPIR_FN_SL_ENTRY) != 0u;
+        const bool compact_res = !fn_addr_taken[i] && !is_sl_entry && types_.is_compact_result_eligible(i, err);
         if (!err.empty()) return false;
-        const bool dps_sret = !fn_addr_taken[i] && !compact_res && types_.is_dps_sret_eligible(i, err);
+        const bool dps_sret = !fn_addr_taken[i] && !is_sl_entry && !compact_res && types_.is_dps_sret_eligible(i, err);
         if (!err.empty()) return false;
         fn_is_compact_res_[i] = compact_res;
         fn_is_dps_sret_[i] = dps_sret;

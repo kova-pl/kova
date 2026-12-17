@@ -4,7 +4,8 @@ import rt.http.pool.{BUFFER_SIZE, http_read, http_write, http_pool_acquire, http
                     http_audit_alloc, http_audit_grow, http_audit_may_alloc, keel_rt_audit_resize}
 import rt.http.shutdown.{HTTP_IO_FAILED, HTTP_TIMED_OUT, READ_READY, WRITE_READY, WAIT_OK, readiness_error, cancellation_error, wait_socket,
                         deadline_after, deadline_from, earlier_deadline, keel_monotonic_now_ns,
-                        keel_cancel_current, keel_cancel_is_canceled, peer_prepare_read}
+                        keel_cancel_current, keel_cancel_is_canceled, peer_prepare_read,
+                        peer_stop_cancel, peer_is_stopping}
 import rt.http.wire.{Wire, HTTP_INCOMPLETE, HTTP_MALFORMED, HTTP_TOO_LARGE, HTTP_OUT_OF_MEMORY,
                     wire_lookup, wire_clear_buffer, kova_core_empty_cstr}
 
@@ -260,6 +261,22 @@ pub fn http_step_wait_readable_finish(handle: i64, ready: i32) -> i32 {
 }
 
 // Non-blocking HTTP scan_begin step: returns > 0 buffered bytes, 0 EOF, -8/-9 wait READ/WRITE, else error.
+@export("kova_http_step_wire_cancel")
+pub fn http_step_wire_cancel(handle: i64) -> usize {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return 0 }
+    let state = http_read[Wire](wire)
+    return peer_stop_cancel(state.peer)
+}
+
+@export("kova_http_step_wire_stopping")
+pub fn http_step_wire_stopping(handle: i64) -> bool {
+    let wire = wire_lookup(handle)
+    if wire == 0 { return false }
+    let state = http_read[Wire](wire)
+    return peer_is_stopping(state.peer)
+}
+
 @export("kova_http_step_scan_begin")
 pub fn http_step_scan_begin(handle: i64, track_progress: i32, limit: i64,
                             out_fd: usize, out_events: usize, out_deadline: usize) -> i64 {
@@ -269,11 +286,15 @@ pub fn http_step_scan_begin(handle: i64, track_progress: i32, limit: i64,
     if state.fd < 0 { return 0 }
     if state.error != 0 { return state.error as i64 }
     if limit <= 0 { return frame_error(wire, HTTP_TOO_LARGE) as i64 }
+    if state.peer != 0 && peer_is_stopping(state.peer) { return 0 }
     let now = unsafe { keel_monotonic_now_ns() }
-    if state.scan_first_byte == 0 && state.scan_deadline == 0 {
+    let is_retry = (track_progress & 2) != 0
+    let track = (track_progress & 1) != 0
+    if !is_retry {
         state.scan_deadline = if state.received { 0 } else { deadline_from(now, state.header_ns) }
-        state.scan_progress_deadline = if track_progress != 0 { deadline_from(now, EXCHANGE_NS) } else { 0 }
+        state.scan_progress_deadline = if track { deadline_from(now, EXCHANGE_NS) } else { 0 }
         state.scan_consumed_bytes = 0
+        state.scan_first_byte = 0
         http_write[Wire](wire, state)
     }
     let first_wait = earlier_deadline(earlier_deadline(state.scan_deadline, deadline_from(now, state.idle_ns)),

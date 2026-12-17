@@ -869,6 +869,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_core_pal.c
     runtime/native/rt_coro_pal.c
     runtime/native/rt_stackless_pal.c
+    runtime/native/rt_stackless_core.c
     runtime/native/rt_stackless_park.c
     runtime/native/rt_heartbeat.c
     runtime/native/rt_carrier.c

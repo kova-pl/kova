@@ -262,6 +262,10 @@ void keel_os_worker_inline(keel_os_thread_fn_t fn, void* arg) {
 }
 
 void keel_coro_yield(void) { keel_carrier_yield(); }
+void kova_carrier_yield_once(void) {
+    if (keel_carrier_is_coroutine()) keel_carrier_yield();
+    else keel_wait_spin_yield();
+}
 
 #if defined(__APPLE__)
 extern int __ulock_wait(uint32_t op, const void* addr, uint64_t value, uint32_t timeout_us);
