@@ -2524,6 +2524,21 @@ fn lower_prelude_drop(input_scope: InputScope, decl_scope: DeclScope, frame_scop
     return drop_in_place(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, svec_get(ivec_get(operands, 0), 0))
 }
 
+// A receiver can store a callback by moving its wrapper or copying
+// a callback field into a mutable slot.
+// Resolve the type structurally so Option and generic record wrappers
+// cannot hide a borrow of shorter-lived storage from the receiver.
+fn stored_callback_argument(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, id: i64, argument: i64, ty: i64) -> bool {
+    let kind = aggregate_kind(decl_scope, ty)
+    if kind == AGG_FN || kind == AGG_CLOSURE { return true }
+    if id < 0 || ty < first_aggregate_type() { return false }
+    let table = decl_table_of(decl_scope)
+    if !has_receiver(table, id) { return false }
+    let moves = ivec_get(table.fn_moves, id)
+    if argument >= ivec_len(moves) || (!container_mut_receiver(table, id) && parameter_use(moves, argument) != 2) { return false }
+    return type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, 6, 0)
+}
+
 fn parse_specialized_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, template: i64, explicit: i64,
                           owner: i64, operands: i64, through_bound: bool) -> String {
     let mut noun: String = "function"
@@ -2644,8 +2659,7 @@ fn parse_specialized_call(input_scope: InputScope, decl_scope: DeclScope, frame_
             let mut argument: i64 = 1
             while argument < svec_len(expressions) {
                 let argument_ty: i64 = ivec_get(operand_types, argument)
-                let kind: i64 = aggregate_kind(decl_scope, argument_ty)
-                if kind == 12 || kind == 17 {
+                if stored_callback_argument(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, argument, argument_ty) {
                     check_placement_origin_escape(input_scope, frame_scope, report_scope, request_scope, pos,
                         placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, argument_ty, svec_get(expressions, argument)), receiver_depth)
                 }
@@ -3437,8 +3451,7 @@ fn parse_method_call_with_type_parameter(input_scope: InputScope, decl_scope: De
         let mut argument: i64 = 1
         while argument < svec_len(expressions) {
             let argument_ty: i64 = ivec_get(types, argument)
-            let kind: i64 = aggregate_kind(decl_scope, argument_ty)
-            if kind == 12 || kind == 17 {
+            if stored_callback_argument(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, id, argument, argument_ty) {
                 check_placement_origin_escape(input_scope, frame_scope, report_scope, request_scope, pos,
                     placement_origin(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, argument_ty, svec_get(expressions, argument)), receiver_depth)
             }
