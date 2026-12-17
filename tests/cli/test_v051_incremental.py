@@ -93,6 +93,24 @@ class IncrementalNative(unittest.TestCase):
         (path / "src/provider.kova").write_text(VALUE.replace("41", "39"))
         self.native(path, 39, 1, **env)
 
+    def test_verified_noop_tracks_loaded_extension_sources(self):
+        extensions = self.root / "x"
+        extensions.mkdir()
+        unused = extensions / "unused.kova"
+        unused.write_text(VALUE)
+        leaf = extensions / "leaf.kova"
+        leaf.write_text("package leaf\npub fn leaf_value() -> i64 { return 42 }\n")
+        path = self.project("distribution", provider=(
+            "package provider\nimport x.leaf.{leaf_value}\npub fn value() -> i64 { return leaf_value() }\n"
+        ))
+        env = dict(KEEL_NOOP_FASTPATH="1", KOVA_KPIR_TRACE="0", KEEL_LOCAL_CACHE_DIR=str(path / "local"))
+        self.native(path, 42, **env)
+        unused.write_text(VALUE.replace("41", "40"))
+        self.assertTrue(self.native(path, 42, **env).get("noop_fastpath"))
+        leaf.write_text(leaf.read_text().replace("42", "43"))
+        self.assertFalse(self.native(path, 43, **env).get("noop_fastpath"))
+        self.assertTrue(self.native(path, 43, **env).get("noop_fastpath"))
+
     def test_dynamic_workers_publish_only_completed_objects(self):
         path = self.project("workers")
         self.native(path, 41, 3, KEEL_CGU_JOBS="4")
