@@ -1,0 +1,449 @@
+//! Pure type, generic parameter, annotation, and `Field[Root, Leaf]` parser
+//! for `kova_syntax`. Imports only `kova_syntax_arena`, `kinds`, `runtime_abi`,
+//! and `DomainVec`.
+package kova_stage1
+
+import kova_syntax_arena
+import kinds
+import runtime_abi
+import stage1.storage.vec.{DomainVec}
+
+// ── Annotations ───────────────────────────────────────────────────────────────
+
+pub fn is_branch_hint_start(p: SyntaxParser) -> bool {
+    if p.peek_kind() != TOK_AT { return false }
+    if p.peek_kind_at(1) != TOK_IDENT || p.peek_kind_at(2) != TOK_LPAREN { return false }
+    let name = p.peek_text_at(1)
+    return str_eq(name, "likely") || str_eq(name, "unlikely")
+}
+
+pub fn parse_single_annotation(p: SyntaxParser) -> u32 {
+    let start = p.pos()
+    if !p.consume_kind(TOK_AT) { return AST_NONE }
+    if p.peek_kind() != TOK_IDENT {
+        p.error_at(p.pos(), "E0101", "expected an annotation name after `@`")
+        return p.arena.alloc_node(AST_ANNOTATION, AST_FLAG_NONE, p.span_from(start), AST_NONE, 0, 0, 0)
+    }
+    let mut name = p.peek_text()
+    p.advance()
+    while p.consume_kind(TOK_DOT) {
+        if p.peek_kind() == TOK_IDENT {
+            name = name + "." + p.peek_text()
+            p.advance()
+        } else {
+            p.error_at(p.pos(), "E0101", "expected a qualified annotation name after `.`")
+            break
+        }
+    }
+    let name_id = p.arena.intern_str(name)
+    let mut flags: u16 = AST_FLAG_NONE
+    let mut arg_start: u32 = syn_to_u32(p.pos())
+    let mut arg_end: u32 = arg_start
+    if p.consume_kind(TOK_LPAREN) {
+        flags = 1
+        arg_start = syn_to_u32(p.pos())
+        let mut depth: i64 = 1
+        while depth > 0 && !p.at_eof() {
+            let k = p.peek_kind()
+            if k == TOK_LPAREN { depth += 1 }
+            else if k == TOK_RPAREN { depth -= 1 }
+            if depth > 0 { p.advance() }
+        }
+        arg_end = syn_to_u32(p.pos())
+        if depth == 0 {
+            p.advance()
+        } else {
+            p.error_at(start, "E0803", "unclosed annotation arguments")
+        }
+    }
+    return p.arena.alloc_node(AST_ANNOTATION, flags, p.span_from(start), name_id, arg_start, arg_end, 0)
+}
+
+pub fn parse_annotations_ex(p: SyntaxParser, stop_at_branch_hint: bool) -> u32 {
+    if p.peek_kind() != TOK_AT { return AST_NONE }
+    if stop_at_branch_hint && is_branch_hint_start(p) { return AST_NONE }
+    let start = p.pos()
+    let items = DomainVec[u32].with_capacity(4)
+    defer items.destroy()
+    while p.peek_kind() == TOK_AT {
+        if stop_at_branch_hint && is_branch_hint_start(p) { break }
+        let before = p.pos()
+        let ann = parse_single_annotation(p)
+        if ann != AST_NONE { items.push(ann) }
+        if p.pos() == before { p.advance() }
+    }
+    return p.arena.alloc_list(items, p.span_from(start))
+}
+
+pub fn parse_annotations(p: SyntaxParser) -> u32 {
+    return parse_annotations_ex(p, false)
+}
+
+// ── Const Expression Fallback (when expr_hook is unset) ───────────────────────
+
+fn parse_type_const_expr(p: SyntaxParser) -> u32 {
+    if let Some(hook) = p.expr_hook {
+        return hook(p, 1, false, false)
+    }
+    let start = p.pos()
+    let k = p.peek_kind()
+    if k == TOK_MINUS {
+        p.advance()
+        let inner = parse_type_const_expr(p)
+        let op_id = p.arena.intern_str("-")
+        return p.arena.alloc_node(AST_EXPR_UNARY, AST_FLAG_NONE, p.span_from(start), syn_to_u32(TOK_MINUS), inner, op_id, 0)
+    }
+    if k == TOK_INT {
+        let s = p.arena.intern_str(p.peek_text())
+        p.advance()
+        return p.arena.alloc_node(AST_EXPR_INT, AST_FLAG_NONE, p.span_from(start), s, 0, 0, 0)
+    }
+    if k == TOK_IDENT {
+        let s = p.arena.intern_str(p.peek_text())
+        p.advance()
+        return p.arena.alloc_node(AST_EXPR_IDENT, AST_FLAG_NONE, p.span_from(start), s, 0, 0, 0)
+    }
+    p.error_at(start, "E0120", "expected a constant expression in type")
+    return p.arena.alloc_node(AST_ERROR_EXPR, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
+}
+
+// ── Lookahead Helpers ─────────────────────────────────────────────────────────
+
+fn array_type_has_semi(p: SyntaxParser) -> bool {
+    let mut offset: i64 = 0
+    let mut depth: i64 = 0
+    while true {
+        let k = p.peek_kind_at(offset)
+        if k == TOK_EOF { return false }
+        if k == TOK_LPAREN || k == TOK_LBRACKET || k == TOK_LBRACE {
+            depth += 1
+        } else if k == TOK_RPAREN || k == TOK_RBRACKET || k == TOK_RBRACE {
+            if depth == 0 {
+                return false
+            }
+            depth -= 1
+        } else if depth == 0 && k == TOK_SEMI {
+            return true
+        }
+        offset += 1
+    }
+    return false
+}
+
+fn is_fn_type_modifier_start(p: SyntaxParser) -> bool {
+    if p.at_kw("fn") || p.at_kw("extern") || p.peek_kind() == TOK_AT { return true }
+    if (p.at_kw("mut") || p.at_kw("once")) && p.at_kw_at(1, "fn") { return true }
+    return false
+}
+
+fn looks_like_const_type_arg(p: SyntaxParser) -> bool {
+    let k = p.peek_kind()
+    if k == TOK_INT || k == TOK_STR || k == TOK_FLOAT || k == TOK_CHAR || k == TOK_MINUS || k == TOK_TILDE || k == TOK_BANG {
+        return true
+    }
+    if k == TOK_IDENT {
+        let t = p.peek_text()
+        if str_eq(t, "true") || str_eq(t, "false") { return true }
+        // e.g. `Foo[N + 1]`
+        let next = p.peek_kind_at(1)
+        if next == TOK_PLUS || next == TOK_MINUS || next == TOK_STAR ||
+            next == BYTE_SLASH || next == BYTE_PERCENT || next == TOK_SHL || next == TOK_SHR {
+            return true
+        }
+    }
+    return false
+}
+
+// ── Generic Type Parameters (`[T: Bound + Other, const N: usize]`) ───────────
+
+pub fn parse_type_params(p: SyntaxParser) -> u32 {
+    if p.peek_kind() != TOK_LBRACKET { return AST_NONE }
+    let start = p.pos()
+    p.advance()
+    let params = DomainVec[u32].with_capacity(4)
+    defer params.destroy()
+    while !p.at_eof() && p.peek_kind() != TOK_RBRACKET {
+        let pstart = p.pos()
+        let is_const = p.consume_kw("const")
+        if p.peek_kind() != TOK_IDENT {
+            p.error_at(p.pos(), "E0101", "expected a type parameter name")
+            let err_id = p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(pstart), 0, 0, 0, 0)
+            params.push(err_id)
+            while !p.at_eof() && p.peek_kind() != TOK_COMMA && p.peek_kind() != TOK_RBRACKET && p.peek_kind() != TOK_LBRACE {
+                p.advance()
+            }
+            if !p.consume_kind(TOK_COMMA) { break }
+            continue
+        }
+        let name_id = p.arena.intern_str(p.peek_text())
+        p.advance()
+        if is_const {
+            let mut ty_id: u32 = AST_NONE
+            if p.expect_kind(TOK_COLON, "`:` before const parameter type") {
+                ty_id = parse_type(p)
+            }
+            let tp = p.arena.alloc_node(AST_TYPE_PARAM, AST_FLAG_CONST, p.span_from(pstart), name_id, ty_id, 0, 0)
+            params.push(tp)
+        } else {
+            let bounds = DomainVec[u32].with_capacity(2)
+            defer bounds.destroy()
+            if p.consume_kind(TOK_COLON) {
+                let mut more = true
+                while more && !p.at_eof() {
+                    let b = parse_primary_type(p)
+                    bounds.push(b)
+                    more = p.consume_kind(TOK_PLUS)
+                }
+            }
+            let b_len = syn_to_u32(bounds.len())
+            let b_start = if b_len > 0 { p.arena.push_extra_vec(bounds) } else { 0 }
+            let tp = p.arena.alloc_node(AST_TYPE_PARAM, AST_FLAG_NONE, p.span_from(pstart), name_id, b_start, b_len, 0)
+            params.push(tp)
+        }
+        if !p.consume_kind(TOK_COMMA) { break }
+    }
+    let _close = p.expect_kind(TOK_RBRACKET, "`]` after type parameters")
+    return p.arena.alloc_list(params, p.span_from(start))
+}
+
+// ── Function Types (`@no_suspend mut fn(mut i64, String) -> Result[T, E]`) ───
+
+fn parse_fn_type(p: SyntaxParser, start: i64, ann_list: u32) -> u32 {
+    let mut flags: u16 = AST_FLAG_NONE
+    let mut abi_id: u32 = AST_NONE
+    if p.consume_kw("extern") {
+        flags = flags | AST_FLAG_EXTERN
+        if p.peek_kind() == TOK_STR {
+            abi_id = p.arena.intern_str(p.peek_text())
+            p.advance()
+        } else {
+            p.error_at(p.pos(), "E0101", "expected quoted ABI string after `extern`")
+        }
+    }
+    let ann_after = if ann_list == AST_NONE && p.peek_kind() == TOK_AT { parse_annotations(p) } else { ann_list }
+    if (p.at_kw("once") || p.at_kw("mut")) && p.at_kw_at(1, "fn") {
+        if p.consume_kw("once") {
+            flags = flags | AST_FLAG_ONCE
+        } else if p.consume_kw("mut") {
+            flags = flags | AST_FLAG_MUT
+        }
+    }
+    if !p.consume_kw("fn") {
+        p.error_at(p.pos(), "E0101", "expected `fn` in function type")
+        return p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
+    }
+    let _open = p.expect_kind(TOK_LPAREN, "`(` before function-type parameters")
+    let params = DomainVec[u32].with_capacity(4)
+    defer params.destroy()
+    while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
+        let ps = p.pos()
+        let is_mut = p.consume_kw("mut")
+        let pty = parse_type(p)
+        let pflags: u16 = if is_mut { AST_FLAG_MUT } else { AST_FLAG_NONE }
+        params.push(p.arena.alloc_node(AST_TYPE_FN_PARAM, pflags, p.span_from(ps), pty, 0, 0, 0))
+        if !p.consume_kind(TOK_COMMA) { break }
+    }
+    let _close = p.expect_kind(TOK_RPAREN, "`)` after function-type parameters")
+    let mut ret_ty: u32 = AST_NONE
+    if p.consume_kind(TOK_ARROW) {
+        ret_ty = parse_type(p)
+    }
+    let p_len = syn_to_u32(params.len())
+    let p_start = if p_len > 0 { p.arena.push_extra_vec(params) } else { 0 }
+    let hdr = DomainVec[u32].with_capacity(5)
+    defer hdr.destroy()
+    hdr.push(ann_after)
+    hdr.push(abi_id)
+    hdr.push(p_start)
+    hdr.push(p_len)
+    hdr.push(ret_ty)
+    let hdr_start = p.arena.push_extra_vec(hdr)
+    return p.arena.alloc_node(AST_TYPE_FN, flags, p.span_from(start), hdr_start, 0, 0, 0)
+}
+
+// ── Type Arguments (`[T, U, Item = i64, 16]`) ─────────────────────────────────
+
+fn parse_type_arg_list(p: SyntaxParser) -> (u32, u32) {
+    let args = DomainVec[u32].with_capacity(4)
+    defer args.destroy()
+    while !p.at_eof() && p.peek_kind() != TOK_RBRACKET {
+        let astart = p.pos()
+        if looks_like_const_type_arg(p) {
+            let expr = parse_type_const_expr(p)
+            args.push(p.arena.alloc_node(AST_TYPE_CONST_ARG, AST_FLAG_NONE, p.span_from(astart), expr, 0, 0, 0))
+        } else if p.peek_kind() == TOK_IDENT && p.peek_kind_at(1) == TOK_EQ {
+            let assoc_name = p.arena.intern_str(p.peek_text())
+            p.advance()
+            p.advance()
+            let rhs = parse_type(p)
+            args.push(p.arena.alloc_node(AST_TYPE_ASSOC_BIND, AST_FLAG_NONE, p.span_from(astart), assoc_name, rhs, 0, 0))
+        } else {
+            let ty = parse_type(p)
+            args.push(ty)
+        }
+        if !p.consume_kind(TOK_COMMA) { break }
+    }
+    let _close = p.expect_kind(TOK_RBRACKET, "`]` after type arguments")
+    let count = syn_to_u32(args.len())
+    let start = if count > 0 { p.arena.push_extra_vec(args) } else { 0 }
+    return (start, count)
+}
+
+// ── Primary & Union Types ─────────────────────────────────────────────────────
+
+pub fn parse_primary_type(p: SyntaxParser) -> u32 {
+    let start = p.pos()
+    if !p.enter_type() {
+        return p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
+    }
+    defer p.leave_type()
+
+    // Raw pointers: `*mut T`, `*const T`, legacy `*T`
+    if p.consume_kind(TOK_STAR) {
+        let mut flags: u16 = AST_FLAG_NONE
+        if p.consume_kw("mut") {
+            flags = AST_FLAG_MUT
+        } else if p.consume_kw("const") {
+            flags = AST_FLAG_CONST
+        }
+        let inner = parse_primary_type(p)
+        return p.arena.alloc_node(AST_TYPE_PTR, flags, p.span_from(start), inner, 0, 0, 0)
+    }
+
+    // Slices `[]T`, `[]mut T` and Arrays `[T; N]`, legacy `[N]T`
+    if p.consume_kind(TOK_LBRACKET) {
+        if p.consume_kind(TOK_RBRACKET) {
+            let is_mut = p.consume_kw("mut")
+            let flags: u16 = if is_mut { AST_FLAG_MUT } else { AST_FLAG_NONE }
+            let elem = parse_primary_type(p)
+            return p.arena.alloc_node(AST_TYPE_SLICE, flags, p.span_from(start), elem, 0, 0, 0)
+        }
+        if array_type_has_semi(p) {
+            let elem = parse_type(p)
+            let _semi = p.expect_kind(TOK_SEMI, "`;` before array length")
+            let len_expr = parse_type_const_expr(p)
+            let _close = p.expect_kind(TOK_RBRACKET, "`]` after array length")
+            return p.arena.alloc_node(AST_TYPE_ARRAY, AST_FLAG_NONE, p.span_from(start), elem, len_expr, 0, 0)
+        }
+        // Legacy prefix array `[N]T`
+        let len_expr = parse_type_const_expr(p)
+        let _close = p.expect_kind(TOK_RBRACKET, "`]` after array length")
+        let elem = parse_primary_type(p)
+        return p.arena.alloc_node(AST_TYPE_ARRAY, 1, p.span_from(start), elem, len_expr, 0, 0)
+    }
+
+    // Tuple / parenthesized type `(T)` / `(A, B)` / `()`
+    if p.consume_kind(TOK_LPAREN) {
+        if p.consume_kind(TOK_RPAREN) {
+            return p.arena.alloc_node(AST_TYPE_TUPLE, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
+        }
+        let first = parse_type(p)
+        if p.consume_kind(TOK_COMMA) {
+            let items = DomainVec[u32].with_capacity(4)
+            defer items.destroy()
+            items.push(first)
+            while !p.at_eof() && p.peek_kind() != TOK_RPAREN {
+                items.push(parse_type(p))
+                if !p.consume_kind(TOK_COMMA) { break }
+            }
+            let _close = p.expect_kind(TOK_RPAREN, "`)` after tuple type")
+            let len = syn_to_u32(items.len())
+            let e_start = p.arena.push_extra_vec(items)
+            return p.arena.alloc_node(AST_TYPE_TUPLE, AST_FLAG_NONE, p.span_from(start), e_start, len, 0, 0)
+        }
+        let _close = p.expect_kind(TOK_RPAREN, "`)` after type")
+        return first
+    }
+
+    // Managed reference: `ref T`, `ref mut T`, `ref frozen T`
+    if p.consume_kw("ref") {
+        let mut flags: u16 = AST_FLAG_NONE
+        if p.consume_kw("mut") {
+            flags = AST_FLAG_MUT
+        } else if p.consume_kw("frozen") {
+            flags = AST_FLAG_FROZEN
+        }
+        let inner = parse_primary_type(p)
+        return p.arena.alloc_node(AST_TYPE_REF, flags, p.span_from(start), inner, 0, 0, 0)
+    }
+
+    // Function types: `@no_suspend fn(...)`, `extern "C" fn(...)`, `mut fn(...)`, `once fn(...)`, `fn(...)`
+    if is_fn_type_modifier_start(p) {
+        let ann_list = if p.peek_kind() == TOK_AT { parse_annotations(p) } else { AST_NONE }
+        return parse_fn_type(p, start, ann_list)
+    }
+
+    // Trait object: `dyn Trait[...]`
+    if p.consume_kw("dyn") {
+        let inner = parse_primary_type(p)
+        return p.arena.alloc_node(AST_TYPE_DYN, AST_FLAG_NONE, p.span_from(start), inner, 0, 0, 0)
+    }
+
+    // Legacy `own T` prefix
+    if p.at_kw("own") && p.peek_kind_at(1) == TOK_IDENT {
+        p.advance()
+        return parse_primary_type(p)
+    }
+
+    // Named / qualified / `Field[Root, Leaf]` type
+    if p.peek_kind() != TOK_IDENT {
+        p.error_at(start, "E0120", "expected a type")
+        return p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(start), 0, 0, 0, 0)
+    }
+    let mut name = p.peek_text()
+    p.advance()
+
+    // Special syntax node for `Field[Root, Leaf]`
+    if str_eq(name, "Field") && p.peek_kind() == TOK_LBRACKET {
+        p.advance()
+        let root_ty = parse_type(p)
+        let _comma = p.expect_kind(TOK_COMMA, "`,` before Field leaf type")
+        let leaf_ty = parse_type(p)
+        let _close = p.expect_kind(TOK_RBRACKET, "`]` after Field type arguments")
+        return p.arena.alloc_node(AST_TYPE_FIELD_PROJ, AST_FLAG_NONE, p.span_from(start), root_ty, leaf_ty, 0, 0)
+    }
+
+    while p.consume_kind(TOK_DOT) || p.consume_kind(TOK_COLON_COLON) {
+        if p.peek_kind() == TOK_IDENT {
+            name = name + "." + p.peek_text()
+            p.advance()
+        } else {
+            p.error_at(p.pos(), "E0120", "expected a qualified type name")
+            break
+        }
+    }
+    let name_id = p.arena.intern_str(name)
+    let mut args_start: u32 = 0
+    let mut args_len: u32 = 0
+    let mut flags: u16 = AST_FLAG_NONE
+    if p.consume_kind(TOK_LBRACKET) {
+        flags = 1
+        let (s, l) = parse_type_arg_list(p)
+        args_start = s
+        args_len = l
+    }
+    return p.arena.alloc_node(AST_TYPE_NAMED, flags, p.span_from(start), name_id, args_start, args_len, 0)
+}
+
+pub fn parse_type(p: SyntaxParser) -> u32 {
+    let start = p.pos()
+    let first = parse_primary_type(p)
+    let mut result = first
+    if p.peek_kind() == TOK_PIPE {
+        let members = DomainVec[u32].with_capacity(4)
+        defer members.destroy()
+        members.push(first)
+        while p.consume_kind(TOK_PIPE) {
+            members.push(parse_primary_type(p))
+        }
+        let m_len = syn_to_u32(members.len())
+        let m_start = p.arena.push_extra_vec(members)
+        result = p.arena.alloc_node(AST_TYPE_UNION, AST_FLAG_NONE, p.span_from(start), m_start, m_len, 0, 0)
+    }
+    if p.consume_kind(TOK_BANG) {
+        p.error_at(p.pos() - 1, "E0121", "legacy error-union syntax `T ! E` was removed; use `Result[T, E]`")
+        let _rhs = parse_type(p)
+        return p.arena.alloc_node(AST_ERROR_TYPE, AST_FLAG_NONE, p.span_from(start), result, 0, 0, 0)
+    }
+    return result
+}

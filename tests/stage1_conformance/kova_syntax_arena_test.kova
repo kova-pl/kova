@@ -1,0 +1,341 @@
+//! Conformance, stack-safety, multi-error recovery, and compiler dogfood
+//! test suite for `kova_syntax` (M19-A).
+package kova_syntax_tests
+
+import stage1.kova_syntax_arena.{
+    AstArena, AstNode, AstSpan, AstDiagnostic, SyntaxTokenStream,
+    AST_NONE,
+    AST_ERROR_EXPR, AST_ERROR_STMT, AST_ERROR_DECL, AST_ERROR_TYPE, AST_ERROR_PAT,
+    AST_FILE, AST_PACKAGE_DECL, AST_IMPORT_DECL, AST_ANNOTATION,
+    AST_FN_DECL, AST_STRUCT_DECL, AST_ENUM_DECL, AST_TRAIT_DECL, AST_IMPL_DECL,
+    AST_TYPE_ALIAS, AST_CONST_DECL, AST_TEST_DECL,
+    AST_TYPE_UNION, AST_TYPE_FN, AST_TYPE_FIELD_PROJ, AST_TYPE_DYN, AST_TYPE_REF, AST_TYPE_PTR,
+    AST_TYPE_PARAM, AST_BLOCK, AST_STMT_LET, AST_STMT_WHILE, AST_STMT_FOR, AST_STMT_DEFER,
+    AST_STMT_RETURN, AST_STMT_ASSIGN, AST_STMT_COMPTIME,
+    AST_EXPR_BINARY, AST_EXPR_FIELD, AST_EXPR_CALL, AST_EXPR_CLOSURE, AST_EXPR_TEMPLATE,
+    AST_EXPR_MATCH, AST_EXPR_SELECT, AST_EXPR_WITH, AST_EXPR_NEW, AST_EXPR_FIELD_PROJ,
+    AST_EXPR_TRY, AST_EXPR_IF, AST_EXPR_COMPTIME,
+    AST_FLAG_MUT, AST_FLAG_ONCE, AST_FLAG_LAZY, AST_FLAG_ERRDEFER, AST_FLAG_BENCH,
+    lex_syntax_source,
+}
+import stage1.kova_syntax_decl.{parse_source, parse_syntax_tokens, parse_raw_token_handles}
+import std.testing.{TestDomain}
+
+extern "C" fn keel_file_exists(path: String) -> i64
+extern "C" fn keel_read_file(path: String) -> String
+extern "C" fn keel_buf_new() -> i64
+extern "C" fn keel_buf_push_str_r(h: i64, s: String) -> i64
+extern "C" fn keel_buf_as_str(h: i64) -> String
+extern "C" fn keel_ivec_new() -> i64
+extern "C" fn keel_ivec_push(h: i64, v: i64) -> i64
+extern "C" fn keel_svec_new() -> i64
+extern "C" fn keel_svec_push(h: i64, s: String) -> i64
+
+const T_EOF: i64 = 0
+const T_IDENT: i64 = 1
+const T_INT: i64 = 2
+const T_LPAREN: i64 = 40
+const T_RPAREN: i64 = 41
+const T_LBRACE: i64 = 123
+const T_RBRACE: i64 = 125
+
+fn syn_fmt_i64(v: i64) -> String {
+    if v == 0 { return "0" }
+    let mut n = v
+    let mut neg = false
+    if n < 0 { neg = true; n = -n }
+    let mut out = ""
+    while n > 0 {
+        let d = n % 10
+        let ch = if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 { "2" } else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 { "7" } else if d == 8 { "8" } else { "9" }
+        out = ch + out
+        n = n / 10
+    }
+    if neg { return "-" + out }
+    return out
+}
+
+extern "C" fn keel_eprintln(s: String)
+
+fn assert_no_errors(arena: AstArena, label: String) {
+    if arena.error_count() > 0 {
+        let first = arena.diagnostics.index_get(0)
+        unsafe { keel_eprintln("FAIL " + label + " [" + first.code + "] tok=" + syn_fmt_i64(builtin.to[i64](first.span.tok_start)) + ": " + first.msg) }
+        assert_msg(false, label + ": unexpected syntax error [" + first.code + "] " + first.msg)
+    }
+}
+
+fn check_count(arena: AstArena, label: String, kind: u16, expected: i64) {
+    let actual = arena.count_kind(kind)
+    if actual != expected {
+        unsafe { keel_eprintln("COUNT MISMATCH " + label + " kind=" + syn_fmt_i64(builtin.to[i64](kind)) + " actual=" + syn_fmt_i64(actual) + " expected=" + syn_fmt_i64(expected)) }
+    }
+    assert_eq(actual, expected)
+}
+
+@test("round-trip parse all Kova and M16 syntax constructs")
+fn test_all_kova_and_m16_constructs() {
+    let b = unsafe { keel_buf_new() }
+    let _l00 = unsafe { keel_buf_push_str_r(b, "@qualified_imports\n") }
+    let _l01 = unsafe { keel_buf_push_str_r(b, "package demo.m16\n\n") }
+    let _l02 = unsafe { keel_buf_push_str_r(b, "import std.collections.{Vec, HashMap as Map}\n") }
+    let _l03 = unsafe { keel_buf_push_str_r(b, "lazy import std.io as io\n\n") }
+    let _l04 = unsafe { keel_buf_push_str_r(b, "@repr(C)\n@unique\n") }
+    let _l05 = unsafe { keel_buf_push_str_r(b, "pub struct Buffer[T: Clone + Send, const N: usize] {\n") }
+    let _l06 = unsafe { keel_buf_push_str_r(b, "    pub data: *mut T,\n    readonly: *const u8,\n    shared: ref frozen T,\n    mut_ref: ref mut T,\n    len: usize = 0,\n}\n\n") }
+    let _l07 = unsafe { keel_buf_push_str_r(b, "pub enum Event[T] {\n    Empty,\n    Value(T, i64),\n    Named { id: u32, payload: T },\n}\n\n") }
+    let _l08 = unsafe { keel_buf_push_str_r(b, "pub type NameProj = Field[Buffer[u8, 16], usize]\n") }
+    let _l09 = unsafe { keel_buf_push_str_r(b, "pub type ErrUnion = i64 | String\n\n") }
+    let _l10 = unsafe { keel_buf_push_str_r(b, "pub trait Runner: Clone + Send {\n    type Output: Clone\n    fn run(self) -> Self.Output\n}\n\n") }
+    let _l11 = unsafe { keel_buf_push_str_r(b, "@no_suspend\nimpl[T: Clone + Send, const N: usize] Buffer[T, N] {\n") }
+    let _l12 = unsafe { keel_buf_push_str_r(b, "    @effects_of(cb, on_err)\n") }
+    let _l13 = unsafe { keel_buf_push_str_r(b, "    pub fn transform(\n        mut self,\n        cb: mut fn(mut i64) -> i64,\n        finish: once fn() -> i64,\n        on_err: @no_suspend fn(String) -> void,\n        c_cb: extern \"C\" fn(*const u8) -> i32,\n        dyn_obj: dyn Runner[Output = i64],\n    ) -> Result[i64, String] {\n") }
+    let _l14 = unsafe { keel_buf_push_str_r(b, "        let mut total: i64 = 0\n") }
+    let _l15 = unsafe { keel_buf_push_str_r(b, "        defer { total += 1 }\n") }
+    let _l16 = unsafe { keel_buf_push_str_r(b, "        errdefer { on_err(f\"failed at {total:.2f}\") }\n") }
+    let _l17 = unsafe { keel_buf_push_str_r(b, "        let p1: Field[Buffer[u8, 16], usize] = field(Buffer[u8, 16].len)\n") }
+    let _l18 = unsafe { keel_buf_push_str_r(b, "        let p2 = Field.of(Buffer, .len)\n") }
+    let _l19 = unsafe { keel_buf_push_str_r(b, "        let f1 = |x: i64| -> i64 { return x + 1 }\n") }
+    let _l20 = unsafe { keel_buf_push_str_r(b, "        let f2 = move |mut y: i64| { y += 2; y }\n") }
+    let _l21 = unsafe { keel_buf_push_str_r(b, "        let f3 = mut |z: i64| z * 2\n") }
+    let _l22 = unsafe { keel_buf_push_str_r(b, "        let (a, b) = (1, 2)\n") }
+    let _l23 = unsafe { keel_buf_push_str_r(b, "        let Some(v) = Some(a) else { return Err(\"missing\") }\n") }
+    let _l24 = unsafe { keel_buf_push_str_r(b, "        let fallback = Some(v) ?? None orelse 42\n") }
+    let _l25 = unsafe { keel_buf_push_str_r(b, "        let recovered = Ok(fallback) catch err { return Err(err) }\n") }
+    let _l26 = unsafe { keel_buf_push_str_r(b, "        let chained = recovered + f1(b) + f2(3) + f3(4)\n") }
+    let _l27 = unsafe { keel_buf_push_str_r(b, "        let boxed = new(arena) Buffer[u8, 16] { data: p, readonly: q, shared: s, mut_ref: m, len: 0 }\n") }
+    let _l28 = unsafe { keel_buf_push_str_r(b, "        let plain_new = new 42\n") }
+    let _l29 = unsafe { keel_buf_push_str_r(b, "        let ct = comptime 1 + 2\n") }
+    let _l30 = unsafe { keel_buf_push_str_r(b, "        comptime for i in 0..4 { total += i }\n") }
+    let _l31 = unsafe { keel_buf_push_str_r(b, "        for (k, val) in items { total += val }\n") }
+    let _l32 = unsafe { keel_buf_push_str_r(b, "        for idx in 0..=10 { total += idx }\n") }
+    let _l33 = unsafe { keel_buf_push_str_r(b, "        while let Some(item) = iter.next() {\n") }
+    let _l34 = unsafe { keel_buf_push_str_r(b, "            if let Event.Named { id, payload } = item { total += id as i64 }\n") }
+    let _l35 = unsafe { keel_buf_push_str_r(b, "            else if @likely(total > 0) { break }\n") }
+    let _l36 = unsafe { keel_buf_push_str_r(b, "            else { continue }\n        }\n") }
+    let _l37 = unsafe { keel_buf_push_str_r(b, "        let m_val = match total {\n            0 | 1 => 10,\n            x if x > 5 => { x * 2 },\n            _ => 0,\n        }\n") }
+    let _l38 = unsafe { keel_buf_push_str_r(b, "        let s_val = select {\n            msg = recv(ch) => { msg },\n            send(out_ch, m_val) => 1,\n            canceled => 0,\n        }\n") }
+    let _l39 = unsafe { keel_buf_push_str_r(b, "        let w_val = with (mem: arena) { unsafe { *self.data } }\n") }
+    let _l40 = unsafe { keel_buf_push_str_r(b, "        return Ok(chained + s_val + w_val + ct + finish() + cb(mut total))\n    }\n}\n\n") }
+    let _l41 = unsafe { keel_buf_push_str_r(b, "extern \"C\" fn external_hook(ptr: *const u8) -> i64\n") }
+    let _l42 = unsafe { keel_buf_push_str_r(b, "comptime fn ct_double(x: i64) -> i64 { return x * 2 }\n") }
+    let _l43 = unsafe { keel_buf_push_str_r(b, "test \"legacy test block\" { assert(true) }\n") }
+    let _l44 = unsafe { keel_buf_push_str_r(b, "bench \"legacy bench block\" { let x = 1 + 2 }\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+    let arena = parse_source(src, "m16_all.kova", 1)
+    defer arena.destroy()
+    assert_no_errors(arena, "m16_all")
+    assert_msg(arena.root != AST_NONE, "root AST_FILE must exist")
+    assert_eq(arena.node(arena.root).kind, AST_FILE)
+    check_count(arena, "pkg", AST_PACKAGE_DECL, 1)
+    check_count(arena, "imp", AST_IMPORT_DECL, 2)
+    check_count(arena, "struct", AST_STRUCT_DECL, 1)
+    check_count(arena, "enum", AST_ENUM_DECL, 1)
+    check_count(arena, "alias", AST_TYPE_ALIAS, 3)
+    check_count(arena, "trait", AST_TRAIT_DECL, 1)
+    check_count(arena, "impl", AST_IMPL_DECL, 1)
+    check_count(arena, "ty_field_proj", AST_TYPE_FIELD_PROJ, 2)
+    check_count(arena, "expr_field_proj", AST_EXPR_FIELD_PROJ, 2)
+    check_count(arena, "union", AST_TYPE_UNION, 1)
+    check_count(arena, "fn_ty", AST_TYPE_FN, 4)
+    check_count(arena, "dyn", AST_TYPE_DYN, 1)
+    check_count(arena, "ref", AST_TYPE_REF, 2)
+    check_count(arena, "ptr", AST_TYPE_PTR, 4)
+    check_count(arena, "closure", AST_EXPR_CLOSURE, 3)
+    check_count(arena, "template", AST_EXPR_TEMPLATE, 1)
+    check_count(arena, "match", AST_EXPR_MATCH, 1)
+    check_count(arena, "select", AST_EXPR_SELECT, 1)
+    check_count(arena, "with", AST_EXPR_WITH, 1)
+    check_count(arena, "new", AST_EXPR_NEW, 2)
+    check_count(arena, "defer", AST_STMT_DEFER, 2)
+    check_count(arena, "comptime_stmt", AST_STMT_COMPTIME, 1)
+    check_count(arena, "test_decl", AST_TEST_DECL, 2)
+    check_count(arena, "err_expr", AST_ERROR_EXPR, 0)
+    check_count(arena, "err_decl", AST_ERROR_DECL, 0)
+}
+
+@test("500-deep chained binary, right-assoc ??, and postfix chains under default 8 MiB stack")
+fn test_500_deep_chains_stack_safe() {
+    // 1) 500-deep left-associative binary `+` chain
+    let b1 = unsafe { keel_buf_new() }
+    let _p0 = unsafe { keel_buf_push_str_r(b1, "fn deep_bin() -> i64 { return 1") }
+    let mut i: i64 = 0
+    while i < 500 {
+        let _p = unsafe { keel_buf_push_str_r(b1, " + 1") }
+        i += 1
+    }
+    let _p1 = unsafe { keel_buf_push_str_r(b1, " }\n") }
+    let arena1 = parse_source(unsafe { keel_buf_as_str(b1) }, "deep_bin.kova", 2)
+    defer arena1.destroy()
+    assert_no_errors(arena1, "deep_bin")
+    assert_eq(arena1.count_kind(AST_EXPR_BINARY), 500)
+
+    // 2) 500-deep right-associative `??` chain
+    let b2 = unsafe { keel_buf_new() }
+    let _q0 = unsafe { keel_buf_push_str_r(b2, "fn deep_coal() -> i64 { return a") }
+    i = 0
+    while i < 500 {
+        let _q = unsafe { keel_buf_push_str_r(b2, " ?? b") }
+        i += 1
+    }
+    let _q1 = unsafe { keel_buf_push_str_r(b2, " }\n") }
+    let arena2 = parse_source(unsafe { keel_buf_as_str(b2) }, "deep_coal.kova", 3)
+    defer arena2.destroy()
+    assert_no_errors(arena2, "deep_coal")
+    assert_eq(arena2.count_kind(AST_EXPR_BINARY), 500)
+
+    // 3) 500-deep postfix `.f` chain
+    let b3 = unsafe { keel_buf_new() }
+    let _r0 = unsafe { keel_buf_push_str_r(b3, "fn deep_post() -> i64 { return root") }
+    i = 0
+    while i < 500 {
+        let _r = unsafe { keel_buf_push_str_r(b3, ".next") }
+        i += 1
+    }
+    let _r1 = unsafe { keel_buf_push_str_r(b3, " }\n") }
+    let arena3 = parse_source(unsafe { keel_buf_as_str(b3) }, "deep_post.kova", 4)
+    defer arena3.destroy()
+    assert_no_errors(arena3, "deep_post")
+    assert_eq(arena3.count_kind(AST_EXPR_FIELD), 500)
+
+    // 4) Genuine nesting exceeding MAX_EXPR_DEPTH (256) gracefully emits E0199 + AST_ERROR_EXPR
+    let b4 = unsafe { keel_buf_new() }
+    let _s0 = unsafe { keel_buf_push_str_r(b4, "fn deep_parens() -> i64 { return ") }
+    i = 0
+    while i < 300 {
+        let _s = unsafe { keel_buf_push_str_r(b4, "(") }
+        i += 1
+    }
+    let _s1 = unsafe { keel_buf_push_str_r(b4, "1") }
+    i = 0
+    while i < 300 {
+        let _s = unsafe { keel_buf_push_str_r(b4, ")") }
+        i += 1
+    }
+    let _s2 = unsafe { keel_buf_push_str_r(b4, " }\n") }
+    let arena4 = parse_source(unsafe { keel_buf_as_str(b4) }, "deep_parens.kova", 5)
+    defer arena4.destroy()
+    assert_msg(arena4.error_count() > 0, "300-deep parens should emit depth diagnostic")
+    assert_msg(arena4.count_kind(AST_ERROR_EXPR) > 0, "300-deep parens should emit AST_ERROR_EXPR")
+}
+
+@test("multi-error recovery emits AST_ERROR_* and parses subsequent valid decls and stmts")
+fn test_multi_error_recovery() {
+    let b = unsafe { keel_buf_new() }
+    let _r0 = unsafe { keel_buf_push_str_r(b, "package recovery_demo\n\n") }
+    let _r1 = unsafe { keel_buf_push_str_r(b, "garbage_top_level ??? === 123\n\n") }
+    let _r2 = unsafe { keel_buf_push_str_r(b, "struct BrokenStruct {\n    123bad_field,\n    good_field: i64,\n}\n\n") }
+    let _r3 = unsafe { keel_buf_push_str_r(b, "fn broken_body() -> i64 {\n    let a = ;\n    ??? invalid_stmt;\n    let ok_val: i64 = 42\n    return ok_val\n}\n\n") }
+    let _r4 = unsafe { keel_buf_push_str_r(b, "type BadType = +\n") }
+    let _r5 = unsafe { keel_buf_push_str_r(b, "fn bad_pat(x: i64) -> i64 { return match x { => 1, _ => 2 } }\n\n") }
+    let _r6 = unsafe { keel_buf_push_str_r(b, "pub struct ValidAfterErrors {\n    pub x: i64,\n    pub y: String,\n}\n\n") }
+    let _r7 = unsafe { keel_buf_push_str_r(b, "pub fn valid_after_errors(v: i64) -> i64 {\n    return v + 1\n}\n") }
+    let src = unsafe { keel_buf_as_str(b) }
+    let arena = parse_source(src, "recovery.kova", 6)
+    defer arena.destroy()
+    assert_msg(arena.error_count() >= 5, "expected multiple syntax diagnostics")
+    assert_msg(arena.count_kind(AST_ERROR_DECL) >= 2, "expected AST_ERROR_DECL for broken top-level & field")
+    assert_msg(arena.count_kind(AST_ERROR_EXPR) >= 1, "expected AST_ERROR_EXPR for missing let init")
+    assert_msg(arena.count_kind(AST_ERROR_STMT) >= 1, "expected AST_ERROR_STMT for invalid statement")
+    assert_msg(arena.count_kind(AST_ERROR_TYPE) >= 1, "expected AST_ERROR_TYPE for invalid type")
+    assert_msg(arena.count_kind(AST_ERROR_PAT) >= 1, "expected AST_ERROR_PAT for invalid match pattern")
+    // Must recover and parse BOTH subsequent valid top-level declarations AND valid statements!
+    assert_eq(arena.count_kind(AST_STRUCT_DECL), 2)
+    assert_eq(arena.count_kind(AST_FN_DECL), 3)
+    assert_msg(arena.count_kind(AST_STMT_LET) >= 2, "expected valid let statement parsed after error")
+    assert_msg(arena.count_kind(AST_STMT_RETURN) >= 3, "expected valid return statements parsed after errors")
+}
+
+@test("zero-copy raw token handles entrypoint parses cleanly")
+fn test_raw_token_handles_entrypoint() {
+    let kinds = unsafe { keel_ivec_new() }
+    let texts = unsafe { keel_svec_new() }
+    let lines = unsafe { keel_ivec_new() }
+    let cols = unsafe { keel_ivec_new() }
+    let offsets = unsafe { keel_ivec_new() }
+
+    // `fn f() { 1 }`
+    let _k0 = unsafe { keel_ivec_push(kinds, T_IDENT) }; let _t0 = unsafe { keel_svec_push(texts, "fn") }; let _l0 = unsafe { keel_ivec_push(lines, 1) }; let _c0 = unsafe { keel_ivec_push(cols, 1) }; let _o0 = unsafe { keel_ivec_push(offsets, 0) }
+    let _k1 = unsafe { keel_ivec_push(kinds, T_IDENT) }; let _t1 = unsafe { keel_svec_push(texts, "f") }; let _l1 = unsafe { keel_ivec_push(lines, 1) }; let _c1 = unsafe { keel_ivec_push(cols, 4) }; let _o1 = unsafe { keel_ivec_push(offsets, 3) }
+    let _k2 = unsafe { keel_ivec_push(kinds, T_LPAREN) }; let _t2 = unsafe { keel_svec_push(texts, "(") }; let _l2 = unsafe { keel_ivec_push(lines, 1) }; let _c2 = unsafe { keel_ivec_push(cols, 5) }; let _o2 = unsafe { keel_ivec_push(offsets, 4) }
+    let _k3 = unsafe { keel_ivec_push(kinds, T_RPAREN) }; let _t3 = unsafe { keel_svec_push(texts, ")") }; let _l3 = unsafe { keel_ivec_push(lines, 1) }; let _c3 = unsafe { keel_ivec_push(cols, 6) }; let _o3 = unsafe { keel_ivec_push(offsets, 5) }
+    let _k4 = unsafe { keel_ivec_push(kinds, T_LBRACE) }; let _t4 = unsafe { keel_svec_push(texts, "{") }; let _l4 = unsafe { keel_ivec_push(lines, 1) }; let _c4 = unsafe { keel_ivec_push(cols, 8) }; let _o4 = unsafe { keel_ivec_push(offsets, 7) }
+    let _k5 = unsafe { keel_ivec_push(kinds, T_INT) }; let _t5 = unsafe { keel_svec_push(texts, "1") }; let _l5 = unsafe { keel_ivec_push(lines, 1) }; let _c5 = unsafe { keel_ivec_push(cols, 10) }; let _o5 = unsafe { keel_ivec_push(offsets, 9) }
+    let _k6 = unsafe { keel_ivec_push(kinds, T_RBRACE) }; let _t6 = unsafe { keel_svec_push(texts, "}") }; let _l6 = unsafe { keel_ivec_push(lines, 1) }; let _c6 = unsafe { keel_ivec_push(cols, 12) }; let _o6 = unsafe { keel_ivec_push(offsets, 11) }
+    let _k7 = unsafe { keel_ivec_push(kinds, T_EOF) }; let _t7 = unsafe { keel_svec_push(texts, "") }; let _l7 = unsafe { keel_ivec_push(lines, 1) }; let _c7 = unsafe { keel_ivec_push(cols, 13) }; let _o7 = unsafe { keel_ivec_push(offsets, 12) }
+
+    let arena = parse_raw_token_handles(kinds, texts, lines, cols, offsets, 0, 7)
+    defer arena.destroy()
+    assert_no_errors(arena, "raw_handles")
+    assert_eq(arena.count_kind(AST_FN_DECL), 1)
+    assert_eq(arena.count_kind(AST_BLOCK), 1)
+}
+
+fn dogfood_file(path: String, file_id: u16) {
+    assert_msg(unsafe { keel_file_exists(path) } != 0, "missing compiler file: " + path)
+    let src = unsafe { keel_read_file(path) }
+    let arena = parse_source(src, path, file_id)
+    defer arena.destroy()
+    if arena.error_count() > 0 {
+        let first = arena.diagnostics.index_get(0)
+        let stream = lex_syntax_source(src, path, file_id)
+        defer stream.destroy()
+        let t_idx = builtin.to[i64](first.span.tok_start)
+        let t_line = if t_idx < stream.len() { stream.lines.index_get(t_idx) } else { -1 }
+        let t_text = if t_idx < stream.len() { stream.texts.index_get(t_idx) } else { "<eof>" }
+        unsafe { keel_eprintln("DOGFOOD FAIL " + path + " line=" + syn_fmt_i64(t_line) + " tok=" + syn_fmt_i64(t_idx) + " text=" + t_text + " [" + first.code + "] " + first.msg) }
+        assert_msg(false, "dogfood failed on " + path + " [" + first.code + "] tok=" +
+            syn_fmt_i64(builtin.to[i64](first.span.tok_start)) + ": " + first.msg)
+    }
+    assert_msg(arena.node_count() >= 5, "expected non-trivial AST for " + path)
+    assert_eq(arena.count_kind(AST_ERROR_DECL), 0)
+    assert_eq(arena.count_kind(AST_ERROR_STMT), 0)
+    assert_eq(arena.count_kind(AST_ERROR_EXPR), 0)
+}
+
+@test("dogfood real compiler .kova source files with zero syntax errors")
+fn test_dogfood_compiler_files() {
+    dogfood_file("compiler/driver_daemon.kova", 10)
+    dogfood_file("compiler/parser.kova", 11)
+    dogfood_file("compiler/lexer.kova", 12)
+    dogfood_file("compiler/state_core.kova", 13)
+    dogfood_file("compiler/aggregates_parse.kova", 14)
+    dogfood_file("compiler/pir/pir_model.kova", 15)
+    dogfood_file("compiler/generics.kova", 16)
+    dogfood_file("compiler/move_flow.kova", 17)
+    dogfood_file("compiler/closure_facts.kova", 18)
+    dogfood_file("compiler/annotations.kova", 19)
+    dogfood_file("compiler/comptime_eval.kova", 20)
+    dogfood_file("compiler/kova_s1_frontend.kova", 21)
+    dogfood_file("compiler/kova_s1_driver.kova", 22)
+    dogfood_file("compiler/driver_lsp_semantic.kova", 23)
+    dogfood_file("compiler/driver_lsp.kova", 24)
+    dogfood_file("compiler/bmeta_decode.kova", 25)
+    dogfood_file("compiler/host_frontend_cache_session.kova", 26)
+    dogfood_file("compiler/pir/pir_borrow_verify.kova", 27)
+    dogfood_file("compiler/pir/kpir_codec.kova", 28)
+    dogfood_file("compiler/direct_x86_64/dir_lower.kova", 29)
+    dogfood_file("compiler/storage/vec.kova", 30)
+    dogfood_file("compiler/kova_syntax.kova", 31)
+    dogfood_file("compiler/kova_syntax_arena.kova", 32)
+    dogfood_file("compiler/kova_syntax_type.kova", 33)
+    dogfood_file("compiler/kova_syntax_expr.kova", 34)
+    dogfood_file("compiler/kova_syntax_decl.kova", 35)
+}
+
+@test("zero allocation leaks across parse and destroy cycles")
+fn test_zero_leak_allocation_audit() {
+    let domain = TestDomain.create(1901)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+    let mut iter: i64 = 0
+    while iter < 16 {
+        let arena = parse_source("pub fn add(a: i64, b: i64) -> i64 { return a + b * 2 }\n", "leak.kova", 99)
+        assert_eq(arena.error_count(), 0)
+        assert_eq(arena.count_kind(AST_FN_DECL), 1)
+        arena.destroy()
+        iter += 1
+    }
+    assert(domain.audit())
+}

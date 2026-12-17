@@ -1,0 +1,1146 @@
+//! Pure, zero-sema AST arena, spans, diagnostics, standalone lexer, and parser
+//! cursor for `kova_syntax`. Has zero imports of semantic/KIR/state modules.
+package kova_stage1
+
+import runtime_abi
+import kinds
+import stage1.storage.vec.{DomainVec}
+
+pub fn syn_to_u32(v: i64) -> u32 {
+    return builtin.truncate[u32](v)
+}
+
+pub fn syn_to_i64(v: u32) -> i64 {
+    return builtin.to[i64](v)
+}
+
+extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
+
+// ── Node IDs, Limits, and Spans ───────────────────────────────────────────────
+
+pub type AstNodeId = u32
+
+pub const AST_NONE: u32 = 4294967295
+pub const MAX_EXPR_DEPTH: i64 = 256
+pub const MAX_TYPE_DEPTH: i64 = 128
+pub const MAX_STMT_DEPTH: i64 = 256
+pub const MAX_PAT_DEPTH: i64 = 128
+
+// ── Error Recovery Node Kinds (1..9) ──────────────────────────────────────────
+
+pub const AST_ERROR_EXPR: u16 = 1
+pub const AST_ERROR_STMT: u16 = 2
+pub const AST_ERROR_DECL: u16 = 3
+pub const AST_ERROR_TYPE: u16 = 4
+pub const AST_ERROR_PAT: u16 = 5
+
+// ── File & Declaration Node Kinds (10..39) ────────────────────────────────────
+
+pub const AST_FILE: u16 = 10
+pub const AST_PACKAGE_DECL: u16 = 11
+pub const AST_IMPORT_DECL: u16 = 12
+pub const AST_IMPORT_ITEM: u16 = 13
+pub const AST_ANNOTATION: u16 = 14
+pub const AST_FN_DECL: u16 = 15
+pub const AST_PARAM: u16 = 16
+pub const AST_TYPE_PARAM: u16 = 17
+pub const AST_STRUCT_DECL: u16 = 18
+pub const AST_FIELD_DECL: u16 = 19
+pub const AST_ENUM_DECL: u16 = 20
+pub const AST_VARIANT_DECL: u16 = 21
+pub const AST_TRAIT_DECL: u16 = 22
+pub const AST_IMPL_DECL: u16 = 23
+pub const AST_TYPE_ALIAS: u16 = 24
+pub const AST_CONST_DECL: u16 = 25
+pub const AST_TEST_DECL: u16 = 26
+pub const AST_LIST: u16 = 27
+
+// ── Type Node Kinds (40..69) ──────────────────────────────────────────────────
+
+pub const AST_TYPE_NAMED: u16 = 40
+pub const AST_TYPE_ASSOC_BIND: u16 = 41
+pub const AST_TYPE_UNION: u16 = 42
+pub const AST_TYPE_SLICE: u16 = 43
+pub const AST_TYPE_ARRAY: u16 = 44
+pub const AST_TYPE_TUPLE: u16 = 45
+pub const AST_TYPE_PTR: u16 = 46
+pub const AST_TYPE_REF: u16 = 47
+pub const AST_TYPE_DYN: u16 = 48
+pub const AST_TYPE_FN: u16 = 49
+pub const AST_TYPE_FN_PARAM: u16 = 50
+pub const AST_TYPE_FIELD_PROJ: u16 = 51
+pub const AST_TYPE_CONST_ARG: u16 = 52
+
+// ── Pattern Node Kinds (70..89) ───────────────────────────────────────────────
+
+pub const AST_PAT_WILDCARD: u16 = 70
+pub const AST_PAT_BIND: u16 = 71
+pub const AST_PAT_LIT: u16 = 72
+pub const AST_PAT_PATH: u16 = 73
+pub const AST_PAT_TUPLE: u16 = 74
+pub const AST_PAT_SLICE: u16 = 75
+pub const AST_PAT_VARIANT: u16 = 76
+pub const AST_PAT_FIELD: u16 = 77
+pub const AST_PAT_REST: u16 = 78
+pub const AST_PAT_OR: u16 = 79
+
+// ── Statement Node Kinds (90..119) ────────────────────────────────────────────
+
+pub const AST_BLOCK: u16 = 90
+pub const AST_STMT_LET: u16 = 91
+pub const AST_STMT_EXPR: u16 = 92
+pub const AST_STMT_ASSIGN: u16 = 93
+pub const AST_STMT_RETURN: u16 = 94
+pub const AST_STMT_BREAK: u16 = 95
+pub const AST_STMT_CONTINUE: u16 = 96
+pub const AST_STMT_WHILE: u16 = 97
+pub const AST_STMT_FOR: u16 = 98
+pub const AST_STMT_DEFER: u16 = 99
+pub const AST_STMT_COMPTIME: u16 = 100
+pub const AST_STMT_EMPTY: u16 = 101
+
+// ── Expression Node Kinds (120..169) ──────────────────────────────────────────
+
+pub const AST_EXPR_INT: u16 = 120
+pub const AST_EXPR_FLOAT: u16 = 121
+pub const AST_EXPR_STR: u16 = 122
+pub const AST_EXPR_CHAR: u16 = 123
+pub const AST_EXPR_BOOL: u16 = 124
+pub const AST_EXPR_VOID: u16 = 125
+pub const AST_EXPR_IDENT: u16 = 126
+pub const AST_EXPR_INFERRED_VARIANT: u16 = 127
+pub const AST_EXPR_TEMPLATE: u16 = 128
+pub const AST_EXPR_TEMPLATE_HOLE: u16 = 129
+pub const AST_EXPR_UNARY: u16 = 130
+pub const AST_EXPR_BINARY: u16 = 131
+pub const AST_EXPR_TRY: u16 = 132
+pub const AST_EXPR_FIELD: u16 = 133
+pub const AST_EXPR_CALL: u16 = 134
+pub const AST_EXPR_ARG: u16 = 135
+pub const AST_EXPR_INDEX: u16 = 136
+pub const AST_EXPR_CAST: u16 = 137
+pub const AST_EXPR_STRUCT_LIT: u16 = 138
+pub const AST_EXPR_STRUCT_FIELD: u16 = 139
+pub const AST_EXPR_ARRAY_LIT: u16 = 140
+pub const AST_EXPR_TUPLE_LIT: u16 = 141
+pub const AST_EXPR_GROUP: u16 = 142
+pub const AST_EXPR_IF: u16 = 143
+pub const AST_EXPR_MATCH: u16 = 144
+pub const AST_EXPR_MATCH_ARM: u16 = 145
+pub const AST_EXPR_SELECT: u16 = 146
+pub const AST_EXPR_SELECT_ARM: u16 = 147
+pub const AST_EXPR_WITH: u16 = 148
+pub const AST_EXPR_CLOSURE: u16 = 149
+pub const AST_EXPR_UNSAFE: u16 = 150
+pub const AST_EXPR_COMPTIME: u16 = 151
+pub const AST_EXPR_NEW: u16 = 152
+pub const AST_EXPR_FIELD_PROJ: u16 = 153
+pub const AST_EXPR_BRANCH_HINT: u16 = 154
+pub const AST_EXPR_CONTEXT: u16 = 155
+pub const AST_EXPR_RANGE: u16 = 156
+
+// ── Node Flag Bits ────────────────────────────────────────────────────────────
+
+pub const AST_FLAG_NONE: u16 = 0
+pub const AST_FLAG_PUB: u16 = 1
+pub const AST_FLAG_MUT: u16 = 2
+pub const AST_FLAG_MOVE: u16 = 4
+pub const AST_FLAG_EXTERN: u16 = 8
+pub const AST_FLAG_COMPTIME: u16 = 16
+pub const AST_FLAG_ONCE: u16 = 32
+pub const AST_FLAG_LAZY: u16 = 64
+pub const AST_FLAG_CONST: u16 = 128
+pub const AST_FLAG_OPTIONAL: u16 = 256
+pub const AST_FLAG_INCLUSIVE: u16 = 512
+pub const AST_FLAG_ERRDEFER: u16 = 1024
+pub const AST_FLAG_BENCH: u16 = 2048
+pub const AST_FLAG_LET_FORM: u16 = 4096
+pub const AST_FLAG_FROZEN: u16 = 8192
+pub const AST_FLAG_STRUCT_PAYLOAD: u16 = 16384
+pub const AST_FLAG_TUPLE_PAYLOAD: u16 = 32768
+
+// ── Core Arena Types ──────────────────────────────────────────────────────────
+
+pub struct AstSpan {
+    pub tok_start: u32,
+    pub tok_end: u32,
+    pub file_id: u16,
+}
+
+pub struct AstDiagnostic {
+    pub code: String,
+    pub span: AstSpan,
+    pub msg: String,
+}
+
+pub struct AstNode {
+    pub kind: u16,
+    pub flags: u16,
+    pub span: AstSpan,
+    pub data0: u32,
+    pub data1: u32,
+    pub data2: u32,
+    pub data3: u32,
+}
+
+pub struct AstArena {
+    pub nodes: DomainVec[AstNode],
+    pub extra: DomainVec[u32],
+    pub diagnostics: DomainVec[AstDiagnostic],
+    pub strings: DomainVec[String],
+    pub root: u32,
+    pub file_id: u16,
+}
+
+impl AstArena {
+    pub fn new(file_id: u16) -> AstArena {
+        return AstArena {
+            nodes: DomainVec[AstNode].with_capacity(64),
+            extra: DomainVec[u32].with_capacity(64),
+            diagnostics: DomainVec[AstDiagnostic].new(),
+            strings: DomainVec[String].with_capacity(32),
+            root: AST_NONE,
+            file_id: file_id,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.nodes.destroy()
+        self.extra.destroy()
+        self.diagnostics.destroy()
+        self.strings.destroy()
+    }
+
+    pub fn node_count(self) -> i64 {
+        return self.nodes.len()
+    }
+
+    pub fn error_count(self) -> i64 {
+        return self.diagnostics.len()
+    }
+
+    pub fn node(self, id: u32) -> AstNode {
+        return self.nodes.index_get(syn_to_i64(id))
+    }
+
+    pub fn str_at(self, id: u32) -> String {
+        if id == AST_NONE { return "" }
+        return self.strings.index_get(syn_to_i64(id))
+    }
+
+    pub fn extra_at(self, idx: u32) -> u32 {
+        return self.extra.index_get(syn_to_i64(idx))
+    }
+
+    pub fn intern_str(self, text: String) -> u32 {
+        let id = syn_to_u32(self.strings.len())
+        self.strings.push(text)
+        return id
+    }
+
+    pub fn alloc_node(self, kind: u16, flags: u16, span: AstSpan, d0: u32, d1: u32, d2: u32, d3: u32) -> u32 {
+        let id = syn_to_u32(self.nodes.len())
+        self.nodes.push(AstNode {
+            kind: kind,
+            flags: flags,
+            span: span,
+            data0: d0,
+            data1: d1,
+            data2: d2,
+            data3: d3,
+        })
+        return id
+    }
+
+    pub fn push_extra(self, value: u32) -> u32 {
+        let idx = syn_to_u32(self.extra.len())
+        self.extra.push(value)
+        return idx
+    }
+
+    pub fn push_extra_vec(self, items: DomainVec[u32]) -> u32 {
+        let start = syn_to_u32(self.extra.len())
+        let mut i: i64 = 0
+        let count = items.len()
+        while i < count {
+            self.extra.push(items.index_get(i))
+            i += 1
+        }
+        return start
+    }
+
+    pub fn alloc_list(self, items: DomainVec[u32], span: AstSpan) -> u32 {
+        let count = syn_to_u32(items.len())
+        if count == 0 { return AST_NONE }
+        let start = self.push_extra_vec(items)
+        return self.alloc_node(AST_LIST, AST_FLAG_NONE, span, start, count, 0, 0)
+    }
+
+    pub fn add_diag(self, code: String, span: AstSpan, msg: String) -> void {
+        self.diagnostics.push(AstDiagnostic {
+            code: code,
+            span: span,
+            msg: msg,
+        })
+    }
+
+    pub fn count_kind(self, kind: u16) -> i64 {
+        let mut count: i64 = 0
+        let mut i: i64 = 0
+        let total = self.nodes.len()
+        while i < total {
+            if self.nodes.index_get(i).kind == kind {
+                count += 1
+            }
+            i += 1
+        }
+        return count
+    }
+
+    pub fn has_kind(self, kind: u16) -> bool {
+        return self.count_kind(kind) > 0
+    }
+}
+
+pub fn ast_span(tok_start: i64, tok_end: i64, file_id: u16) -> AstSpan {
+    let s = if tok_start < 0 { 0 } else { tok_start }
+    let e = if tok_end < s { s } else { tok_end }
+    return AstSpan {
+        tok_start: syn_to_u32(s),
+        tok_end: syn_to_u32(e),
+        file_id: file_id,
+    }
+}
+
+// ── Standalone Token Stream & Lexer ───────────────────────────────────────────
+
+pub struct SyntaxTokenStream {
+    pub kinds: DomainVec[i64],
+    pub texts: DomainVec[String],
+    pub lines: DomainVec[i64],
+    pub cols: DomainVec[i64],
+    pub offsets: DomainVec[i64],
+    pub lex_diagnostics: DomainVec[AstDiagnostic],
+    pub file: String,
+}
+
+impl SyntaxTokenStream {
+    pub fn new(file: String) -> SyntaxTokenStream {
+        return SyntaxTokenStream {
+            kinds: DomainVec[i64].with_capacity(64),
+            texts: DomainVec[String].with_capacity(64),
+            lines: DomainVec[i64].with_capacity(64),
+            cols: DomainVec[i64].with_capacity(64),
+            offsets: DomainVec[i64].with_capacity(64),
+            lex_diagnostics: DomainVec[AstDiagnostic].new(),
+            file: file,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.kinds.destroy()
+        self.texts.destroy()
+        self.lines.destroy()
+        self.cols.destroy()
+        self.offsets.destroy()
+        self.lex_diagnostics.destroy()
+    }
+
+    pub fn len(self) -> i64 {
+        return self.kinds.len()
+    }
+
+    pub fn push(self, kind: i64, text: String, line: i64, col: i64, offset: i64) -> void {
+        self.kinds.push(kind)
+        self.texts.push(text)
+        self.lines.push(line)
+        self.cols.push(col)
+        self.offsets.push(offset)
+    }
+
+    pub fn add_error(self, file_id: u16, code: String, msg: String) -> void {
+        let pos = syn_to_u32(self.kinds.len())
+        self.lex_diagnostics.push(AstDiagnostic {
+            code: code,
+            span: AstSpan { tok_start: pos, tok_end: pos, file_id: file_id },
+            msg: msg,
+        })
+    }
+}
+
+fn syn_scan_at(src: String, len: i64, idx: i64) -> i64 {
+    return unsafe { keel_str_byte_at_known(src, len, idx) }
+}
+
+fn syn_is_alpha(c: i64) -> bool {
+    return (c >= BYTE_UPPER_A && c <= BYTE_UPPER_Z) ||
+        (c >= BYTE_LOWER_A && c <= BYTE_LOWER_Z) || c == BYTE_UNDERSCORE
+}
+
+fn syn_is_digit(c: i64) -> bool {
+    return c >= BYTE_0 && c <= BYTE_9
+}
+
+fn syn_is_alnum(c: i64) -> bool {
+    return syn_is_alpha(c) || syn_is_digit(c)
+}
+
+fn syn_is_newline(c: i64) -> bool {
+    return c == BYTE_LF || c == BYTE_CR
+}
+
+fn syn_integer_base(prefix: i64) -> i64 {
+    if prefix == BYTE_LOWER_X || prefix == BYTE_UPPER_X { return 16 }
+    if prefix == BYTE_LOWER_O || prefix == BYTE_UPPER_O { return 8 }
+    if prefix == BYTE_LOWER_B || prefix == BYTE_UPPER_B { return 2 }
+    return 10
+}
+
+fn syn_char_escape(byte: i64) -> i64 {
+    if byte == BYTE_LOWER_N { return BYTE_LF }
+    if byte == BYTE_LOWER_R { return BYTE_CR }
+    if byte == BYTE_LOWER_T { return BYTE_TAB }
+    if byte == BYTE_0 { return 0 }
+    if byte == BYTE_QUOTE || byte == BYTE_BACKSLASH || byte == BYTE_DQUOTE { return byte }
+    return -1
+}
+
+fn syn_utf8_width(byte: i64) -> i64 {
+    if byte >= 0 && byte < UTF8_ASCII_LIMIT { return 1 }
+    if byte >= UTF8_2BYTE_MIN && byte <= UTF8_2BYTE_MAX { return 2 }
+    if byte >= UTF8_3BYTE_MIN && byte <= UTF8_3BYTE_MAX { return 3 }
+    if byte >= UTF8_4BYTE_MIN && byte <= UTF8_4BYTE_MAX { return 4 }
+    return 0
+}
+
+fn syn_utf8_value(src: String, len: i64, start: i64, width: i64) -> i64 {
+    let byte = syn_scan_at(src, len, start)
+    if width == 1 { return byte }
+    let mut value = byte - 192
+    if width == 3 { value = byte - 224 }
+    if width == 4 { value = byte - 240 }
+    let mut i: i64 = 1
+    while i < width {
+        let next = syn_scan_at(src, len, start + i)
+        if next < UTF8_ASCII_LIMIT || next > UTF8_CONT_MAX { return -1 }
+        value = value * 64 + next - 128
+        i += 1
+    }
+    if (width == 3 && value < 2048) || (width == 4 && value < 65536) ||
+        (value >= 55296 && value <= 57343) || value > 1114111 {
+        return -1
+    }
+    return value
+}
+
+fn syn_compound_kind(first: i64, second: i64, third: i64) -> i64 {
+    if first == BYTE_QUESTION && second == BYTE_DOT { return TOK_QUESTION_DOT }
+    if first == BYTE_QUESTION && second == BYTE_QUESTION { return TOK_QUESTION_QUESTION }
+    if first == BYTE_LT && second == BYTE_LT {
+        if third == BYTE_EQ { return TOK_SHL_EQ }
+        return TOK_SHL
+    }
+    if first == BYTE_GT && second == BYTE_GT {
+        if third == BYTE_EQ { return TOK_SHR_EQ }
+        return TOK_SHR
+    }
+    if first == BYTE_MINUS && second == BYTE_GT { return TOK_ARROW }
+    if first == BYTE_EQ && second == BYTE_EQ { return TOK_EQEQ }
+    if first == BYTE_BANG && second == BYTE_EQ { return TOK_NE }
+    if first == BYTE_LT && second == BYTE_EQ { return TOK_LE }
+    if first == BYTE_GT && second == BYTE_EQ { return TOK_GE }
+    if first == BYTE_AMP && second == BYTE_AMP { return TOK_ANDAND }
+    if first == BYTE_PIPE && second == BYTE_PIPE { return TOK_OROR }
+    if first == BYTE_PLUS && second == BYTE_PLUS { return TOK_CONCAT }
+    if first == BYTE_PLUS && second == BYTE_EQ { return TOK_PLUS_EQ }
+    if first == BYTE_MINUS && second == BYTE_EQ { return TOK_MINUS_EQ }
+    if first == BYTE_DOT && second == BYTE_DOT { return TOK_DOTDOT }
+    if first == BYTE_EQ && second == BYTE_GT { return TOK_FAT_ARROW }
+    if first == BYTE_COLON && second == BYTE_COLON { return TOK_COLON_COLON }
+    if second == BYTE_EQ {
+        if first == BYTE_STAR { return TOK_MUL_EQ }
+        if first == BYTE_SLASH { return TOK_DIV_EQ }
+        if first == BYTE_PERCENT { return TOK_MOD_EQ }
+        if first == BYTE_AMP { return TOK_AND_EQ }
+        if first == BYTE_PIPE { return TOK_OR_EQ }
+        if first == BYTE_CARET { return TOK_XOR_EQ }
+    }
+    return TOK_EOF
+}
+
+struct SynLexPos {
+    line: i64,
+    col: i64,
+}
+
+fn syn_pos_after(src: String, len: i64, start: i64, end: i64, line: i64, col: i64) -> SynLexPos {
+    let mut cur_line = line
+    let mut cur_col = col
+    let mut after_cr = false
+    let mut i = start
+    while i < end {
+        let byte = syn_scan_at(src, len, i)
+        if byte == 13 {
+            cur_line += 1
+            cur_col = 1
+            after_cr = true
+        } else if byte == 10 {
+            if !after_cr { cur_line += 1 }
+            cur_col = 1
+            after_cr = false
+        } else {
+            cur_col += 1
+            after_cr = false
+        }
+        i += 1
+    }
+    return SynLexPos { line: cur_line, col: cur_col }
+}
+
+fn syn_quoted_end(src: String, len: i64, start: i64) -> i64 {
+    let mut i = start + 1
+    while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
+        if syn_scan_at(src, len, i) == BYTE_DQUOTE { return i }
+        if syn_scan_at(src, len, i) == BYTE_BACKSLASH &&
+            syn_scan_at(src, len, i + 1) >= 0 &&
+            !syn_is_newline(syn_scan_at(src, len, i + 1)) {
+            i += 1
+        }
+        i += 1
+    }
+    return -i
+}
+
+fn syn_lex_block_comment(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64) -> i64 {
+    let mut depth: i64 = 1
+    let mut i = start + 2
+    while i < len {
+        let b = syn_scan_at(src, len, i)
+        let n = syn_scan_at(src, len, i + 1)
+        if b == BYTE_SLASH && n == BYTE_STAR {
+            depth += 1
+            i += 2
+        } else if b == BYTE_STAR && n == BYTE_SLASH {
+            depth -= 1
+            i += 2
+            if depth == 0 { return i }
+        } else {
+            i += 1
+        }
+    }
+    stream.add_error(file_id, "E0001", "unterminated block comment")
+    return i
+}
+
+fn syn_scan_digits(src: String, len: i64, start: i64, out: i64) -> i64 {
+    let mut i = start
+    while syn_is_digit(syn_scan_at(src, len, i)) || syn_scan_at(src, len, i) == BYTE_UNDERSCORE {
+        let byte = syn_scan_at(src, len, i)
+        if byte != BYTE_UNDERSCORE { buf_push_byte(out, byte) }
+        i += 1
+    }
+    return i
+}
+
+fn syn_span_has_byte(src: String, len: i64, start: i64, end: i64, target: i64) -> bool {
+    let mut i = start
+    while i < end {
+        if syn_scan_at(src, len, i) == target { return true }
+        i += 1
+    }
+    return false
+}
+
+fn syn_lex_number(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, line: i64, col: i64) -> i64 {
+    let first = syn_scan_at(src, len, start)
+    let second = syn_scan_at(src, len, start + 1)
+    if !(first == BYTE_0 && syn_integer_base(second) != 10) {
+        let mut end = start
+        while syn_is_digit(syn_scan_at(src, len, end)) || syn_scan_at(src, len, end) == BYTE_UNDERSCORE {
+            end += 1
+        }
+        let suffix = syn_scan_at(src, len, end)
+        if suffix != BYTE_DOT && suffix != BYTE_LOWER_E && suffix != BYTE_UPPER_E &&
+            !syn_span_has_byte(src, len, start, end, BYTE_UNDERSCORE) {
+            stream.push(TOK_INT, str_slice(src, start, end), line, col, start)
+            return end
+        }
+    }
+    let number = buf_new()
+    if first == BYTE_0 && syn_integer_base(second) != 10 {
+        buf_push_str(number, str_slice(src, start, start + 2))
+        let mut i = start + 2
+        while syn_is_alnum(syn_scan_at(src, len, i)) {
+            let b = syn_scan_at(src, len, i)
+            if b != BYTE_UNDERSCORE { buf_push_byte(number, b) }
+            i += 1
+        }
+        stream.push(TOK_INT, buf_as_str(number), line, col, start)
+        return i
+    }
+    let mut i = syn_scan_digits(src, len, start, number)
+    let mut kind = TOK_INT
+    if syn_scan_at(src, len, i) == BYTE_DOT && syn_is_digit(syn_scan_at(src, len, i + 1)) {
+        kind = TOK_FLOAT
+        buf_push_byte(number, BYTE_DOT)
+        i = syn_scan_digits(src, len, i + 1, number)
+    }
+    if syn_scan_at(src, len, i) == BYTE_LOWER_E || syn_scan_at(src, len, i) == BYTE_UPPER_E {
+        kind = TOK_FLOAT
+        buf_push_byte(number, BYTE_LOWER_E)
+        i += 1
+        let sign = syn_scan_at(src, len, i)
+        if sign == BYTE_PLUS || sign == BYTE_MINUS {
+            buf_push_byte(number, sign)
+            i += 1
+        }
+        if !syn_is_digit(syn_scan_at(src, len, i)) {
+            stream.add_error(file_id, "E0001", "expected exponent digits")
+        }
+        i = syn_scan_digits(src, len, i, number)
+    }
+    stream.push(kind, buf_as_str(number), line, col, start)
+    return i
+}
+
+fn syn_lex_char(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, line: i64, col: i64) -> i64 {
+    let first = syn_scan_at(src, len, start + 1)
+    let mut end = start + 1
+    let mut value: i64 = -1
+    if first == BYTE_BACKSLASH && !syn_is_newline(syn_scan_at(src, len, end + 1)) && syn_scan_at(src, len, end + 1) >= 0 {
+        value = syn_char_escape(syn_scan_at(src, len, end + 1))
+        end += 2
+    } else if first != BYTE_QUOTE && !syn_is_newline(first) {
+        let width = syn_utf8_width(first)
+        if width > 0 {
+            value = syn_utf8_value(src, len, end, width)
+            end += width
+        }
+    }
+    if value >= 0 && syn_scan_at(src, len, end) == BYTE_QUOTE {
+        stream.push(TOK_CHAR, i64_text(value), line, col, start)
+        return end + 1
+    }
+    stream.add_error(file_id, "E0003", "expected a single character or a valid escape in character literal")
+    end = start + 1
+    while syn_scan_at(src, len, end) >= 0 && !syn_is_newline(syn_scan_at(src, len, end)) {
+        if syn_scan_at(src, len, end) == BYTE_QUOTE { return end + 1 }
+        end += 1
+    }
+    return end
+}
+
+fn syn_lex_template_hole(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, line: i64, col: i64) -> i64 {
+    let delimiters = DomainVec[i64].with_capacity(8)
+    defer delimiters.destroy()
+    let mut depth: i64 = 0
+    let first = stream.len()
+    let mut i = start
+    let mut loc = SynLexPos { line: line, col: col }
+    while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
+        let byte = syn_scan_at(src, len, i)
+        if depth == 0 && (byte == BYTE_RBRACE ||
+            (byte == BYTE_COLON && syn_scan_at(src, len, i + 1) != BYTE_COLON)) {
+            let boundary = i
+            if first == stream.len() {
+                stream.add_error(file_id, "E0831", "empty interpolation hole")
+            }
+            let mut spec = ""
+            if byte == TOK_COLON {
+                let spec_start = i + 1
+                i = spec_start
+                while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) &&
+                    syn_scan_at(src, len, i) != BYTE_RBRACE && syn_scan_at(src, len, i) != BYTE_DQUOTE {
+                    i += 1
+                }
+                spec = str_slice(src, spec_start, i)
+            }
+            if syn_scan_at(src, len, i) == BYTE_RBRACE {
+                stream.push(TOK_TEMPLATE_HOLE_END, spec, loc.line, loc.col + i - boundary, i)
+                return i + 1
+            }
+            break
+        }
+        if byte == TOK_LPAREN || byte == TOK_LBRACKET || byte == BYTE_LBRACE {
+            let mut close = byte + 2
+            if byte == TOK_LPAREN { close = TOK_RPAREN }
+            if depth == delimiters.len() {
+                delimiters.push(close)
+            } else {
+                let _ok = delimiters.set(depth, close)
+            }
+            depth += 1
+        } else if byte == TOK_RPAREN || byte == TOK_RBRACKET || byte == BYTE_RBRACE {
+            if depth == 0 || delimiters.index_get(depth - 1) != byte {
+                stream.add_error(file_id, "E0831", "unbalanced delimiter in interpolation hole")
+                return i + 1
+            }
+            depth -= 1
+        } else if byte == BYTE_DQUOTE && syn_quoted_end(src, len, i) < 0 {
+            break
+        }
+        let end = syn_lex_token(stream, file_id, src, len, i, loc.line, loc.col)
+        loc = syn_pos_after(src, len, i, end, loc.line, loc.col)
+        i = end
+    }
+    stream.add_error(file_id, "E0830", "unclosed interpolation hole")
+    return i
+}
+
+fn syn_lex_template(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, quote: i64, tag: String, line: i64, col: i64) -> i64 {
+    stream.push(TOK_TEMPLATE_START, tag, line, col, quote - str_len(tag))
+    let mut i = quote + 1
+    let mut part = buf_new()
+    let mut part_start = i
+    let mut loc = SynLexPos { line: line, col: col + 1 }
+    let mut part_loc = loc
+    let errors_before = stream.lex_diagnostics.len()
+    while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
+        let byte = syn_scan_at(src, len, i)
+        let next = syn_scan_at(src, len, i + 1)
+        let previous = i
+        if byte == BYTE_DQUOTE {
+            stream.push(TOK_TEMPLATE_TEXT, buf_as_str(part), part_loc.line, part_loc.col, part_start)
+            stream.push(TOK_TEMPLATE_END, "", loc.line, loc.col, i)
+            return i + 1
+        } else if byte == BYTE_BACKSLASH && next >= 0 && !syn_is_newline(next) {
+            buf_push_byte(part, byte)
+            buf_push_byte(part, next)
+            i += 2
+        } else if (byte == BYTE_LBRACE || byte == BYTE_RBRACE) && byte == next {
+            buf_push_byte(part, byte)
+            i += 2
+        } else if byte == BYTE_LBRACE {
+            stream.push(TOK_TEMPLATE_TEXT, buf_as_str(part), part_loc.line, part_loc.col, part_start)
+            stream.push(TOK_TEMPLATE_HOLE, "", loc.line, loc.col, i)
+            i = syn_lex_template_hole(stream, file_id, src, len, i + 1, loc.line, loc.col + 1)
+            if stream.lex_diagnostics.len() != errors_before {
+                while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
+                    i += 1
+                }
+                return i
+            }
+            part = buf_new()
+            part_start = i
+            part_loc = syn_pos_after(src, len, previous, i, loc.line, loc.col)
+        } else if byte == BYTE_RBRACE {
+            stream.add_error(file_id, "E0830", "stray `}` in template")
+            i += 1
+        } else {
+            buf_push_byte(part, byte)
+            i += 1
+        }
+        loc = syn_pos_after(src, len, previous, i, loc.line, loc.col)
+    }
+    stream.add_error(file_id, "E0830", "unterminated template string")
+    return i
+}
+
+fn syn_lex_token(stream: SyntaxTokenStream, file_id: u16, src: String, len: i64, start: i64, line: i64, col: i64) -> i64 {
+    let c = syn_scan_at(src, len, start)
+    let next = syn_scan_at(src, len, start + 1)
+    let mut i = start + 1
+    if c == BYTE_SPACE || c == BYTE_TAB {
+        return i
+    }
+    if c == BYTE_SLASH && next == BYTE_SLASH {
+        i += 1
+        while syn_scan_at(src, len, i) >= 0 && !syn_is_newline(syn_scan_at(src, len, i)) {
+            i += 1
+        }
+        return i
+    }
+    if c == BYTE_SLASH && next == BYTE_STAR {
+        return syn_lex_block_comment(stream, file_id, src, len, start)
+    }
+    if syn_is_alpha(c) {
+        while syn_is_alnum(syn_scan_at(src, len, i)) {
+            i += 1
+        }
+        let word = str_slice(src, start, i)
+        if syn_scan_at(src, len, i) == BYTE_DQUOTE && str_eq(word, "f") {
+            return syn_lex_template(stream, file_id, src, len, i, word, line, col + i - start)
+        }
+        let mut kind = TOK_IDENT
+        if str_eq(word, "orelse") {
+            kind = TOK_ORELSE
+        } else if str_eq(word, "catch") {
+            kind = TOK_CATCH
+        }
+        stream.push(kind, word, line, col, start)
+    } else if syn_is_digit(c) {
+        i = syn_lex_number(stream, file_id, src, len, start, line, col)
+    } else if c == BYTE_QUOTE {
+        i = syn_lex_char(stream, file_id, src, len, start, line, col)
+    } else if c == BYTE_DQUOTE {
+        let end = syn_quoted_end(src, len, start)
+        if end < 0 {
+            stream.add_error(file_id, "E0002", "unterminated string literal")
+            return -end
+        }
+        stream.push(TOK_STR, str_slice(src, start + 1, end), line, col, start)
+        return end + 1
+    } else if c < BYTE_SPACE {
+        stream.add_error(file_id, "E0001", "invalid source character")
+    } else {
+        let compound = syn_compound_kind(c, next, syn_scan_at(src, len, start + 2))
+        if compound != TOK_EOF {
+            i += 1
+            if compound == TOK_SHL_EQ || compound == TOK_SHR_EQ { i += 1 }
+            stream.push(compound, str_slice(src, start, i), line, col, start)
+        } else {
+            stream.push(c, str_slice(src, start, i), line, col, start)
+        }
+    }
+    return i
+}
+
+pub fn lex_syntax_source(src: String, file: String, file_id: u16) -> SyntaxTokenStream {
+    let stream = SyntaxTokenStream.new(file)
+    let n = str_len(src)
+    let mut i: i64 = 0
+    let mut line: i64 = 1
+    let mut col: i64 = 1
+    while i < n {
+        let mut start = i
+        let mut c = syn_scan_at(src, n, i)
+        while c == BYTE_SPACE || c == BYTE_TAB {
+            i += 1
+            c = syn_scan_at(src, n, i)
+        }
+        if i != start {
+            col += i - start
+            if i >= n { break }
+            start = i
+        }
+        if syn_is_newline(c) {
+            i += 1
+            if c == BYTE_CR && syn_scan_at(src, n, i) == BYTE_LF {
+                i += 1
+            }
+            line += 1
+            col = 1
+        } else {
+            i = syn_lex_token(stream, file_id, src, n, i, line, col)
+            let loc = syn_pos_after(src, n, start, i, line, col)
+            line = loc.line
+            col = loc.col
+        }
+    }
+    stream.push(TOK_EOF, "", line, col, n)
+    return stream
+}
+
+// ── Parser Cursor & Shared Syntax Tables ──────────────────────────────────────
+
+// Slots in `SyntaxParser.state`:
+const PSTATE_POS: i64 = 0
+const PSTATE_EXPR_DEPTH: i64 = 1
+const PSTATE_TYPE_DEPTH: i64 = 2
+const PSTATE_STMT_DEPTH: i64 = 3
+const PSTATE_PAT_DEPTH: i64 = 4
+
+pub struct SyntaxParser {
+    pub arena: AstArena,
+    stream: Option[SyntaxTokenStream],
+    raw_kinds: i64,
+    raw_texts: i64,
+    raw_lines: i64,
+    raw_cols: i64,
+    raw_offsets: i64,
+    tok_len: i64,
+    file_id: u16,
+    state: DomainVec[i64],
+    pub block_hook: Option[fn(SyntaxParser) -> u32],
+    pub expr_hook: Option[fn(SyntaxParser, i64, bool, bool) -> u32],
+}
+
+impl SyntaxParser {
+    pub fn from_stream(stream: SyntaxTokenStream, start: i64, file_id: u16) -> SyntaxParser {
+        let arena = AstArena.new(file_id)
+        let mut i: i64 = 0
+        while i < stream.lex_diagnostics.len() {
+            let d = stream.lex_diagnostics.index_get(i)
+            arena.add_diag(d.code, d.span, d.msg)
+            i += 1
+        }
+        let state = DomainVec[i64].with_capacity(6)
+        state.push(start)
+        state.push(0)
+        state.push(0)
+        state.push(0)
+        state.push(0)
+        return SyntaxParser {
+            arena: arena,
+            stream: Some(stream),
+            raw_kinds: 0,
+            raw_texts: 0,
+            raw_lines: 0,
+            raw_cols: 0,
+            raw_offsets: 0,
+            tok_len: stream.len(),
+            file_id: file_id,
+            state: state,
+            block_hook: None,
+            expr_hook: None,
+        }
+    }
+
+    pub fn from_raw_handles(tok_kinds: i64, tok_texts: i64, tok_lines: i64, tok_cols: i64, tok_offsets: i64, start: i64, file_id: u16) -> SyntaxParser {
+        let state = DomainVec[i64].with_capacity(6)
+        state.push(start)
+        state.push(0)
+        state.push(0)
+        state.push(0)
+        state.push(0)
+        return SyntaxParser {
+            arena: AstArena.new(file_id),
+            stream: None,
+            raw_kinds: tok_kinds,
+            raw_texts: tok_texts,
+            raw_lines: tok_lines,
+            raw_cols: tok_cols,
+            raw_offsets: tok_offsets,
+            tok_len: ivec_len(tok_kinds),
+            file_id: file_id,
+            state: state,
+            block_hook: None,
+            expr_hook: None,
+        }
+    }
+
+    pub fn destroy_state(self) -> void {
+        self.state.destroy()
+    }
+
+    pub fn pos(self) -> i64 {
+        return self.state.index_get(PSTATE_POS)
+    }
+
+    pub fn set_pos(self, next: i64) -> void {
+        let _ok = self.state.set(PSTATE_POS, next)
+    }
+
+    pub fn token_kind_at(self, idx: i64) -> i64 {
+        if idx < 0 || idx >= self.tok_len { return TOK_EOF }
+        if let Some(s) = self.stream {
+            return s.kinds.index_get(idx)
+        }
+        return ivec_get(self.raw_kinds, idx)
+    }
+
+    pub fn token_text_at(self, idx: i64) -> String {
+        if idx < 0 || idx >= self.tok_len { return "" }
+        if let Some(s) = self.stream {
+            return s.texts.index_get(idx)
+        }
+        return svec_get(self.raw_texts, idx)
+    }
+
+    pub fn token_line_at(self, idx: i64) -> i64 {
+        if idx < 0 || idx >= self.tok_len { return 0 }
+        if let Some(s) = self.stream {
+            return s.lines.index_get(idx)
+        }
+        return ivec_get(self.raw_lines, idx)
+    }
+
+    pub fn peek_kind(self) -> i64 {
+        return self.token_kind_at(self.pos())
+    }
+
+    pub fn peek_kind_at(self, offset: i64) -> i64 {
+        return self.token_kind_at(self.pos() + offset)
+    }
+
+    pub fn peek_text(self) -> String {
+        return self.token_text_at(self.pos())
+    }
+
+    pub fn peek_text_at(self, offset: i64) -> String {
+        return self.token_text_at(self.pos() + offset)
+    }
+
+    pub fn at_eof(self) -> bool {
+        return self.peek_kind() == TOK_EOF
+    }
+
+    pub fn advance(self) -> void {
+        let cur = self.pos()
+        if cur < self.tok_len && self.token_kind_at(cur) != TOK_EOF {
+            self.set_pos(cur + 1)
+        }
+    }
+
+    pub fn same_line_as_prev(self) -> bool {
+        let cur = self.pos()
+        if cur <= 0 { return true }
+        return self.token_line_at(cur) == self.token_line_at(cur - 1)
+    }
+
+    pub fn at_kw(self, kw: String) -> bool {
+        return self.peek_kind() == TOK_IDENT && str_eq(self.peek_text(), kw)
+    }
+
+    pub fn at_kw_at(self, offset: i64, kw: String) -> bool {
+        return self.peek_kind_at(offset) == TOK_IDENT && str_eq(self.peek_text_at(offset), kw)
+    }
+
+    pub fn consume_kind(self, kind: i64) -> bool {
+        if self.peek_kind() == kind {
+            self.advance()
+            return true
+        }
+        return false
+    }
+
+    pub fn consume_kw(self, kw: String) -> bool {
+        if self.at_kw(kw) {
+            self.advance()
+            return true
+        }
+        return false
+    }
+
+    pub fn span_from(self, start: i64) -> AstSpan {
+        return ast_span(start, self.pos(), self.file_id)
+    }
+
+    pub fn span_at(self, at: i64) -> AstSpan {
+        return ast_span(at, at + 1, self.file_id)
+    }
+
+    pub fn error_at(self, at: i64, code: String, msg: String) -> void {
+        self.arena.add_diag(code, self.span_at(at), msg)
+    }
+
+    pub fn error_span(self, start: i64, end: i64, code: String, msg: String) -> void {
+        self.arena.add_diag(code, ast_span(start, end, self.file_id), msg)
+    }
+
+    pub fn expect_kind(self, kind: i64, expected: String) -> bool {
+        if self.peek_kind() == kind {
+            self.advance()
+            return true
+        }
+        self.error_at(self.pos(), "E0101", "expected " + expected)
+        return false
+    }
+
+    pub fn expect_ident(self, expected: String) -> u32 {
+        if self.peek_kind() == TOK_IDENT {
+            let text = self.peek_text()
+            self.advance()
+            return self.arena.intern_str(text)
+        }
+        self.error_at(self.pos(), "E0101", "expected " + expected)
+        return AST_NONE
+    }
+
+    pub fn skip_semis(self) -> void {
+        while self.peek_kind() == TOK_SEMI {
+            self.advance()
+        }
+    }
+
+    pub fn enter_expr(self) -> bool {
+        let d = self.state.index_get(PSTATE_EXPR_DEPTH)
+        if d >= MAX_EXPR_DEPTH {
+            self.error_at(self.pos(), "E0199", "expression nesting exceeds maximum depth")
+            return false
+        }
+        let _ok = self.state.set(PSTATE_EXPR_DEPTH, d + 1)
+        return true
+    }
+
+    pub fn leave_expr(self) -> void {
+        let d = self.state.index_get(PSTATE_EXPR_DEPTH)
+        if d > 0 { let _ok = self.state.set(PSTATE_EXPR_DEPTH, d - 1) }
+    }
+
+    pub fn enter_type(self) -> bool {
+        let d = self.state.index_get(PSTATE_TYPE_DEPTH)
+        if d >= MAX_TYPE_DEPTH {
+            self.error_at(self.pos(), "E0199", "type nesting exceeds maximum depth")
+            return false
+        }
+        let _ok = self.state.set(PSTATE_TYPE_DEPTH, d + 1)
+        return true
+    }
+
+    pub fn leave_type(self) -> void {
+        let d = self.state.index_get(PSTATE_TYPE_DEPTH)
+        if d > 0 { let _ok = self.state.set(PSTATE_TYPE_DEPTH, d - 1) }
+    }
+
+    pub fn enter_stmt(self) -> bool {
+        let d = self.state.index_get(PSTATE_STMT_DEPTH)
+        if d >= MAX_STMT_DEPTH {
+            self.error_at(self.pos(), "E0199", "statement nesting exceeds maximum depth")
+            return false
+        }
+        let _ok = self.state.set(PSTATE_STMT_DEPTH, d + 1)
+        return true
+    }
+
+    pub fn leave_stmt(self) -> void {
+        let d = self.state.index_get(PSTATE_STMT_DEPTH)
+        if d > 0 { let _ok = self.state.set(PSTATE_STMT_DEPTH, d - 1) }
+    }
+
+    pub fn enter_pat(self) -> bool {
+        let d = self.state.index_get(PSTATE_PAT_DEPTH)
+        if d >= MAX_PAT_DEPTH {
+            self.error_at(self.pos(), "E0199", "pattern nesting exceeds maximum depth")
+            return false
+        }
+        let _ok = self.state.set(PSTATE_PAT_DEPTH, d + 1)
+        return true
+    }
+
+    pub fn leave_pat(self) -> void {
+        let d = self.state.index_get(PSTATE_PAT_DEPTH)
+        if d > 0 { let _ok = self.state.set(PSTATE_PAT_DEPTH, d - 1) }
+    }
+}
+
+// ── Shared Operator Precedence & Synchronization Sets ─────────────────────────
+
+pub fn syntax_binary_precedence(kind: i64) -> i64 {
+    if kind == TOK_ORELSE || kind == TOK_CATCH || kind == TOK_QUESTION_QUESTION { return 1 }
+    if kind == TOK_OROR { return 2 }
+    if kind == TOK_ANDAND { return 3 }
+    if kind == TOK_EQEQ || kind == TOK_NE || kind == BYTE_LT || kind == BYTE_GT ||
+        kind == TOK_LE || kind == TOK_GE {
+        return 4
+    }
+    if kind == TOK_PIPE { return 5 }
+    if kind == BYTE_CARET { return 6 }
+    if kind == TOK_AMP { return 7 }
+    if kind == TOK_SHL || kind == TOK_SHR { return 8 }
+    if kind == TOK_PLUS || kind == TOK_MINUS || kind == TOK_CONCAT { return 9 }
+    if kind == TOK_STAR || kind == BYTE_SLASH || kind == BYTE_PERCENT { return 10 }
+    return 0
+}
+
+pub fn syntax_is_assign_op(kind: i64) -> bool {
+    return kind == TOK_EQ || kind == TOK_PLUS_EQ || kind == TOK_MINUS_EQ ||
+        kind == TOK_MUL_EQ || kind == TOK_DIV_EQ || kind == TOK_MOD_EQ ||
+        kind == TOK_AND_EQ || kind == TOK_OR_EQ || kind == TOK_XOR_EQ ||
+        kind == TOK_SHL_EQ || kind == TOK_SHR_EQ
+}
+
+pub fn syntax_is_decl_sync_kw(text: String) -> bool {
+    return str_eq(text, "fn") || str_eq(text, "struct") || str_eq(text, "enum") ||
+        str_eq(text, "trait") || str_eq(text, "impl") || str_eq(text, "pub") ||
+        str_eq(text, "const") || str_eq(text, "type") || str_eq(text, "test") ||
+        str_eq(text, "bench") || str_eq(text, "extern") || str_eq(text, "comptime") ||
+        str_eq(text, "import") || str_eq(text, "package") || str_eq(text, "let")
+}
+
+pub fn syntax_is_stmt_sync_kw(text: String) -> bool {
+    return str_eq(text, "let") || str_eq(text, "return") || str_eq(text, "while") ||
+        str_eq(text, "for") || str_eq(text, "defer") || str_eq(text, "errdefer") ||
+        str_eq(text, "break") || str_eq(text, "continue") || str_eq(text, "if") ||
+        str_eq(text, "match") || str_eq(text, "select") || str_eq(text, "with")
+}
