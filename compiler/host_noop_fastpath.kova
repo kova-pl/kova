@@ -240,6 +240,7 @@ fn hno_request_key(frontend: Option[HfcScope], plan: DriverCommandPlan, cwd: Str
     for index in 1..argc { hca_frame(mut out, unsafe { keel_argv(index) }) }
     for name in [
         "KEEL_CACHE_ACCEL", "KEEL_NO_CACHE", "KEEL_CGU_COUNT", "KEEL_CGU_CACHE", "KEEL_FRONTEND_CACHE",
+        "KEEL_VERIFY_MIDEND", "KOVA_PIR_PIPELINE", "CI",
         "KEEL_CGU_MODE",
         "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR", "KEEL_LOCAL_CACHE_DIR", "KEEL_GLOBAL_CACHE",
         "KOVA_CACHE_DIR", "KOVA_GLOBAL_CACHE_DIR", "KOVA_LOCAL_CACHE_DIR", "KOVA_GLOBAL_CACHE",
@@ -252,6 +253,7 @@ fn hno_request_key(frontend: Option[HfcScope], plan: DriverCommandPlan, cwd: Str
         "KEEL_CC", "KEEL_CXX", "KOVA_CC", "KOVA_CXX", "KEEL_MACOS_PROGRAM_MIN_VERSION", "KOVA_MACOS_PROGRAM_MIN_VERSION",
         "PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIB", "LINK", "_LINK_", "LLD_REPRODUCE",
     ] { hca_frame(mut out, unsafe { keel_env_get(name) }) }
+    hca_frame(mut out, "verified-inputs-v1")
     hca_frame(mut out, try hcc_runtime_header_abi())
     let roots = host_llvm_default_roots()
     let runtime = try lil_find_native_runtime_libs(roots, plan.opt_level > 0)
@@ -293,7 +295,7 @@ fn hno_timings(plan: DriverCommandPlan, started: i64, restored: bool) -> i64 {
 
 pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, build: fn(Option[HfcScope]) -> i64) -> i64 {
     let Some(mut scope) = frontend else { return build(None) }
-    if !hno_eligible(plan) { return build(frontend) }
+    if !hno_eligible(plan) { hfc_debug("no-op cache not entered: ineligible command or options"); return build(frontend) }
     let started = unsafe { keel_monotonic_now_ns() }
     let wall = unsafe { keel_wall_now_ns() }
     if wall <= 0 { return build(frontend) }
@@ -311,10 +313,18 @@ pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, buil
     if let Ok(fs) = BuildCacheFs.open(local) {
         let hit = hno_hit(fs, root, slot, cwd, key, scope.gc_queue)
         fs.destroy()
-        if let Ok(restored) = hit {
-            build_cas_trace("noop", root, 1, 0, key, "checkout-local stat memo")
-            return hno_timings(plan, started, restored)
+        match hit {
+            Ok(restored) => {
+                hfc_debug("no-op cache hit")
+                build_cas_trace("noop", root, 1, 0, key, "checkout-local stat memo")
+                return hno_timings(plan, started, restored)
+            },
+            Err(reason) => {
+                hfc_debug("no-op cache miss: " + reason)
+            },
         }
+    } else {
+        hfc_debug("no-op cache not entered: local cache unavailable")
     }
 
     let project = DomainVec[i64].new()

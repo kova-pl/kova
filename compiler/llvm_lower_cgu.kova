@@ -14,6 +14,7 @@ import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.text.{contains, copy_string, parse_i64}
 import compile_baseline.r1_llvm_cgu_lifecycle.{r1_with_llvm_cgu}
+import rt.atomic.{MemoryOrder, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
 
 fn lil_reset(mut backend: LilBackend) {
     for i in 0..8 { backend.timings.index_set(i, 0) }
@@ -574,6 +575,170 @@ fn lil_shard_jobs() -> i64 {
     return if requested < 1 { 1 } else if requested > 8 { 8 } else { requested }
 }
 
+struct LilDynamicQueueJob {
+    queue_addr: i64,
+    missed: DomainVec[LilShardWork],
+    nodes: DomainVec[LilKirNode],
+    parsed: LkpModule,
+    kind: u32,
+    target: LilTarget,
+    lower_us: i64 = 0,
+    codegen_us: i64 = 0,
+    error: Option[Result[DomainBytes, BytesErr]] = None,
+}
+
+@allow(W1210, reason: "Each dequeued CGU runs in its own scratch arena destroyed immediately after codegen")
+fn lil_run_dynamic_worker(address: i64) {
+    let mut job = unsafe { ptr_load[LilDynamicQueueJob](address, 0) }
+    let cursor_addr = builtin.lossy_to[usize](job.queue_addr)
+    let failed_addr = builtin.lossy_to[usize](job.queue_addr + 8)
+    let count = job.missed.len()
+    while true {
+        if atomic_load_u64(failed_addr, MemoryOrder.Acquire) != 0 { break }
+        let idx = builtin.lossy_to[i64](atomic_fetch_add_u64(cursor_addr, 1))
+        if idx >= count { break }
+        let work = job.missed.index_get(idx)
+        let arena = ArenaMgr.unbounded()
+        let status = with (mem: arena) {
+            let backend = lil_backend_create(LilRoots {}, LilHooks {})
+            defer lil_backend_destroy(backend)
+            let compiled = lil_compile_shard(backend, job.nodes, job.parsed, work, job.kind, job.target)
+            job.lower_us = job.lower_us + lil_backend_last_timing_us(backend, 1)
+            job.codegen_us = job.codegen_us + lil_backend_last_timing_us(backend, 2)
+            compiled
+        }
+        if let Err(message) = status {
+            atomic_store_u64(failed_addr, 1, MemoryOrder.Release)
+            job.error = Some(DomainBytes.owned_from_str(message))
+            arena.destroy()
+            break
+        }
+        arena.destroy()
+    }
+    unsafe { ptr_store[LilDynamicQueueJob](address, 0, job) }
+}
+
+fn lil_start_dynamic_worker(job: LilDynamicQueueJob) -> Option[LilShardWorker] {
+    let handle_offset = sizeof[LilDynamicQueueJob]()
+    let address = __alloc_state(handle_offset + sizeof[usize]())
+    if address == 0 { return None }
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| {
+        lil_run_dynamic_worker(builtin.lossy_to[i64](builtin.addr(arg)))
+    }
+    unsafe { ptr_store[LilDynamicQueueJob](address, 0, job) }
+    let started = unsafe {
+        keel_os_worker_start(ptr.from_addr[*mut usize](builtin.lossy_to[usize](address + handle_offset)),
+            entry, ptr.from_addr[*mut void](builtin.lossy_to[usize](address)))
+    }
+    if !started { lil_run_dynamic_worker(address) }
+    let thread = if started { unsafe { ptr_load[usize](address + handle_offset, 0) } } else { 0 }
+    return Some(LilShardWorker { address: address, thread: thread })
+}
+
+fn lil_compile_dynamic_queue(mut backend: LilBackend, nodes: DomainVec[LilKirNode], parsed: LkpModule,
+                             missed: DomainVec[LilShardWork], jobs: i64, kind: u32, target: LilTarget) -> Result[void, String] {
+    let count = missed.len()
+    if count == 0 { return Ok(void) }
+    if jobs <= 1 || count == 1 {
+        for work in missed {
+            try lil_compile_shard(backend, nodes, parsed, work, kind, target)
+        }
+        return Ok(void)
+    }
+    let worker_count = if count < jobs { count } else { jobs }
+    let queue_addr = __alloc_state(16)
+    if queue_addr == 0 {
+        for work in missed {
+            try lil_compile_shard(backend, nodes, parsed, work, kind, target)
+        }
+        return Ok(void)
+    }
+    defer __free_state(queue_addr)
+    atomic_store_u64(builtin.lossy_to[usize](queue_addr), 0, MemoryOrder.Release)
+    atomic_store_u64(builtin.lossy_to[usize](queue_addr + 8), 0, MemoryOrder.Release)
+    let workers = DomainVec[LilShardWorker].new()
+    defer workers.drop()
+    for _w in 0..worker_count {
+        if let Some(worker) = lil_start_dynamic_worker(LilDynamicQueueJob {
+            queue_addr: queue_addr, missed: missed, nodes: nodes, parsed: parsed, kind: kind, target: target,
+        }) {
+            workers.push(worker)
+        }
+    }
+    // Every worker allocation failed before claiming work. Compile on the
+    // caller before allowing the publisher to see any of these objects.
+    if workers.is_empty() {
+        for work in missed {
+            try lil_compile_shard(backend, nodes, parsed, work, kind, target)
+        }
+        return Ok(void)
+    }
+    let mut diagnostic = ""
+    for worker in workers {
+        if worker.thread != 0 { unsafe { keel_os_thread_join(worker.thread) } }
+        let job = unsafe { ptr_load[LilDynamicQueueJob](worker.address, 0) }
+        __free_state(worker.address)
+        backend.timings.index_set(1, backend.timings.index_get(1) + job.lower_us)
+        backend.timings.index_set(2, backend.timings.index_get(2) + job.codegen_us)
+        if let Some(error) = job.error {
+            match error {
+                Ok(copy) => {
+                    if diagnostic == "" { diagnostic = copy.to_str() catch { "cannot read CGU codegen error" } }
+                    copy.drop()
+                },
+                Err(_) => { if diagnostic == "" { diagnostic = "cannot retain CGU codegen error" } },
+            }
+        }
+    }
+    if diagnostic != "" { return Err(diagnostic) }
+    return Ok(void)
+}
+
+fn lil_link_shards_dynamic(mut backend: LilBackend, nodes: DomainVec[LilKirNode], parsed: LkpModule,
+                           shards: DomainVec[LkpShard], jobs: i64, options: LilBackendOptions, kind: u32,
+                           target: LilTarget, scratch: String, cache: LilCacheConfig,
+                           ops: Option[LilCacheServices], dwarf: bool,
+                           objects: DomainVec[String], keys: DomainVec[String]) -> Result[String, String] {
+    let all_work = DomainVec[LilShardWork].new()
+    defer all_work.drop()
+    defer {
+        if let Some(access) = ops {
+            for work in all_work { if work.lock != 0 { access.unlock(work.lock) } }
+        }
+    }
+    // Claim in exact partition order across builds to guarantee deadlock-free lock ordering.
+    for i in 0..shards.len() {
+        let shard = shards.index_get(i)
+        let object = host_path_join(scratch, "module-" + i64_text(shard.index) + ".o")
+        all_work.push(try lil_claim_shard(LilShardWork { shard: shard, options: options, object: object }, cache, ops, dwarf))
+    }
+    // Schedule only missed shards through the bounded dynamic work queue (heaviest first).
+    let missed = DomainVec[LilShardWork].new()
+    defer missed.drop()
+    for work in all_work {
+        if work.cached == "" { missed.push(work) }
+    }
+    if missed.len() > 1 {
+        missed.sort_by(|a: LilShardWork, b: LilShardWork| {
+            return a.shard.symbols.len() > b.shard.symbols.len()
+        })
+    }
+    try lil_compile_dynamic_queue(backend, nodes, parsed, missed, jobs, kind, target)
+    let mut first_miss = ""
+    // Publish and append objects/keys in exact original partition order.
+    for work in all_work {
+        let path = if work.cached != "" { work.cached } else if let Some(access) = ops {
+            try access.publish(cache.root, work.shard.key, work.object, work.options.split_dwarf_output, work.options.opt_level != 0)
+        } else { work.object }
+        if first_miss == "" && work.cached == "" { first_miss = work.shard.key }
+        let timing = if work.cached != "" { 5 } else { 6 }
+        backend.timings.index_set(timing, backend.timings.index_get(timing) + 1)
+        objects.push(path)
+        keys.push(work.shard.key)
+    }
+    return Ok(first_miss)
+}
+
 fn lil_compile_batch(mut backend: LilBackend, nodes: DomainVec[LilKirNode], parsed: LkpModule,
                      batch: DomainVec[LilShardWork], kind: u32, target: LilTarget) -> Result[void, String] {
     let workers = DomainVec[LilShardWorker].new()
@@ -680,16 +845,23 @@ fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: Stri
     backend.timings.index_set(4, shards.len())
     let ops: Option[LilCacheServices] = if cache.root != "" { services } else { None }
     let jobs = lil_shard_jobs()
-    let mut first = 0
     let mut first_miss = ""
-    while first < shards.len() {
-        let end = if shards.len() - first < jobs { shards.len() } else { first + jobs }
-        let missed = lil_link_shard_batch(backend, nodes, parsed, shards, first, end, options, kind, cgu.target,
+    if unsafe { keel_env_get("KOVA_CGU_STATIC_BATCH") } == "1" {
+        let mut first = 0
+        while first < shards.len() {
+            let end = if shards.len() - first < jobs { shards.len() } else { first + jobs }
+            let missed = lil_link_shard_batch(backend, nodes, parsed, shards, first, end, options, kind, cgu.target,
+                scratch, cache, ops, dwarf, objects, keys) catch message {
+                return lil_backend_status(3, "kir CGU codegen error: " + message)
+            }
+            if first_miss == "" { first_miss = missed }
+            first = end
+        }
+    } else {
+        first_miss = lil_link_shards_dynamic(backend, nodes, parsed, shards, jobs, options, kind, cgu.target,
             scratch, cache, ops, dwarf, objects, keys) catch message {
             return lil_backend_status(3, "kir CGU codegen error: " + message)
         }
-        if first_miss == "" { first_miss = missed }
-        first = end
     }
     if ops.is_some() && build_cas_trace_enabled() {
         let key = if manifest != "" { manifest } else { cache.fingerprint }

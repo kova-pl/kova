@@ -7,7 +7,9 @@ import pir_exclusive
 import pir_model.{PirReadPools, PirModule, PirPod, PirBorrowType, PirRows, PirError, PIR_NONE, PirSpan8}
 import pir_relations.{pir_verify_relations}
 import pir_verify_scc.{pir_symbol, pir_verify_scc, PirEffectContract, PirEffectViolation, PIR_EFFECT_SUSPEND}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.text.{parse_i64}
+import rt.atomic.{MemoryOrder, atomic_fetch_add_u64, atomic_store_u64}
 import pir_borrow.{PirBorrowNode, pir_live_borrow_at_suspend}
 import stage1.rt_suspend_contracts.{is_suspend_primitive}
 import stage1.storage.vec.{DomainVec}
@@ -375,14 +377,163 @@ pub fn pir_verify_semantics(pir: PirModule, contracts: DomainVec[PirEffectContra
     for pair in loans {
         if pair.value.len() != pair.value.index_get(0).loan_count { return Err(PirError.InvalidRecord) }
     }
-    for pod in pools.pods {
-        if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { continue }
-        let Some(arena) = ArenaMgr.try_unbounded() else { return Err(PirError.OutOfMemory) }
-        defer arena.destroy()
-        let checked = with (mem: arena) { pb_verify_function(pools, pod, types, may_suspend, loans, relays, contracts, pins) }
-        pir.record_fn_hir_watermark(arena.used())
-        if let Some(anchor) = try checked {
-            let row = pools.insts.index_get(builtin.to[i64](pod.insts_start) + anchor)
+    let suspend_indices = DomainVec[i64].new()
+    defer suspend_indices.drop()
+    for i in 0..pools.pods.len() {
+        if (pools.pods.index_get(i).effect_mask & PIR_EFFECT_SUSPEND) != 0 {
+            suspend_indices.push(i)
+        }
+    }
+    let task_count = suspend_indices.len()
+    if task_count == 0 { return Ok(None) }
+    let jobs = pb_verify_job_count()
+    if jobs <= 1 || task_count == 1 {
+        for idx in suspend_indices {
+            let pod = pools.pods.index_get(idx)
+            let Some(arena) = ArenaMgr.try_unbounded() else { return Err(PirError.OutOfMemory) }
+            defer arena.destroy()
+            let checked = with (mem: arena) { pb_verify_function(pools, pod, types, may_suspend, loans, relays, contracts, pins) }
+            pir.record_fn_hir_watermark(arena.used())
+            if let Some(anchor) = try checked {
+                let row = pools.insts.index_get(builtin.to[i64](pod.insts_start) + anchor)
+                let span: Option[PirSpan8] = if row.span_id == PIR_NONE { None }
+                    else { pools.spans.get(builtin.to[i64](pod.spans_start) + builtin.to[i64](row.span_id)) }
+                return Ok(Some(PirSemanticIssue.Borrow(PirBorrowIssue { span: span, symbol: try pir_symbol(pools, pod.symbol_id) })))
+            }
+        }
+        return Ok(None)
+    }
+    return pb_verify_suspend_pods_parallel(pir, pools, suspend_indices, types, may_suspend, loans, relays, contracts, pins, jobs)
+}
+
+extern "C" fn keel_os_worker_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
+extern "C" fn keel_os_thread_join(thread: usize) -> void
+extern "C" fn keel_env_get(name: String) -> String
+
+struct PbTaskResult {
+    status: i64 = 0, // 0=ok, 1=oom, 2=invalid, 3=borrow_issue
+    anchor: i64 = 0,
+    watermark: i64 = 0,
+}
+
+struct PbVerifyJob {
+    cursor_addr: i64,
+    results_addr: i64,
+    pools: PirReadPools,
+    suspend_indices: DomainVec[i64],
+    types: PirRows[PirBorrowType],
+    may_suspend: DomainSet[String],
+    loans: DomainMap[String, DomainVec[PirEffectContract]],
+    relays: DomainMap[String, DomainVec[PirEffectContract]],
+    contracts: DomainVec[PirEffectContract],
+    pins: DomainVec[PirEffectContract],
+}
+
+struct PbVerifyWorker {
+    address: i64,
+    thread: usize,
+}
+
+fn pb_verify_job_count() -> i64 {
+    let raw = unsafe { keel_env_get("KOVA_PIR_VERIFY_JOBS") }
+    let requested = parse_i64(raw) ?? 4
+    if requested < 1 { return 1 }
+    if requested > 8 { return 8 }
+    return requested
+}
+
+@allow(W1210, reason: "Per-function borrow verification arena retires after each pod")
+fn pb_run_verify_worker(address: i64) {
+    let job = unsafe { ptr_load[PbVerifyJob](address, 0) }
+    let count = job.suspend_indices.len()
+    let cursor_addr = builtin.lossy_to[usize](job.cursor_addr)
+    let stride = sizeof[PbTaskResult]()
+    while true {
+        let idx = builtin.lossy_to[i64](atomic_fetch_add_u64(cursor_addr, 1))
+        if idx >= count { break }
+        let pod = job.pools.pods.index_get(job.suspend_indices.index_get(idx))
+        let mut res = PbTaskResult {}
+        if let Some(arena) = ArenaMgr.try_unbounded() {
+            let checked = with (mem: arena) {
+                pb_verify_function(job.pools, pod, job.types, job.may_suspend, job.loans, job.relays, job.contracts, job.pins)
+            }
+            res.watermark = arena.used()
+            arena.destroy()
+            match checked {
+                Ok(Some(anchor)) => { res.status = 3; res.anchor = anchor },
+                Ok(None) => { res.status = 0 },
+                Err(PirError.OutOfMemory) => { res.status = 1 },
+                Err(_) => { res.status = 2 },
+            }
+        } else {
+            res.status = 1
+        }
+        unsafe { ptr_store[PbTaskResult](job.results_addr + idx * stride, 0, res) }
+    }
+}
+
+fn pb_start_verify_worker(job: PbVerifyJob) -> Option[PbVerifyWorker] {
+    let handle_offset = sizeof[PbVerifyJob]()
+    let address = __alloc_state(handle_offset + sizeof[usize]())
+    if address == 0 { return None }
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| {
+        pb_run_verify_worker(builtin.lossy_to[i64](builtin.addr(arg)))
+    }
+    unsafe { ptr_store[PbVerifyJob](address, 0, job) }
+    let started = unsafe {
+        keel_os_worker_start(ptr.from_addr[*mut usize](builtin.lossy_to[usize](address + handle_offset)),
+            entry, ptr.from_addr[*mut void](builtin.lossy_to[usize](address)))
+    }
+    if !started { pb_run_verify_worker(address) }
+    let thread = if started { unsafe { ptr_load[usize](address + handle_offset, 0) } } else { 0 }
+    return Some(PbVerifyWorker { address: address, thread: thread })
+}
+
+fn pb_verify_suspend_pods_parallel(pir: PirModule, pools: PirReadPools, suspend_indices: DomainVec[i64],
+                                   types: PirRows[PirBorrowType], may_suspend: DomainSet[String],
+                                   loans: DomainMap[String, DomainVec[PirEffectContract]],
+                                   relays: DomainMap[String, DomainVec[PirEffectContract]],
+                                   contracts: DomainVec[PirEffectContract],
+                                   pins: DomainVec[PirEffectContract],
+                                   jobs: i64) -> Result[Option[PirSemanticIssue], PirError] {
+    let count = suspend_indices.len()
+    let cursor_addr = __alloc_state(8)
+    if cursor_addr == 0 { return Err(PirError.OutOfMemory) }
+    defer __free_state(cursor_addr)
+    atomic_store_u64(builtin.lossy_to[usize](cursor_addr), 0, MemoryOrder.Release)
+
+    let stride = sizeof[PbTaskResult]()
+    let results_addr = __alloc_state(count * stride)
+    if results_addr == 0 { return Err(PirError.OutOfMemory) }
+    defer __free_state(results_addr)
+
+    let worker_count = if jobs < count { jobs } else { count }
+    let workers = DomainVec[PbVerifyWorker].with_capacity(worker_count)
+    defer workers.drop()
+    for _w in 0..worker_count {
+        if let Some(worker) = pb_start_verify_worker(PbVerifyJob {
+            cursor_addr: cursor_addr, results_addr: results_addr, pools: pools,
+            suspend_indices: suspend_indices, types: types, may_suspend: may_suspend,
+            loans: loans, relays: relays, contracts: contracts, pins: pins,
+        }) {
+            workers.push(worker)
+        }
+    }
+    // No worker record means no worker consumed the queue. Never read
+    // unwritten result slots as a successful borrow check.
+    if workers.is_empty() { return Err(PirError.OutOfMemory) }
+    for worker in workers {
+        if worker.thread != 0 { unsafe { keel_os_thread_join(worker.thread) } }
+        __free_state(worker.address)
+    }
+    for idx in 0..count {
+        let res = unsafe { ptr_load[PbTaskResult](results_addr + idx * stride, 0) }
+        if res.watermark > 0 { pir.record_fn_hir_watermark(res.watermark) }
+        if res.status == 1 { return Err(PirError.OutOfMemory) }
+        if res.status == 2 { return Err(PirError.InvalidRecord) }
+        if res.status == 3 {
+            let pod = pools.pods.index_get(suspend_indices.index_get(idx))
+            let row = pools.insts.index_get(builtin.to[i64](pod.insts_start) + res.anchor)
             let span: Option[PirSpan8] = if row.span_id == PIR_NONE { None }
                 else { pools.spans.get(builtin.to[i64](pod.spans_start) + builtin.to[i64](row.span_id)) }
             return Ok(Some(PirSemanticIssue.Borrow(PirBorrowIssue { span: span, symbol: try pir_symbol(pools, pod.symbol_id) })))

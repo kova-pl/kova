@@ -34,7 +34,51 @@ def replies(data):
     return result
 
 
+def check_new_import(kova):
+    """A previously unresolved import can appear without an overlay edit."""
+    import threading
+
+    with tempfile.TemporaryDirectory(prefix="kova-lsp-import-") as directory:
+        root = Path(directory).resolve()
+        path = root / "main.kova"
+        source = "import leaf.{value}\nfn main() -> i64 { return value() }\n"
+        path.write_text(source)
+        doc = {"uri": path.as_uri()}
+        with subprocess.Popen([str(kova), "lsp"], cwd=root, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE) as server:
+            timer = threading.Timer(30, server.kill)
+            timer.start()
+            try:
+                def request(messages):
+                    server.stdin.write(b"".join(messages))
+                    server.stdin.flush()
+                    header = server.stdout.readline()
+                    assert header.startswith(b"Content-Length: "), header
+                    assert server.stdout.readline() == b"\r\n"
+                    return json.loads(server.stdout.read(int(header.split(b":")[1])))
+
+                request([frame("initialize", {}, 1)])
+                before = request([frame("initialized", {}), frame("textDocument/didOpen", {
+                    "textDocument": {**doc, "version": 1, "languageId": "kova", "text": source},
+                })])
+                assert any(d["code"] == "E0151" for d in before["params"]["diagnostics"]), before
+                leaf = root / "leaf.kova"
+                leaf.write_text("package leaf\npub fn value() -> i64 { return 42 }\n")
+                after = request([frame("textDocument/definition", {
+                    "textDocument": doc, "position": {"line": 1, "character": 27},
+                }, 2)])
+                assert after["result"] and after["result"]["uri"] == leaf.as_uri(), after
+                request([frame("shutdown", request_id=3)])
+                server.communicate(frame("exit"), timeout=10)
+                assert server.returncode == 0
+            finally:
+                timer.cancel()
+                if server.poll() is None:
+                    server.kill()
+
+
 def run(kova, versions=8):
+    check_new_import(kova)
     with tempfile.TemporaryDirectory(prefix="kova-lsp-snapshot-") as directory:
         path = Path(directory) / "unsaved file.kova"
         document = {"uri": path.as_uri()}

@@ -55,7 +55,8 @@ class IncrementalNative(unittest.TestCase):
         )
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         timings = json.loads(run.stdout.splitlines()[-1])
-        self.assertTrue(timings["kir_materialization_skipped"], timings)
+        if not timings.get("noop_fastpath"):
+            self.assertTrue(timings["kir_materialization_skipped"], timings)
         if misses is not None:
             self.assertEqual(timings["cgu_total"], 3, timings)
             self.assertEqual(timings["cgu_misses"], misses, timings)
@@ -80,6 +81,59 @@ class IncrementalNative(unittest.TestCase):
         warm = diagnostics(self.env)
         self.assertEqual(warm, diagnostics(dict(self.env, KEEL_NO_CACHE="1")))
         return warm
+
+    def test_verified_noop_with_in_tree_cache_roots(self):
+        path = self.project("nested")
+        # Use arbitrary non-reserved names, as in the M12 perf harness.
+        env = dict(KEEL_NOOP_FASTPATH="1", KEEL_LOCAL_CACHE_DIR=str(path / "local"),
+                   KEEL_GLOBAL_CACHE_DIR=str(path / "global"), KOVA_KPIR_TRACE="0")
+        self.native(path, 41, 3, **env)
+        warm = self.native(path, 41, **env)
+        self.assertTrue(warm.get("noop_fastpath"), warm)
+        (path / "src/provider.kova").write_text(VALUE.replace("41", "39"))
+        self.native(path, 39, 1, **env)
+
+    def test_verified_noop_tracks_loaded_extension_sources(self):
+        extensions = self.root / "x"
+        extensions.mkdir()
+        unused = extensions / "unused.kova"
+        unused.write_text(VALUE)
+        leaf = extensions / "leaf.kova"
+        leaf.write_text("package leaf\npub fn leaf_value() -> i64 { return 42 }\n")
+        path = self.project("distribution", provider=(
+            "package provider\nimport x.leaf.{leaf_value}\npub fn value() -> i64 { return leaf_value() }\n"
+        ))
+        env = dict(KEEL_NOOP_FASTPATH="1", KOVA_KPIR_TRACE="0", KEEL_LOCAL_CACHE_DIR=str(path / "local"))
+        self.native(path, 42, **env)
+        unused.write_text(VALUE.replace("41", "40"))
+        self.assertTrue(self.native(path, 42, **env).get("noop_fastpath"))
+        leaf.write_text(leaf.read_text().replace("42", "43"))
+        self.assertFalse(self.native(path, 43, **env).get("noop_fastpath"))
+        self.assertTrue(self.native(path, 43, **env).get("noop_fastpath"))
+
+    def test_dynamic_workers_publish_only_completed_objects(self):
+        path = self.project("workers")
+        self.native(path, 41, 3, KEEL_CGU_JOBS="4")
+        self.native(path, 41, 0, KEEL_CGU_JOBS="1")
+        (path / "src/provider.kova").write_text(VALUE.replace("41", "40"))
+        self.native(path, 40, 1, KEEL_CGU_JOBS="4")
+
+    def test_parallel_borrow_check_reports_same_recursive_violation(self):
+        from test_pir_scc_e0912_and_sema_json import BORROW_SOURCE
+
+        source = self.root / "recursive.kova"
+        source.write_text(BORROW_SOURCE)
+        errors = []
+        for jobs in ("1", "4"):
+            run = subprocess.run(
+                [KOVA, "check", source, "--format=json"], cwd=self.root,
+                env=dict(self.env, KEEL_NO_CACHE="1", KOVA_PIR_VERIFY_JOBS=jobs),
+                text=True, capture_output=True, timeout=120,
+            )
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("E0912", run.stdout + run.stderr)
+            errors.append(run.stdout + run.stderr)
+        self.assertEqual(*errors)
 
     def test_private_edit_can_resolve_language_import_against_cached_definition(self):
         body = READER.replace("return value()", "return value() + 0")

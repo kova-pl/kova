@@ -369,9 +369,9 @@ def main():
             "    let scratch = ArenaMgr.unbounded()\n"
             "    defer scratch.destroy()\n"
             "    return with (mem: scratch) {\n"
-            "        scratch.evacuate(bmeta_shared_body_digest_impl(input_scope, index, root))\n"
+            "        scratch.evacuate(bmeta_merge_root_digest(input_scope, root, root_digest, deps))\n"
             "    }",
-            "    return bmeta_shared_body_digest_impl(input_scope, index, root)",
+            "    return bmeta_merge_root_digest(input_scope, root, root_digest, deps)",
         ), encoding="utf-8")
         # As with the digest above, Stage-0 misattributes the evacuated result.
         # Parse into the declaration arena when building with the portable seed.

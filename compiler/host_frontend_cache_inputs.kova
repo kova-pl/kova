@@ -135,6 +135,10 @@ const HFC_BMETA_LIMIT: i64 = 67108864
 struct HfcFile { id: String, path: String, digest: String, }
 struct HfcDirEntry { name: String, kind: i64, }
 struct HfcInputs {
+    pir_snapshot: bool = false,
+    deferred_sources: DomainMap[String, HnoFile],
+    local_artifacts: String = "",
+    global_artifacts: String = "",
     capture: Option[HnoCapture],
     files: DomainVec[HfcFile],
     dependencies: DomainVec[HfcFile],
@@ -522,11 +526,26 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
         let link = item.kind == 10 || child != target
         let dir = item.kind == 4 || ((item.kind == 10 || item.kind == 2) && hfc_is_directory(target))
         if dir {
+            // Custom caches can be inside the project. Their own writes are
+            // not source changes. A loaded file outside the discovered set
+            // still prevents publication in host_frontend_note_loaded.
+            if !bundled && (target == inputs.local_artifacts || target == inputs.global_artifacts) { continue }
             if bundled && !hfc_import_identifier(name) { continue }
             if !bundled && (name == ".git" || name == ".kova-cache" || name == "kova-out") { continue }
         } else {
             if !hfc_source_name(name, bundled) { continue }
             if item.kind != 8 && !hfc_is_file(target) { continue }
+        }
+        // The PIR action has no frontend entry to key. Record the search
+        // space here, then fingerprint ordinary SDK sources on actual load.
+        // Keep symlinks, metadata companions and frozen std bundles eager.
+        if inputs.pir_snapshot && bundled && frozen.is_none() && !aliased &&
+            !link && item.kind == 8 && hfc_source_text_name(name) {
+            let Some(active) = capture else { return Err("missing no-op capture") }
+            let file = try hno_observe_file(active, target)
+            let _ = inputs.deferred_sources.get_or_insert(target, file)
+            hfc_record_path(inputs, target, namespace + id)
+            continue
         }
         if let Some(active) = capture { hno_discover_entry(active, child, target, !dir) }
         let through_link = link || aliased
@@ -683,7 +702,14 @@ fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root
     try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, mappings, None)
     if inputs.files.len() == 0 { return Err("frontend project has no source files") }
     inputs.files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
-    if std_root != "" { try hfc_read_std(inputs, fs, std_root, cache_root, ancestors, mappings) }
+    if std_root != "" {
+        if inputs.pir_snapshot {
+            // No KIR cache entry consumes a frozen std bundle in this mode.
+            try hfc_walk(inputs, std_root, std_root, "", "@std/", true, false, ancestors, mappings, None)
+        } else {
+            try hfc_read_std(inputs, fs, std_root, cache_root, ancestors, mappings)
+        }
+    }
 
     let roots = DomainVec[String].new()
     defer roots.drop()
@@ -810,9 +836,8 @@ fn hno_racy(capture: HnoCapture, stamp: InputFileStamp) -> bool {
     return stamp.mtime_ns >= capture.racy_after || stamp.ctime_ns >= capture.racy_after
 }
 
-fn hno_track_file(capture: HnoCapture, path: String) -> Result[void, String] {
+fn hno_observe_file(capture: HnoCapture, path: String) -> Result[HnoFile, String] {
     if !hno_path_valid(path) { return Err("unrepresentable input path") }
-    if capture.files.contains(path) { return Ok(void) }
     let stamp = try hca_file_stamp(path)
     let file = if hno_racy(capture, stamp) {
         let checked = try hno_file(path, stamp, "")
@@ -821,6 +846,12 @@ fn hno_track_file(capture: HnoCapture, path: String) -> Result[void, String] {
     } else {
         HnoFile { path: path, stamp: stamp, sha256: "" }
     }
+    return Ok(file)
+}
+
+fn hno_track_file(capture: HnoCapture, path: String) -> Result[void, String] {
+    if capture.files.contains(path) { return Ok(void) }
+    let file = try hno_observe_file(capture, path)
     let _ = capture.files.insert(path, file)
     return Ok(void)
 }

@@ -47,7 +47,10 @@ def test_stages_legacy_atomic_source_layout(tmp_path):
     assert "Bytes.owned_with_capacity(" in (staged / "compiler/kova_s1_codegen.kova").read_text()
     assert "defer lines.destroy()" in (staged / "compiler/driver_doc_render.kova").read_text()
     assert "__format_buffer.drop()" in (staged / "compiler/hir_derive.kova").read_text()
-    assert "scratch.evacuate(bmeta_shared_body_digest_impl" not in (staged / "compiler/bmeta_emit.kova").read_text()
+    digest = (staged / "compiler/bmeta_emit.kova").read_text()
+    assert "scratch.evacuate(bmeta_merge_root_digest" not in digest
+    assert "return bmeta_merge_root_digest(input_scope, root, root_digest, deps)" in digest
+    assert "scratch.evacuate(bmeta_merge_root_digest" in (root / "compiler/bmeta_emit.kova").read_text()
     core_atomic = (staged / "core/atomic.kova").read_text(encoding="utf-8")
     assert "package core.atomic" in core_atomic
     for layout in ("runtime", "rt"):
