@@ -85,9 +85,23 @@ uint32_t keel_rt_host_euid(void);
 int keel_rt_host_socket_error(void);
 int keel_rt_host_accept_retry(int error);
 int keel_rt_host_unix_connect(const char *path, uint64_t deadline);
+int keel_rt_host_unix_listen(const char *path);
+int keel_rt_host_unix_accept(int listen_fd, int64_t timeout_ms);
 int keel_rt_host_unix_transfer(int fd, void *data, int64_t length, int writing, uint64_t deadline);
 int keel_rt_host_socket_pair(int32_t fds[2]);
 int keel_rt_host_close(int fd);
+
+int64_t keel_rt_host_get_pid(void);
+int keel_rt_host_chdir(const char *path);
+void keel_rt_host_set_args(int32_t argc, uintptr_t argv);
+int64_t keel_rt_host_spawn_daemon(const char *path, uintptr_t argv, uintptr_t envp);
+void keel_rt_host_sleep_ms(int64_t ms);
+void keel_rt_host_daemon_install_signals(void);
+int keel_rt_host_daemon_stop_requested(void);
+void keel_rt_host_daemon_set_in_server(int active);
+int keel_rt_host_daemon_in_server(void);
+int keel_rt_host_stdio_capture_begin(int32_t state[4]);
+int keel_rt_host_stdio_capture_end(int32_t state[4], int64_t sizes[2]);
 
 int keel_rt_host_audit_open(int directory, const char *name);
 int keel_rt_host_audit_write(const char *path, const char *record, int64_t length);
