@@ -366,7 +366,7 @@ fn lil_construct_producer_module(cgu: LilCgu, records: DomainVec[String]) -> Res
 
 fn lil_build_object_module(backend: LilBackend, cgu: LilCgu, opt: i64,
                            lower: fn(DomainVec[String]) -> Result[void, String]) -> Result[bool, String] {
-    let records = DomainVec[String].new()
+    let records = DomainVec[String].with_capacity(2048)
     defer records.drop()
     try lower(records)
     let start = lil_now()
@@ -480,12 +480,13 @@ fn lil_auto_cgus(parsed: LkpModule, release: bool) -> i64 {
 
 fn lil_lower_shard(backend: LilBackend, selection: LilShardSelection, nodes: DomainVec[LilKirNode],
                    parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
-                   lower_coroutines: bool, records: DomainVec[String]) -> Result[void, String] {
+                   lower_coroutines: bool, records: DomainVec[String],
+                   shared_index: Option[LilModuleIndex]) -> Result[void, String] {
     let start = lil_now()
     defer lil_tick(backend, 1, start)
     let lowering = lil_lower_options(options, target, selection.defines_vtables && (kind == 1 || kind == 3))
     let lower: fn() -> Result[void, String] = || {
-        let _ll = try lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2, Some(records))
+        let _ll = try lil_run_lower_indexed(nodes, lowering, Some(parsed), Some(selection), kind == 2, Some(records), shared_index)
         return Ok(void)
     }
     if lower_coroutines { return lil_lower_records(parsed, lowering, records, lower) }
@@ -494,7 +495,8 @@ fn lil_lower_shard(backend: LilBackend, selection: LilShardSelection, nodes: Dom
 
 fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: DomainVec[LilKirNode],
                    parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
-                   object: String, lower_coroutines: bool, input_id: String) -> Result[void, String] {
+                   object: String, lower_coroutines: bool, input_id: String,
+                   shared_index: Option[LilModuleIndex]) -> Result[void, String] {
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
     return r1_with_llvm_cgu(
@@ -504,7 +506,7 @@ fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Dom
             let mut cgu = opened
             cgu.input_id = input_id
             return lil_emit_object(backend, cgu, options, object, storage, |records: DomainVec[String]| {
-                return lil_lower_shard(backend, selection, nodes, parsed, options, kind, target, lower_coroutines, records)
+                return lil_lower_shard(backend, selection, nodes, parsed, options, kind, target, lower_coroutines, records, shared_index)
             })
         })
 }
@@ -541,9 +543,9 @@ fn lil_claim_shard(work: LilShardWork, cache: LilCacheConfig, ops: Option[LilCac
 }
 
 fn lil_compile_shard(backend: LilBackend, nodes: DomainVec[LilKirNode], parsed: LkpModule, work: LilShardWork,
-                     kind: u32, target: LilTarget) -> Result[void, String] {
+                     kind: u32, target: LilTarget, shared_index: Option[LilModuleIndex]) -> Result[void, String] {
     let shard = work.shard
-    let definitions = DomainMap[String, bool].new()
+    let definitions = DomainMap[String, bool].with_capacity(shard.symbols.len())
     defer definitions.drop()
     for symbol in shard.symbols {
         if !symbol.declaration {
@@ -552,13 +554,14 @@ fn lil_compile_shard(backend: LilBackend, nodes: DomainVec[LilKirNode], parsed: 
     }
     return lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
         nodes, parsed, work.options, kind, target, work.object, shard.lower_coroutines,
-        i64_text(shard.index) + "/" + i64_text(shard.count))
+        i64_text(shard.index) + "/" + i64_text(shard.count), shared_index)
 }
 
 fn lil_shard_jobs() -> i64 {
     // Keep the pool bounded by both machine capacity (up to 16) and actual misses.
     // Explicit overrides still allow reproducible single-worker builds.
-    let configured = unsafe { keel_env_get("KEEL_CGU_JOBS") }
+    let mut configured = unsafe { keel_env_get("KEEL_CGU_JOBS") }
+    if configured == "" { configured = unsafe { keel_env_get("KEEL_CGU_WORKERS") } }
     let requested = if configured == "" || configured == "auto" {
         let cpus = unsafe { keel_rt_host_cpu_count() }
         if cpus > 0 { cpus } else { 2 }
@@ -649,6 +652,7 @@ struct LilShardJob {
     parsed: LkpModule,
     kind: u32,
     target: LilTarget,
+    shared_index: Option[LilModuleIndex] = None,
     lower_us: i64 = 0,
     codegen_us: i64 = 0,
     completed: i64 = 0,
@@ -674,7 +678,7 @@ fn lil_run_shards(arg: *mut void) {
         let status = with (mem: arena) {
             let backend = lil_backend_create(LilRoots {}, LilHooks {})
             defer lil_backend_destroy(backend)
-            let compiled = lil_compile_shard(backend, job.nodes, job.parsed, work, job.kind, job.target)
+            let compiled = lil_compile_shard(backend, job.nodes, job.parsed, work, job.kind, job.target, job.shared_index)
             job.lower_us += lil_backend_last_timing_us(backend, 1)
             job.codegen_us += lil_backend_last_timing_us(backend, 2)
             compiled
@@ -697,6 +701,10 @@ fn lil_compile_misses(mut backend: LilBackend, nodes: DomainVec[LilKirNode], par
                       missed: DomainVec[LilShardWork], jobs: i64, kind: u32, target: LilTarget) -> Result[void, String] {
     let count = missed.len()
     if count == 0 { return Ok(void) }
+    let index_start = lil_now()
+    let shared_index = try lil_build_module_index(nodes, parsed, target, kind == 2)
+    defer lil_free_module_index(shared_index)
+    lil_tick(backend, 1, index_start)
     let workers = if count < jobs { count } else { jobs }
     let stride = sizeof[LilShardJob]()
     let mut allocator = SystemAllocator.create()
@@ -705,7 +713,10 @@ fn lil_compile_misses(mut backend: LilBackend, nodes: DomainVec[LilKirNode], par
     defer { if rows != 0 { allocator.free(rows, layout) } }
     let mut dispatched = false
     if rows != 0 {
-        let job = LilShardJob { missed: missed, nodes: nodes, parsed: parsed, kind: kind, target: target }
+        let job = LilShardJob {
+            missed: missed, nodes: nodes, parsed: parsed, kind: kind, target: target,
+            shared_index: Some(shared_index),
+        }
         for i in 0..workers { unsafe { ptr_store[LilShardJob](rows + i * stride, 0, job) } }
         let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| { lil_run_shards(arg) }
         let run = native_workers()
@@ -713,7 +724,7 @@ fn lil_compile_misses(mut backend: LilBackend, nodes: DomainVec[LilKirNode], par
     }
     if !dispatched {
         // The scope only declines work before the first ticket is claimed.
-        for work in missed { try lil_compile_shard(backend, nodes, parsed, work, kind, target) }
+        for work in missed { try lil_compile_shard(backend, nodes, parsed, work, kind, target, Some(shared_index)) }
         return Ok(void)
     }
     // All earlier tickets have drained. Choose the earliest scheduled failure
@@ -907,8 +918,9 @@ fn lil_link_shards_dynamic(mut backend: LilBackend, nodes: DomainVec[LilKirNode]
         lil_precheck_lookups(shards, cache.root, access, dwarf, jobs, prechecked_paths)
     } else { false }
     let mut vtable_weight = 0
+    let vt_per_entry = if options.opt_level == 0 { 4 } else { 1 }
     for global in parsed.globals {
-        if global.kind == "VTABLE" { vtable_weight += 1 }
+        if global.kind == "VTABLE" { vtable_weight += vt_per_entry }
     }
     // Claim in exact partition order across builds to guarantee deadlock-free lock ordering.
     for i in 0..shards.len() {

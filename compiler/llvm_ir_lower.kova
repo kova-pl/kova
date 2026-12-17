@@ -68,47 +68,77 @@ pub struct LilKirNode {
 
 fn lil_run_lower(nodes: DomainVec[LilKirNode], options: LilLowerOptions, parsed: Option[LkpModule],
                  shard: Option[LilShardSelection], shared: bool, records: Option[DomainVec[String]]) -> Result[String, String] {
+    return lil_run_lower_indexed(nodes, options, parsed, shard, shared, records, None)
+}
+
+fn lil_run_lower_indexed(nodes: DomainVec[LilKirNode], options: LilLowerOptions, parsed: Option[LkpModule],
+                         shard: Option[LilShardSelection], shared: bool, records: Option[DomainVec[String]],
+                         shared_index: Option[LilModuleIndex]) -> Result[String, String] {
     if options.target.kind != lil_target_kind(options.target.triple) ||
        options.target.triple == "" || options.target.data_layout == "" {
         return Err("LLVM lowering requires a resolved target triple and data layout")
     }
     let sequence = DomainVec[i64].new()
-    let symbols = DomainMap[String, LilFunction].new()
-    let types = DomainMap[String, LilType].new()
     let declarations = DomainMap[String, String].new()
     let literals = DomainMap[String, String].new()
     let files = DomainMap[String, i64].new()
-    let field_alignments = DomainMap[String, i64].new()
     let source_files = DomainMap[String, i64].new()
-    let private_traits = DomainMap[String, bool].new()
-    let trait_tables = DomainMap[String, i64].new()
-    let vtables = DomainMap[String, String].new()
-    let context_ids = DomainMap[String, String].new()
     let stack_slots = DomainMap[String, bool].new()
+    let emitted_types = DomainMap[String, bool].new()
+    let layout_cache = DomainMap[String, LilLayout].new()
     let memory_metadata = DomainVec[i64].new()
+    let owned_tables = shared_index.is_none()
+    let symbols = if let Some(idx) = shared_index { idx.symbols } else { DomainMap[String, LilFunction].new() }
+    let types = if let Some(idx) = shared_index { idx.types } else { DomainMap[String, LilType].new() }
+    let field_alignments = if let Some(idx) = shared_index { idx.field_alignments } else { DomainMap[String, i64].new() }
+    let private_traits = if let Some(idx) = shared_index { idx.private_traits } else { DomainMap[String, bool].new() }
+    let trait_tables = if let Some(idx) = shared_index { idx.trait_tables } else { DomainMap[String, i64].new() }
+    let vtables = if let Some(idx) = shared_index { idx.vtables } else { DomainMap[String, String].new() }
+    let context_ids = if let Some(idx) = shared_index { idx.context_ids } else { DomainMap[String, String].new() }
+    let scalar_aligns = if let Some(idx) = shared_index { idx.scalar_aligns } else { lil_build_scalar_aligns(options.target.data_layout) }
     let globals = buf_new()
     let functions = buf_new()
     let metadata = buf_new()
     let emit_scratch = DomainVec[i64].new()
     emit_scratch.push(buf_new())
     emit_scratch.push(buf_new())
+    emit_scratch.push(buf_new())
+    let fn_state = DomainVec[i64].new()
+    let fn_locals = DomainVec[LilBinding].new()
+    let fn_loops = DomainVec[LilLoop].new()
+    let fn_cleanups = DomainVec[LilCleanup].new()
+    let fn_arrays = DomainVec[LilArraySlot].new()
+    let fn_scratch = DomainVec[String].new()
     defer {
         for buffer in emit_scratch { unsafe { keel_buf_free(buffer) } }
         emit_scratch.drop()
+        fn_state.drop()
+        fn_locals.drop()
+        fn_loops.drop()
+        fn_cleanups.drop()
+        fn_arrays.drop()
+        fn_scratch.drop()
     }
-    defer symbols.drop()
-    defer types.drop()
+    defer {
+        if owned_tables {
+            symbols.drop()
+            types.drop()
+            field_alignments.drop()
+            private_traits.drop()
+            trait_tables.drop()
+            vtables.drop()
+            context_ids.drop()
+            scalar_aligns.drop()
+        }
+    }
     defer declarations.drop()
     defer literals.drop()
     defer sequence.drop()
     defer files.drop()
-    defer field_alignments.drop()
     defer source_files.drop()
-    defer private_traits.drop()
-    defer trait_tables.drop()
-    defer vtables.drop()
-    defer context_ids.drop()
     defer stack_slots.drop()
+    defer emitted_types.drop()
+    defer layout_cache.drop()
     defer memory_metadata.drop()
     defer { unsafe { keel_buf_free(globals); keel_buf_free(functions); keel_buf_free(metadata) } }
     let coro_abi_required = if let Some(module) = parsed {
@@ -126,15 +156,21 @@ fn lil_run_lower(nodes: DomainVec[LilKirNode], options: LilLowerOptions, parsed:
         shard: shard, shared: shared, coro_abi_required: coro_abi_required,
         cleanup_push_compat: if let Some(module) = parsed { module.cleanup_push_compat } else { false },
         package_name: if let Some(module) = parsed { host_path_basename(module.package_name) } else { "keel_module" },
-        private_traits: private_traits, trait_tables: trait_tables }
+        private_traits: private_traits, trait_tables: trait_tables,
+        scalar_aligns: scalar_aligns, emitted_types: emitted_types, layout_cache: layout_cache,
+        fn_state: fn_state, fn_locals: fn_locals, fn_loops: fn_loops,
+        fn_cleanups: fn_cleanups, fn_arrays: fn_arrays, fn_scratch: fn_scratch,
+        shared_index: shared_index }
     sequence.push(0)
-    match parsed {
-        Some(module) => {
-            for global in module.globals {
-                if global.kind == "CTX_SLOT" { context_ids.insert(global.name, fmt_u64(global.context_id)) }
-            }
-        },
-        None => {},
+    if owned_tables {
+        match parsed {
+            Some(module) => {
+                for global in module.globals {
+                    if global.kind == "CTX_SLOT" { context_ids.insert(global.name, fmt_u64(global.context_id)) }
+                }
+            },
+            None => {},
+        }
     }
     try lil_emit_module(m)
     if let Some(module) = parsed { try lil_type_metadata(m, module) }

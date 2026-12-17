@@ -2,9 +2,11 @@
 package kova_stage1
 
 import runtime_abi
+import host_directory
 import llvm_kir_parse
 import target_abi
 import std.crypto.{blake3_hex}
+import std.fmt.{fmt_u64}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 import std.text.{contains, ends_with}
@@ -48,18 +50,21 @@ fn lil_scalar_places(m: LilLowerer, f: LilFunction) -> Result[bool, String] {
 }
 
 fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, String] {
-    let arguments = DomainVec[String].new()
-    defer arguments.drop()
+    let mut emit_scratch = m.emit_scratch
+    let sig_buf = s1_emit_reuse_native(emit_scratch.index_get(2), 16384)
+    emit_scratch.index_set(2, sig_buf)
+    let mut total_args = 0
     if f.dps_sret {
-        arguments.push(try lil_dps_sret_attr(m, f.ty, names))
+        buf_push_str(sig_buf, try lil_dps_sret_attr(m, f.ty, names))
+        total_args += 1
     }
     let exclusive = !contains(f.symbol, ".$mut") || (try lil_scalar_places(m, f))
-    let hidden_arguments = arguments.len()
+    let hidden_arguments = total_args
     let mut at = lil_arg(m, f.header, 2)
     while at >= 0 && at < lil_next(m, f.header) {
         if lil_text(m, at) == "[" || lil_text(m, at) == "]" { at += 1; continue }
         let param = try lil_parameter(m, at, f.imported)
-        let index = arguments.len() - hidden_arguments
+        let index = total_args - hidden_arguments
         let is_mut_self_ptr = index == 0 && f.borrowed
         let ty = if is_mut_self_ptr {
             if exclusive { mvs_borrowed_mut_self_llvm_ty(lil_alignment(m, param.ty)) } else { "ptr nonnull nocapture" }
@@ -74,11 +79,19 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, S
         }
             else if is_mut_self_ptr { "" }
             else { mvs_ref_param_llvm_attrs(param.ty, f.attrs) }
-        let name = if names { " %" + lil_quote(param.name + "." + i64_text(index)) } else { "" }
-        arguments.push(ty + ref_attrs + name)
+        if total_args > 0 { buf_push_str(sig_buf, ", ") }
+        buf_push_str(sig_buf, ty)
+        if ref_attrs != "" { buf_push_str(sig_buf, ref_attrs) }
+        if names {
+            buf_push_str(sig_buf, " %")
+            buf_push_str(sig_buf, lil_quote(param.name + "." + i64_text(index)))
+        }
+        total_args += 1
         at = param.next
     }
-    return Ok(lil_join(arguments, ", "))
+    if total_args == 0 { return Ok("") }
+    let address = unsafe { keel_buf_take_text_value(sig_buf) }
+    return Ok(unsafe { ptr_load[String](address, 0) })
 }
 
 fn lil_compact_signature(m: LilLowerer, ty: String) -> Result[String, String] {
@@ -225,6 +238,7 @@ fn lil_register(m: LilLowerer) -> Result[void, String] {
     defer attributes.drop()
     let mut at = 0
     let mut function_open = false
+    let mut open_fn_name = ""
     while at < m.nodes.len() {
         let key = lil_head(m, at)
         if key == "ATTR" { attributes.push(at) }
@@ -248,16 +262,24 @@ fn lil_register(m: LilLowerer) -> Result[void, String] {
                 }
             }
             let ty = try lil_type_arg(m, at, 1)
-            let end = if key == "FN" { try lil_seek(m, lil_next(m, at), m.nodes.len(), "ENDFN", false) } else { -1 }
             let host_entry = if key == "FN" { try lil_host_text_entry(m, at, name, ty) } else { "" }
             let symbol = if key == "EXT" { name } else { "keel_fn_" + name + if host_entry == "" { "" } else { ".value" } }
             m.symbols.insert(name, LilFunction { symbol: symbol,
-                ty: ty, header: at, stop: end, foreign: key == "EXT", imported: key == "IMPORT",
+                ty: ty, header: at, stop: -1, foreign: key == "EXT", imported: key == "IMPORT",
                 export_name: "", host_entry: host_entry, borrowed: false, attrs: "" })
-            function_open = key == "FN"
+            if key == "FN" {
+                function_open = true
+                open_fn_name = name
+            }
         } else if key == "ENDFN" {
             if !function_open { return Err("unexpected ENDFN") }
+            if let Some(open_fn) = m.symbols.get(open_fn_name) {
+                let mut updated = open_fn
+                updated.stop = at
+                m.symbols.insert(open_fn_name, updated)
+            }
             function_open = false
+            open_fn_name = ""
         } else if !function_open {
             if key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" {
                 let name = try lil_word(m, at, 0)
@@ -284,9 +306,234 @@ fn lil_register(m: LilLowerer) -> Result[void, String] {
         }
         at = lil_next(m, at)
     }
+    if function_open { return Err("missing ENDFN") }
     for attr in attributes { try lil_register_attribute(m, attr) }
     try lil_register_compact_results(m)
     return Ok(void)
+}
+
+fn lil_build_module_index(nodes: DomainVec[LilKirNode], parsed: LkpModule, target: LilTarget,
+                          shared: bool) -> Result[LilModuleIndex, String] {
+    let symbols = DomainMap[String, LilFunction].with_capacity(parsed.functions.len() + 16)
+    let types = DomainMap[String, LilType].with_capacity(parsed.types.len() + 16)
+    let vtables = DomainMap[String, String].new()
+    let vtable_entries = DomainMap[String, i64].new()
+    let field_alignments = DomainMap[String, i64].new()
+    let context_ids = DomainMap[String, String].new()
+    let private_traits = DomainMap[String, bool].new()
+    let trait_tables = DomainMap[String, i64].new()
+    let scalar_aligns = lil_build_scalar_aligns(target.data_layout)
+    let file_entries = DomainVec[LilFileEntry].new()
+    let type_decls = DomainVec[String].new()
+    let vtable_nodes = DomainVec[i64].new()
+    let decl_locs = DomainVec[LilDeclLocation].with_capacity(parsed.functions.len() + 16)
+    for global in parsed.globals {
+        if global.kind == "CTX_SLOT" { context_ids.insert(global.name, fmt_u64(global.context_id)) }
+    }
+    let dummy_defs = DomainMap[String, bool].new()
+    let declarations = DomainMap[String, String].new()
+    let literals = DomainMap[String, String].new()
+    let files = DomainMap[String, i64].new()
+    let source_files = DomainMap[String, i64].new()
+    let stack_slots = DomainMap[String, bool].new()
+    let emitted_types = DomainMap[String, bool].new()
+    let layout_cache = DomainMap[String, LilLayout].new()
+    let emit_scratch = DomainVec[i64].new()
+    let sequence = DomainVec[i64].new()
+    let memory_metadata = DomainVec[i64].new()
+    let fn_state = DomainVec[i64].new()
+    let fn_locals = DomainVec[LilBinding].new()
+    let fn_loops = DomainVec[LilLoop].new()
+    let fn_cleanups = DomainVec[LilCleanup].new()
+    let fn_arrays = DomainVec[LilArraySlot].new()
+    let fn_scratch = DomainVec[String].new()
+    defer {
+        dummy_defs.drop()
+        declarations.drop()
+        literals.drop()
+        files.drop()
+        source_files.drop()
+        stack_slots.drop()
+        emitted_types.drop()
+        layout_cache.drop()
+        emit_scratch.drop()
+        sequence.drop()
+        memory_metadata.drop()
+        fn_state.drop()
+        fn_locals.drop()
+        fn_loops.drop()
+        fn_cleanups.drop()
+        fn_arrays.drop()
+        fn_scratch.drop()
+    }
+    let dummy_options = LilLowerOptions {
+        target: target, entry: false, line_tables: false, optimized: false, split_dwarf_name: "",
+    }
+    let m = LilLowerer {
+        options: dummy_options, nodes: nodes, symbols: symbols, types: types,
+        declarations: declarations, literals: literals, globals: 0, functions: 0, metadata: 0,
+        emit_scratch: emit_scratch, sequence: sequence, files: files,
+        vtables: vtables, context_ids: context_ids, stack_slots: stack_slots,
+        memory_metadata: memory_metadata, field_alignments: field_alignments,
+        source_files: source_files,
+        shard: Some(LilShardSelection { definitions: dummy_defs, defines_vtables: false }),
+        shared: shared, coro_abi_required: false,
+        cleanup_push_compat: parsed.cleanup_push_compat,
+        package_name: host_path_basename(parsed.package_name),
+        private_traits: private_traits, trait_tables: trait_tables,
+        scalar_aligns: scalar_aligns, emitted_types: emitted_types, layout_cache: layout_cache,
+        fn_state: fn_state, fn_locals: fn_locals, fn_loops: fn_loops,
+        fn_cleanups: fn_cleanups, fn_arrays: fn_arrays, fn_scratch: fn_scratch,
+    }
+    let mut header = 0
+    while header < nodes.len() && str_starts_with(lil_head(m, header), "@") { header = lil_next(m, header) }
+    if header >= nodes.len() || lil_head(m, header) != "KIR" || (try lil_word(m, header, 0)) != "2" {
+        let idx = LilModuleIndex {
+            symbols: symbols, types: types, vtables: vtables, vtable_entries: vtable_entries,
+            field_alignments: field_alignments, context_ids: context_ids,
+            private_traits: private_traits, trait_tables: trait_tables, scalar_aligns: scalar_aligns,
+            primary_source: "module.kova", file_entries: file_entries, type_decls: type_decls,
+            vtable_nodes: vtable_nodes, decl_locs: decl_locs, main_file_key: "", main_line: 1,
+        }
+        lil_free_module_index(idx)
+        return Err("expected a KIR 2 header")
+    }
+    let attributes = DomainVec[i64].new()
+    defer attributes.drop()
+    let mut at = 0
+    let mut function_open = false
+    let mut open_fn_name = ""
+    let mut primary_source = "module.kova"
+    let mut found_file = false
+    let mut found_primary = false
+    let mut cur_file_key = ""
+    let mut cur_line = 1
+    let mut cur_column = 1
+    let mut main_file_key = ""
+    let mut main_line = 1
+    let mut failed = ""
+    while at < nodes.len() {
+        let key = lil_head(m, at)
+        if key == "ATTR" { attributes.push(at) }
+        if key == "@file" {
+            let fkey = lil_word(m, at, 0) catch msg { failed = msg; break }
+            let fraw = lil_word(m, at, 1) catch msg { failed = msg; break }
+            file_entries.push(LilFileEntry { key: fkey, raw: fraw })
+            if !found_primary {
+                let primary = fkey == "0"
+                if !found_file || primary { primary_source = fraw }
+                if primary { found_primary = true }
+                found_file = true
+            }
+        } else if key == "@loc" && !function_open {
+            cur_file_key = lil_word(m, at, 0) catch msg { failed = msg; break }
+            cur_line = lil_nat(lil_word(m, at, 1) catch msg { failed = msg; break }) catch msg { failed = msg; break }
+            cur_column = lil_nat(lil_word(m, at, 2) catch msg { failed = msg; break }) catch msg { failed = msg; break }
+        }
+        if key == "FN" || key == "EXT" || key == "IMPORT" {
+            if function_open { failed = "missing ENDFN before " + key; break }
+            let name = lil_word(m, at, 0) catch msg { failed = msg; break }
+            let mut skip_compat = false
+            if symbols.get(name).is_some() {
+                if key != "EXT" || name != "keel_cleanup_push" || !m.cleanup_push_compat {
+                    failed = "duplicate KIR function " + name
+                    break
+                }
+                let mut param = lil_required(m, at, 2) catch msg { failed = msg; break }
+                if lil_text(m, param) == "[" { param += 1 }
+                let callback = lil_next(m, lil_next(m, param))
+                if lil_type_token(m, callback) != "i64" {
+                    skip_compat = true
+                }
+            }
+            if !skip_compat {
+                let ty = lil_type_arg(m, at, 1) catch msg { failed = msg; break }
+                let host_entry = if key == "FN" { lil_host_text_entry(m, at, name, ty) catch msg { failed = msg; break } } else { "" }
+                let symbol = if key == "EXT" { name } else { "keel_fn_" + name + if host_entry == "" { "" } else { ".value" } }
+                symbols.insert(name, LilFunction { symbol: symbol,
+                    ty: ty, header: at, stop: -1, foreign: key == "EXT", imported: key == "IMPORT",
+                    export_name: "", host_entry: host_entry, borrowed: false, attrs: "" })
+                if name == "main" {
+                    main_file_key = cur_file_key
+                    main_line = cur_line
+                }
+                decl_locs.push(LilDeclLocation {
+                    name: name, file_key: cur_file_key, line: cur_line, column: cur_column, is_fn: key == "FN",
+                })
+                if key == "FN" {
+                    function_open = true
+                    open_fn_name = name
+                }
+            }
+        } else if key == "ENDFN" {
+            if !function_open { failed = "unexpected ENDFN"; break }
+            if let Some(open_fn) = symbols.get(open_fn_name) {
+                let mut updated = open_fn
+                updated.stop = at
+                symbols.insert(open_fn_name, updated)
+            }
+            function_open = false
+            open_fn_name = ""
+        } else if !function_open {
+            if key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" {
+                let name = lil_word(m, at, 0) catch msg { failed = msg; break }
+                let ty = (if key == "ENUM" { "enum:" } else { "struct:" }) + name
+                if types.get(ty).is_some() { failed = "duplicate KIR type " + ty; break }
+                types.insert(ty, LilType { node: at, kind: key, alignment: 0, packed: false, tag: "", array: -1 })
+                type_decls.push(ty)
+            } else if key == "VTABLE" {
+                let symbol = lil_word(m, at, 0) catch msg { failed = msg; break }
+                let trait_name = lil_word(m, at, 1) catch msg { failed = msg; break }
+                let concrete = lil_word(m, at, 2) catch msg { failed = msg; break }
+                vtables.insert(trait_name + "::" + concrete, symbol)
+                let table = if trait_tables.get(trait_name).is_some() { -1 } else { at }
+                trait_tables.insert(trait_name, table)
+                let mut entries = 0
+                let mut slot = lil_arg(m, at, 3)
+                while slot >= 0 && slot < lil_next(m, at) {
+                    let text = lil_text(m, slot)
+                    if text != "[" && text != "]" { entries += 1 }
+                    slot = lil_next(m, slot)
+                }
+                vtable_entries.insert(symbol, entries)
+                vtable_nodes.push(at)
+            } else if key == "CTX_SLOT" {
+                let alias = lil_word(m, at, 0) catch msg { failed = msg; break }
+                if context_ids.get(alias).is_none() {
+                    if !str_starts_with(alias, "$ctx.") {
+                        failed = "context slot alias requires B1 resolution: " + alias
+                        break
+                    }
+                    let cid = lil_integer(lil_tail(alias, 5)) catch msg { failed = msg; break }
+                    context_ids.insert(alias, cid)
+                }
+            } else if at != header && key != "ATTR" && key != "PACKAGE" && key != "TRAIT" && key != "CTX_KEY" &&
+                      !str_starts_with(key, "@") {
+                failed = "unsupported KIR directive " + key
+                break
+            }
+        }
+        at = lil_next(m, at)
+    }
+    if failed == "" && function_open { failed = "missing ENDFN" }
+    if failed == "" {
+        for attr in attributes {
+            lil_register_attribute(m, attr) catch msg { failed = msg; break }
+        }
+    }
+    let idx = LilModuleIndex {
+        symbols: symbols, types: types, vtables: vtables, vtable_entries: vtable_entries,
+        field_alignments: field_alignments, context_ids: context_ids,
+        private_traits: private_traits, trait_tables: trait_tables, scalar_aligns: scalar_aligns,
+        primary_source: primary_source, file_entries: file_entries, type_decls: type_decls,
+        vtable_nodes: vtable_nodes, decl_locs: decl_locs,
+        main_file_key: main_file_key, main_line: main_line,
+    }
+    if failed != "" {
+        lil_free_module_index(idx)
+        return Err(failed)
+    }
+    return Ok(idx)
 }
 
 fn lil_register_compact_results(m: LilLowerer) -> Result[void, String] {
@@ -325,21 +572,23 @@ fn lil_register_compact_results(m: LilLowerer) -> Result[void, String] {
 
 fn lil_vtable(m: LilLowerer, at: i64) -> Result[void, String] {
     let name = try lil_word(m, at, 0)
-    let symbols = DomainVec[String].new()
-    defer symbols.drop()
+    let mut entries = ""
+    let mut count = 0
     let mut i = lil_arg(m, at, 3)
     while i >= 0 && i < lil_next(m, at) {
         let key = lil_text(m, i)
         if key != "[" && key != "]" {
             let f = m.symbols.get(key) ?? { return Err("unknown vtable method " + key) }
-            symbols.push("ptr " + (try lil_vtable_thunk(m, name, f)))
+            let item = "ptr " + (try lil_vtable_thunk(m, name, f))
+            if count == 0 { entries = item } else { entries = entries + ", " + item }
+            count += 1
         }
         i = lil_next(m, i)
     }
     let linkage = if m.shard.is_none() { "internal unnamed_addr" }
         else if str_starts_with(name, "$vtable.import.") { "weak_odr hidden" } else { "hidden" }
-    lil_line(m.globals, lil_symbol(name) + " = " + linkage + " constant [" + i64_text(symbols.len()) + " x ptr] [" +
-              lil_join(symbols, ", ") + "]")
+    lil_line(m.globals, lil_symbol(name) + " = " + linkage + " constant [" + i64_text(count) + " x ptr] [" +
+              entries + "]")
     return Ok(void)
 }
 
@@ -394,22 +643,22 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
         let decl_ret = if f.dps_sret { "void" } else { try lil_type(m, f.ty) }
         return lil_declare(m, f.symbol, decl_ret, try lil_signature(m, f, false), f.attrs)
     }
-    let state = DomainVec[i64].new()
-    let locals = DomainVec[LilBinding].new()
-    let loops = DomainVec[LilLoop].new()
-    let cleanups = DomainVec[LilCleanup].new()
+    let state = m.fn_state
+    let locals = m.fn_locals
+    let loops = m.fn_loops
+    let cleanups = m.fn_cleanups
+    let arrays = m.fn_arrays
+    let scratch = m.fn_scratch
+    state.clear()
+    locals.clear()
+    loops.clear()
+    cleanups.clear()
+    arrays.clear()
+    scratch.clear()
     let out = s1_emit_reuse_native(m.emit_scratch.index_get(0), 65536)
     let allocas = s1_emit_reuse_native(m.emit_scratch.index_get(1), 65536)
     m.emit_scratch.index_set(0, out)
     m.emit_scratch.index_set(1, allocas)
-    defer state.drop()
-    defer locals.drop()
-    defer loops.drop()
-    defer cleanups.drop()
-    let arrays = DomainVec[LilArraySlot].new()
-    defer arrays.drop()
-    let scratch = DomainVec[String].new()
-    defer scratch.drop()
     let reusable = m.options.target.kind == 1 && !m.options.optimized
     let scope = lil_subprogram(m, name, f.symbol, file, line, false)
     state.push(0)
@@ -540,6 +789,111 @@ fn lil_entry(m: LilLowerer, file: i64, line: i64) -> Result[void, String] {
 
 struct LilFunctionLocation { name: String, file: i64, line: i64, column: i64 }
 
+fn lil_emit_module_indexed(m: LilLowerer, idx: LilModuleIndex, shard: LilShardSelection) -> Result[void, String] {
+    if m.options.line_tables {
+        for entry in idx.file_entries {
+            m.files.insert(entry.key, lil_metadata_file(m, entry.raw))
+        }
+    }
+    let needed_decls = DomainMap[String, bool].new()
+    let needed_vtables = DomainMap[String, bool].new()
+    defer needed_decls.drop()
+    defer needed_vtables.drop()
+    // Scan only KIR bodies owned by this shard to determine referenced external
+    // declarations and vtable globals, avoiding O(N_shards * N_decls) IR bloat.
+    for item in idx.decl_locs {
+        if !item.is_fn || !shard.definitions.contains(item.name) { continue }
+        let f = m.symbols.get(item.name) ?? { return Err("missing function " + item.name) }
+        if f.stop < 0 { continue }
+        for cursor in f.header..f.stop {
+            let node = m.nodes.index_get(cursor)
+            if !node.form || cursor + 1 >= node.end { continue }
+            let head = lil_head(m, cursor)
+            if head == "call" {
+                let callee = lil_word(m, cursor, 0) catch { continue }
+                if !shard.definitions.contains(callee) && m.symbols.contains(callee) {
+                    needed_decls.insert(callee, true)
+                }
+            } else if head == "FN_ADDR" || head == "CLOSURE" || head == "SPAWN_CLOSURE" || head == "SCOPE_SPAWN_CLOSURE" {
+                let target_fn = lil_word(m, cursor, 1) catch { continue }
+                if !shard.definitions.contains(target_fn) && m.symbols.contains(target_fn) {
+                    needed_decls.insert(target_fn, true)
+                }
+            } else if head == "make_dyn" {
+                let trait_name = lil_word(m, cursor, 0) catch { continue }
+                let concrete = lil_word(m, cursor, 1) catch { continue }
+                if let Some(vt) = m.vtables.get(trait_name + "::" + concrete) {
+                    needed_vtables.insert(vt, true)
+                }
+            }
+        }
+    }
+    if shard.defines_vtables {
+        for vt_at in idx.vtable_nodes {
+            let mut slot = lil_arg(m, vt_at, 3)
+            let end = lil_next(m, vt_at)
+            while slot >= 0 && slot < end {
+                let key = lil_text(m, slot)
+                if key != "[" && key != "]" && !shard.definitions.contains(key) {
+                    needed_decls.insert(key, true)
+                }
+                slot = lil_next(m, slot)
+            }
+        }
+    }
+    if m.options.entry && !shard.definitions.contains("main") && m.symbols.contains("main") {
+        needed_decls.insert("main", true)
+    }
+    if !shard.definitions.contains("keel_task_is_cancelled") && m.symbols.contains("keel_task_is_cancelled") {
+        needed_decls.insert("keel_task_is_cancelled", true)
+    }
+    for vt_at in idx.vtable_nodes {
+        if shard.defines_vtables {
+            try lil_vtable(m, vt_at)
+        } else {
+            let name = try lil_word(m, vt_at, 0)
+            if needed_vtables.contains(name) {
+                let entries = idx.vtable_entries.get(name) ?? { 0 }
+                lil_line(m.globals, lil_symbol(name) + " = external hidden constant [" + i64_text(entries) + " x ptr]")
+            }
+        }
+    }
+    let order_by_temperature = m.options.target.kind == 1 && m.options.optimized
+    let layout = DomainVec[DomainVec[LilFunctionLocation]].new()
+    for _rank in 0..3 { layout.push(DomainVec[LilFunctionLocation].new()) }
+    defer {
+        for band in layout { band.drop() }
+        layout.drop()
+    }
+    for item in idx.decl_locs {
+        let defined = shard.definitions.contains(item.name)
+        if !defined && !needed_decls.contains(item.name) { continue }
+        let f = m.symbols.get(item.name) ?? { return Err("missing function " + item.name) }
+        let file = if m.options.line_tables && item.file_key != "" { m.files.get(item.file_key) ?? { 0 } } else { 0 }
+        if order_by_temperature && item.is_fn {
+            layout.index_get(compiler_layout_rank(f.temperature)).push(
+                LilFunctionLocation { name: item.name, file: file, line: item.line, column: item.column })
+        } else {
+            lil_emit_function(m, f, file, item.line, item.column) catch message { return Err("in " + item.name + ": " + message) }
+        }
+    }
+    for band in layout {
+        for item in band {
+            let f = m.symbols.get(item.name) ?? { return Err("missing function " + item.name) }
+            lil_emit_function(m, f, item.file, item.line, item.column) catch message {
+                return Err("in " + item.name + ": " + message)
+            }
+        }
+    }
+    if m.options.entry {
+        let main_file = if m.options.line_tables && idx.main_file_key != "" {
+            m.files.get(idx.main_file_key) ?? { 0 }
+        } else { 0 }
+        try lil_entry(m, main_file, idx.main_line)
+    }
+    return Ok(void)
+}
+
 fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
     let target = m.options.target
     let text = if target.kind == 2 { "{ ptr, i32, ptr, i32, i32, [4 x i8], [0 x i64] }" }
@@ -552,6 +906,11 @@ fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
     else { let _reserved = lil_fresh(m) }
     lil_abi_metadata(m)
     lil_memory_metadata(m)
+    if let Some(idx) = m.shared_index {
+        if let Some(shard) = m.shard {
+            return lil_emit_module_indexed(m, idx, shard)
+        }
+    }
     try lil_register(m)
     let order_by_temperature = target.kind == 1 && m.options.optimized
     let layout = DomainVec[DomainVec[LilFunctionLocation]].new()
@@ -570,9 +929,11 @@ fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
         let key = lil_head(m, at)
         let mut next = lil_next(m, at)
         if key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" {
-            let ty = (if key == "ENUM" { "enum:" } else { "struct:" }) + (try lil_word(m, at, 0))
-            let info = m.types.get(ty) ?? { return Err("missing type " + ty) }
-            try lil_define_type(m, ty, info)
+            if m.shard.is_none() {
+                let ty = (if key == "ENUM" { "enum:" } else { "struct:" }) + (try lil_word(m, at, 0))
+                let info = m.types.get(ty) ?? { return Err("missing type " + ty) }
+                try lil_define_type(m, ty, info)
+            }
         } else if key == "VTABLE" {
             if let Some(shard) = m.shard {
                 if shard.defines_vtables { try lil_vtable(m, at) }
@@ -626,10 +987,11 @@ fn lil_type_metadata(m: LilLowerer, module: LkpModule) -> Result[void, String] {
     if let Some(shard) = m.shard {
         if !shard.defines_vtables { return Ok(void) }
     }
+    let default_fp = blake3_hex("keel.package.v1::" + module.package_name)
     for ty in module.types {
         if ty.kind != "struct" || m.types.get("struct:" + ty.name).is_none() { continue }
         let layout = try lil_layout(m, "struct:" + ty.name, 0)
-        let fingerprint = if ty.package_fingerprint == "" { blake3_hex("keel.package.v1::" + module.package_name) }
+        let fingerprint = if ty.package_fingerprint == "" { default_fp }
                           else { ty.package_fingerprint }
         let digest = blake3_hex(fingerprint + "::" + ty.name)
         let stable = try lil_integer("0x" + lil_slice(digest, 0, 16))
@@ -645,23 +1007,21 @@ fn lil_vtable_thunk(m: LilLowerer, table: String, f: LilFunction) -> Result[Stri
     let receiver = try lil_parameter(m, if lil_text(m, first) == "[" { first + 1 } else { first }, f.imported)
     let receiver_llvm = try lil_type(m, receiver.ty)
     let thunk = lil_vtable_method_symbol(table, f)
-    let params = DomainVec[String].new()
-    let args = DomainVec[String].new()
-    defer params.drop()
-    defer args.drop()
-    params.push("ptr %self")
+    let mut params_str = "ptr %self"
     let receiver_byval = if f.borrowed { "" } else { try lil_wasm_byval(m, receiver.ty) }
     let load = !f.borrowed && receiver_llvm != "ptr" && receiver_byval == ""
-    args.push(if load { receiver_llvm + " %receiver" }
-        else if receiver_byval != "" { receiver_byval + " %self" } else { "ptr %self" })
+    let mut args_str = if load { receiver_llvm + " %receiver" }
+        else if receiver_byval != "" { receiver_byval + " %self" } else { "ptr %self" }
+    let mut argc = 1
     let mut at = receiver.next
     while at < lil_next(m, f.header) {
         if lil_text(m, at) == "]" { break }
         let p = try lil_parameter(m, at, f.imported)
         let byval = try lil_wasm_byval(m, p.ty)
-        let arg = (if byval != "" { byval } else { try lil_type(m, p.ty) }) + " %arg" + i64_text(args.len())
-        params.push(arg)
-        args.push(arg)
+        let arg = (if byval != "" { byval } else { try lil_type(m, p.ty) }) + " %arg" + i64_text(argc)
+        params_str = params_str + ", " + arg
+        args_str = args_str + ", " + arg
+        argc += 1
         at = p.next
     }
     let ret = try lil_type(m, f.ty)
@@ -670,11 +1030,11 @@ fn lil_vtable_thunk(m: LilLowerer, table: String, f: LilFunction) -> Result[Stri
     // Preserve the concrete guarantee on this adapter so a resolved call can
     // remain a native call from a coroutine without acquiring a child frame.
     let effects = if contains(f.attrs, "\"keel.no_suspend\"") { " \"keel.no_suspend\"" } else { "" }
-    lil_line(m.functions, "define internal " + ret + " " + thunk + "(" + lil_join(params, ", ") + ") nounwind" + effects + " {")
+    lil_line(m.functions, "define internal " + ret + " " + thunk + "(" + params_str + ") nounwind" + effects + " {")
     lil_line(m.functions, "entry:")
     if load { lil_line(m.functions, "  %receiver = load " + receiver_llvm + ", ptr %self, align 1") }
     let prefix = if f.ty == "void" { "  " } else { "  %result = " }
-    lil_line(m.functions, prefix + "call " + ret + " " + lil_symbol(f.symbol) + "(" + lil_join(args, ", ") + ")")
+    lil_line(m.functions, prefix + "call " + ret + " " + lil_symbol(f.symbol) + "(" + args_str + ")")
     lil_line(m.functions, if f.ty == "void" { "  ret void" } else { "  ret " + ret + " %result" })
     lil_line(m.functions, "}\n")
     return Ok(thunk)
