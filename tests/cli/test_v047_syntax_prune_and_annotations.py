@@ -196,7 +196,7 @@ fn invoke(callback: fn(mut i64) -> i64) -> i64 {
     let mut value: i64 = 1
     return callback(mut value)
 }
-fn f() -> i64 { return invoke(next) }
+fn main() -> i64 { return invoke(next) }
 """
         entries = [json.loads(line) for line in self.check(source, mode="--format=agent").splitlines()]
         mismatch, = [item for item in entries if item.get("code")]
