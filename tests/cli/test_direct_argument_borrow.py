@@ -87,3 +87,35 @@ fn main() {
 """
     errors = kova.diagnostics(kova.source("suspend.kova", source))
     assert "E0912" in {e["code"] for e in errors}, errors
+
+
+@pytest.mark.parametrize("operation", [
+    "append(v)",
+    "let write: fn(Vec[i64]) = append",
+    "let write = append",
+])
+def test_mutable_unique_formal_requires_explicit_exclusive_place(kova, operation):
+    src = kova.source("mut.kova", HEADER + """
+fn append(mut values: Vec[i64]) { values.push(1) }
+fn main() {
+    let mut v = Vec[i64].new()
+    append(mut v)
+    """ + operation + "\n}\n")
+    errors = kova.diagnostics(src)
+    assert [e["code"] for e in errors] == ["E0713"], errors
+
+
+@pytest.mark.parametrize("argument", ["v", "mut v"])
+def test_dyn_value_slot_cannot_copy_a_mutable_owner(kova, argument):
+    src = kova.source("dyn.kova", HEADER + """
+trait Writer { fn append(self, mut values: Vec[i64]) }
+struct W {}
+impl Writer for W { fn append(self, mut values: Vec[i64]) { values.push(1) } }
+fn main() {
+    let writer: dyn Writer = W {}
+    let mut v = Vec[i64].new()
+    writer.append(""" + argument + """)
+}
+""")
+    errors = kova.diagnostics(src)
+    assert "E0713" in {e["code"] for e in errors}, errors
