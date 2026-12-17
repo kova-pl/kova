@@ -105,3 +105,29 @@ fn main() -> i64 {{
     errors = kova.diagnostics(kova.source("method.kova", code))
     assert any(e["code"] == "E0905" and "Owner" in e["message"] for e in errors), errors
     kova.run("check", kova.source("positive.kova", code.replace("@thread_bound", "")))
+
+
+@pytest.mark.parametrize("expr", ["f", "|v| { return f(v) }"])
+def test_shadow_does_not_inherit_parameter_evidence(kova, expr):
+    code = WRAPPER.replace("EXPR", expr).replace(
+        "return invoke[i64](42, " + expr + ")",
+        "if true {\n        let f = g\n        return invoke[i64](42, " + expr + ")\n    }\n    return 0",
+    )
+    errors = kova.diagnostics(kova.source("shadow.kova", code))
+    assert any(e["code"] == "E0905" and "requires Sync" in e["message"] for e in errors), errors
+
+
+@pytest.mark.parametrize("expr", ["job", "move || { job() }"])
+def test_send_alone_does_not_extend_callback_lifetime(kova, expr):
+    code = f"""
+import std.task.{{TaskMgr}}
+@callback_send(job)
+@io
+pub fn launch(manager: TaskMgr, job: fn() -> void) {{
+    manager.spawn({expr}) catch {{ return }}
+}}
+fn main() {{}}
+"""
+    errors = kova.diagnostics(kova.source("detached.kova", code))
+    assert any(e["code"] == "E0905" and "spawn" in e["message"] and "Send" in e["message"]
+               for e in errors), errors

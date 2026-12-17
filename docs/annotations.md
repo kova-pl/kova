@@ -61,6 +61,7 @@ Trait methods cannot carry them.
 
 `@scoped` checks the receiving body independently. Invoke the callback
 directly, pass it to a verified scoped parameter, or use it within joined
-children. A scoped child may borrow a scoped Sync callback. Sync alone
-does not authorize a detached transfer. The annotations neither schedule
+children. Capturing an erased callback in a child requires a verified
+join and a scoped parameter with Send or Sync evidence. Neither capability
+alone authorizes a detached transfer. The annotations neither schedule
 work nor change ownership or suspension rules.

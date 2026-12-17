@@ -76,11 +76,11 @@ fn captured_callback_proved(decl_scope: DeclScope, node: BodyEffectNode, slot: i
         if ivec_get(params, i) == slot {
             let param = ivec_get(params, i + 1)
             let table = annotation_table_of(decl_scope).callback_bounds
-            if pair_index_find(table, param, bound) != 0 { return true }
-            // A joined child may borrow a shared callable. This does not
-            // grant ownership of a Sync-only environment to a detached task.
-            return scoped_child && pair_index_find(table, param, 0) != 0 &&
-                pair_index_find(table, param, CAP_BOUND_SYNC) != 0
+            // Transferability proves nothing about the lifetime of an
+            // erased environment. Joined children need both obligations.
+            if scoped_child && pair_index_find(table, param, 0) == 0 { return false }
+            return pair_index_find(table, param, bound) != 0 ||
+                (scoped_child && pair_index_find(table, param, CAP_BOUND_SYNC) != 0)
         }
         i += 2
     }
@@ -195,8 +195,12 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
             if scoped_child && exclusive_slot(decl_scope, frame_scope, value, task, ty, arg_pos + 1, i - 2) { continue }
             if aggregate_kind(decl_scope, captured) == AGG_FN {
                 let target = effect_callable(frame_scope, value)
-                if target < 0 && -target <= st_effect_nodes(frame_scope).len() &&
-                    captured_callback_proved(decl_scope, st_effect_nodes(frame_scope).index_get(-target - 1), i, CAP_BOUND_SEND, scoped_child) { continue }
+                if scoped_child && target < 0 && -target <= st_effect_nodes(frame_scope).len() &&
+                    captured_callback_proved(decl_scope, st_effect_nodes(frame_scope).index_get(-target - 1), i, CAP_BOUND_SEND, true) { continue }
+                report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0905",
+                    "spawn capture " + i64_text(i - 1) + " requires a joined child and a scoped callback with Send or Sync evidence")
+                valid = false
+                break
             }
             if !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, captured, CAP_BOUND_SEND) {
                 report_error_at(input_scope, frame_scope, report_scope, request_scope, arg_pos, "E0905",
@@ -208,7 +212,7 @@ fn parse_spawn_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
         }
     } else if valid {
         let target = effect_callable(frame_scope, value)
-        let mut closed = target > 0 || (target == 0 && callback_parameter_proved(decl_scope, frame_scope, value, CAP_BOUND_SEND))
+        let mut closed = target > 0
         if target < 0 && -target <= st_effect_nodes(frame_scope).len() {
             let node = st_effect_nodes(frame_scope).index_get(-target - 1)
             if let Some(body) = node.source_body {
