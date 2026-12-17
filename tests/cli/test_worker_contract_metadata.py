@@ -60,3 +60,32 @@ def test_worker_contract_survives_metadata_and_invalidates_cache(kova, annotatio
     # A missing parameter name must not silently drop an imported obligation.
     metadata.write_bytes(raw.replace(b'"param_names":["n","transform"]', b'"param_names":["n"]'))
     assert "E0891" in {item["code"] for item in kova.diagnostics(consumer)}
+
+
+def test_scoped_forwarding_tracks_imported_contract_removal(kova):
+    (kova.directory / "producer").mkdir()
+    library = kova.source("producer/callback_api.kova", PROVIDER)
+    plain = kova.run("check", library, "--emit-bmeta").stdout
+    kova.source(library, PROVIDER.replace("@io", "@scoped(transform)\n@io"))
+    scoped = kova.run("check", library, "--emit-bmeta").stdout
+    (kova.directory / library).unlink()
+    consumer = kova.source("main.kova", """import callback_api.{apply}
+@scoped(transform)
+@io
+fn relay(transform: @no_suspend fn(i64) -> i64) -> i64 {
+    return apply(39, transform)
+}
+@io
+fn main() -> i64 {
+    let offset = 3
+    return relay(|n| { return n + offset })
+}
+""")
+    metadata = kova.directory / "callback_api.bmeta"
+    metadata.write_bytes(scoped)
+    kova.run("check", consumer)
+    # Same consumer and path, but the callee no longer promises non-escape.
+    metadata.write_bytes(plain)
+    assert "E0943" in {item["code"] for item in kova.diagnostics(consumer)}
+    metadata.write_bytes(scoped)
+    kova.run("check", consumer)
