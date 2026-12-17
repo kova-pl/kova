@@ -165,6 +165,20 @@ def seed_compiler_source(name, text):
         text = text.replace("limit: ByteSize", "limit: i64")
         text = text.replace("import std.mem.{ByteSize}\n", "")
         text = re.sub(r"ByteSize\.b\(([0-9_]+)\)", r"\1", text)
+    # The portable Bytes handle predates DomainBytes.append_range.
+    # Keep the same bounds and reserve-before-copy behavior for Stage-0.
+    if name == "pir_model.kova":
+        text = text.replace(
+            "        return out.append_range(self.bytes, start, end)",
+            """        if start < 0 || end < start || end > self.bytes.len() { return Err(BytesErr.OutOfBounds) }
+        if start == end { return Ok(void) }
+        try out.reserve(end - start)
+        for i in start..end {
+            let byte = self.bytes.at(i) ?? { return Err(BytesErr.OutOfBounds) }
+            try out.push_byte(byte)
+        }
+        return Ok(void)""",
+        )
     # The seed has the same LZ4 block format, but only its handle APIs
     # can access the payload. The slice constructor depends on a newer ABI.
     if name == "kbir_flat_snapshot.kova":

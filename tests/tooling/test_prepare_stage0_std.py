@@ -103,6 +103,16 @@ let name = "DomainVec" // DomainMap
 """
 
 
+def test_seed_uses_checked_handle_copy_for_pir_hashes():
+    lower = runpy.run_path(str(SCRIPT))["seed_compiler_source"]
+    source = SCRIPT.parents[1] / "compiler/pir/pir_model.kova"
+    adapted = lower(source.name, source.read_text())
+    assert "out.append_range(" not in adapted
+    assert "end > self.bytes.len()" in adapted
+    assert "try out.reserve(end - start)" in adapted
+    assert "try out.push_byte(byte)" in adapted
+
+
 def test_seed_uses_bounded_lz4_handle_calls():
     lower = runpy.run_path(str(SCRIPT))["seed_compiler_source"]
     source = SCRIPT.parents[1] / "compiler/opt/kbir_flat_snapshot.kova"
