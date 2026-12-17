@@ -1,0 +1,93 @@
+import std.bytes.{Bytes}
+import std.mem.audit.{
+    AuditStats,
+    audit_assert_zero_leaks,
+    audit_enabled,
+    audit_record_alloc,
+    audit_record_double_close,
+    audit_record_free,
+    audit_record_pinned_evict_attempt,
+    audit_record_stale_handle,
+    audit_record_use_after_reset,
+    audit_reset,
+    audit_set_enabled,
+    audit_snapshot,
+}
+
+extern "C" fn keel_monotonic_now_ns() -> i64
+
+fn verify_audit_hooks() -> Result[void, String] {
+    // Disabled mode must be a no-op.
+    audit_set_enabled(false)
+    audit_reset()
+    assert(!audit_enabled())
+    audit_record_alloc(128)
+    let off = audit_snapshot()
+    assert_eq(off.alloc_count, 0)
+    assert_eq(off.live_bytes, 0)
+
+    // Enabled mode tracks allocations, frees, and zero-leak checks.
+    audit_set_enabled(true)
+    audit_reset()
+    assert(audit_enabled())
+
+    audit_record_alloc(64)
+    audit_record_alloc(32)
+    let during = audit_snapshot()
+    assert_eq(during.alloc_count, 2)
+    assert_eq(during.free_count, 0)
+    assert_eq(during.live_bytes, 96)
+    assert(audit_assert_zero_leaks().is_err())
+
+    audit_record_free(64)
+    audit_record_free(32)
+    let after = audit_snapshot()
+    assert_eq(after.alloc_count, 2)
+    assert_eq(after.free_count, 2)
+    assert_eq(after.live_bytes, 0)
+    audit_assert_zero_leaks()?
+
+    // Fault event counters.
+    audit_record_stale_handle()
+    audit_record_use_after_reset()
+    audit_record_double_close()
+    audit_record_pinned_evict_attempt()
+    let faults = audit_snapshot()
+    assert_eq(faults.stale_handle_hits, 1)
+    assert_eq(faults.use_after_reset_hits, 1)
+    assert_eq(faults.double_close_hits, 1)
+    assert_eq(faults.pinned_evict_attempts, 1)
+    return Ok(void)
+}
+
+fn verify_stratified_unsafe() -> void {
+    // unsafe(ffi): calling extern "C" function.
+    let now = unsafe(ffi) { keel_monotonic_now_ns() }
+    assert(now >= 0)
+
+    // unsafe(mem): raw pointer memory load/store on Bytes-backed storage (auto Drop -> 0 leaks).
+    let mut buf = Bytes.from_str("0123456789abcdef") catch { assert(false); return }
+    let raw = builtin.lossy_to[i64](builtin.addr(buf.as_mut_ptr()))
+    let sum = unsafe(mem) {
+        ptr_store[i64](raw, 0, 11)
+        ptr_store[i64](raw, 1, 22)
+        let a = ptr_load[i64](raw, 0)
+        ptr_store[i64](raw, 1, a + 31)
+        let b = ptr_load[i64](raw, 1)
+        a + b
+    }
+    assert_eq(sum, 53)
+}
+
+fn main() -> i64 {
+    match verify_audit_hooks() {
+        Ok(_) => {},
+        Err(msg) => {
+            println("FAIL: " + msg)
+            return 1
+        },
+    }
+    verify_stratified_unsafe()
+    println("PASS")
+    return 0
+}

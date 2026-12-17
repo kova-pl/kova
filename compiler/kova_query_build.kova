@@ -17,6 +17,8 @@ import driver_stdio
 import driver_sysroot
 import host_platform
 import host_platform_services
+import kova_hir_borrow
+import kova_hir_model
 import kova_query_cache
 import kova_query_dag
 import kova_query_graph
@@ -64,6 +66,7 @@ struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports
 struct QbuildGraphInfo {
     entry_file: String, entry_pkg_id: u32, project_root: String,
     topo_order: DomainVec[u32], user_pkg_ids: DomainVec[u32],
+    has_allow_unsafe: bool, allow_unsafe_ffi: bool, allow_unsafe_mem: bool,
 }
 
 impl QbuildGraphInfo {
@@ -575,6 +578,9 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     return Ok(QbuildGraphInfo {
         entry_file: entry_abs, entry_pkg_id: entry_pid, project_root: copy_string(roots.project_root),
         topo_order: topo, user_pkg_ids: user_pkg_ids,
+        has_allow_unsafe: roots.has_allow_unsafe,
+        allow_unsafe_ffi: roots.allow_unsafe_ffi,
+        allow_unsafe_mem: roots.allow_unsafe_mem,
     })
 }
 
@@ -885,6 +891,31 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         let mut di: i64 = 0
         while di < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(di) + "\n"); di += 1 }
         return 1
+    }
+    if graph.has_allow_unsafe {
+        let mut policy_errors: i64 = 0
+        let mut ui: i64 = 0
+        while ui < graph.user_pkg_ids.len() {
+            let pid = graph.user_pkg_ids.index_get(ui)
+            ui += 1
+            if qbuild_is_sysroot_pkg(db, pid) { continue }
+            let rec = db.pkgs.index_get(qdb_i64(pid))
+            if starts_with(rec.pkg_name, "std.") || starts_with(rec.pkg_name, "rt.") ||
+                starts_with(rec.pkg_name, "core.") || starts_with(rec.pkg_name, "x.") { continue }
+            let he = db.pkg_hirs.index_get(qdb_i64(pid))
+            if !he.has_hir { continue }
+            let before_count = he.hir.diags.items.len()
+            hir_validate_unsafe_policy(he.hir, true, graph.allow_unsafe_ffi, graph.allow_unsafe_mem)
+            let mut di: i64 = before_count
+            while di < he.hir.diags.items.len() {
+                let d = he.hir.diags.items.index_get(di)
+                let sev = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
+                let _ = stage1_stderr(sev + "[" + d.code + "]: " + d.msg + "\n")
+                if d.severity == HIR_DIAG_ERROR { policy_errors += 1 }
+                di += 1
+            }
+        }
+        if policy_errors > 0 { return 1 }
     }
     if need_artifacts && !str_eq(qdb_cache_dir, "") && rep.recomputed_pkgs > 0 {
         let mut fi: i64 = 0

@@ -1,0 +1,146 @@
+//! Lightweight memory-manager audit hooks for `--sanitize=mem` and runtime
+//! diagnostics. Backed by process-wide static atomic storage (zero heap
+//! allocations) and a single atomic load when auditing is disabled.
+
+package std.mem.audit
+
+import core.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
+
+const WORD: usize = 8
+const ENABLED: usize = 0
+const ALLOC_COUNT: usize = WORD * 1
+const FREE_COUNT: usize = WORD * 2
+const LIVE_BYTES: usize = WORD * 3
+const STALE_HANDLE_HITS: usize = WORD * 4
+const USE_AFTER_RESET_HITS: usize = WORD * 5
+const DOUBLE_CLOSE_HITS: usize = WORD * 6
+const PINNED_EVICT_ATTEMPTS: usize = WORD * 7
+
+pub struct AuditStats {
+    pub alloc_count: u64,
+    pub free_count: u64,
+    pub live_bytes: u64,
+    pub stale_handle_hits: u64,
+    pub use_after_reset_hits: u64,
+    pub double_close_hits: u64,
+    pub pinned_evict_attempts: u64,
+}
+
+@no_suspend
+extern "C" fn keel_mem_audit_storage() -> usize
+
+@inline(always)
+@no_suspend
+fn audit_storage() -> usize {
+    return unsafe { keel_mem_audit_storage() }
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_enabled() -> bool {
+    let state = audit_storage()
+    return atomic_load_u64(state + ENABLED, .Acquire) != 0
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_set_enabled(v: bool) -> void {
+    let state = audit_storage()
+    atomic_store_u64(state + ENABLED, if v { 1 } else { 0 }, .Release)
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_reset() -> void {
+    let state = audit_storage()
+    atomic_store_u64(state + ALLOC_COUNT, 0, .Relaxed)
+    atomic_store_u64(state + FREE_COUNT, 0, .Relaxed)
+    atomic_store_u64(state + LIVE_BYTES, 0, .Relaxed)
+    atomic_store_u64(state + STALE_HANDLE_HITS, 0, .Relaxed)
+    atomic_store_u64(state + USE_AFTER_RESET_HITS, 0, .Relaxed)
+    atomic_store_u64(state + DOUBLE_CLOSE_HITS, 0, .Relaxed)
+    atomic_store_u64(state + PINNED_EVICT_ATTEMPTS, 0, .Release)
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_snapshot() -> AuditStats {
+    let state = audit_storage()
+    return AuditStats {
+        alloc_count: atomic_load_u64(state + ALLOC_COUNT, .Acquire),
+        free_count: atomic_load_u64(state + FREE_COUNT, .Acquire),
+        live_bytes: atomic_load_u64(state + LIVE_BYTES, .Acquire),
+        stale_handle_hits: atomic_load_u64(state + STALE_HANDLE_HITS, .Acquire),
+        use_after_reset_hits: atomic_load_u64(state + USE_AFTER_RESET_HITS, .Acquire),
+        double_close_hits: atomic_load_u64(state + DOUBLE_CLOSE_HITS, .Acquire),
+        pinned_evict_attempts: atomic_load_u64(state + PINNED_EVICT_ATTEMPTS, .Acquire),
+    }
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_record_alloc(bytes: usize) -> void {
+    let state = audit_storage()
+    if atomic_load_u64(state + ENABLED, .Acquire) == 0 { return }
+    let _ = atomic_fetch_add_u64(state + ALLOC_COUNT, 1)
+    let _ = atomic_fetch_add_u64(state + LIVE_BYTES, builtin.lossy_to[u64](bytes))
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_record_free(bytes: usize) -> void {
+    let state = audit_storage()
+    if atomic_load_u64(state + ENABLED, .Acquire) == 0 { return }
+    let _ = atomic_fetch_add_u64(state + FREE_COUNT, 1)
+    let delta = builtin.lossy_to[u64](bytes)
+    let slot = state + LIVE_BYTES
+    let zero_u64: u64 = 0
+    while true {
+        let cur = atomic_load_u64(slot, .Relaxed)
+        let next: u64 = if cur > delta { cur - delta } else { zero_u64 }
+        if atomic_cmpxchg_u64_raw(slot, cur, next, 0) { return }
+    }
+}
+
+@inline(always)
+@no_suspend
+fn audit_record_event(offset: usize) -> void {
+    let state = audit_storage()
+    if atomic_load_u64(state + ENABLED, .Acquire) == 0 { return }
+    let _ = atomic_fetch_add_u64(state + offset, 1)
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_record_stale_handle() -> void {
+    audit_record_event(STALE_HANDLE_HITS)
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_record_use_after_reset() -> void {
+    audit_record_event(USE_AFTER_RESET_HITS)
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_record_double_close() -> void {
+    audit_record_event(DOUBLE_CLOSE_HITS)
+}
+
+@inline(always)
+@no_suspend
+pub fn audit_record_pinned_evict_attempt() -> void {
+    audit_record_event(PINNED_EVICT_ATTEMPTS)
+}
+
+pub fn audit_assert_zero_leaks() -> Result[void, String] {
+    let stats = audit_snapshot()
+    if stats.live_bytes == 0 && stats.alloc_count == stats.free_count {
+        return Ok(void)
+    }
+    if stats.live_bytes > 0 {
+        return Err("memory audit leak detected: live_bytes > 0")
+    }
+    return Err("memory audit leak detected: alloc_count != free_count")
+}

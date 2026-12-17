@@ -66,6 +66,7 @@ typedef enum {
 
 void keel_perf_count(keel_perf_event_t event, uint64_t amount);
 void keel_perf_record_frame_size(size_t bytes);
+void* keel_mem_audit_storage(void);
 
 #ifdef __cplusplus
 }
