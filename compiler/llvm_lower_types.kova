@@ -17,6 +17,43 @@ struct LilCleanup { start: i64, end: i64, locals: i64, instruction: String, slot
 struct LilArraySlot { ptr: String, size: i64, align: i64 }
 struct LilType { node: i64, kind: String, alignment: i64, packed: bool, tag: String, array: i64 }
 struct LilField { name: String, ty: String, path: String }
+struct LilFileEntry { key: String, raw: String }
+struct LilDeclLocation { name: String, file_key: String, line: i64, column: i64, is_fn: bool }
+struct LilModuleIndex {
+    symbols: DomainMap[String, LilFunction],
+    types: DomainMap[String, LilType],
+    vtables: DomainMap[String, String],
+    vtable_entries: DomainMap[String, i64],
+    field_alignments: DomainMap[String, i64],
+    context_ids: DomainMap[String, String],
+    private_traits: DomainMap[String, bool],
+    trait_tables: DomainMap[String, i64],
+    scalar_aligns: DomainVec[i64],
+    primary_source: String,
+    file_entries: DomainVec[LilFileEntry],
+    type_decls: DomainVec[String],
+    vtable_nodes: DomainVec[i64],
+    decl_locs: DomainVec[LilDeclLocation],
+    main_file_key: String,
+    main_line: i64,
+}
+
+fn lil_free_module_index(idx: LilModuleIndex) {
+    idx.symbols.drop()
+    idx.types.drop()
+    idx.vtables.drop()
+    idx.vtable_entries.drop()
+    idx.field_alignments.drop()
+    idx.context_ids.drop()
+    idx.private_traits.drop()
+    idx.trait_tables.drop()
+    idx.scalar_aligns.drop()
+    idx.file_entries.drop()
+    idx.type_decls.drop()
+    idx.vtable_nodes.drop()
+    idx.decl_locs.drop()
+}
+
 struct LilLowerer {
     options: LilLowerOptions,
     nodes: DomainVec[LilKirNode],
@@ -43,6 +80,16 @@ struct LilLowerer {
     package_name: String,
     private_traits: DomainMap[String, bool],
     trait_tables: DomainMap[String, i64],
+    scalar_aligns: DomainVec[i64],
+    emitted_types: DomainMap[String, bool],
+    layout_cache: DomainMap[String, LilLayout],
+    fn_state: DomainVec[i64],
+    fn_locals: DomainVec[LilBinding],
+    fn_loops: DomainVec[LilLoop],
+    fn_cleanups: DomainVec[LilCleanup],
+    fn_arrays: DomainVec[LilArraySlot],
+    fn_scratch: DomainVec[String],
+    shared_index: Option[LilModuleIndex] = None,
 }
 
 struct LilShardSelection {
@@ -415,6 +462,10 @@ fn lil_type(m: LilLowerer, raw: String) -> Result[String, String] {
         let _size = try lil_nat(length)
         return Ok("[" + length + " x " + element + "]")
     }
+    if m.shard.is_some() && !m.emitted_types.contains(ty) {
+        m.emitted_types.insert(ty, true)
+        try lil_define_type(m, ty, def)
+    }
     return Ok(lil_named(if def.kind == "ENUM" { "enum" } else { "struct" }, lil_inner(ty)))
 }
 
@@ -468,7 +519,53 @@ fn lil_field_alignment(m: LilLowerer, ty: String, name: String) -> i64 {
     return m.field_alignments.get(ty + "." + name) ?? { 1 }
 }
 
+fn lil_scalar_align_slot(kind: String, bits: i64) -> i64 {
+    if kind == "i" {
+        if bits == 1 { return 0 }
+        if bits == 8 { return 1 }
+        if bits == 16 { return 2 }
+        if bits == 32 { return 3 }
+        if bits == 64 { return 4 }
+        if bits == 128 { return 5 }
+    } else if kind == "f" {
+        if bits == 32 { return 6 }
+        if bits == 64 { return 7 }
+    }
+    return -1
+}
+
+fn lil_build_scalar_aligns(data_layout: String) -> DomainVec[i64] {
+    let mut aligns = DomainVec[i64].with_capacity(8)
+    for _i in 0..8 { aligns.push(0) }
+    let entries = domain_split(data_layout, "-")
+    defer entries.drop()
+    for entry in entries {
+        let len = str_len(entry)
+        if len < 3 { continue }
+        let first = str_at(entry, 0)
+        if first != 105 && first != 102 { continue }
+        let colon = lil_find(entry, 58, 1)
+        if colon < 2 { continue }
+        let bits = lil_nat(lil_slice(entry, 1, colon)) catch { continue }
+        let kind = if first == 105 { "i" } else { "f" }
+        let slot = lil_scalar_align_slot(kind, bits)
+        if slot < 0 || aligns.index_get(slot) != 0 { continue }
+        let end = lil_find(entry, 58, colon + 1)
+        let align = lil_nat(lil_slice(entry, colon + 1, if end < 0 { len } else { end })) catch { continue }
+        if align > 0 && align % 8 == 0 {
+            aligns.index_set(slot, align / 8)
+        }
+    }
+    return aligns
+}
+
 fn lil_scalar_alignment(m: LilLowerer, kind: String, bits: i64, fallback: i64) -> Result[i64, String] {
+    let slot = lil_scalar_align_slot(kind, bits)
+    if slot >= 0 && m.scalar_aligns.len() > slot {
+        let cached = m.scalar_aligns.index_get(slot)
+        if cached > 0 { return Ok(cached) }
+        return Ok(fallback)
+    }
     let entries = domain_split(m.options.target.data_layout, "-")
     defer entries.drop()
     let prefix = kind + i64_text(bits) + ":"
@@ -485,34 +582,47 @@ fn lil_scalar_alignment(m: LilLowerer, kind: String, bits: i64, fallback: i64) -
 fn lil_layout(m: LilLowerer, raw: String, depth: i64) -> Result[LilLayout, String] {
     if depth > 96 { return Err("recursive or excessively nested LLVM layout: " + raw) }
     let ty = lil_type_key(raw)
-    if str_starts_with(ty, "errunion:") {
-        return Ok(LilLayout { size: lil_aligned(4 + (try lil_error_size(m, ty, depth + 1)), 4), align: 4 })
-    }
-    let llvm = try lil_type(m, ty)
     let ptr = lil_pointer_bits(m) / 8
-    if llvm == "void" { return Ok(LilLayout { size: 0, align: 1 }) }
-    if llvm == "ptr" { return Ok(LilLayout { size: ptr, align: ptr }) }
-    if llvm == "%keel.text" { return Ok(LilLayout { size: 24, align: 8 }) }
-    if llvm == "%keel.dyn_trait" || str_starts_with(ty, "closure:") ||
-       str_starts_with(ty, "slice:") || str_starts_with(ty, "slice_mut:") {
-        return Ok(LilLayout { size: ptr * 2, align: ptr })
-    }
     let bits = lil_integer_bits(m, ty)
     if bits > 0 {
         let size = (bits + 7) / 8
+        let llvm = "i" + i64_text(bits)
         let default = if let Some(layout) = llvm_scalar_layout(llvm) { layout.align() } else { size }
         let align = try lil_scalar_alignment(m, "i", bits, default)
         return Ok(LilLayout { size: lil_aligned(size, align), align: align })
     }
+    if ty == "void" { return Ok(LilLayout { size: 0, align: 1 }) }
     if lil_float(ty) {
+        let llvm = if ty == "f32" { "float" } else { "double" }
         let layout = llvm_scalar_layout(llvm) ?? { return Err("unknown floating-point layout " + llvm) }
         let n = layout.size()
         let align = try lil_scalar_alignment(m, "f", n * 8, layout.align())
         return Ok(LilLayout { size: lil_aligned(n, align), align: align })
     }
+    if lil_is_text(ty) { return Ok(LilLayout { size: 24, align: 8 }) }
+    if ty == "mem" || ty == "arena_mgr" || ty == "arena" || str_starts_with(ty, "ref:") || str_starts_with(ty, "ptr:") ||
+       str_starts_with(ty, "ptr_mut:") || str_starts_with(ty, "fnptr:") || str_starts_with(ty, "fn:") {
+        return Ok(LilLayout { size: ptr, align: ptr })
+    }
+    if str_starts_with(ty, "dyn:") || str_starts_with(ty, "dyn_mut:") || str_starts_with(ty, "dyn_owned:") ||
+       str_starts_with(ty, "closure:") || str_starts_with(ty, "slice:") || str_starts_with(ty, "slice_mut:") {
+        return Ok(LilLayout { size: ptr * 2, align: ptr })
+    }
+    if let Some(cached) = m.layout_cache.get(ty) { return Ok(cached) }
+    if str_starts_with(ty, "errunion:") {
+        let res = LilLayout { size: lil_aligned(4 + (try lil_error_size(m, ty, depth + 1)), 4), align: 4 }
+        m.layout_cache.insert(ty, res)
+        return Ok(res)
+    }
     let mut layout = LilLayout { size: 0, align: 1 }
     if str_starts_with(ty, "opt:") {
-        let payload = try lil_layout(m, lil_option_payload(lil_inner(ty)), depth + 1)
+        let inner = lil_type_key(lil_inner(ty))
+        if lil_nullable(inner) {
+            let res = try lil_layout(m, inner, depth + 1)
+            m.layout_cache.insert(ty, res)
+            return Ok(res)
+        }
+        let payload = try lil_layout(m, lil_option_payload(inner), depth + 1)
         layout = lil_aggregate_layout(LilLayout { size: 1, align: 1 }, payload)
     } else if str_starts_with(ty, "res:") {
         let parts = try lil_result_parts(ty)
@@ -521,12 +631,14 @@ fn lil_layout(m: LilLowerer, raw: String, depth: i64) -> Result[LilLayout, Strin
         let err = try lil_layout(m, lil_option_payload(parts.index_get(1)), depth + 1)
         layout = lil_aggregate_layout(lil_aggregate_layout(LilLayout { size: 1, align: 1 }, ok), err)
     } else {
-        let info = m.types.get(ty) ?? { return Err("unknown layout " + ty) }
+        let info = m.types.get(ty) ?? { return Err("unsupported LLVM type " + ty) }
         if info.array >= 0 {
             let count = try lil_nat(try lil_word(m, info.array, 3))
             let element = try lil_layout(m, try lil_type_arg(m, info.array, 4), depth + 1)
             if element.size > 0 && count > 9223372036854775807 / element.size { return Err("array layout too large") }
-            return Ok(LilLayout { size: element.size * count, align: element.align })
+            let res = LilLayout { size: element.size * count, align: element.align }
+            m.layout_cache.insert(ty, res)
+            return Ok(res)
         }
         if info.kind == "ENUM" {
             let tag = try lil_layout(m, lil_enum_tag(info), depth + 1)
@@ -545,7 +657,9 @@ fn lil_layout(m: LilLowerer, raw: String, depth: i64) -> Result[LilLayout, Strin
             layout = LilLayout { size: layout.size, align: lil_max(layout.align, info.alignment) }
         }
     }
-    return Ok(LilLayout { size: lil_aligned(layout.size, layout.align), align: layout.align })
+    let final_layout = LilLayout { size: lil_aligned(layout.size, layout.align), align: layout.align }
+    m.layout_cache.insert(ty, final_layout)
+    return Ok(final_layout)
 }
 
 fn lil_enum_tag(info: LilType) -> String {
@@ -614,6 +728,15 @@ fn lil_struct_fields(m: LilLowerer, ty: String, physical: DomainVec[String], fie
 }
 
 fn lil_join(parts: DomainVec[String], separator: String) -> String {
+    let n = parts.len()
+    if n == 0 { return "" }
+    if n == 1 { return parts.index_get(0) }
+    if n == 2 { return parts.index_get(0) + separator + parts.index_get(1) }
+    if n == 3 { return parts.index_get(0) + separator + parts.index_get(1) + separator + parts.index_get(2) }
+    if n == 4 {
+        return parts.index_get(0) + separator + parts.index_get(1) + separator +
+               parts.index_get(2) + separator + parts.index_get(3)
+    }
     let out = buf_new()
     let mut first = true
     for part in parts {
@@ -655,6 +778,30 @@ fn lil_define_type(m: LilLowerer, ty: String, info: LilType) -> Result[void, Str
 }
 
 fn lil_field(b: LilBody, ty: String, name: String, index: i64) -> Result[LilField, String] {
+    let m = b.module
+    let info = m.types.get(ty) ?? { return Err("unknown struct " + ty) }
+    if !(info.packed && info.alignment > 1) && m.field_alignments.is_empty() {
+        let mut at = info.node + 3
+        let end = lil_next(m, info.node)
+        let mut pos = 0
+        while at < end {
+            if lil_text(m, at) == "[" || lil_text(m, at) == "]" { at += 1; continue }
+            let param = try lil_parameter(m, at, false)
+            if index >= 0 {
+                if pos == index {
+                    if param.name == name {
+                        return Ok(LilField { name: param.name, ty: lil_struct_field_type(ty, param), path: i64_text(pos) })
+                    }
+                    return Err("invalid index for field " + ty + "." + name)
+                }
+            } else if param.name == name {
+                return Ok(LilField { name: param.name, ty: lil_struct_field_type(ty, param), path: i64_text(pos) })
+            }
+            pos += 1
+            at = param.next
+        }
+        return Err("unknown field " + ty + "." + name)
+    }
     let fields = DomainVec[LilField].new()
     let physical = DomainVec[String].new()
     defer fields.drop()
