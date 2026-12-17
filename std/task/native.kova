@@ -1,0 +1,94 @@
+//! Native, non-suspending worker batches for independent, finite CPU work.
+//! The raw operations return C function pointers so using borrowed addresses
+//! always requires an unsafe block, including through a forwarding function.
+package std.task.native
+
+import std.mem.{__alloc_state, __free_state}
+import rt.atomic.{MemoryOrder, atomic_load_u64, atomic_store_u64, atomic_fetch_add_u64}
+
+extern "C" fn keel_os_worker_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
+extern "C" fn keel_os_thread_join(thread: usize)
+
+// The entry may copy these fields, but must not retain any addresses after
+// returning. Each index is private to one worker, context is shared.
+pub struct WorkerScope {
+    pub context: i64,
+    pub index: i64,
+    pub queue: i64,
+}
+
+// A single atomic ticket word. Cancellation replaces the cursor with a
+// negative sentinel. Even a racing fetch cannot cross the cancellation
+// boundary and claim a new ticket. Claimed work must still be completed.
+pub fn work_queue(count: i64) -> i64 {
+    if count < 0 { return 0 }
+    let queue = __alloc_state(16)
+    if queue != 0 {
+        atomic_store_u64(builtin.lossy_to[usize](queue), 0, MemoryOrder.Release)
+        unsafe { ptr_store[i64](queue + 8, 0, count) }
+    }
+    return queue
+}
+
+// Pass a live queue only. A negative ticket means exhausted or cancelled.
+pub fn work_next() -> extern "C" fn(i64) -> i64 {
+    let next: extern "C" fn(i64) -> i64 = |queue| {
+        let index = builtin.lossy_to[i64](atomic_fetch_add_u64(builtin.lossy_to[usize](queue), 1))
+        if index < 0 || index >= unsafe { ptr_load[i64](queue + 8, 0) } { return -1 }
+        return index
+    }
+    return next
+}
+
+pub fn work_cancel() -> extern "C" fn(i64) -> void {
+    let cancel: extern "C" fn(i64) -> void = |queue| {
+        atomic_store_u64(builtin.lossy_to[usize](queue), 9223372036854775808, MemoryOrder.SeqCst)
+    }
+    return cancel
+}
+
+// Only the queue's creator may destroy it, after joining every borrower.
+pub fn work_destroy() -> extern "C" fn(i64) -> void {
+    let destroy: extern "C" fn(i64) -> void = |queue| { __free_state(queue) }
+    return destroy
+}
+
+// The caller owns context through completion. The entry receives a pointer
+// to WorkerScope and must drain tickets to exhaustion, or explicitly cancel.
+// Callbacks cannot depend on a peer starting (OS admission can fail).
+// A false return guarantees no entry ran. Once any worker is admitted, all
+// records are valid and the caller is responsible for inspecting each result.
+pub fn native_workers() -> extern "C" fn(i64, i64, i64, extern "C" fn(*mut void) -> void) -> bool {
+    let run: extern "C" fn(i64, i64, i64, extern "C" fn(*mut void) -> void) -> bool = |count, limit, shared, entry| {
+        if count < 0 || limit <= 0 { return false }
+        if count == 0 { return true }
+        let workers = if limit < count { limit } else { count }
+        let stride = sizeof[WorkerScope]() + sizeof[usize]()
+        if workers > 9223372036854775807 / stride { return false }
+        let queue = work_queue(count)
+        if queue == 0 { return false }
+        defer __free_state(queue)
+        let batch = __alloc_state(stride * workers)
+        if batch == 0 { return false }
+        defer __free_state(batch)
+        for i in 0..workers {
+            let address = batch + i * stride
+            let handle = address + sizeof[WorkerScope]()
+            unsafe {
+                ptr_store[WorkerScope](address, 0, WorkerScope { context: shared, index: i, queue: queue })
+                let arg = ptr.from_addr[*mut void](builtin.lossy_to[usize](address))
+                if !keel_os_worker_start(ptr.from_addr[*mut usize](builtin.lossy_to[usize](handle)), entry, arg) {
+                    ptr_store[usize](handle, 0, 0)
+                    entry(arg)
+                }
+            }
+        }
+        for i in 0..workers {
+            let handle = batch + i * stride + sizeof[WorkerScope]()
+            let thread = unsafe { ptr_load[usize](handle, 0) }
+            if thread != 0 { unsafe { keel_os_thread_join(thread) } }
+        }
+        return true
+    }
+    return run
+}
