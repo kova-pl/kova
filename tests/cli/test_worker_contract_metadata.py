@@ -1,0 +1,62 @@
+"""Worker callbacks must keep their contracts outside the SDK and across .bmeta."""
+
+
+import pytest
+
+from test_diag_agent_format import strict_json
+
+
+PROVIDER = """package callback_api
+@io
+pub fn apply(n: i64, transform: @no_suspend fn(i64) -> i64) -> i64 {
+    return transform(n)
+}
+"""
+
+CONSUMER = """import callback_api.{apply}
+@thread_bound
+struct Owner { value: i64 }
+@io
+fn main() -> i64 {
+    let owner = Owner { value: 3 }
+    return apply(39, |n| { return n + owner.value })
+}
+"""
+
+
+@pytest.mark.parametrize(("annotation", "capability"), [
+    ("callback_sync", "Sync"),
+    ("callback_send", "Send"),
+])
+def test_worker_contract_survives_metadata_and_invalidates_cache(kova, annotation, capability):
+    (kova.directory / "producer").mkdir()
+    library = kova.source("producer/callback_api.kova", PROVIDER)
+    metadata = kova.directory / "callback_api.bmeta"
+    plain = kova.run("check", library, "--emit-bmeta").stdout
+    metadata.write_bytes(plain)
+    consumer = kova.source("main.kova", CONSUMER)
+    kova.run("check", consumer)
+
+    provider = PROVIDER.replace("@io", f"@{annotation}(transform)\n@scoped(transform)\n@io")
+    kova.source(library, provider)
+    raw = kova.run("check", library, "--emit-bmeta").stdout
+    summary = strict_json(raw)["summary"]
+    assert "callback_contracts_v1" in summary["required_extensions"]
+    [signature] = summary["fns"]
+    assert signature["param_names"] == ["n", "transform"]
+    attrs = {item["name"]: item["args"] for item in signature["annotations"]}
+    assert attrs[annotation] == attrs["scoped"] == ["transform"]
+    for layer in ("l1_public_contract", "l3_entry_abi"):
+        assert summary["bmeta_layers"][layer] != strict_json(plain)["summary"]["bmeta_layers"][layer]
+
+    kova.run("build", library, "--emit-obj", "-o", "api.o")
+    (kova.directory / library).unlink()
+    metadata.write_bytes(raw)
+    error = kova.run("check", consumer, status=1).stderr.decode()
+    assert "E0905" in error and capability in error, error
+    kova.source(consumer, CONSUMER.replace("@thread_bound\n", ""))
+    kova.run("run", consumer, "--link-lib=api.o", status=42)
+
+    # A missing parameter name must not silently drop an imported obligation.
+    metadata.write_bytes(raw.replace(b'"param_names":["n","transform"]', b'"param_names":["n"]'))
+    assert "E0891" in {item["code"] for item in kova.diagnostics(consumer)}

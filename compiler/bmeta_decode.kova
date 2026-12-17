@@ -451,7 +451,12 @@ fn bmeta_read_signature(input_scope: InputScope, out: i64, node: i64, name: Stri
         let annotation = ivec_get(annotations, index)
         let annotation_name = bmeta_string(input_scope, bmeta_field(input_scope, annotation, "name"))
         let args = bmeta_array(bmeta_field(input_scope, annotation, "args"))
-        if str_eq(annotation_name, "inline") {
+        if bmeta_callback_annotation(annotation_name) {
+            // bmeta_validate_signature accepts only named parameters and commas.
+            buf_push_str(out, "@" + annotation_name + "(")
+            for arg in 0..ivec_len(args) { buf_push_str(out, bmeta_string(input_scope, ivec_get(args, arg))) }
+            buf_push_str(out, ") ")
+        } else if str_eq(annotation_name, "inline") {
             if ivec_len(args) == 0 {
                 buf_push_str(out, "@inline ")
             } else if ivec_len(args) == 1 ||
@@ -1629,7 +1634,7 @@ fn bmeta_valid_comptime_body(body: String) -> bool {
 fn bmeta_known_extension(feature: String) -> bool {
     return str_eq(feature, "annotations") || str_eq(feature, "comptime") || str_eq(feature, "target_layout") ||
         str_eq(feature, "const_generics") || str_eq(feature, "dyn_trait") || feature == "qualified_imports" ||
-        feature == "scoped_mut_callbacks_v2" || feature == "siv_trait_coherence_v1" || feature == "impl_evidence_v1"
+        feature == "callback_contracts_v1" || feature == "scoped_mut_callbacks_v2" || feature == "siv_trait_coherence_v1" || feature == "impl_evidence_v1"
 }
 
 fn bmeta_check_extensions(report_scope: ReportScope, request_scope: RequestScope, metadata_input: InputScope, requirements: i64, file: String) -> bool {
@@ -1719,11 +1724,41 @@ fn bmeta_parameter_flags(input_scope: InputScope, flags_node: i64, count: i64) -
     return true
 }
 
+fn bmeta_callback_annotation(name: String) -> bool {
+    return name == "callback_sync" || name == "callback_send" || name == "scoped"
+}
+
+fn bmeta_validate_callbacks(input_scope: InputScope, node: i64, count: i64) -> bool {
+    let annotations = bmeta_array(bmeta_field(input_scope, node, "annotations"))
+    for i in 0..ivec_len(annotations) {
+        let annotation = ivec_get(annotations, i)
+        if !bmeta_callback_annotation(bmeta_string(input_scope, bmeta_field(input_scope, annotation, "name"))) { continue }
+        let names = bmeta_array(bmeta_field(input_scope, node, "param_names"))
+        let args = bmeta_array(bmeta_field(input_scope, annotation, "args"))
+        if ivec_len(names) != count || ivec_len(args) % 2 != 1 { return false }
+        for arg in 0..ivec_len(args) {
+            let text = bmeta_string(input_scope, ivec_get(args, arg))
+            if arg % 2 == 1 {
+                if text != "," { return false }
+                continue
+            }
+            if !bmeta_identifier(text, false) { return false }
+            let mut matches = 0
+            for n in 0..count {
+                if text == bmeta_string(input_scope, ivec_get(names, n)) { matches += 1 }
+            }
+            if matches != 1 { return false }
+        }
+    }
+    return true
+}
+
 fn bmeta_validate_signature(input_scope: InputScope, node: i64, v3: bool) -> bool {
     let params_node = bmeta_field(input_scope, node, "params")
     let params = bmeta_array(params_node)
     if params_node != 0 && ivec_get(params_node, 0) != 91 { return false }
     let count = ivec_len(params)
+    if !bmeta_validate_callbacks(input_scope, node, count) { return false }
     let scoped_node = bmeta_field(input_scope, node, "scoped_mut_cb_mask")
     let scoped = bmeta_array(scoped_node)
     if scoped_node != 0 && (ivec_get(scoped_node, 0) != TOK_LBRACKET || ivec_len(scoped) != count) { return false }
