@@ -228,8 +228,15 @@ class StreamingPasses(unittest.TestCase):
         self.assertIn("pir_verify_semantics(pir, contracts)", source)
         verifier = (ROOT / "compiler/pir/pir_borrow_verify.kova").read_text(encoding="utf-8")
         walk = verifier.split("pub fn pir_verify_semantics(", 1)[1]
-        self.assertLess(walk.index("if (pod.effect_mask & PIR_EFFECT_SUSPEND) == 0 { continue }"),
-                        walk.index("pb_verify_function(pools, pod,"))
+        # Both execution modes consume the same filtered index list.
+        self.assertEqual(walk.count("suspend_indices.push("), 1)
+        self.assertIn("if (pools.pods.index_get(i).effect_mask & PIR_EFFECT_SUSPEND) != 0 { "
+                      "suspend_indices.push(i) }", " ".join(walk.split()))
+        self.assertLess(walk.index("suspend_indices.push(i)"), walk.index("for idx in suspend_indices"))
+        self.assertIn("pb_verify_suspend_pods_parallel(pir, pools, suspend_indices,", walk)
+        worker = walk.split("fn pb_run_verify_worker(", 1)[1].split("fn pb_start_verify_worker(", 1)[0]
+        self.assertIn("job.pools.pods.index_get(job.suspend_indices.index_get(idx))", worker)
+        self.assertIn("pb_verify_function(job.pools, pod,", worker)
 
 
 class LocalReuse(CompilerTest):
