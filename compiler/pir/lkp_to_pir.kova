@@ -2458,7 +2458,59 @@ fn kprc_encode_body(mut out: DomainBytes, pir: PirModule, pools: PirReadPools, p
     return Ok(void)
 }
 
-pub fn lkp_pir_cache_encode(pir: PirModule) -> Result[DomainBytes, String] {
+fn lkpp_snapshot_from_pir(pir: PirModule, proof: PirRelations,
+                          spans: DomainVec[PirPodRelationSpan]) -> Option[PirCachedSnapshot] {
+    let raw = pir.pools()
+    defer { pir.mark_publishable() catch {} }
+    let Some(pods) = raw.pods.try_clone_owned() else { return None }
+    let Some(insts) = raw.insts.try_clone_owned() else { pods.drop(); return None }
+    let Some(operands) = raw.operands.try_clone_owned() else { pods.drop(); insts.drop(); return None }
+    let Some(sp) = raw.spans.try_clone_owned() else { pods.drop(); insts.drop(); operands.drop(); return None }
+    let Some(edges) = raw.edges.try_clone_owned() else { pods.drop(); insts.drop(); operands.drop(); sp.drop(); return None }
+    let Some(scopes) = raw.scopes.try_clone_owned() else { pods.drop(); insts.drop(); operands.drop(); sp.drop(); edges.drop(); return None }
+    let Some(extra) = raw.extra_u32_pool.try_clone_owned() else { pods.drop(); insts.drop(); operands.drop(); sp.drop(); edges.drop(); scopes.drop(); return None }
+    let Some(files) = raw.files.try_clone_owned() else { pods.drop(); insts.drop(); operands.drop(); sp.drop(); edges.drop(); scopes.drop(); extra.drop(); return None }
+    let content = raw.content.slice_owned(0, raw.content.len()) catch {
+        pods.drop(); insts.drop(); operands.drop(); sp.drop(); edges.drop(); scopes.drop(); extra.drop(); files.drop()
+        return None
+    }
+    let Some(decl_reads) = raw.decl_reads.try_clone_owned() else {
+        pods.drop(); insts.drop(); operands.drop(); sp.drop(); edges.drop(); scopes.drop(); extra.drop(); files.drop(); content.drop()
+        return None
+    }
+    let pools = PirPools {
+        pods: pods, insts: insts, operands: operands, spans: sp, edges: edges,
+        scopes: scopes, extra_u32_pool: extra, files: files, content: content, decl_reads: decl_reads,
+    }
+    let Some(rel_words) = proof.words.try_clone_owned() else {
+        pools.destroy(); return None
+    }
+    let rel_names = proof.names.slice_owned(0, proof.names.len()) catch {
+        pools.destroy(); rel_words.drop(); return None
+    }
+    let Some(pod_rel_spans) = spans.try_clone_owned() else {
+        pools.destroy(); rel_words.drop(); rel_names.drop(); return None
+    }
+    return Some(PirCachedSnapshot {
+        pools: pools, rel_words: rel_words, rel_names: rel_names, pod_rel_spans: pod_rel_spans,
+    })
+}
+
+pub fn lkp_pir_cache_header_digest(data: DomainBytes) -> Option[PirDigest] {
+    if data.len() < KPRC_HEADER_BYTES { return None }
+    let base = builtin.lossy_to[i64](unsafe { builtin.addr(data.as_mut_ptr()) })
+    if builtin.to[u64](kprc_read_u32(base, 0)) != KPRC_MAGIC { return None }
+    if builtin.to[u64](kprc_read_u16(base, 4)) != KPRC_VERSION || kprc_read_u16(base, 6) != 0 {
+        return None
+    }
+    return Some(PirDigest {
+        word0: kprc_read_u64(base, 8), word1: kprc_read_u64(base, 16),
+        word2: kprc_read_u64(base, 24), word3: kprc_read_u64(base, 32),
+    })
+}
+
+pub fn lkp_pir_cache_encode_with_snapshot(pir: PirModule,
+                                          build_snapshot: bool) -> Result[(DomainBytes, Option[PirCachedSnapshot], PirDigest), String] {
     if !pir.is_publishable() { return Err("PIR cache encode requires publishable PIR") }
     let proof = pir.relations() catch { return Err("missing PIR relations for cache") }
     let pools = pir.read_pools()
@@ -2493,10 +2545,16 @@ pub fn lkp_pir_cache_encode(pir: PirModule) -> Result[DomainBytes, String] {
         ptr_store[u64](base + 24, 0, digest.word2)
         ptr_store[u64](base + 32, 0, digest.word3)
     }
-    return Ok(move out)
+    let snap: Option[PirCachedSnapshot] = if build_snapshot { lkpp_snapshot_from_pir(pir, proof, spans) } else { None }
+    return Ok((move out, snap, digest))
 }
 
-pub fn lkp_pir_cache_decode(data: DomainBytes) -> Result[PirCachedSnapshot, String] {
+pub fn lkp_pir_cache_encode(pir: PirModule) -> Result[DomainBytes, String] {
+    let (out, _snap, _digest) = try lkp_pir_cache_encode_with_snapshot(pir, false)
+    return Ok(out)
+}
+
+pub fn lkp_pir_cache_decode_digest(data: DomainBytes) -> Result[(PirCachedSnapshot, PirDigest), String] {
     let size = data.len()
     if size < KPRC_HEADER_BYTES { return Err("truncated PIR cache snapshot") }
     let base = builtin.lossy_to[i64](unsafe { builtin.addr(data.as_mut_ptr()) })
@@ -2553,6 +2611,11 @@ pub fn lkp_pir_cache_decode(data: DomainBytes) -> Result[PirCachedSnapshot, Stri
         snap.destroy()
         return Err("invalid PIR cache snapshot payload")
     }
+    return Ok((snap, expected))
+}
+
+pub fn lkp_pir_cache_decode(data: DomainBytes) -> Result[PirCachedSnapshot, String] {
+    let (snap, _digest) = try lkp_pir_cache_decode_digest(data)
     return Ok(snap)
 }
 

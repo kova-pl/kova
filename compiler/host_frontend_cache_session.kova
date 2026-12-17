@@ -27,10 +27,85 @@ import frontend_cache_port
 import stage1.storage.text.{domain_split}
 import std.text.{contains, ends_with, find_byte_offset, starts_with}
 import pir_abi_image
-import stage1.pir.pir_model.{PirDigest}
+import stage1.pir.pir_model.{PirDigest, pir_blake3_fast, pir_digest_eq}
 import stage1.pir.pir_verify_scc.{PirEffectContract}
+import stage1.pir.lkp_to_pir.{PirCachedSnapshot, lkp_pir_cache_header_digest, lkp_pir_cache_decode_digest}
+import std.mem.{ArenaMgr}
 import host_frontend_cache_inputs
 import host_frontend_cache_entry
+
+extern "C" fn keel_rt_host_daemon_in_server() -> i32
+
+const HFC_WARM_KPRF_MAX_ENTRIES: i64 = 32
+const HFC_WARM_KPRF_MAX_BYTES: i64 = 134217728
+const HFC_WARM_KPRC_MAX_ENTRIES: i64 = 64
+const HFC_WARM_KPRC_MAX_BYTES: i64 = 134217728
+const HFC_WARM_KPRI_MAX_ENTRIES: i64 = 64
+const HFC_WARM_KPRI_MAX_BYTES: i64 = 16777216
+
+struct HfcWarmFileStamp {
+    device: u64,
+    inode: u64,
+    size: i64,
+    mtime_ns: i64,
+    ctime_ns: i64,
+}
+
+struct HfcWarmKprfCell {
+    arena: ArenaMgr,
+    entry: HfcPirEntry,
+}
+
+fn hfc_warm_cell_alloc(arena: ArenaMgr, entry: HfcPirEntry) -> i64 {
+    let ptr = unsafe { calloc(1, sizeof[HfcWarmKprfCell]()) }
+    if ptr == 0 { return 0 }
+    unsafe { ptr_store[HfcWarmKprfCell](ptr, 0, HfcWarmKprfCell { arena: arena, entry: entry }) }
+    return ptr
+}
+
+fn hfc_warm_cell_entry(cell: i64) -> HfcPirEntry {
+    return unsafe { ptr_load[HfcWarmKprfCell](cell, 0).entry }
+}
+
+fn hfc_warm_cell_destroy(cell: i64) {
+    if cell == 0 { return }
+    let state = unsafe { ptr_load[HfcWarmKprfCell](cell, 0) }
+    hfc_destroy_pir_entry(state.entry)
+    state.arena.destroy()
+    unsafe { free(cell) }
+}
+
+struct HfcWarmKprf {
+    digest: PirDigest,
+    slot_path: DomainBytes,
+    stamp: HfcWarmFileStamp,
+    approx_bytes: i64,
+    last_used: i64,
+    pinned: bool,
+    cell: i64,
+}
+
+pub struct HfcPendingWarmKprf {
+    digest: PirDigest,
+    approx_bytes: i64,
+    cell: i64,
+}
+
+struct HfcWarmKprc {
+    digest: PirDigest,
+    approx_bytes: i64,
+    last_used: i64,
+    pinned: bool,
+    snapshot: PirCachedSnapshot,
+}
+
+struct HfcWarmKpri {
+    digest: PirDigest,
+    file_path: DomainBytes,
+    stamp: HfcWarmFileStamp,
+    data: DomainBytes,
+    last_used: i64,
+}
 
 struct HfcScope {
     capture: Option[HnoCapture] = None,
@@ -40,6 +115,10 @@ struct HfcScope {
     session: DomainVec[HfcSession],
     compiler_digest: DomainVec[DomainBytes],
     runtime_abi: DomainVec[DomainBytes],
+    warm_kprf: DomainVec[HfcWarmKprf],
+    warm_kprc: DomainVec[HfcWarmKprc],
+    warm_kpri: DomainVec[HfcWarmKpri],
+    warm_clock: DomainVec[i64],
 }
 
 // Bind only the operations needed by this request. Captures belong to the
@@ -66,11 +145,48 @@ fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
     let scope = frontend ?? { return None }
     return scope.gc_queue
 }
+fn hfc_destroy_warm_kprf(item: HfcWarmKprf) {
+    hfc_warm_cell_destroy(item.cell)
+    item.slot_path.drop()
+}
+
+pub fn hfc_destroy_pending_warm_kprf(item: HfcPendingWarmKprf) {
+    hfc_warm_cell_destroy(item.cell)
+}
+
+fn hfc_destroy_warm_kprc(item: HfcWarmKprc) {
+    item.snapshot.destroy()
+}
+
+fn hfc_destroy_warm_kpri(item: HfcWarmKpri) {
+    item.file_path.drop()
+    item.data.drop()
+}
+
+fn hfc_destroy_warm_caches(kprf: DomainVec[HfcWarmKprf], kprc: DomainVec[HfcWarmKprc],
+                           kpri: DomainVec[HfcWarmKpri], clock: DomainVec[i64]) {
+    for item in kprf { hfc_destroy_warm_kprf(item) }
+    kprf.drop()
+    for item in kprc { hfc_destroy_warm_kprc(item) }
+    kprc.drop()
+    for item in kpri { hfc_destroy_warm_kpri(item) }
+    kpri.drop()
+    clock.drop()
+}
+
 // A compiler entry owns its cache session and retained digest.
 pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn(HfcScope) -> T) -> T {
     let sessions = DomainVec[HfcSession].new()
     let compiler_digest = DomainVec[DomainBytes].new()
     let runtime_abi = DomainVec[DomainBytes].new()
+    let warm_kprf = DomainVec[HfcWarmKprf].try_owned_with_capacity(0) ?? DomainVec[HfcWarmKprf].new()
+    let warm_kprc = DomainVec[HfcWarmKprc].try_owned_with_capacity(0) ?? DomainVec[HfcWarmKprc].new()
+    let warm_kpri = DomainVec[HfcWarmKpri].try_owned_with_capacity(0) ?? DomainVec[HfcWarmKpri].new()
+    let warm_clock = DomainVec[i64].try_owned_with_capacity(4) ?? DomainVec[i64].new()
+    warm_clock.push(0)
+    warm_clock.push(0)
+    warm_clock.push(0)
+    warm_clock.push(0)
     defer sessions.drop()
     defer {
         for digest in compiler_digest { digest.drop() }
@@ -80,8 +196,10 @@ pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn(HfcScope)
         for digest in runtime_abi { digest.drop() }
         runtime_abi.drop()
     }
+    defer hfc_destroy_warm_caches(warm_kprf, warm_kprc, warm_kpri, warm_clock)
     let scope = HfcScope {
         services: services, session: sessions, compiler_digest: compiler_digest, runtime_abi: runtime_abi,
+        warm_kprf: warm_kprf, warm_kprc: warm_kprc, warm_kpri: warm_kpri, warm_clock: warm_clock,
     }
     defer host_frontend_end(Some(scope))
     return body(scope)
@@ -174,6 +292,8 @@ struct HfcSession {
     inputs: HfcInputs,
     base: Option[HfcEntry],
     pir_base: Option[HfcPirEntry] = None,
+    pir_base_borrowed: bool = false,
+    pir_base_warm_digest: PirDigest = PirDigest { word0: 0, word1: 0, word2: 0, word3: 0 },
     pir_bmetas: DomainMap[String, String],
     pir_loaded_ext: DomainMap[String, HfcFile],
     pending: DomainVec[HfcPackage],
@@ -228,7 +348,9 @@ fn hfc_destroy_session(session: HfcSession) {
     inputs.snapshot.destroy()
     if let Some(directory) = memo { directory.destroy() }
     if let Some(entry) = base { hfc_destroy_entry(entry) }
-    if let Some(entry) = pir_base { hfc_destroy_pir_entry(entry) }
+    if let Some(entry) = pir_base {
+        if !session.pir_base_borrowed { hfc_destroy_pir_entry(entry) }
+    }
     pir_bmetas.drop()
     pir_loaded_ext.drop()
     hfc_destroy_packages(pending)
@@ -375,7 +497,12 @@ fn hfc_set_session(frontend: Option[HfcScope], session: HfcSession) {
 
 pub fn host_frontend_end(frontend: Option[HfcScope]) {
     let Some(scope) = frontend else { return }
-    if let Some(session) = scope.session.pop() { hfc_destroy_session(session) }
+    if let Some(session) = scope.session.pop() {
+        if session.pir_base_borrowed {
+            hfc_warm_kprf_unpin(scope, session.pir_base_warm_digest)
+        }
+        hfc_destroy_session(session)
+    }
 }
 
 fn hfc_first_file_difference(current: DomainVec[HfcFile], previous: DomainVec[HfcFile]) -> String {
@@ -1246,8 +1373,16 @@ pub fn host_frontend_disable_patch(frontend: Option[HfcScope]) {
     session.projection_failed = false
     if let Some(entry) = session.base { hfc_destroy_entry(entry) }
     session.base = None
-    if let Some(entry) = session.pir_base { hfc_destroy_pir_entry(entry) }
+    if let Some(entry) = session.pir_base {
+        if session.pir_base_borrowed {
+            if let Some(scope) = frontend { hfc_warm_kprf_unpin(scope, session.pir_base_warm_digest) }
+        } else {
+            hfc_destroy_pir_entry(entry)
+        }
+    }
     session.pir_base = None
+    session.pir_base_borrowed = false
+    session.pir_base_warm_digest = PirDigest { word0: 0, word1: 0, word2: 0, word3: 0 }
     session.pir_bmetas.clear()
     session.pir_loaded_ext.clear()
     hfc_destroy_packages(session.pending)
@@ -1255,10 +1390,369 @@ pub fn host_frontend_disable_patch(frontend: Option[HfcScope]) {
     hfc_set_session(frontend, session)
 }
 
+// ── Bounded In-Memory Warm Cache (KPRF / KPRC / KPRI) for `kova daemon` ──────
+
+pub fn host_frontend_warm_enabled(frontend: Option[HfcScope]) -> bool {
+    if frontend.is_none() { return false }
+    if unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" { return false }
+    let mode = unsafe { keel_env_get("KEEL_WARM_MEM_CACHE") }
+    if mode == "0" || mode == "false" { return false }
+    if mode == "1" || mode == "true" { return true }
+    return unsafe { keel_rt_host_daemon_in_server() } != 0
+}
+
+fn hfc_warm_next_tick(scope: HfcScope) -> i64 {
+    let next = scope.warm_clock.index_get(0) + 1
+    scope.warm_clock.set(0, next)
+    return next
+}
+
+fn hfc_warm_bump_stat(scope: HfcScope, slot: i64) {
+    let next = scope.warm_clock.index_get(slot) + 1
+    scope.warm_clock.set(slot, next)
+}
+
+fn hfc_warm_file_stamp(path: String) -> Option[HfcWarmFileStamp] {
+    let st = hca_file_stamp(path) catch { return None }
+    return Some(HfcWarmFileStamp {
+        device: st.device, inode: st.inode, size: st.size,
+        mtime_ns: st.mtime_ns, ctime_ns: st.ctime_ns,
+    })
+}
+
+fn hfc_warm_stamp_eq(a: HfcWarmFileStamp, b: HfcWarmFileStamp) -> bool {
+    return a.device == b.device && a.inode == b.inode && a.size == b.size &&
+        a.mtime_ns == b.mtime_ns && a.ctime_ns == b.ctime_ns
+}
+
+fn hfc_bytes_eq_str(bytes: DomainBytes, text: String) -> bool {
+    let raw = text.as_bytes()
+    if bytes.len() != raw.len() { return false }
+    if raw.len() == 0 { return true }
+    let a = builtin.lossy_to[i64](unsafe { builtin.addr(bytes.as_mut_ptr()) })
+    let b = builtin.lossy_to[i64](unsafe { builtin.addr(raw.as_ptr()) })
+    for i in 0..raw.len() {
+        if unsafe { ptr_load[u8](a + i, 0) } != unsafe { ptr_load[u8](b + i, 0) } { return false }
+    }
+    return true
+}
+
+fn hfc_read_prefix_bytes(path: String, count_req: i64) -> Option[DomainBytes] {
+    if path == "" || count_req <= 0 { return None }
+    let fs = BuildCacheFs.open(hfc_dirname(path)) catch { return None }
+    defer fs.destroy()
+    let name = hfc_basename(path)
+    let mut data = DomainBytes.try_with_capacity(count_req) catch { return None }
+    let mut count_storage = DomainBytes.try_with_capacity(sizeof[usize]()) catch {
+        data.drop()
+        return None
+    }
+    defer count_storage.drop()
+    let count = unsafe { builtin.ptr_cast[*mut usize](count_storage.as_mut_ptr()) }
+    let status = unsafe { keel_osfs_read_at_bytes(fs.handle, name, builtin.lossy_to[usize](name.len()),
+        0, data.as_mut_ptr(), builtin.lossy_to[usize](count_req), count) }
+    if status != 0 || unsafe { *count } != builtin.lossy_to[usize](count_req) {
+        data.drop()
+        return None
+    }
+    data.set_len(count_req)
+    return Some(data)
+}
+
+fn hfc_warm_kprf_unpin(scope: HfcScope, digest: PirDigest) {
+    for i in 0..scope.warm_kprf.len() {
+        let mut item = scope.warm_kprf.index_get(i)
+        if item.pinned && pir_digest_eq(item.digest, digest) {
+            item.pinned = false
+            scope.warm_kprf.set(i, item)
+            return
+        }
+    }
+}
+
+fn hfc_warm_kprf_total_bytes(scope: HfcScope) -> i64 {
+    let mut total: i64 = 0
+    for item in scope.warm_kprf { total += item.approx_bytes }
+    return total
+}
+
+fn hfc_warm_kprf_evict(scope: HfcScope, needed_bytes: i64) {
+    while scope.warm_kprf.len() >= HFC_WARM_KPRF_MAX_ENTRIES ||
+        (scope.warm_kprf.len() > 0 && hfc_warm_kprf_total_bytes(scope) + needed_bytes > HFC_WARM_KPRF_MAX_BYTES) {
+        let mut victim: i64 = -1
+        let mut oldest: i64 = 0
+        for i in 0..scope.warm_kprf.len() {
+            let item = scope.warm_kprf.index_get(i)
+            if item.pinned { continue }
+            if victim < 0 || item.last_used < oldest {
+                victim = i
+                oldest = item.last_used
+            }
+        }
+        if victim < 0 { break }
+        let removed = scope.warm_kprf.index_get(victim)
+        let last = scope.warm_kprf.len() - 1
+        if victim < last { scope.warm_kprf.set(victim, scope.warm_kprf.index_get(last)) }
+        let _ = scope.warm_kprf.pop()
+        hfc_destroy_warm_kprf(removed)
+    }
+}
+
+fn hfc_warm_kprf_insert(scope: HfcScope, digest: PirDigest, slot_path: String,
+                        stamp: HfcWarmFileStamp, approx_bytes: i64, pinned: bool,
+                        cell: i64) {
+    if cell == 0 { return }
+    for i in 0..scope.warm_kprf.len() {
+        let mut existing = scope.warm_kprf.index_get(i)
+        if pir_digest_eq(existing.digest, digest) {
+            if let Ok(path_bytes) = DomainBytes.owned_from_str(slot_path) {
+                existing.slot_path.drop()
+                existing.slot_path = path_bytes
+                existing.stamp = stamp
+            }
+            existing.last_used = hfc_warm_next_tick(scope)
+            if pinned { existing.pinned = true }
+            scope.warm_kprf.set(i, existing)
+            hfc_warm_cell_destroy(cell)
+            return
+        }
+    }
+    let path_bytes = DomainBytes.owned_from_str(slot_path) catch {
+        hfc_warm_cell_destroy(cell)
+        return
+    }
+    hfc_warm_kprf_evict(scope, approx_bytes)
+    let tick = hfc_warm_next_tick(scope)
+    scope.warm_kprf.push(HfcWarmKprf {
+        digest: digest, slot_path: path_bytes, stamp: stamp,
+        approx_bytes: approx_bytes, last_used: tick, pinned: pinned,
+        cell: cell,
+    })
+}
+
+fn hfc_warm_kprc_total_bytes(scope: HfcScope) -> i64 {
+    let mut total: i64 = 0
+    for item in scope.warm_kprc { total += item.approx_bytes }
+    return total
+}
+
+fn hfc_warm_kprc_evict(scope: HfcScope, needed_bytes: i64) {
+    while scope.warm_kprc.len() >= HFC_WARM_KPRC_MAX_ENTRIES ||
+        (scope.warm_kprc.len() > 0 && hfc_warm_kprc_total_bytes(scope) + needed_bytes > HFC_WARM_KPRC_MAX_BYTES) {
+        let mut victim: i64 = -1
+        let mut oldest: i64 = 0
+        for i in 0..scope.warm_kprc.len() {
+            let item = scope.warm_kprc.index_get(i)
+            if item.pinned { continue }
+            if victim < 0 || item.last_used < oldest {
+                victim = i
+                oldest = item.last_used
+            }
+        }
+        if victim < 0 { break }
+        let removed = scope.warm_kprc.index_get(victim)
+        let last = scope.warm_kprc.len() - 1
+        if victim < last { scope.warm_kprc.set(victim, scope.warm_kprc.index_get(last)) }
+        let _ = scope.warm_kprc.pop()
+        hfc_destroy_warm_kprc(removed)
+    }
+}
+
+pub fn host_frontend_kprc_put(frontend: Option[HfcScope], digest: PirDigest,
+                              approx_bytes: i64, snapshot: PirCachedSnapshot) {
+    if !host_frontend_warm_enabled(frontend) {
+        snapshot.destroy()
+        return
+    }
+    let Some(scope) = frontend else { snapshot.destroy(); return }
+    for i in 0..scope.warm_kprc.len() {
+        let mut existing = scope.warm_kprc.index_get(i)
+        if pir_digest_eq(existing.digest, digest) {
+            existing.last_used = hfc_warm_next_tick(scope)
+            scope.warm_kprc.set(i, existing)
+            snapshot.destroy()
+            return
+        }
+    }
+    hfc_warm_kprc_evict(scope, approx_bytes)
+    let tick = hfc_warm_next_tick(scope)
+    scope.warm_kprc.push(HfcWarmKprc {
+        digest: digest, approx_bytes: approx_bytes, last_used: tick,
+        pinned: false, snapshot: snapshot,
+    })
+}
+
+pub fn host_frontend_kprc_acquire(frontend: Option[HfcScope], pir_bytes: DomainBytes,
+                                  trusted_digest: bool) -> Result[(PirCachedSnapshot, bool, PirDigest), String] {
+    if host_frontend_warm_enabled(frontend) {
+        if let Some(scope) = frontend {
+            let mut maybe_digest: Option[PirDigest] = None
+            if trusted_digest {
+                maybe_digest = lkp_pir_cache_header_digest(pir_bytes)
+            } else if let Some(hdr) = lkp_pir_cache_header_digest(pir_bytes) {
+                let payload = pir_bytes.slice(40, pir_bytes.len()) catch { return Err("cannot slice KPRC payload") }
+                let actual = pir_blake3_fast(payload)
+                payload.drop()
+                if pir_digest_eq(hdr, actual) { maybe_digest = Some(hdr) }
+            }
+            if let Some(digest) = maybe_digest {
+                for i in 0..scope.warm_kprc.len() {
+                    let mut item = scope.warm_kprc.index_get(i)
+                    if pir_digest_eq(item.digest, digest) {
+                        item.last_used = hfc_warm_next_tick(scope)
+                        item.pinned = true
+                        scope.warm_kprc.set(i, item)
+                        hfc_warm_bump_stat(scope, 2)
+                        hfc_debug("warm KPRC snapshot cache hit")
+                        return Ok((item.snapshot, true, digest))
+                    }
+                }
+            }
+            let (snap, digest) = try lkp_pir_cache_decode_digest(pir_bytes)
+            hfc_warm_kprc_evict(scope, pir_bytes.len())
+            let tick = hfc_warm_next_tick(scope)
+            scope.warm_kprc.push(HfcWarmKprc {
+                digest: digest, approx_bytes: pir_bytes.len(), last_used: tick,
+                pinned: true, snapshot: snap,
+            })
+            return Ok((snap, true, digest))
+        }
+    }
+    let (snap, digest) = try lkp_pir_cache_decode_digest(pir_bytes)
+    return Ok((snap, false, digest))
+}
+
+pub fn host_frontend_kprc_release(frontend: Option[HfcScope], digest: PirDigest,
+                                  borrowed: bool, snap: PirCachedSnapshot) {
+    if !borrowed {
+        snap.destroy()
+        return
+    }
+    let Some(scope) = frontend else { return }
+    for i in 0..scope.warm_kprc.len() {
+        let mut item = scope.warm_kprc.index_get(i)
+        if item.pinned && pir_digest_eq(item.digest, digest) {
+            item.pinned = false
+            scope.warm_kprc.set(i, item)
+            return
+        }
+    }
+}
+
+fn hfc_warm_kpri_total_bytes(scope: HfcScope) -> i64 {
+    let mut total: i64 = 0
+    for item in scope.warm_kpri { total += item.data.len() }
+    return total
+}
+
+fn hfc_warm_kpri_evict(scope: HfcScope, needed_bytes: i64) {
+    while scope.warm_kpri.len() >= HFC_WARM_KPRI_MAX_ENTRIES ||
+        (scope.warm_kpri.len() > 0 && hfc_warm_kpri_total_bytes(scope) + needed_bytes > HFC_WARM_KPRI_MAX_BYTES) {
+        let mut victim: i64 = -1
+        let mut oldest: i64 = 0
+        for i in 0..scope.warm_kpri.len() {
+            let item = scope.warm_kpri.index_get(i)
+            if victim < 0 || item.last_used < oldest {
+                victim = i
+                oldest = item.last_used
+            }
+        }
+        if victim < 0 { break }
+        let removed = scope.warm_kpri.index_get(victim)
+        let last = scope.warm_kpri.len() - 1
+        if victim < last { scope.warm_kpri.set(victim, scope.warm_kpri.index_get(last)) }
+        let _ = scope.warm_kpri.pop()
+        hfc_destroy_warm_kpri(removed)
+    }
+}
+
+pub fn host_frontend_kpri_read(frontend: Option[HfcScope], full_path: String) -> Option[DomainBytes] {
+    if !host_frontend_warm_enabled(frontend) { return None }
+    let Some(scope) = frontend else { return None }
+    let Some(stamp) = hfc_warm_file_stamp(full_path) else { return None }
+    for i in 0..scope.warm_kpri.len() {
+        let mut item = scope.warm_kpri.index_get(i)
+        if hfc_warm_stamp_eq(item.stamp, stamp) && hfc_bytes_eq_str(item.file_path, full_path) {
+            let copy = item.data.slice_owned(0, item.data.len()) catch { return None }
+            item.last_used = hfc_warm_next_tick(scope)
+            scope.warm_kpri.set(i, item)
+            hfc_warm_bump_stat(scope, 3)
+            hfc_debug("warm KPRI reader-index cache hit")
+            return Some(copy)
+        }
+    }
+    return None
+}
+
+pub fn host_frontend_kpri_put(frontend: Option[HfcScope], full_path: String, data: DomainBytes) {
+    if !host_frontend_warm_enabled(frontend) { return }
+    let Some(scope) = frontend else { return }
+    if data.len() <= 0 || data.len() > HFC_WARM_KPRI_MAX_BYTES { return }
+    let Some(stamp) = hfc_warm_file_stamp(full_path) else { return }
+    let digest = pir_blake3_fast(data)
+    for i in 0..scope.warm_kpri.len() {
+        let mut existing = scope.warm_kpri.index_get(i)
+        if hfc_bytes_eq_str(existing.file_path, full_path) {
+            if pir_digest_eq(existing.digest, digest) {
+                existing.stamp = stamp
+                existing.last_used = hfc_warm_next_tick(scope)
+                scope.warm_kpri.set(i, existing)
+                return
+            }
+            let copy = data.slice_owned(0, data.len()) catch { return }
+            existing.data.drop()
+            existing.digest = digest
+            existing.stamp = stamp
+            existing.data = copy
+            existing.last_used = hfc_warm_next_tick(scope)
+            scope.warm_kpri.set(i, existing)
+            return
+        }
+    }
+    let path_bytes = DomainBytes.owned_from_str(full_path) catch { return }
+    let copy = data.slice_owned(0, data.len()) catch { path_bytes.drop(); return }
+    hfc_warm_kpri_evict(scope, copy.len())
+    let tick = hfc_warm_next_tick(scope)
+    scope.warm_kpri.push(HfcWarmKpri {
+        digest: digest, file_path: path_bytes, stamp: stamp, data: copy, last_used: tick,
+    })
+}
+
+pub fn host_frontend_warm_cache_clear(frontend: Option[HfcScope]) {
+    let Some(scope) = frontend else { return }
+    let mut i: i64 = 0
+    while i < scope.warm_kprf.len() {
+        let item = scope.warm_kprf.index_get(i)
+        if item.pinned { i += 1; continue }
+        let last = scope.warm_kprf.len() - 1
+        if i < last { scope.warm_kprf.set(i, scope.warm_kprf.index_get(last)) }
+        let _ = scope.warm_kprf.pop()
+        hfc_destroy_warm_kprf(item)
+    }
+    i = 0
+    while i < scope.warm_kprc.len() {
+        let item = scope.warm_kprc.index_get(i)
+        if item.pinned { i += 1; continue }
+        let last = scope.warm_kprc.len() - 1
+        if i < last { scope.warm_kprc.set(i, scope.warm_kprc.index_get(last)) }
+        let _ = scope.warm_kprc.pop()
+        hfc_destroy_warm_kprc(item)
+    }
+    while scope.warm_kpri.len() > 0 {
+        if let Some(item) = scope.warm_kpri.pop() { hfc_destroy_warm_kpri(item) }
+    }
+}
+
 // ── PIR Package-Level Incremental Frontend Cache Session Operations ──────────
 
 fn hfc_pir_slot_name(state_key: String) -> String {
     return "pir-frontend-v1-" + build_str_slice(state_key, 0, 16) + ".kprf"
+}
+
+fn hfc_pir_slot_full_path(session: HfcSession) -> String {
+    let name = hfc_pir_slot_name(session.state_key)
+    if session.local != "" { return hfc_join(session.local, name) }
+    return hfc_join(session.cache_root, hfc_blob("pir-entries", session.state_key, ".kprf"))
 }
 
 fn hfc_pir_read_entry_bytes(session: HfcSession) -> Result[Option[DomainBytes], String] {
@@ -1406,62 +1900,186 @@ pub fn host_frontend_begin_pir(frontend: Option[HfcScope], project: i64, options
     session.state_key = cacheable_environment_fingerprint("frontend-pir-v1", [compiler, options_key, deps_digest])
     session.key = hfc_entry_key(session.state_key, session.inputs.files)
 
-    let raw = hfc_pir_read_entry_bytes(session) catch {
-        session.invalidations += 1
-        hfc_debug("corrupt PIR frontend cache read; rebuilding")
-        hfc_set_session(frontend, session)
-        return 1
-    }
-    if let Some(data) = raw {
-        let decoded = hfc_pir_decode_entry(data, session.state_key)
-        data.drop()
-        match decoded {
-            Ok(entry) => {
-                if !hfc_pir_validate_ext_deps(session, entry) {
-                    hfc_destroy_pir_entry(entry)
-                    session.invalidations += 1
-                    hfc_debug("PIR frontend cache external dependency changed; rebuilding")
-                } else if entry.key == session.key && entry.files.len() == session.inputs.files.len() {
-                    let mut all_match = true
-                    for i in 0..entry.files.len() {
-                        let a = entry.files.index_get(i)
-                        let b = session.inputs.files.index_get(i)
-                        if a.id != b.id || a.digest != b.digest { all_match = false; break }
-                    }
-                    if all_match {
-                        session.whole_hits = 1
-                        session.package_hits = entry.packages.len()
-                        session.mode = 1
-                        hfc_pir_restore_loaded(session, entry)
-                        session.pir_base = Some(entry)
-                        hfc_debug("PIR whole-program frontend cache hit")
-                    } else {
-                        hfc_destroy_pir_entry(entry)
-                        session.invalidations += 1
-                    }
-                } else {
-                    let patchable = hfc_pir_prepare_patches(session, entry) catch file {
-                        hfc_debug("PIR previous entry cannot patch " + file)
-                        session.invalidations += 1
-                        false
-                    }
-                    if patchable {
-                        session.pir_base = Some(entry)
-                        session.mode = 2
-                        session.package_misses = session.patches.len()
-                        for patch in session.patches {
-                            hfc_debug("PIR package patch candidate: " + entry.packages.index_get(patch.package_index).name)
+    let warm_enabled = host_frontend_warm_enabled(frontend)
+    let mut loaded_entry: Option[HfcPirEntry] = None
+    let mut loaded_borrowed = false
+    let mut loaded_digest = PirDigest { word0: 0, word1: 0, word2: 0, word3: 0 }
+    let mut load_failed = false
+
+    if warm_enabled {
+        let slot_path = hfc_pir_slot_full_path(session)
+        let maybe_stamp = hfc_warm_file_stamp(slot_path)
+        if let Some(stamp) = maybe_stamp {
+            if let Some(prefix) = hfc_read_prefix_bytes(slot_path, KPRF_HEADER_LEN) {
+                let maybe_hdr = hfc_pir_header_digest(prefix)
+                prefix.drop()
+                if let Some(hdr_digest) = maybe_hdr {
+                    for i in 0..scope.warm_kprf.len() {
+                        let mut item = scope.warm_kprf.index_get(i)
+                        let cached_entry = hfc_warm_cell_entry(item.cell)
+                        if pir_digest_eq(item.digest, hdr_digest) &&
+                            hfc_warm_stamp_eq(item.stamp, stamp) &&
+                            hfc_bytes_eq_str(item.slot_path, slot_path) &&
+                            cached_entry.state_key == session.state_key {
+                            item.last_used = hfc_warm_next_tick(scope)
+                            item.pinned = true
+                            scope.warm_kprf.set(i, item)
+                            hfc_warm_bump_stat(scope, 1)
+                            hfc_debug("warm KPRF cache hit")
+                            loaded_entry = Some(cached_entry)
+                            loaded_borrowed = true
+                            loaded_digest = hdr_digest
+                            break
                         }
-                    } else {
-                        hfc_destroy_pir_entry(entry)
-                        session.patches.clear()
                     }
                 }
-            },
-            Err(reason) => {
-                hfc_debug("PIR frontend cache rejected: " + reason)
+            }
+        }
+        if loaded_entry.is_none() && maybe_stamp.is_some() {
+            let raw = hfc_pir_read_entry_bytes(session) catch {
                 session.invalidations += 1
-            },
+                hfc_debug("corrupt PIR frontend cache read; rebuilding")
+                load_failed = true
+                None
+            }
+            if let Some(data) = raw {
+                match hfc_pir_verify_digest(data) {
+                    Ok(verified_digest) => {
+                        let mut reused = false
+                        for i in 0..scope.warm_kprf.len() {
+                            let mut item = scope.warm_kprf.index_get(i)
+                            let cached_entry = hfc_warm_cell_entry(item.cell)
+                            if pir_digest_eq(item.digest, verified_digest) && cached_entry.state_key == session.state_key {
+                                if let Some(stamp) = maybe_stamp {
+                                    if let Ok(pb) = DomainBytes.owned_from_str(slot_path) {
+                                        item.slot_path.drop()
+                                        item.slot_path = pb
+                                        item.stamp = stamp
+                                    }
+                                }
+                                item.last_used = hfc_warm_next_tick(scope)
+                                item.pinned = true
+                                scope.warm_kprf.set(i, item)
+                                hfc_warm_bump_stat(scope, 1)
+                                hfc_debug("warm KPRF content-digest hit")
+                                loaded_entry = Some(cached_entry)
+                                loaded_borrowed = true
+                                loaded_digest = verified_digest
+                                reused = true
+                                break
+                            }
+                        }
+                        if !reused {
+                            let entry_arena = ArenaMgr.unbounded()
+                            let approx_bytes = data.len()
+                            let decoded = with (mem: entry_arena) {
+                                hfc_pir_decode_entry_with_verify(data, session.state_key, false)
+                            }
+                            match decoded {
+                                Ok((entry, _d)) => {
+                                    let cell = hfc_warm_cell_alloc(entry_arena, entry)
+                                    if cell == 0 {
+                                        hfc_destroy_pir_entry(entry)
+                                        entry_arena.destroy()
+                                    } else {
+                                        let stamp = maybe_stamp ?? HfcWarmFileStamp { device: 0, inode: 0, size: 0, mtime_ns: 0, ctime_ns: 0 }
+                                        hfc_warm_kprf_insert(scope, verified_digest, slot_path, stamp, approx_bytes, true, cell)
+                                        for i in 0..scope.warm_kprf.len() {
+                                            let item = scope.warm_kprf.index_get(i)
+                                            if pir_digest_eq(item.digest, verified_digest) {
+                                                loaded_entry = Some(hfc_warm_cell_entry(item.cell))
+                                                loaded_borrowed = true
+                                                loaded_digest = verified_digest
+                                                break
+                                            }
+                                        }
+                                    }
+                                },
+                                Err(reason) => {
+                                    entry_arena.destroy()
+                                    hfc_debug("PIR frontend cache rejected: " + reason)
+                                    session.invalidations += 1
+                                },
+                            }
+                        }
+                    },
+                    Err(reason) => {
+                        hfc_debug("PIR frontend cache rejected: " + reason)
+                        session.invalidations += 1
+                    },
+                }
+                data.drop()
+            }
+        }
+    } else {
+        let raw = hfc_pir_read_entry_bytes(session) catch {
+            session.invalidations += 1
+            hfc_debug("corrupt PIR frontend cache read; rebuilding")
+            load_failed = true
+            None
+        }
+        if let Some(data) = raw {
+            let decoded = hfc_pir_decode_entry(data, session.state_key)
+            data.drop()
+            match decoded {
+                Ok(entry) => { loaded_entry = Some(entry) },
+                Err(reason) => {
+                    hfc_debug("PIR frontend cache rejected: " + reason)
+                    session.invalidations += 1
+                },
+            }
+        }
+    }
+
+    if !load_failed {
+        if let Some(entry) = loaded_entry {
+            if !hfc_pir_validate_ext_deps(session, entry) {
+                if loaded_borrowed { hfc_warm_kprf_unpin(scope, loaded_digest) }
+                else { hfc_destroy_pir_entry(entry) }
+                session.invalidations += 1
+                hfc_debug("PIR frontend cache external dependency changed; rebuilding")
+            } else if entry.key == session.key && entry.files.len() == session.inputs.files.len() {
+                let mut all_match = true
+                for i in 0..entry.files.len() {
+                    let a = entry.files.index_get(i)
+                    let b = session.inputs.files.index_get(i)
+                    if a.id != b.id || a.digest != b.digest { all_match = false; break }
+                }
+                if all_match {
+                    session.whole_hits = 1
+                    session.package_hits = entry.packages.len()
+                    session.mode = 1
+                    hfc_pir_restore_loaded(session, entry)
+                    session.pir_base = Some(entry)
+                    session.pir_base_borrowed = loaded_borrowed
+                    session.pir_base_warm_digest = loaded_digest
+                    hfc_debug("PIR whole-program frontend cache hit")
+                } else {
+                    if loaded_borrowed { hfc_warm_kprf_unpin(scope, loaded_digest) }
+                    else { hfc_destroy_pir_entry(entry) }
+                    session.invalidations += 1
+                }
+            } else {
+                let patchable = hfc_pir_prepare_patches(session, entry) catch file {
+                    hfc_debug("PIR previous entry cannot patch " + file)
+                    session.invalidations += 1
+                    false
+                }
+                if patchable {
+                    session.pir_base = Some(entry)
+                    session.pir_base_borrowed = loaded_borrowed
+                    session.pir_base_warm_digest = loaded_digest
+                    session.mode = 2
+                    session.package_misses = session.patches.len()
+                    for patch in session.patches {
+                        hfc_debug("PIR package patch candidate: " + entry.packages.index_get(patch.package_index).name)
+                    }
+                } else {
+                    if loaded_borrowed { hfc_warm_kprf_unpin(scope, loaded_digest) }
+                    else { hfc_destroy_pir_entry(entry) }
+                    session.patches.clear()
+                }
+            }
         }
     }
     hfc_set_session(frontend, session)
@@ -1515,12 +2133,13 @@ pub fn host_frontend_pir_check_patch(frontend: Option[HfcScope], changed_meta: S
     return Ok((pkg, contract))
 }
 
-pub fn host_frontend_pir_encode_patched(frontend: Option[HfcScope], updated_abi: PirAbiImage,
-                                        updated_forms: String,
-                                        updated_pir_bytes: DomainBytes,
-                                        updated_contracts: DomainVec[PirEffectContract],
-                                        updated_digests: DomainMap[String, PirDigest],
-                                        is_final: bool) -> Result[DomainBytes, String] {
+pub fn host_frontend_pir_encode_patched_warm(frontend: Option[HfcScope], updated_abi: PirAbiImage,
+                                             updated_forms: String,
+                                             updated_pir_bytes: DomainBytes,
+                                             updated_contracts: DomainVec[PirEffectContract],
+                                             updated_digests: DomainMap[String, PirDigest],
+                                             is_final: bool,
+                                             pending_warm: Option[DomainVec[HfcPendingWarmKprf]]) -> Result[DomainBytes, String] {
     let Some(session) = hfc_session(frontend) else { return Err("no frontend session") }
     let Some(entry) = session.pir_base else { return Err("missing PIR base entry") }
     let files = if is_final { session.inputs.files } else { entry.files }
@@ -1532,15 +2151,62 @@ pub fn host_frontend_pir_encode_patched(frontend: Option[HfcScope], updated_abi:
         pir_bytes: updated_pir_bytes, forms: updated_forms, views: entry.views,
         contracts: updated_contracts, digests: updated_digests,
     }
-    return hfc_pir_encode_entry(temp)
+    let encoded = try hfc_pir_encode_entry(temp)
+    if is_final && host_frontend_warm_enabled(frontend) {
+        if let Some(out_warm) = pending_warm {
+            if let Some(digest) = hfc_pir_header_digest(encoded) {
+                let entry_arena = ArenaMgr.unbounded()
+                let cloned = with (mem: entry_arena) { hfc_pir_clone_entry(temp) }
+                if let Ok(cloned_entry) = cloned {
+                    let cell = hfc_warm_cell_alloc(entry_arena, cloned_entry)
+                    if cell != 0 {
+                        out_warm.push(HfcPendingWarmKprf {
+                            digest: digest, approx_bytes: encoded.len(), cell: cell,
+                        })
+                    } else {
+                        hfc_destroy_pir_entry(cloned_entry)
+                        entry_arena.destroy()
+                    }
+                } else {
+                    entry_arena.destroy()
+                }
+            }
+        }
+    }
+    return Ok(encoded)
 }
 
-pub fn host_frontend_pir_commit_patch(frontend: Option[HfcScope], encoded: DomainBytes, is_final: bool) -> Result[void, String] {
-    let Some(mut session) = hfc_session(frontend) else { return Err("no frontend session") }
-    let Some(old_entry) = session.pir_base else { return Err("missing PIR base entry") }
+pub fn host_frontend_pir_encode_patched(frontend: Option[HfcScope], updated_abi: PirAbiImage,
+                                        updated_forms: String,
+                                        updated_pir_bytes: DomainBytes,
+                                        updated_contracts: DomainVec[PirEffectContract],
+                                        updated_digests: DomainMap[String, PirDigest],
+                                        is_final: bool) -> Result[DomainBytes, String] {
+    return host_frontend_pir_encode_patched_warm(frontend, updated_abi, updated_forms,
+        updated_pir_bytes, updated_contracts, updated_digests, is_final, None)
+}
+
+pub fn host_frontend_pir_commit_patch_warm(frontend: Option[HfcScope], encoded: DomainBytes,
+                                           pending_warm: Option[HfcPendingWarmKprf],
+                                           is_final: bool) -> Result[void, String] {
+    let Some(mut session) = hfc_session(frontend) else {
+        if let Some(w) = pending_warm { hfc_destroy_pending_warm_kprf(w) }
+        return Err("no frontend session")
+    }
+    let Some(old_entry) = session.pir_base else {
+        if let Some(w) = pending_warm { hfc_destroy_pending_warm_kprf(w) }
+        return Err("missing PIR base entry")
+    }
     if !is_final {
+        if let Some(w) = pending_warm { hfc_destroy_pending_warm_kprf(w) }
         let next_entry = try hfc_pir_decode_entry(encoded, session.state_key)
-        hfc_destroy_pir_entry(old_entry)
+        if session.pir_base_borrowed {
+            if let Some(scope) = frontend { hfc_warm_kprf_unpin(scope, session.pir_base_warm_digest) }
+            session.pir_base_borrowed = false
+            session.pir_base_warm_digest = PirDigest { word0: 0, word1: 0, word2: 0, word3: 0 }
+        } else {
+            hfc_destroy_pir_entry(old_entry)
+        }
         session.pir_base = Some(next_entry)
         session.next_patch += 1
         session.loaded.clear()
@@ -1552,13 +2218,36 @@ pub fn host_frontend_pir_commit_patch(frontend: Option[HfcScope], encoded: Domai
         hfc_set_session(frontend, session)
         return Ok(void)
     }
-    try hfc_pir_write_entry_bytes(session, encoded)
+    hfc_pir_write_entry_bytes(session, encoded) catch err {
+        if let Some(w) = pending_warm { hfc_destroy_pending_warm_kprf(w) }
+        return Err(err)
+    }
+    if let Some(w) = pending_warm {
+        if host_frontend_warm_enabled(frontend) {
+            if let Some(scope) = frontend {
+                let slot_path = hfc_pir_slot_full_path(session)
+                if let Some(stamp) = hfc_warm_file_stamp(slot_path) {
+                    hfc_warm_kprf_insert(scope, w.digest, slot_path, stamp, w.approx_bytes, false, w.cell)
+                } else {
+                    hfc_destroy_pending_warm_kprf(w)
+                }
+            } else {
+                hfc_destroy_pending_warm_kprf(w)
+            }
+        } else {
+            hfc_destroy_pending_warm_kprf(w)
+        }
+    }
     session.patch_hits = session.patches.len()
     session.package_hits = old_entry.packages.len() - session.patch_hits
     session.mode = 1
     hfc_pir_restore_loaded(session, old_entry)
     hfc_set_session(frontend, session)
     return Ok(void)
+}
+
+pub fn host_frontend_pir_commit_patch(frontend: Option[HfcScope], encoded: DomainBytes, is_final: bool) -> Result[void, String] {
+    return host_frontend_pir_commit_patch_warm(frontend, encoded, None, is_final)
 }
 
 pub fn host_frontend_store_pir(frontend: Option[HfcScope], abi: PirAbiImage, pir_bytes: DomainBytes,
@@ -1613,6 +2302,28 @@ pub fn host_frontend_store_pir(frontend: Option[HfcScope], abi: PirAbiImage, pir
         hfc_debug("PIR frontend cache write failed: " + error)
         return 0
     }
+    if host_frontend_warm_enabled(frontend) {
+        if let Some(scope) = frontend {
+            if let Some(digest) = hfc_pir_header_digest(encoded) {
+                let slot_path = hfc_pir_slot_full_path(session)
+                if let Some(stamp) = hfc_warm_file_stamp(slot_path) {
+                    let entry_arena = ArenaMgr.unbounded()
+                    let cloned = with (mem: entry_arena) { hfc_pir_clone_entry(temp) }
+                    if let Ok(cloned_entry) = cloned {
+                        let cell = hfc_warm_cell_alloc(entry_arena, cloned_entry)
+                        if cell != 0 {
+                            hfc_warm_kprf_insert(scope, digest, slot_path, stamp, encoded.len(), false, cell)
+                        } else {
+                            hfc_destroy_pir_entry(cloned_entry)
+                            entry_arena.destroy()
+                        }
+                    } else {
+                        entry_arena.destroy()
+                    }
+                }
+            }
+        }
+    }
     session.pir_bmetas.clear()
     session.pir_loaded_ext.clear()
     hfc_set_session(frontend, session)
@@ -1620,6 +2331,14 @@ pub fn host_frontend_store_pir(frontend: Option[HfcScope], abi: PirAbiImage, pir
 }
 
 pub fn host_frontend_stat(frontend: Option[HfcScope], name: String) -> String {
+    if let Some(scope) = frontend {
+        if name == "warm_kprf_hits" { return build_i64_text(scope.warm_clock.index_get(1)) }
+        if name == "warm_kprc_hits" { return build_i64_text(scope.warm_clock.index_get(2)) }
+        if name == "warm_kpri_hits" { return build_i64_text(scope.warm_clock.index_get(3)) }
+        if name == "warm_kprf_entries" { return build_i64_text(scope.warm_kprf.len()) }
+        if name == "warm_kprc_entries" { return build_i64_text(scope.warm_kprc.len()) }
+        if name == "warm_kpri_entries" { return build_i64_text(scope.warm_kpri.len()) }
+    }
     let Some(session) = hfc_session(frontend) else { return "0" }
     let value =
         if name == "whole_hits" { session.whole_hits }

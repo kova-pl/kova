@@ -24,7 +24,7 @@ import std.json.{JsonBuilder}
 import std.fmt.{Buf}
 import runtime_abi
 import stage1.storage.text.{domain_split}
-import std.text.{contains, ends_with, find_byte_offset, replace_all, starts_with}
+import std.text.{contains, copy_string, ends_with, find_byte_offset, replace_all, starts_with}
 import std.mem.buffer.{buffer_copy}
 import pir_abi_image
 import stage1.pir.pir_model.{PirDigest, pir_blake3_fast, pir_digest_eq}
@@ -1429,25 +1429,195 @@ fn kprf_r_contract(mut r: KprfReader) -> Result[PirEffectContract, String] {
     })
 }
 
-fn hfc_pir_decode_entry(data: DomainBytes, expected_state_key: String) -> Result[HfcPirEntry, String] {
-    let len = data.len()
-    if len < KPRF_HEADER_LEN { return Err("truncated PIR frontend cache entry") }
+fn hfc_pir_header_digest(data: DomainBytes) -> Option[PirDigest] {
+    if data.len() < KPRF_HEADER_LEN { return None }
     let base = builtin.lossy_to[i64](unsafe { builtin.addr(data.as_mut_ptr()) })
     let header = unsafe { ptr_load[u64](base, 0) }
     if (header & 0xffffffff) != KPRF_MAGIC || ((header >> 32) & 0xffff) != KPRF_VERSION || (header >> 48) != 0 {
-        return Err("invalid PIR frontend cache header or version")
+        return None
     }
-    let stored = PirDigest {
+    return Some(PirDigest {
         word0: unsafe { ptr_load[u64](base + 8, 0) },
         word1: unsafe { ptr_load[u64](base + 16, 0) },
         word2: unsafe { ptr_load[u64](base + 24, 0) },
         word3: unsafe { ptr_load[u64](base + 32, 0) },
+    })
+}
+
+fn hfc_pir_verify_digest(data: DomainBytes) -> Result[PirDigest, String] {
+    let len = data.len()
+    if len < KPRF_HEADER_LEN { return Err("truncated PIR frontend cache entry") }
+    let stored = hfc_pir_header_digest(data) ?? {
+        return Err("invalid PIR frontend cache header or version")
     }
     let payload = data.slice(KPRF_HEADER_LEN, len) catch { return Err("cannot slice PIR cache payload") }
     let actual = pir_blake3_fast(payload)
     payload.drop()
     if !pir_digest_eq(stored, actual) {
         return Err("PIR frontend cache checksum mismatch")
+    }
+    return Ok(stored)
+}
+
+fn hfc_pir_clone_strings(items: DomainVec[String]) -> DomainVec[String] {
+    let out = DomainVec[String].with_capacity(items.len())
+    for s in items { out.push(copy_string(s)) }
+    return out
+}
+
+fn hfc_pir_clone_files(files: DomainVec[HfcFile]) -> DomainVec[HfcFile] {
+    let out = DomainVec[HfcFile].with_capacity(files.len())
+    for f in files {
+        out.push(HfcFile { id: copy_string(f.id), path: copy_string(f.path), digest: copy_string(f.digest) })
+    }
+    return out
+}
+
+fn hfc_pir_clone_abi_fields(fields: DomainVec[PirAbiField]) -> DomainVec[PirAbiField] {
+    let out = DomainVec[PirAbiField].with_capacity(fields.len())
+    for f in fields {
+        out.push(PirAbiField { name: copy_string(f.name), type_id: f.type_id, alignment: f.alignment })
+    }
+    return out
+}
+
+fn hfc_pir_clone_abi_sig(sig: PirAbiSignature) -> PirAbiSignature {
+    return PirAbiSignature {
+        name: copy_string(sig.name), result: sig.result, runtime: sig.runtime,
+        params: hfc_pir_clone_abi_fields(sig.params),
+    }
+}
+
+fn hfc_pir_clone_abi(abi: PirAbiImage) -> PirAbiImage {
+    let types = DomainVec[PirAbiType].with_capacity(abi.types.len())
+    for ty in abi.types {
+        let cases = DomainVec[PirAbiSignature].with_capacity(ty.cases.len())
+        for c in ty.cases { cases.push(hfc_pir_clone_abi_sig(c)) }
+        let members = DomainVec[i64].with_capacity(ty.members.len())
+        for m in ty.members { members.push(m) }
+        types.push(PirAbiType {
+            kind: copy_string(ty.kind), abi_slot: ty.abi_slot, name: copy_string(ty.name),
+            first: ty.first, second: ty.second, fields: hfc_pir_clone_abi_fields(ty.fields),
+            cases: cases, members: members, repr: copy_string(ty.repr), tag_bits: ty.tag_bits,
+            alignment: ty.alignment, array_length: ty.array_length, array_element: ty.array_element,
+            package_fingerprint: copy_string(ty.package_fingerprint), thread_bound: ty.thread_bound,
+        })
+    }
+    let functions = DomainVec[PirAbiFunc].with_capacity(abi.functions.len())
+    for f in abi.functions {
+        let locations = DomainVec[PirAbiLocation].with_capacity(f.locations.len())
+        for l in f.locations { locations.push(l) }
+        functions.push(PirAbiFunc {
+            signature: hfc_pir_clone_abi_sig(f.signature),
+            is_extern: f.is_extern, is_imported: f.is_imported,
+            source: copy_string(f.source), location: f.location,
+            source_file: copy_string(f.source_file),
+            cgu_origin: PirAbiCguOrigin {
+                path: copy_string(f.cgu_origin.path),
+                package_name: copy_string(f.cgu_origin.package_name),
+                shared_body: copy_string(f.cgu_origin.shared_body),
+            },
+            locations: locations, inline_mode: copy_string(f.inline_mode),
+            temperature: copy_string(f.temperature), suspension: copy_string(f.suspension),
+            dyn_abi: copy_string(f.dyn_abi), instance_abi: copy_string(f.instance_abi),
+            export_symbol: copy_string(f.export_symbol), borrow_mut_self: f.borrow_mut_self,
+            wasm_math_intrinsic: f.wasm_math_intrinsic, tls_destructor: copy_string(f.tls_destructor),
+        })
+    }
+    let globals = DomainVec[PirAbiGlobal].with_capacity(abi.globals.len())
+    for g in abi.globals {
+        globals.push(PirAbiGlobal {
+            kind: copy_string(g.kind), name: copy_string(g.name), target: copy_string(g.target),
+            text: copy_string(g.text), type_id: g.type_id, context_id: g.context_id,
+            symbols: hfc_pir_clone_strings(g.symbols),
+        })
+    }
+    let files = DomainMap[i64, String].with_capacity(abi.files.len() + 1)
+    for e in abi.files { let _ = files.insert(e.key, copy_string(e.value)) }
+    let cgu_contracts = DomainMap[String, String].with_capacity(abi.cgu_contracts.len() + 1)
+    for e in abi.cgu_contracts { let _ = cgu_contracts.insert(copy_string(e.key), copy_string(e.value)) }
+    let cgu_owners = DomainMap[String, String].with_capacity(abi.cgu_owners.len() + 1)
+    for e in abi.cgu_owners { let _ = cgu_owners.insert(copy_string(e.key), copy_string(e.value)) }
+    return PirAbiImage {
+        version: abi.version, package_name: copy_string(abi.package_name),
+        global_text: copy_string(abi.global_text), cleanup_push_compat: abi.cleanup_push_compat,
+        types: types, functions: functions, globals: globals,
+        files: files, cgu_contracts: cgu_contracts, cgu_owners: cgu_owners,
+    }
+}
+
+fn hfc_pir_clone_entry(entry: HfcPirEntry) -> Result[HfcPirEntry, String] {
+    let pir_bytes = entry.pir_bytes.slice_owned(0, entry.pir_bytes.len()) catch {
+        return Err("cannot copy cached PIR bytes")
+    }
+    let packages = DomainVec[HfcPackage].with_capacity(entry.packages.len())
+    for pkg in entry.packages {
+        packages.push(HfcPackage {
+            name: copy_string(pkg.name),
+            files: hfc_pir_clone_strings(pkg.files),
+            dependencies: hfc_pir_clone_strings(pkg.dependencies),
+            functions: hfc_pir_clone_strings(pkg.functions),
+            imports: copy_string(pkg.imports),
+            surface: copy_string(pkg.surface),
+            projection: copy_string(pkg.projection),
+            bmeta: copy_string(pkg.bmeta),
+            semantic: copy_string(pkg.semantic),
+            has_main: pkg.has_main,
+            bmeta_payload: copy_string(pkg.bmeta_payload),
+            effect_digest: copy_string(pkg.effect_digest),
+            domain_unsafe: pkg.domain_unsafe,
+        })
+    }
+    let contracts = DomainVec[PirEffectContract].with_capacity(entry.contracts.len())
+    for c in entry.contracts {
+        contracts.push(PirEffectContract {
+            pinned_root: copy_string(c.pinned_root), pinned_argument: c.pinned_argument,
+            write_binding: copy_string(c.write_binding), write_start: c.write_start,
+            write_end: c.write_end, write_slice: c.write_slice,
+            write_target: copy_string(c.write_target), write_argument: c.write_argument,
+            loan_binding: copy_string(c.loan_binding), relay_slot: c.relay_slot,
+            relay_binding: copy_string(c.relay_binding), drain_entry: copy_string(c.drain_entry),
+            drain_callee: copy_string(c.drain_callee), loan_owner: c.loan_owner,
+            loan_count: c.loan_count, loan_scope: c.loan_scope, loan_submission: c.loan_submission,
+            symbol: copy_string(c.symbol), roots: c.roots, forbidden: c.forbidden,
+        })
+    }
+    let digests = DomainMap[String, PirDigest].with_capacity(entry.digests.len() + 1)
+    for pair in entry.digests { let _ = digests.insert(copy_string(pair.key), pair.value) }
+    return Ok(HfcPirEntry {
+        state_key: copy_string(entry.state_key),
+        key: copy_string(entry.key),
+        files: hfc_pir_clone_files(entry.files),
+        loaded: hfc_pir_clone_strings(entry.loaded),
+        ext_deps: hfc_pir_clone_files(entry.ext_deps),
+        packages: packages,
+        shadowed: hfc_pir_clone_strings(entry.shadowed),
+        patchable: entry.patchable,
+        thread_local: entry.thread_local,
+        abi: hfc_pir_clone_abi(entry.abi),
+        pir_bytes: pir_bytes,
+        forms: copy_string(entry.forms),
+        views: hfc_pir_clone_strings(entry.views),
+        contracts: contracts,
+        digests: digests,
+    })
+}
+
+fn hfc_pir_decode_entry_with_verify(data: DomainBytes, expected_state_key: String,
+                                    verify_checksum: bool) -> Result[(HfcPirEntry, PirDigest), String] {
+    let len = data.len()
+    if len < KPRF_HEADER_LEN { return Err("truncated PIR frontend cache entry") }
+    let base = builtin.lossy_to[i64](unsafe { builtin.addr(data.as_mut_ptr()) })
+    let stored = hfc_pir_header_digest(data) ?? {
+        return Err("invalid PIR frontend cache header or version")
+    }
+    if verify_checksum {
+        let payload = data.slice(KPRF_HEADER_LEN, len) catch { return Err("cannot slice PIR cache payload") }
+        let actual = pir_blake3_fast(payload)
+        payload.drop()
+        if !pir_digest_eq(stored, actual) {
+            return Err("PIR frontend cache checksum mismatch")
+        }
     }
 
     let mut r = KprfReader { data: data, base: base, len: len, at: KPRF_HEADER_LEN }
@@ -1532,9 +1702,14 @@ fn hfc_pir_decode_entry(data: DomainBytes, expected_state_key: String) -> Result
     views_ok = true
     contracts_ok = true
     digests_ok = true
-    return Ok(HfcPirEntry {
+    return Ok((HfcPirEntry {
         state_key: state_key, key: key, files: files, loaded: loaded, ext_deps: ext_deps,
         packages: packages, shadowed: shadowed, patchable: patchable, thread_local: thread_local,
         abi: abi, pir_bytes: pir_bytes, forms: forms, views: views, contracts: contracts, digests: digests,
-    })
+    }, stored))
+}
+
+fn hfc_pir_decode_entry(data: DomainBytes, expected_state_key: String) -> Result[HfcPirEntry, String] {
+    let (entry, _digest) = try hfc_pir_decode_entry_with_verify(data, expected_state_key, true)
+    return Ok(entry)
 }

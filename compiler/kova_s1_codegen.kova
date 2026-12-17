@@ -71,8 +71,8 @@ import llvm_lower_types
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
 import stage1.pir.pir_model.{PirDigest, PirError, PirModule, PirReadPools, pir_digest_eq}
 import stage1.pir.lkp_to_pir.{
-    PirBuildMode, PirVerification, lkp_pir_cache_encode, lkp_pir_cache_decode,
-    lkp_pir_restore_cached, lkp_pir_splice_patch,
+    PirBuildMode, PirVerification, lkp_pir_cache_encode, lkp_pir_cache_encode_with_snapshot,
+    lkp_pir_cache_decode, lkp_pir_restore_cached, lkp_pir_splice_patch,
 }
 import stage1.pir.kpir_codec.{kpir_decode, kpir_encode_readers, kpir_encode_reader_index}
 import stage1.pir.pir_verify_scc.{PirEffectContract, pir_symbol}
@@ -819,7 +819,7 @@ fn kpir_cache_path(opts: CliOptions, command: String, input: String, replay: boo
     if canonical == "" { return "" }
     // A missing toolchain identity disables this cache, never a shared namespace.
     let compiler = hfc_scoped_compiler_digest(opts.frontend, opts.global_cache_dir) catch { return "" }
-    let runtime = hcc_runtime_header_abi() catch { return "" }
+    let runtime = hcc_scoped_runtime_header_abi(opts.frontend) catch { return "" }
     if compiler == "" || runtime == "" { return "" }
     let locator = if replay { kpir_locator(canonical) } else { canonical }
     let prefix = if replay { "kpir-readers-v3\n" } else { "kpir-reader-index-v1\n" }
@@ -845,9 +845,17 @@ fn kpir_load_candidate(root: String, path: String) -> Option[DomainBytes] {
     return Some(bytes)
 }
 
-fn kpir_previous_readers(cache: BuildCas, path: String, current: DomainMap[String, PirDigest],
-                         readers: DomainSet[String], replay: bool) -> bool {
-    let bytes = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return false }
+fn kpir_previous_readers(frontend: Option[HfcScope], cache: BuildCas, cache_root: String, path: String,
+                         current: DomainMap[String, PirDigest], readers: DomainSet[String], replay: bool) -> bool {
+    let full_path = if !replay && cache_root != "" { host_path_join(cache_root, path) } else { "" }
+    let cached: Option[DomainBytes] = if !replay && full_path != "" { host_frontend_kpri_read(frontend, full_path) } else { None }
+    let bytes = if let Some(hit) = cached {
+        hit
+    } else {
+        let disk = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return false }
+        if !replay && full_path != "" { host_frontend_kpri_put(frontend, full_path, disk) }
+        disk
+    }
     defer bytes.drop()
     if !replay {
         kpir_invalidate_reader_index(bytes, current, readers) catch { return false }
@@ -874,6 +882,8 @@ struct KpirPendingEntry {
     root: String,
     path: String,
     data: DomainBytes,
+    frontend: Option[HfcScope] = None,
+    replay: bool = false,
 }
 struct KpirPendingJournal {
     arena: ArenaMgr,
@@ -881,18 +891,27 @@ struct KpirPendingJournal {
 }
 
 @allow(W1001, reason: "Cache staging failure only requires encoding the module again")
-fn kpir_stage_readers(journal: KpirPendingJournal, root: String, path: String,
-                      pir: PirModule, replay: bool) -> Result[void, String] {
+fn kpir_stage_readers_with_frontend(journal: KpirPendingJournal, frontend: Option[HfcScope], root: String, path: String,
+                                    pir: PirModule, replay: bool) -> Result[void, String] {
     let data = (if replay { kpir_encode_readers(pir) } else { kpir_encode_reader_index(pir) }) catch error {
         if let PirError.UnverifiedModule = error { return Err("KPIR cache requires published PIR") }
         return Ok(void)
     }
     if data.len() > KPIR_CACHE_LIMIT { data.drop(); return Ok(void) }
     let pending = with (mem: journal.arena) {
-        KpirPendingEntry { root: copy_string(root), path: copy_string(path), data: data }
+        KpirPendingEntry {
+            root: copy_string(root), path: copy_string(path), data: data,
+            frontend: frontend, replay: replay,
+        }
     }
     journal.entries.push(pending)
     return Ok(void)
+}
+
+@allow(W1001, reason: "Cache staging failure only requires encoding the module again")
+fn kpir_stage_readers(journal: KpirPendingJournal, root: String, path: String,
+                      pir: PirModule, replay: bool) -> Result[void, String] {
+    return kpir_stage_readers_with_frontend(journal, None, root, path, pir, replay)
 }
 
 @allow(W1001, reason: "Cache publication is best effort after the request succeeds")
@@ -900,8 +919,11 @@ fn kpir_publish_journal(journal: KpirPendingJournal) {
     for entry in journal.entries {
         let cache = build_cas_open(entry.root) catch { continue }
         cache.fs.mkdir_all("kpir") catch { build_cas_close(cache); continue }
-        cache.fs.write_bytes_atomic(entry.path, entry.data) catch {}
+        let wrote = cache.fs.write_bytes_atomic(entry.path, entry.data)
         build_cas_close(cache)
+        if wrote.is_ok() && !entry.replay {
+            host_frontend_kpri_put(entry.frontend, host_path_join(entry.root, entry.path), entry.data)
+        }
     }
 }
 
@@ -1102,8 +1124,12 @@ fn stage1_capture_program(input_scope: InputScope, decl_scope: DeclScope, frame_
             if want_store && manifest_ok != 0 && error_count(report_scope) == 0 &&
                 svec_len(diagnostic_bag_of(report_scope).diagnostic_strings) == 0 {
                 let mut store_clk = pir_profile_start()
-                if let Ok(pir_bytes) = lkp_pir_cache_encode(owned.pir) {
+                let warm = host_frontend_warm_enabled(store_frontend)
+                if let Ok((pir_bytes, maybe_snap, kprc_digest)) = lkp_pir_cache_encode_with_snapshot(owned.pir, warm) {
                     defer pir_bytes.drop()
+                    if let Some(snap) = maybe_snap {
+                        host_frontend_kprc_put(store_frontend, kprc_digest, pir_bytes.len(), snap)
+                    }
                     store_clk = pir_profile_span(store_clk, "sub_store_kprc")
                     let views = stage1_pir_views(decl_scope)
                     let contracts = stage1_pir_contracts(input_scope, decl_scope, frame_scope, request_scope)
@@ -1142,6 +1168,12 @@ fn pir_profile_span(start: i64, phase: String) -> i64 {
 fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec[String], cache_path: String, cache_root: String, trace: bool,
                            replay: bool, journal: Option[KpirPendingJournal],
                            run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
+    return stage1_with_pir_codegen_in(None, program, llvm_forms, cache_path, cache_root, trace, replay, journal, run)
+}
+
+fn stage1_with_pir_codegen_in(frontend: Option[HfcScope], program: Stage1VerifiedProgram, llvm_forms: DomainVec[String], cache_path: String, cache_root: String, trace: bool,
+                              replay: bool, journal: Option[KpirPendingJournal],
+                              run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
     let mut clock = pir_profile_start()
     let pir = program.pir
     let abi = lkp_project_declarations(program.declarations)
@@ -1162,7 +1194,7 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec
     let mut prior_valid = pir.was_restored()
     if !prior_valid {
         if let Some(open) = cache {
-            prior_valid = kpir_previous_readers(open, cache_path, program.digests, invalidated, replay)
+            prior_valid = kpir_previous_readers(frontend, open, cache_root, cache_path, program.digests, invalidated, replay)
         }
     }
     clock = pir_profile_span(clock, "readers")
@@ -1177,7 +1209,9 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec
     stage_mem_mark(program.trace_memory, "pir_default_codegen_finished")
     if status == 0 && complete && !pir.was_restored() {
         if cache.is_some() {
-            if let Some(pending) = journal { try kpir_stage_readers(pending, cache_root, cache_path, pir, replay) }
+            if let Some(pending) = journal {
+                try kpir_stage_readers_with_frontend(pending, frontend, cache_root, cache_path, pir, replay)
+            }
         }
     }
     let _ = pir_profile_span(clock, "journal")
@@ -1194,8 +1228,8 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
 fn stage1_pir_restore_whole_hit(opts: CliOptions, input: String, timings: i64, target: ArenaMgr,
                                 llvm_forms: Option[DomainVec[String]]) -> Option[Stage1VerifiedProgram] {
     let Some(entry) = host_frontend_pir_base(opts.frontend) else { return None }
-    let snap = lkp_pir_cache_decode(entry.pir_bytes) catch { return None }
-    defer snap.destroy()
+    let (snap, snap_borrowed, snap_digest) = host_frontend_kprc_acquire(opts.frontend, entry.pir_bytes, true) catch { return None }
+    defer host_frontend_kprc_release(opts.frontend, snap_digest, snap_borrowed, snap)
     let base_abi = lkp_project_declarations(entry.abi)
     defer lkp_free_module(base_abi)
     let views = DomainSet[String].create()
@@ -1229,7 +1263,9 @@ fn stage1_pir_splice_step(opts: CliOptions, input_scope: InputScope, decl_scope:
                           eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope,
                           request_scope: RequestScope, forms: DomainVec[String], input: String,
                           target: ArenaMgr, llvm_forms: Option[DomainVec[String]],
-                          encoded_out: DomainVec[DomainBytes], is_final: bool) -> Result[Stage1VerifiedProgram, String] {
+                          encoded_out: DomainVec[DomainBytes],
+                          pending_warm_out: DomainVec[HfcPendingWarmKprf],
+                          is_final: bool) -> Result[Stage1VerifiedProgram, String] {
     if error_count(report_scope) != 0 || svec_len(diagnostic_bag_of(report_scope).diagnostic_strings) != 0 {
         return Err("patch produced diagnostics; falling back to full build")
     }
@@ -1251,8 +1287,8 @@ fn stage1_pir_splice_step(opts: CliOptions, input_scope: InputScope, decl_scope:
     let spliced_forms = try hfc_pir_splice_forms(entry.packages, entry.forms, pkg, fresh_kir, contract, patched_fns)
     sp_clk = pir_profile_span(sp_clk, "sub_splice_forms")
 
-    let snap = try lkp_pir_cache_decode(entry.pir_bytes)
-    defer snap.destroy()
+    let (snap, snap_borrowed, snap_digest) = try host_frontend_kprc_acquire(opts.frontend, entry.pir_bytes, true)
+    defer host_frontend_kprc_release(opts.frontend, snap_digest, snap_borrowed, snap)
     let base_abi = lkp_project_declarations(entry.abi)
     defer lkp_free_module(base_abi)
     sp_clk = pir_profile_span(sp_clk, "sub_splice_decode")
@@ -1303,19 +1339,24 @@ fn stage1_pir_splice_step(opts: CliOptions, input_scope: InputScope, decl_scope:
             let _ = merged_digests.insert(copy_string(row.declaration), row.digest)
         }
     }
-    let pir_bytes = lkp_pir_cache_encode(pir) catch err {
+    let build_snap = is_final && host_frontend_warm_enabled(opts.frontend)
+    let (pir_bytes, maybe_new_snap, new_kprc_digest) = lkp_pir_cache_encode_with_snapshot(pir, build_snap) catch err {
         pir.destroy()
         merged_digests.drop()
         return Err(err)
     }
     defer pir_bytes.drop()
     let captured_abi = pir_capture_declarations(base_abi)
-    let encoded = host_frontend_pir_encode_patched(opts.frontend, captured_abi, spliced_forms, pir_bytes,
-        combined_contracts, merged_digests, is_final) catch err {
+    let encoded = host_frontend_pir_encode_patched_warm(opts.frontend, captured_abi, spliced_forms, pir_bytes,
+        combined_contracts, merged_digests, is_final, Some(pending_warm_out)) catch err {
+        if let Some(ns) = maybe_new_snap { ns.destroy() }
         pir.destroy()
         pir_drop_abi(captured_abi)
         merged_digests.drop()
         return Err(err)
+    }
+    if let Some(ns) = maybe_new_snap {
+        host_frontend_kprc_put(opts.frontend, new_kprc_digest, pir_bytes.len(), ns)
     }
     let _ = pir_profile_span(sp_clk, "sub_splice_encode")
     encoded_out.push(encoded)
@@ -1345,12 +1386,13 @@ fn stage1_pir_frontend_with_cache(opts: CliOptions, project: i64, input: String,
     while pir_cache_open != 0 && host_frontend_mode(opts.frontend) == 2 {
         let is_final = !host_frontend_pir_has_more_patches(opts.frontend)
         let encoded_out = DomainVec[DomainBytes].new()
+        let pending_warm_out = DomainVec[HfcPendingWarmKprf].new()
         let mut typed_patch = opts
         typed_patch.check_without_kir = true
         typed_patch.capture_pir = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String]| -> Option[Stage1VerifiedProgram] {
             let mut clock = pir_profile_start()
             let spliced = stage1_pir_splice_step(opts, input_scope, decl_scope, frame_scope, eval_scope, emit_scope,
-                report_scope, request_scope, forms, input, target, llvm_forms, encoded_out, is_final) catch message {
+                report_scope, request_scope, forms, input, target, llvm_forms, encoded_out, pending_warm_out, is_final) catch message {
                 hfc_debug("PIR patch fallback: " + message)
                 return None
             }
@@ -1367,7 +1409,10 @@ fn stage1_pir_frontend_with_cache(opts: CliOptions, project: i64, input: String,
         if ok && encoded_out.len() == 1 {
             if let Some(program) = result {
                 let encoded = encoded_out.index_get(0)
-                let committed = host_frontend_pir_commit_patch(opts.frontend, encoded, is_final)
+                let pending_warm: Option[HfcPendingWarmKprf] = if pending_warm_out.len() == 1 { pending_warm_out.pop() } else { None }
+                for w in pending_warm_out { hfc_destroy_pending_warm_kprf(w) }
+                pending_warm_out.drop()
+                let committed = host_frontend_pir_commit_patch_warm(opts.frontend, encoded, pending_warm, is_final)
                 encoded.drop()
                 encoded_out.drop()
                 if committed.is_ok() {
@@ -1387,11 +1432,15 @@ fn stage1_pir_frontend_with_cache(opts: CliOptions, project: i64, input: String,
             } else {
                 for b in encoded_out { b.drop() }
                 encoded_out.drop()
+                for w in pending_warm_out { hfc_destroy_pending_warm_kprf(w) }
+                pending_warm_out.drop()
             }
         } else {
             if let Some(program) = result { stage1_destroy_program(program) }
             for b in encoded_out { b.drop() }
             encoded_out.drop()
+            for w in pending_warm_out { hfc_destroy_pending_warm_kprf(w) }
+            pending_warm_out.drop()
         }
         if let Some(lines) = llvm_forms { lines.clear() }
         host_frontend_disable_patch(opts.frontend)
@@ -1504,7 +1553,7 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
     let pir_cache_eligible = noop_eligible && opts.backend == "llvm" && !replay && compatibility.is_some()
     let mut pir_cache_open: i64 = 0
     if pir_cache_eligible {
-        let runtime_abi = hcc_runtime_header_abi() catch { "" }
+        let runtime_abi = hcc_scoped_runtime_header_abi(opts.frontend) catch { "" }
         let pir_options_key = cacheable_environment_fingerprint("pir-frontend-options-v1", [
             frontend_cache_options_key(command, opts, project, input),
             runtime_abi, opts.backend, opts.libc_mode, opts.release_symbols, opts.std_sdk,
@@ -1549,7 +1598,7 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
             return status
         }
     }
-    let status = stage1_with_pir_codegen(program, llvm_forms, path, root, trace, replay, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
+    let status = stage1_with_pir_codegen_in(opts.frontend, program, llvm_forms, path, root, trace, replay, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
         return stage1_finish_target(command, opts, project, index, timings, backend,
             input, testing, library_output, release_cgus, "", todos, Some(prepared))
     })
