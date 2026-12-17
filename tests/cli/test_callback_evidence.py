@@ -7,7 +7,8 @@ import pytest
 def test_trait_erasure_cannot_hide_callback_requirements(kova, site):
     attr = "@callback_sync(job)"
     source = f"""
-trait Host {{ {attr if site == "trait" else ""}
+trait Host {{
+    {attr if site == "trait" else ""}
     fn apply(self, job: fn() -> i64) -> i64
 }}
 struct Runner[T] {{ item: T }}
@@ -41,3 +42,41 @@ fn main() -> i64 { return apply(5, |n| { return n }) }
     assert b"W0921" not in kova.run("check", consumer).stderr
     declaration = kova.source("layout.kova", "@no_suspend fn f() {}\n")
     assert b"E0921" in kova.run("check", declaration, status=1).stderr
+
+
+@pytest.mark.parametrize("contract", ["callback_sync", "callback_send"])
+@pytest.mark.parametrize("params", ["", "n", "missing", "f,f", "f g", ",f", "f,"])
+def test_callback_contract_rejects_invalid_parameters(kova, contract, params):
+    code = f"""
+@{contract}({params})
+fn dispatch(n: i64, f: fn() -> void, g: fn() -> void) {{}}
+fn main() {{}}
+"""
+    errors = kova.diagnostics(kova.source("parameters.kova", code))
+    assert any(e["code"] == "E0905" and contract in e["message"] for e in errors), errors
+
+
+WRAPPER = """
+@callback_sync(cb)
+@io
+fn invoke[T](n: T, cb: fn(T) -> i64) -> i64 { return cb(n) }
+
+@callback_sync(f)
+@io
+fn relay(f: fn(i64) -> i64, g: fn(i64) -> i64) -> i64 {
+    return invoke[i64](42, EXPR)
+}
+
+fn identity(n: i64) -> i64 { return n }
+@io
+fn main() -> i64 { return relay(identity, identity) }
+"""
+
+
+@pytest.mark.parametrize("expr", ["f", "|v| { return f(v) }"])
+def test_relay_preserves_exact_boundary_through_direct_and_wrapped_calls(kova, expr):
+    code = WRAPPER.replace("EXPR", expr)
+    kova.run("check", kova.source("good.kova", code))
+    for invalid in (code.replace("sync(f)", "sync(g)"), code.replace("sync(f)", "send(f)")):
+        errors = kova.diagnostics(kova.source("bad.kova", invalid))
+        assert any(e["code"] == "E0905" and "requires Sync" in e["message"] for e in errors), errors
