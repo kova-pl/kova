@@ -7,6 +7,7 @@ import kova_query_model
 import kova_query_graph
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
+import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64}
 
 extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
@@ -278,7 +279,7 @@ pub fn str_less(a: String, b: String) -> bool {
     return la < lb
 }
 
-pub fn sort_u32_vec(v: DomainVec[u32]) -> void {
+pub fn qscan_sort_u32_vec(v: DomainVec[u32]) -> void {
     let n = v.len()
     let mut m = v
     let mut i: i64 = 1
@@ -295,10 +296,20 @@ pub fn sort_u32_vec(v: DomainVec[u32]) -> void {
 }
 
 pub fn resolve_import_to_pkg(imp: String, pkg_by_name: DomainMap[String, u32]) -> Option[u32] {
+    let empty_aliases = DomainMap[String, u32].with_capacity(1)
+    defer empty_aliases.destroy()
+    return resolve_import_to_pkg_with_aliases(imp, pkg_by_name, empty_aliases)
+}
+
+pub fn resolve_import_to_pkg_with_aliases(imp: String, pkg_by_name: DomainMap[String, u32],
+                                          alias_to_pid: DomainMap[String, u32]) -> Option[u32] {
     if let Some(pid) = pkg_by_name.get(imp) {
         return Some(pid)
     }
-    // Try stripping trailing `.symbol` segments (e.g. `acme.lib_0.compute` -> `acme.lib_0`)
+    if let Some(pid) = alias_to_pid.get(imp) {
+        return Some(pid)
+    }
+    // Try stripping trailing `.symbol` segments (e.g. `acme.lib_0.compute` -> `acme.lib_0`, `pkg0.compute` -> `pkg0`)
     let mut cur = imp
     while true {
         let n = str_len(cur)
@@ -313,8 +324,39 @@ pub fn resolve_import_to_pkg(imp: String, pkg_by_name: DomainMap[String, u32]) -
         if let Some(pid) = pkg_by_name.get(cur) {
             return Some(pid)
         }
+        if let Some(pid) = alias_to_pid.get(cur) {
+            return Some(pid)
+        }
     }
     return None
+}
+
+pub fn scan_pkg_leaf_name(pkg_name: String) -> String {
+    let n = str_len(pkg_name)
+    let mut i = n - 1
+    while i >= 0 {
+        if unsafe { keel_str_byte_at_known(pkg_name, n, i) } == 46 {
+            return str_slice(pkg_name, i + 1, n)
+        }
+        i -= 1
+    }
+    return pkg_name
+}
+
+pub fn scan_register_leaf_alias(pkg_name: String, pid: u32,
+                                alias_to_pid: DomainMap[String, u32],
+                                ambiguous: DomainMap[String, bool]) -> void {
+    let leaf = scan_pkg_leaf_name(pkg_name)
+    if str_eq(leaf, "") || str_eq(leaf, pkg_name) { return }
+    if ambiguous.contains(leaf) { return }
+    if let Some(prev) = alias_to_pid.get(leaf) {
+        if prev != pid {
+            let _ = ambiguous.insert(leaf, true)
+            let _ = alias_to_pid.remove(leaf)
+        }
+        return
+    }
+    let _ = alias_to_pid.insert(leaf, pid)
 }
 
 pub fn vec_contains_u32(v: DomainVec[u32], target: u32) -> bool {
@@ -497,7 +539,20 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         i += 1
     }
 
-    // 3. Resolve package edges & update `db` dependency graph
+    // 3. Resolve package edges (including unique short leaf aliases) & update `db` dependency graph
+    let leaf_aliases = DomainMap[String, u32].with_capacity(n + 4)
+    defer leaf_aliases.destroy()
+    let leaf_ambiguous = DomainMap[String, bool].with_capacity(8)
+    defer leaf_ambiguous.destroy()
+    i = 0
+    while i < n {
+        let si = order.index_get(i)
+        let pid = spec_to_pid.index_get(si)
+        let pname = resolved_names.index_get(si)
+        scan_register_leaf_alias(pname, pid, leaf_aliases, leaf_ambiguous)
+        i += 1
+    }
+
     i = 0
     while i < n {
         let si = order.index_get(i)
@@ -506,14 +561,14 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         let deps = DomainVec[u32].with_capacity(raw_imps.len())
         let mut k: i64 = 0
         while k < raw_imps.len() {
-            if let Some(target_pid) = resolve_import_to_pkg(raw_imps.index_get(k), db.pkg_by_name) {
+            if let Some(target_pid) = resolve_import_to_pkg_with_aliases(raw_imps.index_get(k), db.pkg_by_name, leaf_aliases) {
                 if target_pid != pid && !vec_contains_u32(deps, target_pid) {
                     deps.push(target_pid)
                 }
             }
             k += 1
         }
-        sort_u32_vec(deps)
+        qscan_sort_u32_vec(deps)
         db.set_package_deps(pid, deps)
         deps.destroy()
         i += 1
@@ -535,7 +590,7 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         if deg == 0 { cur_wave.push(qdb_u32(i)) }
         i += 1
     }
-    sort_u32_vec(cur_wave)
+    qscan_sort_u32_vec(cur_wave)
 
     let waves = DomainVec[DagWave].with_capacity(8)
     let topo = DomainVec[u32].with_capacity(total_pkgs)
@@ -561,7 +616,7 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
             wi += 1
         }
         waves.push(DagWave { wave_index: widx, pkg_ids: wave_ids })
-        sort_u32_vec(next_wave)
+        qscan_sort_u32_vec(next_wave)
         cur_wave.clear()
         wi = 0
         while wi < next_wave.len() {
@@ -616,5 +671,629 @@ pub fn build_package_dag(db: QueryDb, specs: DomainVec[PkgSourceSpec]) -> Result
         topo_order: topo,
         scan_time_ns: if elapsed < 0 { 0 } else { elapsed },
     })
+}
+
+// ── Pure Path, Directory, `mod.kova`, and Multi-File Package Discovery ────────
+
+pub fn scan_starts_with(s: String, prefix: String) -> bool {
+    let ns = str_len(s)
+    let np = str_len(prefix)
+    if ns < np { return false }
+    let mut i: i64 = 0
+    while i < np {
+        if unsafe { keel_str_byte_at_known(s, ns, i) } != unsafe { keel_str_byte_at_known(prefix, np, i) } {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn scan_ends_with(s: String, suffix: String) -> bool {
+    let ns = str_len(s)
+    let nx = str_len(suffix)
+    if ns < nx { return false }
+    let off = ns - nx
+    let mut i: i64 = 0
+    while i < nx {
+        if unsafe { keel_str_byte_at_known(s, ns, off + i) } != unsafe { keel_str_byte_at_known(suffix, nx, i) } {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+pub fn scan_path_join(a: String, b: String) -> String {
+    if str_eq(a, "") || str_eq(a, ".") { return b }
+    if str_eq(b, "") || str_eq(b, ".") { return a }
+    if scan_starts_with(b, "/") { return b }
+    let na = str_len(a)
+    if na > 0 && unsafe { keel_str_byte_at_known(a, na, na - 1) } == 47 {
+        return a + b
+    }
+    return a + "/" + b
+}
+
+pub fn scan_path_dirname(path: String) -> String {
+    let mut end = str_len(path)
+    while end > 1 && unsafe { keel_str_byte_at_known(path, end, end - 1) } == 47 {
+        end -= 1
+    }
+    let mut i = end - 1
+    while i >= 0 {
+        if unsafe { keel_str_byte_at_known(path, end, i) } == 47 {
+            if i == 0 { return "/" }
+            return str_slice(path, 0, i)
+        }
+        i -= 1
+    }
+    return "."
+}
+
+pub fn scan_path_basename(path: String) -> String {
+    let mut end = str_len(path)
+    while end > 1 && unsafe { keel_str_byte_at_known(path, end, end - 1) } == 47 {
+        end -= 1
+    }
+    let mut i = end - 1
+    while i >= 0 {
+        if unsafe { keel_str_byte_at_known(path, end, i) } == 47 {
+            return str_slice(path, i + 1, end)
+        }
+        i -= 1
+    }
+    return str_slice(path, 0, end)
+}
+
+pub fn scan_dots_to_slashes(imp: String) -> String {
+    let n = str_len(imp)
+    let b = buf_new()
+    let mut i: i64 = 0
+    while i < n {
+        let ch = unsafe { keel_str_byte_at_known(imp, n, i) }
+        buf_push_byte(b, if ch == 46 { 47 } else { ch })
+        i += 1
+    }
+    return buf_as_str(b)
+}
+
+pub fn scan_dir_exists(path: String) -> bool {
+    if str_eq(path, "") { return false }
+    let h = unsafe { keel_rt_host_dir_open(path) }
+    if h == 0 { return false }
+    unsafe { keel_rt_host_dir_close(h) }
+    return true
+}
+
+pub fn scan_file_exists(path: String) -> bool {
+    if str_eq(path, "") { return false }
+    if scan_dir_exists(path) { return false }
+    let st = query_stat_file(path)
+    return st.exists
+}
+
+fn scan_sort_str_vec(v: DomainVec[String]) -> void {
+    let n = v.len()
+    let mut m = v
+    let mut i: i64 = 1
+    while i < n {
+        let key = m.index_get(i)
+        let mut j = i - 1
+        while j >= 0 && str_less(key, m.index_get(j)) {
+            m.index_set(j + 1, m.index_get(j))
+            j -= 1
+        }
+        m.index_set(j + 1, key)
+        i += 1
+    }
+}
+
+pub fn scan_list_dir_names(dir: String, out: DomainVec[String]) -> bool {
+    if str_eq(dir, "") { return false }
+    let h = unsafe { keel_rt_host_dir_open(dir) }
+    if h == 0 { return false }
+    defer { unsafe { keel_rt_host_dir_close(h) } }
+    let slot = DomainBytes.try_with_capacity(8) catch { return false }
+    defer slot.drop()
+    let kind_ptr = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(h, kind_ptr) }
+        let status = unsafe { *kind_ptr }
+        if status <= 0 { break }
+        if !str_eq(name, ".") && !str_eq(name, "..") {
+            out.push(name)
+        }
+    }
+    scan_sort_str_vec(out)
+    return true
+}
+
+fn scan_read_quoted_value(src: String, n: i64, start: i64) -> (String, i64) {
+    if start >= n || unsafe { keel_str_byte_at_known(src, n, start) } != 34 {
+        return ("", start)
+    }
+    let b = buf_new()
+    let mut i = start + 1
+    while i < n {
+        let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+        if ch == 92 && i + 1 < n {
+            let nxt = unsafe { keel_str_byte_at_known(src, n, i + 1) }
+            buf_push_byte(b, nxt)
+            i += 2
+            continue
+        }
+        if ch == 34 {
+            return (buf_as_str(b), i + 1)
+        }
+        if ch == 10 || ch == 13 { break }
+        buf_push_byte(b, ch)
+        i += 1
+    }
+    return (buf_as_str(b), i)
+}
+
+pub struct ScannedModManifest {
+    pub name: String,
+    pub root_dir: String,
+    pub entry_file: String,
+    pub paths: DomainVec[String],
+    pub source_dirs: DomainVec[String],
+}
+
+impl ScannedModManifest {
+    pub fn destroy(self) -> void {
+        self.paths.destroy()
+        self.source_dirs.destroy()
+    }
+}
+
+pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest {
+    let n = str_len(src)
+    let paths = DomainVec[String].with_capacity(4)
+    let source_dirs = DomainVec[String].with_capacity(4)
+    let mut name = ""
+    let mut entry_file = ""
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        i = scan_skip_ws_and_comments(src, n, i)
+        if i >= n { break }
+        let ch = unsafe { keel_str_byte_at_known(src, n, i) }
+        if ch == 34 || ch == 39 {
+            i = scan_skip_quoted(src, n, i, ch)
+            continue
+        }
+        if ch == 123 { // '{'
+            depth += 1
+            i += 1
+            continue
+        }
+        if ch == 125 { // '}'
+            if depth > 0 { depth -= 1 }
+            i += 1
+            continue
+        }
+        if depth == 1 && scan_is_ident_start(ch) {
+            let start = i
+            i += 1
+            while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, i) }) { i += 1 }
+            let key = str_slice(src, start, i)
+            let after_key = scan_skip_ws_and_comments(src, n, i)
+            if after_key < n && unsafe { keel_str_byte_at_known(src, n, after_key) } == 58 { // ':'
+                let val_pos = scan_skip_ws_and_comments(src, n, after_key + 1)
+                if str_eq(key, "name") && val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 34 {
+                    let (v, nxt) = scan_read_quoted_value(src, n, val_pos)
+                    name = v
+                    i = nxt
+                    continue
+                }
+                if (str_eq(key, "entry") || str_eq(key, "main")) && val_pos < n &&
+                   unsafe { keel_str_byte_at_known(src, n, val_pos) } == 34 {
+                    let (v, nxt) = scan_read_quoted_value(src, n, val_pos)
+                    entry_file = v
+                    i = nxt
+                    continue
+                }
+                if str_eq(key, "paths") && val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 91 { // '['
+                    i = val_pos + 1
+                    while i < n {
+                        i = scan_skip_ws_and_comments(src, n, i)
+                        if i >= n { break }
+                        let c = unsafe { keel_str_byte_at_known(src, n, i) }
+                        if c == 93 { i += 1; break } // ']'
+                        if c == 34 {
+                            let (p, nxt) = scan_read_quoted_value(src, n, i)
+                            if !str_eq(p, "") && !vec_contains_str(paths, p) {
+                                paths.push(p)
+                            }
+                            i = nxt
+                            continue
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+
+    // Resolve `paths:` entries into concrete source root directories (skipping `mod.kova` / `.kova` files).
+    let mut pi: i64 = 0
+    while pi < paths.len() {
+        let p = paths.index_get(pi)
+        pi += 1
+        if str_eq(p, "mod.kova") || scan_ends_with(p, ".kova") { continue }
+        let resolved = if scan_starts_with(p, "/") { p } else if str_eq(p, ".") { root_dir } else { scan_path_join(root_dir, p) }
+        if !str_eq(resolved, "") && !vec_contains_str(source_dirs, resolved) {
+            source_dirs.push(resolved)
+        }
+    }
+    if source_dirs.len() == 0 && !str_eq(root_dir, "") {
+        let default_src = scan_path_join(root_dir, "src")
+        if scan_dir_exists(default_src) {
+            source_dirs.push(default_src)
+        }
+    }
+    if !str_eq(root_dir, "") && !vec_contains_str(source_dirs, root_dir) {
+        source_dirs.push(root_dir)
+    }
+
+    return ScannedModManifest {
+        name: name,
+        root_dir: root_dir,
+        entry_file: entry_file,
+        paths: paths,
+        source_dirs: source_dirs,
+    }
+}
+
+pub fn scan_find_project_root(start: String) -> String {
+    if str_eq(start, "") { return "" }
+    let real = unsafe { keel_rt_host_realpath(start) }
+    let mut dir = if !str_eq(real, "") { real } else { start }
+    if !scan_dir_exists(dir) {
+        dir = scan_path_dirname(dir)
+    }
+    let mut steps: i64 = 0
+    while !str_eq(dir, "") && steps < 64 {
+        if scan_file_exists(scan_path_join(dir, "mod.kova")) {
+            return dir
+        }
+        let parent = scan_path_dirname(dir)
+        if str_eq(parent, dir) { break }
+        dir = parent
+        steps += 1
+    }
+    return ""
+}
+
+pub struct QuerySearchRoots {
+    pub project_root: String,
+    pub entry_file: String,
+    pub entry_dir: String,
+    pub mod_name: String,
+    pub source_dirs: DomainVec[String],
+    pub std_dir: String,
+    pub runtime_dir: String,
+    pub compiler_dir: String,
+}
+
+impl QuerySearchRoots {
+    pub fn destroy(self) -> void {
+        self.source_dirs.destroy()
+    }
+}
+
+fn scan_push_unique_dir(dirs: DomainVec[String], d: String) -> void {
+    if str_eq(d, "") { return }
+    if !vec_contains_str(dirs, d) {
+        dirs.push(d)
+    }
+}
+
+pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) -> QuerySearchRoots {
+    let real_input = unsafe { keel_rt_host_realpath(entry_or_dir) }
+    let abs_input = if !str_eq(real_input, "") { real_input } else { entry_or_dir }
+    let is_dir = scan_dir_exists(abs_input)
+    let project_root = scan_find_project_root(abs_input)
+
+    let source_dirs = DomainVec[String].with_capacity(8)
+    let mut mod_name = ""
+    let mut manifest_entry = ""
+    if !str_eq(project_root, "") {
+        let mod_path = scan_path_join(project_root, "mod.kova")
+        if scan_file_exists(mod_path) {
+            let mod_src = unsafe { keel_read_file(mod_path) }
+            let man = scan_parse_mod_kova(mod_src, project_root)
+            mod_name = man.name
+            manifest_entry = man.entry_file
+            let mut si: i64 = 0
+            while si < man.source_dirs.len() {
+                scan_push_unique_dir(source_dirs, man.source_dirs.index_get(si))
+                si += 1
+            }
+            man.destroy()
+        }
+    }
+
+    let mut entry_file = ""
+    if !is_dir {
+        entry_file = abs_input
+    } else {
+        if !str_eq(manifest_entry, "") {
+            let c0 = scan_path_join(if !str_eq(project_root, "") { project_root } else { abs_input }, manifest_entry)
+            if scan_file_exists(c0) { entry_file = c0 }
+        }
+        if str_eq(entry_file, "") {
+            let mut si: i64 = 0
+            while si < source_dirs.len() {
+                let c = scan_path_join(source_dirs.index_get(si), "main.kova")
+                if scan_file_exists(c) { entry_file = c; break }
+                si += 1
+            }
+        }
+        if str_eq(entry_file, "") {
+            let c1 = scan_path_join(scan_path_join(abs_input, "src"), "main.kova")
+            let c2 = scan_path_join(abs_input, "main.kova")
+            if scan_file_exists(c1) { entry_file = c1 }
+            else if scan_file_exists(c2) { entry_file = c2 }
+        }
+    }
+
+    let entry_dir = if !str_eq(entry_file, "") { scan_path_dirname(entry_file) }
+        else if is_dir { abs_input }
+        else { scan_path_dirname(abs_input) }
+
+    // Ensure `entry_dir`, `<project_root>/src`, and `<project_root>` are always searchable.
+    scan_push_unique_dir(source_dirs, entry_dir)
+    if !str_eq(project_root, "") {
+        let psrc = scan_path_join(project_root, "src")
+        if scan_dir_exists(psrc) { scan_push_unique_dir(source_dirs, psrc) }
+        scan_push_unique_dir(source_dirs, project_root)
+    }
+
+    // Discover `std/` root
+    let mut std_dir = ""
+    let env_kova_std = unsafe { keel_env_get("KOVA_STD_DIR") }
+    let env_keel_std = unsafe { keel_env_get("KEEL_STD_DIR") }
+    let env_src_root = unsafe { keel_env_get("KEEL_SOURCE_ROOT") }
+    let env_inst_root = unsafe { keel_env_get("KEEL_INSTALLED_ROOT") }
+    let exe = if !str_eq(compiler_exe, "") { compiler_exe } else { unsafe { keel_rt_host_executable() } }
+    let exe_real = if !str_eq(exe, "") { unsafe { keel_rt_host_realpath(exe) } } else { "" }
+    let exe_dir = if !str_eq(exe_real, "") { scan_path_dirname(exe_real) }
+        else if !str_eq(exe, "") { scan_path_dirname(exe) } else { "" }
+    let exe_parent = if !str_eq(exe_dir, "") { scan_path_dirname(exe_dir) } else { "" }
+
+    if !str_eq(env_kova_std, "") && scan_dir_exists(env_kova_std) { std_dir = env_kova_std }
+    else if !str_eq(env_keel_std, "") && scan_dir_exists(env_keel_std) { std_dir = env_keel_std }
+    else if !str_eq(env_src_root, "") && scan_dir_exists(scan_path_join(env_src_root, "std")) {
+        std_dir = scan_path_join(env_src_root, "std")
+    } else if !str_eq(env_inst_root, "") && scan_dir_exists(scan_path_join(env_inst_root, "std")) {
+        std_dir = scan_path_join(env_inst_root, "std")
+    } else if !str_eq(project_root, "") && scan_dir_exists(scan_path_join(project_root, "std")) {
+        std_dir = scan_path_join(project_root, "std")
+    } else if !str_eq(exe_parent, "") && scan_dir_exists(scan_path_join(exe_parent, "std")) {
+        std_dir = scan_path_join(exe_parent, "std")
+    } else if !str_eq(exe_dir, "") && scan_dir_exists(scan_path_join(exe_dir, "std")) {
+        std_dir = scan_path_join(exe_dir, "std")
+    }
+
+    let repo_root = if !str_eq(std_dir, "") { scan_path_dirname(std_dir) }
+        else if !str_eq(env_src_root, "") { env_src_root }
+        else if !str_eq(exe_parent, "") { exe_parent }
+        else { project_root }
+
+    // Discover `runtime/` (or `rt/`) root
+    let mut runtime_dir = ""
+    let env_rt_dir = unsafe { keel_env_get("KOVA_RUNTIME_DIR") }
+    if !str_eq(env_rt_dir, "") && scan_dir_exists(env_rt_dir) { runtime_dir = env_rt_dir }
+    else if !str_eq(repo_root, "") && scan_dir_exists(scan_path_join(repo_root, "runtime")) {
+        runtime_dir = scan_path_join(repo_root, "runtime")
+    } else if !str_eq(repo_root, "") && scan_dir_exists(scan_path_join(repo_root, "rt")) {
+        runtime_dir = scan_path_join(repo_root, "rt")
+    } else if !str_eq(project_root, "") && scan_dir_exists(scan_path_join(project_root, "runtime")) {
+        runtime_dir = scan_path_join(project_root, "runtime")
+    }
+
+    // Discover `compiler/` root (for `stage1.*` imports)
+    let mut compiler_dir = ""
+    if !str_eq(repo_root, "") && scan_dir_exists(scan_path_join(repo_root, "compiler")) {
+        compiler_dir = scan_path_join(repo_root, "compiler")
+    } else if !str_eq(project_root, "") && scan_dir_exists(scan_path_join(project_root, "compiler")) {
+        compiler_dir = scan_path_join(project_root, "compiler")
+    }
+
+    return QuerySearchRoots {
+        project_root: project_root,
+        entry_file: entry_file,
+        entry_dir: entry_dir,
+        mod_name: mod_name,
+        source_dirs: source_dirs,
+        std_dir: std_dir,
+        runtime_dir: runtime_dir,
+        compiler_dir: compiler_dir,
+    }
+}
+
+fn scan_collect_dir_kova_files(dir: String, include_tests: bool, out_files: DomainVec[String]) -> bool {
+    let names = DomainVec[String].with_capacity(8)
+    defer names.destroy()
+    if !scan_list_dir_names(dir, names) { return false }
+    let mut found = false
+    let mut i: i64 = 0
+    while i < names.len() {
+        let nm = names.index_get(i)
+        i += 1
+        if str_eq(nm, "mod.kova") || !scan_ends_with(nm, ".kova") { continue }
+        if !include_tests && scan_ends_with(nm, "_test.kova") { continue }
+        let fp = scan_path_join(dir, nm)
+        if scan_file_exists(fp) {
+            if !vec_contains_str(out_files, fp) { out_files.push(fp) }
+            found = true
+        }
+    }
+    return found
+}
+
+pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_tests: bool,
+                                 out_files: DomainVec[String]) -> void {
+    if str_eq(pkg_name, "") { return }
+    let dir = scan_path_dirname(file_path)
+    if str_eq(dir, "") { return }
+    let names = DomainVec[String].with_capacity(8)
+    defer names.destroy()
+    if !scan_list_dir_names(dir, names) { return }
+    let mut i: i64 = 0
+    while i < names.len() {
+        let nm = names.index_get(i)
+        i += 1
+        if str_eq(nm, "mod.kova") || !scan_ends_with(nm, ".kova") { continue }
+        if !include_tests && scan_ends_with(nm, "_test.kova") { continue }
+        let spath = scan_path_join(dir, nm)
+        if str_eq(spath, file_path) || vec_contains_str(out_files, spath) { continue }
+        if !scan_file_exists(spath) { continue }
+        let scontent = unsafe { keel_read_file(spath) }
+        let shdr = scan_package_imports(scontent)
+        let same_pkg = str_eq(shdr.pkg_name, pkg_name)
+        shdr.destroy()
+        if same_pkg {
+            out_files.push(spath)
+        }
+    }
+}
+
+fn scan_try_resolve_under_base(base: String, rel: String, leaf: String,
+                               include_tests: bool, out_files: DomainVec[String]) -> bool {
+    if str_eq(base, "") { return false }
+    let c1 = scan_path_join(base, rel + ".kova")
+    if scan_file_exists(c1) {
+        if !vec_contains_str(out_files, c1) { out_files.push(c1) }
+        return true
+    }
+    let dir_cand = scan_path_join(base, rel)
+    let c2 = scan_path_join(dir_cand, leaf + ".kova")
+    if scan_file_exists(c2) {
+        if !vec_contains_str(out_files, c2) { out_files.push(c2) }
+        return true
+    }
+    if scan_dir_exists(dir_cand) {
+        if scan_collect_dir_kova_files(dir_cand, include_tests, out_files) {
+            return true
+        }
+    }
+    if !str_eq(leaf, rel) {
+        let c3 = scan_path_join(base, leaf + ".kova")
+        if scan_file_exists(c3) {
+            if !vec_contains_str(out_files, c3) { out_files.push(c3) }
+            return true
+        }
+        let leaf_dir = scan_path_join(base, leaf)
+        let c4 = scan_path_join(leaf_dir, leaf + ".kova")
+        if scan_file_exists(c4) {
+            if !vec_contains_str(out_files, c4) { out_files.push(c4) }
+            return true
+        }
+        if scan_dir_exists(leaf_dir) {
+            if scan_collect_dir_kova_files(leaf_dir, include_tests, out_files) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+pub fn scan_resolve_import_files(imp: String, roots: QuerySearchRoots, include_tests: bool,
+                                 out_files: DomainVec[String]) -> bool {
+    if str_eq(imp, "") { return false }
+
+    // 1. Standard library (`std.*`), runtime (`rt.*`), and stage1 (`stage1.*`) namespace roots
+    if scan_starts_with(imp, "std.") && !str_eq(roots.std_dir, "") {
+        let mut cur = str_slice(imp, 4, str_len(imp))
+        while !str_eq(cur, "") {
+            let rel = scan_dots_to_slashes(cur)
+            let leaf = scan_pkg_leaf_name(cur)
+            if scan_try_resolve_under_base(roots.std_dir, rel, leaf, include_tests, out_files) {
+                return true
+            }
+            let n = str_len(cur)
+            let mut last_dot: i64 = -1
+            let mut i: i64 = 0
+            while i < n {
+                if unsafe { keel_str_byte_at_known(cur, n, i) } == 46 { last_dot = i }
+                i += 1
+            }
+            if last_dot <= 0 { break }
+            cur = str_slice(cur, 0, last_dot)
+        }
+        return false
+    }
+    if scan_starts_with(imp, "rt.") && !str_eq(roots.runtime_dir, "") {
+        let mut cur = str_slice(imp, 3, str_len(imp))
+        while !str_eq(cur, "") {
+            let rel = scan_dots_to_slashes(cur)
+            let leaf = scan_pkg_leaf_name(cur)
+            if scan_try_resolve_under_base(roots.runtime_dir, rel, leaf, include_tests, out_files) {
+                return true
+            }
+            let n = str_len(cur)
+            let mut last_dot: i64 = -1
+            let mut i: i64 = 0
+            while i < n {
+                if unsafe { keel_str_byte_at_known(cur, n, i) } == 46 { last_dot = i }
+                i += 1
+            }
+            if last_dot <= 0 { break }
+            cur = str_slice(cur, 0, last_dot)
+        }
+        return false
+    }
+    if scan_starts_with(imp, "stage1.") && !str_eq(roots.compiler_dir, "") {
+        let mut cur = str_slice(imp, 7, str_len(imp))
+        while !str_eq(cur, "") {
+            let rel = scan_dots_to_slashes(cur)
+            let leaf = scan_pkg_leaf_name(cur)
+            if scan_try_resolve_under_base(roots.compiler_dir, rel, leaf, include_tests, out_files) {
+                return true
+            }
+            let n = str_len(cur)
+            let mut last_dot: i64 = -1
+            let mut i: i64 = 0
+            while i < n {
+                if unsafe { keel_str_byte_at_known(cur, n, i) } == 46 { last_dot = i }
+                i += 1
+            }
+            if last_dot <= 0 { break }
+            cur = str_slice(cur, 0, last_dot)
+        }
+        return false
+    }
+
+    // 2. Project source roots (from `mod.kova` `paths:`, `entry_dir`, `src/`, `project_root`),
+    // supporting both full package paths (`bench.pkg0`) and short aliases (`import pkg0` -> `src/pkg0/pkg0.kova`).
+    let mut cur = imp
+    while !str_eq(cur, "") {
+        let rel = scan_dots_to_slashes(cur)
+        let leaf = scan_pkg_leaf_name(cur)
+        let mut bi: i64 = 0
+        while bi < roots.source_dirs.len() {
+            if scan_try_resolve_under_base(roots.source_dirs.index_get(bi), rel, leaf, include_tests, out_files) {
+                return true
+            }
+            bi += 1
+        }
+        let n = str_len(cur)
+        let mut last_dot: i64 = -1
+        let mut i: i64 = 0
+        while i < n {
+            if unsafe { keel_str_byte_at_known(cur, n, i) } == 46 { last_dot = i }
+            i += 1
+        }
+        if last_dot <= 0 { break }
+        cur = str_slice(cur, 0, last_dot)
+    }
+    return false
 }
 

@@ -193,7 +193,7 @@ pub fn driver_usage() -> String {
         "Compiler options: --target=<triple>, --backend=llvm|direct (default llvm), --coro-mode=auto|stackful|stackless (KOVA_CORO_MODE, then KEEL_CORO_MODE fallback),\n" +
         "  --global-cache-dir <dir>, -Dname[=value], --link-lib=<lib>, --system-libs, --eject-build,\n" +
         "  --dump-ast, --dump-ir, --emit-llvm, --emit-bmeta, --emit-sema-json, --emit-mgr-graph[=format],\n" +
-        "  --emit-kir <path>, --keep-obj <path>, --emit-analysis <path>, --analysis-filter <filter>,\n" +
+        "  --emit-kir <path>, --emit-cbpir <path>, --keep-obj <path>, --emit-analysis <path>, --analysis-filter <filter>,\n" +
         "  --timings, --time-report, --verify-llvm, --json, --format=json.\n" +
         "Build options: --emit-obj [--export-only], --emit-depfile <path>, --shared, --emit-c-header <path>,\n" +
         "  --release-symbols=none|line-tables, --timings-chrome <path>,\n" +
@@ -460,6 +460,49 @@ pub fn driver_main(argv: DomainVec[String], services: DriverServices) -> i64 {
     return driver_main_with_compiler(argv, services, None)
 }
 
+fn driver_extract_emit_cbpir(argv: DomainVec[String]) -> Result[(DomainVec[String], Option[String]), String] {
+    let clean = DomainVec[String].with_capacity(argv.len())
+    let mut emit_cbpir: Option[String] = None
+    let mut after_sep = false
+    let mut i: i64 = 0
+    while i < argv.len() {
+        let arg = argv.index_get(i)
+        if i >= 2 && !after_sep && arg == "--" {
+            after_sep = true
+            clean.push(arg)
+            i += 1
+            continue
+        }
+        if i >= 2 && !after_sep && arg == "--emit-cbpir" {
+            if i + 1 >= argv.len() || starts_with(argv.index_get(i + 1), "-") {
+                clean.drop()
+                return Err("missing value for --emit-cbpir")
+            }
+            let val = argv.index_get(i + 1)
+            if val == "" || find_byte_offset(val, "\n", 0).is_some() || find_byte_offset(val, "\r", 0).is_some() {
+                clean.drop()
+                return Err("invalid value for --emit-cbpir")
+            }
+            emit_cbpir = Some(val)
+            i += 2
+            continue
+        }
+        if i >= 2 && !after_sep && starts_with(arg, "--emit-cbpir=") {
+            let val = str_slice(arg, 13, str_len(arg))
+            if val == "" || find_byte_offset(val, "\n", 0).is_some() || find_byte_offset(val, "\r", 0).is_some() {
+                clean.drop()
+                return Err("invalid value for --emit-cbpir")
+            }
+            emit_cbpir = Some(val)
+            i += 1
+            continue
+        }
+        clean.push(arg)
+        i += 1
+    }
+    return Ok((clean, emit_cbpir))
+}
+
 pub fn driver_main_with_compiler(argv: DomainVec[String], services: DriverServices,
     executable: Option[DriverExecutable]) -> i64 {
     if executable.is_some() && argv.len() >= 2 && argv.index_get(1) == "daemon" {
@@ -525,7 +568,15 @@ pub fn driver_main_with_compiler(argv: DomainVec[String], services: DriverServic
     if argv.len() >= 2 && argv.index_get(1) == "query" {
         return driver_query_cli(argv, services.version, services.out, services.err)
     }
-    let mut plan = driver_parse_cli(argv); defer driver_plan_destroy(plan)
+    let (parse_argv, emit_cbpir_opt) = driver_extract_emit_cbpir(argv) catch error {
+        return driver_write("kova: error[CLI0001]: " + error + "\n", services.err, DRIVER_USAGE)
+    }
+    defer parse_argv.drop()
+    let mut plan = driver_parse_cli(parse_argv); defer driver_plan_destroy(plan)
+    if let Some(cbpir_path) = emit_cbpir_opt {
+        plan.options.push(DriverOption { name: "--emit-cbpir", value: cbpir_path })
+        plan.args_start = plan.args_start + (argv.len() - parse_argv.len())
+    }
     let agent = driver_option(plan, "--format") == Some("agent")
     if executable.is_some() && !agent {
         let result = driver_doc_cli(argv, services.compiler, services.analyze,
