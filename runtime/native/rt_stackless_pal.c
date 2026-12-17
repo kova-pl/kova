@@ -347,14 +347,16 @@ void kova_sl_bind_ctx(sl_task_view_t* view) {
     platform->bound_carrier = keel_task_current_exec();
     ctx->saved_ctx = keel_sl_swap_ctx(ctx);
     platform->saved_envelope = keel_task_envelope_swap(&ctx->envelope);
-    ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)platform->inherited_cancel;
     if (ctx->cleanup_depth) mask_cleanup_ctx(ctx);
 }
 
 void kova_sl_unbind_ctx(sl_task_view_t* view) {
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
-    if (ctx->cleanup_depth) keel_task_restore_shield(platform->saved_shield);
+    if (ctx->cleanup_depth) {
+        keel_task_restore_shield(platform->saved_shield);
+        ctx->ctx_frame.cancel_state = platform->saved_cancel;
+    }
     keel_task_envelope_swap(platform->saved_envelope);
     platform->saved_envelope = NULL;
     keel_sl_swap_ctx(ctx->saved_ctx);
