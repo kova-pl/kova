@@ -245,3 +245,20 @@ fn main() -> i64 {{
     result = invoke(tmp_path, "check", path)
     assert result.returncode == 1, result
     assert any("error[" in row and evidence in row for row in result.stderr.splitlines()), result
+
+
+@pytest.mark.parametrize("suite", ["parallel", "parallel_map"])
+def test_parallel_implementation_in_ordinary_package(tmp_path, suite):
+    # @experimental is reserved distribution metadata. Retain every
+    # executable statement, effect annotation and callback contract.
+    implementation = (ROOT / "std/iter/par.kova").read_text()
+    ordinary = "".join(line for line in implementation.splitlines(keepends=True)
+                       if not line.startswith("@experimental("))
+    (tmp_path / "independent.kova").write_text(
+        ordinary.replace("package std.iter.par", "package independent"))
+    tests = (ROOT / f"tests/issues/082_sync_iter/{suite}.kova").read_text()
+    source = tmp_path / "suite.kova"
+    source.write_text(tests.replace("import std.iter.par.", "import independent."))
+    result = invoke(tmp_path, "test", source)
+    assert result.returncode == 0, result
+    assert (result.stdout + result.stderr).count("[PASS]") == tests.count("@test("), result

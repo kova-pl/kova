@@ -1,5 +1,5 @@
 import std.sync.{Channel, SyncErr}
-import std.task.{TaskMgr, SpawnErr, __scope_workers, with_cancel_shield}
+import std.task.{TaskMgr, SpawnErr, scope_workers, with_cancel_shield}
 import std.time.{Duration}
 
 @test("partial worker admission preserves the overload and drains accepted workers")
@@ -10,7 +10,7 @@ fn partial_admission() {
     defer peer.destroy()
     let observed = Channel[i64].new(2)
     defer observed.destroy()
-    let result = __scope_workers(manager, 2, |_| {
+    let result = scope_workers(manager, 2, |_| {
         with_cancel_shield[void](Duration.from_ms(1000), || {
             observed.send(0) catch { assert(false) }
         })
@@ -35,5 +35,17 @@ fn partial_admission() {
         assert_eq(started, 0)
         assert_eq(observed.try_recv() ?? -1, 1)
     }
-    assert(__scope_workers(manager, 1, |_| {}).is_ok())
+    assert(scope_workers(manager, 1, |_| {}).is_ok())
+}
+
+@test("empty and invalid worker batches never invoke callbacks")
+fn empty_admission() {
+    let manager = TaskMgr.isolated(1, 1)
+    defer manager.destroy()
+    assert(scope_workers(manager, 0, |_| { assert(false) }).is_ok())
+    assert(match scope_workers(manager, -1, |_| { assert(false) }) {
+        Err(SpawnErr.Other) => true,
+        _ => false,
+    })
+    assert_eq(manager.spawned(), 0)
 }

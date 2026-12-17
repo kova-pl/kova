@@ -1,9 +1,10 @@
 import std.time.{Deadline, Duration}
 import std.fmt.{fmt_i64}
 import std.iter.par.{ParErr, ParOptions, par_for_each_chunk, par_map_into}
-import std.mem.{ByteSize, ArenaMgr, __alloc_state, __free_state}
+import std.mem.{ByteSize, ArenaMgr}
+import std.alloc.{Layout, SystemAllocator}
 import std.sync.{Channel, SyncErr}
-import std.task.{SpawnErr, TaskMgr, __scope_workers, cancel_current, par, with_cancel_shield}
+import std.task.{SpawnErr, TaskMgr, scope_workers, cancel_current, par, with_cancel_shield}
 
 extern "C" fn keel_rt_audit_live_bytes() -> i64
 
@@ -46,7 +47,7 @@ fn partial_worker_admission_cancels_a_worker_waiting_for_its_peer() -> void {
     defer peer.destroy()
     let observed = Channel[i64].new(2)
     defer observed.destroy()
-    let result = __scope_workers(manager, 2, |_| {
+    let result = scope_workers(manager, 2, |_| {
         with_cancel_shield[void](Duration.from_ms(1000), || {
             observed.send(0) catch { assert(false) }
         })
@@ -98,9 +99,10 @@ fn parallel_writes_evacuate_strings_into_the_caller_arena() -> void {
 @test("parallel map rejects overlapping slices")
 fn parallel_map_rejects_overlap() -> void {
     let slice: []mut i64 = [1, 2, 3, 4]
-    let slot = __alloc_state(sizeof[[]i64]())
-    assert(slot != 0)
-    defer __free_state(slot)
+    let mut allocator = SystemAllocator.new()
+    let layout = Layout { size: sizeof[[]i64](), align: alignof[[]i64]() }
+    let slot = allocator.alloc(layout) catch { assert(false); return }
+    defer allocator.free(slot, layout)
     let source = unsafe {
         ptr_store[[]mut i64](slot, 0, slice[0..3])
         ptr_load[[]i64](slot, 0)
