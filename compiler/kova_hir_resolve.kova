@@ -147,6 +147,25 @@ pub fn register_fn_decl(arena: AstArena, stream_opt: Option[SyntaxTokenStream], 
     } else {
         HIR_NONE
     }
+    // Pillar 4: `@export` C-ABI functions cannot accept/return raw suspending callbacks (`E0976`)
+    if export_sym != HIR_NONE {
+        let mut epi: i64 = 0
+        while epi < p_len_ast {
+            let epm = hir.params.index_get(hir_i64(p_start) + epi)
+            if hir.pool.is_callable(epm.type_id) && (hir.pool.type_row(epm.type_id).tag_bits & HIR_FN_KIND_NO_SUSPEND) == 0 {
+                hir.diags.error("E0976", fn_node.span,
+                    "suspending callback parameter `" + hir.pool.sym_text(epm.name_sym) +
+                    "` cannot cross `@export` extern \"C\" FFI boundary in `" + name +
+                    "`; mark callback `@no_suspend` or `extern \"C\" fn`")
+            }
+            epi += 1
+        }
+        if hir.pool.is_callable(ret_ty) && (hir.pool.type_row(ret_ty).tag_bits & HIR_FN_KIND_NO_SUSPEND) == 0 {
+            hir.diags.error("E0976", fn_node.span,
+                "suspending callback return type cannot cross `@export` extern \"C\" FFI boundary in `" + name +
+                "`; mark callback `@no_suspend` or `extern \"C\" fn`")
+        }
+    }
     let is_generic = tp_len > 0
     let full_name = if is_method {
         let oname = hir.pool.sym_text(hir.pool.type_row(owner_type_id).name_sym)
@@ -373,6 +392,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let ann = hir_parse_annotations(arena, stream_opt, ann_list, hir)
                 total_stripped += ann.stripped_count
                 total_abi += ann.abi_count
+                let trait_no_susp = (ann.effect_flags & HIR_EFF_NO_SUSPEND) != 0
                 ann.destroy()
                 let def_id = hir_u32(hir.traits.len())
                 hir.traits.push(HirTraitDef {
@@ -380,6 +400,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     name_sym: hir.pool.intern_sym(tname),
                     is_pub: (decl.flags & AST_FLAG_PUB) != 0,
                     is_imported: false,
+                    is_no_suspend: trait_no_susp,
                     method_start: 0,
                     method_len: 0,
                     span: decl.span,
@@ -588,6 +609,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
             } else if decl.kind == AST_TRAIT_DECL {
                 let tname = arena.str_at(decl.data0)
                 let Some(tr_def_id) = ctx.trait_by_name.get(tname) else { i += 1; continue }
+                let tr_is_no_susp = hir.traits.index_get(hir_i64(tr_def_id)).is_no_suspend
                 let hdr = hir_i64(decl.data1)
                 let tparams_node = arena.extra_at(hir_u32(hdr + 1))
                 let m_start_ast = hir_i64(arena.extra_at(hir_u32(hdr + 4)))
@@ -603,6 +625,12 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                     if mn.kind == AST_FN_DECL {
                         let mname = arena.str_at(mn.data0)
                         let mhdr = hir_i64(mn.data1)
+                        let m_ann_list = arena.extra_at(hir_u32(mhdr))
+                        let mann = hir_parse_annotations(arena, stream_opt, m_ann_list, hir)
+                        total_stripped += mann.stripped_count
+                        total_abi += mann.abi_count
+                        let m_no_susp = tr_is_no_susp || (mann.effect_flags & HIR_EFF_NO_SUSPEND) != 0
+                        mann.destroy()
                         let mtparams_node = arena.extra_at(hir_u32(mhdr + 1))
                         let mp_start_ast = hir_i64(arena.extra_at(hir_u32(mhdr + 2)))
                         let mp_len_ast = hir_i64(arena.extra_at(hir_u32(mhdr + 3)))
@@ -657,6 +685,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                             ret_type: mret,
                             has_self: has_self,
                             is_mut_self: is_mut_self,
+                            is_no_suspend: m_no_susp,
                             span: mn.span,
                         })
                         tm_count += 1
@@ -715,6 +744,7 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 } else { "" }
 
                 let impl_id = hir_u32(hir.impls.len())
+                let impl_trait_id = if !str_eq(trait_name, "") { ctx.trait_by_name.get(trait_name) ?? HIR_NONE } else { HIR_NONE }
                 let method_ids = DomainVec[u32].with_capacity(m_len)
                 let mut j: i64 = 0
                 while j < m_len {
@@ -726,7 +756,25 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                         total_stripped += mann.stripped_count
                         total_abi += mann.abi_count
                         mann.destroy()
-                        let fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, m_id, owner_tid, target_tid, impl_id, impl_no_susp, tparams_node)
+                        let mut m_no_susp = impl_no_susp
+                        if !m_no_susp && impl_trait_id != HIR_NONE && hir_i64(impl_trait_id) < hir.traits.len() {
+                            let trd = hir.traits.index_get(hir_i64(impl_trait_id))
+                            if trd.is_no_suspend {
+                                m_no_susp = true
+                            } else {
+                                let mname_s = arena.str_at(mn.data0)
+                                let mut tmi: i64 = 0
+                                while tmi < hir_i64(trd.method_len) {
+                                    let tm = hir.trait_methods.index_get(hir_i64(trd.method_start) + tmi)
+                                    if str_eq(hir.pool.sym_text(tm.name_sym), mname_s) && tm.is_no_suspend {
+                                        m_no_susp = true
+                                        break
+                                    }
+                                    tmi += 1
+                                }
+                            }
+                        }
+                        let fid = register_fn_decl(arena, stream_opt, hir, ctx, fi, m_id, owner_tid, target_tid, impl_id, m_no_susp, tparams_node)
                         method_ids.push(fid)
                     }
                     j += 1

@@ -129,6 +129,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
             if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 { fkind = fkind | HIR_FN_KIND_NO_SUSPEND }
             let ftid = hir.pool.intern_fn_type(fkind, ps, f.ret_type)
             ps.destroy()
+            if expected != HIR_NONE && (hir.pool.type_row(expected).tag_bits & HIR_FN_KIND_EXTERN_C) != 0 && (f.effect_flags & HIR_EFF_NO_SUSPEND) == 0 {
+                hir_record_extern_cb_ref(hir, fid, hir.pool.intern_sym("extern \"C\""), node.span)
+            }
             let eid = hir.alloc_expr(HIR_EXPR_FN_REF, HIR_EFLAG_NONE, ftid, node.span, fid, 0, 0, 0)
             return (eid, st)
         }
@@ -589,16 +592,7 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
 
     if node.kind == AST_EXPR_SELECT {
         // `select { ... }` is a coroutine suspension point!
-        let mut cur_st = st
-        cur_st.direct_suspends = true
-        if str_eq(cur_st.direct_suspend_reason, "") { cur_st.direct_suspend_reason = "select" }
-        if cur_st.closure_frames.len() > 0 {
-            let top_i = cur_st.closure_frames.len() - 1
-            let mut cf = cur_st.closure_frames.index_get(top_i)
-            cf.may_suspend = true
-            let mut cfs = cur_st.closure_frames
-            cfs.index_set(top_i, cf)
-        }
+        let mut cur_st = hir_mark_direct_suspend(st, "select")
         let a_start = hir_i64(node.data0)
         let a_len = hir_i64(node.data1)
         let mut res_ty = if expected != HIR_NONE { expected } else { HIR_TID_VOID }
@@ -817,12 +811,12 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             let mut cur_st = st
             let mut ret_ty: TypeId = static_inst_tid
             let mut cflags: u16 = HIR_EFLAG_NONE
+            let mut cb_susp_mask: u64 = 0
             if method_fid != HIR_NONE {
                 let mf = hir.funcs.index_get(hir_i64(method_fid))
                 ret_ty = hir_subst_type_list(hir, mf.ret_type, recv_targs)
                 if mf.is_generic { cflags = cflags | HIR_EFLAG_POLY_WITNESS }
                 let mut ai: i64 = 0
-                let mut any_eff_cb_susp = false
                 while ai < a_len {
                     let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
                     let p_exp = if ai < hir_i64(mf.param_len) {
@@ -837,18 +831,15 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                         es.index_set(hir_i64(ae), ex)
                     }
                     if ai < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](ai))) != 0 {
-                        if expr_may_suspend_as_callback(hir, cur_st, ae) { any_eff_cb_susp = true }
+                        if expr_may_suspend_as_callback(hir, cur_st, ae) { cb_susp_mask = cb_susp_mask | (1 << builtin.bitcast[u64](ai)) }
                     }
                     args_out.push(ae)
                     ai += 1
                 }
                 if mf.effects_of_param_mask != 0 {
-                    if any_eff_cb_susp {
-                        cur_st.direct_suspends = true
-                        if str_eq(cur_st.direct_suspend_reason, "") { cur_st.direct_suspend_reason = mname + "(suspending callback)" }
-                    }
+                    if cb_susp_mask != 0 { cur_st = hir_mark_direct_suspend(cur_st, mname + "(suspending callback)") }
                 } else {
-                    hir.call_edges.push(HirCallEdge { caller_fn_id: cur_st.fn_def_id, callee_fn_id: method_fid, span: node.span })
+                    hir_record_call_edge_in_state(hir, cur_st, method_fid, node.span)
                 }
             } else {
                 let mut ai: i64 = 0
@@ -862,8 +853,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
             let as_ = hir.push_extra_vec(args_out)
             let eid = hir.alloc_expr(HIR_EXPR_CALL, cflags, ret_ty, node.span, method_fid, as_, hir_u32(args_out.len()), 0)
-            if method_fid != HIR_NONE && recv_targs.len() > 0 {
-                hir_record_mono_call(hir, eid, method_fid, recv_targs)
+            if method_fid != HIR_NONE && (recv_targs.len() > 0 || hir.funcs.index_get(hir_i64(method_fid)).effects_of_param_mask != 0) {
+                hir_record_effect_mono_call(hir, eid, method_fid, cur_st.fn_def_id, recv_targs, cb_susp_mask)
             }
             return (eid, cur_st)
         }
@@ -903,6 +894,9 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             }
             if tm_idx != HIR_NONE {
                 let tm = hir.trait_methods.index_get(hir_i64(tm_idx))
+                if rrow.kind == HIR_TY_DYN && !tm.is_no_suspend {
+                    cur_st = hir_mark_direct_suspend(cur_st, "dyn " + hir.pool.sym_text(rrow.name_sym) + "." + mname + "()")
+                }
                 let args_out = DomainVec[u32].with_capacity(a_len + 1)
                 defer args_out.destroy()
                 if tm.has_self { args_out.push(recv_e) }
@@ -926,7 +920,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     ai += 1
                 }
                 let as_ = hir.push_extra_vec(args_out)
-                let eid = hir.alloc_expr(HIR_EXPR_METHOD_CALL, HIR_EFLAG_TRAIT_METHOD, tm.ret_type, node.span, HIR_NONE, as_, hir_u32(args_out.len()), tm_idx)
+                let tfl: u16 = if rrow.kind == HIR_TY_DYN && tm.is_no_suspend { HIR_EFLAG_TRAIT_METHOD | HIR_EFLAG_DYN_SYNC } else { HIR_EFLAG_TRAIT_METHOD }
+                let eid = hir.alloc_expr(HIR_EXPR_METHOD_CALL, tfl, tm.ret_type, node.span, HIR_NONE, as_, hir_u32(args_out.len()), tm_idx)
                 return (eid, cur_st)
             }
         }
@@ -957,6 +952,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         let mut ret_ty: TypeId = HIR_TID_UNKNOWN
         let mut poly_flag: u16 = HIR_EFLAG_NONE
         let mut has_self = true
+        let mut cb_susp_mask: u64 = 0
         if method_fid != HIR_NONE {
             let mf = hir.funcs.index_get(hir_i64(method_fid))
             ret_ty = hir_subst_type_list(hir, mf.ret_type, m_targs)
@@ -965,7 +961,6 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if has_self { args_out.push(recv_e) }
             let p_offset: i64 = if has_self { 1 } else { 0 }
             let mut ai: i64 = 0
-            let mut any_eff_cb_susp = false
             while ai < a_len {
                 let (arg_ast, is_mut_arg) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + ai)))
                 let p_idx = p_offset + ai
@@ -981,20 +976,15 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
                     es.index_set(hir_i64(ae), ex)
                 }
                 if p_idx < 64 && (mf.effects_of_param_mask & (1 << builtin.bitcast[u64](p_idx))) != 0 {
-                    if expr_may_suspend_as_callback(hir, cur_st, ae) { any_eff_cb_susp = true }
+                    if expr_may_suspend_as_callback(hir, cur_st, ae) { cb_susp_mask = cb_susp_mask | (1 << builtin.bitcast[u64](p_idx)) }
                 }
                 args_out.push(ae)
                 ai += 1
             }
             if mf.effects_of_param_mask != 0 {
-                if any_eff_cb_susp {
-                    cur_st.direct_suspends = true
-                    if str_eq(cur_st.direct_suspend_reason, "") {
-                        cur_st.direct_suspend_reason = mname + "(suspending callback)"
-                    }
-                }
+                if cb_susp_mask != 0 { cur_st = hir_mark_direct_suspend(cur_st, mname + "(suspending callback)") }
             } else {
-                hir.call_edges.push(HirCallEdge { caller_fn_id: cur_st.fn_def_id, callee_fn_id: method_fid, span: node.span })
+                hir_record_call_edge_in_state(hir, cur_st, method_fid, node.span)
             }
         } else {
             args_out.push(recv_e)
@@ -1010,8 +1000,8 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
         let as_ = hir.push_extra_vec(args_out)
         let call_kind: u16 = if method_fid != HIR_NONE && !has_self { HIR_EXPR_CALL } else { HIR_EXPR_METHOD_CALL }
         let eid = hir.alloc_expr(call_kind, poly_flag, ret_ty, node.span, method_fid, as_, hir_u32(args_out.len()), 0)
-        if method_fid != HIR_NONE && m_targs.len() > 0 {
-            hir_record_mono_call(hir, eid, method_fid, m_targs)
+        if method_fid != HIR_NONE && (m_targs.len() > 0 || hir.funcs.index_get(hir_i64(method_fid)).effects_of_param_mask != 0) {
+            hir_record_effect_mono_call(hir, eid, method_fid, cur_st.fn_def_id, m_targs, cb_susp_mask)
         }
         return (eid, cur_st)
     }
@@ -1066,16 +1056,7 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
 
     // Builtin coroutine suspend primitives (`yield`, `sleep`, `recv`, `send`, `suspend`)
     if hir_is_suspend_builtin(direct_name) {
-        let mut cur_st = st
-        cur_st.direct_suspends = true
-        if str_eq(cur_st.direct_suspend_reason, "") { cur_st.direct_suspend_reason = direct_name + "()" }
-        if cur_st.closure_frames.len() > 0 {
-            let top_i = cur_st.closure_frames.len() - 1
-            let mut cf = cur_st.closure_frames.index_get(top_i)
-            cf.may_suspend = true
-            let mut cfs = cur_st.closure_frames
-            cfs.index_set(top_i, cf)
-        }
+        let mut cur_st = hir_mark_direct_suspend(st, direct_name + "()")
         let args_out = DomainVec[u32].with_capacity(a_len)
         defer args_out.destroy()
         let mut ai: i64 = 0
@@ -1149,19 +1130,11 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             // C2 suspension check when invoking callback local
             if !loc.is_effects_of_cb {
                 let mut cb_may_susp = (lrow.tag_bits & HIR_FN_KIND_NO_SUSPEND) == 0 && hir.pool.is_callable(loc.type_id)
-                if loc.closure_id != HIR_NONE {
+                if lrow.kind == HIR_TY_CLOSURE && loc.closure_id != HIR_NONE {
                     cb_may_susp = hir.closures.index_get(hir_i64(loc.closure_id)).may_suspend
                 }
                 if cb_may_susp {
-                    st.direct_suspends = true
-                    if str_eq(st.direct_suspend_reason, "") { st.direct_suspend_reason = direct_name + "()" }
-                    if st.closure_frames.len() > 0 {
-                        let top_i = st.closure_frames.len() - 1
-                        let mut cf = st.closure_frames.index_get(top_i)
-                        cf.may_suspend = true
-                        let mut cfs = cur_frames_ref(st.closure_frames)
-                        cfs.index_set(top_i, cf)
-                    }
+                    st = hir_mark_direct_suspend(st, direct_name + "()")
                 }
             }
 
@@ -1260,7 +1233,7 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
 
     let args_out = DomainVec[u32].with_capacity(a_len)
     defer args_out.destroy()
-    let mut any_eff_cb_susp = false
+    let mut cb_susp_mask: u64 = 0
     let mut any_callback_loan = false
     let mut ai: i64 = 0
     while ai < a_len {
@@ -1292,6 +1265,9 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
                 "argument " + hir_fmt_i64(ai + 1) + " of `" + direct_name + "` expects `" +
                 hir.pool.canonical_type_key(p_exp) + "`, got `" + hir.pool.canonical_type_key(aty) + "`")
         }
+        if f.is_extern {
+            hir_check_extern_c_call_arg(hir, cur_st, direct_name, f.name_sym, ae, p_exp, node.span)
+        }
         if fmeta.is_callback_send && hir.pool.is_callable(aty) {
             let cid = find_closure_id_for_expr(hir, ae)
             if cid != HIR_NONE && !hir.closures.index_get(hir_i64(cid)).is_send {
@@ -1300,21 +1276,16 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
             }
         }
         if ai < 64 && (f.effects_of_param_mask & (1 << builtin.bitcast[u64](ai))) != 0 {
-            if expr_may_suspend_as_callback(hir, cur_st, ae) { any_eff_cb_susp = true }
+            if expr_may_suspend_as_callback(hir, cur_st, ae) { cb_susp_mask = cb_susp_mask | (1 << builtin.bitcast[u64](ai)) }
         }
         args_out.push(ae)
         ai += 1
     }
 
     if f.effects_of_param_mask != 0 {
-        if any_eff_cb_susp {
-            cur_st.direct_suspends = true
-            if str_eq(cur_st.direct_suspend_reason, "") {
-                cur_st.direct_suspend_reason = direct_name + "(suspending callback)"
-            }
-        }
+        if cb_susp_mask != 0 { cur_st = hir_mark_direct_suspend(cur_st, direct_name + "(suspending callback)") }
     } else {
-        hir.call_edges.push(HirCallEdge { caller_fn_id: cur_st.fn_def_id, callee_fn_id: fid, span: node.span })
+        hir_record_call_edge_in_state(hir, cur_st, fid, node.span)
     }
 
     let mut cflags: u16 = HIR_EFLAG_NONE
@@ -1322,14 +1293,14 @@ fn check_resolved_direct_call(arena: AstArena, stream_opt: Option[SyntaxTokenStr
     if any_callback_loan { cflags = cflags | HIR_EFLAG_CALLBACK_LOAN }
     let as_ = hir.push_extra_vec(args_out)
     let eid = hir.alloc_expr(HIR_EXPR_CALL, cflags, ret_ty, node.span, fid, as_, hir_u32(args_out.len()), 0)
-    if f.is_generic && inferred_targs.len() > 0 {
+    if (f.is_generic && inferred_targs.len() > 0) || f.effects_of_param_mask != 0 {
         let mut all_resolved = true
         let mut ci: i64 = 0
         while ci < inferred_targs.len() {
             if inferred_targs.index_get(ci) == HIR_NONE { all_resolved = false; break }
             ci += 1
         }
-        if all_resolved { hir_record_mono_call(hir, eid, fid, inferred_targs) }
+        if all_resolved { hir_record_effect_mono_call(hir, eid, fid, cur_st.fn_def_id, inferred_targs, cb_susp_mask) }
     }
     return (eid, cur_st)
 }

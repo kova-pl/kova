@@ -21,8 +21,10 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_VAR,
 }
 import stage1.pir.hir_to_cbpir_agg.{
+    H2C_FIELDF_TRAIT_NO_SUSPEND, H2C_GLOBALF_SUSPEND_VTABLE,
     H2cCtx, PodBuilder,
-    h2c_canonical_fn_name, h2c_emit_types_and_traits, h2c_i64,
+    h2c_canonical_fn_name, h2c_commit_pod, h2c_emit_types_and_traits,
+    h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
     h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_map_ty, h2c_u32,
 }
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_block, h2c_lower_expr}
@@ -193,9 +195,13 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                 let tr_row = ctx.pool.types.index_get(h2c_i64(tr_tid))
                 if tr_row.extra_len == 0 {
                     let vstart = h2c_u32(ctx.pool.variants.len())
+                    let mut no_susp_bits: u16 = 0
                     let mut mi: i64 = 0
                     while mi < hir_i64(tr.method_len) {
                         let tm = ctx.hir.trait_methods.index_get(hir_i64(tr.method_start) + mi)
+                        if tm.is_no_suspend && mi < 16 {
+                            no_susp_bits = no_susp_bits | builtin.truncate[u16](1 << builtin.bitcast[u64](mi))
+                        }
                         let pstart = h2c_u32(ctx.pool.fields.len())
                         let mut pi: i64 = 0
                         while pi < hir_i64(tm.param_len) {
@@ -203,6 +209,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                             let psym = try ctx.pool.intern_sym_opt(ctx.hir.pool.sym_text(pm.name_sym))
                             let mut pflags: u32 = 0
                             if pm.is_self && pm.is_mut { pflags = pflags | CBPIR_FIELDF_BORROW_MUT_SELF }
+                            if pi == 0 && tm.is_no_suspend { pflags = pflags | H2C_FIELDF_TRAIT_NO_SUSPEND }
                             ctx.pool.fields.try_push(CbpirField {
                                 name_sym: psym,
                                 type_id: h2c_map_ty(ctx, pm.type_id),
@@ -223,6 +230,7 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
                     let mut upd = tr_row
                     upd.extra_start = vstart
                     upd.extra_len = tr.method_len
+                    upd.tag_bits = no_susp_bits
                     try ctx.pool.patch_type(tr_tid, upd)
                 }
             }
@@ -242,27 +250,56 @@ fn h2c_emit_globals_and_vtables(mut ctx: H2cCtx) -> Result[void, String] {
         let vtable_sym = try ctx.pool.intern_sym(vtable_name)
         let target_sym = try ctx.pool.intern_sym(trait_name)
 
-        let extra_start = h2c_u32(ctx.pool.extra_u32.len())
+        // M23 Dual-Slot VTable: 2*M slots [sync_m0, sl_vinit_m0, sync_m1, sl_vinit_m1, ...]
+        // Collect all FuncIds BEFORE pushing to extra_u32 so `$sl_sync_thunk` pod emission never interleaves!
+        let vt_slots = DomainVec[u32].with_capacity(hir_i64(im.method_len) * 2 + 1)
         let mut mi: i64 = 0
         while mi < hir_i64(im.method_len) {
             let m_hir_fid = ctx.hir.extra_u32.index_get(hir_i64(im.method_start) + mi)
             let m_cb_fid = if hir_i64(m_hir_fid) < ctx.fn_map.len() {
                 ctx.fn_map.index_get(hir_i64(m_hir_fid))
             } else { CBPIR_NONE }
-            let _ = try ctx.pool.push_extra(m_cb_fid)
+            let mut m_sl_vinit_fid = CBPIR_NONE
+            if m_cb_fid != CBPIR_NONE {
+                let m_decl = ctx.pool.funcs.index_get(h2c_i64(m_cb_fid))
+                if (m_decl.flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                    m_sl_vinit_fid = h2c_get_or_emit_sl_vinit_decl(mut ctx, m_cb_fid, true) catch err {
+                        vt_slots.drop()
+                        return Err(err)
+                    }
+                } else {
+                    m_sl_vinit_fid = h2c_get_or_emit_sl_sync_thunk(mut ctx, m_cb_fid, true) catch err {
+                        vt_slots.drop()
+                        return Err(err)
+                    }
+                }
+            }
+            vt_slots.push(m_cb_fid)
+            vt_slots.push(m_sl_vinit_fid)
             mi += 1
         }
+        let extra_start = h2c_u32(ctx.pool.extra_u32.len())
+        mi = 0
+        while mi < vt_slots.len() {
+            let _ = ctx.pool.push_extra(vt_slots.index_get(mi)) catch err {
+                vt_slots.drop()
+                return Err(err)
+            }
+            mi += 1
+        }
+        let vt_len = h2c_u32(vt_slots.len())
+        vt_slots.drop()
 
         let gid = h2c_u32(ctx.pool.globals.len())
         ctx.pool.globals.try_push(CbpirGlobal {
             kind: CBPIR_GLOBAL_VTABLE,
-            flags: 0,
+            flags: H2C_GLOBALF_SUSPEND_VTABLE,
             pad: 0,
             name_sym: vtable_sym,
             target_sym: target_sym,
             type_id: concrete_cb_tid,
             extra_start: extra_start,
-            extra_len: im.method_len,
+            extra_len: vt_len,
             context_id: 0,
         }) catch { return Err("hir_to_cbpir: oom vtable global") }
 
@@ -330,74 +367,6 @@ fn h2c_emit_files(mut ctx: H2cCtx, file_paths: DomainVec[String]) -> Result[void
             i += 1
         }
     }
-    return Ok(void)
-}
-
-fn h2c_commit_pod(mut ctx: H2cCtx, pb: PodBuilder, decl_span: AstSpan) -> Result[void, String] {
-    let cb_blocks_start = h2c_u32(ctx.pool.blocks.len())
-    let cb_insts_start = h2c_u32(ctx.pool.insts.len())
-    let cb_spans_start = h2c_u32(ctx.pool.spans.len())
-    let cb_scopes_start = h2c_u32(ctx.pool.scopes.len())
-
-    let mut i: i64 = 0
-    while i < pb.blocks.len() {
-        ctx.pool.blocks.try_push(pb.blocks.index_get(i)) catch { return Err("hir_to_cbpir: oom pod blocks") }
-        i += 1
-    }
-    i = 0
-    while i < pb.insts.len() {
-        ctx.pool.insts.try_push(pb.insts.index_get(i)) catch { return Err("hir_to_cbpir: oom pod insts") }
-        i += 1
-    }
-    let decl_span_local = h2c_u32(pb.spans.len())
-    i = 0
-    while i < pb.spans.len() {
-        ctx.pool.spans.try_push(pb.spans.index_get(i)) catch { return Err("hir_to_cbpir: oom pod spans") }
-        i += 1
-    }
-    ctx.pool.spans.try_push(CbpirSpan {
-        line: decl_span.tok_start,
-        col: builtin.truncate[u16](builtin.to[u64](decl_span.tok_end - decl_span.tok_start)),
-        file_id: decl_span.file_id,
-    }) catch { return Err("hir_to_cbpir: oom decl span") }
-    i = 0
-    while i < pb.scopes.len() {
-        ctx.pool.scopes.try_push(pb.scopes.index_get(i)) catch { return Err("hir_to_cbpir: oom pod scopes") }
-        i += 1
-    }
-
-    let pod_idx = h2c_u32(ctx.pool.pods.len())
-    ctx.pool.pods.try_push(CbpirPod {
-        fn_id: pb.fn_id,
-        blocks_start: cb_blocks_start,
-        blocks_len: h2c_u32(pb.blocks.len()),
-        insts_start: cb_insts_start,
-        insts_len: h2c_u32(pb.insts.len()),
-        spans_start: cb_spans_start,
-        spans_len: h2c_u32(pb.spans.len() + 1),
-        scopes_start: cb_scopes_start,
-        scopes_len: h2c_u32(pb.scopes.len()),
-        decl_span_id: decl_span_local,
-        entry_block: 0,
-        reserved: 0,
-    }) catch { return Err("hir_to_cbpir: oom pods") }
-
-    // Patch FuncDeclTab row with pod_index, decl_span, and computed flags.
-    let fidx = h2c_i64(pb.fn_id)
-    let mut fd = ctx.pool.funcs.index_get(fidx)
-    fd.pod_index = pod_idx
-    fd.decl_span = h2c_u32(h2c_i64(cb_spans_start) + h2c_i64(decl_span_local))
-    if pb.has_defer { fd.flags = fd.flags | CBPIR_FN_HAS_DEFER }
-    if pb.pinned { fd.flags = fd.flags | CBPIR_FN_PINNED }
-    if pb.may_suspend {
-        fd.flags = (fd.flags & ~CBPIR_FN_NO_SUSPEND) | CBPIR_FN_MAY_SUSPEND
-        ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
-    }
-    if pb.has_coro {
-        ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
-    }
-    let mut fs = ctx.pool.funcs
-    let _ = fs.set(fidx, fd)
     return Ok(void)
 }
 
@@ -533,6 +502,9 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
         vtable_by_trait: DomainMap[String, u32].with_capacity(hir.traits.len() + 4),
         global_map: DomainVec[u32].with_capacity(hir.globals.len() + 4),
         closure_body_exprs: DomainMap[i64, u32].with_capacity(hir.closures.len() + 4),
+        sl_thunk_cache: DomainMap[i64, u32].with_capacity(8),
+        sl_vinit_cache: DomainMap[i64, u32].with_capacity(8),
+        ptr_mut_void_tid: CBPIR_NONE,
         void_tid: 0,
         bool_tid: 1,
         i64_tid: 5,
@@ -551,6 +523,8 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
         ctx.vtable_by_trait.drop()
         ctx.global_map.drop()
         ctx.closure_body_exprs.drop()
+        ctx.sl_thunk_cache.drop()
+        ctx.sl_vinit_cache.drop()
     }
 
     let pkg_name_sym = try ctx.pool.intern_sym_opt(hir.module.pkg_name)

@@ -28,6 +28,7 @@ pub struct ClosureCaptureFrame {
     pub is_move: bool,
     pub is_mut_kw: bool,
     pub captures: DomainVec[HirCapture],
+    pub called_fns: DomainVec[DefId],
     pub has_mut_capture: bool,
     pub consumes_unique: bool,
     pub may_suspend: bool,
@@ -88,7 +89,9 @@ impl FnCheckState {
         self.tparams.destroy()
         let mut i: i64 = 0
         while i < self.closure_frames.len() {
-            self.closure_frames.index_get(i).captures.destroy()
+            let cf = self.closure_frames.index_get(i)
+            cf.captures.destroy()
+            cf.called_fns.destroy()
             i += 1
         }
         self.closure_frames.destroy()
@@ -420,22 +423,149 @@ pub fn find_closure_id_for_expr(hir: TypedHir, expr_id: ExprId) -> u32 {
     return HIR_NONE
 }
 
+pub fn hir_mark_direct_suspend(mut st: FnCheckState, reason: String) -> FnCheckState {
+    if st.closure_frames.len() > 0 {
+        let top_i = st.closure_frames.len() - 1
+        let mut cf = st.closure_frames.index_get(top_i)
+        cf.may_suspend = true
+        let mut cfs = cur_frames_ref(st.closure_frames)
+        cfs.index_set(top_i, cf)
+        return st
+    }
+    st.direct_suspends = true
+    if str_eq(st.direct_suspend_reason, "") { st.direct_suspend_reason = reason }
+    return st
+}
+
+pub fn hir_record_call_edge_in_state(hir: TypedHir, st: FnCheckState, callee_fid: DefId, span: AstSpan) -> void {
+    if callee_fid == HIR_NONE { return }
+    if st.closure_frames.len() > 0 {
+        let top_i = st.closure_frames.len() - 1
+        let mut cf = st.closure_frames.index_get(top_i)
+        cf.called_fns.push(callee_fid)
+        if hir_i64(callee_fid) < hir.funcs.len() {
+            let tf = hir.funcs.index_get(hir_i64(callee_fid))
+            let mut tsusp = (tf.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (tf.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0
+            if !tsusp && tf.body_id != HIR_NONE && hir_i64(tf.body_id) < hir.bodies.len() {
+                tsusp = hir.bodies.index_get(hir_i64(tf.body_id)).may_suspend
+            }
+            if tsusp { cf.may_suspend = true }
+        }
+        let mut cfs = cur_frames_ref(st.closure_frames)
+        cfs.index_set(top_i, cf)
+        return
+    }
+    hir.call_edges.push(HirCallEdge { caller_fn_id: st.fn_def_id, callee_fn_id: callee_fid, span: span })
+}
+
+pub fn hir_record_extern_cb_ref(hir: TypedHir, fn_id: DefId, callee_sym: SymId, span: AstSpan) -> void {
+    if fn_id == HIR_NONE { return }
+    let mut i: i64 = 0
+    while i < hir.extern_cb_refs.len() {
+        let r = hir.extern_cb_refs.index_get(i)
+        if r.fn_id == fn_id && r.span.tok_start == span.tok_start && r.span.file_id == span.file_id {
+            return
+        }
+        i += 1
+    }
+    hir.extern_cb_refs.push(HirExternCallbackRef {
+        fn_id: fn_id,
+        callee_name_sym: callee_sym,
+        span: span,
+    })
+}
+
+pub fn hir_check_extern_c_call_arg(hir: TypedHir, st: FnCheckState, callee_name: String,
+                                   callee_sym: SymId, arg_eid: ExprId, param_exp_ty: TypeId,
+                                   span: AstSpan) -> void {
+    if arg_eid == HIR_NONE || hir_i64(arg_eid) >= hir.exprs.len() { return }
+    // Pillar 4 + C2: Reject escaping `@effects_of` callback into `extern "C"` (`E0973`)
+    hir_check_effects_of_escape(hir, arg_eid, span, "passed to extern \"C\" function `" + callee_name + "`")
+    let ae = hir.exprs.index_get(hir_i64(arg_eid))
+    if !hir.pool.is_callable(ae.type_id) && ae.kind != HIR_EXPR_CLOSURE && ae.kind != HIR_EXPR_FN_REF {
+        return
+    }
+    let exp_already_ext_c = param_exp_ty != HIR_NONE &&
+        (hir.pool.type_row(param_exp_ty).tag_bits & HIR_FN_KIND_EXTERN_C) != 0
+    if ae.kind == HIR_EXPR_CLOSURE {
+        if exp_already_ext_c { return }
+        let ci = hir.closures.index_get(hir_i64(ae.data0))
+        if ci.may_suspend {
+            hir.diags.error("E0976", ae.span,
+                "suspending closure cannot cross extern \"C\" FFI boundary; mark callback @no_suspend or spawn a task")
+        } else {
+            hir_record_extern_cb_ref(hir, ci.lifted_fn_id, callee_sym, ae.span)
+        }
+        if ci.capture_len > 0 {
+            hir.diags.error("E0977", ae.span,
+                "capturing closure cannot cross extern \"C\" FFI boundary; C function pointers cannot carry an environment")
+        }
+        return
+    }
+    if ae.kind == HIR_EXPR_FN_REF {
+        if hir_i64(ae.data0) < hir.funcs.len() {
+            let tf = hir.funcs.index_get(hir_i64(ae.data0))
+            if (tf.effect_flags & HIR_EFF_NO_SUSPEND) == 0 {
+                hir_record_extern_cb_ref(hir, ae.data0, callee_sym, ae.span)
+            }
+        }
+        return
+    }
+    if ae.kind == HIR_EXPR_LOCAL {
+        let loc = hir.locals.index_get(hir_i64(ae.data0))
+        if loc.is_effects_of_cb { return }
+        if loc.closure_id != HIR_NONE {
+            let ci = hir.closures.index_get(hir_i64(loc.closure_id))
+            if ci.capture_len > 0 {
+                hir.diags.error("E0977", ae.span,
+                    "capturing closure cannot cross extern \"C\" FFI boundary; C function pointers cannot carry an environment")
+            }
+            if ci.may_suspend {
+                hir.diags.error("E0976", ae.span,
+                    "suspending closure cannot cross extern \"C\" FFI boundary; mark callback @no_suspend or spawn a task")
+            } else {
+                hir_record_extern_cb_ref(hir, ci.lifted_fn_id, callee_sym, ae.span)
+            }
+            return
+        }
+    }
+    if expr_may_suspend_as_callback(hir, st, arg_eid) {
+        hir.diags.error("E0976", ae.span,
+            "suspending callback cannot cross extern \"C\" FFI boundary; mark callback @no_suspend or spawn a task")
+    }
+}
+
 pub fn expr_may_suspend_as_callback(hir: TypedHir, st: FnCheckState, expr_id: ExprId) -> bool {
     if expr_id == HIR_NONE { return false }
     let e = hir.exprs.index_get(hir_i64(expr_id))
     if e.kind == HIR_EXPR_CLOSURE {
         let ci = hir.closures.index_get(hir_i64(e.data0))
-        return ci.may_suspend
+        if ci.may_suspend { return true }
+        if ci.lifted_fn_id != HIR_NONE && hir_i64(ci.lifted_fn_id) < hir.funcs.len() {
+            let lf = hir.funcs.index_get(hir_i64(ci.lifted_fn_id))
+            if (lf.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (lf.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 { return true }
+        }
+        return false
     }
     if e.kind == HIR_EXPR_FN_REF {
         let f = hir.funcs.index_get(hir_i64(e.data0))
         if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 { return false }
-        return (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0
+        if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (f.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 { return true }
+        if f.body_id != HIR_NONE && hir_i64(f.body_id) < hir.bodies.len() {
+            return hir.bodies.index_get(hir_i64(f.body_id)).may_suspend
+        }
+        return false
     }
     if e.kind == HIR_EXPR_LOCAL {
         let loc = hir.locals.index_get(hir_i64(e.data0))
         if loc.closure_id != HIR_NONE {
-            return hir.closures.index_get(hir_i64(loc.closure_id)).may_suspend
+            let ci = hir.closures.index_get(hir_i64(loc.closure_id))
+            if ci.may_suspend { return true }
+            if ci.lifted_fn_id != HIR_NONE && hir_i64(ci.lifted_fn_id) < hir.funcs.len() {
+                let lf = hir.funcs.index_get(hir_i64(ci.lifted_fn_id))
+                if (lf.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 || (lf.cbpir_flags & CBPIR_FN_MAY_SUSPEND) != 0 { return true }
+            }
+            return false
         }
         // If this local is itself an `@effects_of` callback of the caller, its effect is delegated!
         if loc.is_effects_of_cb { return false }
@@ -618,6 +748,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         is_move: is_move,
         is_mut_kw: is_mut_kw,
         captures: DomainVec[HirCapture].with_capacity(4),
+        called_fns: DomainVec[DefId].with_capacity(4),
         has_mut_capture: is_mut_kw,
         consumes_unique: false,
         may_suspend: false,
@@ -821,6 +952,18 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
     })
 
     let ctid = hir.pool.intern_closure_type(closure_id, fn_kind, param_tys, actual_ret, is_send, is_sync)
+    // Wire call edges from lifted closure fn to all functions invoked in its body
+    let mut cfi: i64 = 0
+    while cfi < frame.called_fns.len() {
+        hir.call_edges.push(HirCallEdge {
+            caller_fn_id: lifted_fn_id,
+            callee_fn_id: frame.called_fns.index_get(cfi),
+            span: node.span,
+        })
+        cfi += 1
+    }
+    frame.called_fns.destroy()
+
     hir.closures.push(HirClosureInfo {
         closure_id: closure_id,
         owner_fn_id: st1.fn_def_id,
@@ -840,8 +983,24 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         span: node.span,
     })
 
-    // Check if closure violated expected `@no_suspend fn`
-    if has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_SUSPEND) != 0 && frame.may_suspend {
+    // Pillar 4 & C2 checks against expected fn type
+    let exp_is_ext_c = has_exp_fn && (exp_fn_kind & HIR_FN_KIND_EXTERN_C) != 0
+    if exp_is_ext_c {
+        if frame.may_suspend {
+            hir.diags.error("E0976", node.span,
+                "suspending closure cannot cross extern \"C\" FFI boundary; mark callback @no_suspend or spawn a task")
+        } else {
+            hir_record_extern_cb_ref(hir, lifted_fn_id, hir.pool.intern_sym("extern \"C\""), node.span)
+        }
+        if cap_len > 0 {
+            hir.diags.error("E0977", node.span,
+                "capturing closure cannot cross extern \"C\" FFI boundary; C function pointers cannot carry an environment")
+        }
+        if frame.captures_effects_of_cb {
+            hir.diags.error("E0973", node.span,
+                "`@effects_of` callback cannot be captured in an `extern \"C\"` closure")
+        }
+    } else if has_exp_fn && (exp_fn_kind & HIR_FN_KIND_NO_SUSPEND) != 0 && frame.may_suspend {
         hir.diags.error("E0971", node.span,
             "suspending closure passed where `@no_suspend fn` is required")
     }

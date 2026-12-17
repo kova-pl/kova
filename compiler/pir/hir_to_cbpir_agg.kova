@@ -5,7 +5,7 @@ package stage1.pir.hir_to_cbpir_agg
 import stage1.kova_hir_model.{
     HirExpr, HirFunc, TypedHir,
     HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD_COMPOSE, HIR_EXPR_FIELD_PROJ,
-    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR,
+    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, hir_mangle_fn_link,
 }
 import stage1.kova_hir_pool.{
     HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U64, HIR_TID_VOID,
@@ -18,21 +18,25 @@ import stage1.kova_hir_pool.{
 }
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
-    CbpirBlock, CbpirField, CbpirInst, CbpirInternPool, CbpirScope, CbpirSpan,
-    CbpirType, CbpirVariant,
-    CBPIR_CONST_INT, CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_SCOPED, CBPIR_IF_UNSIGNED,
-    CBPIR_NONE,
+    CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod,
+    CbpirScope, CbpirSpan, CbpirType, CbpirVariant,
+    CBPIR_BLKF_ENTRY, CBPIR_CONST_INT,
+    CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_HAS_DEFER, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_NO_SUSPEND, CBPIR_FN_PINNED, CBPIR_FN_WEAK_ODR,
+    CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_SCOPED, CBPIR_IF_UNSIGNED,
+    CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_ALIGNOF, CBPIR_OP_ASSERT, CBPIR_OP_ATOMIC_CMPXCHG,
     CBPIR_OP_ATOMIC_FENCE, CBPIR_OP_ATOMIC_LOAD, CBPIR_OP_ATOMIC_RMW,
     CBPIR_OP_ATOMIC_SPIN_HINT, CBPIR_OP_ATOMIC_STORE, CBPIR_OP_BITCAST,
     CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_CALL,
-    CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_GE,
-    CBPIR_OP_GT, CBPIR_OP_LE, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT,
-    CBPIR_OP_MAKE_DYN, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_PTR_LOAD,
-    CBPIR_OP_PTR_STORE, CBPIR_OP_REM, CBPIR_OP_SHL, CBPIR_OP_SHR,
-    CBPIR_OP_SIZEOF, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_DIV,
+    CBPIR_OP_EQ, CBPIR_OP_GE, CBPIR_OP_GT, CBPIR_OP_LE, CBPIR_OP_LOG_AND,
+    CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MAKE_DYN, CBPIR_OP_MUL, CBPIR_OP_NE,
+    CBPIR_OP_PTR_LOAD, CBPIR_OP_PTR_STORE, CBPIR_OP_REM, CBPIR_OP_RETURN,
+    CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SIZEOF, CBPIR_OP_STORE,
+    CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
-    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VOID_VAL,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
     CBPIR_ORD_ACQUIRE, CBPIR_ORD_ACQ_REL, CBPIR_ORD_MONOTONIC,
     CBPIR_ORD_RELEASE, CBPIR_ORD_SEQ_CST,
     CBPIR_RMW_ADD, CBPIR_RMW_AND, CBPIR_RMW_MAX, CBPIR_RMW_MIN, CBPIR_RMW_OR,
@@ -84,6 +88,11 @@ pub const H2C_TOK_XOR_EQ: i64 = 263
 pub const H2C_TOK_SHL_EQ: i64 = 264
 pub const H2C_TOK_SHR_EQ: i64 = 265
 
+// M23 CBPIR v1 wire-compatible flag bits (frozen in M23 blueprint §1.5)
+pub const H2C_GLOBALF_SUSPEND_VTABLE: u8 = 0x04
+pub const H2C_FN_SL_ENTRY: u32 = 0x00200000
+pub const H2C_FIELDF_TRAIT_NO_SUSPEND: u32 = 0x00000008
+
 // ── Emitter Context ───────────────────────────────────────────────────────────
 
 pub struct H2cCtx {
@@ -98,6 +107,9 @@ pub struct H2cCtx {
     pub vtable_by_trait: DomainMap[String, u32],
     pub global_map: DomainVec[u32],
     pub closure_body_exprs: DomainMap[i64, u32],
+    pub sl_thunk_cache: DomainMap[i64, u32],
+    pub sl_vinit_cache: DomainMap[i64, u32],
+    pub ptr_mut_void_tid: u32,
     pub void_tid: u32,
     pub bool_tid: u32,
     pub i64_tid: u32,
@@ -1073,4 +1085,239 @@ pub fn h2c_lower_builtin_call(mut ctx: H2cCtx, mut pb: PodBuilder, bname: String
     let rsym_id = try ctx.pool.intern_sym(rt_sym)
     let id = pb.emit_val(CBPIR_OP_CALL, CBPIR_IF_AUX_A, ret_cb_ty, estart, h2c_u32(arg_vals.len()), rsym_id, span)
     return Ok((id, pb))
+}
+
+// ── Pod Commit & M23 Suspend ABI Thunk Synthesis (`$sl_sync_thunk` / `$sl_vinit`) ─
+
+pub fn h2c_commit_pod(mut ctx: H2cCtx, pb: PodBuilder, decl_span: AstSpan) -> Result[void, String] {
+    let cb_blocks_start = h2c_u32(ctx.pool.blocks.len())
+    let cb_insts_start = h2c_u32(ctx.pool.insts.len())
+    let cb_spans_start = h2c_u32(ctx.pool.spans.len())
+    let cb_scopes_start = h2c_u32(ctx.pool.scopes.len())
+
+    let mut i: i64 = 0
+    while i < pb.blocks.len() {
+        ctx.pool.blocks.try_push(pb.blocks.index_get(i)) catch { return Err("hir_to_cbpir: oom pod blocks") }
+        i += 1
+    }
+    i = 0
+    while i < pb.insts.len() {
+        ctx.pool.insts.try_push(pb.insts.index_get(i)) catch { return Err("hir_to_cbpir: oom pod insts") }
+        i += 1
+    }
+    let decl_span_local = h2c_u32(pb.spans.len())
+    i = 0
+    while i < pb.spans.len() {
+        ctx.pool.spans.try_push(pb.spans.index_get(i)) catch { return Err("hir_to_cbpir: oom pod spans") }
+        i += 1
+    }
+    ctx.pool.spans.try_push(CbpirSpan {
+        line: decl_span.tok_start,
+        col: builtin.truncate[u16](builtin.to[u64](decl_span.tok_end - decl_span.tok_start)),
+        file_id: decl_span.file_id,
+    }) catch { return Err("hir_to_cbpir: oom decl span") }
+    i = 0
+    while i < pb.scopes.len() {
+        ctx.pool.scopes.try_push(pb.scopes.index_get(i)) catch { return Err("hir_to_cbpir: oom pod scopes") }
+        i += 1
+    }
+
+    let pod_idx = h2c_u32(ctx.pool.pods.len())
+    ctx.pool.pods.try_push(CbpirPod {
+        fn_id: pb.fn_id,
+        blocks_start: cb_blocks_start,
+        blocks_len: h2c_u32(pb.blocks.len()),
+        insts_start: cb_insts_start,
+        insts_len: h2c_u32(pb.insts.len()),
+        spans_start: cb_spans_start,
+        spans_len: h2c_u32(pb.spans.len() + 1),
+        scopes_start: cb_scopes_start,
+        scopes_len: h2c_u32(pb.scopes.len()),
+        decl_span_id: decl_span_local,
+        entry_block: 0,
+        reserved: 0,
+    }) catch { return Err("hir_to_cbpir: oom pods") }
+
+    let fidx = h2c_i64(pb.fn_id)
+    let mut fd = ctx.pool.funcs.index_get(fidx)
+    fd.pod_index = pod_idx
+    fd.decl_span = h2c_u32(h2c_i64(cb_spans_start) + h2c_i64(decl_span_local))
+    if pb.has_defer { fd.flags = fd.flags | CBPIR_FN_HAS_DEFER }
+    if pb.pinned { fd.flags = fd.flags | CBPIR_FN_PINNED }
+    if pb.may_suspend {
+        fd.flags = (fd.flags & ~CBPIR_FN_NO_SUSPEND) | CBPIR_FN_MAY_SUSPEND
+        ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
+    }
+    if pb.has_coro {
+        ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
+    }
+    let mut fs = ctx.pool.funcs
+    let _ = fs.set(fidx, fd)
+    return Ok(void)
+}
+
+pub fn h2c_ptr_mut_void_ty(mut ctx: H2cCtx) -> Result[u32, String] {
+    if ctx.ptr_mut_void_tid != CBPIR_NONE { return Ok(ctx.ptr_mut_void_tid) }
+    let tid = try ctx.pool.reserve_type("", CbpirType {
+        kind: CBPIR_TY_PTR_MUT,
+        flags: 0,
+        tag_bits: 0,
+        align: 8,
+        name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE,
+        first: ctx.void_tid,
+        second: CBPIR_NONE,
+        extra_start: 0,
+        extra_len: 0,
+    })
+    ctx.type_is_affine.push(false)
+    ctx.ptr_mut_void_tid = tid
+    return Ok(tid)
+}
+
+fn h2c_base_fn_names(ctx: H2cCtx, cb_fid: u32) -> (String, String) {
+    let idx = h2c_i64(cb_fid)
+    if idx >= 0 && idx < ctx.hir.funcs.len() {
+        let hf = ctx.hir.funcs.index_get(idx)
+        let fname = h2c_canonical_fn_name(ctx.hir, hf)
+        let hlink = ctx.hir.pool.sym_text(hf.link_sym)
+        let flink = if hlink != "" { hlink } else { hir_mangle_fn_link(ctx.hir.module.pkg_name, fname, hf.is_extern, hf.is_method, hf.is_poly_witness) }
+        return (fname, flink)
+    }
+    let fallback = "$fn_" + hir_fmt_u32(cb_fid)
+    return (fallback, fallback)
+}
+
+fn h2c_has_env_or_self_param0(ctx: H2cCtx, orig: CbpirFuncDecl, is_vtable_method: bool) -> bool {
+    if is_vtable_method { return orig.params_len > 0 }
+    if orig.params_len == 0 { return false }
+    let p0 = ctx.pool.fields.index_get(h2c_i64(orig.params_start))
+    if p0.type_id == CBPIR_NONE || h2c_i64(p0.type_id) >= ctx.pool.types.len() { return false }
+    let k = ctx.pool.types.index_get(h2c_i64(p0.type_id)).kind
+    return k == CBPIR_TY_PTR || k == CBPIR_TY_PTR_MUT || k == CBPIR_TY_REF
+}
+
+fn h2c_emit_sl_entry_decl(mut ctx: H2cCtx, orig_cb_fid: u32, is_vtable_method: bool,
+                          suffix: String, extra_flags: u32) -> Result[(u32, u32, u32, bool, u32), String] {
+    let orig = ctx.pool.funcs.index_get(h2c_i64(orig_cb_fid))
+    let ptr_void_ty = try h2c_ptr_mut_void_ty(mut ctx)
+    let names = h2c_base_fn_names(ctx, orig_cb_fid)
+    let name_sym = try ctx.pool.intern_sym(names.0 + suffix)
+    let link_sym = try ctx.pool.intern_sym(names.1 + suffix)
+    let ctx_sym = try ctx.pool.intern_sym("$sl_ctx")
+    let out_sym = try ctx.pool.intern_sym("$sl_out")
+    let env_sym = try ctx.pool.intern_sym("$env")
+    let has_p0 = h2c_has_env_or_self_param0(ctx, orig, is_vtable_method)
+
+    let pstart = h2c_u32(ctx.pool.fields.len())
+    let mut plen: u32 = 0
+    if has_p0 {
+        let mut p0 = ctx.pool.fields.index_get(h2c_i64(orig.params_start))
+        if p0.name_sym == CBPIR_NONE { p0.name_sym = env_sym }
+        ctx.pool.fields.try_push(p0) catch { return Err("hir_to_cbpir: oom sl_entry p0") }
+    } else {
+        ctx.pool.fields.try_push(CbpirField { name_sym: env_sym, type_id: ptr_void_ty, align: 0, flags: 0 }) catch { return Err("hir_to_cbpir: oom sl_entry env") }
+    }
+    plen += 1
+    ctx.pool.fields.try_push(CbpirField { name_sym: ctx_sym, type_id: ptr_void_ty, align: 0, flags: 0 }) catch { return Err("hir_to_cbpir: oom sl_entry ctx") }
+    plen += 1
+    let mut pi: i64 = if has_p0 { 1 } else { 0 }
+    while pi < h2c_i64(orig.params_len) {
+        let mut pf = ctx.pool.fields.index_get(h2c_i64(orig.params_start) + pi)
+        if pf.name_sym == CBPIR_NONE { pf.name_sym = try ctx.pool.intern_sym("$p" + hir_fmt_i64(pi)) }
+        ctx.pool.fields.try_push(pf) catch { return Err("hir_to_cbpir: oom sl_entry param") }
+        plen += 1
+        pi += 1
+    }
+    ctx.pool.fields.try_push(CbpirField { name_sym: out_sym, type_id: ptr_void_ty, align: 0, flags: 0 }) catch { return Err("hir_to_cbpir: oom sl_entry out") }
+    plen += 1
+
+    let mut flags: u32 = CBPIR_FN_WEAK_ODR | H2C_FN_SL_ENTRY | extra_flags
+    if is_vtable_method && (orig.flags & CBPIR_FN_BORROW_MUT_SELF) != 0 {
+        flags = flags | CBPIR_FN_BORROW_MUT_SELF
+    }
+    let fid = h2c_u32(ctx.pool.funcs.len())
+    ctx.pool.funcs.try_push(CbpirFuncDecl {
+        name_sym: name_sym, link_sym: link_sym, export_sym: CBPIR_NONE,
+        ret_type: ptr_void_ty, params_start: pstart, params_len: plen,
+        decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE, flags: flags,
+        pod_index: CBPIR_NONE, effect_mask: 0,
+    }) catch { return Err("hir_to_cbpir: oom sl_entry decl") }
+    return Ok((fid, pstart, ptr_void_ty, has_p0, out_sym))
+}
+
+pub fn h2c_get_or_emit_sl_vinit_decl(mut ctx: H2cCtx, susp_cb_fid: u32, is_vtable_method: bool) -> Result[u32, String] {
+    let key = (h2c_i64(susp_cb_fid) << 1) | (if is_vtable_method { 1 } else { 0 })
+    if let Some(existing) = ctx.sl_vinit_cache.get(key) { return Ok(existing) }
+    let suffix = if is_vtable_method { "$sl_vinit" } else { "$sl_init" }
+    let r = try h2c_emit_sl_entry_decl(mut ctx, susp_cb_fid, is_vtable_method, suffix, 0)
+    let _ = ctx.sl_vinit_cache.insert(key, r.0)
+    return Ok(r.0)
+}
+
+pub fn h2c_get_or_emit_sl_sync_thunk(mut ctx: H2cCtx, sync_cb_fid: u32, is_vtable_method: bool) -> Result[u32, String] {
+    let key = (h2c_i64(sync_cb_fid) << 1) | (if is_vtable_method { 1 } else { 0 })
+    if let Some(existing) = ctx.sl_thunk_cache.get(key) { return Ok(existing) }
+    let orig = ctx.pool.funcs.index_get(h2c_i64(sync_cb_fid))
+    let r = try h2c_emit_sl_entry_decl(mut ctx, sync_cb_fid, is_vtable_method, "$sl_sync_thunk", CBPIR_FN_NO_SUSPEND)
+    let thunk_fid = r.0
+    let pstart = r.1
+    let ptr_void_ty = r.2
+    let has_p0 = r.3
+    let out_sym = r.4
+    let _ = ctx.sl_thunk_cache.insert(key, thunk_fid)
+
+    // Emit zero-allocation 5-instruction `$sl_sync_thunk` pod: call sync_fn, store *out, return NULL.
+    let zero_span = AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }
+    let pb = PodBuilder.create(thunk_fid)
+    let bid = pb.reserve_block(CBPIR_BLKF_ENTRY)
+    let stmt_insts = DomainVec[u32].with_capacity(h2c_i64(orig.params_len) + 8)
+    let call_args = DomainVec[u32].with_capacity(h2c_i64(orig.params_len) + 1)
+    defer { stmt_insts.drop(); call_args.drop() }
+
+    let mut pi: i64 = 0
+    while pi < h2c_i64(orig.params_len) {
+        let t_pidx = if has_p0 { if pi == 0 { 0 } else { pi + 1 } } else { pi + 2 }
+        let pf = ctx.pool.fields.index_get(h2c_i64(pstart) + t_pidx)
+        let pv = pb.emit_val(CBPIR_OP_VAR, 0, pf.type_id, pf.name_sym, 0, 0, zero_span)
+        stmt_insts.push(pv)
+        call_args.push(pv)
+        pi += 1
+    }
+    let args_start = h2c_u32(ctx.pool.extra_u32.len())
+    let mut ai: i64 = 0
+    while ai < call_args.len() {
+        let _ = try ctx.pool.push_extra(call_args.index_get(ai))
+        ai += 1
+    }
+    let res_val = pb.emit_val(CBPIR_OP_CALL_RESOLVED, 0, orig.ret_type, args_start, h2c_u32(call_args.len()), sync_cb_fid, zero_span)
+    stmt_insts.push(res_val)
+    if orig.ret_type != ctx.void_tid {
+        let out_val = pb.emit_val(CBPIR_OP_VAR, 0, ptr_void_ty, out_sym, 0, 0, zero_span)
+        let st_inst = pb.emit_stmt(CBPIR_OP_STORE, 0, ctx.void_tid, out_val, res_val, 0, zero_span)
+        stmt_insts.push(out_val)
+        stmt_insts.push(st_inst)
+    }
+    let zcid = try ctx.pool.intern_const_scalar(0, CBPIR_CONST_INT, ctx.u64_tid)
+    let zval = pb.emit_val(CBPIR_OP_CONST, 0, ctx.u64_tid, zcid, 0, 0, zero_span)
+    let null_ptr = pb.emit_val(CBPIR_OP_CAST, 0, ptr_void_ty, zval, 0, 0, zero_span)
+    let ret_inst = pb.emit_stmt(CBPIR_OP_RETURN, 0, ctx.void_tid, null_ptr, 0, 0, zero_span)
+    stmt_insts.push(zval)
+    stmt_insts.push(null_ptr)
+    stmt_insts.push(ret_inst)
+
+    let insts_start = h2c_u32(ctx.pool.extra_u32.len())
+    let mut si: i64 = 0
+    while si < stmt_insts.len() {
+        let _ = try ctx.pool.push_extra(stmt_insts.index_get(si))
+        si += 1
+    }
+    pb.patch_block(bid, CbpirBlock {
+        insts_start: insts_start, insts_len: h2c_u32(stmt_insts.len()),
+        tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY,
+    })
+    let cres = h2c_commit_pod(mut ctx, pb, zero_span)
+    pb.destroy()
+    try cres
+    return Ok(thunk_fid)
 }
