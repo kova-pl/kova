@@ -1531,8 +1531,8 @@ keel_coro_frame_hdr_t* keel_sl_ffi_offload_blocking_init(keel_task_ctx_t* ctx, i
 }
 
 typedef struct {
-    const char* host;
     int64_t port;
+    char host[];
 } sl_connect_addr_arg_t;
 
 static int64_t sl_connect_addr_worker(void* raw) {
@@ -1547,10 +1547,12 @@ keel_coro_frame_hdr_t* keel_sl_tcp_connect_addr_init(keel_task_ctx_t* ctx, const
         if (out) *out = keel_tcp_connect_addr(host, port);
         return NULL;
     }
-    sl_connect_addr_arg_t* req = malloc(sizeof(*req));
+    size_t host_len = host ? strlen(host) : 0;
+    sl_connect_addr_arg_t* req = malloc(sizeof(*req) + host_len + 1);
     if (!req) { if (out) *out = -1; return NULL; }
-    req->host = host;
     req->port = port;
+    if (host_len) memcpy(req->host, host, host_len);
+    req->host[host_len] = '\0';
     return sl_offload_init_impl(ctx, pool, sl_connect_addr_worker, req, keel_cancel_current(),
                                 true, req, out, NULL, "keel.sl.tcp_connect_addr");
 }

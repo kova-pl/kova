@@ -867,14 +867,12 @@ endif()
 add_library(keel_rt_sys_objects OBJECT
     runtime/native/keel_rt.c
     runtime/native/rt_core_pal.c
-    runtime/native/rt_coro_pal.c
     runtime/native/rt_stackless_pal.c
     runtime/native/rt_stackless_core.c
     runtime/native/rt_stackless_park.c
     runtime/native/rt_heartbeat.c
     runtime/native/rt_carrier.c
     runtime/native/rt_obs_log_pal.c
-    runtime/native/rt_stack.c
     runtime/native/rt_sched.c
     runtime/native/rt_io.c
     runtime/native/kova_pal_io.c
@@ -1288,7 +1286,6 @@ else()
         compiler/backend/llvm/bridge/pir_lower_agg.cpp
         compiler/backend/llvm/bridge/pir_lower_control.cpp
         compiler/backend/llvm/bridge/pir_lower_rt.cpp
-        compiler/backend/llvm/bridge/pir_stackless.cpp
         compiler/backend/llvm/bridge/pir_dwarf.cpp
     )
     if(APPLE)
@@ -2299,9 +2296,6 @@ list(APPEND _kova_rt_subsystem_roots "${CMAKE_CURRENT_SOURCE_DIR}/runtime/obs/lo
 list(APPEND _kova_rt_subsystem_roots
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/stackless.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/wait_op.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/home_stack.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/freeze.kova"
-    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/coro/stack_quota.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/dispatch.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/deque.kova"
     "${CMAKE_CURRENT_SOURCE_DIR}/runtime/sched/park.kova"
@@ -3249,7 +3243,7 @@ set_tests_properties(kova_rt_atomic_inline PROPERTIES TIMEOUT 120
 
 keel_source_path(_keel_mem_modal_mt_stress "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/rt_mem_modal_mt_stress")
 add_test(NAME kova_rt_mem_modal_mt_stress COMMAND "${_keel_public_exe}" run
-    "${_keel_mem_modal_mt_stress}" --coro-mode=stackful --sanitize=mem)
+    "${_keel_mem_modal_mt_stress}" --coro-mode=stackless --sanitize=mem)
 set_tests_properties(kova_rt_mem_modal_mt_stress PROPERTIES TIMEOUT 120
     ENVIRONMENT "${_keel_library_conformance_env}")
 

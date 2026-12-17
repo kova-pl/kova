@@ -2,6 +2,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_perf_counters.h"
+#include "rt_alloc_alignment.h"
 #include "rt_causal_internal.h"
 #include "rt_sched_park.h"
 #include "rt_sched_sync_internal.h"
@@ -210,8 +211,9 @@ static void mask_cleanup_ctx(keel_task_ctx_t* ctx) {
     keel_cancel_shield_state_t prev = keel_task_shield_state();
     if (view) {
         view->platform->saved_shield = prev;
+        view->platform->saved_cancel = ctx->ctx_frame.cancel_state;
+        ctx->ctx_frame.cancel_state = NULL;
     }
-    ctx->ctx_frame.cancel_state = NULL;
     (void)keel_cancel_shield_enter(UINT64_MAX);
 }
 
@@ -239,7 +241,7 @@ void keel_sl_cleanup_leave(void) {
         sl_task_view_t* view = (sl_task_view_t*)ctx->sched_task_view;
         if (view) {
             keel_task_restore_shield(view->platform->saved_shield);
-            ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)view->platform->inherited_cancel;
+            ctx->ctx_frame.cancel_state = view->platform->saved_cancel;
         } else {
             keel_cancel_shield_leave(0);
         }
@@ -589,3 +591,122 @@ static keel_coro_frame_hdr_t* kova_vthread_dispatch_sl_init(
 uintptr_t kova_vthread_dispatch_sl_init_addr(void) {
     return (uintptr_t)&kova_vthread_dispatch_sl_init;
 }
+
+typedef struct {
+    void (*fn)(void*);
+    void* arg;
+} kova_sync_task_call_t;
+
+static keel_coro_frame_hdr_t* kova_sl_sync_entry_init(
+    keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)ctx;
+    (void)out;
+    kova_sync_task_call_t* call = (kova_sync_task_call_t*)raw_arg;
+    void (*fn)(void*) = call->fn;
+    void* arg = call->arg;
+    free(call);
+    if (fn) fn(arg);
+    return NULL;
+}
+
+uintptr_t kova_sl_sync_entry_init_addr(void) {
+    return (uintptr_t)&kova_sl_sync_entry_init;
+}
+
+/* Relocated from deleted rt_coro_pal.c: shared sync & vthread PAL helpers. */
+_Static_assert(sizeof(keel_comutex_t) == sizeof(bool) && sizeof(keel_semaphore_t) == 32 &&
+               sizeof(keel_completion_t) == 32, "Kova sync handle layouts");
+
+void* kova_sync_share_storage(void) {
+    static struct { _Atomic uint64_t gate; void* first; int64_t sequence; } shares;
+    return &shares;
+}
+
+size_t kova_sync_malloc_alignment(void) { return KEEL_MALLOC_ALIGNMENT; }
+
+/* Native mutex storage follows the Kova manager in the same allocation. */
+void* kova_vthread_alloc(size_t bytes) {
+    const size_t alignment = _Alignof(keel_os_mutex_t);
+    const size_t offset = (bytes + alignment - 1) & ~(alignment - 1);
+    char* manager = calloc(1, offset + sizeof(keel_os_mutex_t));
+    if (!manager) return NULL;
+    keel_os_mutex_t* gate = (void*)(manager + offset);
+    if (!keel_os_mutex_init(gate)) {
+        free(manager);
+        return NULL;
+    }
+    *(keel_os_mutex_t**)manager = gate;
+    atomic_init((_Atomic uintptr_t*)(manager + 24), 0);
+    atomic_init((_Atomic bool*)(manager + 49), false);
+    return manager;
+}
+
+void* kova_vthread_stackless_gate(void) {
+    static _Atomic uint32_t gate;
+    return &gate;
+}
+
+void* kova_vthread_registry(void) {
+    static struct { int64_t last; uintptr_t bucket[64]; } registry;
+    return &registry;
+}
+
+void kova_vthread_stackful_stats(void* sched, bool isolated, keel_task_stats_t* out) {
+    *out = isolated ? keel_ws_sched_stats(sched) : keel_local_sched_stats(sched);
+}
+
+typedef struct {
+    keel_task_mgr_t* manager;
+    void* parent;
+    keel_os_mutex_t* gate;
+    keel_os_cond_t* changed;
+    keel_deadline_queue_t* deadlines;
+    keel_exec_cache_t* fibers;
+    keel_machine_ctx_t* machine;
+    const keel_exec_scheduler_ops_t* ops;
+} kova_legacy_drain_t;
+
+extern void kova_legacy_drain_run(kova_legacy_drain_t*);
+extern void kova_legacy_drain_ready(void*, keel_exec_rec_t*);
+extern void kova_legacy_drain_deadline_add(void*, keel_wake_target_t*, uint64_t);
+extern void kova_legacy_drain_deadline_remove(void*, keel_wake_target_t*);
+extern void kova_legacy_task_mgr_stats(const keel_task_mgr_t*, keel_task_stats_t*);
+
+keel_task_stats_t keel_task_mgr_stats(const keel_task_mgr_t* manager) {
+    keel_task_stats_t stats;
+    kova_legacy_task_mgr_stats(manager, &stats);
+    return stats;
+}
+
+void kova_legacy_drain_on_stack(keel_task_mgr_t* manager, void* parent) {
+    static const keel_exec_scheduler_ops_t ops = {
+        kova_legacy_drain_ready, kova_legacy_drain_deadline_add, kova_legacy_drain_deadline_remove, NULL,
+    };
+    keel_os_mutex_t gate;
+    keel_os_cond_t changed;
+    keel_deadline_queue_t deadlines = {0};
+    keel_exec_cache_t fibers;
+    keel_machine_ctx_t machine = {0};
+    if (!keel_exec_cache_init(&fibers) || !keel_os_mutex_init(&gate) ||
+        !keel_os_cond_init(&changed)) abort();
+    kova_legacy_drain_t drain = {manager, parent, &gate, &changed, &deadlines, &fibers, &machine, &ops};
+    kova_legacy_drain_run(&drain);
+    keel_os_cond_destroy(&changed);
+    keel_os_mutex_destroy(&gate);
+}
+
+/* Link-time fallback for keel_fn_keel_vthread_entry when app does not define one. */
+extern void keel_trap(const char* message);
+#if defined(_MSC_VER)
+#pragma comment(linker, "/alternatename:keel_fn_keel_vthread_entry=keel_missing_vthread_entry")
+#define KEEL_ENTRY_FALLBACK keel_missing_vthread_entry
+#else
+#define KEEL_ENTRY_FALLBACK keel_fn_keel_vthread_entry
+__attribute__((weak, noinline))
+#endif
+void KEEL_ENTRY_FALLBACK(int64_t entry, int64_t arg) {
+    (void)entry;
+    (void)arg;
+    keel_trap("virtual-thread spawn requires keel_vthread_entry");
+}
+#undef KEEL_ENTRY_FALLBACK

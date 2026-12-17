@@ -158,7 +158,7 @@ size_t keel_debug_capture_pcs(uint64_t* pcs, size_t capacity) {
 void keel_debug_capture_packet(keel_crash_packet_t* out, const char* kind, const char* message) {
     if (!out) return;
     kova_debug_init_packet(out, kind, message, kova_pal_debug_thread_id(), keel_monotonic_now_ns(), executable_base());
-    bool runtime_bound = native_is_prepared();
+    bool runtime_bound = native_is_prepared() || keel_carrier_bound() != NULL;
 #if defined(__GNUC__) && !defined(_WIN32)
     uintptr_t frame = (uintptr_t)__builtin_frame_address(0);
     uintptr_t low = 0, high = 0;

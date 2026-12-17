@@ -703,8 +703,8 @@ static void test_manual_clock_and_audit(void) {
     assert(keel_task_budget_charge(&scope, 9) && !keel_test_domain_audit(&td, err, ARRAY_COUNT(err)) && strstr(err, "budget_bytes=9")); assert(keel_task_budget_release(&scope, 9));
     keel_ws_sched_t* scheduler = keel_ws_sched_create(1, 1); assert(scheduler); keel_test_domain_watch_scheduler(&td, scheduler); BlockedWorker outstanding;
     blocked_worker_init(&outstanding); assert(keel_ws_sched_spawn(scheduler, block_worker, &outstanding) == KEEL_SPAWN_OK && signal_acquire(&outstanding.entered, worker_timeout_ns));
-    assert(!keel_test_domain_audit(&td, err, ARRAY_COUNT(err)) && strstr(err, "scheduled_tasks=1 live_stacks=1")); char snapshot[1024] = {0};
-    keel_test_domain_audit_json(&td, snapshot, ARRAY_COUNT(snapshot)); assert(strstr(snapshot, "\"scheduled_tasks\":1,\"live_stacks\":1")); signal_release(&outstanding.leave);
+    assert(!keel_test_domain_audit(&td, err, ARRAY_COUNT(err)) && strstr(err, "scheduled_tasks=1 live_stacks=0")); char snapshot[1024] = {0};
+    keel_test_domain_audit_json(&td, snapshot, ARRAY_COUNT(snapshot)); assert(strstr(snapshot, "\"scheduled_tasks\":1,\"live_stacks\":0")); signal_release(&outstanding.leave);
     assert(keel_ws_sched_wait_idle(scheduler, keel_monotonic_now_ns() + 10000000000)); assert(keel_test_domain_audit(&td, err, ARRAY_COUNT(err)) && err[0] == '\0');
     keel_test_domain_watch_scheduler(&td, NULL); keel_ws_sched_destroy(scheduler); keel_domain_shutdown(&td.domain); blocked_worker_destroy(&outstanding);
 }

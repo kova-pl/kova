@@ -135,22 +135,8 @@ static inline void keel_wait_gate_unlock(keel_wait_gate_t* gate) {
 #define KEEL_THREAD_LOCAL _Thread_local
 #endif
 
-/* Copying a live stack slice is incompatible with fiber-backed coroutines and
- * with sanitizer fiber bookkeeping. Both paths keep the feature compiled but
- * permanently disabled, with zero added latency on the hot path. */
-#if defined(_WIN32)
+/* M23 Track 4: stackful fiber-switching and stack freezing are deleted. */
 #define KEEL_CORO_FREEZE_SUPPORTED 0
-#elif defined(__SANITIZE_ADDRESS__)
-#define KEEL_CORO_FREEZE_SUPPORTED 0
-#elif defined(__has_feature)
-#if __has_feature(address_sanitizer)
-#define KEEL_CORO_FREEZE_SUPPORTED 0
-#else
-#define KEEL_CORO_FREEZE_SUPPORTED 1
-#endif
-#else
-#define KEEL_CORO_FREEZE_SUPPORTED 1
-#endif
 
 typedef void (*keel_os_thread_fn_t)(void* arg);
 bool keel_os_mutex_init(keel_os_mutex_t* mutex);
@@ -601,6 +587,10 @@ keel_exec_rec_t* keel_exec_from_legacy_coro(keel_coro_t* coro);
 /* Returns true when the task has terminated, granting permission to dispose.
  * On a nonterminal return another worker may already have acquired the stack. */
 void keel_carrier_warn_stall(uint64_t started_ns);
+void keel_carrier_set_dispatch_context(keel_exec_rec_t* rec, void* worker, void* obs_task, void* obs_running);
+void* keel_carrier_dispatch_worker(void);
+void* keel_carrier_dispatch_obs_task(void);
+void* keel_carrier_dispatch_obs_running(void);
 bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler);
 keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg);
 void keel_exec_run_thread(keel_exec_rec_t* rec);

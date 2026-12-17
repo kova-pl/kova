@@ -765,7 +765,17 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
         if (i == 0u && borrowed) {
             PirPlace pl{};
             if (eval_place(fctx, arg_id, pl, err)) {
-                call_args.push_back(pl.ptr);
+                const auto* pt = types_.raw_type(pl.type_id);
+                const auto* exp_t = (cf.params_len > 0u)
+                    ? types_.raw_type(view_.fields[cf.params_start].type_id) : nullptr;
+                const bool pl_is_ptr = pt && (pt->kind == CBPIR_TY_REF || pt->kind == CBPIR_TY_PTR || pt->kind == CBPIR_TY_PTR_MUT);
+                const bool exp_is_ptr = exp_t && (exp_t->kind == CBPIR_TY_REF || exp_t->kind == CBPIR_TY_PTR || exp_t->kind == CBPIR_TY_PTR_MUT);
+                if (pl_is_ptr && !exp_is_ptr) {
+                    call_args.push_back(builder_.CreateAlignedLoad(
+                        types_.ptr_type(), pl.ptr, llvm::Align(std::max<uint64_t>(1u, pl.align))));
+                } else {
+                    call_args.push_back(pl.ptr);
+                }
                 continue;
             }
             err.clear();

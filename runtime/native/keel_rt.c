@@ -738,6 +738,11 @@ void keel_evidence_ctx_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* c
 
 void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) { evidence_pop(frame, cleanup); }
 
+void keel_evidence_ctx_pop_if_armed(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+    if (!cleanup || !cleanup->armed) return;
+    evidence_pop(frame, cleanup);
+}
+
 void keel_evidence_err_push(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup,
                             keel_error_manager_t* mgr) {
     evidence_push(&current_scopes()->err_top, frame, cleanup, mgr, restore_err);

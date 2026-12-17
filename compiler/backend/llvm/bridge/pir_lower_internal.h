@@ -168,12 +168,6 @@ private:
 bool lower_cbpir_to_module(const cbpir::CbpirView& view, const PirLowerConfig& config,
                            llvm::LLVMContext& ctx, llvm::Module& mod, std::string& err);
 
-// Direct LLVM IR stackless coroutine lowering pass over an in-memory llvm::Module.
-bool run_pir_stackless_lowering(const cbpir::CbpirView& view, const PirLowerConfig& config,
-                                llvm::Module& mod,
-                                const std::unordered_set<std::string>& pinned_fns,
-                                std::string& err);
-
 struct PirVal {
     llvm::Value* v = nullptr;
     uint32_t type_id = cbpir::CBPIR_NONE;
@@ -433,7 +427,6 @@ private:
     std::unordered_map<std::string, uint32_t> private_trait_vtable_; // trait_name -> unique vtable global idx
     std::unordered_map<uint32_t, std::vector<llvm::Function*>> vtable_thunks_;
     std::unordered_map<std::string, llvm::GlobalVariable*> cstr_literals_;
-    std::unordered_set<std::string> pinned_fns_;
     bool has_coro_ = false;
     unsigned select_cursor_seq_ = 0;
 

@@ -308,9 +308,6 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         if (link_name.empty()) link_name = logical_name;
 
         if ((f.flags & CBPIR_FN_MAY_SUSPEND) != 0u) has_coro_ = true;
-        if ((f.flags & CBPIR_FN_PINNED) != 0u) {
-            pinned_fns_.insert(std::string(link_name));
-        }
 
         // TLS cell accessors are lowered to thread_local globals, not LLVM functions.
         if ((f.flags & CBPIR_FN_TLS_CELL) != 0u || starts_with(logical_name, "$tls.")) {
@@ -1356,9 +1353,6 @@ bool PirLowerer::run(std::string& err) {
     if (!types_.emit_debug_type_metadata(err)) return false;
     if (!lower_all_pods(err)) return false;
     if (!emit_entry_wrapper(err)) return false;
-    if (has_coro_ || config_.legacy_spawn()) {
-        if (!run_pir_stackless_lowering(view_, config_, mod_, pinned_fns_, err)) return false;
-    }
     dwarf_.finalize();
     return true;
 }

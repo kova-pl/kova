@@ -11,13 +11,13 @@ import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN,
     CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_SL_ENTRY,
     CBPIR_GLOBALF_SUSPEND_VTABLE,
-    CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_NONE,
+    CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A, CBPIR_IF_DYN_SYNC, CBPIR_MEM_CTX_PUSH, CBPIR_MEM_PUSH, CBPIR_NONE,
     CBPIR_OP_ADDR_LOCAL, CBPIR_OP_ALLOCA, CBPIR_OP_BRANCH, CBPIR_OP_CALL,
     CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CATCH, CBPIR_OP_CLOSURE, CBPIR_OP_CONST,
     CBPIR_OP_DEFER,
     CBPIR_OP_DYN_CALL, CBPIR_OP_FIELD, CBPIR_OP_FOR, CBPIR_OP_IF_EXPR,
     CBPIR_OP_INVOKE, CBPIR_OP_JUMP, CBPIR_OP_LET, CBPIR_OP_MATCH, CBPIR_OP_MATCH_ARM,
-    CBPIR_OP_NOP, CBPIR_OP_ORELSE, CBPIR_OP_PARAM, CBPIR_OP_PHI, CBPIR_OP_RETURN,
+    CBPIR_OP_MEM_OP, CBPIR_OP_NOP, CBPIR_OP_ORELSE, CBPIR_OP_PARAM, CBPIR_OP_PHI, CBPIR_OP_RETURN,
     CBPIR_OP_SELECT_WAIT, CBPIR_OP_STORE, CBPIR_OP_SUSPEND_CHUNK,
     CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
     CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_TRY, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
@@ -122,6 +122,8 @@ pub struct CoroAbiTypes {
     pub t_ptr_ptr_void: u32,
     pub t_ctx_head: u32,
     pub t_ptr_ctx_head: u32,
+    pub t_ctx_hdr: u32,
+    pub t_ptr_ctx_hdr: u32,
 }
 
 fn coro_prim_row(kind: u8) -> CbpirType {
@@ -186,11 +188,29 @@ pub fn coro_intern_abi_types(pool: CbpirInternPool) -> Result[CoroAbiTypes, Stri
     })
     let t_ptr_ctx_head = try coro_intern_ptr_mut(pool, t_ctx_head)
 
+    // @repr(.c) struct KeelCoroCtxHdr { w0..w7: u64 } (64B: frame[16] + cleanup[32] + entry[16])
+    let hdr_name = try pool.intern_sym("$KeelCoroCtxHdr")
+    let hstart = cf_u32(pool.fields.len())
+    for wi in 0..8 {
+        let wsym = try pool.intern_sym("w" + fmt_i64(wi))
+        pool.fields.try_push(CbpirField { name_sym: wsym, type_id: t_u64, align: 8, flags: 0 }) catch {
+            return Err("pir_coro_frame: oom ctx hdr fields")
+        }
+    }
+    let t_ctx_hdr = try pool.intern_type("$coro.KeelCoroCtxHdr", CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: CBPIR_TYF_STRUCT_C, tag_bits: 0, align: 8,
+        name_sym: hdr_name, pkg_fp_sym: CBPIR_NONE,
+        first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: hstart, extra_len: 8,
+    })
+    let t_ptr_ctx_hdr = try coro_intern_ptr_mut(pool, t_ctx_hdr)
+
     return Ok(CoroAbiTypes {
         t_void: t_void, t_bool: t_bool, t_u8: t_u8, t_u32: t_u32, t_i32: t_i32,
         t_u64: t_u64, t_i64: t_i64, t_ptr_void: t_ptr_void, t_ptr_u8: t_ptr_u8,
         t_ptr_u32: t_ptr_u32, t_ptr_u64: t_ptr_u64, t_ptr_ptr_void: t_ptr_ptr_void,
         t_ctx_head: t_ctx_head, t_ptr_ctx_head: t_ptr_ctx_head,
+        t_ctx_hdr: t_ctx_hdr, t_ptr_ctx_hdr: t_ptr_ctx_hdr,
     })
 }
 
@@ -632,6 +652,61 @@ pub fn coro_build_plan(pool: CbpirInternPool, abi: CoroAbiTypes,
             }
         }
 
+        if op == CBPIR_OP_WITH_EXPR {
+            let es = cf_i64(ins.op0); let elen = cf_i64(ins.op1); let mut k: i64 = 0
+            let mut has_mem_push = false
+            while k + 1 < elen {
+                let tag = pool.extra_u32.index_get(es + k); let pay = pool.extra_u32.index_get(es + k + 1)
+                k += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+                if tag == CBPIR_XTAG_VALUE && cf_i64(pay) >= 0 && cf_i64(pay) < insts_len {
+                    let sub = pool.insts.index_get(insts_start + cf_i64(pay))
+                    if sub.opcode == CBPIR_OP_MEM_OP && sub.op2 == CBPIR_MEM_PUSH {
+                        has_mem_push = true
+                    }
+                }
+            }
+            if has_mem_push && cleanups.len() < 64 {
+                let bit = cf_u32(cleanups.len())
+                cleanups.push(CoroCleanupSite {
+                    bit_idx: bit, kind: CORO_CLEANUP_MEM_POP, blk_local: CBPIR_NONE, orig_inst: i_u32,
+                })
+                inst_cleanup_idx.index_set(i, bit)
+            }
+        }
+
+        if op == CBPIR_OP_MEM_OP && ins.op2 == CBPIR_MEM_CTX_PUSH {
+            let es = cf_i64(ins.op0); let elen = cf_i64(ins.op1); let mut k: i64 = 0
+            let mut vtid: u32 = abi.t_u64
+            while k + 1 < elen {
+                let tag = pool.extra_u32.index_get(es + k); let pay = pool.extra_u32.index_get(es + k + 1)
+                k += if tag == CBPIR_XTAG_BINDING { 3 } else { 2 }
+                if tag == CBPIR_XTAG_VALUE && cf_i64(pay) >= 0 && cf_i64(pay) < insts_len {
+                    let sub_t = pool.insts.index_get(insts_start + cf_i64(pay)).type_id
+                    if !is_void_type(pool, sub_t) { vtid = sub_t }
+                }
+            }
+            let hdr_f = try add_payload_slot(
+                pool, slots, field_rows, "$ctx_hdr_" + fmt_i64(next_slot_seq),
+                CBPIR_NONE, abi.t_ctx_hdr, CORO_SLOT_TEMP, i_u32,
+            )
+            next_slot_seq += 1
+            let val_f = try add_payload_slot(
+                pool, slots, field_rows, "$ctx_val_" + fmt_i64(next_slot_seq),
+                CBPIR_NONE, vtid, CORO_SLOT_TEMP, i_u32,
+            )
+            next_slot_seq += 1
+            inst_slot_by_local.index_set(i, hdr_f)
+            inst_loop_end_slot.index_set(i, val_f)
+            if cleanups.len() < 64 {
+                let bit = cf_u32(cleanups.len())
+                cleanups.push(CoroCleanupSite {
+                    bit_idx: bit, kind: CORO_CLEANUP_CTX_POP, blk_local: hdr_f, orig_inst: i_u32,
+                })
+                inst_cleanup_idx.index_set(i, bit)
+            }
+            continue
+        }
+
         if coro_inst_is_suspend_point(pool, ins, may_suspend_set) {
             if !is_void_type(pool, ins.type_id) {
                 let cf = try add_payload_slot(
@@ -865,10 +940,10 @@ pub fn coro_declare_rt_fns(pool: CbpirInternPool, abi: CoroAbiTypes) -> Result[C
     let fn_cleanup_enter = try coro_declare_extern(pool, "keel_sl_cleanup_enter", p0, abi.t_void)
     let fn_cleanup_leave = try coro_declare_extern(pool, "keel_sl_cleanup_leave", p0, abi.t_void)
     let fn_mem_pop = try coro_declare_extern(pool, "keel_mem_pop", p0, abi.t_void)
-    let fn_ctx_pop = try coro_declare_extern(pool, "keel_ctx_pop", p0, abi.t_void)
     let p2 = DomainVec[u32].with_capacity(3)
     defer p2.drop()
     p2.push(abi.t_ptr_void); p2.push(abi.t_ptr_void)
+    let fn_ctx_pop = try coro_declare_extern(pool, "keel_evidence_ctx_pop_if_armed", p2, abi.t_void)
     let fn_block_on = try coro_declare_extern(pool, "keel_sl_block_on_frame", p2, abi.t_void)
     return Ok(CoroRtFns {
         fn_frame_alloc: fn_frame_alloc, fn_frame_free: fn_frame_free,

@@ -1049,9 +1049,9 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
         std::vector<TaggedArg> targs;
         if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
 
-        auto push_ctx_args = [&](const std::vector<TaggedArg>& args) -> bool {
+        auto push_ctx_args = [&](const std::vector<TaggedArg>& args, bool frame_backed) -> bool {
             uint64_t cid = 0u;
-            uint32_t val_id = CBPIR_NONE;
+            std::vector<uint32_t> val_ids;
             for (const auto& ca : args) {
                 if (ca.tag == CBPIR_XTAG_SYM) {
                     std::string_view alias = view_.sym_str(ca.payload);
@@ -1070,10 +1070,37 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                 } else if (ca.tag == CBPIR_XTAG_CONST && ca.payload < view_.const_count) {
                     cid = view_.consts[ca.payload].bits_or_off;
                 } else if (ca.tag == CBPIR_XTAG_VALUE) {
-                    val_id = ca.payload;
+                    val_ids.push_back(ca.payload);
                 }
             }
-            if (val_id == CBPIR_NONE) return true;
+            if (frame_backed && val_ids.size() >= 3u) {
+                const uint32_t val_id = val_ids[val_ids.size() - 3u];
+                const uint32_t hdr_id = val_ids[val_ids.size() - 2u];
+                const uint32_t vptr_id = val_ids[val_ids.size() - 1u];
+                PirVal cv{}, hdr_v{}, vptr_v{};
+                if (!eval_val(fctx, val_id, cv, err)) return false;
+                if (!eval_val(fctx, hdr_id, hdr_v, err)) return false;
+                if (!eval_val(fctx, vptr_id, vptr_v, err)) return false;
+                auto* pty = types_.ptr_type();
+                auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
+                auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+                auto* entry_ty = llvm::StructType::get(ctx_, {i64_ty, pty}, false);
+                llvm::Value* frame = hdr_v.v->getType()->isPointerTy() ? hdr_v.v : builder_.CreateIntToPtr(hdr_v.v, pty);
+                llvm::Value* vslot_ptr = vptr_v.v->getType()->isPointerTy() ? vptr_v.v : builder_.CreateIntToPtr(vptr_v.v, pty);
+                builder_.CreateAlignedStore(cv.v, vslot_ptr, llvm::Align(1));
+                llvm::Value* cleanup = builder_.CreateInBoundsGEP(i8_ty, frame, {llvm::ConstantInt::get(i64_ty, 16)});
+                llvm::Value* entry = builder_.CreateInBoundsGEP(i8_ty, frame, {llvm::ConstantInt::get(i64_ty, 48)});
+                llvm::Value* ev = llvm::Constant::getNullValue(entry_ty);
+                ev = builder_.CreateInsertValue(ev, llvm::ConstantInt::get(i64_ty, cid), {0u});
+                ev = builder_.CreateInsertValue(ev, vslot_ptr, {1u});
+                builder_.CreateAlignedStore(ev, entry, llvm::Align(8));
+                auto* push_fn = get_runtime_fn("keel_evidence_ctx_push", llvm::Type::getVoidTy(ctx_),
+                                               {pty, pty, pty});
+                builder_.CreateCall(push_fn, {frame, cleanup, entry});
+                return true;
+            }
+            if (val_ids.empty()) return true;
+            const uint32_t val_id = val_ids.back();
             PirVal cv{};
             if (!eval_val(fctx, val_id, cv, err)) return false;
             PirPlace vslot = alloc_local(fctx, cv.type_id, err, "ctx.val");
@@ -1104,7 +1131,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                 auto* fn = get_runtime_fn("keel_mem_pop", llvm::Type::getVoidTy(ctx_), {});
                 builder_.CreateCall(fn, {});
             } else if (ins.op2 == CBPIR_MEM_CTX_PUSH) {
-                if (!push_ctx_args(targs)) return false;
+                if (!push_ctx_args(targs, (ins.flags & CBPIR_IF_AUX_A) != 0u)) return false;
             } else if (ins.op2 == CBPIR_MEM_CTX_POP) {
                 // Popped via CtxPop cleanup entry.
             } else if (!targs.empty() && targs[0].tag == CBPIR_XTAG_VALUE) {
@@ -1120,7 +1147,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
         const size_t base_cleanups = fctx.cleanups.size();
         uint32_t body_blk = CBPIR_NONE;
         if (ins.opcode == CBPIR_OP_WITH_CTX) {
-            if (!push_ctx_args(targs)) return false;
+            if (!push_ctx_args(targs, false)) return false;
         }
         for (const auto& a : targs) {
             if (a.tag == CBPIR_XTAG_BLOCK) {
@@ -1146,7 +1173,7 @@ bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_lo
                         builder_.CreateCall(push_fn, {p});
                         fctx.cleanups.push_back({CBPIR_NONE, 0, PirCleanupEntry::Kind::MemPop, nullptr, nullptr});
                     } else if (sub.op2 == CBPIR_MEM_CTX_PUSH) {
-                        if (!push_ctx_args(sub_args)) return false;
+                        if (!push_ctx_args(sub_args, false)) return false;
                     }
                 }
             }

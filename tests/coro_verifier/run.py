@@ -140,8 +140,8 @@ def public(compiler, work, opt):
     ir = run(compiler, "check", source, "-O0", "--coro-mode=stackless",
              "--verify-llvm", "--emit-llvm", env=env).stdout
     assert re.search(r"^define .* @keel_fn_shared\(", ir, re.M), "missing native shared entry"
-    assert re.search(r"^define .* @keel_fn_shared\.sl\(", ir, re.M), "missing resumable shared entry"
-    assert "@keel_fn_leaf.sl" not in ir, "NoSuspend leaf acquired a coroutine entry"
+    assert re.search(r'^define .* @"?keel_fn_shared\$sl_init"?\(', ir, re.M), "missing resumable shared entry"
+    assert "keel_fn_leaf$sl_init" not in ir, "NoSuspend leaf acquired a coroutine entry"
     run(compiler, "build", FIXTURES / "coro_dual_entry_borrow_before.kova",
         *flags, "--verify-llvm", "-o", exe, env=env)
     run(exe)

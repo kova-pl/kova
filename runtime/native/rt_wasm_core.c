@@ -471,6 +471,11 @@ KEEL_WASM_ABI void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_clea
     wasm_remove_scope(cleanup);
 }
 
+KEEL_WASM_ABI void keel_evidence_ctx_pop_if_armed(keel_evidence_frame_t* frame, keel_cleanup_node_t* cleanup) {
+    if (!cleanup || !cleanup->armed) return;
+    keel_evidence_ctx_pop(frame, cleanup);
+}
+
 /* The compiler admits built-in manager slots and its private evidence sites. */
 KEEL_WASM_ABI const void* keel_scope_get(uint64_t type_id) {
     for (keel_cleanup_node_t* node = keel_wasm_cleanup_chain; node; node = node->prev) {
