@@ -47,9 +47,10 @@ class IncrementalNative(unittest.TestCase):
             (src / f"{unit}.kova").write_text(text)
         return path
 
-    def native(self, path, result, misses=None, *args, **options):
+    def native(self, path, result, misses=None, *args, keep_output=False, **options):
         output = path / ("app.exe" if os.name == "nt" else "app")
-        output.unlink(missing_ok=True)
+        if not keep_output:
+            output.unlink(missing_ok=True)
         run = subprocess.run(
             [KOVA, "build", path, "--opt=0", "--timings", "--format=json", *args, "-o", output],
             cwd=self.root, text=True, capture_output=True, timeout=120, env=dict(self.env, **options),
@@ -89,10 +90,15 @@ class IncrementalNative(unittest.TestCase):
         env = dict(KEEL_NOOP_FASTPATH="1", KEEL_LOCAL_CACHE_DIR=str(path / "local"),
                    KEEL_GLOBAL_CACHE_DIR=str(path / "global"), KOVA_KPIR_TRACE="0")
         self.native(path, 41, 3, **env)
-        warm = self.native(path, 41, **env)
+        warm = self.native(path, 41, keep_output=True, **env)
         self.assertTrue(warm.get("noop_fastpath"), warm)
         (path / "src/provider.kova").write_text(VALUE.replace("41", "39"))
         self.native(path, 39, 1, **env)
+        static_env = dict(env, KEEL_DEBUG_STATIC_RT="1")
+        self.native(path, 39, **static_env)
+        restored = self.native(path, 39, **static_env)
+        self.assertTrue(restored.get("noop_fastpath"), restored)
+        self.assertTrue(restored.get("noop_restored"), restored)
 
     def test_verified_noop_tracks_loaded_extension_sources(self):
         extensions = self.root / "x"
@@ -107,10 +113,10 @@ class IncrementalNative(unittest.TestCase):
         env = dict(KEEL_NOOP_FASTPATH="1", KOVA_KPIR_TRACE="0", KEEL_LOCAL_CACHE_DIR=str(path / "local"))
         self.native(path, 42, **env)
         unused.write_text(VALUE.replace("41", "40"))
-        self.assertTrue(self.native(path, 42, **env).get("noop_fastpath"))
+        self.assertTrue(self.native(path, 42, keep_output=True, **env).get("noop_fastpath"))
         leaf.write_text(leaf.read_text().replace("42", "43"))
         self.assertFalse(self.native(path, 43, **env).get("noop_fastpath"))
-        self.assertTrue(self.native(path, 43, **env).get("noop_fastpath"))
+        self.assertTrue(self.native(path, 43, keep_output=True, **env).get("noop_fastpath"))
 
     @unittest.skipIf(os.name == "nt", "requires an executable POSIX LLVM bridge wrapper")
     def test_worker_scope_drains_before_failure_and_retry(self):
