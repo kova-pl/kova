@@ -44,20 +44,31 @@ fn partial_worker_admission_cancels_a_worker_waiting_for_its_peer() -> void {
     defer manager.destroy()
     let peer = Channel[i64].new(0)
     defer peer.destroy()
-    let observed = Channel[i64].new(1)
+    let observed = Channel[i64].new(2)
     defer observed.destroy()
     let result = __scope_workers(manager, 2, |_| {
-        assert(select biased {
+        with_cancel_shield[void](Duration.from_ms(1000), || {
+            observed.send(0) catch { assert(false) }
+        })
+        assert_msg(select biased {
             received = recv(peer) => {
                 match received { Err(SyncErr.Canceled) => true, _ => false }
             },
             canceled => true,
             tick_ns(1000000000) => false,
-        })
-        with_cancel_shield[void](Duration.from_ms(1000), || { observed.send(1) catch { assert(false) } })
+        }, "select not canceled")
+        with_cancel_shield[void](Duration.from_ms(1000), || { observed.send(1) catch { assert_msg(false, "send failed") } })
     })
-    assert(match result { Err(SpawnErr.Overloaded) => true, _ => false })
-    assert_eq(observed.try_recv() ?? -1, 1)
+    assert_msg(match result { Err(SpawnErr.Overloaded) => true, _ => false }, "not overloaded")
+    // Cancellation can win before entry. Every admitted task must drain,
+    // and a worker that entered the callback must also have left it.
+    assert_eq(manager.spawned(), 1)
+    assert_eq(manager.completed(), 1)
+    assert_eq(manager.active(), 0)
+    if let Some(started) = observed.try_recv() {
+        assert_eq(started, 0)
+        assert_eq(observed.try_recv() ?? -1, 1)
+    }
 }
 
 @test("parallel writes evacuate strings into the caller arena")
@@ -78,14 +89,14 @@ fn parallel_writes_evacuate_strings_into_the_caller_arena() -> void {
         }) catch { assert(false); return }
     }
     assert(destination.used() > 0)
-    for index in 0..source.len() {
-        assert(output[index] == ("mapped value with arena backing: " + fmt_i64(source[index]) + "!"))
+    for index in 0..output.len() {
+        assert(output[index] == ("mapped value with arena backing: " + fmt_i64(index + 1) + "!"))
     }
     assert_eq(unsafe { keel_rt_audit_live_bytes() }, 0)
 }
 
-@test("parallel map checks lengths and aliasing")
-fn parallel_map_checks_lengths_and_aliasing() -> void {
+@test("parallel map rejects overlapping slices")
+fn parallel_map_rejects_overlap() -> void {
     let slice: []mut i64 = [1, 2, 3, 4]
     let slot = __alloc_state(sizeof[[]i64]())
     assert(slot != 0)
@@ -94,11 +105,21 @@ fn parallel_map_checks_lengths_and_aliasing() -> void {
         ptr_store[[]mut i64](slot, 0, slice[0..3])
         ptr_load[[]i64](slot, 0)
     }
+
     let target = slice[1..4]
-    assert(match par_map_into[i64, i64](source, target, options(), |value| { value }) {
+    assert(match par_map_into[i64, i64](source, target, options(), |value| {
+        assert_msg(false, "overlapping views must fail before dispatch")
+        return value
+    }) {
         Err(ParErr.Overlap) => true,
         _ => false,
     })
+}
+
+@test("parallel map rejects unequal lengths before writing")
+fn parallel_map_rejects_length_mismatch() {
+    let source: []i64 = [5, 6, 7]
+    let slice: []mut i64 = [1, 2, 3, 4]
     assert(match par_map_into[i64, i64](source, slice, options(), |value| { value }) {
         Err(ParErr.LengthMismatch) => true,
         _ => false,

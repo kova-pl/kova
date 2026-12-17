@@ -8,9 +8,12 @@ fn partial_admission() {
     defer manager.destroy()
     let peer = Channel[i64].new(0)
     defer peer.destroy()
-    let observed = Channel[i64].new(1)
+    let observed = Channel[i64].new(2)
     defer observed.destroy()
     let result = __scope_workers(manager, 2, |_| {
+        with_cancel_shield[void](Duration.from_ms(1000), || {
+            observed.send(0) catch { assert(false) }
+        })
         assert(select biased {
             received = recv(peer) => {
                 match received { Err(SyncErr.Canceled) => true, _ => false }
@@ -23,6 +26,14 @@ fn partial_admission() {
         })
     })
     assert(match result { Err(SpawnErr.Overloaded) => true, _ => false })
-    assert_eq(observed.try_recv() ?? -1, 1)
+    // Cancellation can win before entry. Every admitted task must drain,
+    // and a worker that entered the callback must also have left it.
+    assert_eq(manager.spawned(), 1)
+    assert_eq(manager.completed(), 1)
+    assert_eq(manager.active(), 0)
+    if let Some(started) = observed.try_recv() {
+        assert_eq(started, 0)
+        assert_eq(observed.try_recv() ?? -1, 1)
+    }
     assert(__scope_workers(manager, 1, |_| {}).is_ok())
 }
