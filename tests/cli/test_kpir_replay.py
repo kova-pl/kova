@@ -32,6 +32,12 @@ class KpirReplay(CompilerTest):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout)
         self.assertRegex(proc.stdout, rf"kova kpir replay (?:{expect}) pods=[1-9]", proc.stdout)
+        if variables.get("KOVA_PIR_TIMINGS") == "1":
+            for phase in ("lookup", "capture", "forms", "frontend", "projection", "readers",
+                          "body_keys", "compatibility", "target", "journal"):
+                self.assertRegex(proc.stdout, rf"kova pir timing {phase} us=\d+")
+        else:
+            self.assertNotIn("kova pir timing ", proc.stdout)
         if result is not None:
             if "kova kpir replay restored" in proc.stdout:
                 self.assertIn("kova kpir backend restored pods=", proc.stdout)
@@ -50,7 +56,7 @@ class KpirReplay(CompilerTest):
             location.mkdir()
             (location / "main.kova").write_text("fn main() -> i64 { return 42 }\n")
         a, b = self.root / "a", self.root / "b"
-        self.build(a, "miss")
+        self.build(a, "miss", KOVA_PIR_TIMINGS="1")
         image = self.snapshot()
         before = image.stat()
         self.build(a, "restored")

@@ -978,14 +978,30 @@ fn stage1_capture_program(input_scope: InputScope, decl_scope: DeclScope, frame_
         })
 }
 
+// Independent from the per-pod trace so profiling does not measure thousands
+// of diagnostic writes. The frontend interval includes capture and verification.
+fn pir_profile_start() -> i64 {
+    if unsafe { keel_env_get("KOVA_PIR_TIMINGS") } == "1" { return unsafe { keel_monotonic_now_ns() } }
+    return 0
+}
+
+fn pir_profile_span(start: i64, phase: String) -> i64 {
+    if start == 0 { return 0 }
+    let stop = unsafe { keel_monotonic_now_ns() }
+    unsafe { keel_eprintln("kova pir timing " + phase + " us=" + i64_text((stop - start) / 1000)) }
+    return unsafe { keel_monotonic_now_ns() }
+}
+
 fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec[String], cache_path: String, cache_root: String, trace: bool,
                            journal: Option[KpirPendingJournal],
                            run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
+    let mut clock = pir_profile_start()
     let pir = program.pir
     let abi = lkp_project_declarations(program.declarations)
     defer lkp_free_module(abi)
     let module = try lkp_from_pir(abi, pir)
     defer lkp_from_pir_destroy(module)
+    clock = pir_profile_span(clock, "projection")
     if trace && pir.was_restored() {
         unsafe { keel_eprintln("kova kpir backend restored pods=" + i64_text(pir.read_pools().pods.len())) }
     }
@@ -1002,17 +1018,22 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec
             prior_valid = kpir_previous_readers(open, cache_path, program.digests, invalidated)
         }
     }
+    clock = pir_profile_span(clock, "readers")
     try stage1_key_pir_bodies(module, pir.read_pools(), invalidated, prior_valid, complete, trace)
+    clock = pir_profile_span(clock, "body_keys")
     stage_mem_mark(program.trace_memory, "pir_default_codegen")
     let nodes = try lil_project_compat_forms(llvm_forms)
     defer nodes.drop()
+    clock = pir_profile_span(clock, "compatibility")
     let status = run(LilPreparedInput { module: module, nodes: nodes, thread_local: program.thread_local })
+    clock = pir_profile_span(clock, "target")
     stage_mem_mark(program.trace_memory, "pir_default_codegen_finished")
     if status == 0 && complete && !pir.was_restored() {
         if cache.is_some() {
             if let Some(pending) = journal { try kpir_stage_readers(pending, cache_root, cache_path, pir) }
         }
     }
+    let _ = pir_profile_span(clock, "journal")
     return Ok(status)
 }
 
@@ -1025,10 +1046,12 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
     let mut typed = opts
     typed.check_without_kir = true
     typed.capture_pir = Some(|input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, forms: DomainVec[String]| -> Option[Stage1VerifiedProgram] {
+        let mut clock = pir_profile_start()
         let product = stage1_capture_program(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, forms, input, replay) catch message {
             if error_count(report_scope) == 0 { report_error(report_scope, request_scope, "E0916", input, 1, 1, message) }
             return None
         }
+        clock = pir_profile_span(clock, "capture")
         // Only LLVM still needs a separate compatibility stream. Copy in the
         // target arena so no token or string borrows parser storage.
         if let Some(lines) = llvm_forms {
@@ -1036,6 +1059,7 @@ fn stage1_pir_frontend(opts: CliOptions, project: i64, input: String, testing: b
                 for line in forms { lines.push(copy_string(line)) }
             }
         }
+        let _ = pir_profile_span(clock, "forms")
         return Some(product)
     })
     let scratch = ArenaMgr.unbounded()
@@ -1106,6 +1130,7 @@ fn stage1_compile_pir_target(command: String, opts: CliOptions, project: i64, in
 
 fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
                          backend: LilBackend, input: String, library_output: i64, release_cgus: bool, arena: ArenaMgr) -> i64 {
+    let mut clock = pir_profile_start()
     let testing = command == "test"
     let todos = DomainVec[TestTodoCase].new()
     defer todos.drop()
@@ -1123,8 +1148,10 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
     }
     let candidate: Option[DomainBytes] = if replay && path != "" { kpir_load_candidate(root, path) } else { None }
     defer { if let Some(bytes) = candidate { bytes.drop() } }
+    clock = pir_profile_span(clock, "lookup")
     let captured = with (mem: arena) { stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, compatibility, candidate) }
     if noop_eligible { host_frontend_end(opts.frontend) }
+    let _ = pir_profile_span(clock, "frontend")
     let Some(program) = captured else { return 1 }
     defer stage1_destroy_program(program)
     if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
