@@ -1,0 +1,1320 @@
+#include "pir_lower_internal.h"
+
+#include <llvm/IR/Attributes.h>
+#include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/GlobalVariable.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/MDBuilder.h>
+#include <llvm/IR/Metadata.h>
+#include <llvm/Support/ModRef.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace keel::pir {
+
+using namespace keel::cbpir;
+
+void PirLowerer::apply_runtime_fn_attrs(llvm::Function* fn, llvm::StringRef name) {
+    if (!fn) return;
+    const bool has_sret =
+        fn->arg_size() > 0 && fn->hasParamAttribute(0, llvm::Attribute::StructRet);
+    bool known_runtime = false;
+
+    if (name == "keel_trap_with_kind" || name == "keel_trap") {
+        known_runtime = true;
+        fn->addFnAttr(llvm::Attribute::Cold);
+        fn->addFnAttr(llvm::Attribute::NoReturn);
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
+    } else if (name == "keel_obs_record_err_origin" || name == "keel_obs_record_err_propagation") {
+        known_runtime = true;
+        fn->addFnAttr(llvm::Attribute::Cold);
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
+        fn->addFnAttr(llvm::Attribute::WillReturn);
+    } else if (!has_sret &&
+               (name == "keel_evidence_compiler_get" || name == "keel_evidence_manager_get" ||
+                name == "keel_scope_get" || name == "keel_str_len" || name == "keel_str_byte_len" ||
+                name == "keel_str_value_byte_len" || name == "keel_str_value_eq" ||
+                name == "keel_str_eq" || name == "keel_str_eq_cstr" ||
+                name == "keel_str_byte_at" || name == "keel_str_byte_at_known" ||
+                name == "keel_str_data" || name == "keel_str_is_island" ||
+                name == "keel_gbytes_len" || name == "keel_gbytes_data" ||
+                name == "keel_buf_byte_len" || name == "keel_buf_as_str" ||
+                name == "keel_buf_data_address" || name == "keel_buf_capacity" ||
+                name == "strlen")) {
+        known_runtime = true;
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
+        fn->addFnAttr(llvm::Attribute::WillReturn);
+        fn->setMemoryEffects(llvm::MemoryEffects::readOnly());
+    } else if (name == "keel_arena_alloc" || name == "malloc" || name.starts_with("keel_alloc_")) {
+        known_runtime = true;
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
+        if (name == "malloc") {
+            fn->addFnAttr(llvm::Attribute::WillReturn);
+        }
+        if (fn->getReturnType()->isPointerTy()) {
+            fn->addRetAttr(llvm::Attribute::NoAlias);
+        }
+    } else if (name == "free" || name == "keel_mem_push" || name == "keel_mem_pop" ||
+               name == "keel_evidence_ctx_push" || name == "keel_evidence_ctx_pop" ||
+               name == "keel_buf_free" || name == "keel_buf_reset" ||
+               name == "keel_cancel_shield_enter" || name == "keel_cancel_shield_leave" ||
+               name == "keel_bench_profile_enter" || name == "keel_bench_profile_leave" ||
+               name == "keel_rt_set_args" || name == "keel_tls_register" ||
+               name == "keel_str_value_cstr") {
+        known_runtime = true;
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
+        fn->addFnAttr(llvm::Attribute::WillReturn);
+    } else if (name.starts_with("keel_") || name == "snprintf" || name == "_snprintf") {
+        known_runtime = true;
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
+    }
+
+    if (known_runtime && !fn->isVarArg()) {
+        for (unsigned i = 0; i < fn->arg_size(); ++i) {
+            llvm::Type* pty = fn->getArg(i)->getType();
+            if (pty->isIntegerTy() || pty->isFloatingPointTy()) {
+                fn->addParamAttr(i, llvm::Attribute::NoUndef);
+            }
+        }
+        llvm::Type* rty = fn->getReturnType();
+        if (!fn->doesNotReturn() && (rty->isIntegerTy() || rty->isFloatingPointTy())) {
+            fn->addRetAttr(llvm::Attribute::NoUndef);
+        }
+    }
+}
+
+llvm::Function* PirLowerer::get_runtime_fn(llvm::StringRef name, llvm::Type* ret_ty,
+                                           llvm::ArrayRef<llvm::Type*> param_tys,
+                                           bool is_vararg) {
+    if (auto* existing = mod_.getFunction(name)) return existing;
+    auto* ft = llvm::FunctionType::get(ret_ty, param_tys, is_vararg);
+    auto* fn = llvm::Function::Create(ft, llvm::GlobalValue::ExternalLinkage, name, mod_);
+    apply_runtime_fn_attrs(fn, name);
+    return fn;
+}
+
+llvm::CallInst* PirLowerer::create_coerced_call(llvm::Function* fn, llvm::ArrayRef<llvm::Value*> args) {
+    llvm::FunctionType* ft = fn->getFunctionType();
+    llvm::SmallVector<llvm::Value*, 8> coerced;
+    coerced.reserve(args.size());
+    for (size_t i = 0; i < args.size(); ++i) {
+        llvm::Value* a = args[i];
+        if (i < ft->getNumParams()) {
+            llvm::Type* dst = ft->getParamType(static_cast<unsigned>(i));
+            if (a->getType() != dst) {
+                if (a->getType()->isPointerTy() && dst->isIntegerTy()) {
+                    a = builder_.CreatePtrToInt(a, dst);
+                } else if (a->getType()->isIntegerTy() && dst->isPointerTy()) {
+                    a = builder_.CreateIntToPtr(a, dst);
+                } else if (a->getType()->isIntegerTy() && dst->isIntegerTy()) {
+                    a = builder_.CreateZExtOrTrunc(a, dst);
+                }
+            }
+        }
+        coerced.push_back(a);
+    }
+    return builder_.CreateCall(ft, fn, coerced);
+}
+
+llvm::GlobalVariable* PirLowerer::get_c_string_global(std::string_view bytes) {
+    std::string key(bytes);
+    auto it = cstr_literals_.find(key);
+    if (it != cstr_literals_.end()) return it->second;
+    auto* data = llvm::ConstantDataArray::getString(ctx_, key, /*AddNull=*/true);
+    std::string name = ".pir.str." + std::to_string(cstr_literals_.size());
+    auto* gv = new llvm::GlobalVariable(mod_, data->getType(), /*isConstant=*/true,
+                                        llvm::GlobalValue::PrivateLinkage, data, name);
+    gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    gv->setAlignment(llvm::Align(1));
+    cstr_literals_[std::move(key)] = gv;
+    return gv;
+}
+
+llvm::Constant* PirLowerer::make_keel_text_constant(std::string_view raw_bytes) {
+    if (raw_bytes.empty()) {
+        return llvm::ConstantAggregateZero::get(types_.text_type());
+    }
+    auto* gv = get_c_string_global(raw_bytes);
+    auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
+    auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* null_ptr = llvm::ConstantPointerNull::get(types_.ptr_type());
+    auto* tag_arr = llvm::ConstantDataArray::get(
+        ctx_, llvm::ArrayRef<uint8_t>{0u, 0u, 0u, 0x40u});
+    auto* zero_align = llvm::ConstantAggregateZero::get(llvm::ArrayType::get(i64_ty, 0));
+    auto* len_c = llvm::ConstantInt::get(i32_ty, static_cast<uint32_t>(raw_bytes.size()));
+    (void)i8_ty;
+    if (config_.is_wasm32) {
+        auto* zero32 = llvm::ConstantInt::get(i32_ty, 0);
+        return llvm::ConstantStruct::get(types_.text_type(),
+            {gv, zero32, null_ptr, zero32, len_c, tag_arr, zero_align});
+    }
+    return llvm::ConstantStruct::get(types_.text_type(),
+        {gv, null_ptr, len_c, tag_arr, zero_align});
+}
+
+bool PirLowerer::emit_string_as_cstr(FnCtx& fctx, const PirVal& str_val,
+                                     llvm::Value*& out_ptr, std::string& err) {
+    PirPlace slot = alloc_local(fctx, str_val.type_id, err, "str.tmp");
+    if (!slot.ptr) return false;
+    builder_.CreateAlignedStore(str_val.v, slot.ptr, llvm::Align(slot.align));
+    auto* scratch = create_entry_alloca(
+        fctx, llvm::ArrayType::get(llvm::Type::getInt8Ty(ctx_), 24), 8, "cstr.buf");
+    auto* fn = get_runtime_fn("keel_str_value_cstr", types_.ptr_type(),
+                              {types_.ptr_type(), types_.ptr_type()});
+    out_ptr = builder_.CreateCall(fn, {slot.ptr, scratch});
+    return true;
+}
+
+bool PirLowerer::emit_string_address(FnCtx& fctx, const PirVal& str_val,
+                                     llvm::Value*& out_ptr, std::string& err) {
+    PirPlace slot = alloc_local(fctx, str_val.type_id, err, "str.addr.tmp");
+    if (!slot.ptr) return false;
+    builder_.CreateAlignedStore(str_val.v, slot.ptr, llvm::Align(slot.align));
+    auto* fn = get_runtime_fn("keel_str_value_address", types_.ptr_type(), {types_.ptr_type()});
+    out_ptr = builder_.CreateCall(fn, {slot.ptr});
+    return true;
+}
+
+bool PirLowerer::emit_string_view(FnCtx& fctx, const PirVal& str_val,
+                                  llvm::Value*& out_ptr, std::string& err) {
+    PirPlace slot = alloc_local(fctx, str_val.type_id, err, "str.view.tmp");
+    if (!slot.ptr) return false;
+    builder_.CreateAlignedStore(str_val.v, slot.ptr, llvm::Align(slot.align));
+    const unsigned meta_idx = config_.is_wasm32 ? 5u : 3u;
+    auto* tag = builder_.CreateExtractValue(str_val.v, {meta_idx, 3u});
+    auto* is_inline = builder_.CreateICmpULT(tag, llvm::ConstantInt::get(llvm::Type::getInt8Ty(ctx_), 64u));
+    auto* ext_ptr = builder_.CreateExtractValue(str_val.v, {0u});
+    out_ptr = builder_.CreateSelect(is_inline, slot.ptr, ext_ptr);
+    return true;
+}
+
+bool PirLowerer::emit_from_cstr(FnCtx& fctx, llvm::Value* cstr_ptr, uint32_t str_tid,
+                                PirVal& out, std::string& err) {
+    PirPlace slot = alloc_local(fctx, str_tid, err, "cstr.out");
+    if (!slot.ptr) return false;
+    auto* fn = get_runtime_fn("keel_str_value_borrow_cstr", llvm::Type::getVoidTy(ctx_),
+                              {types_.ptr_type(), types_.ptr_type()});
+    builder_.CreateCall(fn, {slot.ptr, cstr_ptr});
+    out = {builder_.CreateAlignedLoad(types_.text_type(), slot.ptr, llvm::Align(slot.align)),
+           str_tid, 0};
+    return true;
+}
+
+PirLowerer::CAbiFamily PirLowerer::c_abi_family() const noexcept {
+    if (config_.is_wasm) return CAbiFamily::Wasm;
+    if (starts_with(config_.triple, "aarch64") || starts_with(config_.triple, "arm64")) {
+        return CAbiFamily::Aapcs64;
+    }
+    if (config_.is_windows) return CAbiFamily::Win64;
+    return CAbiFamily::SysV;
+}
+
+bool PirLowerer::collect_c_abi_leaves(uint32_t type_id, uint64_t offset,
+                                      std::vector<CAbiLeaf>& leaves, size_t limit,
+                                      std::string& err) {
+    PirTypeLayout layout{};
+    if (!types_.get_layout(type_id, layout, err)) return false;
+    if (layout.size == 0u) return true;
+    const auto* t = types_.raw_type(type_id);
+    if (!t) return true;
+    if (t->kind == CBPIR_TY_ARRAY) {
+        uint64_t count = 0;
+        if (t->second < view_.const_count) count = view_.consts[t->second].bits_or_off;
+        PirTypeLayout el{};
+        if (!types_.get_layout(t->first, el, err)) return false;
+        if (el.size == 0u) return true;
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!collect_c_abi_leaves(t->first, offset + el.size * i, leaves, limit, err)) return false;
+            if (leaves.size() >= limit) break;
+        }
+        return true;
+    }
+    if (t->kind != CBPIR_TY_STRUCT) {
+        llvm::Type* lty = nullptr;
+        if (t->kind == CBPIR_TY_ENUM) {
+            lty = types_.get_enum_tag_type(*t);
+        } else if (types_.is_text(type_id)) {
+            lty = types_.ptr_type();
+        } else {
+            lty = types_.get_type(type_id, err);
+            if (!lty) return false;
+        }
+        leaves.push_back({lty, offset, layout.size, std::max<uint64_t>(1u, layout.align)});
+        return true;
+    }
+    if ((t->flags & CBPIR_TYF_C_ARRAY) != 0u) {
+        uint64_t count = 0;
+        if (t->second < view_.const_count) count = view_.consts[t->second].bits_or_off;
+        PirTypeLayout el{};
+        if (!types_.get_layout(t->first, el, err)) return false;
+        if (el.size == 0u) return true;
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!collect_c_abi_leaves(t->first, offset + el.size * i, leaves, limit, err)) return false;
+            if (leaves.size() >= limit) break;
+        }
+        return true;
+    }
+    const bool packed = (t->flags & CBPIR_TYF_PACKED) != 0u;
+    uint64_t consumed = 0;
+    for (uint32_t fi = 0; fi < t->extra_len; ++fi) {
+        const auto& fld = view_.fields[t->extra_start + fi];
+        PirTypeLayout fl{};
+        if (!types_.get_layout(fld.type_id, fl, err)) return false;
+        uint64_t fa = packed ? 1u : std::max<uint64_t>(1u, fl.align);
+        if (fld.align > fa) fa = fld.align;
+        uint64_t pos = (consumed + fa - 1u) & ~(fa - 1u);
+        if (!collect_c_abi_leaves(fld.type_id, offset + pos, leaves, limit, err)) return false;
+        if (leaves.size() >= limit) break;
+        consumed = pos + fl.size;
+    }
+    return true;
+}
+
+bool PirLowerer::classify_c_abi(uint32_t type_id, bool is_ret, int& gpr_left, int& fpr_left,
+                                CAbiArg& out, std::string& err) {
+    out = {};
+    out.orig_type_id = type_id;
+    const CAbiFamily fam = c_abi_family();
+    const uint64_t word_size = config_.pointer_bits / 8u;
+
+    if (types_.is_void(type_id)) {
+        out.mode = CAbiPass::Direct;
+        out.layout = {0, 1};
+        return true;
+    }
+    if (types_.is_text(type_id)) {
+        out.mode = CAbiPass::Direct;
+        out.is_text = true;
+        out.layout = {word_size, word_size};
+        out.pieces.push_back({types_.ptr_type(), 0, word_size});
+        if (fam == CAbiFamily::SysV && !is_ret && gpr_left > 0) gpr_left -= 1;
+        return true;
+    }
+
+    const auto* t = types_.raw_type(type_id);
+    if (!t) {
+        err = "cbpir: invalid C ABI type id";
+        return false;
+    }
+
+    if (t->kind == CBPIR_TY_ENUM) {
+        uint64_t psize = types_.get_enum_payload_size(type_id, err);
+        if (!err.empty()) return false;
+        if (psize == 0u) {
+            llvm::Type* tag_ty = types_.get_enum_tag_type(*t);
+            unsigned bits = tag_ty->getIntegerBitWidth();
+            uint64_t sz = std::max<uint64_t>(1u, bits / 8u);
+            out.mode = CAbiPass::Direct;
+            out.enum_tag_ty = tag_ty;
+            out.layout = {sz, sz};
+            const bool narrow_ext = (fam == CAbiFamily::SysV || fam == CAbiFamily::Wasm ||
+                                     (fam == CAbiFamily::Aapcs64 && config_.is_macos));
+            if (narrow_ext && (bits == 8u || bits == 16u)) {
+                out.extend = llvm::Attribute::ZExt;
+            }
+            out.pieces.push_back({tag_ty, 0, sz});
+            if (fam == CAbiFamily::SysV && !is_ret && gpr_left > 0) gpr_left -= 1;
+            return true;
+        }
+    }
+
+    PirTypeLayout layout{};
+    if (!types_.get_layout(type_id, layout, err)) return false;
+    out.layout = layout;
+    if (layout.size == 0u) {
+        out.mode = CAbiPass::Direct;
+        return true;
+    }
+
+    llvm::Type* llvm_ty = types_.get_type(type_id, err);
+    if (!llvm_ty) return false;
+
+    if (t->kind != CBPIR_TY_STRUCT) {
+        out.mode = CAbiPass::Direct;
+        const bool narrow_ext = (fam == CAbiFamily::SysV || fam == CAbiFamily::Wasm ||
+                                 (fam == CAbiFamily::Aapcs64 && config_.is_macos));
+        if (t->kind == CBPIR_TY_BOOL) {
+            if (narrow_ext || fam == CAbiFamily::Win64) out.extend = llvm::Attribute::ZExt;
+        } else if (types_.is_integer(type_id)) {
+            unsigned bits = types_.integer_bits(type_id);
+            if (narrow_ext && (bits == 8u || bits == 16u)) {
+                out.extend = types_.is_unsigned(type_id) ? llvm::Attribute::ZExt : llvm::Attribute::SExt;
+            }
+        }
+        out.pieces.push_back({llvm_ty, 0, layout.size});
+        if (fam == CAbiFamily::SysV && !is_ret) {
+            if (types_.is_float(type_id)) {
+                if (fpr_left > 0) fpr_left -= 1;
+            } else {
+                int need = (types_.integer_bits(type_id) == 128u) ? 2 : 1;
+                if (gpr_left >= need) gpr_left -= need;
+            }
+        }
+        return true;
+    }
+
+    auto indirect_mode = [&]() -> CAbiPass {
+        if (is_ret) return CAbiPass::Sret;
+        if (fam == CAbiFamily::SysV || fam == CAbiFamily::Wasm) return CAbiPass::Byval;
+        return CAbiPass::CallerCopy;
+    };
+
+    if (fam == CAbiFamily::Win64) {
+        if (layout.size <= 8u && (layout.size & (layout.size - 1u)) == 0u) {
+            out.mode = CAbiPass::Direct;
+            out.pieces.push_back({llvm::Type::getIntNTy(ctx_, static_cast<unsigned>(layout.size * 8u)),
+                                  0, layout.size});
+        } else {
+            out.mode = indirect_mode();
+        }
+        return true;
+    }
+
+    if ((fam == CAbiFamily::SysV && layout.size > 16u) ||
+        (fam == CAbiFamily::Aapcs64 && layout.size > 32u)) {
+        out.mode = indirect_mode();
+        if (out.mode == CAbiPass::Sret && fam == CAbiFamily::SysV && gpr_left > 0) gpr_left -= 1;
+        return true;
+    }
+
+    std::vector<CAbiLeaf> leaves;
+    if (!collect_c_abi_leaves(type_id, 0, leaves, fam == CAbiFamily::Wasm ? 2u : 32u, err)) {
+        return false;
+    }
+
+    if (fam == CAbiFamily::Wasm) {
+        if (leaves.size() == 1u && leaves[0].offset == 0u && leaves[0].size == layout.size &&
+            !(leaves[0].llvm_ty->isIntegerTy(128))) {
+            out.mode = CAbiPass::Direct;
+            out.pieces.push_back({leaves[0].llvm_ty, 0, leaves[0].size});
+        } else {
+            out.mode = indirect_mode();
+        }
+        return true;
+    }
+
+    if (fam == CAbiFamily::Aapcs64) {
+        if (!leaves.empty() && leaves.size() <= 4u) {
+            llvm::Type* first_ty = leaves[0].llvm_ty;
+            bool hfa = (first_ty->isFloatTy() || first_ty->isDoubleTy()) &&
+                       leaves[0].size * leaves.size() == layout.size;
+            for (size_t i = 0; hfa && i < leaves.size(); ++i) {
+                hfa = (leaves[i].llvm_ty == first_ty && leaves[i].offset == i * leaves[0].size);
+            }
+            if (hfa) {
+                llvm::Type* phys = is_ret ? llvm_ty : llvm::ArrayType::get(first_ty, leaves.size());
+                out.mode = CAbiPass::Direct;
+                out.pieces.push_back({phys, 0, layout.size});
+                return true;
+            }
+        }
+        if (layout.size > 16u) {
+            out.mode = indirect_mode();
+            return true;
+        }
+        out.mode = CAbiPass::Direct;
+        if (layout.size <= 8u) {
+            uint64_t sz = is_ret ? layout.size : 8u;
+            out.pieces.push_back({llvm::Type::getIntNTy(ctx_, static_cast<unsigned>(sz * 8u)), 0, sz});
+        } else {
+            llvm::Type* pty = (layout.align >= 16u)
+                                  ? static_cast<llvm::Type*>(llvm::Type::getInt128Ty(ctx_))
+                                  : static_cast<llvm::Type*>(llvm::ArrayType::get(llvm::Type::getInt64Ty(ctx_), 2));
+            out.pieces.push_back({pty, 0, 16u});
+        }
+        return true;
+    }
+
+    // SysV x86_64
+    for (const auto& leaf : leaves) {
+        if (leaf.align > 1u && (leaf.offset % leaf.align) != 0u) {
+            out.mode = indirect_mode();
+            if (out.mode == CAbiPass::Sret && gpr_left > 0) gpr_left -= 1;
+            return true;
+        }
+    }
+    int need_gpr = 0;
+    int need_fpr = 0;
+    for (uint64_t byte = 0; byte < layout.size; byte += 8u) {
+        bool has_int = false;
+        int singles = 0;
+        llvm::Type* fp_ty = nullptr;
+        uint64_t end = byte;
+        for (const auto& leaf : leaves) {
+            if (leaf.offset >= byte + 8u || leaf.offset + leaf.size <= byte) continue;
+            end = std::max(end, leaf.offset + leaf.size);
+            if (leaf.llvm_ty->isFloatTy() || leaf.llvm_ty->isDoubleTy()) {
+                fp_ty = leaf.llvm_ty;
+                if (leaf.llvm_ty->isFloatTy()) singles += 1;
+            } else {
+                has_int = true;
+            }
+        }
+        if (has_int) {
+            uint64_t sz = std::min<uint64_t>(8u, end - byte);
+            out.pieces.push_back({llvm::Type::getIntNTy(ctx_, static_cast<unsigned>(sz * 8u)), byte, sz});
+            need_gpr += 1;
+        } else if (fp_ty) {
+            llvm::Type* phys = (singles == 2)
+                                   ? static_cast<llvm::Type*>(llvm::FixedVectorType::get(llvm::Type::getFloatTy(ctx_), 2))
+                                   : fp_ty;
+            uint64_t sz = phys->isFloatTy() ? 4u : 8u;
+            out.pieces.push_back({phys, byte, sz});
+            need_fpr += 1;
+        }
+    }
+    if (!is_ret && (gpr_left < need_gpr || fpr_left < need_fpr)) {
+        out.pieces.clear();
+        out.mode = CAbiPass::Byval;
+        return true;
+    }
+    if (!is_ret) {
+        gpr_left -= need_gpr;
+        fpr_left -= need_fpr;
+    }
+    out.mode = CAbiPass::Direct;
+    return true;
+}
+
+llvm::Type* PirLowerer::c_abi_ret_llvm_type(const CAbiArg& arg) {
+    if (arg.mode == CAbiPass::Sret || arg.pieces.empty()) {
+        return llvm::Type::getVoidTy(ctx_);
+    }
+    if (arg.pieces.size() == 1u) {
+        return arg.pieces[0].llvm_ty;
+    }
+    llvm::SmallVector<llvm::Type*, 4> elem_tys;
+    for (const auto& p : arg.pieces) elem_tys.push_back(p.llvm_ty);
+    return llvm::StructType::get(ctx_, elem_tys, false);
+}
+
+bool PirLowerer::build_c_abi_fn_type(const CbpirFuncDecl& f, bool /*include_attrs*/,
+                                     llvm::FunctionType*& out_ft, CAbiArg& out_ret,
+                                     std::vector<CAbiArg>& out_params, std::string& err) {
+    int gpr_left = 6;
+    int fpr_left = 8;
+    if (!classify_c_abi(f.ret_type, true, gpr_left, fpr_left, out_ret, err)) return false;
+    llvm::Type* ret_ty = c_abi_ret_llvm_type(out_ret);
+    llvm::SmallVector<llvm::Type*, 12> param_tys;
+    if (out_ret.mode == CAbiPass::Sret) {
+        param_tys.push_back(types_.ptr_type());
+    }
+    out_params.clear();
+    out_params.reserve(f.params_len);
+    for (uint32_t pi = 0; pi < f.params_len; ++pi) {
+        const auto& p = view_.fields[f.params_start + pi];
+        CAbiArg pa{};
+        if (!classify_c_abi(p.type_id, false, gpr_left, fpr_left, pa, err)) return false;
+        if (pa.mode != CAbiPass::Direct) {
+            param_tys.push_back(types_.ptr_type());
+        } else {
+            for (const auto& piece : pa.pieces) {
+                param_tys.push_back(piece.llvm_ty);
+            }
+        }
+        out_params.push_back(std::move(pa));
+    }
+    out_ft = llvm::FunctionType::get(ret_ty, param_tys, false);
+    return true;
+}
+
+void PirLowerer::apply_c_abi_fn_attrs(llvm::Function* fn, const CAbiArg& ret_abi,
+                                      const std::vector<CAbiArg>& param_abis) {
+    if (ret_abi.extend != llvm::Attribute::None && !fn->getReturnType()->isVoidTy()) {
+        fn->addRetAttr(ret_abi.extend);
+    }
+    unsigned idx = 0u;
+    if (ret_abi.mode == CAbiPass::Sret) {
+        std::string tmp_err;
+        llvm::Type* sty = types_.get_type(ret_abi.orig_type_id, tmp_err);
+        if (sty) {
+            fn->addParamAttr(0, llvm::Attribute::NoAlias);
+            fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, sty));
+            if (ret_abi.layout.align > 1u) {
+                fn->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(ret_abi.layout.align)));
+            }
+        }
+        idx = 1u;
+    }
+    for (const auto& pa : param_abis) {
+        if (pa.mode == CAbiPass::Byval) {
+            std::string tmp_err;
+            llvm::Type* bty = types_.get_type(pa.orig_type_id, tmp_err);
+            if (bty && idx < fn->arg_size()) {
+                fn->addParamAttr(idx, llvm::Attribute::getWithByValType(ctx_, bty));
+                uint64_t al = std::max<uint64_t>(8u, pa.layout.align);
+                fn->addParamAttr(idx, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(al)));
+            }
+            idx += 1u;
+        } else if (pa.mode == CAbiPass::CallerCopy) {
+            idx += 1u;
+        } else {
+            if (pa.pieces.size() == 1u && pa.extend != llvm::Attribute::None && idx < fn->arg_size()) {
+                fn->addParamAttr(idx, pa.extend);
+            }
+            idx += static_cast<unsigned>(pa.pieces.size());
+        }
+    }
+}
+
+bool PirLowerer::emit_text_ffi(FnCtx& fctx, std::string_view name, const CbpirInst& ins,
+                               PirVal& out, std::string& err) {
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    if (ins.op1 < 1u) {
+        err = "cbpir: text FFI missing argument";
+        return false;
+    }
+    PirVal text{};
+    if (!eval_val(fctx, view_.extra_u32[ins.op0], text, err)) return false;
+    if (name == "keel_str_byte_len") {
+        if (!emit_slice_len(fctx, text, out, err)) return false;
+        out.type_id = ins.type_id;
+        return true;
+    }
+    if (name == "keel_str_address") {
+        llvm::Value* p = nullptr;
+        if (!emit_string_address(fctx, text, p, err)) return false;
+        out = {builder_.CreatePtrToInt(p, i64_ty), ins.type_id, 0};
+        return true;
+    }
+    if (name == "keel_str_eq_cstr") {
+        if (ins.op1 < 2u) { err = "cbpir: keel_str_eq_cstr needs 2 args"; return false; }
+        PirVal rhs{};
+        if (!eval_val(fctx, view_.extra_u32[ins.op0 + 1u], rhs, err)) return false;
+        PirVal eq{};
+        if (!emit_equal(fctx, text, rhs, eq, err)) return false;
+        out = {builder_.CreateZExt(eq.v, i64_ty), ins.type_id, 0};
+        return true;
+    }
+    if (name == "keel_str_byte_at") {
+        if (ins.op1 < 2u) { err = "cbpir: keel_str_byte_at needs 2 args"; return false; }
+        PirVal idx{};
+        if (!eval_val(fctx, view_.extra_u32[ins.op0 + 1u], idx, err)) return false;
+        llvm::Value* base = nullptr;
+        if (!emit_string_view(fctx, text, base, err)) return false;
+        PirVal len{};
+        if (!emit_slice_len(fctx, text, len, err)) return false;
+        llvm::Value* iv = idx.v;
+        if (iv->getType() != i64_ty) iv = builder_.CreateIntCast(iv, i64_ty, true);
+        auto* fn = get_runtime_fn("keel_str_byte_at_known", i64_ty,
+                                  {types_.ptr_type(), i64_ty, i64_ty});
+        out = {builder_.CreateCall(fn, {base, len.v, iv}), ins.type_id, 0};
+        return true;
+    }
+    if (name == "keel_str_slice_cstr" || name == "keel_str_slice_bytes") {
+        if (ins.op1 < 3u) { err = "cbpir: keel_str_slice_bytes needs 3 args"; return false; }
+        PirVal first{}, last{};
+        if (!eval_val(fctx, view_.extra_u32[ins.op0 + 1u], first, err)) return false;
+        if (!eval_val(fctx, view_.extra_u32[ins.op0 + 2u], last, err)) return false;
+        PirPlace in_slot = alloc_local(fctx, text.type_id, err, "str.slice.in");
+        PirPlace out_slot = alloc_local(fctx, ins.type_id, err, "str.slice.out");
+        if (!in_slot.ptr || !out_slot.ptr) return false;
+        builder_.CreateAlignedStore(text.v, in_slot.ptr, llvm::Align(in_slot.align));
+        llvm::Value* fv = first.v->getType() == i64_ty ? first.v : builder_.CreateIntCast(first.v, i64_ty, true);
+        llvm::Value* lv = last.v->getType() == i64_ty ? last.v : builder_.CreateIntCast(last.v, i64_ty, true);
+        auto* fn = get_runtime_fn("keel_str_value_slice_bytes", llvm::Type::getVoidTy(ctx_),
+                                  {types_.ptr_type(), types_.ptr_type(), i64_ty, i64_ty});
+        builder_.CreateCall(fn, {out_slot.ptr, in_slot.ptr, fv, lv});
+        out = {builder_.CreateAlignedLoad(types_.text_type(), out_slot.ptr, llvm::Align(out_slot.align)),
+               ins.type_id, 0};
+        return true;
+    }
+    return false;
+}
+
+bool PirLowerer::emit_foreign_call(FnCtx& fctx, uint32_t callee_id, const CbpirInst& ins,
+                                   bool musttail, PirVal& out, std::string& err) {
+    const auto& cf = view_.funcs[callee_id];
+    llvm::Function* callee = funcs_[callee_id];
+    if (!callee) {
+        err = "cbpir: unresolved extern callee " + std::string(view_.sym_str(cf.name_sym));
+        return false;
+    }
+
+    llvm::FunctionType* expected_ft = nullptr;
+    CAbiArg ret_abi{};
+    std::vector<CAbiArg> param_abis;
+    if (!build_c_abi_fn_type(cf, true, expected_ft, ret_abi, param_abis, err)) return false;
+
+    llvm::SmallVector<llvm::Value*, 12> call_args;
+    PirPlace sret_slot{};
+    if (ret_abi.mode == CAbiPass::Sret) {
+        sret_slot = alloc_local(fctx, cf.ret_type, err, "cabi.sret");
+        if (!sret_slot.ptr) return false;
+        call_args.push_back(sret_slot.ptr);
+    }
+
+    const bool ret_is_text = types_.is_text(cf.ret_type);
+    const CAbiFamily fam = c_abi_family();
+    auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+
+    for (uint32_t i = 0; i < ins.op1 && i < param_abis.size(); ++i) {
+        PirVal av{};
+        if (!eval_val(fctx, view_.extra_u32[ins.op0 + i], av, err)) return false;
+        const auto& pa = param_abis[i];
+        uint32_t expected_tid = view_.fields[cf.params_start + i].type_id;
+        if (!coerce_val(fctx, av, expected_tid, av, err)) return false;
+
+        if (pa.is_text) {
+            llvm::Value* p = nullptr;
+            if (ret_is_text) {
+                if (!emit_string_address(fctx, av, p, err)) return false;
+            } else {
+                if (!emit_string_as_cstr(fctx, av, p, err)) return false;
+            }
+            call_args.push_back(p);
+        } else if (pa.enum_tag_ty) {
+            call_args.push_back(builder_.CreateExtractValue(av.v, {0u}));
+        } else if (pa.mode != CAbiPass::Direct) {
+            uint64_t al = pa.layout.align;
+            if (fam == CAbiFamily::Win64) al = std::max<uint64_t>(16u, al);
+            else if (fam == CAbiFamily::SysV && pa.mode == CAbiPass::Byval) al = std::max<uint64_t>(8u, al);
+            llvm::Type* vty = types_.get_type(expected_tid, err);
+            if (!vty) return false;
+            llvm::Value* slot = create_entry_alloca(fctx, vty, al, "cabi.arg");
+            builder_.CreateAlignedStore(av.v, slot, llvm::Align(al));
+            call_args.push_back(slot);
+        } else if (pa.pieces.size() == 1u && av.v && pa.pieces[0].llvm_ty == av.v->getType()) {
+            call_args.push_back(av.v);
+        } else if (!pa.pieces.empty()) {
+            uint64_t buf_sz = pa.layout.size;
+            for (const auto& pc : pa.pieces) {
+                buf_sz = std::max(buf_sz, pc.offset + pc.size);
+            }
+            uint64_t al = std::max<uint64_t>(8u, pa.layout.align);
+            llvm::Value* slot = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.pack");
+            builder_.CreateAlignedStore(av.v, slot, llvm::Align(pa.layout.align));
+            for (const auto& pc : pa.pieces) {
+                llvm::Value* p = (pc.offset == 0u)
+                                     ? slot
+                                     : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc.offset));
+                call_args.push_back(builder_.CreateAlignedLoad(pc.llvm_ty, p, llvm::Align(1)));
+            }
+        }
+    }
+
+    auto* ft = callee->getFunctionType();
+    while (call_args.size() < ft->getNumParams()) {
+        call_args.push_back(llvm::Constant::getNullValue(ft->getParamType(call_args.size())));
+    }
+    if (call_args.size() > ft->getNumParams() && !ft->isVarArg()) {
+        call_args.resize(ft->getNumParams());
+    }
+    for (unsigned pi = 0; pi < ft->getNumParams(); ++pi) {
+        llvm::Type* exp_ty = ft->getParamType(pi);
+        if (call_args[pi]->getType() != exp_ty) {
+            if (call_args[pi]->getType()->isIntegerTy() && exp_ty->isIntegerTy()) {
+                call_args[pi] = builder_.CreateIntCast(call_args[pi], exp_ty, true);
+            } else if (call_args[pi]->getType()->isPointerTy() && exp_ty->isIntegerTy()) {
+                call_args[pi] = builder_.CreatePtrToInt(call_args[pi], exp_ty);
+            } else if (call_args[pi]->getType()->isIntegerTy() && exp_ty->isPointerTy()) {
+                call_args[pi] = builder_.CreateIntToPtr(call_args[pi], exp_ty);
+            }
+        }
+    }
+
+    auto* call = builder_.CreateCall(callee, call_args);
+    if (ret_abi.mode == CAbiPass::Sret) {
+        llvm::Type* sty = types_.get_type(cf.ret_type, err);
+        if (!sty) return false;
+        call->addParamAttr(0, llvm::Attribute::NoAlias);
+        call->addParamAttr(0, llvm::Attribute::NonNull);
+        call->addParamAttr(0, llvm::Attribute::NoUndef);
+        call->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, sty));
+        if (sret_slot.align > 1u) {
+            call->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(sret_slot.align)));
+        }
+    }
+    if (musttail) call->setTailCallKind(llvm::CallInst::TCK_MustTail);
+
+    uint32_t out_tid = (ins.type_id != CBPIR_NONE) ? ins.type_id : cf.ret_type;
+    if (ret_abi.mode == CAbiPass::Sret) {
+        llvm::Type* sty = types_.get_type(cf.ret_type, err);
+        if (!sty) return false;
+        out = {builder_.CreateAlignedLoad(sty, sret_slot.ptr, llvm::Align(sret_slot.align)), out_tid, 0};
+        return true;
+    }
+    if (types_.is_void(cf.ret_type) || ret_abi.pieces.empty() || call->getType()->isVoidTy()) {
+        out = {nullptr, out_tid, 0};
+        return true;
+    }
+    if (ret_abi.is_text) {
+        llvm::Value* cptr = call;
+        if (cptr->getType()->isIntegerTy()) cptr = builder_.CreateIntToPtr(cptr, types_.ptr_type());
+        return emit_from_cstr(fctx, cptr, out_tid, out, err);
+    }
+    if (ret_abi.enum_tag_ty) {
+        llvm::Type* ety = types_.get_type(cf.ret_type, err);
+        if (!ety) return false;
+        llvm::Value* z = llvm::Constant::getNullValue(ety);
+        llvm::Value* tag = call;
+        if (tag->getType() != ret_abi.enum_tag_ty) {
+            tag = builder_.CreateIntCast(tag, ret_abi.enum_tag_ty, false);
+        }
+        out = {builder_.CreateInsertValue(z, tag, {0u}), out_tid, 0};
+        return true;
+    }
+    llvm::Type* orig_ret_ty = types_.get_type(cf.ret_type, err);
+    if (!orig_ret_ty) return false;
+    if (call->getType() == orig_ret_ty) {
+        out = {call, out_tid, 0};
+        return true;
+    }
+    // Unpack coerced C ABI return pieces back into original Kova aggregate type.
+    uint64_t buf_sz = ret_abi.layout.size;
+    for (const auto& pc : ret_abi.pieces) buf_sz = std::max(buf_sz, pc.offset + pc.size);
+    uint64_t al = std::max<uint64_t>(8u, ret_abi.layout.align);
+    llvm::Value* slot = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, buf_sz), al, "cabi.ret");
+    for (size_t pi = 0; pi < ret_abi.pieces.size(); ++pi) {
+        const auto& pc = ret_abi.pieces[pi];
+        llvm::Value* pv = (ret_abi.pieces.size() == 1u)
+                              ? static_cast<llvm::Value*>(call)
+                              : builder_.CreateExtractValue(call, {static_cast<unsigned>(pi)});
+        llvm::Value* p = (pc.offset == 0u)
+                             ? slot
+                             : builder_.CreateInBoundsGEP(i8_ty, slot, llvm::ConstantInt::get(i64_ty, pc.offset));
+        builder_.CreateAlignedStore(pv, p, llvm::Align(1));
+    }
+    out = {builder_.CreateAlignedLoad(orig_ret_ty, slot, llvm::Align(ret_abi.layout.align)), out_tid, 0};
+    return true;
+}
+
+bool PirLowerer::emit_arena_alloc(FnCtx& fctx, llvm::Value* mgr_ptr, llvm::Value* size_i64,
+                                  uint64_t align, llvm::Value*& out_ptr) {
+    auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+    auto* alloc_fn = get_runtime_fn("keel_arena_alloc", types_.ptr_type(),
+                                    {types_.ptr_type(), i64_ty});
+    llvm::Value* req_size = size_i64;
+    if (align > 16u) {
+        req_size = builder_.CreateAdd(size_i64, llvm::ConstantInt::get(i64_ty, align - 1u));
+    }
+    llvm::Value* raw_ptr = create_coerced_call(alloc_fn, {mgr_ptr, req_size});
+    if (!raw_ptr->getType()->isPointerTy()) {
+        raw_ptr = builder_.CreateIntToPtr(raw_ptr, types_.ptr_type());
+    }
+    if (align <= 16u) {
+        out_ptr = raw_ptr;
+        return true;
+    }
+    (void)fctx;
+    auto* wty = types_.word_type();
+    llvm::Value* addr = builder_.CreatePtrToInt(raw_ptr, wty);
+    llvm::Value* rounded = builder_.CreateAdd(addr, llvm::ConstantInt::get(wty, align - 1u));
+    llvm::Value* mask = llvm::ConstantInt::get(wty, ~static_cast<uint64_t>(align - 1u));
+    out_ptr = builder_.CreateIntToPtr(builder_.CreateAnd(rounded, mask), types_.ptr_type());
+    return true;
+}
+
+bool PirLowerer::lower_rt_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_local,
+                               bool as_stmt, PirVal& out, bool& handled, std::string& err) {
+    handled = true;
+    auto record_ssa = [&](const PirVal& v) {
+        record_ssa_val(fctx, inst_local, as_stmt, v, out);
+    };
+    (void)record_ssa;
+    switch (ins.opcode) {
+    case CBPIR_OP_CTX_ID: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        uint64_t cid = 0u;
+        if (!targs.empty() && targs[0].tag == CBPIR_XTAG_SYM) {
+            std::string_view alias = view_.sym_str(targs[0].payload);
+            auto it = ctx_slot_ids_.find(std::string(alias));
+            if (it != ctx_slot_ids_.end()) {
+                cid = it->second;
+            } else if (starts_with(alias, "$ctx.")) {
+                for (char c : alias.substr(5)) {
+                    if (c >= '0' && c <= '9') cid = cid * 10u + static_cast<uint64_t>(c - '0');
+                }
+            }
+        }
+        record_ssa({llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), cid), ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_CTX_GET:
+    case CBPIR_OP_EVIDENCE_GET: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        if (targs.size() < 2u) { err = "cbpir: ctx_get requires alias and type"; return false; }
+        uint64_t cid = 0u;
+        if (targs[0].tag == CBPIR_XTAG_SYM) {
+            std::string_view alias = view_.sym_str(targs[0].payload);
+            auto it = ctx_slot_ids_.find(std::string(alias));
+            if (it != ctx_slot_ids_.end()) cid = it->second;
+        }
+        uint32_t inner_tid = (targs[1].tag == CBPIR_XTAG_TYPE) ? targs[1].payload : CBPIR_NONE;
+        const char* reader = config_.is_wasm
+            ? "keel_scope_get"
+            : (ins.opcode == CBPIR_OP_EVIDENCE_GET ? "keel_evidence_compiler_get"
+                                                   : "keel_evidence_manager_get");
+        auto* fn = get_runtime_fn(reader, types_.ptr_type(), {llvm::Type::getInt64Ty(ctx_)});
+        llvm::Value* ptr = builder_.CreateCall(fn, {llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), cid)});
+        llvm::Value* found = builder_.CreateICmpNE(ptr, llvm::ConstantPointerNull::get(types_.ptr_type()));
+        PirPlace slot = alloc_local(fctx, ins.type_id, err, "ctx.opt");
+        if (!slot.ptr) return false;
+        llvm::Type* opt_ty = types_.get_type(ins.type_id, err);
+        builder_.CreateAlignedStore(llvm::Constant::getNullValue(opt_ty), slot.ptr, llvm::Align(slot.align));
+        auto* yes_bb = llvm::BasicBlock::Create(ctx_, "ctx.yes." + std::to_string(fctx.tmp_counter++), fctx.fn);
+        auto* join_bb = llvm::BasicBlock::Create(ctx_, "ctx.end." + std::to_string(fctx.tmp_counter++), fctx.fn);
+        builder_.CreateCondBr(found, yes_bb, join_bb);
+        builder_.SetInsertPoint(yes_bb);
+        llvm::Type* inner_ty = types_.get_type(inner_tid, err);
+        auto* val = builder_.CreateAlignedLoad(inner_ty, ptr, llvm::Align(1));
+        PirVal wrapped{};
+        if (!emit_wrap(fctx, CBPIR_WRAP_SOME, ins.type_id, {val, inner_tid, 0}, wrapped, err)) return false;
+        builder_.CreateAlignedStore(wrapped.v, slot.ptr, llvm::Align(slot.align));
+        builder_.CreateBr(join_bb);
+        builder_.SetInsertPoint(join_bb);
+        record_ssa({builder_.CreateAlignedLoad(opt_ty, slot.ptr, llvm::Align(slot.align)), ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_BOX_OP:
+    case CBPIR_OP_CHANNEL_OP: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        auto* malloc_fn = get_runtime_fn("malloc", types_.ptr_type(), {types_.word_type()});
+        auto* free_fn = get_runtime_fn("free", llvm::Type::getVoidTy(ctx_), {types_.ptr_type()});
+        auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+        if (ins.opcode == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_FREE) {
+            PirVal v{};
+            if (!targs.empty() && !eval_val(fctx, targs[0].payload, v, err)) return false;
+            llvm::Value* p = v.v->getType()->isPointerTy() ? v.v : builder_.CreateIntToPtr(v.v, types_.ptr_type());
+            create_coerced_call(free_fn, {p});
+            out = {};
+            return true;
+        }
+        if (ins.opcode == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_ALLOC) {
+            PirVal v{};
+            if (!targs.empty() && !eval_val(fctx, targs[0].payload, v, err)) return false;
+            PirTypeLayout vl{};
+            if (!types_.get_layout(v.type_id, vl, err)) return false;
+            llvm::Value* p = create_coerced_call(malloc_fn, {llvm::ConstantInt::get(types_.word_type(), std::max<uint64_t>(1u, vl.size))});
+            if (!p->getType()->isPointerTy()) p = builder_.CreateIntToPtr(p, types_.ptr_type());
+            if (v.v) builder_.CreateAlignedStore(v.v, p, llvm::Align(1));
+            record_ssa({builder_.CreatePtrToInt(p, i64_ty), ins.type_id, 0});
+            return true;
+        }
+        // BOX_LOAD, CHANNEL_PACK, CHANNEL_UNPACK, CHANNEL_DISCARD
+        if (targs.size() < 2u) { out = {}; return true; }
+        uint32_t tid = (targs[0].tag == CBPIR_XTAG_TYPE) ? targs[0].payload : ins.type_id;
+        PirVal val{};
+        if (!eval_val(fctx, targs[1].payload, val, err)) return false;
+        PirTypeLayout tl{};
+        if (!types_.get_layout(tid, tl, err)) return false;
+        llvm::Type* ty = types_.get_type(tid, err);
+        const bool boxed = (ins.opcode == CBPIR_OP_BOX_OP && ins.op2 == CBPIR_BOX_LOAD) || tl.size > 8u;
+        if (ins.opcode == CBPIR_OP_CHANNEL_OP && ins.op2 == CBPIR_CHAN_PACK) {
+            if (boxed) {
+                llvm::Value* p = create_coerced_call(malloc_fn, {llvm::ConstantInt::get(types_.word_type(), std::max<uint64_t>(1u, tl.size))});
+                if (!p->getType()->isPointerTy()) p = builder_.CreateIntToPtr(p, types_.ptr_type());
+                builder_.CreateAlignedStore(val.v, p, llvm::Align(1));
+                record_ssa({builder_.CreatePtrToInt(p, i64_ty), ins.type_id, 0});
+            } else if (val.v->getType()->isPointerTy()) {
+                record_ssa({builder_.CreatePtrToInt(val.v, i64_ty), ins.type_id, 0});
+            } else if (val.v->getType()->isIntegerTy()) {
+                record_ssa({builder_.CreateZExtOrTrunc(val.v, i64_ty), ins.type_id, 0});
+            } else {
+                auto* s = create_entry_alloca(fctx, i64_ty, 8, "chan.pack");
+                builder_.CreateAlignedStore(llvm::ConstantInt::get(i64_ty, 0), s, llvm::Align(8));
+                builder_.CreateAlignedStore(val.v, s, llvm::Align(1));
+                record_ssa({builder_.CreateAlignedLoad(i64_ty, s, llvm::Align(8)), ins.type_id, 0});
+            }
+            return true;
+        }
+        if (boxed) {
+            llvm::Value* p = val.v->getType()->isPointerTy() ? val.v : builder_.CreateIntToPtr(val.v, types_.ptr_type());
+            if (ins.opcode == CBPIR_OP_CHANNEL_OP && ins.op2 == CBPIR_CHAN_DISCARD) {
+                create_coerced_call(free_fn, {p});
+                out = {};
+                return true;
+            }
+            auto* loaded = builder_.CreateAlignedLoad(ty, p, llvm::Align(1));
+            if (ins.opcode == CBPIR_OP_CHANNEL_OP && ins.op2 == CBPIR_CHAN_UNPACK) {
+                create_coerced_call(free_fn, {p});
+            }
+            record_ssa({loaded, tid, 0});
+            return true;
+        }
+        if (ins.opcode == CBPIR_OP_CHANNEL_OP && ins.op2 == CBPIR_CHAN_DISCARD) {
+            out = {};
+            return true;
+        }
+        if (ty->isPointerTy()) {
+            record_ssa({builder_.CreateIntToPtr(val.v, types_.ptr_type()), tid, 0});
+        } else if (ty->isIntegerTy()) {
+            record_ssa({builder_.CreateTruncOrBitCast(val.v, ty), tid, 0});
+        } else {
+            auto* s = create_entry_alloca(fctx, i64_ty, 8, "chan.unpack");
+            builder_.CreateAlignedStore(val.v, s, llvm::Align(8));
+            record_ssa({builder_.CreateAlignedLoad(ty, s, llvm::Align(1)), tid, 0});
+        }
+        return true;
+    }
+
+    case CBPIR_OP_SELECT_WAIT: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+        auto* cursor_gv = new llvm::GlobalVariable(
+            mod_, i64_ty, false, llvm::GlobalValue::PrivateLinkage,
+            llvm::ConstantInt::get(i64_ty, 0),
+            ".pir.select." + std::to_string(select_cursor_seq_++));
+        cursor_gv->setAlignment(llvm::Align(8));
+        PirVal sel{};
+        if (!targs.empty() && !eval_val(fctx, targs[0].payload, sel, err)) return false;
+        auto* fn = get_runtime_fn("keel_abi_select_wait_fair", i64_ty, {i64_ty, types_.ptr_type()});
+        record_ssa({create_coerced_call(fn, {sel.v ? sel.v : llvm::ConstantInt::get(i64_ty, 0), cursor_gv}),
+                    ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_SPAWN_CLOSURE: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+        llvm::SmallVector<llvm::Value*, 4> vals;
+        for (const auto& a : targs) {
+            if (a.tag == CBPIR_XTAG_VALUE) {
+                PirVal v{};
+                if (!eval_val(fctx, a.payload, v, err)) return false;
+                vals.push_back(v.v);
+            } else if (a.tag == CBPIR_XTAG_SYM) {
+                std::string_view s = view_.sym_str(a.payload);
+                llvm::Function* f = mod_.getFunction(llvm::StringRef(s.data(), s.size()));
+                if (!f) f = mod_.getFunction("keel_fn_" + std::string(s));
+                vals.push_back(f ? static_cast<llvm::Value*>(f)
+                                 : llvm::ConstantPointerNull::get(types_.ptr_type()));
+            }
+        }
+        const bool scoped = (ins.flags & CBPIR_IF_SCOPED) != 0u;
+        const char* sym = scoped ? "keel_vscope_spawn" : "keel_vthread_spawn_native";
+        auto* fn = get_runtime_fn(sym, i64_ty, {i64_ty, types_.ptr_type(), types_.ptr_type()});
+        llvm::Value* a0 = vals.size() > 0u ? vals[0] : llvm::ConstantInt::get(i64_ty, 0);
+        llvm::Value* a1 = vals.size() > 1u ? vals[1] : llvm::ConstantPointerNull::get(types_.ptr_type());
+        llvm::Value* a2 = vals.size() > 2u ? vals[2] : llvm::ConstantPointerNull::get(types_.ptr_type());
+        if (!a0->getType()->isIntegerTy(64)) a0 = builder_.CreatePtrToInt(a0, i64_ty);
+        if (!a1->getType()->isPointerTy()) a1 = builder_.CreateIntToPtr(a1, types_.ptr_type());
+        if (!a2->getType()->isPointerTy()) a2 = builder_.CreateIntToPtr(a2, types_.ptr_type());
+        record_ssa({create_coerced_call(fn, {a0, a1, a2}), ins.type_id, 0});
+        return true;
+    }
+
+    case CBPIR_OP_WITH_MEM:
+    case CBPIR_OP_WITH_CTX:
+    case CBPIR_OP_WITH_EXPR:
+    case CBPIR_OP_MEM_OP: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+
+        auto push_ctx_args = [&](const std::vector<TaggedArg>& args) -> bool {
+            uint64_t cid = 0u;
+            uint32_t val_id = CBPIR_NONE;
+            for (const auto& ca : args) {
+                if (ca.tag == CBPIR_XTAG_SYM) {
+                    std::string_view alias = view_.sym_str(ca.payload);
+                    auto it = ctx_slot_ids_.find(std::string(alias));
+                    if (it != ctx_slot_ids_.end()) {
+                        cid = it->second;
+                    } else if (starts_with(alias, "$ctx.")) {
+                        for (char c : alias.substr(5)) {
+                            if (c >= '0' && c <= '9') cid = cid * 10u + static_cast<uint64_t>(c - '0');
+                        }
+                    } else if (!alias.empty() && alias[0] >= '0' && alias[0] <= '9') {
+                        for (char c : alias) {
+                            if (c >= '0' && c <= '9') cid = cid * 10u + static_cast<uint64_t>(c - '0');
+                        }
+                    }
+                } else if (ca.tag == CBPIR_XTAG_CONST && ca.payload < view_.const_count) {
+                    cid = view_.consts[ca.payload].bits_or_off;
+                } else if (ca.tag == CBPIR_XTAG_VALUE) {
+                    val_id = ca.payload;
+                }
+            }
+            if (val_id == CBPIR_NONE) return true;
+            PirVal cv{};
+            if (!eval_val(fctx, val_id, cv, err)) return false;
+            PirPlace vslot = alloc_local(fctx, cv.type_id, err, "ctx.val");
+            if (!vslot.ptr) return false;
+            builder_.CreateAlignedStore(cv.v, vslot.ptr, llvm::Align(vslot.align));
+            auto* pty = types_.ptr_type();
+            auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
+            auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+            auto* frame_ty = llvm::StructType::get(ctx_, {pty, pty}, false);
+            auto* cleanup_ty = llvm::StructType::get(ctx_, {pty, pty, pty, i32_ty, i32_ty}, false);
+            auto* entry_ty = llvm::StructType::get(ctx_, {i64_ty, pty}, false);
+            auto* frame = create_entry_alloca(fctx, frame_ty, 8, "ctx.frame");
+            auto* cleanup = create_entry_alloca(fctx, cleanup_ty, 8, "ctx.cleanup");
+            auto* entry = create_entry_alloca(fctx, entry_ty, 8, "ctx.entry");
+            llvm::Value* ev = llvm::Constant::getNullValue(entry_ty);
+            ev = builder_.CreateInsertValue(ev, llvm::ConstantInt::get(i64_ty, cid), {0u});
+            ev = builder_.CreateInsertValue(ev, vslot.ptr, {1u});
+            builder_.CreateAlignedStore(ev, entry, llvm::Align(8));
+            auto* push_fn = get_runtime_fn("keel_evidence_ctx_push", llvm::Type::getVoidTy(ctx_),
+                                           {pty, pty, pty});
+            builder_.CreateCall(push_fn, {frame, cleanup, entry});
+            fctx.cleanups.push_back({CBPIR_NONE, 0, PirCleanupEntry::Kind::CtxPop, frame, cleanup});
+            return true;
+        };
+
+        if (ins.opcode == CBPIR_OP_MEM_OP) {
+            if (ins.op2 == CBPIR_MEM_POP) {
+                auto* fn = get_runtime_fn("keel_mem_pop", llvm::Type::getVoidTy(ctx_), {});
+                builder_.CreateCall(fn, {});
+            } else if (ins.op2 == CBPIR_MEM_CTX_PUSH) {
+                if (!push_ctx_args(targs)) return false;
+            } else if (ins.op2 == CBPIR_MEM_CTX_POP) {
+                // Popped via CtxPop cleanup entry.
+            } else if (!targs.empty() && targs[0].tag == CBPIR_XTAG_VALUE) {
+                PirVal mv{};
+                if (!eval_val(fctx, targs[0].payload, mv, err)) return false;
+                auto* fn = get_runtime_fn("keel_mem_push", llvm::Type::getVoidTy(ctx_), {types_.ptr_type()});
+                llvm::Value* p = mv.v->getType()->isPointerTy() ? mv.v : builder_.CreateIntToPtr(mv.v, types_.ptr_type());
+                builder_.CreateCall(fn, {p});
+            }
+            out = {};
+            return true;
+        }
+        const size_t base_cleanups = fctx.cleanups.size();
+        uint32_t body_blk = CBPIR_NONE;
+        if (ins.opcode == CBPIR_OP_WITH_CTX) {
+            if (!push_ctx_args(targs)) return false;
+        }
+        for (const auto& a : targs) {
+            if (a.tag == CBPIR_XTAG_BLOCK) {
+                body_blk = a.payload;
+            } else if (ins.opcode == CBPIR_OP_WITH_MEM && a.tag == CBPIR_XTAG_VALUE) {
+                PirVal mv{};
+                if (!eval_val(fctx, a.payload, mv, err)) return false;
+                llvm::Value* p = mv.v->getType()->isPointerTy() ? mv.v : builder_.CreateIntToPtr(mv.v, types_.ptr_type());
+                auto* push_fn = get_runtime_fn("keel_mem_push", llvm::Type::getVoidTy(ctx_), {types_.ptr_type()});
+                builder_.CreateCall(push_fn, {p});
+                fctx.cleanups.push_back({CBPIR_NONE, 0, PirCleanupEntry::Kind::MemPop, nullptr, nullptr});
+            } else if (ins.opcode == CBPIR_OP_WITH_EXPR && a.tag == CBPIR_XTAG_VALUE &&
+                       a.payload < fctx.pod->insts_len) {
+                const auto& sub = view_.insts[fctx.pod->insts_start + a.payload];
+                if (sub.opcode == CBPIR_OP_MEM_OP) {
+                    std::vector<TaggedArg> sub_args;
+                    if (!parse_tagged_args(sub.op0, sub.op1, sub_args, err)) return false;
+                    if (sub.op2 == CBPIR_MEM_PUSH && !sub_args.empty() && sub_args[0].tag == CBPIR_XTAG_VALUE) {
+                        PirVal mv{};
+                        if (!eval_val(fctx, sub_args[0].payload, mv, err)) return false;
+                        llvm::Value* p = mv.v->getType()->isPointerTy() ? mv.v : builder_.CreateIntToPtr(mv.v, types_.ptr_type());
+                        auto* push_fn = get_runtime_fn("keel_mem_push", llvm::Type::getVoidTy(ctx_), {types_.ptr_type()});
+                        builder_.CreateCall(push_fn, {p});
+                        fctx.cleanups.push_back({CBPIR_NONE, 0, PirCleanupEntry::Kind::MemPop, nullptr, nullptr});
+                    } else if (sub.op2 == CBPIR_MEM_CTX_PUSH) {
+                        if (!push_ctx_args(sub_args)) return false;
+                    }
+                }
+            }
+        }
+        PirVal res{};
+        const bool has_res = (ins.opcode == CBPIR_OP_WITH_EXPR) && !types_.is_void(ins.type_id);
+        if (body_blk != CBPIR_NONE) {
+            if (!lower_structured_block(fctx, body_blk, has_res ? &res : nullptr, err)) return false;
+        }
+        if (!emit_cleanups_to(fctx, base_cleanups, err)) return false;
+        fctx.cleanups.resize(base_cleanups);
+        record_ssa(res);
+        return true;
+    }
+
+    case CBPIR_OP_FMT_SPEC: {
+        std::vector<TaggedArg> targs;
+        if (!parse_tagged_args(ins.op0, ins.op1, targs, err)) return false;
+        auto* i8_ty = llvm::Type::getInt8Ty(ctx_);
+        auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
+        auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
+        auto* f64_ty = llvm::Type::getDoubleTy(ctx_);
+        auto* void_ty = llvm::Type::getVoidTy(ctx_);
+        auto* ptr_ty = types_.ptr_type();
+        auto* word_ty = types_.word_type();
+        auto* buf_new = get_runtime_fn("keel_buf_new", i64_ty, {});
+        auto* buf_as_str = get_runtime_fn("keel_buf_as_str", ptr_ty, {i64_ty});
+        auto* buf_len = get_runtime_fn("keel_buf_byte_len", word_ty, {i64_ty});
+        auto* buf_span = get_runtime_fn("keel_buf_push_span", void_ty, {i64_ty, ptr_ty, word_ty});
+        auto* buf_byte = get_runtime_fn("keel_buf_push_byte", void_ty, {i64_ty, i64_ty});
+        auto* str_copy = get_runtime_fn("keel_str_value_copy", void_ty, {ptr_ty, ptr_ty, word_ty, i32_ty});
+        auto* strlen_fn = get_runtime_fn("strlen", word_ty, {ptr_ty});
+        auto* buf = create_coerced_call(buf_new, {});
+
+        const size_t base_cleanups = fctx.cleanups.size();
+        fctx.cleanups.push_back({CBPIR_NONE, 0, PirCleanupEntry::Kind::BufFree, buf, nullptr});
+
+        auto push_cstr = [&](llvm::Value* cptr) {
+            llvm::Value* clen = create_coerced_call(strlen_fn, {cptr});
+            create_coerced_call(buf_span, {buf, cptr, clen});
+        };
+
+        size_t ti = 0u;
+        while (ti < targs.size()) {
+            // 1. Static literal piece
+            if (targs[ti].tag == CBPIR_XTAG_CONST && targs[ti].payload < view_.const_count) {
+                const auto& c = view_.consts[targs[ti].payload];
+                if (c.bits_or_off + c.len_or_hi <= view_.strtab_len && c.len_or_hi > 0u) {
+                    std::string_view piece(view_.strtab + c.bits_or_off, c.len_or_hi);
+                    auto* gv = get_c_string_global(piece);
+                    create_coerced_call(buf_span, {buf, gv, llvm::ConstantInt::get(word_ty, piece.size())});
+                }
+            }
+            ti += 1u;
+            if (ti + 1u >= targs.size()) break;
+
+            // 2. Spec + Value pair
+            std::string spec;
+            if (targs[ti].tag == CBPIR_XTAG_SYM) {
+                spec = std::string(view_.sym_str(targs[ti].payload));
+            } else if (targs[ti].tag == CBPIR_XTAG_CONST && targs[ti].payload < view_.const_count) {
+                const auto& sc = view_.consts[targs[ti].payload];
+                if (sc.bits_or_off + sc.len_or_hi <= view_.strtab_len) {
+                    spec = std::string(view_.strtab + sc.bits_or_off, sc.len_or_hi);
+                }
+            }
+            if (spec == "-") spec.clear();
+            PirVal item{};
+            if (!eval_val(fctx, targs[ti + 1u].payload, item, err)) return false;
+            if (is_block_terminated()) {
+                fctx.cleanups.resize(base_cleanups);
+                out = {};
+                return true;
+            }
+            ti += 2u;
+
+            if (!item.v) continue;
+            const auto* it_raw = types_.raw_type(item.type_id);
+            if (types_.is_text(item.type_id)) {
+                llvm::Value* data = nullptr;
+                if (!emit_string_view(fctx, item, data, err)) return false;
+                PirVal ilen{};
+                if (!emit_slice_len(fctx, item, ilen, err)) return false;
+                if (spec == "?") {
+                    create_coerced_call(buf_byte, {buf, llvm::ConstantInt::get(i64_ty, 34)});
+                    create_coerced_call(buf_span, {buf, data, ilen.v});
+                    create_coerced_call(buf_byte, {buf, llvm::ConstantInt::get(i64_ty, 34)});
+                } else {
+                    create_coerced_call(buf_span, {buf, data, ilen.v});
+                }
+            } else if (item.v->getType()->isIntegerTy(1)) {
+                auto* yes = get_c_string_global("true");
+                auto* no = get_c_string_global("false");
+                auto* p = builder_.CreateSelect(item.v, yes, no);
+                auto* l = builder_.CreateSelect(item.v, llvm::ConstantInt::get(word_ty, 4),
+                                                llvm::ConstantInt::get(word_ty, 5));
+                create_coerced_call(buf_span, {buf, p, l});
+            } else if (it_raw && it_raw->kind == CBPIR_TY_CHAR) {
+                llvm::Value* ch = item.v;
+                if (ch->getType() != i32_ty) ch = builder_.CreateZExtOrTrunc(ch, i32_ty);
+                if (spec == "?") create_coerced_call(buf_byte, {buf, llvm::ConstantInt::get(i64_ty, 39)});
+                auto* done_bb = llvm::BasicBlock::Create(ctx_, "fmt.ch.done." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                const uint32_t limits[3] = {127u, 2047u, 65535u};
+                const uint32_t prefixes[4] = {0u, 192u, 224u, 240u};
+                for (unsigned n = 0; n < 4; ++n) {
+                    auto* b_bb = llvm::BasicBlock::Create(ctx_, "fmt.ch.b." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                    llvm::BasicBlock* nxt_bb = nullptr;
+                    if (n < 3u) {
+                        nxt_bb = llvm::BasicBlock::Create(ctx_, "fmt.ch.n." + std::to_string(fctx.tmp_counter++), fctx.fn);
+                        builder_.CreateCondBr(builder_.CreateICmpULE(ch, llvm::ConstantInt::get(i32_ty, limits[n])), b_bb, nxt_bb);
+                    } else {
+                        builder_.CreateBr(b_bb);
+                    }
+                    builder_.SetInsertPoint(b_bb);
+                    llvm::Value* first = builder_.CreateLShr(ch, llvm::ConstantInt::get(i32_ty, n * 6u));
+                    first = builder_.CreateOr(first, llvm::ConstantInt::get(i32_ty, prefixes[n]));
+                    create_coerced_call(buf_byte, {buf, builder_.CreateZExt(first, i64_ty)});
+                    for (unsigned k = n; k > 0u; --k) {
+                        llvm::Value* sh = builder_.CreateLShr(ch, llvm::ConstantInt::get(i32_ty, (k - 1u) * 6u));
+                        llvm::Value* ck = builder_.CreateOr(builder_.CreateAnd(sh, llvm::ConstantInt::get(i32_ty, 63u)),
+                                                            llvm::ConstantInt::get(i32_ty, 128u));
+                        create_coerced_call(buf_byte, {buf, builder_.CreateZExt(ck, i64_ty)});
+                    }
+                    builder_.CreateBr(done_bb);
+                    if (nxt_bb) builder_.SetInsertPoint(nxt_bb);
+                }
+                builder_.SetInsertPoint(done_bb);
+                if (spec == "?") create_coerced_call(buf_byte, {buf, llvm::ConstantInt::get(i64_ty, 39)});
+            } else {
+                const bool is_fp = types_.is_float(item.type_id) || item.v->getType()->isFloatingPointTy();
+                const bool is_signed = !is_fp && !types_.is_unsigned(item.type_id) && spec != "x" && spec != "X";
+                llvm::Value* arg = item.v;
+                if (is_fp) {
+                    if (arg->getType() != f64_ty) arg = builder_.CreateFPExt(arg, f64_ty);
+                } else if (arg->getType()->isPointerTy()) {
+                    arg = builder_.CreatePtrToInt(arg, i64_ty);
+                } else if (arg->getType() != i64_ty) {
+                    arg = is_signed ? builder_.CreateSExtOrTrunc(arg, i64_ty)
+                                    : builder_.CreateZExtOrTrunc(arg, i64_ty);
+                }
+                if (config_.is_wasm && !is_fp && is_signed) {
+                    auto* push_i64 = get_runtime_fn("keel_buf_push_i64", void_ty, {i64_ty, i64_ty});
+                    create_coerced_call(push_i64, {buf, arg});
+                } else {
+                    const bool has_prec = !spec.empty() && spec[0] == '.';
+                    std::string fmt;
+                    if (is_fp) fmt = has_prec ? ("%" + spec) : "%.17g";
+                    else if (spec == "x") fmt = "%llx";
+                    else if (spec == "X") fmt = "%llX";
+                    else if (is_signed) fmt = "%lld";
+                    else fmt = "%llu";
+                    auto* temp = create_entry_alloca(fctx, llvm::ArrayType::get(i8_ty, 384), 1, "fmt.tmp");
+                    const char* fname = config_.is_wasm ? "snprintf" : "keel_format_snprintf";
+                    auto* snp = get_runtime_fn(fname, i32_ty, {ptr_ty, word_ty, ptr_ty}, /*is_vararg=*/true);
+                    auto* fmt_gv = get_c_string_global(fmt);
+                    builder_.CreateCall(snp->getFunctionType(), snp,
+                                        {temp, llvm::ConstantInt::get(word_ty, 384), fmt_gv, arg});
+                    llvm::Value* text_ptr = temp;
+                    if (is_fp) {
+                        if (!has_prec) {
+                            auto* bits = builder_.CreateBitCast(arg, i64_ty);
+                            auto* negz = builder_.CreateICmpEQ(
+                                bits, llvm::ConstantInt::get(i64_ty, static_cast<uint64_t>(1ULL << 63)));
+                            text_ptr = builder_.CreateSelect(negz, get_c_string_global("-0.0"), text_ptr);
+                        }
+                        auto* is_nan = builder_.CreateFCmpUNO(arg, arg);
+                        text_ptr = builder_.CreateSelect(is_nan, get_c_string_global("nan"), text_ptr);
+                    }
+                    push_cstr(text_ptr);
+                }
+            }
+        }
+
+        llvm::Value* txt = create_coerced_call(buf_as_str, {buf});
+        if (!txt->getType()->isPointerTy()) txt = builder_.CreateIntToPtr(txt, ptr_ty);
+        llvm::Value* len = create_coerced_call(buf_len, {buf});
+        if (len->getType() != word_ty) len = builder_.CreateZExtOrTrunc(len, word_ty);
+        PirPlace out_slot = alloc_local(fctx, ins.type_id, err, "fmt.out");
+        create_coerced_call(str_copy, {out_slot.ptr, txt, len, llvm::ConstantInt::get(i32_ty, 0)});
+        if (!emit_cleanups_to(fctx, base_cleanups, err)) return false;
+        fctx.cleanups.resize(base_cleanups);
+        record_ssa({builder_.CreateAlignedLoad(types_.text_type(), out_slot.ptr, llvm::Align(out_slot.align)),
+                    ins.type_id, 0});
+        return true;
+    }
+
+
+    default:
+        handled = false;
+        return true;
+    }
+}
+
+} // namespace keel::pir

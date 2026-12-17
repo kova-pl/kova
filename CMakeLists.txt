@@ -1281,6 +1281,10 @@ else()
     target_sources(keel_llvm_bridge PRIVATE
         compiler/backend/llvm/bridge/pir_types.cpp
         compiler/backend/llvm/bridge/pir_lower.cpp
+        compiler/backend/llvm/bridge/pir_lower_expr.cpp
+        compiler/backend/llvm/bridge/pir_lower_agg.cpp
+        compiler/backend/llvm/bridge/pir_lower_control.cpp
+        compiler/backend/llvm/bridge/pir_lower_rt.cpp
         compiler/backend/llvm/bridge/pir_stackless.cpp
         compiler/backend/llvm/bridge/pir_dwarf.cpp
     )
