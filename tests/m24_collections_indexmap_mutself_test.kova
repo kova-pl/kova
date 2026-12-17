@@ -1,0 +1,308 @@
+package main
+
+import std.collections.{
+    BitSet,
+    BoundedVec,
+    CapacityRejected,
+    CollectionErrorKind,
+    Deque,
+    HashMap,
+    HashSet,
+    IndexMap,
+    IndexSet,
+    MapEntryView,
+    PriorityQueue,
+    ReplaceRejected,
+    SlotMap,
+    Vec,
+}
+import std.mem
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+@unique
+struct OwnedToken {
+    id: i64,
+    label: String,
+    drops: usize,
+}
+
+impl Drop for OwnedToken {
+    @no_alloc
+    @no_suspend
+    fn drop(move self) -> void {
+        unsafe {
+            let slot = ptr.from_addr[*mut i64](self.drops)
+            *slot = *slot + 1
+        }
+    }
+}
+
+fn build_index_map_checked() -> Result[IndexMap[String, i64], CollectionErrorKind] {
+    let mut map = IndexMap[String, i64].try_with_capacity(6)?
+    map.try_reserve(2)?
+    let _ = map.insert("alpha", 10)
+    let _ = map.insert("beta", 20)
+    let _ = map.insert("gamma", 30)
+    let _ = map.insert("delta", 40)
+    return Ok(move map)
+}
+
+fn test_index_map_top_level() -> Result[void, CollectionErrorKind] {
+    let mut map = build_index_map_checked()?
+    assert_eq(map.len(), 4)
+    assert(!map.is_empty())
+    assert(map.contains("beta"))
+    assert(!map.contains("omega"))
+
+    // Deterministic insertion order via index_of, get_index, keys, values, and for-loop
+    assert_eq(map.index_of("alpha") ?? { -1 }, 0)
+    assert_eq(map.index_of("beta") ?? { -1 }, 1)
+    assert_eq(map.index_of("gamma") ?? { -1 }, 2)
+    assert_eq(map.index_of("delta") ?? { -1 }, 3)
+
+    let Some(e2) = map.get_index(2) else { assert_msg(false, "missing index 2"); return Ok(void) }
+    assert_msg(e2.key == "gamma" && e2.value == 30, "get_index(2) matches gamma=30")
+    assert(map.get_index(-1).is_none())
+    assert(map.get_index(4).is_none())
+
+    // get_mut mutates in place without changing insertion order
+    if let Some(mut slot) = map.get_mut("beta") {
+        slot[0] = 25
+    } else {
+        assert_msg(false, "missing beta in get_mut")
+    }
+    let Some(beta_view) = map.get("beta") else { assert_msg(false, "missing beta"); return Ok(void) }
+    assert_eq(beta_view[0], 25)
+
+    // keys() and values() preserve insertion order
+    let ks = map.keys()
+    let vs = map.values()
+    assert_eq(ks.len(), 4)
+    assert_eq(vs.len(), 4)
+    assert_msg(ks.index_get(0) == "alpha" && ks.index_get(1) == "beta" && ks.index_get(2) == "gamma" && ks.index_get(3) == "delta", "keys insertion order")
+    assert_msg(vs.index_get(0) == 10 && vs.index_get(1) == 25 && vs.index_get(2) == 30 && vs.index_get(3) == 40, "values insertion order")
+
+    // shift_remove preserves relative order of remaining entries
+    assert_eq(map.shift_remove("beta") ?? { -1 }, 25)
+    assert_eq(map.len(), 3)
+    assert_eq(map.index_of("alpha") ?? { -1 }, 0)
+    assert_eq(map.index_of("gamma") ?? { -1 }, 1)
+    assert_eq(map.index_of("delta") ?? { -1 }, 2)
+
+    // pop removes and returns the last live entry (even with prior holes)
+    let Some(popped) = map.pop() else { assert_msg(false, "pop failed"); return Ok(void) }
+    assert_msg(popped.key == "delta" && popped.value == 40, "pop returned delta=40")
+    assert_eq(map.len(), 2)
+    assert(!map.contains("delta"))
+
+    // Re-insert and exercise swap_remove
+    let _ = map.insert("epsilon", 50)
+    let _ = map.insert("zeta", 60)
+    // Order: alpha(10), gamma(30), epsilon(50), zeta(60)
+    assert_eq(map.swap_remove("gamma") ?? { -1 }, 30)
+    // Order: alpha(10), zeta(60), epsilon(50)
+    assert_eq(map.len(), 3)
+    let Some(swapped_slot) = map.get_index(1) else { assert_msg(false, "missing index 1"); return Ok(void) }
+    assert_msg(swapped_slot.key == "zeta" && swapped_slot.value == 60, "swap_remove moved last into vacated slot")
+
+    // Deterministic iteration over live entries via iter_len / iter_get
+    let mut sum = 0
+    for i in 0..map.iter_len() {
+        sum += map.iter_get(i).value
+    }
+    assert_eq(sum, 120)
+
+    // sort_by reorders deterministically and keeps key lookup coherent
+    map.sort_by(|a: MapEntryView[String, i64], b: MapEntryView[String, i64]| -> bool {
+        return a.value < b.value
+    })
+    let Some(first) = map.get_index(0) else { assert_msg(false, "missing 0"); return Ok(void) }
+    let Some(second) = map.get_index(1) else { assert_msg(false, "missing 1"); return Ok(void) }
+    let Some(third) = map.get_index(2) else { assert_msg(false, "missing 2"); return Ok(void) }
+    assert_msg(first.key == "alpha" && second.key == "epsilon" && third.key == "zeta", "sort_by ascending value")
+
+    // Pop all remaining entries down to empty
+    let _ = map.pop()
+    let _ = map.pop()
+    let _ = map.pop()
+    assert(map.is_empty())
+    assert(map.pop().is_none())
+
+    // Move-only @unique values in IndexMap (Drop + pop + shift_remove exact drop count & zero leaks)
+    let drops: []mut i64 = [0]
+    let drop_addr = builtin.addr(drops.as_ptr())
+    {
+        let mut owned = IndexMap[i64, OwnedToken].with_capacity(4)
+        let _ = owned.insert(1, OwnedToken { id: 1, label: "one", drops: drop_addr })
+        let _ = owned.insert(2, OwnedToken { id: 2, label: "two", drops: drop_addr })
+        let _ = owned.insert(3, OwnedToken { id: 3, label: "three", drops: drop_addr })
+        {
+            let Some(move last_tok) = owned.pop() else { assert_msg(false, "owned pop failed"); return Ok(void) }
+            assert_msg(last_tok.key == 3 && last_tok.value.id == 3 && last_tok.value.label == "three", "owned pop")
+        }
+        assert_eq(drops[0], 1)
+        {
+            let Some(move mid_tok) = owned.shift_remove(1) else { assert_msg(false, "owned shift_remove failed"); return Ok(void) }
+            assert_eq(mid_tok.id, 1)
+        }
+        assert_eq(drops[0], 2)
+        assert_eq(owned.len(), 1)
+    }
+    assert_eq(drops[0], 3)
+    return Ok(void)
+}
+
+fn test_index_set_top_level() -> Result[void, CollectionErrorKind] {
+    let mut set = IndexSet[String].try_with_capacity(4)?
+    assert(set.insert("first"))
+    assert(set.insert("second"))
+    assert(set.insert("third"))
+    assert(!set.insert("second"))
+    assert_eq(set.len(), 3)
+
+    // insert_or_return hands back duplicate
+    let dup = set.insert_or_return("first")
+    assert_msg(dup.is_some(), "duplicate returned")
+
+    assert_eq(set.index_of("first") ?? { -1 }, 0)
+    assert_eq(set.index_of("second") ?? { -1 }, 1)
+    assert_eq(set.index_of("third") ?? { -1 }, 2)
+    assert_msg((set.get_index(1) ?? { "" }) == "second", "get_index(1)")
+
+    let ks = set.keys()
+    assert_eq(ks.len(), 3)
+    assert_msg(ks.index_get(0) == "first" && ks.index_get(1) == "second" && ks.index_get(2) == "third", "set keys order")
+
+    // pop returns last inserted key
+    assert_msg((set.pop() ?? { "" }) == "third", "set pop")
+    assert_eq(set.len(), 2)
+    assert(!set.contains("third"))
+
+    assert(set.insert("fourth"))
+    assert(set.insert("fifth"))
+    // Order: first, second, fourth, fifth
+    assert(set.shift_remove("second"))
+    // Order: first, fourth, fifth
+    assert_eq(set.index_of("fourth") ?? { -1 }, 1)
+    assert(set.swap_remove("first"))
+    // Order: fifth, fourth
+    assert_msg((set.get_index(0) ?? { "" }) == "fifth", "swap_remove moved fifth to 0")
+    assert_msg((set.get_index(1) ?? { "" }) == "fourth", "fourth stays at 1")
+
+    let mut count = 0
+    for i in 0..set.iter_len() {
+        let item = set.iter_get(i)
+        assert_msg(item == "fifth" || item == "fourth", "iterating set")
+        count += 1
+    }
+    assert_eq(count, 2)
+
+    set.clear()
+    assert(set.is_empty())
+    assert(set.pop().is_none())
+    return Ok(void)
+}
+
+fn test_bounded_vec_mut_self() -> void {
+    let mut bv = BoundedVec[i64].with_capacity(2)
+    defer bv.destroy()
+
+    assert(bv.is_empty())
+    assert_eq(bv.capacity(), 2)
+    assert_eq(bv.remaining(), 2)
+
+    assert(bv.push(10).is_ok())
+    assert(bv.push_reserved(20).is_ok())
+    assert(bv.is_full())
+    assert_eq(bv.remaining(), 0)
+
+    // Overflow returns unconsumed value without reallocating
+    let overflow: Result[void, CapacityRejected[i64]] = bv.push(30)
+    match overflow {
+        Ok(_) => assert_msg(false, "expected overflow"),
+        Err(rej) => assert_eq(rej.value, 30),
+    }
+    assert(!bv.try_push(40))
+
+    // In-place replace and out-of-range rejection
+    match bv.replace(1, 25) {
+        Ok(old) => assert_eq(old, 20),
+        Err(_) => assert_msg(false, "expected replace ok"),
+    }
+    let bad_rep: Result[i64, ReplaceRejected[i64]] = bv.replace(9, 99)
+    match bad_rep {
+        Ok(_) => assert_msg(false, "expected replace err"),
+        Err(rej) => assert_eq(rej.value, 99),
+    }
+
+    assert_eq(bv.get(0) ?? { -1 }, 10)
+    assert_eq(bv.get(1) ?? { -1 }, 25)
+    assert_eq(bv.pop() ?? { -1 }, 25)
+    assert_eq(bv.len(), 1)
+    assert(bv.try_push(35))
+    assert_eq(bv.get(1) ?? { -1 }, 35)
+
+    bv.clear()
+    assert(bv.is_empty())
+    assert(bv.pop().is_none())
+}
+
+fn test_other_mut_self_collections() -> Result[void, CollectionErrorKind] {
+    let mut vec = Vec[i64].with_capacity(2)
+    vec.push(1)
+    vec.push(2)
+    assert_eq(vec.pop() ?? { -1 }, 2)
+
+    let mut deq = Deque[i64].with_capacity(2)
+    deq.push_back(10)
+    deq.push_front(5)
+    assert_eq(deq.pop_front() ?? { -1 }, 5)
+
+    let mut pq = PriorityQueue[i64].with_capacity(2)
+    pq.push(2, 200)
+    pq.push(1, 100)
+    let Some(top) = pq.pop() else { assert_msg(false, "pq empty"); return Ok(void) }
+    assert_eq(top.value, 100)
+
+    let mut sm = SlotMap[i64].with_capacity(2)
+    let k = sm.insert(42)
+    assert_eq(sm.remove(k) ?? { -1 }, 42)
+
+    let mut bs = BitSet.new(16)
+    let inserted = bs.insert(3)?
+    assert(inserted)
+    assert(bs.contains(3))
+    let removed = bs.remove(3)?
+    assert(removed)
+    bs.clear()
+
+    let mut hm = HashMap[String, i64].new()
+    let _ = hm.insert("k", 7)
+    assert_eq(hm.remove("k") ?? { -1 }, 7)
+
+    let mut hs = HashSet[i64].new()
+    assert(hs.insert(99))
+    assert(hs.remove(99))
+
+    return Ok(void)
+}
+
+fn run_all() -> Result[void, CollectionErrorKind] {
+    test_index_map_top_level()?
+    test_index_set_top_level()?
+    test_bounded_vec_mut_self()
+    test_other_mut_self_collections()?
+    return Ok(void)
+}
+
+fn main() -> void {
+    let handles_before = unsafe { keel_rt_audit_live_handles() }
+    match run_all() {
+        Ok(_) => {
+            assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
+            println("m24_collections_indexmap_mutself_test PASS")
+        },
+        Err(_) => assert_msg(false, "unexpected CollectionErrorKind"),
+    }
+}

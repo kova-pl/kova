@@ -46,7 +46,7 @@ class CharterTests(unittest.TestCase):
             "Vec": ("vec", "try_push", "CapacityRejected[T]"),
             "Bytes": ("bytes", "push_byte", "BytesErr"),
             "HashMap": ("map", "insert_reserved", "CapacityRejected[MapEntryView[K, V]]"),
-            "IndexMap": ("inline_vec/index_map", "insert_reserved", "CapacityRejected[MapEntryView[K, V]]"),
+            "IndexMap": ("index_map", "insert_reserved", "CapacityRejected[MapEntryView[K, V]]"),
             "Deque": ("deque_heap", "push_back_reserved", "CapacityRejected[T]"),
             "SlotMap": ("slotmap", "insert_reserved", "CapacityRejected[T]"),
             "PriorityQueue": ("priority", "push_reserved", "CapacityRejected[PriorityItem[T]]"),
