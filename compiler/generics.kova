@@ -1659,3 +1659,374 @@ fn metadata_patterns_overlap(decl_scope: DeclScope, eval_scope: EvalScope, left:
     let second: i64 = metadata_pattern(decl_scope, eval_scope, right, -2, 0)
     return unify_impl_patterns(decl_scope, ivec_new(), first, second)
 }
+
+// ── Selective Debug (--opt=0) Polymorphic / Witness Lowering ──────────────────
+// Active only on Debug (--opt=0) builds when KEEL_DEBUG_MONO != "1".
+// Strictly fail-closed: any ineligible template, caller context, or concrete
+// type argument falls back transparently to standard monomorphization.
+
+fn debug_poly_enabled() -> bool {
+    return unsafe { keel_env_get("KEEL_DEBUG_POLY_OPT0") } == "1" &&
+        unsafe { keel_env_get("KEEL_DEBUG_MONO") } != "1"
+}
+
+fn debug_poly_caller_has_sync_guard(decl_scope: DeclScope, frame_scope: FrameScope) -> bool {
+    let mut i: i64 = local_table_of(frame_scope).var_count - 1
+    while i >= 0 {
+        let ty: i64 = ivec_get(local_table_of(frame_scope).var_types, i)
+        if ty >= 19 {
+            let slot: i64 = ty - 19
+            if slot < ivec_len(type_store_of(decl_scope).aggregates) {
+                let entry: i64 = ivec_get(type_store_of(decl_scope).aggregates, slot)
+                if entry != 0 && has_decl_flag(ivec_get(entry, 7), DECL_SYNC_LOCK_GUARD) {
+                    return true
+                }
+            }
+        }
+        i -= 1
+    }
+    return false
+}
+
+fn debug_poly_caller_eligible(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope) -> bool {
+    let bf = body_frame_of(frame_scope)
+    if bf.guard_depth != 0 || bf.unsafe_depth != 0 || bf.template_depth != 0 ||
+        bf.checking_effect_argument != 0 || bf.return_ty == -2 || bf.scoped_callbacks != 0 {
+        return false
+    }
+    if err_boundary_active(bf) { return false }
+    if closure_frame_of(frame_scope).closure_captures != 0 { return false }
+    let drop_trait = builtin_drop_trait(helper_needs_of(emit_scope))
+    if drop_trait >= 0 && instantiation_frame_of(frame_scope).active_trait == drop_trait {
+        return false
+    }
+    let cflags = bf.current_fn_flags
+    if declared_effect_mask(cflags) != 0 || has_decl_flag(cflags, DECL_EFFECTS_OF) {
+        return false
+    }
+    let cid = bf.current_fn_id
+    if cid >= 0 {
+        if tls_is_destructor(eval_scope, cid) ||
+            st_thread_local_pins(eval_scope).get(cid).is_some() ||
+            function_annotation(input_scope, decl_scope, cid, "no_sanitize") != 0 ||
+            function_annotation(input_scope, decl_scope, cid, "may_suspend") != 0 {
+            return false
+        }
+    }
+    if debug_poly_caller_has_sync_guard(decl_scope, frame_scope) { return false }
+    return true
+}
+
+fn debug_poly_single_trait_bound(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, parameter: i64) -> i64 {
+    if !bounded_type_parameter(input_scope, parameter) { return -1 }
+    let saved: i64 = cur_pos(frame_scope)
+    let errors_before: i64 = error_count(report_scope)
+    set_pos(frame_scope, parameter + 2)
+    let (_name, trait_ty) = parse_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, true)
+    let has_more: bool = peek_kind(input_scope, frame_scope) == TOK_PLUS
+    set_pos(frame_scope, saved)
+    if error_count(report_scope) != errors_before || has_more { return -1 }
+    if trait_ty < 0 || aggregate_kind(decl_scope, trait_ty) != AGG_TRAIT { return -1 }
+    if ivec_len(trait_assoc_bounds(decl_scope, trait_ty)) != 0 { return -1 }
+    let supers = trait_supertraits(decl_scope, trait_ty)
+    let mut si: i64 = 0
+    while si < ivec_len(supers) {
+        if ivec_get(supers, si) != DYN_SUPER_NO_DROP { return -1 }
+        si += 1
+    }
+    if is_mem_manager_trait(input_scope, decl_scope, trait_ty) { return -1 }
+    let drop_trait = builtin_drop_trait(helper_needs_of(emit_scope))
+    if drop_trait >= 0 && trait_ty == drop_trait { return -1 }
+    if trait_has_mut_method(decl_scope, trait_ty) { return -1 }
+    let methods = member_types(decl_scope, trait_ty)
+    if ivec_len(methods) == 0 { return -1 }
+    let mut mi: i64 = 0
+    while mi < ivec_len(methods) {
+        let mflags = trait_method_flags(decl_scope, trait_ty, mi)
+        if has_decl_flag(mflags, DECL_IO) || has_decl_flag(mflags, DECL_EFFECTS_OF) {
+            return -1
+        }
+        mi += 1
+    }
+    let dyn_ty = unary_type(decl_scope, eval_scope, parameter, AGG_DYN, trait_ty)
+    if !dyn_contract_object_safe_silent(decl_scope, dyn_ty) { return -1 }
+    return trait_ty
+}
+
+fn debug_poly_forbidden_body_word(word: String) -> bool {
+    return str_eq(word, "comptime") || str_eq(word, "unsafe") || str_eq(word, "asm") ||
+        str_eq(word, "await") || str_eq(word, "spawn") || str_eq(word, "yield") ||
+        str_eq(word, "select") || str_eq(word, "defer") || str_eq(word, "with") ||
+        str_eq(word, "sizeof") || str_eq(word, "alignof")
+}
+
+fn debug_poly_ends_operand(kind: i64) -> bool {
+    return kind == TOK_IDENT || kind == TOK_INT || kind == TOK_FLOAT ||
+        kind == TOK_STR || kind == TOK_CHAR || kind == TOK_RPAREN || kind == TOK_RBRACKET
+}
+
+fn debug_poly_template_bounds(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, template: i64) -> i64 {
+    if template == 0 || ivec_get(template, 5) != 0 { return 0 }
+    let tokens = token_buffer_of(input_scope)
+    let name_pos: i64 = ivec_get(template, 0)
+    if name_pos < 0 || metadata_declaration(tokens, name_pos) { return 0 }
+    let flags: i64 = ivec_get(template, 6)
+    if is_extern_c(flags) || has_decl_flag(flags, 1) || has_decl_flag(flags, 1024) ||
+        has_decl_flag(flags, DECL_EFFECTS_OF) || declared_effect_mask(flags) != 0 {
+        return 0
+    }
+    let fn_subj: i64 = function_subject(input_scope, name_pos)
+    if annotation_named(decl_scope, fn_subj, "may_suspend") != 0 ||
+        annotation_named(decl_scope, fn_subj, "export") != 0 ||
+        annotation_named(decl_scope, fn_subj, "aspect") != 0 ||
+        annotation_named(decl_scope, fn_subj, "repr") != 0 ||
+        annotation_named(decl_scope, fn_subj, "no_sanitize") != 0 ||
+        annotation_named(decl_scope, fn_subj, "max_copy_bytes") != 0 ||
+        annotation_named(decl_scope, fn_subj, "inline") != 0 ||
+        annotation_named(decl_scope, fn_subj, "comptime") != 0 {
+        return 0
+    }
+    let signature: i64 = ivec_get(template, 3)
+    if signature == 0 || signature_effect_parameter(signature) != 0 { return 0 }
+    let body_start: i64 = ivec_get(signature, 7)
+    let body_end: i64 = ivec_get(template, 8)
+    if body_start < 0 || body_end <= body_start { return 0 }
+
+    let parameters: i64 = ivec_get(template, 1)
+    let param_count: i64 = ivec_len(parameters)
+    if param_count <= 0 { return 0 }
+    let traits: i64 = ivec_new()
+    let t_used: i64 = ivec_new()
+    let mut pi: i64 = 0
+    while pi < param_count {
+        let trait_ty = debug_poly_single_trait_bound(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ivec_get(parameters, pi))
+        if trait_ty < 0 { return 0 }
+        let _t = ivec_push(traits, trait_ty)
+        let _u = ivec_push(t_used, 0)
+        pi += 1
+    }
+
+    // Reject any generic return type mentioning a type parameter.
+    let return_pos: i64 = ivec_get(signature, 5)
+    if return_pos >= 0 {
+        let mut rpos: i64 = return_pos
+        while rpos < body_start {
+            if ivec_get(tokens.tok_kinds, rpos) == TOK_IDENT &&
+                type_parameter_index(input_scope, parameters, token_text(tokens, rpos)) >= 0 {
+                return 0
+            }
+            rpos += 1
+        }
+    }
+
+    // Require every parameter that mentions a type parameter T to be a bare,
+    // non-mut, non-move `p: T` parameter.
+    let param_positions: i64 = ivec_get(signature, 1)
+    let param_mut: i64 = ivec_get(signature, 2)
+    let param_moves: i64 = ivec_get(signature, 11)
+    let type_positions: i64 = ivec_get(signature, 4)
+    let type_ends: i64 = ivec_get(signature, 8)
+    let t_param_names: i64 = svec_new()
+    let t_param_indices: i64 = ivec_new()
+    let mut fi: i64 = 0
+    while fi < ivec_len(param_positions) {
+        let tpos: i64 = ivec_get(type_positions, fi)
+        let tend: i64 = ivec_get(type_ends, fi)
+        if tpos < 0 || tend <= tpos { return 0 }
+        let mut mentions_t: bool = false
+        let mut scan: i64 = tpos
+        while scan < tend {
+            if ivec_get(tokens.tok_kinds, scan) == TOK_IDENT &&
+                type_parameter_index(input_scope, parameters, token_text(tokens, scan)) >= 0 {
+                mentions_t = true
+                break
+            }
+            scan += 1
+        }
+        if mentions_t {
+            if tend != tpos + 1 { return 0 }
+            if ivec_get(param_mut, fi) != 0 || ivec_get(param_moves, fi) != 0 { return 0 }
+            let pidx = type_parameter_index(input_scope, parameters, token_text(tokens, tpos))
+            if pidx < 0 { return 0 }
+            let pname = token_text(tokens, ivec_get(param_positions, fi))
+            if str_eq(pname, "_") || str_eq(pname, "") { return 0 }
+            let _pn = svec_push(t_param_names, pname)
+            let _pi = ivec_push(t_param_indices, pidx)
+            ivec_set(t_used, pidx, ivec_get(t_used, pidx) + 1)
+        }
+        fi += 1
+    }
+    pi = 0
+    while pi < param_count {
+        if ivec_get(t_used, pi) == 0 { return 0 }
+        pi += 1
+    }
+
+    // Body token safety scan:
+    // - Type parameter names must never appear in the body (rejects sizeof[T],
+    //   alignof[T], struct/generic construction with T, nested generic calls).
+    // - Forbidden keywords/annotations/closures must not appear in the body.
+    // - Every occurrence of a T-typed parameter `op` must be a direct call
+    //   `op.method(...)` to a method directly declared on its bound trait.
+    let mut k: i64 = body_start
+    while k < body_end {
+        let kind: i64 = ivec_get(tokens.tok_kinds, k)
+        if kind == TOK_AT { return 0 }
+        if kind == TOK_PIPE || kind == TOK_OROR {
+            let prev_kind = if k > body_start { ivec_get(tokens.tok_kinds, k - 1) } else { 0 }
+            if !debug_poly_ends_operand(prev_kind) { return 0 }
+        }
+        if kind == TOK_IDENT {
+            let word: String = token_text(tokens, k)
+            if debug_poly_forbidden_body_word(word) { return 0 }
+            if type_parameter_index(input_scope, parameters, word) >= 0 { return 0 }
+            let tslot = find_member_name(t_param_names, word)
+            if tslot >= 0 {
+                let prev_kind = if k > body_start { ivec_get(tokens.tok_kinds, k - 1) } else { 0 }
+                if prev_kind != TOK_DOT && prev_kind != PARAMETER_VALUE_DOT {
+                    let prev_word = if k > body_start { token_text(tokens, k - 1) } else { "" }
+                    if prev_kind == TOK_AMP || str_eq(prev_word, "let") || str_eq(prev_word, "mut") ||
+                        str_eq(prev_word, "move") || str_eq(prev_word, "for") {
+                        return 0
+                    }
+                    if k + 3 >= body_end { return 0 }
+                    let dot_kind = ivec_get(tokens.tok_kinds, k + 1)
+                    if (dot_kind != TOK_DOT && dot_kind != PARAMETER_VALUE_DOT) ||
+                        ivec_get(tokens.tok_kinds, k + 2) != TOK_IDENT ||
+                        ivec_get(tokens.tok_kinds, k + 3) != TOK_LPAREN {
+                        return 0
+                    }
+                    let method_name = token_text(tokens, k + 2)
+                    let trait_ty = ivec_get(traits, ivec_get(t_param_indices, tslot))
+                    if lookup_member(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, trait_ty, method_name) < 0 {
+                        return 0
+                    }
+                }
+            }
+        }
+        k += 1
+    }
+    return traits
+}
+
+fn debug_poly_concrete_params(input_scope: InputScope, template: i64, poly_params: i64, type_args: i64) -> i64 {
+    let parameters: i64 = ivec_get(template, 1)
+    let signature: i64 = ivec_get(template, 3)
+    let type_positions: i64 = ivec_get(signature, 4)
+    let type_ends: i64 = ivec_get(signature, 8)
+    let tokens = token_buffer_of(input_scope)
+    let concrete: i64 = ivec_new()
+    let mut i: i64 = 0
+    while i < ivec_len(poly_params) {
+        let mut expected: i64 = ivec_get(poly_params, i)
+        if i < ivec_len(type_positions) && i < ivec_len(type_ends) {
+            let tpos = ivec_get(type_positions, i)
+            let tend = ivec_get(type_ends, i)
+            if tpos >= 0 && tend == tpos + 1 {
+                let pidx = type_parameter_index(input_scope, parameters, token_text(tokens, tpos))
+                if pidx >= 0 && pidx < ivec_len(type_args) && ivec_get(type_args, pidx) >= 0 {
+                    expected = ivec_get(type_args, pidx)
+                }
+            }
+        }
+        let _p = ivec_push(concrete, expected)
+        i += 1
+    }
+    return concrete
+}
+
+fn debug_poly_operands_incompatible(input_scope: InputScope, operands: i64, concrete_params: i64, poly_params: i64, argc: i64) -> bool {
+    let values: i64 = ivec_get(operands, 0)
+    let borrowed: i64 = ivec_get(operands, 3)
+    let mut i: i64 = 0
+    let limit: i64 = if argc < ivec_len(poly_params) { argc } else { ivec_len(poly_params) }
+    while i < limit {
+        if ivec_get(concrete_params, i) != ivec_get(poly_params, i) {
+            if ivec_get(borrowed, i) != 0 { return true }
+            if is_bind_local_kir(input_scope, svec_get(values, i)) { return true }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn try_specialize_debug_poly(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, name: String, template: i64, type_args: i64, owner: i64, through_bound: bool) -> i64 {
+    if !debug_poly_enabled() || owner >= 0 || through_bound || template == 0 {
+        return -1
+    }
+    if !debug_poly_caller_eligible(input_scope, decl_scope, frame_scope, eval_scope, emit_scope) {
+        return -1
+    }
+    let parameters: i64 = ivec_get(template, 1)
+    if ivec_len(parameters) <= 0 || ivec_len(parameters) != ivec_len(type_args) {
+        return -1
+    }
+    let mut i: i64 = 0
+    while i < ivec_len(type_args) {
+        if ivec_get(type_args, i) < 0 { return -1 }
+        i += 1
+    }
+    if let Some(arena) = st_contract_declaration_arena(eval_scope) {
+        st_set_contract_declaration_arena(eval_scope, None)
+        defer st_set_contract_declaration_arena(eval_scope, Some(arena))
+        return with (mem: arena) {
+            try_specialize_debug_poly(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, copy_string(name), template, copy_number_row(type_args), owner, through_bound)
+        }
+    }
+    let traits: i64 = debug_poly_template_bounds(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, template)
+    if traits == 0 { return -1 }
+
+    let poly_args: i64 = ivec_new()
+    i = 0
+    while i < ivec_len(parameters) {
+        let actual: i64 = ivec_get(type_args, i)
+        let trait_ty: i64 = ivec_get(traits, i)
+        let kind: i64 = aggregate_kind(decl_scope, actual)
+        if kind == AGG_DYN || kind == AGG_GENERIC_VAR || kind == AGG_REF || is_impl_pattern(decl_scope, actual) {
+            return -1
+        }
+        if lookup_trait_impl(decl_scope, trait_ty, actual) == 0 || dyn_impl_conflicts_readonly(decl_scope, trait_ty, actual) {
+            return -1
+        }
+        if !implements_trait(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, trait_ty, actual) {
+            return -1
+        }
+        if type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual) ||
+            type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual) ||
+            type_reaches(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual, REACH_THREAD_AFFINITY, ivec_new()) {
+            return -1
+        }
+        let dyn_ty: i64 = dyn_poly_witness_type(decl_scope, eval_scope, ivec_get(parameters, i), trait_ty)
+        let _arg = ivec_push(poly_args, dyn_ty)
+        i += 1
+    }
+
+    let poly_mangled: String = specialized_name(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, name + "$poly", poly_args)
+    let existing: i64 = lookup_fn(decl_table_of(decl_scope), poly_mangled)
+    if existing >= 0 {
+        return existing
+    }
+    let depth: i64 = specialization_queue_of(decl_scope).fn_specialization_depth
+    if depth == 128 { return -1 }
+
+    let saved: i64 = cur_pos(frame_scope)
+    let old_parameters: i64 = instantiation_frame_of(frame_scope).active_type_params
+    let old_args: i64 = instantiation_frame_of(frame_scope).active_type_args
+    set_pos(frame_scope, ivec_get(template, 2))
+    state_set_active_type_params(frame_scope, parameters)
+    state_set_active_type_args(frame_scope, poly_args)
+    let signature: i64 = read_signature(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false, owner)
+    state_set_active_type_params(frame_scope, old_parameters)
+    state_set_active_type_args(frame_scope, old_args)
+    set_pos(frame_scope, saved)
+    if signature == 0 { return -1 }
+
+    let saved_scope: i64 = body_frame_of(frame_scope).policy_scope
+    state_set_policy_scope(frame_scope, ivec_get(template, 7))
+    let caller_impl = instantiation_frame_of(frame_scope).active_impl
+    state_set_active_impl(frame_scope, 0)
+    let specialized: i64 = register_signature(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(template, 0), poly_mangled, signature, parameters, poly_args, depth + 1, ivec_get(template, 6))
+    state_set_active_impl(frame_scope, caller_impl)
+    state_set_policy_scope(frame_scope, saved_scope)
+    return specialized
+}
