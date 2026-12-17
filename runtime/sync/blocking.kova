@@ -39,12 +39,23 @@ pub struct WaitCancellation { pub request: usize, pub arm: usize, pub subscripti
 struct WaitFrame { waiter: Waiter, request: WaitRequest, transfer: Transfer }
 
 @repr(.c)
+pub struct SlWaitState {
+    pub waiter: Waiter,
+    pub request: WaitRequest,
+    pub cancel_reg: WaitCancellation,
+    pub transfer: Transfer,
+}
+
+@repr(.c)
 struct Shield { deadline: u64, depth: u32 }
 
 pub const WAITER_ARGS: usize = 128
 pub const WAITER_OBSERVER: usize = 152
 pub const WAITER_KIND: usize = 160
 pub const FRAME_REQUEST: usize = 168
+pub const SL_STATE_REQUEST: usize = 168
+pub const SL_STATE_CANCEL: usize = 240
+pub const SL_STATE_TRANSFER: usize = 312
 
 extern "C" fn calloc(count: usize, size: usize) -> usize
 extern "C" fn free(address: usize)
@@ -56,6 +67,9 @@ pub extern "C" fn keel_coro_pin_freeze()
 pub extern "C" fn keel_coro_unpin_freeze()
 pub extern "C" fn keel_wait_op_init(op: usize) -> bool
 pub extern "C" fn keel_wait_op_destroy(op: usize)
+pub extern "C" fn keel_wait_op_begin_park(op: usize) -> bool
+pub extern "C" fn keel_wait_op_arm_stackless(op: usize, ctx: usize) -> bool
+pub extern "C" fn keel_wait_op_finish_stackless(op: usize, timed_out: bool, canceled: bool) -> i32
 pub extern "C" fn keel_wait_op_park_resource(op: usize, deadline: u64, interruptible: bool, kind: u16, owner: usize) -> i32
 pub extern "C" fn keel_wait_op_try_complete(op: usize, status: i32, arm: usize, result: usize) -> bool
 extern "C" fn keel_carrier_acquire_wait_op(inline_op: *mut bool) -> usize
@@ -219,4 +233,41 @@ pub fn wait_resource(source: usize, owner: usize, apply: WaitApply, data: usize,
     initialize_waiter(waiter, source, owner, apply, data, NO_ARM)
     let register: WaitRegister = |arg: usize| { register_waiter(arg) }
     return wait_blocking(waiter, wait_limits(cancel, deadline), register, false, 0)
+}
+
+@export("kova_sl_wait_state_size")
+pub fn sl_wait_state_size() -> usize {
+    return sizeof[SlWaitState]() as usize
+}
+
+// Non-blocking stackless arm/finish over caller's pinned SlWaitState (inside TaskFrameArena).
+pub fn wait_arm_stackless(state: usize, limits: WaitLimits, op: usize, ctx: usize, register: WaitRegister,
+                          out_deadline: usize) -> i32 {
+    if !unsafe { keel_wait_op_arm_stackless(op, ctx) } { return WAIT_CLOSED }
+    let request = state + SL_STATE_REQUEST
+    let cancel_reg = state + SL_STATE_CANCEL
+    write[WaitRequest](request, WaitRequest { op: op, limits: limits })
+    write[usize](op + OP_USER, request)
+    bind_node(state, op)
+    write[WaitCancellation](cancel_reg, WaitCancellation { request: 0, arm: 0, subscription: [0; 7] })
+    subscribe_wait(cancel_reg, request, NO_ARM, limits.cancel)
+    register(state)
+    let node = read[usize](state + WAITER_NODE)
+    let already_done = atomic_load_u8(node_done(node), .Acquire) != 0 || !unsafe { keel_wait_op_begin_park(op) }
+    if already_done {
+        let outcome = unsafe { keel_wait_op_finish_stackless(op, false, false) }
+        unregister(state)
+        unsubscribe_wait(cancel_reg)
+        return outcome
+    }
+    if out_deadline != 0 { write[u64](out_deadline, limits.deadline) }
+    return WAIT_PENDING
+}
+
+@export("kova_sl_wait_finish_stackless")
+pub fn wait_finish_stackless(state: usize, op: usize, timed_out: bool, canceled: bool) -> i32 {
+    let outcome = unsafe { keel_wait_op_finish_stackless(op, timed_out, canceled) }
+    unregister(state)
+    unsubscribe_wait(state + SL_STATE_CANCEL)
+    return outcome
 }

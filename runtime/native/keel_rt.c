@@ -96,6 +96,10 @@ static KEEL_THREAD_LOCAL keel_cleanup_node_t* g_tls_cleanup_top;
 static KEEL_THREAD_LOCAL keel_isolation_state_t g_tls_isolation;
 
 static keel_cleanup_node_t** cleanup_slot(void) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) return &sl_ctx->cleanup_top;
+#endif
     keel_exec_rec_t* exec = keel_carrier_bound();
     return exec ? keel_carrier_cleanup_slot(exec) : &g_tls_cleanup_top;
 }
@@ -205,11 +209,19 @@ void keel_cleanup_remove(keel_cleanup_node_t* node) {
 }
 
 static keel_scope_stacks_t* current_scopes(void) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) return keel_task_ctx_scopes(sl_ctx);
+#endif
     keel_exec_rec_t* exec = keel_carrier_bound();
     return exec ? keel_carrier_scopes(exec) : &g_tls_scopes;
 }
 
 static keel_isolation_state_t* current_isolation_state(void) {
+#if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
+    keel_task_ctx_t* sl_ctx = keel_sl_current_ctx();
+    if (sl_ctx) return &sl_ctx->isolation;
+#endif
     keel_exec_rec_t* exec = keel_carrier_bound();
     return exec ? keel_carrier_isolation(exec) : &g_tls_isolation;
 }

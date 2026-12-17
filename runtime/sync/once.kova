@@ -1,7 +1,8 @@
 // Once initialization and per-key single-flight lookups.
 package rt.sync.once
 
-import rt.sync.resources.{resource_lock, resource_publish, Predicate, wait_native}
+import rt.sync.resources.{resource_lock, resource_publish, Predicate, wait_native,
+                           arm_predicate_stackless, arm_resource_stackless}
 import rt.sync.waiters.{source_unlock, SOURCE_FLIGHTS, WAITER_DATA, WAITER_SOURCE, WAIT_READY, WAIT_PENDING,
                         WAIT_CANCELED, WAIT_CLOSED, read, write}
 import rt.sync.blocking.{WaitApply, wait_resource, keel_task_is_canceled}
@@ -367,4 +368,84 @@ fn once_map_get_wait(map: usize, key: i64, loader: usize, ctx: usize, out: *mut 
     }
     once_map_leave(map, entry, status == WAIT_READY, out)
     return status
+}
+
+@export("keel_once_begin_stackless")
+pub fn once_begin_stackless(once: usize, cancel: usize, deadline: i64, op: usize, ctx: usize,
+                            state: usize, out_deadline: usize) -> i32 {
+    let elect: Predicate = |address: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
+        return once_elect(address)
+    }
+    return arm_predicate_stackless(once, elect, 0, 0, 0, cancel, deadline, true, false, false,
+                                   op, ctx, state, out_deadline)
+}
+
+@export("keel_once_commit")
+pub fn once_commit_abi(once: usize, initialized: bool) {
+    once_publish(once, initialized)
+}
+
+@export("keel_singleflight_begin_stackless")
+pub fn singleflight_begin_stackless(flight: usize, key: i64, cache: bool, cancel: usize, deadline: i64,
+                                    op: usize, ctx: usize, state: usize,
+                                    token_out: usize, value_out: usize, shared_out: usize,
+                                    out_deadline: usize) -> i32 {
+    if token_out != 0 { write[usize](token_out, 0) }
+    let source = source_for(flight)
+    let address = unsafe { calloc(1, sizeof[FlightCall]() as usize) }
+    if address == 0 { return WAIT_CLOSED }
+    write[FlightCall](address, FlightCall { entry: FlightEntry { next: 0, flight: flight, key: key,
+        value: 0, cache: cache, ready: false }, shared: false })
+    let apply: WaitApply = |waiter: usize| {
+        let link = read[usize](waiter + WAITER_SOURCE) + SOURCE_FLIGHTS
+        let head = unsafe { ptr.from_addr[*mut usize](link) }
+        return if flight_apply(read[usize](waiter + WAITER_DATA), head) { WAIT_READY } else { WAIT_PENDING }
+    }
+    let status = arm_resource_stackless(source, flight, apply, address, cancel, deadline, op, ctx, state, out_deadline)
+    if status == WAIT_PENDING {
+        if token_out != 0 { write[usize](token_out, address) }
+        return WAIT_PENDING
+    }
+    if status == WAIT_READY {
+        let call = read[FlightCall](address)
+        if !call.shared {
+            if token_out != 0 { write[usize](token_out, address) }
+            if shared_out != 0 { write[bool](shared_out, false) }
+            return ONCE_LEADER
+        }
+        if value_out != 0 { write[i64](value_out, call.entry.value) }
+        if shared_out != 0 { write[bool](shared_out, true) }
+    }
+    unsafe { free(address) }
+    return status
+}
+
+@export("keel_singleflight_finish_stackless")
+pub fn singleflight_finish_stackless(call_addr: usize, status: i32,
+                                     token_out: usize, value_out: usize, shared_out: usize) -> i32 {
+    if call_addr == 0 { return WAIT_CLOSED }
+    if status == WAIT_READY {
+        let call = read[FlightCall](call_addr)
+        if !call.shared {
+            if token_out != 0 { write[usize](token_out, call_addr) }
+            if shared_out != 0 { write[bool](shared_out, false) }
+            return ONCE_LEADER
+        }
+        if value_out != 0 { write[i64](value_out, call.entry.value) }
+        if shared_out != 0 { write[bool](shared_out, true) }
+    }
+    if token_out != 0 { write[usize](token_out, 0) }
+    unsafe { free(call_addr) }
+    return status
+}
+
+@export("keel_singleflight_commit")
+pub fn singleflight_commit_abi(token: usize, flight: usize, value: i64, success: bool) {
+    if token == 0 { return }
+    if success {
+        flight_publish(token, flight, value)
+        unsafe { free(token) }
+    } else {
+        flight_abandon(token)
+    }
 }

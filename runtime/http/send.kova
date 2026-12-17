@@ -1,6 +1,6 @@
 package rt.http.send
 
-import rt.http.pool.{http_read}
+import rt.http.pool.{http_read, http_write}
 import rt.http.scan.{SOCKET_INTERRUPTED, SOCKET_PENDING, tls_status}
 import rt.http.shutdown.{HTTP_IO_FAILED, WAIT_OK, WRITE_READY, deadline_after, wait_socket,
                         readiness_error, cancellation_error, keel_cancel_current, keel_cancel_is_canceled}
@@ -64,5 +64,55 @@ pub fn wire_send_parts(handle: i64, head: usize, head_size: i64, body: usize, bo
         let ready = wait_socket(state.fd, WRITE_READY, cancel, deadline)
         if ready != WAIT_OK { return readiness_error(ready) as i64 }
     }
+    return sent
+}
+
+// Non-blocking step hook for stackless HTTP wire send.
+// Returns: >= 0 total sent (done), -2 need wait on (*out_fd, *out_events, *out_deadline), < -2 HTTP error.
+@export("kova_http_step_send_parts")
+pub fn http_step_send_parts(handle: i64, head: usize, head_size: i64, body: usize, body_size: i64,
+                            sent_inout: usize, out_fd: usize, out_events: usize, out_deadline: usize) -> i64 {
+    let wire = wire_lookup(handle)
+    if wire == 0 || head_size < 0 || body_size < 0 || (head_size != 0 && head == 0) ||
+       (body_size != 0 && body == 0) || head_size > 9223372036854775807 - body_size {
+        return HTTP_IO_FAILED as i64
+    }
+    let state = http_read[Wire](wire)
+    if state.fd < 0 { return HTTP_IO_FAILED as i64 }
+    if state.tls != 0 {
+        let first = send_tls_span(state, head, head_size)
+        if first < 0 { return first }
+        let second = send_tls_span(state, body, body_size)
+        return if second < 0 { second } else { first + second }
+    }
+    let cancel = unsafe { keel_cancel_current() }
+    let total = head_size + body_size
+    let mut sent: i64 = if sent_inout != 0 { http_read[i64](sent_inout) } else { 0 }
+    let mut deadline = deadline_after(state.idle_ns)
+    while sent < total {
+        if unsafe { keel_cancel_is_canceled(cancel) } { return cancellation_error() as i64 }
+        let first = if sent < head_size { sent } else { head_size }
+        let second = sent - first
+        let head_left = head_size - first
+        let head_part = if head_left < MAX_SPAN { head_left } else { MAX_SPAN }
+        let body_left = body_size - second
+        let body_part = if body_left < MAX_SPAN - head_part { body_left } else { MAX_SPAN - head_part }
+        let count = unsafe { kova_pal_http_sendv(state.fd,
+            head + builtin.lossy_to[usize](first), builtin.lossy_to[i32](head_part),
+            body + builtin.lossy_to[usize](second), builtin.lossy_to[i32](body_part)) }
+        if count > 0 {
+            sent += count
+            deadline = deadline_after(state.idle_ns)
+            continue
+        }
+        if count == SOCKET_INTERRUPTED { continue }
+        if count != SOCKET_PENDING { return HTTP_IO_FAILED as i64 }
+        if sent_inout != 0 { http_write[i64](sent_inout, sent) }
+        if out_fd != 0 { http_write[i64](out_fd, state.fd) }
+        if out_events != 0 { http_write[u32](out_events, WRITE_READY) }
+        if out_deadline != 0 { http_write[u64](out_deadline, deadline) }
+        return SOCKET_PENDING
+    }
+    if sent_inout != 0 { http_write[i64](sent_inout, sent) }
     return sent
 }

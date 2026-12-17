@@ -1,0 +1,949 @@
+#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE
+#endif
+
+#include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_core.h"
+#include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_stackless.h"
+#include "keel/runtime/rt_sync.h"
+#include "keel/runtime/rt_types.h"
+
+#include <inttypes.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern size_t kova_sl_wait_state_size(void);
+extern void* keel_arena_create(int64_t capacity);
+extern void keel_arena_destroy(void* mgr);
+extern int64_t keel_http_wire_open(int64_t fd, int64_t tls, const char* host);
+extern void keel_http_wire_destroy(int64_t handle);
+extern const char* keel_http_wire_scan_take(int64_t handle, int64_t size);
+extern keel_async_frame_hdr_t** keel_async_frame_slot(void);
+
+static void require(bool cond, const char* fmt, ...) {
+    if (cond) return;
+    va_list args;
+    va_start(args, fmt);
+    fputs("m23_task_arena test failure: ", stderr);
+    vfprintf(stderr, fmt, args);
+    fputc('\n', stderr);
+    va_end(args);
+    abort();
+}
+
+/* ============================================================
+ * 1. Frozen ABI Layout & TaskFrameArena Growth / LIFO / Heap-Fallback
+ * ============================================================ */
+
+static void test_abi_layout_and_arena(void) {
+#if defined(__LP64__) || defined(_WIN64) || defined(__aarch64__) || defined(__x86_64__)
+    require(sizeof(keel_coro_frame_hdr_t) == 48, "KeelCoroFrameHeader must be 48B");
+    require(offsetof(keel_coro_frame_hdr_t, resume_fn) == 0, "resume_fn @ +0");
+    require(offsetof(keel_coro_frame_hdr_t, destroy_fn) == 8, "destroy_fn @ +8");
+    require(offsetof(keel_coro_frame_hdr_t, async_hdr) == 16, "async_hdr @ +16");
+    require(offsetof(keel_coro_frame_hdr_t, state) == 40, "state @ +40");
+    require(offsetof(keel_coro_frame_hdr_t, flags) == 44, "flags @ +44");
+    require(sizeof(keel_async_slab_chunk_t) == 32, "slab chunk header must be 32B");
+#endif
+    require(kova_sl_wait_state_size() <= 512, "SlWaitState size (%zu) must fit 512B buffer",
+            kova_sl_wait_state_size());
+
+    keel_task_ctx_t* ctx = keel_task_ctx_create(64u * 1024u);
+    require(ctx != NULL, "task ctx create failed");
+
+    uint32_t f1 = 0, f2 = 0, f3 = 0, fheap = KEEL_CORO_HDR_HEAP_FALLBACK;
+    void* p1 = keel_task_frame_alloc(ctx, 100, &f1);
+    void* p2 = keel_task_frame_alloc(ctx, 300, &f2);
+    require(p1 && p2, "arena bump alloc failed");
+    require(((uintptr_t)p1 & 15u) == 0 && ((uintptr_t)p2 & 15u) == 0, "16B alignment required");
+    require((f1 & KEEL_CORO_HDR_HEAP_FALLBACK) == 0 && (f2 & KEEL_CORO_HDR_HEAP_FALLBACK) == 0,
+            "bump alloc must clear HEAP_FALLBACK");
+    require((uintptr_t)p2 == (uintptr_t)p1 + 112u, "O(1) bump offset mismatch");
+
+    /* Overflow into 1 KiB chunk */
+    void* p3 = keel_task_frame_alloc(ctx, 300, &f3);
+    require(p3 != NULL, "overflow chunk alloc failed");
+    require((uintptr_t)p3 != (uintptr_t)p2 + 304u, "overflow must use new chunk");
+
+    /* Non-LIFO heap fallback allocation */
+    void* ph = keel_task_frame_alloc(ctx, 256, &fheap);
+    require(ph != NULL && (fheap & KEEL_CORO_HDR_HEAP_FALLBACK) != 0, "explicit heap fallback failed");
+    /* NULL-ctx fallback */
+    uint32_t fnull = 0;
+    void* pn = keel_task_frame_alloc(NULL, 64, &fnull);
+    require(pn != NULL && (fnull & KEEL_CORO_HDR_HEAP_FALLBACK) != 0, "NULL ctx must set HEAP_FALLBACK");
+
+    /* Free non-LIFO heap frames in arbitrary order without disturbing bump slab */
+    keel_task_frame_free(ctx, ph, 256, fheap);
+    keel_task_frame_free(NULL, pn, 64, fnull);
+
+    /* Free LIFO bump frames */
+    keel_task_frame_free(ctx, p3, 300, f3);
+    keel_task_frame_free(ctx, p2, 300, f2);
+    keel_task_frame_free(ctx, p1, 100, f1);
+
+    keel_task_ctx_free(ctx);
+}
+
+/* ============================================================
+ * 2. LLDB Async Frame Pointer Chain & Cooperative Cancel Order
+ * ============================================================ */
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int id;
+    int* cancel_log;
+    int* cancel_pos;
+} lldb_test_frame_t;
+
+static int32_t lldb_dummy_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    (void)h; (void)ctx;
+    return KEEL_POLL_PENDING;
+}
+
+static int32_t lldb_dummy_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    lldb_test_frame_t* f = (lldb_test_frame_t*)h;
+    f->cancel_log[(*f->cancel_pos)++] = f->id;
+    keel_task_frame_free(ctx, f, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static void test_lldb_fp_chain_and_cancel(void) {
+    keel_task_ctx_t* ctx = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+    keel_task_ctx_t* prev = keel_sl_swap_ctx(ctx);
+
+    int cancel_log[3] = {-1, -1, -1};
+    int cancel_pos = 0;
+    const char* names[3] = {"root_fn", "mid_fn", "leaf_fn"};
+    uint32_t sites[3] = {0, 3, 7};
+    lldb_test_frame_t* frames[3];
+
+    for (int i = 0; i < 3; ++i) {
+        uint32_t flags = 0;
+        frames[i] = keel_task_frame_alloc(ctx, sizeof(lldb_test_frame_t), &flags);
+        require(frames[i] != NULL, "frame alloc %d failed", i);
+        frames[i]->id = i;
+        frames[i]->cancel_log = cancel_log;
+        frames[i]->cancel_pos = &cancel_pos;
+        keel_coro_frame_link(ctx, &frames[i]->hdr, lldb_dummy_resume, lldb_dummy_destroy,
+                             names[i], sizeof(lldb_test_frame_t), flags);
+        frames[i]->hdr.async_hdr.suspend_point = sites[i];
+    }
+
+    /* Verify container_of recovery from keel_async_frame_slot() */
+    keel_async_frame_hdr_t* cursor = *keel_async_frame_slot();
+    for (int i = 2; i >= 0; --i) {
+        require(cursor != NULL, "unexpected NULL frame in LLDB chain at %d", i);
+        keel_coro_frame_hdr_t* recovered =
+            (keel_coro_frame_hdr_t*)((char*)cursor - offsetof(keel_coro_frame_hdr_t, async_hdr));
+        require(recovered == &frames[i]->hdr, "container_of recovery mismatch at %d", i);
+        cursor = cursor->parent;
+    }
+    require(cursor == NULL, "root frame parent must be NULL");
+
+    char bt[256] = {0};
+    size_t len = keel_async_backtrace_format(bt, sizeof(bt));
+    require(len > 0 && strcmp(bt, "leaf_fn@suspend#7 -> mid_fn@suspend#3 -> root_fn") == 0,
+            "unexpected async backtrace: '%s'", bt);
+
+    /* Cooperative cancel must unwind leaf -> mid -> root (LIFO) */
+    require(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_READY, "cancel must complete");
+    require(cancel_pos == 3 && cancel_log[0] == 2 && cancel_log[1] == 1 && cancel_log[2] == 0,
+            "cancel order mismatch: %d, %d, %d", cancel_log[0], cancel_log[1], cancel_log[2]);
+
+    keel_sl_swap_ctx(prev);
+    keel_task_ctx_free(ctx);
+}
+
+/* ============================================================
+ * 3. O(1) Iterative Trampoline — 10,000-Deep Recursion in 1 OS Frame
+ * ============================================================ */
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int64_t depth;
+    int64_t child_out;
+    int64_t* out;
+    uintptr_t* min_sp;
+    uintptr_t* max_sp;
+} deep_frame_t;
+
+static keel_coro_frame_hdr_t* deep_init(keel_task_ctx_t* ctx, int64_t depth, int64_t* out,
+                                        uintptr_t* min_sp, uintptr_t* max_sp);
+
+static int32_t deep_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    volatile uint8_t stack_probe = 0;
+    uintptr_t sp = (uintptr_t)&stack_probe;
+    deep_frame_t* f = (deep_frame_t*)h;
+    if (sp < *f->min_sp) *f->min_sp = sp;
+    if (sp > *f->max_sp) *f->max_sp = sp;
+
+    if (h->state == 0) {
+        if (f->depth == 0) {
+            *f->out = 0;
+            h->resume_fn = NULL;
+            h->state = 0xFFFFFFFFu;
+            h->flags |= KEEL_CORO_HDR_COMPLETED;
+            return KEEL_POLL_READY;
+        }
+        h->state = 1;
+        h->async_hdr.suspend_point = (uint32_t)f->depth;
+        keel_coro_frame_hdr_t* child = deep_init(ctx, f->depth - 1, &f->child_out, f->min_sp, f->max_sp);
+        if (child) return KEEL_POLL_TAILCALL;
+    }
+    *f->out = f->child_out + 1;
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t deep_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* deep_init(keel_task_ctx_t* ctx, int64_t depth, int64_t* out,
+                                        uintptr_t* min_sp, uintptr_t* max_sp) {
+    uint32_t flags = 0;
+    deep_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    require(f != NULL, "deep frame alloc failed at depth %" PRId64, depth);
+    f->depth = depth;
+    f->child_out = 0;
+    f->out = out;
+    f->min_sp = min_sp;
+    f->max_sp = max_sp;
+    keel_coro_frame_link(ctx, &f->hdr, deep_resume, deep_destroy, "deep_rec", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_o1_trampoline_10000_deep(void) {
+    /* 10,000 * ~96B = ~960 KiB -> pass 4 MiB arena budget */
+    keel_task_ctx_t* ctx = keel_task_ctx_create(4u * 1024u * 1024u);
+    require(ctx != NULL, "ctx create failed");
+    uintptr_t min_sp = UINTPTR_MAX;
+    uintptr_t max_sp = 0;
+    int64_t result = -1;
+    keel_coro_frame_hdr_t* root = deep_init(ctx, 10000, &result, &min_sp, &max_sp);
+    keel_sl_block_on_frame(ctx, root);
+    require(result == 10000, "expected 10000, got %" PRId64, result);
+    require(max_sp - min_sp < 4096u, "trampoline must use O(1) OS stack (delta=%zu)",
+            (size_t)(max_sp - min_sp));
+    keel_task_ctx_free(ctx);
+}
+
+/* ============================================================
+ * 4. TaskLocalCtx Migration Across 4 OS Worker Threads
+ * ============================================================ */
+
+typedef struct {
+    int task_id;
+    int64_t local_key;
+    _Atomic int* completed;
+    _Atomic int* errors;
+} migrate_arg_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    migrate_arg_t arg;
+    void* arena;
+    int64_t local_binding;
+    char expected_val[32];
+    int step;
+    bool pushed;
+} migrate_frame_t;
+
+static int64_t dummy_trap_handler(void* ctx, const char* kind, const char* msg, int64_t locked) {
+    (void)ctx; (void)kind; (void)msg; (void)locked;
+    return KEEL_TRAP_ISOLATE_TASK;
+}
+
+static int32_t migrate_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    migrate_frame_t* f = (migrate_frame_t*)h;
+    if (h->state == 0) {
+        f->arena = keel_arena_create(4096);
+        keel_mem_push(f->arena);
+        keel_err_mgr_push(dummy_trap_handler, (void*)(uintptr_t)(f->arg.task_id + 100));
+        snprintf(f->expected_val, sizeof(f->expected_val), "task-%d", f->arg.task_id);
+        keel_str_t val = {0};
+        keel_str_value_copy(&val, (const uint8_t*)f->expected_val, strlen(f->expected_val), 0);
+        f->local_binding = keel_task_local_push(f->arg.local_key, (int64_t)(uintptr_t)&val);
+        f->pushed = true;
+        f->step = 0;
+        h->state = 1;
+    }
+
+    /* Verify every context slot survived potential worker migration */
+    if (!keel_carrier_is_coroutine()) atomic_fetch_add(f->arg.errors, 1);
+    if (keel_mem_current() != f->arena) atomic_fetch_add(f->arg.errors, 1);
+    if (keel_mem_scoped_arena() != f->arena) atomic_fetch_add(f->arg.errors, 1);
+
+    keel_str_t got = {0};
+    bool ok = keel_task_local_get(f->arg.local_key, (int64_t)(uintptr_t)&got);
+    if (!ok || keel_str_len(got) != strlen(f->expected_val) ||
+        memcmp(keel_str_data(&got), f->expected_val, strlen(f->expected_val)) != 0) {
+        atomic_fetch_add(f->arg.errors, 1);
+    }
+
+    if (f->step < 16) {
+        f->step++;
+        keel_coro_frame_hdr_t* y = keel_sl_yield_init(ctx, NULL);
+        if (y) return KEEL_POLL_TAILCALL;
+    }
+
+    if (f->pushed) {
+        f->pushed = false;
+        keel_task_local_pop(f->local_binding);
+        keel_err_mgr_pop();
+        keel_mem_pop();
+        keel_arena_destroy(f->arena);
+        f->arena = NULL;
+    }
+    atomic_fetch_add(f->arg.completed, 1);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t migrate_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* migrate_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    migrate_arg_t* arg = (migrate_arg_t*)raw_arg;
+    uint32_t flags = 0;
+    migrate_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    require(f != NULL, "migrate frame alloc failed");
+    memset(f, 0, sizeof(*f));
+    f->arg = *arg;
+    keel_coro_frame_link(ctx, &f->hdr, migrate_resume, migrate_destroy, "migrate_task", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_task_ctx_migration_4_workers(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(4, 0);
+    require(sched != NULL, "4-worker sched create failed");
+    int64_t key = keel_task_local_create();
+    _Atomic int completed = 0;
+    _Atomic int errors = 0;
+    migrate_arg_t args[32];
+    for (int i = 0; i < 32; ++i) {
+        args[i] = (migrate_arg_t){i, key, &completed, &errors};
+        require(keel_sl_sched_spawn_frame(sched, migrate_init, &args[i], NULL) == 0,
+                "spawn migrate task %d failed", i);
+    }
+    require(keel_sl_sched_wait_idle(sched, 0) == 1, "4-worker sched did not drain");
+    require(atomic_load(&completed) == 32, "expected 32 completed, got %d", atomic_load(&completed));
+    require(atomic_load(&errors) == 0, "expected 0 migration errors, got %d", atomic_load(&errors));
+    require(keel_mem_scoped_arena() == NULL, "main thread must have zero leaked scoped arena");
+    keel_sl_sched_destroy(sched);
+}
+
+/* ============================================================
+ * 5. Sync Primitives: Comutex, Semaphore, Once, Singleflight, MPMC, Select
+ * ============================================================ */
+
+typedef struct {
+    keel_comutex_t* mutex;
+    keel_semaphore_t* sem;
+    _Atomic int* active_in_sem;
+    _Atomic int* max_in_sem;
+    int* protected_counter;
+    _Atomic int* completed;
+} sync_worker_arg_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    sync_worker_arg_t arg;
+    int32_t wait_st;
+    int iter;
+} sync_worker_frame_t;
+
+static int32_t sync_worker_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    sync_worker_frame_t* f = (sync_worker_frame_t*)h;
+    switch (h->state) {
+    case 0:
+        h->state = 1;
+        if (keel_sl_semaphore_acquire_wait_init(ctx, f->arg.sem, NULL, 0, &f->wait_st))
+            return KEEL_POLL_TAILCALL;
+        /* fallthrough */
+    case 1: {
+        require(f->wait_st == KEEL_WAIT_OK, "semaphore acquire failed: %d", f->wait_st);
+        int cur = atomic_fetch_add(f->arg.active_in_sem, 1) + 1;
+        int prev_max = atomic_load(f->arg.max_in_sem);
+        while (cur > prev_max && !atomic_compare_exchange_weak(f->arg.max_in_sem, &prev_max, cur)) {}
+        h->state = 2;
+        if (keel_sl_comutex_lock_init(ctx, f->arg.mutex, NULL, 0, &f->wait_st))
+            return KEEL_POLL_TAILCALL;
+        /* fallthrough */
+    }
+    case 2:
+        require(f->wait_st == KEEL_WAIT_OK, "comutex lock failed: %d", f->wait_st);
+        (*f->arg.protected_counter)++;
+        h->state = 3;
+        if (keel_sl_yield_init(ctx, NULL)) return KEEL_POLL_TAILCALL;
+        /* fallthrough */
+    case 3:
+        (*f->arg.protected_counter)++;
+        keel_comutex_unlock(f->arg.mutex);
+        atomic_fetch_sub(f->arg.active_in_sem, 1);
+        keel_semaphore_release(f->arg.sem);
+        f->iter++;
+        if (f->iter < 4) {
+            h->state = 0;
+            return KEEL_POLL_TAILCALL;
+        }
+        atomic_fetch_add(f->arg.completed, 1);
+        h->resume_fn = NULL;
+        h->state = 0xFFFFFFFFu;
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        return KEEL_POLL_READY;
+    }
+    return KEEL_POLL_READY;
+}
+
+static int32_t sync_worker_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sync_worker_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    sync_worker_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    memset(f, 0, sizeof(*f));
+    f->arg = *(sync_worker_arg_t*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sync_worker_resume, sync_worker_destroy, "sync_worker", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_comutex_and_semaphore(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(4, 0);
+    keel_comutex_t mutex;
+    keel_semaphore_t sem;
+    keel_comutex_init(&mutex);
+    keel_semaphore_init(&sem, 2);
+    _Atomic int active_in_sem = 0;
+    _Atomic int max_in_sem = 0;
+    int protected_counter = 0;
+    _Atomic int completed = 0;
+    sync_worker_arg_t arg = {&mutex, &sem, &active_in_sem, &max_in_sem, &protected_counter, &completed};
+    for (int i = 0; i < 8; ++i) {
+        require(keel_sl_sched_spawn_frame(sched, sync_worker_init, &arg, NULL) == 0, "spawn sync_worker");
+    }
+    require(keel_sl_sched_wait_idle(sched, 0) == 1, "sync sched drain");
+    require(atomic_load(&completed) == 8, "all 8 workers done");
+    require(protected_counter == 8 * 4 * 2, "comutex mutual exclusion mismatch: %d", protected_counter);
+    require(atomic_load(&max_in_sem) <= 2, "semaphore permit bound violated: %d", atomic_load(&max_in_sem));
+    keel_sl_sched_destroy(sched);
+}
+
+/* Once + Singleflight suspending leader tests */
+typedef struct {
+    keel_once_t* once;
+    keel_singleflight_t* sf;
+    _Atomic int* once_leaders;
+    _Atomic int* sf_leaders;
+    _Atomic int* sf_shared_hits;
+    _Atomic int* completed;
+} once_sf_arg_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    once_sf_arg_t arg;
+    int32_t st;
+    void* sf_token;
+    int64_t sf_val;
+    bool sf_shared;
+} once_sf_frame_t;
+
+static int32_t once_sf_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    once_sf_frame_t* f = (once_sf_frame_t*)h;
+    switch (h->state) {
+    case 0:
+        h->state = 1;
+        if (keel_sl_once_begin_init(ctx, f->arg.once, NULL, 0, &f->st))
+            return KEEL_POLL_TAILCALL;
+        /* fallthrough */
+    case 1:
+        if (f->st == 7) { /* ONCE_LEADER */
+            atomic_fetch_add(f->arg.once_leaders, 1);
+            h->state = 2;
+            if (keel_sl_yield_init(ctx, NULL)) return KEEL_POLL_TAILCALL;
+        } else {
+            require(f->st == KEEL_WAIT_OK, "once waiter expected READY, got %d", f->st);
+            h->state = 3;
+            return KEEL_POLL_TAILCALL;
+        }
+        /* fallthrough */
+    case 2:
+        keel_once_commit(f->arg.once, true);
+        /* fallthrough */
+    case 3:
+        h->state = 4;
+        if (keel_sl_singleflight_begin_init(ctx, f->arg.sf, 777, true, NULL, 0,
+                                            &f->sf_token, &f->sf_val, &f->sf_shared, &f->st))
+            return KEEL_POLL_TAILCALL;
+        /* fallthrough */
+    case 4:
+        if (f->st == 7) { /* ONCE_LEADER */
+            atomic_fetch_add(f->arg.sf_leaders, 1);
+            h->state = 5;
+            if (keel_sl_yield_init(ctx, NULL)) return KEEL_POLL_TAILCALL;
+        } else {
+            require(f->st == KEEL_WAIT_OK, "singleflight waiter failed: %d", f->st);
+            require(f->sf_val == 4242 && f->sf_shared, "singleflight shared value mismatch: %" PRId64, f->sf_val);
+            atomic_fetch_add(f->arg.sf_shared_hits, 1);
+            goto done;
+        }
+        /* fallthrough */
+    case 5:
+        keel_singleflight_commit(f->sf_token, f->arg.sf, 4242, true);
+        f->sf_token = NULL;
+    done:
+        atomic_fetch_add(f->arg.completed, 1);
+        h->resume_fn = NULL;
+        h->state = 0xFFFFFFFFu;
+        h->flags |= KEEL_CORO_HDR_COMPLETED;
+        return KEEL_POLL_READY;
+    }
+    return KEEL_POLL_READY;
+}
+
+static int32_t once_sf_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* once_sf_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    once_sf_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    memset(f, 0, sizeof(*f));
+    f->arg = *(once_sf_arg_t*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, once_sf_resume, once_sf_destroy, "once_sf", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_once_and_singleflight(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(4, 0);
+    keel_once_t once;
+    keel_singleflight_t sf;
+    keel_once_init(&once);
+    keel_singleflight_init(&sf);
+    _Atomic int once_leaders = 0, sf_leaders = 0, sf_shared_hits = 0, completed = 0;
+    once_sf_arg_t arg = {&once, &sf, &once_leaders, &sf_leaders, &sf_shared_hits, &completed};
+    for (int i = 0; i < 8; ++i) {
+        require(keel_sl_sched_spawn_frame(sched, once_sf_init, &arg, NULL) == 0, "spawn once_sf");
+    }
+    require(keel_sl_sched_wait_idle(sched, 0) == 1, "once_sf sched drain");
+    require(atomic_load(&completed) == 8, "all 8 once_sf done");
+    require(atomic_load(&once_leaders) == 1, "exactly 1 once leader expected, got %d", atomic_load(&once_leaders));
+    require(atomic_load(&sf_leaders) == 1, "exactly 1 singleflight leader expected, got %d", atomic_load(&sf_leaders));
+    require(atomic_load(&sf_shared_hits) == 7, "expected 7 singleflight shared hits, got %d", atomic_load(&sf_shared_hits));
+    keel_sl_sched_destroy(sched);
+}
+
+/* MPMC channel + 12-arm Select (> 8 arms stored in TaskFrameArena) */
+typedef struct {
+    keel_mpmc_chan_t** chans;
+    size_t count;
+    size_t winner;
+    int64_t values[12];
+    int32_t status;
+} select12_arg_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    select12_arg_t* arg;
+    keel_select_arm_t arms[12];
+} select12_frame_t;
+
+static int32_t select12_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    select12_frame_t* f = (select12_frame_t*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        for (size_t i = 0; i < f->arg->count; ++i) {
+            f->arms[i] = (keel_select_arm_t){
+                .kind = KEEL_SELECT_RECV,
+                .as.recv = { f->arg->chans[i], &f->arg->values[i] },
+            };
+        }
+        if (keel_sl_select_wait_init(ctx, f->arms, f->arg->count, NULL, 0,
+                                     &f->arg->winner, &f->arg->status))
+            return KEEL_POLL_TAILCALL;
+    }
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t select12_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* select12_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    select12_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    memset(f, 0, sizeof(*f));
+    f->arg = (select12_arg_t*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, select12_resume, select12_destroy, "select12", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+typedef struct {
+    keel_mpmc_chan_t* ch;
+    int64_t val;
+    int32_t status;
+} delayed_send_arg_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    delayed_send_arg_t* arg;
+    int32_t sleep_st;
+} delayed_send_frame_t;
+
+static int32_t delayed_send_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    delayed_send_frame_t* f = (delayed_send_frame_t*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        if (keel_sl_sleep_init(ctx, 5 * 1000 * 1000, &f->sleep_st)) return KEEL_POLL_TAILCALL;
+    }
+    if (h->state == 1) {
+        h->state = 2;
+        if (keel_sl_mpmc_chan_send_wait_init(ctx, f->arg->ch, f->arg->val, NULL, 0, &f->arg->status))
+            return KEEL_POLL_TAILCALL;
+    }
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t delayed_send_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* delayed_send_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    delayed_send_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    memset(f, 0, sizeof(*f));
+    f->arg = (delayed_send_arg_t*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, delayed_send_resume, delayed_send_destroy, "delayed_send", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_mpmc_and_select12(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+    keel_mpmc_chan_t* chans[12];
+    for (int i = 0; i < 12; ++i) {
+        chans[i] = keel_mpmc_chan_create(0); /* unbuffered rendezvous! */
+        require(chans[i] != NULL, "chan %d create", i);
+    }
+    select12_arg_t sarg = {.chans = chans, .count = 12, .winner = 999, .status = 0};
+    delayed_send_arg_t darg = {.ch = chans[9], .val = 9009, .status = 0};
+
+    require(keel_sl_sched_spawn_frame(sched, select12_init, &sarg, NULL) == 0, "spawn select12");
+    require(keel_sl_sched_spawn_frame(sched, delayed_send_init, &darg, NULL) == 0, "spawn sender");
+    require(keel_sl_sched_wait_idle(sched, 0) == 1, "select12 sched drain");
+    require(sarg.status == KEEL_WAIT_OK && darg.status == KEEL_WAIT_OK,
+            "select12 status=%d send status=%d", sarg.status, darg.status);
+    require(sarg.winner == 9, "expected winner 9, got %zu", sarg.winner);
+    require(sarg.values[9] == 9009, "expected 9009, got %" PRId64, sarg.values[9]);
+
+    for (int i = 0; i < 12; ++i) keel_mpmc_chan_destroy(chans[i]);
+    keel_sl_sched_destroy(sched);
+}
+
+/* ============================================================
+ * 6. Non-Blocking Stackless TCP + Reactor + HTTP + Offload + VScope
+ * ============================================================ */
+
+typedef struct {
+    int64_t listener_fd;
+    int64_t port;
+    char server_received[64];
+    char client_received[64];
+    int64_t server_bytes;
+    int64_t client_bytes;
+} tcp_test_ctx_t;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    tcp_test_ctx_t* t;
+    int64_t conn_fd;
+    int64_t io_res;
+    int64_t wire;
+    int32_t wait_st;
+    bool is_server;
+} tcp_coro_frame_t;
+
+static int32_t tcp_coro_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    tcp_coro_frame_t* f = (tcp_coro_frame_t*)h;
+    if (f->is_server) {
+        switch (h->state) {
+        case 0:
+            h->state = 1;
+            if (keel_sl_tcp_accept_init(ctx, f->t->listener_fd, &f->conn_fd))
+                return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        case 1:
+            require(f->conn_fd >= 0, "tcp_accept failed");
+            f->wire = keel_http_wire_open(f->conn_fd, 0, "127.0.0.1");
+            require(f->wire != 0, "http_wire_open failed");
+            h->state = 2;
+            if (keel_sl_http_wire_wait_readable_init(ctx, f->wire, &f->wait_st))
+                return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        case 2:
+            require(f->wait_st == 1, "http_wire_wait_readable failed: %d", f->wait_st);
+            h->state = 3;
+            if (keel_sl_http_wire_scan_begin_init(ctx, f->wire, 0, 4096, &f->io_res))
+                return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        case 3: {
+            require(f->io_res >= 12, "http scan_begin expected >=12 bytes, got %" PRId64, f->io_res);
+            const char* req = keel_http_wire_scan_take(f->wire, f->io_res);
+            size_t n = strlen(req);
+            if (n >= sizeof(f->t->server_received)) n = sizeof(f->t->server_received) - 1;
+            memcpy(f->t->server_received, req, n);
+            f->t->server_received[n] = '\0';
+            f->t->server_bytes = (int64_t)n;
+            h->state = 4;
+            if (keel_sl_http_wire_send_parts_init(ctx, f->wire, "HTTP/1.1 200 OK\r\n\r\n", 19,
+                                                  "PONG-M23", 8, &f->io_res))
+                return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        }
+        case 4:
+            require(f->io_res == 27, "http send_parts expected 27, got %" PRId64, f->io_res);
+            keel_http_wire_destroy(f->wire);
+            keel_tcp_close(f->conn_fd);
+            break;
+        }
+    } else {
+        switch (h->state) {
+        case 0:
+            h->state = 1;
+            if (keel_sl_tcp_connect_loopback_init(ctx, f->t->port, &f->conn_fd))
+                return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        case 1:
+            require(f->conn_fd >= 0, "tcp_connect failed");
+            h->state = 2;
+            if (keel_sl_tcp_send_str_init(ctx, f->conn_fd, "GET /m23 HTTP/1.1\r\n\r\n", &f->io_res))
+                return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        case 2:
+            require(f->io_res == 21, "tcp_send_str expected 21, got %" PRId64, f->io_res);
+            h->state = 3;
+            if (keel_sl_tcp_recv_bytes_init(ctx, f->conn_fd, f->t->client_received, 27, 0, &f->io_res))
+                return KEEL_POLL_TAILCALL;
+            /* fallthrough */
+        case 3:
+            require(f->io_res > 0, "tcp_recv_bytes failed: %" PRId64, f->io_res);
+            f->t->client_bytes = f->io_res;
+            f->t->client_received[f->io_res] = '\0';
+            keel_tcp_close(f->conn_fd);
+            break;
+        }
+    }
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t tcp_coro_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* tcp_server_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    tcp_coro_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    memset(f, 0, sizeof(*f));
+    f->t = (tcp_test_ctx_t*)raw_arg;
+    f->conn_fd = -1;
+    f->is_server = true;
+    keel_coro_frame_link(ctx, &f->hdr, tcp_coro_resume, tcp_coro_destroy, "tcp_server", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static keel_coro_frame_hdr_t* tcp_client_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    tcp_coro_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    memset(f, 0, sizeof(*f));
+    f->t = (tcp_test_ctx_t*)raw_arg;
+    f->conn_fd = -1;
+    f->is_server = false;
+    keel_coro_frame_link(ctx, &f->hdr, tcp_coro_resume, tcp_coro_destroy, "tcp_client", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_tcp_http_reactor_stackless(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+    int64_t listener = keel_tcp_listen_loopback(0);
+    require(listener >= 0, "tcp_listen_loopback failed");
+    int64_t port = keel_tcp_local_port(listener);
+    require(port > 0, "tcp_local_port failed");
+
+    tcp_test_ctx_t t = {.listener_fd = listener, .port = port};
+    require(keel_sl_sched_spawn_frame(sched, tcp_server_init, &t, NULL) == 0, "spawn tcp server");
+    require(keel_sl_sched_spawn_frame(sched, tcp_client_init, &t, NULL) == 0, "spawn tcp client");
+    require(keel_sl_sched_wait_idle(sched, 0) == 1, "tcp/http sched drain");
+    require(strstr(t.server_received, "GET /m23") != NULL, "server got: '%s'", t.server_received);
+    require(strstr(t.client_received, "200 OK") != NULL, "client got: '%s'", t.client_received);
+
+    keel_tcp_close(listener);
+    keel_sl_sched_destroy(sched);
+}
+
+/* Offload + VScope + Reactor Sleep */
+static int64_t offload_work_fn(void* arg) {
+    int64_t x = (int64_t)(uintptr_t)arg;
+    return x * 10 + 7;
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int64_t offload_val;
+    int32_t sleep_st;
+    int64_t* out;
+} offload_sleep_frame_t;
+
+static int32_t offload_sleep_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    offload_sleep_frame_t* f = (offload_sleep_frame_t*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        if (keel_sl_reactor_sleep_init(ctx, NULL, 2u * 1000u * 1000u, NULL, &f->sleep_st))
+            return KEEL_POLL_TAILCALL;
+    }
+    if (h->state == 1) {
+        require(f->sleep_st == 0, "reactor_sleep failed: %d", f->sleep_st);
+        h->state = 2;
+        if (keel_sl_ffi_offload_blocking_init(ctx, offload_work_fn, (void*)(uintptr_t)41, &f->offload_val))
+            return KEEL_POLL_TAILCALL;
+    }
+    if (f->out) *f->out = f->offload_val;
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t offload_sleep_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* offload_sleep_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    (void)arg;
+    uint32_t flags = 0;
+    offload_sleep_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    memset(f, 0, sizeof(*f));
+    f->out = (int64_t*)out;
+    keel_coro_frame_link(ctx, &f->hdr, offload_sleep_resume, offload_sleep_destroy,
+                         "offload_sleep", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int64_t scope;
+    int32_t join_st;
+    int32_t* out;
+} vscope_joiner_frame_t;
+
+static int32_t vscope_joiner_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    vscope_joiner_frame_t* f = (vscope_joiner_frame_t*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        if (keel_sl_vscope_join_init(ctx, f->scope, &f->join_st))
+            return KEEL_POLL_TAILCALL;
+    }
+    if (f->out) *f->out = f->join_st;
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t vscope_joiner_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* vscope_joiner_init(keel_task_ctx_t* ctx, void* arg, void* out) {
+    uint32_t flags = 0;
+    vscope_joiner_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    memset(f, 0, sizeof(*f));
+    f->scope = (int64_t)(uintptr_t)arg;
+    f->out = (int32_t*)out;
+    keel_coro_frame_link(ctx, &f->hdr, vscope_joiner_resume, vscope_joiner_destroy,
+                         "vscope_joiner", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_offload_and_vscope_stackless(void) {
+    /* Sync dual-entry block_on_init over reactor_sleep + offload */
+    int64_t val = 0;
+    keel_sl_block_on_init(offload_sleep_init, NULL, &val);
+    require(val == 417, "block_on offload expected 417, got %" PRId64, val);
+
+    /* VThread manager + VScope stackless spawn & non-blocking join */
+    int64_t mgr = keel_vthread_isolated_create(2, 0);
+    require(mgr > 0, "vthread manager create failed");
+    int64_t scope = keel_vthread_scope_create(mgr, 0);
+    require(scope > 0, "vscope create failed");
+
+    int64_t results[4] = {0};
+    for (int i = 0; i < 4; ++i) {
+        require(keel_vscope_spawn_stackless(scope, offload_sleep_init, NULL, &results[i]) == 0,
+                "vscope_spawn_stackless %d failed", i);
+    }
+    int32_t join_st = -99;
+    keel_sl_block_on_init(vscope_joiner_init, (void*)(uintptr_t)scope, &join_st);
+    require(join_st == 0, "vscope join failed: %d", join_st);
+    for (int i = 0; i < 4; ++i) {
+        require(results[i] == 417, "vscope child %d expected 417, got %" PRId64, i, results[i]);
+    }
+    keel_vthread_scope_destroy(scope);
+    keel_vthread_destroy(mgr);
+}
+
+int main(void) {
+    test_abi_layout_and_arena();
+    test_lldb_fp_chain_and_cancel();
+    test_o1_trampoline_10000_deep();
+    test_task_ctx_migration_4_workers();
+    test_comutex_and_semaphore();
+    test_once_and_singleflight();
+    test_mpmc_and_select12();
+    test_tcp_http_reactor_stackless();
+    test_offload_and_vscope_stackless();
+    puts("m23 task arena & stackless runtime tests passed");
+    return 0;
+}

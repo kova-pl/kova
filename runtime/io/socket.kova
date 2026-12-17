@@ -208,3 +208,102 @@ pub fn udp_recv(fd: i64, max_bytes: i64) -> usize {
         return empty_string()
     }
 }
+
+fn write_i64(addr: usize, value: i64) {
+    if addr != 0 {
+        unsafe {
+            let slot = ptr.from_addr[*mut i64](addr)
+            *slot = value
+        }
+    }
+}
+
+fn write_usize(addr: usize, value: usize) {
+    if addr != 0 {
+        unsafe {
+            let slot = ptr.from_addr[*mut usize](addr)
+            *slot = value
+        }
+    }
+}
+
+// Non-blocking step primitives consumed by rt_stackless_park.c.
+@export("kova_tcp_step_connect_begin")
+pub fn tcp_step_connect_begin(port: i64, out_fd: usize) -> i32 {
+    unsafe {
+        write_i64(out_fd, -1)
+        if port <= 0 || !keel_net_egress_check("127.0.0.1", port) { return -1 }
+        let fd = open(false)
+        if fd < 0 { return -1 }
+        let status = kova_pal_socket_connect(fd, port)
+        if status == 0 {
+            write_i64(out_fd, fd)
+            return 0
+        }
+        if status == -3 {
+            write_i64(out_fd, fd)
+            return -3
+        }
+        socket_close(fd)
+        return -1
+    }
+}
+
+@export("kova_tcp_step_connect_finish")
+pub fn tcp_step_connect_finish(fd: i64) -> i64 {
+    if fd < 0 { return -1 }
+    if unsafe { kova_pal_socket_connected(fd) } { return fd }
+    socket_close(fd)
+    return -1
+}
+
+@export("kova_tcp_step_accept")
+pub fn tcp_step_accept(fd: i64) -> i64 {
+    if fd < 0 { return -1 }
+    return unsafe { kova_pal_socket_accept(fd) }
+}
+
+@export("kova_tcp_step_send")
+pub fn tcp_step_send(fd: i64, data: usize, length: i32) -> i64 {
+    if fd < 0 { return -1 }
+    return unsafe { kova_pal_socket_send(fd, data, length, 0) }
+}
+
+@export("kova_tcp_step_recv")
+pub fn tcp_step_recv(fd: i64, data: usize, length: i32, peek: bool) -> i64 {
+    if fd < 0 { return -1 }
+    return unsafe { kova_pal_socket_recv(fd, data, length, peek, false) }
+}
+
+@export("kova_tcp_step_recv_str_read")
+pub fn tcp_step_recv_str_read(fd: i64, max_bytes: i64, out_str: usize) -> i32 {
+    write_usize(out_str, empty_string())
+    if fd < 0 || max_bytes <= 0 { return 0 }
+    let mut first: u8 = 0
+    let probe = unsafe { builtin.addr(builtin.stack_addr(first)) }
+    let peeked = unsafe { kova_pal_socket_recv(fd, probe, 1, true, false) }
+    if peeked == -2 || peeked == -3 { return -3 }
+    if peeked <= 0 { return 0 }
+    unsafe {
+        let bound = if max_bytes > TCP_READ_LIMIT { TCP_READ_LIMIT } else { max_bytes }
+        let readable = kova_pal_socket_readable(fd)
+        let capacity = if readable > bound as usize { bound as usize } else { readable }
+        let out = keel_rt_alloc_cstr(capacity)
+        if out == 0 {
+            write_usize(out_str, 0)
+            return 0
+        }
+        let count = kova_pal_socket_recv(fd, out, capacity as i32, false, false)
+        if count == -2 || count == -3 {
+            if !keel_mem_has_scoped_arena() { free(out) }
+            return -3
+        }
+        if count <= 0 {
+            if !keel_mem_has_scoped_arena() { free(out) }
+            return 0
+        }
+        let _ = memset(out + count as usize, 0, 1)
+        write_usize(out_str, out)
+        return 0
+    }
+}

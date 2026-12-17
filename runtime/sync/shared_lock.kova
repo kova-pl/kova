@@ -237,3 +237,67 @@ fn holder_unlock(lock: usize) {
     atomic_store_u64(lock + HOLDER_OWNER, 0, .Relaxed)
     atomic_store_u32(lock, 0, .Release)
 }
+
+// Non-blocking single-step try helpers for stackless mutex/rwlock acquisition.
+// Returns: 1 = acquired, 0 = contended (yield), -1 = canceled or poisoned.
+fn shared_try_step(lock: usize, held: i32, reader: bool) -> i32 {
+    let poisoned = lock + POISONED
+    if atomic_load_bool(poisoned, .Acquire) {
+        if atomic_load_bool(lock + TRAP_ON_POISON, .Relaxed) {
+            unsafe { keel_trap_with_kind(POISONED_LOCK, "acquisition of a poisoned shared lock") }
+        }
+        return -1
+    }
+    let mut acquired = false
+    if reader {
+        let readers = atomic_load_i32(lock, .Relaxed)
+        if readers >= 0 && readers < 2147483647 {
+            acquired = kova_atomic_try_acquire_i32(lock, readers, readers + 1, true)
+        }
+    } else {
+        acquired = kova_atomic_try_acquire_i32(lock, 0, held, false)
+    }
+    if acquired {
+        if !atomic_load_bool(poisoned, .Acquire) { return 1 }
+        if reader { let _prior = kova_atomic_fetch_sub_release_i32(lock, 1) }
+        else { atomic_store_i32(lock, 0, .Release) }
+        if atomic_load_bool(lock + TRAP_ON_POISON, .Relaxed) {
+            unsafe { keel_trap_with_kind(POISONED_LOCK, "acquisition of a poisoned shared lock") }
+        }
+        return -1
+    }
+    if unsafe { keel_task_is_canceled() } { return -1 }
+    return 0
+}
+
+@export("kova_sl_mutex_try_step")
+fn sl_mutex_try_step(lock: usize) -> i32 {
+    let st = shared_try_step(lock, 1, false)
+    if st == 1 {
+        let callback: Cleanup = |address: usize, reason: i32| { mutex_cleanup(address, reason) }
+        unsafe {
+            atomic_store_u64(lock + MUTEX_OWNER, keel_carrier_current_owner_id(), .Release)
+            keel_rt_enter_shared_write_lock()
+            keel_cleanup_push(lock + MUTEX_CLEANUP, LOCK_POISON, callback, lock)
+        }
+    }
+    return st
+}
+
+@export("kova_sl_rwlock_try_read_step")
+fn sl_rwlock_try_read_step(lock: usize) -> i32 {
+    return shared_try_step(lock, 0, true)
+}
+
+@export("kova_sl_rwlock_try_write_step")
+fn sl_rwlock_try_write_step(lock: usize) -> i32 {
+    let st = shared_try_step(lock, -1, false)
+    if st == 1 {
+        let callback: Cleanup = |address: usize, reason: i32| { release(address, reason) }
+        unsafe {
+            keel_rt_enter_shared_write_lock()
+            keel_cleanup_push(lock + RWLOCK_CLEANUP, LOCK_POISON, callback, lock)
+        }
+    }
+    return st
+}

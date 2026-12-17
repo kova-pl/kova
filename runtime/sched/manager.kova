@@ -89,6 +89,7 @@ extern "C" fn kova_core_os_thread_id() -> u64
 extern "C" fn kova_sl_create_for_owner(max_tasks: usize, owner: u64) -> usize
 extern "C" fn keel_sl_sched_destroy(sched: usize)
 extern "C" fn keel_sl_sched_spawn(sched: usize, entry: usize, arg: usize) -> i32
+extern "C" fn keel_sl_sched_spawn_frame(sched: usize, init_fn: usize, arg: usize, out: usize) -> i32
 extern "C" fn keel_sl_sched_wait_idle(sched: usize, deadline: i64) -> i32
 extern "C" fn keel_sl_record_stackful_fallback()
 extern "C" fn keel_monotonic_now_ns() -> u64
@@ -776,3 +777,32 @@ fn scope_join(scope: i64) -> i64 {
 
 @export("keel_vthread_scope_destroy")
 fn scope_destroy(scope: i64) { unsafe { keel_vscope_destroy(scope) } }
+
+@export("keel_vthread_spawn_stackless_frame")
+fn vthread_spawn_stackless_frame(handle: i64, init_fn: usize, arg: usize, out: usize) -> i32 {
+    if init_fn == 0 { return 2 }
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
+    if manager == 0 || manager_closing(manager) { return 2 }
+    let gate = manager_lock_stackless()
+    let sl: usize = if manager_closing(manager) { 0 } else { manager_enable_stackless_locked(manager) }
+    atomic_store_u32(gate, 0, .Release)
+    if sl == 0 { return 2 }
+    return unsafe { keel_sl_sched_spawn_frame(sl, init_fn, arg, out) }
+}
+
+@export("kova_vthread_poll_idle")
+fn vthread_poll_idle(handle: i64) -> i32 {
+    let manager = manager_acquire(handle)
+    defer manager_release(manager)
+    if manager == 0 { return 1 }
+    if !manager_isolated(manager) {
+        let sl = manager_stackless(manager)
+        if sl != 0 { let _ = unsafe { kova_sl_local_step(sl) } }
+        let _ = unsafe { kova_local_sched_step(manager_sched(manager)) }
+    }
+    let stats = manager_stats_stackful(manager)
+    let sl = manager_stackless(manager)
+    let sl_active: i64 = if sl != 0 { manager_stats_stackless(sl, false).active } else { 0 }
+    return if stats.active == 0 && sl_active == 0 { 1 } else { 0 }
+}

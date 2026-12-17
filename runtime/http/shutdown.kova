@@ -231,6 +231,71 @@ pub fn shutdown_accept(stop: usize, listener: i64) -> i64 {
     return HTTP_IO_FAILED as i64
 }
 
+@export("kova_http_step_shutdown_accept_try")
+pub fn http_step_shutdown_accept_try(stop: usize, listener: i64, ready: i32, out_cancel: usize) -> i64 {
+    if stop == 0 || listener < 0 { return HTTP_IO_FAILED as i64 }
+    if out_cancel != 0 { http_write[usize](out_cancel, stop + STOP_SOURCE) }
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let mut state = http_read[ShutdownState](stop + STOP_STATE)
+    if state.stopping {
+        unsafe { keel_os_mutex_unlock(gate) }
+        return 0
+    }
+    if ready != WAIT_OK {
+        unsafe { keel_os_mutex_unlock(gate) }
+        return readiness_error(ready) as i64
+    }
+    let fd = unsafe { kova_pal_net_open(0, false, listener) }
+    if fd >= 0 {
+        let peer = unsafe { calloc(1, sizeof[Peer]() as usize) }
+        if peer == 0 {
+            unsafe { keel_os_mutex_unlock(gate); keel_tcp_close(fd) }
+            return HTTP_IO_FAILED as i64
+        }
+        let entry = Peer { owner: stop, next: state.peers, link: stop + STOP_STATE,
+            fd: fd, reading: true, active: false }
+        http_write[Peer](peer, entry)
+        if entry.next != 0 { http_write[usize](entry.next + PEER_LINK, peer + PEER_NEXT) }
+        state.peers = peer
+        state.refs += 1
+        http_write[ShutdownState](stop + STOP_STATE, state)
+        unsafe { keel_os_mutex_unlock(gate) }
+        return builtin.lossy_to[i64](peer)
+    }
+    unsafe { keel_os_mutex_unlock(gate) }
+    return -2
+}
+
+@export("kova_http_shutdown_wait_parts")
+pub fn http_shutdown_wait_parts(stop: usize, out_completion: usize, out_deadline: usize) -> i32 {
+    if stop == 0 { return HTTP_IO_FAILED }
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let state = http_read[ShutdownState](stop + STOP_STATE)
+    unsafe { keel_os_mutex_unlock(gate) }
+    if !state.stopping { return HTTP_IO_FAILED }
+    if out_completion != 0 { http_write[usize](out_completion, stop + STOP_DRAINED) }
+    if out_deadline != 0 { http_write[i64](out_deadline, state.deadline) }
+    return 0
+}
+
+@export("kova_http_shutdown_wait_finish")
+pub fn http_shutdown_wait_finish(stop: usize, status: i32) -> i32 {
+    if status == 1 { return 0 }
+    let gate = stop_gate(stop)
+    unsafe { keel_os_mutex_lock(gate) }
+    let mut peer = http_read[ShutdownState](stop + STOP_STATE).peers
+    while peer != 0 {
+        let entry = http_read[Peer](peer)
+        if entry.fd >= 0 { unsafe { kova_pal_http_interrupt(entry.fd, true) } }
+        peer = entry.next
+    }
+    unsafe { keel_os_mutex_unlock(gate) }
+    if status == 2 { return cancellation_error() }
+    return if status == 3 { HTTP_TIMED_OUT } else { HTTP_IO_FAILED }
+}
+
 pub fn peer_fd(peer: usize) -> i64 {
     return if peer == 0 { -1 } else { http_read[i64](peer + 24) }
 }

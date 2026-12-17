@@ -48,6 +48,7 @@ extern "C" fn kova_wait_obs_park(token: u64)
 extern "C" fn kova_wait_op_lock(op: usize)
 extern "C" fn kova_wait_op_unlock(op: usize)
 extern "C" fn kova_wait_op_trap(initializing: bool)
+extern "C" fn kova_sl_ctx_waker(ctx: usize) -> Wake
 
 fn get[T](address: usize) -> T {
     return unsafe { ptr_load[T](builtin.lossy_to[i64](address), 0) }
@@ -154,6 +155,26 @@ fn claim_locked(op: usize, outcome: i32, arm: usize, result: usize) -> Wake {
     let wake = get[Wake](op + WAKER)
     unsafe { keel_waker_retain(wake) }
     return wake
+}
+
+@export("keel_wait_op_arm_stackless")
+fn wait_arm_stackless(op: usize, ctx: usize) -> bool {
+    wait_reset(op)
+    let wake = unsafe { kova_sl_ctx_waker(ctx) }
+    put[Wake](op + WAKER, wake)
+    return wake.target != 0
+}
+
+@export("keel_wait_op_finish_stackless")
+fn wait_finish_stackless(op: usize, timed_out: bool, canceled: bool) -> i32 {
+    unsafe { kova_wait_op_lock(op) }
+    if canceled || timed_out {
+        let terminal = if canceled { CANCELED } else { TIMED_OUT }
+        let _settled = unsafe { keel_wait_core_settle(op + CORE, 0, get[u64](op + TOKEN), 0, terminal) }
+    }
+    let outcome = wait_outcome(op)
+    unsafe { kova_wait_op_unlock(op) }
+    return outcome
 }
 
 @export("keel_wait_op_try_complete")
