@@ -2,7 +2,7 @@ package rt.host.cache
 
 import rt.fs.atomic.{Temporary, keel_pal_fs_chmod, temp_name}
 import rt.fs.beneath.{CREATE, EXCLUSIVE, WRITE, info, keel_pal_fs_close, keel_pal_fs_sync, regular}
-import rt.fs.cache.{discard_staged, publish_staged}
+import rt.fs.cache.{discard_staged, durable_fsync, publish_staged}
 import rt.fs.file.{transfer}
 import rt.fs.root.{acquire_handle, release_handle}
 import rt.fs.views.{
@@ -193,9 +193,10 @@ pub fn publish_blob(id: i64, path: usize, digest: usize, bytes: i64) -> i32 {
     let size = unsafe { keel_bytes_len(bytes) }
     let data = unsafe { keel_bytes_data(bytes) }
     if size < 0 || (size > 0 && data == 0) { return OTHER }
+    let durable = durable_fsync()
     let fs = acquire_handle(id)
     defer release_handle(fs)
-    let target = walk(fs, c_path(path), false, true) catch error { return error }
+    let target = walk(fs, c_path(path), false, durable) catch error { return error }
     defer walk_close(target)
     let stage_path = unsafe { strchr("cas/v2/tmp/stage", 99) }
     let stage_dir = PathView { address: stage_path, size: 10 }
@@ -213,12 +214,13 @@ pub fn publish_blob(id: i64, path: usize, digest: usize, bytes: i64) -> i32 {
     let length = builtin.lossy_to[usize](size)
     let mut status = transfer(fd, 0, data, length, true, 0)
     if status == OK { status = unsafe { keel_pal_fs_chmod(fd, 292) } }
-    if status == OK { status = unsafe { keel_pal_fs_sync(fd, 0) } }
+    if durable && status == OK { status = unsafe { keel_pal_fs_sync(fd, 0) } }
     if status == OK { status = publish_staged(stage, file, target, data, length) }
     if status != OK { discard_staged(stage, file) }
     let closed = unsafe { keel_pal_fs_close(fd) }
     if status != OK { return status }
     if closed != OK { return closed }
+    if !durable { return OK }
     return unsafe { keel_pal_fs_sync(target.parent, 3) }
 }
 
