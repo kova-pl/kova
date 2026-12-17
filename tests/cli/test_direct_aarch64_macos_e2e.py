@@ -76,7 +76,9 @@ class DirectAarch64MacOsE2E(unittest.TestCase):
             env.update(extra)
         return env
 
-    def build_and_compare(self, name: str, source: str, strict: bool = True) -> tuple[str, str]:
+    def build_and_compare(
+        self, name: str, source: str, strict: bool = True, extra_env: dict[str, str] | None = None
+    ) -> tuple[str, str]:
         with tempfile.TemporaryDirectory(prefix=f"direct-arm64-{name}-") as td:
             p = Path(td)
             src = p / f"{name}.kova"
@@ -88,7 +90,7 @@ class DirectAarch64MacOsE2E(unittest.TestCase):
             backend_flag = "--backend=direct-strict" if strict else "--backend=direct"
             r_dir = subprocess.run(
                 [str(self.kova), "build", backend_flag, str(src), "-o", str(bin_direct), "--keep-obj", str(obj_direct)],
-                env=self.base_env(p / "cache-direct"),
+                env=self.base_env(p / "cache-direct", extra_env),
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -106,7 +108,7 @@ class DirectAarch64MacOsE2E(unittest.TestCase):
 
             r_llvm = subprocess.run(
                 [str(self.kova), "build", "--backend=llvm", str(src), "-o", str(bin_llvm)],
-                env=self.base_env(p / "cache-llvm"),
+                env=self.base_env(p / "cache-llvm", extra_env),
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -383,6 +385,137 @@ fn work_{i}(x: i64, y: i64) -> i64 {{
                 flush=True,
             )
             self.assertLess(med_dir_us, med_llvm_us, "direct_aarch64 CGU codegen must beat LLVM -O0")
+
+    def test_08_stackful_coroutines_yield_channel_sleep(self) -> None:
+        coro_src = """
+extern "C" fn keel_coro_yield() -> void
+extern "C" fn keel_io_reactor_create() -> i64
+extern "C" fn keel_io_reactor_sleep_ns(reactor: i64, ns: i64) -> i64
+extern "C" fn keel_io_reactor_destroy(reactor: i64) -> void
+extern "C" fn keel_sync_chan_create_with_permits(capacity: i64) -> i64
+extern "C" fn keel_sync_chan_send(channel: i64, value: i64) -> i64
+extern "C" fn keel_sync_chan_recv(channel: i64, slot: i64) -> i64
+extern "C" fn keel_sync_chan_destroy(channel: i64) -> void
+extern "C" fn keel_vthread_slot_create() -> i64
+extern "C" fn keel_vthread_slot_value(slot: i64) -> i64
+extern "C" fn keel_vthread_slot_destroy(slot: i64) -> void
+extern "C" fn keel_vthread_local_create(max_tasks: i64) -> i64
+extern "C" fn keel_vthread_spawn_dispatch(manager: i64, entry: i64, arg: i64) -> i64
+extern "C" fn keel_vthread_join(manager: i64, deadline_ns: i64) -> i64
+extern "C" fn keel_vthread_destroy(manager: i64) -> void
+extern "C" fn calloc(count: i64, width: i64) -> i64
+extern "C" fn free(address: i64) -> void
+
+fn producer_coro(ctx: i64) -> void {
+    let ch = unsafe { ptr_load[i64](ctx, 0) }
+    let reactor = unsafe { ptr_load[i64](ctx, 1) }
+    let mut sent_sum: i64 = 0
+    for i in 1..=6 {
+        let val = i * 10
+        unsafe { keel_coro_yield() }
+        let rc = unsafe { keel_sync_chan_send(ch, val) }
+        assert_eq(rc, 1)
+        if i == 3 {
+            let sr = unsafe { keel_io_reactor_sleep_ns(reactor, 1000000) }
+            assert_eq(sr, 0)
+        }
+        sent_sum += val
+    }
+    unsafe { ptr_store[i64](ctx, 2, sent_sum) }
+}
+
+fn consumer_coro(ctx: i64) -> void {
+    let ch = unsafe { ptr_load[i64](ctx, 0) }
+    let slot = unsafe { keel_vthread_slot_create() }
+    assert(slot != 0)
+    let mut sum: i64 = 0
+    let mut weighted: i64 = 0
+    for k in 1..=6 {
+        let rc = unsafe { keel_sync_chan_recv(ch, slot) }
+        assert_eq(rc, 1)
+        let v = unsafe { keel_vthread_slot_value(slot) }
+        unsafe { keel_coro_yield() }
+        sum += v
+        weighted += v * k
+    }
+    unsafe { keel_vthread_slot_destroy(slot) }
+    unsafe { ptr_store[i64](ctx, 3, sum) }
+    unsafe { ptr_store[i64](ctx, 4, weighted) }
+}
+
+@io
+pub fn keel_vthread_entry(entry: i64, arg: i64) -> void {
+    if entry == 1 {
+        producer_coro(arg)
+    } else if entry == 2 {
+        consumer_coro(arg)
+    }
+}
+
+fn main() -> void {
+    let mgr = unsafe { keel_vthread_local_create(8) }
+    assert(mgr != 0)
+    let ch = unsafe { keel_sync_chan_create_with_permits(2) }
+    assert(ch != 0)
+    let reactor = unsafe { keel_io_reactor_create() }
+    assert(reactor != 0)
+    let ctx = unsafe { calloc(5, 8) }
+    assert(ctx != 0)
+    unsafe { ptr_store[i64](ctx, 0, ch) }
+    unsafe { ptr_store[i64](ctx, 1, reactor) }
+
+    assert_eq(unsafe { keel_vthread_spawn_dispatch(mgr, 1, ctx) }, 0)
+    assert_eq(unsafe { keel_vthread_spawn_dispatch(mgr, 2, ctx) }, 0)
+
+    let joined = unsafe { keel_vthread_join(mgr, 0) }
+    assert_eq(joined, 1)
+
+    let sent_sum = unsafe { ptr_load[i64](ctx, 2) }
+    let recv_sum = unsafe { ptr_load[i64](ctx, 3) }
+    let weighted = unsafe { ptr_load[i64](ctx, 4) }
+    print_i64(sent_sum)
+    print_i64(recv_sum)
+    print_i64(weighted)
+
+    unsafe { free(ctx) }
+    unsafe { keel_io_reactor_destroy(reactor) }
+    unsafe { keel_sync_chan_destroy(ch) }
+    unsafe { keel_vthread_destroy(mgr) }
+}
+"""
+        out, _ = self.build_and_compare("stackful_coro", coro_src, extra_env={"KEEL_CGU_COUNT": "1"})
+        self.assertEqual(out, "210\n210\n910\n")
+
+        # Also verify sharded default CGU mode works natively under --backend=direct-strict,
+        # and stackless coro mode is rejected under --backend=direct-strict.
+        with tempfile.TemporaryDirectory(prefix="direct-arm64-coro-sl-") as td:
+            p = Path(td)
+            src = p / "coro_sl.kova"
+            src.write_text(coro_src)
+            b_sharded = p / "b_sharded"
+            r_sharded = subprocess.run(
+                [str(self.kova), "build", "--backend=direct-strict",
+                 "--global-cache-dir", str(p / "c0"), str(src), "-o", str(b_sharded)],
+                env=self.base_env(p / "c0"),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(r_sharded.returncode, 0, r_sharded.stderr)
+            self.assertIn("backend=direct-aarch64", r_sharded.stderr)
+            run_sharded = subprocess.run([str(b_sharded)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(run_sharded.returncode, 0, run_sharded.stderr)
+            self.assertEqual(run_sharded.stdout, "210\n210\n910\n")
+
+            r_strict = subprocess.run(
+                [str(self.kova), "build", "--backend=direct-strict", "--coro-mode=stackless",
+                 "--global-cache-dir", str(p / "c1"), str(src), "-o", str(p / "b1")],
+                env=self.base_env(p / "c1"),
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertNotEqual(r_strict.returncode, 0, "stackless coro must be rejected in direct-strict")
 
 
 if __name__ == "__main__":

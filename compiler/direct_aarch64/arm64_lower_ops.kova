@@ -17,7 +17,9 @@ import stage1.pir.cbpir_format.{
     CBPIR_INTOP_WRAPPING_SUB, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT,
     CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_GE, CBPIR_OP_GT,
     CBPIR_OP_LE, CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOT, CBPIR_OP_REM,
-    CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_TY_BOOL, CBPIR_TY_CHAR,
+    CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_STR_CONCAT, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_CHUNK,
+    CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP, CBPIR_OP_SUSPEND_YIELD,
+    CBPIR_TY_BOOL, CBPIR_TY_CHAR,
     CBPIR_TY_F32, CBPIR_TY_F64, CBPIR_TY_I16, CBPIR_TY_I32, CBPIR_TY_I64, CBPIR_TY_I8,
     CBPIR_TY_ISIZE, CBPIR_TY_U16, CBPIR_TY_U32, CBPIR_TY_U64, CBPIR_TY_U8, CBPIR_TY_USIZE,
     CbpirInst, CbpirPod,
@@ -612,37 +614,25 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
                              ret_tid: u32) -> Result[EvalVal, DirectError] {
     // Stage every argument into a stack slot first so marshaling cannot clobber live temp regs.
     let n = args.len()
-    let staged_slots = DomainVec[i32].try_with_capacity(n) catch {
-        return Err(DirectError.Encode("oom call staging"))
-    }
+    let staged_slots = DomainVec[i32].try_with_capacity(n) catch { return Err(DirectError.Encode("oom")) }
     defer staged_slots.drop()
-    let staged_sizes = DomainVec[i64].try_with_capacity(n) catch {
-        return Err(DirectError.Encode("oom call sizes"))
-    }
+    let staged_sizes = DomainVec[i64].try_with_capacity(n) catch { return Err(DirectError.Encode("oom")) }
     defer staged_sizes.drop()
-    let staged_is_fp = DomainVec[bool].try_with_capacity(n) catch {
-        return Err(DirectError.Encode("oom call fp flags"))
-    }
+    let staged_is_fp = DomainVec[bool].try_with_capacity(n) catch { return Err(DirectError.Encode("oom")) }
     defer staged_is_fp.drop()
-    let staged_signed = DomainVec[bool].try_with_capacity(n) catch {
-        return Err(DirectError.Encode("oom call sign flags"))
-    }
+    let staged_signed = DomainVec[bool].try_with_capacity(n) catch { return Err(DirectError.Encode("oom")) }
     defer staged_signed.drop()
 
     for i in 0..n {
         let av = args.index_get(i)
-        let is_raw_ptr_op = match av.op {
-            Operand.StackAddr(_) => true,
-            Operand.GlobalSym(_) => true,
-            _ => false,
-        }
-        if is_raw_ptr_op && av.type_id == CBPIR_NONE {
+        if av.type_id == CBPIR_NONE {
+            if let Operand.Void = av.op {
+                staged_slots.push(0); staged_sizes.push(0); staged_is_fp.push(false); staged_signed.push(false)
+                continue
+            }
             let slot = fctx.ra.alloc_slot(8, 8)
             fctx.ra.store_op_to_slot(fctx.code, av.op, slot, 8, false)
-            staged_slots.push(slot)
-            staged_sizes.push(8)
-            staged_is_fp.push(false)
-            staged_signed.push(false)
+            staged_slots.push(slot); staged_sizes.push(8); staged_is_fp.push(false); staged_signed.push(true)
             continue
         }
         let al = try cur.type_layout(av.type_id)
@@ -817,9 +807,7 @@ pub fn str_starts_with_ascii(s: String, prefix: String) -> bool {
     let sb = s.as_bytes()
     let pb = prefix.as_bytes()
     if sb.len() < pb.len() { return false }
-    for i in 0..pb.len() {
-        if sb[i] != pb[i] { return false }
-    }
+    for i in 0..pb.len() { if sb[i] != pb[i] { return false } }
     return true
 }
 
@@ -836,10 +824,8 @@ pub fn trim_trailing_eq(s: String) -> String {
 
 pub fn emit_slice_len_op(cur: CbpirCursor, mut fctx: FnLowerCtx,
                          sv: EvalVal, res_tid: u32) -> Result[EvalVal, DirectError] {
-    let off = match sv.op {
-        Operand.Slot(o, _, _, _) => builtin.to[i64](o),
-        _ => { return Err(DirectError.Fallback("non-slot slice/text len")) },
-    }
+    let Operand.Slot(o, _, _, _) = sv.op else { return Err(DirectError.Fallback("non-slot slice/text len")) }
+    let off = builtin.to[i64](o)
     let dst = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(dst)
     if cur.is_text(sv.type_id) {
@@ -847,9 +833,7 @@ pub fn emit_slice_len_op(cur: CbpirCursor, mut fctx: FnLowerCtx,
         fctx.code.ldr_uoff(X17, SP, off + 16, 4, false)
         fctx.code.cmp_imm(X16, 64, false)
         fctx.code.csel(dst, X16, X17, Cond.Cc, true)
-    } else {
-        fctx.code.ldr_uoff(dst, SP, off + 8, 8, false)
-    }
+    } else { fctx.code.ldr_uoff(dst, SP, off + 8, 8, false) }
     return Ok(EvalVal { op: fctx.ra.finish_gp_result(fctx.code, dst, 8, false), type_id: res_tid })
 }
 
@@ -861,18 +845,13 @@ pub fn emit_ptr_indexed_place(cur: CbpirCursor, mut fctx: FnLowerCtx,
     let ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X17)
     let addr_r = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(addr_r)
-    if el.size == 1 {
-        fctx.code.add_reg(addr_r, br, ir, true)
-    } else {
+    if el.size == 1 { fctx.code.add_reg(addr_r, br, ir, true) } else {
         fctx.ra.emit_mul_fold(fctx.code, X17, ir, Operand.Imm(el.size, 8, false), true)
         fctx.code.add_reg(addr_r, br, X17, true)
     }
     fctx.ra.release_op(base_v.op)
     fctx.ra.release_op(idx_v.op)
-    return Ok(PlaceAddr {
-        reg: addr_r, sp_offset: None, type_id: elem_tid,
-        size: el.size, is_float: el.is_float, is_signed: el.is_signed,
-    })
+    return Ok(PlaceAddr { reg: addr_r, sp_offset: None, type_id: elem_tid, size: el.size, is_float: el.is_float, is_signed: el.is_signed })
 }
 
 pub fn emit_struct_extract(cur: CbpirCursor, mut fctx: FnLowerCtx,
@@ -985,6 +964,28 @@ pub fn resolve_local_place(mut fctx: FnLowerCtx, loc: LocalSlot) -> PlaceAddr {
         reg: SP, sp_offset: Some(loc.slot_off), type_id: loc.type_id,
         size: loc.size, is_float: loc.is_float, is_signed: loc.is_signed,
     }
+}
+
+pub fn emit_suspend_call(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit, op: u16,
+                         args: DomainVec[EvalVal], ret_tid: u32) -> Result[EvalVal, DirectError] {
+    let call_args = DomainVec[EvalVal].new()
+    defer call_args.drop()
+    let sym = if op == CBPIR_OP_SUSPEND_YIELD {
+        "keel_coro_yield"
+    } else if op == CBPIR_OP_SUSPEND_SLEEP {
+        for i in 0..args.len() { call_args.push(args.index_get(i)) }
+        "keel_io_reactor_sleep_ns"
+    } else if op == CBPIR_OP_SUSPEND_RECV || op == CBPIR_OP_SUSPEND_SEND {
+        for i in 0..2 {
+            call_args.push(if i < args.len() { args.index_get(i) } else { EvalVal { op: Operand.Imm(0, 8, true), type_id: CBPIR_NONE } })
+        }
+        if op == CBPIR_OP_SUSPEND_RECV { "keel_sync_chan_recv" } else { "keel_sync_chan_send" }
+    } else {
+        call_args.push(if args.len() > 0 { args.index_get(0) } else { EvalVal { op: Operand.Imm(0, 8, false), type_id: CBPIR_NONE } })
+        "keel_wasm_require_chunk"
+    }
+    let out_tid = if op == CBPIR_OP_SUSPEND_YIELD || op == CBPIR_OP_SUSPEND_CHUNK { CBPIR_NONE } else { ret_tid }
+    return emit_aapcs64_call_seq(cur, fctx, unit, call_args, true, Some(unit.intern_sym(sym)), None, out_tid)
 }
 
 pub fn update_kind_to_binop(upd: u32) -> u16 {

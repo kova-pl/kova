@@ -13,10 +13,12 @@ import stage1.direct_aarch64.arm64_obj.{ObjUnit, serialize_arm64_object}
 import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc, exact_pow2_shift}
 import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_CONST_F64, CBPIR_CONST_INT, CBPIR_FN_EXTERN, CBPIR_NONE, CBPIR_OP_ADD,
-    CBPIR_OP_AGGREGATE, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_FIELD,
-    CBPIR_OP_JUMP, CBPIR_OP_LE, CBPIR_OP_LET, CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_PARAM,
-    CBPIR_OP_PHI, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SUB, CBPIR_OP_SUSPEND_YIELD,
-    CBPIR_OP_VAR, CBPIR_OP_WHILE, CBPIR_TY_BOOL, CBPIR_TY_F64, CBPIR_TY_I32, CBPIR_TY_I64,
+    CBPIR_OP_AGGREGATE, CBPIR_OP_BRANCH, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_DEFER,
+    CBPIR_OP_FIELD, CBPIR_OP_JUMP, CBPIR_OP_LE, CBPIR_OP_LET, CBPIR_OP_LT, CBPIR_OP_MUL,
+    CBPIR_OP_PARAM, CBPIR_OP_PHI, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SUB,
+    CBPIR_OP_SUSPEND_CHUNK, CBPIR_OP_SUSPEND_RECV, CBPIR_OP_SUSPEND_SEND, CBPIR_OP_SUSPEND_SLEEP,
+    CBPIR_OP_SUSPEND_YIELD, CBPIR_OP_VAR, CBPIR_OP_WHILE, CBPIR_TY_BOOL, CBPIR_TY_F64, CBPIR_TY_I32,
+    CBPIR_TY_I64,
     CBPIR_TY_PTR, CBPIR_TY_STRUCT, CBPIR_TY_VOID, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM,
     CBPIR_XTAG_VALUE, CbpirBlock, CbpirField, CbpirFuncDecl, CbpirInst, CbpirInternPool, CbpirPod,
     CbpirType,
@@ -239,33 +241,98 @@ fn test_cbpir_lowering_and_fallback() -> Result[void, String] {
     assert_eq(le_word(elf, 0, 4), 0x464c457f)
     assert_eq(le_word(elf, 18, 2), 183)
 
-    // Verify clean fallback error on unsupported opcode (SUSPEND_YIELD)
+    // Verify all 5 stackful coroutine CBPIR_OP_SUSPEND_* opcodes lower cleanly to Mach-O & ELF64
     let _ = t_f64
     let pool2 = try CbpirInternPool.create()
     defer pool2.destroy()
     let v2 = try pool2.intern_type("void", prim_type(CBPIR_TY_VOID))
-    let sf2 = try pool2.intern_sym("coro_fn")
-    let i2 = try pool2.push_extra(0)
+    let i64_2 = try pool2.intern_type("i64", prim_type(CBPIR_TY_I64))
+    let ptr_2 = try pool2.intern_type("ptr", prim_type(CBPIR_TY_PTR))
+    let sf2 = try pool2.intern_sym("coro_all_suspend")
+    let c0 = try pool2.intern_const_scalar(1000, CBPIR_CONST_INT, i64_2)
+    let c1 = try pool2.intern_const_scalar(42, CBPIR_CONST_INT, i64_2)
+    let is2 = pool2.insts.len()
+    // 0: const 1000, 1: const 42
+    pool2.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 0, type_id: i64_2, op0: c0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool2.insts.push(CbpirInst { opcode: CBPIR_OP_CONST, flags: 0, result_id: 1, type_id: i64_2, op0: c1, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    // 2: SUSPEND_YIELD()
     pool2.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_YIELD, flags: 0, result_id: CBPIR_NONE, type_id: v2, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
-    pool2.blocks.push(CbpirBlock { insts_start: i2, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    // 3: SUSPEND_SLEEP(c0, c1)
+    let a_sleep = try pool2.push_extra(0)
+    let _ = try pool2.push_extra(1)
+    pool2.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_SLEEP, flags: 0, result_id: 3, type_id: i64_2, op0: a_sleep, op1: 2, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    // 4: SUSPEND_SEND(c0, c1)
+    let a_send = try pool2.push_extra(0)
+    let _ = try pool2.push_extra(1)
+    pool2.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_SEND, flags: 0, result_id: 4, type_id: i64_2, op0: a_send, op1: 2, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    // 5: SUSPEND_RECV(c0) (1-arg padding -> 2 args)
+    let a_recv = try pool2.push_extra(0)
+    pool2.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_RECV, flags: 0, result_id: 5, type_id: i64_2, op0: a_recv, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    // 6: SUSPEND_CHUNK(c0)
+    let a_chunk = try pool2.push_extra(0)
+    pool2.insts.push(CbpirInst { opcode: CBPIR_OP_SUSPEND_CHUNK, flags: 0, result_id: CBPIR_NONE, type_id: v2, op0: a_chunk, op1: 1, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    // 7: RETURN(5)
+    pool2.insts.push(CbpirInst { opcode: CBPIR_OP_RETURN, flags: 0, result_id: CBPIR_NONE, type_id: v2, op0: 5, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    let _ = ptr_2
+    let b2_insts = try pool2.push_extra(2)
+    let _ = try pool2.push_extra(3)
+    let _ = try pool2.push_extra(4)
+    let _ = try pool2.push_extra(5)
+    let _ = try pool2.push_extra(6)
+    let _ = try pool2.push_extra(7)
+    pool2.blocks.push(CbpirBlock { insts_start: b2_insts, insts_len: 6, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
     pool2.funcs.push(CbpirFuncDecl {
-        name_sym: sf2, link_sym: sf2, export_sym: CBPIR_NONE, ret_type: v2,
+        name_sym: sf2, link_sym: sf2, export_sym: CBPIR_NONE, ret_type: i64_2,
         params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
         flags: 0, pod_index: 0, effect_mask: 0,
     })
     pool2.pods.push(CbpirPod {
-        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 1,
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: builtin.truncate[u32](is2), insts_len: 8,
         spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
         entry_block: 0, reserved: 0,
     })
     let blob2 = try pool2.serialize(0, CBPIR_NONE, CBPIR_NONE, false)
     defer blob2.drop()
     let addr2 = unsafe { builtin.lossy_to[i64](builtin.addr(blob2.as_mut_ptr())) }
-    match direct_aarch64_lower_raw(addr2, blob2.len(), LowerOptions {
+    let coro_macho = direct_aarch64_lower_raw(addr2, blob2.len(), LowerOptions {
         target: DirectTarget.MacOsArm64, source_name: "coro.kova", emit_entry: false,
         export_only: false, shard_fns: None,
+    }) catch err { return Err("suspend Mach-O failed: " + err.message()) }
+    defer coro_macho.drop()
+    assert_eq(le_word(coro_macho, 0, 4), 0xfeedfacf)
+    let coro_elf = direct_aarch64_lower_raw(addr2, blob2.len(), LowerOptions {
+        target: DirectTarget.LinuxAarch64, source_name: "coro.kova", emit_entry: false,
+        export_only: false, shard_fns: None,
+    }) catch err { return Err("suspend ELF64 failed: " + err.message()) }
+    defer coro_elf.drop()
+    assert_eq(le_word(coro_elf, 0, 4), 0x464c457f)
+
+    // Verify clean fallback error on unsupported opcode (CBPIR_OP_DEFER)
+    let pool3 = try CbpirInternPool.create()
+    defer pool3.destroy()
+    let v3 = try pool3.intern_type("void", prim_type(CBPIR_TY_VOID))
+    let sf3 = try pool3.intern_sym("defer_fn")
+    let i3 = try pool3.push_extra(0)
+    pool3.insts.push(CbpirInst { opcode: CBPIR_OP_DEFER, flags: 0, result_id: CBPIR_NONE, type_id: v3, op0: 0, op1: 0, op2: 0, span_id: CBPIR_NONE, scope_id: CBPIR_NONE })
+    pool3.blocks.push(CbpirBlock { insts_start: i3, insts_len: 1, tail_inst: CBPIR_NONE, cleanups_start: 0, cleanups_len: 0, flags: CBPIR_BLKF_ENTRY })
+    pool3.funcs.push(CbpirFuncDecl {
+        name_sym: sf3, link_sym: sf3, export_sym: CBPIR_NONE, ret_type: v3,
+        params_start: 0, params_len: 0, decl_span: CBPIR_NONE, tls_dtor_fn: CBPIR_NONE,
+        flags: 0, pod_index: 0, effect_mask: 0,
+    })
+    pool3.pods.push(CbpirPod {
+        fn_id: 0, blocks_start: 0, blocks_len: 1, insts_start: 0, insts_len: 1,
+        spans_start: 0, spans_len: 0, scopes_start: 0, scopes_len: 0, decl_span_id: CBPIR_NONE,
+        entry_block: 0, reserved: 0,
+    })
+    let blob3 = try pool3.serialize(0, CBPIR_NONE, CBPIR_NONE, false)
+    defer blob3.drop()
+    let addr3 = unsafe { builtin.lossy_to[i64](builtin.addr(blob3.as_mut_ptr())) }
+    match direct_aarch64_lower_raw(addr3, blob3.len(), LowerOptions {
+        target: DirectTarget.MacOsArm64, source_name: "defer.kova", emit_entry: false,
+        export_only: false, shard_fns: None,
     }) {
-        Ok(b) => { b.drop(); return Err("expected fallback for SUSPEND_YIELD") },
+        Ok(b) => { b.drop(); return Err("expected fallback for DEFER") },
         Err(e) => { assert_msg(e.is_fallback(), "expected DirectError.Fallback") },
     }
     return Ok(void)
