@@ -152,6 +152,20 @@ fn main() -> i64 {
     return pair.0
 }
 """),
+    ("parallel_map", "Sync", """import std.iter.par.{ParOptions, parallel_map}
+@thread_bound
+struct Owner { n: i64 }
+fn main() -> i64 {
+    let input: []i64 = [0, 1]
+    let owner = Owner { n: 42 }
+    let options = ParOptions { workers: 2, chunk_size: 1, scratch_bytes: 65536 }
+    let batch = parallel_map[i64, i64, i64](input, options, |item| {
+        return Ok(item + owner.n)
+    }) catch { return 1 }
+    let values = batch catch { return 2 }
+    return values.index_get(0)
+}
+"""),
     ("par_for_each_chunk", "Sync", """import std.iter.par.{ParOptions, par_for_each_chunk, par_map_into}
 import std.collections.{Vec}
 @thread_bound
@@ -189,12 +203,13 @@ def test_parallel_callback_environment(tmp_path, name, bound, source):
 
 
 @pytest.mark.parametrize("call", [
+    "parallel_map[i64, i64, i64](input, options, |item| { return Ok(item + WAIT) })",
     "par_for_each_chunk[i64](output, options, |items| { items[0] = WAIT })",
     "par_map_into[i64, i64](input, output, options, |item| { return item + WAIT })",
 ])
 def test_parallel_slice_callback_cannot_suspend(tmp_path, call):
     path = tmp_path / "main.kova"
-    path.write_text("""import std.iter.par.{ParOptions, par_for_each_chunk, par_map_into}
+    path.write_text("""import std.iter.par.{ParOptions, par_for_each_chunk, par_map_into, parallel_map}
 fn main() -> i64 {
     let input: []i64 = [1, 2]
     let output: []mut i64 = [0, 0]
@@ -207,3 +222,27 @@ fn main() -> i64 {
     assert result.returncode == 1, result
     assert any("E0220" in row and "select" in row and "@no_suspend" in row
                for row in result.stderr.splitlines()), result
+
+
+@pytest.mark.parametrize("attribute,output,error,value,evidence", [
+    ("@thread_bound", "Ticket", "i64", "Ok(Ticket { n: item })", "Send"),
+    ("@thread_bound", "i64", "Ticket", "Err(Ticket { n: item })", "Send"),
+    ("@unique", "Ticket", "i64", "Ok(Ticket { n: item })", "Evacuable"),
+    ("@unique", "i64", "Ticket", "Err(Ticket { n: item })", "Evacuable"),
+    ("", "[]i64", "i64", "Ok(input)", "Evacuable"),
+])
+def test_parallel_map_cross_domain_result(tmp_path, attribute, output, error, value, evidence):
+    path = tmp_path / "main.kova"
+    path.write_text(f"""import std.iter.par.{{ParOptions, parallel_map}}
+{attribute}
+struct Ticket {{ n: i64 }}
+fn main() -> i64 {{
+    let input: []i64 = [1, 2]
+    let options = ParOptions {{ workers: 2, chunk_size: 1, scratch_bytes: 65536 }}
+    let batch = parallel_map[i64, {output}, {error}](input, options, |item| {{ return {value} }})
+    return if batch.is_ok() {{ 42 }} else {{ 1 }}
+}}
+""")
+    result = invoke(tmp_path, "check", path)
+    assert result.returncode == 1, result
+    assert any("error[" in row and evidence in row for row in result.stderr.splitlines()), result
