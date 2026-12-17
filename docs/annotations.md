@@ -1,11 +1,13 @@
 # Public annotations
 
-Application source can use these 19 built-in annotations.
+Application source can use these 22 built-in annotations.
 
 | Annotation | Purpose |
 | --- | --- |
 | `@allow` | Suppress a lint in the annotated scope. |
 | `@annotation` | Declare a user-defined annotation schema on a pure struct. |
+| `@callback_send(job)` | Require Send evidence for the callback environment. |
+| `@callback_sync(job)` | Require Sync evidence for the callback environment. |
 | `@cfg` | Include a declaration for the matching build configuration. |
 | `@deny` | Promote a matching lint to an error. |
 | `@deprecated` | Warn when callers use a declaration scheduled for removal. |
@@ -20,6 +22,7 @@ Application source can use these 19 built-in annotations.
 | `@no_suspend` | Disallow suspension by a function or callback. |
 | `@pure` | Declare a function or callback free of observable side effects. |
 | `@repr` | Specify representation for a struct or enum. |
+| `@scoped(job)` | Require a callback to stay within the invocation, including its joined children. |
 | `@test` | Register a function for test discovery. |
 | `@thread_bound` | Deny Send and Sync on a struct or enum and on values that contain it. This restriction does not grant any ownership or scheduling rights. |
 | `@unique` | Mark a resource-owning type as move-only. |
@@ -31,3 +34,33 @@ The compiler reports `E0920` with a migration hint for annotations that
 have left the public inventory. The bundled compiler, standard library,
 core and runtime can still use implementation annotations in their
 distribution sources.
+
+## Callback contracts
+
+Declare requirements on the function that receives the callback. Each
+annotation accepts a comma-separated list of distinct immutable callable
+parameters. Different annotations can constrain the same parameter.
+
+```kova
+@callback_sync(visit)
+@scoped(visit)
+@io
+fn dispatch(value: i64, visit: fn(i64) -> void) {
+    visit(value)
+}
+```
+
+The caller must supply a named function, a closure whose captures satisfy
+the requested capability, or a parameter that preserves that capability.
+The requirement applies to the environment. Add ordinary generic bounds
+for input or result types that also cross workers. A wrapper that forwards
+a callback must preserve its requirements, including when a new closure
+captures the callback. An ordinary erased function value cannot express
+these contracts. Use a free function or inherent method for the wrapper.
+Trait methods cannot carry them.
+
+`@scoped` checks the receiving body independently. Invoke the callback
+directly, pass it to a verified scoped parameter, or use it within joined
+children. A scoped child may borrow a scoped Sync callback. Sync alone
+does not authorize a detached transfer. The annotations neither schedule
+work nor change ownership or suspension rules.
