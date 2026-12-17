@@ -186,6 +186,12 @@ int32_t keel_sl_block_on_init(keel_sl_init_fn_t init_fn, void* arg, void* out) {
     atomic_init(&sw->refs, 1);
     local_ctx.sync_wait = sw;
     local_ctx.is_sync_block_on = 1;
+    keel_cancel_shield_state_t sh = keel_task_shield_state();
+    if (sh.depth > 0) {
+        local_ctx.cancel_shield_depth = sh.depth;
+        local_ctx.cancel_shield_deadline = sh.deadline_ns;
+        local_ctx.shield_cancel.deadline_ns = sh.deadline_ns > INT64_MAX ? INT64_MAX : (int64_t)sh.deadline_ns;
+    }
 
     keel_task_ctx_t* prev_ctx = keel_sl_swap_ctx(&local_ctx);
     keel_task_envelope_64b_t* prev_env = keel_task_envelope_swap(&local_ctx.envelope);
