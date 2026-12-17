@@ -1,4 +1,4 @@
-# Kova 作用域并行接口与自举迁移提案
+# Kova 作用域并行接口与自举迁移
 
 最初的提案基于 #418 合并版本 `4d9f064a6`。下文保留当时的复现和迁移计划。M13 的调用方式以本节和标准库声明为准。
 
@@ -27,7 +27,43 @@ fn main() -> i64 {
 
 `tests/cli/test_thread_capability.py` 会把完整实现复制到普通包，替换包名并移除仅发行包可用的 `@experimental` 提示，保留全部契约和执行语句。可结合 `tests/issues/082_sync_iter/parallel_drop.kova` 与 `tests/conformance/task_par_and_perf004_p0.kova` 核对自动释放与取消。
 
-## 先确定资源边界
+## M13 实现与验证边界
+
+父任务持有源数据、目标域和槽位至所有子任务退出。每次领取的编号唯一。成功交付后由接收者析构，未交付的已初始化槽由父任务清理。取消不回滚已经发生的副作用。失败时先排空已领取的工作，禁止把一个尚未填满的集合交给调用者。
+
+| 验证项 | 实现 | 可以复查的证据 |
+| --- | --- | --- |
+| 调用后读回切片 | PIR 检查入口固定和配对的 defer，以及本地描述符的来源。只把证据传给原样转发所有实参的包装函数 | `test_scoped_slice_pins.py` |
+| 回调能力 | 按参数绑定与捕获逐层检查。Send 允许移交，Sync 允许并发共享。重复调用的句柄由子任务共享时仅有 Send 不够 | `test_callback_evidence.py`、`test_callback_contract_erasure.py` |
+| 非逃逸与任务借用 | `@scoped` 检查直接调用或向已验证的形参转发。借用还需证实作用域创建、清理登记和退出，检查转发循环 | `test_scoped_callback_contract.py`、`test_task_guard_roles.py` |
+| 原生工作组 | `std.task.native` 管理原子队列、原生线程、部分启动失败时的同步回退和 join。嵌套批次在父 worker 内执行 | `test_native_worker_scope.py` |
+| 结果与跨域迁移 | `parallel_map` 使用预初始化的 Option 槽。每块在 scratch 销毁前迁出结果，按源顺序收集。成功值和业务错误都走现有 evacuate 检查 | `parallel_map.kova`、`parallel_drop.kova`、`test_thread_capability.py` |
+| PIR 验证 | 独立结果槽，按原始挂起函数顺序选首错，避免完成顺序决定诊断 | `test_pir_local_reuse.py` |
+| LLVM CGU | 独立上下文，跳过命中项，按负载派发，失败时排空并拒绝发布不完整批次。串行使用 `KEEL_CGU_JOBS=1` | `test_v051_incremental.py` |
+| 跨包一致性 | bmeta 记录回调契约并要求读者支持扩展，变更使调用方重新检查。移除 par 名称授信。普通包可重编整个迭代实现 | `test_worker_contract_metadata.py`、`test_thread_capability.py` |
+
+泛型包装可以如下声明。调用者可在成功返回后读取直接初始化的输出切片。
+
+```kova
+import std.iter.par.{ParErr, ParOptions, par_map_into}
+
+@scoped(transform)
+@callback_sync(transform)
+fn wrap[T: Sync + Send + Copy](source: []T, output: []mut T, opts: ParOptions,
+                               transform: @no_suspend fn(T) -> T) -> Result[void, ParErr] {
+    return par_map_into[T, T](source, output, opts, transform)
+}
+```
+
+参数重排、重新绑定切片、额外挂起或缺少可见函数体时，不传播上述固定证据。普通 fn 类型不能擦除参数契约，trait 方法还不能声明这些契约。泛型函数体在实例化时检查。跨包可读的回调元数据本身不授权子任务借用。未引入新的 Evacuable trait 语法。
+
+原生入口需要 unsafe。调用方必须保证传入的地址有效、单个槽只有一个写者、回调不依赖其他线程同时启动。PIR 和 LLVM 使用这层接口，以保留按阶段管理的存储和阻塞式原生调用。`std.iter.par` 复用队列，在 TaskMgr 上运行，承诺不同的取消行为。运行时 ABI 仍有专用 lowering，方法名相同不足以触发。没有给编译器或标准库增加回调能力豁免。普通包复测去掉了发行版专用的 `@experimental` 提示标记。
+
+## 基线问题与原始计划
+
+以下记录保留 #418 的旧行为，供对比复现。
+
+### 先确定资源边界
 
 父调用持有输入、共享上下文和结果槽，直到子任务全部完成清理。每项工作独占一个逻辑编号和临时 Arena。工作结果在销毁 Arena 前必须具有独立所有权或已迁出。父调用在 join 后按输入编号取走结果。调度顺序可以不同，CGU 可按负载排序，但必须保留原始编号。
 
@@ -65,11 +101,11 @@ fn wrap[T](source: []T, output: []mut T, opts: ParOptions,
 }
 ```
 
-转发处报 E0905，缺少捕获环境的 Sync 证明。把 T 换成 i64 并去掉泛型参数仍失败。当前 `compiler/native_spawn.kova` 的 worker_callback_contract 识别内置包和函数名，worker_forwarder 按调用方名字接受内部转发。不能为 wrap 再加一条白名单。
+转发处报 E0905，缺少捕获环境的 Sync 证明。把 T 换成 i64 并去掉泛型参数仍失败。基线的 `compiler/native_spawn.kova` 的 worker_callback_contract 识别内置包和函数名，worker_forwarder 按调用方名字接受内部转发。不能为 wrap 再加一条白名单。
 
 `kova test tests/issues/082_sync_iter/parallel.kova` 在基线上未通过。Vec 的可变接收者、未证明无挂起的调用和回调内 select 都需要处理。应把会等待的握手测试移到任务作用域层，保留拒绝挂起变换的负例。禁止靠添加未经证明的注解使测试通过。
 
-## 迁移顺序与验收
+### 迁移顺序与验收
 
 1. 在外部普通包保留直接调用、具名回调、非泛型转发、泛型转发和跨包转发。所有正例必须读回结果。验证闭包保存到全局、转交脱离作用域的任务、捕获非 Sync 值、重叠写入、挂起和返回失效视图均被拒绝。
 2. 在 Typed HIR 函数签名中记录参数级调用约束，分别表示调用方式、环境能力、是否逃逸和是否挂起。公开接口显式声明，函数体证明，调用点逐级检查。将约束写入跨包元数据和缓存键。在 PIR 对正常和异常控制流验证子作用域排空，未知的动态调用必须提供接口保证。用第三方同名函数和多层包装测试后再删除名字特判。
