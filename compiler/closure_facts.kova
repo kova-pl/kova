@@ -9,6 +9,7 @@ import state
 import task_exclusive
 import task_loans
 import aggregates
+import capabilities
 import hir_frontend
 import native_spawn
 import native_cleanup
@@ -42,6 +43,210 @@ fn finish_owned_captures(frame_scope: FrameScope, state: i64) {
     }
 }
 
+// M14.2: A `move` closure owning `@unique` captures is consuming (call-once)
+// only if its body actually moves/consumes at least one owned capture.
+// Read-only / borrowing bodies leave ownership on the closure value itself.
+fn owned_captures_consumed(frame_scope: FrameScope, state: i64) -> bool {
+    if state == 0 || ivec_len(state) <= 3 { return false }
+    let graph = move_graph_of(frame_scope).move_flow
+    let positions = local_table_of(frame_scope).var_positions
+    let mut i = 3
+    while i < ivec_len(state) {
+        let id = ivec_get(state, i)
+        if flow_binding_moved_in_graph(graph, ivec_get(positions, id)) { return true }
+        i += 2
+    }
+    return false
+}
+
+fn discard_owned_capture_drops(frame_scope: FrameScope, state: i64) {
+    if state == 0 || ivec_len(state) <= 3 { return }
+    let positions = local_table_of(frame_scope).var_positions
+    let mut i = 3
+    while i < ivec_len(state) {
+        let id = ivec_get(state, i)
+        flow_discard_drops_for_position(frame_scope, ivec_get(positions, id))
+        i += 2
+    }
+}
+
+// Must run before finish_owned_captures restores the enclosing drop plans.
+// When unwind defers are active, deferred callbacks may reference the
+// capture's drop-flag binding; initialize those flags to 0 without emitting
+// any destructor defer so the body never drops captures it only borrowed.
+fn disarm_owned_capture_flags(frame_scope: FrameScope, state: i64) -> String {
+    if state == 0 || ivec_len(state) <= 3 || move_graph_of(frame_scope).unwind_defers == 0 { return "" }
+    let plans = move_graph_of(frame_scope).var_drop_plans
+    let out = buf_new()
+    let mut i = 3
+    while i < ivec_len(state) {
+        let plan = ivec_get(plans, ivec_get(state, i))
+        let mut j = 0
+        while plan != 0 && j < svec_len(plan) {
+            buf_push_str(out, " (let " + svec_get(plan, j + 1) + " i64 (int 0))")
+            j += 3
+        }
+        i += 2
+    }
+    return buf_as_str(out)
+}
+
+// M14.1: Orthogonal closure fact record (Capture x Invocation x Suspension x Transfer).
+struct ClosureFacts {
+    capture: i64 = CLOSURE_CAPTURE_BORROW,
+    invocation: i64 = CLOSURE_INVOKE_SHARED,
+    suspension: i64 = CLOSURE_SUSPEND_MAY,
+    transfer: i64 = CLOSURE_TRANSFER_UNKNOWN,
+    consumes_capture: bool = false,
+}
+
+fn classify_closure_facts(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,
+                          captures: i64, owned_captures: bool, exclusive_mode: bool, has_exclusive_writes: bool, explicit_once: bool, has_owned_unique: bool, body_consumes: bool, effects: i64, has_callback_params: bool, stack_only_view: bool) -> ClosureFacts {
+    let capture = if owned_captures { CLOSURE_CAPTURE_MOVE }
+        else if exclusive_mode || has_exclusive_writes { CLOSURE_CAPTURE_BORROW_MUT }
+        else { CLOSURE_CAPTURE_BORROW }
+    let invocation = if explicit_once || (has_owned_unique && body_consumes) { CLOSURE_INVOKE_ONCE }
+        else if exclusive_mode { CLOSURE_INVOKE_EXCLUSIVE }
+        else { CLOSURE_INVOKE_SHARED }
+    let suspension = if has_decl_flag(effects, 1) || has_decl_flag(effects, 4) { CLOSURE_SUSPEND_NEVER }
+        else if has_callback_params { CLOSURE_SUSPEND_CONDITIONAL }
+        else { CLOSURE_SUSPEND_MAY }
+    let mut transfer = CLOSURE_TRANSFER_SEND
+    if exclusive_mode || stack_only_view {
+        transfer = CLOSURE_TRANSFER_THREAD_BOUND
+    } else if captures != 0 {
+        let locals = local_table_of(frame_scope)
+        for i in 0..ivec_len(captures) {
+            let ty = var_type(locals, ivec_get(captures, i))
+            if !capability_satisfied(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty, CAP_BOUND_SEND) {
+                transfer = CLOSURE_TRANSFER_THREAD_BOUND
+                break
+            }
+        }
+    }
+    return ClosureFacts {
+        capture: capture,
+        invocation: invocation,
+        suspension: suspension,
+        transfer: transfer,
+        consumes_capture: body_consumes,
+    }
+}
+
+// M14.3: Static reentrancy tracking for active exclusive `mut` callbacks.
+fn active_mut_callback_contains(frame_scope: FrameScope, binding: i64) -> bool {
+    if binding < 0 { return false }
+    let mut node = closure_frame_of(frame_scope).active_mut_callbacks
+    while node != 0 {
+        if ivec_get(node, 1) == binding { return true }
+        node = ivec_get(node, 0)
+    }
+    return false
+}
+
+fn begin_exclusive_callback_call(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, binding: i64) -> i64 {
+    let prev = closure_frame_of(frame_scope).active_mut_callbacks
+    if binding < 0 { return prev }
+    if active_mut_callback_contains(frame_scope, binding) {
+        let name = token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0943",
+            "reentrant invocation of exclusive `mut` closure `" + name + "` while it is already active")
+    }
+    let node = ivec_new()
+    let _prev = ivec_push(node, prev)
+    let _binding = ivec_push(node, binding)
+    state_set_active_mut_callbacks(frame_scope, node)
+    return prev
+}
+
+fn end_exclusive_callback_call(frame_scope: FrameScope, prev: i64) {
+    state_set_active_mut_callbacks(frame_scope, prev)
+}
+
+fn check_exclusive_callback_reentrancy(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, binding: i64) {
+    if binding < 0 || !active_mut_callback_contains(frame_scope, binding) { return }
+    let name = token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding))
+    report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0943",
+        "reentrant access to active exclusive `mut` closure `" + name + "`")
+}
+
+fn check_exclusive_callee_mutable(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, value: String) -> i64 {
+    let binding = operand_binding(frame_scope, value, true)
+    if binding >= 0 && !var_mutable(local_table_of(frame_scope), binding) {
+        let name = token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0203",
+            "invoking an exclusive `mut` closure requires a `mut` binding; declare `let mut " + name + "` or mark the parameter `mut " + name + "`")
+    }
+    return binding
+}
+
+// M14.4: Erase a concrete `AGG_CLOSURE` into a first-class `once fn(...)`.
+// If the concrete closure body does not already drop its `@unique` captures
+// (e.g. a repeatable read-only `move` closure coerced into `once fn`), drop
+// them after the single call so no unique resource can leak.
+fn coerce_closure_to_once_fn(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, expected: i64, actual: i64, value: String) -> String {
+    check_no_alloc(input_scope, frame_scope, report_scope, request_scope, pos, "erase a closure into `once fn`")
+    let closure_id = type_component(decl_scope, actual, 1)
+    let env_name = closure_environment_name(closure_id)
+    let target_fn = closure_function_name(closure_id)
+    let bridge_id = next_closure_id(emit_scope)
+    let bridge_name = "$once_bridge_" + i64_text(bridge_id)
+    let closure_members = member_types(decl_scope, actual)
+    let sig_members = member_types(decl_scope, expected)
+    let ret_ty = ivec_get(sig_members, 0)
+    let ret_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret_ty)
+    let params_buf = buf_new()
+    let loads_buf = buf_new()
+    let call_args = buf_new()
+    let mut i: i64 = 2
+    while i < ivec_len(closure_members) {
+        let cap_idx = i - 2
+        let cap_ty = ivec_get(closure_members, i)
+        let cap_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, cap_ty)
+        let cap_var = "$c" + i64_text(cap_idx)
+        buf_push_str(loads_buf, "LET " + cap_var + " " + cap_kir + " (field (var $environment) capture" + i64_text(cap_idx) + " " + i64_text(cap_idx) + ")\n")
+        buf_push_str(call_args, " (var " + cap_var + ")")
+        i += 1
+    }
+    i = 2
+    while i < ivec_len(sig_members) {
+        let p_idx = i - 2
+        let p_ty = ivec_get(sig_members, i)
+        let p_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, p_ty)
+        let p_var = "$p" + i64_text(p_idx)
+        buf_push_str(params_buf, " " + p_var + ":" + p_kir)
+        buf_push_str(call_args, " (var " + p_var + ")")
+        i += 1
+    }
+    let call_expr = "(call " + target_fn + buf_as_str(call_args) + ")"
+    let mut cleanup = ""
+    if !closure_call_consumes(decl_scope, actual) {
+        let plan = svec_new()
+        let mut ci: i64 = 2
+        while ci < ivec_len(closure_members) {
+            let cap_idx = ci - 2
+            affine_drop_plan(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ivec_get(closure_members, ci), "(var $c" + i64_text(cap_idx) + ")", plan, false, 0)
+            ci += 1
+        }
+        if svec_len(plan) > 0 {
+            cleanup = "EXPR (with_expr void none (block" + affine_drop_body(plan) + "))\n"
+        }
+    }
+    let mut tail = ""
+    if ret_ty == TY_VOID {
+        tail = "EXPR " + call_expr + "\n" + cleanup
+    } else if cleanup == "" {
+        tail = "RET " + call_expr + "\n"
+    } else {
+        tail = "LET $res " + ret_kir + " " + call_expr + "\n" + cleanup + "RET (var $res)\n"
+    }
+    let fn_def = "FN " + bridge_name + " " + ret_kir + " $environment:ref:struct:" + env_name + buf_as_str(params_buf) + "\n" +
+        cgu_helper_annotation(emit_scope) + buf_as_str(loads_buf) + tail + "ENDFN"
+    let _bridge = svec_push(closure_table_of(emit_scope).closure_functions, fn_def)
+    set_last_ty(frame_scope, expected)
+    return "(CLOSURE " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, expected) + " " + bridge_name + " (new " + value + "))"
+}
+
 struct ClosureCaptureFacts {
     stack_only: bool,
     origin: i64,
@@ -73,6 +278,11 @@ fn record_capture_use(input_scope: InputScope, decl_scope: DeclScope, frame_scop
     let base = closure_frame_of(frame_scope).closure_base
     if binding >= 0 { exclusive_note_partition_use(frame_scope, binding) }
     if closure_frame_of(frame_scope).closure_captures == 0 || binding < 0 || binding >= base { return }
+    if active_mut_callback_contains(frame_scope, binding) {
+        let name = token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding))
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0943",
+            "closure captures active exclusive `mut` closure `" + name + "`, which would allow reentrant invocation")
+    }
     record_closure_capture(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, binding)
     exclusive_access(frame_scope, binding, pos)
     task_note_use(decl_scope, frame_scope, binding, false)
@@ -105,9 +315,10 @@ fn has_scoped_mut_binding(domain: FrontendMoveGraph, limit: i64) -> bool {
 fn check_capture_write(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, binding: i64) {
     let frame = closure_frame_of(frame_scope)
     if binding < 0 || binding >= frame.closure_base || frame.closure_captures == 0 { return }
+    if frame.closure_exclusive != 0 && var_mutable(local_table_of(frame_scope), binding) { return }
     let name = token_text(token_buffer_of(input_scope), ivec_get(local_table_of(frame_scope).var_positions, binding))
     report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0203", "cannot mutate `" + name +
-        "` inside a closure: captured variables are read-only snapshots. Pass the destination as a mut callback parameter.")
+        "` inside a closure: captured variables are read-only snapshots. Pass the destination as a mut callback parameter or use a `mut fn(...)` exclusive closure.")
 }
 
 fn classify_closure_capture(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, eval_scope: EvalScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope,

@@ -110,7 +110,12 @@ fn ty_to_kir(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameS
     if kind == 21 {
         let mut prefix: String = "ptr:"
         if raw_pointer_mutable(decl_scope, ty) { prefix = "ptr_mut:" }
-        return prefix + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, type_component(decl_scope, ty, 0))
+        let pointee = type_component(decl_scope, ty, 0)
+        let inner = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pointee)
+        if aggregate_kind(decl_scope, pointee) == AGG_FN && str_len(inner) > 2 && str_at(inner, 0) == 40 {
+            return prefix + str_slice(inner, 1, str_len(inner) - 1)
+        }
+        return prefix + inner
     }
     if kind == 18 {
         let mut prefix: String = "slice:"
@@ -217,6 +222,8 @@ fn append_type_name(input_scope: InputScope, decl_scope: DeclScope, out: i64, ty
         if has_decl_flag(effects, 2) { buf_push_str(out, "@no_alloc ") }
         if has_decl_flag(effects, 1) { buf_push_str(out, "@no_suspend ") }
         if c_function_pointer(decl_scope, ty) { buf_push_str(out, "extern \"C\" ") }
+        if has_decl_flag(effects, FN_INVOKE_ONCE) { buf_push_str(out, "once ") }
+        else if has_decl_flag(effects, FN_INVOKE_EXCLUSIVE) { buf_push_str(out, "mut ") }
         buf_push_str(out, "fn(")
         append_type_names(input_scope, decl_scope, out, member_types(decl_scope, ty), 2, ", ")
         buf_push_str(out, ") -> ")
@@ -317,6 +324,17 @@ fn require_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fra
         return false
     }
     if same_function_shape(decl_scope, expected, actual) {
+        if site == "spawn callable" && !fn_is_exclusive(decl_scope, actual) &&
+            c_function_pointer(decl_scope, expected) == c_function_pointer(decl_scope, actual) &&
+            effect_superset(function_effects(decl_scope, actual), function_effects(decl_scope, expected)) {
+            return true
+        }
+        if invocation_rank(function_effects(decl_scope, actual)) > invocation_rank(function_effects(decl_scope, expected)) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202",
+                "cannot convert `" + diagnostic_type_name(input_scope, decl_scope, actual) + "` to `" +
+                diagnostic_type_name(input_scope, decl_scope, expected) + "` in " + site)
+            return false
+        }
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0729", "function value in " + site + " lacks required effect guarantees")
         return false
     }
@@ -677,9 +695,35 @@ fn kir_callable_type(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     return buf_as_str(out)
 }
 
+fn invocation_rank(word: i64) -> i64 {
+    if has_decl_flag(word, FN_INVOKE_ONCE) { return CLOSURE_INVOKE_ONCE }
+    if has_decl_flag(word, FN_INVOKE_EXCLUSIVE) { return CLOSURE_INVOKE_EXCLUSIVE }
+    return CLOSURE_INVOKE_SHARED
+}
+
+fn fn_is_once(decl_scope: DeclScope, ty: i64) -> bool {
+    return aggregate_kind(decl_scope, ty) == AGG_FN && has_decl_flag(function_effects(decl_scope, ty), FN_INVOKE_ONCE)
+}
+
+fn fn_is_exclusive(decl_scope: DeclScope, ty: i64) -> bool {
+    return aggregate_kind(decl_scope, ty) == AGG_FN && has_decl_flag(function_effects(decl_scope, ty), FN_INVOKE_EXCLUSIVE)
+}
+
+fn closure_invocation_mode(decl_scope: DeclScope, ty: i64) -> i64 {
+    let kind = aggregate_kind(decl_scope, ty)
+    if kind == AGG_FN { return invocation_rank(function_effects(decl_scope, ty)) }
+    if kind == AGG_CLOSURE { return invocation_rank(function_effects(decl_scope, type_component(decl_scope, ty, 0))) }
+    return CLOSURE_INVOKE_SHARED
+}
+
+fn closure_call_consumes(decl_scope: DeclScope, ty: i64) -> bool {
+    return closure_invocation_mode(decl_scope, ty) == CLOSURE_INVOKE_ONCE
+}
+
 fn function_compatible(decl_scope: DeclScope, expected: i64, actual: i64) -> bool {
     return same_function_shape(decl_scope, expected, actual) &&
         c_function_pointer(decl_scope, expected) == c_function_pointer(decl_scope, actual) &&
+        invocation_rank(function_effects(decl_scope, actual)) <= invocation_rank(function_effects(decl_scope, expected)) &&
         effect_superset(function_effects(decl_scope, actual), function_effects(decl_scope, expected))
 }
 
@@ -834,6 +878,7 @@ fn type_reaches_from(input_scope: InputScope, decl_scope: DeclScope, frame_scope
         // NoDrop cannot prove a receiver may migrate. Only actual value
         // members matter, not the declarations of unused methods.
         if kind == AGG_DYN { return true }
+        if kind == AGG_FN && has_decl_flag(ivec_get(types, 1), FN_INVOKE_EXCLUSIVE) { return true }
         if kind >= AGG_STRUCT && kind <= AGG_ENUM && has_decl_flag(ivec_get(entry, 7), DECL_THREAD_BOUND) { return true }
         if kind == AGG_REF || kind == AGG_SLICE || kind == AGG_MAYBE_UNINIT {
             return type_reaches_from(input_scope, decl_scope, frame_scope, emit_scope, report_scope,
@@ -843,6 +888,13 @@ fn type_reaches_from(input_scope: InputScope, decl_scope: DeclScope, frame_scope
     // An erased receiver can carry a destructor even if every locally
     // visible implementation is trivial. Borrowed parameters remain unarmed.
     if (property == 2 || property == REACH_OWNED_DYN) && kind == AGG_DYN { return !dyn_no_drop(decl_scope, ivec_get(types, 0)) }
+    // M14.3/M14.4: `once fn(...)` is linear (must be called or moved once);
+    // `mut fn(...)` is affine/unique (non-Copy exclusive handle).
+    if kind == AGG_FN {
+        let word = ivec_get(types, 1)
+        if has_decl_flag(word, FN_INVOKE_ONCE) && (property == 2 || property == 9) { return true }
+        if has_decl_flag(word, FN_INVOKE_EXCLUSIVE) && property == 2 { return true }
+    }
     if property == 7 && arena_storage_type(input_scope, decl_scope, ty) { return true }
     if property == REACH_EXPLICIT_DOMAIN && (kind == AGG_DYN || kind == AGG_CLOSURE ||
         (kind == AGG_FN && callable_carries_environment(ivec_get(types, 1))) ||
@@ -1013,9 +1065,17 @@ fn coerce_value(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Fra
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712", "a closure capturing an `@view` cannot escape its local scope")
         return value
     }
-    if aggregate_kind(decl_scope, expected) == AGG_FN && consuming_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual) {
-        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "a closure owning an `@unique` capture cannot become a repeatable `fn`; use a consuming generic parameter such as `move job: J`")
-        return value
+    if aggregate_kind(decl_scope, expected) == AGG_FN && aggregate_kind(decl_scope, actual) == AGG_CLOSURE {
+        let actual_sig = type_component(decl_scope, actual, 0)
+        if fn_is_once(decl_scope, expected) && !fn_is_exclusive(decl_scope, actual_sig) &&
+            !type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual) &&
+            function_compatible(decl_scope, expected, actual_sig) {
+            return coerce_closure_to_once_fn(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, expected, actual, value)
+        }
+        if consuming_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, actual) {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0713", "a closure owning an `@unique` capture cannot become a repeatable `fn`; use a consuming generic parameter such as `move job: J` or `once fn(...)`")
+            return value
+        }
     }
     if aggregate_kind(decl_scope, expected) == 8 && expected != actual && actual >= 0 {
         if is_bind_local_kir(input_scope, value) {

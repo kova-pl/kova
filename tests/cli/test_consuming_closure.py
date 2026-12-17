@@ -36,7 +36,7 @@ fn main() {
 """)
     result = kova.run("run", "--verify-llvm", "--sanitize=mem", source)
     assert result.stdout.decode().splitlines() == [
-        "run 2", "drop 2", "drop 3", "drop 4", "again 5", "again 5", "drop 1",
+        "run 2", "drop 3", "drop 4", "again 5", "again 5", "drop 2", "drop 1",
     ]
 
 
@@ -67,8 +67,9 @@ fn main() {
 
 
 @pytest.mark.parametrize("use, code", [
-    ("f(); f()", "E0208"),
-    ("f(); invoke(move f)", "E0208"),
+    ("g(); g()", "E0208"),
+    ("g(); invoke(move g)", "E0208"),
+    ("invoke(move g); g()", "E0208"),
     ("invoke(move f); f()", "E0208"),
     ("a.drop()", "E0208"),
     ("let copy = f", "E0713"),
@@ -82,6 +83,8 @@ fn repeat(job: fn()) { job(); job() }
 fn main() {
     let a = Ticket { id: 1 }
     let f = move || { println(f"run {a.id}") }
+    let b = Ticket { id: 2 }
+    let g = move || { b.drop() }
     """ + use + """
 }
 """)

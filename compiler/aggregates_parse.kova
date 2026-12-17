@@ -109,16 +109,24 @@ fn parse_primary_type(input_scope: InputScope, decl_scope: DeclScope, frame_scop
         }
         return parse_function_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, FN_ABI_EXTERN_C)
     }
-    if peek_kind(input_scope, frame_scope) == TOK_AT || at_kw(input_scope, frame_scope, "fn") {
+    if peek_kind(input_scope, frame_scope) == TOK_AT || at_kw(input_scope, frame_scope, "fn") ||
+        ((at_kw(input_scope, frame_scope, "once") || at_kw(input_scope, frame_scope, "mut")) &&
+         token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1) == "fn") {
         let flags = parse_annotation_prefix(input_scope, decl_scope, frame_scope, report_scope, request_scope, "fn_type")
         if flags < 0 {
             return -1
+        }
+        let mut invoke_flag: i64 = 0
+        if consume_kw(input_scope, frame_scope, "once") {
+            invoke_flag = FN_INVOKE_ONCE
+        } else if consume_kw(input_scope, frame_scope, "mut") {
+            invoke_flag = FN_INVOKE_EXCLUSIVE
         }
         if !consume_kw(input_scope, frame_scope, "fn") {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0101", "expected `fn` after function-type annotations")
             return -1
         }
-        return parse_function_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, declared_effect_mask(flags))
+        return parse_function_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, declared_effect_mask(flags) | invoke_flag)
     }
     if consume_kw(input_scope, frame_scope, "ref") {
         let qualifier = consume_ref_qualifier(input_scope, frame_scope)
@@ -356,6 +364,9 @@ fn scoped_mut_type_syntax(input_scope: InputScope, start: i64) -> (i64, i64) {
         while ivec_get(token_buffer_of(input_scope).tok_kinds, i) == TOK_AT && ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1) == TOK_IDENT {
             i += 2
         }
+    }
+    if token_text(token_buffer_of(input_scope), i) == "once" || token_text(token_buffer_of(input_scope), i) == "mut" {
+        i += 1
     }
     if token_text(token_buffer_of(input_scope), i) != "fn" || ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1) != TOK_LPAREN { return (0, -1) }
     i += 2
@@ -705,10 +716,16 @@ fn collect_type_alias_dependencies(input_scope: InputScope, decl_scope: DeclScop
                 if !consume_kind(input_scope, frame_scope, TOK_RBRACKET) { break }
                 continue
             }
-        } else if peek_kind(input_scope, frame_scope) == TOK_LPAREN || peek_kind(input_scope, frame_scope) == TOK_AT || at_kw(input_scope, frame_scope, "fn") || at_kw(input_scope, frame_scope, "extern") {
+        } else if peek_kind(input_scope, frame_scope) == TOK_LPAREN || peek_kind(input_scope, frame_scope) == TOK_AT || at_kw(input_scope, frame_scope, "fn") || at_kw(input_scope, frame_scope, "extern") ||
+            ((at_kw(input_scope, frame_scope, "once") || at_kw(input_scope, frame_scope, "mut")) &&
+             token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1) == "fn") {
             if consume_kw(input_scope, frame_scope, "extern") && !consume_kind(input_scope, frame_scope, TOK_STR) { break }
             while consume_kind(input_scope, frame_scope, TOK_AT) {
                 if read_annotation(input_scope, frame_scope, report_scope, request_scope) == 0 { break }
+            }
+            if (at_kw(input_scope, frame_scope, "once") || at_kw(input_scope, frame_scope, "mut")) &&
+                token_text(token_buffer_of(input_scope), cur_pos(frame_scope) + 1) == "fn" {
+                advance(input_scope, frame_scope)
             }
             nested.function_parameters = consume_kw(input_scope, frame_scope, "fn")
             if !consume_kind(input_scope, frame_scope, TOK_LPAREN) { break }

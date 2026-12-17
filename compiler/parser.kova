@@ -2073,7 +2073,12 @@ fn parse_indirect_call(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         return "(void)"
     }
     let contract = function_effects(decl_scope, ty)
+    let consuming_once = has_decl_flag(contract, FN_INVOKE_ONCE)
+    let exclusive_call = has_decl_flag(contract, FN_INVOKE_EXCLUSIVE)
     let effects = conditional_callback_effects(decl_scope, frame_scope, value, contract)
+    if consuming_once && body_frame_of(frame_scope).guard_depth > 0 {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845", "match guard cannot consume a closure")
+    }
     if body_frame_of(frame_scope).guard_depth > 0 && has_decl_flag(effects, 1) && !has_decl_flag(contract, 1) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845", "match guard cannot call a suspendable callback")
     }
@@ -2087,6 +2092,7 @@ fn parse_indirect_call(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     let _handle: i64 = ivec_push(params, ty)
     add_operand(operands, value, "", ty)
     let types: i64 = member_types(decl_scope, ty)
+    if consuming_once && ivec_len(types) > 2 { ivec_set(operands, OPERAND_CONSUMING_RECEIVER, 1) }
     let mut i: i64 = 2
     while i < ivec_len(types) {
         let _param: i64 = ivec_push(params, ivec_get(types, i))
@@ -2099,8 +2105,17 @@ fn parse_indirect_call(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     // conservative contract already checked by check_indirect_call_effects.
     let target = effect_callable(frame_scope, value)
     let selected = if target > 0 { effect_parameter_index(decl_table_of(decl_scope), target - 1) << 1 } else { 0 }
+    let mut prev_mut_cb: i64 = closure_frame_of(frame_scope).active_mut_callbacks
+    if exclusive_call {
+        let exclusive_binding = check_exclusive_callee_mutable(input_scope, frame_scope, report_scope, request_scope, pos, value)
+        prev_mut_cb = begin_exclusive_callback_call(input_scope, frame_scope, report_scope, request_scope, pos, exclusive_binding)
+    }
     let arguments = if scoped { parse_scoped_mut_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, ty, operands) }
         else { parse_effect_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, "function value", params, CALLBACK_PARAMETERS, operands, selected, -1) }
+    if exclusive_call { end_exclusive_callback_call(frame_scope, prev_mut_cb) }
+    if consuming_once {
+        flow_move_operand(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, value)
+    }
     if !scoped && has_mutable_arguments(operands) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0203", "`mut` argument requires a direct function call")
     }
@@ -2134,6 +2149,8 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
             effects = effects & ~SCOPED_MUT_INFER_RETURN
         }
     }
+    let explicit_once = has_decl_flag(effects, FN_INVOKE_ONCE)
+    let exclusive_mode = has_decl_flag(effects, FN_INVOKE_EXCLUSIVE)
     let locations: i64 = ivec_new()
     let params: i64 = ivec_new()
     parse_closure_parameters(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, expected, locations, params)
@@ -2148,6 +2165,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     let old_captures: i64 = closure_frame_of(frame_scope).closure_captures
     let old_base: i64 = closure_frame_of(frame_scope).closure_base
     let old_sends = closure_frame_of(frame_scope).closure_sends
+    let old_exclusive = closure_frame_of(frame_scope).closure_exclusive
     let old_ret: i64 = body_frame_of(frame_scope).return_ty
     let old_inferred: i64 = closure_frame_of(frame_scope).closure_return_ty
     let old_flags: i64 = body_frame_of(frame_scope).current_fn_flags
@@ -2184,6 +2202,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     state_set_closure_captures(frame_scope, captures)
     state_set_closure_base(frame_scope, base)
     state_set_closure_sends(frame_scope, if spawning { 1 } else { 0 })
+    state_set_closure_exclusive(frame_scope, if exclusive_mode { 1 } else { 0 })
     state_set_closure_return_ty(frame_scope, -1)
     if ret < 0 { state_set_return_ty(frame_scope, -3) } else { state_set_return_ty(frame_scope, ret) }
     let scoped_action = has_decl_flag(old_flags, SCOPED_MUT_BODY_FLAG) &&
@@ -2263,17 +2282,28 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     } else if ret != 3 && !block_exits(frame_scope) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0202", "closure must produce a return value")
     }
+    let has_owned_unique = owners != 0 && ivec_len(owners) > 3
+    let body_consumes = has_owned_unique && owned_captures_consumed(frame_scope, owners)
+    let body_owns_drops = has_owned_unique && (body_consumes || spawning || explicit_once)
+    let mut disarmed_flags = ""
     if owned_captures {
-        // Returns and `try` already emit exit events for enclosing bindings.
-        // Check fallthrough as well and treat unique captures as owned inputs.
-        flow_exit_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0, cur_pos(frame_scope) - 1)
-        finish_owned_captures(frame_scope, owners)
+        if body_owns_drops {
+            // Returns and `try` already emit exit events for enclosing bindings.
+            // Check fallthrough as well and treat unique captures as owned inputs.
+            flow_exit_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, 0, cur_pos(frame_scope) - 1)
+            finish_owned_captures(frame_scope, owners)
+        } else {
+            disarmed_flags = disarm_owned_capture_flags(frame_scope, owners)
+            discard_owned_capture_drops(frame_scope, owners)
+            finish_owned_captures(frame_scope, owners)
+        }
     }
     move_flow_finish(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope)
     let closure_buffer = form_builder_of(emit_scope).kir_buf
     let raw_body = end_capture(emit_scope, previous)
-    let consuming = owners != 0 && ivec_len(owners) > 3
-    let body = if consuming { buf_as_str(ivec_get(owners, 2)) + raw_body } else { raw_body }
+    let body = if body_owns_drops { buf_as_str(ivec_get(owners, 2)) + raw_body }
+        else if disarmed_flags != "" { disarmed_flags + raw_body }
+        else { raw_body }
     state_set_inline_mode(frame_scope, mode)
     if type_contains_view(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ret) {
         report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0712", "a closure cannot return an `@view` value")
@@ -2282,6 +2312,7 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     state_set_closure_captures(frame_scope, old_captures)
     state_set_closure_base(frame_scope, old_base)
     state_set_closure_sends(frame_scope, old_sends)
+    state_set_closure_exclusive(frame_scope, old_exclusive)
     state_set_return_ty(frame_scope, old_ret)
     state_set_closure_return_ty(frame_scope, old_inferred)
     state_set_current_fn_flags(frame_scope, old_flags)
@@ -2300,13 +2331,27 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     state_set_loop_depth(frame_scope, old_loop)
     state_set_ambient_manager_depth(frame_scope, old_ambient)
     set_block_exit(frame_scope, old_exit)
-    let signature: i64 = function_type(decl_scope, eval_scope, pos, params, ret, effects)
+    let final_effects = if (has_owned_unique && (body_consumes || spawning)) || explicit_once { effects | FN_INVOKE_ONCE }
+        else if exclusive_mode { effects | FN_INVOKE_EXCLUSIVE }
+        else { effects }
+    let signature: i64 = function_type(decl_scope, eval_scope, pos, params, ret, final_effects)
     let target: String = closure_function_name(id)
     let task_access = closure_frame_of(frame_scope).loan
     scoped_callback_capture(frame_scope, pos, captures, effect_scope, task_access.role == TASK_CHILD)
     task_finish(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, outer_task, captures, effect_scope, target, pos)
     hir_frontend_inline_block(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, closure_buffer, body, "", TY_VOID)
-    if ivec_len(captures) == 0 {
+    if ivec_len(captures) == 0 && !exclusive_mode {
+        if effect_scope > 0 {
+            let mut node = st_effect_nodes(frame_scope).index_get(effect_scope - 1)
+            let facts = classify_closure_facts(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
+                captures, owned_captures, false, false, explicit_once, has_owned_unique, body_consumes, final_effects, false, false)
+            node.closure_capture_kind = facts.capture
+            node.closure_invoke_kind = facts.invocation
+            node.closure_suspend_kind = facts.suspension
+            node.closure_transfer_kind = facts.transfer
+            node.closure_consumes_capture = facts.consumes_capture
+            let _recorded = st_effect_nodes(frame_scope).set(effect_scope - 1, node)
+        }
         let omitted = hir_frontend_lift(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, target, ret, kir_block(body, ""), "", 0)
         save_closure_body(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, target, ret, buf_as_str(param_kir), body, omitted)
         set_last_ty(frame_scope, signature)
@@ -2323,9 +2368,12 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     let initializers: i64 = buf_new()
     let capture_parameters: i64 = buf_new()
     let loads: i64 = buf_new()
+    let writebacks: i64 = buf_new()
     let mut exclusive_slots = 0
-    let mut stack_only: bool = spawning || isolating || consuming
+    let mut stack_only_view: bool = false
+    let mut stack_only: bool = spawning || isolating || (has_owned_unique && !explicit_once)
     let mut managed_origin: i64 = if old_ambient > 0 { old_ambient * 4 + PLACEMENT_ARENA } else { 0 }
+    let env_ref_expr = if exclusive_mode && stack_only { "(un * (var $environment))" } else { "(var $environment)" }
     i = 0
     while i < ivec_len(captures) {
         let binding: i64 = ivec_get(captures, i)
@@ -2341,7 +2389,10 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         domain_read(frame_scope, binding, pos)
         let capture = classify_closure_capture(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
             pos, binding, spawning, isolating, owned_captures)
-        if capture.stack_only { stack_only = true }
+        if capture.stack_only {
+            stack_only = true
+            stack_only_view = true
+        }
         managed_origin = merge_placement_origins(managed_origin, capture.origin)
         buf_push_str(fields, " " + field + ":" + kir_type)
         let source = if writes && task_access.exclusive_child {
@@ -2353,9 +2404,25 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         } else { var_kir_value(frame_scope, binding) }
         buf_push_str(initializers, " " + field + "=" + source)
         buf_push_str(capture_parameters, " " + name + ":" + kir_type)
-        buf_push_str(loads, " (let " + name + " " + kir_type + " (field (var $environment) " +
+        buf_push_str(loads, " (let " + name + " " + kir_type + " (field " + env_ref_expr + " " +
             field + " " + i64_text(i) + "))")
+        if exclusive_mode && var_mutable(local_table_of(frame_scope), binding) {
+            buf_push_str(writebacks, " (set (field " + env_ref_expr + " " + field + " " + i64_text(i) + ") (var " + name + "))")
+        }
         i += 1
+    }
+    let mut exclusive_guard_prefix = ""
+    if exclusive_mode {
+        let active_idx = i64_text(ivec_len(captures))
+        let active_field = if stack_only { "capture" + active_idx } else { "$active" }
+        if stack_only { let _active_ty: i64 = ivec_push(shape, 0) }
+        buf_push_str(fields, " " + active_field + ":i64")
+        buf_push_str(initializers, " " + active_field + "=(int 0)")
+        let active_place = "(field " + env_ref_expr + " " + active_field + " " + active_idx + ")"
+        exclusive_guard_prefix = " (expr (ASSERT (bin == " + active_place + " (int 0)) " + kir_string("reentrant invocation of exclusive mut closure") + "))" +
+            " (set " + active_place + " (int 1))" +
+            buf_as_str(loads) +
+            " (defer (block" + buf_as_str(writebacks) + " (set " + active_place + " (int 0))))"
     }
     if effect_scope > 0 {
         let mut node = st_effect_nodes(frame_scope).index_get(effect_scope - 1)
@@ -2368,6 +2435,13 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
             let _slot = ivec_push(node.closure_callback_params, slot + 2)
             let _source = ivec_push(node.closure_callback_params, ivec_get(local_table_of(frame_scope).var_positions, binding))
         }
+        let facts = classify_closure_facts(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope,
+            captures, owned_captures, exclusive_mode, exclusive_slots != 0, explicit_once, has_owned_unique, body_consumes, final_effects, node.closure_callback_params != 0, stack_only_view)
+        node.closure_capture_kind = facts.capture
+        node.closure_invoke_kind = facts.invocation
+        node.closure_suspend_kind = facts.suspension
+        node.closure_transfer_kind = facts.transfer
+        node.closure_consumes_capture = facts.consumes_capture
         if task_access.role == TASK_BODY && exclusive_active(task_access) {
             node.exclusive_roots = Some(exclusive_roots(frame_scope, task_access))
             node.exclusive_symbol = target
@@ -2400,15 +2474,24 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
         return "(void)"
     }
     if stack_only {
-        let omitted = hir_frontend_lift(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, target, ret, kir_block(body, ""), "", 0)
-        save_closure_body(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, target, ret, buf_as_str(capture_parameters) + buf_as_str(param_kir), body, omitted)
+        if exclusive_mode {
+            save_closure_body(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, target, ret, " $environment:ptr_mut:struct:" + environment + buf_as_str(param_kir), exclusive_guard_prefix + body, false)
+        } else {
+            let omitted = hir_frontend_lift(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, target, ret, kir_block(body, ""), "", 0)
+            save_closure_body(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, target, ret, buf_as_str(capture_parameters) + buf_as_str(param_kir), body, omitted)
+        }
         set_last_ty(frame_scope, intern_type(decl_scope, eval_scope, pos, 17, shape))
         return remember_effect_callable(decl_scope, frame_scope, captured, -effect_scope)
     }
     check_no_alloc(input_scope, frame_scope, report_scope, request_scope, pos, "capture a closure environment")
-    let omitted = hir_frontend_lift(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, target, ret, kir_block(body, ""), environment, captures)
-    save_closure_body(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, target, ret, " $environment:ref:struct:" + environment + buf_as_str(param_kir),
-        buf_as_str(loads) + body, omitted)
+    if exclusive_mode {
+        save_closure_body(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, target, ret, " $environment:ref:struct:" + environment + buf_as_str(param_kir),
+            exclusive_guard_prefix + body, false)
+    } else {
+        let omitted = hir_frontend_lift(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, target, ret, kir_block(body, ""), environment, captures)
+        save_closure_body(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, target, ret, " $environment:ref:struct:" + environment + buf_as_str(param_kir),
+            buf_as_str(loads) + body, omitted)
+    }
     let handle = "(CLOSURE " + ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, signature) + " " + target + " (new " + captured + "))"
     let value = remember_effect_callable(decl_scope, frame_scope, hir_frontend_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, handle, signature, target, environment, captures), -effect_scope)
     if managed_origin != 0 {
@@ -2429,26 +2512,38 @@ fn parse_captured_call(input_scope: InputScope, decl_scope: DeclScope, frame_sco
     let effects: i64 = function_effects(decl_scope, signature)
     check_dispatch_suspend(input_scope, frame_scope, report_scope, request_scope, pos, "closure", effects, false)
     check_indirect_call_effects(input_scope, decl_scope, frame_scope, eval_scope, report_scope, request_scope, pos, "closure", value, effects)
-    let environment: String = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value)
     let args: i64 = operand_list()
-    let consuming = consuming_closure(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    let consuming = closure_call_consumes(decl_scope, ty)
+    let exclusive_call = has_decl_flag(effects, FN_INVOKE_EXCLUSIVE)
     if consuming && ivec_len(sig_types) > 2 { ivec_set(args, OPERAND_CONSUMING_RECEIVER, 1) }
     let params: i64 = ivec_new()
-    let mut i: i64 = 2
-    while i < ivec_len(closure_types) {
-        let item: i64 = ivec_get(closure_types, i)
-        let index: String = i64_text(i - 2)
-        let field: String = "(field " + environment + " capture" + index + " " + index + ")"
-        add_operand(args, field, "", item)
-        let _param: i64 = ivec_push(params, item)
-        i += 1
+    let mut prev_mut_cb: i64 = closure_frame_of(frame_scope).active_mut_callbacks
+    if exclusive_call {
+        let exclusive_binding = check_exclusive_callee_mutable(input_scope, frame_scope, report_scope, request_scope, pos, value)
+        prev_mut_cb = begin_exclusive_callback_call(input_scope, frame_scope, report_scope, request_scope, pos, exclusive_binding)
+        let ptr_ty = raw_pointer_type(decl_scope, eval_scope, pos, ty, true)
+        let env_ptr = scoped_mut_address(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ptr_ty, value)
+        add_operand(args, env_ptr, "", ptr_ty)
+        let _param: i64 = ivec_push(params, ptr_ty)
+    } else {
+        let environment: String = temporary_value(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, value)
+        let mut i: i64 = 2
+        while i < ivec_len(closure_types) {
+            let item: i64 = ivec_get(closure_types, i)
+            let index: String = i64_text(i - 2)
+            let field: String = "(field " + environment + " capture" + index + " " + index + ")"
+            add_operand(args, field, "", item)
+            let _param: i64 = ivec_push(params, item)
+            i += 1
+        }
     }
-    i = 2
+    let mut i: i64 = 2
     while i < ivec_len(sig_types) {
         let _param: i64 = ivec_push(params, ivec_get(sig_types, i))
         i += 1
     }
     let arguments: String = parse_arguments(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, pos, name, params, CALLBACK_PARAMETERS, args)
+    if exclusive_call { end_exclusive_callback_call(frame_scope, prev_mut_cb) }
     if consuming {
         if body_frame_of(frame_scope).guard_depth > 0 {
             report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0845", "match guard cannot consume a closure")
@@ -2774,8 +2869,11 @@ fn infer_scoped_callback_type(input_scope: InputScope, decl_scope: DeclScope, fr
     state_set_active_type_params(frame_scope, parameters)
     state_set_active_type_args(frame_scope, args)
     let flags = parse_annotation_prefix(input_scope, decl_scope, frame_scope, report_scope, request_scope, "fn_type")
+    let mut invoke_flag: i64 = 0
+    if consume_kw(input_scope, frame_scope, "once") { invoke_flag = FN_INVOKE_ONCE }
+    else if consume_kw(input_scope, frame_scope, "mut") { invoke_flag = FN_INVOKE_EXCLUSIVE }
     let _fn = consume_kw(input_scope, frame_scope, "fn")
-    let ty = read_function_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, source, declared_effect_mask(flags), true)
+    let ty = read_function_type(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, source, declared_effect_mask(flags) | invoke_flag, true)
     state_set_active_type_params(frame_scope, old_parameters)
     state_set_active_type_args(frame_scope, old_args)
     set_pos(frame_scope, saved)
@@ -6104,8 +6202,18 @@ fn mutable_entry_signature(input_scope: InputScope, decl_scope: DeclScope, frame
             let binding = if mutable { cleanup_place_name(frame_scope, i) } else { var_kir_name(local_table_of(frame_scope), i) }
             buf_push_str(out, binding + ":")
         }
-        if mutable { buf_push_str(out, "ptr_mut:") }
-        buf_push_str(out, ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ivec_get(types, i)))
+        let param_ty = ivec_get(types, i)
+        let param_kir = ty_to_kir(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, param_ty)
+        if mutable {
+            buf_push_str(out, "ptr_mut:")
+            if aggregate_kind(decl_scope, param_ty) == AGG_FN && str_len(param_kir) > 2 && str_at(param_kir, 0) == 40 {
+                buf_push_str(out, str_slice(param_kir, 1, str_len(param_kir) - 1))
+            } else {
+                buf_push_str(out, param_kir)
+            }
+        } else {
+            buf_push_str(out, param_kir)
+        }
     }
     return buf_as_str(out)
 }
