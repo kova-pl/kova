@@ -178,7 +178,7 @@ The following sections preserve the original author’s measurements. The settin
   - Preserves deterministic lock ordering: all shards are claimed sequentially in partition order before spawning workers.
   - Bounded worker pool defaults to `KEEL_CGU_JOBS=4` (capped `1..8`), with per-shard scratch arena destroyed immediately after each shard finishes to keep RSS flat.
   - Publishes and appends objects/cache keys in original partition order; aborts cleanly after joining all workers on first failure (`atomic_store_u64`).
-  - Disable/rollback switch: `KOVA_CGU_STATIC_BATCH=1` restores static-batch scheduling.
+  - M12 used `KOVA_CGU_STATIC_BATCH=1` to reproduce the static measurements below. M13.7 removed that switch and the static scheduler. Use `KEEL_CGU_JOBS=1` to run serially, or leave it unset to use the host CPU count capped at eight workers. Parallel builds use `std.task.native`, drain claimed shards after cancellation, and report the earliest failure in scheduling order before publishing any misses.
 - **Verification & Same-Host Benchmark (Workload C cold-cache build, `build/m12/m12_6_cgu_bench_warm.json`)**:
   - **C Debug**: `static_j2` 4948.6 ms (379.9 MiB) → `dyn_j4_default` **4602.7 ms (-7.0%)** (379.3 MiB, -0.6 MiB); `dyn_j1` 5403.0 ms; `dyn_j8` 4509.6 ms (379.8 MiB). All 4 modes produced byte-identical binary (`sha256: 0e3f4a47d92fe601`).
   - **C Release**: `static_j2` 4758.7 ms (331.2 MiB) → `dyn_j4_default` **4206.4 ms (-11.6%)** (331.4 MiB, +0.2 MiB); `dyn_j1` 5070.7 ms; `dyn_j8` 4366.3 ms (331.5 MiB). All 4 modes produced byte-identical binary (`sha256: 93b872ce8ebb275e`).
