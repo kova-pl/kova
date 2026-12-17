@@ -1,6 +1,42 @@
 # M12 Bootstrap Compiler Performance & Architecture Convergence Report (KOV-1765)
 
-## Environment & Pinned Baselines
+## Review of PR #418
+
+The comparison below supersedes the earlier Linux experiment for the revised code. The historical numbers describe a different build, OS and linker configuration.
+
+### Method
+
+- Apple M2 Max, macOS 27.0.1 arm64. Release Stage 3 compilers. Debug and Release refer to the **program** compiled (`--opt=0` or `--release`).
+- Base `adce4845c`, submitted PR `348110a02`, revised compiler `914eb1ca4`. Rotate all three compiler orders, reverse workload order on alternating rounds. Discard one warm-up round and report medians of ten measured rounds per cell.
+- Use a new project and isolated global, local and bridge caches per sequence. Build, repeat unchanged, then change a private return value from 3 to 5 in the last package. Run each executable and check its numeric output, including the expected +2 after editing. First build means empty Kova caches with a warm host filesystem.
+- A uses four libraries and 200 functions. C uses 12 libraries with 32 generic types each. Peak RSS is the median of first-build process-tree peaks sampled every 2 ms. Shared pages can be counted more than once. LSP measures three sessions of 30 edits each after warm-up.
+- Each cell below reads **base → submitted → revised**.
+
+| Program | First (ms) | No-op (ms) | Private edit (ms) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|
+| A debug | 355.8 → 318.1 → 358.1 | 136.5 → 27.6 → 27.9 | 227.3 → 226.2 → 235.8 | 128.1 → 160.4 → 125.0 |
+| A release | 358.7 → 319.1 → 366.4 | 126.3 → 27.5 → 27.7 | 232.8 → 234.0 → 242.0 | 144.6 → 178.2 → 120.1 |
+| C debug | 1360.8 → 877.4 → 1026.5 | 900.9 → 27.9 → 27.6 | 1013.4 → 680.5 → 691.5 | 236.4 → 315.6 → 233.9 |
+| C release | 1742.0 → 1029.8 → 1337.9 | 862.2 → 27.4 → 27.5 | 1117.6 → 774.2 → 778.8 | 255.4 → 342.1 → 259.3 |
+
+Single-file LSP median edit latency was 1.479 → 0.968 → 1.229 ms.
+
+Against base, generic first-build time fell by 24.6% (Debug) and 23.2% (Release). Generic private edits took 31.8% and 30.3% less time, respectively. The revised Release build trades some of the submitted cold throughput for validated inputs and a lower memory peak (342.1 to 259.3 MiB). A first builds took 0.6–2.2% longer and private edits 3.7–3.9% longer. Small differences may include host noise. No-op targets were met across all four rows. Private edits still exceed the M12 targets of 150 ms for A and 500/550 ms for C.
+
+
+### Scope and remaining work
+
+- The verified PIR path captures resolution directories, aliases, project inputs and metadata before compilation. Ordinary bundled source files are checked against the bytes the loader read. Untracked sources disable publication. No-op reuse must still validate the closed link action. Enabling legacy frontend caching separately exercises its own KIR and std bundle checks.
+- Declaration evidence survives a disabled or evicted provider memo. Replay still runs frontend verification. The two bounded providers and larger instance memo do not implement general dependency invalidation or shared definition-level typed bodies.
+- Dynamic CGU scheduling defaults to two workers. Parallel borrow checking covers suspending PODs. Zero workers cause a serial fallback for code generation and a reported allocation error for verification. There is no adaptive memory budget. The LLVM work is an audit.
+- LSP reuse is limited to self-contained successful single-file overlays. Imports and projects reanalyze to handle a dependency appearing without an edit to the open file.
+- The Mac bootstrap reached byte-identical Stage 2 and Stage 3 KIR, archives and executables. The release compact runtime omits compiler counter export. Arena counter checks require linking the same archive with the full runtime. The original Linux static-link costs and Windows behavior need separate retesting.
+
+## Historical Linux experiments before review
+
+The following sections preserve the original author’s measurements. The settings and decisions below refer to the submitted build. In particular, its four-worker default, Linux seed hash implementation and LSP eligibility changed during review.
+
+### Environment & Pinned Baselines
 - **Compiler baseline**: `kova-pl/kova` `rewrite/v051-m78` @ `adce4845c02443b8048be2f90d5755cef5c132ed`
 - **Optimization branch**: `perf/kov-1765`
 - **UI consumer baseline**: `kova-pl/ui` `rewrite/v051-m11-ui` @ `3e60940fa1f2a023e7bfbc8a2f1bee21118a87ac`
@@ -65,16 +101,7 @@
 1. **M12.1 (Generic Digest Amplification)**: On Workload C, `KOVA_BMETA_STATS=1` reports `roots=768 candidate_scans=384 unique_deps=384 source_hashes=1152 cache_hits=0 summary_items=1152`. `bmeta_shared_body_digest_impl` (`compiler/bmeta_emit.kova`) rebuilds `seen`, rescans identifier candidates via `index.names`, recomputes `bmeta_fingerprint(source_tokens(...))`, and sorts summaries from scratch on every generic specialization.
 2. **M12.4 (No-Op Fastpath Bypass)**: Default Verified PIR builds (`compiler/kova_s1_codegen.kova:1199`) enter `stage1_compile_pir_target` before `host_frontend_begin`, leaving `project == 0` and `capture.dirs` empty so `hno_record_link` skips no-op publication; additionally, on static Linux musl toolchains, link cache logs `cannot fingerprint dynamic loader`.
 
-## Stage Ledger
-| Stage | Status | Commit | Summary |
-|---|---|---|---|
-| M12.1a | Done | `c966a10d7` |
-| M12.1b | Done | `1daa8cc66` |
-| M12.2 | Done | `8bf1beb15` |
-| M12.3 | Done | `d8f3d4081` |
-| M12.4 | Done | `10a7c1b19` |
-| M12.5 | Done | (this commit) | Added fast-reject ordering (`pod_count` -> `decl_reads_count` -> `effect_mask` -> `decl_reads_digest` -> `payload`) in `lkpp_match_replay_reason` while preserving full cryptographic & validator evidence invariants. | Wired `host_noop_build` + `host_frontend_begin_noop` / `host_frontend_record_noop_sources` into default Verified PIR builds (`kova_s1_driver.kova`, `kova_s1_codegen.kova`, `host_frontend_cache_session.kova`), fixed arena lifetime & added `KEEL_VERIFY_MIDEND`/`KOVA_PIR_PIPELINE` to no-op key. No-op hits in 9.0–9.9ms (29x–137x speedup). | Expanded `specialize_function` exact-instance memo (128 -> 1024 slots, mixed hash, populate on `register_signature`), added `KOVA_SPEC_STATS=1` & `KOVA_SPEC_FAST_MEMO=0` toggle. | Added typed in-memory query loop for constant & layout providers (`KpirReadCapture`), separate read-suppression stack, bounded eviction, `KOVA_QUERY_STATS=1`, `KOVA_QUERY_VERIFY_PARITY=1`, `KOVA_QUERY_CACHE=0`. | Memoized snapshot-scoped `BmetaBodyIndex` span/dep digests (-96.9% scans & source hashes, 0 parity drift). | Added `KOVA_BMETA_STATS=1` counters, split `hno_record_link` / `hno_begin_project` diagnostics under `KEEL_DEBUG_FRONTEND=1`, and recorded same-host A/A baselines. |
-
+## Original implementation experiments (Linux)
 
 ### M12.1b Results — Snapshot-Scoped `BmetaBodyIndex` Digest Memoization
 - **Parity**: `KOVA_BMETA_VERIFY_PARITY=1` passed with 0 mismatches across all 768 generic roots on Workload C.
@@ -179,7 +206,7 @@
 
 ---
 
-## M12.10 · Final Full Acceptance Gate & Complete M12.1–M12.10 Ledger
+## M12.10 · Original Linux acceptance run
 
 - **Compiler Baseline**: `kova-pl/kova` `rewrite/v051-m78` @ `adce4845c02443b8048be2f90d5755cef5c132ed`
 - **UI Consumer Baseline**: `kova-pl/ui` `rewrite/v051-m11-ui` @ `3e60940fa1f2a023e7bfbc8a2f1bee21118a87ac`
@@ -219,7 +246,7 @@
 ### 3. Bootstrap Fixed-Point, UI Consumer & Correctness Gates
 
 - **Stage-1 Boundary Audit**: **PASS** (`445` modules, `2654` edges, `0` cycles, `0` facade inversions, `0` layering violations).
-- **Stage-0 → Stage-1 → Stage-2 → Stage-3 Byte-Identical Fixed Point**: **PASS**
+- **Stage-2 and Stage-3 Byte-Identical Fixed Point**: **PASS**
   - `stage2.kir == stage3.kir`: `d7cc729e8fa46b22ab1f5d10818a97a3749ec17f89bf06afdca16fe01d06bdff`
   - `stage2.a   == stage3.a`:   `9e9b959b5f9f1aa474c8b42b045f5f8f71fec199eaf168946d4dddbe769d5c99`
   - `kova-stage2 == kova-stage3`: `b15f888d57e78bb6105f13acebc70ac43b411d2659dc668b63a3f0cdc3f34d0b`
@@ -229,7 +256,7 @@
 - **LSP Lifecycle & 2,000-Version Memory Leak Gate**: `test_snapshot_lifecycle.py --versions 40` **PASS**; `probe_resident_memory.py` **0 bytes leaked** across 2,000 `edit`/`reopen`/`churn` cycles (`35.1 MiB` flat).
 - **Pre-existing Environment Note**: `scripts/verify_closure_ownership.sh build` C harness links `build/libkeel_rt.a` directly without `build/libkova_rt_core.a` on Linux glibc `ld` (pre-existing script link order; all 29 Kova closure/borrow CLI tests in `test_borrowing_callback.py` and `test_consuming_closure.py` passed).
 
-### 4. Complete 10-Stage Ledger (`M12.1 → M12.10`)
+### 4. Original scope by stage (`M12.1 → M12.10`)
 
 | Stage | Commits | Outcome |
 |---|---|---|
