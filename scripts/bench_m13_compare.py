@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import resource
 import shutil
 import statistics
@@ -114,6 +115,11 @@ def measure(command, workspace, env, lib, trace, kova):
         if trace:
             rows = [json.loads(line) for line in output.splitlines() if line.startswith(b"{")]
             if kova:
+                # Capture/forms are nested in frontend. Target includes codegen/link.
+                row["pir_us"] = {
+                    phase.decode(): int(us) for phase, us in
+                    re.findall(rb"^kova pir timing (\w+) us=(\d+)", output, re.MULTILINE)
+                }
                 [row["timings"]] = [r for r in rows if "project_resolve_us" in r]
             else:
                 artifacts = [r for r in rows if r.get("reason") == "compiler-artifact"]
@@ -137,6 +143,7 @@ def sequence(workspace, case, profile, version, tools, lib, trace):
         command = [tools[version[:3]], "build", ".",
                    "--release" if profile == "release" else "--opt=0", "-o", binary]
         if trace:
+            env["KOVA_PIR_TIMINGS"] = "1"
             command.extend(["--timings", "--format=json"])
     else:
         env.update(RUSTC=tools["rustc"], CARGO_HOME=str(workspace / "cargo-home"))
