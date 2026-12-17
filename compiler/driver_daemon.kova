@@ -15,7 +15,7 @@ import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{sha256_hex}
-import std.json.{JsonBuilder}
+import std.json.{JsonBuilder, JsonCursor}
 import std.mem.{ArenaMgr}
 import std.process.{env_get}
 import std.text.{copy_string, starts_with}
@@ -878,4 +878,64 @@ pub fn driver_daemon_try_exec(argv: DomainVec[String], compiler: String,
     if resp.stdout != "" && !out(resp.stdout) { return Some(DRIVER_USAGE) }
     if resp.stderr != "" && !err(resp.stderr) { return Some(DRIVER_USAGE) }
     return Some(resp.exit_code)
+}
+
+pub fn driver_daemon_now_ms() -> i64 {
+    return daemon_now_ms()
+}
+
+fn daemon_decode_dev_register_session_id(payload: String, fallback: String) -> Option[String] {
+    let cursor = JsonCursor.create(payload)
+    cursor.expect_object_start() catch { return None }
+    let mut ok = false
+    let mut sid = fallback
+    while true {
+        let field_opt = cursor.next_object_field() catch { return None }
+        let Some(field) = field_opt else { break }
+        if field == "ok" {
+            ok = cursor.read_bool() catch { return None }
+        } else if field == "session_id" {
+            sid = cursor.read_string() catch { return None }
+        } else {
+            cursor.skip_value() catch { return None }
+        }
+    }
+    cursor.expect_eof() catch { return None }
+    return if ok { Some(sid) } else { None }
+}
+
+pub fn driver_daemon_dev_register(compiler: String, sock_override: String, session_id: String,
+                                  workspace_root: String, target: String, hotpatch_sock: String,
+                                  watch_paths: DomainVec[String]) -> Option[(String, String)] {
+    let compiler_exe = daemon_compiler_executable(compiler)
+    let compiler_digest = daemon_compiler_digest(compiler_exe)
+    let sock_path = daemon_resolve_socket(sock_override, compiler_digest)
+    let pong = daemon_ping(sock_path, 200) catch { return None }
+    if !pong.ok { return None }
+    let req = daemon_encode_dev_register_request(session_id, workspace_root, target, hotpatch_sock, watch_paths)
+    let raw = daemon_rpc(sock_path, req, 500, 2000) catch { return None }
+    let Some(sid) = daemon_decode_dev_register_session_id(raw, session_id) else { return None }
+    return Some((sock_path, sid))
+}
+
+pub fn driver_daemon_dev_unregister(sock_path: String, session_id: String) -> bool {
+    if sock_path == "" || session_id == "" { return false }
+    let req = daemon_encode_dev_unregister_request(session_id)
+    let res = daemon_rpc(sock_path, req, 500, 2000)
+    return res.is_ok()
+}
+
+pub fn driver_daemon_exec_capture(compiler: String, sock_path: String,
+                                  req_argv: DomainVec[String]) -> Option[DaemonExecResponse] {
+    if sock_path == "" || req_argv.len() < 2 { return None }
+    let compiler_exe = daemon_compiler_executable(compiler)
+    let compiler_digest = daemon_compiler_digest(compiler_exe)
+    let cwd = unsafe { keel_os_cwd() }
+    let env = daemon_snapshot_environ(true)
+    defer env.drop()
+    let req = daemon_encode_exec_request(compiler_digest, cwd, req_argv, env)
+    let raw = daemon_rpc(sock_path, req, 500, 300000) catch { return None }
+    let resp = daemon_decode_exec_response(raw) catch { return None }
+    if !resp.ok { return None }
+    return Some(resp)
 }
