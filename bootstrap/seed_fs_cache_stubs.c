@@ -294,14 +294,9 @@ int32_t keel_host_lstat_raw(const char *path, keel_host_stat *output) {
     return 0;
 #endif
 }
-#if defined(__linux__)
-extern unsigned char *SHA256(const unsigned char *data, size_t len, unsigned char *out);
-#endif
 uint8_t *keel_host_sha256(const uint8_t *data, uint32_t length, uint8_t *output) {
 #if defined(__APPLE__)
     return CC_SHA256(data, length, output);
-#elif defined(__linux__)
-    return SHA256(data, (size_t)length, output);
 #else
     (void)data; (void)length; (void)output; return NULL;
 #endif
