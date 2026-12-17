@@ -242,6 +242,8 @@ class StreamingPasses(unittest.TestCase):
         self.assertIn("run(count, jobs, address, entry)", dispatch)
         self.assertLess(dispatch.index("if !complete"), dispatch.index("ptr_load[PbTaskResult]"))
         self.assertNotIn("keel_os_worker_start", verifier)
+        self.assertNotIn("__alloc_state", verifier)
+        self.assertNotIn("__free_state", verifier)
         self.assertIn("job.pools.pods.index_get(job.suspend_indices.index_get(idx))", worker)
         self.assertIn("pb_verify_function(job.pools, pod,", worker)
 

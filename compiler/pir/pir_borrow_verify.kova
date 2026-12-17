@@ -7,7 +7,8 @@ import pir_exclusive
 import pir_model.{PirReadPools, PirModule, PirPod, PirBorrowType, PirRows, PirError, PIR_NONE, PirSpan8}
 import pir_relations.{pir_verify_relations}
 import pir_verify_scc.{pir_symbol, pir_verify_scc, PirEffectContract, PirEffectViolation, PIR_EFFECT_SUSPEND}
-import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.alloc.{Layout, SystemAllocator}
+import std.mem.{ArenaMgr}
 import std.text.{parse_i64}
 import std.task.native.{WorkerScope, native_workers, work_next}
 import pir_borrow.{PirBorrowNode, pir_live_borrow_at_suspend}
@@ -473,15 +474,17 @@ fn pb_verify_suspend_pods_parallel(pir: PirModule, pools: PirReadPools, suspend_
                                    jobs: i64) -> Result[Option[PirSemanticIssue], PirError] {
     let count = suspend_indices.len()
     let stride = sizeof[PbTaskResult]()
-    let results_addr = __alloc_state(count * stride)
-    if results_addr == 0 { return Err(PirError.OutOfMemory) }
-    defer __free_state(results_addr)
+    let Some(bytes) = count.checked_mul(stride) else { return Err(PirError.OutOfMemory) }
+    let mut allocator = SystemAllocator.create()
+    let results_layout = Layout { size: bytes, align: alignof[PbTaskResult]() }
+    let results_addr = allocator.alloc(results_layout) catch { return Err(PirError.OutOfMemory) }
+    defer allocator.free(results_addr, results_layout)
 
     // The read-only tables and job live until every worker has joined.
     // Only the owner of an index writes its scalar result, never an arena view.
-    let address = __alloc_state(sizeof[PbVerifyJob]())
-    if address == 0 { return Err(PirError.OutOfMemory) }
-    defer __free_state(address)
+    let job_layout = Layout { size: sizeof[PbVerifyJob](), align: alignof[PbVerifyJob]() }
+    let address = allocator.alloc(job_layout) catch { return Err(PirError.OutOfMemory) }
+    defer allocator.free(address, job_layout)
     let job = PbVerifyJob {
         results_addr: results_addr, pools: pools, suspend_indices: suspend_indices,
         types: types, may_suspend: may_suspend, loans: loans, relays: relays,
