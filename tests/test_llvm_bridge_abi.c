@@ -905,6 +905,963 @@ static void test_worker_self_exec(const char *directory)
 }
 #endif
 
+/* ---------------------------------------------------------------------------
+ * M18-B: Direct CBPIR v1 -> llvm::IRBuilder lowering C ABI unit tests
+ * --------------------------------------------------------------------------- */
+typedef struct {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t header_size;
+    uint64_t total_size;
+    uint64_t dir_offset;
+    uint32_t section_count;
+    uint32_t module_flags;
+    uint32_t pkg_name_sym;
+    uint32_t entry_fn_id;
+    uint8_t  blake3[24];
+} test_cbpir_header;
+
+typedef struct {
+    uint32_t kind;
+    uint32_t stride;
+    uint64_t offset;
+    uint64_t count;
+} test_cbpir_dir;
+
+typedef struct {
+    uint32_t str_off;
+    uint32_t str_len;
+    uint64_t hash;
+} test_cbpir_sym;
+
+typedef struct {
+    uint8_t  kind;
+    uint8_t  flags;
+    uint16_t tag_bits;
+    uint32_t align;
+    uint32_t name_sym;
+    uint32_t pkg_fp_sym;
+    uint32_t first;
+    uint32_t second;
+    uint32_t extra_start;
+    uint32_t extra_len;
+} test_cbpir_type;
+
+typedef struct {
+    uint32_t name_sym;
+    uint32_t type_id;
+    uint32_t align;
+    uint32_t flags;
+} test_cbpir_field;
+
+typedef struct {
+    uint32_t name_sym;
+    uint32_t params_start;
+    uint32_t params_len;
+    uint32_t tag;
+} test_cbpir_variant;
+
+typedef struct {
+    uint8_t  kind;
+    uint8_t  flags;
+    uint16_t pad;
+    uint32_t name_sym;
+    uint32_t target_sym;
+    uint32_t type_id;
+    uint32_t extra_start;
+    uint32_t extra_len;
+    uint64_t context_id;
+} test_cbpir_global;
+
+typedef struct {
+    uint32_t name_sym;
+    uint32_t link_sym;
+    uint32_t export_sym;
+    uint32_t ret_type;
+    uint32_t params_start;
+    uint32_t params_len;
+    uint32_t decl_span;
+    uint32_t tls_dtor_fn;
+    uint32_t flags;
+    uint32_t pod_index;
+    uint64_t effect_mask;
+} test_cbpir_func;
+
+typedef struct {
+    uint32_t fn_id;
+    uint32_t blocks_start;
+    uint32_t blocks_len;
+    uint32_t insts_start;
+    uint32_t insts_len;
+    uint32_t spans_start;
+    uint32_t spans_len;
+    uint32_t scopes_start;
+    uint32_t scopes_len;
+    uint32_t decl_span_id;
+    uint32_t entry_block;
+    uint32_t reserved;
+} test_cbpir_pod;
+
+typedef struct {
+    uint32_t insts_start;
+    uint32_t insts_len;
+    uint32_t tail_inst;
+    uint32_t cleanups_start;
+    uint32_t cleanups_len;
+    uint32_t flags;
+} test_cbpir_block;
+
+typedef struct {
+    uint16_t opcode;
+    uint16_t flags;
+    uint32_t result_id;
+    uint32_t type_id;
+    uint32_t op0;
+    uint32_t op1;
+    uint32_t op2;
+    uint32_t span_id;
+    uint32_t scope_id;
+} test_cbpir_inst;
+
+typedef struct {
+    uint64_t bits_or_off;
+    uint32_t len_or_hi;
+    uint32_t type_id;
+} test_cbpir_const;
+
+typedef struct {
+    uint32_t line;
+    uint16_t col;
+    uint16_t file_id;
+} test_cbpir_span;
+
+typedef struct {
+    uint32_t path_sym;
+    uint32_t flags;
+} test_cbpir_file;
+
+static void test_pir_wire_sizes(void)
+{
+    CHECK(sizeof(test_cbpir_header) == 64);
+    CHECK(sizeof(test_cbpir_dir) == 24);
+    CHECK(sizeof(test_cbpir_sym) == 16);
+    CHECK(sizeof(test_cbpir_type) == 32);
+    CHECK(sizeof(test_cbpir_field) == 16);
+    CHECK(sizeof(test_cbpir_variant) == 16);
+    CHECK(sizeof(test_cbpir_global) == 32);
+    CHECK(sizeof(test_cbpir_func) == 48);
+    CHECK(sizeof(test_cbpir_pod) == 48);
+    CHECK(sizeof(test_cbpir_block) == 24);
+    CHECK(sizeof(test_cbpir_inst) == 32);
+    CHECK(sizeof(test_cbpir_const) == 16);
+    CHECK(sizeof(test_cbpir_span) == 8);
+    CHECK(sizeof(test_cbpir_file) == 8);
+}
+
+#define TB_NONE 0xFFFFFFFFu
+#define TB_CAP 256
+
+typedef struct {
+    char strtab[4096];
+    uint32_t strtab_len;
+    test_cbpir_sym syms[TB_CAP];
+    uint32_t sym_count;
+    test_cbpir_type types[TB_CAP];
+    uint32_t type_count;
+    test_cbpir_field fields[TB_CAP];
+    uint32_t field_count;
+    test_cbpir_variant variants[TB_CAP];
+    uint32_t variant_count;
+    test_cbpir_global globals[TB_CAP];
+    uint32_t global_count;
+    test_cbpir_func funcs[TB_CAP];
+    uint32_t func_count;
+    test_cbpir_pod pods[TB_CAP];
+    uint32_t pod_count;
+    test_cbpir_block blocks[TB_CAP];
+    uint32_t block_count;
+    test_cbpir_inst insts[TB_CAP];
+    uint32_t inst_count;
+    uint32_t extra_u32[1024];
+    uint32_t extra_count;
+    test_cbpir_const consts[TB_CAP];
+    uint32_t const_count;
+    test_cbpir_span spans[TB_CAP];
+    uint32_t span_count;
+    test_cbpir_file files[TB_CAP];
+    uint32_t file_count;
+} cbpir_builder;
+
+static void cb_init(cbpir_builder *b) { memset(b, 0, sizeof(*b)); }
+
+static uint32_t cb_sym(cbpir_builder *b, const char *s)
+{
+    uint32_t len = (uint32_t)strlen(s);
+    uint32_t off = b->strtab_len;
+    CHECK(off + len + 1 < sizeof(b->strtab));
+    memcpy(b->strtab + off, s, len + 1);
+    b->strtab_len += len + 1;
+    CHECK(b->sym_count < TB_CAP);
+    uint32_t id = b->sym_count++;
+    b->syms[id].str_off = off;
+    b->syms[id].str_len = len;
+    b->syms[id].hash = 0;
+    return id;
+}
+
+static uint32_t cb_type(cbpir_builder *b, uint8_t kind, uint8_t flags, uint16_t tag_bits,
+                        uint32_t align, uint32_t name_sym, uint32_t first, uint32_t second,
+                        uint32_t extra_start, uint32_t extra_len)
+{
+    CHECK(b->type_count < TB_CAP);
+    uint32_t id = b->type_count++;
+    b->types[id].kind = kind;
+    b->types[id].flags = flags;
+    b->types[id].tag_bits = tag_bits;
+    b->types[id].align = align;
+    b->types[id].name_sym = name_sym;
+    b->types[id].pkg_fp_sym = TB_NONE;
+    b->types[id].first = first;
+    b->types[id].second = second;
+    b->types[id].extra_start = extra_start;
+    b->types[id].extra_len = extra_len;
+    return id;
+}
+
+static uint32_t cb_field(cbpir_builder *b, uint32_t name_sym, uint32_t type_id, uint32_t align, uint32_t flags)
+{
+    CHECK(b->field_count < TB_CAP);
+    uint32_t id = b->field_count++;
+    b->fields[id].name_sym = name_sym;
+    b->fields[id].type_id = type_id;
+    b->fields[id].align = align;
+    b->fields[id].flags = flags;
+    return id;
+}
+
+static uint32_t cb_extra(cbpir_builder *b, uint32_t w)
+{
+    CHECK(b->extra_count < 1024);
+    uint32_t id = b->extra_count++;
+    b->extra_u32[id] = w;
+    return id;
+}
+
+static uint32_t cb_const_int(cbpir_builder *b, uint64_t val, uint32_t type_id)
+{
+    CHECK(b->const_count < TB_CAP);
+    uint32_t id = b->const_count++;
+    b->consts[id].bits_or_off = val;
+    b->consts[id].len_or_hi = 0; /* CBPIR_CONST_INT */
+    b->consts[id].type_id = type_id;
+    return id;
+}
+
+static uint32_t cb_inst(cbpir_builder *b, uint16_t op, uint16_t flags, uint32_t res_id,
+                        uint32_t type_id, uint32_t op0, uint32_t op1, uint32_t op2, uint32_t span_id)
+{
+    CHECK(b->inst_count < TB_CAP);
+    uint32_t id = b->inst_count++;
+    b->insts[id].opcode = op;
+    b->insts[id].flags = flags;
+    b->insts[id].result_id = res_id;
+    b->insts[id].type_id = type_id;
+    b->insts[id].op0 = op0;
+    b->insts[id].op1 = op1;
+    b->insts[id].op2 = op2;
+    b->insts[id].span_id = span_id;
+    b->insts[id].scope_id = TB_NONE;
+    return id;
+}
+
+static uint32_t cb_block(cbpir_builder *b, uint32_t insts_start, uint32_t insts_len, uint32_t flags)
+{
+    CHECK(b->block_count < TB_CAP);
+    uint32_t id = b->block_count++;
+    b->blocks[id].insts_start = insts_start;
+    b->blocks[id].insts_len = insts_len;
+    b->blocks[id].tail_inst = TB_NONE;
+    b->blocks[id].cleanups_start = 0;
+    b->blocks[id].cleanups_len = 0;
+    b->blocks[id].flags = flags;
+    return id;
+}
+
+static uint32_t cb_func(cbpir_builder *b, const char *name, const char *link, uint32_t ret_ty,
+                        uint32_t pstart, uint32_t plen, uint32_t flags, uint32_t dtor_fn)
+{
+    CHECK(b->func_count < TB_CAP);
+    uint32_t id = b->func_count++;
+    b->funcs[id].name_sym = cb_sym(b, name);
+    b->funcs[id].link_sym = cb_sym(b, link);
+    b->funcs[id].export_sym = TB_NONE;
+    b->funcs[id].ret_type = ret_ty;
+    b->funcs[id].params_start = pstart;
+    b->funcs[id].params_len = plen;
+    b->funcs[id].decl_span = TB_NONE;
+    b->funcs[id].tls_dtor_fn = dtor_fn;
+    b->funcs[id].flags = flags;
+    b->funcs[id].pod_index = TB_NONE;
+    b->funcs[id].effect_mask = 0;
+    return id;
+}
+
+static uint8_t *cb_serialize(const cbpir_builder *b, uint32_t mod_flags, uint32_t pkg_sym,
+                             uint32_t entry_fn_id, size_t *out_size)
+{
+    const void *ptrs[14] = {
+        b->strtab, b->syms, b->types, b->fields, b->variants, b->globals,
+        b->funcs, b->pods, b->blocks, b->insts, b->extra_u32, b->consts,
+        b->spans, b->files
+    };
+    const uint32_t strides[14] = {1, 16, 32, 16, 16, 32, 48, 48, 24, 32, 4, 16, 8, 8};
+    const uint64_t counts[14] = {
+        b->strtab_len, b->sym_count, b->type_count, b->field_count, b->variant_count,
+        b->global_count, b->func_count, b->pod_count, b->block_count, b->inst_count,
+        b->extra_count, b->const_count, b->span_count, b->file_count
+    };
+    uint64_t off = 64 + 14 * 24;
+    test_cbpir_dir dirs[14];
+    for (uint32_t i = 0; i < 14; ++i) {
+        dirs[i].kind = i + 1;
+        dirs[i].stride = strides[i];
+        dirs[i].offset = off;
+        dirs[i].count = counts[i];
+        off = (off + counts[i] * strides[i] + 7u) & ~(uint64_t)7u;
+    }
+    uint8_t *buf = calloc(1, (size_t)off);
+    CHECK(buf != NULL);
+    test_cbpir_header hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = 0x52504243u;
+    hdr.version = 1;
+    hdr.header_size = 64;
+    hdr.total_size = off;
+    hdr.dir_offset = 64;
+    hdr.section_count = 14;
+    hdr.module_flags = mod_flags;
+    hdr.pkg_name_sym = pkg_sym;
+    hdr.entry_fn_id = entry_fn_id;
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + 64, dirs, sizeof(dirs));
+    for (uint32_t i = 0; i < 14; ++i) {
+        if (counts[i] > 0) {
+            memcpy(buf + dirs[i].offset, ptrs[i], (size_t)(counts[i] * strides[i]));
+        }
+    }
+    *out_size = (size_t)off;
+    return buf;
+}
+
+static void pir_compile_and_verify(const char *directory, const char *tag,
+                                   const uint8_t *blob, size_t blob_size,
+                                   const keel_llvm_bridge_pir_options *pir_opts,
+                                   uint32_t opt_level, uint32_t sanitizer,
+                                   int run_coro_pass, const char *must_contain_ir)
+{
+    keel_llvm_bridge_cgu_options cgu_opts = native_options();
+    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    char ir_path[4096], obj_path[4096];
+    char ir_name[128], obj_name[128];
+    snprintf(ir_name, sizeof(ir_name), "pir_%s.ll", tag);
+    snprintf(obj_name, sizeof(obj_name), "pir_%s.o", tag);
+    make_path(ir_path, sizeof(ir_path), directory, ir_name);
+    make_path(obj_path, sizeof(obj_path), directory, obj_name);
+
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, blob_size, pir_opts, &error),
+           KEEL_LLVM_BRIDGE_OK);
+    if (must_contain_ir) {
+        STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+        CHECK(file_contains(ir_path, must_contain_ir, strlen(must_contain_ir)));
+        CHECK(remove(ir_path) == 0);
+    }
+    if (run_coro_pass) {
+        STATUS(keel_llvm_bridge_cgu_run_coroutine_passes(cgu, &error), KEEL_LLVM_BRIDGE_OK);
+    }
+    STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, opt_level, sanitizer, &error),
+           KEEL_LLVM_BRIDGE_OK);
+    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(remove(obj_path) == 0);
+    keel_llvm_bridge_cgu_destroy(cgu);
+}
+
+/* Test 1: Arithmetic, loops, switches, and @main wrapper */
+static void test_pir_arith_ctrl_main(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "arith_demo");
+    uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_bool = cb_type(&b, 2 /*BOOL*/, 0, 0, 1, cb_sym(&b, "bool"), TB_NONE, TB_NONE, 0, 0);
+
+    uint32_t p0 = cb_field(&b, cb_sym(&b, "n"), t_i64, 8, 0);
+    uint32_t fn_sum = cb_func(&b, "sum_loop", "keel_fn_sum_loop", t_i64, p0, 1, 0, TB_NONE);
+    uint32_t fn_main = cb_func(&b, "main", "keel_fn_main", t_i64, 0, 0, 0, TB_NONE);
+
+    /* Pod 0: sum_loop(n) using raw SSA loop + PHI + SWITCH */
+    uint32_t c0 = cb_const_int(&b, 0, t_i64);
+    uint32_t c1 = cb_const_int(&b, 1, t_i64);
+    uint32_t c10 = cb_const_int(&b, 10, t_i64);
+    uint32_t p_insts = b.inst_count;
+    uint32_t p_blks = b.block_count;
+    /* inst 0: PARAM 0 (n) */
+    cb_inst(&b, 2 /*PARAM*/, 0, 0, t_i64, 0, 0, 0, TB_NONE);
+    /* inst 1: CONST 0 */
+    cb_inst(&b, 3 /*CONST*/, 0, 1, t_i64, c0, 0, 0, TB_NONE);
+    /* inst 2: CONST 1 */
+    cb_inst(&b, 3 /*CONST*/, 0, 2, t_i64, c1, 0, 0, TB_NONE);
+    /* inst 3: SWITCH n -> default bb1, case 0 -> bb3 */
+    uint32_t sw_s = cb_extra(&b, 1); /* default bb1 */
+    cb_extra(&b, c0); cb_extra(&b, 3);
+    cb_inst(&b, 14 /*SWITCH*/, 0, TB_NONE, TB_NONE, sw_s, 3, 0, TB_NONE);
+    /* inst 4: PHI acc = [bb0: 0, bb2: acc_next] */
+    uint32_t phi_s = cb_extra(&b, 0); cb_extra(&b, 1);
+    cb_extra(&b, 2); cb_extra(&b, 7);
+    cb_inst(&b, 22 /*PHI*/, 0, 4, t_i64, phi_s, 4, 0, TB_NONE);
+    /* inst 5: PHI i = [bb0: 0, bb2: i_next] */
+    uint32_t phi2_s = cb_extra(&b, 0); cb_extra(&b, 1);
+    cb_extra(&b, 2); cb_extra(&b, 8);
+    cb_inst(&b, 22 /*PHI*/, 0, 5, t_i64, phi2_s, 4, 0, TB_NONE);
+    /* inst 6: LT i < n */
+    cb_inst(&b, 12 /*LT*/, 0, 6, t_bool, 5, 0, 0, TB_NONE);
+    /* inst 7: ADD acc + i */
+    cb_inst(&b, 7 /*ADD*/, 0, 7, t_i64, 4, 5, 0, TB_NONE);
+    /* inst 8: ADD i + 1 */
+    cb_inst(&b, 7 /*ADD*/, 0, 8, t_i64, 5, 2, 0, TB_NONE);
+    /* inst 9: BRANCH cond -> bb2 else bb3 */
+    cb_inst(&b, 19 /*BRANCH*/, 0, TB_NONE, TB_NONE, 6, 2, 3, TB_NONE);
+    /* inst 10: JUMP bb1 */
+    cb_inst(&b, 18 /*JUMP*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    /* inst 11: RETURN acc */
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 4, 0, 0, TB_NONE);
+    /* inst 12: RETURN 0 */
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+
+    uint32_t b0s = cb_extra(&b, 0); cb_extra(&b, 1); cb_extra(&b, 2); cb_extra(&b, 3);
+    cb_block(&b, b0s, 4, 1);
+    uint32_t b1s = cb_extra(&b, 4); cb_extra(&b, 5); cb_extra(&b, 6); cb_extra(&b, 9);
+    cb_block(&b, b1s, 4, 4);
+    uint32_t b2s = cb_extra(&b, 7); cb_extra(&b, 8); cb_extra(&b, 10);
+    cb_block(&b, b2s, 3, 0);
+    uint32_t b3s = cb_extra(&b, 12);
+    cb_block(&b, b3s, 1, 0);
+
+    b.funcs[fn_sum].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){
+        fn_sum, p_blks, 4, p_insts, 13, 0, 0, 0, 0, TB_NONE, 0, 0
+    };
+
+    /* Pod 1: main() -> sum_loop(10) */
+    uint32_t m_insts = b.inst_count;
+    uint32_t m_blks = b.block_count;
+    cb_inst(&b, 3 /*CONST*/, 0, 0, t_i64, c10, 0, 0, TB_NONE);
+    uint32_t call_s = cb_extra(&b, 0);
+    cb_inst(&b, 13 /*CALL*/, 0, 1, t_i64, call_s, 1, fn_sum, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    uint32_t mb0 = cb_extra(&b, 0); cb_extra(&b, 1); cb_extra(&b, 2);
+    cb_block(&b, mb0, 3, 1);
+    b.funcs[fn_main].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){
+        fn_main, m_blks, 1, m_insts, 3, 0, 0, 0, 0, TB_NONE, 0, 0
+    };
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, fn_main, &sz);
+    keel_llvm_bridge_pir_options opts = {
+        2, KEEL_LLVM_BRIDGE_PIR_FLAG_ENTRY, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "arith.pir"
+    };
+    pir_compile_and_verify(directory, "arith_main", blob, sz, &opts, 2,
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "keel_rt_domain_boot");
+    free(blob);
+}
+
+/* Test 2: Structs (packed/align/dps_sret >16B), enums, closures ({ptr, ptr} + INVOKE) */
+static void test_pir_structs_sret_closures(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "agg_demo");
+    uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_u8 = cb_type(&b, 8 /*U8*/, 0, 0, 1, cb_sym(&b, "u8"), TB_NONE, TB_NONE, 0, 0);
+    /* BigStruct (24 bytes > 16B -> triggers dps_sret at opt_level=2!) */
+    uint32_t f_start = cb_field(&b, cb_sym(&b, "a"), t_i64, 8, 0);
+    cb_field(&b, cb_sym(&b, "b"), t_i64, 8, 0);
+    cb_field(&b, cb_sym(&b, "c"), t_i64, 8, 0);
+    uint32_t t_big = cb_type(&b, 23 /*STRUCT*/, 2 /*STRUCT_C*/, 0, 8, cb_sym(&b, "BigStruct"),
+                             TB_NONE, TB_NONE, f_start, 3);
+    /* PackedStruct with custom alignment */
+    uint32_t pf_start = cb_field(&b, cb_sym(&b, "tag"), t_u8, 1, 0);
+    cb_field(&b, cb_sym(&b, "val"), t_i64, 16, 0);
+    (void)cb_type(&b, 23 /*STRUCT*/, 1 /*PACKED*/, 0, 16, cb_sym(&b, "PackedAlign"),
+                  TB_NONE, TB_NONE, pf_start, 2);
+    /* Enum */
+    uint32_t v_start = b.variant_count;
+    b.variants[b.variant_count++] = (test_cbpir_variant){cb_sym(&b, "Empty"), 0, 0, 0};
+    b.variants[b.variant_count++] = (test_cbpir_variant){cb_sym(&b, "Val"), f_start, 1, 1};
+    (void)cb_type(&b, 24 /*ENUM*/, 0, 32, 4, cb_sym(&b, "MyEnum"), TB_NONE, TB_NONE, v_start, 2);
+    /* Closure type (i64) -> i64 */
+    uint32_t t_clos = cb_type(&b, 35 /*CLOSURE*/, 0, 0, 8, TB_NONE, t_i64, TB_NONE, 0, 0);
+
+    uint32_t p_x = cb_field(&b, cb_sym(&b, "x"), t_i64, 8, 0);
+    uint32_t fn_make = cb_func(&b, "make_big", "keel_fn_make_big", t_big, p_x, 1,
+                               (1u << 19) /*CBPIR_FN_DPS_SRET*/, TB_NONE);
+    uint32_t fn_inc = cb_func(&b, "inc", "keel_fn_inc", t_i64, p_x, 1, 0, TB_NONE);
+    uint32_t fn_use = cb_func(&b, "use_all", "keel_fn_use_all", t_i64, p_x, 1, 0, TB_NONE);
+
+    uint32_t c1 = cb_const_int(&b, 1, t_i64);
+    /* Pod 0: make_big(x) -> BigStruct{x, x, x} */
+    uint32_t i0 = b.inst_count, b0 = b.block_count;
+    cb_inst(&b, 50 /*VAR*/, 0, 0, t_i64, b.fields[p_x].name_sym, 0, 0, TB_NONE);
+    uint32_t agg_s = cb_extra(&b, 0); cb_extra(&b, 0); cb_extra(&b, 0);
+    cb_inst(&b, 15 /*AGGREGATE*/, 0, 1, t_big, agg_s, 3, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    uint32_t m0 = cb_extra(&b, 2);
+    cb_block(&b, m0, 1, 1);
+    b.funcs[fn_make].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_make, b0, 1, i0, 3, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    /* Pod 1: inc(x) -> x + 1 */
+    uint32_t i1 = b.inst_count, b1 = b.block_count;
+    cb_inst(&b, 50 /*VAR*/, 0, 0, t_i64, b.fields[p_x].name_sym, 0, 0, TB_NONE);
+    cb_inst(&b, 3 /*CONST*/, 0, 1, t_i64, c1, 0, 0, TB_NONE);
+    cb_inst(&b, 7 /*ADD*/, 0, 2, t_i64, 0, 1, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 2, 0, 0, TB_NONE);
+    uint32_t m1 = cb_extra(&b, 3);
+    cb_block(&b, m1, 1, 1);
+    b.funcs[fn_inc].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_inc, b1, 1, i1, 4, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    /* Pod 2: use_all(x) -> let cl = CLOSURE(inc); let big = make_big(INVOKE(cl, x)); ret big.a */
+    uint32_t i2 = b.inst_count, b2 = b.block_count;
+    cb_inst(&b, 91 /*CLOSURE*/, 0, 0, t_clos, fn_inc, TB_NONE, b.funcs[fn_inc].name_sym, TB_NONE);
+    cb_inst(&b, 50 /*VAR*/, 0, 1, t_i64, b.fields[p_x].name_sym, 0, 0, TB_NONE);
+    uint32_t inv_s = cb_extra(&b, 1);
+    cb_inst(&b, 93 /*INVOKE*/, 0, 2, t_i64, inv_s, 1, 0, TB_NONE);
+    uint32_t mk_s = cb_extra(&b, 2);
+    cb_inst(&b, 13 /*CALL*/, 0, 3, t_big, mk_s, 1, fn_make, TB_NONE);
+    cb_inst(&b, 71 /*FIELD*/, 0, 4, t_i64, 3, 0, b.fields[f_start].name_sym, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 4, 0, 0, TB_NONE);
+    uint32_t m2 = cb_extra(&b, 5);
+    cb_block(&b, m2, 1, 1);
+    b.funcs[fn_use].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_use, b2, 1, i2, 6, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+    keel_llvm_bridge_pir_options opts = {
+        2, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "agg.pir"
+    };
+    pir_compile_and_verify(directory, "structs_closures", blob, sz, &opts, 2,
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "sret(%struct.BigStruct)");
+    free(blob);
+}
+
+/* Test 3: $poly VTables + MAKE_DYN + DYN_CALL + TLS + Atomics */
+static void test_pir_poly_tls_atomics(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "poly_tls");
+    uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_bool = cb_type(&b, 2 /*BOOL*/, 0, 0, 1, cb_sym(&b, "bool"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_u64 = cb_type(&b, 11 /*U64*/, 0, 0, 8, cb_sym(&b, "u64"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_ptr_i64 = cb_type(&b, 32 /*PTR_MUT*/, 0, 0, 8, TB_NONE, t_i64, TB_NONE, 0, 0);
+    uint32_t f_val = cb_field(&b, cb_sym(&b, "val"), t_i64, 8, 0);
+    uint32_t t_counter = cb_type(&b, 23 /*STRUCT*/, 0, 0, 8, cb_sym(&b, "Counter"),
+                                 TB_NONE, TB_NONE, f_val, 1);
+    uint32_t sym_greeter = cb_sym(&b, "Greeter");
+    uint32_t t_dyn = cb_type(&b, 36 /*DYN*/, (1u << 4) /*PRIVATE_TRAIT*/, 0, 8, sym_greeter,
+                             TB_NONE, TB_NONE, 0, 0);
+
+    uint32_t p_self = cb_field(&b, cb_sym(&b, "self"), t_counter, 8, 0);
+    uint32_t p_ptr = cb_field(&b, cb_sym(&b, "p"), t_ptr_i64, 8, 0);
+    uint32_t fn_greet = cb_func(&b, "Counter.greet", "keel_fn_Counter.greet", t_i64, p_self, 1,
+                                (1u << 4) /*NO_SUSPEND*/, TB_NONE);
+    uint32_t fn_dtor = cb_func(&b, "tls_dtor", "keel_fn_tls_dtor", t_void, p_ptr, 1, 0, TB_NONE);
+    uint32_t fn_tls = cb_func(&b, "$tls.counter", "keel_fn_$tls.counter", t_ptr_i64, 0, 0,
+                              (1u << 0) /*EXTERN*/ | (1u << 18) /*TLS_CELL*/, fn_dtor);
+    uint32_t fn_entry = cb_func(&b, "exercise", "keel_fn_exercise", t_bool, p_self, 1, 0, TB_NONE);
+
+    /* VTABLE global (private trait) */
+    uint32_t vt_methods = cb_extra(&b, fn_greet);
+    uint32_t g_vt = b.global_count++;
+    b.globals[g_vt] = (test_cbpir_global){
+        1 /*VTABLE*/, 1 /*PRIVATE_TRAIT*/, 0, cb_sym(&b, "vt_counter_greeter"),
+        sym_greeter, t_counter, vt_methods, 1, 0
+    };
+    /* TLS global */
+    uint32_t tls_dtor_extra = cb_extra(&b, fn_dtor);
+    uint32_t g_tls = b.global_count++;
+    b.globals[g_tls] = (test_cbpir_global){
+        3 /*TLS*/, 2 /*HAS_DTOR*/, 0, b.funcs[fn_tls].name_sym,
+        b.funcs[fn_dtor].name_sym, t_i64, tls_dtor_extra, 1, 0
+    };
+
+    /* Pod 0: Counter.greet(self) -> self.val */
+    uint32_t i0 = b.inst_count, b0 = b.block_count;
+    cb_inst(&b, 50 /*VAR*/, 0, 0, t_counter, b.fields[p_self].name_sym, 0, 0, TB_NONE);
+    cb_inst(&b, 71 /*FIELD*/, 0, 1, t_i64, 0, 0, b.fields[f_val].name_sym, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    uint32_t s0 = cb_extra(&b, 2);
+    cb_block(&b, s0, 1, 1);
+    b.funcs[fn_greet].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_greet, b0, 1, i0, 3, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    /* Pod 1: tls_dtor(p) -> ret void */
+    uint32_t i1 = b.inst_count, b1 = b.block_count;
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, TB_NONE, 0, 0, TB_NONE);
+    uint32_t s1 = cb_extra(&b, 0);
+    cb_block(&b, s1, 1, 1);
+    b.funcs[fn_dtor].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_dtor, b1, 1, i1, 1, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    /* Pod 2: exercise(self) -> MAKE_DYN + DYN_CALL(dyn_sync) + TLS + all atomic ops */
+    uint32_t sym_u64 = cb_sym(&b, "u64");
+    uint32_t c_zero_idx = cb_const_int(&b, 0, t_i64);
+    uint32_t c_u64_1 = cb_const_int(&b, 1, t_u64);
+    uint32_t c_u64_2 = cb_const_int(&b, 2, t_u64);
+    uint32_t c_u64_0 = cb_const_int(&b, 0, t_u64);
+    uint32_t i2 = b.inst_count, b2 = b.block_count;
+    /* 0: VAR self */
+    cb_inst(&b, 50 /*VAR*/, 0, 0, t_counter, b.fields[p_self].name_sym, 0, 0, TB_NONE);
+    /* 1: MAKE_DYN */
+    cb_inst(&b, 95 /*MAKE_DYN*/, 0, 1, t_dyn, 0, g_vt, t_counter, TB_NONE);
+    /* 2: DYN_CALL Greeter[0] -> i64 */
+    uint32_t dc_s = cb_extra(&b, 4 /*XTAG_SYM*/); cb_extra(&b, sym_greeter);
+    cb_extra(&b, 5 /*XTAG_CONST*/); cb_extra(&b, c_zero_idx);
+    cb_extra(&b, 2 /*XTAG_TYPE*/); cb_extra(&b, t_i64);
+    cb_extra(&b, 1 /*XTAG_VALUE*/); cb_extra(&b, 1);
+    cb_inst(&b, 96 /*DYN_CALL*/, (1u << 6) /*DYN_SYNC*/, 2, t_i64, dc_s, 8, 0, TB_NONE);
+    /* 3: CALL $tls.counter() -> ptr_mut:i64 */
+    cb_inst(&b, 13 /*CALL*/, 0, 3, t_ptr_i64, 0, 0, fn_tls, TB_NONE);
+    /* 4: ATOMIC_SPIN_HINT */
+    cb_inst(&b, 109 /*SPIN_HINT*/, 0, TB_NONE, t_void, 0, 0, 0, TB_NONE);
+    /* 5: ATOMIC_FENCE seq_cst */
+    cb_inst(&b, 108 /*FENCE*/, (5u << 3), TB_NONE, t_void, 0, 0, 0, TB_NONE);
+    /* 6: ATOMIC_FENCE compiler_fence acq_rel */
+    cb_inst(&b, 108 /*FENCE*/, (4u << 3) | (1u << 11) /*SCOPED*/, TB_NONE, t_void, 1, 0, 0, TB_NONE);
+    /* 7: ATOMIC_LOAD acquire u64 */
+    cb_inst(&b, 104 /*ATOMIC_LOAD*/, (2u << 3) | (1u << 12), 7, t_u64, 3, sym_u64, 0, TB_NONE);
+    /* 8: ATOMIC_STORE release u64 */
+    cb_inst(&b, 105 /*ATOMIC_STORE*/, (3u << 3) | (1u << 12), TB_NONE, t_void, 3, 7, sym_u64, TB_NONE);
+    /* 9: CONST u64 1 */
+    cb_inst(&b, 3 /*CONST*/, 0, 9, t_u64, c_u64_1, 0, 0, TB_NONE);
+    /* 10: ATOMIC_RMW add acq_rel */
+    cb_inst(&b, 106 /*ATOMIC_RMW*/, (4u << 3) | (1u << 12), 10, t_u64, 3, 9, 2 /*RMW_ADD*/, TB_NONE);
+    /* 11: CONST u64 2 */
+    cb_inst(&b, 3 /*CONST*/, 0, 11, t_u64, c_u64_2, 0, 0, TB_NONE);
+    /* 12: CONST u64 0 (discard out_addr) */
+    cb_inst(&b, 3 /*CONST*/, 0, 12, t_u64, c_u64_0, 0, 0, TB_NONE);
+    /* 13: ATOMIC_CMPXCHG weak acq_rel / acquire */
+    uint32_t cx_s = cb_extra(&b, 3); cb_extra(&b, 10); cb_extra(&b, 11); cb_extra(&b, 12);
+    cb_inst(&b, 107 /*ATOMIC_CMPXCHG*/, (4u << 3) | (1u << 14) /*AUX_A weak*/, 13, t_bool,
+            cx_s, sym_u64, 2 /*ACQUIRE*/, TB_NONE);
+    /* 14: RETURN cmpxchg result */
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 13, 0, 0, TB_NONE);
+
+    uint32_t s2 = cb_extra(&b, 2); cb_extra(&b, 3); cb_extra(&b, 4); cb_extra(&b, 5);
+    cb_extra(&b, 6); cb_extra(&b, 7); cb_extra(&b, 8); cb_extra(&b, 10); cb_extra(&b, 14);
+    cb_block(&b, s2, 9, 1);
+    b.funcs[fn_entry].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_entry, b2, 1, i2, 15, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, (1u << 1) /*HAS_TLS*/, pkg, TB_NONE, &sz);
+    keel_llvm_bridge_pir_options opts = {
+        0, KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES, KEEL_LLVM_BRIDGE_SANITIZER_NONE,
+        0, NULL, "poly_tls.pir"
+    };
+    pir_compile_and_verify(directory, "poly_tls_atomics", blob, sz, &opts, 2,
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, "keel_vthunk_vt_counter_greeter");
+    free(blob);
+}
+
+/* Test 4: Multi-CGU shard_fn_ids subset lowering + concurrent thread-safety smoke test */
+#ifndef _WIN32
+typedef struct {
+    const uint8_t *blob;
+    size_t size;
+    uint32_t fn_id;
+    uint32_t flags;
+    const char *directory;
+    int idx;
+    int ok;
+} pir_thread_arg;
+
+static void *pir_shard_worker(void *raw)
+{
+    pir_thread_arg *arg = (pir_thread_arg *)raw;
+    keel_llvm_bridge_cgu_options cgu_opts = native_options();
+    keel_llvm_bridge_cgu *cgu = NULL;
+    keel_llvm_bridge_error local_err;
+    memset(&local_err, 0, sizeof(local_err));
+    if (keel_llvm_bridge_cgu_create(&cgu_opts, &cgu, &local_err) != KEEL_LLVM_BRIDGE_OK) {
+        return NULL;
+    }
+    keel_llvm_bridge_pir_options pir_opts = {
+        2, arg->flags, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, &arg->fn_id, "shard.pir"
+    };
+    if (keel_llvm_bridge_cgu_lower_pir(cgu, arg->blob, arg->size, &pir_opts, &local_err) != KEEL_LLVM_BRIDGE_OK) {
+        keel_llvm_bridge_cgu_destroy(cgu);
+        return NULL;
+    }
+    if (keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KEEL_LLVM_BRIDGE_SANITIZER_NONE, &local_err) != KEEL_LLVM_BRIDGE_OK) {
+        keel_llvm_bridge_cgu_destroy(cgu);
+        return NULL;
+    }
+    char obj[4096], name[64];
+    snprintf(name, sizeof(name), "pir_shard_t%d.o", arg->idx);
+    make_path(obj, sizeof(obj), arg->directory, name);
+    if (keel_llvm_bridge_cgu_emit_object(cgu, obj, NULL, &local_err) == KEEL_LLVM_BRIDGE_OK) {
+        (void)remove(obj);
+        arg->ok = 1;
+    }
+    keel_llvm_bridge_cgu_destroy(cgu);
+    return NULL;
+}
+#endif
+
+static void test_pir_sharding_and_threads(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "shard_demo");
+    uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t p_x = cb_field(&b, cb_sym(&b, "x"), t_i64, 8, 0);
+    uint32_t f0 = cb_func(&b, "fn_a", "keel_fn_fn_a", t_i64, p_x, 1, 0, TB_NONE);
+    uint32_t f1 = cb_func(&b, "fn_b", "keel_fn_fn_b", t_i64, p_x, 1, 0, TB_NONE);
+    uint32_t c7 = cb_const_int(&b, 7, t_i64);
+
+    /* fn_a(x) -> x + 7 */
+    uint32_t i0 = b.inst_count, b0 = b.block_count;
+    cb_inst(&b, 50 /*VAR*/, 0, 0, t_i64, b.fields[p_x].name_sym, 0, 0, TB_NONE);
+    cb_inst(&b, 3 /*CONST*/, 0, 1, t_i64, c7, 0, 0, TB_NONE);
+    cb_inst(&b, 7 /*ADD*/, 0, 2, t_i64, 0, 1, 0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 2, 0, 0, TB_NONE);
+    uint32_t s0 = cb_extra(&b, 3);
+    cb_block(&b, s0, 1, 1);
+    b.funcs[f0].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){f0, b0, 1, i0, 4, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    /* fn_b(x) -> fn_a(x) */
+    uint32_t i1 = b.inst_count, b1 = b.block_count;
+    cb_inst(&b, 50 /*VAR*/, 0, 0, t_i64, b.fields[p_x].name_sym, 0, 0, TB_NONE);
+    uint32_t cs = cb_extra(&b, 0);
+    cb_inst(&b, 13 /*CALL*/, 0, 1, t_i64, cs, 1, f0, TB_NONE);
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 1, 0, 0, TB_NONE);
+    uint32_t s1 = cb_extra(&b, 2);
+    cb_block(&b, s1, 1, 1);
+    b.funcs[f1].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){f1, b1, 1, i1, 3, 0, 0, 0, 0, TB_NONE, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+
+    /* Verify Shard 1 defines fn_b and only declares fn_a */
+    keel_llvm_bridge_cgu_options cgu_opts = native_options();
+    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    uint32_t shard1[1] = {f1};
+    keel_llvm_bridge_pir_options pir_opts = {
+        0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, shard1, "shard1.pir"
+    };
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &pir_opts, &error), KEEL_LLVM_BRIDGE_OK);
+    char ir_path[4096];
+    make_path(ir_path, sizeof(ir_path), directory, "pir_shard1.ll");
+    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(file_contains(ir_path, "declare i64 @keel_fn_fn_a", strlen("declare i64 @keel_fn_fn_a")));
+    CHECK(file_contains(ir_path, "define hidden i64 @keel_fn_fn_b", strlen("define hidden i64 @keel_fn_fn_b")));
+    CHECK(remove(ir_path) == 0);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+#ifndef _WIN32
+    /* Concurrent 4-thread smoke test sharing one immutable CBPIR blob */
+    pthread_t threads[4];
+    pir_thread_arg args[4];
+    for (int i = 0; i < 4; ++i) {
+        args[i].blob = blob;
+        args[i].size = sz;
+        args[i].fn_id = (i % 2 == 0) ? f0 : f1;
+        args[i].flags = (i == 0) ? KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES : 0u;
+        args[i].directory = directory;
+        args[i].idx = i;
+        args[i].ok = 0;
+        CHECK(pthread_create(&threads[i], NULL, pir_shard_worker, &args[i]) == 0);
+    }
+    for (int i = 0; i < 4; ++i) {
+        CHECK(pthread_join(threads[i], NULL) == 0);
+        CHECK(args[i].ok == 1);
+    }
+#endif
+    free(blob);
+}
+
+/* Test 5: DWARF v5 LineTablesOnly + Stackless Coroutine (MAY_SUSPEND + YIELD + CoroSplit + ASan) */
+static void test_pir_dwarf_and_stackless(const char *directory)
+{
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "async_dwarf");
+    uint32_t t_void = cb_type(&b, 1 /*VOID*/, 0, 0, 1, cb_sym(&b, "void"), TB_NONE, TB_NONE, 0, 0);
+    uint32_t t_i64 = cb_type(&b, 6 /*I64*/, 0, 0, 8, cb_sym(&b, "i64"), TB_NONE, TB_NONE, 0, 0);
+
+    b.files[b.file_count++] = (test_cbpir_file){cb_sym(&b, "@project/src/async_worker.kova"), 0};
+    b.spans[b.span_count++] = (test_cbpir_span){12, 1, 0};
+    b.spans[b.span_count++] = (test_cbpir_span){14, 5, 0};
+    b.spans[b.span_count++] = (test_cbpir_span){15, 5, 0};
+
+    uint32_t p_x = cb_field(&b, cb_sym(&b, "x"), t_i64, 8, 0);
+    uint32_t fn_cleanup = cb_func(&b, "cleanup_noop", "keel_fn_cleanup_noop", t_void, 0, 0, 0, TB_NONE);
+    uint32_t fn_worker = cb_func(&b, "async_worker", "keel_fn_async_worker", t_i64, p_x, 1,
+                                 (1u << 3) /*MAY_SUSPEND*/ | (1u << 5) /*HAS_DEFER*/ | (1u << 6) /*PINNED*/,
+                                 TB_NONE);
+    b.funcs[fn_worker].decl_span = 0;
+
+    /* Pod 0: cleanup_noop() */
+    uint32_t i0 = b.inst_count, b0 = b.block_count;
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, TB_NONE, 0, 0, 0);
+    uint32_t s0 = cb_extra(&b, 0);
+    cb_block(&b, s0, 1, 1);
+    b.funcs[fn_cleanup].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_cleanup, b0, 1, i0, 1, 0, 3, 0, 0, 0, 0, 0};
+
+    /* Pod 1: async_worker(x) -> DEFER(cleanup_noop); SUSPEND_YIELD; RETURN x + 42 */
+    uint32_t c42 = cb_const_int(&b, 42, t_i64);
+    uint32_t i1 = b.inst_count, b1 = b.block_count;
+    /* 0: CALL cleanup_noop (inside defer block 1) */
+    cb_inst(&b, 13 /*CALL*/, 0, TB_NONE, t_void, 0, 0, fn_cleanup, 1);
+    /* 1: DEFER block 1 */
+    cb_inst(&b, 64 /*DEFER*/, 0, TB_NONE, TB_NONE, 1, 0, 0, 1);
+    /* 2: SUSPEND_YIELD */
+    cb_inst(&b, 110 /*SUSPEND_YIELD*/, 0, TB_NONE, t_void, 0, 0, TB_NONE, 1);
+    /* 3: VAR x */
+    cb_inst(&b, 50 /*VAR*/, 0, 3, t_i64, b.fields[p_x].name_sym, 0, 0, 2);
+    /* 4: CONST 42 */
+    cb_inst(&b, 3 /*CONST*/, 0, 4, t_i64, c42, 0, 0, 2);
+    /* 5: ADD x + 42 */
+    cb_inst(&b, 7 /*ADD*/, 0, 5, t_i64, 3, 4, 0, 2);
+    /* 6: RETURN */
+    cb_inst(&b, 20 /*RETURN*/, 0, TB_NONE, TB_NONE, 5, 0, 0, 2);
+
+    /* block 0 (entry): DEFER, SUSPEND_YIELD, RETURN */
+    uint32_t w0 = cb_extra(&b, 1); cb_extra(&b, 2); cb_extra(&b, 6);
+    cb_block(&b, w0, 3, 1);
+    /* block 1 (defer body): CALL cleanup_noop */
+    uint32_t w1 = cb_extra(&b, 0);
+    cb_block(&b, w1, 1, 2);
+
+    b.funcs[fn_worker].pod_index = b.pod_count;
+    b.pods[b.pod_count++] = (test_cbpir_pod){fn_worker, b1, 2, i1, 7, 0, 3, 0, 0, 0, 0, 0};
+
+    size_t sz = 0;
+    uint8_t *blob = cb_serialize(&b, (1u << 2) /*HAS_CORO*/, pkg, TB_NONE, &sz);
+
+    /* 5a: DWARF v5 LineTablesOnly + CoroSplit + O2 */
+    keel_llvm_bridge_pir_options opts = {
+        2, KEEL_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES, KEEL_LLVM_BRIDGE_SANITIZER_NONE,
+        0, NULL, "async_dwarf.pir"
+    };
+    pir_compile_and_verify(directory, "dwarf_coro_o2", blob, sz, &opts, 2,
+                           KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, "presplitcoroutine");
+
+    /* 5b: DWARF v5 metadata inspection + ASan + CoroSplit */
+    keel_llvm_bridge_cgu_options cgu_opts = native_options();
+    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    char ir_path[4096], obj_path[4096];
+    make_path(ir_path, sizeof(ir_path), directory, "pir_dwarf_asan.ll");
+    make_path(obj_path, sizeof(obj_path), directory, "pir_dwarf_asan.o");
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, blob, sz, &opts, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, ir_path, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(file_contains(ir_path, "DICompileUnit", strlen("DICompileUnit")));
+    CHECK(file_contains(ir_path, "LineTablesOnly", strlen("LineTablesOnly")));
+    CHECK(file_contains(ir_path, "keel_sl_fn_async_worker", strlen("keel_sl_fn_async_worker")));
+    CHECK(file_contains(ir_path, "keel_sl_pin_current", strlen("keel_sl_pin_current")));
+    CHECK(file_contains(ir_path, "keel_sl_cleanup_claim", strlen("keel_sl_cleanup_claim")));
+    CHECK(remove(ir_path) == 0);
+    STATUS(keel_llvm_bridge_cgu_optimize_sanitized(cgu, 2, KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS, &error),
+           KEEL_LLVM_BRIDGE_OK);
+    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, obj_path, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(remove(obj_path) == 0);
+    keel_llvm_bridge_cgu_destroy(cgu);
+    free(blob);
+}
+
+/* Test 6: Malformed/truncated/invalid CBPIR blob fail-closed rejection */
+static void test_pir_malformed_rejection(void)
+{
+    keel_llvm_bridge_cgu_options cgu_opts = native_options();
+    keel_llvm_bridge_pir_options pir_opts = {
+        0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 0, NULL, "bad.pir"
+    };
+    uint8_t small_buf[16];
+    memset(small_buf, 0, sizeof(small_buf));
+
+    /* NULL blob / zero size / NULL options -> INVALID_ARGUMENT */
+    keel_llvm_bridge_cgu *cgu = create(&cgu_opts);
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, NULL, 400, &pir_opts, &error),
+           KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    /* State transitioned to Finished after failed lower_pir -> INVALID_STATE */
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, small_buf, sizeof(small_buf), &pir_opts, &error),
+           KEEL_LLVM_BRIDGE_INVALID_STATE);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+    /* Truncated blob -> INVALID_IR */
+    cgu = create(&cgu_opts);
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, small_buf, sizeof(small_buf), &pir_opts, &error),
+           KEEL_LLVM_BRIDGE_INVALID_IR);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+    /* Build a valid minimal blob and corrupt it in several ways */
+    cbpir_builder b;
+    cb_init(&b);
+    uint32_t pkg = cb_sym(&b, "bad_demo");
+    size_t sz = 0;
+    uint8_t *valid = cb_serialize(&b, 0, pkg, TB_NONE, &sz);
+
+    /* Bad magic */
+    uint8_t *bad = malloc(sz);
+    CHECK(bad != NULL);
+    memcpy(bad, valid, sz);
+    bad[0] ^= 0xFFu;
+    cgu = create(&cgu_opts);
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, bad, sz, &pir_opts, &error),
+           KEEL_LLVM_BRIDGE_INVALID_IR);
+    CHECK(strstr(error.message, "magic") != NULL);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+    /* Bad version */
+    memcpy(bad, valid, sz);
+    bad[4] = 99;
+    cgu = create(&cgu_opts);
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, bad, sz, &pir_opts, &error),
+           KEEL_LLVM_BRIDGE_INVALID_IR);
+    CHECK(strstr(error.message, "version") != NULL);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+    /* Unaligned pointer */
+    uint8_t *unaligned = malloc(sz + 8);
+    CHECK(unaligned != NULL);
+    memcpy(unaligned + 1, valid, sz);
+    cgu = create(&cgu_opts);
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, unaligned + 1, sz, &pir_opts, &error),
+           KEEL_LLVM_BRIDGE_INVALID_IR);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+    /* Out-of-bounds shard_fn_id */
+    uint32_t oob_id = 9999u;
+    keel_llvm_bridge_pir_options bad_shard = {
+        0, 0, KEEL_LLVM_BRIDGE_SANITIZER_NONE, 1, &oob_id, "oob.pir"
+    };
+    cgu = create(&cgu_opts);
+    STATUS(keel_llvm_bridge_cgu_lower_pir(cgu, valid, sz, &bad_shard, &error),
+           KEEL_LLVM_BRIDGE_INVALID_IR);
+    keel_llvm_bridge_cgu_destroy(cgu);
+
+    free(unaligned);
+    free(bad);
+    free(valid);
+}
+
 int main(int argc, char **argv)
 {
     const keel_llvm_bridge_target split_targets[] = {
@@ -973,5 +1930,12 @@ int main(int argc, char **argv)
 #endif
     test_foreign_targets_and_layout_queries();
     test_link_validation();
+    test_pir_wire_sizes();
+    test_pir_arith_ctrl_main(directory);
+    test_pir_structs_sret_closures(directory);
+    test_pir_poly_tls_atomics(directory);
+    test_pir_sharding_and_threads(directory);
+    test_pir_dwarf_and_stackless(directory);
+    test_pir_malformed_rejection();
     return 0;
 }

@@ -154,6 +154,29 @@ enum {
     KEEL_LLVM_BRIDGE_SANITIZER_THREAD = 2
 };
 
+enum {
+    KEEL_LLVM_BRIDGE_PIR_FLAG_ENTRY           = 1u << 0,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_LINE_TABLES     = 1u << 1,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_SHARED          = 1u << 2,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_EXPORT_ONLY     = 1u << 3,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_PACKAGE_OBJECT  = 1u << 4,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_COFF_EXE        = 1u << 5,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_TLS_PIC         = 1u << 6,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_BENCH_PROFILE   = 1u << 7,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_LEGACY_SPAWN    = 1u << 8,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_COMPACT_WASM    = 1u << 9,
+    KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES = 1u << 10
+};
+
+typedef struct keel_llvm_bridge_pir_options {
+    uint32_t opt_level;           /* 0, 2, 3, 4(Os), 5(Oz) */
+    uint32_t flags;               /* KEEL_LLVM_BRIDGE_PIR_FLAG_* bitmask */
+    uint32_t sanitizer;           /* KEEL_LLVM_BRIDGE_SANITIZER_* */
+    uint32_t shard_fn_count;      /* 0 => define all non-extern/non-imported funcs */
+    const uint32_t *shard_fn_ids; /* sorted FuncId subset to define in this CGU */
+    const char *module_name;      /* nullable -> "<pir>" */
+} keel_llvm_bridge_pir_options;
+
 #ifndef KEEL_LLVM_BRIDGE_USE_STUBS
 /* Executables using object emission or linking must dispatch
  * "__internal_llvm_worker <request>" to this function and return its exit code.
@@ -184,6 +207,13 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
 keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     keel_llvm_bridge_cgu *cgu, const char *ir, size_t ir_size,
     keel_llvm_bridge_error *error);
+/* Lower an immutable zero-copy CBPIR v1 binary blob directly into the CGU's
+ * LLVM module via llvm::IRBuilder, bypassing textual IR parsing. Transitions
+ * the CGU from Created to Loaded and verifies the resulting LLVM module.
+ */
+keel_llvm_bridge_status keel_llvm_bridge_cgu_lower_pir(
+    keel_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const keel_llvm_bridge_pir_options *options, keel_llvm_bridge_error *error);
 /* Begin construction of a target-configured module. The output is a borrowed
  * LLVMModuleRef (the void pointer keeps LLVM headers out of this ABI). Build
  * into it with the LLVM C API, disposing builders before finish_module.
@@ -339,6 +369,17 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     (void)cgu;
     (void)ir;
     (void)ir_size;
+    return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_lower_pir(
+    keel_llvm_bridge_cgu *cgu, const uint8_t *pir_blob, size_t pir_size,
+    const keel_llvm_bridge_pir_options *options, keel_llvm_bridge_error *error)
+{
+    (void)cgu;
+    (void)pir_blob;
+    (void)pir_size;
+    (void)options;
     return keel_llvm_bridge_stub_error(error);
 }
 
