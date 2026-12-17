@@ -1,0 +1,354 @@
+//! Safe RAII FFI wrapper over system `libsqlite3`.
+//!
+//! All database connections (`SqliteDb`) and prepared statements (`SqliteStmt`)
+//! must be released deterministically with `defer db.close()` / `defer stmt.finalize()`.
+//! Text parameters are always bound with `SQLITE_TRANSIENT` (`-1`) so SQLite
+//! copies the bytes immediately and never retains pointers into Kova memory.
+
+package sqlite
+
+import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
+import std.text.{byte_len}
+
+const SQLITE_OK: i32 = 0
+const SQLITE_BUSY: i32 = 5
+const SQLITE_LOCKED: i32 = 6
+const SQLITE_CONSTRAINT: i32 = 19
+const SQLITE_ROW: i32 = 100
+const SQLITE_DONE: i32 = 101
+
+const SQLITE_NULL: i32 = 5
+
+const SQLITE_OPEN_READWRITE: i32 = 2
+const SQLITE_OPEN_CREATE: i32 = 4
+
+// Instructs SQLite to make its own private copy of bound text immediately.
+const SQLITE_TRANSIENT: i64 = -1
+
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, size: usize) -> *mut u8
+extern "C" fn strlen(s: *const u8) -> usize
+
+extern "C" fn sqlite3_open_v2(filename: String, pp_db: *mut i64, flags: i32, z_vfs: i64) -> i32
+extern "C" fn sqlite3_close_v2(db: i64) -> i32
+extern "C" fn sqlite3_exec(db: i64, sql: String, callback: i64, arg: i64, errmsg: *mut i64) -> i32
+extern "C" fn sqlite3_free(ptr_val: i64) -> void
+extern "C" fn sqlite3_prepare_v2(db: i64, sql: String, n_byte: i32, pp_stmt: *mut i64, pz_tail: i64) -> i32
+extern "C" fn sqlite3_bind_int64(stmt: i64, index: i32, value: i64) -> i32
+extern "C" fn sqlite3_bind_text(stmt: i64, index: i32, text: String, n_byte: i32, destructor: i64) -> i32
+extern "C" fn sqlite3_bind_null(stmt: i64, index: i32) -> i32
+extern "C" fn sqlite3_step(stmt: i64) -> i32
+extern "C" fn sqlite3_column_int64(stmt: i64, col: i32) -> i64
+extern "C" fn sqlite3_column_text(stmt: i64, col: i32) -> i64
+extern "C" fn sqlite3_column_bytes(stmt: i64, col: i32) -> i32
+extern "C" fn sqlite3_column_type(stmt: i64, col: i32) -> i32
+extern "C" fn sqlite3_changes(db: i64) -> i32
+extern "C" fn sqlite3_last_insert_rowid(db: i64) -> i64
+extern "C" fn sqlite3_finalize(stmt: i64) -> i32
+extern "C" fn sqlite3_errmsg(db: i64) -> i64
+
+pub enum DbError {
+    Open(String),
+    Prepare(String),
+    Step(i32, String),
+    Constraint(String),
+    Busy,
+    NotFound,
+}
+
+impl DbError {
+    pub fn message(self) -> String {
+        return match self {
+            DbError.Open(msg) => "sqlite open error: " + msg,
+            DbError.Prepare(msg) => "sqlite prepare error: " + msg,
+            DbError.Step(code, msg) => "sqlite step error (" + fmt_i64(builtin.to[i64](code)) + "): " + msg,
+            DbError.Constraint(msg) => "sqlite constraint violation: " + msg,
+            DbError.Busy => "sqlite database is busy",
+            DbError.NotFound => "record not found",
+        }
+    }
+}
+
+pub enum StepResult {
+    Row,
+    Done,
+}
+
+// Copy an exact-length UTF-8 byte range from a raw C address into an owned Kova String.
+fn copy_raw_bytes(raw_ptr: i64, length: i64) -> String {
+    if raw_ptr == 0 || length <= 0 {
+        return ""
+    }
+    let mut buf = Bytes.try_with_capacity(length) catch { return "" }
+    defer buf.drop()
+    unsafe {
+        let src = ptr.from_addr[*const u8](builtin.lossy_to[usize](raw_ptr))
+        let _ = memcpy(buf.as_mut_ptr(), src, builtin.lossy_to[usize](length))
+    }
+    buf.set_len(length)
+    return buf.to_str() catch { "" }
+}
+
+// Copy a NUL-terminated C string address into an owned Kova String.
+fn copy_cstr(raw_ptr: i64) -> String {
+    if raw_ptr == 0 {
+        return "unknown sqlite error"
+    }
+    let size = unsafe {
+        let p = ptr.from_addr[*const u8](builtin.lossy_to[usize](raw_ptr))
+        builtin.lossy_to[i64](strlen(p))
+    }
+    if size <= 0 {
+        return ""
+    }
+    return copy_raw_bytes(raw_ptr, size)
+}
+
+fn db_errmsg_raw(db_handle: i64) -> String {
+    if db_handle == 0 {
+        return "database handle is closed"
+    }
+    let raw = unsafe { sqlite3_errmsg(db_handle) }
+    return copy_cstr(raw)
+}
+
+fn map_step_error(rc: i32, msg: String) -> DbError {
+    let primary = rc & 255
+    if primary == SQLITE_BUSY || primary == SQLITE_LOCKED {
+        return DbError.Busy
+    }
+    if primary == SQLITE_CONSTRAINT {
+        return DbError.Constraint(msg)
+    }
+    return DbError.Step(rc, msg)
+}
+
+pub struct SqliteDb {
+    handle: i64,
+}
+
+impl SqliteDb {
+    @io
+    pub fn open(path: String) -> Result[SqliteDb, DbError] {
+        let mut slot = Bytes.try_with_capacity(8) catch {
+            return Err(DbError.Open("out of memory allocating handle slot"))
+        }
+        defer slot.drop()
+        let out_ptr = unsafe { ptr.from_addr[*mut i64](builtin.addr(slot.as_mut_ptr())) }
+        unsafe { *out_ptr = 0 }
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        let rc = unsafe { sqlite3_open_v2(path, out_ptr, flags, 0) }
+        let raw = unsafe { *out_ptr }
+        if rc != SQLITE_OK || raw == 0 {
+            let msg = if raw != 0 { db_errmsg_raw(raw) } else { "failed to allocate sqlite3 handle" }
+            if raw != 0 {
+                let _ = unsafe { sqlite3_close_v2(raw) }
+            }
+            return Err(DbError.Open(msg))
+        }
+        let mut db = SqliteDb { handle: raw }
+        db.configure_pragmas() catch err {
+            db.close()
+            return Err(err)
+        }
+        return Ok(db)
+    }
+
+    fn configure_pragmas(self) -> Result[void, DbError] {
+        try self.exec("PRAGMA journal_mode=WAL;")
+        try self.exec("PRAGMA synchronous=NORMAL;")
+        try self.exec("PRAGMA foreign_keys=ON;")
+        try self.exec("PRAGMA busy_timeout=5000;")
+        return Ok(void)
+    }
+
+    @io
+    pub fn exec(self, sql: String) -> Result[void, DbError] {
+        if self.handle == 0 {
+            return Err(DbError.Open("database handle is closed"))
+        }
+        let mut err_slot = Bytes.try_with_capacity(8) catch {
+            return Err(DbError.Step(-1, "out of memory allocating error slot"))
+        }
+        defer err_slot.drop()
+        let err_out = unsafe { ptr.from_addr[*mut i64](builtin.addr(err_slot.as_mut_ptr())) }
+        unsafe { *err_out = 0 }
+        let rc = unsafe { sqlite3_exec(self.handle, sql, 0, 0, err_out) }
+        let err_ptr = unsafe { *err_out }
+        if rc != SQLITE_OK {
+            let msg = if err_ptr != 0 { copy_cstr(err_ptr) } else { db_errmsg_raw(self.handle) }
+            if err_ptr != 0 {
+                unsafe { sqlite3_free(err_ptr) }
+            }
+            return Err(map_step_error(rc, msg))
+        }
+        if err_ptr != 0 {
+            unsafe { sqlite3_free(err_ptr) }
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn prepare(self, sql: String) -> Result[SqliteStmt, DbError] {
+        if self.handle == 0 {
+            return Err(DbError.Prepare("database handle is closed"))
+        }
+        let mut stmt_slot = Bytes.try_with_capacity(8) catch {
+            return Err(DbError.Prepare("out of memory allocating statement slot"))
+        }
+        defer stmt_slot.drop()
+        let stmt_out = unsafe { ptr.from_addr[*mut i64](builtin.addr(stmt_slot.as_mut_ptr())) }
+        unsafe { *stmt_out = 0 }
+        let rc = unsafe { sqlite3_prepare_v2(self.handle, sql, -1, stmt_out, 0) }
+        let raw = unsafe { *stmt_out }
+        if rc != SQLITE_OK || raw == 0 {
+            if raw != 0 {
+                let _ = unsafe { sqlite3_finalize(raw) }
+            }
+            return Err(DbError.Prepare(db_errmsg_raw(self.handle)))
+        }
+        return Ok(SqliteStmt { handle: raw, db_handle: self.handle })
+    }
+
+    @io
+    pub fn begin_immediate(self) -> Result[void, DbError] {
+        return self.exec("BEGIN IMMEDIATE;")
+    }
+
+    @io
+    pub fn commit(self) -> Result[void, DbError] {
+        return self.exec("COMMIT;")
+    }
+
+    @io
+    pub fn rollback(self) -> void {
+        self.exec("ROLLBACK;") catch err {
+            eprintln("sqlite rollback warning: " + err.message())
+        }
+    }
+
+    @io
+    pub fn changes(self) -> i64 {
+        if self.handle == 0 {
+            return 0
+        }
+        return builtin.to[i64](unsafe { sqlite3_changes(self.handle) })
+    }
+
+    @io
+    pub fn last_insert_rowid(self) -> i64 {
+        if self.handle == 0 {
+            return 0
+        }
+        return unsafe { sqlite3_last_insert_rowid(self.handle) }
+    }
+
+    @io
+    pub fn errmsg(self) -> String {
+        return db_errmsg_raw(self.handle)
+    }
+
+    @io
+    pub fn close(mut self) -> void {
+        if self.handle != 0 {
+            let _ = unsafe { sqlite3_close_v2(self.handle) }
+            self.handle = 0
+        }
+    }
+}
+
+pub struct SqliteStmt {
+    handle: i64,
+    db_handle: i64,
+}
+
+impl SqliteStmt {
+    @io
+    pub fn bind_i64(self, index: i32, value: i64) -> Result[void, DbError] {
+        let rc = unsafe { sqlite3_bind_int64(self.handle, index, value) }
+        if rc != SQLITE_OK {
+            return Err(map_step_error(rc, db_errmsg_raw(self.db_handle)))
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn bind_text(self, index: i32, value: String) -> Result[void, DbError] {
+        let n_bytes = builtin.truncate[i32](byte_len(value))
+        let rc = unsafe { sqlite3_bind_text(self.handle, index, value, n_bytes, SQLITE_TRANSIENT) }
+        if rc != SQLITE_OK {
+            return Err(map_step_error(rc, db_errmsg_raw(self.db_handle)))
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn bind_null(self, index: i32) -> Result[void, DbError] {
+        let rc = unsafe { sqlite3_bind_null(self.handle, index) }
+        if rc != SQLITE_OK {
+            return Err(map_step_error(rc, db_errmsg_raw(self.db_handle)))
+        }
+        return Ok(void)
+    }
+
+    @io
+    pub fn step(self) -> Result[StepResult, DbError] {
+        let rc = unsafe { sqlite3_step(self.handle) }
+        if rc == SQLITE_ROW {
+            return Ok(StepResult.Row)
+        }
+        if rc == SQLITE_DONE {
+            return Ok(StepResult.Done)
+        }
+        return Err(map_step_error(rc, db_errmsg_raw(self.db_handle)))
+    }
+
+    @io
+    pub fn col_i64(self, col: i32) -> i64 {
+        return unsafe { sqlite3_column_int64(self.handle, col) }
+    }
+
+    @io
+    pub fn col_text(self, col: i32) -> String {
+        let col_type = unsafe { sqlite3_column_type(self.handle, col) }
+        if col_type == SQLITE_NULL {
+            return ""
+        }
+        let raw = unsafe { sqlite3_column_text(self.handle, col) }
+        let n_bytes = builtin.to[i64](unsafe { sqlite3_column_bytes(self.handle, col) })
+        return copy_raw_bytes(raw, n_bytes)
+    }
+
+    @io
+    pub fn col_opt_text(self, col: i32) -> Option[String] {
+        let col_type = unsafe { sqlite3_column_type(self.handle, col) }
+        if col_type == SQLITE_NULL {
+            return None
+        }
+        return Some(self.col_text(col))
+    }
+
+    @io
+    pub fn changes(self) -> i64 {
+        if self.db_handle == 0 {
+            return 0
+        }
+        return builtin.to[i64](unsafe { sqlite3_changes(self.db_handle) })
+    }
+
+    @io
+    pub fn last_insert_rowid(self) -> i64 {
+        if self.db_handle == 0 {
+            return 0
+        }
+        return unsafe { sqlite3_last_insert_rowid(self.db_handle) }
+    }
+
+    @io
+    pub fn finalize(mut self) -> void {
+        if self.handle != 0 {
+            let _ = unsafe { sqlite3_finalize(self.handle) }
+            self.handle = 0
+        }
+    }
+}

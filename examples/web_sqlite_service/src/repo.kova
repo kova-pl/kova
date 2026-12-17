@@ -1,0 +1,334 @@
+//! Transactional SQLite repository for tasks.
+//!
+//! Every query uses static SQL templates with positional `?N` parameters —
+//! user input is never interpolated into SQL text.
+
+package repo
+
+import std.collections.{Vec}
+import std.time.{unix_now_secs}
+import sqlite.{DbError, SqliteDb, SqliteStmt, StepResult}
+import domain.{AppError, CreateTaskReq, Task, TaskListFilter, TaskPage, TaskStats, TaskStatus, UpdateTaskReq, validate_create, validate_update}
+
+fn map_db_error(err: DbError) -> AppError {
+    return match err {
+        DbError.NotFound => AppError.NotFound("task not found"),
+        DbError.Constraint(msg) => AppError.Conflict("database constraint violation: " + msg),
+        DbError.Busy => AppError.Unavailable("database is temporarily busy; retry request"),
+        DbError.Open(msg) => AppError.Unavailable("database unavailable: " + msg),
+        DbError.Prepare(msg) => AppError.Internal("database prepare error: " + msg),
+        DbError.Step(_, msg) => AppError.Internal("database execution error: " + msg),
+    }
+}
+
+fn read_task_row(stmt: SqliteStmt) -> Result[Task, AppError] {
+    let raw_status = stmt.col_text(3)
+    let Some(status) = TaskStatus.parse(raw_status) else {
+        return Err(AppError.Internal("corrupt task status in database"))
+    }
+    return Ok(Task {
+        id: stmt.col_i64(0),
+        title: stmt.col_text(1),
+        description: stmt.col_text(2),
+        status: status,
+        priority: stmt.col_i64(4),
+        version: stmt.col_i64(5),
+        created_at: stmt.col_i64(6),
+        updated_at: stmt.col_i64(7),
+    })
+}
+
+@io
+pub fn init_schema(db: SqliteDb) -> Result[void, AppError] {
+    db.begin_immediate() catch err { return Err(map_db_error(err)) }
+    let mut committed = false
+    defer { if !committed { db.rollback() } }
+
+    db.exec("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);")
+        catch err { return Err(map_db_error(err)) }
+
+    db.exec("CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL CHECK(status IN ('todo', 'doing', 'done')), priority INTEGER NOT NULL CHECK(priority BETWEEN 1 AND 5), version INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);")
+        catch err { return Err(map_db_error(err)) }
+
+    db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_status_priority_id ON tasks(status, priority DESC, id DESC);")
+        catch err { return Err(map_db_error(err)) }
+
+    let mut ver_stmt = db.prepare("INSERT OR IGNORE INTO schema_version (version, applied_at) VALUES (1, ?1);")
+        catch err { return Err(map_db_error(err)) }
+    defer ver_stmt.finalize()
+    ver_stmt.bind_i64(1, unix_now_secs()) catch err { return Err(map_db_error(err)) }
+    let _ = ver_stmt.step() catch err { return Err(map_db_error(err)) }
+
+    db.commit() catch err { return Err(map_db_error(err)) }
+    committed = true
+    return Ok(void)
+}
+
+@io
+pub fn health_check(db: SqliteDb) -> Result[void, AppError] {
+    let mut stmt = db.prepare("SELECT 1;") catch err { return Err(AppError.Unavailable(err.message())) }
+    defer stmt.finalize()
+    let step = stmt.step() catch err { return Err(AppError.Unavailable(err.message())) }
+    return match step {
+        StepResult.Row => if stmt.col_i64(0) == 1 { Ok(void) } else { Err(AppError.Unavailable("unexpected health probe result")) },
+        StepResult.Done => Err(AppError.Unavailable("empty health probe result")),
+    }
+}
+
+@io
+pub fn create_task(db: SqliteDb, move raw_req: CreateTaskReq) -> Result[Task, AppError] {
+    let req = try validate_create(move raw_req)
+    let now = unix_now_secs()
+
+    db.begin_immediate() catch err { return Err(map_db_error(err)) }
+    let mut committed = false
+    defer { if !committed { db.rollback() } }
+
+    let mut stmt = db.prepare(
+        "INSERT INTO tasks (title, description, status, priority, version, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6);"
+    ) catch err { return Err(map_db_error(err)) }
+    defer stmt.finalize()
+
+    stmt.bind_text(1, req.title) catch err { return Err(map_db_error(err)) }
+    stmt.bind_text(2, req.description) catch err { return Err(map_db_error(err)) }
+    stmt.bind_text(3, req.status.as_str()) catch err { return Err(map_db_error(err)) }
+    stmt.bind_i64(4, req.priority) catch err { return Err(map_db_error(err)) }
+    stmt.bind_i64(5, now) catch err { return Err(map_db_error(err)) }
+    stmt.bind_i64(6, now) catch err { return Err(map_db_error(err)) }
+
+    let _ = stmt.step() catch err { return Err(map_db_error(err)) }
+    let id = db.last_insert_rowid()
+
+    db.commit() catch err { return Err(map_db_error(err)) }
+    committed = true
+
+    return Ok(Task {
+        id: id,
+        title: req.title,
+        description: req.description,
+        status: req.status,
+        priority: req.priority,
+        version: 1,
+        created_at: now,
+        updated_at: now,
+    })
+}
+
+@io
+pub fn get_task(db: SqliteDb, id: i64) -> Result[Task, AppError] {
+    let mut stmt = db.prepare(
+        "SELECT id, title, description, status, priority, version, created_at, updated_at FROM tasks WHERE id = ?1;"
+    ) catch err { return Err(map_db_error(err)) }
+    defer stmt.finalize()
+
+    stmt.bind_i64(1, id) catch err { return Err(map_db_error(err)) }
+    let step = stmt.step() catch err { return Err(map_db_error(err)) }
+    return match step {
+        StepResult.Row => read_task_row(stmt),
+        StepResult.Done => Err(AppError.NotFound("task not found")),
+    }
+}
+
+fn task_exists(db: SqliteDb, id: i64) -> Result[bool, AppError] {
+    let mut stmt = db.prepare("SELECT 1 FROM tasks WHERE id = ?1;")
+        catch err { return Err(map_db_error(err)) }
+    defer stmt.finalize()
+    stmt.bind_i64(1, id) catch err { return Err(map_db_error(err)) }
+    let step = stmt.step() catch err { return Err(map_db_error(err)) }
+    return Ok(match step {
+        StepResult.Row => true,
+        StepResult.Done => false,
+    })
+}
+
+@io
+pub fn list_tasks(db: SqliteDb, filter: TaskListFilter) -> Result[TaskPage, AppError] {
+    let mut total: i64 = 0
+    let mut items = Vec[Task].new()
+
+    match filter.status {
+        Some(status) => {
+            let status_str = status.as_str()
+            let mut count_stmt = db.prepare("SELECT COUNT(*) FROM tasks WHERE status = ?1;")
+                catch err { items.drop(); return Err(map_db_error(err)) }
+            defer count_stmt.finalize()
+            count_stmt.bind_text(1, status_str) catch err { items.drop(); return Err(map_db_error(err)) }
+            let count_step = count_stmt.step() catch err { items.drop(); return Err(map_db_error(err)) }
+            if match count_step { StepResult.Row => true, StepResult.Done => false } {
+                total = count_stmt.col_i64(0)
+            }
+
+            let mut list_stmt = db.prepare(
+                "SELECT id, title, description, status, priority, version, created_at, updated_at FROM tasks WHERE status = ?1 ORDER BY priority DESC, id DESC LIMIT ?2 OFFSET ?3;"
+            ) catch err { items.drop(); return Err(map_db_error(err)) }
+            defer list_stmt.finalize()
+            list_stmt.bind_text(1, status_str) catch err { items.drop(); return Err(map_db_error(err)) }
+            list_stmt.bind_i64(2, filter.limit) catch err { items.drop(); return Err(map_db_error(err)) }
+            list_stmt.bind_i64(3, filter.offset) catch err { items.drop(); return Err(map_db_error(err)) }
+
+            while true {
+                let step = list_stmt.step() catch err { items.drop(); return Err(map_db_error(err)) }
+                match step {
+                    StepResult.Row => {
+                        let task = read_task_row(list_stmt) catch err { items.drop(); return Err(err) }
+                        items.push(task)
+                    },
+                    StepResult.Done => { break },
+                }
+            }
+        },
+        None => {
+            let mut count_stmt = db.prepare("SELECT COUNT(*) FROM tasks;")
+                catch err { items.drop(); return Err(map_db_error(err)) }
+            defer count_stmt.finalize()
+            let count_step = count_stmt.step() catch err { items.drop(); return Err(map_db_error(err)) }
+            if match count_step { StepResult.Row => true, StepResult.Done => false } {
+                total = count_stmt.col_i64(0)
+            }
+
+            let mut list_stmt = db.prepare(
+                "SELECT id, title, description, status, priority, version, created_at, updated_at FROM tasks ORDER BY priority DESC, id DESC LIMIT ?1 OFFSET ?2;"
+            ) catch err { items.drop(); return Err(map_db_error(err)) }
+            defer list_stmt.finalize()
+            list_stmt.bind_i64(1, filter.limit) catch err { items.drop(); return Err(map_db_error(err)) }
+            list_stmt.bind_i64(2, filter.offset) catch err { items.drop(); return Err(map_db_error(err)) }
+
+            while true {
+                let step = list_stmt.step() catch err { items.drop(); return Err(map_db_error(err)) }
+                match step {
+                    StepResult.Row => {
+                        let task = read_task_row(list_stmt) catch err { items.drop(); return Err(err) }
+                        items.push(task)
+                    },
+                    StepResult.Done => { break },
+                }
+            }
+        },
+    }
+
+    return Ok(TaskPage {
+        items: move items,
+        total: total,
+        limit: filter.limit,
+        offset: filter.offset,
+    })
+}
+
+@io
+pub fn update_task(db: SqliteDb, id: i64, move raw_req: UpdateTaskReq) -> Result[Task, AppError] {
+    let req = try validate_update(move raw_req)
+
+    db.begin_immediate() catch err { return Err(map_db_error(err)) }
+    let mut committed = false
+    defer { if !committed { db.rollback() } }
+
+    let current = try get_task(db, id)
+    if current.version != req.version {
+        return Err(AppError.Conflict("version conflict: task was modified concurrently"))
+    }
+
+    let next_title = req.title ?? current.title
+    let next_description = req.description ?? current.description
+    let next_status = req.status ?? current.status
+    let next_priority = req.priority ?? current.priority
+
+    if !current.status.can_transition_to(next_status) {
+        return Err(AppError.Validation(
+            "illegal status transition from " + current.status.as_str() + " to " + next_status.as_str()
+        ))
+    }
+
+    let now = unix_now_secs()
+    let mut stmt = db.prepare(
+        "UPDATE tasks SET title = ?1, description = ?2, status = ?3, priority = ?4, version = version + 1, updated_at = ?5 WHERE id = ?6 AND version = ?7;"
+    ) catch err { return Err(map_db_error(err)) }
+    defer stmt.finalize()
+
+    stmt.bind_text(1, next_title) catch err { return Err(map_db_error(err)) }
+    stmt.bind_text(2, next_description) catch err { return Err(map_db_error(err)) }
+    stmt.bind_text(3, next_status.as_str()) catch err { return Err(map_db_error(err)) }
+    stmt.bind_i64(4, next_priority) catch err { return Err(map_db_error(err)) }
+    stmt.bind_i64(5, now) catch err { return Err(map_db_error(err)) }
+    stmt.bind_i64(6, id) catch err { return Err(map_db_error(err)) }
+    stmt.bind_i64(7, req.version) catch err { return Err(map_db_error(err)) }
+
+    let _ = stmt.step() catch err { return Err(map_db_error(err)) }
+    if db.changes() == 0 {
+        let exists = try task_exists(db, id)
+        if !exists {
+            return Err(AppError.NotFound("task not found"))
+        }
+        return Err(AppError.Conflict("version conflict: task was modified concurrently"))
+    }
+
+    db.commit() catch err { return Err(map_db_error(err)) }
+    committed = true
+
+    return Ok(Task {
+        id: current.id,
+        title: next_title,
+        description: next_description,
+        status: next_status,
+        priority: next_priority,
+        version: current.version + 1,
+        created_at: current.created_at,
+        updated_at: now,
+    })
+}
+
+@io
+pub fn delete_task(db: SqliteDb, id: i64) -> Result[void, AppError] {
+    db.begin_immediate() catch err { return Err(map_db_error(err)) }
+    let mut committed = false
+    defer { if !committed { db.rollback() } }
+
+    let mut stmt = db.prepare("DELETE FROM tasks WHERE id = ?1;")
+        catch err { return Err(map_db_error(err)) }
+    defer stmt.finalize()
+    stmt.bind_i64(1, id) catch err { return Err(map_db_error(err)) }
+    let _ = stmt.step() catch err { return Err(map_db_error(err)) }
+
+    if db.changes() == 0 {
+        return Err(AppError.NotFound("task not found"))
+    }
+
+    db.commit() catch err { return Err(map_db_error(err)) }
+    committed = true
+    return Ok(void)
+}
+
+@io
+pub fn get_stats(db: SqliteDb) -> Result[TaskStats, AppError] {
+    let mut stmt = db.prepare("SELECT status, COUNT(*) FROM tasks GROUP BY status;")
+        catch err { return Err(map_db_error(err)) }
+    defer stmt.finalize()
+
+    let mut todo: i64 = 0
+    let mut doing: i64 = 0
+    let mut done: i64 = 0
+
+    while true {
+        let step = stmt.step() catch err { return Err(map_db_error(err)) }
+        match step {
+            StepResult.Row => {
+                let raw_status = stmt.col_text(0)
+                let count = stmt.col_i64(1)
+                if raw_status == "todo" {
+                    todo = count
+                } else if raw_status == "doing" {
+                    doing = count
+                } else if raw_status == "done" {
+                    done = count
+                }
+            },
+            StepResult.Done => { break },
+        }
+    }
+
+    return Ok(TaskStats {
+        total: todo + doing + done,
+        todo: todo,
+        doing: doing,
+        done: done,
+    })
+}

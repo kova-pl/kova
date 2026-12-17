@@ -1,0 +1,100 @@
+//! Entrypoint for the Kova Web + SQLite3 REST service.
+//!
+//! Configuration environment variables:
+//!   KOVA_HOST    Bind address (default: 127.0.0.1)
+//!   KOVA_PORT    Bind port    (default: 8080)
+//!   KOVA_DB_PATH SQLite file  (default: tasks.db)
+
+package web_sqlite_service
+
+import std.fmt.{fmt_i64}
+import std.http.{HttpErr, HttpKeepAliveConn, HttpLimits, HttpServer}
+import std.process.{env_get}
+import std.text.{parse_i64}
+import sqlite.{SqliteDb}
+import repo.{init_schema}
+import api.{handle_request}
+
+// Allow wire reads slightly above the 64 KiB API cap so oversized requests up to
+// 256 KiB receive a structured JSON 413 response rather than a raw connection reset.
+const WIRE_BODY_LIMIT_BYTES: i64 = 262144
+
+extern "C" fn fflush(stream: i64) -> i32
+
+fn parse_port(raw: String) -> Option[u16] {
+    let Some(val) = parse_i64(raw) else { return None }
+    if val < 1 || val > 65535 {
+        return None
+    }
+    return Some(builtin.truncate[u16](val))
+}
+
+fn serve_connection(db: SqliteDb, conn: HttpKeepAliveConn) -> void {
+    defer conn.close()
+    while true {
+        let next = conn.next_request() catch _ { return }
+        let Some(move request) = next else { return }
+
+        let mut routed = handle_request(db, move request)
+        defer routed.response.body.drop()
+
+        conn.respond_routed(mut routed, true) catch _ { return }
+    }
+}
+
+fn main() -> i64 {
+    let host = env_get("KOVA_HOST") ?? "127.0.0.1"
+    let db_path = env_get("KOVA_DB_PATH") ?? "tasks.db"
+
+    let port: u16 = match env_get("KOVA_PORT") {
+        Some(raw) => {
+            if raw == "" {
+                8080
+            } else {
+                let Some(parsed) = parse_port(raw) else {
+                    eprintln("invalid KOVA_PORT: " + raw)
+                    return 1
+                }
+                parsed
+            }
+        },
+        None => 8080,
+    }
+
+    let mut db = SqliteDb.open(db_path) catch err {
+        eprintln("failed to open sqlite db: " + err.message())
+        return 1
+    }
+    defer db.close()
+
+    init_schema(db) catch err {
+        eprintln("failed to initialize sqlite schema: " + err.message())
+        return 1
+    }
+
+    let mut server = HttpServer.bind(host, port) catch _ {
+        eprintln("failed to bind HTTP server on " + host + ":" + fmt_i64(builtin.to[i64](port)))
+        return 1
+    }
+    server = server.with_limits(HttpLimits { body_bytes: WIRE_BODY_LIMIT_BYTES })
+    defer server.close()
+
+    println(
+        "ready host=" + host +
+        " port=" + fmt_i64(builtin.to[i64](server.port())) +
+        " db=" + db_path
+    )
+    let _ = unsafe { fflush(0) }
+
+    while true {
+        let conn = server.accept_conn() catch err {
+            match err {
+                HttpErr.Canceled => { break },
+                _ => { continue },
+            }
+        }
+        serve_connection(db, conn)
+    }
+
+    return 0
+}
