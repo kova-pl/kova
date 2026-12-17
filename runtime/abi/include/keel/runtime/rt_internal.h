@@ -168,6 +168,10 @@ void keel_os_cond_broadcast(keel_os_cond_t* cond);
 bool keel_os_cond_wait(keel_os_cond_t* cond, keel_os_mutex_t* mutex, uint64_t deadline_ns);
 bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg);
 bool keel_os_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg);
+/* Non-suspending CPU batches only. Refuse nested admission on a worker.
+ * Run refused entries inline with the same bound, including OS failure. */
+bool keel_os_bounded_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg);
+void keel_os_worker_inline(keel_os_thread_fn_t fn, void* arg);
 void keel_os_thread_join(keel_os_thread_t thread);
 void keel_os_thread_detach(keel_os_thread_t thread);
 keel_os_thread_id_t keel_os_thread_id(void);

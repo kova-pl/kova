@@ -74,7 +74,12 @@ static void carrier_flight_init(void) {
 typedef struct {
     keel_os_thread_fn_t fn;
     void* arg;
+    bool worker;
 } thread_start_t;
+
+/* A native CPU batch borrows the caller's worker if it already owns one.
+ * Ordinary threads and unrelated top-level batches keep independent budgets. */
+static KEEL_THREAD_LOCAL bool on_worker;
 
 #if defined(_WIN32)
 bool keel_os_mutex_init(keel_os_mutex_t* mutex) { return InitializeCriticalSectionEx(mutex, 0, 0) != 0; }
@@ -123,15 +128,17 @@ static DWORD WINAPI thread_entry(void* arg) {
 #endif
     thread_start_t start = *(thread_start_t*)arg;
     free(arg);
+    on_worker = start.worker;
     start.fn(start.arg);
     return 0;
 }
 
 static bool thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg,
-                         size_t stack_bytes) {
+                         bool worker) {
+    size_t stack_bytes = worker ? WORKER_STACK_BYTES : 0;
     thread_start_t* start = malloc(sizeof(*start));
     if (!start) return false;
-    *start = (thread_start_t){fn, arg};
+    *start = (thread_start_t){fn, arg, worker};
     DWORD flags = stack_bytes ? STACK_SIZE_PARAM_IS_A_RESERVATION : 0;
     *thread = CreateThread(NULL, stack_bytes, thread_entry, start, flags, NULL);
     if (*thread) return true;
@@ -203,12 +210,14 @@ static void* thread_entry(void* arg) {
 #endif
     thread_start_t start = *(thread_start_t*)arg;
     free(arg);
+    on_worker = start.worker;
     start.fn(start.arg);
     return NULL;
 }
 
 static bool thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg,
-                         size_t stack_bytes) {
+                         bool worker) {
+    size_t stack_bytes = worker ? WORKER_STACK_BYTES : 0;
     pthread_attr_t attrs;
     if (stack_bytes) {
         if (pthread_attr_init(&attrs)) return false;
@@ -220,7 +229,7 @@ static bool thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void*
     thread_start_t* start = malloc(sizeof(*start));
     bool started = false;
     if (start) {
-        *start = (thread_start_t){fn, arg};
+        *start = (thread_start_t){fn, arg, worker};
         started = pthread_create(thread, stack_bytes ? &attrs : NULL, thread_entry, start) == 0;
         if (!started) free(start);
     }
@@ -234,11 +243,22 @@ bool keel_os_thread_is_current(keel_os_thread_id_t thread) { return pthread_equa
 #endif
 
 bool keel_os_thread_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg) {
-    return thread_start(thread, fn, arg, 0);
+    return thread_start(thread, fn, arg, false);
 }
 
 bool keel_os_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg) {
-    return thread_start(thread, fn, arg, WORKER_STACK_BYTES);
+    return thread_start(thread, fn, arg, true);
+}
+
+bool keel_os_bounded_worker_start(keel_os_thread_t* thread, keel_os_thread_fn_t fn, void* arg) {
+    return !on_worker && keel_os_worker_start(thread, fn, arg);
+}
+
+void keel_os_worker_inline(keel_os_thread_fn_t fn, void* arg) {
+    bool saved = on_worker;
+    on_worker = true;
+    fn(arg);
+    on_worker = saved;
 }
 
 void keel_coro_yield(void) { keel_carrier_yield(); }

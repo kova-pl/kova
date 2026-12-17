@@ -6,7 +6,8 @@ package std.task.native
 import std.alloc.{Layout, SystemAllocator}
 import rt.atomic.{MemoryOrder, atomic_store_u64, atomic_fetch_add_u64}
 
-extern "C" fn keel_os_worker_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
+extern "C" fn keel_os_bounded_worker_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
+extern "C" fn keel_os_worker_inline(entry: extern "C" fn(*mut void) -> void, arg: *mut void)
 extern "C" fn keel_os_thread_join(thread: usize)
 
 // The entry may copy these fields, but must not retain any addresses after
@@ -63,6 +64,7 @@ pub fn work_destroy() -> extern "C" fn(i64) -> void {
 
 // The caller owns context through completion. The entry receives a pointer
 // to WorkerScope and must drain tickets to exhaustion, or explicitly cancel.
+// Nested batches run every logical worker inline on the current worker.
 // Callbacks cannot depend on a peer starting (OS admission can fail).
 // A false return guarantees no entry ran. Once any worker is admitted, all
 // records are valid and the caller is responsible for inspecting each result.
@@ -87,9 +89,9 @@ pub fn native_workers() -> extern "C" fn(i64, i64, i64, extern "C" fn(*mut void)
             unsafe {
                 ptr_store[WorkerScope](address, 0, WorkerScope { context: shared, index: i, queue: queue })
                 let arg = ptr.from_addr[*mut void](builtin.lossy_to[usize](address))
-                if !keel_os_worker_start(ptr.from_addr[*mut usize](builtin.lossy_to[usize](handle)), entry, arg) {
+                if !keel_os_bounded_worker_start(ptr.from_addr[*mut usize](builtin.lossy_to[usize](handle)), entry, arg) {
                     ptr_store[usize](handle, 0, 0)
-                    entry(arg)
+                    keel_os_worker_inline(entry, arg)
                 }
             }
         }

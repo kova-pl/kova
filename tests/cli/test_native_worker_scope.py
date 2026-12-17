@@ -90,13 +90,13 @@ def test_join_and_cancel(tmp_path, failure):
         pool = (ROOT / "std/task/native.kova").read_text()
         pool = pool.replace("package std.task.native", "package local_pool")
         condition = "true" if failure == "all" else "scope.index % 2 == 1"
-        pool = pool.replace("if !keel_os_worker_start(", "if !probe_start(")
+        pool = pool.replace("if !keel_os_bounded_worker_start(", "if !probe_start(")
         pool += """
 @io
 fn probe_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool {
     let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
     if CONDITION { return false }
-    return unsafe { keel_os_worker_start(thread, entry, arg) }
+    return unsafe { keel_os_bounded_worker_start(thread, entry, arg) }
 }
 """.replace("CONDITION", condition)
         assert pool.count("probe_start(") == 2
@@ -115,3 +115,51 @@ def test_raw_operations_require_unsafe(tmp_path, call):
     source.write_text(text)
     rc, report = compile_program(source, "check")
     assert rc != 0 and "E0224" in report, report
+
+
+@pytest.mark.parametrize("refuse_outer", [False, True])
+def test_nested_batches_share_parent_thread(tmp_path, refuse_outer):
+    source = tmp_path / "main.kova"
+    text = r"""
+import std.task.native.{WorkerScope, native_workers, work_next}
+extern "C" fn kova_core_os_thread_id() -> u64
+
+fn main() -> i64 {
+    let outer: extern "C" fn(*mut void) -> void = |arg: *mut void| {
+        let scope = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(arg)), 0) }
+        let inner: extern "C" fn(*mut void) -> void = |child: *mut void| {
+            let current = unsafe { ptr_load[WorkerScope](builtin.lossy_to[i64](builtin.addr(child)), 0) }
+            assert_eq(current.context, builtin.lossy_to[i64](unsafe { kova_core_os_thread_id() }))
+            let take = work_next()
+            let mut count = 0
+            while unsafe { take(current.queue) } >= 0 { count += 1 }
+            // Synchronous admission leaves all tickets for the first callback.
+            if current.index == 0 { assert_eq(count, 13) }
+            else { assert_eq(count, 0) }
+        }
+        let nested = native_workers()
+        let here = builtin.lossy_to[i64](unsafe { kova_core_os_thread_id() })
+        if scope.context != -1 { assert(here != scope.context) }
+        assert(unsafe { nested(13, 4, here, inner) })
+        let next = work_next()
+        while unsafe { next(scope.queue) } >= 0 {}
+    }
+    let run = native_workers()
+    assert(unsafe { run(4, 4, -1, outer) })
+    // Even after a forced refusal the caller can start an independent batch.
+    let caller = builtin.lossy_to[i64](unsafe { kova_core_os_thread_id() })
+    assert(unsafe { run(2, 2, caller, outer) })
+    return 0
+}
+"""
+    if refuse_outer:
+        pool = (ROOT / "std/task/native.kova").read_text()
+        pool = pool.replace("package std.task.native", "package local_pool")
+        marker = "if !keel_os_bounded_worker_start("
+        assert pool.count(marker) == 1
+        pool = pool.replace(marker, "if shared == -1 || !keel_os_bounded_worker_start(")
+        (tmp_path / "local_pool.kova").write_text(pool)
+        text = text.replace("std.task.native", "local_pool")
+    source.write_text(text)
+    rc, report = compile_program(source, "run")
+    assert rc == 0, report
