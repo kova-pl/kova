@@ -1668,6 +1668,91 @@ fn experimental_opt_in(input_scope: InputScope, frame_scope: FrameScope, report_
     return sym_index_find(package_policy_of(input_scope).experimental_allowed, owner) >= 0
 }
 
+fn ensure_unsafe_policy_loaded(input_scope: InputScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) -> String {
+    let policy = package_policy_of(input_scope).unsafe_policy
+    if svec_len(package_policy_of(input_scope).experimental_roots) == 0 { return "" }
+    let root = svec_get(package_policy_of(input_scope).experimental_roots, 0)
+    if sym_index_find(policy, "") < 0 {
+        sym_index_insert(policy, "", 1)
+        if root == "" || hpb_manifest_file(root) == "" { return root }
+        let doc = hpb_read_mod_kova(root) catch error {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0803", error)
+            return root
+        }
+        defer domain_document_release(doc)
+        if let Some(m) = doc.package {
+            if m.has_allow_unsafe {
+                sym_index_insert(policy, "explicit", 1)
+                for cat in m.allow_unsafe {
+                    sym_index_insert(policy, cat, 1)
+                }
+            }
+        }
+    }
+    return root
+}
+
+// unsafe_kind: 0 = bare `unsafe`, 1 = `unsafe(ffi)`, 2 = `unsafe(mem)`.
+fn check_unsafe_block_policy(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, unsafe_kind: i64) {
+    if pos < 0 { return }
+    let pkg_id = token_package(source_snapshot_of(input_scope), pos)
+    if contains_number(source_snapshot_of(input_scope).distribution_source_modules, pkg_id) { return }
+    let owner = package_name(input_scope, pos)
+    if str_starts_with(owner, "std.") || str_starts_with(owner, "rt.") || str_starts_with(owner, "core.") || str_starts_with(owner, "x.") { return }
+    let root = ensure_unsafe_policy_loaded(input_scope, frame_scope, report_scope, request_scope, pos)
+    let policy = package_policy_of(input_scope).unsafe_policy
+    if sym_index_find(policy, "explicit") < 0 { return }
+    if root != "" {
+        let file = svec_get(token_buffer_of(input_scope).tok_files, pos)
+        if file != "" && str_starts_with(file, "/") && !str_starts_with(file, root) { return }
+    }
+    let allow_ffi = sym_index_find(policy, "ffi") >= 0
+    let allow_mem = sym_index_find(policy, "mem") >= 0
+    if !allow_ffi && !allow_mem {
+        report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0980",
+            "unsafe block is disallowed by mod.kova allow_unsafe policy")
+        return
+    }
+    if allow_ffi && !allow_mem {
+        if unsafe_kind == 2 || unsafe_kind == 0 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0981",
+                "unsafe(mem) is disallowed by mod.kova allow_unsafe: [\"ffi\"]; use Top-Down Managers (ScopeArena, ObjectPool, LocalHandle/SharedHandle, EpochDomain, PinnedBuffer) instead")
+        }
+        return
+    }
+    if !allow_ffi && allow_mem {
+        if unsafe_kind == 1 {
+            report_error_at(input_scope, frame_scope, report_scope, request_scope, pos, "E0982",
+                "unsafe(ffi) is disallowed by mod.kova allow_unsafe: [\"mem\"]; add \"ffi\" to mod.kova allow_unsafe to permit FFI blocks")
+            return
+        }
+        if unsafe_kind == 0 {
+            warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "bare_unsafe",
+                "bare `unsafe` block in a package with explicit `allow_unsafe`; specify `unsafe(ffi)` or `unsafe(mem)`")
+        }
+        return
+    }
+    if unsafe_kind == 0 {
+        warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "bare_unsafe",
+            "bare `unsafe` block in a package with explicit `allow_unsafe`; specify `unsafe(ffi)` or `unsafe(mem)`")
+    }
+}
+
+fn check_scope_arena_return_lint(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, ret_ty: i64) {
+    if pos < 0 || ret_ty < 0 || region_facts_of(frame_scope).arena_context == 0 { return }
+    let pkg_id = token_package(source_snapshot_of(input_scope), pos)
+    if contains_number(source_snapshot_of(input_scope).distribution_source_modules, pkg_id) { return }
+    let owner = package_name(input_scope, pos)
+    if str_starts_with(owner, "std.") || str_starts_with(owner, "rt.") || str_starts_with(owner, "core.") || str_starts_with(owner, "kova_stage1") { return }
+    let is_raw_ptr = aggregate_kind(decl_scope, ret_ty) == 21
+    let tname = type_name(input_scope, decl_scope, ret_ty)
+    let is_shared_handle = str_starts_with(tname, "SharedHandle") || build_text_contains(tname, ".SharedHandle")
+    if is_raw_ptr || is_shared_handle {
+        warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "scope_arena_misuse",
+            "returning `" + tname + "` from a ScopeArena context risks dangling or leaked lifetime; use ScopeRef[T], ObjectPool[T] Handle, or allocate outside the arena")
+    }
+}
+
 fn experimental_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, owner: String, marker: i64, symbol: String) {
     if pos < 0 || contains_number(source_snapshot_of(input_scope).distribution_source_modules, token_package(source_snapshot_of(input_scope), pos)) ||
         experimental_opt_in(input_scope, frame_scope, report_scope, request_scope, pos, owner) { return }
