@@ -1,5 +1,5 @@
-//! Fixed-size in-memory pages. Eviction discards contents, including dirty
-//! data. Persist changes before eviction if the application needs durability.
+//! Fixed-size in-memory pages. Only clean, unpinned pages can be evicted.
+//! Flush dirty pages before eviction or pool destruction.
 package std.mem
 
 import std.mem.{__alloc_state, __free_state, Le32, Le64, BitwiseCopy, AnyBitPattern, NoPadding}
@@ -7,7 +7,7 @@ import core.atomic.{atomic_cmpxchg_u64_raw, atomic_store_u64}
 import std.internal.rt.{keel_resource_next_incarnation}
 
 pub type PageId = u64
-pub enum PageError { PoolExhausted, PageNotFound, WriteLocked, OutOfBounds, Misaligned, InvalidSize, OutOfMemory }
+pub enum PageError { PoolExhausted, PageNotFound, WriteLocked, OutOfBounds, Misaligned, InvalidSize, OutOfMemory, FlushFailed }
 
 // One allocation contains the control words, frame directory and aligned
 // page data. The directory lock never spans client access to page bytes.
@@ -22,6 +22,7 @@ pub struct PagePool {
     ctrl: i64,
     data: i64,
     size: i64,
+    page_stride: i64,
     capacity: i64,
 }
 
@@ -89,10 +90,12 @@ impl PagePool {
     }
 
     pub fn named(name: String, page_size: i64, capacity_pages: i64) -> Result[PagePool, PageError] {
-        if page_size <= 0 || capacity_pages <= 0 || page_size > 9223372036854775807 - FRAME_SIZE {
+        if page_size <= 0 || capacity_pages <= 0 || page_size > 9223372036854775807 - FRAME_SIZE - 4095 {
             return Err(PageError.InvalidSize)
         }
-        let stride = page_size + FRAME_SIZE
+        let alignment = if page_size >= 4096 { 4096 } else { 64 }
+        let page_stride = (page_size + alignment - 1) & (0 - alignment)
+        let stride = page_stride + FRAME_SIZE
         if capacity_pages > (9223372036854775807 - PAGE_HEADER - 4095) / stride {
             return Err(PageError.InvalidSize)
         }
@@ -105,7 +108,7 @@ impl PagePool {
         for i in 0..capacity_pages {
             page_store(ctrl + PAGE_HEADER + i * FRAME_SIZE, 0, 0)
         }
-        return Ok(PagePool { name: name, ctrl: ctrl, data: data, size: page_size, capacity: capacity_pages })
+        return Ok(PagePool { name: name, ctrl: ctrl, data: data, size: page_size, page_stride: page_stride, capacity: capacity_pages })
     }
 
     fn counter(self, index: i64) -> i64 {
@@ -129,7 +132,7 @@ impl PagePool {
         page_adjust(self.ctrl, 1, 1)
         page_store(frame, 1, if writer { -1 } else { n + 1 })
         page_store(frame, 2, 1)
-        return PagePin { ctrl: self.ctrl, frame: frame, data: self.data + i * self.size, size: self.size }
+        return PagePin { ctrl: self.ctrl, frame: frame, data: self.data + i * self.page_stride, size: self.size }
     }
 
     pub fn alloc_page(self) -> Result[(PageId, PageWriteGuard), PageError] {
@@ -182,6 +185,21 @@ impl PagePool {
         return Ok(PageWriteGuard { pin: pin })
     }
 
+    /// The writer borrows the logical bytes only for the duration of the call.
+    /// Hold an exclusive pin, with the directory unlocked, until it returns.
+    pub fn flush_page(self, id: PageId, writer: fn(PageId, []u8) -> Result[void, PageError]) -> Result[void, PageError] {
+        let guard = self.pin_write(id)?
+        if guard.is_dirty() {
+            let words: [2]usize = [builtin.lossy_to[usize](guard.pin.data), builtin.lossy_to[usize](guard.pin.size)]
+            let raw = words[..]
+            let address = builtin.addr(raw.as_ptr())
+            let bytes = unsafe { *ptr.from_addr[*const []u8](address) }
+            writer(id, bytes)?
+            page_store(guard.pin.frame, 3, 0)
+        }
+        return Ok(void)
+    }
+
     pub fn evict_one(self) -> Option[PageId] {
         page_lock(self.ctrl)
         // Two revolutions suffice to clear and revisit every hot candidate.
@@ -190,7 +208,7 @@ impl PagePool {
             page_store(self.ctrl, 4, (i + 1) % self.capacity)
             let frame = self.frame(i)
             let id = unsafe { ptr_load[u64](frame, 0) }
-            if id == 0 || page_word(frame, 1) != 0 { continue }
+            if id == 0 || page_word(frame, 1) != 0 || page_word(frame, 3) != 0 { continue }
             if page_word(frame, 2) != 0 {
                 page_store(frame, 2, 0)
                 continue

@@ -1,5 +1,5 @@
-//! Bounded slabs for completion-based I/O. Keep a clone of the frozen
-//! slice with each outstanding operation until completion, even on cancel.
+//! Keep a mutable operation's pin or a frozen slice clone with the I/O
+//! backend until completion, even if the submitting task cancels.
 package std.io
 
 import core.atomic.{atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64, atomic_cmpxchg_u64_raw}
@@ -25,6 +25,12 @@ pub struct IoBufMut {
 }
 
 @unique
+pub struct IoInFlightPin {
+    control: i64,
+    slab: i64,
+}
+
+@unique
 pub struct IoSlice {
     control: i64,
     slab: i64,
@@ -33,8 +39,8 @@ pub struct IoSlice {
 }
 
 // Control: owners (pool + checked-out slabs), free-list lock, head,
-// in-use count, cached count (-1 after close). A slab's first word doubles as the next
-// pointer when cached. Only the final pin may transition it to cached.
+// in-use count, cached count (-1 after close), atomic operation count.
+// Only the final pin may cache a slab, reusing its pin count as the next pointer.
 fn io_word(p: i64) -> usize { return builtin.lossy_to[usize](p) }
 
 fn io_lock(ctrl: i64) -> void {
@@ -98,10 +104,10 @@ impl IoBufferPool {
         if buf_size <= 0 || buf_size > 9223372036854775799 || max_pooled <= 0 {
             return Err(IoPoolErr.InvalidSize)
         }
-        let ctrl = __alloc_state(40)
+        let ctrl = __alloc_state(48)
         if ctrl == 0 { return Err(IoPoolErr.OutOfMemory) }
         unsafe { ptr_store[i64](ctrl, 0, 1) }
-        for i in 1..5 { unsafe { ptr_store[i64](ctrl, i, 0) } }
+        for i in 1..6 { unsafe { ptr_store[i64](ctrl, i, 0) } }
         return Ok(IoBufferPool { name: name, control: ctrl, size: buf_size, limit: max_pooled })
     }
 
@@ -146,6 +152,9 @@ impl IoBufferPool {
     }
 
     pub fn in_use_count(self) -> i64 { return self.counter(3) }
+    pub fn inflight_count(self) -> usize {
+        return builtin.lossy_to[usize](atomic_load_u64(io_word(self.control + 40), .Acquire))
+    }
     pub fn pooled_count(self) -> i64 { return self.counter(4) }
 }
 
@@ -153,6 +162,14 @@ impl IoBufMut {
     pub fn len(self) -> i64 { return self.written }
     pub fn capacity(self) -> i64 { return self.size }
     pub fn remaining(self) -> i64 { return self.size - self.written }
+
+    /// Retains storage only. Do not access or freeze bytes being written
+    /// until the backend confirms completion.
+    pub fn pin_inflight(self) -> IoInFlightPin {
+        let _ = atomic_fetch_add_u64(io_word(self.slab), 1)
+        let _ = atomic_fetch_add_u64(io_word(self.control + 40), 1)
+        return IoInFlightPin { control: self.control, slab: self.slab }
+    }
 
     pub fn as_mut_bytes(mut self) -> []mut u8 {
         return io_destination(io_word(self.slab + 8), self.size)
@@ -197,6 +214,17 @@ impl IoSlice {
         view.offset += start
         view.count = end - start
         return Ok(move view)
+    }
+}
+
+impl IoInFlightPin {
+    pub fn complete(move self) -> void { drop(move self) }
+}
+
+impl Drop for IoInFlightPin {
+    fn drop(move self) -> void {
+        let _ = atomic_fetch_add_u64(io_word(self.control + 40), 18446744073709551615)
+        io_unpin(self.control, self.slab)
     }
 }
 

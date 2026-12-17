@@ -18,6 +18,39 @@ fn survivor() -> Result[PageReadGuard, PageError] {
     return pool.pin_read(id)
 }
 
+fn fail_flush(id: PageId, bytes: []u8) -> Result[void, PageError] {
+    assert(id != 0)
+    assert_eq(bytes.len(), 32)
+    return Err(PageError.FlushFailed)
+}
+
+fn persist(id: PageId, bytes: []u8) -> Result[void, PageError] {
+    assert(id != 0)
+    assert_eq(bytes.len(), 32)
+    assert_eq(bytes[1], 4)
+    return Ok(void)
+}
+
+fn alignment() -> Result[void, PageError] {
+    assert(match PagePool.new(9223372036854775775, 1) { Err(PageError.InvalidSize) => true, _ => false })
+    assert(match PagePool.new(17, 100000000000000000) { Err(PageError.InvalidSize) => true, _ => false })
+    let pool = PagePool.new(17, 2)?
+    let (first, a) = pool.alloc_page()?
+    let (second, b) = pool.alloc_page()?
+    a.write_pod[u64](0, 11)?
+    b.write_pod[u64](0, 22)?
+    assert(match b.write_pod[u64](12, 33) { Err(PageError.OutOfBounds) => true, _ => false })
+    drop(move a)
+    drop(move b)
+    let x = pool.pin_read(first)?
+    let y = pool.pin_read(second)?
+    assert_eq(x.read_pod[u64](0)?, 11)
+    assert_eq(y.read_pod[u64](0)?, 22)
+    assert(match x.read_pod[u64](12) { Err(PageError.OutOfBounds) => true, _ => false })
+    assert(match y.read_pod[u64](12) { Err(PageError.OutOfBounds) => true, _ => false })
+    return Ok(void)
+}
+
 fn exercise() -> Result[void, PageError] {
     let pool = PagePool.new(32, 2)?
     assert(pool.evict_one().is_none())
@@ -63,9 +96,20 @@ fn exercise() -> Result[void, PageError] {
         assert_eq(pool.resident_count(), 2)
         assert(match pool.alloc_page() { Err(PageError.PoolExhausted) => true, _ => false })
         assert(pool.evict_one().is_none())
+        w.write_u32_le(1, 4)?
         w.mark_dirty()
         assert(w.is_dirty())
         drop(move w)
+        assert(pool.evict_one().is_none())
+        assert(match pool.flush_page(second, fail_flush) { Err(PageError.FlushFailed) => true, _ => false })
+        assert_eq(pool.resident_count(), 2)
+        assert(pool.evict_one().is_none())
+        {
+            let saved = pool.pin_read(second)?
+            assert(saved.is_dirty())
+            assert_eq(saved.read_u32_le(1)?, 4)
+        }
+        pool.flush_page(second, persist)?
         assert_eq(match pool.evict_one() { Some(v) => v, None => builtin.lossy_to[u64](0) }, second)
         assert(match pool.pin_read(second) { Err(PageError.PageNotFound) => true, _ => false })
         assert(match pool.pin_write(second) { Err(PageError.PageNotFound) => true, _ => false })
@@ -80,6 +124,8 @@ fn exercise() -> Result[void, PageError] {
         assert(w.is_dirty())
     }
     assert(pool.evict_one().is_some())
+    assert(pool.evict_one().is_none())
+    pool.flush_page(id, persist)?
     assert(pool.evict_one().is_some())
     assert_eq(pool.resident_count(), 0)
     let view = survivor()?
@@ -88,6 +134,7 @@ fn exercise() -> Result[void, PageError] {
 }
 
 fn main() -> i64 {
+    assert(alignment().is_ok())
     assert(exercise().is_ok())
     return 0
 }

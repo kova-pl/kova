@@ -26,8 +26,8 @@ fn exercise() -> Result[void, IoPoolErr] {
         assert_eq(buf.remaining(), 1)
         assert(buf.write_bytes(extra.as_bytes()).is_err())
         {
-            let mut raw = buf.as_mut_bytes()
-            raw[3] = 100
+            let mut _raw = buf.as_mut_bytes()
+            _raw[3] = 100
         }
         let s = buf.freeze(4)?
         assert_eq(s.len(), 4)
@@ -63,7 +63,46 @@ fn exercise() -> Result[void, IoPoolErr] {
     return Ok(void)
 }
 
+fn cancellation() -> Result[void, IoPoolErr] {
+    let pool = IoBufferPool.new(8, 1)?
+    let mut buf = pool.acquire()?
+    let addr = builtin.addr(buf.as_mut_bytes().as_ptr())
+    let op = buf.pin_inflight()
+    drop(move buf)
+    assert_eq(pool.inflight_count(), 1)
+    assert_eq(pool.in_use_count(), 1)
+    assert_eq(pool.pooled_count(), 0)
+    assert(match pool.acquire() { Err(IoPoolErr.PoolExhausted) => true, _ => false })
+    op.complete()
+    assert_eq(pool.inflight_count(), 0)
+    assert_eq(pool.pooled_count(), 1)
+    let mut reused = pool.acquire()?
+    assert_eq(builtin.addr(reused.as_mut_bytes().as_ptr()), addr)
+    let pending = reused.pin_inflight()
+    let view = reused.freeze(0)?
+    pending.complete()
+    assert_eq(pool.inflight_count(), 0)
+    assert(pool.acquire().is_err())
+    drop(move view)
+    let final_buf = pool.acquire()?
+    let first = final_buf.pin_inflight()
+    let last = final_buf.pin_inflight()
+    assert_eq(pool.inflight_count(), 2)
+    drop(move final_buf)
+    drop(move first)
+    assert_eq(pool.inflight_count(), 1)
+    assert(pool.acquire().is_err())
+    drop(move pool)
+    // Simulate the backend's final write after both owners have gone.
+    let ptr = unsafe { ptr.from_addr[*mut u8](addr) }
+    unsafe { *ptr = 42 }
+    assert_eq(unsafe { *ptr }, 42)
+    drop(move last)
+    return Ok(void)
+}
+
 fn main() -> i64 {
+    assert(cancellation().is_ok())
     assert(exercise().is_ok())
     return 0
 }

@@ -23,8 +23,23 @@ pub struct EpochReader[T] { control: i64 }
 pub struct EpochLease[T] { node: i64 }
 
 // Control words: current node, acquisitions in progress, owner + readers,
-// retired list. Only the publisher mutates the list.
+// retired list. Closing the acquisition gate makes current immutable.
+const EPOCH_CLOSED: u64 = 9223372036854775808
+
 fn epoch_address(p: i64) -> usize { return builtin.lossy_to[usize](p) }
+
+fn epoch_control(node: i64) -> i64 {
+    let ctrl = __alloc_state(32)
+    if ctrl != 0 {
+        unsafe {
+            ptr_store[i64](ctrl, 0, node)
+            ptr_store[i64](ctrl, 1, 0)
+            ptr_store[i64](ctrl, 2, 1)
+            ptr_store[i64](ctrl, 3, 0)
+        }
+    }
+    return ctrl
+}
 
 fn epoch_current(control: i64) -> i64 {
     return builtin.lossy_to[i64](atomic_load_u64(epoch_address(control), .SeqCst))
@@ -60,14 +75,24 @@ fn epoch_release[T](node: i64) -> void {
     }
 }
 
-fn epoch_detach[T](control: i64) -> void {
-    if atomic_fetch_add_u64(epoch_address(control + 16), 18446744073709551615) != 1 { return }
+fn epoch_close[T](control: i64) -> void {
+    // Wait only for readers between selecting a node and pinning it.
+    // New loads can pin the final current node directly.
+    let gate = epoch_address(control + 8)
+    let _ = kova_atomic_fetch_add_u64_seq_cst(gate, EPOCH_CLOSED)
+    while atomic_load_u64(gate, .SeqCst) != EPOCH_CLOSED {}
+    // Release list ownership. Leases now own their retired nodes outright.
     let mut node = unsafe { ptr_load[i64](control, 3) }
+    unsafe { ptr_store[i64](control, 3, 0) }
     while node != 0 {
         let next = unsafe { ptr_load[i64](node, 2) }
         epoch_release[T](node)
         node = next
     }
+}
+
+fn epoch_detach[T](control: i64) -> void {
+    if atomic_fetch_add_u64(epoch_address(control + 16), 18446744073709551615) != 1 { return }
     epoch_release[T](epoch_current(control))
     __free_state(control)
 }
@@ -77,10 +102,11 @@ fn epoch_detach[T](control: i64) -> void {
 // so a subsequent zero acquisition count implies its pin is already visible.
 fn epoch_pin[T](control: i64) -> EpochLease[T] {
     let gate = epoch_address(control + 8)
-    let _ = kova_atomic_fetch_add_u64_seq_cst(gate, 1)
+    let tracking = atomic_load_u64(gate, .SeqCst) < EPOCH_CLOSED
+    if tracking { let _ = kova_atomic_fetch_add_u64_seq_cst(gate, 1) }
     let node = epoch_current(control)
     let _ = atomic_fetch_add_u64(epoch_address(node), 1)
-    let _ = kova_atomic_fetch_add_u64_seq_cst(gate, 18446744073709551615)
+    if tracking { let _ = kova_atomic_fetch_add_u64_seq_cst(gate, 18446744073709551615) }
     return EpochLease[T] { node: node }
 }
 
@@ -93,16 +119,10 @@ impl[T] EpochDomain[T] {
         let limit = builtin.lossy_to[i64](budget.as_bytes()) / epoch_size[T]()
         if limit < 1 { return Err(EpochErr.BudgetExceeded) }
         let node = epoch_node[T](1, move initial)?
-        let ctrl = __alloc_state(32)
+        let ctrl = epoch_control(node)
         if ctrl == 0 {
             epoch_release[T](node)
             return Err(EpochErr.OutOfMemory)
-        }
-        unsafe {
-            ptr_store[i64](ctrl, 0, node)
-            ptr_store[i64](ctrl, 1, 0)
-            ptr_store[i64](ctrl, 2, 1)
-            ptr_store[i64](ctrl, 3, 0)
         }
         return Ok(EpochDomain[T] { name: name, control: ctrl, pending: 0, limit: limit })
     }
@@ -180,5 +200,8 @@ impl[T] Drop for EpochReader[T] {
 }
 
 impl[T] Drop for EpochDomain[T] {
-    fn drop(move self) -> void { epoch_detach[T](self.control) }
+    fn drop(move self) -> void {
+        epoch_close[T](self.control)
+        epoch_detach[T](self.control)
+    }
 }
