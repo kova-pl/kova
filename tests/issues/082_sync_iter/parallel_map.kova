@@ -1,0 +1,65 @@
+import std.iter.par.{parallel_map, ParOptions, ParErr}
+import std.task.{SpawnErr, cancel_current}
+import std.mem.{ArenaMgr, ByteSize}
+
+fn params(workers: i64) -> ParOptions {
+    return ParOptions { workers: workers, chunk_size: 2, scratch_bytes: 65536 }
+}
+
+@test("ordered parallel_map results survive worker scratch destruction")
+fn ordered() {
+    let destination = ArenaMgr.create(ByteSize.b(65536))
+    defer destination.destroy()
+    with (mem: destination) {
+        let source: []i64 = [7, 3, 2, 0, 1]
+        let prefix = "owned by the destination: "
+        let batch = parallel_map[i64, String, i64](source, params(4), |x| {
+            let suffix = match x { 7 => "A", 3 => "B", 2 => "C", 0 => "D", _ => "E" }
+            return Ok(prefix + suffix)
+        }) catch { assert(false); return }
+        let values = batch catch { assert(false); return }
+        assert_eq(values.len(), 5)
+        assert(values.index_get(0) == prefix + "A")
+        assert(values.index_get(1) == prefix + "B")
+        assert(values.index_get(2) == prefix + "C")
+        assert(values.index_get(3) == prefix + "D")
+        assert(values.index_get(4) == prefix + "E")
+    }
+    assert(destination.used() > 0)
+}
+
+@test("parallel_map returns the lowest failing index and drops partial results")
+fn failure_order() {
+    for worker in 1..5 {
+        let source: []i64 = [1, 2, 3, 4, 5, 6, 7]
+        let batch = parallel_map[i64, i64, String](source, params(worker), |x| {
+            if x == 2 || x == 3 {
+                return Err("failed input " + (if x == 2 { "2" } else { "3" }))
+            }
+            return Ok(x)
+        }) catch { assert(false); return }
+        assert(match batch { Ok(_) => false, Err(error) => error == "failed input 2" })
+    }
+}
+
+@test("cancellation never returns a partially filled vector")
+fn cancel() {
+    let source: []i64 = [1, 2, 3, 4]
+    let batch = parallel_map[i64, i64, i64](source, params(1), |x| {
+        cancel_current()
+        return Ok(x + 1)
+    })
+    assert(match batch { Err(ParErr.Spawn(SpawnErr.Canceled)) => true, _ => false })
+}
+
+@test("empty parallel_map still checks options and starts no work")
+fn empty() {
+    let source: [1]i64 = [1]
+    let batch = parallel_map[i64, i64, i64](source[0..0], params(3), |x| {
+        return Err(x)
+    }) catch { assert(false); return }
+    let result = batch catch { assert(false); return }
+    assert_eq(result.len(), 0)
+    let invalid = parallel_map[i64, i64, i64](source[0..0], params(0), |x| { return Ok(x) })
+    assert(match invalid { Err(ParErr.InvalidOptions) => true, _ => false })
+}

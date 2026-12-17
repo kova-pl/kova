@@ -2,6 +2,7 @@
 
 package std.iter.par
 
+import std.collections.{Vec}
 import std.mem.{ByteSize, ArenaMgr, __current_arena}
 import std.task.{SpawnErr, TaskMgr, __scope_workers, is_canceled}
 import std.task.native.{work_queue, work_destroy, work_next, work_cancel}
@@ -22,6 +23,8 @@ pub enum ParErr {
     LengthMismatch,
     Overlap,
     Spawn(SpawnErr),
+    OutOfMemory,
+    Incomplete,
 }
 
 fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) -> bool) -> Result[void, ParErr] {
@@ -136,4 +139,47 @@ pub fn par_map_into[T: Sync, U: Send](source: []T, output: []mut U, options: Par
         }
         return true
     })
+}
+
+// Each worker can publish only to its own initialized subrange. The owner
+// retains the Vec and all its slots until run_chunks has drained. Move out
+// in input order; on a failed transform the unconsumed suffix is dropped.
+@experimental(reason: "Parallel iteration interfaces may change")
+pub fn parallel_map[T: Sync + Copy, U: Send, E: Send](source: []T, options: ParOptions,
+    transform: @no_suspend fn(T) -> Result[U, E]) -> Result[Result[Vec[U], E], ParErr] {
+    unsafe { keel_coro_pin_freeze() }
+    defer { unsafe { keel_coro_unpin_freeze() } }
+    if options.chunk_size <= 0 || options.workers <= 0 || options.scratch_bytes <= 0 {
+        return Err(ParErr.InvalidOptions)
+    }
+    let length = source.len()
+    let mut values = Vec[U].try_with_capacity(length) catch { return Err(ParErr.OutOfMemory) }
+    if length == 0 { return Ok(Ok(move values)) }
+    let mut slots = Vec[Option[Result[U, E]]].try_with_capacity(length) catch { return Err(ParErr.OutOfMemory) }
+    for _ in 0..length { slots.push(None) }
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(slots.as_mut_slice().as_ptr())) }
+    let destination = __current_arena()
+    try run_chunks(length, options, |start, end, scratch| {
+        let chunk = exclusive_chunk[Option[Result[U, E]]](address, start, end)
+        with (mem: destination) {
+            for index in start..end {
+                let result = with (mem: scratch) { scratch.evacuate(transform(source[index])) }
+                let failed = result.is_err()
+                write_element[Option[Result[U, E]]](chunk, index - start, Some(move result))
+                if failed { return false }
+            }
+        }
+        return true
+    })
+    // A ticket is issued only after every lower ticket. A canceled tail
+    // therefore follows the first failed input. Never expose a partial Vec.
+    slots.reverse()
+    while let Some(slot) = slots.pop() {
+        let Some(result) = slot else { return Err(ParErr.Incomplete) }
+        match move result {
+            Ok(move value) => { values.push(move value) },
+            Err(move error) => { return Ok(Err(move error)) },
+        };
+    }
+    return Ok(Ok(move values))
 }
