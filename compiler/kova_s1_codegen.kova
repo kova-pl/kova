@@ -71,9 +71,9 @@ import llvm_lower_types
 import stage1.pir.lkp_from_pir.{lkp_from_pir, lkp_from_pir_destroy}
 import stage1.pir.pir_model.{PirDigest, PirError, PirModule, PirReadPools, pir_digest_eq}
 import stage1.pir.lkp_to_pir.{PirBuildMode}
-import stage1.pir.kpir_codec.{kpir_decode, kpir_encode_readers}
+import stage1.pir.kpir_codec.{kpir_decode, kpir_encode_readers, kpir_encode_reader_index}
 import stage1.pir.pir_verify_scc.{pir_symbol}
-import stage1.pir.kpir_incremental.{kpir_declaration_name, kpir_invalidate}
+import stage1.pir.kpir_incremental.{kpir_declaration_name, kpir_invalidate, kpir_invalidate_reader_index}
 import std.fmt.{fmt_hex_lower}
 import std.crypto.{blake3_hex}
 import kir_lines
@@ -812,7 +812,8 @@ fn kpir_cache_path(opts: CliOptions, command: String, input: String, replay: boo
     let runtime = hcc_runtime_header_abi() catch { return "" }
     if compiler == "" || runtime == "" { return "" }
     let locator = if replay { kpir_locator(canonical) } else { canonical }
-    let material = "kpir-readers-v3\n" + compiler + "\n" + runtime + "\n" +
+    let prefix = if replay { "kpir-readers-v3\n" } else { "kpir-reader-index-v1\n" }
+    let material = prefix + compiler + "\n" + runtime + "\n" +
         command + "\n" + opts.target + "\n" + opts.backend + "\n" + i64_text(opts.opt_level) + "\n" +
         opts.libc_mode + "\n" + opts.coro_mode + "\n" + opts.release_symbols + "\n" + opts.std_sdk + "\n" +
         i64_text(flag(opts.verify_llvm)) + ":" + i64_text(flag(opts.sanitize_mem)) + ":" +
@@ -823,7 +824,8 @@ fn kpir_cache_path(opts: CliOptions, command: String, input: String, replay: boo
         blake3_hex(unsafe { keel_env_get("KEEL_CORO_MODE") }) + "\n" +
         blake3_hex(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) + "\n" + locator
     let key = blake3_hex(material)
-    return "kpir/" + key + ".kpir"
+    let ext = if replay { ".kpir" } else { ".kpri" }
+    return "kpir/" + key + ext
 }
 
 fn kpir_load_candidate(root: String, path: String) -> Option[DomainBytes] {
@@ -834,9 +836,13 @@ fn kpir_load_candidate(root: String, path: String) -> Option[DomainBytes] {
 }
 
 fn kpir_previous_readers(cache: BuildCas, path: String, current: DomainMap[String, PirDigest],
-                         readers: DomainSet[String]) -> bool {
+                         readers: DomainSet[String], replay: bool) -> bool {
     let bytes = cache.fs.read_bytes(path, KPIR_CACHE_LIMIT) catch { return false }
     defer bytes.drop()
+    if !replay {
+        kpir_invalidate_reader_index(bytes, current, readers) catch { return false }
+        return true
+    }
     // Version 1 has no declaration-read section and cannot prove cache safety.
     if bytes.at(4) != Some(2) || bytes.at(5) != Some(0) { return false }
     let previous = kpir_decode(bytes) catch { return false }
@@ -866,13 +872,13 @@ struct KpirPendingJournal {
 
 @allow(W1001, reason: "Cache staging failure only requires encoding the module again")
 fn kpir_stage_readers(journal: KpirPendingJournal, root: String, path: String,
-                      pir: PirModule) -> Result[void, String] {
+                      pir: PirModule, replay: bool) -> Result[void, String] {
+    let data = (if replay { kpir_encode_readers(pir) } else { kpir_encode_reader_index(pir) }) catch error {
+        if let PirError.UnverifiedModule = error { return Err("KPIR cache requires published PIR") }
+        return Ok(void)
+    }
+    if data.len() > KPIR_CACHE_LIMIT { data.drop(); return Ok(void) }
     let pending = with (mem: journal.arena) {
-        let data = kpir_encode_readers(pir) catch error {
-            if let PirError.UnverifiedModule = error { return Err("KPIR cache requires published PIR") }
-            return Ok(void)
-        }
-        if data.len() > KPIR_CACHE_LIMIT { data.drop(); return Ok(void) }
         KpirPendingEntry { root: copy_string(root), path: copy_string(path), data: data }
     }
     journal.entries.push(pending)
@@ -993,7 +999,7 @@ fn pir_profile_span(start: i64, phase: String) -> i64 {
 }
 
 fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec[String], cache_path: String, cache_root: String, trace: bool,
-                           journal: Option[KpirPendingJournal],
+                           replay: bool, journal: Option[KpirPendingJournal],
                            run: fn(LilPreparedInput) -> i64) -> Result[i64, String] {
     let mut clock = pir_profile_start()
     let pir = program.pir
@@ -1015,7 +1021,7 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec
     let mut prior_valid = pir.was_restored()
     if !prior_valid {
         if let Some(open) = cache {
-            prior_valid = kpir_previous_readers(open, cache_path, program.digests, invalidated)
+            prior_valid = kpir_previous_readers(open, cache_path, program.digests, invalidated, replay)
         }
     }
     clock = pir_profile_span(clock, "readers")
@@ -1030,7 +1036,7 @@ fn stage1_with_pir_codegen(program: Stage1VerifiedProgram, llvm_forms: DomainVec
     stage_mem_mark(program.trace_memory, "pir_default_codegen_finished")
     if status == 0 && complete && !pir.was_restored() {
         if cache.is_some() {
-            if let Some(pending) = journal { try kpir_stage_readers(pending, cache_root, cache_path, pir) }
+            if let Some(pending) = journal { try kpir_stage_readers(pending, cache_root, cache_path, pir, replay) }
         }
     }
     let _ = pir_profile_span(clock, "journal")
@@ -1165,13 +1171,13 @@ fn stage1_compile_pir_in(command: String, opts: CliOptions, project: i64, index:
         if let Some(status) = attempt {
             if status == 0 && path != "" && !program.pir.was_restored() && kpir_current_reads_complete(program.pir.read_pools(), program.digests) {
                 if let Some(pending) = opts.kpir_journal {
-                    kpir_stage_readers(pending, root, path, program.pir) catch message { cli_error(message); return 1 }
+                    kpir_stage_readers(pending, root, path, program.pir, replay) catch message { cli_error(message); return 1 }
                 }
             }
             return status
         }
     }
-    let status = stage1_with_pir_codegen(program, llvm_forms, path, root, trace, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
+    let status = stage1_with_pir_codegen(program, llvm_forms, path, root, trace, replay, opts.kpir_journal, |prepared: LilPreparedInput| -> i64 {
         return stage1_finish_target(command, opts, project, index, timings, backend,
             input, testing, library_output, release_cgus, "", todos, Some(prepared))
     })

@@ -437,6 +437,42 @@ pub fn read_value() -> i64 {
         self.native(path, 41, 3, RUNTIME_HEADER_ABI_SHA256="b" * 64)
         self.native(path, 41, 0)
 
+    def test_kpri_sidecar_corrupt_version_mismatch_and_replay_parity(self):
+        original = "package provider\npub const VALUE: i64 = 41\npub fn value() -> i64 { return VALUE }\n"
+        path = self.project("kpri_recovery", original)
+        self.native(path, 41, 3)
+        snapshots = list((self.cache / "kpir").glob("*.kpri"))
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(list((self.cache / "kpir").glob("*.kpir")), [])
+        snapshot = snapshots[0]
+        valid = snapshot.read_bytes()
+        self.assertEqual(valid[:6], b"KPRI\x01\x00")
+        self.native(path, 41, 0)
+        for damaged in (
+            b"KPRI\x01\x00bad",
+            valid[:70],
+            valid[:4] + b"\x02\x00" + valid[6:],
+            valid[:-1] + bytes([valid[-1] ^ 1]),
+        ):
+            snapshot.write_bytes(damaged)
+            output = path / ("app.exe" if os.name == "nt" else "app")
+            output.unlink(missing_ok=True)
+            recovery = subprocess.run(
+                [KOVA, "build", path, "--opt=0", "--timings", "--format=json", "-o", output],
+                cwd=self.root, text=True, capture_output=True, timeout=120, env=self.env,
+            )
+            self.assertEqual(recovery.returncode, 0, recovery.stdout + recovery.stderr)
+            self.assertIn("kova kpir invalidated ", recovery.stderr + recovery.stdout)
+            self.assertEqual(subprocess.run([output], cwd=path, timeout=15).returncode, 41)
+            self.assertEqual(snapshot.read_bytes(), valid)
+            self.native(path, 41, 0)
+        (path / "src/provider.kova").write_text(original.replace("41", "42"))
+        self.native(path, 42, 2)
+        self.native(path, 42, 0)
+        self.native(path, 42, KOVA_KPIR_REPLAY="1")
+        self.assertEqual(len(list((self.cache / "kpir").glob("*.kpir"))), 1)
+        self.native(path, 42, 0, KOVA_KPIR_REPLAY="1")
+
 
 if __name__ == "__main__":
     unittest.main()

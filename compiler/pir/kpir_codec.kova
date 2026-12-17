@@ -1,12 +1,15 @@
 package stage1.pir.kpir_codec
 
 import stage1.storage.bytes.{DomainBytes, domain_byte_string}
+import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
 import std.encoding.{ByteString}
+import std.mem.{ArenaMgr}
 import pir_model.{PirModule, PirPools, PirReadPools, PirPod, PirInst, PirOperand, PirSpan8, PirEdge, PirScope, PirFile, PirDeclRead, PirDigest, PirError, pir_empty_digest, pir_digest_eq}
 import pir_bytes.{pir_read_word, pir_read_digest, pir_append_word, pir_append_u32, pir_append_digest, pir_append_range, pir_blake3}
 import pir_hash.{pir_hash_validated_body, pir_check_body_budget}
 import pir_validate.{pir_validate}
+import pir_verify_scc.{pir_symbol}
 
 // KPIR v1 is little-endian. The 64-byte header contains magic, u16 version,
 // u16 header size, u64 file size, u64 directory offset, u32 section count,
@@ -25,6 +28,37 @@ const KPIR_ENTRY: i64 = 24
 const KPIR_PAYLOAD: i64 = KPIR_HEADER + KPIR_SECTIONS * KPIR_ENTRY
 const KPIR_MAX: i64 = 4294967295
 const KPIR_STRIDES: [10]i64 = [88, 32, 16, 8, 8, 8, 4, 8, 1, 48]
+
+// KPRI v1 is a compact little-endian reader-index sidecar sharing KPIR's
+// 64-byte header and 24-byte directory row layout.
+// Directory rows are kinds 1..3 in order with strides [8, 48, 1]:
+// 1: pod symbol slices (u32 start, u32 len) in section 3
+// 2: declaration read rows (u32 pod, u32 start, u32 len, u32 reserved, PirDigest digest)
+// 3: deduplicated UTF-8 string pool of pod symbols and declaration names.
+const KPRI_MAGIC: u64 = 0x4952504b
+const KPRI_VERSION: u64 = 1
+const KPRI_SECTIONS: i64 = 3
+const KPRI_PAYLOAD: i64 = KPIR_HEADER + KPRI_SECTIONS * KPIR_ENTRY
+const KPRI_STRIDES: [3]i64 = [8, 48, 1]
+
+pub struct KpriPodSymbol {
+    pub start: u32,
+    pub len: u32,
+}
+
+pub struct KpriReaderIndex {
+    pub pods: DomainVec[KpriPodSymbol],
+    pub decl_reads: DomainVec[PirDeclRead],
+    pub content: DomainBytes,
+}
+
+impl KpriReaderIndex {
+    pub fn destroy(self) -> void {
+        self.pods.drop()
+        self.decl_reads.drop()
+        self.content.drop()
+    }
+}
 
 struct KpirSection {
     offset: i64,
@@ -340,4 +374,260 @@ pub fn kpir_decode(data: DomainBytes) -> Result[PirModule, PirError] {
         return Err(error)
     }
     return Ok(module)
+}
+
+fn kpri_read_word(base: i64, at: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = 0
+    while i < width {
+        let byte = unsafe { ptr_load[u8](base, at + i) }
+        value = value | (builtin.to[u64](byte) << builtin.bitcast[u64](i * 8))
+        i += 1
+    }
+    return value
+}
+
+fn kpri_read_u16(base: i64, at: i64) -> u16 { return builtin.truncate[u16](kpri_read_word(base, at, 2)) }
+fn kpri_read_u32(base: i64, at: i64) -> u32 { return builtin.truncate[u32](kpri_read_word(base, at, 4)) }
+fn kpri_read_u64(base: i64, at: i64) -> u64 { return kpri_read_word(base, at, 8) }
+
+fn kpri_read_digest(base: i64, at: i64) -> PirDigest {
+    return PirDigest {
+        word0: kpri_read_u64(base, at),
+        word1: kpri_read_u64(base, at + 8),
+        word2: kpri_read_u64(base, at + 16),
+        word3: kpri_read_u64(base, at + 24),
+    }
+}
+
+fn kpri_intern_string(mut str_pool: DomainBytes, interned: DomainMap[String, u64], text: String) -> Result[u64, PirError] {
+    if text.len() == 0 { return Err(PirError.InvalidRecord) }
+    if let Some(packed) = interned.get(text) { return Ok(packed) }
+    let start = str_pool.len()
+    str_pool.append_str(text) catch { return Err(PirError.OutOfMemory) }
+    let len = str_pool.len() - start
+    if start > KPIR_MAX || len <= 0 || len > KPIR_MAX || str_pool.len() > KPIR_MAX {
+        return Err(PirError.TooLarge)
+    }
+    let packed = builtin.bitcast[u64](start) | (builtin.bitcast[u64](len) << 32)
+    let _ = interned.insert(text, packed)
+    return Ok(packed)
+}
+
+fn kpri_write_header(mut out: DomainBytes, size: i64, counts: [3]i64) -> Result[void, PirError] {
+    try pir_append_word(mut out, KPRI_MAGIC, 4)
+    try pir_append_word(mut out, KPRI_VERSION, 2)
+    try pir_append_word(mut out, builtin.bitcast[u64](KPIR_HEADER), 2)
+    try pir_append_word(mut out, builtin.bitcast[u64](size), 8)
+    try pir_append_word(mut out, builtin.bitcast[u64](KPIR_HEADER), 8)
+    try pir_append_word(mut out, builtin.bitcast[u64](KPRI_SECTIONS), 4)
+    try pir_append_word(mut out, 0, 4)
+    try pir_append_digest(mut out, pir_empty_digest())
+    let mut offset = KPRI_PAYLOAD
+    for i in 0..KPRI_SECTIONS {
+        let stride = KPRI_STRIDES[i]
+        let count = counts[i]
+        try pir_append_word(mut out, builtin.bitcast[u64](i + 1), 4)
+        try pir_append_word(mut out, builtin.bitcast[u64](stride), 4)
+        try pir_append_word(mut out, builtin.bitcast[u64](offset), 8)
+        try pir_append_word(mut out, builtin.bitcast[u64](count), 8)
+        offset = kpir_align8(offset + stride * count)
+    }
+    return Ok(void)
+}
+
+fn kpri_write_payload(mut out: DomainBytes, size: i64, counts: [3]i64,
+                      pod_entries: DomainVec[KpriPodSymbol], read_entries: DomainVec[PirDeclRead],
+                      str_pool: DomainBytes) -> Result[void, PirError] {
+    try kpri_write_header(mut out, size, counts)
+    for pod in pod_entries {
+        try pir_append_u32(mut out, pod.start)
+        try pir_append_u32(mut out, pod.len)
+    }
+    for read in read_entries {
+        try pir_append_u32(mut out, read.pod)
+        try pir_append_u32(mut out, read.start)
+        try pir_append_u32(mut out, read.len)
+        try pir_append_u32(mut out, read.reserved)
+        try pir_append_digest(mut out, read.digest)
+    }
+    out.append_bytes(str_pool) catch { return Err(PirError.OutOfMemory) }
+    try pad(mut out, kpir_align8(out.len()))
+    let digest = try checksum(out)
+    try write_word_at(mut out, 32, digest.word0)
+    try write_word_at(mut out, 40, digest.word1)
+    try write_word_at(mut out, 48, digest.word2)
+    return write_word_at(mut out, 56, digest.word3)
+}
+
+/// Encode a compact KPRI v1 reader-index sidecar containing only pod symbol names,
+/// declaration read rows, and a deduplicated UTF-8 string pool.
+pub fn kpir_encode_reader_index(module: PirModule) -> Result[DomainBytes, PirError] {
+    if !module.is_publishable() { return Err(PirError.UnverifiedModule) }
+    let Some(scratch) = ArenaMgr.try_unbounded() else { return Err(PirError.OutOfMemory) }
+    defer scratch.destroy()
+    return with (mem: scratch) {
+        let pools = module.read_pools()
+        let pods_len = pools.pods.len()
+        let reads_len = pools.decl_reads.len()
+        if pods_len > KPIR_MAX || reads_len > KPIR_MAX { return Err(PirError.TooLarge) }
+        let mut str_pool = DomainBytes.owned_with_capacity(0) catch { return Err(PirError.OutOfMemory) }
+        defer str_pool.drop()
+        let interned = DomainMap[String, u64].with_capacity(pods_len + reads_len)
+        let pod_entries = DomainVec[KpriPodSymbol].try_with_capacity(pods_len) catch { return Err(PirError.OutOfMemory) }
+        let read_entries = DomainVec[PirDeclRead].try_with_capacity(reads_len) catch { return Err(PirError.OutOfMemory) }
+        for pod in pools.pods {
+            let symbol = try pir_symbol(pools, pod.symbol_id)
+            let packed = try kpri_intern_string(mut str_pool, interned, symbol)
+            pod_entries.try_push(KpriPodSymbol {
+                start: builtin.truncate[u32](packed),
+                len: builtin.truncate[u32](packed >> 32),
+            }) catch { return Err(PirError.OutOfMemory) }
+        }
+        for read in pools.decl_reads {
+            let start_i = builtin.to[i64](read.start)
+            let len_i = builtin.to[i64](read.len)
+            if builtin.to[i64](read.pod) >= pods_len || read.reserved != 0 || len_i == 0 ||
+                start_i > pools.content.len() || len_i > pools.content.len() - start_i {
+                return Err(PirError.InvalidRecord)
+            }
+            let slice = pools.content.slice(start_i, start_i + len_i) catch { return Err(PirError.OutOfMemory) }
+            let decl = slice.to_str() catch { slice.drop(); return Err(PirError.InvalidRecord) }
+            slice.drop()
+            let packed = try kpri_intern_string(mut str_pool, interned, decl)
+            read_entries.try_push(PirDeclRead {
+                pod: read.pod,
+                start: builtin.truncate[u32](packed),
+                len: builtin.truncate[u32](packed >> 32),
+                reserved: 0,
+                digest: read.digest,
+            }) catch { return Err(PirError.OutOfMemory) }
+        }
+        let counts: [3]i64 = [pods_len, read_entries.len(), str_pool.len()]
+        let mut size = KPRI_PAYLOAD
+        for i in 0..KPRI_SECTIONS {
+            if counts[i] > (KPIR_MAX - size) / KPRI_STRIDES[i] { return Err(PirError.TooLarge) }
+            size = kpir_align8(size + counts[i] * KPRI_STRIDES[i])
+            if size > KPIR_MAX { return Err(PirError.TooLarge) }
+        }
+        let mut out = DomainBytes.try_with_capacity(size) catch { return Err(PirError.OutOfMemory) }
+        kpri_write_payload(mut out, size, counts, pod_entries, read_entries, str_pool) catch error {
+            out.drop()
+            return Err(error)
+        }
+        Ok(move out)
+    }
+}
+
+fn kpri_validate_layout(data: DomainBytes, base: i64, size: i64) -> Result[[3]KpirSection, PirError] {
+    if size < KPRI_PAYLOAD || size > KPIR_MAX || base == 0 { return Err(PirError.InvalidLayout) }
+    if kpri_read_word(base, 0, 4) != KPRI_MAGIC { return Err(PirError.BadMagic) }
+    if kpri_read_word(base, 4, 2) != KPRI_VERSION { return Err(PirError.UnsupportedVersion) }
+    if builtin.to[i64](kpri_read_u16(base, 6)) != KPIR_HEADER ||
+        kpri_read_u64(base, 8) != builtin.bitcast[u64](size) ||
+        kpri_read_u64(base, 16) != builtin.bitcast[u64](KPIR_HEADER) ||
+        builtin.to[i64](kpri_read_u32(base, 24)) != KPRI_SECTIONS ||
+        kpri_read_u32(base, 28) != 0 {
+        return Err(PirError.InvalidLayout)
+    }
+    let mut sections: [3]KpirSection = [
+        KpirSection { offset: 0, count: 0 },
+        KpirSection { offset: 0, count: 0 },
+        KpirSection { offset: 0, count: 0 },
+    ]
+    let mut next = KPRI_PAYLOAD
+    for i in 0..KPRI_SECTIONS {
+        let at = KPIR_HEADER + i * KPIR_ENTRY
+        let stride = KPRI_STRIDES[i]
+        let kind = builtin.to[i64](kpri_read_u32(base, at))
+        let row_stride = builtin.to[i64](kpri_read_u32(base, at + 4))
+        let offset_u64 = kpri_read_u64(base, at + 8)
+        let count_u64 = kpri_read_u64(base, at + 16)
+        if kind != i + 1 || row_stride != stride ||
+            offset_u64 != builtin.bitcast[u64](next) ||
+            count_u64 > builtin.bitcast[u64]((size - next) / stride) {
+            return Err(PirError.InvalidLayout)
+        }
+        let count = builtin.bitcast[i64](count_u64)
+        sections[i] = KpirSection { offset: next, count: count }
+        let end = next + count * stride
+        next = kpir_align8(end)
+        if next > size { return Err(PirError.InvalidLayout) }
+        for padding in end..next {
+            if unsafe { ptr_load[u8](base, padding) } != 0 { return Err(PirError.InvalidLayout) }
+        }
+    }
+    if next != size { return Err(PirError.InvalidLayout) }
+    let digest = try checksum(data)
+    if !pir_digest_eq(digest, kpri_read_digest(base, 32)) { return Err(PirError.ChecksumMismatch) }
+    return Ok(sections)
+}
+
+/// Decode and validate a KPRI v1 reader-index sidecar without touching PIR body pools.
+pub fn kpir_decode_reader_index(data: DomainBytes) -> Result[KpriReaderIndex, PirError] {
+    let size = data.len()
+    if size < KPRI_PAYLOAD || size > KPIR_MAX { return Err(PirError.InvalidLayout) }
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
+    let sections = try kpri_validate_layout(data, base, size)
+    let pod_sec = sections[0]
+    let read_sec = sections[1]
+    let pool_sec = sections[2]
+    let pods = DomainVec[KpriPodSymbol].try_with_capacity(pod_sec.count) catch { return Err(PirError.OutOfMemory) }
+    let decl_reads = DomainVec[PirDeclRead].try_with_capacity(read_sec.count) catch {
+        pods.drop()
+        return Err(PirError.OutOfMemory)
+    }
+    let content = data.slice(pool_sec.offset, pool_sec.offset + pool_sec.count) catch {
+        pods.drop()
+        decl_reads.drop()
+        return Err(PirError.OutOfMemory)
+    }
+    for i in 0..pod_sec.count {
+        let at = pod_sec.offset + i * KPRI_STRIDES[0]
+        let start = kpri_read_u32(base, at)
+        let len = kpri_read_u32(base, at + 4)
+        let start_i = builtin.to[i64](start)
+        let len_i = builtin.to[i64](len)
+        if len_i == 0 || start_i > pool_sec.count || len_i > pool_sec.count - start_i {
+            pods.drop()
+            decl_reads.drop()
+            content.drop()
+            return Err(PirError.InvalidRecord)
+        }
+        pods.try_push(KpriPodSymbol { start: start, len: len }) catch {
+            pods.drop()
+            decl_reads.drop()
+            content.drop()
+            return Err(PirError.OutOfMemory)
+        }
+    }
+    for i in 0..read_sec.count {
+        let at = read_sec.offset + i * KPRI_STRIDES[1]
+        let pod = kpri_read_u32(base, at)
+        let start = kpri_read_u32(base, at + 4)
+        let len = kpri_read_u32(base, at + 8)
+        let reserved = kpri_read_u32(base, at + 12)
+        let start_i = builtin.to[i64](start)
+        let len_i = builtin.to[i64](len)
+        if builtin.to[i64](pod) >= pod_sec.count || reserved != 0 || len_i == 0 ||
+            start_i > pool_sec.count || len_i > pool_sec.count - start_i {
+            pods.drop()
+            decl_reads.drop()
+            content.drop()
+            return Err(PirError.InvalidRecord)
+        }
+        decl_reads.try_push(PirDeclRead {
+            pod: pod,
+            start: start,
+            len: len,
+            reserved: 0,
+            digest: kpri_read_digest(base, at + 16),
+        }) catch {
+            pods.drop()
+            decl_reads.drop()
+            content.drop()
+            return Err(PirError.OutOfMemory)
+        }
+    }
+    return Ok(KpriReaderIndex { pods: pods, decl_reads: decl_reads, content: content })
 }

@@ -172,3 +172,52 @@ fn main() -> i64 {
             second = self.build(self.root, "restored", *flags, result=None)
             self.assertEqual(first, second)
         self.assertEqual(len(list((self.cache / "kpir").glob("*.kpir"))), 4)
+
+    def test_reader_index_and_replay_sidecar_parity(self):
+        src = self.root / "src"
+        src.mkdir()
+        (self.root / "mod.kova").write_text('Mod { name: "parity", paths: ["src"] }\n')
+        declared = src / "declared.kova"
+        declared.write_text("package declared\npub const VALUE: i64 = 42\n")
+        (src / "reader.kova").write_text(
+            "package reader\nimport declared.{VALUE}\npub fn read_value() -> i64 { return VALUE }\n"
+        )
+        (src / "main.kova").write_text(
+            "import reader.{read_value}\nfn main() -> i64 { return read_value() }\n"
+        )
+
+        def run_build(replay_flag, expected_status):
+            out = self.root / "parity"
+            out.unlink(missing_ok=True)
+            env = dict(self.compiler_env, KOVA_KPIR_REPLAY=replay_flag, KEEL_CGU_MODE="per-module")
+            proc = subprocess.run(
+                [self.compiler, "build", ".", "--opt=0", "-o", out],
+                cwd=self.root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.command(out, status=expected_status)
+            return out.read_bytes(), proc.stdout
+
+        idx_first, _ = run_build("0", 42)
+        kpri_files = list((self.cache / "kpir").glob("*.kpri"))
+        self.assertGreaterEqual(len(kpri_files), 1)
+        self.assertEqual(list((self.cache / "kpir").glob("*.kpir")), [])
+        self.assertEqual(kpri_files[0].read_bytes()[:6], b"KPRI\x01\x00")
+
+        rep_first, rep_log = run_build("1", 42)
+        kpir_files = list((self.cache / "kpir").glob("*.kpir"))
+        self.assertGreaterEqual(len(kpir_files), 1)
+        self.assertEqual(kpir_files[0].read_bytes()[:6], b"KPIR\x02\x00")
+        self.assertIn("kova kpir replay miss", rep_log)
+        self.assertLess(sum(p.stat().st_size for p in kpri_files), sum(p.stat().st_size for p in kpir_files))
+        self.assertEqual(idx_first, rep_first)
+
+        _, rep_warm_log = run_build("1", 42)
+        self.assertIn("kova kpir replay restored", rep_warm_log)
+
+        declared.write_text("package declared\npub const VALUE: i64 = 43\n")
+        idx_changed, idx_changed_log = run_build("0", 43)
+        rep_changed, rep_changed_log = run_build("1", 43)
+        self.assertRegex(idx_changed_log, r"kova kpir invalidated [^\n]*read_value\n")
+        self.assertIn("kova kpir replay rejected", rep_changed_log)
+        self.assertEqual(idx_changed, rep_changed)
