@@ -619,6 +619,7 @@ fn register_scope_cleanup(address: i64) -> void {
 // The manager must be able to run children while the caller joins. Use an
 // isolated manager or call from within a running local manager. The borrowed
 // scope is valid during body. Return values may be used after all children join.
+@scoped(body)
 pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     return try with_task_scope[Result[T, SpawnErr]](mgr, limit, |children| {
         let result: Result[T, SpawnErr] = Ok(body(children))
@@ -633,6 +634,8 @@ pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Resu
 // Launches a batch of workers that may depend on one another. A failed
 // admission cancels the workers already running before the scope joins them.
 @internal
+@scoped(worker)
+@callback_sync(worker)
 pub fn __scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) -> Result[void, SpawnErr] {
     return try with_task_scope[Result[void, SpawnErr]](mgr, Deadline.none(), |children| {
         for _ in 0..count {
@@ -652,6 +655,7 @@ fn cancellation_error() -> SpawnErr {
     return if inherited.expired() { SpawnErr.TimedOut } else { SpawnErr.Canceled }
 }
 
+@scoped(body)
 fn with_task_scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
     if is_cancelled() { return Err(cancellation_error()) }
     if limit.expired() { return Err(SpawnErr.TimedOut) }
@@ -742,7 +746,8 @@ fn par_output[T, E](storage: i64) -> Result[T, E] {
     };
 }
 
-fn par_spawn[T, E](children: TaskScope, batch_address: i64, storage: i64, index: i64,
+@callback_send(body)
+fn par_spawn[T: Send, E: Send](children: TaskScope, batch_address: i64, storage: i64, index: i64,
                    body: fn() -> Result[T, E]) -> Result[void, SpawnErr] {
     let start = unsafe { ptr_load[ParBatch](batch_address, 0) }.start
     return children.spawn(move || {
@@ -795,7 +800,8 @@ fn par_failure[T, E](storage: i64) -> E {
     };
 }
 
-fn par_pair[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
+@callback_send(first, second)
+fn par_pair[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
                      a: i64, b: i64, fail_fast: bool) -> Result[i64, SpawnErr] {
     let batch = par_batch()
     if batch == 0 { return Err(SpawnErr.Overloaded) }
@@ -819,7 +825,8 @@ fn par_values3[A, B, C, E](a: i64, b: i64, c: i64) -> Result[(A, B, C), E] {
 // scope failure. The inner result preserves the first observed branch error.
 // Each discard callback owns its branch's unreturned result, whether Ok or Err.
 // Callbacks run after drain. The caller owns the values and errors it receives.
-pub fn par[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
+@callback_send(first, second)
+pub fn par[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
                     discard_first: fn(Result[A, E]) -> void,
                     discard_second: fn(Result[B, E]) -> void) -> Result[Result[(A, B), E], SpawnErr] {
     let a = par_slot[A, E]()
@@ -835,7 +842,8 @@ pub fn par[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> R
 }
 
 // The discard callbacks follow the same ownership contract as par.
-pub fn par3[A, B, C, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
+@callback_send(first, second, third)
+pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
                         third: fn() -> Result[C, E], discard_first: fn(Result[A, E]) -> void,
                         discard_second: fn(Result[B, E]) -> void,
                         discard_third: fn(Result[C, E]) -> void) -> Result[Result[(A, B, C), E], SpawnErr] {
@@ -864,7 +872,8 @@ pub fn par3[A, B, C, E](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() 
 
 // Business errors settle independently. Both results retain argument order.
 // On scope failure each discard callback owns its branch's published result.
-pub fn par_settled[A, B, E](mgr: TaskMgr, first: fn() -> Result[A, E],
+@callback_send(first, second)
+pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E],
                             second: fn() -> Result[B, E], discard_first: fn(Result[A, E]) -> void,
                             discard_second: fn(Result[B, E]) -> void) -> Result[(Result[A, E], Result[B, E]), SpawnErr] {
     let a = par_slot[A, E]()
