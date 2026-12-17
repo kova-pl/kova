@@ -146,8 +146,7 @@ fn main() -> i64 {
     let value = Owner { n: 42 }
     let both = par[i64, i64, i64](manager,
         || -> Result[i64, i64] { return Ok(value.n) },
-        || -> Result[i64, i64] { return Ok(1) },
-        |_| {}, |_| {}) catch { return 1 }
+        || -> Result[i64, i64] { return Ok(1) }) catch { return 1 }
     let pair = both catch { return 2 }
     return pair.0
 }

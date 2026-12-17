@@ -43,7 +43,6 @@ fn parallel_reads() {
     let pair_start = monotonic_now_ns()
     let pair = par[i64, bool, BranchErr](manager,
         || { slow_read(11, READ_DELAY) }, || { Ok((try slow_read(22, READ_DELAY)) == 22) },
-        |_result| { assert(false) }, |_result| { assert(false) },
     ) catch { assert(false); return }
     let (first, second) = pair catch { assert(false); return }
     let pair_elapsed = monotonic_now_ns() - pair_start
@@ -56,7 +55,6 @@ fn parallel_reads() {
         || { slow_read(3, READ_DELAY) },
         || { Ok((try slow_read(2, READ_DELAY)) == 2) },
         || { Ok((1, try slow_read(4, READ_DELAY))) },
-        |_result| { assert(false) }, |_result| { assert(false) }, |_result| { assert(false) },
     ) catch { assert(false); return }
     let (a, b, c) = triple catch { assert(false); return }
     let triple_elapsed = monotonic_now_ns() - triple_start
@@ -98,7 +96,6 @@ fn settled_reads() {
             }
             return result
         },
-        |_result| { assert(false) }, |_result| { assert(false) },
     ) catch { assert(false); return }
     let elapsed = monotonic_now_ns() - start
     assert_eq(first catch { assert(false); return }, 42)
@@ -140,7 +137,6 @@ fn cancel_and_drain() {
 
     let pair = par[i64, i64, BranchErr](manager,
         move || { canceled_read(ready, waiting, cleaned) }, move || { fail_when_ready(ready, 1) },
-        |_result| {}, |_result| {},
     ) catch { assert(false); return }
     assert(match pair { Err(BranchErr.FirstFailure) => true, _ => false })
     assert_eq(cleaned.try_recv() ?? -1, 1)
@@ -150,7 +146,6 @@ fn cancel_and_drain() {
         move || { canceled_read(ready, waiting, cleaned) },
         move || { canceled_read(ready, waiting, cleaned) },
         move || { fail_when_ready(ready, 2) },
-        |_result| {}, |_result| {}, |_result| {},
     ) catch { assert(false); return }
     assert(match triple { Err(BranchErr.FirstFailure) => true, _ => false })
     assert_eq(cleaned.try_recv() ?? -1, 1)
@@ -167,8 +162,7 @@ fn unadmitted() -> Result[i64, BranchErr] {
 fn partial_admission() {
     let manager = TaskMgr.isolated(1, 1)
     defer manager.destroy()
-    assert(match par[i64, i64, BranchErr](manager, unadmitted, unadmitted,
-        |_result| { assert(false) }, |_result| { assert(false) }) {
+    assert(match par[i64, i64, BranchErr](manager, unadmitted, unadmitted) {
         Err(SpawnErr.Overloaded) => true,
         _ => false,
     })
@@ -189,26 +183,6 @@ fn owned_winner(ready: Channel, count: i64) -> Result[i64, AnyError] {
     return Err(AnyError.coded("WINNER", "first observed failure"))
 }
 
-fn discard_owned_error(result: Result[i64, AnyError]) {
-    match result {
-        Err(move error) => {
-            assert_eq(error.code(), "DISCARDED")
-            error.drop()
-        },
-        Ok(_) => assert(false),
-    };
-}
-
-fn discard_owned_bytes(result: Result[Bytes, AnyError]) {
-    match result {
-        Ok(move bytes) => {
-            assert_eq(bytes.capacity(), 64)
-            bytes.drop()
-        },
-        Err(move error) => { error.drop(); assert(false) },
-    };
-}
-
 @test("par and par3 discard owned losing results and transfer the winning error")
 fn discard_owned_parallel_results() {
     let manager = TaskMgr.isolated(3, 0)
@@ -222,7 +196,6 @@ fn discard_owned_parallel_results() {
     let pair = par[i64, i64, AnyError](manager,
         move || { owned_error_on_cancel(ready, waiting) },
         move || { owned_winner(ready, 1) },
-        discard_owned_error, |_result| { assert(false) },
     ) catch { assert(false); return }
     match pair {
         Err(move error) => {
@@ -242,7 +215,6 @@ fn discard_owned_parallel_results() {
             return Ok(move bytes)
         },
         move || { owned_winner(ready, 2) },
-        discard_owned_error, discard_owned_bytes, |_result| { assert(false) },
     ) catch { assert(false); return }
     match triple {
         Err(move error) => {
@@ -275,7 +247,6 @@ fn enclosing_cancellation() {
                     parent.cancel()
                     return Ok(move bytes)
                 },
-                discard_owned_error, discard_owned_bytes,
             )
             assert_msg(match result { Err(SpawnErr.Canceled) => true, _ => false },
                 "enclosing cancellation must return SpawnErr.Canceled")
@@ -308,7 +279,6 @@ fn discard_owned_settled_results() {
                     parent.cancel()
                     return Ok(move bytes)
                 },
-                discard_owned_error, discard_owned_bytes,
             )
             assert(match result { Err(SpawnErr.Canceled) => true, _ => false })
             assert_eq(AnyError.live_count(), baseline)

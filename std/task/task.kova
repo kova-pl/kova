@@ -729,12 +729,12 @@ fn par_take[T, E](storage: i64) -> Option[Result[T, E]] {
     return move slot
 }
 
-fn par_slot_destroy[T, E](storage: i64, discard: fn(Result[T, E]) -> void) {
+fn par_slot_destroy[T, E](storage: i64) {
     if storage == 0 { return }
     let slot = par_take[T, E](storage)
     __free_state(storage)
     match move slot {
-        Some(move result) => { discard(move result) },
+        Some(move result) => { let _observed = result.is_ok() },
         None => {},
     };
 }
@@ -829,18 +829,17 @@ fn par_values3[A, B, C, E](a: i64, b: i64, c: i64) -> Result[(A, B, C), E] {
 
 // Runs both branches in one scope. The outer result reports admission or
 // scope failure. The inner result preserves the first observed branch error.
-// Each discard callback owns its branch's unreturned result, whether Ok or Err.
-// Callbacks run after drain. The caller owns the values and errors it receives.
+// After join the parent drops every result it does not return,
+// including losing errors. The caller owns only the values it receives.
+// Remove former discard callbacks and implement Drop on owned types.
 @scoped(first, second)
 @callback_send(first, second)
 @callback_sync(first, second)
-pub fn par[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
-                    discard_first: fn(Result[A, E]) -> void,
-                    discard_second: fn(Result[B, E]) -> void) -> Result[Result[(A, B), E], SpawnErr] {
+pub fn par[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E]) -> Result[Result[(A, B), E], SpawnErr] {
     let a = par_slot[A, E]()
-    defer par_slot_destroy[A, E](a, discard_first)
+    defer par_slot_destroy[A, E](a)
     let b = par_slot[B, E]()
-    defer par_slot_destroy[B, E](b, discard_second)
+    defer par_slot_destroy[B, E](b)
     if a == 0 || b == 0 { return Err(SpawnErr.Overloaded) }
     let winner = try par_pair[A, B, E](mgr, first, second, a, b, true)
     let result: Result[(A, B), E] = if winner == 1 { Err(par_failure[A, E](a)) }
@@ -849,20 +848,18 @@ pub fn par[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E],
     return Ok(move result)
 }
 
-// The discard callbacks follow the same ownership contract as par.
+// The same ownership and automatic cleanup rules apply as for par.
 @scoped(first, second, third)
 @callback_send(first, second, third)
 @callback_sync(first, second, third)
 pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E], second: fn() -> Result[B, E],
-                        third: fn() -> Result[C, E], discard_first: fn(Result[A, E]) -> void,
-                        discard_second: fn(Result[B, E]) -> void,
-                        discard_third: fn(Result[C, E]) -> void) -> Result[Result[(A, B, C), E], SpawnErr] {
+                        third: fn() -> Result[C, E]) -> Result[Result[(A, B, C), E], SpawnErr] {
     let a = par_slot[A, E]()
-    defer par_slot_destroy[A, E](a, discard_first)
+    defer par_slot_destroy[A, E](a)
     let b = par_slot[B, E]()
-    defer par_slot_destroy[B, E](b, discard_second)
+    defer par_slot_destroy[B, E](b)
     let c = par_slot[C, E]()
-    defer par_slot_destroy[C, E](c, discard_third)
+    defer par_slot_destroy[C, E](c)
     if a == 0 || b == 0 || c == 0 { return Err(SpawnErr.Overloaded) }
     let batch = par_batch()
     if batch == 0 { return Err(SpawnErr.Overloaded) }
@@ -882,17 +879,16 @@ pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Res
 }
 
 // Business errors settle independently. Both results retain argument order.
-// On scope failure each discard callback owns its branch's published result.
+// On scope failure the parent drops both published results after joining.
 @scoped(first, second)
 @callback_send(first, second)
 @callback_sync(first, second)
 pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E],
-                            second: fn() -> Result[B, E], discard_first: fn(Result[A, E]) -> void,
-                            discard_second: fn(Result[B, E]) -> void) -> Result[(Result[A, E], Result[B, E]), SpawnErr] {
+                            second: fn() -> Result[B, E]) -> Result[(Result[A, E], Result[B, E]), SpawnErr] {
     let a = par_slot[A, E]()
-    defer par_slot_destroy[A, E](a, discard_first)
+    defer par_slot_destroy[A, E](a)
     let b = par_slot[B, E]()
-    defer par_slot_destroy[B, E](b, discard_second)
+    defer par_slot_destroy[B, E](b)
     if a == 0 || b == 0 { return Err(SpawnErr.Overloaded) }
     let _joined = try par_pair[A, B, E](mgr, first, second, a, b, false)
     return Ok((par_output[A, E](a), par_output[B, E](b)))

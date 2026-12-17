@@ -1,0 +1,88 @@
+import std.alloc.{Layout, SystemAllocator}
+import std.sync.{Channel}
+import std.task.{SpawnErr, TaskMgr, par, scope}
+import std.time.{Deadline}
+
+@unique
+struct Counted {
+    address: i64,
+}
+
+impl Drop for Counted {
+    @no_alloc
+    @no_suspend
+    fn drop(move self) {
+        // A single value owns the counter. Readers inspect it only after join.
+        unsafe {
+            let n = ptr_load[i64](self.address, 0)
+            ptr_store[i64](self.address, 0, n + 1)
+        }
+    }
+}
+
+fn receive_pair(manager: TaskMgr, address: i64) {
+    let batch = par[Counted, i64, i64](manager,
+        || { return Ok(Counted { address: address }) },
+        || { return Ok(1) },
+    ) catch { assert(false); return }
+    let pair = batch catch { assert(false); return }
+    assert_eq(pair.0.address, address)
+    assert_eq(pair.1, 1)
+    assert_msg(unsafe { ptr_load[i64](address, 0) } == 0, "expected 0 drops")
+}
+
+@test("a returned value drops once in the caller and a losing value once after join")
+fn automatic_cleanup() {
+    let manager = TaskMgr.isolated(2, 0)
+    defer manager.destroy()
+    let mut allocator = SystemAllocator.new()
+    let layout = Layout { size: 8, align: 8 }
+    let address = allocator.alloc(layout) catch { assert(false); return }
+    defer allocator.free(address, layout)
+    unsafe { ptr_store[i64](address, 0, 0) }
+    receive_pair(manager, address)
+    assert_msg(unsafe { ptr_load[i64](address, 0) } == 1, "expected 1 drops")
+
+    let ready = Channel[i64].new(1)
+    defer ready.destroy()
+    let failed = par[Counted, i64, i64](manager,
+        || {
+            let item = Counted { address: address }
+            assert(ready.send(1).is_ok())
+            return Ok(move item)
+        },
+        || {
+            assert(ready.recv().is_ok())
+            return Err(7)
+        },
+    ) catch { assert(false); return }
+    assert(match failed { Err(code) => code == 7, _ => false })
+    assert_msg(unsafe { ptr_load[i64](address, 0) } == 2, "expected 2 drops")
+}
+
+@test("outer cancellation drops a produced value once before returning")
+fn canceled_cleanup() {
+    let manager = TaskMgr.isolated(3, 0)
+    defer manager.destroy()
+    let mut allocator = SystemAllocator.new()
+    let layout = Layout { size: 8, align: 8 }
+    let address = allocator.alloc(layout) catch { assert(false); return }
+    defer allocator.free(address, layout)
+    unsafe { ptr_store[i64](address, 0, 0) }
+    let outer = scope[void](manager, Deadline.none(), |parent| {
+        assert(parent.spawn(move || {
+            let result = par[Counted, i64, i64](manager,
+                move || {
+                    let value = Counted { address: address }
+                    parent.cancel()
+                    return Ok(move value)
+                },
+                || { return Ok(1) },
+            )
+            assert(match result { Err(SpawnErr.Canceled) => true, _ => false })
+            assert_eq(unsafe { ptr_load[i64](address, 0) }, 1)
+        }).is_ok())
+    })
+    assert(match outer { Err(SpawnErr.Canceled) => true, _ => false })
+    assert_eq(unsafe { ptr_load[i64](address, 0) }, 1)
+}
