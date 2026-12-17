@@ -11,8 +11,15 @@ import stage1.hir_facts.fact_contract.{
 }
 import kinds
 import runtime_abi
+import hir_cfg
+import snapshot_forms
+import driver_tool_inputs
+import lint.registry
+import lint.reference_usage
+import stage1.diagnostics.repair
+import kova_syntax_arena.{syn_parse_u64}
 import stage1.storage.vec.{DomainVec}
-import stage1.storage.map.{DomainMap}
+import stage1.storage.map.{DomainMap, DomainSet}
 
 // Still bounds auxiliary statement, pattern and operand tables. Expression
 // indices grow independently and must never be silently truncated.
@@ -1067,4 +1074,1162 @@ fn hir_frontend_verify_field_projection_composition(input_scope: InputScope, dec
     }
     let _pos = pos
     return hir_field_projection_compose(outer, inner, inner_path_id)
+}
+
+
+// Legacy frontend lint helpers (deleted with hir_frontend in M22-C)
+fn lint_source(report_scope: ReportScope, file: String) -> String {
+    let record: i64 = snapshot_record(report_scope, file)
+    if record == 0 { return "" }
+    return svec_get(ivec_get(record, 0), 0)
+}
+
+// A file can have several runs when compilation appends generated tokens.
+fn lint_file_tokens(input_scope: InputScope, report_scope: ReportScope, file: String) -> i64 {
+    let index = lint_state_of(report_scope).lint_token_ranges
+    let count = svec_len(token_buffer_of(input_scope).tok_files)
+    let mut first = ivec_get(index, 2)
+    while first < count {
+        let path = svec_get(token_buffer_of(input_scope).tok_files, first)
+        let mut end = first + 1
+        while end < count && str_eq(svec_get(token_buffer_of(input_scope).tok_files, end), path) { end += 1 }
+        let mut ranges = sym_index_find(index, path)
+        if ranges < 0 {
+            ranges = ivec_new()
+            sym_index_insert(index, path, ranges)
+        }
+        let length = ivec_len(ranges)
+        if length > 0 && ivec_get(ranges, length - 1) == first {
+            ivec_set(ranges, length - 1, end)
+        } else {
+            let _first = ivec_push(ranges, first)
+            let _end = ivec_push(ranges, end)
+        }
+        first = end
+    }
+    ivec_set(index, 2, count)
+    let ranges = sym_index_find(index, file)
+    return if ranges < 0 { 0 } else { ranges }
+}
+
+fn lint_token_at(input_scope: InputScope, report_scope: ReportScope, file: String, line: i64, col: i64) -> i64 {
+    let ranges = lint_file_tokens(input_scope, report_scope, file)
+    let mut range = 0
+    while range < ivec_len(ranges) {
+        let end = ivec_get(ranges, range + 1)
+        let mut pos = ivec_get(ranges, range)
+        while pos < end {
+            if token_line(token_buffer_of(input_scope), pos) == line && ivec_get(token_buffer_of(input_scope).tok_cols, pos) == col { return pos }
+            pos += 1
+        }
+        range += 2
+    }
+    return -1
+}
+
+fn lint_line_bounds(report_scope: ReportScope, file: String, line: i64) -> i64 {
+    let bounds: i64 = ivec_new()
+    let record: i64 = snapshot_record(report_scope, file)
+    let lines: i64 = ivec_get(record, 2)
+    let mut start: i64 = 0
+    let mut end: i64 = 0
+    if line >= 1 && line <= ivec_len(lines) { start = ivec_get(lines, line - 1) }
+    if line < ivec_len(lines) {
+        end = ivec_get(lines, line)
+    } else {
+        end = str_len(lint_source(report_scope, file))
+    }
+    let _start: i64 = ivec_push(bounds, start)
+    let _end: i64 = ivec_push(bounds, end)
+    return bounds
+}
+
+fn lint_should_emit(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, rule: String, file: String, line: i64, col: i64, message: String) -> bool {
+    if lint_state_of(report_scope).has_warning_policies == 0 { return true }
+    let ranges = lint_state_of(report_scope).lint_policy_ranges
+    let pos = lint_token_at(input_scope, report_scope, file, line, col)
+    if pos < 0 { return true }
+    let mut width = svec_len(token_buffer_of(input_scope).tok_files) + 1
+    let saved = body_frame_of(frame_scope).policy_scope
+    let mut scope = saved
+    let mut i = 0
+    while i < ivec_len(ranges) {
+        let first = ivec_get(ranges, i)
+        let last = ivec_get(ranges, i + 1)
+        if pos >= first && pos < last && last - first < width {
+            width = last - first
+            scope = ivec_get(ranges, i + 2)
+        }
+        i += 3
+    }
+    state_set_policy_scope(frame_scope, scope)
+    defer { state_set_policy_scope(frame_scope, saved) }
+    let policy = effective_policy(input_scope, decl_scope, frame_scope, pos, rule)
+    if policy == POLICY_EXPECT || policy >= POLICY_DENY {
+        emit_policy_warning(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, rule, message, policy)
+        return false
+    }
+    // The lint driver exposes reasoned allows as acknowledged findings.
+    return policy != POLICY_ALLOW || (lint_state_of(report_scope).lint_package_unit != 0)
+}
+
+fn lint_push(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], code: String, message: String,
+             file: String, line: i64, col: i64, length: i64,
+             fix_title: String, fix_start: i64, fix_end: i64, fix_replacement: String) {
+    let record: i64 = snapshot_record(report_scope, file)
+    if record == 0 || line < 1 { return }
+    let lines: i64 = ivec_get(record, 2)
+    if line > ivec_len(lines) { return }
+    let rule = driver_lint_rule(code)
+    if !lint_should_emit(input_scope, decl_scope, frame_scope, report_scope, request_scope, rule, file, line, col, message) { return }
+    let offset: i64 = ivec_get(lines, line - 1) + col - 1
+    output.push(DriverToolDiagnostic {
+        rule: rule, code: code, severity: "warning", message: message,
+        file: file, offset: offset, length: length, line: line, col: col,
+        end_line: line, end_col: col + length, fix_title: fix_title,
+        fix_start: fix_start, fix_end: fix_end, fix_replacement: fix_replacement,
+    })
+}
+
+fn lint_at(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], code: String, message: String, pos: i64) {
+    if pos < 0 { return }
+    lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, code, message, svec_get(token_buffer_of(input_scope).tok_files, pos),
+        token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(token_text(token_buffer_of(input_scope), pos)), "", 0, 0, "")
+}
+
+fn lint_reference_target_count(input_scope: InputScope, report_scope: ReportScope, target: i64) -> i64 {
+    if target < 0 { return 0 }
+    let key = snapshot_reference_location_key(svec_get(token_buffer_of(input_scope).tok_files, target), token_offset(input_scope, report_scope, target))
+    let slot = sym_index_find(analysis_index_of(report_scope).snapshot_ref_target_counts, key)
+    if slot < 0 { return 0 }
+    return ivec_get(analysis_index_of(report_scope).snapshot_ref_target_hits, slot)
+}
+
+fn lint_bundled_file(input_scope: InputScope, pos: i64, file: String) -> bool {
+    let module = token_package(source_snapshot_of(input_scope), pos)
+    let package = package_name(input_scope, pos)
+    if (str_starts_with(package, "std.") || str_starts_with(package, "x.")) &&
+        (contains_number(source_snapshot_of(input_scope).distribution_source_modules, module) ||
+         contains_number(source_snapshot_of(input_scope).bundled_layout_modules, module)) { return true }
+    if str_starts_with(file, "std/") || lint_contains(file, "/std/") { return true }
+    return (str_starts_with(file, "x/") || lint_contains(file, "/x/")) &&
+        str_starts_with(package, "x.")
+}
+
+fn lint_contains(s: String, needle: String) -> bool {
+    if str_len(needle) == 0 { return true }
+    let mut i: i64 = 0
+    while i + str_len(needle) <= str_len(s) {
+        if str_eq(str_slice(s, i, i + str_len(needle)), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn lint_unused_imports(usage: LintReferenceUsage, input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let mut f: i64 = 0
+    while f < svec_len(analysis_index_of(report_scope).snapshot_files) {
+        let file: String = svec_get(analysis_index_of(report_scope).snapshot_files, f)
+        let record: i64 = ivec_get(analysis_index_of(report_scope).snapshot_file_records, f)
+        let imports: i64 = ivec_get(record, 1)
+        let mut i: i64 = 0
+        while i < svec_len(imports) {
+            let positions: i64 = ivec_get(record, 3)
+            let resolved: String = svec_get(ivec_get(record, 4), i)
+            let start: i64 = ivec_get(positions, i * 2)
+            let path: String = svec_get(imports, i)
+            if str_eq(resolved, "") || str_eq(path, "std.io") || str_eq(path, "std.build") {
+                i += 1
+                continue
+            }
+            if !lint_import_used(usage, file, resolved) {
+                let line: i64 = token_line(token_buffer_of(input_scope), start)
+                let col: i64 = ivec_get(token_buffer_of(input_scope).tok_cols, start)
+                let length: i64 = str_len(token_text(token_buffer_of(input_scope), start))
+                let line_bounds: i64 = lint_line_bounds(report_scope, file, line)
+                let source = lint_source(report_scope, file)
+                let begin = ivec_get(line_bounds, 0)
+                let next_import = ivec_get(positions, i * 2 + 1)
+                let last = next_import - 1
+                let last_line = token_line(token_buffer_of(input_scope), last)
+                let end = ivec_get(lint_line_bounds(report_scope, file, last_line), 1)
+                let mut after = token_offset(input_scope, report_scope, last) + str_len(token_text(token_buffer_of(input_scope), last))
+                while after < end && (str_at(source, after) == 32 || str_at(source, after) == 9) { after += 1 }
+                let trailing_comment = str_at(source, after) == 47 &&
+                    (str_at(source, after + 1) == 47 || str_at(source, after + 1) == 42)
+                let mut first = begin
+                while str_at(source, first) == 32 || str_at(source, first) == 9 { first += 1 }
+                let declaration = str_slice(source, first, after)
+                let safe = first == token_offset(input_scope, report_scope, start) && last >= start &&
+                    !lint_contains(declaration, "//") && !lint_contains(declaration, "/*") &&
+                    (trailing_comment || str_at(source, after) == 10 || str_at(source, after) == 13 || after == end)
+                lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0101", "unused import `" + path + "`",
+                    file, line, col, length, if safe { "Remove unused import `" + path + "`" } else { "" },
+                    if trailing_comment { token_offset(input_scope, report_scope, start) } else { begin },
+                    if trailing_comment { after } else { end }, "")
+            }
+            i += 1
+        }
+        f += 1
+    }
+}
+
+fn lint_unused_variables(usage: LintReferenceUsage, input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let cache = DomainMap[String, DomainSet[String]].new()
+    let mut i: i64 = 0
+    while i < ivec_len(analysis_index_of(report_scope).snapshot_locals) {
+        let pos: i64 = ivec_get(analysis_index_of(report_scope).snapshot_locals, i)
+        let name: String = svec_get(analysis_index_of(report_scope).snapshot_local_strings, i / 4 * 2)
+        let offset: i64 = token_offset(input_scope, report_scope, pos)
+        let file = if pos >= 0 { svec_get(token_buffer_of(input_scope).tok_files, pos) } else { "" }
+        if !str_eq(name, "_") && !str_starts_with(name, "_") && (pos < 0 || !lint_local_used(usage, file, offset)) {
+            let line: i64 = token_line(token_buffer_of(input_scope), pos)
+            let col: i64 = ivec_get(token_buffer_of(input_scope).tok_cols, pos)
+            let length: i64 = str_len(name)
+            let ty = ivec_get(analysis_index_of(report_scope).snapshot_locals, i + 1)
+            let skip = lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) ||
+                lint_rename_candidates(cache, file, lint_file_tokens(input_scope, report_scope, file),
+                    token_buffer_of(input_scope).tok_texts).contains("_" + name)
+            lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0102", "unused variable `" + name + "`",
+                file, line, col, length,
+                if skip { "" } else { "Prefix unused variable with `_`" },
+                offset, offset, "_")
+        }
+        i += 4
+    }
+    for item in cache { item.value.drop() }
+    cache.drop()
+}
+
+fn lint_dead_code(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let mut i: i64 = 0
+    while i < ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration: i64 = ivec_get(decl_table_of(decl_scope).declarations, i)
+        let id: i64 = ivec_get(declaration, 0)
+        let name: String = svec_get(decl_table_of(decl_scope).fn_names, id)
+        let flags: i64 = ivec_get(decl_table_of(decl_scope).fn_flags, id)
+        let pos: i64 = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+        let mut file: String = ""
+        if pos >= 0 { file = svec_get(token_buffer_of(input_scope).tok_files, pos) }
+        if pos >= 0 && !lint_bundled_file(input_scope, pos, file) && !has_decl_flag(flags, 16) && !is_extern_c(flags) && !str_eq(name, "main") &&
+            !lint_contains(name, "$") && function_annotation(input_scope, decl_scope, id, "export") == 0 &&
+            lint_reference_target_count(input_scope, report_scope, pos) == 0 {
+            lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0104", "function `" + name + "` is never used",
+                file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(name), "", 0, 0, "")
+        }
+        i += 1
+    }
+    i = 0
+    let table: i64 = aggregate_table(type_store_of(decl_scope))
+    while i < ivec_len(table) {
+        let entry: i64 = ivec_get(table, i)
+        let kind: i64 = ivec_get(entry, 1)
+        if kind >= 1 && kind <= 3 {
+            let pos: i64 = ivec_get(entry, 0)
+            let name: String = token_text(token_buffer_of(input_scope), pos)
+            let file: String = svec_get(token_buffer_of(input_scope).tok_files, pos)
+            if pos >= 0 && !lint_bundled_file(input_scope, pos, file) && !has_decl_flag(ivec_get(entry, 7), 16) && !lint_contains(name, "$") &&
+                lint_reference_target_count(input_scope, report_scope, pos) == 0 {
+                lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0104", "type `" + name + "` is never used",
+                    file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(name), "", 0, 0, "")
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(const_table_of(decl_scope).comptime_constants) {
+        let entry: i64 = ivec_get(const_table_of(decl_scope).comptime_constants, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = token_text(token_buffer_of(input_scope), pos)
+        let file: String = svec_get(token_buffer_of(input_scope).tok_files, pos)
+        if !lint_bundled_file(input_scope, pos, file) && !has_decl_flag(ivec_get(entry, 6), 16) && lint_reference_target_count(input_scope, report_scope, pos) == 0 {
+            lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0104", "constant `" + name + "` is never used",
+                file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(name), "", 0, 0, "")
+        }
+        i += 1
+    }
+}
+
+fn lint_unreachable(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let mut i = 0
+    while i < ivec_len(lint_state_of(report_scope).unreachable_sites) {
+        let pos = ivec_get(lint_state_of(report_scope).unreachable_sites, i)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0105", "unreachable statement",
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+            str_len(token_text(token_buffer_of(input_scope), pos)), "", 0, 0, "")
+        i += 1
+    }
+}
+
+fn lint_shadowed_bindings(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let depths = DomainMap[String, i64].new()
+    defer depths.drop()
+    let domain = analysis_index_of(report_scope)
+    let mut i: i64 = 0
+    while i < ivec_len(domain.snapshot_locals) {
+        let name = svec_get(domain.snapshot_local_strings, i / 4 * 2)
+        let owner = svec_get(domain.snapshot_local_strings, i / 4 * 2 + 1)
+        let depth = ivec_get(domain.snapshot_locals, i + 3)
+        if !str_starts_with(name, "_") && lint_note_depth(depths, owner, name, depth) {
+            let pos: i64 = ivec_get(analysis_index_of(report_scope).snapshot_locals, i)
+            let file: String = svec_get(token_buffer_of(input_scope).tok_files, pos)
+            lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0106", "binding `" + name + "` shadows an outer binding",
+                file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(name), "", 0, 0, "")
+        }
+        i += 4
+    }
+}
+
+fn lint_redundant_concat(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let mut f: i64 = 0
+    while f < svec_len(analysis_index_of(report_scope).snapshot_files) {
+        let file: String = svec_get(analysis_index_of(report_scope).snapshot_files, f)
+        let ranges = lint_file_tokens(input_scope, report_scope, file)
+        let mut range = 0
+        while range < ivec_len(ranges) {
+            let mut i = ivec_get(ranges, range)
+            let end = ivec_get(ranges, range + 1)
+            while i + 2 < end {
+                if ivec_get(token_buffer_of(input_scope).tok_kinds, i) == 3 && str_eq(token_text(token_buffer_of(input_scope), i), "") &&
+                    str_eq(token_text(token_buffer_of(input_scope), i + 1), "+") {
+                    lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0107", "redundant concatenation with an empty string",
+                        file, token_line(token_buffer_of(input_scope), i), ivec_get(token_buffer_of(input_scope).tok_cols, i), 2,
+                        "", 0, 0, "")
+                } else if str_eq(token_text(token_buffer_of(input_scope), i), "+") && ivec_get(token_buffer_of(input_scope).tok_kinds, i + 1) == 3 &&
+                    str_eq(token_text(token_buffer_of(input_scope), i + 1), "") {
+                    lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0107", "redundant concatenation with an empty string",
+                        file, token_line(token_buffer_of(input_scope), i), ivec_get(token_buffer_of(input_scope).tok_cols, i), 2,
+                        "", 0, 0, "")
+                }
+                i += 1
+            }
+            range += 2
+        }
+        f += 1
+    }
+}
+
+fn lint_resource_method(input_scope: InputScope, decl_scope: DeclScope, emit_scope: EmitScope, owner: i64, name: String) -> bool {
+    let symbol = method_name(input_scope, decl_scope, owner, name)
+    let id = lookup_fn(decl_table_of(decl_scope), symbol)
+    if id >= 0 && has_receiver(decl_table_of(decl_scope), id) { return true }
+    let exact = lookup_function_template(specialization_queue_of(decl_scope), symbol)
+    if exact != 0 && ivec_get(ivec_get(exact, 3), 3) != 0 { return true }
+    if aggregate_arguments(decl_scope, owner) == 0 { return false }
+    let declaration = ivec_get(aggregate_entry(decl_scope, owner), 0)
+    let generic = lookup_function_template(specialization_queue_of(decl_scope), impl_template_name(package_declaration_name(input_scope, decl_scope, emit_scope, declaration), name))
+    return generic != 0 && ivec_get(ivec_get(generic, 3), 3) != 0
+}
+
+fn lint_resource(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64) -> bool {
+    let kind = aggregate_kind(decl_scope, ty)
+    return type_is_unique(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) || (kind >= AGG_STRUCT && kind <= AGG_ENUM &&
+        (lint_resource_method(input_scope, decl_scope, emit_scope, ty, "destroy") || lint_resource_method(input_scope, decl_scope, emit_scope, ty, "close")))
+}
+
+fn lint_must_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let mut i: i64 = 0
+    while i < ivec_len(lint_state_of(report_scope).must_use_sites) {
+        let pos: i64 = ivec_get(lint_state_of(report_scope).must_use_sites, i)
+        let name: String = token_text(token_buffer_of(input_scope), pos)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0109", "unused value produced by `" + name + "`",
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+            str_len(name), "", 0, 0, "")
+        i += 1
+    }
+}
+
+fn lint_deprecated(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let mut i: i64 = 0
+    while i < ivec_len(lint_state_of(report_scope).deprecated_sites) {
+        let pos: i64 = ivec_get(lint_state_of(report_scope).deprecated_sites, i)
+        let name: String = svec_get(lint_state_of(report_scope).deprecated_names, i)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0110", "call to deprecated function `" + name + "`",
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+            str_len(name), "", 0, 0, "")
+        i += 1
+    }
+}
+
+fn lint_bare_anyerror_erasure(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let mut i = 0
+    while i < ivec_len(lint_state_of(report_scope).bare_anyerror_sites) {
+        let pos = ivec_get(lint_state_of(report_scope).bare_anyerror_sites, i)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0111",
+            "bare propagation erases another package's error to AnyError at a public boundary; add `.context(...)` before `?`",
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+            str_len(token_text(token_buffer_of(input_scope), pos)), "", 0, 0, "")
+        i += 1
+    }
+}
+
+fn lint_lossy_conversions(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    let mut i = 0
+    while i < ivec_len(lint_state_of(report_scope).lossy_conversion_sites) {
+        let pos = ivec_get(lint_state_of(report_scope).lossy_conversion_sites, i)
+        let offset = token_offset(input_scope, report_scope, pos)
+        let qualified = str_eq(token_text(token_buffer_of(input_scope), pos - 1), ".") && str_eq(token_text(token_buffer_of(input_scope), pos - 2), "builtin")
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W1101", "conversion is lossless; use `builtin.to`",
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), 8,
+            "Use `builtin.to`", offset, offset + 8, if qualified { "to" } else { "builtin.to" })
+        i += 1
+    }
+}
+
+fn hir_lint_enable(report_scope: ReportScope, request_scope: RequestScope) {
+    st_set_hir_lint_findings(report_scope, Some(DomainVec[DriverToolDiagnostic].new()))
+    state_set_lint_token_ranges(report_scope, sym_index_new())
+}
+
+fn hir_lint_collect(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic]) {
+    if build_plan_of(request_scope).emit_lints == 0 { return }
+    let domain = analysis_index_of(report_scope)
+    let usage = lint_reference_usage(domain.snapshot_references, domain.snapshot_reference_strings)
+    lint_unused_imports(usage, input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_unused_variables(usage, input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, output)
+    lint_reference_release(usage)
+    lint_dead_code(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    if let Some(findings) = st_hir_lint_findings(report_scope) {
+        for finding in findings { output.push(finding) }
+        lint_fallback_edits(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    } else { lint_unreachable(input_scope, decl_scope, frame_scope, report_scope, request_scope, output) }
+    lint_shadowed_bindings(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_redundant_concat(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_must_use(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_deprecated(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    let mut site = 0
+    while (lint_state_of(report_scope).lint_package_unit != 0) && site < ivec_len(package_policy_of(input_scope).experimental_sites) {
+        let pos = ivec_get(package_policy_of(input_scope).experimental_sites, site)
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0113", svec_get(package_policy_of(input_scope).experimental_messages, site),
+            svec_get(token_buffer_of(input_scope).tok_files, pos), token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos),
+            str_len(token_text(token_buffer_of(input_scope), pos)), "", 0, 0, "")
+        site += 1
+    }
+    lint_bare_anyerror_erasure(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+    lint_lossy_conversions(input_scope, decl_scope, frame_scope, report_scope, request_scope, output)
+}
+
+fn lint_unfulfilled_expects(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
+    let mut i: i64 = 0
+    while i < ivec_len(lint_state_of(report_scope).expect_entries) {
+        if ivec_get(lint_state_of(report_scope).expect_fulfilled, i) == 0 {
+            let entry = ivec_get(lint_state_of(report_scope).expect_entries, i)
+            let pos = ivec_get(entry, 0)
+            let rule = svec_get(lint_state_of(report_scope).expect_rules, i)
+            let msg = "unfulfilled `@expect(" + rule + ")`: expected diagnostic did not occur; remove stale `@expect`"
+            // Resolve policy by slug before emitting the registered warning code.
+            warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "unfulfilled_expect", msg)
+        }
+        i += 1
+    }
+}
+
+fn lint_compiler_diagnostics(report_scope: ReportScope, output: DomainVec[DriverToolDiagnostic]) {
+    let mut index = 0
+    while index < ivec_len(diagnostic_bag_of(report_scope).diagnostic_spans) {
+        let text = index / 3 * 4
+        let file = svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text)
+        let code = svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text + 1)
+        let severity = svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text + 3)
+        let line = ivec_get(diagnostic_bag_of(report_scope).diagnostic_spans, index)
+        let col = ivec_get(diagnostic_bag_of(report_scope).diagnostic_spans, index + 1)
+        let length = ivec_get(diagnostic_bag_of(report_scope).diagnostic_spans, index + 2)
+        let record = snapshot_record(report_scope, file)
+        let offset = ivec_get(ivec_get(record, 2), line - 1) + col - 1
+        if severity == "warning" || severity == "error" {
+            let identity = st_diagnostic_identities(report_scope).index_get(index / 3)
+            output.push(DriverToolDiagnostic {
+                reason: identity.reason, origin_code: identity.origin_code, hint: d3_repair_hint(code, identity.reason),
+                file: file, code: code, rule: "", severity: severity, offset: offset, length: length,
+                line: line, col: col, end_line: line, end_col: col + length,
+                message: svec_get(diagnostic_bag_of(report_scope).diagnostic_strings, text + 2),
+            })
+        }
+        index += 3
+    }
+}
+
+fn lint_source_rule(input_scope: InputScope, report_scope: ReportScope, pos: i64) -> bool {
+    return st_hir_lint_findings(report_scope).is_some() && pos >= 0 &&
+        !lint_bundled_file(input_scope, pos, svec_get(token_buffer_of(input_scope).tok_files, pos))
+}
+
+fn hir_lint_report(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, code: String, message: String, pos: i64) {
+    let Some(out) = st_hir_lint_findings(report_scope) else { return }
+    if lint_source_rule(input_scope, report_scope, pos) { lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, out, code, message, pos) }
+}
+
+fn lint_production_placeholder(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) {
+    let caller = body_frame_of(frame_scope).current_fn_id
+    if caller >= 0 && lint_source_rule(input_scope, report_scope, pos) && function_annotation(input_scope, decl_scope, caller, "test") == 0 {
+        hir_lint_report(input_scope, decl_scope, frame_scope, report_scope, request_scope, "W1105", "replace the production placeholder with an implementation or assertion", pos)
+    }
+}
+
+fn lint_recovery(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, option: String, catching: bool, body: String,
+                 tail: String, branch_pos: i64) {
+    if !lint_source_rule(input_scope, report_scope, pos) { return }
+    if catching {
+        if aggregate_kind(decl_scope, body_frame_of(frame_scope).return_ty) == AGG_RESULT && body == "" &&
+            ((ivec_get(token_buffer_of(input_scope).tok_kinds, branch_pos + 1) == 3 && token_text(token_buffer_of(input_scope), branch_pos + 1) == "" &&
+                token_text(token_buffer_of(input_scope), branch_pos + 2) == "}") ||
+             (token_text(token_buffer_of(input_scope), branch_pos + 1) == "-" && token_text(token_buffer_of(input_scope), branch_pos + 2) == "1" &&
+                token_text(token_buffer_of(input_scope), branch_pos + 3) == "}")) {
+            hir_lint_report(input_scope, decl_scope, frame_scope, report_scope, request_scope, "W1102", "sentinel fallback hides an error in this Result-returning function", pos)
+        }
+        return
+    }
+    if ivec_get(token_buffer_of(input_scope).tok_kinds, pos) != TOK_QUESTION_QUESTION { return }
+    let graph = move_graph_of(frame_scope).move_flow
+    if graph == 0 { return }
+    let candidates = ivec_get(graph, 15)
+    let option_binding = operand_binding(frame_scope, option, false)
+    let option_pos = if option_binding < 0 { -1 } else { ivec_get(local_table_of(frame_scope).var_positions, option_binding) }
+    if str_starts_with(option, "(wrap some ") {
+        hir_lint_report(input_scope, decl_scope, frame_scope, report_scope, request_scope, "W1108", "fallback is unreachable because the Option is always Some", pos)
+    }
+    let binding = operand_binding(frame_scope, tail, false)
+    let binding_pos = if binding < 0 { -1 } else { ivec_get(local_table_of(frame_scope).var_positions, binding) }
+    let mut index = 0
+    while index < ivec_len(candidates) {
+        let declaration = ivec_get(candidates, index)
+        let kind = ivec_get(candidates, index + 3)
+        if declaration == option_pos && kind == 1 {
+            hir_lint_report(input_scope, decl_scope, frame_scope, report_scope, request_scope, "W1108", "fallback is unreachable because the Option is always Some", pos)
+        }
+        if declaration == binding_pos && kind >= 2 && body == "" && cur_pos(frame_scope) == branch_pos + 1 {
+            st_lint_fallbacks(report_scope).push(LintFallback {
+                binding: declaration, use_pos: branch_pos, initializer_start: ivec_get(candidates, index + 1),
+                initializer_end: ivec_get(candidates, index + 2), statement: form_builder_of(emit_scope).kir_stmt_pos,
+                safe_to_skip: kind == 3,
+            })
+        }
+        index += 4
+    }
+}
+
+// Purity alone permits recursion and traps. Prove the entire callee body is
+// a single scalar literal return before skipping its evaluation on Some.
+fn lint_literal_producer(input_scope: InputScope, decl_scope: DeclScope, id: i64) -> bool {
+    if id < 0 || function_annotation(input_scope, decl_scope, id, "aspect") != 0 || !has_decl_flag(ivec_get(decl_table_of(decl_scope).fn_flags, id), 32) ||
+        ivec_len(fn_param_types(decl_scope, id)) != 0 { return false }
+    for i in 0..ivec_len(decl_table_of(decl_scope).declarations) {
+        let declaration = ivec_get(decl_table_of(decl_scope).declarations, i)
+        if ivec_get(declaration, 0) != id { continue }
+        let body = ivec_get(ivec_get(declaration, 1), 7)
+        if body < 0 || token_text(token_buffer_of(input_scope), body + 1) != "return" || token_text(token_buffer_of(input_scope), body + 3) != "}" {
+            return false
+        }
+        let ty = fn_ret(decl_table_of(decl_scope), id)
+        let kind = ivec_get(token_buffer_of(input_scope).tok_kinds, body + 2)
+        let literal = token_text(token_buffer_of(input_scope), body + 2)
+        return (kind == TOK_INT && is_integer_type(ty)) || (kind == TOK_FLOAT && is_float_type(ty)) ||
+            (ty == 2 && (literal == "true" || literal == "false"))
+    }
+    return false
+}
+
+fn lint_record_initializer(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, binding: i64, first: i64, last: i64, value: String) {
+    if !lint_source_rule(input_scope, report_scope, binding) || move_graph_of(frame_scope).move_flow == 0 ||
+        token_text(token_buffer_of(input_scope), binding - 1) != "let" { return }
+    let direct = kir_direct_target(value)
+    let mut kind = 0
+    if str_starts_with(value, "(wrap some ") {
+        kind = 1
+    } else if direct != "" {
+        let id = lookup_fn(decl_table_of(decl_scope), direct)
+        kind = if value == "(call " + direct + ")" && last == first + 3 &&
+            ivec_get(token_buffer_of(input_scope).tok_kinds, first + 1) == 40 && ivec_get(token_buffer_of(input_scope).tok_kinds, first + 2) == 41 &&
+            lint_literal_producer(input_scope, decl_scope, id) { 3 } else { 2 }
+    } else if token_text(token_buffer_of(input_scope), first) == "new" {
+        kind = 2
+    }
+    if kind == 0 { return }
+    let candidates = ivec_get(move_graph_of(frame_scope).move_flow, 15)
+    let _binding = ivec_push(candidates, binding)
+    let _first = ivec_push(candidates, first)
+    let _last = ivec_push(candidates, last)
+    let _kind = ivec_push(candidates, kind)
+}
+
+fn lint_fallback_edits(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, out: DomainVec[DriverToolDiagnostic]) {
+    for candidate in st_lint_fallbacks(report_scope) {
+        let pos = candidate.use_pos
+        let binding = candidate.binding
+        let file = svec_get(token_buffer_of(input_scope).tok_files, pos)
+        let source = lint_source(report_scope, file)
+        let start = token_offset(input_scope, report_scope, binding - 1)
+        let end = token_offset(input_scope, report_scope, pos) + str_len(token_text(token_buffer_of(input_scope), pos))
+        let value_end = token_offset(input_scope, report_scope, candidate.initializer_end - 1) + str_len(token_text(token_buffer_of(input_scope), candidate.initializer_end - 1))
+        let statement = candidate.statement
+        let copy_start = token_offset(input_scope, report_scope, statement)
+        let gap = str_slice(source, value_end, copy_start)
+        let mut adjacent = statement >= candidate.initializer_end && token_line(token_buffer_of(input_scope), statement) > token_line(token_buffer_of(input_scope), binding)
+        for i in 0..str_len(gap) {
+            let ch = str_at(gap, i)
+            if ch != 32 && ch != 9 && ch != 10 && ch != 13 { adjacent = false }
+        }
+        // Restrict changes to adjacent simple uses of an initializer
+        // which can be skipped and whose binding has no other references.
+        let simple = token_text(token_buffer_of(input_scope), pos - 1) == "??" && ivec_get(token_buffer_of(input_scope).tok_kinds, pos - 2) == 1 &&
+            ((statement == pos - 3 && token_text(token_buffer_of(input_scope), statement) == "return") ||
+             (statement == pos - 5 && token_text(token_buffer_of(input_scope), statement) == "let" && token_text(token_buffer_of(input_scope), statement + 2) == "="))
+        let fix = candidate.safe_to_skip && adjacent && simple && lint_reference_target_count(input_scope, report_scope, binding) == 1
+        let replacement = if fix {
+            str_slice(source, copy_start, token_offset(input_scope, report_scope, pos)) +
+                str_slice(source, token_offset(input_scope, report_scope, candidate.initializer_start), value_end)
+        } else { "" }
+        lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, out, "W1104",
+            "fallback is evaluated eagerly; move the call or allocation into the lazy `??` operand",
+            file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(token_text(token_buffer_of(input_scope), pos)),
+            if fix { "Evaluate the fallback lazily" } else { "" }, start, end, replacement)
+    }
+}
+
+fn lint_match_wildcard(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, ty: i64, pos: i64, prior_routes: i64, plans: i64) {
+    if !lint_source_rule(input_scope, report_scope, pos) || aggregate_kind(decl_scope, ty) != AGG_ENUM { return }
+    let names = member_names(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)
+    if svec_len(names) < 2 || svec_len(names) > 8 { return }
+    let mut missing = ""
+    for i in 0..svec_len(names) {
+        let name = svec_get(names, i)
+        let key = aggregate_base_name(input_scope, decl_scope, ty) + "." + name
+        let mut explicit = false
+        for j in 0..ivec_len(prior_routes) {
+            let plan = ivec_get(plans, j)
+            if svec_get(plan, 3) != "" { continue }
+            let keys = ivec_get(prior_routes, j)
+            for k in 0..svec_len(keys) {
+                let covered = svec_get(keys, k)
+                if covered == key || covered == name { explicit = true }
+            }
+        }
+        if !explicit { missing = if missing == "" { name } else { missing + ", " + name } }
+    }
+    if missing != "" { hir_lint_report(input_scope, decl_scope, frame_scope, report_scope, request_scope, "W1103", "wildcard masks variants: " + missing, pos) }
+}
+
+fn lint_record_blocking(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, pos: i64, callee: i64) {
+    if !lint_source_rule(input_scope, report_scope, pos) || callee < 0 { return }
+    let declaration = ivec_get(decl_table_of(decl_scope).fn_positions, callee)
+    if declaration < 0 { return }
+    let name = token_text(token_buffer_of(input_scope), declaration)
+    let package = package_name(input_scope, declaration)
+    let foreign = is_extern_c(ivec_get(decl_table_of(decl_scope).fn_flags, callee))
+    let blocking = foreign && (name == "sleep" || name == "usleep" || name == "nanosleep" ||
+        name == "read" || name == "write" || name == "pread" || name == "pwrite" ||
+        name == "fread" || name == "fwrite" || name == "accept" || name == "connect" || name == "poll")
+    let file_io = package == "std.fs" &&
+        (name == "open" || name == "open_file" || name == "read" || name == "read_to_string" ||
+         name == "read_bytes" || name == "read_into" || name == "pread" || name == "readdir" ||
+         name == "write" || name == "write_all" || name == "write_atomic" || name == "write_bytes_atomic" ||
+         name == "pwrite" || name == "append")
+    let sleep = (package == "std.time" || package == "std.sys") && name == "sleep_blocking"
+    if blocking || file_io || sleep {
+        st_lint_blocking_calls(report_scope).push(LintBlockingCall { caller: current_suspend_scope(body_frame_of(frame_scope)), pos: pos, name: name })
+    }
+}
+
+fn lint_blocking_calls(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope) {
+    for call in st_lint_blocking_calls(report_scope) {
+        if contains_number(effect_graph_of(frame_scope).suspend_roots, call.caller) ||
+            (call.caller >= 0 && function_annotation(input_scope, decl_scope, call.caller, "may_suspend") != 0) {
+            hir_lint_report(input_scope, decl_scope, frame_scope, report_scope, request_scope, "W1106", "blocking call `" + call.name + "` stalls a suspending function", call.pos)
+        }
+    }
+}
+
+fn lint_identical_match_arm(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, arms: i64, prior: i64, pos: i64) {
+    let bodies = ivec_get(arms, 1)
+    let tails = ivec_get(arms, 0)
+    let index = ivec_len(prior)
+    let body = svec_get(bodies, index)
+    let tail = svec_get(tails, index)
+    if body == "" && tail == "" { return }
+    for i in 0..index {
+        let plan = ivec_get(prior, i)
+        if svec_get(plan, 2) == "" && svec_get(plan, 3) == "" &&
+            body == svec_get(bodies, i) && tail == svec_get(tails, i) {
+            hir_lint_report(input_scope, decl_scope, frame_scope, report_scope, request_scope, "W1006", "match arm has the same body as an earlier arm", pos)
+            return
+        }
+    }
+}
+
+const LINT_FLOW_STMT: i64 = 20
+const LINT_FLOW_WRITE: i64 = 21
+const LINT_FLOW_RELEASE: i64 = 22
+const LINT_FLOW_END: i64 = 23
+const LINT_FLOW_REGISTER: i64 = 24
+const LINT_FLOW_TRY_SUCCESS: i64 = 25
+const LINT_FLOW_STRING_RESET: i64 = 26
+const LINT_FLOW_STRING_GROW: i64 = 27
+
+fn lint_flow_active(frame_scope: FrameScope, report_scope: ReportScope) -> bool {
+    return st_hir_lint_findings(report_scope).is_some() && move_graph_of(frame_scope).move_flow != 0
+}
+
+fn lint_flow_event(frame_scope: FrameScope, kind: i64, binding: i64, pos: i64) -> i64 {
+    let graph = move_graph_of(frame_scope).move_flow
+    let node = flow_node(graph, kind, binding, pos)
+    flow_step(frame_scope, node)
+    return ivec_get(ivec_get(graph, 0), node)
+}
+
+fn lint_flow_binding_event(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, kind: i64, binding: i64, pos: i64) {
+    if binding < 0 || !lint_flow_active(frame_scope, report_scope) { return }
+    if kind != LINT_FLOW_WRITE && !lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, var_type(local_table_of(frame_scope), binding)) { return }
+    let _event = lint_flow_event(frame_scope, kind, ivec_get(local_table_of(frame_scope).var_positions, binding), pos)
+}
+
+fn lint_legacy_close(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, owner: i64, id: i64, receiver: String) {
+    if !lint_flow_active(frame_scope, report_scope) || !has_receiver(decl_table_of(decl_scope), id) ||
+        ivec_get(fn_param_types(decl_scope, id), 0) != owner { return }
+    let method = token_text(token_buffer_of(input_scope), ivec_get(decl_table_of(decl_scope).fn_positions, id))
+    if method != "destroy" && method != "close" { return }
+    // A consuming receiver is handled by its ownership event. For legacy
+    // handles, by-value close is the cleanup endpoint only if the owner
+    // does not declare a distinct destructor.
+    if ivec_get(ivec_get(decl_table_of(decl_scope).fn_moves, id), 0) == 0 &&
+        (method == "destroy" || !lint_resource_method(input_scope, decl_scope, emit_scope, owner, "destroy")) {
+        lint_flow_binding_event(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, LINT_FLOW_RELEASE, operand_binding(frame_scope, receiver, false), pos)
+    }
+}
+
+fn lint_flow_try_success(frame_scope: FrameScope, report_scope: ReportScope, pos: i64) {
+    if lint_flow_active(frame_scope, report_scope) {
+        let _event = lint_flow_event(frame_scope, LINT_FLOW_TRY_SUCCESS, -1, pos)
+    }
+}
+
+fn hir_lint_local(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, id: i64, param: bool, mut_self: bool) {
+    if !lint_flow_active(frame_scope, report_scope) { return }
+    let ty = var_type(local_table_of(frame_scope), id)
+    if !var_mutable(local_table_of(frame_scope), id) && (param || !lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty)) { return }
+    let graph = move_graph_of(frame_scope).move_flow
+    let bindings = ivec_get(graph, 14)
+    let pos = ivec_get(local_table_of(frame_scope).var_positions, id)
+    let _pos = ivec_push(bindings, pos)
+    let _ty = ivec_push(bindings, ty)
+    let _mut = ivec_push(bindings, flag(var_mutable(local_table_of(frame_scope), id)))
+    let _param = ivec_push(bindings, flag(param))
+    let _receiver = ivec_push(bindings, flag(mut_self))
+}
+
+// The frontend ownership CFG retains source sequence, conditional paths and
+// detached defer regions before KIR inlines their cleanup code.
+fn lint_project_cfg(graph: i64) -> HirCfg {
+    let cfg = HirCfg {
+        entry: HirBlockId { slot: 0 }, blocks: DomainVec[HirCfgBlock].new(),
+        scopes: DomainVec[HirCfgScope].new(), loans: DomainVec[HirCfgLoan].new(), using_stmts: DomainVec[HirStmtId].new(),
+    }
+    cfg.scopes.push(HirCfgScope { parent: -1, stmt: HirStmtId { slot: -1 }, depth: 0, island_depth: 0 })
+    let nodes = ivec_get(graph, 0)
+    let edges = ivec_get(graph, 1)
+    for index in 0..ivec_len(nodes) {
+        let block = hir_cfg_block(cfg, 0)
+        let row = ivec_get(nodes, index)
+        let kind = ivec_get(row, 0)
+        let operand = ivec_get(row, 1)
+        let op = HirCfgOp {
+            kind: if kind == 3 && ivec_get(row, 4) == 0 { HIR_CFG_INIT }
+                else if kind == 6 || kind == LINT_FLOW_END { HIR_CFG_END }
+                else if kind == 5 || kind == 12 { HIR_CFG_CLEANUP }
+                else if kind == LINT_FLOW_STMT { HIR_CFG_STATEMENT } else { HIR_CFG_EVAL },
+            pos: ivec_get(row, 2), binding: HirBindingId { slot: operand }, use_kind: kind,
+        }
+        if kind != 0 { hir_cfg_op(cfg, block, op) }
+    }
+    for index in 0..ivec_len(nodes) {
+        let from = HirBlockId { slot: index }
+        let mut edge = ivec_get(ivec_get(nodes, index), 3)
+        while edge != 0 {
+            hir_cfg_edge(cfg, from, HirBlockId { slot: ivec_get(edges, edge - 1) })
+            edge = ivec_get(edges, edge)
+        }
+        let count = cfg.blocks.index_get(index).succs.len()
+        if count != 0 {
+            let kind = if count == 1 { HIR_TERM_GOTO } else if count == 2 { HIR_TERM_BRANCH } else { HIR_TERM_SWITCH }
+            hir_cfg_term(cfg, from, HirCfgTerminator { kind: kind })
+        }
+    }
+    return cfg
+}
+
+fn lint_destroy_cfg(cfg: HirCfg) {
+    let blocks = cfg.blocks
+    let scopes = cfg.scopes
+    let loans = cfg.loans
+    let using_stmts = cfg.using_stmts
+    for block in blocks {
+        let stmts = block.stmts
+        let ops = block.ops
+        let preds = block.preds
+        let succs = block.succs
+        stmts.drop()
+        ops.drop()
+        preds.drop()
+        succs.drop()
+    }
+    blocks.drop()
+    scopes.drop()
+    loans.drop()
+    using_stmts.drop()
+}
+
+fn lint_cfg_reachable(cfg: HirCfg) -> DomainSet[i64] {
+    let seen = DomainSet[i64].create()
+    let queue = DomainVec[i64].new()
+    defer queue.drop()
+    queue.push(cfg.entry.slot)
+    let _entry = seen.insert(cfg.entry.slot)
+    let mut index = 0
+    while index < queue.len() {
+        let block = cfg.blocks.index_get(queue.index_get(index))
+        index += 1
+        for edge in block.succs {
+            if seen.insert(edge.slot) { queue.push(edge.slot) }
+        }
+        for op in block.ops {
+            if op.kind == HIR_CFG_CLEANUP || op.use_kind == LINT_FLOW_REGISTER {
+                let entry = ivec_get(op.binding.slot, 0)
+                if seen.insert(entry) { queue.push(entry) }
+            }
+        }
+    }
+    return seen
+}
+
+fn lint_check_reachability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], cfg: HirCfg, seen: DomainSet[i64]) {
+    let mut covered = -1
+    let mut dead = false
+    for index in 0..cfg.blocks.len() {
+        for op in cfg.blocks.index_get(index).ops {
+            if op.kind != HIR_CFG_STATEMENT || op.pos < covered { continue }
+            if seen.contains(index) {
+                dead = false
+            } else if !dead {
+                lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0105", "unreachable statement", op.pos)
+                dead = true
+            }
+            covered = op.pos
+            if dead { covered = op.binding.slot }
+        }
+    }
+}
+
+struct LintResourceFlow {
+    cfg: HirCfg,
+    binding: i64,
+    stray: DomainVec[i64],
+}
+
+fn lint_resource_enqueue(seen: DomainSet[i64], queue: DomainVec[i64], block: i64, state: i64) {
+    let key = block * 2 + state
+    if seen.insert(key) { queue.push(key) }
+}
+
+// Explore paths with a live acquisition in parallel with paths that have
+// already released or transferred it. The cleanup call applies its own CFG
+// before continuing to the scope exit. State 1 means the resource is live.
+fn lint_resource_region(flow: LintResourceFlow, entry: i64, stop: i64, initial: i64) -> i64 {
+    let seen = DomainSet[i64].create()
+    let queue = DomainVec[i64].new()
+    defer { seen.drop(); queue.drop() }
+    lint_resource_enqueue(seen, queue, entry, initial)
+    let mut exit_states = 0
+    let mut index = 0
+    while index < queue.len() {
+        let key = queue.index_get(index)
+        index += 1
+        let slot = key / 2
+        let block = flow.cfg.blocks.index_get(slot)
+        let mut states = 1 << (key % 2)
+        for op in block.ops {
+            if op.kind == HIR_CFG_CLEANUP && (states & 2) != 0 {
+                let cleanup = op.binding.slot
+                let after = lint_resource_region(flow, ivec_get(cleanup, 0), ivec_get(cleanup, 1), 1)
+                states = (states & 1) | after | (if op.use_kind == 12 { 2 } else { 0 })
+            } else if op.binding.slot == flow.binding && op.kind != HIR_CFG_STATEMENT {
+                if op.kind == HIR_CFG_INIT { states = 2 }
+                if op.use_kind == LINT_FLOW_RELEASE || op.use_kind == 2 || op.use_kind == 4 { states = 1 }
+                if op.kind == HIR_CFG_END {
+                    if (states & 2) != 0 { flow.stray.push(op.pos) }
+                    states = 1
+                }
+            }
+        }
+        if slot == stop { exit_states = exit_states | states; continue }
+        for edge in block.succs {
+            if (states & 1) != 0 { lint_resource_enqueue(seen, queue, edge.slot, 0) }
+            if (states & 2) != 0 { lint_resource_enqueue(seen, queue, edge.slot, 1) }
+        }
+    }
+    return exit_states
+}
+
+fn lint_releases_resource(op: HirCfgOp, binding: i64) -> bool {
+    return op.binding.slot == binding && (op.kind == HIR_CFG_END || op.use_kind == LINT_FLOW_RELEASE ||
+        op.use_kind == 2 || op.use_kind == 4)
+}
+
+fn lint_cleanup_after_try(flow: LintResourceFlow, reachable: DomainSet[i64], pos: i64) -> bool {
+    let seen = DomainSet[i64].create()
+    let queue = DomainVec[i64].new()
+    let exits = DomainVec[i64].new()
+    defer { seen.drop(); queue.drop(); exits.drop() }
+    let probe = LintResourceFlow { cfg: flow.cfg, binding: flow.binding, stray: exits }
+    for index in 0..flow.cfg.blocks.len() {
+        if !reachable.contains(index) { continue }
+        for op in flow.cfg.blocks.index_get(index).ops {
+            if op.use_kind == LINT_FLOW_TRY_SUCCESS && op.pos == pos && seen.insert(index) {
+                queue.push(index)
+            }
+        }
+    }
+    let mut cursor = 0
+    while cursor < queue.len() {
+        let block = flow.cfg.blocks.index_get(queue.index_get(cursor))
+        cursor += 1
+        let mut live = true
+        for op in block.ops {
+            if lint_releases_resource(op, flow.binding) {
+                live = false
+            } else if live && op.use_kind == LINT_FLOW_REGISTER && op.pos > pos {
+                let cleanup = op.binding.slot
+                if lint_resource_region(probe, ivec_get(cleanup, 0), ivec_get(cleanup, 1), 1) == 1 {
+                    return true
+                }
+            }
+        }
+        if !live { continue }
+        for edge in block.succs {
+            if seen.insert(edge.slot) { queue.push(edge.slot) }
+        }
+    }
+    return false
+}
+
+fn lint_check_resource(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], cfg: HirCfg, seen: DomainSet[i64], local: HirBinding) {
+    if local.is_param { return }
+    let stray = DomainVec[i64].new()
+    defer stray.drop()
+    let flow = LintResourceFlow { cfg: cfg, binding: local.span_pos, stray: stray }
+    let _exit = lint_resource_region(flow, cfg.entry.slot, -1, 0)
+    if stray.is_empty() { return }
+    lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0108", "resource `" + local.name + "` can leave scope without release", local.span_pos)
+    for pos in stray {
+        let token = token_text(token_buffer_of(input_scope), pos)
+        if (token == "?" || token == "try") && lint_cleanup_after_try(flow, seen, pos) {
+            lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W1003", "register cleanup for `" + local.name + "` before this fallible step", pos)
+            return
+        }
+    }
+}
+
+fn lint_check_mutability(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], local: HirBinding, writes: DomainSet[i64]) {
+    let pos = local.span_pos
+    if !local.is_mut || local.is_param || local.is_mut_self || writes.contains(pos) || pos <= 0 ||
+        token_text(token_buffer_of(input_scope), pos - 1) != "mut" || token_text(token_buffer_of(input_scope), pos - 2) != "let" { return }
+    let file = svec_get(token_buffer_of(input_scope).tok_files, pos)
+    let source = lint_source(report_scope, file)
+    let start = token_offset(input_scope, report_scope, pos - 1)
+    let mut end = start + 3
+    while end < token_offset(input_scope, report_scope, pos) && (str_at(source, end) == 32 || str_at(source, end) == 9) { end += 1 }
+    lint_push(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W0103", "variable `" + local.name + "` does not need to be mutable",
+        file, token_line(token_buffer_of(input_scope), pos), ivec_get(token_buffer_of(input_scope).tok_cols, pos), str_len(local.name), "Remove `mut`", start, end, "")
+}
+
+// Analyze a per-function typed binding table while frontend type identities
+// and the corresponding CFG are still available.
+fn hir_lint_finish_flow(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, graph: i64) {
+    let Some(output) = st_hir_lint_findings(report_scope) else { return }
+    if graph == 0 || error_count(report_scope) != 0 { return }
+    let id = body_frame_of(frame_scope).current_fn_id
+    let pos = if id >= 0 { ivec_get(decl_table_of(decl_scope).fn_positions, id) } else { -1 }
+    if pos >= 0 && lint_bundled_file(input_scope, pos, svec_get(token_buffer_of(input_scope).tok_files, pos)) { return }
+    let cfg = lint_project_cfg(graph)
+    defer lint_destroy_cfg(cfg)
+    let seen = lint_cfg_reachable(cfg)
+    defer seen.drop()
+    lint_check_reachability(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, cfg, seen)
+    lint_check_string_growth(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, graph, cfg, seen)
+    let writes = DomainSet[i64].create()
+    defer writes.drop()
+    for block in cfg.blocks {
+        for op in block.ops {
+            if op.use_kind == LINT_FLOW_WRITE { let _write = writes.insert(op.binding.slot) }
+        }
+    }
+    let mut types = frontend_hir_types()
+    defer types.table.rows.drop()
+    let bindings = ivec_get(graph, 14)
+    let mut index = 0
+    while index < ivec_len(bindings) {
+        let span = ivec_get(bindings, index)
+        let ty = ivec_get(bindings, index + 1)
+        let local = HirBinding {
+            name: token_text(token_buffer_of(input_scope), span), span_pos: span, type_id: frontend_hir_type(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, mut types, ty),
+            is_mut: ivec_get(bindings, index + 2) != 0, is_param: ivec_get(bindings, index + 3) != 0,
+            is_mut_self: ivec_get(bindings, index + 4) != 0,
+        }
+        lint_check_mutability(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, local, writes)
+        let facts = query_hir_type_capability(types.table, local.type_id)
+        if facts.coverage_tag == FACT_COV_EXACT && !facts.is_view && lint_resource(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) {
+            lint_check_resource(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, cfg, seen, local)
+        }
+        index += 5
+    }
+}
+
+fn lint_guard_literal(form: SnapshotForm, start: i64) -> Option[i64] {
+    let head = body_token(form, start + 1)
+    if head != "scalar" && head != "int" && head != "bool" { return None }
+    if head == "scalar" {
+        let ty = body_token(form, start + 2)
+        if ty != "i64" && ty != "i32" && ty != "i16" && ty != "i8" { return None }
+    }
+    let raw = body_token(form, start + (if head == "scalar" { 3 } else { 2 }))
+    let negative = str_at(raw, 0) == 45
+    let Some(value) = syn_parse_u64(raw, if negative { 1 } else { 0 }, 10) else { return None }
+    if value > 9223372036854775807 { return None }
+    let number = builtin.lossy_to[i64](value)
+    return Some(if negative { -number } else { number })
+}
+
+fn lint_guard_truth(value: String) -> i64 {
+    if value == "(bool 0)" { return 0 }
+    if value == "(bool 1)" { return 1 }
+    if !str_starts_with(value, "(bin ") || str_len(value) > 160 { return -1 }
+    let form = snapshot_form(value)
+    if !form.valid { return -1 }
+    let op = body_token(form, 2)
+    let Some(left) = lint_guard_literal(form, 3) else { return -1 }
+    let Some(right) = lint_guard_literal(form, body_next(form, 3)) else { return -1 }
+    if op == "==" { return flag(left == right) }
+    if op == "!=" { return flag(left != right) }
+    if op == "<" { return flag(left < right) }
+    if op == "<=" { return flag(left <= right) }
+    if op == ">" { return flag(left > right) }
+    if op == ">=" { return flag(left >= right) }
+    return -1
+}
+
+fn lint_guards_opposite(left: String, right: String) -> bool {
+    // Only simple places are stable across evaluation of the right operand.
+    if str_starts_with(left, "(var ") {
+        if right == "(un ! " + left + ")" { return true }
+    }
+    if str_starts_with(right, "(var ") {
+        if left == "(un ! " + right + ")" { return true }
+    }
+    if str_len(left) > 120 || str_len(right) > 120 ||
+        !str_starts_with(left, "(bin ") || !str_starts_with(right, "(bin ") { return false }
+    let a = snapshot_form(left)
+    let b = snapshot_form(right)
+    if !a.valid || !b.valid { return false }
+    let ar = body_next(a, 3)
+    let br = body_next(b, 3)
+    if body_token(a, 4) != "var" || body_token(b, 4) != "var" ||
+        body_token(a, 5) != body_token(b, 5) || ar != 7 || br != 7 { return false }
+    let Some(x) = lint_guard_literal(a, ar) else { return false }
+    let Some(y) = lint_guard_literal(b, br) else { return false }
+    if x != y { return false }
+    let first = body_token(a, 2)
+    let second = body_token(b, 2)
+    return (first == "==" && second == "!=") || (first == "!=" && second == "==") ||
+        (first == "<" && second == ">=") || (first == ">=" && second == "<") ||
+        (first == ">" && second == "<=") || (first == "<=" && second == ">")
+}
+
+fn lint_record_allocation(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, callee: String, small: bool) {
+    if !lint_source_rule(input_scope, report_scope, pos) || body_frame_of(frame_scope).loop_depth == 0 ||
+        region_facts_of(frame_scope).ambient_manager_depth != 0 || region_facts_of(frame_scope).arena_context != 0 ||
+        region_facts_of(frame_scope).island_memory != 0 { return }
+    let id = body_frame_of(frame_scope).current_fn_id
+    if id < 0 { return }
+    st_lint_allocations(report_scope).push(LintAllocation {
+        pos: pos, statement_line: token_line(token_buffer_of(input_scope), form_builder_of(emit_scope).kir_stmt_pos),
+        caller: kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, id)), callee: callee, small: small,
+    })
+}
+
+fn lint_allocation_call(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, emit_scope: EmitScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, id: i64) {
+    if !lint_source_rule(input_scope, report_scope, pos) || id < 0 || body_frame_of(frame_scope).loop_depth == 0 { return }
+    let declaration = ivec_get(decl_table_of(decl_scope).fn_positions, id)
+    if declaration < 0 { return }
+    let name = token_text(token_buffer_of(input_scope), declaration)
+    if is_extern_c(ivec_get(decl_table_of(decl_scope).fn_flags, id)) &&
+        (name == "malloc" || name == "calloc" || name == "realloc" || name == "keel_mem_alloc") {
+        lint_record_allocation(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, pos, kir_function_name(decl_scope, request_scope, svec_get(decl_table_of(decl_scope).fn_names, id)), false)
+    }
+}
+
+fn lint_string_update(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, pos: i64, id: i64, ty: i64, op: i64, rhs_pos: i64, rhs: String) {
+    if ty != 1 || id < 0 || !lint_flow_active(frame_scope, report_scope) || !lint_source_rule(input_scope, report_scope, pos) { return }
+    let graph = move_graph_of(frame_scope).move_flow
+    let loop = ivec_get(graph, 4)
+    let binding = ivec_get(local_table_of(frame_scope).var_positions, id)
+    let appended = op == 18 && rhs != "(str \"\")"
+    let root_token = token_text(token_buffer_of(input_scope), rhs_pos)
+    let spelling = token_text(token_buffer_of(input_scope), rhs_pos + 1)
+    let concat = op == 61 && root_token == token_text(token_buffer_of(input_scope), pos) && lookup_var(decl_scope, frame_scope, root_token) == id &&
+        (spelling == "+" || spelling == "++") &&
+        (str_starts_with(rhs, "(bin ++ ") || str_starts_with(rhs, "(ifexpr str "))
+    let empty = ivec_get(token_buffer_of(input_scope).tok_kinds, rhs_pos + 2) == 3 && token_text(token_buffer_of(input_scope), rhs_pos + 2) == "" &&
+        cur_pos(frame_scope) == rhs_pos + 3
+    if loop != 0 && id < ivec_get(loop, 3) && (appended || (concat && !empty)) {
+        let row = lint_flow_event(frame_scope, LINT_FLOW_STRING_GROW, binding, pos)
+        let _loop = ivec_push(row, loop)
+    } else if op == 61 && !concat && operand_binding(frame_scope, rhs, false) != id &&
+        (loop != 0 || body_frame_of(frame_scope).loop_depth > 0) {
+        let _reset = lint_flow_event(frame_scope, LINT_FLOW_STRING_RESET, binding, pos)
+    }
+}
+
+fn lint_string_path(cfg: HirCfg, binding: i64, start: i64, goal: i64, exit: i64) -> bool {
+    let seen = DomainSet[i64].create()
+    let pending = DomainVec[i64].new()
+    defer { seen.drop(); pending.drop() }
+    let _start = seen.insert(start)
+    pending.push(start)
+    let mut i = 0
+    while i < pending.len() {
+        let index = pending.index_get(i)
+        i += 1
+        if index == goal { return true }
+        if index == exit { continue }
+        let block = cfg.blocks.index_get(index)
+        let mut preserves = true
+        for op in block.ops {
+            if op.use_kind == LINT_FLOW_STRING_RESET && op.binding.slot == binding {
+                preserves = false
+            } else if op.kind == HIR_CFG_CLEANUP && op.use_kind == 5 {
+                let cleanup = op.binding.slot
+                preserves = preserves && lint_string_path(cfg, binding, ivec_get(cleanup, 0), ivec_get(cleanup, 1), -1)
+            }
+        }
+        if !preserves { continue }
+        for edge in block.succs {
+            if seen.insert(edge.slot) { pending.push(edge.slot) }
+        }
+    }
+    return false
+}
+
+fn lint_check_string_growth(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, output: DomainVec[DriverToolDiagnostic], graph: i64,
+                            cfg: HirCfg, reachable: DomainSet[i64]) {
+    let nodes = ivec_get(graph, 0)
+    for index in 0..ivec_len(nodes) {
+        let row = ivec_get(nodes, index)
+        if ivec_get(row, 0) != LINT_FLOW_STRING_GROW || !reachable.contains(index) { continue }
+        let binding = ivec_get(row, 1)
+        let loop = ivec_get(row, 4)
+        let head = ivec_get(loop, 0)
+        let exit = ivec_get(loop, 1)
+        if lint_string_path(cfg, binding, index, head, exit) && lint_string_path(cfg, binding, head, index, exit) {
+            lint_at(input_scope, decl_scope, frame_scope, report_scope, request_scope, output, "W1213", "repeated string concatenation copies the accumulated prefix; append to a Buf instead",
+                ivec_get(row, 2))
+        }
+    }
 }

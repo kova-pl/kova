@@ -1,10 +1,12 @@
 package kova_stage1
 
-import llvm_kir_types.{LkpModule}
-import stage1.pir.pir_model.{PirModule}
-import stage1.pir.pir_verify_scc.{pir_effect_index}
-
+import kova_hir_pool.{PkgExports}
+import stage1.abi_flags.{CBPIR_FN_EXTERN, CBPIR_FN_IS_PUB, CBPIR_NONE}
+import stage1.pir.cbpir_format.{
+    cbpir_read_func, cbpir_read_section_dir, cbpir_read_sym_str, cbpir_validate_blob,
+}
 import driver_cli
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainSet}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, trim_ascii, find_byte_offset}
@@ -16,13 +18,31 @@ pub struct CHeaderField { name: String, type_name: String, alignment: i64 = 0, }
 pub struct CHeaderRecord { name: String, fields: DomainVec[CHeaderField], repr_c: bool, }
 pub struct CHeaderExport { symbol: String, result: String, params: DomainVec[CHeaderField], }
 
-fn driver_pir_c_exports(module: PirModule, declarations: LkpModule) -> Result[DomainSet[String], String] {
-    let bodies = pir_effect_index(module) catch { return Err("C header requires verified PIR") }
-    defer bodies.drop()
+pub fn driver_hir_c_exports(exports_pkg: PkgExports) -> Result[DomainSet[String], String] {
     let exports = DomainSet[String].create()
-    for declaration in declarations.functions {
-        if declaration.export_symbol != "" && bodies.get(declaration.signature.name).is_some() {
-            let _added = exports.insert(declaration.export_symbol)
+    for f in exports_pkg.funcs {
+        let is_extern = (f.cbpir_flags & CBPIR_FN_EXTERN) != 0
+        let is_pub = (f.cbpir_flags & CBPIR_FN_IS_PUB) != 0
+        if is_pub && !is_extern && f.name != "" {
+            let _added = exports.insert(f.name)
+        }
+    }
+    return Ok(exports)
+}
+
+pub fn driver_cbpir_c_exports(blob: DomainBytes) -> Result[DomainSet[String], String] {
+    let _hdr = try cbpir_validate_blob(blob)
+    let fn_dir = try cbpir_read_section_dir(blob, 6)
+    let fn_count = builtin.bitcast[i64](fn_dir.count)
+    let exports = DomainSet[String].create()
+    for i in 0..fn_count {
+        let fd = try cbpir_read_func(blob, builtin.truncate[u32](builtin.bitcast[u64](i)))
+        let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
+        if !is_extern && fd.pod_index != CBPIR_NONE && fd.export_sym != CBPIR_NONE {
+            let sym = try cbpir_read_sym_str(blob, fd.export_sym)
+            if sym != "" {
+                let _added = exports.insert(sym)
+            }
         }
     }
     return Ok(exports)

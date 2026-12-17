@@ -3,8 +3,7 @@ package kova_stage1
 import runtime_abi
 import host_platform
 import host_platform_services
-import llvm_ir_lower.{LilBackendOptions}
-import stage1.pir.kir_cbpir_bridge.{host_link_kir}
+import llvm_ir_lower.{LilBackendOptions, LilBlobInput, host_create_llvm_backend, host_kir_status, lil_backend_build_cbpir, lil_backend_destroy}
 import host_project_build
 import host_bench_profile
 import driver_main
@@ -12,7 +11,6 @@ import driver_stdio
 import build_cas
 import build_dag
 import build_options
-import bmeta
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
@@ -115,6 +113,32 @@ struct HcdProject {
 
 fn hcd_project(handle: i64) -> HcdProject {
     return unsafe { ptr_load[HcdProject](handle, 0) }
+}
+
+fn hcd_json_hex(digit: i64) -> i64 {
+    return if digit < 10 { 48 + digit } else { 87 + digit }
+}
+
+fn hcd_json_quote(value: String) -> String {
+    let out = buf_new()
+    buf_push_byte(out, 34)
+    let mut i = 0
+    while i < str_len(value) {
+        let byte = str_at(value, i)
+        if byte < 32 {
+            buf_push_str(out, "\\u00")
+            buf_push_byte(out, hcd_json_hex(byte / 16))
+            buf_push_byte(out, hcd_json_hex(byte % 16))
+        } else {
+            if byte == 34 || byte == 92 {
+                buf_push_byte(out, 92)
+            }
+            buf_push_byte(out, byte)
+        }
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
 }
 
 pub fn hcd_project_open(root: String, cwd: String, inputs: i64, has_x: i64) -> i64 {
@@ -443,16 +467,33 @@ pub fn hcd_link_observed_native(request: HcdObservedRequest) -> i64 {
         if libraries != "" && !ends_with(libraries, "\n") { libraries = libraries + "\n" }
         libraries = libraries + "--build-id"
     }
-    return host_link_kir(request.kir, request.output, LilBackendOptions {
+    if !starts_with(request.kir, "cbpir-file:") {
+        return hcd_error("observed linking requires CBPIR artifact input")
+    }
+    let path = str_slice(request.kir, 11, str_len(request.kir))
+    let dir = host_path_dirname(path)
+    let name = host_path_basename(path)
+    let fs = BuildCacheFs.open(dir) catch { return hcd_error("cannot open observed CBPIR artifact") }
+    defer fs.destroy()
+    let blob = fs.read_bytes(name, HCD_FILE_LIMIT) catch { return hcd_error("cannot read observed CBPIR artifact") }
+    defer blob.drop()
+    let fn_keys = DomainVec[String].new()
+    let fn_inv = DomainVec[bool].new()
+    defer { fn_keys.drop(); fn_inv.drop() }
+    let backend = host_create_llvm_backend()
+    defer lil_backend_destroy(backend)
+    return host_kir_status(lil_backend_build_cbpir(backend, LilBlobInput {
+        blob: blob, fn_cache_keys: fn_keys, fn_invalidated: fn_inv, thread_local: false,
+    }, request.output, LilBackendOptions {
         opt_level: request.opt_level, keep_object: request.keep_object, self_link: request.self_link,
         libraries: libraries, libc_mode: request.libc_mode, release_symbols: request.release_symbols, require_materialization: true,
-    }, false, false)
+    }, 1))
 }
 
 fn hcd_probe_unavailable(reason: String) -> i64 {
     println("{\"schema_version\":1,\"build_id\":null,\"status\":\"unavailable\"," +
         "\"coverage\":{\"window\":null,\"dropped\":0,\"missing\":[\"probe_capture\"]}," +
-        "\"data\":{\"reason\":" + bmeta_quote(reason) + "}}")
+        "\"data\":{\"reason\":" + hcd_json_quote(reason) + "}}")
     return 1
 }
 
@@ -772,7 +813,7 @@ fn hcd_compare_baseline(opts: HcdBenchOptions, report: HcdBenchResult) -> Result
         regressed = regressed || exceeds
         if differences != "" { differences = differences + "," }
         let expected = HcdBenchCounter { name: name, number: limit, varying: false }
-        differences = differences + bmeta_quote(name) + ":{\"baseline\":" + hcd_counter_text(expected) +
+        differences = differences + hcd_json_quote(name) + ":{\"baseline\":" + hcd_counter_text(expected) +
             ",\"actual\":" + hcd_counter_text(counter) + ",\"regression\":" + (if exceeds { "true" } else { "false" }) + "}"
     }
     return Ok("{\"status\":\"" + (if regressed { "regressed" } else { "passed" }) +
@@ -816,7 +857,7 @@ fn hcd_collect_bench(opts: HcdBenchOptions) -> HcdBenchResult {
         report.baseline = hcd_compare_baseline(opts, report) catch error {
             report.missing.push("baseline_comparison")
             report.status = 1
-            "{\"status\":\"unavailable\",\"reason\":" + bmeta_quote(error) + "}"
+            "{\"status\":\"unavailable\",\"reason\":" + hcd_json_quote(error) + "}"
         }
         if build_json_text(report.baseline, "status") == "regressed" { report.status = 1 }
     }
@@ -831,7 +872,7 @@ fn hcd_bench_pmu_json(opts: HcdBenchOptions, report: HcdBenchResult) -> String {
     if !opts.pmu { return "{\"status\":\"not_requested\"}" }
     if report.instructions.is_empty() {
         let reason = if report.pmu_reason == "" { "no hardware counter samples" } else { report.pmu_reason }
-        return "{\"status\":\"unavailable\",\"reason\":" + bmeta_quote(reason) + "}"
+        return "{\"status\":\"unavailable\",\"reason\":" + hcd_json_quote(reason) + "}"
     }
     let status = if builtin.lossy_to[u64](report.instructions.len()) == opts.iterations { "ok" } else { "partial" }
     let mut values = ""
@@ -839,8 +880,8 @@ fn hcd_bench_pmu_json(opts: HcdBenchOptions, report: HcdBenchResult) -> String {
         if values != "" { values = values + "," }
         values = values + f"{sample}"
     }
-    let reason = if report.pmu_reason == "" { "" } else { ",\"reason\":" + bmeta_quote(report.pmu_reason) }
-    return "{\"status\":" + bmeta_quote(status) +
+    let reason = if report.pmu_reason == "" { "" } else { ",\"reason\":" + hcd_json_quote(report.pmu_reason) }
+    return "{\"status\":" + hcd_json_quote(status) +
         ",\"scope\":\"main_thread_user_space\",\"window\":\"runtime_initialization_to_exit\"," +
         "\"instructions_retired\":[" + values + "]" + reason + "}"
 }
@@ -849,14 +890,14 @@ fn hcd_bench_counters_json(report: HcdBenchResult) -> String {
     let mut values = ""
     for counter in report.counters {
         if values != "" { values = values + "," }
-        values = values + bmeta_quote(counter.name) + ":" + hcd_counter_text(counter)
+        values = values + hcd_json_quote(counter.name) + ":" + hcd_counter_text(counter)
     }
     return if values == "" { "null" } else { "{" + values + "}" }
 }
 
 fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
     let status = if report.latency.is_empty() { "unavailable" } else if report.missing.is_empty() { "ok" } else { "partial" }
-    let build_id = if report.build_id == "" { "null" } else { bmeta_quote(report.build_id) }
+    let build_id = if report.build_id == "" { "null" } else { hcd_json_quote(report.build_id) }
     let varying = DomainVec[String].new()
     defer varying.drop()
     for counter in report.counters {
@@ -878,11 +919,11 @@ fn hcd_print_bench_json(opts: HcdBenchOptions, report: HcdBenchResult) {
         ",\"native_alloc_scope\":\"executable_and_static_inputs\",\"native_alloc_bytes\":\"peak_live_requested_bytes\"" +
         ",\"native_alloc_leak_bytes\":\"live_requested_bytes_at_exit\""
     } else { "" }
-    println("{\"schema_version\":1,\"build_id\":" + build_id + ",\"status\":" + bmeta_quote(status) +
+    println("{\"schema_version\":1,\"build_id\":" + build_id + ",\"status\":" + hcd_json_quote(status) +
         ",\"coverage\":{\"window\":" + hcd_bench_window(report) + ",\"dropped\":" + i64_text(dropped) +
-        ",\"missing\":" + hps_json_array(report.missing) + "},\"data\":{\"fixture\":" + bmeta_quote(opts.input) +
-        ",\"fixture_digest\":" + bmeta_quote(report.digest) + ",\"target\":" + bmeta_quote(report.target) +
-        ",\"optimization\":" + bmeta_quote(report.optimization) + ",\"coro_mode\":" + bmeta_quote(report.coro_mode) +
+        ",\"missing\":" + hps_json_array(report.missing) + "},\"data\":{\"fixture\":" + hcd_json_quote(opts.input) +
+        ",\"fixture_digest\":" + hcd_json_quote(report.digest) + ",\"target\":" + hcd_json_quote(report.target) +
+        ",\"optimization\":" + hcd_json_quote(report.optimization) + ",\"coro_mode\":" + hcd_json_quote(report.coro_mode) +
         ",\"iterations\":" + f"{iterations}" + ",\"warmup\":" + f"{warmup}" +
         ",\"counter_coverage\":{\"string_cstr_ptr_boundary\":\"untracked\",\"bytes_handle_boundary\":\"untracked\"," +
         "\"evacuation\":\"runtime_german_string_and_bytes\",\"stackless_frame_bytes_peak\":\"largest_frame_allocation\"," +
@@ -914,16 +955,16 @@ fn hcd_print_profile(opts: HcdBenchOptions, report: HcdBenchResult) {
     }
     let status = if value == "null" { "unavailable" } else if report.missing.is_empty() { "ok" } else { "partial" }
     let dropped = profile.dropped
-    println("{\"schema_version\":1,\"build_id\":" + bmeta_quote(report.build_id) +
-        ",\"status\":" + bmeta_quote(status) + ",\"metric\":" + bmeta_quote(opts.metric) +
+    println("{\"schema_version\":1,\"build_id\":" + hcd_json_quote(report.build_id) +
+        ",\"status\":" + hcd_json_quote(status) + ",\"metric\":" + hcd_json_quote(opts.metric) +
         ",\"coverage\":{\"window\":" + hcd_bench_window(report) + ",\"dropped\":" + f"{dropped}" + ",\"missing\":" +
         hps_json_array(report.missing) + "},\"hot_sites\":" + profile.sites + ",\"data\":{\"value\":" + value +
-        ",\"scope\":\"entry_thread\",\"cost_unit\":" + bmeta_quote(hcd_profile_unit(opts.metric)) +
-        ",\"cost_kind\":" + bmeta_quote(if measured { "inclusive" } else { "process_total" }) +
-        ",\"value_kind\":" + bmeta_quote(if measured { "maximum_reported_site_cost" } else { "logical_counter" }) +
+        ",\"scope\":\"entry_thread\",\"cost_unit\":" + hcd_json_quote(hcd_profile_unit(opts.metric)) +
+        ",\"cost_kind\":" + hcd_json_quote(if measured { "inclusive" } else { "process_total" }) +
+        ",\"value_kind\":" + hcd_json_quote(if measured { "maximum_reported_site_cost" } else { "logical_counter" }) +
         ",\"logical_counters\":" + hcd_bench_counters_json(report) +
-        ",\"fixture_digest\":" + bmeta_quote(report.digest) + ",\"target\":" + bmeta_quote(report.target) +
-        ",\"optimization\":" + bmeta_quote(report.optimization) + ",\"coro_mode\":" + bmeta_quote(report.coro_mode) + "}}")
+        ",\"fixture_digest\":" + hcd_json_quote(report.digest) + ",\"target\":" + hcd_json_quote(report.target) +
+        ",\"optimization\":" + hcd_json_quote(report.optimization) + ",\"coro_mode\":" + hcd_json_quote(report.coro_mode) + "}}")
 }
 
 fn hcd_run_bench(opts: HcdBenchOptions, profile: bool) -> i64 {

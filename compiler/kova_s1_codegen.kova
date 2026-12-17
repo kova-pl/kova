@@ -6,6 +6,11 @@ import v2_program
 import v2_driver
 import host_codegen_driver
 import host_codegen_backend
+import llvm_ir_extra
+import llvm_kir_parse.{lkp_parse_kir_declarations, lkp_free_module}
+import host_debug_decode.{HddWasmFile, hdd_parse_stage1_wasm_files, hdd_destroy_wasm_snapshot}
+import host_wasm_split.{hws_snapshot_path, hws_package_name, hws_stage1_package_function}
+import stage1.storage.map.{DomainMap}
 import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
 import direct_x86_64.dir_lower.{
     DIRECT_X86_64_LINUX, DIRECT_X86_64_WINDOWS, direct_x86_64_linux_target,
@@ -15,8 +20,16 @@ import direct_x86_64.dir_lower.{
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
 import host_artifact_cache
-import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, LilPirInput, lil_backend_build_pir, lil_backend_destroy, lil_backend_emit_native_pir, lil_backend_inspect_pir, lil_backend_last_timing_us, lil_backend_link_native_object}
-import stage1.pir.kir_cbpir_bridge.{host_llvm_link, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_link_wasm_archive, lil_backend_link_wasm_kir_ex}
+import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_last_timing_us, lil_backend_link_native_object}
+import stage1.pir.kir_cbpir_bridge.{LilPirInput, lil_backend_build_pir, lil_backend_emit_native_pir, lil_backend_inspect_pir, host_llvm_link, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_link_wasm_archive, lil_backend_link_wasm_kir_ex, kcb_encode_kir_to_cbpir_file}
+import stage1.pir.pir_cgu_partition.{
+    PirCguOptions, pir_auto_cgus, pir_coro_groups, pir_coro_mode_enables_stackless,
+    pir_free_shards, pir_needs_coro_module, pir_partition_cgus,
+}
+import llvm_jit_run
+import llvm_lower_cgu
+import llvm_lower_link
+import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
 import host_obs_cli
@@ -1938,7 +1951,7 @@ fn stage1_finish_target(command: String, opts: CliOptions, project: i64, index: 
         } else if wasm_target(opts.target) {
             host_kir_status(lil_backend_link_wasm_kir_ex(backend, kir, output, options, false))
         } else {
-            hcc_link_native(backend, kir, output, options, shared, archive)
+            hcc_link_native_kir(backend, kir, output, options, shared, archive)
         }
         if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
@@ -2082,6 +2095,228 @@ fn stage1_compile_build_artifact(input: String, project: i64, target: String, te
     return stage1_build_artifact(None, input, project, target, testing)
 }
 
+fn hcc_link_native_kir(backend: LilBackend, kir: String, output: String, options: LilBackendOptions,
+    shared: bool, archive: bool) -> i64 {
+    let mut opts = options
+    if opts.macho_hotpatch {
+        let absolute = hps_absolute(output)
+        let parent = hfc_canonical(host_path_dirname(absolute))
+        let root = hac_global_cache_root(opts.global_cache_dir)
+        if parent != "" && root != "" && unsafe { keel_env_get("KEEL_NO_CACHE") } != "1" {
+            let key = mhp_output_key(host_path_join(parent, host_path_basename(absolute)))
+            if let Ok(lock) = hac_lock_file(hac_lock_path(hac_cache_layout(root), key)) {
+                defer hac_unlock_file(lock)
+                return host_llvm_link(backend, kir, output, opts, shared, archive)
+            }
+        }
+        opts.macho_hotpatch = false
+    }
+    return host_llvm_link(backend, kir, output, opts, shared, archive)
+}
+
+pub fn stage1_jit_run_eligible(command: String, opts: CliOptions) -> bool {
+    if command != "run" && command != "test" { return false }
+    if unsafe { keel_env_get("KEEL_JIT_RUN") } == "0" || unsafe { keel_env_get("KOVA_JIT_RUN") } == "0" { return false }
+    if opts.opt_level != 0 { return false }
+    if opts.backend != "llvm" { return false }
+    if opts.target != "" || wasm_target(opts.target) { return false }
+    if opts.emit_obj || opts.object_path != "" || opts.emit_llvm || opts.dump_ir || opts.graph != "" { return false }
+    if opts.kir_path != "" || opts.header_path != "" || opts.emit_bmeta || opts.emit_sema_json { return false }
+    if opts.analysis_path != "" || opts.depfile_path != "" || opts.syntax_only || opts.dump_ast { return false }
+    if opts.sanitize_mem || opts.sanitize_quarantine || opts.object_sanitizer != 0 { return false }
+    if opts.probe != "" || opts.hotpatch || opts.hotpatch_socket != "" { return false }
+    if opts.self_link || opts.shared || opts.eject || opts.verify_perf_lock || opts.obs_anchors != "" { return false }
+    if opts.wasm_trace || opts.wasm_debug || opts.wasm_split_plan != "" || opts.wasm_chunks != "single" { return false }
+    if opts.freestanding_archive != "" { return false }
+    if buf_as_str(opts.libraries) != "" { return false }
+    if command == "test" {
+        if unsafe { keel_env_get(TEST_IMAGE_ROOT_ENV) } != "" { return false }
+        if unsafe { keel_env_get("KEEL_TEST_CAPTURE_IDS") } != "" { return false }
+    }
+    if !stage1_pir_build_eligible(command, opts) { return false }
+    let os = unsafe { keel_rt_host_os() }
+    return os == "macos" || os == "darwin" || os == "linux"
+}
+
+fn jit_run_prepared_target(mut backend: LilBackend, prepared: LilPirInput,
+                           opts: CliOptions, project: i64, input: String, testing: bool,
+                           todos: DomainVec[TestTodoCase], timings: i64) -> i64 {
+    lil_reset(backend)
+    let options = LilBackendOptions {
+        libc_mode: opts.libc_mode,
+        opt_level: opts.opt_level,
+        verify_llvm: opts.verify_llvm,
+        global_cache_dir: opts.global_cache_dir,
+    }
+    let configured = lil_configured_cgus() catch message { cli_error(message); return 1 }
+    let target_kind: u32 = 1
+    let mode = lil_cgu_mode(options, target_kind, configured) catch message { cli_error(message); return 1 }
+    let storage = DomainVec[DomainBytes].new()
+    defer lil_free_storage(storage)
+    let cgu = lil_cgu_open(options, true, storage) catch message { cli_error(message); return 3 }
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+
+    let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    let requested = lil_requested_cgus(options, 1, coro, cgu.target, configured)
+    let shardable = requested >= 0 && !prepared.thread_local
+    let services: Option[LilCacheServices] = if shardable { backend.cache_services } else { None }
+    let mut cache = if let Some(access) = services { access.configure(options, cgu.target, 1) } else { LilCacheConfig {} }
+    let pinned: Option[BuildCas] = if cache.root == "" { None }
+        else { if let Ok(opened) = build_cas_open_with_gc(cache.root, cache.gc_queue) { Some(opened) } else { None } }
+    defer { if let Some(opened) = pinned { build_cas_close(opened) } }
+    if pinned.is_none() { cache.root = ""; cache.fingerprint = "" }
+    if cache.fingerprint != "" && mode != "" { cache.fingerprint = cache.fingerprint + "\ncgu-mode=" + mode }
+    let dwarf = cache.root != "" && unsafe { keel_rt_host_os() } == "linux" &&
+        lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
+
+    let blob_addr = lil_bytes_addr(prepared.blob)
+    let blob_len = prepared.blob.len()
+    backend.timings.index_set(7, 1)
+    let count = if requested < 0 || mode == "per-module" { requested }
+        else if mode == "consistent-hash" && requested == 0 { 8 }
+        else if requested == 0 { pir_auto_cgus(prepared.decls, false) } else { requested }
+    let legacy_spawn = pir_coro_mode_enables_stackless(coro, 0, false)
+    let needs_coroutines = pir_needs_coro_module(prepared.decls, prepared.pir, legacy_spawn, false)
+    let groups: Option[DomainVec[i64]] = if shardable && count != 1 && needs_coroutines {
+        pir_coro_groups(prepared.decls, prepared.pir, legacy_spawn)
+    } else { None }
+    defer { if let Some(affinity) = groups { affinity.drop() } }
+
+    if shardable && (count != 1 || mode == "per-module") && (!needs_coroutines || groups.is_some()) {
+        let fallback_count = if count == 0 { pir_auto_cgus(prepared.decls, false) } else { count }
+        let shards = pir_partition_cgus(prepared.decls, prepared.pir, prepared.fn_cache_keys, prepared.fn_invalidated,
+            fallback_count, PirCguOptions {
+                definitions_only: true, shared_library: false, fingerprint: cache.fingerprint,
+                line_tables: lil_lower_options(options, cgu.target, true).line_tables,
+                balance_bodies: false, release_nonlto: false, coro_groups: groups, mode: mode,
+            })
+        defer pir_free_shards(shards)
+        if shards.len() > 1 || (mode == "per-module" && shards.index_get(0).module_partition) {
+            let scratch = lil_object_scratch("keel-cgu-", options)
+            if scratch == "" { cli_error("cannot create CGU scratch directory"); return 3 }
+            let objects = DomainVec[String].new()
+            let keys = DomainVec[String].new()
+            defer objects.drop()
+            defer keys.drop()
+            defer {
+                for shard in shards {
+                    let obj = host_path_join(scratch, "module-" + i64_text(shard.index) + ".o")
+                    unsafe { keel_remove_file(obj); keel_remove_file(obj + ".dwo") }
+                }
+                unsafe { keel_remove_dir(scratch) }
+            }
+            backend.timings.index_set(4, shards.len())
+            let ops: Option[LilCacheServices] = if cache.root != "" { services } else { None }
+            let jobs = lil_shard_jobs()
+            let mut vtables = 0
+            for global in prepared.decls.globals { if global.kind == "VTABLE" { vtables += 1 } }
+            let bshards = kcb_to_backend_shards(shards)
+            defer kcb_free_backend_shards(bshards)
+            let first_miss = lil_link_shards_dynamic(backend, blob_addr, blob_len, vtables, bshards, jobs,
+                options, 1, cgu.target, legacy_spawn, scratch, cache, ops, dwarf, objects, keys) catch message {
+                cli_error("CBPIR CGU codegen error: " + message)
+                return 3
+            }
+            if ops.is_some() && build_cas_trace_enabled() {
+                let hint = if first_miss == "" { "all shard objects available" } else { "first missing or invalid object " + first_miss }
+                build_cas_trace("cgu", cache.root, backend.timings.index_get(5), backend.timings.index_get(6), cache.fingerprint, hint)
+            }
+            return jit_run_execute_objects(backend, cgu, options, objects, storage, opts, project, input, testing, todos, timings)
+        }
+    }
+
+    let lowering = lil_lower_options(options, cgu.target, true)
+    let scratch = lil_object_scratch("keel-lil-", options)
+    if scratch == "" { cli_error("cannot create LLVM object scratch directory"); return 3 }
+    let object = host_path_join(scratch, "module.o")
+    defer { unsafe { keel_remove_file(object); keel_remove_dir(scratch) } }
+    lil_one_cgu(backend)
+    lil_emit_pir_object(backend, cgu, blob_addr, blob_len, lowering, options, false, legacy_spawn, true, None, object, storage) catch message {
+        cli_error(message)
+        return 3
+    }
+    let objects = DomainVec[String].new()
+    defer objects.drop()
+    objects.push(object)
+    return jit_run_execute_objects(backend, cgu, options, objects, storage, opts, project, input, testing, todos, timings)
+}
+
+@allow(W1210, reason: "Local PIR storage is released after compiling and JIT-running this target")
+pub fn stage1_jit_run_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64) -> i64 {
+    let input = unsafe { host_project_input(project, index) }
+    let testing = str_eq(command, "test")
+    let library_output = unsafe { host_project_library_output(project) }
+    if library_output != 0 {
+        return compile_target(command, opts, project, index, timings)
+    }
+    let prepare_status = unsafe { host_prepare_native_link(project, index, opts.target,
+        flag(testing), buf_as_str(opts.libraries), opts.global_cache_dir, 0, false, false, "") }
+    if prepare_status != 0 { return prepare_status }
+    if unsafe { host_native_link_args(project) } != "" {
+        jit_run_trace("fallback reason=external-link-args")
+        return compile_target(command, opts, project, index, timings)
+    }
+
+    unsafe { host_reset_loaded_sources(project) }
+    let locs = unsafe { keel_env_get("KEEL_KIR_LOCS") }
+    if locs == "" || locs == "1" {
+        unsafe { keel_rt_set_env("KEEL_KIR_LOCS", if locs == "1" { "3" } else { "2" }) }
+    }
+    unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
+
+    let owner = host_create_llvm_backend()
+    defer lil_backend_destroy(owner)
+    let mut backend = owner
+    backend.cache_services = opts.backend_cache
+
+    let arena = ArenaMgr.unbounded()
+    defer arena.destroy()
+    let mut clock = pir_profile_start()
+    let todos = DomainVec[TestTodoCase].new()
+    defer todos.drop()
+    let replay = unsafe { keel_env_get("KOVA_KPIR_REPLAY") } == "1"
+    let path = kpir_cache_path(opts, command, input, replay)
+    let root = if path == "" { "" } else { hac_global_cache_root(opts.global_cache_dir) }
+    let trace = unsafe { keel_env_get("KOVA_KPIR_TRACE") } == "1"
+    let candidate: Option[DomainBytes] = if replay && path != "" { kpir_load_candidate(root, path) } else { None }
+    defer { if let Some(bytes) = candidate { bytes.drop() } }
+    clock = pir_profile_span(clock, "lookup")
+    let captured = with (mem: arena) {
+        stage1_pir_frontend(opts, project, input, testing, timings, arena, todos, None, candidate)
+    }
+    let _ = pir_profile_span(clock, "frontend")
+    let Some(program) = captured else { return 1 }
+    defer stage1_destroy_program(program)
+    if !todos.is_empty() && driver_env_get(TEST_BATCH_AGGREGATE_ENV) == Some("1") { return 1 }
+    if trace && replay {
+        let outcome = if path == "" { "disabled" } else if program.pir.was_restored() { "restored" }
+            else if candidate.is_some() { "rejected" } else { "miss" }
+        unsafe { keel_eprintln("kova kpir replay " + outcome + " pods=" + i64_text(program.pir.read_pools().pods.len())) }
+    }
+    if program.thread_local {
+        jit_run_trace("fallback reason=thread-local")
+        let fallback_status = stage1_with_pir_codegen(program, path, root, trace, replay, opts.kpir_journal, |prepared: LilPirInput| -> i64 {
+            return stage1_finish_target(command, opts, project, index, timings, backend,
+                input, testing, library_output, false, "", todos, Some(prepared))
+        })
+        return fallback_status catch message { cli_error(message); return 1 }
+    }
+    let status = stage1_with_pir_codegen(program, path, root, trace, replay, opts.kpir_journal, |prepared: LilPirInput| -> i64 {
+        return jit_run_prepared_target(backend, prepared, opts, project, input, testing, todos, timings)
+    })
+    return status catch message {
+        let mut diagnostics_plan = frontend_plan(false)
+        diagnostics_plan.json_diagnostics = flag(opts.json_diagnostics)
+        let diagnostics = st_open(diagnostics_plan, None)
+        defer st_free(diagnostics)
+        report_error(diagnostics.report_scope, diagnostics.request_scope, "E0916", input, 1, 1, message)
+        if opts.json_diagnostics {
+            stage1_write_diagnostics(opts, diagnostic_json(diagnostics.input_scope, diagnostics.decl_scope, diagnostics.frame_scope, diagnostics.report_scope, diagnostics.request_scope, input))
+        }
+        return 1
+    }
+}
+
 fn stage1_build_artifact(parent: Option[HfcScope], input: String, project: i64, target: String, testing: i64) -> String {
     let mut opts = default_cli_options(0)
     opts.target = target
@@ -2091,12 +2326,66 @@ fn stage1_build_artifact(parent: Option[HfcScope], input: String, project: i64, 
         let mut options = opts
         options.frontend = Some(frontend)
         let result = compile_input(input, project, testing != 0, options, 0, 0, 0, false, None)
-        return result.kir
+        return kcb_encode_kir_to_cbpir_file(result.kir)
     })
 }
 
 fn stage1_codegen_overlay_project(project: i64, path: String, text: String) {
     host_set_analysis_overlay(project, path, text)
+}
+
+fn hcb_legacy_parse_functions(kir: String, input: String, snapshot: String) -> Result[DomainVec[HcbFunction], String] {
+    let module = try lkp_parse_kir_declarations(kir)
+    defer lkp_free_module(module)
+    let files = hdd_parse_stage1_wasm_files(snapshot) catch { return Err("invalid WASM frontend snapshot") }
+    let Some(files) = files else { return Err("missing WASM frontend snapshot") }
+    defer hdd_destroy_wasm_snapshot(files)
+    let owners = DomainMap[String, HddWasmFile].new()
+    defer owners.drop()
+    let directory = host_path_dirname(hps_canonical(input))
+    for file in files.files {
+        let identity = if file.kir_path == "" { file.path } else { file.kir_path }
+        if owners.contains(identity) { return Err("duplicate WASM KIR source identity: " + identity) }
+        owners.insert(identity, file)
+    }
+    let functions = DomainVec[HcbFunction].new()
+    for function in module.functions {
+        if function.is_extern || function.source_file == "" { continue }
+        if let Some(file) = owners.get(function.source_file) {
+            let path = hws_snapshot_path(directory, file.path)
+            let owner = hws_package_name(path, file.package_name)
+            functions.push(HcbFunction { name: function.signature.name, package_name: owner,
+                file: path, line: function.location.line, published: function.location.is_pub,
+                no_suspend: function.suspension == "no_suspend" })
+        }
+    }
+    return Ok(functions)
+}
+
+fn hcb_legacy_parse_base_exports(kir: String, sources: DomainVec[HpsJsonField], exports: DomainVec[String]) -> Result[void, String] {
+    let module = try lkp_parse_kir_declarations(kir)
+    defer lkp_free_module(module)
+    for function in module.functions {
+        let symbol = function.signature.name
+        if function.is_extern || !function.location.is_pub || !hws_stage1_package_function(symbol) { continue }
+        let filename = host_path_basename(function.source_file)
+        for file in sources {
+            if file.key == filename { exports.push(symbol); break }
+        }
+    }
+    return Ok(void)
+}
+
+fn hcb_hooks(frontend: Option[HfcScope]) -> HcdHooks {
+    return hcb_hooks_with(frontend, Some(HcbLegacyKirAdapter {
+        prepare_split: None,
+        frontend_overlay: Some(stage1_codegen_overlay_project),
+        verify_split: Some(stage1_verify_split_sources),
+        parse_functions: hcb_legacy_parse_functions,
+        parse_base_exports: hcb_legacy_parse_base_exports,
+        wasm_effects: lie_wasm_effects,
+        link_observed: lie_link_observed,
+    }))
 }
 
 fn stage1_verify_split_sources(request: HwsVerifyRequest) -> String {
