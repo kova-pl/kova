@@ -642,6 +642,16 @@ void keel_custom_mem_mgr_destroy(int64_t handle) {
     if (destroy_fn) destroy_fn(state);
 }
 
+int64_t keel_scope_arena_mem_handle_create(void* state, keel_custom_alloc_fn alloc_fn,
+                                           keel_custom_destroy_fn destroy_fn,
+                                           keel_custom_used_fn used_fn) {
+    return keel_custom_mem_mgr_create(state, alloc_fn, destroy_fn, used_fn);
+}
+
+void keel_scope_arena_mem_handle_destroy(int64_t handle) {
+    keel_custom_mem_mgr_destroy(handle);
+}
+
 int64_t keel_custom_mem_mgr_used(int64_t handle) {
     size_t index;
     uint64_t generation;

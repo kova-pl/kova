@@ -35,6 +35,14 @@ struct BorrowState {
     active_locals: DomainVec[LocalId],
     loop_depth: i64,
     diverged: bool,
+    // Arena loop growth lint (W0952) state
+    mem_with_depth: i64,
+    arena_loop_mem_depth: i64,
+    arena_loop_has_alloc: bool,
+    arena_loop_has_guard: bool,
+    allow_arena_growth: bool,
+    allow_unbounded_arena: bool,
+    unbounded_arena_locals: DomainVec[u8],
     // CFG + lifetime_flow tables
     cfg_blocks: DomainVec[HirSourceBlock],
     cfg_edges: DomainVec[i64],
@@ -48,11 +56,13 @@ impl BorrowState {
         let count = hir_i64(body.local_len)
         let states = DomainVec[u8].with_capacity(count + 4)
         let ldepths = DomainVec[i64].with_capacity(count + 4)
+        let unbounded_locals = DomainVec[u8].with_capacity(count + 4)
         let mut i: i64 = 0
         while i < count {
             let loc = hir.locals.index_get(hir_i64(body.local_start) + i)
             states.push(if loc.is_param { OWN_ALIVE } else { OWN_UNINIT })
             ldepths.push(0)
+            unbounded_locals.push(0)
             i += 1
         }
         let blks = DomainVec[HirSourceBlock].with_capacity(32)
@@ -71,6 +81,13 @@ impl BorrowState {
             active_locals: DomainVec[LocalId].with_capacity(16),
             loop_depth: 0,
             diverged: false,
+            mem_with_depth: 0,
+            arena_loop_mem_depth: 0,
+            arena_loop_has_alloc: false,
+            arena_loop_has_guard: false,
+            allow_arena_growth: false,
+            allow_unbounded_arena: false,
+            unbounded_arena_locals: unbounded_locals,
             cfg_blocks: blks,
             cfg_edges: edges,
             cfg_events: events,
@@ -82,6 +99,7 @@ impl BorrowState {
     fn destroy(self) -> void {
         self.own_states.destroy()
         self.decl_loop_depth.destroy()
+        self.unbounded_arena_locals.destroy()
         self.active_locals.destroy()
         self.cfg_blocks.destroy()
         self.cfg_edges.destroy()
@@ -186,6 +204,84 @@ fn join_own_states(dst: DomainVec[u8], other: DomainVec[u8]) -> void {
     }
 }
 
+fn hir_str_ends_with(text: String, suffix: String) -> bool {
+    let tlen = str_len(text)
+    let slen = str_len(suffix)
+    if slen > tlen { return false }
+    return str_eq(str_slice(text, tlen - slen, tlen), suffix)
+}
+
+fn hir_is_arena_guard_call(name: String) -> bool {
+    return str_eq(name, "reset") || str_eq(name, "step") || str_eq(name, "scoped") || str_eq(name, "scoped_named") ||
+        hir_str_ends_with(name, ".reset") || hir_str_ends_with(name, ".step") ||
+        hir_str_ends_with(name, ".scoped") || hir_str_ends_with(name, ".scoped_named")
+}
+
+fn hir_is_arena_alloc_call(name: String) -> bool {
+    if str_eq(name, "keel_arena_alloc") || str_eq(name, "keel_chunk_mgr_alloc") ||
+        str_eq(name, "keel_chunk_mgr_alloc_bytes") || str_eq(name, "keel_chunk_mgr_alloc_aligned") ||
+        str_eq(name, "keel_mem_scoped_alloc") || str_eq(name, "keel_mem_cell_alloc") ||
+        str_eq(name, "keel_rt_alloc_cstr") || str_eq(name, "keel_buf_new") ||
+        str_eq(name, "keel_str_concat") || str_eq(name, "keel_str_slice_cstr") ||
+        str_eq(name, "malloc") || str_eq(name, "calloc") || str_eq(name, "realloc") ||
+        str_eq(name, "alloc") || str_eq(name, "alloc_pod") || str_eq(name, "alloc_slice_copy") ||
+        str_eq(name, "alloc_str") || str_eq(name, "alloc_bytes") || str_eq(name, "alloc_fast_64") ||
+        str_eq(name, "alloc_slot") || str_eq(name, "try_alloc") || str_eq(name, "fmt_i64") ||
+        str_eq(name, "fmt_u64") || str_eq(name, "fmt_f64") || str_eq(name, "format") ||
+        str_eq(name, "copy_string") || str_eq(name, "to_string") || str_eq(name, "str_concat") ||
+        str_eq(name, "from_str") || str_eq(name, "with_capacity") || str_eq(name, "push") ||
+        str_eq(name, "push_str") {
+        return true
+    }
+    if hir_str_ends_with(name, ".alloc") || hir_str_ends_with(name, ".alloc_pod") ||
+        hir_str_ends_with(name, ".alloc_slice_copy") || hir_str_ends_with(name, ".alloc_str") ||
+        hir_str_ends_with(name, ".alloc_bytes") || hir_str_ends_with(name, ".alloc_fast_64") ||
+        hir_str_ends_with(name, ".alloc_slot") || hir_str_ends_with(name, ".alloc_slot_fast") ||
+        hir_str_ends_with(name, ".try_alloc") || hir_str_ends_with(name, ".new_in") ||
+        hir_str_ends_with(name, ".from_str") || hir_str_ends_with(name, ".with_capacity") ||
+        hir_str_ends_with(name, ".push") || hir_str_ends_with(name, ".push_str") ||
+        hir_str_ends_with(name, ".to_string") || hir_str_ends_with(name, ".format") ||
+        hir_str_ends_with(name, ".clone") {
+        return true
+    }
+    if hir_str_ends_with(name, ".new") && (str_starts_with(name, "Vec") || str_starts_with(name, "Map") ||
+        str_starts_with(name, "Set") || str_starts_with(name, "Bytes") || str_starts_with(name, "StringBuilder") ||
+        str_starts_with(name, "UnsafeCell") || str_starts_with(name, "ArenaRef")) {
+        return true
+    }
+    return false
+}
+
+fn bs_note_arena_alloc(mut bs: BorrowState) -> BorrowState {
+    if bs.arena_loop_mem_depth > 0 && bs.mem_with_depth == bs.arena_loop_mem_depth {
+        bs.arena_loop_has_alloc = true
+    }
+    return bs
+}
+
+fn bs_note_arena_guard(mut bs: BorrowState) -> BorrowState {
+    if bs.arena_loop_mem_depth > 0 && bs.mem_with_depth == bs.arena_loop_mem_depth {
+        bs.arena_loop_has_guard = true
+    }
+    return bs
+}
+
+fn hir_expr_is_unbounded_arena_call(hir: TypedHir, expr_id: ExprId) -> bool {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() { return false }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    if e.kind == HIR_EXPR_METHOD_CALL {
+        let mname = hir.pool.sym_text(e.data0)
+        return str_eq(mname, "unbounded") || str_eq(mname, "default") ||
+            hir_str_ends_with(mname, ".unbounded") || hir_str_ends_with(mname, ".default")
+    }
+    if e.kind == HIR_EXPR_CALL && e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+        let fname = hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).name_sym)
+        return str_eq(fname, "ArenaMgr.unbounded") || str_eq(fname, "ArenaMgr.default") ||
+            hir_str_ends_with(fname, ".ArenaMgr.unbounded") || hir_str_ends_with(fname, ".ArenaMgr.default")
+    }
+    return false
+}
+
 // ── Borrow / Move-Flow Expression Walker ──────────────────────────────────────
 
 fn borrow_use_local(hir: TypedHir, mut bs: BorrowState, lid: LocalId, span: AstSpan,
@@ -253,6 +349,9 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     }
 
     if e.kind == HIR_EXPR_BINARY {
+        if hir_i64(e.data0) == TOK_PLUS && e.type_id == HIR_TID_STRING {
+            bs = bs_note_arena_alloc(bs)
+        }
         bs = borrow_check_expr(hir, bs, e.data1, false)
         return borrow_check_expr(hir, bs, e.data2, false)
     }
@@ -280,6 +379,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     }
 
     if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_CAST || e.kind == HIR_EXPR_NEW {
+        if e.kind == HIR_EXPR_NEW { bs = bs_note_arena_alloc(bs) }
         return borrow_check_expr(hir, bs, e.data0, consume_value)
     }
 
@@ -303,6 +403,7 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     }
 
     if e.kind == HIR_EXPR_STRUCT_LIT || e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT || e.kind == HIR_EXPR_TEMPLATE {
+        if e.kind == HIR_EXPR_TEMPLATE { bs = bs_note_arena_alloc(bs) }
         let start = if e.kind == HIR_EXPR_STRUCT_LIT { hir_i64(e.data1) } else { hir_i64(e.data0) }
         let len = if e.kind == HIR_EXPR_STRUCT_LIT { hir_i64(e.data2) } else { hir_i64(e.data1) }
         let mut i: i64 = 0
@@ -396,6 +497,18 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
     if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
         let a_start = hir_i64(e.data1)
         let a_len = hir_i64(e.data2)
+        let callee_name = if e.kind == HIR_EXPR_METHOD_CALL {
+            hir.pool.sym_text(e.data0)
+        } else if e.data0 != HIR_NONE && hir_i64(e.data0) < hir.funcs.len() {
+            hir.pool.sym_text(hir.funcs.index_get(hir_i64(e.data0)).name_sym)
+        } else {
+            ""
+        }
+        if hir_is_arena_guard_call(callee_name) {
+            bs = bs_note_arena_guard(bs)
+        } else if hir_is_arena_alloc_call(callee_name) {
+            bs = bs_note_arena_alloc(bs)
+        }
         // Collect `mut` loaned local arguments for `CALLBACK_ARGUMENT_LOAN` exclusivity!
         let mut_loaned = DomainVec[LocalId].with_capacity(4)
         defer mut_loaned.destroy()
@@ -477,7 +590,32 @@ fn borrow_check_expr(hir: TypedHir, mut bs: BorrowState, expr_id: ExprId, consum
         return bs
     }
 
-    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE || e.kind == HIR_EXPR_WITH {
+    if e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+        return borrow_check_block(hir, bs, e.data0)
+    }
+
+    if e.kind == HIR_EXPR_WITH {
+        if e.data1 != 0 {
+            if !bs.allow_unbounded_arena && e.data2 != HIR_NONE && hir_i64(e.data2) < hir.exprs.len() {
+                let mem_e = hir.exprs.index_get(hir_i64(e.data2))
+                let mut is_unbounded = hir_expr_is_unbounded_arena_call(hir, e.data2)
+                if !is_unbounded && mem_e.kind == HIR_EXPR_LOCAL {
+                    let ms = bs.slot(mem_e.data0)
+                    if ms >= 0 && bs.unbounded_arena_locals.index_get(ms) != 0 {
+                        is_unbounded = true
+                    }
+                }
+                if is_unbounded {
+                    hir.diags.warn("W0953", e.span,
+                        "passing `ArenaMgr.unbounded()` into ambient `with (mem: ...)` risks unbounded arena bloat; help: prefer a bounded short-lived ScopeArena.new(budget) / ScopeArena.scoped(...) for ambient with (mem: ...), or use default RAII heap / ObjectPool for long-lived allocations")
+                }
+            }
+            bs = bs_note_arena_guard(bs)
+            bs.mem_with_depth += 1
+            bs = borrow_check_block(hir, bs, e.data0)
+            bs.mem_with_depth -= 1
+            return bs
+        }
         return borrow_check_block(hir, bs, e.data0)
     }
 
@@ -674,6 +812,10 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
                     bs.set_own(lid, OWN_ALIVE)
                     let mut ld = bs.decl_loop_depth
                     ld.index_set(sl, bs.loop_depth)
+                    if hir_expr_is_unbounded_arena_call(hir, init_e) {
+                        let mut ul = bs.unbounded_arena_locals
+                        ul.index_set(sl, 1)
+                    }
                     declared.push(lid)
                     bs.active_locals.push(lid)
                     let loc = hir.locals.index_get(hir_i64(lid))
@@ -746,6 +888,14 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             defer before_loop.destroy()
             let prev_div = bs.diverged
             bs.diverged = false
+            let saved_al_depth = bs.arena_loop_mem_depth
+            let saved_al_alloc = bs.arena_loop_has_alloc
+            let saved_al_guard = bs.arena_loop_has_guard
+            if bs.mem_with_depth > 0 {
+                bs.arena_loop_mem_depth = bs.mem_with_depth
+                bs.arena_loop_has_alloc = false
+                bs.arena_loop_has_guard = false
+            }
             bs.loop_depth += 1
             bs = borrow_check_block(hir, bs, st.data1)
             let body_div = bs.diverged
@@ -768,6 +918,16 @@ fn borrow_check_block(hir: TypedHir, mut bs: BorrowState, block_id: u32) -> Borr
             }
             bs.loop_depth -= 1
             bs.diverged = prev_div
+            let cur_al_depth = bs.arena_loop_mem_depth
+            let cur_al_alloc = bs.arena_loop_has_alloc
+            let cur_al_guard = bs.arena_loop_has_guard
+            bs.arena_loop_mem_depth = saved_al_depth
+            bs.arena_loop_has_alloc = saved_al_alloc
+            bs.arena_loop_has_guard = saved_al_guard
+            if cur_al_depth > 0 && cur_al_alloc && !cur_al_guard && !bs.allow_arena_growth {
+                hir.diags.warn("W0952", st.span,
+                    "loop inside `with (mem: ...)` allocates into the enclosing arena without resetting or scoping per iteration; help: wrap each iteration in a short-lived ScopeArena.scoped(...) or call scratch.step(...) / arena.reset() per iteration")
+            }
         } else if st.kind == HIR_STMT_DEFER || st.kind == HIR_STMT_ERRDEFER {
             block_defers.push(st.data0)
         }
@@ -809,6 +969,8 @@ pub fn hir_run_borrow_pass(hir: TypedHir) -> TypedHir {
         let mut body = hir.bodies.index_get(bi)
         let drop_start = hir_u32(hir.drops.len())
         let mut bs = BorrowState.new(hir, body)
+        bs.allow_arena_growth = body.allow_arena_growth
+        bs.allow_unbounded_arena = body.allow_unbounded_arena
 
         bs = borrow_check_block(hir, bs, body.root_block)
 
@@ -887,6 +1049,37 @@ pub fn lower_ast_with_tokens_to_hir_with_templates(asts: DomainVec[AstArena], st
     ctx.destroy()
     hir = hir_run_borrow_pass(hir)
     return hir
+}
+
+pub fn hir_validate_unsafe_policy(hir: TypedHir, explicit: bool, allow_ffi: bool, allow_mem: bool) -> void {
+    if !explicit { return }
+    let mut i: i64 = 0
+    while i < hir.exprs.len() {
+        let e = hir.exprs.index_get(i)
+        if e.kind == HIR_EXPR_UNSAFE {
+            let ukind = e.data1
+            if !allow_ffi && !allow_mem {
+                hir.diags.error("E0980", e.span, "unsafe block is disallowed by mod.kova allow_unsafe policy")
+            } else if allow_ffi && !allow_mem {
+                if ukind == HIR_UNSAFE_MEM || ukind == HIR_UNSAFE_UNQUALIFIED {
+                    hir.diags.error("E0981", e.span,
+                        "unsafe(mem) is disallowed by mod.kova allow_unsafe: [\"ffi\"]; use Top-Down Managers (ScopeArena, ObjectPool, LocalHandle/SharedHandle, EpochDomain, PinnedBuffer) instead")
+                }
+            } else if !allow_ffi && allow_mem {
+                if ukind == HIR_UNSAFE_FFI {
+                    hir.diags.error("E0982", e.span,
+                        "unsafe(ffi) is disallowed by mod.kova allow_unsafe: [\"mem\"]; add \"ffi\" to mod.kova allow_unsafe to permit FFI blocks")
+                } else if ukind == HIR_UNSAFE_UNQUALIFIED {
+                    hir.diags.warn("W0950", e.span,
+                        "bare `unsafe` block in a package with explicit `allow_unsafe`; specify `unsafe(ffi)` or `unsafe(mem)`")
+                }
+            } else if ukind == HIR_UNSAFE_UNQUALIFIED {
+                hir.diags.warn("W0950", e.span,
+                    "bare `unsafe` block in a package with explicit `allow_unsafe`; specify `unsafe(ffi)` or `unsafe(mem)`")
+            }
+        }
+        i += 1
+    }
 }
 
 pub fn lower_ast_to_hir(asts: DomainVec[AstArena], exports: PkgExports, target: HirTargetLayout) -> TypedHir {

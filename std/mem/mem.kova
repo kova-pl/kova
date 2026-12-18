@@ -16,6 +16,8 @@ type ArenaWord = i64
 extern "C" fn keel_mem_current() -> usize
 extern "C" fn keel_arena_create(budget: i64) -> ArenaWord
 @no_suspend
+extern "C" fn keel_arena_set_label(arena: ArenaWord, label: String) -> void
+@no_suspend
 extern "C" fn keel_arena_destroy(arena: ArenaWord) -> void
 extern "C" fn keel_arena_used(arena: ArenaWord) -> i64
 extern "C" fn keel_arena_live(arena: ArenaWord) -> i64
@@ -36,11 +38,13 @@ fn mem_state_load(address: i64) -> i64 {
 // State-plane allocation helpers shared by the other standard managers. The
 // C symbols themselves may only be declared once per program, so packages that
 // need control-plane storage import these instead of redeclaring malloc/free.
+@no_suspend
 @internal
 pub fn __alloc_state(bytes: i64) -> i64 {
     return unsafe { malloc(bytes) }
 }
 
+@no_suspend
 @internal
 pub fn __free_state(address: i64) -> void {
     unsafe { free(address) }
@@ -51,6 +55,7 @@ pub fn __free_state(address: i64) -> void {
 // so the ergonomic lifetime is "borrow, then `defer arena.destroy()`". Making
 // the handle linear would force `with (mem: move arena)` and invalidate those
 // borrows, so callers own the destroy obligation instead.
+@lang("arena_mgr")
 pub struct ArenaMgr {
     handle: ArenaWord,
 }
@@ -97,6 +102,12 @@ impl ArenaMgr {
         return ArenaMgr { handle: unsafe { keel_arena_create(budget_bytes(budget)) } }
     }
 
+    pub fn named(budget: ByteSize, label: String) -> ArenaMgr {
+        let handle = unsafe { keel_arena_create(budget_bytes(budget)) }
+        unsafe { keel_arena_set_label(handle, label) }
+        return ArenaMgr { handle: handle }
+    }
+
     @doc(hidden)
     pub fn create(budget: ByteSize) -> ArenaMgr { return ArenaMgr.new(budget) }
 
@@ -129,6 +140,11 @@ impl ArenaMgr {
 @no_alloc
 @no_suspend
 pub fn __arena_handle(mgr: ArenaMgr) -> i64 { return mgr.handle }
+
+@internal
+@no_alloc
+@no_suspend
+pub fn __arena_from_handle(handle: i64) -> ArenaMgr { return ArenaMgr { handle: handle } }
 
 // Borrows the current arena for lexical code that joins all its workers.
 @internal
@@ -312,7 +328,7 @@ impl[Root] MutIsland[Root] {
 
     /// The caller owns the manager on both success and failure.
     pub fn try_create_with_mgr[Mgr: IslandManager](mgr: Mgr, value: Root) -> Result[MutIsland[Root], IslandCreateErr] {
-        let budget = try checked_island_budget(mgr.island_budget())
+        let budget = checked_island_budget(mgr.island_budget())?
         return MutIsland[Root].try_create_with_budget(budget, value)
     }
 

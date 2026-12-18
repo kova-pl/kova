@@ -1,0 +1,403 @@
+//! Ergonomic zoned date-time, time spans, RFC 3339 parsing/formatting, and
+//! IANA/DST time zone conversions layered over `std.time.civil` and
+//! `std.time.tzdb`.
+
+package std.time
+
+import std.internal.rt
+import std.time.civil.{
+    CivilDate,
+    CivilDateTime,
+    CivilTime,
+    CivilTimeErr,
+    OffsetDateTime,
+    Rfc3339Text,
+    Timestamp,
+    UtcOffset,
+}
+import std.time.tzdb.{LocalResolution, Tzdb, TzdbErr}
+
+const ZONED_NANOS_PER_SEC: i64 = 1000000000
+const ZONED_SECS_PER_MINUTE: i64 = 60
+const ZONED_SECS_PER_HOUR: i64 = 3600
+const ZONED_SECS_PER_DAY: i64 = 86400
+
+pub enum ZonedErr {
+    UnknownZone,
+    InvalidSyntax,
+    InvalidDate,
+    InvalidTime,
+    InvalidOffset,
+    UnknownOffset,
+    OutOfRange,
+    Overflow,
+    InvalidZoneData,
+}
+
+fn zoned_err_from_civil(err: CivilTimeErr) -> ZonedErr {
+    return match err {
+        CivilTimeErr.Overflow => ZonedErr.Overflow,
+        CivilTimeErr.InvalidSyntax => ZonedErr.InvalidSyntax,
+        CivilTimeErr.InvalidDate => ZonedErr.InvalidDate,
+        CivilTimeErr.InvalidTime => ZonedErr.InvalidTime,
+        CivilTimeErr.InvalidOffset => ZonedErr.InvalidOffset,
+        CivilTimeErr.UnknownOffset => ZonedErr.UnknownOffset,
+        CivilTimeErr.UtcOutOfRange => ZonedErr.OutOfRange,
+    }
+}
+
+fn zoned_err_from_tzdb(err: TzdbErr) -> ZonedErr {
+    return match err {
+        TzdbErr.UnknownZone => ZonedErr.UnknownZone,
+        TzdbErr.InvalidCivilTime => ZonedErr.InvalidDate,
+        TzdbErr.TimeOverflow => ZonedErr.Overflow,
+        _ => ZonedErr.InvalidZoneData,
+    }
+}
+
+@no_alloc
+@no_suspend
+fn zoned_div_floor(value: i64, divisor: i64) -> i64 {
+    let q = value / divisor
+    return if value % divisor < 0 { q - 1 } else { q }
+}
+
+@no_alloc
+@no_suspend
+fn zoned_pos_rem(value: i64, divisor: i64) -> i64 {
+    let r = value % divisor
+    return if r < 0 { r + divisor } else { r }
+}
+
+fn zoned_string_from_rfc3339(text: Rfc3339Text) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    if buffer == 0 {
+        return ""
+    }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut i = 0
+    while i < text.len {
+        unsafe { keel_buf_push_byte(buffer, builtin.to[i64](text.bytes[i])) }
+        i += 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn format_fixed_offset_zone(offset: UtcOffset) -> String {
+    let secs = builtin.to[i64](offset.as_secs())
+    if secs == 0 {
+        return "UTC"
+    }
+    let negative = secs < 0
+    let mag = if negative { -secs } else { secs }
+    let hours = mag / 3600
+    let mins = (mag % 3600) / 60
+    let rem_secs = mag % 60
+    let buffer = unsafe { keel_buf_new() }
+    if buffer == 0 {
+        return ""
+    }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_byte(buffer, if negative { 45 } else { 43 }) }
+    unsafe { keel_buf_push_byte(buffer, 48 + (hours / 10) % 10) }
+    unsafe { keel_buf_push_byte(buffer, 48 + hours % 10) }
+    unsafe { keel_buf_push_byte(buffer, 58) }
+    unsafe { keel_buf_push_byte(buffer, 48 + (mins / 10) % 10) }
+    unsafe { keel_buf_push_byte(buffer, 48 + mins % 10) }
+    if rem_secs != 0 {
+        unsafe { keel_buf_push_byte(buffer, 58) }
+        unsafe { keel_buf_push_byte(buffer, 48 + (rem_secs / 10) % 10) }
+        unsafe { keel_buf_push_byte(buffer, 48 + rem_secs % 10) }
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn shift_timestamp(ts: Timestamp, delta_secs: i64, delta_nanos: i64) -> Result[Timestamp, ZonedErr] {
+    let frac = builtin.to[i64](ts.subsec_ns()) + delta_nanos
+    let carry = zoned_div_floor(frac, ZONED_NANOS_PER_SEC)
+    let subsec = zoned_pos_rem(frac, ZONED_NANOS_PER_SEC)
+    let Some(total_delta) = delta_secs.checked_add(carry) else { return Err(ZonedErr.Overflow) }
+    let Some(new_epoch_s) = ts.epoch_s().checked_add(total_delta) else { return Err(ZonedErr.Overflow) }
+    let ts_out = Timestamp.from_parts(new_epoch_s, builtin.truncate[i32](subsec)) catch err {
+        return Err(zoned_err_from_civil(err))
+    }
+    return Ok(ts_out)
+}
+
+pub struct TimeSpan {
+    pub days: i64,
+    pub hours: i64,
+    pub minutes: i64,
+    pub seconds: i64,
+    pub nanos: i32,
+}
+
+impl TimeSpan {
+    @no_alloc
+    @no_suspend
+    pub fn zero() -> TimeSpan {
+        return TimeSpan { days: 0, hours: 0, minutes: 0, seconds: 0, nanos: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn new(days: i64, hours: i64, minutes: i64, seconds: i64, nanos: i32) -> TimeSpan {
+        return TimeSpan {
+            days: days,
+            hours: hours,
+            minutes: minutes,
+            seconds: seconds,
+            nanos: nanos,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn days(n: i64) -> TimeSpan {
+        return TimeSpan { days: n, hours: 0, minutes: 0, seconds: 0, nanos: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn hours(n: i64) -> TimeSpan {
+        return TimeSpan { days: 0, hours: n, minutes: 0, seconds: 0, nanos: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn minutes(n: i64) -> TimeSpan {
+        return TimeSpan { days: 0, hours: 0, minutes: n, seconds: 0, nanos: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn seconds(n: i64) -> TimeSpan {
+        return TimeSpan { days: 0, hours: 0, minutes: 0, seconds: n, nanos: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn nanos(n: i32) -> TimeSpan {
+        return TimeSpan { days: 0, hours: 0, minutes: 0, seconds: 0, nanos: n }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn negate(self) -> TimeSpan {
+        return TimeSpan {
+            days: -self.days,
+            hours: -self.hours,
+            minutes: -self.minutes,
+            seconds: -self.seconds,
+            nanos: -self.nanos,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn total_seconds(self) -> i64 {
+        return self.days * ZONED_SECS_PER_DAY +
+            self.hours * ZONED_SECS_PER_HOUR +
+            self.minutes * ZONED_SECS_PER_MINUTE +
+            self.seconds +
+            (builtin.to[i64](self.nanos) / ZONED_NANOS_PER_SEC)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn checked_total_seconds(self) -> Result[i64, ZonedErr] {
+        let Some(d) = self.days.checked_mul(ZONED_SECS_PER_DAY) else { return Err(ZonedErr.Overflow) }
+        let Some(h) = self.hours.checked_mul(ZONED_SECS_PER_HOUR) else { return Err(ZonedErr.Overflow) }
+        let Some(m) = self.minutes.checked_mul(ZONED_SECS_PER_MINUTE) else { return Err(ZonedErr.Overflow) }
+        let Some(s1) = d.checked_add(h) else { return Err(ZonedErr.Overflow) }
+        let Some(s2) = s1.checked_add(m) else { return Err(ZonedErr.Overflow) }
+        let Some(s3) = s2.checked_add(self.seconds) else { return Err(ZonedErr.Overflow) }
+        let Some(s4) = s3.checked_add(builtin.to[i64](self.nanos) / ZONED_NANOS_PER_SEC) else { return Err(ZonedErr.Overflow) }
+        return Ok(s4)
+    }
+}
+
+pub struct ZonedDateTime {
+    pub timestamp: Timestamp,
+    pub civil: CivilDateTime,
+    pub offset: UtcOffset,
+    pub zone_name: String,
+}
+
+impl ZonedDateTime {
+    pub fn from_offset(ts: Timestamp, offset: UtcOffset, zone_name: String) -> Result[ZonedDateTime, ZonedErr] {
+        let odt = OffsetDateTime.from_timestamp(ts, offset) catch err {
+            return Err(zoned_err_from_civil(err))
+        }
+        return Ok(ZonedDateTime {
+            timestamp: ts,
+            civil: odt.civil(),
+            offset: offset,
+            zone_name: zone_name,
+        })
+    }
+
+    pub fn from_timestamp(ts: Timestamp, mut db: Tzdb, zone: String) -> Result[ZonedDateTime, ZonedErr] {
+        let info = db.offset_at(zone, ts) catch err {
+            return Err(zoned_err_from_tzdb(err))
+        }
+        if info.utc_offset <= -ZONED_SECS_PER_DAY || info.utc_offset >= ZONED_SECS_PER_DAY {
+            return Err(ZonedErr.InvalidOffset)
+        }
+        let offset = UtcOffset.from_secs(builtin.truncate[i32](info.utc_offset)) catch err {
+            return Err(zoned_err_from_civil(err))
+        }
+        let canonical = db.canonical_zone(zone) ?? zone
+        return ZonedDateTime.from_offset(ts, offset, canonical)
+    }
+
+    pub fn utc(ts: Timestamp) -> ZonedDateTime {
+        let offset = UtcOffset.utc()
+        let odt = OffsetDateTime.from_timestamp(ts, offset) catch {
+            let fallback_date = CivilDate.new(1970, 1, 1) catch {
+                return ZonedDateTime {
+                    timestamp: Timestamp.from_secs(0),
+                    civil: CivilDateTime {
+                        date: CivilDate.new(1970, 1, 1) catch {
+                            return ZonedDateTime.utc(Timestamp.from_secs(0))
+                        },
+                        time: CivilTime.new(0, 0, 0, 0) catch {
+                            return ZonedDateTime.utc(Timestamp.from_secs(0))
+                        },
+                    },
+                    offset: offset,
+                    zone_name: "UTC",
+                }
+            }
+            let fallback_time = CivilTime.new(0, 0, 0, 0) catch {
+                return ZonedDateTime.utc(Timestamp.from_secs(0))
+            }
+            return ZonedDateTime {
+                timestamp: ts,
+                civil: CivilDateTime { date: fallback_date, time: fallback_time },
+                offset: offset,
+                zone_name: "UTC",
+            }
+        }
+        return ZonedDateTime {
+            timestamp: ts,
+            civil: odt.civil(),
+            offset: offset,
+            zone_name: "UTC",
+        }
+    }
+
+    pub fn parse_rfc3339(s: String) -> Result[ZonedDateTime, ZonedErr] {
+        let odt = OffsetDateTime.parse_rfc3339(s) catch err {
+            return Err(zoned_err_from_civil(err))
+        }
+        let ts = odt.to_timestamp() catch err {
+            return Err(zoned_err_from_civil(err))
+        }
+        let offset = odt.offset()
+        let zone_name = format_fixed_offset_zone(offset)
+        return Ok(ZonedDateTime {
+            timestamp: ts,
+            civil: odt.civil(),
+            offset: offset,
+            zone_name: zone_name,
+        })
+    }
+
+    pub fn try_format_rfc3339(self) -> Result[String, ZonedErr] {
+        let odt = OffsetDateTime.new(self.civil, self.offset)
+        let text = odt.format_rfc3339() catch err {
+            return Err(zoned_err_from_civil(err))
+        }
+        return Ok(zoned_string_from_rfc3339(text))
+    }
+
+    pub fn format_rfc3339(self) -> String {
+        return self.try_format_rfc3339() catch { "" }
+    }
+
+    pub fn in_timezone(self, mut db: Tzdb, zone: String) -> Result[ZonedDateTime, ZonedErr] {
+        return ZonedDateTime.from_timestamp(self.timestamp, mut db, zone)
+    }
+
+    pub fn checked_add_seconds(self, secs: i64) -> Result[ZonedDateTime, ZonedErr] {
+        let new_ts = shift_timestamp(self.timestamp, secs, 0)?
+        return ZonedDateTime.from_offset(new_ts, self.offset, self.zone_name)
+    }
+
+    pub fn checked_add_span(self, span: TimeSpan) -> Result[ZonedDateTime, ZonedErr] {
+        let whole_secs = span.checked_total_seconds()?
+        let rem_nanos = builtin.to[i64](span.nanos) % ZONED_NANOS_PER_SEC
+        let new_ts = shift_timestamp(self.timestamp, whole_secs, rem_nanos)?
+        return ZonedDateTime.from_offset(new_ts, self.offset, self.zone_name)
+    }
+
+    pub fn add_span(self, span: TimeSpan) -> ZonedDateTime {
+        return self.checked_add_span(span) catch { self }
+    }
+
+    pub fn add_span_in_tz(self, span: TimeSpan, mut db: Tzdb) -> Result[ZonedDateTime, ZonedErr] {
+        let whole_secs = span.checked_total_seconds()?
+        let rem_nanos = builtin.to[i64](span.nanos) % ZONED_NANOS_PER_SEC
+        let new_ts = shift_timestamp(self.timestamp, whole_secs, rem_nanos)?
+        return ZonedDateTime.from_timestamp(new_ts, mut db, self.zone_name)
+    }
+
+    @no_alloc
+    pub fn diff_seconds(self, other: ZonedDateTime) -> i64 {
+        let mut secs = self.timestamp.epoch_s() - other.timestamp.epoch_s()
+        let nanos = builtin.to[i64](self.timestamp.subsec_ns()) - builtin.to[i64](other.timestamp.subsec_ns())
+        if secs > 0 && nanos < 0 {
+            secs -= 1
+        } else if secs < 0 && nanos > 0 {
+            secs += 1
+        }
+        return secs
+    }
+
+    pub fn start_of_day(self) -> ZonedDateTime {
+        let midnight_time = CivilTime.new(0, 0, 0, 0) catch { return self }
+        let midnight_civil = CivilDateTime { date: self.civil.date, time: midnight_time }
+        let odt = OffsetDateTime.new(midnight_civil, self.offset)
+        let ts = odt.to_unix_timestamp() catch { return self }
+        return ZonedDateTime {
+            timestamp: ts,
+            civil: midnight_civil,
+            offset: self.offset,
+            zone_name: self.zone_name,
+        }
+    }
+
+    pub fn start_of_day_in_tz(self, mut db: Tzdb) -> Result[ZonedDateTime, ZonedErr] {
+        let midnight_time = CivilTime.new(0, 0, 0, 0) catch err {
+            return Err(zoned_err_from_civil(err))
+        }
+        let midnight_civil = CivilDateTime { date: self.civil.date, time: midnight_time }
+        let resolved = db.resolve_local(self.zone_name, midnight_civil) catch err {
+            return Err(zoned_err_from_tzdb(err))
+        }
+        let target_unix = match resolved {
+            LocalResolution.Unique(r) => r.unix_secs,
+            LocalResolution.Fold(f) => f.earlier.unix_secs,
+            LocalResolution.Gap(g) => g.transition_unix_secs,
+        }
+        return ZonedDateTime.from_timestamp(Timestamp.from_secs(target_unix), mut db, self.zone_name)
+    }
+
+    @no_alloc
+    pub fn year(self) -> i32 { return self.civil.date.year() }
+    @no_alloc
+    pub fn month(self) -> u8 { return self.civil.date.month() }
+    @no_alloc
+    pub fn day(self) -> u8 { return self.civil.date.day() }
+    @no_alloc
+    pub fn hour(self) -> u8 { return self.civil.time.hour() }
+    @no_alloc
+    pub fn minute(self) -> u8 { return self.civil.time.minute() }
+    @no_alloc
+    pub fn second(self) -> u8 { return self.civil.time.second() }
+    @no_alloc
+    pub fn nanosecond(self) -> u32 { return self.civil.time.nanosecond() }
+    @no_alloc
+    pub fn offset_seconds(self) -> i32 { return self.offset.as_secs() }
+}

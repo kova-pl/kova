@@ -336,7 +336,7 @@ impl QueuedStreamSink {
     pub fn drain_one(self) -> Result[bool, LogSinkErr] {
         let Some(move frame) = self.take() else { return Ok(false) }
         defer frame.drop()
-        try self.writer(frame as Bytes)
+        self.writer(frame as Bytes)?
         return Ok(true)
     }
 
@@ -457,9 +457,9 @@ impl LogSink for QueuedStreamSink {
     fn delivery(self) -> LogDelivery { return LogDelivery.Queued(self) }
 
     pub fn write(self, frame: Bytes) -> Result[void, LogSinkErr] {
-        let slot = try self.try_reserve()
+        let slot = self.try_reserve()?
         defer slot.release()
-        try slot.write(frame as Bytes)
+        slot.write(frame as Bytes)?
         return slot.commit()
     }
 }
@@ -492,7 +492,7 @@ impl FrameBuffer {
 }
 
 fn push_text(mut buffer: FrameBuffer, text: String) -> Result[void, LogErr] {
-    try buffer.require(byte_len(text))
+    buffer.require(byte_len(text))?
     return match buffer.bytes.append_str(text) {
         Ok(_) => Ok(void),
         Err(_) => Err(LogErr.OutOfMemory),
@@ -500,7 +500,7 @@ fn push_text(mut buffer: FrameBuffer, text: String) -> Result[void, LogErr] {
 }
 
 fn push_byte(mut buffer: FrameBuffer, value: u8) -> Result[void, LogErr] {
-    try buffer.require(1)
+    buffer.require(1)?
     return match buffer.bytes.push_byte(value) {
         Ok(_) => Ok(void),
         Err(_) => Err(LogErr.OutOfMemory),
@@ -508,7 +508,7 @@ fn push_byte(mut buffer: FrameBuffer, value: u8) -> Result[void, LogErr] {
 }
 
 fn push_payload_bytes(mut buffer: FrameBuffer, payload: []u8) -> Result[void, LogErr] {
-    try buffer.require(payload.len())
+    buffer.require(payload.len())?
     return match buffer.bytes.append_bytes(payload) {
         Ok(_) => Ok(void),
         Err(_) => Err(LogErr.OutOfMemory),
@@ -523,7 +523,7 @@ enum LogFormat {
 }
 
 fn write_layout(mut record: LogRecord, sink: dyn LogSink, format: LogFormat) -> Result[void, LogErr] {
-    let mut buffer = try FrameBuffer.new(256, record.frame_budget())
+    let mut buffer = FrameBuffer.new(256, record.frame_budget())?
     defer buffer.bytes.drop()
     let encoded = match format {
         LogFormat.Json => write_json_record(mut buffer, mut record),
@@ -539,25 +539,25 @@ fn write_layout(mut record: LogRecord, sink: dyn LogSink, format: LogFormat) -> 
 }
 
 fn write_json_string(mut buffer: FrameBuffer, text: String) -> Result[void, LogErr] {
-    try push_byte(mut buffer, builtin.truncate[u8](34))
+    push_byte(mut buffer, builtin.truncate[u8](34))?
     let size = byte_len(text)
-    try buffer.require(size)
+    buffer.require(size)?
     let valid_utf8 = is_valid_utf8(text)
     let mut index = 0
     while index < size {
         let byte = byte_at(text, index)
         if byte == 34 || byte == 92 {
-            try push_byte(mut buffer, builtin.truncate[u8](92))
-            try push_byte(mut buffer, builtin.truncate[u8](byte))
+            push_byte(mut buffer, builtin.truncate[u8](92))?
+            push_byte(mut buffer, builtin.truncate[u8](byte))?
         } else if byte < 32 || (!valid_utf8 && byte >= 128) {
-            try push_text(mut buffer, "\\u00")
-            try write_hex_byte(mut buffer, byte)
+            push_text(mut buffer, "\\u00")?
+            write_hex_byte(mut buffer, byte)?
         } else {
-            try push_byte(mut buffer, builtin.truncate[u8](byte))
+            push_byte(mut buffer, builtin.truncate[u8](byte))?
         }
         index += 1
     }
-    try push_byte(mut buffer, builtin.truncate[u8](34))
+    push_byte(mut buffer, builtin.truncate[u8](34))?
     return Ok(void)
 }
 
@@ -569,14 +569,14 @@ fn hex_digit(byte: i64) -> u8 {
 }
 
 fn write_hex_byte(mut buffer: FrameBuffer, byte: i64) -> Result[void, LogErr] {
-    try push_byte(mut buffer, hex_digit((byte >> 4) & 15))
-    try push_byte(mut buffer, hex_digit(byte & 15))
+    push_byte(mut buffer, hex_digit((byte >> 4) & 15))?
+    push_byte(mut buffer, hex_digit(byte & 15))?
     return Ok(void)
 }
 
 fn write_escaped_byte(mut buffer: FrameBuffer, byte: i64) -> Result[void, LogErr] {
-    try push_text(mut buffer, "\\x")
-    try write_hex_byte(mut buffer, byte)
+    push_text(mut buffer, "\\x")?
+    write_hex_byte(mut buffer, byte)?
     return Ok(void)
 }
 
@@ -605,9 +605,9 @@ fn unicode_control_width(text: String, index: i64) -> i64 {
 }
 
 fn write_quoted_text(mut buffer: FrameBuffer, text: String) -> Result[void, LogErr] {
-    try push_byte(mut buffer, builtin.truncate[u8](34))
+    push_byte(mut buffer, builtin.truncate[u8](34))?
     let size = byte_len(text)
-    try buffer.require(size)
+    buffer.require(size)?
     let valid_utf8 = is_valid_utf8(text)
     let mut index = 0
     while index < size {
@@ -616,30 +616,30 @@ fn write_quoted_text(mut buffer: FrameBuffer, text: String) -> Result[void, LogE
         if control_width > 0 {
             let mut offset = 0
             while offset < control_width {
-                try write_escaped_byte(mut buffer, byte_at(text, index + offset))
+                write_escaped_byte(mut buffer, byte_at(text, index + offset))?
                 offset += 1
             }
             index += control_width
         } else {
             if byte == 34 {
-                try push_text(mut buffer, "\\\"")
+                push_text(mut buffer, "\\\"")?
             } else if byte == 92 {
-                try push_text(mut buffer, "\\\\")
+                push_text(mut buffer, "\\\\")?
             } else if byte == 10 {
-                try push_text(mut buffer, "\\n")
+                push_text(mut buffer, "\\n")?
             } else if byte == 13 {
-                try push_text(mut buffer, "\\r")
+                push_text(mut buffer, "\\r")?
             } else if byte == 9 {
-                try push_text(mut buffer, "\\t")
+                push_text(mut buffer, "\\t")?
             } else if byte < 32 || byte == 127 || (!valid_utf8 && byte >= 128) {
-                try write_escaped_byte(mut buffer, byte)
+                write_escaped_byte(mut buffer, byte)?
             } else {
-                try push_byte(mut buffer, builtin.truncate[u8](byte))
+                push_byte(mut buffer, builtin.truncate[u8](byte))?
             }
             index += 1
         }
     }
-    try push_byte(mut buffer, builtin.truncate[u8](34))
+    push_byte(mut buffer, builtin.truncate[u8](34))?
     return Ok(void)
 }
 
@@ -673,7 +673,7 @@ fn needs_quoted_token(text: String) -> bool {
 }
 
 fn write_human_token(mut buffer: FrameBuffer, text: String) -> Result[void, LogErr] {
-    try buffer.require(byte_len(text))
+    buffer.require(byte_len(text))?
     if needs_quoted_token(text) {
         return write_quoted_text(mut buffer, text)
     }
@@ -698,27 +698,27 @@ fn is_valid_logfmt_key(key: String) -> bool {
 }
 
 fn write_json_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
-    try push_text(mut buffer, "{\"level\":")
-    try write_json_string(mut buffer, level_name(record.level))
-    try push_text(mut buffer, ",\"target\":")
-    try write_json_string(mut buffer, record.target)
-    try push_text(mut buffer, ",\"callsite_id\":")
-    try push_text(mut buffer, fmt_u64(builtin.to[u64](record.callsite_id)))
-    try push_text(mut buffer, ",\"msg\":")
-    try write_json_string(mut buffer, record.message)
-    try push_text(mut buffer, ",\"fields\":{")
+    push_text(mut buffer, "{\"level\":")?
+    write_json_string(mut buffer, level_name(record.level))?
+    push_text(mut buffer, ",\"target\":")?
+    write_json_string(mut buffer, record.target)?
+    push_text(mut buffer, ",\"callsite_id\":")?
+    push_text(mut buffer, fmt_u64(builtin.to[u64](record.callsite_id)))?
+    push_text(mut buffer, ",\"msg\":")?
+    write_json_string(mut buffer, record.message)?
+    push_text(mut buffer, ",\"fields\":{")?
     let mut index = 0
     while index < record.field_count() {
         let Some(entry) = record.field_at(index) else { break }
         if index != 0 {
-            try push_byte(mut buffer, builtin.truncate[u8](44))
+            push_byte(mut buffer, builtin.truncate[u8](44))?
         }
-        try write_json_string(mut buffer, entry.key)
-        try push_byte(mut buffer, builtin.truncate[u8](58))
-        try write_json_value(mut buffer, entry.value)
+        write_json_string(mut buffer, entry.key)?
+        push_byte(mut buffer, builtin.truncate[u8](58))?
+        write_json_value(mut buffer, entry.value)?
         index += 1
     }
-    try push_text(mut buffer, "}}\n")
+    push_text(mut buffer, "}}\n")?
     return Ok(void)
 }
 
@@ -732,47 +732,47 @@ fn level_upper(level: LogLevel) -> String {
 }
 
 fn write_human_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
-    try push_text(mut buffer, level_upper(record.level))
-    try push_byte(mut buffer, builtin.truncate[u8](32))
-    try write_human_token(mut buffer, record.target)
-    try push_byte(mut buffer, builtin.truncate[u8](35))
-    try push_text(mut buffer, fmt_u64(builtin.to[u64](record.callsite_id)))
-    try push_text(mut buffer, " msg=")
-    try write_quoted_text(mut buffer, record.message)
+    push_text(mut buffer, level_upper(record.level))?
+    push_byte(mut buffer, builtin.truncate[u8](32))?
+    write_human_token(mut buffer, record.target)?
+    push_byte(mut buffer, builtin.truncate[u8](35))?
+    push_text(mut buffer, fmt_u64(builtin.to[u64](record.callsite_id)))?
+    push_text(mut buffer, " msg=")?
+    write_quoted_text(mut buffer, record.message)?
     let mut index = 0
     while index < record.field_count() {
         let Some(entry) = record.field_at(index) else { break }
-        try push_byte(mut buffer, builtin.truncate[u8](32))
-        try write_human_token(mut buffer, entry.key)
-        try push_byte(mut buffer, builtin.truncate[u8](61))
-        try write_logfmt_value(mut buffer, entry.value)
+        push_byte(mut buffer, builtin.truncate[u8](32))?
+        write_human_token(mut buffer, entry.key)?
+        push_byte(mut buffer, builtin.truncate[u8](61))?
+        write_logfmt_value(mut buffer, entry.value)?
         index += 1
     }
-    try push_byte(mut buffer, builtin.truncate[u8](10))
+    push_byte(mut buffer, builtin.truncate[u8](10))?
     return Ok(void)
 }
 
 fn write_logfmt_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
-    try push_text(mut buffer, "level=")
-    try push_text(mut buffer, level_name(record.level))
-    try push_text(mut buffer, " target=")
-    try write_quoted_text(mut buffer, record.target)
-    try push_text(mut buffer, " callsite=")
-    try push_text(mut buffer, fmt_u64(builtin.to[u64](record.callsite_id)))
-    try push_text(mut buffer, " msg=")
-    try write_quoted_text(mut buffer, record.message)
+    push_text(mut buffer, "level=")?
+    push_text(mut buffer, level_name(record.level))?
+    push_text(mut buffer, " target=")?
+    write_quoted_text(mut buffer, record.target)?
+    push_text(mut buffer, " callsite=")?
+    push_text(mut buffer, fmt_u64(builtin.to[u64](record.callsite_id)))?
+    push_text(mut buffer, " msg=")?
+    write_quoted_text(mut buffer, record.message)?
     let mut index = 0
     while index < record.field_count() {
         let Some(entry) = record.field_at(index) else { return Err(LogErr.InvalidFieldKey) }
-        try buffer.require(byte_len(entry.key))
+        buffer.require(byte_len(entry.key))?
         if !is_valid_logfmt_key(entry.key) { return Err(LogErr.InvalidFieldKey) }
-        try push_byte(mut buffer, builtin.truncate[u8](32))
-        try push_text(mut buffer, entry.key)
-        try push_byte(mut buffer, builtin.truncate[u8](61))
-        try write_logfmt_value(mut buffer, entry.value)
+        push_byte(mut buffer, builtin.truncate[u8](32))?
+        push_text(mut buffer, entry.key)?
+        push_byte(mut buffer, builtin.truncate[u8](61))?
+        write_logfmt_value(mut buffer, entry.value)?
         index += 1
     }
-    try push_byte(mut buffer, builtin.truncate[u8](10))
+    push_byte(mut buffer, builtin.truncate[u8](10))?
     return Ok(void)
 }
 
@@ -784,29 +784,29 @@ fn write_logfmt_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result
 // key (length-prefixed u32), tag (u8), value.
 // Value tags: 1 = text (length-prefixed u32), 2 = i64, 3 = bool (u8).
 fn push_u16_le(mut buffer: FrameBuffer, value: u16) -> Result[void, LogErr] {
-    try push_byte(mut buffer, builtin.truncate[u8](value & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((value >> 8) & 255))
+    push_byte(mut buffer, builtin.truncate[u8](value & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((value >> 8) & 255))?
     return Ok(void)
 }
 
 fn push_u32_le(mut buffer: FrameBuffer, value: u32) -> Result[void, LogErr] {
-    try push_byte(mut buffer, builtin.truncate[u8](value & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((value >> 8) & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((value >> 16) & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((value >> 24) & 255))
+    push_byte(mut buffer, builtin.truncate[u8](value & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((value >> 8) & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((value >> 16) & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((value >> 24) & 255))?
     return Ok(void)
 }
 
 fn push_i64_le(mut buffer: FrameBuffer, value: i64) -> Result[void, LogErr] {
     let bits = builtin.bitcast[u64](value)
-    try push_byte(mut buffer, builtin.truncate[u8](bits & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((bits >> 8) & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((bits >> 16) & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((bits >> 24) & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((bits >> 32) & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((bits >> 40) & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((bits >> 48) & 255))
-    try push_byte(mut buffer, builtin.truncate[u8]((bits >> 56) & 255))
+    push_byte(mut buffer, builtin.truncate[u8](bits & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((bits >> 8) & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((bits >> 16) & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((bits >> 24) & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((bits >> 32) & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((bits >> 40) & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((bits >> 48) & 255))?
+    push_byte(mut buffer, builtin.truncate[u8]((bits >> 56) & 255))?
     return Ok(void)
 }
 
@@ -815,37 +815,37 @@ fn push_counted_text(mut buffer: FrameBuffer, text: String) -> Result[void, LogE
     if size > 4294967295 {
         return Err(LogErr.PayloadTooLarge)
     }
-    try push_u32_le(mut buffer, builtin.truncate[u32](size))
-    try push_text(mut buffer, text)
+    push_u32_le(mut buffer, builtin.truncate[u32](size))?
+    push_text(mut buffer, text)?
     return Ok(void)
 }
 
 fn write_binary_payload(mut payload: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
-    try push_byte(mut payload, builtin.truncate[u8](level_rank(record.level)))
-    try push_u32_le(mut payload, record.callsite_id)
-    try push_counted_text(mut payload, record.target)
-    try push_counted_text(mut payload, record.message)
+    push_byte(mut payload, builtin.truncate[u8](level_rank(record.level)))?
+    push_u32_le(mut payload, record.callsite_id)?
+    push_counted_text(mut payload, record.target)?
+    push_counted_text(mut payload, record.message)?
     let field_count = record.field_count()
     if field_count < 0 || field_count > 65535 {
         return Err(LogErr.PayloadTooLarge)
     }
-    try push_u16_le(mut payload, builtin.truncate[u16](field_count))
+    push_u16_le(mut payload, builtin.truncate[u16](field_count))?
     let mut index = 0
     while index < field_count {
         let Some(entry) = record.field_at(index) else { return Err(LogErr.PayloadTooLarge) }
-        try push_counted_text(mut payload, entry.key)
+        push_counted_text(mut payload, entry.key)?
         match entry.value {
             LogValue.Text(text) => {
-                try push_byte(mut payload, builtin.truncate[u8](1))
-                try push_counted_text(mut payload, text)
+                push_byte(mut payload, builtin.truncate[u8](1))?
+                push_counted_text(mut payload, text)?
             },
             LogValue.Int(number) => {
-                try push_byte(mut payload, builtin.truncate[u8](2))
-                try push_i64_le(mut payload, number)
+                push_byte(mut payload, builtin.truncate[u8](2))?
+                push_i64_le(mut payload, number)?
             },
             LogValue.Bool(flag) => {
-                try push_byte(mut payload, builtin.truncate[u8](3))
-                try push_byte(mut payload, if flag { builtin.truncate[u8](1) } else { builtin.truncate[u8](0) })
+                push_byte(mut payload, builtin.truncate[u8](3))?
+                push_byte(mut payload, if flag { builtin.truncate[u8](1) } else { builtin.truncate[u8](0) })?
             },
         }
         index += 1
@@ -854,23 +854,23 @@ fn write_binary_payload(mut payload: FrameBuffer, mut record: LogRecord) -> Resu
 }
 
 fn write_binary_record(mut buffer: FrameBuffer, mut record: LogRecord) -> Result[void, LogErr] {
-    try buffer.require(12)
-    let mut payload = try FrameBuffer.new(128, buffer.limit - 12)
+    buffer.require(12)?
+    let mut payload = FrameBuffer.new(128, buffer.limit - 12)?
     defer payload.bytes.drop()
-    try write_binary_payload(mut payload, mut record)
+    write_binary_payload(mut payload, mut record)?
     let payload_len = payload.bytes.len()
     if payload_len > 4294967295 {
         return Err(LogErr.PayloadTooLarge)
     }
-    try push_byte(mut buffer, builtin.truncate[u8](75))
-    try push_byte(mut buffer, builtin.truncate[u8](76))
-    try push_byte(mut buffer, builtin.truncate[u8](79))
-    try push_byte(mut buffer, builtin.truncate[u8](71))
-    try push_byte(mut buffer, builtin.truncate[u8](1))
-    try push_byte(mut buffer, builtin.truncate[u8](0))
-    try push_u16_le(mut buffer, builtin.truncate[u16](0))
-    try push_u32_le(mut buffer, builtin.truncate[u32](payload_len))
-    try push_payload_bytes(mut buffer, payload.as_slice())
+    push_byte(mut buffer, builtin.truncate[u8](75))?
+    push_byte(mut buffer, builtin.truncate[u8](76))?
+    push_byte(mut buffer, builtin.truncate[u8](79))?
+    push_byte(mut buffer, builtin.truncate[u8](71))?
+    push_byte(mut buffer, builtin.truncate[u8](1))?
+    push_byte(mut buffer, builtin.truncate[u8](0))?
+    push_u16_le(mut buffer, builtin.truncate[u16](0))?
+    push_u32_le(mut buffer, builtin.truncate[u32](payload_len))?
+    push_payload_bytes(mut buffer, payload.as_slice())?
     return Ok(void)
 }
 

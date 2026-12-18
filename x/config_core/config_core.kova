@@ -1,0 +1,907 @@
+//! Immutable layer snapshots and value provenance shared by configuration codecs.
+package x.config_core
+
+import std.json
+import std.meta
+import std.text.{parse_i64, replace_all, to_upper}
+import std.time.{Duration}
+
+pub struct SecretString {
+    value: String,
+}
+
+impl SecretString {
+    @pure
+    @no_alloc
+    pub fn create(value: String) -> SecretString {
+        return SecretString { value: value }
+    }
+
+    @pure
+    @no_alloc
+    pub fn display_redacted(self) -> String {
+        return "[REDACTED]"
+    }
+
+    @pure
+    @no_alloc
+    pub fn expose(self) -> String {
+        return self.value
+    }
+}
+
+pub enum ConfigValue {
+    Text(String),
+    Int(i64),
+    Bool(bool),
+    Null,
+    Secret(SecretString),
+    Json(String),
+}
+
+pub enum ConfigSource {
+    Default,
+    File,
+    Env,
+    Cli,
+}
+
+pub struct ConfigEntry {
+    pub value: ConfigValue,
+    pub source: ConfigSource,
+}
+
+// Layers are immutable snapshots. Length-prefixed rows keep keys and values
+// in one contiguous string and preserve the value semantics of set().
+pub struct ConfigLayer {
+    rows: String,
+}
+
+struct ConfigRow {
+    start: i64,
+    key: i64,
+    value: i64,
+    end: i64,
+    tag: i64,
+}
+
+@pure
+@no_alloc
+fn config_decimal(text: String, start: i64, end: i64) -> i64 {
+    let negative = start < end && text[start] == 45
+    let mut i = if negative { start + 1 } else { start }
+    let mut value = 0
+    while i < end {
+        value = value * 10 - (builtin.to[i64](text[i]) - 48)
+        i += 1
+    }
+    return if negative { value } else { -value }
+}
+
+@pure
+@no_alloc
+fn config_row(rows: String, start: i64) -> ConfigRow {
+    let mut split = start + 1
+    while rows[split] != 58 { split += 1 }
+    let mut key = split + 1
+    while rows[key] != 58 { key += 1 }
+    let key_len = config_decimal(rows, start + 1, split)
+    let value_len = config_decimal(rows, split + 1, key)
+    key += 1
+    return ConfigRow { start: start, key: key, value: key + key_len,
+        end: key + key_len + value_len, tag: builtin.to[i64](rows[start]) }
+}
+
+@pure
+@no_alloc
+fn config_row_matches(rows: String, row: ConfigRow, key: String) -> bool {
+    if row.value - row.key != key.len() { return false }
+    let mut i = 0
+    while i < key.len() {
+        if rows[row.key + i] != key[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+impl ConfigLayer {
+    @pure
+    @no_alloc
+    pub fn create() -> ConfigLayer {
+        return ConfigLayer { rows: "" }
+    }
+
+    @pure
+    pub fn set(self, key: String, value: ConfigValue) -> ConfigLayer {
+        let (tag, text) = match value {
+            .Text(text) => ("s", text),
+            .Int(number) => ("i", f"{number}"),
+            .Bool(flag) => ("b", if flag { "1" } else { "0" }),
+            .Null => ("n", ""),
+            .Secret(secret) => ("x", secret.expose()),
+            .Json(raw) => ("j", raw),
+        }
+        let entry = f"{tag}{key.len()}:{text.len()}:" + key + text
+        if let Some(row) = self.find(key) {
+            return ConfigLayer { rows: self.rows[0..row.start] + entry + self.rows[row.end..self.rows.len()] }
+        }
+        return ConfigLayer { rows: self.rows + entry }
+    }
+
+    @pure
+    pub fn set_json(self, key: String, value: JsonVal) -> ConfigLayer {
+        let typed = match value {
+            JsonVal.Str(text) => ConfigValue.Text(text),
+            JsonVal.Int(number) => ConfigValue.Int(number),
+            JsonVal.Bool(flag) => ConfigValue.Bool(flag),
+            JsonVal.Null => ConfigValue.Null,
+        }
+        return self.set(key, typed)
+    }
+
+    @pure
+    @no_alloc
+    fn find(self, key: String) -> Option[ConfigRow] {
+        let mut i = 0
+        while i < self.rows.len() {
+            let row = config_row(self.rows, i)
+            if config_row_matches(self.rows, row, key) { return Some(row) }
+            i = row.end
+        }
+        return None
+    }
+
+    @pure
+    fn lookup(self, key: String) -> Option[ConfigValue] {
+        let Some(row) = self.find(key) else { return None }
+        return Some(match row.tag {
+            105 => ConfigValue.Int(config_decimal(self.rows, row.value, row.end)),
+            98 => ConfigValue.Bool(self.rows[row.value] == 49),
+            110 => ConfigValue.Null,
+            120 => ConfigValue.Secret(SecretString.create(self.rows[row.value..row.end])),
+            106 => ConfigValue.Json(self.rows[row.value..row.end]),
+            _ => ConfigValue.Text(self.rows[row.value..row.end]),
+        })
+    }
+}
+
+pub struct Config {
+    defaults: ConfigLayer,
+    file: ConfigLayer,
+    env: ConfigLayer,
+    cli: ConfigLayer,
+}
+
+pub struct ConfigError {
+    pub path: String,
+    pub source: Option[ConfigSource],
+    pub reason: String,
+}
+
+impl Config {
+    @pure
+    @no_alloc
+    pub fn from_layers(defaults: ConfigLayer, file: ConfigLayer, env: ConfigLayer, cli: ConfigLayer) -> Config {
+        return Config { defaults: defaults, file: file, env: env, cli: cli }
+    }
+
+    @pure
+    pub fn get(self, key: String) -> Option[ConfigEntry] {
+        match self.cli.lookup(key) {
+            Some(value) => { return Some(ConfigEntry { value: value, source: ConfigSource.Cli }) },
+            None => {},
+        }
+        match self.env.lookup(key) {
+            Some(value) => { return Some(ConfigEntry { value: value, source: ConfigSource.Env }) },
+            None => {},
+        }
+        match self.file.lookup(key) {
+            Some(value) => { return Some(ConfigEntry { value: value, source: ConfigSource.File }) },
+            None => {},
+        }
+        return match self.defaults.lookup(key) {
+            Some(value) => Some(ConfigEntry { value: value, source: ConfigSource.Default }),
+            None => None,
+        }
+    }
+}
+
+// Configuration inputs use dotted wire names. Env additionally accepts the
+// canonical APP_ key. A canonical name wins over aliases within one layer.
+struct ConfigAddress {
+    path: String,
+    aliases: String,
+}
+
+fn config_path(parent: String, name: String) -> String {
+    return if parent == "" { name } else { parent + "." + name }
+}
+
+fn config_child_address(parent: ConfigAddress, name: String, aliases: String) -> ConfigAddress {
+    let path = config_path(parent.path, name)
+    if parent.aliases == "[]" && aliases == "[]" {
+        return ConfigAddress { path: path, aliases: "[]" }
+    }
+    let mut output = JsonBuilder.create()
+    defer output.close()
+    output.begin_array()
+    let parents = JsonCursor.create(parent.aliases)
+    parents.expect_array_start() catch { return ConfigAddress { path: path, aliases: "[]" } }
+    while parents.next_array_elem() catch { false } {
+        let alternate = parents.read_string() catch { break }
+        output.elem_str(config_path(alternate, name))
+        config_append_aliases(mut output, alternate, aliases)
+    }
+    config_append_aliases(mut output, parent.path, aliases)
+    output.end_array()
+    return ConfigAddress { path: path, aliases: output.finish() }
+}
+
+fn config_append_aliases(mut output: JsonBuilder, parent: String, aliases: String) {
+    let cursor = JsonCursor.create(aliases)
+    cursor.expect_array_start() catch { return }
+    while cursor.next_array_elem() catch { false } {
+        let alternate = cursor.read_string() catch { break }
+        output.elem_str(config_path(parent, alternate))
+    }
+}
+
+fn config_env_key(path: String) -> String {
+    return "APP_" + to_upper(replace_all(replace_all(path, ".", "_"), "-", "_"))
+}
+
+fn config_lookup(layer: ConfigLayer, path: String, env: bool) -> Option[ConfigValue] {
+    if env {
+        if let Some(value) = layer.lookup(config_env_key(path)) { return Some(value) }
+    }
+    return layer.lookup(path)
+}
+
+fn config_layer_value(layer: ConfigLayer, address: ConfigAddress, env: bool) -> Option[ConfigValue] {
+    if let Some(value) = config_lookup(layer, address.path, env) { return Some(value) }
+    if address.aliases == "[]" { return None }
+    let cursor = JsonCursor.create(address.aliases)
+    cursor.expect_array_start() catch { return None }
+    while cursor.next_array_elem() catch { false } {
+        let alias = cursor.read_string() catch { return None }
+        if let Some(value) = config_lookup(layer, alias, env) { return Some(value) }
+    }
+    return None
+}
+
+// Parent objects are projected independently for each layer so an object from
+// a higher-priority layer beats a lower layer's dotted leaf.
+struct ConfigObject {
+    raw: Option[String],
+    path: String,
+    invalid: bool,
+}
+
+struct ConfigObjects {
+    cli: ConfigObject,
+    env: ConfigObject,
+    file: ConfigObject,
+    defaults: ConfigObject,
+}
+
+fn config_object_member(raw: String, name: String, aliases: String) -> Result[Option[String], void] {
+    let cursor = JsonCursor.create(raw)
+    cursor.expect_object_start() catch { return Err(void) }
+    let mut found: Option[String] = None
+    while true {
+        let next = cursor.next_object_key() catch { return Err(void) }
+        let Some(key) = next else { break }
+        let value = cursor.read_raw_value() catch { return Err(void) }
+        if key == name || config_enum_alias(key, aliases) { found = Some(value) }
+    }
+    cursor.expect_eof() catch { return Err(void) }
+    return Ok(found)
+}
+
+fn config_object(raw: Option[String], path: String) -> ConfigObject {
+    return ConfigObject { raw: raw, path: path, invalid: false }
+}
+
+fn config_invalid_object(path: String) -> ConfigObject {
+    return ConfigObject { raw: None, path: path, invalid: true }
+}
+
+fn config_child_object(layer: ConfigLayer, address: ConfigAddress, env: bool, parent: ConfigObject,
+                       name: String, aliases: String) -> ConfigObject {
+    if let Some(value) = config_layer_value(layer, address, env) {
+        return match value {
+            .Json(raw) => config_object(Some(raw), address.path),
+            _ => config_invalid_object(address.path),
+        }
+    }
+    if parent.invalid { return parent }
+    if let Some(raw) = parent.raw {
+        let member = config_object_member(raw, name, aliases) catch {
+            return config_invalid_object(parent.path)
+        }
+        if let Some(value) = member {
+            return config_object(Some(value), address.path)
+        }
+    }
+    return config_object(None, address.path)
+}
+
+fn config_child_objects(layers: Config, inputs: ConfigObjects, address: ConfigAddress,
+                        name: String, aliases: String) -> ConfigObjects {
+    return ConfigObjects {
+        cli: config_child_object(layers.cli, address, false, inputs.cli, name, aliases),
+        env: config_child_object(layers.env, address, true, inputs.env, name, aliases),
+        file: config_child_object(layers.file, address, false, inputs.file, name, aliases),
+        defaults: config_child_object(layers.defaults, address, false, inputs.defaults, name, aliases),
+    }
+}
+
+fn config_layer_entry(layer: ConfigLayer, inputs: ConfigObject, address: ConfigAddress, env: bool,
+                      name: String, aliases: String, source: ConfigSource) -> Result[Option[ConfigEntry], ConfigError] {
+    if let Some(value) = config_layer_value(layer, address, env) {
+        return Ok(Some(ConfigEntry { value: value, source: source }))
+    }
+    if inputs.invalid { return Err(config_invalid(inputs.path, source)) }
+    if let Some(raw) = inputs.raw {
+        let member = config_object_member(raw, name, aliases) catch {
+            return Err(config_invalid(inputs.path, source))
+        }
+        if let Some(value) = member {
+            return Ok(Some(ConfigEntry { value: ConfigValue.Json(value), source: source }))
+        }
+    }
+    return Ok(None)
+}
+
+fn config_find(layers: Config, inputs: ConfigObjects, address: ConfigAddress,
+               name: String, aliases: String) -> Result[Option[ConfigEntry], ConfigError] {
+    if let Some(value) = config_layer_entry(layers.cli, inputs.cli, address, false, name, aliases,
+        ConfigSource.Cli)? {
+        return Ok(Some(value))
+    }
+    if let Some(value) = config_layer_entry(layers.env, inputs.env, address, true, name, aliases,
+        ConfigSource.Env)? {
+        return Ok(Some(value))
+    }
+    if let Some(value) = config_layer_entry(layers.file, inputs.file, address, false, name, aliases,
+        ConfigSource.File)? {
+        return Ok(Some(value))
+    }
+    if let Some(value) = config_layer_entry(layers.defaults, inputs.defaults, address, false, name, aliases,
+        ConfigSource.Default)? {
+        return Ok(Some(value))
+    }
+    return Ok(None)
+}
+
+fn config_source_name(source: ConfigSource) -> String {
+    return match source {
+        .Default => "Default",
+        .File => "File",
+        .Env => "Env",
+        .Cli => "Cli",
+    }
+}
+
+fn config_missing(path: String) -> ConfigError {
+    return ConfigError { path: path, source: None, reason: "missing required configuration" }
+}
+
+fn config_invalid(path: String, source: ConfigSource) -> ConfigError {
+    return ConfigError { path: path, source: Some(source), reason: "invalid configuration value" }
+}
+
+pub struct LoadedConfig[T] {
+    pub value: T,
+    report: String,
+    sources: String,
+}
+
+impl[T] LoadedConfig[T] {
+    // The report contains only rendered values and redaction markers.
+    pub fn effective_json(self) -> String { return self.report }
+
+    pub fn source(self, path: String) -> Option[ConfigSource] {
+        let cursor = JsonCursor.create(self.sources)
+        cursor.expect_object_start() catch { return None }
+        while true {
+            let next = cursor.next_object_key() catch { return None }
+            let Some(key) = next else { return None }
+            if key != path {
+                cursor.skip_value() catch { return None }
+                continue
+            }
+            cursor.expect_object_start() catch { return None }
+            let _source_key = cursor.next_object_key() catch { return None }
+            let name = cursor.read_string() catch { return None }
+            if name == "Default" { return Some(ConfigSource.Default) }
+            if name == "File" { return Some(ConfigSource.File) }
+            if name == "Env" { return Some(ConfigSource.Env) }
+            if name == "Cli" { return Some(ConfigSource.Cli) }
+            return None
+        }
+        return None
+    }
+}
+
+pub struct ConfigReference {
+    pub json: String,
+    pub markdown: String,
+}
+
+fn config_quote(value: String) -> String {
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    builder.elem_str(value)
+    return builder.finish()
+}
+
+fn config_raw(value: ConfigValue) -> String {
+    return match value {
+        .Text(text) => config_quote(text),
+        .Int(number) => f"{number}",
+        .Bool(flag) => if flag { "true" } else { "false" },
+        .Null => "null",
+        .Secret(secret) => config_quote(secret.expose()),
+        .Json(raw) => raw,
+    }
+}
+
+fn config_text(value: ConfigValue) -> Result[String, void] {
+    return match value {
+        .Text(text) => Ok(text),
+        .Secret(secret) => Ok(secret.expose()),
+        .Json(raw) => {
+            let cursor = JsonCursor.create(raw)
+            let text = cursor.read_string() catch { return Err(void) }
+            cursor.expect_eof() catch { return Err(void) }
+            Ok(text)
+        },
+        _ => Err(void),
+    }
+}
+
+fn config_number(value: ConfigValue) -> Result[String, void] {
+    return match value {
+        .Text(text) => Ok(text),
+        .Int(number) => Ok(f"{number}"),
+        .Json(raw) => Ok(raw),
+        _ => Err(void),
+    }
+}
+
+fn config_json_ws(ch: i64) -> bool {
+    return ch == 32 || ch == 9 || ch == 10 || ch == 13
+}
+
+// JSON integers have no leading plus, no leading zero, and allow surrounding
+// whitespace. Return the bare token for the existing range checks.
+fn config_json_integer(raw: String) -> Result[String, void] {
+    let mut i = 0
+    while i < raw.len() && config_json_ws(builtin.to[i64](raw[i])) { i += 1 }
+    let start = i
+    if i < raw.len() && raw[i] == 45 { i += 1 }
+    if i >= raw.len() { return Err(void) }
+    let first = raw[i]
+    if first < 48 || first > 57 { return Err(void) }
+    if first == 48 {
+        i += 1
+        if i < raw.len() && raw[i] >= 48 && raw[i] <= 57 { return Err(void) }
+    } else {
+        while i < raw.len() && raw[i] >= 48 && raw[i] <= 57 { i += 1 }
+    }
+    let end = i
+    while i < raw.len() && config_json_ws(builtin.to[i64](raw[i])) { i += 1 }
+    if i != raw.len() { return Err(void) }
+    return Ok(raw[start..end])
+}
+
+fn config_integer_text(value: ConfigValue) -> Result[String, void] {
+    return match value {
+        .Json(raw) => config_json_integer(raw),
+        _ => config_number(value),
+    }
+}
+
+fn config_unsigned(raw: String) -> Result[u64, void] {
+    if raw.len() == 0 { return Err(void) }
+    let mut i = if raw[0] == 43 { 1 } else { 0 }
+    if i == raw.len() { return Err(void) }
+    let mut n: u64 = 0
+    while i < raw.len() {
+        let ch = raw[i]
+        if ch < 48 || ch > 57 { return Err(void) }
+        let digit = builtin.to[u64](ch - 48)
+        if n > (18446744073709551615 - digit) / 10 { return Err(void) }
+        n = n * 10 + digit
+        i += 1
+    }
+    return Ok(n)
+}
+
+fn config_duration(value: ConfigValue) -> Result[Duration, void] {
+    let raw = config_text(value)?
+    if raw.len() == 0 { return Err(void) }
+    let mut split = if raw[0] == 45 || raw[0] == 43 { 1 } else { 0 }
+    while split < raw.len() && raw[split] >= 48 && raw[split] <= 57 { split += 1 }
+    let Some(number) = parse_i64(raw[0..split]) else { return Err(void) }
+    let unit = raw[split..raw.len()]
+    let factor = if unit == "ns" { 1 }
+        else if unit == "us" { 1000 }
+        else if unit == "ms" { 1000000 }
+        else if unit == "s" { 1000000000 }
+        else if unit == "m" { 60000000000 }
+        else if unit == "h" { 3600000000000 }
+        else { return Err(void) }
+    let Some(ns) = number.checked_mul(factor) else { return Err(void) }
+    return Ok(Duration.from_ns(ns))
+}
+
+fn config_enum_alias(text: String, aliases: String) -> bool {
+    let cursor = JsonCursor.create(aliases)
+    cursor.expect_array_start() catch { return false }
+    while cursor.next_array_elem() catch { false } {
+        let alias = cursor.read_string() catch { return false }
+        if alias == text { return true }
+    }
+    return false
+}
+
+fn config_decode_value[T](value: ConfigValue) -> Result[T, void] {
+    comptime if meta.config_kind[T]() == 1 {
+        return config_text(value)
+    } else if meta.config_kind[T]() == 2 {
+        match value {
+            .Bool(flag) => { return Ok(flag) },
+            .Text(text) => {
+                if text == "true" { return Ok(true) }
+                if text == "false" { return Ok(false) }
+            },
+            .Json(raw) => {
+                let cursor = JsonCursor.create(raw)
+                let flag = cursor.read_bool() catch { return Err(void) }
+                cursor.expect_eof() catch { return Err(void) }
+                return Ok(flag)
+            },
+            _ => {},
+        }
+        return Err(void)
+    } else if meta.config_kind[T]() == 3 {
+        let raw = config_integer_text(value)?
+        let Some(number) = parse_i64(raw) else { return Err(void) }
+        let Some(converted) = builtin.try_to[T](number) else { return Err(void) }
+        return Ok(converted)
+    } else if meta.config_kind[T]() == 4 {
+        let number = config_unsigned(config_integer_text(value)?)?
+        let Some(converted) = builtin.try_to[T](number) else { return Err(void) }
+        return Ok(converted)
+    } else if meta.config_kind[T]() == 5 {
+        let cursor = JsonCursor.create(config_number(value)?)
+        let number = cursor.read_f64() catch { return Err(void) }
+        cursor.expect_eof() catch { return Err(void) }
+        let converted = builtin.lossy_to[T](number)
+        if builtin.to[f64](converted) > 1.7976931348623157e308 || builtin.to[f64](converted) < -1.7976931348623157e308 { return Err(void) }
+        return Ok(converted)
+    } else if meta.config_kind[T]() == 6 {
+        return Ok(SecretString.create(config_text(value)?))
+    } else if meta.config_kind[T]() == 8 {
+        return config_duration(value)
+    } else {
+        comptime if meta.config_kind[T]() == 7 {
+            if let Ok(text) = config_text(value) {
+                comptime for variant in meta.deserialize_shape[T]() {
+                    comptime if variant.arity == 0 {
+                        if text == variant.wire_name || config_enum_alias(text, variant.aliases_json) {
+                            return Ok(variant.value)
+                        }
+                    }
+                }
+            }
+        }
+        comptime if meta.config_has_codec[T]() == 1 {
+            let decoded = meta.config_decode[T](config_raw(value)) catch { return Err(void) }
+            return Ok(decoded)
+        }
+        return Err(void)
+    }
+}
+
+fn config_render_duration(value: Duration) -> String {
+    let ns = value.as_ns()
+    return config_quote(f"{ns}ns")
+}
+
+fn config_render[T](value: T) -> String {
+    comptime if meta.config_kind[T]() == 1 {
+        return config_quote(value)
+    } else if meta.config_kind[T]() == 2 {
+        return if value { "true" } else { "false" }
+    } else if meta.config_kind[T]() == 3 {
+        return f"{value}"
+    } else if meta.config_kind[T]() == 4 {
+        return f"{value}"
+    } else if meta.config_kind[T]() == 5 {
+        return f"{value}"
+    } else if meta.config_kind[T]() == 6 {
+        return "\"[REDACTED]\""
+    } else if meta.config_kind[T]() == 8 {
+        return config_render_duration(value)
+    } else {
+        comptime if meta.config_can_encode[T]() == 1 {
+            return meta.config_encode[T](value)
+        }
+        comptime if meta.config_kind[T]() == 7 {
+            comptime for variant in meta.serialize_shape[T]() {
+                comptime if variant.arity == 0 {
+                    if value == variant.value {
+                        return config_quote(if variant.sensitive { "[REDACTED]" } else { variant.wire_name })
+                    }
+                }
+            }
+        }
+        return "\"[OPAQUE]\""
+    }
+}
+
+fn config_render_optional[T](value: Option[T]) -> String {
+    return match value {
+        Some(item) => config_render[T](item),
+        None => "null",
+    }
+}
+
+fn config_write_wire_fields[T](mut writer: JsonBuilder, value: T) {
+    comptime for field in meta.serialize_shape[T]() {
+        comptime if field.is_pub {
+            comptime if !field.skipped {
+                comptime if field.optional {
+                    let item = field.get(value)
+                    if !field.omit_none || !item.is_none() {
+                        writer.field_raw(field.wire_name, if field.sensitive { "\"[REDACTED]\"" }
+                            else { config_render_optional[field.Element](item) })
+                    }
+                } else comptime if field.nested {
+                    if field.sensitive {
+                        writer.field_str(field.wire_name, "[REDACTED]")
+                    } else {
+                        if !field.flatten { writer.begin_field_object(field.wire_name) }
+                        config_write_wire_fields[field.Type](mut writer, field.get(value))
+                        if !field.flatten { writer.end_object() }
+                    }
+                } else {
+                    writer.field_raw(field.wire_name, if field.sensitive { "\"[REDACTED]\"" }
+                        else { config_render[field.Type](field.get(value)) })
+                }
+            }
+        }
+    }
+}
+
+// Serialize typed configuration without the provenance envelope.
+pub fn config_wire_json[T](value: T) -> String {
+    comptime if meta.config_kind[T]() != 0 {
+        return config_render[T](value)
+    } else {
+        let shape: WireShape = comptime meta.serialize_shape[T]()
+        if shape.kind != "object" { return config_render[T](value) }
+        let mut writer = JsonBuilder.create()
+        defer writer.close()
+        writer.begin_object()
+        config_write_wire_fields[T](mut writer, value)
+        writer.end_object()
+        return writer.finish()
+    }
+}
+
+fn config_secret_entry(entry: Option[ConfigEntry]) -> bool {
+    if let Some(input) = entry {
+        if let .Secret(_) = input.value { return true }
+    }
+    return false
+}
+
+fn config_record(mut report: JsonBuilder, mut sources: JsonBuilder, path: String,
+                 source: ConfigSource, raw: String, publish: bool) {
+    sources.begin_field_object(path)
+    sources.field_str("source", config_source_name(source))
+    sources.end_object()
+    if publish {
+        report.begin_field_object(path)
+        report.field_str("source", config_source_name(source))
+        report.field_raw("value", raw)
+        report.end_object()
+    }
+}
+
+fn config_leaf[T](entry: Option[ConfigEntry], path: String, fallback: Option[T]) -> Result[T, ConfigError] {
+    if let Some(input) = entry {
+        let value = config_decode_value[T](input.value) catch { return Err(config_invalid(path, input.source)) }
+        return Ok(value)
+    }
+    let Some(value) = fallback else { return Err(config_missing(path)) }
+    return Ok(value)
+}
+
+fn config_optional[T](entry: Option[ConfigEntry], path: String, fallback: Option[Option[T]]) -> Result[Option[T], ConfigError] {
+    if let Some(input) = entry {
+        if let .Null = input.value { return Ok(None) }
+        if let .Json(raw) = input.value {
+            let cursor = JsonCursor.create(raw)
+            if cursor.is_null() {
+                cursor.read_null() catch { return Err(config_invalid(path, input.source)) }
+                cursor.expect_eof() catch { return Err(config_invalid(path, input.source)) }
+                return Ok(None)
+            }
+        }
+        let value = config_decode_value[T](input.value) catch { return Err(config_invalid(path, input.source)) }
+        return Ok(Some(value))
+    }
+    return Ok(fallback ?? None)
+}
+
+fn config_load_struct[T](layers: Config, parent: ConfigAddress, inherited: Option[T],
+                         sensitive: bool, publish: bool, inputs: ConfigObjects,
+                         mut report: JsonBuilder, mut sources: JsonBuilder) -> Result[T, ConfigError] {
+    let mut builder = meta.builder[T]()
+    comptime for field in meta.deserialize_shape[T]() {
+        comptime if field.is_pub {
+            let mut fallback: Option[field.Type] = None
+            if let Some(base) = inherited {
+                fallback = Some(field.get(base))
+            } else {
+                comptime if field.has_default {
+                    fallback = Some(field.default_value)
+                }
+            }
+            comptime if field.skipped {
+                comptime if field.optional {
+                    builder.set(field, fallback ?? None)
+                } else {
+                    let Some(value) = fallback else { return Err(config_missing(config_path(parent.path, field.wire_name))) }
+                    builder.set(field, value)
+                }
+            } else {
+                let address = if field.flatten { parent } else { config_child_address(parent, field.wire_name, field.aliases_json) }
+                let hide = sensitive || field.sensitive
+                let visible = publish && !field.skip_serializing
+                comptime if field.nested {
+                    let children = if field.flatten {
+                        inputs
+                    } else {
+                        config_child_objects(layers, inputs, address, field.wire_name, field.aliases_json)
+                    }
+                    builder.set(field, config_load_struct[field.Type](layers, address, fallback, hide,
+                        visible, children, mut report, mut sources)?)
+                } else {
+                    let entry = config_find(layers, inputs, address, field.wire_name, field.aliases_json)?
+                    let redact = hide || config_secret_entry(entry)
+                    let source = match entry {
+                        Some(input) => input.source,
+                        None => ConfigSource.Default,
+                    }
+                    comptime if field.custom_decoder {
+                        let value = match entry {
+                            Some(input) => field.decode(config_raw(input.value)) catch { return Err(config_invalid(address.path, source)) },
+                            None => {
+                                let Some(default_value) = fallback else { return Err(config_missing(address.path)) }
+                                default_value
+                            },
+                        }
+                        builder.set(field, value)
+                        config_record(mut report, mut sources, address.path, source,
+                            if redact { "\"[REDACTED]\"" } else { config_render[field.Type](value) }, visible)
+                    } else if field.optional {
+                        let value = config_optional[field.Element](entry, address.path, fallback)?
+                        builder.set(field, value)
+                        config_record(mut report, mut sources, address.path, source,
+                            if redact { "\"[REDACTED]\"" } else { config_render_optional[field.Element](value) }, visible)
+                    } else {
+                        let value = config_leaf[field.Type](entry, address.path, fallback)?
+                        builder.set(field, value)
+                        config_record(mut report, mut sources, address.path, source,
+                            if redact { "\"[REDACTED]\"" } else { config_render[field.Type](value) }, visible)
+                    }
+                }
+            }
+        }
+    }
+    return Ok(builder.finish())
+}
+
+pub fn config_bind[T](layers: Config) -> Result[LoadedConfig[T], ConfigError] {
+    comptime if meta.config_env_conflicts[T]() == 0 { }
+    comptime if meta.config_root_decoder[T]() == 0 {
+        let mut report = JsonBuilder.create()
+        defer report.close()
+        let mut sources = JsonBuilder.create()
+        defer sources.close()
+        report.begin_object()
+        sources.begin_object()
+        let empty = ConfigObjects {
+            cli: config_object(None, ""),
+            env: config_object(None, ""),
+            file: config_object(None, ""),
+            defaults: config_object(None, ""),
+        }
+        let value = config_load_struct[T](layers, ConfigAddress { path: "", aliases: "[]" }, None, false,
+            true, empty, mut report, mut sources)?
+        report.end_object()
+        sources.end_object()
+        return Ok(LoadedConfig[T] { value: value, report: report.finish(), sources: sources.finish() })
+    } else {
+        return Err(ConfigError { path: "", source: None, reason: "configuration root requires an object shape" })
+    }
+}
+
+// Codecs bind a single document with file provenance and no overrides.
+pub fn config_bind_file[T](layer: ConfigLayer) -> Result[T, ConfigError] {
+    let empty = ConfigLayer.create()
+    let loaded = config_bind[T](Config.from_layers(empty, layer, empty, empty))?
+    return Ok(loaded.value)
+}
+
+fn config_md(text: String) -> String {
+    return replace_all(replace_all(replace_all(replace_all(text, "\\", "\\\\"), "|", "\\|"), "\r", " "), "\n", " ")
+}
+
+fn config_describe_fields[T](parent: ConfigAddress, inherited: Option[T], sensitive: bool, mut json: JsonBuilder,
+                            mut markdown: []mut String) {
+    comptime for field in meta.deserialize_shape[T]() {
+        comptime if field.is_pub {
+            comptime if !field.skipped {
+                let address = if field.flatten { parent } else { config_child_address(parent, field.wire_name, field.aliases_json) }
+                let hide = sensitive || field.sensitive
+                let mut fallback: Option[field.Type] = None
+                if let Some(base) = inherited { fallback = Some(field.get(base)) }
+                comptime if field.nested {
+                    if let None = fallback {
+                        comptime if field.has_default { fallback = Some(field.default_value) }
+                    }
+                    config_describe_fields[field.Type](address, fallback, hide, mut json, mut markdown)
+                } else {
+                    let environment = config_env_key(address.path)
+                    let mut required = field.required
+                    let mut default_value = field.default_summary
+                    if let Some(base) = fallback {
+                        required = false
+                        if !hide {
+                            comptime if field.optional {
+                                default_value = config_render_optional[field.Element](base)
+                            } else {
+                                default_value = config_render[field.Type](base)
+                            }
+                        }
+                    }
+                    if hide && !required { default_value = "[REDACTED]" }
+                    json.begin_object()
+                    json.field_str("path", address.path)
+                    json.field_str("env", environment)
+                    json.field_str("type", field.type_name)
+                    json.field_raw("aliases", address.aliases)
+                    json.field_bool("required", required)
+                    json.field_bool("sensitive", hide)
+                    if !required { json.field_str("default", default_value) }
+                    json.end_object()
+                    let display = if required { "required" } else { config_md(default_value) }
+                    markdown[0] = markdown[0] + "| " + config_md(address.path) + " | " + config_md(environment) +
+                        " | " + config_md(field.type_name) + " | " + display + " |\n"
+                }
+            }
+        }
+    }
+}
+
+pub fn config_reference[T]() -> ConfigReference {
+    comptime if meta.config_env_conflicts[T]() == 0 { }
+    comptime if meta.config_root_decoder[T]() == 0 {
+        let mut json = JsonBuilder.create()
+        defer json.close()
+        let mut markdown: []mut String = ["| Key | Environment | Type | Default |\n| --- | --- | --- | --- |\n"]
+        json.begin_array()
+        config_describe_fields[T](ConfigAddress { path: "", aliases: "[]" }, None, false, mut json, mut markdown)
+        json.end_array()
+        return ConfigReference { json: json.finish(), markdown: markdown[0] }
+    } else {
+        return ConfigReference { json: "[]", markdown: "" }
+    }
+}

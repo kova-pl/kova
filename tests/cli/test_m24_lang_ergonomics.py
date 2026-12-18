@@ -66,7 +66,7 @@ fn step_a() -> Result[i64, ErrA] {
 }
 
 fn bad_two_hop() -> Result[i64, ErrC] {
-    let v = try step_a()
+    let v = step_a()?
     return Ok(v)
 }
 
@@ -173,7 +173,7 @@ fn fail_io() -> Result[i64, IoFail] {
 }
 
 fn run() -> Result[i64, AnyError] {
-    let n = try fail_io().context("writing snapshot")
+    let n = fail_io().context("writing snapshot")?
     return Ok(n)
 }
 

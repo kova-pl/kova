@@ -120,14 +120,14 @@ fn hdd_elf(bytes: DomainBytes, sections: DomainVec[HddSection], symbols: DomainV
         }
         if count < 1 || count > (bytes.len() - offset) / stride || names_index >= count { return Err(HDD_INVALID_OBJECT) }
         let names_header = hdd_elf_section(bytes, offset + names_index * stride, wide, big)
-        let names = try hdd_section("", names_header.start, names_header.size, bytes.len())
+        let names = hdd_section("", names_header.start, names_header.size, bytes.len())?
         for i in 1..count {
             let header = hdd_elf_section(bytes, offset + i * stride, wide, big)
             if header.kind == 8 { continue } // SHT_NOBITS
             let name = hdd_cstr(bytes, names.start + header.name, names.end)
-            let section = try hdd_section(name, header.start, header.size, bytes.len())
+            let section = hdd_section(name, header.start, header.size, bytes.len())?
             if starts_with(name, ".debug_") || starts_with(name, ".zdebug_") {
-                sections.push(try hdd_compressed_section(bytes, section, wide, big, (header.flags & 0x800) != 0))
+                sections.push(hdd_compressed_section(bytes, section, wide, big, (header.flags & 0x800) != 0)?)
             }
             if header.kind == 7 && build_id == "" { // SHT_NOTE
                 build_id = hdd_elf_note(bytes, section, big, header.alignment)
@@ -135,7 +135,7 @@ fn hdd_elf(bytes: DomainBytes, sections: DomainVec[HddSection], symbols: DomainV
             if (header.kind == 2 || header.kind == 11) && header.link > 0 && header.link < count &&
                 header.stride >= (if wide { 24 } else { 16 }) {
                 let strings = hdd_elf_section(bytes, offset + header.link * stride, wide, big)
-                let strtab = try hdd_section("", strings.start, strings.size, bytes.len())
+                let strtab = hdd_section("", strings.start, strings.size, bytes.len())?
                 symbols.push(HddSymbolTable { entries: section, strings: strtab, stride: header.stride, macho: false })
             }
         }
@@ -162,8 +162,8 @@ fn hdd_macho_sections(bytes: DomainBytes, command: HddSection, wide: bool, big: 
         let canonical = if name == "__debug_str_offs" { ".debug_str_offsets" }
             else if name == "__zdebug_str_off" { ".zdebug_str_offsets" }
             else { "." + byte_slice(name, 2, byte_len(name)) }
-        let section = try hdd_section(canonical, offset, size, bytes.len())
-        sections.push(try hdd_compressed_section(bytes, section, wide, big, false))
+        let section = hdd_section(canonical, offset, size, bytes.len())?
+        sections.push(hdd_compressed_section(bytes, section, wide, big, false)?)
     }
     return Ok(void)
 }
@@ -189,13 +189,13 @@ fn hdd_macho(bytes: DomainBytes, magic: u64, sections: DomainVec[HddSection], sy
             if length != 24 { return Err(HDD_INVALID_OBJECT) }
             build_id = hdd_hex(bytes, at + 8, at + 24)
         } else if kind == (if wide { 0x19 } else { 1 }) {
-            try hdd_macho_sections(bytes, HddSection { start: at, end: at + length }, wide, big, sections)
+            hdd_macho_sections(bytes, HddSection { start: at, end: at + length }, wide, big, sections)?
         } else if kind == 2 { // LC_SYMTAB
             if length != 24 { return Err(HDD_INVALID_OBJECT) }
             let stride = if wide { 16 } else { 12 }
-            let table = try hdd_section("", hdd_load(bytes, at + 8, 4, big),
-                hdd_load(bytes, at + 12, 4, big) * builtin.lossy_to[u64](stride), bytes.len())
-            let strings = try hdd_section("", hdd_load(bytes, at + 16, 4, big), hdd_load(bytes, at + 20, 4, big), bytes.len())
+            let table = hdd_section("", hdd_load(bytes, at + 8, 4, big),
+                hdd_load(bytes, at + 12, 4, big) * builtin.lossy_to[u64](stride), bytes.len())?
+            let strings = hdd_section("", hdd_load(bytes, at + 16, 4, big), hdd_load(bytes, at + 20, 4, big), bytes.len())?
             symbols.push(HddSymbolTable { entries: table, strings: strings, stride: stride, macho: true })
         }
         at += length
@@ -227,14 +227,14 @@ fn hdd_skip(reader: HddReader, length: u64) -> Result[void, String] {
 
 fn hdd_read(reader: HddReader, width: i64) -> Result[u64, String] {
     let offset = reader.position.index_get(0)
-    try hdd_skip(reader, builtin.lossy_to[u64](width))
+    hdd_skip(reader, builtin.lossy_to[u64](width))?
     return Ok(hdd_load(reader.bytes, offset, width, reader.big_endian))
 }
 
 fn hdd_read_uleb(reader: HddReader) -> Result[u64, String] {
     let mut value: u64 = 0
     for i in 0..10 {
-        let byte = try hdd_read(reader, 1)
+        let byte = hdd_read(reader, 1)?
         if i == 9 && byte > 1 { return Err(HDD_INVALID_DWARF) }
         value |= (byte & 127) << builtin.lossy_to[u64](7 * i)
         if byte < 128 { return Ok(value) }
@@ -245,7 +245,7 @@ fn hdd_read_uleb(reader: HddReader) -> Result[u64, String] {
 fn hdd_read_sleb(reader: HddReader) -> Result[i64, String] {
     let mut value: u64 = 0
     for i in 0..10 {
-        let byte = try hdd_read(reader, 1)
+        let byte = hdd_read(reader, 1)?
         if i == 9 && byte != 0 && byte != 127 { return Err(HDD_INVALID_DWARF) }
         let shift = builtin.lossy_to[u64](7 * i)
         value |= (byte & (if i == 9 { 1 } else { 127 })) << shift
@@ -268,10 +268,10 @@ fn hdd_read_cstr(reader: HddReader) -> Result[String, String] {
 struct HddContribution { end: i64, offset_size: i64, }
 
 fn hdd_contribution(reader: HddReader) -> Result[HddContribution, String] {
-    let short = try hdd_read(reader, 4)
+    let short = hdd_read(reader, 4)?
     let wide = short == 0xffffffff
     if !wide && short >= 0xfffffff0 { return Err(HDD_INVALID_DWARF) }
-    let length = if wide { try hdd_read(reader, 8) } else { short }
+    let length = if wide { hdd_read(reader, 8)? } else { short }
     let start = reader.position.index_get(0)
     if length > builtin.lossy_to[u64](reader.end - start) { return Err(HDD_INVALID_DWARF) }
     return Ok(HddContribution { end: start + builtin.lossy_to[i64](length), offset_size: if wide { 8 } else { 4 } })
@@ -316,10 +316,10 @@ struct HddEncoding { version: u64, offset_size: i64, address_size: i64, }
 fn hdd_read_form(reader: HddReader, encoding: HddEncoding, mut code: u64, implicit: u64) -> Result[HddForm, String] {
     // DW_FORM_indirect cannot supply the abbreviation's implicit operand.
     if code == 0x16 {
-        code = try hdd_read_uleb(reader)
+        code = hdd_read_uleb(reader)?
         if code == HDD_FORM_IMPLICIT_CONST || code == 0x16 { return Err(HDD_INVALID_DWARF) }
     }
-    if code == HDD_FORM_STRING { return Ok(HddForm { code: code, text: try hdd_read_cstr(reader) }) }
+    if code == HDD_FORM_STRING { return Ok(HddForm { code: code, text: hdd_read_cstr(reader)? }) }
     if code == HDD_FORM_IMPLICIT_CONST { return Ok(HddForm { code: code, number: implicit }) }
     let width = match code {
         0x01 => encoding.address_size,
@@ -332,23 +332,23 @@ fn hdd_read_form(reader: HddReader, encoding: HddEncoding, mut code: u64, implic
         0x10 => if encoding.version == 2 { encoding.address_size } else { encoding.offset_size },
         _ => 0,
     }
-    if width != 0 { return Ok(HddForm { code: code, number: try hdd_read(reader, width) }) }
+    if width != 0 { return Ok(HddForm { code: code, number: hdd_read(reader, width)? }) }
     let number: u64 = match code {
-        0x0d => builtin.bitcast[u64](try hdd_read_sleb(reader)),
-        0x0f | 0x15 | 0x1a | 0x1b | 0x22 | 0x23 | 0x1f01 | 0x1f02 => try hdd_read_uleb(reader),
+        0x0d => builtin.bitcast[u64](hdd_read_sleb(reader)?),
+        0x0f | 0x15 | 0x1a | 0x1b | 0x22 | 0x23 | 0x1f01 | 0x1f02 => hdd_read_uleb(reader)?,
         0x19 => 1,
         _ => 0,
     }
     let length: u64 = match code {
-        0x03 => try hdd_read(reader, 2),
-        0x04 => try hdd_read(reader, 4),
-        0x09 | 0x18 => try hdd_read_uleb(reader),
-        0x0a => try hdd_read(reader, 1),
+        0x03 => hdd_read(reader, 2)?,
+        0x04 => hdd_read(reader, 4)?,
+        0x09 | 0x18 => hdd_read_uleb(reader)?,
+        0x0a => hdd_read(reader, 1)?,
         0x1e => 16,
         0x0d | 0x0f | 0x15 | 0x19 | 0x1a | 0x1b | 0x22 | 0x23 | 0x1f01 | 0x1f02 => 0,
         _ => { return Err(HDD_INVALID_DWARF) },
     }
-    try hdd_skip(reader, length)
+    hdd_skip(reader, length)?
     return Ok(HddForm { code: code, number: number })
 }
 
@@ -383,27 +383,27 @@ fn hdd_form_text(image: HddObject, unit: HddUnit, form: HddForm) -> Result[Strin
     if form.code == HDD_FORM_STRP { return hdd_section_string(image, ".debug_str", form.number) }
     if form.code == HDD_FORM_STRX || (form.code >= 0x25 && form.code <= 0x28) || form.code == 0x1f02 {
         let Some(section) = hdd_find_section(image, ".debug_str_offsets") else { return Err(HDD_INVALID_DWARF) }
-        let offset = try hdd_section_word(image, section, unit.string_base, form.number, unit.encoding.offset_size)
+        let offset = hdd_section_word(image, section, unit.string_base, form.number, unit.encoding.offset_size)?
         return hdd_section_string(image, ".debug_str", offset)
     }
     return Ok("")
 }
 
 fn hdd_read_unit(reader: HddReader, start: i64, offset_size: i64) -> Result[Option[HddUnit], String] {
-    let version = try hdd_read(reader, 2)
+    let version = hdd_read(reader, 2)?
     if version < 2 || version > 5 { return Ok(None) }
     let mut address_size: u64 = 0
     let mut abbrev_offset: u64 = 0
     if version == 5 {
-        let kind = try hdd_read(reader, 1)
-        address_size = try hdd_read(reader, 1)
-        abbrev_offset = try hdd_read(reader, offset_size)
+        let kind = hdd_read(reader, 1)?
+        address_size = hdd_read(reader, 1)?
+        abbrev_offset = hdd_read(reader, offset_size)?
         // A partial unit has the same header. Type and split/skeleton units
         // require resolving additional contributions outside this unit.
         if kind != 1 && kind != 3 { return Ok(None) }
     } else {
-        abbrev_offset = try hdd_read(reader, offset_size)
-        address_size = try hdd_read(reader, 1)
+        abbrev_offset = hdd_read(reader, offset_size)?
+        address_size = hdd_read(reader, 1)?
     }
     if address_size != 4 && address_size != 8 { return Err(HDD_INVALID_DWARF) }
     let encoding = HddEncoding { version: version, offset_size: offset_size, address_size: builtin.lossy_to[i64](address_size) }
@@ -426,18 +426,18 @@ fn hdd_abbreviations(image: HddObject, offset: u64, entries: DomainVec[HddAbbrev
     let reader = hdd_reader(image, section.start + builtin.lossy_to[i64](offset), section.end)
     defer reader.position.drop()
     while true {
-        let code = try hdd_read_uleb(reader)
+        let code = hdd_read_uleb(reader)?
         if code == 0 { return Ok(void) }
-        let tag = try hdd_read_uleb(reader)
-        let children = try hdd_read(reader, 1)
+        let tag = hdd_read_uleb(reader)?
+        let children = hdd_read(reader, 1)?
         if tag == 0 || children > 1 { return Err(HDD_INVALID_DWARF) }
         let first = fields.len()
         while true {
-            let name = try hdd_read_uleb(reader)
-            let form = try hdd_read_uleb(reader)
+            let name = hdd_read_uleb(reader)?
+            let form = hdd_read_uleb(reader)?
             if name == 0 && form == 0 { break }
             if name == 0 || form == 0 { return Err(HDD_INVALID_DWARF) }
-            let implicit = if form == HDD_FORM_IMPLICIT_CONST { builtin.bitcast[u64](try hdd_read_sleb(reader)) } else { 0 }
+            let implicit = if form == HDD_FORM_IMPLICIT_CONST { builtin.bitcast[u64](hdd_read_sleb(reader)?) } else { 0 }
             fields.push(HddAttribute { name: name, form: form, implicit: implicit })
         }
         entries.push(HddAbbrev { code: code, tag: tag, children: children != 0, first: first, end: fields.len() })
@@ -470,11 +470,11 @@ struct HddLineOps {
 }
 
 fn hdd_old_line_file(reader: HddReader) -> Result[HddLineEntry, String] {
-    let path = try hdd_read_cstr(reader)
+    let path = hdd_read_cstr(reader)?
     if path == "" { return Ok(HddLineEntry { path: "", directory: 0 }) }
-    let directory = try hdd_read_uleb(reader)
-    let _mtime = try hdd_read_uleb(reader)
-    let _size = try hdd_read_uleb(reader)
+    let directory = hdd_read_uleb(reader)?
+    let _mtime = hdd_read_uleb(reader)?
+    let _size = hdd_read_uleb(reader)?
     return Ok(HddLineEntry { path: path, directory: directory })
 }
 
@@ -487,11 +487,11 @@ fn hdd_line_v5_entries(image: HddObject, unit: HddUnit, encoding: HddEncoding, r
     output: DomainVec[String], directories: DomainVec[String], directory_table: bool, root: String) -> Result[void, String] {
     let formats = DomainVec[HddLineFormat].new()
     defer formats.drop()
-    let count = try hdd_read(reader, 1)
+    let count = hdd_read(reader, 1)?
     for i in 0..builtin.lossy_to[i64](count) {
-        formats.push(HddLineFormat { content: try hdd_read_uleb(reader), form: try hdd_read_uleb(reader) })
+        formats.push(HddLineFormat { content: hdd_read_uleb(reader)?, form: hdd_read_uleb(reader)? })
     }
-    let entries = try hdd_read_uleb(reader)
+    let entries = hdd_read_uleb(reader)?
     if entries > builtin.lossy_to[u64](reader.end - reader.position.index_get(0)) || (entries != 0 && formats.is_empty()) {
         return Err(HDD_INVALID_DWARF)
     }
@@ -500,8 +500,8 @@ fn hdd_line_v5_entries(image: HddObject, unit: HddUnit, encoding: HddEncoding, r
         let mut path = ""
         let mut index: u64 = 0
         for format in formats {
-            let value = try hdd_read_form(reader, encoding, format.form, 0)
-            if format.content == 1 { path = try hdd_form_text(image, unit, value) }
+            let value = hdd_read_form(reader, encoding, format.form, 0)?
+            if format.content == 1 { path = hdd_form_text(image, unit, value)? }
             if format.content == 2 { index = value.number }
         }
         if reader.position.index_get(0) == start { return Err(HDD_INVALID_DWARF) }
@@ -512,10 +512,10 @@ fn hdd_line_v5_entries(image: HddObject, unit: HddUnit, encoding: HddEncoding, r
 }
 
 fn hdd_line_advance(mut state: HddLineState, ops: HddLineOps, advance: u64) -> Result[HddLineState, String] {
-    let total = try hdd_add_address(state.operation, advance)
+    let total = hdd_add_address(state.operation, advance)?
     let units = total / ops.maximum_ops
     if units > 18446744073709551615 / ops.minimum { return Err(HDD_INVALID_DWARF) }
-    state.address = try hdd_add_address(state.address, ops.minimum * units)
+    state.address = hdd_add_address(state.address, ops.minimum * units)?
     state.operation = total % ops.maximum_ops
     return Ok(state)
 }
@@ -537,46 +537,46 @@ fn hdd_line_program(image: HddObject, reader: HddReader, encoding: HddEncoding, 
     let mut previous = HddLineState {}
     let mut have_row = false
     while reader.position.index_get(0) < reader.end {
-        let opcode = try hdd_read(reader, 1)
+        let opcode = hdd_read(reader, 1)?
         let mut row = false
         let mut end_sequence = false
         if opcode == 0 {
-            let length = try hdd_read_uleb(reader)
+            let length = hdd_read_uleb(reader)?
             let start = reader.position.index_get(0)
-            try hdd_skip(reader, length)
+            hdd_skip(reader, length)?
             let extended = hdd_reader(image, start, reader.position.index_get(0))
             defer extended.position.drop()
-            let subopcode = try hdd_read(extended, 1)
+            let subopcode = hdd_read(extended, 1)?
             if subopcode == 1 {
                 row = true
                 end_sequence = true
             } else if subopcode == 2 {
-                state.address = try hdd_read(extended, encoding.address_size)
+                state.address = hdd_read(extended, encoding.address_size)?
                 state.operation = 0
             } else if subopcode == 3 && encoding.version < 5 {
-                let entry = try hdd_old_line_file(extended)
+                let entry = hdd_old_line_file(extended)?
                 files.push(hdd_line_file(entry, directories))
             }
         } else if opcode >= ops.opcode_base {
             let adjusted = opcode - ops.opcode_base
-            state = try hdd_line_advance(state, ops, adjusted / ops.line_range)
-            state.line = try hdd_line_adjust(state.line, ops.line_base + builtin.lossy_to[i64](adjusted % ops.line_range))
+            state = hdd_line_advance(state, ops, adjusted / ops.line_range)?
+            state.line = hdd_line_adjust(state.line, ops.line_base + builtin.lossy_to[i64](adjusted % ops.line_range))?
             row = true
         } else {
             match opcode {
                 1 => { row = true },
-                2 => { state = try hdd_line_advance(state, ops, try hdd_read_uleb(reader)) },
-                3 => { state.line = try hdd_line_adjust(state.line, try hdd_read_sleb(reader)) },
-                4 => { state.file = try hdd_read_uleb(reader) },
-                5 => { state.column = try hdd_read_uleb(reader) },
-                8 => { state = try hdd_line_advance(state, ops, (255 - ops.opcode_base) / ops.line_range) },
+                2 => { state = hdd_line_advance(state, ops, hdd_read_uleb(reader)?)? },
+                3 => { state.line = hdd_line_adjust(state.line, hdd_read_sleb(reader)?)? },
+                4 => { state.file = hdd_read_uleb(reader)? },
+                5 => { state.column = hdd_read_uleb(reader)? },
+                8 => { state = hdd_line_advance(state, ops, (255 - ops.opcode_base) / ops.line_range)? },
                 9 => {
-                    state.address = try hdd_add_address(state.address, try hdd_read(reader, 2))
+                    state.address = hdd_add_address(state.address, hdd_read(reader, 2)?)?
                     state.operation = 0
                 },
                 _ => {
                     let operands = ops.operands.index_get(builtin.lossy_to[i64](opcode - 1))
-                    for i in 0..builtin.lossy_to[i64](operands) { let _value = try hdd_read_uleb(reader) }
+                    for i in 0..builtin.lossy_to[i64](operands) { let _value = hdd_read_uleb(reader)? }
                 },
             }
         }
@@ -600,50 +600,50 @@ fn hdd_line_table(image: HddObject, unit: HddUnit, files: DomainVec[String], tar
     let start = section.start + builtin.lossy_to[i64](offset)
     let outer = hdd_reader(image, start, section.end)
     defer outer.position.drop()
-    let contribution = try hdd_contribution(outer)
+    let contribution = hdd_contribution(outer)?
     let reader = hdd_reader(image, outer.position.index_get(0), contribution.end)
     defer reader.position.drop()
-    let version = try hdd_read(reader, 2)
+    let version = hdd_read(reader, 2)?
     if version < 2 || version > 5 { return Err(HDD_INVALID_DWARF) }
     let mut address_size = unit.encoding.address_size
     if version == 5 {
-        address_size = builtin.lossy_to[i64](try hdd_read(reader, 1))
-        let segment = try hdd_read(reader, 1)
+        address_size = builtin.lossy_to[i64](hdd_read(reader, 1)?)
+        let segment = hdd_read(reader, 1)?
         if (address_size != 4 && address_size != 8) || segment != 0 { return Err(HDD_INVALID_DWARF) }
     }
     let encoding = HddEncoding { version: version, offset_size: contribution.offset_size, address_size: address_size }
-    let header_length = try hdd_read(reader, contribution.offset_size)
+    let header_length = hdd_read(reader, contribution.offset_size)?
     let header_start = reader.position.index_get(0)
-    try hdd_skip(reader, header_length)
+    hdd_skip(reader, header_length)?
     let header = hdd_reader(image, header_start, reader.position.index_get(0))
     defer header.position.drop()
-    let minimum = try hdd_read(header, 1)
-    let max_ops = if version >= 4 { try hdd_read(header, 1) } else { 1 }
-    let _default_stmt = try hdd_read(header, 1)
-    let line_base_byte = try hdd_read(header, 1)
+    let minimum = hdd_read(header, 1)?
+    let max_ops = if version >= 4 { hdd_read(header, 1)? } else { 1 }
+    let _default_stmt = hdd_read(header, 1)?
+    let line_base_byte = hdd_read(header, 1)?
     let line_base = builtin.lossy_to[i64](line_base_byte) - (if line_base_byte >= 128 { 256 } else { 0 })
-    let line_range = try hdd_read(header, 1)
-    let opcode_base = try hdd_read(header, 1)
+    let line_range = hdd_read(header, 1)?
+    let opcode_base = hdd_read(header, 1)?
     if minimum == 0 || max_ops == 0 || line_range == 0 || opcode_base == 0 { return Err(HDD_INVALID_DWARF) }
     let operands = DomainVec[u64].new()
     defer operands.drop()
-    for i in 1..builtin.lossy_to[i64](opcode_base) { operands.push(try hdd_read(header, 1)) }
+    for i in 1..builtin.lossy_to[i64](opcode_base) { operands.push(hdd_read(header, 1)?) }
     let directories = DomainVec[String].new()
     defer directories.drop()
-    let root = try hdd_form_text(image, unit, unit.directory)
+    let root = hdd_form_text(image, unit, unit.directory)?
     if version == 5 {
-        try hdd_line_v5_entries(image, unit, encoding, header, directories, directories, true, root)
-        try hdd_line_v5_entries(image, unit, encoding, header, files, directories, false, root)
+        hdd_line_v5_entries(image, unit, encoding, header, directories, directories, true, root)?
+        hdd_line_v5_entries(image, unit, encoding, header, files, directories, false, root)?
     } else {
         directories.push(root)
         files.push("")
         while true {
-            let name = try hdd_read_cstr(header)
+            let name = hdd_read_cstr(header)?
             if name == "" { break }
             directories.push(hdd_debug_path(root, name))
         }
         while true {
-            let entry = try hdd_old_line_file(header)
+            let entry = hdd_old_line_file(header)?
             if entry.path == "" { break }
             files.push(hdd_line_file(entry, directories))
         }
@@ -675,7 +675,7 @@ fn hdd_read_die(reader: HddReader, unit: HddUnit, abbrev: HddAbbrev, fields: Dom
     mut die: HddDie) -> Result[HddDie, String] {
     for i in abbrev.first..abbrev.end {
         let attr = fields.index_get(i)
-        let value = try hdd_read_form(reader, unit.encoding, attr.form, attr.implicit)
+        let value = hdd_read_form(reader, unit.encoding, attr.form, attr.implicit)?
         match attr.name {
             0x03 => { die.name = value },
             0x11 => { die.low = value },
@@ -697,7 +697,7 @@ fn hdd_read_unit_attributes(reader: HddReader, mut unit: HddUnit, abbrev: HddAbb
     fields: DomainVec[HddAttribute]) -> Result[HddUnit, String] {
     for i in abbrev.first..abbrev.end {
         let attr = fields.index_get(i)
-        let value = try hdd_read_form(reader, unit.encoding, attr.form, attr.implicit)
+        let value = hdd_read_form(reader, unit.encoding, attr.form, attr.implicit)?
         match attr.name {
             0x10 => { unit.line_offset = value },
             0x11 => { unit.low_pc = value },
@@ -721,29 +721,29 @@ fn hdd_read_dies(image: HddObject, reader: HddReader, info: HddSection,
         fields.drop()
         abbreviations.drop()
     }
-    try hdd_abbreviations(image, unit.abbrev_offset, abbreviations, fields)
-    let root_code = try hdd_read_uleb(reader)
-    let root = try hdd_find_abbrev(abbreviations, root_code)
-    unit = try hdd_read_unit_attributes(reader, unit, root, fields)
+    hdd_abbreviations(image, unit.abbrev_offset, abbreviations, fields)?
+    let root_code = hdd_read_uleb(reader)?
+    let root = hdd_find_abbrev(abbreviations, root_code)?
+    unit = hdd_read_unit_attributes(reader, unit, root, fields)?
     if root.children { parents.push(-1) }
     while !parents.is_empty() {
         let offset = reader.position.index_get(0) - info.start
-        let code = try hdd_read_uleb(reader)
+        let code = hdd_read_uleb(reader)?
         if code == 0 {
             let _popped = parents.pop()
             continue
         }
-        let abbrev = try hdd_find_abbrev(abbreviations, code)
+        let abbrev = hdd_find_abbrev(abbreviations, code)?
         let mut parent = parents.index_get(parents.len() - 1)
         if abbrev.tag == HDD_TAG_SUBPROGRAM || abbrev.tag == HDD_TAG_INLINED_SUBROUTINE {
             let index = dies.len()
             let die = HddDie { offset: offset, parent: parent }
-            dies.push(try hdd_read_die(reader, unit, abbrev, fields, die))
+            dies.push(hdd_read_die(reader, unit, abbrev, fields, die)?)
             parent = index
         } else {
             for i in abbrev.first..abbrev.end {
                 let attr = fields.index_get(i)
-                let _value = try hdd_read_form(reader, unit.encoding, attr.form, attr.implicit)
+                let _value = hdd_read_form(reader, unit.encoding, attr.form, attr.implicit)?
             }
         }
         if abbrev.children { parents.push(parent) }
@@ -760,13 +760,13 @@ fn hdd_dwarf4_ranges(image: HddObject, unit: HddUnit, offset: u64, target: u64) 
     defer reader.position.drop()
     let width = unit.encoding.address_size
     let marker: u64 = if width == 8 { 18446744073709551615 } else { 4294967295 }
-    let mut base = try hdd_form_address(image, unit, unit.low_pc)
+    let mut base = hdd_form_address(image, unit, unit.low_pc)?
     while true {
-        let low = try hdd_read(reader, width)
-        let high = try hdd_read(reader, width)
+        let low = hdd_read(reader, width)?
+        let high = hdd_read(reader, width)?
         if low == 0 && high == 0 { return Ok(false) }
         if low == marker { base = high }
-        else if hdd_target_in(target, try hdd_add_address(base, low), try hdd_add_address(base, high)) {
+        else if hdd_target_in(target, hdd_add_address(base, low)?, hdd_add_address(base, high)?) {
             return Ok(true)
         }
     }
@@ -781,36 +781,36 @@ fn hdd_dwarf5_ranges(image: HddObject, unit: HddUnit, ranges: HddForm, target: u
     let Some(section) = hdd_find_section(image, ".debug_rnglists") else { return Err(HDD_INVALID_DWARF) }
     let mut offset = ranges.number
     if ranges.code == HDD_FORM_RNGLISTX {
-        let relative = try hdd_section_word(image, section, unit.ranges_base, offset, unit.encoding.offset_size)
-        offset = try hdd_add_address(unit.ranges_base, relative)
+        let relative = hdd_section_word(image, section, unit.ranges_base, offset, unit.encoding.offset_size)?
+        offset = hdd_add_address(unit.ranges_base, relative)?
     }
     if offset >= builtin.lossy_to[u64](section.end - section.start) { return Err(HDD_INVALID_DWARF) }
     let reader = hdd_reader(image, section.start + builtin.lossy_to[i64](offset), section.end)
     defer reader.position.drop()
     let width = unit.encoding.address_size
-    let mut base = try hdd_form_address(image, unit, unit.low_pc)
+    let mut base = hdd_form_address(image, unit, unit.low_pc)?
     while true {
-        let kind = try hdd_read(reader, 1)
+        let kind = hdd_read(reader, 1)?
         if kind == 0 { return Ok(false) } // DW_RLE_end_of_list
         if kind == 1 {
-            base = try hdd_indexed_address(image, unit, try hdd_read_uleb(reader))
+            base = hdd_indexed_address(image, unit, hdd_read_uleb(reader)?)?
             continue
         }
         if kind == 5 {
-            base = try hdd_read(reader, width)
+            base = hdd_read(reader, width)?
             continue
         }
         let low = match kind {
-            2 | 3 => try hdd_indexed_address(image, unit, try hdd_read_uleb(reader)),
-            4 => try hdd_add_address(base, try hdd_read_uleb(reader)),
-            6 | 7 => try hdd_read(reader, width),
+            2 | 3 => hdd_indexed_address(image, unit, hdd_read_uleb(reader)?)?,
+            4 => hdd_add_address(base, hdd_read_uleb(reader)?)?,
+            6 | 7 => hdd_read(reader, width)?,
             _ => { return Err(HDD_INVALID_DWARF) },
         }
         let high = match kind {
-            2 => try hdd_indexed_address(image, unit, try hdd_read_uleb(reader)),
-            3 | 7 => try hdd_add_address(low, try hdd_read_uleb(reader)),
-            4 => try hdd_add_address(base, try hdd_read_uleb(reader)),
-            6 => try hdd_read(reader, width),
+            2 => hdd_indexed_address(image, unit, hdd_read_uleb(reader)?)?,
+            3 | 7 => hdd_add_address(low, hdd_read_uleb(reader)?)?,
+            4 => hdd_add_address(base, hdd_read_uleb(reader)?)?,
+            6 => hdd_read(reader, width)?,
             _ => { return Err(HDD_INVALID_DWARF) },
         }
         if hdd_target_in(target, low, high) { return Ok(true) }
@@ -821,13 +821,13 @@ fn hdd_dwarf5_ranges(image: HddObject, unit: HddUnit, ranges: HddForm, target: u
 fn hdd_die_contains(image: HddObject, unit: HddUnit, die: HddDie, target: u64) -> Result[bool, String] {
     if die.ranges.code != 0 {
         if unit.encoding.version >= 5 { return hdd_dwarf5_ranges(image, unit, die.ranges, target) }
-        let offset = try hdd_add_address(unit.ranges_base, die.ranges.number)
+        let offset = hdd_add_address(unit.ranges_base, die.ranges.number)?
         return hdd_dwarf4_ranges(image, unit, offset, target)
     }
     if die.low.code == 0 || die.high.code == 0 { return Ok(false) }
-    let low = try hdd_form_address(image, unit, die.low)
-    let high = if hdd_form_is_address(die.high) { try hdd_form_address(image, unit, die.high) }
-        else { try hdd_add_address(low, die.high.number) }
+    let low = hdd_form_address(image, unit, die.low)?
+    let high = if hdd_form_is_address(die.high) { hdd_form_address(image, unit, die.high)? }
+        else { hdd_add_address(low, die.high.number)? }
     return Ok(hdd_target_in(target, low, high))
 }
 
@@ -855,7 +855,7 @@ fn hdd_die_name(image: HddObject, unit: HddUnit, dies: DomainVec[HddDie], mut in
         if reference.code == 0 { break }
         if reference.code != HDD_FORM_REF_ADDR && (reference.code < 0x11 || reference.code > 0x15) { break }
         let offset = if reference.code == HDD_FORM_REF_ADDR { reference.number }
-            else { try hdd_add_address(builtin.lossy_to[u64](unit.start), reference.number) }
+            else { hdd_add_address(builtin.lossy_to[u64](unit.start), reference.number)? }
         index = hdd_die_index(dies, builtin.lossy_to[i64](offset))
         if index < 0 { break }
     }
@@ -869,7 +869,7 @@ fn hdd_inflate_zlib(bytes: DomainBytes, start: i64, end: i64, size: i64) -> Resu
     if (cmf & 15) != 8 || cmf / 16 > 7 || (flags & 32) != 0 || (cmf * 256 + flags) % 31 != 0 {
         return Err(HDD_INVALID_DWARF)
     }
-    let decoded = try hdd_inflate_raw(bytes, start + 2, end - 4, size)
+    let decoded = hdd_inflate_raw(bytes, start + 2, end - 4, size)?
     let mut a = 1
     let mut b = 0
     for i in 0..decoded.len() {
@@ -927,7 +927,7 @@ fn hdd_huffman_symbol(bits: HddDeflateBits, tree: HddHuffman) -> Result[i64, Str
     let mut first = 0
     let mut index = 0
     for width in 1..16 {
-        code = code * 2 + (try hdd_deflate_bits(bits, 1))
+        code = code * 2 + (hdd_deflate_bits(bits, 1)?)
         let count = tree.counts.index_get(width)
         if code >= first && code - first < count { return Ok(tree.symbols.index_get(index + code - first)) }
         index += count
@@ -945,21 +945,21 @@ fn hdd_deflate_tables(bits: HddDeflateBits, fixed: bool, alphabet: HddHuffman,
             lengths.push(width)
         }
         for i in 0..32 { lengths.push(5) }
-        try hdd_huffman(lengths, 0, 288, literal)
+        hdd_huffman(lengths, 0, 288, literal)?
         return hdd_huffman(lengths, 288, 32, distance)
     }
-    let literals = (try hdd_deflate_bits(bits, 5)) + 257
-    let distances = (try hdd_deflate_bits(bits, 5)) + 1
-    let alphabet_size = (try hdd_deflate_bits(bits, 4)) + 4
+    let literals = (hdd_deflate_bits(bits, 5)?) + 257
+    let distances = (hdd_deflate_bits(bits, 5)?) + 1
+    let alphabet_size = (hdd_deflate_bits(bits, 4)?) + 4
     if literals > 286 { return Err(HDD_INVALID_DWARF) }
     let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
     for i in 0..19 { lengths.push(0) }
-    for i in 0..alphabet_size { lengths.set(order[i], try hdd_deflate_bits(bits, 3)) }
-    try hdd_huffman(lengths, 0, 19, alphabet)
+    for i in 0..alphabet_size { lengths.set(order[i], hdd_deflate_bits(bits, 3)?) }
+    hdd_huffman(lengths, 0, 19, alphabet)?
     lengths.clear()
     let total = literals + distances
     while lengths.len() < total {
-        let symbol = try hdd_huffman_symbol(bits, alphabet)
+        let symbol = hdd_huffman_symbol(bits, alphabet)?
         if symbol < 16 {
             lengths.push(symbol)
             continue
@@ -969,17 +969,17 @@ fn hdd_deflate_tables(bits: HddDeflateBits, fixed: bool, alphabet: HddHuffman,
         if symbol == 16 {
             if lengths.is_empty() { return Err(HDD_INVALID_DWARF) }
             value = lengths.index_get(lengths.len() - 1)
-            repeat = 3 + (try hdd_deflate_bits(bits, 2))
+            repeat = 3 + (hdd_deflate_bits(bits, 2)?)
         } else if symbol == 17 {
-            repeat = 3 + (try hdd_deflate_bits(bits, 3))
+            repeat = 3 + (hdd_deflate_bits(bits, 3)?)
         } else {
-            repeat = 11 + (try hdd_deflate_bits(bits, 7))
+            repeat = 11 + (hdd_deflate_bits(bits, 7)?)
         }
         if repeat > total - lengths.len() { return Err(HDD_INVALID_DWARF) }
         for i in 0..repeat { lengths.push(value) }
     }
     if lengths.index_get(256) == 0 { return Err(HDD_INVALID_DWARF) }
-    try hdd_huffman(lengths, 0, literals, literal)
+    hdd_huffman(lengths, 0, literals, literal)?
     return hdd_huffman(lengths, literals, distances, distance)
 }
 
@@ -987,7 +987,7 @@ fn hdd_deflate_block(bits: HddDeflateBits, literal: HddHuffman, distance: HddHuf
     output: DomainBytes, limit: i64) -> Result[void, String] {
     let bases = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
     while true {
-        let code = try hdd_huffman_symbol(bits, literal)
+        let code = hdd_huffman_symbol(bits, literal)?
         if code == 256 { return Ok(void) }
         if output.len() == limit || code > 285 { return Err(HDD_INVALID_DWARF) }
         if code < 256 {
@@ -996,13 +996,13 @@ fn hdd_deflate_block(bits: HddDeflateBits, literal: HddHuffman, distance: HddHuf
         }
         let length_index = code - 257
         let extra = if length_index < 8 || code == 285 { 0 } else { (length_index - 4) / 4 }
-        let length = bases[length_index] + (try hdd_deflate_bits(bits, extra))
-        let dist_code = try hdd_huffman_symbol(bits, distance)
+        let length = bases[length_index] + (hdd_deflate_bits(bits, extra)?)
+        let dist_code = hdd_huffman_symbol(bits, distance)?
         if dist_code > 29 { return Err(HDD_INVALID_DWARF) }
         let mut back = dist_code + 1
         if dist_code >= 4 {
             let shift = dist_code / 2 - 1
-            back = ((2 + dist_code % 2) << shift) + 1 + (try hdd_deflate_bits(bits, shift))
+            back = ((2 + dist_code % 2) << shift) + 1 + (hdd_deflate_bits(bits, shift)?)
         }
         if back > output.len() || length > limit - output.len() { return Err(HDD_INVALID_DWARF) }
         // Recent output, including bytes appended by this match, is the window.
@@ -1036,21 +1036,21 @@ fn hdd_deflate_stream(bits: HddDeflateBits, output: DomainBytes, size: i64) -> R
     }
     let mut final = false
     while !final {
-        final = (try hdd_deflate_bits(bits, 1)) != 0
-        let kind = try hdd_deflate_bits(bits, 2)
+        final = (hdd_deflate_bits(bits, 1)?) != 0
+        let kind = hdd_deflate_bits(bits, 2)?
         if kind == 0 {
             bits.position.set(0, hdd_align(bits.position.index_get(0), 8))
-            let length = try hdd_deflate_bits(bits, 16)
-            let complement = try hdd_deflate_bits(bits, 16)
+            let length = hdd_deflate_bits(bits, 16)?
+            let complement = hdd_deflate_bits(bits, 16)?
             if (length ^ complement) != 65535 || length > size - output.len() { return Err(HDD_INVALID_DWARF) }
             for i in 0..length {
-                let byte = try hdd_deflate_bits(bits, 8)
+                let byte = hdd_deflate_bits(bits, 8)?
                 output.push_byte(builtin.lossy_to[u8](byte)) catch { return Err(HDD_INVALID_DWARF) }
             }
         } else {
             if kind == 3 { return Err(HDD_INVALID_DWARF) }
-            try hdd_deflate_tables(bits, kind == 1, alphabet, literal, distance, lengths)
-            try hdd_deflate_block(bits, literal, distance, output, size)
+            hdd_deflate_tables(bits, kind == 1, alphabet, literal, distance, lengths)?
+            hdd_deflate_block(bits, literal, distance, output, size)?
         }
     }
     if hdd_align(bits.position.index_get(0), 8) != bits.end { return Err(HDD_INVALID_DWARF) }

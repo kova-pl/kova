@@ -1,0 +1,302 @@
+//! M25-A Conformance & Micro-Benchmark Tests: `ObjectPool[T]` + 64-bit generational `PoolHandle[T]`.
+
+package m25_a_object_pool_test
+
+import std.collections.{Vec}
+import std.ffi.{out_i64}
+import std.fmt.{fmt_i64}
+import std.io.{println}
+import std.mem.object_pool.{ObjectPool, PoolError, PoolHandle}
+import std.time.{Instant}
+
+@unique
+struct DropNode {
+    id: i64,
+    self_handle: PoolHandle[DropNode],
+    drop_count: *mut i64,
+    drop_order: *mut i64,
+}
+
+impl Drop for DropNode {
+    fn drop(move self) -> void {
+        unsafe {
+            *self.drop_count = *self.drop_count + 1
+            *self.drop_order = *self.drop_order * 10 + self.id
+        }
+    }
+}
+
+fn load_counter(p: *mut i64) -> i64 {
+    return unsafe { *p }
+}
+
+fn check_pool_with_question_mark(mut pool: ObjectPool[i64], h: PoolHandle[i64]) -> Result[i64, PoolError] {
+    let val = pool.get_copy(h)?
+    return Ok(val * 2)
+}
+
+fn test_handle_layout_and_null() -> void {
+    assert_eq(sizeof[PoolHandle[i64]](), 8)
+    assert_eq(sizeof[PoolHandle[DropNode]](), 8)
+    let n = PoolHandle[i64].null()
+    assert(n.is_null())
+    assert_eq(n.slot_index(), 0)
+    assert_eq(n.generation, 0)
+    let raw = PoolHandle[i64] { index: 42, generation: 7 }.to_raw()
+    let rt = PoolHandle[i64].from_raw(raw)
+    assert(!rt.is_null())
+    assert_eq(rt.slot_index(), 42)
+    assert_eq(rt.generation, 7)
+    assert(rt.eq(PoolHandle[i64] { index: 42, generation: 7 }))
+    assert(rt.ne(n))
+}
+
+fn test_basic_crud_and_stale_rejection() -> void {
+    let mut pool = ObjectPool[i64].with_capacity(4)
+    assert(pool.is_empty())
+    assert_eq(pool.len(), 0)
+    assert(pool.capacity() >= 4)
+
+    let h0 = pool.insert(100)
+    let h1 = pool.insert(200)
+    let h2 = pool.insert(300)
+    assert_eq(pool.len(), 3)
+    assert(!pool.is_empty())
+    assert(pool.contains(h0))
+    assert(pool.contains(h1))
+    assert(pool.contains(h2))
+    assert_eq(check_pool_with_question_mark(mut pool, h1) catch { -1 }, 400)
+
+    // Direct slice get / get_mut + closure with_ref / with_mut
+    let Some(s0) = pool.get(h0) else { assert(false); return }
+    assert_eq(s0[0], 100)
+    let Some(mut m1) = pool.get_mut(h1) else { assert(false); return }
+    m1[0] = 250
+    let read_back = pool.with_ref[i64](h1, |v: i64| { v + 5 }) catch { -1 }
+    assert_eq(read_back, 255)
+    let updated = pool.with_mut[i64](h2, |mut v: i64| {
+        v = v + 77
+        v
+    }) catch { -1 }
+    assert_eq(updated, 377)
+    assert_eq(pool.get_copy(h2) catch { -1 }, 377)
+
+    // Remove h1 -> AlreadyRemoved before reuse
+    let Some(removed) = pool.remove(h1) else { assert(false); return }
+    assert_eq(removed, 250)
+    assert_eq(pool.len(), 2)
+    assert(!pool.contains(h1))
+    assert(pool.get(h1).is_none())
+    assert(pool.remove(h1).is_none())
+    let already_removed = match pool.validate(h1) {
+        Err(PoolError.AlreadyRemoved) => true,
+        _ => false,
+    }
+    assert(already_removed)
+
+    // Reuse slot 1 -> generation bumped, h1 now yields StaleHandle!
+    let h1_new = pool.insert(999)
+    assert_eq(h1_new.slot_index(), h1.slot_index())
+    assert_eq(h1_new.generation, h1.generation + 1)
+    assert(pool.contains(h1_new))
+    assert(!pool.contains(h1))
+    let is_stale = match pool.validate(h1) {
+        Err(PoolError.StaleHandle) => true,
+        _ => false,
+    }
+    assert(is_stale)
+    assert_eq(pool.get_copy(h1_new) catch { -1 }, 999)
+
+    // InvalidIndex & Null handle rejection
+    let bogus = PoolHandle[i64] { index: 9999, generation: 1 }
+    let is_invalid = match pool.validate(bogus) {
+        Err(PoolError.InvalidIndex) => true,
+        _ => false,
+    }
+    assert(is_invalid)
+    let null_stale = match pool.validate(PoolHandle[i64].null()) {
+        Err(PoolError.StaleHandle) => true,
+        _ => false,
+    }
+    assert(null_stale)
+}
+
+fn test_budget_and_generation_wrap_safety() -> void {
+    let mut bounded = ObjectPool[i64].bounded("test.bounded", 2) catch {
+        assert(false)
+        ObjectPool[i64].new()
+    }
+    assert_eq(bounded.name(), "test.bounded")
+    assert_eq(bounded.max_capacity(), 2)
+    let a = bounded.try_insert(10) catch { assert(false); PoolHandle[i64].null() }
+    let b = bounded.try_insert(20) catch { assert(false); PoolHandle[i64].null() }
+    let is_full = match bounded.try_insert(30) {
+        Err(PoolError.PoolFull) => true,
+        _ => false,
+    }
+    assert(is_full)
+    assert(bounded.delete(a).is_ok())
+    // Slot recycled inside budget
+    let c = bounded.try_insert(30) catch { assert(false); PoolHandle[i64].null() }
+    assert_eq(c.slot_index(), a.slot_index())
+    assert_eq(c.generation, 2)
+    assert(bounded.contains(b))
+
+    // Generation wrap safety at u32::MAX (4294967295): removing retires slot permanently
+    let mut wrap_pool = ObjectPool[i64].new()
+    let h_orig = wrap_pool.insert(7)
+    let Some(h_max) = wrap_pool.__set_slot_gen_for_test(h_orig, 4294967295) else {
+        assert(false)
+        return
+    }
+    assert_eq(h_max.generation, 4294967295)
+    let Some(v) = wrap_pool.remove(h_max) else { assert(false); return }
+    assert_eq(v, 7)
+    assert_eq(wrap_pool.retired_slots(), 1)
+    assert(!wrap_pool.contains(h_max))
+    assert(!wrap_pool.contains(h_orig))
+
+    // Next insert MUST allocate a fresh slot (index 1, gen 1) and NEVER issue gen 0 or reuse retired slot 0!
+    let h_fresh = wrap_pool.insert(88)
+    assert(h_fresh.slot_index() != h_max.slot_index())
+    assert_eq(h_fresh.generation, 1)
+    assert(!h_fresh.is_null())
+    assert_eq(wrap_pool.get_copy(h_fresh) catch { -1 }, 88)
+}
+
+fn test_insert_with_for_each_drain_and_drop_counts() -> void {
+    let mut drops = out_i64()
+    let mut order = out_i64()
+    let drops_ptr = drops.as_mut_ptr()
+    let order_ptr = order.as_mut_ptr()
+
+    {
+        let mut pool = ObjectPool[DropNode].new()
+        let h1 = pool.insert_with(|h| {
+            DropNode { id: 1, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        })
+        let h2 = pool.insert_with(|h| {
+            DropNode { id: 2, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        })
+        let h3 = pool.insert_with(|h| {
+            DropNode { id: 3, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        })
+        let h4 = pool.insert_with(|h| {
+            DropNode { id: 4, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        })
+
+        // Verify self-handle stored by insert_with matches returned handle
+        let same_h2 = pool.with_ref[bool](h2, |n: DropNode| { n.self_handle.eq(h2) }) catch { false }
+        assert(same_h2)
+
+        // fold, for_each & for_each_mut
+        let sum_fold = pool.fold[i64](0, |acc: i64, _h: PoolHandle[DropNode], n: DropNode| { acc + n.id })
+        assert_eq(sum_fold, 10)
+        let mut visited_sum = out_i64()
+        let vptr = visited_sum.as_mut_ptr()
+        pool.for_each(|_h: PoolHandle[DropNode], n: DropNode| {
+            unsafe { *vptr = *vptr + n.id }
+        })
+        assert_eq(load_counter(vptr), 10)
+        pool.for_each_mut(|_h: PoolHandle[DropNode], mut n: DropNode| { n.id = n.id * 10 })
+        let sum_scaled = pool.fold[i64](0, |acc: i64, _h: PoolHandle[DropNode], n: DropNode| { acc + n.id })
+        assert_eq(sum_scaled, 100)
+        pool.for_each_mut(|_h: PoolHandle[DropNode], mut n: DropNode| { n.id = n.id / 10 })
+
+        // delete(h2) drops id=2 immediately
+        assert(pool.delete(h2).is_ok())
+        assert_eq(load_counter(drops_ptr), 1)
+        assert_eq(load_counter(order_ptr), 2)
+
+        // drain_all drops remaining live slots (1, 3, 4) in deterministic index order
+        let mut drained = out_i64()
+        let drptr = drained.as_mut_ptr()
+        pool.drain_all(|_h: PoolHandle[DropNode], n: DropNode| {
+            unsafe { *drptr = *drptr * 10 + n.id }
+        })
+        assert_eq(load_counter(drptr), 134)
+        assert_eq(pool.len(), 0)
+        assert_eq(load_counter(drops_ptr), 4)
+        assert_eq(load_counter(order_ptr), 2134)
+        assert(!pool.contains(h1))
+        assert(!pool.contains(h3))
+        assert(!pool.contains(h4))
+
+        // Re-populate and test clear() + ObjectPool::drop on scope exit
+        let ha = pool.insert_with(|h| {
+            DropNode { id: 5, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        })
+        let hb = pool.insert_with(|h| {
+            DropNode { id: 6, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        })
+        let clear_expected = if ha.slot_index() < hb.slot_index() { 213456 } else { 213465 }
+        pool.clear()
+        assert_eq(pool.len(), 0)
+        assert_eq(load_counter(drops_ptr), 6)
+        assert_eq(load_counter(order_ptr), clear_expected)
+
+        let hc = pool.insert_with(|h| {
+            DropNode { id: 7, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        })
+        let hd = pool.insert_with(|h| {
+            DropNode { id: 8, self_handle: h, drop_count: drops_ptr, drop_order: order_ptr }
+        })
+        let _ = hc.slot_index() + hd.slot_index()
+    }
+    // Pool dropped on scope exit -> id=7 and id=8 dropped deterministically!
+    assert_eq(load_counter(drops_ptr), 8)
+}
+
+fn run_lookup_microbench() -> void {
+    let count: i64 = 1024
+    let rounds: i64 = 200
+    let mut pool = ObjectPool[i64].with_capacity(count)
+    let mut handles = Vec[PoolHandle[i64]].with_capacity(count)
+    let mut raw_vec = Vec[i64].with_capacity(count)
+    let mut i: i64 = 0
+    while i < count {
+        handles.push(pool.insert(i * 3 + 1))
+        raw_vec.push(i * 3 + 1)
+        i += 1
+    }
+
+    let t0 = Instant.now()
+    let mut sum_raw: i64 = 0
+    let mut r: i64 = 0
+    while r < rounds {
+        let mut j: i64 = 0
+        while j < count {
+            sum_raw += raw_vec.index_get(j)
+            j += 1
+        }
+        r += 1
+    }
+    let raw_ns = t0.elapsed_ns()
+
+    let t1 = Instant.now()
+    let mut sum_pool: i64 = 0
+    r = 0
+    while r < rounds {
+        let mut j: i64 = 0
+        while j < count {
+            let h = handles.index_get(j)
+            sum_pool += pool.get_copy(h) catch { 0 }
+            j += 1
+        }
+        r += 1
+    }
+    let pool_ns = t1.elapsed_ns()
+
+    assert_eq(sum_pool, sum_raw)
+    println("m25_a_object_pool microbench (204800 lookups): raw_ns=" + fmt_i64(raw_ns) + " pool_ns=" + fmt_i64(pool_ns))
+}
+
+fn main() -> i64 {
+    test_handle_layout_and_null()
+    test_basic_crud_and_stale_rejection()
+    test_budget_and_generation_wrap_safety()
+    test_insert_with_for_each_drain_and_drop_counts()
+    run_lookup_microbench()
+    println("m25_a_object_pool_test PASS")
+    return 0
+}

@@ -107,10 +107,10 @@ pub fn build_json_string(text: String, start: i64) -> Result[BuildJsonString, St
         if ch < 32 { return Err("unescaped JSON control character") }
         if ch != 92 { build_buf_push_byte(out, ch); continue }
         let escape = build_str_at(text, pos); pos += 1
-        if escape == 117 { let mut code = try build_json_hex4(text, pos); pos += 4
+        if escape == 117 { let mut code = build_json_hex4(text, pos)?; pos += 4
             if code >= 55296 && code <= 56319 {
                 if build_str_at(text, pos) != 92 || build_str_at(text, pos + 1) != 117 { return Err("missing JSON low surrogate") }
-                let low = try build_json_hex4(text, pos + 2)
+                let low = build_json_hex4(text, pos + 2)?
                 if low < 56320 || low > 57343 { return Err("invalid JSON low surrogate") }
                 code = 65536 + (code - 55296) * 1024 + low - 56320; pos += 6
             } else if code >= 56320 && code <= 57343 { return Err("unpaired JSON low surrogate") }
@@ -128,15 +128,15 @@ pub fn build_json_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
 pub fn build_json_scan(text: String, start: i64, depth: i64) -> Result[i64, String] {
     if depth > 64 { return Err("JSON nesting limit") }
     let mut pos = build_json_ws(text, start); let ch = build_str_at(text, pos)
-    if ch == 34 { return Ok((try build_json_string(text, pos)).end) }
+    if ch == 34 { return Ok((build_json_string(text, pos)?).end) }
     if ch == 123 || ch == 91 { let close = if ch == 123 { 125 } else { 93 }; pos = build_json_ws(text, pos + 1)
         if build_str_at(text, pos) == close { return Ok(pos + 1) }
         while true {
-            if ch == 123 { pos = build_json_ws(text, (try build_json_string(text, pos)).end)
+            if ch == 123 { pos = build_json_ws(text, (build_json_string(text, pos)?).end)
                 if build_str_at(text, pos) != 58 { return Err("expected JSON colon") }
                 pos += 1
             }
-            pos = build_json_ws(text, try build_json_scan(text, pos, depth + 1))
+            pos = build_json_ws(text, build_json_scan(text, pos, depth + 1)?)
             if build_str_at(text, pos) == close { return Ok(pos + 1) }
             if build_str_at(text, pos) != 44 { return Err("expected JSON comma") }
             pos = build_json_ws(text, pos + 1)
@@ -196,19 +196,19 @@ impl BuildJsonCursor {
         return Ok(true)
     }
     pub fn next_object_field(self) -> Result[Option[String], String] {
-        if !(try self.next(123)) { return Ok(None) }
-        let name = try self.read_string(); self.skip_ws()
+        if !(self.next(123)?) { return Ok(None) }
+        let name = self.read_string()?; self.skip_ws()
         if self.peek_byte() != 58 { return Err("expected JSON colon") }
         self.state.set(0, self.state.index_get(0) + 1)
         return Ok(Some(name))
     }
     pub fn next_array_elem(self) -> Result[bool, String] { return self.next(91) }
-    pub fn read_string(self) -> Result[String, String] { self.skip_ws(); let decoded = try build_json_string(self.text, self.state.index_get(0)); self.state.set(0, decoded.end); return Ok(decoded.value) }
+    pub fn read_string(self) -> Result[String, String] { self.skip_ws(); let decoded = build_json_string(self.text, self.state.index_get(0))?; self.state.set(0, decoded.end); return Ok(decoded.value) }
     pub fn read_raw_value(self) -> Result[String, String] {
-        self.skip_ws(); let start = self.state.index_get(0); let end = try build_json_scan(self.text, start, 0); self.state.set(0, end)
+        self.skip_ws(); let start = self.state.index_get(0); let end = build_json_scan(self.text, start, 0)?; self.state.set(0, end)
         return Ok(build_str_slice(self.text, start, end))
     }
-    pub fn skip_value(self) -> Result[void, String] { let _value = try self.read_raw_value(); return Ok(void) }
+    pub fn skip_value(self) -> Result[void, String] { let _value = self.read_raw_value()?; return Ok(void) }
 }
 
 pub fn build_json_text(text: String, key: String) -> String { let raw = build_json_raw(text, key); let cursor = BuildJsonCursor.create(raw); defer cursor.close()
@@ -235,13 +235,13 @@ pub fn build_canonical_value(text: String, depth: i64) -> Result[String, String]
     let values = DomainVec[String].new(); defer names.drop(); defer values.drop()
     if first == 123 { cursor.expect_object_start() catch { return Err("invalid JSON object") }
         while true { let next = cursor.next_object_field() catch { return Err("invalid JSON field") }; let Some(name) = next else { break }
-            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; let value = try build_canonical_value(raw, depth + 1); let mut j = names.len(); names.push(name); values.push(value)
+            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; let value = build_canonical_value(raw, depth + 1)?; let mut j = names.len(); names.push(name); values.push(value)
             while j > 0 && build_less(name, names.index_get(j - 1)) { names.set(j, names.index_get(j - 1)); values.set(j, values.index_get(j - 1)); j -= 1 }
             names.set(j, name); values.set(j, value)
         }
     } else if first == 91 { cursor.expect_array_start() catch { return Err("invalid JSON array") }
         while cursor.next_array_elem() catch { return Err("invalid JSON array") } {
-            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; values.push(try build_canonical_value(raw, depth + 1))
+            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; values.push(build_canonical_value(raw, depth + 1)?)
         }
     } else {
         let raw = if first == 34 { build_quote(cursor.read_string() catch { return Err("invalid JSON string") })
@@ -275,7 +275,7 @@ pub fn build_json_array(text: String) -> Result[DomainVec[String], String] { let
 }
 
 pub fn build_string_array(text: String, separator: String) -> Result[String, String] {
-    let items = try build_json_array(text); let out = build_buf_new(); let mut i = 0
+    let items = build_json_array(text)?; let out = build_buf_new(); let mut i = 0
     while i < items.len() {
         let cursor = BuildJsonCursor.create(items.index_get(i)); defer cursor.close(); let item = cursor.read_string() catch { return Err("expected bmeta string element") }
         if i > 0 { build_buf_push_str(out, separator) }

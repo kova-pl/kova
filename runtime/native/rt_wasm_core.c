@@ -499,6 +499,11 @@ KEEL_WASM_ABI void* keel_arena_create(int64_t capacity) {
     return arena;
 }
 
+KEEL_WASM_ABI void keel_arena_set_label(void* arena, const char* label) {
+    (void)arena;
+    (void)label;
+}
+
 KEEL_WASM_ABI void keel_arena_destroy(void* arena) { keel_chunk_mgr_dispose(arena); }
 
 KEEL_WASM_ABI int64_t keel_arena_used(void* arena) { return keel_chunk_mgr_stats(arena).used_bytes; }

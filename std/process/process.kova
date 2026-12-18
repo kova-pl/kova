@@ -103,7 +103,7 @@ fn process_capture(handle: OpaqueHandle[ProcessCaptureTag], options: i64, max_by
     if status != 0 {
         return Err(process_status_error(builtin.to[i64](status)))
     }
-    let stdout = try process_take_bytes(handle, 0)
+    let stdout = process_take_bytes(handle, 0)?
     let stderr = process_take_bytes(handle, 1) catch error {
         stdout.drop()
         return Err(error)
@@ -130,10 +130,10 @@ fn run_process(program: String, arguments: []String, directory: Option[String], 
     }
     let handle = OpaqueHandle[ProcessCaptureTag].from_raw(handle)
     defer { unsafe { keel_process_capture_destroy(handle.raw()) } }
-    try process_set_arg(handle, 0, program)
+    process_set_arg(handle, 0, program)?
     let mut index = 0
     while index < arguments.len() {
-        try process_set_arg(handle, index + 1, arguments[index])
+        process_set_arg(handle, index + 1, arguments[index])?
         index += 1
     }
     if directory == None && env.len() == 0 {
@@ -144,10 +144,10 @@ fn run_process(program: String, arguments: []String, directory: Option[String], 
     if config == 0 { return Err(ProcessErr.System) }
     defer { unsafe { keel_process_capture_destroy(config) } }
     let options = OpaqueHandle[ProcessCaptureTag].from_raw(config)
-    try process_set_arg(options, 0, directory ?? "")
+    process_set_arg(options, 0, directory ?? "")?
     for i in 0..env.len() {
         if env[i] == "" { return Err(ProcessErr.InvalidArgument) }
-        try process_set_arg(options, i + 1, env[i])
+        process_set_arg(options, i + 1, env[i])?
     }
     return process_capture(handle, config, max_output_bytes, timeout_ns)
 }
@@ -317,8 +317,8 @@ impl Cmd {
     // Consumes the argument buffer, so a Cmd must not be reused after running.
     pub fn output(move self) -> Result[CmdOutput, ProcessErr] {
         defer self.drop()
-        let timeout = try self.timeout_ns()
-        let raw = try run_process(self.program, self.argv.as_slice(), self.directory, self.overrides.as_slice(), self.max_bytes, timeout)
+        let timeout = self.timeout_ns()?
+        let raw = run_process(self.program, self.argv.as_slice(), self.directory, self.overrides.as_slice(), self.max_bytes, timeout)?
         return Ok(CmdOutput {
             exit_code: raw.exit_code,
             signaled: raw.signaled,
@@ -329,7 +329,7 @@ impl Cmd {
     }
 
     pub fn output_checked(move self) -> Result[CmdOutput, ProcessErr] {
-        let output = try self.output()
+        let output = self.output()?
         if output.timed_out {
             output.drop()
             return Err(ProcessErr.TimedOut)
@@ -348,7 +348,7 @@ impl Cmd {
     }
 
     pub fn status(move self) -> Result[i64, ProcessErr] {
-        let output = try self.output()
+        let output = self.output()?
         if output.timed_out {
             output.drop()
             return Err(ProcessErr.TimedOut)
@@ -506,8 +506,8 @@ impl Child {
         if !unsafe { keel_cap_require(16) } { return Err(ProcessErr.PermissionDenied) }
         let mut packed = Bytes.new()
         defer packed.drop()
-        try pack_argument(mut packed, program)
-        for i in 0..args.len() { try pack_argument(mut packed, args[i]) }
+        pack_argument(mut packed, program)?
+        for i in 0..args.len() { pack_argument(mut packed, args[i])? }
         let fds: []mut i32 = [-1, -1, -1]
         let pid = unsafe {
             kova_pal_child_spawn(packed.as_mut_ptr(), builtin.lossy_to[usize](packed.len()),
@@ -567,7 +567,7 @@ impl Child {
                 self.status = terminate_group(self.pid)
                 return Err(ProcessErr.Canceled)
             }
-            if let Some(code) = try self.try_wait() { return Ok(code) }
+            if let Some(code) = self.try_wait()? { return Ok(code) }
             // waitpid has no portable readiness descriptor. Park between probes.
             let rc = park_retry()
             if rc == 4 || is_canceled() {

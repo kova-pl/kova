@@ -1,5 +1,5 @@
 //! Safe, pure YAML 1.2 Core Schema parser, serializer, `x.diag` diagnostics
-//! adapter, and `SerializeShape` / `DeserializeShape` + `x.config` bindings.
+//! adapter, and `SerializeShape` / `DeserializeShape` + `x.config_core` bindings.
 //!
 //! Security invariants:
 //! 1. Arbitrary type constructor tags (`!tag`, `!!python/object`, `!<...>`, `%TAG`)
@@ -12,7 +12,7 @@
 
 package x.yaml
 
-import x.config.{ConfigLayer, ConfigValue, config_encode_wire, load, resolve}
+import x.config_core.{ConfigLayer, ConfigValue, config_bind_file, config_wire_json}
 import x.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
 import std.fmt.{fmt_bool, fmt_i64}
 import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str}
@@ -498,7 +498,7 @@ fn yaml_charge_alias(
         .Seq(seq) => {
             let mut items = seq.last
             while let Some(item) = items {
-                cur_st = try yaml_charge_alias(item.value, cur_st, opts, span_start, span_end, line, col, depth + 1)
+                cur_st = yaml_charge_alias(item.value, cur_st, opts, span_start, span_end, line, col, depth + 1)?
                 items = item.previous
             }
         },
@@ -510,7 +510,7 @@ fn yaml_charge_alias(
                         "YAML alias expansion exceeded `max_expanded_bytes` quota (" + fmt_i64(opts.max_expanded_bytes) + ")"))
                 }
                 cur_st.expanded_bytes += entry.key.len()
-                cur_st = try yaml_charge_alias(entry.value, cur_st, opts, span_start, span_end, line, col, depth + 1)
+                cur_st = yaml_charge_alias(entry.value, cur_st, opts, span_start, span_end, line, col, depth + 1)?
                 entries = entry.previous
             }
         },
@@ -903,18 +903,18 @@ fn yaml_parse_double_quoted(text: String, mut st: YamlParseState) -> Result[(Str
                 st = yaml_advance_one(text, st)
             } else if code == 120 {
                 st = yaml_advance_one(text, st)
-                let cp = try yaml_read_hex_escape(text, st.pos, 2, esc_off, esc_line, esc_col)
-                try yaml_push_utf8_scalar(buf, cp, esc_off, st.pos + 2, esc_line, esc_col)
+                let cp = yaml_read_hex_escape(text, st.pos, 2, esc_off, esc_line, esc_col)?
+                yaml_push_utf8_scalar(buf, cp, esc_off, st.pos + 2, esc_line, esc_col)?
                 st = yaml_with_cursor(st, st.pos + 2, st.line, st.col + 2)
             } else if code == 117 {
                 st = yaml_advance_one(text, st)
-                let cp = try yaml_read_hex_escape(text, st.pos, 4, esc_off, esc_line, esc_col)
-                try yaml_push_utf8_scalar(buf, cp, esc_off, st.pos + 4, esc_line, esc_col)
+                let cp = yaml_read_hex_escape(text, st.pos, 4, esc_off, esc_line, esc_col)?
+                yaml_push_utf8_scalar(buf, cp, esc_off, st.pos + 4, esc_line, esc_col)?
                 st = yaml_with_cursor(st, st.pos + 4, st.line, st.col + 4)
             } else if code == 85 {
                 st = yaml_advance_one(text, st)
-                let cp = try yaml_read_hex_escape(text, st.pos, 8, esc_off, esc_line, esc_col)
-                try yaml_push_utf8_scalar(buf, cp, esc_off, st.pos + 8, esc_line, esc_col)
+                let cp = yaml_read_hex_escape(text, st.pos, 8, esc_off, esc_line, esc_col)?
+                yaml_push_utf8_scalar(buf, cp, esc_off, st.pos + 8, esc_line, esc_col)?
                 st = yaml_with_cursor(st, st.pos + 8, st.line, st.col + 8)
             } else {
                 return Err(yaml_err(YamlErrKind.InvalidEscape, esc_off, st.pos + 1, esc_line, esc_col,
@@ -1432,7 +1432,7 @@ fn yaml_resolve_plain_scalar(
     if raw == "false" || raw == "False" || raw == "FALSE" {
         return Ok(YamlValue.Bool(false))
     }
-    if let Some(iv) = try yaml_parse_core_int(raw, offset, end_offset, line, col) {
+    if let Some(iv) = yaml_parse_core_int(raw, offset, end_offset, line, col)? {
         return Ok(YamlValue.Int(iv))
     }
     if let Some(fv) = yaml_parse_core_float(raw) {
@@ -1479,7 +1479,7 @@ struct YamlNodeProps {
 
 @pure
 fn yaml_parse_node_props(text: String, mut st: YamlParseState, in_flow: bool) -> Result[YamlNodeProps, YamlError] {
-    try yaml_reject_if_tag(text, st)
+    yaml_reject_if_tag(text, st)?
     let mut anchor = ""
     let mut a_off = st.pos
     let mut a_end = st.pos
@@ -1510,7 +1510,7 @@ fn yaml_parse_node_props(text: String, mut st: YamlParseState, in_flow: bool) ->
         }
     }
 
-    try yaml_reject_if_tag(text, st)
+    yaml_reject_if_tag(text, st)?
     return Ok(YamlNodeProps {
         anchor: anchor,
         anchor_off: a_off,
@@ -1550,7 +1550,7 @@ fn yaml_parse_alias_ref(
         return Err(yaml_err(YamlErrKind.UndefinedAnchor, ref_off, ref_end, ref_line, ref_col,
             "undefined YAML alias `*" + name + "`"))
     }
-    let charged = try yaml_charge_alias(target, st, opts, ref_off, ref_end, ref_line, ref_col, depth)
+    let charged = yaml_charge_alias(target, st, opts, ref_off, ref_end, ref_line, ref_col, depth)?
     return Ok((target, charged))
 }
 
@@ -1596,7 +1596,7 @@ fn yaml_parse_flow_plain(text: String, mut st: YamlParseState) -> Result[(YamlVa
     }
     let end_off = st.pos
     let raw = yaml_trim_trailing_ws(text[start_off..end_off])
-    let val = try yaml_resolve_plain_scalar(raw, start_off, end_off, start_line, start_col)
+    let val = yaml_resolve_plain_scalar(raw, start_off, end_off, start_line, start_col)?
     return Ok((val, st))
 }
 
@@ -1686,7 +1686,7 @@ fn yaml_parse_flow_seq(
             st = yaml_advance_one(text, st)
             return Ok((YamlValue.Seq(seq), st))
         }
-        let (elem, next_st) = try yaml_parse_flow_value(text, st, opts, depth + 1)
+        let (elem, next_st) = yaml_parse_flow_value(text, st, opts, depth + 1)?
         seq = seq.push(elem)
         st = yaml_skip_flow_ws(text, next_st)
         if st.pos >= text.len() {
@@ -1734,7 +1734,7 @@ fn yaml_parse_flow_map(
             st = yaml_advance_one(text, st)
             return Ok((YamlValue.Map(map), st))
         }
-        try yaml_reject_if_tag(text, st)
+        yaml_reject_if_tag(text, st)?
         let key_off = st.pos
         let key_line = st.line
         let key_col = st.col
@@ -1742,12 +1742,12 @@ fn yaml_parse_flow_map(
         let mut key_str = ""
         if text[st.pos] == 34 {
             key_quoted = true
-            let (s, next_s) = try yaml_parse_double_quoted(text, st)
+            let (s, next_s) = yaml_parse_double_quoted(text, st)?
             key_str = s
             st = next_s
         } else if text[st.pos] == 39 {
             key_quoted = true
-            let (s, next_s) = try yaml_parse_single_quoted(text, st)
+            let (s, next_s) = yaml_parse_single_quoted(text, st)?
             key_str = s
             st = next_s
         } else {
@@ -1772,13 +1772,13 @@ fn yaml_parse_flow_map(
 
         let mut val = YamlValue.Null
         if st.pos < text.len() && text[st.pos] != 44 && text[st.pos] != 125 {
-            let (parsed_v, next_s) = try yaml_parse_flow_value(text, st, opts, depth + 1)
+            let (parsed_v, next_s) = yaml_parse_flow_value(text, st, opts, depth + 1)?
             val = parsed_v
             st = next_s
         }
 
         if opts.allow_merge_keys && !key_quoted && key_str == "<<" {
-            map = try yaml_apply_merge_entry(map, val, key_off, st.pos, key_line, key_col)
+            map = yaml_apply_merge_entry(map, val, key_off, st.pos, key_line, key_col)?
         } else {
             if map.has_explicit_key(key_str) {
                 return Err(yaml_err(YamlErrKind.DuplicateKey, key_off, key_end, key_line, key_col,
@@ -1814,11 +1814,11 @@ fn yaml_parse_flow_value(
     depth: i64,
 ) -> Result[(YamlValue, YamlParseState), YamlError] {
     st = yaml_skip_flow_ws(text, st)
-    let props = try yaml_parse_node_props(text, st, true)
+    let props = yaml_parse_node_props(text, st, true)?
     st = props.st
     if st.pos >= text.len() {
-        let reg = try yaml_register_anchor(st, opts, props.anchor, YamlValue.Null,
-            props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+        let reg = yaml_register_anchor(st, opts, props.anchor, YamlValue.Null,
+            props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)?
         return Ok((YamlValue.Null, reg))
     }
 
@@ -1836,30 +1836,30 @@ fn yaml_parse_flow_value(
     let mut val = YamlValue.Null
 
     if b == 91 {
-        let (v, next_s) = try yaml_parse_flow_seq(text, st, opts, depth)
+        let (v, next_s) = yaml_parse_flow_seq(text, st, opts, depth)?
         val = v
         st = next_s
     } else if b == 123 {
-        let (v, next_s) = try yaml_parse_flow_map(text, st, opts, depth)
+        let (v, next_s) = yaml_parse_flow_map(text, st, opts, depth)?
         val = v
         st = next_s
     } else if b == 34 {
-        let (s, next_s) = try yaml_parse_double_quoted(text, st)
+        let (s, next_s) = yaml_parse_double_quoted(text, st)?
         val = YamlValue.Str(s)
         st = next_s
     } else if b == 39 {
-        let (s, next_s) = try yaml_parse_single_quoted(text, st)
+        let (s, next_s) = yaml_parse_single_quoted(text, st)?
         val = YamlValue.Str(s)
         st = next_s
     } else {
-        let (v, next_s) = try yaml_parse_flow_plain(text, st)
+        let (v, next_s) = yaml_parse_flow_plain(text, st)?
         val = v
         st = next_s
     }
 
     st = yaml_pop_active_anchor(st, had_anchor)
-    st = try yaml_register_anchor(st, opts, props.anchor, val,
-        props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+    st = yaml_register_anchor(st, opts, props.anchor, val,
+        props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)?
     return Ok((val, st))
 }
 
@@ -1967,7 +1967,7 @@ fn yaml_parse_inline_value(
         return Err(yaml_err(YamlErrKind.MaxDepthExceeded, st.pos, st.pos + 1, st.line, st.col,
             "YAML nesting exceeded `max_depth` (" + fmt_i64(opts.max_depth) + ")"))
     }
-    let props = try yaml_parse_node_props(text, st, false)
+    let props = yaml_parse_node_props(text, st, false)?
     st = props.st
 
     // Check if nothing remains on this line (e.g. `key: &anchor\n  nested: 1`).
@@ -1977,7 +1977,7 @@ fn yaml_parse_inline_value(
         if st.pos < text.len() && yaml_is_eol(text[st.pos]) {
             st = yaml_advance_one(text, st)
         }
-        let look = try yaml_peek_next_significant_line(text, st)
+        let look = yaml_peek_next_significant_line(text, st)?
         if look.eof || look.doc_end || look.doc_start || look.indent <= min_indent_for_block {
             // Special case: `key:\n- item` allows a block sequence at `look.indent == min_indent_for_block`
             // when `look` starts with `-` and `min_indent_for_block >= 0`.
@@ -1986,23 +1986,23 @@ fn yaml_parse_inline_value(
                 let had_a = props.anchor != ""
                 st = yaml_with_cursor(st, look.content_pos, look.line, look.indent + 1)
                 st = yaml_push_active_anchor(st, props.anchor)
-                let (seq_v, next_s) = try yaml_parse_block_seq(text, st, opts, look.indent, depth + 1)
+                let (seq_v, next_s) = yaml_parse_block_seq(text, st, opts, look.indent, depth + 1)?
                 st = yaml_pop_active_anchor(next_s, had_a)
-                st = try yaml_register_anchor(st, opts, props.anchor, seq_v,
-                    props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+                st = yaml_register_anchor(st, opts, props.anchor, seq_v,
+                    props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)?
                 return Ok((seq_v, st))
             }
-            let reg = try yaml_register_anchor(st, opts, props.anchor, YamlValue.Null,
-                props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+            let reg = yaml_register_anchor(st, opts, props.anchor, YamlValue.Null,
+                props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)?
             return Ok((YamlValue.Null, reg))
         }
         let had_a = props.anchor != ""
         st = yaml_with_cursor(st, look.content_pos, look.line, look.indent + 1)
         st = yaml_push_active_anchor(st, props.anchor)
-        let (nested_v, next_s) = try yaml_parse_block_node(text, st, opts, look.indent, depth + 1)
+        let (nested_v, next_s) = yaml_parse_block_node(text, st, opts, look.indent, depth + 1)?
         st = yaml_pop_active_anchor(next_s, had_a)
-        st = try yaml_register_anchor(st, opts, props.anchor, nested_v,
-            props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+        st = yaml_register_anchor(st, opts, props.anchor, nested_v,
+            props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)?
         return Ok((nested_v, st))
     }
 
@@ -2011,8 +2011,8 @@ fn yaml_parse_inline_value(
             return Err(yaml_err(YamlErrKind.UnexpectedToken, props.anchor_off, st.pos + 1, props.anchor_line, props.anchor_col,
                 "YAML alias reference cannot declare a new anchor"))
         }
-        let (v, next_s) = try yaml_parse_alias_ref(text, st, opts, depth)
-        let clean_s = try yaml_ensure_end_of_line(text, next_s)
+        let (v, next_s) = yaml_parse_alias_ref(text, st, opts, depth)?
+        let clean_s = yaml_ensure_end_of_line(text, next_s)?
         return Ok((v, clean_s))
     }
 
@@ -2022,25 +2022,25 @@ fn yaml_parse_inline_value(
     let mut val = YamlValue.Null
 
     if b == 124 || b == 62 {
-        let (s, next_s) = try yaml_parse_block_scalar(text, st, min_indent_for_block)
+        let (s, next_s) = yaml_parse_block_scalar(text, st, min_indent_for_block)?
         val = YamlValue.Str(s)
         st = next_s
     } else if b == 91 {
-        let (v, next_s) = try yaml_parse_flow_seq(text, st, opts, depth + 1)
+        let (v, next_s) = yaml_parse_flow_seq(text, st, opts, depth + 1)?
         val = v
-        st = try yaml_ensure_end_of_line(text, next_s)
+        st = yaml_ensure_end_of_line(text, next_s)?
     } else if b == 123 {
-        let (v, next_s) = try yaml_parse_flow_map(text, st, opts, depth + 1)
+        let (v, next_s) = yaml_parse_flow_map(text, st, opts, depth + 1)?
         val = v
-        st = try yaml_ensure_end_of_line(text, next_s)
+        st = yaml_ensure_end_of_line(text, next_s)?
     } else if b == 34 {
-        let (s, next_s) = try yaml_parse_double_quoted(text, st)
+        let (s, next_s) = yaml_parse_double_quoted(text, st)?
         val = YamlValue.Str(s)
-        st = try yaml_ensure_end_of_line(text, next_s)
+        st = yaml_ensure_end_of_line(text, next_s)?
     } else if b == 39 {
-        let (s, next_s) = try yaml_parse_single_quoted(text, st)
+        let (s, next_s) = yaml_parse_single_quoted(text, st)?
         val = YamlValue.Str(s)
-        st = try yaml_ensure_end_of_line(text, next_s)
+        st = yaml_ensure_end_of_line(text, next_s)?
     } else {
         let start_off = st.pos
         let start_line = st.line
@@ -2058,13 +2058,13 @@ fn yaml_parse_inline_value(
         }
         let end_off = st.pos
         let raw = yaml_trim_trailing_ws(text[start_off..end_off])
-        val = try yaml_resolve_plain_scalar(raw, start_off, end_off, start_line, start_col)
-        st = try yaml_ensure_end_of_line(text, st)
+        val = yaml_resolve_plain_scalar(raw, start_off, end_off, start_line, start_col)?
+        st = yaml_ensure_end_of_line(text, st)?
     }
 
     st = yaml_pop_active_anchor(st, had_anchor)
-    st = try yaml_register_anchor(st, opts, props.anchor, val,
-        props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)
+    st = yaml_register_anchor(st, opts, props.anchor, val,
+        props.anchor_off, props.anchor_end, props.anchor_line, props.anchor_col)?
     return Ok((val, st))
 }
 
@@ -2077,7 +2077,7 @@ fn yaml_parse_map_entry_at_cursor(
     map_indent: i64,
     depth: i64,
 ) -> Result[(YamlMap, YamlParseState), YamlError] {
-    try yaml_reject_if_tag(text, st)
+    yaml_reject_if_tag(text, st)?
     let key_off = st.pos
     let key_line = st.line
     let key_col = st.col
@@ -2086,7 +2086,7 @@ fn yaml_parse_map_entry_at_cursor(
 
     if text[st.pos] == 34 {
         key_quoted = true
-        let (s, next_s) = try yaml_parse_double_quoted(text, st)
+        let (s, next_s) = yaml_parse_double_quoted(text, st)?
         key_str = s
         st = next_s
         while st.pos < text.len() && yaml_is_space_or_tab(text[st.pos]) {
@@ -2099,7 +2099,7 @@ fn yaml_parse_map_entry_at_cursor(
         st = yaml_advance_one(text, st)
     } else if text[st.pos] == 39 {
         key_quoted = true
-        let (s, next_s) = try yaml_parse_single_quoted(text, st)
+        let (s, next_s) = yaml_parse_single_quoted(text, st)?
         key_str = s
         st = next_s
         while st.pos < text.len() && yaml_is_space_or_tab(text[st.pos]) {
@@ -2130,11 +2130,11 @@ fn yaml_parse_map_entry_at_cursor(
         st = yaml_advance_one(text, st)
     }
 
-    let (val, next_st) = try yaml_parse_inline_value(text, st, opts, map_indent, depth)
+    let (val, next_st) = yaml_parse_inline_value(text, st, opts, map_indent, depth)?
     st = next_st
 
     if opts.allow_merge_keys && !key_quoted && key_str == "<<" {
-        map = try yaml_apply_merge_entry(map, val, key_off, key_end, key_line, key_col)
+        map = yaml_apply_merge_entry(map, val, key_off, key_end, key_line, key_col)?
     } else {
         if map.has_explicit_key(key_str) {
             return Err(yaml_err(YamlErrKind.DuplicateKey, key_off, key_end, key_line, key_col,
@@ -2155,7 +2155,7 @@ fn yaml_parse_block_map_rest(
     depth: i64,
 ) -> Result[(YamlValue, YamlParseState), YamlError] {
     while true {
-        let look = try yaml_peek_next_significant_line(text, st)
+        let look = yaml_peek_next_significant_line(text, st)?
         if look.eof || look.doc_end || look.doc_start {
             break
         }
@@ -2168,7 +2168,7 @@ fn yaml_parse_block_map_rest(
                 "unexpected over-indented line inside YAML block mapping"))
         }
         st = yaml_with_cursor(st, look.content_pos, look.line, look.indent + 1)
-        let (next_map, next_st) = try yaml_parse_map_entry_at_cursor(text, st, map, opts, map_indent, depth)
+        let (next_map, next_st) = yaml_parse_map_entry_at_cursor(text, st, map, opts, map_indent, depth)?
         map = next_map
         st = next_st
     }
@@ -2187,7 +2187,7 @@ fn yaml_parse_block_map(
         return Err(yaml_err(YamlErrKind.MaxDepthExceeded, st.pos, st.pos + 1, st.line, st.col,
             "YAML nesting exceeded `max_depth` (" + fmt_i64(opts.max_depth) + ")"))
     }
-    let (first_map, next_st) = try yaml_parse_map_entry_at_cursor(text, st, YamlMap.empty(), opts, map_indent, depth)
+    let (first_map, next_st) = yaml_parse_map_entry_at_cursor(text, st, YamlMap.empty(), opts, map_indent, depth)?
     return yaml_parse_block_map_rest(text, next_st, first_map, opts, map_indent, depth)
 }
 
@@ -2208,7 +2208,7 @@ fn yaml_parse_block_seq(
 
     while true {
         if !first {
-            let look = try yaml_peek_next_significant_line(text, st)
+            let look = yaml_peek_next_significant_line(text, st)?
             if look.eof || look.doc_end || look.doc_start {
                 break
             }
@@ -2240,28 +2240,28 @@ fn yaml_parse_block_seq(
             if st.pos < text.len() && yaml_is_eol(text[st.pos]) {
                 st = yaml_advance_one(text, st)
             }
-            let next_look = try yaml_peek_next_significant_line(text, st)
+            let next_look = yaml_peek_next_significant_line(text, st)?
             if next_look.eof || next_look.doc_end || next_look.doc_start || next_look.indent <= seq_indent {
                 seq = seq.push(YamlValue.Null)
             } else {
                 st = yaml_with_cursor(st, next_look.content_pos, next_look.line, next_look.indent + 1)
-                let (nested_item, next_s) = try yaml_parse_block_node(text, st, opts, next_look.indent, depth + 1)
+                let (nested_item, next_s) = yaml_parse_block_node(text, st, opts, next_look.indent, depth + 1)?
                 seq = seq.push(nested_item)
                 st = next_s
             }
         } else if yaml_is_seq_indicator_at(text, st.pos) {
-            let (nested_seq, next_s) = try yaml_parse_block_seq(text, st, opts, item_indent, depth + 1)
+            let (nested_seq, next_s) = yaml_parse_block_seq(text, st, opts, item_indent, depth + 1)?
             seq = seq.push(nested_seq)
             st = next_s
         } else if yaml_line_starts_mapping(text, st.pos) {
             // Compact inline block mapping inside sequence item (`- name: web\n  port: 80`).
-            let (first_map, next_s) = try yaml_parse_map_entry_at_cursor(text, st, YamlMap.empty(), opts, item_indent, depth + 1)
-            let (full_map, end_s) = try yaml_parse_block_map_rest(text, next_s, first_map, opts, item_indent, depth + 1)
+            let (first_map, next_s) = yaml_parse_map_entry_at_cursor(text, st, YamlMap.empty(), opts, item_indent, depth + 1)?
+            let (full_map, end_s) = yaml_parse_block_map_rest(text, next_s, first_map, opts, item_indent, depth + 1)?
             seq = seq.push(full_map)
             st = end_s
         } else {
             // Check `&anchor` before compact mapping/sequence vs scalar item.
-            let (elem, next_s) = try yaml_parse_inline_value(text, st, opts, seq_indent, depth + 1)
+            let (elem, next_s) = yaml_parse_inline_value(text, st, opts, seq_indent, depth + 1)?
             seq = seq.push(elem)
             st = next_s
         }
@@ -2282,7 +2282,7 @@ fn yaml_parse_block_node(
         return Err(yaml_err(YamlErrKind.MaxDepthExceeded, st.pos, st.pos + 1, st.line, st.col,
             "YAML nesting exceeded `max_depth` (" + fmt_i64(opts.max_depth) + ")"))
     }
-    try yaml_reject_if_tag(text, st)
+    yaml_reject_if_tag(text, st)?
 
     if yaml_is_seq_indicator_at(text, st.pos) {
         return yaml_parse_block_seq(text, st, opts, node_indent, depth)
@@ -2331,7 +2331,7 @@ pub fn yaml_parse_with_options(text: String, opts: YamlParseOptions) -> Result[Y
     // Handle top-of-stream directives (`%YAML`, forbidden `%TAG`) and `---`.
     let mut saw_doc_start = false
     while true {
-        let look = try yaml_peek_next_significant_line(text, st)
+        let look = yaml_peek_next_significant_line(text, st)?
         if look.eof {
             return Ok(YamlDoc { root: YamlValue.Null, alias_expansions_used: 0, expanded_bytes_used: 0 })
         }
@@ -2370,14 +2370,14 @@ pub fn yaml_parse_with_options(text: String, opts: YamlParseOptions) -> Result[Y
                 continue
             }
             // Inline root value right after `--- ` (e.g. `--- { a: 1 }` or `--- !evil`).
-            let (root_val, end_st) = try yaml_parse_inline_value(text, st, opts, -1, 0)
+            let (root_val, end_st) = yaml_parse_inline_value(text, st, opts, -1, 0)?
             st = end_st
-            let tail = try yaml_peek_next_significant_line(text, st)
+            let tail = yaml_peek_next_significant_line(text, st)?
             if !tail.eof {
                 if tail.doc_end {
                     st = yaml_with_cursor(st, tail.content_pos + 3, tail.line, 4)
-                    st = try yaml_ensure_end_of_line(text, st)
-                    let after_end = try yaml_peek_next_significant_line(text, st)
+                    st = yaml_ensure_end_of_line(text, st)?
+                    let after_end = yaml_peek_next_significant_line(text, st)?
                     if !after_end.eof {
                         return Err(yaml_err(YamlErrKind.MultiDocumentUnsupported, after_end.content_pos, after_end.content_pos + 1,
                             after_end.line, after_end.indent + 1,
@@ -2397,8 +2397,8 @@ pub fn yaml_parse_with_options(text: String, opts: YamlParseOptions) -> Result[Y
         }
         if look.doc_end {
             st = yaml_with_cursor(st, look.content_pos + 3, look.line, 4)
-            st = try yaml_ensure_end_of_line(text, st)
-            let after_end = try yaml_peek_next_significant_line(text, st)
+            st = yaml_ensure_end_of_line(text, st)?
+            let after_end = yaml_peek_next_significant_line(text, st)?
             if !after_end.eof {
                 return Err(yaml_err(YamlErrKind.MultiDocumentUnsupported, after_end.content_pos, after_end.content_pos + 1,
                     after_end.line, after_end.indent + 1,
@@ -2408,14 +2408,14 @@ pub fn yaml_parse_with_options(text: String, opts: YamlParseOptions) -> Result[Y
         }
 
         st = yaml_with_cursor(st, look.content_pos, look.line, look.indent + 1)
-        let (root_val, end_st) = try yaml_parse_block_node(text, st, opts, look.indent, 0)
+        let (root_val, end_st) = yaml_parse_block_node(text, st, opts, look.indent, 0)?
         st = end_st
-        let tail = try yaml_peek_next_significant_line(text, st)
+        let tail = yaml_peek_next_significant_line(text, st)?
         if !tail.eof {
             if tail.doc_end {
                 st = yaml_with_cursor(st, tail.content_pos + 3, tail.line, 4)
-                st = try yaml_ensure_end_of_line(text, st)
-                let after_end = try yaml_peek_next_significant_line(text, st)
+                st = yaml_ensure_end_of_line(text, st)?
+                let after_end = yaml_peek_next_significant_line(text, st)?
                 if !after_end.eof {
                     return Err(yaml_err(YamlErrKind.MultiDocumentUnsupported, after_end.content_pos, after_end.content_pos + 1,
                         after_end.line, after_end.indent + 1,
@@ -2446,7 +2446,7 @@ pub fn yaml_parse(text: String) -> Result[YamlDoc, YamlError] {
     return yaml_parse_with_options(text, YamlParseOptions.defaults())
 }
 
-// ── Pure JSON Conversion & `x.config.ConfigLayer` Bridge ────────────────────
+// ── Pure JSON Conversion & `x.config_core.ConfigLayer` Bridge ────────────────────
 
 @pure
 fn yaml_write_json_escaped(buf: i64, s: String) -> void {
@@ -2523,7 +2523,7 @@ fn yaml_write_json_value(buf: i64, val: YamlValue, allow_non_finite_as_str: bool
             while i < seq.len() {
                 if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
                 if let Some(elem) = seq.get(i) {
-                    try yaml_write_json_value(buf, elem, allow_non_finite_as_str)
+                    yaml_write_json_value(buf, elem, allow_non_finite_as_str)?
                 }
                 i += 1
             }
@@ -2538,7 +2538,7 @@ fn yaml_write_json_value(buf: i64, val: YamlValue, allow_non_finite_as_str: bool
                     let (k, v) = entry
                     yaml_write_json_escaped(buf, k)
                     unsafe { keel_buf_push_byte(buf, 58) }
-                    try yaml_write_json_value(buf, v, allow_non_finite_as_str)
+                    yaml_write_json_value(buf, v, allow_non_finite_as_str)?
                 }
                 i += 1
             }
@@ -2552,7 +2552,7 @@ fn yaml_write_json_value(buf: i64, val: YamlValue, allow_non_finite_as_str: bool
 pub fn yaml_to_json(doc: YamlDoc) -> Result[String, YamlError] {
     let buf = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buf) } }
-    try yaml_write_json_value(buf, doc.root, false)
+    yaml_write_json_value(buf, doc.root, false)?
     return Ok(yaml_buf_snapshot(buf))
 }
 
@@ -2560,7 +2560,7 @@ pub fn yaml_to_json(doc: YamlDoc) -> Result[String, YamlError] {
 fn yaml_value_to_json_relaxed(val: YamlValue) -> Result[String, YamlError] {
     let buf = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buf) } }
-    try yaml_write_json_value(buf, val, true)
+    yaml_write_json_value(buf, val, true)?
     return Ok(yaml_buf_snapshot(buf))
 }
 
@@ -2586,9 +2586,9 @@ fn yaml_populate_layer(mut layer: ConfigLayer, prefix: String, mp: YamlMap) -> R
         if let Some(entry) = mp.entry_at(i) {
             let (k, v) = entry
             // If key contains literal `.` at nested level, preserve parent object JSON
-            // so `x.config`'s object path resolver can address literal dotted keys.
+            // so `x.config_core`'s object path resolver can address literal dotted keys.
             if yaml_key_has_dot(k) {
-                return Ok(layer.set(prefix, ConfigValue.Json(try yaml_value_to_json_relaxed(YamlValue.Map(mp)))))
+                return Ok(layer.set(prefix, ConfigValue.Json(yaml_value_to_json_relaxed(YamlValue.Map(mp))?)))
             }
         }
         i += 1
@@ -2610,8 +2610,8 @@ fn yaml_populate_layer(mut layer: ConfigLayer, prefix: String, mp: YamlMap) -> R
                     }
                 },
                 .Str(s) => { layer = layer.set(path, ConfigValue.Text(s)) },
-                .Seq(_) => { layer = layer.set(path, ConfigValue.Json(try yaml_value_to_json_relaxed(v))) },
-                .Map(sub) => { layer = try yaml_populate_layer(layer, path, sub) },
+                .Seq(_) => { layer = layer.set(path, ConfigValue.Json(yaml_value_to_json_relaxed(v)?)) },
+                .Map(sub) => { layer = yaml_populate_layer(layer, path, sub)? },
             }
         }
         i += 1
@@ -2631,7 +2631,7 @@ pub fn yaml_to_config_layer(doc: YamlDoc) -> Result[ConfigLayer, YamlError] {
 
 @pure
 pub fn yaml_parse_layer_with_options(text: String, opts: YamlParseOptions) -> Result[ConfigLayer, YamlError] {
-    let doc = try yaml_parse_with_options(text, opts)
+    let doc = yaml_parse_with_options(text, opts)?
     return yaml_to_config_layer(doc)
 }
 
@@ -2641,15 +2641,14 @@ pub fn yaml_parse_layer(text: String) -> Result[ConfigLayer, YamlError] {
 }
 
 // Decode a YAML 1.2 Core Schema document into any typed Kovar struct `T` via
-// `x.config` and `meta.deserialize_shape[T]()`.
+// `x.config_core` and `meta.deserialize_shape[T]()`.
 pub fn yaml_decode_with_options[T](text: String, opts: YamlParseOptions) -> Result[T, YamlError] {
-    let layer = try yaml_parse_layer_with_options(text, opts)
-    let empty = ConfigLayer.create()
-    let loaded = load[T](resolve(empty, layer, empty, empty)) catch cfg_err {
+    let layer = yaml_parse_layer_with_options(text, opts)?
+    let decoded = config_bind_file[T](layer) catch cfg_err {
         return Err(yaml_err(YamlErrKind.DecodeFailed, 0, 0, 1, 1,
             cfg_err.path + ": " + cfg_err.reason))
     }
-    return Ok(loaded.value)
+    return Ok(decoded)
 }
 
 pub fn yaml_decode[T](text: String) -> Result[T, YamlError] {
@@ -2848,7 +2847,7 @@ fn yaml_from_json_cursor(cursor: JsonCursor) -> Result[YamlValue, YamlError] {
         }
         let mut seq = YamlSeq.empty()
         while cursor.next_array_elem() catch { false } {
-            let elem = try yaml_from_json_cursor(cursor)
+            let elem = yaml_from_json_cursor(cursor)?
             seq = seq.push(elem)
         }
         return Ok(YamlValue.Seq(seq))
@@ -2863,7 +2862,7 @@ fn yaml_from_json_cursor(cursor: JsonCursor) -> Result[YamlValue, YamlError] {
                 return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON object key"))
             }
             let Some(key) = next else { break }
-            let val = try yaml_from_json_cursor(cursor)
+            let val = yaml_from_json_cursor(cursor)?
             mp = mp.put_flagged(key, val, true)
         }
         return Ok(YamlValue.Map(mp))
@@ -2894,9 +2893,9 @@ fn yaml_from_json_cursor(cursor: JsonCursor) -> Result[YamlValue, YamlError] {
 // driven by `meta.serialize_shape[T]()` (preserving `@sensitive` redaction and
 // `@json(rename: ..., skip_serializing: ..., omit_none: ...)` contracts).
 pub fn yaml_encode[T](value: T) -> Result[String, YamlError] {
-    let raw_json = config_encode_wire[T](value)
+    let raw_json = config_wire_json[T](value)
     let cursor = JsonCursor.create(raw_json)
-    let root = try yaml_from_json_cursor(cursor)
+    let root = yaml_from_json_cursor(cursor)?
     cursor.expect_eof() catch {
         return Err(yaml_err(YamlErrKind.EncodeFailed, 0, 0, 1, 1, "trailing tokens in serialized JSON"))
     }

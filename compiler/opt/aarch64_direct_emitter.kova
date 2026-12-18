@@ -61,8 +61,8 @@ pub enum Aarch64IntegerOp { Add, Sub, Mul, And, Or, Xor }
 
 // General AAPCS64 integer frames store local and temporary words below x29.
 pub fn aarch64_frame_begin(text: DomainBytes) -> Result[void, ElfError] {
-    try binary_le(text, AARCH64_SAVE_FRAME, 4)
-    try binary_le(text, AARCH64_SET_FP, 4)
+    binary_le(text, AARCH64_SAVE_FRAME, 4)?
+    binary_le(text, AARCH64_SET_FP, 4)?
     return binary_zeroes(text, 4) // Patched once the required frame size is known.
 }
 
@@ -70,8 +70,8 @@ pub fn aarch64_frame_end(text: DomainBytes, start: i64, slots: i64) -> Result[vo
     if slots < 0 || slots > 510 { return Err(ElfError.TooLarge) }
     let bytes = builtin.lossy_to[u64]((slots + 1) / 2 * 16)
     binary_patch_le(text, start + 8, 0xd10003ff | (bytes << 10), 4) // sub sp, sp, #bytes
-    try binary_le(text, 0x910003bf, 4) // mov sp, x29
-    try binary_le(text, AARCH64_RESTORE_FRAME, 4)
+    binary_le(text, 0x910003bf, 4)? // mov sp, x29
+    binary_le(text, AARCH64_RESTORE_FRAME, 4)?
     return binary_le(text, AARCH64_RET, 4)
 }
 
@@ -85,12 +85,12 @@ pub fn aarch64_constant(text: DomainBytes, value: i64, wide: bool) -> Result[voi
     let bits = builtin.bitcast[u64](value)
     let sf: u64 = if wide { 0x80000000 } else { 0 }
     let count = if wide { 4 } else { 2 }
-    try binary_le(text, sf | 0x52800009 | ((bits & 0xffff) << 5), 4) // movz w9/x9
+    binary_le(text, sf | 0x52800009 | ((bits & 0xffff) << 5), 4)? // movz w9/x9
     for i in 1..count {
         let part = builtin.lossy_to[u64](i)
         let chunk = (bits >> (part * 16)) & 0xffff
         if chunk != 0 {
-            try binary_le(text, sf | 0x72800009 | (part << 21) | (chunk << 5), 4) // movk w9/x9
+            binary_le(text, sf | 0x72800009 | (part << 21) | (chunk << 5), 4)? // movk w9/x9
         }
     }
     return Ok(void)
@@ -112,7 +112,7 @@ pub fn aarch64_integer_op(text: DomainBytes, op: Aarch64IntegerOp, wide: bool) -
 
 pub fn aarch64_call(text: DomainBytes, calls: DomainVec[ElfRelocation], callee: String) -> Result[void, ElfError] {
     let offset = text.len()
-    try binary_le(text, AARCH64_BL, 4)
+    binary_le(text, AARCH64_BL, 4)?
     calls.push(ElfRelocation { offset: offset, target: callee, kind: R_AARCH64_CALL26, addend: 0 })
     return Ok(void)
 }
@@ -124,7 +124,7 @@ pub fn emit_aarch64_call_object(format: Aarch64Format, source: String, function:
     if !binary_name_valid(function) || !binary_name_valid(callee) || function == callee {
         return Err(Aarch64Error.InvalidSymbol)
     }
-    let text = try encode_aapcs64_call(add_imm12)
+    let text = encode_aapcs64_call(add_imm12)?
     defer text.drop()
     let object = match format {
         .Elf64 => emit_elf_call(source, function, callee, text),
@@ -152,7 +152,7 @@ fn emit_macho_call(function: String, callee: String, text: DomainBytes) -> Resul
     // One segment with one section, one relocation, and two nlist_64 entries.
     let fixed_size = MACH_TEXT_OFFSET + TEXT_SIZE + 8 + 32
     if function.len() > 4294967295 - callee.len() - 12 { return Err(ElfError.TooLarge) }
-    let out = try binary_buffer(fixed_size)
+    let out = binary_buffer(fixed_size)?
     encode_macho_call(out, function, callee, text) catch error {
         out.drop()
         return Err(error)
@@ -161,20 +161,20 @@ fn emit_macho_call(function: String, callee: String, text: DomainBytes) -> Resul
 }
 
 fn encode_macho_call(out: DomainBytes, function: String, callee: String, text: DomainBytes) -> Result[void, ElfError] {
-    try binary_zeroes(out, MACH_TEXT_OFFSET)
+    binary_zeroes(out, MACH_TEXT_OFFSET)?
     out.append_bytes(text) catch { return Err(ElfError.OutOfMemory) }
     let reloc_offset = out.len()
-    try binary_le(out, builtin.lossy_to[u64](CALL_OFFSET), 4)
+    binary_le(out, builtin.lossy_to[u64](CALL_OFFSET), 4)?
     // r_symbolnum=1, r_pcrel=1, r_length=2 (4 bytes), r_extern=1, ARM64_RELOC_BRANCH26=2.
-    try binary_le(out, 1 | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28), 4)
+    binary_le(out, 1 | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28), 4)?
     let symbol_offset = out.len()
-    try binary_zeroes(out, 32)
+    binary_zeroes(out, 32)?
     let string_offset = out.len()
-    try binary_zeroes(out, 1)
-    try binary_cstring(out, "_" + function)
+    binary_zeroes(out, 1)?
+    binary_cstring(out, "_" + function)?
     let callee_name_offset = out.len() - string_offset
-    try binary_cstring(out, "_" + callee)
-    try binary_zeroes(out, (8 - out.len() % 8) % 8)
+    binary_cstring(out, "_" + callee)?
+    binary_zeroes(out, (8 - out.len() % 8) % 8)?
 
     // n_strx, n_type (N_SECT|N_EXT or N_UNDF|N_EXT), n_sect.
     binary_patch_le(out, symbol_offset, 1, 4)

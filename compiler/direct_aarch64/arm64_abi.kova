@@ -31,9 +31,9 @@ fn byte_leaves(out: DomainVec[AbiLeaf], off: i64, count: i64, limit: i64) {
 
 fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit: i64) -> Result[void, DirectError] {
     if out.len() >= limit { return Ok(void) }
-    let l = try cur.type_layout(tid)
+    let l = cur.type_layout(tid)?
     if l.is_void { out.push(gp_leaf(off, 1)); return Ok(void) }
-    let t = try cur.type_row(tid)
+    let t = cur.type_row(tid)?
     if l.is_scalar {
         out.push(AbiLeaf { off: off, size: l.size, fp: l.is_float, boolean: t.kind == CBPIR_TY_BOOL, signed: l.is_signed })
     } else if l.is_text {
@@ -47,40 +47,40 @@ fn flatten(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, off: i64, limit:
         let packed = (t.flags & CBPIR_TYF_PACKED) != 0
         let mut custom = packed && t.align > 1
         for i in 0..count {
-            if (try cur.field_row(first + i)).align > 1 { custom = true; break }
+            if (cur.field_row(first + i)?).align > 1 { custom = true; break }
         }
         let mut end: i64 = 0
         for i in 0..count {
             if out.len() >= limit { break }
-            let f = try cur.field_row(first + i)
-            let fl = try cur.payload_layout(f.type_id, 0)
-            let trap = try cur.trap_message(t, f)
+            let f = cur.field_row(first + i)?
+            let fl = cur.payload_layout(f.type_id, 0)?
+            let trap = cur.trap_message(t, f)?
             let mut alignment: i64 = if packed { 1 } else { fl.align }
             if u32_to_i64(f.align) > alignment { alignment = u32_to_i64(f.align) }
             let start = align_up(end, alignment)
             if custom { byte_leaves(out, off + end, start - end, limit) }
             if trap { out.push(gp_leaf(off + start, 8)) }
-            else { try flatten(cur, out, f.type_id, off + start, limit) }
+            else { flatten(cur, out, f.type_id, off + start, limit)? }
             end = start + (if trap { 8 } else { fl.size })
         }
     } else if t.kind == CBPIR_TY_ARRAY {
-        let el = try cur.payload_layout(t.first, 0)
+        let el = cur.payload_layout(t.first, 0)?
         if el.size > 0 {
             for i in 0..(l.size / el.size) {
                 if out.len() >= limit { break }
-                try flatten(cur, out, t.first, off + i * el.size, limit)
+                flatten(cur, out, t.first, off + i * el.size, limit)?
             }
         }
     } else if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES {
         if !cur.nullable_opt(tid) {
             out.push(AbiLeaf { off: off, size: 1, fp: false, boolean: true, signed: false })
         }
-        try flatten(cur, out, t.first, off + (try cur.sum_offset(tid, false)), limit)
-        if t.kind == CBPIR_TY_RES { try flatten(cur, out, t.second, off + (try cur.sum_offset(tid, true)), limit) }
+        flatten(cur, out, t.first, off + (cur.sum_offset(tid, false)?), limit)?
+        if t.kind == CBPIR_TY_RES { flatten(cur, out, t.second, off + (cur.sum_offset(tid, true)?), limit)? }
     } else if t.kind == CBPIR_TY_ENUM || t.kind == CBPIR_TY_ERRUNION {
         let width = if t.kind == CBPIR_TY_ENUM { enum_tag_size(t.tag_bits) } else { 4 }
         out.push(gp_leaf(off, width))
-        byte_leaves(out, off + width, try cur.union_capacity(t, 0), limit)
+        byte_leaves(out, off + width, cur.union_capacity(t, 0)?, limit)
     } else {
         // Slices, closures and trait objects.
         out.push(gp_leaf(off, 8))
@@ -112,12 +112,12 @@ pub fn fn_uses_large_agg_abi(cur: CbpirCursor, fd: CbpirFuncDecl) -> Result[bool
 }
 
 pub fn indirect_c_struct(cur: CbpirCursor, tid: u32) -> Result[bool, DirectError] {
-    if tid == CBPIR_NONE || (try cur.type_row(tid)).kind != CBPIR_TY_STRUCT { return Ok(false) }
-    let l = try cur.type_layout(tid)
+    if tid == CBPIR_NONE || (cur.type_row(tid)?).kind != CBPIR_TY_STRUCT { return Ok(false) }
+    let l = cur.type_layout(tid)?
     if l.size <= 16 { return Ok(false) }
     let fields = DomainVec[AbiLeaf].new()
     defer fields.drop()
-    try flatten(cur, fields, tid, 0, 5)
+    flatten(cur, fields, tid, 0, 5)?
     return Ok(!homogeneous(fields, 0, l.size))
 }
 
@@ -127,12 +127,12 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
     if result && cur.is_void(tid) { return Ok(void) }
     if tid == CBPIR_NONE || (external && cur.is_text(tid)) {
         out.push(gp_leaf(off, 8))
-    } else if external && (try cur.type_row(tid)).kind == CBPIR_TY_STRUCT {
-        let sl = try cur.type_layout(tid)
+    } else if external && (cur.type_row(tid)?).kind == CBPIR_TY_STRUCT {
+        let sl = cur.type_layout(tid)?
         let size = sl.size
         let fields = DomainVec[AbiLeaf].new()
         defer fields.drop()
-        try flatten(cur, fields, tid, off, 5)
+        flatten(cur, fields, tid, off, 5)?
         if homogeneous(fields, off, size) {
             for i in 0..fields.len() { out.push(fields.index_get(i)) }
         } else if size <= 16 {
@@ -146,7 +146,7 @@ pub fn abi_value(cur: CbpirCursor, out: DomainVec[AbiLeaf], tid: u32, slot: i32,
         } else { return Err(DirectError.Encode("unstaged indirect C aggregate")) }
     } else {
         // Seventeen leaves always force sret, regardless of the GP/FP split.
-        try flatten(cur, out, tid, off, if result { 17 } else { 513 })
+        flatten(cur, out, tid, off, if result { 17 } else { 513 })?
     }
     if out.len() > 512 { return Err(DirectError.Fallback("huge flattened parameter leaf count")) }
     return Ok(void)

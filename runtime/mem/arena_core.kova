@@ -15,7 +15,7 @@ import rt.mem.arena_pool.{acquire_arena_chunk, append, arena_id, cache_count, ca
     keel_mem_current_cache, keel_mem_lock_chunks, keel_mem_unlock_chunks, keel_perf_count,
     pool_global, quarantine_enabled, release_lease, remove, return_arena_chunk, return_borrowed_chunk, sanitize_enabled,
     set_cache_count, take_cached_chunk, take_cached_manager, thread_cache}
-import rt.mem.arena_observation.{observe_growth, set_obs_mode, warn_high_watermark}
+import rt.mem.arena_observation.{observe_growth, set_obs_mode, warn_high_watermark, warn_arena_bloat}
 
 const ARENA_CACHE_CHUNKS_OFFSET: usize = 8
 const CHUNK_POOL_CHECKED_OUT_OFFSET: usize = 1072
@@ -38,6 +38,8 @@ const MANAGER_CURRENT_OFFSET: usize = 120
 const MANAGER_ISLAND_FLAGS_OFFSET: usize = 136
 const MANAGER_LEASE_OFFSET: usize = 32
 const MANAGER_MODAL_OFFSET: usize = 140
+const MANAGER_LABEL_OFFSET: usize = 144
+const MANAGER_LABEL_CAP: usize = 64
 const MANAGER_OWNER_ID_OFFSET: usize = 128
 const STATS_ACTIVE_BORROWS_OFFSET: usize = 16
 const STATS_LIVE_OBJECTS_OFFSET: usize = 8
@@ -45,6 +47,7 @@ const STATS_LIVE_OBJECTS_OFFSET: usize = 8
 extern "C" fn keel_trap(message: String)
 extern "C" fn keel_perf_record_arena_retirement(used: i64)
 extern "C" fn keel_mem_owner_slot() -> *mut u64
+extern "C" fn keel_mem_copy_label(dst: usize, cap: usize, src: String)
 
 fn owner_id() -> u64 {
     unsafe {
@@ -166,6 +169,7 @@ fn create_impl(budget: i64, modal: bool) -> usize {
     unsafe {
         store[u64](builtin.addr(mgr) + MANAGER_OWNER_ID_OFFSET, owner_id())
         store[bool](builtin.addr(mgr) + MANAGER_MODAL_OFFSET, modal)
+        store[u8](builtin.addr(mgr) + MANAGER_LABEL_OFFSET, 0)
         store[u32](builtin.addr(mgr) + MANAGER_ISLAND_FLAGS_OFFSET, 0)
         store[Arena](builtin.addr(mgr), Arena { chunk: (*at[ChunkRecord](entry)).base, mgr_id: id, generation: id,
             budget_bytes: if budget > 0 { budget } else { CHUNK_BYTES as i64 } })
@@ -184,6 +188,13 @@ fn create(budget: i64) -> usize { return create_impl(budget, false) }
 
 @export("keel_mem_island_arena_create")
 fn create_island(budget: i64) -> usize { return create_impl(budget, true) }
+
+@export("keel_arena_set_label")
+@io
+fn set_label(manager: usize, label: String) {
+    if manager == 0 || (manager & 1) != 0 { return }
+    unsafe { keel_mem_copy_label(manager + MANAGER_LABEL_OFFSET, MANAGER_LABEL_CAP, label) }
+}
 
 fn poison_chunk(entry: *mut ChunkRecord) {
     unsafe {
@@ -223,6 +234,7 @@ fn retire_cached(mgr: *mut Manager, cache: usize, count: u32) {
     unsafe {
         keel_perf_record_arena_retirement((*lease).stats.used_bytes)
         warn_high_watermark((*lease).stats.used_bytes, (*mgr).arena.budget_bytes)
+        warn_arena_bloat(builtin.addr(mgr) + MANAGER_LABEL_OFFSET, (*lease).stats.used_bytes, (*lease).stats.live_objects)
         let mut address = (*lease).available.first
         while address != 0 {
             let entry = at[ChunkRecord](address)
@@ -261,6 +273,7 @@ fn retire_shared(mgr: *mut Manager) {
     unsafe {
         keel_perf_record_arena_retirement((*lease).stats.used_bytes)
         warn_high_watermark((*lease).stats.used_bytes, (*mgr).arena.budget_bytes)
+        warn_arena_bloat(builtin.addr(mgr) + MANAGER_LABEL_OFFSET, (*lease).stats.used_bytes, (*lease).stats.live_objects)
         if poison {
             poison_chain((*lease).available)
             poison_chain((*lease).oversized)

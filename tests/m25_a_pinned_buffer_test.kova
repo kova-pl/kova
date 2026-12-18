@@ -1,0 +1,167 @@
+//! M25-A Conformance Tests: `PinnedBuffer[T]` (64-byte aligned POD buffer) + `FfiSpan[T]` / `FfiSpanMut[T]`.
+
+package m25_a_pinned_buffer_test
+
+import std.io.{println}
+import std.mem.{AnyBitPattern, BitwiseCopy}
+import std.mem.pinned_buffer.{BufError, FfiSpan, FfiSpanMut, PinnedBuffer}
+
+@repr(.c)
+@derive(BitwiseCopy, AnyBitPattern)
+struct Vertex4 {
+    x: f32,
+    y: f32,
+    z: f32,
+    w: f32,
+}
+
+fn sum_via_try_get(mut buf: PinnedBuffer[u32]) -> Result[u32, BufError] {
+    let mut total: u32 = 0
+    let mut i: i64 = 0
+    while i < buf.len() {
+        let v = buf.try_get(i)?
+        total += v
+        i += 1
+    }
+    return Ok(total)
+}
+
+fn test_alignment_growth_and_basic_ops() -> void {
+    let mut buf = PinnedBuffer[u32].new()
+    assert(buf.is_empty())
+    assert_eq(buf.len(), 0)
+    assert_eq(buf.capacity(), 0)
+    assert_eq(buf.byte_len(), 0)
+    assert_eq(buf.alignment(), 64)
+
+    // Push across multiple growth doublings and verify 64-byte alignment at every step
+    let mut i: u32 = 0
+    while i < 512 {
+        buf.push(i * 2 + 1)
+        assert_eq(buf.ptr_addr() & 63, 0)
+        i += 1
+    }
+    assert_eq(buf.len(), 512)
+    assert(buf.capacity() >= 512)
+    assert_eq(buf.byte_len(), 512 * 4)
+    assert_eq(buf.ptr_addr() & 63, 0)
+
+    let span = buf.as_ffi_span()
+    assert(span.is_aligned_64())
+    assert_eq(span.ptr_addr() & 63, 0)
+    assert_eq(span.len, 512)
+    assert_eq(span.byte_len, 2048)
+
+    // Verify contents via get(), try_get(), and as_slice()
+    assert_eq(buf.get(0) ?? { 999 }, 1)
+    assert_eq(buf.get(511) ?? { 999 }, 1023)
+    assert(buf.get(-1).is_none())
+    assert(buf.get(512).is_none())
+    let s = buf.as_slice()
+    assert_eq(s.len(), 512)
+    assert_eq(s[10], 21)
+
+    // Out-of-bounds set & try_get
+    let oob = match buf.set(512, 0) {
+        Err(BufError.OutOfBounds) => true,
+        _ => false,
+    }
+    assert(oob)
+    assert(buf.set(10, 777).is_ok())
+    assert_eq(buf.get(10) ?? { 0 }, 777)
+
+    // Verify clear() keeps 64-byte aligned capacity
+    let old_cap = buf.capacity()
+    buf.clear()
+    assert(buf.is_empty())
+    assert_eq(buf.capacity(), old_cap)
+    assert_eq(buf.ptr_addr() & 63, 0)
+
+    // extend_from_slice + resize + sum with postfix `?`
+    let seed: [4]u32 = [10, 20, 30, 40]
+    assert(buf.extend_from_slice(seed[0..4]).is_ok())
+    assert_eq(buf.len(), 4)
+    assert_eq(sum_via_try_get(mut buf) catch { 0 }, 100)
+    assert(buf.resize(8, 5).is_ok())
+    assert_eq(buf.len(), 8)
+    assert_eq(sum_via_try_get(mut buf) catch { 0 }, 120)
+    assert(buf.resize(2, 0).is_ok())
+    assert_eq(buf.len(), 2)
+    assert_eq(sum_via_try_get(mut buf) catch { 0 }, 30)
+}
+
+fn test_zeroed_budget_custom_align_and_ffi_roundtrip() -> void {
+    // zeroed() for primitive u32 and custom POD Vertex4
+    let mut z = PinnedBuffer[u32].zeroed(64)
+    assert_eq(z.len(), 64)
+    assert_eq(z.byte_len(), 256)
+    assert_eq(z.ptr_addr() & 63, 0)
+    let mut k: i64 = 0
+    while k < 64 {
+        assert_eq(z.get(k) ?? { 1 }, 0)
+        k += 1
+    }
+
+    // FFI mutable span roundtrip: write via raw *mut u32, read via safe get() and FfiSpan
+    let mspan: FfiSpanMut[u32] = z.as_ffi_span_mut()
+    assert(mspan.is_aligned_64())
+    assert_eq(mspan.len, 64)
+    assert_eq(mspan.byte_len, 256)
+    let base_addr = builtin.lossy_to[i64](mspan.ptr_addr())
+    k = 0
+    while k < 64 {
+        unsafe { ptr_store[u32](base_addr, k, builtin.truncate[u32](k * 10 + 3)) }
+        k += 1
+    }
+    let rspan: FfiSpan[u32] = z.as_ffi_span()
+    assert_eq(rspan.ptr_addr(), mspan.ptr_addr())
+    assert_eq(z.get(0) ?? { 0 }, 3)
+    assert_eq(z.get(63) ?? { 0 }, 633)
+
+    // zero_fill & resize_zeroed
+    z.zero_fill()
+    assert_eq(z.get(63) ?? { 1 }, 0)
+    assert(z.resize_zeroed(128).is_ok())
+    assert_eq(z.len(), 128)
+    assert_eq(z.ptr_addr() & 63, 0)
+    assert_eq(z.get(127) ?? { 1 }, 0)
+
+    // Custom POD struct Vertex4 + 256-byte alignment + budget enforcement
+    let mut verts = PinnedBuffer[Vertex4].aligned(256, 4, 8) catch {
+        assert(false)
+        PinnedBuffer[Vertex4].new()
+    }
+    assert_eq(verts.alignment(), 256)
+    assert_eq(verts.ptr_addr() & 255, 0)
+    let mut v_idx: i64 = 0
+    while v_idx < 8 {
+        let f = builtin.lossy_to[f32](v_idx)
+        assert(verts.try_push(Vertex4 { x: f, y: f + 1.0, z: f + 2.0, w: 1.0 }).is_ok())
+        v_idx += 1
+    }
+    assert_eq(verts.len(), 8)
+    assert_eq(verts.byte_len(), 8 * 16)
+    assert_eq(verts.ptr_addr() & 255, 0)
+    let hit_budget = match verts.try_push(Vertex4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }) {
+        Err(BufError.BudgetExceeded) => true,
+        _ => false,
+    }
+    assert(hit_budget)
+    let Some(v7) = verts.get(7) else { assert(false); return }
+    assert_eq(v7.x, 7.0)
+    assert_eq(v7.w, 1.0)
+
+    // Invalid alignment rejection (non-power-of-two)
+    let bad_align = match PinnedBuffer[u32].aligned(48, 4, 16) {
+        Err(BufError.InvalidAlignment) => true,
+        _ => false,
+    }
+    assert(bad_align)
+}
+
+fn main() -> i64 {
+    test_alignment_growth_and_basic_ops()
+    test_zeroed_budget_custom_align_and_ffi_roundtrip()
+    println("m25_a_pinned_buffer_test PASS")
+    return 0
+}

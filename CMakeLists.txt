@@ -579,6 +579,83 @@ endif()
 if(TARGET ZLIB::ZLIBSTATIC AND NOT TARGET ZLIB::ZLIB)
     add_library(ZLIB::ZLIB ALIAS ZLIB::ZLIBSTATIC)
 endif()
+
+# Optional lean pure-C compression codecs (Route C Phase 1: libzstd, zlib, liblz4).
+# Brotli (~800 KiB static dictionary) is intentionally NOT detected or linked into
+# core libkeel_rt so binaries stay lean; std.compress keeps Brotli pure-Kova.
+set(_keel_compress_defs "")
+set(_keel_compress_includes "")
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+    find_package(PkgConfig QUIET)
+
+    # 1. zlib (gzip / zlib / raw deflate)
+    if(NOT ZLIB_FOUND)
+        find_package(ZLIB QUIET)
+    endif()
+    set(_keel_zlib_inc "")
+    if(ZLIB_INCLUDE_DIRS)
+        list(GET ZLIB_INCLUDE_DIRS 0 _keel_zlib_inc)
+    elseif(ZLIB_INCLUDE_DIR)
+        set(_keel_zlib_inc "${ZLIB_INCLUDE_DIR}")
+    endif()
+    if(ZLIB_FOUND AND _keel_zlib_inc AND EXISTS "${_keel_zlib_inc}/zlib.h")
+        list(APPEND _keel_compress_defs "KEEL_HAS_ZLIB=1")
+        list(APPEND _keel_compress_includes "${_keel_zlib_inc}")
+        if(APPLE)
+            list(APPEND _keel_compress_defs "KEEL_ZLIB_DYN_PATH=\"/usr/lib/libz.1.dylib\"")
+        elseif(ZLIB_LIBRARIES)
+            foreach(_zlib_cand IN LISTS ZLIB_LIBRARIES)
+                if(EXISTS "${_zlib_cand}" AND _zlib_cand MATCHES "[.](so|dylib|dll)(\\.[0-9]+)*$")
+                    list(APPEND _keel_compress_defs "KEEL_ZLIB_DYN_PATH=\"${_zlib_cand}\"")
+                    break()
+                endif()
+            endforeach()
+        endif()
+    endif()
+
+    # 2. libzstd (RFC 8878)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(KEEL_PC_ZSTD QUIET libzstd)
+    endif()
+    find_path(_keel_zstd_include zstd.h
+        HINTS ${KEEL_PC_ZSTD_INCLUDE_DIRS}
+              /opt/homebrew/opt/zstd/include
+              /usr/local/opt/zstd/include)
+    find_library(_keel_zstd_dyn
+        NAMES libzstd.1.dylib libzstd.dylib libzstd.so.1 libzstd.so zstd
+        HINTS ${KEEL_PC_ZSTD_LIBRARY_DIRS}
+              /opt/homebrew/opt/zstd/lib
+              /usr/local/opt/zstd/lib)
+    if(_keel_zstd_include AND EXISTS "${_keel_zstd_include}/zstd.h")
+        list(APPEND _keel_compress_defs "KEEL_HAS_LIBZSTD=1")
+        list(APPEND _keel_compress_includes "${_keel_zstd_include}")
+        if(_keel_zstd_dyn AND EXISTS "${_keel_zstd_dyn}" AND _keel_zstd_dyn MATCHES "[.](so|dylib|dll)(\\.[0-9]+)*$")
+            list(APPEND _keel_compress_defs "KEEL_ZSTD_DYN_PATH=\"${_keel_zstd_dyn}\"")
+        endif()
+    endif()
+
+    # 3. liblz4 (LZ4 Frame Format v1.6+, ~15-30 KiB)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(KEEL_PC_LZ4 QUIET liblz4)
+    endif()
+    find_path(_keel_lz4_include lz4frame.h
+        HINTS ${KEEL_PC_LZ4_INCLUDE_DIRS}
+              /opt/homebrew/opt/lz4/include
+              /usr/local/opt/lz4/include)
+    find_library(_keel_lz4_dyn
+        NAMES liblz4.1.dylib liblz4.dylib liblz4.so.1 liblz4.so lz4
+        HINTS ${KEEL_PC_LZ4_LIBRARY_DIRS}
+              /opt/homebrew/opt/lz4/lib
+              /usr/local/opt/lz4/lib)
+    if(_keel_lz4_include AND EXISTS "${_keel_lz4_include}/lz4frame.h")
+        list(APPEND _keel_compress_defs "KEEL_HAS_LZ4=1")
+        list(APPEND _keel_compress_includes "${_keel_lz4_include}")
+        if(_keel_lz4_dyn AND EXISTS "${_keel_lz4_dyn}" AND _keel_lz4_dyn MATCHES "[.](so|dylib|dll)(\\.[0-9]+)*$")
+            list(APPEND _keel_compress_defs "KEEL_LZ4_DYN_PATH=\"${_keel_lz4_dyn}\"")
+        endif()
+    endif()
+    list(REMOVE_DUPLICATES _keel_compress_includes)
+endif()
 endif()
 
 if(WIN32)
@@ -735,6 +812,8 @@ set(_keel_wasm_crypto_sources
 set(_keel_wasm_crypto_headers
     runtime/native/rt_crypto_provider.h runtime/native/rt_wasm_crypto/crypto_internal.h)
 
+set(_keel_http_sources runtime/native/rt_http2_sansio.c runtime/native/rt_quic_sansio.c)
+set(_keel_http_headers runtime/native/rt_http2_sansio.h runtime/native/rt_quic_sansio.h)
 if(KEEL_PREBUILT_RUNTIME_DIR)
     keel_import_runtime_archives()
     keel_stage_cached_wasm_archives(_keel_wasm_archives)
@@ -763,7 +842,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
                 SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
-                EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers})
+                        runtime/native/rt_compress_native.c ${_keel_http_sources}
+                EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers}
+                              runtime/native/rt_compress_native.h ${_keel_http_headers})
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
@@ -839,14 +920,15 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             endif()
         endforeach()
         set(math_sources runtime/native/rt_wasm_math.c
-            ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c)
+            ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
+            runtime/native/rt_compress_native.c ${_keel_http_sources})
         keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
             SOURCES ${math_sources}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
         keel_add_wasm_archive("math_${arch}" ${math_objects})
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
             SOURCES ${math_sources} runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
         # The existing layered compiler loads this single archive and expects
@@ -898,6 +980,9 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/kova_pal_io.c
     runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
+    runtime/native/rt_tls_sansio.c
+    ${_keel_http_sources}
+    runtime/native/rt_tls_os_roots.c
     runtime/native/kova_pal_tls.c
     runtime/native/kova_pal_fs.c
     runtime/native/rt_fs.c
@@ -909,6 +994,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/kova_pal_fswatch.c
     runtime/native/rt_crypto_openssl.c
     runtime/native/rt_crypto_provider.c
+    runtime/native/rt_compress_native.c
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
@@ -918,6 +1004,44 @@ endif()
 if(_keel_static_crypto)
     set_source_files_properties(runtime/native/rt_crypto_openssl.c runtime/native/rt_crypto_provider.c
         PROPERTIES COMPILE_DEFINITIONS KEEL_HAS_STATIC_CRYPTO INCLUDE_DIRECTORIES "${_keel_crypto_includes}")
+endif()
+if(_keel_compress_defs)
+    set_source_files_properties(runtime/native/rt_compress_native.c
+        PROPERTIES COMPILE_DEFINITIONS "${_keel_compress_defs}" INCLUDE_DIRECTORIES "${_keel_compress_includes}")
+endif()
+# Standalone Kova links consume the archive without CMake's transitive
+# link flags. Resolve optional shared libraries only on the first API call.
+if(UNIX AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" AND NOT KOVA_STATIC_DIST)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(KEEL_PC_NGHTTP2 QUIET libnghttp2)
+        pkg_check_modules(KEEL_PC_QUIC QUIET libngtcp2>=1.16 libnghttp3>=1.10
+            libngtcp2_crypto_gnutls>=1.16 gnutls>=3.7.2)
+    endif()
+    find_library(KEEL_NGHTTP2_LIBRARY NAMES nghttp2 HINTS ${KEEL_PC_NGHTTP2_LIBRARY_DIRS})
+    if(KEEL_NGHTTP2_LIBRARY AND NOT KEEL_NGHTTP2_LIBRARY MATCHES "\\.a$")
+        set_property(SOURCE runtime/native/rt_http2_sansio.c APPEND PROPERTY COMPILE_DEFINITIONS
+            KEEL_HAS_NGHTTP2 KEEL_H2_DYNAMIC="${KEEL_NGHTTP2_LIBRARY}")
+    endif()
+    if(KEEL_PC_QUIC_FOUND)
+        foreach(lib IN ITEMS ngtcp2 nghttp3 ngtcp2_crypto_gnutls gnutls)
+            find_library(KEEL_${lib}_LIBRARY NAMES ${lib} HINTS ${KEEL_PC_QUIC_LIBRARY_DIRS})
+        endforeach()
+        if(KEEL_ngtcp2_LIBRARY AND NOT KEEL_ngtcp2_LIBRARY MATCHES "\\.a$"
+           AND KEEL_nghttp3_LIBRARY AND NOT KEEL_nghttp3_LIBRARY MATCHES "\\.a$"
+           AND KEEL_ngtcp2_crypto_gnutls_LIBRARY AND NOT KEEL_ngtcp2_crypto_gnutls_LIBRARY MATCHES "\\.a$")
+            set_source_files_properties(runtime/native/rt_quic_sansio.c PROPERTIES
+                INCLUDE_DIRECTORIES "${KEEL_PC_QUIC_INCLUDE_DIRS}"
+                COMPILE_DEFINITIONS "KEEL_HAS_NGTCP2;KEEL_HAS_NGHTTP3;KEEL_HAS_NGTCP2_CRYPTO_GNUTLS;KEEL_QUIC_DYNAMIC")
+            foreach(lib IN ITEMS ngtcp2 nghttp3 ngtcp2_crypto_gnutls)
+                set_property(SOURCE runtime/native/rt_quic_sansio.c APPEND PROPERTY
+                    COMPILE_DEFINITIONS KEEL_PATH_${lib}="${KEEL_${lib}_LIBRARY}")
+            endforeach()
+            if(KEEL_gnutls_LIBRARY AND NOT KEEL_gnutls_LIBRARY MATCHES "\\.a$")
+                set_property(SOURCE runtime/native/rt_quic_sansio.c APPEND PROPERTY
+                    COMPILE_DEFINITIONS KEEL_PATH_gnutls="${KEEL_gnutls_LIBRARY}")
+            endif()
+        endif()
+    endif()
 endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -1707,7 +1831,7 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     configure_file("${_keel_static_sdk_root}/share/licenses/${_keel_crypto_license}"
         "${_keel_packaged_crypto_license}" COPYONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/${_keel_packaged_crypto_license}" DESTINATION share/licenses)
-    add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c)
+    add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c runtime/native/rt_tls_sansio.c runtime/native/rt_tls_os_roots.c)
     target_include_directories(keel_rt_tls_static PRIVATE runtime/abi/include)
     target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE)
     if(_keel_static_aws_lc)

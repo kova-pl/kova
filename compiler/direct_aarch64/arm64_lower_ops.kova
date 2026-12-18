@@ -140,7 +140,7 @@ pub fn emit_keel_text_const_slot(mut fctx: FnLowerCtx, mut unit: ObjUnit,
         fctx.code.str_uoff(XZR, SP, off + 16, 8)
         return Ok(slot)
     }
-    let cstr_sym = try unit.intern_cstr(text)
+    let cstr_sym = unit.intern_cstr(text)?
     fctx.code.adrp_add_sym(X16, cstr_sym, 0)
     fctx.code.str_uoff(X16, SP, off, 8)
     fctx.code.str_uoff(XZR, SP, off + 8, 8)
@@ -183,7 +183,7 @@ const TRAP_SHIFT: i64 = 5
 
 fn emit_trap(code: CodeBuf, mut unit: ObjUnit, kind: i64, msg: String) -> Result[void, DirectError] {
     code.mov_imm64(X0, kind)
-    code.adrp_add_sym(X1, try unit.intern_cstr(msg), 0)
+    code.adrp_add_sym(X1, unit.intern_cstr(msg)?, 0)
     code.bl_sym(unit.intern_sym("keel_trap_with_kind"))
     code.brk(a64_i64_u32(kind))
     return Ok(void)
@@ -203,11 +203,11 @@ fn trap_if(fctx: FnLowerCtx, unit: ObjUnit, fault: Cond, reason: i64) -> Result[
     state.index_set(reason, a64_u32_i64(cold))
     code.b_cond_label(fault.invert(), ok)
     code.bind_label(cold)
-    if reason == TRAP_DIV_ZERO { try emit_trap(code, unit, 4, "division by zero") }
-    else if reason == TRAP_REM_ZERO { try emit_trap(code, unit, 4, "modulo by zero") }
-    else if reason == TRAP_DIV_OVERFLOW { try emit_trap(code, unit, 3, "signed division overflow") }
-    else if reason == TRAP_SHIFT { try emit_trap(code, unit, 0, "shift count out of bounds") }
-    else { try emit_trap(code, unit, 3, "arithmetic overflow") }
+    if reason == TRAP_DIV_ZERO { emit_trap(code, unit, 4, "division by zero")? }
+    else if reason == TRAP_REM_ZERO { emit_trap(code, unit, 4, "modulo by zero")? }
+    else if reason == TRAP_DIV_OVERFLOW { emit_trap(code, unit, 3, "signed division overflow")? }
+    else if reason == TRAP_SHIFT { emit_trap(code, unit, 0, "shift count out of bounds")? }
+    else { emit_trap(code, unit, 3, "arithmetic overflow")? }
     code.bind_label(ok)
     return Ok(void)
 }
@@ -282,9 +282,9 @@ fn checked_binary(fctx: FnLowerCtx, unit: ObjUnit, op: u16, dst: Reg, rn: Reg, r
 pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                         ins: CbpirInst, lhs: EvalVal, rhs: EvalVal) -> Result[EvalVal, DirectError] {
     let op = ins.opcode
-    let lhs_l = try cur.type_layout(lhs.type_id)
+    let lhs_l = cur.type_layout(lhs.type_id)?
     let res_tid = if ins.type_id != CBPIR_NONE { ins.type_id } else { lhs.type_id }
-    let res_l = try cur.type_layout(res_tid)
+    let res_l = cur.type_layout(res_tid)?
 
     // String concat via runtime `keel_str_value_concat(&out, &lhs, &rhs)`
     if op == CBPIR_OP_STR_CONCAT {
@@ -379,7 +379,7 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
             if checked {
                 let result = fold_checked(op, lv, rv, lhs_l.size * 8, is_uns)
                 let value = result ?? {
-                    try emit_trap(fctx.code, unit, 3, "arithmetic overflow")
+                    emit_trap(fctx.code, unit, 3, "arithmetic overflow")?
                     return Ok(EvalVal { op: Operand.Imm(0, width_u32, !is_uns), type_id: res_tid })
                 }
                 return Ok(EvalVal { op: Operand.Imm(value, width_u32, !is_uns), type_id: res_tid })
@@ -438,7 +438,7 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
 
     if checked {
         let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
-        try checked_binary(fctx, unit, op, dst, rn, rm, lhs_l.size, is_uns)
+        checked_binary(fctx, unit, op, dst, rn, rm, lhs_l.size, is_uns)?
     } else if op == CBPIR_OP_ADD {
         fctx.ra.emit_add_fold(fctx.code, dst, rn, rhs.op, is64)
     } else if op == CBPIR_OP_SUB {
@@ -451,12 +451,12 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         if lhs_l.size < 4 { normalize_int_width(fctx.code, rm, lhs_l.size, !is_uns) }
         if !fctx.is_raw_ssa {
             fctx.code.cmp_imm(rm, 0, is64)
-            try trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })
+            trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })?
             if !is_uns && !rem {
                 fctx.code.mov_imm64(X8, (-1) << (lhs_l.size * 8 - 1))
                 fctx.code.cmn_imm(rm, 1, is64)
                 fctx.code.ccmp_reg(rn, X8, 0, Cond.Eq, is64)
-                try trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)
+                trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)?
             }
         }
         // AArch64 defines SDIV(MIN, -1) as MIN, so MSUB gives zero even
@@ -479,7 +479,7 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         match rhs.op {
             Operand.Imm(sh, _, _) => {
                 if !fctx.is_raw_ssa && (sh < 0 || sh >= bits) {
-                    try emit_trap(fctx.code, unit, 0, "shift count out of bounds")
+                    emit_trap(fctx.code, unit, 0, "shift count out of bounds")?
                 } else {
                     let count = a64_i64_u32(if fctx.is_raw_ssa { sh & (bits - 1) } else { sh })
                     if op == CBPIR_OP_SHL { fctx.code.lsl_imm(dst, rn, count, is64) }
@@ -491,7 +491,7 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                 let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
                 if !fctx.is_raw_ssa {
                     fctx.code.cmp_imm(rm, a64_i64_u32(bits), is64)
-                    try trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)
+                    trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)?
                 }
                 if op == CBPIR_OP_SHL { fctx.code.lslv_reg(dst, rn, rm, is64) }
                 else if is_uns { fctx.code.lsrv_reg(dst, rn, rm, is64) }
@@ -512,7 +512,7 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
 
 pub fn emit_unary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx,
                        ins: CbpirInst, val: EvalVal) -> Result[EvalVal, DirectError] {
-    let vl = try cur.type_layout(val.type_id)
+    let vl = cur.type_layout(val.type_id)?
     let res_tid = if ins.type_id != CBPIR_NONE { ins.type_id } else { val.type_id }
     let op = ins.opcode
     if op == CBPIR_OP_NEG && vl.is_float {
@@ -561,7 +561,7 @@ pub fn emit_unary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx,
 pub fn emit_intop_expr(cur: CbpirCursor, mut fctx: FnLowerCtx,
                        ins: CbpirInst, a: EvalVal, b: EvalVal) -> Result[EvalVal, DirectError] {
     let kind = ins.op2
-    let al = try cur.type_layout(a.type_id)
+    let al = cur.type_layout(a.type_id)?
     let is64 = al.size > 4
     let res_tid = if ins.type_id != CBPIR_NONE { ins.type_id } else { a.type_id }
     if al.is_scalar && !al.is_float && al.size == 16 {
@@ -605,9 +605,9 @@ pub fn emit_cast_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         return Ok(EvalVal { op: Operand.Void, type_id: dst_tid })
     }
     if src.type_id == dst_tid { return Ok(src) }
-    let sl = try cur.type_layout(src.type_id)
-    let dl = try cur.type_layout(dst_tid)
-    let dst_row = try cur.type_row(dst_tid)
+    let sl = cur.type_layout(src.type_id)?
+    let dl = cur.type_layout(dst_tid)?
+    let dst_row = cur.type_row(dst_tid)?
     if dst_row.kind == CBPIR_TY_CHAR && !is_bitcast {
         return Err(DirectError.Fallback("checked char unicode scalar cast"))
     }
@@ -693,11 +693,11 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
     defer params.drop()
     let results = DomainVec[AbiLeaf].new()
     defer results.drop()
-    let rl = try cur.type_layout(ret_tid)
+    let rl = cur.type_layout(ret_tid)?
     let rs = if rl.is_void { builtin.truncate[i32](0) } else { fctx.ra.alloc_slot(align_up(rl.size, 8), rl.align) }
-    let c_sret = is_extern_c && (try indirect_c_struct(cur, ret_tid))
-    let k_sret = !is_extern_c && large_abi && (try is_large_kova_agg(cur, ret_tid))
-    if !c_sret && !k_sret { try abi_value(cur, results, ret_tid, rs, is_extern_c, true) }
+    let c_sret = is_extern_c && (indirect_c_struct(cur, ret_tid)?)
+    let k_sret = !is_extern_c && large_abi && (is_large_kova_agg(cur, ret_tid)?)
+    if !c_sret && !k_sret { abi_value(cur, results, ret_tid, rs, is_extern_c, true)? }
     let indirect = c_sret || k_sret || abi_stack(results, fctx.is_macos, true) != 0
     let mut target: i32 = 0
     if let Some(iop) = indirect_op {
@@ -706,7 +706,7 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
     }
     for i in 0..args.len() {
         let av = args.index_get(i)
-        let l = try cur.type_layout(av.type_id)
+        let l = cur.type_layout(av.type_id)?
         let slot = if is_extern_c && l.is_text {
             emit_text_as_cstr_slot(fctx, unit, av.op)
         } else if av.type_id == CBPIR_NONE {
@@ -727,8 +727,8 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
                 },
             }
         }
-        let c_ind = is_extern_c && (try indirect_c_struct(cur, av.type_id))
-        let k_ind = !is_extern_c && large_abi && (try is_large_kova_agg(cur, av.type_id))
+        let c_ind = is_extern_c && (indirect_c_struct(cur, av.type_id)?)
+        let k_ind = !is_extern_c && large_abi && (is_large_kova_agg(cur, av.type_id)?)
         if c_ind || k_ind {
             let mut src_slot = slot
             if k_ind {
@@ -739,8 +739,8 @@ pub fn emit_aapcs64_call_seq(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
             let ptr = fctx.ra.alloc_slot(8, 8)
             fctx.code.compute_addr(X16, SP, builtin.to[i64](src_slot))
             fctx.code.str_uoff(X16, SP, builtin.to[i64](ptr), 8)
-            try abi_value(cur, params, CBPIR_NONE, ptr, is_extern_c, false)
-        } else { try abi_value(cur, params, av.type_id, slot, is_extern_c, false) }
+            abi_value(cur, params, CBPIR_NONE, ptr, is_extern_c, false)?
+        } else { abi_value(cur, params, av.type_id, slot, is_extern_c, false)? }
     }
     fctx.spill_ssa_temps()
     let bias = abi_stack(params, fctx.is_macos, false)
@@ -818,10 +818,10 @@ pub fn trim_trailing_eq(s: String) -> String {
 
 pub fn emit_slice_len_op(cur: CbpirCursor, mut fctx: FnLowerCtx,
                          sv: EvalVal, res_tid: u32) -> Result[EvalVal, DirectError] {
-    let t = try cur.type_row(sv.type_id)
+    let t = cur.type_row(sv.type_id)?
     if t.kind == CBPIR_TY_ARRAY {
-        let l = try cur.type_layout(sv.type_id)
-        let e = try cur.payload_layout(t.first, 0)
+        let l = cur.type_layout(sv.type_id)?
+        let e = cur.payload_layout(t.first, 0)?
         if e.size == 0 { return Err(DirectError.Fallback("zero sized array length")) }
         return Ok(EvalVal { op: Operand.Imm(l.size / e.size, 8, false), type_id: res_tid })
     }
@@ -841,7 +841,7 @@ pub fn emit_slice_len_op(cur: CbpirCursor, mut fctx: FnLowerCtx,
 pub fn emit_ptr_indexed_place(cur: CbpirCursor, mut fctx: FnLowerCtx,
                               base_v: EvalVal, idx_v: EvalVal,
                               elem_tid: u32) -> Result[PlaceAddr, DirectError] {
-    let el = try cur.type_layout(elem_tid)
+    let el = cur.type_layout(elem_tid)?
     let br = fctx.ra.materialize_gp(fctx.code, base_v.op, X16)
     let ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X3)
     let addr_r = fctx.ra.alloc_gp() ?? X16
@@ -857,7 +857,7 @@ pub fn emit_ptr_indexed_place(cur: CbpirCursor, mut fctx: FnLowerCtx,
 
 pub fn emit_struct_extract(cur: CbpirCursor, mut fctx: FnLowerCtx,
                            agg: EvalVal, field_idx: u32, res_tid: u32) -> Result[EvalVal, DirectError] {
-    let al = try cur.type_layout(agg.type_id)
+    let al = cur.type_layout(agg.type_id)?
     let base_slot = match agg.op {
         Operand.Slot(o, _, _, _) => o,
         _ => {
@@ -865,13 +865,13 @@ pub fn emit_struct_extract(cur: CbpirCursor, mut fctx: FnLowerCtx,
             fctx.ra.store_op_to_slot(fctx.code, agg.op, s, al.size, al.is_float); s
         },
     }
-    let at = try cur.type_row(agg.type_id)
+    let at = cur.type_row(agg.type_id)?
     if at.kind == CBPIR_TY_DYN || at.kind == CBPIR_TY_CLOSURE {
         let off = if field_idx == 0 { 0 } else { 8 }
         return Ok(EvalVal { op: Operand.Slot(base_slot + builtin.truncate[i32](off), 8, false, false), type_id: res_tid })
     }
-    let fo = try cur.struct_field_by_index_or_name(agg.type_id, field_idx, CBPIR_NONE)
-    let fty = try cur.type_layout(fo.type_id)
+    let fo = cur.struct_field_by_index_or_name(agg.type_id, field_idx, CBPIR_NONE)?
+    let fty = cur.type_layout(fo.type_id)?
     return Ok(EvalVal {
         op: Operand.Slot(base_slot + builtin.truncate[i32](fo.offset), a64_i64_u32(fty.size), fty.is_signed, fty.is_float),
         type_id: fo.type_id,
@@ -880,9 +880,9 @@ pub fn emit_struct_extract(cur: CbpirCursor, mut fctx: FnLowerCtx,
 
 pub fn emit_struct_insert(cur: CbpirCursor, mut fctx: FnLowerCtx,
                           agg: EvalVal, field_idx: u32, nv: EvalVal) -> Result[EvalVal, DirectError] {
-    let al = try cur.type_layout(agg.type_id)
-    let fo = try cur.struct_field_by_index_or_name(agg.type_id, field_idx, CBPIR_NONE)
-    let fty = try cur.type_layout(fo.type_id)
+    let al = cur.type_layout(agg.type_id)?
+    let fo = cur.struct_field_by_index_or_name(agg.type_id, field_idx, CBPIR_NONE)?
+    let fty = cur.type_layout(fo.type_id)?
     let base_slot = match agg.op {
         Operand.Slot(o, _, _, _) => o,
         _ => {
@@ -915,22 +915,22 @@ pub fn emit_assert_fail_call(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUn
 
 pub fn emit_const_op(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjUnit,
                      ins: CbpirInst) -> Result[EvalVal, DirectError] {
-    let c = try cur.const_row(ins.op0)
+    let c = cur.const_row(ins.op0)?
     let tid = if ins.type_id != CBPIR_NONE { ins.type_id } else { c.type_id }
     if cur.is_text(tid) {
-        let text = try cur.slice_str(builtin.bitcast[i64](c.bits_or_off), a64_u32_i64(c.len_or_hi))
-        let slot = try emit_keel_text_const_slot(fctx, unit, text)
+        let text = cur.slice_str(builtin.bitcast[i64](c.bits_or_off), a64_u32_i64(c.len_or_hi))?
+        let slot = emit_keel_text_const_slot(fctx, unit, text)?
         return Ok(EvalVal { op: Operand.Slot(slot, 24, false, false), type_id: tid })
     }
-    let tl = try cur.type_layout(tid)
+    let tl = cur.type_layout(tid)?
     if tl.is_void { return Ok(EvalVal { op: Operand.Void, type_id: tid }) }
     if tl.is_float {
         return Ok(EvalVal { op: Operand.FImm(c.bits_or_off, tl.size == 8), type_id: tid })
     }
     if cur.is_ptr_like(tid) && c.len_or_hi > 0 &&
         builtin.bitcast[i64](c.bits_or_off) + a64_u32_i64(c.len_or_hi) <= cur.strtab_len {
-        let text = try cur.slice_str(builtin.bitcast[i64](c.bits_or_off), a64_u32_i64(c.len_or_hi))
-        return Ok(EvalVal { op: Operand.GlobalSym(try unit.intern_cstr(text)), type_id: tid })
+        let text = cur.slice_str(builtin.bitcast[i64](c.bits_or_off), a64_u32_i64(c.len_or_hi))?
+        return Ok(EvalVal { op: Operand.GlobalSym(unit.intern_cstr(text)?), type_id: tid })
     }
     let op = Operand.Imm(builtin.bitcast[i64](c.bits_or_off), a64_i64_u32(tl.size), tl.is_signed)
     return Ok(EvalVal { op: op, type_id: tid })
@@ -938,8 +938,8 @@ pub fn emit_const_op(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjUnit,
 
 pub fn emit_array_elem_place(cur: CbpirCursor, mut fctx: FnLowerCtx,
                              base_pl: PlaceAddr, idx_v: EvalVal) -> Result[PlaceAddr, DirectError] {
-    let at = try cur.type_row(base_pl.type_id)
-    let el = try cur.type_layout(at.first)
+    let at = cur.type_row(base_pl.type_id)?
+    let el = cur.type_layout(at.first)?
     let stride = align_up(el.size, el.align)
     let ir = fctx.ra.materialize_gp(fctx.code, idx_v.op, X3)
     let addr_r = fctx.ra.alloc_gp() ?? X16
@@ -1006,14 +1006,14 @@ pub fn emit_make_dyn_op(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     if gi < 0 || gi >= fctx.vtable_sym_ids.len() { return Err(DirectError.Fallback("MAKE_DYN unknown vtable")) }
     let vt_sym = fctx.vtable_sym_ids.index_get(gi)
     if vt_sym == CBPIR_NONE { return Err(DirectError.Fallback("MAKE_DYN null vtable sym")) }
-    let vt = try cur.type_row(val.type_id)
+    let vt = cur.type_row(val.type_id)?
     let dyn_slot = fctx.ra.alloc_slot(16, 8)
     let doff = builtin.to[i64](dyn_slot)
     if vt.kind == CBPIR_TY_REF {
         let pr = fctx.ra.materialize_gp(fctx.code, val.op, X16)
         fctx.code.str_uoff(pr, SP, doff, 8)
     } else {
-        let vl = try cur.type_layout(val.type_id)
+        let vl = cur.type_layout(val.type_id)?
         let sz = if vl.size < 1 { 1 } else { vl.size }
         let src_s = match val.op {
             Operand.Slot(o, _, _, _) => o,
@@ -1038,7 +1038,7 @@ pub fn emit_fmt_push_item(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjU
     let boff = builtin.to[i64](buf_slot)
     let b_span = unit.intern_sym("keel_buf_push_span")
     let b_byte = unit.intern_sym("keel_buf_push_byte")
-    let it_row = try cur.type_row(item.type_id)
+    let it_row = cur.type_row(item.type_id)?
     if cur.is_text(item.type_id) {
         let s_slot = match item.op {
             Operand.Slot(o, _, _, _) => o,
@@ -1063,7 +1063,7 @@ pub fn emit_fmt_push_item(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjU
         fctx.ra.invalidate_cache(); return Ok(void)
     }
     if it_row.kind == CBPIR_TY_BOOL {
-        let s_t = try unit.intern_cstr("true"); let s_f = try unit.intern_cstr("false")
+        let s_t = unit.intern_cstr("true")?; let s_f = unit.intern_cstr("false")?
         let cr = fctx.ra.materialize_gp(fctx.code, item.op, X16)
         let tmp = fctx.ra.alloc_slot(8, 8); fctx.code.str_uoff(cr, SP, builtin.to[i64](tmp), 8)
         fctx.spill_ssa_temps()
@@ -1076,7 +1076,7 @@ pub fn emit_fmt_push_item(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjU
         fctx.code.ldr_uoff(X0, SP, boff, 8, false); fctx.code.bl_sym(b_span)
         fctx.ra.invalidate_cache(); return Ok(void)
     }
-    let il = try cur.type_layout(item.type_id)
+    let il = cur.type_layout(item.type_id)?
     let is_signed = !il.is_float && il.is_signed && spec != "x" && spec != "X"
     if !il.is_float && is_signed && spec == "" {
         let rn = fctx.ra.materialize_gp(fctx.code, item.op, X16)
@@ -1101,7 +1101,7 @@ pub fn emit_fmt_push_item(cur: CbpirCursor, mut fctx: FnLowerCtx, mut unit: ObjU
     let fmt_str = if il.is_float { if spec != "" && str_starts_with_ascii(spec, ".") { "%" + spec } else { "%.17g" } }
         else if spec == "x" { "%llx" } else if spec == "X" { "%llX" }
         else if is_signed { "%lld" } else { "%llu" }
-    let fmt_sym = try unit.intern_cstr(fmt_str)
+    let fmt_sym = unit.intern_cstr(fmt_str)?
     let tmp_buf = fctx.ra.alloc_slot(384, 8)
     fctx.spill_ssa_temps()
     if fctx.is_macos {
@@ -1167,12 +1167,12 @@ fn checked_intop(cur: CbpirCursor, mut fctx: FnLowerCtx, ins: CbpirInst, a: Eval
         valid = Cond.Eq
     }
     if kind <= CBPIR_INTOP_CHECKED_MUL {
-        let opt = try cur.type_layout(ins.type_id)
+        let opt = cur.type_layout(ins.type_id)?
         let s = fctx.ra.alloc_slot(opt.size, opt.align)
         fctx.code.cset(X3, valid, false)
         fctx.code.csel(X2, X2, XZR, valid, true)
         fctx.code.str_uoff(X3, SP, builtin.to[i64](s), 1)
-        fctx.code.str_uoff(X2, SP, builtin.to[i64](s) + (try cur.sum_offset(ins.type_id, false)), l.size)
+        fctx.code.str_uoff(X2, SP, builtin.to[i64](s) + (cur.sum_offset(ins.type_id, false)?), l.size)
         return Ok(EvalVal { op: Operand.Slot(s, a64_i64_u32(opt.size), false, false), type_id: ins.type_id })
     }
     let done = fctx.code.new_label()
@@ -1377,7 +1377,7 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
             let rem = op == CBPIR_OP_REM
             code.orr_reg(X8, X2, X3, true)
             code.cmp_imm(X8, 0, true)
-            try trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })
+            trap_if(fctx, unit, Cond.Eq, if rem { TRAP_REM_ZERO } else { TRAP_DIV_ZERO })?
             if !is_uns {
                 code.and_reg(X8, X2, X3, true)
                 code.cmn_imm(X8, 1, true)
@@ -1390,7 +1390,7 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                     code.mov_imm64(X8, (-1) << 63)
                     code.ccmp_reg(X0, XZR, 0, Cond.Eq, true)
                     code.ccmp_reg(X1, X8, 0, Cond.Eq, true)
-                    try trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)
+                    trap_if(fctx, unit, Cond.Eq, TRAP_DIV_OVERFLOW)?
                 }
             }
         }
@@ -1410,13 +1410,13 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         match rhs.op {
             Operand.Imm(sh, _, _) => {
                 if !fctx.is_raw_ssa && (sh < 0 || sh >= 128) {
-                    try emit_trap(fctx.code, unit, 0, "shift count out of bounds")
+                    emit_trap(fctx.code, unit, 0, "shift count out of bounds")?
                 } else {
                     emit_i128_shift_const(fctx.code, is_shl, is_uns, if fctx.is_raw_ssa { sh & 127 } else { sh })
                 }
             },
             _ => {
-                let rhs_l = try cur.type_layout(rhs.type_id)
+                let rhs_l = cur.type_layout(rhs.type_id)?
                 if rhs_l.size == 16 {
                     fctx.ra.materialize_i128(fctx.code, rhs.op, X2, X3)
                 } else {
@@ -1429,7 +1429,7 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                         fctx.code.cmp_imm(X3, 0, true)
                         fctx.code.ccmp_reg(X2, X8, 2, Cond.Eq, true)
                     } else { fctx.code.cmp_imm(X2, 128, true) }
-                    try trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)
+                    trap_if(fctx, unit, Cond.Cs, TRAP_SHIFT)?
                 } else { fctx.code.and_imm_7f(X2, X2) }
                 emit_i128_shift_var(fctx.code, is_shl, is_uns)
             },
@@ -1453,10 +1453,10 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
             fctx.code.adds_reg(X0, X0, X2, true)
             fctx.code.adcs_reg(X1, X1, X3, true)
         }
-        if checked { try trap_if(fctx, unit, add_sub_fault(sub, is_uns), TRAP_ARITH) }
+        if checked { trap_if(fctx, unit, add_sub_fault(sub, is_uns), TRAP_ARITH)? }
     } else if op == CBPIR_OP_MUL && checked {
         fctx.ra.invalidate_cache()
-        try checked_mul_i128(fctx, unit, is_uns)
+        checked_mul_i128(fctx, unit, is_uns)?
     } else if op == CBPIR_OP_MUL {
         fctx.code.umulh_reg(X4, X0, X2)
         fctx.code.madd_reg(X4, X0, X3, X4, true)
@@ -1510,7 +1510,7 @@ fn emit_intop_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, ins: CbpirInst,
     }
     if kind == CBPIR_INTOP_ROTL || kind == CBPIR_INTOP_ROTR {
         let is_rotl = kind == CBPIR_INTOP_ROTL
-        let bl = try cur.type_layout(b.type_id)
+        let bl = cur.type_layout(b.type_id)?
         let s_part1 = fctx.ra.alloc_slot(16, 16)
         fctx.ra.materialize_i128(fctx.code, a.op, X0, X1)
         if bl.size == 16 { fctx.ra.materialize_i128(fctx.code, b.op, X2, X3) }
@@ -1547,10 +1547,10 @@ fn emit_intop_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, ins: CbpirInst,
         }
         let valid = if signed { Cond.Vc } else if sub { Cond.Cs } else { Cond.Cc }
         if kind <= CBPIR_INTOP_CHECKED_MUL {
-            let opt = try cur.type_layout(ins.type_id)
+            let opt = cur.type_layout(ins.type_id)?
             let s = fctx.ra.alloc_slot(opt.size, opt.align)
             let off = builtin.to[i64](s)
-            let pay = off + (try cur.sum_offset(ins.type_id, false))
+            let pay = off + (cur.sum_offset(ins.type_id, false)?)
             fctx.code.cset(X6, valid, false)
             fctx.code.csel(X4, X4, XZR, valid, true)
             fctx.code.csel(X5, X5, XZR, valid, true)
@@ -1596,7 +1596,7 @@ fn emit_cast_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     if !sl.is_float && !dl.is_float && dl.size == 16 {
         fctx.ra.load_into_gp(fctx.code, src.op, X0)
         fctx.ra.release_op(src.op)
-        let src_row = try cur.type_row(src.type_id)
+        let src_row = cur.type_row(src.type_id)?
         if src_row.kind == CBPIR_TY_BOOL {
             fctx.code.and_imm1(X0, X0)
         } else if sl.size < 8 {

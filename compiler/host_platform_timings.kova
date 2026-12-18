@@ -184,19 +184,19 @@ fn hps_json_find(fields: DomainVec[HpsJsonField], key: String) -> String {
 
 fn hps_json_fields(text: String, fields: DomainVec[HpsJsonField]) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(text)
-    try cursor.expect_object_start()
+    cursor.expect_object_start()?
     while true {
-        let Some(key) = (try cursor.next_object_field()) else { break }
+        let Some(key) = (cursor.next_object_field()?) else { break }
         if hps_json_find(fields, key) != "" { return Err(JsonDecodeErr.InvalidSyntax) }
-        fields.push(HpsJsonField { key: key, value: try cursor.read_raw_value() })
+        fields.push(HpsJsonField { key: key, value: cursor.read_raw_value()? })
     }
     return cursor.expect_eof()
 }
 
 fn hps_json_items(text: String, items: DomainVec[String]) -> Result[void, JsonDecodeErr] {
     let cursor = JsonCursor.create(text)
-    try cursor.expect_array_start()
-    while try cursor.next_array_elem() { items.push(try cursor.read_raw_value()) }
+    cursor.expect_array_start()?
+    while cursor.next_array_elem()? { items.push(cursor.read_raw_value()?) }
     return cursor.expect_eof()
 }
 
@@ -244,17 +244,17 @@ pub struct HostAnalysisRequest {
 pub struct HostAnalysisResult { document: String, diagnostics: String, }
 
 fn hps_worker_request(fields: DomainVec[HpsJsonField], changed: DomainVec[String]) -> Result[HostAnalysisRequest, String] {
-    let entry = try hps_worker_path(try hps_worker_option(fields, "entry"), "entry")
+    let entry = hps_worker_path(hps_worker_option(fields, "entry")?, "entry")?
     if hps_is_dir(entry) { return Err("entry must be a source file") }
-    let requested_root = try hps_worker_option(fields, "project_root")
-    let root = if requested_root == "" { "" } else { try hps_worker_path(requested_root, "project_root") }
+    let requested_root = hps_worker_option(fields, "project_root")?
+    let root = if requested_root == "" { "" } else { hps_worker_path(requested_root, "project_root")? }
     if requested_root != "" && !hps_is_dir(root) { return Err("project_root must be a directory") }
-    let target = try hps_worker_option(fields, "target")
-    let mut filter = try hps_worker_option(fields, "filter")
+    let target = hps_worker_option(fields, "target")?
+    let mut filter = hps_worker_option(fields, "filter")?
     let contracts = hps_json_find(fields, "referenced_contracts")
     if contracts == "true" { filter = "@referenced-contracts:" + filter }
     else if contracts != "" && contracts != "false" { return Err("referenced_contracts must be a boolean") }
-    let output = try hps_worker_option(fields, "output")
+    let output = hps_worker_option(fields, "output")?
     if hps_json_find(fields, "output") != "" && !hps_absolute_path(hps_path(output)) {
         return Err("output must be an absolute path")
     }
@@ -267,8 +267,8 @@ fn hps_worker_request(fields: DomainVec[HpsJsonField], changed: DomainVec[String
         hps_json_fields(raw_overlays, files) catch { return Err("overlays must be an object") }
         for file in files {
             if hps_has_nul(file.key) { return Err("overlay path contains a NUL byte") }
-            let path = try hps_worker_path(file.key, "overlay path")
-            let text = try hps_worker_string(file.value, "overlay text")
+            let path = hps_worker_path(file.key, "overlay path")?
+            let text = hps_worker_string(file.value, "overlay text")?
             if !host_overlay_insert(overlay, path, text) { return Err("overlays contain multiple paths for " + path) }
         }
     }
@@ -278,7 +278,7 @@ fn hps_worker_request(fields: DomainVec[HpsJsonField], changed: DomainVec[String
         defer items.drop()
         hps_json_items(raw_changed, items) catch { return Err("changed must be an array") }
         for item in items {
-            changed.push(try hps_worker_path(try hps_worker_string(item, "changed path"), "changed path"))
+            changed.push(hps_worker_path(hps_worker_string(item, "changed path")?, "changed path")?)
         }
     }
     return Ok(HostAnalysisRequest { entry: entry, project_root: root, target: target, filter: filter,
@@ -294,8 +294,8 @@ fn hps_worker_check(fields: DomainVec[HpsJsonField], analyze: fn(HostAnalysisReq
     let start = unsafe { keel_monotonic_now_ns() }
     let changed = DomainVec[String].new()
     defer changed.drop()
-    let request = try hps_worker_request(fields, changed)
-    let result = try analyze(request)
+    let request = hps_worker_request(fields, changed)?
+    let result = analyze(request)?
     if result.diagnostics != "" {
         let items = driver_lint_array(result.diagnostics, "diagnostics")
         defer items.drop()

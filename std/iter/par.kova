@@ -18,6 +18,23 @@ pub struct ParOptions {
     pub scratch_bytes: i64,
 }
 
+impl ParOptions {
+    pub fn default() -> ParOptions {
+        return ParOptions { workers: 4, chunk_size: 64, scratch_bytes: 65536 }
+    }
+
+    pub fn with_workers(workers: i64, chunk_size: i64) -> ParOptions {
+        return ParOptions { workers: workers, chunk_size: chunk_size, scratch_bytes: 65536 }
+    }
+
+    pub fn for_len(length: i64) -> ParOptions {
+        let workers = 4
+        let mut chunk_size = if length <= 0 { 1 } else { (length + workers * 4 - 1) / (workers * 4) }
+        if chunk_size < 1 { chunk_size = 1 }
+        return ParOptions { workers: workers, chunk_size: chunk_size, scratch_bytes: 65536 }
+    }
+}
+
 @experimental(reason: "Parallel iteration interfaces may change")
 pub enum ParErr {
     InvalidOptions,
@@ -50,7 +67,7 @@ fn run_chunks(length: i64, options: ParOptions, visit: fn(i64, i64, ArenaMgr) ->
     }
     if length == 0 { return Ok(void) }
 
-    let destination = try native_destination()
+    let destination = native_destination()?
     let chunk_size = options.chunk_size
     let scratch_bytes = options.scratch_bytes
     let count = 1 + (length - 1) / chunk_size
@@ -132,6 +149,13 @@ fn exclusive_chunk[T](address: i64, start: i64, end: i64) -> []mut T {
     return unsafe { ptr_load[[]mut T](storage, 0) }
 }
 
+fn readonly_chunk[T](address: i64, start: i64, end: i64) -> []T {
+    let words: [2]usize = [builtin.lossy_to[usize](address + start * sizeof[T]()), builtin.lossy_to[usize](end - start)]
+    let header = words[0..2]
+    let storage = unsafe { builtin.lossy_to[i64](builtin.addr(header.as_ptr())) }
+    return unsafe { ptr_load[[]T](storage, 0) }
+}
+
 // The destination arena belongs to the caller and survives the lexical join.
 fn write_element[U](output: []mut U, index: i64, value: U) {
     output[index] = value
@@ -147,7 +171,7 @@ fn write_element[U](output: []mut U, index: i64, value: U) {
 pub fn par_map_into[T: Sync, U: Send](source: []T, output: []mut U, options: ParOptions,
     transform: @no_suspend fn(T) -> U) -> Result[void, ParErr] {
     if source.len() != output.len() { return Err(ParErr.LengthMismatch) }
-    if try overlap[T, U](source, output) { return Err(ParErr.Overlap) }
+    if overlap[T, U](source, output)? { return Err(ParErr.Overlap) }
     let address = unsafe { builtin.lossy_to[i64](builtin.addr(output.as_ptr())) }
     return run_chunks(source.len(), options, |start, end, scratch| {
         let chunk = exclusive_chunk[U](address, start, end)
@@ -172,13 +196,13 @@ pub fn parallel_map[T: Sync + Copy, U: Send, E: Send](source: []T, options: ParO
         return Err(ParErr.InvalidOptions)
     }
     let length = source.len()
-    if length > 0 { let _ = try native_destination() }
+    if length > 0 { let _ = native_destination()? }
     let mut values = Vec[U].try_with_capacity(length) catch { return Err(ParErr.OutOfMemory) }
     if length == 0 { return Ok(Ok(move values)) }
     let mut slots = Vec[Option[Result[U, E]]].try_with_capacity(length) catch { return Err(ParErr.OutOfMemory) }
     for _ in 0..length { slots.push(None) }
     let address = unsafe { builtin.lossy_to[i64](builtin.addr(slots.as_mut_slice().as_ptr())) }
-    try run_chunks(length, options, |start, end, scratch| {
+    run_chunks(length, options, |start, end, scratch| {
         let chunk = exclusive_chunk[Option[Result[U, E]]](address, start, end)
         for index in start..end {
             let result = with (mem: scratch) { scratch.evacuate(transform(source[index])) }
@@ -187,7 +211,7 @@ pub fn parallel_map[T: Sync + Copy, U: Send, E: Send](source: []T, options: ParO
             if failed { return false }
         }
         return true
-    })
+    })?
     // A ticket is issued only after every lower ticket. A canceled tail
     // therefore follows the first failed input. Never expose a partial Vec.
     slots.reverse()
@@ -199,4 +223,460 @@ pub fn parallel_map[T: Sync + Copy, U: Send, E: Send](source: []T, options: ParO
         };
     }
     return Ok(Ok(move values))
+}
+
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(body)
+@callback_sync(body)
+pub fn par_for_each_with[T: Sync + Copy](items: []T, options: ParOptions,
+    body: @no_suspend fn(T) -> void) -> Result[void, ParErr] {
+    return run_chunks(items.len(), options, |start, end, scratch| {
+        with (mem: scratch) {
+            for index in start..end {
+                body(items[index])
+            }
+        }
+        return true
+    })
+}
+
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(body)
+@callback_sync(body)
+pub fn par_for_each[T: Sync + Copy](items: []T, body: @no_suspend fn(T) -> void) -> Result[void, ParErr] {
+    return par_for_each_with[T](items, ParOptions.for_len(items.len()), body)
+}
+
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(body)
+@callback_sync(body)
+pub fn par_for_each_index_with[T: Sync + Copy](items: []T, options: ParOptions,
+    body: @no_suspend fn(i64, T) -> void) -> Result[void, ParErr] {
+    return run_chunks(items.len(), options, |start, end, scratch| {
+        with (mem: scratch) {
+            for index in start..end {
+                body(index, items[index])
+            }
+        }
+        return true
+    })
+}
+
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(body)
+@callback_sync(body)
+pub fn par_for_each_index[T: Sync + Copy](items: []T, body: @no_suspend fn(i64, T) -> void) -> Result[void, ParErr] {
+    return par_for_each_index_with[T](items, ParOptions.for_len(items.len()), body)
+}
+
+/// Applies `transform` to every element in parallel, returning results in deterministic input order.
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(transform)
+@callback_sync(transform)
+pub fn par_map_with[T: Sync + Copy, U: Send](items: []T, options: ParOptions,
+    transform: @no_suspend fn(T) -> U) -> Result[Vec[U], ParErr] {
+    if options.chunk_size <= 0 || options.workers <= 0 || options.scratch_bytes <= 0 {
+        return Err(ParErr.InvalidOptions)
+    }
+    let length = items.len()
+    if length > 0 { let _ = native_destination()? }
+    let mut values = Vec[U].try_with_capacity(length) catch { return Err(ParErr.OutOfMemory) }
+    if length == 0 { return Ok(move values) }
+    let mut slots = Vec[Option[U]].try_with_capacity(length) catch { return Err(ParErr.OutOfMemory) }
+    for _ in 0..length { slots.push(None) }
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(slots.as_mut_slice().as_ptr())) }
+    run_chunks(length, options, |start, end, scratch| {
+        let chunk = exclusive_chunk[Option[U]](address, start, end)
+        for index in start..end {
+            let value = with (mem: scratch) { scratch.evacuate(transform(items[index])) }
+            write_element[Option[U]](chunk, index - start, Some(move value))
+        }
+        return true
+    })?
+    slots.reverse()
+    while let Some(slot) = slots.pop() {
+        let Some(move value) = slot else { return Err(ParErr.Incomplete) }
+        values.push(move value)
+    }
+    return Ok(move values)
+}
+
+/// Applies `transform` to every element in parallel with default options, preserving input order.
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(transform)
+@callback_sync(transform)
+pub fn par_map[T: Sync + Copy, U: Send](items: []T, transform: @no_suspend fn(T) -> U) -> Result[Vec[U], ParErr] {
+    return par_map_with[T, U](items, ParOptions.for_len(items.len()), transform)
+}
+
+/// Evaluates `pred` in parallel and collects matching elements in deterministic input order.
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(pred)
+@callback_sync(pred)
+pub fn par_filter_with[T: Sync + Copy + Send](items: []T, options: ParOptions,
+    pred: @no_suspend fn(T) -> bool) -> Result[Vec[T], ParErr] {
+    if options.chunk_size <= 0 || options.workers <= 0 || options.scratch_bytes <= 0 {
+        return Err(ParErr.InvalidOptions)
+    }
+    let length = items.len()
+    if length == 0 { return Ok(Vec[T].new()) }
+    let _ = native_destination()?
+    let mut slots = Vec[Option[T]].try_with_capacity(length) catch { return Err(ParErr.OutOfMemory) }
+    for _ in 0..length { slots.push(None) }
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(slots.as_mut_slice().as_ptr())) }
+    run_chunks(length, options, |start, end, scratch| {
+        let chunk = exclusive_chunk[Option[T]](address, start, end)
+        for index in start..end {
+            let item = items[index]
+            let matched = with (mem: scratch) { pred(item) }
+            if matched {
+                let evacuated = with (mem: scratch) { scratch.evacuate(item) }
+                write_element[Option[T]](chunk, index - start, Some(evacuated))
+            }
+        }
+        return true
+    })?
+    let entries = slots.as_slice()
+    let mut count = 0
+    for index in 0..length {
+        if entries[index].is_some() { count += 1 }
+    }
+    let mut out = Vec[T].try_with_capacity(count) catch { return Err(ParErr.OutOfMemory) }
+    for index in 0..length {
+        if let Some(value) = entries[index] { out.push(value) }
+    }
+    return Ok(move out)
+}
+
+/// Evaluates `pred` in parallel with default options, preserving input order.
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(pred)
+@callback_sync(pred)
+pub fn par_filter[T: Sync + Copy + Send](items: []T, pred: @no_suspend fn(T) -> bool) -> Result[Vec[T], ParErr] {
+    return par_filter_with[T](items, ParOptions.for_len(items.len()), pred)
+}
+
+/// Folds chunks in parallel starting from `identity`, then combines chunk accumulators
+/// left-to-right in deterministic chunk order.
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(fold_op)
+@callback_sync(fold_op)
+pub fn par_fold_with[T: Sync + Copy, A: Send + Copy](items: []T, options: ParOptions, identity: A,
+    fold_op: @no_suspend fn(A, T) -> A, combine: @no_suspend fn(A, A) -> A) -> Result[A, ParErr] {
+    if options.chunk_size <= 0 || options.workers <= 0 || options.scratch_bytes <= 0 {
+        return Err(ParErr.InvalidOptions)
+    }
+    let length = items.len()
+    if length == 0 { return Ok(identity) }
+    let _ = native_destination()?
+    let chunk_size = options.chunk_size
+    let chunk_count = 1 + (length - 1) / chunk_size
+    let mut partials = Vec[Option[A]].try_with_capacity(chunk_count) catch { return Err(ParErr.OutOfMemory) }
+    for _ in 0..chunk_count { partials.push(None) }
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(partials.as_mut_slice().as_ptr())) }
+    run_chunks(length, options, |start, end, scratch| {
+        let chunk_idx = start / chunk_size
+        let acc = with (mem: scratch) {
+            let mut local = identity
+            for index in start..end {
+                local = fold_op(local, items[index])
+            }
+            scratch.evacuate(local)
+        }
+        let slot = exclusive_chunk[Option[A]](address, chunk_idx, chunk_idx + 1)
+        write_element[Option[A]](slot, 0, Some(acc))
+        return true
+    })?
+    let mut total = identity
+    let results = partials.as_slice()
+    for i in 0..chunk_count {
+        let Some(part) = results[i] else { return Err(ParErr.Incomplete) }
+        total = combine(total, part)
+    }
+    return Ok(total)
+}
+
+/// Folds chunks in parallel with default options and combines results left-to-right.
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(fold_op)
+@callback_sync(fold_op)
+pub fn par_fold[T: Sync + Copy, A: Send + Copy](items: []T, identity: A,
+    fold_op: @no_suspend fn(A, T) -> A, combine: @no_suspend fn(A, A) -> A) -> Result[A, ParErr] {
+    return par_fold_with[T, A](items, ParOptions.for_len(items.len()), identity, fold_op, combine)
+}
+
+/// Reduces `items` in parallel with explicit options using associative `combine` and `identity`.
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(combine)
+@callback_sync(combine)
+pub fn par_reduce_with[T: Sync + Copy + Send](items: []T, options: ParOptions, identity: T,
+    combine: @no_suspend fn(T, T) -> T) -> Result[T, ParErr] {
+    if options.chunk_size <= 0 || options.workers <= 0 || options.scratch_bytes <= 0 {
+        return Err(ParErr.InvalidOptions)
+    }
+    let length = items.len()
+    if length == 0 { return Ok(identity) }
+    let _ = native_destination()?
+    let chunk_size = options.chunk_size
+    let chunk_count = 1 + (length - 1) / chunk_size
+    let mut partials = Vec[Option[T]].try_with_capacity(chunk_count) catch { return Err(ParErr.OutOfMemory) }
+    for _ in 0..chunk_count { partials.push(None) }
+    let address = unsafe { builtin.lossy_to[i64](builtin.addr(partials.as_mut_slice().as_ptr())) }
+    run_chunks(length, options, |start, end, scratch| {
+        let chunk_idx = start / chunk_size
+        let acc = with (mem: scratch) {
+            let mut local = identity
+            for index in start..end {
+                local = combine(local, items[index])
+            }
+            scratch.evacuate(local)
+        }
+        let slot = exclusive_chunk[Option[T]](address, chunk_idx, chunk_idx + 1)
+        write_element[Option[T]](slot, 0, Some(acc))
+        return true
+    })?
+    let mut total = identity
+    let results = partials.as_slice()
+    for i in 0..chunk_count {
+        let Some(part) = results[i] else { return Err(ParErr.Incomplete) }
+        total = combine(total, part)
+    }
+    return Ok(total)
+}
+
+/// Reduces `items` in parallel with default options using associative `combine` and `identity`.
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+@scoped(combine)
+@callback_sync(combine)
+pub fn par_reduce[T: Sync + Copy + Send](items: []T, identity: T,
+    combine: @no_suspend fn(T, T) -> T) -> Result[T, ParErr] {
+    return par_reduce_with[T](items, ParOptions.for_len(items.len()), identity, combine)
+}
+
+// ============================================================================
+// Parallel i64 merge sort (in-place introsort leaf + parallel run merging)
+// ============================================================================
+
+@no_suspend
+fn sort_swap(data: []mut i64, a: i64, b: i64) -> void {
+    let tmp = data[a]
+    data[a] = data[b]
+    data[b] = tmp
+}
+
+@no_suspend
+fn insertion_sort_range(data: []mut i64, lo: i64, hi: i64) -> void {
+    let mut i = lo + 1
+    while i < hi {
+        let key = data[i]
+        let mut j = i
+        while j > lo && data[j - 1] > key {
+            data[j] = data[j - 1]
+            j -= 1
+        }
+        data[j] = key
+        i += 1
+    }
+}
+
+@no_suspend
+fn sift_down(data: []mut i64, base: i64, len: i64, start: i64) -> void {
+    let mut root = start
+    while true {
+        let left = root * 2 + 1
+        if left >= len { return }
+        let mut largest = root
+        if data[base + left] > data[base + largest] { largest = left }
+        let right = left + 1
+        if right < len && data[base + right] > data[base + largest] { largest = right }
+        if largest == root { return }
+        sort_swap(data, base + root, base + largest)
+        root = largest
+    }
+}
+
+@no_suspend
+fn heapsort_range(data: []mut i64, lo: i64, hi: i64) -> void {
+    let len = hi - lo
+    if len <= 1 { return }
+    let mut start = (len - 2) / 2
+    while start >= 0 {
+        sift_down(data, lo, len, start)
+        start -= 1
+    }
+    let mut end = len - 1
+    while end > 0 {
+        sort_swap(data, lo, lo + end)
+        sift_down(data, lo, end, 0)
+        end -= 1
+    }
+}
+
+@no_suspend
+fn introsort_range(data: []mut i64, mut lo: i64, mut hi: i64, mut depth: i64) -> void {
+    while hi - lo > 24 {
+        if depth <= 0 {
+            heapsort_range(data, lo, hi)
+            return
+        }
+        depth -= 1
+        let mid = lo + (hi - lo) / 2
+        let last = hi - 1
+        // Median-of-three pivot selection
+        if data[mid] < data[lo] { sort_swap(data, lo, mid) }
+        if data[last] < data[lo] { sort_swap(data, lo, last) }
+        if data[last] < data[mid] { sort_swap(data, mid, last) }
+        let pivot = data[mid]
+        let mut i = lo
+        let mut j = last
+        while true {
+            while data[i] < pivot { i += 1 }
+            while data[j] > pivot { j -= 1 }
+            if i >= j { break }
+            sort_swap(data, i, j)
+            i += 1
+            j -= 1
+        }
+        let split = j + 1
+        if split - lo < hi - split {
+            introsort_range(data, lo, split, depth)
+            lo = split
+        } else {
+            introsort_range(data, split, hi, depth)
+            hi = split
+        }
+    }
+    insertion_sort_range(data, lo, hi)
+}
+
+@no_suspend
+fn seq_sort_i64(data: []mut i64) -> void {
+    let len = data.len()
+    if len <= 1 { return }
+    let mut depth = 0
+    let mut n = len
+    while n > 1 {
+        n = n / 2
+        depth += 2
+    }
+    introsort_range(data, 0, len, depth)
+}
+
+@no_suspend
+fn merge_runs(src: []i64, dst: []mut i64, left_start: i64, mid: i64, right_end: i64) -> void {
+    let mut i = left_start
+    let mut j = mid
+    let mut out = 0
+    while i < mid && j < right_end {
+        if src[i] <= src[j] {
+            dst[out] = src[i]
+            i += 1
+        } else {
+            dst[out] = src[j]
+            j += 1
+        }
+        out += 1
+    }
+    while i < mid {
+        dst[out] = src[i]
+        i += 1
+        out += 1
+    }
+    while j < right_end {
+        dst[out] = src[j]
+        j += 1
+        out += 1
+    }
+}
+
+/// Sorts `items` in ascending order using parallel chunk sort + parallel merge when
+/// `items.len() > 1024`, falling back to fast in-place sequential introsort for small slices.
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+pub fn par_sort_i64_with(move items: Vec[i64], options: ParOptions) -> Result[Vec[i64], ParErr] {
+    if options.chunk_size <= 0 || options.workers <= 0 || options.scratch_bytes <= 0 {
+        return Err(ParErr.InvalidOptions)
+    }
+    let mut data = move items
+    let length = data.len()
+    if length <= 1 { return Ok(move data) }
+    if length <= 1024 {
+        seq_sort_i64(data.as_mut_slice())
+        return Ok(move data)
+    }
+    let _ = native_destination()?
+    let chunk_size = if options.chunk_size < 256 { 256 } else { options.chunk_size }
+    let sort_opts = ParOptions {
+        workers: options.workers,
+        chunk_size: chunk_size,
+        scratch_bytes: options.scratch_bytes,
+    }
+    par_for_each_chunk[i64](data.as_mut_slice(), sort_opts, |chunk| {
+        seq_sort_i64(chunk)
+    })?
+
+    let mut run_len = chunk_size
+    if run_len >= length { return Ok(move data) }
+
+    let mut scratch_vec = Vec[i64].try_with_capacity(length) catch { return Err(ParErr.OutOfMemory) }
+    for _ in 0..length { scratch_vec.push(0) }
+
+    while run_len < length {
+        let pair_span = run_len * 2
+        let pair_count = 1 + (length - 1) / pair_span
+        let src_addr = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_slice().as_ptr())) }
+        let dst_addr = unsafe { builtin.lossy_to[i64](builtin.addr(scratch_vec.as_mut_slice().as_ptr())) }
+        if pair_count == 1 {
+            let mid = if run_len < length { run_len } else { length }
+            merge_runs(data.as_slice(), scratch_vec.as_mut_slice(), 0, mid, length)
+        } else {
+            let merge_opts = ParOptions {
+                workers: options.workers,
+                chunk_size: 1,
+                scratch_bytes: options.scratch_bytes,
+            }
+            run_chunks(pair_count, merge_opts, |pair_start, pair_end, _scratch| {
+                for p in pair_start..pair_end {
+                    let start = p * pair_span
+                    let mid_raw = start + run_len
+                    let mid = if mid_raw < length { mid_raw } else { length }
+                    let end_raw = start + pair_span
+                    let end = if end_raw < length { end_raw } else { length }
+                    let src_chunk = readonly_chunk[i64](src_addr, start, end)
+                    let out_chunk = exclusive_chunk[i64](dst_addr, start, end)
+                    merge_runs(src_chunk, out_chunk, 0, mid - start, end - start)
+                }
+                return true
+            })?
+        }
+        let mut next_data = move scratch_vec
+        scratch_vec = move data
+        data = move next_data
+        run_len = pair_span
+    }
+    return Ok(move data)
+}
+
+/// Sorts `items` in ascending order using default parallel options (sequential cutoff <= 1024).
+@experimental(reason: "Parallel iteration interfaces may change")
+@io
+pub fn par_sort_i64(move items: Vec[i64]) -> Result[Vec[i64], ParErr] {
+    let length = items.len()
+    let workers = 4
+    let mut chunk_size = (length + workers * 2 - 1) / (workers * 2)
+    if chunk_size < 1024 { chunk_size = 1024 }
+    let opts = ParOptions { workers: workers, chunk_size: chunk_size, scratch_bytes: 65536 }
+    return par_sort_i64_with(move items, opts)
 }

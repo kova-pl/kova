@@ -322,8 +322,21 @@ def analyze(source, *, audit_ambiguous_lengths=False):
             add('lazy_import', i)
         elif t == 'unwrap_or' and prev == '.' and nxt == '(':
             add('unwrap_or', i)
-        elif t == 'with' and nxt == '(' and prev not in ('.', 'fn') and value(i+3) != ':':
-            add('with', i, reason='manager kind requires type information')
+        elif t == 'with' and nxt == '(' and prev not in ('.', 'fn'):
+            end = pair_end(i + 1, ')')
+            has_colon = False
+            depth = 0
+            for j in range(i + 2, end if end >= 0 else i + 2):
+                tok = value(j)
+                if tok in ('(', '[', '{'):
+                    depth += 1
+                elif tok in (')', ']', '}'):
+                    depth -= 1
+                elif depth == 0 and tok == ':':
+                    has_colon = True
+                    break
+            if not has_colon:
+                add('with', i, reason='manager kind requires type information')
         elif ((t == 'fields' and prev == '.' and value(i-2) == 'meta' and nxt == '[')
               or (t == 'fields_of' and prev != 'fn' and
                   (nxt == '[' or (nxt == '(' and value(i+2) == 'comptime')))):

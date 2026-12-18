@@ -1,0 +1,798 @@
+//! M25-A Top-Down Lifecycle Manager: `ObjectPool[T]` + 64-bit generational `PoolHandle[T]`.
+//! SoA metadata + aligned slot storage with O(1) intrusive freelist, deterministic generation
+//! retirement on u32 wrap (never reissuing gen 0 or suffering ABA), borrow-flag reentrancy
+//! guards, and deterministic `Drop` teardown.
+
+package std.mem
+
+import std.mem.{BitwiseCopy, __alloc_state, __free_state}
+import std.mem.buffer.{buffer_copy, buffer_slice}
+
+const POOL_META_STRIDE: i64 = 16
+const POOL_FLAG_OCCUPIED: u32 = 1
+const POOL_FLAG_MUT_BORROWED: u32 = 2
+const POOL_READ_SHIFT: u32 = 2
+const POOL_FREE_NONE: u32 = 4294967295
+const POOL_GEN_MAX: u32 = 4294967295
+const POOL_MAX_SLOTS: i64 = 2147483647
+
+pub enum PoolError {
+    StaleHandle,
+    PoolFull,
+    InvalidIndex,
+    AlreadyRemoved,
+    BorrowConflict,
+    OutOfMemory,
+}
+
+pub type PoolErr = PoolError
+
+/// 64-bit generational handle (`index: u32, generation: u32`, 8 bytes).
+/// Generation 0 is reserved for null / retired slots.
+/// Named `PoolHandle[T]` to avoid global E0200 collision with `std.collections.Handle[Tag]`.
+@derive(BitwiseCopy)
+pub struct PoolHandle[T] {
+    pub index: u32,
+    pub generation: u32,
+}
+
+impl[T] PoolHandle[T] {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn null() -> PoolHandle[T] {
+        return PoolHandle[T] { index: 0, generation: 0 }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_null(self) -> bool {
+        return self.generation == 0
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn slot_index(self) -> u32 {
+        return self.index
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn generation_id(self) -> u32 {
+        return self.generation
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn to_raw(self) -> u64 {
+        return (builtin.to[u64](self.generation) << 32) | builtin.to[u64](self.index)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn from_raw(raw: u64) -> PoolHandle[T] {
+        return PoolHandle[T] {
+            index: builtin.truncate[u32](raw & 4294967295),
+            generation: builtin.truncate[u32](raw >> 32),
+        }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn eq(self, other: PoolHandle[T]) -> bool {
+        return self.index == other.index && self.generation == other.generation
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn ne(self, other: PoolHandle[T]) -> bool {
+        return !self.eq(other)
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn pool_elem_align[T]() -> i64 {
+    let a = alignof[T]()
+    return if a > 8 { a } else { 8 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn pool_elem_stride[T]() -> i64 {
+    let raw = sizeof[T]()
+    let size = if raw > 0 { raw } else { 1 }
+    let a = alignof[T]()
+    let align = if a > 0 { a } else { 1 }
+    return ((size + align - 1) / align) * align
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_meta_addr(base: i64, idx: u32) -> i64 {
+    return base + builtin.to[i64](idx) * POOL_META_STRIDE
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_meta_gen(base: i64, idx: u32) -> u32 {
+    return unsafe { ptr_load[u32](pool_meta_addr(base, idx), 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_meta_flags(base: i64, idx: u32) -> u32 {
+    return unsafe { ptr_load[u32](pool_meta_addr(base, idx) + 4, 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_meta_next_free(base: i64, idx: u32) -> u32 {
+    return unsafe { ptr_load[u32](pool_meta_addr(base, idx) + 8, 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_meta_gen_and_flags(base: i64, idx: u32) -> u64 {
+    return unsafe { ptr_load[u64](pool_meta_addr(base, idx), 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_meta_store_gen(base: i64, idx: u32, generation: u32) -> void {
+    unsafe { ptr_store[u32](pool_meta_addr(base, idx), 0, generation) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_meta_store_flags(base: i64, idx: u32, flags: u32) -> void {
+    unsafe { ptr_store[u32](pool_meta_addr(base, idx) + 4, 0, flags) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_meta_store_next_free(base: i64, idx: u32, next_free: u32) -> void {
+    unsafe { ptr_store[u32](pool_meta_addr(base, idx) + 8, 0, next_free) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_meta_store_ever_used(base: i64, idx: u32, used: u32) -> void {
+    unsafe { ptr_store[u32](pool_meta_addr(base, idx) + 12, 0, used) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_slot_addr[T](data_addr: i64, idx: u32) -> i64 {
+    return data_addr + builtin.to[i64](idx) * pool_elem_stride[T]()
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn pool_slot_ptr[T](data_addr: i64, idx: u32) -> *mut T {
+    return unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](pool_slot_addr[T](data_addr, idx))) }
+}
+
+/// Top-down generational entity pool.
+/// Owns all live values of `T` in contiguous aligned slots; hands out copyable 64-bit `Handle[T]`s.
+@unique
+pub struct ObjectPool[T] {
+    meta_addr: i64,
+    data_raw: i64,
+    data_addr: i64,
+    slot_count: i64,
+    live_len: i64,
+    cap: i64,
+    max_cap: i64,
+    free_head: u32,
+    retired: i64,
+    name: String,
+}
+
+impl[T] ObjectPool[T] {
+    /// Create an empty, unbounded `ObjectPool[T]`.
+    @no_suspend
+    pub fn new() -> ObjectPool[T] {
+        return ObjectPool[T] {
+            meta_addr: 0,
+            data_raw: 0,
+            data_addr: 0,
+            slot_count: 0,
+            live_len: 0,
+            cap: 0,
+            max_cap: 0,
+            free_head: POOL_FREE_NONE,
+            retired: 0,
+            name: "",
+        }
+    }
+
+    /// Create an unbounded `ObjectPool[T]` with pre-allocated capacity for `cap` slots.
+    @no_suspend
+    pub fn with_capacity(cap: i64) -> ObjectPool[T] {
+        assert_msg(cap >= 0 && cap <= POOL_MAX_SLOTS, "ObjectPool capacity out of range")
+        let mut pool = ObjectPool[T].new()
+        if cap > 0 {
+            pool.grow_to(cap) catch {
+                assert_msg(false, "ObjectPool allocation failed")
+            }
+        }
+        return pool
+    }
+
+    /// Create a named, strictly capacity-bounded `ObjectPool[T]` (top-down budget guardrail).
+    @no_suspend
+    pub fn bounded(name: String, max_capacity: i64) -> Result[ObjectPool[T], PoolError] {
+        return ObjectPool[T].with_budget(name, 0, max_capacity)
+    }
+
+    /// Create a named, bounded `ObjectPool[T]` with pre-allocated `initial_cap`.
+    @no_suspend
+    pub fn with_budget(name: String, initial_cap: i64, max_capacity: i64) -> Result[ObjectPool[T], PoolError] {
+        if initial_cap < 0 || max_capacity <= 0 || initial_cap > max_capacity || max_capacity > POOL_MAX_SLOTS {
+            return Err(PoolError.PoolFull)
+        }
+        let mut pool = ObjectPool[T] {
+            meta_addr: 0,
+            data_raw: 0,
+            data_addr: 0,
+            slot_count: 0,
+            live_len: 0,
+            cap: 0,
+            max_cap: max_capacity,
+            free_head: POOL_FREE_NONE,
+            retired: 0,
+            name: name,
+        }
+        if initial_cap > 0 {
+            pool.grow_to(initial_cap)?
+        }
+        return Ok(pool)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn name(self) -> String {
+        return self.name
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.live_len
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.live_len == 0
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 {
+        return self.cap
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn max_capacity(self) -> i64 {
+        return self.max_cap
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn retired_slots(self) -> i64 {
+        return self.retired
+    }
+
+    @no_suspend
+    fn grow_to(mut self, target: i64) -> Result[void, PoolError] {
+        if target <= self.cap {
+            return Ok(void)
+        }
+        let limit = if self.max_cap > 0 { self.max_cap } else { POOL_MAX_SLOTS }
+        if target > limit {
+            return Err(PoolError.PoolFull)
+        }
+        let mut next = if self.cap == 0 { 8 } else { self.cap * 2 }
+        if next < target {
+            next = target
+        }
+        if next > limit {
+            next = limit
+        }
+        let Some(meta_bytes) = next.checked_mul(POOL_META_STRIDE) else {
+            return Err(PoolError.OutOfMemory)
+        }
+        let stride = pool_elem_stride[T]()
+        let align = pool_elem_align[T]()
+        let Some(payload_bytes) = next.checked_mul(stride) else {
+            return Err(PoolError.OutOfMemory)
+        }
+        let Some(alloc_bytes) = payload_bytes.checked_add(align) else {
+            return Err(PoolError.OutOfMemory)
+        }
+        let new_meta = __alloc_state(meta_bytes)
+        if new_meta == 0 {
+            return Err(PoolError.OutOfMemory)
+        }
+        let new_data_raw = __alloc_state(alloc_bytes)
+        if new_data_raw == 0 {
+            __free_state(new_meta)
+            return Err(PoolError.OutOfMemory)
+        }
+        let new_data_addr = (new_data_raw + align - 1) & (-align)
+        if self.slot_count > 0 {
+            buffer_copy(new_meta, self.meta_addr, self.slot_count * POOL_META_STRIDE)
+            let mut i: i64 = 0
+            while i < self.slot_count {
+                let idx = builtin.truncate[u32](i)
+                if (pool_meta_flags(self.meta_addr, idx) & POOL_FLAG_OCCUPIED) != 0 {
+                    buffer_copy(
+                        pool_slot_addr[T](new_data_addr, idx),
+                        pool_slot_addr[T](self.data_addr, idx),
+                        stride,
+                    )
+                }
+                i += 1
+            }
+        }
+        if self.meta_addr != 0 {
+            __free_state(self.meta_addr)
+        }
+        if self.data_raw != 0 {
+            __free_state(self.data_raw)
+        }
+        self.meta_addr = new_meta
+        self.data_raw = new_data_raw
+        self.data_addr = new_data_addr
+        self.cap = next
+        return Ok(void)
+    }
+
+    @no_suspend
+    fn acquire_slot(mut self) -> Result[PoolHandle[T], PoolError] {
+        if self.free_head != POOL_FREE_NONE {
+            let idx = self.free_head
+            self.free_head = pool_meta_next_free(self.meta_addr, idx)
+            pool_meta_store_next_free(self.meta_addr, idx, POOL_FREE_NONE)
+            let slot_gen = pool_meta_gen(self.meta_addr, idx)
+            return Ok(PoolHandle[T] { index: idx, generation: slot_gen })
+        }
+        let limit = if self.max_cap > 0 { self.max_cap } else { POOL_MAX_SLOTS }
+        if self.slot_count >= limit {
+            return Err(PoolError.PoolFull)
+        }
+        if self.slot_count >= self.cap {
+            self.grow_to(self.slot_count + 1)?
+        }
+        let idx = builtin.truncate[u32](self.slot_count)
+        self.slot_count += 1
+        pool_meta_store_gen(self.meta_addr, idx, 1)
+        pool_meta_store_flags(self.meta_addr, idx, 0)
+        pool_meta_store_next_free(self.meta_addr, idx, POOL_FREE_NONE)
+        pool_meta_store_ever_used(self.meta_addr, idx, 1)
+        return Ok(PoolHandle[T] { index: idx, generation: 1 })
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    fn bump_and_recycle(mut self, idx: u32) -> void {
+        let cur = pool_meta_gen(self.meta_addr, idx)
+        let next: u32 = if cur == POOL_GEN_MAX { 0 } else { cur + 1 }
+        pool_meta_store_gen(self.meta_addr, idx, next)
+        pool_meta_store_flags(self.meta_addr, idx, 0)
+        if next != 0 {
+            pool_meta_store_next_free(self.meta_addr, idx, self.free_head)
+            self.free_head = idx
+        } else {
+            // Permanently retire slot on u32 generation exhaustion (never wrap to 0 or ABA).
+            pool_meta_store_next_free(self.meta_addr, idx, POOL_FREE_NONE)
+            self.retired += 1
+        }
+    }
+
+    /// Validate a handle, distinguishing `InvalidIndex`, `AlreadyRemoved`, and `StaleHandle`.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn validate(self, h: PoolHandle[T]) -> Result[void, PoolError] {
+        if h.generation == 0 {
+            return Err(PoolError.StaleHandle)
+        }
+        let idx64 = builtin.to[i64](h.index)
+        if idx64 >= self.slot_count {
+            return Err(PoolError.InvalidIndex)
+        }
+        let expected = (builtin.to[u64](POOL_FLAG_OCCUPIED) << 32) | builtin.to[u64](h.generation)
+        let word = pool_meta_gen_and_flags(self.meta_addr, h.index)
+        if word == expected {
+            return Ok(void)
+        }
+        let flags = pool_meta_flags(self.meta_addr, h.index)
+        if (flags & POOL_FLAG_OCCUPIED) == 0 {
+            return Err(PoolError.AlreadyRemoved)
+        }
+        let cur_gen = pool_meta_gen(self.meta_addr, h.index)
+        if cur_gen != h.generation {
+            return Err(PoolError.StaleHandle)
+        }
+        return Ok(void)
+    }
+
+    /// Check in O(1) whether `h` currently refers to a live slot.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn contains(self, h: PoolHandle[T]) -> bool {
+        if h.generation == 0 || builtin.to[i64](h.index) >= self.slot_count {
+            return false
+        }
+        let expected = (builtin.to[u64](POOL_FLAG_OCCUPIED) << 32) | builtin.to[u64](h.generation)
+        let word = pool_meta_gen_and_flags(self.meta_addr, h.index)
+        if word == expected {
+            return true
+        }
+        let flags = pool_meta_flags(self.meta_addr, h.index)
+        return (flags & POOL_FLAG_OCCUPIED) != 0 && pool_meta_gen(self.meta_addr, h.index) == h.generation
+    }
+
+    /// Fallible insert respecting `max_capacity` and OOM.
+    @inline(always)
+    @no_suspend
+    pub fn try_insert(mut self, move val: T) -> Result[PoolHandle[T], PoolError] {
+        let h = self.acquire_slot()?
+        let slot = pool_slot_ptr[T](self.data_addr, h.index)
+        unsafe { *slot = move val }
+        pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED)
+        self.live_len += 1
+        return Ok(h)
+    }
+
+    /// Insert `val` into the pool, returning its 64-bit generational `PoolHandle[T]`.
+    @inline(always)
+    @no_suspend
+    pub fn insert(mut self, move val: T) -> PoolHandle[T] {
+        return self.try_insert(move val) catch {
+            assert_msg(false, "ObjectPool.insert failed (pool full or out of memory)")
+            PoolHandle[T].null()
+        }
+    }
+
+    /// Fallible self-referential insert: reserves the slot and passes its `PoolHandle[T]` to `f`.
+    @effects_of(f)
+    pub fn try_insert_with(mut self, f: fn(PoolHandle[T]) -> T) -> Result[PoolHandle[T], PoolError] {
+        let h = self.acquire_slot()?
+        let val = f(h)
+        let slot = pool_slot_ptr[T](self.data_addr, h.index)
+        unsafe { *slot = move val }
+        pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED)
+        self.live_len += 1
+        return Ok(h)
+    }
+
+    /// Self-referential insert: allocates a slot, passes its `PoolHandle[T]` to `f`, and stores the result.
+    @effects_of(f)
+    pub fn insert_with(mut self, f: fn(PoolHandle[T]) -> T) -> PoolHandle[T] {
+        return self.try_insert_with(f) catch {
+            assert_msg(false, "ObjectPool.insert_with failed (pool full or out of memory)")
+            PoolHandle[T].null()
+        }
+    }
+
+    /// Borrow a 1-element read-only slice view to the slot if `h` is live.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn get(self, h: PoolHandle[T]) -> Option[[]T] {
+        if !self.contains(h) {
+            return None
+        }
+        let flags = pool_meta_flags(self.meta_addr, h.index)
+        if (flags & POOL_FLAG_MUT_BORROWED) != 0 {
+            return None
+        }
+        let [..items] = buffer_slice[T](pool_slot_addr[T](self.data_addr, h.index), 1)
+        return Some(items)
+    }
+
+    /// Borrow a 1-element mutable slice view to the slot if `h` is live.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn get_mut(mut self, h: PoolHandle[T]) -> Option[[]mut T] {
+        if !self.contains(h) {
+            return None
+        }
+        let flags = pool_meta_flags(self.meta_addr, h.index)
+        if flags != POOL_FLAG_OCCUPIED {
+            return None
+        }
+        return Some(buffer_slice[T](pool_slot_addr[T](self.data_addr, h.index), 1))
+    }
+
+    /// Zero-copy read-only closure access with active borrow tracking.
+    @inline(always)
+    @effects_of(f)
+    pub fn with_ref[R](self, h: PoolHandle[T], f: fn(T) -> R) -> Result[R, PoolError] {
+        self.validate(h)?
+        let flags = pool_meta_flags(self.meta_addr, h.index)
+        if (flags & POOL_FLAG_MUT_BORROWED) != 0 {
+            return Err(PoolError.BorrowConflict)
+        }
+        pool_meta_store_flags(self.meta_addr, h.index, flags + (1 << POOL_READ_SHIFT))
+        defer {
+            let cur = pool_meta_flags(self.meta_addr, h.index)
+            pool_meta_store_flags(self.meta_addr, h.index, cur - (1 << POOL_READ_SHIFT))
+        }
+        let slot = pool_slot_ptr[T](self.data_addr, h.index)
+        return Ok(unsafe { f(*slot) })
+    }
+
+    /// Spec alias for `with_ref`.
+    @inline(always)
+    @effects_of(f)
+    pub fn with[R](self, h: PoolHandle[T], f: fn(T) -> R) -> Result[R, PoolError] {
+        return self.with_ref[R](h, f)
+    }
+
+    /// Zero-copy exclusive mutable closure access with reentrancy conflict protection.
+    @inline(always)
+    @effects_of(f)
+    pub fn with_mut[R](mut self, h: PoolHandle[T], f: fn(mut T) -> R) -> Result[R, PoolError] {
+        self.validate(h)?
+        let flags = pool_meta_flags(self.meta_addr, h.index)
+        if flags != POOL_FLAG_OCCUPIED {
+            return Err(PoolError.BorrowConflict)
+        }
+        pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED | POOL_FLAG_MUT_BORROWED)
+        defer pool_meta_store_flags(self.meta_addr, h.index, POOL_FLAG_OCCUPIED)
+        let slot = pool_slot_ptr[T](self.data_addr, h.index)
+        return Ok(unsafe { f(mut *slot) })
+    }
+
+    /// Replace the value stored at a live handle without changing its generation.
+    @no_alloc
+    @no_suspend
+    pub fn replace(mut self, h: PoolHandle[T], move val: T) -> Result[T, PoolError] {
+        self.validate(h)?
+        let flags = pool_meta_flags(self.meta_addr, h.index)
+        if flags != POOL_FLAG_OCCUPIED {
+            return Err(PoolError.BorrowConflict)
+        }
+        let slot = pool_slot_ptr[T](self.data_addr, h.index)
+        let prev = unsafe { *slot }
+        unsafe { *slot = move val }
+        return Ok(move prev)
+    }
+
+    /// Fallible removal returning `T` and bumping the slot's generation.
+    @no_alloc
+    @no_suspend
+    pub fn try_remove(mut self, h: PoolHandle[T]) -> Result[T, PoolError] {
+        self.validate(h)?
+        let flags = pool_meta_flags(self.meta_addr, h.index)
+        if flags != POOL_FLAG_OCCUPIED {
+            return Err(PoolError.BorrowConflict)
+        }
+        let slot = pool_slot_ptr[T](self.data_addr, h.index)
+        let val = unsafe { *slot }
+        self.bump_and_recycle(h.index)
+        self.live_len -= 1
+        return Ok(move val)
+    }
+
+    /// Remove and return the value at `h`, or `None` if `h` is stale/invalid.
+    @no_alloc
+    @no_suspend
+    pub fn remove(mut self, h: PoolHandle[T]) -> Option[T] {
+        return match self.try_remove(h) {
+            Ok(move v) => Some(move v),
+            Err(_) => None,
+        }
+    }
+
+    /// Deterministically remove and drop the value at `h`.
+    @no_alloc
+    @no_suspend
+    pub fn delete(mut self, h: PoolHandle[T]) -> Result[void, PoolError] {
+        let removed = self.try_remove(h)?
+        drop(move removed)
+        return Ok(void)
+    }
+
+    /// Drop every live element in deterministic index order, bump generations, and keep capacity.
+    @no_alloc
+    @no_suspend
+    pub fn clear(mut self) -> void {
+        if self.live_len == 0 {
+            return
+        }
+        let mut i: i64 = 0
+        while i < self.slot_count {
+            let idx = builtin.truncate[u32](i)
+            let flags = pool_meta_flags(self.meta_addr, idx)
+            if (flags & POOL_FLAG_OCCUPIED) != 0 {
+                let slot = pool_slot_ptr[T](self.data_addr, idx)
+                unsafe { builtin.drop_in_place[T](*slot) }
+                self.bump_and_recycle(idx)
+            }
+            i += 1
+        }
+        self.live_len = 0
+    }
+
+    /// Visit every live `(PoolHandle[T], T)` in deterministic slot order with zero handle-validation overhead.
+    @inline(always)
+    @effects_of(f)
+    pub fn for_each(self, f: fn(PoolHandle[T], T) -> void) -> void {
+        if self.live_len == 0 {
+            return
+        }
+        let mut i: i64 = 0
+        while i < self.slot_count {
+            let idx = builtin.truncate[u32](i)
+            let flags = pool_meta_flags(self.meta_addr, idx)
+            if (flags & POOL_FLAG_OCCUPIED) != 0 {
+                let h = PoolHandle[T] { index: idx, generation: pool_meta_gen(self.meta_addr, idx) }
+                let slot = pool_slot_ptr[T](self.data_addr, idx)
+                unsafe { f(h, *slot) }
+            }
+            i += 1
+        }
+    }
+
+    /// Fold an accumulator over every live `(PoolHandle[T], T)` in deterministic slot order.
+    @inline(always)
+    @effects_of(f)
+    pub fn fold[Acc](self, move init: Acc, f: fn(Acc, PoolHandle[T], T) -> Acc) -> Acc {
+        let mut acc = move init
+        if self.live_len == 0 {
+            return acc
+        }
+        let mut i: i64 = 0
+        while i < self.slot_count {
+            let idx = builtin.truncate[u32](i)
+            let flags = pool_meta_flags(self.meta_addr, idx)
+            if (flags & POOL_FLAG_OCCUPIED) != 0 {
+                let h = PoolHandle[T] { index: idx, generation: pool_meta_gen(self.meta_addr, idx) }
+                let slot = pool_slot_ptr[T](self.data_addr, idx)
+                acc = unsafe { f(move acc, h, *slot) }
+            }
+            i += 1
+        }
+        return acc
+    }
+
+    /// Mutably visit every live `(PoolHandle[T], mut T)` in deterministic slot order.
+    @inline(always)
+    @effects_of(f)
+    pub fn for_each_mut(mut self, f: fn(PoolHandle[T], mut T) -> void) -> void {
+        if self.live_len == 0 {
+            return
+        }
+        let mut i: i64 = 0
+        while i < self.slot_count {
+            let idx = builtin.truncate[u32](i)
+            let flags = pool_meta_flags(self.meta_addr, idx)
+            if (flags & POOL_FLAG_OCCUPIED) != 0 {
+                let h = PoolHandle[T] { index: idx, generation: pool_meta_gen(self.meta_addr, idx) }
+                let slot = pool_slot_ptr[T](self.data_addr, idx)
+                unsafe { f(h, mut *slot) }
+            }
+            i += 1
+        }
+    }
+
+    /// Drain all live slots in deterministic order: invokes `f(h, item)`, drops `item`,
+    /// bumps generation, and recycles non-retired slots.
+    @effects_of(f)
+    pub fn drain_all(mut self, f: fn(PoolHandle[T], T) -> void) -> void {
+        if self.live_len == 0 {
+            return
+        }
+        let mut i: i64 = 0
+        while i < self.slot_count {
+            let idx = builtin.truncate[u32](i)
+            let flags = pool_meta_flags(self.meta_addr, idx)
+            if (flags & POOL_FLAG_OCCUPIED) != 0 {
+                let h = PoolHandle[T] { index: idx, generation: pool_meta_gen(self.meta_addr, idx) }
+                let slot = pool_slot_ptr[T](self.data_addr, idx)
+                let val = unsafe { *slot }
+                self.bump_and_recycle(idx)
+                self.live_len -= 1
+                f(h, val)
+                drop(move val)
+            }
+            i += 1
+        }
+    }
+
+    /// Internal test hook to advance an occupied slot's generation near `u32::MAX` for wrap tests.
+    @doc(hidden)
+    pub fn __set_slot_gen_for_test(mut self, h: PoolHandle[T], new_gen: u32) -> Option[PoolHandle[T]] {
+        if new_gen == 0 || !self.contains(h) {
+            return None
+        }
+        pool_meta_store_gen(self.meta_addr, h.index, new_gen)
+        return Some(PoolHandle[T] { index: h.index, generation: new_gen })
+    }
+}
+
+impl[T: BitwiseCopy] ObjectPool[T] {
+    /// Fast value copy for `BitwiseCopy` elements.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn get_copy(self, h: PoolHandle[T]) -> Result[T, PoolError] {
+        self.validate(h)?
+        let flags = pool_meta_flags(self.meta_addr, h.index)
+        if (flags & POOL_FLAG_MUT_BORROWED) != 0 {
+            return Err(PoolError.BorrowConflict)
+        }
+        return Ok(unsafe { ptr_load[T](pool_slot_addr[T](self.data_addr, h.index), 0) })
+    }
+}
+
+impl[T] Drop for ObjectPool[T] {
+    fn drop(move self) -> void {
+        let ObjectPool {
+            meta_addr: meta_addr,
+            data_raw: data_raw,
+            data_addr: data_addr,
+            slot_count: slot_count,
+            live_len: live_len,
+            cap: _cap,
+            max_cap: _max_cap,
+            free_head: _free_head,
+            retired: _retired,
+            name: move _name,
+        } = move self
+        if live_len > 0 && meta_addr != 0 && data_addr != 0 {
+            let mut i: i64 = 0
+            while i < slot_count {
+                let idx = builtin.truncate[u32](i)
+                let flags = pool_meta_flags(meta_addr, idx)
+                if (flags & POOL_FLAG_OCCUPIED) != 0 {
+                    let slot = pool_slot_ptr[T](data_addr, idx)
+                    unsafe { builtin.drop_in_place[T](*slot) }
+                }
+                i += 1
+            }
+        }
+        if meta_addr != 0 {
+            __free_state(meta_addr)
+        }
+        if data_raw != 0 {
+            __free_state(data_raw)
+        }
+    }
+}

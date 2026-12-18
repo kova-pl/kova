@@ -98,7 +98,7 @@ fn coff_align_flag(alignment: i64) -> u64 {
 fn coff_append_string(strtab: DomainBytes, name: String) -> Result[u64, ElfError] {
     if strtab.len() > 4294967295 - name.len() - 1 { return Err(ElfError.TooLarge) }
     let offset = builtin.lossy_to[u64](strtab.len())
-    try binary_cstring(strtab, name)
+    binary_cstring(strtab, name)?
     return Ok(offset)
 }
 
@@ -143,7 +143,7 @@ fn coff_write_name_field(out: DomainBytes, at: i64, name: String, strtab: Domain
         }
         return Ok(void)
     }
-    let off = try coff_append_string(strtab, name)
+    let off = coff_append_string(strtab, name)?
     if for_section {
         // Section header long names use "/<decimal>" (max 7 digits).
         let text = "/" + coff_u64_decimal(off)
@@ -174,8 +174,8 @@ fn coff_append_symbol(
     let idx = builtin.lossy_to[u64](symtab.len() / COFF_SYMBOL_SIZE)
     if idx >= 4294967294 { return Err(ElfError.TooLarge) }
     let at = symtab.len()
-    try binary_zeroes(symtab, COFF_SYMBOL_SIZE)
-    try coff_write_name_field(symtab, at, name, strtab, false)
+    binary_zeroes(symtab, COFF_SYMBOL_SIZE)?
+    coff_write_name_field(symtab, at, name, strtab, false)?
     binary_patch_le(symtab, at + 8, value, 4)
     binary_patch_le(symtab, at + 12, section_number, 2)
     binary_patch_le(symtab, at + 14, sym_type, 2)
@@ -186,7 +186,7 @@ fn coff_append_symbol(
 
 fn coff_append_section_aux(symtab: DomainBytes, sec_len: i64, reloc_count: i64) -> Result[void, ElfError] {
     let at = symtab.len()
-    try binary_zeroes(symtab, COFF_SYMBOL_SIZE)
+    binary_zeroes(symtab, COFF_SYMBOL_SIZE)?
     binary_patch_le(symtab, at, builtin.lossy_to[u64](sec_len), 4)
     let clamped_relocs: u64 = if reloc_count > 65535 { 65535 } else { builtin.lossy_to[u64](reloc_count) }
     binary_patch_le(symtab, at + 4, clamped_relocs, 2)
@@ -247,30 +247,30 @@ fn coff_translate_relocs(
 //   +2: push rbp      (1B, offset 3) -> UWOP_PUSH_NONVOL(RBP=5)
 //   +3: mov rbp, rsp  (3B, offset 6) -> UWOP_SET_FPREG(FrameReg=RBP=5, FrameOffset=0)
 fn coff_build_default_xdata() -> Result[DomainBytes, ElfError] {
-    let xdata = try binary_buffer(12)
+    let xdata = binary_buffer(12)?
     // Header: Version=1, Flags=0, SizeOfProlog=6, CountOfCodes=4, FrameRegister=RBP(5), FrameOffset=0
-    try binary_le(xdata, 0x01, 1)
-    try binary_le(xdata, 0x06, 1)
-    try binary_le(xdata, 0x04, 1)
-    try binary_le(xdata, 0x05, 1)
+    binary_le(xdata, 0x01, 1)?
+    binary_le(xdata, 0x06, 1)?
+    binary_le(xdata, 0x04, 1)?
+    binary_le(xdata, 0x05, 1)?
     // Unwind codes in descending CodeOffset order (2 bytes each):
     // [0] offset 6: UWOP_SET_FPREG (op=3, info=0)
-    try binary_le(xdata, 0x06, 1)
-    try binary_le(xdata, 0x03, 1)
+    binary_le(xdata, 0x06, 1)?
+    binary_le(xdata, 0x03, 1)?
     // [1] offset 3: UWOP_PUSH_NONVOL (op=0, info=5=RBP)
-    try binary_le(xdata, 0x03, 1)
-    try binary_le(xdata, 0x50, 1)
+    binary_le(xdata, 0x03, 1)?
+    binary_le(xdata, 0x50, 1)?
     // [2] offset 2: UWOP_PUSH_NONVOL (op=0, info=6=RSI)
-    try binary_le(xdata, 0x02, 1)
-    try binary_le(xdata, 0x60, 1)
+    binary_le(xdata, 0x02, 1)?
+    binary_le(xdata, 0x60, 1)?
     // [3] offset 1: UWOP_PUSH_NONVOL (op=0, info=7=RDI)
-    try binary_le(xdata, 0x01, 1)
-    try binary_le(xdata, 0x70, 1)
+    binary_le(xdata, 0x01, 1)?
+    binary_le(xdata, 0x70, 1)?
     return Ok(xdata)
 }
 
 fn coff_copy_buffer(src: DomainBytes) -> Result[DomainBytes, ElfError] {
-    let copy = try binary_buffer(src.len())
+    let copy = binary_buffer(src.len())?
     copy.append_bytes(src) catch {
         copy.drop()
         return Err(ElfError.OutOfMemory)
@@ -301,7 +301,7 @@ pub fn build_coff_x86_64_relocatable(
         })
         i += 1
     }
-    let xdata = if unwind_fns.len() > 0 { try coff_build_default_xdata() } else { try binary_buffer(0) }
+    let xdata = if unwind_fns.len() > 0 { coff_build_default_xdata()? } else { binary_buffer(0)? }
     defer xdata.drop()
     let records = DomainVec[CoffUnwindRecord].new()
     defer records.drop()
@@ -327,7 +327,7 @@ pub fn build_coff_x86_64_relocatable_ex(
     xdata_bytes: DomainBytes,
     unwind_records: DomainVec[CoffUnwindRecord],
 ) -> Result[DomainBytes, ElfError] {
-    let out = try binary_buffer(COFF_HEADER_SIZE)
+    let out = binary_buffer(COFF_HEADER_SIZE)?
     encode_coff_ex(out, text, definitions, externals, text_relocations, extras, xdata_bytes, unwind_records) catch error {
         out.drop()
         return Err(error)
@@ -360,7 +360,7 @@ fn encode_coff_ex(
     defer sec_by_name.drop()
 
     // Section 1: .text
-    let text_copy = try coff_copy_buffer(text)
+    let text_copy = coff_copy_buffer(text)?
     let text_relocs = DomainVec[CoffRelocEntry].new()
     coff_translate_relocs(text_relocations, text_copy.len(), text_relocs) catch error {
         text_copy.drop()
@@ -387,7 +387,7 @@ fn encode_coff_ex(
         if extra.alignment <= 0 || (extra.alignment & (extra.alignment - 1)) != 0 {
             return Err(ElfError.InvalidSection)
         }
-        let sec_copy = try coff_copy_buffer(extra.data)
+        let sec_copy = coff_copy_buffer(extra.data)?
         let sec_relocs = DomainVec[CoffRelocEntry].new()
         coff_translate_relocs(extra.relocations, sec_copy.len(), sec_relocs) catch error {
             sec_copy.drop()
@@ -414,7 +414,7 @@ fn encode_coff_ex(
     // Optional Windows x64 SEH unwind sections (.xdata + .pdata)
     if unwind_records.len() > 0 {
         if xdata_bytes.len() == 0 { return Err(ElfError.InvalidSection) }
-        let xdata_buf = try coff_copy_buffer(xdata_bytes)
+        let xdata_buf = coff_copy_buffer(xdata_bytes)?
         let xdata_relocs = DomainVec[CoffRelocEntry].new()
         let xdata_num = sections.len() + 1
         let _ix = sec_by_name.insert(".xdata", xdata_num)
@@ -427,7 +427,7 @@ fn encode_coff_ex(
             reloc_offset: 0,
         })
 
-        let pdata_buf = try binary_buffer(unwind_records.len() * 12)
+        let pdata_buf = binary_buffer(unwind_records.len() * 12)?
         let pdata_relocs = DomainVec[CoffRelocEntry].new()
         let mut ui = 0
         while ui < unwind_records.len() {
@@ -497,12 +497,12 @@ fn encode_coff_ex(
     }
 
     // Build COFF symbol table + string table.
-    let symtab = try binary_buffer(256)
+    let symtab = binary_buffer(256)?
     defer symtab.drop()
-    let strtab = try binary_buffer(128)
+    let strtab = binary_buffer(128)?
     defer strtab.drop()
     // First 4 bytes of COFF string table hold its total byte size (patched at end).
-    try binary_zeroes(strtab, 4)
+    binary_zeroes(strtab, 4)?
     let sym_indices = DomainMap[String, u64].new()
     defer sym_indices.drop()
 
@@ -511,8 +511,8 @@ fn encode_coff_ex(
     while i < sections.len() {
         let sec = sections.index_get(i)
         let sec_num = builtin.lossy_to[u64](i + 1)
-        let sym_idx = try coff_append_symbol(symtab, strtab, sec.name, 0, sec_num, 0, IMAGE_SYM_CLASS_STATIC, 1)
-        try coff_append_section_aux(symtab, sec.data.len(), sec.relocs.len())
+        let sym_idx = coff_append_symbol(symtab, strtab, sec.name, 0, sec_num, 0, IMAGE_SYM_CLASS_STATIC, 1)?
+        coff_append_section_aux(symtab, sec.data.len(), sec.relocs.len())?
         let _ins = sym_indices.insert(sec.name, sym_idx)
         i += 1
     }
@@ -532,7 +532,7 @@ fn encode_coff_ex(
         }
         let stype = if def.kind == ELF_FUNC { IMAGE_SYM_DTYPE_FUNCTION } else { 0 }
         let sclass = if def.is_local { IMAGE_SYM_CLASS_STATIC } else { IMAGE_SYM_CLASS_EXTERNAL }
-        let sym_idx = try coff_append_symbol(
+        let sym_idx = coff_append_symbol(
             symtab,
             strtab,
             def.name,
@@ -541,7 +541,7 @@ fn encode_coff_ex(
             stype,
             sclass,
             0,
-        )
+        )?
         let _ins = sym_indices.insert(def.name, sym_idx)
         i += 1
     }
@@ -552,7 +552,7 @@ fn encode_coff_ex(
         let ext_name = externals.index_get(i)
         if !binary_name_valid(ext_name) { return Err(ElfError.InvalidName) }
         if !sym_indices.contains(ext_name) {
-            let sym_idx = try coff_append_symbol(
+            let sym_idx = coff_append_symbol(
                 symtab,
                 strtab,
                 ext_name,
@@ -561,7 +561,7 @@ fn encode_coff_ex(
                 0,
                 IMAGE_SYM_CLASS_EXTERNAL,
                 0,
-            )
+            )?
             let _ins = sym_indices.insert(ext_name, sym_idx)
         }
         i += 1
@@ -569,12 +569,12 @@ fn encode_coff_ex(
 
     // Reserve header + section table space and pre-write section names so any
     // long section names (> 8 bytes) are interned in strtab before emitting strtab.
-    try binary_zeroes(out, COFF_HEADER_SIZE + sections.len() * COFF_SECTION_HEADER_SIZE)
+    binary_zeroes(out, COFF_HEADER_SIZE + sections.len() * COFF_SECTION_HEADER_SIZE)?
     i = 0
     while i < sections.len() {
         let sec = sections.index_get(i)
         let hdr = COFF_HEADER_SIZE + i * COFF_SECTION_HEADER_SIZE
-        try coff_write_name_field(out, hdr, sec.name, strtab, true)
+        coff_write_name_field(out, hdr, sec.name, strtab, true)?
         i += 1
     }
 
@@ -591,7 +591,7 @@ fn encode_coff_ex(
         let sec = sections.index_get(i)
         let mut raw_off: i64 = 0
         if sec.data.len() > 0 {
-            try binary_zeroes(out, (4 - out.len() % 4) % 4)
+            binary_zeroes(out, (4 - out.len() % 4) % 4)?
             raw_off = out.len()
             out.append_bytes(sec.data) catch { return Err(ElfError.OutOfMemory) }
         }
@@ -600,13 +600,13 @@ fn encode_coff_ex(
         let mut rel_off: i64 = 0
         let overflow = sec.relocs.len() >= 65535
         if sec.relocs.len() > 0 {
-            try binary_zeroes(out, (4 - out.len() % 4) % 4)
+            binary_zeroes(out, (4 - out.len() % 4) % 4)?
             rel_off = out.len()
             if overflow {
                 // First relocation entry holds total count (including itself) in VirtualAddress.
-                try binary_le(out, builtin.lossy_to[u64](sec.relocs.len() + 1), 4)
-                try binary_le(out, 0, 4)
-                try binary_le(out, 0, 2)
+                binary_le(out, builtin.lossy_to[u64](sec.relocs.len() + 1), 4)?
+                binary_le(out, 0, 4)?
+                binary_le(out, 0, 2)?
             }
             let mut ri = 0
             while ri < sec.relocs.len() {
@@ -614,9 +614,9 @@ fn encode_coff_ex(
                 let Some(sym_idx) = sym_indices.get(rel.target) else {
                     return Err(ElfError.UnknownTarget)
                 }
-                try binary_le(out, builtin.lossy_to[u64](rel.offset), 4)
-                try binary_le(out, sym_idx, 4)
-                try binary_le(out, builtin.to[u64](rel.coff_type), 2)
+                binary_le(out, builtin.lossy_to[u64](rel.offset), 4)?
+                binary_le(out, sym_idx, 4)?
+                binary_le(out, builtin.to[u64](rel.coff_type), 2)?
                 ri += 1
             }
         }
@@ -626,7 +626,7 @@ fn encode_coff_ex(
     }
 
     // Align and append symbol table + string table.
-    try binary_zeroes(out, (4 - out.len() % 4) % 4)
+    binary_zeroes(out, (4 - out.len() % 4) % 4)?
     let symtab_off = out.len()
     let num_symbols = symtab.len() / COFF_SYMBOL_SIZE
     out.append_bytes(symtab) catch { return Err(ElfError.OutOfMemory) }

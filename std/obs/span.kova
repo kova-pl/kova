@@ -1,0 +1,647 @@
+//! Structured tracing spans with inherited W3C trace and span task-local context.
+
+@experimental(reason: "Observation and tracing interfaces may change")
+package std.obs.span
+
+import std.collections.{Vec}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{
+    keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte,
+    keel_buf_push_i64, keel_buf_push_str, keel_resource_next_incarnation,
+}
+import std.internal.sync.{CoMutex}
+import std.mem.{__alloc_state, __free_state}
+import std.obs.trace.{span_id, trace_id}
+import std.sync.{LockSlot}
+import std.task.{Local, monotonic_now_ns}
+import std.text.{byte_at, byte_len}
+
+extern "C" fn keel_eprintln(message: String) -> void
+
+pub struct SpanField {
+    pub key: String,
+    pub value: String,
+}
+
+pub fn field_str(key: String, value: String) -> SpanField {
+    return SpanField { key: key, value: value }
+}
+
+pub fn field_i64(key: String, value: i64) -> SpanField {
+    return SpanField { key: key, value: fmt_i64(value) }
+}
+
+pub fn field_bool(key: String, value: bool) -> SpanField {
+    return SpanField { key: key, value: if value { "true" } else { "false" } }
+}
+
+pub struct SpanContext {
+    pub trace_id: String,
+    pub span_id: String,
+}
+
+@unique
+pub struct SpanRecord {
+    pub name: String,
+    pub trace_id: String,
+    pub span_id: String,
+    pub parent_span_id: String,
+    pub start_ns: i64,
+    pub duration_ns: i64,
+    pub fields: Vec[SpanField],
+}
+
+@unique
+pub struct SpanEvent {
+    pub name: String,
+    pub trace_id: String,
+    pub span_id: String,
+    pub timestamp_ns: i64,
+    pub fields: Vec[SpanField],
+}
+
+impl Drop for SpanRecord {
+    fn drop(move self) -> void {
+        self.fields.drop()
+    }
+}
+
+impl Drop for SpanEvent {
+    fn drop(move self) -> void {
+        self.fields.drop()
+    }
+}
+
+fn span_hex_digit(value: i64) -> i64 {
+    return if value < 10 { 48 + value } else { 87 + value }
+}
+
+fn write_json_escaped(buffer: i64, text: String) -> void {
+    unsafe {
+        keel_buf_push_byte(buffer, 34)
+        let size = byte_len(text)
+        let mut index = 0
+        while index < size {
+            let byte = byte_at(text, index)
+            if byte == 34 {
+                keel_buf_push_str(buffer, "\\\"")
+            } else if byte == 92 {
+                keel_buf_push_str(buffer, "\\\\")
+            } else if byte == 10 {
+                keel_buf_push_str(buffer, "\\n")
+            } else if byte == 13 {
+                keel_buf_push_str(buffer, "\\r")
+            } else if byte == 9 {
+                keel_buf_push_str(buffer, "\\t")
+            } else if byte < 32 {
+                keel_buf_push_str(buffer, "\\u00")
+                keel_buf_push_byte(buffer, span_hex_digit(byte / 16))
+                keel_buf_push_byte(buffer, span_hex_digit(byte % 16))
+            } else {
+                keel_buf_push_byte(buffer, byte)
+            }
+            index += 1
+        }
+        keel_buf_push_byte(buffer, 34)
+    }
+}
+
+fn write_fields_json(buffer: i64, fields: []SpanField) -> void {
+    unsafe { keel_buf_push_byte(buffer, 91) }
+    let mut index = 0
+    while index < fields.len() {
+        if index > 0 { unsafe { keel_buf_push_byte(buffer, 44) } }
+        let field = fields[index]
+        unsafe { keel_buf_push_str(buffer, "{\"key\":") }
+        write_json_escaped(buffer, field.key)
+        unsafe { keel_buf_push_str(buffer, ",\"value\":") }
+        write_json_escaped(buffer, field.value)
+        unsafe { keel_buf_push_byte(buffer, 125) }
+        index += 1
+    }
+    unsafe { keel_buf_push_byte(buffer, 93) }
+}
+
+impl SpanRecord {
+    pub fn to_json(self) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        unsafe { keel_buf_push_str(buffer, "{\"name\":") }
+        write_json_escaped(buffer, self.name)
+        unsafe { keel_buf_push_str(buffer, ",\"trace_id\":") }
+        write_json_escaped(buffer, self.trace_id)
+        unsafe { keel_buf_push_str(buffer, ",\"span_id\":") }
+        write_json_escaped(buffer, self.span_id)
+        unsafe { keel_buf_push_str(buffer, ",\"parent_span_id\":") }
+        write_json_escaped(buffer, self.parent_span_id)
+        unsafe {
+            keel_buf_push_str(buffer, ",\"start_ns\":")
+            keel_buf_push_i64(buffer, self.start_ns)
+            keel_buf_push_str(buffer, ",\"duration_ns\":")
+            keel_buf_push_i64(buffer, self.duration_ns)
+            keel_buf_push_str(buffer, ",\"fields\":")
+        }
+        write_fields_json(buffer, self.fields.as_slice())
+        unsafe { keel_buf_push_byte(buffer, 125) }
+        return unsafe { keel_buf_as_str(buffer) } + ""
+    }
+}
+
+impl SpanEvent {
+    pub fn to_json(self) -> String {
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        unsafe { keel_buf_push_str(buffer, "{\"name\":") }
+        write_json_escaped(buffer, self.name)
+        unsafe { keel_buf_push_str(buffer, ",\"trace_id\":") }
+        write_json_escaped(buffer, self.trace_id)
+        unsafe { keel_buf_push_str(buffer, ",\"span_id\":") }
+        write_json_escaped(buffer, self.span_id)
+        unsafe {
+            keel_buf_push_str(buffer, ",\"timestamp_ns\":")
+            keel_buf_push_i64(buffer, self.timestamp_ns)
+            keel_buf_push_str(buffer, ",\"fields\":")
+        }
+        write_fields_json(buffer, self.fields.as_slice())
+        unsafe { keel_buf_push_byte(buffer, 125) }
+        return unsafe { keel_buf_as_str(buffer) } + ""
+    }
+}
+
+pub trait SpanCollector {
+    fn collect(self, move record: SpanRecord) -> void
+    fn event(self, move event: SpanEvent) -> void
+}
+
+pub struct StderrSpanCollector {}
+
+impl StderrSpanCollector {
+    pub fn new() -> StderrSpanCollector { return StderrSpanCollector {} }
+    pub fn create() -> StderrSpanCollector { return StderrSpanCollector.new() }
+}
+
+impl SpanCollector for StderrSpanCollector {
+    pub fn collect(self, move record: SpanRecord) -> void {
+        let line = record.to_json()
+        record.drop()
+        unsafe { keel_eprintln(line) }
+    }
+
+    pub fn event(self, move event: SpanEvent) -> void {
+        let line = event.to_json()
+        event.drop()
+        unsafe { keel_eprintln(line) }
+    }
+}
+
+pub struct NoopSpanCollector {}
+
+impl NoopSpanCollector {
+    pub fn new() -> NoopSpanCollector { return NoopSpanCollector {} }
+    pub fn create() -> NoopSpanCollector { return NoopSpanCollector.new() }
+}
+
+impl SpanCollector for NoopSpanCollector {
+    pub fn collect(self, move record: SpanRecord) -> void {
+        record.drop()
+    }
+
+    pub fn event(self, move event: SpanEvent) -> void {
+        event.drop()
+    }
+}
+
+@unique
+struct MemorySpanCore {
+    gate: CoMutex,
+    records: Vec[LockSlot[SpanRecord]],
+    events: Vec[LockSlot[SpanEvent]],
+}
+
+impl Drop for MemorySpanCore {
+    fn drop(move self) -> void {
+        let MemorySpanCore { gate: gate, records: move records, events: move events } = move self
+        records.drop()
+        events.drop()
+        gate.destroy()
+    }
+}
+
+fn alloc_memory_core() -> (i64, i64) {
+    let align = alignof[MemorySpanCore]()
+    let base = __alloc_state(sizeof[MemorySpanCore]() + align)
+    assert_msg(base != 0, "std.obs.span: out of memory")
+    let address = (base + align - 1) & -align
+    let storage = unsafe { ptr.from_addr[*mut MemorySpanCore](builtin.lossy_to[usize](address)) }
+    unsafe {
+        *storage = MemorySpanCore {
+            gate: CoMutex.create(),
+            records: Vec[LockSlot[SpanRecord]].new(),
+            events: Vec[LockSlot[SpanEvent]].new(),
+        }
+    }
+    return (base, address)
+}
+
+fn core_ptr_from_addr(addr: i64) -> *mut MemorySpanCore {
+    return unsafe { ptr.from_addr[*mut MemorySpanCore](builtin.lossy_to[usize](addr)) }
+}
+
+/// Thread-safe in-memory span and event collector for tests and diagnostics.
+/// Copies share the same underlying state; call `destroy` once after all users finish.
+pub struct MemorySpanCollector {
+    base: i64,
+    address: i64,
+}
+
+impl MemorySpanCollector {
+    pub fn new() -> MemorySpanCollector {
+        let (base, address) = alloc_memory_core()
+        return MemorySpanCollector { base: base, address: address }
+    }
+
+    pub fn create() -> MemorySpanCollector { return MemorySpanCollector.new() }
+
+    pub fn clear(self) -> void {
+        let storage = core_ptr_from_addr(self.address)
+        let gate = unsafe { (*storage).gate }
+        gate.lock()
+        defer gate.unlock()
+        while let Some(slot) = unsafe { (*storage).records.pop() } {
+            slot.destroy()
+        }
+        while let Some(slot) = unsafe { (*storage).events.pop() } {
+            slot.destroy()
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.clear()
+        let storage = core_ptr_from_addr(self.address)
+        unsafe { builtin.drop_in_place[MemorySpanCore](*storage) }
+        __free_state(self.base)
+    }
+
+    pub fn span_count(self) -> i64 {
+        let storage = core_ptr_from_addr(self.address)
+        let gate = unsafe { (*storage).gate }
+        gate.lock()
+        defer gate.unlock()
+        return unsafe { (*storage).records.len() }
+    }
+
+    pub fn event_count(self) -> i64 {
+        let storage = core_ptr_from_addr(self.address)
+        let gate = unsafe { (*storage).gate }
+        gate.lock()
+        defer gate.unlock()
+        return unsafe { (*storage).events.len() }
+    }
+
+    fn record_slot_at(self, index: i64) -> Option[LockSlot[SpanRecord]] {
+        let storage = core_ptr_from_addr(self.address)
+        let gate = unsafe { (*storage).gate }
+        gate.lock()
+        defer gate.unlock()
+        if index < 0 || index >= unsafe { (*storage).records.len() } { return None }
+        return Some(unsafe { (*storage).records.index_get(index) })
+    }
+
+    fn event_slot_at(self, index: i64) -> Option[LockSlot[SpanEvent]] {
+        let storage = core_ptr_from_addr(self.address)
+        let gate = unsafe { (*storage).gate }
+        gate.lock()
+        defer gate.unlock()
+        if index < 0 || index >= unsafe { (*storage).events.len() } { return None }
+        return Some(unsafe { (*storage).events.index_get(index) })
+    }
+
+    pub fn span_json_at(self, index: i64) -> Option[String] {
+        let Some(slot) = self.record_slot_at(index) else { return None }
+        return Some(slot.read(|record: SpanRecord| record.to_json()))
+    }
+
+    pub fn event_json_at(self, index: i64) -> Option[String] {
+        let Some(slot) = self.event_slot_at(index) else { return None }
+        return Some(slot.read(|event: SpanEvent| event.to_json()))
+    }
+
+    pub fn span_name_at(self, index: i64) -> Option[String] {
+        let Some(slot) = self.record_slot_at(index) else { return None }
+        return Some(slot.read(|record: SpanRecord| record.name + ""))
+    }
+
+    pub fn span_trace_id_at(self, index: i64) -> Option[String] {
+        let Some(slot) = self.record_slot_at(index) else { return None }
+        return Some(slot.read(|record: SpanRecord| record.trace_id + ""))
+    }
+
+    pub fn span_id_at(self, index: i64) -> Option[String] {
+        let Some(slot) = self.record_slot_at(index) else { return None }
+        return Some(slot.read(|record: SpanRecord| record.span_id + ""))
+    }
+
+    pub fn span_parent_id_at(self, index: i64) -> Option[String] {
+        let Some(slot) = self.record_slot_at(index) else { return None }
+        return Some(slot.read(|record: SpanRecord| record.parent_span_id + ""))
+    }
+
+    pub fn span_duration_ns_at(self, index: i64) -> Option[i64] {
+        let Some(slot) = self.record_slot_at(index) else { return None }
+        return Some(slot.read(|record: SpanRecord| record.duration_ns))
+    }
+
+    pub fn span_field_value(self, index: i64, key: String) -> Option[String] {
+        let Some(slot) = self.record_slot_at(index) else { return None }
+        return slot.read(|record: SpanRecord| {
+            let fields = record.fields.as_slice()
+            let mut i = 0
+            while i < fields.len() {
+                if fields[i].key == key {
+                    let result: Option[String] = Some(fields[i].value + "")
+                    return result
+                }
+                i += 1
+            }
+            let empty: Option[String] = None
+            return empty
+        })
+    }
+
+    pub fn event_name_at(self, index: i64) -> Option[String] {
+        let Some(slot) = self.event_slot_at(index) else { return None }
+        return Some(slot.read(|event: SpanEvent| event.name + ""))
+    }
+
+    pub fn event_trace_id_at(self, index: i64) -> Option[String] {
+        let Some(slot) = self.event_slot_at(index) else { return None }
+        return Some(slot.read(|event: SpanEvent| event.trace_id + ""))
+    }
+
+    pub fn event_span_id_at(self, index: i64) -> Option[String] {
+        let Some(slot) = self.event_slot_at(index) else { return None }
+        return Some(slot.read(|event: SpanEvent| event.span_id + ""))
+    }
+
+    pub fn event_field_value(self, index: i64, key: String) -> Option[String] {
+        let Some(slot) = self.event_slot_at(index) else { return None }
+        return slot.read(|event: SpanEvent| {
+            let fields = event.fields.as_slice()
+            let mut i = 0
+            while i < fields.len() {
+                if fields[i].key == key {
+                    let result: Option[String] = Some(fields[i].value + "")
+                    return result
+                }
+                i += 1
+            }
+            let empty: Option[String] = None
+            return empty
+        })
+    }
+
+    pub fn to_json(self) -> String {
+        let storage = core_ptr_from_addr(self.address)
+        let gate = unsafe { (*storage).gate }
+        gate.lock()
+        defer gate.unlock()
+        let buffer = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buffer) } }
+        unsafe { keel_buf_push_str(buffer, "{\"spans\":[") }
+        let span_len = unsafe { (*storage).records.len() }
+        let mut i = 0
+        while i < span_len {
+            if i > 0 { unsafe { keel_buf_push_byte(buffer, 44) } }
+            let slot = unsafe { (*storage).records.index_get(i) }
+            let item = slot.read(|record: SpanRecord| record.to_json())
+            unsafe { keel_buf_push_str(buffer, item) }
+            i += 1
+        }
+        unsafe { keel_buf_push_str(buffer, "],\"events\":[") }
+        let event_len = unsafe { (*storage).events.len() }
+        i = 0
+        while i < event_len {
+            if i > 0 { unsafe { keel_buf_push_byte(buffer, 44) } }
+            let slot = unsafe { (*storage).events.index_get(i) }
+            let item = slot.read(|event: SpanEvent| event.to_json())
+            unsafe { keel_buf_push_str(buffer, item) }
+            i += 1
+        }
+        unsafe { keel_buf_push_str(buffer, "]}") }
+        return unsafe { keel_buf_as_str(buffer) } + ""
+    }
+}
+
+fn memory_core_push_record(addr: i64, move record: SpanRecord) -> void {
+    let storage = core_ptr_from_addr(addr)
+    let gate = unsafe { (*storage).gate }
+    gate.lock()
+    defer gate.unlock()
+    unsafe { (*storage).records.push(LockSlot[SpanRecord].new(move record)) }
+}
+
+fn memory_core_push_event(addr: i64, move event: SpanEvent) -> void {
+    let storage = core_ptr_from_addr(addr)
+    let gate = unsafe { (*storage).gate }
+    gate.lock()
+    defer gate.unlock()
+    unsafe { (*storage).events.push(LockSlot[SpanEvent].new(move event)) }
+}
+
+impl SpanCollector for MemorySpanCollector {
+    pub fn collect(self, move record: SpanRecord) -> void {
+        memory_core_push_record(self.address, move record)
+    }
+
+    pub fn event(self, move event: SpanEvent) -> void {
+        memory_core_push_event(self.address, move event)
+    }
+}
+
+// Negative reserved IDs never collide with runtime slots (1..6) or dynamic slots (>= 7).
+fn collector_mode_slot() -> Local[i64] { return Local[i64].reserved(-2601) }
+fn collector_addr_slot() -> Local[i64] { return Local[i64].reserved(-2602) }
+
+fn emit_to_active_collector(move record: SpanRecord) -> void {
+    let mode = collector_mode_slot().get_or(0)
+    if mode == 1 {
+        let addr = collector_addr_slot().get_or(0)
+        if addr != 0 {
+            memory_core_push_record(addr, move record)
+            return
+        }
+    } else if mode == 2 {
+        NoopSpanCollector.new().collect(move record)
+        return
+    }
+    StderrSpanCollector.new().collect(move record)
+}
+
+fn emit_event_to_active_collector(move event: SpanEvent) -> void {
+    let mode = collector_mode_slot().get_or(0)
+    if mode == 1 {
+        let addr = collector_addr_slot().get_or(0)
+        if addr != 0 {
+            memory_core_push_event(addr, move event)
+            return
+        }
+    } else if mode == 2 {
+        NoopSpanCollector.new().event(move event)
+        return
+    }
+    StderrSpanCollector.new().event(move event)
+}
+
+/// Binds an in-memory collector for the dynamic extent of `body` and spawned child tasks.
+pub fn with_memory_collector[T](collector: MemorySpanCollector, body: fn() -> T) -> T {
+    return collector_mode_slot().with(1, || {
+        return collector_addr_slot().with(collector.address, || {
+            return body()
+        })
+    })
+}
+
+/// Binds the JSON stderr collector for the dynamic extent of `body` and spawned child tasks.
+pub fn with_stderr_collector[T](body: fn() -> T) -> T {
+    return collector_mode_slot().with(0, || {
+        return collector_addr_slot().with(0, || {
+            return body()
+        })
+    })
+}
+
+/// Suppresses span and event output for the dynamic extent of `body` and spawned child tasks.
+pub fn with_noop_collector[T](body: fn() -> T) -> T {
+    return collector_mode_slot().with(2, || {
+        return collector_addr_slot().with(0, || {
+            return body()
+        })
+    })
+}
+
+pub fn current_trace_id() -> String { return trace_id().get_or("") }
+pub fn current_span_id() -> String { return span_id().get_or("") }
+
+pub fn current_span() -> Option[SpanContext] {
+    let trace = current_trace_id()
+    let span = current_span_id()
+    if trace == "" || span == "" { return None }
+    return Some(SpanContext { trace_id: trace, span_id: span })
+}
+
+fn hex_u64_16(value: u64) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut shift = 15
+    while shift >= 0 {
+        let digit = builtin.lossy_to[i64]((value >> builtin.lossy_to[u64](shift * 4)) & 15)
+        unsafe { keel_buf_push_byte(buffer, span_hex_digit(digit)) }
+        shift -= 1
+    }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+fn fresh_nonzero_u64() -> u64 {
+    let first = unsafe { keel_resource_next_incarnation() }
+    let second = unsafe { keel_resource_next_incarnation() }
+    let mixed = (first << 32) ^ ((second << 17) | (second >> 47)) ^ builtin.lossy_to[u64](monotonic_now_ns())
+    return if mixed == 0 { 1 } else { mixed }
+}
+
+fn new_trace_id() -> String {
+    return hex_u64_16(fresh_nonzero_u64()) + hex_u64_16(fresh_nonzero_u64())
+}
+
+fn new_span_id() -> String {
+    return hex_u64_16(fresh_nonzero_u64())
+}
+
+fn copy_fields(fields: []SpanField) -> Vec[SpanField] {
+    let mut copied = Vec[SpanField].with_capacity(fields.len())
+    let mut index = 0
+    while index < fields.len() {
+        copied.push(fields[index])
+        index += 1
+    }
+    return copied
+}
+
+/// Runs `body` inside a structured span, inheriting ambient `trace_id` and setting
+/// `parent_span_id` to the active span, restoring outer bindings on exit and emitting
+/// the completed `SpanRecord` to the active task-local collector.
+pub fn in_span[T](name: String, fields: []SpanField, body: fn() -> T) -> T {
+    let owned_fields = copy_fields(fields)
+    let existing_trace = current_trace_id()
+    let trace = if existing_trace != "" { existing_trace } else { new_trace_id() }
+    let parent = current_span_id()
+    let span = new_span_id()
+    let start_ns = monotonic_now_ns()
+    let result = trace_id().with(trace, || {
+        return span_id().with(span, || {
+            return body()
+        })
+    })
+    let duration_ns = monotonic_now_ns() - start_ns
+    let record = SpanRecord {
+        name: name,
+        trace_id: trace,
+        span_id: span,
+        parent_span_id: parent,
+        start_ns: start_ns,
+        duration_ns: if duration_ns < 0 { 0 } else { duration_ns },
+        fields: move owned_fields,
+    }
+    emit_to_active_collector(move record)
+    return result
+}
+
+/// Runs `body` inside a structured span and emits the completed `SpanRecord` to `collector`.
+pub fn in_span_with[T, C: SpanCollector](collector: C, name: String, fields: []SpanField, body: fn() -> T) -> T {
+    let owned_fields = copy_fields(fields)
+    let existing_trace = current_trace_id()
+    let trace = if existing_trace != "" { existing_trace } else { new_trace_id() }
+    let parent = current_span_id()
+    let span = new_span_id()
+    let start_ns = monotonic_now_ns()
+    let result = trace_id().with(trace, || {
+        return span_id().with(span, || {
+            return body()
+        })
+    })
+    let duration_ns = monotonic_now_ns() - start_ns
+    let record = SpanRecord {
+        name: name,
+        trace_id: trace,
+        span_id: span,
+        parent_span_id: parent,
+        start_ns: start_ns,
+        duration_ns: if duration_ns < 0 { 0 } else { duration_ns },
+        fields: move owned_fields,
+    }
+    collector.collect(move record)
+    return result
+}
+
+/// Emits a structured span event attached to the active trace and span context.
+pub fn span_event(name: String, fields: []SpanField) -> void {
+    let event = SpanEvent {
+        name: name,
+        trace_id: current_trace_id(),
+        span_id: current_span_id(),
+        timestamp_ns: monotonic_now_ns(),
+        fields: copy_fields(fields),
+    }
+    emit_event_to_active_collector(move event)
+}
+
+/// Emits a structured span event to an explicit `collector`.
+pub fn span_event_with[C: SpanCollector](collector: C, name: String, fields: []SpanField) -> void {
+    let event = SpanEvent {
+        name: name,
+        trace_id: current_trace_id(),
+        span_id: current_span_id(),
+        timestamp_ns: monotonic_now_ns(),
+        fields: copy_fields(fields),
+    }
+    collector.event(move event)
+}

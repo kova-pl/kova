@@ -5,6 +5,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -77,8 +78,7 @@ def check_declaration_annotation_layout(source, *expected):
         assert name in seen, (name, seen)
 
 
-def verify_inspect(kova, env, temporary):
-    source = FIXTURES / "shape.kova"
+def verify_inspect(kova, env, temporary, source):
     command = [kova, "inspect", "wire-shape", source, "--json"]
     first = run(command, env).stdout
     assert first == run(command, env).stdout
@@ -121,7 +121,14 @@ def verify_inspect(kova, env, temporary):
     changed.write_text(source.read_text().replace("private_state", "private_other"))
     # The fixture checks the old JSON field spelling at runtime. The derived
     # contract and private field label are absent from the published header.
-    assert metadata == run([kova, "check", changed, "--emit-bmeta"], env).stdout
+    updated = run([kova, "check", changed, "--emit-bmeta"], env).stdout
+    assert "private_other" not in updated
+    # Version 3 hashes the entry ABI (including the changed main program).
+    # Compare the published declarations and all remaining metadata layers.
+    before, after = (json.loads(text)["summary"] for text in (metadata, updated))
+    for summary in (before, after):
+        summary["bmeta_layers"].pop("l3_entry_abi")
+    assert before == after
 
     project = temporary / "package"
     (project / "src").mkdir(parents=True)
@@ -200,7 +207,16 @@ fn main() {
 }
 """)
     run([kova, "run", consumer, "--sanitize=mem"], env)
-    meta = json.loads(run([kova, "inspect", "wire-shape", temporary / "published.bmeta", "--json"], env).stdout)
+    # Inspect the metadata through a consumer project, since the CLI accepts
+    # package names and source entry points.
+    project = temporary / "metadata_client"
+    (project / "src").mkdir(parents=True)
+    (project / "mod.kova").write_text(
+        'Mod { name: "client", version: "0.1.0", keel: "0.2.0" }\n'
+    )
+    shutil.copyfile(consumer, project / "src" / "main.kova")
+    shutil.copyfile(temporary / "published.bmeta", project / "src" / "published.bmeta")
+    meta = json.loads(run([kova, "inspect", "wire-shape", "published", "--json"], env, cwd=project).stdout)
     types = {item["name"]: item for item in meta["types"]}
     fields = types["Published"]["deserialize"]["members"]
     assert fields[0]["aliases"] == ["old_setting"] and fields[0]["default"] == "22"
@@ -441,16 +457,23 @@ def main():
     args = parser.parse_args()
     kova = args.kova.resolve()
     env = dict(os.environ, KEEL_STD_DIR=str(ROOT / "std"))
-    for name in ("shape.kova", "config.kova"):
-        fixture = FIXTURES / name
-        run([kova, "check", fixture], env)
-        print(run([kova, "test", fixture, "--sanitize=mem"], env).stdout, end="")
-    effective = run([kova, "run", FIXTURES / "config.kova", "--sanitize=mem"], env).stdout
-    assert json.loads(effective)["token"]["value"] == "[REDACTED]"
+    # These fixtures exercise bundled-only @sensitive metadata. Keep application
+    # diagnostics and footprint checks outside the distribution.
+    with tempfile.TemporaryDirectory(prefix=".issue73-", dir=ROOT / "x") as directory:
+        temporary = Path(directory)
+        fixtures = temporary / "fixtures"
+        fixtures.mkdir()
+        for name in ("shape.kova", "config.kova"):
+            fixture = fixtures / name
+            shutil.copyfile(FIXTURES / name, fixture)
+            run([kova, "check", fixture], env)
+            print(run([kova, "test", fixture, "--sanitize=mem"], env).stdout, end="")
+        effective = run([kova, "run", fixtures / "config.kova", "--sanitize=mem"], env).stdout
+        assert json.loads(effective)["token"]["value"] == "[REDACTED]"
+        verify_inspect(kova, env, temporary, fixtures / "shape.kova")
+        verify_metadata_import(kova, env, temporary)
     with tempfile.TemporaryDirectory(prefix="keel-issue73-") as directory:
         temporary = Path(directory)
-        verify_inspect(kova, env, temporary)
-        verify_metadata_import(kova, env, temporary)
         verify_config_diagnostics(kova, env, temporary)
         verify_footprint(kova, args.llvm_size, env, temporary)
 

@@ -1,0 +1,138 @@
+//! M26-A @derive(Args) & `parse_args[T]` Declarative CLI Binding Test (layered on std.cli)
+//! Exercises typed `@annotation(targets: [.field]) pub struct arg`, `meta.builder[T]()`,
+//! short/long/env/default/help/positional/bool/Option/int widths & errors.
+
+import std.cli.{arg, Args, CliArgs, CliErr, parse_args, parse_args_with_env, help_for}
+import std.text.{contains}
+
+@derive(Args)
+struct ServerCli {
+    @arg(short: "p", long: "port", env: "SERVER_PORT", default: "8080", help: "TCP port to listen on")
+    pub port: u16,
+    @arg(short: "H", long: "host", default: "127.0.0.1", help: "Bind host address")
+    pub host: String,
+    @arg(short: "w", long: "workers", default: "4", help: "Worker thread count")
+    pub workers: i32,
+    @arg(short: "v", long: "verbose", help: "Enable verbose logging")
+    pub verbose: bool,
+    @arg(long: "config", env: "SERVER_CONFIG", help: "Optional config file path")
+    pub config: Option[String],
+    @arg(long: "max-conn", help: "Optional connection cap")
+    pub max_conn: Option[u32],
+    @arg(positional: true, help: "Target workspace directory")
+    pub target: String,
+}
+
+@no_suspend
+fn fake_env(key: String) -> Option[String] {
+    if key == "SERVER_PORT" { return Some("9090") }
+    if key == "SERVER_CONFIG" { return Some("/etc/kova.toml") }
+    return None
+}
+
+@no_suspend
+fn empty_env(key: String) -> Option[String] {
+    let _k = key
+    return None
+}
+
+fn run_checks() {
+    // 1. Defaults + positional + bool flag + short/long options via `@derive(Args)`
+    let argv1: [4]String = ["-v", "-p", "3000", "/srv/app"]
+    let cfg1 = ServerCli.parse_from_with_env(argv1[0..4], empty_env) catch { assert(false); return }
+    assert_eq(cfg1.port, 3000)
+    assert_eq(cfg1.host, "127.0.0.1")
+    assert_eq(cfg1.workers, 4)
+    assert(cfg1.verbose)
+    assert(cfg1.config == None)
+    assert(cfg1.max_conn == None)
+    assert_eq(cfg1.target, "/srv/app")
+
+    // Also works via generic free function `parse_args_with_env[ServerCli]`!
+    let cfg1b = parse_args_with_env[ServerCli](argv1[0..4], empty_env) catch { assert(false); return }
+    assert_eq(cfg1b.port, 3000)
+    assert_eq(cfg1b.target, "/srv/app")
+
+    // 2. Env fallback when argv omits option, and argv overrides env!
+    let argv2: [1]String = ["/srv/env"]
+    let cfg2 = ServerCli.parse_from_with_env(argv2[0..1], fake_env) catch { assert(false); return }
+    assert_eq(cfg2.port, 9090)
+    assert(cfg2.config == Some("/etc/kova.toml"))
+    assert(!cfg2.verbose)
+    assert_eq(cfg2.target, "/srv/env")
+
+    let argv3: [6]String = ["--port=4444", "--host", "0.0.0.0", "--workers", "16", "/srv/override"]
+    let cfg3 = ServerCli.parse_from_with_env(argv3[0..6], fake_env) catch { assert(false); return }
+    assert_eq(cfg3.port, 4444)
+    assert_eq(cfg3.host, "0.0.0.0")
+    assert_eq(cfg3.workers, 16)
+    assert(cfg3.config == Some("/etc/kova.toml"))
+    assert_eq(cfg3.target, "/srv/override")
+
+    // 3. Optional integer option
+    let argv4: [3]String = ["--max-conn", "2048", "/srv/opt"]
+    let cfg4 = ServerCli.parse_from_with_env(argv4[0..3], empty_env) catch { assert(false); return }
+    assert(cfg4.max_conn == Some(2048))
+
+    // 4. Auto-generated help_text() / help_for[ServerCli]() and --help flag
+    let help = ServerCli.help_text()
+    assert_eq(help, help_for[ServerCli]())
+    assert(contains(help, "--port"))
+    assert(contains(help, "-p"))
+    assert(contains(help, "TCP port to listen on"))
+    assert(contains(help, "[env: SERVER_PORT]"))
+    assert(contains(help, "[default: 8080]"))
+    assert(contains(help, "--verbose"))
+    assert(contains(help, "<target>"))
+
+    let argv_help: [1]String = ["--help"]
+    match ServerCli.parse_from(argv_help[0..1]) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert(err.is_help())
+            assert_eq(err.exit_code(), 0)
+            assert(contains(err.message(), "--port"))
+        },
+    }
+
+    // 5. Missing required positional argument -> Parse error (exit code 2)
+    let argv_missing: [2]String = ["-p", "8081"]
+    match ServerCli.parse_from_with_env(argv_missing[0..2], empty_env) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert(!err.is_help())
+            assert_eq(err.exit_code(), 2)
+        },
+    }
+
+    // 6. Out-of-range u16 port -> OutOfRange Parse error
+    let argv_oor: [3]String = ["-p", "70000", "/srv/app"]
+    match ServerCli.parse_from_with_env(argv_oor[0..3], empty_env) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert(!err.is_help())
+            assert_eq(err.exit_code(), 2)
+            assert(contains(err.message(), "0..=65535"))
+        },
+    }
+
+    // 7. Unknown flag -> Parse error
+    let argv_unk: [2]String = ["--bogus", "/srv/app"]
+    match ServerCli.parse_from_with_env(argv_unk[0..2], empty_env) {
+        Ok(_) => { assert(false) },
+        Err(err) => {
+            assert(!err.is_help())
+            assert_eq(err.exit_code(), 2)
+        },
+    }
+}
+
+@test("M26-A @derive(Args) & parse_args[T] declarative CLI parsing on std.cli")
+fn test_derive_cli_args() {
+    run_checks()
+}
+
+fn main() {
+    run_checks()
+    println("m26_a cli args ok")
+}

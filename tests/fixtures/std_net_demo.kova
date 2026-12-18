@@ -37,23 +37,23 @@ fn dns_checks() -> Result[void, NetErr] {
     require("unknown DNS codes", DnsRecordType.from_wire_code(0) == None &&
         DnsRecordType.from_wire_code(65) == None && DnsRecordType.from_wire_code(65536) == None,
     )
-    let unknown = try dns_decode_response("0000818000010000000000000000410001")
+    let unknown = dns_decode_response("0000818000010000000000000000410001")?
     let Some(other) = unknown.question(0) else { return Err(NetErr.BadDns) }
     require("unknown DNS question preserved", other.qtype == 65 && other.record_type() == None)
-    let query = try dns_encode_query(0xbeef, "www.example.com.", .A)
+    let query = dns_encode_query(0xbeef, "www.example.com.", .A)?
     require("RFC 1035 query bytes", query ==
         "beef0100000100000000000003777777076578616d706c6503636f6d0000010001",
     )
-    let caa_wire = try dns_encode_query(0xcafe, "caa.example", .Caa)
+    let caa_wire = dns_encode_query(0xcafe, "caa.example", .Caa)?
     require("CAA query QTYPE hex", caa_wire ==
         "cafe0100000100000000000003636161076578616d706c650001010001",
     )
-    let caa_query = try dns_encode_query_bytes(0xcafe, "caa.example", .Caa)
+    let caa_query = dns_encode_query_bytes(0xcafe, "caa.example", .Caa)?
     require("CAA query QTYPE bytes", caa_query.len() == 29 &&
         caa_query.at(caa_query.len() - 4) == Some(1.truncate[u8]()) &&
         caa_query.at(caa_query.len() - 3) == Some(1.truncate[u8]()),
     )
-    let binary = try dns_encode_query_bytes(0, ".", .Aaaa)
+    let binary = dns_encode_query_bytes(0, ".", .Aaaa)?
     require("root query contains actual NUL bytes",
         binary.len() == 17 && binary.at(0) == Some(0.truncate[u8]()) &&
         hex_encode_bytes(binary) == "00000100000100000000000000001c0001",
@@ -61,7 +61,7 @@ fn dns_checks() -> Result[void, NetErr] {
     let response = "beef8180000100020000000003777777076578616d706c6503636f6d0000010001" +
     "c00c000100010000003c0004c0000201c00c00010001000000780004cb007102"
     let bytes = hex_decode(response) catch { return Err(NetErr.BadDns) }
-    let dns = try dns_decode_response_bytes(bytes)
+    let dns = dns_decode_response_bytes(bytes)?
     require("response header", dns.id == 0xbeef && dns.rcode == 0 && dns.flags == 0x8180 &&
         dns.question_count == 1 && dns.answer_count == 2 && dns.ipv4_count == 2,
     )
@@ -88,7 +88,7 @@ fn dns_checks() -> Result[void, NetErr] {
     require("malformed hex", bad_dns("aaZ0") && bad_dns("abc"))
     let label = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let longest = label + "." + label + "." + label + "." + byte_slice(label, 0, 61)
-    let limit = try dns_encode_query_bytes(65535, longest + ".", .Any)
+    let limit = dns_encode_query_bytes(65535, longest + ".", .Any)?
     require("255-byte wire name", limit.len() == 271)
     require("label length bound", match dns_encode_query(1, label + "a", .A) {
         Err(error) => error == NetErr.BadDns, Ok(_) => false,
@@ -108,7 +108,7 @@ fn dns_checks() -> Result[void, NetErr] {
         records = records + records
         doubled += 1
     }
-    let many = try dns_decode_response("000081800000040000000000" + records)
+    let many = dns_decode_response("000081800000040000000000" + records)?
     let Some(last) = many.answer(1023) else { return Err(NetErr.BadDns) }
     require(
         "large answer sets fit the bootstrap arena",
@@ -118,11 +118,11 @@ fn dns_checks() -> Result[void, NetErr] {
 }
 
 fn frame_checks() -> Result[void, NetErr] {
-    let mut listener = try tcp_listen_loopback()
+    let mut listener = tcp_listen_loopback()?
     defer listener.close()
-    let mut client = try tcp_connect_loopback(listener.port)
+    let mut client = tcp_connect_loopback(listener.port)?
     defer client.close()
-    let mut server = try listener.accept()
+    let mut server = listener.accept()?
     defer server.close()
 
     let mut large = "Keel🐱"
@@ -132,10 +132,10 @@ fn frame_checks() -> Result[void, NetErr] {
         i += 1
     }
     let large_limit = ByteSize.b(builtin.bitcast[u64](byte_len(large)))
-    try tcp_send_frame(client, "", ByteSize.b(0))
-    try tcp_send_frame(client, large, large_limit)
-    let empty = try tcp_recv_frame(server, ByteSize.b(0))
-    let received = try tcp_recv_frame(server, large_limit)
+    tcp_send_frame(client, "", ByteSize.b(0))?
+    tcp_send_frame(client, large, large_limit)?
+    let empty = tcp_recv_frame(server, ByteSize.b(0))?
+    let received = tcp_recv_frame(server, large_limit)?
     require(
         "frame boundaries, empty frame and multi-read Unicode text",
         empty == "" && received == large,
@@ -145,19 +145,19 @@ fn frame_checks() -> Result[void, NetErr] {
     },
     )
 
-    let _prefix = try client.send("abc")
-    let _suffix = try client.send("def\r\nsecond\n")
-    let first = try tcp_recv_line(server, ByteSize.b(6))
-    let second = try tcp_recv_line(server, ByteSize.b(6))
+    let _prefix = client.send("abc")?
+    let _suffix = client.send("def\r\nsecond\n")?
+    let first = tcp_recv_line(server, ByteSize.b(6))?
+    let second = tcp_recv_line(server, ByteSize.b(6))?
     require("split CRLF and coalesced LF lines", first == "abcdef" && second == "second")
-    try tcp_send_line(server, "", ByteSize.b(0))
-    let blank = try tcp_recv_line(client, ByteSize.b(0))
+    tcp_send_line(server, "", ByteSize.b(0))?
+    let blank = tcp_recv_line(client, ByteSize.b(0))?
     require("blank line", blank == "")
     require("embedded delimiter rejected", match tcp_send_line(server, "a\nb", ByteSize.b(4)) {
         Err(error) => error == NetErr.BadFrame, Ok(_) => false,
     },
     )
-    try tcp_send_line(server, "four", ByteSize.b(4))
+    tcp_send_line(server, "four", ByteSize.b(4))?
     require("line receive cap", match tcp_recv_line(client, ByteSize.b(3)) {
         Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
     },
@@ -165,20 +165,20 @@ fn frame_checks() -> Result[void, NetErr] {
 
     // This hostile length word arrives without a payload. Bound checking
     // must fail immediately, before any body allocation or read.
-    let _forged = try client.send("AAAA")
+    let _forged = client.send("AAAA")?
     require("receiver frame cap", match tcp_recv_frame(server, ByteSize.b(16)) {
         Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
     },
     )
-    let mut short_client = try tcp_connect_loopback(listener.port)
-    let mut short_server = try listener.accept()
-    let _partial = try short_client.send("X")
+    let mut short_client = tcp_connect_loopback(listener.port)?
+    let mut short_server = listener.accept()?
+    let _partial = short_client.send("X")?
     short_client.close()
     require("EOF mid-prefix is an error", match tcp_recv_frame(short_server, ByteSize.b(4)) {
         Err(error) => error == NetErr.IoFailed, Ok(_) => false,
     },
     )
-    require("clean EOF", (try short_server.recv_bounded(ByteSize.b(4))) == "")
+    require("clean EOF", (short_server.recv_bounded(ByteSize.b(4))?) == "")
     short_server.close()
     require("closed receive", match short_server.recv_bounded(ByteSize.b(4)) {
         Err(NetErr.IoFailed) => true, _ => false,
@@ -192,30 +192,30 @@ fn frame_checks() -> Result[void, NetErr] {
 }
 
 fn pool_checks() -> Result[void, NetErr] {
-    let mut listener = try tcp_listen_loopback()
+    let mut listener = tcp_listen_loopback()?
     defer listener.close()
     let pool = ConnPool.create(1)
     defer pool.close()
     require("new pool is empty", match pool.acquire() { None => true, Some(_) => false })
 
-    let mut client = try tcp_connect_loopback(listener.port)
+    let mut client = tcp_connect_loopback(listener.port)?
     defer client.close()
-    let accepted = try listener.accept()
+    let accepted = listener.accept()?
     pool.release(accepted)
     require("healthy connection returned", pool.idle_count() == 1 && pool.evicted_count() == 0)
     let Some(reused) = pool.acquire() else { return Err(NetErr.AcceptFailed) }
     require("healthy connection reused", pool.idle_count() == 0)
-    let _sent = try client.send("z")
+    let _sent = client.send("z")?
     require("oversized limit", match reused.recv_bounded(ByteSize.b(16777217)) {
         Err(NetErr.IoFailed) => true, _ => false,
     },
     )
-    require("bounded receive", (try reused.recv_bounded(ByteSize.b(1))) == "z")
-    try tcp_send_frame(client, "ok", ByteSize.b(8))
-    let payload = try tcp_recv_frame(reused, ByteSize.b(8))
+    require("bounded receive", (reused.recv_bounded(ByteSize.b(1))?) == "z")
+    tcp_send_frame(client, "ok", ByteSize.b(8))?
+    let payload = tcp_recv_frame(reused, ByteSize.b(8))?
     require("reused connection is live", payload == "ok")
 
-    let _bad_header = try client.send("AAAA")
+    let _bad_header = client.send("AAAA")?
     require("framing error poisons connection", match tcp_recv_frame(reused, ByteSize.b(8)) {
         Err(error) => error == NetErr.FrameTooLarge, Ok(_) => false,
     },
@@ -225,34 +225,34 @@ fn pool_checks() -> Result[void, NetErr] {
         pool.idle_count() == 0 && pool.evicted_count() == 1 &&
         (match pool.acquire() { None => true, Some(_) => false }),
     )
-    require("poisoned connection is closed", (try client.recv_bounded(ByteSize.b(1))) == "")
+    require("poisoned connection is closed", (client.recv_bounded(ByteSize.b(1))?) == "")
 
-    let mut second_client = try tcp_connect_loopback(listener.port)
+    let mut second_client = tcp_connect_loopback(listener.port)?
     defer second_client.close()
-    let second = try listener.accept()
+    let second = listener.accept()?
     pool.release(second)
-    let mut third_client = try tcp_connect_loopback(listener.port)
+    let mut third_client = tcp_connect_loopback(listener.port)?
     defer third_client.close()
-    let third = try listener.accept()
+    let third = listener.accept()?
     pool.release(third)
     require(
         "idle capacity and eviction metric",
         pool.idle_count() == 1 && pool.evicted_count() == 2,
     )
-    require("overflow connection is closed", (try third_client.recv_bounded(ByteSize.b(1))) == "")
+    require("overflow connection is closed", (third_client.recv_bounded(ByteSize.b(1))?) == "")
     pool.close()
     require("pool close drains idle connections",
         pool.idle_count() == 0 && pool.evicted_count() == 2 &&
-        (try second_client.recv_bounded(ByteSize.b(1))) == "",
+        (second_client.recv_bounded(ByteSize.b(1))?) == "",
     )
 
     let zero = ConnPool.create(0)
     defer zero.close()
-    let mut last_client = try tcp_connect_loopback(listener.port)
+    let mut last_client = tcp_connect_loopback(listener.port)?
     defer last_client.close()
-    zero.release(try listener.accept())
+    zero.release(listener.accept()?)
     require("zero idle capacity", zero.idle_count() == 0 && zero.evicted_count() == 1 &&
-        (try last_client.recv_bounded(ByteSize.b(1))) == "",
+        (last_client.recv_bounded(ByteSize.b(1))?) == "",
     )
     return Ok(void)
 }

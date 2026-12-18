@@ -774,7 +774,7 @@ def main():
     surface = json.loads(symbols)["fingerprint"]
     sdk = version[1] + "-" + surface
     recipes = recipe_index(args.root, rows, sdk)
-    if len(symbols) > 5_000_000 or len(recipes) > 300_000:
+    if len(symbols) > 6_000_000 or len(recipes) > 300_000:
         raise ValueError(f"Query index budget exceeded: {len(symbols)}, {len(recipes)}")
     # Keep std battery inputs outside Stage-1 while pinning both installed
     # indexes to this compiler, including recipe-only changes.

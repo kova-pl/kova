@@ -163,8 +163,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     }
 
     if node.kind == AST_EXPR_UNSAFE {
+        let ukind: u32 = builtin.to[u32](node.flags)
         let (blk_id, blk_ty, st1) = st.invoke_check_block(arena, stream_opt, hir, ctx, node.data0, expected)
-        let eid = hir.alloc_expr(HIR_EXPR_UNSAFE, HIR_EFLAG_NONE, blk_ty, node.span, blk_id, 0, 0, 0)
+        let eid = hir.alloc_expr(HIR_EXPR_UNSAFE, HIR_EFLAG_NONE, blk_ty, node.span, blk_id, ukind, 0, 0)
         return (eid, st1)
     }
 
@@ -262,7 +263,8 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let op = hir_i64(node.data0)
         let op_str = arena.str_at(node.data2)
         if str_eq(op_str, "try") {
-            return check_try_expr(arena, stream_opt, hir, ctx, st, node.span, node.data1)
+            hir.diags.error("E0920", node.span, "prefix 'try expr' has been removed (KOV-1483); use postfix 'expr?' instead")
+            return check_expr(arena, stream_opt, hir, ctx, st, node.data1, expected)
         }
         let is_move_op = str_eq(op_str, "move")
         let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, node.data1, expected)
@@ -845,8 +847,26 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     }
 
     if node.kind == AST_EXPR_WITH {
-        let (blk_id, blk_ty, st1) = st.invoke_check_block(arena, stream_opt, hir, ctx, node.data2, expected)
-        let eid = hir.alloc_expr(HIR_EXPR_WITH, HIR_EFLAG_NONE, blk_ty, node.span, blk_id, 0, 0, 0)
+        let mut is_mem_with: u32 = 0
+        let mut mem_expr_id: ExprId = HIR_NONE
+        let mut cur_st = st
+        let b_start = hir_i64(node.data0)
+        let b_len = hir_i64(node.data1)
+        let mut bi: i64 = 0
+        while bi < b_len {
+            let bn = arena.node(arena.extra_at(hir_u32(b_start + bi)))
+            if bn.kind == AST_EXPR_ARG && bn.data0 != AST_NONE && str_eq(arena.str_at(bn.data0), "mem") {
+                is_mem_with = 1
+                if bn.data1 != AST_NONE {
+                    let (me, st_m) = check_expr(arena, stream_opt, hir, ctx, cur_st, bn.data1, HIR_TID_UNKNOWN)
+                    mem_expr_id = me
+                    cur_st = st_m
+                }
+            }
+            bi += 1
+        }
+        let (blk_id, blk_ty, st1) = cur_st.invoke_check_block(arena, stream_opt, hir, ctx, node.data2, expected)
+        let eid = hir.alloc_expr(HIR_EXPR_WITH, HIR_EFLAG_NONE, blk_ty, node.span, blk_id, is_mem_with, mem_expr_id, 0)
         return (eid, st1)
     }
 

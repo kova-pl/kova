@@ -1,0 +1,168 @@
+//! M26-A @derive(Validate) & `validate_struct_fields[T]` (`std.validate`) Test
+//! Exercises Kova's typed `@annotation(targets: [.field]) pub struct validate`,
+//! all rules, multi-error single-pass collection, nested structs & Vec path
+//! `"tags[0].name"`, optional fields, custom `ValidateHook`, and HTTP 422 JSON.
+
+import std.collections.{Vec}
+import std.text.{contains}
+import std.validate.{validate, Validate, ValidateHook, ValidationErrors, FieldError, validate_struct_fields}
+
+@derive(Validate)
+pub struct Tag {
+    @validate(non_empty: true, min_len: 2, max_len: 16, ascii_alnum: true)
+    pub name: String,
+}
+
+@derive(Validate)
+pub struct Address {
+    @validate(non_empty: true, min_len: 2, max_len: 64)
+    pub city: String,
+    @validate(pattern: "^[0-9]{5}$", msg: "must be 5-digit zip")
+    pub zip: String,
+}
+
+@derive(Validate)
+pub struct UserPayload {
+    @validate(min_len: 3, max_len: 20, ascii: true)
+    pub username: String,
+    @validate(email: true)
+    pub email: String,
+    @validate(url: true)
+    pub website: String,
+    @validate(uuid: true)
+    pub request_id: String,
+    @validate(min: 18, max: 120)
+    pub age: i64,
+    @validate(min: 0, max: 100)
+    pub score: i64,
+    @validate(one_of: "admin|editor|viewer")
+    pub role: String,
+    @validate(optional: true, min_len: 4, max_len: 32)
+    pub nickname: Option[String],
+    @validate(nested: true)
+    pub address: Address,
+    @validate(nested: true, min_len: 1)
+    pub tags: Vec[Tag],
+}
+
+impl ValidateHook for UserPayload {
+    pub fn validate_struct(self, mut errs: ValidationErrors) -> void {
+        if self.score % 2 != 0 {
+            errs.add("score", "custom", "score must be even")
+        }
+    }
+}
+
+fn validate_with_hook(move u: UserPayload) -> Result[void, ValidationErrors] {
+    let mut errs = match u.validate() {
+        Ok(_) => ValidationErrors.new(),
+        Err(move e) => move e,
+    }
+    u.validate_struct(mut errs)
+    return errs.into_result()
+}
+
+fn build_valid_user() -> UserPayload {
+    let mut tags = Vec[Tag].new()
+    tags.push(Tag { name: "rust2026" })
+    tags.push(Tag { name: "kova" })
+    return UserPayload {
+        username: "ada_lovelace",
+        email: "ada@example.com",
+        website: "https://kova.dev/docs",
+        request_id: "550e8400-e29b-41d4-a716-446655440000",
+        age: 36,
+        score: 84,
+        role: "admin",
+        nickname: None,
+        address: Address { city: "London", zip: "10001" },
+        tags: move tags,
+    }
+}
+
+fn run_checks() {
+    // 1. Valid payload passes both via `@derive(Validate)` method and generic `validate_struct_fields[T]`
+    let ok_addr = Address { city: "London", zip: "10001" }
+    assert(match validate_struct_fields[Address](ok_addr) { Ok(_) => true, Err(_) => false })
+    let ok_user = build_valid_user()
+    match ok_user.validate() {
+        Ok(_) => {},
+        Err(move errs) => {
+            eprintln("unexpected errors: " + errs.to_json())
+            assert(false)
+        },
+    }
+    assert(match validate_with_hook(move ok_user) { Ok(_) => true, Err(_) => false })
+
+    // 2. Optional Some valid value passes
+    let mut tags_opt = Vec[Tag].new()
+    tags_opt.push(Tag { name: "oktag" })
+    let opt_user = UserPayload {
+        username: "grace",
+        email: "grace@navy.mil",
+        website: "https://example.org",
+        request_id: "550e8400-e29b-41d4-a716-446655440000",
+        age: 50,
+        score: 40,
+        role: "editor",
+        nickname: Some("admiral"),
+        address: Address { city: "NYC", zip: "10011" },
+        tags: move tags_opt,
+    }
+    assert(match opt_user.validate() { Ok(_) => true, Err(_) => false })
+
+    // 3. Invalid payload collects ALL errors in one pass, including nested & Vec paths
+    let mut bad_tags = Vec[Tag].new()
+    bad_tags.push(Tag { name: "!" })
+    bad_tags.push(Tag { name: "goodtag" })
+    bad_tags.push(Tag { name: "" })
+
+    let bad_user = UserPayload {
+        username: "ab",
+        email: "not-an-email",
+        website: "not a url",
+        request_id: "not-a-uuid",
+        age: 12,
+        score: 101,
+        role: "superuser",
+        nickname: Some("hi"),
+        address: Address { city: "", zip: "ABC" },
+        tags: move bad_tags,
+    }
+
+    match validate_with_hook(move bad_user) {
+        Ok(_) => {
+            assert(false)
+        },
+        Err(move errs) => {
+            assert(errs.len() >= 12)
+            let json = errs.to_json()
+            assert(contains(json, "\"errors\":["))
+            assert(contains(json, "\"path\":\"username\""))
+            assert(contains(json, "\"path\":\"email\""))
+            assert(contains(json, "\"path\":\"website\""))
+            assert(contains(json, "\"path\":\"request_id\""))
+            assert(contains(json, "\"path\":\"age\""))
+            assert(contains(json, "\"path\":\"score\""))
+            assert(contains(json, "\"code\":\"custom\""))
+            assert(contains(json, "score must be even"))
+            assert(contains(json, "\"path\":\"role\""))
+            assert(contains(json, "\"path\":\"nickname\""))
+            assert(contains(json, "\"path\":\"address.city\""))
+            assert(contains(json, "\"path\":\"address.zip\""))
+            assert(contains(json, "must be 5-digit zip"))
+            assert(contains(json, "\"path\":\"tags[0].name\""))
+            assert(contains(json, "\"path\":\"tags[2].name\""))
+        },
+    }
+}
+
+@test("M26-A @derive(Validate) full rules, nested Vec paths, and HTTP 422 JSON")
+fn test_derive_validate() {
+    run_checks()
+}
+
+fn main() {
+    run_checks()
+    println("m26_a validate ok")
+}

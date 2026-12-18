@@ -1,0 +1,346 @@
+//! Linear-time multi-pattern matching over a byte trie with DFA transitions
+//! and dictionary (output) links.
+//!
+//! `find` reports the leftmost-first match. `find_all` reports non-overlapping
+//! leftmost-first matches. `find_overlapping` follows dictionary links at every
+//! input position in O(N + matches) time.
+
+package std.text
+
+import std.collections.{Vec}
+import std.internal.rt
+
+const AC_MAX_PATTERNS: i64 = 1024
+const AC_MAX_PATTERN_LEN: i64 = 4096
+const AC_MAX_PATTERN_BYTES: i64 = 16384
+
+pub enum AcErr {
+    EmptyPatterns,
+    TooManyPatterns,
+    PatternTooLong,
+    TotalBytesTooLarge,
+    EmptyPattern,
+    OutOfMemory,
+}
+
+pub struct AcMatch {
+    pub pattern_id: i64,
+    pub start: i64,
+    pub end: i64,
+}
+
+struct Slot {
+    transitions: [256]i32,
+    fail: i32,
+    match_id: i32,
+    dict_link: i32,
+    depth: i32,
+}
+
+@unique
+pub struct AhoCorasick {
+    states: Vec[Slot],
+    num_patterns: i64,
+}
+
+fn empty_slot() -> Slot {
+    return Slot {
+        transitions: [-1; 256],
+        fail: 0,
+        match_id: -1,
+        dict_link: -1,
+        depth: 0,
+    }
+}
+
+impl Drop for AhoCorasick {
+    fn drop(move self) -> void {
+        let AhoCorasick { states: move states, num_patterns: _ } = move self
+        states.drop()
+    }
+}
+
+impl AhoCorasick {
+    fn goto(self, state: i64, byte: i64) -> i64 {
+        return builtin.to[i64](self.states[state].transitions[byte])
+    }
+
+    fn next_state(self, state: i64, byte: u8) -> i64 {
+        return builtin.to[i64](self.states[state].transitions[builtin.to[i64](byte)])
+    }
+
+    fn fail(self, state: i64) -> i64 {
+        return builtin.to[i64](self.states[state].fail)
+    }
+
+    fn match_id(self, state: i64) -> i64 {
+        return builtin.to[i64](self.states[state].match_id)
+    }
+
+    fn dict_link(self, state: i64) -> i64 {
+        return builtin.to[i64](self.states[state].dict_link)
+    }
+
+    fn depth(self, state: i64) -> i64 {
+        return builtin.to[i64](self.states[state].depth)
+    }
+
+    fn longest_match_state(self, state: i64) -> i64 {
+        if self.match_id(state) >= 0 {
+            return state
+        }
+        return self.dict_link(state)
+    }
+
+    // Leftmost-first search starting at `start`: smallest `start` wins, and on
+    // a tie of `start`, smallest `pattern_id` wins.
+    fn find_after(self, text: []u8, start: i64) -> Option[AcMatch] {
+        let size = text.len()
+        let mut state = 0
+        let mut pos = if start < 0 { 0 } else { start }
+        let mut has_best = false
+        let mut best_pid = 0
+        let mut best_start = 0
+        let mut best_end = 0
+        while pos < size {
+            state = self.next_state(state, text[pos])
+            if has_best && (pos + 1 - self.depth(state)) > best_start {
+                return Some(AcMatch {
+                    pattern_id: best_pid,
+                    start: best_start,
+                    end: best_end,
+                })
+            }
+            let out_state = self.longest_match_state(state)
+            if out_state >= 0 {
+                let pid = self.match_id(out_state)
+                let m_start = pos + 1 - self.depth(out_state)
+                let m_end = pos + 1
+                if !has_best || m_start < best_start || (m_start == best_start && pid < best_pid) {
+                    has_best = true
+                    best_pid = pid
+                    best_start = m_start
+                    best_end = m_end
+                }
+            }
+            pos += 1
+        }
+        if has_best {
+            return Some(AcMatch {
+                pattern_id: best_pid,
+                start: best_start,
+                end: best_end,
+            })
+        }
+        return None
+    }
+
+    pub fn build(patterns: []String) -> Result[AhoCorasick, AcErr] {
+        let count = patterns.len()
+        if count == 0 { return Err(AcErr.EmptyPatterns) }
+        if count > AC_MAX_PATTERNS { return Err(AcErr.TooManyPatterns) }
+        let mut total = 0
+        let mut index = 0
+        while index < count {
+            let size = patterns[index].len()
+            if size == 0 { return Err(AcErr.EmptyPattern) }
+            if size > AC_MAX_PATTERN_LEN { return Err(AcErr.PatternTooLong) }
+            total += size
+            if total > AC_MAX_PATTERN_BYTES { return Err(AcErr.TotalBytesTooLarge) }
+            index += 1
+        }
+        let states = Vec[Slot].try_with_capacity(total + 1) catch { return Err(AcErr.OutOfMemory) }
+        let mut ac = AhoCorasick {
+            states: move states,
+            num_patterns: count,
+        }
+        ac.insert_trie(patterns) catch error {
+            ac.drop()
+            return Err(error)
+        }
+        ac.link_failures() catch error {
+            ac.drop()
+            return Err(error)
+        }
+        return Ok(move ac)
+    }
+
+    fn insert_trie(mut self, source: []String) -> Result[void, AcErr] {
+        self.states.try_push(empty_slot()) catch { return Err(AcErr.OutOfMemory) }
+        let count = source.len()
+        let mut id = 0
+        while id < count {
+            let pattern = source[id]
+            let bytes = pattern.as_bytes()
+            let size = bytes.len()
+            let mut state = 0
+            let mut index = 0
+            while index < size {
+                let byte = builtin.to[i64](bytes[index])
+                let target = self.goto(state, byte)
+                if target > 0 {
+                    state = target
+                } else {
+                    let next = self.states.len()
+                    let next_depth = self.states[state].depth + 1
+                    self.states.try_push(empty_slot()) catch { return Err(AcErr.OutOfMemory) }
+                    let Some(mut added) = self.states.get_mut(next) else { return Err(AcErr.OutOfMemory) }
+                    added[0].depth = next_depth
+                    let Some(mut parent) = self.states.get_mut(state) else { return Err(AcErr.OutOfMemory) }
+                    parent[0].transitions[byte] = builtin.truncate[i32](next)
+                    state = next
+                }
+                index += 1
+            }
+            let Some(mut terminal) = self.states.get_mut(state) else { return Err(AcErr.OutOfMemory) }
+            if terminal[0].match_id < 0 {
+                terminal[0].match_id = builtin.truncate[i32](id)
+            }
+            id += 1
+        }
+        return Ok(void)
+    }
+
+    // BFS over trie depth: completes full DFA transitions and dictionary links.
+    fn link_failures(mut self) -> Result[void, AcErr] {
+        let mut queue = Vec[i64].try_with_capacity(self.states.len()) catch { return Err(AcErr.OutOfMemory) }
+        defer queue.drop()
+        let mut byte = 0
+        while byte < 256 {
+            let child = self.goto(0, byte)
+            if child > 0 {
+                let Some(mut node) = self.states.get_mut(child) else { return Err(AcErr.OutOfMemory) }
+                node[0].fail = 0
+                node[0].dict_link = -1
+                queue.try_push(child) catch { return Err(AcErr.OutOfMemory) }
+            } else {
+                let Some(mut root) = self.states.get_mut(0) else { return Err(AcErr.OutOfMemory) }
+                root[0].transitions[byte] = 0
+            }
+            byte += 1
+        }
+        let mut head = 0
+        while head < queue.len() {
+            let current = queue[head]
+            head += 1
+            let fail_current = self.fail(current)
+            byte = 0
+            while byte < 256 {
+                let child = self.goto(current, byte)
+                let fallback = self.goto(fail_current, byte)
+                if child > 0 {
+                    let dict = if self.match_id(fallback) >= 0 {
+                        fallback
+                    } else {
+                        self.dict_link(fallback)
+                    }
+                    let Some(mut node) = self.states.get_mut(child) else { return Err(AcErr.OutOfMemory) }
+                    node[0].fail = builtin.truncate[i32](fallback)
+                    node[0].dict_link = builtin.truncate[i32](dict)
+                    queue.try_push(child) catch { return Err(AcErr.OutOfMemory) }
+                } else {
+                    let Some(mut node) = self.states.get_mut(current) else { return Err(AcErr.OutOfMemory) }
+                    node[0].transitions[byte] = builtin.truncate[i32](fallback)
+                }
+                byte += 1
+            }
+        }
+        return Ok(void)
+    }
+
+    pub fn pattern_count(self) -> i64 {
+        return self.num_patterns
+    }
+
+    pub fn is_match(self, text: String) -> bool {
+        let bytes = text.as_bytes()
+        let size = bytes.len()
+        let mut state = 0
+        let mut pos = 0
+        while pos < size {
+            state = self.next_state(state, bytes[pos])
+            if self.longest_match_state(state) >= 0 {
+                return true
+            }
+            pos += 1
+        }
+        return false
+    }
+
+    pub fn find(self, text: String) -> Option[AcMatch] {
+        return self.find_after(text.as_bytes(), 0)
+    }
+
+    pub fn find_all(self, text: String) -> Vec[AcMatch] {
+        let bytes = text.as_bytes()
+        let mut output = Vec[AcMatch].new()
+        let mut pos = 0
+        while pos < bytes.len() {
+            let Some(found) = self.find_after(bytes, pos) else { break }
+            let end = found.end
+            output.push(found)
+            pos = end
+        }
+        return output
+    }
+
+    pub fn find_overlapping(self, text: String) -> Vec[AcMatch] {
+        let bytes = text.as_bytes()
+        let mut output = Vec[AcMatch].new()
+        let size = bytes.len()
+        let mut state = 0
+        let mut pos = 0
+        while pos < size {
+            state = self.next_state(state, bytes[pos])
+            let mut out = self.longest_match_state(state)
+            while out >= 0 {
+                let pid = self.match_id(out)
+                let length = self.depth(out)
+                output.push(AcMatch {
+                    pattern_id: pid,
+                    start: pos + 1 - length,
+                    end: pos + 1,
+                })
+                out = self.dict_link(out)
+            }
+            pos += 1
+        }
+        return output
+    }
+
+    pub fn replace_all(self, text: String, replacements: []String) -> String {
+        let bytes = text.as_bytes()
+        let size = bytes.len()
+        let buffer = unsafe { keel_buf_new() }
+        if buffer == 0 {
+            return ""
+        }
+        defer { unsafe { keel_buf_free(buffer) } }
+        let mut pos = 0
+        while pos < size {
+            let Some(matched) = self.find_after(bytes, pos) else {
+                while pos < size {
+                    unsafe { keel_buf_push_byte(buffer, builtin.to[i64](bytes[pos])) }
+                    pos += 1
+                }
+                break
+            }
+            let mut copy = pos
+            while copy < matched.start {
+                unsafe { keel_buf_push_byte(buffer, builtin.to[i64](bytes[copy])) }
+                copy += 1
+            }
+            if matched.pattern_id >= 0 && matched.pattern_id < replacements.len() {
+                unsafe { keel_buf_push_str(buffer, replacements[matched.pattern_id]) }
+            } else {
+                let mut orig = matched.start
+                while orig < matched.end {
+                    unsafe { keel_buf_push_byte(buffer, builtin.to[i64](bytes[orig])) }
+                    orig += 1
+                }
+            }
+            pos = matched.end
+        }
+        return unsafe { keel_buf_as_str(buffer) } + ""
+    }
+}

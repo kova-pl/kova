@@ -1608,23 +1608,23 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
         h->state = 1;
         f->prev_scope = ctx->vthread_scope;
         ctx->vthread_scope = (struct keel_vscope*)f->group;
+        uintptr_t cancel = 0;
+        uint64_t deadline = 0;
+        bool detached = false;
+        kova_vscope_child_context(f->group, &cancel, &deadline, &detached);
+        f->detached = detached;
+        f->prev_cancel = ctx->ctx_frame.cancel_state;
+        f->prev_deadline = ctx->ctx_frame.deadline_ns;
+        f->prev_mem = ctx->ctx_frame.mem_mgr;
+        f->prev_domain = ctx->ctx_frame.domain;
+        ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)cancel;
+        ctx->ctx_frame.deadline_ns = deadline;
+        if (detached) {
+            ctx->ctx_frame.mem_mgr = NULL;
+            ctx->ctx_frame.domain = NULL;
+        }
         keel_coro_frame_hdr_t* child = NULL;
         if (f->is_trampoline) {
-            uintptr_t cancel = 0;
-            uint64_t deadline = 0;
-            bool detached = false;
-            kova_vscope_child_context(f->group, &cancel, &deadline, &detached);
-            f->detached = detached;
-            f->prev_cancel = ctx->ctx_frame.cancel_state;
-            f->prev_deadline = ctx->ctx_frame.deadline_ns;
-            f->prev_mem = ctx->ctx_frame.mem_mgr;
-            f->prev_domain = ctx->ctx_frame.domain;
-            ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)cancel;
-            ctx->ctx_frame.deadline_ns = deadline;
-            if (detached) {
-                ctx->ctx_frame.mem_mgr = NULL;
-                ctx->ctx_frame.domain = NULL;
-            }
             sl_scope_tramp_init_fn_t tfn = (sl_scope_tramp_init_fn_t)(void*)f->init_fn;
             child = tfn ? tfn(ctx, (int64_t)cancel, f->arg, &f->err_out, &f->status_out) : NULL;
         } else {
@@ -1636,12 +1636,10 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
             return KEEL_POLL_TAILCALL;
         }
     }
-    if (f->is_trampoline) {
-        ctx->ctx_frame.cancel_state = f->prev_cancel;
-        ctx->ctx_frame.deadline_ns = f->prev_deadline;
-        ctx->ctx_frame.mem_mgr = f->prev_mem;
-        ctx->ctx_frame.domain = f->prev_domain;
-    }
+    ctx->ctx_frame.cancel_state = f->prev_cancel;
+    ctx->ctx_frame.deadline_ns = f->prev_deadline;
+    ctx->ctx_frame.mem_mgr = f->prev_mem;
+    ctx->ctx_frame.domain = f->prev_domain;
     ctx->vthread_scope = f->prev_scope;
     h->resume_fn = NULL;
     h->state = 0xFFFFFFFFu;
@@ -1652,12 +1650,10 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
 static int32_t sl_scope_child_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
     sl_scope_child_frame_t* f = (sl_scope_child_frame_t*)h;
     if (ctx && f->hdr.state != 0) {
-        if (f->is_trampoline) {
-            ctx->ctx_frame.cancel_state = f->prev_cancel;
-            ctx->ctx_frame.deadline_ns = f->prev_deadline;
-            ctx->ctx_frame.mem_mgr = f->prev_mem;
-            ctx->ctx_frame.domain = f->prev_domain;
-        }
+        ctx->ctx_frame.cancel_state = f->prev_cancel;
+        ctx->ctx_frame.deadline_ns = f->prev_deadline;
+        ctx->ctx_frame.mem_mgr = f->prev_mem;
+        ctx->ctx_frame.domain = f->prev_domain;
         ctx->vthread_scope = f->prev_scope;
     }
     if (!f->released) {

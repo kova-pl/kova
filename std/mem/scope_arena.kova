@@ -1,0 +1,345 @@
+//! Single-owner scratch storage. Access requires the live owner so even a
+//! handle that outlives its arena never has to dereference a freed header.
+package std.mem
+
+import std.mem.{BitwiseCopy, __alloc_state, __arena_from_handle, __free_state}
+import std.mem.audit.{
+    audit_arena_tracking_active,
+    audit_check_arena_bloat,
+    audit_record_arena_allocs,
+    audit_record_arena_peak,
+    audit_record_arena_reset,
+}
+import std.bytes.bytesize.{ByteSize}
+import std.internal.rt.{keel_resource_next_incarnation}
+
+pub enum ArenaErr { BudgetExceeded, OutOfMemory, InvalidLayout, StaleHandle, OutOfBounds }
+
+struct ScopeDrop {
+    previous: i64,
+    value: i64,
+    destroy: @no_suspend fn(i64) -> void,
+}
+
+pub struct ScopeRef[T] {
+    address: i64,
+    generation: u64,
+}
+
+pub struct ScopeSlice[T] {
+    first: ScopeRef[T],
+    count: i64,
+}
+
+impl[T] ScopeSlice[T] {
+    pub fn len(self) -> i64 { return self.count }
+}
+
+pub type ScopeStr = ScopeSlice[u8]
+
+struct ScopeArenaState {
+    generation: u64,
+    head: i64,
+    capacity: i64,
+    cursor: i64,
+    initial: i64,
+    reserved: i64,
+    limit: i64,
+    used: i64,
+    peak: i64,
+    chunks: i64,
+    drops: i64,
+    reset_count: u64,
+    alloc_count: u64,
+    reported_allocs: u64,
+}
+
+@no_suspend
+fn scope_load(state: i64) -> ScopeArenaState {
+    return unsafe { ptr_load[ScopeArenaState](state, 0) }
+}
+
+@no_suspend
+fn scope_store(state: i64, value: ScopeArenaState) -> void {
+    unsafe { ptr_store[ScopeArenaState](state, 0, value) }
+}
+
+@unique
+pub struct ScopeArena {
+    pub name: String,
+    state: i64,
+}
+
+extern "C" fn keel_scope_arena_mem_handle_create(
+    state: i64,
+    alloc_fn: extern "C" fn(i64, i64, i64) -> i64,
+    destroy_fn: extern "C" fn(i64) -> void,
+    used_fn: extern "C" fn(i64) -> i64,
+) -> i64
+
+@no_suspend
+extern "C" fn keel_scope_arena_mem_handle_destroy(handle: i64) -> void
+
+// Each allocation starts with the previous chunk address. The budget
+// counts reserved payload (including alignment and destructor records).
+fn scope_clear(head: i64, drops: i64, keep_first: bool) -> i64 {
+    let mut node = drops
+    while node != 0 {
+        let record = unsafe { ptr_load[ScopeDrop](node, 0) }
+        let destroy = record.destroy
+        destroy(record.value)
+        node = record.previous
+    }
+    let mut chunk = head
+    while chunk != 0 {
+        let prev = unsafe { ptr_load[i64](chunk, 0) }
+        if prev == 0 && keep_first { return chunk }
+        __free_state(chunk)
+        chunk = prev
+    }
+    return 0
+}
+
+fn scope_align(address: i64, alignment: i64) -> i64 {
+    return (address + alignment - 1) & (0 - alignment)
+}
+
+fn scope_state_bump(state: i64, bytes: i64, alignment: i64) -> Result[i64, ArenaErr] {
+    let mut st = scope_load(state)
+    let base = st.head + 8 + st.cursor
+    let mut address = scope_align(base, alignment)
+    let mut pad = address - base
+    if bytes > st.capacity - st.cursor - pad {
+        let remaining = st.limit - st.reserved
+        if bytes > remaining { return Err(ArenaErr.BudgetExceeded) }
+        let mut size = remaining
+        if st.capacity <= remaining / 2 { size = st.capacity * 2 }
+        if size < bytes || size - bytes < alignment - 1 {
+            size = if remaining - bytes < alignment - 1 { remaining } else { bytes + alignment - 1 }
+        }
+        let next = __alloc_state(size + 8)
+        if next == 0 { return Err(ArenaErr.OutOfMemory) }
+        address = scope_align(next + 8, alignment)
+        pad = address - (next + 8)
+        if bytes > size - pad {
+            __free_state(next)
+            return Err(ArenaErr.BudgetExceeded)
+        }
+        unsafe { ptr_store[i64](next, 0, st.head) }
+        st.head = next
+        st.capacity = size
+        st.reserved += size
+        st.cursor = 0
+        st.chunks += 1
+    }
+    st.cursor += pad + bytes
+    st.used += pad + bytes
+    if st.used > st.peak { st.peak = st.used }
+    st.alloc_count += 1
+    scope_store(state, st)
+    return Ok(address)
+}
+
+fn scope_state_reset(state: i64) -> void {
+    let mut st = scope_load(state)
+    st.generation = unsafe { keel_resource_next_incarnation() }
+    st.head = scope_clear(st.head, st.drops, true)
+    st.capacity = st.initial
+    st.reserved = st.initial
+    st.cursor = 0
+    st.used = 0
+    st.chunks = 1
+    st.drops = 0
+    st.reset_count += 1
+    if audit_arena_tracking_active() {
+        if st.peak > 0 { audit_record_arena_peak(builtin.lossy_to[u64](st.peak)) }
+        audit_record_arena_reset()
+        if st.alloc_count > st.reported_allocs {
+            audit_record_arena_allocs(st.alloc_count - st.reported_allocs)
+            st.reported_allocs = st.alloc_count
+        }
+    }
+    scope_store(state, st)
+}
+
+fn scope_arena_bind_handle(state: i64) -> i64 {
+    let alloc_cb: extern "C" fn(i64, i64, i64) -> i64 = |st, size, align| {
+        let req = if size > 0 { size } else { 1 }
+        let alignment = if align > 0 { align } else { 1 }
+        return scope_state_bump(st, req, alignment) catch { return 0 }
+    }
+    let destroy_cb: extern "C" fn(i64) -> void = |_st| {}
+    let used_cb: extern "C" fn(i64) -> i64 = |st| {
+        return scope_load(st).used
+    }
+    let handle = unsafe { keel_scope_arena_mem_handle_create(state, alloc_cb, destroy_cb, used_cb) }
+    assert_msg(handle != 0, "ScopeArena: failed to bind ambient memory handle")
+    return handle
+}
+
+impl ScopeArena {
+    pub fn new(name: String, budget: ByteSize) -> Result[ScopeArena, ArenaErr] {
+        let first = if budget.as_bytes() < 65536 { budget } else { ByteSize.b(65536) }
+        return ScopeArena.with_initial(name, first, budget)
+    }
+
+    /// Create a named `ScopeArena` with a byte budget so bloat diagnostics
+    /// report a human-readable label.
+    pub fn named(budget_bytes: usize, label: String) -> Result[ScopeArena, ArenaErr] {
+        return ScopeArena.new(label, ByteSize.b(builtin.lossy_to[u64](budget_bytes)))
+    }
+
+    pub fn with_initial(name: String, initial: ByteSize, budget: ByteSize) -> Result[ScopeArena, ArenaErr] {
+        let size = builtin.lossy_to[i64](initial.as_bytes())
+        let limit = builtin.lossy_to[i64](budget.as_bytes())
+        if size <= 0 || limit < size || limit > 9223372036854775799 { return Err(ArenaErr.InvalidLayout) }
+        let head = __alloc_state(size + 8)
+        if head == 0 { return Err(ArenaErr.OutOfMemory) }
+        let state = __alloc_state(sizeof[ScopeArenaState]())
+        if state == 0 {
+            __free_state(head)
+            return Err(ArenaErr.OutOfMemory)
+        }
+        unsafe { ptr_store[i64](head, 0, 0) }
+        scope_store(state, ScopeArenaState {
+            generation: unsafe { keel_resource_next_incarnation() },
+            head: head, capacity: size, cursor: 0, initial: size, reserved: size,
+            limit: limit, used: 0, peak: 0, chunks: 1, drops: 0,
+            reset_count: 0, alloc_count: 0, reported_allocs: 0,
+        })
+        return Ok(ScopeArena { name: name, state: state })
+    }
+
+    /// Create a temporary `ScopeArena`, bind `with (mem: ...)`, run `f()`, and
+    /// deterministically destroy the arena on exit (including early returns/errors).
+    pub fn scoped[R](budget_bytes: usize, f: fn() -> R) -> R {
+        return ScopeArena.scoped_named[R](budget_bytes, "scoped", f)
+    }
+
+    /// Like `ScopeArena.scoped`, attaching an explicit label for diagnostics.
+    pub fn scoped_named[R](budget_bytes: usize, label: String, f: fn() -> R) -> R {
+        let arena = ScopeArena.named(budget_bytes, label) catch {
+            assert_msg(false, "ScopeArena.scoped: failed to create arena")
+            return f()
+        }
+        let handle = scope_arena_bind_handle(arena.state)
+        defer { unsafe { keel_scope_arena_mem_handle_destroy(handle) } }
+        let mgr = __arena_from_handle(handle)
+        return with (mem: mgr) { f() }
+    }
+
+    /// Bind `self` as the active `mem` manager, run `f()`, and automatically
+    /// call `self.reset()` on exit (O(1) pointer rewind, zero syscalls per step).
+    pub fn step[R](mut self, f: fn() -> R) -> R {
+        let state = self.state
+        defer scope_state_reset(state)
+        let handle = scope_arena_bind_handle(state)
+        defer { unsafe { keel_scope_arena_mem_handle_destroy(handle) } }
+        let mgr = __arena_from_handle(handle)
+        return with (mem: mgr) { f() }
+    }
+
+    pub fn with_label(mut self, label: String) -> void {
+        self.name = label
+    }
+
+    pub fn label(self) -> String { return self.name }
+
+    fn bump(mut self, bytes: i64, alignment: i64) -> Result[i64, ArenaErr] {
+        return scope_state_bump(self.state, bytes, alignment)
+    }
+
+    /// General path reserves the drop record together with the value.
+    pub fn alloc[T](mut self, move value: T) -> Result[ScopeRef[T], ArenaErr] {
+        let alignment = if alignof[T]() > 8 { alignof[T]() } else { 8 }
+        let offset = scope_align(sizeof[ScopeDrop](), alignment)
+        let node = self.bump(offset + sizeof[T](), alignment)?
+        let address = node + offset
+        let mut st = scope_load(self.state)
+        let record = ScopeDrop {
+            previous: st.drops, value: address,
+            destroy: |p: i64| -> void {
+                let slot = unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](p)) }
+                builtin.drop_in_place[T](unsafe { *slot })
+            },
+        }
+        unsafe {
+            let slot = ptr.from_addr[*mut T](builtin.lossy_to[usize](address))
+            *slot = move value
+            ptr_store[ScopeDrop](node, 0, record)
+        }
+        st.drops = node
+        scope_store(self.state, st)
+        return Ok(ScopeRef[T] { address: address, generation: st.generation })
+    }
+
+    pub fn alloc_pod[T: BitwiseCopy](mut self, value: T) -> Result[ScopeRef[T], ArenaErr] {
+        let address = self.bump(sizeof[T](), alignof[T]())?
+        unsafe { ptr_store[T](address, 0, value) }
+        return Ok(ScopeRef[T] { address: address, generation: scope_load(self.state).generation })
+    }
+
+    pub fn alloc_slice_copy[T: BitwiseCopy](mut self, src: []T) -> Result[ScopeSlice[T], ArenaErr] {
+        let count = builtin.lossy_to[i64](src.len())
+        let limit = scope_load(self.state).limit
+        if sizeof[T]() > 0 && count > limit / sizeof[T]() { return Err(ArenaErr.BudgetExceeded) }
+        let address = self.bump(count * sizeof[T](), alignof[T]())?
+        for i in 0..count { unsafe { ptr_store[T](address, i, src[i]) } }
+        let first = ScopeRef[T] { address: address, generation: scope_load(self.state).generation }
+        return Ok(ScopeSlice[T] { first: first, count: count })
+    }
+
+    pub fn alloc_str(mut self, text: String) -> Result[ScopeStr, ArenaErr] {
+        return self.alloc_slice_copy[u8](text.as_bytes())
+    }
+
+    pub fn reset(mut self) -> void {
+        scope_state_reset(self.state)
+    }
+
+    pub fn bytes_used(self) -> i64 { return scope_load(self.state).used }
+    pub fn peak_bytes(self) -> i64 { return scope_load(self.state).peak }
+    pub fn budget_bytes(self) -> i64 { return scope_load(self.state).limit }
+    pub fn chunk_count(self) -> i64 { return scope_load(self.state).chunks }
+    pub fn reset_count(self) -> u64 { return scope_load(self.state).reset_count }
+    pub fn alloc_count(self) -> u64 { return scope_load(self.state).alloc_count }
+}
+
+impl Drop for ScopeArena {
+    fn drop(move self) -> void {
+        let st = scope_load(self.state)
+        if audit_arena_tracking_active() {
+            if st.alloc_count > st.reported_allocs {
+                audit_record_arena_allocs(st.alloc_count - st.reported_allocs)
+            }
+            audit_check_arena_bloat(self.name, builtin.lossy_to[u64](st.peak), st.reset_count, st.alloc_count)
+        }
+        let _ = scope_clear(st.head, st.drops, false)
+        __free_state(self.state)
+    }
+}
+
+impl ScopeArena {
+    pub fn get[T: BitwiseCopy](self, item: ScopeRef[T]) -> Result[T, ArenaErr] {
+        if scope_load(self.state).generation != item.generation { return Err(ArenaErr.StaleHandle) }
+        return Ok(unsafe { ptr_load[T](item.address, 0) })
+    }
+
+    pub fn set[T: BitwiseCopy](mut self, item: ScopeRef[T], value: T) -> Result[void, ArenaErr] {
+        if scope_load(self.state).generation != item.generation { return Err(ArenaErr.StaleHandle) }
+        unsafe { ptr_store[T](item.address, 0, value) }
+        return Ok(void)
+    }
+
+    pub fn read[T, R](self, item: ScopeRef[T], f: fn(T) -> R) -> Result[R, ArenaErr] {
+        if scope_load(self.state).generation != item.generation { return Err(ArenaErr.StaleHandle) }
+        let slot = unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](item.address)) }
+        return unsafe { Ok(f(*slot)) }
+    }
+
+    pub fn get_at[T: BitwiseCopy](self, item: ScopeSlice[T], index: i64) -> Result[T, ArenaErr] {
+        if scope_load(self.state).generation != item.first.generation { return Err(ArenaErr.StaleHandle) }
+        if index < 0 || index >= item.count { return Err(ArenaErr.OutOfBounds) }
+        return Ok(unsafe { ptr_load[T](item.first.address, index) })
+    }
+}

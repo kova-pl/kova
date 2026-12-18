@@ -12,9 +12,9 @@ import std.encoding.{hex_decode}
 @test
 fn compiler_snapshot_validates_header() -> Result[void, KbirError] {
     let kir = "KIR1\nFN main i64\nRET (i64 0)\nENDFN\n"
-    let data = try encode_compiler_snapshot(StateSnapshotKind.FrontendKir, kir, 1024)
+    let data = encode_compiler_snapshot(StateSnapshotKind.FrontendKir, kir, 1024)?
     defer data.drop()
-    assert_eq(try open_compiler_snapshot(StateSnapshotKind.FrontendKir, data, 1024), kir)
+    assert_eq(open_compiler_snapshot(StateSnapshotKind.FrontendKir, data, 1024)?, kir)
     assert(open_compiler_snapshot(StateSnapshotKind.CheckReport, data, 1024).is_err())
     assert(open_compiler_snapshot(StateSnapshotKind.FrontendKir, data, kir.len() - 1).is_err())
     data.set(4, 127) catch { return Err(KbirError.InvalidLayout) }
@@ -25,9 +25,9 @@ fn compiler_snapshot_validates_header() -> Result[void, KbirError] {
 @test
 fn compiler_snapshot_limits_decoded_payload() -> Result[void, KbirError] {
     for sample in ["A", "123456789012345", "1234567890123456", "XYXYXYXYXYXYXYXYXYXYXYXYXYXYXYXYXYXYXY"] {
-        let data = try encode_compiler_snapshot(StateSnapshotKind.CheckReport, sample, sample.len())
+        let data = encode_compiler_snapshot(StateSnapshotKind.CheckReport, sample, sample.len())?
         defer data.drop()
-        assert_eq(try open_compiler_snapshot(StateSnapshotKind.CheckReport, data, sample.len()), sample)
+        assert_eq(open_compiler_snapshot(StateSnapshotKind.CheckReport, data, sample.len())?, sample)
         data.set(8, builtin.truncate[u8](sample.len() + 1)) catch { return Err(KbirError.InvalidLayout) }
         assert(open_compiler_snapshot(StateSnapshotKind.CheckReport, data, sample.len() + 1).is_err())
         data.set(8, builtin.truncate[u8](sample.len() - 1)) catch { return Err(KbirError.InvalidLayout) }
@@ -60,11 +60,11 @@ fn fixture(hex: String) -> Result[DomainBytes, KbirError] {
 
 @test("kbir_matches_reference_v1_byte_for_byte")
 fn kbir_matches_reference_v1_byte_for_byte() -> Result[void, KbirError] {
-    let expected = try fixture(KBIR_REFERENCE)
+    let expected = fixture(KBIR_REFERENCE)?
     defer expected.drop()
-    let parsed = try open_kbir_snapshot(expected)
-    let entry = try parsed.function_at(0)
-    let op = try parsed.op_at(0)
+    let parsed = open_kbir_snapshot(expected)?
+    let entry = parsed.function_at(0)?
+    let op = parsed.op_at(0)?
     assert_eq(entry.name, "entry")
     assert_eq(entry.signature, "()")
     assert_eq(entry.line, 9)
@@ -76,7 +76,7 @@ fn kbir_matches_reference_v1_byte_for_byte() -> Result[void, KbirError] {
     defer module.destroy()
     module.functions.push(entry)
     module.ops.push(op)
-    let encoded = try encode_kbir_snapshot(module)
+    let encoded = encode_kbir_snapshot(module)?
     defer encoded.drop()
     assert(encoded.eq(expected))
     return Ok(void)
@@ -93,19 +93,19 @@ fn kbir_round_trips_semantics_and_contiguous_operation_spans() -> Result[void, K
     module.ops.push(KbirOp { opcode: 1, flags: 1, arg_a: 5, arg_b: 4, text: "Δ" })
     module.ops.push(KbirOp { opcode: 60000, flags: 0, arg_a: 0xffffffff, arg_b: 10, text: "" })
     module.symbols.push(KbirSymbol { name: "entry", type_name: "(Δ)", file: "pkg/main.kova", line: 2, column: 3, flags: 1 })
-    let encoded = try encode_kbir_snapshot(module)
+    let encoded = encode_kbir_snapshot(module)?
     defer encoded.drop()
     assert_eq(encoded.len() % 8, 0)
 
-    let view = try open_kbir_snapshot(encoded)
+    let view = open_kbir_snapshot(encoded)?
     assert_eq(view.counts().types, 1)
     assert_eq(view.counts().functions, 3)
     assert_eq(view.counts().ops, 2)
     assert_eq(view.counts().symbols, 1)
-    let ty = try view.type_at(0)
-    let function = try view.function_at(1)
-    let op = try view.op_at(1)
-    let symbol = try view.symbol_at(0)
+    let ty = view.type_at(0)?
+    let function = view.function_at(1)?
+    let op = view.op_at(1)?
+    let symbol = view.symbol_at(0)?
     assert_eq(ty.name, "Δ")
     assert_eq(ty.fields_signature, "{x:i64}")
     assert_eq(ty.package_hash, 0xf005aabbccddeeff)
@@ -135,17 +135,17 @@ fn expect_open_error(bytes: DomainBytes, expected: KbirError) {
 
 @test("kbir_rejects_corruption_overlapping_sections_and_invalid_references")
 fn kbir_rejects_corruption_overlapping_sections_and_invalid_references() -> Result[void, KbirError] {
-    let data = try fixture(KBIR_REFERENCE)
+    let data = fixture(KBIR_REFERENCE)?
     defer data.drop()
     data.set(115, 0xff) catch { return Err(KbirError.InvalidLayout) }
     expect_open_error(data, KbirError.ChecksumMismatch)
 
-    let overlap = try fixture(KBIR_REFERENCE)
+    let overlap = fixture(KBIR_REFERENCE)?
     defer overlap.drop()
     overlap.set(40, 64) catch { return Err(KbirError.InvalidLayout) }
     expect_open_error(overlap, KbirError.InvalidLayout)
 
-    let unsupported = try fixture(KBIR_REFERENCE)
+    let unsupported = fixture(KBIR_REFERENCE)?
     defer unsupported.drop()
     unsupported.set(8, 2) catch { return Err(KbirError.InvalidLayout) }
     expect_open_error(unsupported, KbirError.UnsupportedVersion)
@@ -153,7 +153,7 @@ fn kbir_rejects_corruption_overlapping_sections_and_invalid_references() -> Resu
     let truncated = data.slice(0, 63) catch { return Err(KbirError.OutOfMemory) }
     defer truncated.drop()
     expect_open_error(truncated, KbirError.TooSmall)
-    let bad_ref = try fixture(KBIR_BAD_REFERENCE)
+    let bad_ref = fixture(KBIR_BAD_REFERENCE)?
     defer bad_ref.drop()
     expect_open_error(bad_ref, KbirError.InvalidStringReference)
     return Ok(void)
@@ -163,9 +163,9 @@ fn kbir_rejects_corruption_overlapping_sections_and_invalid_references() -> Resu
 fn kbir_encodes_empty_modules_and_rejects_orphan_ops() -> Result[void, KbirError] {
     let module = KbirModule.create()
     defer module.destroy()
-    let data = try encode_kbir_snapshot(module)
+    let data = encode_kbir_snapshot(module)?
     defer data.drop()
-    let view = try open_kbir_snapshot(data)
+    let view = open_kbir_snapshot(data)?
     assert_eq(data.len(), 72)
     assert_eq(view.counts().ops, 0)
     module.ops.push(KbirOp { opcode: 1, flags: 0, arg_a: 0, arg_b: 0, text: "" })
@@ -179,7 +179,7 @@ fn kbir_encodes_empty_modules_and_rejects_orphan_ops() -> Result[void, KbirError
 @test("kbir_scans_and_indexes_kir_function_spans_without_line_split")
 fn kbir_scans_and_indexes_kir_function_spans_without_line_split() -> Result[void, KbirError] {
     let kir = "KIR 2\nSTRUCT Pair a:i64 b:i64\nFN add i64 a:i64 b:i64\n  RET (+ (var a) (var b))\nENDFN\nFN main i64\n  RET (call i64 add (int 19) (int 23))\nENDFN\n"
-    let spans = try scan_kir_function_spans(kir)
+    let spans = scan_kir_function_spans(kir)?
     defer spans.drop()
     assert_eq(spans.len(), 2)
     assert_eq(spans.index_get(0).name, "add")
@@ -187,9 +187,9 @@ fn kbir_scans_and_indexes_kir_function_spans_without_line_split() -> Result[void
     assert(spans.index_get(0).byte_start < spans.index_get(0).byte_end)
     assert_eq(spans.index_get(0).byte_end, spans.index_get(1).byte_start)
 
-    let blob = try encode_kbir_span_index(spans)
+    let blob = encode_kbir_span_index(spans)?
     defer blob.drop()
-    let decoded = try decode_kbir_span_index(blob)
+    let decoded = decode_kbir_span_index(blob)?
     defer decoded.drop()
     assert_eq(decoded.len(), 2)
     assert_eq(decoded.index_get(0).name, "add")

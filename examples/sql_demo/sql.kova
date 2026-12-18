@@ -46,9 +46,9 @@ pub fn sql_validate_ident(ident: String) -> Result[i64, SqlErr] {
 }
 
 pub fn sql_build_select_eq_i64(table: String, col: String, filter_col: String, val: i64) -> Result[String, SqlErr] {
-    let _t = try sql_validate_ident(table)
-    let _c = try sql_validate_ident(col)
-    let _f = try sql_validate_ident(filter_col)
+    let _t = sql_validate_ident(table)?
+    let _c = sql_validate_ident(col)?
+    let _f = sql_validate_ident(filter_col)?
     return Ok(f"SELECT {col} FROM {table} WHERE {filter_col} = {val}")
 }
 
@@ -122,21 +122,21 @@ impl SqlDb {
     // Return the first column of the first row, or None if there is no row.
     @io
     pub fn query_i64(self, sql: String) -> Result[Option[i64], SqlErr] {
-        let stmt = try self.prepare(sql)
+        let stmt = self.prepare(sql)?
         defer stmt.finalize()
-        let has_row = try stmt.step()
+        let has_row = stmt.step()?
         if !has_row { return Ok(None) }
-        let value = try stmt.col_i64(0)
+        let value = stmt.col_i64(0)?
         return Ok(Some(value))
     }
 
     @io
     pub fn query_text(self, sql: String) -> Result[Option[String], SqlErr] {
-        let stmt = try self.prepare(sql)
+        let stmt = self.prepare(sql)?
         defer stmt.finalize()
-        let has_row = try stmt.step()
+        let has_row = stmt.step()?
         if !has_row { return Ok(None) }
-        let value = try stmt.col_text(0)
+        let value = stmt.col_text(0)?
         return Ok(Some(value))
     }
 
@@ -152,10 +152,10 @@ impl SqlDb {
         for statement in sql_list {
             statements.push(statement)
         }
-        let tx = try self.transaction()
+        let tx = self.transaction()?
         defer tx.rollback_if_uncommitted()
         for statement in statements {
-            try tx.exec(statement)
+            tx.exec(statement)?
         }
         return tx.commit()
     }
@@ -178,7 +178,7 @@ impl SqlDb {
 
     @io
     pub fn transaction(self) -> Result[TxGuard, SqlErr] {
-        try self.begin()
+        self.begin()?
         return Ok(TxGuard { ticket: self.ticket, active: UnsafeCell[bool].create(true) })
     }
 
@@ -203,19 +203,19 @@ impl SqlDb {
 }
 
 fn sql_prepare(ticket: SqlTicket, sql: String) -> Result[SqlStmt, SqlErr] {
-    let db = try ticket.acquire()
+    let db = ticket.acquire()?
     defer db.release()
-    return Ok(SqlStmt { prepared: try SqlPrepared.prepare(db, sql) })
+    return Ok(SqlStmt { prepared: SqlPrepared.prepare(db, sql)? })
 }
 
 fn sql_exec(ticket: SqlTicket, sql: String) -> Result[i64, SqlErr] {
-    let stmt = try sql_prepare(ticket, sql)
+    let stmt = sql_prepare(ticket, sql)?
     defer stmt.finalize()
     return stmt.exec()
 }
 
 fn sql_transaction(ticket: SqlTicket, command: SqlCommand) -> Result[void, SqlErr] {
-    let db = try ticket.acquire()
+    let db = ticket.acquire()?
     defer db.release()
     return db.transaction(command)
 }
@@ -254,7 +254,7 @@ impl SqlStmt {
         let stmt = self.prepared
         stmt.db.lock.lock()
         defer stmt.db.lock.unlock()
-        let value = try stmt.column_locked(col)
+        let value = stmt.column_locked(col)?
         return value.integer()
     }
 
@@ -263,7 +263,7 @@ impl SqlStmt {
         let stmt = self.prepared
         stmt.db.lock.lock()
         defer stmt.db.lock.unlock()
-        let value = try stmt.column_locked(col)
+        let value = stmt.column_locked(col)?
         if let SqlValue.Text(text) = value { return text.copy_string() }
         return Err(sql_error("column is not a TEXT value"))
     }
@@ -296,7 +296,7 @@ impl TxGuard {
     @io
     pub fn commit(self) -> Result[void, SqlErr] {
         if !self.active.get() { return Err(SqlErr.Runtime("transaction is closed")) }
-        try sql_transaction(self.ticket, SqlCommand.Commit)
+        sql_transaction(self.ticket, SqlCommand.Commit)?
         self.active.set(false)
         return Ok(void)
     }
@@ -304,7 +304,7 @@ impl TxGuard {
     @io
     pub fn rollback(self) -> Result[void, SqlErr] {
         if !self.active.get() { return Ok(void) }
-        try sql_transaction(self.ticket, SqlCommand.Rollback)
+        sql_transaction(self.ticket, SqlCommand.Rollback)?
         self.active.set(false)
         return Ok(void)
     }
@@ -322,7 +322,7 @@ impl TxGuard {
 @io
 pub fn in_tx[T](tx: TxGuard, body: fn(TxGuard) -> Result[T, SqlErr]) -> Result[T, SqlErr] {
     defer tx.rollback_if_uncommitted()
-    let result = try body(tx)
-    try tx.commit()
+    let result = body(tx)?
+    tx.commit()?
     return Ok(result)
 }

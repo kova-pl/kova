@@ -23,8 +23,8 @@ fn hac_test_virtual_paths(root: String) -> Result[void, String] {
     let mappings = DomainVec[HacPathMapping].new()
     defer mappings.drop()
     for directory in ["wt-1", "wt-10", "stdlib", "build", "toolchain"] {
-        try hpb_mkdir(host_path_join(root, directory))
-        try hpb_write(host_path_join(root, directory + "/input.kova"), directory)
+        hpb_mkdir(host_path_join(root, directory))?
+        hpb_write(host_path_join(root, directory + "/input.kova"), directory)?
     }
     let project = host_path_join(root, "wt-1")
     let sibling = host_path_join(root, "wt-10/input.kova")
@@ -40,12 +40,12 @@ fn hac_test_virtual_paths(root: String) -> Result[void, String] {
     assert_eq(hac_virtualize_path(mappings, root + "/toolchain/input.kova"), "@toolchain/input.kova")
     if host_os() != "windows" {
         let alias = host_path_join(root, "alias")
-        try hac_test_symlink(project, alias)
+        hac_test_symlink(project, alias)?
         hac_add_path_mapping(mappings, alias, "@project")
         assert_eq(hac_virtualize_path(mappings, project + "/input.kova"), "@project/input.kova")
         assert_eq(hac_virtualize_path(mappings, alias + "/input.kova"), "@project/input.kova")
         let outside = host_path_join(project, "outside.kova")
-        try hac_test_symlink(sibling, outside)
+        hac_test_symlink(sibling, outside)?
         assert_eq(hac_virtualize_path(mappings, outside), outside)
     }
     return Ok(void)
@@ -79,7 +79,7 @@ fn hac_test_index(root: String) -> Result[void, String] {
     let object = DomainBytes.from_str("object") catch { return Err("allocate object fixture") }
     let dwo = DomainBytes.from_str("") catch { return Err("allocate debug fixture") }
     defer { object.drop(); dwo.drop() }
-    let path = try hac_cgu_store(layout, key, object, Some(dwo), false)
+    let path = hac_cgu_store(layout, key, object, Some(dwo), false)?
     assert_msg((hac_cgu_lookup(layout, key, true) ?? { "" }) == path, "CGU and zero-length DWO verified")
     assert_msg(hac_cgu_lookup(layout, key, false).is_none(), "index records the sidecar")
     let manifest = blake3_hex("module")
@@ -87,15 +87,15 @@ fn hac_test_index(root: String) -> Result[void, String] {
     defer keys.drop()
     keys.push(key)
     keys.push(key)
-    try hac_kir_store(layout, manifest, keys)
+    hac_kir_store(layout, manifest, keys)?
     let cached = hac_kir_lookup(layout, manifest, 2, true) ?? { return Err("read verified module index") }
     defer cached.drop()
     assert_msg(cached.len() == 2, "module index returns both objects")
     let digests = hac_read_index(path + ".digests")
     defer digests.drop()
-    try hac_write_index(path + ".other", digests)
-    let theft = try hpb_read(path + ".other", 1024)
-    try hpb_write(path + ".digests", theft)
+    hac_write_index(path + ".other", digests)?
+    let theft = hpb_read(path + ".other", 1024)?
+    hpb_write(path + ".digests", theft)?
     assert_msg(hac_cgu_lookup(layout, key, true).is_none(), "index checksum binds the filename")
     return Ok(void)
 }
@@ -107,21 +107,21 @@ fn hac_test_wasm(root: String) -> Result[void, String] {
     defer wasm.drop()
     let header: [8]u8 = [0, 97, 115, 109, 1, 0, 0, 0]
     for byte in header { wasm.push_byte(byte) catch { return Err("write Wasm fixture") } }
-    try hac_wasm_store(layout, HacWasmChunk { name: "std_core", key: key }, wasm)
+    hac_wasm_store(layout, HacWasmChunk { name: "std_core", key: key }, wasm)?
     let cached = hac_wasm_lookup(layout, key) ?? { return Err("read v2 Wasm action") }
     defer cached.drop()
     assert_msg(cached.eq(wasm), "v2 action resolves its binary CAS object")
     let digest = blake3_hex_bytes(domain_byte_string(wasm))
-    let cache = try build_cas_open(layout.root)
+    let cache = build_cas_open(layout.root)?
     defer build_cas_close(cache)
     let action = build_cache_path("ac", key)
-    try build_publish_cache_text(cache, action, "keel.action.v1\n-\n" + digest + "\tchunk.wasm\n")
+    build_publish_cache_text(cache, action, "keel.action.v1\n-\n" + digest + "\tchunk.wasm\n")?
     let legacy = hac_wasm_lookup(layout, key) ?? { return Err("read legacy Wasm action") }
     defer legacy.drop()
     assert_msg(legacy.eq(wasm), "v1 action resolves the same object")
-    try build_publish_cache_text(cache, action, "keel.action.v2\n-\t-\n" + digest + "\tchunk.wasm\t9\n")
+    build_publish_cache_text(cache, action, "keel.action.v2\n-\t-\n" + digest + "\tchunk.wasm\t9\n")?
     assert_msg(hac_wasm_lookup(layout, key).is_none(), "v2 length mismatch is a miss")
-    let sri = try hac_wasm_sri("0000000000000000000000000000000000000000000000000000000000000000")
+    let sri = hac_wasm_sri("0000000000000000000000000000000000000000000000000000000000000000")?
     assert_msg(sri == "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "SHA-256 SRI encoding")
     return Ok(void)
 }
@@ -135,15 +135,15 @@ fn hac_test_manifest(root: String) -> Result[void, String] {
     defer frames.drop()
     frames.push(HacCoroFrame { symbol: "demo.live", generic_specialization: "", file: "main.kova", line: 3,
         frame_bytes: Some(128), stackful_fallback: false })
-    let manifest = try hac_obs_extract(snapshot, root, host_path_join(root, "main.kova"), "image", "test-target", frames)
+    let manifest = hac_obs_extract(snapshot, root, host_path_join(root, "main.kova"), "image", "test-target", frames)?
     defer hac_obs_destroy(manifest)
     assert_msg(manifest.sites.len() == 2, "explicit anchor and coroutine frame")
-    let text = try hac_obs_json(manifest)
+    let text = hac_obs_json(manifest)?
     assert_msg(contains(text, "\"coro_frame_includes_header_align\":true"), "frame alignment emitted")
     assert_msg(contains(text, "\"virtual_file\":\"/keel-ws/demo/main.kova\""), "source virtualized")
-    let parsed = try hac_obs_parse(text)
+    let parsed = hac_obs_parse(text)?
     defer hac_obs_destroy(parsed)
-    assert_msg((try hac_obs_json(parsed)) == text, "manifest JSON round trip")
+    assert_msg((hac_obs_json(parsed)?) == text, "manifest JSON round trip")
 
     let lock = "{\"schema\":\"keel.perf-lock.v1\",\"forbid_effects\":[{\"symbol\":\"demo.live\",\"forbid\":[\"alloc\",\"suspend\"]}]," +
         "\"frame_budgets\":[{\"symbol\":\"demo.live\",\"target\":\"test-target\",\"opt_mode\":\"-O3\"," +
@@ -151,7 +151,7 @@ fn hac_test_manifest(root: String) -> Result[void, String] {
     let effects = DomainVec[HacPerfEffectCheck].new()
     let checks = DomainVec[HacPerfFrameCheck].new()
     defer { effects.drop(); checks.drop() }
-    try hac_perf_checks(lock, snapshot, parsed, "test-target", "-O3", false, effects, checks)
+    hac_perf_checks(lock, snapshot, parsed, "test-target", "-O3", false, effects, checks)?
     assert_msg(!(effects.index_get(0).observed ?? { true }), "explicit negative effect evidence")
     assert_msg(effects.index_get(1).observed.is_none(), "missing effect evidence stays unknown")
     assert_msg(checks.index_get(0).status == "exceeded", "bytes checked against selected frame budget")
@@ -193,15 +193,15 @@ fn hac_test_action(cache: BuildCas, input: String, bytes: DomainBytes) -> Result
     let metadata = DomainBytes.from_str("shared metadata") catch { return Err("allocate metadata") }
     defer metadata.drop()
     let key = build_action_key(input, dependencies)
-    let digest = try build_cas_put(cache, bytes)
-    let public = try build_cas_put(cache, metadata)
+    let digest = build_cas_put(cache, bytes)?
+    let public = build_cas_put(cache, metadata)?
     let record = f"keel.action.v2\n{public}\t{metadata.len()}\n{digest}\tartifact\t{bytes.len()}\n"
-    try build_publish_record(cache, "ac", key, record)
+    build_publish_record(cache, "ac", key, record)?
     return Ok(void)
 }
 
 fn hac_test_worker(root: String, worker: String, filename: String) -> Result[void, String] {
-    let payload = try hfc_read_bytes(filename, HAC_ARTIFACT_LIMIT)
+    let payload = hfc_read_bytes(filename, HAC_ARTIFACT_LIMIT)?
     defer payload.drop()
     let deadline = host_cache_gc_now() + 10
     let mut step = 0
@@ -211,11 +211,11 @@ fn hac_test_worker(root: String, worker: String, filename: String) -> Result[voi
             continue
         }
         defer build_cas_close(cache)
-        if step == 0 { try hac_test_action(cache, "large-" + worker, payload) }
+        if step == 0 { hac_test_action(cache, "large-" + worker, payload)? }
         let input = if step % 2 == 0 { f"overlap-{step}" } else { f"writer-{worker}-{step}" }
         let bytes = DomainBytes.from_str(input) catch { return Err("allocate payload") }
         defer bytes.drop()
-        try hac_test_action(cache, input, bytes)
+        hac_test_action(cache, input, bytes)?
         step += 1
     }
     return Ok(void)
@@ -254,9 +254,9 @@ fn hac_test_command(args: DomainVec[String]) -> Result[void, String] {
     if action == "writer" { return hac_test_worker(root, input, file) }
     if action == "audit" { return hac_test_audit(root) }
     if action == "clone" {
-        let source = try BuildCacheFs.open(root)
+        let source = BuildCacheFs.open(root)?
         defer source.destroy()
-        let destination = try BuildCacheFs.open(host_path_dirname(file))
+        let destination = BuildCacheFs.open(host_path_dirname(file))?
         defer destination.destroy()
         let method = unsafe { keel_fs_os_materialize(source.handle, input, destination.handle,
             host_path_basename(file), HAC_ARTIFACT_LIMIT, 420) }
@@ -272,18 +272,18 @@ fn hac_test_command(args: DomainVec[String]) -> Result[void, String] {
     let dependencies = DomainVec[BuildBmeta].new()
     defer dependencies.drop()
     if action == "seed" {
-        let bytes = try hfc_read_bytes(file, HAC_ARTIFACT_LIMIT)
+        let bytes = hfc_read_bytes(file, HAC_ARTIFACT_LIMIT)?
         defer bytes.drop()
-        try hac_test_action(cache, input, bytes)
+        hac_test_action(cache, input, bytes)?
         println(build_cache_path("ac", build_action_key(input, dependencies)))
     } else if action == "pin-blob" {
-        let bytes = try hfc_read_bytes(input, HAC_ARTIFACT_LIMIT)
+        let bytes = hfc_read_bytes(input, HAC_ARTIFACT_LIMIT)?
         defer bytes.drop()
-        let digest = try build_cas_put(cache, bytes)
-        try hpb_write(file, build_cas_path(digest))
-        let _ = try stage1_read_stdin()
+        let digest = build_cas_put(cache, bytes)?
+        hpb_write(file, build_cas_path(digest))?
+        let _ = stage1_read_stdin()?
     } else if action == "hit" {
-        if let Some(output) = (try build_cache_lookup(cache, input, dependencies)) {
+        if let Some(output) = (build_cache_lookup(cache, input, dependencies)?) {
             output.bytes.drop()
             println("hit")
         } else { println("miss") }
@@ -293,14 +293,14 @@ fn hac_test_command(args: DomainVec[String]) -> Result[void, String] {
         let manifest = blake3_hex("manifest-" + input)
         let bytes = DomainBytes.from_str(input) catch { return Err("allocate object") }
         defer bytes.drop()
-        let _ = try hac_cgu_store(layout, key, bytes, if file == "dwarf" { Some(bytes) } else { None }, false)
+        let _ = hac_cgu_store(layout, key, bytes, if file == "dwarf" { Some(bytes) } else { None }, false)?
         let keys = DomainVec[String].new()
         defer keys.drop()
         keys.push(key)
         keys.push(key)
-        try hac_kir_store(layout, manifest, keys)
+        hac_kir_store(layout, manifest, keys)?
         let marker = CACHE_GC_GENERATIONS + "/" + blake3_hex(input)
-        try build_publish_cache_text(cache, marker, manifest)
+        build_publish_cache_text(cache, marker, manifest)?
         println(marker)
         println(hac_slot("cas", manifest, "kir-" + manifest + ".cgu"))
         println(hac_slot("cas", key, "cgu-" + key + ".o"))

@@ -121,7 +121,7 @@ fn hoc_json_scalar(mut c: ObsJsonCursor, maximum: u64, signed: bool) -> Result[u
     if negative { obs_json_move(mut c, 1) }
     let start = c.pos
     while obs_json_digit(obs_json_at(c)) { obs_json_move(mut c, 1) }
-    let value = try hoc_number(str_slice(c.text, start, c.pos), if negative { 9223372036854775808 } else { maximum })
+    let value = hoc_number(str_slice(c.text, start, c.pos), if negative { 9223372036854775808 } else { maximum })?
     return Ok(if negative && value != 0 { (~value) + 1 } else { value })
 }
 fn hoc_plan(path: String, mut site: u32) -> Result[Bytes, String] {
@@ -336,7 +336,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         for i in 0..keys.len() { if keys.index_get(i) == key { return values.index_get(i) } }; return fallback
     }
     let target = get("--target", unsafe { keel_env_get("KEEL_OBS_TARGET") })
-    let requested_budget = try hoc_number(get("--max-tokens", "1200"), 18446744073709551615)
+    let requested_budget = hoc_number(get("--max-tokens", "1200"), 18446744073709551615)?
     let budget = builtin.lossy_to[i64](if requested_budget > 65536 { 65536 } else { requested_budget })
     if target == "" || hoc_split(target, 0) >= 0 { return Err("observability requires a Unix socket or HTTPS target") }
     let tls = str_starts_with(target, "https://"); let mut host = ""; let mut port: i64 = 443; let mut instance = ""
@@ -359,7 +359,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         }
         if suffix != "" {
             if !str_starts_with(suffix, ":") { return Err("invalid target port") }
-            port = builtin.lossy_to[i64](try hoc_number(str_slice(suffix, 1, str_len(suffix)), 65535))
+            port = builtin.lossy_to[i64](hoc_number(str_slice(suffix, 1, str_len(suffix)), 65535)?)
         }
         if host == "" || port == 0 || hoc_split(host, 91) >= 0 || hoc_split(host, 93) >= 0 || !obs_mtls_config_valid(config) { return Err("HTTPS requires host, port, --cert, --key and --ca") }
         audit_default = instance + ".audit"
@@ -424,9 +424,9 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         if str_len(json) > budget { return Err("catalog exceeds token budget") }
         println(json); return Ok(if reply.status == OBS_OK || reply.status == OBS_PARTIAL { 0 } else { 1 })
     }
-    let token = try hoc_hex(get("--token", unsafe { keel_env_get("KEEL_OBS_TOKEN") }), 32, false); defer token.drop()
+    let token = hoc_hex(get("--token", unsafe { keel_env_get("KEEL_OBS_TOKEN") }), 32, false)?; defer token.drop()
     let build = get("--build-id", unsafe { keel_env_get("KEEL_OBS_BUILD_ID") })
-    let mut auth = if build != "" { try hoc_hex(build, 32, true) } else {
+    let mut auth = if build != "" { hoc_hex(build, 32, true)? } else {
         let mut empty = Bytes.try_with_capacity(0) catch { return Err("out of memory") }
         let mut frame = ObsFrame { opcode: 1, flags: 0, request_id: 1, status: OBS_OK, payload: move empty }
         let Some(move wire) = obs_encode_frame(mut frame) else { return Err("cannot encode manifest request") }
@@ -447,13 +447,13 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
     if command == "overview" { return Ok(hoc_print(obs_client_overview(mut client, budget))) }
     if command == "open" {
         let mut site: u32 = 0
-        let mut instructions = try hoc_plan(get("--plan", ""), mut site)
+        let mut instructions = hoc_plan(get("--plan", ""), mut site)?
         defer instructions.drop()
         let text = get("--ttl", "15s"); let ms = ends_with(text, "ms"); let suffix = if ms { 2 } else { 1 }
         if !ms && !ends_with(text, "s") { return Err("TTL requires a duration in s or ms") }
-        let ttl = (try hoc_number(str_slice(text, 0, str_len(text) - suffix), if ms { 4294967295 } else { 4294967 })) * (if ms { 1 } else { 1000 })
+        let ttl = (hoc_number(str_slice(text, 0, str_len(text) - suffix), if ms { 4294967295 } else { 4294967 })?) * (if ms { 1 } else { 1000 })
         let key_text = get("--idempotency-key", ""); if key_text == "" { return Err("missing --idempotency-key") }
-        let mut key = try hoc_hex(str_slice(build_blake3_hex(key_text), 0, 32), 16, false); defer key.drop()
+        let mut key = hoc_hex(str_slice(build_blake3_hex(key_text), 0, 32), 16, false)?; defer key.drop()
         let response = obs_client_open_lease(mut client, site, mut instructions, builtin.lossy_to[u32](ttl), mut key, builtin.lossy_to[u64](unsafe { keel_wall_now_ns() } / 1000000))
         if response.status == OBS_OK {
             let lease = client.leases.index_get(0); let path = checkpoint + f".lease-{lease.id}"
@@ -470,7 +470,7 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         }
         return Ok(hoc_print(response))
     }
-    let lease = try hoc_number(get("--lease", ""), 18446744073709551615)
+    let lease = hoc_number(get("--lease", ""), 18446744073709551615)?
     let lease_path = checkpoint + f".lease-{lease}"
     if command == "close" {
         let response = obs_client_close_lease(mut client, lease)
@@ -482,11 +482,11 @@ fn hoc_execute(argv: DomainVec[String]) -> Result[i64, String] {
         return Ok(hoc_print(response))
     }
     let _restored = hoc_restore_lease(mut client, target, lease_path, lease)
-    if command == "causal-slice" { return Ok(hoc_print(hoc_causal_slice(mut client, target, checkpoint, lease, try hoc_number(get("--request-tag", ""), 18446744073709551615), budget, get("--cursor", "")))) }
+    if command == "causal-slice" { return Ok(hoc_print(hoc_causal_slice(mut client, target, checkpoint, lease, hoc_number(get("--request-tag", ""), 18446744073709551615)?, budget, get("--cursor", "")))) }
     let entity = get("--entity", ""); let colon = hoc_split(entity, 58)
     if colon < 0 { return Err("entity requires id:generation") }
-    let id = try hoc_number(str_slice(entity, 0, colon), 18446744073709551615)
-    let generation = try hoc_number(str_slice(entity, colon + 1, str_len(entity)), 4294967295)
+    let id = hoc_number(str_slice(entity, 0, colon), 18446744073709551615)?
+    let generation = hoc_number(str_slice(entity, colon + 1, str_len(entity)), 4294967295)?
     return Ok(hoc_print(obs_client_drill_down(mut client, lease, id, builtin.lossy_to[u32](generation), budget)))
 }
 // argv includes the executable at index 0 and the subcommand at index 1.

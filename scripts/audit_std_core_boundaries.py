@@ -538,7 +538,7 @@ def contract_violations(root: Path) -> list[Violation]:
                 if name.endswith(("Policy", "Config")):
                     for field in re.findall(r"\b(\w+)\s*:", body):
                         # LoadedConfig.value is decoded output for callers, not an input policy.
-                        if (path, name, field) == ("x/config/config.kova", "LoadedConfig", "value"):
+                        if (path, name, field) == ("x/config_core/config_core.kova", "LoadedConfig", "value"):
                             continue
                         if (name, field) not in reads:
                             failures.append(Violation("LINT-STD-DEAD-POLICY",

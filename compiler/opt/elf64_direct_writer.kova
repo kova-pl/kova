@@ -106,7 +106,7 @@ pub fn binary_patch_le(out: DomainBytes, offset: i64, value: u64, width: i64) {
 
 pub fn binary_le(out: DomainBytes, value: u64, width: i64) -> Result[void, ElfError] {
     let offset = out.len()
-    try binary_zeroes(out, width)
+    binary_zeroes(out, width)?
     binary_patch_le(out, offset, value, width)
     return Ok(void)
 }
@@ -130,7 +130,7 @@ pub fn binary_cstring(out: DomainBytes, name: String) -> Result[void, ElfError] 
 fn append_string(table: DomainBytes, name: String) -> Result[u64, ElfError] {
     if table.len() > 4294967295 - name.len() - 1 { return Err(ElfError.TooLarge) }
     let offset = builtin.lossy_to[u64](table.len())
-    try binary_cstring(table, name)
+    binary_cstring(table, name)?
     return Ok(offset)
 }
 
@@ -153,14 +153,14 @@ impl Sections {
         link: u64, info: u64, entry_size: u64) -> Result[void, ElfError] {
         if self.by_name.contains(name) { return Err(ElfError.DuplicateSection) }
         if alignment <= 0 || (alignment & (alignment - 1)) != 0 { return Err(ElfError.InvalidSection) }
-        let name_offset = try append_string(self.names, name)
-        try binary_zeroes(self.out, (alignment - self.out.len() % alignment) % alignment)
+        let name_offset = append_string(self.names, name)?
+        binary_zeroes(self.out, (alignment - self.out.len() % alignment) % alignment)?
         let offset = builtin.lossy_to[u64](self.out.len())
         self.out.append_bytes(data) catch { return Err(ElfError.OutOfMemory) }
         let _ = self.by_name.insert(name, SectionRef { index: self.count(), size: data.len() })
 
         let at = self.headers.len()
-        try binary_zeroes(self.headers, SECTION_HEADER_SIZE)
+        binary_zeroes(self.headers, SECTION_HEADER_SIZE)?
         binary_patch_le(self.headers, at, name_offset, 4)
         binary_patch_le(self.headers, at + 4, kind, 4)
         binary_patch_le(self.headers, at + 8, flags, 8)
@@ -177,7 +177,7 @@ impl Sections {
 fn append_symbol(table: DomainBytes, name: u64, info: u64, section: u64, value: u64, size: u64) -> Result[void, ElfError] {
     let at = table.len()
     if at / SYMBOL_SIZE >= 4294967295 { return Err(ElfError.TooLarge) }
-    try binary_zeroes(table, SYMBOL_SIZE)
+    binary_zeroes(table, SYMBOL_SIZE)?
     binary_patch_le(table, at, name, 4)
     binary_patch_le(table, at + 4, info, 1)
     binary_patch_le(table, at + 6, section, 2)
@@ -203,7 +203,7 @@ fn append_relocations(sections: Sections, machine: ElfMachine, name: String, rel
     symbols: DomainMap[String, u64], symtab_index: u64) -> Result[void, ElfError] {
     if relocations.len() == 0 { return Ok(void) }
     let Some(section) = sections.by_name.get(name) else { return Err(ElfError.InvalidSection) }
-    let data = try binary_buffer(0)
+    let data = binary_buffer(0)?
     defer data.drop()
     let mut i = 0
     while i < relocations.len() {
@@ -214,9 +214,9 @@ fn append_relocations(sections: Sections, machine: ElfMachine, name: String, rel
             return Err(ElfError.InvalidRelocation)
         }
         let Some(index) = symbols.get(rel.target) else { return Err(ElfError.UnknownTarget) }
-        try binary_le(data, builtin.lossy_to[u64](rel.offset), 8)
-        try binary_le(data, (index << 32) | builtin.to[u64](rel.kind), 8)
-        try binary_le(data, builtin.bitcast[u64](rel.addend), 8)
+        binary_le(data, builtin.lossy_to[u64](rel.offset), 8)?
+        binary_le(data, (index << 32) | builtin.to[u64](rel.kind), 8)?
+        binary_le(data, builtin.bitcast[u64](rel.addend), 8)?
         i += 1
     }
     // SHT_RELA and SHF_INFO_LINK: sh_link is the symbol table, sh_info the relocated section.
@@ -247,7 +247,7 @@ pub fn build_elf64_relocatable(machine: ElfMachine, source: String, text: Domain
 pub fn build_elf64_relocatable_ex(machine: ElfMachine, source: String, text: DomainBytes,
     definitions: DomainVec[ElfSymbolEx], externals: DomainVec[String], text_relocations: DomainVec[ElfRelocation],
     extras: DomainVec[ElfExtraSection]) -> Result[DomainBytes, ElfError] {
-    let out = try binary_buffer(ELF_HEADER_SIZE)
+    let out = binary_buffer(ELF_HEADER_SIZE)?
     encode_elf_ex(out, machine, source, text, definitions, externals, text_relocations, extras) catch error {
         out.drop()
         return Err(error)
@@ -260,34 +260,34 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
     extras: DomainVec[ElfExtraSection]) -> Result[void, ElfError] {
     if !binary_name_valid(source) { return Err(ElfError.InvalidName) }
     if extras.len() >= 0xff00 - 6 { return Err(ElfError.TooLarge) }
-    let headers = try binary_buffer(0)
+    let headers = binary_buffer(0)?
     defer headers.drop()
-    let names = try binary_buffer(0)
+    let names = binary_buffer(0)?
     defer names.drop()
     let by_name = DomainMap[String, SectionRef].new()
     defer by_name.drop()
     let sections = Sections { out: out, headers: headers, names: names, by_name: by_name }
-    let strings = try binary_buffer(0)
+    let strings = binary_buffer(0)?
     defer strings.drop()
-    let symtab = try binary_buffer(0)
+    let symtab = binary_buffer(0)?
     defer symtab.drop()
     let symbols = DomainMap[String, u64].new()
     defer symbols.drop()
 
-    try binary_zeroes(out, ELF_HEADER_SIZE)
-    try binary_zeroes(headers, SECTION_HEADER_SIZE)
-    try binary_zeroes(names, 1)
-    try binary_zeroes(strings, 1)
-    try binary_zeroes(symtab, SYMBOL_SIZE)
+    binary_zeroes(out, ELF_HEADER_SIZE)?
+    binary_zeroes(headers, SECTION_HEADER_SIZE)?
+    binary_zeroes(names, 1)?
+    binary_zeroes(strings, 1)?
+    binary_zeroes(symtab, SYMBOL_SIZE)?
     let text_alignment = if machine == ElfMachine.AArch64 { 4 } else { 16 }
-    try sections.add(".text", 1, ELF_ALLOC | ELF_EXEC, text_alignment, text, 0, 0, 0)
-    let empty = try binary_buffer(0)
+    sections.add(".text", 1, ELF_ALLOC | ELF_EXEC, text_alignment, text, 0, 0, 0)?
+    let empty = binary_buffer(0)?
     defer empty.drop()
-    try sections.add(".note.GNU-stack", 1, 0, 1, empty, 0, 0, 0)
-    let file_name = try append_string(strings, source)
-    try append_symbol(symtab, file_name, 4, 0xfff1, 0, 0) // STT_FILE, SHN_ABS.
+    sections.add(".note.GNU-stack", 1, 0, 1, empty, 0, 0, 0)?
+    let file_name = append_string(strings, source)?
+    append_symbol(symtab, file_name, 4, 0xfff1, 0, 0)? // STT_FILE, SHN_ABS.
     let _ = symbols.insert(".text", 2)
-    try append_symbol(symtab, 0, 3, 1, 0, 0) // STT_SECTION.
+    append_symbol(symtab, 0, 3, 1, 0, 0)? // STT_SECTION.
 
     let mut rela_count = if text_relocations.len() > 0 { 1 } else { 0 }
     let mut i = 0
@@ -295,15 +295,15 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
         let extra = extras.index_get(i)
         if !binary_name_valid(extra.name) { return Err(ElfError.InvalidName) }
         let index = sections.count()
-        try sections.add(extra.name, 1, extra.flags, extra.alignment, extra.data, 0, 0, 0)
+        sections.add(extra.name, 1, extra.flags, extra.alignment, extra.data, 0, 0, 0)?
         let _ = symbols.insert(extra.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
-        try append_symbol(symtab, 0, 3, index, 0, 0)
+        append_symbol(symtab, 0, 3, index, 0, 0)?
         if extra.relocations.len() > 0 { rela_count += 1 }
         i += 1
     }
     if machine == ElfMachine.AArch64 && text.len() > 0 {
-        let mapping = try append_string(strings, "$x")
-        try append_symbol(symtab, mapping, 0, 1, 0, 0) // AArch64 code mapping symbol.
+        let mapping = append_string(strings, "$x")?
+        append_symbol(symtab, mapping, 0, 1, 0, 0)? // AArch64 code mapping symbol.
     }
 
     // Emit STB_LOCAL defined symbols before `first_global` (ELF64 symtab ordering invariant).
@@ -316,10 +316,10 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
             let Some(section) = by_name.get(def.section) else { return Err(ElfError.InvalidSection) }
             if def.kind > ELF_FUNC || def.offset < 0 || def.size < 0 ||
                 def.offset > section.size || def.size > section.size - def.offset { return Err(ElfError.InvalidSymbol) }
-            let name = try append_string(strings, def.name)
+            let name = append_string(strings, def.name)?
             let _ = symbols.insert(def.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
-            try append_symbol(symtab, name, builtin.to[u64](def.kind), section.index,
-                builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))
+            append_symbol(symtab, name, builtin.to[u64](def.kind), section.index,
+                builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))?
         }
         i += 1
     }
@@ -334,11 +334,11 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
             let Some(section) = by_name.get(def.section) else { return Err(ElfError.InvalidSection) }
             if def.kind > ELF_FUNC || def.binding > ELF_BIND_WEAK || def.offset < 0 || def.size < 0 ||
                 def.offset > section.size || def.size > section.size - def.offset { return Err(ElfError.InvalidSymbol) }
-            let name = try append_string(strings, def.name)
+            let name = append_string(strings, def.name)?
             let _ = symbols.insert(def.name, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
             let bind_bits = builtin.to[u64](def.binding) << 4
-            try append_symbol(symtab, name, bind_bits | builtin.to[u64](def.kind), section.index,
-                builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))
+            append_symbol(symtab, name, bind_bits | builtin.to[u64](def.kind), section.index,
+                builtin.lossy_to[u64](def.offset), builtin.lossy_to[u64](def.size))?
         }
         i += 1
     }
@@ -348,9 +348,9 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
         let external = externals.index_get(i)
         if !binary_name_valid(external) { return Err(ElfError.InvalidName) }
         if !symbols.contains(external) {
-            let name = try append_string(strings, external)
+            let name = append_string(strings, external)?
             let _ = symbols.insert(external, builtin.lossy_to[u64](symtab.len() / SYMBOL_SIZE))
-            try append_symbol(symtab, name, 0x10, 0, 0, 0) // STB_GLOBAL, SHN_UNDEF.
+            append_symbol(symtab, name, 0x10, 0, 0, 0)? // STB_GLOBAL, SHN_UNDEF.
         }
         i += 1
     }
@@ -358,18 +358,18 @@ fn encode_elf_ex(out: DomainBytes, machine: ElfMachine, source: String, text: Do
     let symtab_index = sections.count() + builtin.lossy_to[u64](rela_count)
     let shstr_index = symtab_index + 2
     if shstr_index + 1 >= 0xff00 { return Err(ElfError.TooLarge) }
-    try append_relocations(sections, machine, ".text", text_relocations, symbols, symtab_index)
+    append_relocations(sections, machine, ".text", text_relocations, symbols, symtab_index)?
     i = 0
     while i < extras.len() {
         let extra = extras.index_get(i)
-        try append_relocations(sections, machine, extra.name, extra.relocations, symbols, symtab_index)
+        append_relocations(sections, machine, extra.name, extra.relocations, symbols, symtab_index)?
         i += 1
     }
-    try sections.add(".symtab", 2, 0, 8, symtab, symtab_index + 1, first_global, 24)
-    try sections.add(".strtab", 3, 0, 1, strings, 0, 0, 0)
-    try sections.add(".shstrtab", 3, 0, 1, names, 0, 0, 0)
+    sections.add(".symtab", 2, 0, 8, symtab, symtab_index + 1, first_global, 24)?
+    sections.add(".strtab", 3, 0, 1, strings, 0, 0, 0)?
+    sections.add(".shstrtab", 3, 0, 1, names, 0, 0, 0)?
 
-    try binary_zeroes(out, (8 - out.len() % 8) % 8)
+    binary_zeroes(out, (8 - out.len() % 8) % 8)?
     let shoff = builtin.lossy_to[u64](out.len())
     out.append_bytes(headers) catch { return Err(ElfError.OutOfMemory) }
     binary_patch_le(out, 0, 0x464c457f, 4)

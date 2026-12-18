@@ -68,7 +68,7 @@ fn zstd_parse_frame_header(
     }))
 }
 
-pub fn zstd_decompress_into(
+fn zstd_decompress_pure_into(
     mut out: Bytes,
     input: []u8,
     start: i64,
@@ -171,6 +171,30 @@ pub fn zstd_decompress_into(
     return Ok(void)
 }
 
+pub fn zstd_decompress_into(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end <= start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    // Pre-validate first frame header for window/dictionary/content-size quotas before native decode.
+    if end - start >= 5 {
+        let mut probe = ZstdCursor.open(input, start, end)
+        let magic = probe.uint(4)?
+        if magic == ZSTD_MAGIC {
+            let _ = zstd_parse_frame_header(probe, limits, limits.max_output_bytes)?
+        }
+    }
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZSTD) != 0 {
+        return native_decompress_into(COMPRESS_CODEC_ZSTD, mut out, input, start, end, limits)
+    }
+    return zstd_decompress_pure_into(mut out, input, start, end, limits)
+}
+
 pub fn zstd_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(64)?
     zstd_decompress_into(mut out, input, 0, input.len(), limits) catch err {
@@ -189,7 +213,7 @@ fn zstd_rle_run_len(input: []u8, start: i64, end: i64) -> i64 {
     return stop - start
 }
 
-pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+fn zstd_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
@@ -245,6 +269,16 @@ pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> 
     let checksum32 = u64_to_u32(xxh64_bytes(input, start, end, 0))
     buf_put_le(mut out, u32_to_u64(checksum32), 4)?
     return Ok(void)
+}
+
+pub fn zstd_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZSTD) != 0 {
+        return native_compress_into(COMPRESS_CODEC_ZSTD, mut out, input, start, end, 3)
+    }
+    return zstd_compress_pure_into(mut out, input, start, end)
 }
 
 pub fn zstd_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {

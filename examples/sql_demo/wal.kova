@@ -53,7 +53,7 @@ fn sql_wal_put(bytes: Bytes, number: u64, width: i64) -> Result[void, SqlErr] {
 }
 
 fn sql_wal_put_text(bytes: Bytes, text: SqlText) -> Result[void, SqlErr] {
-    try sql_wal_put(bytes, builtin.lossy_to[u64](text.length), 8)
+    sql_wal_put(bytes, builtin.lossy_to[u64](text.length), 8)?
     bytes.reserve(text.length) catch { return Err(sql_oom()) }
     let start = bytes.len()
     let address = sql_bytes_address(bytes) + start
@@ -67,34 +67,34 @@ fn sql_wal_put_text(bytes: Bytes, text: SqlText) -> Result[void, SqlErr] {
 }
 
 fn sql_wal_encode(bytes: Bytes, snapshot: SqlSnapshot) -> Result[void, SqlErr] {
-    try sql_wal_put(bytes, builtin.lossy_to[u64](snapshot.tables.len()), 8)
+    sql_wal_put(bytes, builtin.lossy_to[u64](snapshot.tables.len()), 8)?
     let mut t = 0
     while t < snapshot.tables.len() {
         let table = snapshot.tables[t]
-        try sql_wal_put_text(bytes, table.name)
-        try sql_wal_put(bytes, builtin.lossy_to[u64](table.columns.len()), 8)
-        try sql_wal_put(bytes, builtin.lossy_to[u64](table.cells.len() / table.columns.len()), 8)
+        sql_wal_put_text(bytes, table.name)?
+        sql_wal_put(bytes, builtin.lossy_to[u64](table.columns.len()), 8)?
+        sql_wal_put(bytes, builtin.lossy_to[u64](table.cells.len() / table.columns.len()), 8)?
         let mut c = 0
         while c < table.columns.len() {
             let column = table.columns[c]
-            try sql_wal_put_text(bytes, column.name)
+            sql_wal_put_text(bytes, column.name)?
             let tag: u64 = match column.column_type {
                 SqlColumnType.Int => 2,
                 SqlColumnType.Text => 3,
                 SqlColumnType.Bool => 4,
             }
-            try sql_wal_put(bytes, tag, 1)
+            sql_wal_put(bytes, tag, 1)?
             c += 1
         }
         c = 0
         while c < table.cells.len() {
             let cell = table.cells[c]
-            try sql_wal_put(bytes, if cell.is_null() { 0 } else { 1 }, 1)
+            sql_wal_put(bytes, if cell.is_null() { 0 } else { 1 }, 1)?
             match cell {
                 SqlValue.Null => {},
-                SqlValue.Int(number) => try sql_wal_put(bytes, builtin.bitcast[u64](number), 8),
-                SqlValue.Text(text) => try sql_wal_put_text(bytes, text),
-                SqlValue.Bool(flag) => try sql_wal_put(bytes, if flag { 1 } else { 0 }, 1),
+                SqlValue.Int(number) => sql_wal_put(bytes, builtin.bitcast[u64](number), 8)?,
+                SqlValue.Text(text) => sql_wal_put_text(bytes, text)?,
+                SqlValue.Bool(flag) => sql_wal_put(bytes, if flag { 1 } else { 0 }, 1)?,
             }
             c += 1
         }
@@ -120,16 +120,16 @@ impl SqlWalInput {
     }
 
     fn number(mut self, width: i64) -> Result[u64, SqlErr] {
-        let address = try self.take(builtin.lossy_to[u64](width))
+        let address = self.take(builtin.lossy_to[u64](width))?
         return Ok(sql_wal_number(address, width))
     }
 
     fn text(mut self, identifier: bool) -> Result[SqlText, SqlErr] {
-        let size = try self.number(8)
-        let address = try self.take(size)
+        let size = self.number(8)?
+        let address = self.take(size)?
         let length = builtin.lossy_to[i64](size)
         if identifier && length == 0 { return Err(sql_error("invalid WAL identifier")) }
-        let text = try SqlText.allocate(length)
+        let text = SqlText.allocate(length)?
         let mut i = 0
         while i < length {
             let byte = unsafe { ptr_load[u8](address, i) }
@@ -144,14 +144,14 @@ impl SqlWalInput {
     }
 
     fn cell(mut self, column: SqlColumnType) -> Result[SqlValue, SqlErr] {
-        let marker = try self.number(1)
+        let marker = self.number(1)?
         if marker == 0 { return Ok(SqlValue.Null) }
         if marker != 1 { return Err(sql_error("invalid WAL value")) }
         return match column {
-            SqlColumnType.Int => Ok(SqlValue.Int(builtin.bitcast[i64](try self.number(8)))),
-            SqlColumnType.Text => Ok(SqlValue.Text(try self.text(false))),
+            SqlColumnType.Int => Ok(SqlValue.Int(builtin.bitcast[i64](self.number(8)?))),
+            SqlColumnType.Text => Ok(SqlValue.Text(self.text(false)?)),
             SqlColumnType.Bool => {
-                let value = try self.number(1)
+                let value = self.number(1)?
                 if value > 1 { return Err(sql_error("invalid WAL boolean")) }
                 Ok(SqlValue.Bool(value == 1))
             },
@@ -161,20 +161,20 @@ impl SqlWalInput {
     fn table(mut self, name: SqlText) -> Result[SqlTable, SqlErr] {
         // Keep ownership of the name until the table constructor takes it.
         defer name.release()
-        let width = try self.number(8)
-        let height = try self.number(8)
+        let width = self.number(8)?
+        let height = self.number(8)?
         let left = builtin.lossy_to[u64](self.left())
         if width == 0 || width > left / 10 || height > left / width {
             return Err(sql_error("invalid WAL table dimensions"))
         }
         let count = builtin.lossy_to[i64](width * height)
         let columns = builtin.lossy_to[i64](width)
-        let result = try SqlTable.create(name.retain(), columns, 0)
+        let result = SqlTable.create(name.retain(), columns, 0)?
         let mut keep = false
         defer { if !keep { result.destroy() } }
         let mut c = 0
         while c < columns {
-            let column_name = try self.text(true)
+            let column_name = self.text(true)?
             let tag = self.number(1) catch error {
                 column_name.release()
                 return Err(error)
@@ -189,10 +189,10 @@ impl SqlWalInput {
             c += 1
         }
         if count > self.left() { return Err(sql_error("invalid WAL row count")) }
-        try sql_reserve(result.cells, count)
+        sql_reserve(result.cells, count)?
         c = 0
         while c < count {
-            result.cells.push(try self.cell(result.columns[c % columns].column_type))
+            result.cells.push(self.cell(result.columns[c % columns].column_type)?)
             c += 1
         }
         keep = true
@@ -202,16 +202,16 @@ impl SqlWalInput {
 
 fn sql_wal_decode(bytes: Bytes) -> Result[SqlSnapshot, SqlErr] {
     let mut input = SqlWalInput { address: sql_bytes_address(bytes), length: bytes.len(), pos: 0 }
-    let count = try input.number(8)
+    let count = input.number(8)?
     if count > builtin.lossy_to[u64](input.left() / 35) { return Err(sql_error("invalid WAL table count")) }
     let tables = builtin.lossy_to[i64](count)
-    let snapshot = try SqlSnapshot.create(tables)
+    let snapshot = SqlSnapshot.create(tables)?
     let mut keep = false
     defer { if !keep { snapshot.destroy() } }
     let mut i = 0
     while i < tables {
-        let name = try input.text(true)
-        snapshot.tables.push(try input.table(name))
+        let name = input.text(true)?
+        snapshot.tables.push(input.table(name)?)
         i += 1
     }
     if input.left() != 0 { return Err(sql_error("unexpected bytes in WAL snapshot")) }
@@ -232,11 +232,11 @@ struct SqlRecovery {
 
 fn sql_wal_replay(file: SqlFile, size: i64) -> Result[SqlRecovery, SqlErr] {
     if sql_file_seek(file, 0, 0) != 0 { return Err(sql_error("cannot seek WAL file")) }
-    let header = try sql_bytes(SQL_WAL_HEADER)
+    let header = sql_bytes(SQL_WAL_HEADER)?
     defer header.drop()
-    let footer = try sql_bytes(SQL_WAL_FOOTER)
+    let footer = sql_bytes(SQL_WAL_FOOTER)?
     defer footer.drop()
-    let payload = try sql_bytes(0)
+    let payload = sql_bytes(0)?
     defer payload.drop()
     header.set_len(12)
     let h = sql_bytes_address(header)
@@ -267,7 +267,7 @@ fn sql_wal_replay(file: SqlFile, size: i64) -> Result[SqlRecovery, SqlErr] {
         }
         end += SQL_WAL_OVERHEAD + n
     }
-    let snapshot = if payload.len() == 0 { try SqlSnapshot.create(0) } else { try sql_wal_decode(payload) }
+    let snapshot = if payload.len() == 0 { SqlSnapshot.create(0)? } else { sql_wal_decode(payload)? }
     if end != size && (!sql_file_truncate(file, end) || !sql_file_sync(file)) {
         snapshot.destroy()
         return Err(sql_error("cannot discard incomplete WAL tail"))
@@ -276,7 +276,7 @@ fn sql_wal_replay(file: SqlFile, size: i64) -> Result[SqlRecovery, SqlErr] {
 }
 
 fn sql_wal_open(path: String) -> Result[SqlRecovery, SqlErr] {
-    let opened = try sql_file_open(path)
+    let opened = sql_file_open(path)?
     let recovery = sql_wal_replay(opened.file, opened.size) catch error {
         sql_file_close(opened.file)
         return Err(error)
@@ -286,22 +286,22 @@ fn sql_wal_open(path: String) -> Result[SqlRecovery, SqlErr] {
 
 impl SqlJournal {
     fn append(mut self, snapshot: SqlSnapshot) -> Result[void, SqlErr] {
-        let payload = try sql_bytes(0)
+        let payload = sql_bytes(0)?
         defer payload.drop()
-        try sql_wal_encode(payload, snapshot)
+        sql_wal_encode(payload, snapshot)?
         let length = payload.len()
         let Some(frame_size) = length.checked_add(SQL_WAL_OVERHEAD) else { return Err(sql_error("WAL file is too large")) }
         let Some(end) = self.end.checked_add(frame_size) else { return Err(sql_error("WAL file is too large")) }
 
-        let header = try sql_bytes(SQL_WAL_HEADER)
+        let header = sql_bytes(SQL_WAL_HEADER)?
         defer header.drop()
-        try sql_wal_put(header, SQL_WAL_MAGIC, 4)
-        try sql_wal_put(header, builtin.lossy_to[u64](length), 8)
-        try sql_wal_put(header, sql_wal_checksum(header), 4)
-        let footer = try sql_bytes(SQL_WAL_FOOTER)
+        sql_wal_put(header, SQL_WAL_MAGIC, 4)?
+        sql_wal_put(header, builtin.lossy_to[u64](length), 8)?
+        sql_wal_put(header, sql_wal_checksum(header), 4)?
+        let footer = sql_bytes(SQL_WAL_FOOTER)?
         defer footer.drop()
-        try sql_wal_put(footer, sql_wal_checksum(payload), 4)
-        try sql_wal_put(footer, SQL_WAL_COMMITTED, 4)
+        sql_wal_put(footer, sql_wal_checksum(payload), 4)?
+        sql_wal_put(footer, SQL_WAL_COMMITTED, 4)?
 
         // Sync the snapshot before writing its commit marker. Recovery can
         // then truncate a short final frame without discarding a prior commit.

@@ -23,6 +23,8 @@ import driver_cli
 import driver_stdio
 import driver_sysroot
 import host_platform
+import kova_hir_borrow
+import kova_hir_model
 import kova_query_cache
 import kova_query_dag
 import kova_query_graph
@@ -74,6 +76,7 @@ struct QbuildDiscoveredPkg { pkg_name: String, file_ids: DomainVec[u32], imports
 struct QbuildGraphInfo {
     entry_file: String, entry_pkg_id: u32, project_root: String,
     topo_order: DomainVec[u32], user_pkg_ids: DomainVec[u32],
+    has_allow_unsafe: bool, allow_unsafe_ffi: bool, allow_unsafe_mem: bool,
 }
 
 impl QbuildGraphInfo {
@@ -256,7 +259,7 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
             match emitted {
                 Ok(obj) => {
                     defer obj.drop()
-                    try qbuild_write_file_bytes(out_obj_path, obj)
+                    qbuild_write_file_bytes(out_obj_path, obj)?
                     if direct_trace {
                         let tot_us = (unsafe { keel_monotonic_now_ns() } - t_dir0) / 1000
                         let _ = stage1_stderr("kova cgu emit pkg=" + pkg_name + " backend=" + tag + " total_us=" + i64_text(tot_us) + "\n")
@@ -282,17 +285,17 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
         export_only: cfg.export_only, release_symbols: cfg.release_symbols,
         direct_backend: cfg.direct_backend,
     }
-    let cgu = try lil_cgu_open(backend_opts, true, storage)
+    let cgu = lil_cgu_open(backend_opts, true, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let mut lowering = lil_lower_options(backend_opts, cgu.target, is_entry && defines_vtables)
     lowering.package_object = !is_entry
     let t_low0 = unsafe { keel_monotonic_now_ns() }
-    let need_opt = try lil_cgu_lower_pir_raw(
+    let need_opt = lil_cgu_lower_pir_raw(
         cgu, lil_bytes_addr(blob), blob.len(), lowering, backend_opts,
         cfg.shared, legacy_spawn, defines_vtables, shard_fns,
-    )
+    )?
     let t_opt0 = unsafe { keel_monotonic_now_ns() }
-    if need_opt { try lil_cgu_optimize(cgu, backend_opts.opt_level, backend_opts.sanitizer) }
+    if need_opt { lil_cgu_optimize(cgu, backend_opts.opt_level, backend_opts.sanitizer)? }
     let t_obj0 = unsafe { keel_monotonic_now_ns() }
     let res = lil_emit_loaded_object(cgu, backend_opts, out_obj_path, storage)
     let t_end = unsafe { keel_monotonic_now_ns() }
@@ -372,11 +375,11 @@ fn qbuild_resolve_cgu_options(cfg: QbuildBackendConfig, defined_fns: i64) -> (Cb
 
 fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, digest: String,
                            cbpir_bytes: DomainBytes, is_entry_pkg: bool) -> Result[(DomainVec[CguObjectHandle], i64, i64), String] {
-    let hdr = try cbpir_validate_blob(cbpir_bytes)
+    let hdr = cbpir_validate_blob(cbpir_bytes)?
     let is_entry = is_entry_pkg || hdr.entry_fn_id != CBPIR_NONE
 
     let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, qbuild_defined_fn_count(cbpir_bytes))
-    let shards = try cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)
+    let shards = cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)?
     defer cbpir_destroy_cgu_shards(shards)
 
     let handles = DomainVec[CguObjectHandle].with_capacity(shards.len())
@@ -500,7 +503,7 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
 
 fn qbuild_register_file_from_disk(db: QueryDb, path: String) -> Result[(u32, String), String] {
     if let Some(existing_fid) = db.file_by_path.get(path) {
-        let _changed = try db.refresh_file_from_disk(existing_fid)
+        let _changed = db.refresh_file_from_disk(existing_fid)?
         return Ok((existing_fid, db.files.index_get(qdb_i64(existing_fid)).content))
     }
     let st = query_stat_file(path)
@@ -590,7 +593,7 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     while q_head < queue.len() {
         let cur_path = queue.index_get(q_head)
         q_head += 1
-        let (fid, content) = try qbuild_register_file_from_disk(db, cur_path)
+        let (fid, content) = qbuild_register_file_from_disk(db, cur_path)?
         let hdr = scan_package_imports(content)
         let pname = copy_string(if !str_eq(hdr.pkg_name, "") { hdr.pkg_name } else { cur_path })
         if q_head == 1 { entry_pkg_name = pname }
@@ -722,6 +725,9 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
     return Ok(QbuildGraphInfo {
         entry_file: entry_abs, entry_pkg_id: entry_pid, project_root: copy_string(roots.project_root),
         topo_order: topo, user_pkg_ids: user_pkg_ids,
+        has_allow_unsafe: roots.has_allow_unsafe,
+        allow_unsafe_ffi: roots.allow_unsafe_ffi,
+        allow_unsafe_mem: roots.allow_unsafe_mem,
     })
 }
 
@@ -729,14 +735,14 @@ fn qbuild_discover_graph(db: QueryDb, input: String, compiler_exe: String) -> Re
 
 fn qbuild_cstr_table(items: DomainVec[String], allow_empty: bool,
                      storage: DomainVec[DomainBytes]) -> Result[DomainBytes, String] {
-    let table = try lil_bytes((if items.len() == 0 { 1 } else { items.len() }) * sizeof[usize]())
+    let table = lil_bytes((if items.len() == 0 { 1 } else { items.len() }) * sizeof[usize]())?
     storage.push(table)
     let address = lil_bytes_addr(table)
     let mut i: i64 = 0
     while i < items.len() {
         let item = items.index_get(i)
         if !allow_empty && str_eq(item, "") { return Err("empty JIT bridge argument") }
-        let pointer = try lil_cstring(item, storage, false)
+        let pointer = lil_cstring(item, storage, false)?
         unsafe { ptr_store[usize](address, i, builtin.addr(pointer)) }
         i += 1
     }
@@ -1236,7 +1242,7 @@ fn qbuild_link_native(objects: DomainVec[String], output: String, kind: u32,
     }
     let storage = DomainVec[DomainBytes].new()
     defer lil_free_storage(storage)
-    let cgu = try lil_cgu_open(backend_opts, true, storage)
+    let cgu = lil_cgu_open(backend_opts, true, storage)?
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
     let backend = lil_backend_create(roots, LilHooks {})
     defer lil_backend_destroy(backend)
@@ -1397,7 +1403,7 @@ fn qbuild_emit_and_publish_task(cfg: QbuildBackendConfig, task: QbuildShardTask)
         }
     }
     let fallback_path = host_path_join(cfg.fallback_obj_dir, task.key + ".o")
-    try qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path)
+    qbuild_emit_one_shard_object(cfg, task.pkg_name, task.blob, task.is_entry, task.defines_vtables, shard_fns, fallback_path)?
     return Ok(fallback_path)
 }
 
@@ -1614,7 +1620,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
         let lazy_loaded = ae.cbpir_bytes.len() == 0
         let blob = if lazy_loaded {
-            try qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)
+            qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)?
         } else {
             ae.cbpir_bytes
         }
@@ -1632,7 +1638,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     }
 
     let t_reach0 = unsafe { keel_monotonic_now_ns() }
-    let reach = try cbpir_compute_whole_program_reachability(blobs, is_entries, is_test_cmd)
+    let reach = cbpir_compute_whole_program_reachability(blobs, is_entries, is_test_cmd)?
     defer reach.destroy()
     let reach_us = (unsafe { keel_monotonic_now_ns() } - t_reach0) / 1000
     if unsafe { keel_env_get("KOVA_CGU_TIMINGS") } == "1" {
@@ -1672,7 +1678,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
         let reach_def = reach.pkg_reachable_defined.index_get(pi)
         let is_pruned = reach_def < total_def
         let (cgu_opts, eff_max_cgus) = qbuild_resolve_cgu_options(cfg, reach_def)
-        let shards = try cbpir_partition_cgus_filtered(pkg.blob, eff_max_cgus, cgu_opts, allowed)
+        let shards = cbpir_partition_cgus_filtered(pkg.blob, eff_max_cgus, cgu_opts, allowed)?
         let shard_count = shards.len()
         let mut si: i64 = 0
         while si < shard_count {
@@ -1717,7 +1723,7 @@ fn qbuild_collect_pruned_objects(db: QueryDb, graph: QbuildGraphInfo, cfg: Qbuil
     if miss_tasks.len() > 1 {
         qbuild_sort_shard_tasks_lpt(mut miss_tasks)
     }
-    try qbuild_exec_shard_tasks_parallel(cfg, miss_tasks, mut all_paths)
+    qbuild_exec_shard_tasks_parallel(cfg, miss_tasks, mut all_paths)?
 
     let mut oi: i64 = 0
     while oi < all_paths.len() {
@@ -1774,7 +1780,7 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             if pkg_rep.was_green { extra_hits += ae.cgu_handles.len() }
         } else {
             let lower_res = qbuild_lower_pkg_to_cas(cfg, rec.pkg_name, digest, blob, is_entry)
-            let (fresh_handles, h, m) = try lower_res
+            let (fresh_handles, h, m) = lower_res?
             extra_hits += h; extra_misses += m
             let mut ci: i64 = 0
             while ci < fresh_handles.len() { out_objects.push(fresh_handles.index_get(ci).object_path); ci += 1 }
@@ -1968,6 +1974,31 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         let mut di: i64 = 0
         while di < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(di) + "\n"); di += 1 }
         return 1
+    }
+    if graph.has_allow_unsafe {
+        let mut policy_errors: i64 = 0
+        let mut ui: i64 = 0
+        while ui < graph.user_pkg_ids.len() {
+            let pid = graph.user_pkg_ids.index_get(ui)
+            ui += 1
+            if qbuild_is_sysroot_pkg(db, pid) { continue }
+            let rec = db.pkgs.index_get(qdb_i64(pid))
+            if starts_with(rec.pkg_name, "std.") || starts_with(rec.pkg_name, "rt.") ||
+                starts_with(rec.pkg_name, "core.") || starts_with(rec.pkg_name, "x.") { continue }
+            let he = db.pkg_hirs.index_get(qdb_i64(pid))
+            if !he.has_hir { continue }
+            let before_count = he.hir.diags.items.len()
+            hir_validate_unsafe_policy(he.hir, true, graph.allow_unsafe_ffi, graph.allow_unsafe_mem)
+            let mut di: i64 = before_count
+            while di < he.hir.diags.items.len() {
+                let d = he.hir.diags.items.index_get(di)
+                let sev = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
+                let _ = stage1_stderr(sev + "[" + d.code + "]: " + d.msg + "\n")
+                if d.severity == HIR_DIAG_ERROR { policy_errors += 1 }
+                di += 1
+            }
+        }
+        if policy_errors > 0 { return 1 }
     }
     if need_artifacts && !str_eq(qdb_cache_dir, "") && rep.recomputed_pkgs > 0 {
         let mut fi: i64 = 0

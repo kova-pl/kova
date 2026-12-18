@@ -1,0 +1,560 @@
+//! M25-A Top-Down Lifecycle Manager: `PinnedBuffer[T]` (64-byte aligned contiguous POD buffer)
+//! + zero-copy `FfiSpan[T]` / `FfiSpanMut[T]` views for FFI, SIMD, GPU vertex/pixel/command data.
+
+package std.mem
+
+import std.mem.{AnyBitPattern, BitwiseCopy, __alloc_state, __free_state}
+import std.mem.buffer.{buffer_copy, buffer_slice}
+
+@no_suspend
+extern "C" fn memset(address: i64, byte: i32, bytes: i64) -> i64
+
+pub const PINNED_DEFAULT_ALIGN: i64 = 64
+const PINNED_MAX_ALIGN: i64 = 4096
+
+pub enum BufError {
+    BudgetExceeded,
+    OutOfBounds,
+    OutOfMemory,
+    InvalidAlignment,
+}
+
+pub type BufErr = BufError
+
+/// Zero-copy read-only FFI/GPU/SIMD span view over contiguous aligned elements.
+@derive(BitwiseCopy)
+pub struct FfiSpan[T] {
+    pub ptr: *const T,
+    pub len: usize,
+    pub byte_len: usize,
+}
+
+/// Zero-copy mutable FFI/GPU/SIMD span view over contiguous aligned elements.
+@derive(BitwiseCopy)
+pub struct FfiSpanMut[T] {
+    pub ptr: *mut T,
+    pub len: usize,
+    pub byte_len: usize,
+}
+
+pub type FfiMutSpan[T] = FfiSpanMut[T]
+
+impl[T] FfiSpan[T] {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn ptr_addr(self) -> usize {
+        return unsafe { builtin.addr(self.ptr) }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.len == 0
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_aligned_64(self) -> bool {
+        return (self.ptr_addr() & 63) == 0
+    }
+}
+
+impl[T] FfiSpanMut[T] {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn ptr_addr(self) -> usize {
+        return unsafe { builtin.addr(self.ptr) }
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.len == 0
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_aligned_64(self) -> bool {
+        return (self.ptr_addr() & 63) == 0
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn pinned_is_valid_align(align: i64) -> bool {
+    return align > 0 && align <= PINNED_MAX_ALIGN && (align & (align - 1)) == 0
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn pinned_effective_align[T](requested: i64) -> i64 {
+    let elem = alignof[T]()
+    return if requested >= elem { requested } else { elem }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn pinned_elem_stride[T]() -> i64 {
+    let raw = sizeof[T]()
+    let size = if raw > 0 { raw } else { 1 }
+    let a = alignof[T]()
+    let align = if a > 0 { a } else { 1 }
+    return ((size + align - 1) / align) * align
+}
+
+/// 64-byte aligned contiguous buffer for POD / FFI / SIMD / GPU buffers.
+/// Grows via single `memcpy` and frees its aligned backing deterministically on `Drop`.
+@unique
+pub struct PinnedBuffer[T] {
+    raw_addr: i64,
+    data_addr: i64,
+    len: i64,
+    cap: i64,
+    max_cap: i64,
+    align: i64,
+}
+
+impl[T] PinnedBuffer[T] {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.len
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_empty(self) -> bool {
+        return self.len == 0
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn capacity(self) -> i64 {
+        return self.cap
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn max_capacity(self) -> i64 {
+        return self.max_cap
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn alignment(self) -> i64 {
+        return self.align
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn byte_len(self) -> i64 {
+        return self.len * pinned_elem_stride[T]()
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn ptr_addr(self) -> usize {
+        return builtin.lossy_to[usize](self.data_addr)
+    }
+
+    /// Reset length to 0 in O(1) while retaining the 64-byte aligned backing allocation.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn clear(mut self) -> void {
+        self.len = 0
+    }
+
+    /// Borrow a read-only native slice view over the initialized prefix.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn as_slice(self) -> []T {
+        let [..items] = buffer_slice[T](self.data_addr, self.len)
+        return items
+    }
+
+    /// Borrow a mutable native slice view over the initialized prefix.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn as_mut_slice(mut self) -> []mut T {
+        return buffer_slice[T](self.data_addr, self.len)
+    }
+
+    /// Zero-copy read-only FFI view (`ptr`, `len`, `byte_len`).
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn as_ffi_span(self) -> FfiSpan[T] {
+        let base = if self.len == 0 { 0 } else { self.data_addr }
+        return FfiSpan[T] {
+            ptr: unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](base)) },
+            len: builtin.lossy_to[usize](self.len),
+            byte_len: builtin.lossy_to[usize](self.byte_len()),
+        }
+    }
+
+    /// Zero-copy mutable FFI view (`ptr`, `len`, `byte_len`).
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn as_ffi_span_mut(mut self) -> FfiSpanMut[T] {
+        let base = if self.len == 0 { 0 } else { self.data_addr }
+        return FfiSpanMut[T] {
+            ptr: unsafe { ptr.from_addr[*mut T](builtin.lossy_to[usize](base)) },
+            len: builtin.lossy_to[usize](self.len),
+            byte_len: builtin.lossy_to[usize](self.byte_len()),
+        }
+    }
+
+    /// Spec alias for `as_ffi_span_mut`.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn as_ffi_mut_span(mut self) -> FfiSpanMut[T] {
+        return self.as_ffi_span_mut()
+    }
+}
+
+impl[T: BitwiseCopy] PinnedBuffer[T] {
+    /// Create an empty, unbounded 64-byte aligned `PinnedBuffer[T]`.
+    @no_alloc
+    @no_suspend
+    pub fn new() -> PinnedBuffer[T] {
+        return PinnedBuffer[T] {
+            raw_addr: 0,
+            data_addr: 0,
+            len: 0,
+            cap: 0,
+            max_cap: 0,
+            align: pinned_effective_align[T](PINNED_DEFAULT_ALIGN),
+        }
+    }
+
+    /// Create an unbounded 64-byte aligned `PinnedBuffer[T]` with pre-allocated `cap` elements.
+    @no_suspend
+    pub fn with_capacity(cap: i64) -> PinnedBuffer[T] {
+        assert_msg(cap >= 0, "PinnedBuffer capacity must be non-negative")
+        let mut buf = PinnedBuffer[T].new()
+        if cap > 0 {
+            buf.grow_to(cap) catch {
+                assert_msg(false, "PinnedBuffer allocation failed")
+            }
+        }
+        return buf
+    }
+
+    /// Create a strictly bounded 64-byte aligned `PinnedBuffer[T]`.
+    @no_suspend
+    pub fn bounded(initial_cap: i64, max_cap: i64) -> Result[PinnedBuffer[T], BufError] {
+        return PinnedBuffer[T].aligned(PINNED_DEFAULT_ALIGN, initial_cap, max_cap)
+    }
+
+    /// Create a bounded `PinnedBuffer[T]` with custom power-of-two alignment (`<= 4096`).
+    @no_suspend
+    pub fn aligned(align: i64, initial_cap: i64, max_cap: i64) -> Result[PinnedBuffer[T], BufError] {
+        if !pinned_is_valid_align(align) || align < alignof[T]() {
+            return Err(BufError.InvalidAlignment)
+        }
+        if initial_cap < 0 || max_cap < 0 || (max_cap > 0 && initial_cap > max_cap) {
+            return Err(BufError.BudgetExceeded)
+        }
+        let mut buf = PinnedBuffer[T] {
+            raw_addr: 0,
+            data_addr: 0,
+            len: 0,
+            cap: 0,
+            max_cap: max_cap,
+            align: align,
+        }
+        if initial_cap > 0 {
+            buf.grow_to(initial_cap)?
+        }
+        return Ok(buf)
+    }
+
+    @no_suspend
+    fn grow_to(mut self, target: i64) -> Result[void, BufError] {
+        if target <= self.cap {
+            return Ok(void)
+        }
+        if self.max_cap > 0 && target > self.max_cap {
+            return Err(BufError.BudgetExceeded)
+        }
+        let mut next = if self.cap == 0 { 8 } else { self.cap * 2 }
+        if next < target {
+            next = target
+        }
+        if self.max_cap > 0 && next > self.max_cap {
+            next = self.max_cap
+        }
+        let stride = pinned_elem_stride[T]()
+        let Some(payload_bytes) = next.checked_mul(stride) else {
+            return Err(BufError.OutOfMemory)
+        }
+        let Some(alloc_bytes) = payload_bytes.checked_add(self.align) else {
+            return Err(BufError.OutOfMemory)
+        }
+        let new_raw = __alloc_state(alloc_bytes)
+        if new_raw == 0 {
+            return Err(BufError.OutOfMemory)
+        }
+        let new_data = (new_raw + self.align - 1) & (-self.align)
+        if self.len > 0 {
+            buffer_copy(new_data, self.data_addr, self.len * stride)
+        }
+        if self.raw_addr != 0 {
+            __free_state(self.raw_addr)
+        }
+        self.raw_addr = new_raw
+        self.data_addr = new_data
+        self.cap = next
+        return Ok(void)
+    }
+
+    /// Ensure capacity for at least `additional` more elements without reallocation.
+    @no_suspend
+    pub fn try_reserve(mut self, additional: i64) -> Result[void, BufError] {
+        if additional < 0 {
+            return Err(BufError.OutOfBounds)
+        }
+        let Some(target) = self.len.checked_add(additional) else {
+            return Err(BufError.OutOfMemory)
+        }
+        return self.grow_to(target)
+    }
+
+    /// Reserve capacity for at least `additional` more elements (traps on budget/OOM failure).
+    @no_suspend
+    pub fn reserve(mut self, additional: i64) -> void {
+        self.try_reserve(additional) catch {
+            assert_msg(false, "PinnedBuffer.reserve failed")
+        }
+    }
+
+    /// Fallible append of a POD value.
+    @inline(always)
+    @no_suspend
+    pub fn try_push(mut self, val: T) -> Result[void, BufError] {
+        if self.len >= self.cap {
+            self.grow_to(self.len + 1)?
+        }
+        unsafe { ptr_store[T](self.data_addr, self.len, val) }
+        self.len += 1
+        return Ok(void)
+    }
+
+    /// Append a POD value (traps on budget/OOM failure).
+    @inline(always)
+    @no_suspend
+    pub fn push(mut self, val: T) -> void {
+        self.try_push(val) catch {
+            assert_msg(false, "PinnedBuffer.push failed")
+        }
+    }
+
+    /// Bulk-append elements from a slice using a single `memcpy`.
+    @no_suspend
+    pub fn extend_from_slice(mut self, items: []T) -> Result[void, BufError] {
+        let count = items.len()
+        if count <= 0 {
+            return Ok(void)
+        }
+        self.try_reserve(count)?
+        let stride = pinned_elem_stride[T]()
+        let dst = self.data_addr + self.len * stride
+        let src = unsafe { builtin.lossy_to[i64](builtin.addr(items.as_ptr())) }
+        buffer_copy(dst, src, count * stride)
+        self.len += count
+        return Ok(void)
+    }
+
+    /// Read element at `idx`, returning `None` if out of bounds.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn get(self, idx: i64) -> Option[T] {
+        if idx < 0 || idx >= self.len {
+            return None
+        }
+        return Some(unsafe { ptr_load[T](self.data_addr, idx) })
+    }
+
+    /// Read element at `idx`, returning `Err(BufError.OutOfBounds)` if out of bounds.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn try_get(self, idx: i64) -> Result[T, BufError] {
+        if idx < 0 || idx >= self.len {
+            return Err(BufError.OutOfBounds)
+        }
+        return Ok(unsafe { ptr_load[T](self.data_addr, idx) })
+    }
+
+    /// Overwrite element at `idx`, returning `Err(BufError.OutOfBounds)` if out of bounds.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn set(mut self, idx: i64, val: T) -> Result[void, BufError] {
+        if idx < 0 || idx >= self.len {
+            return Err(BufError.OutOfBounds)
+        }
+        unsafe { ptr_store[T](self.data_addr, idx, val) }
+        return Ok(void)
+    }
+
+    /// Resize the buffer to `new_len`, filling newly grown elements with `fill`.
+    @no_suspend
+    pub fn resize(mut self, new_len: i64, fill: T) -> Result[void, BufError] {
+        if new_len < 0 {
+            return Err(BufError.OutOfBounds)
+        }
+        if new_len <= self.len {
+            self.len = new_len
+            return Ok(void)
+        }
+        self.grow_to(new_len)?
+        let mut i = self.len
+        while i < new_len {
+            unsafe { ptr_store[T](self.data_addr, i, fill) }
+            i += 1
+        }
+        self.len = new_len
+        return Ok(void)
+    }
+}
+
+impl[T: AnyBitPattern] PinnedBuffer[T] {
+    /// Fallible creation of a 64-byte aligned zero-initialized buffer of `count` elements.
+    @no_suspend
+    pub fn try_zeroed(count: i64, max_cap: i64) -> Result[PinnedBuffer[T], BufError] {
+        if count < 0 || max_cap < 0 || (max_cap > 0 && count > max_cap) {
+            return Err(BufError.BudgetExceeded)
+        }
+        let mut buf = PinnedBuffer[T] {
+            raw_addr: 0,
+            data_addr: 0,
+            len: 0,
+            cap: 0,
+            max_cap: max_cap,
+            align: pinned_effective_align[T](PINNED_DEFAULT_ALIGN),
+        }
+        if count > 0 {
+            let stride = pinned_elem_stride[T]()
+            let Some(payload_bytes) = count.checked_mul(stride) else {
+                return Err(BufError.OutOfMemory)
+            }
+            let Some(alloc_bytes) = payload_bytes.checked_add(buf.align) else {
+                return Err(BufError.OutOfMemory)
+            }
+            let raw = __alloc_state(alloc_bytes)
+            if raw == 0 {
+                return Err(BufError.OutOfMemory)
+            }
+            let data = (raw + buf.align - 1) & (-buf.align)
+            let _ = unsafe { memset(data, 0, payload_bytes) }
+            buf.raw_addr = raw
+            buf.data_addr = data
+            buf.cap = count
+            buf.len = count
+        }
+        return Ok(buf)
+    }
+
+    /// Create a 64-byte aligned zero-initialized buffer of `count` elements (single `memset`).
+    @no_suspend
+    pub fn zeroed(count: i64) -> PinnedBuffer[T] {
+        return PinnedBuffer[T].try_zeroed(count, 0) catch {
+            assert_msg(false, "PinnedBuffer.zeroed allocation failed")
+            PinnedBuffer[T] {
+                raw_addr: 0,
+                data_addr: 0,
+                len: 0,
+                cap: 0,
+                max_cap: 0,
+                align: PINNED_DEFAULT_ALIGN,
+            }
+        }
+    }
+
+    /// Zero-fill all initialized bytes in place with a single `memset`.
+    @no_suspend
+    pub fn zero_fill(mut self) -> void {
+        if self.len > 0 {
+            let _ = unsafe { memset(self.data_addr, 0, self.byte_len()) }
+        }
+    }
+
+    /// Resize the buffer to `new_len`, zeroing newly added elements with a single `memset`.
+    @no_suspend
+    pub fn resize_zeroed(mut self, new_len: i64) -> Result[void, BufError] {
+        if new_len < 0 {
+            return Err(BufError.OutOfBounds)
+        }
+        if new_len <= self.len {
+            self.len = new_len
+            return Ok(void)
+        }
+        let old_len = self.len
+        let stride = pinned_elem_stride[T]()
+        if new_len > self.cap {
+            if self.max_cap > 0 && new_len > self.max_cap {
+                return Err(BufError.BudgetExceeded)
+            }
+            let mut next = if self.cap == 0 { 8 } else { self.cap * 2 }
+            if next < new_len { next = new_len }
+            if self.max_cap > 0 && next > self.max_cap { next = self.max_cap }
+            let Some(payload_bytes) = next.checked_mul(stride) else { return Err(BufError.OutOfMemory) }
+            let Some(alloc_bytes) = payload_bytes.checked_add(self.align) else { return Err(BufError.OutOfMemory) }
+            let new_raw = __alloc_state(alloc_bytes)
+            if new_raw == 0 { return Err(BufError.OutOfMemory) }
+            let new_data = (new_raw + self.align - 1) & (-self.align)
+            if old_len > 0 {
+                buffer_copy(new_data, self.data_addr, old_len * stride)
+            }
+            if self.raw_addr != 0 {
+                __free_state(self.raw_addr)
+            }
+            self.raw_addr = new_raw
+            self.data_addr = new_data
+            self.cap = next
+        }
+        let delta_bytes = (new_len - old_len) * stride
+        let _ = unsafe { memset(self.data_addr + old_len * stride, 0, delta_bytes) }
+        self.len = new_len
+        return Ok(void)
+    }
+}
+
+impl[T] Drop for PinnedBuffer[T] {
+    fn drop(move self) -> void {
+        let PinnedBuffer {
+            raw_addr: raw_addr,
+            data_addr: _data,
+            len: _len,
+            cap: _cap,
+            max_cap: _max_cap,
+            align: _align,
+        } = move self
+        if raw_addr != 0 {
+            __free_state(raw_addr)
+        }
+    }
+}

@@ -28,16 +28,16 @@ const FRAME_KIR: String = "KIR 2\nEXT keel_coro_yield void\n; @file 0 \"ui.kova\
 fn detached(kir: String) -> Result[PirModule, PirError] {
     let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
-    let pir = try lkp_to_pir(parsed, "unit.kova")
+    let pir = lkp_to_pir(parsed, "unit.kova")?
     assert(pir.is_publishable())
-    try pir_verify_relations(pir)
+    pir_verify_relations(pir)?
     return Ok(pir)
 }
 
 // The physical validator must accept every mutation. This distinguishes
 // lost semantic edges from bad offsets or truncated records.
 fn rejected(pir: PirModule) -> Result[void, PirError] {
-    try pir_validate(pir.read_pools())
+    pir_validate(pir.read_pools())?
     assert(pir_verify_relations(pir).is_err())
     let contracts = DomainVec[PirEffectContract].new()
     defer contracts.drop()
@@ -53,14 +53,14 @@ fn find_call(pools: PirPools, name: String, first: i64) -> Result[i64, PirError]
         if row.opcode != PIR_CALL { continue }
         let id = pools.extra_u32_pool.index_get(builtin.to[i64](row.op0))
         if pools.operands.index_get(builtin.to[i64](id)).kind != PIR_SYMBOL { continue }
-        if (try pir_symbol(pools.read(), id)) == name { return Ok(i) }
+        if (pir_symbol(pools.read(), id)?) == name { return Ok(i) }
     }
     return Err(PirError.InvalidRecord)
 }
 
 @test
 fn reject_same_type_field_exchange() -> Result[void, PirError] {
-    let pir = try detached(PAIR_KIR)
+    let pir = detached(PAIR_KIR)?
     defer pir.destroy()
     let mut pools = pir.pools()
     for row in pools.insts {
@@ -78,10 +78,10 @@ fn reject_same_type_field_exchange() -> Result[void, PirError] {
 
 @test
 fn reject_lost_return_cleanup() -> Result[void, PirError] {
-    let pir = try detached(CLEAN_KIR)
+    let pir = detached(CLEAN_KIR)?
     defer pir.destroy()
     let mut pools = pir.pools()
-    let at = try find_call(pools, "RET", 0)
+    let at = find_call(pools, "RET", 0)?
     let mut row = pools.insts.index_get(at)
     assert_eq(row.op1, 5)
     row.op1 -= 1
@@ -91,24 +91,24 @@ fn reject_lost_return_cleanup() -> Result[void, PirError] {
 
 @test
 fn reject_same_signature_callee_exchange() -> Result[void, PirError] {
-    let pir = try detached(CALL_KIR)
+    let pir = detached(CALL_KIR)?
     defer pir.destroy()
     let mut pools = pir.pools()
-    let at = try find_call(pools, "one", 0)
+    let at = find_call(pools, "one", 0)?
     let row = pools.insts.index_get(at)
     let other = pools.pods.index_get(1).symbol_id
-    assert((try pir_symbol(pools.read(), other)) == "two")
+    assert((pir_symbol(pools.read(), other)?) == "two")
     pools.extra_u32_pool.index_set(builtin.to[i64](row.op0), other)
     return rejected(pir)
 }
 
 @test
 fn reject_reused_suspend_site() -> Result[void, PirError] {
-    let pir = try detached(FRAME_KIR)
+    let pir = detached(FRAME_KIR)?
     defer pir.destroy()
     let mut pools = pir.pools()
-    let first = try find_call(pools, "keel_coro_yield", 0)
-    let second = try find_call(pools, "keel_coro_yield", first + 1)
+    let first = find_call(pools, "keel_coro_yield", 0)?
+    let second = find_call(pools, "keel_coro_yield", first + 1)?
     let mut row = pools.insts.index_get(second)
     let previous = pools.insts.index_get(first).span_id
     assert(previous != PIR_NONE && row.span_id != previous)
@@ -119,11 +119,11 @@ fn reject_reused_suspend_site() -> Result[void, PirError] {
 
 @test
 fn reject_untrusted_cached_relations_until_authenticated() -> Result[void, PirError] {
-    let pir = try detached(PAIR_KIR)
+    let pir = detached(PAIR_KIR)?
     defer pir.destroy()
-    let bytes = try kpir_encode(pir)
+    let bytes = kpir_encode(pir)?
     defer bytes.drop()
-    let decoded = try kpir_decode(bytes)
+    let decoded = kpir_decode(bytes)?
     defer decoded.destroy()
     assert(!decoded.is_publishable())
     assert(decoded.borrow_type_facts().is_err())
@@ -132,7 +132,7 @@ fn reject_untrusted_cached_relations_until_authenticated() -> Result[void, PirEr
     defer views.drop()
     let parsed = lkp_parse_kir(PAIR_KIR) catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
-    let result = try lkp_pir_verify_with_input(parsed, decoded, views, None, "unit.kova")
+    let result = lkp_pir_verify_with_input(parsed, decoded, views, None, "unit.kova")?
     let PirVerification.Published = result else { return Err(PirError.InvalidRecord) }
     assert(decoded.is_publishable())
     return pir_verify_relations(decoded)
@@ -140,10 +140,10 @@ fn reject_untrusted_cached_relations_until_authenticated() -> Result[void, PirEr
 
 @test
 fn reject_duplicate_callee_slot_with_identical_name_and_type() -> Result[void, PirError] {
-    let pir = try detached(CALL_KIR)
+    let pir = detached(CALL_KIR)?
     defer pir.destroy()
     let mut pools = pir.pools()
-    let at = try find_call(pools, "one", 0)
+    let at = find_call(pools, "one", 0)?
     let offset = builtin.to[i64](pools.insts.index_get(at).op0)
     let id = pools.extra_u32_pool.index_get(offset)
     let alias = builtin.truncate[u32](pools.operands.len())
@@ -154,20 +154,20 @@ fn reject_duplicate_callee_slot_with_identical_name_and_type() -> Result[void, P
 
 @test
 fn reject_changed_resolved_nosuspend_target() -> Result[void, PirError] {
-    let pir = try detached("KIR 2\nFN one i64 x:i64\nRET (var x)\nENDFN\n" +
+    let pir = detached("KIR 2\nFN one i64 x:i64\nRET (var x)\nENDFN\n" +
         "FN two i64 x:i64\nRET (int 2)\nENDFN\nFN main i64\n" +
         "LET cb (closure:((i64)):(i64)) (CLOSURE (closure:((i64)):(i64)) one)\n" +
-        "RET (INVOKE_NOSUSPEND (var cb) (int 42))\nENDFN\n")
+        "RET (INVOKE_NOSUSPEND (var cb) (int 42))\nENDFN\n")?
     defer pir.destroy()
     let mut pools = pir.pools()
     for i in 0..pools.insts.len() {
         let mut row = pools.insts.index_get(i)
         if row.opcode != PIR_CALL_RESOLVED { continue }
         let intrinsic = pools.extra_u32_pool.index_get(builtin.to[i64](row.op0))
-        assert((try pir_symbol(pools.read(), intrinsic)) == "INVOKE_NOSUSPEND")
-        assert((try pir_symbol(pools.read(), row.op2)) == "one")
+        assert((pir_symbol(pools.read(), intrinsic)?) == "INVOKE_NOSUSPEND")
+        assert((pir_symbol(pools.read(), row.op2)?) == "one")
         row.op2 = pools.pods.index_get(1).symbol_id
-        assert((try pir_symbol(pools.read(), row.op2)) == "two")
+        assert((pir_symbol(pools.read(), row.op2)?) == "two")
         pools.insts.index_set(i, row)
         return rejected(pir)
     }
@@ -193,7 +193,7 @@ fn check_resolved_contract(mandatory: bool, reject: bool, mode: PirBuildMode) ->
         defer facts.destroy()
         let result = if mandatory { lkp_pir_build_source_checked(source, "small.kova", views, contracts, None, mode, facts) }
             else { lkp_pir_build_source_with_mode(source, "small.kova", views, contracts, None, mode) }
-        let (pir, verdict) = try result
+        let (pir, verdict) = result?
         defer pir.destroy()
         if pir_verify_relations(pir).is_err() { return Err("relations") }
         let mut resolved = 0
@@ -231,7 +231,7 @@ fn suspending_body_reconstructs_lexical_cleanup_order() -> Result[void, PirError
         "EXPR (call keel_coro_yield)\nRET (int 42)\nENDFN\n"
     let parsed = lkp_parse_kir(kir) catch { return Err(PirError.InvalidRecord) }
     defer lkp_free_module(parsed)
-    let good = try lkp_to_pir(parsed, "cleanup.kova")
+    let good = lkp_to_pir(parsed, "cleanup.kova")?
     defer good.destroy()
     for row in parsed.instructions {
         if row.opcode != "RET" { continue }

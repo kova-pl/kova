@@ -46,7 +46,7 @@ impl SqlText {
         let bytes = ByteString.from_str(source)
         let mut length = 0
         while length < bytes.len() && sql_input_byte(bytes, length) != 0 { length += 1 }
-        let value = try SqlText.allocate(length)
+        let value = SqlText.allocate(length)?
         let mut i = 0
         while i < length {
             value.write(i, bytes.at(i) ?? 0)
@@ -120,7 +120,7 @@ impl SqlValue {
         return Ok(match literal {
             SqlLiteral.Null => SqlValue.Null,
             SqlLiteral.Int(number) => SqlValue.Int(number),
-            SqlLiteral.Text(text) => SqlValue.Text(try SqlText.from_string(text)),
+            SqlLiteral.Text(text) => SqlValue.Text(SqlText.from_string(text)?),
             SqlLiteral.Bool(flag) => SqlValue.Bool(flag),
         })
     }
@@ -217,7 +217,7 @@ impl SqlTable {
     }
 
     fn copy(self) -> Result[SqlTable, SqlErr] {
-        let table = try SqlTable.create(self.name.retain(), self.columns.len(), self.cells.len())
+        let table = SqlTable.create(self.name.retain(), self.columns.len(), self.cells.len())?
         let mut i = 0
         while i < self.columns.len() {
             let col = self.columns[i]
@@ -248,7 +248,7 @@ struct SqlSnapshot {
 
 impl SqlSnapshot {
     fn create(capacity: i64) -> Result[SqlSnapshot, SqlErr] {
-        return Ok(SqlSnapshot { tables: try sql_vector[SqlTable](capacity) })
+        return Ok(SqlSnapshot { tables: sql_vector[SqlTable](capacity)? })
     }
 
     fn destroy(self) -> void {
@@ -261,7 +261,7 @@ impl SqlSnapshot {
     }
 
     fn copy(self) -> Result[SqlSnapshot, SqlErr] {
-        let result = try SqlSnapshot.create(self.tables.len())
+        let result = SqlSnapshot.create(self.tables.len())?
         let mut i = 0
         while i < self.tables.len() {
             let table = self.tables[i].copy() catch error {
@@ -289,8 +289,8 @@ impl SqlSnapshot {
             if plan.if_not_exists { return Ok(0) }
             return Err(sql_error("table already exists"))
         }
-        try sql_reserve(self.tables, 1)
-        let table = try SqlTable.create(try SqlText.from_string(plan.table), plan.fields.len(), 0)
+        sql_reserve(self.tables, 1)?
+        let table = SqlTable.create(SqlText.from_string(plan.table)?, plan.fields.len(), 0)?
         let mut i = 0
         while i < plan.fields.len() {
             let field = plan.fields[i]
@@ -323,7 +323,7 @@ fn sql_release_parts(parts: Vec[SqlResolved]) -> void {
 
 fn sql_resolve_value(expr: SqlExpr, column: SqlColumnType, bindings: Vec[Option[SqlValue]]) -> Result[SqlValue, SqlErr] {
     let value = match expr {
-        SqlExpr.Literal(literal) => try SqlValue.from_literal(literal),
+        SqlExpr.Literal(literal) => SqlValue.from_literal(literal)?,
         SqlExpr.Parameter(slot) => {
             let Some(bound) = bindings[slot] else { return Err(sql_error("unbound SQL parameter")) }
             if let SqlValue.Int(number) = bound {
@@ -343,13 +343,13 @@ fn sql_resolve_value(expr: SqlExpr, column: SqlColumnType, bindings: Vec[Option[
 
 fn sql_resolve_parts(table: SqlTable, parts: Vec[SqlPart], bindings: Vec[Option[SqlValue]],
                      assignments: bool) -> Result[Vec[SqlResolved], SqlErr] {
-    let resolved = try sql_vector[SqlResolved](parts.len())
+    let resolved = sql_vector[SqlResolved](parts.len())?
     let mut keep = false
     defer { if !keep { sql_release_parts(resolved) } }
     let mut i = 0
     while i < parts.len() {
         let part = parts[i]
-        let column = if part.name == "" { i } else { try table.column(part.name) }
+        let column = if part.name == "" { i } else { table.column(part.name)? }
         if assignments && part.name != "" {
             let mut prev = 0
             while prev < i {
@@ -357,7 +357,7 @@ fn sql_resolve_parts(table: SqlTable, parts: Vec[SqlPart], bindings: Vec[Option[
                 prev += 1
             }
         }
-        let value = try sql_resolve_value(part.expr, table.columns[column].column_type, bindings)
+        let value = sql_resolve_value(part.expr, table.columns[column].column_type, bindings)?
         resolved.push(SqlResolved { column: column, value: value, comparison: part.comparison })
         i += 1
     }
@@ -388,7 +388,7 @@ fn sql_matches(table: SqlTable, start: i64, filters: Vec[SqlResolved]) -> bool {
 
 fn sql_insert(table: SqlTable, fields: Vec[SqlResolved]) -> Result[i64, SqlErr] {
     let width = table.columns.len()
-    try sql_reserve(table.cells, width)
+    sql_reserve(table.cells, width)?
     let start = table.cells.len()
     let mut i = 0
     while i < width {
@@ -451,9 +451,9 @@ fn sql_mutate(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValu
     if plan.command == SqlCommand.Insert && plan.fields[0].name == "" && plan.fields.len() != table.columns.len() {
         return Err(sql_error("INSERT needs one value per column"))
     }
-    let fields = try sql_resolve_parts(table, plan.fields, bindings, true)
+    let fields = sql_resolve_parts(table, plan.fields, bindings, true)?
     defer sql_release_parts(fields)
-    let filters = try sql_resolve_parts(table, plan.filters, bindings, false)
+    let filters = sql_resolve_parts(table, plan.filters, bindings, false)?
     defer sql_release_parts(filters)
     return match plan.command {
         SqlCommand.Insert => sql_insert(table, fields),
@@ -486,23 +486,23 @@ struct SqlRows {
 fn sql_select(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValue]],
               epoch: u64) -> Result[SqlRows, SqlErr] {
     let Some(table) = snapshot.table(plan.table) else { return Err(sql_error("unknown table")) }
-    let order = if plan.order_by == "" { -1 } else { try table.column(plan.order_by) }
+    let order = if plan.order_by == "" { -1 } else { table.column(plan.order_by)? }
     let width = if plan.fields.is_empty() { table.columns.len() } else { plan.fields.len() }
-    let projection = try sql_vector[i64](width)
+    let projection = sql_vector[i64](width)?
     defer projection.drop()
     let mut i = 0
     while i < width {
-        projection.push(if plan.fields.is_empty() { i } else { try table.column(plan.fields[i].name) })
+        projection.push(if plan.fields.is_empty() { i } else { table.column(plan.fields[i].name)? })
         i += 1
     }
-    let filters = try sql_resolve_parts(table, plan.filters, bindings, false)
+    let filters = sql_resolve_parts(table, plan.filters, bindings, false)?
     defer sql_release_parts(filters)
-    let matches = try sql_vector[SqlMatch](0)
+    let matches = sql_vector[SqlMatch](0)?
     defer matches.drop()
     let mut start = 0
     while plan.limit != 0 && start < table.cells.len() {
         if sql_matches(table, start, filters) {
-            try sql_reserve(matches, 1)
+            sql_reserve(matches, 1)?
             let key = if order < 0 { SqlValue.Null } else { table.cells[start + order] }
             matches.push(SqlMatch { start: start, key: key, descending: plan.descending })
             if order < 0 && matches.len() == plan.limit { break }
@@ -512,7 +512,7 @@ fn sql_select(snapshot: SqlSnapshot, plan: SqlPlan, bindings: Vec[Option[SqlValu
     if order >= 0 { matches.sort_by(sql_match_less) }
     let height = if plan.limit < matches.len() { plan.limit } else { matches.len() }
     let Some(count) = height.checked_mul(width) else { return Err(sql_oom()) }
-    let cells = try sql_vector[SqlValue](count)
+    let cells = sql_vector[SqlValue](count)?
     let mut r = 0
     while r < height {
         let mut c = 0

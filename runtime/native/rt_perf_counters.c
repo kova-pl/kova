@@ -33,6 +33,15 @@ void* keel_perf_arena_storage(void) {
     return words;
 }
 
+/* Process-wide static atomic storage for std.mem.audit (zero heap allocation).
+ * Words 0..7: general audit counters; words 8..11: ArenaStats
+ * (peak_bytes, reset_count, alloc_count, bloat_warnings). */
+enum { MEM_AUDIT_WORDS = 12 };
+void* keel_mem_audit_storage(void) {
+    static KEEL_RT_ATOMIC(uint64_t) words[MEM_AUDIT_WORDS];
+    return words;
+}
+
 int keel_perf_counters_format_json(const keel_perf_counters_t* snap, char* out, size_t cap) {
 #define KEEL_PERF_JSON_UNSIGNED(name) "\"" #name "\":%" PRIu64 ","
 #define KEEL_PERF_JSON_VALUE(name) snap->name,

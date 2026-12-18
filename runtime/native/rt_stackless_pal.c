@@ -95,6 +95,12 @@ void keel_task_ctx_init(keel_task_ctx_t* ctx, size_t frame_limit) {
     ctx->ctx_frame.shared_write_lock_depth = 0;
     ctx->ctx_frame_ptr = &ctx->ctx_frame;
     ctx->shield_cancel.shielded = true;
+    keel_cancel_shield_state_t sh = keel_task_shield_state();
+    if (sh.depth > 0) {
+        ctx->cancel_shield_depth = sh.depth;
+        ctx->cancel_shield_deadline = sh.deadline_ns;
+        ctx->shield_cancel.deadline_ns = sh.deadline_ns > INT64_MAX ? INT64_MAX : (int64_t)sh.deadline_ns;
+    }
     atomic_init(&ctx->canceled, 0);
     ctx->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     ctx->task_local = keel_task_local_retain(*keel_task_local_current());
@@ -213,6 +219,10 @@ static void mask_cleanup_ctx(keel_task_ctx_t* ctx) {
         view->platform->saved_shield = prev;
         view->platform->saved_cancel = ctx->ctx_frame.cancel_state;
         ctx->ctx_frame.cancel_state = NULL;
+    } else if (ctx->sync_wait) {
+        ctx->sync_wait->saved_shield = prev;
+        ctx->sync_wait->saved_cancel = ctx->ctx_frame.cancel_state;
+        ctx->ctx_frame.cancel_state = NULL;
     }
     (void)keel_cancel_shield_enter(UINT64_MAX);
 }
@@ -242,6 +252,9 @@ void keel_sl_cleanup_leave(void) {
         if (view) {
             keel_task_restore_shield(view->platform->saved_shield);
             ctx->ctx_frame.cancel_state = view->platform->saved_cancel;
+        } else if (ctx->sync_wait) {
+            keel_task_restore_shield(ctx->sync_wait->saved_shield);
+            ctx->ctx_frame.cancel_state = ctx->sync_wait->saved_cancel;
         } else {
             keel_cancel_shield_leave(0);
         }
@@ -347,14 +360,16 @@ void kova_sl_bind_ctx(sl_task_view_t* view) {
     platform->bound_carrier = keel_task_current_exec();
     ctx->saved_ctx = keel_sl_swap_ctx(ctx);
     platform->saved_envelope = keel_task_envelope_swap(&ctx->envelope);
-    ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)platform->inherited_cancel;
     if (ctx->cleanup_depth) mask_cleanup_ctx(ctx);
 }
 
 void kova_sl_unbind_ctx(sl_task_view_t* view) {
     sl_task_platform_t* platform = view->platform;
     keel_task_ctx_t* ctx = &platform->ctx;
-    if (ctx->cleanup_depth) keel_task_restore_shield(platform->saved_shield);
+    if (ctx->cleanup_depth) {
+        keel_task_restore_shield(platform->saved_shield);
+        ctx->ctx_frame.cancel_state = platform->saved_cancel;
+    }
     keel_task_envelope_swap(platform->saved_envelope);
     platform->saved_envelope = NULL;
     keel_sl_swap_ctx(ctx->saved_ctx);

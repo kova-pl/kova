@@ -111,19 +111,19 @@ fn hps_gov_finding(findings: DomainVec[HpsGovFinding], code: String, scope: Stri
 struct GovernanceBase { root: String, revision: String, }
 
 fn governance_base(dir: String, ref: String, exact: bool) -> Result[GovernanceBase, String] {
-    let origin = try hps_gov_git(dir, hps_args(["rev-parse", "--show-toplevel"]))
+    let origin = hps_gov_git(dir, hps_args(["rev-parse", "--show-toplevel"]))?
     let root = hps_trim_newlines(origin.text)
     if origin.status != 0 || trim(root) == "" { return Err("governance requires a Git worktree") }
     if ref == "" {
-        let main = try hps_gov_git(root, hps_args(["merge-base", "HEAD", "origin/main"]))
+        let main = hps_gov_git(root, hps_args(["merge-base", "HEAD", "origin/main"]))?
         if main.status == 0 { return Ok(GovernanceBase { root: root, revision: hps_trim_newlines(main.text) }) }
     }
     let candidate = if ref == "" { "HEAD~1" } else { ref }
-    let commit = try hps_gov_git(root, hps_args(["rev-parse", "--verify", "--end-of-options", candidate + "^{commit}"]))
+    let commit = hps_gov_git(root, hps_args(["rev-parse", "--verify", "--end-of-options", candidate + "^{commit}"]))?
     if commit.status != 0 { return Err("cannot resolve governance base " + candidate) }
     let revision = hps_trim_newlines(commit.text)
     if ref == "" || exact { return Ok(GovernanceBase { root: root, revision: revision }) }
-    let merge = try hps_gov_git(root, hps_args(["merge-base", revision, "HEAD"]))
+    let merge = hps_gov_git(root, hps_args(["merge-base", revision, "HEAD"]))?
     if merge.status != 0 { return Err("cannot compute merge-base for governance base " + ref) }
     return Ok(GovernanceBase { root: root, revision: hps_trim_newlines(merge.text) })
 }
@@ -433,7 +433,7 @@ fn gov_source(text: String, path: String, revision: GovRevision) -> GovSource {
                 source.legacy_contract = true
             }
             if annotation && word == "allow" { source.escapes.allow_count += 1 }
-            if word == "unsafe" && (annotation || gov_token(stream, pos + 1) == TOK_LBRACE) {
+            if word == "unsafe" && (annotation || gov_token(stream, pos + 1) == TOK_LBRACE || gov_token(stream, pos + 1) == TOK_LPAREN) {
                 source.escapes.unsafe_count += 1
             }
         }
@@ -579,16 +579,16 @@ fn gov_has_term(contracts: DomainVec[GovContract], term: GovContract) -> bool {
 struct GovFile { path: String, in_base: bool, in_tree: bool, in_reviewed_diff: bool, }
 
 fn gov_source_changes(base: GovernanceBase, files: DomainVec[GovFile]) -> Result[void, String] {
-    let tracked = try hps_gov_git(base.root, hps_args(["diff", "--no-ext-diff", "--name-status", "--no-renames",
-        base.revision, "--", "*.kova", "*.kova"]))
-    let untracked = try hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.kova", "*.kova"]))
+    let tracked = hps_gov_git(base.root, hps_args(["diff", "--no-ext-diff", "--name-status", "--no-renames",
+        base.revision, "--", "*.kova", "*.kova"]))?
+    let untracked = hps_gov_git(base.root, hps_args(["ls-files", "--others", "--exclude-standard", "--", "*.kova", "*.kova"]))?
     if tracked.status != 0 || untracked.status != 0 { return Err("cannot list reviewed Kova sources") }
     let pending = DomainSet[String].create()
     defer pending.drop()
     let additions = domain_split(untracked.text, "\n")
     defer additions.drop()
     for raw in additions {
-        if raw != "" { let _added = pending.insert(try hps_git_name(raw)) }
+        if raw != "" { let _added = pending.insert(hps_git_name(raw)?) }
     }
     let changes = domain_split(tracked.text, "\n")
     defer changes.drop()
@@ -596,7 +596,7 @@ fn gov_source_changes(base: GovernanceBase, files: DomainVec[GovFile]) -> Result
         if raw == "" { continue }
         let tab = find_byte_offset(raw, "\t", 0) ?? { return Err("malformed Git source change") }
         let status = str_slice(raw, 0, tab)
-        let path = try hps_git_name(str_slice(raw, tab + 1, str_len(raw)))
+        let path = hps_git_name(str_slice(raw, tab + 1, str_len(raw)))?
         // A staged deletion can leave a replacement that Git ignores.
         let untracked_now = pending.remove(path) ||
             (status == "D" && canonical_file(host_path_join(base.root, path)) != "")
@@ -612,7 +612,7 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
     if trim(base.root) == "" || base.revision == "" { return Err("missing governance root or baseline") }
     let files = DomainVec[GovFile].new()
     defer files.drop()
-    try gov_source_changes(base, files)
+    gov_source_changes(base, files)?
     let mut old = GovEscapes { unsafe_count: 0, allow_count: 0 }
     let mut current = old
     let mut acknowledged = old
@@ -623,11 +623,11 @@ fn governance_verify_sources(base: GovernanceBase, acknowledge: fn(String) -> bo
     let mut all_reviewed = true
     for file in files {
         let old_text = if file.in_base {
-            let blob = try hps_gov_git(base.root, hps_args(["show", base.revision + ":" + file.path]))
+            let blob = hps_gov_git(base.root, hps_args(["show", base.revision + ":" + file.path]))?
             if blob.status != 0 { return Err("cannot read base source " + file.path) }
             blob.text
         } else { "" }
-        let new_text = if file.in_tree { try hps_gov_evidence(host_path_join(base.root, file.path)) } else { "" }
+        let new_text = if file.in_tree { hps_gov_evidence(host_path_join(base.root, file.path))? } else { "" }
         let before = gov_source(old_text, file.path, baseline)
         let after = gov_source(new_text, file.path, reviewed)
         defer gov_source_destroy(before)

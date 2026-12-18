@@ -229,7 +229,7 @@ impl TaskMgr {
             unsafe { ptr_store[CpuJob[T]](address, 0, CpuJob[T] { body: work.body, output: Ok(work.body()) }) }
             return 0
         }
-        try spawn_result(unsafe { keel_vthread_offload_cpu(self.handle, run, job) })
+        spawn_result(unsafe { keel_vthread_offload_cpu(self.handle, run, job) })?
         let work = unsafe { ptr_load[CpuJob[T]](job, 0) }
         return work.output
     }
@@ -579,7 +579,7 @@ fn limit_spawn_prepare(manager: LimitMgr, size: i64, alignment: i64) -> i64 {
 
 // Compatibility entry for compilers that still box plain closures.
 fn limit_spawn_closure(manager: LimitMgr, run: extern "C" fn(i64) -> void, env: i64) -> Result[void, SpawnErr] {
-    try manager.reserve_slot()
+    manager.reserve_slot()?
     manager.inner.spawn(move || {
         defer manager.release_slot()
         unsafe { run(env) }
@@ -670,14 +670,14 @@ fn register_scope_cleanup(address: i64) -> void {
 // scope is valid during body. Return values may be used after all children join.
 @scoped(body)
 pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Result[T, SpawnErr] {
-    return try with_task_scope[Result[T, SpawnErr]](mgr, limit, |children| {
+    return with_task_scope[Result[T, SpawnErr]](mgr, limit, |children| {
         let result: Result[T, SpawnErr] = Ok(body(children))
         children.join() catch error {
             match result { Ok(_) => {}, Err(_) => {} };
             return Err(error)
         }
         return result
-    })
+    })?
 }
 
 // Launches a batch of workers that may depend on one another. A failed
@@ -688,7 +688,7 @@ pub fn scope[T](mgr: TaskMgr, limit: Deadline, body: fn(TaskScope) -> T) -> Resu
 pub fn scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) -> Result[void, SpawnErr] {
     if count < 0 { return Err(SpawnErr.Other) }
     if count == 0 { return Ok(void) }
-    return try with_task_scope[Result[void, SpawnErr]](mgr, Deadline.none(), |children| {
+    return with_task_scope[Result[void, SpawnErr]](mgr, Deadline.none(), |children| {
         for _ in 0..count {
             children.spawn(move || { worker(children) }) catch error {
                 children.cancel()
@@ -698,7 +698,7 @@ pub fn scope_workers(mgr: TaskMgr, count: i64, worker: fn(TaskScope) -> void) ->
             }
         }
         return children.join()
-    })
+    })?
 }
 
 fn cancellation_error() -> SpawnErr {
@@ -863,19 +863,19 @@ fn par_pair[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E]
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
     let start = par_start(batch)
-    return try with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
-        try children.spawn(move || { par_execute[A, E](children, start, batch, a, if fail_fast { 1 } else { 0 }, first) })
-        try children.spawn(move || { par_execute[B, E](children, start, batch, b, if fail_fast { 2 } else { 0 }, second) })
+    return with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
+        children.spawn(move || { par_execute[A, E](children, start, batch, a, if fail_fast { 1 } else { 0 }, first) })?
+        children.spawn(move || { par_execute[B, E](children, start, batch, b, if fail_fast { 2 } else { 0 }, second) })?
         return par_join(children, batch)
-    })
+    })?
 }
 
 fn par_values[A, B, E](a: i64, b: i64) -> Result[(A, B), E] {
-    return Ok((try par_output[A, E](a), try par_output[B, E](b)))
+    return Ok((par_output[A, E](a)?, par_output[B, E](b)?))
 }
 
 fn par_values3[A, B, C, E](a: i64, b: i64, c: i64) -> Result[(A, B, C), E] {
-    return Ok((try par_output[A, E](a), try par_output[B, E](b), try par_output[C, E](c)))
+    return Ok((par_output[A, E](a)?, par_output[B, E](b)?, par_output[C, E](c)?))
 }
 
 // Runs both branches in one scope. The outer result reports admission or
@@ -892,7 +892,7 @@ pub fn par[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Result[A, E],
     let b = par_slot[B, E]()
     defer par_slot_destroy[B, E](b)
     if a == 0 || b == 0 { return Err(SpawnErr.Overloaded) }
-    let winner = try par_pair[A, B, E](mgr, first, second, a, b, true)
+    let winner = par_pair[A, B, E](mgr, first, second, a, b, true)?
     let result: Result[(A, B), E] = if winner == 1 { Err(par_failure[A, E](a)) }
         else if winner == 2 { Err(par_failure[B, E](b)) }
         else { par_values[A, B, E](a, b) }
@@ -916,12 +916,12 @@ pub fn par3[A: Send, B: Send, C: Send, E: Send](mgr: TaskMgr, first: fn() -> Res
     if batch == 0 { return Err(SpawnErr.Overloaded) }
     defer par_batch_destroy(batch)
     let start = par_start(batch)
-    let winner = try (try with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
-        try children.spawn(move || { par_execute[A, E](children, start, batch, a, 1, first) })
-        try children.spawn(move || { par_execute[B, E](children, start, batch, b, 2, second) })
-        try children.spawn(move || { par_execute[C, E](children, start, batch, c, 3, third) })
+    let winner = (with_task_scope[Result[i64, SpawnErr]](mgr, Deadline.none(), |children| {
+        children.spawn(move || { par_execute[A, E](children, start, batch, a, 1, first) })?
+        children.spawn(move || { par_execute[B, E](children, start, batch, b, 2, second) })?
+        children.spawn(move || { par_execute[C, E](children, start, batch, c, 3, third) })?
         return par_join(children, batch)
-    }))
+    })?)?
     let result: Result[(A, B, C), E] = if winner == 1 { Err(par_failure[A, E](a)) }
         else if winner == 2 { Err(par_failure[B, E](b)) }
         else if winner == 3 { Err(par_failure[C, E](c)) }
@@ -941,6 +941,6 @@ pub fn par_settled[A: Send, B: Send, E: Send](mgr: TaskMgr, first: fn() -> Resul
     let b = par_slot[B, E]()
     defer par_slot_destroy[B, E](b)
     if a == 0 || b == 0 { return Err(SpawnErr.Overloaded) }
-    let _joined = try par_pair[A, B, E](mgr, first, second, a, b, false)
+    let _joined = par_pair[A, B, E](mgr, first, second, a, b, false)?
     return Ok((par_output[A, E](a), par_output[B, E](b)))
 }

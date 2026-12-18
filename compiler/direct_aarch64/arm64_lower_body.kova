@@ -60,27 +60,27 @@ import std.fmt.{fmt_u64}
 pub fn lower_structured_block(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
                           blk_local: u32, need_tail: bool) -> Result[EvalVal, DirectError] {
     let bidx = a64_u32_i64(fctx.pod.blocks_start) + a64_u32_i64(blk_local)
-    let blk = try cur.block_row(bidx)
+    let blk = cur.block_row(bidx)?
     let saved_locals = fctx.locals.len()
     let depth = fctx.cleanups.len()
     let is_start = a64_u32_i64(blk.insts_start)
     let is_len = a64_u32_i64(blk.insts_len)
     for i in 0..is_len {
         if fctx.is_terminated() { break }
-        let inst_local = try cur.extra_at(is_start + i)
-        let _ = try lower_inst(cur, unit, fctx, inst_local, true)
+        let inst_local = cur.extra_at(is_start + i)?
+        let _ = lower_inst(cur, unit, fctx, inst_local, true)?
     }
     let mut tail = EvalVal { op: Operand.Void, type_id: CBPIR_NONE }
     if !fctx.is_terminated() && blk.tail_inst != CBPIR_NONE {
-        tail = try eval_val(cur, unit, fctx, blk.tail_inst)
+        tail = eval_val(cur, unit, fctx, blk.tail_inst)?
         if !need_tail { fctx.ra.release_op(tail.op) }
     }
     if !fctx.is_terminated() {
         if blk_local == fctx.pod.entry_block && fctx.shield_cleanup {
-            try emit_return(cur, unit, fctx, empty_val())
+            emit_return(cur, unit, fctx, empty_val())?
         } else if fctx.cleanups.len() > depth {
-            if need_tail { tail = try snapshot(cur, fctx, tail) }
-            try emit_cleanups_to(cur, unit, fctx, depth, None)
+            if need_tail { tail = snapshot(cur, fctx, tail)? }
+            emit_cleanups_to(cur, unit, fctx, depth, None)?
         }
     }
     while fctx.cleanups.len() > depth { let _ = fctx.cleanups.pop() }
@@ -132,40 +132,40 @@ fn eval_place(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let mapped = fctx.result_to_inst.index_get(vid)
         if mapped != CBPIR_NONE { inst_local = mapped }
     }
-    let ins = try cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(inst_local))
+    let ins = cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(inst_local))?
     if ins.opcode == CBPIR_OP_VAR {
         let Some(loc) = fctx.find_local(ins.op0) else { return Err(DirectError.InvalidCbpir("place VAR local not found")) }
         return Ok(resolve_local_place(fctx, loc))
     }
     if ins.opcode == CBPIR_OP_DEREF {
-        let pv = try eval_val(cur, unit, fctx, ins.op0)
+        let pv = eval_val(cur, unit, fctx, ins.op0)?
         let pr = fctx.ra.materialize_gp(fctx.code, pv.op, X16)
         let mut etid = ins.type_id
-        let pt = try cur.type_row(pv.type_id)
+        let pt = cur.type_row(pv.type_id)?
         if (pt.kind == CBPIR_TY_PTR || pt.kind == CBPIR_TY_PTR_MUT || pt.kind == CBPIR_TY_REF) && pt.first != CBPIR_NONE { etid = pt.first }
-        let el = try cur.type_layout(etid)
+        let el = cur.type_layout(etid)?
         return Ok(PlaceAddr { reg: pr, sp_offset: None, type_id: etid, size: el.size, is_float: el.is_float, is_signed: el.is_signed })
     }
     if ins.opcode == CBPIR_OP_FIELD {
         let base_pl = eval_place(cur, unit, fctx, ins.op0) catch {
-            let bv = try eval_val(cur, unit, fctx, ins.op0)
-            let bt = try cur.type_row(bv.type_id)
+            let bv = eval_val(cur, unit, fctx, ins.op0)?
+            let bt = cur.type_row(bv.type_id)?
             if (bt.kind == CBPIR_TY_PTR || bt.kind == CBPIR_TY_PTR_MUT || bt.kind == CBPIR_TY_REF) && bt.first != CBPIR_NONE {
                 let pr = fctx.ra.materialize_gp(fctx.code, bv.op, X16)
-                let fl = try cur.struct_field_by_index_or_name(bt.first, ins.op1, ins.op2)
-                let fty = try cur.type_layout(fl.type_id)
+                let fl = cur.struct_field_by_index_or_name(bt.first, ins.op1, ins.op2)?
+                let fty = cur.type_layout(fl.type_id)?
                 let dst = fctx.ra.alloc_gp() ?? X16
                 fctx.ra.clobber_gp(dst)
                 fctx.code.compute_addr(dst, pr, fl.offset)
                 fctx.ra.release_op(bv.op)
                 return Ok(PlaceAddr { reg: dst, sp_offset: None, type_id: fl.type_id, size: fty.size, is_float: fty.is_float, is_signed: fty.is_signed })
             }
-            let bl = try cur.type_layout(bv.type_id)
+            let bl = cur.type_layout(bv.type_id)?
             let tmp = fctx.ra.alloc_slot(bl.size, bl.align); fctx.ra.store_op_to_slot(fctx.code, bv.op, tmp, bl.size, bl.is_float)
-            let fl = try cur.struct_field_by_index_or_name(bv.type_id, ins.op1, ins.op2); let fty = try cur.type_layout(fl.type_id)
+            let fl = cur.struct_field_by_index_or_name(bv.type_id, ins.op1, ins.op2)?; let fty = cur.type_layout(fl.type_id)?
             return Ok(PlaceAddr { reg: SP, sp_offset: Some(tmp + builtin.truncate[i32](fl.offset)), type_id: fl.type_id, size: fty.size, is_float: fty.is_float, is_signed: fty.is_signed })
         }
-        let bt = try cur.type_row(base_pl.type_id)
+        let bt = cur.type_row(base_pl.type_id)?
         if (bt.kind == CBPIR_TY_PTR || bt.kind == CBPIR_TY_PTR_MUT || bt.kind == CBPIR_TY_REF) && bt.first != CBPIR_NONE {
             let pr = fctx.ra.alloc_gp() ?? X16; fctx.ra.clobber_gp(pr)
             if let Some(off) = base_pl.sp_offset { fctx.code.ldr_uoff(pr, SP, builtin.to[i64](off), 8, false) }
@@ -173,11 +173,11 @@ fn eval_place(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
                 fctx.code.ldr_uoff(pr, base_pl.reg, 0, 8, false)
                 fctx.ra.free_gp(base_pl.reg)
             }
-            let fl = try cur.struct_field_by_index_or_name(bt.first, ins.op1, ins.op2); let fty = try cur.type_layout(fl.type_id)
+            let fl = cur.struct_field_by_index_or_name(bt.first, ins.op1, ins.op2)?; let fty = cur.type_layout(fl.type_id)?
             fctx.code.compute_addr(pr, pr, fl.offset)
             return Ok(PlaceAddr { reg: pr, sp_offset: None, type_id: fl.type_id, size: fty.size, is_float: fty.is_float, is_signed: fty.is_signed })
         }
-        let fl = try cur.struct_field_by_index_or_name(base_pl.type_id, ins.op1, ins.op2); let fty = try cur.type_layout(fl.type_id)
+        let fl = cur.struct_field_by_index_or_name(base_pl.type_id, ins.op1, ins.op2)?; let fty = cur.type_layout(fl.type_id)?
         if let Some(off) = base_pl.sp_offset {
             return Ok(PlaceAddr { reg: SP, sp_offset: Some(off + builtin.truncate[i32](fl.offset)), type_id: fl.type_id, size: fty.size, is_float: fty.is_float, is_signed: fty.is_signed })
         }
@@ -190,11 +190,11 @@ fn eval_place(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if ins.opcode == CBPIR_OP_ARRAY_GET {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         if targs.len() < 2 { return Err(DirectError.InvalidCbpir("place ARRAY_GET requires 2 args")) }
-        let base_pl = try array_base(cur, unit, fctx, targs.index_get(0).payload, ins.opcode == CBPIR_OP_ARRAY_WITH)
+        let base_pl = array_base(cur, unit, fctx, targs.index_get(0).payload, ins.opcode == CBPIR_OP_ARRAY_WITH)?
         let address = save_address(fctx, base_pl)
-        let idx_v = try eval_val(cur, unit, fctx, targs.index_get(1).payload)
+        let idx_v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
         let array = restore_address(fctx, base_pl, address)
         return emit_array_elem_place(cur, fctx, array, idx_v)
     }
@@ -237,11 +237,11 @@ pub fn lower_inst(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if fctx.is_terminated() {
         return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE })
     }
-    let ins = try cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(inst_local))
+    let ins = cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(inst_local))?
     let op = ins.opcode
 
     if as_stmt || fctx.is_raw_ssa { record_line(cur, unit, fctx, ins.span_id) }
-    let mut res = try lower_inst_inner(cur, unit, fctx, inst_local, ins)
+    let mut res = lower_inst_inner(cur, unit, fctx, inst_local, ins)?
     if (as_stmt || fctx.is_raw_ssa) && a64_u32_i64(inst_local) < fctx.ssa_ops.len() {
         match res.op {
             Operand.Void => {},
@@ -264,15 +264,15 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let pi = a64_u32_i64(ins.op0)
         if pi < 0 || pi >= fctx.param_slots.len() { return Err(DirectError.InvalidCbpir("PARAM index out of range")) }
         let tid = if ins.type_id != CBPIR_NONE { ins.type_id } else { fctx.param_types.index_get(pi) }
-        let pl = try cur.type_layout(tid)
+        let pl = cur.type_layout(tid)?
         return Ok(EvalVal { op: Operand.Slot(fctx.param_slots.index_get(pi), a64_i64_u32(pl.size), pl.is_signed, pl.is_float), type_id: tid })
     }
     if op >= CBPIR_OP_ATOMIC_LOAD && op <= CBPIR_OP_ATOMIC_SPIN_HINT {
         return lower_atomic(cur, unit, fctx, ins)
     }
     if op == CBPIR_OP_WRAP {
-        let v = fctx.spill_if_reg(try eval_val(cur, unit, fctx, ins.op0))
-        if ins.op2 != CBPIR_NONE { let _ = try eval_val(cur, unit, fctx, ins.op2) }
+        let v = fctx.spill_if_reg(eval_val(cur, unit, fctx, ins.op0)?)
+        if ins.op2 != CBPIR_NONE { let _ = eval_val(cur, unit, fctx, ins.op2)? }
         if fctx.is_terminated() { return Ok(empty_val()) }
         return wrap_value(cur, unit, fctx, ins.type_id, ins.op1, v)
     }
@@ -290,15 +290,15 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
 
     if op == CBPIR_OP_LET {
-        let init = try eval_val(cur, unit, fctx, ins.op1)
+        let init = eval_val(cur, unit, fctx, ins.op1)?
         if fctx.is_terminated() { return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
-        let name = try cur.sym_str(ins.op0)
+        let name = cur.sym_str(ins.op0)?
         if name == "_" { fctx.ra.release_op(init.op); return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
         let tid = if ins.op2 != CBPIR_NONE { ins.op2 } else { init.type_id }
-        let tl = try cur.type_layout(tid)
+        let tl = cur.type_layout(tid)?
         if tl.is_void { fctx.ra.release_op(init.op); return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
         let slot = fctx.ra.alloc_slot(tl.size, tl.align)
-        try store_value(cur, unit, fctx, init, tid, slot)
+        store_value(cur, unit, fctx, init, tid, slot)?
         record_slot(unit, name, slot, false)
         fctx.locals.push(LocalSlot {
             name_sym: ins.op0, slot_off: slot, type_id: tid,
@@ -310,7 +310,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_SET {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         if targs.len() < 2 { return Err(DirectError.InvalidCbpir("SET requires 2 args")) }
         let t0 = targs.index_get(0)
         let pl = if t0.tag == CBPIR_XTAG_SYM || t0.tag == CBPIR_XTAG_BINDING {
@@ -318,11 +318,11 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
                 return Err(DirectError.InvalidCbpir("SET target local not found"))
             }
             resolve_local_place(fctx, loc)
-        } else { try eval_place(cur, unit, fctx, t0.payload) }
+        } else { eval_place(cur, unit, fctx, t0.payload)? }
         let address = save_address(fctx, pl)
-        let rv = try eval_val(cur, unit, fctx, targs.index_get(1).payload)
+        let rv = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
         if fctx.is_terminated() { return Ok(empty_val()) }
-        let rhs = try coerce_val(cur, unit, fctx, rv, pl.type_id)
+        let rhs = coerce_val(cur, unit, fctx, rv, pl.type_id)?
         store_to_place(fctx, restore_address(fctx, pl, address), rhs)
         fctx.ra.release_op(rhs.op)
         return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE })
@@ -331,7 +331,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_UPDATE {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         let idx: i64 = if targs.len() >= 3 && targs.index_get(0).tag == CBPIR_XTAG_SYM { 1 } else { 0 }
         if targs.len() < idx + 2 { return Err(DirectError.InvalidCbpir("UPDATE missing args")) }
         let tgt = targs.index_get(idx)
@@ -340,14 +340,14 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
                 return Err(DirectError.InvalidCbpir("UPDATE target not found"))
             }
             resolve_local_place(fctx, loc)
-        } else { try eval_place(cur, unit, fctx, tgt.payload) }
+        } else { eval_place(cur, unit, fctx, tgt.payload)? }
         let address = save_address(fctx, pl)
-        let lhs = try snapshot(cur, fctx, load_from_place(fctx, restore_address(fctx, pl, address)))
-        let rhs = try eval_val(cur, unit, fctx, targs.index_get(idx + 1).payload)
+        let lhs = snapshot(cur, fctx, load_from_place(fctx, restore_address(fctx, pl, address)))?
+        let rhs = eval_val(cur, unit, fctx, targs.index_get(idx + 1).payload)?
         let mut bin_ins = ins
         bin_ins.opcode = update_kind_to_binop(ins.op2)
         bin_ins.type_id = pl.type_id
-        let updated = try emit_binary_expr(cur, fctx, unit, bin_ins, lhs, rhs)
+        let updated = emit_binary_expr(cur, fctx, unit, bin_ins, lhs, rhs)?
         store_to_place(fctx, restore_address(fctx, pl, address), updated)
         fctx.ra.release_op(updated.op)
         return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE })
@@ -356,11 +356,11 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_EXPR_STMT {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         for i in 0..targs.len() {
             let a = targs.index_get(i)
             if a.tag == CBPIR_XTAG_VALUE {
-                let v = try eval_val(cur, unit, fctx, a.payload)
+                let v = eval_val(cur, unit, fctx, a.payload)?
                 fctx.ra.release_op(v.op)
             }
         }
@@ -373,20 +373,20 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         op == CBPIR_OP_LE || op == CBPIR_OP_GT || op == CBPIR_OP_GE || op == CBPIR_OP_BIT_AND ||
         op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR || op == CBPIR_OP_SHL || op == CBPIR_OP_SHR ||
         op == CBPIR_OP_STR_CONCAT {
-        let mut lhs = try eval_val(cur, unit, fctx, ins.op0)
+        let mut lhs = eval_val(cur, unit, fctx, ins.op0)?
         if fctx.is_terminated() { return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
         if !is_leaf_expr(cur, fctx, ins.op1) { lhs = fctx.spill_if_reg(lhs) }
-        let rhs = try eval_val(cur, unit, fctx, ins.op1)
+        let rhs = eval_val(cur, unit, fctx, ins.op1)?
         if fctx.is_terminated() { return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
         if (op == CBPIR_OP_EQ || op == CBPIR_OP_NE) && !cur.is_text(lhs.type_id) {
-            let l = try cur.type_layout(lhs.type_id)
+            let l = cur.type_layout(lhs.type_id)?
             if !l.is_scalar {
-                let a = try staged(cur, fctx, lhs)
-                let b = try staged(cur, fctx, try coerce_val(cur, unit, fctx, rhs, lhs.type_id))
+                let a = staged(cur, fctx, lhs)?
+                let b = staged(cur, fctx, coerce_val(cur, unit, fctx, rhs, lhs.type_id)?)?
                 let unequal = fctx.code.new_label()
                 let done = fctx.code.new_label()
                 fctx.spill_ssa_temps()
-                try compare_fields(cur, unit, fctx, lhs.type_id, builtin.to[i64](a), builtin.to[i64](b), unequal)
+                compare_fields(cur, unit, fctx, lhs.type_id, builtin.to[i64](a), builtin.to[i64](b), unequal)?
                 fctx.code.mov_imm64(X0, if op == CBPIR_OP_EQ { 1 } else { 0 })
                 fctx.code.b_label(done)
                 fctx.code.bind_label(unequal)
@@ -403,14 +403,14 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let is_and = op == CBPIR_OP_LOG_AND
         let res_slot = fctx.ra.alloc_slot(1, 1)
         let end_lbl = fctx.code.new_label()
-        let lhs = try eval_val(cur, unit, fctx, ins.op0)
+        let lhs = eval_val(cur, unit, fctx, ins.op0)?
         fctx.ra.store_op_to_slot(fctx.code, lhs.op, res_slot, 1, false)
         fctx.ra.release_op(lhs.op)
         fctx.spill_ssa_temps()
         fctx.code.ldr_uoff(X16, SP, builtin.to[i64](res_slot), 1, false)
         if is_and { fctx.code.cbz_label(X16, end_lbl, false) }
         else { fctx.code.cbnz_label(X16, end_lbl, false) }
-        let rhs = try eval_val(cur, unit, fctx, ins.op1)
+        let rhs = eval_val(cur, unit, fctx, ins.op1)?
         if !fctx.is_terminated() {
             fctx.ra.store_op_to_slot(fctx.code, rhs.op, res_slot, 1, false)
             fctx.ra.release_op(rhs.op)
@@ -422,45 +422,45 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
 
     if op == CBPIR_OP_NEG || op == CBPIR_OP_NOT || op == CBPIR_OP_BIT_NOT {
-        return emit_unary_expr(cur, fctx, ins, try eval_val(cur, unit, fctx, ins.op0))
+        return emit_unary_expr(cur, fctx, ins, eval_val(cur, unit, fctx, ins.op0)?)
     }
     if op == CBPIR_OP_INTOP {
-        let mut a = try eval_val(cur, unit, fctx, ins.op0)
+        let mut a = eval_val(cur, unit, fctx, ins.op0)?
         if !is_leaf_expr(cur, fctx, ins.op1) { a = fctx.spill_if_reg(a) }
-        return emit_intop_expr(cur, fctx, ins, a, try eval_val(cur, unit, fctx, ins.op1))
+        return emit_intop_expr(cur, fctx, ins, a, eval_val(cur, unit, fctx, ins.op1)?)
     }
     if op == CBPIR_OP_CAST || op == CBPIR_OP_BITCAST || op == CBPIR_OP_WIDEN {
-        let v = try eval_val(cur, unit, fctx, ins.op0)
-        if op == CBPIR_OP_WIDEN && (try cur.type_row(ins.type_id)).kind == CBPIR_TY_ERRUNION {
+        let v = eval_val(cur, unit, fctx, ins.op0)?
+        if op == CBPIR_OP_WIDEN && (cur.type_row(ins.type_id)?).kind == CBPIR_TY_ERRUNION {
             return widen_union(cur, fctx, v, ins.type_id, ins.op1)
         }
         if op == CBPIR_OP_BITCAST { return emit_cast_expr(cur, fctx, unit, v, ins.type_id, true) }
         return coerce_val(cur, unit, fctx, v, ins.type_id)
     }
     if op == CBPIR_OP_SIZEOF || op == CBPIR_OP_ALIGNOF {
-        let tl = try cur.type_layout(ins.op0)
+        let tl = cur.type_layout(ins.op0)?
         return Ok(EvalVal { op: Operand.Imm(if op == CBPIR_OP_SIZEOF { tl.size } else { tl.align }, 8, false), type_id: ins.type_id })
     }
 
     // Memory: ALLOCA / LOAD / STORE / DEREF / ADDR_LOCAL / PTR_LOAD / PTR_STORE
     if op == CBPIR_OP_ALLOCA {
         let mut etid = ins.type_id
-        let pt = try cur.type_row(ins.type_id)
+        let pt = cur.type_row(ins.type_id)?
         if (pt.kind == CBPIR_TY_PTR || pt.kind == CBPIR_TY_PTR_MUT) && pt.first != CBPIR_NONE {
             etid = pt.first
         }
-        let el = try cur.type_layout(etid)
+        let el = cur.type_layout(etid)?
         let slot = fctx.ra.alloc_slot(el.size, el.align)
         if (ins.flags & CBPIR_IF_AUX_A) != 0 && ins.op0 != CBPIR_NONE {
-            let iv = try eval_val(cur, unit, fctx, ins.op0)
-            try store_value(cur, unit, fctx, iv, etid, slot)
+            let iv = eval_val(cur, unit, fctx, ins.op0)?
+            store_value(cur, unit, fctx, iv, etid, slot)?
         }
         return Ok(EvalVal { op: Operand.StackAddr(slot), type_id: ins.type_id })
     }
 
     if op == CBPIR_OP_LOAD {
-        let addr = try eval_val(cur, unit, fctx, ins.op0)
-        let tl = try cur.type_layout(ins.type_id)
+        let addr = eval_val(cur, unit, fctx, ins.op0)?
+        let tl = cur.type_layout(ins.type_id)?
         if tl.is_void { fctx.ra.release_op(addr.op); return Ok(EvalVal { op: Operand.Void, type_id: ins.type_id }) }
         let pr = fctx.ra.materialize_gp(fctx.code, addr.op, X16)
         let pl = PlaceAddr { reg: pr, sp_offset: None, type_id: ins.type_id, size: tl.size, is_float: tl.is_float, is_signed: tl.is_signed }
@@ -468,9 +468,9 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
 
     if op == CBPIR_OP_STORE {
-        let addr = try eval_val(cur, unit, fctx, ins.op0)
-        let val = try eval_val(cur, unit, fctx, ins.op1)
-        let vl = try cur.type_layout(val.type_id)
+        let addr = eval_val(cur, unit, fctx, ins.op0)?
+        let val = eval_val(cur, unit, fctx, ins.op1)?
+        let vl = cur.type_layout(val.type_id)?
         if !vl.is_void {
             let pr = fctx.ra.materialize_gp(fctx.code, addr.op, X16)
             let pl = PlaceAddr { reg: pr, sp_offset: None, type_id: val.type_id, size: vl.size, is_float: vl.is_float, is_signed: vl.is_signed }
@@ -481,7 +481,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
 
     if op == CBPIR_OP_DEREF {
-        let pl = try eval_place(cur, unit, fctx, inst_local)
+        let pl = eval_place(cur, unit, fctx, inst_local)?
         return Ok(load_from_place(fctx, pl))
     }
 
@@ -495,8 +495,8 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
             }
         }
         let pl = eval_place(cur, unit, fctx, ins.op0) catch {
-            let v = try eval_val(cur, unit, fctx, ins.op0)
-            let vl = try cur.type_layout(v.type_id)
+            let v = eval_val(cur, unit, fctx, ins.op0)?
+            let vl = cur.type_layout(v.type_id)?
             let s = fctx.ra.alloc_slot(vl.size, vl.align)
             fctx.ra.store_op_to_slot(fctx.code, v.op, s, vl.size, vl.is_float)
             fctx.ra.release_op(v.op)
@@ -509,16 +509,16 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_PTR_LOAD || op == CBPIR_OP_PTR_STORE {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         if targs.len() < 3 { return Err(DirectError.InvalidCbpir("PTR_LOAD/STORE requires 3 args")) }
         let etid = if targs.index_get(0).tag == CBPIR_XTAG_TYPE { targs.index_get(0).payload } else { ins.type_id }
-        let base_v = fctx.spill_if_reg(try eval_val(cur, unit, fctx, targs.index_get(1).payload))
-        let idx_v = try eval_val(cur, unit, fctx, targs.index_get(2).payload)
-        let pl = try emit_ptr_indexed_place(cur, fctx, base_v, idx_v, etid)
+        let base_v = fctx.spill_if_reg(eval_val(cur, unit, fctx, targs.index_get(1).payload)?)
+        let idx_v = eval_val(cur, unit, fctx, targs.index_get(2).payload)?
+        let pl = emit_ptr_indexed_place(cur, fctx, base_v, idx_v, etid)?
         if op == CBPIR_OP_PTR_LOAD { return Ok(load_from_place(fctx, pl)) }
         if targs.len() < 4 { return Err(DirectError.InvalidCbpir("PTR_STORE missing value")) }
         let address = save_address(fctx, pl)
-        let val = try eval_val(cur, unit, fctx, targs.index_get(3).payload)
+        let val = eval_val(cur, unit, fctx, targs.index_get(3).payload)?
         store_to_place(fctx, restore_address(fctx, pl, address), val)
         fctx.ra.release_op(val.op)
         return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE })
@@ -526,10 +526,10 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
 
     // Aggregates: AGGREGATE / FIELD / EXTRACT / INSERT / ARRAY_LIT / ARRAY_GET / ARRAY_SET / SLICE_LEN
     if op == CBPIR_OP_AGGREGATE || op == CBPIR_OP_STRUCT_SPREAD {
-        let al = try cur.type_layout(ins.type_id)
+        let al = cur.type_layout(ins.type_id)?
         let slot = fctx.ra.alloc_slot(al.size, al.align)
         fctx.ra.zero_slot(fctx.code, slot, al.size)
-        let st = try cur.type_row(ins.type_id)
+        let st = cur.type_row(ins.type_id)?
         if st.kind != CBPIR_TY_STRUCT {
             return Err(DirectError.Fallback("non-struct AGGREGATE"))
         }
@@ -537,25 +537,25 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         if is_tagged || op == CBPIR_OP_STRUCT_SPREAD {
             let targs = DomainVec[TaggedArg].new()
             defer targs.drop()
-            try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+            cur.parse_tagged_args(ins.op0, ins.op1, targs)?
             let mut i: i64 = 1
             if !is_tagged && i < targs.len() && targs.index_get(i).tag == CBPIR_XTAG_VALUE {
-                let base = try eval_val(cur, unit, fctx, targs.index_get(i).payload)
-                try store_value(cur, unit, fctx, base, ins.type_id, slot)
+                let base = eval_val(cur, unit, fctx, targs.index_get(i).payload)?
+                store_value(cur, unit, fctx, base, ins.type_id, slot)?
                 i += 1
             }
             while i + 1 < targs.len() {
-                let raw_key = try cur.sym_str(targs.index_get(i).payload)
+                let raw_key = cur.sym_str(targs.index_get(i).payload)?
                 let key = trim_trailing_eq(raw_key)
-                let fv = try eval_val(cur, unit, fctx, targs.index_get(i + 1).payload)
+                let fv = eval_val(cur, unit, fctx, targs.index_get(i + 1).payload)?
                 let fstart = a64_u32_i64(st.extra_start)
                 let flen = a64_u32_i64(st.extra_len)
                 for fi in 0..flen {
-                    let frow = try cur.field_row(fstart + fi)
-                    if (try cur.sym_str(frow.name_sym)) == key {
-                        let fo = try cur.struct_field_by_index_or_name(ins.type_id, a64_i64_u32(fi), CBPIR_NONE)
-                        let fty = try cur.type_layout(fo.type_id)
-                        try store_value(cur, unit, fctx, fv, fo.type_id, slot + builtin.truncate[i32](fo.offset))
+                    let frow = cur.field_row(fstart + fi)?
+                    if (cur.sym_str(frow.name_sym)?) == key {
+                        let fo = cur.struct_field_by_index_or_name(ins.type_id, a64_i64_u32(fi), CBPIR_NONE)?
+                        let fty = cur.type_layout(fo.type_id)?
+                        store_value(cur, unit, fctx, fv, fo.type_id, slot + builtin.truncate[i32](fo.offset))?
                         break
                     }
                 }
@@ -565,11 +565,11 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         } else {
             let cnt = a64_u32_i64(ins.op1)
             for fi in 0..cnt {
-                let vid = try cur.extra_at(a64_u32_i64(ins.op0) + fi)
-                let fv = try eval_val(cur, unit, fctx, vid)
-                let fo = try cur.struct_field_by_index_or_name(ins.type_id, a64_i64_u32(fi), CBPIR_NONE)
-                let fty = try cur.type_layout(fo.type_id)
-                try store_value(cur, unit, fctx, fv, fo.type_id, slot + builtin.truncate[i32](fo.offset))
+                let vid = cur.extra_at(a64_u32_i64(ins.op0) + fi)?
+                let fv = eval_val(cur, unit, fctx, vid)?
+                let fo = cur.struct_field_by_index_or_name(ins.type_id, a64_i64_u32(fi), CBPIR_NONE)?
+                let fty = cur.type_layout(fo.type_id)?
+                store_value(cur, unit, fctx, fv, fo.type_id, slot + builtin.truncate[i32](fo.offset))?
                 fctx.ra.release_op(fv.op)
             }
         }
@@ -577,22 +577,22 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
 
     if op == CBPIR_OP_FIELD {
-        let pl = try eval_place(cur, unit, fctx, inst_local)
+        let pl = eval_place(cur, unit, fctx, inst_local)?
         return Ok(load_from_place(fctx, pl))
     }
 
     if op == CBPIR_OP_EXTRACT {
-        let v = try eval_val(cur, unit, fctx, ins.op0)
-        let t = try cur.type_row(v.type_id)
+        let v = eval_val(cur, unit, fctx, ins.op0)?
+        let t = cur.type_row(v.type_id)?
         if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES || t.kind == CBPIR_TY_ENUM ||
             t.kind == CBPIR_TY_ERRUNION || t.kind == CBPIR_TY_SLICE || t.kind == CBPIR_TY_SLICE_MUT {
-            let base = try staged(cur, fctx, v)
+            let base = staged(cur, fctx, v)?
             if cur.nullable_opt(v.type_id) && ins.op1 == 0 {
-                try load_tag(cur, fctx, v.type_id, base)
+                load_tag(cur, fctx, v.type_id, base)?
                 return Ok(EvalVal { op: fctx.ra.finish_gp_result(fctx.code, X16, 1, false), type_id: ins.type_id })
             }
             let pos: i64 = if ins.op1 == 0 { 0 }
-                else if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES { try cur.sum_offset(v.type_id, ins.op1 == 2) }
+                else if t.kind == CBPIR_TY_OPT || t.kind == CBPIR_TY_RES { cur.sum_offset(v.type_id, ins.op1 == 2)? }
                 else if t.kind == CBPIR_TY_ENUM { enum_tag_size(t.tag_bits) }
                 else if t.kind == CBPIR_TY_ERRUNION { 4 } else { 8 }
             return slot_val(cur, ins.type_id, base + builtin.truncate[i32](pos))
@@ -601,8 +601,8 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
 
     if op == CBPIR_OP_INSERT {
-        let agg = try eval_val(cur, unit, fctx, ins.op0)
-        let nv = try eval_val(cur, unit, fctx, ins.op2)
+        let agg = eval_val(cur, unit, fctx, ins.op0)?
+        let nv = eval_val(cur, unit, fctx, ins.op2)?
         return emit_struct_insert(cur, fctx, agg, ins.op1, nv)
     }
 
@@ -610,7 +610,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         return lower_subrange(cur, unit, fctx, ins)
     }
     if op == CBPIR_OP_SLICE_INDEX {
-        let pl = try slice_place(cur, unit, fctx, ins)
+        let pl = slice_place(cur, unit, fctx, ins)?
         return Ok(load_from_place(fctx, pl))
     }
     if op == CBPIR_OP_NEW || op == CBPIR_OP_TYPED_ALLOC || op == CBPIR_OP_SLICE_LIT {
@@ -619,17 +619,17 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_ARRAY_LIT || op == CBPIR_OP_ARRAY_REPEAT {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
-        let at = try cur.type_row(ins.type_id)
-        let al = try cur.type_layout(ins.type_id)
-        let el = try cur.type_layout(at.first)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
+        let at = cur.type_row(ins.type_id)?
+        let al = cur.type_layout(ins.type_id)?
+        let el = cur.type_layout(at.first)?
         let stride = align_up(el.size, el.align)
         let slot = fctx.ra.alloc_slot(al.size, al.align)
         if op == CBPIR_OP_ARRAY_REPEAT {
             if targs.len() < 2 { return Err(DirectError.InvalidCbpir("missing repeated value")) }
-            let v = try eval_val(cur, unit, fctx, targs.index_get(1).payload)
+            let v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
             if al.size > 0 {
-                try store_value(cur, unit, fctx, v, at.first, slot)
+                store_value(cur, unit, fctx, v, at.first, slot)?
                 // Double the initialized prefix until it covers the array.
                 let mut filled = stride
                 while filled < al.size {
@@ -642,7 +642,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         }
         let mut idx: i64 = 0
         for i in 1..targs.len() {
-            let ev = try eval_val(cur, unit, fctx, targs.index_get(i).payload)
+            let ev = eval_val(cur, unit, fctx, targs.index_get(i).payload)?
             fctx.ra.store_op_to_slot(fctx.code, ev.op, slot + builtin.truncate[i32](idx * stride), el.size, el.is_float)
             fctx.ra.release_op(ev.op)
             idx += 1
@@ -653,17 +653,17 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_ARRAY_GET || op == CBPIR_OP_ARRAY_SET || op == CBPIR_OP_ARRAY_WITH {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         if targs.len() < 2 { return Err(DirectError.InvalidCbpir("ARRAY op missing args")) }
-        let base_pl = try array_base(cur, unit, fctx, targs.index_get(0).payload, ins.opcode == CBPIR_OP_ARRAY_WITH)
+        let base_pl = array_base(cur, unit, fctx, targs.index_get(0).payload, ins.opcode == CBPIR_OP_ARRAY_WITH)?
         let address = save_address(fctx, base_pl)
-        let idx_v = try eval_val(cur, unit, fctx, targs.index_get(1).payload)
+        let idx_v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
         let array = restore_address(fctx, base_pl, address)
-        let elem_pl = try emit_array_elem_place(cur, fctx, array, idx_v)
+        let elem_pl = emit_array_elem_place(cur, fctx, array, idx_v)?
         if op == CBPIR_OP_ARRAY_GET { return Ok(load_from_place(fctx, elem_pl)) }
         if targs.len() < 3 { return Err(DirectError.InvalidCbpir("ARRAY_SET missing value")) }
         let dest = save_address(fctx, elem_pl)
-        let nv = try eval_val(cur, unit, fctx, targs.index_get(2).payload)
+        let nv = eval_val(cur, unit, fctx, targs.index_get(2).payload)?
         store_to_place(fctx, restore_address(fctx, elem_pl, dest), nv)
         fctx.ra.release_op(nv.op)
         if op == CBPIR_OP_ARRAY_WITH { return Ok(load_from_place(fctx, array)) }
@@ -673,9 +673,9 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_SLICE_LEN {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         if targs.len() < 1 { return Err(DirectError.InvalidCbpir("SLICE_LEN missing arg")) }
-        let sv = try eval_val(cur, unit, fctx, targs.index_get(0).payload)
+        let sv = eval_val(cur, unit, fctx, targs.index_get(0).payload)?
         return emit_slice_len_op(cur, fctx, sv, ins.type_id)
     }
 
@@ -685,7 +685,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
             fctx.fn_sym_ids.index_get(a64_u32_i64(ins.op0))
         } else {
             let sym = if op == CBPIR_OP_FN_ADDR { ins.op1 } else { ins.op0 }
-            let sname = try cur.sym_str(sym)
+            let sname = cur.sym_str(sym)?
             unit.intern_sym(sname)
         }
         return Ok(EvalVal { op: Operand.GlobalSym(sym_id), type_id: ins.type_id })
@@ -703,21 +703,21 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         fctx.code.adrp_add_sym(X16, fctx.fn_sym_ids.index_get(fi), 0)
         fctx.code.str_uoff(X16, SP, off, 8)
         if ins.op1 != CBPIR_NONE {
-            let ev = try eval_val(cur, unit, fctx, ins.op1)
+            let ev = eval_val(cur, unit, fctx, ins.op1)?
             fctx.code.str_uoff(fctx.ra.materialize_gp(fctx.code, ev.op, X16), SP, off + 8, 8)
             fctx.ra.release_op(ev.op)
         } else { fctx.code.str_uoff(XZR, SP, off + 8, 8) }
         return Ok(EvalVal { op: Operand.Slot(slot, 16, false, false), type_id: ins.type_id })
     }
     if op == CBPIR_OP_MAKE_DYN {
-        return emit_make_dyn_op(cur, fctx, unit, try eval_val(cur, unit, fctx, ins.op0), ins.op1, ins.type_id)
+        return emit_make_dyn_op(cur, fctx, unit, eval_val(cur, unit, fctx, ins.op0)?, ins.op1, ins.type_id)
     }
     if op == CBPIR_OP_DYN_CALL { return lower_dyn_call(cur, unit, fctx, ins) }
     if op == CBPIR_OP_FMT_SPEC { return lower_fmt_spec(cur, unit, fctx, ins) }
 
     if op == CBPIR_OP_INVOKE {
-        let callable = try eval_val(cur, unit, fctx, ins.op2)
-        let ct = try cur.type_row(callable.type_id)
+        let callable = eval_val(cur, unit, fctx, ins.op2)?
+        let ct = cur.type_row(callable.type_id)?
         let args = DomainVec[EvalVal].new(); defer args.drop()
         let fn_op = if ct.kind == CBPIR_TY_CLOSURE {
             let cs = match callable.op {
@@ -731,7 +731,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         } else { return Err(DirectError.Fallback("unsupported invoke callable")) }
         let argc = a64_u32_i64(ins.op1)
         for i in 0..argc {
-            let mut av = try eval_val(cur, unit, fctx, try cur.extra_at(a64_u32_i64(ins.op0) + i))
+            let mut av = eval_val(cur, unit, fctx, cur.extra_at(a64_u32_i64(ins.op0) + i)?)?
             if argc > 0 { av = fctx.spill_if_reg(av) }
             args.push(av)
         }
@@ -744,8 +744,8 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         return Ok(empty_val())
     }
     if op == CBPIR_OP_RETURN {
-        let rv = try eval_val(cur, unit, fctx, ins.op0)
-        if !fctx.is_terminated() { try emit_return(cur, unit, fctx, rv) }
+        let rv = eval_val(cur, unit, fctx, ins.op0)?
+        if !fctx.is_terminated() { emit_return(cur, unit, fctx, rv)? }
         return Ok(empty_val())
     }
 
@@ -756,30 +756,30 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
 
     if op == CBPIR_OP_BRANCH {
-        let cond = try eval_val(cur, unit, fctx, ins.op0)
+        let cond = eval_val(cur, unit, fctx, ins.op0)?
         if fctx.is_terminated() { return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
         let no_lbl = fctx.code.new_label(); let end_lbl = fctx.code.new_label()
         fctx.ra.emit_branch_if_zero(fctx.code, cond.op, no_lbl); fctx.ra.release_op(cond.op); fctx.spill_ssa_temps()
-        if ins.op1 != CBPIR_NONE { let _ = try lower_structured_block(cur, unit, fctx, ins.op1, false) }
+        if ins.op1 != CBPIR_NONE { let _ = lower_structured_block(cur, unit, fctx, ins.op1, false)? }
         let yes_live = !fctx.is_terminated()
         if yes_live { fctx.spill_ssa_temps(); fctx.code.b_label(end_lbl) }
         fctx.set_terminated(false); fctx.code.bind_label(no_lbl); fctx.ra.invalidate_cache()
-        if ins.op2 != CBPIR_NONE { let _ = try lower_structured_block(cur, unit, fctx, ins.op2, false) }
+        if ins.op2 != CBPIR_NONE { let _ = lower_structured_block(cur, unit, fctx, ins.op2, false)? }
         if yes_live || !fctx.is_terminated() { fctx.set_terminated(false); fctx.code.bind_label(end_lbl); fctx.ra.invalidate_cache() }
         return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE })
     }
     if op == CBPIR_OP_IF_EXPR {
-        let cond = try eval_val(cur, unit, fctx, ins.op0)
+        let cond = eval_val(cur, unit, fctx, ins.op0)?
         if fctx.is_terminated() { return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
-        let rl = try cur.type_layout(ins.type_id)
+        let rl = cur.type_layout(ins.type_id)?
         let res_slot: Option[i32] = if rl.is_void { None } else { Some(fctx.ra.alloc_slot(rl.size, rl.align)) }
         let no_lbl = fctx.code.new_label(); let end_lbl = fctx.code.new_label()
         fctx.ra.emit_branch_if_zero(fctx.code, cond.op, no_lbl); fctx.ra.release_op(cond.op); fctx.spill_ssa_temps()
         if ins.op1 != CBPIR_NONE {
-            let yv = if (ins.flags & CBPIR_IF_AUX_A) != 0 { try eval_val(cur, unit, fctx, ins.op1) }
-                else { try lower_structured_block(cur, unit, fctx, ins.op1, true) }
+            let yv = if (ins.flags & CBPIR_IF_AUX_A) != 0 { eval_val(cur, unit, fctx, ins.op1)? }
+                else { lower_structured_block(cur, unit, fctx, ins.op1, true)? }
             if !fctx.is_terminated() {
-                if let Some(rs) = res_slot { try store_value(cur, unit, fctx, yv, ins.type_id, rs) }
+                if let Some(rs) = res_slot { store_value(cur, unit, fctx, yv, ins.type_id, rs)? }
                 fctx.ra.release_op(yv.op)
             }
         }
@@ -787,10 +787,10 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         if yes_live { fctx.spill_ssa_temps(); fctx.code.b_label(end_lbl) }
         fctx.set_terminated(false); fctx.code.bind_label(no_lbl); fctx.ra.invalidate_cache()
         if ins.op2 != CBPIR_NONE {
-            let nv = if (ins.flags & CBPIR_IF_SCOPED) != 0 { try eval_val(cur, unit, fctx, ins.op2) }
-                else { try lower_structured_block(cur, unit, fctx, ins.op2, true) }
+            let nv = if (ins.flags & CBPIR_IF_SCOPED) != 0 { eval_val(cur, unit, fctx, ins.op2)? }
+                else { lower_structured_block(cur, unit, fctx, ins.op2, true)? }
             if !fctx.is_terminated() {
-                if let Some(rs) = res_slot { try store_value(cur, unit, fctx, nv, ins.type_id, rs) }
+                if let Some(rs) = res_slot { store_value(cur, unit, fctx, nv, ins.type_id, rs)? }
                 fctx.ra.release_op(nv.op)
             }
         }
@@ -802,14 +802,14 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
     if op == CBPIR_OP_WHILE {
         let targs = DomainVec[TaggedArg].new(); defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         if targs.len() < 2 { return Err(DirectError.InvalidCbpir("WHILE requires cond and body")) }
         let head_lbl = fctx.code.new_label(); let exit_lbl = fctx.code.new_label()
         fctx.spill_ssa_temps(); fctx.code.bind_label(head_lbl); fctx.ra.invalidate_cache()
-        let cond = try eval_val(cur, unit, fctx, targs.index_get(0).payload)
+        let cond = eval_val(cur, unit, fctx, targs.index_get(0).payload)?
         if !fctx.is_terminated() { fctx.ra.emit_branch_if_zero(fctx.code, cond.op, exit_lbl); fctx.ra.release_op(cond.op); fctx.spill_ssa_temps() }
         fctx.loops.push(LoopLabels { cleanup_depth: fctx.cleanups.len(), cont_lbl: head_lbl, break_lbl: exit_lbl })
-        if targs.index_get(1).tag == CBPIR_XTAG_BLOCK { let _ = try lower_structured_block(cur, unit, fctx, targs.index_get(1).payload, false) }
+        if targs.index_get(1).tag == CBPIR_XTAG_BLOCK { let _ = lower_structured_block(cur, unit, fctx, targs.index_get(1).payload, false)? }
         let _ = fctx.loops.pop()
         if !fctx.is_terminated() { fctx.spill_ssa_temps(); fctx.code.b_label(head_lbl) }
         fctx.set_terminated(false); fctx.code.bind_label(exit_lbl); fctx.ra.invalidate_cache()
@@ -819,19 +819,19 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_BREAK || op == CBPIR_OP_CONTINUE {
         if fctx.loops.len() == 0 { return Err(DirectError.InvalidCbpir("BREAK/CONTINUE outside loop")) }
         let lp = fctx.loops.index_get(fctx.loops.len() - 1)
-        try emit_cleanups_to(cur, unit, fctx, lp.cleanup_depth, None)
+        emit_cleanups_to(cur, unit, fctx, lp.cleanup_depth, None)?
         fctx.spill_ssa_temps(); fctx.code.b_label(if op == CBPIR_OP_BREAK { lp.break_lbl } else { lp.cont_lbl })
         fctx.set_terminated(true); return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE })
     }
     if op == CBPIR_OP_SWITCH {
-        let sel = try eval_val(cur, unit, fctx, ins.op2); let sl = try cur.type_layout(sel.type_id)
+        let sel = eval_val(cur, unit, fctx, ins.op2)?; let sl = cur.type_layout(sel.type_id)?
         let sel_slot = fctx.ra.alloc_slot(if sl.size >= 16 { 16 } else { 8 }, if sl.size >= 16 { 16 } else { 8 })
         fctx.ra.store_op_to_slot(fctx.code, sel.op, sel_slot, sl.size, false); fctx.ra.release_op(sel.op); fctx.spill_ssa_temps()
-        let def_blk = try cur.extra_at(a64_u32_i64(ins.op0)); let num_cases = (a64_u32_i64(ins.op1) - 1) / 2
+        let def_blk = cur.extra_at(a64_u32_i64(ins.op0))?; let num_cases = (a64_u32_i64(ins.op1) - 1) / 2
         let def_lbl = fctx.code.new_label(); let end_lbl = fctx.code.new_label()
         let case_lbls = DomainVec[u32].new(); defer case_lbls.drop()
         for ci in 0..num_cases {
-            let cval = builtin.bitcast[i64]((try cur.const_row(try cur.extra_at(a64_u32_i64(ins.op0) + 1 + ci * 2))).bits_or_off)
+            let cval = builtin.bitcast[i64]((cur.const_row(cur.extra_at(a64_u32_i64(ins.op0) + 1 + ci * 2)?)?).bits_or_off)
             let clbl = fctx.code.new_label(); case_lbls.push(clbl)
             if sl.size == 16 {
                 fctx.code.ldr_uoff(X16, SP, builtin.to[i64](sel_slot), 8, false)
@@ -850,12 +850,12 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         let mut any_live = false
         for ci in 0..num_cases {
             fctx.set_terminated(false); fctx.code.bind_label(case_lbls.index_get(ci)); fctx.ra.invalidate_cache()
-            let _ = try lower_structured_block(cur, unit, fctx, try cur.extra_at(a64_u32_i64(ins.op0) + 2 + ci * 2), false)
+            let _ = lower_structured_block(cur, unit, fctx, cur.extra_at(a64_u32_i64(ins.op0) + 2 + ci * 2)?, false)?
             if !fctx.is_terminated() { fctx.spill_ssa_temps(); fctx.code.b_label(end_lbl); any_live = true }
         }
         fctx.set_terminated(false); fctx.code.bind_label(def_lbl); fctx.ra.invalidate_cache()
         if def_blk != CBPIR_NONE && a64_u32_i64(def_blk) < a64_u32_i64(fctx.pod.blocks_len) {
-            let _ = try lower_structured_block(cur, unit, fctx, def_blk, false)
+            let _ = lower_structured_block(cur, unit, fctx, def_blk, false)?
         }
         if !fctx.is_terminated() { fctx.spill_ssa_temps(); any_live = true }
         if any_live { fctx.set_terminated(false); fctx.code.bind_label(end_lbl); fctx.ra.invalidate_cache() }
@@ -865,13 +865,13 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_ASSERT {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         if targs.len() < 2 { return Err(DirectError.InvalidCbpir("ASSERT missing args")) }
-        let ok_v = try eval_val(cur, unit, fctx, targs.index_get(0).payload)
+        let ok_v = eval_val(cur, unit, fctx, targs.index_get(0).payload)?
         let ok_lbl = fctx.code.new_label()
         fctx.ra.emit_branch_if_nonzero(fctx.code, ok_v.op, ok_lbl)
         fctx.ra.release_op(ok_v.op)
-        let msg_v = try eval_val(cur, unit, fctx, targs.index_get(1).payload)
+        let msg_v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
         emit_assert_fail_call(cur, fctx, unit, msg_v)
         fctx.code.bind_label(ok_lbl)
         fctx.ra.invalidate_cache()
@@ -881,13 +881,13 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if op == CBPIR_OP_WITH_EXPR {
         let targs = DomainVec[TaggedArg].new()
         defer targs.drop()
-        try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+        cur.parse_tagged_args(ins.op0, ins.op1, targs)?
         let mut body_blk: u32 = CBPIR_NONE
         for i in 0..targs.len() {
             let a = targs.index_get(i)
             if a.tag == CBPIR_XTAG_BLOCK { body_blk = a.payload }
             else if a.tag == CBPIR_XTAG_VALUE && a64_u32_i64(a.payload) < a64_u32_i64(fctx.pod.insts_len) {
-                let sub = try cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(a.payload))
+                let sub = cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(a.payload))?
                 if sub.opcode == CBPIR_OP_MEM_OP {
                     return Err(DirectError.Fallback("WITH_EXPR with mem/ctx manager"))
                 }
@@ -904,7 +904,7 @@ fn lower_for_loop(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
                   ins: CbpirInst) -> Result[EvalVal, DirectError] {
     let targs = DomainVec[TaggedArg].new()
     defer targs.drop()
-    try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+    cur.parse_tagged_args(ins.op0, ins.op1, targs)?
     if targs.len() < 3 { return Err(DirectError.InvalidCbpir("FOR requires >= 3 args")) }
 
     let mut bind_sym: u32 = CBPIR_NONE
@@ -915,13 +915,13 @@ fn lower_for_loop(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     let mut inclusive = false
 
     if targs.len() >= 5 && targs.index_get(3).tag == CBPIR_XTAG_BINDING && targs.index_get(4).tag == CBPIR_XTAG_BLOCK {
-        start_v = try eval_val(cur, unit, fctx, targs.index_get(0).payload)
-        end_v = try eval_val(cur, unit, fctx, targs.index_get(1).payload)
+        start_v = eval_val(cur, unit, fctx, targs.index_get(0).payload)?
+        end_v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
         let inc_arg = targs.index_get(2)
         if inc_arg.tag == CBPIR_XTAG_CONST {
-            inclusive = (try cur.const_row(inc_arg.payload)).bits_or_off != 0
+            inclusive = (cur.const_row(inc_arg.payload)?).bits_or_off != 0
         } else if inc_arg.tag == CBPIR_XTAG_SYM {
-            let s = try cur.sym_str(inc_arg.payload)
+            let s = cur.sym_str(inc_arg.payload)?
             inclusive = s == "1" || s == "true"
         }
         bind_sym = targs.index_get(3).payload
@@ -930,17 +930,17 @@ fn lower_for_loop(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     } else if targs.len() >= 4 && targs.index_get(3).tag == CBPIR_XTAG_BLOCK {
         bind_sym = targs.index_get(0).payload
         bind_tid = targs.index_get(0).extra
-        start_v = try eval_val(cur, unit, fctx, targs.index_get(1).payload)
-        end_v = try eval_val(cur, unit, fctx, targs.index_get(2).payload)
+        start_v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
+        end_v = eval_val(cur, unit, fctx, targs.index_get(2).payload)?
         body_blk = targs.index_get(3).payload
     } else {
         bind_sym = targs.index_get(0).payload
         bind_tid = targs.index_get(0).extra
-        end_v = try eval_val(cur, unit, fctx, targs.index_get(1).payload)
+        end_v = eval_val(cur, unit, fctx, targs.index_get(1).payload)?
         body_blk = targs.index_get(2).payload
     }
     if bind_tid == CBPIR_NONE { bind_tid = start_v.type_id }
-    let bl = try cur.type_layout(bind_tid); let is_uns = !bl.is_signed; let is64 = bl.size > 4; let is128 = bl.size == 16
+    let bl = cur.type_layout(bind_tid)?; let is_uns = !bl.is_signed; let is64 = bl.size > 4; let is128 = bl.size == 16
     let slot_sz: i64 = if is128 { 16 } else { 8 }
     let idx_slot = fctx.ra.alloc_slot(slot_sz, slot_sz); let end_slot = fctx.ra.alloc_slot(slot_sz, slot_sz)
     fctx.ra.store_op_to_slot(fctx.code, start_v.op, idx_slot, slot_sz, false); fctx.ra.store_op_to_slot(fctx.code, end_v.op, end_slot, slot_sz, false)
@@ -972,11 +972,11 @@ fn lower_for_loop(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
     let saved_locals = fctx.locals.len()
     if bind_sym != CBPIR_NONE {
-        if unit.debug_files.len() > 0 { record_slot(unit, try cur.sym_str(bind_sym), idx_slot, false) }
+        if unit.debug_files.len() > 0 { record_slot(unit, cur.sym_str(bind_sym)?, idx_slot, false) }
         fctx.locals.push(LocalSlot { name_sym: bind_sym, slot_off: idx_slot, type_id: bind_tid, size: bl.size, is_float: false, is_signed: !is_uns, is_ptr_indirect: false })
     }
     fctx.loops.push(LoopLabels { cleanup_depth: fctx.cleanups.len(), cont_lbl: step_lbl, break_lbl: exit_lbl })
-    if body_blk != CBPIR_NONE { let _ = try lower_structured_block(cur, unit, fctx, body_blk, false) }
+    if body_blk != CBPIR_NONE { let _ = lower_structured_block(cur, unit, fctx, body_blk, false)? }
     let _ = fctx.loops.pop()
     while fctx.locals.len() > saved_locals { let _ = fctx.locals.pop() }
     fctx.set_terminated(false); fctx.code.bind_label(step_lbl); fctx.ra.invalidate_cache()
@@ -1008,14 +1008,14 @@ fn lower_for_loop(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
 
 fn lower_dyn_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: CbpirInst) -> Result[EvalVal, DirectError] {
     let targs = DomainVec[TaggedArg].new(); defer targs.drop()
-    try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+    cur.parse_tagged_args(ins.op0, ins.op1, targs)?
     if targs.len() < 4 { return Err(DirectError.InvalidCbpir("DYN_CALL requires >= 4 args")) }
     let mut method_idx: i64 = 0
     if targs.index_get(1).tag == CBPIR_XTAG_CONST {
-        method_idx = builtin.bitcast[i64]((try cur.const_row(targs.index_get(1).payload)).bits_or_off)
+        method_idx = builtin.bitcast[i64]((cur.const_row(targs.index_get(1).payload)?).bits_or_off)
     }
     let ret_tid = if targs.index_get(2).tag == CBPIR_XTAG_TYPE { targs.index_get(2).payload } else { ins.type_id }
-    let recv = try eval_val(cur, unit, fctx, targs.index_get(3).payload)
+    let recv = eval_val(cur, unit, fctx, targs.index_get(3).payload)?
     let rslot = match recv.op {
         Operand.Slot(o, _, _, _) => o,
         _ => { let s = fctx.ra.alloc_slot(16, 8); fctx.ra.store_op_to_slot(fctx.code, recv.op, s, 16, false); s },
@@ -1028,7 +1028,7 @@ fn lower_dyn_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cb
     let args = DomainVec[EvalVal].new(); defer args.drop()
     args.push(EvalVal { op: Operand.Slot(rslot, 8, false, false), type_id: CBPIR_NONE })
     for i in 4..targs.len() {
-        let mut av = try eval_val(cur, unit, fctx, targs.index_get(i).payload)
+        let mut av = eval_val(cur, unit, fctx, targs.index_get(i).payload)?
         av = fctx.spill_if_reg(av); args.push(av)
     }
     return emit_aapcs64_call_seq(cur, fctx, unit, args, false, true, None, Some(Operand.Slot(fn_slot, 8, false, false)), ret_tid)
@@ -1036,7 +1036,7 @@ fn lower_dyn_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cb
 
 fn lower_fmt_spec(cur: CbpirCursor, mut unit: ObjUnit, mut fctx: FnLowerCtx, ins: CbpirInst) -> Result[EvalVal, DirectError] {
     let targs = DomainVec[TaggedArg].new(); defer targs.drop()
-    try cur.parse_tagged_args(ins.op0, ins.op1, targs)
+    cur.parse_tagged_args(ins.op0, ins.op1, targs)?
     let buf_slot = fctx.ra.alloc_slot(8, 8); let boff = builtin.to[i64](buf_slot)
     fctx.spill_ssa_temps()
     fctx.code.bl_sym(unit.intern_sym("keel_buf_new"))
@@ -1046,10 +1046,10 @@ fn lower_fmt_spec(cur: CbpirCursor, mut unit: ObjUnit, mut fctx: FnLowerCtx, ins
     while ti < targs.len() {
         let a0 = targs.index_get(ti)
         if a0.tag == CBPIR_XTAG_CONST && a64_u32_i64(a0.payload) < cur.const_count {
-            let c = try cur.const_row(a0.payload)
+            let c = cur.const_row(a0.payload)?
             if c.len_or_hi > 0 {
-                let piece = try cur.slice_str(builtin.bitcast[i64](c.bits_or_off), a64_u32_i64(c.len_or_hi))
-                let psym = try unit.intern_cstr(piece)
+                let piece = cur.slice_str(builtin.bitcast[i64](c.bits_or_off), a64_u32_i64(c.len_or_hi))?
+                let psym = unit.intern_cstr(piece)?
                 fctx.spill_ssa_temps()
                 fctx.code.ldr_uoff(X0, SP, boff, 8, false); fctx.code.adrp_add_sym(X1, psym, 0)
                 fctx.code.mov_imm64(X2, a64_u32_i64(c.len_or_hi)); fctx.code.bl_sym(b_span); fctx.ra.invalidate_cache()
@@ -1058,16 +1058,16 @@ fn lower_fmt_spec(cur: CbpirCursor, mut unit: ObjUnit, mut fctx: FnLowerCtx, ins
         ti += 1
         if ti + 1 >= targs.len() { break }
         let sp_arg = targs.index_get(ti)
-        let mut spec = if sp_arg.tag == CBPIR_XTAG_SYM { try cur.sym_str(sp_arg.payload) }
+        let mut spec = if sp_arg.tag == CBPIR_XTAG_SYM { cur.sym_str(sp_arg.payload)? }
             else if sp_arg.tag == CBPIR_XTAG_CONST && a64_u32_i64(sp_arg.payload) < cur.const_count {
-                let sc = try cur.const_row(sp_arg.payload)
-                try cur.slice_str(builtin.bitcast[i64](sc.bits_or_off), a64_u32_i64(sc.len_or_hi))
+                let sc = cur.const_row(sp_arg.payload)?
+                cur.slice_str(builtin.bitcast[i64](sc.bits_or_off), a64_u32_i64(sc.len_or_hi))?
             } else { "" }
         if spec == "-" { spec = "" }
-        let item = try eval_val(cur, unit, fctx, targs.index_get(ti + 1).payload)
+        let item = eval_val(cur, unit, fctx, targs.index_get(ti + 1).payload)?
         ti += 2
         if fctx.is_terminated() { return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
-        try emit_fmt_push_item(cur, fctx, unit, buf_slot, spec, item)
+        emit_fmt_push_item(cur, fctx, unit, buf_slot, spec, item)?
     }
     let out_slot = fctx.ra.alloc_slot(24, 8)
     let txt_s = fctx.ra.alloc_slot(8, 8); let len_s = fctx.ra.alloc_slot(8, 8)
@@ -1092,7 +1092,7 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         defer args.drop()
         let argc = a64_u32_i64(ins.op1)
         for i in 0..argc {
-            let mut av = try eval_val(cur, unit, fctx, try cur.extra_at(a64_u32_i64(ins.op0) + i))
+            let mut av = eval_val(cur, unit, fctx, cur.extra_at(a64_u32_i64(ins.op0) + i)?)?
             if argc > 1 { av = fctx.spill_if_reg(av) }
             args.push(av)
         }
@@ -1100,16 +1100,16 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
     let is_sym = (ins.flags & CBPIR_IF_AUX_A) != 0
     if is_sym {
-        let name = try cur.sym_str(ins.op2)
+        let name = cur.sym_str(ins.op2)?
         if name == "__keel_likely" || name == "__keel_unlikely" {
             if ins.op1 >= 1 {
-                return eval_val(cur, unit, fctx, try cur.extra_at(a64_u32_i64(ins.op0)))
+                return eval_val(cur, unit, fctx, cur.extra_at(a64_u32_i64(ins.op0))?)
             }
             return Ok(EvalVal { op: Operand.Void, type_id: ins.type_id })
         }
         if name == "keel_str_concat" && ins.op1 >= 2 {
-            let a = try eval_val(cur, unit, fctx, try cur.extra_at(a64_u32_i64(ins.op0)))
-            let b = try eval_val(cur, unit, fctx, try cur.extra_at(a64_u32_i64(ins.op0) + 1))
+            let a = eval_val(cur, unit, fctx, cur.extra_at(a64_u32_i64(ins.op0))?)?
+            let b = eval_val(cur, unit, fctx, cur.extra_at(a64_u32_i64(ins.op0) + 1)?)?
             let mut syn = ins
             syn.opcode = CBPIR_OP_STR_CONCAT
             return emit_binary_expr(cur, fctx, unit, syn, a, b)
@@ -1132,7 +1132,7 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         defer args.drop()
         let argc = a64_u32_i64(ins.op1)
         for i in 0..argc {
-            let mut av = try eval_val(cur, unit, fctx, try cur.extra_at(a64_u32_i64(ins.op0) + i))
+            let mut av = eval_val(cur, unit, fctx, cur.extra_at(a64_u32_i64(ins.op0) + i)?)?
             if argc > 1 { av = fctx.spill_if_reg(av) }
             args.push(av)
         }
@@ -1144,8 +1144,8 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     if callee_id < 0 || callee_id >= cur.func_count {
         return Err(DirectError.InvalidCbpir("call callee FuncId out of bounds"))
     }
-    let cf = try cur.func_row(callee_id)
-    let cname = try cur.sym_str(cf.name_sym)
+    let cf = cur.func_row(callee_id)?
+    let cname = cur.sym_str(cf.name_sym)?
     if cname == "keel_task_is_cancelled" {
         if let Some(slot) = fctx.cleanup_cancelled {
             return Ok(EvalVal { op: Operand.Slot(slot, 1, false, false), type_id: cf.ret_type })
@@ -1153,18 +1153,18 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
     let out_tid = if ins.type_id != CBPIR_NONE { ins.type_id } else { cf.ret_type }
     if str_starts_with_ascii(cname, "$ffi.slice_ptr.") {
-        let sl = try eval_val(cur, unit, fctx, try cur.extra_at(a64_u32_i64(ins.op0)))
-        return slot_val(cur, out_tid, try staged(cur, fctx, sl))
+        let sl = eval_val(cur, unit, fctx, cur.extra_at(a64_u32_i64(ins.op0))?)?
+        return slot_val(cur, out_tid, staged(cur, fctx, sl)?)
     }
     if str_starts_with_ascii(cname, "$scoped_mut.address.") {
-        let id = try cur.extra_at(a64_u32_i64(ins.op0))
+        let id = cur.extra_at(a64_u32_i64(ins.op0))?
         if str_starts_with_ascii(cname, "$scoped_mut.address.ref.") {
-            let v = try eval_val(cur, unit, fctx, id)
+            let v = eval_val(cur, unit, fctx, id)?
             return Ok(EvalVal { op: v.op, type_id: out_tid })
         }
         let pl = eval_place(cur, unit, fctx, id) catch {
-            let v = try snapshot(cur, fctx, try eval_val(cur, unit, fctx, id))
-            return Ok(EvalVal { op: Operand.StackAddr(try staged(cur, fctx, v)), type_id: out_tid })
+            let v = snapshot(cur, fctx, eval_val(cur, unit, fctx, id)?)?
+            return Ok(EvalVal { op: Operand.StackAddr(staged(cur, fctx, v)?), type_id: out_tid })
         }
         return Ok(EvalVal { op: place_pointer(pl), type_id: out_tid })
     }
@@ -1187,24 +1187,24 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     let args = DomainVec[EvalVal].new()
     defer args.drop()
     for i in 0..a64_u32_i64(ins.op1) {
-        let aid = try cur.extra_at(a64_u32_i64(ins.op0) + i)
+        let aid = cur.extra_at(a64_u32_i64(ins.op0) + i)?
         let scoped = i < a64_u32_i64(cf.params_len) &&
-            ((try cur.field_row(a64_u32_i64(cf.params_start) + i)).flags & CBPIR_FIELDF_SCOPED_MUT) != 0
+            ((cur.field_row(a64_u32_i64(cf.params_start) + i)?).flags & CBPIR_FIELDF_SCOPED_MUT) != 0
         if (i == 0 && borrowed) || scoped {
             let pl = eval_place(cur, unit, fctx, aid) catch {
-                let v = try eval_val(cur, unit, fctx, aid)
+                let v = eval_val(cur, unit, fctx, aid)?
                 // ALLOCA already yields the address of the initialized copy
                 // for an implicit mut argument, even when the value is a pointer.
                 if let Operand.StackAddr(_) = v.op {
                     args.push(EvalVal { op: v.op, type_id: CBPIR_NONE })
                     continue
                 }
-                let vl = try cur.type_layout(v.type_id)
+                let vl = cur.type_layout(v.type_id)?
                 let s = fctx.ra.alloc_slot(vl.size, vl.align)
                 fctx.ra.store_op_to_slot(fctx.code, v.op, s, vl.size, vl.is_float)
                 PlaceAddr { reg: SP, sp_offset: Some(s), type_id: v.type_id, size: vl.size, is_float: false, is_signed: false }
             }
-            let expected = (try cur.field_row(a64_u32_i64(cf.params_start) + i)).type_id
+            let expected = (cur.field_row(a64_u32_i64(cf.params_start) + i)?).type_id
             if cur.is_ptr_like(pl.type_id) && !cur.is_ptr_like(expected) {
                 let ptr = fctx.spill_if_reg(load_from_place(fctx, pl))
                 args.push(EvalVal { op: ptr.op, type_id: CBPIR_NONE })
@@ -1215,17 +1215,17 @@ fn lower_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
             }
             continue
         }
-        let mut av = try eval_val(cur, unit, fctx, aid)
+        let mut av = eval_val(cur, unit, fctx, aid)?
         if i < a64_u32_i64(cf.params_len) {
-            let expected_tid = (try cur.field_row(a64_u32_i64(cf.params_start) + i)).type_id
-            av = try coerce_val(cur, unit, fctx, av, expected_tid)
+            let expected_tid = (cur.field_row(a64_u32_i64(cf.params_start) + i)?).type_id
+            av = coerce_val(cur, unit, fctx, av, expected_tid)?
         }
         if a64_u32_i64(ins.op1) > 1 { av = fctx.spill_if_reg(av) }
         args.push(av)
     }
     let sym_id = fctx.fn_sym_ids.index_get(callee_id)
     let ret_tid = if ins.type_id != CBPIR_NONE { ins.type_id } else { cf.ret_type }
-    let large_abi = try fn_uses_large_agg_abi(cur, cf)
+    let large_abi = fn_uses_large_agg_abi(cur, cf)?
     return emit_aapcs64_call_seq(cur, fctx, unit, args, is_ext, large_abi, Some(sym_id), None, ret_tid)
 }
 
@@ -1234,13 +1234,13 @@ fn empty_val() -> EvalVal {
 }
 
 fn slot_val(cur: CbpirCursor, tid: u32, slot: i32) -> Result[EvalVal, DirectError] {
-    let l = try cur.type_layout(tid)
+    let l = cur.type_layout(tid)?
     if l.is_void { return Ok(empty_val()) }
     return Ok(EvalVal { op: Operand.Slot(slot, a64_i64_u32(l.size), l.is_signed, l.is_float), type_id: tid })
 }
 
 fn snapshot(cur: CbpirCursor, mut fctx: FnLowerCtx, val: EvalVal) -> Result[EvalVal, DirectError] {
-    let l = try cur.type_layout(val.type_id)
+    let l = cur.type_layout(val.type_id)?
     if l.is_void { return Ok(val) }
     let s = fctx.ra.alloc_slot(l.size, l.align)
     fctx.ra.store_op_to_slot(fctx.code, val.op, s, l.size, l.is_float)
@@ -1250,7 +1250,7 @@ fn snapshot(cur: CbpirCursor, mut fctx: FnLowerCtx, val: EvalVal) -> Result[Eval
 
 fn staged(cur: CbpirCursor, mut fctx: FnLowerCtx, val: EvalVal) -> Result[i32, DirectError] {
     if let Operand.Slot(s, _, _, _) = val.op { return Ok(s) }
-    let v = try snapshot(cur, fctx, val)
+    let v = snapshot(cur, fctx, val)?
     if let Operand.Slot(s, _, _, _) = v.op { return Ok(s) }
     return Err(DirectError.Fallback("missing aggregate operand"))
 }
@@ -1286,7 +1286,7 @@ fn emit_cleanups_to(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
             }
         }
         fctx.shield_cleanup = false
-        let _ = try lower_structured_block(cur, unit, fctx, c.defer_block, false)
+        let _ = lower_structured_block(cur, unit, fctx, c.defer_block, false)?
         fctx.shield_cleanup = outer
         fctx.code.bind_label(skip)
         if c.is_errdefer { fctx.set_terminated(false) }
@@ -1308,20 +1308,20 @@ fn emit_return(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal
     let mut error_tag: Option[i32] = None
     if let Some(rs) = fctx.ret_slot {
         let tid = fctx.ret_type
-        try store_value(cur, unit, fctx, v, tid, rs)
-        let t = try cur.type_row(tid)
+        store_value(cur, unit, fctx, v, tid, rs)?
+        let t = cur.type_row(tid)?
         if t.kind == CBPIR_TY_RES || (t.kind == CBPIR_TY_OPT && !cur.nullable_opt(tid)) { error_tag = Some(rs) }
     }
     fctx.spill_ssa_temps()
-    try emit_cleanups_to(cur, unit, fctx, 0, error_tag)
+    emit_cleanups_to(cur, unit, fctx, 0, error_tag)?
     fctx.code.b_label(fctx.epilogue_lbl)
     fctx.set_terminated(true)
     return Ok(void)
 }
 
 fn widen_union(cur: CbpirCursor, mut fctx: FnLowerCtx, v: EvalVal, tid: u32, member: u32) -> Result[EvalVal, DirectError] {
-    let l = try cur.type_layout(tid)
-    let sl = try cur.type_layout(v.type_id)
+    let l = cur.type_layout(tid)?
+    let sl = cur.type_layout(v.type_id)?
     if sl.size + 4 > l.size { return Err(DirectError.Fallback("error member too large")) }
     let s = fctx.ra.alloc_slot(l.size, l.align)
     fctx.ra.zero_slot(fctx.code, s, l.size)
@@ -1333,16 +1333,16 @@ fn widen_union(cur: CbpirCursor, mut fctx: FnLowerCtx, v: EvalVal, tid: u32, mem
 
 fn coerce_val(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal, tid: u32) -> Result[EvalVal, DirectError] {
     if tid == CBPIR_NONE || tid == v.type_id { return Ok(v) }
-    let l = try cur.type_layout(tid)
+    let l = cur.type_layout(tid)?
     if l.is_void { return Ok(empty_val()) }
     if let Operand.Void = v.op {
         let s = fctx.ra.alloc_slot(l.size, l.align)
         fctx.ra.zero_slot(fctx.code, s, l.size)
         return slot_val(cur, tid, s)
     }
-    let t = try cur.type_row(tid)
-    let src = try cur.type_row(v.type_id)
-    let sl = try cur.type_layout(v.type_id)
+    let t = cur.type_row(tid)?
+    let src = cur.type_row(v.type_id)?
+    let sl = cur.type_layout(v.type_id)?
     if src.kind == CBPIR_TY_REF && src.first == tid {
         fctx.ra.load_into_gp(fctx.code, v.op, X17)
         fctx.ra.release_op(v.op)
@@ -1361,14 +1361,14 @@ fn coerce_val(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal,
     }
     if src.kind == CBPIR_TY_ENUM && t.kind == CBPIR_TY_ERRUNION {
         for i in 0..a64_u32_i64(t.extra_len) {
-            if (try cur.extra_at(a64_u32_i64(t.extra_start) + i)) == v.type_id {
+            if (cur.extra_at(a64_u32_i64(t.extra_start) + i)?) == v.type_id {
                 return widen_union(cur, fctx, v, tid, a64_i64_u32(i))
             }
         }
         return Err(DirectError.Fallback("unmatched error union member"))
     }
     if src.kind == CBPIR_TY_CLOSURE && cur.is_ptr_like(tid) {
-        return slot_val(cur, tid, try staged(cur, fctx, v))
+        return slot_val(cur, tid, staged(cur, fctx, v)?)
     }
     if t.kind == CBPIR_TY_CLOSURE && cur.is_ptr_like(v.type_id) {
         let s = fctx.ra.alloc_slot(16, 8)
@@ -1377,10 +1377,10 @@ fn coerce_val(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal,
         return slot_val(cur, tid, s)
     }
     if src.kind == CBPIR_TY_ARRAY && (t.kind == CBPIR_TY_SLICE || t.kind == CBPIR_TY_SLICE_MUT) {
-        let el = try cur.payload_layout(src.first, 0)
+        let el = cur.payload_layout(src.first, 0)?
         if el.size == 0 { return Err(DirectError.Fallback("slice of zero sized elements")) }
-        let copy = try snapshot(cur, fctx, v)
-        let arr = try staged(cur, fctx, copy)
+        let copy = snapshot(cur, fctx, v)?
+        let arr = staged(cur, fctx, copy)?
         let s = fctx.ra.alloc_slot(16, 8)
         fctx.ra.store_op_to_slot(fctx.code, Operand.StackAddr(arr), s, 8, false)
         fctx.ra.store_op_to_slot(fctx.code, Operand.Imm(sl.size / el.size, 8, false), s + 8, 8, false)
@@ -1391,10 +1391,10 @@ fn coerce_val(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal,
 }
 
 fn store_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal, tid: u32, s: i32) -> Result[void, DirectError] {
-    let l = try cur.type_layout(tid)
+    let l = cur.type_layout(tid)?
     if l.is_void { return Ok(void) }
     if let Operand.Void = v.op { fctx.ra.zero_slot(fctx.code, s, l.size); return Ok(void) }
-    let cv = try coerce_val(cur, unit, fctx, v, tid)
+    let cv = coerce_val(cur, unit, fctx, v, tid)?
     fctx.ra.store_op_to_slot(fctx.code, cv.op, s, l.size, l.is_float)
     fctx.ra.release_op(cv.op)
     return Ok(void)
@@ -1402,18 +1402,18 @@ fn store_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, v: EvalVal
 
 fn wrap_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
               tid: u32, kind: u32, val: EvalVal) -> Result[EvalVal, DirectError] {
-    let t = try cur.type_row(tid)
-    let l = try cur.type_layout(tid)
+    let t = cur.type_row(tid)?
+    let l = cur.type_layout(tid)?
     let s = fctx.ra.alloc_slot(l.size, l.align)
     fctx.ra.zero_slot(fctx.code, s, l.size)
     if kind != CBPIR_WRAP_NONE {
         let failure = kind == CBPIR_WRAP_ERR
         let inner = if failure { t.second } else { t.first }
-        let pos = try cur.sum_offset(tid, failure)
+        let pos = cur.sum_offset(tid, failure)?
         if (kind == CBPIR_WRAP_SOME || kind == CBPIR_WRAP_OK) && !cur.nullable_opt(tid) {
             fctx.ra.store_op_to_slot(fctx.code, Operand.Imm(1, 1, false), s, 1, false)
         }
-        try store_value(cur, unit, fctx, val, inner, s + builtin.truncate[i32](pos))
+        store_value(cur, unit, fctx, val, inner, s + builtin.truncate[i32](pos))?
     }
     return slot_val(cur, tid, s)
 }
@@ -1421,19 +1421,19 @@ fn wrap_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
 fn lower_enum_ctor(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: CbpirInst) -> Result[EvalVal, DirectError] {
     let args = DomainVec[TaggedArg].new()
     defer args.drop()
-    try cur.parse_tagged_args(ins.op0, ins.op1, args)
-    let t = try cur.type_row(ins.type_id)
+    cur.parse_tagged_args(ins.op0, ins.op1, args)?
+    let t = cur.type_row(ins.type_id)?
     let width = enum_tag_size(t.tag_bits)
-    let l = try cur.type_layout(ins.type_id)
+    let l = cur.type_layout(ins.type_id)?
     let s = fctx.ra.alloc_slot(l.size, l.align)
     fctx.ra.zero_slot(fctx.code, s, l.size)
     let mut tag: i64 = 0
     if args.len() >= 3 {
         let a = args.index_get(2)
         if a.tag == CBPIR_XTAG_CONST {
-            tag = builtin.bitcast[i64]((try cur.const_row(a.payload)).bits_or_off)
+            tag = builtin.bitcast[i64]((cur.const_row(a.payload)?).bits_or_off)
         } else if a.tag == CBPIR_XTAG_SYM {
-            let sym = try cur.sym_str(a.payload)
+            let sym = cur.sym_str(a.payload)?
             let name = sym.as_bytes()
             for i in 0..name.len() {
                 let c = builtin.to[i64](name[i])
@@ -1444,10 +1444,10 @@ fn lower_enum_ctor(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
     fctx.ra.store_op_to_slot(fctx.code, Operand.Imm(tag, a64_i64_u32(width), false), s, width, false)
     let mut pos = width
     for i in 3..args.len() {
-        let v = try eval_val(cur, unit, fctx, args.index_get(i).payload)
-        let vl = try cur.type_layout(v.type_id)
+        let v = eval_val(cur, unit, fctx, args.index_get(i).payload)?
+        let vl = cur.type_layout(v.type_id)?
         if pos + vl.size > l.size { return Err(DirectError.Fallback("enum payload overflow")) }
-        try store_value(cur, unit, fctx, v, v.type_id, s + builtin.truncate[i32](pos))
+        store_value(cur, unit, fctx, v, v.type_id, s + builtin.truncate[i32](pos))?
         pos += variant_stride(vl.size)
     }
     return slot_val(cur, ins.type_id, s)
@@ -1455,15 +1455,15 @@ fn lower_enum_ctor(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
 
 // Load a logical tag, including the niche representation of optional references.
 fn load_tag(cur: CbpirCursor, mut fctx: FnLowerCtx, tid: u32, s: i32) -> Result[void, DirectError] {
-    let t = try cur.type_row(tid)
+    let t = cur.type_row(tid)?
     let off = builtin.to[i64](s)
     if cur.nullable_opt(tid) {
-        let dyn_opt = (try cur.type_row(t.first)).kind == CBPIR_TY_DYN
+        let dyn_opt = (cur.type_row(t.first)?).kind == CBPIR_TY_DYN
         fctx.code.ldr_uoff(X16, SP, off + (if dyn_opt { 8 } else { 0 }), 8, false)
         fctx.code.cmp_imm(X16, 0, true)
         fctx.code.cset(X16, Cond.Ne, false)
     } else {
-        let l = try cur.type_layout(tid)
+        let l = cur.type_layout(tid)?
         let width = if t.kind == CBPIR_TY_ENUM { enum_tag_size(t.tag_bits) }
             else if t.kind == CBPIR_TY_ERRUNION { 4 }
             else if t.kind == CBPIR_TY_RES || t.kind == CBPIR_TY_OPT { 1 }
@@ -1475,11 +1475,11 @@ fn load_tag(cur: CbpirCursor, mut fctx: FnLowerCtx, tid: u32, s: i32) -> Result[
 }
 
 fn bind_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, sym: u32, tid: u32, v: EvalVal) -> Result[void, DirectError] {
-    let l = try cur.type_layout(tid)
+    let l = cur.type_layout(tid)?
     if l.is_void || sym == CBPIR_NONE { return Ok(void) }
     let s = fctx.ra.alloc_slot(l.size, l.align)
-    try store_value(cur, unit, fctx, v, tid, s)
-    if unit.debug_files.len() > 0 { record_slot(unit, try cur.sym_str(sym), s, false) }
+    store_value(cur, unit, fctx, v, tid, s)?
+    if unit.debug_files.len() > 0 { record_slot(unit, cur.sym_str(sym)?, s, false) }
     fctx.locals.push(LocalSlot { name_sym: sym, slot_off: s, type_id: tid, size: l.size,
         is_float: l.is_float, is_signed: l.is_signed, is_ptr_indirect: false })
     return Ok(void)
@@ -1488,31 +1488,31 @@ fn bind_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, sym: u32, t
 fn lower_propagate(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: CbpirInst) -> Result[EvalVal, DirectError] {
     let args = DomainVec[TaggedArg].new()
     defer args.drop()
-    try cur.parse_tagged_args(ins.op0, ins.op1, args)
+    cur.parse_tagged_args(ins.op0, ins.op1, args)?
     if args.len() < 1 { return Err(DirectError.InvalidCbpir("missing propagation operand")) }
-    let v = try eval_val(cur, unit, fctx, args.index_get(0).payload)
+    let v = eval_val(cur, unit, fctx, args.index_get(0).payload)?
     if fctx.is_terminated() { return Ok(empty_val()) }
-    let t = try cur.type_row(v.type_id)
-    let src = try staged(cur, fctx, v)
-    let ok = try cur.type_layout(t.first)
+    let t = cur.type_row(v.type_id)?
+    let src = staged(cur, fctx, v)?
+    let ok = cur.type_layout(t.first)?
     let result = fctx.ra.alloc_slot(ok.size, ok.align)
     let yes = fctx.code.new_label()
     let done = fctx.code.new_label()
     fctx.spill_ssa_temps()
-    try load_tag(cur, fctx, v.type_id, src)
+    load_tag(cur, fctx, v.type_id, src)?
     fctx.code.cbnz_label(X16, yes, false)
     let mut failure = empty_val()
     if t.kind == CBPIR_TY_RES {
-        let pos = try cur.sum_offset(v.type_id, true)
-        failure = try slot_val(cur, t.second, src + builtin.truncate[i32](pos))
+        let pos = cur.sum_offset(v.type_id, true)?
+        failure = slot_val(cur, t.second, src + builtin.truncate[i32](pos))?
     }
     if ins.opcode == CBPIR_OP_TRY {
         if args.len() > 1 && args.index_get(1).tag == CBPIR_XTAG_VALUE {
-            let _ = try eval_val(cur, unit, fctx, args.index_get(1).payload)
+            let _ = eval_val(cur, unit, fctx, args.index_get(1).payload)?
         }
         if !fctx.is_terminated() {
-            let wrapped = try wrap_value(cur, unit, fctx, fctx.ret_type, CBPIR_WRAP_ERR, failure)
-            try emit_return(cur, unit, fctx, wrapped)
+            let wrapped = wrap_value(cur, unit, fctx, fctx.ret_type, CBPIR_WRAP_ERR, failure)?
+            emit_return(cur, unit, fctx, wrapped)?
         }
     } else {
         let saved = fctx.locals.len()
@@ -1521,23 +1521,23 @@ fn lower_propagate(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
             let a = args.index_get(i)
             if a.tag == CBPIR_XTAG_BLOCK { handler = a.payload }
             if ins.opcode == CBPIR_OP_CATCH && (a.tag == CBPIR_XTAG_SYM || a.tag == CBPIR_XTAG_BINDING) {
-                try bind_value(cur, unit, fctx, a.payload, if a.extra != CBPIR_NONE { a.extra } else { t.second }, failure)
+                bind_value(cur, unit, fctx, a.payload, if a.extra != CBPIR_NONE { a.extra } else { t.second }, failure)?
             }
         }
         let last = args.index_get(args.len() - 1)
-        let fb = if handler != CBPIR_NONE { try lower_structured_block(cur, unit, fctx, handler, !ok.is_void) }
-            else if args.len() > 1 && last.tag == CBPIR_XTAG_VALUE { try eval_val(cur, unit, fctx, last.payload) }
+        let fb = if handler != CBPIR_NONE { lower_structured_block(cur, unit, fctx, handler, !ok.is_void)? }
+            else if args.len() > 1 && last.tag == CBPIR_XTAG_VALUE { eval_val(cur, unit, fctx, last.payload)? }
             else { empty_val() }
         while fctx.locals.len() > saved { let _ = fctx.locals.pop() }
         if !fctx.is_terminated() {
-            try store_value(cur, unit, fctx, fb, t.first, result)
+            store_value(cur, unit, fctx, fb, t.first, result)?
             fctx.code.b_label(done)
         }
     }
     fctx.set_terminated(false)
     fctx.code.bind_label(yes)
     fctx.ra.reset_temps()
-    let pos = try cur.sum_offset(v.type_id, false)
+    let pos = cur.sum_offset(v.type_id, false)?
     fctx.ra.emit_memcpy_sp(fctx.code, result, src + builtin.truncate[i32](pos), ok.size)
     fctx.code.bind_label(done)
     fctx.ra.invalidate_cache()
@@ -1545,31 +1545,31 @@ fn lower_propagate(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
 }
 
 fn lower_match(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: CbpirInst) -> Result[EvalVal, DirectError] {
-    let v = try eval_val(cur, unit, fctx, ins.op0)
+    let v = eval_val(cur, unit, fctx, ins.op0)?
     if fctx.is_terminated() { return Ok(empty_val()) }
-    let src = try staged(cur, fctx, v)
-    let t = try cur.type_row(v.type_id)
-    let rl = try cur.type_layout(ins.type_id)
+    let src = staged(cur, fctx, v)?
+    let t = cur.type_row(v.type_id)?
+    let rl = cur.type_layout(ins.type_id)?
     let result = fctx.ra.alloc_slot(rl.size, rl.align)
     let done = fctx.code.new_label()
     let mut live = false
     fctx.spill_ssa_temps()
     for i in 0..a64_u32_i64(ins.op2) {
-        let id = try cur.extra_at(a64_u32_i64(ins.op1) + i)
-        let arm = try cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(id))
+        let id = cur.extra_at(a64_u32_i64(ins.op1) + i)?
+        let arm = cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(id))?
         if arm.opcode != CBPIR_OP_MATCH_ARM { return Err(DirectError.InvalidCbpir("invalid match arm")) }
         let pat = arm.op1
         let meta = a64_u32_i64(arm.op2)
-        let tag = a64_u32_i64(try cur.extra_at(meta)) | (a64_u32_i64(try cur.extra_at(meta + 1)) << 32)
-        let member = try cur.extra_at(meta + 2)
-        let count = a64_u32_i64(try cur.extra_at(meta + 3))
+        let tag = a64_u32_i64(cur.extra_at(meta)?) | (a64_u32_i64(cur.extra_at(meta + 1)?) << 32)
+        let member = cur.extra_at(meta + 2)?
+        let count = a64_u32_i64(cur.extra_at(meta + 3)?)
         let next = fctx.code.new_label()
         let fallback = pat == CBPIR_PAT_DEFAULT || pat == CBPIR_PAT_NONE
         let mut inner = v.type_id
         let mut pos: i64 = 0
         let mut variant = pat == CBPIR_PAT_VARIANT
         if !fallback {
-            let vl = try cur.type_layout(v.type_id)
+            let vl = cur.type_layout(v.type_id)?
             if vl.is_scalar && vl.size == 16 && !vl.is_float {
                 let expected = tag
                 let expected_hi: i64 = if vl.is_signed && expected < 0 { -1 } else { 0 }
@@ -1581,7 +1581,7 @@ fn lower_match(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpir
                 fctx.code.ccmp_reg(X16, X17, 0, Cond.Eq, true)
                 fctx.code.b_cond_label(Cond.Ne, next)
             } else {
-                try load_tag(cur, fctx, v.type_id, src)
+                load_tag(cur, fctx, v.type_id, src)?
                 let mut expected = tag
                 if pat == CBPIR_PAT_SOME || pat == CBPIR_PAT_OK { expected = 1 }
                 if pat == CBPIR_PAT_NONE_OPT || pat == CBPIR_PAT_ERR { expected = 0 }
@@ -1591,18 +1591,18 @@ fn lower_match(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpir
                 fctx.code.b_cond_label(Cond.Ne, next)
             }
             if pat == CBPIR_PAT_ERRUNION && member < t.extra_len {
-                inner = try cur.extra_at(a64_u32_i64(t.extra_start) + a64_u32_i64(member))
+                inner = cur.extra_at(a64_u32_i64(t.extra_start) + a64_u32_i64(member))?
                 pos = 4
-                variant = (try cur.type_row(inner)).kind == CBPIR_TY_ENUM
+                variant = (cur.type_row(inner)?).kind == CBPIR_TY_ENUM
                 if variant {
-                    try load_tag(cur, fctx, inner, src + 4)
+                    load_tag(cur, fctx, inner, src + 4)?
                     fctx.code.mov_imm64(X17, tag)
                     fctx.code.cmp_reg(X16, X17, true)
                     fctx.code.b_cond_label(Cond.Ne, next)
                 }
             } else if pat == CBPIR_PAT_OK || pat == CBPIR_PAT_SOME || pat == CBPIR_PAT_ERR {
                 inner = if pat == CBPIR_PAT_ERR { t.second } else { t.first }
-                pos = try cur.sum_offset(v.type_id, pat == CBPIR_PAT_ERR)
+                pos = cur.sum_offset(v.type_id, pat == CBPIR_PAT_ERR)?
             }
         }
         let saved = fctx.locals.len()
@@ -1610,10 +1610,10 @@ fn lower_match(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpir
         let mut field: i64 = 0
         let mut field_count: i64 = 0
         if variant && count > 0 {
-            let et = try cur.type_row(inner)
+            let et = cur.type_row(inner)?
             pos += enum_tag_size(et.tag_bits)
             for j in 0..a64_u32_i64(et.extra_len) {
-                let vr = try cur.variant_row(a64_u32_i64(et.extra_start) + j)
+                let vr = cur.variant_row(a64_u32_i64(et.extra_start) + j)?
                 if a64_u32_i64(vr.tag) == tag || j == tag {
                     field = a64_u32_i64(vr.params_start)
                     field_count = a64_u32_i64(vr.params_len)
@@ -1623,25 +1623,25 @@ fn lower_match(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpir
         }
         let mut bi: i64 = 0
         for _ in 0..count {
-            if (try cur.extra_at(cursor)) != CBPIR_XTAG_BINDING { cursor += 2; continue }
-            let sym = try cur.extra_at(cursor + 1)
-            let mut tid = try cur.extra_at(cursor + 2)
+            if (cur.extra_at(cursor)?) != CBPIR_XTAG_BINDING { cursor += 2; continue }
+            let sym = cur.extra_at(cursor + 1)?
+            let mut tid = cur.extra_at(cursor + 2)?
             cursor += 3
             if variant {
-                if tid == CBPIR_NONE && bi < field_count { tid = (try cur.field_row(field + bi)).type_id }
+                if tid == CBPIR_NONE && bi < field_count { tid = (cur.field_row(field + bi)?).type_id }
                 inner = tid
             }
             if tid == CBPIR_NONE { tid = inner }
-            let val = try slot_val(cur, inner, src + builtin.truncate[i32](pos))
-            try bind_value(cur, unit, fctx, sym, tid, val)
+            let val = slot_val(cur, inner, src + builtin.truncate[i32](pos))?
+            bind_value(cur, unit, fctx, sym, tid, val)?
             if !variant { break }
-            pos += variant_stride((try cur.type_layout(inner)).size)
+            pos += variant_stride((cur.type_layout(inner)?).size)
             bi += 1
         }
-        let av = if (arm.flags & CBPIR_IF_AUX_A) != 0 { try eval_val(cur, unit, fctx, arm.op0) }
-            else { try lower_structured_block(cur, unit, fctx, arm.op0, !rl.is_void) }
+        let av = if (arm.flags & CBPIR_IF_AUX_A) != 0 { eval_val(cur, unit, fctx, arm.op0)? }
+            else { lower_structured_block(cur, unit, fctx, arm.op0, !rl.is_void)? }
         if !fctx.is_terminated() {
-            try store_value(cur, unit, fctx, av, ins.type_id, result)
+            store_value(cur, unit, fctx, av, ins.type_id, result)?
             fctx.code.b_label(done)
             live = true
         }
@@ -1660,9 +1660,9 @@ fn array_base(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, id: u32, co
     if !copy {
         if let Ok(pl) = eval_place(cur, unit, fctx, id) { return Ok(pl) }
     }
-    let bv = try snapshot(cur, fctx, try eval_val(cur, unit, fctx, id))
-    let l = try cur.type_layout(bv.type_id)
-    return Ok(PlaceAddr { reg: SP, sp_offset: Some(try staged(cur, fctx, bv)), type_id: bv.type_id,
+    let bv = snapshot(cur, fctx, eval_val(cur, unit, fctx, id)?)?
+    let l = cur.type_layout(bv.type_id)?
+    return Ok(PlaceAddr { reg: SP, sp_offset: Some(staged(cur, fctx, bv)?), type_id: bv.type_id,
         size: l.size, is_float: false, is_signed: false })
 }
 
@@ -1691,13 +1691,13 @@ fn place_pointer(pl: PlaceAddr) -> Operand {
 fn lower_text_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: CbpirInst,
                    name: String, tid: u32) -> Result[EvalVal, DirectError] {
     let start = a64_u32_i64(ins.op0)
-    let text = try eval_val(cur, unit, fctx, try cur.extra_at(start))
+    let text = eval_val(cur, unit, fctx, cur.extra_at(start)?)?
     if !cur.is_text(text.type_id) { return Err(DirectError.Fallback("non-text string primitive")) }
-    let s = try staged(cur, fctx, text)
+    let s = staged(cur, fctx, text)?
     let mut arg = empty_val()
     let mut last = empty_val()
-    if ins.op1 >= 2 { arg = fctx.spill_if_reg(try eval_val(cur, unit, fctx, try cur.extra_at(start + 1))) }
-    if ins.op1 >= 3 { last = fctx.spill_if_reg(try eval_val(cur, unit, fctx, try cur.extra_at(start + 2))) }
+    if ins.op1 >= 2 { arg = fctx.spill_if_reg(eval_val(cur, unit, fctx, cur.extra_at(start + 1)?)?) }
+    if ins.op1 >= 3 { last = fctx.spill_if_reg(eval_val(cur, unit, fctx, cur.extra_at(start + 2)?)?) }
     fctx.spill_ssa_temps()
     fctx.code.compute_addr(X0, SP, builtin.to[i64](s))
     if name == "keel_str_address" { fctx.code.bl_sym(unit.intern_sym("keel_str_value_address")) }
@@ -1707,7 +1707,7 @@ fn lower_text_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_byte_at"))
     } else if name == "keel_str_eq_cstr" {
         if !cur.is_text(arg.type_id) { return Err(DirectError.Fallback("non-text string comparison")) }
-        fctx.code.compute_addr(X1, SP, builtin.to[i64](try staged(cur, fctx, arg)))
+        fctx.code.compute_addr(X1, SP, builtin.to[i64](staged(cur, fctx, arg)?))
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_eq"))
         fctx.code.and_imm1(X0, X0)
     } else {
@@ -1719,7 +1719,7 @@ fn lower_text_call(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: C
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_slice_bytes"))
         return slot_val(cur, tid, out)
     }
-    let l = try cur.type_layout(tid)
+    let l = cur.type_layout(tid)?
     return Ok(EvalVal { op: fctx.ra.finish_gp_result(fctx.code, X0, a64_i64_u32(l.size), l.is_signed), type_id: tid })
 }
 
@@ -1727,7 +1727,7 @@ fn check_bounds(mut fctx: FnLowerCtx, mut unit: ObjUnit, valid: Cond, msg: Strin
     let ok = fctx.code.new_label()
     fctx.code.b_cond_label(valid, ok)
     fctx.code.mov_imm64(X0, 2)
-    fctx.code.adrp_add_sym(X1, try unit.intern_cstr(msg), 0)
+    fctx.code.adrp_add_sym(X1, unit.intern_cstr(msg)?, 0)
     fctx.code.bl_sym(unit.intern_sym("keel_trap_with_kind"))
     fctx.code.brk(2)
     fctx.code.bind_label(ok)
@@ -1739,20 +1739,20 @@ fn slice_view(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, id: u32, ar
     let s = fctx.ra.alloc_slot(16, 8)
     if array {
         let pl = eval_place(cur, unit, fctx, id) catch {
-            let v = try snapshot(cur, fctx, try eval_val(cur, unit, fctx, id))
-            let l = try cur.type_layout(v.type_id)
-            PlaceAddr { reg: SP, sp_offset: Some(try staged(cur, fctx, v)), type_id: v.type_id,
+            let v = snapshot(cur, fctx, eval_val(cur, unit, fctx, id)?)?
+            let l = cur.type_layout(v.type_id)?
+            PlaceAddr { reg: SP, sp_offset: Some(staged(cur, fctx, v)?), type_id: v.type_id,
                 size: l.size, is_float: false, is_signed: false }
         }
-        let elem = (try cur.type_row(pl.type_id)).first
-        let l = try cur.payload_layout(elem, 0)
+        let elem = (cur.type_row(pl.type_id)?).first
+        let l = cur.payload_layout(elem, 0)?
         if l.size == 0 { return Err(DirectError.Fallback("zero size array element")) }
         fctx.ra.store_op_to_slot(fctx.code, place_pointer(pl), s, 8, false)
         fctx.ra.release_op(place_pointer(pl))
         fctx.ra.store_op_to_slot(fctx.code, Operand.Imm(pl.size / l.size, 8, false), s + 8, 8, false)
     } else {
-        let v = try eval_val(cur, unit, fctx, id)
-        let base = try staged(cur, fctx, v)
+        let v = eval_val(cur, unit, fctx, id)?
+        let base = staged(cur, fctx, v)?
         if cur.is_text(v.type_id) {
             fctx.spill_ssa_temps()
             fctx.code.compute_addr(X0, SP, builtin.to[i64](base))
@@ -1769,16 +1769,16 @@ fn slice_view(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, id: u32, ar
 fn slice_place(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: CbpirInst) -> Result[PlaceAddr, DirectError] {
     let args = DomainVec[TaggedArg].new()
     defer args.drop()
-    try cur.parse_tagged_args(ins.op0, ins.op1, args)
+    cur.parse_tagged_args(ins.op0, ins.op1, args)?
     if args.len() < 2 { return Err(DirectError.InvalidCbpir("missing slice index")) }
-    let s = try slice_view(cur, unit, fctx, args.index_get(0).payload, false)
-    let idx = try eval_val(cur, unit, fctx, args.index_get(1).payload)
-    let l = try cur.type_layout(ins.type_id)
+    let s = slice_view(cur, unit, fctx, args.index_get(0).payload, false)?
+    let idx = eval_val(cur, unit, fctx, args.index_get(1).payload)?
+    let l = cur.type_layout(ins.type_id)?
     fctx.ra.load_into_gp(fctx.code, idx.op, X2)
     fctx.ra.release_op(idx.op)
     fctx.code.ldr_uoff(X1, SP, builtin.to[i64](s) + 8, 8, false)
     fctx.code.cmp_reg(X2, X1, true)
-    try check_bounds(fctx, unit, Cond.Cc, "slice index out of bounds")
+    check_bounds(fctx, unit, Cond.Cc, "slice index out of bounds")?
     fctx.code.ldr_uoff(X1, SP, builtin.to[i64](s), 8, false)
     fctx.ra.emit_mul_fold(fctx.code, X2, X2, Operand.Imm(l.size, 8, false), true)
     let r = fctx.ra.alloc_gp() ?? X16
@@ -1790,19 +1790,19 @@ fn slice_place(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpir
 fn lower_subrange(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: CbpirInst) -> Result[EvalVal, DirectError] {
     let args = DomainVec[TaggedArg].new()
     defer args.drop()
-    try cur.parse_tagged_args(ins.op0, ins.op1, args)
+    cur.parse_tagged_args(ins.op0, ins.op1, args)?
     if args.len() < 3 { return Err(DirectError.InvalidCbpir("missing range")) }
-    let s = try slice_view(cur, unit, fctx, args.index_get(0).payload, ins.opcode == CBPIR_OP_ARRAY_SUB)
-    let first = fctx.spill_if_reg(try eval_val(cur, unit, fctx, args.index_get(1).payload))
-    let last = fctx.spill_if_reg(try eval_val(cur, unit, fctx, args.index_get(2).payload))
+    let s = slice_view(cur, unit, fctx, args.index_get(0).payload, ins.opcode == CBPIR_OP_ARRAY_SUB)?
+    let first = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(1).payload)?)
+    let last = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(2).payload)?)
     fctx.spill_ssa_temps()
     fctx.ra.load_into_gp(fctx.code, first.op, X3)
     fctx.ra.load_into_gp(fctx.code, last.op, X2)
     fctx.code.ldr_uoff(X1, SP, builtin.to[i64](s) + 8, 8, false)
     fctx.code.cmp_reg(X2, X1, true)
-    try check_bounds(fctx, unit, Cond.Ls, "slice range out of bounds")
+    check_bounds(fctx, unit, Cond.Ls, "slice range out of bounds")?
     fctx.code.cmp_reg(X3, X2, true)
-    try check_bounds(fctx, unit, Cond.Ls, "slice range out of bounds")
+    check_bounds(fctx, unit, Cond.Ls, "slice range out of bounds")?
     fctx.code.sub_reg(X2, X2, X3, true)
     fctx.code.ldr_uoff(X1, SP, builtin.to[i64](s), 8, false)
     if ins.opcode == CBPIR_OP_STRING_SUB {
@@ -1813,8 +1813,8 @@ fn lower_subrange(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cb
         fctx.code.bl_sym(unit.intern_sym("keel_str_value_copy"))
         return slot_val(cur, ins.type_id, out)
     }
-    let elem = (try cur.type_row(ins.type_id)).first
-    let el = try cur.type_layout(elem)
+    let elem = (cur.type_row(ins.type_id)?).first
+    let el = cur.type_layout(elem)?
     fctx.ra.emit_mul_fold(fctx.code, X3, X3, Operand.Imm(el.size, 8, false), true)
     fctx.code.add_reg(X1, X1, X3, true)
     fctx.code.str_uoff(X1, SP, builtin.to[i64](s), 8)
@@ -1825,7 +1825,7 @@ fn lower_subrange(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cb
 fn lower_alloc(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: CbpirInst) -> Result[EvalVal, DirectError] {
     let args = DomainVec[TaggedArg].new()
     defer args.drop()
-    try cur.parse_tagged_args(ins.op0, ins.op1, args)
+    cur.parse_tagged_args(ins.op0, ins.op1, args)?
     let slice = ins.opcode == CBPIR_OP_SLICE_LIT
     let out = fctx.ra.alloc_slot(if slice { 16 } else { 8 }, 8)
     let mut manager = Operand.Imm(0, 8, false)
@@ -1837,23 +1837,23 @@ fn lower_alloc(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpir
             fctx.ra.zero_slot(fctx.code, out, 16)
             return slot_val(cur, ins.type_id, out)
         }
-        elem = (try cur.type_row(ins.type_id)).first
+        elem = (cur.type_row(ins.type_id)?).first
         count = Operand.Imm(args.len() - 1, 8, false)
     } else if ins.opcode == CBPIR_OP_TYPED_ALLOC {
         if args.len() < 2 { return Err(DirectError.InvalidCbpir("missing allocation count")) }
         elem = args.index_get(0).payload
-        count = fctx.spill_if_reg(try eval_val(cur, unit, fctx, args.index_get(1).payload)).op
+        count = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(1).payload)?).op
     } else {
         let mut i: i64 = 0
         if (ins.flags & CBPIR_IF_AUX_A) != 0 && args.len() > 1 {
-            manager = fctx.spill_if_reg(try eval_val(cur, unit, fctx, args.index_get(0).payload)).op
+            manager = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(0).payload)?).op
             i = 1
         }
         if i >= args.len() { return Err(DirectError.InvalidCbpir("missing allocation value")) }
-        init = fctx.spill_if_reg(try eval_val(cur, unit, fctx, args.index_get(i).payload))
+        init = fctx.spill_if_reg(eval_val(cur, unit, fctx, args.index_get(i).payload)?)
         elem = init.type_id
     }
-    let l = try cur.type_layout(elem)
+    let l = cur.type_layout(elem)?
     if l.align > 16 { return Err(DirectError.Fallback("overaligned allocation")) }
     fctx.spill_ssa_temps()
     fctx.ra.load_into_gp(fctx.code, manager, X0)
@@ -1865,9 +1865,9 @@ fn lower_alloc(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpir
     if ins.opcode != CBPIR_OP_TYPED_ALLOC {
         let n = if slice { args.len() - 1 } else { 1 }
         for i in 0..n {
-            let v = if slice { try eval_val(cur, unit, fctx, args.index_get(i + 1).payload) } else { init }
-            let cv = try coerce_val(cur, unit, fctx, v, elem)
-            let src = try staged(cur, fctx, cv)
+            let v = if slice { eval_val(cur, unit, fctx, args.index_get(i + 1).payload)? } else { init }
+            let cv = coerce_val(cur, unit, fctx, v, elem)?
+            let src = staged(cur, fctx, cv)?
             fctx.code.ldr_uoff(X16, SP, builtin.to[i64](out), 8, false)
             fctx.code.compute_addr(X16, X16, i * l.size)
             fctx.code.compute_addr(X17, SP, builtin.to[i64](src))
@@ -1880,9 +1880,9 @@ fn lower_alloc(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpir
 // Compare logical fields, skipping padding and inactive payloads.
 fn compare_fields(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, tid: u32,
                   a: i64, b: i64, unequal: u32) -> Result[void, DirectError] {
-    let l = try cur.type_layout(tid)
+    let l = cur.type_layout(tid)?
     if l.is_void { return Ok(void) }
-    let t = try cur.type_row(tid)
+    let t = cur.type_row(tid)?
     if l.is_text {
         fctx.code.compute_addr(X0, SP, a)
         fctx.code.compute_addr(X1, SP, b)
@@ -1896,8 +1896,8 @@ fn compare_fields(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, tid: u3
         fctx.code.b_cond_label(Cond.Ne, unequal)
     } else if t.kind == CBPIR_TY_STRUCT {
         for i in 0..a64_u32_i64(t.extra_len) {
-            let f = try cur.struct_field_by_index_or_name(tid, a64_i64_u32(i), CBPIR_NONE)
-            try compare_fields(cur, unit, fctx, f.type_id, a + f.offset, b + f.offset, unequal)
+            let f = cur.struct_field_by_index_or_name(tid, a64_i64_u32(i), CBPIR_NONE)?
+            compare_fields(cur, unit, fctx, f.type_id, a + f.offset, b + f.offset, unequal)?
         }
     } else if t.kind == CBPIR_TY_DYN || cur.nullable_opt(tid) {
         for i in 0..(l.size / 8) {
@@ -1928,25 +1928,25 @@ fn compare_fields(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, tid: u3
         if t.kind == CBPIR_TY_RES || t.kind == CBPIR_TY_OPT {
             let absent = fctx.code.new_label()
             fctx.code.cbz_label(X0, absent, false)
-            let ok = try cur.sum_offset(tid, false)
-            try compare_fields(cur, unit, fctx, t.first, a + ok, b + ok, unequal)
+            let ok = cur.sum_offset(tid, false)?
+            compare_fields(cur, unit, fctx, t.first, a + ok, b + ok, unequal)?
             fctx.code.b_label(end)
             fctx.code.bind_label(absent)
             if t.kind == CBPIR_TY_RES {
-                let e = try cur.sum_offset(tid, true)
-                try compare_fields(cur, unit, fctx, t.second, a + e, b + e, unequal)
+                let e = cur.sum_offset(tid, true)?
+                compare_fields(cur, unit, fctx, t.second, a + e, b + e, unequal)?
             }
         } else if t.kind == CBPIR_TY_ENUM {
             // The bridge compares the first payload of a non-unit variant.
             for i in 0..a64_u32_i64(t.extra_len) {
-                let v = try cur.variant_row(a64_u32_i64(t.extra_start) + i)
+                let v = cur.variant_row(a64_u32_i64(t.extra_start) + i)?
                 if v.params_len == 0 { continue }
                 let next = fctx.code.new_label()
                 fctx.code.mov_imm64(X1, a64_u32_i64(v.tag))
                 fctx.code.cmp_reg(X0, X1, true)
                 fctx.code.b_cond_label(Cond.Ne, next)
-                let f = try cur.field_row(a64_u32_i64(v.params_start))
-                try compare_fields(cur, unit, fctx, f.type_id, a + width, b + width, unequal)
+                let f = cur.field_row(a64_u32_i64(v.params_start))?
+                compare_fields(cur, unit, fctx, f.type_id, a + width, b + width, unequal)?
                 fctx.code.b_label(end)
                 fctx.code.bind_label(next)
             }
@@ -1964,22 +1964,22 @@ fn lower_atomic(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, ins: Cbpi
     if op == CBPIR_OP_ATOMIC_FENCE { fctx.code.emit_u32(0xd5033bbf); return Ok(empty_val()) }
     let cx = op == CBPIR_OP_ATOMIC_CMPXCHG
     let start = a64_u32_i64(ins.op0)
-    let addr_id = if cx { try cur.extra_at(start) } else { ins.op0 }
-    let addr = fctx.spill_if_reg(try eval_val(cur, unit, fctx, addr_id))
+    let addr_id = if cx { cur.extra_at(start)? } else { ins.op0 }
+    let addr = fctx.spill_if_reg(eval_val(cur, unit, fctx, addr_id)?)
     let mut value = empty_val()
     let mut desired = empty_val()
     let mut observed = empty_val()
     if op != CBPIR_OP_ATOMIC_LOAD {
-        let id = if cx { try cur.extra_at(start + 1) } else { ins.op1 }
-        value = fctx.spill_if_reg(try eval_val(cur, unit, fctx, id))
+        let id = if cx { cur.extra_at(start + 1)? } else { ins.op1 }
+        value = fctx.spill_if_reg(eval_val(cur, unit, fctx, id)?)
     }
     if cx {
-        desired = fctx.spill_if_reg(try eval_val(cur, unit, fctx, try cur.extra_at(start + 2)))
-        observed = fctx.spill_if_reg(try eval_val(cur, unit, fctx, try cur.extra_at(start + 3)))
+        desired = fctx.spill_if_reg(eval_val(cur, unit, fctx, cur.extra_at(start + 2)?)?)
+        observed = fctx.spill_if_reg(eval_val(cur, unit, fctx, cur.extra_at(start + 3)?)?)
     }
     let sym = if op == CBPIR_OP_ATOMIC_RMW { "" }
-        else { try cur.sym_str(if op == CBPIR_OP_ATOMIC_STORE { ins.op2 } else { ins.op1 }) }
-    let l = try cur.type_layout(if op == CBPIR_OP_ATOMIC_LOAD { ins.type_id } else { value.type_id })
+        else { cur.sym_str(if op == CBPIR_OP_ATOMIC_STORE { ins.op2 } else { ins.op1 })? }
+    let l = cur.type_layout(if op == CBPIR_OP_ATOMIC_LOAD { ins.type_id } else { value.type_id })?
     let width: i64 = if sym == "i8" || sym == "u8" || sym == "bool" { 1 }
         else if sym == "i16" || sym == "u16" { 2 }
         else if sym == "i32" || sym == "u32" { 4 }

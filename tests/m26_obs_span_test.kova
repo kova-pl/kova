@@ -1,0 +1,193 @@
+import std.obs.span.{
+    MemorySpanCollector, SpanField, SpanRecord, StderrSpanCollector,
+    current_span, current_span_id, current_trace_id,
+    field_bool, field_i64, field_str,
+    in_span, in_span_with, span_event, span_event_with,
+    with_memory_collector, with_noop_collector,
+}
+import std.obs.{in_span as obs_in_span}
+import std.task.{TaskMgr}
+import std.text.{byte_at, byte_len, contains}
+import std.time.{Deadline}
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn is_lower_hex(s: String, expected_len: i64) -> bool {
+    if byte_len(s) != expected_len { return false }
+    let mut i = 0
+    while i < expected_len {
+        let b = byte_at(s, i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+        i += 1
+    }
+    return true
+}
+
+struct CapturedIds {
+    trace: String,
+    outer_span: String,
+    inner_span: String,
+    total: i64,
+}
+
+fn main() -> i64 {
+    let baseline_bytes = unsafe { keel_rt_audit_live_bytes() }
+    let baseline_handles = unsafe { keel_rt_audit_live_handles() }
+
+    // 1. Clean initial context
+    assert(current_trace_id() == "")
+    assert(current_span_id() == "")
+    assert(current_span().is_none())
+
+    let collector = MemorySpanCollector.new()
+
+    let captured = with_memory_collector[CapturedIds](collector, || {
+        let outer_fields = [
+            field_str("service", "keel\"edge\\1"),
+            field_i64("port", 8080),
+            field_bool("tls", true),
+        ]
+        return in_span[CapturedIds]("http.request", outer_fields, || {
+            let trace = current_trace_id()
+            let outer_id = current_span_id()
+            assert(is_lower_hex(trace, 32))
+            assert(is_lower_hex(outer_id, 16))
+            let Some(ctx) = current_span() else {
+                assert(false)
+                return CapturedIds { trace: "", outer_span: "", inner_span: "", total: 0 }
+            }
+            assert(ctx.trace_id == trace && ctx.span_id == outer_id)
+
+            span_event("headers.parsed", [field_i64("count", 5), field_bool("ok", true)])
+
+            let inner = in_span[(String, i64)]("db.query", [field_str("table", "users")], || {
+                let inner_trace = current_trace_id()
+                let inner_id = current_span_id()
+                assert(inner_trace == trace)
+                assert(is_lower_hex(inner_id, 16))
+                assert(inner_id != outer_id)
+                span_event("db.row", [field_str("op", "select")])
+                return (inner_id, 42)
+            })
+            let (inner_id, inner_val) = inner
+
+            // Outer span restored immediately after inner exits
+            assert(current_trace_id() == trace)
+            assert(current_span_id() == outer_id)
+
+            // Spawned child task inherits trace_id, outer span_id, and MemorySpanCollector
+            let manager = TaskMgr.local(1)
+            defer manager.destroy()
+            assert(manager.spawn(move || {
+                assert(current_trace_id() == trace)
+                assert(current_span_id() == outer_id)
+                let _ = in_span[i64]("bg.audit", [field_bool("async", true)], || {
+                    assert(current_trace_id() == trace)
+                    assert(current_span_id() != outer_id)
+                    span_event("bg.done", [field_i64("rows", 1)])
+                    return 1
+                })
+                assert(current_span_id() == outer_id)
+            }).is_ok())
+            assert(manager.join(Deadline.none()))
+
+            return CapturedIds {
+                trace: trace,
+                outer_span: outer_id,
+                inner_span: inner_id,
+                total: inner_val + 8,
+            }
+        })
+    })
+
+    assert(captured.total == 50)
+    // Restored to empty after outer span exits
+    assert(current_trace_id() == "")
+    assert(current_span_id() == "")
+    assert(current_span().is_none())
+
+    // Verify captured spans (completion order: db.query, bg.audit, http.request)
+    assert(collector.span_count() == 3)
+    assert(collector.event_count() == 3)
+
+    // Span 0: db.query
+    assert((collector.span_name_at(0) ?? "") == "db.query")
+    assert((collector.span_trace_id_at(0) ?? "") == captured.trace)
+    assert((collector.span_id_at(0) ?? "") == captured.inner_span)
+    assert((collector.span_parent_id_at(0) ?? "") == captured.outer_span)
+    assert((collector.span_duration_ns_at(0) ?? -1) >= 0)
+    assert((collector.span_field_value(0, "table") ?? "") == "users")
+
+    // Span 1: bg.audit (spawned child task)
+    assert((collector.span_name_at(1) ?? "") == "bg.audit")
+    assert((collector.span_trace_id_at(1) ?? "") == captured.trace)
+    assert((collector.span_parent_id_at(1) ?? "") == captured.outer_span)
+    assert((collector.span_field_value(1, "async") ?? "") == "true")
+
+    // Span 2: http.request (outer)
+    assert((collector.span_name_at(2) ?? "") == "http.request")
+    assert((collector.span_trace_id_at(2) ?? "") == captured.trace)
+    assert((collector.span_id_at(2) ?? "") == captured.outer_span)
+    assert((collector.span_parent_id_at(2) ?? "") == "")
+    assert((collector.span_field_value(2, "service") ?? "") == "keel\"edge\\1")
+    assert((collector.span_field_value(2, "port") ?? "") == "8080")
+    assert((collector.span_field_value(2, "tls") ?? "") == "true")
+
+    // Events
+    assert((collector.event_name_at(0) ?? "") == "headers.parsed")
+    assert((collector.event_trace_id_at(0) ?? "") == captured.trace)
+    assert((collector.event_span_id_at(0) ?? "") == captured.outer_span)
+    assert((collector.event_field_value(0, "count") ?? "") == "5")
+
+    assert((collector.event_name_at(1) ?? "") == "db.row")
+    assert((collector.event_span_id_at(1) ?? "") == captured.inner_span)
+
+    assert((collector.event_name_at(2) ?? "") == "bg.done")
+    assert((collector.event_trace_id_at(2) ?? "") == captured.trace)
+
+    // JSON formatting & escaping check (non-destructive!)
+    let outer_json = collector.span_json_at(2) ?? ""
+    assert(contains(outer_json, "\"name\":\"http.request\""))
+    assert(contains(outer_json, "\"trace_id\":\"" + captured.trace + "\""))
+    assert(contains(outer_json, "\"span_id\":\"" + captured.outer_span + "\""))
+    assert(contains(outer_json, "\"parent_span_id\":\"\""))
+    assert(contains(outer_json, "{\"key\":\"service\",\"value\":\"keel\\\"edge\\\\1\"}"))
+    assert(contains(outer_json, "{\"key\":\"port\",\"value\":\"8080\"}"))
+    assert(contains(outer_json, "{\"key\":\"tls\",\"value\":\"true\"}"))
+
+    let all_json = collector.to_json()
+    assert(contains(all_json, "\"spans\":[") && contains(all_json, "\"events\":["))
+    // Non-destructive: count unchanged after to_json()
+    assert(collector.span_count() == 3 && collector.event_count() == 3)
+
+    // 2. Pluggable SpanCollector trait via in_span_with / span_event_with & std.obs re-export
+    let direct = MemorySpanCollector.create()
+    let direct_res = in_span_with[i64, MemorySpanCollector](direct, "direct.op", [field_str("k", "v")], || {
+        span_event_with[MemorySpanCollector](direct, "direct.evt", [field_i64("n", 7)])
+        return 99
+    })
+    assert(direct_res == 99)
+    assert(direct.span_count() == 1 && direct.event_count() == 1)
+    direct.destroy()
+
+    let noop_res = with_noop_collector[i64](|| {
+        return obs_in_span[i64]("noop.op", [], || { return 7 })
+    })
+    assert(noop_res == 7)
+
+    // Verify StderrSpanCollector runs cleanly with 0 leaks
+    let stderr_res = in_span_with[i64, StderrSpanCollector](StderrSpanCollector.new(), "stderr.smoke", [field_i64("ok", 1)], || {
+        return 123
+    })
+    assert(stderr_res == 123)
+
+    collector.clear()
+    assert(collector.span_count() == 0 && collector.event_count() == 0)
+    collector.destroy()
+
+    assert(unsafe { keel_rt_audit_live_bytes() } == baseline_bytes)
+    assert(unsafe { keel_rt_audit_live_handles() } == baseline_handles)
+    println("M26 obs span PASS")
+    return 0
+}

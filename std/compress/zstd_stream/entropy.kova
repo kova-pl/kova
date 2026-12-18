@@ -97,7 +97,7 @@ impl ForwardBits {
     }
 
     fn read(mut self, count: i64) -> Result[i64, ZstdErr] {
-        let value = try self.peek(count)
+        let value = self.peek(count)?
         self.bit_index += count
         return Ok(value)
     }
@@ -175,7 +175,7 @@ fn zstd_read_ncount(data: SliceBytes, max_symbol: i64) -> Result[NCountResult, Z
         return Err(ZstdErr.Malformed)
     }
     let mut bits = ForwardBits.create(data)
-    let accuracy = try bits.read(4) + 5
+    let accuracy = bits.read(4)? + 5
     if accuracy > 15 {
         return Err(ZstdErr.Malformed)
     }
@@ -189,7 +189,7 @@ fn zstd_read_ncount(data: SliceBytes, max_symbol: i64) -> Result[NCountResult, Z
         if previous_zero {
             let mut repeats = 0
             while true {
-                let part = try bits.read(2)
+                let part = bits.read(2)?
                 if part == 3 {
                     repeats += 3
                 } else {
@@ -204,13 +204,13 @@ fn zstd_read_ncount(data: SliceBytes, max_symbol: i64) -> Result[NCountResult, Z
             previous_zero = false
         }
         let maximum = (2 * threshold - 1) - remaining
-        let low = try bits.peek(width - 1)
+        let low = bits.peek(width - 1)?
         let mut count = 0
         if low < maximum {
             count = low
             bits.skip(width - 1)
         } else {
-            count = try bits.peek(width)
+            count = bits.peek(width)?
             bits.skip(width)
             if count >= threshold {
                 count -= maximum
@@ -642,19 +642,19 @@ fn zstd_read_huf_header(data: SliceBytes) -> Result[HufHeader, ZstdErr] {
         if compressed < 1 || 1 + compressed > data.size {
             return Err(ZstdErr.Truncated)
         }
-        let payload = try data.sub(1, compressed)
-        let counts = try zstd_read_ncount(payload, 255)
+        let payload = data.sub(1, compressed)?
+        let counts = zstd_read_ncount(payload, 255)?
         if counts.accuracy > 6 {
             return Err(ZstdErr.Malformed)
         }
         let mut table = FseTable.create()
         defer table.drop()
-        try zstd_build_fse(mut table, counts.normalized, counts.max_symbol, counts.accuracy)
+        zstd_build_fse(mut table, counts.normalized, counts.max_symbol, counts.accuracy)?
         if counts.consumed >= compressed {
             return Err(ZstdErr.Truncated)
         }
-        let stream = try payload.sub(counts.consumed, compressed - counts.consumed)
-        let mut bits = try ReverseBits.create(stream)
+        let stream = payload.sub(counts.consumed, compressed - counts.consumed)?
+        let mut bits = ReverseBits.create(stream)?
         let mut state1 = bits.read(counts.accuracy)
         let mut state2 = bits.read(counts.accuracy)
         if bits.overrun {
@@ -663,7 +663,7 @@ fn zstd_read_huf_header(data: SliceBytes) -> Result[HufHeader, ZstdErr] {
         let mut use_first = true
         while weight_count < 255 {
             if use_first {
-                let entry = try zstd_fse_entry(mut table, state1)
+                let entry = zstd_fse_entry(mut table, state1)?
                 weights[weight_count] = entry.symbol
                 weight_count += 1
                 state1 = entry.baseline + bits.read(entry.nb_bits)
@@ -671,14 +671,14 @@ fn zstd_read_huf_header(data: SliceBytes) -> Result[HufHeader, ZstdErr] {
                     if weight_count >= 255 {
                         return Err(ZstdErr.Malformed)
                     }
-                    let final_entry = try zstd_fse_entry(mut table, state2)
+                    let final_entry = zstd_fse_entry(mut table, state2)?
                     weights[weight_count] = final_entry.symbol
                     weight_count += 1
                     break
                 }
                 use_first = false
             } else {
-                let entry = try zstd_fse_entry(mut table, state2)
+                let entry = zstd_fse_entry(mut table, state2)?
                 weights[weight_count] = entry.symbol
                 weight_count += 1
                 state2 = entry.baseline + bits.read(entry.nb_bits)
@@ -686,7 +686,7 @@ fn zstd_read_huf_header(data: SliceBytes) -> Result[HufHeader, ZstdErr] {
                     if weight_count >= 255 {
                         return Err(ZstdErr.Malformed)
                     }
-                    let final_entry = try zstd_fse_entry(mut table, state1)
+                    let final_entry = zstd_fse_entry(mut table, state1)?
                     weights[weight_count] = final_entry.symbol
                     weight_count += 1
                     break
@@ -696,7 +696,7 @@ fn zstd_read_huf_header(data: SliceBytes) -> Result[HufHeader, ZstdErr] {
         }
         consumed = 1 + compressed
     }
-    let implied = try zstd_implied_huf(weights, weight_count)
+    let implied = zstd_implied_huf(weights, weight_count)?
     return Ok(HufHeader {
         consumed: consumed,
         max_bits: implied.max_bits,
@@ -709,11 +709,11 @@ fn zstd_read_huf_header(data: SliceBytes) -> Result[HufHeader, ZstdErr] {
 fn zstd_decode_huf_stream(data: SliceBytes, mut table: HufTable,
     mut output: Vec[u8], count: i64,
 ) -> Result[void, ZstdErr] {
-    let mut bits = try ReverseBits.create(data)
+    let mut bits = ReverseBits.create(data)?
     let start = output.len()
     while output.len() - start < count {
         let index = bits.peek(table.max_bits)
-        let entry = try zstd_huf_entry(mut table, index)
+        let entry = zstd_huf_entry(mut table, index)?
         output.try_push(builtin.truncate[u8](entry.symbol)) catch {
             return Err(ZstdErr.OutOfMemory)
         }

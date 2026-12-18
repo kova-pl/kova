@@ -3,10 +3,11 @@
 package std.compress
 
 import deflate
+import std.bytes.bytesize.{ByteSize}
 
 import std.bytes.{Bytes}
 
-pub fn gzip_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+fn gzip_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
@@ -19,13 +20,23 @@ pub fn gzip_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> 
     buf_push_i64(mut out, 0)?
     buf_push_i64(mut out, 255)?
 
-    deflate_compress_into(mut out, input, start, end)?
+    deflate_compress_pure_into(mut out, input, start, end)?
 
     let crc = crc32_ieee_bytes(input, start, end)
     let isize = to_u32(end - start)
     buf_put_le(mut out, u32_to_u64(crc), 4)?
     buf_put_le(mut out, u32_to_u64(isize), 4)?
     return Ok(void)
+}
+
+pub fn gzip_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
+        return native_compress_into(COMPRESS_CODEC_GZIP, mut out, input, start, end, 0)
+    }
+    return gzip_compress_pure_into(mut out, input, start, end)
 }
 
 pub fn gzip_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
@@ -55,7 +66,7 @@ fn gzip_skip_cstring(input: []u8, start: i64, end: i64) -> Result[i64, CompressE
 }
 
 // Decodes one or more concatenated RFC 1952 gzip members within `limits`.
-pub fn gzip_decompress_into(
+fn gzip_decompress_pure_into(
     mut out: Bytes,
     input: []u8,
     start: i64,
@@ -150,6 +161,36 @@ pub fn gzip_decompress_into(
         limits.check_output_step(pos - start, out.len() - out_origin, 0)?
     }
     return Ok(void)
+}
+
+pub fn gzip_decompress_into(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end <= start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    limits.check_window(ByteSize.b(32768))?
+    if end - start < 18 {
+        return Err(CompressErr.Malformed)
+    }
+    let id1 = u8_to_i64(input[start])
+    let id2 = u8_to_i64(input[start + 1])
+    let cm = u8_to_i64(input[start + 2])
+    let flg = u8_to_i64(input[start + 3])
+    if id1 != 0x1f || id2 != 0x8b || (flg & 0xe0) != 0 {
+        return Err(CompressErr.Malformed)
+    }
+    if cm != 8 {
+        return Err(CompressErr.Unsupported)
+    }
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
+        return native_decompress_into(COMPRESS_CODEC_GZIP, mut out, input, start, end, limits)
+    }
+    return gzip_decompress_pure_into(mut out, input, start, end, limits)
 }
 
 pub fn gzip_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {

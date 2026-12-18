@@ -839,6 +839,9 @@ pub struct ScannedModManifest {
     pub entry_file: String,
     pub paths: DomainVec[String],
     pub source_dirs: DomainVec[String],
+    pub has_allow_unsafe: bool,
+    pub allow_unsafe_ffi: bool,
+    pub allow_unsafe_mem: bool,
 }
 
 impl ScannedModManifest {
@@ -854,6 +857,9 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
     let source_dirs = DomainVec[String].with_capacity(4)
     let mut name = ""
     let mut entry_file = ""
+    let mut has_allow_unsafe = false
+    let mut allow_unsafe_ffi = false
+    let mut allow_unsafe_mem = false
     let mut depth: i64 = 0
     let mut i: i64 = 0
     while i < n {
@@ -874,28 +880,29 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
             i += 1
             continue
         }
-        if depth == 1 && scan_is_ident_start(ch) {
+        if (depth == 1 || depth == 0) && scan_is_ident_start(ch) {
             let start = i
             i += 1
             while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, i) }) { i += 1 }
             let key = str_slice(src, start, i)
             let after_key = scan_skip_ws_and_comments(src, n, i)
-            if after_key < n && unsafe { keel_str_byte_at_known(src, n, after_key) } == 58 { // ':'
+            let sep_ch = if after_key < n { unsafe { keel_str_byte_at_known(src, n, after_key) } } else { 0 }
+            if (depth == 1 && sep_ch == 58) || (depth == 0 && sep_ch == 61) { // ':' or '='
                 let val_pos = scan_skip_ws_and_comments(src, n, after_key + 1)
-                if str_eq(key, "name") && val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 34 {
+                if depth == 1 && str_eq(key, "name") && val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 34 {
                     let (v, nxt) = scan_read_quoted_value(src, n, val_pos)
                     name = v
                     i = nxt
                     continue
                 }
-                if (str_eq(key, "entry") || str_eq(key, "main")) && val_pos < n &&
+                if depth == 1 && (str_eq(key, "entry") || str_eq(key, "main")) && val_pos < n &&
                    unsafe { keel_str_byte_at_known(src, n, val_pos) } == 34 {
                     let (v, nxt) = scan_read_quoted_value(src, n, val_pos)
                     entry_file = v
                     i = nxt
                     continue
                 }
-                if str_eq(key, "paths") && val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 91 { // '['
+                if depth == 1 && str_eq(key, "paths") && val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 91 { // '['
                     i = val_pos + 1
                     while i < n {
                         i = scan_skip_ws_and_comments(src, n, i)
@@ -908,6 +915,34 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
                                 paths.push(p)
                             }
                             i = nxt
+                            continue
+                        }
+                        i += 1
+                    }
+                    continue
+                }
+                if str_eq(key, "allow_unsafe") && val_pos < n && unsafe { keel_str_byte_at_known(src, n, val_pos) } == 91 { // '['
+                    has_allow_unsafe = true
+                    i = val_pos + 1
+                    while i < n {
+                        i = scan_skip_ws_and_comments(src, n, i)
+                        if i >= n { break }
+                        let c = unsafe { keel_str_byte_at_known(src, n, i) }
+                        if c == 93 { i += 1; break } // ']'
+                        if c == 34 {
+                            let (cat, nxt) = scan_read_quoted_value(src, n, i)
+                            if str_eq(cat, "ffi") { allow_unsafe_ffi = true }
+                            else if str_eq(cat, "mem") { allow_unsafe_mem = true }
+                            i = nxt
+                            continue
+                        }
+                        if c == 46 { // '.' dot-tag like .ffi / .mem
+                            i += 1
+                            let tstart = i
+                            while i < n && scan_is_ident_cont(unsafe { keel_str_byte_at_known(src, n, i) }) { i += 1 }
+                            let cat = str_slice(src, tstart, i)
+                            if str_eq(cat, "ffi") { allow_unsafe_ffi = true }
+                            else if str_eq(cat, "mem") { allow_unsafe_mem = true }
                             continue
                         }
                         i += 1
@@ -947,6 +982,9 @@ pub fn scan_parse_mod_kova(src: String, root_dir: String) -> ScannedModManifest 
         entry_file: entry_file,
         paths: paths,
         source_dirs: source_dirs,
+        has_allow_unsafe: has_allow_unsafe,
+        allow_unsafe_ffi: allow_unsafe_ffi,
+        allow_unsafe_mem: allow_unsafe_mem,
     }
 }
 
@@ -981,6 +1019,9 @@ pub struct QuerySearchRoots {
     pub runtime_dir: String,
     pub compiler_dir: String,
     pub x_dir: String,
+    pub has_allow_unsafe: bool,
+    pub allow_unsafe_ffi: bool,
+    pub allow_unsafe_mem: bool,
 }
 
 impl QuerySearchRoots {
@@ -1005,6 +1046,9 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
     let source_dirs = DomainVec[String].with_capacity(8)
     let mut mod_name = ""
     let mut manifest_entry = ""
+    let mut has_allow_unsafe = false
+    let mut allow_unsafe_ffi = false
+    let mut allow_unsafe_mem = false
     if !str_eq(project_root, "") {
         let mod_path = scan_path_join(project_root, "mod.kova")
         if scan_file_exists(mod_path) {
@@ -1012,6 +1056,9 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
             let man = scan_parse_mod_kova(mod_src, project_root)
             mod_name = man.name
             manifest_entry = man.entry_file
+            has_allow_unsafe = man.has_allow_unsafe
+            allow_unsafe_ffi = man.allow_unsafe_ffi
+            allow_unsafe_mem = man.allow_unsafe_mem
             let mut si: i64 = 0
             while si < man.source_dirs.len() {
                 scan_push_unique_dir(source_dirs, man.source_dirs.index_get(si))
@@ -1168,6 +1215,9 @@ pub fn scan_discover_search_roots(entry_or_dir: String, compiler_exe: String) ->
         runtime_dir: runtime_dir,
         compiler_dir: compiler_dir,
         x_dir: x_dir,
+        has_allow_unsafe: has_allow_unsafe,
+        allow_unsafe_ffi: allow_unsafe_ffi,
+        allow_unsafe_mem: allow_unsafe_mem,
     }
 }
 
