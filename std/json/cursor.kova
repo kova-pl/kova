@@ -190,8 +190,28 @@ extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 extern "C" fn keel_json_scan_string_run(address: i64, size: i64, pos: i64) -> i64
 
 @no_suspend
-fn json_unescaped_end(input: JsonInput, pos: i64) -> i64 {
-    return unsafe { keel_json_scan_string_run(input.address, input.size, pos) }
+@inline(always)
+fn json_unescaped_end(input: JsonInput, mut pos: i64) -> i64 {
+    // Remaining document length is only an upper bound on token length.
+    // Probe the first 32 bytes locally, even in a large enclosing object.
+    let start = pos
+    while pos < input.size {
+        if pos - start >= 32 && input.size - pos >= 32 {
+            return unsafe { keel_json_scan_string_run(input.address, input.size, pos) }
+        }
+        let limit = if input.size - pos >= 32 { pos + 32 } else { input.size }
+        pos = json_plain_end(input.address, pos, limit, true)
+        let ch = input.byte(pos)
+        if ch == 34 || ch == 92 { return pos }
+        if ch < 0 { return JSON_CURSOR_EOF }
+        if ch < 32 { return JSON_CURSOR_SYNTAX }
+        if ch >= 128 {
+            let scalar = json_utf8_char(input, pos, ch)
+            if scalar.code < 0 { return JSON_CURSOR_SYNTAX }
+            pos = scalar.end
+        }
+    }
+    return JSON_CURSOR_EOF
 }
 
 @no_suspend
