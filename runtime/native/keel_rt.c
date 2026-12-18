@@ -549,6 +549,7 @@ static _Atomic(keel_chunk_mgr_t*) g_virtual_root_arena;
 
 typedef struct {
     uint64_t generation;
+    _Atomic(uint64_t) published_generation;
     void* state;
     keel_custom_alloc_fn alloc_fn;
     keel_custom_destroy_fn destroy_fn;
@@ -585,10 +586,12 @@ static keel_custom_mem_mgr_t* custom_mem_mgr(const void* handle) {
     uint64_t generation;
     if (!custom_mem_parts(handle, &index, &generation)) return NULL;
     keel_custom_mem_mgr_t* slot = &g_custom_mem_slots[index];
-    lock_custom_mem();
-    const bool valid = slot->live && slot->generation == generation;
-    unlock_custom_mem();
-    return valid ? slot : NULL;
+    /* As before, the owner must outlive every callback. Publish initialized
+     * descriptors once so allocation needs no global table lock. */
+    if (generation == 0 ||
+        atomic_load_explicit(&slot->published_generation, memory_order_acquire) != generation)
+        return NULL;
+    return slot;
 }
 
 int64_t keel_custom_mem_mgr_create(void* state, keel_custom_alloc_fn alloc_fn,
@@ -612,6 +615,7 @@ int64_t keel_custom_mem_mgr_create(void* state, keel_custom_alloc_fn alloc_fn,
     slot->destroy_fn = destroy_fn;
     slot->used_fn = used_fn;
     slot->live = true;
+    atomic_store_explicit(&slot->published_generation, slot->generation, memory_order_release);
     ++g_custom_mem_live;
     const uint64_t handle = (slot->generation << KEEL_CUSTOM_MEM_GEN_SHIFT) |
                             ((uint64_t)index << 1) | KEEL_CUSTOM_MEM_TAG;
@@ -630,6 +634,7 @@ void keel_custom_mem_mgr_destroy(int64_t handle) {
     if (mgr->live && mgr->generation == generation) {
         destroy_fn = mgr->destroy_fn;
         state = mgr->state;
+        atomic_store_explicit(&mgr->published_generation, 0, memory_order_release);
         mgr->live = false;
         mgr->state = NULL;
         mgr->alloc_fn = NULL;
