@@ -21,6 +21,12 @@ extern "C" fn keel_rt_quic_write_stream(p: *mut u8, id: i64, data: *const u8, n:
 extern "C" fn keel_rt_quic_read_stream(p: *mut u8, id: *mut i64, kind: *mut i32, out: *mut u8, cap: usize) -> i64
 extern "C" fn keel_rt_quic_close_conn(p: *mut u8, code: i64) -> i32
 
+// Bounded read_stream buffer sizing; max cap matches C single-record upper bound (append:215).
+const QUIC_READ_INITIAL_CAP: i64 = 8192
+const QUIC_READ_MAX_CAP: i64 = 1048576
+const QUIC_READ_MAX_RETRIES: i64 = 7
+const KEEL_QUIC_LIMIT_CODE: i64 = -4
+
 pub enum QuicErr {
     Invalid,
     System,
@@ -191,17 +197,32 @@ impl QuicConn {
     }
 
     pub fn read_stream(mut self) -> Result[QuicRead, QuicErr] {
-        let mut out = quic_buffer(65536)?
+        let mut cap = QUIC_READ_INITIAL_CAP
+        let mut out = quic_buffer(cap)?
         let mut slots = quic_buffer(16)?
         let base = builtin.addr(slots.as_mut_ptr())
         let id = unsafe(mem) { ptr.from_addr[*mut i64](base) }
         let tag = unsafe(mem) { ptr.from_addr[*mut i32](base + 8) }
-        let n = unsafe(ffi) { keel_rt_quic_read_stream(self.raw(), id, tag, out.as_mut_ptr(), 65536) }
-        if n < 0 { return Err(quic_failure(n)) }
-        out.set_len(n)
-        let stream = unsafe(mem) { *id }
-        let rc = unsafe(mem) { *tag }
-        let kind = if rc == 1 { QuicReadKind.Header } else if rc == 2 { QuicReadKind.Data } else { QuicReadKind.Fin }
-        return Ok(QuicRead { kind: kind, stream_id: stream, payload: move out })
+        let mut retries: i64 = 0
+        while retries <= QUIC_READ_MAX_RETRIES {
+            let n = unsafe(ffi) {
+                keel_rt_quic_read_stream(self.raw(), id, tag, out.as_mut_ptr(), builtin.lossy_to[usize](cap))
+            }
+            if n >= 0 {
+                out.set_len(n)
+                let stream = unsafe(mem) { *id }
+                let rc = unsafe(mem) { *tag }
+                let kind = if rc == 1 { QuicReadKind.Header } else if rc == 2 { QuicReadKind.Data } else { QuicReadKind.Fin }
+                return Ok(QuicRead { kind: kind, stream_id: stream, payload: move out })
+            }
+            if n != KEEL_QUIC_LIMIT_CODE || retries == QUIC_READ_MAX_RETRIES || cap >= QUIC_READ_MAX_CAP {
+                return Err(quic_failure(n))
+            }
+            let next_cap = if cap > QUIC_READ_MAX_CAP / 2 { QUIC_READ_MAX_CAP } else { cap * 2 }
+            out.try_reserve_total(builtin.lossy_to[usize](next_cap)) catch { return Err(QuicErr.System) }
+            cap = next_cap
+            retries = retries + 1
+        }
+        return Err(QuicErr.Limit)
     }
 }

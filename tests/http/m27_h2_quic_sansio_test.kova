@@ -23,12 +23,34 @@ fn pair(mut out: Bytes, name: String, value: String) -> void {
     out.push_byte(0) catch { assert(false) }
 }
 
+fn repeated_pair(mut out: Bytes, name: String, byte: u8, count: i64) -> void {
+    out.append_str(name) catch { assert(false) }
+    out.push_byte(0) catch { assert(false) }
+    let mut i: i64 = 0
+    while i < count {
+        out.push_byte(byte) catch { assert(false) }
+        i = i + 1
+    }
+    out.push_byte(0) catch { assert(false) }
+}
+
 fn request_headers() -> Bytes {
     let mut out = Bytes.new()
     pair(mut out, ":method", "POST")
     pair(mut out, ":scheme", "https")
     pair(mut out, ":authority", "sansio.test")
     pair(mut out, ":path", "/")
+    return out
+}
+
+fn large_request_headers() -> Bytes {
+    let mut out = request_headers()
+    // > 8 KiB initial read_stream buffer (triggers 8 KiB -> 16 KiB retry).
+    repeated_pair(mut out, "x-large-first", 97, 12000)
+    // > 16 KiB (triggers 8 KiB -> 16 KiB -> 32 KiB retry).
+    repeated_pair(mut out, "x-large-second", 98, 20000)
+    // Subsequent small record to verify queue ordering and progress after large reads.
+    pair(mut out, "x-after", "tail-ok")
     return out
 }
 
@@ -284,6 +306,102 @@ fn http3_exchange() -> Result[void, QuicErr] {
     return Err(QuicErr.Limit)
 }
 
+fn http3_large_record_exchange() -> Result[void, QuicErr] {
+    let ca = test_ca_pem()
+    let cc = QuicConfig.client("sansio.test", ca.as_bytes())?
+    let cert = test_server_cert_pem()
+    let key = test_server_key_pem()
+    let sc = QuicConfig.server(cert.as_bytes(), key.as_bytes())?
+    if quic_backend_name() == "none" {
+        match cc.connect() {
+            Err(QuicErr.Unavailable) => {},
+            _ => assert(false),
+        }
+        match sc.connect() {
+            Err(QuicErr.Unavailable) => {},
+            _ => assert(false),
+        }
+        return Ok(void)
+    }
+    assert(quic_backend_name() == "ngtcp2+nghttp3")
+    let mut client = cc.connect()?
+    let mut server = sc.connect()?
+    let mut expected_first = Bytes.new()
+    repeated_pair(mut expected_first, "x-large-first", 97, 12000)
+    let mut expected_second = Bytes.new()
+    repeated_pair(mut expected_second, "x-large-second", 98, 20000)
+    let mut expected_after = Bytes.new()
+    pair(mut expected_after, "x-after", "tail-ok")
+    let mut sent = false
+    let mut header_index: i64 = 0
+    let mut received_body = Bytes.new()
+    let mut server_finished = false
+    let mut now: i64 = 0
+    while now < 1000000000 {
+        now = now + 1000000
+        datagram(mut client, mut server, now)?
+        datagram(mut server, mut client, now)?
+        if !sent {
+            match client.open_stream() {
+                Ok(id) => {
+                    let req = large_request_headers()
+                    client.submit_headers(id, req.as_slice(), false)?
+                    let body = "after-large-headers"
+                    let n = client.write_stream(id, body.as_bytes(), false)?
+                    assert(n == body.len())
+                    let empty = ""
+                    let fin_n = client.write_stream(id, empty.as_bytes(), true)?
+                    assert(fin_n == 0)
+                    sent = true
+                },
+                Err(QuicErr.Again) => {},
+                Err(e) => { return Err(e) },
+            }
+        }
+        match server.read_stream() {
+            Ok(ev) => {
+                assert(ev.stream_id == 0)
+                if ev.kind == QuicReadKind.Header {
+                    if header_index == 4 {
+                        assert(ev.payload.len() == 12015 && ev.payload.eq(expected_first.as_slice()))
+                    } else if header_index == 5 {
+                        assert(ev.payload.len() == 20016 && ev.payload.eq(expected_second.as_slice()))
+                    } else if header_index == 6 {
+                        assert(ev.payload.eq(expected_after.as_slice()))
+                    }
+                    header_index = header_index + 1
+                } else if ev.kind == QuicReadKind.Data {
+                    assert(header_index == 7)
+                    received_body.append(ev.payload.as_slice()) catch { return Err(QuicErr.System) }
+                } else {
+                    assert(ev.kind == QuicReadKind.Fin && header_index == 7)
+                    let text = received_body.to_str() catch { return Err(QuicErr.Invalid) }
+                    assert(text == "after-large-headers")
+                    server_finished = true
+                    let resp = response_headers()
+                    server.submit_headers(ev.stream_id, resp.as_slice(), true)?
+                }
+            },
+            Err(QuicErr.Again) => {},
+            Err(e) => { return Err(e) },
+        }
+        match client.read_stream() {
+            Ok(ev) => {
+                if ev.kind == QuicReadKind.Fin {
+                    assert(server_finished && ev.stream_id == 0)
+                    client.close_conn(0)?
+                    let close = client.drain_datagram(now)?
+                    assert(!close.is_empty())
+                    return Ok(void)
+                }
+            },
+            Err(QuicErr.Again) => {},
+            Err(e) => { return Err(e) },
+        }
+    }
+    return Err(QuicErr.Limit)
+}
+
 @test
 fn quic_sansio() -> void {
     let bad = "bad"
@@ -292,4 +410,9 @@ fn quic_sansio() -> void {
         _ => assert(false),
     }
     http3_exchange() catch { assert(false) }
+}
+
+@test
+fn quic_sansio_large_record_read_retry() -> void {
+    http3_large_record_exchange() catch { assert(false) }
 }
