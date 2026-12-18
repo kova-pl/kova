@@ -1550,6 +1550,307 @@ static void test_cold_allocation_failure(void) {
     keel_cold_err_test_fail_alloc(-1);
 }
 
+
+extern int32_t kova_select_arm_stackless(const void* arms, size_t count, void* cancel, int64_t deadline,
+                                         size_t* winner_out, void* op, void* ctx,
+                                         void** state_out, uint64_t* deadline_out);
+
+typedef struct {
+    keel_mpmc_chan_t* chans[8];
+    int64_t values[8];
+    keel_cancel_state_t* cancel_a;
+    keel_cancel_state_t* cancel_b;
+    keel_cancel_state_t* overall_cancel;
+    int64_t deadline;
+    int64_t arm_deadline;
+    bool ordered;
+    TestSemaphore armed;
+    size_t winner;
+    int32_t status;
+    bool suspended;
+} SlSelectLifetimeArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    SlSelectLifetimeArg* arg;
+} SlSelectLifetimeFrame;
+
+static void clobber_stack_region(void) {
+    volatile unsigned char trash[2048];
+    for (size_t i = 0; i < sizeof(trash); ++i) trash[i] = 0x5Au;
+}
+
+static keel_coro_frame_hdr_t* arm_sl_select_from_local(keel_task_ctx_t* ctx, SlSelectLifetimeArg* arg) {
+    keel_select_arm_t local_arms[10];
+    size_t count = 0;
+    if (arg->ordered) {
+        const int64_t origin = after(0);
+        local_arms[0] = (keel_select_arm_t){.kind = KEEL_SELECT_ABI_ORDERED, .as = {.deadline_ns = origin}};
+        local_arms[1] = SELECT_RECV(arg->chans[0], &arg->values[0]);
+        local_arms[2] = SELECT_DEADLINE(arg->arm_deadline);
+        local_arms[3] = SELECT_CANCEL(NULL);
+        count = 4;
+    } else {
+        for (size_t i = 0; i < 7; ++i) local_arms[i] = SELECT_RECV(arg->chans[i], &arg->values[i]);
+        local_arms[7] = SELECT_CANCEL(arg->cancel_a);
+        local_arms[8] = SELECT_RECV(arg->chans[7], &arg->values[7]);
+        local_arms[9] = SELECT_CANCEL(arg->cancel_b);
+        count = 10;
+    }
+    keel_coro_frame_hdr_t* child = keel_sl_select_wait_init(
+        ctx, local_arms, count, arg->overall_cancel, arg->deadline, &arg->winner, &arg->status);
+    /* Overwrite the helper's local descriptor storage immediately after arming. */
+    memset(local_arms, 0xA5, sizeof(local_arms));
+    return child;
+}
+
+static int32_t sl_select_lifetime_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    SlSelectLifetimeFrame* f = (SlSelectLifetimeFrame*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        keel_coro_frame_hdr_t* child = arm_sl_select_from_local(ctx, f->arg);
+        clobber_stack_region();
+        if (child) {
+            f->arg->suspended = true;
+            test_semaphore_post(&f->arg->armed);
+            return KEEL_POLL_TAILCALL;
+        }
+        test_semaphore_post(&f->arg->armed);
+    }
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_select_lifetime_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_select_lifetime_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    SlSelectLifetimeFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (SlSelectLifetimeArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sl_select_lifetime_resume, sl_select_lifetime_destroy,
+                         "sl_select_lifetime", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+typedef struct {
+    SlSelectLifetimeArg* arg;
+    keel_mpmc_chan_t* send_chan;
+    int64_t send_value;
+    keel_cancel_state_t* trigger_token;
+} SlSelectTrigger;
+
+static void sl_select_trigger_thread(void* raw) {
+    SlSelectTrigger* trigger = (SlSelectTrigger*)raw;
+    CHECK(0, test_semaphore_wait(&trigger->arg->armed, (uint64_t)after(5 * second)));
+    sleep_ms(5);
+    if (trigger->trigger_token) {
+        keel_cancel_trigger(trigger->trigger_token);
+    } else if (trigger->send_chan) {
+        TRY_SEND(0, trigger->send_chan, trigger->send_value);
+    }
+}
+
+typedef struct {
+    keel_task_ctx_t* ctx;
+    keel_wait_op_t* op;
+    const keel_select_arm_t* arms;
+    size_t count;
+    size_t winner;
+    void* state;
+    uint64_t deadline_out;
+} SlSelectAllocFailProbe;
+
+static int64_t sl_select_alloc_fail_probe(void* raw) {
+    SlSelectAllocFailProbe* probe = (SlSelectAllocFailProbe*)raw;
+    return kova_select_arm_stackless(probe->arms, probe->count, NULL, 0,
+                                     &probe->winner, probe->op, probe->ctx,
+                                     &probe->state, &probe->deadline_out);
+}
+
+static void test_stackless_select_cancel_descriptor_lifetime(void) {
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+    CHECK(0, sched != NULL);
+
+    /* 1. >8 arms mixing multiple CANCEL_ARM and RECV_ARM; local arms clobbered after PENDING;
+     *    woken by another thread sending on arm 8 (verifies copied CANCEL_ARM scan on claim_ready
+     *    and preserves original RECV_ARM output slot semantics). */
+    {
+        SlSelectLifetimeArg arg;
+        memset(&arg, 0, sizeof(arg));
+        test_semaphore_init(&arg.armed);
+        for (size_t i = 0; i < 8; ++i) {
+            arg.chans[i] = keel_mpmc_chan_create(1);
+            CHECK(0, arg.chans[i] != NULL);
+            arg.values[i] = -1;
+        }
+        CANCEL_TOKEN(cancel_a, 0);
+        CANCEL_TOKEN(cancel_b, 0);
+        arg.cancel_a = &cancel_a;
+        arg.cancel_b = &cancel_b;
+        arg.winner = 999;
+        arg.status = -1;
+
+        SlSelectTrigger trigger = {.arg = &arg, .send_chan = arg.chans[7], .send_value = 4242, .trigger_token = NULL};
+        keel_os_thread_t producer = start_thread(sl_select_trigger_thread, &trigger);
+        CHECK(0, keel_sl_sched_spawn_frame(sched, sl_select_lifetime_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+        keel_os_thread_join(producer);
+
+        CHECK(0, arg.suspended && arg.status == KEEL_WAIT_OK && arg.winner == 8 && arg.values[7] == 4242);
+        for (size_t i = 0; i < 7; ++i) CHECK(0, arg.values[i] == -1);
+        /* Trigger both tokens after completion to confirm all cancel subscriptions were unsubscribed. */
+        keel_cancel_trigger(&cancel_a);
+        keel_cancel_trigger(&cancel_b);
+        for (size_t i = 0; i < 8; ++i) keel_mpmc_chan_destroy(arg.chans[i]);
+        test_semaphore_destroy(&arg.armed);
+    }
+
+    /* 2. >8 arms mixing multiple CANCEL_ARM and RECV_ARM; local arms clobbered after PENDING;
+     *    woken by another thread triggering the second CANCEL_ARM at original index 9. */
+    {
+        SlSelectLifetimeArg arg;
+        memset(&arg, 0, sizeof(arg));
+        test_semaphore_init(&arg.armed);
+        for (size_t i = 0; i < 8; ++i) {
+            arg.chans[i] = keel_mpmc_chan_create(1);
+            CHECK(0, arg.chans[i] != NULL);
+            arg.values[i] = -1;
+        }
+        CANCEL_TOKEN(cancel_a, 0);
+        CANCEL_TOKEN(cancel_b, 0);
+        arg.cancel_a = &cancel_a;
+        arg.cancel_b = &cancel_b;
+        arg.winner = 999;
+        arg.status = -1;
+
+        SlSelectTrigger trigger = {.arg = &arg, .send_chan = NULL, .send_value = 0, .trigger_token = &cancel_b};
+        keel_os_thread_t canceller = start_thread(sl_select_trigger_thread, &trigger);
+        CHECK(0, keel_sl_sched_spawn_frame(sched, sl_select_lifetime_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+        keel_os_thread_join(canceller);
+
+        CHECK(0, arg.suspended && arg.status == KEEL_SYNC_WAIT_CANCELED && arg.winner == 9);
+        for (size_t i = 0; i < 8; ++i) CHECK(0, arg.values[i] == -1);
+        keel_cancel_trigger(&cancel_a);
+        for (size_t i = 0; i < 8; ++i) keel_mpmc_chan_destroy(arg.chans[i]);
+        test_semaphore_destroy(&arg.armed);
+    }
+
+    /* 3. Ordered stackless select with cancel arm and explicit deadline preservation. */
+    {
+        SlSelectLifetimeArg arg;
+        memset(&arg, 0, sizeof(arg));
+        test_semaphore_init(&arg.armed);
+        arg.chans[0] = keel_mpmc_chan_create(1);
+        CHECK(0, arg.chans[0] != NULL);
+        arg.values[0] = -1;
+        CANCEL_TOKEN(overall, 0);
+        arg.overall_cancel = &overall;
+        arg.ordered = true;
+        arg.arm_deadline = after(5 * second);
+        arg.deadline = 0;
+        arg.winner = 999;
+        arg.status = -1;
+
+        SlSelectTrigger trigger = {.arg = &arg, .send_chan = NULL, .send_value = 0, .trigger_token = &overall};
+        keel_os_thread_t canceller = start_thread(sl_select_trigger_thread, &trigger);
+        CHECK(0, keel_sl_sched_spawn_frame(sched, sl_select_lifetime_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+        keel_os_thread_join(canceller);
+
+        CHECK(0, arg.suspended && arg.status == KEEL_SYNC_WAIT_CANCELED && arg.winner == 2 && arg.values[0] == -1);
+        keel_mpmc_chan_destroy(arg.chans[0]);
+        test_semaphore_destroy(&arg.armed);
+    }
+
+    {
+        SlSelectLifetimeArg arg;
+        memset(&arg, 0, sizeof(arg));
+        test_semaphore_init(&arg.armed);
+        arg.chans[0] = keel_mpmc_chan_create(1);
+        CHECK(0, arg.chans[0] != NULL);
+        arg.values[0] = -1;
+        arg.ordered = true;
+        arg.arm_deadline = after(5 * second);
+        arg.deadline = after(15 * INT64_C(1000000));
+        arg.winner = 999;
+        arg.status = -1;
+
+        CHECK(0, keel_sl_sched_spawn_frame(sched, sl_select_lifetime_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sched, after(5 * second)) == 1);
+        CHECK(0, arg.suspended && arg.status == KEEL_SYNC_WAIT_TIMED_OUT &&
+              arg.winner == KEEL_SELECT_NO_ARM && arg.values[0] == -1);
+        keel_mpmc_chan_destroy(arg.chans[0]);
+        test_semaphore_destroy(&arg.armed);
+    }
+
+    /* 4. Overflow check, allocation failure before arming, and arm failure releasing allocated frame. */
+    {
+        CHANNEL(0, ch, 1);
+        CANCEL_TOKEN(tok, 0);
+        int64_t val = -1;
+        const keel_select_arm_t arms[] = {SELECT_RECV(ch, &val), SELECT_CANCEL(&tok)};
+
+        /* 4a. Count overflow fails before allocation and before arming wait_op. */
+        keel_task_ctx_t* overflow_ctx = keel_task_ctx_create(64u * 1024u);
+        CHECK(0, overflow_ctx != NULL);
+        WAIT_OP(0, overflow_op);
+        overflow_op.winning_arm = 777;
+        size_t winner = 123;
+        void* state = (void*)(uintptr_t)0x1;
+        uint64_t dl_out = 0;
+        CHECK(0, kova_select_arm_stackless(arms, ((size_t)-1) / 2u, NULL, 0, &winner,
+                                           &overflow_op, overflow_ctx, &state, &dl_out) == KEEL_SYNC_WAIT_CLOSED);
+        CHECK(0, state == NULL && overflow_op.winning_arm == 777);
+        keel_wait_op_destroy(&overflow_op);
+        keel_task_ctx_free(overflow_ctx);
+
+        /* 4b. Frame allocation failure (tiny arena budget) happens before arming wait_op. */
+        keel_task_ctx_t* oom_ctx = keel_task_ctx_create(64u);
+        CHECK(0, oom_ctx != NULL);
+        WAIT_OP(0, oom_op);
+        oom_op.winning_arm = 777;
+        SlSelectAllocFailProbe probe = {
+            .ctx = oom_ctx, .op = &oom_op, .arms = arms, .count = 2,
+            .winner = 123, .state = NULL, .deadline_out = 0
+        };
+        keel_trap_info_t trap_info = {0};
+        CHECK(0, !keel_rt_isolate_call(sl_select_alloc_fail_probe, &probe, NULL, NULL, NULL, &trap_info));
+        CHECK(0, oom_op.winning_arm == 777 && probe.state == NULL);
+        keel_wait_op_destroy(&oom_op);
+        keel_task_ctx_free(oom_ctx);
+
+        /* 4c. Arm failure (unattached ctx has NULL waker) frees the allocated frame with exact size/flags/ctx. */
+        keel_task_ctx_t* unattached_ctx = keel_task_ctx_create(64u * 1024u);
+        CHECK(0, unattached_ctx != NULL);
+        uint32_t probe_flags_before = 0;
+        void* mark_before = keel_task_frame_alloc(unattached_ctx, 16u, &probe_flags_before);
+        CHECK(0, mark_before != NULL);
+        keel_task_frame_free(unattached_ctx, mark_before, 16u, probe_flags_before);
+        int32_t out_status = 0;
+        winner = 123;
+        CHECK(0, keel_sl_select_wait_init(unattached_ctx, arms, 2, NULL, 0, &winner, &out_status) == NULL);
+        CHECK(0, out_status == KEEL_SYNC_WAIT_CLOSED && winner == KEEL_SELECT_NO_ARM);
+        uint32_t probe_flags_after = 0;
+        void* mark_after = keel_task_frame_alloc(unattached_ctx, 16u, &probe_flags_after);
+        CHECK(0, mark_after == mark_before);
+        keel_task_frame_free(unattached_ctx, mark_after, 16u, probe_flags_after);
+        keel_task_ctx_free(unattached_ctx);
+
+        keel_mpmc_chan_destroy(ch);
+    }
+
+    keel_sl_sched_destroy(sched);
+}
+
 int main(void) {
     test_mutex_owners();
 #if !defined(_WIN32)
@@ -1574,5 +1875,6 @@ int main(void) {
     test_cold_render_concurrently(); test_cold_allocation_failure();
     test_mpmc_wait_op_arm(); test_mpmc_arm_rendezvous_retire(); test_reserved_select_group(true); test_reserved_select_group(false);
     test_reserved_select_registration_order(); test_buffered_direct_handoff_fifo(); test_select_stress(true); test_wait_gate_contention();
+    test_stackless_select_cancel_descriptor_lifetime();
     return 0;
 }
