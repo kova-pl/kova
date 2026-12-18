@@ -32,8 +32,9 @@ fn normalize(raw: String) -> Result[String, SerdePathError] {
   Declared field defaults take precedence when a field is absent.
   `default: true` on a field or record also permits zero, false, empty text
   and empty vectors. `skip: true` ignores input and omits output.
-- Unknown fields are skipped unless the record denies them. Struct decoding
-  saves one raw value per recognized field so the builder can initialize
+- Unknown fields are skipped unless the record denies them. JSON decoding
+  reads string, boolean and i64 fields directly. Other fields and formats
+  use detached values so the builder can initialize
   members in declaration order. Each detached cursor must consume its value.
 - The root has depth zero. Each field, sequence element and present option
   adds one level. Depths above 32 fail. Format limits also apply to skipped
