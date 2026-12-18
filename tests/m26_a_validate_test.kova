@@ -157,12 +157,223 @@ fn run_checks() {
     }
 }
 
+
+@derive(Validate)
+pub struct FloatBoundsPayload {
+    @validate(min: 0, msg: "min_only must be >= 0")
+    pub min_only: f64,
+    @validate(max: 100, msg: "max_only must be <= 100")
+    pub max_only: f64,
+    @validate(min: 0, max: 100)
+    pub ranged: f64,
+    @validate(msg: "unbounded")
+    pub unbounded: f64,
+    @validate(min: 1, max: 10, msg: "opt_f64 out of range")
+    pub opt_f64: Option[f64],
+    @validate(min: 0, max: 50)
+    pub small_f32: f32,
+}
+
+@derive(Validate)
+pub struct UnsignedBoundsPayload {
+    @validate(max: 100, msg: "big_u64 too large")
+    pub big_u64: u64,
+    @validate(min: -10)
+    pub neg_min_u64: u64,
+    @validate(min: 0, max: 100, msg: "opt_u64 out of range")
+    pub opt_u64: Option[u64],
+    @validate(min: 1, max: 65535)
+    pub size_val: usize,
+    @validate(min: 0, max: 100)
+    pub opt_size: Option[usize],
+    @validate(min: -100, max: -1)
+    pub signed_neg: i64,
+}
+
+@derive(Validate)
+pub struct NegMaxUnsignedPayload {
+    @validate(max: -1, msg: "must be negative")
+    pub count: u64,
+    @validate(max: -1, msg: "opt must be negative")
+    pub opt_count: Option[u64],
+}
+
+fn assert_float_nan_errors(move errs: ValidationErrors) {
+    let json = errs.to_json()
+    assert(contains(json, "\"path\":\"min_only\""))
+    assert(contains(json, "\"code\":\"min\""))
+    assert(contains(json, "min_only must be >= 0"))
+    assert(contains(json, "\"path\":\"max_only\""))
+    assert(contains(json, "\"code\":\"max\""))
+    assert(contains(json, "max_only must be <= 100"))
+    assert(contains(json, "\"path\":\"ranged\""))
+    assert(!contains(json, "\"path\":\"unbounded\""))
+    assert(contains(json, "\"path\":\"opt_f64\""))
+    assert(contains(json, "opt_f64 out of range"))
+    assert(contains(json, "\"path\":\"small_f32\""))
+}
+
+fn assert_unsigned_bad_errors(move errs: ValidationErrors) {
+    let json = errs.to_json()
+    assert(contains(json, "\"path\":\"big_u64\""))
+    assert(contains(json, "\"code\":\"max\""))
+    assert(contains(json, "big_u64 too large"))
+    assert(!contains(json, "\"path\":\"neg_min_u64\""))
+    assert(contains(json, "\"path\":\"opt_u64\""))
+    assert(contains(json, "opt_u64 out of range"))
+    assert(contains(json, "\"path\":\"size_val\""))
+    assert(contains(json, "\"path\":\"opt_size\""))
+    assert(contains(json, "\"path\":\"signed_neg\""))
+}
+
+fn run_numeric_boundary_checks() {
+    let nan: f64 = 0.0 / 0.0
+    let nan32: f32 = builtin.lossy_to[f32](nan)
+
+    // 1. Finite float values equal to exact bounds pass; unbounded NaN and None Option pass
+    let ok_floats = FloatBoundsPayload {
+        min_only: 0.0,
+        max_only: 100.0,
+        ranged: 0.0,
+        unbounded: nan,
+        opt_f64: None,
+        small_f32: 50.0,
+    }
+    assert(match ok_floats.validate() { Ok(_) => true, Err(_) => false })
+    assert(match validate_struct_fields[FloatBoundsPayload](ok_floats) { Ok(_) => true, Err(_) => false })
+
+    let ok_floats_hi = FloatBoundsPayload {
+        min_only: 0.0,
+        max_only: 100.0,
+        ranged: 100.0,
+        unbounded: 42.5,
+        opt_f64: Some(1.0),
+        small_f32: 0.0,
+    }
+    assert(match ok_floats_hi.validate() { Ok(_) => true, Err(_) => false })
+    assert(match validate_struct_fields[FloatBoundsPayload](ok_floats_hi) { Ok(_) => true, Err(_) => false })
+
+    // 2. NaN with min/max bounds is rejected across normal, Optional, and f32 fields,
+    //    while NaN without numeric bounds remains accepted (both derive and generic entrypoints).
+    let bad_floats = FloatBoundsPayload {
+        min_only: nan,
+        max_only: nan,
+        ranged: nan,
+        unbounded: nan,
+        opt_f64: Some(nan),
+        small_f32: nan32,
+    }
+    match bad_floats.validate() {
+        Ok(_) => { assert(false) },
+        Err(move errs) => { assert_float_nan_errors(move errs) },
+    }
+    match validate_struct_fields[FloatBoundsPayload](bad_floats) {
+        Ok(_) => { assert(false) },
+        Err(move errs) => { assert_float_nan_errors(move errs) },
+    }
+
+    // 3. Valid unsigned values (including > i64::MAX with negative min, 32-bit-safe usize,
+    //    None Option, and exact bounds) and signed negative bounds pass.
+    let u64_over_i64: u64 = 9223372036854775808
+    let u64_max: u64 = 18446744073709551615
+    let ok_unsigned = UnsignedBoundsPayload {
+        big_u64: 100,
+        neg_min_u64: u64_max,
+        opt_u64: None,
+        size_val: 42,
+        opt_size: Some(100),
+        signed_neg: -100,
+    }
+    assert(match ok_unsigned.validate() { Ok(_) => true, Err(_) => false })
+    assert(match validate_struct_fields[UnsignedBoundsPayload](ok_unsigned) { Ok(_) => true, Err(_) => false })
+
+    let ok_unsigned_zero = UnsignedBoundsPayload {
+        big_u64: 0,
+        neg_min_u64: 0,
+        opt_u64: Some(0),
+        size_val: 65535,
+        opt_size: None,
+        signed_neg: -1,
+    }
+    assert(match ok_unsigned_zero.validate() { Ok(_) => true, Err(_) => false })
+    assert(match validate_struct_fields[UnsignedBoundsPayload](ok_unsigned_zero) { Ok(_) => true, Err(_) => false })
+
+    // 4. Unsigned values > i64::MAX with smaller max are rejected (never wrapped to negative i64),
+    //    while neg_min_u64 (> i64::MAX with min: -10) still passes its lower bound.
+    let bad_unsigned = UnsignedBoundsPayload {
+        big_u64: u64_over_i64,
+        neg_min_u64: u64_over_i64,
+        opt_u64: Some(u64_max),
+        size_val: 70000,
+        opt_size: Some(101),
+        signed_neg: 0,
+    }
+    match bad_unsigned.validate() {
+        Ok(_) => { assert(false) },
+        Err(move errs) => { assert_unsigned_bad_errors(move errs) },
+    }
+    match validate_struct_fields[UnsignedBoundsPayload](bad_unsigned) {
+        Ok(_) => { assert(false) },
+        Err(move errs) => { assert_unsigned_bad_errors(move errs) },
+    }
+
+    // 5. Unsigned fields with negative max reject all non-negative values (0 and u64::MAX),
+    //    while Option::None is skipped.
+    let neg_max_zero = NegMaxUnsignedPayload { count: 0, opt_count: None }
+    match neg_max_zero.validate() {
+        Ok(_) => { assert(false) },
+        Err(move errs) => {
+            assert_eq(errs.len(), 1)
+            let json = errs.to_json()
+            assert(contains(json, "\"path\":\"count\""))
+            assert(contains(json, "must be negative"))
+            assert(!contains(json, "\"path\":\"opt_count\""))
+        },
+    }
+    match validate_struct_fields[NegMaxUnsignedPayload](neg_max_zero) {
+        Ok(_) => { assert(false) },
+        Err(move errs) => {
+            assert_eq(errs.len(), 1)
+            let json = errs.to_json()
+            assert(contains(json, "\"path\":\"count\""))
+            assert(contains(json, "must be negative"))
+        },
+    }
+
+    let neg_max_hi = NegMaxUnsignedPayload { count: u64_max, opt_count: Some(u64_max) }
+    match neg_max_hi.validate() {
+        Ok(_) => { assert(false) },
+        Err(move errs) => {
+            assert_eq(errs.len(), 2)
+            let json = errs.to_json()
+            assert(contains(json, "\"path\":\"count\""))
+            assert(contains(json, "\"path\":\"opt_count\""))
+            assert(contains(json, "opt must be negative"))
+        },
+    }
+    match validate_struct_fields[NegMaxUnsignedPayload](neg_max_hi) {
+        Ok(_) => { assert(false) },
+        Err(move errs) => {
+            assert_eq(errs.len(), 2)
+            let json = errs.to_json()
+            assert(contains(json, "\"path\":\"count\""))
+            assert(contains(json, "\"path\":\"opt_count\""))
+        },
+    }
+}
+
 @test("M26-A @derive(Validate) full rules, nested Vec paths, and HTTP 422 JSON")
 fn test_derive_validate() {
     run_checks()
 }
 
+@test("M26-A @derive(Validate) NaN bounds and unsigned range preservation")
+fn test_validate_nan_and_unsigned_bounds() {
+    run_numeric_boundary_checks()
+}
+
 fn main() {
     run_checks()
+    run_numeric_boundary_checks()
     println("m26_a validate ok")
 }
