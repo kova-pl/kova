@@ -182,9 +182,11 @@ fn main() -> i64 {
     }
     return acc + (b & 4095)
 """
-        functions = [f"pub fn dup_{i}(x: i64, y: i64) -> i64 {{{body}}}\n" for i in range(64)]
+        # Span a full 16 KiB Mach-O page even when segment padding absorbs savings.
+        count = 192
+        functions = [f"pub fn dup_{i}(x: i64, y: i64) -> i64 {{{body}}}\n" for i in range(count)]
         (workers / "w.kova").write_text("package workers\n" + "".join(functions))
-        calls = " + ".join(f"workers.dup_{i}(19, {i + 1})" for i in range(64))
+        calls = " + ".join(f"workers.dup_{i}(19, {i + 1})" for i in range(count))
         source = f"package main\nimport workers\nfn main() {{ print_i64({calls}) }}\n"
         on = self.build(source, ("--release",))
         off = self.build(source, ("--release",), disabled=True)
