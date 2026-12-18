@@ -5,7 +5,7 @@ package stage1.pir.hir_to_cbpir_agg
 import stage1.kova_hir_model.{
     HirExpr, HirFunc, TypedHir,
     HIR_EXPR_ENUM_CTOR, HIR_EXPR_FIELD_COMPOSE, HIR_EXPR_FIELD_PROJ,
-    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, hir_mangle_fn_link, hir_subst_type_list,
+    HIR_EXPR_INT, HIR_EXPR_LOCAL, HIR_EXPR_STR, hir_subst_type_list,
 }
 import stage1.kova_hir_pool.{
     HIR_FN_KIND_EXTERN_C, HIR_NONE, HIR_TID_BOOL, HIR_TID_I64, HIR_TID_STRING, HIR_TID_U64, HIR_TID_VOID,
@@ -959,20 +959,6 @@ pub fn h2c_ptr_mut_void_ty(mut ctx: H2cCtx) -> Result[u32, String] {
     return Ok(tid)
 }
 
-fn h2c_base_fn_names(ctx: H2cCtx, cb_fid: u32) -> (String, String) {
-    let idx = h2c_i64(cb_fid)
-    if idx >= 0 && idx < ctx.hir.funcs.len() {
-        let hf = ctx.hir.funcs.index_get(idx)
-        let fname = h2c_canonical_fn_name(ctx.hir, hf)
-        let hlink = ctx.hir.pool.sym_text(hf.link_sym)
-        let has_disambig = contains(fname, "$t$")
-        let flink = if !has_disambig && hlink != "" { hlink } else { hir_mangle_fn_link(ctx.hir.module.pkg_name, fname, hf.is_extern, hf.is_method, hf.is_poly_witness) }
-        return (fname, flink)
-    }
-    let fallback = "$fn_" + hir_fmt_u32(cb_fid)
-    return (fallback, fallback)
-}
-
 fn h2c_has_env_or_self_param0(ctx: H2cCtx, orig: CbpirFuncDecl, is_vtable_method: bool) -> bool {
     if is_vtable_method { return orig.params_len > 0 }
     if orig.params_len == 0 { return false }
@@ -986,9 +972,10 @@ fn h2c_emit_sl_entry_decl(mut ctx: H2cCtx, orig_cb_fid: u32, is_vtable_method: b
                           suffix: String, extra_flags: u32) -> Result[(u32, u32, u32, bool, u32), String] {
     let orig = ctx.pool.funcs.index_get(h2c_i64(orig_cb_fid))
     let ptr_void_ty = h2c_ptr_mut_void_ty(mut ctx)?
-    let names = h2c_base_fn_names(ctx, orig_cb_fid)
-    let name_sym = ctx.pool.intern_sym(names.0 + suffix)?
-    let link_sym = ctx.pool.intern_sym(names.1 + suffix)?
+    // Lifted closure numbers are package-local. Use the emitted link name
+    // so weak thunks from different packages cannot alias at link time.
+    let name_sym = ctx.pool.intern_sym(ctx.pool.sym_str(orig.name_sym) + suffix)?
+    let link_sym = ctx.pool.intern_sym(ctx.pool.sym_str(orig.link_sym) + suffix)?
     let ctx_sym = ctx.pool.intern_sym("$sl_ctx")?
     let out_sym = ctx.pool.intern_sym("$sl_out")?
     let env_sym = ctx.pool.intern_sym("$env")?

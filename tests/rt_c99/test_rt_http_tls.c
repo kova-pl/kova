@@ -236,6 +236,8 @@ static bool frame_equals(const char* raw, const char* expected) {
 }
 
 int64_t keel_test_http_frame_length(int64_t handle, int64_t limit, int32_t mode);
+int64_t kova_http_step_scan_next(int64_t handle, int32_t header, int64_t limit,
+                                 int64_t* out_fd, uint32_t* out_events, uint64_t* out_deadline);
 
 static const char* receive_frame(int64_t wire, int64_t limit, int32_t mode) {
     const int64_t count = keel_test_http_frame_length(wire, limit, mode);
@@ -776,6 +778,342 @@ static void test_drain_deadline(void) {
     keel_http_shutdown_close(stop);
 }
 
+
+typedef struct {
+    int64_t fd;
+    const char* head;
+    const char* part1;
+    const char* part2;
+    size_t repeat_len;
+    int fill;
+} close_sender_t;
+
+static void send_close_delimited_worker(void* arg) {
+    close_sender_t* s = arg;
+    if (s->head) {
+        const int64_t n = (int64_t)strlen(s->head);
+        if (keel_tcp_send_bytes(s->fd, s->head, n) != n) return;
+    }
+    if (s->part1) {
+        sleep_us(20000);
+        const int64_t n = (int64_t)strlen(s->part1);
+        if (keel_tcp_send_bytes(s->fd, s->part1, n) != n) return;
+    }
+    if (s->part2) {
+        sleep_us(20000);
+        const int64_t n = (int64_t)strlen(s->part2);
+        if (keel_tcp_send_bytes(s->fd, s->part2, n) != n) return;
+    }
+    if (s->repeat_len > 0) {
+        char block[16384];
+        memset(block, s->fill, sizeof(block));
+        size_t remaining = s->repeat_len;
+        while (remaining > 0) {
+            const size_t chunk = remaining < sizeof(block) ? remaining : sizeof(block);
+            if (keel_tcp_send_bytes(s->fd, block, (int64_t)chunk) != (int64_t)chunk) return;
+            remaining -= chunk;
+        }
+    }
+#ifdef _WIN32
+    shutdown((SOCKET)s->fd, SD_SEND);
+#else
+    shutdown((int)s->fd, SHUT_WR);
+#endif
+}
+
+static int64_t step_scan_next_until_ready(int64_t wire, int32_t flags, int64_t limit, bool* parked) {
+    for (;;) {
+        int64_t wfd = -1;
+        uint32_t wev = 0;
+        uint64_t wdl = 0;
+        const int64_t r = kova_http_step_scan_next(wire, flags, limit, &wfd, &wev, &wdl);
+        if (r != -8 && r != -9) return r;
+        if (parked) *parked = true;
+        require(wfd >= 0 && wev != 0, "stackless scan_next populates wait descriptor");
+        const int32_t ready = keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)wfd, wev, NULL, wdl);
+        require(ready == KEEL_IO_OK, "reactor wait for stackless scan_next");
+    }
+}
+
+static void test_close_delimited_responses(void) {
+    /* 1. Normal close-delimited response. */
+    {
+        const char expected[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nhello close";
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_bytes(peers.client, expected, (int64_t)(sizeof(expected) - 1)) ==
+                (int64_t)(sizeof(expected) - 1), "send close-delimited response");
+        keel_tcp_close(peers.client);
+        peers.client = -1;
+        expect_frame(wire, expected, 1);
+        require(keel_http_wire_buffer_capacity(wire) == 0 && keel_http_buf_pool_stats().checked_out == 0,
+                "close-delimited response releases buffer after take");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+
+    /* 2. Segmented close-delimited response across multiple reads. */
+    {
+        const char head[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        const char expected[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npart-one-part-two";
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        close_sender_t sender = { peers.client, head, "part-one-", "part-two", 0, 0 };
+        worker_t worker;
+        start_worker(&worker, send_close_delimited_worker, &sender);
+        expect_frame(wire, expected, 1);
+        join_worker(&worker);
+        require(keel_http_wire_buffer_capacity(wire) == 0, "segmented close-delimited response releases buffer");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+
+    /* 3. Zero-length close-delimited response, explicit Content-Length: 0, no-length request,
+     * and HEAD/1xx/204/205/304 invariants without waiting for EOF. */
+    {
+        const char empty_close[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_bytes(peers.client, empty_close, (int64_t)(sizeof(empty_close) - 1)) ==
+                (int64_t)(sizeof(empty_close) - 1), "send zero-length close-delimited response");
+        keel_tcp_close(peers.client);
+        peers.client = -1;
+        expect_frame(wire, empty_close, 1);
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+    {
+        const char cl0[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        const char next[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        const char head_close[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        const char info100[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        const char r204[] = "HTTP/1.1 204 No Content\r\n\r\n";
+        const char r205[] = "HTTP/1.1 205 Reset Content\r\n\r\n";
+        const char r304[] = "HTTP/1.1 304 Not Modified\r\n\r\n";
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_str(peers.client, cl0) == (int64_t)(sizeof(cl0) - 1), "send CL:0 response");
+        require(keel_tcp_send_str(peers.client, next) == (int64_t)(sizeof(next) - 1), "send follow-up response");
+        require(keel_tcp_send_str(peers.client, head_close) == (int64_t)(sizeof(head_close) - 1), "send HEAD response");
+        require(keel_tcp_send_str(peers.client, info100) == (int64_t)(sizeof(info100) - 1), "send 100 response");
+        require(keel_tcp_send_str(peers.client, r204) == (int64_t)(sizeof(r204) - 1), "send 204 response");
+        require(keel_tcp_send_str(peers.client, r205) == (int64_t)(sizeof(r205) - 1), "send 205 response");
+        require(keel_tcp_send_str(peers.client, r304) == (int64_t)(sizeof(r304) - 1), "send 304 response");
+        expect_frame(wire, cl0, 1);
+        expect_frame(wire, next, 1);
+        expect_frame(wire, head_close, 2);
+        expect_frame(wire, info100, 1);
+        expect_frame(wire, r204, 1);
+        expect_frame(wire, r205, 1);
+        expect_frame(wire, r304, 1);
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+    {
+        const char req[] = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_str(peers.client, req) == (int64_t)(sizeof(req) - 1), "send no-length request");
+        expect_frame(wire, req, 0);
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+
+    /* 4. Exact caller frame limit and caller frame limit + 1 byte over. */
+    {
+        const char exact[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nexact-body";
+        const int64_t exact_len = (int64_t)(sizeof(exact) - 1);
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_bytes(peers.client, exact, exact_len) == exact_len, "send exact-limit response");
+        keel_tcp_close(peers.client);
+        peers.client = -1;
+        require(frame_equals(receive_frame(wire, exact_len, 1), exact), "accept close-delimited response at exact caller limit");
+        require(keel_http_wire_buffer_capacity(wire) == 0, "exact-limit response releases buffer");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+    {
+        const char over[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nexact-body!";
+        const int64_t over_len = (int64_t)(sizeof(over) - 1);
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_bytes(peers.client, over, over_len) == over_len, "send over-limit response");
+        keel_tcp_close(peers.client);
+        peers.client = -1;
+        require(!receive_frame(wire, over_len - 1, 1), "reject close-delimited response 1 byte over caller limit");
+        require(keel_http_wire_error(wire) == KEEL_HTTP_TOO_LARGE, "caller limit overflow reports TOO_LARGE");
+        require(keel_http_wire_buffer_capacity(wire) == 0, "over-limit close-delimited response releases buffer");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+
+    /* 5. Check the default 8 MiB body limit independently of the caller limit. */
+    const size_t body_cap = 8 * 1024 * 1024;
+    const int64_t frame_cap = (int64_t)body_cap + 32768;
+    {
+        const char head[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        const size_t head_len = sizeof(head) - 1;
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        close_sender_t sender = { peers.client, head, NULL, NULL, body_cap, 'm' };
+        worker_t worker;
+        start_worker(&worker, send_close_delimited_worker, &sender);
+        const int64_t count = keel_test_http_frame_length(wire, frame_cap, 1);
+        require(count == (int64_t)(head_len + body_cap), "accept close-delimited body at exact max_body_bytes()");
+        const char* raw = keel_http_wire_scan_take(wire, count);
+        require(raw != NULL && memcmp(raw, head, head_len) == 0 && raw[head_len] == 'm' &&
+                raw[head_len + body_cap - 1] == 'm', "take exact max_body_bytes() close-delimited frame");
+        free((void*)raw);
+        join_worker(&worker);
+        require(keel_http_wire_buffer_capacity(wire) == 0, "exact max_body_bytes() releases buffer");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+    {
+        const char head[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+        const size_t body_over = body_cap + 1;
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        close_sender_t sender = { peers.client, head, NULL, NULL, body_over, 'm' };
+        worker_t worker;
+        start_worker(&worker, send_close_delimited_worker, &sender);
+        require(!receive_frame(wire, frame_cap, 1), "reject close-delimited body 1 byte over max_body_bytes()");
+        require(keel_http_wire_error(wire) == KEEL_HTTP_TOO_LARGE, "max_body_bytes() overflow reports TOO_LARGE");
+        require(keel_http_wire_buffer_capacity(wire) == 0, "max_body_bytes() overflow releases buffer");
+        keel_http_wire_destroy(wire);
+        join_worker(&worker);
+        close_peers(&peers);
+    }
+
+    /* 6. Premature EOF on fixed-length and chunked responses still fails with INCOMPLETE. */
+    {
+        const char trunc_fixed[] = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc";
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_str(peers.client, trunc_fixed) == (int64_t)(sizeof(trunc_fixed) - 1),
+                "send truncated fixed response");
+        keel_tcp_close(peers.client);
+        peers.client = -1;
+        require(!receive_frame(wire, max_frame, 1), "reject truncated fixed response");
+        require(keel_http_wire_error(wire) == KEEL_HTTP_INCOMPLETE, "truncated fixed response reports INCOMPLETE");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+    {
+        const char trunc_chunk[] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc";
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_str(peers.client, trunc_chunk) == (int64_t)(sizeof(trunc_chunk) - 1),
+                "send truncated chunked response");
+        keel_tcp_close(peers.client);
+        peers.client = -1;
+        require(!receive_frame(wire, max_frame, 1), "reject truncated chunked response");
+        require(keel_http_wire_error(wire) == KEEL_HTTP_INCOMPLETE, "truncated chunked response reports INCOMPLETE");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+
+    /* 7. Abortive TCP RST on close-delimited response fails with IO_FAILED, not clean EOF. */
+    {
+        const char partial[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial";
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_str(peers.client, partial) == (int64_t)(sizeof(partial) - 1),
+                "send partial close-delimited response before RST");
+        require(keel_http_wire_scan_begin(wire, 0, max_frame) == (int64_t)(sizeof(partial) - 1),
+                "buffer partial close-delimited response before RST");
+        struct linger rst = { 1, 0 };
+#ifdef _WIN32
+        require(setsockopt((SOCKET)peers.client, SOL_SOCKET, SO_LINGER, (const char*)&rst, sizeof(rst)) == 0,
+                "configure SO_LINGER RST");
+#else
+        require(setsockopt((int)peers.client, SOL_SOCKET, SO_LINGER, &rst, sizeof(rst)) == 0,
+                "configure SO_LINGER RST");
+#endif
+        keel_tcp_close(peers.client);
+        peers.client = -1;
+        require(!receive_frame(wire, max_frame, 1), "reject close-delimited response terminated by TCP RST");
+        require(keel_http_wire_error(wire) == KEEL_HTTP_IO_FAILED, "TCP RST reports IO_FAILED");
+        require(keel_http_wire_buffer_capacity(wire) == 0, "TCP RST releases buffer");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+}
+
+static void test_stackless_close_delimited_scan_next(void) {
+    /* Verify stackless kova_http_step_scan_next close-delimited mode (flag 2):
+     * pending park, incremental segment accumulation, exact-limit clean EOF preserving buffer,
+     * over-limit TOO_LARGE, and standard mode (flag 0) still returning INCOMPLETE on EOF. */
+    {
+        const char seg1[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nseg1";
+        const char seg2[] = "-seg2";
+        const char expected[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nseg1-seg2";
+        const int64_t total = (int64_t)(sizeof(expected) - 1);
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_str(peers.client, seg1) == (int64_t)(sizeof(seg1) - 1), "send first stackless segment");
+        require(keel_http_wire_scan_begin(wire, 0, max_frame) == (int64_t)(sizeof(seg1) - 1),
+                "begin stackless close-delimited scan");
+
+        int64_t wfd = -1;
+        uint32_t wev = 0;
+        uint64_t wdl = 0;
+        require(kova_http_step_scan_next(wire, 2, total, &wfd, &wev, &wdl) == -8,
+                "stackless close-delimited scan_next returns READ_PENDING before next segment");
+        require(wfd >= 0 && wev != 0, "stackless pending returns wait fd and events");
+
+        require(keel_tcp_send_str(peers.client, seg2) == (int64_t)(sizeof(seg2) - 1), "send second stackless segment");
+        require(step_scan_next_until_ready(wire, 2, total, NULL) == total,
+                "stackless close-delimited scan_next accumulates second segment to exact limit");
+
+        keel_tcp_close(peers.client);
+        peers.client = -1;
+        require(step_scan_next_until_ready(wire, 2, total, NULL) == 0,
+                "stackless close-delimited scan_next returns 0 on clean EOF at exact limit");
+        require(keel_http_wire_error(wire) == 0, "stackless clean EOF sets no wire error");
+
+        const char* raw = keel_http_wire_scan_take(wire, total);
+        require(frame_equals(raw, expected), "stackless clean EOF preserves accumulated buffer for scan_take");
+        require(keel_http_wire_buffer_capacity(wire) == 0 && keel_http_buf_pool_stats().checked_out == 0,
+                "stackless scan_take releases buffer");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+    {
+        const char body[] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nab";
+        const int64_t len = (int64_t)(sizeof(body) - 1);
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_bytes(peers.client, body, len - 1) == len - 1, "send up to exact limit");
+        require(keel_http_wire_scan_begin(wire, 0, max_frame) == len - 1, "begin stackless over-limit test");
+        require(keel_tcp_send_bytes(peers.client, body + len - 1, 1) == 1, "send 1 byte past limit");
+        require(step_scan_next_until_ready(wire, 2, len - 1, NULL) == KEEL_HTTP_TOO_LARGE,
+                "stackless close-delimited scan_next rejects 1 byte past limit");
+        require(keel_http_wire_error(wire) == KEEL_HTTP_TOO_LARGE && keel_http_wire_buffer_capacity(wire) == 0,
+                "stackless over-limit records TOO_LARGE and clears buffer");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+    {
+        const char fixed_part[] = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nab";
+        peers_t peers = open_peers();
+        const int64_t wire = open_wire(&peers.server, 0);
+        require(keel_tcp_send_str(peers.client, fixed_part) == (int64_t)(sizeof(fixed_part) - 1),
+                "send truncated fixed body for stackless test");
+        require(keel_http_wire_scan_begin(wire, 0, max_frame) == (int64_t)(sizeof(fixed_part) - 1),
+                "begin stackless fixed test");
+        keel_tcp_close(peers.client);
+        peers.client = -1;
+        require(step_scan_next_until_ready(wire, 0, max_frame, NULL) == KEEL_HTTP_INCOMPLETE,
+                "stackless standard scan_next still reports INCOMPLETE on EOF");
+        require(keel_http_wire_error(wire) == KEEL_HTTP_INCOMPLETE && keel_http_wire_buffer_capacity(wire) == 0,
+                "stackless INCOMPLETE clears buffer");
+        keel_http_wire_destroy(wire);
+        close_peers(&peers);
+    }
+}
+
 static void test_managed_wait_readable_shutdown(void) {
     const int64_t stop = open_shutdown();
     const int64_t listener = open_socket(keel_tcp_listen_loopback(0));
@@ -1079,6 +1417,57 @@ static void serve_managed_https(void* arg) {
     keel_http_wire_destroy(wire);
 }
 
+
+typedef struct {
+    int64_t* fd;
+    const certs_t* certs;
+    uint64_t deadline;
+    const char* response;
+    bool clean_close;
+} https_close_server_t;
+
+static void serve_https_close_delimited(void* arg) {
+    const https_close_server_t* server = arg;
+    const int64_t tls = keel_tls_accept_fd(*server->fd, server->certs->cert, server->certs->key, server->deadline);
+    require(tls > 0, "TLS close-delimited server handshake");
+    *server->fd = -1;
+    const int64_t len = (int64_t)strlen(server->response);
+    require(keel_tls_write(tls, server->response, len, server->deadline) == len,
+            "write TLS close-delimited response");
+    if (server->clean_close) {
+        require(keel_tls_close(tls, server->deadline) == KEEL_TLS_OK,
+                "send TLS close_notify for close-delimited response");
+    } else {
+        /* Expired deadline skips SSL_shutdown and closes TCP without close_notify. */
+        (void)keel_tls_close(tls, 1);
+    }
+}
+
+static void test_https_close_delimited(const certs_t* certs, bool clean_close) {
+    const char response[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\ntls close body";
+    peers_t peers = open_peers();
+    const uint64_t deadline = keel_monotonic_now_ns() + 5 * second;
+    https_close_server_t server = { &peers.server, certs, deadline, response, clean_close };
+    worker_t worker;
+    start_worker(&worker, serve_https_close_delimited, &server);
+
+    const int64_t tls = keel_tls_connect_fd(peers.client, "localhost", certs->ca, deadline);
+    require(tls > 0, "verified TLS client handshake for close-delimited test");
+    const int64_t wire = open_wire(&peers.client, tls);
+    if (clean_close) {
+        expect_frame(wire, response, 1);
+        require(keel_http_wire_buffer_capacity(wire) == 0, "clean TLS close-delimited response releases buffer");
+    } else {
+        require(!receive_frame(wire, max_frame, 1), "reject TLS close-delimited response without close_notify");
+        require(keel_http_wire_error(wire) == KEEL_HTTP_IO_FAILED,
+                "abnormal TLS close without close_notify reports IO_FAILED");
+        require(keel_http_wire_buffer_capacity(wire) == 0, "abnormal TLS close releases buffer");
+    }
+    keel_http_wire_destroy(wire);
+    join_worker(&worker);
+    close_peers(&peers);
+}
+
 static void test_idle_https_shutdown(const certs_t* certs) {
     const int64_t stop = open_shutdown();
     const int64_t listener = open_socket(keel_tcp_listen_loopback(0));
@@ -1261,6 +1650,8 @@ int main(void) {
     test_streaming_body_progress(false, true, false);
     test_streaming_body_progress(false, true, true);
     test_drain_deadline();
+    test_close_delimited_responses();
+    test_stackless_close_delimited_scan_next();
     test_managed_wait_readable_shutdown();
 
     const char* disabled = getenv("KEEL_TLS_DISABLE");
@@ -1274,6 +1665,8 @@ int main(void) {
         test_https(&certs, "localhost", certs.ca, true);
         test_https(&certs, "localhost", certs.other, false);
         test_https(&certs, "wrong.localhost", certs.ca, false);
+        test_https_close_delimited(&certs, true);
+        test_https_close_delimited(&certs, false);
         test_idle_https_shutdown(&certs);
         test_relative_tls_paths();
         test_prepared_alpn(&certs);

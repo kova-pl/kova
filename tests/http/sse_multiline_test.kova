@@ -1,0 +1,229 @@
+//! Regression and linear-scaling tests for SSE multiline formatting, parsing,
+//! comments, UTF-8 payloads, and leading BOM handling.
+
+package main
+
+import std.bytes.{Bytes}
+import std.http.{SseEvent, sse_parse}
+import std.text.{byte_len}
+import std.time.{Duration}
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+struct ScaleSample {
+    format_allocs: i64,
+    parse_allocs: i64,
+}
+
+fn utf8_bom() -> String {
+    let mut out = Bytes.with_capacity(3)
+    defer out.drop()
+    out.push_byte(239) catch { assert(false) }
+    out.push_byte(187) catch { assert(false) }
+    out.push_byte(191) catch { assert(false) }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+fn build_multiline_payload(lines: i64, chunk: String) -> String {
+    let mut out = Bytes.with_capacity(lines * (byte_len(chunk) + 1))
+    defer out.drop()
+    let mut i = 0
+    while i < lines {
+        if i > 0 {
+            out.push_byte(10) catch { assert(false) }
+        }
+        out.append_str(chunk) catch { assert(false) }
+        i += 1
+    }
+    return out.to_str() catch { assert(false); return "" }
+}
+
+fn measure_scale(lines: i64, chunk: String) -> ScaleSample {
+    let payload = build_multiline_payload(lines, chunk)
+    let event = SseEvent.named("stream", payload).with_id("scale")
+
+    let before_fmt = unsafe { keel_rt_audit_alloc_total() }
+    let wire = event.format()
+    let after_fmt = unsafe { keel_rt_audit_alloc_total() }
+
+    let before_parse = unsafe { keel_rt_audit_alloc_total() }
+    let parsed = sse_parse(wire)
+    let after_parse = unsafe { keel_rt_audit_alloc_total() }
+
+    assert_eq(parsed.len(), 1)
+    assert_eq(parsed.iter_get(0).event, "stream")
+    assert_eq(parsed.iter_get(0).id, "scale")
+    assert_eq(byte_len(parsed.iter_get(0).data), byte_len(payload))
+    assert_eq(parsed.iter_get(0).data, payload)
+    return ScaleSample {
+        format_allocs: after_fmt - before_fmt,
+        parse_allocs: after_parse - before_parse,
+    }
+}
+
+@test
+fn sse_multiline_and_line_endings() -> void {
+    let event = SseEvent.named("update", "alpha\r\nbeta\rgamma\ndelta")
+        .with_id("evt-1")
+        .with_retry(Duration.from_ms(1500))
+    let wire = event.format()
+    assert_eq(
+        wire,
+        "id: evt-1\nevent: update\nretry: 1500\ndata: alpha\ndata: beta\ndata: gamma\ndata: delta\n\n",
+    )
+
+    let parsed = sse_parse(wire)
+    assert_eq(parsed.len(), 1)
+    let got = parsed.iter_get(0)
+    assert_eq(got.id, "evt-1")
+    assert_eq(got.event, "update")
+    assert(got.retry_ms == Some(1500))
+    assert_eq(got.data, "alpha\nbeta\ngamma\ndelta")
+
+    // Mixed LF, CRLF, and standalone CR delimiters during parsing.
+    let mixed = sse_parse("event: mix\r\nid: 9\rretry: 250\ndata: one\r\ndata: two\rdata: three\r\n\r\n")
+    assert_eq(mixed.len(), 1)
+    let m = mixed.iter_get(0)
+    assert_eq(m.event, "mix")
+    assert_eq(m.id, "9")
+    assert(m.retry_ms == Some(250))
+    assert_eq(m.data, "one\ntwo\nthree")
+
+    // Preserve has_fields dispatch policy and invalid retry handling.
+    assert_eq(sse_parse(": only comment\n\n").len(), 0)
+    assert_eq(sse_parse("unknown: ignored\n\n").len(), 0)
+    assert_eq(sse_parse("retry: not-a-number\n\n").len(), 0)
+    assert_eq(sse_parse("data: unterminated").len(), 0)
+
+    let named_only = sse_parse("event: ping\n\n")
+    assert_eq(named_only.len(), 1)
+    assert_eq(named_only.iter_get(0).event, "ping")
+    assert_eq(named_only.iter_get(0).data, "")
+}
+
+@test
+fn sse_empty_data_consecutive_and_trailing_newlines() -> void {
+    // Empty data formatting and parsing variants.
+    assert_eq(SseEvent.data_only("").format(), "data: \n\n")
+    let empty_colon = sse_parse("data:\n\n")
+    assert_eq(empty_colon.len(), 1)
+    assert_eq(empty_colon.iter_get(0).data, "")
+
+    let empty_bare = sse_parse("data\n\n")
+    assert_eq(empty_bare.len(), 1)
+    assert_eq(empty_bare.iter_get(0).data, "")
+
+    let empty_space = sse_parse("data: \n\n")
+    assert_eq(empty_space.len(), 1)
+    assert_eq(empty_space.iter_get(0).data, "")
+
+    // Strip at most one leading space after colon.
+    let double_space = sse_parse("data:  keep-one\n\n")
+    assert_eq(double_space.len(), 1)
+    assert_eq(double_space.iter_get(0).data, " keep-one")
+
+    // Consecutive newlines and trailing newline preservation.
+    let consec_wire = SseEvent.data_only("a\n\nb").format()
+    assert_eq(consec_wire, "data: a\ndata: \ndata: b\n\n")
+    let consec_parsed = sse_parse(consec_wire)
+    assert_eq(consec_parsed.len(), 1)
+    assert_eq(consec_parsed.iter_get(0).data, "a\n\nb")
+
+    let trail_lf_wire = SseEvent.data_only("tail\n").format()
+    assert_eq(trail_lf_wire, "data: tail\ndata: \n\n")
+    let trail_lf = sse_parse(trail_lf_wire)
+    assert_eq(trail_lf.len(), 1)
+    assert_eq(trail_lf.iter_get(0).data, "tail\n")
+
+    let trail_crlf_wire = SseEvent.data_only("tail\r\n").format()
+    assert_eq(trail_crlf_wire, "data: tail\ndata: \n\n")
+    let trail_cr_wire = SseEvent.data_only("tail\r").format()
+    assert_eq(trail_cr_wire, "data: tail\ndata: \n\n")
+
+    let single_nl_wire = SseEvent.data_only("\n").format()
+    assert_eq(single_nl_wire, "data: \ndata: \n\n")
+    let single_nl = sse_parse(single_nl_wire)
+    assert_eq(single_nl.len(), 1)
+    assert_eq(single_nl.iter_get(0).data, "\n")
+
+    let multi_empty = sse_parse("data:\ndata:\ndata:\n\n")
+    assert_eq(multi_empty.len(), 1)
+    assert_eq(multi_empty.iter_get(0).data, "\n\n")
+}
+
+@test
+fn sse_comments_and_utf8_round_trip() -> void {
+    let stream = ": keep-alive\n" +
+        "event: notice\n" +
+        ": inline comment\n" +
+        "data: 你好\n" +
+        "data: café 🚀\n" +
+        "data: 末行\n\n" +
+        ": comment between events\n\n" +
+        "data: second\r\n\r\n"
+    let events = sse_parse(stream)
+    assert_eq(events.len(), 2)
+    assert_eq(events.iter_get(0).event, "notice")
+    assert_eq(events.iter_get(0).data, "你好\ncafé 🚀\n末行")
+    assert_eq(events.iter_get(1).data, "second")
+
+    let formatted = SseEvent.named("utf8", "第一行\r\n第二行 🚀\r第三行\n").format()
+    let round_trip = sse_parse(formatted)
+    assert_eq(round_trip.len(), 1)
+    assert_eq(round_trip.iter_get(0).event, "utf8")
+    assert_eq(round_trip.iter_get(0).data, "第一行\n第二行 🚀\n第三行\n")
+}
+
+@test
+fn sse_leading_bom_alignment() -> void {
+    let bom = utf8_bom()
+
+    // Single leading BOM at stream start is stripped.
+    let single = sse_parse(bom + "data: hello\n\n")
+    assert_eq(single.len(), 1)
+    assert_eq(single.iter_get(0).data, "hello")
+
+    // Leading BOM followed immediately by blank line still consumes BOM once.
+    let bom_blank = sse_parse(bom + "\ndata: after-blank\n\n")
+    assert_eq(bom_blank.len(), 1)
+    assert_eq(bom_blank.iter_get(0).data, "after-blank")
+
+    // Double leading BOM strips only the first BOM; second remains part of field name.
+    let double_bom = sse_parse(bom + bom + "data: ignored\n\n")
+    assert_eq(double_bom.len(), 0)
+
+    // Non-leading BOM on a later line or later event is not stripped.
+    let second_line_bom = sse_parse("\n" + bom + "data: ignored\n\n")
+    assert_eq(second_line_bom.len(), 0)
+
+    let second_event_bom = sse_parse("data: first\n\n" + bom + "data: ignored\n\n")
+    assert_eq(second_event_bom.len(), 1)
+    assert_eq(second_event_bom.iter_get(0).data, "first")
+
+    // BOM inside a field value is preserved.
+    let value_bom = sse_parse(bom + "data: " + bom + "payload\n\n")
+    assert_eq(value_bom.len(), 1)
+    assert_eq(value_bom.iter_get(0).data, bom + "payload")
+
+    // BOM-only stream produces no events.
+    assert_eq(sse_parse(bom).len(), 0)
+}
+
+@test
+fn sse_linear_scaling_allocations() -> void {
+    let chunk = "payload-line-0123456789abcdef"
+    let small = measure_scale(64, chunk)
+    let medium = measure_scale(256, chunk)
+    let large = measure_scale(1024, chunk)
+
+    // With growable buffers and single final string materialization, allocation
+    // counts grow at most logarithmically across 64 / 256 / 1024 lines.
+    assert(small.format_allocs < 64)
+    assert(medium.format_allocs < 64)
+    assert(large.format_allocs < 64)
+    assert(small.parse_allocs < 64)
+    assert(medium.parse_allocs < 64)
+    assert(large.parse_allocs < 64)
+    assert(large.format_allocs <= small.format_allocs * 4 + 16)
+    assert(large.parse_allocs <= small.parse_allocs * 4 + 16)
+}

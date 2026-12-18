@@ -2,10 +2,10 @@ import std.obs.span.{
     MemorySpanCollector, SpanField, SpanRecord, StderrSpanCollector,
     current_span, current_span_id, current_trace_id,
     field_bool, field_i64, field_str,
-    in_span, in_span_with, span_event, span_event_with,
+    in_span_with, span_event, span_event_with,
     with_memory_collector, with_noop_collector,
 }
-import std.obs.{in_span as obs_in_span}
+import std.obs.{in_span}
 import std.task.{TaskMgr}
 import std.text.{byte_at, byte_len, contains}
 import std.time.{Deadline}
@@ -29,6 +29,97 @@ struct CapturedIds {
     outer_span: String,
     inner_span: String,
     total: i64,
+}
+
+fn assert_getters_none_at(collector: MemorySpanCollector, index: i64) -> void {
+    assert(collector.span_json_at(index).is_none())
+    assert(collector.span_name_at(index).is_none())
+    assert(collector.span_trace_id_at(index).is_none())
+    assert(collector.span_id_at(index).is_none())
+    assert(collector.span_parent_id_at(index).is_none())
+    assert(collector.span_duration_ns_at(index).is_none())
+    assert(collector.span_field_value(index, "role").is_none())
+    assert(collector.event_json_at(index).is_none())
+    assert(collector.event_name_at(index).is_none())
+    assert(collector.event_trace_id_at(index).is_none())
+    assert(collector.event_span_id_at(index).is_none())
+    assert(collector.event_field_value(index, "kind").is_none())
+}
+
+fn run_concurrent_writer(collector: MemorySpanCollector, rounds: i64) -> void {
+    let mut i = 0
+    while i < rounds {
+        let res = in_span_with[i64, MemorySpanCollector](
+            collector,
+            "race.span",
+            [field_str("role", "writer"), field_i64("iter", i)],
+            || {
+                span_event_with[MemorySpanCollector](
+                    collector,
+                    "race.event",
+                    [field_str("kind", "tick"), field_i64("iter", i)]
+                )
+                return i
+            }
+        )
+        assert(res == i)
+        i += 1
+    }
+}
+
+fn run_concurrent_reader(collector: MemorySpanCollector, rounds: i64) -> void {
+    let mut i = 0
+    while i < rounds {
+        if let Some(name) = collector.span_name_at(0) { assert(name == "race.span") }
+        if let Some(trace) = collector.span_trace_id_at(0) { assert(is_lower_hex(trace, 32)) }
+        if let Some(sid) = collector.span_id_at(0) { assert(is_lower_hex(sid, 16)) }
+        let _ = collector.span_parent_id_at(0)
+        if let Some(dur) = collector.span_duration_ns_at(0) { assert(dur >= 0) }
+        if let Some(role) = collector.span_field_value(0, "role") { assert(role == "writer") }
+        assert(collector.span_field_value(0, "missing").is_none())
+        if let Some(json) = collector.span_json_at(0) {
+            assert(contains(json, "\"name\":\"race.span\""))
+        }
+        if let Some(ename) = collector.event_name_at(0) { assert(ename == "race.event") }
+        if let Some(etrace) = collector.event_trace_id_at(0) { assert(is_lower_hex(etrace, 32)) }
+        if let Some(esid) = collector.event_span_id_at(0) { assert(is_lower_hex(esid, 16)) }
+        if let Some(kind) = collector.event_field_value(0, "kind") { assert(kind == "tick") }
+        assert(collector.event_field_value(0, "missing").is_none())
+        if let Some(ejson) = collector.event_json_at(0) {
+            assert(contains(ejson, "\"name\":\"race.event\""))
+        }
+        assert(collector.span_name_at(-1).is_none())
+        assert(collector.event_name_at(-1).is_none())
+        let snapshot = collector.to_json()
+        assert(contains(snapshot, "\"spans\":[") && contains(snapshot, "\"events\":["))
+        i += 1
+    }
+}
+
+fn run_concurrent_clearer(collector: MemorySpanCollector, rounds: i64) -> void {
+    let mut i = 0
+    while i < rounds {
+        collector.clear()
+        i += 1
+    }
+}
+
+fn test_concurrent_read_append_clear() -> void {
+    let shared = MemorySpanCollector.new()
+    let manager = TaskMgr.isolated(4, 6)
+    assert(manager.spawn(move || { run_concurrent_writer(shared, 60) }).is_ok())
+    assert(manager.spawn(move || { run_concurrent_writer(shared, 60) }).is_ok())
+    assert(manager.spawn(move || { run_concurrent_reader(shared, 120) }).is_ok())
+    assert(manager.spawn(move || { run_concurrent_reader(shared, 120) }).is_ok())
+    assert(manager.spawn(move || { run_concurrent_clearer(shared, 80) }).is_ok())
+    assert(manager.join(Deadline.none()))
+    manager.destroy()
+
+    shared.clear()
+    assert(shared.span_count() == 0 && shared.event_count() == 0)
+    assert_getters_none_at(shared, 0)
+    assert_getters_none_at(shared, -1)
+    shared.destroy()
 }
 
 fn main() -> i64 {
@@ -172,7 +263,7 @@ fn main() -> i64 {
     direct.destroy()
 
     let noop_res = with_noop_collector[i64](|| {
-        return obs_in_span[i64]("noop.op", [], || { return 7 })
+        return in_span[i64]("noop.op", [], || { return 7 })
     })
     assert(noop_res == 7)
 
@@ -182,9 +273,20 @@ fn main() -> i64 {
     })
     assert(stderr_res == 123)
 
+    // Out-of-bounds and missing field checks before clear
+    assert_getters_none_at(collector, -1)
+    assert_getters_none_at(collector, 3)
+    assert(collector.span_field_value(0, "missing").is_none())
+    assert(collector.event_field_value(0, "missing").is_none())
+    assert(contains(collector.event_json_at(0) ?? "", "\"name\":\"headers.parsed\""))
+
     collector.clear()
     assert(collector.span_count() == 0 && collector.event_count() == 0)
+    assert_getters_none_at(collector, 0)
     collector.destroy()
+
+    // 3. Concurrent append, getter reads, and clear under shared collector gate
+    test_concurrent_read_append_clear()
 
     assert(unsafe { keel_rt_audit_live_bytes() } == baseline_bytes)
     assert(unsafe { keel_rt_audit_live_handles() } == baseline_handles)

@@ -1,0 +1,265 @@
+//! Regression tests for WebSocket handshake key validation and early control
+//! frame header validation (R6-06).
+
+package main
+
+import std.bytes.{Bytes}
+import std.http.{HttpErr, WsErr, WsFrame, WsOpcode, ws_accept_key, ws_decode_frame, ws_encode_frame}
+
+fn assert_key_malformed(raw: String) -> void {
+    match ws_accept_key(raw) {
+        Err(HttpErr.Malformed) => {},
+        _ => assert(false),
+    }
+}
+
+fn bytes1(b0: u8) -> Bytes {
+    let mut out = Bytes.try_with_capacity(1) catch {
+        assert(false)
+        Bytes.new()
+    }
+    out.push_byte(b0) catch { assert(false) }
+    return out
+}
+
+fn bytes2(b0: u8, b1: u8) -> Bytes {
+    let mut out = Bytes.try_with_capacity(2) catch {
+        assert(false)
+        Bytes.new()
+    }
+    out.push_byte(b0) catch { assert(false) }
+    out.push_byte(b1) catch { assert(false) }
+    return out
+}
+
+fn bytes3(b0: u8, b1: u8, b2: u8) -> Bytes {
+    let mut out = Bytes.try_with_capacity(3) catch {
+        assert(false)
+        Bytes.new()
+    }
+    out.push_byte(b0) catch { assert(false) }
+    out.push_byte(b1) catch { assert(false) }
+    out.push_byte(b2) catch { assert(false) }
+    return out
+}
+
+fn bytes4(b0: u8, b1: u8, b2: u8, b3: u8) -> Bytes {
+    let mut out = Bytes.try_with_capacity(4) catch {
+        assert(false)
+        Bytes.new()
+    }
+    out.push_byte(b0) catch { assert(false) }
+    out.push_byte(b1) catch { assert(false) }
+    out.push_byte(b2) catch { assert(false) }
+    out.push_byte(b3) catch { assert(false) }
+    return out
+}
+
+@test
+fn ws_accept_key_valid_and_ows() -> void {
+    let rfc = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") catch {
+        assert(false)
+        ""
+    }
+    assert(rfc == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+    let trimmed = ws_accept_key(" \tdGhlIHNhbXBsZSBub25jZQ==\t ") catch {
+        assert(false)
+        ""
+    }
+    assert(trimmed == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+    let zeros = ws_accept_key("AAAAAAAAAAAAAAAAAAAAAA==") catch {
+        assert(false)
+        ""
+    }
+    assert(zeros != "")
+}
+
+@test
+fn ws_accept_key_rejects_invalid_inputs() -> void {
+    assert_key_malformed("")
+    assert_key_malformed("   \t  ")
+
+    // Only leading/trailing OWS (SP/HTAB) may be trimmed.
+    assert_key_malformed("\ndGhlIHNhbXBsZSBub25jZQ==")
+    assert_key_malformed("dGhlIHNhbXBsZSBub25jZQ==\r")
+    assert_key_malformed("dGhlIHNhbXBsZSBub25jZQ==\r\n")
+    assert_key_malformed("dGhl IHNhbXBsZSBub25jZQ==")
+    assert_key_malformed("dGhlIHNhbXBsZSBub25j Q==")
+
+    // Wrong encoded length.
+    assert_key_malformed("dGhlIHNhbXBsZSBub25jZQ")
+    assert_key_malformed("dGhlIHNhbXBsZSBub25j")
+    assert_key_malformed("dGhlIHNhbXBsZSBub25jZTEyMw==")
+
+    // 24-byte Base64 decoding to 17 or 18 bytes instead of 16.
+    assert_key_malformed("AAAAAAAAAAAAAAAAAAAAAAA=")
+    assert_key_malformed("AAAAAAAAAAAAAAAAAAAAAAAA")
+
+    // Non-standard Base64 characters (URL-safe alphabet and punctuation).
+    assert_key_malformed("dGhlIHNhbXBsZSBub25j-Q==")
+    assert_key_malformed("dGhlIHNhbXBsZSBub25j_Q==")
+    assert_key_malformed("dGhlIHNhbXBsZSBub25j!Q==")
+
+    // Invalid padding: non-zero trailing pad bits and misplaced '='.
+    assert_key_malformed("dGhlIHNhbXBsZSBub25jZR==")
+    assert_key_malformed("dGhlIHNhbXBsZSBub25=ZQ==")
+    assert_key_malformed("dGhlIHNhbXBsZSBub25jZQ=A")
+}
+
+@test
+fn ws_decode_rejects_invalid_control_headers_early() -> void {
+    // 2-byte headers with extended-length markers must fail as too large, not incomplete.
+    let mut ping_126_short = bytes2(0x89, 0x7e)
+    match ws_decode_frame(mut ping_126_short, 0) {
+        Err(WsErr.ControlFrameTooLarge) => {},
+        _ => assert(false),
+    }
+    ping_126_short.drop()
+
+    let mut pong_127_short = bytes2(0x8a, 0x7f)
+    match ws_decode_frame(mut pong_127_short, 0) {
+        Err(WsErr.ControlFrameTooLarge) => {},
+        _ => assert(false),
+    }
+    pong_127_short.drop()
+
+    // Control frame with non-minimal 16-bit length must report ControlFrameTooLarge.
+    let mut close_126_nonminimal = bytes4(0x88, 0x7e, 0x00, 0x05)
+    match ws_decode_frame(mut close_126_nonminimal, 0) {
+        Err(WsErr.ControlFrameTooLarge) => {},
+        _ => assert(false),
+    }
+    close_126_nonminimal.drop()
+
+    // Control frame with 64-bit MSB set must report ControlFrameTooLarge, not BufferError.
+    let mut ping_127_msb = Bytes.try_with_capacity(10) catch {
+        assert(false)
+        Bytes.new()
+    }
+    ping_127_msb.push_byte(0x89) catch { assert(false) }
+    ping_127_msb.push_byte(0x7f) catch { assert(false) }
+    ping_127_msb.push_byte(0x80) catch { assert(false) }
+    let mut i = 0
+    while i < 7 {
+        ping_127_msb.push_byte(0x00) catch { assert(false) }
+        i += 1
+    }
+    match ws_decode_frame(mut ping_127_msb, 0) {
+        Err(WsErr.ControlFrameTooLarge) => {},
+        _ => assert(false),
+    }
+    ping_127_msb.drop()
+
+    // Fragmented control frame error takes priority over oversized length and truncation.
+    let mut frag_ping_126 = bytes2(0x09, 0x7e)
+    match ws_decode_frame(mut frag_ping_126, 0) {
+        Err(WsErr.ControlFrameFragmented) => {},
+        _ => assert(false),
+    }
+    frag_ping_126.drop()
+
+    let mut frag_close_127_masked = bytes2(0x08, 0xff)
+    match ws_decode_frame(mut frag_close_127_masked, 0) {
+        Err(WsErr.ControlFrameFragmented) => {},
+        _ => assert(false),
+    }
+    frag_close_127_masked.drop()
+
+    let mut frag_pong_short = bytes2(0x0a, 0x05)
+    match ws_decode_frame(mut frag_pong_short, 0) {
+        Err(WsErr.ControlFrameFragmented) => {},
+        _ => assert(false),
+    }
+    frag_pong_short.drop()
+}
+
+@test
+fn ws_decode_preserves_header_and_data_frame_invariants() -> void {
+    // Basic header completeness, RSV, and opcode checks remain first.
+    let mut one_byte = bytes1(0x89)
+    match ws_decode_frame(mut one_byte, 0) {
+        Err(WsErr.IncompleteFrame) => {},
+        _ => assert(false),
+    }
+    one_byte.drop()
+
+    let mut rsv_control = bytes2(0x99, 0x7e)
+    match ws_decode_frame(mut rsv_control, 0) {
+        Err(WsErr.ReservedBitsSet) => {},
+        _ => assert(false),
+    }
+    rsv_control.drop()
+
+    let mut bad_opcode = bytes2(0x8b, 0x7e)
+    match ws_decode_frame(mut bad_opcode, 0) {
+        Err(WsErr.InvalidOpcode) => {},
+        _ => assert(false),
+    }
+    bad_opcode.drop()
+
+    // Valid control frame headers with insufficient mask/payload still return IncompleteFrame.
+    let mut incomplete_ping_payload = bytes2(0x89, 0x05)
+    match ws_decode_frame(mut incomplete_ping_payload, 0) {
+        Err(WsErr.IncompleteFrame) => {},
+        _ => assert(false),
+    }
+    incomplete_ping_payload.drop()
+
+    let mut incomplete_ping_mask = bytes2(0x89, 0x80)
+    match ws_decode_frame(mut incomplete_ping_mask, 0) {
+        Err(WsErr.IncompleteFrame) => {},
+        _ => assert(false),
+    }
+    incomplete_ping_mask.drop()
+
+    // Data frames keep extended-length completeness and minimal-length checks.
+    let mut truncated_data_16 = bytes3(0x81, 0x7e, 0x00)
+    match ws_decode_frame(mut truncated_data_16, 0) {
+        Err(WsErr.IncompleteFrame) => {},
+        _ => assert(false),
+    }
+    truncated_data_16.drop()
+
+    let mut nonminimal_data_16 = bytes4(0x81, 0x7e, 0x00, 0x05)
+    match ws_decode_frame(mut nonminimal_data_16, 0) {
+        Err(WsErr.NonMinimalLength) => {},
+        _ => assert(false),
+    }
+    nonminimal_data_16.drop()
+
+    // Masked UTF-8 text round-trip and invalid UTF-8 rejection remain unchanged.
+    let mut frame = WsFrame.text("hello") catch {
+        assert(false)
+        WsFrame.binary(Bytes.new())
+    }
+    frame.masked = true
+    frame.mask_key = 0x11223344
+    let mut wire = ws_encode_frame(mut frame) catch {
+        assert(false)
+        Bytes.new()
+    }
+    frame.drop()
+    match ws_decode_frame(mut wire, 0) {
+        Ok(decoded) => {
+            let text = decoded.frame.payload_text() catch {
+                assert(false)
+                ""
+            }
+            assert(decoded.frame.opcode == WsOpcode.Text && decoded.frame.fin &&
+                decoded.frame.masked && decoded.frame.mask_key == 0x11223344 &&
+                text == "hello" && decoded.consumed == wire.len())
+            decoded.frame.drop()
+        },
+        Err(_) => assert(false),
+    }
+    wire.drop()
+
+    let mut bad_utf8 = bytes4(0x81, 0x02, 0xc0, 0x80)
+    match ws_decode_frame(mut bad_utf8, 0) {
+        Err(WsErr.InvalidUtf8) => {},
+        _ => assert(false),
+    }
+    bad_utf8.drop()
+}

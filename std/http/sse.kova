@@ -20,15 +20,15 @@ pub struct SseEvent {
     pub retry_ms: Option[i64],
 }
 
-struct SseLine {
-    text: String,
+struct SseLineSpan {
+    start: i64,
+    end: i64,
     next: i64,
 }
 
 // Event-stream fields are line-oriented. Treat LF, CRLF, and a standalone CR
 // as equivalent terminators so one spelling cannot smuggle an extra field.
-fn sse_line_at(raw: String, start: i64) -> Option[SseLine] {
-    let size = byte_len(raw)
+fn sse_line_span(raw: String, size: i64, start: i64) -> Option[SseLineSpan] {
     if start < 0 || start >= size {
         return None
     }
@@ -48,11 +48,10 @@ fn sse_line_at(raw: String, start: i64) -> Option[SseLine] {
             end + 1
         }
     }
-    return Some(SseLine { text: http_slice(raw, start, end), next: next })
+    return Some(SseLineSpan { start: start, end: end, next: next })
 }
 
-fn sse_ends_with_terminator(raw: String) -> bool {
-    let size = byte_len(raw)
+fn sse_ends_with_terminator(raw: String, size: i64) -> bool {
     if size == 0 {
         return false
     }
@@ -60,10 +59,40 @@ fn sse_ends_with_terminator(raw: String) -> bool {
     return last == 10 || last == 13
 }
 
+fn sse_has_leading_bom(raw: String, size: i64) -> bool {
+    return size >= 3 &&
+        http_byte(raw, 0) == 239 &&
+        http_byte(raw, 1) == 187 &&
+        http_byte(raw, 2) == 191
+}
+
+fn sse_strip_leading_bom(text: String) -> String {
+    let size = byte_len(text)
+    if sse_has_leading_bom(text, size) {
+        return http_slice(text, 3, size)
+    }
+    return text
+}
+
+fn sse_append_bytes(mut out: Bytes, slice: []u8) -> void {
+    out.append(slice) catch { assert_msg(false, "sse buffer allocation failed") }
+}
+
+fn sse_append_str(mut out: Bytes, text: String) -> void {
+    out.append_str(text) catch { assert_msg(false, "sse buffer allocation failed") }
+}
+
+fn sse_push_byte(mut out: Bytes, byte: u8) -> void {
+    out.push_byte(byte) catch { assert_msg(false, "sse buffer allocation failed") }
+}
+
 fn sse_sanitize_field(value: String, strip_nul: bool) -> String {
+    let size = byte_len(value)
+    if size == 0 {
+        return ""
+    }
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
-    let size = byte_len(value)
     let mut index = 0
     while index < size {
         let ch = http_byte(value, index)
@@ -75,22 +104,32 @@ fn sse_sanitize_field(value: String, strip_nul: bool) -> String {
     return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
-fn sse_data_lines(data: String) -> String {
-    let size = byte_len(data)
+fn sse_write_prefixed_lines(mut out: Bytes, text: String, prefix: String) -> void {
+    let raw = text.as_bytes()
+    let size = raw.len()
     if size == 0 {
-        return "data: \n"
+        sse_append_str(mut out, prefix)
+        sse_push_byte(mut out, 10)
+        return
     }
-    let mut output = ""
     let mut position = 0
-    while position < size {
-        let Some(line) = sse_line_at(data, position) else { break }
-        output = output + "data: " + line.text + "\n"
-        position = line.next
+    while let Some(span) = sse_line_span(text, size, position) {
+        sse_append_str(mut out, prefix)
+        if span.end > span.start {
+            let slice = raw[span.start..span.end]
+            sse_append_bytes(mut out, slice)
+        }
+        sse_push_byte(mut out, 10)
+        position = span.next
     }
-    if sse_ends_with_terminator(data) {
-        output = output + "data: \n"
+    if sse_ends_with_terminator(text, size) {
+        sse_append_str(mut out, prefix)
+        sse_push_byte(mut out, 10)
     }
-    return output
+}
+
+fn sse_data_lines(mut out: Bytes, data: String) -> void {
+    sse_write_prefixed_lines(mut out, data, "data: ")
 }
 
 impl SseEvent {
@@ -112,25 +151,33 @@ impl SseEvent {
     }
 
     pub fn format(self) -> String {
-        let mut output = ""
         let id = sse_sanitize_field(self.id, true)
         let event = sse_sanitize_field(self.event, false)
+        let mut out = Bytes.with_capacity(byte_len(self.data) + 32)
+        defer out.drop()
         if id != "" {
-            output = output + "id: " + id + "\n"
+            sse_append_str(mut out, "id: ")
+            sse_append_str(mut out, id)
+            sse_push_byte(mut out, 10)
         }
         if event != "" {
-            output = output + "event: " + event + "\n"
+            sse_append_str(mut out, "event: ")
+            sse_append_str(mut out, event)
+            sse_push_byte(mut out, 10)
         }
         match self.retry_ms {
             Some(retry_ms) => {
                 if retry_ms >= 0 {
-                    output = output + "retry: " + fmt_i64(retry_ms) + "\n"
+                    sse_append_str(mut out, "retry: ")
+                    sse_append_str(mut out, fmt_i64(retry_ms))
+                    sse_push_byte(mut out, 10)
                 }
             },
             None => {},
         }
-        output = output + sse_data_lines(self.data)
-        return output + "\n"
+        sse_data_lines(mut out, self.data)
+        sse_push_byte(mut out, 10)
+        return out.to_str() catch { "" }
     }
 }
 
@@ -161,15 +208,11 @@ impl SseStream {
     pub fn push_comment(mut self, comment: String) -> Result[void, HttpErr] {
         let size = byte_len(comment)
         if size == 0 { return self.send(": \n\n") }
-        let mut output = ""
-        let mut pos = 0
-        while pos < size {
-            let Some(line) = sse_line_at(comment, pos) else { break }
-            output = output + ": " + line.text + "\n"
-            pos = line.next
-        }
-        if sse_ends_with_terminator(comment) { output = output + ": \n" }
-        return self.send(output + "\n")
+        let mut out = Bytes.try_with_capacity(size + 16) catch { return Err(HttpErr.OutOfMemory) }
+        defer out.drop()
+        sse_write_prefixed_lines(mut out, comment, ": ")
+        sse_push_byte(mut out, 10)
+        return self.writer.write_chunk(out.as_slice())
     }
 
     pub fn finish(mut self) -> Result[void, HttpErr] {
@@ -235,15 +278,16 @@ impl SseReader {
         let mut line = Bytes.new()
         defer line.drop()
         let mut pending = SseFields.empty()
+        defer pending.drop()
         let mut remaining = self.max_event_bytes
         while self.read_line(mut line, remaining)? {
             let mut text = line.to_str() catch { return Err(HttpErr.Malformed) }
             if self.first_line {
                 self.first_line = false
-                if byte_len(text) >= 3 && http_byte(text, 0) == 239 && http_byte(text, 1) == 187 && http_byte(text, 2) == 191 { text = http_slice(text, 3, byte_len(text)) }
+                text = sse_strip_leading_bom(text)
             }
             if text == "" {
-                if pending.has_fields { return Ok(Some(pending.event)) }
+                if pending.has_fields { return Ok(Some(pending.take_event())) }
                 remaining = self.max_event_bytes
             } else {
                 if line.len() >= remaining { return Err(HttpErr.MessageTooLarge) }
@@ -259,15 +303,14 @@ impl Drop for SseReader {
     fn drop(move self) -> void { self.block.drop() }
 }
 
-fn sse_parse_retry(value: String) -> Option[i64] {
-    let size = byte_len(value)
-    if size == 0 {
+fn sse_parse_retry_span(raw: String, start: i64, end: i64) -> Option[i64] {
+    if start >= end {
         return None
     }
     let mut parsed = 0
-    let mut index = 0
-    while index < size {
-        let ch = http_byte(value, index)
+    let mut index = start
+    while index < end {
+        let ch = http_byte(raw, index)
         if ch < 48 || ch > 57 {
             return None
         }
@@ -281,38 +324,114 @@ fn sse_parse_retry(value: String) -> Option[i64] {
     return Some(parsed)
 }
 
+fn sse_span_eq(raw: String, start: i64, end: i64, expected: String) -> bool {
+    let expected_len = byte_len(expected)
+    if end - start != expected_len {
+        return false
+    }
+    let mut i = 0
+    while i < expected_len {
+        if http_byte(raw, start + i) != http_byte(expected, i) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+@unique
 struct SseFields {
-    event: SseEvent,
+    event: String,
+    id: String,
+    retry_ms: Option[i64],
+    data: Bytes,
     has_data: bool,
     has_fields: bool,
 }
 
 impl SseFields {
     fn empty() -> SseFields {
-        return SseFields { event: SseEvent.data_only(""), has_data: false, has_fields: false }
+        return SseFields {
+            event: "",
+            id: "",
+            retry_ms: None,
+            data: Bytes.new(),
+            has_data: false,
+            has_fields: false,
+        }
     }
 
-    fn field(mut self, line: String) -> void {
-        if starts_with(line, ":") { return }
-        let size = byte_len(line)
-        let colon = find_byte_offset(line, ":", 0) ?? size
-        let field = http_slice(line, 0, colon)
-        let mut value = if colon < size { http_slice(line, colon + 1, size) } else { "" }
-        if starts_with(value, " ") { value = http_slice(value, 1, byte_len(value)) }
-        if field == "data" {
-            self.event.data = if self.has_data { self.event.data + "\n" + value } else { value }
+    fn reset(mut self) -> void {
+        self.event = ""
+        self.id = ""
+        self.retry_ms = None
+        self.data.clear()
+        self.has_data = false
+        self.has_fields = false
+    }
+
+    fn take_event(mut self) -> SseEvent {
+        let data = if self.has_data {
+            self.data.to_str() catch { "" }
+        } else {
+            ""
+        }
+        let out = SseEvent {
+            event: self.event,
+            data: data,
+            id: self.id,
+            retry_ms: self.retry_ms,
+        }
+        self.reset()
+        return out
+    }
+
+    fn field_span(mut self, raw: String, start: i64, end: i64) -> void {
+        if start >= end {
+            return
+        }
+        if http_byte(raw, start) == 58 {
+            return
+        }
+        let mut colon = start + 1
+        while colon < end && http_byte(raw, colon) != 58 {
+            colon += 1
+        }
+        let mut val_start = if colon < end { colon + 1 } else { end }
+        if val_start < end && http_byte(raw, val_start) == 32 {
+            val_start += 1
+        }
+        if sse_span_eq(raw, start, colon, "data") {
+            if self.has_data {
+                sse_push_byte(mut self.data, 10)
+            }
+            if val_start < end {
+                let bytes = raw.as_bytes()
+                let slice = bytes[val_start..end]
+                sse_append_bytes(mut self.data, slice)
+            }
             self.has_data = true
-        } else if field == "event" {
-            self.event.event = value
-        } else if field == "id" {
-            self.event.id = value
-        } else if field == "retry" {
-            let Some(retry) = sse_parse_retry(value) else { return }
-            self.event.retry_ms = Some(retry)
+        } else if sse_span_eq(raw, start, colon, "event") {
+            self.event = if val_start < end { http_slice(raw, val_start, end) } else { "" }
+        } else if sse_span_eq(raw, start, colon, "id") {
+            self.id = if val_start < end { http_slice(raw, val_start, end) } else { "" }
+        } else if sse_span_eq(raw, start, colon, "retry") {
+            let Some(retry) = sse_parse_retry_span(raw, val_start, end) else { return }
+            self.retry_ms = Some(retry)
         } else {
             return
         }
         self.has_fields = true
+    }
+
+    fn field(mut self, line: String) -> void {
+        self.field_span(line, 0, byte_len(line))
+    }
+}
+
+impl Drop for SseFields {
+    fn drop(move self) -> void {
+        self.data.drop()
     }
 }
 
@@ -320,14 +439,19 @@ impl SseFields {
 pub fn sse_parse(raw: String) -> Vec[SseEvent] {
     let mut events = Vec[SseEvent].new()
     let mut pending = SseFields.empty()
-    let mut position = 0
-    while let Some(line) = sse_line_at(raw, position) {
-        position = line.next
-        if line.text == "" {
-            if pending.has_fields { events.push(pending.event) }
-            pending = SseFields.empty()
+    defer pending.drop()
+    let size = byte_len(raw)
+    let mut position = if sse_has_leading_bom(raw, size) { 3 } else { 0 }
+    while let Some(span) = sse_line_span(raw, size, position) {
+        position = span.next
+        if span.start == span.end {
+            if pending.has_fields {
+                events.push(pending.take_event())
+            } else {
+                pending.reset()
+            }
         } else {
-            pending.field(line.text)
+            pending.field_span(raw, span.start, span.end)
         }
     }
     return events
