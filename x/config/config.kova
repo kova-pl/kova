@@ -77,9 +77,9 @@ fn config_child_address(parent: ConfigAddress, name: String, aliases: String) ->
     while parents.next_array_elem() catch { false } {
         let alternate = parents.read_string() catch { break }
         output.elem_str(config_path(alternate, name))
-        config_append_aliases(output, alternate, aliases)
+        config_append_aliases(mut output, alternate, aliases)
     }
-    config_append_aliases(output, parent.path, aliases)
+    config_append_aliases(mut output, parent.path, aliases)
     output.end_array()
     return ConfigAddress { path: path, aliases: output.finish() }
 }
@@ -499,20 +499,20 @@ fn config_render_optional[T](value: Option[T]) -> String {
 
 fn config_write_wire_fields[T](mut writer: JsonBuilder, value: T) {
     comptime for field in meta.serialize_shape[T]() {
-        comptime if field.is_pub == 1 {
-            comptime if field.skipped == 0 {
-                comptime if field.optional == 1 {
+        comptime if field.is_pub {
+            comptime if !field.skipped {
+                comptime if field.optional {
                     let item = field.get(value)
                     if !field.omit_none || !item.is_none() {
                         writer.field_raw(field.wire_name, if field.sensitive { "\"[REDACTED]\"" }
                             else { config_render_optional[field.Element](item) })
                     }
-                } else comptime if field.nested == 1 {
+                } else comptime if field.nested {
                     if field.sensitive {
                         writer.field_str(field.wire_name, "[REDACTED]")
                     } else {
                         if !field.flatten { writer.begin_field_object(field.wire_name) }
-                        config_write_wire_fields[field.Type](writer, field.get(value))
+                        config_write_wire_fields[field.Type](mut writer, field.get(value))
                         if !field.flatten { writer.end_object() }
                     }
                 } else {
@@ -534,7 +534,7 @@ pub fn config_encode_wire[T](value: T) -> String {
         let mut writer = JsonBuilder.create()
         defer writer.close()
         writer.begin_object()
-        config_write_wire_fields[T](writer, value)
+        config_write_wire_fields[T](mut writer, value)
         writer.end_object()
         return writer.finish()
     }
@@ -588,20 +588,20 @@ fn config_optional[T](entry: Option[ConfigEntry], path: String, fallback: Option
 
 fn config_load_struct[T](layers: Config, parent: ConfigAddress, inherited: Option[T],
                          sensitive: bool, publish: bool, inputs: ConfigObjects,
-                         report: JsonBuilder, sources: JsonBuilder) -> Result[T, ConfigError] {
+                         mut report: JsonBuilder, mut sources: JsonBuilder) -> Result[T, ConfigError] {
     let mut builder = meta.builder[T]()
     comptime for field in meta.deserialize_shape[T]() {
-        comptime if field.is_pub == 1 {
+        comptime if field.is_pub {
             let mut fallback: Option[field.Type] = None
             if let Some(base) = inherited {
                 fallback = Some(field.get(base))
             } else {
-                comptime if field.has_default == 1 {
+                comptime if field.has_default {
                     fallback = Some(field.default_value)
                 }
             }
-            comptime if field.skipped == 1 {
-                comptime if field.optional == 1 {
+            comptime if field.skipped {
+                comptime if field.optional {
                     builder.set(field, fallback ?? None)
                 } else {
                     let Some(value) = fallback else { return Err(config_missing(config_path(parent.path, field.wire_name))) }
@@ -611,14 +611,14 @@ fn config_load_struct[T](layers: Config, parent: ConfigAddress, inherited: Optio
                 let address = if field.flatten { parent } else { config_child_address(parent, field.wire_name, field.aliases_json) }
                 let hide = sensitive || field.sensitive
                 let visible = publish && !field.skip_serializing
-                comptime if field.nested == 1 {
+                comptime if field.nested {
                     let children = if field.flatten {
                         inputs
                     } else {
                         config_child_objects(layers, inputs, address, field.wire_name, field.aliases_json)
                     }
                     builder.set(field, config_load_struct[field.Type](layers, address, fallback, hide,
-                        visible, children, report, sources)?)
+                        visible, children, mut report, mut sources)?)
                 } else {
                     let entry = config_find(layers, inputs, address, field.wire_name, field.aliases_json)?
                     let redact = hide || config_secret_entry(entry)
@@ -626,7 +626,7 @@ fn config_load_struct[T](layers: Config, parent: ConfigAddress, inherited: Optio
                         Some(input) => input.source,
                         None => ConfigSource.Default,
                     }
-                    comptime if field.custom_decoder == 1 {
+                    comptime if field.custom_decoder {
                         let value = match entry {
                             Some(input) => field.decode(config_raw(input.value)) catch { return Err(config_invalid(address.path, source)) },
                             None => {
@@ -635,17 +635,17 @@ fn config_load_struct[T](layers: Config, parent: ConfigAddress, inherited: Optio
                             },
                         }
                         builder.set(field, value)
-                        config_record(report, sources, address.path, source,
+                        config_record(mut report, mut sources, address.path, source,
                             if redact { "\"[REDACTED]\"" } else { config_render[field.Type](value) }, visible)
-                    } else if field.optional == 1 {
+                    } else if field.optional {
                         let value = config_optional[field.Element](entry, address.path, fallback)?
                         builder.set(field, value)
-                        config_record(report, sources, address.path, source,
+                        config_record(mut report, mut sources, address.path, source,
                             if redact { "\"[REDACTED]\"" } else { config_render_optional[field.Element](value) }, visible)
                     } else {
                         let value = config_leaf[field.Type](entry, address.path, fallback)?
                         builder.set(field, value)
-                        config_record(report, sources, address.path, source,
+                        config_record(mut report, mut sources, address.path, source,
                             if redact { "\"[REDACTED]\"" } else { config_render[field.Type](value) }, visible)
                     }
                 }
@@ -672,7 +672,7 @@ pub fn load[T](layers: Config) -> Result[LoadedConfig[T], ConfigError] {
             defaults: config_object(None, ""),
         }
         let value = config_load_struct[T](layers, ConfigAddress { path: "", aliases: "[]" }, None, false,
-            true, empty, report, sources)?
+            true, empty, mut report, mut sources)?
         report.end_object()
         sources.end_object()
         return Ok(LoadedConfig[T] { value: value, report: report.finish(), sources: sources.finish() })
@@ -688,17 +688,17 @@ fn config_md(text: String) -> String {
 fn config_describe_fields[T](parent: ConfigAddress, inherited: Option[T], sensitive: bool, mut json: JsonBuilder,
                             mut markdown: []mut String) {
     comptime for field in meta.deserialize_shape[T]() {
-        comptime if field.is_pub == 1 {
-            comptime if field.skipped == 0 {
+        comptime if field.is_pub {
+            comptime if !field.skipped {
                 let address = if field.flatten { parent } else { config_child_address(parent, field.wire_name, field.aliases_json) }
                 let hide = sensitive || field.sensitive
                 let mut fallback: Option[field.Type] = None
                 if let Some(base) = inherited { fallback = Some(field.get(base)) }
-                comptime if field.nested == 1 {
+                comptime if field.nested {
                     if let None = fallback {
-                        comptime if field.has_default == 1 { fallback = Some(field.default_value) }
+                        comptime if field.has_default { fallback = Some(field.default_value) }
                     }
-                    config_describe_fields[field.Type](address, fallback, hide, json, markdown)
+                    config_describe_fields[field.Type](address, fallback, hide, mut json, mut markdown)
                 } else {
                     let environment = config_env_key(address.path)
                     let mut required = field.required
@@ -706,7 +706,7 @@ fn config_describe_fields[T](parent: ConfigAddress, inherited: Option[T], sensit
                     if let Some(base) = fallback {
                         required = false
                         if !hide {
-                            comptime if field.optional == 1 {
+                            comptime if field.optional {
                                 default_value = config_render_optional[field.Element](base)
                             } else {
                                 default_value = config_render[field.Type](base)
@@ -739,7 +739,7 @@ pub fn describe[T]() -> ConfigReference {
         defer json.close()
         let mut markdown: []mut String = ["| Key | Environment | Type | Default |\n| --- | --- | --- | --- |\n"]
         json.begin_array()
-        config_describe_fields[T](ConfigAddress { path: "", aliases: "[]" }, None, false, json, markdown)
+        config_describe_fields[T](ConfigAddress { path: "", aliases: "[]" }, None, false, mut json, mut markdown)
         json.end_array()
         return ConfigReference { json: json.finish(), markdown: markdown[0] }
     } else {
