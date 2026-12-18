@@ -33,7 +33,7 @@ impl BoundedWriter {
     pub fn create(max_bytes: ByteSize) -> BoundedWriter { return BoundedWriter.new(max_bytes) }
 
     pub fn finish(self) -> String {
-        return fmt_writer_snapshot(self.buffer)
+        return buf_snapshot_handle(self.buffer)
     }
 
     pub fn close(self) -> void {
@@ -45,12 +45,28 @@ impl FormatWriter for BoundedWriter {
     // Each write is atomic with respect to the byte cap. Earlier writes survive
     // overflow, and a write never splits a UTF-8 sequence.
     pub fn write_str(mut self, s: String) -> Result[void, FmtErr] {
-        let used = unsafe { keel_str_byte_len(keel_buf_as_str(self.buffer)) }
-        let len = unsafe { keel_str_byte_len(s) }
-        if len > self.max_bytes - used {
+        let used_bytes = unsafe { keel_buf_byte_len(self.buffer) }
+        let Some(used) = builtin.try_to[i64](used_bytes) else {
             return Err(FmtErr.BufferFull)
         }
-        unsafe { keel_buf_push_str(self.buffer, s) }
+        let bytes = s.as_bytes()
+        let len = bytes.len()
+        let Some(count) = builtin.try_to[usize](len) else {
+            return Err(FmtErr.BufferFull)
+        }
+        if self.max_bytes < used || len > self.max_bytes - used || count > ~used_bytes {
+            return Err(FmtErr.BufferFull)
+        }
+        if count == 0 {
+            return Ok(void)
+        }
+        if self.buffer == 0 {
+            return Err(FmtErr.BufferFull)
+        }
+        unsafe { keel_buf_push_span(self.buffer, builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())), count) }
+        if unsafe { keel_buf_byte_len(self.buffer) } != used_bytes + count {
+            return Err(FmtErr.BufferFull)
+        }
         return Ok(void)
     }
 }
