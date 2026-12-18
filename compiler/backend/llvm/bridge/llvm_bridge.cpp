@@ -48,6 +48,7 @@
 #include <llvm/Transforms/Instrumentation/AddressSanitizer.h>
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
+#include <llvm/Transforms/IPO/MergeFunctions.h>
 #include <llvm/Transforms/IPO/ThinLTOBitcodeWriter.h>
 #include <llvm/Transforms/Utils/AssignGUID.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
@@ -789,6 +790,9 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, u
     pipeline.addPass(level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
         : builder.buildPerModuleDefaultPipeline(level));
+    if (level != llvm::OptimizationLevel::O0 && sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_NONE &&
+        !std::getenv("KOVA_NO_MERGE_FUNCTIONS"))
+        pipeline.addPass(llvm::MergeFunctionsPass());
     if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS)
         pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
     if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_THREAD) {
@@ -841,6 +845,7 @@ Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
         const bool separate_sections = wasm || triple.isOSBinFormatELF() || triple.isOSBinFormatCOFF();
         machine_options.FunctionSections = separate_sections;
         machine_options.DataSections = separate_sections;
+        machine_options.EmitAddrsig = (level > 0 && !wasm);
         if (options->split_dwarf_name) {
             cgu->split_dwarf_name = options->split_dwarf_name;
             machine_options.MCOptions.SplitDwarfFile = cgu->split_dwarf_name;

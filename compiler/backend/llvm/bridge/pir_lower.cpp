@@ -664,18 +664,17 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         } else if (defined) {
             fn->setLinkage(linkage);
         }
-        if (defined && config_.export_only() && !config_.is_wasm) {
+        if (defined && config_.export_only() && !config_.is_wasm)
             fn->setUWTableKind(llvm::UWTableKind::Default);
-        }
-        if (vis != llvm::GlobalValue::DefaultVisibility) {
-            fn->setVisibility(vis);
-        }
-        if (linkage == llvm::GlobalValue::InternalLinkage ||
-            vis == llvm::GlobalValue::HiddenVisibility) {
+        if (vis != llvm::GlobalValue::DefaultVisibility) fn->setVisibility(vis);
+        if (linkage == llvm::GlobalValue::InternalLinkage || vis == llvm::GlobalValue::HiddenVisibility)
             fn->setDSOLocal(true);
-        }
-
-        // C ABI attributes are applied by apply_c_abi_fn_attrs above.
+        if (defined && linkage == llvm::GlobalValue::WeakODRLinkage &&
+            !config_.is_wasm && !mod_.getTargetTriple().isOSBinFormatMachO())
+            fn->setComdat(mod_.getOrInsertComdat(fn->getName()));
+        if (!is_extern && logical_name != "main" && f.export_sym == CBPIR_NONE && !fn_addr_taken[i])
+            fn->setUnnamedAddr((f.flags & CBPIR_FN_IS_PUB) ? llvm::GlobalValue::UnnamedAddr::Local
+                                                           : llvm::GlobalValue::UnnamedAddr::Global);
         if (!uses_c_abi(f)) {
             fn->addFnAttr(llvm::Attribute::NoUnwind);
             const bool may_suspend = (f.flags & CBPIR_FN_MAY_SUSPEND) != 0u;
@@ -755,24 +754,15 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             fn->addFnAttr(llvm::Attribute::DisableSanitizerInstrumentation);
             fn->addFnAttr(llvm::Attribute::NoInline);
         }
-        if ((f.flags & CBPIR_FN_NO_SUSPEND) != 0u) {
-            fn->addFnAttr("keel.no_suspend");
-        }
-        if ((f.flags & CBPIR_FN_MAY_SUSPEND) != 0u) {
-            fn->addFnAttr("keel.may_suspend",
-                          llvm::StringRef(logical_name.data(), logical_name.size()));
-        }
-        if ((f.flags & CBPIR_FN_HAS_DEFER) != 0u) {
-            fn->addFnAttr("keel.has_defer");
-        }
+        if (f.flags & CBPIR_FN_NO_SUSPEND) fn->addFnAttr("keel.no_suspend");
+        if (f.flags & CBPIR_FN_MAY_SUSPEND)
+            fn->addFnAttr("keel.may_suspend", llvm::StringRef(logical_name.data(), logical_name.size()));
+        if (f.flags & CBPIR_FN_HAS_DEFER) fn->addFnAttr("keel.has_defer");
         if (defined) {
             fn->addFnAttr(llvm::Attribute::NoUnwind);
-            if (config_.opt_level == 4u) {
+            if (config_.opt_level == 4u || config_.opt_level == 5u || (f.flags & CBPIR_FN_OPTSIZE))
                 fn->addFnAttr(llvm::Attribute::OptimizeForSize);
-            } else if (config_.opt_level == 5u) {
-                fn->addFnAttr(llvm::Attribute::OptimizeForSize);
-                fn->addFnAttr(llvm::Attribute::MinSize);
-            }
+            if (config_.opt_level == 5u) fn->addFnAttr(llvm::Attribute::MinSize);
         }
 
         funcs_[i] = fn;
