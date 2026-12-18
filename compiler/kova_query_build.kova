@@ -51,7 +51,8 @@ import std.alloc.{Layout, SystemAllocator}
 import std.bytes.{BytesErr}
 import std.crypto.{blake3_hex, blake3_hex_bytes}
 import std.mem.{ArenaMgr}
-import std.process.{env_get}
+import stage1.storage.command.{domain_command}
+import std.process.{Cmd, env_get}
 import std.task.native.{WorkerScope, native_workers, work_cancel, work_next}
 import std.text.{copy_string, ends_with, starts_with}
 
@@ -2081,6 +2082,22 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         qbuild_emit_trace(if is_test_cmd { "test" } else { "run" }, "native", rep, total_hits, total_misses)
         if sanitize_mem { unsafe { keel_rt_set_env("KEEL_SANITIZE_MEM", "1") } }
         if sanitize_quarantine { unsafe { keel_rt_set_env("KEEL_SANITIZE_QUARANTINE", "1") } }
+        if is_test_cmd && driver_has_option(plan, "--json") {
+            let cmd = Cmd.new(exe_path) catch { return qbuild_err("cannot start test program") }
+            let child = if graph.project_root == "" { cmd } else { cmd.cwd(graph.project_root) }
+            let track = driver_option(plan, "--track-alloc") ?? { "" }
+            let configured = if track == "" { child } else { child.env("KEEL_TRACK_ALLOC", track) }
+            let result = domain_command(configured, plan.program_args).max_output_bytes(9223372036854775807).output() catch {
+                return qbuild_err("cannot capture test output")
+            }
+            defer result.drop()
+            let status = if result.signaled { 128 + result.signal_num } else { result.exit_code }
+            let stdout = result.stdout_str() catch { return qbuild_err("invalid test stdout") }
+            let stderr = result.stderr_str() catch { return qbuild_err("invalid test stderr") }
+            println("{\"success\":" + (if status == 0 { "true" } else { "false" }) +
+                ",\"data\":{\"output\":" + bmeta_quote(stdout) + ",\"stderr\":" + bmeta_quote(stderr) + "}}")
+            return status
+        }
         return host_run_inherited(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" })
     }
 
