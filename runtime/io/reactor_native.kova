@@ -7,7 +7,7 @@ import rt.sync.os_mutex.{keel_os_mutex_create, keel_os_mutex_delete, keel_os_con
     keel_os_mutex_lock, keel_os_mutex_unlock}
 import rt.io.watch.{put, park_io,
     REACTOR_WAIT_CALLBACK, REACTOR_WAIT_CONTEXT, REACTOR_WAIT_SHARD,
-    REACTOR_WAIT_TIMER, REACTOR_WAIT_WAKER, SHARD_CANCELED,
+    REACTOR_WAIT_TIMER, REACTOR_WAIT_WAKER, REACTOR_WAIT_WAKE_NEXT, SHARD_CANCELED,
     SHARD_CLOSE_DONE, SHARD_DRAIN, SHARD_DRIVER_ALIVE,
     SHARD_GATE, SHARD_KIND, SHARD_PENDING_CLOSES,
     SHARD_STOPPING, SHARD_THREAD, SHARD_USERS,
@@ -531,6 +531,29 @@ fn alloc_async_handle(shard: *mut Shard, deadline: u64, events: u32, status: i32
     }
 }
 
+fn exclude_wait(head: *mut ReactorWait, target: *mut ReactorWait) -> *mut ReactorWait {
+    unsafe {
+        let mut list = head
+        let mut cursor = head
+        let mut previous = nil[ReactorWait]()
+        while builtin.addr(cursor) != 0 {
+            let next = (*cursor).wake_next
+            if builtin.addr(cursor) == builtin.addr(target) {
+                if builtin.addr(previous) != 0 {
+                    put[*mut ReactorWait](builtin.addr(previous) + REACTOR_WAIT_WAKE_NEXT, next)
+                } else {
+                    list = next
+                }
+                put[*mut ReactorWait](builtin.addr(cursor) + REACTOR_WAIT_WAKE_NEXT, nil[ReactorWait]())
+            } else {
+                previous = cursor
+            }
+            cursor = next
+        }
+        return list
+    }
+}
+
 pub fn reactor_wait_fd_async(reactor: usize, fd: i64, events: u32, cancel: usize, deadline: u64,
                              cb: usize, ctx: usize, out: usize) -> i32 {
     if out == 0 { return IO_OTHER }
@@ -573,7 +596,9 @@ pub fn reactor_wait_fd_async(reactor: usize, fd: i64, events: u32, cancel: usize
                     return IO_OK
                 }
                 status = (*wait).result
+                let others = exclude_wait(*batch, wait)
                 keel_os_mutex_unlock(gate)
+                wake_waiters(others)
                 timer_free(handle)
                 return status
             }
