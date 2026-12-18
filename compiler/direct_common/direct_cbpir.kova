@@ -67,6 +67,22 @@ pub fn variant_stride(size: i64) -> i64 {
     return if size < 8 { 8 } else { align_up(size, 8) }
 }
 
+const LAYOUT_I64_MAX: i64 = 9223372036854775807
+
+fn checked_align_up(value: i64, align: i64) -> Result[i64, DirectError] {
+    if value < 0 || align < 0 {
+        return Err(DirectError.InvalidCbpir("negative layout size or alignment"))
+    }
+    if align <= 1 { return Ok(value) }
+    let rem = value % align
+    if rem == 0 { return Ok(value) }
+    let pad = align - rem
+    if value > LAYOUT_I64_MAX - pad {
+        return Err(DirectError.InvalidCbpir("array stride overflow"))
+    }
+    return Ok(value + pad)
+}
+
 fn aggregate_layout(size: i64, alignment: i64) -> DirectTypeLayout {
     return DirectTypeLayout {
         size: align_up(size, alignment), align: alignment, is_void: false, is_float: false,
@@ -652,14 +668,15 @@ impl CbpirCursor {
         if k == CBPIR_TY_ARRAY {
             let elem = self.payload_layout_for_abi(t.first, depth + 1, dl)?
             let mut count: i64 = 0
-            if u32_to_i64(t.second) < self.const_count {
+            if t.second != CBPIR_NONE {
                 let c = self.const_row(t.second)?
                 count = builtin.bitcast[i64](c.bits_or_off)
-            } else {
-                count = u32_to_i64(t.second)
             }
             if count < 0 { return Err(DirectError.InvalidCbpir("negative array length")) }
-            let stride = align_up(elem.size, elem.align)
+            let stride = checked_align_up(elem.size, elem.align)?
+            if stride > 0 && count > LAYOUT_I64_MAX / stride {
+                return Err(DirectError.InvalidCbpir("array layout size overflow"))
+            }
             return Ok(DirectTypeLayout {
                 size: stride * count, align: elem.align, is_void: false, is_float: false,
                 is_signed: false, is_scalar: false, is_text: false,
