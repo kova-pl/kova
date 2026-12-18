@@ -2,7 +2,7 @@ package test_m32_arena
 
 import std.mem.{ByteSize, RetainPolicy, __arena_handle, __current_arena}
 import std.mem.scope_arena.{ArenaErr, ScopeArena}
-import std.mem.ledger.{MemLedger, LedgerErr}
+import std.mem.ledger.{MemLedger, LedgerErr, LedgerRef}
 
 fn workload() -> Result[void, ArenaErr] {
     let mut a = ScopeArena.with_bounds("requests", ByteSize.b(65536), ByteSize.b(4194304))?
@@ -76,6 +76,27 @@ fn pressure() -> Result[void, LedgerErr] {
     return Ok(void)
 }
 
+fn ambient_pressure() -> Result[void, LedgerErr] {
+    let root = MemLedger.root_with_soft("parent", ByteSize.b(56), ByteSize.b(128))?
+    let child = root.child_with_soft("child", ByteSize.b(256), ByteSize.b(512))?
+    child.with_scope[void](|q: LedgerRef| -> void {
+        let mut a = ScopeArena.with_policy("keep", ByteSize.b(8), ByteSize.b(24), RetainPolicy.KeepAll) catch {
+            assert(false)
+            return
+        }
+        for _ in 0..2 { let _ = a.alloc_pod[i64](42) catch { assert(false); return } }
+        for _ in 0..9 { a.reset() }
+        assert_eq(q.used_bytes(), 56)
+        let _ = q.try_charge(72) catch { assert(false); return }
+        a.reset()
+        assert_eq(a.retained_bytes(), 8)
+        q.uncharge(72)
+        assert_eq(q.used_bytes(), 24)
+    })
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
 fn boundary() -> Result[void, ArenaErr] {
     let mut a = ScopeArena.with_initial("aligned", ByteSize.b(16), ByteSize.b(24))?
     let bytes: [3]u8 = [1, 2, 3]
@@ -136,5 +157,6 @@ fn main() -> i64 {
     assert(policy_check(RetainPolicy.Adaptive, 24, 8).is_ok())
     assert(policy_check(RetainPolicy.KeepAll, 24, 24).is_ok())
     assert(pressure().is_ok())
+    assert(ambient_pressure().is_ok())
     return 0
 }
