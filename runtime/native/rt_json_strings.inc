@@ -10,14 +10,42 @@ static char json_escape(uint8_t byte) {
     }
 }
 
+#if defined(__aarch64__) && !defined(__wasm__)
+#include <arm_neon.h>
+#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(__wasm__)
+#include <emmintrin.h>
+#endif
+
 static size_t json_plain_prefix(const uint8_t* text, size_t len, bool ascii_only) {
     size_t pos = 0;
-#if !defined(KEEL_WASM_MINIMAL)
+#if defined(__aarch64__) && !defined(__wasm__)
+    while (len - pos >= 16) {
+        uint8x16_t bytes = vld1q_u8(text + pos);
+        uint8x16_t stop = vorrq_u8(vcltq_u8(bytes, vdupq_n_u8(32)),
+            vorrq_u8(vceqq_u8(bytes, vdupq_n_u8(34)), vceqq_u8(bytes, vdupq_n_u8(92))));
+        if (ascii_only) stop = vorrq_u8(stop, bytes);
+        if (vmaxvq_u8(stop) >= 128) break;
+        pos += 16;
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && !defined(__wasm__)
+    while (len - pos >= 16) {
+        __m128i bytes = _mm_loadu_si128((const __m128i*)(text + pos));
+        __m128i controls = _mm_cmpeq_epi8(_mm_min_epu8(bytes, _mm_set1_epi8(31)), bytes);
+        __m128i stop = _mm_or_si128(controls, _mm_or_si128(
+            _mm_cmpeq_epi8(bytes, _mm_set1_epi8(34)), _mm_cmpeq_epi8(bytes, _mm_set1_epi8(92))));
+        if (_mm_movemask_epi8(ascii_only ? _mm_or_si128(stop, bytes) : stop)) break;
+        pos += 16;
+    }
+#endif
     const uint64_t ones = UINT64_C(0x0101010101010101);
     const uint64_t high = UINT64_C(0x8080808080808080);
     while (len - pos >= sizeof(uint64_t)) {
         uint64_t word;
+#if defined(__wasm__)
+        __builtin_memcpy(&word, text + pos, sizeof(word));
+#else
         memcpy(&word, text + pos, sizeof(word));
+#endif
         const uint64_t quotes = word ^ ('"' * ones);
         const uint64_t escapes = word ^ ('\\' * ones);
         /* Stop if any byte is below 0x20, a quote, or a backslash. */
@@ -27,13 +55,17 @@ static size_t json_plain_prefix(const uint8_t* text, size_t len, bool ascii_only
         if ((stop | (ascii_only ? word : 0)) & high) break;
         pos += sizeof(word);
     }
-#endif
     while (pos < len) {
         const uint8_t byte = text[pos];
         if (byte < 0x20 || byte == '"' || byte == '\\' || (ascii_only && byte >= 0x80)) break;
         ++pos;
     }
     return pos;
+}
+
+KEEL_WASM_ABI int64_t keel_json_scan_unescaped(int64_t address, int64_t len) {
+    if (len < 0 || (uint64_t)len > SIZE_MAX || (!address && len)) return -1;
+    return (int64_t)json_plain_prefix((const uint8_t*)(intptr_t)address, (size_t)len, false);
 }
 
 KEEL_WASM_ABI int64_t keel_json_scan_string_run(int64_t address, int64_t size, int64_t pos) {
@@ -58,7 +90,7 @@ KEEL_WASM_ABI int64_t keel_json_scan_string_run(int64_t address, int64_t size, i
     return pos + (int64_t)len;
 }
 
-KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key) {
+KEEL_WASM_ABI void keel_buf_push_json_scanned(int64_t h, int64_t value_address, bool key, int64_t prefix) {
     static const char hex[] = "0123456789ABCDEF";
     const keel_str_t* value = (const keel_str_t*)(intptr_t)value_address;
     const uint8_t* text = keel_str_data(value);
@@ -66,8 +98,14 @@ KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, b
     /* Share the core byte writer. The String value is still read in place. */
     const size_t len = keel_str_len(*value);
     keel_buf_push_byte(h, '"');
-    for (size_t i = 0; i < len; ++i) {
-        const uint8_t byte = text[i];
+    size_t i = 0;
+    while (i < len) {
+        size_t run = i == 0 && (uint64_t)prefix <= len ? (size_t)prefix
+            : json_plain_prefix(text + i, len - i, false);
+        keel_buf_push_span(h, text + i, run);
+        i += run;
+        if (i == len) break;
+        const uint8_t byte = text[i++];
         const char escaped = json_escape(byte);
         if (escaped || byte < 0x20) {
             keel_buf_push_byte(h, '\\');
@@ -85,7 +123,7 @@ KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, b
 #else
     const size_t len = text_length(value);
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
-    size_t plain = json_plain_prefix(text, len, false);
+    size_t plain = (uint64_t)prefix <= len ? (size_t)prefix : json_plain_prefix(text, len, false);
 
     uint64_t needed = (uint64_t)len + 2 + key;
     for (size_t i = plain; i < len;) {
@@ -130,4 +168,8 @@ KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, b
     *out = '\0';
     b->len += (size_t)needed;
 #endif
+}
+
+KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key) {
+    keel_buf_push_json_scanned(h, value_address, key, -1);
 }
