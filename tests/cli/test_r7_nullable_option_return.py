@@ -118,8 +118,8 @@ fn pick_ref_with_defer(entry: ref Entry, take: bool) -> Option[ref Entry] {
 }
 
 fn main() -> i64 {
-    assert_eq(sizeof(ref Entry), 8)
-    assert_eq(sizeof(Option[ref Entry]), 8)
+    assert_eq(sizeof[ref Entry](), 8)
+    assert_eq(sizeof[Option[ref Entry]](), 8)
 
     let item: ref Entry = new Entry { value: 33 }
     let fallback: ref Entry = new Entry { value: 99 }
