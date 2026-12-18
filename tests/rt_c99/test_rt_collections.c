@@ -431,6 +431,77 @@ static void test_heap_bytes(void) {
     for (size_t i = 0; i < ARRAY_COUNT(handles); ++i) keel_bytes_destroy(handles[i]);
 }
 
+static void test_bytes_text_validation_and_conversion(void) {
+    const audit_baseline_t baseline = audit_baseline();
+
+    check(keel_bytes_valid_text(0) == 0, "null Bytes handle fails text validation");
+    check(keel_bytes_to_str(0) == NULL, "null Bytes handle converts to NULL");
+    check(keel_rt_audit_alloc_total() == baseline.attempts,
+          "null Bytes text validation and conversion make no allocation attempts");
+    check_live(baseline, "null Bytes text conversion leaves live heap unchanged");
+
+    {
+        keel_chunk_mgr_t* const scope = enter_arena();
+        const int64_t used_before = keel_chunk_mgr_stats(scope).used_bytes;
+        check(keel_bytes_valid_text(0) == 0 && keel_bytes_to_str(0) == NULL,
+              "null Bytes handle is rejected inside a scoped arena");
+        check(keel_chunk_mgr_stats(scope).used_bytes == used_before,
+              "null Bytes text conversion consumes no arena bytes");
+        leave_arena(scope);
+    }
+
+    const int64_t empty = keel_bytes_create(0);
+    check(empty != 0, "create empty Bytes for text conversion");
+    const audit_baseline_t before_empty = audit_baseline();
+    check(keel_bytes_valid_text(empty) == 1, "valid empty Bytes passes text validation");
+    const char* empty_text = keel_bytes_to_str(empty);
+    check(empty_text != NULL && strcmp(empty_text, "") == 0,
+          "valid empty Bytes converts to an empty string");
+    check(keel_rt_audit_alloc_total() == before_empty.attempts,
+          "empty Bytes text conversion makes no heap allocation");
+
+    const char* const sample_utf8 = "keel-\xc3\xa9-\xe6\xbc\xa2";
+    const int64_t valid_utf8 = keel_bytes_from_str(sample_utf8);
+    check(valid_utf8 != 0 && keel_bytes_valid_text(valid_utf8) == 1,
+          "valid UTF-8 Bytes passes text validation");
+    const char* converted = keel_bytes_to_str(valid_utf8);
+    check(converted != NULL && strcmp(converted, sample_utf8) == 0,
+          "valid UTF-8 Bytes converts to the expected string");
+    free((char*)converted);
+
+    const audit_baseline_t before_oom = audit_baseline();
+    keel_rt_audit_oom_arm(0);
+    check(keel_bytes_to_str(valid_utf8) == NULL && keel_rt_audit_oom_hits() == 1,
+          "OOM during Bytes to_str returns NULL");
+    keel_rt_audit_oom_disarm();
+    check_live(before_oom, "OOM during Bytes to_str leaves heap counters unchanged");
+
+    const int64_t invalid_utf8 = keel_bytes_create(2);
+    check(invalid_utf8 != 0 && keel_bytes_push(invalid_utf8, 0xff) && keel_bytes_push(invalid_utf8, 0xfe),
+          "create invalid UTF-8 Bytes");
+    const audit_baseline_t before_invalid = audit_baseline();
+    check(keel_bytes_valid_text(invalid_utf8) == 0 && keel_bytes_to_str(invalid_utf8) == NULL,
+          "invalid UTF-8 Bytes fails validation and converts to NULL");
+    check(keel_rt_audit_alloc_total() == before_invalid.attempts,
+          "invalid UTF-8 Bytes conversion makes no allocation attempt");
+
+    const int64_t embedded_nul = keel_bytes_create(3);
+    check(embedded_nul != 0 && keel_bytes_push(embedded_nul, 'a') &&
+              keel_bytes_push(embedded_nul, 0) && keel_bytes_push(embedded_nul, 'b'),
+          "create Bytes with embedded NUL");
+    const audit_baseline_t before_nul = audit_baseline();
+    check(keel_bytes_valid_text(embedded_nul) == 0 && keel_bytes_to_str(embedded_nul) == NULL,
+          "Bytes with embedded NUL fails validation and converts to NULL");
+    check(keel_rt_audit_alloc_total() == before_nul.attempts,
+          "embedded NUL Bytes conversion makes no allocation attempt");
+
+    keel_bytes_destroy(empty);
+    keel_bytes_destroy(valid_utf8);
+    keel_bytes_destroy(invalid_utf8);
+    keel_bytes_destroy(embedded_nul);
+    check_live(baseline, "text validation and conversion test restores heap baseline");
+}
+
 static void test_bytes_zero_initialized_capacity(void) {
     const int64_t heap = keel_bytes_create(37);
     check(heap, "create heap Bytes for zero-initialized capacity");
@@ -761,6 +832,7 @@ int main(void) {
 #endif
     test_nested_typed_buffer();
     test_nested_bytes();
+    test_bytes_text_validation_and_conversion();
     test_owned_bytes_in_scoped_arena();
     test_scoped_requests();
     test_audit_live_heap();
