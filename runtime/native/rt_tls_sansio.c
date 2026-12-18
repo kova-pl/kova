@@ -758,7 +758,7 @@ void keel_tls_sansio_ctx_destroy(keel_tls_sansio_ctx_t* ctx) {
 }
 
 static bool sansio_apply_sni(SSL* ssl, bool verify_peer, const char* sni, size_t sni_len) {
-    if (!sni || sni_len == 0) return true;
+    if (!sni || sni_len == 0) return !verify_peer;
     if (memchr(sni, '\0', sni_len) != NULL) return false;
     char stack_buf[256];
     char* host = stack_buf;
@@ -803,6 +803,10 @@ keel_tls_sansio_session_t* keel_tls_sansio_session_create(
     keel_tls_sansio_ctx_t* ctx,
     const char* sni_hostname, size_t sni_len,
     int32_t* out_err) {
+    if (ctx && !ctx->is_server && ctx->verify_peer && (!sni_hostname || sni_len == 0)) {
+        set_out_err(out_err, -9); /* SansIoTlsErr.InvalidHostname */
+        return NULL;
+    }
     if (!ctx || (!sni_hostname && sni_len > 0)) {
         set_out_err(out_err, KEEL_TLS_SANSIO_ERR_INVALID_ARG);
         return NULL;

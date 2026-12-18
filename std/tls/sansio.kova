@@ -78,6 +78,7 @@ pub enum SansIoTlsVersion {
 pub enum SansIoTlsErr {
     BackendUnavailable,
     InvalidArgument,
+    InvalidHostname,
     BadConfig,
     VerificationFailed,
     HandshakeFailed,
@@ -129,6 +130,7 @@ fn version_from_abi(code: i32) -> SansIoTlsVersion {
 
 fn status_to_err(code: i32) -> SansIoTlsErr {
     return match code {
+        -9 => SansIoTlsErr.InvalidHostname,
         -1 => SansIoTlsErr.BackendUnavailable,
         -2 => SansIoTlsErr.InvalidArgument,
         -3 => SansIoTlsErr.BadConfig,
@@ -231,6 +233,7 @@ struct SansIoSessionTag {}
 @unique
 pub struct SansIoTlsClientConfig {
     handle: OpaqueHandle[SansIoClientCtxTag],
+    verify_peer: bool,
 }
 
 impl SansIoTlsClientConfig {
@@ -251,7 +254,7 @@ impl SansIoTlsClientConfig {
         }
         let word = ptr_to_handle_word(raw)
         if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
-        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word) })
+        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word), verify_peer: true })
     }
 
     /// Creates a client config from in-memory PEM CA bundle (empty uses system roots).
@@ -273,7 +276,7 @@ impl SansIoTlsClientConfig {
         }
         let word = ptr_to_handle_word(raw)
         if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
-        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word) })
+        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word), verify_peer: verify_peer })
     }
 
     /// Creates an mTLS client config from in-memory PEM buffers.
@@ -296,7 +299,7 @@ impl SansIoTlsClientConfig {
         }
         let word = ptr_to_handle_word(raw)
         if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
-        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word) })
+        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word), verify_peer: verify_peer })
     }
 
     /// Creates a client config from PEM file paths (pass `""` to omit optional files).
@@ -317,11 +320,14 @@ impl SansIoTlsClientConfig {
         }
         let word = ptr_to_handle_word(raw)
         if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
-        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word) })
+        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word), verify_peer: verify_peer })
     }
 
-    /// Creates a new client Sans-IO session with the given SNI hostname.
+    /// Creates a new client Sans-IO session with a DNS name or IP address required for verification.
     pub fn create_session(self, sni_hostname: String) -> Result[SansIoTlsSession, SansIoTlsErr] {
+        if self.verify_peer && sni_hostname.len() == 0 {
+            return Err(SansIoTlsErr.InvalidHostname)
+        }
         let mut slot = alloc_i32_slot()?
         defer slot.drop()
         let err_ptr = slot_as_mut_i32(mut slot)
