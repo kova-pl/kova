@@ -1291,6 +1291,135 @@ static void test_singleflight_promoted_leader_cancel_and_reuse(void) {
     free_wait_ctx(ctx1);
 }
 
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    int* resume_calls;
+    int* destroy_calls;
+    bool pending_destroy_once;
+    bool pause_on_resume;
+} cancel_resume_frame_t;
+
+static int32_t cancel_resume_frame_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    cancel_resume_frame_t* f = (cancel_resume_frame_t*)h;
+    require(ctx->active_frame == h && ctx->frame_head == &h->async_hdr,
+            "active_frame/frame_head mismatch during resume");
+    if (f->resume_calls) (*f->resume_calls)++;
+    if (f->pause_on_resume) {
+        f->pause_on_resume = false;
+        return KEEL_POLL_PENDING;
+    }
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t cancel_resume_frame_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    cancel_resume_frame_t* f = (cancel_resume_frame_t*)h;
+    require(ctx->active_frame == h && ctx->frame_head == &h->async_hdr,
+            "active_frame/frame_head mismatch during destroy");
+    if (f->destroy_calls) (*f->destroy_calls)++;
+    if (f->pending_destroy_once) {
+        f->pending_destroy_once = false;
+        return KEEL_POLL_PENDING;
+    }
+    const size_t frame_size = h->async_hdr.frame_size;
+    const uint32_t flags = h->flags;
+    /* Poison before free so any post-destroy read in trampoline fails even on arena slabs. */
+    memset(f, 0xA5, sizeof(*f));
+    keel_task_frame_free(ctx, f, frame_size, flags);
+    return KEEL_POLL_READY;
+}
+
+static void run_two_level_pending_cancel_case(bool use_heap_fallback, bool cancel_parent_too) {
+    keel_task_ctx_t* ctx = keel_task_ctx_create(KEEL_ASYNC_FRAME_LIMIT);
+    require(ctx != NULL, "ctx create failed");
+
+    int parent_resumes = 0;
+    int parent_destroys = 0;
+    int child_resumes = 0;
+    int child_destroys = 0;
+
+    uint32_t parent_flags = use_heap_fallback ? KEEL_CORO_HDR_HEAP_FALLBACK : 0u;
+    cancel_resume_frame_t* parent = keel_task_frame_alloc(ctx, sizeof(*parent), &parent_flags);
+    require(parent != NULL, "parent frame alloc failed");
+    memset(parent, 0, sizeof(*parent));
+    parent->resume_calls = &parent_resumes;
+    parent->destroy_calls = &parent_destroys;
+    parent->pending_destroy_once = cancel_parent_too;
+    parent->pause_on_resume = cancel_parent_too;
+    keel_coro_frame_link(ctx, &parent->hdr, cancel_resume_frame_resume, cancel_resume_frame_destroy,
+                         "cancel_parent", sizeof(*parent), parent_flags);
+
+    uint32_t child_flags = use_heap_fallback ? KEEL_CORO_HDR_HEAP_FALLBACK : 0u;
+    cancel_resume_frame_t* child = keel_task_frame_alloc(ctx, sizeof(*child), &child_flags);
+    require(child != NULL, "child frame alloc failed");
+    memset(child, 0, sizeof(*child));
+    child->resume_calls = &child_resumes;
+    child->destroy_calls = &child_destroys;
+    child->pending_destroy_once = true;
+    keel_coro_frame_link(ctx, &child->hdr, cancel_resume_frame_resume, cancel_resume_frame_destroy,
+                         "cancel_child", sizeof(*child), child_flags);
+
+    require(ctx->active_frame == &child->hdr && ctx->frame_head == &child->hdr.async_hdr,
+            "initial two-level frame link mismatch");
+
+    /* First cancellation pass: child destroy returns PENDING and retains active frame. */
+    require(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_PENDING,
+            "first child cancel destroy must return PENDING");
+    require(child_destroys == 1 && child_resumes == 0,
+            "unexpected child counts after pending cancel: d=%d r=%d", child_destroys, child_resumes);
+    require(ctx->active_frame == &child->hdr && ctx->frame_head == &child->hdr.async_hdr,
+            "PENDING cancel must keep child active");
+    require((child->hdr.flags & KEEL_CORO_HDR_CANCELLING) != 0u,
+            "PENDING cancel must preserve CANCELLING flag");
+
+    /* Drive trampoline_run: child destroy frees self and returns READY; trampoline must not read child again. */
+    if (cancel_parent_too) {
+        require(keel_sl_trampoline_run(ctx) == KEEL_POLL_PENDING,
+                "parent resume expected PENDING after child cancel completion");
+        require(child_destroys == 2 && child_resumes == 0,
+                "child must destroy exactly twice without double-free: d=%d r=%d",
+                child_destroys, child_resumes);
+        require(parent_resumes == 1 && parent_destroys == 0,
+                "parent must have resumed once: r=%d d=%d", parent_resumes, parent_destroys);
+        require(ctx->active_frame == &parent->hdr && ctx->frame_head == &parent->hdr.async_hdr,
+                "trampoline must pop to parent with consistent active_frame/frame_head");
+
+        require(keel_sl_trampoline_cancel(ctx) == KEEL_POLL_PENDING,
+                "first parent cancel destroy must return PENDING");
+        require(parent_destroys == 1, "parent destroy count mismatch: %d", parent_destroys);
+        require(ctx->active_frame == &parent->hdr && ctx->frame_head == &parent->hdr.async_hdr,
+                "PENDING parent cancel must keep parent active");
+
+        require(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY,
+                "second parent cancel destroy via trampoline_run must return READY");
+        require(parent_destroys == 2, "parent must destroy exactly twice: %d", parent_destroys);
+    } else {
+        require(keel_sl_trampoline_run(ctx) == KEEL_POLL_READY,
+                "trampoline_run must complete after child cancel + parent completion");
+        require(child_destroys == 2 && child_resumes == 0,
+                "child must destroy exactly twice without double-free: d=%d r=%d",
+                child_destroys, child_resumes);
+        require(parent_resumes == 1 && parent_destroys == 1,
+                "parent must resume and destroy once: r=%d d=%d", parent_resumes, parent_destroys);
+    }
+
+    require(ctx->active_frame == NULL && ctx->frame_head == NULL,
+            "completed trampoline must clear active_frame and frame_head");
+    keel_task_ctx_free(ctx);
+}
+
+static void test_trampoline_run_cancelling_destroy_no_uaf(void) {
+    /* Arena allocation path */
+    run_two_level_pending_cancel_case(false, false);
+    run_two_level_pending_cancel_case(false, true);
+    /* Heap fallback allocation path (strictly checked by ASan) */
+    run_two_level_pending_cancel_case(true, false);
+    run_two_level_pending_cancel_case(true, true);
+}
+
 int main(void) {
     test_abi_layout_and_arena();
     test_lldb_fp_chain_and_cancel();
@@ -1305,6 +1434,7 @@ int main(void) {
     test_tcp_connect_addr_detached_and_cancel_ownership();
     test_waitop_and_select_destroy_under_foreign_tls();
     test_singleflight_promoted_leader_cancel_and_reuse();
+    test_trampoline_run_cancelling_destroy_no_uaf();
     puts("m23 task arena & stackless runtime tests passed");
     return 0;
 }
