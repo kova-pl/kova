@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import stat
 import statistics
@@ -565,6 +566,52 @@ class KovaDaemonTests(unittest.TestCase):
         )
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(sock_path.exists())
+
+    def test_singleflight_survives_leader_interrupt(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock), KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1")
+        dirs = [self.root / name for name in ("one", "two")]
+        for d in dirs:
+            d.mkdir()
+            (d / "app.kova").write_text("package app\nfn main() -> i64 { return 1 }\n")
+        check = [KOVA, "check", "app.kova"]
+        subprocess.run(check, cwd=dirs[0], env=env, check=True, timeout=30, capture_output=True)
+
+        def status():
+            return json.loads(subprocess.check_output([KOVA, "daemon", "status", "--json"], env=env, timeout=10))
+
+        def until(predicate):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                info = status()
+                if predicate(info):
+                    return
+            self.fail(str(info))
+
+        worker = status()["workers"][0]["pid"]
+        os.kill(worker, signal.SIGSTOP)
+        clients = []
+        try:
+            for i, d in enumerate(dirs):
+                clients.append(subprocess.Popen(check, cwd=d, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+                until(lambda s: s["requests_served"] >= i + 2)
+            self.assertEqual(status()["singleflight_hits"], 1)
+            clients[0].send_signal(signal.SIGINT)
+            clients[0].communicate(timeout=5)
+            self.assertIn(clients[0].returncode, (130, -signal.SIGINT))
+            os.kill(worker, signal.SIGCONT)
+            output = clients[1].communicate(timeout=15)
+            self.assertEqual(clients[1].returncode, 0, output)
+            self.assertEqual(status()["workers"][0]["pid"], worker)
+        finally:
+            for proc in clients:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.communicate()
+            try:
+                os.kill(worker, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
 
     def test_query_workspace_isolation(self):
         sock = self._sock()

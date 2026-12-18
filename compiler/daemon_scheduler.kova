@@ -4,6 +4,7 @@ package kova_stage1
 
 import daemon_protocol
 import daemon_worker
+import daemon_singleflight
 import host_platform
 import host_uds
 import runtime_abi
@@ -15,6 +16,8 @@ import std.text.{copy_string, ends_with, starts_with}
 
 pub struct Job {
     request: DomainBytes,
+    key: String,
+    emitted: bool,
     workspace: String,
     llvm: bool,
     priority: i64,
@@ -26,6 +29,7 @@ pub struct Job {
 pub struct Scheduler {
     pub jobs: DomainVec[Job],
     workers: DomainVec[Worker],
+    stats: DomainVec[FlightStats],
     budget: i64,
     watermark: i64,
 }
@@ -34,15 +38,18 @@ pub fn scheduler_new() -> Scheduler {
     let cores = unsafe { kd_cores() }
     let mb = hps_unsigned(daemon_env_get("KOVA_DAEMON_MAX_RSS_MB") ?? { "" }) ?? { 1536 }
     let cap = if mb == 0 || mb > 1048576 { 1536 } else { builtin.lossy_to[i64](mb) }
+    let stats = DomainVec[FlightStats].new()
+    stats.push(FlightStats { hits: 0, misses: 0 })
     return Scheduler {
+        stats: stats,
         jobs: DomainVec[Job].new(), workers: DomainVec[Worker].new(),
         budget: if cores > 1 { cores - 1 } else { 1 }, watermark: cap * 1048576,
     }
 }
 
-fn scheduler_finish(pool: Scheduler, i: i64, response: String) {
+fn scheduler_release(pool: Scheduler, i: i64, response: String) {
     let job = pool.jobs.index_get(i)
-    if response != "" { let _ = daemon_send_frame(job.client, response, daemon_deadline_ms(500)) }
+    if job.client >= 0 && response != "" { let _ = daemon_send_frame(job.client, response, daemon_deadline_ms(500)) }
     host_uds_close(job.client)
     job.request.drop()
     let mut j = i + 1
@@ -53,11 +60,36 @@ fn scheduler_finish(pool: Scheduler, i: i64, response: String) {
     let _ = pool.jobs.pop()
 }
 
+// Followers keep their own request so path-sensitive output or an error
+// can be produced in their own workspace. A negative pid marks a follower.
+fn scheduler_finish(pool: Scheduler, i: i64, response: String) {
+    let job = pool.jobs.index_get(i)
+    if job.key != "" {
+        let result = daemon_decode_exec_response(response)
+        let share = if let Ok(resp) = result { resp.ok && resp.exit_code == 0 && !job.emitted } else { false }
+        let mut j = pool.jobs.len()
+        while j > i + 1 {
+            j -= 1
+            let mut other = pool.jobs.index_get(j)
+            if other.pid != -1 || other.key != job.key { continue }
+            if share {
+                scheduler_release(pool, j, response)
+            } else {
+                other.pid = 0
+                other.key = ""
+                pool.jobs.set(j, other)
+            }
+        }
+    }
+    scheduler_release(pool, i, response)
+}
+
 pub fn scheduler_drop(pool: Scheduler) {
     for worker in pool.workers { worker_retire(worker) }
-    while !pool.jobs.is_empty() { scheduler_finish(pool, pool.jobs.len() - 1, "") }
+    while !pool.jobs.is_empty() { scheduler_release(pool, pool.jobs.len() - 1, "") }
     pool.workers.drop()
     pool.jobs.drop()
+    pool.stats.drop()
 }
 
 pub fn scheduler_enqueue(pool: Scheduler, arena: ArenaMgr, req: DaemonRequest, raw: String, fd: i32) -> bool {
@@ -78,12 +110,22 @@ pub fn scheduler_enqueue(pool: Scheduler, arena: ArenaMgr, req: DaemonRequest, r
     let path = if starts_with(input, "/") { input } else { host_path_join(cwd, input) }
     let real = hps_real(path)
     let root = if real == "" { cwd } else if ends_with(real, ".kova") { host_path_dirname(real) } else { real }
+    let key = flight_key(req, real)
+    let mut follower = false
+    if key != "" {
+        for other in pool.jobs {
+            if other.key == key && other.pid >= 0 { follower = true; break }
+        }
+        let mut stats = pool.stats.index_get(0)
+        if follower { stats.hits += 1 } else { stats.misses += 1 }
+        pool.stats.set(0, stats)
+    }
     let bytes = DomainBytes.owned_from_str(raw) catch { return false }
     with (mem: arena) {
         pool.jobs.push(Job {
-            request: bytes, workspace: copy_string(root), llvm: llvm,
+            request: bytes, key: copy_string(key), emitted: false, workspace: copy_string(root), llvm: llvm,
             priority: if req.op == "dev_build" { 0 } else if cmd == "test" { 2 } else { 1 },
-            client: fd, slot: -1, pid: 0,
+            client: fd, slot: -1, pid: if follower { -1 } else { 0 },
         })
     }
     return true
@@ -179,12 +221,16 @@ pub fn scheduler_interest(pool: Scheduler) {
     }
 }
 
-fn scheduler_stream(job: Job, fd: i32, kind: u8, drain: bool) -> bool {
+fn scheduler_stream(pool: Scheduler, j: i64, fd: i32, kind: u8, drain: bool) -> bool {
     let mut buf = DomainBytes.try_with_capacity(32768) catch { return false }
     defer buf.drop()
     while true {
         let n = unsafe { kd_chunk(fd, buf.as_mut_ptr(), 32768) }
         if n <= 0 { break }
+        let mut job = pool.jobs.index_get(j)
+        job.emitted = true
+        pool.jobs.set(j, job)
+        if job.client < 0 { continue }
         buf.set_len(n)
         let deadline = daemon_deadline_ms(500)
         if !daemon_send_header(job.client, kind, n, deadline) ||
@@ -198,12 +244,27 @@ pub fn scheduler_service(pool: Scheduler) {
     let mut i = pool.jobs.len()
     while i > 0 {
         i -= 1
-        let job = pool.jobs.index_get(i)
+        let mut job = pool.jobs.index_get(i)
         // A client can only CANCEL or disconnect after submitting its request.
-        if unsafe { kd_ready(job.slot) } != 0 {
-            if job.pid > 1 { unsafe { kd_kill_pgroup(job.pid, 2) } }
-            scheduler_finish(pool, i, "")
+        if job.client >= 0 && unsafe { kd_ready(job.slot) } == 0 { continue }
+        if job.pid == -1 {
+            scheduler_release(pool, i, "")
+            continue
         }
+        let mut refs: i64 = 0
+        if job.key != "" {
+            for other in pool.jobs {
+                if other.key == job.key && other.pid == -1 { refs += 1 }
+            }
+        }
+        if refs > 0 {
+            host_uds_close(job.client)
+            job.client = -1
+            pool.jobs.set(i, job)
+            continue
+        }
+        if job.pid > 1 { unsafe { kd_kill_pgroup(job.pid, 2) } }
+        scheduler_release(pool, i, "")
     }
     i = pool.workers.len()
     while i > 0 {
@@ -220,11 +281,10 @@ pub fn scheduler_service(pool: Scheduler) {
             scheduler_remove(pool, i)
             continue
         }
-        let job = pool.jobs.index_get(j)
         let stdout = done || unsafe { kd_ready(w.slot + 1) } != 0
         let stderr = done || unsafe { kd_ready(w.slot + 2) } != 0
-        if (stdout && !scheduler_stream(job, w.stdout, KD_STDOUT_CHUNK, done)) ||
-           (stderr && !scheduler_stream(job, w.stderr, KD_STDERR_CHUNK, done)) {
+        if (stdout && !scheduler_stream(pool, j, w.stdout, KD_STDOUT_CHUNK, done)) ||
+           (stderr && !scheduler_stream(pool, j, w.stderr, KD_STDERR_CHUNK, done)) {
             scheduler_finish(pool, j, "")
             scheduler_remove(pool, i)
             continue
@@ -250,6 +310,9 @@ pub fn scheduler_status(pool: Scheduler, base: String) -> String {
     let mut json = JsonBuilder.create()
     defer json.close()
     json.begin_object()
+    let stats = pool.stats.index_get(0)
+    json.field_i64("singleflight_hits", stats.hits)
+    json.field_i64("singleflight_misses", stats.misses)
     json.field_i64("cpu_budget", pool.budget)
     json.field_i64("memory_watermark_bytes", pool.watermark)
     let mut active: i64 = 0

@@ -1,0 +1,48 @@
+//! Share only silent, read-only checks. Imported graphs, builds and programs
+//! require a complete action key and/or materialization at the caller's path.
+package kova_stage1
+
+import daemon_protocol
+import driver_check
+import host_platform
+import runtime_abi
+import stage1.storage.vec.{DomainVec}
+import std.crypto.{sha256_hex}
+import std.text.{contains, starts_with}
+
+pub struct FlightStats {
+    pub hits: i64,
+    pub misses: i64,
+}
+
+pub fn flight_key(req: DaemonRequest, path: String) -> String {
+    if req.argv.len() != 3 || req.argv.index_get(1) != "check" || path == "" { return "" }
+    let inputs = DomainVec[String].new()
+    defer inputs.drop()
+    inputs.push(path)
+    let sources = driver_discover_sources(inputs) catch { return "" }
+    defer driver_sources_destroy(sources)
+    if sources.files.len() != 1 { return "" }
+    let file = sources.files.index_get(0)
+    let source = driver_tool_read(file) catch { return "" }
+    if contains(source, "import") || contains(source, "@") || contains(source, "include") { return "" }
+    let root = sources.project_root
+    let mut manifest = ""
+    if root != "" {
+        if !starts_with(file, root + "/") { return "" }
+        manifest = driver_tool_read(host_path_join(root, "mod.kova")) catch { return "" }
+        if contains(manifest, "deps") || contains(manifest, "build") || contains(manifest, "Workspace") { return "" }
+    }
+    let args = DomainVec[String].new()
+    defer args.drop()
+    args.push(if root == "" { host_path_basename(file) } else { str_slice(file, str_len(root), str_len(file)) })
+    args.push(if file == path { "file" } else { "directory" })
+    args.push(sha256_hex(source))
+    args.push(sha256_hex(manifest))
+    let env = DomainVec[DaemonEnvPair].new()
+    defer env.drop()
+    for pair in req.env {
+        if pair.key != "PWD" && pair.key != "OLDPWD" { env.push(pair) }
+    }
+    return sha256_hex(daemon_encode_exec_request(req.compiler_digest, "", args, env))
+}
