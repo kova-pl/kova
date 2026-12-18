@@ -792,6 +792,8 @@ set(_keel_wasm_crypto_sources
 set(_keel_wasm_crypto_headers
     runtime/native/rt_crypto_provider.h runtime/native/rt_wasm_crypto/crypto_internal.h)
 
+set(_keel_http_sources runtime/native/rt_http2_sansio.c runtime/native/rt_quic_sansio.c)
+set(_keel_http_headers runtime/native/rt_http2_sansio.h runtime/native/rt_quic_sansio.h)
 if(KEEL_PREBUILT_RUNTIME_DIR)
     keel_import_runtime_archives()
     keel_stage_cached_wasm_archives(_keel_wasm_archives)
@@ -820,9 +822,9 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
                 SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
-                        runtime/native/rt_compress_native.c
+                        runtime/native/rt_compress_native.c ${_keel_http_sources}
                 EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/native/log_export.h ${_keel_wasm_crypto_headers}
-                              runtime/native/rt_compress_native.h)
+                              runtime/native/rt_compress_native.h ${_keel_http_headers})
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
@@ -899,14 +901,14 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         endforeach()
         set(math_sources runtime/native/rt_wasm_math.c
             ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
-            runtime/native/rt_compress_native.c)
+            runtime/native/rt_compress_native.c ${_keel_http_sources})
         keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
             SOURCES ${math_sources}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h)
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
         keel_add_wasm_archive("math_${arch}" ${math_objects})
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
             SOURCES ${math_sources} runtime/native/rt_wasm_builtins.c FLAGS ${pic_flags}
-            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h)
+            EXTRA_DEPENDS ${_keel_wasm_crypto_headers} runtime/native/rt_compress_native.h ${_keel_http_headers})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
         # The existing layered compiler loads this single archive and expects
@@ -959,6 +961,7 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/kova_pal_net.c
     runtime/native/rt_tls_dyn.c
     runtime/native/rt_tls_sansio.c
+    ${_keel_http_sources}
     runtime/native/kova_pal_tls.c
     runtime/native/kova_pal_fs.c
     runtime/native/rt_fs.c
@@ -982,6 +985,34 @@ endif()
 if(_keel_compress_defs)
     set_source_files_properties(runtime/native/rt_compress_native.c
         PROPERTIES COMPILE_DEFINITIONS "${_keel_compress_defs}" INCLUDE_DIRECTORIES "${_keel_compress_includes}")
+endif()
+# Standalone Kova links consume the archive without CMake's transitive
+# link flags. Resolve optional shared libraries only on the first API call.
+if(UNIX AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm" AND NOT KOVA_STATIC_DIST)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(KEEL_PC_NGHTTP2 QUIET libnghttp2)
+        pkg_check_modules(KEEL_PC_QUIC QUIET libngtcp2>=1.16 libnghttp3>=1.10
+            libngtcp2_crypto_gnutls>=1.16 gnutls>=3.7.2)
+    endif()
+    find_library(KEEL_NGHTTP2_LIBRARY NAMES nghttp2 HINTS ${KEEL_PC_NGHTTP2_LIBRARY_DIRS})
+    if(KEEL_NGHTTP2_LIBRARY)
+        set_property(SOURCE runtime/native/rt_http2_sansio.c APPEND PROPERTY COMPILE_DEFINITIONS
+            KEEL_HAS_NGHTTP2 KEEL_H2_DYNAMIC="${KEEL_NGHTTP2_LIBRARY}")
+    endif()
+    if(KEEL_PC_QUIC_FOUND)
+        foreach(lib IN ITEMS ngtcp2 nghttp3 ngtcp2_crypto_gnutls)
+            find_library(KEEL_${lib}_LIBRARY NAMES ${lib} HINTS ${KEEL_PC_QUIC_LIBRARY_DIRS})
+        endforeach()
+        if(KEEL_ngtcp2_LIBRARY AND KEEL_nghttp3_LIBRARY AND KEEL_ngtcp2_crypto_gnutls_LIBRARY)
+            set_source_files_properties(runtime/native/rt_quic_sansio.c PROPERTIES
+                INCLUDE_DIRECTORIES "${KEEL_PC_QUIC_INCLUDE_DIRS}"
+                COMPILE_DEFINITIONS "KEEL_HAS_NGTCP2;KEEL_HAS_NGHTTP3;KEEL_HAS_NGTCP2_CRYPTO_GNUTLS;KEEL_QUIC_DYNAMIC")
+            foreach(lib IN ITEMS ngtcp2 nghttp3 ngtcp2_crypto_gnutls)
+                set_property(SOURCE runtime/native/rt_quic_sansio.c APPEND PROPERTY
+                    COMPILE_DEFINITIONS KEEL_PATH_${lib}="${KEEL_${lib}_LIBRARY}")
+            endforeach()
+        endif()
+    endif()
 endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.

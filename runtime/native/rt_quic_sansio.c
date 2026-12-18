@@ -85,7 +85,11 @@ static struct {
 } lib;
 static int loaded;
 static void load(void) {
-#ifdef __APPLE__
+#ifdef KEEL_PATH_ngtcp2
+  void *tcp = dlopen(KEEL_PATH_ngtcp2, RTLD_NOW | RTLD_LOCAL);
+  void *crypto = dlopen(KEEL_PATH_ngtcp2_crypto_gnutls, RTLD_NOW | RTLD_LOCAL);
+  void *http = dlopen(KEEL_PATH_nghttp3, RTLD_NOW | RTLD_LOCAL);
+#elif defined(__APPLE__)
   void *tcp = dlopen("libngtcp2.16.dylib", RTLD_NOW | RTLD_LOCAL);
   void *crypto =
       dlopen("libngtcp2_crypto_gnutls.8.dylib", RTLD_NOW | RTLD_LOCAL);

@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
-#ifdef KEEL_HAS_NGHTTP2
+#if defined(KEEL_HAS_NGHTTP2) && !defined(KEEL_H2_DYNAMIC)
 #include <nghttp2/nghttp2.h>
 #else
 #include <dlfcn.h>
@@ -88,7 +88,7 @@ typedef int (*nghttp2_on_stream_close_callback)(nghttp2_session *, int32_t,
 struct functions {
   API(FIELD)
 };
-#ifdef KEEL_HAS_NGHTTP2
+#if defined(KEEL_HAS_NGHTTP2) && !defined(KEEL_H2_DYNAMIC)
 #define LINK(r, n, a) .n = nghttp2_##n,
 static const struct functions api = {API(LINK)};
 static int available(void) { return 1; }
@@ -96,7 +96,12 @@ static int available(void) { return 1; }
 static struct functions api;
 static int loaded;
 static void load(void) {
-  void *lib = dlopen("libnghttp2.so.14", RTLD_NOW | RTLD_LOCAL);
+  void *lib = NULL;
+#ifdef KEEL_H2_DYNAMIC
+  lib = dlopen(KEEL_H2_DYNAMIC, RTLD_NOW | RTLD_LOCAL);
+#endif
+  if (!lib)
+    lib = dlopen("libnghttp2.so.14", RTLD_NOW | RTLD_LOCAL);
   if (!lib)
     lib = dlopen("libnghttp2.dylib", RTLD_NOW | RTLD_LOCAL);
   if (!lib)
