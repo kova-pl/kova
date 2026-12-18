@@ -1321,6 +1321,10 @@ else()
             core ${KEEL_LLVM_TARGETS} support target targetparser mc object bitwriter
             lto demangle option debuginfodwarf binaryformat remarks passes symbolize
         )
+        # Linking lldCOFF by archive path bypasses its imported target dependencies.
+        if(WIN32)
+            list(APPEND _keel_llvm_components libdriver windowsdriver windowsmanifest)
+        endif()
         if("LLVMDTLTO" IN_LIST LLVM_AVAILABLE_LIBS OR "dtlto" IN_LIST LLVM_AVAILABLE_LIBS)
             list(APPEND _keel_llvm_components dtlto)
         endif()
