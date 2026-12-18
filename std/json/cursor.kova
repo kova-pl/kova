@@ -5,7 +5,6 @@ package std.json
 import std.internal.rt
 import builder
 import document
-import project
 
 pub enum JsonErr {
     UnexpectedEof,
@@ -136,7 +135,6 @@ struct JsonCursorNumber {
 struct JsonCursorState {
     input: JsonInput,
     source: String,
-    bytes: []u8,
     pos: i64,
     depth: i64,
     objects: u64,
@@ -150,7 +148,8 @@ fn json_value_delimiter(ch: i64) -> bool {
 }
 
 @no_suspend
-fn json_cursor_ws(input: JsonInput, mut pos: i64) -> i64 {
+fn json_cursor_ws(input: JsonInput, start: i64) -> i64 {
+    let mut pos = start
     while pos < input.size {
         let ch = unsafe { ptr_load[u8](input.address, pos) }
         if ch > 32 || (ch != 32 && ch != 9 && ch != 13 && ch != 10) { break }
@@ -179,16 +178,15 @@ fn json_cursor_error(code: i64) -> JsonDecodeErr {
 
 @no_suspend
 fn json_scan_literal(input: JsonInput, start: i64, text: String) -> i64 {
-    let literal = JsonInput.open(text)
-    let mut i = 0
-    while i < literal.size {
-        let ch = input.byte(start + i)
-        if ch < 0 { return JSON_CURSOR_EOF }
-        if ch != literal.byte(i) { return JSON_CURSOR_SYNTAX }
-        i += 1
+    let literal = text.as_bytes()
+    let mut pos = start
+    for i in 0..literal.len() {
+        if pos >= input.size { return JSON_CURSOR_EOF }
+        if unsafe { ptr_load[u8](input.address, pos) } != literal[i] { return JSON_CURSOR_SYNTAX }
+        pos += 1
     }
-    if !json_value_delimiter(input.byte(start + i)) { return JSON_CURSOR_SYNTAX }
-    return start + i
+    if !json_value_delimiter(input.byte(pos)) { return JSON_CURSOR_SYNTAX }
+    return pos
 }
 
 @no_suspend
@@ -199,17 +197,20 @@ extern "C" fn keel_json_scan_string_run(address: i64, size: i64, pos: i64) -> i6
 
 @no_suspend
 @inline(always)
-fn json_unescaped_end(input: JsonInput, mut pos: i64) -> i64 {
+fn json_unescaped_end(input: JsonInput, start: i64) -> i64 {
     // Remaining document length is only an upper bound on token length.
     // Probe the first 32 bytes locally, even in a large enclosing object.
-    let start = pos
+    let mut pos = start
+    let limit = if input.size - start >= 32 { start + 32 } else { input.size }
     while pos < input.size {
-        if pos - start >= 32 && input.size - pos >= 32 {
-            return unsafe { keel_json_scan_string_run(input.address, input.size, pos) }
+        if pos >= limit {
+            // A short tail can share the validated prefix to fill the
+            // minimum native window. Never start inside a UTF-8 scalar.
+            let scan = if input.size - pos >= 32 { pos } else { start }
+            return unsafe { keel_json_scan_string_run(input.address, input.size, scan) }
         }
-        let limit = if input.size - pos >= 32 { pos + 32 } else { input.size }
         pos = json_plain_end(input.address, pos, limit, true)
-        if pos >= input.size { return JSON_CURSOR_EOF }
+        if pos == limit { continue }
         let ch = unsafe { builtin.to[i64](ptr_load[u8](input.address, pos)) }
         if ch == 34 || ch == 92 { return pos }
         if ch < 32 { return JSON_CURSOR_SYNTAX }
@@ -311,34 +312,40 @@ fn json_decode_string(input: JsonInput, source: String, start: i64) -> JsonDecod
     return JsonDecodedString { value: value, end: end + 1 }
 }
 
-// Borrow the validated bytes of a name until dispatch completes.
+// Keep the input owner with the span. Advancing the shared cursor changes
+// only parser state, never the source or its stable byte address.
 pub struct JsonFieldKey {
-    bytes: []u8,
+    owner: []mut JsonCursorState,
+    start: i64,
+    size: i64,
 }
 
 impl JsonFieldKey {
     @no_suspend
     pub fn owned(text: String) -> JsonFieldKey {
-        return JsonFieldKey { bytes: text.as_bytes() }
+        let cursor = JsonCursor.new(text)
+        return JsonFieldKey { owner: cursor.state, start: 0, size: text.len() }
     }
 
     @no_suspend
     pub fn text(self) -> String {
-        let buf = unsafe { keel_buf_new() }
-        json_builder_require(buf != 0, "out of memory copying JSON key")
-        defer { unsafe { keel_buf_free(buf) } }
-        for i in 0..self.bytes.len() {
-            unsafe { keel_buf_push_byte(buf, builtin.to[i64](self.bytes[i])) }
-        }
-        return unsafe { ptr_load[String](keel_buf_take_text_value(buf), 0) }
+        if self.start == 0 { return self.owner[0].source }
+        return unsafe { keel_str_slice_cstr(self.owner[0].source, self.start, self.start + self.size) }
     }
 
     @no_suspend
-    pub fn len(self) -> i64 { return self.bytes.len() }
+    pub fn len(self) -> i64 { return self.size }
 
     @no_suspend
     pub fn matches(self, expected: []u8) -> bool {
-        return slice_eq_bytes(self.bytes, expected)
+        if self.size != expected.len() { return false }
+        let address = self.owner[0].input.address + self.start
+        let mut i = 0
+        while i < expected.len() {
+            if unsafe { ptr_load[u8](address, i) } != expected[i] { return false }
+            i += 1
+        }
+        return true
     }
 }
 
@@ -351,12 +358,9 @@ pub struct JsonCursor {
 impl JsonCursor {
     @no_suspend
     pub fn new(input: String) -> JsonCursor {
-        let bytes = input.as_bytes()
-        let address = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_ptr())) }
         return JsonCursor {
             state: [JsonCursorState {
-                input: JsonInput { address: address, size: bytes.len() },
-                source: input, bytes: bytes,
+                input: JsonInput.open(input), source: input,
                 pos: 0, depth: 0, objects: 0, nonempty: 0, pending: false,
             }],
         }
@@ -498,7 +502,7 @@ impl JsonCursor {
         }
         let colon = self.consume_key_colon(end + 1)
         if colon < 0 { return Err(json_cursor_error(colon)) }
-        return Ok(Some(JsonFieldKey { bytes: self.state[0].bytes[start..end] }))
+        return Ok(Some(JsonFieldKey { owner: self.state, start: start, size: end - start }))
     }
 
     @no_suspend
