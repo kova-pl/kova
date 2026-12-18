@@ -1835,6 +1835,337 @@ static void test_stackless_select_cancel_descriptor_lifetime(void) {
     keel_sl_sched_destroy(sched);
 }
 
+
+typedef struct {
+    int64_t handle;
+    bool is_supervisor;
+    bool cancel_parent_before_wait;
+    int child_return_code;
+    TestSemaphore child_started;
+    TestSemaphore release_child;
+    TestSemaphore parent_armed;
+    TEST_ATOMIC(keel_task_ctx_t*) parent_ctx;
+    TEST_ATOMIC(bool) child_exited;
+    TEST_ATOMIC(bool) parent_done;
+    int32_t result;
+} SlDrainTestArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    SlDrainTestArg* arg;
+} SlDrainParentFrame;
+
+SCOPED_TASK(sl_delayed_drain_child) {
+    UNUSED_SCOPE_METADATA;
+    SlDrainTestArg* test = (SlDrainTestArg*)arg;
+    test_semaphore_post(&test->child_started);
+    CHECK(0, test_semaphore_wait(&test->release_child, (uint64_t)after(5 * second)));
+    test_store_explicit(&test->child_exited, true, TEST_RELEASE);
+    return test->child_return_code;
+}
+
+static int32_t sl_drain_parent_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    SlDrainParentFrame* f = (SlDrainParentFrame*)h;
+    SlDrainTestArg* test = f->arg;
+    if (h->state == 0) {
+        h->state = 1;
+        if (test->cancel_parent_before_wait) {
+            keel_task_cancel_current();
+            CHECK(0, keel_task_is_canceled());
+        }
+        test_store_explicit(&test->parent_ctx, ctx, TEST_RELEASE);
+        keel_coro_frame_hdr_t* child = test->is_supervisor
+            ? keel_sl_vsupervisor_drain_init(ctx, test->handle, &test->result)
+            : keel_sl_vscope_join_init(ctx, test->handle, &test->result);
+        test_semaphore_post(&test->parent_armed);
+        if (child) return KEEL_POLL_TAILCALL;
+    }
+    CHECK(0, test_load_explicit(&test->child_exited, TEST_ACQUIRE));
+    test_store_explicit(&test->parent_done, true, TEST_RELEASE);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_drain_parent_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_drain_parent_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    SlDrainParentFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (SlDrainTestArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sl_drain_parent_resume, sl_drain_parent_destroy,
+                         "sl_drain_parent", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void sl_drain_arg_init(SlDrainTestArg* arg, int64_t handle, bool is_supervisor,
+                              bool cancel_parent_before_wait, int child_return_code) {
+    memset(arg, 0, sizeof(*arg));
+    arg->handle = handle;
+    arg->is_supervisor = is_supervisor;
+    arg->cancel_parent_before_wait = cancel_parent_before_wait;
+    arg->child_return_code = child_return_code;
+    arg->result = -99;
+    test_init(&arg->parent_ctx, NULL);
+    test_init(&arg->child_exited, false);
+    test_init(&arg->parent_done, false);
+    test_semaphore_init(&arg->child_started);
+    test_semaphore_init(&arg->release_child);
+    test_semaphore_init(&arg->parent_armed);
+}
+
+static void sl_drain_arg_destroy(SlDrainTestArg* arg) {
+    test_semaphore_destroy(&arg->parent_armed);
+    test_semaphore_destroy(&arg->release_child);
+    test_semaphore_destroy(&arg->child_started);
+}
+
+static void sl_drain_repoll_while_blocked(SlDrainTestArg* arg, int repolls) {
+    CHECK(0, test_semaphore_wait(&arg->child_started, (uint64_t)after(5 * second)));
+    CHECK(0, test_semaphore_wait(&arg->parent_armed, (uint64_t)after(5 * second)));
+    sleep_ms(10);
+    CHECK(0, !test_load_explicit(&arg->child_exited, TEST_ACQUIRE));
+    CHECK(0, !test_load_explicit(&arg->parent_done, TEST_ACQUIRE));
+    keel_task_ctx_t* parent_ctx = test_load_explicit(&arg->parent_ctx, TEST_ACQUIRE);
+    CHECK(0, parent_ctx != NULL);
+    for (int i = 0; i < repolls; ++i) {
+        keel_sl_park_notify(parent_ctx, 0, 0);
+        sleep_ms(5);
+        CHECK(0, !test_load_explicit(&arg->child_exited, TEST_ACQUIRE));
+        CHECK(0, !test_load_explicit(&arg->parent_done, TEST_ACQUIRE));
+    }
+}
+
+typedef struct {
+    keel_completion_t completion;
+    int32_t status;
+    TEST_ATOMIC(bool) done;
+} SlInterruptibleCancelArg;
+
+typedef struct {
+    keel_coro_frame_hdr_t hdr;
+    SlInterruptibleCancelArg* arg;
+} SlInterruptibleCancelFrame;
+
+static int32_t sl_interruptible_cancel_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    SlInterruptibleCancelFrame* f = (SlInterruptibleCancelFrame*)h;
+    if (h->state == 0) {
+        h->state = 1;
+        keel_task_cancel_current();
+        if (keel_sl_completion_wait_init(ctx, &f->arg->completion, NULL, 0, &f->arg->status))
+            return KEEL_POLL_TAILCALL;
+    }
+    test_store_explicit(&f->arg->done, true, TEST_RELEASE);
+    h->resume_fn = NULL;
+    h->state = 0xFFFFFFFFu;
+    h->flags |= KEEL_CORO_HDR_COMPLETED;
+    return KEEL_POLL_READY;
+}
+
+static int32_t sl_interruptible_cancel_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) {
+    keel_task_frame_free(ctx, h, h->async_hdr.frame_size, h->flags);
+    return KEEL_POLL_READY;
+}
+
+static keel_coro_frame_hdr_t* sl_interruptible_cancel_init(keel_task_ctx_t* ctx, void* raw_arg, void* out) {
+    (void)out;
+    uint32_t flags = 0;
+    SlInterruptibleCancelFrame* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
+    CHECK(0, f != NULL);
+    memset(f, 0, sizeof(*f));
+    f->arg = (SlInterruptibleCancelArg*)raw_arg;
+    keel_coro_frame_link(ctx, &f->hdr, sl_interruptible_cancel_resume, sl_interruptible_cancel_destroy,
+                         "sl_interruptible_cancel", sizeof(*f), flags);
+    return &f->hdr;
+}
+
+static void test_stackless_uninterruptible_drains(void) {
+    WS(0, ws, 2);
+
+    /* 1. TaskScope: parent already canceled, delayed child exit, extra repolls, normal completion (-1). */
+    {
+        keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, sl_sched != NULL);
+        keel_vscope_t* scope = keel_vscope_create_ws(ws, NULL, 0);
+        CHECK(0, scope != NULL);
+        SlDrainTestArg arg;
+        sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, true, 0);
+        CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
+        sl_drain_repoll_while_blocked(&arg, 3);
+        test_semaphore_post(&arg.release_child);
+        CHECK(0, keel_sl_sched_wait_idle(sl_sched, after(5 * second)) == 1);
+        WS_IDLE(0, ws, after(5 * second));
+        CHECK(0, test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        CHECK(0, test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
+        CHECK(0, arg.result == -1);
+        sl_drain_arg_destroy(&arg);
+        keel_vscope_destroy(scope);
+        keel_sl_sched_destroy(sl_sched);
+    }
+
+    /* 2. TaskScope: child error status takes priority over parent cancellation after uninterruptible drain. */
+    {
+        keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, sl_sched != NULL);
+        keel_vscope_t* scope = keel_vscope_create_ws(ws, NULL, 0);
+        CHECK(0, scope != NULL);
+        SlDrainTestArg arg;
+        sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, true, 7);
+        CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
+        sl_drain_repoll_while_blocked(&arg, 3);
+        test_semaphore_post(&arg.release_child);
+        CHECK(0, keel_sl_sched_wait_idle(sl_sched, after(5 * second)) == 1);
+        WS_IDLE(0, ws, after(5 * second));
+        CHECK(0, test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        CHECK(0, test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
+        CHECK(0, arg.result == 7);
+        sl_drain_arg_destroy(&arg);
+        keel_vscope_destroy(scope);
+        keel_sl_sched_destroy(sl_sched);
+    }
+
+    /* 3. TaskScope: pre-drain cancel is NOT overwritten by deadline expiring during drain (-1, not -2). */
+    {
+        keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, sl_sched != NULL);
+        keel_vscope_t* scope = keel_vscope_create_ws(ws, NULL, after(30 * INT64_C(1000000)));
+        CHECK(0, scope != NULL);
+        SlDrainTestArg arg;
+        sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, true, 0);
+        CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
+        sl_drain_repoll_while_blocked(&arg, 2);
+        sleep_ms(35);
+        keel_sl_park_notify(test_load_explicit(&arg.parent_ctx, TEST_ACQUIRE), 0, 0);
+        sleep_ms(5);
+        CHECK(0, !test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
+        test_semaphore_post(&arg.release_child);
+        CHECK(0, keel_sl_sched_wait_idle(sl_sched, after(5 * second)) == 1);
+        WS_IDLE(0, ws, after(5 * second));
+        CHECK(0, test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        CHECK(0, test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
+        CHECK(0, arg.result == -1);
+        sl_drain_arg_destroy(&arg);
+        keel_vscope_destroy(scope);
+        keel_sl_sched_destroy(sl_sched);
+    }
+
+    /* 4. TaskScope: pre-drain timeout is preserved across uninterruptible drain (-2). */
+    {
+        keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, sl_sched != NULL);
+        keel_vscope_t* scope = keel_vscope_create_ws(ws, NULL, after(15 * INT64_C(1000000)));
+        CHECK(0, scope != NULL);
+        SlDrainTestArg arg;
+        sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, false, 0);
+        CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
+        sl_drain_repoll_while_blocked(&arg, 2);
+        sleep_ms(25);
+        keel_sl_park_notify(test_load_explicit(&arg.parent_ctx, TEST_ACQUIRE), 0, 0);
+        sleep_ms(5);
+        CHECK(0, !test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
+        test_semaphore_post(&arg.release_child);
+        CHECK(0, keel_sl_sched_wait_idle(sl_sched, after(5 * second)) == 1);
+        WS_IDLE(0, ws, after(5 * second));
+        CHECK(0, test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        CHECK(0, test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
+        CHECK(0, arg.result == -2);
+        sl_drain_arg_destroy(&arg);
+        keel_vscope_destroy(scope);
+        keel_sl_sched_destroy(sl_sched);
+    }
+
+    /* 5. TaskScope: forced destruction unregisters waiter before freeing frame; child exits after destroy. */
+    {
+        keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, sl_sched != NULL);
+        keel_vscope_t* scope = keel_vscope_create_ws(ws, NULL, 0);
+        CHECK(0, scope != NULL);
+        SlDrainTestArg arg;
+        sl_drain_arg_init(&arg, (int64_t)(uintptr_t)scope, false, true, 0);
+        CHECK(0, keel_vscope_spawn(scope, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
+        sl_drain_repoll_while_blocked(&arg, 2);
+        keel_sl_sched_destroy(sl_sched);
+        CHECK(0, !test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
+        CHECK(0, !test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        test_semaphore_post(&arg.release_child);
+        WS_IDLE(0, ws, after(5 * second));
+        CHECK(0, test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        sl_drain_arg_destroy(&arg);
+        keel_vscope_destroy(scope);
+    }
+
+    /* 6. Supervisor: parent already canceled, delayed child exit, extra repolls, normal completion. */
+    {
+        keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, sl_sched != NULL);
+        keel_vsupervisor_t* supervisor = keel_vsupervisor_create_ws(ws, 0);
+        CHECK(0, supervisor != NULL);
+        SlDrainTestArg arg;
+        sl_drain_arg_init(&arg, (int64_t)(uintptr_t)supervisor, true, true, 0);
+        CHECK(0, keel_vsupervisor_adopt(supervisor, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
+        sl_drain_repoll_while_blocked(&arg, 3);
+        test_semaphore_post(&arg.release_child);
+        CHECK(0, keel_sl_sched_wait_idle(sl_sched, after(5 * second)) == 1);
+        WS_IDLE(0, ws, after(5 * second));
+        CHECK(0, test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        CHECK(0, test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
+        sl_drain_arg_destroy(&arg);
+        keel_vsupervisor_destroy(supervisor);
+        keel_sl_sched_destroy(sl_sched);
+    }
+
+    /* 7. Supervisor: forced destruction unregisters waiter before freeing frame; child exits after destroy. */
+    {
+        keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, sl_sched != NULL);
+        keel_vsupervisor_t* supervisor = keel_vsupervisor_create_ws(ws, 0);
+        CHECK(0, supervisor != NULL);
+        SlDrainTestArg arg;
+        sl_drain_arg_init(&arg, (int64_t)(uintptr_t)supervisor, true, true, 0);
+        CHECK(0, keel_vsupervisor_adopt(supervisor, sl_delayed_drain_child, &arg) == KEEL_SPAWN_OK);
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_drain_parent_init, &arg, NULL) == 0);
+        sl_drain_repoll_while_blocked(&arg, 2);
+        keel_sl_sched_destroy(sl_sched);
+        CHECK(0, !test_load_explicit(&arg.parent_done, TEST_ACQUIRE));
+        CHECK(0, !test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        test_semaphore_post(&arg.release_child);
+        WS_IDLE(0, ws, after(5 * second));
+        CHECK(0, test_load_explicit(&arg.child_exited, TEST_ACQUIRE));
+        sl_drain_arg_destroy(&arg);
+        keel_vsupervisor_destroy(supervisor);
+    }
+
+    /* 8. Ordinary interruptible stackless wait still responds to task cancellation. */
+    {
+        keel_sl_sched_t* sl_sched = keel_sl_sched_create(2, 0);
+        CHECK(0, sl_sched != NULL);
+        SlInterruptibleCancelArg arg;
+        memset(&arg, 0, sizeof(arg));
+        keel_completion_init(&arg.completion);
+        arg.status = -1;
+        test_init(&arg.done, false);
+        CHECK(0, keel_sl_sched_spawn_frame(sl_sched, sl_interruptible_cancel_init, &arg, NULL) == 0);
+        CHECK(0, keel_sl_sched_wait_idle(sl_sched, after(5 * second)) == 1);
+        CHECK(0, test_load_explicit(&arg.done, TEST_ACQUIRE) && arg.status == KEEL_SYNC_WAIT_CANCELED);
+        keel_sl_sched_destroy(sl_sched);
+    }
+
+    keel_ws_sched_destroy(ws);
+}
+
 int main(void) {
     const char* selected = getenv("KOVA_SYNC_TEST");
     if (selected && strcmp(selected, "select_budget") == 0) {
@@ -1869,5 +2200,6 @@ int main(void) {
     test_mpmc_wait_op_arm(); test_mpmc_arm_rendezvous_retire(); test_reserved_select_group(true); test_reserved_select_group(false);
     test_reserved_select_registration_order(); test_buffered_direct_handoff_fifo(); test_select_stress(true); test_wait_gate_contention();
     test_stackless_select_cancel_descriptor_lifetime();
+    test_stackless_uninterruptible_drains();
     return 0;
 }

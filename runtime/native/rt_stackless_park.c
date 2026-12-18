@@ -19,6 +19,7 @@ extern void kova_sl_park_unlink_task(void* task);
 extern void kova_sl_note_suspend(void);
 
 extern int32_t kova_sl_wait_finish_stackless(void* state, void* op, bool timed_out, bool canceled);
+extern int32_t kova_sl_wait_abort_stackless(void* state, void* op);
 extern size_t kova_sl_wait_state_size(void);
 
 extern int32_t kova_sl_arm_comutex(void* mutex, void* cancel, int64_t deadline,
@@ -422,7 +423,7 @@ static void sl_waitop_cancel_hook(void* arg) {
     f->armed = false;
     int32_t outcome = SL_WAIT_CANCELED;
     if (ctx) {
-        outcome = kova_sl_wait_finish_stackless(f->state, &ctx->wait_op, false, true);
+        outcome = kova_sl_wait_abort_stackless(f->state, &ctx->wait_op);
     }
     if (f->kind == SL_WAITOP_SINGLEFLIGHT && f->extra_ptr) {
         void* call_addr = f->extra_ptr;
@@ -479,6 +480,7 @@ static int32_t sl_waitop_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* ctx) 
             f->deadline_ns = next_dl;
             f->armed = true;
             h->state = 1;
+            h->async_hdr.suspend_point = 1;
             return keel_sl_park_commit(ctx, KEEL_SL_PARK_WAIT_OP, f->deadline_ns, sl_waitop_cancel_hook, f);
         }
         outcome = join_code;

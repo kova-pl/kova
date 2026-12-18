@@ -620,6 +620,29 @@ fn vscope_spawn_stackless(scope: i64, init_fn: usize, arg: usize, out: usize) ->
     return status
 }
 
+fn vscope_join_code(group: usize, cancel: usize, expired: bool) -> i32 {
+    let first = read[i32](group + GROUP_FIRST_STATUS)
+    if first != 0 { return first }
+    if read[bool](group + GROUP_HAS_FAILURE) { return 1 }
+    if expired { return JOIN_TIMED_OUT }
+    if read[bool](group + GROUP_CANCELED) || kova_cancel_is_canceled(cancel) { return -1 }
+    return 0
+}
+
+fn vscope_join_arm_drain(group: usize, op: usize, ctx: usize, state: usize,
+                         out_deadline: usize, out_phase: usize, drain_phase: i32) -> i32 {
+    let apply: WaitApply = |arg: usize| { return group_drained(arg) }
+    let register: WaitRegister = |arg: usize| { register_waiter(arg) }
+    initialize_waiter(state, group, group, apply, 0, NO_ARM)
+    let unint = WaitLimits { deadline: 0, deadline_arm: 0, cancel: 0, cancel_arm: 0, task: 0,
+        uninterruptible: true, arms: 0, count: 0 }
+    if out_phase != 0 { write[i32](out_phase, drain_phase) }
+    let drain_st = wait_arm_stackless(state, unint, op, ctx, register, out_deadline)
+    if drain_st == WAIT_PENDING { return WAIT_PENDING }
+    if drain_st != WAIT_READY { unsafe { abort() } }
+    return WAIT_READY
+}
+
 // Returns WAIT_PENDING (0) when parked on op, or WAIT_READY (1) when complete (writing join code to *out_result).
 @export("kova_vscope_join_arm_stackless")
 fn vscope_join_arm_stackless(scope: i64, op: usize, ctx: usize, state: usize,
@@ -646,20 +669,14 @@ fn vscope_join_arm_stackless(scope: i64, op: usize, ctx: usize, state: usize,
         (deadline > 0 && unsafe { keel_monotonic_now_ns() } >= (deadline as u64))
     if st == WAIT_TIMED_OUT || st == WAIT_CANCELED {
         kova_cancel_trigger(cancel, 0)
-        initialize_waiter(state, group, group, apply, 0, NO_ARM)
-        let unint = WaitLimits { deadline: 0, deadline_arm: 0, cancel: 0, cancel_arm: 0, task: 0,
-            uninterruptible: true, arms: 0, count: 0 }
-        if out_phase != 0 { write[i32](out_phase, if expired { 2 } else { 1 }) }
-        let drain_st = wait_arm_stackless(state, unint, op, ctx, register, out_deadline)
-        if drain_st == WAIT_PENDING { return WAIT_PENDING }
+        let drain_phase: i32 = if expired { 2 } else { 1 }
+        if vscope_join_arm_drain(group, op, ctx, state, out_deadline, out_phase, drain_phase) == WAIT_PENDING {
+            return WAIT_PENDING
+        }
+    } else if st != WAIT_READY {
+        unsafe { abort() }
     }
-    let first = read[i32](group + GROUP_FIRST_STATUS)
-    let code: i32 = if first != 0 { first }
-        else if read[bool](group + GROUP_HAS_FAILURE) { 1 }
-        else if expired { JOIN_TIMED_OUT }
-        else if read[bool](group + GROUP_CANCELED) || kova_cancel_is_canceled(cancel) { -1 }
-        else { 0 }
-    if out_result != 0 { write[i32](out_result, code) }
+    if out_result != 0 { write[i32](out_result, vscope_join_code(group, cancel, expired)) }
     return WAIT_READY
 }
 
@@ -668,28 +685,34 @@ fn vscope_join_complete_stackless(scope: i64, status: i32, phase: i32, op: usize
                                   state: usize, out_deadline: usize, out_phase: usize,
                                   out_result: usize) -> i32 {
     let group = builtin.lossy_to[usize](scope)
+    if group == 0 {
+        if out_result != 0 { write[i32](out_result, -1) }
+        return WAIT_READY
+    }
     let cancel = read[usize](group + GROUP_CANCEL)
     let deadline = kova_cancel_deadline(cancel)
-    let expired = phase == 2 || status == WAIT_TIMED_OUT ||
-        (deadline > 0 && unsafe { keel_monotonic_now_ns() } >= (deadline as u64))
-    if phase == 0 && (status == WAIT_TIMED_OUT || status == WAIT_CANCELED) {
-        kova_cancel_trigger(cancel, 0)
-        let apply: WaitApply = |arg: usize| { return group_drained(arg) }
-        let register: WaitRegister = |arg: usize| { register_waiter(arg) }
-        initialize_waiter(state, group, group, apply, 0, NO_ARM)
-        let unint = WaitLimits { deadline: 0, deadline_arm: 0, cancel: 0, cancel_arm: 0, task: 0,
-            uninterruptible: true, arms: 0, count: 0 }
-        if out_phase != 0 { write[i32](out_phase, if expired { 2 } else { 1 }) }
-        let drain_st = wait_arm_stackless(state, unint, op, ctx, register, out_deadline)
-        if drain_st == WAIT_PENDING { return WAIT_PENDING }
+    let expired = if phase == 0 {
+        status == WAIT_TIMED_OUT ||
+            (deadline > 0 && unsafe { keel_monotonic_now_ns() } >= (deadline as u64))
+    } else {
+        phase == 2
     }
-    let first = read[i32](group + GROUP_FIRST_STATUS)
-    let code: i32 = if first != 0 { first }
-        else if read[bool](group + GROUP_HAS_FAILURE) { 1 }
-        else if expired { JOIN_TIMED_OUT }
-        else if read[bool](group + GROUP_CANCELED) || kova_cancel_is_canceled(cancel) { -1 }
-        else { 0 }
-    if out_result != 0 { write[i32](out_result, code) }
+    if phase == 0 {
+        if status == WAIT_TIMED_OUT || status == WAIT_CANCELED {
+            kova_cancel_trigger(cancel, 0)
+            let drain_phase: i32 = if expired { 2 } else { 1 }
+            if vscope_join_arm_drain(group, op, ctx, state, out_deadline, out_phase, drain_phase) == WAIT_PENDING {
+                return WAIT_PENDING
+            }
+        } else if status != WAIT_READY {
+            unsafe { abort() }
+        }
+    } else if status != WAIT_READY {
+        if vscope_join_arm_drain(group, op, ctx, state, out_deadline, out_phase, phase) == WAIT_PENDING {
+            return WAIT_PENDING
+        }
+    }
+    if out_result != 0 { write[i32](out_result, vscope_join_code(group, cancel, expired)) }
     return WAIT_READY
 }
 
