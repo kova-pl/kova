@@ -160,15 +160,25 @@ impl[T] SlotMap[T] {
 
     @no_suspend
     @complexity(steps: "O(1)", max_allocs: 0)
-    fn valid(self, key: SlotKey) -> bool {
-        if key.instance != self.tag || key.index < 0 || key.index >= self.generations.len() {
-            return false
+    fn resolve_dense(self, key: SlotKey) -> i64 {
+        if key.instance != self.tag || key.generation == 0 || key.index < 0 || key.index >= self.generations.len() {
+            return -1
         }
-        if self.occupied.index_get(key.index) == 0 {
-            return false
+        let slot_entry = self.occupied.index_get(key.index)
+        if slot_entry == 0 {
+            return -1
         }
         let raw_gen = self.generations.index_get(key.index)
-        return raw_gen != 0 && raw_gen == key.generation
+        if raw_gen == 0 || raw_gen != key.generation {
+            return -1
+        }
+        return slot_entry - 1
+    }
+
+    @no_suspend
+    @complexity(steps: "O(1)", max_allocs: 0)
+    fn valid(self, key: SlotKey) -> bool {
+        return self.resolve_dense(key) >= 0
     }
 
     // Generation zero marks a permanently retired slot. Never wrap a
@@ -270,16 +280,18 @@ impl[T] SlotMap[T] {
     @no_suspend
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn get_mut(mut self, key: SlotKey) -> Option[[]mut T] {
-        if !self.valid(key) { return None }
-        return self.values.get_mut(self.occupied.index_get(key.index) - 1)
+        let dense = self.resolve_dense(key)
+        if dense < 0 { return None }
+        return self.values.get_mut(dense)
     }
 
     @no_suspend
     pub fn get(self, key: SlotKey) -> Option[[]T] {
-        if !self.valid(key) {
+        let dense = self.resolve_dense(key)
+        if dense < 0 {
             return None
         }
-        return self.values.get(self.occupied.index_get(key.index) - 1)
+        return self.values.get(dense)
     }
 
     /// COL-00 / COL-14 `replace`: replaces the value of a live handle while preserving
@@ -288,29 +300,32 @@ impl[T] SlotMap[T] {
     @no_suspend
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn replace(mut self, key: SlotKey, move value: T) -> Result[T, ReplaceRejected[T]] {
-        if !self.valid(key) {
+        let dense = self.resolve_dense(key)
+        if dense < 0 {
             return Err(ReplaceRejected[T] {
                 kind: CollectionErrorKind.InvalidHandle,
                 value: move value,
             })
         }
-        return self.values.replace(self.occupied.index_get(key.index) - 1, move value)
+        return self.values.replace(dense, move value)
     }
 
     pub fn set(mut self, key: SlotKey, move value: T) -> bool {
-        if !self.valid(key) {
+        let dense = self.resolve_dense(key)
+        if dense < 0 {
             return false
         }
-        return self.values.set(self.occupied.index_get(key.index) - 1, move value)
+        return self.values.set(dense, move value)
     }
 
     @no_suspend
     pub fn remove(mut self, key: SlotKey) -> Option[T] {
-        if !self.valid(key) {
+        let dense = self.resolve_dense(key)
+        if dense < 0 {
             return None
         }
         self.free.reserve(1)
-        return self.remove_live(key.index)
+        return self.remove_live(key.index, dense)
     }
 
     pub fn take(mut self, key: SlotKey) -> Option[T] { return self.remove(key) }
@@ -318,8 +333,7 @@ impl[T] SlotMap[T] {
     pub fn swap_remove(mut self, key: SlotKey) -> Option[T] { return self.remove(key) }
 
     @no_suspend
-    fn remove_live(mut self, index: i64) -> Option[T] {
-        let dense = self.occupied.index_get(index) - 1
+    fn remove_live(mut self, index: i64, dense: i64) -> Option[T] {
         let _ = self.owners.swap_remove(dense)
         if dense < self.owners.len() { self.occupied.index_set(self.owners.index_get(dense), dense + 1) }
         let _ = self.occupied.set(index, 0)
@@ -331,21 +345,23 @@ impl[T] SlotMap[T] {
 
     @no_suspend
     pub fn get_observed(self, key: SlotKey, observer: CollectionObserver) -> Option[[]T] {
-        if !self.valid(key) {
+        let dense = self.resolve_dense(key)
+        if dense < 0 {
             observer.reject(CollectionResourceOp.StaleHandleRejected)
             return None
         }
-        return self.values.get(self.occupied.index_get(key.index) - 1)
+        return self.values.get(dense)
     }
 
     @no_suspend
     pub fn remove_observed(mut self, key: SlotKey, observer: CollectionObserver) -> Result[Option[T], CollectionErrorKind] {
-        if !self.valid(key) {
+        let dense = self.resolve_dense(key)
+        if dense < 0 {
             observer.reject(CollectionResourceOp.StaleHandleRejected)
             return Ok(None)
         }
         self.free.reserve_total_observed(self.free.len() + 1, observer)?
-        return Ok(self.remove_live(key.index))
+        return Ok(self.remove_live(key.index, dense))
     }
 
     @no_suspend
@@ -398,7 +414,8 @@ impl[T] SlotMap[T] {
 
     fn cleanup_entries(self, cleanup: fn(T) -> void) -> void {
         for index in 0..self.generations.len() {
-            if self.occupied.index_get(index) != 0 { cleanup(self.values.index_get(self.occupied.index_get(index) - 1)) }
+            let slot_entry = self.occupied.index_get(index)
+            if slot_entry != 0 { cleanup(self.values.index_get(slot_entry - 1)) }
         }
     }
 
