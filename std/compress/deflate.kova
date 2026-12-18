@@ -378,7 +378,7 @@ pub fn deflate_decompress_stream_at(
     return Ok(final_byte)
 }
 
-pub fn deflate_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
+fn deflate_decompress_pure_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(64)?
     let end_pos = deflate_decompress_stream_at(mut out, input, 0, input.len(), 32768, limits) catch err {
         out.drop()
@@ -389,6 +389,19 @@ pub fn deflate_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result
         return Err(CompressErr.Malformed)
     }
     return Ok(out)
+}
+
+pub fn deflate_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
+    limits.check_window(ByteSize.b(32768))?
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
+        let mut out = buf_new_cap(64)?
+        native_decompress_into(COMPRESS_CODEC_DEFLATE, mut out, input, 0, input.len(), limits) catch err {
+            out.drop()
+            return Err(err)
+        }
+        return Ok(out)
+    }
+    return deflate_decompress_pure_bytes(input, limits)
 }
 
 // ============================================================================
@@ -484,7 +497,7 @@ fn deflate_hash3(input: []u8, pos: i64) -> i64 {
     return u32_to_i64(h) & 16383
 }
 
-pub fn deflate_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+fn deflate_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
@@ -564,6 +577,16 @@ pub fn deflate_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) 
     writer = writer.emit_fixed_symbol(mut out, 256)?
     let _flushed = writer.align_flush(mut out)?
     return Ok(void)
+}
+
+pub fn deflate_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    if (unsafe(ffi) { keel_rt_compress_caps() } & COMPRESS_CAP_ZLIB) != 0 {
+        return native_compress_into(COMPRESS_CODEC_DEFLATE, mut out, input, start, end, 0)
+    }
+    return deflate_compress_pure_into(mut out, input, start, end)
 }
 
 pub fn deflate_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {

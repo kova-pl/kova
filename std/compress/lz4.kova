@@ -450,7 +450,7 @@ fn lz4_bd_max_bytes(bd_code: i64) -> i64 {
     }
 }
 
-pub fn lz4_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+fn lz4_compress_pure_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
     if start < 0 || end < start || end > input.len() {
         return Err(CompressErr.Malformed)
     }
@@ -495,6 +495,16 @@ pub fn lz4_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> R
     return Ok(void)
 }
 
+pub fn lz4_compress_into(mut out: Bytes, input: []u8, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    if (native_compress_caps() & COMPRESS_CAP_LZ4) != 0 {
+        return native_compress_into(COMPRESS_CODEC_LZ4, mut out, input, start, end, 0)
+    }
+    return lz4_compress_pure_into(mut out, input, start, end)
+}
+
 pub fn lz4_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
     let mut out = buf_new_cap(input.len() / 2 + 32)?
     lz4_compress_into(mut out, input, 0, input.len()) catch err {
@@ -504,7 +514,7 @@ pub fn lz4_compress_bytes(input: []u8) -> Result[Bytes, CompressErr] {
     return Ok(out)
 }
 
-pub fn lz4_decompress_into(
+fn lz4_decompress_pure_into(
     mut out: Bytes,
     input: []u8,
     start: i64,
@@ -627,6 +637,56 @@ pub fn lz4_decompress_into(
         }
     }
     return Ok(void)
+}
+
+pub fn lz4_decompress_into(
+    mut out: Bytes,
+    input: []u8,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end <= start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    // Pre-validate first LZ4 frame header for window & dictionary limits before native decode.
+    if end - start >= 7 {
+        let mut probe = Lz4Cursor.open(input, start, end)
+        let magic = probe.uint(4)?
+        if magic == LZ4_FRAME_MAGIC {
+            let flg = u64_to_i64(probe.uint(1)?)
+            let bd = u64_to_i64(probe.uint(1)?)
+            if (flg >> 6) != 1 || (flg & 2) != 0 || (bd & 0x8f) != 0 {
+                return Err(CompressErr.Malformed)
+            }
+            let block_indep = (flg & 32) != 0
+            let has_content_size = (flg & 8) != 0
+            let has_dict_id = (flg & 1) != 0
+            let block_max = lz4_bd_max_bytes((bd >> 4) & 7)
+            if block_max < 0 {
+                return Err(CompressErr.Malformed)
+            }
+            let needed_window = if block_indep { 65536 } else { block_max }
+            let window = if needed_window < 65536 { 65536 } else { needed_window }
+            limits.check_window(ByteSize.b(builtin.lossy_to[u64](window)))?
+            if has_content_size {
+                let cs_u64 = probe.uint(8)?
+                if limits.max_output_bytes >= 0 && cs_u64 > to_u64(limits.max_output_bytes) {
+                    return Err(CompressErr.QuotaExceeded)
+                }
+            }
+            if has_dict_id {
+                let dict_id = probe.uint(4)?
+                if dict_id != 0 {
+                    return Err(CompressErr.Unsupported)
+                }
+            }
+        }
+    }
+    if (native_compress_caps() & COMPRESS_CAP_LZ4) != 0 {
+        return native_decompress_into(COMPRESS_CODEC_LZ4, mut out, input, start, end, limits)
+    }
+    return lz4_decompress_pure_into(mut out, input, start, end, limits)
 }
 
 pub fn lz4_decompress_bytes(input: []u8, limits: DecompressLimits) -> Result[Bytes, CompressErr] {
