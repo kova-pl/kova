@@ -1,0 +1,315 @@
+//! Unit tests for `CbpirCursor.type_layout` on `CBPIR_TY_ARRAY`:
+//! zero-length arrays (`CBPIR_NONE` and explicit zero ConstId), normal lengths,
+//! invalid/out-of-range ConstIds, negative lengths, i64 layout overflow bounds,
+//! and nested arrays.
+
+package compiler_opt_direct_cbpir_array_layout_tests
+
+import stage1.direct_common.direct_cbpir.{CbpirCursor, DirectTypeLayout}
+import stage1.direct_common.direct_types.{DirectAbi, DirectError}
+import stage1.pir.cbpir_format.{
+    CBPIR_CONST_INT, CBPIR_NONE, CBPIR_TY_ARRAY, CBPIR_TY_I128, CBPIR_TY_I32, CBPIR_TY_I64,
+    CBPIR_TY_STRUCT, CBPIR_TY_U8, CBPIR_TY_VOID, CbpirField, CbpirInternPool, CbpirType,
+}
+import std.fmt.{fmt_i64}
+
+fn prim_type(kind: u8) -> CbpirType {
+    return CbpirType {
+        kind: kind, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn array_type(elem_tid: u32, len_cid: u32) -> CbpirType {
+    return CbpirType {
+        kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0, align: 0, name_sym: CBPIR_NONE,
+        pkg_fp_sym: CBPIR_NONE, first: elem_tid, second: len_cid,
+        extra_start: 0, extra_len: 0,
+    }
+}
+
+fn expect_invalid_cbpir(res: Result[DirectTypeLayout, DirectError], ctx: String) -> Result[void, String] {
+    match res {
+        Ok(l) => {
+            return Err(ctx + ": expected InvalidCbpir, got Ok(size=" + fmt_i64(l.size) + ", align=" + fmt_i64(l.align) + ")")
+        },
+        Err(e) => {
+            match e {
+                DirectError.InvalidCbpir(_) => { return Ok(void) },
+                _ => { return Err(ctx + ": expected InvalidCbpir, got " + e.message()) },
+            }
+        },
+    }
+}
+
+@test("zero-length arrays via CBPIR_NONE and explicit zero ConstId preserve element alignment")
+fn test_zero_length_arrays_preserve_alignment() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID))?
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let t_i128 = pool.intern_type("i128", prim_type(CBPIR_TY_I128))?
+    let c_zero = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)?
+
+    let a_none_i64 = pool.intern_type("arr_none_i64", array_type(t_i64, CBPIR_NONE))?
+    let a_none_i128 = pool.intern_type("arr_none_i128", array_type(t_i128, CBPIR_NONE))?
+    let a_none_void = pool.intern_type("arr_none_void", array_type(t_void, CBPIR_NONE))?
+    let a_zero_i64 = pool.intern_type("arr_zero_i64", array_type(t_i64, c_zero))?
+    let a_zero_i128 = pool.intern_type("arr_zero_i128", array_type(t_i128, c_zero))?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    let l_none_i64 = cur.type_layout(a_none_i64) catch err { return Err(err.message()) }
+    assert_eq(l_none_i64.size, 0)
+    assert_eq(l_none_i64.align, 8)
+
+    let l_none_i128 = cur.type_layout(a_none_i128) catch err { return Err(err.message()) }
+    assert_eq(l_none_i128.size, 0)
+    assert_eq(l_none_i128.align, 16)
+
+    let l_none_void = cur.type_layout(a_none_void) catch err { return Err(err.message()) }
+    assert_eq(l_none_void.size, 0)
+    assert_eq(l_none_void.align, 1)
+
+    let l_zero_i64 = cur.type_layout(a_zero_i64) catch err { return Err(err.message()) }
+    assert_eq(l_zero_i64.size, 0)
+    assert_eq(l_zero_i64.align, 8)
+
+    let l_zero_i128 = cur.type_layout_for_abi(a_zero_i128, DirectAbi.SysVAmd64) catch err { return Err(err.message()) }
+    assert_eq(l_zero_i128.size, 0)
+    assert_eq(l_zero_i128.align, 16)
+
+    let l_win_i64 = cur.type_layout_for_abi(a_none_i64, DirectAbi.Win64) catch err { return Err(err.message()) }
+    assert_eq(l_win_i64.size, 0)
+    assert_eq(l_win_i64.align, 8)
+    return Ok(void)
+}
+
+@test("normal-length primitive, void, and padded-struct arrays compute exact stride * count")
+fn test_normal_array_layouts() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_void = pool.intern_type("void", prim_type(CBPIR_TY_VOID))?
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8))?
+    let t_i32 = pool.intern_type("i32", prim_type(CBPIR_TY_I32))?
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let t_i128 = pool.intern_type("i128", prim_type(CBPIR_TY_I128))?
+
+    // struct Pair { a: i64, b: u8 } -> size 16, align 8
+    let s_pair = pool.intern_sym("Pair")?
+    let s_a = pool.intern_sym("a")?
+    let s_b = pool.intern_sym("b")?
+    let f_start = builtin.truncate[u32](pool.fields.len())
+    pool.fields.push(CbpirField { name_sym: s_a, type_id: t_i64, align: 0, flags: 0 })
+    pool.fields.push(CbpirField { name_sym: s_b, type_id: t_u8, align: 0, flags: 0 })
+    let t_pair = pool.intern_type("Pair", CbpirType {
+        kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0, align: 0, name_sym: s_pair,
+        pkg_fp_sym: CBPIR_NONE, first: CBPIR_NONE, second: CBPIR_NONE,
+        extra_start: f_start, extra_len: 2,
+    })?
+
+    let c2 = pool.intern_const_scalar(2, CBPIR_CONST_INT, t_i64)?
+    let c3 = pool.intern_const_scalar(3, CBPIR_CONST_INT, t_i64)?
+    let c4 = pool.intern_const_scalar(4, CBPIR_CONST_INT, t_i64)?
+    let c5 = pool.intern_const_scalar(5, CBPIR_CONST_INT, t_i64)?
+
+    let a_u8_5 = pool.intern_type("[5]u8", array_type(t_u8, c5))?
+    let a_i32_4 = pool.intern_type("[4]i32", array_type(t_i32, c4))?
+    let a_i64_3 = pool.intern_type("[3]i64", array_type(t_i64, c3))?
+    let a_i128_2 = pool.intern_type("[2]i128", array_type(t_i128, c2))?
+    let a_pair_3 = pool.intern_type("[3]Pair", array_type(t_pair, c3))?
+    let a_void_4 = pool.intern_type("[4]void", array_type(t_void, c4))?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    let l_u8 = cur.type_layout(a_u8_5) catch err { return Err(err.message()) }
+    assert_eq(l_u8.size, 5)
+    assert_eq(l_u8.align, 1)
+
+    let l_i32 = cur.type_layout(a_i32_4) catch err { return Err(err.message()) }
+    assert_eq(l_i32.size, 16)
+    assert_eq(l_i32.align, 4)
+
+    let l_i64 = cur.type_layout(a_i64_3) catch err { return Err(err.message()) }
+    assert_eq(l_i64.size, 24)
+    assert_eq(l_i64.align, 8)
+
+    let l_i128 = cur.type_layout(a_i128_2) catch err { return Err(err.message()) }
+    assert_eq(l_i128.size, 32)
+    assert_eq(l_i128.align, 16)
+
+    let l_pair = cur.type_layout(a_pair_3) catch err { return Err(err.message()) }
+    assert_eq(l_pair.size, 48)
+    assert_eq(l_pair.align, 8)
+
+    let l_void = cur.type_layout(a_void_4) catch err { return Err(err.message()) }
+    assert_eq(l_void.size, 4)
+    assert_eq(l_void.align, 1)
+    return Ok(void)
+}
+
+@test("invalid out-of-range ConstIds and negative lengths return InvalidCbpir")
+fn test_invalid_const_id_and_negative_length() -> Result[void, String] {
+    // Empty const table: ConstId 0 and 1 must be rejected rather than treated as inline lengths.
+    let pool_empty = CbpirInternPool.create()?
+    defer pool_empty.destroy()
+    let t_i64_e = pool_empty.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let a_bad_0 = pool_empty.intern_type("bad_0", array_type(t_i64_e, 0))?
+    let a_bad_1 = pool_empty.intern_type("bad_1", array_type(t_i64_e, 1))?
+    let blob_empty = pool_empty.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob_empty.drop()
+    let cur_empty = CbpirCursor.open_bytes(blob_empty) catch err { return Err(err.message()) }
+
+    expect_invalid_cbpir(cur_empty.type_layout(a_bad_0), "const_id=0 with empty consts")?
+    expect_invalid_cbpir(cur_empty.type_layout(a_bad_1), "const_id=1 with empty consts")?
+
+    // Non-empty const table: out-of-range ConstId and negative lengths must return InvalidCbpir.
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let _c_ok = pool.intern_const_scalar(4, CBPIR_CONST_INT, t_i64)?
+    let c_neg1 = pool.intern_const_scalar(0xffffffffffffffff, CBPIR_CONST_INT, t_i64)?
+    let c_min = pool.intern_const_scalar(0x8000000000000000, CBPIR_CONST_INT, t_i64)?
+
+    let a_oob_exact = pool.intern_type("oob_exact", array_type(t_i64, 3))?
+    let a_oob_large = pool.intern_type("oob_large", array_type(t_i64, 999))?
+    let a_oob_near_none = pool.intern_type("oob_near_none", array_type(t_i64, 0xfffffffe))?
+    let a_neg1 = pool.intern_type("neg1", array_type(t_i64, c_neg1))?
+    let a_min = pool.intern_type("i64_min", array_type(t_i64, c_min))?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    expect_invalid_cbpir(cur.type_layout(a_oob_exact), "const_id == const_count")?
+    expect_invalid_cbpir(cur.type_layout(a_oob_large), "const_id == 999")?
+    expect_invalid_cbpir(cur.type_layout(a_oob_near_none), "const_id == 0xfffffffe")?
+    expect_invalid_cbpir(cur.type_layout(a_neg1), "negative length -1")?
+    expect_invalid_cbpir(cur.type_layout(a_min), "u64 high-bit length (i64 min)")?
+    return Ok(void)
+}
+
+@test("huge array lengths respect exact i64 upper bounds and reject overflow without trapping")
+fn test_huge_lengths_and_overflow_bounds() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8))?
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let t_i128 = pool.intern_type("i128", prim_type(CBPIR_TY_I128))?
+
+    let c_i64_max = pool.intern_const_scalar(9223372036854775807, CBPIR_CONST_INT, t_i64)?
+    let c_max_div8 = pool.intern_const_scalar(1152921504606846975, CBPIR_CONST_INT, t_i64)?
+    let c_over_div8 = pool.intern_const_scalar(1152921504606846976, CBPIR_CONST_INT, t_i64)?
+    let c_max_div16 = pool.intern_const_scalar(576460752303423487, CBPIR_CONST_INT, t_i64)?
+    let c_over_div16 = pool.intern_const_scalar(576460752303423488, CBPIR_CONST_INT, t_i64)?
+
+    let a_u8_max = pool.intern_type("[I64_MAX]u8", array_type(t_u8, c_i64_max))?
+    let a_i64_max_ok = pool.intern_type("[I64_MAX/8]i64", array_type(t_i64, c_max_div8))?
+    let a_i64_over = pool.intern_type("[I64_MAX/8+1]i64", array_type(t_i64, c_over_div8))?
+    let a_i64_huge = pool.intern_type("[I64_MAX]i64", array_type(t_i64, c_i64_max))?
+    let a_i128_max_ok = pool.intern_type("[I64_MAX/16]i128", array_type(t_i128, c_max_div16))?
+    let a_i128_over = pool.intern_type("[I64_MAX/16+1]i128", array_type(t_i128, c_over_div16))?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    let l_u8_max = cur.type_layout(a_u8_max) catch err { return Err(err.message()) }
+    assert_eq(l_u8_max.size, 9223372036854775807)
+    assert_eq(l_u8_max.align, 1)
+
+    let l_i64_ok = cur.type_layout(a_i64_max_ok) catch err { return Err(err.message()) }
+    assert_eq(l_i64_ok.size, 9223372036854775800)
+    assert_eq(l_i64_ok.align, 8)
+
+    let l_i128_ok = cur.type_layout(a_i128_max_ok) catch err { return Err(err.message()) }
+    assert_eq(l_i128_ok.size, 9223372036854775792)
+    assert_eq(l_i128_ok.align, 16)
+
+    expect_invalid_cbpir(cur.type_layout(a_i64_over), "[I64_MAX/8+1]i64 overflow")?
+    expect_invalid_cbpir(cur.type_layout(a_i64_huge), "[I64_MAX]i64 overflow")?
+    expect_invalid_cbpir(cur.type_layout(a_i128_over), "[I64_MAX/16+1]i128 overflow")?
+    return Ok(void)
+}
+
+@test("nested arrays propagate alignment, handle zero-stride inner arrays, and catch outer overflow")
+fn test_nested_array_layouts_and_overflow() -> Result[void, String] {
+    let pool = CbpirInternPool.create()?
+    defer pool.destroy()
+
+    let t_u8 = pool.intern_type("u8", prim_type(CBPIR_TY_U8))?
+    let t_i32 = pool.intern_type("i32", prim_type(CBPIR_TY_I32))?
+    let t_i64 = pool.intern_type("i64", prim_type(CBPIR_TY_I64))?
+    let t_i128 = pool.intern_type("i128", prim_type(CBPIR_TY_I128))?
+
+    let c0 = pool.intern_const_scalar(0, CBPIR_CONST_INT, t_i64)?
+    let c1 = pool.intern_const_scalar(1, CBPIR_CONST_INT, t_i64)?
+    let c2 = pool.intern_const_scalar(2, CBPIR_CONST_INT, t_i64)?
+    let c3 = pool.intern_const_scalar(3, CBPIR_CONST_INT, t_i64)?
+    let c4 = pool.intern_const_scalar(4, CBPIR_CONST_INT, t_i64)?
+    let c5 = pool.intern_const_scalar(5, CBPIR_CONST_INT, t_i64)?
+    let c_i64_max = pool.intern_const_scalar(9223372036854775807, CBPIR_CONST_INT, t_i64)?
+    let c_max_div8 = pool.intern_const_scalar(1152921504606846975, CBPIR_CONST_INT, t_i64)?
+
+    // [3][4]i32 -> size 48, align 4
+    let inner_i32_4 = pool.intern_type("[4]i32", array_type(t_i32, c4))?
+    let nested_3_4 = pool.intern_type("[3][4]i32", array_type(inner_i32_4, c3))?
+
+    // [5][0]i64 (both CBPIR_NONE and explicit zero) -> size 0, align 8
+    let inner_none_i64 = pool.intern_type("[none]i64", array_type(t_i64, CBPIR_NONE))?
+    let outer_5_none_i64 = pool.intern_type("[5][none]i64", array_type(inner_none_i64, c5))?
+    let inner_zero_i128 = pool.intern_type("[0]i128", array_type(t_i128, c0))?
+    let outer_max_zero_i128 = pool.intern_type("[I64_MAX][0]i128", array_type(inner_zero_i128, c_i64_max))?
+
+    // [0][4]i32 -> size 0, align 4
+    let outer_0_4 = pool.intern_type("[0][4]i32", array_type(inner_i32_4, CBPIR_NONE))?
+
+    // Near-max inner array: [1][I64_MAX/8]i64 and [0][I64_MAX/8]i64 succeed; [2][I64_MAX/8]i64 overflows.
+    let inner_max_i64 = pool.intern_type("[I64_MAX/8]i64", array_type(t_i64, c_max_div8))?
+    let outer_1_max_i64 = pool.intern_type("[1][I64_MAX/8]i64", array_type(inner_max_i64, c1))?
+    let outer_0_max_i64 = pool.intern_type("[0][I64_MAX/8]i64", array_type(inner_max_i64, c0))?
+    let outer_2_max_i64 = pool.intern_type("[2][I64_MAX/8]i64", array_type(inner_max_i64, c2))?
+
+    let inner_max_u8 = pool.intern_type("[I64_MAX]u8", array_type(t_u8, c_i64_max))?
+    let outer_2_max_u8 = pool.intern_type("[2][I64_MAX]u8", array_type(inner_max_u8, c2))?
+
+    let blob = pool.serialize(0, CBPIR_NONE, CBPIR_NONE, false)?
+    defer blob.drop()
+    let cur = CbpirCursor.open_bytes(blob) catch err { return Err(err.message()) }
+
+    let l_3_4 = cur.type_layout(nested_3_4) catch err { return Err(err.message()) }
+    assert_eq(l_3_4.size, 48)
+    assert_eq(l_3_4.align, 4)
+
+    let l_5_none = cur.type_layout(outer_5_none_i64) catch err { return Err(err.message()) }
+    assert_eq(l_5_none.size, 0)
+    assert_eq(l_5_none.align, 8)
+
+    let l_max_zero = cur.type_layout(outer_max_zero_i128) catch err { return Err(err.message()) }
+    assert_eq(l_max_zero.size, 0)
+    assert_eq(l_max_zero.align, 16)
+
+    let l_0_4 = cur.type_layout(outer_0_4) catch err { return Err(err.message()) }
+    assert_eq(l_0_4.size, 0)
+    assert_eq(l_0_4.align, 4)
+
+    let l_1_max = cur.type_layout(outer_1_max_i64) catch err { return Err(err.message()) }
+    assert_eq(l_1_max.size, 9223372036854775800)
+    assert_eq(l_1_max.align, 8)
+
+    let l_0_max = cur.type_layout(outer_0_max_i64) catch err { return Err(err.message()) }
+    assert_eq(l_0_max.size, 0)
+    assert_eq(l_0_max.align, 8)
+
+    expect_invalid_cbpir(cur.type_layout(outer_2_max_i64), "[2][I64_MAX/8]i64 overflow")?
+    expect_invalid_cbpir(cur.type_layout(outer_2_max_u8), "[2][I64_MAX]u8 overflow")?
+    return Ok(void)
+}
