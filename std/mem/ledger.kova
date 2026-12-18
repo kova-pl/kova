@@ -1,0 +1,1151 @@
+//! Hierarchical, cache-line isolated memory accounting ledger (`MemLedger`),
+//! adaptive per-worker wholesale reservation ticket (`LedgerQuota`), `@cold`
+//! non-suspending reclaim hooks (`SyncReclaimFn`), and colorless batch-boundary
+//! spill checkpoints.
+//!
+//! Control-block layout (128 bytes across two 64-byte hardware cache lines):
+//! - Cache Line 0 (`0..63`, read-mostly configuration & lifecycle):
+//!   `+0` raw backing pointer, `+8` retained parent control block,
+//!   `+16` soft watermark, `+24` hard limit, `+32` base quantum,
+//!   `+40` atomic hook-box list head (`0` when unset), `+48` active hook state,
+//!   `+56` atomic control-block reference count.
+//! - Cache Line 1 (`64..127`, hot atomic accounting counters):
+//!   `+64` live `used_bytes`, `+72` monotonic `peak_bytes`,
+//!   `+80` `reclaim_calls`, `+88` `reclaimed_bytes`,
+//!   `+96` `hard_rejects`, `+104` `soft_hits`,
+//!   `+112` atomic reentrancy guard (`reclaiming_gate`), `+120` padding.
+
+package std.mem
+
+import core.atomic.{atomic_cmpxchg_u64_raw, atomic_fetch_add_u64, atomic_load_u64, atomic_store_u64}
+import std.bytes.bytesize.{ByteSize}
+import std.mem.{__alloc_state, __free_sized}
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_mem_ledger_current() -> usize
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_mem_ledger_swap(next: usize) -> usize
+
+type LedgerRefHook = extern "C" fn(usize)
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_mem_ledger_register_lifecycle(retain_fn: LedgerRefHook, release_fn: LedgerRefHook)
+
+pub const LEDGER_DEFAULT_QUANTUM_BYTES: i64 = 2097152
+pub const LEDGER_SOFT_QUANTUM_BYTES: i64 = 65536
+
+const LEDGER_CTRL_BYTES: i64 = 128
+const LEDGER_CTRL_ALIGN: i64 = 64
+const LEDGER_ALLOC_BYTES: i64 = 192
+const LEDGER_MAX_I64: i64 = 9223372036854775807
+const LEDGER_U64_DEC_ONE: u64 = 18446744073709551615
+
+// Cache Line 0: read-mostly limits, hierarchy pointer, hook head, refcount.
+const OFF_RAW: i64 = 0
+const OFF_PARENT: i64 = 8
+const OFF_SOFT: i64 = 16
+const OFF_HARD: i64 = 24
+const OFF_QUANTUM: i64 = 32
+const OFF_HOOK_HEAD: i64 = 40
+const OFF_HOOK_ACTIVE: i64 = 48
+const OFF_REFS: i64 = 56
+
+// Cache Line 1: hot atomic counters isolated from read-mostly fields.
+const OFF_USED: i64 = 64
+const OFF_PEAK: i64 = 72
+const OFF_RECLAIM_CALLS: i64 = 80
+const OFF_RECLAIMED_BYTES: i64 = 88
+const OFF_HARD_REJECTS: i64 = 96
+const OFF_SOFT_HITS: i64 = 104
+const OFF_RECLAIMING: i64 = 112
+const OFF_PAD: i64 = 120
+
+pub enum PressureLevel {
+    Normal,
+    SoftLimitReached,
+    HardLimitExceeded,
+}
+
+pub enum LedgerErr {
+    HardLimitExceeded,
+    InvalidLimit,
+    OutOfMemory,
+}
+
+/// Synchronous, non-suspending cold-path memory reclamation hook:
+/// `fn(ctx: i64, needed_bytes: i64) -> reclaimed_bytes: i64`.
+/// Invoked only when an allocation collides with `hard_limit`. Implementations
+/// must drop/evict clean memory (such as unpinned `PagePool` frames or retired
+/// `EpochDomain` nodes) so `uncharge` lowers `used_bytes`, and must never suspend.
+pub type SyncReclaimFn = @no_suspend fn(i64, i64) -> i64
+
+struct LedgerHookBox {
+    prev: i64,
+    ctx: i64,
+    hook: SyncReclaimFn,
+}
+
+pub struct LedgerStats {
+    pub used_bytes: i64,
+    pub peak_bytes: i64,
+    pub soft_limit_bytes: i64,
+    pub hard_limit_bytes: i64,
+    pub quantum_bytes: i64,
+    pub reclaim_calls: u64,
+    pub reclaimed_bytes: u64,
+    pub hard_rejects: u64,
+    pub soft_hits: u64,
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_slot(ctrl: i64, offset: i64) -> usize {
+    return builtin.lossy_to[usize](ctrl + offset)
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_i64(ctrl: i64, offset: i64) -> i64 {
+    return unsafe { ptr_load[i64](ctrl + offset, 0) }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_store_i64(ctrl: i64, offset: i64, value: i64) -> void {
+    unsafe { ptr_store[i64](ctrl + offset, 0, value) }
+}
+
+fn ledger_byte_limit(size: ByteSize) -> i64 {
+    if size.as_bytes() > 9223372036854775807 {
+        return LEDGER_MAX_I64
+    }
+    return builtin.lossy_to[i64](size.as_bytes())
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ledger_default_soft(hard: i64) -> i64 {
+    let q = hard / 5
+    let r = hard % 5
+    let soft = q * 4 + (r * 4) / 5
+    return if soft > 0 { soft } else { hard }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn ledger_clamp_quantum(hard: i64, requested: i64) -> i64 {
+    let mut q = requested
+    if q <= 0 {
+        q = 1
+    }
+    let quarter = hard / 4
+    if quarter > 0 && q > quarter {
+        q = quarter
+    }
+    if q > hard {
+        q = hard
+    }
+    return if q > 0 { q } else { 1 }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn pressure_rank(level: PressureLevel) -> i32 {
+    return match level {
+        .Normal => 0,
+        .SoftLimitReached => 1,
+        .HardLimitExceeded => 2,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn max_pressure(a: PressureLevel, b: PressureLevel) -> PressureLevel {
+    return if pressure_rank(a) >= pressure_rank(b) { a } else { b }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_two_comp_neg(bytes: i64) -> u64 {
+    if bytes <= 0 {
+        return 0
+    }
+    let pos = builtin.lossy_to[u64](bytes)
+    return (LEDGER_U64_DEC_ONE - pos) + 1
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+pub fn __ledger_raw_retain_addr(ctrl: i64) -> i64 {
+    if ctrl != 0 {
+        let _ = atomic_fetch_add_u64(ledger_slot(ctrl, OFF_REFS), 1)
+    }
+    return ctrl
+}
+
+@internal
+@inline(always)
+@no_alloc
+@no_suspend
+pub fn __current_ledger_retain() -> i64 {
+    let cur = builtin.lossy_to[i64](unsafe { keel_mem_ledger_current() })
+    return __ledger_raw_retain_addr(cur)
+}
+
+@internal
+@inline(always)
+@no_alloc
+@no_suspend
+pub fn __current_ledger_peek() -> i64 {
+    return builtin.lossy_to[i64](unsafe { keel_mem_ledger_current() })
+}
+
+@no_suspend
+fn ledger_free_hooks(head: i64) -> void {
+    let mut node = head
+    while node != 0 {
+        let record = unsafe { ptr_load[LedgerHookBox](node, 0) }
+        let prev = record.prev
+        __free_sized(node, sizeof[LedgerHookBox]())
+        node = prev
+    }
+}
+
+@internal
+@no_suspend
+pub fn __ledger_raw_release(ctrl: i64) -> void {
+    let mut cur = ctrl
+    while cur != 0 {
+        let prev_refs = atomic_fetch_add_u64(ledger_slot(cur, OFF_REFS), LEDGER_U64_DEC_ONE)
+        if prev_refs != 1 {
+            return
+        }
+        let parent = ledger_i64(cur, OFF_PARENT)
+        let hooks = builtin.lossy_to[i64](atomic_load_u64(ledger_slot(cur, OFF_HOOK_HEAD), .Acquire))
+        let raw = ledger_i64(cur, OFF_RAW)
+        ledger_free_hooks(hooks)
+        __free_sized(raw, LEDGER_ALLOC_BYTES)
+        cur = parent
+    }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_node_used(ctrl: i64) -> i64 {
+    return builtin.lossy_to[i64](atomic_load_u64(ledger_slot(ctrl, OFF_USED), .Relaxed))
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_node_pressure(ctrl: i64) -> PressureLevel {
+    let used = ledger_node_used(ctrl)
+    let hard = ledger_i64(ctrl, OFF_HARD)
+    if used >= hard {
+        return PressureLevel.HardLimitExceeded
+    }
+    let soft = ledger_i64(ctrl, OFF_SOFT)
+    if used >= soft {
+        return PressureLevel.SoftLimitReached
+    }
+    return PressureLevel.Normal
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_tree_pressure(ctrl: i64) -> PressureLevel {
+    let mut cur = ctrl
+    let mut worst = PressureLevel.Normal
+    while cur != 0 {
+        worst = max_pressure(worst, ledger_node_pressure(cur))
+        if match worst { .HardLimitExceeded => true, _ => false } {
+            return worst
+        }
+        cur = ledger_i64(cur, OFF_PARENT)
+    }
+    return worst
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_update_peak_and_soft(ctrl: i64, observed_used: i64) -> void {
+    let peak_addr = ledger_slot(ctrl, OFF_PEAK)
+    let target = builtin.lossy_to[u64](observed_used)
+    let mut peak = atomic_load_u64(peak_addr, .Relaxed)
+    while target > peak {
+        if atomic_cmpxchg_u64_raw(peak_addr, peak, target, 0) {
+            break
+        }
+        peak = atomic_load_u64(peak_addr, .Relaxed)
+    }
+    if observed_used > ledger_i64(ctrl, OFF_SOFT) {
+        let _ = atomic_fetch_add_u64(ledger_slot(ctrl, OFF_SOFT_HITS), 1)
+    }
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_node_try_add(ctrl: i64, bytes: i64) -> i64 {
+    let hard = ledger_i64(ctrl, OFF_HARD)
+    let used_addr = ledger_slot(ctrl, OFF_USED)
+    while true {
+        let cur_u64 = atomic_load_u64(used_addr, .Relaxed)
+        let cur = builtin.lossy_to[i64](cur_u64)
+        let Some(next) = cur.checked_add(bytes) else {
+            return -1
+        }
+        if next > hard {
+            return -1
+        }
+        if atomic_cmpxchg_u64_raw(used_addr, cur_u64, builtin.lossy_to[u64](next), 0) {
+            return next
+        }
+    }
+    return -1
+}
+
+@inline(always)
+@no_alloc
+@no_suspend
+fn ledger_node_sub(ctrl: i64, bytes: i64) -> void {
+    let used_addr = ledger_slot(ctrl, OFF_USED)
+    let _ = atomic_fetch_add_u64(used_addr, ledger_two_comp_neg(bytes))
+}
+
+// Fast lock-free upward charge. Returns 0 when every node up to the root
+// admits `bytes`, or the address of the rejecting ancestor after rolling back
+// all lower nodes without touching their `peak_bytes` or `soft_hits`.
+@no_alloc
+@no_suspend
+fn ledger_tree_charge_fast(ctrl: i64, bytes: i64) -> i64 {
+    if ctrl == 0 {
+        return 0
+    }
+    let next_used = ledger_node_try_add(ctrl, bytes)
+    if next_used < 0 {
+        return ctrl
+    }
+    let parent = ledger_i64(ctrl, OFF_PARENT)
+    if parent != 0 {
+        let failed = ledger_tree_charge_fast(parent, bytes)
+        if failed != 0 {
+            ledger_node_sub(ctrl, bytes)
+            return failed
+        }
+    }
+    ledger_update_peak_and_soft(ctrl, next_used)
+    return 0
+}
+
+// Wait for a callback using the previous context to leave the gate.
+@no_alloc
+@no_suspend
+fn ledger_drain_reclaim_gate(ctrl: i64) -> void {
+    let gate = ledger_slot(ctrl, OFF_RECLAIMING)
+    while !atomic_cmpxchg_u64_raw(gate, 0, 1, 0) {}
+    atomic_store_u64(gate, 0, .Release)
+}
+
+@cold
+@inline(never)
+@no_suspend
+fn ledger_invoke_node_hook(ctrl: i64, needed: i64) -> bool {
+    let active = ledger_slot(ctrl, OFF_HOOK_ACTIVE)
+    if atomic_load_u64(active, .Acquire) == 0 {
+        return false
+    }
+    let gate = ledger_slot(ctrl, OFF_RECLAIMING)
+    if !atomic_cmpxchg_u64_raw(gate, 0, 1, 0) {
+        return false
+    }
+    // A clear or replacement may have drained the gate since our fast check.
+    let active_box = builtin.lossy_to[i64](atomic_load_u64(active, .Acquire))
+    if active_box == 0 {
+        atomic_store_u64(gate, 0, .Release)
+        return false
+    }
+    let before = ledger_node_used(ctrl)
+    let record = unsafe { ptr_load[LedgerHookBox](active_box, 0) }
+    let cb = record.hook
+    let reported = cb(record.ctx, needed)
+    atomic_store_u64(gate, 0, .Release)
+
+    let _ = atomic_fetch_add_u64(ledger_slot(ctrl, OFF_RECLAIM_CALLS), 1)
+    let after = ledger_node_used(ctrl)
+    let mut delta: i64 = if before > after { before - after } else { 0 }
+    if reported > delta {
+        delta = reported
+    }
+    if delta > 0 {
+        let _ = atomic_fetch_add_u64(ledger_slot(ctrl, OFF_RECLAIMED_BYTES), builtin.lossy_to[u64](delta))
+    }
+    return after < before || reported > 0
+}
+
+@cold
+@inline(never)
+@no_suspend
+fn ledger_tree_charge_slow(leaf: i64, first_failed: i64, bytes: i64) -> bool {
+    let used = ledger_node_used(first_failed)
+    let hard = ledger_i64(first_failed, OFF_HARD)
+    let overflow = used.checked_add(bytes) ?? LEDGER_MAX_I64
+    let needed = if overflow > hard { overflow - hard } else { bytes }
+
+    let mut progress = ledger_invoke_node_hook(first_failed, needed)
+    if !progress && leaf != first_failed {
+        let mut cur = leaf
+        while cur != 0 && cur != first_failed {
+            if ledger_invoke_node_hook(cur, needed) {
+                progress = true
+                break
+            }
+            cur = ledger_i64(cur, OFF_PARENT)
+        }
+    }
+    if progress {
+        let retry_failed = ledger_tree_charge_fast(leaf, bytes)
+        if retry_failed == 0 {
+            return true
+        }
+        let _ = atomic_fetch_add_u64(ledger_slot(retry_failed, OFF_HARD_REJECTS), 1)
+        return false
+    }
+    let _ = atomic_fetch_add_u64(ledger_slot(first_failed, OFF_HARD_REJECTS), 1)
+    return false
+}
+
+@internal
+@inline(always)
+@no_suspend
+pub fn __ledger_raw_try_charge(ctrl: i64, bytes: i64) -> bool {
+    if ctrl == 0 || bytes <= 0 {
+        return true
+    }
+    let failed = ledger_tree_charge_fast(ctrl, bytes)
+    if failed == 0 {
+        return true
+    }
+    return ledger_tree_charge_slow(ctrl, failed, bytes)
+}
+
+// Zero-header ledger-backed block allocation.
+// Returns Err(true) on ledger HardLimitExceeded, Err(false) on host OOM.
+@internal
+@inline(always)
+@no_suspend
+pub fn __try_alloc_ledger_sized(ctrl: i64, bytes: i64) -> Result[i64, bool] {
+    if ctrl != 0 {
+        if !__ledger_raw_try_charge(ctrl, bytes) {
+            return Err(true)
+        }
+    }
+    let raw = __alloc_state(bytes)
+    if raw == 0 {
+        if ctrl != 0 {
+            __ledger_raw_uncharge(ctrl, bytes)
+        }
+        return Err(false)
+    }
+    return Ok(raw)
+}
+
+@internal
+@inline(always)
+@no_suspend
+pub fn __free_ledger_sized(ctrl: i64, address: i64, bytes: i64) -> void {
+    if address != 0 {
+        __free_sized(address, bytes)
+        if ctrl != 0 && bytes > 0 {
+            __ledger_raw_uncharge(ctrl, bytes)
+        }
+    }
+}
+
+@internal
+@inline(always)
+@no_alloc
+@no_suspend
+pub fn __ledger_raw_uncharge(ctrl: i64, bytes: i64) -> void {
+    if ctrl == 0 || bytes <= 0 {
+        return
+    }
+    let neg = ledger_two_comp_neg(bytes)
+    let mut cur = ctrl
+    while cur != 0 {
+        let _ = atomic_fetch_add_u64(ledger_slot(cur, OFF_USED), neg)
+        cur = ledger_i64(cur, OFF_PARENT)
+    }
+}
+
+@no_alloc
+@no_suspend
+fn ledger_register_runtime_hooks() -> void {
+    let retain_cb: LedgerRefHook = |addr: usize| {
+        let _ = __ledger_raw_retain_addr(builtin.lossy_to[i64](addr))
+    }
+    let release_cb: LedgerRefHook = |addr: usize| {
+        __ledger_raw_release(builtin.lossy_to[i64](addr))
+    }
+    unsafe { keel_mem_ledger_register_lifecycle(retain_cb, release_cb) }
+}
+
+@no_suspend
+fn ledger_alloc_ctrl(parent_ctrl: i64, soft: i64, hard: i64, quantum: i64) -> Result[i64, LedgerErr] {
+    if hard <= 0 || soft <= 0 || soft > hard || quantum <= 0 {
+        return Err(LedgerErr.InvalidLimit)
+    }
+    ledger_register_runtime_hooks()
+    let raw = __alloc_state(LEDGER_ALLOC_BYTES)
+    if raw == 0 {
+        return Err(LedgerErr.OutOfMemory)
+    }
+    let ctrl = (raw + (LEDGER_CTRL_ALIGN - 1)) & (0 - LEDGER_CTRL_ALIGN)
+    let retained_parent = __ledger_raw_retain_addr(parent_ctrl)
+    ledger_store_i64(ctrl, OFF_RAW, raw)
+    ledger_store_i64(ctrl, OFF_PARENT, retained_parent)
+    ledger_store_i64(ctrl, OFF_SOFT, soft)
+    ledger_store_i64(ctrl, OFF_HARD, hard)
+    ledger_store_i64(ctrl, OFF_QUANTUM, ledger_clamp_quantum(hard, quantum))
+    atomic_store_u64(ledger_slot(ctrl, OFF_HOOK_HEAD), 0, .Relaxed)
+    atomic_store_u64(ledger_slot(ctrl, OFF_HOOK_ACTIVE), 0, .Relaxed)
+    atomic_store_u64(ledger_slot(ctrl, OFF_REFS), 1, .Relaxed)
+
+    atomic_store_u64(ledger_slot(ctrl, OFF_USED), 0, .Relaxed)
+    atomic_store_u64(ledger_slot(ctrl, OFF_PEAK), 0, .Relaxed)
+    atomic_store_u64(ledger_slot(ctrl, OFF_RECLAIM_CALLS), 0, .Relaxed)
+    atomic_store_u64(ledger_slot(ctrl, OFF_RECLAIMED_BYTES), 0, .Relaxed)
+    atomic_store_u64(ledger_slot(ctrl, OFF_HARD_REJECTS), 0, .Relaxed)
+    atomic_store_u64(ledger_slot(ctrl, OFF_SOFT_HITS), 0, .Relaxed)
+    atomic_store_u64(ledger_slot(ctrl, OFF_RECLAIMING), 0, .Relaxed)
+    ledger_store_i64(ctrl, OFF_PAD, 0)
+    return Ok(ctrl)
+}
+
+/// Non-owning scoped view of a live `MemLedger` passed to `with_scope` and `check_or_spill_with`.
+@derive(BitwiseCopy)
+pub struct LedgerRef {
+    ctrl: i64,
+}
+
+impl LedgerRef {
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn used_bytes(self) -> i64 {
+        return ledger_node_used(self.ctrl)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn peak_bytes(self) -> i64 {
+        return builtin.lossy_to[i64](atomic_load_u64(ledger_slot(self.ctrl, OFF_PEAK), .Relaxed))
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn pressure(self) -> PressureLevel {
+        return ledger_tree_pressure(self.ctrl)
+    }
+
+    @inline(always)
+    @no_suspend
+    pub fn try_charge(self, bytes: i64) -> Result[PressureLevel, LedgerErr] {
+        if bytes < 0 {
+            return Err(LedgerErr.InvalidLimit)
+        }
+        if bytes == 0 {
+            return Ok(self.pressure())
+        }
+        if !__ledger_raw_try_charge(self.ctrl, bytes) {
+            return Err(LedgerErr.HardLimitExceeded)
+        }
+        return Ok(self.pressure())
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn uncharge(self, bytes: i64) -> void {
+        __ledger_raw_uncharge(self.ctrl, bytes)
+    }
+}
+
+/// Hierarchical, 64-byte cache-line isolated memory quota ledger.
+@unique
+pub struct MemLedger {
+    pub name: String,
+    ctrl: i64,
+}
+
+impl MemLedger {
+    /// Create a root `MemLedger` with default 80% soft watermark and 2 MiB base quantum.
+    pub fn root(name: String, hard_limit: ByteSize) -> Result[MemLedger, LedgerErr] {
+        let hard = ledger_byte_limit(hard_limit)
+        if hard <= 0 {
+            return Err(LedgerErr.InvalidLimit)
+        }
+        let soft = ledger_default_soft(hard)
+        let ctrl = ledger_alloc_ctrl(0, soft, hard, LEDGER_DEFAULT_QUANTUM_BYTES)?
+        return Ok(MemLedger { name: name, ctrl: ctrl })
+    }
+
+    /// Create a root `MemLedger` with explicit soft watermark and hard limit.
+    pub fn root_with_soft(name: String, soft_limit: ByteSize, hard_limit: ByteSize) -> Result[MemLedger, LedgerErr] {
+        let soft = ledger_byte_limit(soft_limit)
+        let hard = ledger_byte_limit(hard_limit)
+        let ctrl = ledger_alloc_ctrl(0, soft, hard, LEDGER_DEFAULT_QUANTUM_BYTES)?
+        return Ok(MemLedger { name: name, ctrl: ctrl })
+    }
+
+    /// Create a root `MemLedger` with explicit soft limit, hard limit, and wholesale quantum.
+    pub fn with_quantum(
+        name: String,
+        soft_limit: ByteSize,
+        hard_limit: ByteSize,
+        quantum: ByteSize,
+    ) -> Result[MemLedger, LedgerErr] {
+        let soft = ledger_byte_limit(soft_limit)
+        let hard = ledger_byte_limit(hard_limit)
+        let q = ledger_byte_limit(quantum)
+        let ctrl = ledger_alloc_ctrl(0, soft, hard, q)?
+        return Ok(MemLedger { name: name, ctrl: ctrl })
+    }
+
+    /// Derive a child `MemLedger` (e.g., `Tenant -> Query -> Operator`) with default 80% soft watermark.
+    /// Every charge on the child cascades atomically through all ancestors.
+    pub fn child(self, name: String, hard_limit: ByteSize) -> Result[MemLedger, LedgerErr] {
+        let hard = ledger_byte_limit(hard_limit)
+        if hard <= 0 {
+            return Err(LedgerErr.InvalidLimit)
+        }
+        let soft = ledger_default_soft(hard)
+        let ctrl = ledger_alloc_ctrl(self.ctrl, soft, hard, LEDGER_DEFAULT_QUANTUM_BYTES)?
+        return Ok(MemLedger { name: name, ctrl: ctrl })
+    }
+
+    /// Derive a child `MemLedger` with explicit soft watermark and hard limit.
+    pub fn child_with_soft(
+        self,
+        name: String,
+        soft_limit: ByteSize,
+        hard_limit: ByteSize,
+    ) -> Result[MemLedger, LedgerErr] {
+        let soft = ledger_byte_limit(soft_limit)
+        let hard = ledger_byte_limit(hard_limit)
+        let ctrl = ledger_alloc_ctrl(self.ctrl, soft, hard, LEDGER_DEFAULT_QUANTUM_BYTES)?
+        return Ok(MemLedger { name: name, ctrl: ctrl })
+    }
+
+    /// Derive a child `MemLedger` with explicit soft limit, hard limit, and wholesale quantum.
+    pub fn child_with_quantum(
+        self,
+        name: String,
+        soft_limit: ByteSize,
+        hard_limit: ByteSize,
+        quantum: ByteSize,
+    ) -> Result[MemLedger, LedgerErr] {
+        let soft = ledger_byte_limit(soft_limit)
+        let hard = ledger_byte_limit(hard_limit)
+        let q = ledger_byte_limit(quantum)
+        let ctrl = ledger_alloc_ctrl(self.ctrl, soft, hard, q)?
+        return Ok(MemLedger { name: name, ctrl: ctrl })
+    }
+
+    /// Clone an owning handle to the same underlying `MemLedger` node.
+    @inline(always)
+    @no_suspend
+    pub fn retain(self) -> MemLedger {
+        let _ = __ledger_raw_retain_addr(self.ctrl)
+        return MemLedger { name: self.name, ctrl: self.ctrl }
+    }
+
+    @internal
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn __retain_ctrl(self) -> i64 {
+        return __ledger_raw_retain_addr(self.ctrl)
+    }
+
+    /// Register or replace the synchronous `@no_suspend` cold-path reclaim callback.
+    /// On success the previous context can be dropped. Never call this from a
+    /// SyncReclaimFn on this node because replacement waits for it to finish.
+    @no_suspend
+    pub fn set_reclaim_hook(self, ctx: i64, hook: SyncReclaimFn) -> Result[void, LedgerErr] {
+        let box_addr = __alloc_state(sizeof[LedgerHookBox]())
+        if box_addr == 0 {
+            return Err(LedgerErr.OutOfMemory)
+        }
+        let head_slot = ledger_slot(self.ctrl, OFF_HOOK_HEAD)
+        while true {
+            let cur_head = atomic_load_u64(head_slot, .Acquire)
+            unsafe {
+                ptr_store[LedgerHookBox](box_addr, 0, LedgerHookBox {
+                    prev: builtin.lossy_to[i64](cur_head),
+                    ctx: ctx,
+                    hook: hook,
+                })
+            }
+            if atomic_cmpxchg_u64_raw(head_slot, cur_head, builtin.lossy_to[u64](box_addr), 0) {
+                break
+            }
+        }
+        let active = ledger_slot(self.ctrl, OFF_HOOK_ACTIVE)
+        while true {
+            let previous = atomic_load_u64(active, .Acquire)
+            if atomic_cmpxchg_u64_raw(active, previous, builtin.lossy_to[u64](box_addr), 0) {
+                if previous != 0 {
+                    ledger_drain_reclaim_gate(self.ctrl)
+                }
+                break
+            }
+        }
+        return Ok(void)
+    }
+
+    /// Disable the callback and wait until its context can be dropped.
+    /// Never call this from a SyncReclaimFn on this node as it would wait for itself.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn clear_reclaim_hook(self) -> void {
+        atomic_store_u64(ledger_slot(self.ctrl, OFF_HOOK_ACTIVE), 0, .Release)
+        ledger_drain_reclaim_gate(self.ctrl)
+    }
+
+    /// Charge `bytes` against this ledger and all ancestors, invoking cold-path
+    /// `SyncReclaimFn` hooks if `hard_limit` is reached.
+    @inline(always)
+    @no_suspend
+    pub fn try_charge(self, bytes: i64) -> Result[PressureLevel, LedgerErr] {
+        if bytes < 0 {
+            return Err(LedgerErr.InvalidLimit)
+        }
+        if bytes == 0 {
+            return Ok(self.pressure())
+        }
+        if !__ledger_raw_try_charge(self.ctrl, bytes) {
+            return Err(LedgerErr.HardLimitExceeded)
+        }
+        return Ok(self.pressure())
+    }
+
+    /// Uncharge `bytes` from this ledger and all ancestors in wait-free O(depth).
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn uncharge(self, bytes: i64) -> void {
+        __ledger_raw_uncharge(self.ctrl, bytes)
+    }
+
+    /// Effective memory pressure across this ledger and all ancestors (single pass of Relaxed loads).
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn pressure(self) -> PressureLevel {
+        return ledger_tree_pressure(self.ctrl)
+    }
+
+    /// Local memory pressure of this ledger node alone (ignoring ancestors).
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn local_pressure(self) -> PressureLevel {
+        return ledger_node_pressure(self.ctrl)
+    }
+
+    /// Fast batch-boundary check (`true` when this ledger or any ancestor is at or above `soft_limit`).
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn should_spill(self) -> bool {
+        return match self.pressure() {
+            .Normal => false,
+            _ => true,
+        }
+    }
+
+    /// Operator batch-boundary spill checkpoint: returns `Ok(0)` in one branch when
+    /// pressure is `Normal`, or invokes `spill_fn(level)` (sync or suspending `@io`
+    /// via `@effects_of`) when `SoftLimitReached` or `HardLimitExceeded`.
+    @inline(always)
+    @effects_of(spill_fn)
+    pub fn check_or_spill[E](self, spill_fn: fn(PressureLevel) -> Result[i64, E]) -> Result[i64, E] {
+        let level = self.pressure()
+        return match level {
+            .Normal => Ok(0),
+            _ => spill_fn(level),
+        }
+    }
+
+    /// Operator batch-boundary spill checkpoint passing a borrowed `MemLedger` handle
+    /// alongside `PressureLevel` so `spill_fn` need not capture `@unique` `self`.
+    @inline(always)
+    @effects_of(spill_fn)
+    pub fn check_or_spill_with[E](self, spill_fn: fn(LedgerRef, PressureLevel) -> Result[i64, E]) -> Result[i64, E] {
+        let level = self.pressure()
+        return match level {
+            .Normal => Ok(0),
+            _ => spill_fn(LedgerRef { ctrl: self.ctrl }, level),
+        }
+    }
+
+    /// Create a worker-local wholesale `LedgerQuota` ticket using this ledger's base quantum.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn quota(self) -> LedgerQuota {
+        let q = ledger_i64(self.ctrl, OFF_QUANTUM)
+        return LedgerQuota {
+            ctrl: __ledger_raw_retain_addr(self.ctrl),
+            reserved: 0,
+            used: 0,
+            last_pressure: PressureLevel.Normal,
+            base_quantum: q,
+        }
+    }
+
+    /// Create a worker-local wholesale `LedgerQuota` ticket with a custom base quantum.
+    pub fn quota_with_quantum(self, quantum: ByteSize) -> Result[LedgerQuota, LedgerErr] {
+        let raw_q = ledger_byte_limit(quantum)
+        if raw_q <= 0 {
+            return Err(LedgerErr.InvalidLimit)
+        }
+        let hard = ledger_i64(self.ctrl, OFF_HARD)
+        return Ok(LedgerQuota {
+            ctrl: __ledger_raw_retain_addr(self.ctrl),
+            reserved: 0,
+            used: 0,
+            last_pressure: PressureLevel.Normal,
+            base_quantum: ledger_clamp_quantum(hard, raw_q),
+        })
+    }
+
+    /// Mount this `MemLedger` into the zero-allocation task context frame for the
+    /// dynamic extent of `body` (inherited across stackless suspensions and structured
+    /// `TaskScope` children; cleared on detached tasks). Standard managers (`ScopeArena`,
+    /// `PinnedBuffer`, `ObjectPool`, `PagePool`) constructed inside `body` bind to it automatically.
+    @effects_of(body)
+    pub fn scope[R](self, body: fn() -> R) -> R {
+        let prev = unsafe { keel_mem_ledger_swap(builtin.lossy_to[usize](self.ctrl)) }
+        defer {
+            let _ = unsafe { keel_mem_ledger_swap(prev) }
+        }
+        return body()
+    }
+
+    /// Mount this `MemLedger` into the task context frame and lend `self` to `body`.
+    @effects_of(body)
+    pub fn with_scope[R](self, body: fn(LedgerRef) -> R) -> R {
+        let prev = unsafe { keel_mem_ledger_swap(builtin.lossy_to[usize](self.ctrl)) }
+        defer {
+            let _ = unsafe { keel_mem_ledger_swap(prev) }
+        }
+        return body(LedgerRef { ctrl: self.ctrl })
+    }
+
+    /// Whether the current task execution has an active `MemLedger.scope` binding.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn has_current() -> bool {
+        return unsafe { keel_mem_ledger_current() } != 0
+    }
+
+    /// Effective `PressureLevel` of the currently mounted task `MemLedger` (`Normal` if none).
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn current_pressure() -> PressureLevel {
+        let cur = builtin.lossy_to[i64](unsafe { keel_mem_ledger_current() })
+        if cur == 0 {
+            return PressureLevel.Normal
+        }
+        return ledger_tree_pressure(cur)
+    }
+
+    /// Current `used_bytes` of the mounted task `MemLedger`, or `None` when unbound.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn current_used_bytes() -> Option[i64] {
+        let cur = builtin.lossy_to[i64](unsafe { keel_mem_ledger_current() })
+        if cur == 0 {
+            return None
+        }
+        return Some(ledger_node_used(cur))
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn used_bytes(self) -> i64 {
+        return ledger_node_used(self.ctrl)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn peak_bytes(self) -> i64 {
+        return builtin.lossy_to[i64](atomic_load_u64(ledger_slot(self.ctrl, OFF_PEAK), .Relaxed))
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn soft_limit_bytes(self) -> i64 {
+        return ledger_i64(self.ctrl, OFF_SOFT)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn hard_limit_bytes(self) -> i64 {
+        return ledger_i64(self.ctrl, OFF_HARD)
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn quantum_bytes(self) -> i64 {
+        return ledger_i64(self.ctrl, OFF_QUANTUM)
+    }
+
+    /// Verify 64-byte hardware cache-line alignment of both control lines.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn is_cache_line_aligned(self) -> bool {
+        return (self.ctrl & 63) == 0 && ((self.ctrl + OFF_USED) & 63) == 0
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn stats(self) -> LedgerStats {
+        return LedgerStats {
+            used_bytes: self.used_bytes(),
+            peak_bytes: self.peak_bytes(),
+            soft_limit_bytes: self.soft_limit_bytes(),
+            hard_limit_bytes: self.hard_limit_bytes(),
+            quantum_bytes: self.quantum_bytes(),
+            reclaim_calls: atomic_load_u64(ledger_slot(self.ctrl, OFF_RECLAIM_CALLS), .Acquire),
+            reclaimed_bytes: atomic_load_u64(ledger_slot(self.ctrl, OFF_RECLAIMED_BYTES), .Acquire),
+            hard_rejects: atomic_load_u64(ledger_slot(self.ctrl, OFF_HARD_REJECTS), .Acquire),
+            soft_hits: atomic_load_u64(ledger_slot(self.ctrl, OFF_SOFT_HITS), .Acquire),
+        }
+    }
+}
+
+impl Drop for MemLedger {
+    fn drop(move self) -> void {
+        let MemLedger { name: move _name, ctrl: ctrl } = move self
+        __ledger_raw_release(ctrl)
+    }
+}
+
+/// Worker-local adaptive wholesale reservation ticket backed by a `MemLedger`.
+///
+/// Drop returns both used bytes and unused slack, including on early error returns.
+/// Call `transfer_out` before handing a charge to an owner that outlives the quota.
+///
+/// Sub-allocations within `reserved - used` execute in ~1 ns with zero atomic
+/// instructions. When `MemLedger` enters `SoftLimitReached`, wholesale refills
+/// shrink automatically from `base_quantum` (default 2 MiB) down to 64 KiB (with
+/// exact-byte fallback near `hard_limit`) so concurrent workers never hoard slack.
+@unique
+pub struct LedgerQuota {
+    ctrl: i64,
+    reserved: i64,
+    used: i64,
+    last_pressure: PressureLevel,
+    base_quantum: i64,
+}
+
+@cold
+@inline(never)
+@no_suspend
+fn quota_refill_slow(
+    ctrl: i64,
+    cur_reserved: i64,
+    cur_used: i64,
+    base_quantum: i64,
+    bytes: i64,
+) -> Result[i64, LedgerErr] {
+    let slack = cur_reserved - cur_used
+    let deficit = bytes - slack
+    let pressure = ledger_tree_pressure(ctrl)
+    let step = match pressure {
+        .Normal => base_quantum,
+        _ => if base_quantum < LEDGER_SOFT_QUANTUM_BYTES { base_quantum } else { LEDGER_SOFT_QUANTUM_BYTES },
+    }
+    let batch = if deficit > step { deficit } else { step }
+    if __ledger_raw_try_charge(ctrl, batch) {
+        return Ok(batch)
+    }
+    if batch > deficit && __ledger_raw_try_charge(ctrl, deficit) {
+        return Ok(deficit)
+    }
+    return Err(LedgerErr.HardLimitExceeded)
+}
+
+impl LedgerQuota {
+    /// Read live pressure across the ledger tree without changing the cached value.
+    @no_alloc
+    @no_suspend
+    pub fn pressure(self) -> PressureLevel {
+        return ledger_tree_pressure(self.ctrl)
+    }
+
+    /// Return the last refill or release snapshot, initially Normal.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn cached_pressure(self) -> PressureLevel {
+        return self.last_pressure
+    }
+
+    /// Local acquisitions (including zero bytes) return cached pressure without atomics.
+    @inline(always)
+    @no_suspend
+    pub fn try_acquire(mut self, bytes: i64) -> Result[PressureLevel, LedgerErr] {
+        if bytes < 0 {
+            return Err(LedgerErr.InvalidLimit)
+        }
+        if bytes <= self.reserved - self.used {
+            self.used += bytes
+            return Ok(self.last_pressure)
+        }
+        let added = quota_refill_slow(self.ctrl, self.reserved, self.used, self.base_quantum, bytes)?
+        self.reserved += added
+        self.used += bytes
+        self.last_pressure = ledger_tree_pressure(self.ctrl)
+        return Ok(self.last_pressure)
+    }
+
+    /// Hand off used bytes without changing ledger usage. The new owner must
+    /// retain the backing ledger and call `uncharge(bytes)` when finished.
+    @no_alloc
+    @no_suspend
+    pub fn transfer_out(mut self, bytes: i64) -> Result[i64, LedgerErr] {
+        if bytes < 0 || bytes > self.used {
+            return Err(LedgerErr.InvalidLimit)
+        }
+        self.used -= bytes
+        self.reserved -= bytes
+        return Ok(bytes)
+    }
+
+    /// Release `bytes` back to the local ticket, automatically returning excess
+    /// idle slack (`>= 2 * base_quantum`) to the shared ledger tree.
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn release(mut self, bytes: i64) -> void {
+        if bytes <= 0 {
+            return
+        }
+        let actual = if bytes <= self.used { bytes } else { self.used }
+        self.used -= actual
+        let slack = self.reserved - self.used
+        let threshold = self.base_quantum.checked_mul(2) ?? LEDGER_MAX_I64
+        if slack >= threshold {
+            let give_back = slack - self.base_quantum
+            if give_back > 0 {
+                self.reserved -= give_back
+                __ledger_raw_uncharge(self.ctrl, give_back)
+                self.last_pressure = ledger_tree_pressure(self.ctrl)
+            }
+        }
+    }
+
+    /// Immediately return all unconsumed wholesale slack (`reserved - used`) to the ledger tree.
+    @no_alloc
+    @no_suspend
+    pub fn flush_unused(mut self) -> i64 {
+        let slack = self.reserved - self.used
+        if slack > 0 {
+            self.reserved = self.used
+            __ledger_raw_uncharge(self.ctrl, slack)
+        }
+        self.last_pressure = ledger_tree_pressure(self.ctrl)
+        return slack
+    }
+
+    /// Uncharge the entire local reservation (`used + slack`) and reset this ticket to zero.
+    @no_alloc
+    @no_suspend
+    pub fn release_all(mut self) -> i64 {
+        let total = self.reserved
+        if total > 0 {
+            self.reserved = 0
+            self.used = 0
+            __ledger_raw_uncharge(self.ctrl, total)
+        }
+        self.last_pressure = ledger_tree_pressure(self.ctrl)
+        return total
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn reserved_bytes(self) -> i64 {
+        return self.reserved
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn used_bytes(self) -> i64 {
+        return self.used
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn slack_bytes(self) -> i64 {
+        return self.reserved - self.used
+    }
+
+    @inline(always)
+    @no_alloc
+    @no_suspend
+    pub fn base_quantum_bytes(self) -> i64 {
+        return self.base_quantum
+    }
+}
+
+/// Return the entire remaining reservation. Transferred charges belong to the recipient.
+impl Drop for LedgerQuota {
+    fn drop(move self) -> void {
+        let LedgerQuota {
+            ctrl: ctrl,
+            reserved: reserved,
+            used: _used,
+            last_pressure: _pressure,
+            base_quantum: _q,
+        } = move self
+        if reserved > 0 {
+            __ledger_raw_uncharge(ctrl, reserved)
+        }
+        __ledger_raw_release(ctrl)
+    }
+}

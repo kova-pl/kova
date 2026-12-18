@@ -178,6 +178,7 @@ typedef struct keel_context_frame {
     keel_chunk_mgr_t* mem_mgr;
     struct keel_cancel_state* cancel_state;
     uint64_t deadline_ns;
+    uintptr_t mem_ledger;
 } keel_context_frame_t;
 
 /* The old push ABI has no caller-provided storage. Reserve its original

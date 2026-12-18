@@ -899,6 +899,49 @@ void* keel_mem_current(void) {
     return keel_carrier_is_coroutine() ? virtual_root_arena() : thread_root_arena();
 }
 
+#if INTPTR_MAX == INT64_MAX
+_Static_assert(offsetof(keel_context_frame_t, mem_ledger) == 40,
+               "64-bit keel_context_frame_t.mem_ledger offset must match FRAME_LEDGER");
+#endif
+
+static _Atomic uintptr_t g_mem_ledger_retain_fn;
+static _Atomic uintptr_t g_mem_ledger_release_fn;
+
+uintptr_t keel_mem_ledger_current(void) {
+    const keel_context_frame_t* frame = keel_current_frame();
+    return frame ? frame->mem_ledger : 0;
+}
+
+uintptr_t keel_mem_ledger_swap(uintptr_t next) {
+    keel_context_frame_t* frame = keel_current_frame();
+    if (!frame) return 0;
+    uintptr_t prev = frame->mem_ledger;
+    frame->mem_ledger = next;
+    return prev;
+}
+
+void keel_mem_ledger_register_lifecycle(keel_mem_ledger_ref_fn_t retain_fn,
+                                        keel_mem_ledger_ref_fn_t release_fn) {
+    atomic_store_explicit(&g_mem_ledger_retain_fn, (uintptr_t)retain_fn, memory_order_release);
+    atomic_store_explicit(&g_mem_ledger_release_fn, (uintptr_t)release_fn, memory_order_release);
+}
+
+uintptr_t keel_mem_ledger_retain_current(void) {
+    uintptr_t cur = keel_mem_ledger_current();
+    if (!cur) return 0;
+    keel_mem_ledger_ref_fn_t fn =
+        (keel_mem_ledger_ref_fn_t)atomic_load_explicit(&g_mem_ledger_retain_fn, memory_order_acquire);
+    if (fn) fn(cur);
+    return cur;
+}
+
+void keel_mem_ledger_release(uintptr_t ledger) {
+    if (!ledger) return;
+    keel_mem_ledger_ref_fn_t fn =
+        (keel_mem_ledger_ref_fn_t)atomic_load_explicit(&g_mem_ledger_release_fn, memory_order_acquire);
+    if (fn) fn(ledger);
+}
+
 void keel_mem_push(void* mgr) {
     keel_scope_stacks_t* scopes = current_scopes();
     if (scopes->mem_depth == KEEL_SCOPE_MEM_MAX) keel_trap("context.mem stack overflow");

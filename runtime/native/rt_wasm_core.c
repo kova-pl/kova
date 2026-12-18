@@ -448,6 +448,28 @@ KEEL_WASM_ABI void keel_mem_pop(void) {
 
 KEEL_WASM_ABI keel_chunk_mgr_t* keel_mem_scoped_arena(void) { return keel_mem_current(); }
 KEEL_WASM_ABI bool keel_mem_has_scoped_arena(void) { return keel_mem_current() != NULL; }
+static KEEL_WASM_TLS uintptr_t wasm_mem_ledger;
+static keel_mem_ledger_ref_fn_t wasm_mem_ledger_retain_fn;
+static keel_mem_ledger_ref_fn_t wasm_mem_ledger_release_fn;
+KEEL_WASM_ABI uintptr_t keel_mem_ledger_current(void) { return wasm_mem_ledger; }
+KEEL_WASM_ABI uintptr_t keel_mem_ledger_swap(uintptr_t next) {
+    uintptr_t prev = wasm_mem_ledger;
+    wasm_mem_ledger = next;
+    return prev;
+}
+KEEL_WASM_ABI void keel_mem_ledger_register_lifecycle(keel_mem_ledger_ref_fn_t retain_fn,
+                                                      keel_mem_ledger_ref_fn_t release_fn) {
+    wasm_mem_ledger_retain_fn = retain_fn;
+    wasm_mem_ledger_release_fn = release_fn;
+}
+KEEL_WASM_ABI uintptr_t keel_mem_ledger_retain_current(void) {
+    uintptr_t cur = wasm_mem_ledger;
+    if (cur && wasm_mem_ledger_retain_fn) wasm_mem_ledger_retain_fn(cur);
+    return cur;
+}
+KEEL_WASM_ABI void keel_mem_ledger_release(uintptr_t ledger) {
+    if (ledger && wasm_mem_ledger_release_fn) wasm_mem_ledger_release_fn(ledger);
+}
 
 typedef struct {
     uint64_t type_id;

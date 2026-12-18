@@ -304,8 +304,9 @@ void* kova_sl_task_alloc(size_t bytes) {
     ctx->sched_task_view = view;
     const keel_context_frame_t* parent = keel_current_frame();
     if (parent) ctx->ctx_frame = *parent;
-    /* A spawned task may outlive the spawning frame's scoped arena. */
+    /* A spawned task may outlive the spawning frame's scoped arena or ledger. */
     ctx->ctx_frame.mem_mgr = NULL;
+    ctx->ctx_frame.mem_ledger = 0;
     ctx->ctx_frame.shared_write_lock_depth = 0;
     ctx->ctx_frame_ptr = &ctx->ctx_frame;
     ctx->shield_cancel.shielded = true;

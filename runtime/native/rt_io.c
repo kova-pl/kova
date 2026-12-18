@@ -549,6 +549,7 @@ typedef struct {
     int64_t arg;
     keel_domain_t* domain;
     void* arena;
+    uintptr_t mem_ledger;
     keel_attenuation_cap_t cap;
 } cpu_call_t;
 
@@ -556,7 +557,7 @@ static int64_t run_cpu_call(void* arg) {
     const cpu_call_t* call = arg;
     keel_context_frame_t** slot = keel_current_frame_slot();
     keel_context_frame_t* previous = *slot;
-    keel_context_frame_t frame = {.domain = call->domain};
+    keel_context_frame_t frame = {.domain = call->domain, .mem_ledger = call->mem_ledger};
     *slot = &frame;
     keel_mem_push(call->arena);
     keel_cap_scope_t cap;
@@ -569,10 +570,11 @@ static int64_t run_cpu_call(void* arg) {
 }
 
 keel_io_err_t kova_vthread_cpu_run(keel_offload_pool_t* pool, keel_cpu_entry_fn_t entry, int64_t arg) {
-    /* The caller lends its arena until the callback finishes. */
+    /* The caller lends its arena and ledger until the callback finishes. */
+    const keel_context_frame_t* caller = keel_current_frame();
     cpu_call_t call = {
-        .entry = entry, .arg = arg, .domain = keel_current_frame()->domain,
-        .arena = keel_mem_current(), .cap = keel_cap_snapshot(),
+        .entry = entry, .arg = arg, .domain = caller->domain,
+        .arena = keel_mem_current(), .mem_ledger = caller->mem_ledger, .cap = keel_cap_snapshot(),
     };
     return keel_offload_pool_run(pool, run_cpu_call, &call, NULL, NULL);
 }

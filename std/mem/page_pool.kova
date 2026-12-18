@@ -2,7 +2,8 @@
 //! Flush dirty pages before eviction or pool destruction.
 package std.mem
 
-import std.mem.{__alloc_state, __free_state, Le32, Le64, BitwiseCopy, AnyBitPattern, NoPadding}
+import std.mem.{Le32, Le64, BitwiseCopy, AnyBitPattern, NoPadding}
+import std.mem.ledger.{MemLedger, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
 import core.atomic.{atomic_cmpxchg_u64_raw, atomic_store_u64}
 import std.internal.rt.{keel_resource_next_incarnation}
 
@@ -11,9 +12,10 @@ pub enum PageError { PoolExhausted, PageNotFound, WriteLocked, OutOfBounds, Misa
 
 // One allocation contains the control words, frame directory and aligned
 // page data. The directory lock never spans client access to page bytes.
-// Control words: lock, references, resident frames, pinned frames, clock hand.
+// Control words: lock(0), references(1), resident frames(2), pinned frames(3),
+// clock hand(4), alloc_bytes(5), ledger_ctrl(6).
 // Frame words: id (zero when vacant), readers (-1 for writer), hot, dirty.
-const PAGE_HEADER: i64 = 40
+const PAGE_HEADER: i64 = 56
 const FRAME_SIZE: i64 = 32
 
 @unique
@@ -38,36 +40,51 @@ pub struct PageReadGuard { pin: PagePin }
 @unique
 pub struct PageWriteGuard { pin: PagePin }
 
+@no_alloc
+@no_suspend
 fn page_lock(ctrl: i64) -> void {
     while !atomic_cmpxchg_u64_raw(builtin.lossy_to[usize](ctrl), 0, 1, 0) {}
 }
 
+@no_alloc
+@no_suspend
 fn page_unlock(ctrl: i64) -> void {
     atomic_store_u64(builtin.lossy_to[usize](ctrl), 0, .Release)
 }
 
+@no_alloc
+@no_suspend
 fn page_word(p: i64, index: i64) -> i64 {
     return unsafe { ptr_load[i64](p, index) }
 }
 
+@no_alloc
+@no_suspend
 fn page_store(p: i64, index: i64, value: i64) -> void {
     unsafe { ptr_store[i64](p, index, value) }
 }
 
+@no_alloc
+@no_suspend
 fn page_adjust(p: i64, index: i64, delta: i64) -> void {
     page_store(p, index, page_word(p, index) + delta)
 }
 
 // Called with the directory locked. Last reference owns the whole slab.
+@no_suspend
 fn page_detach(ctrl: i64) -> void {
     page_adjust(ctrl, 1, -1)
     if page_word(ctrl, 1) == 0 {
-        __free_state(ctrl)
+        let alloc_bytes = page_word(ctrl, 5)
+        let ledger = page_word(ctrl, 6)
+        __free_ledger_sized(ledger, ctrl, alloc_bytes)
+        __ledger_raw_release(ledger)
     } else {
         page_unlock(ctrl)
     }
 }
 
+@no_suspend
 fn page_unpin(pin: PagePin) -> void {
     page_lock(pin.ctrl)
     let n = page_word(pin.frame, 1)
@@ -80,6 +97,44 @@ fn page_unpin(pin: PagePin) -> void {
     page_detach(pin.ctrl)
 }
 
+@no_suspend
+fn page_pool_init(
+    name: String,
+    page_size: i64,
+    capacity_pages: i64,
+    ledger_ctrl: i64,
+) -> Result[PagePool, PageError] {
+    if page_size <= 0 || capacity_pages <= 0 || page_size > 9223372036854775807 - FRAME_SIZE - 4095 {
+        __ledger_raw_release(ledger_ctrl)
+        return Err(PageError.InvalidSize)
+    }
+    let alignment = if page_size >= 4096 { 4096 } else { 64 }
+    let page_stride = (page_size + alignment - 1) & (0 - alignment)
+    let stride = page_stride + FRAME_SIZE
+    if capacity_pages > (9223372036854775807 - PAGE_HEADER - 4095) / stride {
+        __ledger_raw_release(ledger_ctrl)
+        return Err(PageError.InvalidSize)
+    }
+    let alloc_bytes = PAGE_HEADER + 4095 + capacity_pages * stride
+    let ctrl = match __try_alloc_ledger_sized(ledger_ctrl, alloc_bytes) {
+        Ok(addr) => addr,
+        Err(is_budget) => {
+            __ledger_raw_release(ledger_ctrl)
+            return Err(if is_budget { PageError.PoolExhausted } else { PageError.OutOfMemory })
+        },
+    }
+    let end = ctrl + PAGE_HEADER + capacity_pages * FRAME_SIZE
+    let data = (end + 4095) & (0 - 4096)
+    for i in 0..5 { page_store(ctrl, i, 0) }
+    page_store(ctrl, 1, 1)
+    page_store(ctrl, 5, alloc_bytes)
+    page_store(ctrl, 6, ledger_ctrl)
+    for i in 0..capacity_pages {
+        page_store(ctrl + PAGE_HEADER + i * FRAME_SIZE, 0, 0)
+    }
+    return Ok(PagePool { name: name, ctrl: ctrl, data: data, size: page_size, page_stride: page_stride, capacity: capacity_pages })
+}
+
 impl PagePool {
     pub fn with_capacity(capacity_pages: i64) -> Result[PagePool, PageError] {
         return PagePool.new(4096, capacity_pages)
@@ -90,27 +145,20 @@ impl PagePool {
     }
 
     pub fn named(name: String, page_size: i64, capacity_pages: i64) -> Result[PagePool, PageError] {
-        if page_size <= 0 || capacity_pages <= 0 || page_size > 9223372036854775807 - FRAME_SIZE - 4095 {
-            return Err(PageError.InvalidSize)
-        }
-        let alignment = if page_size >= 4096 { 4096 } else { 64 }
-        let page_stride = (page_size + alignment - 1) & (0 - alignment)
-        let stride = page_stride + FRAME_SIZE
-        if capacity_pages > (9223372036854775807 - PAGE_HEADER - 4095) / stride {
-            return Err(PageError.InvalidSize)
-        }
-        let ctrl = __alloc_state(PAGE_HEADER + 4095 + capacity_pages * stride)
-        if ctrl == 0 { return Err(PageError.OutOfMemory) }
-        let end = ctrl + PAGE_HEADER + capacity_pages * FRAME_SIZE
-        let data = (end + 4095) & (0 - 4096)
-        for i in 0..5 { page_store(ctrl, i, 0) }
-        page_store(ctrl, 1, 1)
-        for i in 0..capacity_pages {
-            page_store(ctrl + PAGE_HEADER + i * FRAME_SIZE, 0, 0)
-        }
-        return Ok(PagePool { name: name, ctrl: ctrl, data: data, size: page_size, page_stride: page_stride, capacity: capacity_pages })
+        return page_pool_init(name, page_size, capacity_pages, __current_ledger_retain())
     }
 
+    pub fn with_ledger(
+        name: String,
+        page_size: i64,
+        capacity_pages: i64,
+        move ledger: MemLedger,
+    ) -> Result[PagePool, PageError] {
+        let ctrl = ledger.__retain_ctrl()
+        return page_pool_init(name, page_size, capacity_pages, ctrl)
+    }
+
+    @no_suspend
     fn counter(self, index: i64) -> i64 {
         page_lock(self.ctrl)
         let value = page_word(self.ctrl, index)
@@ -118,13 +166,18 @@ impl PagePool {
         return value
     }
 
+    @no_suspend
     pub fn resident_count(self) -> i64 { return self.counter(2) }
     /// Counts distinct pinned pages, even when several readers share one.
+    @no_suspend
     pub fn pinned_count(self) -> i64 { return self.counter(3) }
 
+    @no_alloc
+    @no_suspend
     fn frame(self, i: i64) -> i64 { return self.ctrl + PAGE_HEADER + i * FRAME_SIZE }
 
     // Caller holds the directory lock and has checked compatibility.
+    @no_suspend
     fn attach(self, i: i64, writer: bool) -> PagePin {
         let frame = self.frame(i)
         let n = page_word(frame, 1)
@@ -155,6 +208,7 @@ impl PagePool {
         return Err(PageError.PoolExhausted)
     }
 
+    @no_suspend
     fn pin_page(self, id: PageId, writer: bool) -> Result[PagePin, PageError] {
         if id == 0 { return Err(PageError.PageNotFound) }
         page_lock(self.ctrl)
@@ -175,11 +229,13 @@ impl PagePool {
         return Err(PageError.PageNotFound)
     }
 
+    @no_suspend
     pub fn pin_read(self, id: PageId) -> Result[PageReadGuard, PageError] {
         let pin = self.pin_page(id, false)?
         return Ok(PageReadGuard { pin: pin })
     }
 
+    @no_suspend
     pub fn pin_write(self, id: PageId) -> Result[PageWriteGuard, PageError] {
         let pin = self.pin_page(id, true)?
         return Ok(PageWriteGuard { pin: pin })
@@ -187,6 +243,7 @@ impl PagePool {
 
     /// The writer borrows the logical bytes only for the duration of the call.
     /// Hold an exclusive pin, with the directory unlocked, until it returns.
+    @effects_of(writer)
     pub fn flush_page(self, id: PageId, writer: fn(PageId, []u8) -> Result[void, PageError]) -> Result[void, PageError] {
         let guard = self.pin_write(id)?
         if guard.is_dirty() {
@@ -200,6 +257,8 @@ impl PagePool {
         return Ok(void)
     }
 
+    @no_alloc
+    @no_suspend
     pub fn evict_one(self) -> Option[PageId] {
         page_lock(self.ctrl)
         // Two revolutions suffice to clear and revisit every hot candidate.
@@ -220,6 +279,23 @@ impl PagePool {
         }
         page_unlock(self.ctrl)
         return None
+    }
+
+    /// Evict up to `max_pages` clean, unpinned pages and return the page count evicted.
+    /// `max_pages` is a page count. Eviction frees frame slots for reuse within the
+    /// fixed preallocated slab and leaves the slab's `MemLedger` byte charge unchanged.
+    @no_alloc
+    @no_suspend
+    pub fn evict_clean_up_to(self, max_pages: i64) -> i64 {
+        if max_pages <= 0 { return 0 }
+        let mut evicted: i64 = 0
+        while evicted < max_pages {
+            match self.evict_one() {
+                Some(_) => { evicted += 1 },
+                None => { break },
+            }
+        }
+        return evicted
     }
 }
 
