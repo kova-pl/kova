@@ -7,7 +7,7 @@ import stage1.dev_hotpatch_diff.{HotDecision, HotSnapshot, hotpatch_diff, hotpat
 import stage1.pir.cbpir_format.{
     CBPIR_BLKF_ENTRY, CBPIR_CONST_INT, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_CTX_SLOT,
     CBPIR_GLOBAL_VTABLE, CBPIR_NONE, CBPIR_OP_CALL, CBPIR_OP_CONST, CBPIR_OP_RETURN,
-    CBPIR_TY_I64, CBPIR_TY_STRUCT, CbpirBlock, CbpirFuncDecl, CbpirGlobal, CbpirInst,
+    CBPIR_TY_I64, CBPIR_TY_ARRAY, CBPIR_TY_CLOSURE, CBPIR_TY_STRUCT, CbpirBlock, CbpirFuncDecl, CbpirGlobal, CbpirInst,
     CbpirInternPool, CbpirPod, CbpirType,
 }
 import stage1.opt.hotpatch_uds_protocol.{HpUpdate, OP_COMMIT_BATCH, hp_exchange, hp_commit_body}
@@ -83,6 +83,14 @@ fn fixture(edit: String) -> Result[HotSnapshot, String] {
     let st = p.intern_type("struct", CbpirType { kind: CBPIR_TY_STRUCT, flags: 0, tag_bits: 0,
         align: if edit == "struct" { 16 } else { 8 }, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
         first: 0, second: 0, extra_start: 0, extra_len: 0 })?
+    let length = p.intern_const_scalar(if edit == "array" { 4 } else { 3 }, CBPIR_CONST_INT, tid)?
+    let _ = p.intern_type("array", CbpirType { kind: CBPIR_TY_ARRAY, flags: 0, tag_bits: 0,
+        align: 8, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: tid, second: length, extra_start: 0, extra_len: 0 })?
+    let arg = p.push_extra(if edit == "closure" { st } else { tid })?
+    let _ = p.intern_type("closure", CbpirType { kind: CBPIR_TY_CLOSURE, flags: 0, tag_bits: 0,
+        align: 8, name_sym: CBPIR_NONE, pkg_fp_sym: CBPIR_NONE,
+        first: tid, second: CBPIR_NONE, extra_start: arg, extra_len: 1 })?
     let table = p.push_extra(if edit == "vtable" { 1 } else { 0 })?
     p.globals.push(CbpirGlobal { kind: CBPIR_GLOBAL_VTABLE, flags: 0, pad: 0, name_sym: p.intern_sym("vt")?,
         target_sym: CBPIR_NONE, type_id: st, extra_start: table, extra_len: 1, context_id: 0 })
@@ -132,7 +140,7 @@ fn test_diff() -> Result[void, String] {
     changed_ids.push(3)
     hotpatch_expand_helpers(with_helper, slots, changed_ids)?
     if changed_ids.len() != 2 || changed_ids.index_get(1) != 0 { return Err("missing helper caller") }
-    for edit in ["body", "ids", "struct", "sig", "global", "vtable", "async", "pruned", "new"] {
+    for edit in ["body", "ids", "struct", "array", "closure", "sig", "global", "vtable", "async", "pruned", "new"] {
         let changed = fixture(edit)?
         defer changed.drop()
         match hotpatch_diff(base, changed) {
