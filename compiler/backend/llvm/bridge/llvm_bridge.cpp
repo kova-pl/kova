@@ -48,6 +48,7 @@
 #include <llvm/Transforms/Instrumentation/AddressSanitizer.h>
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
+#include <llvm/Transforms/IPO/MergeFunctions.h>
 #include <llvm/Transforms/IPO/ThinLTOBitcodeWriter.h>
 #include <llvm/Transforms/Utils/AssignGUID.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
@@ -536,7 +537,6 @@ Status emit_object_direct(keel_llvm_bridge_cgu& cgu, const char* path, const cha
         return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu.llvm_error);
     return KEEL_LLVM_BRIDGE_OK;
 }
-
 bool one_of(llvm::StringRef arg, std::initializer_list<llvm::StringRef> options) {
     return llvm::is_contained(options, arg);
 }
@@ -589,7 +589,6 @@ bool overrides_link_selection(llvm::StringRef arg, lld::Flavor flavor,
             one_of(name, {"pic-executable", "pie", "no-pie"})) ||
            (option.starts_with("-m") && !option.starts_with("-mllvm")) || joined_output;
 }
-
 std::string linker_path(llvm::StringRef path) {
     // Keep output names literal through LLD response expansion and stream handling.
     return path.starts_with('@') || path == "-" ? "./" + path.str() : path.str();
@@ -751,14 +750,12 @@ Status resolve_layout(const char* requested, std::string& triple, std::string& l
     }
     return status;
 }
-
 Status invalid_assembly(const llvm::SMDiagnostic& diagnostic, Error* error) {
     std::string message;
     llvm::raw_string_ostream stream(message);
     diagnostic.print("LLVM bridge", stream, /*ShowColors=*/false);
     return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
 }
-
 void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::ModulePassManager& pipeline) {
     llvm::LoopAnalysisManager lam;
     llvm::FunctionAnalysisManager fam;
@@ -771,7 +768,6 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     builder.crossRegisterProxies(lam, fam, cgam, mam);
     pipeline.run(module, mam);
 }
-
 void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, uint32_t sanitizer) {
     if (sanitizer != KEEL_LLVM_BRIDGE_SANITIZER_NONE) {
         const auto attribute = sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS
@@ -785,6 +781,9 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, u
     llvm::PassBuilder builder(cgu.machine.get());
     llvm::ModulePassManager pipeline;
     pipeline.addPass(builder.buildPerModuleDefaultPipeline(level));
+    if (level != llvm::OptimizationLevel::O0 && sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_NONE &&
+        !std::getenv("KOVA_NO_MERGE_FUNCTIONS"))
+        pipeline.addPass(llvm::MergeFunctionsPass());
     if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS)
         pipeline.addPass(llvm::AddressSanitizerPass(llvm::AddressSanitizerOptions{}));
     if (sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_THREAD) {
@@ -837,6 +836,7 @@ Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
         const bool separate_sections = wasm || triple.isOSBinFormatELF() || triple.isOSBinFormatCOFF();
         machine_options.FunctionSections = separate_sections;
         machine_options.DataSections = separate_sections;
+        machine_options.EmitAddrsig = (level > 0 && !wasm);
         if (options->split_dwarf_name) {
             cgu->split_dwarf_name = options->split_dwarf_name;
             machine_options.MCOptions.SplitDwarfFile = cgu->split_dwarf_name;
@@ -1255,7 +1255,6 @@ Status keel_llvm_bridge_cgu_emit_object(keel_llvm_bridge_cgu* cgu, const char* o
         return emit_in_worker(*cgu, output_path, split_dwarf_output_path, error);
     });
 }
-
 void keel_llvm_bridge_cgu_destroy(keel_llvm_bridge_cgu* cgu) {
     delete cgu;
 }

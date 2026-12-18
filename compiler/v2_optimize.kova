@@ -1,13 +1,14 @@
 package kova_stage1
 
 import v2_contracts
-import stage1.pir.pir_model.{PirReadPools, PirPod, PIR_VALUE, PIR_LITERAL, PIR_TYPE, PIR_NONE}
-import stage1.pir.pir_grammar.{PIR_ADD, PIR_CONST}
+import stage1.pir.pir_model.{PirInst, PirOperand, PirPod, PirPools, PirReadPools, PIR_LITERAL, PIR_NONE, PIR_TYPE, PIR_VALUE}
+import stage1.pir.pir_grammar.{
+    PIR_ADD, PIR_AGGREGATE, PIR_CONST, PIR_COPY, PIR_EQ, PIR_EXTRACT, PIR_LT, PIR_MUL, PIR_SUB,
+}
 import stage1.pir.pir_hash.{pir_check_body_budget, pir_hash_validated_body}
 import stage1.pir.pir_validate.{pir_validate_lowered}
+import stage1.storage.vec.{DomainVec}
 
-// Only fold two adjacent constant definitions. Requiring unique definitions
-// avoids assuming SSA correctness before the final verifier has run.
 fn v2_opt_unique(pools: PirReadPools, pod: PirPod, id: u32) -> bool {
     let mut count = 0
     for i in 0..builtin.to[i64](pod.insts_len) {
@@ -16,7 +17,8 @@ fn v2_opt_unique(pools: PirReadPools, pod: PirPod, id: u32) -> bool {
     return count == 1
 }
 
-fn v2_opt_i64(pools: PirReadPools, type_id: u32) -> bool {
+fn v2_opt_i64(pools: PirPools, type_id: u32) -> bool {
+    if type_id == PIR_NONE || builtin.to[i64](type_id) >= pools.operands.len() { return false }
     let ty = pools.operands.index_get(builtin.to[i64](type_id))
     if ty.kind != PIR_TYPE || ty.hi != 3 { return false }
     let start = builtin.to[i64](ty.lo)
@@ -25,13 +27,69 @@ fn v2_opt_i64(pools: PirReadPools, type_id: u32) -> bool {
         (pools.content.at(start + 2) ?? 0) == 52
 }
 
-fn v2_opt_zero(pools: PirReadPools, operand_id: u32) -> bool {
+fn v2_opt_read_i64_lit(pools: PirPools, operand_id: u32) -> Option[i64] {
+    if operand_id == PIR_NONE || builtin.to[i64](operand_id) >= pools.operands.len() { return None }
     let operand = pools.operands.index_get(builtin.to[i64](operand_id))
-    if operand.kind != PIR_LITERAL || operand.hi != 8 { return false }
+    if operand.kind != PIR_LITERAL || operand.hi != 8 { return None }
+    let base = builtin.to[i64](operand.lo)
+    let mut bits: u64 = 0
     for i in 0..8 {
-        if (pools.content.at(builtin.to[i64](operand.lo) + i) ?? 1) != 0 { return false }
+        let b = pools.content.at(base + i) ?? { return None }
+        bits = bits | (builtin.to[u64](b) << builtin.bitcast[u64](i * 8))
     }
-    return true
+    return Some(builtin.bitcast[i64](bits))
+}
+
+fn v2_opt_find_def_inst(pools: PirPools, pod: PirPod, ssa_id: u32) -> i64 {
+    let start = builtin.to[i64](pod.insts_start)
+    let end = start + builtin.to[i64](pod.insts_len)
+    let mut found: i64 = -1
+    let mut i = start
+    while i < end {
+        if pools.insts.index_get(i).result_id == ssa_id {
+            if found >= 0 { return -1 } // non-unique SSA definition
+            found = i
+        }
+        i += 1
+    }
+    return found
+}
+
+fn v2_opt_value_operand(pools: PirPools, pod: PirPod, op_id: u32, expected_ty: u32) -> (u32, i64, Option[i64], u32) {
+    // Returns (effective_operand_id, def_inst_idx, const_i64_val, const_lit_operand_id)
+    if op_id == PIR_NONE || builtin.to[i64](op_id) >= pools.operands.len() {
+        return (op_id, -1, None, PIR_NONE)
+    }
+    let op = pools.operands.index_get(builtin.to[i64](op_id))
+    if op.kind == PIR_LITERAL && op.type_id == expected_ty {
+        return (op_id, -1, v2_opt_read_i64_lit(pools, op_id), op_id)
+    }
+    if op.kind != PIR_VALUE || op.type_id != expected_ty {
+        return (op_id, -1, None, PIR_NONE)
+    }
+    let def_idx = v2_opt_find_def_inst(pools, pod, op.lo)
+    if def_idx < 0 { return (op_id, -1, None, PIR_NONE) }
+    let def_ins = pools.insts.index_get(def_idx)
+    if def_ins.type_id != expected_ty { return (op_id, def_idx, None, PIR_NONE) }
+    if def_ins.opcode == PIR_CONST {
+        return (op_id, def_idx, v2_opt_read_i64_lit(pools, def_ins.op0), def_ins.op0)
+    }
+    if def_ins.opcode == PIR_COPY {
+        return v2_opt_value_operand(pools, pod, def_ins.op0, expected_ty)
+    }
+    return (op_id, def_idx, None, PIR_NONE)
+}
+
+fn v2_opt_intern_i64_lit(mut pools: PirPools, ty_id: u32, val: i64) -> Result[u32, String] {
+    let lo = builtin.truncate[u32](builtin.bitcast[u64](pools.content.len()))
+    let bits = builtin.bitcast[u64](val)
+    for b in 0..8 {
+        let byte_val = builtin.truncate[u8](bits >> builtin.bitcast[u64](b * 8))
+        pools.content.push_byte(byte_val) catch { return Err("oom PIR folded literal") }
+    }
+    let op_id = builtin.truncate[u32](builtin.bitcast[u64](pools.operands.len()))
+    pools.operands.push(PirOperand { kind: PIR_LITERAL, type_id: ty_id, lo: lo, hi: 8 })
+    return Ok(op_id)
 }
 
 fn v2_optimize(image: V2PirImage, config: V2CodegenConfig) -> Result[i64, String] {
@@ -43,40 +101,129 @@ fn v2_optimize(image: V2PirImage, config: V2CodegenConfig) -> Result[i64, String
 
     let mut pools = pir.pools()
     let mut changes: i64 = 0
-    for pod in before.pods {
+    let pod_count = pools.pods.len()
+    let mut pi: i64 = 0
+    while pi < pod_count {
+        let pod = pools.pods.index_get(pi)
         let start = builtin.to[i64](pod.insts_start)
         let end = start + builtin.to[i64](pod.insts_len)
-        let mut i = start + 2
+        let mut i = start
         while i < end {
             let mut row = pools.insts.index_get(i)
-            let a = pools.insts.index_get(i - 2)
-            let b = pools.insts.index_get(i - 1)
-            if row.opcode == PIR_ADD && v2_opt_i64(before, row.type_id) &&
-                a.opcode == PIR_CONST && b.opcode == PIR_CONST &&
-                a.type_id == row.type_id && b.type_id == row.type_id &&
-                a.result_id != PIR_NONE && b.result_id != PIR_NONE && a.result_id != b.result_id {
-                let left = before.operands.index_get(builtin.to[i64](row.op0))
-                let right = before.operands.index_get(builtin.to[i64](row.op1))
-                if left.kind == PIR_VALUE && right.kind == PIR_VALUE && left.type_id == row.type_id &&
-                    right.type_id == row.type_id && left.lo == a.result_id && right.lo == b.result_id &&
-                    v2_opt_unique(before, pod, a.result_id) && v2_opt_unique(before, pod, b.result_id) {
-                    let av = before.operands.index_get(builtin.to[i64](a.op0))
-                    let bv = before.operands.index_get(builtin.to[i64](b.op0))
-                    if av.type_id == row.type_id && bv.type_id == row.type_id && av.hi == 8 && bv.hi == 8 {
-                        let replacement = if v2_opt_zero(before, b.op0) { a.op0 }
-                            else if v2_opt_zero(before, a.op0) { b.op0 } else { PIR_NONE }
-                        if replacement != PIR_NONE {
+
+            // 1. Fold `PIR_COPY` of a `PIR_CONST` directly into `PIR_CONST`
+            if row.opcode == PIR_COPY && row.result_id != PIR_NONE {
+                let (eff_op, _, cval, lit_op) = v2_opt_value_operand(pools, pod, row.op0, row.type_id)
+                if lit_op != PIR_NONE && cval.is_some() {
+                    row.opcode = PIR_CONST
+                    row.op0 = lit_op
+                    row.op1 = 0
+                    row.op2 = 0
+                    pools.insts.index_set(i, row)
+                    changes += 1
+                } else if eff_op != row.op0 {
+                    row.op0 = eff_op
+                    pools.insts.index_set(i, row)
+                    changes += 1
+                }
+            } else if row.opcode == PIR_EXTRACT && row.result_id != PIR_NONE {
+                // 2. Pack-Unpack forwarding: `extract(aggregate(f0, f1, ...), k)` -> `copy f_k`
+                if builtin.to[i64](row.op0) < pools.operands.len() {
+                    let agg_ref = pools.operands.index_get(builtin.to[i64](row.op0))
+                    if agg_ref.kind == PIR_VALUE {
+                        let agg_def = v2_opt_find_def_inst(pools, pod, agg_ref.lo)
+                        if agg_def >= 0 {
+                            let agg_ins = pools.insts.index_get(agg_def)
+                            if agg_ins.opcode == PIR_AGGREGATE && row.op1 < agg_ins.op1 {
+                                let field_op_id = pools.extra_u32_pool.index_get(builtin.to[i64](agg_ins.op0 + row.op1))
+                                if builtin.to[i64](field_op_id) < pools.operands.len() &&
+                                   pools.operands.index_get(builtin.to[i64](field_op_id)).type_id == row.type_id {
+                                    row.opcode = PIR_COPY
+                                    row.op0 = field_op_id
+                                    row.op1 = 0
+                                    row.op2 = 0
+                                    pools.insts.index_set(i, row)
+                                    changes += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (row.opcode == PIR_ADD || row.opcode == PIR_SUB || row.opcode == PIR_MUL) &&
+                      row.result_id != PIR_NONE && v2_opt_i64(pools, row.type_id) {
+                // 3. Constant folding & algebraic identities for i64 ADD / SUB / MUL
+                let (l_eff, _, l_c, l_lit) = v2_opt_value_operand(pools, pod, row.op0, row.type_id)
+                let (r_eff, _, r_c, r_lit) = v2_opt_value_operand(pools, pod, row.op1, row.type_id)
+                if let Some(lv) = l_c {
+                    if let Some(rv) = r_c {
+                        let mut ok = false
+                        let mut folded: i64 = 0
+                        if row.opcode == PIR_ADD {
+                            let s = lv.wrapping_add(rv)
+                            if ((lv ^ s) & (rv ^ s)) >= 0 { ok = true; folded = s }
+                        } else if row.opcode == PIR_SUB {
+                            let d = lv.wrapping_sub(rv)
+                            if ((lv ^ rv) & (lv ^ d)) >= 0 { ok = true; folded = d }
+                        } else if row.opcode == PIR_MUL {
+                            if lv == 0 || rv == 0 {
+                                ok = true; folded = 0
+                            } else if !(lv == -1 && rv == -9223372036854775807 - 1) &&
+                                      !(rv == -1 && lv == -9223372036854775807 - 1) {
+                                let p = lv.wrapping_mul(rv)
+                                if p / rv == lv { ok = true; folded = p }
+                            }
+                        }
+                        if ok {
+                            let new_lit = if folded == lv && l_lit != PIR_NONE { l_lit }
+                                else if folded == rv && r_lit != PIR_NONE { r_lit }
+                                else { v2_opt_intern_i64_lit(mut pools, row.type_id, folded)? }
                             row.opcode = PIR_CONST
-                            row.op0 = replacement
+                            row.op0 = new_lit
                             row.op1 = 0
+                            row.op2 = 0
                             pools.insts.index_set(i, row)
                             changes += 1
                         }
+                    } else if (row.opcode == PIR_ADD && lv == 0) || (row.opcode == PIR_MUL && lv == 1) {
+                        row.opcode = PIR_COPY
+                        row.op0 = r_eff
+                        row.op1 = 0
+                        pools.insts.index_set(i, row)
+                        changes += 1
+                    } else if row.opcode == PIR_MUL && lv == 0 && l_lit != PIR_NONE {
+                        row.opcode = PIR_CONST
+                        row.op0 = l_lit
+                        row.op1 = 0
+                        pools.insts.index_set(i, row)
+                        changes += 1
                     }
+                } else if let Some(rv) = r_c {
+                    if ((row.opcode == PIR_ADD || row.opcode == PIR_SUB) && rv == 0) ||
+                       (row.opcode == PIR_MUL && rv == 1) {
+                        row.opcode = PIR_COPY
+                        row.op0 = l_eff
+                        row.op1 = 0
+                        pools.insts.index_set(i, row)
+                        changes += 1
+                    } else if row.opcode == PIR_MUL && rv == 0 && r_lit != PIR_NONE {
+                        row.opcode = PIR_CONST
+                        row.op0 = r_lit
+                        row.op1 = 0
+                        pools.insts.index_set(i, row)
+                        changes += 1
+                    }
+                } else if row.opcode == PIR_SUB && l_eff == r_eff && l_eff != PIR_NONE {
+                    let zero_lit = v2_opt_intern_i64_lit(mut pools, row.type_id, 0)?
+                    row.opcode = PIR_CONST
+                    row.op0 = zero_lit
+                    row.op1 = 0
+                    pools.insts.index_set(i, row)
+                    changes += 1
                 }
             }
             i += 1
         }
+        pi += 1
     }
     pir.store_pools(pools)
     let updated = pir.read_pools()

@@ -20,6 +20,7 @@ import stage1.abi_flags.{
     CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_THREAD_BOUND,
     abi_hash_str as cbpir_hash_str,
 }
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
@@ -921,7 +922,7 @@ impl HirInternPool {
             return self.sym_text(r.name_sym)
         }
         if r.kind == HIR_TY_ERROR { return "<error>" }
-        if r.kind == HIR_TY_PARAM { return "T$" + self.sym_text(r.name_sym) }
+        if r.kind == HIR_TY_PARAM { return "T$" + hir_fmt_u32(r.first) + "$" + self.sym_text(r.name_sym) }
         if r.kind == HIR_TY_INFER { return "?T" + hir_fmt_u32(r.first) }
         if r.kind == HIR_TY_PTR { return "*const " + self.canonical_type_key(r.first) }
         if r.kind == HIR_TY_PTR_MUT { return "*mut " + self.canonical_type_key(r.first) }
@@ -1021,6 +1022,8 @@ pub struct ExportedFunc {
     pub effect_flags: u64,
     pub effects_of_mask: u64,
     pub type_param_count: u32,
+    pub template_off: u32,
+    pub template_len: u32,
 }
 
 pub struct ExportedTrait {
@@ -1057,6 +1060,8 @@ pub struct PkgExports {
     pub impls: DomainVec[ExportedImpl],
     pub consts: DomainVec[ExportedConst],
     pub str_pool: DomainVec[String],
+    pub shared_monos: DomainVec[String],
+    pub generic_templates: DomainBytes,
 }
 
 fn fnv_mix_u64(h: u64, v: u64) -> u64 {
@@ -1095,6 +1100,8 @@ impl PkgExports {
             impls: DomainVec[ExportedImpl].with_capacity(4),
             consts: DomainVec[ExportedConst].with_capacity(4),
             str_pool: DomainVec[String].with_capacity(16),
+            shared_monos: DomainVec[String].with_capacity(8),
+            generic_templates: DomainBytes.new(),
         }
     }
 
@@ -1107,6 +1114,8 @@ impl PkgExports {
         self.impls.destroy()
         self.consts.destroy()
         self.str_pool.destroy()
+        self.shared_monos.destroy()
+        self.generic_templates.drop()
     }
 
     pub fn compute_digest(self) -> u64 {
@@ -1163,6 +1172,15 @@ impl PkgExports {
                 h = fnv_mix_str(h, self.str_pool.index_get(hir_i64(f.param_start) + j))
                 j += 1
             }
+            h = fnv_mix_u64(h, hir_u64(f.template_len))
+            if f.template_len > 0 && hir_i64(f.template_off) + hir_i64(f.template_len) <= self.generic_templates.len() {
+                let mut tb: i64 = 0
+                while tb < hir_i64(f.template_len) {
+                    let bval = self.generic_templates.at(hir_i64(f.template_off) + tb) ?? 0
+                    h = (h ^ builtin.to[u64](bval)).wrapping_mul(0x00000100000001b3)
+                    tb += 1
+                }
+            }
             i += 1
         }
         // Hash exported traits
@@ -1196,6 +1214,13 @@ impl PkgExports {
             h = fnv_mix_u64(h, if c.has_int_val { 1 } else { 0 })
             h = fnv_mix_u64(h, builtin.bitcast[u64](c.int_val))
             h = fnv_mix_str(h, c.str_val)
+            i += 1
+        }
+        // Hash pub-reachable shared monomorphizations (`share-generics`)
+        h = fnv_mix_u64(h, builtin.bitcast[u64](self.shared_monos.len()))
+        i = 0
+        while i < self.shared_monos.len() {
+            h = fnv_mix_str(h, "SM:" + self.shared_monos.index_get(i))
             i += 1
         }
         return h
@@ -1253,6 +1278,20 @@ impl PkgExports {
                 self.str_pool.push(other.str_pool.index_get(hir_i64(f.param_start) + j))
                 j += 1
             }
+            let mut t_off: u32 = 0
+            let mut t_len: u32 = 0
+            if f.template_len > 0 && hir_i64(f.template_off) + hir_i64(f.template_len) <= other.generic_templates.len() {
+                t_off = hir_u32(self.generic_templates.len())
+                if self.generic_templates.append_range(
+                    other.generic_templates,
+                    hir_i64(f.template_off),
+                    hir_i64(f.template_off) + hir_i64(f.template_len),
+                ).is_ok() {
+                    t_len = f.template_len
+                } else {
+                    t_off = 0
+                }
+            }
             self.funcs.push(ExportedFunc {
                 pkg_name: f.pkg_name,
                 name: f.name,
@@ -1264,6 +1303,8 @@ impl PkgExports {
                 effect_flags: f.effect_flags,
                 effects_of_mask: f.effects_of_mask,
                 type_param_count: f.type_param_count,
+                template_off: t_off,
+                template_len: t_len,
             })
             i += 1
         }
@@ -1292,6 +1333,18 @@ impl PkgExports {
         i = 0
         while i < other.consts.len() {
             self.consts.push(other.consts.index_get(i))
+            i += 1
+        }
+        i = 0
+        while i < other.shared_monos.len() {
+            let sm = other.shared_monos.index_get(i)
+            let mut dup = false
+            let mut si: i64 = 0
+            while si < self.shared_monos.len() {
+                if str_eq(self.shared_monos.index_get(si), sm) { dup = true; break }
+                si += 1
+            }
+            if !dup { self.shared_monos.push(sm) }
             i += 1
         }
     }

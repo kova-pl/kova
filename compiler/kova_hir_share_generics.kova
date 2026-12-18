@@ -1,0 +1,1147 @@
+//! Cross-Package Shared Monomorphization (`share-generics` + `weak_odr` + CAS):
+//! 1. Shareability classification (`mono_targs_are_cross_pkg_shareable`) ensuring no
+//!    package-private nominal types leak into cross-package `CBPIR_FN_SHARED_MONO` symbols.
+//! 2. `pub`-reachable `shared_monos` collector (`hir_collect_pub_reachable_shared_monos`)
+//!    preserving 100% Red-Green early cutoff invariance under private function edits.
+//! 3. Compact resolved-HIR generic template body encoder & hydrator so downstream
+//!    packages can specialize imported `pub` generic functions (including trait-bounded
+//!    generics and private upstream helper calls) to canonical `defining_pkg` symbols.
+package kova_stage1
+
+import runtime_abi
+import kova_syntax_arena
+import kova_hir_pool
+import kova_hir_model
+import kova_hir_resolve_exports
+import stage1.abi_flags.{
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_PACKAGE_ABI, CBPIR_FN_SHARED_MONO, CBPIR_FN_WEAK_ODR,
+}
+import stage1.storage.bytes.{DomainBytes}
+import stage1.storage.map.{DomainMap}
+import stage1.storage.vec.{DomainVec}
+
+const KGTM_MAGIC: u32 = 0x4d54474b // "KGTM" little-endian
+
+// ── 1. Cross-Package Type-Arg Shareability & Pub-Reachable Collector ──────────
+
+pub fn mono_type_is_cross_pkg_shareable(hir: TypedHir, tid: TypeId) -> bool {
+    if tid == HIR_NONE || tid == HIR_TID_ERROR || tid == HIR_TID_UNKNOWN { return false }
+    let r = hir.pool.type_row(tid)
+    if r.kind == HIR_TY_PARAM || r.kind == HIR_TY_INFER || r.kind == HIR_TY_ERROR || r.kind == HIR_TY_CLOSURE {
+        return false
+    }
+    if r.kind == HIR_TY_OPT || r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT ||
+       r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT || r.kind == HIR_TY_REF || r.kind == HIR_TY_ARRAY {
+        return mono_type_is_cross_pkg_shareable(hir, r.first)
+    }
+    if r.kind == HIR_TY_RES || r.kind == HIR_TY_FIELD_PROJ {
+        return mono_type_is_cross_pkg_shareable(hir, r.first) && mono_type_is_cross_pkg_shareable(hir, r.second)
+    }
+    if r.kind == HIR_TY_TUPLE || r.kind == HIR_TY_ERRUNION {
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if !mono_type_is_cross_pkg_shareable(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return false }
+            i += 1
+        }
+        return true
+    }
+    if r.kind == HIR_TY_FNPTR {
+        if !mono_type_is_cross_pkg_shareable(hir, r.first) { return false }
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if !mono_type_is_cross_pkg_shareable(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return false }
+            i += 1
+        }
+        return true
+    }
+    if r.kind == HIR_TY_STRUCT || r.kind == HIR_TY_ENUM || r.kind == HIR_TY_TRAIT {
+        if r.def_id != HIR_NONE && hir_i64(r.def_id) < hir.types.len() {
+            let td = hir.types.index_get(hir_i64(r.def_id))
+            if !td.is_pub && !td.is_imported { return false }
+        }
+        let mut i: i64 = 0
+        while i < hir_i64(r.extra_len) {
+            if !mono_type_is_cross_pkg_shareable(hir, hir.pool.extra_at(r.extra_start + hir_u32(i))) { return false }
+            i += 1
+        }
+        return true
+    }
+    if r.kind == HIR_TY_DYN {
+        let tname = hir.pool.sym_text(r.name_sym)
+        let mut ti: i64 = 0
+        while ti < hir.traits.len() {
+            let tr = hir.traits.index_get(ti)
+            if str_eq(hir.pool.sym_text(tr.name_sym), tname) && !tr.is_pub && !tr.is_imported {
+                return false
+            }
+            ti += 1
+        }
+        return true
+    }
+    return true
+}
+
+pub fn mono_targs_are_cross_pkg_shareable(hir: TypedHir, targs: DomainVec[u32]) -> bool {
+    if targs.len() == 0 { return false }
+    let mut i: i64 = 0
+    while i < targs.len() {
+        if !mono_type_is_cross_pkg_shareable(hir, targs.index_get(i)) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn sg_sort_strings(mut xs: DomainVec[String]) -> void {
+    let n = xs.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = xs.index_get(i)
+        let mut j = i - 1
+        while j >= 0 && sg_str_lt(key, xs.index_get(j)) {
+            let _ = xs.set(j + 1, xs.index_get(j))
+            j -= 1
+        }
+        let _ = xs.set(j + 1, key)
+        i += 1
+    }
+}
+
+fn sg_str_lt(a: String, b: String) -> bool {
+    let la = str_len(a)
+    let lb = str_len(b)
+    let lim = if la < lb { la } else { lb }
+    let mut i: i64 = 0
+    while i < lim {
+        let ca = str_at(a, i)
+        let cb = str_at(b, i)
+        if ca != cb { return ca < cb }
+        i += 1
+    }
+    return la < lb
+}
+
+pub fn hir_collect_pub_reachable_shared_monos(hir: TypedHir, out: DomainVec[String]) -> void {
+    let fn_n = hir.funcs.len()
+    if fn_n == 0 { return }
+    let visited = DomainVec[bool].with_capacity(fn_n)
+    defer visited.destroy()
+    let queue = DomainVec[u32].with_capacity(32)
+    defer queue.destroy()
+
+    let mut i: i64 = 0
+    while i < fn_n {
+        visited.push(false)
+        i += 1
+    }
+    i = 0
+    while i < fn_n {
+        let f = hir.funcs.index_get(i)
+        if f.is_pub && !f.is_imported {
+            let mut vref = visited
+            let _ = vref.set(i, true)
+            queue.push(hir_u32(i))
+        }
+        i += 1
+    }
+
+    let seen_syms = DomainMap[String, bool].with_capacity(16)
+    defer seen_syms.destroy()
+    let mut head: i64 = 0
+    while head < queue.len() {
+        let cur = queue.index_get(head)
+        head += 1
+        let cf = hir.funcs.index_get(hir_i64(cur))
+        if !cf.is_imported && cf.body_id != HIR_NONE && (cf.cbpir_flags & CBPIR_FN_SHARED_MONO) != 0 {
+            let lsym = hir.pool.sym_text(cf.link_sym)
+            if !str_eq(lsym, "") && !seen_syms.contains(lsym) {
+                let _ = seen_syms.insert(lsym, true)
+                out.push(lsym)
+            }
+        }
+        let can_traverse = cf.is_pub || (cf.cbpir_flags & CBPIR_FN_SHARED_MONO) != 0
+        if can_traverse {
+            let mut ei: i64 = 0
+            while ei < hir.call_edges.len() {
+                let edge = hir.call_edges.index_get(ei)
+                if edge.caller_fn_id == cur && hir_i64(edge.callee_fn_id) < fn_n {
+                    let ci = hir_i64(edge.callee_fn_id)
+                    if !visited.index_get(ci) {
+                        let mut vref = visited
+                        let _ = vref.set(ci, true)
+                        queue.push(edge.callee_fn_id)
+                    }
+                }
+                ei += 1
+            }
+        }
+    }
+    sg_sort_strings(out)
+}
+
+// ── 2. Binary Primitive Helpers for Exported Generic HIR Body ─────────────────
+
+fn sg_put_u8(buf: DomainBytes, v: u8) -> Result[void, String] {
+    buf.push_byte(v) catch { return Err("sg: oom") }
+    return Ok(void)
+}
+
+fn sg_put_u16(buf: DomainBytes, v: u16) -> Result[void, String] {
+    let u = builtin.to[u64](v)
+    sg_put_u8(buf, builtin.truncate[u8](u))?
+    sg_put_u8(buf, builtin.truncate[u8](u >> 8))?
+    return Ok(void)
+}
+
+fn sg_put_u32(buf: DomainBytes, v: u32) -> Result[void, String] {
+    let u = builtin.to[u64](v)
+    sg_put_u8(buf, builtin.truncate[u8](u))?
+    sg_put_u8(buf, builtin.truncate[u8](u >> 8))?
+    sg_put_u8(buf, builtin.truncate[u8](u >> 16))?
+    sg_put_u8(buf, builtin.truncate[u8](u >> 24))?
+    return Ok(void)
+}
+
+fn sg_put_u64(buf: DomainBytes, v: u64) -> Result[void, String] {
+    let mut i: i64 = 0
+    while i < 8 {
+        sg_put_u8(buf, builtin.truncate[u8](v >> builtin.bitcast[u64](i * 8)))?
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn sg_put_str(buf: DomainBytes, s: String) -> Result[void, String] {
+    let n = str_len(s)
+    sg_put_u32(buf, hir_u32(n))?
+    if n > 0 { buf.append_str(s) catch { return Err("sg: oom str") } }
+    return Ok(void)
+}
+
+struct SgReader {
+    bytes: DomainBytes,
+    pos: i64,
+    end: i64,
+}
+
+fn sg_read_u8(mut r: SgReader) -> Result[(u8, SgReader), String] {
+    if r.pos + 1 > r.end { return Err("sg: eof u8") }
+    let v = r.bytes.at(r.pos) ?? { return Err("sg: bounds u8") }
+    r.pos += 1
+    return Ok((v, r))
+}
+
+fn sg_read_u16(mut r: SgReader) -> Result[(u16, SgReader), String] {
+    let (b0, r1) = sg_read_u8(r)?; let (b1, r2) = sg_read_u8(r1)?
+    let u = builtin.to[u64](b0) | (builtin.to[u64](b1) << 8)
+    return Ok((builtin.truncate[u16](u), r2))
+}
+
+fn sg_read_u32(mut r: SgReader) -> Result[(u32, SgReader), String] {
+    let (b0, r1) = sg_read_u8(r)?; let (b1, r2) = sg_read_u8(r1)?
+    let (b2, r3) = sg_read_u8(r2)?; let (b3, r4) = sg_read_u8(r3)?
+    let u = builtin.to[u64](b0) | (builtin.to[u64](b1) << 8) | (builtin.to[u64](b2) << 16) | (builtin.to[u64](b3) << 24)
+    return Ok((builtin.truncate[u32](u), r4))
+}
+
+fn sg_read_u64(mut r: SgReader) -> Result[(u64, SgReader), String] {
+    let (lo, r1) = sg_read_u32(r)?; let (hi, r2) = sg_read_u32(r1)?
+    return Ok((builtin.to[u64](lo) | (builtin.to[u64](hi) << 32), r2))
+}
+
+fn sg_read_str(mut r: SgReader) -> Result[(String, SgReader), String] {
+    let (n32, r1) = sg_read_u32(r)?; r = r1
+    let n = hir_i64(n32)
+    if n == 0 { return Ok(("", r)) }
+    if r.pos + n > r.end { return Err("sg: eof str") }
+    let sl = r.bytes.slice(r.pos, r.pos + n) catch { return Err("sg: slice str") }
+    defer sl.drop()
+    let s = sl.to_str() catch { return Err("sg: utf8 str") }
+    r.pos += n
+    return Ok((s, r))
+}
+
+// ── 3. Encoder: Resolved `HirBody` Subgraph -> Compact Bytes ──────────────────
+
+struct SgEncCtx {
+    local_base: u32,
+    local_len: u32,
+    site_by_expr: DomainMap[i64, i64],
+}
+
+fn sg_encode_callee_ref(hir: TypedHir, callee_fid: DefId, buf: DomainBytes) -> Result[void, String] {
+    if callee_fid == HIR_NONE || hir_i64(callee_fid) >= hir.funcs.len() {
+        sg_put_u8(buf, 0)?
+        return Ok(void)
+    }
+    let mut cf = hir.funcs.index_get(hir_i64(callee_fid))
+    // If a local private function is referenced by an exported `pub` generic body,
+    // promote it to PACKAGE_ABI external linkage so downstream instantiations can link it!
+    if !cf.is_imported && !cf.is_extern && !cf.is_pub && !cf.is_generic {
+        cf.cbpir_flags = (cf.cbpir_flags | CBPIR_FN_PACKAGE_ABI) & ~CBPIR_FN_WEAK_ODR
+        let mut fref = hir.funcs
+        fref.index_set(hir_i64(callee_fid), cf)
+    }
+    let def_pkg = if cf.defining_pkg_sym != HIR_NONE { hir.pool.sym_text(cf.defining_pkg_sym) } else { hir.module.pkg_name }
+    let fname = hir.pool.sym_text(cf.name_sym)
+    let owner_key = if cf.owner_type_id != HIR_NONE { hir.pool.canonical_type_key(cf.owner_type_id) } else { "" }
+    let full_name = if cf.is_method && !str_eq(owner_key, "") {
+        hir_last_dot_segment(owner_key) + "." + fname
+    } else { fname }
+    let raw_link = hir.pool.sym_text(cf.link_sym)
+    let link_str = if !str_eq(raw_link, "") { raw_link }
+        else { hir_mangle_fn_link(def_pkg, full_name, cf.is_extern, cf.is_method, cf.is_poly_witness) }
+
+    sg_put_u8(buf, 1)?
+    sg_put_str(buf, def_pkg)?
+    sg_put_str(buf, fname)?
+    sg_put_str(buf, owner_key)?
+    sg_put_str(buf, link_str)?
+    sg_put_str(buf, hir.pool.canonical_type_key(cf.ret_type))?
+    sg_put_u32(buf, cf.cbpir_flags)?
+    sg_put_u64(buf, cf.effect_flags)?
+    sg_put_u64(buf, cf.effects_of_param_mask)?
+    sg_put_u32(buf, cf.type_param_len)?
+    sg_put_u8(buf, if cf.is_method { 1 } else { 0 })?
+    sg_put_u8(buf, if cf.is_extern { 1 } else { 0 })?
+    sg_put_u32(buf, cf.param_len)?
+    let mut pi: i64 = 0
+    while pi < hir_i64(cf.param_len) {
+        let pm = hir.params.index_get(hir_i64(cf.param_start) + pi)
+        sg_put_str(buf, hir.pool.canonical_type_key(pm.type_id))?
+        pi += 1
+    }
+    return Ok(void)
+}
+
+fn sg_rel_local(ectx: SgEncCtx, lid: LocalId) -> Result[u32, String] {
+    if lid == HIR_NONE { return Ok(HIR_NONE) }
+    if lid < ectx.local_base || lid >= ectx.local_base + ectx.local_len {
+        return Err("sg: out-of-body local")
+    }
+    return Ok(lid - ectx.local_base)
+}
+
+fn sg_encode_pat(hir: TypedHir, ectx: SgEncCtx, pat_id: PatId, buf: DomainBytes) -> Result[void, String] {
+    if pat_id == HIR_NONE || hir_i64(pat_id) >= hir.pats.len() {
+        sg_put_u8(buf, 0)?
+        return Ok(void)
+    }
+    let p = hir.pats.index_get(hir_i64(pat_id))
+    if p.kind != HIR_PAT_WILDCARD && p.kind != HIR_PAT_BIND {
+        return Err("sg: complex pattern unsupported")
+    }
+    sg_put_u8(buf, 1)?
+    sg_put_u16(buf, p.kind)?
+    sg_put_u16(buf, p.flags)?
+    sg_put_str(buf, hir.pool.canonical_type_key(p.type_id))?
+    sg_put_u32(buf, sg_rel_local(ectx, p.local_id)?)?
+    sg_put_str(buf, if p.kind == HIR_PAT_BIND && p.data0 != HIR_NONE { hir.pool.sym_text(p.data0) } else { "" })?
+    return Ok(void)
+}
+
+fn sg_encode_expr_list(hir: TypedHir, ectx: SgEncCtx, start: i64, count: i64, buf: DomainBytes) -> Result[void, String] {
+    sg_put_u32(buf, hir_u32(count))?
+    let mut i: i64 = 0
+    while i < count {
+        sg_encode_expr(hir, ectx, hir.extra_u32.index_get(start + i), buf)?
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn sg_encode_expr(hir: TypedHir, ectx: SgEncCtx, expr_id: ExprId, buf: DomainBytes) -> Result[void, String] {
+    if expr_id == HIR_NONE || hir_i64(expr_id) >= hir.exprs.len() {
+        sg_put_u8(buf, 0)?
+        return Ok(void)
+    }
+    let e = hir.exprs.index_get(hir_i64(expr_id))
+    // Bail out gracefully for rare expression kinds referencing package-local tables
+    if e.kind == HIR_EXPR_CLOSURE || e.kind == HIR_EXPR_FIELD_PROJ || e.kind == HIR_EXPR_FIELD_COMPOSE ||
+       e.kind == HIR_EXPR_FIELD_OP || e.kind == HIR_EXPR_GLOBAL || e.kind == HIR_EXPR_SELECT ||
+       e.kind == HIR_EXPR_MATCH || e.kind == HIR_EXPR_TEMPLATE ||
+       (e.kind == HIR_EXPR_TRY && e.data1 != HIR_NONE) {
+        return Err("sg: unsupported expr kind")
+    }
+    sg_put_u8(buf, 1)?
+    sg_put_u16(buf, e.kind)?
+    sg_put_u16(buf, e.flags)?
+    sg_put_str(buf, hir.pool.canonical_type_key(e.type_id))?
+
+    if e.kind == HIR_EXPR_INT || e.kind == HIR_EXPR_FLOAT || e.kind == HIR_EXPR_STR || e.kind == HIR_EXPR_CHAR {
+        sg_put_str(buf, hir.pool.sym_text(e.data0))?
+    } else if e.kind == HIR_EXPR_BOOL {
+        sg_put_u32(buf, e.data0)?
+    } else if e.kind == HIR_EXPR_VOID {
+        // no payload
+    } else if e.kind == HIR_EXPR_LOCAL {
+        sg_put_u32(buf, sg_rel_local(ectx, e.data0)?)?
+    } else if e.kind == HIR_EXPR_FN_REF {
+        sg_encode_callee_ref(hir, e.data0, buf)?
+    } else if e.kind == HIR_EXPR_UNARY {
+        sg_put_u32(buf, e.data0)?
+        sg_encode_expr(hir, ectx, e.data1, buf)?
+    } else if e.kind == HIR_EXPR_BINARY {
+        sg_put_u32(buf, e.data0)?
+        sg_encode_expr(hir, ectx, e.data1, buf)?
+        sg_encode_expr(hir, ectx, e.data2, buf)?
+    } else if e.kind == HIR_EXPR_ORELSE || e.kind == HIR_EXPR_CATCH || e.kind == HIR_EXPR_INDEX {
+        sg_encode_expr(hir, ectx, e.data0, buf)?
+        sg_encode_expr(hir, ectx, e.data1, buf)?
+    } else if e.kind == HIR_EXPR_TRY || e.kind == HIR_EXPR_NEW {
+        sg_encode_expr(hir, ectx, e.data0, buf)?
+    } else if e.kind == HIR_EXPR_CAST {
+        sg_encode_expr(hir, ectx, e.data0, buf)?
+        sg_put_str(buf, hir.pool.canonical_type_key(e.data1))?
+    } else if e.kind == HIR_EXPR_FIELD {
+        sg_encode_expr(hir, ectx, e.data0, buf)?
+        sg_put_str(buf, hir.pool.sym_text(e.data1))?
+        sg_put_u32(buf, e.data2)?
+    } else if e.kind == HIR_EXPR_STRUCT_LIT {
+        sg_put_str(buf, hir.pool.canonical_type_key(e.type_id))?
+        sg_encode_expr_list(hir, ectx, hir_i64(e.data1), hir_i64(e.data2), buf)?
+    } else if e.kind == HIR_EXPR_ARRAY_LIT || e.kind == HIR_EXPR_TUPLE_LIT {
+        sg_encode_expr_list(hir, ectx, hir_i64(e.data0), hir_i64(e.data1), buf)?
+    } else if e.kind == HIR_EXPR_ENUM_CTOR {
+        let vname = hir.pool.sym_text(e.data0)
+        sg_put_str(buf, vname)?
+        let has_pay = (str_eq(vname, "Some") || str_eq(vname, "Ok") || str_eq(vname, "Err")) &&
+            e.data1 != HIR_NONE && hir_i64(e.data1) < hir.exprs.len()
+        sg_put_u8(buf, if has_pay { 1 } else { 0 })?
+        if has_pay { sg_encode_expr(hir, ectx, e.data1, buf)? }
+    } else if e.kind == HIR_EXPR_IF {
+        sg_encode_expr(hir, ectx, e.data0, buf)?
+        sg_encode_block(hir, ectx, e.data1, buf)?
+        let has_else = e.data2 != HIR_NONE
+        sg_put_u8(buf, if has_else { 1 } else { 0 })?
+        if has_else { sg_encode_expr(hir, ectx, e.data2, buf)? }
+    } else if e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+        sg_encode_block(hir, ectx, e.data0, buf)?
+        sg_put_u32(buf, e.data1)?
+    } else if e.kind == HIR_EXPR_SUSPEND {
+        sg_put_str(buf, hir.pool.sym_text(e.data0))?
+        sg_encode_expr_list(hir, ectx, hir_i64(e.data1), hir_i64(e.data2), buf)?
+    } else if e.kind == HIR_EXPR_INDIRECT_CALL {
+        sg_encode_expr(hir, ectx, e.data0, buf)?
+        sg_encode_expr_list(hir, ectx, hir_i64(e.data1), hir_i64(e.data2), buf)?
+        sg_put_u32(buf, sg_rel_local(ectx, e.data3)?)?
+    } else if e.kind == HIR_EXPR_CALL || e.kind == HIR_EXPR_METHOD_CALL {
+        let alen = hir_i64(e.data2)
+        if (e.flags & HIR_EFLAG_BUILTIN) != 0 {
+            sg_put_u8(buf, 2)? // builtin tag
+            sg_put_str(buf, hir.pool.sym_text(e.data3))?
+            let has_btarg = (e.flags & HIR_EFLAG_BUILTIN_HAS_TARG) != 0
+            sg_put_u8(buf, if has_btarg { 1 } else { 0 })?
+            if has_btarg {
+                let bt = hir.extra_u32.index_get(hir_i64(e.data1) + alen)
+                sg_put_str(buf, hir.pool.canonical_type_key(bt))?
+            }
+        } else if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 && hir_i64(e.data3) < hir.trait_methods.len() {
+            sg_put_u8(buf, 3)? // trait method call tag
+            let tm = hir.trait_methods.index_get(hir_i64(e.data3))
+            sg_put_str(buf, hir.pool.sym_text(tm.name_sym))?
+            sg_put_str(buf, hir.pool.canonical_type_key(tm.ret_type))?
+            sg_put_u8(buf, if tm.is_no_suspend { 1 } else { 0 })?
+        } else {
+            sg_put_u8(buf, 1)? // direct or unresolved method call
+            sg_encode_callee_ref(hir, e.data0, buf)?
+        }
+        sg_encode_expr_list(hir, ectx, hir_i64(e.data1), alen, buf)?
+        if let Some(sidx) = ectx.site_by_expr.get(hir_i64(expr_id)) {
+            let site = hir.mono_sites.index_get(sidx)
+            sg_put_u8(buf, 1)?
+            sg_encode_callee_ref(hir, site.generic_fn_id, buf)?
+            sg_put_u64(buf, site.eff_susp_mask)?
+            sg_put_u32(buf, site.targ_len)?
+            let mut ti: i64 = 0
+            while ti < hir_i64(site.targ_len) {
+                let tt = hir.extra_u32.index_get(hir_i64(site.targ_start) + ti)
+                sg_put_str(buf, hir.pool.canonical_type_key(tt))?
+                ti += 1
+            }
+        } else {
+            sg_put_u8(buf, 0)?
+        }
+    } else {
+        return Err("sg: unknown expr kind")
+    }
+    return Ok(void)
+}
+
+fn sg_encode_stmt(hir: TypedHir, ectx: SgEncCtx, stmt_id: StmtId, buf: DomainBytes) -> Result[void, String] {
+    let s = hir.stmts.index_get(hir_i64(stmt_id))
+    sg_put_u16(buf, s.kind)?
+    sg_put_u16(buf, s.flags)?
+    sg_put_str(buf, hir.pool.canonical_type_key(s.type_id))?
+    if s.kind == HIR_STMT_LET {
+        sg_encode_pat(hir, ectx, s.data0, buf)?
+        sg_encode_expr(hir, ectx, s.data1, buf)?
+        sg_put_u32(buf, sg_rel_local(ectx, s.data2)?)?
+    } else if s.kind == HIR_STMT_ASSIGN {
+        sg_put_u32(buf, s.data0)?
+        sg_encode_expr(hir, ectx, s.data1, buf)?
+        sg_encode_expr(hir, ectx, s.data2, buf)?
+    } else if s.kind == HIR_STMT_EXPR || s.kind == HIR_STMT_DEFER || s.kind == HIR_STMT_ERRDEFER {
+        sg_encode_expr(hir, ectx, s.data0, buf)?
+    } else if s.kind == HIR_STMT_RETURN {
+        let has_v = s.data0 != HIR_NONE
+        sg_put_u8(buf, if has_v { 1 } else { 0 })?
+        if has_v { sg_encode_expr(hir, ectx, s.data0, buf)? }
+    } else if s.kind == HIR_STMT_WHILE {
+        sg_encode_expr(hir, ectx, s.data0, buf)?
+        sg_encode_block(hir, ectx, s.data1, buf)?
+    } else if s.kind == HIR_STMT_FOR {
+        sg_encode_expr(hir, ectx, s.data0, buf)?
+        sg_encode_block(hir, ectx, s.data1, buf)?
+        let has_end = s.data2 != HIR_NONE
+        sg_put_u8(buf, if has_end { 1 } else { 0 })?
+        if has_end { sg_encode_expr(hir, ectx, s.data2, buf)? }
+        sg_put_u32(buf, sg_rel_local(ectx, s.data3)?)?
+    } else if s.kind == HIR_STMT_BREAK || s.kind == HIR_STMT_CONTINUE || s.kind == HIR_STMT_EMPTY || s.kind == HIR_STMT_DROP {
+        // no extra fields
+    } else {
+        return Err("sg: unsupported stmt kind")
+    }
+    return Ok(void)
+}
+
+fn sg_encode_block(hir: TypedHir, ectx: SgEncCtx, blk_id: u32, buf: DomainBytes) -> Result[void, String] {
+    if blk_id == HIR_NONE || hir_i64(blk_id) >= hir.blocks.len() {
+        sg_put_u32(buf, 0)?
+        sg_put_u32(buf, 0)?
+        sg_put_u8(buf, 0)?
+        return Ok(void)
+    }
+    let b = hir.blocks.index_get(hir_i64(blk_id))
+    sg_put_u32(buf, b.scope_depth)?
+    sg_put_u32(buf, b.stmt_len)?
+    let mut i: i64 = 0
+    while i < hir_i64(b.stmt_len) {
+        let sid = hir.extra_u32.index_get(hir_i64(b.stmt_start) + i)
+        sg_encode_stmt(hir, ectx, sid, buf)?
+        i += 1
+    }
+    let has_tail = b.tail_expr != HIR_NONE
+    sg_put_u8(buf, if has_tail { 1 } else { 0 })?
+    if has_tail { sg_encode_expr(hir, ectx, b.tail_expr, buf)? }
+    return Ok(void)
+}
+
+pub fn hir_encode_exported_generic_body(hir: TypedHir, fn_def_id: DefId, out_pool: DomainBytes) -> (u32, u32) {
+    if fn_def_id == HIR_NONE || hir_i64(fn_def_id) >= hir.funcs.len() { return (0, 0) }
+    let f = hir.funcs.index_get(hir_i64(fn_def_id))
+    if !f.is_generic || f.body_id == HIR_NONE || hir_i64(f.body_id) >= hir.bodies.len() { return (0, 0) }
+    let body = hir.bodies.index_get(hir_i64(f.body_id))
+
+    let scratch = DomainBytes.try_with_capacity(256) catch { return (0, 0) }
+    defer scratch.drop()
+
+    let site_by_expr = DomainMap[i64, i64].with_capacity(8)
+    defer site_by_expr.destroy()
+    let mut si: i64 = 0
+    while si < hir.mono_sites.len() {
+        let ms = hir.mono_sites.index_get(si)
+        if ms.caller_fn_id == fn_def_id {
+            let _ = site_by_expr.insert(hir_i64(ms.expr_id), si)
+        }
+        si += 1
+    }
+    let ectx = SgEncCtx {
+        local_base: body.local_start,
+        local_len: body.local_len,
+        site_by_expr: site_by_expr,
+    }
+
+    let res = sg_encode_body_inner(hir, f, body, ectx, scratch)
+    if res.is_err() { return (0, 0) }
+
+    let off = hir_u32(out_pool.len())
+    let len = hir_u32(scratch.len())
+    let mut bi: i64 = 0
+    while bi < scratch.len() {
+        out_pool.push_byte(scratch.at(bi) ?? 0) catch { return (0, 0) }
+        bi += 1
+    }
+    return (off, len)
+}
+
+fn sg_encode_body_inner(hir: TypedHir, f: HirFunc, body: HirBody, ectx: SgEncCtx, buf: DomainBytes) -> Result[void, String] {
+    sg_put_u32(buf, KGTM_MAGIC)?
+    let mut bflags: u8 = 0
+    if body.has_defer { bflags = bflags | 1 }
+    if body.has_errdefer { bflags = bflags | 2 }
+    if body.may_suspend { bflags = bflags | 4 }
+    sg_put_u8(buf, bflags)?
+
+    // Type param bounds for `f.def_id`
+    let bounds = DomainVec[HirTypeParamBound].with_capacity(4)
+    defer bounds.destroy()
+    let mut bi: i64 = 0
+    while bi < hir.type_param_bounds.len() {
+        let b = hir.type_param_bounds.index_get(bi)
+        if b.owner_fn_id == f.def_id { bounds.push(b) }
+        bi += 1
+    }
+    sg_put_u32(buf, hir_u32(bounds.len()))?
+    bi = 0
+    while bi < bounds.len() {
+        let b = bounds.index_get(bi)
+        sg_put_u32(buf, b.param_idx)?
+        sg_put_str(buf, hir.pool.sym_text(b.trait_sym))?
+        bi += 1
+    }
+
+    // Param flags & relative local indices
+    sg_put_u32(buf, f.param_len)?
+    let mut pi: i64 = 0
+    while pi < hir_i64(f.param_len) {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + pi)
+        let mut pfl: u8 = 0
+        if pm.is_mut { pfl = pfl | 1 }
+        if pm.is_move { pfl = pfl | 2 }
+        if pm.is_self { pfl = pfl | 4 }
+        sg_put_u8(buf, pfl)?
+        sg_put_u32(buf, sg_rel_local(ectx, pm.local_id)?)?
+        sg_put_str(buf, hir.pool.sym_text(pm.name_sym))?
+        pi += 1
+    }
+
+    // Locals
+    sg_put_u32(buf, body.local_len)?
+    let mut li: i64 = 0
+    while li < hir_i64(body.local_len) {
+        let loc = hir.locals.index_get(hir_i64(body.local_start) + li)
+        if loc.closure_id != HIR_NONE || loc.field_proj_id != HIR_NONE {
+            return Err("sg: closure/field_proj local unsupported")
+        }
+        let mut lfl: u8 = 0
+        if loc.is_mut { lfl = lfl | 1 }
+        if loc.is_param { lfl = lfl | 2 }
+        if loc.is_tls_ref { lfl = lfl | 4 }
+        if loc.is_effects_of_cb { lfl = lfl | 8 }
+        sg_put_str(buf, hir.pool.sym_text(loc.name_sym))?
+        sg_put_str(buf, hir.pool.canonical_type_key(loc.type_id))?
+        sg_put_u8(buf, lfl)?
+        li += 1
+    }
+
+    // Root block
+    sg_encode_block(hir, ectx, body.root_block, buf)?
+    return Ok(void)
+}
+
+// ── 4. Hydrator: Compact Bytes -> Resolved `HirBody` on Imported `HirFunc` ────
+
+struct SgDecCtx {
+    fn_def_id: DefId,
+    local_base: u32,
+    local_len: u32,
+}
+
+fn sg_abs_local(dctx: SgDecCtx, rel: u32) -> LocalId {
+    if rel == HIR_NONE || rel >= dctx.local_len { return HIR_NONE }
+    return dctx.local_base + rel
+}
+
+fn sg_decode_callee_ref(hir: TypedHir, ctx: HirResolveContext, mut r: SgReader) -> Result[(DefId, SgReader), String] {
+    let (present, r0) = sg_read_u8(r)?; r = r0
+    if present == 0 { return Ok((HIR_NONE, r)) }
+    let (def_pkg, r1) = sg_read_str(r)?
+    let (fname, r2) = sg_read_str(r1)?
+    let (owner_key, r3) = sg_read_str(r2)?
+    let (link_str, r4) = sg_read_str(r3)?
+    let (ret_key, r5) = sg_read_str(r4)?
+    let (cb_flags, r6) = sg_read_u32(r5)?
+    let (eff_flags, r7) = sg_read_u64(r6)?
+    let (eff_mask, r8) = sg_read_u64(r7)?
+    let (tp_len, r9) = sg_read_u32(r8)?
+    let (is_meth_b, r10) = sg_read_u8(r9)?
+    let (is_ext_b, r11) = sg_read_u8(r10)?
+    let (plen, r12) = sg_read_u32(r11)?; r = r12
+
+    let ptypes = DomainVec[TypeId].with_capacity(hir_i64(plen))
+    defer ptypes.destroy()
+    let mut pi: i64 = 0
+    while pi < hir_i64(plen) {
+        let (pk, rn) = sg_read_str(r)?; r = rn
+        ptypes.push(hir_resolve_type_key_str(hir, ctx, pk))
+        pi += 1
+    }
+
+    // Check if an existing function in `hir.funcs` already has this exact `link_sym`
+    let mut fi: i64 = 0
+    while fi < hir.funcs.len() {
+        let ef = hir.funcs.index_get(fi)
+        if str_eq(hir.pool.sym_text(ef.link_sym), link_str) && !str_eq(link_str, "") {
+            return Ok((hir_u32(fi), r))
+        }
+        fi += 1
+    }
+
+    // Otherwise synthesize an `is_imported = true` declaration stub!
+    let new_fid = hir_u32(hir.funcs.len())
+    let p_start = hir_u32(hir.params.len())
+    pi = 0
+    while pi < ptypes.len() {
+        let pty = ptypes.index_get(pi)
+        hir.params.push(HirParam {
+            name_sym: hir.pool.intern_sym("p" + hir_fmt_i64(pi)),
+            type_id: pty,
+            is_mut: false,
+            is_move: false,
+            is_self: false,
+            is_callback: hir.pool.is_callable(pty),
+            local_id: HIR_NONE,
+        })
+        pi += 1
+    }
+    let owner_tid = if str_eq(owner_key, "") { HIR_NONE } else { hir_resolve_type_key_str(hir, ctx, owner_key) }
+    let ret_tid = hir_resolve_type_key_str(hir, ctx, ret_key)
+    let is_ext = is_ext_b != 0
+    let pkg_abi_bit: u32 = if !is_ext { CBPIR_FN_PACKAGE_ABI } else { 0 }
+    let clean_flags = (cb_flags & ~(CBPIR_FN_WEAK_ODR | CBPIR_FN_SHARED_MONO)) | CBPIR_FN_IMPORTED | pkg_abi_bit
+    hir.funcs.push(HirFunc {
+        def_id: new_fid,
+        name_sym: hir.pool.intern_sym(fname),
+        link_sym: hir.pool.intern_sym(link_str),
+        export_sym: HIR_NONE,
+        defining_pkg_sym: hir.pool.intern_sym_opt(def_pkg),
+        owner_type_id: owner_tid,
+        impl_id: HIR_NONE,
+        is_pub: true,
+        is_imported: true,
+        is_method: is_meth_b != 0,
+        is_extern: is_ext,
+        is_comptime: false,
+        is_generic: tp_len > 0,
+        is_poly_witness: tp_len > 0,
+        type_param_start: 0,
+        type_param_len: tp_len,
+        param_start: p_start,
+        param_len: plen,
+        ret_type: ret_tid,
+        cbpir_flags: clean_flags,
+        effect_flags: eff_flags,
+        effects_of_param_mask: eff_mask,
+        body_id: HIR_NONE,
+        span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+    })
+    return Ok((new_fid, r))
+}
+
+fn sg_decode_pat(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: SgReader) -> Result[(PatId, SgReader), String] {
+    let (present, r0) = sg_read_u8(r)?; r = r0
+    if present == 0 { return Ok((HIR_NONE, r)) }
+    let (pkind, r1) = sg_read_u16(r)?
+    let (pflags, r2) = sg_read_u16(r1)?
+    let (tkey, r3) = sg_read_str(r2)?
+    let (rel_lid, r4) = sg_read_u32(r3)?
+    let (bname, r5) = sg_read_str(r4)?; r = r5
+    let ty = hir_resolve_type_key_str(hir, ctx, tkey)
+    let lid = sg_abs_local(dctx, rel_lid)
+    let d0 = if pkind == HIR_PAT_BIND && !str_eq(bname, "") { hir.pool.intern_sym(bname) } else { 0 }
+    let pid = hir.alloc_pat(pkind, pflags, ty, lid, AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }, d0, 0)
+    return Ok((pid, r))
+}
+
+fn sg_decode_expr_list(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: SgReader,
+                       out_vec: DomainVec[u32]) -> Result[SgReader, String] {
+    let (cnt, r0) = sg_read_u32(r)?; r = r0
+    let mut i: i64 = 0
+    while i < hir_i64(cnt) {
+        let (eid, rn) = sg_decode_expr(hir, ctx, dctx, r)?; r = rn
+        out_vec.push(eid)
+        i += 1
+    }
+    return Ok(r)
+}
+
+fn sg_decode_expr(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: SgReader) -> Result[(ExprId, SgReader), String] {
+    let (present, r0) = sg_read_u8(r)?; r = r0
+    if present == 0 { return Ok((HIR_NONE, r)) }
+    let (ekind, r1) = sg_read_u16(r)?
+    let (eflags, r2) = sg_read_u16(r1)?
+    let (tkey, r3) = sg_read_str(r2)?; r = r3
+    let ty = hir_resolve_type_key_str(hir, ctx, tkey)
+    let zspan = AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }
+
+    let mut d0: u32 = 0
+    let mut d1: u32 = 0
+    let mut d2: u32 = 0
+    let mut d3: u32 = 0
+
+    if ekind == HIR_EXPR_INT || ekind == HIR_EXPR_FLOAT || ekind == HIR_EXPR_STR || ekind == HIR_EXPR_CHAR {
+        let (txt, rn) = sg_read_str(r)?; r = rn
+        d0 = hir.pool.intern_sym(txt)
+    } else if ekind == HIR_EXPR_BOOL {
+        let (bv, rn) = sg_read_u32(r)?; r = rn
+        d0 = bv
+    } else if ekind == HIR_EXPR_VOID {
+        // nothing
+    } else if ekind == HIR_EXPR_LOCAL {
+        let (rel, rn) = sg_read_u32(r)?; r = rn
+        d0 = sg_abs_local(dctx, rel)
+    } else if ekind == HIR_EXPR_FN_REF {
+        let (cfid, rn) = sg_decode_callee_ref(hir, ctx, r)?; r = rn
+        d0 = cfid
+    } else if ekind == HIR_EXPR_UNARY {
+        let (op, r_op) = sg_read_u32(r)?
+        let (sub, r_sub) = sg_decode_expr(hir, ctx, dctx, r_op)?; r = r_sub
+        d0 = op; d1 = sub
+    } else if ekind == HIR_EXPR_BINARY {
+        let (op, r_op) = sg_read_u32(r)?
+        let (lhs, r_l) = sg_decode_expr(hir, ctx, dctx, r_op)?
+        let (rhs, r_r) = sg_decode_expr(hir, ctx, dctx, r_l)?; r = r_r
+        d0 = op; d1 = lhs; d2 = rhs
+    } else if ekind == HIR_EXPR_ORELSE || ekind == HIR_EXPR_CATCH || ekind == HIR_EXPR_INDEX {
+        let (e0, rl) = sg_decode_expr(hir, ctx, dctx, r)?
+        let (e1, rr) = sg_decode_expr(hir, ctx, dctx, rl)?; r = rr
+        d0 = e0; d1 = e1
+    } else if ekind == HIR_EXPR_TRY || ekind == HIR_EXPR_NEW {
+        let (e0, rl) = sg_decode_expr(hir, ctx, dctx, r)?; r = rl
+        d0 = e0
+        if ekind == HIR_EXPR_TRY { d1 = HIR_NONE }
+    } else if ekind == HIR_EXPR_CAST {
+        let (e0, rl) = sg_decode_expr(hir, ctx, dctx, r)?
+        let (ckey, rr) = sg_read_str(rl)?; r = rr
+        d0 = e0; d1 = hir_resolve_type_key_str(hir, ctx, ckey)
+    } else if ekind == HIR_EXPR_FIELD {
+        let (e0, rl) = sg_decode_expr(hir, ctx, dctx, r)?
+        let (fnm, rm) = sg_read_str(rl)?
+        let (fidx, rr) = sg_read_u32(rm)?; r = rr
+        d0 = e0; d1 = hir.pool.intern_sym(fnm); d2 = fidx
+    } else if ekind == HIR_EXPR_STRUCT_LIT {
+        let (skey, r_sk) = sg_read_str(r)?
+        let stid = hir_resolve_type_key_str(hir, ctx, skey)
+        let sdef = hir_base_type_def_id(hir, stid)
+        let items = DomainVec[u32].with_capacity(4); defer items.destroy()
+        r = sg_decode_expr_list(hir, ctx, dctx, r_sk, items)?
+        d0 = sdef; d1 = hir.push_extra_vec(items); d2 = hir_u32(items.len())
+    } else if ekind == HIR_EXPR_ARRAY_LIT || ekind == HIR_EXPR_TUPLE_LIT {
+        let items = DomainVec[u32].with_capacity(4); defer items.destroy()
+        r = sg_decode_expr_list(hir, ctx, dctx, r, items)?
+        d0 = hir.push_extra_vec(items); d1 = hir_u32(items.len())
+    } else if ekind == HIR_EXPR_ENUM_CTOR {
+        let (vname, rv) = sg_read_str(r)?
+        let (has_p, rp) = sg_read_u8(rv)?; r = rp
+        d0 = hir.pool.intern_sym(vname)
+        d1 = HIR_NONE
+        if has_p != 0 {
+            let (pe, rpe) = sg_decode_expr(hir, ctx, dctx, r)?; r = rpe
+            d1 = pe
+        }
+    } else if ekind == HIR_EXPR_IF {
+        let (ce, rc) = sg_decode_expr(hir, ctx, dctx, r)?
+        let (tb, rt) = sg_decode_block(hir, ctx, dctx, rc)?
+        let (has_el, rel) = sg_read_u8(rt)?; r = rel
+        d0 = ce; d1 = tb; d2 = HIR_NONE
+        if has_el != 0 {
+            let (ee, ree) = sg_decode_expr(hir, ctx, dctx, r)?; r = ree
+            d2 = ee
+        }
+    } else if ekind == HIR_EXPR_WITH || ekind == HIR_EXPR_BLOCK || ekind == HIR_EXPR_UNSAFE {
+        let (bid, rb) = sg_decode_block(hir, ctx, dctx, r)?
+        let (extra1, re) = sg_read_u32(rb)?; r = re
+        d0 = bid; d1 = extra1
+    } else if ekind == HIR_EXPR_SUSPEND {
+        let (snm, rs) = sg_read_str(r)?
+        let items = DomainVec[u32].with_capacity(2); defer items.destroy()
+        r = sg_decode_expr_list(hir, ctx, dctx, rs, items)?
+        d0 = hir.pool.intern_sym(snm); d1 = hir.push_extra_vec(items); d2 = hir_u32(items.len())
+    } else if ekind == HIR_EXPR_INDIRECT_CALL {
+        let (ce, rc) = sg_decode_expr(hir, ctx, dctx, r)?
+        let items = DomainVec[u32].with_capacity(4); defer items.destroy()
+        let ra = sg_decode_expr_list(hir, ctx, dctx, rc, items)?
+        let (rel_loc, rl) = sg_read_u32(ra)?; r = rl
+        d0 = ce; d1 = hir.push_extra_vec(items); d2 = hir_u32(items.len()); d3 = sg_abs_local(dctx, rel_loc)
+    } else if ekind == HIR_EXPR_CALL || ekind == HIR_EXPR_METHOD_CALL {
+        let (ctag, r_tag) = sg_read_u8(r)?; r = r_tag
+        let mut btarg_ty: TypeId = HIR_NONE
+        if ctag == 2 {
+            let (bname, rb1) = sg_read_str(r)?
+            let (has_bt, rb2) = sg_read_u8(rb1)?; r = rb2
+            d0 = HIR_NONE
+            d3 = hir.pool.intern_sym(bname)
+            if has_bt != 0 {
+                let (btk, rb3) = sg_read_str(r)?; r = rb3
+                btarg_ty = hir_resolve_type_key_str(hir, ctx, btk)
+            }
+        } else if ctag == 3 {
+            let (mname, rm1) = sg_read_str(r)?
+            let (mret_k, rm2) = sg_read_str(rm1)?
+            let (mno_s, rm3) = sg_read_u8(rm2)?; r = rm3
+            let tm_idx = hir_u32(hir.trait_methods.len())
+            hir.trait_methods.push(HirTraitMethodDef {
+                trait_id: HIR_NONE,
+                name_sym: hir.pool.intern_sym(mname),
+                param_start: 0,
+                param_len: 0,
+                ret_type: hir_resolve_type_key_str(hir, ctx, mret_k),
+                has_self: true,
+                is_mut_self: false,
+                is_no_suspend: mno_s != 0,
+                span: zspan,
+            })
+            d0 = HIR_NONE
+            d3 = tm_idx
+        } else {
+            let (cfid, rc1) = sg_decode_callee_ref(hir, ctx, r)?; r = rc1
+            d0 = cfid
+        }
+        let args = DomainVec[u32].with_capacity(4); defer args.destroy()
+        r = sg_decode_expr_list(hir, ctx, dctx, r, args)?
+        let arg_count = hir_u32(args.len())
+        if btarg_ty != HIR_NONE { args.push(btarg_ty) }
+        d1 = hir.push_extra_vec(args)
+        d2 = arg_count
+
+        let eid = hir.alloc_expr(ekind, eflags, ty, zspan, d0, d1, d2, d3)
+        let (has_ms, rms) = sg_read_u8(r)?; r = rms
+        if has_ms != 0 {
+            let (gfid, rg1) = sg_decode_callee_ref(hir, ctx, r)?
+            let (eff_m, rg2) = sg_read_u64(rg1)?
+            let (tlen, rg3) = sg_read_u32(rg2)?; r = rg3
+            let tvec = DomainVec[u32].with_capacity(hir_i64(tlen)); defer tvec.destroy()
+            let mut ti: i64 = 0
+            while ti < hir_i64(tlen) {
+                let (tk, rtk) = sg_read_str(r)?; r = rtk
+                tvec.push(hir_resolve_type_key_str(hir, ctx, tk))
+                ti += 1
+            }
+            if gfid != HIR_NONE {
+                let ts: u32 = if tvec.len() > 0 { hir.push_extra_vec(tvec) } else { 0 }
+                hir.mono_sites.push(HirMonoCallSite {
+                    expr_id: eid,
+                    generic_fn_id: gfid,
+                    targ_start: ts,
+                    targ_len: hir_u32(tvec.len()),
+                    eff_susp_mask: eff_m,
+                    caller_fn_id: dctx.fn_def_id,
+                })
+            }
+        }
+        return Ok((eid, r))
+    } else {
+        return Err("sg: unknown expr kind decode")
+    }
+
+    let eid = hir.alloc_expr(ekind, eflags, ty, zspan, d0, d1, d2, d3)
+    return Ok((eid, r))
+}
+
+fn sg_decode_stmt(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: SgReader) -> Result[(StmtId, SgReader), String] {
+    let (skind, r1) = sg_read_u16(r)?
+    let (sflags, r2) = sg_read_u16(r1)?
+    let (tkey, r3) = sg_read_str(r2)?; r = r3
+    let ty = hir_resolve_type_key_str(hir, ctx, tkey)
+    let zspan = AstSpan { tok_start: 0, tok_end: 0, file_id: 0 }
+    let mut d0: u32 = 0
+    let mut d1: u32 = 0
+    let mut d2: u32 = 0
+    let mut d3: u32 = 0
+
+    if skind == HIR_STMT_LET {
+        let (pid, rp) = sg_decode_pat(hir, ctx, dctx, r)?
+        let (ie, ri) = sg_decode_expr(hir, ctx, dctx, rp)?
+        let (rel, rl) = sg_read_u32(ri)?; r = rl
+        d0 = pid; d1 = ie; d2 = sg_abs_local(dctx, rel)
+    } else if skind == HIR_STMT_ASSIGN {
+        let (op, ro) = sg_read_u32(r)?
+        let (lhs, rl) = sg_decode_expr(hir, ctx, dctx, ro)?
+        let (rhs, rr) = sg_decode_expr(hir, ctx, dctx, rl)?; r = rr
+        d0 = op; d1 = lhs; d2 = rhs
+    } else if skind == HIR_STMT_EXPR || skind == HIR_STMT_DEFER || skind == HIR_STMT_ERRDEFER {
+        let (e0, re) = sg_decode_expr(hir, ctx, dctx, r)?; r = re
+        d0 = e0
+    } else if skind == HIR_STMT_RETURN {
+        let (hv, rh) = sg_read_u8(r)?; r = rh
+        d0 = HIR_NONE
+        if hv != 0 {
+            let (e0, re) = sg_decode_expr(hir, ctx, dctx, r)?; r = re
+            d0 = e0
+        }
+    } else if skind == HIR_STMT_WHILE {
+        let (ce, rc) = sg_decode_expr(hir, ctx, dctx, r)?
+        let (bd, rb) = sg_decode_block(hir, ctx, dctx, rc)?; r = rb
+        d0 = ce; d1 = bd
+    } else if skind == HIR_STMT_FOR {
+        let (se, rs) = sg_decode_expr(hir, ctx, dctx, r)?
+        let (bd, rb) = sg_decode_block(hir, ctx, dctx, rs)?
+        let (he, rhe) = sg_read_u8(rb)?; r = rhe
+        d0 = se; d1 = bd; d2 = HIR_NONE
+        if he != 0 {
+            let (ee, ree) = sg_decode_expr(hir, ctx, dctx, r)?; r = ree
+            d2 = ee
+        }
+        let (rel_i, rli) = sg_read_u32(r)?; r = rli
+        d3 = sg_abs_local(dctx, rel_i)
+    }
+    let sid = hir.alloc_stmt(skind, sflags, ty, zspan, d0, d1, d2, d3)
+    return Ok((sid, r))
+}
+
+fn sg_decode_block(hir: TypedHir, ctx: HirResolveContext, dctx: SgDecCtx, mut r: SgReader) -> Result[(u32, SgReader), String] {
+    let (sdepth, r1) = sg_read_u32(r)?
+    let (slen, r2) = sg_read_u32(r1)?; r = r2
+    let stmts = DomainVec[u32].with_capacity(hir_i64(slen)); defer stmts.destroy()
+    let mut i: i64 = 0
+    while i < hir_i64(slen) {
+        let (sid, rn) = sg_decode_stmt(hir, ctx, dctx, r)?; r = rn
+        stmts.push(sid)
+        i += 1
+    }
+    let (htail, rt) = sg_read_u8(r)?; r = rt
+    let mut tail_e: u32 = HIR_NONE
+    if htail != 0 {
+        let (te, rte) = sg_decode_expr(hir, ctx, dctx, r)?; r = rte
+        tail_e = te
+    }
+    let sstart = hir.push_extra_vec(stmts)
+    let bid = hir_u32(hir.blocks.len())
+    hir.blocks.push(HirBlock {
+        block_id: bid,
+        stmt_start: sstart,
+        stmt_len: hir_u32(stmts.len()),
+        tail_expr: tail_e,
+        scope_depth: sdepth,
+        span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+    })
+    return Ok((bid, r))
+}
+
+pub fn hir_hydrate_exported_generic_body(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId,
+                                         blob: DomainBytes, off: u32, len: u32) -> void {
+    if len == 0 || hir_i64(off) + hir_i64(len) > blob.len() { return }
+    let r = SgReader { bytes: blob, pos: hir_i64(off), end: hir_i64(off) + hir_i64(len) }
+    sg_hydrate_body_inner(hir, ctx, fn_def_id, r) catch { return }
+}
+
+pub fn hir_hydrate_all_exported_generic_bodies(hir: TypedHir, ctx: HirResolveContext,
+                                               imports: PkgExports, first_fn_id: u32) -> void {
+    if imports.generic_templates.len() == 0 { return }
+    let base = hir_i64(first_fn_id)
+    let mut i: i64 = 0
+    while i < imports.funcs.len() {
+        let ef = imports.funcs.index_get(i)
+        if ef.template_len > 0 && base + i < hir.funcs.len() {
+            hir_hydrate_exported_generic_body(
+                hir, ctx, hir_u32(base + i),
+                imports.generic_templates, ef.template_off, ef.template_len,
+            )
+        }
+        i += 1
+    }
+}
+
+fn sg_hydrate_body_inner(hir: TypedHir, ctx: HirResolveContext, fn_def_id: DefId, mut r: SgReader) -> Result[void, String] {
+    let (magic, r0) = sg_read_u32(r)?
+    if magic != KGTM_MAGIC { return Err("sg: bad magic") }
+    let (bflags, r1) = sg_read_u8(r0)?
+    let (bound_n, r2) = sg_read_u32(r1)?; r = r2
+
+    let mut bi: i64 = 0
+    while bi < hir_i64(bound_n) {
+        let (pidx, rb1) = sg_read_u32(r)?
+        let (tname, rb2) = sg_read_str(rb1)?; r = rb2
+        let tid = ctx.trait_by_name.get(tname) ?? HIR_NONE
+        hir.type_param_bounds.push(HirTypeParamBound {
+            owner_fn_id: fn_def_id,
+            param_idx: pidx,
+            trait_id: tid,
+            trait_sym: hir.pool.intern_sym(tname),
+        })
+        bi += 1
+    }
+
+    let f = hir.funcs.index_get(hir_i64(fn_def_id))
+    let (plen, r3) = sg_read_u32(r)?; r = r3
+    let p_rel_locals = DomainVec[u32].with_capacity(hir_i64(plen)); defer p_rel_locals.destroy()
+    let p_flags_vec = DomainVec[u8].with_capacity(hir_i64(plen)); defer p_flags_vec.destroy()
+    let p_names_vec = DomainVec[String].with_capacity(hir_i64(plen)); defer p_names_vec.destroy()
+    let mut pi: i64 = 0
+    while pi < hir_i64(plen) {
+        let (pfl, rp1) = sg_read_u8(r)?
+        let (prel, rp2) = sg_read_u32(rp1)?
+        let (pnm, rp3) = sg_read_str(rp2)?; r = rp3
+        p_flags_vec.push(pfl)
+        p_rel_locals.push(prel)
+        p_names_vec.push(pnm)
+        pi += 1
+    }
+
+    let (loc_len, r4) = sg_read_u32(r)?; r = r4
+    let local_base = hir_u32(hir.locals.len())
+    let mut li: i64 = 0
+    while li < hir_i64(loc_len) {
+        let (lnm, rl1) = sg_read_str(r)?
+        let (ltk, rl2) = sg_read_str(rl1)?
+        let (lfl, rl3) = sg_read_u8(rl2)?; r = rl3
+        let lty = hir_resolve_type_key_str(hir, ctx, ltk)
+        let nlid = hir_u32(hir.locals.len())
+        hir.locals.push(HirLocal {
+            local_id: nlid,
+            name_sym: hir.pool.intern_sym(lnm),
+            type_id: lty,
+            is_mut: (lfl & 1) != 0,
+            is_param: (lfl & 2) != 0,
+            is_unique: hir.pool.is_unique(lty),
+            is_tls_ref: (lfl & 4) != 0,
+            is_effects_of_cb: (lfl & 8) != 0,
+            closure_id: HIR_NONE,
+            field_proj_id: HIR_NONE,
+            loan_owner_local: HIR_NONE,
+            span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+        })
+        li += 1
+    }
+
+    let dctx = SgDecCtx {
+        fn_def_id: fn_def_id,
+        local_base: local_base,
+        local_len: loc_len,
+    }
+
+    // Bind hydrated param flags, names, and local_ids on `hir.params`
+    pi = 0
+    while pi < hir_i64(plen) && pi < hir_i64(f.param_len) {
+        let pidx = hir_i64(f.param_start) + pi
+        let mut pm = hir.params.index_get(pidx)
+        let pfl = p_flags_vec.index_get(pi)
+        pm.is_mut = (pfl & 1) != 0
+        pm.is_move = (pfl & 2) != 0
+        pm.is_self = (pfl & 4) != 0
+        let pnm = p_names_vec.index_get(pi)
+        if !str_eq(pnm, "") { pm.name_sym = hir.pool.intern_sym(pnm) }
+        pm.local_id = sg_abs_local(dctx, p_rel_locals.index_get(pi))
+        let mut pref = hir.params
+        pref.index_set(pidx, pm)
+        pi += 1
+    }
+
+    let new_body_id = hir_u32(hir.bodies.len())
+    hir.bodies.push(HirBody {
+        body_id: new_body_id,
+        fn_id: fn_def_id,
+        root_block: HIR_NONE,
+        local_start: local_base,
+        local_len: loc_len,
+        drop_start: 0,
+        drop_len: 0,
+        cfg_block_count: 0,
+        has_defer: (bflags & 1) != 0,
+        has_errdefer: (bflags & 2) != 0,
+        may_suspend: (bflags & 4) != 0,
+        is_poly_witness: false,
+    })
+
+    let (root_blk, _rend) = sg_decode_block(hir, ctx, dctx, r)?
+    let mut b_upd = hir.bodies.index_get(hir_i64(new_body_id))
+    b_upd.root_block = root_blk
+    let mut bref = hir.bodies
+    bref.index_set(hir_i64(new_body_id), b_upd)
+
+    let mut f_upd = hir.funcs.index_get(hir_i64(fn_def_id))
+    f_upd.body_id = new_body_id
+    let mut fref = hir.funcs
+    fref.index_set(hir_i64(fn_def_id), f_upd)
+    return Ok(void)
+}

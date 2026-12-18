@@ -27,6 +27,7 @@ import stage1.pir.hir_to_cbpir_agg.{
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
     h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_map_ty, h2c_u32,
 }
+import stage1.pir.cbpir_preopt.{cbpir_preopt_pool}
 import stage1.pir.hir_to_cbpir_expr.{h2c_lower_block, h2c_lower_expr}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
@@ -86,7 +87,8 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
         if f.is_pub {
             flags = flags | CBPIR_FN_IS_PUB
             if !f.is_extern && !is_entry_main { flags = flags | CBPIR_FN_PACKAGE_ABI }
-        } else if !f.is_extern && !f.is_imported && !is_entry_main && exp_str == "" {
+        } else if !f.is_extern && !f.is_imported && !is_entry_main && exp_str == "" &&
+                  (flags & CBPIR_FN_PACKAGE_ABI) == 0 {
             // Private package-local function: hidden/internal linkage, never collides across packages
             flags = flags | CBPIR_FN_WEAK_ODR
         }
@@ -386,6 +388,11 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
     while bi < ctx.hir.bodies.len() {
         let body = ctx.hir.bodies.index_get(bi)
         let f = ctx.hir.funcs.index_get(hir_i64(body.fn_id))
+        // Hydrated upstream generic templates exist solely for local specialization; never emit pods for them!
+        if f.is_imported {
+            bi += 1
+            continue
+        }
         // Skip unspecialized trait-bounded generic templates (their concrete specializations emit full pods!)
         if f.is_generic && f.is_poly_witness && ctx.hir.fn_has_trait_bounds(f.def_id) {
             bi += 1
@@ -533,6 +540,7 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
     h2c_emit_globals_and_vtables(mut ctx)?
     h2c_emit_files(mut ctx, file_paths)?
     h2c_emit_function_pods(mut ctx)?
+    cbpir_preopt_pool(ctx.pool)?
 
     // Offset every pod's scopes_start past the contiguous spans slice in section 13 (SpanScopeTab).
     let span_total = h2c_u32(ctx.pool.spans.len())

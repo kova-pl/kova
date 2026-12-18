@@ -33,8 +33,11 @@ import stage1.pir.cbpir_cgu.{
     CBPIR_CGU_MODE_AUTO, CbpirCguOptions, cbpir_destroy_cgu_shards, cbpir_partition_cgus,
 }
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_NONE,
-    cbpir_read_func, cbpir_read_section_dir, cbpir_validate_blob,
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_SHARED_MONO,
+    CBPIR_MOD_HAS_CORO, CBPIR_MOD_HAS_TLS, CBPIR_NONE,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST, CBPIR_OP_MUST_TAIL_CALL,
+    cbpir_read_const, cbpir_read_func, cbpir_read_inst, cbpir_read_pod,
+    cbpir_read_section_dir, cbpir_read_sym_str, cbpir_read_type, cbpir_validate_blob,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
@@ -151,10 +154,13 @@ fn qbuild_resolve_direct_triple(target_triple: String) -> String {
     return ""
 }
 
+const QBUILD_MONO_HANDLE_TAG: u32 = 0x80000000
+
 fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, cbpir_digest: u64,
                           shard_id: u32, shard_count: i64, is_entry: bool) -> String {
+    let no_merge = if unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } != "" { "1" } else { "0" }
     return blake3_hex(
-        "kova-m22-obj-v1\n" + pkg_name + "\n" + query_u64_hex(cbpir_digest) +
+        "kova-m22-obj-v2\n" + pkg_name + "\n" + query_u64_hex(cbpir_digest) +
         "\nshard=" + i64_text(qdb_i64(shard_id)) + "/" + i64_text(shard_count) +
         "\nentry=" + (if is_entry { "1" } else { "0" }) +
         "\nopt=" + i64_text(cfg.opt_level) +
@@ -162,12 +168,65 @@ fn qbuild_shard_cache_key(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dige
         "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)) +
         "\nshared=" + (if cfg.shared { "1" } else { "0" }) +
         "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }) +
+        "\nnomerge=" + no_merge +
         "\nbackend=" + qbuild_direct_tag(cfg)
     )
 }
 
 fn qbuild_cas_rel_obj(key: String) -> String {
     return "m22-obj/" + str_slice(key, 0, 2) + "/" + key + ".o"
+}
+
+fn qbuild_cas_rel_mono_obj(key: String) -> String {
+    return "m22-mono/" + str_slice(key, 0, 2) + "/" + key + ".o"
+}
+
+fn qbuild_mono_fn_cache_key(cfg: QbuildBackendConfig, blob: DomainBytes, fid: u32) -> String {
+    let fd = cbpir_read_func(blob, fid) catch { return "" }
+    if fd.pod_index == CBPIR_NONE { return "" }
+    let link_name = cbpir_read_sym_str(blob, fd.link_sym) catch { return "" }
+    let pod = cbpir_read_pod(blob, fd.pod_index) catch { return "" }
+    let mut h: u64 = 0xcbf29ce484222325
+    h = qdb_fnv_mix_u64(h, qdb_u64(fd.flags))
+    h = qdb_fnv_mix_u64(h, fd.effect_mask)
+    h = qdb_fnv_mix_u64(h, qdb_u64(pod.blocks_len))
+    h = qdb_fnv_mix_u64(h, qdb_u64(pod.insts_len))
+    let mut ii: i64 = 0
+    while ii < qdb_i64(pod.insts_len) {
+        if let Ok(ins) = cbpir_read_inst(blob, pod.insts_start + qdb_u32(ii)) {
+            h = qdb_fnv_mix_u64(h, builtin.to[u64](ins.opcode) | (builtin.to[u64](ins.flags) << 16))
+            if ins.type_id != CBPIR_NONE {
+                if let Ok(ty) = cbpir_read_type(blob, ins.type_id) {
+                    h = qdb_fnv_mix_u64(h, builtin.to[u64](ty.kind))
+                }
+            }
+            if ins.opcode == CBPIR_OP_CONST {
+                if let Ok(cst) = cbpir_read_const(blob, ins.op0) {
+                    h = qdb_fnv_mix_u64(h, cst.bits_or_off)
+                    h = qdb_fnv_mix_u64(h, qdb_u64(cst.len_or_hi))
+                }
+            } else if ins.opcode == CBPIR_OP_CALL_RESOLVED || ins.opcode == CBPIR_OP_MUST_TAIL_CALL {
+                if let Ok(cfd) = cbpir_read_func(blob, ins.op2) {
+                    if let Ok(csym) = cbpir_read_sym_str(blob, cfd.link_sym) {
+                        h = qdb_fnv_mix_str(h, csym)
+                    }
+                }
+            }
+        }
+        ii += 1
+    }
+    let no_merge = if unsafe { keel_env_get("KOVA_NO_MERGE_FUNCTIONS") } != "" { "1" } else { "0" }
+    return blake3_hex(
+        "kova-m22-mono-v1\n" + link_name +
+        "\nbody=" + query_u64_hex(h) +
+        "\nopt=" + i64_text(cfg.opt_level) +
+        "\ntarget=" + cfg.target_triple +
+        "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)) +
+        "\nshared=" + (if cfg.shared { "1" } else { "0" }) +
+        "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }) +
+        "\nnomerge=" + no_merge +
+        "\nbackend=" + qbuild_direct_tag(cfg)
+    )
 }
 
 fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
@@ -265,7 +324,29 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
     let shards = cbpir_partition_cgus(cbpir_bytes, eff_max_cgus, cgu_opts)?
     defer cbpir_destroy_cgu_shards(shards)
 
-    let handles = DomainVec[CguObjectHandle].with_capacity(shards.len())
+    // Collect cross-package shareable monomorphizations (`CBPIR_FN_SHARED_MONO`) for package-independent CAS `.o` reuse!
+    let shared_mono_fids = DomainVec[u32].with_capacity(8)
+    defer shared_mono_fids.destroy()
+    let can_split_monos = (hdr.module_flags & (CBPIR_MOD_HAS_TLS | CBPIR_MOD_HAS_CORO)) == 0 &&
+        unsafe { keel_env_get("KOVA_SHARE_GENERICS") } != "0"
+    if can_split_monos {
+        if let Ok(fn_dir) = cbpir_read_section_dir(cbpir_bytes, 6) {
+            let fcnt = builtin.bitcast[i64](fn_dir.count)
+            let mut fi: i64 = 0
+            while fi < fcnt {
+                let fid = qdb_u32(fi)
+                if let Ok(fd) = cbpir_read_func(cbpir_bytes, fid) {
+                    let is_def = (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 && fd.pod_index != CBPIR_NONE
+                    if is_def && (fd.flags & CBPIR_FN_SHARED_MONO) != 0 {
+                        shared_mono_fids.push(fid)
+                    }
+                }
+                fi += 1
+            }
+        }
+    }
+
+    let handles = DomainVec[CguObjectHandle].with_capacity(shards.len() + shared_mono_fids.len())
     let mut cas_hits: i64 = 0
     let mut cas_misses: i64 = 0
     let use_cas = !cfg.no_cache && !str_eq(cfg.cache_root, "")
@@ -273,8 +354,18 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
     let mut si: i64 = 0
     while si < shards.len() {
         let sh = shards.index_get(si)
+        let filtered_fns = DomainVec[u32].with_capacity(sh.fn_ids.len())
+        let mut sfi: i64 = 0
+        while sfi < sh.fn_ids.len() {
+            let fn_id = sh.fn_ids.index_get(sfi)
+            if !vec_contains_u32(shared_mono_fids, fn_id) {
+                filtered_fns.push(fn_id)
+            }
+            sfi += 1
+        }
         let key = qbuild_shard_cache_key(cfg, pkg_name, cbpir_digest, sh.shard_id, shards.len(), is_entry)
-        let shard_fns: Option[DomainVec[u32]] = if shards.len() > 1 { Some(sh.fn_ids) } else { None }
+        let use_explicit_shard = shards.len() > 1 || shared_mono_fids.len() > 0
+        let shard_fns: Option[DomainVec[u32]] = if use_explicit_shard { Some(filtered_fns) } else { None }
         let mut stored_path = ""
 
         if use_cas {
@@ -289,25 +380,25 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
                 } else {
                     cas_misses += 1
                     let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
-                    if str_eq(scratch, "") { handles.destroy(); return Err("cannot create temp dir for object") }
+                    if str_eq(scratch, "") { filtered_fns.destroy(); handles.destroy(); return Err("cannot create temp dir for object") }
                     let tmp_obj = host_path_join(scratch, "cgu.o")
                     let emitted = qbuild_emit_one_shard_object(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj)
                     if let Err(emsg) = emitted {
                         unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
-                        handles.destroy()
+                        filtered_fns.destroy(); handles.destroy()
                         return Err(emsg)
                     }
                     let obj_bytes = qbuild_read_file_bytes(tmp_obj) catch rerr {
                         unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
-                        handles.destroy()
+                        filtered_fns.destroy(); handles.destroy()
                         return Err(rerr)
                     }
                     unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
                     let _dig = build_cas_put(cas, obj_bytes) catch perr {
-                        obj_bytes.drop(); handles.destroy(); return Err(perr)
+                        obj_bytes.drop(); filtered_fns.destroy(); handles.destroy(); return Err(perr)
                     }
                     cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
-                        obj_bytes.drop(); handles.destroy(); return Err("cannot publish cached object: " + perr)
+                        obj_bytes.drop(); filtered_fns.destroy(); handles.destroy(); return Err("cannot publish cached object: " + perr)
                     }
                     obj_bytes.drop()
                     stored_path = full_obj
@@ -319,17 +410,82 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
             cas_misses += 1
             let fallback_path = host_path_join(cfg.fallback_obj_dir, key + ".o")
             let emitted = qbuild_emit_one_shard_object(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path)
-            if let Err(emsg) = emitted { handles.destroy(); return Err(emsg) }
+            if let Err(emsg) = emitted { filtered_fns.destroy(); handles.destroy(); return Err(emsg) }
             stored_path = fallback_path
         }
 
+        let emitted_fn_cnt = qdb_u32(filtered_fns.len())
+        filtered_fns.destroy()
         handles.push(CguObjectHandle {
             cgu_index: sh.shard_id,
             cgu_digest: query_hash_fnv64(key),
-            fn_count: qdb_u32(sh.fn_ids.len()),
+            fn_count: emitted_fn_cnt,
             object_path: stored_path,
         })
         si += 1
+    }
+
+    // Emit each `CBPIR_FN_SHARED_MONO` specialization into package-independent `m22-mono/<xx>/<mono_key>.o`!
+    let mut mi: i64 = 0
+    while mi < shared_mono_fids.len() {
+        let mfid = shared_mono_fids.index_get(mi)
+        let mkey = qbuild_mono_fn_cache_key(cfg, cbpir_bytes, mfid)
+        let single_fn = DomainVec[u32].with_capacity(1)
+        single_fn.push(mfid)
+        let mut stored_mono = ""
+        if use_cas && !str_eq(mkey, "") {
+            let rel = qbuild_cas_rel_mono_obj(mkey)
+            let full_obj = host_path_join(cfg.cache_root, rel)
+            if let Ok(cas) = build_cas_open(cfg.cache_root) {
+                defer build_cas_close(cas)
+                if cas.fs.is_file(rel) && unsafe { keel_rt_host_file_size(full_obj) } > 0 {
+                    cas.fs.touch_cache_hit(rel)
+                    cas_hits += 1
+                    stored_mono = full_obj
+                } else {
+                    cas_misses += 1
+                    let scratch = unsafe { keel_make_temp_dir("kova-m22-mo-") }
+                    if str_eq(scratch, "") { single_fn.destroy(); handles.destroy(); return Err("cannot create temp dir for mono object") }
+                    let tmp_obj = host_path_join(scratch, "mono.o")
+                    let emitted = qbuild_emit_one_shard_object(cfg, pkg_name, cbpir_bytes, false, false, Some(single_fn), tmp_obj)
+                    if let Err(emsg) = emitted {
+                        unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                        single_fn.destroy(); handles.destroy()
+                        return Err(emsg)
+                    }
+                    let obj_bytes = qbuild_read_file_bytes(tmp_obj) catch rerr {
+                        unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                        single_fn.destroy(); handles.destroy()
+                        return Err(rerr)
+                    }
+                    unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
+                    let _dig = build_cas_put(cas, obj_bytes) catch perr {
+                        obj_bytes.drop(); single_fn.destroy(); handles.destroy(); return Err(perr)
+                    }
+                    cas.fs.publish_cache_file(rel, obj_bytes) catch perr {
+                        obj_bytes.drop(); single_fn.destroy(); handles.destroy(); return Err("cannot publish cached mono object: " + perr)
+                    }
+                    obj_bytes.drop()
+                    stored_mono = full_obj
+                }
+            }
+        }
+        if str_eq(stored_mono, "") {
+            cas_misses += 1
+            let fb_key = if !str_eq(mkey, "") { mkey } else { pkg_name + "_mono_" + i64_text(qdb_i64(mfid)) }
+            let fallback_path = host_path_join(cfg.fallback_obj_dir, fb_key + ".o")
+            let emitted = qbuild_emit_one_shard_object(cfg, pkg_name, cbpir_bytes, false, false, Some(single_fn), fallback_path)
+            if let Err(emsg) = emitted { single_fn.destroy(); handles.destroy(); return Err(emsg) }
+            stored_mono = fallback_path
+        }
+        single_fn.destroy()
+        handles.push(CguObjectHandle {
+            cgu_index: QBUILD_MONO_HANDLE_TAG | mfid,
+            cgu_digest: query_hash_fnv64(mkey),
+            fn_count: 1,
+            object_path: stored_mono,
+        })
+        mi += 1
     }
     return Ok((handles, cas_hits, cas_misses))
 }
@@ -670,6 +826,7 @@ fn qbuild_link_fingerprint(output_abs: String, link_kind: u32, backend_opts: Lil
     buf_push_str(b, "\nself=" + (if backend_opts.self_link { "1" } else { "0" }))
     buf_push_str(b, "\nrsym=" + (if backend_opts.release_symbols { "1" } else { "0" }))
     buf_push_str(b, "\nbackend=" + direct_tag)
+    buf_push_str(b, "\nno_icf=" + unsafe { keel_env_get("KOVA_NO_ICF") })
     buf_push_str(b, "\nlibs=" + backend_opts.libraries + "\nlibc=" + backend_opts.libc_mode)
     let mut i: i64 = 0
     while i < objects.len() {
@@ -750,6 +907,8 @@ fn qbuild_is_sysroot_pkg(db: QueryDb, pid: u32) -> bool {
 
 fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport,
                               cfg: QbuildBackendConfig, out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+    let seen_objs = DomainMap[String, bool].with_capacity(graph.user_pkg_ids.len() * 2 + 4)
+    defer seen_objs.destroy()
     let mut extra_hits: i64 = 0
     let mut extra_misses: i64 = 0
     let mut i: i64 = 0
@@ -762,14 +921,24 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         let pkg_rep = rep.pkgs.index_get(qdb_i64(pid))
         if !ae.has_artifact { return Err("missing CBPIR artifact for package " + rec.pkg_name) }
         let is_entry = pid == graph.entry_pkg_id
-        let mut all_valid = ae.cgu_handles.len() > 0
+        let mut reg_shards: i64 = 0
+        let mut ri: i64 = 0
+        while ri < ae.cgu_handles.len() {
+            if (ae.cgu_handles.index_get(ri).cgu_index & QBUILD_MONO_HANDLE_TAG) == 0 { reg_shards += 1 }
+            ri += 1
+        }
+        let mut all_valid = ae.cgu_handles.len() > 0 && reg_shards > 0
         if all_valid {
             let mut ci: i64 = 0
             while ci < ae.cgu_handles.len() {
                 let h = ae.cgu_handles.index_get(ci)
-                let expected_key = qbuild_shard_cache_key(cfg, rec.pkg_name, ae.cbpir_digest, h.cgu_index, ae.cgu_handles.len(), is_entry)
-                if h.cgu_digest != query_hash_fnv64(expected_key) || !scan_file_exists(h.object_path) ||
-                   unsafe { keel_rt_host_file_size(h.object_path) } <= 0 {
+                let expected_key = if (h.cgu_index & QBUILD_MONO_HANDLE_TAG) != 0 {
+                    qbuild_mono_fn_cache_key(cfg, ae.cbpir_bytes, h.cgu_index & 0x7fffffff)
+                } else {
+                    qbuild_shard_cache_key(cfg, rec.pkg_name, ae.cbpir_digest, h.cgu_index, reg_shards, is_entry)
+                }
+                if str_eq(expected_key, "") || h.cgu_digest != query_hash_fnv64(expected_key) ||
+                   !scan_file_exists(h.object_path) || unsafe { keel_rt_host_file_size(h.object_path) } <= 0 {
                     all_valid = false; break
                 }
                 ci += 1
@@ -777,13 +946,27 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
         }
         if all_valid {
             let mut ci: i64 = 0
-            while ci < ae.cgu_handles.len() { out_objects.push(ae.cgu_handles.index_get(ci).object_path); ci += 1 }
+            while ci < ae.cgu_handles.len() {
+                let opath = ae.cgu_handles.index_get(ci).object_path
+                if !seen_objs.contains(opath) {
+                    let _ = seen_objs.insert(opath, true)
+                    out_objects.push(opath)
+                }
+                ci += 1
+            }
             if pkg_rep.was_green { extra_hits += ae.cgu_handles.len() }
         } else {
             let (fresh_handles, h, m) = qbuild_lower_pkg_to_cas(cfg, rec.pkg_name, ae.cbpir_digest, ae.cbpir_bytes, is_entry)?
             extra_hits += h; extra_misses += m
             let mut ci: i64 = 0
-            while ci < fresh_handles.len() { out_objects.push(fresh_handles.index_get(ci).object_path); ci += 1 }
+            while ci < fresh_handles.len() {
+                let opath = fresh_handles.index_get(ci).object_path
+                if !seen_objs.contains(opath) {
+                    let _ = seen_objs.insert(opath, true)
+                    out_objects.push(opath)
+                }
+                ci += 1
+            }
             fresh_handles.destroy()
         }
     }

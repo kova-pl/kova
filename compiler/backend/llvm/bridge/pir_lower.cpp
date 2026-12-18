@@ -138,14 +138,12 @@ void PirLowerer::attach_vtable_load_md(llvm::LoadInst* load) {
     load->setMetadata(llvm::LLVMContext::MD_alias_scope, md_vtable_scope_);
     load->setMetadata(llvm::LLVMContext::MD_noalias, md_stack_scope_);
 }
-
 void PirLowerer::attach_nonnull_if_ref(llvm::LoadInst* load, uint32_t type_id) {
     const auto* t = types_.raw_type(type_id);
     if (t && t->kind == CBPIR_TY_REF) {
         load->setMetadata(llvm::LLVMContext::MD_nonnull, md_empty_);
     }
 }
-
 void PirLowerer::attach_branch_weights(llvm::Instruction* br, int8_t likelihood) {
     if (likelihood == 0 || !br || !llvm::isa<llvm::CondBrInst>(br)) return;
     llvm::MDBuilder mdb(ctx_);
@@ -153,14 +151,12 @@ void PirLowerer::attach_branch_weights(llvm::Instruction* br, int8_t likelihood)
                                      : mdb.createBranchWeights(1, 2000);
     br->setMetadata(llvm::LLVMContext::MD_prof, weights);
 }
-
 llvm::Value* PirLowerer::make_zero_value(uint32_t type_id, std::string& err) {
     llvm::Type* ty = types_.get_type(type_id, err);
     if (!ty) return nullptr;
     if (ty->isVoidTy()) return nullptr;
     return llvm::Constant::getNullValue(ty);
 }
-
 llvm::Type* PirLowerer::width_sym_to_type(uint32_t sym_id, uint32_t fallback_type_id, std::string& err) {
     std::string_view w = view_.sym_str(sym_id);
     if (w == "i8" || w == "u8") return llvm::Type::getInt8Ty(ctx_);
@@ -201,7 +197,6 @@ bool PirLowerer::parse_tagged_args(uint32_t start, uint32_t word_len,
     }
     return true;
 }
-
 bool PirLowerer::is_non_poison_scalar_type(uint32_t type_id) const noexcept {
     if (types_.is_integer(type_id) || types_.is_float(type_id)) return true;
     const auto* t = types_.raw_type(type_id);
@@ -218,8 +213,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         has_coro_ = true;
     }
 
-    // Track address-taken and vtable-referenced functions across the entire CBPIR blob so
-    // indirect/closure calls never mismatch a hidden dps_sret or compact_result ABI.
+    // Track address-taken and vtable-referenced functions across the CBPIR blob.
     std::unordered_map<std::string_view, uint32_t> sym_to_fn;
     sym_to_fn.reserve(view_.func_count * 2u + 1u);
     for (uint32_t i = 0; i < view_.func_count; ++i) {
@@ -263,8 +257,7 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
     }
 
-    // When sharding was computed on pre-split FuncIds, include every synthesized
-    // `$sl_*` entry (`CBPIR_FN_SL_ENTRY`) in the shard that owns its parent function.
+    // Include synthesized `$sl_*` entries in their parent function's shard.
     std::unordered_set<uint32_t> expanded_shard_fns;
     if (config_.has_shard) {
         expanded_shard_fns = config_.shard_fns;
@@ -406,7 +399,12 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             fn->setDSOLocal(true);
         }
 
-        // Parameter & return attributes (non-extern only; extern attrs applied via apply_c_abi_fn_attrs)
+        if (defined && linkage == llvm::GlobalValue::WeakODRLinkage &&
+            !mod_.getTargetTriple().isOSBinFormatMachO() && !config_.is_wasm)
+            fn->setComdat(mod_.getOrInsertComdat(fn->getName()));
+        if (!is_extern && logical_name != "main" && f.export_sym == CBPIR_NONE && !fn_addr_taken[i])
+            fn->setUnnamedAddr((f.flags & CBPIR_FN_IS_PUB) != 0u ? llvm::GlobalValue::UnnamedAddr::Local
+                                                                 : llvm::GlobalValue::UnnamedAddr::Global);
         if (!is_extern) {
             fn->addFnAttr(llvm::Attribute::NoUnwind);
             const bool may_suspend = (f.flags & CBPIR_FN_MAY_SUSPEND) != 0u;
@@ -473,12 +471,12 @@ bool PirLowerer::predeclare_functions(std::string& err) {
             }
         }
 
-        // Function attributes
         if ((f.flags & CBPIR_FN_HOT) != 0u) fn->addFnAttr(llvm::Attribute::Hot);
         if ((f.flags & CBPIR_FN_COLD) != 0u) fn->addFnAttr(llvm::Attribute::Cold);
         if ((f.flags & CBPIR_FN_ALWAYSINLINE) != 0u) fn->addFnAttr(llvm::Attribute::AlwaysInline);
         if ((f.flags & CBPIR_FN_NOINLINE) != 0u) fn->addFnAttr(llvm::Attribute::NoInline);
         if ((f.flags & CBPIR_FN_INLINEHINT) != 0u) fn->addFnAttr(llvm::Attribute::InlineHint);
+        if ((f.flags & CBPIR_FN_OPTSIZE) != 0u) fn->addFnAttr(llvm::Attribute::OptimizeForSize);
         if ((f.flags & CBPIR_FN_NO_SANITIZE) != 0u) {
             fn->addFnAttr(llvm::Attribute::DisableSanitizerInstrumentation);
             fn->addFnAttr(llvm::Attribute::NoInline);

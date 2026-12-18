@@ -15,7 +15,7 @@ import stage1.storage.bytes.{DomainBytes}
 import std.fmt.{fmt_i64, fmt_u64}
 
 pub const KQEX_MAGIC: u32 = 0x5845514b // "KQEX" little-endian
-pub const KQEX_VERSION: u16 = 1
+pub const KQEX_VERSION: u16 = 2
 pub const KQ_CACHE_MAX_FILE_BYTES: u64 = 134217728 // 128 MiB per package artifact
 
 // ── Binary Writer / Reader Primitives ─────────────────────────────────────────
@@ -251,6 +251,8 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
         kqc_put_u64(out, f.effect_flags)?
         kqc_put_u64(out, f.effects_of_mask)?
         kqc_put_u32(out, f.type_param_count)?
+        kqc_put_u32(out, f.template_off)?
+        kqc_put_u32(out, f.template_len)?
         i += 1
     }
 
@@ -298,6 +300,21 @@ fn encode_pkg_exports_sidecar_into(out: DomainBytes, exports: PkgExports, input_
     while i < exports.str_pool.len() {
         kqc_put_str(out, exports.str_pool.index_get(i))?
         i += 1
+    }
+
+    // Shared monomorphizations (`share-generics`)
+    kqc_put_u32(out, qdb_u32(exports.shared_monos.len()))?
+    i = 0
+    while i < exports.shared_monos.len() {
+        kqc_put_str(out, exports.shared_monos.index_get(i))?
+        i += 1
+    }
+
+    // Exported generic HIR template blob
+    let gt_len = exports.generic_templates.len()
+    kqc_put_u32(out, qdb_u32(gt_len))?
+    if gt_len > 0 {
+        out.append_bytes(exports.generic_templates) catch { return Err("cache: oom generic_templates") }
     }
 
     // Trailer integrity checksum
@@ -445,10 +462,13 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (ef, rh) = kqc_read_u64(r)?; r = rh
         let (em, ri) = kqc_read_u64(r)?; r = ri
         let (tp, rj) = kqc_read_u32(r)?; r = rj
+        let (to, rk2) = kqc_read_u32(r)?; r = rk2
+        let (tl, rl2) = kqc_read_u32(r)?; r = rl2
         exports.funcs.push(ExportedFunc {
             pkg_name: pn, name: nm, owner_type: ot,
             param_start: ps, param_len: pl, ret_key: rk,
             cbpir_flags: cf, effect_flags: ef, effects_of_mask: em, type_param_count: tp,
+            template_off: to, template_len: tl,
         })
         i += 1
     }
@@ -501,6 +521,26 @@ fn decode_pkg_exports_tables(mut r: KqcReader, exports: PkgExports, cgus: Domain
         let (s, ra) = kqc_read_str(r)?; r = ra
         exports.str_pool.push(s)
         i += 1
+    }
+
+    // Shared monomorphizations
+    let (sm_n, r9) = kqc_read_u32(r)?; r = r9
+    i = 0
+    while i < qdb_i64(sm_n) {
+        let (sm, ra) = kqc_read_str(r)?; r = ra
+        exports.shared_monos.push(sm)
+        i += 1
+    }
+
+    // Exported generic HIR template blob
+    let (gt_u32, r10) = kqc_read_u32(r)?; r = r10
+    let gt_len = qdb_i64(gt_u32)
+    if gt_len < 0 || r.pos + gt_len > r.len { return Err("cache: generic_templates out of bounds") }
+    if gt_len > 0 {
+        exports.generic_templates.append_range(r.bytes, r.pos, r.pos + gt_len) catch {
+            return Err("cache: oom generic_templates decode")
+        }
+        r.pos += gt_len
     }
     return Ok(r)
 }

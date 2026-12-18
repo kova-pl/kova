@@ -459,10 +459,49 @@ pub fn hir_eval_const_int(arena: AstArena, ctx: HirResolveContext, node_id: u32)
 
 // ── Type Resolution (AST Type Node -> Interned TypeId) ────────────────────────
 
+fn hir_split_top_level_commas(s: String, out: DomainVec[String]) -> void {
+    let n = str_len(s)
+    if n == 0 { return }
+    let mut depth: i64 = 0
+    let mut seg: i64 = 0
+    let mut i: i64 = 0
+    while i < n {
+        let ch = str_at(s, i)
+        if ch == 91 || ch == 40 { depth += 1 }
+        else if ch == 93 || ch == 41 { if depth > 0 { depth -= 1 } }
+        else if ch == 44 && depth == 0 {
+            out.push(str_slice(s, seg, i))
+            seg = i + 1
+        }
+        i += 1
+    }
+    if seg <= n {
+        out.push(str_slice(s, seg, n))
+    }
+}
+
 pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: String) -> TypeId {
     if str_eq(key, "") || str_eq(key, "void") { return HIR_TID_VOID }
+    if str_eq(key, "<error>") { return HIR_TID_ERROR }
     let prim = hir.pool.lookup_primitive(key)
     if prim != HIR_NONE { return prim }
+    if str_starts_with(key, "T$") {
+        let rest = str_slice(key, 2, str_len(key))
+        let rlen = str_len(rest)
+        let mut sep: i64 = -1
+        let mut si: i64 = 0
+        while si < rlen {
+            if str_at(rest, si) == 36 { sep = si; break }
+            si += 1
+        }
+        if sep > 0 {
+            let idx_s = str_slice(rest, 0, sep)
+            let nm_s = str_slice(rest, sep + 1, rlen)
+            let pidx: u32 = if let Some(iv) = hir_parse_int_literal(idx_s) { hir_u32(iv) } else { 0 }
+            return hir.pool.intern_type_param(nm_s, pidx)
+        }
+        return hir.pool.intern_type_param(rest, 0)
+    }
     if str_starts_with(key, "*mut ") {
         let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 5, str_len(key)))
         return hir.pool.intern_ptr(inner, true)
@@ -479,9 +518,149 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
         let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 2, str_len(key)))
         return hir.pool.intern_slice(inner, false)
     }
-    if str_starts_with(key, "Option[") && str_at(key, str_len(key) - 1) == 93 {
-        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 7, str_len(key) - 1))
+    if str_starts_with(key, "ref mut ") {
+        return hir.pool.intern_ref(hir_resolve_type_key_str(hir, ctx, str_slice(key, 8, str_len(key))), HIR_REF_MUT)
+    }
+    if str_starts_with(key, "ref frozen ") {
+        return hir.pool.intern_ref(hir_resolve_type_key_str(hir, ctx, str_slice(key, 11, str_len(key))), HIR_REF_FROZEN)
+    }
+    if str_starts_with(key, "ref ") {
+        return hir.pool.intern_ref(hir_resolve_type_key_str(hir, ctx, str_slice(key, 4, str_len(key))), HIR_REF_SHARED)
+    }
+    if str_starts_with(key, "dyn ") {
+        let tname = str_slice(key, 4, str_len(key))
+        let tr_id = ctx.trait_by_name.get(tname) ?? (ctx.trait_by_name.get(hir_last_dot_segment(tname)) ?? HIR_NONE)
+        return hir.pool.intern_dyn(hir_last_dot_segment(tname), tr_id)
+    }
+    let klen = str_len(key)
+    if klen >= 4 && str_at(key, 0) == 91 && str_at(key, klen - 1) == 93 {
+        // Fixed array `[T;N]`
+        let inner_arr = str_slice(key, 1, klen - 1)
+        let mut depth: i64 = 0
+        let mut semi: i64 = -1
+        let mut ai: i64 = 0
+        while ai < str_len(inner_arr) {
+            let ch = str_at(inner_arr, ai)
+            if ch == 91 || ch == 40 { depth += 1 }
+            else if ch == 93 || ch == 41 { if depth > 0 { depth -= 1 } }
+            else if ch == 59 && depth == 0 { semi = ai }
+            ai += 1
+        }
+        if semi > 0 {
+            let et = hir_resolve_type_key_str(hir, ctx, str_slice(inner_arr, 0, semi))
+            let cnt_v = hir_parse_int_literal(str_slice(inner_arr, semi + 1, str_len(inner_arr))) ?? 0
+            return hir.pool.intern_array(et, if cnt_v < 0 { 0 } else { hir_u32(cnt_v) })
+        }
+    }
+    if klen >= 2 && str_at(key, 0) == 40 && str_at(key, klen - 1) == 41 {
+        let inner_tup = str_slice(key, 1, klen - 1)
+        if str_len(inner_tup) == 0 { return HIR_TID_VOID }
+        let parts = DomainVec[String].with_capacity(4); defer parts.destroy()
+        hir_split_top_level_commas(inner_tup, parts)
+        let tids = DomainVec[u32].with_capacity(parts.len()); defer tids.destroy()
+        let mut pi: i64 = 0
+        while pi < parts.len() {
+            tids.push(hir_resolve_type_key_str(hir, ctx, parts.index_get(pi)))
+            pi += 1
+        }
+        return hir.pool.intern_tuple(tids)
+    }
+    if str_starts_with(key, "Option[") && str_at(key, klen - 1) == 93 {
+        let inner = hir_resolve_type_key_str(hir, ctx, str_slice(key, 7, klen - 1))
         return hir.pool.intern_opt(inner)
+    }
+    if str_starts_with(key, "Result[") && str_at(key, klen - 1) == 93 {
+        let parts = DomainVec[String].with_capacity(2); defer parts.destroy()
+        hir_split_top_level_commas(str_slice(key, 7, klen - 1), parts)
+        if parts.len() == 2 {
+            return hir.pool.intern_res(
+                hir_resolve_type_key_str(hir, ctx, parts.index_get(0)),
+                hir_resolve_type_key_str(hir, ctx, parts.index_get(1)),
+            )
+        }
+    }
+    if str_starts_with(key, "Field[") && str_at(key, klen - 1) == 93 {
+        let parts = DomainVec[String].with_capacity(2); defer parts.destroy()
+        hir_split_top_level_commas(str_slice(key, 6, klen - 1), parts)
+        if parts.len() == 2 {
+            return hir.pool.intern_field_proj(
+                hir_resolve_type_key_str(hir, ctx, parts.index_get(0)),
+                hir_resolve_type_key_str(hir, ctx, parts.index_get(1)),
+            )
+        }
+    }
+    // Function pointer type `[extern "C" ][@no_suspend ][once |mut ]fn(A,B)->R`
+    let mut fn_rest = key
+    let mut fn_kind: u16 = HIR_FN_KIND_FN
+    if str_starts_with(fn_rest, "extern \"C\" ") {
+        fn_kind = fn_kind | HIR_FN_KIND_EXTERN | HIR_FN_KIND_EXTERN_C | HIR_FN_KIND_NO_SUSPEND
+        fn_rest = str_slice(fn_rest, 11, str_len(fn_rest))
+    }
+    if str_starts_with(fn_rest, "@no_suspend ") {
+        fn_kind = fn_kind | HIR_FN_KIND_NO_SUSPEND
+        fn_rest = str_slice(fn_rest, 12, str_len(fn_rest))
+    }
+    if str_starts_with(fn_rest, "once ") {
+        fn_kind = fn_kind | HIR_FN_KIND_ONCE_FN
+        fn_rest = str_slice(fn_rest, 5, str_len(fn_rest))
+    } else if str_starts_with(fn_rest, "mut ") {
+        fn_kind = fn_kind | HIR_FN_KIND_MUT_FN
+        fn_rest = str_slice(fn_rest, 4, str_len(fn_rest))
+    }
+    if str_starts_with(fn_rest, "fn(") {
+        let mut depth: i64 = 0
+        let mut close_p: i64 = -1
+        let mut fi: i64 = 2
+        while fi < str_len(fn_rest) {
+            let ch = str_at(fn_rest, fi)
+            if ch == 40 || ch == 91 { depth += 1 }
+            else if ch == 41 || ch == 93 {
+                depth -= 1
+                if depth == 0 && ch == 41 { close_p = fi; break }
+            }
+            fi += 1
+        }
+        if close_p > 2 && close_p + 2 < str_len(fn_rest) &&
+           str_at(fn_rest, close_p + 1) == 45 && str_at(fn_rest, close_p + 2) == 62 {
+            let p_inner = str_slice(fn_rest, 3, close_p)
+            let r_str = str_slice(fn_rest, close_p + 3, str_len(fn_rest))
+            let ptids = DomainVec[u32].with_capacity(4); defer ptids.destroy()
+            if str_len(p_inner) > 0 {
+                let pparts = DomainVec[String].with_capacity(4); defer pparts.destroy()
+                hir_split_top_level_commas(p_inner, pparts)
+                let mut ppi: i64 = 0
+                while ppi < pparts.len() {
+                    ptids.push(hir_resolve_type_key_str(hir, ctx, pparts.index_get(ppi)))
+                    ppi += 1
+                }
+            }
+            let rtid = hir_resolve_type_key_str(hir, ctx, r_str)
+            return hir.pool.intern_fn_type(fn_kind, ptids, rtid)
+        }
+    }
+    // Generic nominal instantiation `Pkg.Type[A,B]`
+    if klen > 3 && str_at(key, klen - 1) == 93 {
+        let mut lb: i64 = -1
+        let mut bi: i64 = 0
+        while bi < klen {
+            if str_at(key, bi) == 91 { lb = bi; break }
+            bi += 1
+        }
+        if lb > 0 {
+            let base_name = str_slice(key, 0, lb)
+            let base_tid = hir_resolve_type_key_str(hir, ctx, base_name)
+            if base_tid != HIR_TID_UNKNOWN && base_tid != HIR_NONE {
+                let parts = DomainVec[String].with_capacity(4); defer parts.destroy()
+                hir_split_top_level_commas(str_slice(key, lb + 1, klen - 1), parts)
+                let targs = DomainVec[u32].with_capacity(parts.len()); defer targs.destroy()
+                let mut ti: i64 = 0
+                while ti < parts.len() {
+                    targs.push(hir_resolve_type_key_str(hir, ctx, parts.index_get(ti)))
+                    ti += 1
+                }
+                return hir.pool.intern_generic_inst(base_tid, targs)
+            }
+        }
     }
     if let Some(def_id) = ctx.type_by_name.get(key) {
         return hir.types.index_get(hir_i64(def_id)).type_id
@@ -847,18 +1026,82 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
         i += 1
     }
 
+    // Pass C0: Record upstream `pub`-reachable shared monomorphizations (`share-generics`)
+    i = 0
+    while i < imports.shared_monos.len() {
+        let _ = hir.imported_shared_monos.insert(imports.shared_monos.index_get(i), true)
+        i += 1
+    }
+
     // Pass C: Imported traits, impls, consts, functions
     i = 0
     while i < imports.traits.len() {
         let etr = imports.traits.index_get(i)
         let def_id = hir_u32(hir.traits.len())
+        let tm_start = hir_u32(hir.trait_methods.len())
+        let mut tmi: i64 = 0
+        while tmi < hir_i64(etr.method_len) {
+            let sig = imports.str_pool.index_get(hir_i64(etr.method_start) + tmi)
+            let slen = str_len(sig)
+            let mut lp: i64 = -1
+            let mut rp: i64 = -1
+            let mut si: i64 = 0
+            let mut depth: i64 = 0
+            while si < slen {
+                let ch = str_at(sig, si)
+                if ch == 40 && lp < 0 { lp = si; depth = 1 }
+                else if lp >= 0 {
+                    if ch == 40 || ch == 91 { depth += 1 }
+                    else if ch == 41 || ch == 93 {
+                        depth -= 1
+                        if depth == 0 && ch == 41 { rp = si; break }
+                    }
+                }
+                si += 1
+            }
+            let mname = if lp > 0 { str_slice(sig, 0, lp) } else { sig }
+            let ret_s = if rp > 0 && rp + 2 < slen { str_slice(sig, rp + 3, slen) } else { "void" }
+            let mp_start = hir_u32(hir.params.len())
+            let mut mp_cnt: u32 = 0
+            if lp >= 0 && rp > lp + 1 {
+                let pparts = DomainVec[String].with_capacity(4); defer pparts.destroy()
+                hir_split_top_level_commas(str_slice(sig, lp + 1, rp), pparts)
+                let mut ppi: i64 = 0
+                while ppi < pparts.len() {
+                    let pty = hir_resolve_type_key_str(hir, ctx, pparts.index_get(ppi))
+                    hir.params.push(HirParam {
+                        name_sym: hir.pool.intern_sym(if ppi == 0 { "self" } else { "p" + hir_fmt_i64(ppi) }),
+                        type_id: pty,
+                        is_mut: false,
+                        is_move: false,
+                        is_self: ppi == 0,
+                        is_callback: hir.pool.is_callable(pty),
+                        local_id: HIR_NONE,
+                    })
+                    mp_cnt += 1
+                    ppi += 1
+                }
+            }
+            hir.trait_methods.push(HirTraitMethodDef {
+                trait_id: def_id,
+                name_sym: hir.pool.intern_sym(mname),
+                param_start: mp_start,
+                param_len: mp_cnt,
+                ret_type: hir_resolve_type_key_str(hir, ctx, ret_s),
+                has_self: mp_cnt > 0,
+                is_mut_self: false,
+                is_no_suspend: false,
+                span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
+            })
+            tmi += 1
+        }
         hir.traits.push(HirTraitDef {
             def_id: def_id,
             name_sym: hir.pool.intern_sym(etr.name),
             is_pub: true,
             is_imported: true,
             is_no_suspend: false,
-            method_start: 0,
+            method_start: tm_start,
             method_len: etr.method_len,
             span: AstSpan { tok_start: 0, tok_end: 0, file_id: 0 },
         })
@@ -932,6 +1175,7 @@ pub fn hir_hydrate_pkg_exports(hir: TypedHir, ctx: HirResolveContext, imports: P
             name_sym: name_sym,
             link_sym: hir.pool.intern_sym(link_str),
             export_sym: HIR_NONE,
+            defining_pkg_sym: hir.pool.intern_sym_opt(ef.pkg_name),
             owner_type_id: owner_tid,
             impl_id: HIR_NONE,
             is_pub: true,
