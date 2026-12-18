@@ -1001,6 +1001,13 @@ fn mono_clone_block(hir: TypedHir, mctx: MonoCloneCtx, blk_id: u32) -> u32 {
 }
 
 pub fn hir_run_monomorphize_with_templates(hir: TypedHir, upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
+    let ctx = HirResolveContext.new(HirTargetLayout.host_default())
+    defer ctx.destroy()
+    return hir_mono_with_checker(hir, upstream_hirs, ctx, None)
+}
+
+pub fn hir_mono_with_checker(hir: TypedHir, upstream_hirs: DomainVec[TypedHir], ctx: HirResolveContext,
+    checker: Option[fn(TypedHir, HirResolveContext, DefId, DomainVec[u32], HirMetaTemplate) -> u32]) -> TypedHir {
     if hir.mono_sites.len() == 0 { return hir }
 
     let mono_cache = DomainMap[String, u32].with_capacity(hir.mono_sites.len() + 8)
@@ -1321,7 +1328,35 @@ pub fn hir_run_monomorphize_with_templates(hir: TypedHir, upstream_hirs: DomainV
                 work_eff_masks: work_eff_masks,
                 work_callers: work_callers,
             }
-            let new_root = mono_clone_block(hir, mctx, orig_body.root_block)
+            let mut new_root = mono_clone_block(hir, mctx, orig_body.root_block)
+            if orig_body.root_block == HIR_NONE {
+                let link = hir.pool.sym_text(orig_f.link_sym)
+                let mut templates = hir.meta_templates
+                if let Some(src) = upstream_by_link.get(link) {
+                    templates = upstream_hirs.index_get(src >> 32).meta_templates
+                }
+                let first_site = hir.mono_sites.len()
+                if let Some(check) = checker {
+                    for template in templates {
+                        if template.link == link {
+                            new_root = check(hir, ctx, spec_fid, targs, template)
+                            break
+                        }
+                    }
+                }
+                if new_root == HIR_NONE { hir.diags.error("E0201", orig_f.span, "missing reflection template for " + link) }
+                // Checking the concrete body can expose further generic calls.
+                for idx in first_site..hir.mono_sites.len() {
+                    let site = hir.mono_sites.index_get(idx)
+                    let _ = site_by_expr.insert(hir_i64(site.expr_id), idx)
+                    work_exprs.push(site.expr_id)
+                    work_fns.push(site.generic_fn_id)
+                    work_tstarts.push(site.targ_start)
+                    work_tlens.push(site.targ_len)
+                    work_eff_masks.push(site.eff_susp_mask)
+                    work_callers.push(spec_fid)
+                }
+            }
             let mut bupd = hir.bodies.index_get(hir_i64(new_body_id))
             bupd.root_block = new_root
             let mut bs = hir.bodies

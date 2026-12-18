@@ -5,6 +5,7 @@ package kova_stage1
 import runtime_abi
 import kinds
 import kova_syntax_arena
+import kova_syntax_decl
 import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
@@ -880,6 +881,68 @@ pub fn hir_run_check_pass(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTo
     return hir_run_check_pass_with_templates(asts, streams, hir, ctx, empty_up)
 }
 
+fn retain_meta_template(hir: TypedHir, f: HirFunc, span: AstSpan, stream: Option[SyntaxTokenStream]) -> bool {
+    if !f.is_generic { return false }
+    let Some(src) = stream else { return false }
+    let start = hir_i64(span.tok_start)
+    let end = hir_i64(span.tok_end)
+    if end > src.len() { return false }
+    let mut i = start
+    while i + 1 < end {
+        if src.texts.index_get(i) == "meta" && src.kinds.index_get(i + 1) == TOK_DOT { break }
+        i += 1
+    }
+    if i + 1 >= end { return false }
+    let tokens = SyntaxTokenStream.new(src.file)
+    for j in start..end {
+        tokens.push(src.kinds.index_get(j), src.texts.index_get(j), src.lines.index_get(j),
+                    src.cols.index_get(j), src.offsets.index_get(j))
+    }
+    tokens.push(TOK_EOF, "", src.lines.index_get(end - 1), 0, 0)
+    let names = DomainVec[String].new()
+    for j in 0..hir_i64(f.type_param_len) {
+        let tid = hir.extra_u32.index_get(hir_i64(f.type_param_start) + j)
+        names.push(hir.pool.sym_text(hir.pool.type_row(tid).name_sym))
+    }
+    hir.meta_templates.push(HirMetaTemplate { link: hir.pool.sym_text(f.link_sym), names: names, tokens: tokens })
+    return true
+}
+
+fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: DomainVec[u32], template: HirMetaTemplate) -> u32 {
+    let mut f = hir.funcs.index_get(hir_i64(fid))
+    let mut body = hir.bodies.index_get(hir_i64(f.body_id))
+    let parser = SyntaxParser.from_stream(template.tokens, 0, f.span.file_id)
+    defer parser.destroy_state()
+    defer parser.arena.destroy()
+    let block = syn_parse_block(parser)
+    let mut st = FnCheckState.new(fid, f.body_id, f, ctx.meta_for_fn(fid), body.local_start)
+    st.check_expr_hook = Some(check_expr)
+    st.check_block_hook = Some(check_block)
+    for i in 0..template.names.len() {
+        if i < args.len() { let _ = st.tparams.insert(template.names.index_get(i), args.index_get(i)) }
+    }
+    for i in 0..hir_i64(f.param_len) {
+        let pm = hir.params.index_get(hir_i64(f.param_start) + i)
+        st.bind_local(hir.pool.sym_text(pm.name_sym), pm.local_id)
+    }
+    let (root, _, done) = check_block(parser.arena, Some(template.tokens), hir, ctx, st, block, f.ret_type)
+    body.local_len = hir_u32(hir.locals.len()) - body.local_start
+    body.has_defer = done.has_defer
+    body.has_errdefer = done.has_errdefer
+    body.may_suspend = done.direct_suspends
+    if done.has_defer || done.has_errdefer { f.cbpir_flags = f.cbpir_flags | CBPIR_FN_HAS_DEFER }
+    if done.direct_suspends {
+        f.effect_flags = f.effect_flags | HIR_EFF_MAY_SUSPEND
+        f.cbpir_flags = f.cbpir_flags | CBPIR_FN_MAY_SUSPEND
+    }
+    let mut fs = hir.funcs
+    fs.index_set(hir_i64(fid), f)
+    let mut bs = hir.bodies
+    bs.index_set(hir_i64(f.body_id), body)
+    done.destroy()
+    return root
+}
+
 pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: DomainVec[SyntaxTokenStream],
                                          mut hir: TypedHir, ctx: HirResolveContext,
                                          upstream_hirs: DomainVec[TypedHir]) -> TypedHir {
@@ -899,7 +962,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
     while pi < ctx.pending_bodies.len() {
         let pb = ctx.pending_bodies.index_get(pi)
         let arena = asts.index_get(pb.file_idx)
-        let stream_opt: Option[SyntaxTokenStream] = if pb.file_idx < streams.len() { Some(streams.index_get(pb.file_idx)) } else { None }
+        let stream_opt: Option[SyntaxTokenStream] = if pb.file_idx < streams.len() { Some(streams.index_get(pb.file_idx)) } else { arena.reflection_tokens }
         let f = hir.funcs.index_get(hir_i64(pb.fn_def_id))
         let fmeta = ctx.meta_for_fn(pb.fn_def_id)
         let body_id = hir_u32(hir.bodies.len())
@@ -962,9 +1025,11 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
         } else {
             let hdr = hir_i64(fn_ast.data1)
             let body_ast_id = arena.extra_at(hir_u32(hdr + 5))
-            let (rb, _bty, st_b) = check_block(arena, stream_opt, hir, ctx, st, body_ast_id, f.ret_type)
-            root_blk = rb
-            st_done = st_b
+            if !retain_meta_template(hir, f, arena.node(body_ast_id).span, stream_opt) {
+                let (rb, _bty, st_b) = check_block(arena, stream_opt, hir, ctx, st, body_ast_id, f.ret_type)
+                root_blk = rb
+                st_done = st_b
+            }
         }
 
         // Ensure `direct_susp` vectors cover any lifted closure functions added during body check
@@ -1015,7 +1080,7 @@ pub fn hir_run_check_pass_with_templates(asts: DomainVec[AstArena], streams: Dom
     hir = prepropagate_suspend_for_mono(hir, direct_susp)
 
     // Run generic + `@effects_of` monomorphization worklist (with cross-package templates) BEFORE final SCC suspend propagation!
-    hir = hir_run_monomorphize_with_templates(hir, upstream_hirs)
+    hir = hir_mono_with_checker(hir, upstream_hirs, ctx, Some(check_meta_instance))
     while direct_susp.len() < hir.funcs.len() {
         let idx = direct_susp.len()
         let f_mono = hir.funcs.index_get(idx)

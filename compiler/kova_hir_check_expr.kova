@@ -15,6 +15,34 @@ import stage1.storage.vec.{DomainVec}
 import kova_hir_check_call
 // ── Expression Checking (Pass 3 Core) ─────────────────────────────────────────
 
+// Both meta.fields(comptime T) and meta.fields[T]() carry a type operand.
+pub fn hir_meta_call(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir,
+                     ctx: HirResolveContext, st: FnCheckState, node: AstNode) -> (String, TypeId) {
+    if node.kind != AST_EXPR_CALL { return ("", HIR_NONE) }
+    let mut callee = arena.node(node.data0)
+    let mut operand = AST_NONE
+    if callee.kind == AST_EXPR_INDEX && callee.data2 == 1 {
+        operand = arena.extra_at(callee.data1)
+        callee = arena.node(callee.data0)
+    }
+    if callee.kind != AST_EXPR_FIELD { return ("", HIR_NONE) }
+    let base = arena.node(callee.data0)
+    if base.kind != AST_EXPR_IDENT || arena.str_at(base.data0) != "meta" { return ("", HIR_NONE) }
+    if operand == AST_NONE && node.data2 == 1 {
+        let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
+        let n = arena.node(arg)
+        if n.kind == AST_EXPR_COMPTIME { operand = n.data0 }
+    }
+    if operand == AST_NONE { return ("", HIR_NONE) }
+    return (arena.str_at(callee.data1), hir_resolve_expr_type_arg(arena, stream, hir, ctx, st, operand))
+}
+
+pub fn hir_meta_name(hir: TypedHir, tid: TypeId) -> String {
+    let row = hir.pool.type_row(tid)
+    if row.def_id != HIR_NONE { return hir.pool.sym_text(row.name_sym) }
+    return hir.pool.canonical_type_key(tid)
+}
+
 fn check_try_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                   ctx: HirResolveContext, mut st: FnCheckState, span: AstSpan, operand_id: u32) -> (ExprId, FnCheckState) {
     let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, operand_id, HIR_NONE)
@@ -724,6 +752,18 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
     }
 
     if node.kind == AST_EXPR_CALL {
+        let (op, tid) = hir_meta_call(arena, stream_opt, hir, ctx, st, node)
+        if op == "type_name" {
+            let sym = hir.pool.intern_sym(hir_meta_name(hir, tid))
+            return (hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, node.span, sym, 0, 0, 0), st)
+        }
+        if op == "field_count" {
+            let def = hir_base_type_def_id(hir, tid)
+            if def != HIR_NONE {
+                let sym = hir.pool.intern_sym(hir_fmt_u32(hir.types.index_get(hir_i64(def)).field_len))
+                return (hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, node.span, sym, 0, 0, 0), st)
+            }
+        }
         return check_call_expr(arena, stream_opt, hir, ctx, st, node, expected)
     }
 
