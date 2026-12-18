@@ -133,8 +133,248 @@ fn exercise() -> Result[void, PageError] {
     return Ok(void)
 }
 
+fn persist_64(id: PageId, bytes: []u8) -> Result[void, PageError] {
+    assert(id != 0)
+    assert_eq(bytes.len(), 64)
+    return Ok(void)
+}
+
+fn expect_evict(pool: PagePool) -> Result[PageId, PageError] {
+    let Some(id) = pool.evict_one() else {
+        assert(false)
+        return Err(PageError.PageNotFound)
+    }
+    return Ok(id)
+}
+
+fn fill_exhaust_evict_reuse() -> Result[void, PageError] {
+    let pool = PagePool.new(64, 4)?
+    let ids: []mut u64 = [0, 0, 0, 0]
+    for i in 0..4 {
+        let (id, w) = pool.alloc_page()?
+        assert(!w.is_dirty())
+        w.write_u64_le(0, builtin.lossy_to[u64](100 + i))?
+        w.write_u64_le(56, builtin.lossy_to[u64](200 + i))?
+        drop(move w)
+        pool.flush_page(id, persist_64)?
+        ids[i] = id
+    }
+    assert_eq(pool.resident_count(), 4)
+    assert_eq(pool.pinned_count(), 0)
+    assert(match pool.alloc_page() { Err(PageError.PoolExhausted) => true, _ => false })
+
+    let ev1 = expect_evict(pool)?
+    let ev2 = expect_evict(pool)?
+    assert_eq(ev1, ids[0])
+    assert_eq(ev2, ids[1])
+    assert_eq(pool.resident_count(), 2)
+    {
+        let keep2 = pool.pin_read(ids[2])?
+        let keep3 = pool.pin_read(ids[3])?
+        assert_eq(keep2.read_u64_le(0)?, 102)
+        assert_eq(keep2.read_u64_le(56)?, 202)
+        assert_eq(keep3.read_u64_le(0)?, 103)
+        assert_eq(keep3.read_u64_le(56)?, 203)
+    }
+    assert(match pool.pin_read(ev1) { Err(PageError.PageNotFound) => true, _ => false })
+    assert(match pool.pin_write(ev1) { Err(PageError.PageNotFound) => true, _ => false })
+    assert(match pool.pin_read(ev2) { Err(PageError.PageNotFound) => true, _ => false })
+    assert(match pool.pin_write(ev2) { Err(PageError.PageNotFound) => true, _ => false })
+
+    let (n1, w1) = pool.alloc_page()?
+    let (n2, w2) = pool.alloc_page()?
+    assert(n1 != ev1 && n1 != ev2)
+    assert(n2 != ev1 && n2 != ev2 && n2 != n1)
+    assert(!w1.is_dirty())
+    assert(!w2.is_dirty())
+    drop(move w1)
+    drop(move w2)
+
+    // Reused frames must be freshly zeroed and old PageIds must remain invalid.
+    {
+        let r1 = pool.pin_read(n1)?
+        let r2 = pool.pin_read(n2)?
+        assert_eq(r1.read_u64_le(0)?, 0)
+        assert_eq(r1.read_u64_le(56)?, 0)
+        assert_eq(r2.read_u64_le(0)?, 0)
+        assert_eq(r2.read_u64_le(56)?, 0)
+    }
+    assert(match pool.pin_read(ev1) { Err(PageError.PageNotFound) => true, _ => false })
+    assert(match pool.pin_write(ev1) { Err(PageError.PageNotFound) => true, _ => false })
+    assert(match pool.pin_read(ev2) { Err(PageError.PageNotFound) => true, _ => false })
+    assert(match pool.pin_write(ev2) { Err(PageError.PageNotFound) => true, _ => false })
+
+    assert_eq(pool.resident_count(), 4)
+    assert(match pool.alloc_page() { Err(PageError.PoolExhausted) => true, _ => false })
+    assert_eq(pool.evict_clean_up_to(8), 4)
+    assert_eq(pool.resident_count(), 0)
+    assert(pool.evict_one().is_none())
+    return Ok(void)
+}
+
+fn all_pinned_and_all_dirty() -> Result[void, PageError] {
+    let pool = PagePool.new(64, 3)?
+
+    // All pinned: none may be evicted.
+    let (p0, w0) = pool.alloc_page()?
+    drop(move w0)
+    let (p1, w1) = pool.alloc_page()?
+    drop(move w1)
+    let (p2, w2) = pool.alloc_page()?
+    drop(move w2)
+    let r0 = pool.pin_read(p0)?
+    let r1 = pool.pin_read(p1)?
+    let r2 = pool.pin_read(p2)?
+    assert_eq(pool.resident_count(), 3)
+    assert_eq(pool.pinned_count(), 3)
+    assert(match pool.alloc_page() { Err(PageError.PoolExhausted) => true, _ => false })
+    assert(pool.evict_one().is_none())
+    assert_eq(pool.evict_clean_up_to(3), 0)
+
+    drop(move r1)
+    assert_eq(expect_evict(pool)?, p1)
+    assert(pool.evict_one().is_none())
+    assert(match pool.pin_read(p1) { Err(PageError.PageNotFound) => true, _ => false })
+    drop(move r0)
+    drop(move r2)
+    assert_eq(pool.evict_clean_up_to(4), 2)
+    assert_eq(pool.resident_count(), 0)
+    assert(pool.evict_one().is_none())
+
+    // All dirty: none may be evicted until flushed.
+    let (d0, wd0) = pool.alloc_page()?
+    wd0.write_u64_le(0, 111)?
+    drop(move wd0)
+    let (d1, wd1) = pool.alloc_page()?
+    wd1.write_u64_le(0, 222)?
+    drop(move wd1)
+    let (d2, wd2) = pool.alloc_page()?
+    wd2.write_u64_le(0, 333)?
+    drop(move wd2)
+    assert_eq(pool.resident_count(), 3)
+    assert_eq(pool.pinned_count(), 0)
+    assert(match pool.alloc_page() { Err(PageError.PoolExhausted) => true, _ => false })
+    assert(pool.evict_one().is_none())
+    assert_eq(pool.evict_clean_up_to(3), 0)
+
+    pool.flush_page(d1, persist_64)?
+    assert_eq(expect_evict(pool)?, d1)
+    assert(pool.evict_one().is_none())
+    {
+        let rd0 = pool.pin_read(d0)?
+        let rd2 = pool.pin_read(d2)?
+        assert(rd0.is_dirty())
+        assert(rd2.is_dirty())
+        assert_eq(rd0.read_u64_le(0)?, 111)
+        assert_eq(rd2.read_u64_le(0)?, 333)
+    }
+    pool.flush_page(d0, persist_64)?
+    pool.flush_page(d2, persist_64)?
+    assert_eq(pool.evict_clean_up_to(4), 2)
+    assert_eq(pool.resident_count(), 0)
+    assert(pool.evict_one().is_none())
+    return Ok(void)
+}
+
+fn clock_eviction_semantics() -> Result[void, PageError] {
+    let pool = PagePool.new(64, 3)?
+    let (p0, w0) = pool.alloc_page()?
+    drop(move w0)
+    let (p1, w1) = pool.alloc_page()?
+    drop(move w1)
+    let (p2, w2) = pool.alloc_page()?
+    drop(move w2)
+
+    // First eviction sweeps hot bits and evicts frame 0 (p0), advancing hand to frame 1.
+    assert_eq(expect_evict(pool)?, p0)
+    // Touch p1 to restore its hot bit; p2 remains cold so CLOCK must skip p1 and evict p2.
+    {
+        let r1 = pool.pin_read(p1)?
+        assert_eq(r1.read_u64_le(0)?, 0)
+    }
+    assert_eq(expect_evict(pool)?, p2)
+    assert_eq(expect_evict(pool)?, p1)
+    assert(pool.evict_one().is_none())
+    assert_eq(pool.resident_count(), 0)
+    return Ok(void)
+}
+
+fn multi_round_churn() -> Result[void, PageError] {
+    let pool = PagePool.new(64, 8)?
+    let evicted: []mut u64 = [0, 0, 0, 0]
+    for round in 0..16 {
+        for i in 0..8 {
+            let (id, w) = pool.alloc_page()?
+            assert(!w.is_dirty())
+            let marker = builtin.lossy_to[u64](round * 100 + i + 1)
+            w.write_u64_le(0, marker)?
+            w.write_u64_le(56, marker)?
+            drop(move w)
+            pool.flush_page(id, persist_64)?
+        }
+        assert_eq(pool.resident_count(), 8)
+        assert_eq(pool.pinned_count(), 0)
+        assert(match pool.alloc_page() { Err(PageError.PoolExhausted) => true, _ => false })
+
+        for k in 0..4 {
+            let old_id = expect_evict(pool)?
+            evicted[k] = old_id
+            assert(match pool.pin_read(old_id) { Err(PageError.PageNotFound) => true, _ => false })
+        }
+        assert_eq(pool.resident_count(), 4)
+
+        for k in 0..4 {
+            let (fresh_id, w) = pool.alloc_page()?
+            assert(!w.is_dirty())
+            drop(move w)
+            {
+                let r = pool.pin_read(fresh_id)?
+                assert_eq(r.read_u64_le(0)?, 0)
+                assert_eq(r.read_u64_le(56)?, 0)
+            }
+            assert(fresh_id != evicted[k])
+            assert(match pool.pin_read(evicted[k]) { Err(PageError.PageNotFound) => true, _ => false })
+            assert(match pool.pin_write(evicted[k]) { Err(PageError.PageNotFound) => true, _ => false })
+        }
+        assert_eq(pool.resident_count(), 8)
+        assert(match pool.alloc_page() { Err(PageError.PoolExhausted) => true, _ => false })
+        assert_eq(pool.evict_clean_up_to(8), 8)
+        assert_eq(pool.resident_count(), 0)
+        assert(pool.evict_one().is_none())
+    }
+
+    // Single-frame capacity churn boundary.
+    let single = PagePool.new(64, 1)?
+    let mut prev_id: PageId = 0
+    for round in 0..8 {
+        let (id, w) = single.alloc_page()?
+        assert(id != prev_id)
+        assert(!w.is_dirty())
+        drop(move w)
+        {
+            let r = single.pin_read(id)?
+            assert_eq(r.read_u64_le(0)?, 0)
+        }
+        {
+            let w2 = single.pin_write(id)?
+            w2.write_u64_le(0, builtin.lossy_to[u64](round + 77))?
+        }
+        assert(match single.alloc_page() { Err(PageError.PoolExhausted) => true, _ => false })
+        assert(single.evict_one().is_none())
+        single.flush_page(id, persist_64)?
+        assert_eq(expect_evict(single)?, id)
+        assert(match single.pin_read(id) { Err(PageError.PageNotFound) => true, _ => false })
+        prev_id = id
+    }
+    return Ok(void)
+}
+
 fn main() -> i64 {
     assert(alignment().is_ok())
     assert(exercise().is_ok())
+    assert(fill_exhaust_evict_reuse().is_ok())
+    assert(all_pinned_and_all_dirty().is_ok())
+    assert(clock_eviction_semantics().is_ok())
+    assert(multi_round_churn().is_ok())
     return 0
 }
