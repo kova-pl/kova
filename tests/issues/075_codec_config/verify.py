@@ -5,7 +5,7 @@ Supports two modes:
 1. Static compiler-invariant & write-scope verification (`python3 verify.py`):
    Audits Stage-1 lexical escapes, balanced tokens, `@pure` call-graph closure,
    `@no_alloc` heap/string-slice bans, `@view` non-escaping invariants, `comptime if`
-   integer-equality constraints, global symbol collision freedom against `std/`,
+   field conditions, global symbol collision freedom against `std/`,
    and write-scope hygiene.
 2. Full Stage-1 `kova` compilation & runtime execution (`python3 verify.py --kova /path/to/kova`):
    Runs all static checks plus `kova check`, `kova inspect wire-shape --json`,
@@ -183,12 +183,13 @@ def verify_static_invariants() -> None:
         masked = strip_comments_and_check_literals(path, src)
         verify_balanced_delimiters(path, masked)
 
-        # Check `comptime if` obeys Stage-1 `<int_expr> ==/!= <int_expr>` grammar
+        # Wire descriptors expose boolean flags directly.
         for idx, line in enumerate(masked.splitlines(), 1):
             s = line.strip()
             if s.startswith("comptime if ") or "else comptime if " in s:
-                assert ("==" in s or "!=" in s) and "&&" not in s and "||" not in s, (
-                    f"{path}:{idx}: Stage-1 `comptime if` requires single integer `==` or `!=`: {s}"
+                flag = re.search(r"comptime if !?field\.(?:is_pub|skipped|optional|has_default)\s*\{", s)
+                assert (flag or "==" in s or "!=" in s) and "&&" not in s and "||" not in s, (
+                    f"{path}:{idx}: Stage-1 `comptime if` requires a field flag or a single comparison: {s}"
                 )
 
         # Check `@view` non-escaping rule (`CsvFieldView` never returned or wrapped in Option/Result)
@@ -294,7 +295,7 @@ def verify_with_kova(kova: Path) -> None:
         ).stdout
         parsed = json.loads(wire_out)
         assert parsed["kind"] == "wire-shape"
-        subprocess.run([str(kova), "test", str(test_file)], cwd=ROOT, env=env, check=True)
+        subprocess.run([str(kova), "test", str(test_file), "--sanitize=mem"], cwd=ROOT, env=env, check=True)
 
 
 def main() -> int:
