@@ -25,6 +25,8 @@ import driver_sysroot
 import host_platform
 import kova_hir_borrow
 import kova_hir_model
+import kova_hir_derive.{hir_wire_shape}
+import kova_hir_pool.{HIR_TY_ENUM, HIR_TY_STRUCT}
 import kova_query_cache
 import kova_query_dag
 import kova_query_graph
@@ -1841,8 +1843,53 @@ fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
     println(buf_as_str(out))
 }
 
+fn qbuild_wire_input(target: String) -> Result[String, String] {
+    if scan_file_exists(target) && ends_with(target, ".kova") { return Ok(target) }
+    let directory = scan_dir_exists(target)
+    let roots = scan_discover_search_roots(if directory { target } else { "." }, "")
+    defer roots.destroy()
+    let pkg = if directory { roots.mod_name } else { target }
+    for dir in roots.source_dirs {
+        let names = DomainVec[String].new()
+        defer names.destroy()
+        if !scan_list_dir_names(dir, names) { continue }
+        for name in names {
+            if !ends_with(name, ".kova") || name == "mod.kova" { continue }
+            let path = scan_path_join(dir, name)
+            let hdr = scan_package_imports(unsafe { keel_read_file(path) })
+            defer hdr.destroy()
+            if hdr.pkg_name == pkg { return Ok(path) }
+        }
+    }
+    return Err("cannot find package " + target)
+}
+
+fn qbuild_wire_json(hir: TypedHir, pkg: String) -> String {
+    let ids = DomainVec[u32].new()
+    defer ids.destroy()
+    for td in hir.types {
+        if !td.is_imported && td.is_pub && (td.kind == HIR_TY_STRUCT || td.kind == HIR_TY_ENUM) { ids.push(td.def_id) }
+    }
+    ids.sort_by(|a: u32, b: u32| {
+        return str_less(hir.pool.sym_text(hir.types.index_get(qdb_i64(a)).name_sym),
+                        hir.pool.sym_text(hir.types.index_get(qdb_i64(b)).name_sym))
+    })
+    let mut json = "{\"kind\":\"wire-shape\",\"package\":" + bmeta_quote(pkg) + ",\"types\":["
+    for i in 0..ids.len() {
+        let td = hir.types.index_get(qdb_i64(ids.index_get(i)))
+        let (write, _) = hir_wire_shape(hir, td, false)
+        let (read, _) = hir_wire_shape(hir, td, true)
+        if i > 0 { json = json + "," }
+        json = json + "{\"name\":" + bmeta_quote(hir.pool.sym_text(td.name_sym)) +
+            ",\"serialize\":" + write + ",\"deserialize\":" + read + "}"
+    }
+    return json + "]}"
+}
+
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
-    let input = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
+    let target = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
+    let inspect = plan.action == "wire-shape"
+    let input = if inspect { qbuild_wire_input(target) catch err { return qbuild_err(err) } } else { target }
     let emit_cbpir_path = driver_option(plan, "--emit-cbpir") ?? { "" }
     let target_triple = driver_option(plan, "--target") ?? { "" }
     let global_cache_override = driver_option(plan, "--global-cache-dir") ?? { "" }
@@ -1984,7 +2031,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     exec_opts.worker_arenas_addr = worker_arenas_addr
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.entry_pkg_id = qdb_i64(graph.entry_pkg_id)
-    exec_opts.cache_dir = qdb_cache_dir
+    exec_opts.cache_dir = if inspect { "" } else { qdb_cache_dir }
     exec_opts.lazy_bpir = str_eq(emit_cbpir_path, "")
     if need_objects && !whole_program_prune {
         exec_opts.has_lower_cb = true
@@ -2046,6 +2093,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         qbuild_write_file_bytes(emit_cbpir_path, entry_art.cbpir_bytes) catch werr { return qbuild_err(werr) }
     }
     if plan.command == "check" {
+        if inspect {
+            let pid = qdb_i64(graph.entry_pkg_id)
+            let he = db.pkg_hirs.index_get(pid)
+            if !he.has_hir { return qbuild_err("missing package HIR for inspection") }
+            println(qbuild_wire_json(he.hir, db.pkgs.index_get(pid).pkg_name))
+        }
         qbuild_emit_trace("check", "", rep, 0, 0)
         return 0
     }
