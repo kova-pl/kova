@@ -615,3 +615,180 @@ fn url_authority_validation() -> Result[void, HttpErr] {
 fn test_url_authority_validation() {
     assert_msg(url_authority_validation().is_ok(), "url authority validation")
 }
+
+fn send_raw_text(mut stream: TcpStream, text: String) -> Result[void, HttpErr] {
+    let mut data = Bytes.from_str(text) catch { return Err(HttpErr.OutOfMemory) }
+    defer data.drop()
+    write_buffer(mut stream, mut data) catch { return Err(HttpErr.Incomplete) }
+    return Ok(void)
+}
+
+fn body_early_eof_bounded_alloc() -> Result[void, HttpErr] {
+    // Server side: 4 MiB Content-Length with immediate EOF must not eagerly allocate 4 MiB.
+    let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer listener.close()
+    let mut sender = tcp_connect_loopback(listener.port) catch error { return Err(HttpErr.Network(error)) }
+    let peer = listener.accept() catch error { sender.close(); return Err(HttpErr.Network(error)) }
+    let conn = HttpKeepAliveConn.from_stream(peer)
+    defer conn.close()
+    conn.set_timeouts(test_timeouts())
+    send_raw_text(mut sender, "POST /early-eof HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4194304\r\n\r\n")?
+    sender.close()
+    let Some(server_arena) = ArenaMgr.try_create(ByteSize.b(262144)) else { return Err(HttpErr.OutOfMemory) }
+    defer server_arena.destroy()
+    let server_result = with (mem: server_arena) { conn.next_request() }
+    assert_msg(match server_result {
+        Err(HttpErr.Incomplete) => true,
+        _ => false,
+    }, "server early EOF with 4 MiB Content-Length should stay within 256 KiB arena")
+
+    // Client side: 4 MiB Content-Length response with immediate EOF must not eagerly allocate 4 MiB.
+    let mut resp_listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    let resp_port = resp_listener.port
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        defer resp_listener.close()
+        let mut accepted = resp_listener.accept() catch { assert_msg(false, "accept early eof client"); return }
+        defer accepted.close()
+        let req_bytes = accepted.recv_bytes(ByteSize.b(4096)) catch { assert_msg(false, "recv client head"); return }
+        req_bytes.drop()
+        assert(send_raw_text(mut accepted, "HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\n\r\n").is_ok())
+    }).is_ok())
+    let client = HttpClientConn.connect_loopback(resp_port)?
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    let Some(client_arena) = ArenaMgr.try_create(ByteSize.b(262144)) else { return Err(HttpErr.OutOfMemory) }
+    defer client_arena.destroy()
+    let client_result = with (mem: client_arena) { client.get("/early-eof") }
+    assert_msg(match client_result {
+        Err(HttpErr.Incomplete) => true,
+        _ => false,
+    }, "client early EOF with 4 MiB Content-Length should stay within 256 KiB arena")
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+
+    // OOM during initial body allocation must return OutOfMemory and disconnect cleanly.
+    let mut oom_listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
+    defer oom_listener.close()
+    let mut oom_sender = tcp_connect_loopback(oom_listener.port) catch error { return Err(HttpErr.Network(error)) }
+    defer oom_sender.close()
+    let oom_peer = oom_listener.accept() catch error { return Err(HttpErr.Network(error)) }
+    let oom_conn = HttpKeepAliveConn.from_stream(oom_peer)
+    defer oom_conn.close()
+    oom_conn.set_timeouts(test_timeouts())
+    send_raw_text(mut oom_sender, "POST /oom HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 65536\r\n\r\n")?
+    let Some(tiny_arena) = ArenaMgr.try_create(ByteSize.b(16384)) else { return Err(HttpErr.OutOfMemory) }
+    defer tiny_arena.destroy()
+    let oom_result = with (mem: tiny_arena) { oom_conn.next_request() }
+    assert_msg(match oom_result {
+        Err(HttpErr.OutOfMemory) => true,
+        _ => false,
+    }, "initial body allocation failure should return OutOfMemory")
+    assert_msg(match oom_conn.wait_readable() {
+        Ok(false) => true,
+        Err(_) => true,
+        Ok(true) => false,
+    }, "connection should be disconnected after body allocation OOM")
+    return Ok(void)
+}
+
+@test("HTTP body allocation is bounded before payload arrives and cleans up on OOM")
+fn test_body_early_eof_bounded_alloc() {
+    assert_msg(body_early_eof_bounded_alloc().is_ok(), "bounded pre-body allocation and OOM cleanup")
+}
+
+fn body_segmented_and_limit_bounds() -> Result[void, HttpErr] {
+    // 1. Segmented read larger than 65536-byte initial cap (128 KiB in 8 KiB segments).
+    let expected = binary_block(131072)?
+    defer expected.drop()
+    let server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 4)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        let conn = server.accept_conn() catch { assert_msg(false, "accept segmented"); return }
+        defer conn.close()
+        conn.set_timeouts(test_timeouts())
+        let Some(move req) = (conn.next_request() catch { assert_msg(false, "read segmented"); return }) else {
+            assert(false)
+            return
+        }
+        let check = binary_block(131072) catch { assert(false); return }
+        defer check.drop()
+        assert_eq(req.body.len(), 131072)
+        assert(req.body.eq(check.as_slice()))
+        let mut resp = HttpResponse.binary(HttpStatus.ok(), "application/octet-stream", move req.body)
+        assert(conn.respond(mut resp, false).is_ok())
+    }).is_ok())
+    let mut raw = tcp_connect_loopback(port) catch error { return Err(HttpErr.Network(error)) }
+    defer raw.close()
+    send_raw_text(mut raw, "POST /segmented HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 131072\r\n\r\n")?
+    let mut offset = 0
+    while offset < 131072 {
+        let mut segment = expected.slice_copy(offset, offset + 8192) catch { return Err(HttpErr.OutOfMemory) }
+        write_buffer(mut raw, mut segment) catch {
+            segment.drop()
+            return Err(HttpErr.Incomplete)
+        }
+        segment.drop()
+        offset += 8192
+    }
+    let mut reply = Bytes.try_with_capacity(131584) catch { return Err(HttpErr.OutOfMemory) }
+    defer reply.drop()
+    while true {
+        let part = raw.recv_bytes(ByteSize.b(16384)) catch error { return Err(HttpErr.Network(error)) }
+        let n = part.len()
+        reply.append_bytes(part.as_slice()) catch { part.drop(); return Err(HttpErr.OutOfMemory) }
+        part.drop()
+        if n == 0 { break }
+    }
+    let mut sep = 0
+    while sep + 3 < reply.len() {
+        if reply.at(sep) == Some(13) && reply.at(sep + 1) == Some(10) &&
+            reply.at(sep + 2) == Some(13) && reply.at(sep + 3) == Some(10) { break }
+        sep += 1
+    }
+    assert(sep + 3 < reply.len())
+    let echoed = reply.slice_copy(sep + 4, reply.len()) catch { return Err(HttpErr.OutOfMemory) }
+    defer echoed.drop()
+    assert(echoed.eq(expected.as_slice()))
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+
+    // 2. Client receive > 65536 and exact HttpLimits boundary (70000 ok, 70001 rejected).
+    let limits = HttpLimits { body_bytes: 70000 }
+    let bound_server = (HttpServer.bind_loopback()?).with_limits(limits)
+    let bound_port = bound_server.port()
+    let bound_manager = TaskMgr.isolated(1, 4)
+    defer bound_manager.destroy()
+    assert(bound_manager.spawn(move || {
+        let conn = bound_server.accept_conn() catch { assert_msg(false, "accept exact boundary"); return }
+        defer conn.close()
+        conn.set_timeouts(test_timeouts())
+        let Some(move req) = (conn.next_request() catch { assert_msg(false, "read exact boundary"); return }) else {
+            assert(false)
+            return
+        }
+        assert_eq(req.body.len(), 70000)
+        let mut resp = HttpResponse.binary(HttpStatus.ok(), "application/octet-stream", move req.body)
+        assert(conn.respond(mut resp, false).is_ok())
+    }).is_ok())
+    let client = (HttpClientConn.connect_loopback(bound_port)?).with_limits(limits)
+    defer client.close()
+    client.set_timeouts(test_timeouts())
+    assert(match client.request_bytes(.Post, "/too-large", "application/octet-stream", binary_block(70001)?) {
+        Err(HttpErr.MessageTooLarge) => true,
+        _ => false,
+    })
+    let exact_expected = binary_block(70000)?
+    defer exact_expected.drop()
+    let exact_resp = client.request_bytes(.Post, "/exact", "application/octet-stream", binary_block(70000)?)?
+    assert_eq(exact_resp.status, 200)
+    assert(exact_resp.body.eq(exact_expected.as_slice()))
+    assert(bound_manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+    return Ok(void)
+}
+
+@test("HTTP body collection handles segmented reads above 64 KiB and enforces limit boundaries")
+fn test_body_segmented_and_limit_bounds() {
+    assert_msg(body_segmented_and_limit_bounds().is_ok(), "segmented reads and limit boundaries")
+}

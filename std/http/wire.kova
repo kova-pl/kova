@@ -77,6 +77,11 @@ fn http_wire_take(handle: i64, dst: usize, count: i64) -> Result[i64, HttpErr] {
     return Ok(count)
 }
 
+fn http_initial_body_capacity(remaining: i64) -> i64 {
+    if remaining <= 0 { return 0 }
+    return scan_min(remaining, 65536)
+}
+
 fn http_io_error(error: HttpErr) -> IoErr {
     return match error {
         HttpErr.Canceled => IoErr.Canceled,
@@ -468,12 +473,13 @@ impl HttpKeepAliveConn {
             return Err(error)
         }
         let Some(mut incoming) = next else { return Ok(None) }
-        let mut body = Bytes.try_with_capacity(incoming.body.remaining) catch {
+        let mut body = Bytes.try_with_capacity(http_initial_body_capacity(incoming.body.remaining)) catch {
             self.socket.disconnect()
             return Err(HttpErr.OutOfMemory)
         }
         incoming.body.collect(mut body) catch error {
             body.drop()
+            self.socket.disconnect()
             return Err(error)
         }
         if !self.socket.admit() {
