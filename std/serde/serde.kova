@@ -83,7 +83,7 @@ const EMPTY: serde = serde {
 }
 
 fn wire_name(name: String, rule: serde) -> String {
-    return if rule.rename == "" { name } else { rule.rename }
+    return if rule.rename.len() == 0 { name } else { rule.rename }
 }
 
 // Custom codecs report paths relative to their own root.
@@ -127,11 +127,15 @@ fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64)
                 val.serialize[E](mut enc) catch err { return Err(at_path(path, err)) }
                 return Ok(void)
             } else {
-                let policy = meta.attr[T, serde]() ?? EMPTY
-                send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)), path)?
+                comptime if (meta.attr[E, json_adapter]() ?? NO_JSON).enabled {
+                    enc.begin_record()
+                } else {
+                    let policy = meta.attr[T, serde]() ?? EMPTY
+                    send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)), path)?
+                }
                 comptime for field in meta.fields(comptime T) {
                     let rule = comptime (field.attr[serde]() ?? EMPTY)
-                    let key = wire_name(field.name, rule)
+                    let key = if rule.rename.len() == 0 { field.name } else { rule.rename }
                     let mut omit = rule.skip
                     comptime if field.is_optional {
                         if rule.skip_if_none {
@@ -170,7 +174,12 @@ fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64)
                         }
                     }
                 }
-                return send[E](mut enc, Event.EndStruct, path)
+                comptime if (meta.attr[E, json_adapter]() ?? NO_JSON).enabled {
+                    enc.writer.end_object()
+                    return Ok(void)
+                } else {
+                    return send[E](mut enc, Event.EndStruct, path)
+                }
             }
         } else {
             comptime for variant in meta.variants[T]() {
