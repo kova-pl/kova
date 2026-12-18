@@ -1,6 +1,6 @@
 import std.iter.par.{parallel_map, ParOptions, ParErr}
 import std.task.{SpawnErr, cancel_current}
-import std.mem.{ArenaMgr, ByteSize, QuotaArenaMgr}
+import std.mem.{ArenaMgr, ByteSize, ScopeArena, __current_arena}
 
 fn params(workers: i64) -> ParOptions {
     return ParOptions { workers: workers, chunk_size: 2, scratch_bytes: 65536 }
@@ -49,7 +49,7 @@ fn cancel() {
         cancel_current()
         return Ok(x + 1)
     })
-    assert(match batch { Err(ParErr.Spawn(SpawnErr.Canceled)) => true, _ => false })
+    assert(match batch { Err(ParErr.Spawn(reason)) => reason == SpawnErr.Canceled, _ => false })
 }
 
 @test("empty parallel_map still checks options and starts no work")
@@ -66,16 +66,16 @@ fn empty() {
 
 @test("a custom allocation policy without Sync fails before work starts")
 fn unshared_manager() {
-    let quota = QuotaArenaMgr.new(ByteSize.b(65536))
-    defer { unsafe { quota.destroy() } }
-    with (mem: quota) {
+    // Bind a real tagged custom manager and measure the active arena.
+    ScopeArena.scoped[void](65536, || {
+        let quota = __current_arena()
         let source: []i64 = [1, 2, 3]
-        let before = quota.used_bytes()
+        let before = quota.used()
         let batch = parallel_map[i64, i64, i64](source, params(2), |x| {
             assert_msg(false, "entered callback")
             return Ok(x)
         })
         assert_msg(match batch { Err(ParErr.UnsharedManager) => true, _ => false }, "did not reject")
-        assert_msg(quota.used_bytes() == before, "quota charged during call")
-    }
+        assert_msg(quota.used() == before, "quota charged during call")
+    })
 }
