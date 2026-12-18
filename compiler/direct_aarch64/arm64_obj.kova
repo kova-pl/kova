@@ -100,6 +100,189 @@ fn macho_reloc_pair(rel: ObjRelocEntry, macho_sym_idx: u32, out: DomainBytes) ->
     return Ok(written + 1)
 }
 
+struct MachSection {
+    name: String,
+    segment: String,
+    data: DomainBytes,
+    relocs: DomainBytes,
+}
+
+fn add_section(sections: DomainVec[MachSection], segment: String, name: String) -> Result[MachSection, DirectError] {
+    let data = DomainBytes.try_with_capacity(256) catch { return Err(DirectError.Encode("oom section")) }
+    let relocs = DomainBytes.try_with_capacity(64) catch { data.drop(); return Err(DirectError.Encode("oom relocs")) }
+    let section = MachSection { name: name, segment: segment, data: data, relocs: relocs }
+    sections.push(section)
+    return Ok(section)
+}
+
+fn compact_unwind(unit: ObjUnit, sections: DomainVec[MachSection], symbols: DomainVec[u32]) -> Result[void, DirectError] {
+    if unit.unwind_infos.len() == 0 { return Ok(void) }
+    let sec = try add_section(sections, "__LD", "__compact_unwind")
+    for i in 0..unit.unwind_infos.len() {
+        let frame = unit.unwind_infos.index_get(i)
+        try put_zeroes(sec.data, 8)
+        try put_le(sec.data, builtin.bitcast[u64](frame.end_offset - frame.begin_offset), 4)
+        try put_le(sec.data, 0x04000000, 4) // MODE_FRAME, no additional saved pairs
+        try put_zeroes(sec.data, 16) // personality and LSDA
+        // Mach-O relocation records are ordered by descending address.
+        let j = unit.unwind_infos.len() - 1 - i
+        let sym = symbols.index_get(u32_to_i64(unit.unwind_infos.index_get(j).func_sym_id))
+        try put_le(sec.relocs, builtin.bitcast[u64](32 * j), 4)
+        try put_le(sec.relocs, 0x0e000000 | builtin.to[u64](sym), 4) // external UNSIGNED, 8 bytes
+    }
+    return Ok(void)
+}
+
+fn append_uleb(out: DomainBytes, value: u64) -> Result[void, DirectError] {
+    let mut remaining = value
+    while remaining >= 128 {
+        try put_le(out, (remaining & 127) | 128, 1)
+        remaining >>= 7
+    }
+    return put_le(out, remaining, 1)
+}
+
+fn append_sleb(out: DomainBytes, value: i64) -> Result[void, DirectError] {
+    let mut remaining = value
+    while true {
+        let byte = builtin.lossy_to[u64](remaining & 127)
+        remaining >>= 7
+        if (remaining == 0 && byte < 64) || (remaining == -1 && byte >= 64) {
+            return put_le(out, builtin.lossy_to[u64](byte), 1)
+        }
+        try put_le(out, byte | 128, 1)
+    }
+    return Ok(void)
+}
+
+fn length32(out: DomainBytes, at: i64) -> Result[void, DirectError] {
+    let length = out.len() - (at + 4)
+    if length > 0xffffffef { return Err(DirectError.Encode("DWARF32 overflow")) }
+    patch_le(out, at, builtin.lossy_to[u64](length), 4)
+    return Ok(void)
+}
+
+// __text is section 1 at address zero. A local UNSIGNED relocation keeps
+// the object PC in the addend, as required by Darwin debug-map consumers.
+fn text_address(sec: MachSection, pc: i64) -> Result[void, DirectError] {
+    try put_le(sec.relocs, builtin.bitcast[u64](sec.data.len()), 4)
+    try put_le(sec.relocs, 0x06000001, 4)
+    return put_le(sec.data, builtin.bitcast[u64](pc), 8)
+}
+
+fn dwarf_info(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, DirectError] {
+    let abbrev = try add_section(sections, "__DWARF", "__debug_abbrev")
+    for byte in [
+        // CU: name, comp_dir, stmt_list, low_pc, high_pc (length).
+        1, 0x11, 1, 3, 8, 0x1b, 8, 0x10, 0x17, 0x11, 1, 0x12, 7, 0, 0,
+        // Subprogram with and without children: name, range, frame_base.
+        2, 0x2e, 1, 3, 8, 0x11, 1, 0x12, 7, 0x40, 0x18, 0, 0,
+        3, 0x2e, 0, 3, 8, 0x11, 1, 0x12, 7, 0x40, 0x18, 0, 0,
+        // Variable and formal parameter: name, location (exprloc).
+        4, 0x34, 0, 3, 8, 2, 0x18, 0, 0,
+        5, 0x05, 0, 3, 8, 2, 0x18, 0, 0, 0,
+    ] {
+        try put_le(abbrev.data, builtin.lossy_to[u64](byte), 1)
+    }
+    let info = try add_section(sections, "__DWARF", "__debug_info")
+    let out = info.data
+    try put_zeroes(out, 4)
+    try put_le(out, 5, 2)
+    try put_le(out, 1, 1) // DW_UT_compile
+    try put_le(out, 8, 1)
+    try put_zeroes(out, 4) // abbreviation offset
+    try put_le(out, 1, 1)
+    let _ = try append_cstr(out, unit.debug_files.index_get(0))
+    let _ = try append_cstr(out, ".")
+    try put_zeroes(out, 4) // stmt_list
+    try text_address(info, 0)
+    try put_le(out, builtin.bitcast[u64](unit.text.len()), 8)
+    let mut j: i64 = 0
+    for i in 0..unit.unwind_infos.len() {
+        let frame = unit.unwind_infos.index_get(i)
+        let begin = frame.begin_offset
+        let children = j < unit.debug_locals.len() && unit.debug_locals.index_get(j).function_pc == begin
+        try put_le(out, if children { 2 } else { 3 }, 1)
+        let _ = try append_cstr(out, unit.syms.index_get(u32_to_i64(frame.func_sym_id)).name)
+        try text_address(info, begin)
+        try put_le(out, builtin.bitcast[u64](frame.end_offset - begin), 8)
+        try put_le(out, 0x6d01, 2) // exprloc: DW_OP_reg29
+        while j < unit.debug_locals.len() {
+            let local = unit.debug_locals.index_get(j)
+            if local.function_pc != begin { break }
+            try put_le(out, if local.parameter { 5 } else { 4 }, 1)
+            let _ = try append_cstr(out, local.name)
+            // One byte suffices for the length of an opcode plus an i64 SLEB.
+            let at = out.len()
+            try put_le(out, 0x9100, 2) // length placeholder, DW_OP_fbreg
+            try append_sleb(out, local.frame_offset)
+            patch_le(out, at, builtin.bitcast[u64](out.len() - at - 1), 1)
+            j += 1
+        }
+        if children { try put_zeroes(out, 1) }
+    }
+    try put_zeroes(out, 1)
+    return length32(out, 0)
+}
+
+fn dwarf_lines(unit: ObjUnit, sections: DomainVec[MachSection]) -> Result[void, DirectError] {
+    let line = try add_section(sections, "__DWARF", "__debug_line")
+    let out = line.data
+    try put_zeroes(out, 4)
+    try put_le(out, 5, 2)
+    try put_le(out, 8, 2) // address size 8, no segment selector
+    let header = out.len()
+    try put_zeroes(out, 4)
+    for byte in [1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1] {
+        try put_le(out, builtin.lossy_to[u64](byte), 1)
+    }
+    try put_le(out, 0x01080101, 4) // path/string, one directory
+    let _ = try append_cstr(out, ".")
+    try put_le(out, 0x0f02080102, 5) // path/string, directory index/udata
+    try append_uleb(out, builtin.bitcast[u64](unit.debug_files.len()))
+    for i in 0..unit.debug_files.len() {
+        let _ = try append_cstr(out, unit.debug_files.index_get(i))
+        try put_zeroes(out, 1)
+    }
+    try length32(out, header)
+    let mut j: i64 = 0
+    for i in 0..unit.unwind_infos.len() {
+        let frame = unit.unwind_infos.index_get(i)
+        if j >= unit.debug_lines.len() || unit.debug_lines.index_get(j).pc >= frame.end_offset { continue }
+        let mut pc = frame.begin_offset
+        let mut number: i64 = 1
+        let mut file: i64 = -1
+        try put_le(out, 0x020900, 3) // DW_LNE_set_address
+        try text_address(line, pc)
+        while j < unit.debug_lines.len() {
+            let row = unit.debug_lines.index_get(j)
+            if row.pc >= frame.end_offset { break }
+            j += 1
+            if file == row.file && number == row.line { continue }
+            if file != row.file {
+                file = row.file
+                try put_le(out, 4, 1)
+                try append_uleb(out, builtin.bitcast[u64](file))
+            }
+            if row.pc != pc {
+                try put_le(out, 2, 1)
+                try append_uleb(out, builtin.bitcast[u64](row.pc - pc))
+                pc = row.pc
+            }
+            if number != row.line {
+                try put_le(out, 3, 1)
+                try append_sleb(out, row.line - number)
+                number = row.line
+            }
+            try put_le(out, 1, 1) // DW_LNS_copy
+        }
+        try put_le(out, 2, 1)
+        try append_uleb(out, builtin.bitcast[u64](frame.end_offset - pc))
+        try put_le(out, 0x010100, 3) // DW_LNE_end_sequence
+    }
+    return length32(out, 0)
+}
+
 impl Arm64ObjEmitter for MachOArm64Emitter {
     fn emit_object(self, unit: ObjUnit, _source: String) -> Result[DomainBytes, DirectError] {
         let has_rodata = unit.rodata.len() > 0
@@ -152,6 +335,22 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             }
         }
 
+        let sections = DomainVec[MachSection].new()
+        defer {
+            for i in 0..sections.len() {
+                let sec = sections.index_get(i)
+                sec.data.drop()
+                sec.relocs.drop()
+            }
+            sections.drop()
+        }
+        try compact_unwind(unit, sections, old_to_new)
+        if unit.debug_files.len() > 0 && unit.unwind_infos.len() > 0 {
+            try dwarf_info(unit, sections)
+            try dwarf_lines(unit, sections)
+        }
+        nsects += sections.len()
+
         // Compute header & load command geometry.
         let header_size: i64 = 32
         let seg_cmd_size: i64 = 72 + 80 * nsects
@@ -183,6 +382,10 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             cur_file = align_up(cur_file + data_size, 8)
         }
 
+        let extra_start = cur_file
+        for i in 0..sections.len() {
+            cur_file = align_up(cur_file + sections.index_get(i).data.len(), 8)
+        }
         let total_seg_size = cur_file - payload_start
         let est_cap = cur_file + (unit.text_relocs.len() + unit.rodata_relocs.len() + unit.data_relocs.len()) * 16 + nsyms * 48 + 256
         let out = DomainBytes.try_with_capacity(est_cap) catch {
@@ -206,6 +409,14 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         if has_data {
             out.append_bytes(unit.data) catch { out.drop(); return Err(DirectError.Encode("oom macho data")) }
             put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
+        }
+
+        for i in 0..sections.len() {
+            out.append_bytes(sections.index_get(i).data) catch { out.drop(); return Err(DirectError.Encode("oom section data")) }
+            put_zeroes(out, align_up(out.len(), 8) - out.len()) catch err { out.drop(); return Err(err) }
+        }
+        for i in 0..sections.len() {
+            out.append_bytes(sections.index_get(i).relocs) catch { out.drop(); return Err(DirectError.Encode("oom section relocations")) }
         }
 
         // Emit section relocations.
@@ -302,7 +513,7 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
         patch_le(out, seg, 0x19, 4)
         patch_le(out, seg + 4, builtin.bitcast[u64](seg_cmd_size), 4)
         patch_le(out, seg + 24, 0, 8)
-        patch_le(out, seg + 32, builtin.bitcast[u64](cur_vm), 8)
+        patch_le(out, seg + 32, builtin.bitcast[u64](total_seg_size), 8)
         patch_le(out, seg + 40, builtin.bitcast[u64](payload_start), 8)
         patch_le(out, seg + 48, builtin.bitcast[u64](total_seg_size), 8)
         patch_le(out, seg + 56, 7, 4)
@@ -345,6 +556,26 @@ impl Arm64ObjEmitter for MachOArm64Emitter {
             patch_le(out, s_at + 56, builtin.bitcast[u64](data_reloff), 4)
             patch_le(out, s_at + 60, builtin.bitcast[u64](data_nreloc), 4)
             patch_le(out, s_at + 64, 0, 4)
+            s_at += 80
+        }
+
+        let mut offset = extra_start
+        let mut reloc_offset = cur_file
+        for i in 0..sections.len() {
+            let sec = sections.index_get(i)
+            patch_fixed_str16(out, s_at, sec.name)
+            patch_fixed_str16(out, s_at + 16, sec.segment)
+            patch_le(out, s_at + 32, builtin.bitcast[u64](offset - payload_start), 8)
+            patch_le(out, s_at + 40, builtin.bitcast[u64](sec.data.len()), 8)
+            patch_le(out, s_at + 48, builtin.bitcast[u64](offset), 4)
+            patch_le(out, s_at + 52, 3, 4)
+            if sec.relocs.len() > 0 {
+                patch_le(out, s_at + 56, builtin.bitcast[u64](reloc_offset), 4)
+                patch_le(out, s_at + 60, builtin.bitcast[u64](sec.relocs.len() / 8), 4)
+            }
+            patch_le(out, s_at + 64, 0x02000000, 4) // S_ATTR_DEBUG
+            offset = align_up(offset + sec.data.len(), 8)
+            reloc_offset += sec.relocs.len()
             s_at += 80
         }
 

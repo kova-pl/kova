@@ -4,10 +4,13 @@
 
 package stage1.direct_aarch64.arm64_lower
 
+import stage1.host_platform.{host_read_source}
+import std.process.{current_args}
+import stage1.kova_syntax_arena.{lex_syntax_source}
 import stage1.direct_common.direct_cbpir.{
     CbpirCursor, direct_expand_coro_shard, direct_shard_contains,
 }
-import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_obj.{ObjUnit, ObjUnwindInfo}
 import stage1.direct_common.direct_types.{DirectError, DirectLowerOptions, DirectTarget, str_starts_with_ascii}
 import stage1.direct_aarch64.arm64_abi.{
     AbiLeaf, abi_stack, abi_transfer, abi_value, adjust_sp, fn_uses_large_agg_abi, is_large_kova_agg,
@@ -16,7 +19,7 @@ import stage1.direct_aarch64.arm64_ir.{a64_i64_u32, a64_u32_i64}
 import stage1.direct_aarch64.arm64_isa.{
     CodeBuf, Cond, FP, LR, SP, V0, X0, X1, X8, X16, X17, XZR,
 }
-import stage1.direct_aarch64.arm64_lower_body.{eval_val, lower_inst, lower_structured_block}
+import stage1.direct_aarch64.arm64_lower_body.{eval_val, lower_inst, lower_structured_block, record_line, record_slot}
 import stage1.direct_aarch64.arm64_lower_ops.{
     CleanupEntry, EvalVal, FnLowerCtx, LocalSlot, LoopLabels, PhiIncoming,
 }
@@ -39,6 +42,42 @@ pub type LowerOptions = DirectLowerOptions
 // ---------------------------------------------------------------------------
 // Module-Level Entry Point
 // ---------------------------------------------------------------------------
+// DirectLowerOptions currently carries no debug policy.
+fn debug_enabled() -> bool {
+    let argv = current_args()
+    defer argv.drop()
+    for i in 1..argv.len() {
+        let arg = argv[i]
+        if arg == "--" { break }
+        if arg == "--release-symbols" && i + 1 < argv.len() && argv[i + 1] == "none" { return false }
+        if arg == "--no-debug-info" || arg == "--release-symbols=none" { return false }
+    }
+    return true
+}
+
+fn resolve_lines(unit: ObjUnit) {
+    let mut rows = unit.debug_lines
+    for file in 0..unit.debug_files.len() {
+        let mut used = false
+        for i in 0..rows.len() {
+            if rows.index_get(i).file == file { used = true; break }
+        }
+        if !used { continue }
+        let path = unit.debug_files.index_get(file)
+        let src = host_read_source(path)
+        if src == "" { continue }
+        let stream = lex_syntax_source(src, path, 0)
+        for i in 0..rows.len() {
+            let mut row = rows.index_get(i)
+            if row.file == file && row.line < stream.len() {
+                row.line = stream.lines.index_get(row.line)
+                rows.index_set(i, row)
+            }
+        }
+        stream.destroy()
+    }
+}
+
 pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
                                 opts: DirectLowerOptions) -> Result[DomainBytes, DirectError] {
     let cur = try CbpirCursor.open_raw(blob_addr, blob_len)
@@ -86,6 +125,16 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
     }
 
     let is_macos = match opts.target { DirectTarget.MacOsArm64 => true, _ => false }
+    if is_macos && debug_enabled() {
+        // CBPIR v1 FILETAB follows SPAN_SCOPE in the validated directory.
+        let dir = 64 + 13 * 24
+        let base = builtin.bitcast[i64](cur.read_u64(dir + 8))
+        let count = builtin.bitcast[i64](cur.read_u64(dir + 16))
+        for i in 0..count {
+            unit.debug_files.push(try cur.sym_str(cur.read_u32(base + i * 8)))
+        }
+        if count == 0 { unit.debug_files.push(opts.source_name) }
+    }
     // A defined entry is always in shard zero. Library partitions can be
     // hash-based and the API omits defines_vtables, so coalesce hidden weak
     // definitions there instead of guessing which partition owns the tables.
@@ -141,7 +190,19 @@ pub fn direct_aarch64_lower_raw(blob_addr: i64, blob_len: i64,
         }
     }
 
+    resolve_lines(unit)
     return serialize_arm64_object(opts.target, unit, opts.source_name)
+}
+
+// All three emitters establish x29 with stp x29,x30,[sp,#-16]!; mov x29,sp.
+// Record once per code range, including wrappers but excluding symbol aliases.
+fn record_frame(unit: ObjUnit, sid: u32, start: i64, stack: i64) {
+    unit.unwind_infos.push(ObjUnwindInfo {
+        func_sym_id: sid, begin_offset: start, end_offset: unit.text.len(),
+        prolog_size: 8, frame_bytes: stack + 16, uses_frame_ptr: true,
+        frame_reg: 29, frame_offset: 0, saved_gpr_mask: 0, saved_xmm_mask: 0,
+        uses_chkstk: false, ops_start: 0, ops_len: 0,
+    })
 }
 
 fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
@@ -176,7 +237,8 @@ fn emit_entry_wrapper(cur: CbpirCursor, unit: ObjUnit,
     let start_off = unit.text.len()
     unit.text.append_bytes(code.buf) catch { return Err(DirectError.Encode("oom entry text")) }
     for i in 0..code.relocs.len() { unit.text_relocs.push(code.relocs.index_get(i)) }
-    let _ = unit.define_func("main", true, start_off, code.buf.len())
+    let sid = unit.define_func("main", true, start_off, code.buf.len())
+    record_frame(unit, sid, start_off, if has_int_ret { 16 } else { 0 })
     return Ok(void)
 }
 
@@ -263,7 +325,9 @@ fn emit_vtable_thunk(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32]
     unit.text.append_bytes(code.buf) catch { return Err(DirectError.Encode("oom vthunk text")) }
     for i in 0..code.relocs.len() { unit.text_relocs.push(code.relocs.index_get(i)) }
     let tname = "l_vthunk_" + fmt_i64(gi) + "_" + fmt_i64(mi)
-    return Ok(unit.define_func(tname, false, start_off, code.buf.len()))
+    let sid = unit.define_func(tname, false, start_off, code.buf.len())
+    record_frame(unit, sid, start_off, ra.aligned_frame_size())
+    return Ok(sid)
 }
 
 fn emit_vtable_global(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
@@ -344,6 +408,8 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     }
     defer fctx.destroy()
 
+    let first_local = unit.debug_locals.len()
+    record_line(cur, unit, fctx, pod.decl_span_id)
     fctx.code.base_offset = unit.text.len()
     fctx.epilogue_lbl = fctx.code.new_label()
 
@@ -406,6 +472,9 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         fctx.param_slots.push(slot)
         fctx.param_types.push(pm.type_id)
         if pm.name_sym != CBPIR_NONE {
+            if !addr && unit.debug_files.len() > 0 {
+                record_slot(unit, try cur.sym_str(pm.name_sym), slot, true)
+            }
             fctx.locals.push(LocalSlot {
                 name_sym: pm.name_sym, slot_off: slot, type_id: pm.type_id, size: pl.size,
                 is_float: pl.is_float, is_signed: pl.is_signed, is_ptr_indirect: addr,
@@ -441,6 +510,12 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
     fctx.code.ldp_post(FP, LR, SP, 16)
     fctx.code.ret()
 
+    let mut locals = unit.debug_locals
+    for i in first_local..locals.len() {
+        let mut local = locals.index_get(i)
+        local.frame_offset -= fctx.ra.aligned_frame_size()
+        locals.index_set(i, local)
+    }
     try fctx.code.patch_sub_sp_pair(sub_sp_at, fctx.ra.aligned_frame_size())
     try fctx.code.patch_branches()
 
@@ -474,6 +549,7 @@ fn lower_pod(cur: CbpirCursor, unit: ObjUnit, fn_sym_ids: DomainVec[u32],
         if name != "" { let _ = unit.define_func(name, true, fn_off, fctx.code.buf.len()) }
     }
     let sid = unit.define_func(link, !export_only, fn_off, fctx.code.buf.len())
+    record_frame(unit, sid, fn_off, fctx.ra.aligned_frame_size())
     if (fd.flags & CBPIR_FN_WEAK_ODR) != 0 { unit.mark_weak(sid, true) }
     return Ok(void)
 }

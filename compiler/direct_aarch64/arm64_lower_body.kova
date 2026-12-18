@@ -2,8 +2,9 @@
 
 package stage1.direct_aarch64.arm64_lower_body
 
+import std.text.{split_once}
 import stage1.direct_common.direct_cbpir.{CbpirCursor, TaggedArg, enum_tag_size, variant_stride}
-import stage1.direct_common.direct_obj.{ObjUnit}
+import stage1.direct_common.direct_obj.{ObjUnit, ObjDebugLine, ObjDebugLocal}
 import stage1.direct_common.direct_types.{DirectError, align_up, str_starts_with_ascii}
 import stage1.direct_aarch64.arm64_abi.{fn_uses_large_agg_abi}
 import stage1.direct_aarch64.arm64_ir.{a64_i64_u32, a64_u32_i64}
@@ -201,6 +202,36 @@ fn eval_place(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
 }
 
 
+// The validated v1 directory's 13th section contains 8-byte span/scope slots.
+// Span IDs are pod-relative. HIR token indices are resolved after lowering.
+pub fn record_line(cur: CbpirCursor, unit: ObjUnit, fctx: FnLowerCtx, span: u32) {
+    if unit.debug_files.len() == 0 || span >= fctx.pod.spans_len { return }
+    let dir = 64 + 12 * 24
+    let idx = a64_u32_i64(fctx.pod.spans_start) + a64_u32_i64(span)
+    if idx >= builtin.bitcast[i64](cur.read_u64(dir + 16)) { return }
+    let at = builtin.bitcast[i64](cur.read_u64(dir + 8)) + idx * 8
+    let file = builtin.to[i64](cur.read_u16(at + 6))
+    if file >= unit.debug_files.len() { return }
+    let pc = unit.text.len() + fctx.code.pos()
+    let rows = unit.debug_lines
+    let token = a64_u32_i64(cur.read_u32(at))
+    if rows.len() > 0 {
+        let last = rows.index_get(rows.len() - 1)
+        if last.pc == pc || (pc != unit.text.len() && last.file == file && last.line == token) { return }
+    }
+    rows.push(ObjDebugLine { pc: pc, file: file, line: token })
+}
+
+// SP-relative slots become FP-relative once all temporaries have been allocated.
+pub fn record_slot(unit: ObjUnit, name: String, slot: i32, parameter: bool) {
+    if unit.debug_files.len() == 0 || name == "" || name == "_" { return }
+    // hir_to_cbpir appends "$l<local_id>" to distinguish shadowed names.
+    let (source_name, _) = split_once(name, "$l") ?? { (name, "") }
+    unit.debug_locals.push(ObjDebugLocal {
+        function_pc: unit.text.len(), name: source_name, frame_offset: builtin.to[i64](slot), parameter: parameter,
+    })
+}
+
 pub fn lower_inst(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
               inst_local: u32, as_stmt: bool) -> Result[EvalVal, DirectError] {
     if fctx.is_terminated() {
@@ -209,6 +240,7 @@ pub fn lower_inst(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     let ins = try cur.inst_row(a64_u32_i64(fctx.pod.insts_start) + a64_u32_i64(inst_local))
     let op = ins.opcode
 
+    if as_stmt || fctx.is_raw_ssa { record_line(cur, unit, fctx, ins.span_id) }
     let mut res = try lower_inst_inner(cur, unit, fctx, inst_local, ins)
     if (as_stmt || fctx.is_raw_ssa) && a64_u32_i64(inst_local) < fctx.ssa_ops.len() {
         match res.op {
@@ -267,6 +299,7 @@ fn lower_inst_inner(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
         if tl.is_void { fctx.ra.release_op(init.op); return Ok(EvalVal { op: Operand.Void, type_id: CBPIR_NONE }) }
         let slot = fctx.ra.alloc_slot(tl.size, tl.align)
         try store_value(cur, unit, fctx, init, tid, slot)
+        record_slot(unit, name, slot, false)
         fctx.locals.push(LocalSlot {
             name_sym: ins.op0, slot_off: slot, type_id: tid,
             size: tl.size, is_float: tl.is_float, is_signed: tl.is_signed, is_ptr_indirect: false,
@@ -939,6 +972,7 @@ fn lower_for_loop(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx,
     }
     let saved_locals = fctx.locals.len()
     if bind_sym != CBPIR_NONE {
+        if unit.debug_files.len() > 0 { record_slot(unit, try cur.sym_str(bind_sym), idx_slot, false) }
         fctx.locals.push(LocalSlot { name_sym: bind_sym, slot_off: idx_slot, type_id: bind_tid, size: bl.size, is_float: false, is_signed: !is_uns, is_ptr_indirect: false })
     }
     fctx.loops.push(LoopLabels { cleanup_depth: fctx.cleanups.len(), cont_lbl: step_lbl, break_lbl: exit_lbl })
@@ -1445,6 +1479,7 @@ fn bind_value(cur: CbpirCursor, unit: ObjUnit, mut fctx: FnLowerCtx, sym: u32, t
     if l.is_void || sym == CBPIR_NONE { return Ok(void) }
     let s = fctx.ra.alloc_slot(l.size, l.align)
     try store_value(cur, unit, fctx, v, tid, s)
+    if unit.debug_files.len() > 0 { record_slot(unit, try cur.sym_str(sym), s, false) }
     fctx.locals.push(LocalSlot { name_sym: sym, slot_off: s, type_id: tid, size: l.size,
         is_float: l.is_float, is_signed: l.is_signed, is_ptr_indirect: false })
     return Ok(void)
