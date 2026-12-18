@@ -16,7 +16,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NOT, CBPIR_OP_STR_CONCAT,
     CBPIR_OP_SUB, CBPIR_OP_UNREACHABLE, CBPIR_OP_WRAP,
     CBPIR_TY_BOOL, CBPIR_TY_I64, CBPIR_TY_U64,
-    CBPIR_WRAP_ERR,
+    CBPIR_OP_SLICE_LEN, CBPIR_OP_VAR, CBPIR_TY_ARRAY, CBPIR_WRAP_ERR, CBPIR_XTAG_VALUE,
 }
 import stage1.storage.map.{DomainMap}
 import stage1.storage.vec.{DomainVec}
@@ -162,6 +162,31 @@ fn pre_fold_pod(pool: CbpirInternPool, pod: CbpirPod) -> Result[(bool, bool), St
             // Only rewrite unique definitions. Parameters have no defining instruction.
             i += 1
             continue
+        } else if op == CBPIR_OP_SLICE_LEN && ins.op1 == 2 &&
+                  pre_i64(ins.op0) + 1 < pool.extra_u32.len() &&
+                  pool.extra_u32.index_get(pre_i64(ins.op0)) == CBPIR_XTAG_VALUE &&
+                  pre_i64(ins.type_id) < pool.types.len() &&
+                  pool.types.index_get(pre_i64(ins.type_id)).kind == CBPIR_TY_I64 {
+            // Array iteration binds the iterable once, then asks for the temporary's
+            // length. Only replace a variable read, never discard a call or initializer.
+            let ref_id = pool.extra_u32.index_get(pre_i64(ins.op0) + 1)
+            let li = pre_resolve_local_inst(result_to_local, i, ref_id)
+            if li >= 0 {
+                let src = pool.insts.index_get(pstart + li)
+                if src.opcode == CBPIR_OP_VAR && pre_i64(src.type_id) < pool.types.len() {
+                    let ty = pool.types.index_get(pre_i64(src.type_id))
+                    if ty.kind == CBPIR_TY_ARRAY && pre_i64(ty.second) < pool.consts.len() {
+                        let count = pool.consts.index_get(pre_i64(ty.second)).bits_or_off
+                        ins.opcode = CBPIR_OP_CONST
+                        ins.flags = 0
+                        ins.op0 = pool.intern_const_scalar(count, CBPIR_CONST_INT, ins.type_id)?
+                        ins.op1 = 0
+                        ins.op2 = 0
+                        let mut iref = pool.insts
+                        let _ = iref.set(pstart + i, ins)
+                    }
+                }
+            }
         } else if op == CBPIR_OP_NOT && pre_is_bool_type(pool, ins.type_id) {
             let li = pre_resolve_local_inst(result_to_local, i, ins.op0)
             if li >= 0 {
