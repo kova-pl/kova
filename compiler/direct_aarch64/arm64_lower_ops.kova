@@ -14,7 +14,7 @@ import stage1.direct_aarch64.arm64_isa.{
 }
 import stage1.direct_aarch64.arm64_regalloc.{Operand, RegAlloc, is_pool_fp, is_pool_gp}
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_UNSIGNED,
+    CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_IF_AUX_A, CBPIR_IF_FP, CBPIR_IF_UNSIGNED, CBPIR_IF_NUW, CBPIR_IF_NSW,
     CBPIR_INTOP_CHECKED_ADD, CBPIR_INTOP_CHECKED_SUB, CBPIR_INTOP_CHECKED_MUL,
     CBPIR_INTOP_SATURATING_ADD, CBPIR_INTOP_SATURATING_SUB, CBPIR_INTOP_SATURATING_MUL,
     CBPIR_INTOP_OVERFLOWING_ADD, CBPIR_INTOP_OVERFLOWING_MUL, CBPIR_INTOP_OVERFLOWING_SUB,
@@ -174,6 +174,90 @@ pub fn emit_text_as_cstr_slot(mut fctx: FnLowerCtx, unit: ObjUnit, text_op: Oper
     return out_slot
 }
 
+// fn_state[0] tracks termination. Remaining slots cache trap labels by reason.
+const TRAP_ARITH: i64 = 1
+
+fn emit_trap(code: CodeBuf, mut unit: ObjUnit, kind: i64, msg: String) -> Result[void, DirectError] {
+    code.mov_imm64(X0, kind)
+    code.adrp_add_sym(X1, try unit.intern_cstr(msg), 0)
+    code.bl_sym(unit.intern_sym("keel_trap_with_kind"))
+    code.brk(a64_i64_u32(kind))
+    return Ok(void)
+}
+
+fn trap_if(fctx: FnLowerCtx, unit: ObjUnit, fault: Cond, reason: i64) -> Result[void, DirectError] {
+    let mut state = fctx.fn_state
+    while state.len() <= reason { state.push(-1) }
+    let code = fctx.code
+    let label = state.index_get(reason)
+    if label >= 0 {
+        code.b_cond_label(fault, a64_i64_u32(label))
+        return Ok(void)
+    }
+    let ok = code.new_label()
+    let cold = code.new_label()
+    state.index_set(reason, a64_u32_i64(cold))
+    code.b_cond_label(fault.invert(), ok)
+    code.bind_label(cold)
+    try emit_trap(code, unit, 3, "arithmetic overflow")
+    code.bind_label(ok)
+    return Ok(void)
+}
+
+fn check_arithmetic(fctx: FnLowerCtx, ins: CbpirInst) -> bool {
+    return !fctx.is_raw_ssa && (ins.flags & (CBPIR_IF_NUW | CBPIR_IF_NSW)) == 0
+}
+
+fn fold_overflows(op: u16, lv: i64, rv: i64, uns: bool) -> bool {
+    if uns {
+        let a = builtin.bitcast[u64](lv)
+        let b = builtin.bitcast[u64](rv)
+        let result = if op == CBPIR_OP_ADD { a.checked_add(b) }
+            else if op == CBPIR_OP_SUB { a.checked_sub(b) } else { a.checked_mul(b) }
+        return match result { Some(_) => false, None => true }
+    }
+    let result = if op == CBPIR_OP_ADD { lv.checked_add(rv) }
+        else if op == CBPIR_OP_SUB { lv.checked_sub(rv) } else { lv.checked_mul(rv) }
+    return match result { Some(_) => false, None => true }
+}
+
+fn add_sub_fault(sub: bool, uns: bool) -> Cond {
+    return if !uns { Cond.Vs } else if sub { Cond.Cc } else { Cond.Cs }
+}
+
+fn checked_binary(fctx: FnLowerCtx, unit: ObjUnit, op: u16, dst: Reg, rn: Reg, rm: Reg,
+                  size: i64, uns: bool) -> Result[void, DirectError] {
+    let code = fctx.code
+    let sub = op == CBPIR_OP_SUB
+    if size >= 4 && op != CBPIR_OP_MUL {
+        if sub { code.subs_reg(dst, rn, rm, size == 8) }
+        else { code.adds_reg(dst, rn, rm, size == 8) }
+        return trap_if(fctx, unit, add_sub_fault(sub, uns), TRAP_ARITH)
+    }
+
+    // Compute the high half first because dst can alias rn under register pressure.
+    if size == 8 {
+        if uns { code.umulh_reg(X8, rn, rm) } else { code.smulh_reg(X8, rn, rm) }
+        code.mul_reg(dst, rn, rm, true)
+        if uns { code.cmp_imm(X8, 0, true) }
+        else {
+            code.asr_imm(X17, dst, 63, true)
+            code.cmp_reg(X8, X17, true)
+        }
+    } else {
+        // A full-width product of two <=32-bit inputs fits in a single X register.
+        normalize_int_width(code, rm, size, !uns)
+        if size == 4 { normalize_int_width(code, rn, size, !uns) }
+        if sub { code.sub_reg(dst, rn, rm, true) }
+        else if op == CBPIR_OP_ADD { code.add_reg(dst, rn, rm, true) }
+        else { code.mul_reg(dst, rn, rm, true) }
+        code.mov_reg(X8, dst, true)
+        normalize_int_width(code, dst, size, !uns)
+        code.cmp_reg(X8, dst, true)
+    }
+    return trap_if(fctx, unit, Cond.Ne, TRAP_ARITH)
+}
+
 pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                         ins: CbpirInst, lhs: EvalVal, rhs: EvalVal) -> Result[EvalVal, DirectError] {
     let op = ins.opcode
@@ -265,11 +349,18 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     let is64 = lhs_l.size > 4
     let width_u32 = a64_i64_u32(lhs_l.size)
 
+    let checked = (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL) &&
+        check_arithmetic(fctx, ins)
+
     // Constant folding when both operands are compile-time immediates!
     if let Operand.Imm(lv, _, _) = lhs.op {
         if let Operand.Imm(rv, _, _) = rhs.op {
             if is64 && (op == CBPIR_OP_ADD || op == CBPIR_OP_SUB || op == CBPIR_OP_MUL ||
                 op == CBPIR_OP_BIT_AND || op == CBPIR_OP_BIT_OR || op == CBPIR_OP_BIT_XOR) {
+                if checked && fold_overflows(op, lv, rv, is_uns) {
+                    try emit_trap(fctx.code, unit, 3, "arithmetic overflow")
+                    return Ok(EvalVal { op: Operand.Imm(0, width_u32, !is_uns), type_id: res_tid })
+                }
                 let folded = if op == CBPIR_OP_ADD { lv.wrapping_add(rv) }
                     else if op == CBPIR_OP_SUB { lv.wrapping_sub(rv) }
                     else if op == CBPIR_OP_MUL { lv.wrapping_mul(rv) }
@@ -320,7 +411,10 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     let dst = fctx.ra.alloc_gp() ?? X16
     fctx.ra.clobber_gp(dst)
 
-    if op == CBPIR_OP_ADD {
+    if checked {
+        let rm = fctx.ra.materialize_gp(fctx.code, rhs.op, X17)
+        try checked_binary(fctx, unit, op, dst, rn, rm, lhs_l.size, is_uns)
+    } else if op == CBPIR_OP_ADD {
         fctx.ra.emit_add_fold(fctx.code, dst, rn, rhs.op, is64)
     } else if op == CBPIR_OP_SUB {
         fctx.ra.emit_sub_fold(fctx.code, dst, rn, rhs.op, is64)
@@ -382,7 +476,7 @@ pub fn emit_binary_expr(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
         return Err(DirectError.Fallback("unsupported binary opcode " + fmt_u64(builtin.to[u64](op))))
     }
 
-    if res_l.size < 4 { normalize_int_width(fctx.code, dst, res_l.size, res_l.is_signed) }
+    if !checked && res_l.size < 4 { normalize_int_width(fctx.code, dst, res_l.size, res_l.is_signed) }
     fctx.ra.release_op(lhs.op)
     fctx.ra.release_op(rhs.op)
     let res_op = fctx.ra.finish_gp_result(fctx.code, dst, a64_i64_u32(res_l.size), res_l.is_signed)
