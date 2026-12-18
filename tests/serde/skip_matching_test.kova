@@ -1,0 +1,184 @@
+import kv
+import std.serde.{serde, JsonDecoder, deserialize_value}
+
+@serde(deny_unknown_fields: true)
+pub struct SkipFirst {
+    @serde(skip: true)
+    pub key: String = "kept-key",
+    @serde(skip: true)
+    pub old: bool = true,
+    @serde(skip: true)
+    pub detached_name: i64 = 99,
+    @serde(rename: "key", alias: "old")
+    pub value: i64,
+    @serde(rename: "detached_name")
+    pub port: u16 = 80,
+}
+
+@serde(deny_unknown_fields: true)
+pub struct ActiveFirst {
+    @serde(rename: "key", alias: "old")
+    pub value: i64,
+    @serde(rename: "detached_name")
+    pub port: u16 = 80,
+    @serde(skip: true)
+    pub key: String = "kept-key",
+    @serde(skip: true)
+    pub old: bool = true,
+    @serde(skip: true)
+    pub detached_name: i64 = 99,
+}
+
+@serde(deny_unknown_fields: true)
+pub struct SkipOnly {
+    @serde(skip: true)
+    pub ignored: i64 = 11,
+    @serde(skip: true, alias: "legacy")
+    pub second_ignored: String,
+    pub id: i64,
+}
+
+@serde(deny_unknown_fields: true)
+pub struct DualSkip {
+    @serde(skip: true)
+    pub dup: i64 = 1,
+    @serde(skip: true, rename: "dup")
+    pub other: String = "ok",
+    pub id: i64,
+}
+
+pub struct AmbiguousActive {
+    @serde(rename: "dup")
+    pub a: i64,
+    @serde(alias: "dup")
+    pub b: i64,
+}
+
+pub struct AmbiguousWithSkip {
+    @serde(skip: true)
+    pub dup: String = "skip",
+    @serde(rename: "dup")
+    pub a: i64,
+    @serde(alias: "dup")
+    pub b: i64,
+}
+
+@test
+fn skip_colliding_with_active_rename_and_alias() {
+    let a = deserialize_value[SkipFirst, JsonDecoder](JsonDecoder.open("{\"key\":42,\"detached_name\":443}")) catch { assert(false); return }
+    assert_eq(a.value, 42)
+    assert_eq(a.port, 443)
+    assert_eq(a.key, "kept-key")
+    assert(a.old)
+    assert_eq(a.detached_name, 99)
+
+    let b = deserialize_value[SkipFirst, JsonDecoder](JsonDecoder.open("{\"old\":7}")) catch { assert(false); return }
+    assert_eq(b.value, 7)
+    assert_eq(b.port, 80)
+    assert_eq(b.key, "kept-key")
+    assert(b.old)
+    assert_eq(b.detached_name, 99)
+
+    let c = deserialize_value[SkipFirst, KvReader](KvReader.open("old=i19\ndetached_name=i8080\n")) catch { assert(false); return }
+    assert_eq(c.value, 19)
+    assert_eq(c.port, 8080)
+    assert_eq(c.key, "kept-key")
+    assert(c.old)
+    assert_eq(c.detached_name, 99)
+}
+
+@test
+fn active_before_skip_matches_skip_before_active() {
+    let a = deserialize_value[ActiveFirst, JsonDecoder](JsonDecoder.open("{\"key\":42,\"detached_name\":443}")) catch { assert(false); return }
+    assert_eq(a.value, 42)
+    assert_eq(a.port, 443)
+    assert_eq(a.key, "kept-key")
+    assert(a.old)
+    assert_eq(a.detached_name, 99)
+
+    let b = deserialize_value[ActiveFirst, JsonDecoder](JsonDecoder.open("{\"old\":7}")) catch { assert(false); return }
+    assert_eq(b.value, 7)
+    assert_eq(b.port, 80)
+    assert_eq(b.key, "kept-key")
+    assert(b.old)
+    assert_eq(b.detached_name, 99)
+
+    let c = deserialize_value[ActiveFirst, KvReader](KvReader.open("key=i19\ndetached_name=i8080\n")) catch { assert(false); return }
+    assert_eq(c.value, 19)
+    assert_eq(c.port, 8080)
+    assert_eq(c.key, "kept-key")
+    assert(c.old)
+    assert_eq(c.detached_name, 99)
+}
+
+@test
+fn skip_only_match_ignores_input() {
+    let v = deserialize_value[SkipOnly, JsonDecoder](JsonDecoder.open("{\"ignored\":[1,{\"nested\":true}],\"legacy\":\"drop\",\"id\":5}")) catch { assert(false); return }
+    assert_eq(v.id, 5)
+    assert_eq(v.ignored, 11)
+    assert_eq(v.second_ignored, "")
+
+    let kv_val = deserialize_value[SkipOnly, KvReader](KvReader.open("ignored=sdrop\nlegacy=signore\nid=i5\n")) catch { assert(false); return }
+    assert_eq(kv_val.id, 5)
+    assert_eq(kv_val.ignored, 11)
+    assert_eq(kv_val.second_ignored, "")
+
+    let dual = deserialize_value[DualSkip, JsonDecoder](JsonDecoder.open("{\"dup\":\"anything\",\"id\":3}")) catch { assert(false); return }
+    assert_eq(dual.id, 3)
+    assert_eq(dual.dup, 1)
+    assert_eq(dual.other, "ok")
+}
+
+@test
+fn two_active_fields_remain_ambiguous() {
+    if let Err(err) = deserialize_value[AmbiguousActive, JsonDecoder](JsonDecoder.open("{\"dup\":1}")) {
+        assert_eq(err.path, "$.dup")
+        assert_eq(err.message, "ambiguous field")
+    } else { assert(false) }
+
+    if let Err(err) = deserialize_value[AmbiguousWithSkip, JsonDecoder](JsonDecoder.open("{\"dup\":1}")) {
+        assert_eq(err.path, "$.dup")
+        assert_eq(err.message, "ambiguous field")
+    } else { assert(false) }
+
+    if let Err(err) = deserialize_value[AmbiguousWithSkip, KvReader](KvReader.open("dup=i1\n")) {
+        assert_eq(err.path, "$.dup")
+        assert_eq(err.message, "ambiguous field")
+    } else { assert(false) }
+}
+
+@test
+fn duplicate_active_field_across_names() {
+    if let Err(err) = deserialize_value[SkipFirst, JsonDecoder](JsonDecoder.open("{\"key\":1,\"old\":2}")) {
+        assert_eq(err.path, "$.old")
+        assert_eq(err.message, "duplicate field")
+    } else { assert(false) }
+
+    if let Err(err) = deserialize_value[ActiveFirst, JsonDecoder](JsonDecoder.open("{\"old\":1,\"key\":2}")) {
+        assert_eq(err.path, "$.key")
+        assert_eq(err.message, "duplicate field")
+    } else { assert(false) }
+
+    if let Err(err) = deserialize_value[SkipFirst, KvReader](KvReader.open("key=i1\nold=i2\n")) {
+        assert_eq(err.path, "$.old")
+        assert_eq(err.message, "duplicate field")
+    } else { assert(false) }
+}
+
+@test
+fn strict_mode_rejects_unknown_field() {
+    if let Err(err) = deserialize_value[SkipFirst, JsonDecoder](JsonDecoder.open("{\"key\":1,\"unknown\":true}")) {
+        assert_eq(err.path, "$.unknown")
+        assert_eq(err.message, "unknown field")
+    } else { assert(false) }
+
+    if let Err(err) = deserialize_value[ActiveFirst, JsonDecoder](JsonDecoder.open("{\"key\":1,\"unknown\":true}")) {
+        assert_eq(err.path, "$.unknown")
+        assert_eq(err.message, "unknown field")
+    } else { assert(false) }
+
+    if let Err(err) = deserialize_value[SkipOnly, KvReader](KvReader.open("id=i1\nnope=i0\n")) {
+        assert_eq(err.path, "$.nope")
+        assert_eq(err.message, "unknown field")
+    } else { assert(false) }
+}
