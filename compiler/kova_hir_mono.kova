@@ -11,7 +11,7 @@ import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
 import kova_hir_check_closures
-import stage1.pir.cbpir_format.{
+import stage1.abi_flags.{
     CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND,
     CBPIR_FN_PACKAGE_ABI, CBPIR_FN_WEAK_ODR,
 }
@@ -77,6 +77,19 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
                 return hir.pool.intern_generic_inst(base_tid, sub_args)
             }
         }
+    }
+    if tan.kind == AST_EXPR_TUPLE_LIT {
+        let es = hir_i64(tan.data0)
+        let el = hir_i64(tan.data1)
+        if el == 0 { return HIR_TID_VOID }
+        let elems = DomainVec[u32].with_capacity(el)
+        defer elems.destroy()
+        let mut ei: i64 = 0
+        while ei < el {
+            elems.push(hir_resolve_expr_type_arg(arena, stream_opt, hir, ctx, st, arena.extra_at(hir_u32(es + ei))))
+            ei += 1
+        }
+        return hir.pool.intern_tuple(elems)
     }
     return hir_resolve_ast_type(arena, stream_opt, hir, ctx, st.tparams, st.owner_type_id, arg_node_id)
 }
@@ -192,7 +205,10 @@ pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) ->
     let r = hir.pool.type_row(tid)
     if r.kind == HIR_TY_PARAM {
         let pidx = hir_i64(r.first)
-        if pidx >= 0 && pidx < targs.len() { return targs.index_get(pidx) }
+        if pidx >= 0 && pidx < targs.len() {
+            let sub = targs.index_get(pidx)
+            if sub != HIR_NONE { return sub }
+        }
         return tid
     }
     if r.kind == HIR_TY_OPT {
@@ -258,6 +274,57 @@ pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) ->
         return hir.pool.intern_fn_type(r.tag_bits, ps, hir_subst_type_list(hir, r.first, targs))
     }
     return tid
+}
+
+pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, inferred_targs: DomainVec[u32]) {
+    if pat_ty == HIR_NONE || arg_ty == HIR_NONE || arg_ty == HIR_TID_UNKNOWN { return }
+    let pr = hir.pool.type_row(pat_ty)
+    let ar = hir.pool.type_row(arg_ty)
+    if pr.kind == HIR_TY_PARAM {
+        if ar.kind == HIR_TY_UNKNOWN { return }
+        let tp_idx = hir_i64(pr.first)
+        if tp_idx >= 0 && tp_idx < inferred_targs.len() {
+            let cur = inferred_targs.index_get(tp_idx)
+            if cur == HIR_NONE || (hir.pool.type_row(cur).kind == HIR_TY_PARAM && ar.kind != HIR_TY_PARAM) {
+                let mut inf_ref = inferred_targs
+                inf_ref.index_set(tp_idx, arg_ty)
+            }
+        }
+        return
+    }
+    if pr.kind == HIR_TY_SLICE || pr.kind == HIR_TY_SLICE_MUT || pr.kind == HIR_TY_ARRAY ||
+       pr.kind == HIR_TY_OPT || pr.kind == HIR_TY_PTR || pr.kind == HIR_TY_PTR_MUT || pr.kind == HIR_TY_REF {
+        if ar.kind == pr.kind {
+            hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
+        }
+        return
+    }
+    if pr.kind == HIR_TY_RES && ar.kind == HIR_TY_RES {
+        hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
+        hir_unify_generic_param(hir, pr.second, ar.second, inferred_targs)
+        return
+    }
+    if (pr.kind == HIR_TY_FNPTR || pr.kind == HIR_TY_CLOSURE) &&
+       (ar.kind == HIR_TY_FNPTR || ar.kind == HIR_TY_CLOSURE) {
+        hir_unify_generic_param(hir, pr.first, ar.first, inferred_targs)
+        let n = if pr.extra_len < ar.extra_len { hir_i64(pr.extra_len) } else { hir_i64(ar.extra_len) }
+        let mut i: i64 = 0
+        while i < n {
+            hir_unify_generic_param(hir, hir.pool.extra_at(pr.extra_start + hir_u32(i)),
+                hir.pool.extra_at(ar.extra_start + hir_u32(i)), inferred_targs)
+            i += 1
+        }
+        return
+    }
+    if (pr.kind == HIR_TY_STRUCT || pr.kind == HIR_TY_ENUM || pr.kind == HIR_TY_TUPLE) && ar.kind == pr.kind {
+        let n = if pr.extra_len < ar.extra_len { hir_i64(pr.extra_len) } else { hir_i64(ar.extra_len) }
+        let mut i: i64 = 0
+        while i < n {
+            hir_unify_generic_param(hir, hir.pool.extra_at(pr.extra_start + hir_u32(i)),
+                hir.pool.extra_at(ar.extra_start + hir_u32(i)), inferred_targs)
+            i += 1
+        }
+    }
 }
 
 pub fn hir_record_effect_mono_call(hir: TypedHir, expr_id: ExprId, fn_def_id: DefId,
@@ -1784,7 +1851,8 @@ pub fn hir_run_monomorphize_with_templates(hir: TypedHir, upstream_hirs: DomainV
         }
         let sf = hir.funcs.index_get(hir_i64(s.generic_fn_id))
         let caller_is_unspec = s.caller_fn_id != HIR_NONE && hir_i64(s.caller_fn_id) < hir.funcs.len() &&
-            (hir.funcs.index_get(hir_i64(s.caller_fn_id)).is_generic || hir.funcs.index_get(hir_i64(s.caller_fn_id)).effects_of_param_mask != 0)
+            (hir.funcs.index_get(hir_i64(s.caller_fn_id)).is_generic ||
+             (hir.funcs.index_get(hir_i64(s.caller_fn_id)).effects_of_param_mask != 0 && sf.effects_of_param_mask != 0))
         let ready = !caller_is_unspec && ((s.targ_len == 0 && sf.effects_of_param_mask != 0) || mono_targs_are_concrete(hir, targs))
         if ready {
             let eff_m = mono_refresh_eff_susp_mask(hir, s.expr_id, sf, s.eff_susp_mask)
@@ -1801,7 +1869,7 @@ pub fn hir_run_monomorphize_with_templates(hir: TypedHir, upstream_hirs: DomainV
 
     // Seed generic `Drop.drop` specializations for concrete generic `@unique` struct types.
     let mut drop_scan_from: i64 = 0
-    let max_specs: i64 = 4096
+    let max_specs: i64 = 65536
     let mut spec_count: i64 = 0
     let mut head: i64 = 0
     while true {

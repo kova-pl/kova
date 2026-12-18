@@ -9,7 +9,7 @@ package stage1.pir.pir_coro_split
 
 import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_EXTERN, CBPIR_FN_HAS_DEFER, CBPIR_FN_IMPORTED,
-    CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY,
+    CBPIR_FN_MAY_SUSPEND, CBPIR_FN_NO_SUSPEND, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY, CBPIR_FN_WEAK_ODR,
     CBPIR_IF_AUX_A,
     CBPIR_MOD_CORO_SPLIT_DONE, CBPIR_MOD_HAS_BLAKE3, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
     CBPIR_OP_ADD, CBPIR_OP_ALLOCA, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_OR,
@@ -52,8 +52,11 @@ fn emit_sl_vinit_forwarder(pool: CbpirInternPool, abi: CoroAbiTypes,
     let p1_ctx = b.emit(CBPIR_OP_PARAM, 0, abi.t_ptr_void, 1, 0, 0)
     let cargs = DomainVec[u32].with_capacity(plen)
     defer cargs.drop()
+    let sl_fd = pool.funcs.index_get(cf_i64(sl_init_fn))
     cargs.push(p1_ctx)
-    cargs.push(p0_self)
+    if plen == cf_i64(sl_fd.params_len) {
+        cargs.push(p0_self)
+    }
     for pi in 2..plen {
         let pm = pool.fields.index_get(cf_i64(vfd.params_start) + pi)
         cargs.push(b.emit(CBPIR_OP_PARAM, 0, pm.type_id, cf_u32(pi), 0, 0))
@@ -342,12 +345,21 @@ pub fn pir_coro_split_pool(pool: CbpirInternPool, mod_flags: u32) -> Result[u32,
 
     for fi in 0..orig_fn_count {
         let sl_res = sl_resume_map.index_get(fi)
-        if sl_res == CBPIR_NONE { continue }
+        let sl_init_fn = sl_init_map.index_get(fi)
+        let vinit_fn = sl_vinit_map.index_get(fi)
+        if sl_res == CBPIR_NONE {
+            if vinit_fn != CBPIR_NONE && sl_init_fn != CBPIR_NONE {
+                let mut fmut = pool.funcs
+                let mut vfd = fmut.index_get(cf_i64(vinit_fn))
+                vfd.flags = (vfd.flags & ~CBPIR_FN_IMPORTED) | CBPIR_FN_WEAK_ODR
+                fmut.index_set(cf_i64(vinit_fn), vfd)
+                try emit_sl_vinit_forwarder(pool, abi, vinit_fn, sl_init_fn)
+            }
+            continue
+        }
         let fd = pool.funcs.index_get(fi)
         let plan = try coro_build_plan(pool, abi, cf_u32(fi), fd.pod_index, may_susp); defer plan.destroy()
-        let sl_init_fn = sl_init_map.index_get(fi)
         try emit_sl_init(pool, abi, rt, plan, sl_init_fn, sl_res, sl_destroy_map.index_get(fi))
-        let vinit_fn = sl_vinit_map.index_get(fi)
         if vinit_fn != CBPIR_NONE { try emit_sl_vinit_forwarder(pool, abi, vinit_fn, sl_init_fn) }
         let cinit_fn = sl_cinit_map.index_get(fi)
         if cinit_fn != CBPIR_NONE { try emit_sl_vinit_forwarder(pool, abi, cinit_fn, sl_init_fn) }

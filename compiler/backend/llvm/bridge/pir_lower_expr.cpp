@@ -17,6 +17,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
@@ -209,12 +210,14 @@ bool PirLowerer::emit_cast(FnCtx& fctx, const PirVal& src, uint32_t dst_tid,
         return true;
     }
     {
-        std::string sstr, dstr;
-        llvm::raw_string_ostream ss(sstr), ds(dstr);
+        std::string sstr, dstr, vstr;
+        llvm::raw_string_ostream ss(sstr), ds(dstr), vs(vstr);
         src_ty->print(ss);
         dst_ty->print(ds);
+        if (src.v) src.v->print(vs);
         std::string fname = fctx.fn ? fctx.fn->getName().str() : "<unknown>";
-        err = "cbpir: unsupported cast between incompatible LLVM types in " + fname + " (" + sstr + " -> " + dstr + ")";
+        std::string bbname = builder_.GetInsertBlock() ? builder_.GetInsertBlock()->getName().str() : "<nobb>";
+        err = "cbpir: unsupported cast between incompatible LLVM types in " + fname + " @" + bbname + " (" + sstr + " -> " + dstr + ") val=" + vstr;
     }
     return false;
 }
@@ -586,6 +589,12 @@ bool PirLowerer::emit_binary(FnCtx& fctx, const CbpirInst& ins, const PirVal& lh
             out = {v, res_tid, 0};
             return true;
         }
+        if (lhs.v->getType()->isPointerTy() || rhs.v->getType()->isPointerTy()) {
+            std::string fname = fctx.fn ? fctx.fn->getName().str() : "<unknown>";
+            std::string bbname = builder_.GetInsertBlock() ? builder_.GetInsertBlock()->getName().str() : "<nobb>";
+            err = "cbpir: integer add/sub/mul on pointer operand in " + fname + " @" + bbname;
+            return false;
+        }
         // Raw SSA with explicit nuw/nsw or checked arithmetic with overflow trap
         const bool has_nuw = (ins.flags & CBPIR_IF_NUW) != 0u;
         const bool has_nsw = (ins.flags & CBPIR_IF_NSW) != 0u;
@@ -810,6 +819,47 @@ bool PirLowerer::emit_call(FnCtx& fctx, const CbpirInst& ins, bool musttail,
             CbpirInst synthetic = ins;
             synthetic.opcode = CBPIR_OP_STR_CONCAT;
             return emit_binary(fctx, synthetic, a, b, out, err);
+        }
+        if (name == "$kir.arena.evacuate" && ins.op1 >= 1u) {
+            PirVal a{};
+            if (!eval_val(fctx, view_.extra_u32[ins.op0], a, err)) return false;
+            auto evac_fn = get_runtime_fn("keel_str_value_evacuate", llvm::Type::getVoidTy(ctx_),
+                                          {types_.ptr_type(), types_.ptr_type()});
+            std::function<bool(llvm::Value*, uint32_t, llvm::Value*&)> evac_val =
+                [&](llvm::Value* v, uint32_t tid, llvm::Value*& res) -> bool {
+                    if (types_.is_text(tid)) {
+                        PirPlace src = alloc_local(fctx, tid, err, "evac.src");
+                        PirPlace dst = alloc_local(fctx, tid, err, "evac.dst");
+                        if (!src.ptr || !dst.ptr) return false;
+                        builder_.CreateAlignedStore(v, src.ptr, llvm::Align(src.align));
+                        builder_.CreateCall(evac_fn, {dst.ptr, src.ptr});
+                        res = builder_.CreateAlignedLoad(types_.text_type(), dst.ptr, llvm::Align(dst.align));
+                        return true;
+                    }
+                    const auto* rt = types_.raw_type(tid);
+                    if (rt && rt->kind == CBPIR_TY_STRUCT) {
+                        const auto* sinfo = types_.get_struct_fields(tid, err);
+                        if (!sinfo) return false;
+                        llvm::Value* agg = v;
+                        for (size_t fi = 0; fi < sinfo->fields.size(); ++fi) {
+                            const auto& fd = sinfo->fields[fi];
+                            llvm::Value* fv = builder_.CreateExtractValue(agg, {fd.phys_index});
+                            llvm::Value* efv = fv;
+                            if (!evac_val(fv, fd.type_id, efv)) return false;
+                            if (efv != fv) {
+                                agg = builder_.CreateInsertValue(agg, efv, {fd.phys_index});
+                            }
+                        }
+                        res = agg;
+                        return true;
+                    }
+                    res = v;
+                    return true;
+                };
+            llvm::Value* ev_res = a.v;
+            if (!evac_val(a.v, a.type_id, ev_res)) return false;
+            out = {ev_res, ins.type_id, 0};
+            return true;
         }
         if (name == "$kir.string.evacuate" && ins.op1 >= 1u) {
             PirVal a{};
@@ -1216,6 +1266,17 @@ bool PirLowerer::lower_expr_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_
             std::string_view raw(view_.strtab + c.bits_or_off, c.len_or_hi);
             record_ssa({make_keel_text_constant(raw), tid, 0});
             return true;
+        }
+        if (const auto* ctr = types_.raw_type(tid);
+            ctr && (ctr->kind == CBPIR_TY_PTR || ctr->kind == CBPIR_TY_PTR_MUT)) {
+            const auto* pte = types_.raw_type(ctr->first);
+            if (pte && pte->kind == CBPIR_TY_U8 && c.len_or_hi > 0u &&
+                c.bits_or_off + c.len_or_hi < view_.strtab_len &&
+                view_.strtab[c.bits_or_off + c.len_or_hi] == '\0') {
+                std::string_view raw(view_.strtab + c.bits_or_off, c.len_or_hi);
+                record_ssa({get_c_string_global(raw), tid, 0});
+                return true;
+            }
         }
         llvm::Type* ty = types_.get_type(tid, err);
         if (!ty) return false;

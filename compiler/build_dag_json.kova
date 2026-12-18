@@ -1,0 +1,285 @@
+//! Shared JSON cursor, canonicalizer, and string/buffer primitives for
+//! `stage1.hir_facts.fact_wire` and `stage1.build_dag`.
+package stage1.build_dag_json
+
+import std.internal.rt
+import stage1.storage.vec.{DomainVec}
+import stage1.storage.bytes.{DomainBytes}
+
+@no_suspend
+pub extern "C" fn keel_buf_take_text_value(h: i64) -> i64
+
+@no_suspend
+pub fn build_str_len(text: String) -> i64 { return text.len() }
+
+@no_suspend
+pub fn build_str_at(text: String, index: i64) -> i64 {
+    if index < 0 || index >= text.len() { return -1 }
+    return builtin.to[i64](text[index])
+}
+
+pub fn build_str_slice(text: String, first: i64, last: i64) -> String { return unsafe { keel_str_slice_cstr(text, first, last) } }
+pub fn build_str_eq(a: String, b: String) -> bool { return a == b }
+pub fn build_str_starts_with(text: String, prefix: String) -> bool { return build_str_len(text) >= build_str_len(prefix) && build_str_eq(build_str_slice(text, 0, build_str_len(prefix)), prefix) }
+
+@no_suspend
+pub fn build_less(a: String, b: String) -> bool { let mut i = 0
+    while i < build_str_len(a) && i < build_str_len(b) {
+        if build_str_at(a, i) != build_str_at(b, i) { return build_str_at(a, i) < build_str_at(b, i) }
+        i += 1
+    }
+    return build_str_len(a) < build_str_len(b)
+}
+
+pub fn build_buf_new() -> i64 { return unsafe { keel_buf_new() } }
+pub fn build_buf_push_str(buffer: i64, text: String) { unsafe { keel_buf_push_str(buffer, text) } }
+pub fn build_buf_push_byte(buffer: i64, byte: i64) { unsafe { keel_buf_push_byte(buffer, byte) } }
+pub fn build_buf_as_str(buffer: i64) -> String { let text = unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+    unsafe { keel_buf_free(buffer) }
+    return text
+}
+pub fn build_i64_text(value: i64) -> String { let out = build_buf_new()
+    unsafe { keel_buf_push_i64(out, value) }
+    return build_buf_as_str(out)
+}
+pub fn build_append_text(out: DomainBytes, text: String) {
+    let mut i = 0
+    while i < text.len() { out.push_byte(builtin.truncate[u8](build_str_at(text, i))) catch { assert_msg(false, "out of memory") }; i += 1
+    }
+}
+
+pub fn build_quote(text: String) -> String { let out = build_buf_new(); build_buf_push_byte(out, 34); let mut i = 0
+    while i < text.len() { let ch = build_str_at(text, i)
+        if ch == 34 { build_buf_push_str(out, "\\\"") }
+        else if ch == 92 { build_buf_push_str(out, "\\\\") }
+        else if ch == 8 { build_buf_push_str(out, "\\b") }
+        else if ch == 12 { build_buf_push_str(out, "\\f") }
+        else if ch == 10 { build_buf_push_str(out, "\\n") }
+        else if ch == 13 { build_buf_push_str(out, "\\r") }
+        else if ch == 9 { build_buf_push_str(out, "\\t") }
+        else if ch < 32 {
+            build_buf_push_str(out, "\\u00"); build_buf_push_byte(out, build_str_at("0123456789abcdef", ch / 16)); build_buf_push_byte(out, build_str_at("0123456789abcdef", ch & 15))
+        } else { build_buf_push_byte(out, ch) }
+        i += 1
+    }
+    build_buf_push_byte(out, 34)
+    return build_buf_as_str(out)
+}
+
+pub struct BuildJsonString { pub value: String, pub end: i64 }
+
+pub fn build_json_ws(text: String, start: i64) -> i64 { let mut pos = start
+    while pos < text.len() { let ch = build_str_at(text, pos)
+        if ch != 32 && ch != 9 && ch != 10 && ch != 13 { break }
+        pos += 1
+    }
+    return pos
+}
+
+pub fn build_json_hex4(text: String, start: i64) -> Result[i64, String] { let mut value = 0; let mut i = 0
+    while i < 4 { let ch = build_str_at(text, start + i); let digit = if ch >= 48 && ch <= 57 { ch - 48 } else if ch >= 65 && ch <= 70 { ch - 55 }
+            else if ch >= 97 && ch <= 102 { ch - 87 } else { -1 }
+        if digit < 0 { return Err("invalid JSON unicode escape") }
+        value = value * 16 + digit; i += 1
+    }
+    return Ok(value)
+}
+
+pub fn build_json_utf8(out: i64, code: i64) {
+    if code < 128 { build_buf_push_byte(out, code) }
+    else if code < 2048 { build_buf_push_byte(out, 192 + code / 64); build_buf_push_byte(out, 128 + (code & 63))
+    } else if code < 65536 {
+        build_buf_push_byte(out, 224 + code / 4096); build_buf_push_byte(out, 128 + ((code / 64) & 63)); build_buf_push_byte(out, 128 + (code & 63))
+    } else {
+        build_buf_push_byte(out, 240 + code / 262144); build_buf_push_byte(out, 128 + ((code / 4096) & 63)); build_buf_push_byte(out, 128 + ((code / 64) & 63)); build_buf_push_byte(out, 128 + (code & 63))
+    }
+}
+
+pub fn build_json_string(text: String, start: i64) -> Result[BuildJsonString, String] {
+    if build_str_at(text, start) != 34 { return Err("expected JSON string") }
+    let out = build_buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    let mut pos = start + 1
+    while pos < text.len() { let ch = build_str_at(text, pos); pos += 1
+        if ch == 34 { let value = unsafe { ptr_load[String](keel_buf_take_text_value(out), 0) }
+            return Ok(BuildJsonString { value: value, end: pos })
+        }
+        if ch < 32 { return Err("unescaped JSON control character") }
+        if ch != 92 { build_buf_push_byte(out, ch); continue }
+        let escape = build_str_at(text, pos); pos += 1
+        if escape == 117 { let mut code = try build_json_hex4(text, pos); pos += 4
+            if code >= 55296 && code <= 56319 {
+                if build_str_at(text, pos) != 92 || build_str_at(text, pos + 1) != 117 { return Err("missing JSON low surrogate") }
+                let low = try build_json_hex4(text, pos + 2)
+                if low < 56320 || low > 57343 { return Err("invalid JSON low surrogate") }
+                code = 65536 + (code - 55296) * 1024 + low - 56320; pos += 6
+            } else if code >= 56320 && code <= 57343 { return Err("unpaired JSON low surrogate") }
+            build_json_utf8(out, code)
+        } else { let decoded = match escape { 34 | 47 | 92 => escape, 98 => 8, 102 => 12, 110 => 10, 114 => 13, 116 => 9, _ => -1 }
+            if decoded < 0 { return Err("invalid JSON escape") }
+            build_buf_push_byte(out, decoded)
+        }
+    }
+    return Err("unterminated JSON string")
+}
+
+pub fn build_json_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
+
+pub fn build_json_scan(text: String, start: i64, depth: i64) -> Result[i64, String] {
+    if depth > 64 { return Err("JSON nesting limit") }
+    let mut pos = build_json_ws(text, start); let ch = build_str_at(text, pos)
+    if ch == 34 { return Ok((try build_json_string(text, pos)).end) }
+    if ch == 123 || ch == 91 { let close = if ch == 123 { 125 } else { 93 }; pos = build_json_ws(text, pos + 1)
+        if build_str_at(text, pos) == close { return Ok(pos + 1) }
+        while true {
+            if ch == 123 { pos = build_json_ws(text, (try build_json_string(text, pos)).end)
+                if build_str_at(text, pos) != 58 { return Err("expected JSON colon") }
+                pos += 1
+            }
+            pos = build_json_ws(text, try build_json_scan(text, pos, depth + 1))
+            if build_str_at(text, pos) == close { return Ok(pos + 1) }
+            if build_str_at(text, pos) != 44 { return Err("expected JSON comma") }
+            pos = build_json_ws(text, pos + 1)
+        }
+    }
+    if ch == 116 || ch == 102 || ch == 110 { let word = if ch == 116 { "true" } else if ch == 102 { "false" } else { "null" }
+        if !build_str_eq(build_str_slice(text, pos, pos + word.len()), word) { return Err("invalid JSON literal") }
+        return Ok(pos + word.len())
+    }
+    if ch == 45 { pos += 1 }
+    if build_str_at(text, pos) == 48 { pos += 1 }
+    else {
+        if !build_json_digit(build_str_at(text, pos)) { return Err("expected JSON value") }
+        while build_json_digit(build_str_at(text, pos)) { pos += 1 }
+    }
+    if build_str_at(text, pos) == 46 { pos += 1
+        if !build_json_digit(build_str_at(text, pos)) { return Err("invalid JSON fraction") }
+        while build_json_digit(build_str_at(text, pos)) { pos += 1 }
+    }
+    if build_str_at(text, pos) == 69 || build_str_at(text, pos) == 101 { pos += 1
+        if build_str_at(text, pos) == 43 || build_str_at(text, pos) == 45 { pos += 1 }
+        if !build_json_digit(build_str_at(text, pos)) { return Err("invalid JSON exponent") }
+        while build_json_digit(build_str_at(text, pos)) { pos += 1 }
+    }
+    return Ok(pos)
+}
+
+pub struct BuildJsonCursor { pub text: String, pub state: DomainVec[i64] }
+impl BuildJsonCursor {
+    pub fn create(text: String) -> BuildJsonCursor { let state = DomainVec[i64].new(); state.push(0); state.push(0); state.push(0)
+        return BuildJsonCursor { text: text, state: state }
+    }
+    pub fn close(self) { self.state.drop() }
+    pub fn skip_ws(self) { self.state.set(0, build_json_ws(self.text, self.state.index_get(0))) }
+    pub fn peek_byte(self) -> i64 { return build_str_at(self.text, self.state.index_get(0)) }
+    pub fn expect_eof(self) -> Result[void, String] { self.skip_ws()
+        if self.state.index_get(0) != self.text.len() { return Err("trailing JSON bytes") }
+        return Ok(void)
+    }
+    pub fn begin(self, kind: i64) -> Result[void, String] { self.skip_ws()
+        if self.peek_byte() != kind { return Err("expected JSON container") }
+        self.state.set(0, self.state.index_get(0) + 1); self.state.set(1, kind); self.state.set(2, 0)
+        return Ok(void)
+    }
+    pub fn expect_object_start(self) -> Result[void, String] { return self.begin(123) }
+    pub fn expect_array_start(self) -> Result[void, String] { return self.begin(91) }
+    pub fn next(self, kind: i64) -> Result[bool, String] {
+        if self.state.index_get(1) != kind { return Err("invalid JSON cursor container") }
+        self.skip_ws(); let close = if kind == 123 { 125 } else { 93 }
+        if self.peek_byte() == close { self.state.set(0, self.state.index_get(0) + 1); return Ok(false) }
+        if self.state.index_get(2) != 0 {
+            if self.peek_byte() != 44 { return Err("expected JSON comma") }
+            self.state.set(0, self.state.index_get(0) + 1); self.skip_ws()
+            if self.peek_byte() == close { return Err("trailing JSON comma") }
+        }
+        self.state.set(2, 1)
+        return Ok(true)
+    }
+    pub fn next_object_field(self) -> Result[Option[String], String] {
+        if !(try self.next(123)) { return Ok(None) }
+        let name = try self.read_string(); self.skip_ws()
+        if self.peek_byte() != 58 { return Err("expected JSON colon") }
+        self.state.set(0, self.state.index_get(0) + 1)
+        return Ok(Some(name))
+    }
+    pub fn next_array_elem(self) -> Result[bool, String] { return self.next(91) }
+    pub fn read_string(self) -> Result[String, String] { self.skip_ws(); let decoded = try build_json_string(self.text, self.state.index_get(0)); self.state.set(0, decoded.end); return Ok(decoded.value) }
+    pub fn read_raw_value(self) -> Result[String, String] {
+        self.skip_ws(); let start = self.state.index_get(0); let end = try build_json_scan(self.text, start, 0); self.state.set(0, end)
+        return Ok(build_str_slice(self.text, start, end))
+    }
+    pub fn skip_value(self) -> Result[void, String] { let _value = try self.read_raw_value(); return Ok(void) }
+}
+
+pub fn build_json_text(text: String, key: String) -> String { let raw = build_json_raw(text, key); let cursor = BuildJsonCursor.create(raw); defer cursor.close()
+    return cursor.read_string() catch { return "" }
+}
+
+pub fn build_json_raw(text: String, key: String) -> String {
+    let cursor = BuildJsonCursor.create(text); defer cursor.close(); cursor.expect_object_start() catch { return "" }
+    while true { let next = cursor.next_object_field() catch { return "" }; let Some(name) = next else { return "" }
+        if build_str_eq(name, key) {
+            return cursor.read_raw_value() catch { return "" }
+        }
+        cursor.skip_value() catch { return "" }
+    }
+    return ""
+}
+
+pub fn build_json_flag(text: String, key: String) -> bool { return build_str_eq(build_json_raw(text, key), "true") }
+
+pub fn build_canonical_json(text: String) -> Result[String, String] { return build_canonical_value(text, 0) }
+pub fn build_canonical_value(text: String, depth: i64) -> Result[String, String] {
+    if depth > 256 { return Err("bmeta JSON nesting limit") }
+    let cursor = BuildJsonCursor.create(text); defer cursor.close(); cursor.skip_ws(); let first = cursor.peek_byte(); let names = DomainVec[String].new()
+    let values = DomainVec[String].new(); defer names.drop(); defer values.drop()
+    if first == 123 { cursor.expect_object_start() catch { return Err("invalid JSON object") }
+        while true { let next = cursor.next_object_field() catch { return Err("invalid JSON field") }; let Some(name) = next else { break }
+            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; let value = try build_canonical_value(raw, depth + 1); let mut j = names.len(); names.push(name); values.push(value)
+            while j > 0 && build_less(name, names.index_get(j - 1)) { names.set(j, names.index_get(j - 1)); values.set(j, values.index_get(j - 1)); j -= 1 }
+            names.set(j, name); values.set(j, value)
+        }
+    } else if first == 91 { cursor.expect_array_start() catch { return Err("invalid JSON array") }
+        while cursor.next_array_elem() catch { return Err("invalid JSON array") } {
+            let raw = cursor.read_raw_value() catch { return Err("invalid JSON value") }; values.push(try build_canonical_value(raw, depth + 1))
+        }
+    } else {
+        let raw = if first == 34 { build_quote(cursor.read_string() catch { return Err("invalid JSON string") })
+        } else { cursor.read_raw_value() catch { return Err("invalid JSON scalar") } }
+        cursor.expect_eof() catch { return Err("trailing JSON bytes") }
+        return Ok(raw)
+    }
+    cursor.expect_eof() catch { return Err("trailing JSON bytes") }; let out = build_buf_new()
+    build_buf_push_str(out, if first == 123 { "{" } else { "[" })
+    let mut i = 0
+    while i < values.len() {
+        if i > 0 { build_buf_push_str(out, ",") }
+        if first == 123 {
+            if i > 0 && build_str_eq(names.index_get(i - 1), names.index_get(i)) { unsafe { keel_buf_free(out) }; return Err("duplicate JSON key") }
+            build_buf_push_str(out, build_quote(names.index_get(i)) + ":")
+        }
+        build_buf_push_str(out, values.index_get(i)); i += 1
+    }
+    build_buf_push_str(out, if first == 123 { "}" } else { "]" })
+    return Ok(build_buf_as_str(out))
+}
+
+pub fn build_json_array(text: String) -> Result[DomainVec[String], String] { let result = DomainVec[String].new()
+    if build_str_eq(text, "") { return Ok(result) }
+    let cursor = BuildJsonCursor.create(text); defer cursor.close(); cursor.expect_array_start() catch { return Err("expected bmeta array") }
+    while cursor.next_array_elem() catch { return Err("invalid bmeta array") } {
+        result.push(cursor.read_raw_value() catch { return Err("invalid bmeta element") })
+    }
+    cursor.expect_eof() catch { return Err("trailing bmeta array bytes") }
+    return Ok(result)
+}
+
+pub fn build_string_array(text: String, separator: String) -> Result[String, String] {
+    let items = try build_json_array(text); let out = build_buf_new(); let mut i = 0
+    while i < items.len() {
+        let cursor = BuildJsonCursor.create(items.index_get(i)); defer cursor.close(); let item = cursor.read_string() catch { return Err("expected bmeta string element") }
+        if i > 0 { build_buf_push_str(out, separator) }
+        build_buf_push_str(out, item); i += 1
+    }
+    return Ok(build_buf_as_str(out))
+}

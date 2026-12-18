@@ -33,6 +33,7 @@ pub struct ClosureCaptureFrame {
     pub consumes_unique: bool,
     pub may_suspend: bool,
     pub captures_effects_of_cb: bool,
+    pub inferred_ret_type: TypeId,
 }
 
 pub struct FnCheckState {
@@ -755,6 +756,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
         consumes_unique: false,
         may_suspend: false,
         captures_effects_of_cb: false,
+        inferred_ret_type: HIR_NONE,
     })
 
     let param_tys = DomainVec[u32].with_capacity(p_len)
@@ -807,13 +809,32 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
 
     let (body_e, mut st1) = st.invoke_check_expr(arena, stream_opt, hir, ctx, body_node, declared_ret)
     st1.ret_type = saved_ret
-    let actual_ret = if declared_ret != HIR_NONE { declared_ret } else { hir.exprs.index_get(hir_i64(body_e)).type_id }
+    let mut actual_ret = if declared_ret != HIR_NONE { declared_ret } else { hir.exprs.index_get(hir_i64(body_e)).type_id }
 
     st1.pop_scope()
     st1.closure_level -= 1
     let Some(frame) = st1.closure_frames.pop() else {
         let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
         return (eid, st1)
+    }
+    if ret_node == AST_NONE {
+        let mut need_infer = actual_ret == HIR_NONE || hir.pool.is_error_or_unknown(actual_ret)
+        if !need_infer {
+            let ar = hir.pool.type_row(actual_ret)
+            if ar.kind == HIR_TY_PARAM ||
+               (ar.kind == HIR_TY_OPT && hir.pool.type_row(ar.first).kind == HIR_TY_PARAM) ||
+               (ar.kind == HIR_TY_RES && (hir.pool.type_row(ar.first).kind == HIR_TY_PARAM || hir.pool.type_row(ar.second).kind == HIR_TY_PARAM)) {
+                need_infer = true
+            }
+        }
+        if need_infer {
+            let bty = hir.exprs.index_get(hir_i64(body_e)).type_id
+            if frame.inferred_ret_type != HIR_NONE && !hir.pool.is_error_or_unknown(frame.inferred_ret_type) {
+                actual_ret = frame.inferred_ret_type
+            } else if bty != HIR_NONE && !hir.pool.is_error_or_unknown(bty) {
+                actual_ret = bty
+            }
+        }
     }
 
     // Orthogonal C1 closure classification:
@@ -1005,7 +1026,7 @@ pub fn check_closure_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream]
 
     // Pillar 4 & C2 checks against expected fn type
     if exp_is_ext_c {
-        if !str_eq(hir.module.pkg_name, "std.err") && !str_starts_with(hir.module.pkg_name, "rt.") && !str_starts_with(hir.module.pkg_name, "runtime.") {
+        if !str_eq(hir.module.pkg_name, "std.err") && !str_eq(hir.module.pkg_name, "kova_stage1") && !str_starts_with(hir.module.pkg_name, "rt.") && !str_starts_with(hir.module.pkg_name, "runtime.") {
             if frame.may_suspend {
                 hir.diags.error("E0976", node.span,
                     "suspending closure cannot cross extern \"C\" FFI boundary; mark callback @no_suspend or spawn a task")
