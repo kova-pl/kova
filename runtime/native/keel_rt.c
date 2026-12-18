@@ -50,6 +50,10 @@ static void keel_lock_default_domain(void) {
 void keel_rt_domain_boot(void) {
     keel_lock_default_domain();
     if (!atomic_load_explicit(&g_default_domain_booted, memory_order_relaxed)) {
+#if defined(KOVA_HOT_RELOAD) && !defined(_WIN32) && !defined(KEEL_WASM_MINIMAL)
+        extern void kova_hp_auto_bootstrap(void);
+        kova_hp_auto_bootstrap();
+#endif
 #if !defined(KEEL_WASM_MINIMAL)
         keel_alloc_track_start_from_env();
 #endif

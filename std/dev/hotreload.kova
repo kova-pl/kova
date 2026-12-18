@@ -1,0 +1,141 @@
+//! Development callbacks run on a runtime thread. Wake the application loop
+//! there and perform UI work on its owning thread. Keep callback captures
+//! alive for the process lifetime. Event slices and sinks are callback-local.
+package std.dev.hotreload
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.ffi.{from_cstr_ptr}
+
+extern "C" fn kova_hp_epoch() -> u64
+extern "C" fn kova_hp_callback_alloc(bytes: i64) -> i64
+extern "C" fn kova_hp_subscribe(op: u32, run: extern "C" fn(i64, i64) -> void, address: i64)
+extern "C" fn kova_hp_event_epoch(event: i64) -> u64
+extern "C" fn kova_hp_event_count(event: i64) -> u32
+extern "C" fn kova_hp_event_text(event: i64, index: u32, module: bool) -> i64
+extern "C" fn kova_hp_watch(pattern: *const u8, size: i64)
+extern "C" fn kova_hp_state_put(event: i64, key: *const u8, size: i64, data: *const u8, bytes: i64) -> bool
+extern "C" fn kova_hp_state_take(key: *const u8, size: i64, data: i64, capacity: i64) -> i64
+
+pub struct HotPatchEvent {
+    pub epoch: u64,
+    pub patched_symbols: []String,
+    pub modules: []String,
+}
+
+pub struct AssetChangeEvent { pub path: String }
+pub struct ReloadStatusEvent { pub message: String }
+pub struct StateSink { event: i64 }
+
+impl StateSink {
+    pub fn put(self, key: String, value: []u8) -> bool {
+        if !is_enabled() { return false }
+        let name = key.as_bytes()
+        return unsafe { kova_hp_state_put(self.event, name.as_ptr(), name.len(), value.as_ptr(), value.len()) }
+    }
+}
+
+// The hot dispatch manifest redirects this function's slot at bootstrap.
+// Ordinary builds see a literal, with no environment or runtime query.
+pub fn is_enabled() -> bool { return false }
+
+pub fn epoch() -> u64 {
+    if !is_enabled() { return 0 }
+    return unsafe { kova_hp_epoch() }
+}
+
+struct PatchHandler { run: @no_suspend fn(HotPatchEvent) -> void }
+struct AssetHandler { run: @no_suspend fn(AssetChangeEvent) -> void }
+struct RestartHandler { run: @no_suspend fn(StateSink) -> void }
+struct StatusHandler { run: @no_suspend fn(ReloadStatusEvent) -> void }
+
+// Keep the guard inside every independently emitted FFI wrapper as well.
+// Otherwise even an unused closure pulls the listener constructor into release.
+fn subscribe[T](op: u32, handler: T, invoke: extern "C" fn(i64, i64) -> void) {
+    if !is_enabled() { return }
+    let address = unsafe { kova_hp_callback_alloc(sizeof[T]()) }
+    if address == 0 { return }
+    unsafe {
+        ptr_store[T](address, 0, handler)
+        kova_hp_subscribe(op, invoke, address)
+    }
+}
+
+pub fn on_patch(cb: @no_suspend fn(HotPatchEvent) -> void) {
+    if !is_enabled() { return }
+    let invoke: extern "C" fn(i64, i64) -> void = |address, event| {
+        if !is_enabled() { return }
+        let handler = unsafe { ptr_load[PatchHandler](address, 0) }
+        let mut names = Vec[String].new()
+        let mut modules = Vec[String].new()
+        let count = unsafe { kova_hp_event_count(event) }
+        let mut index: u32 = 0
+        while index < count {
+            names.push(from_cstr_ptr(unsafe { kova_hp_event_text(event, index, false) }))
+            modules.push(from_cstr_ptr(unsafe { kova_hp_event_text(event, index, true) }))
+            index += 1
+        }
+        let callback = handler.run
+        callback(HotPatchEvent {
+            epoch: unsafe { kova_hp_event_epoch(event) },
+            patched_symbols: names.as_slice(), modules: modules.as_slice(),
+        })
+    }
+    subscribe[PatchHandler](9, PatchHandler { run: cb }, invoke)
+}
+
+pub fn watch_assets(globs: []String) {
+    if !is_enabled() { return }
+    for glob in globs {
+        let bytes = glob.as_bytes()
+        unsafe { kova_hp_watch(bytes.as_ptr(), bytes.len()) }
+    }
+}
+
+pub fn on_asset_change(cb: @no_suspend fn(AssetChangeEvent) -> void) {
+    if !is_enabled() { return }
+    let invoke: extern "C" fn(i64, i64) -> void = |address, event| {
+        if !is_enabled() { return }
+        let handler = unsafe { ptr_load[AssetHandler](address, 0) }
+        let path = from_cstr_ptr(unsafe { kova_hp_event_text(event, 0, false) })
+        let callback = handler.run
+        callback(AssetChangeEvent { path: path })
+    }
+    subscribe[AssetHandler](10, AssetHandler { run: cb }, invoke)
+}
+
+pub fn on_before_restart(cb: @no_suspend fn(StateSink) -> void) {
+    if !is_enabled() { return }
+    let invoke: extern "C" fn(i64, i64) -> void = |address, event| {
+        if !is_enabled() { return }
+        let handler = unsafe { ptr_load[RestartHandler](address, 0) }
+        let callback = handler.run
+        callback(StateSink { event: event })
+    }
+    subscribe[RestartHandler](11, RestartHandler { run: cb }, invoke)
+}
+
+pub fn take_restored_state(key: String) -> Option[Bytes] {
+    if !is_enabled() { return None }
+    let name = key.as_bytes()
+    let size = unsafe { kova_hp_state_take(name.as_ptr(), name.len(), 0, 0) }
+    if size < 0 { return None }
+    let mut data = Bytes.try_with_capacity(size + 1) catch { return None }
+    let dst = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
+    let copied = unsafe { kova_hp_state_take(name.as_ptr(), name.len(), dst, size) }
+    if copied != size { return None }
+    data.set_len(size)
+    return Some(data)
+}
+
+pub fn on_reload_status(cb: @no_suspend fn(ReloadStatusEvent) -> void) {
+    if !is_enabled() { return }
+    let invoke: extern "C" fn(i64, i64) -> void = |address, event| {
+        if !is_enabled() { return }
+        let handler = unsafe { ptr_load[StatusHandler](address, 0) }
+        let message = from_cstr_ptr(unsafe { kova_hp_event_text(event, 0, false) })
+        let callback = handler.run
+        callback(ReloadStatusEvent { message: message })
+    }
+    subscribe[StatusHandler](12, StatusHandler { run: cb }, invoke)
+}

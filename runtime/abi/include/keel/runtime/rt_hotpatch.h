@@ -1,16 +1,8 @@
 #ifndef KEEL_RUNTIME_RT_HOTPATCH_H
 #define KEEL_RUNTIME_RT_HOTPATCH_H
 
-/*
- * Zero-LLVM pure-C11 target-side W^X hotpatch microkernel (KOV-370).
- * Receives relocated contiguous page-aligned slabs over AF_UNIX UDS using
- * KLHP v1 framing (QUERY_SYMBOLS / RESERVE_SLAB / COMMIT_SLAB / RETIRE_SLAB),
- * enforces strict PROT_NONE -> RW -> RX/RO W^X permissions, registers DWARF
- * .eh_frame unwind frames, atomically updates pinned function slots & epoch,
- * and reclaims retired slabs once SCC active pins drain to zero.
- */
-
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -25,25 +17,83 @@ extern "C" {
 #endif
 
 #define KEEL_HP_MAGIC 0x50484C4Bu /* 'KLHP' little-endian */
-#define KEEL_HP_MAX_FN_SLOTS 64
-#define KEEL_HP_MAX_SLABS 256
-#define KEEL_HP_MAX_EXPORTS 64
+/* KHP2 uses the 12-byte msg_hdr below (reserved=0), local little endian.
+ * Each response starts with reply, followed by payload_len bytes.
+ * HELLO: 16 raw bytes -> hello. RESOLVE: NUL strings -> parallel u64s
+ * (zero for unavailable). RESERVE: reserve -> reservation. COMMIT: batch,
+ * seg_desc[segments] in page order, pair[count], then the exact slab image.
+ * Transaction IDs are nonzero and unique per target. Retries use the same ID.
+ * No v1 fallback is permitted on this endpoint. */
+#define KEEL_HP_MAGIC_V2 0x3250484bu
+#define KEEL_HP_BLOCK_SIZE 4096u
+#define KEEL_HP_MAX_SLABS 1024u
+#define KEEL_HP_BYTE_LIMIT (64u << 20)
+enum keel_hp_status {
+    KEEL_HP_OK,
+    KEEL_HP_INVALID,
+    KEEL_HP_UNAUTHORIZED,
+    KEEL_HP_BUDGET_EXCEEDED,
+    KEEL_HP_UNSUPPORTED,
+    KEEL_HP_TIMEOUT
+};
+enum keel_hp_wx { KEEL_HP_WX_UNSUPPORTED, KEEL_HP_ANON_WX, KEEL_HP_MAP_JIT };
+typedef struct {
+    uint32_t status, payload_len;
+    uint64_t epoch;
+} keel_hp_reply_t;
+typedef struct {
+    uint32_t page_size, wx_mode;
+    uint64_t text_hint_addr;
+} keel_hp_hello_t;
+typedef struct {
+    uint64_t total_bytes, addr_hint;
+} keel_hp_reserve_t;
+typedef struct {
+    uint64_t base;
+    uint32_t slab_id, reserved;
+} keel_hp_reservation_t;
+typedef struct {
+    uint64_t transaction;
+    uint32_t slab_id, segments, count, reserved;
+} keel_hp_batch_t;
+typedef struct {
+    uint32_t slot_id, reserved;
+    uint64_t entry;
+} keel_hp_pair_t;
+
+/* Permanent trampoline address and writable cell are distinct. Pool offsets
+ * include the final NUL in bounds. UINT32_MAX denotes a non-patchable export. */
+typedef struct {
+    uint32_t name, module, slot_id, reserved;
+    uintptr_t address;
+    KEEL_HP_ATOMIC(uintptr_t) * cell;
+} keel_hp_symbol_t;
+typedef struct {
+    uint32_t count, pool_bytes;
+    const keel_hp_symbol_t *symbols;
+    const char *pool;
+} keel_hp_manifest_t;
+extern const keel_hp_manifest_t __kova_hp_manifest_v2;
 #define KEEL_HP_MAX_SEGS 16
 
 enum keel_hp_opcode {
     KEEL_HP_OP_QUERY_SYMBOLS = 1,
-    KEEL_HP_OP_RESERVE_SLAB  = 2,
-    KEEL_HP_OP_COMMIT_SLAB   = 3,
-    KEEL_HP_OP_RETIRE_SLAB   = 4,
-    KEEL_HP_OP_STAGE_IMAGE   = 5,
-    KEEL_HP_OP_COMMIT_IMAGE  = 6
+    KEEL_HP_OP_RESERVE_SLAB = 2,
+    KEEL_HP_OP_COMMIT_SLAB = 3,
+    KEEL_HP_OP_RETIRE_SLAB = 4,
+    KEEL_HP_OP_STAGE_IMAGE = 5,
+    KEEL_HP_OP_COMMIT_IMAGE = 6,
+    KEEL_HP_OP_HELLO = 7,
+    KEEL_HP_OP_RESOLVE_SYMBOLS,
+    KEEL_HP_OP_COMMIT_BATCH,
+    KEEL_HP_OP_ASSET_CHANGED,
+    KEEL_HP_OP_PREPARE_RESTART,
+    KEEL_HP_OP_RELOAD_STATUS,
+    KEEL_HP_OP_WATCH_ASSETS,
+    KEEL_HP_OP_RESTORE_STATE
 };
 
-enum keel_hp_seg_prot {
-    KEEL_HP_PROT_RO = 1,
-    KEEL_HP_PROT_RW = 2,
-    KEEL_HP_PROT_RX = 3
-};
+enum keel_hp_seg_prot { KEEL_HP_PROT_RO = 1, KEEL_HP_PROT_RW = 2, KEEL_HP_PROT_RX = 3 };
 
 typedef struct keel_hp_msg_hdr {
     uint32_t magic;
@@ -60,7 +110,7 @@ typedef struct keel_hp_seg_desc {
 } keel_hp_seg_desc_t;
 
 typedef struct keel_hp_export_sym {
-    char name[64];
+    char name[64]; /* Frozen v1 wire record only. */
     uint64_t addr;
 } keel_hp_export_sym_t;
 
@@ -70,6 +120,9 @@ typedef struct keel_hp_direct_slot {
 } keel_hp_direct_slot_t;
 
 typedef struct keel_hp_slab {
+    uint64_t transaction, epoch;
+    void *batch_meta;
+    size_t meta_bytes;
     uint32_t slab_id;
     uint8_t active;
     uint8_t committed;
@@ -82,8 +135,13 @@ typedef struct keel_hp_slab {
 } keel_hp_slab_t;
 
 typedef struct keel_dev_ctx {
-    KEEL_HP_ATOMIC(uintptr_t) fn_slots[KEEL_HP_MAX_FN_SLOTS];
-    uint32_t slot_slab_id[KEEL_HP_MAX_FN_SLOTS];
+    KEEL_HP_ATOMIC(struct hp_block *) blocks;
+    struct hp_export *exports;
+    const keel_hp_manifest_t *manifest;
+    uint32_t page_size, wx_mode;
+    uint64_t owner_uid;
+    uint8_t cookie[16], v2, authenticated;
+    uint64_t mapped_bytes;
     KEEL_HP_ATOMIC(uint64_t) epoch;
     int listen_fd;
     int client_fd, lock_fd;
@@ -93,10 +151,28 @@ typedef struct keel_dev_ctx {
     uint32_t reclaimed_slabs_count;
     keel_hp_direct_slot_t *direct_slot;
     uint32_t direct_index;
-    keel_hp_export_sym_t exports[KEEL_HP_MAX_EXPORTS];
+
     keel_hp_slab_t slabs[KEEL_HP_MAX_SLABS];
 } keel_dev_ctx_t;
 
+/* SDK bridge. Registrations last for the process. Events are borrowed until
+ * return. ASSET_CHANGED and RELOAD_STATUS carry one NUL-terminated string.
+ * WATCH_ASSETS(empty) returns NUL-separated globs. PREPARE_RESTART(empty)
+ * returns records {u32 key_bytes,u32 value_bytes,key,value} without padding.
+ * RESTORE_STATE accepts those records before framework initialization. */
+typedef void (*keel_hp_callback_t)(void *closure, void *event);
+void *kova_hp_callback_alloc(size_t bytes);
+void kova_hp_subscribe(uint32_t opcode, keel_hp_callback_t run, void *closure);
+uint64_t kova_hp_epoch(void);
+uint64_t kova_hp_event_epoch(void *event);
+uint32_t kova_hp_event_count(void *event);
+const char *kova_hp_event_text(void *event, uint32_t index, bool module);
+void kova_hp_watch(const char *pattern, size_t len);
+bool kova_hp_state_put(void *event, const char *key, size_t len, const void *data, size_t bytes);
+int64_t kova_hp_state_take(const char *key, size_t len, void *data, size_t capacity);
+void kova_hp_auto_bootstrap(void);
+
+int keel_hp_init_v2(keel_dev_ctx_t *, const char *path, const uint8_t cookie[16], const keel_hp_manifest_t *);
 int keel_hp_init(keel_dev_ctx_t *ctx, const char *uds_path);
 void keel_hp_shutdown(keel_dev_ctx_t *ctx, const char *uds_path);
 int keel_hp_register_export(keel_dev_ctx_t *ctx, const char *name, uintptr_t addr);
@@ -117,7 +193,8 @@ void keel_hp_direct_stop(void);
  * Returns 0 on commit, nonzero on unavailable listener or relocation error. */
 int32_t keel_rt_hotpatch_object_uds(const char *object_path, const char *uds_socket_path,
                                     const char *entry_symbol, uint32_t slot_index, uint64_t addr_hint,
-                                    uint64_t *out_entry_addr, uint64_t *out_epoch, char *err_buf, size_t err_cap);
+                                    uint64_t *out_entry_addr, uint64_t *out_epoch, char *err_buf,
+                                    size_t err_cap);
 
 #ifdef __cplusplus
 }
