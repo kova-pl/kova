@@ -138,6 +138,10 @@ fn vec_contains_str(v: DomainVec[String], target: String) -> bool {
 }
 
 pub fn scan_package_imports(src: String) -> ScannedPackageHeader {
+    return scan_package_header(src, true)
+}
+
+fn scan_package_header(src: String, collect_imports: bool) -> ScannedPackageHeader {
     let n = str_len(src)
     let imports = DomainVec[String].with_capacity(8)
     let mut pkg_name = ""
@@ -161,6 +165,17 @@ pub fn scan_package_imports(src: String) -> ScannedPackageHeader {
             i += 1
             continue
         }
+        // Inside braces only nesting, strings and comments affect the
+        // header. Leave those delimiters to the normal scanner above.
+        if depth > 0 {
+            i += 1
+            while i < n {
+                let c = unsafe { keel_str_byte_at_known(src, n, i) }
+                if c == 123 || c == 125 || c == 34 || c == 39 || c == 47 { break }
+                i += 1
+            }
+            continue
+        }
         if scan_is_ident_start(ch) {
             let start = i
             i += 1
@@ -170,36 +185,37 @@ pub fn scan_package_imports(src: String) -> ScannedPackageHeader {
                 i = scan_skip_quoted(src, n, i, 34)
                 continue
             }
-            if depth == 0 {
-                let word = str_slice(src, start, i)
-                if str_eq(word, "package") && str_eq(pkg_name, "") {
-                    let (p, next_i) = scan_read_dotted_path(src, n, i)
-                    if !str_eq(p, "") { pkg_name = p }
-                    i = next_i
-                    continue
+            let word = str_slice(src, start, i)
+            if str_eq(word, "package") && str_eq(pkg_name, "") {
+                let (p, next_i) = scan_read_dotted_path(src, n, i)
+                if !str_eq(p, "") {
+                    pkg_name = p
+                    if !collect_imports { break }
                 }
-                // Native Json derives require both JsonCursor and JsonBuilder.
-                if word == "derive" && start > 0 && str_at(src, start - 1) == 64 {
-                    let mut pos = scan_skip_ws_and_comments(src, n, i)
-                    if pos < n && str_at(src, pos) == 40 {
-                        while pos < n {
-                            let (recipe, end) = scan_read_dotted_path(src, n, pos + 1)
-                            if recipe == "Json" && pkg_name != "std.json" && !vec_contains_str(imports, "std.json") {
-                                imports.push("std.json")
-                            }
-                            pos = scan_skip_ws_and_comments(src, n, end)
-                            if pos >= n || str_at(src, pos) != 44 { break }
+                i = next_i
+                continue
+            }
+            // Native Json derives require both JsonCursor and JsonBuilder.
+            if word == "derive" && start > 0 && str_at(src, start - 1) == 64 {
+                let mut pos = scan_skip_ws_and_comments(src, n, i)
+                if pos < n && str_at(src, pos) == 40 {
+                    while pos < n {
+                        let (recipe, end) = scan_read_dotted_path(src, n, pos + 1)
+                        if recipe == "Json" && pkg_name != "std.json" && !vec_contains_str(imports, "std.json") {
+                            imports.push("std.json")
                         }
+                        pos = scan_skip_ws_and_comments(src, n, end)
+                        if pos >= n || str_at(src, pos) != 44 { break }
                     }
                 }
-                if str_eq(word, "import") {
-                    let (imp, next_i) = scan_read_dotted_path(src, n, i)
-                    if !str_eq(imp, "") && !vec_contains_str(imports, imp) {
-                        imports.push(imp)
-                    }
-                    i = next_i
-                    continue
+            }
+            if str_eq(word, "import") {
+                let (imp, next_i) = scan_read_dotted_path(src, n, i)
+                if !str_eq(imp, "") && !vec_contains_str(imports, imp) {
+                    imports.push(imp)
                 }
+                i = next_i
+                continue
             }
             continue
         }
@@ -1273,7 +1289,7 @@ pub fn scan_collect_pkg_siblings(file_path: String, pkg_name: String, include_te
         if str_eq(spath, file_path) || vec_contains_str(out_files, spath) { continue }
         if !scan_file_exists(spath) { continue }
         let scontent = unsafe { keel_read_file(spath) }
-        let shdr = scan_package_imports(scontent)
+        let shdr = scan_package_header(scontent, false)
         let same_pkg = str_eq(shdr.pkg_name, pkg_name)
         shdr.destroy()
         if same_pkg {
