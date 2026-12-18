@@ -5,6 +5,7 @@ package std.serde
 import std.collections.{Vec}
 import std.meta
 import json
+import decode
 
 @annotation(targets: [.field, .struct, .enum, .variant])
 pub struct serde {
@@ -44,6 +45,7 @@ pub trait Encoder {
 pub trait Decoder {
     type Err
     fn open(raw: String) -> Self
+    fn reopen(self, raw: String) -> Self
     fn begin_map(self) -> Result[void, Self.Err]
     fn next_field(self) -> Result[Option[String], Self.Err]
     fn begin_seq(self) -> Result[void, Self.Err]
@@ -115,24 +117,38 @@ fn write_value[T, E: Encoder](move val: T, mut enc: E, path: String, depth: i64)
         } else comptime if slot.is_struct {
             comptime if (meta.attr[T, serde]() ?? EMPTY).custom {
                 return val.serialize[E](mut enc)
-            }
-            let policy = meta.attr[T, serde]() ?? EMPTY
-            send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)), path)?
-            comptime for field in meta.fields(comptime T) {
-                let rule = field.attr[serde]() ?? EMPTY
-                let key = wire_name(field.name, rule)
-                let mut omit = rule.skip
-                comptime if field.is_optional {
-                    if rule.skip_if_none {
-                        if let None = field.get(val) { omit = true }
+            } else {
+                let policy = meta.attr[T, serde]() ?? EMPTY
+                send[E](mut enc, Event.BeginStruct(wire_name(meta.type_name[T](), policy)), path)?
+                comptime for field in meta.fields(comptime T) {
+                    let rule = field.attr[serde]() ?? EMPTY
+                    let key = wire_name(field.name, rule)
+                    let mut omit = rule.skip
+                    comptime if field.is_optional {
+                        if rule.skip_if_none {
+                            if let None = field.get(val) { omit = true }
+                        }
+                    }
+                    if !omit {
+                        send[E](mut enc, Event.Field(key), path)?
+                        let child = path + "." + key
+                        comptime if field.is_vec {
+                            if depth >= 32 { return Err(failure(child, "depth limit")) }
+                            send[E](mut enc, Event.BeginSeq, child)?
+                            let mut j: i64 = 0
+                            while j < field.get(val).len() {
+                                write_value(field.get(val).index_get(j), mut enc, child + f"[{j}]", depth + 2)?
+                                j += 1
+                            }
+                            send[E](mut enc, Event.EndSeq, child)?
+                        } else {
+                            let member = field.get(val)
+                            write_value(move member, mut enc, child, depth + 1)?
+                        }
                     }
                 }
-                if !omit {
-                    send[E](mut enc, Event.Field(key), path)?
-                    write_value(field.get(val), mut enc, path + "." + key, depth + 1)?
-                }
+                return send[E](mut enc, Event.EndStruct, path)
             }
-            return send[E](mut enc, Event.EndStruct, path)
         } else {
             comptime for variant in meta.variants[T]() {
                 comptime if variant.arity != 0 { meta.compile_error("serde requires unit variants") }
