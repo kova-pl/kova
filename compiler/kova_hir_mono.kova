@@ -76,6 +76,7 @@ pub fn hir_resolve_expr_type_arg(arena: AstArena, stream_opt: Option[SyntaxToken
                     sub_args.push(hir_resolve_expr_type_arg(arena, stream_opt, hir, ctx, st, arena.extra_at(hir_u32(ts + ti))))
                     ti += 1
                 }
+                if ctx.alias_by_name.contains(bname) { return hir_subst_type_list(hir, base_tid, sub_args) }
                 return hir.pool.intern_generic_inst(base_tid, sub_args)
             }
         }
@@ -200,85 +201,6 @@ pub fn hir_type_has_param(hir: TypedHir, tid: TypeId) -> bool {
         return false
     }
     return false
-}
-
-pub fn hir_subst_type_list(hir: TypedHir, tid: TypeId, targs: DomainVec[u32]) -> TypeId {
-    if tid == HIR_NONE || targs.len() == 0 { return tid }
-    let r = hir.pool.type_row(tid)
-    if r.kind == HIR_TY_PARAM {
-        let pidx = hir_i64(r.first)
-        if pidx >= 0 && pidx < targs.len() {
-            let sub = targs.index_get(pidx)
-            if sub != HIR_NONE { return sub }
-        }
-        return tid
-    }
-    if r.kind == HIR_TY_OPT {
-        return hir.pool.intern_opt(hir_subst_type_list(hir, r.first, targs))
-    }
-    if r.kind == HIR_TY_RES {
-        return hir.pool.intern_res(
-            hir_subst_type_list(hir, r.first, targs),
-            hir_subst_type_list(hir, r.second, targs),
-        )
-    }
-    if r.kind == HIR_TY_SLICE || r.kind == HIR_TY_SLICE_MUT {
-        return hir.pool.intern_slice(hir_subst_type_list(hir, r.first, targs), r.kind == HIR_TY_SLICE_MUT)
-    }
-    if r.kind == HIR_TY_PTR || r.kind == HIR_TY_PTR_MUT {
-        return hir.pool.intern_ptr(hir_subst_type_list(hir, r.first, targs), r.kind == HIR_TY_PTR_MUT)
-    }
-    if r.kind == HIR_TY_REF {
-        return hir.pool.intern_ref(hir_subst_type_list(hir, r.first, targs), r.tag_bits)
-    }
-    if r.kind == HIR_TY_MAYBE_UNINIT {
-        return hir.pool.intern_maybe_uninit(hir_subst_type_list(hir, r.first, targs))
-    }
-    if r.kind == HIR_TY_ARRAY {
-        let mut arr_len = r.second
-        if (arr_len & 2147483648) != 0 {
-            let pidx = hir_i64(arr_len & 2147483647)
-            if pidx >= 0 && pidx < targs.len() {
-                let tr = hir.pool.type_row(targs.index_get(pidx))
-                if tr.kind == HIR_TY_PARAM && str_starts_with(hir.pool.sym_text(tr.name_sym), "$const$") {
-                    arr_len = tr.first
-                }
-            }
-        }
-        return hir.pool.intern_array(hir_subst_type_list(hir, r.first, targs), arr_len)
-    }
-    if r.kind == HIR_TY_TUPLE && r.extra_len > 0 {
-        let elems = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-        defer elems.destroy()
-        let mut i: i64 = 0
-        while i < hir_i64(r.extra_len) {
-            elems.push(hir_subst_type_list(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs))
-            i += 1
-        }
-        return hir.pool.intern_tuple(elems)
-    }
-    if r.kind == HIR_TY_STRUCT && r.extra_len > 0 && r.def_id != HIR_NONE {
-        let base_tid = hir.types.index_get(hir_i64(r.def_id)).type_id
-        let new_args = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-        defer new_args.destroy()
-        let mut i: i64 = 0
-        while i < hir_i64(r.extra_len) {
-            new_args.push(hir_subst_type_list(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs))
-            i += 1
-        }
-        return hir.pool.intern_generic_inst(base_tid, new_args)
-    }
-    if r.kind == HIR_TY_FNPTR {
-        let ps = DomainVec[u32].with_capacity(hir_i64(r.extra_len))
-        defer ps.destroy()
-        let mut i: i64 = 0
-        while i < hir_i64(r.extra_len) {
-            ps.push(hir_subst_type_list(hir, hir.pool.extra_at(r.extra_start + hir_u32(i)), targs))
-            i += 1
-        }
-        return hir.pool.intern_fn_type(r.tag_bits, ps, hir_subst_type_list(hir, r.first, targs))
-    }
-    return tid
 }
 
 pub fn hir_unify_generic_param(hir: TypedHir, pat_ty: TypeId, arg_ty: TypeId, inferred_targs: DomainVec[u32]) {
