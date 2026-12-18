@@ -2378,6 +2378,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             --self-link ${_keel_seed_context_option}
             "$<$<CONFIG:Debug>:${_keel_stage1_debug_opt}>$<$<NOT:$<CONFIG:Debug>>:--release>"
         LINK_INPUTS ${_keel_seed_context_lib} ${_keel_seed_fs_cache_inputs}
+            "$<$<PLATFORM_ID:Windows>:${_keel_seed_sched_inputs}>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_bootstrap_link_rsp}" ${_keel_stage1_dll}
                 ${_keel_bootstrap_std_dep} ${_keel_seed_context_lib})
 else()

@@ -151,3 +151,19 @@ int64_t keel_vthread_scope_join(int64_t handle) {
 }
 
 void keel_vthread_scope_destroy(int64_t handle) { keel_vscope_destroy((keel_vscope_t*)(intptr_t)handle); }
+
+#ifdef _WIN32
+/* The intermediate compiler includes the daemon but only builds runtime
+ * objects. Avoid pulling rt_stackless_park and its not-yet-built Kova hooks
+ * into this link. The public compiler is relinked with the full runtime. */
+keel_coro_frame_hdr_t* keel_sl_tcp_accept_init(keel_task_ctx_t* ctx, int64_t fd, int64_t* out) {
+    abort();
+}
+keel_coro_frame_hdr_t* keel_sl_tcp_send_bytes_init(keel_task_ctx_t* ctx, int64_t fd,
+                                                   const void* data, int64_t length, int64_t* out) {
+    abort();
+}
+keel_coro_frame_hdr_t* keel_sl_vscope_join_i64_init(keel_task_ctx_t* ctx, int64_t scope, int64_t* out) {
+    abort();
+}
+#endif
