@@ -9,6 +9,7 @@
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Metadata.h>
@@ -28,6 +29,120 @@
 namespace keel::pir {
 
 using namespace keel::cbpir;
+
+namespace {
+
+const llvm::Value* strip_ptr_base(const llvm::Value* p) noexcept {
+    while (p) {
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(p)) {
+            p = gep->getPointerOperand();
+        } else if (auto* bc = llvm::dyn_cast<llvm::BitCastInst>(p)) {
+            p = bc->getOperand(0);
+        } else if (auto* asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(p)) {
+            p = asc->getOperand(0);
+        } else if (auto* ce = llvm::dyn_cast<llvm::ConstantExpr>(p)) {
+            if (ce->isCast() || ce->getOpcode() == llvm::Instruction::GetElementPtr) {
+                p = ce->getOperand(0);
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    return p;
+}
+
+bool are_provably_disjoint_ptrs(const llvm::Value* a, const llvm::Value* b) noexcept {
+    const llvm::Value* ba = strip_ptr_base(a);
+    const llvm::Value* bb = strip_ptr_base(b);
+    if (!ba || !bb || ba == bb) return false;
+    const bool a_alloca = llvm::isa<llvm::AllocaInst>(ba);
+    const bool b_alloca = llvm::isa<llvm::AllocaInst>(bb);
+    if (a_alloca && b_alloca) return true;
+    if (a_alloca) {
+        if (auto* arg = llvm::dyn_cast<llvm::Argument>(bb); arg && arg->hasNoAliasAttr()) return true;
+    }
+    if (b_alloca) {
+        if (auto* arg = llvm::dyn_cast<llvm::Argument>(ba); arg && arg->hasNoAliasAttr()) return true;
+    }
+    return false;
+}
+
+bool is_safe_load_to_point(llvm::LoadInst* ld, llvm::BasicBlock* cur_bb,
+                           llvm::BasicBlock::iterator cur_it) noexcept {
+    if (!ld || ld->isVolatile() || ld->isAtomic()) return false;
+    if (ld->getParent() != cur_bb) return false;
+    const llvm::Value* ld_base = strip_ptr_base(ld->getPointerOperand());
+    const bool ld_is_alloca = llvm::isa<llvm::AllocaInst>(ld_base);
+    auto it = std::next(ld->getIterator());
+    for (; it != cur_it; ++it) {
+        const llvm::Instruction& inst = *it;
+        if (!inst.mayWriteToMemory()) continue;
+        if (ld_is_alloca) {
+            if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                const llvm::Value* dst_base = strip_ptr_base(st->getPointerOperand());
+                if (llvm::isa<llvm::AllocaInst>(dst_base) && dst_base != ld_base) continue;
+            } else if (auto* mi = llvm::dyn_cast<llvm::MemIntrinsic>(&inst)) {
+                const llvm::Value* dst_base = strip_ptr_base(mi->getRawDest());
+                if (llvm::isa<llvm::AllocaInst>(dst_base) && dst_base != ld_base) continue;
+            }
+        }
+        return false;
+    }
+    return true;
+}
+
+llvm::AllocaInst* create_fn_entry_alloca(llvm::Function* fn, llvm::Type* ty, uint64_t align,
+                                         const llvm::Twine& name) {
+    llvm::BasicBlock& entry = fn->getEntryBlock();
+    llvm::IRBuilder<> eb(fn->getContext());
+    auto it = entry.getFirstInsertionPt();
+    if (it != entry.end()) {
+        eb.SetInsertPoint(&*it);
+    } else {
+        eb.SetInsertPoint(&entry);
+    }
+    auto* al = eb.CreateAlloca(ty, nullptr, name);
+    al->setAlignment(llvm::Align(std::max<uint64_t>(1u, align)));
+    return al;
+}
+
+} // namespace
+
+bool PirLowerer::is_large_agg_type(llvm::Type* ty) const noexcept {
+    if (!ty || !ty->isAggregateType()) return false;
+    return mod_.getDataLayout().getTypeAllocSize(ty).getFixedValue() > kLargeAggThreshold;
+}
+
+void PirLowerer::emit_store_val(FnCtx& fctx, llvm::Value* val, llvm::Value* dst_ptr, uint64_t dst_align) {
+    if (!val || !dst_ptr) return;
+    const uint64_t eff_align = std::max<uint64_t>(1u, dst_align);
+    llvm::Type* vty = val->getType();
+    if (is_large_agg_type(vty)) {
+        const uint64_t sz = mod_.getDataLayout().getTypeAllocSize(vty).getFixedValue();
+        if (auto* c = llvm::dyn_cast<llvm::Constant>(val); c && c->isNullValue()) {
+            builder_.CreateMemSet(dst_ptr, builder_.getInt8(0), sz, llvm::Align(eff_align));
+            return;
+        }
+        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(val)) {
+            if (is_safe_load_to_point(ld, builder_.GetInsertBlock(), builder_.GetInsertPoint())) {
+                llvm::Value* src_ptr = ld->getPointerOperand();
+                if (src_ptr != dst_ptr) {
+                    if (are_provably_disjoint_ptrs(dst_ptr, src_ptr)) {
+                        builder_.CreateMemCpy(dst_ptr, llvm::Align(eff_align), src_ptr, ld->getAlign(), sz);
+                    } else {
+                        builder_.CreateMemMove(dst_ptr, llvm::Align(eff_align), src_ptr, ld->getAlign(), sz);
+                    }
+                }
+                if (ld->use_empty()) ld->eraseFromParent();
+                return;
+            }
+        }
+    }
+    auto* st = builder_.CreateAlignedStore(val, dst_ptr, llvm::Align(eff_align));
+    if (fctx.stack_slots.count(dst_ptr)) attach_stack_md(st, dst_ptr);
+}
 
 bool PirLowerer::validate_tables(std::string& err) {
     if (view_.header->entry_fn_id != CBPIR_NONE && view_.header->entry_fn_id >= view_.func_count) {
@@ -263,42 +378,162 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
     }
 
+    // Build parent -> $sl_* map and compute intra-package reachability over all pods
+    // so unreachable package-local WEAK_ODR helpers are skipped before LLVM lowering.
+    auto strip_sl_suffix = [](std::string_view s) -> std::string_view {
+        static constexpr std::string_view kSuffixes[] = {
+            "$sl_raw_init", "$sl_sync_thunk", "$sl_destroy",
+            "$sl_resume", "$sl_vinit", "$sl_init",
+        };
+        for (std::string_view suf : kSuffixes) {
+            if (s.size() > suf.size() &&
+                s.substr(s.size() - suf.size()) == suf) {
+                return s.substr(0, s.size() - suf.size());
+            }
+        }
+        return {};
+    };
+    std::unordered_map<uint32_t, std::vector<uint32_t>> parent_to_sl;
+    std::vector<uint32_t> sl_to_parent(view_.func_count, CBPIR_NONE);
+    for (uint32_t i = 0; i < view_.func_count; ++i) {
+        if ((view_.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u) continue;
+        std::string_view lname = view_.sym_str(view_.funcs[i].name_sym);
+        std::string_view base = strip_sl_suffix(lname);
+        if (!base.empty()) {
+            auto it = sym_to_fn.find(base);
+            if (it != sym_to_fn.end()) {
+                parent_to_sl[it->second].push_back(i);
+                sl_to_parent[i] = it->second;
+            }
+        }
+    }
+
+    auto is_mono_spec_name = [](std::string_view s) -> bool {
+        return s.find("$m$") != std::string_view::npos ||
+               s.find("$eff_sync") != std::string_view::npos ||
+               s.find("$eff_susp_") != std::string_view::npos;
+    };
+
+    auto is_prunable_local = [&](uint32_t fi) -> bool {
+        const auto& fd = view_.funcs[fi];
+        if ((fd.flags & CBPIR_FN_WEAK_ODR) == 0u) return false;
+        if ((fd.flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_PINNED |
+                         CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED |
+                         CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0u) {
+            return false;
+        }
+        if (fd.export_sym != CBPIR_NONE) return false;
+        if (parent_to_sl.count(fi) > 0u) return false;
+        std::string_view ln = view_.sym_str(fd.name_sym);
+        if (ln == "main" || ln == "keel_vthread_entry") return false;
+        // Non-generic private helpers may be called by downstream packages that
+        // monomorphize generic exports from this package, so only non-coro
+        // monomorphized package-local specializations ($m$, $eff_sync, $eff_susp_)
+        // are strictly internal to this compilation unit.
+        return is_mono_spec_name(ln);
+    };
+
+    std::vector<bool> fn_reachable(view_.func_count, false);
+    std::vector<uint32_t> bfs;
+    bfs.reserve(view_.func_count);
+    auto enqueue_fn = [&](uint32_t fi) {
+        if (fi < view_.func_count && !fn_reachable[fi]) {
+            fn_reachable[fi] = true;
+            bfs.push_back(fi);
+        }
+    };
+    auto enqueue_sym = [&](uint32_t sym_id) {
+        std::string_view s = view_.sym_str(sym_id);
+        if (s.empty()) return;
+        if (auto it = sym_to_fn.find(s); it != sym_to_fn.end()) enqueue_fn(it->second);
+    };
+    if (view_.header->entry_fn_id != CBPIR_NONE) enqueue_fn(view_.header->entry_fn_id);
+    for (uint32_t i = 0; i < view_.func_count; ++i) {
+        if (!is_prunable_local(i)) enqueue_fn(i);
+        if (view_.funcs[i].tls_dtor_fn != CBPIR_NONE) enqueue_fn(view_.funcs[i].tls_dtor_fn);
+    }
+    for (uint32_t gi = 0; gi < view_.global_count; ++gi) {
+        const auto& g = view_.globals[gi];
+        if (g.kind == CBPIR_GLOBAL_VTABLE &&
+            static_cast<size_t>(g.extra_start) + static_cast<size_t>(g.extra_len) <= view_.extra_u32_count) {
+            for (uint32_t mi = 0; mi < g.extra_len; ++mi) {
+                enqueue_fn(view_.extra_u32[g.extra_start + mi]);
+            }
+        }
+    }
+    for (size_t q = 0; q < bfs.size(); ++q) {
+        const uint32_t fi = bfs[q];
+        if (auto slit = parent_to_sl.find(fi); slit != parent_to_sl.end()) {
+            for (uint32_t sl_id : slit->second) enqueue_fn(sl_id);
+        }
+        const auto& fd = view_.funcs[fi];
+        if (fd.pod_index == CBPIR_NONE || fd.pod_index >= view_.pod_count) continue;
+        const auto& pod = view_.pods[fd.pod_index];
+        for (uint32_t k = 0; k < pod.insts_len; ++k) {
+            const auto& ins = view_.insts[pod.insts_start + k];
+            switch (ins.opcode) {
+            case CBPIR_OP_CALL:
+            case CBPIR_OP_CALL_RESOLVED:
+            case CBPIR_OP_MUST_TAIL_CALL:
+                if ((ins.flags & CBPIR_IF_AUX_A) != 0u) {
+                    enqueue_sym(ins.op2);
+                } else {
+                    enqueue_fn(ins.op2);
+                }
+                break;
+            case CBPIR_OP_CLOSURE:
+                if (ins.op0 != CBPIR_NONE && ins.op0 < view_.func_count) enqueue_fn(ins.op0);
+                else enqueue_sym(ins.op2);
+                break;
+            case CBPIR_OP_FN_ADDR:
+                if (ins.op0 != CBPIR_NONE && ins.op0 < view_.func_count) enqueue_fn(ins.op0);
+                else enqueue_sym(ins.op1);
+                break;
+            case CBPIR_OP_ADDRESS_OF:
+                if (ins.op0 != CBPIR_NONE && ins.op0 < view_.func_count) enqueue_fn(ins.op0);
+                else enqueue_sym(ins.op0);
+                break;
+            case CBPIR_OP_SPAWN_CLOSURE: {
+                uint32_t pos = 0u;
+                while (pos + 1u < ins.op1 &&
+                       static_cast<size_t>(ins.op0) + pos + 1u < view_.extra_u32_count) {
+                    uint32_t tag = view_.extra_u32[ins.op0 + pos];
+                    if (tag == CBPIR_XTAG_BINDING) { pos += 3u; continue; }
+                    if (tag == CBPIR_XTAG_SYM) {
+                        uint32_t sid = view_.extra_u32[ins.op0 + pos + 1u];
+                        enqueue_sym(sid);
+                        std::string s = std::string(view_.sym_str(sid)) + "$sl_init";
+                        if (auto it = sym_to_fn.find(s); it != sym_to_fn.end()) enqueue_fn(it->second);
+                    }
+                    pos += 2u;
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+
     // When sharding was computed on pre-split FuncIds, include every synthesized
     // `$sl_*` entry (`CBPIR_FN_SL_ENTRY`) in the shard that owns its parent function.
     std::unordered_set<uint32_t> expanded_shard_fns;
     if (config_.has_shard) {
         expanded_shard_fns = config_.shard_fns;
-        auto strip_sl_suffix = [](std::string_view s) -> std::string_view {
-            static constexpr std::string_view kSuffixes[] = {
-                "$sl_raw_init", "$sl_sync_thunk", "$sl_destroy",
-                "$sl_resume", "$sl_vinit", "$sl_init",
-            };
-            for (std::string_view suf : kSuffixes) {
-                if (s.size() > suf.size() &&
-                    s.substr(s.size() - suf.size()) == suf) {
-                    return s.substr(0, s.size() - suf.size());
-                }
-            }
-            return {};
-        };
         for (uint32_t i = 0; i < view_.func_count; ++i) {
             if ((view_.funcs[i].flags & CBPIR_FN_SL_ENTRY) == 0u) continue;
             if (expanded_shard_fns.count(i) > 0u) continue;
-            std::string_view lname = view_.sym_str(view_.funcs[i].name_sym);
-            std::string_view base = strip_sl_suffix(lname);
-            if (!base.empty()) {
-                auto it = sym_to_fn.find(base);
-                if (it != sym_to_fn.end()) {
-                    const auto& pf = view_.funcs[it->second];
-                    const bool parent_defined =
-                        (pf.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0u &&
-                        pf.pod_index != CBPIR_NONE;
-                    if (parent_defined) {
-                        if (config_.shard_fns.count(it->second) > 0u) {
-                            expanded_shard_fns.insert(i);
-                        }
-                        continue;
+            uint32_t parent_id = sl_to_parent[i];
+            if (parent_id != CBPIR_NONE) {
+                const auto& pf = view_.funcs[parent_id];
+                const bool parent_defined =
+                    (pf.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0u &&
+                    pf.pod_index != CBPIR_NONE;
+                if (parent_defined) {
+                    if (config_.shard_fns.count(parent_id) > 0u) {
+                        expanded_shard_fns.insert(i);
                     }
+                    continue;
                 }
             }
             if (config_.defines_vtables()) {
@@ -328,6 +563,9 @@ bool PirLowerer::predeclare_functions(std::string& err) {
 
         const bool is_extern = (f.flags & CBPIR_FN_EXTERN) != 0u;
         const bool is_imported = (f.flags & CBPIR_FN_IMPORTED) != 0u;
+        if (!fn_reachable[i]) {
+            continue;
+        }
         const bool in_shard = !config_.has_shard || expanded_shard_fns.count(i) > 0u;
         const bool defined = !is_extern && !is_imported && f.pod_index != CBPIR_NONE && in_shard;
         fn_is_defined_[i] = defined;
@@ -387,8 +625,13 @@ bool PirLowerer::predeclare_functions(std::string& err) {
                     linkage = llvm::GlobalValue::InternalLinkage;
                 }
             } else if ((f.flags & CBPIR_FN_WEAK_ODR) != 0u) {
-                linkage = llvm::GlobalValue::WeakODRLinkage;
-                vis = llvm::GlobalValue::HiddenVisibility;
+                if (!config_.has_shard && is_prunable_local(i)) {
+                    linkage = llvm::GlobalValue::InternalLinkage;
+                    vis = llvm::GlobalValue::DefaultVisibility;
+                } else {
+                    linkage = llvm::GlobalValue::WeakODRLinkage;
+                    vis = llvm::GlobalValue::HiddenVisibility;
+                }
             } else if (config_.coff_exe() && logical_name != "main" &&
                        logical_name != "keel_vthread_entry" &&
                        logical_name != "keel_vthread_entry$sl_init" &&
@@ -525,6 +768,11 @@ bool PirLowerer::predeclare_functions(std::string& err) {
         }
 
         funcs_[i] = fn;
+        if (!is_extern && !is_sl_entry && !compact_res &&
+            (f.flags & CBPIR_FN_MAY_SUSPEND) == 0u &&
+            logical_name != "main" && logical_name != "keel_vthread_entry") {
+            large_abi_candidates_.insert(fn);
+        }
     }
     return true;
 }
@@ -723,8 +971,7 @@ bool PirLowerer::bind_local(FnCtx& fctx, uint32_t name_sym, uint32_t type_id,
     if (!slot.ptr) return false;
     PirVal coerced{};
     if (!coerce_val(fctx, val, eff_tid, coerced, err)) return false;
-    auto* st = builder_.CreateAlignedStore(coerced.v, slot.ptr, llvm::Align(slot.align));
-    if (fctx.stack_slots.count(slot.ptr)) attach_stack_md(st, slot.ptr);
+    emit_store_val(fctx, coerced.v, slot.ptr, slot.align);
     fctx.locals.push_back({name_sym, eff_tid, slot.ptr, slot.align});
     return true;
 }
@@ -1040,8 +1287,7 @@ bool PirLowerer::lower_stmt_or_expr(FnCtx& fctx, uint32_t inst_local, bool as_st
         if (is_block_terminated()) { out = {}; return true; }
         PirVal coerced{};
         if (!coerce_val(fctx, rhs, pl.type_id, coerced, err)) return false;
-        auto* st = builder_.CreateAlignedStore(coerced.v, pl.ptr, llvm::Align(pl.align));
-        if (fctx.stack_slots.count(pl.ptr)) attach_stack_md(st, pl.ptr);
+        emit_store_val(fctx, coerced.v, pl.ptr, pl.align);
         out = {};
         return true;
     }
@@ -1388,6 +1634,509 @@ bool PirLowerer::emit_entry_wrapper(std::string& err) {
     return true;
 }
 
+bool PirLowerer::rewrite_large_aggregates(std::string& err) {
+    (void)err;
+    const llvm::DataLayout& dl = mod_.getDataLayout();
+    auto* void_ty = llvm::Type::getVoidTy(ctx_);
+    auto* ptr_ty = types_.ptr_type();
+    auto* i32_ty = llvm::Type::getInt32Ty(ctx_);
+
+    struct RewrittenFnInfo {
+        llvm::Function* new_fn = nullptr;
+        llvm::FunctionType* old_ft = nullptr;
+        llvm::FunctionType* new_ft = nullptr;
+        bool need_sret = false;
+        std::vector<bool> param_indirect;
+    };
+
+    auto emit_copy_val_to_ptr = [&](llvm::IRBuilder<>& b, llvm::Value* val, llvm::Value* dst,
+                                    uint64_t dst_align,
+                                    llvm::SmallVectorImpl<llvm::Instruction*>& dead_loads) {
+        if (!val || !dst) return;
+        const uint64_t eff_align = std::max<uint64_t>(1u, dst_align);
+        llvm::Type* vty = val->getType();
+        if (is_large_agg_type(vty)) {
+            const uint64_t sz = dl.getTypeAllocSize(vty).getFixedValue();
+            if (auto* c = llvm::dyn_cast<llvm::Constant>(val); c && c->isNullValue()) {
+                b.CreateMemSet(dst, b.getInt8(0), sz, llvm::Align(eff_align));
+                return;
+            }
+            if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(val)) {
+                if (is_safe_load_to_point(ld, b.GetInsertBlock(), b.GetInsertPoint())) {
+                    llvm::Value* src = ld->getPointerOperand();
+                    if (src != dst) {
+                        if (are_provably_disjoint_ptrs(dst, src)) {
+                            b.CreateMemCpy(dst, llvm::Align(eff_align), src, ld->getAlign(), sz);
+                        } else {
+                            b.CreateMemMove(dst, llvm::Align(eff_align), src, ld->getAlign(), sz);
+                        }
+                    }
+                    dead_loads.push_back(ld);
+                    return;
+                }
+            }
+        }
+        b.CreateAlignedStore(val, dst, llvm::Align(eff_align));
+    };
+
+    // Phase 1: Rewrite eligible Kova functions (defined and declared) with >64B aggregate
+    // return values to sret and >64B aggregate by-value parameters to readonly ptr.
+    // Deterministic across all packages, shards, Debug (-O0) and Release (-O2/-O3).
+    std::unordered_map<llvm::Function*, RewrittenFnInfo> rewritten;
+    std::vector<llvm::Function*> old_fns_ordered;
+    for (llvm::Function& f : mod_) {
+        if (large_abi_candidates_.count(&f) == 0u) continue;
+        llvm::FunctionType* old_ft = f.getFunctionType();
+        if (old_ft->isVarArg()) continue;
+        const bool need_sret = is_large_agg_type(old_ft->getReturnType());
+        std::vector<bool> p_ind(old_ft->getNumParams(), false);
+        bool any_ind = false;
+        for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
+            if (is_large_agg_type(old_ft->getParamType(pi))) {
+                p_ind[pi] = true;
+                any_ind = true;
+            }
+        }
+        if (!need_sret && !any_ind) continue;
+        old_fns_ordered.push_back(&f);
+        rewritten[&f] = RewrittenFnInfo{nullptr, old_ft, nullptr, need_sret, std::move(p_ind)};
+    }
+
+    llvm::SmallVector<llvm::Instruction*, 64> dead_loads;
+    for (llvm::Function* old_fn : old_fns_ordered) {
+        auto& info = rewritten[old_fn];
+        llvm::FunctionType* old_ft = info.old_ft;
+        llvm::Type* old_ret_ty = old_ft->getReturnType();
+        llvm::SmallVector<llvm::Type*, 8> new_params;
+        if (info.need_sret) new_params.push_back(ptr_ty);
+        for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
+            new_params.push_back(info.param_indirect[pi] ? static_cast<llvm::Type*>(ptr_ty)
+                                                         : old_ft->getParamType(pi));
+        }
+        llvm::Type* new_ret_ty = info.need_sret ? void_ty : old_ret_ty;
+        llvm::FunctionType* new_ft = llvm::FunctionType::get(new_ret_ty, new_params, false);
+        info.new_ft = new_ft;
+
+        auto* new_fn = llvm::Function::Create(new_ft, old_fn->getLinkage(), "", &mod_);
+        new_fn->takeName(old_fn);
+        new_fn->setVisibility(old_fn->getVisibility());
+        new_fn->setDSOLocal(old_fn->isDSOLocal());
+        new_fn->setCallingConv(old_fn->getCallingConv());
+        new_fn->setUnnamedAddr(old_fn->getUnnamedAddr());
+        if (old_fn->hasUWTable()) new_fn->setUWTableKind(old_fn->getUWTableKind());
+        if (old_fn->hasSection()) new_fn->setSection(old_fn->getSection());
+        if (old_fn->hasComdat()) new_fn->setComdat(old_fn->getComdat());
+
+        // Copy attributes cleanly (shifting param indices when sret is prepended).
+        const llvm::AttributeList old_attrs = old_fn->getAttributes();
+        new_fn->addFnAttrs(llvm::AttrBuilder(ctx_, old_attrs.getFnAttrs()));
+        if (!info.need_sret) {
+            new_fn->addRetAttrs(llvm::AttrBuilder(ctx_, old_attrs.getRetAttrs()));
+        } else {
+            const uint64_t ret_align = std::max<uint64_t>(1u, dl.getABITypeAlign(old_ret_ty).value());
+            new_fn->addParamAttr(0, llvm::Attribute::NoAlias);
+            new_fn->addParamAttr(0, llvm::Attribute::WriteOnly);
+            new_fn->addParamAttr(0, llvm::Attribute::NonNull);
+            new_fn->addParamAttr(0, llvm::Attribute::NoUndef);
+            new_fn->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, old_ret_ty));
+            if (ret_align > 1u) {
+                new_fn->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(ret_align)));
+            }
+        }
+        const unsigned shift = info.need_sret ? 1u : 0u;
+        for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
+            const unsigned ni = pi + shift;
+            if (info.param_indirect[pi]) {
+                const uint64_t p_align = std::max<uint64_t>(
+                    1u, dl.getABITypeAlign(old_ft->getParamType(pi)).value());
+                new_fn->addParamAttr(ni, llvm::Attribute::NonNull);
+                new_fn->addParamAttr(ni, llvm::Attribute::NoUndef);
+                new_fn->addParamAttr(ni, llvm::Attribute::ReadOnly);
+                if (p_align > 1u) {
+                    new_fn->addParamAttr(ni, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(p_align)));
+                }
+            } else {
+                new_fn->addParamAttrs(ni, llvm::AttrBuilder(ctx_, old_attrs.getParamAttrs(pi)));
+            }
+        }
+
+        // Transfer metadata & DWARF subprogram.
+        llvm::SmallVector<std::pair<unsigned, llvm::MDNode*>, 4> mds;
+        old_fn->getAllMetadata(mds);
+        for (const auto& [kind, node] : mds) {
+            new_fn->setMetadata(kind, node);
+        }
+        if (auto* sp = old_fn->getSubprogram()) {
+            new_fn->setSubprogram(sp);
+            old_fn->setSubprogram(nullptr);
+        }
+
+        info.new_fn = new_fn;
+
+        if (!old_fn->isDeclaration()) {
+            new_fn->splice(new_fn->begin(), old_fn);
+
+            for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
+                const unsigned ni = pi + shift;
+                llvm::Argument* old_arg = old_fn->getArg(pi);
+                llvm::Argument* new_arg = new_fn->getArg(ni);
+                new_arg->setName(old_arg->getName());
+                if (!info.param_indirect[pi]) {
+                    old_arg->replaceAllUsesWith(new_arg);
+                    continue;
+                }
+                llvm::Type* pty = old_ft->getParamType(pi);
+                const uint64_t psz = dl.getTypeAllocSize(pty).getFixedValue();
+                const uint64_t palign = std::max<uint64_t>(1u, dl.getABITypeAlign(pty).value());
+                llvm::SmallVector<llvm::StoreInst*, 4> arg_stores;
+                for (llvm::User* u : old_arg->users()) {
+                    if (auto* st = llvm::dyn_cast<llvm::StoreInst>(u)) {
+                        if (st->getValueOperand() == old_arg && !st->isVolatile() && !st->isAtomic()) {
+                            arg_stores.push_back(st);
+                        }
+                    }
+                }
+                for (llvm::StoreInst* st : arg_stores) {
+                    llvm::IRBuilder<> sb(st);
+                    sb.SetCurrentDebugLocation(st->getDebugLoc());
+                    llvm::Value* dst = st->getPointerOperand();
+                    if (llvm::isa<llvm::AllocaInst>(strip_ptr_base(dst))) {
+                        sb.CreateMemCpy(dst, st->getAlign(), new_arg, llvm::Align(palign), psz);
+                    } else {
+                        sb.CreateMemMove(dst, st->getAlign(), new_arg, llvm::Align(palign), psz);
+                    }
+                    st->eraseFromParent();
+                }
+                if (!old_arg->use_empty()) {
+                    llvm::BasicBlock& entry = new_fn->getEntryBlock();
+                    llvm::IRBuilder<> eb(ctx_);
+                    auto it = entry.getFirstInsertionPt();
+                    if (it != entry.end()) eb.SetInsertPoint(&*it);
+                    else eb.SetInsertPoint(&entry);
+                    auto* ld = eb.CreateAlignedLoad(pty, new_arg, llvm::Align(palign),
+                                                    new_arg->getName() + ".val");
+                    old_arg->replaceAllUsesWith(ld);
+                }
+            }
+
+            if (info.need_sret) {
+                llvm::Argument* sret_arg = new_fn->getArg(0);
+                sret_arg->setName("__large.sret");
+                const uint64_t ret_align = std::max<uint64_t>(1u, dl.getABITypeAlign(old_ret_ty).value());
+                llvm::SmallVector<llvm::ReturnInst*, 8> rets;
+                for (llvm::BasicBlock& bb : *new_fn) {
+                    if (auto* ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator())) {
+                        rets.push_back(ri);
+                    }
+                }
+                for (llvm::ReturnInst* ri : rets) {
+                    llvm::IRBuilder<> rb(ri);
+                    rb.SetCurrentDebugLocation(ri->getDebugLoc());
+                    if (llvm::Value* rv = ri->getReturnValue()) {
+                        emit_copy_val_to_ptr(rb, rv, sret_arg, ret_align, dead_loads);
+                    }
+                    rb.CreateRetVoid();
+                    ri->eraseFromParent();
+                }
+            }
+        }
+    }
+
+    // Phase 2: Rewrite all direct calls to rewritten functions AND indirect calls
+    // with >64B aggregate return or parameter types.
+    struct CallRewrite {
+        llvm::CallInst* call = nullptr;
+        llvm::Function* direct_old = nullptr;
+    };
+    std::vector<CallRewrite> calls_to_rewrite;
+    for (llvm::Function& f : mod_) {
+        if (f.isDeclaration()) continue;
+        for (llvm::BasicBlock& bb : f) {
+            for (llvm::Instruction& inst : bb) {
+                auto* ci = llvm::dyn_cast<llvm::CallInst>(&inst);
+                if (!ci || ci->isInlineAsm()) continue;
+                if (llvm::Function* cf = ci->getCalledFunction()) {
+                    if (rewritten.count(cf) > 0u) {
+                        calls_to_rewrite.push_back({ci, cf});
+                    }
+                } else if (ci->isIndirectCall()) {
+                    llvm::FunctionType* cft = ci->getFunctionType();
+                    if (cft->isVarArg()) continue;
+                    bool needs = is_large_agg_type(cft->getReturnType());
+                    for (unsigned pi = 0; !needs && pi < cft->getNumParams(); ++pi) {
+                        if (is_large_agg_type(cft->getParamType(pi))) needs = true;
+                    }
+                    if (needs) calls_to_rewrite.push_back({ci, nullptr});
+                }
+            }
+        }
+    }
+
+    for (const auto& cr : calls_to_rewrite) {
+        llvm::CallInst* ci = cr.call;
+        llvm::Function* caller = ci->getFunction();
+        llvm::FunctionType* old_ft = ci->getFunctionType();
+        llvm::Type* old_ret_ty = old_ft->getReturnType();
+        bool need_sret = false;
+        std::vector<bool> p_ind;
+        llvm::FunctionType* new_ft = nullptr;
+        llvm::Value* callee_val = nullptr;
+
+        if (cr.direct_old) {
+            const auto& info = rewritten[cr.direct_old];
+            need_sret = info.need_sret;
+            p_ind = info.param_indirect;
+            new_ft = info.new_ft;
+            callee_val = info.new_fn;
+        } else {
+            need_sret = is_large_agg_type(old_ret_ty);
+            p_ind.assign(old_ft->getNumParams(), false);
+            llvm::SmallVector<llvm::Type*, 8> new_params;
+            if (need_sret) new_params.push_back(ptr_ty);
+            for (unsigned pi = 0; pi < old_ft->getNumParams(); ++pi) {
+                if (is_large_agg_type(old_ft->getParamType(pi))) {
+                    p_ind[pi] = true;
+                    new_params.push_back(ptr_ty);
+                } else {
+                    new_params.push_back(old_ft->getParamType(pi));
+                }
+            }
+            new_ft = llvm::FunctionType::get(need_sret ? void_ty : old_ret_ty, new_params, false);
+            callee_val = ci->getCalledOperand();
+        }
+
+        llvm::IRBuilder<> cb(ci);
+        cb.SetCurrentDebugLocation(ci->getDebugLoc());
+        llvm::SmallVector<llvm::Value*, 8> new_args;
+        llvm::AllocaInst* sret_slot = nullptr;
+        uint64_t ret_align = 1u;
+        if (need_sret) {
+            ret_align = std::max<uint64_t>(1u, dl.getABITypeAlign(old_ret_ty).value());
+            sret_slot = create_fn_entry_alloca(caller, old_ret_ty, ret_align, "large.sret");
+            new_args.push_back(sret_slot);
+        }
+        for (unsigned pi = 0; pi < ci->arg_size(); ++pi) {
+            if (pi < p_ind.size() && p_ind[pi]) {
+                llvm::Value* av = ci->getArgOperand(pi);
+                llvm::Type* pty = old_ft->getParamType(pi);
+                const uint64_t palign = std::max<uint64_t>(1u, dl.getABITypeAlign(pty).value());
+                auto* arg_slot = create_fn_entry_alloca(caller, pty, palign, "large.arg");
+                emit_copy_val_to_ptr(cb, av, arg_slot, palign, dead_loads);
+                new_args.push_back(arg_slot);
+            } else {
+                new_args.push_back(ci->getArgOperand(pi));
+            }
+        }
+
+        auto* new_call = cb.CreateCall(new_ft, callee_val, new_args);
+        new_call->setCallingConv(ci->getCallingConv());
+        const llvm::AttributeList old_call_attrs = ci->getAttributes();
+        for (const llvm::Attribute& attr : old_call_attrs.getFnAttrs()) {
+            new_call->addFnAttr(attr);
+        }
+        const unsigned shift = need_sret ? 1u : 0u;
+        if (need_sret) {
+            new_call->addParamAttr(0, llvm::Attribute::NoAlias);
+            new_call->addParamAttr(0, llvm::Attribute::WriteOnly);
+            new_call->addParamAttr(0, llvm::Attribute::NonNull);
+            new_call->addParamAttr(0, llvm::Attribute::NoUndef);
+            new_call->addParamAttr(0, llvm::Attribute::getWithStructRetType(ctx_, old_ret_ty));
+            if (ret_align > 1u) {
+                new_call->addParamAttr(0, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(ret_align)));
+            }
+        }
+        for (unsigned pi = 0; pi < ci->arg_size(); ++pi) {
+            const unsigned ni = pi + shift;
+            if (pi < p_ind.size() && p_ind[pi]) {
+                const uint64_t palign = std::max<uint64_t>(
+                    1u, dl.getABITypeAlign(old_ft->getParamType(pi)).value());
+                new_call->addParamAttr(ni, llvm::Attribute::NonNull);
+                new_call->addParamAttr(ni, llvm::Attribute::NoUndef);
+                new_call->addParamAttr(ni, llvm::Attribute::ReadOnly);
+                if (palign > 1u) {
+                    new_call->addParamAttr(ni, llvm::Attribute::getWithAlignment(ctx_, llvm::Align(palign)));
+                }
+            } else {
+                for (const llvm::Attribute& attr : old_call_attrs.getParamAttrs(pi)) {
+                    new_call->addParamAttr(ni, attr);
+                }
+            }
+        }
+
+        if (need_sret) {
+            if (!ci->use_empty()) {
+                auto* ld = cb.CreateAlignedLoad(old_ret_ty, sret_slot, llvm::Align(ret_align));
+                ci->replaceAllUsesWith(ld);
+            }
+        } else if (!ci->getType()->isVoidTy()) {
+            ci->replaceAllUsesWith(new_call);
+        }
+        ci->eraseFromParent();
+    }
+
+    for (llvm::Instruction* dl_inst : dead_loads) {
+        if (dl_inst->getParent() && dl_inst->use_empty()) {
+            dl_inst->eraseFromParent();
+        }
+    }
+    dead_loads.clear();
+
+    // Phase 3: Replace non-call uses of old_fn (vtables, closures, fn_addr) and erase old_fn.
+    for (llvm::Function* old_fn : old_fns_ordered) {
+        llvm::Function* new_fn = rewritten[old_fn].new_fn;
+        old_fn->replaceAllUsesWith(new_fn);
+        old_fn->eraseFromParent();
+    }
+
+    // Phase 4: Iterative large-aggregate load/extract/store/insert -> GEP + memcpy/memset cleanup.
+    for (llvm::Function& f : mod_) {
+        if (f.isDeclaration()) continue;
+        for (int round = 0; round < 4; ++round) {
+            bool changed = false;
+
+            // 4a. Rewrite extractvalue(load %Big, ptr %p) -> GEP + load
+            llvm::SmallVector<llvm::ExtractValueInst*, 16> evs;
+            for (llvm::BasicBlock& bb : f) {
+                for (llvm::Instruction& inst : bb) {
+                    if (auto* ev = llvm::dyn_cast<llvm::ExtractValueInst>(&inst)) {
+                        if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(ev->getAggregateOperand())) {
+                            if (is_large_agg_type(ld->getType()) &&
+                                is_safe_load_to_point(ld, &bb, ev->getIterator())) {
+                                evs.push_back(ev);
+                            }
+                        }
+                    }
+                }
+            }
+            for (llvm::ExtractValueInst* ev : evs) {
+                auto* ld = llvm::cast<llvm::LoadInst>(ev->getAggregateOperand());
+                llvm::IRBuilder<> eb(ev);
+                eb.SetCurrentDebugLocation(ev->getDebugLoc());
+                llvm::SmallVector<llvm::Value*, 4> idx;
+                idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
+                for (unsigned k : ev->indices()) {
+                    idx.push_back(llvm::ConstantInt::get(i32_ty, k));
+                }
+                auto* gep = eb.CreateInBoundsGEP(ld->getType(), ld->getPointerOperand(), idx);
+                const uint64_t al = std::min<uint64_t>(
+                    ld->getAlign().value(),
+                    std::max<uint64_t>(1u, dl.getABITypeAlign(ev->getType()).value()));
+                auto* sub_ld = eb.CreateAlignedLoad(ev->getType(), gep, llvm::Align(std::max<uint64_t>(1u, al)));
+                ev->replaceAllUsesWith(sub_ld);
+                ev->eraseFromParent();
+                changed = true;
+            }
+
+            // 4b. Rewrite large-aggregate stores (null -> memset, load -> memcpy/memmove,
+            //     insertvalue chain -> base + GEP stores).
+            llvm::SmallVector<llvm::StoreInst*, 16> stores;
+            for (llvm::BasicBlock& bb : f) {
+                for (llvm::Instruction& inst : bb) {
+                    if (auto* st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                        if (!st->isVolatile() && !st->isAtomic() &&
+                            is_large_agg_type(st->getValueOperand()->getType())) {
+                            stores.push_back(st);
+                        }
+                    }
+                }
+            }
+            for (llvm::StoreInst* st : stores) {
+                llvm::Value* v = st->getValueOperand();
+                llvm::Value* dst = st->getPointerOperand();
+                llvm::Type* vty = v->getType();
+                const uint64_t sz = dl.getTypeAllocSize(vty).getFixedValue();
+                llvm::IRBuilder<> sb(st);
+                sb.SetCurrentDebugLocation(st->getDebugLoc());
+
+                if (auto* c = llvm::dyn_cast<llvm::Constant>(v); c && c->isNullValue()) {
+                    sb.CreateMemSet(dst, sb.getInt8(0), sz, st->getAlign());
+                    st->eraseFromParent();
+                    changed = true;
+                    continue;
+                }
+                if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(v)) {
+                    if (is_safe_load_to_point(ld, st->getParent(), st->getIterator())) {
+                        llvm::Value* src = ld->getPointerOperand();
+                        if (src != dst) {
+                            if (are_provably_disjoint_ptrs(dst, src)) {
+                                sb.CreateMemCpy(dst, st->getAlign(), src, ld->getAlign(), sz);
+                            } else {
+                                sb.CreateMemMove(dst, st->getAlign(), src, ld->getAlign(), sz);
+                            }
+                        }
+                        st->eraseFromParent();
+                        changed = true;
+                        continue;
+                    }
+                }
+                if (auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(v)) {
+                    llvm::SmallVector<llvm::InsertValueInst*, 8> chain;
+                    llvm::Value* base = iv;
+                    while (auto* cur = llvm::dyn_cast<llvm::InsertValueInst>(base)) {
+                        chain.push_back(cur);
+                        base = cur->getAggregateOperand();
+                    }
+                    bool base_ok = false;
+                    if (auto* bc = llvm::dyn_cast<llvm::Constant>(base); bc && bc->isNullValue()) {
+                        base_ok = true;
+                    } else if (auto* bld = llvm::dyn_cast<llvm::LoadInst>(base);
+                               bld && is_safe_load_to_point(bld, st->getParent(), st->getIterator())) {
+                        base_ok = true;
+                    }
+                    if (base_ok && llvm::isa<llvm::AllocaInst>(strip_ptr_base(dst))) {
+                        llvm::SmallVector<llvm::Instruction*, 4> tmp_dead;
+                        emit_copy_val_to_ptr(sb, base, dst, st->getAlign().value(), tmp_dead);
+                        for (auto rit = chain.rbegin(); rit != chain.rend(); ++rit) {
+                            llvm::InsertValueInst* cur = *rit;
+                            llvm::Value* elem = cur->getInsertedValueOperand();
+                            llvm::SmallVector<llvm::Value*, 4> idx;
+                            idx.push_back(llvm::ConstantInt::get(i32_ty, 0));
+                            for (unsigned k : cur->indices()) {
+                                idx.push_back(llvm::ConstantInt::get(i32_ty, k));
+                            }
+                            auto* gep = sb.CreateInBoundsGEP(vty, dst, idx);
+                            const uint64_t eal = std::min<uint64_t>(
+                                st->getAlign().value(),
+                                std::max<uint64_t>(1u, dl.getABITypeAlign(elem->getType()).value()));
+                            emit_copy_val_to_ptr(sb, elem, gep, eal, tmp_dead);
+                        }
+                        st->eraseFromParent();
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+
+            // 4c. Erase dead large-aggregate loads and insertvalues.
+            llvm::SmallVector<llvm::Instruction*, 16> dead;
+            for (llvm::BasicBlock& bb : f) {
+                for (auto it = bb.rbegin(); it != bb.rend(); ++it) {
+                    llvm::Instruction& inst = *it;
+                    if (!inst.use_empty()) continue;
+                    if (auto* ld = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+                        if (!ld->isVolatile() && !ld->isAtomic() && is_large_agg_type(ld->getType())) {
+                            dead.push_back(ld);
+                        }
+                    } else if (auto* iv = llvm::dyn_cast<llvm::InsertValueInst>(&inst)) {
+                        if (is_large_agg_type(iv->getType())) {
+                            dead.push_back(iv);
+                        }
+                    }
+                }
+            }
+            for (llvm::Instruction* d : dead) {
+                if (d->use_empty()) {
+                    d->eraseFromParent();
+                    changed = true;
+                }
+            }
+
+            if (!changed) break;
+        }
+    }
+    return true;
+}
+
 bool PirLowerer::run(std::string& err) {
     if (!validate_tables(err)) return false;
     init_memory_metadata();
@@ -1397,6 +2146,7 @@ bool PirLowerer::run(std::string& err) {
     if (!types_.emit_debug_type_metadata(err)) return false;
     if (!lower_all_pods(err)) return false;
     if (!emit_entry_wrapper(err)) return false;
+    if (!rewrite_large_aggregates(err)) return false;
     dwarf_.finalize();
     return true;
 }

@@ -367,6 +367,11 @@ private:
         }
     }
 
+    static constexpr uint64_t kLargeAggThreshold = 64u;
+    bool is_large_agg_type(llvm::Type* ty) const noexcept;
+    void emit_store_val(FnCtx& fctx, llvm::Value* val, llvm::Value* dst_ptr, uint64_t dst_align);
+    bool rewrite_large_aggregates(std::string& err);
+
     llvm::Value* create_entry_alloca(FnCtx& fctx, llvm::Type* ty, uint64_t align,
                                      const llvm::Twine& name = "");
     PirPlace alloc_local(FnCtx& fctx, uint32_t type_id, std::string& err, const llvm::Twine& name = "");
@@ -430,6 +435,7 @@ private:
     std::unordered_map<std::string, uint32_t> private_trait_vtable_; // trait_name -> unique vtable global idx
     std::unordered_map<uint32_t, std::vector<llvm::Function*>> vtable_thunks_;
     std::unordered_map<std::string, llvm::GlobalVariable*> cstr_literals_;
+    std::unordered_set<llvm::Function*> large_abi_candidates_;
     bool has_coro_ = false;
     unsigned select_cursor_seq_ = 0;
 

@@ -5,15 +5,21 @@ package stage1.pir.cbpir_cgu
 
 import stage1.compile_baseline.cgu_partition.{r20_assign_hash_bucket}
 import stage1.pir.cbpir_format.{
-    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_GLOBAL_VTABLE, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
-    cbpir_hash_str, cbpir_read_func, cbpir_read_global, cbpir_read_pod, cbpir_read_section_dir,
-    cbpir_read_span, cbpir_read_sym_str, cbpir_validate_blob,
+    CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
+    CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY, CBPIR_FN_WEAK_ODR,
+    CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A, CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_OP_ADDRESS_OF,
+    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE, CBPIR_OP_FN_ADDR,
+    CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_SPAWN_CLOSURE, CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM,
+    cbpir_hash_str, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_global, cbpir_read_inst,
+    cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span, cbpir_read_sym_str,
+    cbpir_validate_blob,
 }
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64, fmt_u64}
+import std.text.{byte_len, byte_slice, contains, ends_with}
 
 pub const CBPIR_CGU_MODE_AUTO: u8 = 0
 pub const CBPIR_CGU_MODE_PER_FILE: u8 = 1
@@ -151,6 +157,205 @@ fn cgu_compute_shard_count(defined: i64, file_count: i64, max_cgus: i64, options
     return if requested < defined { requested } else { defined }
 }
 
+fn cgu_strip_sl_suffix(s: String) -> String {
+    let n = byte_len(s)
+    if ends_with(s, "$sl_raw_init") { return byte_slice(s, 0, n - 12) }
+    if ends_with(s, "$sl_sync_thunk") { return byte_slice(s, 0, n - 14) }
+    if ends_with(s, "$sl_destroy") { return byte_slice(s, 0, n - 11) }
+    if ends_with(s, "$sl_resume") { return byte_slice(s, 0, n - 10) }
+    if ends_with(s, "$sl_vinit") { return byte_slice(s, 0, n - 9) }
+    if ends_with(s, "$sl_init") { return byte_slice(s, 0, n - 8) }
+    return ""
+}
+
+fn cgu_is_prunable_local(flags: u32, export_sym: u32, name: String) -> bool {
+    if (flags & CBPIR_FN_WEAK_ODR) == 0 { return false }
+    if (flags & (CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI | CBPIR_FN_PINNED |
+                 CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED |
+                 CBPIR_FN_MAY_SUSPEND | CBPIR_FN_SL_ENTRY)) != 0 {
+        return false
+    }
+    if export_sym != CBPIR_NONE { return false }
+    if name == "main" || name == "keel_vthread_entry" { return false }
+    return contains(name, "$m$") || contains(name, "$eff_sync") || contains(name, "$eff_susp_")
+}
+
+// Intra-package callgraph reachability over a validated CBPIR blob.
+// Keeps every root (entry, pub, package-ABI, exported, pinned, vtable target,
+// TLS destructor, non-weak_odr test fn) and transitively reachable package-local
+// WEAK_ODR helpers, pruning unreachable private/monomorphized bodies early.
+fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u32) -> Result[DomainVec[bool], String] {
+    let reachable = DomainVec[bool].with_capacity(fn_count + 1)
+    let mut i: i64 = 0
+    while i < fn_count {
+        reachable.push(false)
+        i += 1
+    }
+    let sym_to_fn = DomainMap[String, i64].with_capacity(fn_count * 2 + 4)
+    defer sym_to_fn.drop()
+    let queue = DomainVec[i64].with_capacity(fn_count + 1)
+    defer queue.drop()
+
+    let mut has_prunable = false
+    i = 0
+    while i < fn_count {
+        let fd = try cbpir_read_func(blob, cgu_u32(i))
+        let name = try cbpir_read_sym_str(blob, fd.name_sym)
+        if name != "" { let _ = sym_to_fn.insert(name, i) }
+        if fd.link_sym != CBPIR_NONE && fd.link_sym != fd.name_sym {
+            let lname = try cbpir_read_sym_str(blob, fd.link_sym)
+            if lname != "" { let _ = sym_to_fn.insert(lname, i) }
+        }
+        if cgu_is_prunable_local(fd.flags, fd.export_sym, name) {
+            has_prunable = true
+        } else {
+            if !reachable.index_get(i) {
+                let _ = reachable.set(i, true)
+                queue.push(i)
+            }
+        }
+        if fd.tls_dtor_fn != CBPIR_NONE {
+            let d = builtin.to[i64](fd.tls_dtor_fn)
+            if d < fn_count && !reachable.index_get(d) {
+                let _ = reachable.set(d, true)
+                queue.push(d)
+            }
+        }
+        i += 1
+    }
+    if !has_prunable {
+        return Ok(reachable)
+    }
+    i = 0
+    while i < fn_count {
+        let fd = try cbpir_read_func(blob, cgu_u32(i))
+        if (fd.flags & CBPIR_FN_SL_ENTRY) != 0 {
+            let name = try cbpir_read_sym_str(blob, fd.name_sym)
+            let base = cgu_strip_sl_suffix(name)
+            if base != "" {
+                if let Some(pid) = sym_to_fn.get(base) {
+                    if pid < fn_count && !reachable.index_get(pid) {
+                        let _ = reachable.set(pid, true)
+                        queue.push(pid)
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    if entry_fn_id != CBPIR_NONE {
+        let eid = builtin.to[i64](entry_fn_id)
+        if eid < fn_count && !reachable.index_get(eid) {
+            let _ = reachable.set(eid, true)
+            queue.push(eid)
+        }
+    }
+    if let Ok(g_dir) = cbpir_read_section_dir(blob, 5) {
+        let g_count = builtin.bitcast[i64](g_dir.count)
+        let mut gi: i64 = 0
+        while gi < g_count {
+            let g = cbpir_read_global(blob, cgu_u32(gi)) catch { break }
+            if g.kind == CBPIR_GLOBAL_VTABLE {
+                let mut mi: i64 = 0
+                let mlen = builtin.to[i64](g.extra_len)
+                while mi < mlen {
+                    if let Ok(mfn) = cbpir_read_extra_u32(blob, g.extra_start + cgu_u32(mi)) {
+                        let mf = builtin.to[i64](mfn)
+                        if mf < fn_count && !reachable.index_get(mf) {
+                            let _ = reachable.set(mf, true)
+                            queue.push(mf)
+                        }
+                    }
+                    mi += 1
+                }
+            }
+            gi += 1
+        }
+    }
+
+    let mut qh: i64 = 0
+    while qh < queue.len() {
+        let fi = queue.index_get(qh)
+        qh += 1
+        let fd = try cbpir_read_func(blob, cgu_u32(fi))
+        if fd.pod_index == CBPIR_NONE { continue }
+        let pod = try cbpir_read_pod(blob, fd.pod_index)
+        let mut k: i64 = 0
+        let ilen = builtin.to[i64](pod.insts_len)
+        while k < ilen {
+            let ins = try cbpir_read_inst(blob, pod.insts_start + cgu_u32(k))
+            let op = ins.opcode
+            if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
+                if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                    if let Ok(s) = cbpir_read_sym_str(blob, ins.op2) {
+                        if let Some(tid) = sym_to_fn.get(s) {
+                            if tid < fn_count && !reachable.index_get(tid) {
+                                let _ = reachable.set(tid, true)
+                                queue.push(tid)
+                            }
+                        }
+                    }
+                } else {
+                    let tid = builtin.to[i64](ins.op2)
+                    if tid < fn_count && !reachable.index_get(tid) {
+                        let _ = reachable.set(tid, true)
+                        queue.push(tid)
+                    }
+                }
+            } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR || op == CBPIR_OP_ADDRESS_OF {
+                let cand = builtin.to[i64](ins.op0)
+                if ins.op0 != CBPIR_NONE && cand < fn_count {
+                    if !reachable.index_get(cand) {
+                        let _ = reachable.set(cand, true)
+                        queue.push(cand)
+                    }
+                } else {
+                    let sid = if op == CBPIR_OP_CLOSURE { ins.op2 } else if op == CBPIR_OP_FN_ADDR { ins.op1 } else { ins.op0 }
+                    if let Ok(s) = cbpir_read_sym_str(blob, sid) {
+                        if let Some(tid) = sym_to_fn.get(s) {
+                            if tid < fn_count && !reachable.index_get(tid) {
+                                let _ = reachable.set(tid, true)
+                                queue.push(tid)
+                            }
+                        }
+                    }
+                }
+            } else if op == CBPIR_OP_SPAWN_CLOSURE {
+                let mut pos: i64 = 0
+                let wlen = builtin.to[i64](ins.op1)
+                while pos + 1 < wlen {
+                    let tag = cbpir_read_extra_u32(blob, ins.op0 + cgu_u32(pos)) catch { break }
+                    if tag == CBPIR_XTAG_BINDING {
+                        pos += 3
+                        continue
+                    }
+                    if tag == CBPIR_XTAG_SYM {
+                        if let Ok(sid) = cbpir_read_extra_u32(blob, ins.op0 + cgu_u32(pos + 1)) {
+                            if let Ok(s) = cbpir_read_sym_str(blob, sid) {
+                                if let Some(tid) = sym_to_fn.get(s) {
+                                    if tid < fn_count && !reachable.index_get(tid) {
+                                        let _ = reachable.set(tid, true)
+                                        queue.push(tid)
+                                    }
+                                }
+                                if let Some(tid2) = sym_to_fn.get(s + "$sl_init") {
+                                    if tid2 < fn_count && !reachable.index_get(tid2) {
+                                        let _ = reachable.set(tid2, true)
+                                        queue.push(tid2)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pos += 2
+                }
+            }
+            k += 1
+        }
+    }
+    return Ok(reachable)
+}
+
 // Deterministic CGU partitioner directly over a validated CBPIR v1 binary blob.
 // - Shard 0 always owns `entry_fn_id` (if defined) and sets `defines_vtables = true`.
 // - Every other shard sets `defines_vtables = false` (matching M18-B `KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES`).
@@ -159,6 +364,8 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
     let hdr = try cbpir_validate_blob(blob)
     let fn_dir = try cbpir_read_section_dir(blob, 6)
     let fn_count = builtin.bitcast[i64](fn_dir.count)
+    let reachable = try cbpir_compute_reachable_fns(blob, fn_count, hdr.entry_fn_id)
+    defer reachable.drop()
 
     let defined = DomainVec[DefinedFnMeta].with_capacity(fn_count + 1)
     defer defined.drop()
@@ -175,7 +382,7 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
         let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
         let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
         let is_sl_entry = (fd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0
-        if !is_extern && !is_imported && !is_sl_entry && fd.pod_index != CBPIR_NONE {
+        if !is_extern && !is_imported && !is_sl_entry && fd.pod_index != CBPIR_NONE && reachable.index_get(i) {
             let pod = try cbpir_read_pod(blob, fd.pod_index)
             let name = try cbpir_read_sym_str(blob, fd.name_sym)
             let is_entry = (hdr.entry_fn_id != CBPIR_NONE && fid == hdr.entry_fn_id) || name == "main"
