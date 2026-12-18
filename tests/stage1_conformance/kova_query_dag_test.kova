@@ -21,6 +21,9 @@ import stage1.kova_query_cache.{
     flush_db_to_cache, hydrate_db_from_cache,
     encode_pkg_exports_sidecar, decode_pkg_exports_sidecar,
 }
+import stage1.kova_hir_pool.{
+    PkgExports, ExportedType, ExportedField, HIR_TY_STRUCT,
+}
 import stage1.pir.cbpir_format.{cbpir_validate_blob}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.bytes.{DomainBytes}
@@ -699,4 +702,377 @@ fn test_on_demand_queries_and_disk_fast_check() {
     // Transitive invalidation count
     let inv_n = db.invalidate_transitive_dependents(leaf_pid)
     assert_eq(inv_n, 1)
+}
+
+// ── Test 9: Exported Field Literal Default Digest & Stale Sidecar Rejection ───
+
+fn make_single_field_exports(lit_default: Option[String]) -> PkgExports {
+    let mut exp = PkgExports.new("def.unit")
+    exp.fields.push(ExportedField {
+        literal_default: lit_default,
+        name: "label",
+        type_key: "String",
+        is_pub: true,
+        align: 8,
+    })
+    exp.types.push(ExportedType {
+        pkg_name: "def.unit",
+        name: "Cfg",
+        kind: HIR_TY_STRUCT,
+        cbpir_flags: 0,
+        align: 8,
+        sema_flags: 0,
+        type_param_count: 0,
+        field_start: 0,
+        field_len: 1,
+        variant_start: 0,
+        variant_len: 0,
+    })
+    exp.exports_digest = exp.compute_digest()
+    return exp
+}
+
+@test("9. Exported field literal_default digest sensitivity, None vs empty string, and stale sidecar rejection")
+fn test_exported_field_literal_default_digest_and_stale_sidecar() {
+    let exp_none = make_single_field_exports(None)
+    defer exp_none.destroy()
+    let exp_empty = make_single_field_exports(Some(""))
+    defer exp_empty.destroy()
+    let exp_v1 = make_single_field_exports(Some("8080"))
+    defer exp_v1.destroy()
+    let exp_v2 = make_single_field_exports(Some("9090"))
+    defer exp_v2.destroy()
+    let exp_v1_repeat = make_single_field_exports(Some("8080"))
+    defer exp_v1_repeat.destroy()
+
+    // None vs Some("") must be distinguishable; adding or changing defaults must alter exports_digest
+    assert_msg(exp_none.exports_digest != exp_empty.exports_digest, "None vs empty-string literal_default MUST produce distinct exports_digest")
+    assert_msg(exp_none.exports_digest != exp_v1.exports_digest, "adding literal_default MUST change exports_digest")
+    assert_msg(exp_empty.exports_digest != exp_v1.exports_digest, "empty vs non-empty literal_default MUST differ")
+    assert_msg(exp_v1.exports_digest != exp_v2.exports_digest, "changing literal_default content MUST change exports_digest")
+
+    // Deterministic repeat computation on identical content
+    assert_eq(exp_v1.compute_digest(), exp_v1.exports_digest)
+    assert_eq(exp_v1.exports_digest, exp_v1_repeat.exports_digest)
+
+    // Removing a default must change exports_digest back to the None digest
+    let exp_removed = make_single_field_exports(Some("8080"))
+    defer exp_removed.destroy()
+    let d_before = exp_removed.compute_digest()
+    let mut removed_fields = exp_removed.fields
+    removed_fields.index_set(0, ExportedField {
+        literal_default: None,
+        name: "label",
+        type_key: "String",
+        is_pub: true,
+        align: 8,
+    })
+    let d_after = exp_removed.compute_digest()
+    assert_msg(d_after != d_before, "removing literal_default MUST change exports_digest")
+    assert_eq(d_after, exp_none.exports_digest)
+
+    // Stale cache sidecar carrying an old digest (omitting literal_default) must be rejected on decode
+    let mut stale_exp = make_single_field_exports(Some("8080"))
+    defer stale_exp.destroy()
+    stale_exp.exports_digest = exp_none.exports_digest
+    let empty_cgus = DomainVec[CguObjectHandle].new()
+    defer empty_cgus.destroy()
+    let stale_blob = encode_pkg_exports_sidecar(stale_exp, 11111, 22222, 33333, empty_cgus) catch {
+        assert_msg(false, "encode_pkg_exports_sidecar for stale digest test failed")
+        return
+    }
+    defer stale_blob.drop()
+    match decode_pkg_exports_sidecar(stale_blob) {
+        Ok(ok_sc) => {
+            ok_sc.destroy()
+            assert_msg(false, "stale sidecar with mismatched exports_digest MUST be rejected")
+        },
+        Err(msg) => {
+            assert_msg(contains(msg, "exports_digest mismatch"), "expected exports_digest mismatch error, got: " + msg)
+        },
+    }
+}
+
+// ── Test 10: Upstream Field Default Invalidation & Cache Persistence Reload ───
+
+fn make_default_upstream_source(port_field: String, priv_val: i64) -> String {
+    return "package defdag.upstream\n" +
+        "pub struct ServiceCfg { pub host: i64, " + port_field + " }\n" +
+        "fn priv_offset() -> i64 {\n" +
+        "    return " + fmt_i64(priv_val) + "\n" +
+        "}\n" +
+        "pub fn base_host(x: i64) -> i64 {\n" +
+        "    return x + priv_offset()\n" +
+        "}\n"
+}
+
+fn make_default_downstream_source(omit_port: bool) -> String {
+    let lit = if omit_port {
+        "ServiceCfg { host: base_host(x) }"
+    } else {
+        "ServiceCfg { host: base_host(x), port: 1 }"
+    }
+    return "package defdag.downstream\n" +
+        "import defdag.upstream\n" +
+        "pub fn connect_port(x: i64) -> i64 {\n" +
+        "    let cfg = " + lit + "\n" +
+        "    return cfg.host + cfg.port\n" +
+        "}\n"
+}
+
+fn build_default_dag_specs(port_field: String, priv_val: i64, omit_port: bool) -> DomainVec[PkgSourceSpec] {
+    let specs = DomainVec[PkgSourceSpec].with_capacity(2)
+    specs.push(PkgSourceSpec.single_file(
+        "defdag.downstream",
+        "defdag/downstream.kova",
+        make_default_downstream_source(omit_port),
+    ))
+    specs.push(PkgSourceSpec.single_file(
+        "defdag.upstream",
+        "defdag/upstream.kova",
+        make_default_upstream_source(port_field, priv_val),
+    ))
+    return specs
+}
+
+@test("10. Query DAG: upstream field literal default edits invalidate downstream and survive cache reload")
+fn test_field_literal_default_dag_invalidation_and_cache_reload() {
+    // 1. Cold build determinism across workers=1 vs workers=4 with omitted defaulted field
+    let specs_w1 = build_default_dag_specs("pub port: i64 = 8080", 10, true)
+    defer destroy_specs(specs_w1)
+    let db_w1 = QueryDb.new()
+    defer db_w1.destroy()
+    let plan_w1 = build_package_dag(db_w1, specs_w1) catch err {
+        err.destroy()
+        assert_msg(false, "default DAG build (w=1) failed")
+        return
+    }
+    defer plan_w1.destroy()
+    let rep_w1 = execute_dag_incremental(db_w1, DagExecOptions.parallel(1)) catch {
+        assert_msg(false, "default DAG execute (w=1) failed")
+        return
+    }
+    defer rep_w1.destroy()
+    assert_eq(rep_w1.total_errors, 0)
+    assert_eq(rep_w1.recomputed_pkgs, 2)
+
+    let specs = build_default_dag_specs("pub port: i64 = 8080", 10, true)
+    defer destroy_specs(specs)
+    let db = QueryDb.new()
+    defer db.destroy()
+    let plan = build_package_dag(db, specs) catch err {
+        err.destroy()
+        assert_msg(false, "default DAG build (w=4) failed")
+        return
+    }
+    defer plan.destroy()
+    let cold = execute_dag_incremental(db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "default DAG execute (w=4) failed")
+        return
+    }
+    defer cold.destroy()
+    assert_eq(cold.total_errors, 0)
+    assert_eq(cold.recomputed_pkgs, 2)
+
+    let Some(w1_up_pid) = db_w1.pkg_by_name.get("defdag.upstream") else {
+        assert_msg(false, "w1 defdag.upstream missing")
+        return
+    }
+    let Some(w1_down_pid) = db_w1.pkg_by_name.get("defdag.downstream") else {
+        assert_msg(false, "w1 defdag.downstream missing")
+        return
+    }
+    let Some(up_pid) = db.pkg_by_name.get("defdag.upstream") else {
+        assert_msg(false, "defdag.upstream missing")
+        return
+    }
+    let Some(down_pid) = db.pkg_by_name.get("defdag.downstream") else {
+        assert_msg(false, "defdag.downstream missing")
+        return
+    }
+    assert_eq(cold.pkgs.index_get(qdb_i64(up_pid)).exports_digest, rep_w1.pkgs.index_get(qdb_i64(w1_up_pid)).exports_digest)
+    assert_eq(cold.pkgs.index_get(qdb_i64(down_pid)).cbpir_digest, rep_w1.pkgs.index_get(qdb_i64(w1_down_pid)).cbpir_digest)
+
+    let up_fid = db.pkgs.index_get(qdb_i64(up_pid)).file_ids.index_get(0)
+    let exp_8080 = db.pkg_exports.index_get(qdb_i64(up_pid)).meta.value_digest
+    let down_hir_8080 = cold.pkgs.index_get(qdb_i64(down_pid)).hir_digest
+    let down_cbpir_8080 = db.pkg_artifacts.index_get(qdb_i64(down_pid)).cbpir_digest
+
+    // 2. Private implementation edit only -> GREEN early cutoff (downstream untouched)
+    db.reset_stats()
+    assert(db.update_file_text(up_fid, make_default_upstream_source("pub port: i64 = 8080", 99), 200, -1))
+    let priv_rep = execute_dag_incremental(db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "private edit execute failed")
+        return
+    }
+    defer priv_rep.destroy()
+    assert_eq(priv_rep.total_errors, 0)
+    assert_eq(priv_rep.recomputed_pkgs, 1)
+    assert_eq(priv_rep.green_skipped_pkgs, 1)
+    assert_eq(priv_rep.exports_green_cutoffs, 1)
+    assert_eq(priv_rep.exports_red_changes, 0)
+    assert_eq(db.pkg_exports.index_get(qdb_i64(up_pid)).meta.value_digest, exp_8080)
+    assert(priv_rep.pkgs.index_get(qdb_i64(down_pid)).was_green)
+    assert_eq(db.pkg_artifacts.index_get(qdb_i64(down_pid)).cbpir_digest, down_cbpir_8080)
+
+    // 3. Upstream default literal content change (8080 -> 9090) -> RED propagation + downstream semantic update
+    db.reset_stats()
+    assert(db.update_file_text(up_fid, make_default_upstream_source("pub port: i64 = 9090", 99), 300, -1))
+    let def_change_rep = execute_dag_incremental(db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "default change execute failed")
+        return
+    }
+    defer def_change_rep.destroy()
+    assert_eq(def_change_rep.total_errors, 0)
+    assert_eq(def_change_rep.recomputed_pkgs, 2)
+    assert_eq(def_change_rep.green_skipped_pkgs, 0)
+    assert_msg(def_change_rep.exports_red_changes >= 1, "changing field default MUST turn upstream exports RED")
+
+    let exp_9090 = db.pkg_exports.index_get(qdb_i64(up_pid)).meta.value_digest
+    let down_hir_9090 = def_change_rep.pkgs.index_get(qdb_i64(down_pid)).hir_digest
+    let down_cbpir_9090 = db.pkg_artifacts.index_get(qdb_i64(down_pid)).cbpir_digest
+    assert_msg(exp_9090 != exp_8080, "upstream exports_digest MUST change when literal_default changes")
+    assert(!def_change_rep.pkgs.index_get(qdb_i64(down_pid)).was_green)
+    assert_eq(def_change_rep.pkgs.index_get(qdb_i64(down_pid)).parsed_files, 0)
+    assert_eq(def_change_rep.pkgs.index_get(qdb_i64(down_pid)).reused_ast_files, 1)
+    assert_msg(down_hir_9090 != down_hir_8080, "downstream HIR MUST reflect updated omitted-field default")
+    assert_msg(down_cbpir_9090 != down_cbpir_8080, "downstream CBPIR MUST reflect updated omitted-field default")
+
+    // 4. Flush to disk cache, cold-hydrate, then verify post-reload incremental default edit
+    let cache_dir = unsafe { keel_make_temp_dir("kova-defdag-cache-") }
+    assert_msg(cache_dir != "", "temp cache dir creation failed")
+    let flushed = flush_db_to_cache(cache_dir, db) catch {
+        assert_msg(false, "flush_db_to_cache failed for default DAG")
+        return
+    }
+    assert_eq(flushed, 2)
+
+    let cold_specs = build_default_dag_specs("pub port: i64 = 9090", 99, true)
+    defer destroy_specs(cold_specs)
+    let cold_db = QueryDb.new()
+    defer cold_db.destroy()
+    let cold_plan = build_package_dag(cold_db, cold_specs) catch err {
+        err.destroy()
+        assert_msg(false, "cold default DAG build failed")
+        return
+    }
+    defer cold_plan.destroy()
+    let hydrated = hydrate_db_from_cache(cache_dir, cold_db, cold_plan.topo_order) catch {
+        assert_msg(false, "hydrate_db_from_cache failed for default DAG")
+        return
+    }
+    assert_eq(hydrated, 2)
+    assert_eq(cold_db.stats().ast_recomputes, 0)
+
+    let hydrated_rep = execute_dag_incremental(cold_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "cold hydrated execute failed")
+        return
+    }
+    defer hydrated_rep.destroy()
+    assert_eq(hydrated_rep.recomputed_pkgs, 0)
+    assert_eq(hydrated_rep.green_skipped_pkgs, 2)
+
+    let Some(cold_up_pid) = cold_db.pkg_by_name.get("defdag.upstream") else {
+        assert_msg(false, "cold defdag.upstream missing")
+        return
+    }
+    let Some(cold_down_pid) = cold_db.pkg_by_name.get("defdag.downstream") else {
+        assert_msg(false, "cold defdag.downstream missing")
+        return
+    }
+    assert_eq(cold_db.pkg_exports.index_get(qdb_i64(cold_up_pid)).meta.value_digest, exp_9090)
+    assert_eq(cold_db.pkg_artifacts.index_get(qdb_i64(cold_down_pid)).cbpir_digest, down_cbpir_9090)
+
+    // Edit upstream default after cold hydration (9090 -> 7070) -> downstream must recompute with new semantics
+    let cold_up_fid = cold_db.pkgs.index_get(qdb_i64(cold_up_pid)).file_ids.index_get(0)
+    assert(cold_db.update_file_text(cold_up_fid, make_default_upstream_source("pub port: i64 = 7070", 99), 400, -1))
+    let post_reload_rep = execute_dag_incremental(cold_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "post-reload default edit execute failed")
+        return
+    }
+    defer post_reload_rep.destroy()
+    assert_eq(post_reload_rep.total_errors, 0)
+    assert_eq(post_reload_rep.recomputed_pkgs, 2)
+    assert_eq(post_reload_rep.green_skipped_pkgs, 0)
+    assert_msg(post_reload_rep.exports_red_changes >= 1, "post-reload default edit MUST turn upstream exports RED")
+    assert_msg(cold_db.pkg_exports.index_get(qdb_i64(cold_up_pid)).meta.value_digest != exp_9090, "post-reload exports_digest MUST change")
+    assert_msg(cold_db.pkg_artifacts.index_get(qdb_i64(cold_down_pid)).cbpir_digest != down_cbpir_9090, "post-reload downstream CBPIR MUST change")
+
+    // 5. Cold DB with modified default (6060) against old 9090 cache dir -> cache hydration rejected, clean rebuild
+    let stale_specs = build_default_dag_specs("pub port: i64 = 6060", 99, true)
+    defer destroy_specs(stale_specs)
+    let stale_db = QueryDb.new()
+    defer stale_db.destroy()
+    let stale_plan = build_package_dag(stale_db, stale_specs) catch err {
+        err.destroy()
+        assert_msg(false, "stale cache DAG build failed")
+        return
+    }
+    defer stale_plan.destroy()
+    let stale_hydrated = hydrate_db_from_cache(cache_dir, stale_db, stale_plan.topo_order) catch {
+        assert_msg(false, "stale hydrate_db_from_cache errored")
+        return
+    }
+    assert_eq(stale_hydrated, 0)
+    let stale_rep = execute_dag_incremental(stale_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "stale cache fallback execute failed")
+        return
+    }
+    defer stale_rep.destroy()
+    assert_eq(stale_rep.total_errors, 0)
+    assert_eq(stale_rep.recomputed_pkgs, 2)
+    let Some(stale_down_pid) = stale_db.pkg_by_name.get("defdag.downstream") else {
+        assert_msg(false, "stale defdag.downstream missing")
+        return
+    }
+    assert_msg(stale_db.pkg_artifacts.index_get(qdb_i64(stale_down_pid)).cbpir_digest != down_cbpir_9090, "rebuilt downstream CBPIR MUST differ from stale 9090 cache")
+
+    // 6. Add and remove field default in DAG (downstream supplies port explicitly so both states typecheck)
+    let toggle_specs = build_default_dag_specs("pub port: i64", 10, false)
+    defer destroy_specs(toggle_specs)
+    let toggle_db = QueryDb.new()
+    defer toggle_db.destroy()
+    let toggle_plan = build_package_dag(toggle_db, toggle_specs) catch err {
+        err.destroy()
+        assert_msg(false, "toggle DAG build failed")
+        return
+    }
+    defer toggle_plan.destroy()
+    let t_cold = execute_dag_incremental(toggle_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "toggle cold execute failed")
+        return
+    }
+    defer t_cold.destroy()
+    assert_eq(t_cold.total_errors, 0)
+    let Some(t_up_pid) = toggle_db.pkg_by_name.get("defdag.upstream") else {
+        assert_msg(false, "toggle defdag.upstream missing")
+        return
+    }
+    let t_up_fid = toggle_db.pkgs.index_get(qdb_i64(t_up_pid)).file_ids.index_get(0)
+    let exp_no_def = toggle_db.pkg_exports.index_get(qdb_i64(t_up_pid)).meta.value_digest
+
+    // No default -> has default
+    assert(toggle_db.update_file_text(t_up_fid, make_default_upstream_source("pub port: i64 = 8080", 10), 200, -1))
+    let t_add = execute_dag_incremental(toggle_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "toggle add-default execute failed")
+        return
+    }
+    defer t_add.destroy()
+    assert_eq(t_add.total_errors, 0)
+    assert_eq(t_add.recomputed_pkgs, 2)
+    assert_msg(t_add.exports_red_changes >= 1, "adding field default MUST turn upstream exports RED")
+    let exp_with_def = toggle_db.pkg_exports.index_get(qdb_i64(t_up_pid)).meta.value_digest
+    assert_msg(exp_with_def != exp_no_def, "adding field default MUST change exports_digest")
+
+    // Has default -> remove default
+    assert(toggle_db.update_file_text(t_up_fid, make_default_upstream_source("pub port: i64", 10), 300, -1))
+    let t_rem = execute_dag_incremental(toggle_db, DagExecOptions.parallel(4)) catch {
+        assert_msg(false, "toggle remove-default execute failed")
+        return
+    }
+    defer t_rem.destroy()
+    assert_eq(t_rem.total_errors, 0)
+    assert_eq(t_rem.recomputed_pkgs, 2)
+    assert_msg(t_rem.exports_red_changes >= 1, "removing field default MUST turn upstream exports RED")
+    assert_eq(toggle_db.pkg_exports.index_get(qdb_i64(t_up_pid)).meta.value_digest, exp_no_def)
 }
