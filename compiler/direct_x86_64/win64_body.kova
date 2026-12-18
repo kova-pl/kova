@@ -24,13 +24,15 @@ import stage1.direct_x86_64.x64_isa.{
 import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
     CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
-    CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT,
-    CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL,
-    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_DIV,
-    CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_GT, CBPIR_OP_LE, CBPIR_OP_LET,
+    CBPIR_IF_SCOPED, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND,
+    CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH,
+    CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST,
+    CBPIR_OP_COPY, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_GT,
+    CBPIR_OP_IF_EXPR, CBPIR_OP_LE, CBPIR_OP_LET, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR,
     CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOP,
-    CBPIR_OP_NOT, CBPIR_OP_PARAM, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SHL,
-    CBPIR_OP_SHR, CBPIR_OP_SUB, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WIDEN,
+    CBPIR_OP_NOT, CBPIR_OP_PARAM, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SET,
+    CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SUB, CBPIR_OP_UPDATE, CBPIR_OP_VAR,
+    CBPIR_OP_VOID_VAL, CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM,
     CBPIR_XTAG_VALUE, CbpirFuncDecl, CbpirInst, CbpirPod,
 }
 import stage1.storage.vec.{
@@ -334,6 +336,75 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
         } else if op == CBPIR_OP_BIT_NOT { c.not_reg(a, 64) }
         else if op == CBPIR_OP_NOT { c.cmp_ri(a, 0, 64); c.setcc_zx64(X64Cond.E, a) }
         c.store_mem(a, sp, dst.off, dst.size)
+    } else if op == CBPIR_OP_BRANCH || op == CBPIR_OP_IF_EXPR {
+        let cond = value(b, ins.op0)?
+        let no = c.new_label()
+        let end = c.new_label()
+        load(c, a, cond)
+        c.cmp_ri(a, 0, 64)
+        c.jcc_label(X64Cond.E, no)
+        let yes_val = if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_AUX_A) != 0 {
+            value(b, ins.op1)?
+        } else { block(b, ins.op1)? }
+        if dst.size > 0 && yes_val.size == dst.size { copy_bytes(c, sp, dst.off, sp, yes_val.off, dst.size) }
+        c.jmp_label(end)
+        c.bind_label(no)
+        let no_val = if op == CBPIR_OP_IF_EXPR && (ins.flags & CBPIR_IF_SCOPED) != 0 {
+            value(b, ins.op2)?
+        } else { block(b, ins.op2)? }
+        if dst.size > 0 && no_val.size == dst.size { copy_bytes(c, sp, dst.off, sp, no_val.off, dst.size) }
+        c.bind_label(end)
+    } else if op == CBPIR_OP_LOG_AND || op == CBPIR_OP_LOG_OR {
+        let x = value(b, ins.op0)?
+        let end = c.new_label()
+        load(c, a, x)
+        c.cmp_ri(a, 0, 64)
+        c.jcc_label(if op == CBPIR_OP_LOG_AND { X64Cond.E } else { X64Cond.Ne }, end)
+        let y = value(b, ins.op1)?
+        load(c, a, y)
+        c.bind_label(end)
+        c.store_mem(a, sp, dst.off, 1)
+    } else if op == CBPIR_OP_WHILE {
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        if args.len() != 2 { return Err(DirectError.Fallback("while operands")) }
+        let start = c.new_label()
+        let end = c.new_label()
+        c.bind_label(start)
+        let cond = value(b, args.index_get(0).payload)?
+        load(c, a, cond)
+        c.cmp_ri(a, 0, 64)
+        c.jcc_label(X64Cond.E, end)
+        let _ = block(b, args.index_get(1).payload)?
+        c.jmp_label(start)
+        c.bind_label(end)
+    } else if op == CBPIR_OP_SET || op == CBPIR_OP_UPDATE {
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        if args.len() < 2 { return Err(DirectError.InvalidCbpir("assignment operands")) }
+        let pos = args.len() - 2
+        let target = args.index_get(pos)
+        if target.tag != CBPIR_XTAG_SYM && target.tag != CBPIR_XTAG_BINDING {
+            return Err(DirectError.Fallback("nonlocal assignment"))
+        }
+        let mut i = b.locals.len() - 1
+        while i >= 0 && b.locals.index_get(i).name != target.payload { i -= 1 }
+        if i < 0 { return Err(DirectError.Fallback("assignment binding")) }
+        let x = b.locals.index_get(i).slot
+        let y = value(b, args.index_get(pos + 1).payload)?
+        if op == CBPIR_OP_SET {
+            if x.size != y.size { return Err(DirectError.Fallback("assignment conversion")) }
+            copy_bytes(c, sp, x.off, sp, y.off, x.size)
+        } else {
+            let mut update = ins
+            update.opcode = match ins.op2 {
+                1 => CBPIR_OP_ADD, 2 => CBPIR_OP_SUB, 3 => CBPIR_OP_MUL, 4 => CBPIR_OP_DIV, 5 => CBPIR_OP_REM,
+                6 => CBPIR_OP_BIT_AND, 7 => CBPIR_OP_BIT_OR, 8 => CBPIR_OP_BIT_XOR, 9 => CBPIR_OP_SHL, _ => CBPIR_OP_SHR,
+            }
+            binary(b, update, x, y, x)?
+        }
     } else if op == CBPIR_OP_LET {
         let v = value(b, ins.op1)?
         b.locals.push(Binding { name: ins.op0, slot: v })
