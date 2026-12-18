@@ -1,5 +1,5 @@
 package m30_atomic_once
-import std.sync.{OnceLock, LazyLock}
+import std.sync.{OnceLock, LazyLock, Barrier}
 import std.task.{TaskMgr, TaskScope}
 import std.time.{Deadline}
 
@@ -107,4 +107,38 @@ fn racing_initializers() {
     assert(scope.join().is_ok())
     assert_eq(calls.load(.Relaxed) catch { 0 }, 1)
     assert(once.get().is_some())
+}
+
+@test
+fn reusable_barrier() {
+    let solo = Barrier.new(1)
+    assert(solo.wait())
+    solo.destroy()
+    let barrier = Barrier.new(4)
+    defer barrier.destroy()
+    let leaders = SyncAtomicU32.new(0)
+    defer leaders.drop()
+    let arrivals = SyncAtomicI64.new(0)
+    defer arrivals.drop()
+    let manager = TaskMgr.isolated(4, 8)
+    defer manager.destroy()
+    let scope = TaskScope.new(manager, Deadline.none())
+    defer scope.destroy()
+    for i in 0..4 {
+        let participant = barrier.retain()
+        let wins = leaders.retain()
+        let count = arrivals.retain()
+        assert(scope.spawn(move || {
+            defer participant.destroy()
+            defer wins.drop()
+            defer count.drop()
+            for round in 0..16 {
+                assert(count.fetch_add(1, .Relaxed).is_ok())
+                if participant.wait() { assert(wins.fetch_add(1, .Relaxed).is_ok()) }
+                assert((count.load(.Relaxed) catch { 0 }) >= (round + 1) * 4)
+            }
+        }).is_ok())
+    }
+    assert(scope.join().is_ok())
+    assert_eq(leaders.load(.Relaxed) catch { 0 }, 16)
 }

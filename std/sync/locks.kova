@@ -15,6 +15,7 @@ import std.internal.sync.{CoMutex}
 extern "C" fn keel_sync_sem_create(permits: i64) -> i64
 extern "C" fn keel_sync_sem_acquire(semaphore: i64) -> i64
 extern "C" fn keel_sync_sem_release(semaphore: i64) -> void
+@no_suspend
 extern "C" fn keel_sync_sem_destroy(semaphore: i64) -> void
 
 extern "C" fn keel_sync_completion_wait(completion: i64) -> i64
@@ -492,4 +493,58 @@ impl[T] LazyLock[T] {
 
 impl[T] Drop for LazyLock[T] {
     fn drop(move self) { self.once.drop() }
+}
+
+@experimental(reason: "Opaque barrier state")
+@trusted_sync
+pub struct BarrierState {
+    parties: i64,
+    admission: Semaphore,
+    ready: Semaphore,
+    inside: Mutex[i64],
+}
+
+impl BarrierState {
+    @internal
+    pub fn destroy(self) {
+        self.inside.destroy()
+        self.ready.destroy()
+        self.admission.destroy()
+    }
+}
+
+/// Reusable, uncancellable rendezvous. Keep one retained handle per task.
+/// Only the last arrival receives true. Every round needs all participants.
+/// On a fixed worker pool, provision enough workers to run every participant.
+@experimental(reason: "Barrier API may change")
+pub type Barrier = AtomicLockOwner[BarrierState]
+
+impl AtomicLockOwner[BarrierState] {
+    pub fn new(parties: i64) -> Barrier {
+        assert_msg(parties > 0, "barrier needs at least one participant")
+        let admission = Semaphore.new(parties)
+        errdefer admission.destroy()
+        let ready = Semaphore.new(0)
+        errdefer ready.destroy()
+        let inside = Mutex[i64].new(0)
+        errdefer inside.destroy()
+        return AtomicLockOwner[BarrierState].create_owner(BarrierState {
+            parties: parties, admission: admission, ready: ready, inside: inside,
+        })
+    }
+
+    pub fn wait(self) -> bool {
+        let state = self.shared_state()
+        state.admission.acquire()
+        let leader = state.inside.update(|n| { n + 1 }) == state.parties
+        if leader {
+            for i in 0..state.parties { state.ready.release() }
+        }
+        state.ready.acquire()
+        // No next-round participant may consume a previous ready permit.
+        if state.inside.update(|n| { n - 1 }) == 0 {
+            for i in 0..state.parties { state.admission.release() }
+        }
+        return leader
+    }
 }
