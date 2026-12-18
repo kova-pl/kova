@@ -6,12 +6,12 @@ package stage1.pir.cbpir_cgu
 import stage1.compile_baseline.cgu_partition.{r20_assign_hash_bucket}
 import stage1.pir.cbpir_format.{
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_IS_PUB, CBPIR_FN_MAY_SUSPEND,
-    CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY, CBPIR_FN_WEAK_ODR,
-    CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A, CBPIR_MOD_HAS_CORO, CBPIR_NONE, CBPIR_OP_ADDRESS_OF,
-    CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE, CBPIR_OP_FN_ADDR,
-    CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_SPAWN_CLOSURE, CBPIR_XTAG_BINDING, CBPIR_XTAG_SYM,
-    cbpir_hash_str, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_global, cbpir_read_inst,
-    cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span, cbpir_read_sym_str,
+    CBPIR_FN_PACKAGE_ABI, CBPIR_FN_PINNED, CBPIR_FN_SL_ENTRY, CBPIR_FN_TLS_CELL,
+    CBPIR_FN_WEAK_ODR, CBPIR_GLOBAL_VTABLE, CBPIR_IF_AUX_A, CBPIR_MOD_HAS_CORO, CBPIR_NONE,
+    CBPIR_OP_ADDRESS_OF, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CLOSURE,
+    CBPIR_OP_FN_ADDR, CBPIR_OP_MUST_TAIL_CALL, CBPIR_OP_SPAWN_CLOSURE, CBPIR_XTAG_BINDING,
+    CBPIR_XTAG_SYM, cbpir_hash_str, cbpir_read_extra_u32, cbpir_read_func, cbpir_read_global,
+    cbpir_read_inst, cbpir_read_pod, cbpir_read_section_dir, cbpir_read_span, cbpir_read_sym_str,
     cbpir_validate_blob,
 }
 import stage1.storage.bytes.{DomainBytes}
@@ -19,7 +19,7 @@ import stage1.storage.map.{DomainMap, DomainSet}
 import stage1.storage.vec.{DomainVec}
 import std.crypto.{blake3_hex}
 import std.fmt.{fmt_i64, fmt_u64}
-import std.text.{byte_len, byte_slice, contains, ends_with}
+import std.text.{byte_len, byte_slice, contains, ends_with, starts_with}
 
 pub const CBPIR_CGU_MODE_AUTO: u8 = 0
 pub const CBPIR_CGU_MODE_PER_FILE: u8 = 1
@@ -126,7 +126,7 @@ fn cbpir_cgu_sort_u16_vec(mut xs: DomainVec[u16]) -> void {
     }
 }
 
-fn cgu_compute_shard_count(defined: i64, file_count: i64, max_cgus: i64, options: CbpirCguOptions) -> i64 {
+fn cgu_compute_shard_count(defined: i64, total_weight: i64, file_count: i64, max_cgus: i64, options: CbpirCguOptions) -> i64 {
     if defined <= 1 { return 1 }
     if options.mode == CBPIR_CGU_MODE_PER_FILE && file_count > 0 {
         return if file_count < defined { file_count } else { defined }
@@ -135,8 +135,32 @@ fn cgu_compute_shard_count(defined: i64, file_count: i64, max_cgus: i64, options
         return if max_cgus < defined { max_cgus } else { defined }
     }
     if max_cgus == 1 { return 1 }
-    if options.optimize || options.keep_object || options.stackless {
+    if options.keep_object || options.stackless {
         return 1
+    }
+    if options.optimize {
+        if !options.release_nonlto {
+            return 1
+        }
+        // Bounded parallel CGU sharding at -O2/-O3 for large packages:
+        // keep small packages in 1 shard for full intra-package inlining, and
+        // shard large packages into 4..8 balanced shards so LLVM -O3 runs across cores.
+        if defined < 16 || (defined < 48 && total_weight < 4000) {
+            return 1
+        }
+        let mut requested = if max_cgus >= 2 {
+            max_cgus
+        } else {
+            let by_defs = (defined + 23) / 24
+            let by_weight = (total_weight + 1999) / 2000
+            let raw = if by_defs > by_weight { by_defs } else { by_weight }
+            let min_shards = if defined >= 64 || total_weight >= 6000 { 4 } else { 2 }
+            let mut clamped = if raw < min_shards { min_shards } else { raw }
+            if clamped > 8 { clamped = 8 }
+            clamped
+        }
+        if requested <= 1 { return 1 }
+        return if requested < defined { requested } else { defined }
     }
     if options.shared_library && max_cgus < 2 {
         return 1
@@ -356,25 +380,568 @@ fn cbpir_compute_reachable_fns(blob: DomainBytes, fn_count: i64, entry_fn_id: u3
     return Ok(reachable)
 }
 
-// Deterministic CGU partitioner directly over a validated CBPIR v1 binary blob.
-// - Shard 0 always owns `entry_fn_id` (if defined) and sets `defines_vtables = true`.
-// - Every other shard sets `defines_vtables = false` (matching M18-B `KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES`).
-// - Every shard's `fn_ids` vector is sorted ascending by `FuncId`, with zero duplicates.
-pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions) -> Result[DomainVec[CbpirCguShard], String] {
+fn cbpir_cgu_sort_defined_lpt(mut xs: DomainVec[DefinedFnMeta]) -> void {
+    // Deterministic LPT order: entry first, then descending inst_weight, tie-break ascending fn_id.
+    let n = xs.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = xs.index_get(i)
+        let mut j = i - 1
+        while j >= 0 {
+            let cur = xs.index_get(j)
+            let before = if key.is_entry != cur.is_entry {
+                key.is_entry
+            } else if key.inst_weight != cur.inst_weight {
+                key.inst_weight > cur.inst_weight
+            } else {
+                key.fn_id < cur.fn_id
+            }
+            if !before { break }
+            let _ = xs.set(j + 1, cur)
+            j -= 1
+        }
+        let _ = xs.set(j + 1, key)
+        i += 1
+    }
+}
+
+pub fn cbpir_shard_fn_digest(fn_ids: DomainVec[u32], defines_vtables: bool) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    let prime: u64 = 0x00000100000001b3
+    h = (h ^ (if defines_vtables { 1 } else { 0 })).wrapping_mul(prime)
+    h = (h ^ builtin.bitcast[u64](fn_ids.len())).wrapping_mul(prime)
+    let mut i: i64 = 0
+    while i < fn_ids.len() {
+        h = (h ^ builtin.to[u64](fn_ids.index_get(i))).wrapping_mul(prime)
+        i += 1
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+pub struct CbpirWholeProgramReach {
+    pub pkg_live: DomainVec[bool],
+    pub pkg_fn_reachable: DomainVec[DomainVec[bool]],
+    pub pkg_total_defined: DomainVec[i64],
+    pub pkg_reachable_defined: DomainVec[i64],
+    pub live_pkg_count: i64,
+    pub skipped_pkg_count: i64,
+    pub total_defined_fns: i64,
+    pub reachable_defined_fns: i64,
+}
+
+impl CbpirWholeProgramReach {
+    pub fn destroy(self) -> void {
+        self.pkg_live.drop()
+        let mut i: i64 = 0
+        while i < self.pkg_fn_reachable.len() {
+            self.pkg_fn_reachable.index_get(i).drop()
+            i += 1
+        }
+        self.pkg_fn_reachable.drop()
+        self.pkg_total_defined.drop()
+        self.pkg_reachable_defined.drop()
+    }
+}
+
+fn cgu_mangle_pkg_prefix(pkg_name: String) -> String {
+    if pkg_name == "" { return "" }
+    let n = byte_len(pkg_name)
+    let out = DomainBytes.try_with_capacity(n + 12) catch { return "" }
+    defer out.drop()
+    out.append_str("keel_fn_") catch { return "" }
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_slice(pkg_name, i, i + 1)
+        if ch == "." || ch == "-" || ch == "/" || ch == ":" {
+            out.push_byte(95) catch { return "" }
+        } else {
+            out.append_str(ch) catch { return "" }
+        }
+        i += 1
+    }
+    out.append_str("__") catch { return "" }
+    return out.to_str() catch { "" }
+}
+
+fn cgu_wp_pack(p: i64, fi: i64) -> i64 {
+    return (p << 32) | (fi & 0xffffffff)
+}
+
+fn cgu_wp_enqueue(p: i64, fi: i64, pkg_fn_counts: DomainVec[i64],
+                  pkg_fn_visited: DomainVec[DomainVec[bool]],
+                  q_pkg: DomainVec[i64], q_fn: DomainVec[i64]) -> void {
+    if p < 0 || p >= pkg_fn_counts.len() { return }
+    let fc = pkg_fn_counts.index_get(p)
+    if fi < 0 || fi >= fc { return }
+    let mut vis = pkg_fn_visited.index_get(p)
+    if !vis.index_get(fi) {
+        let _ = vis.set(fi, true)
+        q_pkg.push(p)
+        q_fn.push(fi)
+    }
+}
+
+fn cgu_wp_resolve_cross(sym: String, strong_defs: DomainMap[String, i64],
+                        weak_defs: DomainMap[String, i64], pkg_fn_counts: DomainVec[i64],
+                        pkg_fn_visited: DomainVec[DomainVec[bool]],
+                        q_pkg: DomainVec[i64], q_fn: DomainVec[i64]) -> bool {
+    if sym == "" { return false }
+    if let Some(packed) = strong_defs.get(sym) {
+        cgu_wp_enqueue(packed >> 32, packed & 0xffffffff, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+        return true
+    }
+    if let Some(packed) = weak_defs.get(sym) {
+        cgu_wp_enqueue(packed >> 32, packed & 0xffffffff, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+        return true
+    }
+    return false
+}
+
+fn cgu_wp_resolve_sym_from_pkg(p: i64, s: String, pkg_sym_to_fn: DomainVec[DomainMap[String, i64]],
+                               strong_defs: DomainMap[String, i64], weak_defs: DomainMap[String, i64],
+                               pkg_fn_counts: DomainVec[i64],
+                               pkg_fn_visited: DomainVec[DomainVec[bool]],
+                               q_pkg: DomainVec[i64], q_fn: DomainVec[i64]) -> void {
+    if s == "" { return }
+    let local_map = pkg_sym_to_fn.index_get(p)
+    if let Some(tid) = local_map.get(s) {
+        cgu_wp_enqueue(p, tid, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+        return
+    }
+    let ks = "keel_fn_" + s
+    if let Some(tid2) = local_map.get(ks) {
+        cgu_wp_enqueue(p, tid2, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+        return
+    }
+    if cgu_wp_resolve_cross(s, strong_defs, weak_defs, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn) {
+        return
+    }
+    let _ = cgu_wp_resolve_cross(ks, strong_defs, weak_defs, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+}
+
+// Whole-program cross-package reachability closure over a set of validated CBPIR v1 blobs.
+// Seeds from entry package `main`/`entry_fn_id` (plus all test roots when `is_test_mode`),
+// all `@export` and `PINNED` functions, and propagates transitively across package boundaries.
+// On first activation of any package, preserves every `CBPIR_GLOBAL_VTABLE` target method,
+// TLS destructor, and orphan `$sl_*` coroutine entry so emitted shard-0 tables never dangle.
+pub fn cbpir_compute_whole_program_reachability(blobs: DomainVec[DomainBytes],
+                                                is_entry_flags: DomainVec[bool],
+                                                is_test_mode: bool) -> Result[CbpirWholeProgramReach, String] {
+    let pkg_count = blobs.len()
+    let pkg_fn_counts = DomainVec[i64].with_capacity(pkg_count + 1)
+    defer pkg_fn_counts.drop()
+    let pkg_entry_ids = DomainVec[u32].with_capacity(pkg_count + 1)
+    defer pkg_entry_ids.drop()
+    let pkg_sym_to_fn = DomainVec[DomainMap[String, i64]].with_capacity(pkg_count + 1)
+    let pkg_sl_to_parent = DomainVec[DomainVec[i64]].with_capacity(pkg_count + 1)
+    let pkg_parent_sl_head = DomainVec[DomainVec[i64]].with_capacity(pkg_count + 1)
+    let pkg_sl_next = DomainVec[DomainVec[i64]].with_capacity(pkg_count + 1)
+    defer {
+        let mut ci: i64 = 0
+        while ci < pkg_sym_to_fn.len() { pkg_sym_to_fn.index_get(ci).drop(); ci += 1 }
+        pkg_sym_to_fn.drop()
+        ci = 0
+        while ci < pkg_sl_to_parent.len() { pkg_sl_to_parent.index_get(ci).drop(); ci += 1 }
+        pkg_sl_to_parent.drop()
+        ci = 0
+        while ci < pkg_parent_sl_head.len() { pkg_parent_sl_head.index_get(ci).drop(); ci += 1 }
+        pkg_parent_sl_head.drop()
+        ci = 0
+        while ci < pkg_sl_next.len() { pkg_sl_next.index_get(ci).drop(); ci += 1 }
+        pkg_sl_next.drop()
+    }
+
+    let pkg_live = DomainVec[bool].with_capacity(pkg_count + 1)
+    let pkg_fn_visited = DomainVec[DomainVec[bool]].with_capacity(pkg_count + 1)
+    let pkg_total_defined = DomainVec[i64].with_capacity(pkg_count + 1)
+    let pkg_reachable_defined = DomainVec[i64].with_capacity(pkg_count + 1)
+
+    let strong_defs = DomainMap[String, i64].with_capacity(2048)
+    defer strong_defs.drop()
+    let weak_defs = DomainMap[String, i64].with_capacity(2048)
+    defer weak_defs.drop()
+    let weak_owned = DomainMap[String, bool].with_capacity(2048)
+    defer weak_owned.drop()
+
+    let mut total_defined_all: i64 = 0
+    let mut p: i64 = 0
+    while p < pkg_count {
+        let blob = blobs.index_get(p)
+        let hdr = try cbpir_validate_blob(blob)
+        let pkg_name = cbpir_read_sym_str(blob, hdr.pkg_name_sym) catch { "" }
+        let prefix = cgu_mangle_pkg_prefix(pkg_name)
+        let fn_dir = try cbpir_read_section_dir(blob, 6)
+        let fn_count = builtin.bitcast[i64](fn_dir.count)
+
+        pkg_fn_counts.push(fn_count)
+        pkg_entry_ids.push(hdr.entry_fn_id)
+        pkg_live.push(false)
+        pkg_reachable_defined.push(0)
+
+        let local_sym = DomainMap[String, i64].with_capacity(fn_count * 2 + 4)
+        let vis = DomainVec[bool].with_capacity(fn_count + 1)
+        let sl_parent = DomainVec[i64].with_capacity(fn_count + 1)
+        let sl_head = DomainVec[i64].with_capacity(fn_count + 1)
+        let sl_next = DomainVec[i64].with_capacity(fn_count + 1)
+        let mut fi: i64 = 0
+        while fi < fn_count {
+            vis.push(false)
+            sl_parent.push(-1)
+            sl_head.push(-1)
+            sl_next.push(-1)
+            fi += 1
+        }
+
+        let mut pkg_def_cnt: i64 = 0
+        fi = 0
+        while fi < fn_count {
+            let fd = try cbpir_read_func(blob, cgu_u32(fi))
+            let name = try cbpir_read_sym_str(blob, fd.name_sym)
+            let mut link = if fd.link_sym != CBPIR_NONE {
+                try cbpir_read_sym_str(blob, fd.link_sym)
+            } else { name }
+            if link == "" { link = name }
+
+            let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
+            let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
+            let is_tls = (fd.flags & CBPIR_FN_TLS_CELL) != 0 || starts_with(name, "$tls.")
+            let is_sl = (fd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0
+            let is_defined = !is_extern && !is_imported && !is_tls && fd.pod_index != CBPIR_NONE
+
+            if name != "" && (is_defined || !local_sym.contains(name)) {
+                let _ = local_sym.insert(name, fi)
+            }
+            if link != "" && link != name && (is_defined || !local_sym.contains(link)) {
+                let _ = local_sym.insert(link, fi)
+            }
+            if is_defined && !is_sl {
+                pkg_def_cnt += 1
+            }
+            if is_defined {
+                let packed = cgu_wp_pack(p, fi)
+                let is_weak = (fd.flags & CBPIR_FN_WEAK_ODR) != 0
+                if !is_weak {
+                    if link != "" { let _ = strong_defs.insert(link, packed) }
+                    if fd.export_sym != CBPIR_NONE {
+                        let ename = cbpir_read_sym_str(blob, fd.export_sym) catch { "" }
+                        if ename != "" { let _ = strong_defs.insert(ename, packed) }
+                    }
+                } else if link != "" {
+                    let owns = prefix != "" && starts_with(link, prefix)
+                    let prev_owned = weak_owned.get(link) ?? false
+                    if !weak_defs.contains(link) || (owns && !prev_owned) {
+                        let _ = weak_defs.insert(link, packed)
+                        let _ = weak_owned.insert(link, owns)
+                    }
+                }
+            }
+            fi += 1
+        }
+
+        // Wire `$sl_*` parent <-> child links within this package
+        fi = 0
+        while fi < fn_count {
+            let fd = try cbpir_read_func(blob, cgu_u32(fi))
+            if (fd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0 {
+                let name = try cbpir_read_sym_str(blob, fd.name_sym)
+                let mut parent_opt: Option[i64] = None
+                let base = cgu_strip_sl_suffix(name)
+                if base != "" {
+                    parent_opt = local_sym.get(base)
+                }
+                if parent_opt.is_none() && fd.link_sym != CBPIR_NONE {
+                    let lstr = cbpir_read_sym_str(blob, fd.link_sym) catch { "" }
+                    let lbase = cgu_strip_sl_suffix(lstr)
+                    if lbase != "" { parent_opt = local_sym.get(lbase) }
+                }
+                if let Some(pid) = parent_opt {
+                    if pid >= 0 && pid < fn_count {
+                        let _ = sl_parent.set(fi, pid)
+                        let prev_h = sl_head.index_get(pid)
+                        let _ = sl_next.set(fi, prev_h)
+                        let _ = sl_head.set(pid, fi)
+                    }
+                }
+            }
+            fi += 1
+        }
+
+        pkg_total_defined.push(pkg_def_cnt)
+        total_defined_all += pkg_def_cnt
+        pkg_sym_to_fn.push(local_sym)
+        pkg_fn_visited.push(vis)
+        pkg_sl_to_parent.push(sl_parent)
+        pkg_parent_sl_head.push(sl_head)
+        pkg_sl_next.push(sl_next)
+        p += 1
+    }
+
+    let q_pkg = DomainVec[i64].with_capacity(512)
+    defer q_pkg.drop()
+    let q_fn = DomainVec[i64].with_capacity(512)
+    defer q_fn.drop()
+
+    // Seed roots: entry package entry_fn_id/main/tests + all @export & PINNED functions
+    p = 0
+    while p < pkg_count {
+        let blob = blobs.index_get(p)
+        let fn_count = pkg_fn_counts.index_get(p)
+        let is_entry = p < is_entry_flags.len() && is_entry_flags.index_get(p)
+        let entry_id = pkg_entry_ids.index_get(p)
+        if is_entry && entry_id != CBPIR_NONE {
+            cgu_wp_enqueue(p, builtin.to[i64](entry_id), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+        }
+        let mut fi: i64 = 0
+        while fi < fn_count {
+            let fd = try cbpir_read_func(blob, cgu_u32(fi))
+            let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
+            let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
+            let name = try cbpir_read_sym_str(blob, fd.name_sym)
+            let is_tls = (fd.flags & CBPIR_FN_TLS_CELL) != 0 || starts_with(name, "$tls.")
+            let is_defined = !is_extern && !is_imported && !is_tls && fd.pod_index != CBPIR_NONE
+            if is_defined {
+                let is_root =
+                    (is_entry && (name == "main" || name == "keel_vthread_entry" ||
+                                  name == "keel_vthread_entry$sl_init" || is_test_mode)) ||
+                    fd.export_sym != CBPIR_NONE
+                if is_root {
+                    cgu_wp_enqueue(p, fi, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                }
+            }
+            fi += 1
+        }
+        p += 1
+    }
+
+    // Fail-safe: if no roots were discovered (unusual entry package without explicit main),
+    // seed all defined functions in entry packages so we never emit an empty program.
+    if q_pkg.len() == 0 {
+        p = 0
+        while p < pkg_count {
+            if p < is_entry_flags.len() && is_entry_flags.index_get(p) {
+                let blob = blobs.index_get(p)
+                let fn_count = pkg_fn_counts.index_get(p)
+                let mut fi: i64 = 0
+                while fi < fn_count {
+                    let fd = try cbpir_read_func(blob, cgu_u32(fi))
+                    if (fd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED | CBPIR_FN_TLS_CELL)) == 0 &&
+                       fd.pod_index != CBPIR_NONE {
+                        cgu_wp_enqueue(p, fi, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                    }
+                    fi += 1
+                }
+            }
+            p += 1
+        }
+    }
+
+    // Whole-program BFS closure
+    let mut pkg_live_mut = pkg_live
+    let mut pkg_reach_mut = pkg_reachable_defined
+    let mut qh: i64 = 0
+    while qh < q_pkg.len() {
+        let cp = q_pkg.index_get(qh)
+        let fi = q_fn.index_get(qh)
+        qh += 1
+
+        let blob = blobs.index_get(cp)
+        let fn_count = pkg_fn_counts.index_get(cp)
+        let fd = try cbpir_read_func(blob, cgu_u32(fi))
+        let name = try cbpir_read_sym_str(blob, fd.name_sym)
+
+        if fd.tls_dtor_fn != CBPIR_NONE {
+            cgu_wp_enqueue(cp, builtin.to[i64](fd.tls_dtor_fn), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+        }
+
+        let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
+        let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
+        let is_tls = (fd.flags & CBPIR_FN_TLS_CELL) != 0 || starts_with(name, "$tls.")
+        let is_defined = !is_extern && !is_imported && !is_tls && fd.pod_index != CBPIR_NONE
+
+        if !is_defined {
+            // Follow cross-package edge to the defining package
+            if !is_tls {
+                let mut link = if fd.link_sym != CBPIR_NONE {
+                    cbpir_read_sym_str(blob, fd.link_sym) catch { name }
+                } else { name }
+                if link == "" { link = name }
+                let resolved = cgu_wp_resolve_cross(link, strong_defs, weak_defs, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                if !resolved && name != "" && name != link {
+                    let _ = cgu_wp_resolve_cross(name, strong_defs, weak_defs, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                }
+                if (fd.flags & CBPIR_FN_MAY_SUSPEND) != 0 && link != "" {
+                    let _ = cgu_wp_resolve_cross(link + "$sl_init", strong_defs, weak_defs, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                }
+            }
+            continue
+        }
+
+        if (fd.flags & CBPIR_CGU_FN_SL_ENTRY) == 0 {
+            let _ = pkg_reach_mut.set(cp, pkg_reach_mut.index_get(cp) + 1)
+        }
+
+        // First activation of package `cp`: shard 0 defines all vtables + TLS dtors + orphan `$sl_*` entries
+        // in `cp`, so every method referenced by them must be marked reachable (including cross-package targets!).
+        if !pkg_live_mut.index_get(cp) {
+            let _ = pkg_live_mut.set(cp, true)
+            if let Ok(g_dir) = cbpir_read_section_dir(blob, 5) {
+                let g_count = builtin.bitcast[i64](g_dir.count)
+                let mut gi: i64 = 0
+                while gi < g_count {
+                    let g = cbpir_read_global(blob, cgu_u32(gi)) catch { break }
+                    if g.kind == CBPIR_GLOBAL_VTABLE {
+                        let mlen = builtin.to[i64](g.extra_len)
+                        let mut mi: i64 = 0
+                        while mi < mlen {
+                            if let Ok(mfn) = cbpir_read_extra_u32(blob, g.extra_start + cgu_u32(mi)) {
+                                if mfn != CBPIR_NONE {
+                                    cgu_wp_enqueue(cp, builtin.to[i64](mfn), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                                }
+                            }
+                            mi += 1
+                        }
+                    }
+                    gi += 1
+                }
+            }
+            let sl_par_vec = pkg_sl_to_parent.index_get(cp)
+            let mut ai: i64 = 0
+            while ai < fn_count {
+                let afd = cbpir_read_func(blob, cgu_u32(ai)) catch { break }
+                if afd.tls_dtor_fn != CBPIR_NONE {
+                    cgu_wp_enqueue(cp, builtin.to[i64](afd.tls_dtor_fn), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                }
+                if (afd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0 &&
+                   (afd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
+                   afd.pod_index != CBPIR_NONE {
+                    let par = sl_par_vec.index_get(ai)
+                    let mut par_defined = false
+                    if par >= 0 && par < fn_count {
+                        if let Ok(pfd) = cbpir_read_func(blob, cgu_u32(par)) {
+                            par_defined = (pfd.flags & (CBPIR_FN_EXTERN | CBPIR_FN_IMPORTED)) == 0 &&
+                                          pfd.pod_index != CBPIR_NONE
+                        }
+                    }
+                    if !par_defined {
+                        cgu_wp_enqueue(cp, ai, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                    }
+                }
+                ai += 1
+            }
+        }
+
+        // Propagate parent <-> `$sl_*` coroutine children
+        let sl_head_vec = pkg_parent_sl_head.index_get(cp)
+        let sl_next_vec = pkg_sl_next.index_get(cp)
+        let mut cur_sl = sl_head_vec.index_get(fi)
+        while cur_sl >= 0 {
+            cgu_wp_enqueue(cp, cur_sl, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+            cur_sl = sl_next_vec.index_get(cur_sl)
+        }
+        let my_par = pkg_sl_to_parent.index_get(cp).index_get(fi)
+        if my_par >= 0 {
+            cgu_wp_enqueue(cp, my_par, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+        }
+
+        // Scan body instructions for direct/indirect calls, closures, function addresses & spawns
+        let pod = try cbpir_read_pod(blob, fd.pod_index)
+        let ilen = builtin.to[i64](pod.insts_len)
+        let mut k: i64 = 0
+        while k < ilen {
+            let ins = try cbpir_read_inst(blob, pod.insts_start + cgu_u32(k))
+            let op = ins.opcode
+            if op == CBPIR_OP_CALL || op == CBPIR_OP_CALL_RESOLVED || op == CBPIR_OP_MUST_TAIL_CALL {
+                if (ins.flags & CBPIR_IF_AUX_A) != 0 {
+                    if let Ok(s) = cbpir_read_sym_str(blob, ins.op2) {
+                        cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
+                            pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                    }
+                } else if ins.op2 != CBPIR_NONE {
+                    cgu_wp_enqueue(cp, builtin.to[i64](ins.op2), pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                }
+            } else if op == CBPIR_OP_CLOSURE || op == CBPIR_OP_FN_ADDR || op == CBPIR_OP_ADDRESS_OF {
+                let cand = builtin.to[i64](ins.op0)
+                if ins.op0 != CBPIR_NONE && cand < fn_count {
+                    cgu_wp_enqueue(cp, cand, pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                } else {
+                    let sid = if op == CBPIR_OP_CLOSURE { ins.op2 } else if op == CBPIR_OP_FN_ADDR { ins.op1 } else { ins.op0 }
+                    if let Ok(s) = cbpir_read_sym_str(blob, sid) {
+                        cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
+                            pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                    }
+                }
+            } else if op == CBPIR_OP_SPAWN_CLOSURE {
+                let mut pos: i64 = 0
+                let wlen = builtin.to[i64](ins.op1)
+                while pos + 1 < wlen {
+                    let tag = cbpir_read_extra_u32(blob, ins.op0 + cgu_u32(pos)) catch { break }
+                    if tag == CBPIR_XTAG_BINDING {
+                        pos += 3
+                        continue
+                    }
+                    if tag == CBPIR_XTAG_SYM {
+                        if let Ok(sid) = cbpir_read_extra_u32(blob, ins.op0 + cgu_u32(pos + 1)) {
+                            if let Ok(s) = cbpir_read_sym_str(blob, sid) {
+                                cgu_wp_resolve_sym_from_pkg(cp, s, pkg_sym_to_fn, strong_defs, weak_defs,
+                                    pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                                cgu_wp_resolve_sym_from_pkg(cp, s + "$sl_init", pkg_sym_to_fn, strong_defs, weak_defs,
+                                    pkg_fn_counts, pkg_fn_visited, q_pkg, q_fn)
+                            }
+                        }
+                    }
+                    pos += 2
+                }
+            }
+            k += 1
+        }
+    }
+
+    let mut live_cnt: i64 = 0
+    let mut skip_cnt: i64 = 0
+    let mut reach_def_all: i64 = 0
+    p = 0
+    while p < pkg_count {
+        if pkg_live.index_get(p) {
+            live_cnt += 1
+            reach_def_all += pkg_reachable_defined.index_get(p)
+        } else {
+            skip_cnt += 1
+        }
+        p += 1
+    }
+
+    return Ok(CbpirWholeProgramReach {
+        pkg_live: pkg_live,
+        pkg_fn_reachable: pkg_fn_visited,
+        pkg_total_defined: pkg_total_defined,
+        pkg_reachable_defined: pkg_reachable_defined,
+        live_pkg_count: live_cnt,
+        skipped_pkg_count: skip_cnt,
+        total_defined_fns: total_defined_all,
+        reachable_defined_fns: reach_def_all,
+    })
+}
+
+fn cbpir_partition_cgus_with_mask(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions,
+                                  reachable: DomainVec[bool]) -> Result[DomainVec[CbpirCguShard], String] {
     let hdr = try cbpir_validate_blob(blob)
     let fn_dir = try cbpir_read_section_dir(blob, 6)
     let fn_count = builtin.bitcast[i64](fn_dir.count)
-    let reachable = try cbpir_compute_reachable_fns(blob, fn_count, hdr.entry_fn_id)
-    defer reachable.drop()
 
-    let defined = DomainVec[DefinedFnMeta].with_capacity(fn_count + 1)
+    let mut defined = DomainVec[DefinedFnMeta].with_capacity(fn_count + 1)
     defer defined.drop()
+    let defined_names = DomainMap[String, bool].with_capacity(fn_count + 4)
+    defer defined_names.drop()
+    let sl_candidates = DomainVec[u32].with_capacity(16)
+    defer sl_candidates.drop()
     let mut unique_files = DomainVec[u16].with_capacity(16)
     defer unique_files.drop()
     let seen_files = DomainMap[i64, bool].with_capacity(16)
     defer seen_files.drop()
 
     let mut entry_file_id: i64 = -1
+    let mut total_weight: i64 = 0
     let mut i: i64 = 0
     while i < fn_count {
         let fid = cgu_u32(i)
@@ -382,32 +949,39 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
         let is_extern = (fd.flags & CBPIR_FN_EXTERN) != 0
         let is_imported = (fd.flags & CBPIR_FN_IMPORTED) != 0
         let is_sl_entry = (fd.flags & CBPIR_CGU_FN_SL_ENTRY) != 0
-        if !is_extern && !is_imported && !is_sl_entry && fd.pod_index != CBPIR_NONE && reachable.index_get(i) {
-            let pod = try cbpir_read_pod(blob, fd.pod_index)
-            let name = try cbpir_read_sym_str(blob, fd.name_sym)
-            let is_entry = (hdr.entry_fn_id != CBPIR_NONE && fid == hdr.entry_fn_id) || name == "main"
-            let mut file_id: u16 = 0
-            if fd.decl_span != CBPIR_NONE {
-                if let Ok(sp) = cbpir_read_span(blob, fd.decl_span) {
-                    file_id = sp.file_id
+        let is_reach = i < reachable.len() && reachable.index_get(i)
+        if !is_extern && !is_imported && fd.pod_index != CBPIR_NONE && is_reach {
+            if is_sl_entry {
+                sl_candidates.push(fid)
+            } else {
+                let pod = try cbpir_read_pod(blob, fd.pod_index)
+                let name = try cbpir_read_sym_str(blob, fd.name_sym)
+                if name != "" { let _ = defined_names.insert(name, true) }
+                let is_entry = (hdr.entry_fn_id != CBPIR_NONE && fid == hdr.entry_fn_id) || name == "main"
+                let mut file_id: u16 = 0
+                if fd.decl_span != CBPIR_NONE {
+                    if let Ok(sp) = cbpir_read_span(blob, fd.decl_span) {
+                        file_id = sp.file_id
+                    }
                 }
+                let fid_key = builtin.to[i64](file_id)
+                if !seen_files.contains(fid_key) {
+                    let _ = seen_files.insert(fid_key, true)
+                    unique_files.push(file_id)
+                }
+                if is_entry {
+                    entry_file_id = fid_key
+                }
+                let w = builtin.to[i64](pod.insts_len) + 1
+                total_weight += w
+                defined.push(DefinedFnMeta {
+                    fn_id: fid,
+                    is_entry: is_entry,
+                    file_id: file_id,
+                    name_hash: cbpir_cgu_hash_str(name),
+                    inst_weight: w,
+                })
             }
-            let fid_key = builtin.to[i64](file_id)
-            if !seen_files.contains(fid_key) {
-                let _ = seen_files.insert(fid_key, true)
-                unique_files.push(file_id)
-            }
-            if is_entry {
-                entry_file_id = fid_key
-            }
-            let w = builtin.to[i64](pod.insts_len) + 1
-            defined.push(DefinedFnMeta {
-                fn_id: fid,
-                is_entry: is_entry,
-                file_id: file_id,
-                name_hash: cbpir_cgu_hash_str(name),
-                inst_weight: w,
-            })
         }
         i += 1
     }
@@ -436,7 +1010,7 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
         }
     }
 
-    let shard_count = cgu_compute_shard_count(defined.len(), unique_files.len(), max_cgus, options)
+    let shard_count = cgu_compute_shard_count(defined.len(), total_weight, unique_files.len(), max_cgus, options)
     let shards = DomainVec[CbpirCguShard].with_capacity(shard_count)
     i = 0
     while i < shard_count {
@@ -452,6 +1026,10 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
     let use_balanced = options.balance_bodies || options.mode == CBPIR_CGU_MODE_BALANCED
     let use_consistent = options.mode == CBPIR_CGU_MODE_CONSISTENT_HASH
     let use_per_file = options.mode == CBPIR_CGU_MODE_PER_FILE
+
+    if use_balanced && shard_count > 1 && defined.len() > 1 {
+        cbpir_cgu_sort_defined_lpt(mut defined)
+    }
 
     i = 0
     while i < defined.len() {
@@ -493,6 +1071,25 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
         i += 1
     }
 
+    // Ensure orphan reachable `$sl_*` entries (e.g. caller-synthesized `$sl_sync_thunk`
+    // for imported function pointers whose parent lives in another package) are explicitly
+    // assigned to shard 0 so both LLVM and direct_aarch64 backends always emit them.
+    if sl_candidates.len() > 0 && shards.len() > 0 {
+        let mut sh0 = shards.index_get(0)
+        let mut sci: i64 = 0
+        while sci < sl_candidates.len() {
+            let sfid = sl_candidates.index_get(sci)
+            let sfd = try cbpir_read_func(blob, sfid)
+            let sname = try cbpir_read_sym_str(blob, sfd.name_sym)
+            let base = cgu_strip_sl_suffix(sname)
+            if base == "" || !defined_names.contains(base) {
+                sh0.fn_ids.push(sfid)
+            }
+            sci += 1
+        }
+        let _ = shards.set(0, sh0)
+    }
+
     // Compact out empty non-zero shards (always preserve shard 0 for vtables/entry)
     // and sort every shard's FuncId list ascending.
     let result = DomainVec[CbpirCguShard].with_capacity(shard_count)
@@ -513,6 +1110,25 @@ pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguO
     }
     shards.drop()
     return Ok(result)
+}
+
+// Deterministic CGU partitioner directly over a validated CBPIR v1 binary blob.
+// - Shard 0 always owns `entry_fn_id` (if defined) and sets `defines_vtables = true`.
+// - Every other shard sets `defines_vtables = false` (matching M18-B `KEEL_LLVM_BRIDGE_PIR_FLAG_DEFINES_VTABLES`).
+// - Every shard's `fn_ids` vector is sorted ascending by `FuncId`, with zero duplicates.
+pub fn cbpir_partition_cgus(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions) -> Result[DomainVec[CbpirCguShard], String] {
+    let hdr = try cbpir_validate_blob(blob)
+    let fn_dir = try cbpir_read_section_dir(blob, 6)
+    let fn_count = builtin.bitcast[i64](fn_dir.count)
+    let reachable = try cbpir_compute_reachable_fns(blob, fn_count, hdr.entry_fn_id)
+    defer reachable.drop()
+    return cbpir_partition_cgus_with_mask(blob, max_cgus, options, reachable)
+}
+
+// Deterministic CGU partitioner restricted to a whole-program cross-package reachable mask.
+pub fn cbpir_partition_cgus_filtered(blob: DomainBytes, max_cgus: i64, options: CbpirCguOptions,
+                                     allowed_fns: DomainVec[bool]) -> Result[DomainVec[CbpirCguShard], String] {
+    return cbpir_partition_cgus_with_mask(blob, max_cgus, options, allowed_fns)
 }
 
 pub struct CbpirBackendShard {
