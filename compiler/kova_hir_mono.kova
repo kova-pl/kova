@@ -703,6 +703,8 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
         }
         d1 = hir.push_extra_vec(cloned_args)
 
+        let mut impl_targs = HIR_NONE
+        let mut impl_arity: u32 = 0
         // Resolve trait-bounded method call (`op.step(x)` or `T.decode_local(v)`) to concrete impl method!
         if (e.flags & HIR_EFLAG_TRAIT_METHOD) != 0 && hir_i64(e.data3) < hir.trait_methods.len() {
             let mut target_ty: TypeId = HIR_NONE
@@ -725,7 +727,22 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
                     d3 = 0
                     nflags = nflags & ~HIR_EFLAG_TRAIT_METHOD
                     let cf = hir.funcs.index_get(hir_i64(concrete_fid))
-                    if !hir.pool.is_error_or_unknown(cf.ret_type) {
+                    // Trait dispatch can expose a generic impl only after the
+                    // receiver is concrete (e.g. Reader for BufReader[FileIoView]).
+                    let receiver = hir.pool.type_row(target_ty)
+                    if cf.is_generic && receiver.kind == HIR_TY_STRUCT &&
+                       receiver.extra_len > 0 && receiver.extra_len == cf.type_param_len {
+                        let args = DomainVec[u32].with_capacity(hir_i64(receiver.extra_len))
+                        defer args.destroy()
+                        for ti in 0..hir_i64(receiver.extra_len) {
+                            args.push(hir.pool.extra_at(receiver.extra_start + hir_u32(ti)))
+                        }
+                        if mono_targs_are_concrete(hir, args) {
+                            impl_targs = hir.push_extra_vec(args)
+                            impl_arity = receiver.extra_len
+                            nty = hir_subst_type_list(hir, cf.ret_type, args)
+                        }
+                    } else if !hir.pool.is_error_or_unknown(cf.ret_type) {
                         nty = hir_subst_type_list(hir, cf.ret_type, mctx.targs)
                     }
                     hir.call_edges.push(HirCallEdge {
@@ -745,7 +762,14 @@ fn mono_clone_expr(hir: TypedHir, mctx: MonoCloneCtx, expr_id: ExprId) -> ExprId
 
         let new_eid = hir.alloc_expr(e.kind, nflags, nty, e.span, d0, d1, d2, d3)
         // Transitive generic / `@effects_of` call inside specialized body -> substitute & enqueue!
-        if let Some(site_idx) = mctx.site_by_expr.get(hir_i64(expr_id)) {
+        if impl_targs != HIR_NONE {
+            mctx.work_exprs.push(new_eid)
+            mctx.work_fns.push(d0)
+            mctx.work_tstarts.push(impl_targs)
+            mctx.work_tlens.push(impl_arity)
+            mctx.work_eff_masks.push(0)
+            mctx.work_callers.push(mctx.spec_fn_id)
+        } else if let Some(site_idx) = mctx.site_by_expr.get(hir_i64(expr_id)) {
             let site = hir.mono_sites.index_get(site_idx)
             let sub_targs = DomainVec[u32].with_capacity(hir_i64(site.targ_len))
             defer sub_targs.destroy()
