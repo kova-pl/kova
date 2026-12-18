@@ -13,6 +13,7 @@ import kova_hir_resolve_exports
 import kova_hir_resolve
 import kova_hir_check_closures
 import kova_hir_mono
+import kova_hir_derive.{hir_wire_kind}
 import kova_hir_check_expr
 import stage1.abi_flags.{
     CBPIR_MOD_HAS_CORO,
@@ -50,6 +51,10 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
             let mut loc = hir.locals.index_get(hir_i64(pat_row.local_id))
             if init_row.kind == HIR_EXPR_STRUCT_LIT && init_row.data3 == 1 {
                 let _ = st2.builders.insert(hir_fmt_u32(pat_row.local_id), true)
+            }
+            if init_row.kind == HIR_EXPR_STRUCT_LIT && hir_meta_name(hir, init_ty) == "WireShape" {
+                let init = arena.node(sn.data2)
+                let _ = st2.shape_calls.insert(pat_row.local_id, if init.kind == AST_EXPR_COMPTIME { init.data0 } else { sn.data2 })
             }
             loc.closure_id = find_closure_id_for_expr(hir, init_e)
             loc.field_proj_id = find_proj_id_for_expr(hir, init_e)
@@ -355,7 +360,12 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
 fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
                    mut st: FnCheckState, loop_node: AstNode, stmts: DomainVec[u32]) -> (bool, FnCheckState) {
     let hdr = loop_node.data0
-    let iter = arena.node(arena.extra_at(hdr + 1))
+    let mut iter = arena.node(arena.extra_at(hdr + 1))
+    if iter.kind == AST_EXPR_IDENT {
+        if let Some(entry) = st.lookup_local(arena.str_at(iter.data0)) {
+            if let Some(call) = st.shape_calls.get(entry.local_id) { iter = arena.node(call) }
+        }
+    }
     let (op, owner) = hir_meta_call(arena, stream, hir, ctx, st, iter)
     if op != "fields" && op != "variants" && op != "serialize_shape" && op != "deserialize_shape" { return (false, st) }
     let def = hir_base_type_def_id(hir, owner)
@@ -402,6 +412,10 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
             ty = hir_subst_type_list(hir, f.type_id, args)
             public = f.is_pub
             has_default = f.has_default
+            if op == "serialize_shape" || op == "deserialize_shape" {
+                if hir_wire_kind(hir, td) == "transparent" { has_default = false }
+                else if !public { continue }
+            }
         }
         let tr = hir.pool.type_row(ty)
         let elem = if tr.kind == HIR_TY_OPT { tr.first }
@@ -447,6 +461,11 @@ fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Type
         let s_ast_id = arena.extra_at(hir_u32(s_start_ast + i))
         let is_last = i + 1 == s_len_ast
         let s_ast = arena.node(s_ast_id)
+        if s_ast.kind == AST_STMT_FOR && cur_st.shape_calls.len() > 0 {
+            let (handled, next) = check_meta_loop(arena, stream_opt, hir, ctx, cur_st, s_ast, stmt_ids)
+            cur_st = next
+            if handled { i += 1; continue }
+        }
         if s_ast.kind == AST_STMT_COMPTIME {
             let inner = arena.node(s_ast.data0)
             if inner.kind == AST_STMT_FOR {
