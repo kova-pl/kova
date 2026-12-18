@@ -145,14 +145,20 @@ class KovaDaemonTests(unittest.TestCase):
         self.assertEqual(started2.returncode, 0, started2.stdout + started2.stderr)
         self.assertEqual(json.loads(started2.stdout)["pid"], info["pid"])
 
-        # Status reflects live daemon.
-        status = subprocess.run(
-            [KOVA, "daemon", "status", "--socket", str(sock), "--json"],
-            cwd=self.root, env=env, text=True, capture_output=True, timeout=15,
-        )
-        self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
-        status_obj = json.loads(status.stdout)
-        self.assertTrue(status_obj["running"])
+        # Another client can occupy the reactor during the status handshake.
+        # Release it after the short discovery timeout but within the RPC budget.
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as pending:
+            pending.connect(str(sock))
+            with subprocess.Popen(
+                [KOVA, "daemon", "status", "--socket", str(sock), "--json"],
+                cwd=self.root, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as status:
+                time.sleep(0.5)
+                pending.close()
+                stdout, stderr = status.communicate(timeout=15)
+        self.assertEqual(status.returncode, 0, stdout + stderr)
+        status_obj = json.loads(stdout)
+        self.assertTrue(status_obj["running"], status_obj)
         self.assertEqual(status_obj["pid"], info["pid"])
         self.assertEqual(status_obj["requests_served"], 0)
 
