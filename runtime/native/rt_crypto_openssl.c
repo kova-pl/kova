@@ -11,6 +11,8 @@
 
 #if defined(KEEL_HAS_STATIC_CRYPTO)
 #define OPENSSL_SUPPRESS_DEPRECATED
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
 #else
 #include "rt_wasm_crypto/crypto_internal.h"
@@ -453,3 +455,183 @@ int32_t keel_crypto_jwt_compare_date(const char* text, int64_t len, int64_t now)
     }
     return 0;
 }
+
+#if defined(KEEL_HAS_STATIC_CRYPTO)
+int32_t keel_rt_crypto_provider_active(void) {
+    return 1;
+}
+
+int32_t keel_rt_crypto_sha256(const uint8_t* input, size_t len, uint8_t output[32]) {
+    if (!output || (!input && len > 0)) return KEEL_PROVIDER_INVALID;
+    const uint8_t empty = 0;
+    unsigned int written = 0;
+    if (EVP_Digest(input ? input : &empty, len, output, &written, EVP_sha256(), NULL) == 1 &&
+        written == 32) {
+        return 0;
+    }
+    OPENSSL_cleanse(output, 32);
+    return KEEL_PROVIDER_SYSTEM;
+}
+
+int32_t keel_rt_crypto_hmac_sha256(const uint8_t* key, size_t key_len,
+    const uint8_t* msg, size_t msg_len, uint8_t output[32]) {
+    if (!output || (!key && key_len > 0) || (!msg && msg_len > 0) || key_len > INT_MAX) {
+        return KEEL_PROVIDER_INVALID;
+    }
+    const uint8_t empty = 0;
+    unsigned int written = 0;
+    if (HMAC(EVP_sha256(), key ? key : &empty, (int)key_len,
+             msg ? msg : &empty, msg_len, output, &written) != NULL &&
+        written == 32) {
+        return 0;
+    }
+    OPENSSL_cleanse(output, 32);
+    return KEEL_PROVIDER_SYSTEM;
+}
+
+int32_t keel_rt_crypto_constant_time_eq(const uint8_t* a, const uint8_t* b, size_t len) {
+    if ((!a || !b) && len > 0) return KEEL_PROVIDER_INVALID;
+    if (len == 0) return 1;
+    return CRYPTO_memcmp(a, b, len) == 0 ? 1 : 0;
+}
+
+int32_t keel_rt_crypto_ed25519_public(const uint8_t seed[32], uint8_t public_key[32]) {
+    if (!seed || !public_key) return KEEL_PROVIDER_INVALID;
+    uint8_t local_seed[32];
+    memcpy(local_seed, seed, sizeof(local_seed));
+    EVP_PKEY* pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, local_seed, sizeof(local_seed));
+    OPENSSL_cleanse(local_seed, sizeof(local_seed));
+    if (!pkey) {
+        OPENSSL_cleanse(public_key, 32);
+        return KEEL_PROVIDER_SYSTEM;
+    }
+    size_t pk_len = 32;
+    int32_t status = (EVP_PKEY_get_raw_public_key(pkey, public_key, &pk_len) == 1 && pk_len == 32)
+        ? 0 : KEEL_PROVIDER_SYSTEM;
+    EVP_PKEY_free(pkey);
+    if (status != 0) OPENSSL_cleanse(public_key, 32);
+    return status;
+}
+
+int32_t keel_rt_crypto_ed25519_sign(const uint8_t seed[32],
+    const uint8_t* msg, size_t msg_len, uint8_t signature[64]) {
+    if (!seed || !signature || (!msg && msg_len > 0)) return KEEL_PROVIDER_INVALID;
+    uint8_t local_seed[32];
+    memcpy(local_seed, seed, sizeof(local_seed));
+    EVP_PKEY* pkey = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, NULL, local_seed, sizeof(local_seed));
+    OPENSSL_cleanse(local_seed, sizeof(local_seed));
+    if (!pkey) {
+        OPENSSL_cleanse(signature, 64);
+        return KEEL_PROVIDER_SYSTEM;
+    }
+    EVP_MD_CTX* mctx = EVP_MD_CTX_new();
+    int32_t status = KEEL_PROVIDER_SYSTEM;
+    if (mctx) {
+        const uint8_t empty = 0;
+        size_t sig_len = 64;
+        if (EVP_DigestSignInit(mctx, NULL, NULL, NULL, pkey) == 1 &&
+            EVP_DigestSign(mctx, signature, &sig_len, msg ? msg : &empty, msg_len) == 1 &&
+            sig_len == 64) {
+            status = 0;
+        }
+        EVP_MD_CTX_free(mctx);
+    }
+    EVP_PKEY_free(pkey);
+    if (status != 0) OPENSSL_cleanse(signature, 64);
+    return status;
+}
+
+/* Reject non-canonical y >= 2^255-19, negative zero, and all 8 small-order points
+ * (order 1, 2, 4, 8) for strict RFC 8032 / cofactor-safe verification across
+ * OpenSSL 3, OpenSSL 4, and AWS-LC. */
+static bool ed25519_point_strict_ok(const uint8_t pt[32]) {
+    uint8_t y[32];
+    memcpy(y, pt, 32);
+    y[31] &= 0x7f;
+
+    /* Check canonical y < p = 2^255 - 19 (LE: ed ff .. ff 7f). */
+    if (y[31] == 0x7f) {
+        bool all_ff = true;
+        for (size_t i = 1; i < 31; ++i) {
+            if (y[i] != 0xff) {
+                all_ff = false;
+                break;
+            }
+        }
+        if (all_ff && y[0] >= 0xed) return false;
+    }
+
+    /* Small-order y-coordinates (ignoring sign bit also rejects negative-zero encodings
+     * for (0, 1) and (0, p - 1)). */
+    static const uint8_t small_order_y[5][32] = {
+        /* y = 1: identity (0, 1) and negative zero */
+        { 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+        /* y = p - 1: order-2 (0, -1) and negative zero */
+        { 0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+          0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f },
+        /* y = 0: order-4 (+-sqrt(-1), 0) */
+        { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 },
+        /* Order-8 torsion points (pair 1) */
+        { 0xc7, 0x17, 0x6a, 0x70, 0x3d, 0x4d, 0xd8, 0x4f,
+          0xba, 0x3c, 0x0b, 0x76, 0x0d, 0x10, 0x67, 0x0f,
+          0x2a, 0x20, 0x53, 0xfa, 0x2c, 0x39, 0xcc, 0xc6,
+          0x4e, 0xc7, 0xfd, 0x77, 0x92, 0xac, 0x03, 0x7a },
+        /* Order-8 torsion points (pair 2) */
+        { 0x26, 0xe8, 0x95, 0x8f, 0xc2, 0xb2, 0x27, 0xb0,
+          0x45, 0xc3, 0xf4, 0x89, 0xf2, 0xef, 0x98, 0xf0,
+          0xd5, 0xdf, 0xac, 0x05, 0xd3, 0xc6, 0x33, 0x39,
+          0xb1, 0x38, 0x02, 0x88, 0x6d, 0x53, 0xfc, 0x05 },
+    };
+    for (size_t i = 0; i < 5; ++i) {
+        if (CRYPTO_memcmp(y, small_order_y[i], 32) == 0) return false;
+    }
+    return true;
+}
+
+static bool ed25519_scalar_canonical(const uint8_t s[32]) {
+    /* L = 2^252 + 27742317777372353535851937790883648493 (little-endian). */
+    static const uint8_t order[32] = {
+        0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58,
+        0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+    };
+    for (size_t i = 32; i-- > 0;) {
+        if (s[i] < order[i]) return true;
+        if (s[i] > order[i]) return false;
+    }
+    return false; /* s == L */
+}
+
+int32_t keel_rt_crypto_ed25519_verify(const uint8_t public_key[32],
+    const uint8_t* msg, size_t msg_len, const uint8_t signature[64]) {
+    if (!public_key || !signature || (!msg && msg_len > 0)) return KEEL_PROVIDER_INVALID;
+    if (!ed25519_scalar_canonical(signature + 32) ||
+        !ed25519_point_strict_ok(public_key) ||
+        !ed25519_point_strict_ok(signature)) {
+        return KEEL_PROVIDER_AUTH;
+    }
+    EVP_PKEY* pkey = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, NULL, public_key, 32);
+    if (!pkey) return KEEL_PROVIDER_AUTH;
+    EVP_MD_CTX* mctx = EVP_MD_CTX_new();
+    int32_t status = KEEL_PROVIDER_AUTH;
+    if (mctx) {
+        const uint8_t empty = 0;
+        if (EVP_DigestVerifyInit(mctx, NULL, NULL, NULL, pkey) == 1 &&
+            EVP_DigestVerify(mctx, signature, 64, msg ? msg : &empty, msg_len) == 1) {
+            status = 0;
+        }
+        EVP_MD_CTX_free(mctx);
+    }
+    EVP_PKEY_free(pkey);
+    return status;
+}
+#endif

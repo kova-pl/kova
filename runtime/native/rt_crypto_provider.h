@@ -45,6 +45,22 @@ int32_t keel_rt_crypto_p256_sign(const uint8_t private_key[32],
 int32_t keel_rt_crypto_p256_verify(const uint8_t public_key[65],
     const uint8_t digest[32], const uint8_t signature[64]);
 
+/* Frozen backend-agnostic native crypto provider ABI (M27-A).
+ * Returns 0 on success (or 1/0 for predicate ops) and KEEL_PROVIDER_UNAVAILABLE
+ * when no static native crypto backend is linked. */
+int32_t keel_rt_crypto_sha256(const uint8_t* input, size_t len, uint8_t output[32]);
+int32_t keel_rt_crypto_hmac_sha256(const uint8_t* key, size_t key_len,
+    const uint8_t* msg, size_t msg_len, uint8_t output[32]);
+int32_t keel_rt_crypto_ed25519_public(const uint8_t seed[32], uint8_t public_key[32]);
+int32_t keel_rt_crypto_ed25519_sign(const uint8_t seed[32],
+    const uint8_t* msg, size_t msg_len, uint8_t signature[64]);
+int32_t keel_rt_crypto_ed25519_verify(const uint8_t public_key[32],
+    const uint8_t* msg, size_t msg_len, const uint8_t signature[64]);
+/* Returns 1 if equal, 0 if unequal, or < 0 (KEEL_PROVIDER_INVALID / UNAVAILABLE). */
+int32_t keel_rt_crypto_constant_time_eq(const uint8_t* a, const uint8_t* b, size_t len);
+/* Returns 1 when a native crypto provider backend is active, 0 for fallback. */
+int32_t keel_rt_crypto_provider_active(void);
+
 /* Existing OS entropy source, independent of the static libcrypto backend. */
 int32_t keel_crypto_random_bytes(uint8_t* output, size_t len);
 

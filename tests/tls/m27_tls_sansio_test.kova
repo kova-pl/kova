@@ -1,0 +1,265 @@
+//! M27-A Sans-IO TLS 1.3 verification (ZERO sockets, pure in-memory byte buffers):
+//! - Full TLS 1.3 Client <-> Server handshake via `feed_ciphertext` / `drain_ciphertext`
+//! - Certificate chain + SNI hostname verification (valid accepted, wrong SNI rejected)
+//! - ALPN negotiation (`h2`)
+//! - Bidirectional encrypted application data (including multi-record 20 KB payload)
+//! - Clean TLS `close_notify` shutdown
+//! - Automatic `Drop` with 0 leaks under `--sanitize=mem`
+
+import std.bytes.{Bytes}
+import std.tls.sansio.{
+    HandshakeStep,
+    PlaintextRead,
+    PlaintextWrite,
+    SansIoTlsClientConfig,
+    SansIoTlsErr,
+    SansIoTlsServerConfig,
+    SansIoTlsSession,
+    SansIoTlsVersion,
+    ShutdownStep,
+    backend_available,
+    backend_name,
+    encode_alpn_list,
+}
+
+fn test_ca_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBfTCCASKgAwIBAgIUJyNkvVgW76sAOr0GKYRLYWHbH/AwCgYIKoZIzj0EAwIw\n" +
+        "GzEZMBcGA1UEAwwQS2VlbCBNMjcgVGVzdCBDQTAgFw0yNjEyMTgwMTM1MzZaGA8y\n" +
+        "MTI2MTEyNDAxMzUzNlowGzEZMBcGA1UEAwwQS2VlbCBNMjcgVGVzdCBDQTBZMBMG\n" +
+        "ByqGSM49AgEGCCqGSM49AwEHA0IABASkbNeJX0gaZDsWMZpQu3cRBbQWKRY7BpA6\n" +
+        "TEt3nP10s5Nmd/h54I6BJm5UM6hXLN/m0AtXbqJEMeNm730QpJGjQjBAMB0GA1Ud\n" +
+        "DgQWBBRtOwEylR6Gh8yiVAd5Srt0tzIpAzAPBgNVHRMBAf8EBTADAQH/MA4GA1Ud\n" +
+        "DwEB/wQEAwIBBjAKBggqhkjOPQQDAgNJADBGAiEAkjd80FvEPcAyfabJ/CXX2+Ka\n" +
+        "/qYGjnqPGX7tIoBCVpICIQCKVbos0/Z2cG5uJtpl3qHazDh49toV+l5FrEwBYpOH\n" +
+        "yg==\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn test_server_cert_pem() -> String {
+    return "-----BEGIN CERTIFICATE-----\n" +
+        "MIIBkDCCATagAwIBAgIUDV58U5G+5ihFuF4fL9Y+MKutAO0wCgYIKoZIzj0EAwIw\n" +
+        "GzEZMBcGA1UEAwwQS2VlbCBNMjcgVGVzdCBDQTAgFw0yNjEyMTgwMTM1MzZaGA8y\n" +
+        "MTI2MTEyNDAxMzUzNlowFjEUMBIGA1UEAwwLc2Fuc2lvLnRlc3QwWTATBgcqhkjO\n" +
+        "PQIBBggqhkjOPQMBBwNCAAS7Awo4BOfmczxijxKKeDyVsViZJkTun87WZwH7sge6\n" +
+        "P7CBQJ386AXaHkaCaji0iOaqDM3Yp82Kf/anqiF0zLzio1swWTAJBgNVHRMEAjAA\n" +
+        "MA4GA1UdDwEB/wQEAwIHgDATBgNVHSUEDDAKBggrBgEFBQcDATAnBgNVHREEIDAe\n" +
+        "ggtzYW5zaW8udGVzdIIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0gAMEUC\n" +
+        "IBNDO5ZcB4jeY6TGeOUdo0kiRB3ttx3f/e7cDDiwqMUCAiEAjD9eilIcVR37nUC/\n" +
+        "uFRr4qpXemcYgxM1uTQs5bXtswE=\n" +
+        "-----END CERTIFICATE-----\n"
+}
+
+fn test_server_key_pem() -> String {
+    return "-----BEGIN EC PRIVATE KEY-----\n" +
+        "MHcCAQEEIMnc+R2EmmkS2U2x8NxLlYmftlAKoNz1BC2iLl6ycqWuoAoGCCqGSM49\n" +
+        "AwEHoUQDQgAEuwMKOATn5nM8Yo8Sing8lbFYmSZE7p/O1mcB+7IHuj+wgUCd/OgF\n" +
+        "2h5Ggmo4tIjmqgzN2KfNin/2p6ohdMy84g==\n" +
+        "-----END EC PRIVATE KEY-----\n"
+}
+
+fn pump_bytes(mut from: SansIoTlsSession, mut to: SansIoTlsSession) -> Result[i64, SansIoTlsErr] {
+    let wire = from.drain_ciphertext()?
+    defer wire.drop()
+    if wire.is_empty() { return Ok(0) }
+    return to.feed_ciphertext(wire.as_slice())
+}
+
+fn drive_handshake(mut client: SansIoTlsSession, mut server: SansIoTlsSession) -> Result[void, SansIoTlsErr] {
+    let mut rounds = 0
+    while rounds < 32 {
+        if !client.is_handshake_complete() {
+            let _ = client.step_handshake()?
+        }
+        let _ = pump_bytes(mut client, mut server)?
+        if !server.is_handshake_complete() {
+            let _ = server.step_handshake()?
+        }
+        let _ = pump_bytes(mut server, mut client)?
+        if client.is_handshake_complete() && server.is_handshake_complete() {
+            return Ok(void)
+        }
+        rounds += 1
+    }
+    return Err(SansIoTlsErr.HandshakeFailed)
+}
+
+fn read_exact_plaintext(mut sender: SansIoTlsSession, mut receiver: SansIoTlsSession,
+                        expected_len: i64) -> Result[Bytes, SansIoTlsErr] {
+    let mut acc = Bytes.try_with_capacity(expected_len) catch { return Err(SansIoTlsErr.OutOfMemory) }
+    let mut iters = 0
+    while acc.len() < expected_len && iters < 64 {
+        let _ = pump_bytes(mut sender, mut receiver)?
+        match receiver.read_plaintext(expected_len - acc.len())? {
+            PlaintextRead.Data(move chunk) => {
+                defer chunk.drop()
+                acc.append_bytes(chunk.as_slice()) catch {
+                    acc.drop()
+                    return Err(SansIoTlsErr.OutOfMemory)
+                }
+            },
+            PlaintextRead.WantRead => {},
+            PlaintextRead.WantWrite => {
+                let _ = pump_bytes(mut receiver, mut sender)?
+            },
+            PlaintextRead.Eof => {
+                acc.drop()
+                return Err(SansIoTlsErr.ProtocolError)
+            },
+        }
+        iters += 1
+    }
+    if acc.len() != expected_len {
+        acc.drop()
+        return Err(SansIoTlsErr.ProtocolError)
+    }
+    return Ok(acc)
+}
+
+fn test_tls13_full_flow() -> i64 {
+    if !backend_available() { return 1 }
+    let bname = backend_name()
+    if bname != "openssl3" && bname != "aws-lc" && bname != "rustls" { return 2 }
+
+    let ca_pem = test_ca_pem()
+    let srv_cert = test_server_cert_pem()
+    let srv_key = test_server_key_pem()
+
+    // Server prefers h2 over http/1.1; client offers http/1.1 and h2 -> must negotiate h2.
+    let srv_protos: [2]String = ["h2", "http/1.1"]
+    let cli_protos: [2]String = ["http/1.1", "h2"]
+    let srv_alpn = encode_alpn_list(srv_protos[0..2]) catch { return 3 }
+    defer srv_alpn.drop()
+    let cli_alpn = encode_alpn_list(cli_protos[0..2]) catch { return 4 }
+    defer cli_alpn.drop()
+
+    let server_cfg = SansIoTlsServerConfig.from_pem(
+        srv_cert.as_bytes(), srv_key.as_bytes(),
+        SansIoTlsVersion.Tls13, srv_alpn.as_slice()) catch { return 5 }
+    let client_cfg = SansIoTlsClientConfig.from_pem(
+        ca_pem.as_bytes(),
+        SansIoTlsVersion.Tls13, cli_alpn.as_slice(), true) catch { return 6 }
+
+    let mut server = server_cfg.create_session() catch { return 7 }
+    let mut client = client_cfg.create_session("sansio.test") catch { return 8 }
+
+    // 1. Complete pure in-memory TLS 1.3 handshake
+    drive_handshake(mut client, mut server) catch { return 9 }
+
+    if !client.is_handshake_complete() || !server.is_handshake_complete() { return 10 }
+    if client.protocol_version() != SansIoTlsVersion.Tls13 { return 11 }
+    if server.protocol_version() != SansIoTlsVersion.Tls13 { return 12 }
+
+    let cli_selected = client.selected_alpn() catch { return 13 }
+    let srv_selected = server.selected_alpn() catch { return 14 }
+    if cli_selected != Some("h2") { return 15 }
+    if srv_selected != Some("h2") { return 16 }
+
+    // 2. Client -> Server encrypted message
+    let req_msg = "GET /sansio HTTP/2\r\nHost: sansio.test\r\n\r\n"
+    match client.write_plaintext(req_msg.as_bytes()) {
+        Ok(PlaintextWrite.Written(n)) => {
+            if n != req_msg.len() { return 17 }
+        },
+        _ => { return 18 },
+    }
+    let srv_got = read_exact_plaintext(mut client, mut server, req_msg.len()) catch { return 19 }
+    defer srv_got.drop()
+    let srv_got_str = srv_got.to_str() catch { return 20 }
+    if srv_got_str != req_msg { return 21 }
+
+    // 3. Server -> Client encrypted message (also drains TLS 1.3 NewSessionTicket)
+    let resp_msg = "HTTP/2 200 OK — encrypted purely in-memory via BIO_s_mem"
+    match server.write_plaintext(resp_msg.as_bytes()) {
+        Ok(PlaintextWrite.Written(n)) => {
+            if n != resp_msg.len() { return 22 }
+        },
+        _ => { return 23 },
+    }
+    let cli_got = read_exact_plaintext(mut server, mut client, resp_msg.len()) catch { return 24 }
+    defer cli_got.drop()
+    let cli_got_str = cli_got.to_str() catch { return 25 }
+    if cli_got_str != resp_msg { return 26 }
+
+    // 4. Multi-record bidirectional payload (20 KB > 16 KB TLS record max)
+    let big_len: i64 = 20480
+    let mut big_buf = Bytes.try_with_capacity(big_len) catch { return 27 }
+    defer big_buf.drop()
+    let mut i: i64 = 0
+    while i < big_len {
+        big_buf.push_byte(builtin.truncate[u8]((i * 31 + 7) & 255)) catch { return 28 }
+        i += 1
+    }
+    let mut sent: i64 = 0
+    while sent < big_len {
+        let slice = big_buf.as_slice()
+        match client.write_plaintext(slice[sent..big_len]) {
+            Ok(PlaintextWrite.Written(n)) => {
+                if n <= 0 { return 29 }
+                sent += n
+            },
+            _ => { return 30 },
+        }
+        let _ = pump_bytes(mut client, mut server) catch { return 31 }
+    }
+    let big_recv = read_exact_plaintext(mut client, mut server, big_len) catch { return 32 }
+    defer big_recv.drop()
+    if !big_recv.eq(big_buf.as_slice()) { return 33 }
+
+    // 5. Clean TLS close_notify shutdown
+    let _ = client.shutdown() catch { return 34 }
+    let _ = pump_bytes(mut client, mut server) catch { return 35 }
+    match server.read_plaintext(64) {
+        Ok(PlaintextRead.Eof) => {},
+        Ok(PlaintextRead.Data(move unexpected)) => { unexpected.drop(); return 36 },
+        _ => { return 37 },
+    }
+    let _ = server.shutdown() catch { return 38 }
+    let _ = pump_bytes(mut server, mut client) catch { return 39 }
+    match client.shutdown() {
+        Ok(ShutdownStep.Complete) => {},
+        _ => { return 40 },
+    }
+    return 0
+}
+
+fn test_wrong_sni_rejected() -> i64 {
+    let ca_pem = test_ca_pem()
+    let srv_cert = test_server_cert_pem()
+    let srv_key = test_server_key_pem()
+    let empty_alpn = Bytes.new()
+    defer empty_alpn.drop()
+
+    let server_cfg = SansIoTlsServerConfig.from_pem(
+        srv_cert.as_bytes(), srv_key.as_bytes(),
+        SansIoTlsVersion.Tls13, empty_alpn.as_slice()) catch { return 1 }
+    let client_cfg = SansIoTlsClientConfig.from_pem(
+        ca_pem.as_bytes(),
+        SansIoTlsVersion.Tls13, empty_alpn.as_slice(), true) catch { return 2 }
+
+    let mut server = server_cfg.create_session() catch { return 3 }
+    let mut client = client_cfg.create_session("wrong-host.invalid") catch { return 4 }
+
+    match drive_handshake(mut client, mut server) {
+        Ok(_) => { return 5 },
+        Err(err) => {
+            if err != SansIoTlsErr.VerificationFailed { return 6 }
+        },
+    }
+    return 0
+}
+
+fn main() -> i64 {
+    let r1 = test_tls13_full_flow()
+    if r1 != 0 {
+        println("FAIL test_tls13_full_flow")
+        return r1
+    }
+    let r2 = test_wrong_sni_rejected()
+    if r2 != 0 {
+        println("FAIL test_wrong_sni_rejected")
+        return 100 + r2
+    }
+    println("M27 Sans-IO TLS 1.3 tests PASSED (backend=" + backend_name() + ", ALPN=h2, 0 sockets)")
+    return 0
+}

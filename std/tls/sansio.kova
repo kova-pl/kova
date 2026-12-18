@@ -1,0 +1,605 @@
+//! Backend-agnostic Sans-IO TLS state machine (Route C / M27-A).
+//!
+//! Pure byte-buffer TLS operations with zero socket or OS I/O coupling.
+//! Backed by the frozen `rt_tls_sansio.h` C ABI (Phase 1: OpenSSL 3 / AWS-LC
+//! via `BIO_s_mem()`; Phase 2: drop-in `rustls-ffi` with zero API changes).
+
+@experimental(reason: "Sans-IO TLS interfaces are under review")
+package std.tls.sansio
+
+import std.bytes.{Bytes}
+import std.internal.opaque.{OpaqueHandle}
+
+extern "C" fn keel_tls_sansio_backend_name() -> String
+extern "C" fn keel_tls_sansio_backend_available() -> i32
+
+extern "C" fn keel_tls_sansio_client_ctx_create_pem(
+    ca_pem: *const u8, ca_pem_len: usize,
+    client_cert_pem: *const u8, client_cert_pem_len: usize,
+    client_key_pem: *const u8, client_key_pem_len: usize,
+    min_version: i32,
+    alpn_wire: *const u8, alpn_wire_len: usize,
+    verify_peer: i32,
+    out_err: *mut i32) -> *mut u8
+
+extern "C" fn keel_tls_sansio_client_ctx_create_files(
+    ca_file: String,
+    client_cert_file: String,
+    client_key_file: String,
+    min_version: i32,
+    alpn_wire: *const u8, alpn_wire_len: usize,
+    verify_peer: i32,
+    out_err: *mut i32) -> *mut u8
+
+extern "C" fn keel_tls_sansio_server_ctx_create_pem(
+    cert_chain_pem: *const u8, cert_chain_pem_len: usize,
+    key_pem: *const u8, key_pem_len: usize,
+    client_ca_pem: *const u8, client_ca_pem_len: usize,
+    min_version: i32,
+    alpn_wire: *const u8, alpn_wire_len: usize,
+    verify_peer: i32,
+    out_err: *mut i32) -> *mut u8
+
+extern "C" fn keel_tls_sansio_server_ctx_create_files(
+    cert_file: String,
+    key_file: String,
+    client_ca_file: String,
+    min_version: i32,
+    alpn_wire: *const u8, alpn_wire_len: usize,
+    verify_peer: i32,
+    out_err: *mut i32) -> *mut u8
+
+@no_suspend
+extern "C" fn keel_tls_sansio_ctx_destroy(ctx: *mut u8) -> void
+
+extern "C" fn keel_tls_sansio_session_create(
+    ctx: *mut u8,
+    sni_hostname: *const u8, sni_len: usize,
+    out_err: *mut i32) -> *mut u8
+
+@no_suspend
+extern "C" fn keel_tls_sansio_session_destroy(session: *mut u8) -> void
+extern "C" fn keel_tls_sansio_feed_ciphertext(session: *mut u8, data: *const u8, len: usize) -> i64
+extern "C" fn keel_tls_sansio_drain_ciphertext(session: *mut u8, out: *mut u8, cap: usize) -> i64
+extern "C" fn keel_tls_sansio_step_handshake(session: *mut u8) -> i32
+extern "C" fn keel_tls_sansio_read_plaintext(session: *mut u8, out: *mut u8, cap: usize, out_status: *mut i32) -> i64
+extern "C" fn keel_tls_sansio_write_plaintext(session: *mut u8, data: *const u8, len: usize, out_status: *mut i32) -> i64
+extern "C" fn keel_tls_sansio_shutdown(session: *mut u8) -> i32
+extern "C" fn keel_tls_sansio_is_handshake_complete(session: *mut u8) -> i32
+extern "C" fn keel_tls_sansio_protocol_version(session: *mut u8) -> i32
+extern "C" fn keel_tls_sansio_selected_alpn(session: *mut u8, out: *mut u8, cap: usize) -> i64
+
+pub enum SansIoTlsVersion {
+    Unknown,
+    Tls12,
+    Tls13,
+}
+
+pub enum SansIoTlsErr {
+    BackendUnavailable,
+    InvalidArgument,
+    BadConfig,
+    VerificationFailed,
+    HandshakeFailed,
+    ProtocolError,
+    OutOfMemory,
+    InvalidState,
+}
+
+pub enum HandshakeStep {
+    Complete,
+    WantRead,
+    WantWrite,
+}
+
+pub enum PlaintextRead {
+    Data(Bytes),
+    WantRead,
+    WantWrite,
+    Eof,
+}
+
+pub enum PlaintextWrite {
+    Written(i64),
+    WantRead,
+    WantWrite,
+}
+
+pub enum ShutdownStep {
+    Complete,
+    WantRead,
+    WantWrite,
+}
+
+fn version_to_abi(v: SansIoTlsVersion) -> i32 {
+    return match v {
+        SansIoTlsVersion.Tls12 => 771,
+        SansIoTlsVersion.Tls13 => 772,
+        SansIoTlsVersion.Unknown => 0,
+    }
+}
+
+fn version_from_abi(code: i32) -> SansIoTlsVersion {
+    return match code {
+        771 => SansIoTlsVersion.Tls12,
+        772 => SansIoTlsVersion.Tls13,
+        _ => SansIoTlsVersion.Unknown,
+    }
+}
+
+fn status_to_err(code: i32) -> SansIoTlsErr {
+    return match code {
+        -1 => SansIoTlsErr.BackendUnavailable,
+        -2 => SansIoTlsErr.InvalidArgument,
+        -3 => SansIoTlsErr.BadConfig,
+        -4 => SansIoTlsErr.VerificationFailed,
+        -5 => SansIoTlsErr.HandshakeFailed,
+        -6 => SansIoTlsErr.ProtocolError,
+        -7 => SansIoTlsErr.OutOfMemory,
+        _ => SansIoTlsErr.InvalidState,
+    }
+}
+
+fn status64_to_err(code: i64) -> SansIoTlsErr {
+    return status_to_err(builtin.truncate[i32](code))
+}
+
+fn null_const_u8() -> *const u8 {
+    return unsafe(mem) { ptr.from_addr[*const u8](0) }
+}
+
+fn null_mut_u8() -> *mut u8 {
+    return unsafe(mem) { ptr.from_addr[*mut u8](0) }
+}
+
+fn slice_ptr_or_null(data: []u8) -> *const u8 {
+    if data.len() == 0 { return null_const_u8() }
+    return data.as_ptr()
+}
+
+fn alloc_i32_slot() -> Result[Bytes, SansIoTlsErr] {
+    let mut slot = Bytes.try_with_capacity(4) catch { return Err(SansIoTlsErr.OutOfMemory) }
+    slot.push_byte(0) catch { slot.drop(); return Err(SansIoTlsErr.OutOfMemory) }
+    slot.push_byte(0) catch { slot.drop(); return Err(SansIoTlsErr.OutOfMemory) }
+    slot.push_byte(0) catch { slot.drop(); return Err(SansIoTlsErr.OutOfMemory) }
+    slot.push_byte(0) catch { slot.drop(); return Err(SansIoTlsErr.OutOfMemory) }
+    return Ok(slot)
+}
+
+fn slot_as_mut_i32(mut slot: Bytes) -> *mut i32 {
+    let addr = builtin.addr(slot.as_mut_ptr())
+    return unsafe(mem) { ptr.from_addr[*mut i32](addr) }
+}
+
+fn read_i32_slot(p: *mut i32) -> i32 {
+    return unsafe(mem) { *p }
+}
+
+fn ptr_to_handle_word(p: *mut u8) -> i64 {
+    return builtin.lossy_to[i64](builtin.addr(p))
+}
+
+@no_suspend
+fn handle_word_to_ptr(word: i64) -> *mut u8 {
+    return unsafe(mem) { ptr.from_addr[*mut u8](builtin.lossy_to[usize](word)) }
+}
+
+/// Returns `"aws-lc"`, `"openssl3"`, `"rustls"`, or `"none"`.
+pub fn backend_name() -> String {
+    return unsafe(ffi) { keel_tls_sansio_backend_name() } + ""
+}
+
+/// Returns true if a Sans-IO TLS backend is available in this runtime.
+pub fn backend_available() -> bool {
+    return unsafe(ffi) { keel_tls_sansio_backend_available() } != 0
+}
+
+/// Encodes a slice of ALPN protocol identifiers into RFC 7301 wire format.
+pub fn encode_alpn_list(protocols: []String) -> Result[Bytes, SansIoTlsErr] {
+    let mut total: i64 = 0
+    let mut i: i64 = 0
+    while i < protocols.len() {
+        let p = protocols[i]
+        let plen = p.len()
+        if plen <= 0 || plen > 255 { return Err(SansIoTlsErr.InvalidArgument) }
+        total += 1 + plen
+        i += 1
+    }
+    let mut wire = Bytes.try_with_capacity(total) catch { return Err(SansIoTlsErr.OutOfMemory) }
+    let mut j: i64 = 0
+    while j < protocols.len() {
+        let proto = protocols[j]
+        let bytes = proto.as_bytes()
+        wire.push_byte(builtin.truncate[u8](bytes.len())) catch {
+            wire.drop()
+            return Err(SansIoTlsErr.OutOfMemory)
+        }
+        wire.append_bytes(bytes) catch {
+            wire.drop()
+            return Err(SansIoTlsErr.OutOfMemory)
+        }
+        j += 1
+    }
+    return Ok(wire)
+}
+
+struct SansIoClientCtxTag {}
+struct SansIoServerCtxTag {}
+struct SansIoSessionTag {}
+
+/// Immutable client TLS configuration with automatic `Drop` cleanup.
+@unique
+pub struct SansIoTlsClientConfig {
+    handle: OpaqueHandle[SansIoClientCtxTag],
+}
+
+impl SansIoTlsClientConfig {
+    /// Creates a client config using system trust roots with peer verification ON.
+    pub fn new_default(min_version: SansIoTlsVersion) -> Result[SansIoTlsClientConfig, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let err_ptr = slot_as_mut_i32(mut slot)
+        let raw = unsafe(ffi) {
+            keel_tls_sansio_client_ctx_create_pem(
+                null_const_u8(), 0,
+                null_const_u8(), 0,
+                null_const_u8(), 0,
+                version_to_abi(min_version),
+                null_const_u8(), 0,
+                1,
+                err_ptr)
+        }
+        let word = ptr_to_handle_word(raw)
+        if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
+        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word) })
+    }
+
+    /// Creates a client config from in-memory PEM CA bundle (empty uses system roots).
+    pub fn from_pem(ca_pem: []u8, min_version: SansIoTlsVersion, alpn_wire: []u8,
+                    verify_peer: bool) -> Result[SansIoTlsClientConfig, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let err_ptr = slot_as_mut_i32(mut slot)
+        let verify_flag: i32 = if verify_peer { 1 } else { 0 }
+        let raw = unsafe(ffi) {
+            keel_tls_sansio_client_ctx_create_pem(
+                slice_ptr_or_null(ca_pem), builtin.lossy_to[usize](ca_pem.len()),
+                null_const_u8(), 0,
+                null_const_u8(), 0,
+                version_to_abi(min_version),
+                slice_ptr_or_null(alpn_wire), builtin.lossy_to[usize](alpn_wire.len()),
+                verify_flag,
+                err_ptr)
+        }
+        let word = ptr_to_handle_word(raw)
+        if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
+        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word) })
+    }
+
+    /// Creates an mTLS client config from in-memory PEM buffers.
+    pub fn from_pem_with_client_auth(ca_pem: []u8, client_cert_pem: []u8, client_key_pem: []u8,
+                                     min_version: SansIoTlsVersion, alpn_wire: []u8,
+                                     verify_peer: bool) -> Result[SansIoTlsClientConfig, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let err_ptr = slot_as_mut_i32(mut slot)
+        let verify_flag: i32 = if verify_peer { 1 } else { 0 }
+        let raw = unsafe(ffi) {
+            keel_tls_sansio_client_ctx_create_pem(
+                slice_ptr_or_null(ca_pem), builtin.lossy_to[usize](ca_pem.len()),
+                slice_ptr_or_null(client_cert_pem), builtin.lossy_to[usize](client_cert_pem.len()),
+                slice_ptr_or_null(client_key_pem), builtin.lossy_to[usize](client_key_pem.len()),
+                version_to_abi(min_version),
+                slice_ptr_or_null(alpn_wire), builtin.lossy_to[usize](alpn_wire.len()),
+                verify_flag,
+                err_ptr)
+        }
+        let word = ptr_to_handle_word(raw)
+        if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
+        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word) })
+    }
+
+    /// Creates a client config from PEM file paths (pass `""` to omit optional files).
+    pub fn from_files(ca_file: String, client_cert_file: String, client_key_file: String,
+                      min_version: SansIoTlsVersion, alpn_wire: []u8,
+                      verify_peer: bool) -> Result[SansIoTlsClientConfig, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let err_ptr = slot_as_mut_i32(mut slot)
+        let verify_flag: i32 = if verify_peer { 1 } else { 0 }
+        let raw = unsafe(ffi) {
+            keel_tls_sansio_client_ctx_create_files(
+                ca_file, client_cert_file, client_key_file,
+                version_to_abi(min_version),
+                slice_ptr_or_null(alpn_wire), builtin.lossy_to[usize](alpn_wire.len()),
+                verify_flag,
+                err_ptr)
+        }
+        let word = ptr_to_handle_word(raw)
+        if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
+        return Ok(SansIoTlsClientConfig { handle: OpaqueHandle[SansIoClientCtxTag].from_raw(word) })
+    }
+
+    /// Creates a new client Sans-IO session with the given SNI hostname.
+    pub fn create_session(self, sni_hostname: String) -> Result[SansIoTlsSession, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let err_ptr = slot_as_mut_i32(mut slot)
+        let sni_bytes = sni_hostname.as_bytes()
+        let ctx_ptr = handle_word_to_ptr(self.handle.raw())
+        let raw = unsafe(ffi) {
+            keel_tls_sansio_session_create(
+                ctx_ptr,
+                slice_ptr_or_null(sni_bytes), builtin.lossy_to[usize](sni_bytes.len()),
+                err_ptr)
+        }
+        let word = ptr_to_handle_word(raw)
+        if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
+        return Ok(SansIoTlsSession { handle: OpaqueHandle[SansIoSessionTag].from_raw(word) })
+    }
+}
+
+impl Drop for SansIoTlsClientConfig {
+    fn drop(move self) -> void {
+        let word = self.handle.raw()
+        if word != 0 {
+            let p = handle_word_to_ptr(word)
+            unsafe(ffi) { keel_tls_sansio_ctx_destroy(p) }
+        }
+    }
+}
+
+/// Immutable server TLS configuration with automatic `Drop` cleanup.
+@unique
+pub struct SansIoTlsServerConfig {
+    handle: OpaqueHandle[SansIoServerCtxTag],
+}
+
+impl SansIoTlsServerConfig {
+    /// Creates a server config from in-memory PEM certificate chain and private key.
+    pub fn from_pem(cert_chain_pem: []u8, key_pem: []u8,
+                    min_version: SansIoTlsVersion, alpn_wire: []u8) -> Result[SansIoTlsServerConfig, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let err_ptr = slot_as_mut_i32(mut slot)
+        let raw = unsafe(ffi) {
+            keel_tls_sansio_server_ctx_create_pem(
+                slice_ptr_or_null(cert_chain_pem), builtin.lossy_to[usize](cert_chain_pem.len()),
+                slice_ptr_or_null(key_pem), builtin.lossy_to[usize](key_pem.len()),
+                null_const_u8(), 0,
+                version_to_abi(min_version),
+                slice_ptr_or_null(alpn_wire), builtin.lossy_to[usize](alpn_wire.len()),
+                0,
+                err_ptr)
+        }
+        let word = ptr_to_handle_word(raw)
+        if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
+        return Ok(SansIoTlsServerConfig { handle: OpaqueHandle[SansIoServerCtxTag].from_raw(word) })
+    }
+
+    /// Creates an mTLS server config that requires and verifies client certificates.
+    pub fn from_pem_mtls(cert_chain_pem: []u8, key_pem: []u8, client_ca_pem: []u8,
+                         min_version: SansIoTlsVersion, alpn_wire: []u8) -> Result[SansIoTlsServerConfig, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let err_ptr = slot_as_mut_i32(mut slot)
+        let raw = unsafe(ffi) {
+            keel_tls_sansio_server_ctx_create_pem(
+                slice_ptr_or_null(cert_chain_pem), builtin.lossy_to[usize](cert_chain_pem.len()),
+                slice_ptr_or_null(key_pem), builtin.lossy_to[usize](key_pem.len()),
+                slice_ptr_or_null(client_ca_pem), builtin.lossy_to[usize](client_ca_pem.len()),
+                version_to_abi(min_version),
+                slice_ptr_or_null(alpn_wire), builtin.lossy_to[usize](alpn_wire.len()),
+                1,
+                err_ptr)
+        }
+        let word = ptr_to_handle_word(raw)
+        if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
+        return Ok(SansIoTlsServerConfig { handle: OpaqueHandle[SansIoServerCtxTag].from_raw(word) })
+    }
+
+    /// Creates a server config from PEM file paths.
+    pub fn from_files(cert_file: String, key_file: String, client_ca_file: String,
+                      min_version: SansIoTlsVersion, alpn_wire: []u8,
+                      verify_peer: bool) -> Result[SansIoTlsServerConfig, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let err_ptr = slot_as_mut_i32(mut slot)
+        let verify_flag: i32 = if verify_peer { 1 } else { 0 }
+        let raw = unsafe(ffi) {
+            keel_tls_sansio_server_ctx_create_files(
+                cert_file, key_file, client_ca_file,
+                version_to_abi(min_version),
+                slice_ptr_or_null(alpn_wire), builtin.lossy_to[usize](alpn_wire.len()),
+                verify_flag,
+                err_ptr)
+        }
+        let word = ptr_to_handle_word(raw)
+        if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
+        return Ok(SansIoTlsServerConfig { handle: OpaqueHandle[SansIoServerCtxTag].from_raw(word) })
+    }
+
+    /// Creates a new server Sans-IO session.
+    pub fn create_session(self) -> Result[SansIoTlsSession, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let err_ptr = slot_as_mut_i32(mut slot)
+        let ctx_ptr = handle_word_to_ptr(self.handle.raw())
+        let raw = unsafe(ffi) {
+            keel_tls_sansio_session_create(ctx_ptr, null_const_u8(), 0, err_ptr)
+        }
+        let word = ptr_to_handle_word(raw)
+        if word == 0 { return Err(status_to_err(read_i32_slot(err_ptr))) }
+        return Ok(SansIoTlsSession { handle: OpaqueHandle[SansIoSessionTag].from_raw(word) })
+    }
+}
+
+impl Drop for SansIoTlsServerConfig {
+    fn drop(move self) -> void {
+        let word = self.handle.raw()
+        if word != 0 {
+            let p = handle_word_to_ptr(word)
+            unsafe(ffi) { keel_tls_sansio_ctx_destroy(p) }
+        }
+    }
+}
+
+/// Pure byte-buffer Sans-IO TLS session with automatic `Drop` cleanup.
+@unique
+pub struct SansIoTlsSession {
+    handle: OpaqueHandle[SansIoSessionTag],
+}
+
+impl SansIoTlsSession {
+    /// Feeds encrypted bytes received from the peer into the session.
+    pub fn feed_ciphertext(mut self, data: []u8) -> Result[i64, SansIoTlsErr] {
+        let p = handle_word_to_ptr(self.handle.raw())
+        let n = unsafe(ffi) {
+            keel_tls_sansio_feed_ciphertext(p, slice_ptr_or_null(data), builtin.lossy_to[usize](data.len()))
+        }
+        if n < 0 { return Err(status64_to_err(n)) }
+        return Ok(n)
+    }
+
+    /// Returns the number of outgoing encrypted bytes ready to drain.
+    pub fn pending_ciphertext(self) -> Result[i64, SansIoTlsErr] {
+        let p = handle_word_to_ptr(self.handle.raw())
+        let n = unsafe(ffi) { keel_tls_sansio_drain_ciphertext(p, null_mut_u8(), 0) }
+        if n < 0 { return Err(status64_to_err(n)) }
+        return Ok(n)
+    }
+
+    /// Drains all currently pending outgoing ciphertext into an owned `Bytes`.
+    pub fn drain_ciphertext(mut self) -> Result[Bytes, SansIoTlsErr] {
+        let pending = self.pending_ciphertext()?
+        return self.drain_ciphertext_max(pending)
+    }
+
+    /// Drains up to `max_bytes` of pending outgoing ciphertext.
+    pub fn drain_ciphertext_max(mut self, max_bytes: i64) -> Result[Bytes, SansIoTlsErr] {
+        if max_bytes < 0 { return Err(SansIoTlsErr.InvalidArgument) }
+        let mut out = Bytes.try_with_capacity(max_bytes) catch { return Err(SansIoTlsErr.OutOfMemory) }
+        if max_bytes == 0 { return Ok(out) }
+        let p = handle_word_to_ptr(self.handle.raw())
+        let n = unsafe(ffi) {
+            keel_tls_sansio_drain_ciphertext(p, out.as_mut_ptr(), builtin.lossy_to[usize](max_bytes))
+        }
+        if n < 0 {
+            out.drop()
+            return Err(status64_to_err(n))
+        }
+        out.set_len(n)
+        return Ok(out)
+    }
+
+    /// Advances the TLS handshake state machine.
+    pub fn step_handshake(mut self) -> Result[HandshakeStep, SansIoTlsErr] {
+        let p = handle_word_to_ptr(self.handle.raw())
+        let rc = unsafe(ffi) { keel_tls_sansio_step_handshake(p) }
+        if rc == 0 { return Ok(HandshakeStep.Complete) }
+        if rc == 1 { return Ok(HandshakeStep.WantRead) }
+        if rc == 2 { return Ok(HandshakeStep.WantWrite) }
+        return Err(status_to_err(rc))
+    }
+
+    /// Reads up to `max_bytes` of decrypted application plaintext.
+    pub fn read_plaintext(mut self, max_bytes: i64) -> Result[PlaintextRead, SansIoTlsErr] {
+        if max_bytes < 0 { return Err(SansIoTlsErr.InvalidArgument) }
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let status_ptr = slot_as_mut_i32(mut slot)
+        let mut out = Bytes.try_with_capacity(max_bytes) catch { return Err(SansIoTlsErr.OutOfMemory) }
+        let p = handle_word_to_ptr(self.handle.raw())
+        let out_ptr = if max_bytes == 0 { null_mut_u8() } else { out.as_mut_ptr() }
+        let n = unsafe(ffi) {
+            keel_tls_sansio_read_plaintext(p, out_ptr, builtin.lossy_to[usize](max_bytes), status_ptr)
+        }
+        if n < 0 {
+            out.drop()
+            return Err(status64_to_err(n))
+        }
+        if n > 0 {
+            out.set_len(n)
+            return Ok(PlaintextRead.Data(move out))
+        }
+        let st = read_i32_slot(status_ptr)
+        if st == 0 {
+            out.set_len(0)
+            return Ok(PlaintextRead.Data(move out))
+        }
+        out.drop()
+        if st == 1 { return Ok(PlaintextRead.WantRead) }
+        if st == 2 { return Ok(PlaintextRead.WantWrite) }
+        if st == 3 { return Ok(PlaintextRead.Eof) }
+        return Err(status_to_err(st))
+    }
+
+    /// Encrypts application plaintext into outgoing ciphertext (call `drain_ciphertext` next).
+    pub fn write_plaintext(mut self, data: []u8) -> Result[PlaintextWrite, SansIoTlsErr] {
+        let mut slot = alloc_i32_slot()?
+        defer slot.drop()
+        let status_ptr = slot_as_mut_i32(mut slot)
+        let p = handle_word_to_ptr(self.handle.raw())
+        let n = unsafe(ffi) {
+            keel_tls_sansio_write_plaintext(p, slice_ptr_or_null(data),
+                builtin.lossy_to[usize](data.len()), status_ptr)
+        }
+        if n < 0 { return Err(status64_to_err(n)) }
+        if n > 0 { return Ok(PlaintextWrite.Written(n)) }
+        let st = read_i32_slot(status_ptr)
+        if st == 0 { return Ok(PlaintextWrite.Written(0)) }
+        if st == 1 { return Ok(PlaintextWrite.WantRead) }
+        if st == 2 { return Ok(PlaintextWrite.WantWrite) }
+        return Err(status_to_err(st))
+    }
+
+    /// Initiates or advances clean TLS `close_notify` shutdown.
+    pub fn shutdown(mut self) -> Result[ShutdownStep, SansIoTlsErr] {
+        let p = handle_word_to_ptr(self.handle.raw())
+        let rc = unsafe(ffi) { keel_tls_sansio_shutdown(p) }
+        if rc == 0 { return Ok(ShutdownStep.Complete) }
+        if rc == 1 { return Ok(ShutdownStep.WantRead) }
+        if rc == 2 { return Ok(ShutdownStep.WantWrite) }
+        return Err(status_to_err(rc))
+    }
+
+    /// Returns true once the TLS handshake has completed.
+    pub fn is_handshake_complete(self) -> bool {
+        let p = handle_word_to_ptr(self.handle.raw())
+        return unsafe(ffi) { keel_tls_sansio_is_handshake_complete(p) } == 1
+    }
+
+    /// Returns the negotiated TLS protocol version.
+    pub fn protocol_version(self) -> SansIoTlsVersion {
+        let p = handle_word_to_ptr(self.handle.raw())
+        let ver = unsafe(ffi) { keel_tls_sansio_protocol_version(p) }
+        return version_from_abi(ver)
+    }
+
+    /// Returns the negotiated ALPN protocol string, or `None` if none was selected.
+    pub fn selected_alpn(self) -> Result[Option[String], SansIoTlsErr] {
+        let p = handle_word_to_ptr(self.handle.raw())
+        let len = unsafe(ffi) { keel_tls_sansio_selected_alpn(p, null_mut_u8(), 0) }
+        if len < 0 { return Err(status64_to_err(len)) }
+        if len == 0 { return Ok(None) }
+        let mut buf = Bytes.try_with_capacity(len) catch { return Err(SansIoTlsErr.OutOfMemory) }
+        defer buf.drop()
+        let copied = unsafe(ffi) {
+            keel_tls_sansio_selected_alpn(p, buf.as_mut_ptr(), builtin.lossy_to[usize](len))
+        }
+        if copied < 0 { return Err(status64_to_err(copied)) }
+        buf.set_len(copied)
+        let text = buf.to_str() catch { return Err(SansIoTlsErr.ProtocolError) }
+        return Ok(Some(text))
+    }
+}
+
+impl Drop for SansIoTlsSession {
+    fn drop(move self) -> void {
+        let word = self.handle.raw()
+        if word != 0 {
+            let p = handle_word_to_ptr(word)
+            unsafe(ffi) { keel_tls_sansio_session_destroy(p) }
+        }
+    }
+}
