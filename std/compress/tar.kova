@@ -372,6 +372,7 @@ fn tar_parse_pax_records(
     buf: []u8,
     start: i64,
     end: i64,
+    is_global: bool,
 ) -> Result[(Option[(i64, i64)], i64), CompressErr] {
     let mut pos = start
     let mut path_override: Option[(i64, i64)] = None
@@ -420,18 +421,26 @@ fn tar_parse_pax_records(
             // Validate linkpath even though links are rejected so Tar-Slip payloads fail with UnsafePath
             let _validated = validate_safe_archive_path_range(buf, val_start, val_end, false)?
         } else if key_str == "size" {
-            let mut parsed_sz = 0
-            let mut k = val_start
-            while k < val_end {
-                let d = u8_to_i64(buf[k])
-                if d < 48 || d > 57 {
+            if val_start >= val_end {
+                if is_global {
+                    size_override = -1
+                } else {
                     return Err(CompressErr.Malformed)
                 }
-                if parsed_sz > (9223372036854775807 - (d - 48)) / 10 { return Err(CompressErr.QuotaExceeded) }
-                parsed_sz = parsed_sz * 10 + (d - 48)
-                k += 1
+            } else {
+                let mut parsed_sz = 0
+                let mut k = val_start
+                while k < val_end {
+                    let d = u8_to_i64(buf[k])
+                    if d < 48 || d > 57 {
+                        return Err(CompressErr.Malformed)
+                    }
+                    if parsed_sz > (9223372036854775807 - (d - 48)) / 10 { return Err(CompressErr.QuotaExceeded) }
+                    parsed_sz = parsed_sz * 10 + (d - 48)
+                    k += 1
+                }
+                size_override = parsed_sz
             }
-            size_override = parsed_sz
         }
         pos = rec_end
     }
@@ -479,6 +488,9 @@ impl TarReader {
                 if let Some(_) = pax_path_opt {
                     return Err(CompressErr.Malformed)
                 }
+                if pax_size >= 0 {
+                    return Err(CompressErr.Malformed)
+                }
                 // Require at least one more 512-byte zero block and all trailing blocks zero
                 if self.archive.len() - self.pos < 1024 {
                     return Err(CompressErr.Malformed)
@@ -519,8 +531,9 @@ impl TarReader {
                 if eff_size > 65536 {
                     return Err(CompressErr.QuotaExceeded)
                 }
-                let (new_path, new_size) = tar_parse_pax_records(self.archive, data_off, data_off + eff_size)?
-                if typeflag == 120 {
+                let is_global = typeflag == 103
+                let (new_path, new_size) = tar_parse_pax_records(self.archive, data_off, data_off + eff_size, is_global)?
+                if !is_global {
                     if let Some(np) = new_path {
                         pax_path_opt = Some(np)
                     }
@@ -601,6 +614,9 @@ impl TarReader {
             }
         }
         if let Some(_) = pax_path_opt {
+            return Err(CompressErr.Malformed)
+        }
+        if pax_size >= 0 {
             return Err(CompressErr.Malformed)
         }
         self.finished = true
