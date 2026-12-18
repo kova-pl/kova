@@ -1,5 +1,5 @@
 //! Safe, pure YAML 1.2 Core Schema parser, serializer, `x.diag` diagnostics
-//! adapter, and `SerializeShape` / `DeserializeShape` + `x.config` bindings.
+//! adapter, and `SerializeShape` / `DeserializeShape` + `x.config_core` bindings.
 //!
 //! Security invariants:
 //! 1. Arbitrary type constructor tags (`!tag`, `!!python/object`, `!<...>`, `%TAG`)
@@ -12,7 +12,7 @@
 
 package x.yaml
 
-import x.config.{ConfigLayer, ConfigValue, config_encode_wire, load, resolve}
+import x.config_core.{ConfigLayer, ConfigValue, config_bind_file, config_wire_json}
 import x.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
 import std.fmt.{fmt_bool, fmt_i64}
 import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str}
@@ -2446,7 +2446,7 @@ pub fn yaml_parse(text: String) -> Result[YamlDoc, YamlError] {
     return yaml_parse_with_options(text, YamlParseOptions.defaults())
 }
 
-// ── Pure JSON Conversion & `x.config.ConfigLayer` Bridge ────────────────────
+// ── Pure JSON Conversion & `x.config_core.ConfigLayer` Bridge ────────────────────
 
 @pure
 fn yaml_write_json_escaped(buf: i64, s: String) -> void {
@@ -2586,7 +2586,7 @@ fn yaml_populate_layer(mut layer: ConfigLayer, prefix: String, mp: YamlMap) -> R
         if let Some(entry) = mp.entry_at(i) {
             let (k, v) = entry
             // If key contains literal `.` at nested level, preserve parent object JSON
-            // so `x.config`'s object path resolver can address literal dotted keys.
+            // so `x.config_core`'s object path resolver can address literal dotted keys.
             if yaml_key_has_dot(k) {
                 return Ok(layer.set(prefix, ConfigValue.Json(yaml_value_to_json_relaxed(YamlValue.Map(mp))?)))
             }
@@ -2641,15 +2641,14 @@ pub fn yaml_parse_layer(text: String) -> Result[ConfigLayer, YamlError] {
 }
 
 // Decode a YAML 1.2 Core Schema document into any typed Kovar struct `T` via
-// `x.config` and `meta.deserialize_shape[T]()`.
+// `x.config_core` and `meta.deserialize_shape[T]()`.
 pub fn yaml_decode_with_options[T](text: String, opts: YamlParseOptions) -> Result[T, YamlError] {
     let layer = yaml_parse_layer_with_options(text, opts)?
-    let empty = ConfigLayer.create()
-    let loaded = load[T](resolve(empty, layer, empty, empty)) catch cfg_err {
+    let decoded = config_bind_file[T](layer) catch cfg_err {
         return Err(yaml_err(YamlErrKind.DecodeFailed, 0, 0, 1, 1,
             cfg_err.path + ": " + cfg_err.reason))
     }
-    return Ok(loaded.value)
+    return Ok(decoded)
 }
 
 pub fn yaml_decode[T](text: String) -> Result[T, YamlError] {
@@ -2894,7 +2893,7 @@ fn yaml_from_json_cursor(cursor: JsonCursor) -> Result[YamlValue, YamlError] {
 // driven by `meta.serialize_shape[T]()` (preserving `@sensitive` redaction and
 // `@json(rename: ..., skip_serializing: ..., omit_none: ...)` contracts).
 pub fn yaml_encode[T](value: T) -> Result[String, YamlError] {
-    let raw_json = config_encode_wire[T](value)
+    let raw_json = config_wire_json[T](value)
     let cursor = JsonCursor.create(raw_json)
     let root = yaml_from_json_cursor(cursor)?
     cursor.expect_eof() catch {
