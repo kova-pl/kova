@@ -956,3 +956,214 @@ fn test_m24_hir_try_from_and_composite_drop() {
     defer bad_hir.destroy()
     assert_msg(bad_hir.diags.has_code("E0202"), "expected E0202 rejecting 2-hop From conversion in HIR try")
 }
+
+// ── 13. R9-06: Loop Backedges, Continue Paths, Once Callables & Zero-Trip Ownership ─
+
+@test("13a. loop backedge borrow invalidation (E0946), continue move (E0208), once fn in loop (E0941), zero-trip reinit (E0208)")
+fn test_loop_backedge_and_ownership_negatives() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    // 1. Loan used inside loop before owner invalidation -> cross-iteration E0946 via backedge
+    let borrow_loop_src = "package demo.loop_borrow_bad\n" +
+        "@unique\n" +
+        "struct Key { id: i64 }\n" +
+        "struct Vault { key: Key }\n" +
+        "fn bad_loop_borrow(mut v: Vault, n: i64) -> i64 {\n" +
+        "    let k_proj = field(Vault.key)\n" +
+        "    let borrowed = k_proj.borrow(v)\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        let _u = borrowed\n" +
+        "        v = Vault { key: Key { id: 2 } }\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let h1 = lower_source_to_hir(borrow_loop_src, "loop_borrow_bad.kova", 50, empty_exp, HirTargetLayout.host_default())
+    defer h1.destroy()
+    assert_msg(h1.diags.has_code("E0946"), "expected E0946 for owner invalidation across loop backedge")
+
+    // 2. Loan invalidated before conditional continue -> E0946 via continue backedge
+    let borrow_cont_src = "package demo.loop_borrow_cont\n" +
+        "@unique\n" +
+        "struct Key { id: i64 }\n" +
+        "struct Vault { key: Key }\n" +
+        "fn bad_loop_borrow_cont(mut v: Vault, n: i64, flag: bool) -> i64 {\n" +
+        "    let k_proj = field(Vault.key)\n" +
+        "    let borrowed = k_proj.borrow(v)\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        let _u = borrowed\n" +
+        "        if flag {\n" +
+        "            v = Vault { key: Key { id: 2 } }\n" +
+        "            i += 1\n" +
+        "            continue\n" +
+        "        }\n" +
+        "        break\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let h2 = lower_source_to_hir(borrow_cont_src, "loop_borrow_cont.kova", 51, empty_exp, HirTargetLayout.host_default())
+    defer h2.destroy()
+    assert_msg(h2.diags.has_code("E0946"), "expected E0946 for owner invalidation on continue backedge")
+
+    // 3. Outer @unique consumed before conditional continue -> E0208
+    let cont_move_src = "package demo.loop_cont_move\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take(r: Res) -> i64 { return r.id }\n" +
+        "fn bad_cont_move(n: i64) -> i64 {\n" +
+        "    let r = Res { id: 1 }\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        i += 1\n" +
+        "        if i == 1 {\n" +
+        "            let _x = take(r)\n" +
+        "            continue\n" +
+        "        }\n" +
+        "        break\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let h3 = lower_source_to_hir(cont_move_src, "loop_cont_move.kova", 52, empty_exp, HirTargetLayout.host_default())
+    defer h3.destroy()
+    assert_msg(h3.diags.has_code("E0208"), "expected E0208 for consuming outer @unique before continue")
+
+    // 4. Outer once fn invoked across loop iterations (body + while condition) -> E0941
+    let once_body_src = "package demo.loop_once_body\n" +
+        "fn bad_once_body(f: once fn() -> i64, n: i64) -> i64 {\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        let _x = f()\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let h4 = lower_source_to_hir(once_body_src, "loop_once_body.kova", 53, empty_exp, HirTargetLayout.host_default())
+    defer h4.destroy()
+    assert_msg(h4.diags.has_code("E0941"), "expected E0941 for calling outer once fn inside loop body")
+
+    let once_cond_src = "package demo.loop_once_cond\n" +
+        "fn bad_once_cond(f: once fn() -> bool) -> i64 {\n" +
+        "    while f() {\n" +
+        "        let _x = 1\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let h5 = lower_source_to_hir(once_cond_src, "loop_once_cond.kova", 54, empty_exp, HirTargetLayout.host_default())
+    defer h5.destroy()
+    assert_msg(h5.diags.has_code("E0941"), "expected E0941 for calling outer once fn in while condition")
+
+    // 5. Moved value only reinitialized inside loop body -> zero-trip leaves it maybe-moved -> E0208 after loop
+    let zero_trip_src = "package demo.loop_zero_trip\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take(r: Res) -> i64 { return r.id }\n" +
+        "fn bad_zero_trip(n: i64) -> i64 {\n" +
+        "    let mut r = Res { id: 1 }\n" +
+        "    let _x = take(r)\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        r = Res { id: 2 }\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    return take(r)\n" +
+        "}\n"
+    let h6 = lower_source_to_hir(zero_trip_src, "loop_zero_trip.kova", 55, empty_exp, HirTargetLayout.host_default())
+    defer h6.destroy()
+    assert_msg(h6.diags.has_code("E0208"), "expected E0208 when using value only reinitialized inside zero-trip loop")
+
+    // 6. Nested loop: inner break after moving outer @unique propagates maybe-moved to outer loop backedge -> E0208
+    let nested_src = "package demo.loop_nested_bad\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take(r: Res) -> i64 { return r.id }\n" +
+        "fn bad_nested(n: i64, m: i64) -> i64 {\n" +
+        "    let r = Res { id: 1 }\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        let mut j: i64 = 0\n" +
+        "        while j < m {\n" +
+        "            let _x = take(r)\n" +
+        "            break\n" +
+        "        }\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let h7 = lower_source_to_hir(nested_src, "loop_nested_bad.kova", 56, empty_exp, HirTargetLayout.host_default())
+    defer h7.destroy()
+    assert_msg(h7.diags.has_code("E0208"), "expected E0208 when inner loop break moves outer @unique across outer iterations")
+}
+
+@test("13b. loop valid patterns: reinit before backedge, unconditional break, loop-local unique/borrow, for-range once eval")
+fn test_loop_backedge_and_ownership_positives() {
+    let empty_exp = PkgExports.empty()
+    defer empty_exp.destroy()
+
+    let ok_src = "package demo.loop_ok\n" +
+        "@unique\n" +
+        "struct Key { id: i64 }\n" +
+        "struct Vault { key: Key }\n" +
+        "@unique\n" +
+        "struct Res { id: i64 }\n" +
+        "fn take(r: Res) -> i64 { return r.id }\n" +
+        "fn ok_reinit_before_backedge(n: i64) -> i64 {\n" +
+        "    let mut r = Res { id: 1 }\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        let _x = take(r)\n" +
+        "        r = Res { id: i + 2 }\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    return take(r)\n" +
+        "}\n" +
+        "fn ok_unconditional_break(cond: bool) -> i64 {\n" +
+        "    let r = Res { id: 1 }\n" +
+        "    while cond {\n" +
+        "        let _x = take(r)\n" +
+        "        break\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n" +
+        "fn ok_loop_local_unique(n: i64) -> i64 {\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        let local_r = Res { id: i }\n" +
+        "        let _x = take(local_r)\n" +
+        "        i += 1\n" +
+        "        if i < n { continue }\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n" +
+        "fn ok_loop_local_borrow(mut v: Vault, n: i64) -> i64 {\n" +
+        "    let k_proj = field(Vault.key)\n" +
+        "    let mut i: i64 = 0\n" +
+        "    while i < n {\n" +
+        "        let borrowed = k_proj.borrow(v)\n" +
+        "        let _u = borrowed\n" +
+        "        v = Vault { key: Key { id: 2 } }\n" +
+        "        i += 1\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n" +
+        "fn ok_for_range_once(mut v: Vault, f: once fn() -> i64) -> i64 {\n" +
+        "    let k_proj = field(Vault.key)\n" +
+        "    let borrowed = k_proj.borrow(v)\n" +
+        "    let _u = borrowed\n" +
+        "    for i in 0..f() {\n" +
+        "        v = Vault { key: Key { id: i } }\n" +
+        "    }\n" +
+        "    return 0\n" +
+        "}\n"
+    let hir = lower_source_to_hir(ok_src, "loop_ok.kova", 57, empty_exp, HirTargetLayout.host_default())
+    defer hir.destroy()
+    assert_no_hir_errors(hir, "loop_ok")
+
+    // Verify unconditional break after move emits a conditional drop for `r` (0-trip vs break exit join)
+    let brk_f = hir.funcs.index_get(hir_i64(hir.find_func_by_name("ok_unconditional_break")))
+    let brk_b = hir.bodies.index_get(hir_i64(brk_f.body_id))
+    assert_eq(hir_i64(brk_b.drop_len), 1)
+    assert(hir.drops.index_get(hir_i64(brk_b.drop_start)).is_conditional)
+}
