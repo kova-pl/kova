@@ -4505,6 +4505,7 @@ if(NOT KOVA_ENABLE_LEGACY_KIR_CTESTS)
         kova_governance_cli_tests
         kova_ed25519_tests
         kova_tool_dispatch_tests
+        kova_hotpatch_v2
         kova_rt_wasm_json_tests
         kova_rt_sched_deque_tests
         kova_rt_sched_timer_tests
