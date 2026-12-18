@@ -308,13 +308,46 @@ pub fn check_call_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], h
             if method_fid == HIR_NONE && owner_def_id != HIR_NONE && hir.types.index_get(hir_i64(owner_def_id)).kind == HIR_TY_ENUM {
                 let mut cur_st = st
                 let mut pay_e: ExprId = HIR_NONE
-                if a_len >= 1 {
+                if a_len > 1 {
+                    let td = hir.types.index_get(hir_i64(owner_def_id))
+                    let mut vi: i64 = 0
+                    while vi < hir_i64(td.variant_len) {
+                        let variant = hir.variants.index_get(hir_i64(td.variant_start) + vi)
+                        if str_eq(hir.pool.sym_text(variant.name_sym), mname) {
+                            if hir_i64(variant.payload_len) != a_len { break }
+                            // Keep one child expression for HIR traversal and monomorphization.
+                            let values = DomainVec[u32].with_capacity(a_len)
+                            let types = DomainVec[u32].with_capacity(a_len)
+                            defer values.destroy()
+                            defer types.destroy()
+                            let mut i: i64 = 0
+                            while i < a_len {
+                                let ty = hir.extra_u32.index_get(hir_i64(variant.payload_start) + i)
+                                let (arg, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start + i)))
+                                let (value, next) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, arg, ty)
+                                cur_st = next
+                                let actual = hir.exprs.index_get(hir_i64(value)).type_id
+                                if !hir.pool.types_compatible(ty, actual) {
+                                    hir.diags.error("E0202", arena.node(arg).span, "enum payload type mismatch")
+                                }
+                                values.push(value)
+                                types.push(actual)
+                                i += 1
+                            }
+                            pay_e = hir.alloc_expr(HIR_EXPR_TUPLE_LIT, HIR_EFLAG_NONE, hir.pool.intern_tuple(types),
+                                node.span, hir.push_extra_vec(values), hir_u32(a_len), 0, 0)
+                            break
+                        }
+                        vi += 1
+                    }
+                    if pay_e == HIR_NONE { hir.diags.error("E0202", node.span, "invalid enum payload arity") }
+                } else if a_len == 1 {
                     let (a0, _) = unwrap_call_arg(arena, arena.extra_at(hir_u32(a_start)))
                     let (e0, st1) = cur_st.invoke_check_expr(arena, stream_opt, hir, ctx, a0, HIR_NONE)
                     pay_e = e0
                     cur_st = st1
                 }
-                let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, static_inst_tid, node.span, hir.pool.intern_sym(mname), pay_e, 1, 0)
+                let eid = hir.alloc_expr(HIR_EXPR_ENUM_CTOR, HIR_EFLAG_NONE, static_inst_tid, node.span, hir.pool.intern_sym(mname), pay_e, hir_u32(a_len), 0)
                 return (eid, cur_st)
             }
             if meth_targs_ast != AST_NONE {
