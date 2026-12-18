@@ -7,12 +7,16 @@
 #include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/BinaryFormat/Magic.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/PatternMatch.h>
 #include <llvm/IR/DiagnosticInfo.h>
 #include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/LLVMContext.h>
@@ -775,6 +779,90 @@ void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::Module
     pipeline.run(module, mam);
 }
 
+// Inlining multiple aggregate returns can leave a PHI hiding constant tags
+// and nested fields. Expose them to InstCombine and jump threading without
+// moving any memory accesses.
+struct FoldAggregatePhi : llvm::OptionalPassInfoMixin<FoldAggregatePhi> {
+    llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager&) {
+        bool changed = false;
+        for (auto& block : fn) {
+            for (auto& phi : block.phis()) {
+                // Bound the number of new projections and leave whole-struct uses alone.
+                constexpr unsigned limit = 8;
+                if (!phi.getType()->isStructTy() || phi.getNumIncomingValues() > limit ||
+                    phi.hasNUsesOrMore(limit + 1) || !llvm::all_of(phi.users(), llvm::IsaPred<llvm::ExtractValueInst>) ||
+                    !llvm::any_of(phi.operands(), llvm::IsaPred<llvm::InsertValueInst, llvm::Constant>))
+                    continue;
+                // Only materialize extracts before ordinary single-edge branches.
+                if (!llvm::all_of(phi.operands(), [&](llvm::Use& use) {
+                    return llvm::isa<llvm::Constant>(use) ||
+                           (llvm::isa<llvm::InsertValueInst, llvm::CallInst>(use) &&
+                            llvm::isa<llvm::UncondBrInst>(phi.getIncomingBlock(use)->getTerminator()));
+                })) continue;
+                for (auto* user : llvm::make_early_inc_range(phi.users())) {
+                    auto* extract = llvm::cast<llvm::ExtractValueInst>(user);
+                    auto indices = extract->getIndices();
+                    auto* merged = llvm::PHINode::Create(extract->getType(), phi.getNumIncomingValues(),
+                                                         "", phi.getIterator());
+                    for (auto& use : phi.operands()) {
+                        auto* pred = phi.getIncomingBlock(use);
+                        auto* value = llvm::FindInsertedValue(use, indices);
+                        if (!value)
+                            value = llvm::IRBuilder<>(pred->getTerminator()).CreateExtractValue(use, indices);
+                        merged->addIncoming(value, pred);
+                    }
+                    extract->replaceAllUsesWith(merged);
+                    extract->eraseFromParent();
+                    changed = true;
+                }
+            }
+        }
+        return changed ? llvm::PreservedAnalyses::allInSet<llvm::CFGAnalyses>() : llvm::PreservedAnalyses::all();
+    }
+};
+
+// Keep the overflow bit of checked_add(x, a), but let its value plus a
+// constant b run independently as x + (a + b) modulo the integer width.
+struct FoldCheckedOffset : llvm::OptionalPassInfoMixin<FoldCheckedOffset> {
+    llvm::PreservedAnalyses run(llvm::Function& fn, llvm::FunctionAnalysisManager&) {
+        using namespace llvm::PatternMatch;
+        bool changed = false;
+        for (auto& inst : llvm::instructions(fn)) {
+            llvm::Value* pair;
+            if (!match(&inst, m_OneUse(m_ExtractValue<0>(m_Value(pair))))) continue;
+            auto* sum = llvm::dyn_cast<llvm::WithOverflowInst>(pair);
+            if (!sum || sum->getBinaryOp() != llvm::Instruction::Add) continue;
+            auto* base = llvm::dyn_cast<llvm::ConstantInt>(sum->getRHS());
+            if (!base) continue;
+            auto* user = llvm::cast<llvm::Instruction>(*inst.user_begin());
+            llvm::ConstantInt* offset;
+            if (match(user, m_Add(m_Specific(&inst), m_ConstantInt(offset)))) {
+                // The check and the new add must agree even for an undef input.
+                auto* x = llvm::IRBuilder<>(sum).CreateFreeze(sum->getLHS());
+                sum->setArgOperand(0, x);
+                user->dropPoisonGeneratingFlags();
+                user->setOperand(0, x);
+                user->setOperand(1, llvm::ConstantInt::get(fn.getContext(), base->getValue() + offset->getValue()));
+            } else if (llvm::isa<llvm::StoreInst>(user)) {
+                // For power-of-two k dividing b, ((x + a) & -k) + b
+                // equals (x + (a + b)) & -k, independently of the check.
+                llvm::Value* x;
+                llvm::ConstantInt* mask;
+                if (!match(sum->getLHS(), m_And(m_Add(m_Value(x), m_ConstantInt(offset)), m_ConstantInt(mask))) ||
+                    !mask->getValue().isNegatedPowerOf2() || !(base->getValue() & ~mask->getValue()).isZero() ||
+                    !llvm::isGuaranteedNotToBeUndefOrPoison(x)) continue;
+                llvm::IRBuilder<> builder(&inst);
+                auto* combined = llvm::ConstantInt::get(fn.getContext(), base->getValue() + offset->getValue());
+                inst.replaceAllUsesWith(builder.CreateAnd(builder.CreateAdd(x, combined), mask));
+            } else {
+                continue;
+            }
+            changed = true;
+        }
+        return changed ? llvm::PreservedAnalyses::allInSet<llvm::CFGAnalyses>() : llvm::PreservedAnalyses::all();
+    }
+};
+
 void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, uint32_t sanitizer) {
     if (sanitizer != KEEL_LLVM_BRIDGE_SANITIZER_NONE) {
         const auto attribute = sanitizer == KEEL_LLVM_BRIDGE_SANITIZER_ADDRESS
@@ -786,6 +874,14 @@ void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level, u
         }
     }
     llvm::PassBuilder builder(cgu.machine.get());
+    if (level == llvm::OptimizationLevel::O3) {
+        builder.registerPeepholeEPCallback([](llvm::FunctionPassManager& passes, auto) {
+            passes.addPass(FoldAggregatePhi());
+        });
+        builder.registerScalarOptimizerLateEPCallback([](llvm::FunctionPassManager& passes, auto) {
+            passes.addPass(FoldCheckedOffset());
+        });
+    }
     llvm::ModulePassManager pipeline;
     pipeline.addPass(level == llvm::OptimizationLevel::O0
         ? builder.buildO0DefaultPipeline(level)
