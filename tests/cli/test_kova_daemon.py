@@ -5,6 +5,9 @@ import os
 from pathlib import Path
 import signal
 import socket
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 import stat
 import statistics
 import struct
@@ -566,6 +569,96 @@ class KovaDaemonTests(unittest.TestCase):
         )
         self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
         self.assertFalse(sock_path.exists())
+
+    def test_cold_election(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock))
+        app = self.root / "app.kova"
+        app.write_text("fn main() -> i64 { return 0 }\n")
+        barrier = threading.Barrier(16)
+
+        def invoke(i):
+            args = ["daemon", "start"] if i % 2 else ["dev", app, "--once", "-o", f"out-{i}"]
+            barrier.wait(timeout=10)
+            result = subprocess.run([KOVA, *args, "--json"], cwd=self.root, env=env,
+                                    capture_output=True, text=True, timeout=90)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            if i % 2:
+                return json.loads(result.stdout)["pid"]
+            events = [json.loads(row) for row in result.stdout.splitlines()]
+            self.assertTrue(events[1]["daemon"] and events[1]["ok"], events)
+            return json.loads(subprocess.check_output([KOVA, "daemon", "status", "--json"], env=env))["pid"]
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            pids = list(pool.map(invoke, range(16)))
+        self.assertEqual(len(set(pids)), 1, pids)
+        status = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
+        self.assertEqual(status["requests_served"], 8)
+        self.assertEqual(status["watch_roots"], 0)
+        print(f"cold election: {len(pids)}/16, pid={pids[0]}")
+
+    def test_parallel_git_worktrees(self):
+        sock = self._sock()
+        env = _clean_env(self.cache, KOVA_DAEMON_SOCK=str(sock), KOVA_DAEMON="1", KOVA_DAEMON_STRICT="1")
+        repo = self.root / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, timeout=15)
+
+        git("init", "-q")
+        (repo / "mod.kova").write_text('Mod { name: "app", paths: ["src"] }\n')
+        git("add", "mod.kova")
+        git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+        trees = [self.root / f"tree-{i}" for i in range(4)]
+        for i, tree in enumerate(trees):
+            git("worktree", "add", "-q", "--detach", str(tree))
+            (tree / "src").mkdir()
+            (tree / "src/main.kova").write_text(
+                'package app\nimport std.process.{env_get}\nfn main() -> i64 {\n'
+                '    println(env_get("WORKTREE_TAG") ?? { "missing" })\n'
+                f'    return {10+i}\n}}\n'
+            )
+        barrier = threading.Barrier(4)
+
+        def run(i):
+            def cli(*args):
+                return subprocess.run([KOVA, *args], env=dict(env, WORKTREE_TAG=str(i)),
+                                      cwd=trees[i], capture_output=True, text=True, timeout=90)
+
+            for args in (["check", "."], ["build", ".", "-o", "app-bin"]):
+                barrier.wait(timeout=30)
+                result = cli(*args)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(subprocess.run([trees[i] / "app-bin"], capture_output=True).returncode, 10 + i)
+            result = cli("run", ".")
+            self.assertEqual((result.returncode, result.stdout), (10 + i, f"{i}\n"), result.stderr)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tasks = [pool.submit(run, i) for i in range(4)]
+            peak = 0
+            while any(not t.done() for t in tasks):
+                info = json.loads(subprocess.check_output([KOVA, "daemon", "status", "--json"], env=env, timeout=10))
+                if info.get("running"):
+                    used = sum(w["grant"] for w in info["workers"])
+                    self.assertEqual(used, info["tokens_in_use"])
+                    self.assertLessEqual(used, info["cpu_budget"])
+                    peak = max(peak, used)
+                time.sleep(0.01)
+            for task in tasks:
+                task.result()
+        info = _uds_rpc(sock, {"op": "status", "protocol_version": 2})
+        self.assertEqual(info["requests_served"], 12)
+        self.assertGreater(peak, 0)
+        pid = info["pid"]
+        if sys.platform == "darwin":
+            maps = subprocess.check_output(["lsof", "-p", str(pid)], text=True, timeout=15)
+        else:
+            maps = Path(f"/proc/{pid}/maps").read_text()
+        for name in ("libkova_llvm_bridge", "libkeel_llvm_bridge", "libLLVM", "liblld"):
+            self.assertNotIn(name, maps)
+        print(f"git worktrees: 4/4, pid={pid}, peak grants={peak}/{info['cpu_budget']}, LLVM mappings=0")
 
     def test_shared_watch_root_push_and_disconnect(self):
         sock = self._sock()
