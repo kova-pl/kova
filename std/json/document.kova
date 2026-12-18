@@ -2,7 +2,9 @@
 
 package std.json
 
+import std.collections.{Vec}
 import std.internal.rt
+import std.mem.{ArenaMgr, ByteSize}
 import builder
 
 // Structured diagnostics for the document APIs. Offsets are zero-based bytes
@@ -193,6 +195,277 @@ fn json_key_matches(left: JsonInput, a: JsonSpan, right: JsonInput, b: JsonSpan,
     return i == a.end - 1 && j == end
 }
 
+const JSON_OBJECT_INDEX_THRESHOLD: i64 = 16
+const JSON_OBJECT_INDEX_INITIAL_BUCKETS: i64 = 32
+const JSON_OBJECT_INDEX_MAX_BUCKETS: i64 = 1048576
+const JSON_OBJECT_INDEX_MAX_ENTRIES: i64 = 1048576
+const JSON_OBJECT_INDEX_MAX_CHAIN: i64 = 8
+const JSON_OBJECT_INDEX_MAX_RESEEDS: i64 = 2
+
+@no_suspend
+fn json_mix_u64(mut x: u64) -> u64 {
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return x ^ (x >> 31)
+}
+
+@no_suspend
+fn json_index_seed(input: JsonInput) -> u64 {
+    let now = builtin.bitcast[u64](unsafe { keel_monotonic_now_ns() })
+    let addr = builtin.bitcast[u64](input.address)
+    let size = builtin.bitcast[u64](input.size)
+    let seed = json_mix_u64(now ^ addr.wrapping_mul(0x9e3779b97f4a7c15) ^ size)
+    return if seed == 0 { 0x9e3779b97f4a7c15 } else { seed }
+}
+
+// Hash a quoted JSON key by its decoded Unicode scalar sequence so semantically
+// equivalent keys (such as "a" and "\u0061", or UTF-8 and surrogate pairs)
+// always map to the same hash bucket.
+@no_suspend
+fn json_hash_quoted_key(input: JsonInput, key: JsonSpan, seed: u64) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325 ^ seed
+    let mut pos = key.start + 1
+    let end = key.end - 1
+    while pos < end {
+        let scalar = json_string_char(input, pos)
+        if scalar.code < 0 { break }
+        hash = (hash ^ builtin.bitcast[u64](scalar.code)).wrapping_mul(1099511628211)
+        pos = scalar.end
+    }
+    return json_mix_u64(hash ^ seed.wrapping_mul(0x9e3779b97f4a7c15))
+}
+
+@no_suspend
+fn json_index_bucket_count(expected_entries: i64) -> i64 {
+    let mut cap = JSON_OBJECT_INDEX_INITIAL_BUCKETS
+    let target = expected_entries * 2
+    while cap < target && cap < JSON_OBJECT_INDEX_MAX_BUCKETS {
+        cap *= 2
+    }
+    return cap
+}
+
+@no_suspend
+fn json_member_count(list: []mut JsonMember) -> i64 {
+    let mut count = 0
+    let mut entry = list
+    while entry.len() > 0 {
+        count += 1
+        entry = entry[0].next
+    }
+    return count
+}
+
+struct JsonMemberIndexEntry {
+    hash: u64,
+    member: []mut JsonMember,
+    next: i64,
+}
+
+// Temporary per-object hash index for large JSON objects and merge patches.
+// Never stored in JsonData, JsonMember, or JsonPatch; member slices only borrow
+// nodes from the active linked list and are released automatically on drop.
+@unique
+struct JsonMemberIndex {
+    buckets: Vec[i64],
+    entries: Vec[JsonMemberIndexEntry],
+    seed: u64,
+    active: bool,
+    degraded: bool,
+    reseeds: i64,
+    comparisons: i64,
+}
+
+impl Drop for JsonMemberIndex {
+    fn drop(move self) -> void {
+        let JsonMemberIndex { buckets: move buckets, entries: move entries, .. } = move self
+        entries.drop()
+        buckets.drop()
+    }
+}
+
+impl JsonMemberIndex {
+    fn new() -> JsonMemberIndex {
+        return JsonMemberIndex {
+            buckets: Vec[i64].new(),
+            entries: Vec[JsonMemberIndexEntry].new(),
+            seed: 0,
+            active: false,
+            degraded: false,
+            reseeds: 0,
+            comparisons: 0,
+        }
+    }
+
+    fn release(mut self) -> void {
+        self.active = false
+        self.buckets = Vec[i64].new()
+        self.entries = Vec[JsonMemberIndexEntry].new()
+    }
+
+    fn degrade(mut self) -> void {
+        self.degraded = true
+        self.release()
+    }
+
+    fn reset_buckets(mut self, bucket_count: i64) -> bool {
+        let mut next = Vec[i64].try_with_capacity(bucket_count) catch { return false }
+        let mut i = 0
+        while i < bucket_count {
+            next.try_push(-1) catch { return false }
+            i += 1
+        }
+        self.buckets = move next
+        return true
+    }
+
+    fn relink_all(mut self) -> void {
+        let mask = builtin.bitcast[u64](self.buckets.len() - 1)
+        let count = self.entries.len()
+        for i in 0..count {
+            let mut entry = self.entries.index_get(i)
+            let bucket = builtin.bitcast[i64](entry.hash & mask)
+            entry.next = self.buckets.index_get(bucket)
+            self.entries.index_set(i, entry)
+            self.buckets.index_set(bucket, i)
+        }
+    }
+
+    fn grow(mut self) -> bool {
+        let current = self.buckets.len()
+        if current >= JSON_OBJECT_INDEX_MAX_BUCKETS { return true }
+        let next_cap = if current == 0 {
+            JSON_OBJECT_INDEX_INITIAL_BUCKETS
+        } else if current * 2 > JSON_OBJECT_INDEX_MAX_BUCKETS {
+            JSON_OBJECT_INDEX_MAX_BUCKETS
+        } else {
+            current * 2
+        }
+        if !self.reset_buckets(next_cap) {
+            self.degrade()
+            return false
+        }
+        self.relink_all()
+        return true
+    }
+
+    fn reseed(mut self, source: JsonInput) -> bool {
+        if !self.active || self.degraded || self.reseeds >= JSON_OBJECT_INDEX_MAX_RESEEDS {
+            return false
+        }
+        self.reseeds += 1
+        let next_seed = json_mix_u64(self.seed ^ 0x9e3779b97f4a7c15 ^ builtin.bitcast[u64](self.reseeds))
+        self.seed = if next_seed == 0 { 0x9e3779b97f4a7c15 } else { next_seed }
+        let count = self.entries.len()
+        let mut i = 0
+        while i < count {
+            let mut entry = self.entries.index_get(i)
+            entry.hash = json_hash_quoted_key(source, entry.member[0].key, self.seed)
+            self.entries.index_set(i, entry)
+            i += 1
+        }
+        let bucket_count = self.buckets.len()
+        let mut b = 0
+        while b < bucket_count {
+            self.buckets.index_set(b, -1)
+            b += 1
+        }
+        self.relink_all()
+        return true
+    }
+
+    fn activate(mut self, source: JsonInput, list: []mut JsonMember, expected_entries: i64) -> bool {
+        if self.active { return true }
+        if self.degraded { return false }
+        if expected_entries > JSON_OBJECT_INDEX_MAX_ENTRIES {
+            self.degrade()
+            return false
+        }
+        let bucket_count = json_index_bucket_count(expected_entries)
+        if !self.reset_buckets(bucket_count) {
+            self.degrade()
+            return false
+        }
+        let mut entries = Vec[JsonMemberIndexEntry].try_with_capacity(expected_entries) catch {
+            self.degrade()
+            return false
+        }
+        self.entries = move entries
+        self.seed = json_index_seed(source)
+        self.active = true
+        let mut cursor = list
+        while cursor.len() > 0 {
+            if !self.insert(source, cursor) { return false }
+            cursor = cursor[0].next
+        }
+        return true
+    }
+
+    fn insert(mut self, source: JsonInput, member: []mut JsonMember) -> bool {
+        if !self.active || self.degraded || member.len() == 0 { return false }
+        if self.entries.len() >= JSON_OBJECT_INDEX_MAX_ENTRIES {
+            self.degrade()
+            return false
+        }
+        if self.entries.len() * 4 >= self.buckets.len() * 3 && self.buckets.len() < JSON_OBJECT_INDEX_MAX_BUCKETS {
+            if !self.grow() { return false }
+        }
+        let hash = json_hash_quoted_key(source, member[0].key, self.seed)
+        let mask = builtin.bitcast[u64](self.buckets.len() - 1)
+        let bucket = builtin.bitcast[i64](hash & mask)
+        let head = self.buckets.index_get(bucket)
+        let mut chain_len = 0
+        let mut walk = head
+        while walk >= 0 && chain_len <= JSON_OBJECT_INDEX_MAX_CHAIN {
+            chain_len += 1
+            walk = self.entries.index_get(walk).next
+        }
+        let entry_idx = self.entries.len()
+        self.entries.try_push(JsonMemberIndexEntry {
+            hash: hash,
+            member: member,
+            next: head,
+        }) catch {
+            self.degrade()
+            return false
+        }
+        self.buckets.index_set(bucket, entry_idx)
+        if chain_len >= JSON_OBJECT_INDEX_MAX_CHAIN && self.reseeds < JSON_OBJECT_INDEX_MAX_RESEEDS {
+            let _ = self.reseed(source)
+        }
+        return true
+    }
+
+    fn find(mut self, source: JsonInput, list: []mut JsonMember, query_source: JsonInput, key: JsonSpan) -> []mut JsonMember {
+        if !self.active || self.degraded {
+            let mut entry = list
+            while entry.len() > 0 {
+                let member = entry[0]
+                self.comparisons += 1
+                if json_key_matches(source, member.key, query_source, key, true) { return entry }
+                entry = member.next
+            }
+            return entry
+        }
+        let hash = json_hash_quoted_key(query_source, key, self.seed)
+        let mask = builtin.bitcast[u64](self.buckets.len() - 1)
+        let bucket = builtin.bitcast[i64](hash & mask)
+        let mut idx = self.buckets.index_get(bucket)
+        while idx >= 0 {
+            let entry = self.entries.index_get(idx)
+            if entry.hash == hash {
+                self.comparisons += 1
+                if json_key_matches(source, entry.member[0].key, query_source, key, true) {
+                    return entry.member
+                }
+            }
+            idx = entry.next
+        }
+        let empty: []mut JsonMember = []
+        return empty
+    }
+}
+
 fn json_member(source: String, list: []mut JsonMember, name: String, key: JsonSpan) -> []mut JsonMember {
     return json_find_member(JsonInput.open(source), list, JsonInput.open(name), key, true)
 }
@@ -332,6 +605,8 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
     let mut tail: []mut JsonMember = []
     let mut index = 0
     if json_byte(source, pos) == close { return Ok(json_atom(kind, start, pos + 1)) }
+    let input = JsonInput.open(source)
+    let mut member_index = JsonMemberIndex.new()
     while true {
         let mut key = JsonSpan { start: 0, end: 0 }
         let mut step = JsonPathStep { source: source, key: key, index: index, parent: path }
@@ -340,7 +615,10 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
             key = json_read_quoted(source, pos, path)?
             step.key = key
             step.index = -1
-            if json_member(source, children, source, key).len() > 0 {
+            if index >= JSON_OBJECT_INDEX_THRESHOLD && !member_index.active && !member_index.degraded {
+                let _ = member_index.activate(input, children, index + 1)
+            }
+            if member_index.find(input, children, input, key).len() > 0 {
                 return Err(json_error([step], pos, "duplicate object key"))
             }
             pos = json_skip_ws(source, key.end)
@@ -352,6 +630,9 @@ fn json_read_children(source: String, start: i64, path: []JsonPathStep, depth: i
         let entry: []mut JsonMember = [JsonMember { key: key, value: value, next: [] }]
         if tail.len() == 0 { children = entry } else { tail[0].next = entry }
         tail = entry
+        if object && member_index.active {
+            let _ = member_index.insert(input, entry)
+        }
         index += 1
         pos = json_skip_ws(source, value.span.end)
         let delimiter = json_byte(source, pos)
@@ -416,11 +697,19 @@ fn json_write_patch(buffer: i64, doc: String, target: JsonData, source: String, 
     }
     unsafe { keel_buf_push_byte(buffer, 123) }
     let original = if target.kind == JsonKind.Object { target.children } else { json_atom(JsonKind.Null, 0, 0).children }
+    let doc_input = JsonInput.open(doc)
+    let patch_input = JsonInput.open(source)
+    let original_count = json_member_count(original)
+    let patch_count = json_member_count(patch.children)
+    let mut patch_index = JsonMemberIndex.new()
+    if original_count > 0 && patch_count >= JSON_OBJECT_INDEX_THRESHOLD {
+        let _ = patch_index.activate(patch_input, patch.children, patch_count)
+    }
     let mut cursor = original
     let mut comma = false
     while cursor.len() > 0 {
         let member = cursor[0]
-        let change = json_member(source, patch.children, doc, member.key)
+        let change = patch_index.find(patch_input, patch.children, doc_input, member.key)
         if change.len() == 0 {
             json_write_key(buffer, doc, member.key, comma)
             json_write_span(buffer, doc, member.value.span)
@@ -435,10 +724,15 @@ fn json_write_patch(buffer: i64, doc: String, target: JsonData, source: String, 
         }
         cursor = member.next
     }
+    patch_index.release()
+    let mut original_index = JsonMemberIndex.new()
+    if patch_count > 0 && original_count >= JSON_OBJECT_INDEX_THRESHOLD {
+        let _ = original_index.activate(doc_input, original, original_count)
+    }
     cursor = patch.children
     while cursor.len() > 0 {
         let member = cursor[0]
-        if member.value.kind != JsonKind.Null && json_member(doc, original, source, member.key).len() == 0 {
+        if member.value.kind != JsonKind.Null && original_index.find(doc_input, original, patch_input, member.key).len() == 0 {
             json_write_key(buffer, source, member.key, comma)
             json_write_patch(buffer, doc, json_atom(JsonKind.Null, 0, 0), source, member.value)
             comma = true
@@ -446,4 +740,237 @@ fn json_write_patch(buffer: i64, doc: String, target: JsonData, source: String, 
         cursor = member.next
     }
     unsafe { keel_buf_push_byte(buffer, 125) }
+}
+
+fn json_test_build_object(start: i64, count: i64, prefix: String, value_offset: i64, extra_member: String) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_byte(buffer, 123) }
+    let mut i = 0
+    while i < count {
+        if i > 0 { unsafe { keel_buf_push_byte(buffer, 44) } }
+        unsafe {
+            keel_buf_push_byte(buffer, 34)
+            keel_buf_push_str(buffer, prefix)
+            keel_buf_push_i64(buffer, start + i)
+            keel_buf_push_str(buffer, "\":")
+            keel_buf_push_i64(buffer, start + i + value_offset)
+        }
+        i += 1
+    }
+    if extra_member != "" {
+        if count > 0 { unsafe { keel_buf_push_byte(buffer, 44) } }
+        unsafe { keel_buf_push_str(buffer, extra_member) }
+    }
+    unsafe { keel_buf_push_byte(buffer, 125) }
+    return unsafe { keel_buf_as_str(buffer) } + ""
+}
+
+@test("JSON object member index detects duplicates and escaped equivalent keys")
+fn json_object_index_duplicate_keys_test() -> void {
+    let arena = ArenaMgr.create(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) { json_object_index_duplicate_keys() }
+}
+
+fn json_object_index_duplicate_keys() -> void {
+    // Small object (< threshold) linear path with escaped equivalent duplicate key.
+    match json_document("{\"a\":1,\"\\u0061\":2}") {
+        Err(err) => {
+            assert_eq(err.path, "$[\"\\u0061\"]")
+            assert_eq(err.offset, 7)
+            assert_eq(err.reason, "duplicate object key")
+        },
+        Ok(_) => assert(false),
+    }
+
+    // Large object (200 unique members) parses cleanly with member order intact.
+    let large = json_test_build_object(0, 200, "k", 0, "")
+    match json_document(large) {
+        Ok(root) => {
+            assert_eq(json_member_count(root.children), 200)
+        },
+        Err(_) => assert(false),
+    }
+
+    // Large object duplicate key reports second occurrence offset and path.
+    let dup_prefix = json_test_build_object(0, 64, "k", 0, "")
+    let expected_offset = dup_prefix.len()
+    let dup_large = json_test_build_object(0, 64, "k", 0, "\"k5\":999")
+    match json_document(dup_large) {
+        Err(err) => {
+            assert_eq(err.path, "$.k5")
+            assert_eq(err.offset, expected_offset)
+            assert_eq(err.reason, "duplicate object key")
+        },
+        Ok(_) => assert(false),
+    }
+
+    // Large object escaped equivalent duplicate key ("\u006b7" == "k7").
+    let esc_dup = json_test_build_object(0, 64, "k", 0, "\"\\u006b7\":42")
+    match json_document(esc_dup) {
+        Err(err) => {
+            assert_eq(err.path, "$[\"\\u006b7\"]")
+            assert_eq(err.offset, expected_offset)
+            assert_eq(err.reason, "duplicate object key")
+        },
+        Ok(_) => assert(false),
+    }
+
+    // Escaped slash and surrogate-pair vs UTF-8 equivalence in a large object.
+    let slash_dup = json_test_build_object(0, 32, "k", 0, "\"a/b\":1,\"a\\/b\":2")
+    match json_document(slash_dup) {
+        Err(err) => {
+            assert_eq(err.reason, "duplicate object key")
+        },
+        Ok(_) => assert(false),
+    }
+
+    let emoji_dup = json_test_build_object(0, 32, "k", 0, "\"😀\":1,\"\\uD83D\\uDE00\":2")
+    match json_document(emoji_dup) {
+        Err(err) => {
+            assert_eq(err.reason, "duplicate object key")
+        },
+        Ok(_) => assert(false),
+    }
+}
+
+@test("JSON merge patch preserves order, spans, null deletion, nested merge, and escaped keys")
+fn json_large_merge_patch_semantics_test() -> void {
+    // Build a large target (> 16 keys) with raw formatting span, nested object,
+    // and non-object values, then apply a large patch (> 16 keys).
+    let target_nested = json_test_build_object(0, 20, "n", 0, "\"keep\": [ 1 , 2 ]")
+    let target_extra = "\"raw\": [ 10 , 20 ],\"nested\":" + target_nested + ",\"replace_obj\":{\"old\":1},\"replace_scalar\":5"
+    let target_doc = json_test_build_object(0, 24, "k", 0, target_extra)
+
+    let patch_nested = json_test_build_object(10, 12, "n", 100, "\"n0\":null,\"added_n\":true")
+    let patch_extra = "\"\\u006b3\":300,\"\\u006b4\":null,\"nested\":" + patch_nested + ",\"replace_obj\":42,\"replace_scalar\":{\"created\":1,\"gone\":null}"
+    let patch_doc = json_test_build_object(20, 20, "k", 1000, patch_extra)
+
+    let patch = JsonPatch.parse(patch_doc) catch {
+        assert(false)
+        return
+    }
+    let merged = patch.apply(target_doc) catch {
+        assert(false)
+        return
+    }
+
+    // Re-parse merged output to verify valid JSON with no duplicate keys.
+    let root = json_document(merged) catch {
+        assert(false)
+        return
+    }
+    // Original 24 k-keys - 1 deleted ("k4") + 16 new k-keys ("k24".."k39") + 4 extra keys = 43.
+    assert_eq(json_member_count(root.children), 43)
+
+    // Verify original unmodified span formatting is preserved verbatim.
+    let raw_member = json_member(merged, root.children, "\"raw\"", JsonSpan { start: 0, end: 5 })
+    assert_eq(raw_member.len(), 1)
+    assert_eq(json_span_text(merged, raw_member[0].value.span), "[ 10 , 20 ]")
+
+    // Verify original key order is preserved ("k0" first, "k5" immediately after "k3").
+    assert_eq(json_span_text(merged, root.children[0].key), "\"k0\"")
+
+    // Verify escaped key updated "k3" in-place and deleted "k4".
+    let k3 = json_member(merged, root.children, "\"k3\"", JsonSpan { start: 0, end: 4 })
+    assert_eq(k3.len(), 1)
+    assert_eq(json_span_text(merged, k3[0].value.span), "300")
+    assert_eq(json_span_text(merged, k3[0].next[0].key), "\"k5\"")
+    assert_eq(json_member(merged, root.children, "\"k4\"", JsonSpan { start: 0, end: 4 }).len(), 0)
+
+    // Verify non-object replacement and object replacement with null stripping.
+    let rep_obj = json_member(merged, root.children, "\"replace_obj\"", JsonSpan { start: 0, end: 13 })
+    assert_eq(rep_obj.len(), 1)
+    assert_eq(json_span_text(merged, rep_obj[0].value.span), "42")
+
+    let rep_scalar = json_member(merged, root.children, "\"replace_scalar\"", JsonSpan { start: 0, end: 16 })
+    assert_eq(rep_scalar.len(), 1)
+    assert_eq(json_span_text(merged, rep_scalar[0].value.span), "{\"created\":1}")
+
+    // Verify nested object merge preserved unmodified span and deleted "n0".
+    let nested = json_member(merged, root.children, "\"nested\"", JsonSpan { start: 0, end: 8 })
+    assert_eq(nested.len(), 1)
+    let nested_children = nested[0].value.children
+    assert_eq(json_member(merged, nested_children, "\"n0\"", JsonSpan { start: 0, end: 4 }).len(), 0)
+    let keep = json_member(merged, nested_children, "\"keep\"", JsonSpan { start: 0, end: 6 })
+    assert_eq(keep.len(), 1)
+    assert_eq(json_span_text(merged, keep[0].value.span), "[ 1 , 2 ]")
+    let added_n = json_member(merged, nested_children, "\"added_n\"", JsonSpan { start: 0, end: 9 })
+    assert_eq(added_n.len(), 1)
+    assert_eq(json_span_text(merged, added_n[0].value.span), "true")
+}
+
+@test("JSON member index scales linearly for duplicate checks and O(N+M) for merge patch")
+fn json_member_index_complexity_test() -> void {
+    let arena = ArenaMgr.create(ByteSize.b(1048576))
+    defer arena.destroy()
+    with (mem: arena) { json_member_index_complexity() }
+}
+
+fn json_member_index_complexity() -> void {
+    // 1. Measure comparisons during indexed duplicate detection for N=256 unique keys.
+    let doc_text = json_test_build_object(0, 256, "k", 0, "")
+    let doc = json_document(doc_text) catch {
+        assert(false)
+        return
+    }
+    let doc_input = JsonInput.open(doc_text)
+    let mut dup_index = JsonMemberIndex.new()
+    let empty_list: []mut JsonMember = []
+    assert(dup_index.activate(doc_input, empty_list, 256))
+    let mut cursor = doc.children
+    while cursor.len() > 0 {
+        assert_eq(dup_index.find(doc_input, doc.children, doc_input, cursor[0].key).len(), 0)
+        assert(dup_index.insert(doc_input, cursor))
+        cursor = cursor[0].next
+    }
+    // Quadratic scan would perform 256*255/2 = 32640 comparisons; indexed stays near 0.
+    assert(dup_index.comparisons <= 16)
+
+    // Verify reseed preserves all entries.
+    assert(dup_index.reseed(doc_input))
+    cursor = doc.children
+    while cursor.len() > 0 {
+        assert_eq(dup_index.find(doc_input, doc.children, doc_input, cursor[0].key).len(), 1)
+        cursor = cursor[0].next
+    }
+
+    // 2. Measure comparisons across both lookup directions of single-layer merge patch
+    //    with N=256 original keys and M=256 patch keys (128 overlapping, 128 new).
+    let patch_text = json_test_build_object(128, 256, "k", 1000, "")
+    let patch = json_document(patch_text) catch {
+        assert(false)
+        return
+    }
+    let patch_input = JsonInput.open(patch_text)
+
+    let mut patch_index = JsonMemberIndex.new()
+    assert(patch_index.activate(patch_input, patch.children, 256))
+    let mut hits = 0
+    cursor = doc.children
+    while cursor.len() > 0 {
+        if patch_index.find(patch_input, patch.children, doc_input, cursor[0].key).len() > 0 {
+            hits += 1
+        }
+        cursor = cursor[0].next
+    }
+    assert_eq(hits, 128)
+    let dir1_comparisons = patch_index.comparisons
+    patch_index.release()
+
+    let mut original_index = JsonMemberIndex.new()
+    assert(original_index.activate(doc_input, doc.children, 256))
+    let mut new_keys = 0
+    cursor = patch.children
+    while cursor.len() > 0 {
+        if original_index.find(doc_input, doc.children, patch_input, cursor[0].key).len() == 0 {
+            new_keys += 1
+        }
+        cursor = cursor[0].next
+    }
+    assert_eq(new_keys, 128)
+    let total_comparisons = dir1_comparisons + original_index.comparisons
+    // Quadratic merge patch would require ~131,072 comparisons; indexed O(N+M) is ~256.
+    assert(total_comparisons <= 512)
 }

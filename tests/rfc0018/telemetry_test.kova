@@ -1,20 +1,9 @@
-package main
-
 import std.bytes.bitpack.{BitpackErr, BitpackOrder, BitpackReader}
 import std.json.{JsonProjectErr, JsonSliceCursor, slice_eq_str}
 import std.text.{ByteScanner, LexRule, MatchPolicy, compile_lexer}
 
 @pure
 extern "C" fn keel_rt_audit_alloc_total() -> u64
-
-const TELEMETRY_LEXER = comptime compile_lexer[3](
-    MatchPolicy.Longest,
-    [
-        LexRule { pattern: "[a-z][a-z0-9_]*=", tag: 1 },
-        LexRule { pattern: "[0-9]+", tag: 2 },
-        LexRule { pattern: "[ \t,]+", tag: 3 },
-    ],
-)
 
 enum GatewayErr {
     MalformedFrame,
@@ -104,10 +93,18 @@ fn route_telemetry_packet(datagram: []u8) -> Result[u64, GatewayErr] {
     if ttl == 0 { return Ok(0) }
 
     let tail = rest[header.length..rest.len()]
+    let lexer = comptime compile_lexer[3](
+        MatchPolicy.Longest,
+        [
+            LexRule { pattern: "[a-z][a-z0-9_]*=", tag: 1 },
+            LexRule { pattern: "[0-9]+", tag: 2 },
+            LexRule { pattern: "[ \t,]+", tag: 3 },
+        ],
+    ) catch { return Err(GatewayErr.LexError) }
     let mut scanner = ByteScanner { input: tail, cursor: 0 }
     let mut total = builtin.lossy_to[u64](ttl)
     while !scanner.is_eof() {
-        let token = TELEMETRY_LEXER.next(mut scanner) catch { return Err(GatewayErr.LexError) }
+        let token = lexer.next(mut scanner) catch { return Err(GatewayErr.LexError) }
         let Some(span) = token else { break }
         if span.tag == 2 {
             let Some(value) = scanner.parse_u64_span(span) else { return Err(GatewayErr.LexError) }

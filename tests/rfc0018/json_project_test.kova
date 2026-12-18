@@ -1,5 +1,3 @@
-package main
-
 import std.json.{JsonProject, JsonProjectErr, JsonProjectOwned, JsonSliceCursor,
                  json_field, project_slice, project_slice_with, project_slice_with_scratch, slice_eq_str}
 
@@ -291,4 +289,337 @@ fn json_projection_depth() -> void {
         Err(JsonProjectErr.MaxDepthExceeded) => {},
         _ => assert(false),
     }
+}
+
+fn assert_f64_bits_slice(bytes: []u8, expected_bits: u64) -> void {
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut cursor = JsonSliceCursor { input: bytes }
+    let result = cursor.read_f64()
+    let eof = cursor.expect_eof()
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+    match result {
+        Ok(value) => assert_eq(builtin.bitcast[u64](value), expected_bits),
+        Err(_) => assert(false),
+    }
+    assert(eof.is_ok())
+}
+
+fn assert_f64_bits(text: String, expected_bits: u64) -> void {
+    // Fill backing storage with non-NUL ASCII '9' to catch any NUL-dependent OOB read.
+    let mut buffer: [128]u8 = [57; 128]
+    assert(text.len() <= buffer.len())
+    let mut i = 0
+    while i < text.len() {
+        buffer[i] = text[i]
+        i += 1
+    }
+    assert_f64_bits_slice(buffer[0..i], expected_bits)
+}
+
+fn assert_f64_err(text: String, expected: JsonProjectErr) -> void {
+    let mut buffer: [128]u8 = [57; 128]
+    assert(text.len() <= buffer.len())
+    let mut i = 0
+    while i < text.len() {
+        buffer[i] = text[i]
+        i += 1
+    }
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let mut cursor = JsonSliceCursor { input: buffer[0..i] }
+    let result = cursor.read_f64()
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+    match result {
+        Err(error) => assert(error == expected),
+        Ok(_) => assert(false),
+    }
+}
+
+@test("read_f64 matches IEEE 754 binary64 bits across bounds, subnormals, rounding, and special values")
+fn json_f64_binary64_matrix() -> void {
+    // Special values: +0, -0, huge exponents
+    assert_f64_bits("0", 0x0000000000000000)
+    assert_f64_bits("0.0", 0x0000000000000000)
+    assert_f64_bits("0e99999999999999999999", 0x0000000000000000)
+    assert_f64_bits("-0", 0x8000000000000000)
+    assert_f64_bits("-0.0", 0x8000000000000000)
+    assert_f64_bits("-0e99999999999999999999", 0x8000000000000000)
+    assert_f64_bits("-0e-99999999999999999999", 0x8000000000000000)
+    assert_f64_bits("1e-99999999999999999999", 0x0000000000000000)
+    assert_f64_bits("-1e-99999999999999999999", 0x8000000000000000)
+    assert_f64_err("1e99999999999999999999", JsonProjectErr.InvalidNumber)
+    assert_f64_err("-1e99999999999999999999", JsonProjectErr.InvalidNumber)
+
+    // Upper bound: max finite binary64 and adjacent overflow boundary
+    assert_f64_bits("1.7976931348623157e308", 0x7fefffffffffffff)
+    assert_f64_bits("-1.7976931348623157e308", 0xffefffffffffffff)
+    assert_f64_bits("1.7976931348623158079372897140529e308", 0x7fefffffffffffff)
+    assert_f64_err("1.7976931348623159e308", JsonProjectErr.InvalidNumber)
+    assert_f64_err("-1.7976931348623159e308", JsonProjectErr.InvalidNumber)
+    assert_f64_err("1e309", JsonProjectErr.InvalidNumber)
+    assert_f64_err("-1e309", JsonProjectErr.InvalidNumber)
+
+    // Subnormals and underflow
+    assert_f64_bits("5e-324", 0x0000000000000001)
+    assert_f64_bits("4.9406564584124654e-324", 0x0000000000000001)
+    assert_f64_bits("2.4703282292062328e-324", 0x0000000000000001)
+    assert_f64_bits("2.4703282292062327e-324", 0x0000000000000000)
+    assert_f64_bits("1e-320", 0x00000000000007e8)
+    assert_f64_bits("2.2250738585072009e-308", 0x000fffffffffffff)
+    assert_f64_bits("2.2250738585072014e-308", 0x0010000000000000)
+    assert_f64_bits("1e-325", 0x0000000000000000)
+    assert_f64_bits("-1e-325", 0x8000000000000000)
+
+    // Rounding: critical decimals, long decimals, and ties-to-even
+    assert_f64_bits("0.1", 0x3fb999999999999a)
+    assert_f64_bits("0.2", 0x3fc999999999999a)
+    assert_f64_bits("0.3", 0x3fd3333333333333)
+    assert_f64_bits("3.1415926535897932384626433832795", 0x400921fb54442d18)
+    assert_f64_bits("9007199254740992.5", 0x4340000000000000)
+    assert_f64_bits("9007199254740993.5", 0x4340000000000001)
+    assert_f64_bits("1.00000000000000011102230246251565404236316680908203125", 0x3ff0000000000000)
+    assert_f64_bits("1.000000000000000111022302462515654042363166809082031250000000000001", 0x3ff0000000000001)
+    assert_f64_bits("1.00000000000000033306690738754696212708950042724609375", 0x3ff0000000000002)
+
+    // Syntax and type mismatch checks
+    assert_f64_err("true", JsonProjectErr.TypeMismatch)
+    assert_f64_err("-true", JsonProjectErr.InvalidNumber)
+    assert_f64_err("01", JsonProjectErr.InvalidNumber)
+    assert_f64_err("1.", JsonProjectErr.InvalidNumber)
+    assert_f64_err("1e", JsonProjectErr.InvalidNumber)
+    assert_f64_err("1e+", JsonProjectErr.InvalidNumber)
+    assert_f64_err("1.5x", JsonProjectErr.InvalidNumber)
+}
+
+@test("read_f64 handles exponent compensation with long mantissas and keeps cursor state on overflow")
+fn json_f64_exponent_compensation_and_cursor_state() -> void {
+    // 1 followed by 350 zeros + "e-350" == 1.0
+    let mut big_one: [384]u8 = [57; 384]
+    big_one[0] = 49
+    let mut i = 1
+    while i <= 350 {
+        big_one[i] = 48
+        i += 1
+    }
+    big_one[351] = 101
+    big_one[352] = 45
+    big_one[353] = 51
+    big_one[354] = 53
+    big_one[355] = 48
+    assert_f64_bits_slice(big_one[0..356], 0x3ff0000000000000)
+
+    // 17976931348623157 followed by 350 zeros + "e-58" == max finite binary64
+    let prefix = "17976931348623157"
+    let mut big_max: [400]u8 = [57; 400]
+    let mut p = 0
+    while p < prefix.len() {
+        big_max[p] = prefix[p]
+        p += 1
+    }
+    let mut z = 0
+    while z < 350 {
+        big_max[p] = 48
+        p += 1
+        z += 1
+    }
+    big_max[p] = 101
+    big_max[p + 1] = 45
+    big_max[p + 2] = 53
+    big_max[p + 3] = 56
+    let big_max_len = p + 4
+    assert_f64_bits_slice(big_max[0..big_max_len], 0x7fefffffffffffff)
+
+    // 0. followed by 350 zeros + "1e351" == 1.0
+    let mut tiny_one: [384]u8 = [57; 384]
+    tiny_one[0] = 48
+    tiny_one[1] = 46
+    let mut k = 0
+    while k < 350 {
+        tiny_one[2 + k] = 48
+        k += 1
+    }
+    tiny_one[352] = 49
+    tiny_one[353] = 101
+    tiny_one[354] = 51
+    tiny_one[355] = 53
+    tiny_one[356] = 49
+    assert_f64_bits_slice(tiny_one[0..357], 0x3ff0000000000000)
+
+    // Overflow inside an object must not advance cursor or mark value finished
+    with_json_input("{\"v\":1e309}", |bytes: []u8| -> void {
+        let mut cursor = JsonSliceCursor { input: bytes }
+        assert(cursor.expect_object_start().is_ok())
+        assert(cursor.next_object_key_slice().is_ok())
+        match cursor.read_f64() {
+            Err(JsonProjectErr.InvalidNumber) => {},
+            _ => assert(false),
+        }
+        // Because finish_value was not called, next_object_key_slice still sees pending value,
+        // and skip_value can still consume the unadvanced number token and finish the object.
+        match cursor.next_object_key_slice() {
+            Err(JsonProjectErr.InvalidSyntax) => {},
+            _ => assert(false),
+        }
+        assert(cursor.skip_value().is_ok())
+        match cursor.next_object_key_slice() {
+            Ok(None) => {},
+            _ => assert(false),
+        }
+        assert(cursor.expect_eof().is_ok())
+    })
+}
+
+@no_alloc
+@no_suspend
+fn project_nested_surrogate(bytes: []u8, scratch: []mut u8) -> Result[bool, JsonProjectErr] {
+    let mut cursor = JsonSliceCursor { input: bytes }
+    cursor.expect_object_start()?
+    let Some(k0) = cursor.next_object_key_into_scratch(scratch)? else { return Ok(false) }
+    if !slice_eq_str(k0, "skip") { return Ok(false) }
+    cursor.skip_value()?
+    let Some(k1) = cursor.next_object_key_into_scratch(scratch)? else { return Ok(false) }
+    if !slice_eq_str(k1, "n") { return Ok(false) }
+    cursor.expect_object_start()?
+    let Some(nk) = cursor.next_object_key_into_scratch(scratch)? else { return Ok(false) }
+    let nv = cursor.read_slice_into_scratch(scratch)?
+    if let Some(_) = cursor.next_object_key_into_scratch(scratch)? { return Ok(false) }
+    if let Some(_) = cursor.next_object_key_into_scratch(scratch)? { return Ok(false) }
+    cursor.expect_eof()?
+    return Ok(slice_eq_str(nk, "k😀") && slice_eq_str(nv, "v😀"))
+}
+
+@test("Unicode surrogate validation is identical across root strings, nested keys/values, and skipped paths")
+fn json_surrogate_validation_consistency() -> void {
+    // Valid surrogate pair: root string (scratch & skip)
+    with_json_input("\"\\uD83D\\uDE00\"", |bytes: []u8| -> void {
+        let scratch: []mut u8 = [0, 0, 0, 0, 0, 0, 0, 0]
+        let before = unsafe { keel_rt_audit_alloc_total() }
+        let mut dec = JsonSliceCursor { input: bytes }
+        let decoded = dec.read_slice_into_scratch(scratch)
+        let dec_eof = dec.expect_eof()
+        let mut sk = JsonSliceCursor { input: bytes }
+        let skipped = sk.skip_value()
+        let sk_eof = sk.expect_eof()
+        let after = unsafe { keel_rt_audit_alloc_total() }
+        assert_eq(after, before)
+        match decoded {
+            Ok(slice) => assert(slice_eq_str(slice, "😀")),
+            Err(_) => assert(false),
+        }
+        assert(dec_eof.is_ok())
+        assert(skipped.is_ok())
+        assert(sk_eof.is_ok())
+    })
+
+    // Invalid escapes: lone high, lone low, mismatched pairs, truncated closed escapes
+    let invalid_strings: [8]String = [
+        "\"\\uD800\"",
+        "\"\\uDBFF\"",
+        "\"\\uDC00\"",
+        "\"\\uDFFF\"",
+        "\"\\uD83D\\u0041\"",
+        "\"\\uD83D\\uD83D\"",
+        "\"\\uD83D\\n\"",
+        "\"\\uD83D\\uDE\"",
+    ]
+    let mut i = 0
+    while i < invalid_strings.len() {
+        with_json_input(invalid_strings[i], |bytes: []u8| -> void {
+            let scratch: []mut u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            let before = unsafe { keel_rt_audit_alloc_total() }
+            let mut dec = JsonSliceCursor { input: bytes }
+            let dec_res = dec.read_slice_into_scratch(scratch)
+            let mut sk = JsonSliceCursor { input: bytes }
+            let sk_res = sk.skip_value()
+            let after = unsafe { keel_rt_audit_alloc_total() }
+            assert_eq(after, before)
+            match dec_res {
+                Err(JsonProjectErr.InvalidEscape) => {},
+                _ => assert(false),
+            }
+            match sk_res {
+                Err(JsonProjectErr.InvalidEscape) => {},
+                _ => assert(false),
+            }
+        })
+        i += 1
+    }
+
+    // Truncated escapes at EOF must return UnexpectedEof consistently
+    let eof_strings: [4]String = [
+        "\"\\u12",
+        "\"\\uD83D",
+        "\"\\uD83D\\",
+        "\"\\uD83D\\uDE",
+    ]
+    let mut j = 0
+    while j < eof_strings.len() {
+        with_json_input(eof_strings[j], |bytes: []u8| -> void {
+            let scratch: []mut u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            let mut dec = JsonSliceCursor { input: bytes }
+            match dec.read_slice_into_scratch(scratch) {
+                Err(JsonProjectErr.UnexpectedEof) => {},
+                _ => assert(false),
+            }
+            let mut sk = JsonSliceCursor { input: bytes }
+            match sk.skip_value() {
+                Err(JsonProjectErr.UnexpectedEof) => {},
+                _ => assert(false),
+            }
+        })
+        j += 1
+    }
+
+    // Nested object keys, nested values, and skipped paths
+    // 1. Valid surrogate pair in skipped nested object/array & projected nested key/value
+    with_json_input("{\"skip\":{\"k\\uD83D\\uDE00\":[\"\\uD83D\\uDE00\"]},\"n\":{\"k\\uD83D\\uDE00\":\"v\\uD83D\\uDE00\"}}", |bytes: []u8| -> void {
+        let scratch: []mut u8 = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let before = unsafe { keel_rt_audit_alloc_total() }
+        let matched = project_nested_surrogate(bytes, scratch)
+        let after = unsafe { keel_rt_audit_alloc_total() }
+        assert_eq(after, before)
+        match matched {
+            Ok(ok) => assert(ok),
+            Err(_) => assert(false),
+        }
+    })
+
+    // 2. Invalid surrogate in nested object key (decoded and skipped)
+    with_json_input("{\"n\":{\"bad\\uD800\":\"ok\"}}", |bytes: []u8| -> void {
+        let scratch: []mut u8 = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let mut dec = JsonSliceCursor { input: bytes }
+        assert(dec.expect_object_start().is_ok())
+        assert(dec.next_object_key_into_scratch(scratch).is_ok())
+        assert(dec.expect_object_start().is_ok())
+        match dec.next_object_key_into_scratch(scratch) {
+            Err(JsonProjectErr.InvalidEscape) => {},
+            _ => assert(false),
+        }
+        let mut sk = JsonSliceCursor { input: bytes }
+        match sk.skip_value() {
+            Err(JsonProjectErr.InvalidEscape) => {},
+            _ => assert(false),
+        }
+    })
+
+    // 3. Invalid surrogate in nested value and skipped sibling path
+    with_json_input("{\"noise\":[\"\\uDC00\"],\"qps\":10,\"active\":true}", |bytes: []u8| -> void {
+        match project_slice[ScalarQuota](bytes) {
+            Err(JsonProjectErr.InvalidEscape) => {},
+            _ => assert(false),
+        }
+    })
+    with_json_input("{\"noise\":{\"bad\\uD83D\\u0041\":1},\"qps\":10,\"active\":true}", |bytes: []u8| -> void {
+        match project_slice[ScalarQuota](bytes) {
+            Err(JsonProjectErr.InvalidEscape) => {},
+            _ => assert(false),
+        }
+    })
 }
