@@ -50,7 +50,7 @@ import stage1.pir.cbpir_format.{
     CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
     CBPIR_OP_STORE, CBPIR_OP_STRING_SUB, CBPIR_OP_STR_CONCAT,
     CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
-    CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP,
+    CBPIR_MEM_PUSH, CBPIR_OP_MEM_OP, CBPIR_OP_WHILE, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP,
     CBPIR_PAT_DEFAULT, CBPIR_PAT_ERR, CBPIR_PAT_INT, CBPIR_PAT_NONE_OPT, CBPIR_PAT_OK,
     CBPIR_PAT_SOME, CBPIR_PAT_VARIANT,
     CBPIR_TY_ARRAY, CBPIR_TY_DYN, CBPIR_TY_ENUM, CBPIR_TY_F32, CBPIR_TY_PTR_MUT, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_TY_STRING,
@@ -661,13 +661,31 @@ pub fn h2c_lower_expr(mut ctx: H2cCtx, mut pb: PodBuilder, expr_id: u32) -> Resu
         pb.has_coro = true
         out_id = pb.emit_val(CBPIR_OP_SELECT_WAIT, CBPIR_IF_FAIR, cb_ty, 0, 0, 0, e.span)
     } else if e.kind == HIR_EXPR_WITH || e.kind == HIR_EXPR_BLOCK || e.kind == HIR_EXPR_UNSAFE {
+        let mut binding: u32 = CBPIR_NONE
+        if e.kind == HIR_EXPR_WITH && e.data1 != 0 && e.data2 != HIR_NONE {
+            let mgr = ctx.hir.pool.type_row(ctx.hir.exprs.index_get(hir_i64(e.data2)).type_id)
+            if ctx.hir.pool.sym_text(mgr.name_sym) == "ArenaMgr" {
+                let rm = h2c_lower_expr(mut ctx, pb, e.data2)?
+                pb = rm.1
+                let handle = pb.emit_val(CBPIR_OP_FIELD, 0, ctx.i64_tid, rm.0, 0, ctx.pool.intern_sym("handle")?, e.span)
+                let args = h2c_u32(ctx.pool.extra_u32.len())
+                let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+                let _ = ctx.pool.push_extra(handle)?
+                binding = pb.emit_val(CBPIR_OP_MEM_OP, 0, ctx.void_tid, args, 2, CBPIR_MEM_PUSH, e.span)
+            }
+        }
         let rb = h2c_lower_block(mut ctx, pb, e.data0, 0)?
         let blk_id = rb.0
         pb = rb.1
         let estart = h2c_u32(ctx.pool.extra_u32.len())
+        if binding != CBPIR_NONE {
+            let _ = ctx.pool.push_extra(CBPIR_XTAG_VALUE)?
+            let _ = ctx.pool.push_extra(binding)?
+        }
         let _ = ctx.pool.push_extra(CBPIR_XTAG_BLOCK)?
         let _ = ctx.pool.push_extra(blk_id)?
-        out_id = pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, estart, 2, 0, e.span)
+        let argc: u32 = if binding != CBPIR_NONE { 4 } else { 2 }
+        out_id = pb.emit_val(CBPIR_OP_WITH_EXPR, 0, cb_ty, estart, argc, 0, e.span)
     } else if e.kind == HIR_EXPR_CLOSURE {
         let rc = h2c_lower_closure_expr(mut ctx, pb, expr_id, false)?
         out_id = rc.0
