@@ -1296,7 +1296,14 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (!eval_val(fctx, targs[1].payload, count, err)) return false;
         uint64_t width = std::max<uint64_t>(1u, el.size);
         auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
-        auto* size = builder_.CreateMul(count.v, llvm::ConstantInt::get(i64_ty, width), "", true, true);
+        if (!count.v->getType()->isIntegerTy()) {
+            err = "cbpir: TYPED_ALLOC requires an integer count";
+            return false;
+        }
+        auto* n = builder_.CreateSExtOrTrunc(count.v, i64_ty);
+        emit_trap_if(fctx, builder_.CreateICmpUGT(n, llvm::ConstantInt::get(i64_ty, INT64_MAX / width)),
+                     2, "typed allocation size out of range");
+        auto* size = builder_.CreateMul(n, llvm::ConstantInt::get(i64_ty, width), "", true, true);
         llvm::Value* ptr = nullptr;
         if (!emit_arena_alloc(fctx, llvm::ConstantPointerNull::get(types_.ptr_type()), size, el.align, ptr)) {
             return false;
