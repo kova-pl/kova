@@ -1753,6 +1753,37 @@ fn check_scope_arena_return_lint(input_scope: InputScope, decl_scope: DeclScope,
     }
 }
 
+fn leave_arena_loop(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, loop_pos: i64, saved: i64) {
+    let rf = region_facts_of(frame_scope)
+    let cur_depth = rf.arena_loop_mem_depth
+    let cur_alloc = rf.arena_loop_has_alloc
+    let cur_guard = rf.arena_loop_has_guard
+    let prev_depth = saved >> 2
+    let prev_alloc = (saved >> 1) & 1
+    let prev_guard = saved & 1
+    state_set_arena_loop_mem_depth(frame_scope, prev_depth)
+    state_set_arena_loop_has_alloc(frame_scope, prev_alloc)
+    state_set_arena_loop_has_guard(frame_scope, prev_guard)
+    if cur_depth > 0 && cur_alloc != 0 && cur_guard == 0 && loop_pos >= 0 {
+        let pkg_id = token_package(source_snapshot_of(input_scope), loop_pos)
+        if contains_number(source_snapshot_of(input_scope).distribution_source_modules, pkg_id) { return }
+        warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, loop_pos, "arena_loop_growth",
+            "loop inside `with (mem: ...)` allocates into the enclosing arena without resetting or scoping per iteration; help: wrap each iteration in a short-lived ScopeArena.scoped(...) or call scratch.step(...) / arena.reset() per iteration")
+    }
+}
+
+fn check_unbounded_ambient_arena_lint(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64) {
+    if pos < 0 { return }
+    let pkg_id = token_package(source_snapshot_of(input_scope), pos)
+    if contains_number(source_snapshot_of(input_scope).distribution_source_modules, pkg_id) { return }
+    if effective_policy(input_scope, decl_scope, frame_scope, pos, "unbounded_arena") == POLICY_ALLOW ||
+        effective_policy(input_scope, decl_scope, frame_scope, pos, "unbounded_arena_literal") == POLICY_ALLOW {
+        return
+    }
+    warn_policy(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, "unbounded_ambient_arena",
+        "passing `ArenaMgr.unbounded()` into ambient `with (mem: ...)` risks unbounded arena bloat; help: prefer a bounded short-lived ScopeArena.new(budget) / ScopeArena.scoped(...) for ambient with (mem: ...), or use default RAII heap / ObjectPool for long-lived allocations")
+}
+
 fn experimental_use(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameScope, report_scope: ReportScope, request_scope: RequestScope, pos: i64, owner: String, marker: i64, symbol: String) {
     if pos < 0 || contains_number(source_snapshot_of(input_scope).distribution_source_modules, token_package(source_snapshot_of(input_scope), pos)) ||
         experimental_opt_in(input_scope, frame_scope, report_scope, request_scope, pos, owner) { return }

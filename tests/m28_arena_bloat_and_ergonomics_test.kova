@@ -1,0 +1,134 @@
+package test_m28_arena_bloat
+
+import std.mem.{ArenaMgr, ByteSize}
+import std.mem.scope_arena.{ScopeArena, ArenaErr}
+import std.mem.audit.{
+    ArenaStats,
+    audit_arena_reset,
+    audit_arena_stats,
+    audit_arena_threshold_bytes,
+    audit_assert_zero_leaks,
+    audit_reset,
+    audit_set_enabled,
+}
+import std.fmt.{fmt_i64}
+
+fn test_scoped_1000_iterations() -> void {
+    audit_arena_reset()
+    let mut total_len: i64 = 0
+    for _ in 0..1000 {
+        let n = ScopeArena.scoped(65536, || -> i64 {
+            let s = "scoped-iteration-payload-" + fmt_i64(42) + "-0123456789abcdef"
+            return s.len()
+        })
+        total_len += n
+    }
+    assert(total_len > 30000)
+    let st = audit_arena_stats()
+    assert_eq(st.bloat_warnings, 0)
+    // Peak bytes per arena must stay bounded to a single iteration (well under 8 KiB),
+    // NOT 1000 iterations accumulated.
+    assert(st.peak_bytes > 0)
+    assert(st.peak_bytes < 8192)
+}
+
+fn test_step_1000_iterations() -> Result[void, ArenaErr] {
+    audit_arena_reset()
+    let mut scratch = ScopeArena.named(262144, "bounded_step_scratch")?
+    assert_eq(scratch.label(), "bounded_step_scratch")
+    let mut total_len: i64 = 0
+    for _ in 0..1000 {
+        let n = scratch.step(|| -> i64 {
+            let s = "step-iteration-payload-" + fmt_i64(99) + "-0123456789abcdef0123456789abcdef"
+            return s.len()
+        })
+        total_len += n
+    }
+    assert(total_len > 50000)
+    assert_eq(scratch.reset_count(), 1000)
+    assert_eq(scratch.chunk_count(), 1)
+    assert_eq(scratch.bytes_used(), 0)
+    assert(scratch.peak_bytes() > 0)
+    assert(scratch.peak_bytes() < 8192)
+
+    let st = audit_arena_stats()
+    assert_eq(st.reset_count, 1000)
+    assert_eq(st.bloat_warnings, 0)
+    assert(st.peak_bytes > 0)
+    assert(st.peak_bytes < 8192)
+    return Ok(void)
+}
+
+fn test_monotonic_scope_arena_bloat() -> Result[void, ArenaErr] {
+    audit_arena_reset()
+    let chunk: [1024]u8 = [65; 1024]
+    {
+        let mut leaky = ScopeArena.named(262144, "monotonic_leak_demo")?
+        for _ in 0..80 {
+            let _ = leaky.alloc_slice_copy[u8](chunk[..])?
+        }
+        assert_eq(leaky.reset_count(), 0)
+        assert(leaky.peak_bytes() >= 81920)
+        assert(leaky.alloc_count() >= 80)
+    }
+    let st = audit_arena_stats()
+    assert_eq(st.reset_count, 0)
+    assert(st.peak_bytes >= 81920)
+    let threshold = audit_arena_threshold_bytes()
+    if threshold > 0 && threshold <= 81920 {
+        assert_eq(st.bloat_warnings, 1)
+    } else {
+        assert_eq(st.bloat_warnings, 0)
+    }
+    return Ok(void)
+}
+
+fn test_monotonic_arena_mgr_bloat() -> void {
+    audit_arena_reset()
+    let mgr = ArenaMgr.named(ByteSize.b(524288), "monotonic_mgr_demo")
+    {
+        let mut total: i64 = 0
+        let block = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        @allow(arena_growth, reason: "intentional monotonic ArenaMgr growth to exercise M28 runtime bloat warning")
+        with (mem: mgr) {
+            for _ in 0..700 {
+                let s = block + block + block
+                total += s.len()
+            }
+        }
+        assert(total > 100000)
+    }
+    mgr.destroy()
+    let st = audit_arena_stats()
+    assert(st.peak_bytes >= 65536)
+    let threshold = audit_arena_threshold_bytes()
+    if threshold > 0 && threshold <= 65536 {
+        assert_eq(st.bloat_warnings, 1)
+    }
+}
+
+fn main() -> i64 {
+    audit_set_enabled(true)
+    audit_reset()
+
+    test_scoped_1000_iterations()
+    let step_res = test_step_1000_iterations()
+    if step_res.is_err() {
+        println("FAIL: test_step_1000_iterations")
+        return 1
+    }
+    let mono_res = test_monotonic_scope_arena_bloat()
+    if mono_res.is_err() {
+        println("FAIL: test_monotonic_scope_arena_bloat")
+        return 2
+    }
+    test_monotonic_arena_mgr_bloat()
+
+    let leak_res = audit_assert_zero_leaks()
+    if leak_res.is_err() {
+        println("FAIL: audit_assert_zero_leaks")
+        return 3
+    }
+    println("M28_ARENA_BLOAT_PASS")
+    return 0
+}

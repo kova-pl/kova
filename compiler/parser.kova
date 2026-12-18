@@ -2224,10 +2224,18 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     let old_loans = loan_facts_of(frame_scope).receiver_loans
     state_set_receiver_loans(frame_scope, 0)
     let old_arena = region_facts_of(frame_scope).arena_context
+    let old_mem_with = region_facts_of(frame_scope).mem_with_depth
+    let old_arena_loop_depth = region_facts_of(frame_scope).arena_loop_mem_depth
+    let old_arena_loop_alloc = region_facts_of(frame_scope).arena_loop_has_alloc
+    let old_arena_loop_guard = region_facts_of(frame_scope).arena_loop_has_guard
     let old_island_memory = region_facts_of(frame_scope).island_memory
     let old_evacuation = region_facts_of(frame_scope).arena_evacuation_frame
     state_set_island_return(frame_scope, 0)
     state_set_arena_context(frame_scope, 0)
+    state_set_mem_with_depth(frame_scope, 0)
+    state_set_arena_loop_mem_depth(frame_scope, 0)
+    state_set_arena_loop_has_alloc(frame_scope, 0)
+    state_set_arena_loop_has_guard(frame_scope, 0)
     state_set_island_memory(frame_scope, 0)
     state_set_arena_evacuation_frame(frame_scope, 0)
     let old_placed: i64 = region_facts_of(frame_scope).placed_refs
@@ -2365,6 +2373,10 @@ fn parse_closure_with_policy(input_scope: InputScope, decl_scope: DeclScope, fra
     state_set_receiver_loans(frame_scope, old_loans)
     if scoped != 0 { record_scoped_callback_reads(input_scope, frame_scope, report_scope, request_scope, pos, captures) }
     state_set_arena_context(frame_scope, old_arena)
+    state_set_mem_with_depth(frame_scope, old_mem_with)
+    state_set_arena_loop_mem_depth(frame_scope, old_arena_loop_depth)
+    state_set_arena_loop_has_alloc(frame_scope, old_arena_loop_alloc)
+    state_set_arena_loop_has_guard(frame_scope, old_arena_loop_guard)
     state_set_island_memory(frame_scope, old_island_memory)
     state_set_arena_evacuation_frame(frame_scope, old_evacuation)
     state_set_loop_depth(frame_scope, old_loop)
@@ -3590,6 +3602,10 @@ fn parse_method_call_with_type_parameter(input_scope: InputScope, decl_scope: De
     }
     if id >= 0 {
         lint_record_blocking(input_scope, decl_scope, frame_scope, report_scope, pos, id)
+        if !instance && (name == "unbounded" || name == "default") &&
+            kind == AGG_STRUCT && aggregate_base_name(input_scope, decl_scope, owner) == "ArenaMgr" {
+            state_set_last_expr_unbounded_arena(frame_scope, 1)
+        }
         if !instance && name == "default" && st_hir_lint_findings(report_scope).is_some() &&
             kind == AGG_STRUCT && aggregate_base_name(input_scope, decl_scope, owner) == "ArenaMgr" &&
             package_name(input_scope, ivec_get(decl_table_of(decl_scope).fn_positions, id)) == "std.mem" {
@@ -4623,7 +4639,9 @@ fn parse_for_stmt(input_scope: InputScope, decl_scope: DeclScope, frame_scope: F
         svec_get(exprs, 0), svec_get(exprs, 1))
     let depth: i64 = body_frame_of(frame_scope).loop_depth
     state_set_loop_depth(frame_scope, depth + 1)
+    let saved_arena_loop = enter_arena_loop(frame_scope)
     parse_vector_loop_body(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, base)
+    leave_arena_loop(input_scope, decl_scope, frame_scope, report_scope, request_scope, subject, saved_arena_loop)
     flow_leave_loop(frame_scope, loop)
     state_set_loop_depth(frame_scope, depth)
     restore_vars(frame_scope, base)
@@ -4680,7 +4698,9 @@ fn parse_native_for(input_scope: InputScope, decl_scope: DeclScope, frame_scope:
     } else {
         emit_loop_binding(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, first, element, item)
     }
+    let saved_arena_loop = enter_arena_loop(frame_scope)
     let _body: String = parse_block(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false)
+    leave_arena_loop(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, saved_arena_loop)
     flow_exit_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, base, cur_pos(frame_scope) - 1)
     flow_leave_loop(frame_scope, loop)
     state_set_loop_depth(frame_scope, depth)
@@ -4746,7 +4766,9 @@ fn parse_container_for(input_scope: InputScope, decl_scope: DeclScope, frame_sco
         item = "(orelse " + container_call(decl_scope, next, receiver, "") + " (block (break)))"
     }
     emit_container_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, first, second, item_ty, item)
+    let saved_arena_loop = enter_arena_loop(frame_scope)
     let _body: String = parse_block(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false)
+    leave_arena_loop(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos, saved_arena_loop)
     flow_exit_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, base, cur_pos(frame_scope) - 1)
     flow_leave_loop(frame_scope, loop)
     state_set_loop_depth(frame_scope, depth)
@@ -4801,7 +4823,10 @@ fn parse_let(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameS
     set_array_view(frame_scope, "", -1, 0)
     let previous_loans = loan_facts_of(frame_scope).string_loans
     let enclosing = begin_sensitive_expression(frame_scope)
+    state_set_last_expr_unbounded_arena(frame_scope, 0)
     let mut init: String = parse_expected(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty)
+    let is_unbounded_arena_init = region_facts_of(frame_scope).last_expr_unbounded_arena
+    state_set_last_expr_unbounded_arena(frame_scope, 0)
     lint_record_initializer(input_scope, decl_scope, frame_scope, report_scope, name_pos, init_pos, cur_pos(frame_scope), init)
     let sensitivity = end_sensitive_value(frame_scope, enclosing, init_pos)
     if sensitivity != 0 { mark_sensitive_expression(frame_scope) }
@@ -4860,6 +4885,9 @@ fn parse_let(input_scope: InputScope, decl_scope: DeclScope, frame_scope: FrameS
     let bytes = if is_mut == 0 { owned_bytes_evidence(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty, init) } else { -1 }
     let name = reg_var(input_scope, decl_scope, frame_scope, name_pos, ty, is_mut)
     let binding = var_count(frame_scope) - 1
+    if is_unbounded_arena_init != 0 {
+        let _uav = ivec_push(region_facts_of(frame_scope).unbounded_arena_vars, ivec_get(local_table_of(frame_scope).var_positions, binding))
+    }
     hir_lint_local(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, binding, false, false)
     ivec_set(local_table_of(frame_scope).var_bytes_evidence, binding, bytes)
     if aggregate_kind(decl_scope, ty) == AGG_SLICE && is_mut == 0 {
@@ -5339,7 +5367,9 @@ fn parse_annotated_stmt(input_scope: InputScope, decl_scope: DeclScope, frame_sc
         }
         let depth: i64 = body_frame_of(frame_scope).loop_depth
         state_set_loop_depth(frame_scope, depth + 1)
+        let saved_arena_loop = enter_arena_loop(frame_scope)
         let _body: String = parse_block(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false)
+        leave_arena_loop(input_scope, decl_scope, frame_scope, report_scope, request_scope, first, saved_arena_loop)
         if analysis_index_of(report_scope).analysis_site_index != 0 {
             record_analysis_site(frame_scope, eval_scope, emit_scope, report_scope, ANALYSIS_WHILE, first, cur_pos(frame_scope) - 1, -1, 0, "")
         }
@@ -5562,7 +5592,9 @@ fn parse_while_let(input_scope: InputScope, decl_scope: DeclScope, frame_scope: 
     }
     activate_pattern_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, group.bindings, base, false, true)
     emit_pattern_bindings(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, group.bindings, selector)
+    let saved_arena_loop = enter_arena_loop(frame_scope)
     let _body: String = parse_block(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, false)
+    leave_arena_loop(input_scope, decl_scope, frame_scope, report_scope, request_scope, pattern_pos, saved_arena_loop)
     flow_exit_bindings(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, base, cur_pos(frame_scope) - 1)
     flow_leave_loop(frame_scope, loop)
     state_set_loop_depth(frame_scope, depth)
@@ -5741,10 +5773,12 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
     let with_pos: i64 = cur_pos(frame_scope)
     let ambient: i64 = region_facts_of(frame_scope).ambient_manager_depth
     let outer_arena = region_facts_of(frame_scope).arena_context
+    let outer_mem_with = region_facts_of(frame_scope).mem_with_depth
     let outer_island_memory = region_facts_of(frame_scope).island_memory
     let outer_evacuation = region_facts_of(frame_scope).arena_evacuation_frame
     let mut arena_evacuation = 0
     let mut body_arena = outer_arena
+    let mut body_mem_with = outer_mem_with
     let mut body_island_memory = outer_island_memory
     let mut body_ambient = ambient
     let kinds: i64 = ivec_new()
@@ -5807,7 +5841,10 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
         }
         let expected_rhs: i64 = if custom_payload_ty >= 0 { custom_payload_ty } else { -1 }
         let rhs_pos: i64 = cur_pos(frame_scope)
+        state_set_last_expr_unbounded_arena(frame_scope, 0)
         let mut raw: String = parse_scoped_expr(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, expected_rhs)
+        let rhs_unbounded_arena = region_facts_of(frame_scope).last_expr_unbounded_arena
+        state_set_last_expr_unbounded_arena(frame_scope, 0)
         let mut ty: i64 = get_last_ty(body_frame_of(frame_scope))
         if custom_payload_ty >= 0 && ty >= 0 {
             raw = coerce_value(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, rhs_pos, custom_payload_ty, raw, "task-local context value")
@@ -5835,16 +5872,24 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
                 let _id: i64 = ivec_push(ids, 0)
                 body_ambient = manager_scope(frame_scope, source_raw)
                 body_arena = if is_arena_manager(input_scope, decl_scope, frame_scope, emit_scope, report_scope, request_scope, ty) { 1 } else { 0 }
+                body_mem_with = outer_mem_with + 1
+                note_arena_loop_guard(frame_scope)
                 body_island_memory = 0
                 let binding = operand_binding(frame_scope, source_raw, false)
+                let owner_pos = if binding >= 0 { ivec_get(local_table_of(frame_scope).var_positions, binding) } else { -1 }
+                if rhs_unbounded_arena != 0 || (owner_pos >= 0 && contains_number(region_facts_of(frame_scope).unbounded_arena_vars, owner_pos)) {
+                    check_unbounded_ambient_arena_lint(input_scope, decl_scope, frame_scope, report_scope, request_scope, pos)
+                }
                 arena_evacuation = ivec_new()
                 let _destination = ivec_push(arena_evacuation, evacuation_destination(ambient))
-                let _owner = ivec_push(arena_evacuation, if binding >= 0 { ivec_get(local_table_of(frame_scope).var_positions, binding) } else { -1 })
+                let _owner = ivec_push(arena_evacuation, owner_pos)
             } else if is_custom_mem_manager(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, ty) {
                 let _kind: i64 = ivec_push(kinds, 3)
                 let _value: i64 = svec_push(values, raw)
                 let _id: i64 = ivec_push(ids, ty)
                 body_arena = 0
+                body_mem_with = outer_mem_with + 1
+                note_arena_loop_guard(frame_scope)
                 let custom_binding = operand_binding(frame_scope, source_raw, false)
                 arena_evacuation = ivec_new()
                 let _custom_dst = ivec_push(arena_evacuation, evacuation_destination(ambient))
@@ -5894,6 +5939,7 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
         report_error_at(input_scope, frame_scope, report_scope, request_scope, cur_pos(frame_scope), "E0101", "expected a block after with bindings")
         state_set_ambient_manager_depth(frame_scope, ambient)
         state_set_arena_context(frame_scope, outer_arena)
+        state_set_mem_with_depth(frame_scope, outer_mem_with)
         state_set_island_memory(frame_scope, outer_island_memory)
         state_set_arena_evacuation_frame(frame_scope, outer_evacuation)
         set_last_ty(frame_scope, -1)
@@ -5902,6 +5948,7 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
     let parts: i64 = operand_list()
     state_set_ambient_manager_depth(frame_scope, body_ambient)
     state_set_arena_context(frame_scope, body_arena)
+    state_set_mem_with_depth(frame_scope, body_mem_with)
     state_set_island_memory(frame_scope, body_island_memory)
     if arena_evacuation != 0 {
         domain_enter_arena(frame_scope, arena_evacuation, outer_evacuation, memory_source, with_pos)
@@ -5910,6 +5957,7 @@ fn parse_with(input_scope: InputScope, decl_scope: DeclScope, frame_scope: Frame
     parse_branch(input_scope, decl_scope, frame_scope, eval_scope, emit_scope, report_scope, request_scope, parts)
     state_set_ambient_manager_depth(frame_scope, ambient)
     state_set_arena_context(frame_scope, outer_arena)
+    state_set_mem_with_depth(frame_scope, outer_mem_with)
     state_set_island_memory(frame_scope, outer_island_memory)
     state_set_arena_evacuation_frame(frame_scope, outer_evacuation)
     let body: String = svec_get(ivec_get(parts, 1), 0)
