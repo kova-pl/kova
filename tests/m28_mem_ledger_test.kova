@@ -1,0 +1,481 @@
+//! Conformance, hierarchy, reclaim-hook, wholesale-quota, task-context inheritance,
+//! and zero-leak audit tests for `std.mem.ledger` (`MemLedger` + `LedgerQuota`)
+//! across `ScopeArena`, `PinnedBuffer`, `ObjectPool`, and `PagePool`.
+
+package m28_mem_ledger_test
+
+import std.bytes.bytesize.{ByteSize}
+import std.ffi.{out_i64}
+import std.io.{println}
+import std.mem.audit.{audit_assert_zero_leaks, audit_reset, audit_set_enabled}
+import std.mem.ledger.{
+    LEDGER_DEFAULT_QUANTUM_BYTES,
+    LEDGER_SOFT_QUANTUM_BYTES,
+    LedgerErr,
+    LedgerQuota,
+    LedgerRef,
+    MemLedger,
+    PressureLevel,
+}
+import std.mem.object_pool.{ObjectPool, PoolError, PoolHandle}
+import std.mem.page_pool.{PageError, PageId, PagePool}
+import std.mem.pinned_buffer.{BufError, PinnedBuffer}
+import std.mem.scope_arena.{ArenaErr, ScopeArena}
+import std.sync.{Completion}
+import std.task.{CleanupDrain, TaskMgr, scope}
+import std.time.{Deadline}
+
+fn kb(n: u64) -> ByteSize {
+    return ByteSize.b(n * 1024)
+}
+
+fn mb(n: u64) -> ByteSize {
+    return ByteSize.b(n * 1048576)
+}
+
+@unique
+struct ReclaimState {
+    pool: PagePool,
+    ledger: MemLedger,
+    counters_addr: i64,
+}
+
+impl Drop for ReclaimState {
+    fn drop(move self) -> void {
+        let ReclaimState {
+            pool: move pool,
+            ledger: move ledger,
+            counters_addr: _c,
+        } = move self
+        drop(move pool)
+        drop(move ledger)
+    }
+}
+
+@no_alloc
+@no_suspend
+fn reclaim_slot_addr(mut pool: ObjectPool[ReclaimState], h: PoolHandle[ReclaimState]) -> i64 {
+    let Some(view) = pool.get(h) else {
+        return 0
+    }
+    return unsafe { builtin.lossy_to[i64](builtin.addr(view.as_ptr())) }
+}
+
+@no_suspend
+fn cold_reclaim_callback(ctx: i64, needed: i64) -> i64 {
+    let st = unsafe { ptr.from_addr[*const ReclaimState](builtin.lossy_to[usize](ctx)) }
+    let counters = unsafe { (*st).counters_addr }
+    // Verify atomic reentrancy gate: attempting a failing charge inside the hook
+    // must NOT re-enter `cold_reclaim_callback` recursively.
+    let reentrant = unsafe { (*st).ledger.try_charge(needed + 1048576) }
+    if reentrant.is_err() {
+        let prev_r = unsafe { ptr_load[i64](counters, 2) }
+        unsafe { ptr_store[i64](counters, 2, prev_r + 1) }
+    }
+
+    // Evict clean, unpinned pages from PagePool while leaving pinned & dirty frames intact.
+    let target_pages = if needed > 4096 { 2 } else { 1 }
+    let pages = unsafe { (*st).pool.evict_clean_up_to(target_pages) }
+    let prev_e = unsafe { ptr_load[i64](counters, 1) }
+    unsafe { ptr_store[i64](counters, 1, prev_e + pages) }
+
+    // Release cached clean memory back to the ledger to satisfy `needed`.
+    let avail = unsafe { ptr_load[i64](counters, 0) }
+    let release = if avail >= needed { needed } else { avail }
+    if release > 0 {
+        unsafe { ptr_store[i64](counters, 0, avail - release) }
+        unsafe { (*st).ledger.uncharge(release) }
+    }
+    return release
+}
+
+fn persist_clean_page(_id: PageId, bytes: []u8) -> Result[void, PageError] {
+    assert_eq(bytes.len(), 4096)
+    return Ok(void)
+}
+
+fn alloc_and_write_page(mut pool: PagePool, val: u64) -> Result[PageId, PageError] {
+    let (move id, move writer) = pool.alloc_page()?
+    if val != 0 {
+        writer.write_u64_le(0, val)?
+    }
+    return Ok(id)
+}
+
+fn alloc_and_prepare_page(mut pool: PagePool, val: u64, flush: bool) -> Result[PageId, PageError] {
+    let id = alloc_and_write_page(mut pool, val)?
+    if flush {
+        pool.flush_page(id, persist_clean_page)?
+    }
+    return Ok(id)
+}
+
+fn test_cache_line_alignment_and_3level_hierarchy() -> Result[void, LedgerErr] {
+    assert(MemLedger.root("bad_zero", ByteSize.b(0)).is_err())
+    assert(MemLedger.root_with_soft("bad_soft", kb(64), kb(32)).is_err())
+
+    // Root (256 KiB, soft 192 KiB) -> Tenant A (192 KiB, soft 128 KiB) -> Query A1 (128 KiB, soft 96 KiB)
+    let root = MemLedger.root_with_soft("engine.root", kb(192), kb(256))?
+    let tenant_a = root.child_with_soft("tenant.a", kb(128), kb(192))?
+    let query_a1 = tenant_a.child_with_soft("query.a1", kb(96), kb(128))?
+    let tenant_b = root.child_with_soft("tenant.b", kb(128), kb(192))?
+    let query_b1 = tenant_b.child_with_soft("query.b1", kb(96), kb(128))?
+
+    // Verify 64B hardware cache-line isolation on every control block.
+    assert(root.is_cache_line_aligned())
+    assert(tenant_a.is_cache_line_aligned())
+    assert(query_a1.is_cache_line_aligned())
+    assert(tenant_b.is_cache_line_aligned())
+    assert(query_b1.is_cache_line_aligned())
+
+    // Charge 64 KiB on query_a1 -> Normal everywhere, cascades to tenant_a & root.
+    let p1 = query_a1.try_charge(65536)?
+    assert(match p1 { .Normal => true, _ => false })
+    assert_eq(query_a1.used_bytes(), 65536)
+    assert_eq(tenant_a.used_bytes(), 65536)
+    assert_eq(root.used_bytes(), 65536)
+    assert(!query_a1.should_spill())
+
+    // Charge another 40 KiB on query_a1 -> total 104 KiB >= 96 KiB soft watermark on query_a1.
+    let p2 = query_a1.try_charge(40960)?
+    assert(match p2 { .SoftLimitReached => true, _ => false })
+    assert(query_a1.should_spill())
+    assert(match tenant_a.local_pressure() { .Normal => true, _ => false })
+
+    // Charge 96 KiB on query_b1 -> total on root = 104 + 96 = 200 KiB >= 192 KiB root soft watermark!
+    // Ancestor pressure propagates downward through `pressure()`.
+    let pb1 = query_b1.try_charge(98304)?
+    assert(match pb1 { .SoftLimitReached => true, _ => false })
+    assert_eq(root.used_bytes(), 204800)
+
+    // Attempt 64 KiB on a fresh query_b2 (locally 64 <= 128 KiB, tenant_b 96+64=160 <= 192 KiB,
+    // but root 200 + 64 = 264 > 256 KiB hard limit!).
+    // Must reject at root AND roll back query_b2 and tenant_b cleanly without polluting query_b2's peak_bytes!
+    let query_b2 = tenant_b.child_with_soft("query.b2", kb(96), kb(128))?
+    let rejected = query_b2.try_charge(65536)
+    assert(match rejected { Err(LedgerErr.HardLimitExceeded) => true, _ => false })
+    assert_eq(query_b2.used_bytes(), 0)
+    assert_eq(query_b2.peak_bytes(), 0)
+    assert_eq(tenant_b.used_bytes(), 98304)
+    assert_eq(root.used_bytes(), 204800)
+    assert_eq(root.stats().hard_rejects, 1)
+
+    // Uncharge cascades all the way back to zero.
+    query_a1.uncharge(106496)
+    query_b1.uncharge(98304)
+    assert_eq(query_a1.used_bytes(), 0)
+    assert_eq(tenant_a.used_bytes(), 0)
+    assert_eq(tenant_b.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 0)
+    assert_eq(root.peak_bytes(), 204800)
+    return Ok(void)
+}
+
+fn test_cold_sync_reclaim_and_page_pool_eviction() -> Result[void, LedgerErr] {
+    let root = MemLedger.root_with_soft("cache.root", kb(96), kb(128))?
+    let child = root.child("operator.hash_join", kb(64))?
+    let mut pool = PagePool.with_ledger("buffer.pool", 4096, 4, root.retain()) catch {
+        assert(false)
+        return Err(LedgerErr.OutOfMemory)
+    }
+    let pool_slab_bytes = root.used_bytes()
+    assert(pool_slab_bytes > 16384)
+
+    let p_pinned = alloc_and_prepare_page(mut pool, 0, false) catch { assert(false); return Err(LedgerErr.OutOfMemory) }
+    let p_dirty = alloc_and_prepare_page(mut pool, 99, false) catch { assert(false); return Err(LedgerErr.OutOfMemory) }
+    let p_clean1 = alloc_and_prepare_page(mut pool, 101, true) catch { assert(false); return Err(LedgerErr.OutOfMemory) }
+    let p_clean2 = alloc_and_prepare_page(mut pool, 202, true) catch { assert(false); return Err(LedgerErr.OutOfMemory) }
+    let pin_guard = pool.pin_read(p_pinned) catch { assert(false); return Err(LedgerErr.OutOfMemory) }
+    assert_eq(pool.resident_count(), 4)
+
+    // Fill remaining ledger headroom with evictable secondary cache charge.
+    let remaining = root.hard_limit_bytes() - root.used_bytes()
+    assert(remaining > 16384)
+    let _ = root.try_charge(remaining)?
+    assert_eq(root.used_bytes(), root.hard_limit_bytes())
+
+    // Unbound 64B-aligned counter slots: [0] = cached_bytes, [1] = evicted_pages, [2] = reentrant_rejected.
+    let mut counters = PinnedBuffer[i64].zeroed(4)
+    assert(counters.set(0, 32768).is_ok())
+    let counters_addr = builtin.lossy_to[i64](counters.ptr_addr())
+
+    let mut holder = ObjectPool[ReclaimState].with_capacity(1)
+    let h = holder.insert(ReclaimState {
+        pool: move pool,
+        ledger: root.retain(),
+        counters_addr: counters_addr,
+    })
+    let ctx_addr = reclaim_slot_addr(mut holder, h)
+    assert(ctx_addr != 0)
+    root.set_reclaim_hook(ctx_addr, cold_reclaim_callback)?
+
+    // Request 24 KiB on a completely full ledger -> triggers `@cold` `cold_reclaim_callback`,
+    // evicts the 2 clean unpinned pages, releases 24 KiB cached bytes, blocks reentrancy, and succeeds!
+    let admitted = child.try_charge(24576)?
+    assert(match admitted { .SoftLimitReached => true, .HardLimitExceeded => true, _ => false })
+    assert_eq(counters.get(1) ?? -1, 2)
+    assert_eq(counters.get(2) ?? -1, 1)
+    assert_eq(counters.get(0) ?? -1, 8192)
+    assert_eq(root.stats().reclaim_calls, 1)
+    assert(root.stats().reclaimed_bytes >= 24576)
+
+    // Verify dirty & pinned pages survived cold eviction while clean pages were reclaimed.
+    let survivors_ok = holder.with_ref[bool](h, |st: ReclaimState| -> bool {
+        return st.pool.resident_count() == 2 &&
+            st.pool.pin_read(p_dirty).is_ok() &&
+            st.pool.pin_read(p_clean1).is_err() &&
+            st.pool.pin_read(p_clean2).is_err()
+    }) catch { false }
+    assert(survivors_ok)
+
+    // Ask for 32 KiB when only 8 KiB cached bytes remain -> hook runs once, makes partial progress,
+    // retry still exceeds hard_limit, and returns HardLimitExceeded cleanly!
+    let second_try = child.try_charge(32768)
+    assert(match second_try { Err(LedgerErr.HardLimitExceeded) => true, _ => false })
+    assert_eq(counters.get(0) ?? -1, 0)
+
+    // Cleanup charges so root returns to 0 on Drop.
+    root.clear_reclaim_hook()
+    child.uncharge(24576)
+    root.uncharge(remaining - 32768)
+    drop(move pin_guard)
+    drop(move holder)
+    drop(move child)
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
+fn test_adaptive_wholesale_quota_and_spill_checkpoint() -> Result[void, LedgerErr] {
+    // 16 MiB hard, 12 MiB soft -> base quantum is full 2 MiB (`LEDGER_DEFAULT_QUANTUM_BYTES`).
+    let root = MemLedger.root_with_soft("olap.root", mb(12), mb(16))?
+    assert_eq(root.quantum_bytes(), LEDGER_DEFAULT_QUANTUM_BYTES)
+
+    let mut quota = root.quota()
+    assert_eq(quota.base_quantum_bytes(), LEDGER_DEFAULT_QUANTUM_BYTES)
+
+    // Fast wholesale reservation: 4 KiB request under Normal reserves 2 MiB wholesale block.
+    let lvl0 = quota.try_acquire(4096)?
+    assert(match lvl0 { .Normal => true, _ => false })
+    assert_eq(quota.reserved_bytes(), LEDGER_DEFAULT_QUANTUM_BYTES)
+    assert_eq(quota.used_bytes(), 4096)
+    assert_eq(root.used_bytes(), LEDGER_DEFAULT_QUANTUM_BYTES)
+
+    // Subsequent sub-allocations inside 2 MiB slack execute with zero shared ledger mutations.
+    let _ = quota.try_acquire(65536)?
+    let _ = quota.try_acquire(131072)?
+    assert_eq(quota.used_bytes(), 4096 + 65536 + 131072)
+    assert_eq(root.used_bytes(), LEDGER_DEFAULT_QUANTUM_BYTES)
+
+    // Under Normal pressure, `check_or_spill` returns Ok(0) without calling the callback.
+    let mut spill_runs = out_i64()
+    let spill_ptr = spill_runs.as_mut_ptr()
+    let no_spill = root.check_or_spill[String](|_p: PressureLevel| -> Result[i64, String] {
+        unsafe { *spill_ptr = *spill_ptr + 1 }
+        return Ok(1)
+    })
+    assert_eq(no_spill catch { -1 }, 0)
+    assert_eq(spill_runs.get(), 0)
+
+    // Flush unused wholesale slack back to root.
+    let flushed = quota.flush_unused()
+    assert_eq(flushed, LEDGER_DEFAULT_QUANTUM_BYTES - (4096 + 65536 + 131072))
+    assert_eq(root.used_bytes(), quota.used_bytes())
+
+    // Push root above 12 MiB soft watermark (charge 13 MiB directly on a sibling operator).
+    let sibling = root.child_with_soft("sort.op", mb(12), mb(15))?
+    let thirteen_mb: i64 = 13 * 1048576
+    let sib_lvl = sibling.try_charge(thirteen_mb)?
+    assert(match sib_lvl { .SoftLimitReached => true, _ => false })
+
+    // Now under `SoftLimitReached`, refilling `quota` automatically shrinks quantum from 2 MiB -> 64 KiB!
+    let before_soft_refill = quota.reserved_bytes()
+    let lvl_soft = quota.try_acquire(4096)?
+    assert(match lvl_soft { .SoftLimitReached => true, _ => false })
+    assert_eq(quota.reserved_bytes() - before_soft_refill, LEDGER_SOFT_QUANTUM_BYTES)
+
+    // Move within 16 KiB of the 16 MiB hard limit (< 64 KiB left) and verify exact-byte fallback!
+    let _ = quota.flush_unused()
+    let headroom = root.hard_limit_bytes() - root.used_bytes()
+    let filler = headroom - 16384
+    let _ = root.try_charge(filler)?
+    assert_eq(root.hard_limit_bytes() - root.used_bytes(), 16384)
+
+    let before_exact = quota.reserved_bytes()
+    let _ = quota.try_acquire(8192)?
+    assert_eq(quota.reserved_bytes() - before_exact, 8192)
+    assert(match quota.try_acquire(16384) { Err(LedgerErr.HardLimitExceeded) => true, _ => false })
+
+    // Trigger batch-boundary `check_or_spill_with`: simulate spilling 8 MiB of `sibling` runs to disk!
+    let eight_mb: i64 = 8 * 1048576
+    let spilled = sibling.check_or_spill_with[String](|op_ledger: LedgerRef, level: PressureLevel| -> Result[i64, String] {
+        assert(match level { .SoftLimitReached => true, .HardLimitExceeded => true, _ => false })
+        unsafe { *spill_ptr = *spill_ptr + 1 }
+        op_ledger.uncharge(eight_mb)
+        return Ok(eight_mb)
+    })
+    assert_eq(spilled catch { -1 }, eight_mb)
+    assert_eq(spill_runs.get(), 1)
+
+    // Clean up all reservations and verify zero residual bytes.
+    let _ = quota.release_all()
+    drop(move quota)
+    sibling.uncharge(thirteen_mb - eight_mb)
+    root.uncharge(filler)
+    assert_eq(sibling.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
+fn test_managers_and_task_scope_inheritance() -> Result[void, LedgerErr] {
+    let root = MemLedger.root_with_soft("db.root", kb(384), kb(512))?
+    let query = root.child_with_soft("db.query", kb(192), kb(256))?
+
+    assert(!MemLedger.has_current())
+    assert(MemLedger.current_used_bytes().is_none())
+
+    let mut peak_inside = out_i64()
+    let peak_ptr = peak_inside.as_mut_ptr()
+
+    // 1. Ambient `MemLedger.with_scope` automatic binding across all 4 top-down managers + zero-header alignment.
+    query.with_scope[void](|q: LedgerRef| -> void {
+        assert(MemLedger.has_current())
+        assert_eq(MemLedger.current_used_bytes() ?? -1, 0)
+
+        let mut arena = ScopeArena.with_initial("q.arena", kb(8), kb(64)) catch {
+            assert(false)
+            return
+        }
+        let after_arena = q.used_bytes()
+        assert(after_arena >= 8192)
+        let r1 = arena.alloc_pod[i64](42) catch { assert(false); return }
+        assert_eq(arena.get(r1) catch { 0 }, 42)
+        // Force a second chunk and verify `reset()` uncharges extra chunks while retaining first chunk.
+        let big: [9000]u8 = [7; 9000]
+        let _ = arena.alloc_slice_copy[u8](big[..]) catch { assert(false); return }
+        assert(arena.chunk_count() == 2)
+        assert(q.used_bytes() > after_arena)
+        arena.reset()
+        assert_eq(q.used_bytes(), after_arena)
+
+        // 4096-byte page-aligned `PinnedBuffer` (Direct I/O / SIMD): zero-header accounting preserves 4096B alignment!
+        let mut pbuf = PinnedBuffer[u64].aligned(4096, 64, 256) catch {
+            assert(false)
+            PinnedBuffer[u64].new()
+        }
+        assert_eq(pbuf.ptr_addr() & 4095, 0)
+        pbuf.push(123456789)
+        assert_eq(pbuf.get(0) ?? 0, 123456789)
+        let after_pbuf = q.used_bytes()
+        assert(after_pbuf > after_arena)
+
+        // `ObjectPool` automatic ledger binding & growth accounting.
+        let mut opool = ObjectPool[u64].with_capacity(32)
+        let oh = opool.insert(987654321)
+        assert_eq(opool.get_copy(oh) catch { 0 }, 987654321)
+        let after_opool = q.used_bytes()
+        assert(after_opool > after_pbuf)
+
+        // `PagePool` automatic ledger binding & 4096B page alignment.
+        let ppool = PagePool.new(4096, 4) catch {
+            assert(false)
+            return
+        }
+        let total_live = q.used_bytes()
+        assert(total_live > after_opool)
+        unsafe { *peak_ptr = total_live }
+
+        // Budget enforcement across managers when `query` hits its 256 KiB hard limit:
+        assert(match PinnedBuffer[u8].try_zeroed(300000, 300000) {
+            Err(BufError.BudgetExceeded) => true,
+            _ => false,
+        })
+        assert(match ScopeArena.with_initial("too.big", kb(300), kb(300)) {
+            Err(ArenaErr.BudgetExceeded) => true,
+            _ => false,
+        })
+        assert(match ObjectPool[u64].with_budget("too.many", 32768, 32768) {
+            Err(PoolError.PoolFull) => true,
+            _ => false,
+        })
+        assert(match PagePool.new(4096, 80) {
+            Err(PageError.PoolExhausted) => true,
+            _ => false,
+        })
+
+        drop(move ppool)
+        drop(move opool)
+        drop(move pbuf)
+        drop(move arena)
+        assert_eq(q.used_bytes(), 0)
+    })
+
+    assert(!MemLedger.has_current())
+    assert(peak_inside.get() > 24576)
+    assert_eq(root.peak_bytes(), peak_inside.get())
+    assert_eq(query.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 0)
+
+    // 2. Structured `TaskScope` child inherits `MemLedger.scope` across suspension,
+    //    whereas detached `TaskMgr.spawn` clears `mem_ledger` for isolation!
+    let workers = TaskMgr.isolated(2, 4)
+    defer workers.destroy()
+    let gate = Completion.create()
+    defer gate.destroy()
+    let detached_done = Completion.create()
+    defer detached_done.destroy()
+
+    let mut child_charged = out_i64()
+    let mut detached_has_ledger = out_i64()
+    let child_ptr = child_charged.as_mut_ptr()
+    let detached_ptr = detached_has_ledger.as_mut_ptr()
+
+    query.scope[void](|| -> void {
+        assert(workers.spawn(move || {
+            unsafe { *detached_ptr = if MemLedger.has_current() { 1 } else { 0 } }
+            detached_done.complete()
+        }).is_ok())
+
+        let res = scope[i64](workers, Deadline.none(), |group| {
+            assert(group.spawn(move || {
+                assert(gate.wait().is_ok())
+                if MemLedger.has_current() {
+                    let buf = PinnedBuffer[u64].with_capacity(128)
+                    let observed = MemLedger.current_used_bytes() ?? 0
+                    unsafe { *child_ptr = observed }
+                    drop(move buf)
+                }
+            }).is_ok())
+            gate.complete()
+            return 7
+        })
+        assert_eq(res catch { 0 }, 7)
+    })
+
+    assert(detached_done.wait().is_ok())
+    assert(workers.drain_until(Deadline.none()) == Ok(CleanupDrain.Drained))
+    assert(child_charged.get() >= 1024)
+    assert_eq(detached_has_ledger.get(), 0)
+    assert_eq(query.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    audit_set_enabled(true)
+    audit_reset()
+
+    assert(test_cache_line_alignment_and_3level_hierarchy().is_ok())
+    assert(test_cold_sync_reclaim_and_page_pool_eviction().is_ok())
+    assert(test_adaptive_wholesale_quota_and_spill_checkpoint().is_ok())
+    assert(test_managers_and_task_scope_inheritance().is_ok())
+
+    match audit_assert_zero_leaks() {
+        Ok(_) => {},
+        Err(msg) => {
+            println("LEAK AUDIT FAILED: " + msg)
+            return 1
+        },
+    }
+    println("m28_mem_ledger_test PASS")
+    return 0
+}

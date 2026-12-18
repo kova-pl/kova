@@ -27,7 +27,7 @@ struct TaskGroup {
 }
 
 @repr(.c)
-struct GroupChild { group: usize, entry: usize, arg: usize, subscription: [7]usize, explicit: bool }
+struct GroupChild { group: usize, entry: usize, arg: usize, subscription: [7]usize, explicit: bool, ledger: usize }
 
 @repr(.c)
 struct TaskScopeGuard {
@@ -61,6 +61,7 @@ const FRAME_DOMAIN: usize = 8
 const FRAME_MEMORY: usize = 16
 const FRAME_CANCEL: usize = 24
 const FRAME_DEADLINE: usize = 32
+const FRAME_LEDGER: usize = 40
 
 const SPAWN_OK: i32 = 0
 const SPAWN_OVERLOADED: i32 = 1
@@ -80,6 +81,8 @@ extern "C" fn free(address: usize)
 extern "C" fn abort()
 extern "C" fn keel_monotonic_now_ns() -> u64
 extern "C" fn keel_current_frame() -> usize
+extern "C" fn keel_mem_ledger_retain_current() -> usize
+extern "C" fn keel_mem_ledger_release(ledger: usize)
 extern "C" fn keel_task_cancel_exec(task: usize)
 extern "C" fn keel_task_current_exec() -> usize
 extern "C" fn keel_task_ambient_cancel() -> usize
@@ -134,11 +137,16 @@ fn group_release(group: usize) {
     else { source_unlock(group) }
 }
 
+fn capture_group_ledger(group: usize) -> usize {
+    return if read[bool](group + GROUP_DETACHED) { 0 } else { unsafe { keel_mem_ledger_retain_current() } }
+}
+
 fn child_exited(child: usize, stage: i32) {
     if stage != SWITCH_AFTER_RETURN { unsafe { abort() } }
-    let group = read[usize](child)
+    let state = read[GroupChild](child)
+    if state.ledger != 0 { unsafe { keel_mem_ledger_release(state.ledger) } }
     unsafe { free(child) }
-    group_release(group)
+    group_release(state.group)
 }
 
 fn run_group_child(child: usize) {
@@ -149,12 +157,16 @@ fn run_group_child(child: usize) {
     let deadline = kova_cancel_deadline(cancel)
     let detached = read[bool](group + GROUP_DETACHED)
     let sticky = read[bool](group + GROUP_STICKY)
+    let prev_ledger = read[usize](frame + FRAME_LEDGER)
     write[usize](frame + FRAME_CANCEL, cancel)
     write[u64](frame + FRAME_DEADLINE, if deadline > 0 { deadline as u64 } else { 0 })
     if detached {
-        // The adopter's scoped allocator and domain can end before this task.
+        // The adopter's scoped allocator, domain, and ledger can end before this task.
         write[usize](frame + FRAME_MEMORY, 0)
         write[usize](frame + FRAME_DOMAIN, 0)
+        write[usize](frame + FRAME_LEDGER, 0)
+    } else {
+        write[usize](frame + FRAME_LEDGER, state.ledger)
     }
     if sticky {
         let callback: NotifyCancel = |task: usize| { unsafe { keel_task_cancel_exec(task) } }
@@ -179,6 +191,7 @@ fn run_group_child(child: usize) {
     }
     write[usize](frame + FRAME_CANCEL, 0)
     write[u64](frame + FRAME_DEADLINE, 0)
+    write[usize](frame + FRAME_LEDGER, prev_ledger)
 
     // The observer drops the last ownership on the scheduler's stack.
     let observer: GroupObserver = |arg: usize, stage: i32| { child_exited(arg, stage) }
@@ -232,9 +245,10 @@ fn resolve_group_child(child: usize) {
 @export("kova_vscope_abort_child")
 fn abort_group_child(child: usize) {
     resolve_group_child(child)
-    let group = read[usize](child)
+    let state = read[GroupChild](child)
+    if state.ledger != 0 { unsafe { keel_mem_ledger_release(state.ledger) } }
     unsafe { free(child) }
-    group_release(group)
+    group_release(state.group)
 }
 
 @export("kova_vscope_prepare_child")
@@ -247,7 +261,8 @@ fn prepare_group_child(group: usize, entry: usize, arg: usize, reservation: usiz
         group_release(group)
         return SPAWN_OVERLOADED
     }
-    write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7], explicit: explicit })
+    let ledger = capture_group_ledger(group)
+    write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7], explicit: explicit, ledger: ledger })
     let run: GroupEntry = |address: usize| { run_group_child(address) }
     let manager = read[i64](group + GROUP_MANAGER)
     let status = unsafe { kova_vthread_prepare_native(manager, run, child, reservation) }
@@ -262,7 +277,8 @@ fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
     let child: usize = if entry == 0 { 0 } else { unsafe { calloc(1, sizeof[GroupChild]() as usize) } }
     let mut status = SPAWN_OVERLOADED
     if child != 0 {
-        write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7], explicit: false })
+        let ledger = capture_group_ledger(group)
+        write[GroupChild](child, GroupChild { group: group, entry: entry, arg: arg, subscription: [0; 7], explicit: false, ledger: ledger })
         let run: GroupEntry = |address: usize| { run_group_child(address) }
         let ws = read[usize](group + GROUP_WS)
         let manager = read[i64](group + GROUP_MANAGER)
@@ -270,6 +286,7 @@ fn group_spawn(group: usize, entry: usize, arg: usize) -> i32 {
                  else if ws != 0 { unsafe { keel_ws_sched_spawn(ws, run, child) } }
                  else { unsafe { keel_local_sched_spawn(read[usize](group + GROUP_LOCAL), run, child) } }
         if status == SPAWN_OK { return status }
+        if ledger != 0 { unsafe { keel_mem_ledger_release(ledger) } }
         unsafe { free(child) }
     }
     group_release(group)
@@ -506,6 +523,7 @@ struct SlScopeChild {
     init_fn: usize,
     arg: usize,
     out: usize,
+    ledger: usize,
 }
 
 @export("kova_vscope_child_context")
@@ -558,9 +576,11 @@ fn vscope_spawn_stackless_trampoline(scope: i64, init_fn: usize, arg: usize) -> 
         group_release(group)
         return SPAWN_OVERLOADED
     }
-    write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: 0 })
+    let ledger = capture_group_ledger(group)
+    write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: 0, ledger: ledger })
     let status = unsafe { keel_vthread_spawn_stackless_frame(manager, kova_sl_scope_trampoline_init_addr(), child, 0) }
     if status != SPAWN_OK {
+        if ledger != 0 { unsafe { keel_mem_ledger_release(ledger) } }
         unsafe { free(child) }
         group_release(group)
     }
@@ -582,9 +602,11 @@ fn vscope_spawn_stackless(scope: i64, init_fn: usize, arg: usize, out: usize) ->
         group_release(group)
         return SPAWN_OVERLOADED
     }
-    write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: out })
+    let ledger = capture_group_ledger(group)
+    write[SlScopeChild](child, SlScopeChild { group: group, init_fn: init_fn, arg: arg, out: out, ledger: ledger })
     let status = unsafe { keel_vthread_spawn_stackless_frame(manager, kova_sl_scope_child_init_addr(), child, out) }
     if status != SPAWN_OK {
+        if ledger != 0 { unsafe { keel_mem_ledger_release(ledger) } }
         unsafe { free(child) }
         group_release(group)
     }

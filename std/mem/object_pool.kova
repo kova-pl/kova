@@ -1,12 +1,13 @@
 //! M25-A Top-Down Lifecycle Manager: `ObjectPool[T]` + 64-bit generational `PoolHandle[T]`.
 //! SoA metadata + aligned slot storage with O(1) intrusive freelist, deterministic generation
 //! retirement on u32 wrap (never reissuing gen 0 or suffering ABA), borrow-flag reentrancy
-//! guards, and deterministic `Drop` teardown.
+//! guards, zero-header `MemLedger` accounting, and deterministic `Drop` teardown.
 
 package std.mem
 
-import std.mem.{BitwiseCopy, __alloc_state, __free_state}
+import std.mem.{BitwiseCopy}
 import std.mem.buffer.{buffer_copy, buffer_slice}
+import std.mem.ledger.{MemLedger, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
 
 const POOL_META_STRIDE: i64 = 16
 const POOL_FLAG_OCCUPIED: u32 = 1
@@ -116,6 +117,20 @@ fn pool_elem_stride[T]() -> i64 {
     return ((size + align - 1) / align) * align
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn pool_meta_alloc_bytes(cap: i64) -> i64 {
+    return cap * POOL_META_STRIDE
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn pool_data_alloc_bytes[T](cap: i64) -> i64 {
+    return cap * pool_elem_stride[T]() + pool_elem_align[T]()
+}
+
 @inline(always)
 @no_alloc
 @no_suspend
@@ -194,7 +209,7 @@ fn pool_slot_ptr[T](data_addr: i64, idx: u32) -> *mut T {
 }
 
 /// Top-down generational entity pool.
-/// Owns all live values of `T` in contiguous aligned slots; hands out copyable 64-bit `Handle[T]`s.
+/// Owns all live values of `T` in contiguous aligned slots; hands out copyable 64-bit `PoolHandle[T]`s.
 @unique
 pub struct ObjectPool[T] {
     meta_addr: i64,
@@ -206,11 +221,12 @@ pub struct ObjectPool[T] {
     max_cap: i64,
     free_head: u32,
     retired: i64,
+    ledger: i64,
     name: String,
 }
 
 impl[T] ObjectPool[T] {
-    /// Create an empty, unbounded `ObjectPool[T]`.
+    /// Create an empty, unbounded `ObjectPool[T]` (inherits active `MemLedger.scope`).
     @no_suspend
     pub fn new() -> ObjectPool[T] {
         return ObjectPool[T] {
@@ -223,6 +239,7 @@ impl[T] ObjectPool[T] {
             max_cap: 0,
             free_head: POOL_FREE_NONE,
             retired: 0,
+            ledger: __current_ledger_retain(),
             name: "",
         }
     }
@@ -249,7 +266,41 @@ impl[T] ObjectPool[T] {
     /// Create a named, bounded `ObjectPool[T]` with pre-allocated `initial_cap`.
     @no_suspend
     pub fn with_budget(name: String, initial_cap: i64, max_capacity: i64) -> Result[ObjectPool[T], PoolError] {
+        return ObjectPool[T].create_with_ctrl(name, initial_cap, max_capacity, __current_ledger_retain())
+    }
+
+    /// Create a named, bounded `ObjectPool[T]` explicitly charged to `ledger`.
+    @no_suspend
+    pub fn with_ledger(
+        name: String,
+        max_capacity: i64,
+        move ledger: MemLedger,
+    ) -> Result[ObjectPool[T], PoolError] {
+        let ctrl = ledger.__retain_ctrl()
+        return ObjectPool[T].create_with_ctrl(name, 0, max_capacity, ctrl)
+    }
+
+    /// Create a named, bounded `ObjectPool[T]` with `initial_cap` explicitly charged to `ledger`.
+    @no_suspend
+    pub fn with_budget_and_ledger(
+        name: String,
+        initial_cap: i64,
+        max_capacity: i64,
+        move ledger: MemLedger,
+    ) -> Result[ObjectPool[T], PoolError] {
+        let ctrl = ledger.__retain_ctrl()
+        return ObjectPool[T].create_with_ctrl(name, initial_cap, max_capacity, ctrl)
+    }
+
+    @no_suspend
+    fn create_with_ctrl(
+        name: String,
+        initial_cap: i64,
+        max_capacity: i64,
+        ledger_ctrl: i64,
+    ) -> Result[ObjectPool[T], PoolError] {
         if initial_cap < 0 || max_capacity <= 0 || initial_cap > max_capacity || max_capacity > POOL_MAX_SLOTS {
+            __ledger_raw_release(ledger_ctrl)
             return Err(PoolError.PoolFull)
         }
         let mut pool = ObjectPool[T] {
@@ -262,6 +313,7 @@ impl[T] ObjectPool[T] {
             max_cap: max_capacity,
             free_head: POOL_FREE_NONE,
             retired: 0,
+            ledger: ledger_ctrl,
             name: name,
         }
         if initial_cap > 0 {
@@ -339,14 +391,16 @@ impl[T] ObjectPool[T] {
         let Some(alloc_bytes) = payload_bytes.checked_add(align) else {
             return Err(PoolError.OutOfMemory)
         }
-        let new_meta = __alloc_state(meta_bytes)
-        if new_meta == 0 {
-            return Err(PoolError.OutOfMemory)
+        let new_meta = match __try_alloc_ledger_sized(self.ledger, meta_bytes) {
+            Ok(addr) => addr,
+            Err(is_budget) => { return Err(if is_budget { PoolError.PoolFull } else { PoolError.OutOfMemory }) },
         }
-        let new_data_raw = __alloc_state(alloc_bytes)
-        if new_data_raw == 0 {
-            __free_state(new_meta)
-            return Err(PoolError.OutOfMemory)
+        let new_data_raw = match __try_alloc_ledger_sized(self.ledger, alloc_bytes) {
+            Ok(addr) => addr,
+            Err(is_budget) => {
+                __free_ledger_sized(self.ledger, new_meta, meta_bytes)
+                return Err(if is_budget { PoolError.PoolFull } else { PoolError.OutOfMemory })
+            },
         }
         let new_data_addr = (new_data_raw + align - 1) & (-align)
         if self.slot_count > 0 {
@@ -365,10 +419,10 @@ impl[T] ObjectPool[T] {
             }
         }
         if self.meta_addr != 0 {
-            __free_state(self.meta_addr)
+            __free_ledger_sized(self.ledger, self.meta_addr, pool_meta_alloc_bytes(self.cap))
         }
         if self.data_raw != 0 {
-            __free_state(self.data_raw)
+            __free_ledger_sized(self.ledger, self.data_raw, pool_data_alloc_bytes[T](self.cap))
         }
         self.meta_addr = new_meta
         self.data_raw = new_data_raw
@@ -465,7 +519,7 @@ impl[T] ObjectPool[T] {
         return (flags & POOL_FLAG_OCCUPIED) != 0 && pool_meta_gen(self.meta_addr, h.index) == h.generation
     }
 
-    /// Fallible insert respecting `max_capacity` and OOM.
+    /// Fallible insert respecting `max_capacity` and `MemLedger` hard limit.
     @inline(always)
     @no_suspend
     pub fn try_insert(mut self, move val: T) -> Result[PoolHandle[T], PoolError] {
@@ -770,10 +824,11 @@ impl[T] Drop for ObjectPool[T] {
             data_addr: data_addr,
             slot_count: slot_count,
             live_len: live_len,
-            cap: _cap,
+            cap: cap,
             max_cap: _max_cap,
             free_head: _free_head,
             retired: _retired,
+            ledger: ledger,
             name: move _name,
         } = move self
         if live_len > 0 && meta_addr != 0 && data_addr != 0 {
@@ -789,10 +844,11 @@ impl[T] Drop for ObjectPool[T] {
             }
         }
         if meta_addr != 0 {
-            __free_state(meta_addr)
+            __free_ledger_sized(ledger, meta_addr, pool_meta_alloc_bytes(cap))
         }
         if data_raw != 0 {
-            __free_state(data_raw)
+            __free_ledger_sized(ledger, data_raw, pool_data_alloc_bytes[T](cap))
         }
+        __ledger_raw_release(ledger)
     }
 }

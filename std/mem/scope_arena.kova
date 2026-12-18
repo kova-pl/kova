@@ -2,11 +2,14 @@
 //! handle that outlives its arena never has to dereference a freed header.
 package std.mem
 
-import std.mem.{BitwiseCopy, __alloc_state, __free_state}
+import std.mem.{BitwiseCopy}
+import std.mem.ledger.{MemLedger, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
 import std.bytes.bytesize.{ByteSize}
 import std.internal.rt.{keel_resource_next_incarnation}
 
 pub enum ArenaErr { BudgetExceeded, OutOfMemory, InvalidLayout, StaleHandle, OutOfBounds }
+
+const SCOPE_CHUNK_HDR: i64 = 16
 
 struct ScopeDrop {
     previous: i64,
@@ -44,11 +47,13 @@ pub struct ScopeArena {
     peak: i64,
     chunks: i64,
     drops: i64,
+    ledger: i64,
 }
 
-// Each allocation starts with the previous chunk address. The budget
-// counts reserved payload (including alignment and destructor records).
-fn scope_clear(head: i64, drops: i64, keep_first: bool) -> i64 {
+// Each chunk starts with `(prev_chunk: i64, alloc_bytes: i64)` (16 bytes).
+// The local budget counts reserved payload (including alignment and destructor records),
+// while any attached `MemLedger` tracks exact chunk allocations with zero extra header.
+fn scope_clear(head: i64, drops: i64, ledger: i64, keep_first: bool) -> i64 {
     let mut node = drops
     while node != 0 {
         let record = unsafe { ptr_load[ScopeDrop](node, 0) }
@@ -59,8 +64,9 @@ fn scope_clear(head: i64, drops: i64, keep_first: bool) -> i64 {
     let mut chunk = head
     while chunk != 0 {
         let prev = unsafe { ptr_load[i64](chunk, 0) }
+        let alloc_bytes = unsafe { ptr_load[i64](chunk, 1) }
         if prev == 0 && keep_first { return chunk }
-        __free_state(chunk)
+        __free_ledger_sized(ledger, chunk, alloc_bytes)
         chunk = prev
     }
     return 0
@@ -70,6 +76,32 @@ fn scope_align(address: i64, alignment: i64) -> i64 {
     return (address + alignment - 1) & (0 - alignment)
 }
 
+fn scope_arena_init(name: String, initial: ByteSize, budget: ByteSize, ledger: i64) -> Result[ScopeArena, ArenaErr] {
+    let size = builtin.lossy_to[i64](initial.as_bytes())
+    let limit = builtin.lossy_to[i64](budget.as_bytes())
+    if size <= 0 || limit < size || limit > 9223372036854775791 {
+        __ledger_raw_release(ledger)
+        return Err(ArenaErr.InvalidLayout)
+    }
+    let alloc_bytes = size + SCOPE_CHUNK_HDR
+    let head = match __try_alloc_ledger_sized(ledger, alloc_bytes) {
+        Ok(addr) => addr,
+        Err(is_budget) => {
+            __ledger_raw_release(ledger)
+            return Err(if is_budget { ArenaErr.BudgetExceeded } else { ArenaErr.OutOfMemory })
+        },
+    }
+    unsafe {
+        ptr_store[i64](head, 0, 0)
+        ptr_store[i64](head, 1, alloc_bytes)
+    }
+    return Ok(ScopeArena {
+        name: name, generation: unsafe { keel_resource_next_incarnation() },
+        head: head, capacity: size, cursor: 0, initial: size, reserved: size,
+        limit: limit, used: 0, peak: 0, chunks: 1, drops: 0, ledger: ledger,
+    })
+}
+
 impl ScopeArena {
     pub fn new(name: String, budget: ByteSize) -> Result[ScopeArena, ArenaErr] {
         let first = if budget.as_bytes() < 65536 { budget } else { ByteSize.b(65536) }
@@ -77,21 +109,26 @@ impl ScopeArena {
     }
 
     pub fn with_initial(name: String, initial: ByteSize, budget: ByteSize) -> Result[ScopeArena, ArenaErr] {
-        let size = builtin.lossy_to[i64](initial.as_bytes())
-        let limit = builtin.lossy_to[i64](budget.as_bytes())
-        if size <= 0 || limit < size || limit > 9223372036854775799 { return Err(ArenaErr.InvalidLayout) }
-        let head = __alloc_state(size + 8)
-        if head == 0 { return Err(ArenaErr.OutOfMemory) }
-        unsafe { ptr_store[i64](head, 0, 0) }
-        return Ok(ScopeArena {
-            name: name, generation: unsafe { keel_resource_next_incarnation() },
-            head: head, capacity: size, cursor: 0, initial: size, reserved: size,
-            limit: limit, used: 0, peak: 0, chunks: 1, drops: 0,
-        })
+        return scope_arena_init(name, initial, budget, __current_ledger_retain())
+    }
+
+    pub fn with_ledger(name: String, budget: ByteSize, move ledger: MemLedger) -> Result[ScopeArena, ArenaErr] {
+        let first = if budget.as_bytes() < 65536 { budget } else { ByteSize.b(65536) }
+        return ScopeArena.with_initial_and_ledger(name, first, budget, move ledger)
+    }
+
+    pub fn with_initial_and_ledger(
+        name: String,
+        initial: ByteSize,
+        budget: ByteSize,
+        move ledger: MemLedger,
+    ) -> Result[ScopeArena, ArenaErr] {
+        let ctrl = ledger.__retain_ctrl()
+        return scope_arena_init(name, initial, budget, ctrl)
     }
 
     fn bump(mut self, bytes: i64, alignment: i64) -> Result[i64, ArenaErr] {
-        let base = self.head + 8 + self.cursor
+        let base = self.head + SCOPE_CHUNK_HDR + self.cursor
         let mut address = scope_align(base, alignment)
         let mut pad = address - base
         if bytes > self.capacity - self.cursor - pad {
@@ -102,15 +139,21 @@ impl ScopeArena {
             if size < bytes || size - bytes < alignment - 1 {
                 size = if remaining - bytes < alignment - 1 { remaining } else { bytes + alignment - 1 }
             }
-            let next = __alloc_state(size + 8)
-            if next == 0 { return Err(ArenaErr.OutOfMemory) }
-            address = scope_align(next + 8, alignment)
-            pad = address - (next + 8)
+            let alloc_bytes = size + SCOPE_CHUNK_HDR
+            let next = match __try_alloc_ledger_sized(self.ledger, alloc_bytes) {
+                Ok(addr) => addr,
+                Err(is_budget) => { return Err(if is_budget { ArenaErr.BudgetExceeded } else { ArenaErr.OutOfMemory }) },
+            }
+            address = scope_align(next + SCOPE_CHUNK_HDR, alignment)
+            pad = address - (next + SCOPE_CHUNK_HDR)
             if bytes > size - pad {
-                __free_state(next)
+                __free_ledger_sized(self.ledger, next, alloc_bytes)
                 return Err(ArenaErr.BudgetExceeded)
             }
-            unsafe { ptr_store[i64](next, 0, self.head) }
+            unsafe {
+                ptr_store[i64](next, 0, self.head)
+                ptr_store[i64](next, 1, alloc_bytes)
+            }
             self.head = next
             self.capacity = size
             self.reserved += size
@@ -166,7 +209,7 @@ impl ScopeArena {
 
     pub fn reset(mut self) -> void {
         self.generation = unsafe { keel_resource_next_incarnation() }
-        self.head = scope_clear(self.head, self.drops, true)
+        self.head = scope_clear(self.head, self.drops, self.ledger, true)
         self.capacity = self.initial
         self.reserved = self.initial
         self.cursor = 0
@@ -182,7 +225,10 @@ impl ScopeArena {
 }
 
 impl Drop for ScopeArena {
-    fn drop(move self) -> void { let _ = scope_clear(self.head, self.drops, false) }
+    fn drop(move self) -> void {
+        let _ = scope_clear(self.head, self.drops, self.ledger, false)
+        __ledger_raw_release(self.ledger)
+    }
 }
 
 impl ScopeArena {

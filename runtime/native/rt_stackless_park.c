@@ -1575,6 +1575,7 @@ typedef struct {
     keel_sl_init_fn_t init_fn;
     void* arg;
     void* out;
+    uintptr_t ledger;
 } sl_scope_child_desc_t;
 
 typedef keel_coro_frame_hdr_t* (*sl_scope_tramp_init_fn_t)(
@@ -1594,6 +1595,8 @@ typedef struct {
     uint64_t prev_deadline;
     void* prev_mem;
     void* prev_domain;
+    uintptr_t prev_ledger;
+    uintptr_t inherited_ledger;
     int64_t err_out;
     int32_t status_out;
     bool is_trampoline;
@@ -1616,11 +1619,15 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
         f->prev_deadline = ctx->ctx_frame.deadline_ns;
         f->prev_mem = ctx->ctx_frame.mem_mgr;
         f->prev_domain = ctx->ctx_frame.domain;
+        f->prev_ledger = ctx->ctx_frame.mem_ledger;
         ctx->ctx_frame.cancel_state = (struct keel_cancel_state*)cancel;
         ctx->ctx_frame.deadline_ns = deadline;
         if (detached) {
             ctx->ctx_frame.mem_mgr = NULL;
             ctx->ctx_frame.domain = NULL;
+            ctx->ctx_frame.mem_ledger = 0;
+        } else {
+            ctx->ctx_frame.mem_ledger = f->inherited_ledger;
         }
         keel_coro_frame_hdr_t* child = NULL;
         if (f->is_trampoline) {
@@ -1639,7 +1646,13 @@ static int32_t sl_scope_child_resume(keel_coro_frame_hdr_t* h, keel_task_ctx_t* 
     ctx->ctx_frame.deadline_ns = f->prev_deadline;
     ctx->ctx_frame.mem_mgr = f->prev_mem;
     ctx->ctx_frame.domain = f->prev_domain;
+    ctx->ctx_frame.mem_ledger = f->prev_ledger;
     ctx->vthread_scope = f->prev_scope;
+    if (f->inherited_ledger) {
+        uintptr_t ledger = f->inherited_ledger;
+        f->inherited_ledger = 0;
+        keel_mem_ledger_release(ledger);
+    }
     h->resume_fn = NULL;
     h->state = 0xFFFFFFFFu;
     h->flags |= KEEL_CORO_HDR_COMPLETED;
@@ -1653,7 +1666,13 @@ static int32_t sl_scope_child_destroy(keel_coro_frame_hdr_t* h, keel_task_ctx_t*
         ctx->ctx_frame.deadline_ns = f->prev_deadline;
         ctx->ctx_frame.mem_mgr = f->prev_mem;
         ctx->ctx_frame.domain = f->prev_domain;
+        ctx->ctx_frame.mem_ledger = f->prev_ledger;
         ctx->vthread_scope = f->prev_scope;
+    }
+    if (f->inherited_ledger) {
+        uintptr_t ledger = f->inherited_ledger;
+        f->inherited_ledger = 0;
+        keel_mem_ledger_release(ledger);
     }
     if (!f->released) {
         f->released = true;
@@ -1674,6 +1693,7 @@ static keel_coro_frame_hdr_t* kova_sl_scope_child_init_common(
     uint32_t flags = 0;
     sl_scope_child_frame_t* f = keel_task_frame_alloc(ctx, sizeof(*f), &flags);
     if (!f) {
+        if (desc.ledger) keel_mem_ledger_release(desc.ledger);
         kova_vscope_release_stackless_child(desc.group);
         return NULL;
     }
@@ -1682,6 +1702,7 @@ static keel_coro_frame_hdr_t* kova_sl_scope_child_init_common(
     f->init_fn = desc.init_fn;
     f->arg = desc.arg;
     f->out = out ? out : desc.out;
+    f->inherited_ledger = desc.ledger;
     f->is_trampoline = is_trampoline;
     keel_coro_frame_link(ctx, &f->hdr, sl_scope_child_resume, sl_scope_child_destroy,
                          is_trampoline ? "keel.sl.vscope_trampoline" : "keel.sl.vscope_child",

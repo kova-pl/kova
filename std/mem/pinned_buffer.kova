@@ -3,8 +3,9 @@
 
 package std.mem
 
-import std.mem.{AnyBitPattern, BitwiseCopy, __alloc_state, __free_state}
+import std.mem.{AnyBitPattern, BitwiseCopy}
 import std.mem.buffer.{buffer_copy, buffer_slice}
+import std.mem.ledger.{MemLedger, __current_ledger_retain, __free_ledger_sized, __ledger_raw_release, __try_alloc_ledger_sized}
 
 @no_suspend
 extern "C" fn memset(address: i64, byte: i32, bytes: i64) -> i64
@@ -111,8 +112,16 @@ fn pinned_elem_stride[T]() -> i64 {
     return ((size + align - 1) / align) * align
 }
 
+@pure
+@no_alloc
+@no_suspend
+fn pinned_alloc_bytes[T](cap: i64, align: i64) -> i64 {
+    return cap * pinned_elem_stride[T]() + align
+}
+
 /// 64-byte aligned contiguous buffer for POD / FFI / SIMD / GPU buffers.
-/// Grows via single `memcpy` and frees its aligned backing deterministically on `Drop`.
+/// Grows via single `memcpy` and frees its aligned backing deterministically on `Drop`
+/// using zero-header sized free so hardware alignment is never distorted.
 @unique
 pub struct PinnedBuffer[T] {
     raw_addr: i64,
@@ -121,6 +130,7 @@ pub struct PinnedBuffer[T] {
     cap: i64,
     max_cap: i64,
     align: i64,
+    ledger: i64,
 }
 
 impl[T] PinnedBuffer[T] {
@@ -234,7 +244,7 @@ impl[T] PinnedBuffer[T] {
 }
 
 impl[T: BitwiseCopy] PinnedBuffer[T] {
-    /// Create an empty, unbounded 64-byte aligned `PinnedBuffer[T]`.
+    /// Create an empty, unbounded 64-byte aligned `PinnedBuffer[T]` (inherits active `MemLedger.scope`).
     @no_alloc
     @no_suspend
     pub fn new() -> PinnedBuffer[T] {
@@ -245,6 +255,7 @@ impl[T: BitwiseCopy] PinnedBuffer[T] {
             cap: 0,
             max_cap: 0,
             align: pinned_effective_align[T](PINNED_DEFAULT_ALIGN),
+            ledger: __current_ledger_retain(),
         }
     }
 
@@ -267,13 +278,47 @@ impl[T: BitwiseCopy] PinnedBuffer[T] {
         return PinnedBuffer[T].aligned(PINNED_DEFAULT_ALIGN, initial_cap, max_cap)
     }
 
+    /// Create a bounded 64-byte aligned `PinnedBuffer[T]` explicitly charged to `ledger`.
+    @no_suspend
+    pub fn with_ledger(
+        move ledger: MemLedger,
+        initial_cap: i64,
+        max_cap: i64,
+    ) -> Result[PinnedBuffer[T], BufError] {
+        return PinnedBuffer[T].aligned_with_ledger(PINNED_DEFAULT_ALIGN, initial_cap, max_cap, move ledger)
+    }
+
+    /// Create a bounded `PinnedBuffer[T]` with custom alignment (`<= 4096`) charged to `ledger`.
+    @no_suspend
+    pub fn aligned_with_ledger(
+        align: i64,
+        initial_cap: i64,
+        max_cap: i64,
+        move ledger: MemLedger,
+    ) -> Result[PinnedBuffer[T], BufError] {
+        let ctrl = ledger.__retain_ctrl()
+        return PinnedBuffer[T].create_with_ctrl(align, initial_cap, max_cap, ctrl)
+    }
+
     /// Create a bounded `PinnedBuffer[T]` with custom power-of-two alignment (`<= 4096`).
     @no_suspend
     pub fn aligned(align: i64, initial_cap: i64, max_cap: i64) -> Result[PinnedBuffer[T], BufError] {
+        return PinnedBuffer[T].create_with_ctrl(align, initial_cap, max_cap, __current_ledger_retain())
+    }
+
+    @no_suspend
+    fn create_with_ctrl(
+        align: i64,
+        initial_cap: i64,
+        max_cap: i64,
+        ledger_ctrl: i64,
+    ) -> Result[PinnedBuffer[T], BufError] {
         if !pinned_is_valid_align(align) || align < alignof[T]() {
+            __ledger_raw_release(ledger_ctrl)
             return Err(BufError.InvalidAlignment)
         }
         if initial_cap < 0 || max_cap < 0 || (max_cap > 0 && initial_cap > max_cap) {
+            __ledger_raw_release(ledger_ctrl)
             return Err(BufError.BudgetExceeded)
         }
         let mut buf = PinnedBuffer[T] {
@@ -283,6 +328,7 @@ impl[T: BitwiseCopy] PinnedBuffer[T] {
             cap: 0,
             max_cap: max_cap,
             align: align,
+            ledger: ledger_ctrl,
         }
         if initial_cap > 0 {
             buf.grow_to(initial_cap)?
@@ -312,16 +358,16 @@ impl[T: BitwiseCopy] PinnedBuffer[T] {
         let Some(alloc_bytes) = payload_bytes.checked_add(self.align) else {
             return Err(BufError.OutOfMemory)
         }
-        let new_raw = __alloc_state(alloc_bytes)
-        if new_raw == 0 {
-            return Err(BufError.OutOfMemory)
+        let new_raw = match __try_alloc_ledger_sized(self.ledger, alloc_bytes) {
+            Ok(addr) => addr,
+            Err(is_budget) => { return Err(if is_budget { BufError.BudgetExceeded } else { BufError.OutOfMemory }) },
         }
         let new_data = (new_raw + self.align - 1) & (-self.align)
         if self.len > 0 {
             buffer_copy(new_data, self.data_addr, self.len * stride)
         }
         if self.raw_addr != 0 {
-            __free_state(self.raw_addr)
+            __free_ledger_sized(self.ledger, self.raw_addr, pinned_alloc_bytes[T](self.cap, self.align))
         }
         self.raw_addr = new_raw
         self.data_addr = new_data
@@ -445,7 +491,24 @@ impl[T: AnyBitPattern] PinnedBuffer[T] {
     /// Fallible creation of a 64-byte aligned zero-initialized buffer of `count` elements.
     @no_suspend
     pub fn try_zeroed(count: i64, max_cap: i64) -> Result[PinnedBuffer[T], BufError] {
+        return PinnedBuffer[T].try_zeroed_ctrl(count, max_cap, __current_ledger_retain())
+    }
+
+    /// Fallible creation of a 64-byte aligned zero-initialized buffer explicitly charged to `ledger`.
+    @no_suspend
+    pub fn try_zeroed_with_ledger(
+        move ledger: MemLedger,
+        count: i64,
+        max_cap: i64,
+    ) -> Result[PinnedBuffer[T], BufError] {
+        let ctrl = ledger.__retain_ctrl()
+        return PinnedBuffer[T].try_zeroed_ctrl(count, max_cap, ctrl)
+    }
+
+    @no_suspend
+    fn try_zeroed_ctrl(count: i64, max_cap: i64, ledger_ctrl: i64) -> Result[PinnedBuffer[T], BufError] {
         if count < 0 || max_cap < 0 || (max_cap > 0 && count > max_cap) {
+            __ledger_raw_release(ledger_ctrl)
             return Err(BufError.BudgetExceeded)
         }
         let mut buf = PinnedBuffer[T] {
@@ -455,6 +518,7 @@ impl[T: AnyBitPattern] PinnedBuffer[T] {
             cap: 0,
             max_cap: max_cap,
             align: pinned_effective_align[T](PINNED_DEFAULT_ALIGN),
+            ledger: ledger_ctrl,
         }
         if count > 0 {
             let stride = pinned_elem_stride[T]()
@@ -464,9 +528,9 @@ impl[T: AnyBitPattern] PinnedBuffer[T] {
             let Some(alloc_bytes) = payload_bytes.checked_add(buf.align) else {
                 return Err(BufError.OutOfMemory)
             }
-            let raw = __alloc_state(alloc_bytes)
-            if raw == 0 {
-                return Err(BufError.OutOfMemory)
+            let raw = match __try_alloc_ledger_sized(buf.ledger, alloc_bytes) {
+                Ok(addr) => addr,
+                Err(is_budget) => { return Err(if is_budget { BufError.BudgetExceeded } else { BufError.OutOfMemory }) },
             }
             let data = (raw + buf.align - 1) & (-buf.align)
             let _ = unsafe { memset(data, 0, payload_bytes) }
@@ -490,6 +554,7 @@ impl[T: AnyBitPattern] PinnedBuffer[T] {
                 cap: 0,
                 max_cap: 0,
                 align: PINNED_DEFAULT_ALIGN,
+                ledger: 0,
             }
         }
     }
@@ -523,14 +588,16 @@ impl[T: AnyBitPattern] PinnedBuffer[T] {
             if self.max_cap > 0 && next > self.max_cap { next = self.max_cap }
             let Some(payload_bytes) = next.checked_mul(stride) else { return Err(BufError.OutOfMemory) }
             let Some(alloc_bytes) = payload_bytes.checked_add(self.align) else { return Err(BufError.OutOfMemory) }
-            let new_raw = __alloc_state(alloc_bytes)
-            if new_raw == 0 { return Err(BufError.OutOfMemory) }
+            let new_raw = match __try_alloc_ledger_sized(self.ledger, alloc_bytes) {
+                Ok(addr) => addr,
+                Err(is_budget) => { return Err(if is_budget { BufError.BudgetExceeded } else { BufError.OutOfMemory }) },
+            }
             let new_data = (new_raw + self.align - 1) & (-self.align)
             if old_len > 0 {
                 buffer_copy(new_data, self.data_addr, old_len * stride)
             }
             if self.raw_addr != 0 {
-                __free_state(self.raw_addr)
+                __free_ledger_sized(self.ledger, self.raw_addr, pinned_alloc_bytes[T](self.cap, self.align))
             }
             self.raw_addr = new_raw
             self.data_addr = new_data
@@ -549,12 +616,14 @@ impl[T] Drop for PinnedBuffer[T] {
             raw_addr: raw_addr,
             data_addr: _data,
             len: _len,
-            cap: _cap,
+            cap: cap,
             max_cap: _max_cap,
-            align: _align,
+            align: align,
+            ledger: ledger,
         } = move self
         if raw_addr != 0 {
-            __free_state(raw_addr)
+            __free_ledger_sized(ledger, raw_addr, pinned_alloc_bytes[T](cap, align))
         }
+        __ledger_raw_release(ledger)
     }
 }

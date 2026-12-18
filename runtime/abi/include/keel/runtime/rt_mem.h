@@ -195,6 +195,13 @@ void* keel_mem_current(void);
 void keel_mem_push(void* mgr);
 void keel_mem_pop(void);
 bool keel_mem_has_scoped_arena(void);
+typedef void (*keel_mem_ledger_ref_fn_t)(uintptr_t);
+uintptr_t keel_mem_ledger_current(void);
+uintptr_t keel_mem_ledger_swap(uintptr_t next);
+void keel_mem_ledger_register_lifecycle(keel_mem_ledger_ref_fn_t retain_fn,
+                                        keel_mem_ledger_ref_fn_t release_fn);
+uintptr_t keel_mem_ledger_retain_current(void);
+void keel_mem_ledger_release(uintptr_t ledger);
 /* Runtime helpers for byte buffers. Capture the scope at construction so
  * later growth uses the same arena. Byte allocations have 16-byte alignment
  * and may be validated by generation, but do not have distinct borrow slots. */
