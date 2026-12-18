@@ -13,6 +13,14 @@ const SIGNATURE_BYTES: i64 = 64
 extern "C" fn keel_rt_crypto_ed25519_public(seed: *const u8, public_key: *mut u8) -> i32
 extern "C" fn keel_rt_crypto_ed25519_sign(seed: *const u8, msg: *const u8, msg_len: usize, signature: *mut u8) -> i32
 extern "C" fn keel_rt_crypto_ed25519_verify(public_key: *const u8, msg: *const u8, msg_len: usize, signature: *const u8) -> i32
+@no_suspend
+extern "C" fn keel_rt_crypto_zeroize(data: *mut u8, length: usize) -> void
+
+fn zeroize_raw(data: *mut u8, byte_len: i64) -> void {
+    unsafe(ffi) {
+        keel_rt_crypto_zeroize(data, builtin.lossy_to[usize](byte_len))
+    }
+}
 
 fn ed25519_provider_err(status: i32) -> CryptoErr {
     return match status {
@@ -117,7 +125,7 @@ impl Ed25519Sha512 {
         }
         let state: [8]u64 = [a, b, c, d, e, f, g, h]
         for i in 0..8 { self.state[i] = self.state[i].wrapping_add(state[i]) }
-        words = [0; 80]
+        zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(words)) }, sizeof[[80]u64]())
     }
 
     fn count_bytes(mut self, length: i64) -> void {
@@ -329,7 +337,7 @@ fn scalar_from_digest(digest: [64]u8) -> Ed25519Scalar {
     let mut wide: [16]u32 = [0; 16]
     for i in 0..16 { wide[i] = load_le32(digest, 4 * i) }
     let scalar = scalar_reduce(wide)
-    wide = [0; 16]
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(wide)) }, sizeof[[16]u32]())
     return scalar
 }
 
@@ -347,7 +355,7 @@ fn scalar_muladd(a: Ed25519Scalar, b: Ed25519Scalar, addend: Ed25519Scalar) -> E
         wide[i + 8] = builtin.truncate[u32](carry)
     }
     let scalar = scalar_reduce(wide)
-    wide = [0; 16]
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(wide)) }, sizeof[[16]u32]())
     return scalar
 }
 
@@ -475,6 +483,7 @@ fn expand_seed(seed: []u8) -> [64]u8 {
     let mut hash = Ed25519Sha512.new()
     hash.update(seed)
     let mut expanded = hash.finish()
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(hash)) }, sizeof[Ed25519Sha512]())
     expanded[0] &= 248
     expanded[31] = (expanded[31] & 63) | 64
     return expanded
@@ -508,9 +517,9 @@ fn public_key_bytes(seed: []u8) -> Result[Bytes, CryptoErr] {
 
     let mut expanded = expand_seed(seed)
     let mut secret = scalar_load(expanded, 0)
-    expanded = [0; 64]
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(expanded)) }, sizeof[[64]u8]())
     let encoded = point_encode(point_multiply(base_point(), secret))
-    secret = [0; 8]
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(secret)) }, sizeof[Ed25519Scalar]())
 
     let address = builtin.lossy_to[i64](builtin.addr(key.as_mut_ptr()))
     for i in 0..32 { unsafe(mem) { ptr_store[u8](address, i, encoded[i]) } }
@@ -552,20 +561,21 @@ fn sign_seed(seed: []u8, message: []u8) -> Result[Bytes, CryptoErr] {
 
     let mut prefix: [32]u8 = [0; 32]
     for i in 0..32 { prefix[i] = expanded[32 + i] }
-    expanded = [0; 64]
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(expanded)) }, sizeof[[64]u8]())
     let mut hash = Ed25519Sha512.new()
     hash.prefix(prefix, None)
-    prefix = [0; 32]
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(prefix)) }, sizeof[[32]u8]())
     hash.update(message)
     let mut digest = hash.finish()
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(hash)) }, sizeof[Ed25519Sha512]())
     let mut nonce = scalar_from_digest(digest)
-    digest = [0; 64]
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(digest)) }, sizeof[[64]u8]())
     let r = point_encode(point_multiply(base_point(), nonce))
 
     let challenge = hash_challenge(r, key, message, None)
     let s = scalar_muladd(challenge, secret, nonce)
-    secret = [0; 8]
-    nonce = [0; 8]
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(secret)) }, sizeof[Ed25519Scalar]())
+    zeroize_raw(unsafe(mem) { builtin.ptr_cast[*mut u8](builtin.stack_addr(nonce)) }, sizeof[Ed25519Scalar]())
 
     let address = builtin.lossy_to[i64](builtin.addr(signature.as_mut_ptr()))
     for i in 0..32 {
