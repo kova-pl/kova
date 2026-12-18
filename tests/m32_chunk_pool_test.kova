@@ -30,6 +30,16 @@ fn transfers() -> Result[void, LedgerErr] {
     assert(root.transfer_to(src, 512))
     assert(src.transfer_to(src, 1024))
     assert_eq(root.used_bytes(), 1024)
+    let other = MemLedger.root("other", ByteSize.b(256))?
+    assert(!src.transfer_to(other, 257))
+    assert_eq(other.used_bytes(), 0)
+    assert_eq(root.used_bytes(), 1024)
+    assert(src.transfer_to(other, 256))
+    assert_eq(root.used_bytes(), 768)
+    assert_eq(other.used_bytes(), 256)
+    assert(other.transfer_to(src, 256))
+    assert(!other.transfer_to(src, 1))
+    assert(!src.transfer_to(other, -1))
     src.uncharge(1024)
     assert_eq(root.used_bytes(), 0)
     return Ok(void)
@@ -102,6 +112,32 @@ fn accounting() -> Result[void, LedgerErr] {
     assert_eq(ChunkPool.stats().idle_bytes, 0)
     root.uncharge(131104)
     assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
+// The root lifetime is independent of the originating arena, including
+// transfers to another tree and between charged and untracked storage.
+fn ownership() -> Result[void, LedgerErr] {
+    ChunkPool.drain_all()
+    let size = ByteSize.b(65536)
+    let first = MemLedger.root("one", ByteSize.b(100000))?
+    let second = MemLedger.root("two", ByteSize.b(100000))?
+    let seed = ScopeArena.new("seed", size) catch { assert(false); return Ok(void) }
+    drop(move seed)
+    let a = ScopeArena.with_ledger("a", size, first.retain()) catch { assert(false); return Ok(void) }
+    assert_eq(a.upstream_alloc_count(), 0)
+    drop(move a)
+    assert_eq(first.used_bytes(), 65552)
+    let b = ScopeArena.with_ledger("b", size, second.retain()) catch { assert(false); return Ok(void) }
+    assert_eq(b.upstream_alloc_count(), 0)
+    assert_eq(first.used_bytes(), 0)
+    drop(move b)
+    assert_eq(second.used_bytes(), 65552)
+    let c = ScopeArena.new("untracked", size) catch { assert(false); return Ok(void) }
+    assert_eq(c.upstream_alloc_count(), 0)
+    assert_eq(second.used_bytes(), 0)
+    drop(move c)
+    ChunkPool.drain_all()
     return Ok(void)
 }
 
@@ -211,6 +247,7 @@ fn main() -> i64 {
     audit_reset()
     assert(transfers().is_ok())
     assert(accounting().is_ok())
+    assert(ownership().is_ok())
     assert(hard_reset().is_ok())
     assert(burst(262144).is_ok())
     assert(burst(1048576).is_ok())
