@@ -1817,6 +1817,29 @@ pub fn kova_query_build_dispatch(plan: DriverCommandPlan, compiler_exe: String) 
     }
 }
 
+fn qbuild_check_json(db: QueryDb, rep: DagExecReport, input: String) {
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    buf_push_str(out, "{\"targets\":[{\"path\":" + bmeta_quote(input) + ",\"diagnostics\":[")
+    let mut first = true
+    for i in 0..rep.pkgs.len() {
+        let pid = qdb_i64(rep.pkgs.index_get(i).pkg_id)
+        let he = db.pkg_hirs.index_get(pid)
+        if !he.has_hir { continue }
+        for j in 0..he.hir.diags.items.len() {
+            let d = he.hir.diags.items.index_get(j)
+            if !first { buf_push_str(out, ",") }
+            first = false
+            let severity = if d.severity == HIR_DIAG_ERROR { "error" } else { "warning" }
+            buf_push_str(out, "{\"code\":" + bmeta_quote(d.code) + ",\"severity\":" + bmeta_quote(severity) +
+                ",\"package\":" + bmeta_quote(db.pkgs.index_get(pid).pkg_name) +
+                ",\"message\":" + bmeta_quote(d.msg) + "}")
+        }
+    }
+    buf_push_str(out, "]}]}")
+    println(buf_as_str(out))
+}
+
 fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let input = if plan.inputs.len() > 0 { plan.inputs.index_get(0) } else { "." }
     let emit_cbpir_path = driver_option(plan, "--emit-cbpir") ?? { "" }
@@ -1970,7 +1993,9 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
 
     let rep = execute_dag_incremental(db, exec_opts) catch err_msg { return qbuild_err(err_msg) }
     defer rep.destroy()
+    let check_json = plan.command == "check" && driver_option(plan, "--format") == Some("json")
     if rep.total_errors > 0 {
+        if check_json { qbuild_check_json(db, rep, input); return 1 }
         let mut di: i64 = 0
         while di < rep.diagnostics.len() { let _ = stage1_stderr(rep.diagnostics.index_get(di) + "\n"); di += 1 }
         return 1
@@ -1998,8 +2023,12 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
                 di += 1
             }
         }
-        if policy_errors > 0 { return 1 }
+        if policy_errors > 0 {
+            if check_json { qbuild_check_json(db, rep, input) }
+            return 1
+        }
     }
+    if check_json { qbuild_check_json(db, rep, input) }
     if need_artifacts && !str_eq(qdb_cache_dir, "") && rep.recomputed_pkgs > 0 {
         let mut fi: i64 = 0
         while fi < rep.pkgs.len() {
