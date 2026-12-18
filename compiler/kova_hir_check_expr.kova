@@ -43,6 +43,29 @@ pub fn hir_meta_name(hir: TypedHir, tid: TypeId) -> String {
     return hir.pool.canonical_type_key(tid)
 }
 
+fn meta_property(hir: TypedHir, d: MetaBinding, prop: String, span: AstSpan) -> ExprId {
+    let row = hir.pool.type_row(d.type_id)
+    if prop == "name" || prop == "wire_name" || prop == "type_name" {
+        let text = if prop == "type_name" { hir_meta_name(hir, d.type_id) } else { d.member }
+        return hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, span, hir.pool.intern_sym(text), 0, 0, 0)
+    }
+    if prop == "index" || prop == "arity" {
+        let num = if prop == "index" { d.index } else { d.arity }
+        return hir.alloc_expr(HIR_EXPR_INT, 0, HIR_TID_I64, span, hir.pool.intern_sym(hir_fmt_u32(num)), 0, 0, 0)
+    }
+    let flag = if prop == "is_pub" { d.is_pub }
+        else if prop == "has_default" { d.has_default }
+        else if prop == "is_string" { row.kind == HIR_TY_STRING }
+        else if prop == "is_int" { hir.pool.is_int(d.type_id) }
+        else if prop == "is_float" { hir.pool.is_float(d.type_id) }
+        else if prop == "is_bool" { row.kind == HIR_TY_BOOL }
+        else if prop == "is_optional" || prop == "optional" { row.kind == HIR_TY_OPT }
+        else if prop == "is_struct" { row.kind == HIR_TY_STRUCT }
+        else if prop == "is_vec" { hir.pool.sym_text(row.name_sym) == "Vec" }
+        else { return HIR_NONE }
+    return hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, span, if flag { 1 } else { 0 }, 0, 0, 0)
+}
+
 fn check_try_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                   ctx: HirResolveContext, mut st: FnCheckState, span: AstSpan, operand_id: u32) -> (ExprId, FnCheckState) {
     let (inner, st1) = check_expr(arena, stream_opt, hir, ctx, st, operand_id, HIR_NONE)
@@ -133,6 +156,35 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         return (eid, st)
     }
     let node = arena.node(node_id)
+
+    if st.descriptors.len() > 0 && (node.kind == AST_EXPR_FIELD || node.kind == AST_EXPR_CALL || node.kind == AST_EXPR_IDENT) {
+        let target = if node.kind == AST_EXPR_CALL { arena.node(node.data0) } else { node }
+        if target.kind == AST_EXPR_FIELD || node.kind == AST_EXPR_IDENT {
+            let base = if target.kind == AST_EXPR_FIELD { arena.node(target.data0) } else { node }
+            if base.kind == AST_EXPR_IDENT {
+                let name = arena.str_at(base.data0)
+                let mut i = st.descriptors.len()
+                while i > 0 {
+                    i -= 1
+                    let d = st.descriptors.index_get(i)
+                    if node.kind == AST_EXPR_IDENT {
+                        if d.index_name == name { return (meta_property(hir, d, "index", node.span), st) }
+                    } else if d.name == name {
+                        let prop = arena.str_at(target.data1)
+                        if prop == "get" && node.kind == AST_EXPR_CALL && node.data2 == 1 {
+                            let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
+                            let (recv, next) = check_expr(arena, stream_opt, hir, ctx, st, arg, HIR_NONE)
+                            let sym = hir.pool.intern_sym(d.member)
+                            return (hir.alloc_expr(HIR_EXPR_FIELD, 0, d.type_id, node.span, recv, sym, 0, 0), next)
+                        }
+                        let val = meta_property(hir, d, prop, node.span)
+                        if val != HIR_NONE { return (val, st) }
+                        break
+                    }
+                }
+            }
+        }
+    }
 
     if node.kind == AST_ERROR_EXPR {
         let eid = hir.alloc_expr(HIR_EXPR_ERROR, HIR_EFLAG_NONE, HIR_TID_ERROR, node.span, 0, 0, 0, 0)
@@ -308,6 +360,9 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                (ty == HIR_TID_I64 && magnitude == -9223372036854775807 - 1) {
                 return (inner, st1)
             }
+        }
+        if op == TOK_BANG && in_expr.kind == HIR_EXPR_BOOL {
+            return (hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, node.span, 1 - in_expr.data0, 0, 0, 0), st1)
         }
         if is_move_op {
             if in_expr.kind == HIR_EXPR_LOCAL {

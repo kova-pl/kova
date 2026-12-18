@@ -6,6 +6,7 @@ import runtime_abi
 import kinds
 import kova_syntax_arena
 import kova_syntax_decl
+import kova_syntax_expr.{parse_expr}
 import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
@@ -346,6 +347,79 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
     return (hir.alloc_stmt(HIR_STMT_ERROR, 0, HIR_TID_VOID, sn.span, 0, 0, 0, 0), HIR_TID_VOID, st)
 }
 
+// Check each iteration in its own scope so locals, drops and closure captures
+// have distinct IDs. The descriptor itself never reaches the runtime.
+fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
+                   mut st: FnCheckState, loop_node: AstNode, stmts: DomainVec[u32]) -> (bool, FnCheckState) {
+    let hdr = loop_node.data0
+    let iter = arena.node(arena.extra_at(hdr + 1))
+    let (op, owner) = hir_meta_call(arena, stream, hir, ctx, st, iter)
+    if op != "fields" && op != "variants" && op != "serialize_shape" && op != "deserialize_shape" { return (false, st) }
+    let def = hir_base_type_def_id(hir, owner)
+    if def == HIR_NONE {
+        hir.diags.error("E0201", iter.span, "reflection requires a concrete struct or enum")
+        return (true, st)
+    }
+    let td = hir.types.index_get(hir_i64(def))
+    let variants = td.kind == HIR_TY_ENUM
+    if (op == "fields" && variants) || (op == "variants" && !variants) {
+        hir.diags.error("E0202", iter.span, "wrong reflection operation for " + hir_meta_name(hir, owner))
+        return (true, st)
+    }
+    let mut pat = arena.node(arena.extra_at(hdr))
+    let mut index_name = ""
+    if pat.kind == AST_PAT_TUPLE && pat.data1 == 2 {
+        index_name = arena.str_at(arena.node(arena.extra_at(pat.data0)).data0)
+        pat = arena.node(arena.extra_at(pat.data0 + 1))
+    }
+    if pat.kind != AST_PAT_BIND {
+        hir.diags.error("E0202", pat.span, "expected a descriptor binding")
+        return (true, st)
+    }
+    let name = arena.str_at(pat.data0)
+    let count = if variants { td.variant_len } else { td.field_len }
+    let args = DomainVec[u32].new()
+    defer args.destroy()
+    let row = hir.pool.type_row(owner)
+    for j in 0..hir_i64(row.extra_len) { args.push(hir.pool.extra_at(row.extra_start + hir_u32(j))) }
+    for j in 0..hir_i64(count) {
+        let idx = hir_u32(j)
+        let mut ty = owner
+        let mut member = ""
+        let mut arity: u32 = 0
+        let mut public = td.is_pub
+        let mut has_default = false
+        if variants {
+            let v = hir.variants.index_get(hir_i64(td.variant_start) + j)
+            member = hir.pool.sym_text(v.name_sym)
+            arity = v.payload_len
+        } else {
+            let f = hir.fields.index_get(hir_i64(td.field_start) + j)
+            member = hir.pool.sym_text(f.name_sym)
+            ty = hir_subst_type_list(hir, f.type_id, args)
+            public = f.is_pub
+            has_default = f.has_default
+        }
+        let tr = hir.pool.type_row(ty)
+        let elem = if tr.kind == HIR_TY_OPT { tr.first }
+            else if tr.extra_len > 0 { hir.pool.extra_at(tr.extra_start) } else { HIR_NONE }
+        let old_ty = st.tparams.insert(name + ".Type", ty)
+        let old_elem = st.tparams.insert(name + ".Element", elem)
+        st.descriptors.push(MetaBinding { name: name, index_name: index_name, index: idx, member: member,
+            type_id: ty, arity: arity, is_pub: public, has_default: has_default })
+        let (blk, _, next) = check_block(arena, stream, hir, ctx, st, arena.extra_at(hdr + 3), HIR_TID_VOID)
+        st = next
+        let _ = st.descriptors.pop()
+        let _ = st.tparams.remove(name + ".Type")
+        let _ = st.tparams.remove(name + ".Element")
+        if let Some(t) = old_ty { let _ = st.tparams.insert(name + ".Type", t) }
+        if let Some(t) = old_elem { let _ = st.tparams.insert(name + ".Element", t) }
+        let expr = hir.alloc_expr(HIR_EXPR_BLOCK, 0, HIR_TID_VOID, loop_node.span, blk, 0, 0, 0)
+        stmts.push(hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, loop_node.span, expr, 0, 0, 0))
+    }
+    return (true, st)
+}
+
 fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: TypedHir,
                ctx: HirResolveContext, st_in: FnCheckState, block_ast_id: u32, expected: TypeId) -> (u32, TypeId, FnCheckState) {
     let mut st = st_in
@@ -370,6 +444,41 @@ fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Type
         let s_ast_id = arena.extra_at(hir_u32(s_start_ast + i))
         let is_last = i + 1 == s_len_ast
         let s_ast = arena.node(s_ast_id)
+        if s_ast.kind == AST_STMT_COMPTIME {
+            let inner = arena.node(s_ast.data0)
+            if inner.kind == AST_STMT_FOR {
+                let (handled, next) = check_meta_loop(arena, stream_opt, hir, ctx, cur_st, inner, stmt_ids)
+                cur_st = next
+                if handled { i += 1; continue }
+            }
+            if cur_st.descriptors.len() > 0 && inner.kind == AST_STMT_EXPR && arena.node(inner.data0).kind == AST_EXPR_IF {
+                let mut branch = inner.data0
+                while branch != AST_NONE && arena.node(branch).kind == AST_EXPR_IF {
+                    let choice = arena.node(branch)
+                    let (cond, next) = check_expr(arena, stream_opt, hir, ctx, cur_st, choice.data0, HIR_TID_BOOL)
+                    cur_st = next
+                    let val = hir.exprs.index_get(hir_i64(cond))
+                    if val.kind != HIR_EXPR_BOOL {
+                        hir.diags.error("E0202", choice.span, "expected a constant reflection condition")
+                        branch = AST_NONE
+                    } else if val.data0 != 0 { branch = choice.data2 }
+                    else {
+                        branch = choice.data3
+                        if branch != AST_NONE && arena.node(branch).kind == AST_EXPR_COMPTIME {
+                            branch = arena.node(branch).data0
+                        }
+                    }
+                }
+                if branch != AST_NONE {
+                    let (blk, _, next) = check_block(arena, stream_opt, hir, ctx, cur_st, branch, HIR_TID_VOID)
+                    cur_st = next
+                    let expr = hir.alloc_expr(HIR_EXPR_BLOCK, 0, HIR_TID_VOID, inner.span, blk, 0, 0, 0)
+                    stmt_ids.push(hir.alloc_stmt(HIR_STMT_EXPR, 0, HIR_TID_VOID, inner.span, expr, 0, 0, 0))
+                }
+                i += 1
+                continue
+            }
+        }
         if is_last && s_ast.kind == AST_STMT_EXPR {
             let (e, next_st) = check_expr(arena, stream_opt, hir, ctx, cur_st, s_ast.data0, if expected != HIR_NONE && expected != HIR_TID_VOID { expected } else { HIR_NONE })
             cur_st = next_st
@@ -911,7 +1020,9 @@ fn retain_meta_template(hir: TypedHir, f: HirFunc, span: AstSpan, stream: Option
 fn check_meta_instance(hir: TypedHir, ctx: HirResolveContext, fid: DefId, args: DomainVec[u32], template: HirMetaTemplate) -> u32 {
     let mut f = hir.funcs.index_get(hir_i64(fid))
     let mut body = hir.bodies.index_get(hir_i64(f.body_id))
-    let parser = SyntaxParser.from_stream(template.tokens, 0, f.span.file_id)
+    let mut parser = SyntaxParser.from_stream(template.tokens, 0, f.span.file_id)
+    parser.block_hook = Some(syn_parse_block)
+    parser.expr_hook = Some(parse_expr)
     defer parser.destroy_state()
     defer parser.arena.destroy()
     let block = syn_parse_block(parser)
