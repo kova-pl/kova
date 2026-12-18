@@ -3,6 +3,7 @@
 package std.text
 
 import std.internal.rt
+import memchr
 
 extern "C" fn calloc(count: i64, size: i64) -> i64
 @no_suspend
@@ -42,41 +43,48 @@ pub fn byte_slice(s: String, start: i64, end: i64) -> String {
     return byte_slice_raw(s, start, end)
 }
 
+@no_alloc
+@no_suspend
+fn bytes_match_at(haystack: []u8, offset: i64, needle: []u8) -> bool {
+    let haystack_size = haystack.len()
+    let needle_size = needle.len()
+    if offset < 0 || needle_size < 0 || offset > haystack_size - needle_size {
+        return false
+    }
+    let mut index = 0
+    while index < needle_size {
+        if haystack[offset + index] != needle[index] {
+            return false
+        }
+        index += 1
+    }
+    return true
+}
+
 pub fn starts_with(s: String, prefix: String) -> bool {
-    return find_byte_offset(s, prefix, 0) == Some(0)
+    let haystack = s.as_bytes()
+    let needle = prefix.as_bytes()
+    return bytes_match_at(haystack, 0, needle)
 }
 
 pub fn ends_with(s: String, suffix: String) -> bool {
-    let size = byte_len(s)
-    let start = size - byte_len(suffix)
-    if start < 0 {
+    let haystack = s.as_bytes()
+    let needle = suffix.as_bytes()
+    if needle.len() > haystack.len() {
         return false
     }
-    return find_byte_offset(s, suffix, start) == Some(start)
+    return bytes_match_at(haystack, haystack.len() - needle.len(), needle)
 }
 
 // Search at or after a byte offset, including the end for an empty needle.
 pub fn find_byte_offset(s: String, needle: String, start: i64) -> Option[i64] {
-    return find_bytes(TextBytes.open(s), TextBytes.open(needle), start)
+    let haystack_bytes = s.as_bytes()
+    let needle_bytes = needle.as_bytes()
+    return find_slice_from(haystack_bytes, needle_bytes, start)
 }
 
 fn find_bytes(haystack: TextBytes, needle: TextBytes, start: i64) -> Option[i64] {
-    let last = haystack.size - needle.size
-    if start < 0 || start > last {
-        return None
-    }
-    let mut offset = start
-    while offset <= last {
-        let mut index = 0
-        while index < needle.size && haystack.byte(offset + index) == needle.byte(index) {
-            index += 1
-        }
-        if index == needle.size {
-            return Some(offset)
-        }
-        offset += 1
-    }
-    return None
+    return find_bytes_from(haystack.address, haystack.size, needle.address, needle.size, start)
 }
 
 pub fn contains(s: String, needle: String) -> bool {
