@@ -206,10 +206,13 @@ static void* wasm_take_cell(size_t index) {
 }
 
 KEEL_WASM_ABI void* keel_wasm_aligned_alloc(size_t alignment, size_t size) {
+    if (alignment == 0 || (alignment & (alignment - 1)) != 0) return NULL;
     if (alignment < WASM_HEAP_ALIGN) alignment = WASM_HEAP_ALIGN;
     if (size == 0) size = 1;
     /* Cells and page spans are already aligned to at least WASM_HEAP_ALIGN. */
-    size_t overhead = WASM_ALLOC_HEADER_SIZE + (alignment - WASM_HEAP_ALIGN);
+    size_t align_pad = alignment - WASM_HEAP_ALIGN;
+    if (align_pad > SIZE_MAX - WASM_ALLOC_HEADER_SIZE) return NULL;
+    size_t overhead = WASM_ALLOC_HEADER_SIZE + align_pad;
     if (size > SIZE_MAX - overhead) return NULL;
     size_t needed = size + overhead;
     size_t index = 0;
