@@ -13,10 +13,12 @@ pub enum PageError { PoolExhausted, PageNotFound, WriteLocked, OutOfBounds, Misa
 // One allocation contains the control words, frame directory and aligned
 // page data. The directory lock never spans client access to page bytes.
 // Control words: lock(0), references(1), resident frames(2), pinned frames(3),
-// clock hand(4), alloc_bytes(5), ledger_ctrl(6).
-// Frame words: id (zero when vacant), readers (-1 for writer), hot, dirty.
-const PAGE_HEADER: i64 = 56
+// clock hand(4), alloc_bytes(5), ledger_ctrl(6), free_head(7).
+// Frame words: id (zero when vacant), readers (-1 for writer; next-free index when vacant),
+// hot, dirty.
+const PAGE_HEADER: i64 = 64
 const FRAME_SIZE: i64 = 32
+const PAGE_FREE_NONE: i64 = -1
 
 @unique
 pub struct PagePool {
@@ -129,8 +131,13 @@ fn page_pool_init(
     page_store(ctrl, 1, 1)
     page_store(ctrl, 5, alloc_bytes)
     page_store(ctrl, 6, ledger_ctrl)
+    page_store(ctrl, 7, 0)
     for i in 0..capacity_pages {
-        page_store(ctrl + PAGE_HEADER + i * FRAME_SIZE, 0, 0)
+        let frame = ctrl + PAGE_HEADER + i * FRAME_SIZE
+        page_store(frame, 0, 0)
+        page_store(frame, 1, if i + 1 < capacity_pages { i + 1 } else { PAGE_FREE_NONE })
+        page_store(frame, 2, 0)
+        page_store(frame, 3, 0)
     }
     return Ok(PagePool { name: name, ctrl: ctrl, data: data, size: page_size, page_stride: page_stride, capacity: capacity_pages })
 }
@@ -190,22 +197,22 @@ impl PagePool {
 
     pub fn alloc_page(self) -> Result[(PageId, PageWriteGuard), PageError] {
         page_lock(self.ctrl)
-        for i in 0..self.capacity {
-            let frame = self.frame(i)
-            if page_word(frame, 0) == 0 {
-                let id = unsafe { keel_resource_next_incarnation() }
-                unsafe { ptr_store[u64](frame, 0, id) }
-                page_store(frame, 1, 0)
-                page_store(frame, 3, 0)
-                page_adjust(self.ctrl, 2, 1)
-                let pin = self.attach(i, true)
-                page_unlock(self.ctrl)
-                for j in 0..self.size { unsafe { ptr_store[u8](pin.data, j, 0) } }
-                return Ok((id, PageWriteGuard { pin: pin }))
-            }
+        let idx = page_word(self.ctrl, 7)
+        if idx == PAGE_FREE_NONE {
+            page_unlock(self.ctrl)
+            return Err(PageError.PoolExhausted)
         }
+        let frame = self.frame(idx)
+        page_store(self.ctrl, 7, page_word(frame, 1))
+        let id = unsafe { keel_resource_next_incarnation() }
+        unsafe { ptr_store[u64](frame, 0, id) }
+        page_store(frame, 1, 0)
+        page_store(frame, 3, 0)
+        page_adjust(self.ctrl, 2, 1)
+        let pin = self.attach(idx, true)
         page_unlock(self.ctrl)
-        return Err(PageError.PoolExhausted)
+        for j in 0..self.size { unsafe { ptr_store[u8](pin.data, j, 0) } }
+        return Ok((id, PageWriteGuard { pin: pin }))
     }
 
     @no_suspend
@@ -273,6 +280,8 @@ impl PagePool {
                 continue
             }
             page_store(frame, 0, 0)
+            page_store(frame, 1, page_word(self.ctrl, 7))
+            page_store(self.ctrl, 7, i)
             page_adjust(self.ctrl, 2, -1)
             page_unlock(self.ctrl)
             return Some(id)
