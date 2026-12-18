@@ -50,6 +50,15 @@ enum Failure {
     Broken(i64, i64),
 }
 
+fn next_value(mut counter: i64) -> i64 {
+    counter += 1
+    return counter
+}
+
+fn make_pair[T](first: T, second: i64) -> Multi {
+    return .Pair(first, second)
+}
+
 fn check_multi(a: Multi, b: Multi, expected: bool) {
     assert_eq(a == b, expected)
     assert_eq(a != b, !expected)
@@ -125,6 +134,12 @@ fn main() -> i64 {
     // Pair(1, 2) == Pair(1, 2) -> true; Pair(1, 2) == Pair(1, 999) -> false.
     check_multi(Multi.Pair(v1, v2), Multi.Pair(v1, v2), true)
     check_multi(Multi.Pair(v1, v2), Multi.Pair(v1, v999), false)
+
+    // Preserve source order and evaluate each payload exactly once.
+    let mut counter: i64 = 0
+    let ordered = Multi.Pair(next_value(mut counter), next_value(mut counter))
+    assert_eq(counter, 2)
+    check_multi(ordered, make_pair[i64](1, 2), true)
 
     // Three-field enum where only the third field differs -> false.
     check_multi(Multi.Triple(v1, v2, v3), Multi.Triple(v1, v2, v3), true)
