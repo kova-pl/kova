@@ -58,7 +58,25 @@ pub fn hir_builder_receiver(arena: AstArena, st: FnCheckState, node: AstNode, op
     return HIR_NONE
 }
 
+fn reflection_int(hir: TypedHir, expr: HirExpr) -> Option[i64] {
+    if expr.kind == HIR_EXPR_INT { return hir_parse_int_literal(hir.pool.sym_text(expr.data0)) }
+    if expr.kind == HIR_EXPR_UNARY && hir_i64(expr.data0) == TOK_MINUS {
+        let inner = hir.exprs.index_get(hir_i64(expr.data1))
+        if inner.kind == HIR_EXPR_INT {
+            if let Some(n) = hir_parse_int_literal(hir.pool.sym_text(inner.data0)) {
+                let zero: i64 = 0
+                return Some(zero.wrapping_sub(n))
+            }
+        }
+    }
+    return None
+}
+
 fn meta_literal(hir: TypedHir, tid: TypeId, raw: String, span: AstSpan) -> ExprId {
+    if hir.pool.is_int(tid) && str_len(raw) > 1 && str_at(raw, 0) == 45 {
+        let magnitude = hir.alloc_expr(HIR_EXPR_INT, 0, tid, span, hir.pool.intern_sym(str_slice(raw, 1, str_len(raw))), 0, 0, 0)
+        return hir.alloc_expr(HIR_EXPR_UNARY, 0, tid, span, hir_u32(TOK_MINUS), magnitude, 0, 0)
+    }
     if tid == HIR_TID_BOOL {
         if raw == "true" || raw == "false" {
             return hir.alloc_expr(HIR_EXPR_BOOL, 0, tid, span, if raw == "true" { 1 } else { 0 }, 0, 0, 0)
@@ -74,6 +92,19 @@ fn meta_literal(hir: TypedHir, tid: TypeId, raw: String, span: AstSpan) -> ExprI
 fn meta_attr(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, ctx: HirResolveContext,
              st: FnCheckState, node: AstNode) -> ExprId {
     let idx = arena.node(node.data0)
+    if idx.kind == AST_EXPR_FIELD && arena.str_at(idx.data1) == "has_attr" && node.data2 == 1 {
+        let base = arena.node(idx.data0)
+        let (arg, _) = unwrap_call_arg(arena, arena.extra_at(node.data1))
+        let key = arena.node(arg)
+        if base.kind == AST_EXPR_IDENT && key.kind == AST_EXPR_STR {
+            for d in st.descriptors {
+                if d.name == arena.str_at(base.data0) {
+                    let present = hir.attributes.contains(d.prefix + hir_unescape_str(arena.str_at(key.data0)))
+                    return hir.alloc_expr(HIR_EXPR_BOOL, 0, HIR_TID_BOOL, node.span, if present { 1 } else { 0 }, 0, 0, 0)
+                }
+            }
+        }
+    }
     if idx.kind != AST_EXPR_INDEX || idx.data2 == 0 { return HIR_NONE }
     let field = arena.node(idx.data0)
     if field.kind != AST_EXPR_FIELD || arena.str_at(field.data1) != "attr" { return HIR_NONE }
@@ -108,8 +139,16 @@ fn meta_attr(arena: AstArena, stream: Option[SyntaxTokenStream], hir: TypedHir, 
         let f = hir.fields.index_get(hir_i64(td.field_start) + i)
         let member = hir.pool.sym_text(f.name_sym)
         let mut val = hir.attributes.get(key + "." + member)
-        if val.is_none() { val = hir.attributes.get(hir_attr_prefix(hir, td, member) + "=default") }
-        if let Some(raw) = val {
+        let row = hir.pool.type_row(f.type_id)
+        if val.is_none() && row.kind != HIR_TY_OPT { val = hir.attributes.get(hir_attr_prefix(hir, td, member) + "=default") }
+        if row.kind == HIR_TY_OPT && (val.is_some() || f.has_default) {
+            if let Some(raw) = val {
+                let payload = meta_literal(hir, row.first, raw, node.span)
+                vals.push(hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, f.type_id, node.span, hir.pool.intern_sym("Some"), payload, 1, 0))
+            } else {
+                vals.push(hir.alloc_expr(HIR_EXPR_ENUM_CTOR, 0, f.type_id, node.span, hir.pool.intern_sym("None"), 0, 0, 0))
+            }
+        } else if let Some(raw) = val {
             vals.push(meta_literal(hir, f.type_id, raw, node.span))
         } else {
             hir.diags.error("E0202", node.span, "missing annotation argument " + member)
@@ -205,6 +244,11 @@ fn meta_property(hir: TypedHir, d: MetaBinding, prop: String, span: AstSpan) -> 
         else if prop == "is_pub" { d.is_pub }
         else if prop == "has_default" { d.has_default }
         else if prop == "is_string" { row.kind == HIR_TY_STRING }
+        else if prop == "is_numeric" { hir.pool.is_numeric(d.type_id) }
+        else if prop == "inner_is_numeric" { row.kind == HIR_TY_OPT && hir.pool.is_numeric(row.first) }
+        else if prop == "inner_is_float" { row.kind == HIR_TY_OPT && hir.pool.is_float(row.first) }
+        else if prop == "inner_is_string" { row.kind == HIR_TY_OPT && row.first == HIR_TID_STRING }
+        else if prop == "inner_is_struct" { row.kind == HIR_TY_OPT && hir.pool.type_row(row.first).kind == HIR_TY_STRUCT }
         else if prop == "is_int" { hir.pool.is_int(d.type_id) }
         else if prop == "is_float" { hir.pool.is_float(d.type_id) }
         else if prop == "is_bool" { row.kind == HIR_TY_BOOL }
@@ -760,13 +804,20 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
                 "binary operator operand type mismatch: `" + hir.pool.canonical_type_key(lty) +
                 "` vs `" + hir.pool.canonical_type_key(rty) + "`")
         }
-        if (st.descriptors.len() > 0 || st.template_pkg.is_some()) && (is_log || op == TOK_EQEQ || op == TOK_NE) {
+        if (st.descriptors.len() > 0 || st.template_pkg.is_some()) && (is_log || op == TOK_EQEQ || op == TOK_NE || op == 62) {
             let a = hir.exprs.index_get(hir_i64(lhs))
             let b = hir.exprs.index_get(hir_i64(rhs))
             let mut folded: Option[bool] = None
             if a.kind == HIR_EXPR_BOOL && b.kind == HIR_EXPR_BOOL && is_log {
                 folded = Some(if op == TOK_ANDAND { a.data0 != 0 && b.data0 != 0 } else { a.data0 != 0 || b.data0 != 0 })
-            } else if !is_log && a.kind == b.kind {
+            } else if op == 62 && lty == HIR_TID_I64 {
+                if let Some(x) = reflection_int(hir, a) {
+                    if let Some(y) = reflection_int(hir, b) { folded = Some(x > y) }
+                }
+            } else if (op == TOK_EQEQ || op == TOK_NE) && a.kind == b.kind {
+                if a.kind == HIR_EXPR_ENUM_CTOR && hir.pool.type_row(lty).kind == HIR_TY_OPT && (a.data2 == 0 || b.data2 == 0) {
+                    folded = Some((a.data0 == b.data0) == (op == TOK_EQEQ))
+                }
                 if a.kind == HIR_EXPR_STR || a.kind == HIR_EXPR_BOOL {
                     folded = Some((a.data0 == b.data0) == (op == TOK_EQEQ))
                 } else if a.kind == HIR_EXPR_INT {
