@@ -1,5 +1,5 @@
 //! Fast Single-Pass Register-First Allocator, Imm12 Folding, and Frame Layout for AArch64.
-//! Keeps live SSA temporaries in caller-saved `x9..x15` / `v2..v7`, folds immediates directly
+//! Keeps live SSA temporaries in caller-saved `x9..x13` / `v2..v7`, folds immediates directly
 //! into 4-byte instructions, caches the most recently stored stack slot to skip store->load
 //! roundtrips, and spills to `[sp, #off]` only on pressure or across calls.
 
@@ -37,8 +37,9 @@ pub struct RegAlloc {
     st: DomainVec[i64],
 }
 
+// X14 and X15 are reserved for aggregate copy loops.
 pub fn is_pool_gp(r: Reg) -> bool {
-    return r.raw >= 9 && r.raw <= 15
+    return r.raw >= 9 && r.raw <= 13
 }
 
 pub fn is_pool_fp(r: FReg) -> bool {
@@ -117,7 +118,7 @@ impl RegAlloc {
         let used = self.gp_used()
         let cvalid = self.st.index_get(RA_CACHE_VALID) != 0
         let creg = self.st.index_get(RA_CACHE_REG)
-        for r in 9..16 {
+        for r in 9..14 {
             let bit: u32 = 1 << a64_i64_u32(r)
             if (used & bit) == 0 {
                 if cvalid && creg == r { continue }
@@ -125,7 +126,7 @@ impl RegAlloc {
                 return Some(Reg { raw: builtin.truncate[u8](r) })
             }
         }
-        for r in 9..16 {
+        for r in 9..14 {
             let bit: u32 = 1 << a64_i64_u32(r)
             if (used & bit) == 0 {
                 let reg = Reg { raw: builtin.truncate[u8](r) }
@@ -307,6 +308,30 @@ impl RegAlloc {
     }
 
     // Store any operand (scalar, float, pointer, or aggregate slot) into `[sp, #dst_off]`.
+    pub fn zero_slot(self, code: CodeBuf, slot: i32, size: i64) {
+        self.invalidate_cache()
+        let mut off = builtin.to[i64](slot)
+        let mut left = size
+        if left >= 64 {
+            let again = code.new_label()
+            code.compute_addr(X16, SP, off)
+            code.mov_imm64(X17, size / 8)
+            code.bind_label(again)
+            code.str_uoff(XZR, X16, 0, 8)
+            code.add_imm(X16, X16, 8, false, true)
+            code.sub_imm(X17, X17, 1, false, true)
+            code.cbnz_label(X17, again, true)
+            left = size % 8
+            off += size - left
+        }
+        while left > 0 {
+            let width: i64 = if left >= 8 { 8 } else if left >= 4 { 4 } else if left >= 2 { 2 } else { 1 }
+            code.str_uoff(XZR, SP, off, width)
+            off += width
+            left -= width
+        }
+    }
+
     pub fn store_op_to_slot(mut self, code: CodeBuf, op: Operand, dst_off: i32, size: i64, is_float: bool) {
         if size <= 0 { return }
         if is_float && (size == 4 || size == 8) {
