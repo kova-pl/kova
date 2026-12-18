@@ -2,6 +2,7 @@
 
 package std.sync
 
+import std.mem.{__alloc_state, __free_state}
 import std.time.{Deadline}
 import std.internal.opaque.{OpaqueHandle}
 import std.internal.sync.{keel_sync_import_handle, share_for_task}
@@ -51,6 +52,39 @@ fn wait_result(status: i64) -> Result[void, SyncErr] {
     return Err(wait_error(status))
 }
 
+// Match the permit ABI: small payloads travel inline, larger ones in a
+// malloc-compatible box. The receiver takes the value before freeing its box.
+@no_suspend
+fn channel_pack[T](move value: T) -> i64 {
+    let mut word: i64 = 0
+    if sizeof[T]() <= 8 {
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(word))) }
+        unsafe { ptr_store[T](address, 0, move value) }
+        return word
+    }
+    let address = __alloc_state(sizeof[T]())
+    assert_msg(address != 0, "cannot allocate channel payload")
+    unsafe { ptr_store[T](address, 0, move value) }
+    return address
+}
+
+@no_suspend
+fn channel_unpack[T](slot: i64) -> T {
+    if sizeof[T]() <= 8 {
+        let mut word = slot
+        let address = unsafe { builtin.lossy_to[i64](builtin.addr(builtin.stack_addr(word))) }
+        return unsafe { ptr_load[T](address, 0) }
+    }
+    let value = unsafe { ptr_load[T](slot, 0) }
+    __free_state(slot)
+    return move value
+}
+
+fn channel_discard[T](slot: i64) -> void {
+    let value = channel_unpack[T](slot)
+    drop(move value)
+}
+
 // Native select reads the handle directly. Copies borrow the same channel.
 pub struct Channel[T] {
     handle: i64,
@@ -84,10 +118,10 @@ impl [T] Channel[T] {
     }
 
     pub fn send(self, value: T) -> Result[void, SyncErr] {
-        let slot = __keel_channel_pack[T](value)
+        let slot = channel_pack[T](move value)
         let status = unsafe { keel_sync_chan_send(self.handle, slot) }
         if status != 1 {
-            __keel_channel_discard[T](slot)
+            channel_discard[T](slot)
         }
         return wait_result(status)
     }
@@ -97,7 +131,7 @@ impl [T] Channel[T] {
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
         let status = unsafe { keel_sync_chan_recv(self.handle, slot) }
         if status == 1 {
-            return Ok(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
+            return Ok(channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
         }
         return Err(wait_error(status))
     }
@@ -106,7 +140,7 @@ impl [T] Channel[T] {
         let slot = unsafe { keel_vthread_slot_create() }
         defer { unsafe { keel_vthread_slot_destroy(slot) } }
         if unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
-            return Some(__keel_channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
+            return Some(channel_unpack[T](unsafe { keel_vthread_slot_value(slot) }))
         }
         return None
     }
@@ -117,12 +151,12 @@ impl [T] Channel[T] {
 
     pub fn destroy(self) -> void {
         assert_msg(self.owned, "only the owner can destroy a channel")
-        if sizeof[T]() > 8 || __keel_channel_needs_drop[T]() {
+        {
             self.close()
             let slot = unsafe { keel_vthread_slot_create() }
             defer { unsafe { keel_vthread_slot_destroy(slot) } }
             while unsafe { keel_vthread_chan_try_recv(self.handle, slot) } == 1 {
-                __keel_channel_discard[T](unsafe { keel_vthread_slot_value(slot) })
+                channel_discard[T](unsafe { keel_vthread_slot_value(slot) })
             }
         }
         unsafe { keel_sync_chan_destroy(self.handle) }
