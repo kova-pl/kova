@@ -1,5 +1,6 @@
 #include "pir_lower_internal.h"
 
+#include <llvm/ADT/APInt.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
@@ -28,6 +29,123 @@
 namespace keel::pir {
 
 using namespace keel::cbpir;
+
+namespace {
+
+struct CheckedIndex {
+    llvm::Value* idx_cmp = nullptr;
+    llvm::Value* oob = nullptr;
+};
+
+struct CheckedSubslice {
+    llvm::Value* start_cmp = nullptr;
+    llvm::Value* end_cmp = nullptr;
+    llvm::Value* oob = nullptr;
+};
+
+llvm::Value* extend_index_to_width(llvm::IRBuilder<>& builder,
+                                   llvm::Value* val,
+                                   bool is_unsigned,
+                                   llvm::Type* dst_ty) {
+    if (val->getType() == dst_ty) return val;
+    return is_unsigned ? builder.CreateZExt(val, dst_ty)
+                       : builder.CreateSExt(val, dst_ty);
+}
+
+bool prepare_index_bounds(llvm::LLVMContext& ctx,
+                          llvm::IRBuilder<>& builder,
+                          const PirTypeCache& types,
+                          const PirVal& idx,
+                          llvm::Value* len,
+                          CheckedIndex& out,
+                          std::string& err) {
+    if (!idx.v || !idx.v->getType()->isIntegerTy()) {
+        err = "cbpir: index operand must be an integer";
+        return false;
+    }
+    if (!len || !len->getType()->isIntegerTy()) {
+        err = "cbpir: length operand must be an integer";
+        return false;
+    }
+    const unsigned idx_bits = idx.v->getType()->getIntegerBitWidth();
+    const unsigned len_bits = len->getType()->getIntegerBitWidth();
+    const unsigned word_bits = types.word_type()->getIntegerBitWidth();
+    const unsigned cmp_bits = std::max<unsigned>({64u, len_bits, idx_bits});
+    llvm::Type* cmp_ty = llvm::Type::getIntNTy(ctx, cmp_bits);
+
+    const bool is_unsigned = types.is_unsigned(idx.type_id);
+    llvm::Value* idx_cmp = extend_index_to_width(builder, idx.v, is_unsigned, cmp_ty);
+    llvm::Value* len_cmp = (len->getType() == cmp_ty) ? len : builder.CreateZExt(len, cmp_ty);
+
+    llvm::Value* oob = builder.CreateICmpUGE(idx_cmp, len_cmp);
+    if (!is_unsigned) {
+        llvm::Value* is_neg = builder.CreateICmpSLT(idx_cmp, llvm::ConstantInt::get(cmp_ty, 0));
+        oob = builder.CreateOr(is_neg, oob);
+    }
+    if (cmp_bits > word_bits) {
+        llvm::Value* word_max = llvm::ConstantInt::get(
+            ctx, llvm::APInt::getMaxValue(word_bits).zext(cmp_bits));
+        oob = builder.CreateOr(oob, builder.CreateICmpUGT(idx_cmp, word_max));
+    }
+    out = {idx_cmp, oob};
+    return true;
+}
+
+bool prepare_subslice_bounds(llvm::LLVMContext& ctx,
+                             llvm::IRBuilder<>& builder,
+                             const PirTypeCache& types,
+                             const PirVal& start_v,
+                             const PirVal& end_v,
+                             llvm::Value* total_len,
+                             CheckedSubslice& out,
+                             std::string& err) {
+    if (!start_v.v || !start_v.v->getType()->isIntegerTy() ||
+        !end_v.v || !end_v.v->getType()->isIntegerTy()) {
+        err = "cbpir: subslice bounds must be integers";
+        return false;
+    }
+    if (!total_len || !total_len->getType()->isIntegerTy()) {
+        err = "cbpir: subslice length must be an integer";
+        return false;
+    }
+    const unsigned start_bits = start_v.v->getType()->getIntegerBitWidth();
+    const unsigned end_bits = end_v.v->getType()->getIntegerBitWidth();
+    const unsigned len_bits = total_len->getType()->getIntegerBitWidth();
+    const unsigned word_bits = types.word_type()->getIntegerBitWidth();
+    const unsigned cmp_bits = std::max<unsigned>({64u, len_bits, start_bits, end_bits});
+    llvm::Type* cmp_ty = llvm::Type::getIntNTy(ctx, cmp_bits);
+
+    const bool start_unsigned = types.is_unsigned(start_v.type_id);
+    const bool end_unsigned = types.is_unsigned(end_v.type_id);
+    llvm::Value* start_cmp = extend_index_to_width(builder, start_v.v, start_unsigned, cmp_ty);
+    llvm::Value* end_cmp = extend_index_to_width(builder, end_v.v, end_unsigned, cmp_ty);
+    llvm::Value* len_cmp = (total_len->getType() == cmp_ty) ? total_len : builder.CreateZExt(total_len, cmp_ty);
+
+    llvm::Value* bad = builder.CreateOr(builder.CreateICmpUGT(end_cmp, len_cmp),
+                                        builder.CreateICmpUGT(start_cmp, end_cmp));
+    if (!start_unsigned) {
+        bad = builder.CreateOr(bad, builder.CreateICmpSLT(start_cmp, llvm::ConstantInt::get(cmp_ty, 0)));
+    }
+    if (!end_unsigned) {
+        bad = builder.CreateOr(bad, builder.CreateICmpSLT(end_cmp, llvm::ConstantInt::get(cmp_ty, 0)));
+    }
+    if (cmp_bits > word_bits) {
+        llvm::Value* word_max = llvm::ConstantInt::get(
+            ctx, llvm::APInt::getMaxValue(word_bits).zext(cmp_bits));
+        bad = builder.CreateOr(bad, builder.CreateICmpUGT(end_cmp, word_max));
+    }
+    out = {start_cmp, end_cmp, bad};
+    return true;
+}
+
+llvm::Value* narrow_checked_index_to_word(llvm::IRBuilder<>& builder,
+                                          llvm::Value* idx_cmp,
+                                          llvm::Type* word_ty) {
+    if (idx_cmp->getType() == word_ty) return idx_cmp;
+    return builder.CreateIntCast(idx_cmp, word_ty, false);
+}
+
+} // namespace
 
 llvm::Function* PirLowerer::emit_vtable_thunk(std::string_view vtable_name, uint32_t fn_id,
                                               std::string& err) {
@@ -415,11 +533,10 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
         PirVal len{};
         if (!emit_slice_len(fctx, sv, len, err)) return false;
-        llvm::Value* idx_i64 = (idx.v->getType() == len.v->getType())
-                                   ? idx.v
-                                   : builder_.CreateIntCast(idx.v, len.v->getType(), true);
-        auto* oob = builder_.CreateICmpUGE(idx_i64, len.v);
-        emit_trap_if(fctx, oob, 2, "slice index out of bounds");
+        CheckedIndex checked{};
+        if (!prepare_index_bounds(ctx_, builder_, types_, idx, len.v, checked, err)) return false;
+        emit_trap_if(fctx, checked.oob, 2, "slice index out of bounds");
+        llvm::Value* widx = narrow_checked_index_to_word(builder_, checked.idx_cmp, types_.word_type());
         llvm::Value* base_ptr = nullptr;
         uint32_t elem_tid = ins.type_id;
         if (const auto* st = types_.raw_type(sv.type_id);
@@ -438,8 +555,7 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
                 base_ptr = builder_.CreateIntToPtr(base_ptr, types_.ptr_type());
             }
         }
-        auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr,
-                                               {builder_.CreateIntCast(idx_i64, types_.word_type(), false)});
+        auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr, {widx});
         PirTypeLayout el{};
         uint64_t ealign = 1u;
         if (types_.get_layout(elem_tid, el, err)) ealign = std::max<uint64_t>(1u, el.align);
@@ -465,11 +581,15 @@ bool PirLowerer::eval_place(FnCtx& fctx, uint32_t inst_local, PirPlace& out, std
         }
         if (auto* aty = llvm::dyn_cast<llvm::ArrayType>(arr_ty)) arr_len = aty->getNumElements();
         auto* i64_ty = llvm::Type::getInt64Ty(ctx_);
-        llvm::Value* idx_i64 = (idx.v->getType() == i64_ty) ? idx.v : builder_.CreateIntCast(idx.v, i64_ty, true);
-        auto* oob = builder_.CreateICmpUGE(idx_i64, llvm::ConstantInt::get(i64_ty, arr_len));
-        emit_trap_if(fctx, oob, 2, "fixed array index is out of bounds");
+        CheckedIndex checked{};
+        if (!prepare_index_bounds(ctx_, builder_, types_, idx,
+                                  llvm::ConstantInt::get(i64_ty, arr_len), checked, err)) {
+            return false;
+        }
+        emit_trap_if(fctx, checked.oob, 2, "fixed array index is out of bounds");
+        llvm::Value* widx = narrow_checked_index_to_word(builder_, checked.idx_cmp, types_.word_type());
         auto* gep = builder_.CreateInBoundsGEP(
-            arr_ty, base.ptr, {llvm::ConstantInt::get(i64_ty, 0), idx_i64});
+            arr_ty, base.ptr, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0), widx});
         PirTypeLayout el{};
         uint64_t ealign = 1u;
         if (types_.get_layout(elem_tid, el, err)) ealign = std::max<uint64_t>(1u, el.align);
@@ -1089,10 +1209,16 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         PirVal idx{};
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
         llvm::Type* aty = types_.get_type(slot.type_id, err);
+        if (!aty) return false;
         auto* arr_ty = llvm::cast<llvm::ArrayType>(aty);
-        auto* oob = builder_.CreateICmpUGE(idx.v, llvm::ConstantInt::get(idx.v->getType(), arr_ty->getNumElements()));
-        emit_trap_if(fctx, oob, 2, "fixed array index is out of bounds");
-        llvm::Value* widx = builder_.CreateIntCast(idx.v, types_.word_type(), false);
+        CheckedIndex checked{};
+        if (!prepare_index_bounds(ctx_, builder_, types_, idx,
+                                  llvm::ConstantInt::get(llvm::Type::getInt64Ty(ctx_), arr_ty->getNumElements()),
+                                  checked, err)) {
+            return false;
+        }
+        emit_trap_if(fctx, checked.oob, 2, "fixed array index is out of bounds");
+        llvm::Value* widx = narrow_checked_index_to_word(builder_, checked.idx_cmp, types_.word_type());
         auto* ep = builder_.CreateInBoundsGEP(arr_ty, slot.ptr,
                                               {llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0), widx});
         if (ins.opcode == CBPIR_OP_ARRAY_GET) {
@@ -1164,8 +1290,10 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         if (!eval_val(fctx, targs[1].payload, idx, err)) return false;
         PirVal len{};
         if (!emit_slice_len(fctx, sv, len, err)) return false;
-        auto* oob = builder_.CreateICmpUGE(idx.v, len.v);
-        emit_trap_if(fctx, oob, 2, "slice index out of bounds");
+        CheckedIndex checked{};
+        if (!prepare_index_bounds(ctx_, builder_, types_, idx, len.v, checked, err)) return false;
+        emit_trap_if(fctx, checked.oob, 2, "slice index out of bounds");
+        llvm::Value* widx = narrow_checked_index_to_word(builder_, checked.idx_cmp, types_.word_type());
         llvm::Value* base_ptr = nullptr;
         llvm::Type* elem_ty = types_.get_type(ins.type_id, err);
         if (types_.is_text(sv.type_id)) {
@@ -1180,8 +1308,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
                 base_ptr = builder_.CreateIntToPtr(base_ptr, types_.ptr_type());
             }
         }
-        auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr,
-                                               {builder_.CreateIntCast(idx.v, types_.word_type(), false)});
+        auto* gep = builder_.CreateInBoundsGEP(elem_ty, base_ptr, {widx});
         record_ssa({builder_.CreateAlignedLoad(elem_ty, gep, llvm::Align(1)), ins.type_id, 0});
         return true;
     }
@@ -1239,17 +1366,20 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         PirVal start_v{}, end_v{};
         if (!eval_val(fctx, targs[1].payload, start_v, err)) return false;
         if (!eval_val(fctx, targs[2].payload, end_v, err)) return false;
-        auto* bad = builder_.CreateOr(builder_.CreateICmpUGT(end_v.v, total_len),
-                                      builder_.CreateICmpUGT(start_v.v, end_v.v));
-        emit_trap_if(fctx, bad, 2, "slice range out of bounds");
-        auto* count = builder_.CreateSub(end_v.v, start_v.v, "", true, false);
-        auto* ptr = builder_.CreateGEP(elem_ty, base_ptr,
-                                       {builder_.CreateIntCast(start_v.v, types_.word_type(), false)});
+        CheckedSubslice checked{};
+        if (!prepare_subslice_bounds(ctx_, builder_, types_, start_v, end_v, total_len, checked, err)) {
+            return false;
+        }
+        emit_trap_if(fctx, checked.oob, 2, "slice range out of bounds");
+        llvm::Value* start_w = narrow_checked_index_to_word(builder_, checked.start_cmp, types_.word_type());
+        llvm::Value* end_w = narrow_checked_index_to_word(builder_, checked.end_cmp, types_.word_type());
+        llvm::Value* count = builder_.CreateSub(end_w, start_w, "", true, false);
+        auto* ptr = builder_.CreateGEP(elem_ty, base_ptr, {start_w});
         if (ins.opcode == CBPIR_OP_STRING_SUB) {
             PirPlace out_slot = alloc_local(fctx, ins.type_id, err, "str.sub.out");
             auto* fn = get_runtime_fn("keel_str_value_copy", llvm::Type::getVoidTy(ctx_),
                                       {types_.ptr_type(), types_.ptr_type(), types_.word_type(), llvm::Type::getInt32Ty(ctx_)});
-            builder_.CreateCall(fn, {out_slot.ptr, ptr, builder_.CreateIntCast(count, types_.word_type(), false),
+            builder_.CreateCall(fn, {out_slot.ptr, ptr, count,
                                      llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx_), 0)});
             record_ssa({builder_.CreateAlignedLoad(types_.text_type(), out_slot.ptr, llvm::Align(out_slot.align)),
                         ins.type_id, 0});
@@ -1258,7 +1388,7 @@ bool PirLowerer::lower_agg_op(FnCtx& fctx, const CbpirInst& ins, uint32_t inst_l
         llvm::Type* out_ty = types_.get_type(ins.type_id, err);
         llvm::Value* res = llvm::Constant::getNullValue(out_ty);
         res = builder_.CreateInsertValue(res, ptr, {0u});
-        res = builder_.CreateInsertValue(res, builder_.CreateIntCast(count, types_.word_type(), false), {1u});
+        res = builder_.CreateInsertValue(res, count, {1u});
         record_ssa({res, ins.type_id, 0});
         return true;
     }
