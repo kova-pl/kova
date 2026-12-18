@@ -1,0 +1,86 @@
+package test_m32_arena
+
+import std.mem.{ByteSize, RetainPolicy}
+import std.mem.scope_arena.{ArenaErr, ScopeArena}
+import std.mem.ledger.{MemLedger, LedgerErr}
+
+fn workload() -> Result[void, ArenaErr] {
+    let mut a = ScopeArena.with_bounds("requests", ByteSize.b(65536), ByteSize.b(4194304))?
+    let block: [16384]u8 = [7; 16384]
+    for _ in 0..9 { let _ = a.alloc_slice_copy[u8](block[..])? }
+    a.reset()
+    let warm = a.retained_bytes()
+    let calls = a.upstream_alloc_count()
+    assert(warm >= 147456)
+    for _ in 0..10000 {
+        for _ in 0..9 { let _ = a.alloc_slice_copy[u8](block[..])? }
+        assert_eq(a.bytes_used(), 147456)
+        a.reset()
+        assert_eq(a.upstream_alloc_count(), calls)
+    }
+    for _ in 0..128 { let _ = a.alloc_slice_copy[u8](block[..])? }
+    a.reset()
+    let spike = a.retained_bytes()
+    let warmed = a.upstream_alloc_count()
+    assert(spike >= 2097152)
+    for request in 1..30 {
+        let blocks: i64 = if request % 7 == 0 { 128 } else { 9 }
+        for _ in 0..blocks { let _ = a.alloc_slice_copy[u8](block[..])? }
+        a.reset()
+        assert_eq(a.retained_bytes(), spike)
+        assert_eq(a.upstream_alloc_count(), warmed)
+    }
+    // Last spike was request 28. Requests 29 through 35 stay warm.
+    for request in 30..37 {
+        for _ in 0..9 { let _ = a.alloc_slice_copy[u8](block[..])? }
+        a.reset()
+        assert_eq(a.retained_bytes(), if request == 36 { warm } else { spike })
+    }
+    return Ok(void)
+}
+
+fn policy_check(policy: RetainPolicy, first: i64, idle: i64) -> Result[void, ArenaErr] {
+    let mut a = ScopeArena.with_policy("policy", ByteSize.b(8), ByteSize.b(24), policy)?
+    let old = a.alloc_pod[i64](42)?
+    let _ = a.alloc_pod[i64](17)?
+    a.reset()
+    assert_eq(a.retained_bytes(), first)
+    let _ = a.alloc_pod[i64](55)?
+    assert(a.get[i64](old).is_err())
+    for _ in 0..8 { a.reset() }
+    assert_eq(a.retained_bytes(), idle)
+    return Ok(void)
+}
+
+fn pressure() -> Result[void, LedgerErr] {
+    let root = MemLedger.root_with_soft("root", ByteSize.b(24), ByteSize.b(128))?
+    {
+        let mut a = ScopeArena.with_initial_and_ledger("pressure", ByteSize.b(8), ByteSize.b(24), root.retain()) catch { assert(false); return Ok(void) }
+        for _ in 0..2 {
+            for _ in 0..2 { let _ = a.alloc_pod[i64](42) catch { assert(false); return Ok(void) } }
+            assert_eq(root.used_bytes(), 56)
+            a.reset()
+            a.reset()
+            assert_eq(root.used_bytes(), 56)
+            a.reset()
+            assert_eq(root.used_bytes(), 24)
+        }
+        for _ in 0..2 { let _ = a.alloc_pod[i64](42) catch { assert(false); return Ok(void) } }
+        let _ = root.try_charge(72)?
+        a.reset()
+        assert_eq(a.retained_bytes(), 8)
+        root.uncharge(72)
+        assert_eq(root.used_bytes(), 24)
+    }
+    assert_eq(root.used_bytes(), 0)
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    assert(workload().is_ok())
+    assert(policy_check(RetainPolicy.FirstChunkOnly, 8, 8).is_ok())
+    assert(policy_check(RetainPolicy.Adaptive, 24, 8).is_ok())
+    assert(policy_check(RetainPolicy.KeepAll, 24, 24).is_ok())
+    assert(pressure().is_ok())
+    return 0
+}
