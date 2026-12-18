@@ -172,6 +172,7 @@ void keel_buf_reset(int64_t h);
 int64_t keel_buf_take_text_value(int64_t h);
 /* Borrow a keel_str_t at value_address for the duration of this append. */
 void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key);
+bool keel_json_key_equal(const char* source, int64_t start, const char* expected, int64_t size);
 /* prefix must be the first special byte offset, the length, or -1 to scan. */
 void keel_buf_push_json_scanned(int64_t h, int64_t value_address, bool key, int64_t prefix);
 int64_t keel_json_scan_unescaped(int64_t address, int64_t len);

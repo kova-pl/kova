@@ -303,6 +303,40 @@ fn json_decode_string(input: JsonInput, source: String, start: i64) -> JsonDecod
     return JsonDecodedString { value: value, end: end + 1 }
 }
 
+@pure
+@no_suspend
+extern "C" fn keel_json_key_equal(source: String, start: i64, expected: String, size: i64) -> bool
+
+// A field keeps its owner, never a bare address. Materialize the name
+// only for diagnostics or for callers requesting an owned String.
+pub struct JsonFieldKey {
+    source: String,
+    start: i64,
+    size: i64,
+}
+
+impl JsonFieldKey {
+    @no_suspend
+    pub fn owned(text: String) -> JsonFieldKey {
+        return JsonFieldKey { source: text, start: 0, size: text.len() }
+    }
+
+    @no_suspend
+    pub fn text(self) -> String {
+        if self.start == 0 { return self.source }
+        return unsafe { keel_str_slice_cstr(self.source, self.start, self.start + self.size) }
+    }
+
+    @no_suspend
+    pub fn len(self) -> i64 { return self.size }
+
+    @no_suspend
+    pub fn matches(self, expected: String) -> bool {
+        if self.size != expected.len() { return false }
+        return unsafe { keel_json_key_equal(self.source, self.start, expected, self.size) }
+    }
+}
+
 // One cursor per document. Copies share the current position and container
 // state. After an error, discard the cursor. Keep input alive while using it.
 pub struct JsonCursor {
@@ -438,16 +472,30 @@ impl JsonCursor {
     }
 
     @no_suspend
-    pub fn next_object_field(self) -> Result[Option[String], JsonDecodeErr] {
+    pub fn next_field_key(self) -> Result[Option[JsonFieldKey], JsonDecodeErr] {
         let next = self.next_member(true)
         if next < 0 { return Err(json_cursor_error(next)) }
         if next == 0 { return Ok(None) }
         if self.peek_byte() != 34 { return Err(JsonDecodeErr.InvalidSyntax) }
-        let decoded = json_decode_string(self.input, self.source, self.state[0].pos)
-        if decoded.end < 0 { return Err(json_cursor_error(decoded.end)) }
-        let colon = self.consume_key_colon(decoded.end)
+        let start = self.state[0].pos + 1
+        let end = json_unescaped_end(self.input, start)
+        if end < 0 { return Err(json_cursor_error(end)) }
+        if self.input.byte(end) == 92 {
+            let decoded = json_decode_escapes(self.input, self.source, start, end)
+            if decoded.end < 0 { return Err(json_cursor_error(decoded.end)) }
+            let status = self.consume_key_colon(decoded.end)
+            if status < 0 { return Err(json_cursor_error(status)) }
+            return Ok(Some(JsonFieldKey.owned(decoded.value)))
+        }
+        let colon = self.consume_key_colon(end + 1)
         if colon < 0 { return Err(json_cursor_error(colon)) }
-        return Ok(Some(decoded.value))
+        return Ok(Some(JsonFieldKey { source: self.source, start: start, size: end - start }))
+    }
+
+    @no_suspend
+    pub fn next_object_field(self) -> Result[Option[String], JsonDecodeErr] {
+        let Some(key) = self.next_field_key()? else { return Ok(None) }
+        return Ok(Some(key.text()))
     }
 
     @no_suspend

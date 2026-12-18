@@ -2,6 +2,7 @@ package std.serde
 
 import std.collections.{Vec}
 import std.meta
+import std.json.{JsonFieldKey}
 
 struct PendingField { index: i64, text: String, number: i64 }
 
@@ -89,15 +90,23 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
     let mut slots: [64]PendingField = [PendingField { index: 0, text: "", number: 0 }; 64]
     let mut overflow = Vec[PendingField].new()
     while true {
-        let key = dec.next_field() catch { return Err(failure(path, "invalid field")) }
+        let mut key: Option[JsonFieldKey] = None
+        comptime for adapter in meta.fields(comptime SerdeSlot[D]) {
+            comptime if (meta.attr[D, json_adapter]() ?? NO_JSON).enabled {
+                key = dec.next_key() catch { return Err(failure(path, "invalid field")) }
+            } else {
+                let field = dec.next_field() catch { return Err(failure(path, "invalid field")) }
+                if let Some(label) = field { key = Some(JsonFieldKey.owned(label)) }
+            }
+        }
         let Some(name) = key else { break }
         let mut index: i64 = -1
         let mut kind = FieldKind.Detached
         comptime for (i, f) in meta.fields(comptime T) {
             let rule = comptime (f.attr[serde]() ?? EMPTY)
             let wire = if rule.rename.len() == 0 { f.name } else { rule.rename }
-            if (name.len() == wire.len() && name == wire) || (rule.alias.len() != 0 && name == rule.alias) {
-                if index != -1 { return Err(failure(path + "." + name, "ambiguous field")) }
+            if (name.len() == wire.len() && name.matches(wire)) || (rule.alias.len() != 0 && name.matches(rule.alias)) {
+                if index != -1 { return Err(failure(path + "." + name.text(), "ambiguous field")) }
                 index = if rule.skip { -2 } else { i }
                 comptime if (meta.attr[D, json_adapter]() ?? NO_JSON).enabled {
                     comptime if f.is_string { kind = FieldKind.Text }
@@ -107,36 +116,36 @@ fn read_struct[T, D](input: (D, String), depth: i64) -> Result[T, SerdePathError
             }
         }
         if index < 0 {
-            if index == -1 && policy.deny_unknown_fields { return Err(failure(path + "." + name, "unknown field")) }
-            dec.skip_value() catch { return Err(failure(path + "." + name, "invalid skipped value")) }
+            if index == -1 && policy.deny_unknown_fields { return Err(failure(path + "." + name.text(), "unknown field")) }
+            dec.skip_value() catch { return Err(failure(path + "." + name.text(), "invalid skipped value")) }
             continue
         }
         if index < 64 {
             let bit = builtin.bitcast[u64](1) << builtin.bitcast[u64](index)
-            if (seen & bit) != 0 { return Err(failure(path + "." + name, "duplicate field")) }
+            if (seen & bit) != 0 { return Err(failure(path + "." + name.text(), "duplicate field")) }
             seen = seen | bit
         } else {
             let mut j: i64 = 0
             while j < overflow.len() {
-                if overflow.index_get(j).index == index { return Err(failure(path + "." + name, "duplicate field")) }
+                if overflow.index_get(j).index == index { return Err(failure(path + "." + name.text(), "duplicate field")) }
                 j += 1
             }
         }
-        if kind != FieldKind.Detached && depth >= 32 { return Err(failure(path + "." + name, "depth limit")) }
+        if kind != FieldKind.Detached && depth >= 32 { return Err(failure(path + "." + name.text(), "depth limit")) }
         let mut entry = PendingField { index: index, text: "", number: 0 }
         match kind {
             FieldKind.Text => {
-                entry.text = dec.text() catch { return Err(failure(path + "." + name, "expected string")) }
+                entry.text = dec.text() catch { return Err(failure(path + "." + name.text(), "expected string")) }
             },
             FieldKind.Flag => {
-                let flag = dec.boolean() catch { return Err(failure(path + "." + name, "expected boolean")) }
+                let flag = dec.boolean() catch { return Err(failure(path + "." + name.text(), "expected boolean")) }
                 entry.number = if flag { 1 } else { 0 }
             },
             FieldKind.Integer => {
-                entry.number = dec.integer() catch { return Err(failure(path + "." + name, "expected integer")) }
+                entry.number = dec.integer() catch { return Err(failure(path + "." + name.text(), "expected integer")) }
             },
             FieldKind.Detached => {
-                entry.text = dec.take_value() catch { return Err(failure(path + "." + name, "invalid value")) }
+                entry.text = dec.take_value() catch { return Err(failure(path + "." + name.text(), "invalid value")) }
             },
         }
         if index < 64 { slots[index] = entry }

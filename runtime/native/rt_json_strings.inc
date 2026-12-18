@@ -173,3 +173,13 @@ KEEL_WASM_ABI void keel_buf_push_json_scanned(int64_t h, int64_t value_address, 
 KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, bool key) {
     keel_buf_push_json_scanned(h, value_address, key, -1);
 }
+
+// Both pointers are borrowed through the call. Compare counted bytes so
+// escaped keys containing NUL compare exactly like ordinary field names.
+KEEL_WASM_ABI bool keel_json_key_equal(const char* source, int64_t start, const char* expected, int64_t size) {
+#if defined(__wasm__)
+    return !size || __builtin_memcmp(source + start, expected, (size_t)size) == 0;
+#else
+    return !size || memcmp(source + start, expected, (size_t)size) == 0;
+#endif
+}
