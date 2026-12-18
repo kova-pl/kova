@@ -170,6 +170,7 @@ fn owned_cleanup() {
         decode_compound()
         optional_sequence()
         nested_owner()
+        nested_records()
         i += 1
     }
     assert(unsafe { keel_rt_audit_alloc_total() } > allocations)
@@ -198,4 +199,47 @@ fn nested_owner() {
     if let Some(inner) = value.payload {
         assert_eq(inner.items.len(), 1)
     } else { assert(false) }
+}
+
+pub struct Batch {
+    pub rows: Vec[Sample],
+    pub extra: Option[Sample],
+}
+
+@test
+fn nested_records() {
+    let raw = "{\"rows\":[{\"key\":2},{\"key\":4}],\"extra\":{\"key\":8}}"
+    let batch = deserialize_value[Batch, JsonDecoder](JsonDecoder.open(raw)) catch { assert(false); return }
+    let mut enc = JsonEncoder.new()
+    serialize_value[Batch, JsonEncoder](move batch, mut enc) catch { assert(false) }
+    assert_eq(enc.finish(), raw)
+}
+
+pub struct Layer[T] { pub child: T }
+type Four[T] = Layer[Layer[Layer[Layer[T]]]]
+type Sixteen[T] = Four[Four[Four[Four[T]]]]
+type Deep = Layer[Sixteen[Sixteen[i64]]]
+
+@test
+fn depth_limit() {
+    let mut raw = "1"
+    let mut i: i64 = 0
+    while i < 33 {
+        raw = "{\"child\":" + raw + "}"
+        i += 1
+    }
+    if let Err(err) = deserialize_value[Deep, JsonDecoder](JsonDecoder.open(raw)) {
+        assert_eq(err.message, "depth limit")
+    } else { assert(false) }
+}
+
+@test
+fn explicit_map_and_bytes() {
+    let mut enc = JsonEncoder.new()
+    let data: []u8 = [0, 255]
+    enc.emit(Event.BeginMap) catch { assert(false) }
+    enc.emit(Event.Field("bytes")) catch { assert(false) }
+    enc.emit(Event.Bytes(data)) catch { assert(false) }
+    enc.emit(Event.EndMap) catch { assert(false) }
+    assert_eq(enc.finish(), "{\"bytes\":[0,255]}")
 }
