@@ -329,13 +329,13 @@ fn ledger_node_sub(ctrl: i64, bytes: i64) -> void {
     let _ = atomic_fetch_add_u64(used_addr, ledger_two_comp_neg(bytes))
 }
 
-// Fast lock-free upward charge. Returns 0 when every node up to the root
+// Fast lock-free upward charge. Returns 0 when every node below the exclusive stop
 // admits `bytes`, or the address of the rejecting ancestor after rolling back
 // all lower nodes without touching their `peak_bytes` or `soft_hits`.
 @no_alloc
 @no_suspend
-fn ledger_tree_charge_fast(ctrl: i64, bytes: i64) -> i64 {
-    if ctrl == 0 {
+fn ledger_tree_charge_fast(ctrl: i64, bytes: i64, stop: i64) -> i64 {
+    if ctrl == stop {
         return 0
     }
     let next_used = ledger_node_try_add(ctrl, bytes)
@@ -344,7 +344,7 @@ fn ledger_tree_charge_fast(ctrl: i64, bytes: i64) -> i64 {
     }
     let parent = ledger_i64(ctrl, OFF_PARENT)
     if parent != 0 {
-        let failed = ledger_tree_charge_fast(parent, bytes)
+        let failed = ledger_tree_charge_fast(parent, bytes, stop)
         if failed != 0 {
             ledger_node_sub(ctrl, bytes)
             return failed
@@ -352,6 +352,45 @@ fn ledger_tree_charge_fast(ctrl: i64, bytes: i64) -> i64 {
     }
     ledger_update_peak_and_soft(ctrl, next_used)
     return 0
+}
+
+@internal
+@no_alloc
+@no_suspend
+pub fn __ledger_raw_root(ctrl: i64) -> i64 {
+    let mut node = ctrl
+    while node != 0 {
+        let parent = ledger_i64(node, OFF_PARENT)
+        if parent == 0 { break }
+        node = parent
+    }
+    return node
+}
+
+// Walk both immutable parent chains, switching heads at the end. After
+// traversing equal distances they meet at the LCA (zero for disjoint trees).
+@internal
+@no_alloc
+@no_suspend
+pub fn __ledger_raw_transfer(src: i64, dst: i64, bytes: i64) -> bool {
+    if bytes < 0 { return false }
+    if src == dst || bytes == 0 { return true }
+    if src != 0 && ledger_node_used(src) < bytes { return false }
+    let mut a = src
+    let mut b = dst
+    while a != b {
+        a = if a == 0 { dst } else { ledger_i64(a, OFF_PARENT) }
+        b = if b == 0 { src } else { ledger_i64(b, OFF_PARENT) }
+    }
+    // Reserve the destination branch first. No hooks, peaks or soft hits on
+    // failure. The caller exclusively owns the source charge until success.
+    if ledger_tree_charge_fast(dst, bytes, a) != 0 { return false }
+    let mut node = src
+    while node != a {
+        ledger_node_sub(node, bytes)
+        node = ledger_i64(node, OFF_PARENT)
+    }
+    return true
 }
 
 // Wait for a callback using the previous context to leave the gate.
@@ -420,7 +459,7 @@ fn ledger_tree_charge_slow(leaf: i64, first_failed: i64, bytes: i64) -> bool {
         }
     }
     if progress {
-        let retry_failed = ledger_tree_charge_fast(leaf, bytes)
+        let retry_failed = ledger_tree_charge_fast(leaf, bytes, 0)
         if retry_failed == 0 {
             return true
         }
@@ -438,7 +477,7 @@ pub fn __ledger_raw_try_charge(ctrl: i64, bytes: i64) -> bool {
     if ctrl == 0 || bytes <= 0 {
         return true
     }
-    let failed = ledger_tree_charge_fast(ctrl, bytes)
+    let failed = ledger_tree_charge_fast(ctrl, bytes, 0)
     if failed == 0 {
         return true
     }
@@ -730,6 +769,14 @@ impl MemLedger {
     pub fn clear_reclaim_hook(self) -> void {
         atomic_store_u64(ledger_slot(self.ctrl, OFF_HOOK_ACTIVE), 0, .Release)
         ledger_drain_reclaim_gate(self.ctrl)
+    }
+
+    /// Move an exclusively owned charge to dst. On success the recipient
+    /// assumes the obligation to uncharge it. Shared ancestors never change.
+    @no_alloc
+    @no_suspend
+    pub fn transfer_to(self, dst: MemLedger, bytes: i64) -> bool {
+        return __ledger_raw_transfer(self.ctrl, dst.ctrl, bytes)
     }
 
     /// Charge `bytes` against this ledger and all ancestors, invoking cold-path
