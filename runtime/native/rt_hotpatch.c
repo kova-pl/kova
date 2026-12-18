@@ -1039,6 +1039,16 @@ static int hp_ready_fd(void) {
     long fd = strtol(s, &end, 10);
     return *end || fd < 0 || fd > INT_MAX ? -1 : (int)fd;
 }
+static bool hp_enabled(void) { return atomic_load(&hp_running); }
+
+/* The SDK references this archive member only in development code. A
+ * generated dispatch object provides a strong manifest, unlike the v1 host
+ * and the ordinary SDK tests. Bind the SDK gate before main runs. */
+static const keel_hp_manifest_t *volatile hp_program = &__kova_hp_manifest_v2;
+__attribute__((constructor)) static void hp_dispatch_boot(void) {
+    if (hp_program->count) kova_hp_auto_bootstrap();
+}
+
 void kova_hp_auto_bootstrap(void) {
     const char *path = getenv("KOVA_HOTPATCH_SOCK"), *token = getenv("KOVA_HOTPATCH_COOKIE");
     if (!path || !token || atomic_load(&hp_running)) return;
@@ -1056,14 +1066,21 @@ void kova_hp_auto_bootstrap(void) {
     unsetenv("KOVA_HOTPATCH_SOCK");
     unsetenv("KOVA_HOTPATCH_COOKIE");
     unsetenv("KOVA_HOTPATCH_READY_FD");
-    if (valid && !keel_hp_init_v2(&hp_auto, hp_path, cookie, &__kova_hp_manifest_v2)) {
+    if (valid && !keel_hp_init_v2(&hp_auto, hp_path, cookie, hp_program)) {
+        const keel_hp_manifest_t *m = hp_auto.manifest;
+        for (uint32_t i = 0; i < m->count; ++i) {
+            const keel_hp_symbol_t *s = m->symbols + i;
+            if (s->cell && !strcmp(m->pool + s->name, "keel_fn_std_dev_hotreload__is_enabled"))
+                atomic_store(s->cell, (uintptr_t)hp_enabled);
+        }
         atomic_store(&hp_running, true);
         if (atexit(hp_stop) || pthread_create(&hp_listener, NULL, hp_run, &hp_auto)) {
             atomic_store(&hp_running, false);
             keel_hp_shutdown(&hp_auto, hp_path);
-        } else if (ready >= 0) {
-            while (write(ready, "1", 1) < 0 && errno == EINTR) {
-            }
+        } else {
+            if (ready >= 0)
+                while (write(ready, "1", 1) < 0 && errno == EINTR) {
+                }
         }
     }
     if (ready >= 0) close(ready);
