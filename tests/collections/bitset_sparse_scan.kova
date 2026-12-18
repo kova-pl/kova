@@ -1,0 +1,347 @@
+package main
+
+import std.collections.{BitSet, CollectionErrorKind, Vec}
+import std.time.{Instant}
+
+extern "C" fn keel_rt_audit_live_handles() -> i64
+
+fn reference_is_empty(bs: BitSet) -> bool {
+    let n = bs.bit_len()
+    let mut b = 0
+    while b < n {
+        if bs.contains(b) {
+            return false
+        }
+        b += 1
+    }
+    return true
+}
+
+fn reference_to_vec(bs: BitSet) -> Vec[i64] {
+    let n = bs.bit_len()
+    let mut out = Vec[i64].new()
+    let mut b = 0
+    while b < n {
+        if bs.contains(b) {
+            let bit = b
+            out.push(bit)
+        }
+        b += 1
+    }
+    return out
+}
+
+fn assert_matches_reference(bs: BitSet) -> void {
+    let expected_empty = reference_is_empty(bs)
+    assert_eq(bs.is_empty(), expected_empty)
+
+    let actual = bs.to_vec()
+    let expected = reference_to_vec(bs)
+    let n = bs.bit_len()
+
+    assert_eq(actual.len(), expected.len())
+    assert_eq(actual.len(), bs.count())
+    if actual.len() == 0 {
+        assert(expected_empty)
+        assert_eq(actual.capacity(), 0)
+    } else {
+        assert(!expected_empty)
+        assert_eq(actual.capacity(), actual.len())
+    }
+
+    let actual_slice = actual.as_slice()
+    let expected_slice = expected.as_slice()
+    let mut prev = -1
+    let mut i = 0
+    while i < actual_slice.len() {
+        let bit = actual_slice[i]
+        assert_msg(bit >= 0 && bit < n, "to_vec emitted out-of-domain or tail padding bit")
+        assert_msg(bit > prev, "to_vec output must be strictly ascending")
+        assert_eq(bit, expected_slice[i])
+        prev = bit
+        i += 1
+    }
+}
+
+fn assert_is_index_out_of_range_bool(res: Result[bool, CollectionErrorKind]) -> void {
+    match res {
+        Ok(_) => assert_msg(false, "expected IndexOutOfRange"),
+        Err(CollectionErrorKind.IndexOutOfRange) => {},
+        Err(_) => assert_msg(false, "unexpected CollectionErrorKind (expected IndexOutOfRange)"),
+    }
+}
+
+fn check_single_bit(mut bs: BitSet, bit: i64) -> Result[void, CollectionErrorKind] {
+    assert(bs.insert(bit)?)
+    assert(!bs.is_empty())
+    assert_matches_reference(bs)
+    assert(bs.remove(bit)?)
+    assert(bs.is_empty())
+    assert_matches_reference(bs)
+    return Ok(void)
+}
+
+fn test_boundary_lengths() -> Result[void, CollectionErrorKind] {
+    let lengths: [8]i64 = [0, 1, 63, 64, 65, 127, 128, 129]
+    let probes: [8]i64 = [0, 1, 62, 63, 64, 65, 126, 127]
+    for idx in 0..8 {
+        let len = lengths[idx]
+        let mut bs = BitSet.new(len)
+        assert_eq(bs.bit_len(), len)
+        assert(bs.is_empty())
+        assert_matches_reference(bs)
+
+        // Domain boundary error classification (must not mutate domain length).
+        assert_is_index_out_of_range_bool(bs.insert(-1))
+        assert_is_index_out_of_range_bool(bs.insert(len))
+        assert_is_index_out_of_range_bool(bs.remove(-1))
+        assert_is_index_out_of_range_bool(bs.remove(len))
+        assert_is_index_out_of_range_bool(bs.toggle(-1))
+        assert_is_index_out_of_range_bool(bs.toggle(len))
+        assert_eq(bs.bit_len(), len)
+        assert(bs.is_empty())
+
+        // Single-bit checks at word boundaries and endpoints.
+        if len > 0 {
+            for p in 0..8 {
+                let bit = probes[p]
+                if bit < len {
+                    check_single_bit(mut bs, bit)?
+                }
+            }
+            check_single_bit(mut bs, len - 1)?
+        }
+
+        // All bits set.
+        let mut b = 0
+        while b < len {
+            let _ = bs.insert(b)?
+            b += 1
+        }
+        assert_eq(bs.count(), len)
+        assert_eq(bs.is_empty(), len == 0)
+        assert_matches_reference(bs)
+
+        // Clear restores empty state without backing allocation on to_vec.
+        bs.clear()
+        assert(bs.is_empty())
+        assert_matches_reference(bs)
+    }
+
+    // Negative resize and set-algebra mismatch classification.
+    let bad = BitSet.new(16)
+    match bad.resize(-1) {
+        Ok(move unexpected) => {
+            unexpected.drop()
+            assert_msg(false, "expected IndexOutOfRange for negative resize")
+        },
+        Err(CollectionErrorKind.IndexOutOfRange) => {},
+        Err(_) => assert_msg(false, "unexpected error kind for negative resize"),
+    }
+
+    let a = BitSet.new(64)
+    let b = BitSet.new(65)
+    match a.union(b) {
+        Ok(move unexpected) => {
+            unexpected.drop()
+            assert_msg(false, "expected RangeMismatch for union")
+        },
+        Err(CollectionErrorKind.RangeMismatch) => {},
+        Err(_) => assert_msg(false, "unexpected error kind for union"),
+    }
+    match a.intersection(b) {
+        Ok(move unexpected) => {
+            unexpected.drop()
+            assert_msg(false, "expected RangeMismatch for intersection")
+        },
+        Err(CollectionErrorKind.RangeMismatch) => {},
+        Err(_) => assert_msg(false, "unexpected error kind for intersection"),
+    }
+    match a.difference(b) {
+        Ok(move unexpected) => {
+            unexpected.drop()
+            assert_msg(false, "expected RangeMismatch for difference")
+        },
+        Err(CollectionErrorKind.RangeMismatch) => {},
+        Err(_) => assert_msg(false, "unexpected error kind for difference"),
+    }
+
+    return Ok(void)
+}
+
+fn next_prng(state: u64) -> u64 {
+    let mut x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    return x
+}
+
+fn test_randomized_resize_toggle_remove() -> Result[void, CollectionErrorKind] {
+    // Shrink a fully-set 129-bit set across every word boundary to verify tail masking.
+    let mut shrink = BitSet.new(129)
+    let mut b = 0
+    while b < 129 {
+        let _ = shrink.insert(b)?
+        b += 1
+    }
+    assert_matches_reference(shrink)
+
+    let shrink_targets: [7]i64 = [128, 127, 65, 64, 63, 1, 0]
+    for idx in 0..7 {
+        let target = shrink_targets[idx]
+        match shrink.resize(target) {
+            Ok(move next_bs) => { shrink = move next_bs },
+            Err(e) => return Err(e),
+        }
+        assert_eq(shrink.bit_len(), target)
+        assert_matches_reference(shrink)
+    }
+
+    // Deterministic randomized sequence of insert, toggle, remove, and resize.
+    let resize_pool: [10]i64 = [0, 1, 63, 64, 65, 127, 128, 129, 193, 256]
+    let mut bs = BitSet.new(65)
+    let mut rng: u64 = 2463534242
+    let mut step = 0
+    while step < 200 {
+        rng = next_prng(rng)
+        let op = builtin.bitcast[i64](rng % 10)
+        if op == 0 {
+            rng = next_prng(rng)
+            let target_idx = builtin.bitcast[i64](rng % 10)
+            let next_len = resize_pool[target_idx]
+            match bs.resize(next_len) {
+                Ok(move next_bs) => { bs = move next_bs },
+                Err(e) => return Err(e),
+            }
+            assert_eq(bs.bit_len(), next_len)
+        } else if bs.bit_len() > 0 {
+            rng = next_prng(rng)
+            let bit = builtin.bitcast[i64](rng % builtin.bitcast[u64](bs.bit_len()))
+            if op <= 3 {
+                let _ = bs.insert(bit)?
+            } else if op <= 6 {
+                let _ = bs.toggle(bit)?
+            } else {
+                let _ = bs.remove(bit)?
+            }
+        }
+        assert_matches_reference(bs)
+        step += 1
+    }
+
+    return Ok(void)
+}
+
+fn test_million_bit_sparse() -> Result[void, CollectionErrorKind] {
+    let domain = 1000000
+    let mut bs = BitSet.new(domain)
+    assert_eq(bs.bit_len(), domain)
+    assert(bs.is_empty())
+    let empty_vec = bs.to_vec()
+    assert_eq(empty_vec.len(), 0)
+    assert_eq(empty_vec.capacity(), 0)
+
+    let sparse_bits: [10]i64 = [0, 1, 63, 64, 65, 127, 128, 500000, 999998, 999999]
+    for i in 0..10 {
+        assert(bs.insert(sparse_bits[i])?)
+    }
+    assert(!bs.is_empty())
+    assert_eq(bs.count(), 10)
+
+    let actual = bs.to_vec()
+    assert_eq(actual.len(), 10)
+    assert_eq(actual.capacity(), 10)
+    let actual_slice = actual.as_slice()
+    for i in 0..10 {
+        assert_eq(actual_slice[i], sparse_bits[i])
+    }
+    assert_matches_reference(bs)
+
+    // Removing all 10 bits restores empty state with zero backing allocation.
+    for i in 0..10 {
+        assert(bs.remove(sparse_bits[i])?)
+    }
+    assert(bs.is_empty())
+    let cleared_vec = bs.to_vec()
+    assert_eq(cleared_vec.len(), 0)
+    assert_eq(cleared_vec.capacity(), 0)
+
+    return Ok(void)
+}
+
+fn bench_scenario(label: String, bs: BitSet, empty_iters: i64, vec_iters: i64) -> void {
+    let t0 = Instant.now()
+    let mut empty_acc = 0
+    let mut i = 0
+    while i < empty_iters {
+        if bs.is_empty() {
+            empty_acc += 1
+        }
+        i += 1
+    }
+    let is_empty_ns = t0.elapsed_ns()
+
+    let t1 = Instant.now()
+    let mut vec_acc = 0
+    let mut j = 0
+    while j < vec_iters {
+        let v = bs.to_vec()
+        vec_acc += v.len()
+        j += 1
+    }
+    let to_vec_ns = t1.elapsed_ns()
+
+    let t2 = Instant.now()
+    let ref_v = reference_to_vec(bs)
+    let ref_to_vec_ns = t2.elapsed_ns()
+    assert_eq(ref_v.len(), bs.count())
+    assert(empty_acc >= 0 && vec_acc >= 0)
+
+    println(f"bench[{label}] bits={bs.bit_len()} count={bs.count()} is_empty({empty_iters}x)={is_empty_ns}ns to_vec({vec_iters}x)={to_vec_ns}ns ref_to_vec(1x)={ref_to_vec_ns}ns")
+}
+
+fn report_benchmarks() -> Result[void, CollectionErrorKind] {
+    let sparse_domain = 1000000
+
+    let empty_bs = BitSet.new(sparse_domain)
+    bench_scenario("empty", empty_bs, 200, 50)
+
+    let mut first_bs = BitSet.new(sparse_domain)
+    let _ = first_bs.insert(0)?
+    bench_scenario("first_bit_nonempty", first_bs, 10000, 50)
+
+    let mut last_bs = BitSet.new(sparse_domain)
+    let _ = last_bs.insert(sparse_domain - 1)?
+    bench_scenario("last_bit_nonempty", last_bs, 200, 50)
+
+    let dense_domain = 65536
+    let mut dense_bs = BitSet.new(dense_domain)
+    let mut b = 0
+    while b < dense_domain {
+        let _ = dense_bs.insert(b)?
+        b += 1
+    }
+    bench_scenario("dense", dense_bs, 10000, 10)
+
+    return Ok(void)
+}
+
+fn run_all() -> Result[void, CollectionErrorKind] {
+    test_boundary_lengths()?
+    test_randomized_resize_toggle_remove()?
+    test_million_bit_sparse()?
+    report_benchmarks()?
+    return Ok(void)
+}
+
+fn main() -> void {
+    let handles_before = unsafe { keel_rt_audit_live_handles() }
+    match run_all() {
+        Ok(_) => {
+            assert_eq(unsafe { keel_rt_audit_live_handles() }, handles_before)
+            println("bitset_sparse_scan PASS")
+        },
+        Err(_) => assert_msg(false, "unexpected CollectionErrorKind"),
+    }
+}
