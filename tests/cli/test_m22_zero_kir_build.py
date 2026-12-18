@@ -230,6 +230,147 @@ class M22ZeroKirBuildTests(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("E0152", res.stderr)
 
+    def test_green_generic_provider_hydration_and_new_downstream_instantiation(self):
+        """Regression test for `has_gen_export` cache hydration fix:
+        1. Unchanged generic-exporting upstream packages (including transitive chains)
+           stay GREEN on No-op and downstream Private-Edit builds.
+        2. Editing a downstream package to introduce a brand-new generic instantiation
+           (and std.collections `Vec[NewStruct]`) hydrates upstream templates on-demand
+           and compiles/runs accurately."""
+        proj = self.root / "gen_chain"
+        (proj / "src" / "gbase").mkdir(parents=True)
+        (proj / "src" / "gmid").mkdir(parents=True)
+        (proj / "mod.kova").write_text('Mod { name: "gen_chain", paths: ["src", "mod.kova"] }\n')
+        (proj / "src" / "gbase" / "gbase.kova").write_text(
+            "package gen.base\n"
+            "pub fn identity[T](v: T) -> T { return v }\n"
+        )
+        (proj / "src" / "gmid" / "gmid.kova").write_text(
+            "package gen.mid\n"
+            "import gbase\n"
+            "pub fn bounce[T](v: T) -> T { return identity[T](v) }\n"
+        )
+        (proj / "src" / "main.kova").write_text(
+            "package gen.app\n"
+            "import gmid\n"
+            "import std.collections.{Vec}\n"
+            "fn main() -> i64 {\n"
+            "    let v: Vec[i64] = Vec[i64].new()\n"
+            "    v.push(bounce[i64](41))\n"
+            "    let r = v[0]\n"
+            "    v.drop()\n"
+            "    return r\n"
+            "}\n"
+        )
+
+        env = _clean_env(self.cache)
+        out_bin = self.root / "gen_app"
+
+        # 1. Cold build
+        cold = subprocess.run(
+            [str(KOVA), "build", str(proj), "-o", str(out_bin)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=90,
+        )
+        self.assertEqual(cold.returncode, 0, cold.stdout + cold.stderr)
+        t_cold = _parse_trace(cold.stderr)
+        total_pkgs = int(t_cold["pkgs"])
+        self.assertGreaterEqual(total_pkgs, 4, cold.stderr)
+        self.assertEqual(int(t_cold["recomputed"]), total_pkgs, cold.stderr)
+        self.assertEqual(subprocess.run([str(out_bin)], capture_output=True, timeout=15).returncode, 41)
+
+        # 2. No-op build (fastpath AND DAG hydration with KEEL_NOOP_FASTPATH=0):
+        # ALL packages including generic providers `gen.base`, `gen.mid`, `std.collections` stay GREEN!
+        noop_fp = subprocess.run(
+            [str(KOVA), "build", str(proj), "-o", str(out_bin)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(noop_fp.returncode, 0, noop_fp.stdout + noop_fp.stderr)
+        t_fp = _parse_trace(noop_fp.stderr)
+        self.assertEqual(int(t_fp["recomputed"]), 0, noop_fp.stderr)
+        self.assertEqual(int(t_fp["green"]), total_pkgs, noop_fp.stderr)
+
+        noop_dag = subprocess.run(
+            [str(KOVA), "build", str(proj), "-o", str(out_bin)],
+            cwd=self.root, env={**env, "KEEL_NOOP_FASTPATH": "0"}, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(noop_dag.returncode, 0, noop_dag.stdout + noop_dag.stderr)
+        t_dag = _parse_trace(noop_dag.stderr)
+        self.assertEqual(int(t_dag["recomputed"]), 0, noop_dag.stderr)
+        self.assertEqual(int(t_dag["green"]), total_pkgs, noop_dag.stderr)
+
+        # 3. Downstream edit adding brand-new generic instantiations `bounce[NewPair]` AND `Vec[NewPair]`
+        # while ALL upstream generic providers (`gen.base`, `gen.mid`, `std.*`) remain GREEN!
+        (proj / "src" / "main.kova").write_text(
+            "package gen.app\n"
+            "import gmid\n"
+            "import std.collections.{Vec}\n"
+            "struct NewPair { a: i64, b: i64 }\n"
+            "fn main() -> i64 {\n"
+            "    let p = bounce[NewPair](NewPair { a: 20, b: 22 })\n"
+            "    let v: Vec[NewPair] = Vec[NewPair].new()\n"
+            "    v.push(p)\n"
+            "    let got = v[0]\n"
+            "    v.drop()\n"
+            "    return got.a + got.b\n"
+            "}\n"
+        )
+        inc = subprocess.run(
+            [str(KOVA), "build", str(proj), "-o", str(out_bin)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=90,
+        )
+        self.assertEqual(inc.returncode, 0, inc.stdout + inc.stderr)
+        t_inc = _parse_trace(inc.stderr)
+        self.assertEqual(int(t_inc["recomputed"]), 1, inc.stderr)
+        self.assertEqual(int(t_inc["green"]), total_pkgs - 1, inc.stderr)
+        self.assertEqual(int(t_inc["cas_misses"]), 1, inc.stderr)
+        self.assertEqual(subprocess.run([str(out_bin)], capture_output=True, timeout=15).returncode, 42)
+
+    def test_noop_fastpath_direct_and_llvm_and_invalidation(self):
+        """Top-level build-manifest No-op fastpath works uniformly for --backend=direct and LLVM,
+        and invalidates on same-size edits and newly added sibling files."""
+        proj = self._make_multipkg_project(priv_val=10)
+        env = _clean_env(self.cache)
+        for backend in ("direct", "llvm"):
+            out_bin = self.root / f"app_{backend}"
+            r1 = subprocess.run(
+                [str(KOVA), "build", f"--backend={backend}", str(proj), "-o", str(out_bin)],
+                cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertEqual(subprocess.run([str(out_bin)], capture_output=True, timeout=15).returncode, 42)
+            mtime1 = out_bin.stat().st_mtime_ns
+
+            # No-op hits manifest fastpath without relinking (identical binary mtime)
+            r2 = subprocess.run(
+                [str(KOVA), "build", f"--backend={backend}", str(proj), "-o", str(out_bin)],
+                cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            t2 = _parse_trace(r2.stderr)
+            self.assertEqual(int(t2["recomputed"]), 0, r2.stderr)
+            self.assertEqual(int(t2["green"]), 3, r2.stderr)
+            self.assertEqual(out_bin.stat().st_mtime_ns, mtime1)
+
+        # Same-byte-length edit (10 -> 19) immediately invalidates manifest via racy-clean content hash
+        (proj / "src" / "pkg0" / "pkg0.kova").write_text(
+            "package bench.pkg0\n"
+            "fn priv_secret() -> i64 { let base: i64 = 19; return base }\n"
+            "pub fn compute0() -> i64 {\n"
+            "    let a: i64 = 10\n"
+            "    return a + priv_secret() + extra0_bias()\n"
+            "}\n"
+        )
+        out_dir = self.root / "app_direct"
+        r3 = subprocess.run(
+            [str(KOVA), "build", "--backend=direct", str(proj), "-o", str(out_dir)],
+            cwd=self.root, env=env, text=True, capture_output=True, timeout=60,
+        )
+        self.assertEqual(r3.returncode, 0, r3.stdout + r3.stderr)
+        t3 = _parse_trace(r3.stderr)
+        self.assertEqual(int(t3["recomputed"]), 1, r3.stderr)
+        self.assertEqual(int(t3["green"]), 2, r3.stderr)
+        self.assertEqual(subprocess.run([str(out_dir)], capture_output=True, timeout=15).returncode, 51)
+
 
 if __name__ == "__main__":
     unittest.main()

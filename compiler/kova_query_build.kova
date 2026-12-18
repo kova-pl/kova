@@ -247,6 +247,26 @@ fn qbuild_emit_one_shard_object(cfg: QbuildBackendConfig, pkg_name: String, blob
     return res
 }
 
+fn qbuild_emit_one_shard_scoped(cfg: QbuildBackendConfig, pkg_name: String, blob: DomainBytes, is_entry: bool,
+                                defines_vtables: bool, shard_fns: Option[DomainVec[u32]],
+                                out_obj_path: String) -> Result[void, String] {
+    // Reclaim per-shard backend scratch (direct_aarch64 IR, bridge buffers, strings)
+    // immediately after emitting the `.o` file so multi-shard packages never pile up in RAM.
+    let shard_arena = ArenaMgr.unbounded()
+    let mut ok = true
+    let mut err_raw = ""
+    with (mem: shard_arena) {
+        match qbuild_emit_one_shard_object(cfg, pkg_name, blob, is_entry, defines_vtables, shard_fns, out_obj_path) {
+            Ok(_) => { ok = true },
+            Err(e) => { ok = false; err_raw = e },
+        }
+    }
+    let err_out = if ok { "" } else { copy_string(err_raw) }
+    shard_arena.destroy()
+    if ok { return Ok(void) }
+    return Err(err_out)
+}
+
 fn qbuild_defined_fn_count(blob: DomainBytes) -> i64 {
     let fn_dir = cbpir_read_section_dir(blob, 6) catch { return 0 }
     let fn_count = builtin.bitcast[i64](fn_dir.count)
@@ -310,7 +330,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
                     let scratch = unsafe { keel_make_temp_dir("kova-m22-o-") }
                     if str_eq(scratch, "") { handles.destroy(); return Err("cannot create temp dir for object") }
                     let tmp_obj = host_path_join(scratch, "cgu.o")
-                    let emitted = qbuild_emit_one_shard_object(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj)
+                    let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, tmp_obj)
                     if let Err(emsg) = emitted {
                         unsafe { keel_remove_file(tmp_obj); keel_remove_dir(scratch) }
                         handles.destroy()
@@ -337,7 +357,7 @@ fn qbuild_lower_pkg_to_cas(cfg: QbuildBackendConfig, pkg_name: String, cbpir_dig
         if str_eq(stored_path, "") {
             cas_misses += 1
             let fallback_path = host_path_join(cfg.fallback_obj_dir, key + ".o")
-            let emitted = qbuild_emit_one_shard_object(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path)
+            let emitted = qbuild_emit_one_shard_scoped(cfg, pkg_name, cbpir_bytes, is_entry, sh.defines_vtables, shard_fns, fallback_path)
             if let Err(emsg) = emitted { handles.destroy(); return Err(emsg) }
             stored_path = fallback_path
         }
@@ -357,13 +377,47 @@ fn qbuild_lower_pkg_cb(ctx: i64, in_ptr: *const DagBackendLowerInput, out_ptr: *
     let cfg = unsafe { ptr_load[QbuildBackendConfig](ctx, 0) }
     let inp = unsafe { *in_ptr }
     let mut out = unsafe { *out_ptr }
-    match qbuild_lower_pkg_to_cas(cfg, inp.pkg_name, inp.cbpir_digest, inp.cbpir_bytes, inp.is_entry_pkg) {
-        Ok(res) => {
-            out.cgu_handles.destroy()
-            out.ok = true; out.error = ""; out.cgu_handles = res.0; out.cas_hits = res.1; out.cas_misses = res.2
-        },
-        Err(err_msg) => { out.ok = false; out.error = err_msg },
+    let lower_arena = ArenaMgr.unbounded()
+    let mut ok = false
+    let mut err_raw = ""
+    let mut tmp_handles = DomainVec[CguObjectHandle].new()
+    tmp_handles.destroy()
+    let mut hits: i64 = 0
+    let mut misses: i64 = 0
+    with (mem: lower_arena) {
+        match qbuild_lower_pkg_to_cas(cfg, inp.pkg_name, inp.cbpir_digest, inp.cbpir_bytes, inp.is_entry_pkg) {
+            Ok(res) => {
+                ok = true
+                tmp_handles = res.0
+                hits = res.1
+                misses = res.2
+            },
+            Err(err_msg) => {
+                ok = false
+                err_raw = err_msg
+            },
+        }
     }
+    // Evacuate surviving CGU handles & error string to outer worker arena before destroying `lower_arena`
+    if ok {
+        out.cgu_handles.destroy()
+        let evac = DomainVec[CguObjectHandle].with_capacity(tmp_handles.len())
+        let mut ci: i64 = 0
+        while ci < tmp_handles.len() {
+            let h = tmp_handles.index_get(ci)
+            evac.push(CguObjectHandle {
+                cgu_index: h.cgu_index,
+                cgu_digest: h.cgu_digest,
+                fn_count: h.fn_count,
+                object_path: copy_string(h.object_path),
+            })
+            ci += 1
+        }
+        out.ok = true; out.error = ""; out.cgu_handles = evac; out.cas_hits = hits; out.cas_misses = misses
+    } else {
+        out.ok = false; out.error = copy_string(err_raw)
+    }
+    lower_arena.destroy()
     unsafe { ptr_store[DagBackendLowerOutput](builtin.lossy_to[i64](builtin.addr(out_ptr)), 0, out) }
 }
 
@@ -724,6 +778,315 @@ fn qbuild_write_link_cache(cas_root: String, output: String, output_abs: String,
     fs.write_bytes_atomic(qbuild_link_cache_rel(output_abs), bytes) catch {}
 }
 
+// ── Top-Level Build-Manifest No-op Fastpath (Uniform for Direct & LLVM) ───────
+
+const QBUILD_NOOP_MAGIC: u32 = 0x464e514b // "KQNF"
+const QBUILD_NOOP_VERSION: u32 = 1
+const QBUILD_NOOP_MAX_BYTES: i64 = 4194304 // 4 MiB
+const QBUILD_RACY_CLEAN_NS: i64 = 2000000000 // 2s racy-clean content hash guard
+
+fn qnoop_put_u32(out: DomainBytes, v: u32) -> bool {
+    let u = builtin.to[u64](v)
+    out.push_byte(builtin.truncate[u8](u)) catch { return false }
+    out.push_byte(builtin.truncate[u8](u >> 8)) catch { return false }
+    out.push_byte(builtin.truncate[u8](u >> 16)) catch { return false }
+    out.push_byte(builtin.truncate[u8](u >> 24)) catch { return false }
+    return true
+}
+
+fn qnoop_put_u64(out: DomainBytes, v: u64) -> bool {
+    let mut i: i64 = 0
+    while i < 8 {
+        out.push_byte(builtin.truncate[u8](v >> builtin.bitcast[u64](i * 8))) catch { return false }
+        i += 1
+    }
+    return true
+}
+
+fn qnoop_put_str(out: DomainBytes, s: String) -> bool {
+    let n = str_len(s)
+    if !qnoop_put_u32(out, qdb_u32(n)) { return false }
+    if n > 0 {
+        out.append_str(s) catch { return false }
+    }
+    return true
+}
+
+fn qnoop_hash_prefix(bytes: DomainBytes, count: i64) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325
+    h = qdb_fnv_mix_u64(h, builtin.bitcast[u64](count))
+    if count > 0 {
+        let base = unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
+        let prime: u64 = 0x00000100000001b3
+        let mut i: i64 = 0
+        while i < count {
+            let b = builtin.to[u64](unsafe { ptr_load[u8](base, i) })
+            h = (h ^ b).wrapping_mul(prime)
+            i += 1
+        }
+    }
+    if h == 0 { return 1 }
+    return h
+}
+
+fn qnoop_read_u32(base: i64, pos: i64, limit: i64) -> Option[u32] {
+    if pos + 4 > limit { return None }
+    let b0 = builtin.to[u32](unsafe { ptr_load[u8](base, pos) })
+    let b1 = builtin.to[u32](unsafe { ptr_load[u8](base, pos + 1) })
+    let b2 = builtin.to[u32](unsafe { ptr_load[u8](base, pos + 2) })
+    let b3 = builtin.to[u32](unsafe { ptr_load[u8](base, pos + 3) })
+    return Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+fn qnoop_read_u64(base: i64, pos: i64, limit: i64) -> Option[u64] {
+    if pos + 8 > limit { return None }
+    let mut v: u64 = 0
+    let mut i: i64 = 0
+    while i < 8 {
+        let b = builtin.to[u64](unsafe { ptr_load[u8](base, pos + i) })
+        v = v | (b << builtin.bitcast[u64](i * 8))
+        i += 1
+    }
+    return Some(v)
+}
+
+fn qnoop_read_str(bytes: DomainBytes, base: i64, pos: i64, limit: i64) -> Option[(String, i64)] {
+    let Some(ulen) = qnoop_read_u32(base, pos, limit) else { return None }
+    let n = qdb_i64(ulen)
+    let start = pos + 4
+    if n < 0 || start + n > limit { return None }
+    if n == 0 { return Some(("", start)) }
+    let sl = bytes.slice_owned(start, start + n) catch { return None }
+    defer sl.drop()
+    let txt = sl.to_str() catch { return None }
+    return Some((txt, start + n))
+}
+
+fn qbuild_noop_manifest_key(input: String, output_abs: String, compiler_exe: String,
+                            link_kind: u32, cfg: QbuildBackendConfig, libraries_str: String,
+                            libc_mode: String) -> String {
+    let target_input = if str_eq(input, "") { "." } else { input }
+    let input_real = unsafe { keel_rt_host_realpath(target_input) }
+    let input_canon = if !str_eq(input_real, "") { input_real } else { target_input }
+    let exe_real = unsafe { keel_rt_host_realpath(compiler_exe) }
+    let exe_path = if !str_eq(exe_real, "") { exe_real } else { compiler_exe }
+    let exe_st = query_stat_file(exe_path)
+
+    let sysroot_override = env_get("KOVA_STD_SYSROOT") ?? { "" }
+    let bundle = if !str_eq(sysroot_override, "") { sysroot_override } else { sysroot_find_existing_bundle(compiler_exe) }
+    let bundle_st = if !str_eq(bundle, "") { query_stat_file(bundle) } else { QueryFileStat { exists: false, size: 0, mtime_ns: 0 } }
+
+    let b = buf_new()
+    defer { unsafe { keel_buf_free(b) } }
+    buf_push_str(b, "kova-m22-noop-v1\n")
+    buf_push_str(b, "in=" + input_canon + "\nout=" + output_abs)
+    buf_push_str(b, "\nexe=" + exe_path + ":" + i64_text(exe_st.size) + ":" + i64_text(exe_st.mtime_ns))
+    buf_push_str(b, "\nsys=" + bundle + ":" + i64_text(bundle_st.size) + ":" + i64_text(bundle_st.mtime_ns))
+    buf_push_str(b, "\nkind=" + i64_text(builtin.to[i64](link_kind)))
+    buf_push_str(b, "\ntarget=" + cfg.target_triple + "\nopt=" + i64_text(cfg.opt_level))
+    buf_push_str(b, "\nsan=" + i64_text(builtin.to[i64](cfg.sanitizer)))
+    buf_push_str(b, "\nshared=" + (if cfg.shared { "1" } else { "0" }))
+    buf_push_str(b, "\nself=" + (if cfg.self_link { "1" } else { "0" }))
+    buf_push_str(b, "\nexp=" + (if cfg.export_only { "1" } else { "0" }))
+    buf_push_str(b, "\nrsym=" + (if cfg.release_symbols { "1" } else { "0" }))
+    buf_push_str(b, "\ncoro=" + cfg.coro_mode + "\nbackend=" + qbuild_direct_tag(cfg))
+    buf_push_str(b, "\nlibs=" + libraries_str + "\nlibc=" + libc_mode)
+    buf_push_str(b, "\ne_kstd=" + unsafe { keel_env_get("KOVA_STD_DIR") })
+    buf_push_str(b, "\ne_std=" + unsafe { keel_env_get("KEEL_STD_DIR") })
+    buf_push_str(b, "\ne_rt=" + unsafe { keel_env_get("KEEL_RT_LIB") })
+    buf_push_str(b, "\ne_cgu=" + unsafe { keel_env_get("KEEL_CGU_COUNT") })
+    buf_push_str(b, "\ne_src=" + unsafe { keel_env_get("KEEL_SOURCE_ROOT") })
+    buf_push_str(b, "\ne_inst=" + unsafe { keel_env_get("KEEL_INSTALLED_ROOT") })
+    return blake3_hex(buf_as_str(b))
+}
+
+fn qbuild_noop_manifest_rel(mf_key: String) -> String {
+    return "m22-noop/" + mf_key + ".mf"
+}
+
+fn qbuild_try_noop_fastpath(cas_root: String, mf_key: String, output: String) -> Option[(i64, i64)] {
+    if str_eq(cas_root, "") || str_eq(mf_key, "") || str_eq(output, "") { return None }
+    if unsafe { keel_env_get("KEEL_NOOP_FASTPATH") } == "0" { return None }
+    let out_st = query_stat_file(output)
+    if !out_st.exists || out_st.size <= 0 { return None }
+
+    let rel = qbuild_noop_manifest_rel(mf_key)
+    let mf_full = host_path_join(cas_root, rel)
+    let mf_st = query_stat_file(mf_full)
+    if !mf_st.exists || mf_st.size < 56 { return None }
+
+    let fs = BuildCacheFs.open(cas_root) catch { return None }
+    defer fs.destroy()
+    let data = fs.read_bytes(rel, QBUILD_NOOP_MAX_BYTES) catch { return None }
+    defer data.drop()
+    let total = data.len()
+    if total < 56 { return None }
+
+    let payload_end = total - 8
+    let base = unsafe { builtin.lossy_to[i64](builtin.addr(data.as_mut_ptr())) }
+    let Some(stored_csum) = qnoop_read_u64(base, payload_end, total) else { return None }
+    if stored_csum != qnoop_hash_prefix(data, payload_end) { return None }
+
+    let Some(magic) = qnoop_read_u32(base, 0, payload_end) else { return None }
+    let Some(ver) = qnoop_read_u32(base, 4, payload_end) else { return None }
+    if magic != QBUILD_NOOP_MAGIC || ver != QBUILD_NOOP_VERSION { return None }
+
+    let Some(out_sz_u) = qnoop_read_u64(base, 8, payload_end) else { return None }
+    let Some(out_mt_u) = qnoop_read_u64(base, 16, payload_end) else { return None }
+    let Some(pkgs_u) = qnoop_read_u64(base, 24, payload_end) else { return None }
+    let Some(hits_u) = qnoop_read_u64(base, 32, payload_end) else { return None }
+    if out_st.size != builtin.bitcast[i64](out_sz_u) || out_st.mtime_ns != builtin.bitcast[i64](out_mt_u) {
+        return None
+    }
+
+    let Some(dir_cnt_u) = qnoop_read_u32(base, 40, payload_end) else { return None }
+    let mut pos: i64 = 44
+    let mut di: i64 = 0
+    while di < qdb_i64(dir_cnt_u) {
+        let Some((dpath, next_pos)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
+        let Some(dmt_u) = qnoop_read_u64(base, next_pos, payload_end) else { return None }
+        pos = next_pos + 8
+        let dst = query_stat_file(dpath)
+        if !dst.exists || dst.mtime_ns != builtin.bitcast[i64](dmt_u) { return None }
+        di += 1
+    }
+
+    let Some(file_cnt_u) = qnoop_read_u32(base, pos, payload_end) else { return None }
+    pos += 4
+    let racy_cutoff = if mf_st.mtime_ns > QBUILD_RACY_CLEAN_NS { mf_st.mtime_ns - QBUILD_RACY_CLEAN_NS } else { 0 }
+    let mut fi: i64 = 0
+    while fi < qdb_i64(file_cnt_u) {
+        let Some((fpath, next_pos)) = qnoop_read_str(data, base, pos, payload_end) else { return None }
+        let Some(fsz_u) = qnoop_read_u64(base, next_pos, payload_end) else { return None }
+        let Some(fmt_u) = qnoop_read_u64(base, next_pos + 8, payload_end) else { return None }
+        let Some(fhash) = qnoop_read_u64(base, next_pos + 16, payload_end) else { return None }
+        pos = next_pos + 24
+        let fst = query_stat_file(fpath)
+        if !fst.exists || fst.size != builtin.bitcast[i64](fsz_u) || fst.mtime_ns != builtin.bitcast[i64](fmt_u) {
+            return None
+        }
+        // Racy-clean guard: if a source file was modified near the manifest write timestamp,
+        // verify its content hash so same-tick / coarse-mtime edits can never be missed.
+        if fst.mtime_ns >= racy_cutoff {
+            let txt = unsafe { keel_read_file(fpath) }
+            if query_hash_fnv64(txt) != fhash { return None }
+        }
+        fi += 1
+    }
+    if pos != payload_end { return None }
+    return Some((builtin.bitcast[i64](pkgs_u), builtin.bitcast[i64](hits_u)))
+}
+
+fn qbuild_write_noop_manifest(cas_root: String, mf_key: String, output: String, db: QueryDb,
+                              graph: QbuildGraphInfo, total_pkgs: i64, total_hits: i64) -> void {
+    if str_eq(cas_root, "") || str_eq(mf_key, "") || str_eq(output, "") { return }
+    let out_st = query_stat_file(output)
+    if !out_st.exists || out_st.size <= 0 { return }
+    let mf_dir = host_path_join(cas_root, "m22-noop")
+    if !qbuild_ensure_dir(mf_dir) { return }
+
+    let dir_seen = DomainMap[String, bool].with_capacity(32)
+    defer dir_seen.destroy()
+    let dir_paths = DomainVec[String].with_capacity(32)
+    defer dir_paths.destroy()
+    let file_seen = DomainMap[String, bool].with_capacity(db.files.len() + 4)
+    defer file_seen.destroy()
+    let file_paths = DomainVec[String].with_capacity(db.files.len() + 4)
+    defer file_paths.destroy()
+    let file_sizes = DomainVec[i64].with_capacity(db.files.len() + 4)
+    defer file_sizes.destroy()
+    let file_mtimes = DomainVec[i64].with_capacity(db.files.len() + 4)
+    defer file_mtimes.destroy()
+    let file_hashes = DomainVec[u64].with_capacity(db.files.len() + 4)
+    defer file_hashes.destroy()
+
+    let mut i: i64 = 0
+    while i < db.files.len() {
+        let f = db.files.index_get(i)
+        i += 1
+        if str_eq(f.path, "") || starts_with(f.path, "<sysroot>:") || file_seen.contains(f.path) { continue }
+        let _ = file_seen.insert(f.path, true)
+        file_paths.push(f.path)
+        file_sizes.push(f.size)
+        file_mtimes.push(f.mtime_ns)
+        file_hashes.push(f.content_hash)
+        let pdir = scan_path_dirname(f.path)
+        if !str_eq(pdir, "") && !dir_seen.contains(pdir) {
+            let _ = dir_seen.insert(pdir, true)
+            dir_paths.push(pdir)
+        }
+    }
+
+    if !str_eq(graph.project_root, "") {
+        if !dir_seen.contains(graph.project_root) {
+            let _ = dir_seen.insert(graph.project_root, true)
+            dir_paths.push(graph.project_root)
+        }
+        let mod_path = host_path_join(graph.project_root, "mod.kova")
+        if !file_seen.contains(mod_path) {
+            let mst = query_stat_file(mod_path)
+            if mst.exists {
+                let mtxt = unsafe { keel_read_file(mod_path) }
+                let _ = file_seen.insert(mod_path, true)
+                file_paths.push(mod_path)
+                file_sizes.push(mst.size)
+                file_mtimes.push(mst.mtime_ns)
+                file_hashes.push(query_hash_fnv64(mtxt))
+            }
+        }
+    }
+
+    let bytes = DomainBytes.owned_with_capacity(1024) catch { return }
+    defer bytes.drop()
+    if !qnoop_put_u32(bytes, QBUILD_NOOP_MAGIC) { return }
+    if !qnoop_put_u32(bytes, QBUILD_NOOP_VERSION) { return }
+    if !qnoop_put_u64(bytes, builtin.bitcast[u64](out_st.size)) { return }
+    if !qnoop_put_u64(bytes, builtin.bitcast[u64](out_st.mtime_ns)) { return }
+    if !qnoop_put_u64(bytes, builtin.bitcast[u64](total_pkgs)) { return }
+    if !qnoop_put_u64(bytes, builtin.bitcast[u64](total_hits)) { return }
+
+    // Filter to existing dirs so stat checks are deterministic
+    let valid_dirs = DomainVec[String].with_capacity(dir_paths.len())
+    defer valid_dirs.destroy()
+    let valid_dmts = DomainVec[i64].with_capacity(dir_paths.len())
+    defer valid_dmts.destroy()
+    i = 0
+    while i < dir_paths.len() {
+        let dp = dir_paths.index_get(i)
+        let dst = query_stat_file(dp)
+        if dst.exists {
+            valid_dirs.push(dp)
+            valid_dmts.push(dst.mtime_ns)
+        }
+        i += 1
+    }
+
+    if !qnoop_put_u32(bytes, qdb_u32(valid_dirs.len())) { return }
+    i = 0
+    while i < valid_dirs.len() {
+        if !qnoop_put_str(bytes, valid_dirs.index_get(i)) { return }
+        if !qnoop_put_u64(bytes, builtin.bitcast[u64](valid_dmts.index_get(i))) { return }
+        i += 1
+    }
+
+    if !qnoop_put_u32(bytes, qdb_u32(file_paths.len())) { return }
+    i = 0
+    while i < file_paths.len() {
+        if !qnoop_put_str(bytes, file_paths.index_get(i)) { return }
+        if !qnoop_put_u64(bytes, builtin.bitcast[u64](file_sizes.index_get(i))) { return }
+        if !qnoop_put_u64(bytes, builtin.bitcast[u64](file_mtimes.index_get(i))) { return }
+        if !qnoop_put_u64(bytes, file_hashes.index_get(i)) { return }
+        i += 1
+    }
+
+    let csum = qnoop_hash_prefix(bytes, bytes.len())
+    if !qnoop_put_u64(bytes, csum) { return }
+
+    let fs = BuildCacheFs.open(cas_root) catch { return }
+    defer fs.destroy()
+    fs.write_bytes_atomic(qbuild_noop_manifest_rel(mf_key), bytes) catch {}
+}
+
 fn qbuild_merge_relocatable_obj(objects: DomainVec[String], output: String, target_triple: String) -> Result[void, String] {
     let parent = scan_path_dirname(output)
     if !str_eq(parent, "") && !str_eq(parent, ".") { let _ = qbuild_ensure_dir(parent) }
@@ -794,8 +1157,50 @@ fn qbuild_is_sysroot_pkg(db: QueryDb, pid: u32) -> bool {
     return starts_with(db.files.index_get(qdb_i64(rec.file_ids.index_get(0))).path, "<sysroot>:")
 }
 
+fn qbuild_load_lazy_bpir(qdb_cache_dir: String, db: QueryDb, pid: u32, expected_digest: u64) -> Result[DomainBytes, String] {
+    let rec = db.pkgs.index_get(qdb_i64(pid))
+    if str_eq(qdb_cache_dir, "") {
+        return Err("missing CBPIR bytes and no cache dir for package " + rec.pkg_name)
+    }
+    let fhashes = DomainVec[u64].with_capacity(rec.file_ids.len())
+    defer fhashes.destroy()
+    let mut fi: i64 = 0
+    while fi < rec.file_ids.len() {
+        fhashes.push(db.files.index_get(qdb_i64(rec.file_ids.index_get(fi))).content_hash)
+        fi += 1
+    }
+    let dep_digests = DomainVec[u64].with_capacity(rec.dep_pkg_ids.len())
+    defer dep_digests.destroy()
+    let mut di: i64 = 0
+    while di < rec.dep_pkg_ids.len() {
+        let de = db.pkg_exports.index_get(qdb_i64(rec.dep_pkg_ids.index_get(di)))
+        if !de.has_exports { return Err("missing upstream exports loading cached CBPIR for " + rec.pkg_name) }
+        dep_digests.push(de.meta.value_digest)
+        di += 1
+    }
+    let input_digest = query_compute_pkg_input_digest(rec.pkg_name, fhashes, dep_digests)
+    let bpir_rel = cache_pkg_stem(rec.pkg_name, input_digest) + ".bpir"
+    let fs = BuildCacheFs.open(qdb_cache_dir) catch {
+        return Err("cannot open qdb cache dir for " + rec.pkg_name)
+    }
+    defer fs.destroy()
+    let bpir = fs.read_bytes(bpir_rel, builtin.bitcast[i64](KQ_CACHE_MAX_FILE_BYTES)) catch {
+        return Err("cannot read cached CBPIR " + bpir_rel)
+    }
+    let _hdr = cbpir_validate_blob(bpir) catch verr {
+        bpir.drop()
+        return Err(verr)
+    }
+    if expected_digest != 0 && query_hash_bytes_fnv64(bpir) != expected_digest {
+        bpir.drop()
+        return Err("cached CBPIR digest mismatch for " + rec.pkg_name)
+    }
+    return Ok(bpir)
+}
+
 fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecReport,
-                              cfg: QbuildBackendConfig, out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
+                              cfg: QbuildBackendConfig, qdb_cache_dir: String,
+                              out_objects: DomainVec[String]) -> Result[(i64, i64), String] {
     let mut extra_hits: i64 = 0
     let mut extra_misses: i64 = 0
     let mut i: i64 = 0
@@ -826,7 +1231,15 @@ fn qbuild_collect_pkg_objects(db: QueryDb, graph: QbuildGraphInfo, rep: DagExecR
             while ci < ae.cgu_handles.len() { out_objects.push(ae.cgu_handles.index_get(ci).object_path); ci += 1 }
             if pkg_rep.was_green { extra_hits += ae.cgu_handles.len() }
         } else {
-            let (fresh_handles, h, m) = try qbuild_lower_pkg_to_cas(cfg, rec.pkg_name, ae.cbpir_digest, ae.cbpir_bytes, is_entry)
+            let lazy_loaded = ae.cbpir_bytes.len() == 0
+            let blob = if lazy_loaded {
+                try qbuild_load_lazy_bpir(qdb_cache_dir, db, pid, ae.cbpir_digest)
+            } else {
+                ae.cbpir_bytes
+            }
+            let lower_res = qbuild_lower_pkg_to_cas(cfg, rec.pkg_name, ae.cbpir_digest, blob, is_entry)
+            if lazy_loaded { blob.drop() }
+            let (fresh_handles, h, m) = try lower_res
             extra_hits += h; extra_misses += m
             let mut ci: i64 = 0
             while ci < fresh_handles.len() { out_objects.push(fresh_handles.index_get(ci).object_path); ci += 1 }
@@ -883,6 +1296,35 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         oi += 1
     }
     let libraries_str = copy_string(buf_as_str(libraries_buf))
+    let libc_mode = driver_option(plan, "--libc") ?? { "" }
+
+    let cas_root = if no_cache { "" } else { build_cas_global_root(global_cache_override, host_os()) }
+    let output_early = if plan.output_specified { plan.output } else { "a.out" }
+    let link_kind_early: u32 = if emit_obj { 0 } else if shared { 2 } else { 1 }
+    let cfg_early = QbuildBackendConfig {
+        cache_root: cas_root, target_triple: target_triple, opt_level: opt_level, sanitizer: sanitizer,
+        shared: shared, self_link: self_link, export_only: export_only, release_symbols: release_symbols, max_cgus: 0,
+        coro_mode: coro_mode, direct_backend: direct_backend, no_cache: no_cache, fallback_obj_dir: "",
+    }
+    // Top-level No-op Fastpath: before graph discovery, `.exports`/`.bpir` hydration, or CBPIR validation,
+    // verify the cached build manifest (output stat + source dir mtimes + source file size/mtime/racy-hash + flags).
+    if plan.command == "build" && !no_cache && !str_eq(cas_root, "") &&
+       str_eq(emit_cbpir_path, "") && str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") {
+        let out_abs_early = qbuild_canonical_output_path(output_early)
+        let mf_key_early = qbuild_noop_manifest_key(
+            input, out_abs_early, compiler_exe, link_kind_early, cfg_early, libraries_str, libc_mode,
+        )
+        if let Some((mf_pkgs, mf_hits)) = qbuild_try_noop_fastpath(cas_root, mf_key_early, output_early) {
+            if unsafe { keel_env_get("KOVA_ZERO_KIR_TRACE") } == "1" {
+                let _ = stage1_stderr(
+                    "[zero-kir] cmd=build pkgs=" + i64_text(mf_pkgs) +
+                    " recomputed=0 green=" + i64_text(mf_pkgs) +
+                    " cas_hits=" + i64_text(mf_hits) + " cas_misses=0\n"
+                )
+            }
+            return 0
+        }
+    }
 
     let mut wa_alloc = SystemAllocator.create()
     let mut worker_cnt: i64 = 1
@@ -904,7 +1346,6 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let graph = qbuild_discover_graph(db, input, compiler_exe) catch err_msg { return qbuild_err(err_msg) }
     defer graph.destroy()
 
-    let cas_root = if no_cache { "" } else { build_cas_global_root(global_cache_override, host_os()) }
     if !str_eq(cas_root, "") { let _ = qbuild_ensure_dir(cas_root) }
     let qdb_cache_dir = if !str_eq(cas_root, "") { host_path_join(cas_root, "m22-qdb") } else { "" }
     if !str_eq(qdb_cache_dir, "") { let _ = qbuild_ensure_dir(qdb_cache_dir) }
@@ -963,6 +1404,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     exec_opts.emit_artifacts = need_artifacts
     exec_opts.entry_pkg_id = qdb_i64(graph.entry_pkg_id)
     exec_opts.cache_dir = qdb_cache_dir
+    exec_opts.lazy_bpir = str_eq(emit_cbpir_path, "")
     if need_objects {
         exec_opts.has_lower_cb = true
         exec_opts.lower_cb = qbuild_lower_pkg_cb
@@ -997,7 +1439,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     }
 
     let objects = DomainVec[String].with_capacity(graph.user_pkg_ids.len() + 2); defer objects.destroy()
-    let (extra_hits, extra_misses) = qbuild_collect_pkg_objects(db, graph, rep, cfg, objects) catch cerr { return qbuild_err(cerr) }
+    let (extra_hits, extra_misses) = qbuild_collect_pkg_objects(db, graph, rep, cfg, qdb_cache_dir, objects) catch cerr { return qbuild_err(cerr) }
     let total_hits = rep.cas_hits + extra_hits
     let total_misses = rep.cas_misses + extra_misses
     if objects.len() == 0 { return qbuild_err("no object files produced by zero-KIR build") }
@@ -1006,7 +1448,7 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     let backend_opts = LilBackendOptions {
         target: target_triple, opt_level: opt_level, sanitizer: sanitizer, self_link: self_link,
         release_symbols: release_symbols, libraries: libraries_str, global_cache_dir: global_cache_override,
-        libc_mode: driver_option(plan, "--libc") ?? { "" }, direct_backend: direct_backend,
+        libc_mode: libc_mode, direct_backend: direct_backend,
     }
 
     if plan.command == "run" || is_test_cmd {
@@ -1027,15 +1469,21 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
         return host_run_inherited(exe_path, plan.args_start, if !str_eq(graph.project_root, "") { graph.project_root } else { "" })
     }
 
-    let output = if plan.output_specified { plan.output } else { "a.out" }
-    let link_kind: u32 = if emit_obj { 0 } else if shared { 2 } else { 1 }
+    let output = output_early
+    let link_kind: u32 = link_kind_early
     let out_abs = qbuild_canonical_output_path(output)
+    let noop_mf_key = if !no_cache && !str_eq(cas_root, "") {
+        qbuild_noop_manifest_key(input, out_abs, compiler_exe, link_kind, cfg, libraries_str, libc_mode)
+    } else { "" }
     let link_fp = if !no_cache && !str_eq(cas_root, "") {
         qbuild_link_fingerprint(out_abs, link_kind, backend_opts, qbuild_direct_tag(cfg), objects)
     } else { "" }
     if rep.recomputed_pkgs == 0 && total_misses == 0 && !str_eq(link_fp, "") &&
        str_eq(keep_obj_path, "") && str_eq(emit_depfile_path, "") &&
        qbuild_link_matches_cached(cas_root, output, out_abs, link_fp) {
+        if !str_eq(noop_mf_key, "") {
+            qbuild_write_noop_manifest(cas_root, noop_mf_key, output, db, graph, rep.total_pkgs, total_hits)
+        }
         qbuild_emit_trace("build", "", rep, total_hits, total_misses)
         return 0
     }
@@ -1059,6 +1507,15 @@ fn qbuild_dispatch_inner(plan: DriverCommandPlan, compiler_exe: String) -> i64 {
     } else {
         qbuild_link_native(objects, output, link_kind, backend_opts, roots) catch lerr { return qbuild_err(lerr) }
         if !str_eq(link_fp, "") { qbuild_write_link_cache(cas_root, output, out_abs, link_fp) }
+    }
+    if !str_eq(noop_mf_key, "") {
+        let out_abs_post = qbuild_canonical_output_path(output)
+        let mf_key_post = if str_eq(out_abs_post, out_abs) {
+            noop_mf_key
+        } else {
+            qbuild_noop_manifest_key(input, out_abs_post, compiler_exe, link_kind, cfg, libraries_str, libc_mode)
+        }
+        qbuild_write_noop_manifest(cas_root, mf_key_post, output, db, graph, rep.total_pkgs, objects.len())
     }
     if !str_eq(emit_depfile_path, "") {
         let df_buf = buf_new()
