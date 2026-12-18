@@ -215,7 +215,7 @@ impl Reader for MemoryReader {
     pub fn read(mut self, dst: []mut u8) -> Result[usize, IoErr] {
         let available = self.data.len() - self.cursor
         let count = if dst.len() < available { dst.len() } else { available }
-        for index in 0..count { dst[index] = self.data[self.cursor + index] }
+        copy_memory(dst, self.data[self.cursor..self.cursor + count])
         self.cursor += count
         return Ok(builtin.lossy_to[usize](count))
     }
@@ -789,6 +789,24 @@ pub fn seek_position(pos: SeekFrom, current: i64, end: i64) -> Result[i64, IoErr
     return Ok(offset)
 }
 
+// Like memmove, but keep the bounds checked for both borrowed slices.
+@no_alloc
+@no_suspend
+fn copy_memory(dst: []mut u8, src: []u8) {
+    if src.len() == 0 { return }
+    let dest = builtin.addr(dst.as_ptr())
+    let source = builtin.addr(src.as_ptr())
+    if dest > source && dest - source < builtin.lossy_to[usize](src.len()) {
+        let mut i = src.len()
+        while i > 0 {
+            i -= 1
+            dst[i] = src[i]
+        }
+    } else {
+        for i in 0..src.len() { dst[i] = src[i] }
+    }
+}
+
 impl Seek for MemoryReader {
     pub fn seek(mut self, pos: SeekFrom) -> Result[i64, IoErr] {
         let next = seek_position(pos, self.cursor, self.data.len())?
@@ -804,7 +822,7 @@ impl ReaderAt for MemoryReader {
         }
         let remaining = self.data.len() - offset
         let count = if buf.len() < remaining { buf.len() } else { remaining }
-        for i in 0..count { buf[i] = self.data[offset + i] }
+        copy_memory(buf, self.data[offset..offset + count])
         return Ok(count)
     }
 }
@@ -825,10 +843,24 @@ impl WriterAt for MemoryWriter {
         }
         let remaining = self.len() - offset
         let overlap = if data.len() < remaining { data.len() } else { remaining }
-        // Grow first so allocation failure leaves the old prefix intact.
-        if overlap < data.len() { io_append(mut self.data, data[overlap..data.len()])? }
+        let length = data.len()
+        if overlap == 0 {
+            io_append(mut self.data, data)?
+            return Ok(length)
+        }
+        // Rebase a self-borrow after growth. Bytes.append handles the tail
+        // the same way and leaves the prefix intact on allocation failure.
+        let base = builtin.addr(self.data.as_slice().as_ptr())
+        let source = builtin.addr(data.as_ptr())
+        let aliases = source >= base && source - base < builtin.lossy_to[usize](self.len())
+        if overlap < length { io_append(mut self.data, data[overlap..length])? }
         let dst = self.data.as_mut_slice()
-        for i in 0..overlap { dst[offset + i] = data[i] }
-        return Ok(data.len())
+        if aliases {
+            let start = builtin.lossy_to[i64](source - base)
+            copy_memory(dst[offset..offset + overlap], self.data.as_slice()[start..start + overlap])
+        } else {
+            copy_memory(dst[offset..offset + overlap], data[0..overlap])
+        }
+        return Ok(length)
     }
 }
