@@ -4,7 +4,7 @@ package std.process
 
 import std.time.{Duration, Deadline}
 import std.task.{is_canceled, with_cancel_shield}
-import std.internal.fd.{close_fd, read_socket, write_socket}
+import std.internal.fd.{park_retry, close_fd, read_socket, write_socket}
 import std.io.{IoErr}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
@@ -432,9 +432,6 @@ extern "C" fn kova_pal_child_spawn(args: *mut u8, size: usize, argc: usize, fds:
 extern "C" fn kova_pal_child_signal(pid: i64, group: i32) -> i32
 @no_suspend
 extern "C" fn kova_pal_child_status(pid: i64, block: i32) -> i32
-extern "C" fn keel_reactor_sleep_ns(reactor: usize, duration: u64, cancel: usize) -> i32
-extern "C" fn keel_default_reactor() -> usize
-extern "C" fn keel_cancel_current() -> usize
 
 @experimental(reason: "Streaming process I/O")
 @unique
@@ -564,7 +561,7 @@ impl Child {
             }
             if let Some(code) = try self.try_wait() { return Ok(code) }
             // waitpid has no portable readiness descriptor. Park between probes.
-            let rc = unsafe { keel_reactor_sleep_ns(keel_default_reactor(), 1000000, keel_cancel_current()) }
+            let rc = park_retry()
             if rc == 4 || is_canceled() {
                 self.status = terminate_group(self.pid)
                 return Err(ProcessErr.Canceled)
