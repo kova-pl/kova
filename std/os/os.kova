@@ -51,8 +51,21 @@ fn unix_temp_dir() -> String {
 /// Return the temporary directory without creating any files.
 pub fn temp_dir() -> String { return host_temp_dir() }
 
-// Bootstrap String values cannot carry embedded NUL. Check binary callers'
-// bytes before materializing a String, so truncation cannot change a slot.
+// String values are length-aware and can carry embedded NUL bytes.
+// Check every byte while the length is known so C-string consumers never truncate.
+fn has_nul(text: String) -> bool {
+    let bytes = text.as_bytes()
+    let mut i = 0
+    while i < bytes.len() {
+        if bytes[i] == 0 {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Reject embedded NUL and invalid UTF-8 before converting binary bytes to String.
 fn os_text(bytes: ByteString) -> Result[String, OsErr] {
     let mut reader = bytes.reader()
     while reader.remaining() > 0 {
@@ -108,6 +121,9 @@ impl EnvSnapshot {
         let mut cursor = pairs.last
         while true {
             let Some(entry) = cursor else { break }
+            if has_nul(entry.key) || has_nul(entry.value) {
+                return Err(OsErr.NulByte)
+            }
             if entry.key == "" || contains(entry.key, "=") {
                 return Err(OsErr.InvalidEnvKey)
             }
