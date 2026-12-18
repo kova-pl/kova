@@ -1,0 +1,145 @@
+import std.mem.scope_arena.{ScopeArena}
+import std.json.{JsonCursor, JsonBuilder}
+import std.serde.{serde, JsonDecoder, JsonEncoder, Event, deserialize_value, serialize_value}
+
+fn check_string(raw: String, expected: String) {
+    let reader = JsonCursor.new(raw)
+    let text = reader.read_string() catch { assert(false); return }
+    assert_eq(text, expected)
+    reader.expect_eof() catch { assert(false) }
+    let skipper = JsonCursor.new(raw)
+    skipper.skip_value() catch { assert(false) }
+    skipper.expect_eof() catch { assert(false) }
+}
+
+fn check_escaped(value: String, quoted: String) {
+    let mut writer = JsonBuilder.new()
+    writer.elem_str(value)
+    let raw = writer.finish()
+    assert_eq(raw, quoted)
+    check_string(raw, value)
+}
+
+@test
+fn special_byte_offsets() {
+    let mut scratch = ScopeArena.named(524288, "json-offsets") catch { assert(false); return }
+    let mut prefix = ""
+    for offset in 0..129 {
+        let run = prefix
+        let checked = scratch.step(|| -> i64 {
+            check_offset(run)
+            return run.len()
+        })
+        assert_eq(checked, offset)
+        prefix = prefix + "x"
+    }
+}
+
+fn check_offset(prefix: String) {
+    let escapes: [32]String = [
+        "\\u0000", "\\u0001", "\\u0002", "\\u0003", "\\u0004", "\\u0005", "\\u0006", "\\u0007",
+        "\\b", "\\t", "\\n", "\\u000B", "\\f", "\\r", "\\u000E", "\\u000F",
+        "\\u0010", "\\u0011", "\\u0012", "\\u0013", "\\u0014", "\\u0015", "\\u0016", "\\u0017",
+        "\\u0018", "\\u0019", "\\u001A", "\\u001B", "\\u001C", "\\u001D", "\\u001E", "\\u001F",
+    ]
+    check_string("\"" + prefix + "\"", prefix)
+    check_escaped(prefix + "\"", "\"" + prefix + "\\\"\"")
+    check_escaped(prefix + "\\", "\"" + prefix + "\\\\\"")
+    check_escaped(prefix + "é界🚀", "\"" + prefix + "é界🚀\"")
+    check_string("\"" + prefix + "\\u0061\\uD83D\\uDE80\"", prefix + "a🚀")
+    for i in 0..32 {
+        let escape = escapes[i]
+        let control = JsonCursor.new("\"" + escape + "\"").read_string() catch { assert(false); return }
+        assert_eq(control.len(), 1)
+        assert_eq(builtin.to[i64](control[0]), i)
+        let value = prefix + control + "z"
+        check_escaped(value, "\"" + prefix + escape + "z\"")
+        let invalid = "\"" + value + "\""
+        if let Ok(_) = JsonCursor.new(invalid).read_string() { assert(false) }
+        if let Ok(_) = JsonCursor.new(invalid).skip_value() { assert(false) }
+    }
+}
+
+@test
+fn long_runs_and_reset() {
+    let mut text = "0123456789abcdef"
+    let mut enc = JsonEncoder.new()
+    for power in 0..8 {
+        text = text + text
+        check_string("\"" + text + "\"", text)
+        check_escaped(text + "\n" + text, "\"" + text + "\\n" + text + "\"")
+        enc.emit(Event.Text(text)) catch { assert(false) }
+        let previous = enc.finish()
+        assert_eq(previous, enc.finish())
+        enc.reset()
+        enc.emit(Event.BeginMap) catch { assert(false) }
+        enc.emit(Event.Field("pending")) catch { assert(false) }
+        enc.reset()
+        enc.emit(Event.Boolean(true)) catch { assert(false) }
+        assert_eq(enc.finish(), "true")
+        assert_eq(previous, "\"" + text + "\"")
+        enc.reset()
+    }
+    assert_eq(text.len(), 4096)
+    if let Ok(_) = JsonCursor.new("\"" + text + "\\uD800\"").read_string() { assert(false) }
+    if let Ok(_) = JsonCursor.new("\"" + text + "\\uDC00\"").skip_value() { assert(false) }
+}
+
+@serde(deny_unknown_fields: true)
+pub struct NamedField {
+    @serde(alias: "old")
+    pub ab: u64,
+}
+
+fn reject_field(raw: String, path: String, message: String) {
+    if let Err(err) = deserialize_value[NamedField, JsonDecoder](JsonDecoder.open(raw)) {
+        assert_eq(err.path, path)
+        assert_eq(err.message, message)
+    } else { assert(false) }
+}
+
+@test
+fn key_equivalence() {
+    let raw = "{\"a\\u0062\":18446744073709551615}"
+    let row = deserialize_value[NamedField, JsonDecoder](JsonDecoder.open(raw)) catch { assert(false); return }
+    assert_eq(row.ab, 0xffffffffffffffff)
+    let dec = JsonDecoder.open(raw)
+    dec.begin_map() catch { assert(false) }
+    assert_eq(dec.next_field() catch { None }, Some("ab"))
+    reject_field("{\"ab\":0,\"ab\":1}", "$.ab", "duplicate field")
+    reject_field("{\"ab\":0,\"a\\u0062\":1}", "$.ab", "duplicate field")
+    reject_field("{\"old\":0,\"ab\":1}", "$.ab", "duplicate field")
+    reject_field("{\"ac\":0}", "$.ac", "unknown field")
+    reject_field("{\"a\\u0063\":0}", "$.ac", "unknown field")
+}
+
+fn signed(raw: String, expected: i64, canonical: String) {
+    let value = JsonCursor.new(raw).read_i64() catch { assert(false); return }
+    assert_eq(value, expected)
+    let mut enc = JsonEncoder.new()
+    serialize_value[i64, JsonEncoder](value, mut enc) catch { assert(false) }
+    assert_eq(enc.finish(), canonical)
+}
+
+@test
+fn bounded_integers() {
+    signed("0", 0, "0")
+    signed("-0", 0, "0")
+    signed("1", 1, "1")
+    signed("-1", -1, "-1")
+    signed("9223372036854775807", 9223372036854775807, "9223372036854775807")
+    signed("-9223372036854775808", -9223372036854775808, "-9223372036854775808")
+    let max = JsonCursor.new("18446744073709551615").read_u64() catch { assert(false); return }
+    assert_eq(max, 0xffffffffffffffff)
+    let mut enc = JsonEncoder.new()
+    serialize_value[u64, JsonEncoder](max, mut enc) catch { assert(false) }
+    assert_eq(enc.finish(), "18446744073709551615")
+    if let Ok(_) = JsonCursor.new("9223372036854775808").read_i64() { assert(false) }
+    if let Ok(_) = JsonCursor.new("-9223372036854775809").read_i64() { assert(false) }
+    if let Ok(_) = JsonCursor.new("-1").read_u64() { assert(false) }
+    let invalid: [9]String = ["01", "-01", "00", "-", "+1", "1e2", "1.0", "1x", "18446744073709551616"]
+    for i in 0..invalid.len() {
+        if let Ok(_) = JsonCursor.new(invalid[i]).read_i64() { assert(false) }
+        if let Ok(_) = JsonCursor.new(invalid[i]).read_u64() { assert(false) }
+    }
+}
