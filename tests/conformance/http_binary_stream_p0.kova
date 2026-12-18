@@ -3,6 +3,7 @@ package tests.conformance.http_binary_stream_p0
 import std.bytes.bytesize.{ByteSize}
 import std.time.{Deadline}
 import std.bytes.{Bytes}
+import std.fmt.{fmt_i64}
 import std.http
 import std.io.{BufReader, Writer, MemoryReader, IoErr, io_copy, io_copy_n, write_buffer}
 import std.mem.{ByteSize, ArenaMgr}
@@ -541,4 +542,76 @@ fn overload_exchange() -> Result[void, HttpErr] {
 @test("100 full-manager admissions close only those peers and leave the listener healthy")
 fn test_overload() {
     assert_msg(overload_exchange().is_ok(), "overload recovery")
+}
+
+fn url_authority_validation() -> Result[void, HttpErr] {
+    let rejected: []String = [
+        "http://user@127.0.0.1:80/path",
+        "http://user:pass@127.0.0.1:8080/path",
+        "http://127.0.0.1:80@evil.test/path",
+        "http://127.0.0.1\\evil.test/path",
+        "http://127.0.0.1[0]/path",
+        "http://127.0.0.1]/path",
+        "http://[::1]extra/path",
+        "http://[::1[2]]/path",
+        "http://127.0.0.1:80:80/path",
+        "http://127.0.0.1:abc/path",
+        "http://127.0.0.1:/path",
+    ]
+    let mut i = 0
+    while i < rejected.len() {
+        assert_msg(match HttpClient.get_url(rejected[i]) {
+            Err(HttpErr.Malformed) => true,
+            _ => false,
+        }, "get_url should reject malformed authority before connecting")
+        assert_msg(match HttpClient.post_url(rejected[i], "text/plain", "x") {
+            Err(HttpErr.Malformed) => true,
+            _ => false,
+        }, "post_url should reject malformed authority before connecting")
+        i += 1
+    }
+    assert(match HttpClient.get_url("http://127.0.0.1:0/path") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    assert(match HttpClient.get_url("http://127.0.0.1:70000/path") {
+        Err(HttpErr.InvalidPort) => true,
+        _ => false,
+    })
+    // Bracketed IPv6 with valid port, path, and query passes authority parsing.
+    assert(match HttpClient.get_url("http://[::1]:1/ok?x=1") {
+        Err(HttpErr.Malformed) => false,
+        Err(HttpErr.InvalidPort) => false,
+        Err(_) => true,
+        Ok(_) => false,
+    })
+
+    let server = HttpServer.bind_loopback()?
+    let port = server.port()
+    let manager = TaskMgr.isolated(1, 2)
+    defer manager.destroy()
+    assert(manager.spawn(move || {
+        let conn = server.accept_conn() catch { assert_msg(false, "accept url test"); return }
+        defer conn.close()
+        conn.set_timeouts(test_timeouts())
+        let Some(move req) = (conn.next_request() catch { assert_msg(false, "read url request"); return }) else {
+            assert(false)
+            return
+        }
+        assert_eq(req.path, "/items")
+        assert_eq(req.query, "a=1&b=2")
+        let mut resp = HttpResponse.ok("url-ok")
+        assert(conn.respond(mut resp, false).is_ok())
+    }).is_ok())
+    let url = "http://127.0.0.1:" + fmt_i64(builtin.to[i64](port)) + "/items?a=1&b=2"
+    let response = HttpClient.get_url(url)?
+    assert_eq(response.status, 200)
+    assert_eq(response.body_text()?, "url-ok")
+    assert(manager.join(Deadline.at_ns(monotonic_now_ns() + TEST_TIMEOUT)))
+    return Ok(void)
+}
+
+@test("HTTP client URL parser rejects userinfo and illegal host delimiters before connecting")
+fn test_url_authority_validation() {
+    assert_msg(url_authority_validation().is_ok(), "url authority validation")
 }
