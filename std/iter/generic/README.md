@@ -35,7 +35,12 @@ state again. Owned inputs drop automatically.
 
 - `from_slice[T](values: []T) -> SliceIter[T]` borrows without allocation.
 - `from_values[T](values: []T)` mirrors the legacy spelling.
-- `from_vec[T](move values: Vec[T]) -> VecIntoIter[T]` consumes the vector and drains it in reverse in O(n) time and space.
+- `from_vec[T](move values: Vec[T]) -> VecIntoIter[T]` moves the vector, reverses
+  its elements in place in O(n) time and O(1) auxiliary space (zero new backing
+  allocations), and drains from the back with `pop()` to yield source order. The
+  returned `VecIntoIter[T]` retains the original `Vec` backing storage, capacity
+  (including excess capacity), and allocation domain, so any custom memory
+  manager backing the input `Vec` must remain valid until the iterator is dropped.
 - `range(start, end) -> RangeIter` yields an ascending half-open `i64` range.
 - `std.iter.IntRange` also implements Iterator. Its cursor is inline. Use
   `source.take(n)` and `source.skip(n)` for the fallible IntIter adapters

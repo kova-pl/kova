@@ -1,0 +1,310 @@
+//! Verifies that `from_vec` reuses the moved `Vec` backing storage in place
+//! without allocating a second buffer across edge cases, nested owning values,
+//! Drop counts, and custom memory managers.
+package dwu.w1_004
+
+import std.collections.{Vec}
+import std.mem.{ByteSize, MemManager, PoolMgr, QuotaArenaMgr}
+import std.sync.{LockSlot}
+import std.iter.generic
+
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_oom_arm(fail_after_allocs: i64) -> void
+extern "C" fn keel_rt_audit_oom_disarm() -> void
+extern "C" fn keel_rt_audit_oom_hits() -> i64
+
+@unique
+struct Tracked {
+    id: i64,
+    drops: LockSlot[i64],
+}
+
+impl Drop for Tracked {
+    fn drop(move self) -> void {
+        self.drops.set(self.drops.get() + 1)
+    }
+}
+
+fn test_empty_and_single() {
+    let empty = Vec[i64].new()
+    let allocs_empty = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut empty_iter = from_vec[i64](move empty)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs_empty)
+    assert(empty_iter.next().is_none())
+    assert(empty_iter.next().is_none())
+
+    let mut single = Vec[i64].with_capacity(1)
+    single.push(42)
+    let allocs_single = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut single_iter = VecIntoIter[i64].new(move single)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs_single)
+    assert_eq(single_iter.next() ?? 0, 42)
+    assert(single_iter.next().is_none())
+    assert(single_iter.next().is_none())
+}
+
+fn test_excess_capacity() {
+    let mut values = Vec[i64].with_capacity(64)
+    values.push(10)
+    values.push(20)
+    values.push(30)
+    values.push(40)
+    assert_eq(values.len(), 4)
+    assert_eq(values.capacity(), 64)
+
+    let allocs_before = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut iter = from_vec[i64](move values)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs_before)
+
+    assert_eq(iter.next() ?? 0, 10)
+    assert_eq(iter.next() ?? 0, 20)
+    assert_eq(iter.next() ?? 0, 30)
+    assert_eq(iter.next() ?? 0, 40)
+    assert(iter.next().is_none())
+}
+
+fn test_large_vec() {
+    let total = 512
+    let mut values = Vec[i64].with_capacity(total)
+    let mut i = 0
+    while i < total {
+        values.push(i * 3 + 1)
+        i += 1
+    }
+
+    let allocs_before = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut iter = from_vec[i64](move values)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs_before)
+
+    let mut expected = 0
+    while expected < total {
+        assert_eq(iter.next() ?? -1, expected * 3 + 1)
+        expected += 1
+    }
+    assert(iter.next().is_none())
+}
+
+fn build_nested_vec() -> Vec[Vec[i64]] {
+    let mut outer = Vec[Vec[i64]].with_capacity(8)
+
+    let mut first = Vec[i64].with_capacity(2)
+    first.push(1)
+    outer.push(move first)
+
+    let mut second = Vec[i64].with_capacity(4)
+    second.push(2)
+    second.push(3)
+    outer.push(move second)
+
+    let mut third = Vec[i64].with_capacity(4)
+    third.push(4)
+    third.push(5)
+    third.push(6)
+    outer.push(move third)
+
+    let fourth = Vec[i64].new()
+    outer.push(move fourth)
+
+    return outer
+}
+
+fn test_nested_owning_vec_full() {
+    let outer = build_nested_vec()
+    let allocs_before = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut iter = from_vec[Vec[i64]](move outer)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs_before)
+
+    let mut seen = 0
+    while let Some(move inner) = iter.next() {
+        if seen == 0 {
+            assert_eq(inner.len(), 1)
+            assert_eq(inner.index_get(0), 1)
+        } else if seen == 1 {
+            assert_eq(inner.len(), 2)
+            assert_eq(inner.index_get(0), 2)
+            assert_eq(inner.index_get(1), 3)
+        } else if seen == 2 {
+            assert_eq(inner.len(), 3)
+            assert_eq(inner.index_get(0), 4)
+            assert_eq(inner.index_get(1), 5)
+            assert_eq(inner.index_get(2), 6)
+        } else {
+            assert_eq(inner.len(), 0)
+        }
+        seen += 1
+    }
+    assert_eq(seen, 4)
+}
+
+fn test_nested_owning_vec_early_drop() {
+    let outer = build_nested_vec()
+    let allocs_before = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut iter = from_vec[Vec[i64]](move outer)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs_before)
+
+    let mut seen = 0
+    while let Some(move first) = iter.next() {
+        assert_eq(first.len(), 1)
+        assert_eq(first.index_get(0), 1)
+        seen += 1
+        break
+    }
+    assert_eq(seen, 1)
+    // Remaining three inner Vecs are dropped when `iter` exits scope.
+}
+
+fn drain_tracked(drops: LockSlot[i64], stop_after: i64) {
+    let mut items = Vec[Tracked].with_capacity(8)
+    let mut i = 0
+    while i < 5 {
+        items.push(Tracked { id: i, drops: drops })
+        i += 1
+    }
+
+    let allocs_before = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut iter = from_vec[Tracked](move items)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs_before)
+    assert_eq(drops.get(), 0)
+
+    let mut seen = 0
+    if stop_after > 0 {
+        while let Some(move item) = iter.next() {
+            assert_eq(item.id, seen)
+            seen += 1
+            if seen == stop_after { break }
+        }
+    }
+    assert_eq(seen, stop_after)
+    assert_eq(drops.get(), seen)
+}
+
+@io
+fn test_drop_counts() {
+    let drops = LockSlot[i64].new(0)
+    defer drops.destroy()
+
+    drain_tracked(drops, 5)
+    assert_eq(drops.get(), 5)
+
+    drops.set(0)
+    drain_tracked(drops, 2)
+    assert_eq(drops.get(), 5)
+
+    drops.set(0)
+    drain_tracked(drops, 0)
+    assert_eq(drops.get(), 5)
+}
+
+fn exercise_pool_manager(pool: PoolMgr, stop_after: i64) {
+    let mut values = Vec[i64].with_capacity_in(16, pool)
+    values.push(100)
+    values.push(200)
+    values.push(300)
+    values.push(400)
+    values.push(500)
+    values.push(600)
+    // Header slot + backing buffer slot occupy both slots in the 2-slot pool.
+    assert_eq(pool.live_slots(), 2)
+
+    let allocs_before = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut iter = from_vec[i64](move values)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs_before)
+    assert_eq(pool.live_slots(), 2)
+
+    let mut seen = 0
+    while seen < stop_after {
+        assert_eq(iter.next() ?? 0, (seen + 1) * 100)
+        assert_eq(pool.live_slots(), 2)
+        seen += 1
+    }
+    if stop_after == 6 {
+        assert(iter.next().is_none())
+        assert_eq(pool.live_slots(), 2)
+    }
+}
+
+fn exercise_quota_manager(quota: QuotaArenaMgr) {
+    let mut values = Vec[i64].with_capacity_in(16, quota)
+    values.push(11)
+    values.push(22)
+    values.push(33)
+    values.push(44)
+    values.push(55)
+    let used_before = quota.used_bytes()
+    assert(used_before > 0)
+
+    let allocs_before = unsafe { keel_rt_audit_alloc_total() }
+    unsafe { keel_rt_audit_oom_arm(0) }
+    let mut iter = from_vec[i64](move values)
+    unsafe { keel_rt_audit_oom_disarm() }
+    assert_eq(unsafe { keel_rt_audit_oom_hits() }, 0)
+    assert_eq(unsafe { keel_rt_audit_alloc_total() }, allocs_before)
+    assert_eq(quota.used_bytes(), used_before)
+    assert_eq(quota.quota_exceeded_count(), 0)
+
+    assert_eq(iter.next() ?? 0, 11)
+    assert_eq(iter.next() ?? 0, 22)
+    assert_eq(iter.next() ?? 0, 33)
+    assert_eq(iter.next() ?? 0, 44)
+    assert_eq(iter.next() ?? 0, 55)
+    assert(iter.next().is_none())
+    assert_eq(quota.used_bytes(), used_before)
+    assert_eq(quota.quota_exceeded_count(), 0)
+}
+
+fn test_custom_managers() {
+    let pool = PoolMgr.new(256, 2)
+    defer pool.destroy()
+    exercise_pool_manager(pool, 6)
+    assert_eq(pool.live_slots(), 0)
+    exercise_pool_manager(pool, 2)
+    assert_eq(pool.live_slots(), 0)
+
+    let quota = QuotaArenaMgr.new(ByteSize.b(1024))
+    defer quota.destroy()
+    exercise_quota_manager(quota)
+}
+
+@io
+fn exercise() {
+    test_empty_and_single()
+    test_excess_capacity()
+    test_large_vec()
+    test_nested_owning_vec_full()
+    test_nested_owning_vec_early_drop()
+    test_drop_counts()
+    test_custom_managers()
+}
+
+@io
+pub fn main() -> i64 {
+    let before = unsafe { keel_rt_audit_live_handles() }
+    exercise()
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, before)
+    return 0
+}
