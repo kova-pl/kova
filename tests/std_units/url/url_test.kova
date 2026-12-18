@@ -221,3 +221,129 @@ fn test_parse_rejects_raw_controls_and_malformed_percent_escapes_in_url_componen
     check_parse_error("http://example.test/?q=%1", UrlErr.InvalidPercentEncoding)
     check_parse_error("http://example.test/#%XZ", UrlErr.InvalidPercentEncoding)
 }
+
+@test("IPv6 boundaries accept all-zeros, trailing compression, and embedded IPv4 within group limits")
+fn test_ipv6_boundaries_accept_valid_literals_and_format_consistently() {
+    let all_zeros = Url.parse("http://[::]/") catch {
+        assert_msg(false, "could not parse all-zeros IPv6")
+        return
+    }
+    assert_eq(all_zeros.host, "::")
+    assert_eq(all_zeros.authority(), "[::]")
+    assert_eq(all_zeros.to_string(), "http://[::]/")
+
+    let trailing_short = Url.parse("https://[2001:db8::]:8443/v1") catch {
+        assert_msg(false, "could not parse trailing compressed IPv6")
+        return
+    }
+    assert_eq(trailing_short.host, "2001:db8::")
+    assert_eq(trailing_short.port, Some(8443))
+    assert_eq(trailing_short.authority(), "[2001:db8::]:8443")
+    assert_eq(trailing_short.to_string(), "https://[2001:db8::]:8443/v1")
+
+    let trailing_seven = Url.parse("http://[1:2:3:4:5:6:7::]/") catch {
+        assert_msg(false, "could not parse seven-group trailing compressed IPv6")
+        return
+    }
+    assert_eq(trailing_seven.host, "1:2:3:4:5:6:7::")
+    assert_eq(trailing_seven.authority(), "[1:2:3:4:5:6:7::]")
+    assert_eq(trailing_seven.to_string(), "http://[1:2:3:4:5:6:7::]/")
+
+    let leading_seven = Url.parse("http://[::1:2:3:4:5:6:7]/") catch {
+        assert_msg(false, "could not parse seven-group leading compressed IPv6")
+        return
+    }
+    assert_eq(leading_seven.host, "::1:2:3:4:5:6:7")
+    assert_eq(leading_seven.to_string(), "http://[::1:2:3:4:5:6:7]/")
+
+    let full_embedded = Url.parse("http://[1:2:3:4:5:6:192.0.2.1]/") catch {
+        assert_msg(false, "could not parse uncompressed IPv6 with embedded IPv4")
+        return
+    }
+    assert_eq(full_embedded.host, "1:2:3:4:5:6:192.0.2.1")
+    assert_eq(full_embedded.authority(), "[1:2:3:4:5:6:192.0.2.1]")
+
+    let compressed_embedded = Url.parse("http://[1:2:3:4:5::192.0.2.1]/") catch {
+        assert_msg(false, "could not parse compressed IPv6 with embedded IPv4")
+        return
+    }
+    assert_eq(compressed_embedded.host, "1:2:3:4:5::192.0.2.1")
+    assert_eq(compressed_embedded.authority(), "[1:2:3:4:5::192.0.2.1]")
+}
+
+@test("parse rejects compressed and embedded IPv6 literals exceeding group limits")
+fn test_parse_rejects_overfull_ipv6_literals() {
+    check_parse_error("http://[1:2:3:4:5:6:7:8::]/", UrlErr.InvalidHost)
+    check_parse_error("http://[1:2:3:4:5:6:7:8:9::]/", UrlErr.InvalidHost)
+    check_parse_error("http://[::1:2:3:4:5:6:7:8]/", UrlErr.InvalidHost)
+    check_parse_error("http://[1:2:3:4::5:6:7:8]/", UrlErr.InvalidHost)
+    check_parse_error("http://[1:2:3:4:5:6::192.0.2.1]/", UrlErr.InvalidHost)
+    check_parse_error("http://[1:2:3:4:5:6:7:192.0.2.1]/", UrlErr.InvalidHost)
+    check_parse_error("http://[:::]/", UrlErr.InvalidHost)
+    check_parse_error("http://[1:::]/", UrlErr.InvalidHost)
+    check_parse_error("http://[2001:db8:]/", UrlErr.InvalidHost)
+}
+
+@test("authority validation accepts valid userinfo and reg-name encodings without extra decoding")
+fn test_authority_validation_accepts_valid_userinfo_and_reg_name() {
+    let rich = Url.parse("https://u!$&'()*+,;=~%40:p:a%3Ass@sub_domain.ex-ample!$&'()*+,;=~%2D.test:8443/a[b]\\c?x=[1]|2#frag<3>") catch {
+        assert_msg(false, "could not parse URL with valid userinfo, reg-name, and non-authority punctuation")
+        return
+    }
+    assert_eq(rich.username, "u!$&'()*+,;=~%40")
+    assert_eq(rich.password, Some("p:a%3Ass"))
+    assert_eq(rich.host, "sub_domain.ex-ample!$&'()*+,;=~%2D.test")
+    assert_eq(rich.port, Some(8443))
+    assert_eq(rich.path, "/a[b]\\c")
+    assert_eq(rich.raw_query, "x=[1]|2")
+    assert_eq(rich.fragment, Some("frag<3>"))
+    let formatted = rich.to_string()
+    assert_eq(
+        formatted,
+        "https://u!$&'()*+,;=~%40:p:a%3Ass@sub_domain.ex-ample!$&'()*+,;=~%2D.test:8443/a[b]\\c?x=[1]|2#frag<3>",
+    )
+    let reparsed = Url.parse(formatted) catch {
+        assert_msg(false, "could not reparse formatted URL with rich authority")
+        return
+    }
+    assert_eq(reparsed.to_string(), formatted)
+
+    let empty_userinfo = Url.parse("http://@example.test/") catch {
+        assert_msg(false, "could not parse empty userinfo before @")
+        return
+    }
+    assert_eq(empty_userinfo.username, "")
+    assert(empty_userinfo.password == None)
+    assert_eq(empty_userinfo.host, "example.test")
+
+    let pct_host = Url.parse("https://m%C3%BCnchen.test/") catch {
+        assert_msg(false, "could not parse percent-encoded host")
+        return
+    }
+    assert_eq(pct_host.host, "m%C3%BCnchen.test")
+    assert_eq(pct_host.to_string(), "https://m%C3%BCnchen.test/")
+
+    let punycode = Url.parse("https://xn--mnchen-3ya.test/") catch {
+        assert_msg(false, "could not parse Punycode host")
+        return
+    }
+    assert_eq(punycode.host, "xn--mnchen-3ya.test")
+}
+
+@test("parse rejects invalid userinfo, duplicate bare @, and invalid or raw non-ASCII reg-name")
+fn test_parse_rejects_invalid_userinfo_and_reg_name() {
+    check_parse_error("http://alice@bob@example.test/", UrlErr.InvalidHost)
+    check_parse_error("http://alice:pass@evil@example.test/", UrlErr.InvalidHost)
+    check_parse_error("http://al[ice@example.test/", UrlErr.InvalidHost)
+    check_parse_error("http://alice\\bob@example.test/", UrlErr.InvalidHost)
+    check_parse_error("http://al<ice>@example.test/", UrlErr.InvalidHost)
+    check_parse_error("http://üser@example.test/", UrlErr.InvalidHost)
+    check_parse_error("http://ex[ample.test/", UrlErr.InvalidHost)
+    check_parse_error("http://ex]ample.test/", UrlErr.InvalidHost)
+    check_parse_error("http://ex\\ample.test/", UrlErr.InvalidHost)
+    check_parse_error("http://ex<ample>.test/", UrlErr.InvalidHost)
+    check_parse_error("http://ex^ample.test/", UrlErr.InvalidHost)
+    check_parse_error("http://ex{ample}.test/", UrlErr.InvalidHost)
+    check_parse_error("http://ex|ample.test/", UrlErr.InvalidHost)
+    check_parse_error("http://münchen.test/", UrlErr.InvalidHost)
+}
