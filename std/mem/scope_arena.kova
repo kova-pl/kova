@@ -62,6 +62,7 @@ struct ScopeArenaState {
     reserved: i64,
     limit: i64,
     chunks: i64,
+    ambient_handle: i64,
     drops: i64,
     ledger: i64,
     reset_count: u64,
@@ -282,6 +283,8 @@ fn scope_state_reset(st: *mut ScopeArenaState) -> void {
 }
 
 fn scope_arena_bind_handle(state: *mut ScopeArenaState) -> i64 {
+    let cached = unsafe { (*state).ambient_handle }
+    if cached != 0 { return cached }
     let alloc_cb: extern "C" fn(i64, i64, i64) -> i64 = |st, size, align| {
         let req = if size > 0 { size } else { 1 }
         let alignment = if align > 0 { align } else { 1 }
@@ -293,6 +296,7 @@ fn scope_arena_bind_handle(state: *mut ScopeArenaState) -> i64 {
     }
     let handle = unsafe { keel_scope_arena_mem_handle_create(builtin.lossy_to[i64](builtin.addr(state)), alloc_cb, destroy_cb, used_cb) }
     assert_msg(handle != 0, "ScopeArena: failed to bind ambient memory handle")
+    unsafe { (*state).ambient_handle = handle }
     return handle
 }
 
@@ -327,7 +331,7 @@ fn scope_arena_init(name: String, initial: ByteSize, budget: ByteSize, ledger: i
         first: head, activated: size, policy: policy, history: [0; 8], hist_idx: 0, upstream: 1,
         head: head, capacity: size, initial: size, reserved: size,
         cur_ptr: start, end_ptr: start + size, chunk_start: start, completed_used: 0,
-        limit: limit, peak: 0, chunks: 1, drops: 0, ledger: ledger,
+        limit: limit, peak: 0, chunks: 1, ambient_handle: 0, drops: 0, ledger: ledger,
         reset_count: 0, alloc_count: 0, reported_allocs: 0,
     }) }
     return Ok(ScopeArena { name: name, state: scope_state(state) })
@@ -385,18 +389,16 @@ impl ScopeArena {
             return f()
         }
         let handle = scope_arena_bind_handle(arena.state)
-        defer { unsafe { keel_scope_arena_mem_handle_destroy(handle) } }
         let mgr = __arena_from_handle(handle)
         return with (mem: mgr) { f() }
     }
 
     /// Bind `self` as the active `mem` manager, run `f()`, and automatically
-    /// call `self.reset()` on exit (O(1) pointer rewind, zero syscalls per step).
+    /// call `self.reset()` on exit. The arena owns its dispatch slot until drop.
     pub fn step[R](mut self, f: fn() -> R) -> R {
         let state = self.state
         defer scope_state_reset(state)
         let handle = scope_arena_bind_handle(state)
-        defer { unsafe { keel_scope_arena_mem_handle_destroy(handle) } }
         let mgr = __arena_from_handle(handle)
         return with (mem: mgr) { f() }
     }
@@ -489,6 +491,9 @@ impl Drop for ScopeArena {
                 audit_record_arena_allocs(st.alloc_count - st.reported_allocs)
             }
             audit_check_arena_bloat(self.name, builtin.lossy_to[u64](scope_peak(self.state)), st.reset_count, st.alloc_count)
+        }
+        if st.ambient_handle != 0 {
+            unsafe { keel_scope_arena_mem_handle_destroy(st.ambient_handle) }
         }
         scope_run_drops(st.drops)
         let _ = scope_trim(st.first, st.initial, st.initial, st.ledger)

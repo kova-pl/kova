@@ -1,6 +1,6 @@
 package test_m32_arena
 
-import std.mem.{ByteSize, RetainPolicy}
+import std.mem.{ByteSize, RetainPolicy, __arena_handle, __current_arena}
 import std.mem.scope_arena.{ArenaErr, ScopeArena}
 import std.mem.ledger.{MemLedger, LedgerErr}
 
@@ -97,7 +97,39 @@ fn boundary() -> Result[void, ArenaErr] {
     return Ok(void)
 }
 
+extern "C" fn keel_custom_mem_mgr_live_count() -> i64
+
+fn current_handle() -> i64 { return __arena_handle(__current_arena()) }
+
+fn steps() -> Result[void, ArenaErr] {
+    let baseline = unsafe { keel_custom_mem_mgr_live_count() }
+    let original = current_handle()
+    {
+        let mut outer = ScopeArena.named(65536, "outer")?
+        assert_eq(unsafe { keel_custom_mem_mgr_live_count() }, baseline)
+        let first = outer.step(|| -> i64 { return current_handle() })
+        assert(first != original)
+        for _ in 0..32 {
+            let again = outer.step(|| -> i64 {
+                let before = current_handle()
+                let mut inner = ScopeArena.named(65536, "inner") catch { assert(false); return 0 }
+                let nested = inner.step(|| -> i64 { return current_handle() })
+                assert(nested != before)
+                assert_eq(inner.step(|| -> i64 { return current_handle() }), nested)
+                assert_eq(unsafe { keel_custom_mem_mgr_live_count() }, baseline + 2)
+                return current_handle()
+            })
+            assert_eq(again, first)
+            assert_eq(current_handle(), original)
+            assert_eq(unsafe { keel_custom_mem_mgr_live_count() }, baseline + 1)
+        }
+    }
+    assert_eq(unsafe { keel_custom_mem_mgr_live_count() }, baseline)
+    return Ok(void)
+}
+
 fn main() -> i64 {
+    assert(steps().is_ok())
     assert(boundary().is_ok())
     assert(workload().is_ok())
     assert(policy_check(RetainPolicy.FirstChunkOnly, 8, 8).is_ok())
