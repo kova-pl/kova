@@ -44,6 +44,12 @@ pub type ScopeStr = ScopeSlice[u8]
 @repr(.c)
 struct ScopeArenaState {
     generation: u64,
+    cur_ptr: i64,
+    end_ptr: i64,
+    chunk_start: i64,
+    completed_used: i64,
+    peak: i64,
+    alloc_count: u64,
     first: i64,
     head: i64,
     activated: i64,
@@ -52,34 +58,31 @@ struct ScopeArenaState {
     hist_idx: i64,
     upstream: u64,
     capacity: i64,
-    cursor: i64,
     initial: i64,
     reserved: i64,
     limit: i64,
-    used: i64,
-    peak: i64,
     chunks: i64,
     drops: i64,
     ledger: i64,
     reset_count: u64,
-    alloc_count: u64,
     reported_allocs: u64,
 }
 
-@no_suspend
-fn scope_load(state: i64) -> ScopeArenaState {
-    return unsafe { ptr_load[ScopeArenaState](state, 0) }
+@inline(always)
+fn scope_used(st: *mut ScopeArenaState) -> i64 {
+    return unsafe { (*st).completed_used + ((*st).cur_ptr - (*st).chunk_start) }
 }
 
-@no_suspend
-fn scope_store(state: i64, value: ScopeArenaState) -> void {
-    unsafe { ptr_store[ScopeArenaState](state, 0, value) }
+fn scope_peak(st: *mut ScopeArenaState) -> i64 {
+    let used = scope_used(st)
+    let peak = unsafe { (*st).peak }
+    return if used > peak { used } else { peak }
 }
 
 @unique
 pub struct ScopeArena {
     pub name: String,
-    state: i64,
+    state: *mut ScopeArenaState,
 }
 
 extern "C" fn keel_scope_arena_mem_handle_create(
@@ -170,22 +173,23 @@ fn scope_align(address: i64, alignment: i64) -> i64 {
 // Specialize in the caller's codegen unit so LLVM sees the constant layout.
 // Drop records and ambient allocations can require stricter alignment than T.
 @inline(always)
-fn scope_state_bump[T](state: i64, bytes: i64, min_alignment: i64) -> Result[i64, ArenaErr] {
-    let alignment = if alignof[T]() > min_alignment { alignof[T]() } else { min_alignment }
-    let st = unsafe { ptr.from_addr[*mut ScopeArenaState](builtin.lossy_to[usize](state)) }
+fn scope_state_bump[T](st: *mut ScopeArenaState, bytes: i64, min_alignment: i64) -> Result[i64, ArenaErr] {
     unsafe {
-        let cursor = (*st).cursor
-        let base = (*st).head + SCOPE_CHUNK_HDR + cursor
-        let address = (base + alignment - 1) & (0 - alignment)
-        let pad = address - base
-        if bytes > (*st).capacity - cursor - pad {
-            return scope_state_bump_slow(state, bytes, alignment)
+        let cur = (*st).cur_ptr
+        let rem = (*st).end_ptr - cur
+        if alignof[T]() == 1 && min_alignment <= 1 {
+            if bytes > rem { return scope_state_bump_slow(st, bytes, 1) }
+            (*st).cur_ptr = cur + bytes
+            (*st).alloc_count += 1
+            return Ok(cur)
         }
-        let consumed = pad + bytes
-        let used = (*st).used + consumed
-        (*st).cursor = cursor + consumed
-        (*st).used = used
-        if used > (*st).peak { (*st).peak = used }
+        let alignment = if alignof[T]() > min_alignment { alignof[T]() } else { min_alignment }
+        let address = (cur + alignment - 1) & (0 - alignment)
+        let pad = address - cur
+        if pad > rem || bytes > rem - pad {
+            return scope_state_bump_slow(st, bytes, alignment)
+        }
+        (*st).cur_ptr = address + bytes
         (*st).alloc_count += 1
         return Ok(address)
     }
@@ -193,100 +197,101 @@ fn scope_state_bump[T](state: i64, bytes: i64, min_alignment: i64) -> Result[i64
 
 @cold
 @inline(never)
-fn scope_state_bump_slow(state: i64, bytes: i64, alignment: i64) -> Result[i64, ArenaErr] {
-    let mut st = scope_load(state)
-    let remaining = st.limit - st.activated
-    if bytes > remaining { return Err(ArenaErr.BudgetExceeded) }
-    let mut next = unsafe { ptr_load[i64](st.head, 0) }
-    let mut size: i64 = 0
-    let mut pad: i64 = 0
-    if next != 0 {
-        size = unsafe { ptr_load[i64](next, 1) } - SCOPE_CHUNK_HDR
-        pad = scope_align(next + SCOPE_CHUNK_HDR, alignment) - (next + SCOPE_CHUNK_HDR)
-    }
-    if next == 0 || bytes > size - pad {
-        size = remaining
-        if st.capacity <= remaining / 2 { size = st.capacity * 2 }
-        if size < bytes || size - bytes < alignment - 1 {
-            size = if remaining - bytes < alignment - 1 { remaining } else { bytes + alignment - 1 }
+fn scope_state_bump_slow(st: *mut ScopeArenaState, bytes: i64, alignment: i64) -> Result[i64, ArenaErr] {
+    unsafe {
+        let remaining = (*st).limit - (*st).activated
+        if bytes > remaining { return Err(ArenaErr.BudgetExceeded) }
+        let mut next = ptr_load[i64]((*st).head, 0)
+        let mut size: i64 = 0
+        let mut pad: i64 = 0
+        if next != 0 {
+            size = ptr_load[i64](next, 1) - SCOPE_CHUNK_HDR
+            pad = scope_align(next + SCOPE_CHUNK_HDR, alignment) - (next + SCOPE_CHUNK_HDR)
         }
-        // A differently shaped request must still have the full unused budget.
-        if next != 0 && (size > st.limit - st.reserved || st.ledger != 0) {
-            next = 0
-            st.reserved = scope_trim(st.head, st.activated, st.activated, st.ledger)
-            scope_store(state, st)
-        }
-        let idle = next
-        let alloc_bytes = size + SCOPE_CHUNK_HDR
-        next = match __try_alloc_ledger_sized(st.ledger, alloc_bytes) {
-            Ok(addr) => addr,
-            Err(is_budget) => { return Err(if is_budget { ArenaErr.BudgetExceeded } else { ArenaErr.OutOfMemory }) },
-        }
-        pad = scope_align(next + SCOPE_CHUNK_HDR, alignment) - (next + SCOPE_CHUNK_HDR)
-        if bytes > size - pad {
-            __free_ledger_sized(st.ledger, next, alloc_bytes)
-            return Err(ArenaErr.BudgetExceeded)
-        }
-        unsafe {
+        if next == 0 || bytes > size - pad {
+            size = remaining
+            if (*st).capacity <= remaining / 2 { size = (*st).capacity * 2 }
+            if size < bytes || size - bytes < alignment - 1 {
+                size = if remaining - bytes < alignment - 1 { remaining } else { bytes + alignment - 1 }
+            }
+            // A differently shaped request must still have the full unused budget.
+            if next != 0 && (size > (*st).limit - (*st).reserved || (*st).ledger != 0) {
+                next = 0
+                (*st).reserved = scope_trim((*st).head, (*st).activated, (*st).activated, (*st).ledger)
+            }
+            let idle = next
+            let alloc_bytes = size + SCOPE_CHUNK_HDR
+            next = match __try_alloc_ledger_sized((*st).ledger, alloc_bytes) {
+                Ok(addr) => addr,
+                Err(is_budget) => { return Err(if is_budget { ArenaErr.BudgetExceeded } else { ArenaErr.OutOfMemory }) },
+            }
+            pad = scope_align(next + SCOPE_CHUNK_HDR, alignment) - (next + SCOPE_CHUNK_HDR)
+            if bytes > size - pad {
+                __free_ledger_sized((*st).ledger, next, alloc_bytes)
+                return Err(ArenaErr.BudgetExceeded)
+            }
             ptr_store[i64](next, 0, idle)
             ptr_store[i64](next, 1, alloc_bytes)
-            ptr_store[i64](st.head, 0, next)
+            ptr_store[i64]((*st).head, 0, next)
+            (*st).upstream += 1
+            (*st).reserved += size
         }
-        st.upstream += 1
-        st.reserved += size
+        let address = next + SCOPE_CHUNK_HDR + pad
+        (*st).activated += size
+        (*st).head = next
+        (*st).capacity = size
+        (*st).completed_used = scope_used(st)
+        if (*st).completed_used > (*st).peak { (*st).peak = (*st).completed_used }
+        (*st).chunk_start = next + SCOPE_CHUNK_HDR
+        (*st).cur_ptr = address + bytes
+        (*st).end_ptr = (*st).chunk_start + size
+        (*st).chunks += 1
+        (*st).alloc_count += 1
+        return Ok(address)
     }
-    let address = next + SCOPE_CHUNK_HDR + pad
-    st.activated += size
-    st.head = next
-    st.capacity = size
-    st.cursor = pad + bytes
-    st.chunks += 1
-    st.used += pad + bytes
-    if st.used > st.peak { st.peak = st.used }
-    st.alloc_count += 1
-    scope_store(state, st)
-    return Ok(address)
 }
 
-fn scope_state_reset(state: i64) -> void {
-    let live = scope_state(state)
-    unsafe { (*live).generation = keel_resource_next_incarnation() }
-    scope_run_drops(unsafe { (*live).drops })
-    let target = scope_target(live)
-    let mut st = scope_load(state)
-    if target < st.reserved {
-        st.reserved = scope_trim(st.first, st.initial, target, st.ledger)
-    }
-    st.head = st.first
-    st.capacity = st.initial
-    st.activated = st.initial
-    st.cursor = 0
-    st.used = 0
-    st.chunks = 1
-    st.drops = 0
-    st.reset_count += 1
-    if audit_arena_tracking_active() {
-        if st.peak > 0 { audit_record_arena_peak(builtin.lossy_to[u64](st.peak)) }
-        audit_record_arena_reset()
-        if st.alloc_count > st.reported_allocs {
-            audit_record_arena_allocs(st.alloc_count - st.reported_allocs)
-            st.reported_allocs = st.alloc_count
+fn scope_state_reset(st: *mut ScopeArenaState) -> void {
+    unsafe {
+        (*st).generation = keel_resource_next_incarnation()
+        scope_run_drops((*st).drops)
+        (*st).peak = scope_peak(st)
+        let target = scope_target(st)
+        if target < (*st).reserved {
+            (*st).reserved = scope_trim((*st).first, (*st).initial, target, (*st).ledger)
+        }
+        (*st).head = (*st).first
+        (*st).capacity = (*st).initial
+        (*st).activated = (*st).initial
+        (*st).chunk_start = (*st).first + SCOPE_CHUNK_HDR
+        (*st).cur_ptr = (*st).chunk_start
+        (*st).end_ptr = (*st).chunk_start + (*st).initial
+        (*st).completed_used = 0
+        (*st).chunks = 1
+        (*st).drops = 0
+        (*st).reset_count += 1
+        if audit_arena_tracking_active() {
+            if (*st).peak > 0 { audit_record_arena_peak(builtin.lossy_to[u64]((*st).peak)) }
+            audit_record_arena_reset()
+            if (*st).alloc_count > (*st).reported_allocs {
+                audit_record_arena_allocs((*st).alloc_count - (*st).reported_allocs)
+                (*st).reported_allocs = (*st).alloc_count
+            }
         }
     }
-    scope_store(state, st)
 }
 
-fn scope_arena_bind_handle(state: i64) -> i64 {
+fn scope_arena_bind_handle(state: *mut ScopeArenaState) -> i64 {
     let alloc_cb: extern "C" fn(i64, i64, i64) -> i64 = |st, size, align| {
         let req = if size > 0 { size } else { 1 }
         let alignment = if align > 0 { align } else { 1 }
-        return scope_state_bump[u8](st, req, alignment) catch { return 0 }
+        return scope_state_bump[u8](scope_state(st), req, alignment) catch { return 0 }
     }
     let destroy_cb: extern "C" fn(i64) -> void = |_st| {}
     let used_cb: extern "C" fn(i64) -> i64 = |st| {
-        return unsafe { (*scope_state(st)).used }
+        return scope_used(scope_state(st))
     }
-    let handle = unsafe { keel_scope_arena_mem_handle_create(state, alloc_cb, destroy_cb, used_cb) }
+    let handle = unsafe { keel_scope_arena_mem_handle_create(builtin.lossy_to[i64](builtin.addr(state)), alloc_cb, destroy_cb, used_cb) }
     assert_msg(handle != 0, "ScopeArena: failed to bind ambient memory handle")
     return handle
 }
@@ -316,14 +321,16 @@ fn scope_arena_init(name: String, initial: ByteSize, budget: ByteSize, ledger: i
         __ledger_raw_release(ledger)
         return Err(ArenaErr.OutOfMemory)
     }
-    scope_store(state, ScopeArenaState {
+    let start = head + SCOPE_CHUNK_HDR
+    unsafe { ptr_store[ScopeArenaState](state, 0, ScopeArenaState {
         generation: unsafe { keel_resource_next_incarnation() },
         first: head, activated: size, policy: policy, history: [0; 8], hist_idx: 0, upstream: 1,
-        head: head, capacity: size, cursor: 0, initial: size, reserved: size,
-        limit: limit, used: 0, peak: 0, chunks: 1, drops: 0, ledger: ledger,
+        head: head, capacity: size, initial: size, reserved: size,
+        cur_ptr: start, end_ptr: start + size, chunk_start: start, completed_used: 0,
+        limit: limit, peak: 0, chunks: 1, drops: 0, ledger: ledger,
         reset_count: 0, alloc_count: 0, reported_allocs: 0,
-    })
-    return Ok(ScopeArena { name: name, state: state })
+    }) }
+    return Ok(ScopeArena { name: name, state: scope_state(state) })
 }
 
 impl ScopeArena {
@@ -412,7 +419,7 @@ impl ScopeArena {
             },
         }
         let address = node + offset
-        let st = scope_state(self.state)
+        let st = self.state
         let record = ScopeDrop {
             previous: unsafe { (*st).drops }, value: address,
             destroy: |p: i64| -> void {
@@ -434,13 +441,13 @@ impl ScopeArena {
     pub fn alloc_pod[T: BitwiseCopy](mut self, value: T) -> Result[ScopeRef[T], ArenaErr] {
         let address = scope_state_bump[T](self.state, sizeof[T](), 1)?
         unsafe { ptr_store[T](address, 0, value) }
-        return Ok(ScopeRef[T] { address: address, generation: unsafe { ptr_load[u64](self.state, 0) } })
+        return Ok(ScopeRef[T] { address: address, generation: unsafe { (*self.state).generation } })
     }
 
     @inline(always)
     pub fn alloc_slice_copy[T: BitwiseCopy](mut self, src: []T) -> Result[ScopeSlice[T], ArenaErr] {
         let count = builtin.lossy_to[i64](src.len())
-        let st = unsafe { ptr.from_addr[*const ScopeArenaState](builtin.lossy_to[usize](self.state)) }
+        let st = self.state
         let limit = unsafe { (*st).limit }
         if sizeof[T]() > 0 && count > limit / sizeof[T]() { return Err(ArenaErr.BudgetExceeded) }
         let bytes = count * sizeof[T]()
@@ -451,7 +458,7 @@ impl ScopeArena {
                     ptr.from_addr[*const u8](builtin.addr(src.as_ptr())), builtin.lossy_to[usize](bytes))
             }
         }
-        let first = ScopeRef[T] { address: address, generation: unsafe { ptr_load[u64](self.state, 0) } }
+        let first = ScopeRef[T] { address: address, generation: unsafe { (*self.state).generation } }
         return Ok(ScopeSlice[T] { first: first, count: count })
     }
 
@@ -463,57 +470,58 @@ impl ScopeArena {
         scope_state_reset(self.state)
     }
 
-    pub fn bytes_used(self) -> i64 { return unsafe { (*scope_state(self.state)).used } }
-    pub fn peak_bytes(self) -> i64 { return unsafe { (*scope_state(self.state)).peak } }
-    pub fn budget_bytes(self) -> i64 { return unsafe { (*scope_state(self.state)).limit } }
-    pub fn retained_bytes(self) -> i64 { return unsafe { (*scope_state(self.state)).reserved } }
-    pub fn upstream_alloc_count(self) -> u64 { return unsafe { (*scope_state(self.state)).upstream } }
+    pub fn bytes_used(self) -> i64 { return scope_used(self.state) }
+    pub fn peak_bytes(self) -> i64 { return scope_peak(self.state) }
+    pub fn budget_bytes(self) -> i64 { return unsafe { (*self.state).limit } }
+    pub fn retained_bytes(self) -> i64 { return unsafe { (*self.state).reserved } }
+    pub fn upstream_alloc_count(self) -> u64 { return unsafe { (*self.state).upstream } }
     /// Chunks activated in this epoch, excluding the idle tail.
-    pub fn chunk_count(self) -> i64 { return unsafe { (*scope_state(self.state)).chunks } }
-    pub fn reset_count(self) -> u64 { return unsafe { (*scope_state(self.state)).reset_count } }
-    pub fn alloc_count(self) -> u64 { return unsafe { (*scope_state(self.state)).alloc_count } }
+    pub fn chunk_count(self) -> i64 { return unsafe { (*self.state).chunks } }
+    pub fn reset_count(self) -> u64 { return unsafe { (*self.state).reset_count } }
+    pub fn alloc_count(self) -> u64 { return unsafe { (*self.state).alloc_count } }
 }
 
 impl Drop for ScopeArena {
     fn drop(move self) -> void {
-        let st = scope_load(self.state)
+        let st = unsafe { *self.state }
         if audit_arena_tracking_active() {
             if st.alloc_count > st.reported_allocs {
                 audit_record_arena_allocs(st.alloc_count - st.reported_allocs)
             }
-            audit_check_arena_bloat(self.name, builtin.lossy_to[u64](st.peak), st.reset_count, st.alloc_count)
+            audit_check_arena_bloat(self.name, builtin.lossy_to[u64](scope_peak(self.state)), st.reset_count, st.alloc_count)
         }
         scope_run_drops(st.drops)
         let _ = scope_trim(st.first, st.initial, st.initial, st.ledger)
         __free_ledger_sized(st.ledger, st.first, st.initial + SCOPE_CHUNK_HDR)
         __ledger_raw_release(st.ledger)
-        __free_state(self.state)
+        __free_state(builtin.lossy_to[i64](builtin.addr(self.state)))
     }
 }
 
 impl ScopeArena {
     @inline(always)
     pub fn get[T: BitwiseCopy](self, item: ScopeRef[T]) -> Result[T, ArenaErr] {
-        if unsafe { ptr_load[u64](self.state, 0) } != item.generation { return Err(ArenaErr.StaleHandle) }
+        if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
         return Ok(unsafe { ptr_load[T](item.address, 0) })
     }
 
     @inline(always)
     pub fn set[T: BitwiseCopy](mut self, item: ScopeRef[T], value: T) -> Result[void, ArenaErr] {
-        if unsafe { ptr_load[u64](self.state, 0) } != item.generation { return Err(ArenaErr.StaleHandle) }
+        if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
         unsafe { ptr_store[T](item.address, 0, value) }
         return Ok(void)
     }
 
+    @inline(always)
     pub fn read[T, R](self, item: ScopeRef[T], f: fn(T) -> R) -> Result[R, ArenaErr] {
-        if unsafe { ptr_load[u64](self.state, 0) } != item.generation { return Err(ArenaErr.StaleHandle) }
+        if unsafe { (*self.state).generation } != item.generation { return Err(ArenaErr.StaleHandle) }
         let slot = unsafe { ptr.from_addr[*const T](builtin.lossy_to[usize](item.address)) }
         return unsafe { Ok(f(*slot)) }
     }
 
     @inline(always)
     pub fn get_at[T: BitwiseCopy](self, item: ScopeSlice[T], index: i64) -> Result[T, ArenaErr] {
-        if unsafe { ptr_load[u64](self.state, 0) } != item.first.generation { return Err(ArenaErr.StaleHandle) }
+        if unsafe { (*self.state).generation } != item.first.generation { return Err(ArenaErr.StaleHandle) }
         if index < 0 || index >= item.count { return Err(ArenaErr.OutOfBounds) }
         return Ok(unsafe { ptr_load[T](item.first.address, index) })
     }
