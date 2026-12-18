@@ -133,6 +133,7 @@ enum {
     X(X509*, PEM_read_bio_X509, (BIO*, X509**, int (*)(char*, int, int, void*), void*)) \
     X(X509*, PEM_read_bio_X509_AUX, (BIO*, X509**, int (*)(char*, int, int, void*), void*)) \
     X(EVP_PKEY*, PEM_read_bio_PrivateKey, (BIO*, EVP_PKEY**, int (*)(char*, int, int, void*), void*)) \
+    X(X509*, d2i_X509, (X509**, const unsigned char**, long)) \
     X(void, X509_free, (X509*)) \
     X(void, EVP_PKEY_free, (EVP_PKEY*)) \
     X(X509_STORE*, X509_STORE_new, (void)) \
@@ -521,13 +522,28 @@ static bool sansio_finish_ctx(keel_tls_sansio_ctx_t* ctx, int32_t min_version) {
     return true;
 }
 
+extern bool keel_tls_os_roots_load(void* ctx,
+    bool (*paths)(void*, const char*, const char*),
+    bool (*add_der)(void*, const unsigned char*, size_t));
+
+static bool sansio_load_paths(void* ctx, const char* file, const char* dir) {
+    if (!file && !dir) return S_CALL(SSL_CTX_set_default_verify_paths)(ctx) == 1;
+    return S_CALL(SSL_CTX_load_verify_locations)(ctx, file, dir) == 1;
+}
+
+static bool sansio_add_der(void* ctx, const unsigned char* der, size_t len) {
+    if (!der || !len || len > LONG_MAX) return false;
+    const unsigned char* cursor = der;
+    X509* cert = S_CALL(d2i_X509)(NULL, &cursor, (long)len);
+    if (!cert) return false;
+    X509_STORE* store = S_CALL(SSL_CTX_get_cert_store)(ctx);
+    bool added = cursor == der + len && store && S_CALL(X509_STORE_add_cert)(store, cert) == 1;
+    S_CALL(X509_free)(cert);
+    return added;
+}
+
 static bool sansio_load_default_trust(SSL_CTX* ssl_ctx) {
-    bool loaded = S_CALL(SSL_CTX_set_default_verify_paths)(ssl_ctx) == 1;
-#if defined(__APPLE__)
-    if (S_CALL(SSL_CTX_load_verify_locations)(ssl_ctx, "/etc/ssl/cert.pem", NULL) == 1) {
-        loaded = true;
-    }
-#endif
+    bool loaded = keel_tls_os_roots_load(ssl_ctx, sansio_load_paths, sansio_add_der);
     S_CALL(ERR_clear_error)();
     return loaded;
 }
