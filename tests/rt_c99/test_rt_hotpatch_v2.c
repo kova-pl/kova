@@ -113,15 +113,19 @@ static keel_hp_reply_t reserve(size_t bytes, keel_hp_reservation_t *out) {
 }
 static void publish(unsigned tx, bool invalid) {
     keel_hp_reservation_t slot;
-    assert(!reserve(page, &slot).status && slot.base % page == 0);
+    unsigned segments = tx == 1 ? 2 : 1;
+    size_t bytes = segments * page;
+    assert(!reserve(bytes, &slot).status && slot.base % page == 0);
     unsigned count = tx == 1 ? 128 : 1;
-    size_t n = sizeof(keel_hp_batch_t) + sizeof(keel_hp_seg_desc_t) + count * sizeof(keel_hp_pair_t) + page;
+    size_t n = sizeof(keel_hp_batch_t) + segments * sizeof(keel_hp_seg_desc_t) +
+               count * sizeof(keel_hp_pair_t) + bytes;
     keel_hp_batch_t *b = calloc(1, n);
     assert(b);
-    *b = (keel_hp_batch_t){tx, slot.slab_id, 1, count, 0};
+    *b = (keel_hp_batch_t){tx, slot.slab_id, segments, count, 0};
     keel_hp_seg_desc_t *seg = (void *)(b + 1);
     *seg = (keel_hp_seg_desc_t){0, page, KEEL_HP_PROT_RX, 0};
-    keel_hp_pair_t *pairs = (void *)(seg + 1);
+    if (segments == 2) seg[1] = (keel_hp_seg_desc_t){page, page, KEEL_HP_PROT_RO, 0};
+    keel_hp_pair_t *pairs = (void *)(seg + segments);
     for (unsigned i = 0; i < count; i++)
         pairs[i] = (keel_hp_pair_t){4096 - i, 0, slot.base};
 #ifdef __aarch64__
@@ -146,6 +150,12 @@ static void publish(unsigned tx, bool invalid) {
             connect_verified();
             r = rpc(KEEL_HP_OP_COMMIT_BATCH, b, n, NULL, 0);
             assert(!r.status && r.epoch == 1 && patches == 1);
+            pairs[0].entry += 4;
+            assert(rpc(KEEL_HP_OP_COMMIT_BATCH, b, n, NULL, 0).status == KEEL_HP_INVALID);
+            pairs[0].entry -= 4;
+            ((unsigned char *)b)[n - 1] ^= 1;
+            assert(rpc(KEEL_HP_OP_COMMIT_BATCH, b, n, NULL, 0).status == KEEL_HP_INVALID);
+            assert(ctx.epoch == 1 && patches == 1 && cells[4096] == slot.base);
         }
     }
     free(b);

@@ -150,7 +150,10 @@ static keel_hp_slab_t *hp_find_slab(keel_dev_ctx_t *ctx, uint32_t slab_id) {
     return NULL;
 }
 static void hp_destroy_slab(keel_dev_ctx_t *ctx, keel_hp_slab_t *slab) {
-    if (!slab || !slab->active) return;
+    if (!slab) return;
+    free(slab->batch_meta);
+    slab->batch_meta = NULL;
+    if (!slab->active) return;
     if (slab->committed) hp_toggle_eh_frame(slab->eh_frame_addr, slab->eh_frame_size, 0);
     if (slab->base && slab->total_bytes > 0) munmap(slab->base, slab->total_bytes);
     memset(slab, 0, sizeof(*slab));
@@ -566,6 +569,11 @@ static int hp_prepare(void **out, uint32_t *len) {
     return KEEL_HP_OK;
 }
 
+_Static_assert(sizeof(keel_hp_msg_hdr_t) == 12 && sizeof(keel_hp_reply_t) == 16, "KHP2 framing");
+_Static_assert(sizeof(keel_hp_batch_t) == 24 && sizeof(keel_hp_seg_desc_t) == 24 &&
+                   sizeof(keel_hp_pair_t) == 16,
+               "KHP2 commit layout");
+
 static int hp_commit(keel_dev_ctx_t *ctx, const keel_hp_batch_t *b, size_t len, uint64_t *epoch) {
     if (len < sizeof(*b) || !b->transaction || !b->count || b->reserved || !b->segments ||
         b->segments > KEEL_HP_MAX_SEGS)
@@ -573,7 +581,11 @@ static int hp_commit(keel_dev_ctx_t *ctx, const keel_hp_batch_t *b, size_t len, 
     for (size_t i = 0; i < ctx->epoch; i++) {
         const keel_hp_slab_t *old = ctx->slabs + i;
         if (old->transaction == b->transaction) {
-            if (old->slab_id != b->slab_id) return KEEL_HP_INVALID;
+            /* An ACK can be replayed only for the identical request. The
+             * immutable RX/RO mapping already holds the bulk of the bytes. */
+            if (len != old->meta_bytes + old->total_bytes || memcmp(b, old->batch_meta, old->meta_bytes) ||
+                memcmp((const char *)b + old->meta_bytes, old->base, old->total_bytes))
+                return KEEL_HP_INVALID;
             *epoch = old->epoch;
             return KEEL_HP_OK;
         }
@@ -582,7 +594,8 @@ static int hp_commit(keel_dev_ctx_t *ctx, const keel_hp_batch_t *b, size_t len, 
     if (!s || s->committed || s->slab_id != ctx->in_flight_slab_id) return KEEL_HP_INVALID;
     const keel_hp_seg_desc_t *seg = (const void *)(b + 1);
     size_t meta = sizeof(*b) + sizeof(*seg) * b->segments;
-    if (len < meta || b->count > (len - meta) / sizeof(keel_hp_pair_t) ||
+    if (len < meta || len < s->total_bytes || len - s->total_bytes > (1u << 20) ||
+        b->count > (len - meta) / sizeof(keel_hp_pair_t) ||
         len - meta - b->count * sizeof(keel_hp_pair_t) != s->total_bytes)
         return KEEL_HP_INVALID;
     const keel_hp_pair_t *pairs = (const void *)(seg + b->segments);
@@ -619,6 +632,10 @@ static int hp_commit(keel_dev_ctx_t *ctx, const keel_hp_batch_t *b, size_t len, 
         if (rx) hp_flush(p, seg[i].page_bytes);
         if (mprotect(p, seg[i].page_bytes, PROT_READ | (rx ? PROT_EXEC : 0))) return KEEL_HP_UNSUPPORTED;
     }
+    s->meta_bytes = len - s->total_bytes;
+    s->batch_meta = malloc(s->meta_bytes);
+    if (!s->batch_meta) return KEEL_HP_UNSUPPORTED;
+    memcpy(s->batch_meta, b, s->meta_bytes);
     /* No fallible operations after this point. A reader acquiring the new
      * epoch sees every replacement. Individual trampolines load one cell. */
     for (uint32_t i = 0; i < b->count; i++) {

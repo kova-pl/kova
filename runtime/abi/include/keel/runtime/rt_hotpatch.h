@@ -121,6 +121,8 @@ typedef struct keel_hp_direct_slot {
 
 typedef struct keel_hp_slab {
     uint64_t transaction, epoch;
+    void *batch_meta;
+    size_t meta_bytes;
     uint32_t slab_id;
     uint8_t active;
     uint8_t committed;
