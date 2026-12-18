@@ -153,3 +153,49 @@ fn reject_trailing_owned_value() {
         assert_eq(err.message, "trailing data")
     } else { assert(false) }
 }
+
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_alloc_total() -> i64
+
+@test
+fn owned_cleanup() {
+    let bytes = unsafe { keel_rt_audit_live_bytes() }
+    let handles = unsafe { keel_rt_audit_live_handles() }
+    let allocations = unsafe { keel_rt_audit_alloc_total() }
+    let mut i: i64 = 0
+    while i < 20 {
+        partial_failure()
+        reject_trailing_owned_value()
+        decode_compound()
+        optional_sequence()
+        nested_owner()
+        i += 1
+    }
+    assert(unsafe { keel_rt_audit_alloc_total() } > allocations)
+    assert_eq(unsafe { keel_rt_audit_live_bytes() }, bytes)
+    assert_eq(unsafe { keel_rt_audit_live_handles() }, handles)
+}
+
+@test
+fn optional_sequence() {
+    let value = deserialize_value[Option[Vec[i64]], JsonDecoder](JsonDecoder.open("[1,2]")) catch { assert(false); return }
+    let mut enc = JsonEncoder.new()
+    serialize_value[Option[Vec[i64]], JsonEncoder](move value, mut enc) catch { assert(false) }
+    assert_eq(enc.finish(), "[1,2]")
+}
+
+pub struct Envelope {
+    pub payload: Option[Payload],
+    pub id: i64,
+}
+
+@test
+fn nested_owner() {
+    let raw = "{\"payload\":{\"items\":[\"yes\"],\"sample\":{\"key\":1}},\"id\":3}"
+    let value = deserialize_value[Envelope, JsonDecoder](JsonDecoder.open(raw)) catch { assert(false); return }
+    assert_eq(value.id, 3)
+    if let Some(inner) = value.payload {
+        assert_eq(inner.items.len(), 1)
+    } else { assert(false) }
+}
