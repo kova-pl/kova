@@ -28,16 +28,18 @@ import stage1.pir.cbpir_format.{
     CBPIR_IF_SCOPED, CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_AGGREGATE, CBPIR_OP_ARRAY_GET,
     CBPIR_OP_ARRAY_LIT, CBPIR_OP_ARRAY_REPEAT, CBPIR_OP_ARRAY_SUB, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND,
     CBPIR_OP_BIT_NOT, CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH,
-    CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST,
-    CBPIR_OP_COPY, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_EXTRACT,
-    CBPIR_OP_FIELD, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_LE, CBPIR_OP_LET,
-    CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE,
-    CBPIR_OP_NEG, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_PARAM, CBPIR_OP_REM,
-    CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SHL, CBPIR_OP_SHR, CBPIR_OP_SLICE_INDEX,
-    CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB, CBPIR_OP_SUB, CBPIR_OP_UPDATE,
-    CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR,
-    CBPIR_TY_ARRAY, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK,
-    CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirFuncDecl, CbpirInst, CbpirPod,
+    CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CATCH,
+    CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_DIV, CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT,
+    CBPIR_OP_EXTRACT, CBPIR_OP_FIELD, CBPIR_OP_GT, CBPIR_OP_IF_EXPR, CBPIR_OP_LE,
+    CBPIR_OP_LET, CBPIR_OP_LOG_AND, CBPIR_OP_LOG_OR, CBPIR_OP_LT, CBPIR_OP_MUL,
+    CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOP, CBPIR_OP_NOT, CBPIR_OP_ORELSE,
+    CBPIR_OP_PARAM, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SET, CBPIR_OP_SHL,
+    CBPIR_OP_SHR, CBPIR_OP_SLICE_INDEX, CBPIR_OP_SLICE_LEN, CBPIR_OP_SLICE_LIT, CBPIR_OP_SLICE_SUB,
+    CBPIR_OP_SUB, CBPIR_OP_TRY, CBPIR_OP_UPDATE, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL,
+    CBPIR_OP_WHILE, CBPIR_OP_WIDEN, CBPIR_OP_WITH_EXPR, CBPIR_OP_WRAP, CBPIR_TY_ARRAY,
+    CBPIR_TY_RES, CBPIR_TY_SLICE, CBPIR_TY_SLICE_MUT, CBPIR_WRAP_ERR, CBPIR_WRAP_NONE,
+    CBPIR_XTAG_BINDING, CBPIR_XTAG_BLOCK, CBPIR_XTAG_SYM, CBPIR_XTAG_VALUE, CbpirFuncDecl,
+    CbpirInst, CbpirPod,
 }
 import stage1.storage.vec.{
     DomainVec,
@@ -69,6 +71,7 @@ struct Body {
     exit_label: u32,
     ret: X64CallPlan,
     hidden: i64,
+    failure: Slot,
 }
 
 fn home(cur: CbpirCursor, tid: u32, off: i64) -> Result[Slot, DirectError] {
@@ -330,6 +333,41 @@ fn float_binary(b: Body, op: u16, x: Slot, y: Slot, dst: Slot) -> Result[void, D
         return Ok(void)
     }
     c.movsd_store(u, sp, dst.off)
+    return Ok(void)
+}
+
+fn wrap(b: Body, dst: Slot, kind: u32, v: Slot) -> Result[void, DirectError] {
+    let c = b.code
+    let sp = reg_rsp()
+    c.mov_ri64(reg_rax(), 0)
+    for i in 0..((dst.size + 7) / 8) { c.store_mem(reg_rax(), sp, dst.off + i * 8, 8) }
+    if kind == CBPIR_WRAP_NONE { return Ok(void) }
+    let err = kind == CBPIR_WRAP_ERR
+    if !err && !b.cur.nullable_opt(dst.tid) {
+        c.mov_ri64(reg_rax(), 1)
+        c.store_mem(reg_rax(), sp, dst.off, 1)
+    }
+    let pos = b.cur.sum_offset_for_abi(dst.tid, err, DirectAbi.Win64)?
+    if pos + v.size > dst.size { return Err(DirectError.Fallback("sum payload conversion")) }
+    copy_bytes(c, sp, dst.off + pos, sp, v.off, v.size)
+    return Ok(void)
+}
+
+fn emit_return(b: Body, v: Slot) -> Result[void, DirectError] {
+    let c = b.code
+    let sp = reg_rsp()
+    let a = reg_rax()
+    match b.ret.ret_loc {
+        X64RetLoc.Gpr(r) => { load(c, r, v) },
+        X64RetLoc.Xmm(r) => { c.movsd_load(r, sp, v.off) },
+        X64RetLoc.Sret(_) => {
+            c.load_mem(a, sp, b.hidden, 8, false)
+            copy_bytes(c, a, 0, sp, v.off, v.size)
+        },
+        X64RetLoc.Void => {},
+        _ => { return Err(DirectError.Fallback("Win64 return")) },
+    }
+    c.jmp_label(b.exit_label)
     return Ok(void)
 }
 
@@ -603,6 +641,54 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
         c.add_rr64(a, reg_rcx())
         if range { c.store_mem(a, sp, dst.off, 8) }
         else { copy_bytes(c, sp, dst.off, a, 0, dst.size) }
+    } else if op == CBPIR_OP_WRAP {
+        let v = value(b, ins.op0)?
+        if ins.op2 != CBPIR_NONE { let _ = value(b, ins.op2)? }
+        wrap(b, dst, ins.op1, v)?
+    } else if op == CBPIR_OP_TRY || op == CBPIR_OP_CATCH || op == CBPIR_OP_ORELSE {
+        let args = DomainVec[TaggedArg].new()
+        defer args.drop()
+        cur.parse_tagged_args(ins.op0, ins.op1, args)?
+        if args.len() == 0 { return Err(DirectError.InvalidCbpir("missing propagation operand")) }
+        let v = value(b, args.index_get(0).payload)?
+        let t = cur.type_row(v.tid)?
+        let yes = c.new_label()
+        let end = c.new_label()
+        c.load_mem(a, sp, v.off, if cur.nullable_opt(v.tid) { 8 } else { 1 }, false)
+        c.cmp_ri(a, 0, 64)
+        c.jcc_label(X64Cond.Ne, yes)
+        let mut err = home(cur, CBPIR_NONE, 0)?
+        if t.kind == CBPIR_TY_RES {
+            let offset = cur.sum_offset_for_abi(v.tid, true, DirectAbi.Win64)?
+            err = home(cur, t.second, v.off + offset)?
+        }
+        if op == CBPIR_OP_TRY {
+            if t.kind != CBPIR_TY_RES { return Err(DirectError.Fallback("non-Result try")) }
+            if args.len() > 1 && args.index_get(1).tag == CBPIR_XTAG_VALUE {
+                let _ = value(b, args.index_get(1).payload)?
+            }
+            wrap(b, b.failure, CBPIR_WRAP_ERR, err)?
+            emit_return(b, b.failure)?
+        } else {
+            let depth = b.locals.len()
+            let mut handler = CBPIR_NONE
+            for i in 1..args.len() {
+                let arg = args.index_get(i)
+                if arg.tag == CBPIR_XTAG_BLOCK { handler = arg.payload }
+                if arg.tag == CBPIR_XTAG_BINDING || arg.tag == CBPIR_XTAG_SYM {
+                    b.locals.push(Binding { name: arg.payload, slot: err })
+                }
+            }
+            let fallback = if handler != CBPIR_NONE { block(b, handler)? }
+                else { value(b, args.index_get(args.len() - 1).payload)? }
+            while b.locals.len() > depth { let _ = b.locals.pop() }
+            if fallback.size == dst.size { copy_bytes(c, sp, dst.off, sp, fallback.off, dst.size) }
+            c.jmp_label(end)
+        }
+        c.bind_label(yes)
+        let offset = cur.sum_offset_for_abi(v.tid, false, DirectAbi.Win64)?
+        copy_bytes(c, sp, dst.off, sp, v.off + offset, dst.size)
+        c.bind_label(end)
     } else if op == CBPIR_OP_LET {
         let v = value(b, ins.op1)?
         b.locals.push(Binding { name: ins.op0, slot: v })
@@ -633,17 +719,7 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
         emit_call(b, ins, dst)?
     } else if op == CBPIR_OP_RETURN {
         let v = value(b, ins.op0)?
-        match b.ret.ret_loc {
-            X64RetLoc.Gpr(r) => { load(c, r, v) },
-            X64RetLoc.Xmm(r) => { c.movsd_load(r, sp, v.off) },
-            X64RetLoc.Sret(_) => {
-                c.load_mem(a, sp, b.hidden, 8, false)
-                copy_bytes(c, a, 0, sp, v.off, v.size)
-            },
-            X64RetLoc.Void => {},
-            _ => { return Err(DirectError.Fallback("Win64 return")) },
-        }
-        c.jmp_label(b.exit_label)
+        emit_return(b, v)?
     } else {
         return Err(DirectError.Fallback("Win64 opcode " + fmt_i64(builtin.to[i64](op))))
     }
@@ -705,6 +781,8 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) ->
         homes.push(v)
         off += if cur.is_text(v.tid) { 48 } else { align_up(v.size, 16) }
     }
+    let failure = home(cur, f.ret_type, off)?
+    off += align_up(failure.size, 16)
     if off > 2147483647 { return Err(DirectError.Fallback("Win64 frame too large")) }
     let plan = x64_emit_prologue(c, DirectAbi.Win64, unit.intern_sym(name), off - 32, 0, 0, unit.intern_sym("__chkstk"))?
     defer plan.destroy()
@@ -713,7 +791,7 @@ fn function(cur: CbpirCursor, unit: ObjUnit, f: CbpirFuncDecl, pod: CbpirPod) ->
         transfer(c, ret.param_locs.index_get(i), locals.index_get(i).slot, true, false)?
     }
     let b = Body { cur: cur, unit: unit, code: c, pod: pod, homes: homes, values: values,
-        locals: locals, exit_label: c.new_label(), ret: ret, hidden: hidden }
+        locals: locals, exit_label: c.new_label(), ret: ret, hidden: hidden, failure: failure }
     let _ = block(b, pod.entry_block)?
     c.bind_label(b.exit_label)
     finish(unit, c, plan, name)?
