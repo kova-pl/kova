@@ -1256,6 +1256,47 @@ fn emit_i128_shift_var(code: CodeBuf, is_shl: bool, is_uns: bool) {
     code.csel(X1, X3, X5, Cond.Eq, true)
 }
 
+// Accumulate a 64x64 cross product into limbs 1..3 of the full product.
+fn add_cross_product(code: CodeBuf, a: Reg, b: Reg) {
+    code.mul_reg(X7, a, b, true)
+    code.umulh_reg(X8, a, b)
+    code.adds_reg(X4, X4, X7, true)
+    code.adcs_reg(X5, X5, X8, true)
+    code.adc_reg(X6, X6, XZR, true)
+}
+
+// A negative operand represents its unsigned bits minus 2^128. Subtract the
+// other operand from the upper half under a mask derived from that sign.
+fn correct_product_sign(code: CodeBuf, sign: Reg, lo: Reg, hi: Reg) {
+    code.asr_imm(X7, sign, 63, true)
+    code.and_reg(X8, lo, X7, true)
+    code.and_reg(X7, hi, X7, true)
+    code.subs_reg(X5, X5, X8, true)
+    code.sbc_reg(X6, X6, X7, true)
+}
+
+fn checked_mul_i128(fctx: FnLowerCtx, unit: ObjUnit, uns: bool) -> Result[void, DirectError] {
+    let code = fctx.code
+    code.umulh_reg(X4, X0, X2)
+    code.mul_reg(X5, X1, X3, true)
+    code.umulh_reg(X6, X1, X3)
+    add_cross_product(code, X0, X3)
+    add_cross_product(code, X1, X2)
+    if !uns {
+        correct_product_sign(code, X1, X2, X3)
+        correct_product_sign(code, X3, X0, X1)
+        // Both discarded limbs must equal the sign extension of limb 1.
+        code.asr_imm(X7, X4, 63, true)
+        code.eor_reg(X5, X5, X7, true)
+        code.eor_reg(X6, X6, X7, true)
+    }
+    code.mul_reg(X0, X0, X2, true)
+    code.mov_reg(X1, X4, true)
+    code.orr_reg(X5, X5, X6, true)
+    code.cmp_imm(X5, 0, true)
+    return trap_if(fctx, unit, Cond.Ne, TRAP_ARITH)
+}
+
 fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
                     ins: CbpirInst, lhs: EvalVal, rhs: EvalVal,
                     lhs_l: Arm64TypeLayout, res_tid: u32,
@@ -1342,12 +1383,20 @@ fn emit_binary_i128(cur: CbpirCursor, mut fctx: FnLowerCtx, unit: ObjUnit,
     fctx.ra.materialize_i128(fctx.code, rhs.op, X2, X3)
     fctx.ra.release_op(lhs.op)
     fctx.ra.release_op(rhs.op)
-    if op == CBPIR_OP_ADD {
-        fctx.code.adds_reg(X0, X0, X2, true)
-        fctx.code.adc_reg(X1, X1, X3, true)
-    } else if op == CBPIR_OP_SUB {
-        fctx.code.subs_reg(X0, X0, X2, true)
-        fctx.code.sbc_reg(X1, X1, X3, true)
+    let checked = check_arithmetic(fctx, ins)
+    if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB {
+        let sub = op == CBPIR_OP_SUB
+        if sub {
+            fctx.code.subs_reg(X0, X0, X2, true)
+            fctx.code.sbcs_reg(X1, X1, X3, true)
+        } else {
+            fctx.code.adds_reg(X0, X0, X2, true)
+            fctx.code.adcs_reg(X1, X1, X3, true)
+        }
+        if checked { try trap_if(fctx, unit, add_sub_fault(sub, is_uns), TRAP_ARITH) }
+    } else if op == CBPIR_OP_MUL && checked {
+        fctx.ra.invalidate_cache()
+        try checked_mul_i128(fctx, unit, is_uns)
     } else if op == CBPIR_OP_MUL {
         fctx.code.umulh_reg(X4, X0, X2)
         fctx.code.madd_reg(X4, X0, X3, X4, true)
