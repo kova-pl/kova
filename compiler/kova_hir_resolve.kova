@@ -9,7 +9,7 @@ import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
 import kova_hir_resolve_exports
-import stage1.pir.cbpir_format.{
+import stage1.abi_flags.{
     CBPIR_MOD_HAS_TLS,
     CBPIR_GLOBAL_TLS,
     CBPIR_FN_EXTERN, CBPIR_FN_BORROW_MUT_SELF,
@@ -600,6 +600,61 @@ pub fn hir_run_resolve_passes(asts: DomainVec[AstArena], streams: DomainVec[Synt
                 let mut trow = hir.pool.type_row(td.type_id)
                 trow.sema_flags = td.sema_flags
                 hir.pool.update_type_row(td.type_id, trow)
+            } else if decl.kind == AST_CONST_DECL {
+                let pat = arena.node(decl.data0)
+                let gname = if pat.kind == AST_PAT_BIND { arena.str_at(pat.data0) } else { "" }
+                if let Some(gid) = ctx.global_by_name.get(gname) {
+                    let mut g = hir.globals.index_get(hir_i64(gid))
+                    if g.is_const && !g.has_const_int && g.const_str_sym == HIR_NONE && !g.is_tls && decl.data2 != AST_NONE {
+                        if decl.data1 != AST_NONE {
+                            let ctmap = DomainMap[String, u32].with_capacity(2)
+                            g.type_id = hir_resolve_ast_type(arena, stream_opt, hir, ctx, ctmap, HIR_NONE, decl.data1)
+                            ctmap.destroy()
+                            let mut gs = hir.globals
+                            gs.index_set(hir_i64(gid), g)
+                        }
+                        let getter_name = "__kova_const_" + gname
+                        let getter_id = hir_u32(hir.funcs.len())
+                        let getter_sym = hir.pool.intern_sym(getter_name)
+                        let link_str = hir_mangle_fn_link(hir.module.pkg_name, getter_name, false, false, false)
+                        let link_sym = hir.pool.intern_sym(link_str)
+                        let mut cfl: u32 = CBPIR_FN_NO_SUSPEND
+                        if g.is_pub { cfl = cfl | CBPIR_FN_IS_PUB | CBPIR_FN_PACKAGE_ABI }
+                        hir.funcs.push(HirFunc {
+                            def_id: getter_id,
+                            name_sym: getter_sym,
+                            link_sym: link_sym,
+                            export_sym: HIR_NONE,
+                            owner_type_id: HIR_NONE,
+                            impl_id: HIR_NONE,
+                            is_pub: g.is_pub,
+                            is_imported: false,
+                            is_method: false,
+                            is_extern: false,
+                            is_comptime: false,
+                            is_generic: false,
+                            is_poly_witness: false,
+                            type_param_start: 0,
+                            type_param_len: 0,
+                            param_start: 0,
+                            param_len: 0,
+                            ret_type: g.type_id,
+                            cbpir_flags: cfl,
+                            effect_flags: HIR_EFF_NO_SUSPEND,
+                            effects_of_param_mask: 0,
+                            body_id: HIR_NONE,
+                            span: decl.span,
+                        })
+                        let _oldf = ctx.func_by_name.insert(getter_name, getter_id)
+                        ctx.pending_bodies.push(HirPendingBody {
+                            file_idx: fi,
+                            fn_def_id: getter_id,
+                            ast_fn_node: decl_id,
+                            owner_type_id: HIR_NONE,
+                            impl_is_no_suspend: true,
+                        })
+                    }
+                }
             } else if decl.kind == AST_ENUM_DECL {
                 let ename = arena.str_at(decl.data0)
                 let Some(def_id) = ctx.type_by_name.get(ename) else { i += 1; continue }

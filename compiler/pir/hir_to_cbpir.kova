@@ -4,10 +4,14 @@ package stage1.pir.hir_to_cbpir
 
 import stage1.kova_hir_model.{
     HirFunc, HirGlobal, HirImplDef, TypedHir,
-    HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EXPR_CLOSURE, HIR_INVOKE_EXCLUSIVE,
+    HIR_EFF_MAY_SUSPEND, HIR_EFF_NO_SUSPEND, HIR_EFLAG_DYN_SYNC,
+    HIR_EXPR_CLOSURE, HIR_EXPR_FN_REF, HIR_EXPR_INDIRECT_CALL, HIR_INVOKE_EXCLUSIVE,
     HIR_INVOKE_ONCE, hir_mangle_fn_link,
 }
-import stage1.kova_hir_pool.{HIR_NONE, hir_fmt_u32, hir_i64}
+import stage1.kova_hir_pool.{
+    HIR_FN_KIND_EXTERN_C, HIR_FN_KIND_NO_SUSPEND, HIR_NONE,
+    HIR_TY_CLOSURE, HIR_TY_DYN, HIR_TY_FNPTR, hir_fmt_u32, hir_i64,
+}
 import stage1.kova_syntax_arena.{AstSpan}
 import stage1.pir.cbpir_format.{
     CbpirBlock, CbpirFile, CbpirFuncDecl, CbpirGlobal, CbpirInternPool,
@@ -27,7 +31,8 @@ import stage1.pir.hir_to_cbpir_agg.{
     h2c_get_or_emit_sl_sync_thunk, h2c_get_or_emit_sl_vinit_decl, h2c_i64,
     h2c_is_affine_cbpir_ty, h2c_local_sym, h2c_map_ty, h2c_u32,
 }
-import stage1.pir.hir_to_cbpir_expr.{h2c_lower_block, h2c_lower_expr}
+import stage1.pir.hir_to_cbpir_expr.{h2c_lower_expr, h2c_lower_expr_hook_cb}
+import stage1.pir.hir_to_cbpir_stmt.{h2c_lower_block}
 import stage1.pir.pir_coro_split.{pir_coro_split_pool}
 import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.map.{DomainMap}
@@ -98,7 +103,9 @@ fn h2c_emit_func_decls(mut ctx: H2cCtx) -> Result[u32, String] {
         }
         if (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0 {
             flags = flags | CBPIR_FN_MAY_SUSPEND
-            ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
+            if !f.is_imported {
+                ctx.mod_flags = ctx.mod_flags | CBPIR_MOD_HAS_CORO
+            }
         }
         if (f.effect_flags & HIR_EFF_NO_SUSPEND) != 0 && (flags & CBPIR_FN_MAY_SUSPEND) == 0 {
             flags = flags | CBPIR_FN_NO_SUSPEND
@@ -411,7 +418,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
         }
         let cb_fn_id = ctx.fn_map.index_get(hir_i64(body.fn_id))
         let mut pb = PodBuilder.create(cb_fn_id)
-        pb.lower_expr_hook = Some(h2c_lower_expr)
+        pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
         if body.has_defer || body.has_errdefer || body.drop_len > 0 { pb.has_defer = true }
         if body.may_suspend { pb.may_suspend = true; pb.has_coro = true }
         let rb = h2c_lower_block(mut ctx, pb, body.root_block, CBPIR_BLKF_ENTRY) catch err {
@@ -438,7 +445,7 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
         }
         let cb_fn_id = ctx.fn_map.index_get(hir_i64(cl.lifted_fn_id))
         let mut pb = PodBuilder.create(cb_fn_id)
-        pb.lower_expr_hook = Some(h2c_lower_expr)
+        pb.lower_expr_hook = Some(h2c_lower_expr_hook_cb)
         if cl.may_suspend { pb.may_suspend = true; pb.has_coro = true }
         if cl.invoke_mode == HIR_INVOKE_EXCLUSIVE || cl.invoke_mode == HIR_INVOKE_ONCE || !cl.is_send {
             pb.pinned = true
@@ -519,6 +526,79 @@ fn h2c_emit_function_pods(mut ctx: H2cCtx) -> Result[void, String] {
 
 // ── Public Entry Points ───────────────────────────────────────────────────────
 
+fn h2c_compute_uses_suspend_closures(ctx: H2cCtx) -> bool {
+    if (ctx.mod_flags & CBPIR_MOD_HAS_CORO) == 0 {
+        return false
+    }
+    let mut ci: i64 = 0
+    while ci < ctx.hir.closures.len() {
+        if ctx.hir.closures.index_get(ci).may_suspend {
+            return true
+        }
+        ci += 1
+    }
+    let mut ei: i64 = 0
+    while ei < ctx.hir.exprs.len() {
+        let ex = ctx.hir.exprs.index_get(ei)
+        if ex.kind == HIR_EXPR_INDIRECT_CALL && (ex.flags & HIR_EFLAG_DYN_SYNC) == 0 {
+            return true
+        }
+        if ex.kind == HIR_EXPR_FN_REF && ex.data0 != HIR_NONE && hir_i64(ex.data0) < ctx.fn_map.len() {
+            let cb_fid = ctx.fn_map.index_get(hir_i64(ex.data0))
+            if (ctx.pool.funcs.index_get(h2c_i64(cb_fid)).flags & CBPIR_FN_MAY_SUSPEND) != 0 {
+                return true
+            }
+        }
+        ei += 1
+    }
+    let is_rt_mod = starts_with(ctx.hir.module.pkg_name, "rt.") || starts_with(ctx.hir.module.pkg_name, "runtime.")
+    if is_rt_mod {
+        return false
+    }
+    let mut has_main = false
+    let mut has_pub_cb = false
+    let nf = ctx.hir.funcs.len()
+    let imp_called = DomainVec[bool].with_capacity(nf)
+    defer imp_called.drop()
+    let mut ici: i64 = 0
+    while ici < nf { imp_called.push(false); ici += 1 }
+    let mut cei: i64 = 0
+    while cei < ctx.hir.call_edges.len() {
+        let cv = hir_i64(ctx.hir.call_edges.index_get(cei).callee_fn_id)
+        if cv >= 0 && cv < nf {
+            let mut icm = imp_called
+            icm.index_set(cv, true)
+        }
+        cei += 1
+    }
+    let mut fi: i64 = 0
+    while fi < nf {
+        let f = ctx.hir.funcs.index_get(fi)
+        if !f.is_imported && !f.is_extern && !f.is_method && ctx.hir.pool.sym_text(f.name_sym) == "main" {
+            has_main = true
+        }
+        let check_pub = f.is_pub && !f.is_imported && !f.is_extern && !(f.is_generic && f.type_param_len > 0)
+        let check_imp = f.is_imported && !f.is_extern && imp_called.index_get(fi) && (f.effect_flags & HIR_EFF_MAY_SUSPEND) != 0
+        if check_pub || check_imp {
+            let mut pi: i64 = 0
+            while pi < hir_i64(f.param_len) {
+                let pm = ctx.hir.params.index_get(hir_i64(f.param_start) + pi)
+                let pr = ctx.hir.pool.type_row(pm.type_id)
+                if pr.kind == HIR_TY_DYN ||
+                   ((pr.kind == HIR_TY_FNPTR || pr.kind == HIR_TY_CLOSURE) &&
+                    (pr.tag_bits & (HIR_FN_KIND_NO_SUSPEND | HIR_FN_KIND_EXTERN_C)) == 0) {
+                    if check_imp { return true }
+                    has_pub_cb = true
+                    break
+                }
+                pi += 1
+            }
+        }
+        fi += 1
+    }
+    return !has_main && has_pub_cb
+}
+
 pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], compute_blake3: bool) -> Result[DomainBytes, String] {
     if hir.error_count() > 0 {
         let first = hir.diags.items.index_get(0)
@@ -547,6 +627,7 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
         u64_tid: 10,
         str_tid: 17,
         mod_flags: hir.module.module_flags,
+        uses_suspend_closures: false,
     }
     defer {
         ctx.pool.destroy()
@@ -566,6 +647,7 @@ pub fn hir_emit_cbpir_with_files(hir: TypedHir, file_paths: DomainVec[String], c
     let pkg_name_sym = try ctx.pool.intern_sym_opt(hir.module.pkg_name)
     try h2c_emit_types_and_traits(mut ctx)
     let entry_fn_id = try h2c_emit_func_decls(mut ctx)
+    ctx.uses_suspend_closures = h2c_compute_uses_suspend_closures(ctx)
     try h2c_emit_globals_and_vtables(mut ctx)
     try h2c_emit_files(mut ctx, file_paths)
     try h2c_emit_function_pods(mut ctx)

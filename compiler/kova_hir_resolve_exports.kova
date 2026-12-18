@@ -8,13 +8,14 @@ import kinds
 import kova_syntax_arena
 import kova_hir_pool
 import kova_hir_model
-import stage1.pir.cbpir_format.{
+import stage1.abi_flags.{
     CBPIR_TYF_PACKED, CBPIR_TYF_STRUCT_C, CBPIR_TYF_TRANSPARENT, CBPIR_TYF_THREAD_BOUND,
     CBPIR_FN_EXTERN, CBPIR_FN_IMPORTED, CBPIR_FN_PACKAGE_ABI,
     CBPIR_FN_NO_SUSPEND, CBPIR_FN_NO_SANITIZE, CBPIR_FN_HOT, CBPIR_FN_COLD,
     CBPIR_FN_ALWAYSINLINE, CBPIR_FN_NOINLINE, CBPIR_FN_INLINEHINT,
     CBPIR_FN_IS_PUB, CBPIR_FN_TLS_CELL,
 }
+import stage1.storage.bytes.{DomainBytes}
 import stage1.storage.vec.{DomainVec}
 import stage1.storage.map.{DomainMap}
 
@@ -138,7 +139,8 @@ pub fn hir_unescape_str(raw: String) -> String {
         scan += 1
     }
     if !has_bs { return raw }
-    let out = buf_new()
+    let out = DomainBytes.try_with_capacity(n) catch { return raw }
+    defer out.drop()
     let mut i: i64 = 0
     while i < n {
         let b = str_at(raw, i)
@@ -146,27 +148,25 @@ pub fn hir_unescape_str(raw: String) -> String {
         if b == 92 && i < n {
             let esc = str_at(raw, i)
             i += 1
-            if esc == 110 { buf_push_byte(out, 10) }
-            else if esc == 114 { buf_push_byte(out, 13) }
-            else if esc == 116 { buf_push_byte(out, 9) }
-            else if esc == 48 { buf_push_byte(out, 0) }
+            let mut ch: i64 = esc
+            if esc == 110 { ch = 10 }
+            else if esc == 114 { ch = 13 }
+            else if esc == 116 { ch = 9 }
+            else if esc == 48 { ch = 0 }
             else if esc == 120 && i + 1 < n {
                 let hi = hir_hex_val(str_at(raw, i))
                 let lo = hir_hex_val(str_at(raw, i + 1))
                 if hi >= 0 && lo >= 0 {
-                    buf_push_byte(out, hi * 16 + lo)
+                    ch = hi * 16 + lo
                     i += 2
-                } else {
-                    buf_push_byte(out, esc)
                 }
-            } else {
-                buf_push_byte(out, esc)
             }
+            out.push_byte(builtin.lossy_to[u8](ch)) catch { return raw }
         } else {
-            buf_push_byte(out, b)
+            out.push_byte(builtin.lossy_to[u8](b)) catch { return raw }
         }
     }
-    return buf_as_str(out)
+    return out.to_str_raw() catch { "" }
 }
 
 pub fn hir_strip_quotes(s: String) -> String {
@@ -753,7 +753,7 @@ pub fn hir_resolve_type_key_str(hir: TypedHir, ctx: HirResolveContext, key: Stri
     // Function pointer `...fn(A,B)->R`
     let mut fn_key = key
     let mut fkind: u16 = HIR_FN_KIND_FN
-    if str_starts_with(fn_key, "extern \"C\" ") { fkind = fkind | HIR_FN_KIND_EXTERN_C; fn_key = str_slice(fn_key, 11, str_len(fn_key)) }
+    if str_starts_with(fn_key, "extern \"C\" ") { fkind = fkind | HIR_FN_KIND_EXTERN_C | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 11, str_len(fn_key)) }
     if str_starts_with(fn_key, "@no_suspend ") { fkind = fkind | HIR_FN_KIND_NO_SUSPEND; fn_key = str_slice(fn_key, 12, str_len(fn_key)) }
     if str_starts_with(fn_key, "once ") { fkind = fkind | HIR_FN_KIND_ONCE_FN; fn_key = str_slice(fn_key, 5, str_len(fn_key)) }
     else if str_starts_with(fn_key, "mut ") { fkind = fkind | HIR_FN_KIND_MUT_FN; fn_key = str_slice(fn_key, 4, str_len(fn_key)) }

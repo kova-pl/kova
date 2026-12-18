@@ -256,7 +256,7 @@ build_stage() {
     (cd "$ROOT_DIR" && KEEL_KEEP_SELF_LINK_ARCHIVE=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
         "$compiler" build "$source" \
         -o "$link_output" \
-        --emit-kir="$WORK_DIR/bootstrap.kir" \
+        --emit-cbpir="$WORK_DIR/bootstrap.cbpir" \
         --keep-obj="$link_archive" \
         "$OPT_FLAG" \
         --self-link --timings --format=json > "$report" 2>&1) || { tail -n 80 "$report"; return 1; }
@@ -282,7 +282,7 @@ if members != max(1, total) or not 1 <= members <= 64 or (
     sys.exit(f"requested {requested} CGUs, emitted {members} archive members (cgu_total={total})")
 print(f"CGUs: {members}, object cache hits: {timings['cgu_hits']}")
 PYTHON
-    mv -f -- "$WORK_DIR/bootstrap.kir" "$BUILD_DIR/$stage.kir"
+    mv -f -- "$WORK_DIR/bootstrap.cbpir" "$BUILD_DIR/$stage.cbpir"
     mv -f -- "$link_output" "$BUILD_DIR/kova-$stage"
 }
 
@@ -300,9 +300,9 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     SHA256_CMD=(shasum -a 256)
 fi
-"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir" \
+"${SHA256_CMD[@]}" "$BUILD_DIR/stage2.cbpir" "$BUILD_DIR/stage3.cbpir" \
     "$BUILD_DIR/stage2.a" "$BUILD_DIR/stage3.a" "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
-cmp "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
+cmp "$BUILD_DIR/stage2.cbpir" "$BUILD_DIR/stage3.cbpir"
 cmp "$BUILD_DIR/stage2.a" "$BUILD_DIR/stage3.a"
 cmp "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
-echo "Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical"
+echo "Bootstrap fixed point verified: Stage-2 and Stage-3 CBPIR, object archives, and executables are byte-identical"
