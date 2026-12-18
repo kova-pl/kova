@@ -48,6 +48,9 @@ fn check_stmt(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Typed
         let pat_row = hir.pats.index_get(hir_i64(pat_id))
         if pat_row.kind == HIR_PAT_BIND && pat_row.local_id != HIR_NONE {
             let mut loc = hir.locals.index_get(hir_i64(pat_row.local_id))
+            if init_row.kind == HIR_EXPR_STRUCT_LIT && init_row.data3 == 1 {
+                let _ = st2.builders.insert(hir_fmt_u32(pat_row.local_id), true)
+            }
             loc.closure_id = find_closure_id_for_expr(hir, init_e)
             loc.field_proj_id = find_proj_id_for_expr(hir, init_e)
             if (init_row.flags & HIR_EFLAG_TLS_ADDR) != 0 { loc.is_tls_ref = true }
@@ -405,7 +408,7 @@ fn check_meta_loop(arena: AstArena, stream: Option[SyntaxTokenStream], hir: Type
             else if tr.extra_len > 0 { hir.pool.extra_at(tr.extra_start) } else { HIR_NONE }
         let old_ty = st.tparams.insert(name + ".Type", ty)
         let old_elem = st.tparams.insert(name + ".Element", elem)
-        st.descriptors.push(MetaBinding { prefix: hir_attr_prefix(hir, td, member), operation: op, name: name, index_name: index_name, index: idx, member: member,
+        st.descriptors.push(MetaBinding { owner: owner, prefix: hir_attr_prefix(hir, td, member), operation: op, name: name, index_name: index_name, index: idx, member: member,
             type_id: ty, arity: arity, is_pub: public, has_default: has_default })
         let (blk, _, next) = check_block(arena, stream, hir, ctx, st, arena.extra_at(hdr + 3), HIR_TID_VOID)
         st = next
@@ -477,6 +480,40 @@ fn check_block(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: Type
                 }
                 i += 1
                 continue
+            }
+        }
+        if s_ast.kind == AST_STMT_EXPR && cur_st.descriptors.len() > 0 {
+            let call = arena.node(s_ast.data0)
+            if call.kind == AST_EXPR_CALL && call.data2 == 2 {
+                let lid = hir_builder_receiver(arena, cur_st, call, "set")
+                if lid != HIR_NONE {
+                    let (field, _) = unwrap_call_arg(arena, arena.extra_at(call.data1))
+                    let (arg, _) = unwrap_call_arg(arena, arena.extra_at(call.data1 + 1))
+                    let desc = arena.node(field)
+                    let owner = hir.locals.index_get(hir_i64(lid)).type_id
+                    let mut found = false
+                    let mut j = cur_st.descriptors.len()
+                    while j > 0 {
+                        j -= 1
+                        let d = cur_st.descriptors.index_get(j)
+                        if desc.kind != AST_EXPR_IDENT || d.name != arena.str_at(desc.data0) { continue }
+                        if owner != d.owner { break }
+                        let (rhs, next) = check_expr(arena, stream_opt, hir, ctx, cur_st, arg, d.type_id)
+                        cur_st = next
+                        if !hir.pool.types_compatible(d.type_id, hir.exprs.index_get(hir_i64(rhs)).type_id) {
+                            hir.diags.error("E0202", call.span, "invalid builder value for " + d.member)
+                        }
+                        let base = hir.alloc_expr(HIR_EXPR_LOCAL, 0, owner, call.span, lid, 0, 0, 0)
+                        let lhs = hir.alloc_expr(HIR_EXPR_FIELD, 0, d.type_id, call.span, base, hir.pool.intern_sym(d.member), 0, 0)
+                        stmt_ids.push(hir.alloc_stmt(HIR_STMT_ASSIGN, 0, HIR_TID_VOID, call.span, TOK_EQ, lhs, rhs, 0))
+                        let _ = cur_st.builders.insert(hir_fmt_u32(lid) + "." + d.member, true)
+                        found = true
+                        break
+                    }
+                    if !found { hir.diags.error("E0202", call.span, "expected field of builder type") }
+                    i += 1
+                    continue
+                }
             }
         }
         if is_last && s_ast.kind == AST_STMT_EXPR {

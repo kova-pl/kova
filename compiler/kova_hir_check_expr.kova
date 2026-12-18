@@ -43,6 +43,17 @@ pub fn hir_meta_name(hir: TypedHir, tid: TypeId) -> String {
     return hir.pool.canonical_type_key(tid)
 }
 
+pub fn hir_builder_receiver(arena: AstArena, st: FnCheckState, node: AstNode, op: String) -> LocalId {
+    let method = arena.node(node.data0)
+    if method.kind != AST_EXPR_FIELD || arena.str_at(method.data1) != op { return HIR_NONE }
+    let base = arena.node(method.data0)
+    if base.kind != AST_EXPR_IDENT { return HIR_NONE }
+    if let Some(entry) = st.lookup_local(arena.str_at(base.data0)) {
+        if st.builders.contains(hir_fmt_u32(entry.local_id)) { return entry.local_id }
+    }
+    return HIR_NONE
+}
+
 fn meta_literal(hir: TypedHir, tid: TypeId, raw: String, span: AstSpan) -> ExprId {
     if tid == HIR_TID_BOOL {
         if raw == "true" || raw == "false" {
@@ -938,6 +949,31 @@ pub fn check_expr(arena: AstArena, stream_opt: Option[SyntaxTokenStream], hir: T
         let attr = meta_attr(arena, stream_opt, hir, ctx, st, node)
         if attr != HIR_NONE { return (attr, st) }
         let (op, tid) = hir_meta_call(arena, stream_opt, hir, ctx, st, node)
+        if op == "builder" && node.data2 == 0 {
+            let def = hir_base_type_def_id(hir, tid)
+            if def != HIR_NONE && hir.types.index_get(hir_i64(def)).kind == HIR_TY_STRUCT {
+                let count = hir.types.index_get(hir_i64(def)).field_len
+                let fields = DomainVec[u32].new()
+                defer fields.destroy()
+                for i in 0..hir_i64(count) { fields.push(HIR_NONE) }
+                return (hir.alloc_expr(HIR_EXPR_STRUCT_LIT, 0, tid, node.span, def, hir.push_extra_vec(fields), count, 1), st)
+            }
+        }
+        if node.data2 == 0 {
+            let lid = hir_builder_receiver(arena, st, node, "finish")
+            if lid != HIR_NONE {
+                let owner = hir.locals.index_get(hir_i64(lid)).type_id
+                let td = hir.types.index_get(hir_i64(hir_base_type_def_id(hir, owner)))
+                for j in 0..hir_i64(td.field_len) {
+                    let f = hir.fields.index_get(hir_i64(td.field_start) + j)
+                    let member = hir.pool.sym_text(f.name_sym)
+                    if !st.builders.contains(hir_fmt_u32(lid) + "." + member) {
+                        hir.diags.error("E0202", node.span, "missing builder value for " + member)
+                    }
+                }
+                return (hir.alloc_expr(HIR_EXPR_LOCAL, 0, owner, node.span, lid, 0, 0, 0), st)
+            }
+        }
         if op == "type_name" {
             let sym = hir.pool.intern_sym(hir_meta_name(hir, tid))
             return (hir.alloc_expr(HIR_EXPR_STR, 0, HIR_TID_STRING, node.span, sym, 0, 0, 0), st)
