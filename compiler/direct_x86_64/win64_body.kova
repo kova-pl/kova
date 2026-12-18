@@ -16,16 +16,22 @@ import stage1.direct_x86_64.x64_abi.{
     x64_assign_func_plan, x64_emit_epilogue, x64_emit_prologue, x64_finalize_unwind,
 }
 import stage1.direct_x86_64.x64_isa.{
-    X64CodeBuf, X64Reg, reg_r10, reg_r11, reg_rax,
+    ALU_ADD, ALU_AND, ALU_CMP, ALU_OR, ALU_SUB,
+    ALU_XOR, SHIFT_SAR, SHIFT_SHL, SHIFT_SHR, X64CodeBuf,
+    X64Cond, X64Reg, reg_r10, reg_r11, reg_rax,
     reg_rbp, reg_rcx, reg_rdx, reg_rsp,
 }
 import stage1.pir.cbpir_format.{
     CBPIR_FIELDF_SCOPED_MUT, CBPIR_FN_BORROW_MUT_SELF, CBPIR_FN_COMPACT_RESULT, CBPIR_FN_DPS_SRET, CBPIR_FN_EXTERN,
-    CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_IF_AUX_A, CBPIR_NONE, CBPIR_OP_BLOCK,
-    CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL, CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CONST, CBPIR_OP_COPY,
-    CBPIR_OP_EXPR_STMT, CBPIR_OP_LET, CBPIR_OP_NOP, CBPIR_OP_PARAM, CBPIR_OP_RETURN,
-    CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_XTAG_VALUE, CbpirFuncDecl, CbpirInst,
-    CbpirPod,
+    CBPIR_FN_IMPORTED, CBPIR_FN_TLS_CELL, CBPIR_IF_AUX_A, CBPIR_IF_NSW, CBPIR_IF_NUW,
+    CBPIR_NONE, CBPIR_OP_ADD, CBPIR_OP_BITCAST, CBPIR_OP_BIT_AND, CBPIR_OP_BIT_NOT,
+    CBPIR_OP_BIT_OR, CBPIR_OP_BIT_XOR, CBPIR_OP_BLOCK, CBPIR_OP_BRANCH_HINT, CBPIR_OP_CALL,
+    CBPIR_OP_CALL_RESOLVED, CBPIR_OP_CAST, CBPIR_OP_CONST, CBPIR_OP_COPY, CBPIR_OP_DIV,
+    CBPIR_OP_EQ, CBPIR_OP_EXPR_STMT, CBPIR_OP_GT, CBPIR_OP_LE, CBPIR_OP_LET,
+    CBPIR_OP_LT, CBPIR_OP_MUL, CBPIR_OP_NE, CBPIR_OP_NEG, CBPIR_OP_NOP,
+    CBPIR_OP_NOT, CBPIR_OP_PARAM, CBPIR_OP_REM, CBPIR_OP_RETURN, CBPIR_OP_SHL,
+    CBPIR_OP_SHR, CBPIR_OP_SUB, CBPIR_OP_VAR, CBPIR_OP_VOID_VAL, CBPIR_OP_WIDEN,
+    CBPIR_XTAG_VALUE, CbpirFuncDecl, CbpirInst, CbpirPod,
 }
 import stage1.storage.vec.{
     DomainVec,
@@ -205,6 +211,85 @@ fn block(b: Body, id: u32) -> Result[Slot, DirectError] {
     return Ok(tail)
 }
 
+fn trap_if(b: Body, fault: X64Cond, kind: u64, message: String) -> Result[void, DirectError] {
+    let c = b.code
+    let ok = c.new_label()
+    c.jcc_label(fault.invert(), ok)
+    c.mov_ri64(reg_rcx(), kind)
+    c.lea_rip_sym(reg_rdx(), b.unit.intern_cstr(message)?, 0)
+    c.call_sym(b.unit.intern_sym("keel_trap_with_kind"))
+    c.ud2()
+    c.bind_label(ok)
+    return Ok(void)
+}
+
+fn binary(b: Body, ins: CbpirInst, x: Slot, y: Slot, dst: Slot) -> Result[void, DirectError] {
+    let c = b.code
+    let a = reg_rax()
+    let r = reg_rcx()
+    let op = ins.opcode
+    let bits = x.size * 8
+    let checked = (ins.flags & (CBPIR_IF_NUW | CBPIR_IF_NSW)) == 0
+    if bits > 64 || y.size > 8 || x.size == 0 || y.size == 0 || b.cur.is_float(x.tid) {
+        return Err(DirectError.Fallback("non-integer binary operation"))
+    }
+    load(c, a, x)
+    load(c, r, y)
+    if op == CBPIR_OP_ADD || op == CBPIR_OP_SUB {
+        c.alu_rr(if op == CBPIR_OP_ADD { ALU_ADD } else { ALU_SUB }, a, r, bits)
+        if checked { trap_if(b, if x.signed { X64Cond.O } else { X64Cond.B }, 3, "arithmetic overflow")? }
+    } else if op == CBPIR_OP_MUL {
+        if x.signed { c.imul_rr64(a, r) } else { c.mul_r64(r) }
+        if checked {
+            if bits == 64 { trap_if(b, X64Cond.O, 3, "arithmetic overflow")? }
+            else {
+                c.mov_rr64(r, a)
+                c.sign_or_zero_extend(r, bits, x.signed)
+                c.alu_rr(ALU_CMP, a, r, 64)
+                trap_if(b, X64Cond.Ne, 3, "arithmetic overflow")?
+            }
+        }
+    } else if op == CBPIR_OP_DIV || op == CBPIR_OP_REM {
+        c.cmp_ri(r, 0, 64)
+        trap_if(b, X64Cond.E, 4, if op == CBPIR_OP_DIV { "division by zero" } else { "modulo by zero" })?
+        let done = c.new_label()
+        if x.signed {
+            let normal = c.new_label()
+            c.cmp_ri(r, -1, 64)
+            c.jcc_label(X64Cond.Ne, normal)
+            // MIN % -1 is zero. Avoid the processor's divide exception.
+            if op == CBPIR_OP_REM {
+                c.mov_ri64(a, 0)
+                c.jmp_label(done)
+            } else {
+                c.neg(a, bits)
+                trap_if(b, X64Cond.O, 3, "signed division overflow")?
+                c.jmp_label(done)
+            }
+            c.bind_label(normal)
+        }
+        c.div_rem(r, 64, x.signed)
+        if op == CBPIR_OP_REM { c.mov_rr64(a, reg_rdx()) }
+        c.bind_label(done)
+    } else if op == CBPIR_OP_SHL || op == CBPIR_OP_SHR {
+        c.cmp_ri(r, bits, 64)
+        trap_if(b, X64Cond.Ae, 0, "shift count out of bounds")?
+        c.shift_cl(if op == CBPIR_OP_SHL { SHIFT_SHL } else if x.signed { SHIFT_SAR } else { SHIFT_SHR }, a, bits)
+    } else if op >= CBPIR_OP_BIT_AND && op <= CBPIR_OP_BIT_XOR {
+        c.alu_rr(if op == CBPIR_OP_BIT_AND { ALU_AND } else if op == CBPIR_OP_BIT_OR { ALU_OR } else { ALU_XOR }, a, r, bits)
+    } else {
+        c.alu_rr(ALU_CMP, a, r, bits)
+        let cc = if op == CBPIR_OP_EQ { X64Cond.E } else if op == CBPIR_OP_NE { X64Cond.Ne }
+            else if op == CBPIR_OP_LT { if x.signed { X64Cond.L } else { X64Cond.B } }
+            else if op == CBPIR_OP_LE { if x.signed { X64Cond.Le } else { X64Cond.Be } }
+            else if op == CBPIR_OP_GT { if x.signed { X64Cond.G } else { X64Cond.A } }
+            else { if x.signed { X64Cond.Ge } else { X64Cond.Ae } }
+        c.setcc_zx64(cc, a)
+    }
+    c.store_mem(a, reg_rsp(), dst.off, dst.size)
+    return Ok(void)
+}
+
 fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
     if idx >= b.homes.len() { return Err(DirectError.InvalidCbpir("instruction out of bounds")) }
     let cur = b.cur
@@ -232,6 +317,23 @@ fn instruction(b: Body, idx: i64) -> Result[Slot, DirectError] {
             c.mov_ri64(a, k.bits_or_off)
             c.store_mem(a, sp, dst.off, dst.size)
         }
+    } else if (op >= CBPIR_OP_ADD && op <= CBPIR_OP_LT) || (op >= CBPIR_OP_REM && op <= CBPIR_OP_SHR) {
+        let x = value(b, ins.op0)?
+        let y = value(b, ins.op1)?
+        binary(b, ins, x, y, dst)?
+    } else if op == CBPIR_OP_NEG || op == CBPIR_OP_NOT || op == CBPIR_OP_BIT_NOT ||
+              op == CBPIR_OP_CAST || op == CBPIR_OP_WIDEN || op == CBPIR_OP_BITCAST {
+        let v = value(b, ins.op0)?
+        if v.size > 8 || dst.size > 8 || cur.is_float(v.tid) || cur.is_float(dst.tid) {
+            return Err(DirectError.Fallback("non-integer cast"))
+        }
+        load(c, a, v)
+        if op == CBPIR_OP_NEG {
+            c.neg(a, dst.size * 8)
+            trap_if(b, X64Cond.O, 3, "arithmetic overflow")?
+        } else if op == CBPIR_OP_BIT_NOT { c.not_reg(a, 64) }
+        else if op == CBPIR_OP_NOT { c.cmp_ri(a, 0, 64); c.setcc_zx64(X64Cond.E, a) }
+        c.store_mem(a, sp, dst.off, dst.size)
     } else if op == CBPIR_OP_LET {
         let v = value(b, ins.op1)?
         b.locals.push(Binding { name: ins.op0, slot: v })
